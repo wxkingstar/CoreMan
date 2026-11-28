@@ -248,7 +248,7 @@ function changedFields(b: BotOut): BotPatch {
   if (p.unprompted_system_tokens !== undefined && p.unprompted_system_tokens !== b.unprompted_system_tokens) {
     out.unprompted_system_tokens = p.unprompted_system_tokens
   }
-  if (p.auto_switch !== undefined && p.auto_switch !== b.auto_switch) out.auto_switch = p.auto_switch
+  if (!b.auto_switch_locked && p.auto_switch !== undefined && p.auto_switch !== b.auto_switch) out.auto_switch = p.auto_switch
   if (p.group_observe_scope !== undefined && p.group_observe_scope !== b.group_observe_scope) {
     out.group_observe_scope = p.group_observe_scope
   }

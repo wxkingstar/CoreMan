@@ -152,6 +152,8 @@ export interface BotOut {
   group_role: GroupRole
   unprompted_system_tokens: boolean
   auto_switch: BotAutoSwitch
+  /** 个人助理固定只换席位，auto_switch 是有效值、不可改；旧服务端不带这个键，按 false 处理。 */
+  auto_switch_locked?: boolean
   /** 部署配了判断服务（OPENAI_API_KEY）才能开启群聊旁听。 */
   group_observe_ready: boolean
   member_count: number; allowed_user_count: number

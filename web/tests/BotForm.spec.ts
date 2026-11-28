@@ -209,6 +209,21 @@ describe('BotForm', () => {
     wrapper.unmount()
   })
 
+  it('hides automatic switching for a locked bot and never sends it', async () => {
+    vi.mocked(bots.patch).mockClear()
+    vi.mocked(bots.patch).mockResolvedValue({ ...editBot, version: 2 })
+    const locked = { ...editBot, auto_switch: 'seat_only' as const, auto_switch_locked: true }
+    const wrapper = mount(BotForm, { props: { mode: 'edit', bot: locked }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="auto-switch"]').exists()).toBe(false)
+    await wrapper.get('[data-test="dev-mode"]').findComponent({ name: 'ElSwitch' }).vm.$emit('update:modelValue', true)
+    await flushPromises()
+    await wrapper.get('[data-test="submit"]').trigger('click')
+    await flushPromises()
+    expect(bots.patch).toHaveBeenCalledWith('b1', { dev_mode: true }, 1)
+    wrapper.unmount()
+  })
+
   it('patches the development mode switch when toggled', async () => {
     vi.mocked(bots.patch).mockResolvedValue({ ...editBot, dev_mode: true, version: 2 })
     const wrapper = mount(BotForm, { props: { mode: 'edit', bot: editBot }, global: { plugins: [ElementPlus, i18n] } })

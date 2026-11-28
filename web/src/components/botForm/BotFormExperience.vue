@@ -241,7 +241,7 @@ onMounted(() => {
   </template>
 
   <el-form-item
-    v-if="mode === 'edit'"
+    v-if="mode === 'edit' && !savedBot?.auto_switch_locked"
     :label="t('bots.autoSwitch')"
     data-test="auto-switch"
   >

@@ -411,7 +411,9 @@ async def build_out(
         "group_observe_scope": bot.group_observe_scope,
         "group_role": bot.group_role,
         "unprompted_system_tokens": bot.unprompted_system_tokens,
-        "auto_switch": bot.auto_switch,
+        # 个人助理固定只换席位：读出来给有效值，编辑页据此不再给这项设置。
+        "auto_switch": "seat_only" if is_assistant(bot) else bot.auto_switch,
+        "auto_switch_locked": is_assistant(bot),
         # 部署配了判断服务才能开旁听；管理台据此提示。
         "group_observe_ready": get_settings().decision_ready,
         "member_count": len(member_ids),
