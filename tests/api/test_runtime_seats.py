@@ -200,6 +200,46 @@ async def test_switch_uses_the_seat_account_known_before_the_switch(
     assert switched.status_code == 200, switched.text
     await db_session.refresh(relay)
     assert relay.rate_limit_7d_used_pct == Decimal("42")
+    # 存进 capabilities 的新当前席位也是切换前知道的账号，不是旧节点回的旧账号。
+    await db_session.refresh(node)
+    stored = node.capabilities["claude"]
+    assert stored["account"] == "b@example.com"
+    assert next(s for s in stored["seats"] if s["active"])["account"] == "b@example.com"
+
+
+async def test_relogin_of_the_active_seat_to_another_account_reprojects(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats(extra=False)},
+    }
+    db_session.add(
+        RuntimeAccount(
+            provider="claude",
+            account="a@example.com",
+            seven_day_used_pct=Decimal("80"),
+            observation={"plan_type": "max", "shared_from": None},
+        )
+    )
+    relay.rate_limit_7d_used_pct = Decimal("80")
+    await db_session.commit()
+
+    async def agent(relay, cipher, operation, payload=None):
+        rows = seats(extra=False)
+        rows[0] = {**rows[0], "account": "b@example.com"}
+        return {"success": True, "seats": rows}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    done = await client.post(
+        f"{base(node)}/default/login/complete", json={"session_id": "login-1", "code": "abc"}
+    )
+    assert done.status_code == 200, done.text
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct is None
+    old = await db_session.get(RuntimeAccount, ("claude", "a@example.com"), populate_existing=True)
+    assert old is not None and old.seven_day_used_pct == Decimal("80")
 
 
 async def test_ai_committee_manages_seats(client, db_session, monkeypatch):

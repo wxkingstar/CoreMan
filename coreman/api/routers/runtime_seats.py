@@ -204,7 +204,8 @@ async def complete_login(
     actor: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    _, relay = await target(session, node_id, provider)
+    node, relay = await target(session, node_id, provider)
+    before = accounts.seat_ref(node, provider, seat_id)
     result = await seat_call(
         relay,
         request,
@@ -212,6 +213,17 @@ async def complete_login(
         {"seat_id": seat_path(seat_id), "session_id": body.session_id, "code": body.code},
     )
     await store_seats(session, node_id, provider, result.get("seats"))
+    after = accounts.seat_ref(await session.get(RuntimeNode, node_id), provider, seat_id)
+    if before.active and before.account and after.account and before.account != after.account:
+        # 当前席位重新登录成了另一个账号：实例上的额度是旧账号的，换成新账号的。
+        await accounts.switch_seat_quota(
+            session,
+            relay.id,
+            provider,
+            old_account=before.account,
+            new_account=after.account,
+            seat_id=seat_id,
+        )
     await audit(session, request, actor, "runtime.seat_login", node_id, {"seat": [None, seat_id]})
     await session.commit()
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
@@ -233,8 +245,23 @@ async def activate_seat(
     # 新席位的账号取切换前清单里它自己那一项（备用席位的账号是节点逐个查出来的）；未升级的节点
     # 在切换结果里给新当前席位的仍是旧账号，不能用。清单里没有时才用切换结果里的。
     new_account = accounts.seat_ref(node, provider, seat_id).account
+    known = next(
+        (
+            s.get("account")
+            for s in ((node.capabilities or {}).get(provider) or {}).get("seats") or []
+            if isinstance(s, dict) and s.get("id") == seat_id
+        ),
+        None,
+    )
     result = await seat_call(relay, request, "seat-activate", {"seat_id": seat_path(seat_id)})
-    await store_seats(session, node_id, provider, result.get("seats"))
+    reported = result.get("seats")
+    if known and previous != seat_id:
+        # 同样的原因，存进 capabilities 的新当前席位也用切换前清单里的账号，下一次心跳会覆盖。
+        reported = [
+            {**s, "account": known} if isinstance(s, dict) and s.get("id") == seat_id else s
+            for s in reported or []
+        ]
+    await store_seats(session, node_id, provider, reported)
     if previous != seat_id:
         if not new_account:
             fresh = await session.get(RuntimeNode, node_id)
