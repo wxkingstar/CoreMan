@@ -352,3 +352,17 @@ async def test_background_sessions_capability_comes_from_claude_health(
     await daemon.discover()
     assert daemon.capabilities["claude"]["claude_background_sessions_v1"] is (advertised is True)
     assert "claude_background_sessions_v1" not in daemon.capabilities["codex"]
+
+
+async def test_discovery_declares_seat_quota_probe_only_where_quota_exists(
+    healing_daemon, monkeypatch
+):
+    daemon = healing_daemon
+    await daemon.discover()
+    assert daemon.capabilities["claude"]["seat_quota_probe_v1"] is True
+    # 没装的 AI 不声明。
+    assert "seat_quota_probe_v1" not in daemon.capabilities["codex"]
+    # OpenCode 没有额度数据。
+    declare_capabilities(daemon, monkeypatch, "opencode", {})
+    await daemon.discover()
+    assert daemon.capabilities["opencode"]["seat_quota_probe_v1"] is False

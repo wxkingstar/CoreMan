@@ -58,6 +58,8 @@ COMMAND_CANCEL = contextvars.ContextVar("coreman_command_cancel", default=None)
 SEAT_OPERATIONS = frozenset(
     {"seat-create", "seat-login-start", "seat-login-complete", "seat-activate", "seat-remove"}
 )
+# 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
+SEAT_QUOTA_PROBE = "seat-quota-probe"
 
 
 class OperationError(Exception):
@@ -954,6 +956,10 @@ class Agent:
         """席位管理；由运行时守护进程实现。"""
         raise OperationError("当前环境不支持席位管理")
 
+    def seat_quota_probe(self, data: dict) -> dict:
+        """按席位读一次额度；由运行时守护进程实现。"""
+        raise OperationError("当前环境不支持席位管理")
+
     def start_background(self, name: str, function) -> dict:
         with self.background_lock:
             if name in self.background:
@@ -1401,6 +1407,8 @@ class Agent:
             return self.report_memory(data.get("working_dir"))
         if kind in {"mcp-login-start", "mcp-login-complete", "mcp-logout"}:
             return self.mcp_login(kind, data)
+        if kind == SEAT_QUOTA_PROBE:
+            return self.seat_quota_probe(data)
         if kind in SEAT_OPERATIONS:
             return self.seat_operation(kind, data)
         with self.lock:

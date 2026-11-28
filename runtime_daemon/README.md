@@ -84,7 +84,7 @@ launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误
 **只有助理专用实例跑助理。** 守护进程的 `config.json` 里 `assistant_only` 为 `true`（安装时加 `--assistant-only` 写入）才是助理专用实例。只有它在自检通过后声明沙箱能力（心跳里的 `assistant_sandbox_v1`），平台也只把助理的轮次派给声明了的节点；不是助理专用实例的守护进程不跑自检、从不声明能力，收到带沙箱标记的请求一律拒绝（503，`sandbox_unavailable`），它处理普通轮次的路径与以前相同。助理专用实例反过来只做这些：
 
 - 对话请求必须带 `sandbox: true`，在沙箱里跑；不带的（包括 `sandbox` 不是 `true` 的）在动任何东西之前拒绝，连工作目录都不建；
-- 节点命令只接平台对助理所在节点会发的几种：`ping`、`status`、`health-check`、`probe-rate-limits`、席位的五个操作（`seat-create`、`seat-login-start`、`seat-login-complete`、`seat-activate`、`seat-remove`），开通和换运行时用到的 `workspace-info`、`workspace-probe`、`workspace-init`，以及停用或换走之后删目录的 `workspace-remove`；其余命令（装技能、MCP 登录、工作目录的文件读写与 git 查看、导出导入与克隆、会话迁移、记忆的读取与下发、`pull` / `pr` / `init` 等）一律拒绝；
+- 节点命令只接平台对助理所在节点会发的几种：`ping`、`status`、`health-check`、`probe-rate-limits`、席位的五个操作（`seat-create`、`seat-login-start`、`seat-login-complete`、`seat-activate`、`seat-remove`）和按席位读额度的 `seat-quota-probe`，开通和换运行时用到的 `workspace-info`、`workspace-probe`、`workspace-init`，以及停用或换走之后删目录的 `workspace-remove`；其余命令（装技能、MCP 登录、工作目录的文件读写与 git 查看、导出导入与克隆、会话迁移、记忆的读取与下发、`pull` / `pr` / `init` 等）一律拒绝；
 - 经驱动的读请求只留 `GET /health` 与 `GET /v1/models`，会话列表、会话事件、用量统计都拒绝；
 - 不跑遍历所有工作目录的定时任务（回收记忆、刷新开发模式的 worktree）；节点自己的周期模型探测照常跑，它负责刷新这份登录（见下面「登录凭证」）。
 

@@ -33,6 +33,7 @@ from runtime_daemon import PROTOCOL_VERSION, __version__, live, worktree
 from runtime_daemon.agent import (
     COMMAND_CANCEL,
     SEAT_OPERATIONS,
+    SEAT_QUOTA_PROBE,
     Agent,
     OperationError,
     atomic_write,
@@ -146,6 +147,7 @@ ASSISTANT_ONLY_OPERATIONS = frozenset(
         "workspace-init",
         "workspace-remove",
         *SEAT_OPERATIONS,
+        SEAT_QUOTA_PROBE,
     }
 )
 ASSISTANT_ONLY_READS = frozenset({("GET", "/health"), ("GET", "/v1/models")})
@@ -455,6 +457,83 @@ def cli_status(provider: str, env: dict | None = None) -> dict:
     return result
 
 
+# 能按席位读额度的 AI（节点据此声明 seat_quota_probe_v1）；OpenCode 没有额度数据。
+SEAT_QUOTA_PROVIDERS = ("claude", "codex")
+# Claude 按席位读额度要发一次真实请求，最多等这么久（秒）。
+SEAT_PROBE_TIMEOUT = 90
+
+
+def claude_rate_limit_windows(output: str) -> dict:
+    """从 CLI 的 stream-json 输出里取 rate_limit_event 带的两个窗口，口径与驱动一致
+    （drivers/cmd/relay-claude/rate_limits.go）：utilization 是 0..1 的比例，resetsAt 是秒。"""
+    out: dict = {}
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        info = event.get("rate_limit_info") if isinstance(event, dict) else None
+        if not isinstance(info, dict):
+            continue
+        windows = {}
+        if info.get("utilization") is not None:
+            windows[info.get("rateLimitType")] = info
+        if isinstance(info.get("unifiedWindows"), dict):
+            windows.update(info["unifiedWindows"])
+        for name, window in windows.items():
+            if name not in ("five_hour", "seven_day") or not isinstance(window, dict):
+                continue
+            used = window.get("utilization")
+            if isinstance(used, bool) or not isinstance(used, (int, float)):
+                continue
+            entry: dict = {"used_percentage": min(100.0, max(0.0, round(used * 1000) / 10))}
+            resets = window.get("resetsAt")
+            if isinstance(resets, int) and not isinstance(resets, bool) and resets > 0:
+                entry["resets_at"] = resets
+            out[name] = entry
+    return out
+
+
+def claude_seat_limits(env: dict, directory: Path) -> dict:
+    """用给定席位的环境发一次最小请求，读它带回的额度。Claude 的额度只随真实请求返回；请求与
+    健康检查同一种（只回 OK、不用工具、一轮），在健康检查目录里跑。"""
+    path = shutil.which("claude")
+    if not path:
+        raise OperationError("未安装 CLI")
+    directory.mkdir(exist_ok=True)
+    command = [
+        path,
+        "-p",
+        "Reply OK. Do not use any tools.",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--max-turns",
+        "1",
+        "--permission-mode",
+        "plan",
+    ]
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=SEAT_PROBE_TIMEOUT,
+            env=env,
+            cwd=str(directory),
+            stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OperationError("额度请求没有完成") from exc
+    windows = claude_rate_limit_windows(proc.stdout)
+    if windows:
+        return {**windows, "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if proc.returncode != 0:
+        raise OperationError("额度请求没有完成，请确认该席位已登录")
+    # 请求成功但没有额度事件（按量计费的账号没有订阅窗口）。
+    return {"read_status": "no_data"}
+
+
 def assistant_only_refusal(
     method: str, path: str, data: dict, root: Path | None = None
 ) -> str | None:
@@ -723,12 +802,56 @@ class RuntimeAgent(Agent):
                 if cap.get(key) is not None
             },
         }
-        self._probe_rate_limits(
-            context,
-            read_limits,
-            generation=generation,
-            is_current=lambda: self.daemon.driver_gen[self.provider] == generation,
-        )
+        try:
+            self._probe_rate_limits(
+                context,
+                read_limits,
+                generation=generation,
+                is_current=lambda: self.daemon.driver_gen[self.provider] == generation,
+            )
+        finally:
+            if self.provider == "codex":
+                self.probe_standby_seats(seat_id)
+
+    def probe_standby_seats(self, current: str) -> None:
+        """Codex 按席位的环境读额度不消耗模型用量：其余已登录的席位也各读一次，带席位号上报。
+        备用席位读不到不上报失败（实例上显示的不是它），也不影响别的席位。"""
+        seats = self.daemon.seats
+        for seat in (self.daemon.capabilities.get(self.provider) or {}).get("seats") or []:
+            seat_id = seat.get("id")
+            if (
+                seat_id == current
+                or seat.get("login") != "ready"
+                or seat_id not in seats.ids(self.provider)
+            ):
+                continue
+            try:
+                limits = self.codex_limits(env=seats.env(self.provider, seat_id))
+                self.report(
+                    "relay/rate-limits",
+                    {"rate_limits": {**limits, "seat_id": seat_id, "source": "probe"}},
+                )
+            except OperationError:
+                continue
+
+    def seat_limits(self, seat_id: str) -> dict:
+        """按席位读一次额度：Codex 问 app-server（不消耗模型用量），Claude 发一次最小请求。"""
+        env = self.daemon.seats.env(self.provider, seat_id)
+        if self.provider == "codex":
+            return self.codex_limits(env=env)
+        if self.provider == "claude":
+            return claude_seat_limits(env, self.root / ".coreman-health")
+        raise OperationError("这种 AI 没有额度数据")
+
+    def seat_quota_probe(self, data: dict) -> dict:
+        """平台点名读某个席位的额度（不要求是当前席位）；结果随操作返回，由平台按账号保存。"""
+        seat_id = self.daemon.seats.require(self.provider, data.get("seat_id"))
+        limits = self.seat_limits(seat_id)
+        return {
+            "success": True,
+            "seat_id": seat_id,
+            "rate_limits": {**limits, "seat_id": seat_id, "source": "probe"},
+        }
 
 
 class FrameBatcher:
@@ -1299,6 +1422,8 @@ class Daemon:
             self.capabilities[provider] = cap
             if cap["installed"]:
                 cap["seat_switch_v1"] = True
+                # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
+                cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["seats"] = await asyncio.to_thread(self.seat_states, provider)
 
     def validate_command(self, command: dict) -> dict:

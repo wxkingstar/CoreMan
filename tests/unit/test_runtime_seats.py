@@ -325,3 +325,180 @@ def test_activating_a_seat_switches_the_driver_and_reports_seats(daemon, monkeyp
     with pytest.raises(OperationError, match="当前席位"):
         agent.dispatch({"type": "seat-remove", "seat_id": seat})
     agent.stop.set()
+
+
+def test_codex_periodic_probe_reads_every_signed_in_seat(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    ready = daemon.seats.create("codex", "B")
+    signed_out = daemon.seats.create("codex", "C")
+    daemon.capabilities["codex"] = {
+        "installed": True,
+        "login": "ready",
+        "plan_type": "pro",
+        "seats": [
+            {"id": DEFAULT, "login": "ready", "active": True},
+            {"id": ready, "login": "ready", "active": False},
+            {"id": signed_out, "login": "required", "active": False},
+        ],
+    }
+    homes = []
+
+    def limits(env=None):
+        homes.append((env or {}).get("CODEX_HOME"))
+        return {"seven_day": {"used_percentage": len(homes)}}
+
+    reports = []
+    monkeypatch.setattr(agent, "codex_limits", limits)
+    monkeypatch.setattr(agent, "report", lambda endpoint, body: reports.append(body["rate_limits"]))
+    agent.probe_rate_limits()
+    # 当前席位照旧（带套餐）；备用席位只读已登录的，带自己的席位号。
+    assert homes == [None, str(daemon.seats.directory("codex", ready))]
+    assert reports == [
+        {
+            "seat_id": DEFAULT,
+            "plan_type": "pro",
+            "seven_day": {"used_percentage": 1},
+            "source": "probe",
+        },
+        {"seven_day": {"used_percentage": 2}, "seat_id": ready, "source": "probe"},
+    ]
+    agent.stop.set()
+
+
+def test_standby_seat_read_failure_is_not_reported(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    seat = daemon.seats.create("codex", "B")
+    daemon.capabilities["codex"] = {
+        "installed": True,
+        "login": "ready",
+        "seats": [
+            {"id": DEFAULT, "login": "ready", "active": True},
+            {"id": seat, "login": "ready", "active": False},
+        ],
+    }
+
+    def limits(env=None):
+        if (env or {}).get("CODEX_HOME"):
+            raise OperationError("Codex 未返回额度数据")
+        return {"seven_day": {"used_percentage": 9}}
+
+    reports = []
+    monkeypatch.setattr(agent, "codex_limits", limits)
+    monkeypatch.setattr(agent, "report", lambda endpoint, body: reports.append(body["rate_limits"]))
+    agent.probe_rate_limits()
+    assert [r["seat_id"] for r in reports] == [DEFAULT]
+    agent.stop.set()
+
+
+def fake_claude(tmp_path, monkeypatch, output: str = "", code: int = 0) -> Path:
+    """假的 claude：把收到的参数、CLAUDE_CONFIG_DIR 与当前目录记进文件，再输出 output。"""
+    record = tmp_path / "claude-call.json"
+    canned = tmp_path / "claude-output.txt"
+    canned.write_text(output)
+    script = tmp_path / "fake-claude"
+    script.write_text(
+        "#!"
+        + sys.executable
+        + "\n"
+        + textwrap.dedent(
+            f"""
+            import json, os, sys
+            call = {{"argv": sys.argv[1:], "home": os.environ.get("CLAUDE_CONFIG_DIR")}}
+            call["cwd"] = os.getcwd()
+            json.dump(call, open({str(record)!r}, "w"))
+            sys.stdout.write(open({str(canned)!r}).read())
+            sys.exit({code})
+            """
+        )
+    )
+    script.chmod(0o700)
+    monkeypatch.setattr(module.shutil, "which", lambda name: str(script))
+    return record
+
+
+def test_claude_seat_quota_probe_sends_one_minimal_request_as_that_seat(
+    daemon, monkeypatch, tmp_path
+):
+    events = [
+        {"type": "system", "subtype": "init"},
+        {
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "rateLimitType": "five_hour",
+                "utilization": 0.425,
+                "resetsAt": 1792468800,
+                "unifiedWindows": {"seven_day": {"utilization": 0.07, "resetsAt": 1792900000}},
+            },
+        },
+        {"type": "result", "result": "OK"},
+    ]
+    output = "not json\n" + "\n".join(json.dumps(e) for e in events) + "\n"
+    record = fake_claude(tmp_path, monkeypatch, output)
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    seat = daemon.seats.create("claude", "张三")
+    result = agent.dispatch({"type": "seat-quota-probe", "seat_id": seat})
+    limits = result["rate_limits"]
+    assert result["success"] is True and result["seat_id"] == seat
+    assert limits["five_hour"] == {"used_percentage": 42.5, "resets_at": 1792468800}
+    assert limits["seven_day"] == {"used_percentage": 7.0, "resets_at": 1792900000}
+    assert limits["seat_id"] == seat and limits["source"] == "probe" and limits["observed_at"]
+    call = json.loads(record.read_text())
+    # 用的是这个席位的配置目录，请求与健康检查同一种：只回 OK、不用工具、一轮。
+    assert call["home"] == str(daemon.seats.directory("claude", seat))
+    assert call["argv"] == [
+        "-p",
+        "Reply OK. Do not use any tools.",
+        "--verbose",
+        "--output-format",
+        "stream-json",
+        "--max-turns",
+        "1",
+        "--permission-mode",
+        "plan",
+    ]
+    assert Path(call["cwd"]).name == ".coreman-health"
+    # 不换当前席位、不换驱动。
+    assert daemon.seats.active("claude") == DEFAULT and daemon.driver_gen["claude"] == 0
+    with pytest.raises(OperationError, match="席位不存在"):
+        agent.dispatch({"type": "seat-quota-probe", "seat_id": "bbbbbbbbbbbb"})
+    agent.stop.set()
+
+
+def test_claude_seat_quota_probe_without_quota_events(daemon, monkeypatch, tmp_path):
+    fake_claude(tmp_path, monkeypatch, json.dumps({"type": "result", "result": "OK"}) + "\n")
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    result = agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
+    assert result["rate_limits"] == {
+        "read_status": "no_data",
+        "seat_id": DEFAULT,
+        "source": "probe",
+    }
+    fake_claude(tmp_path, monkeypatch, "", code=1)
+    with pytest.raises(OperationError, match="已登录"):
+        agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
+    opencode = module.RuntimeAgent(daemon, "opencode", "relay-opencode")
+    with pytest.raises(OperationError, match="没有额度数据"):
+        opencode.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
+    agent.stop.set()
+    opencode.stop.set()
+
+
+def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    seat = daemon.seats.create("codex", "B")
+    homes = []
+
+    def limits(env=None):
+        homes.append((env or {}).get("CODEX_HOME"))
+        return {"plan_type": "pro", "five_hour": {"used_percentage": 3}}
+
+    monkeypatch.setattr(agent, "codex_limits", limits)
+    result = agent.dispatch({"type": "seat-quota-probe", "seat_id": seat})
+    assert homes == [str(daemon.seats.directory("codex", seat))]
+    assert result["rate_limits"] == {
+        "plan_type": "pro",
+        "five_hour": {"used_percentage": 3},
+        "seat_id": seat,
+        "source": "probe",
+    }
+    agent.stop.set()
