@@ -42,6 +42,7 @@ from coreman.core.db.models import (
     Team,
     User,
 )
+from coreman.core.relay import accounts
 from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.common import (
     MAX_CA_PEM_BYTES,
@@ -313,6 +314,8 @@ async def list_nodes(
             select(User.id, User.display_name).where(User.id.in_(owner_ids))
         )
         owners = {row[0]: row[1] for row in rows.all()}
+    account_rows = await accounts.load_accounts(session)
+    moment = now()
     data = []
     for n in nodes:
         backends = [
@@ -320,6 +323,22 @@ async def list_nodes(
             for r in relays
             if r.runtime_node_id == n.id
         ]
+        # 每个席位带上它的账号此刻的额度（额度按账号记，见 core/relay/accounts.py）。
+        capabilities = dict(n.capabilities or {})
+        for provider, cap in capabilities.items():
+            if isinstance(cap, dict) and cap.get("seats"):
+                relay = next(
+                    (
+                        r
+                        for r in relays
+                        if r.runtime_node_id == n.id and r.model_provider == provider
+                    ),
+                    None,
+                )
+                capabilities[provider] = {
+                    **cap,
+                    "seats": accounts.seats_with_quota(n, provider, relay, account_rows, moment),
+                }
         data.append(
             {
                 "id": str(n.id),
@@ -338,7 +357,7 @@ async def list_nodes(
                 "is_active": n.is_active,
                 "draining": n.draining,
                 "heartbeat_at": n.heartbeat_at,
-                "capabilities": n.capabilities,
+                "capabilities": capabilities,
                 "service_status": n.service_status,
                 "protocol_version": n.protocol_version,
                 "max_concurrent": n.max_concurrent,

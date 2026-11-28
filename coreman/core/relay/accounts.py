@@ -299,3 +299,55 @@ async def switch_seat_quota(
     relay.model_health, relay.last_model_failure, relay.driver_health = None, None, None
     relay.health_status, relay.health_detail, relay.health_checked_at = "unknown", None, None
     relay.health_fail_count, relay.health_latency_ms = 0, None
+
+
+async def load_accounts(session: AsyncSession) -> dict[tuple[str, str], RuntimeAccount]:
+    """全部账号额度行，按（AI，账号）。账号数量与登录的席位同一量级，一次取完。"""
+    rows = await session.scalars(select(RuntimeAccount).limit(5000))
+    return {(row.provider, row.account): row for row in rows}
+
+
+def _quota_view(
+    state: Mapping[str, Any] | None, exhausted: datetime | None
+) -> dict[str, Any] | None:
+    if (state is None or not has_quota(state)) and exhausted is None:
+        return None
+    view: dict[str, Any] = dict(state or EMPTY_STATE)
+    for field in ("rate_limit_5h_used_pct", "rate_limit_7d_used_pct"):
+        view[field] = float(view[field]) if view[field] is not None else None
+    view["exhausted_until"] = exhausted
+    return view
+
+
+def seats_with_quota(
+    node: RuntimeNode,
+    provider: str,
+    relay: RelayServer | None,
+    rows: Mapping[tuple[str, str], RuntimeAccount],
+    now: datetime,
+) -> list[dict[str, Any]]:
+    """节点上报的席位清单，每项加上 `quota`：这个席位的账号此刻的额度（与实例额度列同名的几项，
+    外加 `exhausted_until`），没有任何数据时为 None。
+
+    账号行还没有观测时（刚升级）：当前席位用实例上的额度，其它席位用旧版切走时存的快照。
+    """
+    cap = (node.capabilities or {}).get(provider) or {}
+    out = []
+    for seat in cap.get("seats") or []:
+        if not isinstance(seat, dict):
+            continue
+        seat_id = str(seat.get("id") or "")
+        account = rows.get((provider, seat_ref(node, provider, seat_id).account))
+        legacy = (relay.seat_quotas or {}).get(seat_id) if relay is not None else None
+        state: Mapping[str, Any] | None = None
+        if account is not None and account.observation is not None:
+            state = account_state(account)
+        elif seat.get("active") and relay is not None:
+            state = relay_state(relay)
+        elif isinstance(legacy, dict):
+            state = snapshot_state(legacy)
+        exhausted = account.exhausted_until if account is not None else None
+        if exhausted is not None and exhausted <= now:
+            exhausted = None
+        out.append({**seat, "quota": _quota_view(state, exhausted)})
+    return out

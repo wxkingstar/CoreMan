@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -131,6 +132,22 @@ def active_seat(node: RuntimeNode, provider: str) -> str:
     return next((s["id"] for s in seats if s.get("active")), "default")
 
 
+async def seats_out(
+    session: AsyncSession, node_id: uuid.UUID, provider: str
+) -> list[dict[str, Any]]:
+    """返回给管理台的席位清单：每个席位带上它的账号此刻的额度。"""
+    node = await session.get(RuntimeNode, node_id, populate_existing=True)
+    if node is None:
+        return []
+    relay = await session.scalar(
+        select(RelayServer)
+        .where(RelayServer.runtime_node_id == node_id, RelayServer.model_provider == provider)
+        .execution_options(populate_existing=True)
+    )
+    rows = await accounts.load_accounts(session)
+    return accounts.seats_with_quota(node, provider, relay, rows, datetime.now(UTC))
+
+
 @router.post("/{node_id}/{provider}/seats", status_code=201)
 async def create_seat(
     node_id: uuid.UUID,
@@ -142,7 +159,7 @@ async def create_seat(
 ) -> dict[str, Any]:
     _, relay = await target(session, node_id, provider)
     result = await seat_call(relay, request, "seat-create", {"label": body.label})
-    seats = await store_seats(session, node_id, provider, result.get("seats"))
+    await store_seats(session, node_id, provider, result.get("seats"))
     await audit(
         session,
         request,
@@ -156,6 +173,7 @@ async def create_seat(
         },
     )
     await session.commit()
+    seats = await seats_out(session, node_id, provider)
     return {"code": 0, "data": {"seat_id": result.get("seat_id"), "seats": seats}}
 
 
@@ -193,10 +211,10 @@ async def complete_login(
         "seat-login-complete",
         {"seat_id": seat_path(seat_id), "session_id": body.session_id, "code": body.code},
     )
-    seats = await store_seats(session, node_id, provider, result.get("seats"))
+    await store_seats(session, node_id, provider, result.get("seats"))
     await audit(session, request, actor, "runtime.seat_login", node_id, {"seat": [None, seat_id]})
     await session.commit()
-    return {"code": 0, "data": {"seats": seats}}
+    return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
 
 
 @router.post("/{node_id}/{provider}/seats/{seat_id}/activate")
@@ -216,7 +234,7 @@ async def activate_seat(
     # 在切换结果里给新当前席位的仍是旧账号，不能用。清单里没有时才用切换结果里的。
     new_account = accounts.seat_ref(node, provider, seat_id).account
     result = await seat_call(relay, request, "seat-activate", {"seat_id": seat_path(seat_id)})
-    seats = await store_seats(session, node_id, provider, result.get("seats"))
+    await store_seats(session, node_id, provider, result.get("seats"))
     if previous != seat_id:
         if not new_account:
             fresh = await session.get(RuntimeNode, node_id)
@@ -233,7 +251,7 @@ async def activate_seat(
             session, request, actor, "runtime.seat_activate", node_id, {"seat": [previous, seat_id]}
         )
     await session.commit()
-    return {"code": 0, "data": {"seats": seats}}
+    return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
 
 
 @router.delete("/{node_id}/{provider}/seats/{seat_id}")
@@ -247,13 +265,13 @@ async def remove_seat(
 ) -> dict[str, Any]:
     _, relay = await target(session, node_id, provider)
     result = await seat_call(relay, request, "seat-remove", {"seat_id": seat_path(seat_id)})
-    seats = await store_seats(session, node_id, provider, result.get("seats"))
+    await store_seats(session, node_id, provider, result.get("seats"))
     row = await session.get(RelayServer, relay.id, with_for_update=True)
     if row is not None and seat_id in (row.seat_quotas or {}):
         row.seat_quotas = {k: v for k, v in (row.seat_quotas or {}).items() if k != seat_id}
     await audit(session, request, actor, "runtime.seat_remove", node_id, {"seat": [seat_id, None]})
     await session.commit()
-    return {"code": 0, "data": {"seats": seats}}
+    return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
 
 
 def seat_path(seat_id: str) -> str:

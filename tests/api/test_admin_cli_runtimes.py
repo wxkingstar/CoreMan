@@ -18,6 +18,7 @@ from coreman.core.db.models import (
     Task,
     Team,
 )
+from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.api.test_admin_cli import add_user, cli  # noqa: F401
 from tests.api.test_runtime import _seed
 from tests.integration.worker_helpers import seed_bot
@@ -142,7 +143,7 @@ async def test_install_links(cli, db_session, tmp_path):  # noqa: F811
 
 
 async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # noqa: F811
-    await online_node(db_session)
+    _, relay = await online_node(db_session)
     await add_user(db_session, "alice")
     await add_user(db_session, "ops", "platform_admin")
     calls = []
@@ -187,6 +188,13 @@ async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # n
     code, out, err = await cli("runtimes", "seats", "node-1", "--as", "ops")
     assert code == 0, err
     assert "bob" in out
+
+    # 每个席位带着它的账号此刻的额度。
+    await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=34)))
+    await db_session.commit()
+    code, out, err = await cli("runtimes", "seats", "node-1", "claude", "--as", "ops")
+    assert code == 0, err
+    assert "额度" in out and "7d 34" in out
 
     code, out, err = await cli("runtimes", "seat-login", "node-1", "claude", "bob", "--as", "ops")
     assert code == 0, err

@@ -240,6 +240,14 @@ def seat_rows(node: dict[str, Any], provider: str) -> list[dict[str, Any]]:
     return list(cap.get("seats") or [])
 
 
+def seat_quota_text(seat: dict[str, Any]) -> str:
+    """席位账号此刻的额度；已知用完时带上预计恢复的时间。"""
+    quota = seat.get("quota") or {}
+    text = quota_text(quota)
+    until = quota.get("exhausted_until")
+    return f"{text}（已用完，约 {until} 恢复）" if until else text
+
+
 def print_seats(rows: list[dict[str, Any]]) -> None:
     output.table(
         rows,
@@ -249,6 +257,8 @@ def print_seats(rows: list[dict[str, Any]]) -> None:
             ("账号", "account"),
             ("登录", "login"),
             ("当前", lambda s: "●" if s.get("active") else ""),
+            ("额度", seat_quota_text),
+            ("观测时间", lambda s: (s.get("quota") or {}).get("rate_limit_probed_at")),
         ],
         empty="（节点没有上报席位，可能需要升级 Runtime）",
     )

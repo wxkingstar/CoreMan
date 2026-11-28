@@ -290,3 +290,98 @@ def test_heartbeat_keeps_reported_seats():
         "login": "ready",
         "active": True,
     }
+
+
+async def test_node_list_shows_each_seat_with_its_account_quota(client, db_session):
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {
+            **node.capabilities["claude"],
+            "account": "a@example.com",
+            "plan_type": "max",
+            "seats": seats(),
+        },
+    }
+    await db_session.commit()
+    await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=40)))
+    await save_quota(
+        db_session, relay.id, Quota(seat_id=SEAT, five_hour=QuotaWindow(used_percentage=100))
+    )
+    from coreman.core.relay import accounts
+
+    await accounts.note_limit_hit(db_session, relay.id, SEAT)
+    await db_session.commit()
+    listed = await client.get("/api/admin/runtime-nodes")
+    assert listed.status_code == 200, listed.text
+    row = next(n for n in listed.json()["data"] if n["id"] == str(node.id))
+    by_id = {s["id"]: s for s in row["capabilities"]["claude"]["seats"]}
+    assert by_id["default"]["quota"]["rate_limit_7d_used_pct"] == 40.0
+    assert by_id["default"]["quota"]["exhausted_until"] is None
+    assert by_id[SEAT]["quota"]["rate_limit_5h_used_pct"] == 100.0
+    assert by_id[SEAT]["quota"]["exhausted_until"] is not None
+    backend = row["backends"][0]
+    assert backend["account"] == "a@example.com" and backend["plan_type"] == "max"
+    assert backend["rate_limit_7d_used_pct"] == 40.0
+
+
+async def test_seat_operations_return_each_seat_with_its_account_quota(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    fake_node(monkeypatch)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    relay.seat_quotas = {SEAT: {"rate_limit_7d_used_pct": 5.0}}
+    await db_session.commit()
+    await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=40)))
+    await db_session.commit()
+    switched = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert switched.status_code == 200, switched.text
+    listed = {s["id"]: s for s in switched.json()["data"]["seats"]}
+    assert listed[SEAT]["active"] is True and listed[SEAT]["account"] == "b@example.com"
+    # 切走的席位显示它账号的额度；新席位的账号还没有观测，先用旧版留下的快照。
+    assert listed["default"]["quota"]["rate_limit_7d_used_pct"] == 40.0
+    assert listed[SEAT]["quota"]["rate_limit_7d_used_pct"] == 5.0
+    removed = await client.delete(f"{base(node)}/{SEAT}")
+    assert removed.status_code == 200, removed.text
+    assert [s["id"] for s in removed.json()["data"]["seats"]] == ["default"]
+    assert "quota" in removed.json()["data"]["seats"][0]
+
+
+async def test_opencode_seats_show_the_provider_name_and_their_own_exhaustion(client, db_session):
+    from coreman.core.relay import accounts
+    from tests.fakes.runtime_node import add_node_relay
+
+    node, _ = await prepare(client, db_session)
+    listed_seats = [
+        {"id": "default", "label": "", "account": "opencode-go", "login": "ready", "active": True},
+        {"id": SEAT, "label": "B", "account": "opencode-go", "login": "ready", "active": False},
+    ]
+    node.capabilities = {
+        **node.capabilities,
+        "opencode": {
+            "installed": True,
+            "login": "ready",
+            "account": "opencode-go",
+            "seat_switch_v1": True,
+            "seats": listed_seats,
+        },
+    }
+    relay = await add_node_relay(db_session, node=node, provider="opencode")
+    await db_session.commit()
+    await accounts.note_limit_hit(db_session, relay.id, None)
+    await db_session.commit()
+    listed = await client.get("/api/admin/runtime-nodes")
+    assert listed.status_code == 200, listed.text
+    row = next(n for n in listed.json()["data"] if n["id"] == str(node.id))
+    backend = next(b for b in row["backends"] if b["model_provider"] == "opencode")
+    # 给人看的账号仍是服务商名，不带节点和席位。
+    assert backend["account"] == "opencode-go"
+    by_id = {s["id"]: s for s in row["capabilities"]["opencode"]["seats"]}
+    assert by_id["default"]["account"] == "opencode-go" and by_id[SEAT]["account"] == "opencode-go"
+    # 两个席位名字相同，但各是各的账号：只有撞限的那个标「已用完」。
+    assert by_id["default"]["quota"]["exhausted_until"] is not None
+    assert by_id[SEAT]["quota"] is None
