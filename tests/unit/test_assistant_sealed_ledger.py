@@ -109,6 +109,7 @@ ENTITY_SELECTS = {
     "coreman/runtime/gateway_feishu/transport.py": 2,
     "coreman/runtime/scheduler/notifications.py": 1,  # 不绑机器人的通知
     "coreman/runtime/scheduler/reaper.py": 2,  # 显式还原
+    "coreman/runtime/worker/chat/capacity.py": 1,  # 显式还原；沙箱里的助理轮次不续跑
     "coreman/runtime/worker/chat/api.py": 1,  # session.scalar
     "coreman/runtime/worker/chat/feishu_quote.py": 2,  # session.scalar
     "coreman/runtime/worker/chat/queued_batch.py": 1,  # 显式还原

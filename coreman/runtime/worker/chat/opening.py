@@ -537,13 +537,13 @@ class OpenStage(ChatStageBase):
             elif carried:
                 # 会话文件已带到新运行时，原生续聊；驱动续不上时才把它放进本轮块。
                 resume_fallback = carried
-        if (
-            ctx.task.payload.get(CONTINUE_KEY)
-            and not info.is_new
-            and info.inherited_from in (None, info.relay_session_id)
-        ):
-            # 额度中断后的续跑、原生会话还在：告诉模型接着做。带不过去的会话上面已经附了原对话。
-            ctx.turn_notes.append(CONTINUE_NOTE)
+        if ctx.task.payload.get(CONTINUE_KEY):
+            if not info.is_new and info.inherited_from in (None, info.relay_session_id):
+                # 额度中断后的续跑、原生会话还在：告诉模型接着做。
+                ctx.turn_notes.append(CONTINUE_NOTE)
+            else:
+                # 带不过去的会话：上面附的原对话里没有被打断的那一轮，告诉模型它做到了哪。
+                ctx.turn_notes.append(await self._interrupted_note(ctx))
         fork_session_id = ""
         if info.forked_from is not None:
             from coreman.core.chat import topics

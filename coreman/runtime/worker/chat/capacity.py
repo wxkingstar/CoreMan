@@ -15,12 +15,15 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.assistants import sealed
 from coreman.core.bots import auto_switch_act
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import liveness, sessions
-from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown
+from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown, strip_rate_limit_notice
+from coreman.core.db.models import ChatLog
 from coreman.core.i18n.messages import msg
 from coreman.core.systems_catalog.context import carried
 from coreman.core.timeutils import parse_ts
@@ -37,6 +40,21 @@ SWITCHES_KEY = "auto_switches"
 WAIT_SINCE_KEY = "quota_wait_since"
 # 续跑一轮的本轮说明：原生会话带得过去时用；带不过去的首轮本来就附着原会话的对话。
 CONTINUE_NOTE = "上一轮因额度中断，接着把刚才的请求做完，已经完成的步骤不要重做。"
+# 续跑一轮带不过去原生会话时用：上一次做到一半，已经做过的写操作不要重复。
+INTERRUPTED_NOTE = (
+    "这条请求上一次处理到一半，因运行时额度用完被中断。有些步骤可能已经做过，包括写操作、"
+    "已经发出的文件或消息。重复任何一步之前先确认它是否已经做过，做完的写操作不要重做。"
+    "下面是中断之前已经回复给用户的内容（只取末尾部分）："
+)
+# 中断之前已回复的内容最多带这么多字（取末尾）。
+INTERRUPTED_TEXT_CHARS = 2000
+# 续跑任务载荷里不带的键：这些描述原任务在队列里的位置（自己也会重新记）。
+QUEUE_STATE_KEYS = (
+    "busy_offer",
+    "interrupted_previous_task",
+    "background_waited",
+    "queued_migrating",
+)
 WAIT_EXPIRED_CODE = "quota_wait_expired"
 # 旁听插话与调度是当下才有意义的轮次：换席位照做，但不为换实例或等额度把它们放回队列。
 IMMEDIATE_ORIGINS = ("observe", "dispatch")
@@ -105,7 +123,8 @@ class CapacityStage(ChatStageBase):
             # 业务系统发起的任务有自己的等额度逻辑（见 chat/api.py），不在这里换。
             return False
         now = datetime.now(UTC)
-        switches = int(payload.get(SWITCHES_KEY) or 0)
+        # 续跑任务不重新拿切换额度：已续跑的次数也算这条消息引发的切换。
+        switches = max(int(payload.get(SWITCHES_KEY) or 0), int(payload.get(CONTINUE_KEY) or 0))
         act = await auto_switch_act.ensure_within(
             auto_switch_act.TURN_BUDGET_SECONDS,
             ctx.session_factory,
@@ -233,6 +252,13 @@ class CapacityStage(ChatStageBase):
         )
         if act.kind == "off":
             return None
+        # 别人已经换好、重跑一次就行（healthy）最多一次；其余立即续跑的情形也有总数上限，
+        # 否则节点一直报告平台认为不在用的席位时，会不停地立即重跑。等额度（wait）由恢复时间与
+        # WAIT_MAX 限定。
+        if act.kind == "healthy" and times >= 1:
+            return None
+        if act.kind in ("seat", "relay", "healthy") and times >= auto_switch_act.MAX_SWITCHES:
+            return None
         text = msg("auto_switch_continuing", ctx.locale)
         run_after: datetime | None = None
         since: datetime | None = None
@@ -259,7 +285,7 @@ class CapacityStage(ChatStageBase):
                         dedupe_key=f"auto-continue:{ctx.task.id}",
                         run_after=run_after,
                         payload={
-                            **carried(payload, WAIT_SINCE_KEY, SWITCHES_KEY),
+                            **carried(payload, WAIT_SINCE_KEY, SWITCHES_KEY, *QUEUE_STATE_KEYS),
                             CONTINUE_KEY: times + 1,
                             # 同一会话串行：排在这个会话已有的消息后面。
                             "serialize_session": True,
@@ -304,3 +330,27 @@ class CapacityStage(ChatStageBase):
             # 「✅ 回复已生成」继续压尾。
             return replace(verdict, final_text=text[: -len(done)] + note + done)
         return replace(verdict, final_text=text + note)
+
+    async def _interrupted_note(self, ctx: TaskContext) -> str:
+        """续跑一轮带不过去原生会话：告诉模型上一次做到一半，并附上中断前已回复给用户的内容
+        （最后 `INTERRUPTED_TEXT_CHARS` 字）。读日志出错就只给说明，不能因此耽误这一轮。"""
+        origin = str(ctx.task.dedupe_key or "").removeprefix("auto-continue:")
+        try:
+            async with ctx.session_factory() as session:
+                row = await session.scalar(
+                    select(ChatLog)
+                    .where(ChatLog.task_id == int(origin), ChatLog.bot_id == ctx.task.bot_id)
+                    .order_by(ChatLog.id.desc())
+                    .limit(1)
+                )
+                # 个人助理的正文是封存的：显式还原，读不出来的当作没有。
+                if row is not None:
+                    await sealed.open_rows(session, [row])
+        except Exception:  # noqa: BLE001 只是补充信息
+            ctx.log.warning("auto_switch_interrupted_text_failed", exc_info=True)
+            return INTERRUPTED_NOTE
+        text = row.response_content if row is not None else None
+        partial = strip_rate_limit_notice(text or "").strip()
+        if not partial:
+            return INTERRUPTED_NOTE
+        return f"{INTERRUPTED_NOTE}\n{partial[-INTERRUPTED_TEXT_CHARS:]}"

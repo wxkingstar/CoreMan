@@ -69,6 +69,9 @@ class ChatStageBase:
         ) -> Verdict:
             raise NotImplementedError
 
+        async def _interrupted_note(self, ctx: TaskContext) -> str:
+            raise NotImplementedError
+
         async def _push_if_proactive(
             self,
             ctx: TaskContext,
