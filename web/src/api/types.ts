@@ -62,7 +62,9 @@ export interface RelayOut {
   rate_limit_5h_used_pct: Pct; rate_limit_5h_resets_at: string | null
   rate_limit_7d_used_pct: Pct; rate_limit_7d_resets_at: string | null
   rate_limit_probed_at: string | null
-  /** 没在用的席位上次采集到的额度，按席位 id；当前席位的额度在上面几列。 */
+  /** 当前席位登录的账号（邮箱小写；OpenCode 是服务商名）与套餐；换席位后跟着变。升级前的服务端不返回。 */
+  account?: string | null; plan_type?: string | null
+  /** 旧版切席位时存的快照，不再写入；各席位的额度见节点 capabilities 里席位的 quota。 */
   seat_quotas?: Record<string, { rate_limit_5h_used_pct: Pct; rate_limit_5h_resets_at: string | null; rate_limit_7d_used_pct: Pct; rate_limit_7d_resets_at: string | null; quota_observation?: QuotaObservation | null }>
   health_status: HealthStatus; health_checked_at: string | null; health_detail: string | null
   health_latency_ms: number | null; health_fail_count: number

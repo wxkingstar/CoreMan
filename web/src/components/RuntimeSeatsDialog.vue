@@ -6,6 +6,7 @@ import { runtimeSeats, type RuntimeNode, type SeatLogin, type SeatState } from '
 import ProviderBadge from '@/components/ProviderBadge.vue'
 import QuotaBar from '@/components/QuotaBar.vue'
 import { errorMessage } from '@/utils/errors'
+import { formatDateTime } from '@/utils/format'
 import { quotaWindows as observedQuotaWindows } from '@/utils/runtimeTelemetry'
 import { BACKENDS } from '@/utils/models'
 
@@ -28,13 +29,34 @@ const installed = (provider: string) => props.node.capabilities[provider]?.insta
 const supported = (provider: string) => props.node.capabilities[provider]?.seat_switch_v1 === true
 const seatName = (seat: SeatState) => seat.label || t('runtimeSeats.defaultSeat')
 
-/** 当前席位用实例上的额度；其它席位用切走时存下的额度。 */
+/** 每个席位显示它的账号此刻的额度（额度按账号记）。升级前的服务端不带 quota：当前席位用实例上的，其它席位用切走时存下的。 */
 function quotaWindows(provider: string, seat: SeatState) {
   const backend = props.node.backends.find(b => b.model_provider === provider)
   if (!backend || seat.login === 'required') return []
-  const source = seat.active ? backend : backend.seat_quotas?.[seat.id]
+  const source = seat.quota !== undefined ? seat.quota : (seat.active ? backend : backend.seat_quotas?.[seat.id])
   if (!source) return []
   return observedQuotaWindows(source, provider)
+}
+/** 已知用完、还没到预计恢复时间的席位：恢复时间；否则为空。 */
+function exhaustedUntil(seat: SeatState) {
+  const until = seat.quota?.exhausted_until
+  return until && Date.parse(until) > Date.now() ? formatDateTime(until) : ''
+}
+const canProbe = (provider: string, seat: SeatState) =>
+  props.node.capabilities[provider]?.seat_quota_probe_v1 === true && seat.login === 'ready'
+async function refreshQuota(provider: string, seat: SeatState) {
+  busy.value = `probe-${seat.id}`
+  try {
+    const result = await runtimeSeats.probeQuota(props.node.id, provider, seat.id)
+    seats[provider] = result.seats
+    if (result.observed) ElMessage.success(t('runtimeSeats.quotaRefreshed'))
+    else ElMessage.warning(t('runtimeSeats.quotaNoData'))
+    emit('changed')
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+  } finally {
+    busy.value = ''
+  }
 }
 
 async function run(key: string, action: () => Promise<{ seats: SeatState[] }>, provider: string, done?: string) {
@@ -105,7 +127,7 @@ async function finishLogin() {
   <el-dialog
     :model-value="visible"
     :title="t('runtimeSeats.title', { name: node.name })"
-    width="960px"
+    width="1040px"
     @update:model-value="emit('update:visible', $event)"
   >
     <p class="muted">
@@ -182,11 +204,18 @@ async function finishLogin() {
                 :state="w.state"
                 :observed-at="w.observedAt"
               />
+              <div
+                v-if="exhaustedUntil(row)"
+                class="seat-exhausted"
+                data-test="seat-exhausted"
+              >
+                {{ t('runtimeSeats.exhausted', { time: exhaustedUntil(row) }) }}
+              </div>
             </template>
           </el-table-column>
           <el-table-column
             :label="t('common.actions')"
-            min-width="230"
+            min-width="300"
           >
             <template #default="{ row }: { row: SeatState }">
               <el-button
@@ -206,6 +235,15 @@ async function finishLogin() {
                 @click="activate(provider, row)"
               >
                 {{ t('runtimeSeats.activate') }}
+              </el-button>
+              <el-button
+                v-if="canProbe(provider, row)"
+                text
+                :loading="busy === `probe-${row.id}`"
+                :data-test="`probe-${row.id}`"
+                @click="refreshQuota(provider, row)"
+              >
+                {{ t('runtimeSeats.refreshQuota') }}
               </el-button>
               <el-button
                 v-if="row.id !== 'default'"
@@ -298,6 +336,7 @@ async function finishLogin() {
 .seat-provider { margin-top: 16px; }
 .seat-provider h4 { margin: 0 0 8px; }
 .seat-current { margin-left: 6px; }
+.seat-exhausted { color: var(--el-color-danger); font-size: 12px; }
 .seat-add { display: flex; gap: 8px; margin-top: 8px; max-width: 420px; }
 .user-code { font-family: var(--el-font-family-mono, monospace); font-size: 18px; letter-spacing: 2px; }
 </style>
