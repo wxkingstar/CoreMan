@@ -10,20 +10,23 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots import auto_switch_act
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import liveness
-from coreman.core.chat.rate_limit import countdown
+from coreman.core.chat import liveness, sessions
+from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown
 from coreman.core.i18n.messages import msg
+from coreman.core.systems_catalog.context import carried
 from coreman.core.timeutils import parse_ts
 from coreman.runtime.worker.chat import queued_batch
 from coreman.runtime.worker.chat.base import ChatStageBase
-from coreman.runtime.worker.chat.models import Intake
+from coreman.runtime.worker.chat.models import Intake, Outcome, Prepared, Verdict
 from coreman.runtime.worker.context import TaskContext
 
 # 续跑任务的载荷：这是原消息因额度中断后的第几次续跑。
@@ -37,6 +40,8 @@ CONTINUE_NOTE = "上一轮因额度中断，接着把刚才的请求做完，已
 WAIT_EXPIRED_CODE = "quota_wait_expired"
 # 旁听插话与调度是当下才有意义的轮次：换席位照做，但不为换实例或等额度把它们放回队列。
 IMMEDIATE_ORIGINS = ("observe", "dispatch")
+# 回复末尾那句「已改用〈模型〉」在送达之前取，最多等这么久（秒）。
+NOTICE_TIMEOUT_SECONDS = 5
 
 
 def waiting_text(ctx: TaskContext, platform: str, act: auto_switch_act.Act, now: datetime) -> str:
@@ -187,3 +192,110 @@ class CapacityStage(ChatStageBase):
             )
             await session.commit()
         ctx.log.warning("auto_switch_wait_expired")
+
+    async def _continue_after_limit(
+        self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
+    ) -> Verdict | None:
+        """这一轮撞了限：换运行时，并在同一个会话里另排一轮把原消息接着做完。
+
+        返回改写过终稿的判定（只有一行状态，不附额度表、不发切换卡）；返回 None 表示不归自动
+        切换管（没开、这位员工设为不换、不是普通的一条消息、沙箱里的轮次），照旧走额度表与
+        切换卡。自动切换出错、超时，或续跑没排上，同样返回 None：使用者拿到的至少和以前一样。
+        任务此刻已经按失败结束，这里不再改它。
+        """
+        if (
+            verdict.error_code != RATE_LIMITED_CODE
+            # 个人助理在沙箱里的一轮：流里的额度告示可能是沙箱里的进程伪造的，不拿它当换的依据。
+            or pre.request.sandbox
+            or not queued_batch.is_plain(ctx.task)
+        ):
+            return None
+        payload, now = ctx.task.payload, datetime.now(UTC)
+        times = int(payload.get(CONTINUE_KEY) or 0)
+        act = await auto_switch_act.ensure_within(
+            auto_switch_act.TURN_BUDGET_SECONDS,
+            ctx.session_factory,
+            ctx.settings_store,
+            ctx.cipher,
+            bot_id=pre.intake.bot.id,
+            trigger="limit_hit",
+            now=now,
+            session_key=pre.intake.session_key,
+            switches=times,
+            hit=True,
+            hit_seat=out.runtime_seat_id,
+            hit_relay_id=pre.relay.id,
+        )
+        if act.kind == "off":
+            return None
+        text = msg("auto_switch_continuing", ctx.locale)
+        run_after: datetime | None = None
+        since: datetime | None = None
+        if act.kind == "relay":
+            # 换实例的作业刚排上：稍等再认领；员工进入迁移后任务本来就不会被认领。
+            run_after = now + timedelta(seconds=auto_switch_act.RELAY_WAIT_SECONDS)
+        elif act.kind == "wait":
+            since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
+            if now - since > auto_switch_act.WAIT_MAX:
+                ctx.log.warning("auto_switch_wait_expired")
+                return replace(verdict, final_text=msg("auto_switch_wait_expired", ctx.locale))
+            run_after = act.resume_at
+            text = waiting_text(ctx, pre.intake.bot.platform, act, now)
+        try:
+            async with ctx.session_factory() as session:
+                await tasks.enqueue(
+                    session,
+                    tasks.NewTask(
+                        bot_id=ctx.task.bot_id,
+                        kind="chat",
+                        user_id=ctx.task.user_id,
+                        session_key=ctx.task.session_key,
+                        inbound_event_id=ctx.task.inbound_event_id,
+                        dedupe_key=f"auto-continue:{ctx.task.id}",
+                        run_after=run_after,
+                        payload={
+                            **carried(payload, WAIT_SINCE_KEY, SWITCHES_KEY),
+                            CONTINUE_KEY: times + 1,
+                            # 同一会话串行：排在这个会话已有的消息后面。
+                            "serialize_session": True,
+                            # 等的是平台的事，不再问「还要不要做」。
+                            "stale_confirmed": True,
+                            **({WAIT_SINCE_KEY: since.isoformat()} if since else {}),
+                        },
+                    ),
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 续跑没排上：不能说「接着做」，照旧给额度表
+            ctx.log.warning("auto_switch_continuation_not_queued", exc_info=True)
+            return None
+        ctx.log.info("auto_switch_after_limit", outcome=act.kind, times=times + 1)
+        return replace(verdict, final_text=text)
+
+    async def _switch_notice(self, ctx: TaskContext, pre: Prepared, verdict: Verdict) -> Verdict:
+        """被自动换了模型之后的第一条成功回复：末尾加一句换成了哪个模型，每个会话只说一次。
+        取不到（出错、超时）就不加，回复照常送达。"""
+        if not pre.info.switch_notice or verdict.log_status not in ("success", "ask_user"):
+            return verdict
+
+        async def take() -> str | None:
+            async with ctx.session_factory() as session:
+                model = await sessions.take_switch_notice(
+                    session, bot_id=pre.intake.bot.id, session_key=pre.intake.session_key
+                )
+                await session.commit()
+            return model
+
+        try:
+            model = await asyncio.wait_for(take(), timeout=NOTICE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 只是多说一句，不能耽误这条回复
+            ctx.log.warning("auto_switch_notice_failed", exc_info=True)
+            return verdict
+        if not model:
+            return verdict
+        note = "\n\n" + msg("auto_switch_model_changed", ctx.locale, model=model)
+        done = msg("done_suffix", ctx.locale)
+        text = verdict.final_text
+        if text.endswith(done):
+            # 「✅ 回复已生成」继续压尾。
+            return replace(verdict, final_text=text[: -len(done)] + note + done)
+        return replace(verdict, final_text=text + note)

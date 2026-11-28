@@ -218,12 +218,13 @@ class FinalizeStage(ChatStageBase):
         )
 
     async def _observe_auto_switch(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
-        """这一轮撞了限：全平台自动切换不是「关」时，记下此刻会把这位员工换到哪。只记录，
-        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。"""
+        """这一轮撞了限：全平台自动切换为「只记录」时，记下此刻会把这位员工换到哪。只记录，
+        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。
+        「开」时不记这一条：自动切换自己记它实际做了什么。"""
 
         async def record() -> None:
             mode = await auto_switch.mode(ctx.settings_store)
-            if mode == "off":
+            if mode != "observe":
                 return
             async with ctx.session_factory() as session:
                 bot = await session.get(Bot, pre.intake.bot.id)
@@ -508,7 +509,14 @@ class FinalizeStage(ChatStageBase):
                 ctx.chat_logs.submit_finish(entry)
             return
         logged_text = verdict.final_text
-        verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
+        verdict = await self._switch_notice(ctx, pre, verdict)
+        # 撞限且自动切换接手了：终稿只有一行状态，不附额度表、不发切换卡。
+        continued = await self._continue_after_limit(ctx, pre, verdict, out)
+        offer: dict[str, Any] | None = None
+        if continued is not None:
+            verdict = continued
+        else:
+            verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
         verdict = await self._attach_files(ctx, pre, verdict)
         if (
             ctx.task.payload.get("api_client")

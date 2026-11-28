@@ -59,6 +59,16 @@ class ChatStageBase:
         async def _icon_url(ctx: TaskContext) -> str:
             raise NotImplementedError
 
+        async def _continue_after_limit(
+            self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
+        ) -> Verdict | None:
+            raise NotImplementedError
+
+        async def _switch_notice(
+            self, ctx: TaskContext, pre: Prepared, verdict: Verdict
+        ) -> Verdict:
+            raise NotImplementedError
+
         async def _push_if_proactive(
             self,
             ctx: TaskContext,

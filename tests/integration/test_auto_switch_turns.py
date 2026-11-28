@@ -11,8 +11,10 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import auto_switch_act, switch_relay
 from coreman.core.bus import tasks
+from coreman.core.chat import interactions, sessions
 from coreman.core.db.models import (
     AutoSwitchEvent,
+    InteractionState,
     OutboxItem,
     RuntimeAccount,
     RuntimeNode,
@@ -20,6 +22,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.relay import accounts, seat_probe
+from coreman.runtime.worker.chat.capacity import CONTINUE_NOTE
 from coreman.runtime.worker.relay_switch import RelaySwitchHandler
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.auto_switch_helpers import (
@@ -32,7 +35,8 @@ from tests.integration.auto_switch_helpers import (
     set_mode,
 )
 from tests.integration.test_chat_handler import chat_task, run, stream_of
-from tests.integration.worker_helpers import build_ctx, seed_bot
+from tests.integration.test_rate_limit_switch import _creator_identity
+from tests.integration.worker_helpers import build_ctx, seed_bot, turn_block
 
 S1 = "aaaaaaaaaaaa"
 TABLE = "**📊 服务器额度总览**"
@@ -95,6 +99,16 @@ async def reclaim(session: AsyncSession, task_id: int) -> Task:
 
 async def task_row(session: AsyncSession, task_id: int) -> Task:
     row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    return row
+
+
+async def continuation(session: AsyncSession, origin: Task) -> Task:
+    row = await session.scalar(
+        select(Task)
+        .where(Task.dedupe_key == f"auto-continue:{origin.id}")
+        .execution_options(populate_existing=True)
+    )
     assert row is not None
     return row
 
@@ -376,3 +390,323 @@ async def test_silent_assistant_turn_also_switches_seat_before_it_runs(
     assert await outcomes(db_session) == ["switched"]
     # 不出声的轮次不往会话里发任何说明。
     assert await sent(db_session) == []
+
+
+# ---- 轮中撞限 ----
+
+
+async def test_limit_hit_switches_seat_and_continues_the_same_message(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    await _creator_identity(db_session, bot)
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    # 这一轮的回复位置只有一行状态：没有英文告示、额度表和切换卡。
+    s = await stream_of(db_session, t.id)
+    assert s.final_text == msg("auto_switch_continuing") and s.pending_card is None
+    assert TABLE not in s.final_text
+    assert (await db_session.execute(select(InteractionState))).scalars().all() == []
+    failed = await task_row(db_session, t.id)
+    assert (failed.status, failed.error_code) == ("failed", "rate_limited")
+    # 换了席位。
+    assert agent.calls == [("seat-activate", {"seat_id": S1})]
+    assert await outcomes(db_session) == ["switched"]
+    # 同一个会话里另排了一轮，带着原消息。
+    more = await continuation(db_session, t)
+    assert (more.kind, more.status, more.session_key) == ("chat", "queued", t.session_key)
+    assert more.inbound_event_id == t.inbound_event_id
+    assert more.payload["continue_after_limit"] == 1 and more.payload["serialize_session"] is True
+    assert more.payload["message"] == t.payload["message"]
+    assert more.run_after <= datetime.now(UTC) + timedelta(seconds=1)
+    # 续跑的一轮：原生会话还在，本轮说明告诉模型接着做；这一轮正常回答。
+    fake = FakeRelay("normal")
+    claimed = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
+    await db_session.commit()
+    assert claimed is not None and claimed.id == more.id
+    await run(db_engine, claimed, fake)
+    (body,) = fake.requests
+    assert CONTINUE_NOTE in turn_block(body)
+    assert (await task_row(db_session, more.id)).status == "succeeded"
+    reply = await stream_of(db_session, more.id)
+    # 企业微信上原消息的 req_id 已被上一轮用掉：续跑的回复走主动推送。
+    assert reply.delivery_mode == "proactive"
+    assert reply.final_text.endswith(msg("done_suffix"))
+
+
+async def test_limit_hit_with_another_runtime_queues_the_switch_and_the_continuation(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    before = datetime.now(UTC)
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    s = await stream_of(db_session, t.id)
+    assert s.final_text == msg("auto_switch_continuing")
+    switch = await db_session.scalar(select(Task).where(Task.kind == "relay_switch"))
+    assert switch is not None and switch.payload["target_relay_server_id"] == str(spare.id)
+    assert switch.payload["auto"]["trigger"] == "limit_hit"
+    more = await continuation(db_session, t)
+    # 续跑排在换实例之后：先等一小会儿，员工进入迁移后任务本来就不会被认领。
+    assert more.run_after > before + timedelta(seconds=10)
+    assert more.payload["continue_after_limit"] == 1
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+
+
+async def test_limit_hit_with_nowhere_to_go_waits_and_says_when(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    before = datetime.now(UTC)
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    s = await stream_of(db_session, t.id)
+    # 撞限后账号记了半小时后再试（没有哪个窗口到 90%）。
+    assert s.final_text.startswith("各运行时的额度都用完了，预计 2") and TABLE not in s.final_text
+    assert s.final_text.endswith("不用重发") and s.pending_card is None
+    more = await continuation(db_session, t)
+    assert timedelta(minutes=28) < more.run_after - before < timedelta(minutes=32)
+    assert more.payload["quota_wait_since"]
+    assert await outcomes(db_session) == ["waiting"]
+    # 到点续跑又撞限：同一次事件不再报时间，只说还在等。
+    await db_session.execute(
+        update(Task).where(Task.id == more.id).values(run_after=datetime.now(UTC))
+    )
+    row = await db_session.get(RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    claimed = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
+    await db_session.commit()
+    assert claimed is not None and claimed.id == more.id
+    await run(db_engine, claimed, FakeRelay("rate_limit"))
+    again = await stream_of(db_session, more.id)
+    assert again.final_text == msg("auto_switch_still_waiting")
+    third = await continuation(db_session, more)
+    assert third.payload["continue_after_limit"] == 2
+    assert third.payload["quota_wait_since"] == more.payload["quota_wait_since"]
+
+
+async def test_continuation_that_keeps_hitting_the_limit_stops_switching(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    row = await task_row(db_session, t.id)
+    row.payload = {**row.payload, "continue_after_limit": 3}
+    await db_session.commit()
+    t.payload = dict(row.payload)
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    # 这条消息已经换过三次：不再换，只等。
+    assert agent.calls == []
+    s = await stream_of(db_session, t.id)
+    assert s.final_text.startswith("各运行时的额度都用完了")
+    more = await continuation(db_session, t)
+    assert more.payload["continue_after_limit"] == 4
+    assert more.run_after > datetime.now(UTC) + timedelta(minutes=20)
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+async def test_limit_hit_keeps_the_table_and_card_when_not_on(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    bot, _, _, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), mode=mode, exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    idle = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    s = await stream_of(db_session, t.id)
+    # 与没有自动切换时一样：英文告示、额度表，管理员收到切换卡；不换、不续跑。
+    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    assert s.pending_card is not None
+    st = await interactions.get_open(
+        db_session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")
+    )
+    assert st is not None and st.state["target_relay_id"] == str(idle.id)
+    assert agent.calls == []
+    queued = await db_session.execute(select(Task.id).where(Task.id != t.id))
+    assert queued.scalars().all() == []
+    assert await outcomes(db_session) == ([] if mode == "off" else ["observed"])
+
+
+async def test_bot_that_opted_out_keeps_the_card_even_when_on(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await other_relay(db_session, "node-2")
+    bot.auto_switch = "off"
+    await db_session.commit()
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    s = await stream_of(db_session, t.id)
+    assert TABLE in s.final_text and s.pending_card is not None
+    assert agent.calls == [] and await outcomes(db_session) == []
+
+
+async def test_first_reply_after_a_switch_that_changed_the_model_names_it_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    await db_session.commit()
+    first = await chat_task(db_session, bot, "你好")
+    await run(db_engine, first, FakeRelay("normal"))
+    # 自动切换换了模型之后（换了底座，或目标实例不提供原来的模型），这个会话被标记。
+    await sessions.mark_switch_notice(db_session, bot.id, "codex/demo")
+    await db_session.commit()
+    second = await chat_task(db_session, bot, "接着说")
+    await run(db_engine, second, FakeRelay("normal"))
+    s = await stream_of(db_session, second.id)
+    line = msg("auto_switch_model_changed", model="codex/demo")
+    assert line == "额度原因，已改用 codex/demo 接着处理"
+    assert s.final_text.endswith("\n\n" + line + msg("done_suffix"))
+    third = await chat_task(db_session, bot, "再说")
+    await run(db_engine, third, FakeRelay("normal"))
+    assert line not in (await stream_of(db_session, third.id)).final_text
+
+
+@pytest.mark.usefixtures("assistant_master")
+async def test_limit_notice_in_a_sandboxed_assistant_turn_never_switches(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """个人助理的一轮在沙箱里跑：流里的额度告示可能是沙箱里的进程伪造的，不能凭它换席位。"""
+    from coreman.core.db.models import RelayServer
+    from tests.integration.test_assistant_turn_dispatch import assistant_chat
+
+    bot, task = await assistant_chat(db_session)
+    relay = await db_session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    listed = [seat("default", "a@example.com", active=True), seat(S1, "b@example.com")]
+    provider = relay.model_provider
+    await bring_online(
+        db_session,
+        node,
+        {**node.capabilities, provider: {**node.capabilities[provider], **backend(*listed)}},
+    )
+    # 两个账号都有余量：开轮前不会换。
+    await account_quota(db_session, provider, "a@example.com", used=(40, 40))
+    await account_quota(db_session, provider, "b@example.com")
+    await set_mode(db_session, "on")
+    agent = SeatAgent(listed)
+    monkeypatch.setattr(auto_switch_act, "call_agent", agent)
+    fake = FakeRelay("rate_limit")
+    await run(db_engine, task, fake)
+    assert fake.requests and fake.requests[0]["sandbox"] is True
+    failed = await task_row(db_session, task.id)
+    assert (failed.status, failed.error_code) == ("failed", "rate_limited")
+    # 没有换席位、没有记录、没有另排一轮；这一轮照旧收尾。
+    assert agent.calls == [] and await outcomes(db_session) == []
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, provider) == "default"
+    others = await db_session.execute(select(Task.id).where(Task.id != task.id))
+    assert others.scalars().all() == []
+    s = await stream_of(db_session, task.id)
+    assert s.final_text != msg("auto_switch_continuing")
+
+
+@pytest.mark.parametrize("problem", ["error", "slow"])
+async def test_switch_that_fails_or_is_too_slow_falls_back_to_the_table_and_card(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    problem: str,
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False)
+    await account_quota(db_session, "claude", "b@example.com")
+    idle = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await _creator_identity(db_session, bot)
+
+    async def broken(*args: object, **kwargs: object) -> auto_switch_act.Act:
+        if problem == "error":
+            raise RuntimeError("boom")
+        await asyncio.sleep(0.4)
+        return auto_switch_act.Act("seat")
+
+    monkeypatch.setattr(auto_switch_act, "ensure_capacity", broken)
+    monkeypatch.setattr(auto_switch_act, "TURN_BUDGET_SECONDS", 0.05)
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await asyncio.wait_for(run(db_engine, t, FakeRelay("rate_limit")), timeout=10)
+    # 自动切换没给出结论：和没开时一样，英文告示、额度表、切换卡，一样不少。
+    s = await stream_of(db_session, t.id)
+    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    assert s.pending_card is not None
+    st = await interactions.get_open(
+        db_session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")
+    )
+    assert st is not None and st.state["target_relay_id"] == str(idle.id)
+    queued = await db_session.execute(select(Task.id).where(Task.id != t.id))
+    assert queued.scalars().all() == []
+    await asyncio.sleep(0.5)
+
+
+async def test_continuation_that_cannot_be_queued_falls_back_to_the_table(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(tasks, "enqueue", boom)
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    # 席位换了，但续跑没排上：不能告诉使用者「接着做」，照旧给告示和额度表。
+    assert agent.calls == [("seat-activate", {"seat_id": S1})]
+    s = await stream_of(db_session, t.id)
+    assert s.final_text != msg("auto_switch_continuing") and TABLE in s.final_text
+
+
+async def test_reply_is_delivered_even_when_the_model_notice_cannot_be_read(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    await db_session.commit()
+    first = await chat_task(db_session, bot, "你好")
+    await run(db_engine, first, FakeRelay("normal"))
+    await sessions.mark_switch_notice(db_session, bot.id, "codex/demo")
+    await db_session.commit()
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sessions, "take_switch_notice", boom)
+    second = await chat_task(db_session, bot, "接着说")
+    await run(db_engine, second, FakeRelay("normal"))
+    assert (await task_row(db_session, second.id)).status == "succeeded"
+    s = await stream_of(db_session, second.id)
+    assert s.final_text.endswith(msg("done_suffix")) and "codex/demo" not in s.final_text
