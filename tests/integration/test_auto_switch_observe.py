@@ -65,6 +65,49 @@ async def test_default_mode_records_the_plan_and_changes_nothing_else(
     assert len(await events(db_session)) == 1
 
 
+async def test_employee_that_cannot_be_planned_for_records_nothing(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    await other_relay(db_session, "node-2")
+    bot.workspace_state = "migrating"
+    await db_session.commit()
+    now = datetime.now(UTC)
+    assert not auto_switch.plannable(bot)
+    assert (
+        await auto_switch.observe(
+            db_session,
+            bot,
+            relay_id=relay.id,
+            seat_id=None,
+            trigger="limit_hit",
+            mode="observe",
+            now=now,
+        )
+        is None
+    )
+    assert await events(db_session) == []
+
+
+async def test_ready_employee_with_nowhere_to_go_still_records_an_empty_plan(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    await db_session.commit()
+    assert auto_switch.plannable(bot)
+    row = await auto_switch.observe(
+        db_session,
+        bot,
+        relay_id=relay.id,
+        seat_id=None,
+        trigger="limit_hit",
+        mode="observe",
+        now=datetime.now(UTC),
+    )
+    assert row is not None and row.detail["plan"] == [] and row.tier is None
+    assert len(await events(db_session)) == 1
+
+
 async def test_mode_off_records_nothing(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

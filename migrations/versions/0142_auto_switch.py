@@ -20,11 +20,6 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column(
-        "bots",
-        sa.Column("auto_switch", sa.Text(), nullable=False, server_default=sa.text("'on'")),
-    )
-    op.create_check_constraint("auto_switch", "bots", "auto_switch IN ('on','seat_only','off')")
     op.create_table(
         "runtime_node_links",
         sa.Column("node_a", sa.Uuid(), nullable=False),
@@ -82,12 +77,18 @@ def upgrade() -> None:
     )
     op.create_index("auto_switch_events_bot_idx", "auto_switch_events", ["bot_id", "id"])
     op.create_index("auto_switch_events_created_idx", "auto_switch_events", ["created_at"])
+    # 改 bots 要 ACCESS EXCLUSIVE：放在最后，锁只拿到事务结束为止。
+    op.add_column(
+        "bots",
+        sa.Column("auto_switch", sa.Text(), nullable=False, server_default=sa.text("'on'")),
+    )
+    op.create_check_constraint("auto_switch", "bots", "auto_switch IN ('on','seat_only','off')")
 
 
 def downgrade() -> None:
+    op.drop_constraint("auto_switch", "bots", type_="check")
+    op.drop_column("bots", "auto_switch")
     op.drop_index("auto_switch_events_created_idx", table_name="auto_switch_events")
     op.drop_index("auto_switch_events_bot_idx", table_name="auto_switch_events")
     op.drop_table("auto_switch_events")
     op.drop_table("runtime_node_links")
-    op.drop_constraint("auto_switch", "bots", type_="check")
-    op.drop_column("bots", "auto_switch")
