@@ -706,7 +706,8 @@ class CronRunHandler:
             if task.cancel_requested_at is not None:
                 status, error, reply, detail = "failed", "cancelled", "", None
             if error == RATE_LIMITED_CODE and execution_relay_id is not None:
-                # 撞限也是一次观测：给这台实例当前席位的账号记下「已用完」。_consume 不带回流里的席位帧，按收尾时的当前席位记。
+                # 撞限也是一次观测：给这台实例当前席位的账号记下「已用完」。
+                # _consume 不带回流里的席位帧，所以按收尾时的当前席位记。
                 await note_limit_hit(session, execution_relay_id, None)
             if asked is not None and not asked_id and asked.status == "pending":
                 # 这次执行登记了求助：干净交接后才发出问题，推送内容换成等待说明。

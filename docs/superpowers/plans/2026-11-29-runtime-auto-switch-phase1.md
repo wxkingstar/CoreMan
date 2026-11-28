@@ -8,7 +8,7 @@
 
 **Tech Stack:** Python 3.12 + SQLAlchemy（异步）+ Alembic + FastAPI + pytest；运行时守护进程（`runtime_daemon/`，纯 Python）；Vue 3 + TypeScript + vitest；PostgreSQL。
 
-**Spec:** `docs/superpowers/specs/2026-11-28-runtime-auto-switch.md`（§4「额度按账号记」，§2 问题 16～19，§12 第 1 期）。阶段决定见 `.superpowers/auto-switch/phase-1-brief.md`；两者不一致时以后者为准。
+**Spec:** `docs/superpowers/specs/2026-11-28-runtime-auto-switch.md`（§4「额度按账号记」，§2 问题 16～19，§12 第 1 期）。阶段决定见阶段决定说明（不入库）；两者不一致时以后者为准。
 
 ## Global Constraints
 
@@ -16,17 +16,17 @@
 - 只做本计划列出的改动，不顺手改相邻代码、注释、格式。
 - 注释和面向用户的文字用中文，写法跟周围代码一致；`CHANGELOG.md` 的 `[Unreleased]` 条目用英文，跟相邻条目一致。
 - 分支 `feat/runtime-auto-switch-p1` 已检出。不切分支、不 push、不 rebase、不碰 `git stash`、不开 PR。
-- 每次跑测试前，先按 `.superpowers/auto-switch/context.md` 的「Running checks」设置环境变量：`TEST_DATABASE_URL`、`PYTEST_XDIST_WORKER=asw`、`COREMAN_CONFIG_DIR`，三个都要（不设 `COREMAN_CONFIG_DIR` 时命令行测试会连到真实服务器）。然后 `uv run pytest <测试文件> -q`。不要加 `-n`，不要跑整个测试集（约 25 分钟，CI 会跑），只跑每个任务列出的文件。
+- 每次跑测试前，先按执行环境说明（不入库）里的「Running checks」设置环境变量：`TEST_DATABASE_URL`、`PYTEST_XDIST_WORKER=asw`、`COREMAN_CONFIG_DIR`，三个都要（不设 `COREMAN_CONFIG_DIR` 时命令行测试会连到真实服务器）。然后 `uv run pytest <测试文件> -q`。不要加 `-n`，不要跑整个测试集（约 25 分钟，CI 会跑），只跑每个任务列出的文件。
 - 静态检查：`uv run ruff check <改过的 Python 文件>`、`uv run ruff format --check <改过的 Python 文件>`、`uv run mypy coreman`。
 - 前端（`web/`）：`cd web && npx vitest run <spec 文件> && npx eslint <改过的文件>`，再 `cd ..`。`web/node_modules` 不存在时先在 `web/` 下执行一次 `npm ci`。
-- 迁移只增不减，开头保留 `op.execute("SET LOCAL lock_timeout = '5s'")`，上一个版本的代码不读新表也能跑。建迁移前先执行 `ls migrations/versions | tail -3` 和 `git ls-tree --name-only origin/main migrations/versions/ | tail -3`，本计划按最新是 `0139` 写；编号已被占用时顺延，并同步改 `revision` / `down_revision` 和文件名。
+- 迁移只增不减，开头保留 `op.execute("SET LOCAL lock_timeout = '5s'")`，上一个版本的代码不读新表也能跑。建迁移前先执行 `ls migrations/versions | tail -3` 和 `git ls-tree --name-only origin/main migrations/versions/ | tail -3`，本计划按最新是 `0140` 写；编号已被占用时顺延，并同步改 `revision` / `down_revision` 和文件名。
 - 表与列（准确名称）：表 `runtime_accounts`，主键 `(provider, account)`；列 `plan_type`、`five_hour_used_pct`、`five_hour_resets_at`、`five_hour_observed_at`、`seven_day_used_pct`、`seven_day_resets_at`、`seven_day_observed_at`、`probed_at`、`observation`（JSONB，结构同 `relay_servers.quota_observation`）、`exhausted_until`、`last_limit_hit_at`、`updated_at`。`account` 是记额度用的键：Claude、Codex 是小写邮箱（`casefold`）；OpenCode 节点只报服务商名，键按席位区分，写成 `<节点报的服务商名>#<节点 id>:<席位 id>`（整体小写），每个 OpenCode 席位是一个独立的账号。给人看的账号（界面、接口的 `account`、命令行）不带节点和席位：Claude、Codex 是小写邮箱，OpenCode 仍是节点报的服务商名。
 - `relay_servers.seat_quotas` 这一列保留、不再写入（移除席位时照旧删掉对应的键）；接口继续返回它。
 - 节点侧的能力标志：`seat_quota_probe_v1`（Claude、Codex 声明为 `True`，OpenCode 为 `False`）。节点操作名：`seat-quota-probe`（参数 `seat_id`）。平台对没有声明的节点不发这个操作；不带 `seat_id` 的额度上报一律按当前席位处理。
 - 数值约定：撞限后「是哪个窗口用完了」按用量 ≥ 90% 判断；看不出来时 30 分钟后再试。
 - 加锁顺序（所有事务一致）：账号行（多行时按账号排序）→ 实例行（按 id）。不要在已经持有实例行锁之后再去锁账号行。
 - 本期没有新的平台设置，也没有新的服务端文案键。
-- 提交：用 Write 工具把提交说明写进 `.superpowers/auto-switch/commit-msg.txt`（已被 `.gitignore` 忽略），共三行——第一行是任务给出的主题，第二行空，第三行 `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`——再执行 `git commit -F .superpowers/auto-switch/commit-msg.txt`。`git add` 只按路径加自己改过的文件，不用 `git add -A` / `git add .`。
+- 提交：用 Write 工具把提交说明写进一个不入库的临时文件，共三行——第一行是任务给出的主题，第二行空，第三行 `Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>`——再执行 `git commit -F <提交说明临时文件>`。`git add` 只按路径加自己改过的文件，不用 `git add -A` / `git add .`。
 - 计划里的行号可能过时：按引用的原文定位代码。已有用例只因为断言了本任务有意改掉的行为而失败时，改那一处断言并在汇报里列出；其它失败要查原因，不改断言。
 
 ## Planner rulings
@@ -50,7 +50,7 @@
 
 | 文件 | 任务 | 改什么 |
 |---|---|---|
-| `migrations/versions/0140_runtime_accounts.py` | 1 | 新表 |
+| `migrations/versions/0141_runtime_accounts.py` | 1 | 新表 |
 | `coreman/core/db/models/relay.py`、`coreman/core/db/models/__init__.py` | 1 | `RuntimeAccount` 模型 |
 | `tests/conftest.py` | 1 | 用例之间清空新表 |
 | `coreman/core/relay/accounts.py`（新） | 1～5 | 席位 → 账号、账号行的读写与投影、撞限、换席位、席位额度视图 |
@@ -73,7 +73,7 @@
 额度属于账号，但现在没有地方按账号存。先建表、模型，再加一个把「节点 + AI + 席位」解析成账号的函数；这一步不改任何现有行为。
 
 **Files:**
-- Create: `migrations/versions/0140_runtime_accounts.py`
+- Create: `migrations/versions/0141_runtime_accounts.py`
 - Modify: `coreman/core/db/models/relay.py`（文件末尾）
 - Modify: `coreman/core/db/models/__init__.py`
 - Modify: `tests/conftest.py`（`BUSINESS_TABLES`）
@@ -223,7 +223,7 @@ Expected: 两个文件都在收集阶段报错（`ModuleNotFoundError: coreman.c
 
 - [ ] **Step 4: 迁移**
 
-先确认编号：`ls migrations/versions | tail -3` 与 `git ls-tree --name-only origin/main migrations/versions/ | tail -3` 的最后一个都应是 `0139_chat_session_lineage.py`。新建 `migrations/versions/0140_runtime_accounts.py`：
+先确认编号：`ls migrations/versions | tail -3` 与 `git ls-tree --name-only origin/main migrations/versions/ | tail -3` 的最后一个都应是 `0140_model_catalog_antigravity.py`。新建 `migrations/versions/0141_runtime_accounts.py`：
 
 ```python
 """`runtime_accounts`: usage quota kept per signed-in account (provider + account).
@@ -241,8 +241,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.dialects import postgresql
 
-revision = "0140"
-down_revision = "0139"
+revision = "0141"
+down_revision = "0140"
 branch_labels = None
 depends_on = None
 
@@ -420,7 +420,7 @@ def seat_ref(node: RuntimeNode | None, provider: str, seat_id: str | None) -> Se
 Run: `uv run pytest tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py tests/integration/test_migrations.py tests/unit/test_migration_rules.py -q`
 Expected: 全部 PASS（其中 `test_models_match_migrations` 证明模型与迁移一致）。
 
-Run: `uv run ruff check coreman/core/relay/accounts.py coreman/core/db/models migrations/versions/0140_runtime_accounts.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py tests/conftest.py && uv run ruff format --check coreman/core/relay/accounts.py coreman/core/db/models migrations/versions/0140_runtime_accounts.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py && uv run mypy coreman`
+Run: `uv run ruff check coreman/core/relay/accounts.py coreman/core/db/models migrations/versions/0141_runtime_accounts.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py tests/conftest.py && uv run ruff format --check coreman/core/relay/accounts.py coreman/core/db/models migrations/versions/0141_runtime_accounts.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py && uv run mypy coreman`
 Expected: 无报错。
 
 - [ ] **Step 9: Commit**
@@ -428,8 +428,8 @@ Expected: 无报错。
 提交说明主题：`feat(runtime): 新增按账号记额度的表与席位到账号的解析`
 
 ```bash
-git add migrations/versions/0140_runtime_accounts.py coreman/core/db/models/relay.py coreman/core/db/models/__init__.py coreman/core/relay/accounts.py tests/conftest.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git add migrations/versions/0141_runtime_accounts.py coreman/core/db/models/relay.py coreman/core/db/models/__init__.py coreman/core/relay/accounts.py tests/conftest.py tests/unit/test_runtime_accounts.py tests/api/test_runtime_accounts.py
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -1004,7 +1004,7 @@ Expected: 无报错。
 
 ```bash
 git add coreman/core/relay/accounts.py coreman/core/relay/quota.py tests/api/test_runtime_accounts.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -1395,7 +1395,7 @@ Expected: 无报错。
 
 ```bash
 git add coreman/core/relay/accounts.py coreman/core/relay/quota.py coreman/runtime/worker/chat/finalize.py coreman/runtime/worker/cron_handler.py tests/api/test_runtime_accounts.py tests/integration/test_rate_limit_switch.py tests/integration/test_cron_handler.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -1697,7 +1697,7 @@ Expected: 无报错。
 
 ```bash
 git add coreman/core/relay/accounts.py coreman/api/routers/runtime_seats.py tests/api/test_runtime_seats.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -2138,7 +2138,7 @@ Expected: 无报错。
 
 ```bash
 git add coreman/core/relay/accounts.py coreman/api/routers/runtime_seats.py coreman/api/routers/relay_servers.py coreman/api/routers/runtime_nodes.py coreman/admin_cli/runtimes.py tests/api/test_runtime_seats.py tests/api/test_admin_cli_runtimes.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -2653,7 +2653,7 @@ Expected: 无报错。（Go 驱动没有改动，不用跑 `go test`。）
 
 ```bash
 git add runtime_daemon/agent.py runtime_daemon/daemon.py runtime_daemon/README.md tests/unit/test_runtime_seats.py tests/unit/test_runtime_daemon_health.py tests/unit/test_runtime_daemon_assistant.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -2969,7 +2969,7 @@ Expected: 无报错。
 
 ```bash
 git add coreman/core/relay/seat_probe.py coreman/core/relay/agent_client.py coreman/api/routers/runtime_protocol.py coreman/api/routers/runtime_seats.py coreman/admin_cli/runtimes.py tests/api/test_runtime_seats.py tests/api/test_admin_cli_runtimes.py
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -3272,7 +3272,7 @@ Expected: vitest 全部 PASS；`vue-tsc` 与 `eslint` 无报错。
 
 ```bash
 git add web/src/api/runtimeNodes.ts web/src/api/types.ts web/src/components/RuntimeSeatsDialog.vue web/src/i18n/zh.ts web/src/i18n/en.ts web/src/i18n/ja.ts web/tests/RuntimeSeatsDialog.spec.ts
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
@@ -3293,7 +3293,7 @@ git commit -F .superpowers/auto-switch/commit-msg.txt
 `CHANGELOG.md` 的 `## [Unreleased]` 下，`### Added` 标题之后的第一条之前加一条：
 
 ```markdown
-- Runtime quota is now kept per signed-in account instead of per runtime instance. A new table, `runtime_accounts` (provider + lower-cased account; migration `0140`), holds the 5-hour and 7-day windows with their observation times, the plan, and `exhausted_until`. Every quota report is resolved to the account of the seat it came from (reports without a seat id count as the active seat, as before) and written to that account, including reports for a seat that is not the active one; the instance columns (`rate_limit_*`, `quota_observation`) stay and are refreshed from the account row on every instance whose active seat is that account, so the same account on two nodes always shows the same numbers and everything that reads the instance columns (the quota table in chat, the switch dialog, idle-server picking, API-task quota waits) is unchanged. A turn that ends as rate limited marks its account exhausted until the soonest future reset among windows at 90% or more, or for 30 minutes when no window explains it; a later observation with both windows under 90% clears it. Switching seats now replaces the instance's quota with the new seat's account in the same transaction (empty when that account has not been observed yet) instead of swapping per-seat snapshots; `relay_servers.seat_quotas` is no longer written. In the admin console's seat dialog, in `GET /api/admin/runtime-nodes` (each seat has a `quota`) and in `coreman runtimes seats`, every seat shows its account's current quota and observation time, with "used up, back around …" when the account is known to be exhausted; instances also return the active seat's `account` and `plan_type`. OpenCode only reports a provider name, so each OpenCode seat is its own account (keyed by provider name, node and seat) while the name shown stays the provider name. Nothing is backfilled: account rows appear with the first report after the upgrade and continue from the numbers the instance already had. See `docs/features/runtime-auto-switch.md`.
+- Runtime quota is now kept per signed-in account instead of per runtime instance. A new table, `runtime_accounts` (provider + lower-cased account; migration `0141`), holds the 5-hour and 7-day windows with their observation times, the plan, and `exhausted_until`. Every quota report is resolved to the account of the seat it came from (reports without a seat id count as the active seat, as before) and written to that account, including reports for a seat that is not the active one; the instance columns (`rate_limit_*`, `quota_observation`) stay and are refreshed from the account row on every instance whose active seat is that account, so instances on the same account are kept in step and everything that reads the instance columns (the quota table in chat, the switch dialog, idle-server picking, API-task quota waits) is unchanged. A turn that ends as rate limited marks its account exhausted until the soonest future reset among windows at 90% or more, or for 30 minutes when no window explains it; a later observation with both windows under 90% clears it. Switching seats now replaces the instance's quota with the new seat's account in the same transaction (empty when that account has not been observed yet) instead of swapping per-seat snapshots; `relay_servers.seat_quotas` is no longer written. In the admin console's seat dialog, in `GET /api/admin/runtime-nodes` (each seat has a `quota`) and in `coreman runtimes seats`, every seat shows its account's current quota and observation time, with "used up, back around …" when the account is known to be exhausted; instances also return the active seat's `account` and `plan_type`. OpenCode only reports a provider name, so each OpenCode seat is its own account (keyed by provider name, node and seat) while the name shown stays the provider name. Nothing is backfilled: account rows appear with the first report after the upgrade and continue from the numbers the instance already had. See `docs/features/runtime-auto-switch.md`.
 - Standby seats can have their quota read (needs runtime nodes upgraded; nodes declare `seat_quota_probe_v1`). Codex nodes read the limits of every signed-in seat during the hourly probe and report each with its seat id. For any Claude or Codex seat, "Refresh quota" in the seat dialog, `POST /api/admin/runtime-nodes/{node}/{provider}/seats/{seat}/quota-probe` and `coreman runtimes seat-probe <node> <provider> <seat>` read it on demand: Codex through the limits endpoint, Claude by sending one minimal request as that seat (it uses a very small amount of quota), without changing the active seat. OpenCode has no quota data. Nodes that have not been upgraded keep working; the action is not offered for them.
 ```
 
@@ -3338,7 +3338,7 @@ git commit -F .superpowers/auto-switch/commit-msg.txt
 
 ### 升级说明
 
-- 数据库迁移 `0140` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
+- 数据库迁移 `0141` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
 - 不回填数据：升级后每个账号在第一次上报时建记录，并从实例上已有的数字接着算；升级前按席位存下的快照，在对应账号有新观测之前仍会显示。
 - `relay_servers.seat_quotas` 一列保留但不再写入。
 - 接口：`GET /api/admin/runtime-nodes` 的每个席位多一项 `quota`，实例多 `account`、`plan_type`；新增 `POST /api/admin/runtime-nodes/{节点}/{AI}/seats/{席位}/quota-probe`（平台管理员、AI 委员会，记审计 `runtime.seat_quota_probe`）。
@@ -3415,7 +3415,7 @@ git diff main...HEAD -U0 | grep '^+' | grep -n -E '/(Users|home)/[a-z]'
 
 ```bash
 git add CHANGELOG.md docs/features/runtime-auto-switch.md docs/features/runtime-seats.md docs/admin-cli.md
-git commit -F .superpowers/auto-switch/commit-msg.txt
+git commit -F <提交说明临时文件>
 ```
 
 ---
