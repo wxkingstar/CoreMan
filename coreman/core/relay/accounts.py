@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
@@ -21,6 +21,9 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.logging import get_logger
+
+log = get_logger(__name__)
 
 # 一份额度状态的六项，键名就是实例上的列名：账号行与实例行用同一套规则合并上报。
 QUOTA_FIELDS = (
@@ -31,6 +34,12 @@ QUOTA_FIELDS = (
     "rate_limit_probed_at",
     "quota_observation",
 )
+
+
+# 撞限后按哪些窗口估恢复时间：用量到这个百分比的窗口才算「是它用完了」。
+EXHAUSTED_PCT = Decimal("90")
+# 撞了限但看不出是哪个窗口：过这么久再试。
+RETRY_AFTER = timedelta(minutes=30)
 
 
 @dataclass(frozen=True)
@@ -172,3 +181,65 @@ async def instances_on(
         stmt = stmt.where(RelayServer.id.in_(among))
     rows = await session.execute(stmt)
     return [rid for rid, node in rows if seat_ref(node, provider, None).account == account]
+
+
+def exhausted_until(account: RuntimeAccount, now: datetime) -> datetime:
+    """撞限后预计恢复的时间：用量到 90% 的窗口里最早的那个未来重置时间；看不出来就半小时后再试。"""
+    resets = [
+        reset
+        for used, reset in (
+            (account.five_hour_used_pct, account.five_hour_resets_at),
+            (account.seven_day_used_pct, account.seven_day_resets_at),
+        )
+        if used is not None and used >= EXHAUSTED_PCT and reset is not None and reset > now
+    ]
+    return min(resets) if resets else now + RETRY_AFTER
+
+
+def clear_if_recovered(account: RuntimeAccount) -> None:
+    """撞限之后的观测显示两个窗口都低于 90%：不再算用完。只有一个窗口有数、或数值是撞限之前
+    观测到的，都不清，等 `exhausted_until` 自己过期。上游明确不适用的窗口不拦着。"""
+    if account.exhausted_until is None:
+        return
+    hit = account.last_limit_hit_at
+    windows = (account.observation or {}).get("windows") or {}
+    for name, used, observed in (
+        ("five_hour", account.five_hour_used_pct, account.five_hour_observed_at),
+        ("seven_day", account.seven_day_used_pct, account.seven_day_observed_at),
+    ):
+        if (windows.get(name) or {}).get("applicability") == "not_applicable":
+            continue
+        if used is None or used >= EXHAUSTED_PCT or observed is None:
+            return
+        if hit is not None and observed <= hit:
+            return
+    account.exhausted_until = None
+
+
+async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: str | None) -> None:
+    """一轮撞了限：给跑这一轮的席位的账号记下「已用完」和预计恢复时间。
+
+    撞限也是一次观测，OpenCode 和只有 7 天窗口的账号靠它才有「已用完」状态。解析不出账号就不记；
+    任何一步出错只记日志，不让这一轮的收尾失败（在保存点里做，出错只回滚这一步）。
+    """
+    try:
+        async with session.begin_nested():
+            relay = await session.get(RelayServer, relay_id)
+            if relay is None:
+                return
+            node = (
+                await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+                if relay.runtime_node_id
+                else None
+            )
+            ref = seat_ref(node, relay.model_provider, seat_id)
+            account = (await lock(session, relay.model_provider, [ref.account])).get(ref.account)
+            if account is None:
+                return
+            now = datetime.now(UTC)
+            account.exhausted_until = exhausted_until(account, now)
+            account.last_limit_hit_at = now
+            account.updated_at = now
+            await session.flush()
+    except Exception:
+        log.warning("runtime_account_limit_hit_not_recorded", relay_id=str(relay_id), exc_info=True)

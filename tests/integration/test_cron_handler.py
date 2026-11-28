@@ -393,3 +393,28 @@ async def test_rate_limit_notice_fails_the_run_instead_of_being_pushed_as_the_re
     assert item is not None
     pushed = item.payload["markdown"]
     assert "运行时额度用完" in pushed and "hit your limit" not in pushed
+
+
+async def test_rate_limited_run_marks_the_seat_account_exhausted(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+
+    now = datetime.now(UTC)
+    await job(db_session, now, target_chats=["test-group"])
+    relay = await db_session.scalar(select(RelayServer))
+    assert relay is not None
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        relay.model_provider: {"installed": True, "login": "ready", "account": "cron@example.com"}
+    }
+    await db_session.commit()
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = FakeRelay("rate_limit")
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    await CronRunHandler().run(ctx)
+    row = await db_session.get(RuntimeAccount, (relay.model_provider, "cron@example.com"))
+    assert row is not None and row.last_limit_hit_at is not None
+    assert row.exhausted_until is not None and row.exhausted_until > now

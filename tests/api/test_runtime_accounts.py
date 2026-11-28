@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RuntimeAccount
+from coreman.core.relay import accounts
 from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.fakes.runtime_node import add_node, add_node_relay
 
@@ -162,3 +163,114 @@ async def test_failed_read_stays_on_the_reporting_instance(db_session):
     assert b.quota_observation["read_status"] == "observed"
     row = await account(db_session, "ops@example.com")
     assert row is not None and row.observation["read_status"] == "observed"
+
+
+async def test_limit_hit_marks_the_account_exhausted_until_the_window_resets(db_session):
+    relay = await relay_on(db_session, "a", caps("a@example.com"))
+    now = datetime.now(UTC)
+    reset = now + timedelta(hours=2)
+    await save_quota(
+        db_session,
+        relay.id,
+        Quota(
+            observed_at=now - timedelta(seconds=5),
+            five_hour=QuotaWindow(used_percentage=100, resets_at=reset),
+            seven_day=QuotaWindow(used_percentage=40, resets_at=now + timedelta(days=3)),
+        ),
+    )
+    await accounts.note_limit_hit(db_session, relay.id, None)
+    row = await account(db_session, "a@example.com")
+    assert row is not None and row.exhausted_until == reset
+    assert row.last_limit_hit_at is not None and row.last_limit_hit_at >= now
+    # 撞限之前观测到的数值再报一次（驱动缓存），不算恢复。
+    await save_quota(
+        db_session,
+        relay.id,
+        Quota(
+            observed_at=now - timedelta(seconds=1),
+            five_hour=QuotaWindow(used_percentage=10),
+            seven_day=QuotaWindow(used_percentage=40),
+        ),
+    )
+    row = await account(db_session, "a@example.com")
+    assert row is not None and row.exhausted_until == reset
+    # 撞限之后观测到两个窗口都低于 90%：清掉。
+    await save_quota(
+        db_session,
+        relay.id,
+        Quota(
+            observed_at=datetime.now(UTC),
+            five_hour=QuotaWindow(used_percentage=3),
+            seven_day=QuotaWindow(used_percentage=41),
+        ),
+    )
+    row = await account(db_session, "a@example.com")
+    assert row is not None and row.exhausted_until is None and row.last_limit_hit_at is not None
+
+
+async def test_limit_hit_without_a_window_to_blame_retries_in_half_an_hour(db_session):
+    relay = await relay_on(db_session, "a", caps("a@example.com"))
+    before = datetime.now(UTC)
+    await accounts.note_limit_hit(db_session, relay.id, None)
+    row = await account(db_session, "a@example.com")
+    assert row is not None and row.exhausted_until is not None
+    assert timedelta(minutes=29) < row.exhausted_until - before < timedelta(minutes=31)
+    # 只有一个窗口有数：不清，等它自己过期。
+    await save_quota(
+        db_session,
+        relay.id,
+        Quota(observed_at=datetime.now(UTC), seven_day=QuotaWindow(used_percentage=5)),
+    )
+    row = await account(db_session, "a@example.com")
+    assert row is not None and row.exhausted_until is not None
+
+
+async def test_limit_hit_on_a_standby_seat_and_unknown_accounts(db_session):
+    relay = await relay_on(db_session, "a", caps("a@example.com", "b@example.com"))
+    await accounts.note_limit_hit(db_session, relay.id, SEAT)
+    assert (await account(db_session, "b@example.com")).exhausted_until is not None
+    assert await account(db_session, "a@example.com") is None
+    plain = await add_node_relay(db_session, name="plain", provider="codex")
+    await accounts.note_limit_hit(db_session, plain.id, None)
+    assert await account_keys(db_session) == {("codex", "b@example.com")}
+
+
+async def test_limit_hit_on_one_opencode_seat_leaves_other_seats_and_nodes_alone(db_session):
+    def opencode(active: str = "default") -> dict:
+        seats = [
+            {"id": "default", "account": "opencode-go", "login": "ready"},
+            {"id": SEAT, "account": "opencode-go", "login": "ready"},
+        ]
+        return {
+            "opencode": {
+                "installed": True,
+                "login": "ready",
+                "account": "opencode-go",
+                "seats": [{**s, "active": s["id"] == active} for s in seats],
+            }
+        }
+
+    one = await add_node(db_session, name="a", capabilities=opencode())
+    other = await add_node(db_session, name="b", capabilities=opencode())
+    relay = await add_node_relay(db_session, node=one, provider="opencode")
+    await add_node_relay(db_session, node=other, provider="opencode")
+    await accounts.note_limit_hit(db_session, relay.id, None)
+    # 同名的服务商，只有撞限的那个席位算用完：键里带着节点和席位。
+    rows = (await db_session.scalars(select(RuntimeAccount))).all()
+    assert [(r.provider, r.account) for r in rows] == [
+        ("opencode", f"opencode-go#{one.id}:default")
+    ]
+    assert rows[0].exhausted_until is not None
+    assert accounts.seat_ref(one, "opencode", SEAT).account != rows[0].account
+    assert accounts.seat_ref(other, "opencode", None).account != rows[0].account
+
+
+async def test_limit_hit_recording_failure_is_swallowed(db_session, monkeypatch):
+    relay = await relay_on(db_session, "a", caps("a@example.com"))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(accounts, "lock", boom)
+    await accounts.note_limit_hit(db_session, relay.id, None)
+    assert await account_keys(db_session) == set()

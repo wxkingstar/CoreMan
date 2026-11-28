@@ -124,6 +124,7 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
     if merged is None:
         return
     accounts.store(account, {**state, **merged}, now)
+    accounts.clear_if_recovered(account)
     await session.flush()
     for peer_id in await accounts.instances_on(session, provider, account.account, among=peers):
         peer = locked.get(peer_id)

@@ -61,6 +61,7 @@ from coreman.core.prompting import (
     sanitize_user_input,
 )
 from coreman.core.prompting.rich_cards import rich_cards_prompt, with_reply_images
+from coreman.core.relay.accounts import note_limit_hit
 from coreman.core.relay.client import ChatRequest, IncompleteResultError, RelayError
 from coreman.core.relay.models import backend_of
 from coreman.core.relay.sse import (
@@ -704,6 +705,9 @@ class CronRunHandler:
                 return
             if task.cancel_requested_at is not None:
                 status, error, reply, detail = "failed", "cancelled", "", None
+            if error == RATE_LIMITED_CODE and execution_relay_id is not None:
+                # 撞限也是一次观测：给这台实例当前席位的账号记下「已用完」。
+                await note_limit_hit(session, execution_relay_id, None)
             if asked is not None and not asked_id and asked.status == "pending":
                 # 这次执行登记了求助：干净交接后才发出问题，推送内容换成等待说明。
                 if status == "success":

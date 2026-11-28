@@ -484,3 +484,50 @@ async def test_answer_quoting_the_limit_phrase_stays_successful(
     await run(db_engine, t, FakeRelay("quotes_limit"))
     task = await db_session.get(Task, t.id, populate_existing=True)
     assert task is not None and task.status == "succeeded" and task.error_code is None
+
+
+async def test_rate_limited_turn_marks_the_seat_account_exhausted(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import RuntimeAccount
+
+    bot, relay, _ = await seed_bot(db_session)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        "claude": {"installed": True, "login": "ready", "account": "Seat@Example.com"}
+    }
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "先正常跑一轮", sender="nobody")
+    await run(db_engine, t, FakeRelay("normal"))
+    row = await db_session.get(RuntimeAccount, ("claude", "seat@example.com"))
+    assert row is None or row.exhausted_until is None
+    before = datetime.now(UTC)
+    t = await chat_task(db_session, bot, "跑一下", sender="nobody")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    row = await db_session.get(
+        RuntimeAccount, ("claude", "seat@example.com"), populate_existing=True
+    )
+    assert row is not None and row.last_limit_hit_at is not None
+    assert row.last_limit_hit_at >= before
+    # 没有哪个窗口到 90%：半小时后再试。
+    assert row.exhausted_until is not None
+    assert timedelta(minutes=29) < row.exhausted_until - before < timedelta(minutes=31)
+
+
+async def test_failing_limit_hit_hook_does_not_fail_the_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.db.models import Task
+    from coreman.core.relay import accounts
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    # 钩子里的账号加锁出错：只记日志，这一轮照常收尾。
+    monkeypatch.setattr(accounts, "lock", boom)
+    bot, _, _ = await seed_bot(db_session)
+    t = await chat_task(db_session, bot, "跑一下", sender="nobody")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    task = await db_session.get(Task, t.id, populate_existing=True)
+    assert task is not None and task.status == "failed" and task.error_code == "rate_limited"
