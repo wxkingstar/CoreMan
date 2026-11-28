@@ -128,6 +128,9 @@ ENTITY_SELECTS = {
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
+    # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
+    "coreman/core/bots/auto_switch_act.py": 2,
     # 取消群承接任务：按明文载荷键 api_task_id 找群主会话里它的续接轮；群承接不用于个人助理
     "coreman/core/api_tasks/control.py": 1,
     # 群承接任务的写操作：按明文载荷键 api_task_id 筛群主会话里的轮次；群承接不用于个人助理

@@ -130,6 +130,42 @@ class CronRunHandler:
             return
         await self._run(ctx)
 
+    @staticmethod
+    def _unavailable(
+        ctx: TaskContext,
+        resuming: bool,
+        job: CronJob,
+        bot: Bot,
+        actor: User,
+        run: CronRun,
+    ) -> bool:
+        """这次执行该被拒（任务、员工、执行人或执行记录已不可用；四者都已读到）。"""
+        return (
+            # 续跑属于已经开始的那次执行：一次性任务跑完即停用、任务到期都不拦它。
+            (not resuming and not job.enabled)
+            or job.bot_id != ctx.task.bot_id
+            or job.running_task_id != ctx.task.id
+            or not bot.enabled
+            or run.status != "running"
+            or run.executed_by != actor.id
+            or (not resuming and job.expires_at is not None and job.expires_at <= utcnow())
+        )
+
+    async def _will_run(self, ctx: TaskContext) -> bool:
+        """这次执行确定要往下走（不会因任务停用、过期、执行人不在而被拒）：换运行时或排队等额度
+        只为会真的执行的任务做。读不出来按「不确定」处理，照常往下走让原有检查去拒。"""
+        try:
+            async with ctx.session_factory() as session:
+                job = await session.get(CronJob, uuid.UUID(ctx.task.payload["cron_job_id"]))
+                bot = await session.get(Bot, ctx.task.bot_id)
+                actor = await session.get(User, ctx.task.user_id) if ctx.task.user_id else None
+                run = await session.scalar(select(CronRun).where(CronRun.task_id == ctx.task.id))
+                if job is None or bot is None or actor is None or run is None:
+                    return False
+                return not self._unavailable(ctx, False, job, bot, actor, run)
+        except Exception:  # noqa: BLE001
+            return False
+
     async def _wait_for_capacity(self, ctx: TaskContext) -> bool:
         """执行前：员工当前席位的账号已知用完就先换运行时（全平台自动切换为「开」时才做）。
 
@@ -141,6 +177,8 @@ class CronRunHandler:
         payload = ctx.task.payload
         if payload.get("human_collaboration_id") or payload.get("approval_external_id"):
             # 续跑要回到原执行的会话，不在这里换。
+            return False
+        if not await self._will_run(ctx):
             return False
         now = utcnow()
         switches = int(payload.get(SWITCHES_KEY) or 0)
@@ -156,15 +194,17 @@ class CronRunHandler:
         )
         if act.kind not in ("relay", "wait"):
             return False
+        since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
+        if now - since > auto_switch_act.WAIT_MAX:
+            return False
+        patch: dict[str, Any] = {WAIT_SINCE_KEY: since.isoformat()}
         if act.kind == "relay":
             seconds = auto_switch_act.RELAY_WAIT_SECONDS
-            patch: dict[str, Any] = {SWITCHES_KEY: switches + (1 if act.started else 0)}
+            patch[SWITCHES_KEY] = switches + (1 if act.started else 0)
         else:
-            since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
-            if act.resume_at is None or now - since > auto_switch_act.WAIT_MAX:
+            if act.resume_at is None:
                 return False
             seconds = (act.resume_at - now).total_seconds()
-            patch = {WAIT_SINCE_KEY: since.isoformat()}
         try:
             async with ctx.session_factory() as session:
                 deferred = await tasks.defer(session, ctx.task.id, seconds=seconds)
@@ -299,17 +339,10 @@ class CronRunHandler:
                 run = await session.scalar(select(CronRun).where(CronRun.task_id == ctx.task.id))
                 if (
                     job is None
-                    # 续跑属于已经开始的那次执行：一次性任务跑完即停用、任务到期都不拦它。
-                    or (not resuming and not job.enabled)
-                    or job.bot_id != ctx.task.bot_id
-                    or job.running_task_id != ctx.task.id
                     or bot is None
-                    or not bot.enabled
                     or actor is None
                     or run is None
-                    or run.status != "running"
-                    or run.executed_by != actor.id
-                    or (not resuming and job.expires_at is not None and job.expires_at <= utcnow())
+                    or self._unavailable(ctx, resuming, job, bot, actor, run)
                 ):
                     raise ApiError(403, 403, "job_or_actor_unavailable")
                 if is_assistant(bot):
@@ -567,7 +600,7 @@ class CronRunHandler:
             status, error = "failed", "timeout"
         except Exception as exc:
             status, error = "failed", type(exc).__name__
-        await self._finish(
+        limit_recorded = await self._finish(
             ctx,
             status,
             reply,
@@ -581,7 +614,7 @@ class CronRunHandler:
             detail=detail,
             seat_id=execution_seat_id,
         )
-        if error == RATE_LIMITED_CODE and execution_relay_id is not None:
+        if limit_recorded and execution_relay_id is not None:
             await self._after_limit_hit(ctx, execution_relay_id, execution_seat_id)
 
     async def _personal_tools(
@@ -782,8 +815,10 @@ class CronRunHandler:
         *,
         detail: str | None = None,
         seat_id: str | None = None,
-    ) -> None:
+    ) -> bool:
+        """收尾；返回这次是否把执行记成了撞限失败（提前返回、被取消的都不算）。"""
         unlogged: ChatLogEntry | None = None
+        limited = False
         async with ctx.session_factory() as session:
             # 求助账本先于 job 加锁，与收取答复、调度看护同一锁序（账本 → job → task → run）。
             asked_id = ctx.task.payload.get("human_collaboration_id")
@@ -814,13 +849,14 @@ class CronRunHandler:
                 or run is None
                 or run.status != "running"
             ):
-                return
+                return False
             if task.cancel_requested_at is not None:
                 status, error, reply, detail = "failed", "cancelled", "", None
             if error == RATE_LIMITED_CODE and execution_relay_id is not None:
                 # 撞限也是一次观测：给跑这次执行的席位的账号记下「已用完」。
                 # _consume 不带回流里的席位帧，所以按开始执行时的当前席位记（`seat_id`）。
                 await note_limit_hit(session, execution_relay_id, seat_id)
+                limited = True
             if asked is not None and not asked_id and asked.status == "pending":
                 # 这次执行登记了求助：干净交接后才发出问题，推送内容换成等待说明。
                 if status == "success":
@@ -949,6 +985,7 @@ class CronRunHandler:
         if unlogged is not None:
             # 同事务里没写成（已记告警）：交给写入端事后补写，别让记录停在进行中。
             ctx.chat_logs.submit_finish(unlogged)
+        return limited
 
     @staticmethod
     def _log_entry(

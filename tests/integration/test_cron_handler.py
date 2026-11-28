@@ -653,3 +653,285 @@ async def test_cron_limit_hit_is_blamed_on_the_seat_the_run_started_on(
     # 当前席位的账号有余量：不再换一次。
     assert agent.calls == []
     assert (await db_session.scalars(select(AutoSwitchEvent))).all() == []
+
+
+async def _claimed(  # type: ignore[no-untyped-def]
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str = "on",
+    *,
+    payload: dict | None = None,
+    spare: bool = True,
+):
+    """一条已认领的定时任务；员工当前席位的账号已知用完（`spare` 时节点上另有有余量的席位），
+    节点上的操作记在返回的 SeatAgent 里。返回（任务，SeatAgent）。"""
+    from coreman.core.bots import auto_switch_act
+    from tests.integration.auto_switch_helpers import SeatAgent
+
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    bot = await db_session.get(Bot, row.bot_id)
+    assert bot is not None
+    _, listed = await _home(db_session, bot, mode, spare=spare)
+    agent = SeatAgent(listed)
+    monkeypatch.setattr(auto_switch_act, "call_agent", agent)
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    if payload:
+        task.payload = {**task.payload, **payload}
+        await db_session.commit()
+    return task, agent
+
+
+async def _run_claimed(db_engine: AsyncEngine, task: Task) -> FakeRelay:
+    fake = FakeRelay("normal")
+    await CronRunHandler().run(
+        build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    )
+    return fake
+
+
+async def _events(db_session: AsyncSession) -> list:  # type: ignore[type-arg]
+    from coreman.core.db.models import AutoSwitchEvent
+
+    return list((await db_session.scalars(select(AutoSwitchEvent))).all())
+
+
+@pytest.mark.parametrize("key", ["human_collaboration_id", "approval_external_id"])
+async def test_resumed_cron_run_is_never_held_back_or_switched_before_running(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+) -> None:
+    import uuid
+
+    task, agent = await _claimed(
+        db_engine, db_session, monkeypatch, payload={key: str(uuid.uuid4())}
+    )
+    await _run_claimed(db_engine, task)
+    # 续跑属于已经开始的那次执行：不换席位、不放回队列（这里续跑本身因无登记而被拒）。
+    assert agent.calls == [] and await _events(db_session) == []
+    current = await db_session.get(Task, task.id, populate_existing=True)
+    assert current is not None and current.status != "queued"
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "failed"
+
+
+async def test_cron_run_goes_ahead_when_the_quota_wait_is_over_the_limit(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import auto_switch_act
+
+    since = (datetime.now(UTC) - auto_switch_act.WAIT_MAX - timedelta(days=1)).isoformat()
+    task, _ = await _claimed(
+        db_engine, db_session, monkeypatch, payload={"quota_wait_since": since}, spare=False
+    )
+    fake = await _run_claimed(db_engine, task)
+    assert len(fake.requests) == 1
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "success"
+
+
+async def test_cron_run_goes_ahead_when_there_is_no_resume_time_to_wait_for(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import auto_switch_act
+
+    async def no_time(*args: object, **kwargs: object) -> auto_switch_act.Act:
+        return auto_switch_act.Act("wait", resume_at=None)
+
+    monkeypatch.setattr(auto_switch_act, "ensure_within", no_time)
+    task, _ = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    fake = await _run_claimed(db_engine, task)
+    assert len(fake.requests) == 1
+
+
+async def test_cron_run_that_cannot_be_put_back_is_finished_as_cancelled_not_left_hanging(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, _ = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    task.cancel_requested_at = datetime.now(UTC)
+    await db_session.commit()
+    await _run_claimed(db_engine, task)
+    # 被请求取消的放不回队列：照常走执行的收尾（按取消结单），不能停在认领状态。
+    current = await db_session.get(Task, task.id, populate_existing=True)
+    assert current is not None and current.status not in ("queued", "claimed")
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "failed"
+    assert (run.error_message or "") == "cancelled"
+
+
+async def test_cron_run_goes_ahead_when_putting_it_back_in_the_queue_fails(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.runtime.worker import cron_handler
+
+    async def boom(*args: object, **kwargs: object) -> bool:
+        raise RuntimeError("boom")
+
+    task, _ = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    monkeypatch.setattr(cron_handler.tasks, "defer", boom)
+    fake = await _run_claimed(db_engine, task)
+    assert len(fake.requests) == 1
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "success"
+
+
+async def test_cron_run_waits_a_few_seconds_while_a_switch_is_in_flight_without_counting_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    task, agent = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    bot = await db_session.get(Bot, task.bot_id)
+    assert bot is not None
+    bot.workspace_state = "migrating"
+    bot.workspace_deadline = datetime.now(UTC) + timedelta(hours=1)
+    await db_session.commit()
+    now = datetime.now(UTC)
+    fake = await _run_claimed(db_engine, task)
+    assert fake.requests == [] and agent.calls == []
+    waiting = await db_session.get(Task, task.id, populate_existing=True)
+    assert waiting is not None and waiting.status == "queued"
+    assert timedelta(seconds=10) < waiting.run_after - now < timedelta(seconds=25)
+    # 不是这次调用排的切换：不计入这条任务引发的切换次数；等待的起点记下来。
+    assert int(waiting.payload.get("auto_switches") or 0) == 0
+    assert waiting.payload["quota_wait_since"]
+
+
+async def test_cron_run_counts_the_switch_it_started_itself(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import auto_switch_act
+
+    async def started(*args: object, **kwargs: object) -> auto_switch_act.Act:
+        return auto_switch_act.Act("relay", started=True)
+
+    monkeypatch.setattr(auto_switch_act, "ensure_within", started)
+    task, _ = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    await _run_claimed(db_engine, task)
+    waiting = await db_session.get(Task, task.id, populate_existing=True)
+    assert waiting is not None and waiting.status == "queued"
+    assert waiting.payload["auto_switches"] == 1
+
+
+async def test_cron_run_goes_ahead_when_a_switch_stays_in_flight_over_the_limit(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import auto_switch_act
+
+    since = (datetime.now(UTC) - auto_switch_act.WAIT_MAX - timedelta(days=1)).isoformat()
+    task, _ = await _claimed(
+        db_engine, db_session, monkeypatch, payload={"quota_wait_since": since}, spare=False
+    )
+    bot = await db_session.get(Bot, task.bot_id)
+    assert bot is not None
+    bot.workspace_state = "migrating"
+    bot.workspace_deadline = datetime.now(UTC) + timedelta(hours=1)
+    await db_session.commit()
+    fake = await _run_claimed(db_engine, task)
+    assert len(fake.requests) == 1
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "success"
+
+
+async def test_disabled_cron_job_fails_as_before_without_switching_or_waiting(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import uuid
+
+    from coreman.core.db.models import CronJob
+
+    task, agent = await _claimed(db_engine, db_session, monkeypatch)
+
+    cron = await db_session.get(CronJob, uuid.UUID(task.payload["cron_job_id"]))
+    assert cron is not None
+    cron.enabled = False
+    await db_session.commit()
+    fake = await _run_claimed(db_engine, task)
+    assert fake.requests == [] and agent.calls == [] and await _events(db_session) == []
+    current = await db_session.get(Task, task.id, populate_existing=True)
+    assert current is not None and current.status != "queued"
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "failed"
+
+
+def _raise_on_limit_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """撞限后的那一次自动切换在 `ensure_within` 之外就出错（执行前的那次照常）。"""
+    from coreman.core.bots import auto_switch_act
+
+    real = auto_switch_act.ensure_within
+
+    async def picky(*args: object, **kwargs: object) -> auto_switch_act.Act:
+        if kwargs.get("trigger") == "limit_hit":
+            raise RuntimeError("boom")
+        return await real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auto_switch_act, "ensure_within", picky)
+
+
+async def _assert_reported_as_before(db_session: AsyncSession, run: CronRun) -> None:
+    assert run.status == "failed" and (run.error_message or "").startswith("rate_limited")
+    item = await db_session.scalar(select(OutboxItem))
+    assert item is not None and "运行时额度用完" in item.payload["markdown"]
+
+
+async def test_cron_run_is_reported_as_before_when_the_switch_after_a_limit_hit_raises(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _raise_on_limit_hit(monkeypatch)
+    _, _, run = await _limit_hit_run(db_engine, db_session, monkeypatch, "on")
+    await _assert_reported_as_before(db_session, run)
+
+
+async def test_cron_run_is_reported_as_before_when_recording_the_limit_hit_raises(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import auto_switch
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(auto_switch, "observe", boom)
+    _, _, run = await _limit_hit_run(db_engine, db_session, monkeypatch, "observe")
+    await _assert_reported_as_before(db_session, run)
+
+
+async def test_cron_run_is_reported_as_before_when_recording_the_limit_hit_is_too_slow(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import time
+
+    from coreman.core.bots import auto_switch
+    from coreman.runtime.worker import cron_handler
+
+    async def slow(*args: object, **kwargs: object) -> None:
+        await asyncio.sleep(3)
+
+    monkeypatch.setattr(auto_switch, "observe", slow)
+    monkeypatch.setattr(cron_handler, "OBSERVE_TIMEOUT_SECONDS", 0.05)
+    started = time.monotonic()
+    _, _, run = await _limit_hit_run(db_engine, db_session, monkeypatch, "observe")
+    assert time.monotonic() - started < 2.5
+    await _assert_reported_as_before(db_session, run)
+
+
+async def test_cron_run_cancelled_after_hitting_the_limit_triggers_no_switch(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    factory = make_session_factory(db_engine)
+    original = CronRunHandler._consume
+
+    async def cancel_then_consume(self, ctx, gen, bot):  # type: ignore[no-untyped-def]
+        async with factory() as session:
+            current = await session.get(Task, ctx.task.id)
+            assert current is not None
+            current.cancel_requested_at = datetime.now(UTC)
+            await session.commit()
+        return await original(self, ctx, gen, bot)
+
+    monkeypatch.setattr(CronRunHandler, "_consume", cancel_then_consume)
+    _, agent, run = await _limit_hit_run(db_engine, db_session, monkeypatch, "on")
+    # 按取消结单，没有记成撞限失败：不换席位、不留记录。
+    assert (run.error_message or "") == "cancelled"
+    assert agent.calls == [] and await _events(db_session) == []
