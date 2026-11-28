@@ -496,9 +496,63 @@ async def test_seat_quota_probe_without_usage_and_node_errors(client, db_session
     monkeypatch.setattr(seat_probe, "call_agent", agent)
     empty = await client.post(f"{base(node)}/{SEAT}/quota-probe")
     assert empty.status_code == 200 and empty.json()["data"]["observed"] is False
+    # 节点读到了用量，但这个席位的账号未知，没有地方存：不能说「已刷新」。
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {
+            **node.capabilities["claude"],
+            "seats": [
+                *seats(),
+                {"id": "feedfeedfeed", "label": "x", "account": "", "login": "ready"},
+            ],
+        },
+    }
+    await db_session.commit()
+    reply["rate_limits"] = {"seven_day": {"used_percentage": 7}, "source": "probe"}
+    unknown = await client.post(f"{base(node)}/feedfeedfeed/quota-probe")
+    assert unknown.status_code == 200 and unknown.json()["data"]["observed"] is False
+    stored = await client.post(f"{base(node)}/{SEAT}/quota-probe")
+    assert stored.status_code == 200 and stored.json()["data"]["observed"] is True
     reply["error"] = AgentError("x", code="operation_failed", detail="额度请求没有完成")
     failed = await client.post(f"{base(node)}/{SEAT}/quota-probe")
     assert failed.status_code == 422 and "额度请求" in failed.json()["message"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "capable", "text"),
+    [
+        ("antigravity", True, "不支持"),
+        ("opencode", True, "不支持"),
+        ("claude", False, "升级"),
+    ],
+)
+async def test_seat_quota_probe_refusal_text_depends_on_why(
+    client, db_session, monkeypatch, provider, capable, text
+):
+    from coreman.core.relay import seat_probe
+
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        provider: {
+            "installed": True,
+            "login": "ready",
+            "seat_switch_v1": True,
+            "seats": seats(extra=False),
+            **({"seat_quota_probe_v1": True} if capable else {}),
+        },
+    }
+    relay.model_provider = provider
+    await db_session.commit()
+
+    async def agent(relay, cipher, operation, payload=None):
+        raise AssertionError("不该发操作")
+
+    monkeypatch.setattr(seat_probe, "call_agent", agent)
+    refused = await client.post(f"{base(node, provider)}/default/quota-probe")
+    assert refused.status_code == 409
+    assert text in refused.json()["message"]
+    assert ("升级" in refused.json()["message"]) == (text == "升级")
 
 
 def test_heartbeat_keeps_the_seat_quota_probe_capability():

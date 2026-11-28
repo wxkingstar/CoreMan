@@ -66,17 +66,20 @@ def _shareable(quota: Quota) -> bool:
     )
 
 
-async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -> None:
+async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -> bool:
     """A failed/empty read never repaints old quota as fresh. Each window owns its time.
 
     额度属于账号：上报按它所属席位的账号写进 `runtime_accounts`（不要求是当前席位），再把账号行
     投到所有当前席位是这个账号的实例上，管理台上同账号的几行额度同时变。上报实例自己（上报的是
     它的当前席位时）照旧直接按自己的记录合并，读失败、没数据这类只关这台节点的结果也只记在它上面。
     解析不出账号（旧节点没报账号）时只写上报实例，和以前一样。
+
+    返回是否真的写了东西（账号行或上报实例）：备用席位账号未知、上报比已有的旧或时间在未来时
+    什么也没写，返回 False。
     """
     origin = await session.get(RelayServer, relay_id)
     if origin is None:
-        return
+        return False
     provider = origin.model_provider
     node = (
         await session.get(RuntimeNode, origin.runtime_node_id, populate_existing=True)
@@ -107,6 +110,7 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
     now = datetime.now(UTC)
     relay = locked.get(relay_id) if ref.active else None
     before: dict[str, Any] | None = None
+    wrote = False
     if relay is not None:
         before = accounts.relay_state(relay)
         values = _merge(before, quota, now=now, shared_from=None)
@@ -114,15 +118,16 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
             await session.execute(
                 update(RelayServer).where(RelayServer.id == relay_id).values(**values)
             )
+            wrote = True
     if not sharing or account is None or ref.account != account.account:
-        return
+        return wrote
     state = accounts.account_state(account)
     if account.observation is None and before is not None:
         # 账号行还没有记录（刚升级）：从上报实例现有的额度接着算，不从空白开始。
         state = dict(before)
     merged = _merge(state, quota.model_copy(update={"seat_id": None}), now=now, shared_from=None)
     if merged is None:
-        return
+        return wrote
     accounts.store(account, {**state, **merged}, now)
     accounts.clear_if_recovered(account)
     await session.flush()
@@ -138,6 +143,7 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
             .where(RelayServer.id == peer_id)
             .values(**accounts.projection(account, shared_from=relay_id))
         )
+    return True
 
 
 def _merge(
