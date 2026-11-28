@@ -83,6 +83,13 @@ def seat_ref(node: RuntimeNode | None, provider: str, seat_id: str | None) -> Se
     return SeatRef(key, active, str(reported or "").strip())
 
 
+def active_seat(node: RuntimeNode | None, provider: str) -> str:
+    """节点上这种 AI 的当前席位；没报席位清单的旧节点只有 default。"""
+    cap = ((node.capabilities or {}).get(provider) or {}) if node is not None else {}
+    seats = [s for s in (cap.get("seats") or []) if isinstance(s, dict)]
+    return next((str(s.get("id")) for s in seats if s.get("active")), "default")
+
+
 async def lock(
     session: AsyncSession, provider: str, accounts: list[str]
 ) -> dict[str, RuntimeAccount]:

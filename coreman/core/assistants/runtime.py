@@ -271,17 +271,21 @@ _SANDBOXED_PATH: ColumnClause[Any] = literal_column(
 )
 
 
-async def standard_bind_error(session: AsyncSession, relay: RelayServer) -> str | None:
+async def standard_bind_error(
+    session: AsyncSession, relay: RelayServer, *, lock: bool = True
+) -> str | None:
     """普通员工绑定或换到这个实例时的校验：助理池节点、绑着或正在迁来个人助理的节点、与它们同机同用户
     的节点，以及声明了沙箱能力的节点（助理专用实例，本就拒绝普通轮次）上都不能有普通员工。
 
     只在绑定与换运行时调用；目标有节点时先取节点锁，再用一条查询同时查这几样（节点没上报指纹或 uid
-    时，同机同用户那一半恒为假）。
+    时，同机同用户那一半恒为假）。`lock=False` 只给挑候选用（自动切换排方案）：不取节点锁，
+    真正换过去时还会带锁再查一次。
     """
     if relay.runtime_node_id is None:
         return None
     node_id = relay.runtime_node_id
-    await lock_node(session, node_id)
+    if lock:
+        await lock_node(session, node_id)
     me = select(RuntimeNode.machine_fingerprint).where(RuntimeNode.id == node_id).scalar_subquery()
     my_uid = select(RuntimeNode.uid).where(RuntimeNode.id == node_id).scalar_subquery()
     assistant_here = (

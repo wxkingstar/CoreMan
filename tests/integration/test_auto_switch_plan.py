@@ -1,0 +1,406 @@
+"""plan_switch：给一位员工排出额度用完时可以换去的地方。"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bots.auto_switch import mode, plan_switch
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Team, User
+from coreman.core.relay import node_links
+from tests.integration.auto_switch_helpers import (
+    account_quota,
+    backend,
+    bring_online,
+    other_relay,
+    seat,
+)
+from tests.integration.worker_helpers import seed_bot
+
+S1, S2, S3 = "aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"
+
+
+async def home(session: AsyncSession, bot: Bot, **providers: dict) -> RuntimeNode:
+    """员工所在的节点上线，并按给定的能力上报。"""
+    relay = await session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None
+    node = await session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    return await bring_online(session, node, providers or None)
+
+
+def brief(plan) -> list[tuple]:  # type: ignore[no-untyped-def]
+    return [(c.tier, c.kind, c.node_name, c.provider, c.seat_id) for c in plan]
+
+
+async def test_candidates_come_out_in_the_five_tiers(db_session: AsyncSession) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    node = await home(
+        db_session,
+        bot,
+        claude=backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com")),
+        codex=backend(),
+    )
+    await account_quota(db_session, "claude", "b@example.com", used=(20, 30))
+    # 本机的另一种 AI：同一份目录、另一种底座。
+    await other_relay(db_session, "node-1", "codex", node=node)
+    far = await other_relay(
+        db_session, "node-2", "claude", capabilities={"claude": backend(), "codex": backend()}
+    )
+    far_node = await db_session.get(RuntimeNode, far.runtime_node_id)
+    await other_relay(db_session, "node-2", "codex", node=far_node)
+    near = await other_relay(db_session, "node-3", "claude")
+    # 换运行时探测过：node-3 与本机是共享盘上的同一份目录。
+    await node_links.record(db_session, node.id, near.runtime_node_id, True, datetime.now(UTC))
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert brief(plan) == [
+        (1, "seat", "node-1", "claude", S1),
+        (2, "relay", "node-3", "claude", None),
+        (3, "relay", "node-2", "claude", None),
+        (4, "relay", "node-1", "codex", None),
+        (5, "relay", "node-2", "codex", None),
+    ]
+    first, shared, _, same_node, _ = plan
+    assert first.relay_id == relay.id and first.account == "b@example.com"
+    assert (first.capacity, first.used, first.lossy, first.needs_probe) == (
+        "ok",
+        30.0,
+        False,
+        False,
+    )
+    assert shared.relay_id == near.id and not shared.lossy
+    # 只有换了底座的才算有损。
+    assert [c.lossy for c in plan] == [False, False, False, True, True]
+    assert same_node.as_json()["relay_id"] == str(same_node.relay_id)
+
+
+async def test_seats_that_cannot_take_work_are_left_out(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    soon = datetime.now(UTC) + timedelta(hours=1)
+    await home(
+        db_session,
+        bot,
+        claude=backend(
+            seat("default", "a@example.com", active=True),
+            # 没登录。
+            seat(S1, "", login="required"),
+            # 账号已知用完。
+            seat(S2, "c@example.com"),
+            # 和当前席位是同一个账号：窗口满了，本身就算用完。
+            seat(S3, "a@example.com"),
+        ),
+    )
+    await account_quota(db_session, "claude", "c@example.com", exhausted_until=soon)
+    await account_quota(db_session, "claude", "a@example.com", used=(100, 40))
+    await db_session.commit()
+    assert await plan_switch(db_session, bot, datetime.now(UTC)) == []
+
+
+async def test_seat_without_any_reading_needs_a_probe_first(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(
+        db_session,
+        bot,
+        claude=backend(
+            seat("default", "a@example.com", active=True),
+            seat(S1, "b@example.com"),
+            seat(S2, "c@example.com"),
+            seat(S3, "d@example.com"),
+        ),
+    )
+    await account_quota(db_session, "claude", "c@example.com", used=(95, 10))
+    await account_quota(db_session, "claude", "d@example.com", used=(10, 10))
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    # 可用的在前，不知道的其次（动手前先读一次），紧张的最后。
+    assert [(c.seat_id, c.capacity, c.needs_probe) for c in plan] == [
+        (S3, "ok", False),
+        (S1, "unknown", True),
+        (S2, "tight", False),
+    ]
+
+
+async def test_old_node_without_seat_switching_has_no_seat_candidates(
+    db_session: AsyncSession,
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    cap = backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com"))
+    cap.pop("seat_switch_v1")
+    await home(db_session, bot, claude=cap)
+    await db_session.commit()
+    assert await plan_switch(db_session, bot, datetime.now(UTC)) == []
+
+
+async def test_unusable_runtimes_are_left_out(db_session: AsyncSession) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    await home(db_session, bot)
+    good = await other_relay(db_session, "good")
+    await other_relay(db_session, "disabled", is_active=False)
+    offline = await other_relay(db_session, "offline")
+    draining = await other_relay(db_session, "draining")
+    await other_relay(
+        db_session, "signed-out", capabilities={"claude": {"installed": True, "login": "required"}}
+    )
+    await other_relay(db_session, "down", health_status="auth_fail")
+    await other_relay(db_session, "full", used=(100, 20))
+    await other_relay(db_session, "admins-only", visibility="admins")
+    team = Team(slug="other", name_zh="别的团队")
+    db_session.add(team)
+    await db_session.flush()
+    await other_relay(db_session, "other-team", team_id=team.id)
+    await other_relay(db_session, "pool", assistant_pool=True)
+    for row, change in ((offline, {"heartbeat_at": None}), (draining, {"draining": True})):
+        node = await db_session.get(RuntimeNode, row.runtime_node_id)
+        assert node is not None
+        for key, value in change.items():
+            setattr(node, key, value)
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [c.relay_id for c in plan] == [good.id]
+    # 策略按创建人的身份过：创建人是管理者时，仅管理员可见和别的团队的实例也能去。
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.role = "platform_admin"
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert {c.node_name for c in plan} == {"good", "admins-only", "other-team"}
+
+
+async def test_runtime_on_the_same_exhausted_account_is_left_out(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(db_session, bot, claude=backend(seat("default", "a@example.com", active=True)))
+    # 另一台节点登录的是同一个账号：实例列上的数还是旧的，账号已经记了用完。
+    twin = await other_relay(
+        db_session,
+        "twin",
+        capabilities={"claude": backend(seat("default", "A@Example.com", active=True))},
+    )
+    spare = await other_relay(
+        db_session,
+        "spare",
+        capabilities={"claude": backend(seat("default", "b@example.com", active=True))},
+    )
+    await account_quota(
+        db_session,
+        "claude",
+        "a@example.com",
+        used=(40, 40),
+        exhausted_until=datetime.now(UTC) + timedelta(hours=2),
+    )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [c.relay_id for c in plan] == [spare.id] and twin.id not in {c.relay_id for c in plan}
+    assert plan[0].account == "b@example.com"
+
+
+async def test_order_inside_a_tier(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(db_session, bot)
+    tight = await other_relay(db_session, "tight", used=(92, 10))
+    unknown = await other_relay(db_session, "unknown", used=None)
+    busy = await other_relay(db_session, "busy", used=(10, 30))
+    idle = await other_relay(db_session, "idle", used=(10, 30))
+    lowest = await other_relay(db_session, "lowest", used=(5, 20))
+    twin = await other_relay(db_session, "a-twin", used=(10, 30))
+    # busy 上已经绑了一位员工：用量并列时排在没人用的后面。
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    db_session.add(
+        Bot(
+            bot_key="other_bot",
+            platform="wecom",
+            name="另一位",
+            created_by=creator.id,
+            relay_server_id=busy.id,
+            model=bot.model,
+            working_dir="/data/skills/other_bot",
+            credentials_enc=bot.credentials_enc,
+        )
+    )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [c.relay_id for c in plan] == [
+        lowest.id,
+        twin.id,
+        idle.id,
+        busy.id,
+        unknown.id,
+        tight.id,
+    ]
+    assert [c.needs_probe for c in plan] == [False, False, False, False, True, False]
+    assert plan[3].bound == 1
+
+
+async def test_bot_setting_limits_the_plan(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(
+        db_session,
+        bot,
+        claude=backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com")),
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    now = datetime.now(UTC)
+    assert len(await plan_switch(db_session, bot, now)) == 2
+    bot.auto_switch = "seat_only"
+    assert brief(await plan_switch(db_session, bot, now)) == [(1, "seat", "node-1", "claude", S1)]
+    bot.auto_switch = "off"
+    assert await plan_switch(db_session, bot, now) == []
+    # 个人助理不论这一列是什么，都只跟着换席位。（只改内存里的对象：助理记录另有一组必填列。）
+    with db_session.no_autoflush:
+        bot.auto_switch, bot.kind = "on", "assistant"
+        assert brief(await plan_switch(db_session, bot, now)) == [
+            (1, "seat", "node-1", "claude", S1)
+        ]
+        bot.auto_switch = "off"
+        assert brief(await plan_switch(db_session, bot, now)) == [
+            (1, "seat", "node-1", "claude", S1)
+        ]
+    await db_session.rollback()
+
+
+async def test_opencode_seats_count_as_usable_until_they_hit_the_limit(
+    db_session: AsyncSession,
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    relay.model_provider = "opencode"
+    bot.model = "opencode/demo"
+    node = await home(
+        db_session,
+        bot,
+        opencode=backend(
+            seat("default", "opencode-go", active=True),
+            seat(S1, "opencode-go"),
+            seat(S2, "opencode-go"),
+        ),
+    )
+    # OpenCode 的账号按席位区分：同一个服务商名的三个席位各是各的账号。
+    await account_quota(
+        db_session,
+        "opencode",
+        f"opencode-go#{node.id}:{S2}",
+        used=None,
+        exhausted_until=datetime.now(UTC) + timedelta(minutes=20),
+    )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [(c.seat_id, c.capacity, c.used, c.needs_probe, c.account) for c in plan] == [
+        (S1, "ok", None, False, "opencode-go")
+    ]
+
+
+async def test_antigravity_is_its_own_backend_with_a_single_seat(db_session: AsyncSession) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    node = await home(
+        db_session,
+        bot,
+        claude=backend(seat("default", "a@example.com", active=True)),
+        antigravity=backend(seat("default", "g@example.com", active=True)),
+    )
+    # 作为目标：另一种底座，按它自己上报的两个窗口判断余量。
+    here = await other_relay(db_session, "node-1", "antigravity", node=node, used=(30, 40))
+    await other_relay(
+        db_session,
+        "node-2",
+        "antigravity",
+        used=(100, 40),
+        capabilities={"antigravity": backend(seat("default", "full@example.com", active=True))},
+    )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [(c.tier, c.provider, c.relay_id, c.lossy, c.used) for c in plan] == [
+        (4, "antigravity", here.id, True, 40.0)
+    ]
+    # 员工本来就在 Antigravity 上：它只有默认席位，没有第 1 层；别的底座都是跨底座。
+    bot.relay_server_id, bot.model = here.id, "antigravity/demo"
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [(c.tier, c.kind, c.provider, c.relay_id) for c in plan] == [
+        (4, "relay", "claude", relay.id)
+    ]
+
+
+async def test_target_without_a_usable_model_is_left_out(db_session: AsyncSession) -> None:
+    from sqlalchemy import update
+
+    from coreman.core.db.models import ModelCatalog
+
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(db_session, bot, claude=backend(), codex=backend())
+    await other_relay(db_session, "node-1", "codex", node=node)
+    await db_session.execute(
+        update(ModelCatalog).where(ModelCatalog.provider == "codex").values(retired=True)
+    )
+    await db_session.commit()
+    assert await plan_switch(db_session, bot, datetime.now(UTC)) == []
+
+
+async def test_unbound_bot_has_no_plan(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    bot.relay_server_id = None
+    await db_session.commit()
+    assert await plan_switch(db_session, bot, datetime.now(UTC)) == []
+
+
+async def test_node_links_keep_the_latest_probe_result(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(db_session, bot)
+    other = await other_relay(db_session, "node-2")
+    third = await other_relay(db_session, "node-3")
+    now = datetime.now(UTC)
+    assert other.runtime_node_id is not None and third.runtime_node_id is not None
+    # 两个方向记的是同一行；同一台节点不记。
+    await node_links.record(db_session, node.id, other.runtime_node_id, True, now)
+    await node_links.record(db_session, third.runtime_node_id, node.id, False, now)
+    await node_links.record(db_session, node.id, node.id, True, now)
+    await db_session.commit()
+    assert await node_links.shared_with(db_session, node.id) == {other.runtime_node_id}
+    assert await node_links.shared_with(db_session, other.runtime_node_id) == {node.id}
+    assert await node_links.shared_with(db_session, third.runtime_node_id) == set()
+    # 以最近一次探测为准。
+    await node_links.record(db_session, other.runtime_node_id, node.id, False, now)
+    await db_session.commit()
+    assert await node_links.shared_with(db_session, node.id) == set()
+
+
+async def test_mode_setting_defaults_to_observe_and_ignores_garbage(  # type: ignore[no-untyped-def]
+    db_engine, db_session
+) -> None:
+    from coreman.core.db.models import Setting
+    from coreman.core.db.session import make_session_factory
+    from coreman.core.settings_store import SettingsStore
+
+    store = SettingsStore(make_session_factory(db_engine))
+    assert await mode(store) == "observe"
+    db_session.add(Setting(key="auto_switch_mode", value="on"))
+    await db_session.commit()
+    store.invalidate()
+    assert await mode(store) == "on"
+    row = await db_session.get(Setting, "auto_switch_mode")
+    assert row is not None
+    row.value = "sometimes"
+    await db_session.commit()
+    store.invalidate()
+    assert await mode(store) == "observe"
+
+
+async def test_node_links_store_one_row_per_pair_in_either_order(db_session: AsyncSession) -> None:
+    from sqlalchemy import func, select
+
+    from coreman.core.db.models import RuntimeNodeLink
+
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(db_session, bot)
+    other = await other_relay(db_session, "node-2")
+    assert other.runtime_node_id is not None
+    now = datetime.now(UTC)
+    await node_links.record(db_session, node.id, other.runtime_node_id, True, now)
+    await node_links.record(db_session, other.runtime_node_id, node.id, True, now)
+    await db_session.commit()
+    rows = list(await db_session.scalars(select(RuntimeNodeLink)))
+    assert len(rows) == 1
+    assert str(rows[0].node_a) < str(rows[0].node_b)
+    assert await db_session.scalar(select(func.count()).select_from(RuntimeNodeLink)) == 1

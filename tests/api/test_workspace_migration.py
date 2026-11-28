@@ -1065,6 +1065,10 @@ async def test_switch_over_shared_storage_skips_copy_even_when_asked_to_copy(
     # 还是同一份目录，技能代码都在：不重装，状态不变。
     row = await db_session.get(BotSkill, (bot.id, skill.id), populate_existing=True)
     assert row.status == "installed" and reinstalled == []
+    # 探测的结论记了下来：自动切换据此知道这两台节点是同一份目录。
+    from coreman.core.relay import node_links
+
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == {target.runtime_node_id}
 
 
 async def test_existing_mode_on_shared_storage_behaves_like_copy(

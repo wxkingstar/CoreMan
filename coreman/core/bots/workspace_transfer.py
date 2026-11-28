@@ -28,6 +28,7 @@ from coreman.core.db.models import Bot, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.logging import get_logger
+from coreman.core.relay import node_links
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.timeutils import utcnow
 
@@ -820,6 +821,11 @@ async def prepare_switch(
                         "无法确认目标目录是否与当前目录共享，为避免误覆盖已停止换机；"
                         "请确认两端运行时在线后重试",
                     ) from exc
+                if old.runtime_node_id and target.runtime_node_id:
+                    # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
+                    await node_links.record(
+                        session, old.runtime_node_id, target.runtime_node_id, shared, utcnow()
+                    )
             if is_assistant(bot):
                 return await prepare_assistant_directory(
                     session,

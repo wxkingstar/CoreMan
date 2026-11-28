@@ -1,0 +1,92 @@
+"""自动切换用例的公共件：让节点在线、给节点配席位、加别的节点上的实例、写账号额度。"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from tests.fakes.runtime_node import add_node
+
+NOW = datetime.now(UTC)
+RESET_5H = NOW + timedelta(hours=3)
+RESET_7D = NOW + timedelta(days=4)
+
+
+def seat(seat_id: str, account: str, *, active: bool = False, login: str = "ready") -> dict:
+    return {"id": seat_id, "label": seat_id, "account": account, "login": login, "active": active}
+
+
+def backend(*seats: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    """节点能力里一种 AI 的那一项：已安装、已登录、支持换席位；给了席位就带上席位清单。"""
+    cap: dict[str, Any] = {"installed": True, "login": "ready", "seat_switch_v1": True, **extra}
+    if seats:
+        cap["seats"] = list(seats)
+        cap["account"] = next((s["account"] for s in seats if s["active"]), "")
+    return cap
+
+
+async def bring_online(
+    session: AsyncSession, node: RuntimeNode, capabilities: dict[str, Any] | None = None
+) -> RuntimeNode:
+    node.heartbeat_at = datetime.now(UTC)
+    if capabilities is not None:
+        node.capabilities = capabilities
+    await session.flush()
+    return node
+
+
+async def other_relay(
+    session: AsyncSession,
+    name: str,
+    provider: str = "claude",
+    *,
+    node: RuntimeNode | None = None,
+    used: tuple[float, float] | None = (10, 5),
+    capabilities: dict[str, Any] | None = None,
+    **values: Any,
+) -> RelayServer:
+    """另一台在线节点（或给定节点）上的实例；`used` 是 5 小时、7 天两个窗口的用量，None 表示
+    没有任何额度数据。"""
+    if node is None:
+        node = await add_node(session, name=name)
+        await bring_online(session, node, capabilities or {provider: backend()})
+    relay = RelayServer(
+        runtime_node_id=node.id, name=f"{name}/{provider}", model_provider=provider, **values
+    )
+    if used is not None:
+        relay.rate_limit_5h_used_pct, relay.rate_limit_7d_used_pct = (
+            Decimal(str(used[0])),
+            Decimal(str(used[1])),
+        )
+        relay.rate_limit_5h_resets_at, relay.rate_limit_7d_resets_at = RESET_5H, RESET_7D
+        relay.rate_limit_probed_at = datetime.now(UTC)
+    session.add(relay)
+    await session.flush()
+    return relay
+
+
+async def account_quota(
+    session: AsyncSession,
+    provider: str,
+    account: str,
+    *,
+    used: tuple[float, float] | None = (10, 5),
+    exhausted_until: datetime | None = None,
+) -> RuntimeAccount:
+    """账号额度行。`used` 为 None 时只有撞限记下的恢复时间，没有用量。"""
+    row = RuntimeAccount(provider=provider, account=account, exhausted_until=exhausted_until)
+    if used is not None:
+        row.five_hour_used_pct, row.seven_day_used_pct = (
+            Decimal(str(used[0])),
+            Decimal(str(used[1])),
+        )
+        row.five_hour_resets_at, row.seven_day_resets_at = RESET_5H, RESET_7D
+        row.observation = {"windows": {}}
+        row.probed_at = datetime.now(UTC)
+    session.add(row)
+    await session.flush()
+    return row
