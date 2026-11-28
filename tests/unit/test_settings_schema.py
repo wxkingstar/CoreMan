@@ -35,6 +35,7 @@ def test_patch_partial_and_bounds() -> None:
         "assistant_eligibility",
         "assistant_backends",
         "work_task_notifier_bot_id",
+        "auto_switch_mode",
         "prompt_org_context",
         "prompt_security_policy",
         "prompt_codex_contract",
@@ -130,3 +131,11 @@ def test_default_model_is_derived_not_stored() -> None:
     assert platform_default_model([codex, row("claude", "c/a", default=True)]) == "c/a"
     assert platform_default_model([codex, row("claude", "c/a", retired=True)]) == "codex/a"
     assert platform_default_model([row("minimax", "m/a", default=True)]) is None
+
+
+def test_auto_switch_mode_defaults_to_observe_and_accepts_three_values() -> None:
+    assert SETTING_DEFAULTS["auto_switch_mode"] == "observe"
+    for value in ("off", "observe", "on"):
+        assert SettingsPatch(auto_switch_mode=value).changes() == {"auto_switch_mode": value}
+    with pytest.raises(ValidationError):
+        SettingsPatch(auto_switch_mode="auto")

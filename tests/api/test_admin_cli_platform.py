@@ -85,6 +85,13 @@ async def test_settings_alerts_and_notifications(cli, db_session, tmp_path, monk
     code, _, _ = await cli("settings", "set", "default_effort_level=null", "--as", "ops")
     code, out, _ = await cli("settings", "get", "default_effort_level", "--as", "ops")
     assert code == 0 and out.strip() == "null"
+    # 自动换运行时的档位：按文本项原样保存，取值由接口校验。
+    code, _, err = await cli("settings", "set", "auto_switch_mode=on", "--as", "ops")
+    assert code == 0, err
+    code, out, _ = await cli("settings", "get", "auto_switch_mode", "--as", "ops")
+    assert code == 0 and out.strip() == "on"
+    code, _, err = await cli("settings", "set", "auto_switch_mode=auto", "--as", "ops")
+    assert code == 1 and err.strip()
     code, _, err = await cli("settings", "set", "no_such_key=1", "--as", "ops")
     assert code == 1 and "没有可修改的设置项" in err
     code, _, err = await cli("settings", "set", "session_ttl_hours=abc", "--as", "ops")
