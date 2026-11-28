@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.bots import switch_relay
+from coreman.core.bots import auto_switch, switch_relay
 from coreman.core.bus import instances, tasks
 from coreman.core.bus.tasks import NewTask
 from coreman.core.chat import interactions, sessions
@@ -20,6 +20,7 @@ from coreman.core.db.models import (
     OutboxItem,
     RelayServer,
     RuntimeNode,
+    Task,
     Team,
     User,
     UserIdentity,
@@ -617,3 +618,64 @@ async def test_offer_only_names_a_target_the_speaker_may_switch_to(
     t = await chat_task(db_session, bot, "再跑一下")
     await run(db_engine, t, FakeRelay("rate_limit"))
     assert await _offered_target(db_session, bot) == str(open_one.id)
+
+
+async def test_failing_card_target_does_not_fail_the_reply(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[int] = []
+
+    async def boom(*args: object, **kwargs: object) -> None:
+        calls.append(1)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(auto_switch, "card_target", boom)
+    bot, _, _ = await seed_bot(db_session)
+    await _second_relay(db_session)
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert calls
+    task = await db_session.get(Task, t.id, populate_existing=True)
+    assert task is not None and task.status == "failed" and task.error_code == "rate_limited"
+    s = await stream_of(db_session, t.id)
+    assert "**📊 服务器额度总览**" in s.final_text
+    assert s.pending_card is None
+    assert await _offered_target(db_session, bot) is None
+
+
+async def test_offer_goes_to_an_active_manager_when_the_creator_is_disabled(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.status = "disabled"
+    manager = User(login_name="mgr", display_name="mgr", role="ai_committee")
+    db_session.add(manager)
+    await db_session.flush()
+    db_session.add(UserIdentity(user_id=manager.id, platform="wecom", platform_user_id="zs"))
+    good = await _second_relay(db_session)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) == str(good.id)
+
+
+async def test_offer_names_a_target_visible_to_the_speaker_but_not_the_creator(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.role = "member"
+    manager = User(login_name="mgr", display_name="mgr", role="platform_admin")
+    db_session.add(manager)
+    await db_session.flush()
+    db_session.add(UserIdentity(user_id=manager.id, platform="wecom", platform_user_id="zs"))
+    only_admins = await _second_relay(db_session)
+    only_admins.visibility = "admins"
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) == str(only_admins.id)

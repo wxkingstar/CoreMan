@@ -162,7 +162,11 @@ class FinalizeStage(ChatStageBase):
                 return verdict, None
             # 推荐目标取自动切换方案里第一个同底座的实例：两个窗口都看，同一个已用完账号的
             # 实例、离线或排空中的节点都不会被推荐。
-            target = await auto_switch.card_target(session, pre.intake.bot, user, now)
+            try:
+                target = await auto_switch.card_target(session, pre.intake.bot, user, now)
+            except Exception:  # noqa: BLE001 推荐目标只是锦上添花，出错就当没有合适的、不发卡片
+                ctx.log.warning("auto_switch_card_target_failed", exc_info=True)
+                target = None
             if target is None:
                 return verdict, None
             prefix = make_ratelimit_prefix(

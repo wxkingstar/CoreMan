@@ -104,7 +104,12 @@ def _usable(node: RuntimeNode | None) -> bool:
 
 
 async def plan_switch(
-    session: AsyncSession, bot: Bot, now: datetime, *, setting: Setting | None = None
+    session: AsyncSession,
+    bot: Bot,
+    now: datetime,
+    *,
+    setting: Setting | None = None,
+    actor: User | None = None,
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
@@ -115,6 +120,8 @@ async def plan_switch(
     有没有记过用完。`seat_only`（含个人助理）只有第 1 层。换到别的实例的
     候选按员工创建人的身份过可见性与团队策略，和手动切换时的校验一致。`setting` 给了就不看
     员工自己的设置（限流切换卡片是人来点的，不受自动切换的范围限制）。
+    `actor` 给了就按这个人的身份过可见性与团队策略（限流切换卡片是给触发它的人的，点的时候也
+    按点的人校验），创建人停用或已删除时也不再只剩席位；不给（无人值守）就按创建人的身份。
     """
     if (
         not bot.enabled
@@ -159,8 +166,13 @@ async def plan_switch(
                 )
             )
     creator = await session.get(User, bot.created_by)
-    if setting != "on" or creator is None or creator.status != "active":
+    if actor is None and (creator is None or creator.status != "active"):
         return sorted(out, key=_order)
+    if setting != "on":
+        return sorted(out, key=_order)
+    who = actor or creator
+    assert who is not None
+    creator_team_id = creator.team_id if creator else None
     relays = list(
         await session.scalars(
             select(RelayServer).where(
@@ -189,9 +201,9 @@ async def plan_switch(
             or not _usable(node)
             or backend_unavailable_reason(relay, node) is not None
             or relay.health_status in _UNHEALTHY
-            or not relay_visible(creator, relay)
+            or not relay_visible(who, relay)
             or not relay_allowed_for_bot(
-                creator, relay, bot_team_id=bot.team_id, creator_team_id=creator.team_id
+                who, relay, bot_team_id=bot.team_id, creator_team_id=creator_team_id
             )
         ):
             continue
@@ -244,25 +256,13 @@ async def card_target(
 ) -> RelayServer | None:
     """限流切换卡片推荐的目标：方案里第一个同底座、换到别的实例的候选。
 
-    卡片上的切换按点卡片的人的身份执行，所以他自己也要能换过去；余量不知道的不推荐（「不知道
-    空不空」不是「空」）。没有合适的返回 None，不发卡片。
+    卡片是给触发它的人的：可见性与团队策略按他的身份算（点卡片时也按他校验）；余量不知道的
+    不推荐（「不知道空不空」不是「空」）。没有合适的返回 None，不发卡片。
     """
-    creator = await session.get(User, bot.created_by)
-    for candidate in await plan_switch(session, bot, now, setting="on"):
+    for candidate in await plan_switch(session, bot, now, setting="on", actor=user):
         if candidate.kind != "relay" or candidate.lossy or candidate.needs_probe:
             continue
-        relay = await session.get(RelayServer, candidate.relay_id)
-        if (
-            relay is not None
-            and relay_visible(user, relay)
-            and relay_allowed_for_bot(
-                user,
-                relay,
-                bot_team_id=bot.team_id,
-                creator_team_id=creator.team_id if creator else None,
-            )
-        ):
-            return relay
+        return await session.get(RelayServer, candidate.relay_id)
     return None
 
 
