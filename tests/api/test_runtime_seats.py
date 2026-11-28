@@ -171,6 +171,37 @@ async def test_switching_to_a_seat_uses_the_legacy_snapshot_until_its_account_re
     assert relay.rate_limit_7d_used_pct == Decimal("5")
 
 
+async def test_switch_uses_the_seat_account_known_before_the_switch(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    db_session.add(
+        RuntimeAccount(
+            provider="claude",
+            account="b@example.com",
+            seven_day_used_pct=Decimal("42"),
+            observation={"plan_type": "max", "shared_from": None},
+        )
+    )
+    relay.rate_limit_7d_used_pct = Decimal("80")
+    await db_session.commit()
+
+    async def old_daemon(relay, cipher, operation, payload=None):
+        # 未升级的节点：切换结果里新当前席位给的仍是旧账号。
+        rows = [{**row, "account": "a@example.com", "active": row["id"] == SEAT} for row in seats()]
+        return {"success": True, "seats": rows}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", old_daemon)
+    switched = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert switched.status_code == 200, switched.text
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct == Decimal("42")
+
+
 async def test_ai_committee_manages_seats(client, db_session, monkeypatch):
     node, _ = await prepare(client, db_session, role="ai_committee")
     calls = fake_node(monkeypatch)
