@@ -31,6 +31,7 @@ from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
 from coreman.runtime.worker.chat import queued_batch
+from coreman.runtime.worker.chat.capacity import CapacityStage
 from coreman.runtime.worker.chat.classify import ClassifyStage
 from coreman.runtime.worker.chat.content import ContentStage
 from coreman.runtime.worker.chat.converse import ConverseStage
@@ -50,6 +51,7 @@ class ChatTaskHandler(
     ContentStage,
     ConverseStage,
     ClassifyStage,
+    CapacityStage,
     FinalizeStage,
 ):
     """主流水线。各阶段实现在同包模块里，这里组合它们并串起前置流程。"""
@@ -261,6 +263,9 @@ class ChatTaskHandler(
             # 个人助理只在能隔离运行的节点上跑：所在运行时不行就不派，私聊告诉所有者。
             if await assistant_runtime.paused(ctx, intake):
                 return None
+        # 当前席位的账号已知用完：先换运行时再开这一轮（全平台自动切换为「开」时才做）。
+        if await self._capacity_before_turn(ctx, intake):
+            return None
         # 等过后台阶段的消息不是被新消息替代：它本来就排在后面。
         waited = bool(ctx.task.payload.get("background_waited"))
         if ctx.task.attempts > 1 and not waited and await self._outdated(ctx, intake):

@@ -1,0 +1,189 @@
+"""额度用完时自动换运行时在对话流水线里的两个触发点（全平台自动切换为「开」时才生效）。
+
+- 开轮前（`_capacity_before_turn`）：当前席位的账号已知用完就不开这一轮，先换；换席位当场完成、
+  这一轮照常开；换实例或哪儿都没余量时把这一轮放回队列，换好或额度恢复后再认领。
+- 轮中撞限（`_continue_after_limit`）：这一轮的回复位置只写一行状态，换完后在同一个会话里
+  另排一轮把原消息接着做完（载荷 `continue_after_limit` 记第几次）。
+
+决定换不换、换到哪、等到什么时候都在 `core/bots/auto_switch_act.py`；这里只处理这一轮任务。
+"""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bots import auto_switch_act
+from coreman.core.bus import outbox, tasks
+from coreman.core.chat import liveness
+from coreman.core.chat.rate_limit import countdown
+from coreman.core.i18n.messages import msg
+from coreman.core.timeutils import parse_ts
+from coreman.runtime.worker.chat import queued_batch
+from coreman.runtime.worker.chat.base import ChatStageBase
+from coreman.runtime.worker.chat.models import Intake
+from coreman.runtime.worker.context import TaskContext
+
+# 续跑任务的载荷：这是原消息因额度中断后的第几次续跑。
+CONTINUE_KEY = "continue_after_limit"
+# 这条消息在开轮前已经引发过几次切换。
+SWITCHES_KEY = "auto_switches"
+# 这条消息从什么时候开始等额度（ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
+WAIT_SINCE_KEY = "quota_wait_since"
+# 续跑一轮的本轮说明：原生会话带得过去时用；带不过去的首轮本来就附着原会话的对话。
+CONTINUE_NOTE = "上一轮因额度中断，接着把刚才的请求做完，已经完成的步骤不要重做。"
+WAIT_EXPIRED_CODE = "quota_wait_expired"
+# 旁听插话与调度是当下才有意义的轮次：换席位照做，但不为换实例或等额度把它们放回队列。
+IMMEDIATE_ORIGINS = ("observe", "dispatch")
+
+
+def waiting_text(ctx: TaskContext, platform: str, act: auto_switch_act.Act, now: datetime) -> str:
+    """「都没余量」时告诉会话的那一句。同一次事件里说过了就只说还在等。"""
+    if not act.first or act.resume_at is None:
+        return msg("auto_switch_still_waiting", ctx.locale)
+    if platform == "feishu":
+        # 飞书卡片按看的人的时区显示时刻。
+        return msg("auto_switch_waiting_at", ctx.locale, time=liveness.clock(act.resume_at, now))
+    return msg(
+        "auto_switch_waiting_in", ctx.locale, duration=countdown(act.resume_at, now, ctx.locale)
+    )
+
+
+class CapacityStage(ChatStageBase):
+    """自动换运行时的两个触发点。"""
+
+    async def _defer_for_capacity(
+        self, ctx: TaskContext, seconds: float, patch: dict[str, Any]
+    ) -> bool:
+        """把这一轮放回队列并在载荷上记下状态；返回是否放回去了（被请求取消的放不回去）。"""
+        async with ctx.session_factory() as session:
+            deferred = await tasks.defer(session, ctx.task.id, seconds=seconds)
+            if deferred:
+                current = await tasks.get(session, ctx.task.id)
+                if current is not None:
+                    current.payload = {**current.payload, **patch}
+            await session.commit()
+        return deferred
+
+    async def _say_waiting(
+        self, session: AsyncSession, ctx: TaskContext, intake: Intake, text: str
+    ) -> None:
+        """还没开流的一轮要等额度：单发一条说明（飞书引用原消息）。"""
+        target: dict[str, Any] = {"chat_id": intake.chat_id}
+        payload: dict[str, Any] = {"markdown": text}
+        message_id = intake.inbound.reply_context.get("message_id")
+        if intake.bot.platform == "feishu" and message_id:
+            # 飞书引用回复读的是 text，不读 markdown。
+            target["message_id"] = message_id
+            payload = {"text": text, "_reply": True}
+        await outbox.add(
+            session,
+            bot_id=intake.bot.id,
+            platform=intake.bot.platform,
+            kind="send",
+            dedupe_key=f"task:{ctx.task.id}:quota_wait:{ctx.task.attempts}",
+            target=target,
+            payload=payload,
+        )
+
+    async def _capacity_before_turn(self, ctx: TaskContext, intake: Intake) -> bool:
+        """开轮前：当前席位的账号已知用完就先换运行时。返回 True 表示这一轮先不开，任务已由这里
+        处置（放回队列，或等太久按失败结束）。自动切换没开、账号有余量时返回 False。
+
+        自动切换出错、超时，或者这一轮没能放回队列，也返回 False：照旧开这一轮（撞限就按原来的
+        方式收尾），不会因为自动切换把这条消息弄丢。
+        """
+        payload = ctx.task.payload
+        if payload.get("api_client"):
+            # 业务系统发起的任务有自己的等额度逻辑（见 chat/api.py），不在这里换。
+            return False
+        now = datetime.now(UTC)
+        switches = int(payload.get(SWITCHES_KEY) or 0)
+        act = await auto_switch_act.ensure_within(
+            auto_switch_act.TURN_BUDGET_SECONDS,
+            ctx.session_factory,
+            ctx.settings_store,
+            ctx.cipher,
+            bot_id=intake.bot.id,
+            trigger="pre_turn",
+            now=now,
+            session_key=intake.session_key,
+            switches=switches,
+        )
+        if act.kind in ("off", "healthy"):
+            return False
+        if act.kind == "seat":
+            # 换了席位，实例没变：这一轮照常开；记下次数，防同一条消息换个不停。
+            ctx.task.payload = {**payload, SWITCHES_KEY: switches + 1}
+            try:
+                async with ctx.session_factory() as session:
+                    current = await tasks.get(session, ctx.task.id)
+                    if current is not None:
+                        current.payload = {**current.payload, SWITCHES_KEY: switches + 1}
+                    await session.commit()
+            except Exception:  # noqa: BLE001 次数没记上不影响这一轮
+                ctx.log.warning("auto_switch_count_not_saved", exc_info=True)
+            return False
+        if payload.get("origin") in IMMEDIATE_ORIGINS:
+            # 过后再说就不合时宜了：不排队等，这一轮照旧开（撞限就按原来的方式收尾）。
+            return False
+        # 等的是平台的事：再认领时不按「等太久」问一次还要不要处理。
+        patch: dict[str, Any] = {"queued_migrating": True}
+        try:
+            if act.kind == "relay":
+                seconds = auto_switch_act.RELAY_WAIT_SECONDS
+                patch[SWITCHES_KEY] = switches + (1 if act.started else 0)
+            else:
+                since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
+                assert act.resume_at is not None
+                if now - since > auto_switch_act.WAIT_MAX:
+                    await self._wait_expired(ctx, intake)
+                    return True
+                seconds = (act.resume_at - now).total_seconds()
+                patch[WAIT_SINCE_KEY] = since.isoformat()
+            deferred = await self._defer_for_capacity(ctx, seconds, patch)
+        except Exception:  # noqa: BLE001 没放回去：任务还在手上，这一轮照旧开
+            ctx.log.warning("auto_switch_before_turn_failed", exc_info=True)
+            return False
+        # 到这里任务已经不归这一轮了（放回了队列，或刚被请求取消）：后面出错只记日志。
+        try:
+            if not deferred:
+                # 没放回去：这条刚被请求取消（stop / 被更新的消息替代），按取消收尾。
+                async with ctx.session_factory() as session:
+                    await tasks.finish(
+                        session,
+                        ctx.task.id,
+                        status="cancelled",
+                        error_code=ctx.cancel_reason or "cancelled",
+                        only_active=True,
+                    )
+                    await session.commit()
+            elif act.kind == "wait" and act.first and queued_batch.is_plain(ctx.task):
+                async with ctx.session_factory() as session:
+                    await self._say_waiting(
+                        session, ctx, intake, waiting_text(ctx, "plain", act, now)
+                    )
+                    await session.commit()
+        except Exception:  # noqa: BLE001
+            ctx.log.warning("auto_switch_before_turn_notice_failed", exc_info=True)
+        ctx.log.info("auto_switch_before_turn", outcome=act.kind, deferred=deferred)
+        return True
+
+    async def _wait_expired(self, ctx: TaskContext, intake: Intake) -> None:
+        """等额度等过了上限：这条不做了，告诉会话一声（不出声的轮次只结任务）。"""
+        async with ctx.session_factory() as session:
+            if queued_batch.is_plain(ctx.task):
+                await self._say_waiting(
+                    session, ctx, intake, msg("auto_switch_wait_expired", ctx.locale)
+                )
+            await tasks.finish(
+                session,
+                ctx.task.id,
+                status="failed",
+                error_code=WAIT_EXPIRED_CODE,
+                only_active=True,
+            )
+            await session.commit()
+        ctx.log.warning("auto_switch_wait_expired")

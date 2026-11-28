@@ -269,6 +269,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "group_queued": "收到，我先把手上的事做完，接着就处理这个。",
         "switch_in_progress": "正在换运行时，换好后自动处理这条消息，不用重发。",
+        # 额度用完时自动换运行时（全平台自动切换为「开」时）。
+        "auto_switch_continuing": "额度用完了，正在换一个运行时接着做",
+        "auto_switch_model_changed": "额度原因，已改用 {model} 接着处理",
+        "auto_switch_waiting_at": ("各运行时的额度都用完了，预计 {time} 恢复后自动继续，不用重发"),
+        "auto_switch_waiting_in": (
+            "各运行时的额度都用完了，预计 {duration} 后恢复并自动继续，不用重发"
+        ),
+        "auto_switch_still_waiting": "额度还没恢复，恢复后自动继续，不用重发",
+        "auto_switch_wait_expired": (
+            "运行时额度等了 7 天仍未恢复，这条消息没有处理，需要的话请重新发送"
+        ),
         "assistant_private_only": (
             "这个应用是个人助理，只支持私聊，我已经退出刚才的群。有事请直接私聊我。"
         ),
@@ -723,6 +734,23 @@ MESSAGES: dict[str, dict[str, str]] = {
         "group_queued": "了解です。今の作業が終わったら続けてこれに対応します。",
         "switch_in_progress": (
             "ランタイムを切り替え中です。完了後にこのメッセージを自動で処理しますので、再送は不要です。"
+        ),
+        "auto_switch_continuing": "利用枠を使い切りました。別のランタイムに切り替えて続けます",
+        "auto_switch_model_changed": "利用枠の都合により、{model} に切り替えて続けています",
+        "auto_switch_waiting_at": (
+            "すべてのランタイムの利用枠を使い切りました。{time} ごろ回復したら自動で続けます。"
+            "再送は不要です"
+        ),
+        "auto_switch_waiting_in": (
+            "すべてのランタイムの利用枠を使い切りました。"
+            "約 {duration} 後に回復したら自動で続けます。再送は不要です"
+        ),
+        "auto_switch_still_waiting": (
+            "利用枠はまだ回復していません。回復したら自動で続けます。再送は不要です"
+        ),
+        "auto_switch_wait_expired": (
+            "ランタイムの利用枠が 7 日待っても回復しなかったため、"
+            "このメッセージは処理していません。必要であれば再送してください"
         ),
         "assistant_private_only": (
             "このアプリは個人アシスタントで、個別チャットのみ対応しています。"
