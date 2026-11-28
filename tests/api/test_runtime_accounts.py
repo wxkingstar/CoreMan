@@ -274,3 +274,45 @@ async def test_limit_hit_recording_failure_is_swallowed(db_session, monkeypatch)
     monkeypatch.setattr(accounts, "lock", boom)
     await accounts.note_limit_hit(db_session, relay.id, None)
     assert await account_keys(db_session) == set()
+
+
+async def test_account_bookkeeping_failure_does_not_break_the_report(db_session, monkeypatch):
+    relay = await relay_on(db_session, "a", caps("a@example.com"))
+
+    async def boom(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("coreman.core.relay.quota._write_account", boom)
+    stored = await save_quota(
+        db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=23))
+    )
+    await db_session.commit()
+    await db_session.refresh(relay)
+    # 上报实例自己的列照常写，账号行没有数据，调用方的事务还能提交。
+    assert stored is True and relay.rate_limit_7d_used_pct == 23
+    row = await account(db_session, "a@example.com")
+    assert row is None or row.observation is None
+
+
+async def test_failing_sql_in_the_account_write_rolls_back_only_that_step(db_session, monkeypatch):
+    relay = await relay_on(db_session, "a", caps("a@example.com"))
+    peer = await relay_on(db_session, "b", caps("a@example.com"))
+    real_store = accounts.store
+
+    def broken_store(row, state, now):
+        real_store(row, state, now)
+        # 账号行写了一半，再让数据库报错：保存点回滚后这半步不能留下。
+        row.observation = {"x": 1}
+        row.five_hour_used_pct = Decimal("1000000")  # 超出 numeric(5,2)
+
+    monkeypatch.setattr(accounts, "store", broken_store)
+    await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=23)))
+    # 保存点之外的事务没有被中止：还能继续执行语句并提交。
+    await db_session.execute(select(RuntimeAccount))
+    await db_session.commit()
+    await db_session.refresh(relay)
+    await db_session.refresh(peer)
+    assert relay.rate_limit_7d_used_pct == 23
+    assert peer.rate_limit_7d_used_pct is None
+    row = await account(db_session, "a@example.com")
+    assert row is None or (row.observation is None and row.seven_day_used_pct is None)

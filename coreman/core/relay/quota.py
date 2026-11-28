@@ -11,8 +11,11 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError, field_valida
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RelayServer, RuntimeNode
+from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.logging import get_logger
 from coreman.core.relay import accounts
+
+log = get_logger(__name__)
 
 
 class QuotaWindow(BaseModel):
@@ -121,17 +124,44 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
             wrote = True
     if not sharing or account is None or ref.account != account.account:
         return wrote
+    try:
+        # 账号行与同账号其他实例的记账放在保存点里：出错只回滚这一步，不拖垮调用方的事务
+        # （对话收尾也走这里）。上报实例自己的直接合并已在上面执行，不受影响。
+        async with session.begin_nested():
+            stored = await _write_account(
+                session, account, quota, relay_id, relay, before, peers, locked, now
+            )
+    except Exception:
+        log.warning("runtime_account_quota_not_recorded", relay_id=str(relay_id), exc_info=True)
+        return wrote
+    return wrote or stored
+
+
+async def _write_account(
+    session: AsyncSession,
+    account: RuntimeAccount,
+    quota: Quota,
+    relay_id: uuid.UUID,
+    relay: RelayServer | None,
+    before: dict[str, Any] | None,
+    peers: list[uuid.UUID],
+    locked: dict[uuid.UUID, RelayServer],
+    now: datetime,
+) -> bool:
+    """把这次上报写进账号行，再投到同账号的其他实例上；返回是否写了账号行。"""
     state = accounts.account_state(account)
     if account.observation is None and before is not None:
         # 账号行还没有记录（刚升级）：从上报实例现有的额度接着算，不从空白开始。
         state = dict(before)
     merged = _merge(state, quota.model_copy(update={"seat_id": None}), now=now, shared_from=None)
     if merged is None:
-        return wrote
+        return False
     accounts.store(account, {**state, **merged}, now)
     accounts.clear_if_recovered(account)
     await session.flush()
-    for peer_id in await accounts.instances_on(session, provider, account.account, among=peers):
+    for peer_id in await accounts.instances_on(
+        session, account.provider, account.account, among=peers
+    ):
         peer = locked.get(peer_id)
         if peer is None or (peer_id == relay_id and relay is not None):
             continue
