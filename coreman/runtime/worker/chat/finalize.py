@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -61,6 +62,10 @@ def never_reached_node(error: BaseException | None) -> bool:
     """这一轮的请求确定没有到过节点：排队超时，且撤销时调用仍在排队（节点从没领到）。"""
     cause = error.__cause__ if isinstance(error, RelayBusyError) else None
     return isinstance(cause, RuntimeQueueTimeout) and cause.unclaimed
+
+
+# 撞限记录发生在送达回复之前，最多等这么久（秒）。
+OBSERVE_TIMEOUT_SECONDS = 5
 
 
 class FinalizeStage(ChatStageBase):
@@ -214,8 +219,9 @@ class FinalizeStage(ChatStageBase):
 
     async def _observe_auto_switch(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
         """这一轮撞了限：全平台自动切换不是「关」时，记下此刻会把这位员工换到哪。只记录，
-        什么都不动；出错只记日志，不影响这一轮收尾。"""
-        try:
+        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。"""
+
+        async def record() -> None:
             mode = await auto_switch.mode(ctx.settings_store)
             if mode == "off":
                 return
@@ -233,7 +239,10 @@ class FinalizeStage(ChatStageBase):
                     now=datetime.now(UTC),
                 )
                 await session.commit()
-        except Exception:  # noqa: BLE001 只是记录，失败不能影响这一轮
+
+        try:
+            await asyncio.wait_for(record(), timeout=OBSERVE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 只是记录，失败或超时都不能影响这一轮
             ctx.log.warning("auto_switch_observe_failed", exc_info=True)
 
     async def _finalize(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
