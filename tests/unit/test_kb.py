@@ -71,18 +71,20 @@ def test_doc_unit_only_sends_sections_not_seen_before() -> None:
     assert first is not None and len(first.batches) == 1
     assert "一" in first.batches[0].text and "二" in first.batches[0].text
     assert (
-        sources.doc_unit("rules", "k", "rules:k", "文档", "# A\n一\n# B\n二", first.mark, TODAY)
+        sources.doc_unit(
+            "rules", "k", "rules:k", "文档", "# A\n一\n# B\n二", first.marks["k"], TODAY
+        )
         is None
     )
     changed = sources.doc_unit(
-        "rules", "k", "rules:k", "文档", "# A\n一\n# B\n改了\n# C\n三", first.mark, TODAY
+        "rules", "k", "rules:k", "文档", "# A\n一\n# B\n改了\n# C\n三", first.marks["k"], TODAY
     )
     assert changed is not None
     text = changed.batches[0].text
     assert "改了" in text and "三" in text and "一" not in text
     # 只删了一段：没有要抽的，但进度要更新。
-    removed = sources.doc_unit("rules", "k", "rules:k", "文档", "# A\n一", first.mark, TODAY)
-    assert removed is not None and removed.batches == () and len(removed.mark) == 1
+    removed = sources.doc_unit("rules", "k", "rules:k", "文档", "# A\n一", first.marks["k"], TODAY)
+    assert removed is not None and removed.batches == () and len(removed.marks["k"]) == 1
 
 
 def test_render_system_has_no_addresses() -> None:
