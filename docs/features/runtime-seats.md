@@ -32,7 +32,7 @@ Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时
 
 ## 额度
 
-当前席位的额度显示在实例上，和原来一样。切换时，旧席位当时的额度存进 `relay_servers.seat_quotas`，再换上新席位上一次切走时存下的额度；从没用过的席位额度为空，等下一次对话或每小时的采集刷新。额度提醒和额度表照常按当前席位计算。
+额度按账号记（见 [运行时自动切换](runtime-auto-switch.md) 的「额度按账号记」）。弹框里每个席位显示的是它的账号此刻的额度和观测时间：同一个账号在别的节点上刚上报过，这里也跟着变。切换后实例上显示新席位账号的额度；这个账号还没有观测过时显示旧快照，没有就为空，不会再显示旧席位的数字，等下一次对话、每小时的采集，或在弹框里点「刷新额度」（Claude、Codex 席位；Claude 会发一次最小请求、用少量额度）。账号已知用完时显示「已用完，约 X 恢复」。额度提醒和额度表照常按当前席位计算。
 
 切换后节点列表里的账号立刻换成新席位的，不用等下一次心跳。这需要运行时节点升级到包含这项改动的版本；没升级的节点仍要等下一次心跳才更正。
 
@@ -41,6 +41,7 @@ Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时
 - 当前席位写进守护进程的环境变量，之后启动的驱动、健康检查、技能安装和 MCP 授权都继承它。
 - 切换时守护进程在新 socket 上起一个继承新席位环境的驱动，接后续请求；旧驱动等它手上的请求结束再停。
 - 节点在心跳的 `capabilities.<AI>.seats` 上报各席位的账号与登录状态，并声明 `seat_switch_v1`。
-- 接口：`POST /api/admin/runtime-nodes/{节点}/{AI}/seats`，以及 `…/seats/{席位}/login`、`…/login/complete`、`…/activate`、`DELETE …/seats/{席位}`，给平台管理员和 AI 委员会，并记审计（`runtime.seat_create`、`runtime.seat_login`、`runtime.seat_activate`、`runtime.seat_remove`）。
+- 接口：`POST /api/admin/runtime-nodes/{节点}/{AI}/seats`，以及 `…/seats/{席位}/login`、`…/login/complete`、`…/activate`、`…/quota-probe`、`DELETE …/seats/{席位}`，给平台管理员和 AI 委员会，并记审计（`runtime.seat_create`、`runtime.seat_login`、`runtime.seat_activate`、`runtime.seat_quota_probe`、`runtime.seat_remove`）。
+- 节点声明 `seat_quota_probe_v1` 时能按席位读额度（节点操作 `seat-quota-probe`）；目前只有 Claude、Codex 声明。
 
 需要数据库迁移 `0069`，运行时节点也要升级；未升级的节点在弹框里提示先升级。

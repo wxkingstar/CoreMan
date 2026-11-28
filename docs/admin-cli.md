@@ -409,7 +409,10 @@ coreman runtimes seat-login-complete node-1 claude bob --session <登录会话> 
 coreman runtimes seat-login-complete node-1 opencode bob --session <登录会话> --code-file -   # 从标准输入读 API Key
 coreman runtimes seat-activate node-1 claude bob --yes   # 整机切换：新对话都用这个席位，进行中的在原席位跑完
 coreman runtimes seat-remove node-1 claude bob --yes
+coreman runtimes seat-probe node-1 claude bob            # 用这个席位读一次额度（Claude 会发一次最小请求）
 ```
+
+`seats` 的「额度」一列是每个席位的账号此刻的额度（额度按账号记），账号已知用完时带预计恢复时间。
 
 登录分两步：`seat-login` 让节点上的 CLI 发起登录并打印下一步该执行的命令。Claude 在浏览器登录后把页面给出的认证码用 `--code` 填回；Codex 在浏览器输入一次性代码，授权完成后直接执行 `seat-login-complete`；OpenCode 填 API Key。
 
