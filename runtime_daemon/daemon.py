@@ -514,18 +514,29 @@ def claude_seat_limits(env: dict, directory: Path) -> dict:
         "plan",
     ]
     try:
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             command,
-            capture_output=True,
             text=True,
-            timeout=SEAT_PROBE_TIMEOUT,
             env=env,
             cwd=str(directory),
             stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
         )
-    except (OSError, subprocess.TimeoutExpired) as exc:
+    except OSError as exc:
         raise OperationError("额度请求没有完成") from exc
-    windows = claude_rate_limit_windows(proc.stdout)
+    try:
+        stdout, _ = proc.communicate(timeout=SEAT_PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        # CLI 可能带起子进程：连整个进程组一起结束，免得留在节点上。
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
+        raise OperationError("额度请求没有完成") from exc
+    except OSError as exc:
+        raise OperationError("额度请求没有完成") from exc
+    windows = claude_rate_limit_windows(stdout)
     if windows:
         return {**windows, "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if proc.returncode != 0:
@@ -831,7 +842,7 @@ class RuntimeAgent(Agent):
                     "relay/rate-limits",
                     {"rate_limits": {**limits, "seat_id": seat_id, "source": "probe"}},
                 )
-            except OperationError:
+            except (OperationError, OSError, ValueError):
                 continue
 
     def seat_limits(self, seat_id: str) -> dict:

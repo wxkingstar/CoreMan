@@ -366,3 +366,9 @@ async def test_discovery_declares_seat_quota_probe_only_where_quota_exists(
     declare_capabilities(daemon, monkeypatch, "opencode", {})
     await daemon.discover()
     assert daemon.capabilities["opencode"]["seat_quota_probe_v1"] is False
+
+
+async def test_antigravity_does_not_declare_seat_quota_probe(healing_daemon, monkeypatch):
+    declare_capabilities(healing_daemon, monkeypatch, "antigravity", {})
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["antigravity"]["seat_quota_probe_v1"] is False

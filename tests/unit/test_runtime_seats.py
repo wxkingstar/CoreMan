@@ -502,3 +502,65 @@ def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, m
         "source": "probe",
     }
     agent.stop.set()
+
+
+def test_claude_seat_quota_probe_timeout_kills_the_whole_process_group(
+    daemon, monkeypatch, tmp_path
+):
+    fake_claude(tmp_path, monkeypatch)
+    killed = []
+
+    class Hung:
+        pid = 4242
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def communicate(self, timeout=None):
+            raise subprocess.TimeoutExpired("claude", timeout)
+
+        def wait(self):
+            killed.append("waited")
+
+    monkeypatch.setattr(module.subprocess, "Popen", Hung)
+    monkeypatch.setattr(module.os, "killpg", lambda pid, sig: killed.append((pid, sig)))
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    with pytest.raises(OperationError, match="额度请求没有完成"):
+        agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
+    assert killed == [(4242, module.signal.SIGKILL), "waited"]
+    agent.stop.set()
+
+
+def test_standby_seat_os_error_does_not_stop_the_other_seats(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "codex", "relay-codex")
+    broken = daemon.seats.create("codex", "B")
+    fine = daemon.seats.create("codex", "C")
+    daemon.capabilities["codex"] = {
+        "installed": True,
+        "login": "ready",
+        "seats": [
+            {"id": DEFAULT, "login": "ready", "active": True},
+            {"id": broken, "login": "ready", "active": False},
+            {"id": fine, "login": "ready", "active": False},
+        ],
+    }
+
+    def limits(env=None):
+        home = (env or {}).get("CODEX_HOME")
+        if home == str(daemon.seats.directory("codex", broken)):
+            raise FileNotFoundError("codex")
+        return {"seven_day": {"used_percentage": 5}}
+
+    reports = []
+    monkeypatch.setattr(agent, "codex_limits", limits)
+    monkeypatch.setattr(agent, "report", lambda endpoint, body: reports.append(body["rate_limits"]))
+    agent.probe_rate_limits()
+    assert [r["seat_id"] for r in reports] == [DEFAULT, fine]
+    agent.stop.set()
+
+
+def test_antigravity_has_no_seat_quota_probe(daemon):
+    agent = module.RuntimeAgent(daemon, "antigravity", "relay-antigravity")
+    with pytest.raises(OperationError, match="没有额度数据"):
+        agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
+    agent.stop.set()
