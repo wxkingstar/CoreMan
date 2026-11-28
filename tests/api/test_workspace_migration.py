@@ -1718,3 +1718,29 @@ async def test_different_zones_keep_relaying_with_normal_limits(
     assert ("workspace-pack", "read") in steps
     export = next(p for op, p in seen if op == "workspace-export")
     assert "limits" not in export
+
+
+async def test_switch_still_completes_when_the_node_link_cannot_be_recorded(
+    client, db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.relay import agent_client, node_links
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(node_links, "record", broken)
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == set()

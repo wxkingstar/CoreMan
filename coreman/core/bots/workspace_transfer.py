@@ -823,9 +823,17 @@ async def prepare_switch(
                     ) from exc
                 if old.runtime_node_id and target.runtime_node_id:
                     # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
-                    await node_links.record(
-                        session, old.runtime_node_id, target.runtime_node_id, shared, utcnow()
-                    )
+                    try:
+                        async with session.begin_nested():
+                            await node_links.record(
+                                session,
+                                old.runtime_node_id,
+                                target.runtime_node_id,
+                                shared,
+                                utcnow(),
+                            )
+                    except Exception:
+                        log.warning("runtime_node_link_not_recorded", exc_info=True)
             if is_assistant(bot):
                 return await prepare_assistant_directory(
                     session,

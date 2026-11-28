@@ -19,7 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import runtime as assistant_runtime
-from coreman.core.assistants.records import is_assistant
+from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bots.permissions import relay_allowed_for_bot
 from coreman.core.bots.relay_policy import backend_unavailable_reason, relay_visible
 from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
@@ -108,10 +108,21 @@ async def plan_switch(
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
-    员工设为不自动换、没绑运行时时为空；`seat_only`（含个人助理）只有第 1 层。换到别的实例的
+    员工设为不自动换、没绑运行时时为空；员工已停用、个人助理不在可用状态、工作目录不是 ready
+    （正在换机、初始化或忙）时也为空，已经在进行的切换不会被排到前面去。创建人账号停用或已删除
+    时只剩第 1 层（可见性与团队策略按创建人的身份算，停用的人不再能授权别的实例）。
+    不会换回员工当前正在用的账号：同一种 AI 上账号相同的席位和实例都不进候选，不论账号
+    有没有记过用完。`seat_only`（含个人助理）只有第 1 层。换到别的实例的
     候选按员工创建人的身份过可见性与团队策略，和手动切换时的校验一致。`setting` 给了就不看
     员工自己的设置（限流切换卡片是人来点的，不受自动切换的范围限制）。
     """
+    if (
+        not bot.enabled
+        or inactive_assistant(bot)
+        or bot.workspace_state != "ready"
+        or bot.relay_server_id is None
+    ):
+        return []
     setting = setting or setting_of(bot)
     current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
     if setting == "off" or current is None or current.runtime_node_id is None:
@@ -120,6 +131,7 @@ async def plan_switch(
     here = await session.get(RuntimeNode, current.runtime_node_id, populate_existing=True)
     rows = await accounts.load_accounts(session)
     out: list[Candidate] = []
+    current_account = accounts.seat_ref(here, provider, None).account
     cap = ((here.capabilities or {}).get(provider) or {}) if here is not None else {}
     if here is not None and _usable(here) and cap.get("seat_switch_v1") is True:
         for seat in cap.get("seats") or []:
@@ -128,7 +140,7 @@ async def plan_switch(
             seat_id = str(seat.get("id") or "")
             ref = accounts.seat_ref(here, provider, seat_id)
             room = of_account(rows.get((provider, ref.account)), provider, now)
-            if room.state == "exhausted":
+            if room.state == "exhausted" or (current_account and ref.account == current_account):
                 continue
             out.append(
                 Candidate(
@@ -147,7 +159,7 @@ async def plan_switch(
                 )
             )
     creator = await session.get(User, bot.created_by)
-    if setting != "on" or creator is None:
+    if setting != "on" or creator is None or creator.status != "active":
         return sorted(out, key=_order)
     relays = list(
         await session.scalars(
@@ -193,6 +205,8 @@ async def plan_switch(
             rows.get((relay.model_provider, ref.account)), relay.model_provider, now, relay=relay
         )
         if room.state == "exhausted":
+            continue
+        if current_account and relay.model_provider == provider and ref.account == current_account:
             continue
         # 助理只能去助理池或所有者本人的私有运行时；普通员工不能进助理的节点。
         problem = (
