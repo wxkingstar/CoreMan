@@ -103,6 +103,17 @@ def _usable(node: RuntimeNode | None) -> bool:
     return bool(node is not None and node.is_active and not node.draining and online(node))
 
 
+def plannable(bot: Bot) -> bool:
+    """这位员工现在能不能排切换计划：已停用、个人助理不在可用状态、工作目录不是 ready、
+    没绑运行时的，都不排。"""
+    return bool(
+        bot.enabled
+        and not inactive_assistant(bot)
+        and bot.workspace_state == "ready"
+        and bot.relay_server_id is not None
+    )
+
+
 async def plan_switch(
     session: AsyncSession,
     bot: Bot,
@@ -123,12 +134,7 @@ async def plan_switch(
     `actor` 给了就按这个人的身份过可见性与团队策略（限流切换卡片是给触发它的人的，点的时候也
     按点的人校验），创建人停用或已删除时也不再只剩席位；不给（无人值守）就按创建人的身份。
     """
-    if (
-        not bot.enabled
-        or inactive_assistant(bot)
-        or bot.workspace_state != "ready"
-        or bot.relay_server_id is None
-    ):
+    if not plannable(bot):
         return []
     setting = setting or setting_of(bot)
     current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
@@ -259,11 +265,14 @@ async def card_target(
     卡片是给触发它的人的：可见性与团队策略按他的身份算（点卡片时也按他校验）；余量不知道的
     不推荐（「不知道空不空」不是「空」）。没有合适的返回 None，不发卡片。
     """
-    for candidate in await plan_switch(session, bot, now, setting="on", actor=user):
-        if candidate.kind != "relay" or candidate.lossy or candidate.needs_probe:
-            continue
-        return await session.get(RelayServer, candidate.relay_id)
-    return None
+    eligible = [
+        c
+        for c in await plan_switch(session, bot, now, setting="on", actor=user)
+        if c.kind == "relay" and not c.lossy and not c.needs_probe
+    ]
+    # 文案说的是「换到余量更多的运行时」：有余量的排在前面，只剩紧张的才推荐紧张的。
+    pick = next((c for c in eligible if c.capacity == "ok"), eligible[0] if eligible else None)
+    return await session.get(RelayServer, pick.relay_id) if pick else None
 
 
 @dataclass(frozen=True)
@@ -344,10 +353,11 @@ async def observe(
 ) -> AutoSwitchEvent | None:
     """只记录：这位员工的一轮撞了限，记下此刻会把它换到哪（方案的第一项），什么都不动。
 
-    员工设为不自动换的不记。同一位员工在同一个账号上，`OBSERVE_EVERY` 之内只记一条：一个账号
+    员工设为不自动换、或现在排不了计划（见 `plannable`）的不记：那样的空计划会被读成
+    「哪儿都去不了」。同一位员工在同一个账号上，`OBSERVE_EVERY` 之内只记一条：一个账号
     用完后它的每一轮都会撞限。
     """
-    if setting_of(bot) == "off":
+    if setting_of(bot) == "off" or not plannable(bot):
         return None
     relay = await session.get(RelayServer, relay_id)
     if relay is None:

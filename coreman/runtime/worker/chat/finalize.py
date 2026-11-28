@@ -189,7 +189,7 @@ class FinalizeStage(ChatStageBase):
                 "current_relay_id": str(current.id),
                 "current_name": labels[current.id],
                 "target_relay_id": str(target.id),
-                "target_name": labels[target.id],
+                "target_name": labels.get(target.id, target.name),
                 "target_pct_7d": pct,
                 "chat_id": pre.intake.chat_id,
                 "chat_type": pre.intake.chat_type,
@@ -211,7 +211,7 @@ class FinalizeStage(ChatStageBase):
         return verdict, switch_offer_card(
             task_id=question_task_id(prefix, 0),
             current_name=labels[current.id],
-            target_name=labels[target.id],
+            target_name=labels.get(target.id, target.name),
             pct_text=f"{pct:.0f}%" if pct is not None else msg("rl_pct_unknown", ctx.locale),
             icon_url=await self._icon_url(ctx),
             locale=ctx.locale,

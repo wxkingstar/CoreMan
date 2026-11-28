@@ -7,7 +7,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bots.auto_switch import mode, plan_switch
+from coreman.core.bots.auto_switch import card_target, mode, plan_switch
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Team, User
 from coreman.core.relay import node_links
 from tests.integration.auto_switch_helpers import (
@@ -575,3 +575,39 @@ async def test_opencode_instance_as_a_relay_target(db_session: AsyncSession) -> 
     ]
     assert plan[0].as_json()["account"] == "opencode-go"
     assert plan[0].capacity == "ok" and plan[0].used is None
+
+
+async def test_card_prefers_a_runtime_with_room_over_a_nearly_full_one(
+    db_session: AsyncSession,
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    await home(db_session, bot)
+    # 第 2 层（共享同一份目录）但 5 小时窗口已快满；第 3 层有余量。
+    tight = await other_relay(db_session, "node-near", used=(95, 5))
+    roomy = await other_relay(db_session, "node-far", used=(5, 5))
+    await node_links.record(
+        db_session,
+        await bot_node_id(bot, db_session),
+        tight.runtime_node_id,
+        True,
+        datetime.now(UTC),
+    )
+    await db_session.commit()
+    user = await db_session.get(User, bot.created_by)
+    assert user is not None
+    now = datetime.now(UTC)
+    plan = await plan_switch(db_session, bot, now, setting="on", actor=user)
+    assert [(c.tier, c.capacity) for c in plan] == [(2, "tight"), (3, "ok")]
+    target = await card_target(db_session, bot, user, now)
+    assert target is not None and target.id == roomy.id
+    # 只剩紧张的那一个时照样推荐它。
+    roomy.is_active = False
+    await db_session.commit()
+    target = await card_target(db_session, bot, user, now)
+    assert target is not None and target.id == tight.id
+
+
+async def bot_node_id(bot: Bot, session: AsyncSession) -> uuid.UUID:
+    relay = await session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None and relay.runtime_node_id is not None
+    return relay.runtime_node_id
