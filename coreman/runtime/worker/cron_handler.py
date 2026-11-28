@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants.records import is_assistant
 from coreman.core.auth.system_access import build_system_access, mcp_runtime_supported
 from coreman.core.auth.token_issues import record_issues
+from coreman.core.bots import auto_switch, auto_switch_act
 from coreman.core.bus import tasks
 from coreman.core.chat import chat_logs
 from coreman.core.chat import human_collaboration as human
@@ -61,7 +62,7 @@ from coreman.core.prompting import (
     sanitize_user_input,
 )
 from coreman.core.prompting.rich_cards import rich_cards_prompt, with_reply_images
-from coreman.core.relay.accounts import note_limit_hit
+from coreman.core.relay.accounts import active_seat, note_limit_hit
 from coreman.core.relay.client import ChatRequest, IncompleteResultError, RelayError
 from coreman.core.relay.models import backend_of
 from coreman.core.relay.sse import (
@@ -79,8 +80,9 @@ from coreman.core.relay.sse import (
 )
 from coreman.core.runtime_nodes import dev_preview
 from coreman.core.systems_catalog import policy as catalog_policy
-from coreman.core.timeutils import utcnow
+from coreman.core.timeutils import parse_ts, utcnow
 from coreman.core.wecom_personal import policy as wecom_policy
+from coreman.runtime.worker.chat.capacity import SWITCHES_KEY, WAIT_SINCE_KEY
 from coreman.runtime.worker.chat.personal import feishu_guidance
 from coreman.runtime.worker.chat.reply_images import ReplyImages
 from coreman.runtime.worker.chat.wecom_personal import guidance as wecom_guidance
@@ -111,6 +113,10 @@ class CronStreamError(ValueError):
         self.usage, self.tools = usage, list(tools or [])
 
 
+# 撞限后记一条自动切换记录，最多等这么久（秒）。
+OBSERVE_TIMEOUT_SECONDS = 5
+
+
 class CronRunHandler:
     kind = "cron_run"
 
@@ -120,7 +126,101 @@ class CronRunHandler:
 
         if await run_fixed(ctx):
             return
+        if await self._wait_for_capacity(ctx):
+            return
         await self._run(ctx)
+
+    async def _wait_for_capacity(self, ctx: TaskContext) -> bool:
+        """执行前：员工当前席位的账号已知用完就先换运行时（全平台自动切换为「开」时才做）。
+
+        换席位当场完成，照常执行。换实例或哪儿都没余量时把这次执行放回队列，返回 True：这期间
+        到点的下一次按「上一次还在执行」跳过，所以等过了下一次触发时间也只补跑这一次。等过了
+        上限、自动切换没开、自动切换出错或超时、没能放回队列，都照常执行（撞限就按失败收尾，
+        和以前一样）。换了什么、在等什么都记在自动切换记录里（`auto_switch_events`）。
+        """
+        payload = ctx.task.payload
+        if payload.get("human_collaboration_id") or payload.get("approval_external_id"):
+            # 续跑要回到原执行的会话，不在这里换。
+            return False
+        now = utcnow()
+        switches = int(payload.get(SWITCHES_KEY) or 0)
+        act = await auto_switch_act.ensure_within(
+            auto_switch_act.TURN_BUDGET_SECONDS,
+            ctx.session_factory,
+            ctx.settings_store,
+            ctx.cipher,
+            bot_id=ctx.task.bot_id,
+            trigger="pre_turn",
+            now=now,
+            switches=switches,
+        )
+        if act.kind not in ("relay", "wait"):
+            return False
+        if act.kind == "relay":
+            seconds = auto_switch_act.RELAY_WAIT_SECONDS
+            patch: dict[str, Any] = {SWITCHES_KEY: switches + (1 if act.started else 0)}
+        else:
+            since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
+            if act.resume_at is None or now - since > auto_switch_act.WAIT_MAX:
+                return False
+            seconds = (act.resume_at - now).total_seconds()
+            patch = {WAIT_SINCE_KEY: since.isoformat()}
+        try:
+            async with ctx.session_factory() as session:
+                deferred = await tasks.defer(session, ctx.task.id, seconds=seconds)
+                if deferred:
+                    current = await tasks.get(session, ctx.task.id)
+                    if current is not None:
+                        current.payload = {**current.payload, **patch}
+                await session.commit()
+        except Exception:  # noqa: BLE001 没放回去：任务还在手上，照常执行
+            ctx.log.warning("auto_switch_before_cron_failed", exc_info=True)
+            return False
+        ctx.log.info("auto_switch_before_cron", outcome=act.kind, deferred=deferred)
+        return deferred
+
+    async def _after_limit_hit(
+        self, ctx: TaskContext, relay_id: uuid.UUID, seat_id: str | None
+    ) -> None:
+        """这次执行撞了限（已经按失败收尾）：记进自动切换记录。「只记录」时记下此刻会换到哪；
+        「开」时直接换，下一次执行和这台节点上别的轮次就不会再撞。这次执行本身不重跑。
+        出错或超时只记日志。"""
+        try:
+            mode = await auto_switch.mode(ctx.settings_store)
+            if mode == "on":
+                await auto_switch_act.ensure_within(
+                    auto_switch_act.TURN_BUDGET_SECONDS,
+                    ctx.session_factory,
+                    ctx.settings_store,
+                    ctx.cipher,
+                    bot_id=ctx.task.bot_id,
+                    trigger="limit_hit",
+                    now=utcnow(),
+                    hit=True,
+                    hit_seat=seat_id,
+                    hit_relay_id=relay_id,
+                )
+            elif mode == "observe":
+
+                async def record() -> None:
+                    async with ctx.session_factory() as session:
+                        bot = await session.get(Bot, ctx.task.bot_id)
+                        if bot is None:
+                            return
+                        await auto_switch.observe(
+                            session,
+                            bot,
+                            relay_id=relay_id,
+                            seat_id=seat_id,
+                            trigger="limit_hit",
+                            mode=mode,
+                            now=utcnow(),
+                        )
+                        await session.commit()
+
+                await asyncio.wait_for(record(), timeout=OBSERVE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 只是记录与换运行时，不能影响已经收尾的这次执行
+            ctx.log.warning("auto_switch_after_cron_failed", exc_info=True)
 
     async def _run(self, ctx: TaskContext) -> None:
         config = ctx.task.payload.get("config", {})
@@ -135,6 +235,8 @@ class CronRunHandler:
         session_id = uuid.uuid4()
         execution_model: str | None = None
         execution_relay_id: uuid.UUID | None = None
+        # 开始执行时节点的当前席位：流里不带席位，撞限按它记（执行期间席位可能被换走）。
+        execution_seat_id: str | None = None
         # 同事答复后的续跑：不重跑执行前检查，沿用原执行的 Relay 会话，不再挂载求助工具。
         asked_id = ctx.task.payload.get("human_collaboration_id")
         # Tower 决定回来后的续跑：同样不重跑执行前检查，回到提交审批的那个 Relay 会话。
@@ -225,6 +327,12 @@ class CronRunHandler:
                 if relay is None or not relay.is_active:
                     raise ApiError(409, 409, "relay_unavailable")
                 execution_model, execution_relay_id = bot.model, relay.id
+                execution_seat_id = active_seat(
+                    await session.get(RuntimeNode, relay.runtime_node_id)
+                    if relay.runtime_node_id
+                    else None,
+                    relay.model_provider,
+                )
                 access = await build_system_access(
                     session,
                     ctx.cipher,
@@ -471,7 +579,10 @@ class CronRunHandler:
             execution_model,
             execution_relay_id,
             detail=detail,
+            seat_id=execution_seat_id,
         )
+        if error == RATE_LIMITED_CODE and execution_relay_id is not None:
+            await self._after_limit_hit(ctx, execution_relay_id, execution_seat_id)
 
     async def _personal_tools(
         self,
@@ -670,6 +781,7 @@ class CronRunHandler:
         execution_relay_id: uuid.UUID | None = None,
         *,
         detail: str | None = None,
+        seat_id: str | None = None,
     ) -> None:
         unlogged: ChatLogEntry | None = None
         async with ctx.session_factory() as session:
@@ -706,9 +818,9 @@ class CronRunHandler:
             if task.cancel_requested_at is not None:
                 status, error, reply, detail = "failed", "cancelled", "", None
             if error == RATE_LIMITED_CODE and execution_relay_id is not None:
-                # 撞限也是一次观测：给这台实例当前席位的账号记下「已用完」。
-                # _consume 不带回流里的席位帧，所以按收尾时的当前席位记。
-                await note_limit_hit(session, execution_relay_id, None)
+                # 撞限也是一次观测：给跑这次执行的席位的账号记下「已用完」。
+                # _consume 不带回流里的席位帧，所以按开始执行时的当前席位记（`seat_id`）。
+                await note_limit_hit(session, execution_relay_id, seat_id)
             if asked is not None and not asked_id and asked.status == "pending":
                 # 这次执行登记了求助：干净交接后才发出问题，推送内容换成等待说明。
                 if status == "success":
