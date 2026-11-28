@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import SILENT_KEY
+from coreman.core.bots import auto_switch
 from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bus import outbox, streams, tasks
 from coreman.core.chat import chat_logs, interactions, liveness, sessions
@@ -25,6 +26,7 @@ from coreman.core.chat.rate_limit import (
 )
 from coreman.core.db.models import (
     BackgroundRun,
+    Bot,
     BotMember,
     RelayServer,
     Task,
@@ -211,6 +213,30 @@ class FinalizeStage(ChatStageBase):
             icon_url=await self._icon_url(ctx),
             locale=ctx.locale,
         )
+
+    async def _observe_auto_switch(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
+        """这一轮撞了限：全平台自动切换不是「关」时，记下此刻会把这位员工换到哪。只记录，
+        什么都不动；出错只记日志，不影响这一轮收尾。"""
+        try:
+            mode = await auto_switch.mode(ctx.settings_store)
+            if mode == "off":
+                return
+            async with ctx.session_factory() as session:
+                bot = await session.get(Bot, pre.intake.bot.id)
+                if bot is None:
+                    return
+                await auto_switch.observe(
+                    session,
+                    bot,
+                    relay_id=pre.relay.id,
+                    seat_id=out.runtime_seat_id,
+                    trigger="limit_hit",
+                    mode=mode,
+                    now=datetime.now(UTC),
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 只是记录，失败不能影响这一轮
+            ctx.log.warning("auto_switch_observe_failed", exc_info=True)
 
     async def _finalize(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
         intake = pre.intake
@@ -446,6 +472,8 @@ class FinalizeStage(ChatStageBase):
         if not owned:
             ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)
             return
+        if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
+            await self._observe_auto_switch(ctx, pre, out)
         if run is not None:
             from coreman.core.chat import background_runs
 
