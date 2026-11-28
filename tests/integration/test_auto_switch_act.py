@@ -1,0 +1,582 @@
+"""ensure_capacity：当前席位的账号用完时换运行时，并告诉调用方这一轮怎么办。"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from coreman.core.bots import auto_switch, auto_switch_act, switch_relay
+from coreman.core.bots.auto_switch_act import Act, ensure_capacity
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import (
+    AuditLog,
+    AutoSwitchEvent,
+    Bot,
+    RuntimeNode,
+    Task,
+    Team,
+    User,
+)
+from coreman.core.db.session import make_session_factory
+from coreman.core.relay import accounts, seat_probe, seat_switch
+from coreman.core.relay.agent_client import AgentError
+from coreman.core.settings_store import SettingsStore
+from tests.integration.auto_switch_helpers import (
+    SeatAgent,
+    account_quota,
+    backend,
+    bring_online,
+    other_relay,
+    seat,
+    set_mode,
+)
+from tests.integration.worker_helpers import MASTER, seed_bot
+
+S1, S2 = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
+SOON = timedelta(hours=2)
+
+
+@pytest.fixture(autouse=True)
+def _skip_memory_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """这里只看切换的决定与记录；搬文件、搬记忆另有用例覆盖，不连节点。"""
+
+    async def not_configured(*_args: object, **_kwargs: object) -> tuple[str, bool, set]:
+        return "not_configured", False, set()
+
+    monkeypatch.setattr(switch_relay, "prepare_switch", not_configured)
+
+
+async def scene(  # type: ignore[no-untyped-def]
+    session: AsyncSession, monkeypatch: pytest.MonkeyPatch, *seats: dict, mode: str = "on"
+):
+    """员工在 node-1 / claude 上，当前席位的账号 a@example.com 已知用完（两小时后恢复）。"""
+    bot, relay, _ = await seed_bot(session)
+    node = await session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    listed = [seat("default", "a@example.com", active=True), *seats]
+    await bring_online(session, node, {"claude": backend(*listed), "codex": backend()})
+    await account_quota(
+        session, "claude", "a@example.com", used=(40, 40), exhausted_until=datetime.now(UTC) + SOON
+    )
+    await set_mode(session, mode)
+    agent = SeatAgent(listed)
+    monkeypatch.setattr(auto_switch_act, "call_agent", agent)
+    monkeypatch.setattr(seat_probe, "call_agent", agent)
+    return bot, relay, node, agent
+
+
+async def act(db_engine: AsyncEngine, bot: Bot, **kw: object) -> Act:
+    factory = make_session_factory(db_engine)
+    values: dict = {"trigger": "pre_turn", "now": datetime.now(UTC), "session_key": "zs", **kw}
+    return await ensure_capacity(
+        factory, SettingsStore(factory), Cipher(MASTER), bot_id=bot.id, **values
+    )
+
+
+async def events(session: AsyncSession) -> list[AutoSwitchEvent]:
+    rows = await session.execute(
+        select(AutoSwitchEvent)
+        .order_by(AutoSwitchEvent.id)
+        .execution_options(populate_existing=True)
+    )
+    return list(rows.scalars())
+
+
+async def switch_tasks(session: AsyncSession) -> list[Task]:
+    rows = await session.execute(select(Task).where(Task.kind == "relay_switch").order_by(Task.id))
+    return list(rows.scalars())
+
+
+@pytest.mark.parametrize("mode", ["off", "observe"])
+async def test_nothing_happens_unless_the_platform_mode_is_on(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"), mode=mode)
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("off")
+    assert agent.calls == [] and await events(db_session) == []
+
+
+async def test_bot_that_opted_out_and_healthy_account_are_left_alone(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    bot.auto_switch = "off"
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("off")
+    bot.auto_switch = "on"
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    # 当前账号没用完：不换。防来回切换靠的就是这一条。
+    assert await act(db_engine, bot) == Act("healthy")
+    assert agent.calls == [] and await events(db_session) == []
+
+
+async def test_switches_to_another_seat_and_records_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com", used=(20, 30))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("seat")
+    assert agent.calls == [("seat-activate", {"seat_id": S1})]
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "claude") == S1
+    assert node.capabilities["claude"]["account"] == "b@example.com"
+    # 实例上的额度换成了新席位账号的。
+    await db_session.refresh(relay)
+    assert float(relay.rate_limit_7d_used_pct) == 30.0
+    (row,) = await events(db_session)
+    assert (row.trigger, row.mode, row.outcome, row.lossy) == ("pre_turn", "on", "switched", False)
+    assert (row.from_seat_id, row.from_account) == ("default", "a@example.com")
+    assert (row.tier, row.kind, row.target_seat_id, row.target_account) == (
+        1,
+        "seat",
+        S1,
+        "b@example.com",
+    )
+    assert row.duration_ms is not None and row.error is None
+    # 审计与手动切换同一个动作，操作人是平台。
+    audit = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "runtime.seat_activate"))
+    ).scalar_one()
+    assert (audit.actor_id, audit.actor_login, audit.target_id) == (
+        None,
+        "auto-switch",
+        str(node.id),
+    )
+    assert audit.diff == {"seat": ["default", S1], "bot": [None, str(bot.id)]}
+    # 换好之后当前账号有余量：再来一次什么都不做。
+    assert await act(db_engine, bot) == Act("healthy")
+    assert len(agent.calls) == 1
+
+
+async def test_seat_without_a_reading_is_probed_before_it_is_chosen(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), seat(S2, "c@example.com")
+    )
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seat_quota_probe_v1": True},
+    }
+    await db_session.commit()
+    # 第一个席位读不到额度：跳过；第二个读到了：用它。
+    readings = iter([{"read_status": "no_data"}, {"seven_day": {"used_percentage": 12.5}}])
+    original = agent.__call__
+
+    async def probing(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        if operation == "seat-quota-probe":
+            agent.quota = next(readings)
+        return await original(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(auto_switch_act, "call_agent", probing)
+    monkeypatch.setattr(seat_probe, "call_agent", probing)
+    assert await act(db_engine, bot) == Act("seat")
+    assert agent.calls == [
+        ("seat-quota-probe", {"seat_id": S1}),
+        ("seat-quota-probe", {"seat_id": S2}),
+        ("seat-activate", {"seat_id": S2}),
+    ]
+    skipped, switched = await events(db_session)
+    assert (skipped.outcome, skipped.target_seat_id) == ("skipped", S1)
+    assert "读不到额度" in (skipped.error or "")
+    assert (switched.outcome, switched.target_seat_id) == ("switched", S2)
+
+
+async def test_failed_seat_falls_through_to_another_runtime(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    agent.fail = AgentError("席位操作未完成", detail="该席位未登录，请先登录")
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    # 换席位失败：当前席位没变，记一条原因；接着排了换实例的作业。
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "claude") == "default"
+    (failed,) = await events(db_session)
+    assert (failed.outcome, failed.kind, failed.target_seat_id) == ("failed", "seat", S1)
+    assert failed.error == "席位操作未完成"
+    (task,) = await switch_tasks(db_session)
+    assert (task.status, task.lane, task.priority, task.user_id) == (
+        "queued",
+        "normal",
+        5,
+        bot.created_by,
+    )
+    assert task.payload["origin"] == "auto"
+    assert task.payload["user_id"] == str(bot.created_by)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert task.payload["workspace_mode"] == "copy" and "chat_id" not in task.payload
+    assert task.payload["auto"]["trigger"] == "pre_turn"
+    assert task.payload["auto"]["origin"] == {
+        "relay_id": str(relay.id),
+        "seat_id": "default",
+        "account": "a@example.com",
+    }
+    assert task.payload["auto"]["candidate"]["relay_id"] == str(spare.id)
+    # 作业还在排队：别的轮次等它，不再排第二个，也不再去碰刚失败的席位。
+    assert await act(db_engine, bot) == Act("relay")
+    assert len(await switch_tasks(db_session)) == 1
+    assert agent.operations() == ["seat-activate"]
+
+
+async def test_nowhere_to_go_waits_until_the_earliest_recovery(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    now = datetime.now(UTC)
+    # 另一个席位的账号更早恢复：等到它。
+    earlier = now + timedelta(minutes=40)
+    await account_quota(db_session, "claude", "b@example.com", used=None, exhausted_until=earlier)
+    await db_session.commit()
+    first = await act(db_engine, bot, now=now)
+    assert first == Act("wait", resume_at=earlier, first=True)
+    assert agent.calls == []
+    (row,) = await events(db_session)
+    assert (row.outcome, row.kind, row.resume_at, row.error) == ("waiting", None, earlier, None)
+    assert row.detail["session_key"] == "zs" and row.detail["waits"] == 1
+    # 同一个会话在同一次事件里再等：不算第一次，只更新那条记录。
+    again = await act(db_engine, bot, now=now + timedelta(minutes=5))
+    assert again == Act("wait", resume_at=earlier, first=False)
+    (row,) = await events(db_session)
+    assert row.detail["waits"] == 2
+    # 另一个会话各算各的。
+    other = await act(db_engine, bot, now=now + timedelta(minutes=5), session_key="group-1")
+    assert other.first is True and len(await events(db_session)) == 2
+    # 上次预计恢复之后很久又没余量（另一个席位又撞了限）：是新的一次事件。
+    spare = await db_session.get(accounts.RuntimeAccount, ("claude", "b@example.com"))
+    assert spare is not None
+    spare.exhausted_until = now + timedelta(hours=3)
+    await db_session.commit()
+    later = await act(db_engine, bot, now=earlier + timedelta(minutes=30))
+    assert later.first is True and len(await events(db_session)) == 3
+
+
+async def test_unknown_recovery_time_backs_off(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    # 节点没报账号：撞了限也记不到账号上，不知道什么时候恢复。
+    await bring_online(db_session, node, {"claude": {"installed": True, "login": "ready"}})
+    await db_session.commit()
+    now = datetime.now(UTC)
+    first = await act(db_engine, bot, trigger="limit_hit", hit=True, now=now)
+    assert first == Act("wait", resume_at=now + timedelta(minutes=30), first=True)
+    second_at = now + timedelta(minutes=31)
+    second = await act(db_engine, bot, trigger="limit_hit", hit=True, now=second_at)
+    assert second == Act("wait", resume_at=second_at + timedelta(hours=1), first=False)
+    # 没撞限的轮次（开轮前）看不出这个账号用完了：照常跑。
+    assert await act(db_engine, bot, now=now) == Act("healthy")
+
+
+async def test_all_candidates_failing_is_recorded_as_a_failure(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    agent.fail = AgentError("席位操作未完成")
+    result = await act(db_engine, bot)
+    assert result.kind == "wait" and result.first is True
+    attempt, final = await events(db_session)
+    assert (attempt.outcome, attempt.kind) == ("failed", "seat")
+    # 收口的那条没有目标：候选都没换成。告警按它报「自动切换失败」。
+    assert (final.outcome, final.kind, final.error) == ("failed", None, "所有候选都没有换成")
+    assert final.resume_at == result.resume_at
+
+
+async def test_a_message_stops_switching_after_three_times(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    result = await act(db_engine, bot, switches=3)
+    assert result.kind == "wait" and agent.calls == []
+    (row,) = await events(db_session)
+    assert row.outcome == "waiting"
+
+
+async def test_limit_hit_on_a_seat_that_was_already_switched_away_changes_nothing(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 别人刚把席位换到了 S1；这一轮是换之前在 default 上开的，现在才撞限。
+    bot, _, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await bring_online(
+        db_session,
+        node,
+        {
+            "claude": backend(
+                seat("default", "a@example.com"), seat(S1, "b@example.com", active=True)
+            )
+        },
+    )
+    await db_session.commit()
+    result = await act(db_engine, bot, trigger="limit_hit", hit=True, hit_seat="default")
+    assert result == Act("healthy")
+    assert agent.calls == [] and await events(db_session) == []
+
+
+async def test_second_bot_waits_for_the_seat_switch_in_flight(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    monkeypatch.setattr(auto_switch_act, "SEAT_POLL_SECONDS", 0.05)
+    factory = make_session_factory(db_engine)
+    async with seat_switch.guard(factory, node.id, "claude"):
+        # 别的员工的轮次正在换这台节点的席位：这一位等它。
+        waiting = asyncio.create_task(act(db_engine, bot))
+        await asyncio.sleep(0.2)
+        assert not waiting.done()
+        # 那一位换好了：当前席位变成 S1。
+        await bring_online(
+            db_session,
+            node,
+            {
+                "claude": backend(
+                    seat("default", "a@example.com"), seat(S1, "b@example.com", active=True)
+                )
+            },
+        )
+        await db_session.commit()
+    assert await asyncio.wait_for(waiting, 5) == Act("healthy")
+    # 等到之后发现已经换好：自己不再换一次。
+    assert agent.calls == []
+
+
+async def test_giving_up_on_a_stuck_seat_switch_puts_the_turn_back(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    monkeypatch.setattr(auto_switch_act, "SEAT_POLL_SECONDS", 0.05)
+    monkeypatch.setattr(auto_switch_act, "SEAT_WAIT_SECONDS", 0.2)
+    async with seat_switch.guard(make_session_factory(db_engine), node.id, "claude"):
+        assert await act(db_engine, bot) == Act("relay")
+    assert agent.calls == []
+
+
+async def colleague(session: AsyncSession, bot: Bot, key: str) -> Bot:
+    """和 `bot` 绑在同一个实例上的另一位员工。"""
+    other = Bot(
+        bot_key=key,
+        platform="wecom",
+        name=key,
+        created_by=bot.created_by,
+        relay_server_id=bot.relay_server_id,
+        model=bot.model,
+        working_dir=f"/data/skills/{key}",
+        credentials_enc=bot.credentials_enc,
+    )
+    session.add(other)
+    await session.flush()
+    return other
+
+
+async def test_employees_on_one_exhausted_account_are_spread_over_the_candidates(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    second = await colleague(db_session, bot, "second_bot")
+    third = await colleague(db_session, bot, "third_bot")
+    near = await other_relay(db_session, "node-2", used=(10, 5))
+    far = await other_relay(db_session, "node-3", used=(30, 30))
+    await db_session.commit()
+    # 第一位挑用量最低的那台。
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    # 第二位此刻看到的绑定数还没变（作业还在排队）：不跟着挤过去，去另一台。
+    assert await act(db_engine, second) == Act("relay", started=True)
+    # 两台各有一位要来：第三位回到用量低的那台。
+    assert await act(db_engine, third) == Act("relay", started=True)
+    chosen = [t.payload["target_relay_server_id"] for t in await switch_tasks(db_session)]
+    assert chosen == [str(near.id), str(far.id), str(near.id)]
+
+
+async def test_manager_created_employee_does_not_spill_onto_restricted_runtimes(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots.switch_relay import SwitchError, validate_switch
+
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    team = Team(slug="other", name_zh="别的团队")
+    db_session.add(team)
+    await db_session.flush()
+    admins = await other_relay(db_session, "admins-only", visibility="admins")
+    await other_relay(db_session, "other-team", team_id=team.id)
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.role = "platform_admin"
+    await db_session.commit()
+    # 创建人是管理者，手动切换时这两台都能去；无人值守时都不去，只能等。
+    result = await act(db_engine, bot)
+    assert result.kind == "wait" and await switch_tasks(db_session) == []
+    (row,) = await events(db_session)
+    assert (row.outcome, row.kind) == ("waiting", None)
+    # 排方案之后目标才被改成仅管理员可见：动手前的校验同样按普通成员挡下。
+    await validate_switch(
+        db_session, bot=bot, target=admins, model=None, actor=creator, member_ids=set()
+    )
+    with pytest.raises(SwitchError) as refused:
+        await validate_switch(
+            db_session,
+            bot=bot,
+            target=admins,
+            model=None,
+            actor=creator,
+            member_ids=set(),
+            unattended=True,
+        )
+    assert refused.value.message == "自动切换不去仅管理员可见或别的团队的运行时"
+
+
+async def test_relay_candidate_is_rechecked_when_the_job_is_queued(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    stale = await auto_switch.plan_switch(db_session, bot, datetime.now(UTC))
+    assert [c.kind for c in stale] == ["relay"]
+
+    async def outdated(*_args: object, exhausted: bool = False, **_kw: object) -> list:
+        # 排方案和动手之间隔着等锁、读额度：这里让方案停在创建人账号被停用之前。
+        return [] if exhausted else list(stale)
+
+    monkeypatch.setattr(auto_switch, "plan_switch", outdated)
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.status = "disabled"
+    await db_session.commit()
+    result = await act(db_engine, bot)
+    assert result.kind == "wait" and await switch_tasks(db_session) == []
+    skipped, final = await events(db_session)
+    assert (skipped.outcome, skipped.kind) == ("skipped", "relay")
+    assert skipped.error == "员工的创建人账号已停用或不存在"
+    assert (final.outcome, final.kind) == ("failed", None)
+
+
+async def test_runtime_without_a_reading_is_probed_through_its_active_seat(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch)
+    # 没有任何额度数据的两台：一台节点没升级读不了，一台读得到。
+    old = await other_relay(db_session, "node-2", used=None)
+    new = await other_relay(
+        db_session,
+        "node-3",
+        used=None,
+        capabilities={"claude": backend(seat_quota_probe_v1=True)},
+    )
+    await db_session.commit()
+    agent.quota = {"seven_day": {"used_percentage": 12.5}}
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    assert agent.calls == [("seat-quota-probe", {"seat_id": "default"})]
+    (skipped,) = await events(db_session)
+    assert (skipped.outcome, skipped.target_relay_id) == ("skipped", old.id)
+    assert "读不到额度" in (skipped.error or "")
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(new.id)
+    # 这次决定凭的是账号已记成用完，不是撞限本身。
+    assert task.payload["auto"]["hit"] is False
+
+
+async def test_unattributed_limit_hit_right_after_a_seat_switch_gets_one_more_try(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, agent = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), seat(S2, "c@example.com")
+    )
+    await account_quota(db_session, "claude", "b@example.com", used=(10, 10))
+    await account_quota(db_session, "claude", "c@example.com", used=(20, 20))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("seat")
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "claude") == S1
+    # 换之前在旧席位上开的一轮现在才撞限，驱动没报是哪个席位：先当作旧席位的，不再换一次。
+    assert await act(db_engine, bot, trigger="limit_hit", hit=True) == Act("healthy")
+    assert agent.operations() == ["seat-activate"]
+    # 报了席位、撞限的正是现在这个席位：新账号确实用完了，接着换。
+    assert await act(db_engine, bot, trigger="limit_hit", hit=True, hit_seat=S1) == Act("seat")
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "claude") == S2
+    # 没报席位，但这条消息已经续跑过一次（上面那种存疑只给一次）：照常当作当前席位用完。
+    assert await act(db_engine, bot, trigger="limit_hit", hit=True, switches=1) == Act("seat")
+    assert agent.operations() == ["seat-activate"] * 3
+
+
+async def test_limit_hit_on_a_runtime_the_employee_already_left_is_not_evidence(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    moved = await act(db_engine, bot, trigger="limit_hit", hit=True, hit_relay_id=uuid.uuid4())
+    assert moved == Act("healthy") and agent.calls == []
+    here = await act(
+        db_engine, bot, trigger="limit_hit", hit=True, hit_relay_id=relay.id, hit_seat="default"
+    )
+    assert here == Act("seat")
+
+
+async def test_account_is_usable_again_at_the_moment_it_recovers(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None and row.exhausted_until is not None
+    until = row.exhausted_until
+    await db_session.commit()
+    # 等额度的任务排到恢复时间再被认领：那一刻必须已经算有余量，否则会一直等下去。
+    before = await act(db_engine, bot, now=until - timedelta(minutes=5))
+    assert before.kind == "wait" and before.resume_at == until
+    assert await act(db_engine, bot, now=until) == Act("healthy")
+
+
+async def test_ensure_within_never_raises_and_never_waits_past_its_budget(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+    args = (factory, SettingsStore(factory), Cipher(MASTER))
+    kw = {"bot_id": bot.id, "trigger": "pre_turn", "now": datetime.now(UTC)}
+
+    async def boom(*_a: object, **_k: object) -> Act:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(auto_switch_act, "ensure_capacity", boom)
+    assert await auto_switch_act.ensure_within(5, *args, **kw) == Act("off")
+    finished: list[int] = []
+
+    async def slow(*_a: object, **_k: object) -> Act:
+        await asyncio.sleep(0.3)
+        finished.append(1)
+        return Act("seat")
+
+    monkeypatch.setattr(auto_switch_act, "ensure_capacity", slow)
+    started = asyncio.get_running_loop().time()
+    assert await auto_switch_act.ensure_within(0.05, *args, **kw) == Act("off")
+    assert asyncio.get_running_loop().time() - started < 0.25
+    # 超时不取消：换到一半的在后台做完。
+    await asyncio.sleep(0.4)
+    assert finished == [1]

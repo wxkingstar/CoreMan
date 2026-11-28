@@ -1,0 +1,683 @@
+"""额度用完时自动换运行时：动手的那一半。全平台档位（`auto_switch_mode`）为 on 时才会走到。
+
+入口是 `ensure_capacity`：看这位员工当前席位的账号是不是用完了，用完就按 `plan_switch` 排好的
+候选依次试——换席位当场完成；换到别的实例是排一个后台切换作业（与管理台的切换同一个）；
+都不行就算出额度最早什么时候恢复，让调用方把这一轮放回队列等。每试一个候选记一条
+`auto_switch_events`。调用方（开轮前、轮中撞限、定时任务）只看返回的 `Act` 决定这一轮怎么办，
+并且一律经 `ensure_within` 调用：出错或超时都按「没开」处理，这一轮照旧收尾。
+
+防来回切换靠一条前提：只有「当前席位的账号确实用完了」才换。刚换上的新账号只要没用完，
+不论过了多久都不会被换走。动手之前的每一步都重新看一眼库里此刻的状态，不拿排方案时的旧数。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from collections import Counter
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Literal
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from coreman.core.audit import record_audit
+from coreman.core.bots import auto_switch
+from coreman.core.bots.auto_switch import Candidate, Origin
+from coreman.core.bots.switch_relay import SwitchError, validate_switch
+from coreman.core.bus import tasks
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import (
+    AutoSwitchEvent,
+    Bot,
+    BotMember,
+    RelayServer,
+    RuntimeAccount,
+    RuntimeNode,
+    Task,
+    User,
+)
+from coreman.core.errors import ApiError
+from coreman.core.logging import get_logger
+from coreman.core.relay import accounts, seat_probe, seat_switch
+from coreman.core.relay.agent_client import AgentError, call_agent
+from coreman.core.relay.capacity import Capacity, of_account
+from coreman.core.settings_store import SettingsStore
+
+log = get_logger(__name__)
+
+# 换实例的作业在排队或进行中：等它的那一轮隔这么久再看一眼（员工进入迁移后任务本来就不会被认领）。
+RELAY_WAIT_SECONDS = 15.0
+# 哪儿都没余量、又不知道什么时候恢复：过这么久再试；同一次事件里逐次加倍，最长 6 小时。
+WAIT_FALLBACK = timedelta(minutes=30)
+WAIT_FALLBACK_MAX = timedelta(hours=6)
+# 最长等这么久，与业务系统任务等额度一致。
+WAIT_MAX = timedelta(days=7)
+# 一条消息最多引发这么多次切换，之后只等不换。
+MAX_SWITCHES = 3
+# 刚失败过（或读不到额度被跳过）的候选，这么久之内不再试。
+RETRY_AFTER = timedelta(minutes=30)
+# 上一次等待预计恢复之后这么久之内又没余量：算同一次事件，不再重复告诉会话。
+SAME_INCIDENT = timedelta(minutes=15)
+# 自动换席位记审计时的操作人。
+AUDIT_LOGIN = "auto-switch"
+# 同一台节点上别人正在换席位时：最多等这么久，每隔这么久看一次；等不到就把这一轮放回队列。
+SEAT_WAIT_SECONDS = 20.0
+SEAT_POLL_SECONDS = 2.0
+# 一轮对话（或一次定时执行）最多等自动切换这么久；超过就照旧收尾，换到一半的在后台做完。
+TURN_BUDGET_SECONDS = 60.0
+# 席位刚被自动换过、这么久之内又来一次说不清是哪个席位撞的限：先不当作新席位用完的依据。
+FLAP_WINDOW = timedelta(minutes=10)
+# 同一次事件里别的员工刚被换去、或正要换去的实例往后排：看这么久之内的。
+HERD_WINDOW = timedelta(minutes=10)
+
+
+@dataclass(frozen=True)
+class Act:
+    """这一轮该怎么办。
+
+    - `off`：自动切换没开（全平台不是 on，或这位员工设为不换），或自动切换自己出了错：照旧处理。
+    - `healthy`：当前席位的账号还有余量（没用完，或别人刚换好）：这一轮照常跑。
+    - `seat`：刚换了席位，实例没变：这一轮照常跑。
+    - `relay`：换实例的作业在排队或进行中：这一轮放回队列等它（`started` 表示是这次新排的）。
+    - `wait`：哪儿都没有余量：放回队列等到 `resume_at`；`first` 表示这个会话在这次事件里
+      第一次等，可以告诉使用者一声。
+    """
+
+    kind: Literal["off", "healthy", "seat", "relay", "wait"]
+    resume_at: datetime | None = None
+    first: bool = False
+    started: bool = False
+
+
+class _Skip(Exception):
+    """这个候选现在不能用（读不到额度、读出来已用完、动手前复查没过）：跳过，不算切换失败。"""
+
+
+async def _current(
+    session: AsyncSession, relay_id: uuid.UUID, now: datetime
+) -> tuple[RelayServer | None, Origin | None, Capacity]:
+    """员工所在实例此刻的当前席位、它的账号，以及这个账号的余量。"""
+    relay = await session.get(RelayServer, relay_id, populate_existing=True)
+    if relay is None or relay.runtime_node_id is None:
+        return None, None, Capacity("unknown")
+    origin = await auto_switch.origin_of(session, relay, None)
+    node = await session.get(RuntimeNode, relay.runtime_node_id)
+    key = accounts.seat_ref(node, relay.model_provider, None).account
+    row = (
+        await session.get(RuntimeAccount, (relay.model_provider, key), populate_existing=True)
+        if key
+        else None
+    )
+    return relay, origin, of_account(row, relay.model_provider, now, relay=relay)
+
+
+async def _switch_in_flight(session: AsyncSession, bot: Bot) -> bool:
+    """这位员工已经有一个切换作业（或别的工作目录操作）在排队或进行中。"""
+    if bot.workspace_state in {"migrating", "initializing", "busy"}:
+        return True
+    found = await session.scalar(
+        select(Task.id)
+        .where(Task.bot_id == bot.id, Task.kind == "relay_switch", Task.status.in_(tasks.OPEN))
+        .limit(1)
+    )
+    return found is not None
+
+
+async def _seat_just_switched(session: AsyncSession, relay_id: uuid.UUID, now: datetime) -> bool:
+    """这个实例所在节点的席位在 `FLAP_WINDOW` 之内被自动换过。"""
+    found = await session.scalar(
+        select(AutoSwitchEvent.id)
+        .where(
+            AutoSwitchEvent.outcome == "switched",
+            AutoSwitchEvent.kind == "seat",
+            AutoSwitchEvent.target_relay_id == relay_id,
+            AutoSwitchEvent.created_at > now - FLAP_WINDOW,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
+    """各实例上「平台正要换来」和「刚换来」的员工数：排队或进行中的自动切换作业，加上
+    `HERD_WINDOW` 之内换成的。绑定数要等作业做完才变，一个账号用完时它上面的员工会同时来挑。"""
+    counts: Counter[uuid.UUID] = Counter()
+    target = Task.payload["target_relay_server_id"].astext
+    queued = await session.execute(
+        select(target, func.count())
+        .where(
+            Task.kind == "relay_switch",
+            Task.status.in_(tasks.OPEN),
+            Task.payload["origin"].astext == "auto",
+        )
+        .group_by(target)
+    )
+    for value, count in queued:
+        try:
+            counts[uuid.UUID(str(value))] += count
+        except ValueError:
+            continue
+    landed = await session.execute(
+        select(AutoSwitchEvent.target_relay_id, func.count())
+        .where(
+            AutoSwitchEvent.outcome == "switched",
+            AutoSwitchEvent.kind == "relay",
+            AutoSwitchEvent.target_relay_id.is_not(None),
+            AutoSwitchEvent.created_at > now - HERD_WINDOW,
+        )
+        .group_by(AutoSwitchEvent.target_relay_id)
+    )
+    for relay_id, count in landed:
+        counts[relay_id] += count
+    return counts
+
+
+def _target(kind: str | None, relay_id: uuid.UUID | None, seat_id: str | None) -> tuple[Any, ...]:
+    return (kind, relay_id, seat_id)
+
+
+async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
+    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
+    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+    rows = await session.execute(
+        select(
+            AutoSwitchEvent.kind, AutoSwitchEvent.target_relay_id, AutoSwitchEvent.target_seat_id
+        ).where(
+            AutoSwitchEvent.bot_id == bot.id,
+            AutoSwitchEvent.outcome.in_(("failed", "skipped")),
+            AutoSwitchEvent.kind.is_not(None),
+            AutoSwitchEvent.created_at > now - RETRY_AFTER,
+        )
+    )
+    tried = {_target(*row) for row in rows}
+    plan = [
+        c
+        for c in await auto_switch.plan_switch(session, bot, now)
+        if _target(c.kind, c.relay_id, c.seat_id) not in tried
+    ]
+    return auto_switch.spread(plan, await _incoming(session, now))
+
+
+async def _probe(
+    session: AsyncSession,
+    relay: RelayServer,
+    seat_id: str,
+    cipher: Cipher | None,
+    now: datetime,
+    *,
+    active: bool,
+) -> None:
+    """余量不知道的候选：先用它的席位读一次额度；读不到或读出来已用完就跳过。
+
+    `active` 表示读的是 `relay` 的当前席位（换实例的目标）：节点没报账号时读数只记在实例上。
+    """
+    try:
+        observed = await seat_probe.probe_seat_quota(session, relay, seat_id, cipher)
+    except (seat_probe.SeatProbeUnsupported, AgentError, TimeoutError) as exc:
+        raise _Skip(f"读不到额度：{exc}") from exc
+    await session.commit()
+    if not observed:
+        raise _Skip("读不到额度")
+    node = await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+    key = accounts.seat_ref(node, relay.model_provider, seat_id).account
+    row = (
+        await session.get(RuntimeAccount, (relay.model_provider, key), populate_existing=True)
+        if key
+        else None
+    )
+    fresh = await session.get(RelayServer, relay.id, populate_existing=True) if active else None
+    room = of_account(row, relay.model_provider, now, relay=fresh)
+    if room.state in ("unknown", "exhausted"):
+        raise _Skip("读不到额度" if room.state == "unknown" else "读出来额度已用完")
+
+
+async def _attempt_failed(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    origin: Origin | None,
+    candidate: Candidate,
+    plan: list[Candidate],
+    error: str,
+    skipped: bool,
+    started: float,
+    now: datetime,
+) -> None:
+    async with factory() as session:
+        await auto_switch.record(
+            session,
+            bot_id=bot_id,
+            trigger=trigger,
+            mode="on",
+            origin=origin,
+            outcome="skipped" if skipped else "failed",
+            now=now,
+            chosen=candidate,
+            plan=plan,
+            duration_ms=int((time.monotonic() - started) * 1000),
+            error=error,
+        )
+        await session.commit()
+    log.info(
+        "auto_switch_candidate_failed",
+        bot_id=str(bot_id),
+        kind=candidate.kind,
+        tier=candidate.tier,
+        skipped=skipped,
+    )
+
+
+async def _try_seat(
+    factory: async_sessionmaker[AsyncSession],
+    cipher: Cipher | None,
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    origin: Origin,
+    candidate: Candidate,
+    plan: list[Candidate],
+    now: datetime,
+) -> bool:
+    """换到这个席位；成功返回 True。失败时绑定和当前席位都没变，记一条原因。调用方持有席位锁，
+    `candidate` 出自拿到锁之后重新排的方案（席位的登录状态来自心跳，最多旧一分钟：节点说这个
+    席位不能用时按失败记，接着试下一个）。"""
+    started = time.monotonic()
+    assert candidate.seat_id is not None
+    try:
+        async with factory() as session:
+            bot = await session.get(Bot, bot_id, populate_existing=True)
+            if (
+                bot is None
+                or not auto_switch.plannable(bot)
+                or bot.relay_server_id != candidate.relay_id
+            ):
+                raise _Skip("员工已不在这台运行时上，或现在不能切换")
+            relay = await session.get(RelayServer, candidate.relay_id)
+            if relay is None or relay.runtime_node_id is None:
+                raise _Skip("实例已不存在")
+            if candidate.needs_probe:
+                await _probe(session, relay, candidate.seat_id, cipher, now, active=False)
+
+            async def call(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+                return await call_agent(relay, cipher, operation, payload)
+
+            previous = await seat_switch.activate(
+                session,
+                relay.runtime_node_id,
+                relay,
+                relay.model_provider,
+                candidate.seat_id,
+                call,
+            )
+            await record_audit(
+                session,
+                action="runtime.seat_activate",
+                actor_id=None,
+                actor_login=AUDIT_LOGIN,
+                target_type="runtime_node",
+                target_id=str(relay.runtime_node_id),
+                diff={"seat": [previous, candidate.seat_id], "bot": [None, str(bot_id)]},
+            )
+            await auto_switch.record(
+                session,
+                bot_id=bot_id,
+                trigger=trigger,
+                mode="on",
+                origin=origin,
+                outcome="switched",
+                now=now,
+                chosen=candidate,
+                plan=plan,
+                duration_ms=int((time.monotonic() - started) * 1000),
+            )
+            await session.commit()
+    except (_Skip, AgentError, ApiError, TimeoutError) as exc:
+        await _attempt_failed(
+            factory,
+            bot_id=bot_id,
+            trigger=trigger,
+            origin=origin,
+            candidate=candidate,
+            plan=plan,
+            error=str(exc) or type(exc).__name__,
+            skipped=isinstance(exc, _Skip),
+            started=started,
+            now=now,
+        )
+        return False
+    log.info("auto_switch_seat", bot_id=str(bot_id), seat=candidate.seat_id)
+    return True
+
+
+async def _try_relay(
+    factory: async_sessionmaker[AsyncSession],
+    cipher: Cipher | None,
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    origin: Origin,
+    candidate: Candidate,
+    plan: list[Candidate],
+    hit: bool,
+    now: datetime,
+) -> Literal["queued", "in_flight", "failed"]:
+    """排一个换到这个实例的后台切换作业（与管理台的切换同一个处理器，载荷 origin=auto）。
+
+    锁住员工之后重新看一遍：还在原来的实例上、还能切换、创建人账号还在用；再按员工创建人的身份
+    过切换的全部校验（无人值守：创建人按普通成员算）。已有切换在进行时不再排。`hit` 记进载荷：
+    这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。作业的结论由处理器记进
+    `auto_switch_events`。
+    """
+    started = time.monotonic()
+    try:
+        async with factory() as session:
+            target = await session.get(RelayServer, candidate.relay_id)
+            if target is None:
+                raise _Skip("目标实例已不存在")
+            if candidate.needs_probe:
+                node = await session.get(RuntimeNode, target.runtime_node_id)
+                seat = accounts.active_seat(node, target.model_provider)
+                await _probe(session, target, seat, cipher, now, active=True)
+            # 与管理台发起切换同一把锁、同一组判断：同一位员工同一时刻只有一个切换作业。
+            bot = await session.get(Bot, bot_id, with_for_update=True, populate_existing=True)
+            if bot is None:
+                raise _Skip("员工已不存在")
+            if await _switch_in_flight(session, bot):
+                return "in_flight"
+            if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
+                raise _Skip("员工已不在原来的运行时上，或现在不能切换")
+            creator = await session.get(User, bot.created_by)
+            if creator is None or creator.status != "active":
+                raise _Skip("员工的创建人账号已停用或不存在")
+            member_ids = set(
+                await session.scalars(select(BotMember.user_id).where(BotMember.bot_id == bot.id))
+            )
+            await validate_switch(
+                session,
+                bot=bot,
+                target=target,
+                model=None,
+                actor=creator,
+                member_ids=member_ids,
+                unattended=True,
+            )
+            await tasks.enqueue(
+                session,
+                tasks.NewTask(
+                    bot_id=bot.id,
+                    kind="relay_switch",
+                    # 切换要等员工手上这一轮结束，可能很久，不占快车道的槽位。
+                    lane="normal",
+                    priority=5,
+                    user_id=creator.id,
+                    payload={
+                        "origin": "auto",
+                        "user_id": str(creator.id),
+                        "target_relay_server_id": str(target.id),
+                        "workspace_mode": "copy",
+                        "auto": {
+                            "trigger": trigger,
+                            "origin": {
+                                "relay_id": str(origin.relay_id),
+                                "seat_id": origin.seat_id,
+                                "account": origin.account,
+                            },
+                            "hit": hit,
+                            "candidate": candidate.as_json(),
+                            "candidates": len(plan),
+                            "at": now.isoformat(),
+                        },
+                    },
+                ),
+            )
+            await session.commit()
+    except (_Skip, SwitchError, AgentError, ApiError, TimeoutError) as exc:
+        message = exc.message if isinstance(exc, SwitchError) else str(exc)
+        await _attempt_failed(
+            factory,
+            bot_id=bot_id,
+            trigger=trigger,
+            origin=origin,
+            candidate=candidate,
+            plan=plan,
+            error=message or type(exc).__name__,
+            skipped=isinstance(exc, _Skip),
+            started=started,
+            now=now,
+        )
+        return "failed"
+    log.info("auto_switch_relay_queued", bot_id=str(bot_id), target=str(candidate.relay_id))
+    return "queued"
+
+
+async def _wait(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    origin: Origin,
+    room: Capacity,
+    session_key: str | None,
+    all_failed: bool,
+    now: datetime,
+) -> Act:
+    """哪儿都没有余量（或候选全都失败）：算出最早什么时候恢复，记下这次等待。
+
+    恢复时间取当前账号与各候选账号里最早的那个；都不知道就过一阵再试（从半小时起逐次加倍，
+    最长 `WAIT_FALLBACK_MAX`）。同一个会话在同一次事件里只算第一次（`first`），之后的等待只
+    更新那条记录。
+    """
+    async with factory() as session:
+        previous = await session.scalar(
+            select(AutoSwitchEvent)
+            .where(
+                AutoSwitchEvent.bot_id == bot_id,
+                AutoSwitchEvent.resume_at.is_not(None),
+                AutoSwitchEvent.detail["session_key"].astext == (session_key or ""),
+            )
+            .order_by(AutoSwitchEvent.id.desc())
+            .limit(1)
+            .with_for_update()
+        )
+        first = (
+            previous is None
+            or previous.resume_at is None
+            or previous.resume_at + SAME_INCIDENT < now
+        )
+        waits = 0 if first or previous is None else int(previous.detail.get("waits") or 1)
+        bot = await session.get(Bot, bot_id)
+        untils = [room.until] if room.until is not None else []
+        if bot is not None:
+            untils += [
+                c.until
+                for c in await auto_switch.plan_switch(session, bot, now, exhausted=True)
+                if c.capacity == "exhausted" and c.until is not None
+            ]
+        fallback = now + min(WAIT_FALLBACK * 2 ** min(waits, 8), WAIT_FALLBACK_MAX)
+        resume_at = max(min(untils, default=fallback), now + timedelta(minutes=1))
+        if previous is not None and not first:
+            previous.resume_at = resume_at
+            previous.detail = {**previous.detail, "waits": waits + 1}
+        else:
+            await auto_switch.record(
+                session,
+                bot_id=bot_id,
+                trigger=trigger,
+                mode="on",
+                origin=origin,
+                # 有候选但全都没换成：按失败记（告警也分开报）；本来就没有候选：等额度恢复。
+                outcome="failed" if all_failed else "waiting",
+                now=now,
+                resume_at=resume_at,
+                error="所有候选都没有换成" if all_failed else None,
+                detail={"session_key": session_key or "", "waits": 1},
+            )
+        await session.commit()
+    log.info("auto_switch_waiting", bot_id=str(bot_id), until=resume_at.isoformat(), first=first)
+    return Act("wait", resume_at=resume_at, first=first)
+
+
+async def ensure_capacity(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    cipher: Cipher | None,
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    now: datetime,
+    session_key: str | None = None,
+    switches: int = 0,
+    hit: bool = False,
+    hit_seat: str | None = None,
+    hit_relay_id: uuid.UUID | None = None,
+) -> Act:
+    """这位员工当前席位的账号用完了就换运行时；返回这一轮该怎么办（见 `Act`）。
+
+    `switches` 是这条消息已经引发过几次切换，到 `MAX_SWITCHES` 就只等不换。`hit=True` 表示这一轮
+    刚撞了限，`hit_relay_id`、`hit_seat` 是跑它的实例和席位。撞限的就是当前席位时，即使账号没被
+    记成用完（节点没报账号）也按用完处理——撞限本身就是依据。撞限不算依据的三种情况（这时
+    只看账号是不是记成了用完）：
+
+    - 员工已经不在撞限的那个实例上；
+    - 撞限的是已经换走的旧席位；
+    - 旧驱动不报席位（`hit_seat` 为空），而这台节点的席位刚被自动换过：说不清是哪个席位撞的，
+      这条消息第一次撞限时先当作旧席位的，让它在新席位上再试一次。
+    """
+    if await auto_switch.mode(store) != "on":
+        return Act("off")
+
+    def spent(room: Capacity, origin: Origin, start_seat: str, doubtful: bool) -> bool:
+        if room.state == "exhausted":
+            return True
+        if not hit or (hit_relay_id is not None and hit_relay_id != origin.relay_id):
+            return False
+        if hit_seat is not None:
+            return hit_seat == origin.seat_id
+        return origin.seat_id == start_seat and not doubtful
+
+    async with factory() as session:
+        bot = await session.get(Bot, bot_id)
+        if bot is None or bot.relay_server_id is None or auto_switch.setting_of(bot) == "off":
+            return Act("off")
+        relay, origin, room = await _current(session, bot.relay_server_id, now)
+        if relay is None or origin is None or relay.runtime_node_id is None:
+            return Act("off")
+        start_seat = origin.seat_id
+        doubtful = (
+            hit
+            and hit_seat is None
+            and switches == 0
+            and await _seat_just_switched(session, relay.id, now)
+        )
+        if not spent(room, origin, start_seat, doubtful):
+            return Act("healthy")
+        if await _switch_in_flight(session, bot):
+            return Act("relay")
+        plan = await _fresh_plan(session, bot, now) if switches < MAX_SWITCHES else []
+        node_id, provider, relay_id = relay.runtime_node_id, relay.model_provider, relay.id
+    attempted = 0
+    if any(c.kind == "seat" for c in plan):
+        try:
+            async with seat_switch.guard(
+                factory,
+                node_id,
+                provider,
+                wait_seconds=SEAT_WAIT_SECONDS,
+                poll_seconds=SEAT_POLL_SECONDS,
+            ):
+                # 等锁的工夫别人可能已经换好了：重新看一眼，再按此刻的方案动手。
+                async with factory() as session:
+                    _, latest, room = await _current(session, relay_id, now)
+                    if latest is None:
+                        return Act("off")
+                    if not spent(room, latest, start_seat, doubtful):
+                        return Act("healthy")
+                    origin = latest
+                    bot = await session.get(Bot, bot_id)
+                    plan = await _fresh_plan(session, bot, now) if bot is not None else []
+                for candidate in [c for c in plan if c.kind == "seat"]:
+                    attempted += 1
+                    if await _try_seat(
+                        factory,
+                        cipher,
+                        bot_id=bot_id,
+                        trigger=trigger,
+                        origin=origin,
+                        candidate=candidate,
+                        plan=plan,
+                        now=now,
+                    ):
+                        return Act("seat")
+        except seat_switch.SeatSwitchBusy:
+            # 别人的换席位迟迟没做完：这一轮先放回去，稍后再看。
+            return Act("relay")
+    for candidate in [c for c in plan if c.kind == "relay"]:
+        attempted += 1
+        result = await _try_relay(
+            factory,
+            cipher,
+            bot_id=bot_id,
+            trigger=trigger,
+            origin=origin,
+            candidate=candidate,
+            plan=plan,
+            hit=room.state != "exhausted",
+            now=now,
+        )
+        if result != "failed":
+            return Act("relay", started=result == "queued")
+    return await _wait(
+        factory,
+        bot_id=bot_id,
+        trigger=trigger,
+        origin=origin,
+        room=room,
+        session_key=session_key,
+        all_failed=attempted > 0,
+        now=now,
+    )
+
+
+# 进行中的调用：留着引用，超时或调用方被取消之后它还要在后台做完。
+_RUNNING: set[asyncio.Future[Act]] = set()
+
+
+def _done(task: asyncio.Future[Act]) -> None:
+    _RUNNING.discard(task)
+    if not task.cancelled():
+        # 取走异常：没人等它的时候事件循环不必再报一次。
+        task.exception()
+
+
+def _late(task: asyncio.Future[Act]) -> None:
+    if not task.cancelled() and task.exception() is not None:
+        log.warning("auto_switch_late_failure", exc_info=task.exception())
+
+
+async def ensure_within(
+    seconds: float,
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    cipher: Cipher | None,
+    **kwargs: Any,
+) -> Act:
+    """`ensure_capacity` 给对话与定时任务用的入口：出错、或超过 `seconds` 秒还没有结论，都返回
+    `Act("off")`，调用方照旧收尾（额度表与切换卡、或直接开这一轮），不会因为自动切换丢掉回复。
+
+    超时不取消：换到一半的席位让它在后台做完并记下来（取消会留下节点换了、平台没记的状态）。
+    """
+    task = asyncio.ensure_future(ensure_capacity(factory, store, cipher, **kwargs))
+    _RUNNING.add(task)
+    task.add_done_callback(_done)
+    try:
+        return await asyncio.wait_for(asyncio.shield(task), timeout=seconds)
+    except TimeoutError:
+        task.add_done_callback(_late)
+        log.warning("auto_switch_timed_out", bot_id=str(kwargs.get("bot_id")), seconds=seconds)
+    except Exception:  # noqa: BLE001 自动切换出任何错都不能影响这一轮
+        log.warning("auto_switch_failed", bot_id=str(kwargs.get("bot_id")), exc_info=True)
+    return Act("off")

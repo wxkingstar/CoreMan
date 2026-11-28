@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -116,6 +116,23 @@ def _order(c: Candidate) -> tuple[Any, ...]:
         c.bound,
         c.node_name,
         c.seat_id or "",
+    )
+
+
+def spread(plan: Sequence[Candidate], incoming: Mapping[uuid.UUID, int]) -> list[Candidate]:
+    """动手前重排：同一层、同一档余量里，别的员工刚被换去或正要换去的实例往后排。
+
+    `incoming` 是各实例上这样的员工数。一个账号用完时它上面的员工会同时来挑，绑定数要等切换
+    做完才变：不这样排，所有人都会挑中同一台。其余顺序不变（排序是稳定的）；换席位的候选
+    整台节点一起换，不参与。
+    """
+    return sorted(
+        plan,
+        key=lambda c: (
+            c.tier,
+            _RANK[c.capacity],
+            incoming.get(c.relay_id, 0) if c.kind == "relay" else 0,
+        ),
     )
 
 
