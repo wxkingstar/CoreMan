@@ -34,6 +34,8 @@ class SessionInfo:
     forked_from: uuid.UUID | None = None
     # 这个会话键从上次换新以来用过的 relay 会话（旧 → 新）：续接文本按它取全。
     lineage: tuple[uuid.UUID, ...] = ()
+    # 自动切换换了模型、还没告诉过使用者：这一轮成功时在回复末尾说一句（值是模型名）。
+    switch_notice: str | None = None
 
 
 # 沿革最多记这么多项：再往前的对话早已超出续接文本的长度上限。
@@ -76,6 +78,8 @@ async def get_or_create(
     forked = row.forked_from if (fresh and row is not None) else None
     # 换了新会话（过期、换底座）就不再有沿革。
     lineage = list(row.lineage or []) if (fresh and row is not None) else []
+    # 换了新会话也就没有「接着处理」可言：不再提醒换过模型。
+    notice = row.switch_notice if (fresh and row is not None) else None
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
@@ -99,6 +103,7 @@ async def get_or_create(
                 # 分叉同理：首轮成功收尾（settle_fork）才清。
                 "forked_from": forked,
                 "lineage": lineage,
+                "switch_notice": notice,
             },
         )
     )
@@ -110,6 +115,7 @@ async def get_or_create(
         inherited,
         forked,
         tuple(uuid.UUID(item["id"]) for item in lineage),
+        notice,
     )
 
 
@@ -147,6 +153,34 @@ async def settle_carry(
         )
         .values(inherited_from=None)
     )
+
+
+async def mark_switch_notice(session: AsyncSession, bot_id: uuid.UUID, model: str) -> None:
+    """自动切换换了这位员工的模型：它的每个会话下一条成功的回复末尾各说一次换成了哪个模型。"""
+    await session.execute(
+        update(ChatSession).where(ChatSession.bot_id == bot_id).values(switch_notice=model)
+    )
+
+
+async def take_switch_notice(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str
+) -> str | None:
+    """取走这个会话待说的「换成了哪个模型」并清空；没有待说的返回 None。并发的两轮只有一轮取到。"""
+    row = await session.scalar(
+        select(ChatSession)
+        .where(
+            ChatSession.bot_id == bot_id,
+            ChatSession.session_key == session_key,
+            ChatSession.switch_notice.is_not(None),
+        )
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    if row is None:
+        return None
+    model, row.switch_notice = row.switch_notice, None
+    await session.flush()
+    return model
 
 
 async def settle_fork(

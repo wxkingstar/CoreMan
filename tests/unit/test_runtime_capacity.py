@@ -43,6 +43,12 @@ def state(p5=None, r5=None, p7=None, r7=None) -> dict:  # type: ignore[no-untype
         (state(100, LATER, 30, LATER), SOON, Capacity("exhausted", LATER, 100.0)),
         # 撞限记下的恢复时间已过：不再算用完。
         (state(40, SOON, 30, LATER), PAST, Capacity("ok", None, 40.0)),
+        # 边界：恢复时间正好到了就不再算用完（等到这个时间再认领的任务必须能跑）。
+        (state(40, SOON, 30, LATER), NOW, Capacity("ok", None, 40.0)),
+        # 边界：重置时间正好到了的窗口按 0% 算。
+        (state(100, NOW, 30, LATER), None, Capacity("ok", None, 30.0)),
+        # 只有 7 天窗口到 100%：用完，到它重置为止。
+        (state(40, SOON, 100, LATER), None, Capacity("exhausted", LATER, 100.0)),
         # 重置时间已过的窗口是上一个周期的读数，按 0% 算。
         (state(100, PAST, 30, LATER), None, Capacity("ok", None, 30.0)),
         (state(96, PAST, 97, PAST), None, Capacity("ok", None, 0.0)),

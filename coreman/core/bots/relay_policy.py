@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import uuid
+
 from sqlalchemy import ColumnElement, and_, or_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -23,6 +25,26 @@ def relay_visible(user: User, relay: RelayServer) -> bool:
     if relay.visibility == "private":
         return relay.owner_id == user.id
     return relay.visibility == "all" or user.role in MANAGER_ROLES
+
+
+def member_can_use(
+    user: User,
+    relay: RelayServer,
+    *,
+    bot_team_id: uuid.UUID | None,
+    creator_team_id: uuid.UUID | None,
+) -> bool:
+    """把 `user` 当普通成员看，这个实例能不能用：可见性与团队策略都不看管理者身份。
+
+    无人值守的自动切换用它（没有人在场确认）：只去所有人可见的公共池实例、员工或创建人所在
+    团队的实例，以及 `user` 本人的私有实例；「仅管理员可见」和别的团队的实例一律不去。
+    """
+    if relay.visibility == "private":
+        visible = relay.owner_id == user.id
+    else:
+        visible = relay.visibility == "all"
+    teams = {t for t in (bot_team_id, creator_team_id) if t is not None}
+    return visible and (relay.team_id is None or relay.team_id in teams)
 
 
 def relay_visible_clause(user: User) -> ColumnElement[bool]:

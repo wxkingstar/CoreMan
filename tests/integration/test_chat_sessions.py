@@ -279,3 +279,45 @@ async def test_round_trip_switch_still_carries_what_was_said_before_the_first_sw
     await db_session.flush()
     fresh = await turn("claude")
     assert fresh.is_new and fresh.lineage == () and fresh.inherited_from is None
+
+
+async def test_switch_notice_is_taken_once_and_dropped_with_the_session(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+
+    async def turn(key: str, backend: str = "codex") -> sessions.SessionInfo:
+        info = await sessions.get_or_create(
+            db_session,
+            bot_id=bot.id,
+            session_key=key,
+            backend=backend,
+            ttl_hours=72,
+            speaker_user_id=None,
+        )
+        await db_session.commit()
+        return info
+
+    assert (await turn("zs")).switch_notice is None
+    await turn("group-1")
+    await turn("stale")
+    # 自动切换换了这位员工的模型：它的每个会话都记下换成了哪个模型。
+    await sessions.mark_switch_notice(db_session, bot.id, "codex/demo")
+    await db_session.commit()
+    assert (await turn("zs")).switch_notice == "codex/demo"
+    # 每个会话各取一次，取走即清空。
+    assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs") == (
+        "codex/demo"
+    )
+    await db_session.commit()
+    assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs") is None
+    assert (await turn("zs")).switch_notice is None
+    assert (await turn("group-1")).switch_notice == "codex/demo"
+    # 会话换新了（过期、又换了底座）就没有「接着处理」可言：不再提醒。
+    row = await db_session.get(ChatSession, (bot.id, "stale"))
+    assert row is not None
+    row.last_active_at = datetime.now(UTC) - timedelta(hours=73)
+    await db_session.commit()
+    assert (await turn("stale")).switch_notice is None
+    assert (await turn("group-1", backend="claude")).switch_notice is None
+    assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="stale") is None

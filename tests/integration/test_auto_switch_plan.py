@@ -160,12 +160,15 @@ async def test_unusable_runtimes_are_left_out(db_session: AsyncSession) -> None:
     await db_session.commit()
     plan = await plan_switch(db_session, bot, datetime.now(UTC))
     assert [c.relay_id for c in plan] == [good.id]
-    # 策略按创建人的身份过：创建人是管理者时，仅管理员可见和别的团队的实例也能去。
+    # 无人值守时创建人按普通成员算：创建人是管理者，仅管理员可见和别的团队的实例也不去。
     creator = await db_session.get(User, bot.created_by)
     assert creator is not None
     creator.role = "platform_admin"
     await db_session.commit()
     plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert {c.node_name for c in plan} == {"good"}
+    # 有人在场（限流切换卡片）时按这个人的身份算：管理者照旧去得了这两类。
+    plan = await plan_switch(db_session, bot, datetime.now(UTC), setting="on", actor=creator)
     assert {c.node_name for c in plan} == {"good", "admins-only", "other-team"}
 
 
@@ -426,11 +429,10 @@ async def test_disabled_or_missing_creator_limits_the_plan_to_seats(
         claude=backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com")),
     )
     await account_quota(db_session, "claude", "b@example.com")
-    # 仅管理员可见的实例：只有创建人是在用的管理者时才去得了。
-    await other_relay(db_session, "admins-only", visibility="admins", used=(1, 1))
+    # 公共池里的另一台：创建人账号在用时去得了。
+    await other_relay(db_session, "spare", used=(1, 1))
     creator = await db_session.get(User, bot.created_by)
     assert creator is not None
-    creator.role = "platform_admin"
     await db_session.commit()
     now = datetime.now(UTC)
     assert [c.tier for c in await plan_switch(db_session, bot, now)] == [1, 3]
@@ -611,3 +613,83 @@ async def bot_node_id(bot: Bot, session: AsyncSession) -> uuid.UUID:
     relay = await session.get(RelayServer, bot.relay_server_id)
     assert relay is not None and relay.runtime_node_id is not None
     return relay.runtime_node_id
+
+
+async def test_exhausted_accounts_can_be_listed_with_their_recovery_time(
+    db_session: AsyncSession,
+) -> None:
+    from coreman.core.bots.auto_switch import Candidate
+
+    bot, _, _ = await seed_bot(db_session)
+    soon = datetime.now(UTC) + timedelta(minutes=40)
+    await home(
+        db_session,
+        bot,
+        claude=backend(
+            seat("default", "a@example.com", active=True),
+            seat(S1, "b@example.com"),
+            seat(S2, "c@example.com"),
+        ),
+    )
+    await account_quota(db_session, "claude", "b@example.com", used=None, exhausted_until=soon)
+    await account_quota(db_session, "claude", "c@example.com", used=(10, 10))
+    full = await other_relay(db_session, "full", used=(100, 20))
+    await db_session.commit()
+    now = datetime.now(UTC)
+    # 平时用完的不进候选。
+    assert [c.seat_id for c in await plan_switch(db_session, bot, now)] == [S2]
+    # 算「都没余量时等到什么时候」要看它们：排在各层最后，带预计恢复时间。
+    plan = await plan_switch(db_session, bot, now, exhausted=True)
+    assert [(c.tier, c.seat_id or c.node_name, c.capacity) for c in plan] == [
+        (1, S2, "ok"),
+        (1, S1, "exhausted"),
+        (3, "full", "exhausted"),
+    ]
+    assert plan[0].until is None and plan[1].until == soon
+    assert plan[2].relay_id == full.id and plan[2].until is not None and plan[2].until > now
+    # 切换作业的载荷里带着选中的候选：转成 JSON 再读回来是同一个。
+    for candidate in plan:
+        assert Candidate.from_json(candidate.as_json()) == candidate
+
+
+async def test_unattended_plan_treats_a_manager_creator_as_a_plain_member(
+    db_session: AsyncSession,
+) -> None:
+    bot, _ = await _with_best_relay(db_session)
+    own, other, creators = (
+        Team(slug="own", name_zh="员工的团队"),
+        Team(slug="other", name_zh="别的团队"),
+        Team(slug="creators", name_zh="创建人的团队"),
+    )
+    db_session.add_all([own, other, creators])
+    stranger = User(login_name="stranger", display_name="别人", email="s@example.test")
+    db_session.add(stranger)
+    await db_session.flush()
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    # 创建人是管理者：手动切换时哪儿都能去。
+    creator.role, creator.team_id, bot.team_id = "platform_admin", creators.id, own.id
+    await other_relay(db_session, "own-team", team_id=own.id)
+    await other_relay(db_session, "creator-team", team_id=creators.id)
+    await other_relay(db_session, "other-team", team_id=other.id)
+    await other_relay(db_session, "admins-only", visibility="admins")
+    await other_relay(db_session, "mine", visibility="private", owner_id=creator.id)
+    await other_relay(db_session, "theirs", visibility="private", owner_id=stranger.id)
+    await db_session.commit()
+    now = datetime.now(UTC)
+    # 无人值守：只去公共池、员工或创建人所在团队的、创建人本人私有的。
+    plan = await plan_switch(db_session, bot, now)
+    assert {c.node_name for c in plan} == {"best", "own-team", "creator-team", "mine"}
+    # 把已用完的也列出来（算恢复时间用）时范围一样。
+    listed = await plan_switch(db_session, bot, now, exhausted=True)
+    assert {c.node_name for c in listed} == {"best", "own-team", "creator-team", "mine"}
+    # 有人在场（卡片）时按这个人的身份：管理者多出仅管理员可见的和别的团队的。
+    plan = await plan_switch(db_session, bot, now, setting="on", actor=creator)
+    assert {c.node_name for c in plan} == {
+        "best",
+        "own-team",
+        "creator-team",
+        "mine",
+        "other-team",
+        "admins-only",
+    }
