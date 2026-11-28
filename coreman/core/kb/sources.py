@@ -41,8 +41,9 @@ from coreman.core.relay.agent_client import AgentError
 log = get_logger(__name__)
 
 SOURCES = ("rules", "catalog", "roster", "task")
-# 一批交给抽取回合的材料上限（字符）。
-BATCH_CHARS = 12_000
+# 一批交给抽取回合的材料上限（字符）。每一轮都要单独起一次 CLI，带着它固定的系统提示和工具说明，
+# 批切得太碎，这部分固定开销就成了大头；一个员工的全部规则文档通常放得进一批。
+BATCH_CHARS = 60_000
 # 每个员工最多读这么多规则文档；自带代码仓库的员工 docs/ 可能很大。
 RULES_FILES_PER_BOT = 40
 RULES_CHARS_PER_BOT = 300_000
@@ -71,11 +72,10 @@ class Batch:
 
 @dataclass(frozen=True)
 class Unit:
-    """进度的最小单位：`batches` 全部处理完，才把 `mark` 写到进度的 `key` 上。"""
+    """进度的最小单位：`batches` 全部处理完，才把 `marks` 里的每一项写进这类来源的进度。"""
 
     source: str
-    key: str
-    mark: Any
+    marks: Mapping[str, Any]
     batches: tuple[Batch, ...] = ()
 
 
@@ -124,21 +124,29 @@ def pack(parts: list[str], limit: int = BATCH_CHARS) -> list[str]:
     return out
 
 
-def doc_unit(
-    source: str, key: str, ref: str, label: str, text: str, seen: object, today: date
-) -> Unit | None:
-    """一份文档这次要抽的部分：只有上次没见过的段。没有变化返回 None。"""
+def fresh_sections(text: str, seen: object) -> tuple[list[str], list[str]] | None:
+    """一份文档这次要抽的段（上次没见过的）和全部段的哈希；没有变化返回 None。"""
     parts = sections(text)
     hashes = [digest(part) for part in parts]
     known = set(seen) if isinstance(seen, list) else set()
     if set(hashes) == known:
         return None
-    fresh = [part for part, value in zip(parts, hashes, strict=True) if value not in known]
+    return [part for part, value in zip(parts, hashes, strict=True) if value not in known], hashes
+
+
+def doc_unit(
+    source: str, key: str, ref: str, label: str, text: str, seen: object, today: date
+) -> Unit | None:
+    """一份文档这次要抽的部分：只有上次没见过的段。没有变化返回 None。"""
+    found = fresh_sections(text, seen)
+    if found is None:
+        return None
+    fresh, hashes = found
     batches = tuple(
         Batch(source=source, refs=(ref,), label=label, text=chunk, dates={ref: today})
         for chunk in pack(fresh)
     )
-    return Unit(source=source, key=key, mark=hashes, batches=batches)
+    return Unit(source=source, marks={key: hashes}, batches=batches)
 
 
 def clip(value: object, limit: int) -> str:
@@ -149,7 +157,10 @@ def clip(value: object, limit: int) -> str:
 async def rules(
     factory: async_sessionmaker[AsyncSession], target: Bot, cursor: Mapping[str, Any], today: date
 ) -> Collected:
-    """各 AI 员工的 AGENTS.md 与 docs/（不含承接员工自己：它的 docs/ 就是 Wiki）。"""
+    """各 AI 员工的 AGENTS.md 与 docs/（不含承接员工自己：它的 docs/ 就是 Wiki）。
+
+    一个员工一个单元：它这次有变化的文档放在一起抽（模型能看到这个员工的全貌），进度仍按文件记。
+    """
     async with factory() as session:
         rows = (
             await session.execute(
@@ -185,23 +196,39 @@ async def rules(
             files.pop("CLAUDE.md", None)
         ordered = sorted(files, key=lambda path: (path not in rules_backup.RULE_FILES, path))
         total = 0
+        marks: dict[str, Any] = {}
+        parts: list[str] = []
         for path in ordered[:RULES_FILES_PER_BOT]:
             total += len(files[path])
             if total > RULES_CHARS_PER_BOT:
                 out.note("rules_truncated")
                 break
             key = f"{bot.bot_key}/{path}"
-            unit = doc_unit(
-                "rules",
-                key,
-                f"rules:{key}",
-                f"AI 员工「{bot.name}」的规则文档 {path}",
-                files[path],
-                cursor.get(key),
-                today,
+            found_sections = fresh_sections(files[path], cursor.get(key))
+            if found_sections is None:
+                continue
+            fresh, marks[key] = found_sections
+            if fresh:
+                parts.append(f"【文件 {path}】\n\n{fresh[0]}")
+                parts.extend(fresh[1:])
+        if marks:
+            ref = f"rules:{bot.bot_key}"
+            out.units.append(
+                Unit(
+                    source="rules",
+                    marks=marks,
+                    batches=tuple(
+                        Batch(
+                            source="rules",
+                            refs=(ref,),
+                            label=f"AI 员工「{bot.name}」的规则文档",
+                            text=chunk,
+                            dates={ref: today},
+                        )
+                        for chunk in pack(parts)
+                    ),
+                )
             )
-            if unit is not None:
-                out.units.append(unit)
         if len(ordered) > RULES_FILES_PER_BOT:
             out.note("rules_truncated")
     return out
@@ -492,7 +519,7 @@ async def tasks(session: AsyncSession, cursor: Mapping[str, Any]) -> Collected:
                     dates=dates,
                 ),
             )
-        out.units.append(Unit(source="task", key="task", mark=task_mark(mark_row), batches=batches))
+        out.units.append(Unit(source="task", marks=task_mark(mark_row), batches=batches))
         pending, size = [], 0
 
     last = rows[0]

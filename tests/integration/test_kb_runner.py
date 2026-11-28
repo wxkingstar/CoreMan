@@ -291,7 +291,7 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
     assert report["status"] == "ok" and report["provider"] == "claude"
     assert report["mode"] == "daily" and report["more"] is False
     assert report["sources"] == {
-        "rules": {"units": 2, "batches": 2},
+        "rules": {"units": 1, "batches": 1},
         "catalog": {"units": 1, "batches": 1},
         "roster": {"units": 1, "batches": 1},
         "task": {"units": 1, "batches": 1},
@@ -301,8 +301,7 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
     rows = await items(db_engine)
     by_ref = {row.source_ref: row for row in rows if row.status == "compiled"}
     assert set(by_ref) == {
-        "rules:alpha/AGENTS.md",
-        "rules:alpha/docs/refund.md",
+        "rules:alpha",
         "catalog:orders",
         "roster",
         "T-1",
@@ -313,10 +312,14 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
     assert by_ref["T-2"].occurred_on is not None
     dropped = [row for row in rows if row.status == "dropped"]
     assert [(row.dropped_reason, row.text) for row in dropped] == [("邮箱", "")]
-    assert report["extracted"] == 8 and report["dropped"] == 1 and report["compiled"] == 7
+    assert report["extracted"] == 7 and report["dropped"] == 1 and report["compiled"] == 6
 
     extraction = model.of(extract.SYSTEM_PROMPT)
     sent = "\n".join(call["content"] for call in extraction)
+    # 一个员工的几份规则文档放在同一批里。
+    (rules_call,) = [call for call in extraction if "规则文档" in call["content"].split("\n")[0]]
+    assert "【文件 AGENTS.md】" in rules_call["content"]
+    assert "【文件 docs/refund.md】" in rules_call["content"]
     # 名录只有姓名、职位、团队；服务账号、停用的员工、承接员工自己都不在里面。
     assert "王小明（运营负责人）" in sent and "团队「运营」" in sent
     assert "owner@example.com" not in sent and "13800138000" not in sent
@@ -335,7 +338,7 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
 
     async with factory() as session:
         run = (await session.execute(select(KnowledgeRun))).scalar_one()
-    assert run.status == "ok" and run.batches == 5 and run.compiled == 7
+    assert run.status == "ok" and run.batches == 4 and run.compiled == 6
     assert run.summary == "改了 docs/roles.md" and run.finished_at is not None
     assert (await store.get(runner.STATE_KEY))["status"] == "ok"
 
@@ -466,7 +469,7 @@ async def test_round_failure_keeps_progress_for_the_next_run(db_engine: AsyncEng
     assert await items(db_engine) == [] and await store.get(runner.CURSOR_PREFIX + "rules") is None
     model.fail_with = None
     report = await runner.run(factory, store, NOW + timedelta(hours=1))
-    assert report["status"] == "ok" and report["compiled"] == 7
+    assert report["status"] == "ok" and report["compiled"] == 6
 
 
 async def test_unexpected_error_still_closes_the_run(db_engine: AsyncEngine, model) -> None:
@@ -495,7 +498,7 @@ async def test_cold_start_resets_progress_and_ends_itself(db_engine: AsyncEngine
     assert partial["mode"] == "cold_start" and partial["more"] is True and partial["batches"] == 2
     assert await store.get(runner.COLD_KEY) is True
     rest = await runner.run(factory, store, NOW + timedelta(days=2))
-    assert rest["mode"] == "cold_start" and rest["more"] is False and rest["batches"] == 3
+    assert rest["mode"] == "cold_start" and rest["more"] is False and rest["batches"] == 2
     assert await store.get(runner.COLD_KEY) is False
 
 
@@ -557,8 +560,8 @@ async def test_stops_between_batches_once_quota_crosses_the_threshold(
         await session.execute(update(RelayServer).values(rate_limit_7d_used_pct=Decimal(10)))
         await session.commit()
     rest = await runner.run(factory, store, NOW + timedelta(hours=1))
-    assert rest["status"] == "ok" and rest["batches"] == 3 and rest["more"] is False
-    assert rest["compiled"] == 7
+    assert rest["status"] == "ok" and rest["batches"] == 2 and rest["more"] is False
+    assert rest["compiled"] == 6
 
 
 class FakeStream:
