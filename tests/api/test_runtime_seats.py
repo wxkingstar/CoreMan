@@ -425,6 +425,8 @@ async def test_opencode_seats_show_the_provider_name_and_their_own_exhaustion(cl
     # 两个席位名字相同，但各是各的账号：只有撞限的那个标「已用完」。
     assert by_id["default"]["quota"]["exhausted_until"] is not None
     assert by_id[SEAT]["quota"] is None
+    # 按席位区分的账号键只在服务端用，不出现在响应里。
+    assert "#" not in listed.text
 
 
 async def test_seat_quota_probe_saves_the_standby_seat_quota_on_its_account(

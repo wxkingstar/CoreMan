@@ -416,9 +416,15 @@ def fake_claude(tmp_path, monkeypatch, output: str = "", code: int = 0) -> Path:
     return record
 
 
+def signed_in(monkeypatch, login: str = "ready"):
+    """读额度前会先查席位登录状态；假的 claude 回不出登录状态，这里直接指定。"""
+    monkeypatch.setattr(module, "cli_status", lambda provider, env=None: {"login": login})
+
+
 def test_claude_seat_quota_probe_sends_one_minimal_request_as_that_seat(
     daemon, monkeypatch, tmp_path
 ):
+    signed_in(monkeypatch)
     events = [
         {"type": "system", "subtype": "init"},
         {
@@ -464,7 +470,21 @@ def test_claude_seat_quota_probe_sends_one_minimal_request_as_that_seat(
     agent.stop.set()
 
 
+def test_claude_seat_quota_probe_refuses_a_signed_out_seat_before_any_request(
+    daemon, monkeypatch, tmp_path
+):
+    record = fake_claude(tmp_path, monkeypatch, json.dumps({"type": "result", "result": "OK"}))
+    signed_in(monkeypatch, "required")
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    seat = daemon.seats.create("claude", "张三")
+    with pytest.raises(OperationError, match="该席位未登录"):
+        agent.dispatch({"type": "seat-quota-probe", "seat_id": seat})
+    assert not record.exists()
+    agent.stop.set()
+
+
 def test_claude_seat_quota_probe_without_quota_events(daemon, monkeypatch, tmp_path):
+    signed_in(monkeypatch)
     fake_claude(tmp_path, monkeypatch, json.dumps({"type": "result", "result": "OK"}) + "\n")
     agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
     result = agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
@@ -507,6 +527,7 @@ def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, m
 def test_claude_seat_quota_probe_timeout_kills_the_whole_process_group(
     daemon, monkeypatch, tmp_path
 ):
+    signed_in(monkeypatch)
     fake_claude(tmp_path, monkeypatch)
     killed = []
 

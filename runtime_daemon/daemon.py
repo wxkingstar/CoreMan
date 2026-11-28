@@ -857,6 +857,11 @@ class RuntimeAgent(Agent):
     def seat_quota_probe(self, data: dict) -> dict:
         """平台点名读某个席位的额度（不要求是当前席位）；结果随操作返回，由平台按账号保存。"""
         seat_id = self.daemon.seats.require(self.provider, data.get("seat_id"))
+        if self.provider == "claude":
+            # Claude 读额度要发一次真实请求：没登录的席位先拒绝，不白花这一次。
+            env = self.daemon.seats.env(self.provider, seat_id)
+            if cli_status(self.provider, env)["login"] != "ready":
+                raise OperationError("该席位未登录，请先登录")
         limits = self.seat_limits(seat_id)
         return {
             "success": True,

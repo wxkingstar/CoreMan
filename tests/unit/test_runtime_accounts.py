@@ -1,10 +1,12 @@
 """席位 → 账号的解析：额度按账号记，平台靠它知道一条上报属于哪个账号。"""
 
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
 
-from coreman.core.relay.accounts import SeatRef, seat_ref
+from coreman.core.relay.accounts import SeatRef, clear_if_recovered, exhausted_until, seat_ref
 
 SEAT = "aaaaaaaaaaaa"
 
@@ -89,3 +91,80 @@ def test_opencode_seats_are_separate_accounts_that_show_the_same_provider_name()
     assert seat_ref(legacy, "opencode", None) == SeatRef(
         "opencode-go#node-3:default", True, "opencode-go"
     )
+
+
+NOW = datetime(2026, 11, 1, 12, tzinfo=UTC)
+FALLBACK = exhausted_until(
+    SimpleNamespace(
+        **dict.fromkeys(
+            (
+                "five_hour_used_pct",
+                "five_hour_resets_at",
+                "seven_day_used_pct",
+                "seven_day_resets_at",
+            )
+        )
+    ),
+    NOW,
+)
+
+
+def usage(five=None, five_reset=None, seven=None, seven_reset=None) -> SimpleNamespace:
+    return SimpleNamespace(
+        five_hour_used_pct=None if five is None else Decimal(five),
+        five_hour_resets_at=five_reset,
+        seven_day_used_pct=None if seven is None else Decimal(seven),
+        seven_day_resets_at=seven_reset,
+    )
+
+
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        # 用量刚好 90% 算用完：取它的重置时间。
+        (usage("90", NOW + timedelta(hours=2)), NOW + timedelta(hours=2)),
+        # 89.99% 还不算：没有可用的重置时间，退回半小时后再试。
+        (usage("89.99", NOW + timedelta(hours=2)), FALLBACK),
+        # 重置时间就是现在、或已经过去：不是未来的恢复时间，退回半小时后再试。
+        (usage("100", NOW), FALLBACK),
+        (usage("100", NOW - timedelta(minutes=1)), FALLBACK),
+        # 两个窗口都到了：取最早的未来重置时间。
+        (
+            usage("95", NOW + timedelta(hours=5), "100", NOW + timedelta(days=2)),
+            NOW + timedelta(hours=5),
+        ),
+    ],
+)
+def test_exhausted_until(row, expected):
+    assert exhausted_until(row, NOW) == expected
+
+
+def recovered_row(five: str, seven: str, *, observed: datetime, hit: datetime):
+    return SimpleNamespace(
+        exhausted_until=NOW + timedelta(hours=1),
+        last_limit_hit_at=hit,
+        observation={},
+        five_hour_used_pct=Decimal(five),
+        five_hour_observed_at=observed,
+        seven_day_used_pct=Decimal(seven),
+        seven_day_observed_at=observed,
+    )
+
+
+@pytest.mark.parametrize(
+    "five,seven,observed_after,clears",
+    [
+        ("89.99", "10", 1, True),
+        # 刚好 90% 不算恢复。
+        ("90", "10", 1, False),
+        ("10", "90", 1, False),
+        # 观测时间等于撞限时间：不比撞限晚，不能证明已恢复。
+        ("10", "10", 0, False),
+        ("10", "10", -1, False),
+    ],
+)
+def test_clear_if_recovered(five, seven, observed_after, clears):
+    hit = NOW - timedelta(minutes=10)
+    row = recovered_row(five, seven, observed=hit + timedelta(seconds=observed_after), hit=hit)
+    clear_if_recovered(row)
+    assert (row.exhausted_until is None) is clears
