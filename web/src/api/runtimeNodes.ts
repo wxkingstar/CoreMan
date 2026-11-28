@@ -77,5 +77,5 @@ export const runtimeSeats = {
     call<{ seats: SeatState[] }>(http.delete(`${seatBase(node, provider)}/${seat}`)),
   /** 用这个席位读一次额度；observed 为 false 表示没有读到用量。 */
   probeQuota: (node: string, provider: string, seat: string) =>
-    call<{ observed: boolean; seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/quota-probe`)),
+    call<{ observed: boolean; seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/quota-probe`, {}, { timeout: 150000 })),
 }
