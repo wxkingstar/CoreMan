@@ -162,15 +162,23 @@ async def _user_visible(session: AsyncSession, bot, stream) -> dict:  # type: ig
     await session.execute(InteractionState.__table__.delete())
     await session.commit()
     # 终稿开头的「实时聊天记录」链接带本轮的会话编号，每轮都不同。
+    # 额度表里的倒计时（带 ↳ 的行）随分钟跳动，也不参与比较。
     text = "\n".join(
-        line for line in stream.final_text.splitlines() if not line.startswith("📎")
+        line
+        for line in stream.final_text.splitlines()
+        if not line.startswith("📎") and "↳" not in line
     ).strip()
     return {"text": text, "card": stream.pending_card, "state": state}
 
 
 async def test_observe_changes_nothing_the_user_sees(
-    db_engine: AsyncEngine, db_session: AsyncSession
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # 卡片里的任务编号由秒级时间算出，冻结后两轮才可比。
+    real_prefix = finalize.make_ratelimit_prefix
+    monkeypatch.setattr(
+        finalize, "make_ratelimit_prefix", lambda *a, **k: real_prefix(*a, **{**k, "now": 1000.0})
+    )
     bot, relay, _ = await seed_bot(db_session)
     relay.rate_limit_5h_used_pct, relay.rate_limit_7d_used_pct = Decimal("100"), Decimal("80")
     relay.rate_limit_probed_at = datetime.now(UTC)
