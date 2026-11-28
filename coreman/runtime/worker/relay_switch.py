@@ -1,7 +1,8 @@
 """relay_switch 任务处理器：切换运行时的后台作业。
 
-两个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天），以及
-管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里）。两者都不要求
+三个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
+管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里），以及额度用完时
+平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录）。都不要求
 员工空闲：先隔离，等手上这一轮结束再迁移。作业中途没了由 reaper 解除隔离（绑定不变）。
 
 任务终态一律 succeeded：切换被规则挡下（权限没了、目标实例被下线）是业务结论，不是可重试
@@ -11,11 +12,13 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.bots import auto_switch_act
 from coreman.core.bots.switch_relay import SwitchError, switch_relay
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import outbox, tasks
@@ -55,11 +58,17 @@ class RelaySwitchHandler:
                 .all()
             )
             admin = p.get("origin") == "admin"
+            auto = p.get("origin") == "auto"
             outcome: dict[str, Any]
             try:
                 if user is None:
                     # 认不出人就当没权限：切换是写操作，宁可让用户去管理台。
                     raise SwitchError(403, msg("relay_switch_forbidden", ctx.locale))
+                if auto:
+                    # 平台自己排的：排队这段时间情况可能变了，动手前再看一眼还用不用换。
+                    await auto_switch_act.recheck(
+                        session, ctx.settings_store, bot, p, datetime.now(UTC)
+                    )
                 # 不要求员工空闲：隔离后等已在跑的这一轮结束（用户定：默认等它跑完）。
                 result = await switch_relay(
                     session,
@@ -75,6 +84,7 @@ class RelaySwitchHandler:
                     allow_stored_memory=bool(p.get("allow_stored_memory")) and admin,
                     drain=True,
                     cancelled=ctx.cancel_event,
+                    automatic=auto,
                 )
             except SwitchError as exc:
                 outcome = {
@@ -94,10 +104,31 @@ class RelaySwitchHandler:
                     detail=detail,
                 )
                 ctx.log.info("relay_switch_failed", status=exc.status)
-            except Exception:
+                if auto:
+                    await auto_switch_act.relay_done(
+                        session,
+                        bot,
+                        p,
+                        old_model=bot.model,
+                        new_model=None,
+                        error=exc.message,
+                        now=datetime.now(UTC),
+                        skipped=isinstance(exc, auto_switch_act.Superseded),
+                    )
+            except Exception as exc:
                 # 中途未预期的异常：绑定没改，解除迁移隔离，员工继续在原运行时上工作。
                 await session.rollback()
                 await release_fence(session, bot.id, "切换中断，原绑定已保留，请重试")
+                if auto:
+                    await auto_switch_act.relay_done(
+                        session,
+                        bot,
+                        p,
+                        old_model=None,
+                        new_model=None,
+                        error=f"切换中断：{type(exc).__name__}",
+                        now=datetime.now(UTC),
+                    )
                 await session.commit()
                 raise
             else:
@@ -125,6 +156,17 @@ class RelaySwitchHandler:
                 ctx.log.info(
                     "relay_switch_done", new_relay=str(result.new_relay_id), model=result.new_model
                 )
+                if auto:
+                    # 不发回执：模型没变时使用者无感；模型变了的，各会话下一条回复末尾说一句。
+                    await auto_switch_act.relay_done(
+                        session,
+                        bot,
+                        p,
+                        old_model=result.old_model,
+                        new_model=result.new_model,
+                        error=None,
+                        now=datetime.now(UTC),
+                    )
             if chat_id:
                 await outbox.add(
                     session,

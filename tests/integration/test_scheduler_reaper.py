@@ -104,6 +104,43 @@ async def test_reap_lost_task_completes_stream_and_logs(
     assert log.status == "timeout" and log.error_code == "worker_lost" and log.task_id == t.id
 
 
+async def test_lost_automatic_switch_job_releases_the_fence_without_telling_anyone(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _bot(db_session)
+    inst = await instances.register(
+        db_session, instance_id="w1", service="worker", version="dev", capacity=1
+    )
+    # 平台自己排的切换作业：没有会话，也没有人在等它的回执。
+    t = await tasks.enqueue(
+        db_session,
+        NewTask(bot_id=bot.id, kind="relay_switch", payload={"origin": "auto", "auto": {}}),
+    )
+    assert t
+    await db_session.commit()
+    assert await tasks.claim(db_session, lane="normal", instance_id=inst.id)
+    bot.workspace_state = "migrating"
+    row = await tasks.get(db_session, t.id)
+    assert row
+    now = datetime.now(UTC)
+    row.heartbeat_at = now - timedelta(seconds=61)
+    await db_session.commit()
+    assert (
+        await reaper.reap_lost_tasks(
+            db_session, now, chat_logs_factory=make_session_factory(db_engine)
+        )
+        == 1
+    )
+    await db_session.commit()
+    row = await tasks.get(db_session, t.id)
+    assert row and row.status == "failed" and row.error_code == "worker_lost"
+    # 绑定没变，解除迁移隔离；不补对话记录，也不往任何会话里发「进程没了」。
+    await db_session.refresh(bot)
+    assert bot.workspace_state == "ready"
+    assert (await db_session.execute(select(ChatLog))).scalars().all() == []
+    assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
+
+
 async def test_reaper_cleans_only_the_submitted_state_of_the_lost_task(db_session):
     from coreman.core.chat import interactions
     from coreman.core.db.models import InteractionState

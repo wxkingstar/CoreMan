@@ -12,11 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import auto_switch, auto_switch_act, switch_relay
 from coreman.core.bots.auto_switch_act import Act, ensure_capacity
+from coreman.core.chat import sessions
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AuditLog,
     AutoSwitchEvent,
     Bot,
+    ChatSession,
+    OutboxItem,
     RuntimeNode,
     Task,
     Team,
@@ -26,6 +29,7 @@ from coreman.core.db.session import make_session_factory
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.settings_store import SettingsStore
+from coreman.runtime.worker.relay_switch import RelaySwitchHandler
 from tests.integration.auto_switch_helpers import (
     SeatAgent,
     account_quota,
@@ -35,20 +39,24 @@ from tests.integration.auto_switch_helpers import (
     seat,
     set_mode,
 )
-from tests.integration.worker_helpers import MASTER, seed_bot
+from tests.integration.worker_helpers import MASTER, build_ctx, seed_bot
 
 S1, S2 = "aaaaaaaaaaaa", "bbbbbbbbbbbb"
 SOON = timedelta(hours=2)
 
 
 @pytest.fixture(autouse=True)
-def _skip_memory_transfer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """这里只看切换的决定与记录；搬文件、搬记忆另有用例覆盖，不连节点。"""
+def prepared(monkeypatch: pytest.MonkeyPatch) -> list[dict]:
+    """这里只看切换的决定与记录；搬文件、搬记忆另有用例覆盖，不连节点。返回每次「准备目标目录」
+    收到的参数。"""
+    calls: list[dict] = []
 
-    async def not_configured(*_args: object, **_kwargs: object) -> tuple[str, bool, set]:
+    async def not_configured(*_args: object, **kwargs: object) -> tuple[str, bool, set]:
+        calls.append(kwargs)
         return "not_configured", False, set()
 
     monkeypatch.setattr(switch_relay, "prepare_switch", not_configured)
+    return calls
 
 
 async def scene(  # type: ignore[no-untyped-def]
@@ -90,6 +98,26 @@ async def events(session: AsyncSession) -> list[AutoSwitchEvent]:
 async def switch_tasks(session: AsyncSession) -> list[Task]:
     rows = await session.execute(select(Task).where(Task.kind == "relay_switch").order_by(Task.id))
     return list(rows.scalars())
+
+
+async def run_switch(db_engine: AsyncEngine, session: AsyncSession) -> Task:
+    """认领并执行排着的那个切换作业，返回执行后的任务。"""
+    (task,) = await switch_tasks(session)
+    task.status = "claimed"
+    await session.commit()
+    await RelaySwitchHandler().run(build_ctx(db_engine, task))
+    done = await session.get(Task, task.id, populate_existing=True)
+    assert done is not None
+    return done
+
+
+async def served_model(session: AsyncSession) -> str:
+    """目录里 Claude 的默认模型：别的 Claude 实例也提供它，换过去模型不变。"""
+    from coreman.core.relay.models import default_model, load_catalog
+
+    model = default_model("claude", await load_catalog(session))
+    assert model is not None
+    return model
 
 
 @pytest.mark.parametrize("mode", ["off", "observe"])
@@ -231,6 +259,280 @@ async def test_failed_seat_falls_through_to_another_runtime(
     assert await act(db_engine, bot) == Act("relay")
     assert len(await switch_tasks(db_session)) == 1
     assert agent.operations() == ["seat-activate"]
+
+
+async def test_automatic_relay_switch_runs_as_the_creator_without_a_receipt(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    bot.model = await served_model(db_session)
+    await db_session.commit()
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    assert await act(db_engine, bot, trigger="limit_hit") == Act("relay", started=True)
+    done = await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    # 模型没变：不发回执，也不提醒换过模型。
+    assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
+    row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
+    assert row is not None and row.switch_notice is None
+    (event,) = await events(db_session)
+    assert (event.trigger, event.outcome, event.kind, event.tier, event.lossy) == (
+        "limit_hit",
+        "switched",
+        "relay",
+        3,
+        False,
+    )
+    assert (event.from_relay_id, event.target_relay_id) == (relay.id, spare.id)
+    assert event.duration_ms is not None and event.duration_ms >= 0
+    audit = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "bot.switch_relay"))
+    ).scalar_one()
+    assert (audit.actor_id, audit.actor_login) == (None, "auto-switch")
+    assert done.status == "succeeded"
+
+
+async def test_same_backend_switch_that_changes_the_model_is_announced_too(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    # 员工用的模型目标实例不提供：换过去落到这种 AI 的默认模型，底座没变。
+    before, default = bot.model, await served_model(db_session)
+    assert before != default
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert (bot.relay_server_id, bot.model) == (spare.id, default)
+    (event,) = await events(db_session)
+    assert (event.outcome, event.lossy) == ("switched", False)
+    assert event.detail["model"] == [before, default]
+    row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
+    assert row is not None and row.switch_notice == default
+
+
+async def test_cross_backend_switch_marks_every_session_for_one_notice(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    codex = await other_relay(db_session, "node-1", "codex", node=node)
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == codex.id and bot.model.startswith("codex/")
+    (event,) = await events(db_session)
+    assert (event.outcome, event.tier, event.lossy) == ("switched", 4, True)
+    row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
+    assert row is not None and row.switch_notice == bot.model
+    assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
+    # 取走一次就清空。
+    taken = await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs")
+    assert taken == bot.model
+    assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs") is None
+
+
+async def test_relay_switch_refused_by_the_rules_is_recorded_and_not_retried(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    # 作业开始前目标被停用了。
+    spare.is_active = False
+    task.status = "claimed"
+    await db_session.commit()
+    await RelaySwitchHandler().run(build_ctx(db_engine, task))
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+    (event,) = await events(db_session)
+    assert (event.outcome, event.kind, event.target_relay_id) == ("failed", "relay", spare.id)
+    assert event.error == "目标运行时未注册或不可用"
+    assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
+    # 目标恢复了也先不再试它（半小时内）：没有别的候选，只能等。
+    spare.is_active = True
+    await db_session.commit()
+    result = await act(db_engine, bot)
+    assert result.kind == "wait" and len(await switch_tasks(db_session)) == 1
+
+
+STALE = {
+    "recovered": "当前账号已有余量，不用换了",
+    "mode": "自动换运行时已关闭",
+    "opted_out": "自动换运行时已关闭",
+    "moved": "员工已不在原来的运行时上",
+    "target_full": "目标账号的额度已用完",
+}
+
+
+@pytest.mark.parametrize("change", list(STALE))
+async def test_queued_switch_is_dropped_when_things_changed_before_it_ran(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+    change: str,
+) -> None:
+    from decimal import Decimal
+
+    from coreman.core.db.models import Setting
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    elsewhere = await other_relay(db_session, "node-3", used=(90, 90))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    # 作业排队、等上一轮结束的工夫，情况变了。
+    if change == "recovered":
+        row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+        assert row is not None
+        row.exhausted_until = None
+    elif change == "mode":
+        setting = await db_session.get(Setting, "auto_switch_mode")
+        assert setting is not None
+        setting.value = "observe"
+    elif change == "opted_out":
+        bot.auto_switch = "seat_only"
+    elif change == "moved":
+        bot.relay_server_id = elsewhere.id
+    else:
+        spare.rate_limit_5h_used_pct = Decimal("100")
+    await db_session.commit()
+    done = await run_switch(db_engine, db_session)
+    # 不换了：绑定不动，没有进入迁移，记一条跳过和原因；作业本身正常结束。
+    assert done.status == "succeeded" and done.result["ok"] is False
+    assert prepared == []
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == (elsewhere.id if change == "moved" else relay.id)
+    assert bot.workspace_state == "ready"
+    (event,) = await events(db_session)
+    assert (event.outcome, event.kind, event.target_relay_id) == ("skipped", "relay", spare.id)
+    assert event.error == STALE[change]
+    assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
+
+
+async def test_switch_decided_on_a_limit_hit_alone_goes_ahead_while_the_seat_is_the_same(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    # 账号没被记成用完（节点没报账号时就是这样）：这次决定凭的是撞限本身。
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    hit = {"trigger": "limit_hit", "hit": True, "hit_seat": "default"}
+    assert await act(db_engine, bot, **hit) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["auto"]["hit"] is True
+    # 席位没变：作业开始时照常换。
+    await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    (event,) = await events(db_session)
+    assert event.outcome == "switched"
+
+
+async def test_switch_decided_on_a_limit_hit_is_dropped_after_someone_changed_the_seat(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, node, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    hit = {"trigger": "limit_hit", "hit": True, "hit_seat": "default"}
+    assert await act(db_engine, bot, **hit) == Act("relay", started=True)
+    # 作业开始前管理员给这台节点加了一个席位并换了过去：新账号有余量，不用再换实例。
+    await bring_online(
+        db_session,
+        node,
+        {
+            "claude": backend(
+                seat("default", "a@example.com"), seat(S1, "b@example.com", active=True)
+            )
+        },
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+    (event,) = await events(db_session)
+    assert (event.outcome, event.error) == ("skipped", "当前账号已有余量，不用换了")
+
+
+async def test_automatic_switch_probes_the_directory_even_when_nodes_are_known_to_share_it(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+) -> None:
+    from coreman.core.relay import node_links
+
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    # 以前某次换运行时探测过：两台节点是共享盘上的同一份目录（按节点对记，可能来自别的员工）。
+    await node_links.record(db_session, node.id, spare.runtime_node_id, True, datetime.now(UTC))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["auto"]["candidate"]["tier"] == 2
+    await run_switch(db_engine, db_session)
+    # 「共享」只用来排先后：换的时候照样走完整的准备流程，由它现场探测、需要时复制。
+    (call,) = prepared
+    assert call["mode"] == "copy"
+
+
+async def test_failing_to_record_the_result_does_not_undo_the_switch(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(auto_switch, "record", boom)
+    done = await run_switch(db_engine, db_session)
+    assert done.status == "succeeded" and done.result["ok"] is True
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id and bot.workspace_state == "ready"
+    assert await events(db_session) == []
 
 
 async def test_nowhere_to_go_waits_until_the_earliest_recovery(

@@ -28,6 +28,7 @@ from coreman.core.bots import auto_switch
 from coreman.core.bots.auto_switch import Candidate, Origin
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bus import tasks
+from coreman.core.chat import sessions
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AutoSwitchEvent,
@@ -452,6 +453,99 @@ async def _try_relay(
         return "failed"
     log.info("auto_switch_relay_queued", bot_id=str(bot_id), target=str(candidate.relay_id))
     return "queued"
+
+
+class Superseded(SwitchError):
+    """自动排的切换作业开始执行时情况已经变了，不用换了：记成跳过，不算失败。"""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(409, reason)
+
+
+async def recheck(
+    session: AsyncSession,
+    store: SettingsStore,
+    bot: Bot,
+    payload: dict[str, Any],
+    now: datetime,
+) -> None:
+    """自动排的切换作业开始执行时再看一眼：排队和等上一个作业的工夫情况可能变了。不该再换时抛
+    `Superseded`（原因给人看）。目标的可见性、团队、登录状态、助理池由 `switch_relay` 带锁再判。
+
+    - 全平台档位已经不是 on，或这位员工不再允许换实例；
+    - 员工已经不在排作业时的那个实例上（有人手动换过）；
+    - 当前席位的账号已经有余量（额度恢复了，或席位被换过）——除非当初凭的是撞限本身、
+      席位也没变；
+    - 目标实例当前席位的账号此刻已经用完。
+    """
+    info: dict[str, Any] = payload.get("auto") or {}
+    source: dict[str, Any] = info.get("origin") or {}
+    if await auto_switch.mode(store) != "on" or auto_switch.setting_of(bot) != "on":
+        raise Superseded("自动换运行时已关闭")
+    if bot.relay_server_id is None or str(bot.relay_server_id) != str(source.get("relay_id")):
+        raise Superseded("员工已不在原来的运行时上")
+    _, current, room = await _current(session, bot.relay_server_id, now)
+    if current is None:
+        raise Superseded("员工已不在原来的运行时上")
+    if room.state != "exhausted" and not (
+        info.get("hit") and current.seat_id == source.get("seat_id")
+    ):
+        raise Superseded("当前账号已有余量，不用换了")
+    try:
+        target_id = uuid.UUID(str(payload.get("target_relay_server_id")))
+    except ValueError:
+        return
+    target, _, there = await _current(session, target_id, now)
+    if target is not None and there.state == "exhausted":
+        raise Superseded("目标账号的额度已用完")
+
+
+async def relay_done(
+    session: AsyncSession,
+    bot: Bot,
+    payload: dict[str, Any],
+    *,
+    old_model: str | None,
+    new_model: str | None,
+    error: str | None,
+    now: datetime,
+    skipped: bool = False,
+) -> None:
+    """自动排的切换作业有了结论：记一条 `switched`、`failed` 或 `skipped`。换完之后员工用的模型
+    变了（换了底座，或目标实例不提供原来的模型）的，给它的每个会话记下「下一条回复末尾说一句
+    换成了哪个模型」。提交由调用方（切换作业的处理器）做；这里出错只记日志，不影响切换本身。"""
+    info: dict[str, Any] = payload.get("auto") or {}
+    try:
+        candidate = Candidate.from_json(info["candidate"])
+        source = info["origin"]
+        origin = Origin(uuid.UUID(str(source["relay_id"])), source["seat_id"], source["account"])
+        queued_at = datetime.fromisoformat(info["at"])
+    except (KeyError, TypeError, ValueError):
+        log.warning("auto_switch_payload_unreadable", bot_id=str(bot.id))
+        return
+    outcome = "switched" if error is None else ("skipped" if skipped else "failed")
+    try:
+        async with session.begin_nested():
+            await auto_switch.record(
+                session,
+                bot_id=bot.id,
+                trigger=str(info.get("trigger") or "limit_hit"),
+                mode="on",
+                origin=origin,
+                outcome=outcome,
+                now=now,
+                chosen=candidate,
+                duration_ms=int((now - queued_at).total_seconds() * 1000),
+                error=error,
+                detail={
+                    "candidates_at_decision": info.get("candidates"),
+                    "model": [old_model, new_model],
+                },
+            )
+            if error is None and new_model and new_model != old_model:
+                await sessions.mark_switch_notice(session, bot.id, new_model)
+    except Exception:  # noqa: BLE001 记录出错不能让已经做完的切换回滚
+        log.warning("auto_switch_result_not_recorded", bot_id=str(bot.id), exc_info=True)
 
 
 async def _wait(

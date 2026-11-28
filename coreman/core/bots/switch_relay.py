@@ -187,10 +187,14 @@ async def switch_relay(
     allow_stored_memory: bool = False,
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
+    automatic: bool = False,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
 
     `drain=True` 用于后台切换作业：不要求员工空闲，隔离后等已在跑的这一轮结束再迁移。
+    `automatic=True` 是额度用完时平台自己换的：校验按无人值守的规则过（`actor` 是员工创建人，
+    见 `validate_switch` 的 `unattended`），审计里的操作人记成平台（auto-switch），不记到创建人
+    头上。
     """
     new_model = await validate_switch(
         session,
@@ -201,6 +205,7 @@ async def switch_relay(
         member_ids=member_ids,
         workspace_mode=workspace_mode,
         target_directory=target_directory,
+        unattended=automatic,
     )
     if target is None:  # validate_switch 已拒绝，这里只为收窄类型
         raise SwitchError(422, "目标运行时未注册或不可用")
@@ -292,8 +297,8 @@ async def switch_relay(
     await record_audit(
         session,
         action="bot.switch_relay",
-        actor_id=actor.id,
-        actor_login=actor.login_name,
+        actor_id=None if automatic else actor.id,
+        actor_login="auto-switch" if automatic else actor.login_name,
         target_type="bot",
         target_id=str(bot.id),
         # effort_level 一起进去：自动降档也是这次操作改的，diff_dict 只列变化的键。
