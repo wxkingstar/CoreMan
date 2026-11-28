@@ -9,9 +9,28 @@ quota_observation 只是当前席位账号的投影，读这些列的地方不�
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from typing import Any
 
-from coreman.core.db.models import RuntimeNode
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+
+# 一份额度状态的六项，键名就是实例上的列名：账号行与实例行用同一套规则合并上报。
+QUOTA_FIELDS = (
+    "rate_limit_5h_used_pct",
+    "rate_limit_5h_resets_at",
+    "rate_limit_7d_used_pct",
+    "rate_limit_7d_resets_at",
+    "rate_limit_probed_at",
+    "quota_observation",
+)
 
 
 @dataclass(frozen=True)
@@ -52,3 +71,104 @@ def seat_ref(node: RuntimeNode | None, provider: str, seat_id: str | None) -> Se
     if key and node is not None:
         key = f"{key}#{node.id}:{seat}".casefold()
     return SeatRef(key, active, str(reported or "").strip())
+
+
+async def lock(
+    session: AsyncSession, provider: str, accounts: list[str]
+) -> dict[str, RuntimeAccount]:
+    """取（没有就建空行）并锁住这些账号的额度行；按账号排序加锁。空账号跳过。"""
+    names = sorted({a for a in accounts if a})
+    for name in names:
+        await session.execute(
+            insert(RuntimeAccount).values(provider=provider, account=name).on_conflict_do_nothing()
+        )
+    if not names:
+        return {}
+    rows = await session.scalars(
+        select(RuntimeAccount)
+        .where(RuntimeAccount.provider == provider, RuntimeAccount.account.in_(names))
+        .order_by(RuntimeAccount.account)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    return {row.account: row for row in rows}
+
+
+def relay_state(relay: RelayServer) -> dict[str, Any]:
+    return {field: getattr(relay, field) for field in QUOTA_FIELDS}
+
+
+def account_state(account: RuntimeAccount) -> dict[str, Any]:
+    return {
+        "rate_limit_5h_used_pct": account.five_hour_used_pct,
+        "rate_limit_5h_resets_at": account.five_hour_resets_at,
+        "rate_limit_7d_used_pct": account.seven_day_used_pct,
+        "rate_limit_7d_resets_at": account.seven_day_resets_at,
+        "rate_limit_probed_at": account.probed_at,
+        "quota_observation": account.observation,
+    }
+
+
+def _decimal(value: Any) -> Decimal | None:
+    return Decimal(str(value)) if value is not None else None
+
+
+def _window_time(observation: Mapping[str, Any], name: str) -> datetime | None:
+    try:
+        return datetime.fromisoformat(
+            str(((observation.get("windows") or {}).get(name) or {})["observed_at"])
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def store(account: RuntimeAccount, state: Mapping[str, Any], now: datetime) -> None:
+    """把一份额度状态写到账号行上。"""
+    observation = dict(state.get("quota_observation") or {})
+    observation["shared_from"] = None
+    account.five_hour_used_pct = _decimal(state.get("rate_limit_5h_used_pct"))
+    account.five_hour_resets_at = state.get("rate_limit_5h_resets_at")
+    account.seven_day_used_pct = _decimal(state.get("rate_limit_7d_used_pct"))
+    account.seven_day_resets_at = state.get("rate_limit_7d_resets_at")
+    account.five_hour_observed_at = (
+        _window_time(observation, "five_hour") if account.five_hour_used_pct is not None else None
+    )
+    account.seven_day_observed_at = (
+        _window_time(observation, "seven_day") if account.seven_day_used_pct is not None else None
+    )
+    account.probed_at = state.get("rate_limit_probed_at")
+    account.observation = observation
+    account.plan_type = observation.get("plan_type")
+    account.updated_at = now
+
+
+def projection(account: RuntimeAccount, *, shared_from: uuid.UUID | None) -> dict[str, Any]:
+    """账号行投到实例额度列上的值。`shared_from` 是带来这次数值的实例（自己上报的为空）。"""
+    state = account_state(account)
+    if account.observation is not None:
+        state["quota_observation"] = {
+            **account.observation,
+            "shared_from": str(shared_from) if shared_from else None,
+        }
+    return state
+
+
+async def instances_on(
+    session: AsyncSession, provider: str, account: str, *, among: list[uuid.UUID] | None = None
+) -> list[uuid.UUID]:
+    """当前席位登录着这个账号的启用实例。给了 `among` 时只在这些实例里按库里最新的节点状态重查
+    （拿到实例锁之后用：并发的换席位以锁内看到的为准）。"""
+    stmt = (
+        select(RelayServer.id, RuntimeNode)
+        .join(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
+        .where(
+            RelayServer.model_provider == provider,
+            RelayServer.is_active.is_(True),
+            RuntimeNode.is_active.is_(True),
+        )
+        .execution_options(populate_existing=True)
+    )
+    if among is not None:
+        stmt = stmt.where(RelayServer.id.in_(among))
+    rows = await session.execute(stmt)
+    return [rid for rid, node in rows if seat_ref(node, provider, None).account == account]

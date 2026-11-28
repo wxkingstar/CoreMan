@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
@@ -11,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RelayServer, RuntimeNode
-from coreman.core.relay.observations import matches_active_seat
+from coreman.core.relay import accounts
 
 
 class QuotaWindow(BaseModel):
@@ -58,17 +59,6 @@ def _older_node_observation(at: datetime | None, previous: dict[str, Any]) -> bo
     return at is not None and prior is not None and at < datetime.fromisoformat(prior)
 
 
-def _account(node: RuntimeNode | None, provider: str) -> str:
-    """实例当前席位登录的账号（邮箱，小写）；读不到或 OpenCode（只有服务商名）时为空。"""
-    if node is None or provider == "opencode":
-        return ""
-    cap = (node.capabilities or {}).get(provider) or {}
-    seats = cap.get("seats") or []
-    active = next((s for s in seats if s.get("active")), None)
-    account = active.get("account") if active is not None else cap.get("account")
-    return str(account or "").strip().casefold()
-
-
 def _shareable(quota: Quota) -> bool:
     """只有真读到用量的结果才同步给同账号的实例；读失败、没数据是这台节点自己的事。"""
     return quota.read_status == "observed" and any(
@@ -79,69 +69,88 @@ def _shareable(quota: Quota) -> bool:
 async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -> None:
     """A failed/empty read never repaints old quota as fresh. Each window owns its time.
 
-    额度属于账号：同一种 AI 登录同一个账号的其他实例（别的节点）一起更新，
-    管理台上同账号的几行额度同时变。各实例照常按自己记录的观测时间丢弃旧结果。
+    额度属于账号：上报按它所属席位的账号写进 `runtime_accounts`（不要求是当前席位），再把账号行
+    投到所有当前席位是这个账号的实例上，管理台上同账号的几行额度同时变。上报实例自己（上报的是
+    它的当前席位时）照旧直接按自己的记录合并，读失败、没数据这类只关这台节点的结果也只记在它上面。
+    解析不出账号（旧节点没报账号）时只写上报实例，和以前一样。
     """
     origin = await session.get(RelayServer, relay_id)
     if origin is None:
         return
+    provider = origin.model_provider
     node = (
-        await session.get(RuntimeNode, origin.runtime_node_id) if origin.runtime_node_id else None
+        await session.get(RuntimeNode, origin.runtime_node_id, populate_existing=True)
+        if origin.runtime_node_id
+        else None
     )
-    account = _account(node, origin.model_provider) if _shareable(quota) else ""
-    peers: list[uuid.UUID] = []
-    if account:
-        rows = await session.execute(
-            select(RelayServer.id, RuntimeNode)
-            .join(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
-            .where(
-                RelayServer.model_provider == origin.model_provider,
-                RelayServer.id != relay_id,
-                RelayServer.is_active.is_(True),
-                RuntimeNode.is_active.is_(True),
-            )
-        )
-        peers = [rid for rid, peer in rows if _account(peer, origin.model_provider) == account]
-    # 同账号的实例一次按 id 顺序加锁，并发的两次上报不会互相等成死锁。
+    ref = accounts.seat_ref(node, provider, quota.seat_id)
+    # 加锁顺序：账号行 → 实例行（按 id）。能解析出账号就先锁账号行，哪怕这次不写它：同一事务
+    # 里稍后记撞限（note_limit_hit）也要这把锁，先拿实例锁再拿它会和别的上报互相等。
+    account = (await accounts.lock(session, provider, [ref.account])).get(ref.account)
+    sharing = account is not None and _shareable(quota)
+    peers = await accounts.instances_on(session, provider, ref.account) if sharing else []
+    wanted = {*peers, *([relay_id] if ref.active else [])}
     locked = {
         r.id: r
         for r in await session.scalars(
             select(RelayServer)
-            .where(RelayServer.id.in_([relay_id, *peers]))
+            .where(RelayServer.id.in_(wanted))
             .order_by(RelayServer.id)
             .with_for_update()
             .execution_options(populate_existing=True)
         )
     }
-    relay = locked.get(relay_id)
-    if relay is None or not await matches_active_seat(session, relay, quota.seat_id):
+    # 拿到实例锁之后按库里最新的节点状态再认一次：和换席位并发时，以锁内看到的当前席位为准。
+    if node is not None:
+        await session.refresh(node)
+    ref = accounts.seat_ref(node, provider, quota.seat_id)
+    now = datetime.now(UTC)
+    relay = locked.get(relay_id) if ref.active else None
+    before: dict[str, Any] | None = None
+    if relay is not None:
+        before = accounts.relay_state(relay)
+        values = _merge(before, quota, now=now, shared_from=None)
+        if values is not None:
+            await session.execute(
+                update(RelayServer).where(RelayServer.id == relay_id).values(**values)
+            )
+    if not sharing or account is None or ref.account != account.account:
         return
-    await _apply(session, relay, quota, shared_from=None)
-    for peer_id in peers:
+    state = accounts.account_state(account)
+    if account.observation is None and before is not None:
+        # 账号行还没有记录（刚升级）：从上报实例现有的额度接着算，不从空白开始。
+        state = dict(before)
+    merged = _merge(state, quota.model_copy(update={"seat_id": None}), now=now, shared_from=None)
+    if merged is None:
+        return
+    accounts.store(account, {**state, **merged}, now)
+    await session.flush()
+    for peer_id in await accounts.instances_on(session, provider, account.account, among=peers):
         peer = locked.get(peer_id)
-        if peer is None:
+        if peer is None or (peer_id == relay_id and relay is not None):
             continue
         plan = (peer.quota_observation or {}).get("plan_type")
-        if quota.plan_type and plan and plan != quota.plan_type:
+        if account.plan_type and plan and plan != account.plan_type:
             continue  # 同一邮箱的另一个工作区 / 套餐，额度不通用
-        # 对方的当前席位就是这个账号，席位号是对方节点自己的。
-        await _apply(
-            session, peer, quota.model_copy(update={"seat_id": None}), shared_from=relay_id
+        await session.execute(
+            update(RelayServer)
+            .where(RelayServer.id == peer_id)
+            .values(**accounts.projection(account, shared_from=relay_id))
         )
 
 
-async def _apply(
-    session: AsyncSession, relay: RelayServer, quota: Quota, *, shared_from: uuid.UUID | None
-) -> None:
-    relay_id = relay.id
-    now = datetime.now(UTC)
+def _merge(
+    state: Mapping[str, Any], quota: Quota, *, now: datetime, shared_from: uuid.UUID | None
+) -> dict[str, Any] | None:
+    """把一次上报并进一份额度状态（实例行或账号行，键名见 accounts.QUOTA_FIELDS），返回要改的
+    列；这次上报比已有的旧、或时间在未来时返回 None，什么都不改。"""
     at = quota.observed_at or now
     if at > now + timedelta(seconds=30):
-        return
-    previous = dict(relay.quota_observation or {})
+        return None
+    previous = dict(state.get("quota_observation") or {})
     # Receipt timestamps, including legacy columns, cannot order node observations.
     if _older_node_observation(quota.observed_at, previous):
-        return
+        return None
     metadata = {
         **previous,
         "observed_at": at.isoformat(),
@@ -157,16 +166,15 @@ async def _apply(
     if quota.account_verified is not None:
         metadata["account_verified"] = quota.account_verified
     windows = dict(previous.get("windows") or {})
+    probed = state.get("rate_limit_probed_at")
     for key, native in (("five_hour", "5h"), ("seven_day", "7d")):
-        old = getattr(relay, f"rate_limit_{native}_used_pct")
-        reset = getattr(relay, f"rate_limit_{native}_resets_at")
+        old = state.get(f"rate_limit_{native}_used_pct")
+        reset = state.get(f"rate_limit_{native}_resets_at")
         if key not in windows and old is not None:
             windows[key] = {
                 "used_percentage": float(old),
                 "resets_at": reset.isoformat() if reset else None,
-                "observed_at": relay.rate_limit_probed_at.isoformat()
-                if relay.rate_limit_probed_at
-                else None,
+                "observed_at": probed.isoformat() if probed else None,
                 "applicability": "unknown",
                 "status": "legacy",
             }
@@ -241,9 +249,7 @@ async def _apply(
                 windows[name].get("legacy_observed_at") or windows[name]["observed_at"]
             )
             for name, label in (("five_hour", "5h"), ("seven_day", "7d"))
-            if values.get(
-                f"rate_limit_{label}_used_pct", getattr(relay, f"rate_limit_{label}_used_pct")
-            )
+            if values.get(f"rate_limit_{label}_used_pct", state.get(f"rate_limit_{label}_used_pct"))
             is not None
             and windows.get(name, {}).get("observed_at")
         ]
@@ -252,4 +258,4 @@ async def _apply(
         metadata["read_status"] = "no_data"
     metadata["windows"] = windows
     values["quota_observation"] = metadata
-    await session.execute(update(RelayServer).where(RelayServer.id == relay_id).values(**values))
+    return values
