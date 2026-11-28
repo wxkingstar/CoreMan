@@ -10,8 +10,9 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import func, select
@@ -22,7 +23,7 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.bots.permissions import relay_allowed_for_bot
 from coreman.core.bots.relay_policy import backend_unavailable_reason, relay_visible
 from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
-from coreman.core.db.models import Bot, RelayServer, RuntimeNode, User
+from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, node_links
 from coreman.core.relay.capacity import of_account
 from coreman.core.relay.labels import load_nodes
@@ -35,6 +36,10 @@ MODES = ("off", "observe", "on")
 Setting = Literal["on", "seat_only", "off"]
 # 同一层里的先后：可用 → 不知道（动手前先读一次额度）→ 紧张。
 _RANK = {"ok": 0, "unknown": 1, "tight": 2}
+# 只记录时：同一位员工在同一个账号上撞限，这么久之内只记一条。
+OBSERVE_EVERY = timedelta(minutes=10)
+# 记录里保留方案的前几项。
+PLAN_KEPT = 20
 
 
 async def mode(store: SettingsStore) -> str:
@@ -218,3 +223,120 @@ async def plan_switch(
             )
         )
     return sorted(out, key=_order)
+
+
+@dataclass(frozen=True)
+class Origin:
+    """额度用完的那一头：员工所在的实例、跑那一轮的席位、席位登录的账号（给人看的）。"""
+
+    relay_id: uuid.UUID
+    seat_id: str
+    account: str
+
+
+async def origin_of(session: AsyncSession, relay: RelayServer, seat_id: str | None) -> Origin:
+    """`seat_id` 为空（旧驱动不报席位）按节点的当前席位算。"""
+    node = (
+        await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+        if relay.runtime_node_id
+        else None
+    )
+    seat = seat_id or accounts.active_seat(node, relay.model_provider)
+    return Origin(relay.id, seat, accounts.seat_ref(node, relay.model_provider, seat).name)
+
+
+async def record(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    trigger: str,
+    mode: str,
+    origin: Origin | None,
+    outcome: str,
+    now: datetime,
+    chosen: Candidate | None = None,
+    plan: Sequence[Candidate] = (),
+    duration_ms: int | None = None,
+    error: str | None = None,
+    resume_at: datetime | None = None,
+    detail: dict[str, Any] | None = None,
+) -> AutoSwitchEvent:
+    """写一条自动切换记录。提交由调用方做。"""
+    row = AutoSwitchEvent(
+        created_at=now,
+        bot_id=bot_id,
+        trigger=trigger,
+        mode=mode,
+        from_relay_id=origin.relay_id if origin else None,
+        from_seat_id=origin.seat_id if origin else None,
+        from_account=origin.account if origin else None,
+        tier=chosen.tier if chosen else None,
+        kind=chosen.kind if chosen else None,
+        target_relay_id=chosen.relay_id if chosen else None,
+        target_seat_id=chosen.seat_id if chosen else None,
+        target_account=chosen.account if chosen else None,
+        outcome=outcome,
+        lossy=bool(chosen and chosen.lossy),
+        duration_ms=duration_ms,
+        detail={
+            **(detail or {}),
+            "plan": [c.as_json() for c in plan[:PLAN_KEPT]],
+            "candidates": len(plan),
+        },
+        error=error[:2000] if error else None,
+        resume_at=resume_at,
+    )
+    session.add(row)
+    await session.flush()
+    return row
+
+
+async def observe(
+    session: AsyncSession,
+    bot: Bot,
+    *,
+    relay_id: uuid.UUID,
+    seat_id: str | None,
+    trigger: str,
+    mode: str,
+    now: datetime,
+) -> AutoSwitchEvent | None:
+    """只记录：这位员工的一轮撞了限，记下此刻会把它换到哪（方案的第一项），什么都不动。
+
+    员工设为不自动换的不记。同一位员工在同一个账号上，`OBSERVE_EVERY` 之内只记一条：一个账号
+    用完后它的每一轮都会撞限。
+    """
+    if setting_of(bot) == "off":
+        return None
+    relay = await session.get(RelayServer, relay_id)
+    if relay is None:
+        return None
+    origin = await origin_of(session, relay, seat_id)
+    seen = await session.scalar(
+        select(AutoSwitchEvent.id)
+        .where(
+            AutoSwitchEvent.bot_id == bot.id,
+            AutoSwitchEvent.trigger == trigger,
+            AutoSwitchEvent.outcome == "observed",
+            AutoSwitchEvent.created_at > now - OBSERVE_EVERY,
+            AutoSwitchEvent.from_relay_id == origin.relay_id,
+            AutoSwitchEvent.from_seat_id == origin.seat_id,
+            AutoSwitchEvent.from_account == origin.account,
+        )
+        .limit(1)
+    )
+    if seen is not None:
+        return None
+    plan = await plan_switch(session, bot, now)
+    return await record(
+        session,
+        bot_id=bot.id,
+        trigger=trigger,
+        mode=mode,
+        origin=origin,
+        outcome="observed",
+        now=now,
+        chosen=plan[0] if plan else None,
+        plan=plan,
+        detail={"setting": setting_of(bot)},
+    )
