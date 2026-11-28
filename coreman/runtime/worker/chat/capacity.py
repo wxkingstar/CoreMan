@@ -153,6 +153,10 @@ class CapacityStage(ChatStageBase):
         if payload.get("origin") in IMMEDIATE_ORIGINS:
             # 过后再说就不合时宜了：不排队等，这一轮照旧开（撞限就按原来的方式收尾）。
             return False
+        if ctx.task.kind != "chat" or not queued_batch.is_plain(ctx.task):
+            # 只有普通消息放回队列等：卡片提交、任务会话、确认后的续接、平台轮次在开轮之前
+            # 已经推进了各自的状态，放回去再认领就接不上了；照旧开（撞限就按原来的方式收尾）。
+            return False
         # 等的是平台的事：再认领时不按「等太久」问一次还要不要处理。
         patch: dict[str, Any] = {"queued_migrating": True}
         try:
@@ -274,6 +278,11 @@ class CapacityStage(ChatStageBase):
             text = waiting_text(ctx, pre.intake.bot.platform, act, now)
         try:
             async with ctx.session_factory() as session:
+                # 从库里的这一行取载荷：认领后并进这一轮的消息（`merged`）只记在库里。
+                row = await tasks.get(session, ctx.task.id)
+                if row is not None:
+                    await sealed.open_row(session, row)
+                    payload = row.payload
                 await tasks.enqueue(
                     session,
                     tasks.NewTask(

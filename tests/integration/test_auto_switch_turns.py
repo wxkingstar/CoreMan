@@ -1063,6 +1063,90 @@ async def test_wecom_continuation_reply_is_pushed_to_the_user(
     ), [i.payload for i in pushed]
 
 
+async def test_continuation_carries_the_messages_merged_into_the_interrupted_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.test_busy_merge import _claim, _say
+
+    bot, _, _, _ = await scene(db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False)
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    first = await _say(db_session, bot, "先跑一下报表")
+    second = await _say(db_session, bot, "顺便把汇总也发我")
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == first.id
+    await run(db_engine, claimed, FakeRelay("rate_limit"))
+    # 第二条并进了被打断的那一轮。
+    merged = await task_row(db_session, second.id)
+    assert (merged.status, merged.error_code) == ("cancelled", "merged")
+    more = await continuation(db_session, first)
+    assert [m["text"] for m in more.payload["merged"]] == ["顺便把汇总也发我"]
+    again = await _claim(db_session)
+    assert again is not None and again.id == more.id
+    fake = FakeRelay("normal")
+    await run(db_engine, again, fake)
+    (body,) = fake.requests
+    text = str(body["messages"][1]["content"])
+    assert "先跑一下报表" in text and "顺便把汇总也发我" in text
+
+
+async def test_card_submission_is_never_deferred_for_capacity(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.test_choice_submit import _run, _submit_task, _submitted_state
+
+    bot, relay, _, agent = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    st, _ = await _submitted_state(db_session, bot, relay)
+    t = await _submit_task(db_session, bot, st)
+    fake = FakeRelay("submit_round")
+    await _run(db_engine, t, fake)
+    # 账号用完、哪儿都没余量：提交不放回队列，这一轮照旧开，答案只处理一次。
+    assert len(fake.requests) == 1 and agent.calls == []
+    assert (await task_row(db_session, t.id)).status == "succeeded"
+    assert (await db_session.execute(select(InteractionState))).scalars().all() == []
+    assert msg("choice_duplicate") not in await sent(db_session)
+    assert not any("额度都用完了" in s for s in await sent(db_session))
+
+
+async def test_card_submission_still_switches_seat_before_the_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.test_choice_submit import _run, _submit_task, _submitted_state
+
+    bot, relay, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    st, _ = await _submitted_state(db_session, bot, relay)
+    t = await _submit_task(db_session, bot, st)
+    fake = FakeRelay("submit_round")
+    await _run(db_engine, t, fake)
+    assert agent.calls == [("seat-activate", {"seat_id": S1})]
+    assert len(fake.requests) == 1 and (await task_row(db_session, t.id)).status == "succeeded"
+
+
+async def test_non_plain_chat_turn_is_never_deferred_for_capacity(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "接着做这件事")
+    row = await task_row(db_session, t.id)
+    row.payload = {**row.payload, "work_task_id": str(uuid.uuid4())}
+    await db_session.commit()
+    t.payload = dict(row.payload)
+    intake = SimpleNamespace(bot=bot, session_key=t.session_key)
+    held = await ChatTaskHandler()._capacity_before_turn(build_ctx(db_engine, t), intake)  # type: ignore[arg-type]
+    # 任务会话的一轮：不放回队列、不发说明，照旧开（撞限就按原来的方式收尾）。
+    assert held is False
+    assert (await task_row(db_session, t.id)).status == "claimed"
+    assert await sent(db_session) == []
+
+
 async def test_waiting_longer_than_a_week_after_a_limit_hit_says_so_and_stops(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
