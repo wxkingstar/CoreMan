@@ -10,6 +10,7 @@ import { errorMessage } from '@/utils/errors'
 defineProps<{ part?: 'extra' }>()
 const { t } = useI18n()
 const { mode, botId, savedBot, form, fieldErrors, observeReady } = useBotFormContext()
+const AUTO_SWITCH_OPTIONS = ['on', 'seat_only', 'off'] as const
 
 // 没有「获取群组中所有消息」权限时飞书不推没 @ 它的群消息：开启前在这里查，缺了就地扫码补齐。
 const permission = ref<ObservePermission | null>(null)
@@ -238,6 +239,27 @@ onMounted(() => {
       </div>
     </el-form-item>
   </template>
+
+  <el-form-item
+    v-if="mode === 'edit'"
+    :label="t('bots.autoSwitch')"
+    data-test="auto-switch"
+  >
+    <el-select
+      v-model="form.auto_switch"
+      style="width: 200px"
+    >
+      <el-option
+        v-for="option in AUTO_SWITCH_OPTIONS"
+        :key="option"
+        :label="t(`bots.autoSwitchOptions.${option}`)"
+        :value="option"
+      />
+    </el-select>
+    <div class="muted">
+      {{ t('bots.autoSwitchHint') }}
+    </div>
+  </el-form-item>
 
   <el-form-item
     :label="t('bots.devMode')"

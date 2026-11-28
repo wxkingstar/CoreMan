@@ -41,7 +41,7 @@ const editBot: BotOut = {
   workspace_state: 'ready', workspace_error: null,
   verbosity_level: 1, effort_level: null, sse_timeout_seconds: 3600,
   welcome_message: null, rich_cards: true, dev_mode: false, notify_webhook_url: 'ht••••-1',
-  group_observe: 'off', group_observe_scope: '', group_role: 'member', unprompted_system_tokens: false, group_observe_ready: false,
+  group_observe: 'off', group_observe_scope: '', group_role: 'member', unprompted_system_tokens: false, auto_switch: 'on', group_observe_ready: false,
   member_count: 0, allowed_user_count: 0,
   permissions: {
     role: 'creator', can_view_sensitive: true, can_view_env_full: false, can_edit: true,
@@ -187,6 +187,25 @@ describe('BotForm', () => {
     await wrapper.get('[data-test="submit"]').trigger('click')
     await flushPromises()
     expect(bots.patch).toHaveBeenCalledWith('b1', { unprompted_system_tokens: true }, 1)
+    wrapper.unmount()
+  })
+
+  it('lets an editor narrow automatic switching and patches only that field', async () => {
+    const create = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    expect(create.find('[data-test="auto-switch"]').exists()).toBe(false)
+    create.unmount()
+    vi.mocked(bots.patch).mockClear()
+    vi.mocked(bots.patch).mockResolvedValue({ ...editBot, auto_switch: 'seat_only', version: 2 })
+    const wrapper = mount(BotForm, { props: { mode: 'edit', bot: editBot }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const select = wrapper.get('[data-test="auto-switch"]').findComponent({ name: 'ElSelect' })
+    expect(select.props('modelValue')).toBe('on')
+    select.vm.$emit('update:modelValue', 'seat_only')
+    await flushPromises()
+    await wrapper.get('[data-test="submit"]').trigger('click')
+    await flushPromises()
+    expect(bots.patch).toHaveBeenCalledWith('b1', { auto_switch: 'seat_only' }, 1)
     wrapper.unmount()
   })
 

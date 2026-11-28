@@ -902,7 +902,7 @@ export default {
     welcome: 'ウェルカムメッセージ',
     richCards: 'リッチカード返信',
     richCardsHint: '返信のグラフ・表・指標などを Feishu カードで表示します。オフにすると通常のテキストカードになります。',
-    devMode: '開発モード',
+    autoSwitch: '利用枠が尽きたら実行環境を切り替える', autoSwitchHint: 'プラットフォーム全体で自動切り替えをオンにすると有効になります。「すべて可」：同じノードの別シート、別のノード、別の AI。「シートのみ」：同じノードでのアカウント切り替えだけに従い、ノードやモデルは変えません。「切り替えない」：これまでどおり切り替えカードを送ります。', autoSwitchOptions: { on: 'すべて可', seat_only: 'シートのみ', off: '切り替えない' }, devMode: '開発モード',
     devModeHint: '作業ディレクトリが Git リポジトリの場合、会話ごとに専用の worktree とブランチで変更し、PR を作成して人がメインブランチにマージします。ランタイムノードは 30 分ごとにメインブランチを取得します。',
     webhook: '通知 Webhook',
 
@@ -1096,7 +1096,7 @@ export default {
     states: { disconnected: '未接続', connecting: '接続中', subscribed: '購読中', kicked: '引き継がれました', auth_failed: '認証失敗' },
   },
   settings: {
-    busyConfirmMinutes: '待機メッセージの確認（分）', busyConfirmHint: '待機中のメッセージがこの時間を超えたら、始める前にカードで確認します。0 で無効。', workTaskNotifier: '共用ボット', workTaskNotifierPlaceholder: 'Feishu の AI 社員を選択', workTaskNotifierHint: '特定の AI 社員ではなくプラットフォームとして話す Feishu の AI 社員です。どの AI 社員にも関係しないタスクのカード（Web で同僚に割り当てた場合など）と、メンバーのローカル Agent による業務システム書き込みの確認カードを送ります。受信者はアプリの公開範囲内である必要があります。未設定ならこうしたタスクは Web 上でのみ通知され、ローカル Agent は書き込みできません。',
+    autoSwitchMode: '実行環境の自動切り替え', autoSwitchModeHint: '実行環境のアカウントの利用枠が尽きたとき、プラットフォームが AI 社員を枠の残っているシート・ノード・別の AI へ切り替えます。「記録のみ」は何も変えず、切り替え先だけを記録します。coreman bots auto-switch-log で確認してから「オン」にしてください。「オフ」と「記録のみ」では、これまでどおり管理者に切り替えカードを送ります。', autoSwitchModes: { off: 'オフ', observe: '記録のみ', on: 'オン' }, busyConfirmMinutes: '待機メッセージの確認（分）', busyConfirmHint: '待機中のメッセージがこの時間を超えたら、始める前にカードで確認します。0 で無効。', workTaskNotifier: '共用ボット', workTaskNotifierPlaceholder: 'Feishu の AI 社員を選択', workTaskNotifierHint: '特定の AI 社員ではなくプラットフォームとして話す Feishu の AI 社員です。どの AI 社員にも関係しないタスクのカード（Web で同僚に割り当てた場合など）と、メンバーのローカル Agent による業務システム書き込みの確認カードを送ります。受信者はアプリの公開範囲内である必要があります。未設定ならこうしたタスクは Web 上でのみ通知され、ローカル Agent は書き込みできません。',
     groupObserve: 'グループ傍聴', observeThreshold: '判断しきい値', observeQuiet: '静かになるまでの待機（秒）', observeMaxWait: '最大待機（秒）', observeStreak: 'ボット連続発言の上限', groupObserveHint: '判断モデルの確率がしきい値を超えたときだけ発言します。下げるほど積極的になります。グループが静かになってから判断し、会話が続く場合も最大待機時間で判断します。最後の人のメッセージ以降、ボットのメッセージが上限に達すると、ボット同士の無限の応酬を防ぐため自発的な発言を止めます。',
     title: '設定',
     bootstrapEnabled: 'ブートストラップログイン',

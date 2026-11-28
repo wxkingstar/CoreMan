@@ -15,6 +15,7 @@ import { EFFORT_LEVELS } from '@/utils/effort'
 const { t } = useI18n()
 
 const VERBOSITY_OPTIONS = [1, 2, 3, 4]
+const AUTO_SWITCH_MODES = ['off', 'observe', 'on'] as const
 // 组织背景单独放在折叠区外：它是部署方最常改的一段，而且允许留空；其余段落是出厂文案的覆盖。
 const ADVANCED_PROMPT_SEGMENTS = PROMPT_SEGMENTS.filter((seg) => seg !== 'org_context')
 // 可写设置项：coreman/core/settings_schema.py::SETTING_DEFAULTS 里除只读的 default_model 以外的键。
@@ -34,6 +35,7 @@ const KEYS = [
   'group_observe_max_wait_seconds',
   'group_observe_bot_streak_limit',
   'busy_confirm_minutes',
+  'auto_switch_mode',
   'work_task_notifier_bot_id',
   'prompt_org_context',
   'prompt_security_policy',
@@ -63,6 +65,7 @@ function empty(): SettingsOut {
     group_observe_max_wait_seconds: 60,
     group_observe_bot_streak_limit: 3,
     busy_confirm_minutes: 10,
+    auto_switch_mode: 'observe',
     work_task_notifier_bot_id: '',
     prompt_org_context: '',
     prompt_security_policy: '',
@@ -385,6 +388,25 @@ defineExpose({ form })
         />
         <div class="hint">
           {{ t('settings.busyConfirmHint') }}
+        </div>
+      </el-form-item>
+      <el-form-item
+        :label="t('settings.autoSwitchMode')"
+        data-test="auto-switch-mode"
+      >
+        <el-select
+          v-model="form.auto_switch_mode"
+          style="width: 200px"
+        >
+          <el-option
+            v-for="mode in AUTO_SWITCH_MODES"
+            :key="mode"
+            :label="t(`settings.autoSwitchModes.${mode}`)"
+            :value="mode"
+          />
+        </el-select>
+        <div class="hint">
+          {{ t('settings.autoSwitchModeHint') }}
         </div>
       </el-form-item>
       <el-form-item :label="t('settings.workTaskNotifier')">

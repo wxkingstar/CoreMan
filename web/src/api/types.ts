@@ -127,6 +127,10 @@ export interface BotPermissions {
   can_manage_members: boolean; can_reassign_team: boolean
 }
 export type GroupObserveMode = 'off' | 'shadow' | 'on'
+/** 额度用完时自动换运行时的范围：都可换、只跟着换席位、不换。 */
+export type BotAutoSwitch = 'on' | 'seat_only' | 'off'
+/** 全平台自动切换的档位：不做、只记录会换到哪、自动切换。 */
+export type AutoSwitchMode = 'off' | 'observe' | 'on'
 /** 群聊角色：普通员工，或只负责把群里的事分派给员工的调度员。 */
 export type GroupRole = 'member' | 'dispatcher'
 export interface BotOut {
@@ -147,6 +151,7 @@ export interface BotOut {
   group_observe_scope: string
   group_role: GroupRole
   unprompted_system_tokens: boolean
+  auto_switch: BotAutoSwitch
   /** 部署配了判断服务（OPENAI_API_KEY）才能开启群聊旁听。 */
   group_observe_ready: boolean
   member_count: number; allowed_user_count: number
@@ -179,6 +184,8 @@ export interface BotIn {
   group_role?: GroupRole
   /** 没人点名的轮次（插话、调度、告警）也下发 env / mcp 系统的令牌（只能在编辑时修改）；默认不下发。 */
   unprompted_system_tokens?: boolean
+  /** 额度用完时自动换运行时的范围（只能在编辑时修改）；默认 on。 */
+  auto_switch?: BotAutoSwitch
   enabled: boolean
   /** 扫码创建的飞书应用：凭证由服务端扫码会话交付，credentials 必须为空。 */
   feishu_registration_id?: string | null
@@ -251,6 +258,8 @@ export interface SettingsOut extends PromptSettings, Partial<AssistantPlatformSe
   group_observe_max_wait_seconds: number
   group_observe_bot_streak_limit: number
   busy_confirm_minutes: number
+  /** 运行时账号额度用完时自动换运行时：off 不做，observe 只记录会换到哪，on 自动切换。 */
+  auto_switch_mode: AutoSwitchMode
   /** 任务平台发卡片用的飞书员工（编号，空串 = 不指定）：任务和哪位 AI 员工都无关时用它发。 */
   work_task_notifier_bot_id: string
 }
