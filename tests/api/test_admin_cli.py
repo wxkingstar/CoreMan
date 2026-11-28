@@ -110,6 +110,17 @@ async def test_bot_commands_keep_permissions_audit_and_masked_secrets(cli, db_se
     assert code == 0, err
     await db_session.refresh(bot)
     assert (bot.name, bot.verbosity_level, bot.enabled) == ("销售助手", 2, False)
+    # 自动切换的范围：默认开，可以改成只换席位或关。
+    code, out, _ = await cli("bots", "show", "sales_bot", "--as", "creator")
+    assert code == 0 and "自动切换" in out and "只换席位" not in out
+    code, _, err = await cli(
+        "bots", "set", "sales_bot", "--auto-switch", "seat_only", "--as", "creator"
+    )
+    assert code == 0, err
+    await db_session.refresh(bot)
+    assert bot.auto_switch == "seat_only"
+    code, out, _ = await cli("bots", "show", "sales_bot", "--as", "creator")
+    assert "只换席位" in out
     # 未改动的变量靠脱敏值回传保留原值
     assert decrypt_json(cipher, bot.env_vars_enc, ENV_AAD) == {
         "API_TOKEN": "keep-me-secret",

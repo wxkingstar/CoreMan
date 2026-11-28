@@ -20,6 +20,8 @@ from coreman.admin_cli.client import AdminClient, CliError
 
 BOTS = "/api/admin/bots"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AUTO_SWITCH = ("on", "seat_only", "off")
+AUTO_SWITCH_TEXT = {"on": "开", "seat_only": "只换席位", "off": "关"}
 
 
 def register(sub: Any) -> None:
@@ -46,6 +48,11 @@ def register(sub: Any) -> None:
     p.add_argument("--welcome", help="欢迎语；空字符串为清除")
     p.add_argument("--rich-cards", type=on_off, metavar="on|off", help="飞书富卡片回复")
     p.add_argument("--timeout", type=int, metavar="秒", help="单次任务超时（1800–43200）")
+    p.add_argument(
+        "--auto-switch",
+        choices=AUTO_SWITCH,
+        help="额度用完时自动换：on 席位、节点、另一种 AI 都可换，seat_only 只换席位，off 不换",
+    )
     p = leaf(ops, "delete", "删除 AI 员工", delete)
     p.add_argument("bot")
     add_yes(p)
@@ -166,6 +173,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("工作目录", "working_dir"),
             ("工作目录状态", "workspace_state"),
             ("富卡片回复", "rich_cards"),
+            ("自动切换", lambda b: AUTO_SWITCH_TEXT.get(b.get("auto_switch") or "", "-")),
             ("任务超时（秒）", "sse_timeout_seconds"),
             ("协作者", "member_count"),
             (
@@ -233,6 +241,7 @@ async def set_bot(c: AdminClient, args: argparse.Namespace) -> int:
             "verbosity": "verbosity_level",
             "rich_cards": "rich_cards",
             "timeout": "sse_timeout_seconds",
+            "auto_switch": "auto_switch",
         },
     )
     if args.effort is not None:

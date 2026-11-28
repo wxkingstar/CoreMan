@@ -24,6 +24,8 @@ LOCKED_FIELDS = frozenset(
         "working_dir",
         "credentials",
         "assistant_state",
+        # 助理换机不带目录内容：自动切换固定为只跟着换席位，这一列不起作用，也不让改。
+        "auto_switch",
     }
 )
 
