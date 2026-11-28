@@ -50,7 +50,9 @@ async def _second_relay(session: AsyncSession, *, pct7=Decimal("5")) -> RelaySer
     r.rate_limit_5h_used_pct = Decimal("10")
     r.rate_limit_probed_at = datetime.now(UTC)
     session.add(r)
-    await attach_node(session, r)
+    node = await attach_node(session, r)
+    # 推荐目标只挑在线的节点。
+    node.heartbeat_at = datetime.now(UTC)
     await session.commit()
     return r
 
@@ -531,3 +533,87 @@ async def test_failing_limit_hit_hook_does_not_fail_the_turn(
     await run(db_engine, t, FakeRelay("rate_limit"))
     task = await db_session.get(Task, t.id, populate_existing=True)
     assert task is not None and task.status == "failed" and task.error_code == "rate_limited"
+
+
+async def _offered_target(session: AsyncSession, bot: Bot) -> str | None:
+    st = await interactions.get_open(
+        session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")
+    )
+    return st.state["target_relay_id"] if st is not None else None
+
+
+async def test_offer_skips_targets_that_are_full_offline_or_on_the_same_account(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        "claude": {"installed": True, "login": "ready", "account": "a@example.com"}
+    }
+    soon = datetime.now(UTC) + timedelta(hours=2)
+    # 7 天用得最少，但 5 小时窗口已经满了：切过去马上再撞限。
+    full = await _second_relay(db_session, pct7=Decimal("1"))
+    full.name = "r-full"
+    full.rate_limit_5h_used_pct, full.rate_limit_5h_resets_at = Decimal("100"), soon
+    # 节点不在线。
+    offline = await _second_relay(db_session, pct7=Decimal("2"))
+    offline.name = "r-offline"
+    offline_node = await db_session.get(RuntimeNode, offline.runtime_node_id)
+    assert offline_node is not None
+    offline_node.heartbeat_at = None
+    # 登录的是同一个账号：这一轮撞限后账号已记为用完，实例列上的数还是旧的。
+    twin = await _second_relay(db_session, pct7=Decimal("3"))
+    twin.name = "r-twin"
+    twin_node = await db_session.get(RuntimeNode, twin.runtime_node_id)
+    assert twin_node is not None
+    twin_node.capabilities = {
+        "claude": {"installed": True, "login": "ready", "account": "A@Example.com"}
+    }
+    good = await _second_relay(db_session, pct7=Decimal("60"))
+    good.name = "r-good"
+    await db_session.commit()
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) == str(good.id)
+    s = await stream_of(db_session, t.id)
+    assert s.pending_card is not None
+
+
+async def test_offer_is_not_limited_by_the_bots_auto_switch_setting(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    # 卡片是人来点的：员工把自动切换设成「关」或「只换席位」，卡片照旧推荐。
+    bot, _, _ = await seed_bot(db_session)
+    bot.auto_switch = "off"
+    idle = await _second_relay(db_session)
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) == str(idle.id)
+
+
+async def test_offer_only_names_a_target_the_speaker_may_switch_to(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    # 方案按创建人的身份排，卡片上的切换却按点卡片的人执行：他换不过去的不推荐。
+    bot, _, _ = await seed_bot(db_session)
+    creator = await db_session.get(User, bot.created_by)
+    assert creator is not None
+    creator.role = "platform_admin"
+    hidden = await _second_relay(db_session, pct7=Decimal("1"))
+    hidden.name, hidden.visibility = "r-admins", "admins"
+    member = User(login_name="m", display_name="m")
+    db_session.add(member)
+    await db_session.flush()
+    db_session.add(BotMember(bot_id=bot.id, user_id=member.id))
+    db_session.add(UserIdentity(user_id=member.id, platform="wecom", platform_user_id="zs"))
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) is None
+    open_one = await _second_relay(db_session, pct7=Decimal("50"))
+    t = await chat_task(db_session, bot, "再跑一下")
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    assert await _offered_target(db_session, bot) == str(open_one.id)

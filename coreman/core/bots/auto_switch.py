@@ -239,6 +239,33 @@ async def plan_switch(
     return sorted(out, key=_order)
 
 
+async def card_target(
+    session: AsyncSession, bot: Bot, user: User, now: datetime
+) -> RelayServer | None:
+    """限流切换卡片推荐的目标：方案里第一个同底座、换到别的实例的候选。
+
+    卡片上的切换按点卡片的人的身份执行，所以他自己也要能换过去；余量不知道的不推荐（「不知道
+    空不空」不是「空」）。没有合适的返回 None，不发卡片。
+    """
+    creator = await session.get(User, bot.created_by)
+    for candidate in await plan_switch(session, bot, now, setting="on"):
+        if candidate.kind != "relay" or candidate.lossy or candidate.needs_probe:
+            continue
+        relay = await session.get(RelayServer, candidate.relay_id)
+        if (
+            relay is not None
+            and relay_visible(user, relay)
+            and relay_allowed_for_bot(
+                user,
+                relay,
+                bot_team_id=bot.team_id,
+                creator_team_id=creator.team_id if creator else None,
+            )
+        ):
+            return relay
+    return None
+
+
 @dataclass(frozen=True)
 class Origin:
     """额度用完的那一头：员工所在的实例、跑那一轮的席位、席位登录的账号（给人看的）。"""

@@ -20,7 +20,6 @@ from coreman.core.chat import chat_logs, interactions, liveness, sessions
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
     is_rate_limited,
-    pick_idle_server,
     quota_table,
     quota_warning,
 )
@@ -161,14 +160,9 @@ class FinalizeStage(ChatStageBase):
             # 切换是写操作：认不出人、或者这个人本来就没权限，就只给表不给卡。
             if user is None or not can_switch_relay(user, pre.intake.bot, member_ids):
                 return verdict, None
-            creator = await session.get(User, pre.intake.bot.created_by)
-            target = pick_idle_server(
-                relays,
-                current=current,
-                bot=pre.intake.bot,
-                user=user,
-                creator_team_id=creator.team_id if creator else None,
-            )
+            # 推荐目标取自动切换方案里第一个同底座的实例：两个窗口都看，同一个已用完账号的
+            # 实例、离线或排空中的节点都不会被推荐。
+            target = await auto_switch.card_target(session, pre.intake.bot, user, now)
             if target is None:
                 return verdict, None
             prefix = make_ratelimit_prefix(
