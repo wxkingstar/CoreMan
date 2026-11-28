@@ -313,10 +313,7 @@ async def _extract(
                     state.dropped += 1
                     state.reasons[rule] += 1
             await session.commit()
-        if unit.source == "task":
-            cursor["task"] = dict(unit.mark)
-        else:
-            cursor[unit.source][unit.key] = unit.mark
+        cursor[unit.source].update(unit.marks)
         await store.set(CURSOR_PREFIX + unit.source, cursor[unit.source])
     return backend
 
