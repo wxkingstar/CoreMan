@@ -25,7 +25,7 @@ from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.db.models import RelayServer, RuntimeNode, User
-from coreman.core.relay import accounts
+from coreman.core.relay import accounts, seat_probe
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.transport import online
@@ -252,6 +252,35 @@ async def activate_seat(
         )
     await session.commit()
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
+
+
+@router.post("/{node_id}/{provider}/seats/{seat_id}/quota-probe")
+async def probe_seat_quota(
+    node_id: uuid.UUID,
+    provider: Provider,
+    seat_id: str,
+    request: Request,
+    actor: User = Depends(MANAGERS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """用这个席位读一次额度（Claude 会发一次最小请求，消耗极少量用量），写到它的账号上。"""
+    _, relay = await target(session, node_id, provider)
+    try:
+        observed = await seat_probe.probe_seat_quota(
+            session, relay, seat_path(seat_id), request.app.state.cipher
+        )
+    except seat_probe.SeatProbeUnsupported as exc:
+        raise ApiError(409, 409, str(exc)) from exc
+    except AgentError as exc:
+        if exc.detail:
+            raise ApiError(422, 422, exc.detail) from exc
+        raise ApiError(502, 502, "席位操作未完成，请检查运行时在线状态") from exc
+    await audit(
+        session, request, actor, "runtime.seat_quota_probe", node_id, {"seat": [None, seat_id]}
+    )
+    await session.commit()
+    seats = await seats_out(session, node_id, provider)
+    return {"code": 0, "data": {"observed": observed, "seats": seats}}
 
 
 @router.delete("/{node_id}/{provider}/seats/{seat_id}")

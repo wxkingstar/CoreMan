@@ -219,6 +219,31 @@ async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # n
         {"seat_id": SEAT, "session_id": "login-1", "code": "abc#s"},
     )
 
+    # 按席位读额度：结果写到这个席位的账号上，席位清单里带出来。
+    from coreman.core.relay import seat_probe
+
+    async def probe_agent(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        calls.append((operation, payload))
+        return {"success": True, "rate_limits": {"seven_day": {"used_percentage": 12}}}
+
+    monkeypatch.setattr(seat_probe, "call_agent", probe_agent)
+    code, _, err = await cli("runtimes", "seat-probe", "node-1", "claude", "bob", "--as", "ops")
+    assert code == 1 and "升级" in err
+    node = await db_session.scalar(
+        select(RuntimeNode)
+        .where(RuntimeNode.name == "node-1")
+        .execution_options(populate_existing=True)
+    )
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seat_quota_probe_v1": True},
+    }
+    await db_session.commit()
+    code, out, err = await cli("runtimes", "seat-probe", "node-1", "claude", "bob", "--as", "ops")
+    assert code == 0, err
+    assert calls[-1] == ("seat-quota-probe", {"seat_id": SEAT})
+    assert "已读取席位" in out and "7d 12" in out
+
     code, _, err = await cli("runtimes", "seat-activate", "node-1", "claude", "bob", "--as", "ops")
     assert code == 1 and "--yes" in err
     code, out, err = await cli(

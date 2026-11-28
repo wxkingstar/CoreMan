@@ -385,3 +385,84 @@ async def test_opencode_seats_show_the_provider_name_and_their_own_exhaustion(cl
     # 两个席位名字相同，但各是各的账号：只有撞限的那个标「已用完」。
     assert by_id["default"]["quota"]["exhausted_until"] is not None
     assert by_id[SEAT]["quota"] is None
+
+
+async def test_seat_quota_probe_saves_the_standby_seat_quota_on_its_account(
+    client, db_session, monkeypatch
+):
+    from coreman.core.relay import seat_probe
+
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    relay.rate_limit_7d_used_pct = Decimal("80")
+    await db_session.commit()
+    calls = []
+
+    async def agent(relay, cipher, operation, payload=None):
+        calls.append((operation, payload))
+        return {
+            "success": True,
+            "seat_id": SEAT,
+            "rate_limits": {"seven_day": {"used_percentage": 12.5}, "source": "probe"},
+        }
+
+    monkeypatch.setattr(seat_probe, "call_agent", agent)
+    # 未升级的节点没有声明能力：不发操作。
+    refused = await client.post(f"{base(node)}/{SEAT}/quota-probe")
+    assert refused.status_code == 409 and "升级" in refused.json()["message"] and not calls
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seat_quota_probe_v1": True},
+    }
+    await db_session.commit()
+    done = await client.post(f"{base(node)}/{SEAT}/quota-probe")
+    assert done.status_code == 200, done.text
+    assert calls == [("seat-quota-probe", {"seat_id": SEAT})]
+    data = done.json()["data"]
+    assert data["observed"] is True
+    listed = {s["id"]: s["quota"] for s in data["seats"]}
+    assert listed[SEAT]["rate_limit_7d_used_pct"] == 12.5
+    # 当前席位（另一个账号）还没有账号记录：显示实例上的额度，实例也没被这次读取改动。
+    assert listed["default"]["rate_limit_7d_used_pct"] == 80.0
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct == Decimal("80")
+    row = await db_session.get(RuntimeAccount, ("claude", "b@example.com"))
+    assert row is not None and row.seven_day_used_pct == Decimal("12.5")
+    action = await db_session.scalar(
+        select(AuditLog.action).where(AuditLog.action == "runtime.seat_quota_probe")
+    )
+    assert action == "runtime.seat_quota_probe"
+
+
+async def test_seat_quota_probe_without_usage_and_node_errors(client, db_session, monkeypatch):
+    from coreman.core.relay import seat_probe
+
+    node, _ = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats(), "seat_quota_probe_v1": True},
+    }
+    await db_session.commit()
+    reply: dict = {"success": True, "rate_limits": {"read_status": "no_data"}}
+
+    async def agent(relay, cipher, operation, payload=None):
+        if isinstance(reply.get("error"), Exception):
+            raise reply["error"]
+        return reply
+
+    monkeypatch.setattr(seat_probe, "call_agent", agent)
+    empty = await client.post(f"{base(node)}/{SEAT}/quota-probe")
+    assert empty.status_code == 200 and empty.json()["data"]["observed"] is False
+    reply["error"] = AgentError("x", code="operation_failed", detail="额度请求没有完成")
+    failed = await client.post(f"{base(node)}/{SEAT}/quota-probe")
+    assert failed.status_code == 422 and "额度请求" in failed.json()["message"]
+
+
+def test_heartbeat_keeps_the_seat_quota_probe_capability():
+    from coreman.api.routers.runtime_protocol import Capability
+
+    assert Capability.model_validate({"seat_quota_probe_v1": True}).seat_quota_probe_v1 is True
+    assert Capability.model_validate({}).seat_quota_probe_v1 is False
