@@ -7,8 +7,9 @@ import pytest
 from sqlalchemy import select
 
 from coreman.api.routers import runtime_seats
-from coreman.core.db.models import AuditLog, RuntimeNode
+from coreman.core.db.models import AuditLog, RuntimeAccount, RuntimeNode
 from coreman.core.relay.agent_client import AgentError
+from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.api.conftest import login_as
 from tests.integration.worker_helpers import seed_bot
 
@@ -106,24 +107,36 @@ async def test_admin_adds_signs_in_and_switches_a_seat(client, db_session, monke
     assert node.capabilities["claude"]["account"] == "b@example.com"
     assert node.capabilities["claude"]["login"] == "ready"
     await db_session.refresh(relay)
-    # 新席位没有采集过额度：清空；旧席位的额度存起来，切回时还原。
+    # 新席位的账号没有观测过额度：清空；旧席位的额度留在它的账号行上，不再写快照。
     assert relay.rate_limit_5h_used_pct is None and relay.rate_limit_7d_used_pct is None
-    assert relay.seat_quotas["default"]["rate_limit_5h_used_pct"] == 100.0
-    relay.rate_limit_7d_used_pct = Decimal("3")
+    assert relay.seat_quotas is None
+    old = await db_session.get(RuntimeAccount, ("claude", "a@example.com"), populate_existing=True)
+    assert old is not None and old.five_hour_used_pct == Decimal("100")
+    # 新席位的账号在别处观测到了额度（另一台节点、备用席位读取）。
+    await save_quota(
+        db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=3), plan_type="max")
+    )
     await db_session.commit()
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct == Decimal("3")
 
     back = await client.post(f"{base(node)}/default/activate")
     assert back.status_code == 200, back.text
     await db_session.refresh(relay)
     assert relay.rate_limit_5h_used_pct == Decimal("100")
     assert relay.rate_limit_5h_resets_at == datetime(2026, 11, 1, 12, tzinfo=UTC)
-    assert relay.seat_quotas[SEAT]["rate_limit_7d_used_pct"] == 3.0
-    assert "default" not in relay.seat_quotas
+    assert relay.rate_limit_7d_used_pct == Decimal("80")
+    assert relay.health_status == "unknown" and relay.seat_quotas is None
+    again = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert again.status_code == 200, again.text
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct == Decimal("3") and relay.rate_limit_5h_used_pct is None
+    assert relay.quota_observation["plan_type"] == "max"
+    back = await client.post(f"{base(node)}/default/activate")
+    assert back.status_code == 200, back.text
 
     removed = await client.delete(f"{base(node)}/{SEAT}")
     assert removed.status_code == 200, removed.text
-    await db_session.refresh(relay)
-    assert relay.seat_quotas == {}
     actions = (
         await db_session.scalars(
             select(AuditLog.action).where(AuditLog.target_id == str(node.id)).order_by(AuditLog.id)
@@ -134,8 +147,28 @@ async def test_admin_adds_signs_in_and_switches_a_seat(client, db_session, monke
         "runtime.seat_login",
         "runtime.seat_activate",
         "runtime.seat_activate",
+        "runtime.seat_activate",
+        "runtime.seat_activate",
         "runtime.seat_remove",
     ]
+
+
+async def test_switching_to_a_seat_uses_the_legacy_snapshot_until_its_account_reports(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    fake_node(monkeypatch)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    relay.rate_limit_7d_used_pct = Decimal("80")
+    relay.seat_quotas = {SEAT: {"rate_limit_7d_used_pct": 5.0, "rate_limit_5h_used_pct": None}}
+    await db_session.commit()
+    switched = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert switched.status_code == 200, switched.text
+    await db_session.refresh(relay)
+    assert relay.rate_limit_7d_used_pct == Decimal("5")
 
 
 async def test_ai_committee_manages_seats(client, db_session, monkeypatch):

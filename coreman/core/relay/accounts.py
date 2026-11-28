@@ -34,6 +34,7 @@ QUOTA_FIELDS = (
     "rate_limit_probed_at",
     "quota_observation",
 )
+EMPTY_STATE: dict[str, Any] = dict.fromkeys(QUOTA_FIELDS)
 
 
 # 撞限后按哪些窗口估恢复时间：用量到这个百分比的窗口才算「是它用完了」。
@@ -116,6 +117,23 @@ def account_state(account: RuntimeAccount) -> dict[str, Any]:
         "rate_limit_probed_at": account.probed_at,
         "quota_observation": account.observation,
     }
+
+
+def snapshot_state(saved: Mapping[str, Any]) -> dict[str, Any]:
+    """旧版切席位时存在 relay_servers.seat_quotas 里的快照（JSON）还原成一份额度状态。"""
+    state: dict[str, Any] = {}
+    for field in QUOTA_FIELDS:
+        value = saved.get(field)
+        if value is not None and field.endswith("_pct"):
+            value = Decimal(str(value))
+        elif isinstance(value, str):
+            value = datetime.fromisoformat(value)
+        state[field] = value
+    return state
+
+
+def has_quota(state: Mapping[str, Any]) -> bool:
+    return any(state.get(field) is not None for field in QUOTA_FIELDS)
 
 
 def _decimal(value: Any) -> Decimal | None:
@@ -243,3 +261,41 @@ async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: st
             await session.flush()
     except Exception:
         log.warning("runtime_account_limit_hit_not_recorded", relay_id=str(relay_id), exc_info=True)
+
+
+async def switch_seat_quota(
+    session: AsyncSession,
+    relay_id: uuid.UUID,
+    provider: str,
+    *,
+    old_account: str,
+    new_account: str,
+    seat_id: str,
+) -> None:
+    """节点确认换了席位之后：把实例的额度列换成新席位账号的，健康记录清空等下一次检查。
+
+    新席位的账号还没有观测时清空额度列（旧版切走时给这个席位存过快照的先用快照），等下一次上报。
+    旧席位的账号还没有记录（刚升级）时，先把实例上现有的额度留给它，换回来时不会是空的。
+    """
+    rows = await lock(session, provider, [old_account, new_account])
+    relay = await session.get(RelayServer, relay_id, with_for_update=True, populate_existing=True)
+    if relay is None:
+        return
+    now = datetime.now(UTC)
+    current = relay_state(relay)
+    old = rows.get(old_account)
+    if old is not None and old.observation is None and has_quota(current):
+        store(old, current, now)
+    new = rows.get(new_account)
+    legacy = (relay.seat_quotas or {}).get(seat_id)
+    if new is not None and new.observation is not None:
+        values = projection(new, shared_from=None)
+    elif isinstance(legacy, dict):
+        values = snapshot_state(legacy)
+    else:
+        values = dict(EMPTY_STATE)
+    for field, value in values.items():
+        setattr(relay, field, value)
+    relay.model_health, relay.last_model_failure, relay.driver_health = None, None, None
+    relay.health_status, relay.health_detail, relay.health_checked_at = "unknown", None, None
+    relay.health_fail_count, relay.health_latency_ms = 0, None

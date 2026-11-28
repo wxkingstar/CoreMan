@@ -3,15 +3,14 @@
 
 席位与登录状态以节点为准（节点在心跳的 capabilities.<AI>.seats 里上报，操作结果也会带回最新
 清单）；登录由节点上的 CLI 完成，令牌留在节点，平台只转交授权链接与浏览器页面上的认证码。
-切换时把旧席位的额度存进 relay_servers.seat_quotas，再换上新席位上次的额度。
+额度按账号记在 runtime_accounts（见 core/relay/accounts.py）：切换后实例上的额度换成新席位账号的，
+各席位显示的是它的账号此刻的额度。
 """
 
 from __future__ import annotations
 
 import re
 import uuid
-from datetime import datetime
-from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request
@@ -25,6 +24,7 @@ from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.db.models import RelayServer, RuntimeNode, User
+from coreman.core.relay import accounts
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.transport import online
@@ -33,13 +33,6 @@ router = APIRouter(prefix="/api/admin/runtime-nodes", dependencies=[Depends(veri
 MANAGERS = require_roles("ai_committee", "platform_admin")
 Provider = Backend
 SEAT_ID = r"^(default|[a-f0-9]{12})$"
-QUOTA_COLUMNS = (
-    "rate_limit_5h_used_pct",
-    "rate_limit_5h_resets_at",
-    "rate_limit_7d_used_pct",
-    "rate_limit_7d_resets_at",
-    "rate_limit_probed_at",
-)
 
 
 class SeatIn(BaseModel):
@@ -98,11 +91,16 @@ async def store_seats(
     node = await session.get(RuntimeNode, node_id, with_for_update=True)
     if node is not None:
         caps = dict(node.capabilities or {})
+        previous = active_seat(node, provider)
         entry = {**(caps.get(provider) or {}), "seats": states}
         active = next((s for s in states if s.get("active")), None)
         if active is not None:
             # 节点列表显示的账号取顶层这两项：跟着当前席位立刻换，不等下一次心跳。
             entry["account"], entry["login"] = active.get("account", ""), active.get("login")
+            if active.get("id") != previous:
+                # 套餐与验证状态是旧席位的：先去掉，下一次心跳带来新席位的。
+                entry.pop("plan_type", None)
+                entry.pop("account_verified", None)
         caps[provider] = entry
         node.capabilities = caps
     return states
@@ -131,32 +129,6 @@ async def audit(
 def active_seat(node: RuntimeNode, provider: str) -> str:
     seats = ((node.capabilities or {}).get(provider) or {}).get("seats") or []
     return next((s["id"] for s in seats if s.get("active")), "default")
-
-
-def dump_quota(relay: RelayServer) -> dict[str, Any]:
-    out: dict[str, Any] = {"quota_observation": relay.quota_observation}
-    for column in QUOTA_COLUMNS:
-        value = getattr(relay, column)
-        if isinstance(value, Decimal):
-            value = float(value)
-        elif isinstance(value, datetime):
-            value = value.isoformat()
-        out[column] = value
-    return out
-
-
-def load_quota(relay: RelayServer, saved: dict[str, Any]) -> None:
-    relay.quota_observation = saved.get("quota_observation")
-    relay.model_health, relay.last_model_failure, relay.driver_health = None, None, None
-    relay.health_status, relay.health_detail, relay.health_checked_at = "unknown", None, None
-    relay.health_fail_count, relay.health_latency_ms = 0, None
-    for column in QUOTA_COLUMNS:
-        value = saved.get(column)
-        if value is not None and column.endswith("_pct"):
-            value = Decimal(str(value))
-        elif isinstance(value, str):
-            value = datetime.fromisoformat(value)
-        setattr(relay, column, value)
 
 
 @router.post("/{node_id}/{provider}/seats", status_code=201)
@@ -239,15 +211,24 @@ async def activate_seat(
     """切换当前席位：新对话用新席位，节点上进行中的对话在原席位上跑完。"""
     node, relay = await target(session, node_id, provider)
     previous = active_seat(node, provider)
+    old_account = accounts.seat_ref(node, provider, None).account
+    # 新席位的账号取切换前清单里它自己那一项（备用席位的账号是节点逐个查出来的）；未升级的节点
+    # 在切换结果里给新当前席位的仍是旧账号，不能用。清单里没有时才用切换结果里的。
+    new_account = accounts.seat_ref(node, provider, seat_id).account
     result = await seat_call(relay, request, "seat-activate", {"seat_id": seat_path(seat_id)})
     seats = await store_seats(session, node_id, provider, result.get("seats"))
     if previous != seat_id:
-        row = await session.get(RelayServer, relay.id, with_for_update=True)
-        if row is not None:
-            saved = dict(row.seat_quotas or {})
-            saved[previous] = dump_quota(row)
-            load_quota(row, saved.pop(seat_id, None) or {})
-            row.seat_quotas = saved
+        if not new_account:
+            fresh = await session.get(RuntimeNode, node_id)
+            new_account = accounts.seat_ref(fresh, provider, None).account
+        await accounts.switch_seat_quota(
+            session,
+            relay.id,
+            provider,
+            old_account=old_account,
+            new_account=new_account,
+            seat_id=seat_id,
+        )
         await audit(
             session, request, actor, "runtime.seat_activate", node_id, {"seat": [previous, seat_id]}
         )
