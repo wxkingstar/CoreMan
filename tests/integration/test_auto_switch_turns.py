@@ -259,6 +259,111 @@ async def test_interjection_and_dispatch_turns_are_not_put_back_in_the_queue(
     assert await sent(db_session) == []
 
 
+async def test_message_in_an_already_waiting_session_is_still_told_it_is_waiting(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    # 先由一条旁听插话记下这个会话的「等额度」事件（它自己照旧开轮，不发说明）。
+    o = await chat_task(db_session, bot, "群里有人在聊")
+    row = await task_row(db_session, o.id)
+    row.payload = {**row.payload, "origin": "observe"}
+    await db_session.commit()
+    o.payload = dict(row.payload)
+    intake = SimpleNamespace(bot=bot, session_key=o.session_key)
+    assert await ChatTaskHandler()._capacity_before_turn(build_ctx(db_engine, o), intake) is False  # type: ignore[arg-type]
+    assert await outcomes(db_session) == ["waiting"] and await sent(db_session) == []
+    # 同会话的普通消息：事件已有（first 为假），照样要告诉发消息的人一次，说「还没恢复」。
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    await run(db_engine, t, fake)
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == [msg("auto_switch_still_waiting")]
+    # 再被认领：不重复说。
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert await sent(db_session) == [msg("auto_switch_still_waiting")]
+
+
+async def test_each_plain_message_in_a_waiting_session_gets_one_notice(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    first = await chat_task(db_session, bot, "第一条")
+    await run(db_engine, first, fake)
+    second = await chat_task(db_session, bot, "第二条")
+    await run(db_engine, second, fake)
+    one, two = await sent(db_session)
+    assert one.startswith("各运行时的额度都用完了，预计") and two == msg(
+        "auto_switch_still_waiting"
+    )
+    assert fake.requests == []
+
+
+async def test_turn_cancelled_before_it_is_put_back_finishes_as_cancelled(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+
+    async def not_deferred(*args: object, **kwargs: object) -> bool:
+        return False
+
+    monkeypatch.setattr(tasks, "defer", not_deferred)
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    await run(db_engine, t, fake)
+    done = await task_row(db_session, t.id)
+    assert fake.requests == [] and done.status == "cancelled"
+    assert await sent(db_session) == []
+
+
+async def test_feishu_notice_quotes_the_message_with_text_not_markdown(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "你好")
+    intake = SimpleNamespace(
+        bot=SimpleNamespace(id=bot.id, platform="feishu"),
+        chat_id="oc_li",
+        inbound=SimpleNamespace(reply_context={"message_id": "om_1"}),
+    )
+    await ChatTaskHandler()._say_waiting(db_session, build_ctx(db_engine, t), intake, "稍等")  # type: ignore[arg-type]
+    await db_session.commit()
+    item = await db_session.scalar(select(OutboxItem))
+    assert item is not None
+    assert item.payload == {"text": "稍等", "_reply": True}
+    assert item.target == {"chat_id": "oc_li", "message_id": "om_1"}
+
+
+async def test_api_client_turn_is_never_put_back_and_gets_no_notice(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "你好")
+    row = await task_row(db_session, t.id)
+    row.payload = {**row.payload, "api_client": "intake"}
+    await db_session.commit()
+    t.payload = dict(row.payload)
+    fake = FakeRelay("normal")
+    await run(db_engine, t, fake)
+    # 业务系统的任务不在这里换：账号已知用完也照旧开这一轮。
+    assert agent.calls == [] and len(fake.requests) == 1
+    assert await sent(db_session) == [] and await outcomes(db_session) == []
+
+
 @pytest.mark.parametrize("mode", ["off", "observe"])
 async def test_known_exhausted_account_still_runs_the_turn_when_not_on(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, mode: str

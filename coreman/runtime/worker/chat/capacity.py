@@ -165,7 +165,12 @@ class CapacityStage(ChatStageBase):
                         only_active=True,
                     )
                     await session.commit()
-            elif act.kind == "wait" and act.first and queued_batch.is_plain(ctx.task):
+            elif (
+                act.kind == "wait"
+                and WAIT_SINCE_KEY not in payload
+                and queued_batch.is_plain(ctx.task)
+            ):
+                # 每条消息第一次放回去等时告诉发消息的人一次；再认领时载荷已带等待起点，不重复。
                 async with ctx.session_factory() as session:
                     await self._say_waiting(
                         session, ctx, intake, waiting_text(ctx, "plain", act, now)
