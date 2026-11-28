@@ -21,6 +21,7 @@ from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from sqlalchemy import func, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.audit import record_audit
@@ -46,6 +47,7 @@ from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.capacity import Capacity, of_account
 from coreman.core.settings_store import SettingsStore
+from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
 
@@ -117,7 +119,10 @@ async def _current(
 
 async def _switch_in_flight(session: AsyncSession, bot: Bot) -> bool:
     """这位员工已经有一个切换作业（或别的工作目录操作）在排队或进行中。"""
-    if bot.workspace_state in {"migrating", "initializing", "busy"}:
+    # 状态卡住且期限已过的不算：与管理台发起切换时同一条规则。
+    if bot.workspace_state in {"migrating", "initializing", "busy"} and (
+        bot.workspace_deadline is None or bot.workspace_deadline > utcnow()
+    ):
         return True
     found = await session.scalar(
         select(Task.id)
@@ -356,6 +361,7 @@ async def _try_seat(
 
 async def _try_relay(
     factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
     cipher: Cipher | None,
     *,
     bot_id: uuid.UUID,
@@ -365,11 +371,14 @@ async def _try_relay(
     plan: list[Candidate],
     hit: bool,
     now: datetime,
-) -> Literal["queued", "in_flight", "failed"]:
+) -> Literal["queued", "in_flight", "failed", "off"]:
     """排一个换到这个实例的后台切换作业（与管理台的切换同一个处理器，载荷 origin=auto）。
 
-    锁住员工之后重新看一遍：还在原来的实例上、还能切换、创建人账号还在用；再按员工创建人的身份
-    过切换的全部校验（无人值守：创建人按普通成员算）。已有切换在进行时不再排。`hit` 记进载荷：
+    加锁顺序与管理台发起切换一致：先按员工创建人的身份过切换的全部校验（无人值守：创建人按
+    普通成员算；其中会取目标节点的锁），再锁住员工，并在锁下把校验之后可能变了的再看一遍
+    （档位还是 on、没有切换在进行、还在原来的实例上、还能切换、创建人账号还在用）。反过来
+    先锁员工再取节点锁，会与管理台同时切换同一位员工时互相等死。数据库报错（死锁、锁超时）
+    当作这个候选失败。已有切换在进行时不再排。`hit` 记进载荷：
     这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。作业的结论由处理器记进
     `auto_switch_events`。
     """
@@ -383,15 +392,12 @@ async def _try_relay(
                 node = await session.get(RuntimeNode, target.runtime_node_id)
                 seat = accounts.active_seat(node, target.model_provider)
                 await _probe(session, target, seat, cipher, now, active=True)
-            # 与管理台发起切换同一把锁、同一组判断：同一位员工同一时刻只有一个切换作业。
-            bot = await session.get(Bot, bot_id, with_for_update=True, populate_existing=True)
+            bot = await session.get(Bot, bot_id, populate_existing=True)
             if bot is None:
                 raise _Skip("员工已不存在")
-            if await _switch_in_flight(session, bot):
-                return "in_flight"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
-            creator = await session.get(User, bot.created_by)
+            creator = await session.get(User, bot.created_by, populate_existing=True)
             if creator is None or creator.status != "active":
                 raise _Skip("员工的创建人账号已停用或不存在")
             member_ids = set(
@@ -406,6 +412,17 @@ async def _try_relay(
                 member_ids=member_ids,
                 unattended=True,
             )
+            # 与管理台发起切换同一把锁、同一组判断：同一位员工同一时刻只有一个切换作业。
+            await session.refresh(bot, with_for_update=True)
+            if await auto_switch.mode(store) != "on":
+                return "off"
+            if await _switch_in_flight(session, bot):
+                return "in_flight"
+            if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
+                raise _Skip("员工已不在原来的运行时上，或现在不能切换")
+            await session.refresh(creator)
+            if creator.status != "active":
+                raise _Skip("员工的创建人账号已停用或不存在")
             await tasks.enqueue(
                 session,
                 tasks.NewTask(
@@ -436,8 +453,10 @@ async def _try_relay(
                 ),
             )
             await session.commit()
-    except (_Skip, SwitchError, AgentError, ApiError, TimeoutError) as exc:
+    except (_Skip, SwitchError, AgentError, ApiError, TimeoutError, DBAPIError) as exc:
         message = exc.message if isinstance(exc, SwitchError) else str(exc)
+        if isinstance(exc, DBAPIError):
+            message = "数据库繁忙，稍后再试"
         await _attempt_failed(
             factory,
             bot_id=bot_id,
@@ -694,6 +713,9 @@ async def ensure_capacity(
                     bot = await session.get(Bot, bot_id)
                     plan = await _fresh_plan(session, bot, now) if bot is not None else []
                 for candidate in [c for c in plan if c.kind == "seat"]:
+                    # 档位被调低（管理员关了自动切换）之后不再动手；等锁和读额度可能很久。
+                    if await auto_switch.mode(store) != "on":
+                        return Act("off")
                     attempted += 1
                     if await _try_seat(
                         factory,
@@ -713,6 +735,7 @@ async def ensure_capacity(
         attempted += 1
         result = await _try_relay(
             factory,
+            store,
             cipher,
             bot_id=bot_id,
             trigger=trigger,
@@ -722,6 +745,8 @@ async def ensure_capacity(
             hit=room.state != "exhausted",
             now=now,
         )
+        if result == "off":
+            return Act("off")
         if result != "failed":
             return Act("relay", started=result == "queued")
     return await _wait(
@@ -769,6 +794,10 @@ async def ensure_within(
     task.add_done_callback(_done)
     try:
         return await asyncio.wait_for(asyncio.shield(task), timeout=seconds)
+    except asyncio.CancelledError:
+        # 调用方被取消：后台的继续做完，之后失败了也要留一条日志。
+        task.add_done_callback(_late)
+        raise
     except TimeoutError:
         task.add_done_callback(_late)
         log.warning("auto_switch_timed_out", bot_id=str(kwargs.get("bot_id")), seconds=seconds)
