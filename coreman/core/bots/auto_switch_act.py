@@ -413,9 +413,10 @@ async def _try_relay(
                 unattended=True,
             )
             # 与管理台发起切换同一把锁、同一组判断：同一位员工同一时刻只有一个切换作业。
-            await session.refresh(bot, with_for_update=True)
+            # 档位在加锁之前读：读设置可能另占一条连接，不在持有员工行锁和节点锁时做。
             if await auto_switch.mode(store) != "on":
                 return "off"
+            await session.refresh(bot, with_for_update=True)
             if await _switch_in_flight(session, bot):
                 return "in_flight"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
@@ -457,6 +458,7 @@ async def _try_relay(
         message = exc.message if isinstance(exc, SwitchError) else str(exc)
         if isinstance(exc, DBAPIError):
             message = "数据库繁忙，稍后再试"
+            log.warning("auto_switch_relay_db_error", bot_id=str(bot_id), exc_info=True)
         await _attempt_failed(
             factory,
             bot_id=bot_id,
@@ -690,6 +692,9 @@ async def ensure_capacity(
             return Act("healthy")
         if await _switch_in_flight(session, bot):
             return Act("relay")
+        if not auto_switch.plannable(bot):
+            # 排不了计划（停用、工作目录不可用、没有运行时……）不是额度问题，等也等不好：照旧处理。
+            return Act("off")
         plan = await _fresh_plan(session, bot, now) if switches < MAX_SWITCHES else []
         node_id, provider, relay_id = relay.runtime_node_id, relay.model_provider, relay.id
     attempted = 0

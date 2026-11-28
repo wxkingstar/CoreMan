@@ -993,7 +993,7 @@ async def test_mode_lowered_before_the_job_is_queued_stops_the_switch(
         await set_live_mode(db_session, "observe")
 
     around_validate(monkeypatch, lower)
-    assert await act_live(db_engine, bot) == Act("off")
+    assert await asyncio.wait_for(act_live(db_engine, bot), 10) == Act("off")
     assert await switch_tasks(db_session) == []
 
 
@@ -1044,11 +1044,12 @@ async def test_stuck_workspace_state_blocks_only_until_its_deadline(
     bot.workspace_state = "busy"
     bot.workspace_deadline = datetime.now(UTC) + timedelta(hours=-1 if deadline == "past" else 1)
     await db_session.commit()
-    # 期限没到：有操作在进行，放回去等。期限已过：不再算在进行（这时员工也不在可切换的状态，
-    # 没有候选，按没处可去等额度）。
+    # 期限没到：有操作在进行，放回去等。期限已过：不再算在进行，但员工也不在可切换的状态，
+    # 平台排不了计划：照旧处理，不记录也不等。
     result = await act(db_engine, bot)
-    assert result.kind == ("wait" if deadline == "past" else "relay")
+    assert result == (Act("off") if deadline == "past" else Act("relay"))
     assert agent.calls == []
+    assert await events(db_session) == []
 
 
 async def test_failed_candidate_is_not_tried_again_until_the_retry_window_has_passed(
@@ -1085,7 +1086,7 @@ async def test_employee_changed_between_plan_and_lock_gets_no_job(
         await db_session.commit()
 
     around_validate(monkeypatch, change_employee)
-    result = await act(db_engine, bot)
+    result = await asyncio.wait_for(act(db_engine, bot), 10)
     assert result.kind == "wait" and await switch_tasks(db_session) == []
     skipped, *_ = await events(db_session)
     assert (skipped.outcome, skipped.kind) == ("skipped", "relay")
@@ -1179,3 +1180,16 @@ async def test_seat_only_employee_never_gets_a_relay_job(
     result = await act(db_engine, bot)
     assert result.kind == "wait"
     assert await switch_tasks(db_session) == [] and agent.calls == []
+
+
+async def test_employee_the_platform_cannot_plan_for_carries_on_as_before(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    await other_relay(db_session, "node-2")
+    bot.workspace_state = "failed"
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("off")
+    assert agent.calls == [] and await events(db_session) == []
+    assert await switch_tasks(db_session) == []
