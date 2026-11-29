@@ -325,3 +325,107 @@ def test_activating_a_seat_switches_the_driver_and_reports_seats(daemon, monkeyp
     with pytest.raises(OperationError, match="当前席位"):
         agent.dispatch({"type": "seat-remove", "seat_id": seat})
     agent.stop.set()
+
+
+FAKE_AGY = textwrap.dedent(
+    """\
+    #!{python}
+    import json, os, sys, time
+    assert os.environ["AGY_CLI_FORCE_FILE_TOKEN_STORAGE"] == "true"
+    print("Welcome to the Antigravity CLI. You are currently not signed in.", flush=True)
+    print("Select login method:\\n > 1. Google OAuth\\n   2. Use a project", flush=True)
+    sys.stdin.readline()
+    print("\\x1b[2J Open the URL below in your browser:", flush=True)
+    print(" https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz", flush=True)
+    print(" After authenticating, copy the code displayed in the browser and paste it below:")
+    print(" authorization code...", flush=True)
+    code = sys.stdin.readline().strip()
+    if code != "4/good-code":
+        print('Got an error: token exchange failed: oauth2: "invalid_grant"', flush=True)
+        time.sleep(60)
+    path = os.path.join(os.environ["HOME"], ".gemini/antigravity-cli/antigravity-oauth-token")
+    os.makedirs(os.path.dirname(path))
+    json.dump({{"id_token_email": "b@example.com", "token": {{}}}}, open(path, "w"))
+    print("? for shortcuts", flush=True)
+    time.sleep(60)
+    """
+)
+
+
+@pytest.fixture
+def agy(tmp_path, monkeypatch):
+    bin_dir = tmp_path / "agy-bin"
+    bin_dir.mkdir()
+    script = bin_dir / "agy"
+    script.write_text(FAKE_AGY.format(python=sys.executable))
+    script.chmod(script.stat().st_mode | stat.S_IEXEC)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def agy_token(home: Path) -> Path:
+    return home / ".gemini/antigravity-cli/antigravity-oauth-token"
+
+
+def write_token(path: Path, email: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"id_token_email": email}))
+
+
+def test_antigravity_login_runs_in_a_scratch_home_and_keeps_the_token_with_the_seat(tmp_path, agy):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("antigravity", "B")
+    logins = SeatLogins()
+
+    def deliver(token: Path) -> None:
+        seats.save_antigravity_token(seat, token)
+
+    started = logins.start("antigravity", seat, seats.env("antigravity", seat), tmp_path, deliver)
+    assert started["authorization_url"] == (
+        "https://accounts.google.com/o/oauth2/auth?client_id=abc&state=xyz"
+    )
+    assert started["needs_code"] is True
+    scratch = logins.sessions[started["session_id"]].scratch
+    assert scratch is not None and scratch.is_dir()
+    with pytest.raises(OperationError, match="格式"):
+        logins.complete(started["session_id"], "antigravity", seat, "bad code")
+    assert logins.complete(started["session_id"], "antigravity", seat, "4/good-code")["success"]
+    # 不是当前席位：令牌收在席位目录里，默认位置不动；临时 HOME 已清掉，CLI 进程已结束。
+    assert module.antigravity_account(seats.env("antigravity", seat)) == "b@example.com"
+    assert not agy_token(tmp_path / "home").exists() and not scratch.exists()
+    assert not logins.sessions
+
+
+def test_antigravity_login_with_a_wrong_code_fails(tmp_path, agy):
+    seats, _ = make_seats(tmp_path)
+    logins = SeatLogins()
+    started = logins.start(
+        "antigravity", DEFAULT, seats.env("antigravity", DEFAULT), tmp_path, lambda token: None
+    )
+    with pytest.raises(OperationError, match="失效"):
+        logins.complete(started["session_id"], "antigravity", DEFAULT, "4/wrong-code")
+    assert not logins.sessions
+
+
+def test_antigravity_seats_swap_the_token_file_and_leave_home_alone(tmp_path):
+    seats, _ = make_seats(tmp_path)
+    home = tmp_path / "home"
+    write_token(agy_token(home), "a@example.com")
+    seat = seats.create("antigravity", "B")
+    with pytest.raises(OperationError, match="未登录"):
+        seats.activate("antigravity", seat)
+    assert seats.active("antigravity") == DEFAULT
+    write_token(seats.antigravity_token(seat), "b@example.com")
+    # 当前席位用原来的 HOME；别的席位查状态时才把 HOME 指到席位目录。
+    assert seats.env("antigravity", DEFAULT).get("HOME") == os.environ.get("HOME")
+    assert seats.env("antigravity", seat)["HOME"] == str(seats.antigravity_home(seat))
+
+    seats.activate("antigravity", seat)
+    assert module.antigravity_account({"HOME": str(home)}) == "b@example.com"
+    assert module.antigravity_account(seats.env("antigravity", DEFAULT)) == "a@example.com"
+    assert seats.env("antigravity", seat).get("HOME") == os.environ.get("HOME")
+
+    seats.activate("antigravity", DEFAULT)
+    assert module.antigravity_account({"HOME": str(home)}) == "a@example.com"
+    assert module.antigravity_account(seats.env("antigravity", seat)) == "b@example.com"
+    seats.remove("antigravity", seat)
+    assert not seats.antigravity_home(seat).exists()

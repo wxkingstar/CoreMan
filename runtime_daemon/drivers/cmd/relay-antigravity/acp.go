@@ -288,7 +288,9 @@ func cleanEnv(extra map[string]string) []string {
 		}
 		env = append(env, e)
 	}
-	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true")
+	// The token is always the file under the home directory, never the system
+	// keychain: seats are switched by swapping that file (see seats.py).
+	env = append(env, "AGY_CLI_DISABLE_AUTO_UPDATE=true", "AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true")
 	feishu := openai.FeishuPersonalEnabled(extra)
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)
