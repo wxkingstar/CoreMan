@@ -27,6 +27,8 @@ LOG = logging.getLogger("coreman-runtime")
 # worktree 两头的记录（一行路径）最多读这么多。
 WORKTREE_RECORD_LIMIT = 64 * 1024
 WORKTREE_DEPTH = 100
+# 查看源目录的 Git 配置时最多读这么多（正常的不过几 KB）；更大的、不是普通文件的当作配置无效。
+GIT_CONFIG_LIMIT = 1024 * 1024
 # 换机分块：平台按两端 ping 报的 workspace_chunk 取小，旧平台仍按 256KB 读写。
 CHUNK = 2 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
@@ -338,7 +340,13 @@ def untracked_diff(name, path):
         return header + f"+{os.readlink(path)}\n\\ 符号链接\n"
     if path.is_dir():
         return header + "\\ 未跟踪的目录\n"
-    with path.open("rb") as f:
+    try:
+        fd = open_regular(path)
+    except OSError as exc:
+        from .agent import OperationError
+
+        raise OperationError("文件类型或大小不支持") from exc
+    with os.fdopen(fd, "rb") as f:
         raw = f.read(MAX_DIFF + 1)
     if b"\0" in raw:
         return header + "\\ 二进制文件\n"
@@ -390,9 +398,22 @@ def forbidden(name, transfer=False, state=False, delta=False):
     ) or (not transfer and secret_name(name))
 
 
+def open_regular(path):
+    """打开一个只读的普通文件（跟随链接，指令文件的别名就是链接）：不在 FIFO、设备上等待
+    （O_NONBLOCK 打开、fstat 只认普通文件），不是普通文件抛 OSError。"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def digest(path):
     h = hashlib.sha256()
-    with path.open("rb") as f:
+    with os.fdopen(open_regular(path), "rb") as f:
         for chunk in iter(lambda: f.read(CHUNK), b""):
             h.update(chunk)
     return h.hexdigest()
@@ -1367,7 +1388,7 @@ class Workspace:
         if offset < 0 or length < 1 or length > CHUNK:
             raise self.error("读取范围无效")
         size = path.stat().st_size
-        with path.open("rb") as f:
+        with os.fdopen(open_regular(path), "rb") as f:
             f.seek(offset)
             raw = f.read(length)
         # 换机复制只用 data：再带一份原文，2MB 的文本块经 JSON 转义后会超出平台 4MB 的响应上限。
@@ -1583,7 +1604,12 @@ class Workspace:
         元数据目录必须形如 <主仓库>/.git/worktrees/<名字>；否则返回 (None, None)。
         """
         root = self.root.resolve()
-        text = (repo / ".git").read_text(errors="replace")[:4096].strip()
+        # 员工可以把 .git 换成管道或超大文件：只读有上限的普通文件，读不了当作不是工作树。
+        raw = read_small(repo / ".git", WORKTREE_RECORD_LIMIT)
+        if raw is None:
+            return None, None
+        text = io.TextIOWrapper(io.BytesIO(raw), encoding="locale", errors="replace").read()
+        text = text[:4096].strip()
         if not text.startswith("gitdir:"):
             return None, None
         gitdir = Path(text[len("gitdir:") :].strip())
@@ -2276,8 +2302,12 @@ class Workspace:
             # Existing repositories can contain local executable filters, includes or
             # alternate SSH/proxy programs. Never run admin Git with such configuration.
             config = configparser.RawConfigParser(strict=False)
+            # 不跟随链接、不在管道上等、有上限：读不了与读坏了一样当作配置无效。
+            raw = read_small(config_path, GIT_CONFIG_LIMIT)
+            if raw is None:
+                raise self.error("Git 配置无效")
             try:
-                config.read_string(config_path.read_text())
+                config.read_string(as_text(raw))
             except (OSError, configparser.Error) as exc:
                 raise self.error("Git 配置无效") from exc
             for section in config.sections():

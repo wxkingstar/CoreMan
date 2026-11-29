@@ -617,3 +617,101 @@ def test_the_real_probe_answers_for_this_volume(agent, pair):
         assert isinstance(delta.folding(fd), bool)
     finally:
         os.close(fd)
+
+
+# 源目录里 Git 的配置与 worktree 指针：员工可以把它们换成管道或超大文件。查看它们时只读有上限的
+# 普通文件，否则列清单（所有路线）会卡在管道上、或把整个文件读进内存，操作锁一直占着。
+
+
+@pytest.fixture
+def fifo_config(source):
+    """`.git/config` 是一个管道，旁边有个凭据名的文件（判断它是否被跟踪时要看 Git 配置）。"""
+    (source / ".env").write_text("TOKEN=1\n")
+    (source / ".git").mkdir()
+    (source / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    os.mkfifo(source / ".git/config")
+    return source / ".git/config"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {"delta": True, "tolerant": True, "deadline": 30},
+        {"delta": True, "deadline": 30},
+        {},
+    ],
+    ids=["delta-tolerant", "delta-strict", "full-copy"],
+)
+def test_a_fifo_git_config_never_hangs_the_listing(agent, fifo_config, flags):
+    box = bounded(
+        lambda: call(agent, "export", "one", **flags),
+        release=lambda: open_fifo_writer(fifo_config),
+    )
+    # 与 Git 配置无效时一样：凭据名的文件当作没被跟踪，不带走。
+    paths = {entry["path"] for entry in box["result"]["manifest"]}
+    assert ".env" not in paths and "keep.txt" in paths
+    assert not agent.lock.locked()
+
+
+def test_a_fifo_git_config_fails_git_status_cleanly(agent, fifo_config):
+    box = bounded(
+        lambda: call(agent, "git-status", "one"), release=lambda: open_fifo_writer(fifo_config)
+    )
+    assert isinstance(box["error"], OperationError)
+    assert "Git 配置无效" in str(box["error"])
+    assert not agent.lock.locked()
+
+
+def test_an_oversized_git_config_is_not_read(agent, source, monkeypatch):
+    (source / ".env").write_text("TOKEN=1\n")
+    (source / ".git").mkdir()
+    with open(source / ".git/config", "wb") as f:
+        f.truncate(4 * 1024 * 1024)
+    read = reads(monkeypatch)
+    paths = {e["path"] for e in call(agent, "export", "one", delta=True)["manifest"]}
+    assert ".env" not in paths
+    # 配置按大小就不读；它本身随增量同步走，算哈希时按块读，没有哪一次读超过一块。
+    assert max(read, default=0) <= workspace_module.CHUNK
+
+
+def reads(monkeypatch):
+    """记下每次读文件内容一次读了多少字节（os.read 与 Path.read_text / read_bytes）。"""
+    sizes: list[int] = []
+    real_read = os.read
+    real_text = pathlib.Path.read_text
+    real_bytes = pathlib.Path.read_bytes
+
+    def spy_read(fd, n):
+        out = real_read(fd, n)
+        sizes.append(len(out))
+        return out
+
+    def spy_text(self, *args, **kwargs):
+        out = real_text(self, *args, **kwargs)
+        sizes.append(len(out))
+        return out
+
+    def spy_bytes(self):
+        out = real_bytes(self)
+        sizes.append(len(out))
+        return out
+
+    monkeypatch.setattr(os, "read", spy_read)
+    monkeypatch.setattr(pathlib.Path, "read_text", spy_text)
+    monkeypatch.setattr(pathlib.Path, "read_bytes", spy_bytes)
+    return sizes
+
+
+def test_an_oversized_worktree_pointer_is_not_read(agent, source, monkeypatch):
+    (source / "wt").mkdir()
+    (source / "wt/.env").write_text("TOKEN=1\n")
+    with open(source / "wt/.git", "wb") as f:
+        f.truncate(64 * 1024 * 1024)
+    read = reads(monkeypatch)
+    box = bounded(
+        lambda: call(agent, "export", "one", delta=True, tolerant=True, deadline=30), timeout=20
+    )
+    paths = {entry["path"] for entry in box["result"]["manifest"]}
+    assert "wt/.env" not in paths
+    # 指针文件按大小就不读；它本身随增量同步走，算哈希时按块读，没有哪一次读超过一块。
+    assert max(read, default=0) <= workspace_module.CHUNK

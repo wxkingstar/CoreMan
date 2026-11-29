@@ -30,7 +30,7 @@ import requests
 
 from .antigravity import antigravity_limits, antigravity_usage
 from .workspace import CHUNK as WORKSPACE_CHUNK
-from .workspace import cached_digest, digest, repair_skills_link
+from .workspace import as_text, cached_digest, digest, read_small, repair_skills_link
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMORY = 256 * 1024
@@ -809,9 +809,11 @@ class Agent:
             if not folder.is_dir():
                 raise OperationError("记忆工作目录不存在")
             for path in self.memory_dir(str(folder)).glob("*.md"):
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MEMORY:
+                # 链接、管道、超过上限的都跳过；核对与读取在同一个描述符上。
+                raw = read_small(path, MAX_MEMORY)
+                if raw is None:
                     continue
-                content = path.read_text(encoding="utf-8")
+                content = as_text(raw, "utf-8")
                 if not content.strip():
                     continue
                 result.append(
@@ -865,7 +867,9 @@ class Agent:
                     if target.stat().st_size > MAX_MEMORY:
                         raise OperationError("目标记忆文件过大，不能覆盖")
                     if target.stat().st_mtime > mtime + 0.001 and (
-                        deleted or target.read_text(encoding="utf-8") != content
+                        deleted
+                        or (current := read_small(target, MAX_MEMORY)) is None
+                        or as_text(current, "utf-8") != content
                     ):
                         raise OperationError("目标记忆更新，请先回收核对，不能覆盖")
             targets.append((target, content, deleted, mtime, original))
@@ -986,7 +990,15 @@ class Agent:
             target = path / ".mcp.json"
             if target.is_symlink():
                 raise OperationError("MCP 配置不能是符号链接")
-            current = json.loads(target.read_text()) if target.exists() else {}
+            from .delta import MCP_CONFIG_LIMIT
+
+            current = {}
+            if target.exists():
+                # 不在管道上等、不读超大的文件：读不了就报错，不覆盖。
+                raw = read_small(target, MCP_CONFIG_LIMIT)
+                if raw is None:
+                    raise OperationError("MCP 配置无法读取")
+                current = json.loads(as_text(raw))
             servers = current.setdefault("mcpServers", {})
             if server != name:
                 servers.pop(name, None)
