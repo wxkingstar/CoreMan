@@ -2,6 +2,7 @@
 
 import importlib
 import subprocess
+import threading
 
 import pytest
 
@@ -108,6 +109,35 @@ def test_usage_unknown_when_cli_fails(monkeypatch, fresh):
         lambda command, **kw: subprocess.CompletedProcess(command, 3, "", "boom"),
     )
     assert module.antigravity_usage({"HOME": "/h"}) == ("unknown", {})
+
+
+def test_usage_read_in_flight_during_forget_is_not_cached(monkeypatch, fresh):
+    # 换席位时正在用旧席位令牌读的 /usage，读完不能按同一个 HOME 写回缓存。
+    started, release = threading.Event(), threading.Event()
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        if len(calls) == 1:
+            started.set()
+            assert release.wait(5)
+        body = '{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[]}}}'
+        return subprocess.CompletedProcess(command, 0, body, "")
+
+    monkeypatch.setattr(module.subprocess, "run", run)
+    results = []
+    reader = threading.Thread(
+        target=lambda: results.append(module.antigravity_usage({"HOME": "/h"}))
+    )
+    reader.start()
+    assert started.wait(5)
+    module.forget_antigravity_usage()
+    release.set()
+    reader.join(5)
+    assert results == [("ready", {"groups": []})]  # 调用方照样拿到结果
+    assert "/h" not in module._antigravity_usage
+    module.antigravity_usage({"HOME": "/h"})
+    assert len(calls) == 2
 
 
 def test_account_reads_active_google_account(tmp_path):

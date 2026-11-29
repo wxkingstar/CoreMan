@@ -21,6 +21,8 @@ def cli_binary(provider: str) -> str:
 ANTIGRAVITY_TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token"
 ANTIGRAVITY_USAGE_TTL = 300.0
 _antigravity_usage: dict[str, tuple[float, str, dict]] = {}
+# 每次丢缓存加一：读之前记下，读完已变了说明中途换过席位，结果不写回缓存。
+_antigravity_usage_epoch = 0
 
 
 def antigravity_usage(
@@ -36,6 +38,7 @@ def antigravity_usage(
     cached = _antigravity_usage.get(key)
     if cached and time.monotonic() - cached[0] < max_age:
         return cached[1], cached[2]
+    epoch = _antigravity_usage_epoch
     login, data, output = "unknown", {}, ""
     try:
         proc = subprocess.run(
@@ -66,12 +69,15 @@ def antigravity_usage(
         pass
     if login != "ready" and "authentication required" in output.lower():
         login = "required"
-    _antigravity_usage[key] = (time.monotonic(), login, data)
+    if epoch == _antigravity_usage_epoch:
+        _antigravity_usage[key] = (time.monotonic(), login, data)
     return login, data
 
 
 def forget_antigravity_usage() -> None:
     """登录或换席位之后，丢掉缓存的登录状态。"""
+    global _antigravity_usage_epoch
+    _antigravity_usage_epoch += 1
     _antigravity_usage.clear()
 
 
