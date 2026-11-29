@@ -7,12 +7,14 @@
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import is_assistant
-from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting
+from coreman.core.db.models import Bot, ChatSession, RelayServer, RuntimeNode, Setting
 from coreman.core.settings_store import SettingsStore
 
 SETTING_KEY = "session_state_mirror"
@@ -46,3 +48,21 @@ async def request_field(
     if not isinstance(capability, dict) or capability.get(RUNTIME_CAPABILITY) is not True:
         return None
     return {"ttl_hours": int(await store.get("session_ttl_hours", default=72))}
+
+
+async def mirrored_sessions(
+    session: AsyncSession, bot_id: uuid.UUID, backend: str
+) -> set[uuid.UUID]:
+    """这位员工在这种后端上，哪些 relay 会话的最近一轮由节点确认做了状态镜像。
+
+    只看平台自己记的（ChatSession.mirrored_session_id），不问节点：节点确认的是「这一轮结束后会
+    镜像」，镜像没做成时节点恢复前自己认得出来、退回文本续接。
+    """
+    rows = await session.scalars(
+        select(ChatSession.relay_session_id).where(
+            ChatSession.bot_id == bot_id,
+            ChatSession.backend == backend,
+            ChatSession.mirrored_session_id == ChatSession.relay_session_id,
+        )
+    )
+    return set(rows)

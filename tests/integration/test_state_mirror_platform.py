@@ -2,12 +2,15 @@
 
 from types import SimpleNamespace
 
+import pytest
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.db.models import RelayServer, RuntimeNode, Setting
+from coreman.core.db.models import ChatSession, RelayServer, RuntimeNode, Setting
 from coreman.core.db.session import make_session_factory
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.settings_store import SettingsStore
+from tests.fakes import fake_relay
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.test_chat_handler import chat_task, run
 from tests.integration.worker_helpers import seed_bot
@@ -119,3 +122,76 @@ def test_sandboxed_requests_never_carry_the_field() -> None:
         **base, state_mirror={"ttl_hours": 72}, sandbox=True, transcript={"transfer": "t"}
     ).to_body()
     assert "state_mirror" not in sandboxed
+
+
+def mirrored_scenario(monkeypatch: pytest.MonkeyPatch, *, acknowledged: bool) -> None:
+    """节点在流的第一帧里说明这一轮会不会镜像（守护进程加的 x_runtime 帧）。"""
+    runtime = {"seat_id": "default", **({"state_mirror": True} if acknowledged else {})}
+    first = fake_relay._chunk(None, usage=None, extra={"x_runtime": runtime})
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS, "observed", lambda: [first, *fake_relay.SCENARIOS["normal"]()]
+    )
+
+
+async def test_acknowledged_turn_marks_the_session_as_mirrored_and_a_later_plain_turn_clears_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    fake = FakeRelay("observed")
+
+    async def row() -> ChatSession:
+        found = await db_session.scalar(
+            select(ChatSession)
+            .where(ChatSession.bot_id == bot.id)
+            .execution_options(populate_existing=True)
+        )
+        assert found is not None
+        return found
+
+    mirrored_scenario(monkeypatch, acknowledged=True)
+    await run(db_engine, await chat_task(db_session, bot, "第一问"), fake)
+    first = await row()
+    assert first.mirrored_session_id == first.relay_session_id
+    assert await state_mirror.mirrored_sessions(db_session, bot.id, "claude") == {
+        first.relay_session_id
+    }
+    assert await state_mirror.mirrored_sessions(db_session, bot.id, "codex") == set()
+
+    # 之后的一轮节点没有确认（开关关了、换到了没升级的节点）：不再算有镜像。
+    mirrored_scenario(monkeypatch, acknowledged=False)
+    await run(db_engine, await chat_task(db_session, bot, "第二问"), fake)
+    assert (await row()).mirrored_session_id is None
+    assert await state_mirror.mirrored_sessions(db_session, bot.id, "claude") == set()
+
+
+async def test_renewed_session_is_not_counted_as_mirrored(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.chat import sessions
+
+    bot, _, _ = await seed_bot(db_session)
+    mirrored_scenario(monkeypatch, acknowledged=True)
+    await run(db_engine, await chat_task(db_session, bot, "第一问"), FakeRelay("observed"))
+    # 换运行时带不走原生会话：会话键换了新的 relay 会话，旧会话的记号自然对不上。
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep=set())
+    await db_session.commit()
+
+    assert await state_mirror.mirrored_sessions(db_session, bot.id, "claude") == set()
+
+
+async def test_a_failure_to_record_never_fails_the_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.chat import sessions
+
+    async def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sessions, "note_state_mirror", broken)
+    bot, _, _ = await seed_bot(db_session)
+    mirrored_scenario(monkeypatch, acknowledged=True)
+    task = await chat_task(db_session, bot, "第一问")
+    await run(db_engine, task, FakeRelay("observed"))
+
+    await db_session.refresh(task)
+    assert task.status == "succeeded"

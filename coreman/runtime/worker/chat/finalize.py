@@ -476,6 +476,21 @@ class FinalizeStage(ChatStageBase):
                     session_key=intake.session_key,
                     relay_session_id=pre.info.relay_session_id,
                 )
+            # 这一轮有没有被节点确认做状态镜像：和上一轮不一样才写（开关关着时两边都是否，不写）。
+            # 沙箱里的帧不可信，按没有算。记不上不能影响这一轮的收尾，所以单独放进保存点。
+            mirrored = out.state_mirrored and not sandboxed
+            if owned and mirrored != pre.info.state_mirrored:
+                try:
+                    async with session.begin_nested():
+                        await sessions.note_state_mirror(
+                            session,
+                            bot_id=intake.bot.id,
+                            session_key=intake.session_key,
+                            relay_session_id=pre.info.relay_session_id,
+                            mirrored=mirrored,
+                        )
+                except Exception:
+                    ctx.log.warning("state_mirror_note_failed", exc_info=True)
             await session.commit()
         if not owned:
             ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)

@@ -138,6 +138,8 @@ class RuntimeObservationEvent:
     """Node-attested driver generation, not a provider's user-visible output."""
 
     seat_id: str
+    # 节点确认这一轮结束后会把会话状态镜像到工作目录（`x_runtime.state_mirror`）。
+    state_mirror: bool = False
 
 
 @dataclass(frozen=True)
@@ -325,7 +327,7 @@ class SseParser:
         if isinstance(runtime, dict):
             seat = runtime.get("seat_id")
             if isinstance(seat, str) and re.fullmatch(r"default|[a-f0-9]{12}", seat):
-                out.append(RuntimeObservationEvent(seat))
+                out.append(RuntimeObservationEvent(seat, runtime.get("state_mirror") is True))
             out.extend(_runtime_events(runtime))
         model = chunk.get("x_actual_model")
         if isinstance(model, str) and re.fullmatch(r"[A-Za-z0-9._:/-]{1,150}", model):
