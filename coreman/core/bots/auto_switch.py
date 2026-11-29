@@ -44,6 +44,9 @@ _RANK = {"ok": 0, "unknown": 1, "tight": 2, "exhausted": 3}
 OBSERVE_EVERY = timedelta(minutes=10)
 # 记录里保留方案的前几项。
 PLAN_KEPT = 20
+# 不自动换席位的 AI：Antigravity 换席位是对调正在跑的对话也在用的令牌文件，跑着的 agy 会不会
+# 把刷新的令牌写回去还没实测，自动切换偏偏在有对话时发生；它的员工只换到别的实例。
+NO_AUTO_SEAT_PROVIDERS = frozenset({"antigravity"})
 
 
 async def mode(store: SettingsStore) -> str:
@@ -190,7 +193,12 @@ async def plan_switch(
     out: list[Candidate] = []
     current_account = accounts.seat_ref(here, provider, None).account
     cap = ((here.capabilities or {}).get(provider) or {}) if here is not None else {}
-    if here is not None and usable(here) and cap.get("seat_switch_v1") is True:
+    if (
+        here is not None
+        and usable(here)
+        and cap.get("seat_switch_v1") is True
+        and provider not in NO_AUTO_SEAT_PROVIDERS
+    ):
         for seat in cap.get("seats") or []:
             if not isinstance(seat, dict) or seat.get("active") or seat.get("login") != "ready":
                 continue
