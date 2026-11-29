@@ -73,6 +73,40 @@ async def test_create_merge_and_team_rule(db_engine: AsyncEngine) -> None:
         assert ud.is_primary is True
 
 
+async def test_default_team_only_for_new_members_without_rule(db_engine: AsyncEngine) -> None:
+    factory = make_session_factory(db_engine)
+    async with factory() as s:
+        backend = Team(slug="backend", name_zh="服务端")
+        fallback = Team(slug="everyone", name_zh="全员", is_default=True)
+        s.add_all([backend, fallback])
+        await s.flush()
+        s.add(TeamRule(team_id=backend.id, dept_path_contains="服务端"))
+        s.add(User(display_name="老账号", email="old@example.com", source="sync"))
+        await s.commit()
+    svc = ContactSyncService(factory)
+    await svc.apply(
+        _dir(
+            [
+                _user("zhangsan", "张三", "3"),
+                _user("lisi", "李四", "2"),
+                _user("old", "老账号", "2", email="old@example.com"),
+            ]
+        )
+    )
+    async with factory() as s:
+        teams = {u.display_name: u.team_id for u in (await s.execute(select(User))).scalars()}
+    # 命中规则的按规则；没命中的新成员进默认团队；已有成员不动
+    assert teams == {"张三": backend.id, "李四": fallback.id, "老账号": None}
+
+    async with factory() as s:
+        (await s.get(Team, fallback.id)).enabled = False  # type: ignore[union-attr]
+        await s.commit()
+    await svc.merge_one("wecom", _user("wangwu", "王五", "2"))
+    async with factory() as s:
+        ww = (await s.execute(select(User).where(User.display_name == "王五"))).scalar_one()
+    assert ww.team_id is None  # 默认团队停用后不再分配
+
+
 async def test_manual_fields_and_login_name_conflict(db_engine: AsyncEngine) -> None:
     factory = make_session_factory(db_engine)
     svc = ContactSyncService(factory)

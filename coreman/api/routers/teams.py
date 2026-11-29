@@ -7,7 +7,7 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, current_user, get_session
@@ -28,6 +28,7 @@ class TeamIn(BaseModel):
     name_en: str | None = Field(default=None, max_length=100)
     sort_order: int = 0
     enabled: bool = True
+    is_default: bool = False
 
 
 class RuleIn(BaseModel):
@@ -68,6 +69,7 @@ async def _out(session: AsyncSession, team: Team) -> dict[str, Any]:
         "name_en": team.name_en,
         "sort_order": team.sort_order,
         "enabled": team.enabled,
+        "is_default": team.is_default,
         "member_count": count,
         "rules": [_rule_out(r) for r in rules],
     }
@@ -78,6 +80,14 @@ async def _load(session: AsyncSession, team_id: uuid.UUID) -> Team:
     if team is None:
         raise not_found("团队不存在")
     return team
+
+
+async def _clear_other_defaults(session: AsyncSession, keep: uuid.UUID | None) -> None:
+    """默认团队至多一个：设新的默认前先把其余团队的标记清掉（部分唯一索引兜底）。"""
+    stmt = update(Team).where(Team.is_default.is_(True)).values(is_default=False)
+    if keep is not None:
+        stmt = stmt.where(Team.id != keep)
+    await session.execute(stmt)
 
 
 @router.get("")
@@ -99,6 +109,8 @@ async def create_team(
 ) -> dict[str, Any]:
     if (await session.execute(select(Team.id).where(Team.slug == body.slug))).first():
         raise ApiError(409, 409, "slug 已存在")
+    if body.is_default:
+        await _clear_other_defaults(session, None)
     team = Team(**body.model_dump())
     session.add(team)
     await session.flush()
@@ -126,6 +138,8 @@ async def update_team(
 ) -> dict[str, Any]:
     team = await _load(session, team_id)
     before = {k: getattr(team, k) for k in body.model_dump()}
+    if body.is_default and not team.is_default:
+        await _clear_other_defaults(session, team.id)
     for k, v in body.model_dump().items():
         setattr(team, k, v)
     await record_audit(
@@ -165,6 +179,7 @@ async def delete_team(
         "name_en": team.name_en,
         "sort_order": team.sort_order,
         "enabled": team.enabled,
+        "is_default": team.is_default,
     }
     await session.delete(team)
     await record_audit(
