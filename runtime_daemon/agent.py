@@ -291,6 +291,10 @@ class Agent:
         """本实例处于后台阶段的会话（进程长驻、后台任务还在跑）；由运行时守护进程提供。"""
         return []
 
+    def state_mirror_idle(self, working_dir: str, timeout: float) -> bool:
+        """等这个工作目录里刚结束的轮次把会话状态镜像完（见 state_mirror）；由守护进程提供。"""
+        return True
+
     def project_dir_for(self, path: Path) -> Path:
         """Claude Code 按目录存会话与记忆的位置：路径里非字母数字的字符都换成 -。"""
         base = (self.home / ".claude/projects").resolve()
@@ -586,6 +590,22 @@ class Agent:
                     }
                 )
         return {"success": True, "files": files, "skipped": skipped}
+
+    def session_mirror_status(self, data: dict) -> dict:
+        """这些会话在工作目录里的镜像情况（见 state_mirror.status）。"""
+        from . import state_mirror
+
+        working_dir = str(data.get("working_dir") or "")
+        wanted = data.get("sessions")
+        if (
+            not isinstance(wanted, list)
+            or len(wanted) > 500
+            or any(not isinstance(sid, str) or not SESSION_ID.fullmatch(sid) for sid in wanted)
+        ):
+            raise OperationError("会话列表无效")
+        # 刚结束的那一轮可能还在镜像：等它落好再看。
+        self.state_mirror_idle(working_dir, state_mirror.IDLE_WAIT)
+        return {"success": True, **state_mirror.status(self, working_dir, wanted)}
 
     def session_read(self, data: dict) -> dict:
         path = self.session_path(
@@ -1400,6 +1420,8 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 能报告各会话的镜像是否与本机一致（session-mirror-status），一致的不用再逐个搬。
+                "session_mirror": 1 if self.provider in ("claude", "codex", "opencode") else 0,
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
@@ -1453,11 +1475,18 @@ class Agent:
                 return self.pull(data)
             if kind == "install-skill":
                 return self.install_skill(data)
-            if kind in {"session-export", "session-read", "session-import"}:
+            if kind in {
+                "session-export",
+                "session-read",
+                "session-import",
+                "session-mirror-status",
+            }:
                 from .workspace import Workspace
 
                 # 只为本员工自己的工作目录读写会话。
                 Workspace(self, data)
+                if kind == "session-mirror-status":
+                    return self.session_mirror_status(data)
                 if kind == "session-export":
                     return self.session_export(data)
                 if kind == "session-read":

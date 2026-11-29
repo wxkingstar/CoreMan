@@ -2,6 +2,8 @@
 
 import json
 import os
+import threading
+import time
 import uuid
 
 import pytest
@@ -238,3 +240,254 @@ def test_linked_state_directory_is_refused(agent, tmp_path):
     with pytest.raises(OperationError):
         state_mirror.mirror(agent, "one", sid)
     assert list(outside.iterdir()) == []
+
+
+# ---- 恢复 ----
+
+
+def two_instances(tmp_path):
+    a, b = make_agent(tmp_path, "a"), make_agent(tmp_path, "b")
+    (a.root / "one").mkdir()
+    return a, b
+
+
+def test_restore_when_the_session_is_missing_locally(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    native = claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    restored = b.claude_project_dir("one") / f"{sid}.jsonl"
+    assert restored.read_bytes() == native.read_bytes()
+    assert restored.stat().st_mode & 0o777 == 0o600
+    assert (b.claude_project_dir("one") / sid / "subagents/a.jsonl").exists()
+    assert (b.sessions_dir / sid / "claude_usage.json").read_text() == '{"input": 1}'
+    # 已经和镜像一样新：再来一次什么都不做。
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+
+def test_restore_is_skipped_when_the_local_session_is_newer(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, "old\n")
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, "old\nand newer turns on this instance\n")
+    (b.sessions_dir / sid / "claude_usage.json").write_text('{"input": 2}')
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert local.read_text() == "old\nand newer turns on this instance\n"
+    assert (b.sessions_dir / sid / "claude_usage.json").read_text() == '{"input": 2}'
+
+
+def test_restore_replaces_a_shorter_local_session_and_its_baseline(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    local = claude_session(b, sid, "old\n")
+    (b.sessions_dir / sid / "claude_usage.json").write_text('{"input": 0}')
+    native = claude_session(a, sid, "old\nturns that happened on the other instance\n")
+    state_mirror.mirror(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    assert local.read_bytes() == native.read_bytes()
+    assert (b.sessions_dir / sid / "claude_usage.json").read_text() == '{"input": 1}'
+
+
+def test_restore_copies_only_the_bytes_the_manifest_lists(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    native = claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    # 之后的一轮镜像到一半：副本比清单长，多出来的半行不能恢复出去。
+    with (folder_of(a, sid) / f"files/project/{sid}.jsonl").open("ab") as f:
+        f.write(b'{"type":"assis')
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    assert (b.claude_project_dir("one") / f"{sid}.jsonl").read_bytes() == native.read_bytes()
+
+
+def test_own_open_mark_means_the_local_session_is_the_newest(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, "old\n")
+    state_mirror.mirror(a, "one", sid)
+    # b 上跑过一轮（标记是它的）、镜像没做成，本机的原生文件又没了：不拿旧镜像盖回来。
+    state_mirror.mark_open(b, "one", sid)
+    assert state_mirror.restore(b, "one", sid, wait=0) == "none"
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_stale_mirror_is_left_alone_when_the_platform_sent_a_text_fallback(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    native = claude_session(a, sid, "old\n")
+    state_mirror.mirror(a, "one", sid)
+    # a 上又开了一轮，它的镜像一直没落好：清单比实际的会话旧。
+    state_mirror.mark_open(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=0) == "stale"
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+    # 没有续接文本可用：恢复到清单为止，总比从空会话开始强。
+    assert state_mirror.restore(b, "one", sid, has_fallback=False, wait=0) == "restored"
+    assert (b.claude_project_dir("one") / f"{sid}.jsonl").read_bytes() == native.read_bytes()
+
+
+def test_stale_mirror_still_replaces_an_older_local_session(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    local = claude_session(b, sid, "old\n")
+    claude_session(a, sid, "old\nnewer\n")
+    state_mirror.mirror(a, "one", sid)
+    state_mirror.mark_open(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=0) == "restored"
+    assert local.read_text() == "old\nnewer\n"
+
+
+def test_restore_waits_for_another_instance_to_finish_mirroring(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    native = claude_session(a, sid)
+    state_mirror.mark_open(a, "one", sid)
+    # a 的镜像稍后才落好。
+    timer = threading.Timer(0.3, lambda: state_mirror.mirror(a, "one", sid))
+    timer.start()
+    started = time.monotonic()
+    try:
+        assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "restored"
+    finally:
+        timer.join()
+    assert time.monotonic() - started < 4
+    assert (b.claude_project_dir("one") / f"{sid}.jsonl").read_bytes() == native.read_bytes()
+
+
+def test_manifest_cannot_point_at_another_session(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid, victim = str(uuid.uuid4()), str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    folder = folder_of(a, sid)
+    manifest = json.loads((folder / "manifest.json").read_text())
+    planted = folder / f"files/relay/{victim}/claude_usage.json"
+    planted.parent.mkdir(parents=True)
+    planted.write_text("{}")
+    manifest["files"].append({"area": "relay", "path": f"{victim}/claude_usage.json", "size": 2})
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / victim).exists()
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_codex_session_is_restored_with_its_binding(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    a = make_agent(tmp_path, "a", provider="codex")
+    b = make_agent(tmp_path, "b", provider="codex")
+    (a.root / "one").mkdir()
+    sid = str(uuid.uuid4())
+    rollout = codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    rel = rollout.relative_to(a.codex_sessions_dir())
+    assert (b.codex_sessions_dir() / rel).read_bytes() == rollout.read_bytes()
+    assert (b.sessions_dir / sid / "codex_thread.txt").read_text() == (
+        a.sessions_dir / sid / "codex_thread.txt"
+    ).read_text()
+    assert b.codex_rollout(sid) == b.codex_sessions_dir() / rel
+
+
+def test_opencode_export_is_handed_to_the_driver_of_another_instance(tmp_path, monkeypatch):
+    fake_opencode(tmp_path, monkeypatch)
+    a = make_agent(tmp_path, "a", provider="opencode")
+    b = make_agent(tmp_path, "b", provider="opencode")
+    (a.root / "one").mkdir()
+    sid = str(uuid.uuid4())
+    (a.sessions_dir / sid).mkdir(parents=True)
+    (a.sessions_dir / sid / "opencode_session.txt").write_text("ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    # 写镜像的实例自己不用恢复。
+    assert state_mirror.restore(a, "one", sid) == "none"
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    assert (b.sessions_dir / sid / "opencode_session.txt").read_text() == "ses_abc1234567"
+    # 驱动下一轮续聊前会导入这份导出（见驱动的 importCarried）。
+    assert (b.sessions_dir / sid / "opencode_import.json").exists()
+
+
+def test_backends_without_mirrors_are_never_restored(tmp_path):
+    agent = make_agent(tmp_path, provider="antigravity")
+    (agent.root / "one").mkdir()
+    planted = agent.root / "one" / STATE_DIR / "antigravity" / str(uuid.uuid4())
+    planted.mkdir(parents=True)
+    (planted / "manifest.json").write_text('{"files": []}')
+    assert state_mirror.restore(agent, "one", planted.name) == "none"
+
+
+# ---- 查询与清理 ----
+
+
+def test_status_tells_current_mirrors_from_available_ones(tmp_path):
+    a, b = two_instances(tmp_path)
+    current, grown, open_turn, missing = (str(uuid.uuid4()) for _ in range(4))
+    for sid in (current, grown, open_turn):
+        claude_session(a, sid)
+        state_mirror.mirror(a, "one", sid)
+    with (a.claude_project_dir("one") / f"{grown}.jsonl").open("a") as f:
+        f.write("后台任务又写了一段\n")
+    state_mirror.mark_open(a, "one", open_turn)
+
+    result = a.dispatch(
+        {
+            "type": "session-mirror-status",
+            "working_dir": "one",
+            "bot_id": "b1",
+            "sessions": [current, grown, open_turn, missing],
+        }
+    )
+
+    assert result["success"] is True
+    assert result["current"] == [current]
+    assert result["available"] == [current, grown]
+    # 别的实例看得到这份目录：镜像可用，但它本机没有这些会话，谈不上一致。
+    other = state_mirror.status(b, "one", [current, grown, open_turn, missing])
+    assert other == {"current": [], "available": [current, grown]}
+    with pytest.raises(OperationError):
+        a.dispatch(
+            {
+                "type": "session-mirror-status",
+                "working_dir": "one",
+                "bot_id": "b1",
+                "sessions": ["../x"],
+            }
+        )
+
+
+def test_ping_reports_whether_sessions_can_be_mirrored(tmp_path):
+    assert make_agent(tmp_path).dispatch({"type": "ping"})["session_mirror"] == 1
+    other = make_agent(tmp_path, provider="antigravity")
+    assert other.dispatch({"type": "ping"})["session_mirror"] == 0
+
+
+def test_prune_removes_mirrors_idle_longer_than_the_session_ttl(agent):
+    fresh, idle = str(uuid.uuid4()), str(uuid.uuid4())
+    for sid in (fresh, idle):
+        claude_session(agent, sid)
+        state_mirror.mirror(agent, "one", sid)
+    old = time.time() - 73 * 3600
+    for path in (folder_of(agent, idle), folder_of(agent, idle) / "manifest.json"):
+        os.utime(path, (old, old))
+    stray = agent.root / "one" / STATE_DIR / "claude" / "not-a-session"
+    stray.mkdir()
+    os.utime(stray, (old, old))
+
+    assert state_mirror.prune(agent.root / "one", 72) == 1
+
+    assert folder_of(agent, fresh).exists() and not folder_of(agent, idle).exists()
+    assert stray.exists()
