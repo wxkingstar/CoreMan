@@ -40,6 +40,9 @@ DIRECT_MAX_TOTAL = 32 * 1024**3
 DIRECT_PACK_LIMIT = DIRECT_MAX_TOTAL + DIRECT_MAX_FILES * 1024 + CHUNK
 # 换机暂存目录超过这个时长还在，一定是中断的迁移留下的（单次迁移最长 30 分钟）。
 STALE_STAGE = 6 * 3600
+# 哈希缓存的条数上限。增量同步两遍之间靠它免去重算，按直连的文件数上限放宽。
+DIGEST_LIMIT = 20000
+DELTA_DIGEST_LIMIT = 250000
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 PROBE_TOKEN = re.compile(r"[0-9a-f]{32}")
 MARKER = ".coreman-workspace.json"
@@ -47,6 +50,9 @@ MARKER = ".coreman-workspace.json"
 MEMORY_DIR = ".coreman-memory"
 # 会话状态镜像（见 state_mirror.py）：每个 relay 会话的原生文件在工作目录里留的一份副本。
 STATE_DIR = ".coreman-state"
+# 开发模式的 worktree（worktree.py 的 DIRECTORY；那边会反向导入本模块，这里不 import）。
+# 平时换机复制不带，增量同步（delta）时带上，目标节点再用 git worktree repair 改成新路径。
+WORKTREES_DIR = ".coreman-worktrees"
 EXCLUDED = {
     ".git",
     ".ssh",
@@ -339,9 +345,10 @@ def secret_name(name):
     )
 
 
-def forbidden(name, transfer=False, state=False):
+def forbidden(name, transfer=False, state=False, delta=False):
     """transfer=True 用于换机复制：.git 随工作目录一起迁移，文件管理里仍然看不到它。
     再加 state=True（平台要求带上会话状态镜像）时，放行工作目录顶层的 .coreman-state/。
+    再加 delta=True（增量同步）时，放行工作目录顶层的 .coreman-worktrees/。
 
     换机复制不在这里按凭据名拦：源节点上由 Workspace.shareable 判断，被 Git 跟踪的照常带走
     （内容本来就在随迁的 .git 里，如多语言包 messages/en/auth.json、.env.example）。
@@ -352,6 +359,8 @@ def forbidden(name, transfer=False, state=False):
         return True
     if transfer and state and parts[:1] == (STATE_DIR,):
         # 只放行顶层这一个目录名：它里面的路径照常检查。
+        parts = parts[1:]
+    if transfer and delta and parts[:1] == (WORKTREES_DIR,):
         parts = parts[1:]
     return any(
         (p in EXCLUDED and not (transfer and p == ".git")) or p.startswith(".coreman-")
@@ -367,12 +376,12 @@ def digest(path):
     return h.hexdigest()
 
 
-def cached_digest(cache, path):
+def cached_digest(cache, path, limit=None):
     """换机按块读取时每块都要带整文件哈希；按 inode、大小与修改时间缓存，大文件不再每块重算。"""
     st = path.stat()
     key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
     if key not in cache:
-        if len(cache) > 20000:
+        if len(cache) > (DIGEST_LIMIT if limit is None else limit):
             cache.clear()
         cache[key] = digest(path)
     return cache[key]
@@ -602,6 +611,8 @@ class Workspace:
         self.checked_repos = set()
         # 平台要求换机复制带上会话状态镜像（.coreman-state/）；两端都报 workspace_state 时才会传。
         self.state = data.get("state_mirror") is True
+        # 增量同步（两端都报 workspace_delta 时平台才会传）：带上开发模式的 worktree。
+        self.delta_mode = data.get("delta") is True
         self.bot = str(data.get("bot_id") or "")
         if not self.bot:
             raise self.error("缺少员工标识")
@@ -618,14 +629,18 @@ class Workspace:
         if not isinstance(name, str) or "\x00" in name or "\\" in name:
             raise self.error("文件路径无效")
         p = PurePosixPath(name)
-        if p.is_absolute() or ".." in p.parts or forbidden(name, transfer, self.state):
+        if (
+            p.is_absolute()
+            or ".." in p.parts
+            or forbidden(name, transfer, self.state, self.delta_mode)
+        ):
             raise self.error("该文件路径不允许访问")
         target = root / p
         resolved = target.resolve()
         if not resolved.is_relative_to(root.resolve()):
             raise self.error("文件超出工作目录")
         rel = resolved.relative_to(root.resolve()).as_posix()
-        if forbidden(rel, transfer, self.state):
+        if forbidden(rel, transfer, self.state, self.delta_mode):
             raise self.error("链接目标不允许访问")
         # 源节点读工作目录本身时，凭据名文件只放行被 Git 跟踪的；目标节点写的是暂存目录。
         if transfer and root == self.root and not self.shareable(rel):
@@ -922,7 +937,7 @@ class Workspace:
         git=True 时，有远端、能在目标节点重新克隆的仓库只带描述（远端、分支、未推送提交的 bundle），
         仓库里与 HEAD 一致的已跟踪文件不进清单，由目标节点克隆还原；expand 里的仓库仍整仓复制。
         """
-        git_aware = self.data.get("git") is True
+        git_aware = self.data.get("git") is True and not self.delta_mode
         expand = self.data.get("expand") or []
         if not isinstance(expand, list):
             raise self.error("迁移参数无效")
@@ -942,7 +957,7 @@ class Workspace:
             for name in list(dirs) + files:
                 path = here / name
                 rel = path.relative_to(self.root).as_posix()
-                if forbidden(rel, transfer=True) or not self.shareable(rel):
+                if forbidden(rel, True, False, self.delta_mode) or not self.shareable(rel):
                     excluded.append(rel)
                     if name in dirs:
                         dirs.remove(name)
@@ -959,7 +974,10 @@ class Workspace:
                         os.path.isabs(link)
                         or not path.resolve().is_relative_to(self.root)
                         or forbidden(
-                            path.resolve().relative_to(self.root).as_posix(), transfer=True
+                            path.resolve().relative_to(self.root).as_posix(),
+                            True,
+                            False,
+                            self.delta_mode,
                         )
                         or not self.shareable(path.resolve().relative_to(self.root).as_posix())
                     ):
@@ -967,16 +985,28 @@ class Workspace:
                         continue
                     manifest.append({"path": rel, "link": link})
                 elif path.is_file():
-                    size = path.stat().st_size
-                    total += size
-                    manifest.append(
-                        {
+                    try:
+                        size = path.stat().st_size
+                        entry = {
                             "path": rel,
                             "size": size,
-                            "hash": cached_digest(self.agent.digests, path),
+                            "hash": cached_digest(
+                                self.agent.digests,
+                                path,
+                                DELTA_DIGEST_LIMIT if self.delta_mode else None,
+                            ),
                             "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
+                            # 修改时间只随增量同步的清单带着（给人排查用），判断一律看哈希。
+                            **({"mtime": int(path.stat().st_mtime)} if self.delta_mode else {}),
                         }
-                    )
+                    except OSError:
+                        # 预同步（增量同步带 tolerant）时员工还在干活：列出来之后才删掉、挪走的
+                        # 文件跳过，隔离之后那一遍再看。别的时候照旧报错。
+                        if not (self.delta_mode and self.data.get("tolerant") is True):
+                            raise
+                        continue
+                    total += size
+                    manifest.append(entry)
                 elif name in files:
                     excluded.append(rel)
                 if (len(manifest) > max_files or total > max_total) and self.direct_limits():
@@ -1284,7 +1314,9 @@ class Workspace:
                 if (
                     os.path.isabs(link)
                     or not target.is_relative_to(root.resolve())
-                    or forbidden(target.relative_to(root.resolve()).as_posix(), transfer=True)
+                    or forbidden(
+                        target.relative_to(root.resolve()).as_posix(), True, False, self.delta_mode
+                    )
                 ):
                     raise self.error("迁移链接越界")
             else:

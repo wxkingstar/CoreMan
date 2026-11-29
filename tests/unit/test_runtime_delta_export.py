@@ -1,0 +1,159 @@
+"""增量同步（源节点一侧）：workspace-export 带 delta 时的清单。"""
+
+import pytest
+
+import runtime_daemon.workspace as workspace_module
+from runtime_daemon import state_mirror, worktree
+from runtime_daemon.agent import OperationError
+from tests.unit.runtime_delta_helpers import call, git, make_agent
+
+# 任务开始时这个名字还没有：按属性取，每条测试各自失败，而不是整个文件收集不了。
+WORKTREES = ".coreman-worktrees"
+
+
+@pytest.fixture
+def agent(tmp_path):
+    return make_agent(tmp_path)
+
+
+@pytest.fixture
+def source(agent):
+    """一个有几样东西的源目录 one。"""
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "keep.txt").write_text("same\n")
+    (one / "docs").mkdir()
+    (one / "docs/a.md").write_text("a\n")
+    (one / "latest").symlink_to("keep.txt")
+    return one
+
+
+def test_worktree_directory_name_matches_the_dev_mode_module():
+    assert workspace_module.WORKTREES_DIR == worktree.DIRECTORY == WORKTREES
+
+
+def test_export_without_the_flag_is_unchanged(agent, source):
+    """开关关着时平台不带 delta：清单没有 mtime，开发模式的 worktree 照旧不带。"""
+    (source / WORKTREES / "s1").mkdir(parents=True)
+    (source / WORKTREES / "s1/file.txt").write_text("x\n")
+    export = call(agent, "export", "one")
+    assert not any("mtime" in entry for entry in export["manifest"])
+    assert not any(entry["path"].startswith(WORKTREES) for entry in export["manifest"])
+    assert sorted(entry["path"] for entry in export["manifest"]) == [
+        ".claude/skills",
+        ".gitignore",
+        "AGENTS.md",
+        "CLAUDE.md",
+        "docs/a.md",
+        "keep.txt",
+        "latest",
+    ]
+
+
+def test_delta_export_lists_everything_that_travels(agent, source):
+    (source / WORKTREES / "s1").mkdir(parents=True)
+    (source / WORKTREES / "s1/file.txt").write_text("x\n")
+    (source / "node_modules").mkdir()
+    (source / "node_modules/dep.js").write_text("deps stay\n")
+    (source / ".env").write_text("TOKEN=1\n")
+    (source / ".coreman-memory").mkdir(exist_ok=True)
+    (source / ".coreman-memory/MEMORY.md").write_text("memory goes through the platform\n")
+    (source / "docs/.coreman-x").write_text("daemon-private names never travel\n")
+    export = call(agent, "export", "one", delta=True, git=True)
+    paths = {entry["path"] for entry in export["manifest"]}
+    assert {"keep.txt", "docs/a.md", "latest", f"{WORKTREES}/s1/file.txt"} <= paths
+    assert not any(
+        p.startswith(("node_modules", ".env", ".coreman-memory", ".coreman-state")) for p in paths
+    )
+    assert "docs/.coreman-x" not in paths
+    files = [entry for entry in export["manifest"] if "link" not in entry]
+    assert all(isinstance(entry["mtime"], int) and len(entry["hash"]) == 64 for entry in files)
+    # 增量同步按文件比对，不走「目标重新克隆」那条路。
+    assert export["repos"] == []
+    assert "state_included" not in export
+
+
+def test_only_the_top_level_worktrees_directory_is_let_through(agent, source):
+    (source / "docs" / WORKTREES).mkdir()
+    (source / "docs" / WORKTREES / "inner.txt").write_text("not the dev-mode directory\n")
+    export = call(agent, "export", "one", delta=True)
+    assert not any(WORKTREES in entry["path"] for entry in export["manifest"])
+
+
+def test_delta_export_takes_a_git_repository_file_by_file(agent, source):
+    repo = source / "app"
+    git(source, "init", "-q", "-b", "main", str(repo))
+    (repo / "app.py").write_text("print(1)\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    git(repo, "remote", "add", "origin", "https://example.com/team/app.git")
+    export = call(agent, "export", "one", delta=True, git=True)
+    paths = {entry["path"] for entry in export["manifest"]}
+    assert "app/app.py" in paths and "app/.git/HEAD" in paths
+    assert export["repos"] == []
+
+
+def test_delta_export_carries_the_session_mirror_exactly_as_the_full_copy_does(
+    agent, source, monkeypatch
+):
+    """带 state_mirror 时镜像由原来那段代码挑（只带完整的会话镜像）：两种清单里它的部分一样。"""
+    sid = "11111111-1111-4111-8111-111111111111"
+    project = agent.claude_project_dir(str(source))
+    project.mkdir(parents=True, exist_ok=True)
+    (project / f"{sid}.jsonl").write_text('{"type":"user"}\n' * 3)
+    assert state_mirror.mirror(agent, str(source), sid) == "mirrored"
+    full = call(agent, "export", "one", state_mirror=True)
+    delta = call(agent, "export", "one", delta=True, state_mirror=True)
+    assert full["state_included"] is True and delta["state_included"] is True
+
+    def mirrored(export):
+        return sorted(
+            (entry["path"], entry["size"], entry["hash"])
+            for entry in export["manifest"]
+            if entry["path"].startswith(".coreman-state/")
+        )
+
+    assert mirrored(delta) == mirrored(full)
+    assert f".coreman-state/claude/{sid}/manifest.json" in {p for p, _, _ in mirrored(delta)}
+
+
+def test_presync_export_skips_a_file_that_vanishes_while_listing(agent, source, monkeypatch):
+    """预同步时员工还在干活：列出来之后才删掉的文件不让整个清单失败。别的时候照旧报错。"""
+    real = workspace_module.digest
+
+    def vanish(path):
+        if path.name == "a.md":
+            path.unlink()
+        return real(path)
+
+    monkeypatch.setattr(workspace_module, "digest", vanish)
+    agent.digests.clear()
+    export = call(agent, "export", "one", delta=True, tolerant=True)
+    paths = {entry["path"] for entry in export["manifest"]}
+    assert "docs/a.md" not in paths and "keep.txt" in paths
+    (source / "docs/a.md").write_text("a\n")
+    agent.digests.clear()
+    for flags in ({"delta": True}, {"tolerant": True}, {}):
+        with pytest.raises(OperationError, match="工作区操作失败"):
+            call(agent, "export", "one", **flags)
+        (source / "docs/a.md").write_text("a\n")
+        agent.digests.clear()
+
+
+def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
+    """两遍之间靠哈希缓存免重算：增量同步不按老路径那个小上限清缓存。"""
+    monkeypatch.setattr(workspace_module, "DIGEST_LIMIT", 2, raising=False)
+    hashed = []
+    real = workspace_module.digest
+    monkeypatch.setattr(workspace_module, "digest", lambda path: hashed.append(path) or real(path))
+    # 老路径还是原来的上限：超过就整个清掉重来。
+    agent.digests.clear()
+    call(agent, "export", "one")
+    assert len(hashed) > 3 and len(agent.digests) <= 3
+    agent.digests.clear()
+    hashed.clear()
+    call(agent, "export", "one", delta=True)
+    first = len(hashed)
+    assert first > 3 and len(agent.digests) == first
+    call(agent, "export", "one", delta=True)
+    assert len(hashed) == first  # 第二遍一个都不用重算
