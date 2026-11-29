@@ -17,6 +17,8 @@ def cli_binary(provider: str) -> str:
     return CLI_BINARY.get(provider, provider)
 
 
+# 登录令牌（JSON，带账号邮箱），相对 HOME；没有系统钥匙串时 CLI 把令牌存在这里（实测 1.5.19）。
+ANTIGRAVITY_TOKEN = ".gemini/antigravity-cli/antigravity-oauth-token"
 ANTIGRAVITY_USAGE_TTL = 300.0
 _antigravity_usage: dict[str, tuple[float, str, dict]] = {}
 
@@ -42,7 +44,12 @@ def antigravity_usage(
             capture_output=True,
             text=True,
             timeout=20,
-            env={**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true"},
+            # 只认令牌文件、不读系统钥匙串：席位靠对调这个文件切换，驱动里同样设置。
+            env={
+                **env,
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+            },
         )
         output = proc.stdout + proc.stderr
         body = json.loads(proc.stdout)
@@ -63,9 +70,21 @@ def antigravity_usage(
     return login, data
 
 
+def forget_antigravity_usage() -> None:
+    """登录或换席位之后，丢掉缓存的登录状态。"""
+    _antigravity_usage.clear()
+
+
 def antigravity_account(env: dict | None = None) -> str:
-    """Antigravity 当前登录的 Google 账号（~/.gemini/google_accounts.json 的 active）。"""
+    """Antigravity 当前登录的 Google 账号：令牌文件里的邮箱；令牌在钥匙串里的机器上
+    读 ~/.gemini/google_accounts.json 的 active。"""
     home = Path((os.environ if env is None else env).get("HOME") or Path.home())
+    try:
+        email = json.loads((home / ANTIGRAVITY_TOKEN).read_text()).get("id_token_email")
+        if email:
+            return str(email)[:255]
+    except (OSError, ValueError, AttributeError):
+        pass
     try:
         data = json.loads((home / ".gemini/google_accounts.json").read_text())
         return str(data.get("active") or "")[:255]
