@@ -192,6 +192,9 @@ def atomic_write(path: Path, content: str, *, durable: bool = False) -> None:
 class Agent:
     # 是否跑遍历所有工作目录的定时任务；助理专用实例关掉（见 daemon.RuntimeAgent）。
     workspace_jobs = True
+    # 是否接受增量同步（workspace-delta）；守护进程按 config.json 与实例类型定（见
+    # daemon.RuntimeAgent）。
+    delta_sync = True
 
     def __init__(
         self,

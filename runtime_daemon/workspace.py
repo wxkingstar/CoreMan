@@ -390,11 +390,15 @@ def cached_digest(cache, path, limit=None):
 class HashingReader:
     """打包时边读边算哈希：打进包里的字节必须正是导出清单记下的那份。"""
 
-    def __init__(self, f):
-        self.f, self.hash = f, hashlib.sha256()
+    def __init__(self, f, pad=False):
+        self.f, self.hash, self.pad = f, hashlib.sha256(), pad
 
     def read(self, size=-1):
         data = self.f.read(size)
+        if self.pad and 0 <= len(data) < size:
+            # 宽容模式（增量同步的预同步）：文件在打包途中变短了就补零凑够长度，包不坏；
+            # 哈希对不上，目标节点会丢掉这一份、留着旧的，等第二遍再补。
+            data += bytes(size - len(data))
         self.hash.update(data)
         return data
 
@@ -760,6 +764,8 @@ class Workspace:
             # 有标记但不属于本员工 = 其他员工的目录；没有标记的已有目录（如另一套机器人系统在用的）
             # 可以接管。
             "marked": marker.exists() or marker.is_symlink(),
+            # 被一遍还没收尾的增量同步动过（见 delta.mark_syncing）：内容半新半旧，不能直接拿来用。
+            "partial": self.owned() and bool(marker_data(self.root).get("syncing")),
             "workspace_protocol": 1,
         }
 
@@ -1423,19 +1429,28 @@ class Workspace:
         sweep_stages(self.root.parent)
         stage.mkdir(mode=0o700, parents=True, exist_ok=True)
         count = 0
+        # 宽容模式只用于增量同步的预同步：员工还在干活，打包途中改掉、删掉的文件跳过不算失败，
+        # 第二遍（隔离之后，不带这个参数）再补。
+        tolerant = self.delta_mode and self.data.get("tolerant") is True
         with tarfile.open(pack, "w:gz", compresslevel=PACK_LEVEL, format=tarfile.PAX_FORMAT) as tar:
             for entry in manifest:
                 if "link" in entry:
                     continue
                 info = tarfile.TarInfo(entry["path"])
                 info.size, info.mode = entry["size"], 0o600
-                with self.source_file(entry["path"]) as f:
-                    reader = HashingReader(f)
+                try:
+                    source = self.source_file(entry["path"])
+                except (OSError, self.error):
+                    if tolerant:
+                        continue
+                    raise
+                with source as f:
+                    reader = HashingReader(f, pad=tolerant)
                     try:
                         tar.addfile(info, reader)
                     except OSError as exc:  # 文件变短了：tarfile 读不够 size 个字节
                         raise self.error("源文件在复制时发生变化，请重试") from exc
-                if reader.hash.hexdigest() != entry["hash"]:
+                if reader.hash.hexdigest() != entry["hash"] and not tolerant:
                     raise self.error("源文件在复制时发生变化，请重试")
                 count += 1
         result = {"size": pack.stat().st_size, "hash": digest(pack), "files": count}
@@ -1541,10 +1556,28 @@ class Workspace:
                 with src, target.open("wb") as out:
                     shutil.copyfileobj(src, out, CHUNK)
                 done.add(member.name)
-        if len(done) != len(wanted):
+        # 增量同步的预同步（宽容模式）：源节点跳过了打包途中删掉的文件，包里可以少几项。
+        partial = "delta" in record and self.data.get("tolerant") is True
+        if len(done) != len(wanted) and not partial:
             raise mismatch
         pack.unlink()
         return {"extracted": len(done)}
+
+    def delta(self):
+        """增量同步（目标节点）：plan 拿源清单跟本目录比出要传、要删的；apply 把收到的落到位；
+        abort 丢掉没做完的那一遍留下的暂存目录。"""
+        from . import delta
+
+        action = self.data.get("action")
+        if action == "plan":
+            return delta.plan(self)
+        if action == "apply":
+            return delta.apply(self)
+        if action == "abort":
+            # 这一遍没做完：暂存目录不要了。目录名由本目录、员工与迁移标识算出，删不到别人的。
+            shutil.rmtree(self.stage(), ignore_errors=True)
+            return {"removed": True}
+        raise self.error("迁移参数无效")
 
     def install(self, files, replace=False):
         if self.root.exists() and not replace:
@@ -1806,6 +1839,7 @@ class Workspace:
             "git_diff",
             "probe",
             "remove",
+            "delta",
         }:
             raise self.error("不支持的工作区操作")
         try:
