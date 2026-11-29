@@ -322,6 +322,9 @@ async def test_ask_puts_both_answers_together(monkeypatch):
         (PROBE | {"root": None}, ()),
         (PROBE | {"interpreters": {PY: None}}, ("web/node_modules",)),
         (PROBE | {"interpreters": "yes"}, ("web/node_modules",)),
+        # 答得不成样子（列表里有不能哈希的项）：当作没有，不让切换失败。
+        (PROBE | {"present": [["x"], {"x": 1}, 3]}, ("web/node_modules", "api/.venv")),
+        (PROBE | {"present": "api/.venv"}, ("web/node_modules", "api/.venv")),
     ],
 )
 async def test_ask_decides_from_what_both_nodes_say(monkeypatch, probe, expected):
@@ -375,3 +378,67 @@ async def test_ask_is_bounded_in_time(monkeypatch):
     monkeypatch.setattr(workspace_env, "ASK_SECONDS", 0.01)
     # 外面再套一个宽松得多的时限：里面的时限失效时这条用例是失败，而不是挂住整个测试进程。
     assert await asyncio.wait_for(_ask(), 10) is None
+
+
+async def test_ask_decides_present_is_empty_for_a_malformed_answer(monkeypatch):
+    _nodes(
+        monkeypatch,
+        {("source", "scan"): SCAN, ("target", "probe"): PROBE | {"present": [["x"], {"x": 1}]}},
+    )
+    plan = await _ask()
+    assert plan.present == frozenset() and plan.eligible == ("web/node_modules", "api/.venv")
+
+
+async def test_one_refused_interpreter_does_not_cancel_node_modules(monkeypatch):
+    from coreman.core.bots import workspace_env, workspace_transfer
+    from coreman.core.relay.agent_client import AgentError
+
+    seen = []
+
+    async def fake(relay, cipher, operation, payload=None):
+        seen.append((relay, payload))
+        if relay == "source":
+            return SCAN
+        if len(seen) == 2:
+            raise AgentError("Agent 未完成操作", code="operation_failed", detail="迁移参数无效")
+        return {"root": "/srv/demo-bot", "present": [], "interpreters": {}}
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", fake)
+    plan = await workspace_env.ask(
+        BOT, "source", "target", "/srv/demo-bot", None, source_ping=ping(), target_ping=ping()
+    )
+    assert plan.eligible == ("web/node_modules",)
+    assert seen[1][1]["interpreters"] == [PY] and seen[2][1]["interpreters"] == []
+
+
+def test_node_capable_reads_the_heartbeat_flag_strictly():
+    from coreman.core.bots.workspace_env import node_capable
+
+    def node(capabilities):
+        return SimpleNamespace(capabilities=capabilities)
+
+    assert node_capable(None, "claude") is False
+    assert node_capable(node(None), "claude") is False
+    assert node_capable(node({"codex": {"workspace_env_v1": True}}), "claude") is False
+    assert node_capable(node({"claude": {"workspace_env_v1": 1}}), "claude") is False
+    assert node_capable(node({"claude": {"workspace_env_v1": True}}), "claude") is True
+
+
+async def test_enabled_follows_the_setting(db_session):
+    from coreman.core.bots import workspace_env
+    from coreman.core.db.models import Setting
+
+    assert await workspace_env.enabled(db_session) is False
+    db_session.add(Setting(key="workspace_env_carry", value="on"))
+    await db_session.flush()
+    assert await workspace_env.enabled(db_session) is True
+    (await db_session.get(Setting, "workspace_env_carry")).value = "off"
+    await db_session.flush()
+    assert await workspace_env.enabled(db_session) is False
+
+
+def test_direct_limit_mirrors_the_node():
+    from coreman.core.bots import workspace_env
+    from runtime_daemon import workspace as node_workspace
+
+    assert workspace_env.DIRECT_MAX_TOTAL == node_workspace.DIRECT_MAX_TOTAL

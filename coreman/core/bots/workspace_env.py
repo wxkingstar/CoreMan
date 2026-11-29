@@ -291,18 +291,25 @@ async def ask(
             if not entries:
                 # 没有依赖目录：不用问目标。
                 return EnvPlan((), (), frozenset(), truncated)
-            probed = await transfer.node_call(
-                target,
-                cipher,
-                "workspace-env",
-                {
-                    "working_dir": directory,
-                    **base,
-                    "action": "probe",
-                    "paths": [entry.path for entry in entries],
-                    "interpreters": sorted({e.interpreter for e in entries if e.interpreter}),
-                },
-            )
+            interpreters = sorted({e.interpreter for e in entries if e.interpreter})
+            probe = {
+                "working_dir": directory,
+                **base,
+                "action": "probe",
+                "paths": [entry.path for entry in entries],
+            }
+            try:
+                probed = await transfer.node_call(
+                    target, cipher, "workspace-env", {**probe, "interpreters": interpreters}
+                )
+            except AgentError:
+                if not interpreters:
+                    raise
+                # 目标不接受其中某个解释器路径：不问解释器再问一次，虚拟环境经 decide 落选，
+                # node_modules 仍可带。
+                probed = await transfer.node_call(
+                    target, cipher, "workspace-env", {**probe, "interpreters": []}
+                )
     except (AgentError, ApiError, TimeoutError) as exc:
         log.info(
             "workspace_env_skipped",
@@ -329,7 +336,7 @@ async def ask(
     return EnvPlan(
         entries=tuple(entries),
         eligible=eligible,
-        present=frozenset(p for p in present if p in known)
+        present=frozenset(p for p in present if isinstance(p, str) and p in known)
         if isinstance(present, list)
         else frozenset(),
         truncated=truncated,
