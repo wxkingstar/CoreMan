@@ -5270,3 +5270,843 @@ async def test_a_timeout_that_is_not_the_delta_budget_propagates(db_session, mon
     with pytest.raises(TimeoutError):
         await _fenced(db_session, bot, old, target, tmp_path, lambda: restarted.append(1))
     assert restarted == []
+
+
+# ---- 环境跟着走（workspace_env_carry）----
+
+
+async def _declare_env(db_session, *relays, backend="claude"):
+    """这些实例所在的节点声明能找出并带走依赖目录（心跳里的 workspace_env_v1）。"""
+    from coreman.core.db.models import RuntimeNode
+
+    for relay in relays:
+        node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+        node.capabilities = {
+            **node.capabilities,
+            backend: {**node.capabilities[backend], "workspace_env_v1": True},
+        }
+    await db_session.commit()
+
+
+def _env_scene(source):
+    """源目录里的一个 Node 项目和一个虚拟环境（都有锁文件）。"""
+    import sys
+
+    (source / "web/node_modules/left-pad").mkdir(parents=True)
+    (source / "web/node_modules/left-pad/index.js").write_text("module.exports = 2\n")
+    (source / "web/package-lock.json").write_text("{}")
+    (source / "web/app.js").write_text("require('left-pad')\n")
+    venv = source / "api/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to(sys.executable)
+    (venv / "lib").mkdir()
+    (venv / "lib/site.py").write_text("x = 1\n")
+    (source / "api/uv.lock").write_text("version = 1\n")
+
+
+ENV_CARRY = ["api/.venv", "web/node_modules"]
+
+
+def _known_interpreter(monkeypatch):
+    """测试用的解释器（sys.executable）所在的目录当作节点认得的解释器目录（同
+    tests/unit/test_runtime_env_carry.py）。"""
+    import sys
+
+    from runtime_daemon import envsync
+
+    folders = {os.path.dirname(sys.executable), os.path.dirname(os.path.realpath(sys.executable))}
+    monkeypatch.setattr(
+        envsync, "INTERPRETER_ROOTS", envsync.INTERPRETER_ROOTS + tuple(sorted(folders))
+    )
+
+
+async def _env_agents(
+    db_session, tmp_path, monkeypatch, *, setting="on", delta="on", same_root=True, declare=True
+):
+    """`_delta_agents` 加上 `_env_scene`；开关按 `setting` 设，两端节点都声明能力。
+
+    一台机器上造不出「两台节点、同一个绝对路径」：`same_root` 为真时把目标节点对 probe 的回答里
+    的目录路径改成源目录的，其余都是两个真实 Agent 自己的行为。
+    """
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.db.models import Setting
+
+    _known_interpreter(monkeypatch)
+    bot, old, target, agents, seen = await _delta_agents(
+        db_session, tmp_path, monkeypatch, setting=delta
+    )
+    if setting is not None:
+        db_session.add(Setting(key="workspace_env_carry", value=setting))
+    await db_session.commit()
+    if declare:
+        await _declare_env(db_session, old, target)
+    source = tmp_path / "source" / bot.bot_key
+    _env_scene(source)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if same_root and operation == "workspace-env" and (payload or {}).get("action") == "probe":
+            result = {**result, "root": str(source)}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    seen.clear()
+    return bot, old, target, agents, seen
+
+
+def _intercept(monkeypatch, handler):
+    """在已经接好的假节点前面再套一层：`handler(relay, operation, payload, result)` 可以改回答，
+    返回 None 表示不改；抛异常就是这一步失败。"""
+    from coreman.core.bots import workspace_transfer
+
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        early = handler(relay, operation, payload, None)
+        if early is not None:
+            return early
+        result = await real(relay, cipher, operation, payload)
+        changed = handler(relay, operation, payload, result)
+        return result if changed is None else changed
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+
+
+def _carries(seen):
+    """带了 carry 的调用：（操作, 动作, carry）。"""
+    return [(op, p.get("action"), p["carry"]) for op, p in seen if "carry" in p]
+
+
+def _env_shapes(seen, bot, tmp_path):
+    """与 `_call_shapes` 同样的写法，但不要求只有一个迁移标识（预同步与最后一遍各用各的）。"""
+    places = {
+        str(tmp_path / "source" / bot.bot_key): "source",
+        str(tmp_path / "destination" / bot.bot_key): "target",
+    }
+    shapes = []
+    for operation, payload in seen:
+        kept = {key: payload[key] for key in _STABLE if key in payload}
+        if "working_dir" in payload:
+            kept["working_dir"] = places.get(payload["working_dir"], payload["working_dir"])
+        if "manifest" in payload:
+            kept["paths"] = sorted(entry["path"] for entry in payload["manifest"])
+        shapes.append((operation, tuple(sorted(payload)), kept))
+    return shapes
+
+
+# `_env_scene` 这个场景下、没有本期改动时实际发给节点的每一次调用（写法同 FULL_COPY_CALLS）。
+# 依赖目录不在里面：今天它们不随换运行时走。
+_ENV_ALL = [
+    ".claude/skills",
+    ".gitignore",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "added.txt",
+    "api/uv.lock",
+    "big.bin",
+    "changed.txt",
+    "same.txt",
+    "web/app.js",
+    "web/package-lock.json",
+]
+_ENV_NEW = ["added.txt", "api/uv.lock", "changed.txt", "web/app.js", "web/package-lock.json"]
+ENV_OFF_DELTA_CALLS = [
+    ("ping", (), {}),
+    ("workspace-info", ("bot_id", "working_dir"), {"working_dir": "target"}),
+    ("ping", (), {}),
+    ("ping", (), {}),
+    ("workspace-probe", _PROBE, {"action": "create", "working_dir": "source"}),
+    ("workspace-probe", _PROBE, {"action": "check", "working_dir": "target"}),
+    ("workspace-probe", _PROBE, {"action": "remove", "working_dir": "source"}),
+    ("ping", (), {}),
+    ("read-memory", ("bot_id", "working_dir"), {"working_dir": "source"}),
+    ("ping", (), {}),
+    (
+        "workspace-export",
+        ("bot_id", "deadline", "delta", "working_dir"),
+        {"delta": True, "working_dir": "source"},
+    ),
+    (
+        "workspace-delta",
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "final",
+            "manifest",
+            "transfer_id",
+            "working_dir",
+        ),
+        {
+            "action": "plan",
+            "delta": True,
+            "final": True,
+            "paths": _ENV_ALL,
+            "working_dir": "target",
+        },
+    ),
+    (
+        "workspace-pack",
+        ("action", "bot_id", "deadline", "delta", "manifest", "transfer_id", "working_dir"),
+        {"action": "create", "delta": True, "paths": _ENV_NEW, "working_dir": "source"},
+    ),
+    (
+        "workspace-pack",
+        ("action", "bot_id", "deadline", "delta", "length", "offset", "transfer_id", "working_dir"),
+        {"action": "read", "delta": True, "offset": 0, "working_dir": "source"},
+    ),
+    (
+        "workspace-unpack",
+        ("action", "bot_id", "data", "deadline", "delta", "offset", "transfer_id", "working_dir"),
+        {"action": "write", "delta": True, "offset": 0, "working_dir": "target"},
+    ),
+    (
+        "workspace-unpack",
+        ("action", "bot_id", "deadline", "delta", "hash", "size", "transfer_id", "working_dir"),
+        {"action": "extract", "delta": True, "working_dir": "target"},
+    ),
+    (
+        "workspace-pack",
+        ("action", "bot_id", "deadline", "delta", "transfer_id", "working_dir"),
+        {"action": "remove", "delta": True, "working_dir": "source"},
+    ),
+    (
+        "workspace-delta",
+        ("action", "bot_id", "content", "deadline", "delta", "final", "transfer_id", "working_dir"),
+        {"action": "apply", "delta": True, "final": True, "working_dir": "target"},
+    ),
+    ("ping", (), {}),
+]
+ENV_OFF_PRESYNC_CALLS = [
+    ("ping", (), {}),
+    ("ping", (), {}),
+    ("workspace-info", ("bot_id", "working_dir"), {"working_dir": "target"}),
+    ("ping", (), {}),
+    ("ping", (), {}),
+    ("workspace-probe", _PROBE, {"action": "create", "working_dir": "source"}),
+    ("workspace-probe", _PROBE, {"action": "check", "working_dir": "target"}),
+    ("workspace-probe", _PROBE, {"action": "remove", "working_dir": "source"}),
+    (
+        "workspace-export",
+        ("bot_id", "deadline", "delta", "tolerant", "working_dir"),
+        {"delta": True, "tolerant": True, "working_dir": "source"},
+    ),
+    (
+        "workspace-delta",
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "final",
+            "manifest",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {
+            "action": "plan",
+            "delta": True,
+            "final": False,
+            "paths": _ENV_ALL,
+            "tolerant": True,
+            "working_dir": "target",
+        },
+    ),
+    (
+        "workspace-pack",
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "manifest",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {
+            "action": "create",
+            "delta": True,
+            "paths": _ENV_NEW,
+            "tolerant": True,
+            "working_dir": "source",
+        },
+    ),
+    (
+        "workspace-pack",
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "length",
+            "offset",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {"action": "read", "delta": True, "offset": 0, "tolerant": True, "working_dir": "source"},
+    ),
+    (
+        "workspace-unpack",
+        (
+            "action",
+            "bot_id",
+            "data",
+            "deadline",
+            "delta",
+            "offset",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {"action": "write", "delta": True, "offset": 0, "tolerant": True, "working_dir": "target"},
+    ),
+    (
+        "workspace-unpack",
+        (
+            "action",
+            "bot_id",
+            "deadline",
+            "delta",
+            "hash",
+            "size",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {"action": "extract", "delta": True, "tolerant": True, "working_dir": "target"},
+    ),
+    (
+        "workspace-pack",
+        ("action", "bot_id", "deadline", "delta", "tolerant", "transfer_id", "working_dir"),
+        {"action": "remove", "delta": True, "tolerant": True, "working_dir": "source"},
+    ),
+    (
+        "workspace-delta",
+        (
+            "action",
+            "bot_id",
+            "content",
+            "deadline",
+            "delta",
+            "final",
+            "tolerant",
+            "transfer_id",
+            "working_dir",
+        ),
+        {
+            "action": "apply",
+            "delta": True,
+            "final": False,
+            "tolerant": True,
+            "working_dir": "target",
+        },
+    ),
+]
+
+
+async def test_env_carry_brings_matching_dependency_directories_with_the_fenced_pass(
+    client, db_session, monkeypatch, tmp_path
+):
+    import sys
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    # 先问源节点有哪些依赖目录，再问目标节点，然后才出清单。
+    steps = [(op, p.get("action")) for op, p in seen if op.startswith("workspace-")]
+    assert steps.index(("workspace-env", "scan")) < steps.index(("workspace-env", "probe"))
+    assert steps.index(("workspace-env", "probe")) < steps.index(("workspace-export", None))
+    assert steps.count(("workspace-env", "scan")) == steps.count(("workspace-env", "probe")) == 1
+    # 带着依赖目录的这一遍，给节点的时限不超过隔离内时限的一部分（剩下的留给不带重做）。
+    from coreman.core.bots import workspace_delta
+
+    export = next(p for op, p in seen if op == "workspace-export")
+    assert 0 < export["deadline"] <= workspace_delta.DELTA_BUDGET * workspace_delta.CARRY_SHARE
+    probe = next(p for op, p in seen if op == "workspace-env" and p["action"] == "probe")
+    assert probe["paths"] == ENV_CARRY and probe["interpreters"] == [sys.executable]
+    # 这一遍的每一步都带着同一份名单，两端节点的排除规则才对得上。
+    assert _carries(seen) == [
+        ("workspace-export", None, ENV_CARRY),
+        ("workspace-delta", "plan", ENV_CARRY),
+        ("workspace-pack", "create", ENV_CARRY),
+        ("workspace-pack", "read", ENV_CARRY),
+        ("workspace-unpack", "write", ENV_CARRY),
+        ("workspace-unpack", "extract", ENV_CARRY),
+        ("workspace-pack", "remove", ENV_CARRY),
+        ("workspace-delta", "apply", ENV_CARRY),
+    ]
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "web/node_modules/left-pad/index.js").read_text() == "module.exports = 2\n"
+    assert os.readlink(moved / "api/.venv/bin/python") == sys.executable
+    assert (moved / "api/.venv/lib/site.py").exists()
+    # 没点名的依赖目录（基准自己的那个）原样留着。
+    assert (moved / "node_modules/dep.js").exists()
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+@pytest.mark.parametrize(
+    "why", ["setting-off", "no-setting", "old-target", "source-not-declared", "target-not-declared"]
+)
+async def test_env_carry_changes_nothing_without_the_setting_or_the_capability(
+    client, db_session, monkeypatch, tmp_path, why
+):
+    """开关关着（默认）、目标节点不报 workspace_env、或任一端的心跳没声明：发给节点的每一次调用
+    ——操作、顺序、字段、参数——和没有这项功能时完全一样。"""
+    from coreman.core.db.models import RuntimeNode
+
+    setting = {"setting-off": "off", "no-setting": None}.get(why, "on")
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, setting=setting
+    )
+    if why == "old-target":
+        _intercept(
+            monkeypatch,
+            lambda relay, operation, payload, result: (
+                {k: v for k, v in result.items() if k not in ("workspace_env", "platform")}
+                if result is not None and operation == "ping" and relay.id == target.id
+                else None
+            ),
+        )
+    elif why in ("source-not-declared", "target-not-declared"):
+        relay = old if why == "source-not-declared" else target
+        node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+        node.capabilities = {
+            **node.capabilities,
+            "claude": {**node.capabilities["claude"], "workspace_env_v1": False},
+        }
+        await db_session.commit()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert _env_shapes(seen, bot, tmp_path) == ENV_OFF_DELTA_CALLS
+    moved = tmp_path / "destination" / bot.bot_key
+    assert not (moved / "web/node_modules").exists() and not (moved / "api/.venv").exists()
+
+
+async def test_env_carry_asks_an_undeclared_source_only_once_more(
+    client, db_session, monkeypatch, tmp_path
+):
+    """心跳说源节点支持、现问却不支持（刚在 config.json 里关掉）：多的只有一条 ping。"""
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    _intercept(
+        monkeypatch,
+        lambda relay, operation, payload, result: (
+            {**result, "workspace_env": 0}
+            if result is not None and operation == "ping" and relay.id == old.id
+            else None
+        ),
+    )
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    expected = list(ENV_OFF_DELTA_CALLS)
+    at = [operation for operation, _, _ in expected].index("workspace-export")
+    expected.insert(at, ("ping", (), {}))
+    assert _env_shapes(seen, bot, tmp_path) == expected
+
+
+async def test_two_pass_switch_is_unchanged_while_env_carry_is_off(
+    db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, setting="off"
+    )
+    await _background_switch(db_session, bot, target, presync=True)
+    # 第一遍已经把变了的文件送到：最后一遍没有东西要打包，别的与只做一遍时相同。
+    second = [
+        call
+        for call in ENV_OFF_DELTA_CALLS
+        if call[0] not in ("workspace-pack", "workspace-unpack")
+    ]
+    assert _env_shapes(seen, bot, tmp_path) == ENV_OFF_PRESYNC_CALLS + second
+
+
+async def test_full_copy_never_carries_but_still_looks_at_the_dependency_directories(
+    client, db_session, monkeypatch, tmp_path
+):
+    """增量同步关着：照旧整包复制，依赖目录不带（带走是增量同步的一个参数）；问还是要问的，
+    为的是之后告诉员工哪些没带过来。"""
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, delta="off"
+    )
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert _carries(seen) == []
+    expected = [
+        (operation, keys, {**kept, "paths": _ENV_ALL} if "paths" in kept else kept)
+        for operation, keys, kept in FULL_COPY_CALLS
+    ]
+    at = [operation for operation, _, _ in expected].index("workspace-export")
+    # 多出来的三条：现问源节点一次（就是原来出清单之前的那条 ping 的位置），再各问一次依赖目录，
+    # 都在出清单之前。
+    expected[at:at] = [
+        (
+            "workspace-env",
+            ("action", "bot_id", "working_dir"),
+            {"action": "scan", "working_dir": "source"},
+        ),
+        (
+            "workspace-env",
+            ("action", "bot_id", "interpreters", "paths", "working_dir"),
+            {"action": "probe", "working_dir": "target"},
+        ),
+        ("ping", (), {}),
+    ]
+    assert _env_shapes(seen, bot, tmp_path) == expected
+    assert not (tmp_path / "destination" / bot.bot_key / "web/node_modules").exists()
+
+
+@pytest.mark.parametrize("why", ["other-path", "other-platform", "other-interpreter"])
+async def test_env_carry_only_carries_what_would_work_on_the_target(
+    client, db_session, monkeypatch, tmp_path, why
+):
+    import sys
+
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, same_root=why != "other-path"
+    )
+
+    def change(relay, operation, payload, result):
+        if result is None or relay.id != target.id:
+            return None
+        if why == "other-platform" and operation == "ping":
+            return {**result, "platform": {**result["platform"], "arch": "another"}}
+        if why == "other-interpreter" and operation == "workspace-env":
+            return {**result, "interpreters": {sys.executable: "/usr/bin/another-python"}}
+        return None
+
+    _intercept(monkeypatch, change)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    moved = tmp_path / "destination" / bot.bot_key
+    if why == "other-interpreter":
+        # 解释器不是同一个的虚拟环境不带，别的照带。
+        assert {tuple(carry) for _, _, carry in _carries(seen)} == {("web/node_modules",)}
+        assert (moved / "web/node_modules/left-pad/index.js").exists()
+    else:
+        assert _carries(seen) == []
+        assert not (moved / "web/node_modules").exists()
+    assert not (moved / "api/.venv").exists()
+    # 仍是增量同步，没有因此改走整包复制。
+    assert "workspace-finish" not in [op for op, _ in seen]
+
+
+@pytest.mark.parametrize("step", ["export", "plan", "apply"])
+async def test_a_pass_that_fails_with_dependency_directories_is_repeated_without_them(
+    client, db_session, monkeypatch, tmp_path, step
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    operation, action = {
+        "export": ("workspace-export", None),
+        "plan": ("workspace-delta", "plan"),
+        "apply": ("workspace-delta", "apply"),
+    }[step]
+    failed = []
+
+    def fail(relay, op, payload, result):
+        if (
+            result is None
+            and "carry" in payload
+            and (op, payload.get("action")) == (operation, action)
+        ):
+            failed.append(op)
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+            )
+        return None
+
+    _intercept(monkeypatch, fail)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    operations = [op for op, _ in seen]
+    # 不带依赖目录再做一遍增量就成了：没有退到整包复制。
+    assert "workspace-finish" not in operations
+    # 带着依赖目录的那一遍只试了一次；之后出的清单不再带名单。
+    assert failed == [operation]
+    exports = [p.get("carry") for op, p in seen if op == "workspace-export"]
+    assert exports == ([None] if step == "export" else [ENV_CARRY, None])
+    applied = ["carry" in p for op, p in seen if op == "workspace-delta" and p["action"] == "apply"]
+    assert applied == [False]
+    if step == "apply":
+        # 重做的那一遍用的是另一个迁移标识：目标节点不会把它当成上一遍的重发。
+        plans = [
+            p["transfer_id"] for op, p in seen if op == "workspace-delta" and p["action"] == "plan"
+        ]
+        assert len(plans) == 2 and plans[0] != plans[1]
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "added.txt").read_text() == "源上新加的"
+    assert not (moved / "stale.txt").exists()
+    assert not list((tmp_path / "destination").glob(".coreman-transfer-*"))
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+@pytest.mark.parametrize("failing", ["scan", "probe", "hang"])
+async def test_switch_goes_on_as_before_when_the_dependency_question_gets_no_answer(
+    client, db_session, monkeypatch, tmp_path, failing
+):
+    import asyncio
+
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    never = asyncio.Event()
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "workspace-env":
+            if failing == "hang":
+                await never.wait()
+            if (payload or {}).get("action") == failing:
+                raise workspace_transfer.AgentError(
+                    "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+                )
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    monkeypatch.setattr(workspace_env, "ASK_SECONDS", 0.01)
+    # 外面套一个宽松得多的时限：里面的时限失效时用例失败，而不是挂住整个测试进程。
+    response = await asyncio.wait_for(_copy_switch(client, db_session, bot, target), 60)
+    assert response.status_code == 200, response.text
+    assert _carries(seen) == []
+    # 除了多问的那几句，别的调用和没有这项功能时一样。
+    rest = [shape for shape in _env_shapes(seen, bot, tmp_path) if shape[0] != "workspace-env"]
+    expected = list(ENV_OFF_DELTA_CALLS)
+    at = [operation for operation, _, _ in expected].index("workspace-export")
+    expected.insert(at, ("ping", (), {}))
+    assert rest == expected
+
+
+@pytest.mark.parametrize("where", ["fenced", "presync"])
+async def test_a_pass_stuck_on_dependency_directories_only_uses_its_share_of_the_budget(
+    db_session, monkeypatch, tmp_path, where
+):
+    """带着依赖目录的一遍卡住不动：它只占所在时限的一部分，到点不带再做一遍，两遍合起来仍在
+    同一个时限里——不等整个时限耗完，也不因此退到整包复制。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_delta, workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    # 时限本身不动（十分钟、二十分钟），只把带着依赖目录那一遍的份额压到几十毫秒。
+    monkeypatch.setattr(workspace_delta, "CARRY_SHARE", 0.0001)
+    if where == "presync":
+        monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
+    never = asyncio.Event()
+    real = workspace_transfer.call_agent
+    stuck = []
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if (
+            operation == "workspace-delta"
+            and payload.get("action") == "plan"
+            and "carry" in payload
+        ):
+            stuck.append(payload["final"])
+            await never.wait()
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    # 外面套一个宽松的时限：份额失效时用例失败，而不是等上十分钟。
+    await asyncio.wait_for(
+        _background_switch(db_session, bot, target, presync=where == "presync"), 120
+    )
+    assert stuck == [where == "fenced"]
+    assert "workspace-finish" not in [op for op, _ in seen]
+    applied = [
+        (p["final"], "carry" in p)
+        for op, p in seen
+        if op == "workspace-delta" and p["action"] == "apply"
+    ]
+    assert applied == ([(True, False)] if where == "fenced" else [(False, False), (True, False)])
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+async def test_inside_the_fence_large_dependency_directories_are_not_carried(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_env
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    # 两个目录各两三项：把上限压到只放得下小的那个。
+    monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 2)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert {tuple(carry) for _, _, carry in _carries(seen)} == {("web/node_modules",)}
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "web/node_modules").exists() and not (moved / "api/.venv").exists()
+
+
+async def test_presync_carries_dependency_directories_outside_the_fence(
+    db_session, monkeypatch, tmp_path
+):
+    """管理台发起的切换：依赖目录第一遍就带（隔离之外）；最后一遍带同样的名单，只补差别——
+    哪怕它们超过了隔离之内的大小上限。"""
+    from coreman.core.bots import workspace_env
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
+    await _background_switch(db_session, bot, target, presync=True)
+    plans = [
+        (p["final"], p.get("tolerant"), p.get("carry"))
+        for op, p in seen
+        if op == "workspace-delta" and p["action"] == "plan"
+    ]
+    assert plans == [(False, True, ENV_CARRY), (True, None, ENV_CARRY)]
+    packs = [
+        sorted(e["path"] for e in p["manifest"])
+        for op, p in seen
+        if op == "workspace-pack" and p["action"] == "create"
+    ]
+    # 依赖目录里的文件在第一遍就到了；最后一遍没有东西要传。
+    assert len(packs) == 1 and "web/node_modules/left-pad/index.js" in packs[0]
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "web/node_modules/left-pad/index.js").exists()
+    assert (moved / "api/.venv/lib/site.py").exists()
+    # 两遍各问一次（隔离前后目录可能变了）。
+    asked = [p["action"] for op, p in seen if op == "workspace-env"]
+    assert asked == ["scan", "probe", "scan", "probe"]
+
+
+async def test_presync_that_fails_with_dependency_directories_still_presyncs_the_rest(
+    db_session, monkeypatch, tmp_path
+):
+    """带着依赖目录的第一遍没做成：不带再做一遍，不能因为它丢掉预同步、把活都压进隔离里。"""
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
+    failed = []
+
+    def fail(relay, op, payload, result):
+        if result is None and "carry" in payload and op == "workspace-delta":
+            failed.append(payload["action"])
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+            )
+        return None
+
+    _intercept(monkeypatch, fail)
+    await _background_switch(db_session, bot, target, presync=True)
+    steps = [
+        (p["action"], p["final"], "carry" in p)
+        for op, p in seen
+        if op == "workspace-delta" and p["action"] in ("plan", "apply")
+    ]
+    # 带着名单的比对被拒绝了一次；之后第一遍不带名单重做，最后一遍照常。
+    assert failed == ["plan"]
+    assert steps == [
+        ("plan", False, False),
+        ("apply", False, False),
+        ("plan", True, False),
+        ("apply", True, False),
+    ]
+    packs = [
+        sorted(e["path"] for e in p["manifest"])
+        for op, p in seen
+        if op == "workspace-pack" and p["action"] == "create"
+    ]
+    # 变了的文件仍是在第一遍（隔离之外）传的。
+    assert packs == [_ENV_NEW]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+async def test_assistant_switch_ignores_env_carry(client, db_session, tmp_path, monkeypatch):
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen = await _assistant_agents(
+        client, db_session, tmp_path, monkeypatch
+    )
+    db_session.add(Setting(key="workspace_delta_sync", value="on"))
+    db_session.add(Setting(key="workspace_env_carry", value="on"))
+    await db_session.commit()
+    await _declare_env(db_session, old, target)
+    response = await _switch(client, bot, target)
+    assert response.status_code == 200, response.text
+    assert "workspace-env" not in {op for op, _ in seen}
+    assert _carries(seen) == []
+
+
+async def test_env_carry_is_never_wanted_for_an_assistant(db_session, monkeypatch, tmp_path):
+    """`wanted` 自己就拒绝个人助理，不靠调用方先把它们分出去（预检也经过这里）。"""
+    from types import SimpleNamespace
+
+    from coreman.core.bots import workspace_env
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    assert await workspace_env.wanted(db_session, bot, old, target) is True
+    assert await workspace_env.wanted(
+        db_session, SimpleNamespace(kind="assistant"), old, target
+    ) is (False)
+    assert seen == []
+
+
+@pytest.mark.parametrize("how", ["shared-storage", "existing-directory"])
+async def test_switch_that_copies_nothing_does_not_look_at_dependency_directories(
+    client, db_session, monkeypatch, tmp_path, how
+):
+    """同一份目录（共享盘）或「使用已有目录」：没有东西要带，一句都不多问。"""
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=how == "shared-storage"
+    )
+    for key in ("workspace_delta_sync", "workspace_env_carry"):
+        db_session.add(Setting(key=key, value="on"))
+    await db_session.commit()
+    await _declare_env(db_session, old, target)
+    _env_scene(tmp_path / "source" / bot.bot_key)
+    if how == "existing-directory":
+        agents[target.id].dispatch(
+            {
+                "type": "workspace-init",
+                "working_dir": str(tmp_path / "destination" / bot.bot_key),
+                "bot_id": str(bot.id),
+            }
+        )
+    seen.clear()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={
+            "relay_server_id": str(target.id),
+            "workspace_mode": "copy" if how == "shared-storage" else "existing",
+        },
+        headers={"If-Match": str(bot.version)},
+    )
+    assert response.status_code == 200, response.text
+    assert "workspace-env" not in {op for op, _ in seen}
+    assert _carries(seen) == []
+
+
+async def test_rebind_only_switch_does_not_look_at_dependency_directories(
+    client, db_session, monkeypatch, tmp_path
+):
+    """只改绑定换的是同一份目录：环境本来就在，本期的东西一样都不发生。"""
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, _, _ = await _rebind_scene(db_session, tmp_path, monkeypatch)
+    for key in ("workspace_delta_sync", "workspace_env_carry"):
+        db_session.add(Setting(key=key, value="on"))
+    await db_session.commit()
+    await _declare_env(db_session, old, target)
+    _env_scene(tmp_path / "source" / bot.bot_key)
+    seen.clear()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    assert [op for op, _ in seen] == REBIND_OPERATIONS

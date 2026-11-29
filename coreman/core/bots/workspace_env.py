@@ -21,13 +21,15 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Iterable
+import uuid
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import is_assistant
+from coreman.core.bots import workspace_delta
 from coreman.core.bots import workspace_transfer as transfer
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting
@@ -341,3 +343,69 @@ async def ask(
         else frozenset(),
         truncated=truncated,
     )
+
+
+def fenced_carry(plan: EnvPlan, presynced: workspace_delta.Pass | None) -> tuple[str, ...]:
+    """隔离之内那一遍带哪些：预同步带过的（剩下的差别很小），加上合计不超过 `FENCED_MAX_*`
+    的小目录。大的、又没有预同步过的不带——不让依赖目录把隔离时间拖长。"""
+    done = set(presynced.carried) if presynced is not None else set()
+    small = set(within(plan, FENCED_MAX_FILES, FENCED_MAX_BYTES, skip=done))
+    return tuple(path for path in plan.eligible if path in done or path in small)
+
+
+async def sync_fenced(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    operation_id: uuid.UUID,
+    *,
+    capability: dict[str, Any],
+    baseline: bool,
+    presynced: workspace_delta.Pass | None,
+    with_state: bool,
+    restart: Callable[[], None] | None = None,
+) -> tuple[set[tuple[str, str]] | None, Outcome | None]:
+    """隔离之后那一遍增量同步（`workspace_delta.sync_fenced`），带上可以原样带走的依赖目录。
+
+    返回（`workspace_delta.sync_fenced` 的结果，依赖目录的结局）。用不上这项功能时后者为 None，
+    前者就是原样调一次 `workspace_delta.sync_fenced`。带着依赖目录的一遍没做成时，它在同一个
+    时限里不带再做一遍（见那边的说明）；还不成返回 (None, …)，调用方照旧整包复制。
+    """
+    args = (session, bot, source, target, directory, cipher, operation_id)
+    common: dict[str, Any] = {
+        "capability": capability,
+        "baseline": baseline,
+        "presynced": presynced,
+        "with_state": with_state,
+        "restart": restart,
+    }
+    plan: EnvPlan | None = None
+    if capability.get(PING_CAPABILITY) == 1 and await wanted(session, bot, source, target):
+        try:
+            source_ping = await transfer.require_workspace(source, cipher)
+        except (AgentError, ApiError):
+            source_ping = {}
+        plan = await ask(
+            bot, source, target, directory, cipher, source_ping=source_ping, target_ping=capability
+        )
+    if plan is None:
+        return await workspace_delta.sync_fenced(*args, **common), None
+    carry = fenced_carry(plan, presynced)
+    report: dict[str, Any] = {}
+    synced = await workspace_delta.sync_fenced(*args, **common, carry=carry, report=report)
+    carried = tuple(report.get("carried", ())) if synced is not None else ()
+    # 想带而没带成的：目标上可能留着带到一半的（整包复制会把它们连目录一起换掉）。
+    outcome = Outcome(plan, carried=carried, attempted=tuple(p for p in carry if p not in carried))
+    log.info(
+        "workspace_env_decided",
+        bot_id=str(bot.id),
+        found=len(plan.entries),
+        eligible=len(plan.eligible),
+        carried=len(carried),
+        attempted=len(outcome.attempted),
+        truncated=plan.truncated,
+    )
+    return synced, outcome

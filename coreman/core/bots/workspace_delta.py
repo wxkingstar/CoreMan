@@ -26,7 +26,7 @@ import math
 import re
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -59,6 +59,9 @@ PRESYNC_TIMEOUT = 20 * 60
 DELTA_BUDGET = 600.0
 # 丢掉目标暂存目录（abort）最多等这么久：等不到也不要紧，节点会把过期的暂存目录扫掉。
 ABORT_TIMEOUT = 30.0
+# 带着依赖目录的那一遍最多用掉所在时限（DELTA_BUDGET、PRESYNC_TIMEOUT）的这一部分：没做成
+# 还来得及不带再做一遍，两遍合起来仍在同一个时限之内。
+CARRY_SHARE = 0.5
 # 第一遍至少传了这么多，测出来的速度才拿来估第二遍。
 MIN_SAMPLE_BYTES = 256 * 1024
 # 文件之外的收尾（部署记忆、会话、改绑定）估这么多秒；估出来的数按 5 秒取整。
@@ -97,6 +100,7 @@ class Pass:
     seconds: float  # 整遍用时
     transfer_seconds: float  # 其中打包与传输用时
     mirrors: frozenset[tuple[str, str]]  # 会话状态镜像随这一遍到了目标的会话（后端, 会话 id）
+    carried: tuple[str, ...] = ()  # 这一遍原样带走的依赖目录（见 workspace_env）
 
 
 async def enabled(session: AsyncSession) -> bool:
@@ -135,6 +139,7 @@ async def run_pass(
     with_state: bool,
     planned: Callable[[int, int], Awaitable[None]] | None = None,
     until: float | None = None,
+    carry: Sequence[str] = (),
 ) -> Pass:
     """一遍同步：源出清单 → 目标比对 → 只传有变化的 → 目标就地落位。
 
@@ -177,6 +182,10 @@ async def run_pass(
         src["state_mirror"] = dst["state_mirror"] = True
     if not final:
         src["tolerant"] = dst["tolerant"] = True
+    if carry:
+        # 这一遍原样带走的依赖目录（见 workspace_env）：两端节点的每一步都要带着同一份名单，两边的
+        # 排除规则才对得上。为空时什么都不加。
+        src["carry"] = dst["carry"] = list(carry)
     chunk_size = min(
         int(source_ping.get("workspace_chunk") or transfer.CHUNK_SIZE),
         int(target_ping.get("workspace_chunk") or transfer.CHUNK_SIZE),
@@ -244,6 +253,7 @@ async def run_pass(
         seconds=clock() - started,
         transfer_seconds=moved,
         mirrors=frozenset(mirrors),
+        carried=tuple(carry),
     )
 
 
@@ -289,6 +299,12 @@ async def presync(
     """
     if is_assistant(bot) or bot.workspace_state != "ready" or not await enabled(session):
         return None
+    # workspace_env 顶层导入了本模块，反过来只能在函数里导入。
+    from coreman.core.bots import workspace_env
+
+    # 依赖目录能带的第一遍就带（它们通常是最大的一块，放在隔离之外传）。库里的条件趁还持有会话
+    # 读好；节点那边的到 first_pass 里再问（那里不碰数据库会话）。
+    env_wanted = await workspace_env.wanted(session, bot, source, target)
     origin = (bot.relay_server_id, bot.working_dir, bot.model)
     bot.workspace_phase = PRESYNC_PHASE
     # 记成一次有时限的操作：这期间别的切换看得到它（见 presync_in_flight）。
@@ -310,19 +326,58 @@ async def presync(
         if await transfer.shared_directory(bot, source, target, directory, cipher):
             return None
         started.append(True)
-        return await run_pass(
-            bot,
-            source,
-            target,
-            directory,
-            cipher,
-            transfer_id=transfer_id,
-            source_ping=source_ping,
-            target_ping=target_ping,
-            final=False,
-            with_state=False,
-            until=until,
-        )
+
+        async def one(carry: Sequence[str], limit: float) -> Pass:
+            return await run_pass(
+                bot,
+                source,
+                target,
+                directory,
+                cipher,
+                transfer_id=transfer_id,
+                source_ping=source_ping,
+                target_ping=target_ping,
+                final=False,
+                with_state=False,
+                until=limit,
+                carry=carry,
+            )
+
+        carry: Sequence[str] = ()
+        if env_wanted:
+            env = await workspace_env.ask(
+                bot,
+                source,
+                target,
+                directory,
+                cipher,
+                source_ping=source_ping,
+                target_ping=target_ping,
+            )
+            if env is not None:
+                direct = transfer.direct_route(source_ping, target_ping) is not None
+                carry = workspace_env.presync_carry(env, direct=direct)
+        if carry:
+            # 带着依赖目录的这一遍最多用掉预同步时限的一部分，节点也按它停下。
+            share = PRESYNC_TIMEOUT * CARRY_SHARE
+            part: asyncio.Timeout | None = None
+            try:
+                async with asyncio.timeout(share) as part:
+                    return await one(carry, min(until, clock() + share))
+            except (ApiError, AgentError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+                if isinstance(exc, TimeoutError) and not (part is not None and part.expired()):
+                    raise
+                # 带着依赖目录没做成：不带再做一遍（只这一次）。不能因为它丢掉预同步、把本来在
+                # 隔离之外传的文件都压进隔离里。
+                log.warning(
+                    "workspace_env_carry_dropped",
+                    bot_id=str(bot.id),
+                    stage="presync",
+                    error=type(exc).__name__,
+                    detail=getattr(exc, "detail", None),
+                )
+                await discard_stage(bot, target, directory, cipher, transfer_id)
+        return await one((), until)
 
     result: Pass | None = None
     stopped = False
@@ -397,6 +452,8 @@ async def sync_fenced(
     presynced: Pass | None,
     with_state: bool,
     restart: Callable[[], None] | None = None,
+    carry: Sequence[str] = (),
+    report: dict[str, Any] | None = None,
 ) -> set[tuple[str, str]] | None:
     """隔离之后的那一遍。返回会话状态镜像随文件到了目标的会话（与 copy_files 的返回值同义）。
 
@@ -408,6 +465,11 @@ async def sync_fenced(
     这一遍有自己的时限 DELTA_BUDGET（不与整包复制共用调用方的时限）：到点、或任何一步没做成，
     丢掉目标的暂存目录，把提示改回整包复制的第一步，调用 `restart()`（调用方据此让整包复制重新
     拿到完整的时限），返回 None。
+
+    `carry`：这一遍原样带走的依赖目录（见 workspace_env.sync_fenced，它包着这个函数）。带着它们的
+    一遍没做成、或用掉了时限的 `CARRY_SHARE` 还没做完，就不带再做一遍（只这一次），两遍共用
+    同一个 DELTA_BUDGET。`report`：调用方给一个字典，做成时这里记下 `report["carried"]`
+    （最后做成的那一遍带了哪些）。
     """
     if (
         not baseline
@@ -445,32 +507,68 @@ async def sync_fenced(
         try:
             async with asyncio.timeout(DELTA_BUDGET) as budget:
                 until = clock() + DELTA_BUDGET
-                for attempt, state in enumerate((with_state, False)):
+                state, using = with_state, tuple(carry)
+                # 最多三遍：带着镜像与依赖目录的、去掉其中一样的、两样都去掉的。
+                for attempt in range(3):
                     # 暂存目录按迁移标识分开：重来一遍、或这条路没做成改走整包复制时，各自的暂存
                     # 互不相干。
                     transfer_id = str(uuid.uuid5(operation_id, f"delta-{attempt}"))
+                    # 带着依赖目录的那一遍只用这个时限的一部分（节点也按它停下）。
+                    share = DELTA_BUDGET * CARRY_SHARE if using else None
+                    part: asyncio.Timeout | None = None
                     try:
-                        result = await run_pass(
-                            bot,
-                            source,
-                            target,
-                            directory,
-                            cipher,
-                            transfer_id=transfer_id,
-                            source_ping=source_ping,
-                            target_ping=capability,
-                            final=True,
-                            with_state=state,
-                            planned=planned,
-                            until=until,
-                        )
+                        async with asyncio.timeout(share) as part:
+                            result = await run_pass(
+                                bot,
+                                source,
+                                target,
+                                directory,
+                                cipher,
+                                transfer_id=transfer_id,
+                                source_ping=source_ping,
+                                target_ping=capability,
+                                final=True,
+                                with_state=state,
+                                planned=planned,
+                                until=until if share is None else min(until, clock() + share),
+                                carry=using,
+                            )
                         break
                     except transfer.MirrorChanged:
+                        if not state:
+                            break
                         # 镜像不能让本来能成的同步失败：丢掉这一遍的暂存，不带镜像重来（只这一次）。
                         log.warning(
                             "workspace_state_changed_retry", bot_id=str(bot.id), route="delta"
                         )
                         await discard_stage(bot, target, directory, cipher, transfer_id)
+                        state = False
+                    except (
+                        ApiError,
+                        AgentError,
+                        TimeoutError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                    ) as exc:
+                        own = part is not None and part.expired()
+                        if not using or (isinstance(exc, TimeoutError) and not own):
+                            # 没带依赖目录的一遍没做成、或到点的是整个时限：照原样往外传。
+                            raise
+                        # 依赖目录不能让本来能成的同步失败：不带再做一遍（只这一次），剩下的时限
+                        # 都归它。先等上一遍里还没做完的提交，会话才能接着用。
+                        log.warning(
+                            "workspace_env_carry_dropped",
+                            bot_id=str(bot.id),
+                            stage="fenced",
+                            error=type(exc).__name__,
+                            detail=getattr(exc, "detail", None),
+                        )
+                        for commit in commits:
+                            with contextlib.suppress(Exception):
+                                await commit
+                        await discard_stage(bot, target, directory, cipher, transfer_id)
+                        using = ()
         except TimeoutError:
             # 只有这一遍自己的时限到了才算没做成；调用方的时限、取消照常往外传。
             if budget is None or not budget.expired():
@@ -501,6 +599,8 @@ async def sync_fenced(
         if transfer_id is not None and restart is not None:
             restart()
         return None
+    if report is not None:
+        report["carried"] = result.carried
     spent = round(result.seconds)
     log.info(
         "workspace_delta_synced",

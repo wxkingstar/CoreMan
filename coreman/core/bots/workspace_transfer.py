@@ -1081,12 +1081,14 @@ async def prepare_switch(
 
     `notes`：调用方给一个字典，这里把换过去之后文件已经在目标目录里的技能记进
     `notes["skills_present"]`（见 workspace_delta.skills_present），调用方据此不再重装它们。
+    环境跟着走的开关开着、两端节点支持时，还把没带过去的依赖目录记进 `notes["env"]`（见
+    workspace_env.Outcome.left；都带到了是 None），调用方随绑定一起存到员工身上。
 
     `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
     workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
     """
-    # workspace_delta 顶层导入了本模块，反过来只能在函数里导入。
-    from coreman.core.bots import workspace_delta
+    # workspace_delta、workspace_env 顶层导入了本模块，反过来只能在函数里导入。
+    from coreman.core.bots import workspace_delta, workspace_env
 
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
@@ -1216,8 +1218,9 @@ async def prepare_switch(
                 )
             elif old:
                 # 目标目录里有本员工上次留下的副本、两端节点都支持时只传有变化的文件；用不上或
-                # 没做成（返回 None）照旧整包复制。
-                mirrors = await workspace_delta.sync_fenced(
+                # 没做成（返回 None）照旧整包复制。能原样带走的依赖目录随这一遍走：见
+                # workspace_env.sync_fenced，用不上时它就是原样调一次增量同步的那个函数。
+                mirrors, env_outcome = await workspace_env.sync_fenced(
                     session,
                     bot,
                     old,
@@ -1234,6 +1237,8 @@ async def prepare_switch(
                         asyncio.get_running_loop().time() + SWITCH_TIMEOUT
                     ),
                 )
+                # 整包复制把目标目录整个换掉：原来留在那里的依赖目录一个都不在了。
+                replaced = mirrors is None
                 if mirrors is None:
                     mirrors = await copy_files(
                         bot,
@@ -1251,6 +1256,8 @@ async def prepare_switch(
                     notes["skills_present"] = await workspace_delta.skills_present(
                         session, bot, target, directory, cipher, capability
                     )
+                    if env_outcome is not None:
+                        notes["env"] = env_outcome.left(replaced=replaced)
             else:
                 await call_agent(
                     target,

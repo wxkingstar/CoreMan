@@ -442,3 +442,42 @@ def test_direct_limit_mirrors_the_node():
     from runtime_daemon import workspace as node_workspace
 
     assert workspace_env.DIRECT_MAX_TOTAL == node_workspace.DIRECT_MAX_TOTAL
+
+
+def _presynced(*carried):
+    from coreman.core.bots.workspace_delta import Pass
+
+    return Pass(
+        files=1,
+        size=1,
+        removed=0,
+        skipped=0,
+        seconds=1.0,
+        transfer_seconds=1.0,
+        mirrors=frozenset(),
+        carried=tuple(carried),
+    )
+
+
+def test_inside_the_fence_only_small_directories_and_presynced_ones_are_carried():
+    from coreman.core.bots import workspace_env
+
+    plan = _plan(
+        raw("a/node_modules", files=15000, size=100),
+        raw("b/node_modules", files=4000, size=100),
+        raw("c/node_modules", files=2000, size=100),
+        raw("d/node_modules", files=10, size=workspace_env.FENCED_MAX_BYTES + 1),
+    )
+    # 从小的挑起：c、b 放得下，a 再加就超过 20000 项；d 一个就超过字节上限。
+    assert workspace_env.fenced_carry(plan, None) == ("b/node_modules", "c/node_modules")
+    # 预同步带过的照带（剩下的差别很小），不占小目录的额度。
+    assert workspace_env.fenced_carry(plan, _presynced("a/node_modules", "gone/node_modules")) == (
+        "a/node_modules",
+        "b/node_modules",
+        "c/node_modules",
+    )
+    # 这一次判断不能带的，预同步带过也不带。
+    narrowed = _plan(raw("a/node_modules", files=15000, size=100), eligible=())
+    assert workspace_env.fenced_carry(narrowed, _presynced("a/node_modules")) == ()
+    assert workspace_env.FENCED_MAX_FILES == 20000
+    assert workspace_env.FENCED_MAX_BYTES == 512 * 1024 * 1024
