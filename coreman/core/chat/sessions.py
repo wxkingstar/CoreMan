@@ -12,7 +12,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Delete, delete, func, select, update
+from sqlalchemy import CursorResult, Delete, delete, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -92,6 +92,8 @@ async def get_or_create(
     lineage = list(row.lineage or []) if (fresh and row is not None) else []
     # 换了新会话也就没有「接着处理」可言：不再提醒换过模型。
     notice = row.switch_notice if (fresh and row is not None) else None
+    # 记号在这一轮把活跃时间刷新之前看：刷新之后它就作废了（见 rebound_of）。
+    rebound = rebound_of(row) if fresh else None
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
@@ -129,7 +131,7 @@ async def get_or_create(
         tuple(uuid.UUID(item["id"]) for item in lineage),
         notice,
         state_mirrored=bool(fresh and row is not None and row.mirrored_session_id == sid),
-        rebound_from=rebound_of(row) if fresh else None,
+        rebound_from=rebound,
     )
 
 
@@ -323,12 +325,24 @@ async def carry_over(
 
 def rebound_of(row: ChatSession | None) -> Rebound | None:
     """这一行会话「原生记录还在上一个实例上」的记号。没有记、记的不是它现在这个 relay 会话
-    （会话换新之后旧记号自然对不上）、或记得不像样，都返回 None。"""
+    （会话换新之后旧记号自然对不上）、或记得不像样，都返回 None。
+
+    记号只在记下之后这个会话还没开过轮时有效：记的时候存了当时的活跃时间（`at`），开轮会刷新
+    它（`get_or_create` 等）。之后有一轮没经过接手就开了（比如还不认识这个记号的旧版本处理了
+    它），现在的实例上已经有了更新的原生记录，再从上一个实例搬过来会盖掉它，所以作废。收尾
+    不刷新活跃时间：改绑时正在跑的那一轮跑完不影响它。没有 `at` 的记号照旧算数。
+    """
     note = row.rebound_from if row is not None else None
     if row is None or not isinstance(note, dict):
         return None
     if note.get("session") != str(row.relay_session_id):
         return None
+    if "at" in note:
+        try:
+            if datetime.fromisoformat(str(note["at"])) != row.last_active_at:
+                return None
+        except ValueError:
+            return None
     try:
         return Rebound(uuid.UUID(str(note["relay"])), str(note["dir"]))
     except (KeyError, ValueError):
@@ -359,20 +373,44 @@ async def mark_rebound(
 
     已经记着更早一个实例的不改：连着改绑两次、中间没聊过的会话，原生记录仍在最初那个实例上。
     """
-    for row in await list_for_bot(session, bot_id):
+    # 按库里此刻的值读：记号里存的活跃时间必须是这一行真正的值（见 rebound_of）。先把调用方
+    # 改过还没写下去的（carry_over）写下去，重读时才不会丢。
+    await session.flush()
+    rows = await session.scalars(
+        select(ChatSession)
+        .where(ChatSession.bot_id == bot_id)
+        .execution_options(populate_existing=True)
+    )
+    for row in rows:
         if row.relay_session_id in relay_sessions and rebound_of(row) is None:
             row.rebound_from = {
                 "session": str(row.relay_session_id),
                 "relay": str(relay_id),
                 "dir": directory,
+                "at": row.last_active_at.isoformat(),
             }
     await session.flush()
 
 
 async def settle_rebound(
-    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    keep_fallback: bool = False,
 ) -> None:
-    """这个 relay 会话的原生记录已经在员工现在的实例上了：去掉「还在上一个实例上」的记号。"""
+    """这个 relay 会话的原生记录已经在员工现在的实例上了：去掉「还在上一个实例上」的记号（写成
+    SQL 的 NULL，`rebound_from IS NOT NULL` 数得出还没接过来的）。
+
+    `keep_fallback`：刚从上一个实例接过来。续接已经被清掉的（改绑时手上那一轮正是上一次切换
+    后的首轮，它收尾时清了）重新指向自己：目标上原生续不上时仍有原对话可用。
+    """
+    values: dict[str, Any] = {"rebound_from": null()}
+    if keep_fallback:
+        values["inherited_from"] = func.coalesce(
+            ChatSession.inherited_from, ChatSession.relay_session_id
+        )
     await session.execute(
         update(ChatSession)
         .where(
@@ -380,7 +418,7 @@ async def settle_rebound(
             ChatSession.session_key == session_key,
             ChatSession.relay_session_id == relay_session_id,
         )
-        .values(rebound_from=None)
+        .values(**values)
     )
 
 

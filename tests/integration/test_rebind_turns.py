@@ -240,3 +240,73 @@ async def test_entry_that_names_its_own_session_fetches_it_when_rebound_after_it
     assert nodes.calls == ([STATUS, STATUS] if rebind_after_claim else [])
     if rebind_after_claim:
         assert (await session_row(db_session, bot)).rebound_from is None
+
+
+async def test_note_is_void_once_a_turn_opened_on_the_session_without_fetching_it(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, target, nodes, sid = await talked(db_engine, db_session, monkeypatch)
+    # 还不认识这个记号的旧版本在新实例上开了一轮：现在的实例上已经有更新的原生记录。
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "接着说")
+
+    await run(db_engine, t, fake)
+
+    # 记号作废：不连节点、不从上一个实例搬旧记录盖掉它，也不换新会话。
+    assert nodes.calls == [] and nodes.imported == []
+    assert fake.requests[0]["session_id"] == str(sid)
+    assert await served_on(db_session, t.id) == target.id
+    row = await session_row(db_session, bot)
+    assert row.relay_session_id == sid and row.lineage == []
+
+
+async def test_turn_running_at_the_rebind_leaves_the_note_and_the_text_fallback(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, old, target, nodes, sid = await talked(db_engine, db_session, monkeypatch, move=False)
+    # 这个会话刚从更早一次切换带过来（首轮附着原对话备用）。
+    row = await session_row(db_session, bot)
+    row.inherited_from = sid
+    await db_session.commit()
+    original = ChatTaskHandler._open_turn
+    moved: list[bool] = []
+
+    async def rebind_meanwhile(self, ctx, intake, relay, started):  # type: ignore[no-untyped-def]
+        pre = await original(self, ctx, intake, relay, started)
+        if not moved:
+            # 这一轮已经在原实例上开了流，员工被只改绑定到了 node-2。
+            moved.append(True)
+            await db_session.refresh(bot)
+            await rebound(db_session, bot, old, target, sid)
+        return pre
+
+    monkeypatch.setattr(ChatTaskHandler, "_open_turn", rebind_meanwhile)
+    first = await chat_task(db_session, bot, "第二句")
+    await run(db_engine, first, FakeRelay("normal"))
+
+    # 那一轮在原实例上跑完、收尾时清了续接；但它没开新的轮，记号仍然有效。
+    assert await served_on(db_session, first.id) == old.id
+    row = await session_row(db_session, bot)
+    assert sessions.rebound_of(row) == sessions.Rebound(old.id, bot.working_dir)
+    assert row.inherited_from is None
+
+    fake = FakeRelay("normal")
+    second = await chat_task(db_session, bot, "接着说")
+    await run(db_engine, second, fake)
+
+    # 新实例上的第一轮把它接了过来并原生续；续不上时驱动仍有原对话可用。
+    assert nodes.calls == [STATUS, STATUS]
+    (body,) = fake.requests
+    assert body["session_id"] == str(sid)
+    assert "先问一句" in body["resume_fallback"]
+    assert await served_on(db_session, second.id) == target.id
+    assert (await session_row(db_session, bot)).rebound_from is None

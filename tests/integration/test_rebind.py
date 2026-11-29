@@ -425,6 +425,41 @@ async def test_nodes_are_not_asked_while_a_turn_is_running_on_the_old_instance(
     assert nodes.calls == PROBE
 
 
+async def test_nodes_are_not_asked_while_a_turn_is_running_on_the_target_instance(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+
+    bot, _, target, nodes = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "idle")
+    # 目标实例上已经有这位员工的一轮在跑（比如上一次改绑之后）：它的节点同样要等目录空闲。
+    db_session.add(
+        ChatLog(
+            bot_id=bot.id,
+            bot_key=bot.bot_key,
+            platform=bot.platform,
+            chat_type="single",
+            session_key="elsewhere",
+            relay_session_id=uuid.uuid4(),
+            relay_server_id=target.id,
+            message_type="text",
+            status="running",
+            request_at=datetime.now(UTC),
+        )
+    )
+    await db_session.commit()
+
+    found = await ready(db_session, bot, target)
+
+    assert found is not None and found.confirmed == {}
+    assert nodes.calls == PROBE
+    # 一个都没确认：改绑时都记下原生记录还在原实例上，留到各自的第一轮再接。
+    await rebind.carry_sessions(db_session, bot, "claude", found)
+    row = await db_session.get(ChatSession, (bot.id, "idle"), populate_existing=True)
+    assert row is not None and row.relay_session_id == sid
+    assert sessions.rebound_of(row) == sessions.Rebound(found.source_relay_id, found.source_dir)
+
+
 @pytest.mark.parametrize("problem", ["error", "timeout", "malformed", "none-current"])
 async def test_status_that_cannot_answer_leaves_every_session_unconfirmed(
     db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, problem: str
@@ -609,7 +644,16 @@ async def test_catch_up_copies_nothing_when_both_nodes_vouch_for_the_mirror(
 
 
 @pytest.mark.parametrize(
-    "why", ["unacknowledged", "not-current", "not-available", "running", "setting-off", "no-answer"]
+    "why",
+    [
+        "unacknowledged",
+        "not-current",
+        "not-available",
+        "running",
+        "running-on-target",
+        "setting-off",
+        "no-answer",
+    ],
 )
 async def test_catch_up_copies_the_session_the_old_way_when_the_mirror_is_not_vouched_for(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, why: str
@@ -625,8 +669,9 @@ async def test_catch_up_copies_the_session_the_old_way_when_the_mirror_is_not_vo
     elif why == "no-answer":
         # 镜像问不到（比如节点回了错）：不凭镜像，照原来的方式搬。
         nodes.status, asked = AgentError("Agent 未完成操作", code="operation_failed"), [STATUS]
-    elif why == "running":
-        # 原实例上还有这位员工别的轮次在跑：节点要等目录空闲才答镜像的事，不问，直接搬。
+    elif why in ("running", "running-on-target"):
+        # 原实例（或改绑之后新轮次都落在的目标实例）上还有这位员工别的轮次在跑：节点要等目录
+        # 空闲才答镜像的事，不问，直接搬。
         db_session.add(
             ChatLog(
                 bot_id=bot.id,
@@ -635,7 +680,7 @@ async def test_catch_up_copies_the_session_the_old_way_when_the_mirror_is_not_vo
                 chat_type="single",
                 session_key="elsewhere",
                 relay_session_id=uuid.uuid4(),
-                relay_server_id=old.id,
+                relay_server_id=old.id if why == "running" else target.id,
                 message_type="text",
                 status="running",
                 request_at=datetime.now(UTC),
@@ -646,7 +691,7 @@ async def test_catch_up_copies_the_session_the_old_way_when_the_mirror_is_not_vo
         row = await db_session.get(Setting, state_mirror.SETTING_KEY)
         assert row is not None
         row.value = "off"
-    if why in ("unacknowledged", "running", "setting-off"):
+    if why in ("unacknowledged", "running", "running-on-target", "setting-off"):
         asked = []
     origin = await rebound(db_session, bot, old, target, sid)
 

@@ -936,12 +936,21 @@ class OpenStage(ChatStageBase):
                 raise ReboundPending(info.relay_session_id, origin, relay.id)
             if not done[3]:
                 return await text_carry("not_caught_up")
+        caught = origin.relay_id != relay.id
         await sessions.settle_rebound(
             session,
             bot_id=intake.bot.id,
             session_key=key,
             relay_session_id=info.relay_session_id,
+            keep_fallback=caught,
         )
+        if caught:
+            # 接过来了：这一轮原生续；续不上时驱动用原对话（与 settle_rebound 写进库里的一致）。
+            return replace(
+                info,
+                rebound_from=None,
+                inherited_from=info.inherited_from or info.relay_session_id,
+            )
         return replace(info, rebound_from=None)
 
     async def _live_mode(
@@ -1031,6 +1040,8 @@ class OpenStage(ChatStageBase):
                 or current.last_active_at < datetime.now(UTC) - timedelta(hours=ttl)
             ):
                 raise ValueError("collaboration source session changed or expired")
+            # 记号在刷新活跃时间之前看：刷新之后它就作废了（见 sessions.rebound_of）。
+            note = sessions.rebound_of(current)
             current.last_active_at = datetime.now(UTC)
             current.last_speaker_user_id = intake.speaker.user_id
             resumed = await self._settle_rebound(
@@ -1041,7 +1052,7 @@ class OpenStage(ChatStageBase):
                     row.source_relay_session_id,
                     False,
                     False,
-                    rebound_from=sessions.rebound_of(current),
+                    rebound_from=note,
                 ),
                 session_key=row.source_session_key,
             )

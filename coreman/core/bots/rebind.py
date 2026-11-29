@@ -115,8 +115,8 @@ async def confirm(
     """改绑之前就能确认「目标实例开轮前从镜像恢复得出来」的会话，以及确认之前各自的活跃时间。
 
     只问这样的会话：平台记着它最近一轮由节点确认做了镜像；此刻没有任务在手上；没有记着原生
-    记录还在更早一个实例上。员工有轮次正在原实例上跑时不问（节点要等这个目录空闲才答，会占住
-    它的操作锁半分钟）。问不到、超时都当作一个也没确认：这些会话留到各自的第一轮再接。
+    记录还在更早一个实例上。员工有轮次正在原实例或目标实例上跑时不问（节点要等这个目录空闲才
+    答，会占住它的操作锁半分钟）。问不到、超时都当作一个也没确认：这些会话留到各自的第一轮再接。
     """
     provider = old.model_provider
     acknowledged = await state_mirror.mirrored_sessions(session, bot.id, provider)
@@ -137,7 +137,11 @@ async def confirm(
         and sessions.rebound_of(row) is None
     }
     stamps = dict(list(stamps.items())[:CONFIRM_MAX])
-    if not stamps or await chat_logs.running_on(session, bot.id, old.id):
+    if (
+        not stamps
+        or await chat_logs.running_on(session, bot.id, old.id)
+        or await chat_logs.running_on(session, bot.id, target.id)
+    ):
         return {}
     try:
         async with asyncio.timeout(CONFIRM_SECONDS):
@@ -264,7 +268,8 @@ async def catch_up(
     调用时平台已经按会话串行（同会话更早的任务都结束了），这个会话在哪个实例上都没有轮次在
     写——原来的流程靠隔离和等待保证的就是这一点，所以这里用同一套办法，只是推迟到用到它的时候：
 
-    - 平台记着它最近一轮做过镜像、原实例上此刻又没有这位员工的轮次在跑（节点要等目录空闲才答）：
+    - 平台记着它最近一轮做过镜像、两个实例上此刻都没有这位员工的轮次在跑（节点要等目录空闲才
+      答；正在开的这一轮还没写进行中的记录，不算）：
       问两头节点，都认可镜像就不用搬，目标节点开轮前从镜像恢复；
     - 否则照原来的方式把这个会话的文件从原实例搬到目标实例（`copy_sessions`）。
 
@@ -286,6 +291,7 @@ async def catch_up(
                 and relay_session_id
                 in await state_mirror.mirrored_sessions(session, bot.id, provider)
                 and not await chat_logs.running_on(session, bot.id, source.id)
+                and not await chat_logs.running_on(session, bot.id, target.id)
             )
             # 读完就把连接还回去：下面连节点可能要几十秒。
             await session.commit()
