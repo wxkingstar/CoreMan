@@ -130,6 +130,10 @@ class Capability(BaseModel):
     # 驱动能把新会话从另一个会话分叉出来（飞书话题继承群主会话）。旧节点没有，退回附上群主会话
     # 最近的对话。
     session_fork_v1: StrictBool = False
+    # Claude 驱动在工具调用帧里带操作对象（`x_target`：读写的文件、检索词、网址），平台记进工具
+    # 轨迹。旧节点没有，Claude 的轨迹里只有 Bash 带命令，其余工具只有名字。别的驱动的参数里本来
+    # 就有，不声明这一项。
+    tool_trace_v1: StrictBool = False
     # 记忆在工作目录的 .coreman-memory/，Claude 与 Codex 共用。旧节点没有，Codex 读不到记忆。
     memory_layout_v1: StrictBool = False
     # 守护进程自检通过、能在沙箱里跑个人助理的轮次（见 runtime_daemon/sandbox.py）。旧节点没有，

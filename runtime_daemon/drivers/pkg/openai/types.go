@@ -96,6 +96,10 @@ type ToolCall struct {
 	// Summary is a CoreMan extension: one short, human line saying what the
 	// tool is doing (e.g. Bash's description). Older platforms ignore it.
 	Summary string `json:"x_summary,omitempty"`
+	// Target is a CoreMan extension: what the call acts on (a file path, a
+	// search pattern, a URL), kept by the platform as the turn's tool trace.
+	// Never tool output. Older platforms ignore it.
+	Target string `json:"x_target,omitempty"`
 }
 
 // ToolSummaryRunes caps a tool summary; it is shown in a one-line status.

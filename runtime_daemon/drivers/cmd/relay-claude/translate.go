@@ -457,6 +457,7 @@ func (t *sseTranslator) emitToolStart(w http.ResponseWriter, flusher http.Flushe
 		Type:     "function",
 		Function: openai.ToolCallFunction{Name: name, Arguments: arguments},
 		Summary:  summary,
+		Target:   toolCallTarget(name, input),
 	}
 	t.emit(w, flusher, openai.ChatCompletionResponse{
 		ID: t.chatID, Object: "chat.completion.chunk", Created: t.created, Model: t.model,
