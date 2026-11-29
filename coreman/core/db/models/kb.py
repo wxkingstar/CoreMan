@@ -12,6 +12,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     Date,
     DateTime,
@@ -19,6 +20,7 @@ from sqlalchemy import (
     Identity,
     Index,
     Integer,
+    PrimaryKeyConstraint,
     Text,
     Uuid,
 )
@@ -34,6 +36,8 @@ KNOWLEDGE_SOURCES = ("task", "rules", "catalog", "roster", "group")
 KNOWLEDGE_ITEM_STATUSES = ("pending", "compiled", "dropped", "purged")
 KNOWLEDGE_RUN_MODES = ("daily", "cold_start", "purge")
 KNOWLEDGE_RUN_STATUSES = ("running", "ok", "skipped", "needs_review", "failed")
+# 一个群没被扫描的自动原因：外部群、群名敏感、查不到群信息（按外部群处理）、其实只有一个人。
+KNOWLEDGE_CHAT_SKIPS = ("external", "sensitive_name", "unknown", "solo")
 
 
 class KnowledgeItem(Base):
@@ -97,4 +101,39 @@ class KnowledgeRun(Base):
     started_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=sql("now()")
     )
+    # 运行中每分钟更新一次：进程被杀后它不再前进，下一次运行据此认出这一行已经死了。
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class KnowledgeChat(Base):
+    """知识库见过的群：扫不扫、为什么不扫。
+
+    `manual` 是管理员加的黑名单；`skip_reason` 是平台自己判断的（每 24 小时重查一次）。两者有一个
+    成立就不读这个群的对话。
+    """
+
+    __tablename__ = "knowledge_chats"
+    __table_args__ = (
+        PrimaryKeyConstraint("platform", "chat_id"),
+        CheckConstraint(
+            f"skip_reason IS NULL OR {enum_check('skip_reason', KNOWLEDGE_CHAT_SKIPS)}",
+            name="skip_reason",
+        ),
+    )
+    platform: Mapped[str] = mapped_column(Text)
+    chat_id: Mapped[str] = mapped_column(Text)
+    name: Mapped[str | None] = mapped_column(Text)
+    manual: Mapped[bool] = mapped_column(Boolean, server_default=sql("false"))
+    skip_reason: Mapped[str | None] = mapped_column(Text)
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 移出黑名单的那一天：只读这一天之后的对话，中间的不补。
+    scan_from: Mapped[date | None] = mapped_column(Date)
+    # 黑名单是谁、什么时候加的。
+    excluded_by: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    excluded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=sql("now()")
+    )

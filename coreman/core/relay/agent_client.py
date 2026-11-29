@@ -45,6 +45,7 @@ OPERATIONS = {
     "session-export",
     "session-read",
     "session-import",
+    "session-purge",
     "seat-create",
     "seat-login-start",
     "seat-login-complete",

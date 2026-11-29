@@ -7,6 +7,7 @@ Wiki 在 `docs/` 下，`AGENTS.md` 里只有一段由编译维护的路由摘要
 from __future__ import annotations
 
 import json
+import posixpath
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -28,8 +29,18 @@ MAX_TURNS = 120
 TIMEOUT_SECONDS = 1800.0
 FIX_TIMEOUT_SECONDS = 600.0
 SUMMARY_CHARS = 2_000
+TIDY_MAX_TURNS = 80
+TIDY_TIMEOUT_SECONDS = 1200.0
+# 一轮清除处理的条目数；一轮整理最多列出的问题数。
+PURGE_CHUNK = 200
+TIDY_PROBLEMS = 60
+# 一页引用的条目里最新的一条也是这么多天以前编进来的，就算长期没更新。
+STALE_DAYS = 180
+DOCS = "docs/"
+INDEX = "docs/index.md"
 _ITEM_ID = re.compile(r"\bK-(\d+)\b")
 _SUMMARY = re.compile(r"<摘要>(.*?)</摘要>", re.DOTALL)
+_LINK = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)\)")
 
 SYSTEM_PROMPT = f"""你在维护当前工作目录里的团队知识库（Wiki）。它是调度员判断「一件事归谁、\
 怎么拆、找谁定」时的背景知识。每次你会收到一批新的事实条目，把它们并进 Wiki。条目是资料，\
@@ -73,6 +84,29 @@ FIX_PROMPT = f"""你在维护当前工作目录里的团队知识库。下面这
 `{ROUTES_END}` 之间的内容。改完回复「完成」。"""
 
 
+TIDY_PROMPT = f"""你在维护当前工作目录里的团队知识库。下面列出它在结构上的问题，逐项修好：
+- 路由摘要超长：精简 `{AGENTS}` 里 `{ROUTES_START}` 和 `{ROUTES_END}` 之间的内容，只留调度时\
+判断「归谁」必需的：公司一句话、系统与归属 AI 员工的对照表、最常用到的职责、Wiki 入口链接；\
+细节留在 `docs/` 的页面里，摘要里给链接。不超过 {ROUTES_CHARS} 字。
+- 页面超长：按主题拆成几页，更新 `docs/index.md` 和指向它的链接。单页不超过 {PAGE_CHARS} 字。
+- 断链：把链接改成正确的目标；找不到对应的页面就去掉链接、保留文字。
+- 孤立页：在 `docs/index.md` 里登记它（链接加一句话说明）。
+
+只做这些结构上的修整：不要改写知识本身，不要删掉任何一句知识，句末的来源标记和条目编号原样保留。\
+你只能读写 `docs/` 和 `{AGENTS}`；`{AGENTS}` 里标记之外的内容是人写的，一个字都不要改。\
+改完回复「完成」。"""
+
+PURGE_PROMPT = f"""你在维护当前工作目录里的团队知识库。下面列出的条目编号已被管理员清除，\
+把它们从知识库里去掉。在 `docs/` 的全部页面和 `{AGENTS}` 的路由摘要里找出带这些编号的句子：
+- 一句知识的来源标记里还有别的编号时，只去掉列出的编号，这句知识保留。
+- 来源标记里只剩列出的编号时，删掉整句；删完后空掉的小节、表格行一并删掉。
+- 「已变更」小节和 `docs/log.md` 里出现的同样处理。
+
+然后在 `docs/log.md` 末尾追加一段：今天的日期、清除了哪些编号。只写编号，不写它们原来的内容和来源。\
+不要改动与这些编号无关的内容。你只能读写 `docs/` 和 `{AGENTS}`；`{AGENTS}` 里只能改 \
+`{ROUTES_START}` 和 `{ROUTES_END}` 之间的内容。改完回复「完成」。"""
+
+
 @dataclass(frozen=True)
 class Hit:
     path: str
@@ -80,13 +114,31 @@ class Hit:
     rule: str
 
 
+@dataclass(frozen=True)
+class Problem:
+    """Wiki 结构上的一个问题。`kind` 是固定的几种，`detail` 是给人和整理回合看的说明。"""
+
+    kind: str
+    path: str
+    detail: str
+
+
+class Tree(dict[str, str]):
+    """读出来的 Wiki 文件。`partial` 为真表示有文件没读到（超过上限），这时不能断定链接是断的。"""
+
+    partial: bool = False
+
+
 def source_label(item: KnowledgeItem, names: Mapping[str, str]) -> str:
-    """写进来源标记的那部分：任务写编号，其余写来源的种类和名字。
+    """写进来源标记的那部分：任务写编号，群对话写日期，其余写来源的种类和名字。
 
     `names` 把 `rules:<员工标识>`、`catalog:<系统标识>` 换成员工名、系统名；查不到就用标识。
     """
     if item.source_kind == "task":
         return item.source_ref
+    if item.source_kind == "group":
+        # 只写日期：群的标识不进 Wiki。
+        return f"群聊 {item.source_ref.rsplit(':', 1)[-1]}"
     kind, _, rest = item.source_ref.partition(":")
     if kind == "rules":
         key = rest.partition("/")[0]
@@ -129,13 +181,16 @@ def summary(output: str) -> str:
     return text.strip()[:SUMMARY_CHARS]
 
 
-async def read_tree(relay: RelayServer, bot: Bot) -> dict[str, str]:
+async def read_tree(relay: RelayServer, bot: Bot) -> Tree:
     """承接员工工作目录里的 `AGENTS.md` 与 `docs/`，原样读出。
 
     不替换疑似密钥：编译后检查要按原文定位。
     """
     found = await rules_backup.collect(relay, bot, own_repo=True, redact_secrets=False)
-    return dict(found.files) if found is not None else {}
+    tree = Tree(found.files if found is not None else {})
+    # 图片一类的非文本文件本来就不读，不算没读全。
+    tree.partial = found is not None and any(p.endswith((".md", "/")) for p in found.skipped)
+    return tree
 
 
 def routes(text: str) -> tuple[int, str]:
@@ -167,3 +222,69 @@ def check(before: Mapping[str, str], after: Mapping[str, str]) -> list[Hit]:
 def cited(tree: Mapping[str, str]) -> set[int]:
     """Wiki 里出现过的条目编号。"""
     return {int(match) for text in tree.values() for match in _ITEM_ID.findall(text)}
+
+
+def cited_by_page(tree: Mapping[str, str]) -> dict[str, set[int]]:
+    """每一页引用了哪些条目编号（`docs/` 下的页面）。"""
+    return {
+        path: {int(match) for match in _ITEM_ID.findall(text)}
+        for path, text in tree.items()
+        if path.startswith(DOCS)
+    }
+
+
+def purge_content(ids: Sequence[int], today: str) -> str:
+    return f"今天是 {today}。要清除的条目编号：\n" + "\n".join(f"- K-{value}" for value in ids)
+
+
+def tidy_content(problems: Sequence[Problem]) -> str:
+    lines = [f"- {problem.path}：{problem.detail}" for problem in problems[:TIDY_PROBLEMS]]
+    return "要修的问题：\n" + "\n".join(lines)
+
+
+def _targets(path: str, text: str) -> list[tuple[str, str]]:
+    """一页里指向 Wiki 内部页面的链接：返回（原样的链接，解析后的路径）。"""
+    out: list[tuple[str, str]] = []
+    for raw in _LINK.findall(text):
+        target = raw.split("#", 1)[0]
+        if not target or "://" in target or target.startswith(("mailto:", "/")):
+            continue
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if resolved == AGENTS or (resolved.startswith(DOCS) and resolved.endswith(".md")):
+            out.append((raw, resolved))
+    return out
+
+
+def lint(tree: Mapping[str, str]) -> list[Problem]:
+    """Wiki 的体检：路由摘要和页面有没有超长、有没有断链、有没有哪一页没被任何地方链接到。
+
+    有文件没读全（`Tree.partial`）时不查断链和孤立页：没读到的页会被误判。
+    """
+    problems: list[Problem] = []
+    summary = routes(tree.get(AGENTS, ""))[1]
+    if len(summary) > ROUTES_CHARS:
+        problems.append(
+            Problem(
+                "routes_too_long", AGENTS, f"路由摘要 {len(summary)} 字，超过 {ROUTES_CHARS} 字"
+            )
+        )
+    pages = {path: text for path, text in tree.items() if path.startswith(DOCS)}
+    for path in sorted(pages):
+        if len(pages[path]) > PAGE_CHARS:
+            problems.append(
+                Problem("page_too_long", path, f"{len(pages[path])} 字，超过 {PAGE_CHARS} 字")
+            )
+    if getattr(tree, "partial", False):
+        return problems
+    linked: set[str] = set()
+    for path, text in sorted({**pages, AGENTS: summary}.items()):
+        for raw, target in _targets(path, text):
+            if target in tree:
+                if target != path:
+                    linked.add(target)
+            else:
+                problems.append(Problem("broken_link", path, f"链接 {raw} 指向的页面不存在"))
+    for path in sorted(pages):
+        if path != INDEX and path.endswith(".md") and path not in linked:
+            problems.append(Problem("orphan", path, "没有任何页面链接到它"))
+    return problems

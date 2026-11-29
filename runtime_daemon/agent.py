@@ -14,6 +14,7 @@ import math
 import os
 import re
 import select
+import shutil
 import signal
 import socket
 import subprocess
@@ -41,6 +42,8 @@ SESSION_TOTAL = 512 * 1024 * 1024
 SESSION_FILES = 5000
 SESSION_ONE_TOTAL = 256 * 1024 * 1024
 SESSION_ONE_FILES = 1000
+# 一次最多点名删除这么多个会话的记录。
+SESSION_PURGE_MAX = 50
 SESSION_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 # Codex 把一个 thread 的完整记录存在 sessions/年/月/日/rollout-<开始时间>-<thread>.jsonl。
 CODEX_ROLLOUT = re.compile(
@@ -609,6 +612,46 @@ class Agent:
         part.chmod(0o600)
         os.replace(part, path)
         return {"success": True, "received": received, "installed": True}
+
+    def session_purge(self, data: dict) -> dict:
+        """删掉点名的会话留在本机的记录：CLI 的对话记录，和驱动按会话存的目录。
+
+        给平台自己起的一次性回合用（知识库的抽取回合）：材料不该留在节点上。只删点名的会话，
+        不跟随链接；记录本来就不在的不算错。
+        """
+        sessions = data.get("sessions")
+        if (
+            not isinstance(sessions, list)
+            or not 1 <= len(sessions) <= SESSION_PURGE_MAX
+            or not all(isinstance(sid, str) and SESSION_ID.fullmatch(sid) for sid in sessions)
+        ):
+            raise OperationError("会话标识无效")
+        workspace = self.workspace(str(data.get("working_dir") or ""))
+        project = self.project_dir_for(workspace) if self.provider == "claude" else None
+        removed = 0
+        for sid in sessions:
+            targets: list[Path] = []
+            if self.provider == "codex":
+                # 先找 rollout：它靠驱动会话目录里记的 thread id 定位，那个目录下面就要删。
+                rollout = self.codex_rollout(sid)
+                if rollout is not None:
+                    targets.append(rollout)
+            if project is not None:
+                targets += [project / f"{sid}.jsonl", project / sid]
+            if self.sessions_dir is not None:
+                targets += [self.sessions_dir / f"{sid}.jsonl", self.sessions_dir / sid]
+            for target in targets:
+                try:
+                    if target.is_symlink() or target.is_file():
+                        target.unlink()
+                    elif target.is_dir():
+                        shutil.rmtree(target)
+                    else:
+                        continue
+                except OSError as exc:
+                    raise OperationError("删除会话记录失败") from exc
+                removed += 1
+        return {"success": True, "removed": removed}
 
     def assigned_workspaces(self) -> list[str]:
         directories = []
@@ -1377,6 +1420,8 @@ class Agent:
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
                 "memory_layout": 2,
+                # 能按会话删掉一次性回合留下的对话记录（知识库的抽取回合用）。
+                "session_purge": 1 if self.provider in ("claude", "codex") else 0,
                 # 同一网络区的节点之间，换机压缩包可由目标节点直接拉取，不经平台中转。
                 **(
                     {"workspace_direct": direct}
@@ -1426,6 +1471,8 @@ class Agent:
                 return self.pull(data)
             if kind == "install-skill":
                 return self.install_skill(data)
+            if kind == "session-purge":
+                return self.session_purge(data)
             if kind in {"session-export", "session-read", "session-import"}:
                 from .workspace import Workspace
 
