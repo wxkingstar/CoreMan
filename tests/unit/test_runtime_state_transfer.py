@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import threading
 import uuid
 
 import pytest
@@ -307,14 +308,16 @@ def test_the_state_step_has_a_time_budget_for_hashing(agent, monkeypatch):
     mirrored_session(agent)
     plain = call(agent, "export", "one")
     clock = [1000.0]
-    monkeypatch.setattr(state_mirror.time, "monotonic", lambda: clock[0])
-    real = state_mirror.os.read
+    # 只拨换机这一步的钟（state_mirror.now），不动整个进程的 time.monotonic 与 os.read。
+    monkeypatch.setattr(state_mirror, "now", lambda: clock[0])
+    real = state_mirror.candidate_fd
 
-    def slow(fd, size):
+    def slow(folder, parts):
+        # 每打开一个要算哈希的文件，钟就走过一整份时间：读第一块之后就超时。
         clock[0] += state_mirror.STATE_EXPORT_BUDGET
-        return real(fd, size)
+        return real(folder, parts)
 
-    monkeypatch.setattr(state_mirror.os, "read", slow)
+    monkeypatch.setattr(state_mirror, "candidate_fd", slow)
 
     asked = call(agent, "export", "one", state_mirror=True)
 
@@ -327,7 +330,7 @@ def test_the_idle_wait_counts_against_the_same_budget(agent, monkeypatch):
     mirrored_session(agent)
     plain = call(agent, "export", "one")
     clock = [1000.0]
-    monkeypatch.setattr(state_mirror.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(state_mirror, "now", lambda: clock[0])
     waits = []
 
     def idle(working_dir, timeout):
@@ -374,17 +377,28 @@ def test_a_mirror_file_swapped_before_it_is_read_fails_the_pack_cleanly(agent, m
             os.mkfifo(path)
 
     swap_before_open(monkeypatch, make)
+    raised: list[BaseException] = []
 
-    with pytest.raises(OperationError):
-        call(
-            agent,
-            "pack",
-            "one",
-            action="create",
-            manifest=asked["manifest"],
-            transfer_id=str(uuid.uuid4()),
-            state_mirror=True,
-        )
+    def pack():
+        try:
+            call(
+                agent,
+                "pack",
+                "one",
+                action="create",
+                manifest=asked["manifest"],
+                transfer_id=str(uuid.uuid4()),
+                state_mirror=True,
+            )
+        except BaseException as exc:  # noqa: BLE001 交回测试线程判断
+            raised.append(exc)
+
+    # 打开管道时若被阻塞，打包会一直挂着：放进线程里限时等，退化时测试失败而不是卡死。
+    worker = threading.Thread(target=pack, daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive()
+    assert len(raised) == 1 and isinstance(raised[0], OperationError)
     needle = outside.read_bytes()[:64]
     for path in agent.root.glob(".coreman-transfer-*/**/*"):
         if path.is_file():

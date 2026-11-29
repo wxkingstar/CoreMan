@@ -129,6 +129,11 @@ class Unfinished(Exception):
     """清理走到了本次的项数或时间上限：剩下的下次接着来。"""
 
 
+def now() -> float:
+    """换机带镜像那一步的计时（time.monotonic()）：测试替换它就能拨钟，不动整个进程的时钟。"""
+    return time.monotonic()
+
+
 class Budget:
     """一次清理最多走的项数与截止时刻（time.monotonic()）。"""
 
@@ -1683,7 +1688,7 @@ def transfer_files(
     只带真正的镜像内容：顶层的 `.gitignore`，和每个完整会话镜像（见 transfer_candidates）的清单
     与它列的文件；别的名字（员工写得到这个目录）一律不带。每个文件按目录描述符打开：链接、管道、
     设备、别处还有硬链接的文件、不是本用户的文件、比清单列的短的文件，都使整个会话不带。哈希与大小来自
-    打开的描述符本身。deadline 是 time.monotonic() 的时刻。
+    打开的描述符本身。deadline 是 now()（即 time.monotonic()）的时刻。
     """
     if not SUPPORTED:
         return [], 0
@@ -1707,7 +1712,7 @@ def transfer_files(
             digest = hashlib.sha256()
             size = 0
             while chunk := os.read(fd, COPY_CHUNK):
-                if deadline is not None and time.monotonic() > deadline:
+                if deadline is not None and now() > deadline:
                     raise Expired
                 digest.update(chunk)
                 size += len(chunk)
@@ -1739,7 +1744,7 @@ def transfer_files(
                 continue
             try:
                 for sid in names:
-                    if deadline is not None and time.monotonic() > deadline:
+                    if deadline is not None and now() > deadline:
                         raise Expired
                     try:
                         folder, _created = open_dir(backend, sid)

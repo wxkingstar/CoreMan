@@ -113,6 +113,7 @@ def mirror_dir(daemon, sid):
 def settle(daemon):
     root = Path(daemon.config["workspace_root"])
     assert daemon.state_mirror.wait_idle(str(root / "one"), 5)
+    assert drained(daemon.state_mirror)
 
 
 async def test_request_without_the_field_leaves_no_trace(daemon, monkeypatch):
@@ -386,7 +387,7 @@ def test_mirror_jobs_run_one_at_a_time(daemon, monkeypatch):
     for turn in turns:
         queue.finish(turn)
     assert queue.wait_idle("one", 5)
-    assert peak[0] == 1 and queue.active == {}
+    assert peak[0] == 1 and drained(queue)
 
 
 def test_unsupported_platform_declares_nothing(tmp_path, monkeypatch):
@@ -430,6 +431,8 @@ class Recorder:
 
         self.runs: list[str] = []
         self.marks: list[bool] = []
+        # 等不到放行的几次（工作线程里的断言会被它自己的 except 吞掉，只能记下来由测试断言）。
+        self.stuck: list[int] = []
         self.started = collections.defaultdict(threading.Event)
         self.release = collections.defaultdict(threading.Event)
         self.block = set(block)
@@ -441,9 +444,21 @@ class Recorder:
         number = len(self.runs)
         self.marks.append(folder_has(agent, working_dir, sid, "turn.open"))
         self.started[number].set()
-        if number in self.block:
-            assert self.release[number].wait(5)
+        if number in self.block and not self.release[number].wait(5):
+            self.stuck.append(number)
         return self.real(agent, working_dir, sid, **kwargs)
+
+
+def drained(queue):
+    """队列的记账都清空了：没有在跑的轮、排着或正在做的镜像、写了标记还没结束的轮。"""
+    with queue.lock:
+        return (
+            queue.active == {}
+            and not queue.dirty
+            and not queue.queued
+            and not queue.running
+            and queue.marked_inflight == {}
+        )
 
 
 def folder_has(agent, working_dir, sid, name):
@@ -487,10 +502,11 @@ def test_next_turn_keeps_the_mark_until_a_mirror_that_covers_it(daemon, monkeypa
     assert queue.wait_idle(wd, 5)
 
     # 第二次镜像开始时标记在；它在 B 结束之后才开始，做完后才撤标记。
-    assert recorder.marks == [True, True]
+    assert recorder.marks == [True, True] and recorder.stuck == []
     folder = mirror_dir(daemon, sid)
     assert (folder / f"files/project/{sid}.jsonl").read_text() == "turn a\nturn b\n"
     assert (folder / "manifest.json").exists() and not (folder / "turn.open").exists()
+    assert drained(queue)
 
 
 def test_turn_that_starts_and_ends_during_a_mirror_still_leaves_the_mark(daemon, monkeypatch):
@@ -512,9 +528,11 @@ def test_turn_that_starts_and_ends_during_a_mirror_still_leaves_the_mark(daemon,
     recorder.release[2].set()
     assert queue.wait_idle(wd, 5)
 
+    assert recorder.stuck == []
     folder = mirror_dir(daemon, sid)
     assert (folder / f"files/project/{sid}.jsonl").read_text() == "turn a\nturn b\n"
     assert (folder / "manifest.json").exists() and not (folder / "turn.open").exists()
+    assert drained(queue)
 
 
 def test_turn_that_never_marked_leaves_no_mark_and_no_job(daemon, monkeypatch):
@@ -539,8 +557,9 @@ def test_turn_that_never_marked_leaves_no_mark_and_no_job(daemon, monkeypatch):
     queue.finish(unmarked)
     assert queue.wait_idle(wd, 5)
 
-    assert len(recorder.runs) == 1 and not queue.queued
+    assert len(recorder.runs) == 1 and recorder.stuck == []
     assert not folder_has(agent, "one", sid, "turn.open")
+    assert drained(queue)
 
 
 def test_quick_turns_of_one_session_are_mirrored_once_or_twice(daemon, monkeypatch):
@@ -556,10 +575,11 @@ def test_quick_turns_of_one_session_are_mirrored_once_or_twice(daemon, monkeypat
     recorder.release[1].set()
     assert queue.wait_idle(wd, 5)
 
-    assert len(recorder.runs) <= 2
+    assert len(recorder.runs) <= 2 and recorder.stuck == []
     text = (mirror_dir(daemon, sid) / f"files/project/{sid}.jsonl").read_text()
     assert text == "".join(f"t{n}\n" for n in range(10))
     assert not (mirror_dir(daemon, sid) / "turn.open").exists()
+    assert drained(queue)
 
 
 def test_different_sessions_still_mirror_in_order(daemon, monkeypatch):
@@ -574,6 +594,7 @@ def test_different_sessions_still_mirror_in_order(daemon, monkeypatch):
     assert recorder.runs == [first, second]
     assert (mirror_dir(daemon, first) / "manifest.json").exists()
     assert (mirror_dir(daemon, second) / "manifest.json").exists()
+    assert drained(queue)
 
 
 async def test_cancel_during_prepare_leaves_no_orphan_mark(daemon, monkeypatch):
@@ -603,12 +624,16 @@ async def test_cancel_during_prepare_leaves_no_orphan_mark(daemon, monkeypatch):
         await task
     let_go.set()
     wd = str(daemon.agents["claude"].workspace("one"))
+    settled = False
     for _ in range(200):
         await asyncio.sleep(0.02)
         if daemon.state_mirror.wait_idle(wd, 0.01) and not daemon.state_mirror.active:
+            settled = True
             break
+    assert settled
     folder = mirror_dir(daemon, sid)
     assert not (folder / "turn.open").exists()
+    assert drained(daemon.state_mirror)
 
 
 def test_worker_survives_a_failing_mirror(daemon, monkeypatch, caplog):
@@ -629,3 +654,4 @@ def test_worker_survives_a_failing_mirror(daemon, monkeypatch, caplog):
     assert "state mirror failed" in caplog.text
     assert (mirror_dir(daemon, good) / "manifest.json").exists()
     assert queue.thread is not None and queue.thread.is_alive()
+    assert drained(queue)

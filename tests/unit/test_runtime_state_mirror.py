@@ -390,20 +390,24 @@ def test_stale_mirror_still_replaces_an_older_local_session(tmp_path):
     assert local.read_text() == "old\nnewer\n"
 
 
-def test_restore_waits_for_another_instance_to_finish_mirroring(tmp_path):
+def test_restore_waits_for_another_instance_to_finish_mirroring(tmp_path, monkeypatch):
     a, b = two_instances(tmp_path)
     sid = str(uuid.uuid4())
     native = claude_session(a, sid)
     state_mirror.mark_open(a, "one", sid)
-    # a 的镜像稍后才落好。
-    timer = threading.Timer(0.3, lambda: state_mirror.mirror(a, "one", sid))
-    timer.start()
-    started = time.monotonic()
-    try:
-        assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "restored"
-    finally:
-        timer.join()
-    assert time.monotonic() - started < 4
+    polls = []
+
+    def sleep(seconds):
+        # a 的镜像在 b 第一次等待时落好。
+        polls.append(seconds)
+        if len(polls) == 1:
+            assert state_mirror.mirror(a, "one", sid) == "mirrored"
+
+    monkeypatch.setattr(state_mirror.time, "sleep", sleep)
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "restored"
+
+    assert polls == [state_mirror.RESTORE_POLL]
     assert (b.claude_project_dir("one") / f"{sid}.jsonl").read_bytes() == native.read_bytes()
 
 
@@ -1272,7 +1276,7 @@ def test_restore_never_raises_for_an_invalid_working_directory(agent):
     assert state_mirror.restore(agent, "../elsewhere", str(uuid.uuid4())) == "none"
 
 
-def test_old_open_mark_is_not_waited_for(tmp_path):
+def test_old_open_mark_is_not_waited_for(tmp_path, monkeypatch):
     a, b = two_instances(tmp_path)
     sid = str(uuid.uuid4())
     claude_session(a, sid)
@@ -1280,11 +1284,12 @@ def test_old_open_mark_is_not_waited_for(tmp_path):
     state_mirror.mark_open(a, "one", sid)
     old = time.time() - 3600
     os.utime(folder_of(a, sid) / "turn.open", (old, old))
-    started = time.monotonic()
+    slept = []
+    monkeypatch.setattr(state_mirror.time, "sleep", slept.append)
 
     assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "stale"
 
-    assert time.monotonic() - started < 2
+    assert slept == []
 
 
 # ---- 原生一侧的目录也逐级打开（安全修复第二轮） ----
@@ -1620,26 +1625,29 @@ def test_intent_record_for_another_thread_is_ignored_and_removed(codex_pair):
     assert not (b.sessions_dir / sid / "codex_thread.txt").exists()
 
 
-def test_cleanup_of_a_huge_mirror_directory_is_bounded(agent):
+def test_cleanup_of_a_huge_mirror_directory_is_bounded(agent, monkeypatch):
+    """一次清理最多走 ENTRY_LIMIT 项：没清完这一轮算 incomplete、标记留着，之后几次接着清完。"""
+    monkeypatch.setattr(state_mirror, "ENTRY_LIMIT", 50)
     sid = str(uuid.uuid4())
     claude_session(agent, sid)
     assert state_mirror.mirror(agent, "one", sid) == "mirrored"
     junk = folder_of(agent, sid) / "files/junk"
-    for d in range(300):
+    for d in range(3):
         folder = junk / f"d{d:03d}"
         folder.mkdir(parents=True)
         for n in range(100):
             (folder / f"f{n:03d}").touch()
     state_mirror.mark_open(agent, "one", sid)
-    started = time.monotonic()
 
-    assert state_mirror.mirror(agent, "one", sid, seconds=0.5) == "incomplete"
+    assert state_mirror.mirror(agent, "one", sid) == "incomplete"
 
-    assert time.monotonic() - started < 10
     assert (folder_of(agent, sid) / "turn.open").exists()
+    assert not (folder_of(agent, sid) / "manifest.json").exists()
     # 下一次接着清，清完就是完整的镜像。
-    outcomes = [state_mirror.mirror(agent, "one", sid) for _ in range(3)]
-    assert outcomes[-1] == "mirrored"
+    outcomes = [state_mirror.mirror(agent, "one", sid) for _ in range(10)]
+    first = outcomes.index("mirrored")
+    assert set(outcomes[:first]) <= {"incomplete"} and first >= 1
+    assert not junk.exists() and not (folder_of(agent, sid) / "turn.open").exists()
 
 
 def test_prune_is_bounded_too(agent, monkeypatch):
@@ -1704,7 +1712,7 @@ def test_binding_is_installed_as_the_validated_id(codex_pair):
     assert (b.sessions_dir / sid / "codex_thread.txt").read_bytes() == thread.encode()
 
 
-def test_unreadable_old_open_mark_is_not_waited_for(tmp_path):
+def test_unreadable_old_open_mark_is_not_waited_for(tmp_path, monkeypatch):
     a, b = two_instances(tmp_path)
     sid = str(uuid.uuid4())
     claude_session(a, sid)
@@ -1713,11 +1721,12 @@ def test_unreadable_old_open_mark_is_not_waited_for(tmp_path):
     os.mkfifo(mark)
     old = time.time() - 3600
     os.utime(mark, (old, old))
-    started = time.monotonic()
+    slept = []
+    monkeypatch.setattr(state_mirror.time, "sleep", slept.append)
 
     assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "stale"
 
-    assert time.monotonic() - started < 2
+    assert slept == []
 
 
 def test_missing_gitignore_is_written_again(agent):

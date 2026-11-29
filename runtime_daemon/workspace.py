@@ -1011,11 +1011,11 @@ class Workspace:
         if not state_mirror.SUPPORTED or not self.agent.state_mirror_enabled():
             return None
         # 等镜像与列清单、算哈希共用一份时间：不能让带镜像把导出拖过平台的超时。
-        deadline = time.monotonic() + state_mirror.STATE_EXPORT_BUDGET
-        wait = min(state_mirror.IDLE_WAIT, deadline - time.monotonic())
+        deadline = state_mirror.now() + state_mirror.STATE_EXPORT_BUDGET
+        wait = min(state_mirror.IDLE_WAIT, deadline - state_mirror.now())
         if not self.agent.state_mirror_idle(str(self.root), wait):
             return None
-        if time.monotonic() >= deadline:
+        if state_mirror.now() >= deadline:
             return None
         return state_mirror.transfer_files(self.root, files_left, bytes_left, deadline)
 
