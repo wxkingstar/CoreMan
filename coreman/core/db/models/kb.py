@@ -32,7 +32,7 @@ from coreman.core.db.base import Base, enum_check
 
 KNOWLEDGE_KINDS = ("system", "role", "bot", "decision", "process", "term")
 KNOWLEDGE_CONFIDENCES = ("stated", "inferred")
-KNOWLEDGE_SOURCES = ("task", "rules", "catalog", "roster", "group")
+KNOWLEDGE_SOURCES = ("task", "rules", "catalog", "roster", "group", "cron", "usage")
 KNOWLEDGE_ITEM_STATUSES = ("pending", "compiled", "dropped", "purged")
 KNOWLEDGE_RUN_MODES = ("daily", "cold_start", "purge")
 KNOWLEDGE_RUN_STATUSES = ("running", "ok", "skipped", "needs_review", "failed")
