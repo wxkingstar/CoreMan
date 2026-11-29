@@ -1041,6 +1041,7 @@ async def prepare_switch(
     cancelled: asyncio.Event | None = None,
     rebound: set[uuid.UUID] | None = None,
     notes: dict[str, Any] | None = None,
+    presync: bool = False,
 ) -> tuple[str, bool, set[uuid.UUID]]:
     """Caller owns bot row lock. Intermediate commits persist fence and recovered memory.
 
@@ -1060,6 +1061,9 @@ async def prepare_switch(
 
     `notes`：调用方给一个字典，这里把换过去之后文件已经在目标目录里的技能记进
     `notes["skills_present"]`（见 workspace_delta.skills_present），调用方据此不再重装它们。
+
+    `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
+    workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
     """
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
@@ -1073,6 +1077,12 @@ async def prepare_switch(
     # workspace_delta 顶层导入了本模块，反过来只能在函数里导入。
     from coreman.core.bots import workspace_delta
 
+    presynced = None
+    if presync and drain and old is not None and not same_directory and mode == "copy":
+        # 增量同步的第一遍：隔离之前做，员工照常工作（用不上时什么都不做，见 workspace_delta）。
+        presynced = await workspace_delta.presync(
+            session, bot, old, target, directory, cipher, cancelled=cancelled
+        )
     operation_id = uuid.uuid4()
     bot.workspace_eta = None
     bot.workspace_state, bot.workspace_error = "migrating", None
@@ -1194,7 +1204,7 @@ async def prepare_switch(
                     operation_id,
                     capability=capability,
                     baseline=occupied and bool(info.get("owned")),
-                    presynced=None,
+                    presynced=presynced,
                     with_state=mirroring,
                 )
                 if mirrors is None:
@@ -1318,7 +1328,13 @@ async def release_fence(session: AsyncSession, bot_id: uuid.UUID, reason: str) -
     绑定只在作业最后一个事务里改，中途断掉时员工仍在原运行时上：回到 ready 让任务照常认领，
     原因留给工作目录面板。不在迁移中的不动。返回是否解除了。
     """
+    from coreman.core.bots.workspace_delta import PRESYNC_PHASE
+
     bot = await session.get(Bot, bot_id, with_for_update=True, populate_existing=True)
+    if bot is not None and bot.workspace_state == "ready" and bot.workspace_phase == PRESYNC_PHASE:
+        # 断在增量同步的第一遍：那时还没隔离，只把「预同步」这句进度换掉。
+        bot.workspace_phase, bot.workspace_error = "切换中断，原绑定已保留", reason
+        return False
     if bot is None or bot.workspace_state != "migrating":
         return False
     bot.workspace_state, bot.workspace_phase = "ready", "切换中断，原绑定已保留"

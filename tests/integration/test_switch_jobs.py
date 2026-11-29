@@ -159,3 +159,46 @@ async def test_switch_job_is_claimed_even_when_workspace_is_not_ready(db_session
     claimed = await tasks.claim(db_session, lane="normal", instance_id=worker)
     assert claimed is not None and claimed.id == switch.id
     assert await tasks.claim(db_session, lane="normal", instance_id=worker) is None
+
+
+@pytest.mark.parametrize(
+    "origin,expected",
+    [("admin", True), ("auto", False), ("card", False)],
+)
+async def test_only_console_jobs_ask_for_a_presync(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+    expected: bool,
+):
+    """预同步期间员工照常接任务：只有管理台发起的切换这样做，额度引发的（自动、限流卡片）
+    一开始就隔离。"""
+    from coreman.core.bots import auto_switch_act
+    from coreman.runtime.worker import relay_switch
+
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    target = await add_node_relay(db_session, name="target")
+    user = await db_session.get(User, bot.created_by)
+    job = await _job(db_session, bot, user, target.id)
+    payload = {**job.payload, "origin": origin}
+    if origin == "card":
+        payload.pop("origin")
+    job.payload = payload
+    await db_session.commit()
+    asked: list[dict] = []
+
+    async def fake_switch(session, **kw):  # type: ignore[no-untyped-def]
+        asked.append(kw)
+        raise switch_relay.SwitchError(409, "到此为止")
+
+    async def nothing(*args, **kw):  # type: ignore[no-untyped-def]
+        return None
+
+    monkeypatch.setattr(relay_switch, "switch_relay", fake_switch)
+    monkeypatch.setattr(auto_switch_act, "recheck", nothing)
+    monkeypatch.setattr(auto_switch_act, "relay_done", nothing)
+    await RelaySwitchHandler().run(build_ctx(db_engine, job))
+    (kw,) = asked
+    assert kw["drain"] is True and kw["presync"] is expected
+    assert kw["automatic"] is (origin == "auto")

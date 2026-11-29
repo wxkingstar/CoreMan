@@ -85,6 +85,9 @@ class RelaySwitchHandler:
                     drain=True,
                     cancelled=ctx.cancel_event,
                     automatic=auto,
+                    # 管理台发起的切换：员工还在正常干活，隔离之前先同步一遍文件。额度引发的
+                    # （限流卡片、自动切换）不做：那时员工已经干不了活，一开始就隔离。
+                    presync=admin,
                 )
             except SwitchError as exc:
                 outcome = {

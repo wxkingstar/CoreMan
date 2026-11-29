@@ -4,6 +4,11 @@
 拿清单跟自己那份比，只有新增和变了的文件经现有的整包通道传过去，源上已经没有的由目标删掉
 （节点一侧见 runtime_daemon/delta.py）。
 
+分两遍：第一遍（`presync`）在隔离之前做，员工照常干活，只增不删；第二遍（`sync_fenced`）在隔离、
+等手上这一轮结束之后做，补第一遍之后的变化并删掉源上已经没有的，所以隔离多久只看这段时间改了
+多少。第一遍只在管理台发起的切换里做：额度引发的切换（限流卡片、自动切换）时员工已经干不了活，
+不隔离只会让新来的消息再撞一次限或者没有回音，它们只做第二遍。
+
 设置项 `workspace_delta_sync` 为 `on`、两端节点 `ping` 都报 `workspace_delta`、目标目录里已经
 有本员工的副本，三样都满足才走这条路；否则、或者中途任何一步没做成，照旧整包复制
 （workspace_transfer.copy_files）——它把目标目录整个换掉，增量做到一半留下的东西不碍事。
@@ -15,6 +20,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import math
 import re
@@ -26,10 +32,12 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer as transfer
+from coreman.core.bots.workspace import reserve_workspace
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
 from coreman.core.errors import ApiError
@@ -44,6 +52,9 @@ SETTING_KEY = "workspace_delta_sync"
 # 节点 ping 里的能力位（换机时现问，按实例）；心跳里对应的是 workspace_delta_v1。
 PING_CAPABILITY = "workspace_delta"
 RUNTIME_CAPABILITY = "workspace_delta_v1"
+# 预同步期间员工不隔离，工作目录面板上显示这一句。
+PRESYNC_PHASE = "预同步文件（员工照常工作）"
+PRESYNC_TIMEOUT = 20 * 60
 # 第一遍至少传了这么多，测出来的速度才拿来估第二遍。
 MIN_SAMPLE_BYTES = 256 * 1024
 # 文件之外的收尾（部署记忆、会话、改绑定）估这么多秒；估出来的数按 5 秒取整。
@@ -223,6 +234,114 @@ async def discard_stage(
                 "action": "abort",
             },
         )
+
+
+async def presync(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    *,
+    cancelled: asyncio.Event | None = None,
+) -> Pass | None:
+    """隔离之前先同步一遍，员工照常工作。调用方持有员工的行锁；用不上这条路时什么都不做。
+
+    要做的话先提交一次（把行锁放掉，员工继续接任务；之后的节点调用都不在持锁时做），做完重新
+    加锁并核对员工还在原处。没做成返回 None（隔离之后那一遍会把该传的都传了）；取消了、或这期间
+    员工被别的操作动过，抛 409，这时员工没有被隔离，绑定也没变。
+
+    这一遍不带会话状态镜像，目标节点只增不删。目标目录就是源目录本身（共享盘）时绝不能做：
+    两边是同一份，员工还在往里写。
+    """
+    if is_assistant(bot) or bot.workspace_state != "ready" or not await enabled(session):
+        return None
+    origin = (bot.relay_server_id, bot.working_dir, bot.model)
+    bot.workspace_phase = PRESYNC_PHASE
+    await session.commit()
+    transfer_id = str(uuid.uuid4())
+    started: list[bool] = []
+
+    async def first_pass() -> Pass | None:
+        source_ping = await transfer.node_call(source, cipher, "ping")
+        target_ping = await transfer.node_call(target, cipher, "ping")
+        if not supported(source_ping, target_ping):
+            return None
+        info = await transfer.node_call(
+            target, cipher, "workspace-info", {"working_dir": directory, "bot_id": str(bot.id)}
+        )
+        if not info.get("exists") or info.get("empty") or not info.get("owned"):
+            return None
+        if await transfer.shared_directory(bot, source, target, directory, cipher):
+            return None
+        started.append(True)
+        return await run_pass(
+            bot,
+            source,
+            target,
+            directory,
+            cipher,
+            transfer_id=transfer_id,
+            source_ping=source_ping,
+            target_ping=target_ping,
+            final=False,
+            with_state=False,
+        )
+
+    result: Pass | None = None
+    stopped = False
+    work = asyncio.ensure_future(first_pass())
+    waiter = asyncio.ensure_future(cancelled.wait()) if cancelled is not None else None
+    try:
+        async with asyncio.timeout(PRESYNC_TIMEOUT):
+            await asyncio.wait(
+                {work} if waiter is None else {work, waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        if work.done():
+            result = work.result()
+        else:
+            stopped = True
+    except (ApiError, AgentError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+        log.warning(
+            "workspace_presync_failed",
+            bot_id=str(bot.id),
+            error=type(exc).__name__,
+            detail=getattr(exc, "detail", None),
+        )
+    finally:
+        for pending in (work, waiter):
+            if pending is not None and not pending.done():
+                pending.cancel()
+        await asyncio.gather(work, *([waiter] if waiter else []), return_exceptions=True)
+    if result is None and started:
+        await discard_stage(bot, target, directory, cipher, transfer_id)
+    try:
+        await session.refresh(bot, with_for_update=True)
+    except InvalidRequestError as exc:
+        # 这期间员工被删掉了。
+        raise ApiError(409, 409, "迁移状态已变化，请刷新后重试") from exc
+    moved = (bot.relay_server_id, bot.working_dir, bot.model) != origin
+    if bot.workspace_phase == PRESYNC_PHASE:
+        bot.workspace_phase = None
+    if stopped or moved or bot.workspace_state != "ready":
+        await session.commit()
+        raise ApiError(
+            409, 409, "切换已取消，原绑定已保留" if stopped else "迁移状态已变化，请刷新后重试"
+        )
+    # 提交时放掉了目标目录的占用检查锁：重新占上，和没做预同步时进入隔离的状态一样。
+    await reserve_workspace(session, target.id, directory, bot_id=bot.id)
+    if result is not None:
+        log.info(
+            "workspace_presynced",
+            bot_id=str(bot.id),
+            files=result.files,
+            size=result.size,
+            skipped=result.skipped,
+            seconds=round(result.seconds, 1),
+        )
+    return result
 
 
 async def sync_fenced(

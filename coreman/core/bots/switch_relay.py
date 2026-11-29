@@ -303,8 +303,12 @@ async def switch_relay(
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
     automatic: bool = False,
+    presync: bool = False,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
+
+    `presync=True`（管理台发起的后台切换）：要搬文件时，隔离之前先增量同步一遍，员工照常工作
+    （见 workspace_delta.presync）；额度引发的切换不传。
 
     `drain=True` 用于后台切换作业：不要求员工空闲，隔离后等已在跑的这一轮结束再迁移。
     `automatic=True` 是额度用完时平台自己换的：校验按无人值守的规则过（`actor` 是员工创建人，
@@ -391,6 +395,9 @@ async def switch_relay(
                 cancelled=cancelled,
                 rebound=pending,
                 notes=notes,
+                # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
+                # 目录是同一份，没有东西可预同步。
+                presync=presync and ready is None,
             )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
