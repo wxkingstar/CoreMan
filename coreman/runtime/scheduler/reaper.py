@@ -26,6 +26,7 @@ from coreman.core.api_tasks import uploads as api_task_uploads
 from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
 from coreman.core.assistants import access_log, platform_turns, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
+from coreman.core.bots.auto_switch import EVACUATE_ORIGIN
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
@@ -152,8 +153,9 @@ async def reap_lost_tasks(
             "systems_batch_run",
         } and not (
             task.kind == "relay_switch"
-            # 平台自己排的切换同样不是对话轮次：不补对话记录，也不往聊天里发「进程没了」。
-            and (task.payload or {}).get("origin") in ("admin", "auto")
+            # 平台自己排的切换、迁出节点排的同样不是对话轮次：不补对话记录，也不往聊天里发
+            # 「进程没了」。
+            and (task.payload or {}).get("origin") in ("admin", "auto", EVACUATE_ORIGIN)
         )
         entry = _lost_entry(task, stream, bot, now) if turn else None
         task_id = task.id
@@ -171,8 +173,8 @@ async def reap_lost_tasks(
                 session,
                 task.bot_id,
                 "切换中断，原绑定已保留，请重试",
-                # 断掉的是会做预同步的作业（管理台发起的）才换掉预同步的进度。
-                presync=(task.payload or {}).get("origin") == "admin",
+                # 断掉的是会做预同步的作业（管理台发起的、迁出节点的）才换掉预同步的进度。
+                presync=(task.payload or {}).get("origin") in ("admin", EVACUATE_ORIGIN),
             )
         if task.kind == "choice_submit":
             try:

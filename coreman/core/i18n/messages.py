@@ -402,8 +402,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_relay": "运行时健康异常，请查看运行时健康报告。",
         "alert_gateway": "机器人连接异常或凭证被拒绝，请检查租约和平台配置。",
         "alert_auto_switch_cross_backend": (
-            "运行时额度用完，有 AI 员工被自动换到了另一种 AI（模型变了）。"
-            "用 coreman bots auto-switch-log 查看是哪几位。"
+            "有 AI 员工被换到了另一种 AI（模型变了）：运行时额度用完时平台自动换的，"
+            "或管理员迁出节点时换的。用 coreman bots auto-switch-log 查看是哪几位。"
         ),
         "alert_auto_switch_no_capacity": (
             "各运行时的额度都用完了，有消息在排队等额度恢复。请检查席位与账号的额度。"
@@ -924,8 +924,9 @@ MESSAGES: dict[str, dict[str, str]] = {
             "リースとプラットフォーム設定を確認してください。"
         ),
         "alert_auto_switch_cross_backend": (
-            "ランタイムの利用枠が尽きたため、AI 社員が別の AI に自動で切り替えられました"
-            "（モデルが変わっています）。coreman bots auto-switch-log で確認してください。"
+            "AI 社員が別の AI に切り替えられました（モデルが変わっています）。ランタイムの利用枠が"
+            "尽きたときの自動切り替え、または管理者によるノードからの退避によるものです。"
+            "coreman bots auto-switch-log で確認してください。"
         ),
         "alert_auto_switch_no_capacity": (
             "すべてのランタイムの利用枠を使い切り、回復待ちのメッセージがあります。"

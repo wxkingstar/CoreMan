@@ -305,6 +305,7 @@ async def switch_relay(
     cancelled: asyncio.Event | None = None,
     automatic: bool = False,
     presync: bool = False,
+    allow_rebind: bool = True,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
 
@@ -318,10 +319,12 @@ async def switch_relay(
 
     目标看得到同一份工作目录、会话状态又镜像在目录里时只改绑定（见 core/bots/rebind.py）：
     不隔离、不等手上这一轮、不调 `prepare_switch`。条件在取锁之前确认一次（要探测节点），锁住
-    员工之后再看一遍；任何一条不成立就照下面原来的流程换。
+    员工之后再看一遍；任何一条不成立就照下面原来的流程换。`allow_rebind=False`（迁出节点的作业）
+    时不走这条路，也不为它去连节点：只改绑定会把手上的轮次、后台任务和没接过来的会话留在原节点
+    上，迁出要的是换完之后原节点上不再有这位员工的东西。
     """
     ready = None
-    if await _may_target(
+    if allow_rebind and await _may_target(
         session, bot=bot, target=target, actor=actor, member_ids=member_ids, unattended=automatic
     ):
         # 没有权限的人、去不了的目标，下面的校验会拒绝：不为它去连节点。

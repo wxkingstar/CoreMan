@@ -752,7 +752,13 @@ async def relay_done(
                     **({"rebind": True} if rebind else {}),
                 },
             )
-            if error is None and new_model and new_model != old_model:
+            # 迁出节点换了模型的不记这句：那句话说的是「额度原因」，迁出不是。
+            if (
+                error is None
+                and new_model
+                and new_model != old_model
+                and info.get("trigger") != auto_switch.EVACUATE_TRIGGER
+            ):
                 await sessions.mark_switch_notice(session, bot.id, new_model)
     except Exception:  # noqa: BLE001 记录出错不能让已经做完的切换回滚
         log.warning("auto_switch_result_not_recorded", bot_id=str(bot.id), exc_info=True)
