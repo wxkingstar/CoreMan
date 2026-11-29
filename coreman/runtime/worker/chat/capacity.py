@@ -21,7 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.bots import auto_switch_act
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import liveness, sessions
+from coreman.core.chat import liveness, sessions, tool_trace
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown, strip_rate_limit_notice
 from coreman.core.db.models import ChatLog
 from coreman.core.i18n.messages import msg
@@ -53,6 +53,9 @@ INTERRUPTED_NOTE = (
 )
 # 中断之前已回复的内容最多带这么多字（取末尾）。
 INTERRUPTED_TEXT_CHARS = 2000
+# 被打断的那一轮调用过的工具（对话记录上的工具轨迹）：接在后面，最多写最后这么多次。
+INTERRUPTED_TRACE = "中断之前调用过的工具（按先后顺序，只有工具名与操作对象）："
+INTERRUPTED_TRACE_CALLS = 20
 # 续跑任务载荷里不带的键：这些描述原任务在队列里的位置（自己也会重新记）。
 QUEUE_STATE_KEYS = (
     "busy_offer",
@@ -402,6 +405,11 @@ class CapacityStage(ChatStageBase):
             return INTERRUPTED_NOTE
         text = row.response_content if row is not None else None
         partial = strip_rate_limit_notice(text or "").strip()
-        if not partial:
-            return INTERRUPTED_NOTE
-        return f"{INTERRUPTED_NOTE}\n{partial[-INTERRUPTED_TEXT_CHARS:]}"
+        note = INTERRUPTED_NOTE
+        if partial:
+            note = f"{note}\n{partial[-INTERRUPTED_TEXT_CHARS:]}"
+        # 个人助理不记轨迹；旧版本写的记录上也没有：这时说明和以前一字不差。
+        calls = tool_trace.render(
+            row.tool_trace if row is not None else None, last=INTERRUPTED_TRACE_CALLS
+        )
+        return f"{note}\n{INTERRUPTED_TRACE}{calls}" if calls else note

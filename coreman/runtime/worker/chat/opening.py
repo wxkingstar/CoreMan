@@ -619,15 +619,28 @@ class OpenStage(ChatStageBase):
                     ctx.turn_notes.append(opening_gap)
         resume_fallback = ""
         if info.inherited_from is not None:
-            from coreman.core.chat.session_carry import carried_context
+            from coreman.core.chat.session_carry import carried_context, handoff_context
 
-            carried = await carried_context(
-                session,
-                bot_id=bot.id,
-                session_key=intake.session_key,
-                # 沿革在前：来回换过运行时的，最初那一段也在里面。
-                relay_session_ids=list(dict.fromkeys([*info.lineage, info.inherited_from])),
-            )
+            # 沿革在前：来回换过运行时的，最初那一段也在里面。
+            carried_ids = list(dict.fromkeys([*info.lineage, info.inherited_from]))
+            carried: str | None
+            if info.handoff_summary and ctx.handoff_summarizer is not None:
+                # 换了底座、开轮前写好了接续摘要：带摘要和最后几轮原文，不带整段原文。部署把
+                # 摘要模型的配置去掉之后，之前写好还没用上的也不再用。
+                carried = await handoff_context(
+                    session,
+                    bot_id=bot.id,
+                    session_key=intake.session_key,
+                    relay_session_ids=carried_ids,
+                    summary=info.handoff_summary,
+                )
+            else:
+                carried = await carried_context(
+                    session,
+                    bot_id=bot.id,
+                    session_key=intake.session_key,
+                    relay_session_ids=carried_ids,
+                )
             if carried and info.inherited_from != info.relay_session_id:
                 ctx.turn_notes.append(carried)
             elif carried:

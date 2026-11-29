@@ -335,3 +335,109 @@ async def test_stop_or_newer_message_while_waiting_ends_the_turn_cleanly(
     await asyncio.wait_for(asyncio.gather(*HANDOFF_WRITES), 10)
     session = await session_row(db_session, bot)
     assert session.handoff_summary == SUMMARY and session.handoff_summary_for == behind
+
+
+# ---- 首轮带什么：有摘要带「摘要 + 最后三轮原文」，没有就照旧带原文 ----
+
+
+async def test_first_turn_gets_the_summary_and_the_last_three_turns_instead_of_the_raw_carry(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.chat.session_carry import HANDOFF_HEADER, HANDOFF_SAME_PLACE, HEADER
+    from tests.integration.worker_helpers import turn_block
+
+    bot, fake, behind = await from_another_backend(db_engine, db_session)
+    stub = StubSummarizer()
+    fake.scenario = "error_finish"
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+    fake.scenario = "normal"
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+
+    # 首轮没成功，下一轮带的还是同一份。
+    for body in fake.requests[4:6]:
+        block = turn_block(body)
+        assert body["session_id"] != str(behind)
+        assert HANDOFF_HEADER in block and HEADER not in block
+        assert f"<handoff_summary>\n{SUMMARY}\n</handoff_summary>" in block
+        # 原文只有最后三轮；更早的只在摘要里。
+        assert "第一问" not in block
+        assert block.index("</handoff_summary>") < block.index("第二问") < block.index("第四问")
+        assert block.index("第四问") < block.index(HANDOFF_SAME_PLACE)
+        assert block.count("<previous_conversation>") == 1
+    await run(db_engine, await chat_task(db_session, bot, "第六问"), fake, stub)
+    assert "上下文续接" not in turn_block(fake.requests[6])
+
+
+@pytest.mark.parametrize("case", ["off", "hang", "refused"])
+async def test_first_turn_without_a_summary_carries_exactly_what_it_did_before(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """没配摘要模型（默认）、摘要接口一直不回、回的不是摘要：首轮带的那一段和以前一字不差。"""
+    from coreman.core.chat import handoff
+    from coreman.core.chat.session_carry import carried_context
+    from tests.integration.worker_helpers import turn_block
+
+    bot, fake, behind = await from_another_backend(db_engine, db_session)
+    expected = await carried_context(
+        db_session, bot_id=bot.id, session_key="zs", relay_session_ids=[behind]
+    )
+    assert expected is not None and all(question in expected for question in QUESTIONS)
+    monkeypatch.setattr(handoff, "TIMEOUT_SECONDS", 0.05)
+    stub = {
+        "off": None,
+        "hang": StubSummarizer(hang=True),
+        "refused": StubSummarizer("抱歉，我无法处理这个请求。"),
+    }[case]
+
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+
+    block = turn_block(fake.requests[4])
+    assert expected in block and "handoff_summary" not in block
+    row = await session_row(db_session, bot)
+    assert (row.inherited_from, row.handoff_summary, row.handoff_summary_for) == (None, None, None)
+
+
+@pytest.mark.parametrize("case", ["earlier_switch", "turned_off"])
+async def test_summary_left_on_the_session_is_not_used_when_it_should_not_be(
+    db_engine: AsyncEngine, db_session: AsyncSession, case: str
+) -> None:
+    """会话上留着为更早一次切换写的摘要（那次的首轮没成功，之后又换了一次）：不用它。部署把摘要
+    模型的配置去掉之后，之前写好还没用上的摘要也不再用：首轮照旧带原文。"""
+    from tests.integration.worker_helpers import turn_block
+
+    bot, fake, behind = await from_another_backend(db_engine, db_session)
+    row = await session_row(db_session, bot)
+    row.handoff_summary = "留在会话上的摘要"
+    row.handoff_summary_for = uuid.uuid4() if case == "earlier_switch" else behind
+    await db_session.commit()
+    # 为更早一次切换写的：配着摘要模型也不用（这一次的写不成，带原文）。
+    stub = StubSummarizer(None) if case == "earlier_switch" else None
+
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+
+    block = turn_block(fake.requests[4])
+    assert "留在会话上的摘要" not in block and "第一问" in block
+
+
+async def test_session_resumed_natively_keeps_the_raw_text_as_the_driver_fallback(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """原生会话带过去了的会话：不写摘要，交给驱动备用的仍是对话原文。"""
+    from tests.integration.worker_helpers import turn_block
+
+    bot, _, _ = await seed_bot(db_session)
+    fake = FakeRelay("normal")
+    for question in QUESTIONS:
+        await run(db_engine, await chat_task(db_session, bot, question), fake)
+    row = await session_row(db_session, bot)
+    sid = row.relay_session_id
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep={sid})
+    await db_session.commit()
+    stub = StubSummarizer()
+
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+
+    body = fake.requests[4]
+    assert stub.transcripts == [] and body["session_id"] == str(sid)
+    assert "第一问" in body["resume_fallback"] and "handoff_summary" not in body["resume_fallback"]
+    assert "上下文续接" not in turn_block(body)
