@@ -394,3 +394,178 @@ def test_unsupported_platform_declares_nothing(tmp_path, monkeypatch):
     agent = make_agent(tmp_path, tmp_path, "a")
     agent.provider = "claude"
     assert agent.dispatch({"type": "ping"})["session_mirror"] == 0
+
+
+@pytest.mark.parametrize("reason", ["opted-out", "unsupported", "assistant-only"])
+async def test_node_that_stays_out_ignores_the_field_per_request(daemon, monkeypatch, reason):
+    if reason == "opted-out":
+        daemon.config["state_mirror"] = False
+    elif reason == "unsupported":
+        monkeypatch.setattr(state_mirror, "SUPPORTED", False)
+    else:
+        daemon.assistant_only = True
+        daemon.agents["claude"].assistant_only = True
+    sid = str(uuid.uuid4())
+    driver = FakeDriver(monkeypatch, lambda body: write_native(daemon, sid, "x\n"))
+    if reason == "assistant-only":
+        # 助理专用实例本来就拒绝非沙箱的对话；这里只核对队列自己的判断。
+        assert daemon.state_mirror.admit("claude", "one", sid, {"ttl_hours": 72}) is None
+        return
+
+    frames = await run(daemon, chat(sid, state_mirror={"ttl_hours": 72}))
+
+    root = Path(daemon.config["workspace_root"])
+    assert not (root / "one" / STATE_DIR).exists()
+    assert daemon.state_mirror.thread is None and daemon.state_mirror.active == {}
+    assert first_event(frames) == {"x_runtime": {"seat_id": "default"}, "choices": []}
+    assert len(driver.bodies) == 1 and "state_mirror" not in driver.bodies[0]
+
+
+class Recorder:
+    """假镜像：记下每次运行时 turn.open 在不在，可让第一次阻塞；真正去做镜像（带清单与撤标记）。"""
+
+    def __init__(self, daemon, monkeypatch, block_first=False):
+        import threading
+
+        self.daemon, self.runs, self.marks = daemon, [], []
+        self.started, self.release = threading.Event(), threading.Event()
+        self.block_first = block_first
+        self.real = state_mirror.mirror
+        monkeypatch.setattr(state_mirror, "mirror", self.mirror)
+
+    def mirror(self, agent, working_dir, sid, **kwargs):
+        self.runs.append(sid)
+        self.marks.append(folder_has(agent, working_dir, sid, "turn.open"))
+        if self.block_first and len(self.runs) == 1:
+            self.started.set()
+            assert self.release.wait(5)
+        return self.real(agent, working_dir, sid, **kwargs)
+
+
+def folder_has(agent, working_dir, sid, name):
+    return (agent.workspace(working_dir) / STATE_DIR / agent.provider / sid / name).exists()
+
+
+def start_turn(daemon, sid, text):
+    agent = daemon.agents["claude"]
+    write_native(daemon, sid, text)
+    turn = daemon.state_mirror.admit("claude", str(agent.workspace("one")), sid, {"ttl_hours": 72})
+    daemon.state_mirror.prepare(turn)
+    assert turn.marked
+    return turn
+
+
+def test_next_turn_keeps_the_mark_until_a_mirror_that_covers_it(daemon, monkeypatch):
+    import time
+
+    sid = str(uuid.uuid4())
+    recorder = Recorder(daemon, monkeypatch, block_first=True)
+    queue = daemon.state_mirror
+    agent = daemon.agents["claude"]
+    wd = str(agent.workspace("one"))
+
+    first = start_turn(daemon, sid, "turn a\n")
+    queue.finish(first)
+    assert recorder.started.wait(5)
+    # 第一次镜像还在做的时候，同一会话的下一轮开始了。
+    second = start_turn(daemon, sid, "turn b\n")
+    recorder.release.set()
+    # 第一次镜像做完：它撤过标记，但下一轮还在跑，标记必须还在。
+    deadline = time.monotonic() + 5
+    while queue.running and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert folder_has(agent, "one", sid, "turn.open")
+    queue.finish(second)
+    assert queue.wait_idle(wd, 5)
+
+    folder = mirror_dir(daemon, sid)
+    assert (folder / f"files/project/{sid}.jsonl").read_text() == "turn a\nturn b\n"
+    assert (folder / "manifest.json").exists() and not (folder / "turn.open").exists()
+
+
+def test_quick_turns_of_one_session_are_mirrored_once_or_twice(daemon, monkeypatch):
+    sid = str(uuid.uuid4())
+    recorder = Recorder(daemon, monkeypatch, block_first=True)
+    queue = daemon.state_mirror
+    wd = str(daemon.agents["claude"].workspace("one"))
+
+    queue.finish(start_turn(daemon, sid, "t0\n"))
+    assert recorder.started.wait(5)
+    for n in range(1, 10):
+        queue.finish(start_turn(daemon, sid, f"t{n}\n"))
+    recorder.release.set()
+    assert queue.wait_idle(wd, 5)
+
+    assert len(recorder.runs) <= 2
+    text = (mirror_dir(daemon, sid) / f"files/project/{sid}.jsonl").read_text()
+    assert text == "".join(f"t{n}\n" for n in range(10))
+    assert not (mirror_dir(daemon, sid) / "turn.open").exists()
+
+
+def test_different_sessions_still_mirror_in_order(daemon, monkeypatch):
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    recorder = Recorder(daemon, monkeypatch)
+    queue = daemon.state_mirror
+    wd = str(daemon.agents["claude"].workspace("one"))
+    a, b = start_turn(daemon, first, "a\n"), start_turn(daemon, second, "b\n")
+    queue.finish(a)
+    queue.finish(b)
+    assert queue.wait_idle(wd, 5)
+    assert recorder.runs == [first, second]
+    assert (mirror_dir(daemon, first) / "manifest.json").exists()
+    assert (mirror_dir(daemon, second) / "manifest.json").exists()
+
+
+async def test_cancel_during_prepare_leaves_no_orphan_mark(daemon, monkeypatch):
+    import asyncio
+    import threading
+
+    sid = str(uuid.uuid4())
+    inside, let_go = threading.Event(), threading.Event()
+    real = state_mirror.restore
+
+    def slow_restore(*args, **kwargs):
+        inside.set()
+        assert let_go.wait(5)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(state_mirror, "restore", slow_restore)
+    FakeDriver(monkeypatch, lambda body: write_native(daemon, sid, "x\n"))
+
+    async def send_frames(identity, frames):
+        pass
+
+    daemon.send_frames = send_frames
+    task = asyncio.create_task(daemon.execute(chat(sid, state_mirror={"ttl_hours": 72})))
+    assert await asyncio.to_thread(inside.wait, 5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    let_go.set()
+    wd = str(daemon.agents["claude"].workspace("one"))
+    for _ in range(200):
+        await asyncio.sleep(0.02)
+        if daemon.state_mirror.wait_idle(wd, 0.01) and not daemon.state_mirror.active:
+            break
+    folder = mirror_dir(daemon, sid)
+    assert not (folder / "turn.open").exists()
+
+
+def test_worker_survives_a_failing_mirror(daemon, monkeypatch, caplog):
+    bad, good = str(uuid.uuid4()), str(uuid.uuid4())
+    real = state_mirror.mirror
+
+    def flaky(agent, working_dir, sid, **kwargs):
+        if sid == bad:
+            raise RuntimeError("boom")
+        return real(agent, working_dir, sid, **kwargs)
+
+    monkeypatch.setattr(state_mirror, "mirror", flaky)
+    queue = daemon.state_mirror
+    wd = str(daemon.agents["claude"].workspace("one"))
+    queue.finish(start_turn(daemon, bad, "x\n"))
+    queue.finish(start_turn(daemon, good, "y\n"))
+    assert queue.wait_idle(wd, 5)
+    assert "state mirror failed" in caplog.text
+    assert (mirror_dir(daemon, good) / "manifest.json").exists()
+    assert queue.thread is not None and queue.thread.is_alive()

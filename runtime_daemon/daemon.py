@@ -7,6 +7,7 @@ import asyncio
 import base64
 import contextlib
 import fcntl
+import functools
 import getpass
 import hashlib
 import hmac
@@ -622,11 +623,7 @@ class RuntimeAgent(Agent):
         return self.daemon.state_mirror.wait_idle(str(self.workspace(working_dir)), timeout)
 
     def state_mirror_enabled(self) -> bool:
-        return (
-            self.provider in MIRROR_PROVIDERS
-            and not self.assistant_only
-            and self.daemon.config.get("state_mirror", True) is not False
-        )
+        return self.daemon.mirror_enabled(self.provider)
 
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位的增删、登录与切换（见 seats）。不占实例锁：等管理员授权期间其它操作照常。"""
@@ -974,7 +971,9 @@ class Daemon:
         self.seat_logins = SeatLogins()
         self.agents: dict[str, RuntimeAgent] = {}
         # 会话状态镜像（见 state_mirror）：对话请求带 state_mirror 时才工作。
-        self.state_mirror = MirrorQueue(self.agents, self.config.get("state_mirror_max_bytes"))
+        self.state_mirror = MirrorQueue(
+            self.agents, self.config.get("state_mirror_max_bytes"), self.mirror_enabled
+        )
         self.tasks: dict[str, asyncio.Task] = {}
         self.task_info: dict[str, dict] = {}
         # claude 各代驱动手上的后台阶段会话（见 live），以及正在转发的 /live/* 调用（不占槽位）。
@@ -1396,12 +1395,7 @@ class Daemon:
             # state_mirror）。Antigravity 的会话不随换机迁移；助理专用实例只跑沙箱里的轮次；
             # 缺少逐级打开目录所需接口的平台上镜像不工作；config.json 里 state_mirror 设为
             # false 的节点不参与（平台就不会向它要镜像）。
-            cap["state_mirror_v1"] = (
-                mirror_module.SUPPORTED
-                and provider in MIRROR_PROVIDERS
-                and not self.assistant_only
-                and self.config.get("state_mirror", True) is not False
-            )
+            cap["state_mirror_v1"] = self.mirror_enabled(provider)
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。
@@ -1466,6 +1460,15 @@ class Daemon:
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["seats"] = await asyncio.to_thread(self.seat_states, provider)
+
+    def mirror_enabled(self, provider: str) -> bool:
+        """本节点在这个后端上参与会话状态镜像：能力位与每个请求都按它判断。"""
+        return (
+            mirror_module.SUPPORTED
+            and provider in MIRROR_PROVIDERS
+            and not self.assistant_only
+            and self.config.get("state_mirror", True) is not False
+        )
 
     def validate_command(self, command: dict) -> dict:
         provider = command["provider"]
@@ -1565,6 +1568,7 @@ class Daemon:
         operation_name = ""
         chat_gen = None
         mirror_turn = None
+        prepare = None
 
         try:
             data = self.validate_command(command)
@@ -1595,12 +1599,18 @@ class Daemon:
             if mirror_turn is not None:
                 # 开轮前先从镜像恢复（本机没有这个会话的原生文件、或比镜像旧），再记下这一轮开始了。
                 # 写进后台阶段的进程时不恢复：那个进程正写着本机的文件。
-                await asyncio.to_thread(
-                    self.state_mirror.prepare,
-                    mirror_turn,
-                    restore_first=not live_join,
-                    has_fallback=bool(data.get("resume_fallback")),
+                # 请求在这里被取消时线程还会跑完（可能写下 turn.open）：用 shield 留着它，
+                # 收尾时等它做完再排镜像，免得留下没人清的标记。
+                prepare = asyncio.get_running_loop().run_in_executor(
+                    None,
+                    functools.partial(
+                        self.state_mirror.prepare,
+                        mirror_turn,
+                        restore_first=not live_join,
+                        has_fallback=bool(data.get("resume_fallback")),
+                    ),
                 )
+                await asyncio.shield(prepare)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 data["working_dir"] = str(
@@ -1718,8 +1728,14 @@ class Daemon:
                 await frames.finish(error="execution_failed")
         finally:
             if mirror_turn is not None:
-                # 响应已经发完（或这一轮已失败、被取消）：排队镜像，不等它。
-                self.state_mirror.finish(mirror_turn)
+                # 响应已经发完（或这一轮已失败、被取消）：排队镜像，不等它。准备步骤还在线程里
+                # 跑时（取消得早）等它跑完再排，这样 finish 看到的 marked 是最终值。
+                if prepare is not None and not prepare.done():
+                    prepare.add_done_callback(
+                        lambda _done, turn=mirror_turn: self.state_mirror.finish(turn)
+                    )
+                else:
+                    self.state_mirror.finish(mirror_turn)
             self.task_info.pop(identity, None)
             self.live_calls.discard(identity)
             if provider == "claude" and chat_gen is not None:

@@ -1231,6 +1231,10 @@ class Turn:
     # 开轮前的准备（恢复、写 turn.open）做成了：只有这样的一轮结束后才镜像，也才告诉平台。
     marked: bool = False
 
+    @property
+    def key(self) -> tuple[str, str, str]:
+        return (self.provider, self.working_dir, self.session_id)
+
 
 class MirrorQueue:
     """守护进程里排队做镜像的地方：一轮的响应发完之后才镜像，一次只做一个，不占这一轮的槽位。
@@ -1238,14 +1242,27 @@ class MirrorQueue:
     第一次有带 state_mirror 的请求结束时才起线程；平台没开时这里不起线程、不碰磁盘。
     """
 
-    def __init__(self, agents: dict, max_bytes: object = None) -> None:
+    def __init__(
+        self,
+        agents: dict,
+        max_bytes: object = None,
+        enabled: Callable[[str], bool] = lambda provider: True,
+    ) -> None:
         self.agents = agents
+        # 这个后端上本节点参与镜像吗（守护进程按配置、平台与实例类型判断，与能力位同一个判断）。
+        self.enabled = enabled
         valid = isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0
         self.max_bytes = max_bytes if valid else MAX_BYTES
         self.jobs: queue.SimpleQueue[Turn] = queue.SimpleQueue()
         self.lock = threading.Condition()
-        # 各工作目录里已经开轮、镜像还没做完的轮数（见 wait_idle）。
+        # 各工作目录里在跑的轮数加上排着或正在做的镜像数（见 wait_idle）。
         self.active: dict[str, int] = {}
+        # 同一会话（后端、工作目录、会话标识）的状态，都在 lock 下读写：在跑的轮数、
+        # 自上次镜像以来有没有新结束的轮、有没有已排上的镜像、正在做的镜像。
+        self.inflight: dict[tuple[str, str, str], int] = {}
+        self.dirty: set[tuple[str, str, str]] = set()
+        self.queued: set[tuple[str, str, str]] = set()
+        self.running: set[tuple[str, str, str]] = set()
         # 超过大小上限的会话：之后不再试，也不再告诉平台它有镜像。
         self.oversized: set[tuple[str, str]] = set()
         self.pruned: dict[str, float] = {}
@@ -1258,6 +1275,7 @@ class MirrorQueue:
         """
         if (
             not isinstance(spec, dict)
+            or not self.enabled(provider)
             or provider not in PROVIDERS
             or provider not in self.agents
             or not isinstance(working_dir, str)
@@ -1272,6 +1290,7 @@ class MirrorQueue:
         turn = Turn(provider, working_dir, session_id, ttl if valid else DEFAULT_TTL_HOURS)
         with self.lock:
             self.active[working_dir] = self.active.get(working_dir, 0) + 1
+            self.inflight[turn.key] = self.inflight.get(turn.key, 0) + 1
         return turn
 
     def prepare(self, turn: Turn, *, restore_first: bool = True, has_fallback: bool = False):
@@ -1302,21 +1321,55 @@ class MirrorQueue:
                 type(exc).__name__,
             )
 
+    def release(self, working_dir: str) -> None:
+        """（持有 lock 时调）一份占用结束：轮结束，或镜像做完、被跳过。"""
+        left = self.active.get(working_dir, 1) - 1
+        if left > 0:
+            self.active[working_dir] = left
+        else:
+            self.active.pop(working_dir, None)
+        self.lock.notify_all()
+
     def finish(self, turn: Turn) -> None:
-        """这一轮的响应已经发完（或已失败、被取消）：排队镜像，不等它。"""
-        self.jobs.put(turn)
+        """这一轮的响应已经发完（或已失败、被取消）：排队镜像，不等它。
+
+        同一会话最多排一个镜像：这一轮之后还有同会话的轮在跑，就由最后结束的那一轮来排
+        （turn.open 一直留着，直到一次在所有已结束的轮之后开始、期间没有轮在跑的镜像撤掉它）。
+        """
         with self.lock:
-            if self.thread is None or not self.thread.is_alive():
-                self.thread = threading.Thread(
-                    target=self.run, daemon=True, name="coreman-state-mirror"
-                )
-                self.thread.start()
+            key = turn.key
+            left = self.inflight.get(key, 1) - 1
+            if left > 0:
+                self.inflight[key] = left
+            else:
+                self.inflight.pop(key, None)
+            if turn.marked:
+                self.dirty.add(key)
+            if key in self.dirty and key not in self.queued and key not in self.inflight:
+                self.queued.add(key)
+                # 这份镜像自己占一份，直到做完或被跳过。
+                self.active[turn.working_dir] = self.active.get(turn.working_dir, 0) + 1
+                self.jobs.put(turn)
+                if self.thread is None or not self.thread.is_alive():
+                    self.thread = threading.Thread(
+                        target=self.run, daemon=True, name="coreman-state-mirror"
+                    )
+                    self.thread.start()
+            self.release(turn.working_dir)
 
     def run(self) -> None:
         while True:
             turn = self.jobs.get()
+            key = turn.key
+            with self.lock:
+                self.queued.discard(key)
+                skip = key in self.inflight
+                if not skip:
+                    self.dirty.discard(key)
+                    self.running.add(key)
             try:
-                if turn.marked:
+                # 又有同会话的轮在跑：不做，那一轮结束时会再排；它写的 turn.open 留着。
+                if not skip:
                     self.mirror_one(turn)
             except Exception as exc:  # noqa: BLE001 镜像失败只记日志
                 LOG.warning(
@@ -1327,12 +1380,24 @@ class MirrorQueue:
                 )
             finally:
                 with self.lock:
-                    left = self.active.get(turn.working_dir, 1) - 1
-                    if left > 0:
-                        self.active[turn.working_dir] = left
-                    else:
-                        self.active.pop(turn.working_dir, None)
-                    self.lock.notify_all()
+                    self.running.discard(key)
+                    restart = key in self.inflight and not skip
+                if restart:
+                    # 镜像做的时候下一轮开始了：做完会撤掉它刚写的 turn.open，补写回去。
+                    self.remark(turn)
+                with self.lock:
+                    self.release(turn.working_dir)
+
+    def remark(self, turn: Turn) -> None:
+        try:
+            mark_open(self.agents[turn.provider], turn.working_dir, turn.session_id)
+        except Exception as exc:  # noqa: BLE001 补写失败只记日志，标记的过期时限兜底
+            LOG.warning(
+                "state mirror mark failed: provider=%s session=%s %s",
+                turn.provider,
+                turn.session_id,
+                type(exc).__name__,
+            )
 
     def mirror_one(self, turn: Turn) -> None:
         agent = self.agents[turn.provider]
