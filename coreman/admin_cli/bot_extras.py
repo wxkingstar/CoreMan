@@ -656,6 +656,7 @@ async def switch_relay(c: AdminClient, args: argparse.Namespace) -> int:
                     ("有归属标记", "marked"),
                     ("原运行时在线", "source_online"),
                     ("与原目录共享", "shared"),
+                    ("只改绑定（立即生效）", "rebind"),
                     ("记忆快照", "memory_snapshot_at"),
                 ],
             )

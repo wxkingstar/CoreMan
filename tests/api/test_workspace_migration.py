@@ -2902,3 +2902,32 @@ async def test_background_switch_job_only_rebinds_and_says_so(
     assert result["new_relay_id"] == str(target.id) and result["memory_status"] == "unchanged"
     await db_session.refresh(bot)
     assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+async def test_preview_says_whether_the_switch_only_rebinds(
+    client, db_session, monkeypatch, tmp_path, setting
+):
+    """预览：目标看得到同一份目录、会话状态镜像开着时说明这次只改绑定；开关关着时不这么说。"""
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    if setting == "off":
+        await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+        await db_session.commit()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    preview = await client.post(
+        f"/api/admin/bots/{bot.id}/workspace/switch-preview",
+        json={"relay_server_id": str(target.id), "target_directory": bot.working_dir},
+    )
+
+    assert preview.status_code == 200, preview.text
+    data = preview.json()["data"]
+    assert data["shared"] is True and data["rebind"] is (setting == "on")
+    # 预览不改任何东西，也不问节点镜像的事（那是真正换的时候才做的）。
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id
+    assert "session-mirror-status" not in [op for op, _ in seen]

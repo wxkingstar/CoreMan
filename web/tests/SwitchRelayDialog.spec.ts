@@ -336,4 +336,25 @@ describe('SwitchRelayDialog', () => {
     expect(bots.startSwitch).toHaveBeenCalledWith('b1', expect.objectContaining({ relay_server_id: 'r2', target_directory: '/home/ai/project' }), 1)
     wrapper.unmount()
   })
+
+  // 只改绑定：预览说这次切换立即生效，不再提示「先等进行中的任务结束」。
+  it('says a rebind-only switch takes effect immediately and does not wait for running tasks', async () => {
+    const rebind = { directory: '/home/ai/project', exists: true, empty: false, owned: true, marked: true, source_online: true, shared: true, rebind: true, memory_snapshot_at: null, active_tasks: { 对话: 1 } }
+    vi.mocked(workspace.preview).mockClear().mockResolvedValueOnce(rebind)
+    const wrapper = mount(SwitchRelayDialog, {
+      props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/home/ai/project' } as never, visible: true },
+      global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+    })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { pick: (id: string) => Promise<void> }
+    await vm.pick('r2')
+    await flushPromises()
+    const alert = document.querySelector('[data-test="workspace-rebind"]')
+    expect(alert).not.toBeNull()
+    expect(alert!.textContent).toContain(i18n.global.t('workspaceFiles.rebind'))
+    expect(document.querySelector('[data-test="workspace-shared"]')).toBeNull()
+    expect(document.querySelector('[data-test="switch-wait-tasks"]')).toBeNull()
+    expect(document.querySelector('[data-test="switch-confirm"]')!.hasAttribute('disabled')).toBe(false)
+    wrapper.unmount()
+  })
 })
