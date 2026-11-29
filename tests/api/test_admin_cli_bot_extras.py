@@ -246,7 +246,10 @@ async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkey
     code, out, err = await cli("bots", "switch-relay", "sales_bot", "node-2", "--as", "creator")
     assert code == 0 and "--yes" in out and "目标目录" in out, err
     # 预览里说明这次是不是只改绑定（这里目标是另一份空目录：不是）。
-    assert "只改绑定（立即生效）  否" in out
+    assert any(
+        line.lstrip().startswith("预计只改绑定") and line.rstrip().endswith("否")
+        for line in out.splitlines()
+    ), out
     await db_session.refresh(bot)
     assert bot.relay_server_id != target.id
     # 同一运行时只换模型：不预览目录，同样要 --yes 才执行

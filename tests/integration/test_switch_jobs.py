@@ -86,6 +86,8 @@ async def test_switch_job_waits_for_the_running_turn(
     assert bot.relay_server_id == target.id
     finished = await db_session.get(Task, job.id, populate_existing=True)
     assert finished.status == "succeeded" and finished.result["ok"] is True
+    # 不是只改绑定的切换：结果里没有 rebind 这个键。
+    assert "rebind" not in finished.result
 
 
 async def test_drain_fences_new_claims_and_can_be_cancelled(

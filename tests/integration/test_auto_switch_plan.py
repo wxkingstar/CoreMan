@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.auto_switch import card_target, mode, plan_switch
@@ -813,3 +814,60 @@ async def test_opencode_candidates_are_never_marked_rebind_only(db_session: Asyn
 
     # OpenCode 的镜像比不出是不是最新的：同一份目录上的同种 AI 也照原来的流程换。
     assert [(c.tier, c.kind, c.rebind) for c in plan] == [(2, "relay", False)]
+
+
+async def test_rebind_mark_needs_another_node_a_shared_directory_and_a_plain_employee(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+    from coreman.core.db.models import Setting
+    from coreman.core.runtime_nodes import state_mirror
+
+    mirror = {"state_mirror_v1": True}
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(db_session, bot, claude=backend(**mirror))
+    # 同一台节点上的另一个 Claude 实例：同一份原生会话，没有「带过去」可言。
+    beside = await other_relay(db_session, "node-1", "claude", node=node)
+    # 记着不是同一份目录的另一台（哪怕两头都能镜像）。
+    apart = await other_relay(
+        db_session, "node-2", "claude", capabilities={"claude": backend(**mirror)}
+    )
+    await node_links.record(db_session, node.id, apart.runtime_node_id, False, datetime.now(UTC))
+    db_session.add(Setting(key="session_state_mirror", value="on"))
+    await db_session.commit()
+    reads: list[int] = []
+    original = state_mirror.enabled
+
+    async def counted(session: AsyncSession) -> bool:
+        reads.append(1)
+        return await original(session)
+
+    monkeypatch.setattr(state_mirror, "enabled", counted)
+
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert {c.relay_id for c in plan} == {beside.id, apart.id}
+    assert all(not c.rebind for c in plan)
+    # 没有一个候选够得上：开关一次都不读。
+    assert reads == []
+
+    # 两台都是同一份目录、都能镜像：都标上，开关只读一次。
+    near = await other_relay(
+        db_session, "node-3", "claude", capabilities={"claude": backend(**mirror)}
+    )
+    also = await other_relay(
+        db_session, "node-4", "claude", capabilities={"claude": backend(**mirror)}
+    )
+    for shared in (near, also):
+        await node_links.record(
+            db_session, node.id, shared.runtime_node_id, True, datetime.now(UTC)
+        )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert {c.relay_id for c in plan if c.rebind} == {near.id, also.id}
+    assert reads == [1]
+
+    # 个人助理不走只改绑定。
+    reads.clear()
+    monkeypatch.setattr(rebind, "is_assistant", lambda _bot: True)
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert plan and all(not c.rebind for c in plan) and reads == []

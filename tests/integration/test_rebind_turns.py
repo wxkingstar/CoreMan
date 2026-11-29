@@ -310,3 +310,109 @@ async def test_turn_running_at_the_rebind_leaves_the_note_and_the_text_fallback(
     assert "先问一句" in body["resume_fallback"]
     assert await served_on(db_session, second.id) == target.id
     assert (await session_row(db_session, bot)).rebound_from is None
+
+
+async def test_turn_without_a_note_runs_no_extra_query_while_opening(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy import event
+
+    from coreman.runtime.worker.chat.opening import OpenStage
+
+    bot, _, _, _, _ = await talked(db_engine, db_session, monkeypatch, move=False)
+    counting: list[bool] = []
+    statements: list[str] = []
+
+    def count(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+        if counting:
+            statements.append(statement)
+
+    original = ChatTaskHandler._open_turn
+
+    async def measured(self, *args):  # type: ignore[no-untyped-def]
+        counting.append(True)
+        try:
+            return await original(self, *args)
+        finally:
+            counting.clear()
+
+    monkeypatch.setattr(ChatTaskHandler, "_open_turn", measured)
+    event.listen(db_engine.sync_engine, "before_cursor_execute", count)
+    try:
+        await run(db_engine, await chat_task(db_session, bot, "第二句"), FakeRelay("normal"))
+        with_hook = len(statements)
+        statements.clear()
+
+        async def untouched(self, session, ctx, intake, info, session_key=None):  # type: ignore[no-untyped-def]
+            return info
+
+        monkeypatch.setattr(OpenStage, "_settle_rebound", untouched)
+        await run(db_engine, await chat_task(db_session, bot, "第三句"), FakeRelay("normal"))
+        without = len(statements)
+    finally:
+        event.remove(db_engine.sync_engine, "before_cursor_execute", count)
+
+    # 会话上没有记号：开流时这一期加的那一步一条语句都不多跑。
+    assert with_hook > 0 and with_hook == without
+
+
+async def test_session_is_detached_when_the_nodes_never_answer_within_the_limit(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import asyncio
+
+    from coreman.core.bots import rebind, workspace_transfer
+
+    bot, _, target, nodes, sid = await talked(db_engine, db_session, monkeypatch)
+    monkeypatch.setattr(rebind, "CATCH_UP_SECONDS", 0.05)
+
+    async def silent(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        nodes.calls.append(operation)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", silent)
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "接着说")
+
+    await asyncio.wait_for(run(db_engine, t, fake), 20)
+
+    # 没挂住：换了新会话、首轮带上原对话，这一轮照常答完。
+    (body,) = fake.requests
+    assert body["session_id"] != str(sid) and "先问一句" in turn_block(body)
+    assert await served_on(db_session, t.id) == target.id
+
+
+async def test_resend_after_another_rebind_while_the_turn_was_live_falls_back_to_text(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from tests.fakes.runtime_node import add_node_relay
+
+    bot, _, target, nodes, sid = await talked(db_engine, db_session, monkeypatch)
+    third = await add_node_relay(db_session, name="node-3")
+    await db_session.commit()
+    original = ChatTaskHandler._converse
+    rejected: list[bool] = []
+
+    async def rejected_once(self, ctx, pre):  # type: ignore[no-untyped-def]
+        if rejected:
+            return await original(self, ctx, pre)
+        rejected.append(True)
+        # 这一轮已经接手、在 node-2 上开了流，驱动拒收之前员工又被只改绑定到 node-3。
+        await db_session.refresh(bot)
+        await rebound(db_session, bot, target, third, sid)
+        return SimpleNamespace(live_conflict="not_live")
+
+    monkeypatch.setattr(ChatTaskHandler, "_converse", rejected_once)
+    fake = FakeRelay("normal")
+
+    await run(db_engine, await chat_task(db_session, bot, "接着说"), fake)
+
+    # 重发时不再接手（这一轮已经接过一次）：退回文字续接，不续一个旧的原生会话，也不出错。
+    assert nodes.calls == [STATUS, STATUS]
+    (body,) = fake.requests
+    assert body["session_id"] != str(sid)
+    assert "先问一句" in turn_block(body) and not body.get("resume_fallback")
+    row = await session_row(db_session, bot)
+    assert row.relay_session_id != sid and sessions.rebound_of(row) is None

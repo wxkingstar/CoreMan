@@ -425,7 +425,7 @@ async def test_mark_rebound_keeps_an_earlier_note_and_touches_only_the_named_ses
     db_session: AsyncSession,
 ) -> None:
     bot = await _bot(db_session)
-    a, b, c = [await _session(db_session, bot, key) for key in ("g1", "g2", "g3")]
+    a, b, _ = [await _session(db_session, bot, key) for key in ("g1", "g2", "g3")]
     first, second = uuid.uuid4(), uuid.uuid4()
     await sessions.mark_rebound(
         db_session,
@@ -451,7 +451,6 @@ async def test_mark_rebound_keeps_an_earlier_note_and_touches_only_the_named_ses
         second, "/data/two"
     )
     assert (await _session(db_session, bot, "g3")).rebound_from is None
-    assert c.rebound_from is None
 
 
 async def test_settle_rebound_clears_only_the_relay_session_it_names(
@@ -487,12 +486,16 @@ async def test_detach_gives_the_key_a_new_session_and_keeps_the_old_one_in_the_l
     bot = await _bot(db_session)
     info = await _session(db_session, bot)
     old = info.relay_session_id
+    # 节点确认过这个会话做了状态镜像：换新之后的会话不再算做过。
+    await sessions.note_state_mirror(
+        db_session, bot_id=bot.id, session_key="g1", relay_session_id=old, mirrored=True
+    )
     await sessions.mark_rebound(
         db_session, bot.id, relay_sessions={old}, relay_id=uuid.uuid4(), directory="/data/old"
     )
     await db_session.commit()
     info = await _session(db_session, bot)
-    assert info.rebound_from is not None
+    assert info.rebound_from is not None and info.state_mirrored
 
     detached = await sessions.detach(db_session, bot_id=bot.id, session_key="g1", info=info)
     await db_session.commit()

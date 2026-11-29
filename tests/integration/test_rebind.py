@@ -741,3 +741,44 @@ async def test_catch_up_reports_failure_and_never_raises(
     assert await catch_up(db_engine, bot, target, sid, origin) is False
 
     assert nodes.calls == calls and nodes.imported == []
+
+
+async def test_catch_up_gives_up_when_the_nodes_never_answer(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "u1")
+    origin = await rebound(db_session, bot, old, target, sid)
+    monkeypatch.setattr(rebind, "CATCH_UP_SECONDS", 0.05)
+
+    async def silent(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        nodes.calls.append(operation)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", silent)
+
+    # 整个接手有一个总时限：节点一直不回也不会挂住，算没接到（由调用方退回文字续接）。
+    assert await asyncio.wait_for(catch_up(db_engine, bot, target, sid, origin), 5) is False
+    assert nodes.calls == [STATUS]
+
+
+async def test_catch_up_hands_its_time_limit_to_the_copy(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+
+    bot, old, target, _ = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "u1", mirrored=False)
+    origin = await rebound(db_session, bot, old, target, sid)
+    budgets: list[object] = []
+
+    async def spy(*_args: object, **kwargs: object) -> set[uuid.UUID]:
+        budgets.append((kwargs.get("only"), kwargs.get("budget")))
+        return {sid}
+
+    monkeypatch.setattr(workspace_transfer, "copy_sessions", spy)
+
+    assert await catch_up(db_engine, bot, target, sid, origin) is True
+    assert budgets == [({sid}, rebind.CATCH_UP_SECONDS)]
