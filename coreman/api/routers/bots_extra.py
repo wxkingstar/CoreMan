@@ -644,7 +644,7 @@ async def workspace_switch_preview(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    from coreman.core.bots import rebind, workspace_env
+    from coreman.core.bots import rebind, switch_outlook, workspace_env
     from coreman.core.bots.permissions import relay_allowed_for_bot
     from coreman.core.bots.relay_policy import relay_available, relay_visible
     from coreman.core.bots.workspace_transfer import (
@@ -652,6 +652,7 @@ async def workspace_switch_preview(
         shared_directory,
         target_path,
     )
+    from coreman.core.chat import handoff
     from coreman.core.knowledge.memory_transfer import active_counts
     from coreman.core.relay.agent_client import AgentError, call_agent
 
@@ -769,5 +770,21 @@ async def workspace_switch_preview(
             # 依赖目录预计怎么处理：off 不涉及，carry 预计随文件带过去，reinstall 预计不带、
             # 员工换过去之后重装。真正换的时候才问节点，以那时的为准。
             "env": env,
+            # 属于候选分层里的哪一层（tier），以及各会话换过去之后预计怎么接上（sessions）：只看
+            # 库里的状态，不为它们连节点，是预计。
+            **await switch_outlook.outlook(
+                session,
+                bot,
+                target,
+                directory,
+                shared=shared,
+                source_online=source_online,
+                rebind_only=rebind_only,
+                summarizing=handoff.from_settings(request.app.state.settings) is not None,
+                ttl_hours=int(
+                    await request.app.state.settings_store.get("session_ttl_hours", default=72)
+                ),
+                now=utcnow(),
+            ),
         },
     }
