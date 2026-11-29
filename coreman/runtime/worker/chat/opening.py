@@ -499,6 +499,20 @@ class OpenStage(ChatStageBase):
             from coreman.core.prompting.defaults import STOPPED_PREVIOUS_NOTE
 
             ctx.turn_notes.append(STOPPED_PREVIOUS_NOTE)
+        if bot.workspace_env_note:
+            # 上一次换运行时没带过来的依赖目录：换过来之后每个会话的第一轮说一次，让它自己重装。
+            from coreman.core.bots import workspace_env
+
+            env_note = await workspace_env.take_note(
+                session,
+                bot,
+                session_key=intake.session_key,
+                relay_session_id=info.relay_session_id,
+                task_id=ctx.task.id,
+                now=datetime.now(UTC),
+            )
+            if env_note:
+                ctx.turn_notes.append(env_note)
         written = ctx.task.payload.get(systems_confirm.RESULT_KEY)
         if isinstance(written, str):
             # 确认卡点完后的续接：平台按确认内容执行的结果。

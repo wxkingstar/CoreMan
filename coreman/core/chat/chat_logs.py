@@ -223,6 +223,31 @@ async def running_on(session: AsyncSession, bot_id: uuid.UUID, relay_id: uuid.UU
     return found is not None
 
 
+async def turned_since(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    since: datetime,
+    except_task: int | None,
+) -> bool:
+    """这个 relay 会话从 `since` 起有没有别的轮次开过流（开流时写下的记录）。`except_task` 是
+    本轮自己的任务：它重新开流时自己那条记录不算。只是提示：开流时记录没写成的轮次看不到。"""
+    found = await session.scalar(
+        select(ChatLog.id)
+        .where(
+            ChatLog.bot_id == bot_id,
+            ChatLog.session_key == session_key,
+            ChatLog.relay_session_id == relay_session_id,
+            ChatLog.request_at >= since,
+            ChatLog.task_id.is_distinct_from(except_task),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def finish_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
     """收尾时在调用方事务里写终态；返回是否写成，没写成的交给 `ChatLogWriter.submit_finish`。
 

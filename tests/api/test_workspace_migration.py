@@ -6110,3 +6110,131 @@ async def test_rebind_only_switch_does_not_look_at_dependency_directories(
     response = await _copy_switch(client, db_session, bot, target)
     assert response.status_code == 200, response.text
     assert [op for op, _ in seen] == REBIND_OPERATIONS
+
+
+# ---- 环境跟着走：没带过去的依赖目录随绑定记到员工身上 ----
+
+
+async def test_switch_records_the_dependency_directories_it_left_behind(
+    client, db_session, monkeypatch, tmp_path
+):
+    """一个带到了、一个没带（解释器不是同一个）：没带的那个随绑定记下，带着换到的实例与目录。"""
+    import sys
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    _intercept(
+        monkeypatch,
+        lambda relay, operation, payload, result: (
+            {**result, "interpreters": {sys.executable: None}}
+            if result is not None and operation == "workspace-env" and relay.id == target.id
+            else None
+        ),
+    )
+    before = utcnow()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    note = bot.workspace_env_note
+    assert note["left"] == [
+        {"path": "api/.venv", "manager": "uv", "lock": "uv.lock", "state": "missing"}
+    ]
+    assert (note["more"], note["truncated"]) == (0, False)
+    assert note["relay"] == str(target.id) == str(bot.relay_server_id)
+    assert note["dir"] == bot.working_dir == str(tmp_path / "destination" / bot.bot_key)
+    from datetime import datetime
+
+    assert before <= datetime.fromisoformat(note["at"]) <= utcnow()
+
+
+async def test_switch_that_carried_everything_clears_an_older_note(
+    client, db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    bot.workspace_env_note = {"relay": str(old.id), "dir": bot.working_dir, "left": []}
+    await db_session.commit()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.workspace_env_note is None
+
+
+@pytest.mark.parametrize("route", ["retried-without", "full-copy"])
+async def test_note_says_whether_an_old_copy_is_still_on_the_target(
+    client, db_session, monkeypatch, tmp_path, route
+):
+    """带着依赖目录的一遍没做成：增量不带再做的，目标上原有的那份还在（可能对不上）；最后走了
+    整包复制的，目标目录整个换掉了，一份都不在。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    baseline = tmp_path / "destination" / bot.bot_key
+    (baseline / "web/node_modules/left-pad").mkdir(parents=True)
+    (baseline / "web/node_modules/left-pad/index.js").write_text("module.exports = 1\n")
+
+    def fail(relay, op, payload, result):
+        if result is None and op == "workspace-delta" and payload["action"] == "plan":
+            if "carry" in payload or route == "full-copy":
+                raise workspace_transfer.AgentError(
+                    "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+                )
+        return None
+
+    _intercept(monkeypatch, fail)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    states = {item["path"]: item["state"] for item in bot.workspace_env_note["left"]}
+    if route == "full-copy":
+        assert states == {"api/.venv": "missing", "web/node_modules": "missing"}
+        assert not (baseline / "web/node_modules").exists()
+    else:
+        # 两个都试过带、那一遍没成：都按「可能留着半截」算。
+        assert states == {"api/.venv": "stale", "web/node_modules": "stale"}
+        assert (baseline / "web/node_modules/left-pad/index.js").read_text() == (
+            "module.exports = 1\n"
+        )
+
+
+@pytest.mark.parametrize("why", ["setting-off", "question-unanswered"])
+async def test_switch_leaves_the_note_alone_when_it_did_not_look(
+    client, db_session, monkeypatch, tmp_path, why
+):
+    """开关关着、或这次没问到：员工身上那一列不动（不清也不写）。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, setting="off" if why == "setting-off" else "on"
+    )
+    earlier = {"relay": str(old.id), "dir": bot.working_dir, "left": [], "at": "x"}
+    bot.workspace_env_note = earlier
+    await db_session.commit()
+    if why == "question-unanswered":
+
+        def fail(relay, op, payload, result):
+            if result is None and op == "workspace-env":
+                raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+            return None
+
+        _intercept(monkeypatch, fail)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.workspace_env_note == earlier
+
+
+async def test_rebind_only_switch_leaves_the_note_alone(client, db_session, monkeypatch, tmp_path):
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, _, _ = await _rebind_scene(db_session, tmp_path, monkeypatch)
+    for key in ("workspace_delta_sync", "workspace_env_carry"):
+        db_session.add(Setting(key=key, value="on"))
+    earlier = {"relay": str(old.id), "dir": bot.working_dir, "left": [], "at": "x"}
+    bot.workspace_env_note = earlier
+    await db_session.commit()
+    await _declare_env(db_session, old, target)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id
+    # 记的是上一个实例：留着也不作数（见 workspace_env.current_note）。
+    assert bot.workspace_env_note == earlier

@@ -24,6 +24,7 @@ import re
 import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -31,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_delta
 from coreman.core.bots import workspace_transfer as transfer
+from coreman.core.chat import chat_logs
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting
 from coreman.core.errors import ApiError
@@ -56,6 +58,14 @@ MAX_ENTRIES = 50
 MAX_PATH = 400
 # 没带过去的依赖目录最多记这么多个，再多只记个数。
 MAX_NOTE_PATHS = 20
+# 没带过去的依赖目录记到员工身上之后，这么久以内各会话的第一轮开头说一次。
+NOTE_HOURS = 24
+# 写进提示词的路径只用这些字符：名字出自员工写得到的目录（也可能出自它克隆来的仓库），别的
+# 不原样放进去。
+NOTE_PATH = re.compile(r"[A-Za-z0-9._@+-]+(?:/[A-Za-z0-9._@+-]+)*")
+MAX_NOTE_PATH = 200
+# 有锁文件时建议员工用的重装命令：由它自己在轮次里执行，平台与节点都不执行。
+REINSTALL = {"npm": "npm ci", "pnpm": "pnpm install --frozen-lockfile", "uv": "uv sync --frozen"}
 KINDS = {"node_modules": "node", ".venv": "python", "venv": "python"}
 LOCKS = {"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "uv": "uv.lock"}
 REQUIREMENTS = re.compile(r"requirements[A-Za-z0-9._-]{0,60}\.txt")
@@ -409,3 +419,103 @@ async def sync_fenced(
         truncated=plan.truncated,
     )
     return synced, outcome
+
+
+def bound_note(
+    left: dict[str, Any] | None, *, relay_id: uuid.UUID | str, directory: str, now: datetime
+) -> dict[str, Any] | None:
+    """`Outcome.left` 的结果记到员工身上（`bots.workspace_env_note`）的样子。
+
+    这是写给以后的轮次看的记号，所以带着作废的依据：绑在这次换到的实例与目录上，并记下时刻。
+    员工之后不在这个实例、这个目录上了（不管是哪个版本的进程换的），或过了 `NOTE_HOURS`，
+    它就不再作数（见 `current_note`）。都带到了返回 None。
+    """
+    if left is None:
+        return None
+    return {**left, "relay": str(relay_id), "dir": directory, "at": now.isoformat()}
+
+
+def current_note(bot: Bot, now: datetime) -> dict[str, Any] | None:
+    """员工身上那条说明此刻还作不作数：它还在记下时的实例与目录上，没过时限，不是个人助理。"""
+    note = bot.workspace_env_note
+    if (
+        is_assistant(bot)
+        or not isinstance(note, dict)
+        or note.get("relay") != str(bot.relay_server_id)
+        or note.get("dir") != bot.working_dir
+    ):
+        return None
+    try:
+        at = datetime.fromisoformat(str(note.get("at")))
+    except ValueError:
+        return None
+    if at.tzinfo is None or now >= at + timedelta(hours=NOTE_HOURS):
+        return None
+    return note
+
+
+def note_text(note: dict[str, Any]) -> str | None:
+    """本轮块里的那一条。没有可说的返回 None。"""
+    items = note.get("left")
+    more = note.get("more")
+    hidden = more if type(more) is int and more > 0 else 0
+    named = []
+    for item in (items if isinstance(items, list) else [])[:MAX_NOTE_PATHS]:
+        path = item.get("path") if isinstance(item, dict) else None
+        if not isinstance(path, str) or len(path) > MAX_NOTE_PATH or not NOTE_PATH.fullmatch(path):
+            hidden += 1
+            continue
+        state = (
+            "这台机器上有一份以前留下的或没带完的，可能与现在的锁文件对不上"
+            if item.get("state") == "stale"
+            else "这台机器上没有"
+        )
+        manager, lock = item.get("manager"), item.get("lock")
+        if manager in REINSTALL and LOCKS[manager] == lock:
+            how = f"旁边有 {lock}，可用 `{REINSTALL[manager]}` 重装"
+        elif manager == "pip" and isinstance(lock, str) and REQUIREMENTS.fullmatch(lock):
+            how = f"旁边有 {lock}，可重建虚拟环境后用 `pip install -r {lock}` 重装"
+        else:
+            how = "旁边没有认得的锁文件，按项目自己的办法装"
+        named.append(f"`{path}`（{state}；{how}）")
+    truncated = note.get("truncated") is True
+    if not named and not hidden and not truncated:
+        return None
+    text = (
+        "- 环境：换运行时的时候，工作目录里的依赖目录没有全部带过来（只有两台机器的系统、架构、"
+        "目录路径、解释器都相同，目录又不太大时才带）。"
+    )
+    if named:
+        text += "没带过来的：" + "；".join(named) + "。"
+    if hidden:
+        text += f"另有 {hidden} 个依赖目录没带过来，这里没有列出名字。"
+    if truncated:
+        text += "工作目录里的依赖目录没有看全，可能还有别的。"
+    return text + "用到之前先重装；换过来之后已经装过的不用再管。"
+
+
+async def take_note(
+    session: AsyncSession,
+    bot: Bot,
+    *,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    task_id: int,
+    now: datetime,
+) -> str | None:
+    """这一轮开头要不要说、说什么。每个会话换过来之后的第一轮说一次：这个 relay 会话从记下的
+    时刻起已经有别的轮次开过流的，不再说（本轮自己重新开流不算）。只读，不改员工那一行。"""
+    note = current_note(bot, now)
+    text = note_text(note) if note is not None else None
+    if note is None or text is None:
+        return None
+    if await chat_logs.turned_since(
+        session,
+        bot_id=bot.id,
+        session_key=session_key,
+        relay_session_id=relay_session_id,
+        since=datetime.fromisoformat(note["at"]),
+        except_task=task_id,
+    ):
+        return None
+    return text
