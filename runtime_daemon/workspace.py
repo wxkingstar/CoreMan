@@ -45,6 +45,8 @@ PROBE_TOKEN = re.compile(r"[0-9a-f]{32}")
 MARKER = ".coreman-workspace.json"
 # 员工记忆：Claude 与 Codex 共用；`.coreman-` 前缀让文件管理看不到、换机复制不带（经平台库部署）。
 MEMORY_DIR = ".coreman-memory"
+# 会话状态镜像（见 state_mirror.py）：每个 relay 会话的原生文件在工作目录里留的一份副本。
+STATE_DIR = ".coreman-state"
 EXCLUDED = {
     ".git",
     ".ssh",
