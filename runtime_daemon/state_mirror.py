@@ -32,7 +32,13 @@ import time
 from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
-from .agent import SESSION_ID, OperationError
+from .agent import (
+    CODEX_ROLLOUT,
+    OPENCODE_SESSION,
+    SESSION_ID,
+    SESSION_ONE_FILES,
+    OperationError,
+)
 from .workspace import STATE_DIR
 
 LOG = logging.getLogger("coreman-runtime")
@@ -58,10 +64,15 @@ MAX_FILES = 1000
 MANIFEST_LIMIT = 1024 * 1024
 # turn.open 与绑定文件（codex_thread.txt、opencode_session.txt）最多读这么多字节。
 MARK_LIMIT = 200
+# 恢复时不认的稀疏文件：至少这么大、实际占用的空间不到长度的 1/SPARSE_RATIO。
+SPARSE_MIN = 1024 * 1024
+SPARSE_RATIO = 16
 # 镜像目录里的目录最多这么深：员工造的深层目录不能把清理拖进无底的递归。
 MAX_DEPTH = 64
 # 一次镜像最多做这么久；没做完的部分下一轮接着补。
 MIRROR_SECONDS = 60.0
+# turn.open 早于这么久之前写的：那一轮的镜像早该做完了，不再等它（镜像开始时会刷新它的时间）。
+MARK_STALE = MIRROR_SECONDS + 10 * 60
 # 开轮前看到别的实例留下的 turn.open 时，最多等这么久让那边镜像完。
 RESTORE_WAIT = 5.0
 RESTORE_POLL = 0.2
@@ -360,12 +371,7 @@ def read_manifest(folder: int) -> dict | None:
 
 def read_mark(folder: int) -> str | None:
     """turn.open 里记的实例；没有这个文件返回 None，读不出来（链接、过大）按「别的实例」算。"""
-    try:
-        return read_file(folder, (OPEN_MARK,), MARK_LIMIT).decode(errors="replace").strip()
-    except FileNotFoundError:
-        return None
-    except OSError:
-        return ""
+    return mark_info(folder)[0]
 
 
 def mark_open(agent, working_dir: str, sid: str) -> bool:
@@ -689,59 +695,108 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
 # ---- 恢复 ----
 
 
-def install(folder: int, area: str, parts, expected, target: Path, size: int) -> None:
-    """把镜像里的一份文件（前 size 字节）装到原生位置：先写临时文件再原子替换，与换机导入一致。
+def write_native(target: Path, fill: Callable[[int], None]) -> None:
+    """写原生位置的一份文件：同目录 O_EXCL 临时文件写完再原子替换（0600），与换机导入一致。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    part = target.parent / f".{target.name}.coreman-{os.urandom(8).hex()}"
+    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
+    try:
+        try:
+            fill(fd)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+        os.replace(part, target)
+    finally:
+        part.unlink(missing_ok=True)
 
-    expected 是核对时那份文件的（设备，inode）：之后被换成别的文件就不装。
-    """
-    source = None
+
+def open_mirror_file(folder: int, area: str, parts) -> int:
     *dirs, name = parts
     parent = open_dirs(folder, (FILES, area, *dirs))
     try:
-        source = open_regular(parent, name)
+        return open_regular(parent, name)
     finally:
         os.close(parent)
+
+
+def install(folder: int, area: str, parts, expected, target: Path, size: int) -> None:
+    """把镜像里的一份文件（前 size 字节）装到原生位置。
+
+    expected 是核对时那份文件的（设备，inode）：之后被换成别的文件就不装。
+    """
+    source = open_mirror_file(folder, area, parts)
     try:
         info = os.fstat(source)
         if (info.st_dev, info.st_ino) != expected or info.st_size < size:
             raise Refused("会话状态镜像在恢复途中被改动")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.parent / f".{target.name}.coreman-{os.urandom(8).hex()}"
-        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
-        try:
-            try:
-                position = 0
-                while position < size:
-                    chunk = os.pread(source, min(COPY_CHUNK, size - position), position)
-                    if not chunk:
-                        raise Refused("会话状态镜像不完整")
-                    write_at(fd, chunk, position)
-                    position += len(chunk)
-                os.fchmod(fd, 0o600)
-            finally:
-                os.close(fd)
-            os.replace(part, target)
-        finally:
-            part.unlink(missing_ok=True)
+
+        def fill(fd: int) -> None:
+            position = 0
+            while position < size:
+                chunk = os.pread(source, min(COPY_CHUNK, size - position), position)
+                if not chunk:
+                    raise Refused("会话状态镜像不完整")
+                write_at(fd, chunk, position)
+                position += len(chunk)
+
+        write_native(target, fill)
     finally:
         os.close(source)
 
 
-def mirror_file(folder: int, area: str, parts) -> os.stat_result | None:
-    """镜像里一份文件的 fstat；没有、是链接或不是普通文件时为 None。"""
-    *dirs, name = parts
+def local_binding(agent, sid: str, name: str) -> str | None:
+    """本机驱动给这个 relay 会话记的绑定；没有为 None，读不出来（链接、过大）为空串。"""
     try:
-        parent = open_dirs(folder, (FILES, area, *dirs))
-        try:
-            fd = open_regular(parent, name)
-        finally:
-            os.close(parent)
-    except OSError:
+        fd = os.open(agent.sessions_dir / sid / name, READ_FLAGS)
+    except FileNotFoundError:
         return None
+    except OSError:
+        return ""
     try:
-        return os.fstat(fd)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return read_upto(fd, MARK_LIMIT).decode(errors="replace").strip()
+    except OSError:
+        return ""
     finally:
         os.close(fd)
+
+
+def bound_elsewhere(agent, sid: str, name: str, value: str) -> bool:
+    """本机还有别的 relay 会话绑着同一个 thread / OpenCode 会话。"""
+    try:
+        entries = list(os.scandir(agent.sessions_dir))
+    except FileNotFoundError:
+        return False
+    return any(
+        entry.name != sid
+        and SESSION_ID.fullmatch(entry.name)
+        and local_binding(agent, entry.name, name) == value
+        for entry in entries
+    )
+
+
+def mirror_binding(folder: int, sid: str, name: str, pattern) -> tuple[str, bytes]:
+    """镜像里这个会话的绑定（最多读 MARK_LIMIT 字节），必须是驱动用的那种 ID。"""
+    raw = read_file(folder, (FILES, "relay", sid, name), MARK_LIMIT)
+    value = raw.decode().strip()
+    if not pattern.fullmatch(value):
+        raise Refused("镜像里的会话绑定无效")
+    return value, raw
+
+
+def checked_target(agent, working_dir: str, area: str, rel: str) -> Path:
+    """恢复的落点：走换机导入的路径校验；不能是目录，最近的已有上级必须是目录。"""
+    target = agent.session_path(working_dir, area, rel)
+    if target.is_dir():
+        raise Refused("会话文件位置被目录占用")
+    parent = target.parent
+    while not parent.exists() and not parent.is_symlink():
+        parent = parent.parent
+    if parent.is_symlink() or not parent.is_dir():
+        raise Refused("会话文件的上级不是目录")
+    return target
 
 
 def restore(
@@ -751,34 +806,69 @@ def restore(
     *,
     has_fallback: bool = False,
     wait: float = RESTORE_WAIT,
+    max_bytes: int = MAX_BYTES,
 ) -> str:
     """开轮前：本机没有这个会话的原生文件、或比镜像短时，从镜像恢复。返回 none / restored / stale。
 
     - turn.open 是本实例留下的：本机上一轮之后还没镜像成，本机的原生文件才是最新的，不恢复。
-    - 是别的实例留下的：那边可能正在镜像，等一小会儿。一直不消失就当镜像是旧的：本机什么都没有、
-      平台又带了续接文本时不恢复（返回 stale，由驱动用文本开新会话，不悄悄丢掉最近几轮），
-      其余情况恢复到清单为止（总比本机更旧的那份新）。
+    - 是别的实例留下的：那边可能正在镜像，等一小会儿（标记早已过了镜像时限的不等）。一直不消失
+      就当镜像是旧的：本机什么都没有、平台又带了续接文本时不恢复（返回 stale，由驱动用文本开新
+      会话，不悄悄丢掉最近几轮），其余情况恢复到清单为止（总比本机更旧的那份新）。
+
+    镜像在员工写得到的目录里：清单与绑定只当作待核对的说法。只恢复这个 relay 会话自己的文件，
+    本机已知属于别的会话的 thread / OpenCode 会话不碰；本机的对话记录只会被接长，不会被换成另一份；
+    超过总量、个数上限或像稀疏文件的不恢复。先核对全部再动手，绑定最后装：中途失败时会话没有绑上
+    半份状态（驱动退回文本续接）。任何问题都返回 none，不抛异常。max_bytes 同镜像的大小上限。
     """
     if not SUPPORTED or agent.provider not in PROVIDERS or not SESSION_ID.fullmatch(sid):
         return "none"
     try:
         folder = open_session(agent.workspace(working_dir), agent.provider, sid)
-    except OSError:
+    except (OSError, OperationError):
         return "none"
     try:
-        return restore_from(agent, working_dir, sid, folder, has_fallback, wait)
+        return restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
+    except (OSError, ValueError, OperationError) as exc:
+        LOG.warning(
+            "state mirror restore refused: provider=%s session=%s %s: %s",
+            agent.provider,
+            sid,
+            type(exc).__name__,
+            exc,
+        )
+        return "none"
     finally:
         os.close(folder)
 
 
-def restore_from(agent, working_dir, sid, folder, has_fallback, wait) -> str:
-    mark = read_mark(folder)
+def mark_info(folder: int) -> tuple[str | None, float]:
+    """turn.open 记的实例（同 read_mark）与它最近一次被写的时间。"""
+    try:
+        fd = open_regular(folder, OPEN_MARK)
+    except FileNotFoundError:
+        return None, 0.0
+    except OSError:
+        return "", time.time()
+    try:
+        info = os.fstat(fd)
+        if info.st_size > MARK_LIMIT:
+            return "", info.st_mtime
+        return read_upto(fd, MARK_LIMIT).decode(errors="replace").strip(), info.st_mtime
+    except OSError:
+        return "", time.time()
+    finally:
+        os.close(fd)
+
+
+def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes) -> str:
+    mark, stamp = mark_info(folder)
     if mark == agent.relay_id:
         return "none"
+    # 只是轻量地睡一会儿再看：不持有别的会话这一轮要用的锁或描述符（只有本会话的目录描述符）。
     deadline = time.monotonic() + wait
-    while mark is not None and time.monotonic() < deadline:
+    while mark is not None and time.time() - stamp < MARK_STALE and time.monotonic() < deadline:
         time.sleep(RESTORE_POLL)
-        mark = read_mark(folder)
+        mark, stamp = mark_info(folder)
     manifest = read_manifest(folder)
     if (
         manifest is None
@@ -786,54 +876,109 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait) -> str:
         or manifest.get("session") != sid
     ):
         return "none"
-    thread = ""
+    items = manifest["files"]
+    if len(items) > SESSION_ONE_FILES or sum(item["size"] for item in items) > max_bytes:
+        raise Refused("会话状态镜像超过上限")
+    if agent.provider in ("codex", "opencode") and agent.sessions_dir is None:
+        return "none"
+    # 镜像里的绑定：核对过的内容直接写到本机，不再从镜像里重新读（读完之后可能被改）。
+    binding_name, binding, raw_binding = "", "", b""
     if agent.provider == "codex":
-        try:
-            raw = read_file(folder, (FILES, "relay", sid, "codex_thread.txt"), MARK_LIMIT)
-            thread = raw.decode(errors="replace").strip()
-        except OSError:
-            thread = ""
+        binding_name = "codex_thread.txt"
+        binding, raw_binding = mirror_binding(folder, sid, binding_name, SESSION_ID)
+    elif agent.provider == "opencode":
+        binding_name = "opencode_session.txt"
+        binding, raw_binding = mirror_binding(folder, sid, binding_name, OPENCODE_SESSION)
+    if binding_name:
+        local = local_binding(agent, sid, binding_name)
+        if local is not None and local != binding:
+            raise Refused("镜像里的会话绑定与本机的不一致")
+        if bound_elsewhere(agent, sid, binding_name, binding):
+            raise Refused("镜像里的会话绑定属于本机的另一个会话")
+        if agent.provider == "opencode" and local == binding:
+            # 本机已有这个 OpenCode 会话：本机那份至少一样新，不再导入（清单的 writer 员工改得到）。
+            return "none"
     plan = []
-    for item in manifest["files"]:
+    rollouts = []
+    for item in items:
         area, rel, size = item["area"], item["path"], item["size"]
         parts = PurePosixPath(rel).parts
-        # 只恢复属于这个会话的文件：清单在员工写得到的目录里，不能凭它去动别的会话。
         if area == "codex":
-            owned = bool(thread) and rel.endswith(f"-{thread}.jsonl")
+            match = CODEX_ROLLOUT.fullmatch(rel)
+            owned = bool(match) and match.group(1) == binding
+            rollouts.append(rel)
         else:
-            owned = parts[:1] in ((sid,), (f"{sid}.jsonl",))
+            owned = bool(parts) and parts[:1] in ((sid,), (f"{sid}.jsonl",))
+        if not owned:
+            # 清单在员工写得到的目录里，不能凭它去动别的会话。
+            raise Refused("镜像清单列了不属于这个会话的文件")
+        target = checked_target(agent, working_dir, area, rel)
+        data = None
+        if area == "relay" and rel == f"{sid}/{binding_name}":
+            if len(raw_binding) != size:
+                raise Refused("镜像里的会话绑定与清单不一致")
+            data = raw_binding
+        source = open_mirror_file(folder, area, parts)
         try:
-            target = agent.session_path(working_dir, area, rel)
-        except OperationError:
-            return "none"
-        info = mirror_file(folder, area, parts) if parts else None
-        usable = info is not None and info.st_size >= size
-        if not owned or not usable:
-            if area in LOG_AREAS or not owned:
-                return "none"
-            continue
-        plan.append((area, parts, (info.st_dev, info.st_ino), target, size))
-
-    def short(target: Path, size: int) -> bool:
-        return not target.is_file() or target.stat().st_size < size
-
+            info = os.fstat(source)
+            if info.st_size < size:
+                raise Refused("会话状态镜像不完整")
+            # 稀疏文件：几乎不占空间，却要往本机写满 size 字节。
+            if size >= SPARSE_MIN and info.st_blocks * 512 * SPARSE_RATIO < size:
+                raise Refused("会话状态镜像像是稀疏文件")
+            if agent.provider == "opencode" and rel == f"{sid}/{OPENCODE_EXPORT}":
+                data = pread_exact(source, size, 0)
+                exported = json.loads(data)
+                header = exported.get("info") if isinstance(exported, dict) else None
+                if not isinstance(header, dict) or header.get("id") != binding:
+                    raise Refused("镜像里的 OpenCode 导出不是绑定的那个会话")
+            install_now = True
+            if area in LOG_AREAS and (target.exists() or target.is_symlink()):
+                local_fd = os.open(target, READ_FLAGS)
+                try:
+                    local_info = os.fstat(local_fd)
+                    if not stat.S_ISREG(local_info.st_mode):
+                        raise Refused("本机的会话文件不是普通文件")
+                    if local_info.st_size >= size:
+                        install_now = False
+                    elif not same_prefix(source, local_fd, local_info.st_size):
+                        # 镜像不是本机那份的接续：不能拿另一份对话换掉本机的。
+                        raise Refused("会话状态镜像与本机的对话记录对不上")
+                finally:
+                    os.close(local_fd)
+        finally:
+            os.close(source)
+        plan.append((area, parts, (info.st_dev, info.st_ino), target, size, data, install_now))
+    if len(rollouts) > 1:
+        raise Refused("镜像清单列了多份 rollout")
+    if agent.provider == "codex":
+        # 这个 thread 在本机别处已有 rollout：那是别的东西的，不碰。
+        base = agent.codex_sessions_dir()
+        for path in base.glob(f"*/*/*/rollout-*-{binding}.jsonl"):
+            if path.relative_to(base).as_posix() not in rollouts:
+                raise Refused("这个 thread 在本机已有别的记录")
     logs = [step for step in plan if step[0] in LOG_AREAS]
     if logs:
-        behind = any(short(target, size) for _area, _parts, _ident, target, size in logs)
-        empty = not any(target.is_file() for _area, _parts, _ident, target, _size in logs)
+        behind = any(step[6] for step in logs)
+        empty = not any(step[3].exists() for step in logs)
     else:
-        # OpenCode 没有可比大小的原生文件：镜像是别的实例写的、或本机没有绑定，就算落后。
-        bound = agent.opencode_session(sid) is not None
-        behind = manifest.get("writer") != agent.relay_id or not bound
-        empty = not bound
+        # OpenCode 没有可比大小的原生文件：本机没有绑定（有且一致的上面已经返回）就算落后。
+        behind = empty = True
     if not plan or not behind:
         return "none"
     if mark is not None and has_fallback and empty:
         return "stale"
-    for area, parts, ident, target, size in plan:
-        if area in LOG_AREAS and not short(target, size):
+    # 对话记录先装，驱动会话目录里的文件随后，绑定最后。
+    order = {area: 0 for area in LOG_AREAS}
+    for area, parts, ident, target, size, data, install_now in sorted(
+        plan, key=lambda step: (order.get(step[0], 1) + (step[1][-1] == binding_name), step[1])
+    ):
+        if not install_now:
             continue
-        install(folder, area, parts, ident, target, size)
+        if data is not None:
+            write_native(target, lambda fd, data=data: write_at(fd, data, 0))
+        else:
+            install(folder, area, parts, ident, target, size)
     return "restored"
 
 

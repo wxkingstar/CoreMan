@@ -912,3 +912,266 @@ def test_source_swapped_for_a_link_after_it_was_listed_is_not_copied(agent, tmp_
 
     copy = folder_of(agent, sid) / f"files/relay/{sid}/odd.bin"
     assert not copy.exists() or copy.read_bytes() != b"credentials"
+
+
+# ---- 恢复不信镜像里的标识 ----
+
+
+@pytest.fixture
+def codex_pair(tmp_path, monkeypatch):
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    a = make_agent(tmp_path, "a", provider="codex")
+    b = make_agent(tmp_path, "b", provider="codex")
+    (a.root / "one").mkdir()
+    return a, b
+
+
+def rewrite_mirror_file(agent, sid, area, rel, data: bytes):
+    """改镜像里的一份文件，清单里的大小跟着改（员工改得到这两样）。"""
+    folder = folder_of(agent, sid)
+    path = folder / "files" / area / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    manifest = json.loads((folder / "manifest.json").read_text())
+    manifest["files"] = [
+        item for item in manifest["files"] if (item["area"], item["path"]) != (area, rel)
+    ] + [{"area": area, "path": rel, "size": len(data)}]
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+
+
+def test_codex_mirror_naming_another_sessions_thread_is_refused(codex_pair):
+    a, b = codex_pair
+    sid, victim = str(uuid.uuid4()), str(uuid.uuid4())
+    thread = str(uuid.uuid4())
+    codex_session(a, sid, thread=thread, text='{"type":"session_meta"}\n' * 50)
+    state_mirror.mirror(a, "one", sid)
+    # b 上另一个 relay 会话绑着同一个 thread。
+    local = codex_session(b, victim, thread=thread, text="victim\n")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert local.read_text() == "victim\n"
+    assert (b.sessions_dir / victim / "codex_thread.txt").read_text() == thread
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_codex_mirror_that_disagrees_with_the_local_binding_is_refused(codex_pair):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    mine = str(uuid.uuid4())
+    codex_session(b, sid, thread=mine)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert (b.sessions_dir / sid / "codex_thread.txt").read_text() == mine
+
+
+def test_codex_thread_that_already_has_a_rollout_elsewhere_is_refused(codex_pair):
+    a, b = codex_pair
+    sid, thread = str(uuid.uuid4()), str(uuid.uuid4())
+    codex_session(a, sid, thread=thread)
+    state_mirror.mirror(a, "one", sid)
+    other = b.codex_sessions_dir() / f"2026/11/28/rollout-2026-11-28T08-00-00-{thread}.jsonl"
+    other.parent.mkdir(parents=True)
+    other.write_text("someone else\n")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert other.read_text() == "someone else\n"
+    assert not (b.sessions_dir / sid).exists()
+    assert not (b.codex_sessions_dir() / "2026/11/29").exists()
+
+
+@pytest.mark.parametrize("binding", ["../etc", "x" * 36, "PAD"])
+def test_codex_binding_in_the_mirror_must_be_a_small_thread_id(codex_pair, binding):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    if binding == "PAD":
+        # 5 MB 的绑定文件：开头是合法的 thread，后面全是空白。
+        binding = thread + " " * 5 * 1024 * 1024
+    rewrite_mirror_file(a, sid, "relay", f"{sid}/codex_thread.txt", binding.encode())
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def opencode_pair(tmp_path, monkeypatch):
+    fake_opencode(tmp_path, monkeypatch)
+    a = make_agent(tmp_path, "a", provider="opencode")
+    b = make_agent(tmp_path, "b", provider="opencode")
+    (a.root / "one").mkdir()
+    return a, b
+
+
+def bind_opencode(agent, sid, session):
+    (agent.sessions_dir / sid).mkdir(parents=True, exist_ok=True)
+    (agent.sessions_dir / sid / "opencode_session.txt").write_text(session)
+
+
+def test_opencode_mirror_naming_another_sessions_binding_is_refused(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid, victim = str(uuid.uuid4()), str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    bind_opencode(b, victim, "ses_abc1234567")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_opencode_mirror_that_disagrees_with_the_local_binding_is_refused(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    bind_opencode(b, sid, "ses_mine123456")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert (b.sessions_dir / sid / "opencode_session.txt").read_text() == "ses_mine123456"
+    assert not (b.sessions_dir / sid / "opencode_import.json").exists()
+
+
+def test_opencode_export_for_another_session_is_refused(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    rewrite_mirror_file(
+        a, sid, "relay", f"{sid}/opencode_import.json", b'{"info":{"id":"ses_other12345"}}'
+    )
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_opencode_session_this_node_already_has_is_not_imported_again(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    # 员工改了清单里的 writer：不能借此让本机每轮都重新导入。
+    manifest_path = folder_of(a, sid) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["writer"] = "relay-someone-else"
+    manifest_path.write_text(json.dumps(manifest))
+
+    assert state_mirror.restore(a, "one", sid) == "none"
+    assert not (a.sessions_dir / sid / "opencode_import.json").exists()
+
+
+def test_mirror_that_does_not_extend_the_local_log_is_refused(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, lines(20, "a"))
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, lines(2, "b"))
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert local.read_text() == lines(2, "b")
+
+
+def test_sparse_mirror_file_is_refused(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    rel = f"{sid}/subagents/a.jsonl"
+    path = folder_of(a, sid) / "files/project" / rel
+    with path.open("r+b") as f:
+        f.truncate(64 * 1024 * 1024)
+    if path.stat().st_blocks * 512 >= path.stat().st_size // 2:
+        pytest.skip("这个文件系统不支持稀疏文件")
+    rewrite_mirror_file(a, sid, "project", rel, b"")
+    manifest_path = folder_of(a, sid) / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    for item in manifest["files"]:
+        if item["path"] == rel:
+            item["size"] = 64 * 1024 * 1024
+    manifest_path.write_text(json.dumps(manifest))
+    with path.open("r+b") as f:
+        f.truncate(64 * 1024 * 1024)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_mirror_over_the_caps_is_refused(tmp_path, monkeypatch):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+
+    assert state_mirror.restore(b, "one", sid, max_bytes=100) == "none"
+    monkeypatch.setattr(state_mirror, "SESSION_ONE_FILES", 2)
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+    assert not (b.sessions_dir / sid).exists()
+
+
+@pytest.mark.parametrize("kind", ["fifo", "directory"])
+def test_odd_entry_where_a_mirror_file_is_expected_is_refused(tmp_path, kind):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    path = folder_of(a, sid) / f"files/relay/{sid}/claude_usage.json"
+    path.unlink()
+    if kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.mkdir()
+    outcome = []
+    worker = threading.Thread(
+        target=lambda: outcome.append(state_mirror.restore(b, "one", sid)), daemon=True
+    )
+    worker.start()
+    worker.join(10)
+
+    assert not worker.is_alive() and outcome == ["none"]
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_failure_halfway_leaves_the_session_unbound(codex_pair, monkeypatch):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    real = os.replace
+
+    def failing_replace(src, dst, *args, **kwargs):
+        if "rollout-" in os.fspath(dst):
+            raise OSError("disk full")
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", failing_replace)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert not (b.sessions_dir / sid / "codex_thread.txt").exists()
+
+
+def test_restore_never_raises_for_an_invalid_working_directory(agent):
+    assert state_mirror.restore(agent, "../elsewhere", str(uuid.uuid4())) == "none"
+
+
+def test_old_open_mark_is_not_waited_for(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    state_mirror.mark_open(a, "one", sid)
+    old = time.time() - 3600
+    os.utime(folder_of(a, sid) / "turn.open", (old, old))
+    started = time.monotonic()
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "stale"
+
+    assert time.monotonic() - started < 2
