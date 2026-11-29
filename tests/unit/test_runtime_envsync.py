@@ -322,6 +322,11 @@ def test_the_module_never_runs_a_program():
         "../../python3",
         "/usr/bin/../../tmp/python3",
         "/usr/binx/python3",
+        "/Library/Developer/CommandLineToolsX/usr/bin/python3",
+        "/Applications/Xcode-beta.app/Contents/Developer/usr/bin/python3",
+        "/Library/Frameworks/Other.framework/bin/python3",
+        "/usr/local/optx/python3",
+        "/home/linuxbrew/other/bin/python3",
     ],
 )
 def test_interpreter_outside_the_known_directories_is_neither_reported_nor_touched(
@@ -371,6 +376,48 @@ def test_interpreter_that_resolves_outside_the_known_directories_is_not_reported
     )
     (entry,) = _scan(agent)["entries"]
     assert "interpreter" not in entry
+
+
+@pytest.mark.parametrize(
+    ("link", "real"),
+    [
+        # macOS 的 /usr/bin/python3 是个垫片，真身在命令行工具或 Xcode 里。
+        ("/usr/bin/python3", "/Library/Developer/CommandLineTools/usr/bin/python3"),
+        ("/usr/bin/python3", "/Applications/Xcode.app/Contents/Developer/usr/bin/python3"),
+        # Python.org 的框架版，经 /usr/local/bin 链过去。
+        (
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/3.12/bin/python3.12",
+        ),
+        # Intel 机器上的 Homebrew。
+        (
+            "/usr/local/opt/python@3.12/bin/python3.12",
+            "/usr/local/Cellar/python@3.12/3.12.1/bin/python3.12",
+        ),
+        ("/usr/local/bin/python3", "/usr/local/Cellar/python@3.12/3.12.1/bin/python3.12"),
+        # Linuxbrew。
+        (
+            "/home/linuxbrew/.linuxbrew/bin/python3",
+            "/home/linuxbrew/.linuxbrew/Cellar/python@3.12/3.12.1/bin/python3.12",
+        ),
+    ],
+)
+def test_interpreters_of_common_installers_are_known(agent, monkeypatch, link, real):
+    """开发者工具、框架版 Python、Intel Homebrew、Linuxbrew 的位置：链接本身和真实路径都在认得的
+    目录里，报得出解释器。"""
+    assert envsync.interpreter_path(link) and envsync.interpreter_path(real)
+    call(agent, "init", "one")
+    venv = agent.root / "one/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to(link)
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(
+        "os.path.realpath",
+        lambda path, *a, **k: real if path == link else real_realpath(path, *a, **k),
+    )
+    (entry,) = _scan(agent)["entries"]
+    assert (entry["interpreter"], entry["real"]) == (link, real)
 
 
 def test_interpreters_under_the_node_users_home_are_known(agent, monkeypatch):

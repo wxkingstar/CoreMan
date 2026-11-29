@@ -54,6 +54,8 @@ LOCKFILES = {"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "uv": "uv.loc
 
 # 虚拟环境的解释器只认这些位置下的（链接是员工写的：任何别的路径，守护进程都不去 stat、
 # realpath，免得员工借它去碰自动挂载的网络路径、/proc 或探测别处的文件）。home 下的三处另算。
+# 链接本身和解析之后的真实路径都要在里面（macOS 的 /usr/bin/python3 解析到命令行工具或 Xcode
+# 里，/usr/local/bin 下的常解析到框架版 Python 或 Intel Homebrew 的 Cellar）。
 INTERPRETER_ROOTS = (
     "/usr/bin",
     "/usr/local/bin",
@@ -61,6 +63,12 @@ INTERPRETER_ROOTS = (
     "/opt/local",
     "/usr/lib",
     "/usr/local/lib",
+    "/Library/Developer/CommandLineTools",
+    "/Applications/Xcode.app/Contents/Developer",
+    "/Library/Frameworks/Python.framework",
+    "/usr/local/opt",
+    "/usr/local/Cellar",
+    "/home/linuxbrew/.linuxbrew",
 )
 HOME_INTERPRETER_ROOTS = (".pyenv", ".local/share/uv/python", ".local/bin")
 

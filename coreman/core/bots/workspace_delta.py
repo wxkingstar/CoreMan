@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import math
 import re
 import time
@@ -102,6 +103,9 @@ class Pass:
     transfer_seconds: float  # 其中打包与传输用时
     mirrors: frozenset[tuple[str, str]]  # 会话状态镜像随这一遍到了目标的会话（后端, 会话 id）
     carried: tuple[str, ...] = ()  # 这一遍原样带走的依赖目录（见 workspace_env）
+    # 预同步带走的那些依赖目录在源节点上的样子（workspace_env.Entry）：隔离之后那一遍没法再看
+    # 时，据此告诉员工它们可能不全。
+    entries: tuple[Any, ...] = ()
 
 
 async def enabled(session: AsyncSession) -> bool:
@@ -346,6 +350,7 @@ async def presync(
             )
 
         carry: Sequence[str] = ()
+        found: tuple[Any, ...] = ()
         if env_wanted:
             env = await workspace_env.ask(
                 bot,
@@ -359,6 +364,7 @@ async def presync(
             if env is not None:
                 direct = transfer.direct_route(source_ping, target_ping) is not None
                 carry = workspace_env.presync_carry(env, direct=direct)
+                found = tuple(entry for entry in env.entries if entry.path in carry)
         if carry:
             # 带着依赖目录的这一遍最多用掉预同步时限的一部分，节点也按它停下。不带重做的那一遍
             # 只用剩下的（PRESYNC_TIMEOUT 是预同步整体的上限，员工的预同步期限按它记）。
@@ -366,7 +372,8 @@ async def presync(
             part: asyncio.Timeout | None = None
             try:
                 async with asyncio.timeout(share) as part:
-                    return await one(carry, min(until, clock() + share))
+                    done = await one(carry, min(until, clock() + share))
+                return dataclasses.replace(done, entries=found)
             except (ApiError, AgentError, TimeoutError, ValueError, KeyError, TypeError) as exc:
                 if isinstance(exc, TimeoutError) and not (part is not None and part.expired()):
                     raise
@@ -459,6 +466,7 @@ async def sync_fenced(
     restart: Callable[[], None] | None = None,
     carry: Sequence[str] = (),
     report: dict[str, Any] | None = None,
+    source_ping: dict[str, Any] | None = None,
 ) -> set[tuple[str, str]] | None:
     """隔离之后的那一遍。返回会话状态镜像随文件到了目标的会话（与 copy_files 的返回值同义）。
 
@@ -476,7 +484,8 @@ async def sync_fenced(
     从它开始起重新拿到完整的 DELTA_BUDGET，不比没有这项功能时少。所以这一遍最长是
     `CARRY_SHARE·DELTA_BUDGET` + 丢弃暂存（ABORT_TIMEOUT）+ DELTA_BUDGET，约 15 分半，仍在隔离的
     期限（FENCE_WINDOW，30 分钟）之内；没做成改走整包复制时期限再从那时起延长。`report`：调用方
-    给一个字典，做成时这里记下 `report["carried"]`（最后做成的那一遍带了哪些）。
+    给一个字典，做成时这里记下 `report["carried"]`（最后做成的那一遍带了哪些）。`source_ping`：
+    调用方刚问过源节点（`transfer.require_workspace` 的回答）时传进来，这里就不再问一次。
     """
     if (
         not baseline
@@ -489,7 +498,8 @@ async def sync_fenced(
     transfer_id: str | None = None
     commits: list[asyncio.Future[None]] = []
     try:
-        source_ping = await transfer.require_workspace(source, cipher)
+        if source_ping is None:
+            source_ping = await transfer.require_workspace(source, cipher)
         if not supported(source_ping, capability):
             return None
         opening = (

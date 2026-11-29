@@ -38,6 +38,7 @@ from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting
 from coreman.core.errors import ApiError
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
+from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
 
@@ -282,10 +283,13 @@ async def ask(
     *,
     source_ping: dict[str, Any],
     target_ping: dict[str, Any],
+    with_target: bool = True,
 ) -> EnvPlan | None:
     """问源节点有哪些依赖目录、问目标节点它那边的情况。只读，不改任何东西，不用数据库会话。
 
     任一端不报 `workspace_env`、问不到、超时、答得不像样：返回 None（和没有这项功能时一样）。
+    `with_target` 为假时只问源节点（反正不带、只为告诉员工有哪些）：结论里没有能带的，也不知道
+    目标上有哪些。
     """
     if not supported(source_ping, target_ping):
         return None
@@ -300,9 +304,9 @@ async def ask(
             )
             entries = clean_entries(scanned.get("entries"))
             truncated = scanned.get("truncated") is True
-            if not entries:
-                # 没有依赖目录：不用问目标。
-                return EnvPlan((), (), frozenset(), truncated)
+            if not entries or not with_target:
+                # 没有依赖目录、或这次反正不带：不用问目标。
+                return EnvPlan(tuple(entries), (), frozenset(), truncated)
             interpreters = sorted({e.interpreter for e in entries if e.interpreter})
             probe = {
                 "working_dir": directory,
@@ -387,8 +391,9 @@ async def sync_fenced(
     """隔离之后那一遍增量同步（`workspace_delta.sync_fenced`），带上可以原样带走的依赖目录。
 
     返回（`workspace_delta.sync_fenced` 的结果，依赖目录的结局）。用不上这项功能时后者为 None，
-    前者就是原样调一次 `workspace_delta.sync_fenced`。带着依赖目录的一遍没做成时，它在同一个
-    时限里不带再做一遍（见那边的说明）；还不成返回 (None, …)，调用方照旧整包复制。
+    前者就是原样调一次 `workspace_delta.sync_fenced`（预同步带过依赖目录的除外：那时后者记下
+    它们可能不全）。带着依赖目录的一遍没做成时，它不带再做一遍（见那边的说明）；还不成返回
+    (None, …)，调用方照旧整包复制。增量同步本来就做不成时只问源节点，不问目标。
     """
     args = (session, bot, source, target, directory, cipher, operation_id)
     common: dict[str, Any] = {
@@ -400,17 +405,50 @@ async def sync_fenced(
     }
     plan: EnvPlan | None = None
     if capability.get(PING_CAPABILITY) == 1 and await wanted(session, bot, source, target):
+        # 增量同步做不做得成（与 workspace_delta.sync_fenced 开头同样的条件；源节点的那一条
+        # 下面问过再看）：做不成就是整包复制，依赖目录反正不带，只问源节点有哪些。
+        delta = (
+            baseline
+            and capability.get(workspace_delta.PING_CAPABILITY) == 1
+            and await workspace_delta.enabled(session)
+        )
         # 读完库里的条件就结束这个事务：问节点期间不留着一个空闲的事务。
         await session.commit()
         try:
             source_ping = await transfer.require_workspace(source, cipher)
         except (AgentError, ApiError):
             source_ping = {}
+        else:
+            # 增量同步本来也要问这一句：把回答传过去，不再问一次。
+            common["source_ping"] = source_ping
+        delta = delta and workspace_delta.supported(source_ping, capability)
         plan = await ask(
-            bot, source, target, directory, cipher, source_ping=source_ping, target_ping=capability
+            bot,
+            source,
+            target,
+            directory,
+            cipher,
+            source_ping=source_ping,
+            target_ping=capability,
+            with_target=delta,
         )
+        if not delta:
+            # 问源节点的这点时间不从整包复制的时限里扣：与增量同步没做成改走整包复制时一样，
+            # 整包复制重新拿到完整的时限，隔离的期限跟着延长。
+            bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
+            await session.commit()
+            if restart is not None:
+                restart()
     if plan is None:
-        return await workspace_delta.sync_fenced(*args, **common), None
+        synced = await workspace_delta.sync_fenced(*args, **common)
+        if presynced is None or not presynced.carried:
+            return synced, None
+        # 预同步带过依赖目录，这一遍却没法再看（问不到、开关刚关掉、节点不再支持）：目标上留着
+        # 预同步那份，再没有谁管它，可能不全——记下来让员工核对。
+        known = tuple(entry for entry in presynced.entries if isinstance(entry, Entry))
+        return synced, Outcome(
+            EnvPlan(known, (), frozenset(), False), carried=(), attempted=presynced.carried
+        )
     carry = fenced_carry(plan, presynced)
     report: dict[str, Any] = {}
     synced = await workspace_delta.sync_fenced(*args, **common, carry=carry, report=report)

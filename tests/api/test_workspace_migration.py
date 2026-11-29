@@ -5705,7 +5705,8 @@ async def test_env_carry_changes_nothing_without_the_setting_or_the_capability(
 async def test_env_carry_asks_an_undeclared_source_only_once_more(
     client, db_session, monkeypatch, tmp_path
 ):
-    """心跳说源节点支持、现问却不支持（刚在 config.json 里关掉）：多的只有一条 ping。"""
+    """心跳说源节点支持、现问却不支持（刚在 config.json 里关掉）：现问的那条 ping 就是增量同步
+    本来要发的那条（回答传过去，不再问一次），调用与没有这项功能时完全一样。"""
     bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
     _intercept(
         monkeypatch,
@@ -5717,10 +5718,7 @@ async def test_env_carry_asks_an_undeclared_source_only_once_more(
     )
     response = await _copy_switch(client, db_session, bot, target)
     assert response.status_code == 200, response.text
-    expected = list(ENV_OFF_DELTA_CALLS)
-    at = [operation for operation, _, _ in expected].index("workspace-export")
-    expected.insert(at, ("ping", (), {}))
-    assert _env_shapes(seen, bot, tmp_path) == expected
+    assert _env_shapes(seen, bot, tmp_path) == ENV_OFF_DELTA_CALLS
 
 
 async def test_two_pass_switch_is_unchanged_while_env_carry_is_off(
@@ -5742,8 +5740,8 @@ async def test_two_pass_switch_is_unchanged_while_env_carry_is_off(
 async def test_full_copy_never_carries_but_still_looks_at_the_dependency_directories(
     client, db_session, monkeypatch, tmp_path
 ):
-    """增量同步关着：照旧整包复制，依赖目录不带（带走是增量同步的一个参数）；问还是要问的，
-    为的是之后告诉员工哪些没带过来。"""
+    """增量同步关着：照旧整包复制，依赖目录不带（带走是增量同步的一个参数）；源节点还是要问的，
+    为的是之后告诉员工哪些没带过来，目标节点就不用问了（反正不带）。"""
     bot, old, target, agents, seen = await _env_agents(
         db_session, tmp_path, monkeypatch, delta="off"
     )
@@ -5755,7 +5753,7 @@ async def test_full_copy_never_carries_but_still_looks_at_the_dependency_directo
         for operation, keys, kept in FULL_COPY_CALLS
     ]
     at = [operation for operation, _, _ in expected].index("workspace-export")
-    # 多出来的三条：现问源节点一次（就是原来出清单之前的那条 ping 的位置），再各问一次依赖目录，
+    # 多出来的两条：现问源节点一次（就是原来出清单之前的那条 ping 的位置），再问它一次依赖目录，
     # 都在出清单之前。
     expected[at:at] = [
         (
@@ -5763,15 +5761,53 @@ async def test_full_copy_never_carries_but_still_looks_at_the_dependency_directo
             ("action", "bot_id", "working_dir"),
             {"action": "scan", "working_dir": "source"},
         ),
-        (
-            "workspace-env",
-            ("action", "bot_id", "interpreters", "paths", "working_dir"),
-            {"action": "probe", "working_dir": "target"},
-        ),
         ("ping", (), {}),
     ]
     assert _env_shapes(seen, bot, tmp_path) == expected
     assert not (tmp_path / "destination" / bot.bot_key / "web/node_modules").exists()
+    await db_session.refresh(bot)
+    assert {item["path"]: item["state"] for item in bot.workspace_env_note["left"]} == {
+        "api/.venv": "missing",
+        "web/node_modules": "missing",
+    }
+
+
+async def test_when_delta_sync_cannot_run_only_the_source_is_asked_and_the_copy_keeps_its_time(
+    db_session, monkeypatch, tmp_path
+):
+    """目标上没有可比对的副本（增量同步做不成，反正整包复制）：只问源节点有哪些依赖目录（为了
+    告诉员工），不问目标；问的时间不从整包复制的时限里扣——整包复制重新拿到完整的时限，隔离的
+    期限跟着延长（与增量没做成改走整包复制时同一条规则）。"""
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    capability = await workspace_transfer.call_agent(target, None, "ping")
+    seen.clear()
+    restarted = []
+    before = utcnow()
+    synced, outcome = await workspace_env.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        str(tmp_path / "destination" / bot.bot_key),
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=False,
+        presynced=None,
+        with_state=False,
+        restart=lambda: restarted.append(True),
+    )
+    assert synced is None
+    assert [(op, p.get("action")) for op, p in seen] == [("ping", None), ("workspace-env", "scan")]
+    assert restarted == [True]
+    assert bot.workspace_deadline >= before + workspace_transfer.FENCE_WINDOW
+    left = outcome.left(replaced=True)
+    assert {item["path"]: item["state"] for item in left["left"]} == {
+        "api/.venv": "missing",
+        "web/node_modules": "missing",
+    }
 
 
 @pytest.mark.parametrize("why", ["other-path", "other-platform", "other-interpreter"])
@@ -5892,10 +5928,7 @@ async def test_switch_goes_on_as_before_when_the_dependency_question_gets_no_ans
     assert _carries(seen) == []
     # 除了多问的那几句，别的调用和没有这项功能时一样。
     rest = [shape for shape in _env_shapes(seen, bot, tmp_path) if shape[0] != "workspace-env"]
-    expected = list(ENV_OFF_DELTA_CALLS)
-    at = [operation for operation, _, _ in expected].index("workspace-export")
-    expected.insert(at, ("ping", (), {}))
-    assert rest == expected
+    assert rest == ENV_OFF_DELTA_CALLS
 
 
 @pytest.mark.parametrize("where", ["fenced", "presync"])
@@ -6567,6 +6600,57 @@ async def test_presync_retry_without_dependency_directories_stays_within_the_pre
     exports = [p for op, p in seen if op == "workspace-export" and p.get("tolerant")]
     assert ["carry" in p for p in exports] == [True, False]
     assert exports[1]["deadline"] == round(workspace_delta.PRESYNC_TIMEOUT * 0.1)
+
+
+@pytest.mark.parametrize("why", ["question-unanswered", "setting-off"])
+async def test_presynced_dependency_directories_are_noted_when_the_fence_cannot_look(
+    db_session, monkeypatch, tmp_path, why
+):
+    """预同步带过依赖目录，隔离之后那一遍却没法再看（问不到节点、开关刚被关掉）：目标上留着
+    预同步那份，没人再管它，可能不全——记下来让员工核对。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    if why == "question-unanswered":
+        scans = []
+
+        def fail(relay, op, payload, result):
+            if result is None and op == "workspace-env" and payload["action"] == "scan":
+                scans.append(True)
+                if len(scans) > 1:
+                    raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+            return None
+
+        _intercept(monkeypatch, fail)
+    else:
+        real = workspace_delta.run_pass
+
+        async def run_pass(*args, **kw):
+            result = await real(*args, **kw)
+            if not kw["final"]:
+                # 预同步做完之后有人把开关关了（随预同步收尾的提交一起生效）。
+                (await db_session.get(Setting, "workspace_env_carry")).value = "off"
+            return result
+
+        monkeypatch.setattr(workspace_delta, "run_pass", run_pass)
+    await _background_switch(db_session, bot, target, presync=True)
+    carries = [
+        (bool(p.get("tolerant")), p.get("carry")) for op, p in seen if op == "workspace-export"
+    ]
+    assert carries == [(True, ENV_CARRY), (False, None)]
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "web/node_modules/left-pad/index.js").exists()
+    await db_session.refresh(bot)
+    assert bot.workspace_env_note["left"] == [
+        {"path": "api/.venv", "manager": "uv", "lock": "uv.lock", "state": "stale"},
+        {
+            "path": "web/node_modules",
+            "manager": "npm",
+            "lock": "package-lock.json",
+            "state": "stale",
+        },
+    ]
 
 
 async def test_presync_retry_without_dependency_directories_uses_a_new_stage(
