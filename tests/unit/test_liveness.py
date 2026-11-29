@@ -148,14 +148,18 @@ def test_sse_tool_start_carries_summary_and_command() -> None:
         "function": {"name": "Bash", "arguments": json.dumps({"command": "gh run watch 9"})},
         "x_summary": "等 CI 跑完\n第二行",
     }
-    assert p.feed_line(_chunk(call)) == [ToolUseStart("Bash", "t1", "等 CI 跑完", "gh run watch 9")]
+    assert p.feed_line(_chunk(call)) == [
+        ToolUseStart("Bash", "t1", "等 CI 跑完", "gh run watch 9", "gh run watch 9")
+    ]
 
 
 def test_sse_old_nodes_fall_back_to_arguments() -> None:
     p = SseParser("opencode")
     args = json.dumps({"command": "sleep 300", "description": "等一会"})
     call = {"id": "t2", "function": {"name": "bash", "arguments": args}}
-    assert p.feed_line(_chunk(call)) == [ToolUseStart("bash", "t2", "等一会", "sleep 300")]
+    assert p.feed_line(_chunk(call)) == [
+        ToolUseStart("bash", "t2", "等一会", "sleep 300", "sleep 300")
+    ]
     # Claude 老节点：参数是空串，只有工具名。
     call = {"id": "t3", "function": {"name": "Bash", "arguments": ""}}
     assert p.feed_line(_chunk(call)) == [ToolUseStart("Bash", "t3")]
