@@ -4431,7 +4431,9 @@ async def test_failed_presync_still_switches_with_one_fenced_pass(
         monkeypatch.setattr(workspace_delta, "PRESYNC_TIMEOUT", 0.2)
 
     async def call(relay, cipher, operation, payload=None):
-        if operation == "workspace-delta" and not failed:
+        # 只拦预同步的那一遍（tolerant）：它在 0.2 秒的时限里走到哪一步都一样，隔离之后那一遍
+        # 永远照常。
+        if operation == "workspace-delta" and (payload or {}).get("tolerant") and not failed:
             failed.append(operation)
             seen.append((operation, payload or {}))
             if failure == "node-error":
@@ -4544,7 +4546,7 @@ async def test_presync_does_not_hold_the_employee_row_across_node_calls(
         assert row is None
 
 
-async def test_reaper_clears_the_presync_phase_of_a_lost_switch_job(db_session):
+async def test_release_fence_clears_the_presync_phase_left_without_a_live_deadline(db_session):
     from coreman.core.bots import workspace_delta, workspace_transfer
 
     bot, old, _ = await seed_bot(db_session)
@@ -4783,3 +4785,189 @@ async def test_fault_on_the_direct_route_falls_back_to_the_full_copy(
     steps = _workspace_steps(seen)
     assert ("workspace-unpack", "fetch") in steps
     assert ("workspace-delta", "abort") in steps and ("workspace-finish", None) in steps
+
+
+# ---- 预同步期间别的切换会被拒绝，预同步自己出任何错都不影响切换 ----
+
+
+async def _paused_presync(db_engine, db_session, monkeypatch, tmp_path):
+    """管理台发起的后台切换 A 停在预同步的落位之前（已经打好包、员工还在干活）。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.db.session import make_session_factory
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    paused, resume = asyncio.Event(), asyncio.Event()
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if operation == "workspace-delta" and payload.get("action") == "apply":
+            if payload.get("tolerant"):
+                paused.set()
+                await resume.wait()
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    job = asyncio.ensure_future(_background_switch(db_session, bot, target, presync=True))
+    await asyncio.wait_for(paused.wait(), 30)
+    return bot, old, target, job, resume, make_session_factory(db_engine)
+
+
+async def _other_switch(factory, bot, target_id, *, kind, monkeypatch):
+    """预同步期间另一条路上的切换（另开一个会话，就像另一个请求或作业）。"""
+    from coreman.core.bots import rebind
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Bot, RelayServer
+
+    async with factory() as other:
+        row = await other.get(Bot, bot.id)
+        target = await other.get(RelayServer, target_id)
+        actor = await other.get(User, row.created_by)
+        kw: dict = {}
+        if kind == "card":
+            kw = {"drain": True}
+        elif kind == "bind-only":
+            # 只改绑定的条件都成立（取锁之前的现场确认说可以）。
+            reached = []
+
+            async def ready(*a, **k):
+                return object()
+
+            async def bound(*a, **k):
+                reached.append(True)
+
+            monkeypatch.setattr(rebind, "ready", ready)
+            monkeypatch.setattr(domain, "rebind_bound", bound)
+        try:
+            await domain.switch_relay(
+                other,
+                bot=row,
+                target=target,
+                model="claude-opus-5-5" if kind == "model-only" else None,
+                actor=actor,
+                member_ids=set(),
+                ip=None,
+                cipher=None,
+                **kw,
+            )
+        finally:
+            await other.rollback()
+        if kind == "bind-only":
+            assert reached == []
+
+
+@pytest.mark.parametrize("kind", ["card", "sync", "bind-only", "model-only"])
+async def test_switches_are_refused_while_a_presync_runs(
+    db_engine, db_session, monkeypatch, tmp_path, kind
+):
+    """D1：A 在预同步、手里是旧版本的文件；这期间别的切换（限流卡片、同步切换、只改绑定、只换
+    模型）都与隔离中的员工一样被拒绝，A 接着做完，目标目录里是最新的内容。"""
+    import asyncio
+
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.bots import workspace_delta
+    from coreman.core.db.models import Bot
+
+    bot, old, target, job, resume, factory = await _paused_presync(
+        db_engine, db_session, monkeypatch, tmp_path
+    )
+    source = tmp_path / "source" / bot.bot_key
+    (source / "changed.txt").write_text("最新的内容")
+    refused: domain.SwitchError | None = None
+    try:
+        try:
+            await _other_switch(
+                factory,
+                bot,
+                old.id if kind == "model-only" else target.id,
+                kind=kind,
+                monkeypatch=monkeypatch,
+            )
+        except domain.SwitchError as exc:
+            refused = exc
+        async with factory() as other:
+            row = await other.get(Bot, bot.id)
+            during = (row.workspace_phase, row.workspace_deadline, row.workspace_error)
+    finally:
+        resume.set()
+    try:
+        result = await asyncio.wait_for(job, 60)
+    except domain.SwitchError:
+        result = None
+    # 先看文件：别的切换要是没被拒绝，A 落下的旧版本此刻就在已经在用的目录里。
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "最新的内容"
+    assert refused is not None
+    assert (refused.status, refused.message) == (409, "工作目录操作正在进行，请等待完成")
+    assert during[0] == workspace_delta.PRESYNC_PHASE
+    assert during[1] is not None and during[2] is None
+    assert result is not None and result.new_relay_id == target.id
+    await db_session.refresh(bot)
+    assert bot.workspace_phase is None and bot.workspace_deadline is None
+
+
+async def test_presync_marker_past_its_deadline_does_not_block(
+    client, db_session, monkeypatch, tmp_path
+):
+    """D1：作业没了、时限也过了：标记不作数，下一个切换照常做（并覆盖掉那句进度）。"""
+    from coreman.core.bots import workspace_delta
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    bot.workspace_phase = workspace_delta.PRESYNC_PHASE
+    bot.workspace_deadline = utcnow() - timedelta(seconds=1)
+    await db_session.commit()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_phase is None
+
+
+@pytest.mark.parametrize("caller", ["other-job", "owner", "expired"])
+async def test_release_fence_leaves_a_live_presync_of_another_job_alone(db_session, caller):
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, _ = await seed_bot(db_session)
+    deadline = utcnow() + timedelta(minutes=(-1 if caller == "expired" else 20))
+    bot.workspace_phase, bot.workspace_deadline = workspace_delta.PRESYNC_PHASE, deadline
+    await db_session.commit()
+    released = await workspace_transfer.release_fence(
+        db_session, bot.id, "切换中断，请重试", presync=caller == "owner"
+    )
+    await db_session.commit()
+    await db_session.refresh(bot)
+    assert released is False and bot.workspace_state == "ready"
+    if caller == "other-job":
+        assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
+        assert bot.workspace_deadline is not None and bot.workspace_error is None
+    else:
+        assert bot.workspace_phase == "切换中断，原绑定已保留"
+        assert bot.workspace_deadline is None and bot.workspace_error == "切换中断，请重试"
+
+
+async def test_presync_failing_in_an_unexpected_way_still_switches(
+    db_session, monkeypatch, tmp_path
+):
+    """D2：预同步里出了意料之外的错（这里是 AttributeError）：切换照常经隔离之后那一遍做完。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if operation == "workspace-delta" and payload.get("tolerant"):
+            seen.append((operation, payload))
+            raise AttributeError("synthetic")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    result = await _background_switch(db_session, bot, target, presync=True)
+    assert result.new_relay_id == target.id
+    applies = [p for op, p in seen if op == "workspace-delta" and p["action"] == "apply"]
+    assert [p.get("final") for p in applies] == [True]
+    await db_session.refresh(bot)
+    assert bot.workspace_phase is None and bot.workspace_deadline is None

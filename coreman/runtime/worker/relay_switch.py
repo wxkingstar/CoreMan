@@ -121,7 +121,10 @@ class RelaySwitchHandler:
             except Exception as exc:
                 # 中途未预期的异常：绑定没改，解除迁移隔离，员工继续在原运行时上工作。
                 await session.rollback()
-                await release_fence(session, bot.id, "切换中断，原绑定已保留，请重试")
+                # 只有管理台发起的后台切换会做预同步：别的作业不碰它的进度。
+                await release_fence(
+                    session, bot.id, "切换中断，原绑定已保留，请重试", presync=admin
+                )
                 if auto:
                     await auto_switch_act.relay_done(
                         session,

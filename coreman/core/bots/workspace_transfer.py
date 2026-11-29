@@ -1078,18 +1078,21 @@ async def prepare_switch(
     `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
     workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
     """
+    # workspace_delta 顶层导入了本模块，反过来只能在函数里导入。
+    from coreman.core.bots import workspace_delta
+
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
             raise ApiError(409, 409, "工作目录操作正在进行，请等待完成")
+    if workspace_delta.presync_in_flight(bot):
+        # 另一个切换正在预同步（还没隔离）：与隔离中的员工一样拒绝。
+        raise ApiError(409, 409, "工作目录操作正在进行，请等待完成")
     if not drain:
         await memory_transfer.ensure_idle(session, bot)
     old = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
     same_directory = bool(
         old and old.runtime_node_id == target.runtime_node_id and directory == bot.working_dir
     )
-    # workspace_delta 顶层导入了本模块，反过来只能在函数里导入。
-    from coreman.core.bots import workspace_delta
-
     presynced = None
     if presync and drain and old is not None and not same_directory and mode == "copy":
         # 增量同步的第一遍：隔离之前做，员工照常工作（用不上时什么都不做，见 workspace_delta）。
@@ -1339,18 +1342,27 @@ async def prepare_switch(
         raise ApiError(502, 502, bot.workspace_error) from exc
 
 
-async def release_fence(session: AsyncSession, bot_id: uuid.UUID, reason: str) -> bool:
+async def release_fence(
+    session: AsyncSession, bot_id: uuid.UUID, reason: str, *, presync: bool = False
+) -> bool:
     """切换作业中途没了（worker 被杀、发布重启、未预期的异常）时解除迁移隔离。
 
     绑定只在作业最后一个事务里改，中途断掉时员工仍在原运行时上：回到 ready 让任务照常认领，
     原因留给工作目录面板。不在迁移中的不动。返回是否解除了。
+
+    `presync`：断掉的是会做预同步的作业（管理台发起的后台切换；同一个员工同时只会有一个）。
+    只有它、或者预同步的时限已经过了，才把「预同步」那句进度换掉；别的作业（如限流卡片的切换被
+    拒绝后出了错）不碰正在预同步的那一个。
     """
     from coreman.core.bots.workspace_delta import PRESYNC_PHASE
 
     bot = await session.get(Bot, bot_id, with_for_update=True, populate_existing=True)
     if bot is not None and bot.workspace_state == "ready" and bot.workspace_phase == PRESYNC_PHASE:
-        # 断在增量同步的第一遍：那时还没隔离，只把「预同步」这句进度换掉。
-        bot.workspace_phase, bot.workspace_error = "切换中断，原绑定已保留", reason
+        expired = bot.workspace_deadline is None or bot.workspace_deadline <= utcnow()
+        if presync or expired:
+            # 断在增量同步的第一遍：那时还没隔离，只把「预同步」这句进度换掉。
+            bot.workspace_phase, bot.workspace_error = "切换中断，原绑定已保留", reason
+            bot.workspace_deadline = None
         return False
     if bot is None or bot.workspace_state != "migrating":
         return False

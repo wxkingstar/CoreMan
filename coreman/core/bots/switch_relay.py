@@ -346,6 +346,13 @@ async def switch_relay(
     await session.refresh(bot, with_for_update=True)
     if bot.version != expected_version:
         raise SwitchError(409, "机器人已被其他操作修改，请刷新后重试", VERSION_CONFLICT)
+    # workspace_delta 顶层导入了 workspace_transfer，这里在函数里导入。
+    from coreman.core.bots.workspace_delta import presync_in_flight
+
+    if presync_in_flight(bot):
+        # 另一个切换正在预同步（还没隔离）：只改绑定、只换模型、别的切换都会让它把旧文件落进
+        # 已经在用的目录，与隔离中的员工一样拒绝（先来的那个接着做完）。
+        raise SwitchError(409, "工作目录操作正在进行，请等待完成")
     if ready is not None:
         rebound = await rebind_bound(
             session,

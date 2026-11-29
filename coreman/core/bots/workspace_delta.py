@@ -70,6 +70,17 @@ SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
 MAX_SKILLS = 500
 
 
+def presync_in_flight(bot: Bot) -> bool:
+    """员工正在做预同步（还没隔离，只有进度那一句和时限）：别的切换、只改绑定、只换模型都要
+    等它做完，与隔离中的员工一样拒绝。时限过了（作业没了、旧版本的回收没清掉）就不作数。"""
+    return (
+        bot.workspace_state == "ready"
+        and bot.workspace_phase == PRESYNC_PHASE
+        and bot.workspace_deadline is not None
+        and bot.workspace_deadline > utcnow()
+    )
+
+
 def clock() -> float:
     """一遍同步各段的计时（time.monotonic()）：测试替换它就能拨钟，不动整个进程的时钟。"""
     return time.monotonic()
@@ -279,6 +290,8 @@ async def presync(
         return None
     origin = (bot.relay_server_id, bot.working_dir, bot.model)
     bot.workspace_phase = PRESYNC_PHASE
+    # 记成一次有时限的操作：这期间别的切换看得到它（见 presync_in_flight）。
+    bot.workspace_deadline = utcnow() + timedelta(seconds=PRESYNC_TIMEOUT + 300)
     await session.commit()
     transfer_id = str(uuid.uuid4())
     started: list[bool] = []
@@ -326,12 +339,14 @@ async def presync(
             result = work.result()
         else:
             stopped = True
-    except (ApiError, AgentError, TimeoutError, ValueError, KeyError, TypeError) as exc:
+    except Exception as exc:
+        # 预同步只是省时间：出什么错都不能让本来能成的切换失败，照常进隔离（取消仍往外传）。
         log.warning(
             "workspace_presync_failed",
             bot_id=str(bot.id),
             error=type(exc).__name__,
             detail=getattr(exc, "detail", None),
+            exc_info=True,
         )
     finally:
         for pending in (work, waiter):
@@ -347,7 +362,7 @@ async def presync(
         raise ApiError(409, 409, "迁移状态已变化，请刷新后重试") from exc
     moved = (bot.relay_server_id, bot.working_dir, bot.model) != origin
     if bot.workspace_phase == PRESYNC_PHASE:
-        bot.workspace_phase = None
+        bot.workspace_phase, bot.workspace_deadline = None, None
     if stopped or moved or bot.workspace_state != "ready":
         await session.commit()
         raise ApiError(
