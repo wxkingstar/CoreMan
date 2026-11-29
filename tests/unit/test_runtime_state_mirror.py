@@ -68,6 +68,11 @@ def folder_of(agent, sid):
     return agent.root / "one" / STATE_DIR / agent.provider / sid
 
 
+def lines(count, char="a"):
+    """count 行、每行 100 字节的对话记录：镜像只认到最后一个换行为止。"""
+    return (char * 99 + "\n") * count
+
+
 def test_claude_session_is_mirrored_into_the_working_directory(agent):
     sid = str(uuid.uuid4())
     native = claude_session(agent, sid)
@@ -96,20 +101,20 @@ def test_claude_session_is_mirrored_into_the_working_directory(agent):
 
 def test_only_bytes_past_the_mirrored_size_are_copied(agent):
     sid = str(uuid.uuid4())
-    native = claude_session(agent, sid, "a" * 200_000)
+    native = claude_session(agent, sid, lines(2000))
     state_mirror.mirror(agent, "one", sid)
     copy = folder_of(agent, sid) / f"files/project/{sid}.jsonl"
     # 在镜像开头做个记号：只补新增字节的话，记号还在。
     with copy.open("r+b") as f:
         f.write(b"MARK")
     with native.open("a") as f:
-        f.write("b" * 5000)
+        f.write(lines(50, "b"))
 
     assert state_mirror.mirror(agent, "one", sid) == "mirrored"
 
     data = copy.read_bytes()
-    assert data[:4] == b"MARK" and data[4:200_000] == b"a" * 199_996
-    assert data[200_000:] == b"b" * 5000
+    assert data[:4] == b"MARK" and data[4:200_000] == lines(2000).encode()[4:]
+    assert data[200_000:] == lines(50, "b").encode()
     manifest = json.loads((folder_of(agent, sid) / "manifest.json").read_text())
     assert manifest["files"][0] == {"area": "project", "path": f"{sid}.jsonl", "size": 205_000}
 
@@ -117,7 +122,7 @@ def test_only_bytes_past_the_mirrored_size_are_copied(agent):
 @pytest.mark.parametrize("damage", ["longer", "different-tail"])
 def test_mirror_that_is_not_a_prefix_of_the_source_is_copied_again_in_full(agent, damage):
     sid = str(uuid.uuid4())
-    native = claude_session(agent, sid, "a" * 100_000)
+    native = claude_session(agent, sid, lines(1000))
     state_mirror.mirror(agent, "one", sid)
     copy = folder_of(agent, sid) / f"files/project/{sid}.jsonl"
     if damage == "longer":
@@ -156,10 +161,10 @@ def test_oversized_session_is_not_mirrored_and_its_old_mirror_is_removed(agent):
 
 def test_mirror_that_runs_out_of_time_keeps_the_mark_and_resumes_later(agent):
     sid = str(uuid.uuid4())
-    native = claude_session(agent, sid, "a" * 300_000)
+    native = claude_session(agent, sid, lines(3000))
     state_mirror.mirror(agent, "one", sid)
     with native.open("a") as f:
-        f.write("b" * 1000)
+        f.write(lines(10, "b"))
     state_mirror.mark_open(agent, "one", sid)
     folder = folder_of(agent, sid)
     copy = folder / f"files/project/{sid}.jsonl"
@@ -237,8 +242,7 @@ def test_linked_state_directory_is_refused(agent, tmp_path):
     outside.mkdir()
     (agent.root / "one" / STATE_DIR).symlink_to(outside)
     assert state_mirror.mark_open(agent, "one", sid) is False
-    with pytest.raises(OperationError):
-        state_mirror.mirror(agent, "one", sid)
+    assert state_mirror.mirror(agent, "one", sid) == "absent"
     assert list(outside.iterdir()) == []
 
 
@@ -491,3 +495,420 @@ def test_prune_removes_mirrors_idle_longer_than_the_session_ttl(agent):
 
     assert folder_of(agent, fresh).exists() and not folder_of(agent, idle).exists()
     assert stray.exists()
+
+
+# ---- 镜像目录由员工写得到：路径随时可能被换掉 ----
+
+
+def outside_with_canary(tmp_path):
+    """镜像目录之外的一个目录，里面有一份不能被动到的文件。"""
+    outside = tmp_path / "outside"
+    (outside / "project").mkdir(parents=True)
+    (outside / "canary.txt").write_text("keep")
+    (outside / "project" / "canary.txt").write_text("keep")
+    return outside
+
+
+def tree(path):
+    return sorted(
+        (p.relative_to(path).as_posix(), p.read_bytes() if p.is_file() else None)
+        for p in path.rglob("*")
+    )
+
+
+@pytest.mark.parametrize("where", ["files", "files/project", "files/project/SID"])
+def test_linked_directory_inside_the_mirror_is_not_followed(agent, tmp_path, where):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    outside = outside_with_canary(tmp_path)
+    before = tree(outside)
+    link = folder_of(agent, sid) / where.replace("SID", sid)
+    os.rename(link, tmp_path / "moved-away")
+    link.symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.mirror(agent, "one", sid) != "mirrored"
+
+    assert tree(outside) == before
+
+
+def test_linked_backend_directory_is_refused(agent, tmp_path):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    outside = outside_with_canary(tmp_path)
+    before = tree(outside)
+    (agent.root / "one" / STATE_DIR).mkdir()
+    (agent.root / "one" / STATE_DIR / "claude").symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.mark_open(agent, "one", sid) is False
+    assert state_mirror.mirror(agent, "one", sid) == "absent"
+    assert state_mirror.prune(agent.root / "one", 0, now=time.time() + 10**6) == 0
+
+    assert tree(outside) == before
+
+
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_linked_destination_file_is_replaced_not_written_through(agent, tmp_path, kind):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    outside = outside_with_canary(tmp_path)
+    copy = folder_of(agent, sid) / f"files/relay/{sid}/claude_usage.json"
+    copy.unlink()
+    if kind == "symlink":
+        copy.symlink_to(outside / "canary.txt")
+    else:
+        os.link(outside / "canary.txt", copy)
+    # 让这份文件必须重写：本机的基线变了。
+    (agent.sessions_dir / sid / "claude_usage.json").write_text('{"input": 22}')
+
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+
+    assert (outside / "canary.txt").read_text() == "keep"
+    assert not copy.is_symlink() and copy.stat().st_nlink == 1
+    assert copy.read_text() == '{"input": 22}'
+
+
+def test_directory_swapped_for_a_link_during_the_copy_is_harmless(agent, tmp_path, monkeypatch):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    outside = outside_with_canary(tmp_path)
+    before = tree(outside)
+    (agent.sessions_dir / sid / "claude_usage.json").write_text('{"input": 3}')
+    real = state_mirror.sync_file
+    swapped = []
+
+    def swap_then_copy(*args, **kwargs):
+        # 检查做完、拷贝开始之前，把镜像里的目录换成指向外面的链接。
+        if not swapped:
+            target = folder_of(agent, sid) / "files/relay"
+            os.rename(target, tmp_path / "moved-away")
+            target.symlink_to(outside, target_is_directory=True)
+            swapped.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(state_mirror, "sync_file", swap_then_copy)
+
+    state_mirror.mirror(agent, "one", sid)
+
+    assert swapped and tree(outside) == before
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_source_that_is_not_a_regular_file_is_not_copied(agent, tmp_path, monkeypatch, kind):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("credentials")
+    odd = agent.sessions_dir / sid / "odd.bin"
+    real = agent.session_files
+
+    def listing(*args, **kwargs):
+        # 列出文件之后、拷贝之前，这份文件被换成了链接 / 管道。
+        bases, candidates = real(*args, **kwargs)
+        odd.write_text("x")
+        candidates = [*candidates, ("relay", odd)]
+        odd.unlink()
+        if kind == "symlink":
+            odd.symlink_to(secret)
+        else:
+            os.mkfifo(odd)
+        return bases, candidates
+
+    monkeypatch.setattr(agent, "session_files", listing)
+    outcome = []
+    worker = threading.Thread(
+        target=lambda: outcome.append(state_mirror.mirror(agent, "one", sid)), daemon=True
+    )
+    worker.start()
+    worker.join(10)
+
+    assert not worker.is_alive() and outcome and outcome[0] != "mirrored"
+    assert not (folder_of(agent, sid) / f"files/relay/{sid}/odd.bin").exists()
+    assert not (folder_of(agent, sid) / "manifest.json").exists()
+
+
+def test_hard_linked_source_is_still_copied(agent, tmp_path):
+    sid = str(uuid.uuid4())
+    native = claude_session(agent, sid)
+    os.link(native, tmp_path / "another-name.jsonl")
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    assert (folder_of(agent, sid) / f"files/project/{sid}.jsonl").read_bytes() == (
+        native.read_bytes()
+    )
+
+
+@pytest.mark.parametrize("sid", ["../../x", "not-a-session", ""])
+def test_mark_open_refuses_session_ids_that_are_not_uuids(agent, sid):
+    assert state_mirror.mark_open(agent, "one", sid) is False
+    assert not (agent.root / "one" / STATE_DIR).exists()
+    assert not (agent.root / "x").exists()
+
+
+def test_mark_open_does_nothing_for_backends_without_mirrors(tmp_path):
+    agent = make_agent(tmp_path, provider="antigravity")
+    (agent.root / "one").mkdir()
+    assert state_mirror.mark_open(agent, "one", str(uuid.uuid4())) is False
+    assert not (agent.root / "one" / STATE_DIR).exists()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root 不受目录权限限制")
+def test_mark_open_on_a_read_only_directory_returns_false(agent):
+    workspace = agent.root / "one"
+    workspace.chmod(0o555)
+    try:
+        assert state_mirror.mark_open(agent, "one", str(uuid.uuid4())) is False
+        assert state_mirror.mirror(agent, "one", str(uuid.uuid4())) == "absent"
+    finally:
+        workspace.chmod(0o755)
+    assert not (workspace / STATE_DIR).exists()
+
+
+def test_mark_open_never_raises_for_an_invalid_working_directory(agent):
+    assert state_mirror.mark_open(agent, "../elsewhere", str(uuid.uuid4())) is False
+
+
+def test_source_that_shrinks_during_the_copy_is_not_vouched_for(agent, monkeypatch):
+    sid = str(uuid.uuid4())
+    native = claude_session(agent, sid, lines(100))
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    with native.open("a") as f:
+        f.write(lines(100, "b"))
+    real = state_mirror.sync_file
+
+    def shrink_then_copy(*args, **kwargs):
+        # 列出大小之后、拷贝途中，CLI 把对话记录截短了。
+        with native.open("r+b") as f:
+            f.truncate(5000)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(state_mirror, "sync_file", shrink_then_copy)
+
+    assert state_mirror.mirror(agent, "one", sid) != "mirrored"
+
+    folder = folder_of(agent, sid)
+    manifest = folder / "manifest.json"
+    if manifest.exists():
+        for item in json.loads(manifest.read_text())["files"]:
+            copy = folder / "files" / item["area"] / item["path"]
+            assert copy.stat().st_size >= item["size"]
+
+
+def test_log_is_recorded_up_to_its_last_complete_line(agent):
+    sid = str(uuid.uuid4())
+    native = claude_session(agent, sid, lines(10) + '{"type":"assis')
+    folder = folder_of(agent, sid)
+    copy = folder / f"files/project/{sid}.jsonl"
+
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+
+    sizes = {
+        item["path"]: item["size"]
+        for item in json.loads((folder / "manifest.json").read_text())["files"]
+    }
+    assert sizes[f"{sid}.jsonl"] == 1000 and copy.stat().st_size == 1000
+    # 那一行写完了：下一轮从 1000 字节接着补，补齐整行。
+    with native.open("a") as f:
+        f.write('tant"}\n')
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    sizes = {
+        item["path"]: item["size"]
+        for item in json.loads((folder / "manifest.json").read_text())["files"]
+    }
+    assert sizes[f"{sid}.jsonl"] == native.stat().st_size
+    assert copy.read_bytes() == native.read_bytes()
+
+
+def test_manifest_is_invalidated_before_a_listed_file_is_removed(codex, monkeypatch):
+    sid = str(uuid.uuid4())
+    rollout = codex_session(codex, sid)
+    assert state_mirror.mirror(codex, "one", sid) == "mirrored"
+    codex_session(codex, sid, text='{"type":"session_meta"}\n')
+    manifest = folder_of(codex, sid) / "manifest.json"
+    real = os.unlink
+    seen = []
+
+    def watching_unlink(path, *args, **kwargs):
+        if os.fspath(path).endswith(rollout.name):
+            seen.append(manifest.exists())
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", watching_unlink)
+
+    assert state_mirror.mirror(codex, "one", sid) == "mirrored"
+
+    assert seen == [False]
+
+
+def test_mirror_directories_and_files_are_private(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    state_mirror.mark_open(agent, "one", sid)
+    old = os.umask(0o022)
+    try:
+        assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+        state_mirror.mark_open(agent, "one", sid)
+    finally:
+        os.umask(old)
+    base = agent.root / "one" / STATE_DIR
+    for path in [base, *base.rglob("*")]:
+        mode = path.lstat().st_mode & 0o777
+        assert mode == (0o700 if path.is_dir() else 0o600), path
+
+
+def test_unbounded_open_mark_is_not_read_whole(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    # 5 MB 的 turn.open：开头像是 b 自己的标记，但读的时候只看前 200 字节，认不出就按别的实例算。
+    (folder_of(a, sid) / "turn.open").write_text("relay-b" + " " * 5 * 1024 * 1024)
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=0) == "stale"
+
+
+def test_unsupported_platform_does_nothing(agent, monkeypatch):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    monkeypatch.setattr(state_mirror, "SUPPORTED", False)
+    assert state_mirror.mark_open(agent, "one", sid) is False
+    assert state_mirror.mirror(agent, "one", sid) == "absent"
+    assert state_mirror.restore(agent, "one", sid) == "none"
+    assert state_mirror.status(agent, "one", [sid]) == {"current": [], "available": []}
+    assert state_mirror.prune(agent.root / "one", 0) == 0
+    assert not (agent.root / "one" / STATE_DIR).exists()
+
+
+def test_prune_does_not_follow_a_linked_backend_directory(agent, tmp_path):
+    outside = tmp_path / "outside"
+    victim = outside / str(uuid.uuid4())
+    victim.mkdir(parents=True)
+    (victim / "manifest.json").write_text("{}")
+    old = time.time() - 1000 * 3600
+    for path in (victim, victim / "manifest.json"):
+        os.utime(path, (old, old))
+    (agent.root / "one" / STATE_DIR).mkdir()
+    (agent.root / "one" / STATE_DIR / "claude").symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.prune(agent.root / "one", 72) == 0
+
+    assert (victim / "manifest.json").read_text() == "{}"
+
+
+def test_prune_survives_an_entry_vanishing_mid_scan(agent, monkeypatch):
+    sids = [str(uuid.uuid4()) for _ in range(3)]
+    old = time.time() - 100 * 3600
+    for sid in sids:
+        claude_session(agent, sid)
+        state_mirror.mirror(agent, "one", sid)
+        for path in (folder_of(agent, sid), folder_of(agent, sid) / "manifest.json"):
+            os.utime(path, (old, old))
+    real = os.scandir
+    vanished = []
+
+    def scandir_then_vanish(*args, **kwargs):
+        entries = list(real(*args, **kwargs))
+        names = {entry.name for entry in entries}
+        if not vanished and sids[0] in names:
+            # 列出目录之后，员工那边删掉了其中一个镜像（内层的删除不再触发这里）。
+            vanished.append(True)
+            import shutil
+
+            monkeypatch.setattr(os, "scandir", real)
+            shutil.rmtree(folder_of(agent, sids[0]))
+            monkeypatch.setattr(os, "scandir", scandir_then_vanish)
+        return iter(entries)
+
+    monkeypatch.setattr(os, "scandir", scandir_then_vanish)
+
+    removed = state_mirror.prune(agent.root / "one", 72)
+
+    assert vanished and removed >= 2
+    assert not any(folder_of(agent, sid).exists() for sid in sids)
+
+
+def test_status_rejects_session_lists_it_cannot_trust(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    state_mirror.mirror(agent, "one", sid)
+    # 一份伪造的镜像，放在「../x」能走到的地方。
+    planted = agent.root / "one" / STATE_DIR / "x"
+    planted.mkdir()
+    (planted / "manifest.json").write_text(
+        json.dumps({"provider": "claude", "session": "../x", "files": []})
+    )
+    empty = {"current": [], "available": []}
+    assert state_mirror.status(agent, "one", ["../x"]) == empty
+    assert state_mirror.status(agent, "one", [sid] + [str(uuid.uuid4()) for _ in range(500)]) == (
+        empty
+    )
+    assert state_mirror.status(agent, "one", sid) == empty  # type: ignore[arg-type]
+    assert state_mirror.status(agent, "one", [sid]) == {"current": [sid], "available": [sid]}
+
+
+def test_manifest_listing_a_file_twice_is_rejected(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    folder = folder_of(a, sid)
+    manifest = json.loads((folder / "manifest.json").read_text())
+    manifest["files"].append({**manifest["files"][0], "size": 3})
+    (folder / "manifest.json").write_text(json.dumps(manifest))
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_manifest_is_invalidated_before_a_dropped_file_is_removed(agent, monkeypatch):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    # 只少了一份子代理记录，别的都没变：清理旧副本是这次唯一的改动。
+    (agent.claude_project_dir("one") / sid / "subagents/a.jsonl").unlink()
+    manifest = folder_of(agent, sid) / "manifest.json"
+    real = os.unlink
+    seen = []
+
+    def watching_unlink(path, *args, **kwargs):
+        if os.fspath(path) == "a.jsonl":
+            seen.append(manifest.exists())
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "unlink", watching_unlink)
+
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+
+    assert seen == [False]
+    assert not (folder_of(agent, sid) / f"files/project/{sid}/subagents/a.jsonl").exists()
+
+
+def test_source_swapped_for_a_link_after_it_was_listed_is_not_copied(agent, tmp_path, monkeypatch):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    secret = tmp_path / "secret.txt"
+    secret.write_text("credentials")
+    odd = agent.sessions_dir / sid / "odd.bin"
+    odd.write_text("x")
+    real_listing = agent.session_files
+
+    class Swapping(type(odd)):
+        def lstat(self):
+            # lstat 时还是普通文件，紧接着被换成指向凭据的链接。
+            info = super().lstat()
+            os.unlink(self)
+            os.symlink(secret, self)
+            return info
+
+    def listing(*args, **kwargs):
+        bases, candidates = real_listing(*args, **kwargs)
+        candidates = [(area, path) for area, path in candidates if path.name != "odd.bin"]
+        return bases, [*candidates, ("relay", Swapping(odd))]
+
+    monkeypatch.setattr(agent, "session_files", listing)
+
+    assert state_mirror.mirror(agent, "one", sid) != "mirrored"
+
+    copy = folder_of(agent, sid) / f"files/relay/{sid}/odd.bin"
+    assert not copy.exists() or copy.read_bytes() != b"credentials"
