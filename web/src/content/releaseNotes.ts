@@ -1,0 +1,625 @@
+// 版本功能介绍：按天记录合进 main 的、使用者看得到的变化（北京时间）。
+// 新增一天时在数组最前面加一项；只写使用者能感知的变化，测试、CI 与纯重构不写。
+
+export type ChangeType = 'new' | 'improved' | 'fixed'
+export type ChangeArea = 'feishu' | 'wecom' | 'runtime' | 'skills' | 'systems' | 'assistant' | 'tasks' | 'console' | 'platform'
+
+export interface ChangeItem {
+  type: ChangeType
+  area: ChangeArea
+  text: string
+  prs?: number[]
+}
+
+export interface ReleaseDay {
+  date: string
+  /** 当天打的版本标签 */
+  version?: string
+  /** 当天的主题，一句话 */
+  title: string
+  items: ChangeItem[]
+}
+
+export const RELEASE_NOTES: ReleaseDay[] = [
+  {
+    date: '2026-11-29',
+    title: '任务页能直接叫 AI 员工开工，新增 Antigravity 运行时，知识库上管理台',
+    items: [
+      { type: 'new', area: 'tasks', text: '任务页可以直接叫 AI 员工开工，新建和指派时默认「现在开工」；开工不用先私聊，过程里写明是谁做的。', prs: [445, 452] },
+      { type: 'new', area: 'tasks', text: '任务详情可以跟进遗留事项，列出定过的事、接下来会找你的事，步骤分阶段，没在动的任务会被标出来。', prs: [453] },
+      { type: 'improved', area: 'tasks', text: '任务列表默认不列自动记录；首页新增「我发起、还在进行的」；交付后的「一句话」写结果并用大字显示。', prs: [448, 450] },
+      { type: 'new', area: 'tasks', text: 'AI 员工在私聊里也能建任务，建的人在确认卡上点确认才会真正建出来。', prs: [466] },
+      { type: 'new', area: 'runtime', text: '新增 Antigravity 运行时，支持在管理台登录和多席位；运行时列表改为每个后端一列。', prs: [454, 459] },
+      { type: 'improved', area: 'runtime', text: '换运行时体验修复（全自动切换第 0 期）；登录失效原因改为鼠标悬停查看。', prs: [451, 461] },
+      { type: 'new', area: 'tasks', text: '调度员知识库：读群对话、支持黑名单与清除、每日体检与通知，并有了管理台页面；还会读发到群里的定时任务和业务系统调用统计。', prs: [462, 468] },
+      { type: 'improved', area: 'tasks', text: '知识库抽取只留调度员用得上的事实，单批加大到 6 万字，知识库回合用掉的额度当场记上。', prs: [447, 449, 455] },
+      { type: 'fixed', area: 'feishu', text: '回复卡片副标题不再和正文第一行重复，思考预览截断更清楚。', prs: [463] },
+      { type: 'improved', area: 'platform', text: '命令行补齐知识库与任务遗留事项命令，并加了「管理接口都有命令行」的守门测试。', prs: [465, 467] },
+    ],
+  },
+  {
+    date: '2026-11-28',
+    title: '群里发起的事在群里看得到进展，调度员可以自己牵头一个目标',
+    items: [
+      { type: 'new', area: 'tasks', text: '群聊调度员可以自己牵头一个需要多个 AI 员工接力的目标；所在运行时额度用完时会在群里说明。', prs: [419, 420] },
+      { type: 'new', area: 'feishu', text: '群里发起的事在群里能看到进展：一件事只有一张卡，分块写全貌，问题和按钮并进卡里，被顶上去时挪到最新位置。', prs: [423, 426, 428] },
+      { type: 'improved', area: 'tasks', text: '牵头的事少打扰人：授权跟着目标走、不再私信、给出待办清单、等人时提醒；确认项挂在所属任务下，办完的卡只写结论和待处理的事。', prs: [427, 429] },
+      { type: 'improved', area: 'feishu', text: '群里的提问卡真正 @ 到被问的人；要人表态的事只走卡上的按钮，被等的人回话不再被漏掉；窄屏手机上按钮不被截断。', prs: [425, 430, 431, 433] },
+      { type: 'new', area: 'feishu', text: '群里能直接读和改 AI 员工自己近期建的飞书文档；群聊旁听读得到别的机器人发的卡片正文。', prs: [418, 432] },
+      { type: 'new', area: 'feishu', text: '群里真人只有发话人自己时，完全按私聊处理（可用本人的飞书工具）。', prs: [436, 438] },
+      { type: 'new', area: 'tasks', text: '任务详情改成独立页面：首屏是全貌、宽屏两栏、名词带解释，子任务成表格；任务编号可点并标出状态。', prs: [422, 435, 439, 441, 444] },
+      { type: 'new', area: 'tasks', text: '调度员认得出群里提到的任务并能叫开工；任务身份规则：谁启动就以谁的身份做。', prs: [440] },
+      { type: 'new', area: 'tasks', text: '调度员知识库第一期：每天从规则文档与任务里抽取、过滤、编译成团队 Wiki。', prs: [442, 443] },
+      { type: 'new', area: 'platform', text: 'MCP 端点支持 2026-07-28 无状态协议、任务扩展，授权流程补齐。', prs: [424] },
+      { type: 'fixed', area: 'feishu', text: '后台还有任务在跑时，本人接着发的回复不再被标成「✅ 回复已生成」。', prs: [434] },
+    ],
+  },
+  {
+    date: '2026-11-27',
+    title: '运行时额度展示更直观',
+    items: [
+      { type: 'improved', area: 'console', text: 'AI 员工列表的运行时下方总是显示 7 天额度。', prs: [416] },
+      { type: 'improved', area: 'runtime', text: '同一账号的多个运行时，额度联动刷新。', prs: [417] },
+    ],
+  },
+  {
+    date: '2026-11-26',
+    title: '统计看每日 Token，命令行追平管理台',
+    items: [
+      { type: 'new', area: 'feishu', text: '管理员私聊 AI 员工时，会提醒并一键补齐飞书应用缺少的权限。', prs: [405] },
+      { type: 'improved', area: 'systems', text: '成员写操作确认：常用审批系统的人先在审批系统里批，修复确认卡点击丢失和结果轮询报错。', prs: [406, 407] },
+      { type: 'new', area: 'console', text: '使用统计和首页图表显示每日 Token 用量；AI 员工列表显示后端图标、设备图标和额度告警。', prs: [409, 412] },
+      { type: 'new', area: 'systems', text: '业务系统可以在登记的写操作范围内静默跑 API 任务；群承接下拉框优先列出员工所在的群，表格显示群名。', prs: [413, 414, 415] },
+      { type: 'improved', area: 'platform', text: '命令行补齐与管理台的剩余差距，任务命令跟上任务平台接口；告诉 AI 员工如何使用任务平台。', prs: [408, 410, 411] },
+    ],
+  },
+  {
+    date: '2026-11-25',
+    title: '任务平台三期上线，业务系统可以代员工发起任务',
+    items: [
+      { type: 'new', area: 'tasks', text: '任务页扩成人与 AI 员工之间的任务平台：Agent 能派活给人和别的 Agent、子任务结果回流，统一账本、截止提醒与统计，人工求助也并进账本。', prs: [389, 392, 393, 394] },
+      { type: 'improved', area: 'tasks', text: '任务列表显示创建时间，详情改为宽弹窗，点开任务不再刷新列表。', prs: [395, 397] },
+      { type: 'new', area: 'systems', text: '业务系统可以代员工发起 API 任务：独立会话、结果发到员工私聊，可写业务系统、可带图片，撞额度时排队重跑并去重；也可以投递到群。', prs: [382, 383, 384, 385, 386, 387, 401] },
+      { type: 'new', area: 'systems', text: 'API 调用方可以列出未完成的任务并批量取消。', prs: [403] },
+      { type: 'new', area: 'platform', text: '成员本机接入：OAuth 授权服务器、目录 MCP 按人鉴权和代调用、通用 OIDC 登录；`coreman login` 以本人身份远程操作。', prs: [390, 391, 398, 404] },
+      { type: 'new', area: 'systems', text: '业务系统区分真实环境与测试环境；平台代理支持请求头参数、整文件请求体，读操作超时放宽到 60 秒。', prs: [396, 400] },
+      { type: 'new', area: 'feishu', text: 'AI 员工能看飞书文档里的图片。', prs: [402] },
+      { type: 'new', area: 'platform', text: '文档站新增「业务系统代员工调用 AI 员工」和「命令行 coreman」两页，目录 MCP 加快速开始。', prs: [388, 399] },
+    ],
+  },
+  {
+    date: '2026-11-24',
+    title: '显示时区可切换',
+    items: [
+      { type: 'new', area: 'console', text: '顶栏可切换显示时区（北京 / 美国东部 / 美国西部），默认跟随系统时区。', prs: [378, 379, 381] },
+      { type: 'new', area: 'assistant', text: '「我的助理」状态里加「暂停使用」开关。', prs: [376] },
+      { type: 'fixed', area: 'runtime', text: '开发预览服务器崩了会自己重启；macOS 节点登记后没拉起进程时自动拉起；Codex 回退默认模型改为 gpt-6.2-sol。', prs: [371, 372, 375] },
+    ],
+  },
+  {
+    date: '2026-11-23',
+    title: '长任务完成提醒改版，Claude 后台任务不再被截断',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书长任务完成后，在提问人的消息流里用卡片提醒：按群一张，点开定位到回复并自动删除，私聊不建卡。', prs: [364, 365] },
+      { type: 'improved', area: 'runtime', text: 'Claude 后台任务改为「后台阶段」，由平台控制等待并逐条通知，不再 10 分钟被杀。', prs: [368, 370] },
+      { type: 'improved', area: 'feishu', text: '回复里发文件只链接工作目录里真实存在的文件。', prs: [363] },
+      { type: 'fixed', area: 'runtime', text: '额度切换卡不再推荐健康检查失败的运行时。', prs: [367] },
+      { type: 'fixed', area: 'console', text: '个人助理管理页标题与刷新按钮重叠。', prs: [366] },
+    ],
+  },
+  {
+    date: '2026-11-22',
+    title: '个人凭证可以多个员工共用',
+    items: [
+      { type: 'new', area: 'console', text: '个人凭证可以给多个 AI 员工共用，表单里可以选已有凭证；「我的凭证」支持改名。', prs: [359, 360] },
+      { type: 'improved', area: 'assistant', text: '「从现在开始」弹框说明清理范围，另加「彻底清空」。', prs: [361] },
+      { type: 'improved', area: 'platform', text: '系统提示词结构整理：去重、加边界、统一标题层级。', prs: [362] },
+    ],
+  },
+  {
+    date: '2026-11-21',
+    title: '开发预览更快更稳，富卡片不再整块降级',
+    items: [
+      { type: 'improved', area: 'runtime', text: '开发环境预览：改完先回链接、只跑相关检查，完整检查挪到推送前；隧道改为多路复用加保活，不再空闲后 404。', prs: [351, 353, 354, 356] },
+      { type: 'fixed', area: 'feishu', text: '富卡片标签颜色宽松解析、内容超限时截断，不再整块降级成 JSON；提示词写明可用颜色。', prs: [355, 357, 358] },
+      { type: 'fixed', area: 'feishu', text: '思考面板两个按钮统一高度。', prs: [352] },
+    ],
+  },
+  {
+    date: '2026-11-20',
+    title: '开发模式支持开发环境预览，助理知识库对接 Obsidian',
+    items: [
+      { type: 'new', area: 'runtime', text: '开发模式的开发环境预览：节点隧道 + coreman-dev，改代码几秒内在预览链接里可见（热更新）。', prs: [345, 346, 347, 348, 349, 350] },
+      { type: 'new', area: 'assistant', text: '个人助理跟进状态改为五态流转，可补充、改期、按原因关闭并沉淀进知识库。', prs: [343] },
+      { type: 'new', area: 'assistant', text: '个人助理知识库对接 Obsidian 笔记：双链与反链、改名同步链接、网页渲染、每周体检。', prs: [344] },
+    ],
+  },
+  {
+    date: '2026-11-19',
+    title: '飞书对话体验第二批，个人助理「从现在开始」',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书对话体验：流式卡片停止按钮（在思考面板里）、列表预览显示进度、重置会话发分割线；表单/来源/折叠、按设备排版、链接预览、音视频等第二批改进。', prs: [335, 340, 342] },
+      { type: 'new', area: 'assistant', text: '个人助理：能力缺口与申请代办；按会话划出托管范围，飞书授权可选只群聊或只单聊。', prs: [326, 328] },
+      { type: 'new', area: 'assistant', text: '个人助理加「从现在开始」：一键清掉积压事项正式启用；不再打「打字中」表情。', prs: [327, 331, 334] },
+      { type: 'improved', area: 'assistant', text: '「我的助理」页交互与版式整体打磨：重点群按名字选、时区三选一、访问记录改版。', prs: [332, 333] },
+      { type: 'improved', area: 'systems', text: '批量写操作 50 项以内不再试跑，批次页显示耗时。', prs: [337, 341] },
+    ],
+  },
+  {
+    date: '2026-11-18',
+    title: '个人助理事项总表，批量写操作撑到 5 万项',
+    items: [
+      { type: 'new', area: 'assistant', text: '个人助理事项总表：谁在办、是否停滞一目了然，飞书「看板」与摘要改版。', prs: [321] },
+      { type: 'new', area: 'systems', text: '批量任务页：发起人和员工成员可看进度和每一项明细；平台代理的批量上限、单轮上限与限速按系统设置，批量最多 5 万项。', prs: [320, 322] },
+      { type: 'new', area: 'console', text: '模型目录换新版本一步完成（管理台 + 命令行），内置 GPT-6.2 价格。', prs: [319] },
+      { type: 'fixed', area: 'runtime', text: '换运行时时，开发模式员工的 Claude 会话按 worktree 路径迁移。', prs: [318] },
+    ],
+  },
+  {
+    date: '2026-11-17',
+    title: '批量写操作可试跑、可暂停，统计补算成本',
+    items: [
+      { type: 'new', area: 'systems', text: '批量写操作：先试跑、自动暂停、继续与重试、提醒，管理台有批次列表；确认卡带真实参数、有进度条。', prs: [308, 309] },
+      { type: 'improved', area: 'systems', text: '业务系统调用防范：免确认直写加限制、单项确认可追查、没人点名的轮次不下发令牌。', prs: [312] },
+      { type: 'new', area: 'console', text: '使用统计内置官方模型价格并补算历史成本；AI 员工列表显示进行中的任务。', prs: [310, 311, 313] },
+      { type: 'improved', area: 'feishu', text: '重置指令增加「重置会话」，修复飞书机器人菜单配置失败。', prs: [314, 315] },
+    ],
+  },
+  {
+    date: '2026-11-16',
+    title: '平台代理支持批量写操作',
+    items: [
+      { type: 'new', area: 'systems', text: '平台代理批量写操作：一次确认最多 1000 项，后台串行执行。', prs: [307] },
+      { type: 'fixed', area: 'feishu', text: '修复个人工具下载图片时的对象存储签名失败（502）。', prs: [305] },
+    ],
+  },
+  {
+    date: '2026-11-15',
+    title: '个人助理越用越懂你',
+    items: [
+      { type: 'new', area: 'assistant', text: '打回意见闭环：确认卡可打回重写，意见记进置顶页；从你自己说过的话里提取待跟进、重点人和每日/每周例行。', prs: [294, 296] },
+      { type: 'improved', area: 'assistant', text: '重点群机器人消息交回、「要不要回」规则；审批单单列承诺与未核实的推断，改为富文本版式。', prs: [295, 303] },
+      { type: 'new', area: 'feishu', text: '读消息取卡片原文、先看图再判断、新增读表情工具；个人工具能展开合并转发并下载其中的图片和文件。', prs: [299, 301] },
+      { type: 'improved', area: 'feishu', text: '卡片按钮点击后的提示按按钮给出文案；业务系统确认卡按字节精简，被飞书拒收时告诉提问人并作废那一批。', prs: [290, 297, 298] },
+      { type: 'improved', area: 'console', text: '会话查看页：历史一次渲染并直接到底，往上翻才停止跟随。', prs: [304] },
+      { type: 'fixed', area: 'runtime', text: '流式内容带 NUL 时收尾失败、续聊开头收到空结果导致回复不实时等问题。', prs: [292, 300, 302] },
+    ],
+  },
+  {
+    date: '2026-11-14',
+    title: '个人助理二三期、全局技能、局域网直连换机',
+    items: [
+      { type: 'new', area: 'assistant', text: '个人助理第 2、3 期：盯消息、知识库、待跟进、子任务、调度公共员工，以及「我的助理」页；默认全天候。', prs: [272, 274] },
+      { type: 'new', area: 'assistant', text: '个人助理少打扰：摘要、免打扰、在场确认卡与合单审批；真正紧急的汇报穿透免打扰；还有一页图画故事介绍。', prs: [285, 288, 289] },
+      { type: 'improved', area: 'assistant', text: '写操作安全：所有者在场时出确认卡，不在场时提交所有者审批。', prs: [275, 276] },
+      { type: 'new', area: 'skills', text: '全局技能：在目录里勾选一次，所有普通 AI 员工自动安装。', prs: [277, 278, 284] },
+      { type: 'new', area: 'systems', text: '平台代理的写操作改为飞书确认卡执行（面向业务人员的文案），大结果与文件转存对象存储；支持上传与导入；每轮调用上限放大。', prs: [273, 280, 282, 283, 291] },
+      { type: 'new', area: 'runtime', text: '换机复制改为整包传输；同一网络区的节点之间走局域网直连，上限放宽到 20 万个文件或 32G。', prs: [270, 271, 279, 286, 287] },
+      { type: 'improved', area: 'console', text: '切换运行时弹框用图标区分 Claude/Codex，加「只看容量充足」筛选。', prs: [281] },
+    ],
+  },
+  {
+    date: '2026-11-13',
+    title: '个人助理第一期：以本人身份接管飞书',
+    items: [
+      { type: 'new', area: 'assistant', text: '个人助理第 1 期：以本人身份接管飞书；卡片按钮用完即撤，审批系统可配名称与链接。', prs: [264, 268, 269] },
+      { type: 'improved', area: 'feishu', text: '状态行和进展消息的时间按看的人设备时区显示。', prs: [265, 267] },
+      { type: 'fixed', area: 'runtime', text: 'Codex 席位登录成功后不再误报「登录已过期」。', prs: [266] },
+    ],
+  },
+  {
+    date: '2026-11-12',
+    title: '飞书话题有自己的会话',
+    items: [
+      { type: 'new', area: 'feishu', text: '群话题有自己的会话，可选择从群会话分叉出来。', prs: [261] },
+      { type: 'fixed', area: 'runtime', text: '运行时中断不再计入模型健康，控制连接丢失的诊断信息不再出现在回复里。', prs: [258, 260] },
+    ],
+  },
+  {
+    date: '2026-11-11',
+    title: '长任务卡片显示死活',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书长任务卡片显示死活：状态行、静默提示、等待说明、中断标红。', prs: [254, 255] },
+      { type: 'improved', area: 'feishu', text: '排队卡片点击后有看得见的反馈；「看进度」即放弃排队消息，换成进度卡。', prs: [251, 253] },
+    ],
+  },
+  {
+    date: '2026-11-10',
+    title: '规则文档每日备份，飞书卡片显示任务清单',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书卡片显示 AI 员工自己的任务清单；读得懂别的机器人发的卡片。', prs: [240, 243] },
+      { type: 'new', area: 'platform', text: 'AI 员工规则放进 AGENTS.md + docs/，每天备份到 GitHub。', prs: [245, 246] },
+      { type: 'improved', area: 'feishu', text: '「上一条还在处理」卡片把「等它做完」放第一并增加取消；回复期间到的消息在回复后作为一批判断。', prs: [248, 249] },
+      { type: 'fixed', area: 'runtime', text: '仓库还没有提交时，开发模式会话直接在原目录运行，不再卡死。', prs: [247] },
+    ],
+  },
+  {
+    date: '2026-11-09',
+    title: '飞书授权融入使用过程',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书授权融入使用过程：用到时自动触发授权并续接；群聊支持以提问人身份写入。', prs: [237] },
+      { type: 'improved', area: 'feishu', text: '排队的消息合成一轮处理，等太久的开工前先确认；调度员派的任务追问时接回原会话，有人 @ AI 员工时调度员不介入。', prs: [229, 232, 234] },
+      { type: 'new', area: 'platform', text: '新增无平台身份的服务用户，告警来源可以以服务用户启动只读回合。', prs: [231, 238, 239, 241] },
+      { type: 'improved', area: 'systems', text: '加强持令牌直连业务系统时的写操作确认规则。', prs: [233] },
+    ],
+  },
+  {
+    date: '2026-11-08',
+    title: '文档站上线，换运行时改为后台作业',
+    items: [
+      { type: 'new', area: 'platform', text: '文档站 /docs：人看网页，AI 读 llms.txt 和各页 Markdown。', prs: [221] },
+      { type: 'new', area: 'runtime', text: '换运行时改为后台作业：不要求空闲，等当前一轮跑完，中断自动恢复。', prs: [218] },
+      { type: 'new', area: 'systems', text: '匿名只读的业务系统操作目录 MCP：在本机用自己的令牌直连业务系统。', prs: [219, 220, 227] },
+      { type: 'improved', area: 'feishu', text: '群里读飞书文档更顺：读不到直接以提问人身份读，授权完成自动续接；提问人也打不开时提示去申请权限。', prs: [222, 223, 224] },
+      { type: 'improved', area: 'runtime', text: 'Claude 单条消息的工具轮数上限调到 200，群里有别的 AI 员工时长任务不再被截停。', prs: [226, 228, 230] },
+    ],
+  },
+  {
+    date: '2026-11-07',
+    title: '小改进',
+    items: [
+      { type: 'improved', area: 'feishu', text: '「上一条还在处理」卡片按钮竖排。', prs: [217] },
+    ],
+  },
+  {
+    date: '2026-11-06',
+    title: '通过 API 驱动 AI 员工，新消息排队可选择',
+    items: [
+      { type: 'new', area: 'systems', text: '通过 API 驱动 AI 员工：个人令牌、飞书会话承接、群别名。', prs: [207, 208] },
+      { type: 'new', area: 'feishu', text: '上一条还在处理时发新消息，改为排队并让你选择停下还是等待。', prs: [209, 213] },
+      { type: 'new', area: 'feishu', text: '飞书群里读文档：本群看得到的用应用身份读，其余由提问人逐篇放行；飞书链接不再用浏览器打开。', prs: [210, 215] },
+      { type: 'improved', area: 'tasks', text: '调度员更快给反馈：一开始就打「处理中」表情，派单后在群里说交给谁。', prs: [212, 214, 216] },
+      { type: 'improved', area: 'runtime', text: '记录运行时实际使用的模型身份。', prs: [211] },
+    ],
+  },
+  {
+    date: '2026-11-05',
+    title: '命令行覆盖管理后台全部页面',
+    items: [
+      { type: 'new', area: 'platform', text: '管理命令覆盖管理后台全部页面。', prs: [205] },
+      { type: 'fixed', area: 'runtime', text: '保留运行时健康与额度的来源，兼容旧席位数据。', prs: [198] },
+    ],
+  },
+  {
+    date: '2026-11-04',
+    title: '飞书可用范围实时管理',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书可用范围改为在 CoreMan 实时查看与增量增删，开通一次即可管理所有机器人，并提供命令行。', prs: [201, 202] },
+      { type: 'improved', area: 'tasks', text: '求助参数超长时给出字段级说明并允许改正重提。', prs: [200] },
+      { type: 'new', area: 'runtime', text: '开发模式允许经按本人授权判断的工具合并 PR。', prs: [199] },
+    ],
+  },
+  {
+    date: '2026-11-03',
+    title: '运行时人人可注册，调度员第二期',
+    items: [
+      { type: 'new', area: 'runtime', text: '运行时人人可注册，支持公开或私有；运行时席位开放给 AI 委员会。', prs: [191, 192] },
+      { type: 'improved', area: 'runtime', text: '运行时列表用推理检查识别登录失效，账号被暂停也算登录失效。', prs: [193, 195] },
+      { type: 'new', area: 'tasks', text: '群聊调度员第二期：开启后交接给执行员工、完成回报；按需跟进，简单的事不出编号。', prs: [196, 197] },
+      { type: 'new', area: 'feishu', text: '飞书个人工具支持多维表格批量修改。', prs: [194] },
+      { type: 'fixed', area: 'platform', text: '进程配置打印时不再带出密钥。', prs: [161] },
+    ],
+  },
+  {
+    date: '2026-11-02',
+    title: '群聊调度员第一期，新增 OpenCode 运行时',
+    items: [
+      { type: 'new', area: 'tasks', text: '群聊调度员第一期：两段调度试运行，记成任务，管理台有任务页。', prs: [183, 187] },
+      { type: 'new', area: 'runtime', text: '新增 OpenCode 运行时，能力对齐 Codex。', prs: [182] },
+      { type: 'new', area: 'feishu', text: '机器人协作不用配置伙伴，同群的 AI 员工都能互相求助。', prs: [181] },
+      { type: 'improved', area: 'feishu', text: '群聊旁听像旁听的同事一样接话：只答不做、先回一句、换人 @ 排队。', prs: [180] },
+      { type: 'improved', area: 'runtime', text: 'Codex 长会话由驱动提前压缩并提示用户，重连提示不再算失败；切换弹框状态改用心跳。', prs: [185, 186, 188] },
+    ],
+  },
+  {
+    date: '2026-11-01',
+    title: '飞书群聊旁听，业务系统 MCP 交付，运行时多席位',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书群聊旁听：不 @ 也能在该说话时主动说话；开启前检查权限并可就地扫码补齐，被叫名字时回应，同群只让最合适的机器人接。', prs: [175, 176, 177, 178, 179] },
+      { type: 'new', area: 'systems', text: '业务系统支持 MCP 交付：按发言者签发令牌挂载 MCP，授权时自动安装配套技能。', prs: [171, 172] },
+      { type: 'new', area: 'runtime', text: '运行时支持多席位切换，列表显示登录账号邮箱，统一显示为「节点名 / 类型」。', prs: [170, 173] },
+      { type: 'fixed', area: 'console', text: '发布后菜单点击没反应的问题（懒加载分片失效时整页刷新）。', prs: [174] },
+    ],
+  },
+  {
+    date: '2026-10-29',
+    title: '切换运行时逐步显示进度',
+    items: [
+      { type: 'improved', area: 'runtime', text: '切换运行时：自动检查目标目录，共享盘处理方式统一，逐步显示进度；列表显示节点来源 IP。', prs: [166, 169] },
+      { type: 'fixed', area: 'feishu', text: '飞书卡片副标题改到正文第一行，手机窄屏不再截断。', prs: [167] },
+      { type: 'fixed', area: 'runtime', text: 'Claude 健康检查用驱动默认模型，CLI 返回错误结果时记为不可用。', prs: [168] },
+    ],
+  },
+  {
+    date: '2026-10-28',
+    title: 'Claude 健康检查更频繁',
+    items: [
+      { type: 'improved', area: 'runtime', text: 'Claude 健康检查全天每 15 分钟一次，对话刚刷新过额度时跳过。', prs: [165] },
+    ],
+  },
+  {
+    date: '2026-10-26',
+    title: '通讯录定时同步',
+    items: [
+      { type: 'new', area: 'platform', text: '通讯录定时全量同步，同步命令支持飞书。', prs: [162] },
+    ],
+  },
+  {
+    date: '2026-10-25',
+    title: '业务系统操作目录改版',
+    items: [
+      { type: 'improved', area: 'systems', text: '操作目录分层浏览、分页统计，搜索结果分层排序并标出可调用。', prs: [160] },
+    ],
+  },
+  {
+    date: '2026-10-22',
+    title: '换运行时共用记忆',
+    items: [
+      { type: 'new', area: 'runtime', text: '记忆放进工作目录，Claude 与 Codex 读写同一份，换运行时不丢记忆。', prs: [158] },
+      { type: 'improved', area: 'runtime', text: '识别 Codex 撞额度、更新切换回执，并说明换机被哪些任务挡住。', prs: [159] },
+    ],
+  },
+  {
+    date: '2026-10-21',
+    title: '换运行时更平滑，额度直接显示',
+    items: [
+      { type: 'new', area: 'console', text: '运行时列表直接显示额度与重置时间，切换运行时弹框加宽。', prs: [152] },
+      { type: 'improved', area: 'runtime', text: '换运行时默认保留目录、续聊兜底，共享盘不重装技能；Codex 换机后原生续聊。', prs: [156, 157] },
+      { type: 'fixed', area: 'runtime', text: '换运行时失败后员工继续在原运行时工作，不再静默排队。', prs: [153] },
+      { type: 'fixed', area: 'console', text: '多选搜索框选中后清掉输入的关键字。', prs: [155] },
+    ],
+  },
+  {
+    date: '2026-10-20',
+    title: '换运行时支持共享存储',
+    items: [
+      { type: 'improved', area: 'runtime', text: '换运行时：仓库在目标节点重新克隆、会话随之迁移，失败原因原样透出；源和目标共用共享存储时不复制工作目录。', prs: [146, 149, 150] },
+      { type: 'new', area: 'runtime', text: '开发模式：本人明确要求时可用本人凭证合并 PR。', prs: [151] },
+    ],
+  },
+  {
+    date: '2026-10-19',
+    title: '额度随对话带回',
+    items: [
+      { type: 'improved', area: 'runtime', text: 'Claude/Codex 额度随对话带回并写库，不再单独探测。', prs: [144] },
+      { type: 'fixed', area: 'console', text: '续聊轮次把会话累计用量记成单轮，导致统计虚高。', prs: [145] },
+    ],
+  },
+  {
+    date: '2026-10-18',
+    title: '云签名代理',
+    items: [
+      { type: 'new', area: 'systems', text: '云签名代理：云账号密钥只留在服务端，高风险写操作经审批后执行。', prs: [143] },
+    ],
+  },
+  {
+    date: '2026-10-17',
+    title: '开发模式上线',
+    items: [
+      { type: 'new', area: 'runtime', text: '开发模式：Git 工作目录按会话建 worktree，改动走 PR 合进主干。', prs: [142] },
+    ],
+  },
+  {
+    date: '2026-10-16',
+    title: '运行时页刷新不闪',
+    items: [
+      { type: 'improved', area: 'console', text: '运行时页定时刷新改为静默局部更新。', prs: [141] },
+    ],
+  },
+  {
+    date: '2026-10-15',
+    title: '技能本地安装，换机覆盖规则',
+    items: [
+      { type: 'new', area: 'skills', text: '技能目录支持本地安装命令，平台管理员可导出环境变量明文。', prs: [140] },
+      { type: 'improved', area: 'runtime', text: '换机复制时整体覆盖目标目录并带上 .git，记忆以源为准，装过的技能全部重装。', prs: [139] },
+    ],
+  },
+  {
+    date: '2026-10-14',
+    title: '群聊里管理自己的定时任务',
+    items: [
+      { type: 'new', area: 'feishu', text: '群聊里也能以发言人身份创建和管理本人的定时任务。', prs: [135] },
+      { type: 'improved', area: 'systems', text: '业务系统令牌签发失败时，给出用户能照做的说明。', prs: [134] },
+    ],
+  },
+  {
+    date: '2026-10-13',
+    title: '新工作目录自带 .gitignore',
+    items: [
+      { type: 'improved', area: 'runtime', text: '新机器人工作目录初始化时写入 .gitignore，技能与 MCP 配置随仓库提交。', prs: [133] },
+    ],
+  },
+  {
+    date: '2026-10-12',
+    title: '技能仓库支持 MCP 服务',
+    items: [
+      { type: 'new', area: 'skills', text: '技能仓库支持 MCP 服务，并支持 OAuth 授权（由节点上的 CLI 完成登录）。', prs: [129, 131, 132] },
+      { type: 'improved', area: 'console', text: 'Git 变更面板加宽、按 Git 习惯着色；环境变量文本模式按 .env 语法解析。', prs: [128, 130] },
+    ],
+  },
+  {
+    date: '2026-10-11',
+    title: '工作目录 Git 备份增强，统计改为全平台',
+    items: [
+      { type: 'improved', area: 'runtime', text: 'Git 备份区分空仓库与已有仓库，可用仓库最新版本还原；纳入 .claude，已装技能换机后自动重装。', prs: [122, 124, 125] },
+      { type: 'improved', area: 'console', text: '使用统计改为全平台，用户排行默认展示并按 Token 排序；工作目录 Git 改为只读呈现。', prs: [126, 127] },
+      { type: 'improved', area: 'console', text: '环境变量单值上限从 4000 调到 16000 字符。', prs: [123] },
+    ],
+  },
+  {
+    date: '2026-10-10',
+    title: '服务器上的管理命令',
+    items: [
+      { type: 'new', area: 'platform', text: '新增管理命令：在服务器上执行管理后台常用操作。', prs: [120] },
+    ],
+  },
+  {
+    date: '2026-10-09',
+    title: '技能一键升级，飞书网关内存大降',
+    items: [
+      { type: 'new', area: 'skills', text: '技能目录一键升级：为已安装的员工重装技能并刷新环境变量。', prs: [116, 118] },
+      { type: 'improved', area: 'feishu', text: '飞书网关内存占用按机器人数大幅下降。', prs: [119] },
+      { type: 'improved', area: 'console', text: '模型列表每条产品线只保留最新的 Claude 模型。', prs: [117] },
+    ],
+  },
+  {
+    date: '2026-10-08',
+    title: '登录页扫码优先',
+    items: [
+      { type: 'new', area: 'console', text: '登录页直接内嵌飞书 / 企业微信二维码扫码登录。', prs: [113] },
+      { type: 'improved', area: 'platform', text: '系统提示词拆成固定部分和每轮部分，提高缓存命中。', prs: [114, 115] },
+    ],
+  },
+  {
+    date: '2026-10-07',
+    title: '业务系统操作目录与平台代理调用',
+    items: [
+      { type: 'new', area: 'systems', text: '业务系统操作目录（第一期）与平台代理调用（第二期）；管理台提供业务系统 OpenAPI 接入规范。', prs: [108, 109, 110] },
+      { type: 'new', area: 'systems', text: '调用破坏性或涉及资金的接口前先确认。', prs: [112] },
+      { type: 'improved', area: 'console', text: 'AI 员工的权限与能力面板、业务系统开关说明改为就地展示；浏览器工具栏用主色调。', prs: [100, 101, 102, 103, 104, 111] },
+      { type: 'improved', area: 'platform', text: '按当前模型重写默认提示词各段。', prs: [106, 107] },
+    ],
+  },
+  {
+    date: '2026-10-06',
+    title: '业务令牌外部签发方',
+    items: [
+      { type: 'new', area: 'systems', text: '业务系统令牌可由外部签发方签发，并记录每次签发便于追查。', prs: [97, 99] },
+    ],
+  },
+  {
+    date: '2026-10-05',
+    title: '一次性凭证，富卡片默认用块',
+    items: [
+      { type: 'new', area: 'console', text: '一次性凭证：用完即丢，不保存。', prs: [96] },
+      { type: 'improved', area: 'feishu', text: '模型默认用卡片块组织回复。', prs: [95] },
+    ],
+  },
+  {
+    date: '2026-10-04',
+    title: 'Codex 默认 GPT-6.1 Sol，回复内嵌生成图片',
+    items: [
+      { type: 'improved', area: 'runtime', text: 'Codex 默认模型改为 GPT-6.1 Sol。', prs: [93] },
+      { type: 'new', area: 'feishu', text: 'Codex 员工生成的图片直接显示在回复卡片里。', prs: [94] },
+    ],
+  },
+  {
+    date: '2026-10-03',
+    title: '个人凭证与输出详细度',
+    items: [
+      { type: 'new', area: 'console', text: '个人凭证：AI 员工通过安全表单向你索取密钥，按员工和人加密保存。', prs: [92] },
+      { type: 'new', area: 'platform', text: '输出详细度从「极简」到「详细」四档，Claude 与 Codex 都生效。', prs: [91] },
+    ],
+  },
+  {
+    date: '2026-10-01',
+    title: '审批技能的安全约束可选',
+    items: [
+      { type: 'improved', area: 'skills', text: '审批类技能的安全约束改为可选项。', prs: [90] },
+    ],
+  },
+  {
+    date: '2026-09-29',
+    title: '引用消息看得更全',
+    items: [
+      { type: 'improved', area: 'feishu', text: '模型拿到引用消息的完整内容，引用卡片里的表格按飞书显示的样子读。', prs: [83, 84] },
+      { type: 'improved', area: 'feishu', text: '「连接飞书」新增不读消息的档位，卡片更短；长连接断了更快重连。', prs: [88, 89] },
+    ],
+  },
+  {
+    date: '2026-09-27',
+    title: '飞书富卡片',
+    items: [
+      { type: 'new', area: 'feishu', text: '回复渲染为飞书 Card 2.0 富卡片，按块流式输出，支持按钮、一键选择和人员。', prs: [76, 79, 80] },
+      { type: 'improved', area: 'runtime', text: '默认模型改为 Claude Opus 5.5 和 GPT-6 Sol。', prs: [81] },
+      { type: 'fixed', area: 'console', text: '控制台登录续期时一并续 CSRF；工具调用后的文字另起一段。', prs: [77, 82] },
+    ],
+  },
+  {
+    date: '2026-09-26',
+    title: '飞书员工向同事求助',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书 AI 员工可以向同事求助（群里 @、私聊、定时私聊）。', prs: [75] },
+      { type: 'new', area: 'feishu', text: '回复里的图片原生显示，不再是坏链接。', prs: [71] },
+      { type: 'improved', area: 'console', text: '定时任务编辑器整理并加常用周期快选；成员可以通过技能管理自己的定时任务；AI 员工概览页重新设计。', prs: [72, 73, 74] },
+    ],
+  },
+  {
+    date: '2026-09-24',
+    title: '稳定性修复',
+    items: [
+      { type: 'fixed', area: 'runtime', text: 'Linux 节点 systemd 服务的工作目录写法；飞书通讯录空页面的兼容。', prs: [67, 68] },
+    ],
+  },
+  {
+    date: '2026-09-22',
+    title: '看清节点的出站代理',
+    items: [
+      { type: 'new', area: 'console', text: '运行时页显示每个节点上 CLI 继承的出站代理。', prs: [63] },
+    ],
+  },
+  {
+    date: '2026-09-19',
+    version: 'v0.2.0',
+    title: 'v0.2.0：企业微信扫码建机器人，飞书个人工具',
+    items: [
+      { type: 'new', area: 'wecom', text: '新建 AI 员工时扫码创建企业微信机器人；每人扫码一个授权机器人，在私聊里一键绑定后使用个人企业微信工具。', prs: [42, 44, 50, 54] },
+      { type: 'new', area: 'feishu', text: '飞书个人工具：日历、邮件、任务、文档、云空间文件等日常办公；所有者可以安排 AI 定时任务。', prs: [41, 59, 60, 61, 62] },
+      { type: 'new', area: 'skills', text: '可以从目录中删除技能。', prs: [49] },
+      { type: 'new', area: 'runtime', text: '推理强度支持 max，并按各模型文档补齐 xhigh/max。', prs: [57] },
+      { type: 'improved', area: 'console', text: '每轮对话开始时就记录、结束时原地补全。', prs: [58] },
+      { type: 'fixed', area: 'platform', text: '安全：发言者身份唯一、不可伪造、不外泄；带凭证的请求地址不进日志。', prs: [46, 56] },
+    ],
+  },
+  {
+    date: '2026-09-18',
+    title: '技能从任意 Git 服务安装，工作目录可接管',
+    items: [
+      { type: 'new', area: 'skills', text: '目录里的技能可以从任意 Git 服务安装，列表里直接切换启用状态，安装失败显示原因。', prs: [21, 25, 27] },
+      { type: 'new', area: 'runtime', text: '节点：固定的管理命令与一步替换安装、编辑所属团队与删除、显示 Git 白名单、修改项目主目录并校验 AI 登录状态。', prs: [18, 28, 33] },
+      { type: 'new', area: 'runtime', text: '可以接管并共享已有的机器人工作目录。', prs: [31] },
+      { type: 'new', area: 'feishu', text: '新增 /connect 内置命令；发言人可以查看自己的私聊会话；陌生成员扫码登录时自动同步。', prs: [26, 36, 37] },
+      { type: 'new', area: 'systems', text: '业务系统令牌可用已有签发方的密钥签名。', prs: [35, 39, 40] },
+      { type: 'fixed', area: 'runtime', text: '图片以原生图片块发给 Claude。', prs: [34] },
+    ],
+  },
+  {
+    date: '2026-09-17',
+    title: '飞书一键创建机器人',
+    items: [
+      { type: 'new', area: 'feishu', text: '新建 AI 员工时一键创建飞书机器人，不用再去开放平台手动配置。' },
+    ],
+  },
+  {
+    date: '2026-09-16',
+    version: 'v0.1.0',
+    title: 'v0.1.0 首个正式版本',
+    items: [
+      { type: 'new', area: 'feishu', text: '飞书机器人协作（试用）：群聊里 AI 员工可以找伙伴求助，伙伴在群里回答后原员工继续。' },
+      { type: 'new', area: 'console', text: '工作目录管理：在管理台浏览和编辑运行时文件、备份到 Git，换运行时时迁移文件和记忆。' },
+      { type: 'fixed', area: 'runtime', text: 'Claude 长会话压缩时不再误触发续聊看门狗。' },
+    ],
+  },
+  {
+    date: '2026-09-15',
+    title: '节点安装、升级与稳定性',
+    items: [
+      { type: 'new', area: 'runtime', text: '节点安装链接支持私有 CA 证书，支持原地升级与卸载、失败自动回滚；控制台显示节点并发数。' },
+      { type: 'improved', area: 'platform', text: '部署升级与回滚可恢复，网关滚动升级不再卡住，消息投递在失败与未知状态下可重试。' },
+      { type: 'fixed', area: 'console', text: '表单校验错误按字段提示、防重复提交、停用或排空节点前确认。' },
+      { type: 'fixed', area: 'platform', text: '普通成员看不到通讯录里的手机号、邮箱等详细字段；对话内容默认不进运行时日志。' },
+    ],
+  },
+  {
+    date: '2026-09-14',
+    title: '第一个公开版本',
+    items: [
+      { type: 'new', area: 'platform', text: 'CoreMan 首次开源：基于 PostgreSQL 任务总线的 AI 员工平台，Docker Compose 自托管部署。' },
+      { type: 'new', area: 'feishu', text: '接入飞书与企业微信：流式回复、图片和文件、引用消息、交互问答卡片与欢迎语。' },
+      { type: 'new', area: 'console', text: 'AI 员工管理：提示词、模型、运行时绑定、工作目录、协作者、使用白名单、团队归属、加密凭证与环境变量。' },
+      { type: 'new', area: 'runtime', text: 'Runtime Daemon：在 Linux / macOS 上运行 Claude Code 与 Codex，上报健康与额度。' },
+      { type: 'new', area: 'skills', text: '技能目录从 Git 插件市场同步，支持环境预设与审批流程。' },
+      { type: 'new', area: 'console', text: '定时任务、人工求助、对话记录、使用统计、公告、审计日志；中文 / 日语 / 英语界面。' },
+    ],
+  },
+]
