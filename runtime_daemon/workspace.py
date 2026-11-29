@@ -26,6 +26,7 @@ from urllib.parse import urlsplit
 LOG = logging.getLogger("coreman-runtime")
 # worktree 两头的记录（一行路径）最多读这么多。
 WORKTREE_RECORD_LIMIT = 64 * 1024
+WORKTREE_DEPTH = 100
 # 换机分块：平台按两端 ping 报的 workspace_chunk 取小，旧平台仍按 256KB 读写。
 CHUNK = 2 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
@@ -495,15 +496,30 @@ def hash_fd(fd, size, deadline=None):
     return h.hexdigest()
 
 
+# 修改时间或 ctime 离开始算哈希不到这么久的文件，哈希不进缓存：时间戳按内核的时钟节拍走，
+# 同一个节拍里原地再改一次，大小和两个时间戳都可能不变（与 Git 的「racy」规则同理）。
+RACY_MARGIN_NS = 2 * 10**9
+
+
+def wall_ns():
+    """与文件时间戳比较用的当前时刻（纳秒）：测试替换它就能拨钟。"""
+    return time.time_ns()
+
+
 def delta_digest(cache, path, info, fd, deadline=None):
     """增量同步自己的哈希缓存（Agent.delta_digests，与普通读取的缓存分开）：按 inode、大小、
-    修改时间与 ctime 缓存（原地改写再把修改时间改回去，ctime 也会变）。超过上限整个清掉。"""
+    修改时间与 ctime 缓存（原地改写再把修改时间改回去，ctime 也会变）。时间戳还可能没变的
+    （离现在不到 RACY_MARGIN_NS）只算不存。超过上限整个清掉。"""
     key = (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    if key not in cache:
+    if key in cache:
+        return cache[key]
+    started = wall_ns()
+    value = hash_fd(fd, info.st_size, deadline)
+    if max(info.st_mtime_ns, info.st_ctime_ns) < started - RACY_MARGIN_NS:
         if len(cache) > DELTA_DIGEST_LIMIT:
             cache.clear()
-        cache[key] = hash_fd(fd, info.st_size, deadline)
-    return cache[key]
+        cache[key] = value
+    return value
 
 
 class DirChain:
@@ -603,15 +619,20 @@ def read_regular_at(parent, name, limit=TEXT_LIMIT):
         os.close(fd)
 
 
-def same_content(parent, first, second):
-    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件抛 OSError。"""
+def same_content(parent, first, second, deadline=None):
+    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件、超过 TEXT_LIMIT
+    抛 OSError；带 deadline 时每块查一次。"""
     a, a_info = open_regular_at(parent, first)
     try:
         b, b_info = open_regular_at(parent, second)
         try:
             if a_info.st_size != b_info.st_size:
                 return False
+            if a_info.st_size > TEXT_LIMIT:
+                raise OSError(errno.EFBIG, "file too large")
             while True:
+                if deadline is not None:
+                    deadline.check()
                 left, right = os.read(a, CHUNK), os.read(b, CHUNK)
                 if left != right:
                     return False
@@ -1146,7 +1167,8 @@ class Workspace:
                 "workspace_protocol": 1,
                 "transfer_id": self.data.get("transfer_id"),
             }
-            if previous.get("syncing") and not clear_syncing:
+            # 只在正式目录上沿用：暂存目录里（整包复制带来的）标记说什么都不算。
+            if previous.get("syncing") and not clear_syncing and root == self.root:
                 marker["syncing"] = True
             replace_at(directory, MARKER, json.dumps(marker).encode())
         finally:
@@ -1182,7 +1204,7 @@ class Workspace:
             alias is not None
             and not stat.S_ISLNK(alias.st_mode)
             and agents is not None
-            and not same_content(root, "CLAUDE.md", "AGENTS.md")
+            and not same_content(root, "CLAUDE.md", "AGENTS.md", self.deadline)
         ):
             raise InstructionsConflict("AGENTS.md 与 CLAUDE.md 内容冲突，请统一内容后重试")
         if agents is None:
@@ -1586,59 +1608,84 @@ class Workspace:
         <工作树>/.git 写着 `gitdir: …/<主仓库>/.git/worktrees/<名字>`——两边都在工作目录里，
         都经逐级不跟随链接打开的描述符读写。对不上的跳过，记一行日志。
         """
-        linked = [
+        linked = {
             str(PurePosixPath(e["path"]).parent)
             for e in manifest
             if "link" not in e and PurePosixPath(e["path"]).name == ".git"
+        }
+        linked.discard(".")
+        # <主仓库>/.git/worktrees/<名字>/gitdir 记着工作树 .git 的原路径。
+        records = [
+            PurePosixPath(e["path"]).parts
+            for e in manifest
+            if "link" not in e
+            and PurePosixPath(e["path"]).name == "gitdir"
+            and len(PurePosixPath(e["path"]).parts) >= 4
+            and PurePosixPath(e["path"]).parts[-4:-2] == (".git", "worktrees")
         ]
-        if not linked:
+        if not linked or not records:
             return
         try:
             root = os.open(self.root, NOFOLLOW_DIR)
         except OSError:
             return
+        # 每条记录只读一次，从它记的路径推出工作树在哪（集合里查），按条目线性处理。整包复制没有
+        # 平台给的时限，按清单的文件数上限封顶。
+        cap = self.limits()[0]
         try:
-            for entry in manifest:
-                path = PurePosixPath(entry["path"])
-                # <主仓库>/.git/worktrees/<名字>/gitdir 记着工作树 .git 的原路径。
-                if "link" in entry or path.name != "gitdir" or len(path.parts) < 4:
-                    continue
-                if path.parts[-3] != "worktrees" or path.parts[-4] != ".git":
-                    continue
-                for rel in linked:
-                    try:
-                        self.repair_worktree(root, path.parts[:-4], path.parts[-2], rel)
-                    except (OSError, ValueError):
-                        LOG.info("worktree repair skipped: unreadable record")
+            for done, parts in enumerate(records):
+                if done >= cap:
+                    LOG.info("worktree repair stopped: too many records")
+                    break
+                self.deadline.check()
+                try:
+                    self.repair_worktree(root, parts[:-4], parts[-2], linked)
+                except (OSError, ValueError):
+                    LOG.info("worktree repair skipped: unreadable record")
         finally:
             os.close(root)
 
-    def repair_worktree(self, root, main, name, rel):
-        """一对记录：主仓库（main 是它的各级目录名）里名为 name 的工作树记录，与 rel 处的工作树。"""
-        if rel == "." or any(part in ("", ".", "..") for part in rel.split("/")):
-            return
+    def repair_worktree(self, root, main, name, linked):
+        """一条记录：主仓库（main 是它的各级目录名）里名为 name 的工作树记录。它记的原路径
+        `…/<工作树>/.git` 里、在 linked（清单里工作树 .git 的位置）中的后缀就是工作树；对得上就
+        改写两头。最多记一行日志。"""
         record = (*main, ".git", "worktrees", name)
-        if forbidden("/".join((*record, "gitdir")), True, False, True) or forbidden(
-            rel + "/.git", True, False, True
-        ):
+        if forbidden("/".join((*record, "gitdir")), True, False, True):
             return
         folder = open_dirs_at(root, record)
         try:
             old = as_text(read_regular_at(folder, "gitdir", WORKTREE_RECORD_LIMIT)).strip()
-            if not old.endswith("/" + rel + "/.git"):
+            parts = old.split("/")
+            if len(parts) < 2 or parts[-1] != ".git":
                 return
-            tree = open_dirs_at(root, rel.split("/"))
-            try:
-                pointer = as_text(read_regular_at(tree, ".git", WORKTREE_RECORD_LIMIT)).strip()
-                suffix = "/" + "/".join(record)
-                target = pointer[len("gitdir:") :].strip()
-                if not pointer.startswith("gitdir:") or not target.endswith(suffix):
-                    LOG.info("worktree repair skipped: pointer does not match its record")
+            places = [
+                rel
+                # 工作树在工作目录里最多这么深：只看记录末尾这几级，记录再长也不多算。
+                for rel in (
+                    "/".join(parts[i:-1])
+                    for i in range(max(0, len(parts) - 1 - WORKTREE_DEPTH), len(parts) - 1)
+                )
+                if rel in linked
+            ]
+            for rel in places:
+                if any(part in ("", ".", "..") for part in rel.split("/")) or forbidden(
+                    rel + "/.git", True, False, True
+                ):
+                    continue
+                tree = open_dirs_at(root, rel.split("/"))
+                try:
+                    pointer = as_text(read_regular_at(tree, ".git", WORKTREE_RECORD_LIMIT)).strip()
+                    suffix = "/" + "/".join(record)
+                    target = pointer[len("gitdir:") :].strip()
+                    if not pointer.startswith("gitdir:") or not target.endswith(suffix):
+                        continue
+                    replace_at(tree, ".git", f"gitdir: {self.root}{suffix}\n".encode())
+                    replace_at(folder, "gitdir", f"{self.root}/{rel}/.git\n".encode())
                     return
-                replace_at(tree, ".git", f"gitdir: {self.root}{suffix}\n".encode())
-                replace_at(folder, "gitdir", f"{self.root}/{rel}/.git\n".encode())
-            finally:
-                os.close(tree)
+                finally:
+                    os.close(tree)
+            if places:
+                LOG.info("worktree repair skipped: pointer does not match its record")
         finally:
             os.close(folder)
 
@@ -1824,6 +1871,7 @@ class Workspace:
             raise self.error("迁移清单无效")
         seen, total = set(), 0
         for entry in manifest:
+            self.deadline.check()
             name = entry["path"]
             p = self.path(name, root, allow_link="link" in entry, transfer=True)
             if not name or str(PurePosixPath(name)) != name or name in seen:
@@ -2078,6 +2126,7 @@ class Workspace:
         mismatch = self.error("迁移压缩包内容与清单不符")
         with tarfile.open(pack, "r:gz") as tar:
             for member in tar:
+                self.deadline.check()
                 entry = wanted.get(member.name)
                 if (
                     entry is None

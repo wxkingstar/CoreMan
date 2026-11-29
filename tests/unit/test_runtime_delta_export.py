@@ -1,6 +1,7 @@
 """增量同步（源节点一侧）：workspace-export 带 delta 时的清单。"""
 
 import os
+import time
 
 import pytest
 
@@ -153,6 +154,8 @@ def test_presync_export_skips_a_file_that_vanishes_while_listing(agent, source, 
 def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
     """两遍之间靠哈希缓存免重算：增量同步有自己的一份缓存，不按老路径那个小上限清。"""
     monkeypatch.setattr(workspace_module, "DIGEST_LIMIT", 2, raising=False)
+    # 文件的时间戳都在很久以前（过了 racy 的那段），哈希才进缓存。
+    monkeypatch.setattr(workspace_module, "wall_ns", lambda: time.time_ns() + 10**12)
     hashed = []
     real = workspace_module.digest
     monkeypatch.setattr(workspace_module, "digest", lambda path: hashed.append(path) or real(path))
@@ -173,3 +176,16 @@ def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
     assert first > 3 and len(agent.delta_digests) == first
     call(agent, "export", "one", delta=True)
     assert len(hashed) == first  # 第二遍一个都不用重算
+
+
+def test_files_changed_just_now_are_hashed_but_not_cached(agent, source, monkeypatch):
+    """racy 规则：时间戳离开始算哈希不到 RACY_MARGIN_NS 的文件只算不存，过了才存。"""
+    stamp = (source / "keep.txt").stat()
+    newest = max(stamp.st_mtime_ns, stamp.st_ctime_ns)
+    margin = workspace_module.RACY_MARGIN_NS
+    monkeypatch.setattr(workspace_module, "wall_ns", lambda: newest + margin)
+    call(agent, "export", "one", delta=True)
+    assert not any(key[0].endswith("/keep.txt") for key in agent.delta_digests)
+    monkeypatch.setattr(workspace_module, "wall_ns", lambda: newest + margin + 10**10)
+    call(agent, "export", "one", delta=True)
+    assert any(key[0].endswith("/keep.txt") for key in agent.delta_digests)

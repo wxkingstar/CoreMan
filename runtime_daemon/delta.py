@@ -34,6 +34,7 @@ from pathlib import PurePosixPath
 
 from .workspace import (
     DIRECT_MAX_FILES,
+    EXCLUDED,
     MARKER,
     MARKER_LIMIT,
     MEMORY_DIR,
@@ -156,6 +157,9 @@ def fold(name):
     return "/".join(unicodedata.normalize("NFC", part).casefold() for part in name.split("/"))
 
 
+FOLDED_EXCLUDED = {fold(name) for name in EXCLUDED}
+
+
 def check_folded(ws, names, state, *, distinct):
     """不分大小写的盘：每个名字按折叠后的写法再过一遍同样的规则（归不归这里管、平台保留的
     `.coreman-*`、凭据名、排除的目录），distinct 时折叠后还不能与另一个名字撞上（含一个是另一个
@@ -165,6 +169,13 @@ def check_folded(ws, names, state, *, distinct):
         folded = fold(name)
         if not managed(folded, state) or secret_name(folded) != secret_name(name):
             raise ws.error("该文件路径不允许访问")
+        for part, folded_part in zip(name.split("/"), folded.split("/"), strict=True):
+            # 换个写法指到平台保留、排除的名字上（如 `.COREMAN-STATE/…` 就是 `.coreman-state/`）：
+            # 只认原样的写法。
+            if part != folded_part and (
+                folded_part.startswith(".coreman-") or folded_part in FOLDED_EXCLUDED
+            ):
+                raise ws.error("该文件路径不允许访问")
         if distinct and folded in seen:
             raise ws.error("迁移清单路径冲突")
         seen.add(folded)
@@ -390,6 +401,8 @@ def plan(ws):
         check_folded(ws, remove, final, distinct=False)
     if not stage.exists():
         sweep_stages(ws.root.parent)
+    # 同一个暂存目录重新比对：之前记的「最后一遍做完了」不再算数。
+    ws.agent.delta_applied.discard(str(stage))
     # 同一个迁移标识重来一遍：上一次的半截不要。
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(mode=0o700, parents=True)
@@ -462,7 +475,7 @@ def discard(root, parts, walk):
         os.close(parent)
 
 
-def prune(root, names):
+def prune(root, names, walk):
     """删完文件之后，把因此变空的目录也收掉（清单不记空目录）；非空的不动。"""
     seen = {
         str(parent)
@@ -471,6 +484,7 @@ def prune(root, names):
         if str(parent) != "."
     }
     for rel in sorted(seen, key=lambda item: -item.count("/")):
+        walk.tick()
         parts = rel.split("/")
         try:
             parent = open_parent(root, parts)
@@ -613,6 +627,9 @@ def apply(ws):
             mark_syncing(ws, root)
         walk = Walk(ws)
         removed = sum(1 for parts in doomed if discard(root, parts, walk))
+        # 删空了的目录先收掉再落新的：不分大小写的盘上，只改了大小写的目录、换成同名（折叠后）
+        # 文件的目录，不先收掉就落进旧目录里或落不下。
+        prune(root, plan_record["remove"], walk)
         for entry, staged in ready:
             ws.deadline.check()
             parts = placed[entry["path"]]
@@ -643,7 +660,6 @@ def apply(ws):
                 os.symlink(entry["link"], parts[-1], dir_fd=parent)
             finally:
                 os.close(parent)
-        prune(root, plan_record["remove"])
         if final:
             clear_memory(root, walk)
     finally:

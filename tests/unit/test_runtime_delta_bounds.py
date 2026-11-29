@@ -472,3 +472,164 @@ def test_skills_edge_cases(agent, tmp_path, monkeypatch):
             "two",
             skills=[{"id": "3", "name": "docs", "kind": "mcp", "server": None}],
         )
+
+
+# ---- 复审后补的：worktree 修复按条目线性、受时限；折叠盘上的几处；暂存目录的标记 ----
+
+
+def many_worktrees(agent, count):
+    """工作目录 one 里 count 条主仓库记录和 count 个工作树，各自一一对应（源节点的旧路径）。"""
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    manifest = []
+    for i in range(count):
+        record = one / f"app/.git/worktrees/w{i}"
+        record.mkdir(parents=True)
+        (record / "gitdir").write_text(f"/old/place/t{i}/.git\n")
+        (one / f"t{i}").mkdir()
+        (one / f"t{i}/.git").write_text(f"gitdir: /old/place/app/.git/worktrees/w{i}\n")
+        manifest += [{"path": f"app/.git/worktrees/w{i}/gitdir"}, {"path": f"t{i}/.git"}]
+    return one, manifest
+
+
+def test_worktree_repair_is_linear_in_the_number_of_records(agent, monkeypatch):
+    count = 2000
+    one, manifest = many_worktrees(agent, count)
+    real = workspace_module.open_dirs_at
+    opened = []
+
+    def counting(root, parts):
+        opened.append(parts)
+        if len(opened) > 10 * count:
+            raise AssertionError("按条目两两配对：打开次数随条目数平方增长")
+        return real(root, parts)
+
+    monkeypatch.setattr(workspace_module, "open_dirs_at", counting)
+    Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).repair_worktrees(manifest)
+    assert len(opened) <= 2 * count
+    assert (one / "t7/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/w7\n"
+    assert (one / "app/.git/worktrees/w7/gitdir").read_text() == f"{one}/t7/.git\n"
+
+
+def test_worktree_repair_honours_the_deadline_and_the_record_cap(agent, monkeypatch, caplog):
+    one, manifest = many_worktrees(agent, 20)
+    ws = Workspace(agent, {"working_dir": "one", "bot_id": "b1", "deadline": 0})
+    box = bounded(lambda: ws.repair_worktrees(manifest))
+    assert "超过时限" in str(box["error"])
+    assert (one / "t0/.git").read_text().startswith("gitdir: /old/place/")
+    # 整包复制没有时限：按清单的文件数上限封顶，超过就停下，只记一行。
+    monkeypatch.setattr(workspace_module, "MAX_FILES", 5)
+    with caplog.at_level(logging.INFO, logger="coreman-runtime"):
+        Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).repair_worktrees(manifest)
+    assert caplog.text.count("too many records") == 1
+    assert (one / "t4/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/w4\n"
+    assert (one / "t5/.git").read_text().startswith("gitdir: /old/place/")
+
+
+def test_relative_worktree_records_are_repaired_too(agent):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "app/.git/worktrees/side").mkdir(parents=True)
+    (one / "app/.git/worktrees/side/gitdir").write_text("side/.git\n")
+    (one / "side").mkdir()
+    (one / "side/.git").write_text("gitdir: ../app/.git/worktrees/side\n")
+    ws = Workspace(agent, {"working_dir": "one", "bot_id": "b1"})
+    ws.repair_worktrees([{"path": "side/.git"}, {"path": "app/.git/worktrees/side/gitdir"}])
+    assert (one / "side/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/side\n"
+
+
+@pytest.fixture
+def folds(monkeypatch):
+    monkeypatch.setattr(delta, "folding", lambda root: True)
+
+
+def test_case_only_directory_rename_converges(agent, folds):
+    """M1：源上把 Docs 改成了 docs（只改大小写）：删空的旧目录先收掉，再按新写法落。"""
+    for name in ("one", "two"):
+        call(agent, "init", name)
+    one, two = agent.root / "one", agent.root / "two"
+    (two / "Docs").mkdir()
+    (two / "Docs/a.md").write_text("a\n")
+    (two / "Notes").mkdir()
+    (two / "Notes/x.md").write_text("x\n")
+    (one / "docs").mkdir()
+    (one / "docs/a.md").write_text("a\n")
+    (one / "notes").write_text("now a file\n")
+    sync(agent, "one", "two")
+    names = set(os.listdir(two))
+    assert "docs" in names and "Docs" not in names
+    assert (two / "notes").is_file() and (two / "notes").read_text() == "now a file\n"
+
+
+@pytest.mark.parametrize("name", [".COREMAN-STATE/claude/x.json", ".COREMAN-WORKTREES/s1/f.txt"])
+def test_other_spellings_of_reserved_names_are_refused(agent, pair, folds, name):
+    """M2：折叠后是平台保留的名字、写法却不一样：不认。"""
+    entry = {
+        "path": name,
+        "size": 2,
+        "hash": hashlib.sha256(b"x\n").hexdigest(),
+        "mode": 0o644,
+        "mtime": 0,
+    }
+    with pytest.raises(OperationError, match="不允许访问"):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="plan",
+            transfer_id=str(uuid.uuid4()),
+            manifest=[entry],
+            final=True,
+            delta=True,
+            state_mirror=True,
+        )
+
+
+def test_init_on_a_stage_never_inherits_syncing(agent, tmp_path):
+    """M3：整包复制在暂存目录上初始化；那里带来的标记说「同步到一半」也不算。"""
+    stage = tmp_path / "stage-files"
+    stage.mkdir()
+    (stage / MARKER).write_text(json.dumps({"bot_id": "b1", "syncing": True}))
+    call(agent, "init", "one")
+    Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).init(stage)
+    assert "syncing" not in json.loads((stage / MARKER).read_text())
+
+
+def test_deadline_is_honoured_while_checking_a_manifest(agent, pair):
+    export = call(agent, "export", "one", delta=True)["manifest"]
+    with pytest.raises(OperationError, match="超过时限"):
+        call(
+            agent,
+            "import",
+            "two",
+            transfer_id=str(uuid.uuid4()),
+            manifest=export,
+            delta=True,
+            deadline=0,
+        )
+
+
+def test_instruction_comparison_is_capped(agent, monkeypatch):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "CLAUDE.md").unlink()
+    (one / "CLAUDE.md").write_text("same long text\n")
+    (one / "AGENTS.md").write_text("same long text\n")
+    monkeypatch.setattr(workspace_module, "TEXT_LIMIT", 4)
+    with pytest.raises(OperationError):
+        call(agent, "init", "one")
+
+
+def test_planning_again_forgets_that_the_final_pass_was_done(agent, pair):
+    """M8：同一个迁移标识重新比对之后，落位不能再答「早就做完了」。"""
+    one, two = pair
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+    kw = {"transfer_id": transfer, "final": True, "delta": True}
+    call(agent, "delta", "two", action="apply", **kw)
+    (one / "later.txt").write_text("later\n")
+    export = call(agent, "export", "one", delta=True)
+    planned = call(agent, "delta", "two", action="plan", manifest=export["manifest"], **kw)
+    ship(agent, transfer, export, planned)
+    assert call(agent, "delta", "two", action="apply", **kw)["applied"] == 1
+    assert (two / "later.txt").exists()

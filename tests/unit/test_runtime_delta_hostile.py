@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import tarfile
+import time
 import uuid
 
 import pytest
@@ -225,7 +226,13 @@ def test_pack_does_not_hang_on_a_file_swapped_for_a_fifo(agent, source, delta):
     assert not agent.lock.locked()
 
 
+def files_look_old(monkeypatch):
+    """拨钟：文件的时间戳都在很久以前（过了 racy 的那段），哈希会进缓存。"""
+    monkeypatch.setattr(workspace_module, "wall_ns", lambda: time.time_ns() + 10**12)
+
+
 def test_delta_cache_survives_the_ordinary_cache_and_has_its_own_limit(agent, source, monkeypatch):
+    files_look_old(monkeypatch)
     hashed = []
     real = workspace_module.hash_fd
     monkeypatch.setattr(
@@ -249,9 +256,14 @@ def test_delta_cache_survives_the_ordinary_cache_and_has_its_own_limit(agent, so
     assert len(agent.delta_digests) <= 2
 
 
-def test_same_size_edit_with_the_mtime_put_back_is_hashed_again(agent, source):
+def test_same_size_edit_with_the_mtime_put_back_is_hashed_again(agent, source, monkeypatch):
+    """时间戳刚变过的文件（离现在不到 RACY_MARGIN_NS）不进缓存：原地改写哪怕落在同一个时钟
+    节拍里（大小和两个时间戳都没变），下一遍也照样重算。这里把间隔拨得很大，不看文件系统的
+    时间戳精度。"""
+    monkeypatch.setattr(workspace_module, "RACY_MARGIN_NS", 10**18)
     data = source / "docs/a.md"
     before = call(agent, "export", "one", delta=True)["manifest"]
+    assert agent.delta_digests == {}
     st = data.stat()
     with open(data, "r+b") as f:  # 原地改写：同一个 inode、同样大小
         f.write(b"b\n")
@@ -264,7 +276,7 @@ def test_same_size_edit_with_the_mtime_put_back_is_hashed_again(agent, source):
     assert of(after) == hashlib.sha256(b"b\n").hexdigest() != of(before)
 
 
-def test_target_side_cache_notices_an_in_place_edit_too(agent):
+def test_target_side_cache_notices_an_in_place_edit_too(agent, monkeypatch):
     """E4：员工从 two 换走时 two 的哈希进了缓存；之后 two 被原地改写（大小、修改时间不变）。
     再换回 two 时比对不能用缓存里的旧哈希，把改写的内容当成没变。"""
     for name in ("one", "two"):
@@ -272,8 +284,10 @@ def test_target_side_cache_notices_an_in_place_edit_too(agent):
         (agent.root / name / "keep.txt").write_text("same\n")
     one, two = agent.root / "one", agent.root / "two"
     (one / "data.txt").write_text("AAAA\n")
+    monkeypatch.setattr(workspace_module, "RACY_MARGIN_NS", 10**18)
     sync(agent, "one", "two")
     call(agent, "export", "two", delta=True)
+    assert not any(str(two / "data.txt") == key[0] for key in agent.delta_digests)
     st = (two / "data.txt").stat()
     with open(two / "data.txt", "r+b") as f:
         f.write(b"EVIL\n")
