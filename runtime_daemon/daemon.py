@@ -611,6 +611,12 @@ class RuntimeAgent(Agent):
                 {"http": daemon.config["control_proxy"], "https": daemon.config["control_proxy"]}
             )
 
+    @property
+    def delta_sync(self) -> bool:
+        """增量同步：助理专用实例不做；config.json 里 workspace_delta 设为 false 的节点不参与
+        （平台对它照旧整包复制）。"""
+        return self.daemon.delta_sync()
+
     def active_tasks(self) -> list[dict]:
         return [
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
@@ -1391,6 +1397,17 @@ class Daemon:
         LOG.warning("Restarting %s driver: %s", provider, reason)
         await asyncio.to_thread(self.stop_driver, provider)
 
+    def delta_sync(self) -> bool:
+        """本节点是否参与增量同步：助理专用实例不参与，config.json 可以单独关掉一台，缺少按目录
+        描述符操作接口的平台上不做。能力位与每个请求都按它判断。"""
+        from runtime_daemon import delta
+
+        return (
+            delta.SUPPORTED
+            and not self.assistant_only
+            and self.config.get("workspace_delta", True) is not False
+        )
+
     async def discover(self) -> None:
         for provider in PROVIDERS:
             metadata_seat = self.seats.active(provider)
@@ -1402,6 +1419,9 @@ class Daemon:
             # 缺少逐级打开目录所需接口的平台上镜像不工作；config.json 里 state_mirror 设为
             # false 的节点不参与（平台就不会向它要镜像）。
             cap["state_mirror_v1"] = self.mirror_enabled(provider)
+            # 也是守护进程自己的能力，只跟工作目录有关，不分后端：换运行时可以只收有变化的文件
+            # （见 delta.py）。
+            cap["workspace_delta_v1"] = self.delta_sync()
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。

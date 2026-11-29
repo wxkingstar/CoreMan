@@ -6,7 +6,7 @@
 - plan：跟本目录比，算出要传的（新增、内容或权限变了的）和要删的（源上已经没有的），记在暂存
   目录里。要传的文件由平台走现有的整包通道（workspace-pack / workspace-unpack）送进暂存目录。
 - apply：核对收到的文件，先删后落，就地更新本目录。final=True 是隔离之后的那一遍：照常写标记、
-  整理指令文件与技能链接。
+  整理指令文件与技能链接，并修好 git worktree 记的绝对路径。
 
 final 不为真的是预同步（员工还在源节点上干活）：只增不删——只落新增的、内容变了的文件，
 要删的、要先删才落得下的（类型变了、上面有东西挡着）都留给最后一遍。
@@ -26,6 +26,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import PurePosixPath
@@ -61,6 +62,10 @@ DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | NOFOLLOW | CLOEXEC
 READ_FLAGS = os.O_RDONLY | NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | CLOEXEC
 MAX_DEPTH = 100
 NO_BASELINE = "目标目录里没有本员工的副本，不能增量同步"
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+SKILL_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
+MAX_SKILLS = 500
+MCP_CONFIG_LIMIT = 1024 * 1024
 
 
 def guard(ws):
@@ -246,6 +251,21 @@ def tree(ws, root, wanted, state):
     return found, folders
 
 
+def worktree_records(manifest):
+    """清单里与 git worktree 有关的路径：工作树里的 .git 文件，和主仓库里记着工作树位置的
+    <主仓库>/.git/worktrees/<名字>/gitdir。最后一遍据此让主仓库把两头的绝对路径改成这里的。"""
+    found = []
+    for entry in manifest:
+        if "link" in entry:
+            continue
+        parts = PurePosixPath(entry["path"]).parts
+        if parts[-1] == ".git" or (
+            len(parts) >= 4 and parts[-1] == "gitdir" and parts[-4:-2] == (".git", "worktrees")
+        ):
+            found.append(entry["path"])
+    return found
+
+
 def plan(ws):
     guard(ws)
     final = ws.data.get("final") is True
@@ -315,7 +335,11 @@ def plan(ws):
                 "target": str(ws.root),
                 "manifest": need,
                 "direct": ws.direct_limits(),
-                "delta": {"remove": remove, "final": final},
+                "delta": {
+                    "remove": remove,
+                    "final": final,
+                    "worktrees": worktree_records(manifest),
+                },
             }
         )
     )
@@ -463,6 +487,11 @@ def apply(ws):
     # 名字先全部查完再动手：有一个不合格，整遍不做。
     doomed = [member(ws, name, final) for name in plan_record["remove"]]
     placed = {entry["path"]: member(ws, entry["path"], final) for entry in entries}
+    worktrees = plan_record.get("worktrees") or []
+    if not isinstance(worktrees, list):
+        raise ws.error("迁移清单或归属发生变化")
+    for name in worktrees:
+        member(ws, name, False)
     ready, skipped = [], 0
     for entry in entries:
         if "link" in entry:
@@ -523,5 +552,64 @@ def apply(ws):
         os.close(root)
     if final:
         ws.init()
+        # git worktree 两头记的都是源节点的绝对路径：与整包复制一样让主仓库改成这里的
+        # （开发模式的 .coreman-worktrees/ 和员工自己建的都算）。尽力而为，修不了不影响同步结果。
+        ws.repair_worktrees([{"path": name} for name in worktrees])
     shutil.rmtree(stage, ignore_errors=True)
     return {"applied": len(ready), "removed": removed, "skipped": skipped}
+
+
+def skills(ws):
+    """这些技能的文件在不在本目录里。Git 型看 .agents/skills/<名字>/SKILL.md，MCP 型看 .mcp.json
+    里有没有这个服务。只读；逐级打开，路径上有链接的一律算不在（让平台照旧重装）。"""
+    guard(ws)
+    wanted = ws.data.get("skills")
+    if not isinstance(wanted, list) or len(wanted) > MAX_SKILLS:
+        raise ws.error("技能列表无效")
+    asked = []
+    for item in wanted:
+        if not isinstance(item, dict):
+            raise ws.error("技能列表无效")
+        key, name, kind = item.get("id"), item.get("name"), item.get("kind")
+        server = item.get("server", name)
+        if (
+            not isinstance(key, str)
+            or not SKILL_KEY.fullmatch(key)
+            or kind not in ("git", "mcp")
+            or not all(isinstance(v, str) and SKILL_NAME.fullmatch(v) for v in (name, server))
+        ):
+            raise ws.error("技能列表无效")
+        asked.append((key, name, kind, server))
+    try:
+        root = open_root(ws)
+    except ws.error:
+        # 不是本员工的目录：一个都不报，平台照旧全部重装。
+        return {"present": []}
+    servers, present = None, []
+    try:
+        for key, name, kind, server in asked:
+            if kind == "git":
+                found = False
+                try:
+                    parent = open_parent(root, (".agents", "skills", name, "SKILL.md"))
+                except OSError:
+                    parent = None
+                if parent is not None:
+                    try:
+                        info = os.stat("SKILL.md", dir_fd=parent, follow_symlinks=False)
+                        found = stat.S_ISREG(info.st_mode)
+                    except OSError:
+                        pass
+                    finally:
+                        os.close(parent)
+            else:
+                if servers is None:
+                    config = parse_object(read_at(root, ".mcp.json", MCP_CONFIG_LIMIT))
+                    servers = config.get("mcpServers")
+                    servers = servers if isinstance(servers, dict) else {}
+                found = isinstance(servers.get(server), dict)
+            if found:
+                present.append(key)
+    finally:
+        os.close(root)
+    return {"present": present}

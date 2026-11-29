@@ -1579,6 +1579,12 @@ class Workspace:
             return {"removed": True}
         raise self.error("迁移参数无效")
 
+    def skills(self):
+        """换机后这些技能的文件在不在本目录里（在的不用重装）。"""
+        from . import delta
+
+        return delta.skills(self)
+
     def install(self, files, replace=False):
         if self.root.exists() and not replace:
             names = [p.name for p in self.root.iterdir()]
@@ -1840,6 +1846,7 @@ class Workspace:
             "probe",
             "remove",
             "delta",
+            "skills",
         }:
             raise self.error("不支持的工作区操作")
         try:

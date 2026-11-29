@@ -406,3 +406,36 @@ async def test_node_without_the_directory_primitives_stays_out_of_state_mirrorin
     monkeypatch.setattr(state_mirror, "SUPPORTED", False)
     await healing_daemon.discover()
     assert healing_daemon.capabilities["claude"]["state_mirror_v1"] is False
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex", "opencode", "antigravity"])
+async def test_delta_sync_capability_is_declared_by_the_daemon_for_every_backend(
+    healing_daemon, monkeypatch, provider
+):
+    """增量同步是守护进程自己的能力，只跟工作目录有关，四种后端都一样。"""
+    declare_capabilities(healing_daemon, monkeypatch, provider, {})
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities[provider]["workspace_delta_v1"] is True
+
+
+async def test_ping_of_a_daemon_instance_reports_delta_sync(healing_daemon):
+    await healing_daemon.discover()
+    assert healing_daemon.agents["claude"].dispatch({"type": "ping"})["workspace_delta"] == 1
+
+
+@pytest.mark.parametrize("reason", ["assistant-only", "switched-off", "no-primitives"])
+async def test_node_can_stay_out_of_delta_sync(healing_daemon, monkeypatch, reason):
+    # 助理专用实例不碰目录里的东西；config.json 里 workspace_delta 为 false 的节点由运维排除在外；
+    # 缺少按目录描述符操作接口的平台上不做。
+    from runtime_daemon import delta
+
+    if reason == "assistant-only":
+        healing_daemon.assistant_only = True
+    elif reason == "switched-off":
+        healing_daemon.config["workspace_delta"] = False
+    else:
+        monkeypatch.setattr(delta, "SUPPORTED", False)
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["workspace_delta_v1"] is False
+    assert healing_daemon.agents["claude"].dispatch({"type": "ping"})["workspace_delta"] == 0
+    assert healing_daemon.agents["claude"].delta_sync is False
