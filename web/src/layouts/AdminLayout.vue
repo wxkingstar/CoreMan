@@ -56,7 +56,8 @@ const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
 const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, relays: Connection, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
 const groups = [
-  { key: 'collaboration', keys: ['bots', 'workTasks', 'batches', 'skills', 'cron', 'chatLogs', 'myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
+  { key: 'collaboration', keys: ['bots', 'workTasks', 'batches', 'skills', 'cron', 'chatLogs'] },
+  { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
   { key: 'governance', keys: ['statistics', 'skillApprovals', 'announcements', 'audit'] },
   { key: 'platform', keys: ['relays', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },
 ]
@@ -258,13 +259,17 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
 <style scoped>
 .layout { min-height: 100vh; }
 .aside { position: sticky; top: 0; height: 100vh; overflow-y: auto; border-right: 1px solid var(--cm-border); background: var(--cm-surface); padding: 24px 12px 12px; flex-shrink: 0; }
-.brand { display: flex; align-items: center; gap: 12px; padding: 0 12px 28px; color: var(--cm-text); font-size: 21px; font-weight: 700; text-decoration: none; }
+.brand { display: flex; align-items: center; gap: 12px; padding: 0 12px 20px; color: var(--cm-text); font-size: 21px; font-weight: 700; text-decoration: none; }
 .brand small { display: block; font-size: 11px; font-weight: 400; color: var(--cm-muted); letter-spacing: 1px; }
 .el-menu { border: 0; background: transparent; }
-:deep(.el-menu-item), :deep(.el-sub-menu__title) { height: 44px; border-radius: 7px; padding-left: 12px !important; margin-bottom: 3px; }
+:deep(.el-menu-item), :deep(.el-sub-menu__title) { position: relative; height: 38px; line-height: 38px; border-radius: 7px; padding-left: 12px !important; margin-bottom: 2px; font-size: 14px; }
+:deep(.el-menu-item .el-icon), :deep(.el-sub-menu__title .el-icon) { color: var(--cm-muted); }
 :deep(.el-menu-item.is-active) { background: var(--cm-brand-soft); font-weight: 600; }
-:deep(.el-menu-item-group__title) { padding: 22px 12px 10px; font-size: 11px; letter-spacing: 1px; color: var(--cm-muted); }
-:deep(.el-sub-menu .el-menu-item) { min-width: 0; padding-left: 42px !important; font-size: 13px; }
+:deep(.el-menu-item.is-active .el-icon) { color: var(--el-color-primary); }
+:deep(.el-menu-item.is-active)::before { content: ''; position: absolute; left: 0; top: 9px; bottom: 9px; width: 3px; border-radius: 0 3px 3px 0; background: var(--el-color-primary); }
+:deep(.el-menu-item-group) { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--cm-border); }
+:deep(.el-menu-item-group__title) { padding: 2px 12px 6px; font-size: 12px; font-weight: 600; letter-spacing: .5px; line-height: 18px; color: var(--cm-text); opacity: .62; }
+:deep(.el-sub-menu .el-menu-item) { min-width: 0; height: 34px; line-height: 34px; padding-left: 42px !important; font-size: 13px; }
 .aside-footer { border-top: 1px solid var(--cm-border); padding: 16px 12px 4px; margin-top: 24px; color: var(--cm-muted); font-size: 12px; }
 .main-shell { min-width: 0; display: flex; flex-direction: column; }
 .header { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 72px; padding: 0 28px; border-bottom: 1px solid var(--cm-border); background: var(--cm-surface); }
