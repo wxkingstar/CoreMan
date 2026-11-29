@@ -219,6 +219,8 @@ class Agent:
         # 驱动按会话存的附件与用量基线（<sessions_dir>/<会话>/）；不在守护进程里跑时为空。
         self.sessions_dir = sessions_dir
         self.digests: dict = {}
+        # 增量同步两遍之间免去重算的哈希缓存：单独一份，普通读取按小上限清缓存时不受牵连。
+        self.delta_digests: dict = {}
         # 局域网直连换机（runtime_daemon/direct_transfer.py）；守护进程按 config.json 配置。
         self.direct = None
         self.git_hosts = set(git_hosts)

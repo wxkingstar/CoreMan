@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import configparser
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -385,6 +386,103 @@ def cached_digest(cache, path, limit=None):
             cache.clear()
         cache[key] = digest(path)
     return cache[key]
+
+
+# 增量同步读工作目录里的内容：每一级目录都不跟随链接打开，文件不在 FIFO、设备上等待。
+NOFOLLOW_DIR = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+NOFOLLOW_READ = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def open_dirs_at(root, parts):
+    """从目录描述符 root 起逐级打开 parts（每一级不跟随链接、必须是目录），返回最后一级的
+    描述符（parts 为空时是 root 的副本）。哪一级是链接、不是目录或不在了都抛 OSError。"""
+    fd = os.dup(root)
+    try:
+        for part in parts:
+            child = os.open(part, NOFOLLOW_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_regular_at(parent, name):
+    """parent 下的一个普通文件，只读打开（不跟随链接、不在管道上等）：返回 (描述符, fstat)。
+    不是普通文件抛 OSError。"""
+    fd = os.open(name, NOFOLLOW_READ, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+def hash_fd(fd, size):
+    """从描述符读满 size 字节算哈希；读到的比 size 少或多（文件在途中变了）都抛 OSError。"""
+    h, left = hashlib.sha256(), size
+    while left:
+        chunk = os.read(fd, min(CHUNK, left))
+        if not chunk:
+            raise OSError(errno.EIO, "file shrank while hashing")
+        h.update(chunk)
+        left -= len(chunk)
+    if os.read(fd, 1):
+        raise OSError(errno.EIO, "file grew while hashing")
+    return h.hexdigest()
+
+
+def delta_digest(cache, path, info, fd):
+    """增量同步自己的哈希缓存（Agent.delta_digests，与普通读取的缓存分开）：按 inode、大小、
+    修改时间与 ctime 缓存（原地改写再把修改时间改回去，ctime 也会变）。超过上限整个清掉。"""
+    key = (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if key not in cache:
+        if len(cache) > DELTA_DIGEST_LIMIT:
+            cache.clear()
+        cache[key] = hash_fd(fd, info.st_size)
+    return cache[key]
+
+
+class DirChain:
+    """增量同步列清单时用：从工作目录根起逐级不跟随链接打开目录，同一时刻只开着当前这一级。"""
+
+    def __init__(self, root):
+        self.root = os.open(root, NOFOLLOW_DIR)
+        self.parts, self.fd = None, None
+
+    def folder(self, parts):
+        if parts != self.parts:
+            self.release()
+            self.fd = open_dirs_at(self.root, parts)
+            self.parts = parts
+        return self.fd
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.parts, self.fd = None, None
+
+    def close(self):
+        self.release()
+        os.close(self.root)
+
+
+def raise_walk_error(exc):
+    raise exc
 
 
 class HashingReader:
@@ -942,7 +1040,18 @@ class Workspace:
 
         git=True 时，有远端、能在目标节点重新克隆的仓库只带描述（远端、分支、未推送提交的 bundle），
         仓库里与 HEAD 一致的已跟踪文件不进清单，由目标节点克隆还原；expand 里的仓库仍整仓复制。
+
+        增量同步（delta）时文件内容只经从工作目录根起逐级不跟随链接打开的描述符读（见 DirChain）：
+        大小、权限、修改时间与哈希都取自同一个描述符。
         """
+        chain = DirChain(self.root) if self.delta_mode else None
+        try:
+            return self.list_files(chain)
+        finally:
+            if chain is not None:
+                chain.close()
+
+    def list_files(self, chain):
         git_aware = self.data.get("git") is True and not self.delta_mode
         expand = self.data.get("expand") or []
         if not isinstance(expand, list):
@@ -950,7 +1059,10 @@ class Workspace:
         manifest, excluded, total = [], [], 0
         repos, descriptors = {}, []
         max_files, max_total = self.limits()
-        for parent, dirs, files in os.walk(self.root, followlinks=False):
+        tolerant = self.delta_mode and self.data.get("tolerant") is True
+        # 增量同步的严格一遍：列不了的目录不能悄悄漏掉（最后一遍会把它当成源上没有、在目标删掉）。
+        onerror = raise_walk_error if self.delta_mode and not tolerant else None
+        for parent, dirs, files in os.walk(self.root, followlinks=False, onerror=onerror):
             here = Path(parent)
             rel_dir = here.relative_to(self.root).as_posix()
             rel_dir = "" if rel_dir == "." else rel_dir
@@ -992,23 +1104,21 @@ class Workspace:
                     manifest.append({"path": rel, "link": link})
                 elif path.is_file():
                     try:
-                        size = path.stat().st_size
-                        entry = {
-                            "path": rel,
-                            "size": size,
-                            "hash": cached_digest(
-                                self.agent.digests,
-                                path,
-                                DELTA_DIGEST_LIMIT if self.delta_mode else None,
-                            ),
-                            "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
-                            # 修改时间只随增量同步的清单带着（给人排查用），判断一律看哈希。
-                            **({"mtime": int(path.stat().st_mtime)} if self.delta_mode else {}),
-                        }
+                        if chain is not None:
+                            entry = self.listed_file(chain, rel_dir, name, path, rel)
+                            size = entry["size"]
+                        else:
+                            size = path.stat().st_size
+                            entry = {
+                                "path": rel,
+                                "size": size,
+                                "hash": cached_digest(self.agent.digests, path),
+                                "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
+                            }
                     except OSError:
-                        # 预同步（增量同步带 tolerant）时员工还在干活：列出来之后才删掉、挪走的
-                        # 文件跳过，隔离之后那一遍再看。别的时候照旧报错。
-                        if not (self.delta_mode and self.data.get("tolerant") is True):
+                        # 预同步（增量同步带 tolerant）时员工还在干活：列出来之后才删掉、挪走、换成
+                        # 管道或链接的文件跳过，隔离之后那一遍再看。别的时候照旧报错。
+                        if not tolerant:
                             raise
                         continue
                     total += size
@@ -1038,6 +1148,23 @@ class Workspace:
                 result["total_size"] = total + found[1]
             result["state_included"] = found is not None
         return result
+
+    def listed_file(self, chain, rel_dir, name, path, rel):
+        """增量同步清单里的一个文件：一个描述符（逐级不跟随链接打开、只认普通文件）给出全部信息。
+        打不开、不是普通文件、算哈希途中变长变短都抛 OSError。"""
+        folder = chain.folder(PurePosixPath(rel_dir).parts if rel_dir else ())
+        fd, info = open_regular_at(folder, name)
+        try:
+            return {
+                "path": rel,
+                "size": info.st_size,
+                "hash": delta_digest(self.agent.delta_digests, path, info, fd),
+                "mode": stat.S_IMODE(info.st_mode) & 0o777,
+                # 修改时间只随增量同步的清单带着（给人排查用），判断一律看哈希。
+                "mtime": int(info.st_mtime),
+            }
+        finally:
+            os.close(fd)
 
     def state_files(self, files_left, bytes_left):
         """会话状态镜像（.coreman-state/）里随换机带走的文件：(清单项, 总大小)。不带时返回 None：
@@ -1472,7 +1599,29 @@ class Workspace:
                 return state_mirror.open_transfer_file(self.root, rel)
             except OSError as exc:
                 raise self.error("源文件在复制时发生变化，请重试") from exc
-        return self.path(rel, transfer=True).open("rb")
+        path = self.path(rel, transfer=True)
+        if self.delta_mode:
+            # 增量同步：与列清单一样从工作目录根起逐级不跟随链接打开。
+            parts = PurePosixPath(rel).parts
+            root = os.open(self.root, NOFOLLOW_DIR)
+            try:
+                folder = open_dirs_at(root, parts[:-1])
+            finally:
+                os.close(root)
+            try:
+                fd, _ = open_regular_at(folder, parts[-1])
+            finally:
+                os.close(folder)
+        else:
+            # 不跟随最后一级的链接、不在管道上等：导出之后被换掉的文件打开失败，不会卡住打包。
+            fd = os.open(path, NOFOLLOW_READ)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+        return os.fdopen(fd, "rb")
 
     def unpack(self):
         """目标节点整包换机：按顺序接收压缩包，收齐后核对大小与哈希，只按清单解出普通文件。

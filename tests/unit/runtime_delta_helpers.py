@@ -3,6 +3,7 @@
 import base64
 import os
 import subprocess
+import threading
 import uuid
 
 from runtime_daemon.agent import Agent
@@ -96,6 +97,40 @@ def sync(agent, source, target, *, final=True, tolerant=False, between=None, **f
         agent, "delta", target, action="apply", transfer_id=transfer, final=final, **flags
     )
     return planned, applied
+
+
+def bounded(fn, *, release=None, timeout=5.0):
+    """在线程里跑 fn，最多等 timeout 秒：卡住的调用让测试失败，而不是让整个测试集挂住。
+
+    返回 {"result": ...} 或 {"error": 异常}。卡住时先调 release()（例如打开管道的写端）放开它，
+    再断言失败。
+    """
+    box = {}
+
+    def go():
+        try:
+            box["result"] = fn()
+        except BaseException as exc:  # noqa: BLE001 — 交给调用方断言
+            box["error"] = exc
+
+    thread = threading.Thread(target=go, daemon=True)
+    thread.start()
+    thread.join(timeout)
+    hung = thread.is_alive()
+    if hung and release is not None:
+        release()
+        thread.join(timeout)
+    assert not hung, "调用卡住了"
+    return box
+
+
+def open_fifo_writer(path):
+    """放开卡在读一个管道上的调用：打开写端再关上，读的一方读到文件尾。没人在读时什么都不做。"""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+    except OSError:
+        return
+    os.close(fd)
 
 
 def snapshot(folder):

@@ -1,5 +1,7 @@
 """增量同步（源节点一侧）：workspace-export 带 delta 时的清单。"""
 
+import os
+
 import pytest
 
 import runtime_daemon.workspace as workspace_module
@@ -120,13 +122,21 @@ def test_delta_export_carries_the_session_mirror_exactly_as_the_full_copy_does(
 def test_presync_export_skips_a_file_that_vanishes_while_listing(agent, source, monkeypatch):
     """预同步时员工还在干活：列出来之后才删掉的文件不让整个清单失败。别的时候照旧报错。"""
     real = workspace_module.digest
+    real_open = workspace_module.open_regular_at
 
     def vanish(path):
         if path.name == "a.md":
             path.unlink()
         return real(path)
 
+    def vanish_at(parent, name):
+        # 增量同步按描述符读：在打开之前删掉。
+        if name == "a.md":
+            os.unlink(name, dir_fd=parent)
+        return real_open(parent, name)
+
     monkeypatch.setattr(workspace_module, "digest", vanish)
+    monkeypatch.setattr(workspace_module, "open_regular_at", vanish_at)
     agent.digests.clear()
     export = call(agent, "export", "one", delta=True, tolerant=True)
     paths = {entry["path"] for entry in export["manifest"]}
@@ -141,11 +151,15 @@ def test_presync_export_skips_a_file_that_vanishes_while_listing(agent, source, 
 
 
 def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
-    """两遍之间靠哈希缓存免重算：增量同步不按老路径那个小上限清缓存。"""
+    """两遍之间靠哈希缓存免重算：增量同步有自己的一份缓存，不按老路径那个小上限清。"""
     monkeypatch.setattr(workspace_module, "DIGEST_LIMIT", 2, raising=False)
     hashed = []
     real = workspace_module.digest
     monkeypatch.setattr(workspace_module, "digest", lambda path: hashed.append(path) or real(path))
+    real_fd = workspace_module.hash_fd
+    monkeypatch.setattr(
+        workspace_module, "hash_fd", lambda fd, size: hashed.append(fd) or real_fd(fd, size)
+    )
     # 老路径还是原来的上限：超过就整个清掉重来。
     agent.digests.clear()
     call(agent, "export", "one")
@@ -154,6 +168,6 @@ def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
     hashed.clear()
     call(agent, "export", "one", delta=True)
     first = len(hashed)
-    assert first > 3 and len(agent.digests) == first
+    assert first > 3 and len(agent.delta_digests) == first
     call(agent, "export", "one", delta=True)
     assert len(hashed) == first  # 第二遍一个都不用重算

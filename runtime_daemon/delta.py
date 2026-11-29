@@ -23,7 +23,6 @@ final 不为真的是预同步（员工还在源节点上干活）：只增不�
 from __future__ import annotations
 
 import errno
-import hashlib
 import json
 import os
 import re
@@ -32,13 +31,12 @@ import stat
 from pathlib import PurePosixPath
 
 from .workspace import (
-    CHUNK,
-    DELTA_DIGEST_LIMIT,
     DIRECT_MAX_FILES,
     MARKER,
     MARKER_LIMIT,
     MEMORY_DIR,
     STATE_DIR,
+    delta_digest,
     digest,
     forbidden,
     marker_data,
@@ -162,8 +160,8 @@ def open_parent(root, parts, *, create=False, private=False):
 
 
 def hash_at(ws, parent, name, rel):
-    """parent 下一个普通文件的哈希，按 inode、大小与修改时间缓存（与导出清单共用一份缓存）。
-    打不开、不是普通文件返回 None。"""
+    """parent 下一个普通文件的哈希，按 inode、大小、修改时间与 ctime 缓存（与导出清单共用增量
+    同步自己的那份缓存）。打不开、不是普通文件、读的途中变长变短都返回 None。"""
     try:
         fd = os.open(name, READ_FLAGS, dir_fd=parent)
     except OSError:
@@ -172,16 +170,7 @@ def hash_at(ws, parent, name, rel):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             return None
-        cache = ws.agent.digests
-        key = (str(ws.root / rel), info.st_ino, info.st_size, info.st_mtime_ns)
-        if key not in cache:
-            if len(cache) > DELTA_DIGEST_LIMIT:
-                cache.clear()
-            h = hashlib.sha256()
-            while chunk := os.read(fd, CHUNK):
-                h.update(chunk)
-            cache[key] = h.hexdigest()
-        return cache[key]
+        return delta_digest(ws.agent.delta_digests, ws.root / rel, info, fd)
     except OSError:
         return None
     finally:
