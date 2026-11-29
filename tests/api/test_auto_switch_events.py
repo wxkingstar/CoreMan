@@ -191,3 +191,93 @@ async def test_opencode_account_keys_never_leave_the_api_or_cli(
     for text in (body, out):
         assert "opencode-go" in text
         assert "#" not in text and f"{node.id}:" not in text
+
+
+async def test_events_filter_by_until_and_trigger(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await seed_events(db_session)
+    await login_as(client, db_session, role="platform_admin", login_name="ops")
+
+    async def outcomes(**params: str) -> list[str]:
+        r = await client.get(URL, params=params)
+        assert r.status_code == 200, r.text
+        return [item["outcome"] for item in r.json()["data"]["items"]]
+
+    an_hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    assert await outcomes(until=an_hour_ago) == ["observed"]
+    three_hours_ago = (datetime.now(UTC) - timedelta(hours=3)).isoformat()
+    assert await outcomes(since=three_hours_ago, until=an_hour_ago) == ["observed"]
+    assert await outcomes(trigger="pre_turn") == ["failed"]
+    assert await outcomes(trigger="limit_hit") == ["observed"]
+    assert await outcomes(trigger="manual_evacuate") == []
+    assert (await client.get(URL, params={"trigger": "nope"})).status_code == 422
+
+
+async def test_gates_show_the_mode_and_the_other_switches(
+    app, client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from pydantic import SecretStr
+
+    gates = f"{URL}/gates"
+    await login_as(client, db_session, role="member", login_name="bob")
+    assert (await client.get(gates)).status_code == 403
+    await login_as(client, db_session, role="ai_committee", login_name="amy")
+    r = await client.get(gates)
+    assert r.status_code == 200, r.text
+    # 什么都没设过：档位是默认的「只记录」，其余都关着，也没配摘要模型。
+    assert r.json()["data"] == {
+        "auto_switch_mode": "observe",
+        "session_state_mirror": "off",
+        "workspace_delta_sync": "off",
+        "workspace_env_carry": "off",
+        "handoff_summary": False,
+    }
+    store = app.state.settings_store
+    await store.set("auto_switch_mode", "on")
+    await store.set("workspace_delta_sync", "on")
+    # 库里是认不出的值时按关着显示。
+    await store.set("session_state_mirror", "maybe")
+    # 摘要模型的三项配置缺一项都算没配。
+    cfg = app.state.settings
+    cfg.handoff_summary_base_url = "https://llm.example.com/v1"
+    cfg.handoff_summary_model = "demo-model"
+    assert (await client.get(gates)).json()["data"]["handoff_summary"] is False
+    cfg.handoff_summary_api_key = SecretStr("k")
+    data = (await client.get(gates)).json()["data"]
+    assert data == {
+        "auto_switch_mode": "on",
+        "session_state_mirror": "off",
+        "workspace_delta_sync": "on",
+        "workspace_env_carry": "off",
+        "handoff_summary": True,
+    }
+
+
+async def test_cli_filters_by_until_and_trigger_and_shows_the_gates(
+    app,
+    cli,  # type: ignore[no-untyped-def]  # noqa: F811
+    db_session: AsyncSession,
+) -> None:
+    await seed_events(db_session)
+    await add_user(db_session, "ops", "platform_admin")
+    an_hour_ago = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+    code, out, err = await cli("bots", "auto-switch-log", "--until", an_hour_ago, "--as", "ops")
+    assert code == 0, err
+    lines = out.strip().splitlines()
+    assert len(lines) == 2 and "轮中撞限" in lines[1]
+    code, out, err = await cli(
+        "bots", "auto-switch-log", "--trigger", "manual_evacuate", "--as", "ops"
+    )
+    assert code == 0 and "没有符合条件的自动切换记录" in out
+    await app.state.settings_store.set("workspace_delta_sync", "on")
+    code, out, err = await cli("bots", "auto-switch-log", "--gates", "--as", "ops")
+    assert code == 0, err
+    rows = {line.split()[0]: line.split()[1] for line in out.strip().splitlines()[1:]}
+    assert rows == {
+        "自动切换档位": "只记录",
+        "会话状态镜像": "关",
+        "跨存储增量同步": "开",
+        "依赖目录跟着走": "关",
+        "跨底座接续摘要": "未配置",
+    }
