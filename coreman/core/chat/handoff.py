@@ -15,11 +15,21 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.assistants.records import is_assistant
+from coreman.core.chat import redaction, sessions, tool_trace
+from coreman.core.chat.session_carry import clip
 from coreman.core.config import Settings
+from coreman.core.db.models import CHAT_LOG_RUNNING, Bot, ChatLog, ChatSession
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -122,3 +132,170 @@ def from_settings(cfg: Settings) -> Summarizer | None:
 def usable(summary: str) -> bool:
     """返回的内容像不像一份摘要：六个小节标题里至少出现四个。"""
     return sum(title in summary for title in SECTIONS) >= MIN_SECTIONS
+
+
+# 只给最近还在用的会话写：这么久没说过话的不写（按部署的会话有效期已经过期的也不写：开轮时
+# 它会换新，写了也用不上）。
+ACTIVE_WITHIN = timedelta(days=3)
+# 沿革里不足这么多轮的不写：原文本来就短，直接带原文。
+MIN_TURNS = 3
+# 每个会话取最近这么多轮；整份输入超过 MAX_INPUT 个字符时丢最早的。
+MAX_TURNS = 60
+MAX_INPUT = 60000
+MAX_MESSAGE = 4000
+MAX_REPLY = 6000
+MAX_SUMMARY = 6000
+# 每轮的轨迹最多写这么多次调用（取最后的）。
+TRACE_CALLS = 30
+# 摘要接口没给出回答（超时、连不上、报错）之后，这个进程这么久之内不再问它：接口出了问题时，
+# 不让换过去的每个会话都先白等一次。
+BREAK_SECONDS = 300.0
+_clock = time.monotonic
+_paused_until = 0.0
+
+# 返回的摘要里不能留着会被当成本轮块边界的写法。
+_MARKERS = re.compile(
+    r"</?\s*(?:handoff_summary|previous_conversation)\s*>|\[/?SYS_[A-Z]+:[^\]\n]*\]",
+    re.IGNORECASE,
+)
+
+
+def _turn(row: ChatLog) -> str:
+    speaker = row.user_name or row.user_login or "用户"
+    lines = []
+    if row.message_content:
+        lines.append(f"{speaker}：{clip(row.message_content, MAX_MESSAGE)}")
+    done = tool_trace.render(row.tool_trace, last=TRACE_CALLS)
+    if done:
+        lines.append(f"操作：{done}")
+    if row.response_content:
+        lines.append(f"员工：{clip(row.response_content, MAX_REPLY)}")
+    if row.status not in ("success", "ask_user"):
+        lines.append(f"（这一轮没有完成：{row.error_code or row.status}）")
+    return "\n".join(lines)
+
+
+async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
+    """这个会话交给摘要模型的记录：沿革里各个 relay 会话的轮次，按时间顺序，超长丢最早的。
+
+    轮次不足 MIN_TURNS、或其中有只给本人看的轮次（挂了本人工具的私聊、单人群、助理调度来的一轮）
+    时返回 None：这个会话不生成摘要，照旧带原文。调用方保证不是个人助理的会话（助理的正文在库里
+    是密文，这里不还原、也不该读）。
+    """
+    ids = [row.relay_session_id]
+    for entry in row.lineage or []:
+        try:
+            ids.append(uuid.UUID(str(entry.get("id"))))
+        except (AttributeError, ValueError):
+            continue
+    logs = (
+        await session.scalars(
+            select(ChatLog)
+            .where(
+                ChatLog.bot_id == row.bot_id,
+                ChatLog.session_key == row.session_key,
+                ChatLog.relay_session_id.in_(ids),
+                ChatLog.status != CHAT_LOG_RUNNING,
+            )
+            .order_by(ChatLog.request_at.desc())
+            .limit(MAX_TURNS)
+        )
+    ).all()
+    if any(item.private for item in logs):
+        return None
+    turns: list[str] = []
+    total = 0
+    for item in logs:
+        if not (item.message_content or item.response_content):
+            continue
+        text = _turn(item)
+        if total + len(text) > MAX_INPUT:
+            break
+        total += len(text)
+        turns.append(text)
+    if len(turns) < MIN_TURNS:
+        return None
+    body = "\n\n".join(f"【第 {n} 轮】\n{text}" for n, text in enumerate(reversed(turns), 1))
+    # 各轮入库时已按当轮的凭据过滤过；整份发出去之前再过一遍闸门。
+    return redaction.redact(body, frozenset())
+
+
+def clean(summary: str | None) -> str | None:
+    """把接口返回的内容收拾成能放进提示词的摘要；不像一份摘要的返回 None。
+
+    它是外部接口写的，依据的又是对话里谁都能写进去的文字：过出站闸门，去掉会被当成本轮块边界
+    的标签，限长；六个小节凑不够的不用。
+    """
+    text = _MARKERS.sub("", redaction.redact((summary or "").strip(), frozenset()) or "")
+    if not usable(text):
+        return None
+    return clip(text, MAX_SUMMARY)
+
+
+async def ensure(
+    factory: async_sessionmaker[AsyncSession],
+    summarizer: Summarizer,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    ttl_hours: int,
+) -> str:
+    """这个会话键换到了另一种底座、还在等首轮的文字续接、还没试过写摘要：现在写。
+
+    开轮之前调用，调用方不能持有任何锁、不能开着事务：这里要等外部接口，最长 TIMEOUT_SECONDS。
+    自己开短事务读、写。`ttl_hours` 是部署的会话有效期（`session_ttl_hours`）。返回做了什么
+    （只用于日志与测试）：
+
+    - `none`：用不着（没换底座、原生会话带过来了、已经写过或试过、会话太久没用或已过期、
+      个人助理）。
+    - `paused`：摘要接口刚出过问题，暂时不问；这一轮带原文，之后的轮次还可以再试。
+    - `skipped`：这个会话不写（不足 MIN_TURNS 轮、有只给本人看的轮次），记下试过了。
+    - `failed`：接口没给出回答；记下试过了，并暂停 BREAK_SECONDS。
+    - `unusable`：接口的回答不像一份摘要；记下试过了。
+    - `written`：写成了。
+    - `stale`：等的工夫会话键换了 relay 会话，没写。
+    """
+    global _paused_until
+    if _clock() < _paused_until:
+        return "paused"
+    idle_limit = min(ACTIVE_WITHIN, timedelta(hours=ttl_hours))
+    async with factory() as session:
+        bot = await session.get(Bot, bot_id)
+        row = await session.get(ChatSession, (bot_id, session_key))
+        target = sessions.handoff_target(row)
+        if (
+            bot is None
+            or is_assistant(bot)
+            or row is None
+            or target is None
+            or sessions.handoff_tried(row)
+            or row.last_active_at < datetime.now(UTC) - idle_limit
+        ):
+            return "none"
+        relay_session_id = row.relay_session_id
+        text = await transcript(session, row)
+    # 到这里已经没有打开的事务：等外部接口期间不占数据库连接，也不持有任何锁。
+    outcome, summary = "skipped", None
+    if text:
+        try:
+            raw = await asyncio.wait_for(summarizer.summarize(text), TIMEOUT_SECONDS)
+        except Exception as exc:  # noqa: BLE001 摘要只是锦上添花，出什么错都按没写成算
+            log.info("handoff_summary_error", error=type(exc).__name__)
+            raw = None
+        if raw is None:
+            outcome = "failed"
+            _paused_until = _clock() + BREAK_SECONDS
+        else:
+            summary = clean(raw)
+            outcome = "written" if summary else "unusable"
+    async with factory() as session:
+        noted = await sessions.note_handoff(
+            session,
+            bot_id=bot_id,
+            session_key=session_key,
+            relay_session_id=relay_session_id,
+            target=target,
+            summary=summary,
+        )
+        await session.commit()
+    return outcome if noted else "stale"
