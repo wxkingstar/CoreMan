@@ -290,15 +290,18 @@ async def _try_seat(
     candidate: Candidate,
     plan: list[Candidate],
     now: datetime,
-) -> bool:
-    """换到这个席位；成功返回 True。失败时绑定和当前席位都没变，记一条原因。调用方持有席位锁，
-    `candidate` 出自拿到锁之后重新排的方案（席位的登录状态来自心跳，最多旧一分钟：节点说这个
-    席位不能用时按失败记，接着试下一个）。"""
+) -> Literal["seat", "failed", "moved"]:
+    """换到这个席位；成功返回 `seat`。失败（`failed`）时绑定和当前席位都没变，记一条原因。员工
+    已经被别的轮次换走（只有这一条不成立）时返回 `moved`，什么都不记，与 `_try_relay` 同义。
+    调用方持有席位锁，`candidate` 出自拿到锁之后重新排的方案（席位的登录状态来自心跳，最多旧
+    一分钟：节点说这个席位不能用时按失败记，接着试下一个）。"""
     started = time.monotonic()
     assert candidate.seat_id is not None
     try:
         async with factory() as session:
             bot = await session.get(Bot, bot_id, populate_existing=True)
+            if bot is not None and _moved(bot, origin):
+                return "moved"
             if (
                 bot is None
                 or not auto_switch.plannable(bot)
@@ -361,9 +364,9 @@ async def _try_seat(
             started=started,
             now=now,
         )
-        return False
+        return "failed"
     log.info("auto_switch_seat", bot_id=str(bot_id), seat=candidate.seat_id)
-    return True
+    return "seat"
 
 
 def _moved(bot: Bot, origin: Origin) -> bool:
@@ -383,6 +386,7 @@ async def _try_relay(
     plan: list[Candidate],
     hit: bool,
     now: datetime,
+    probed: bool = False,
 ) -> Literal["queued", "in_flight", "failed", "off", "moved"]:
     """排一个换到这个实例的后台切换作业（与管理台的切换同一个处理器，载荷 origin=auto）。
 
@@ -391,7 +395,8 @@ async def _try_relay(
     （档位还是 on、没有切换在进行、还在原来的实例上、还能切换、创建人账号还在用）。反过来
     先锁员工再取节点锁，会与管理台同时切换同一位员工时互相等死。数据库报错（死锁、锁超时）
     当作这个候选失败。已有切换在进行时不再排。员工已经被别的轮次换走（只有这一条不成立）时返回
-    `moved`，什么都不记：调用方按员工此刻的状态重新看。`hit` 记进载荷：
+    `moved`，什么都不记：调用方按员工此刻的状态重新看。`probed`：调用方刚为这个候选读过额度
+    （只改绑定的现场确认没成立），不再读第二次。`hit` 记进载荷：
     这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。作业的结论由处理器记进
     `auto_switch_events`。
     """
@@ -401,7 +406,7 @@ async def _try_relay(
             target = await session.get(RelayServer, candidate.relay_id)
             if target is None:
                 raise _Skip("目标实例已不存在")
-            if candidate.needs_probe:
+            if candidate.needs_probe and not probed:
                 node = await session.get(RuntimeNode, target.runtime_node_id)
                 seat = accounts.active_seat(node, target.model_provider)
                 await _probe(session, target, seat, cipher, now, active=True)
@@ -871,6 +876,7 @@ async def ensure_capacity(
         plan = await _fresh_plan(session, bot, now) if switches < MAX_SWITCHES else []
         node_id, provider, relay_id = relay.runtime_node_id, relay.model_provider, relay.id
     attempted = 0
+    moved = False
     if any(c.kind == "seat" for c in plan):
         try:
             async with seat_switch.guard(
@@ -895,7 +901,7 @@ async def ensure_capacity(
                     if await auto_switch.mode(store) != "on":
                         return Act("off")
                     attempted += 1
-                    if await _try_seat(
+                    tried = await _try_seat(
                         factory,
                         cipher,
                         bot_id=bot_id,
@@ -904,14 +910,18 @@ async def ensure_capacity(
                         candidate=candidate,
                         plan=plan,
                         now=now,
-                    ):
+                    )
+                    if tried == "seat":
                         return Act("seat")
+                    if tried == "moved":
+                        moved = True
+                        break
         except seat_switch.SeatSwitchBusy:
             # 别人的换席位迟迟没做完：这一轮先放回去，稍后再看。
             return Act("relay")
-    moved = False
-    for candidate in [c for c in plan if c.kind == "relay"]:
+    for candidate in [c for c in plan if c.kind == "relay" and not moved]:
         attempted += 1
+        done = None
         if candidate.rebind:
             # 看得见同一份工作目录的实例：当场改绑定，这一轮不用等。条件不成立的照旧排作业。
             # 档位被调低之后不再动手（前一个候选可能刚花了不少时间）。
@@ -950,6 +960,8 @@ async def ensure_capacity(
             plan=plan,
             hit=room.state != "exhausted",
             now=now,
+            # 只改绑定的现场确认之前已经读过这个候选的额度（`unavailable` 都在读完之后）。
+            probed=done == "unavailable",
         )
         if result == "off":
             return Act("off")

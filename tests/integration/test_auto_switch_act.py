@@ -1897,3 +1897,53 @@ async def test_database_error_while_rebinding_fails_that_candidate_and_tries_the
     assert (done.outcome, done.target_relay_id) == ("switched", far.id)
     await db_session.refresh(bot)
     assert bot.relay_server_id == far.id
+
+
+async def test_live_check_that_says_no_does_not_read_the_quota_a_second_time(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, agent = await scene(db_session, monkeypatch)
+    spare = await other_relay(
+        db_session,
+        "node-2",
+        used=None,
+        capabilities={"claude": backend(seat_quota_probe_v1=True)},
+    )
+    await db_session.commit()
+    # 探测出来不是同一份目录：照原来的方式给同一个候选排作业。
+    await mirror_ready(db_session, monkeypatch, relay, spare, found=False)
+    agent.quota = {"seven_day": {"used_percentage": 10, "resets_at": datetime.now(UTC) + SOON}}
+
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    # 额度只读了一次（读一次可能要几十秒）；作业照常排上。
+    assert agent.operations() == ["seat-quota-probe"]
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert task.payload["auto"]["candidate"]["needs_probe"] is True
+
+
+async def test_seat_switch_that_finds_the_employee_already_moved_continues_where_it_is(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com")
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    original = auto_switch_act._fresh_plan
+    calls: list[int] = []
+
+    async def then_moved(session: AsyncSession, bot_row: Bot, now: datetime) -> list:
+        found = await original(session, bot_row, now)
+        calls.append(1)
+        if len(calls) == 2:
+            # 拿到席位锁、重排方案之后，同一位员工的另一轮已经把它换到了别的实例。
+            await move_to(db_engine, bot_row.id, spare.id)
+        return found
+
+    monkeypatch.setattr(auto_switch_act, "_fresh_plan", then_moved)
+    assert await asyncio.wait_for(act(db_engine, bot), 10) == Act("healthy")
+    # 不记跳过（不会把那个席位挡上半小时）、不换席位、不排作业。
+    assert await events(db_session) == [] and agent.operations() == []
+    assert await switch_tasks(db_session) == []
