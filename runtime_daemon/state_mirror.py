@@ -397,6 +397,12 @@ def open_native(base: Path, parts) -> int:
         os.close(folder)
 
 
+def daemon_private(rel: str) -> bool:
+    """守护进程自己的文件（如恢复中途的记录）：路径里有一级以 `.coreman-` 开头。镜像不带它们，
+    清单里列了它们的恢复整个拒绝，换机也不带（workspace.forbidden 同样拒绝这类名字）。"""
+    return any(part.startswith(".coreman-") for part in PurePosixPath(rel).parts)
+
+
 def is_log(area: str, rel: str) -> bool:
     """只追加的对话记录：只有日志区域里的 *.jsonl。别的文件（工具结果、元数据、附件）整份算。"""
     return area in LOG_AREAS and rel.endswith(".jsonl")
@@ -584,11 +590,15 @@ def clean_files(
     before_remove: Callable[[], None],
     budget: Budget,
     prefix=(),
+    kept_dirs: set[tuple[str, ...]] | None = None,
 ) -> None:
-    """删掉 files/ 下清单之外的旧副本（如换了 thread 之后原来那份 rollout）。
-    超过 budget（项数或时间）抛 Unfinished：员工可能在这里放了海量文件。"""
+    """删掉 files/ 下清单之外的旧副本（如换了 thread 之后原来那份 rollout），以及清单用不到的
+    空目录（自下而上，在同一个 budget 里）。超过 budget（项数或时间）抛 Unfinished：员工可能在这里
+    放了海量文件或目录；每次都删掉一批，几次之后就清完了。"""
     if len(prefix) > MAX_DEPTH:
         return
+    if kept_dirs is None:
+        kept_dirs = {item[:depth] for item in keep for depth in range(1, len(item))}
     for entry in scan(fd):
         budget.tick()
         rel = (*prefix, entry.name)
@@ -596,9 +606,15 @@ def clean_files(
             if entry.is_dir(follow_symlinks=False):
                 child, _created = open_dir(fd, entry.name)
                 try:
-                    clean_files(child, keep, before_remove, budget, rel)
+                    clean_files(child, keep, before_remove, budget, rel, kept_dirs)
                 finally:
                     os.close(child)
+                if rel not in kept_dirs:
+                    try:
+                        os.rmdir(entry.name, dir_fd=fd)
+                    except OSError:
+                        # 还有东西（没走完，或员工放的别的）：留着，下次再看。
+                        pass
             elif rel not in keep:
                 before_remove()
                 unlink_quietly(fd, entry.name)
@@ -698,6 +714,8 @@ def mirror(
             rel = path.relative_to(bases[area]).as_posix()
         except (OSError, ValueError):
             complete = False
+            continue
+        if daemon_private(rel):
             continue
         if not stat.S_ISREG(info.st_mode):
             complete = False
@@ -978,85 +996,185 @@ def mirror_binding(folder: int, sid: str, name: str, pattern) -> tuple[str, byte
     return value, raw
 
 
-# OpenCode 导出的顶层结构：只扫括号与字符串，不建对象（导出可达几十 MB）。
-JSON_TOKEN = re.compile(rb'[\[\]{}"]')
-JSON_STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
-JSON_SCALAR = re.compile(rb"[^,}\]\s]*")
-JSON_SPACE = re.compile(rb"\s*")
+# OpenCode 导出的顶层结构：手工扫括号与字符串，不建对象、不对员工写的内容跑正则（正则的重复组
+# 会按重复次数占内存），只切出 info 那一段来解析。
+JSON_SPACE = b" \t\r\n"
+# 顶层最多这么多个键（真实导出只有 info 与 messages 两个）。
+EXPORT_KEYS_MAX = 16
+# 扫一份导出最多看这么多个括号、引号（几秒的量；超过的导出不从镜像恢复）；顶层之间的空白
+# 最多这么长。
+EXPORT_TOKENS_MAX = 2_000_000
+EXPORT_SPACE_MAX = 4096
+EXPORT_SCALAR_MAX = 64
 
 
-def skip_value(data: bytes, pos: int) -> int:
+def skip_space(data: bytes, pos: int) -> int:
+    end = min(len(data), pos + EXPORT_SPACE_MAX)
+    while pos < end and data[pos] in JSON_SPACE:
+        pos += 1
+    if pos == end and end < len(data) and data[pos] in JSON_SPACE:
+        raise ValueError("too much whitespace")
+    return pos
+
+
+def escaped(data: bytes, start: int, quote: int) -> bool:
+    """quote 处的引号前面紧挨着奇数个反斜杠（在 start 之后）：是被转义的。
+    先逐个往回看几个字节，长串反斜杠再分块往回数。"""
+    run, end = 0, quote
+    while end > start and run < 16:
+        if data[end - 1] != 0x5C:
+            return run % 2 == 1
+        run += 1
+        end -= 1
+    while end > start:
+        begin = max(start, end - 4096)
+        chunk = data[begin:end]
+        kept = len(chunk.rstrip(b"\\"))
+        run += len(chunk) - kept
+        if kept:
+            break
+        end = begin
+    return run % 2 == 1
+
+
+def skip_string(data: bytes, pos: int, tokens: Tokens) -> int:
+    """data[pos] 是开头的引号：返回结尾引号之后的位置。被转义的引号也算一个记号。"""
+    start = search = pos + 1
+    while True:
+        quote = data.find(b'"', search)
+        if quote < 0:
+            raise ValueError("unterminated string")
+        if not escaped(data, start, quote):
+            return quote + 1
+        tokens.take()
+        search = quote + 1
+
+
+class Tokens:
+    """数着看过的括号与字符串：超过 EXPORT_TOKENS_MAX 就不扫了。"""
+
+    def __init__(self) -> None:
+        self.left = EXPORT_TOKENS_MAX
+
+    def take(self) -> None:
+        self.left -= 1
+        if self.left < 0:
+            raise ValueError("export too complex")
+
+
+def skip_value(data: bytes, pos: int, tokens: Tokens) -> int:
     """data[pos:] 开头的一个 JSON 值到哪里结束（只认括号与字符串，不校验内容）。"""
     first = data[pos : pos + 1]
     if first == b'"':
-        match = JSON_STRING.match(data, pos)
-        if match is None:
-            raise ValueError("unterminated string")
-        return match.end()
+        tokens.take()
+        return skip_string(data, pos, tokens)
     if first not in (b"{", b"["):
-        return JSON_SCALAR.match(data, pos).end()  # type: ignore[union-attr]
+        end = pos
+        limit = min(len(data), pos + EXPORT_SCALAR_MAX)
+        while end < limit and data[end] not in b",}] \t\r\n":
+            end += 1
+        if end == pos or end == limit:
+            raise ValueError("bad scalar")
+        return end
+    size = len(data)
+
+    def find(token: bytes, start: int) -> int:
+        found = data.find(token, start)
+        return size if found < 0 else found
+
+    # 各种记号下一次出现的位置：每种只往前找，整份导出每种最多扫一遍。
+    marks = [b'"', b"{", b"}", b"[", b"]"]
+    nexts = [find(mark, pos) for mark in marks]
     depth = 0
     while True:
-        token = JSON_TOKEN.search(data, pos)
-        if token is None:
+        at = min(nexts)
+        if at >= size:
             raise ValueError("unterminated value")
-        if token.group() == b'"':
-            match = JSON_STRING.match(data, token.start())
-            if match is None:
-                raise ValueError("unterminated string")
-            pos = match.end()
-            continue
-        depth += 1 if token.group() in (b"{", b"[") else -1
-        pos = token.end()
-        if depth == 0:
-            return pos
+        tokens.take()
+        which = nexts.index(at)
+        if which == 0:
+            pos = skip_string(data, at, tokens)
+        else:
+            depth += 1 if which in (1, 3) else -1
+            pos = at + 1
+            if depth == 0:
+                return pos
+        for index, mark in enumerate(marks):
+            if nexts[index] < pos:
+                nexts[index] = find(mark, pos)
 
 
 def export_session(data: bytes) -> str | None:
     """OpenCode 导出（{"info": {...,"id": ...}, "messages": [...]}）里的会话 ID。
 
-    只扫顶层：顶层必须是对象、键不重复（重复时 opencode 导入认最后一个），只解析 info 那一段
-    （不超过 OPENCODE_INFO_MAX）。不像样时返回 None。
+    只扫顶层：顶层必须是对象、最多 EXPORT_KEYS_MAX 个键、键不重复（重复时 opencode 导入认最后
+    一个），只解析 info 那一段（不超过 OPENCODE_INFO_MAX）。不像样时返回 None。内存只多用 info
+    那一段与几个键名。
     """
-    pos = JSON_SPACE.match(data, 0).end()  # type: ignore[union-attr]
-    if data[pos : pos + 1] != b"{":
+    try:
+        tokens = Tokens()
+        pos = skip_space(data, 0)
+        if data[pos : pos + 1] != b"{":
+            return None
+        pos += 1
+        keys: dict[str, tuple[int, int]] = {}
+        while True:
+            pos = skip_space(data, pos)
+            if data[pos : pos + 1] == b"}":
+                break
+            if data[pos : pos + 1] != b'"' or len(keys) >= EXPORT_KEYS_MAX:
+                return None
+            end = skip_string(data, pos, tokens)
+            if end - pos > 256:
+                return None
+            name = json.loads(data[pos:end])
+            pos = skip_space(data, end)
+            if data[pos : pos + 1] != b":":
+                return None
+            start = skip_space(data, pos + 1)
+            pos = skip_value(data, start, tokens)
+            if name in keys:
+                return None
+            keys[name] = (start, pos)
+            pos = skip_space(data, pos)
+            if data[pos : pos + 1] == b",":
+                pos += 1
+            elif data[pos : pos + 1] != b"}":
+                return None
+        if skip_space(data, pos + 1) != len(data) or "info" not in keys:
+            return None
+        start, end = keys["info"]
+        if end - start > OPENCODE_INFO_MAX:
+            return None
+        header = json.loads(data[start:end])
+    except JSON_ERRORS:
         return None
-    pos += 1
-    keys: dict[str, tuple[int, int]] = {}
-    while True:
-        pos = JSON_SPACE.match(data, pos).end()  # type: ignore[union-attr]
-        if data[pos : pos + 1] == b"}":
-            break
-        key = JSON_STRING.match(data, pos)
-        if key is None:
-            return None
-        name = json.loads(key.group())
-        pos = JSON_SPACE.match(data, key.end()).end()  # type: ignore[union-attr]
-        if data[pos : pos + 1] != b":":
-            return None
-        start = JSON_SPACE.match(data, pos + 1).end()  # type: ignore[union-attr]
-        pos = skip_value(data, start)
-        if name in keys:
-            return None
-        keys[name] = (start, pos)
-        pos = JSON_SPACE.match(data, pos).end()  # type: ignore[union-attr]
-        if data[pos : pos + 1] == b",":
-            pos += 1
-        elif data[pos : pos + 1] != b"}":
-            return None
-    if data[pos + 1 :].strip() or "info" not in keys:
-        return None
-    start, end = keys["info"]
-    if end - start > OPENCODE_INFO_MAX:
-        return None
-    header = json.loads(data[start:end])
     value = header.get("id") if isinstance(header, dict) else None
     return value if isinstance(value, str) else None
 
 
+# 真 CLI 找不到会话时 stderr 上的那一行（去掉颜色）与退出码：与驱动认的一样（见 relay-opencode 的
+# canRebuildStaleSession，那里实测的是 `opencode run --session`；`opencode export` 是否同样措辞
+# 本机无法实测）。对不上就当会话可能在，不恢复。
+OPENCODE_MISSING = "Error: Session not found"
+OPENCODE_MISSING_EXIT = 1
+ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def missing_session(returncode: int, out: bytes, err: bytes) -> bool:
+    """`opencode export` 的结果是不是确切的「没有这个会话」：退出码 1、stdout 为空、stderr
+    （去掉颜色后）只有那一行。"""
+    if returncode != OPENCODE_MISSING_EXIT or out.strip():
+        return False
+    text = ANSI.sub("", err.decode(errors="replace"))
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return lines == [OPENCODE_MISSING]
+
+
 def opencode_known(agent, session: str) -> bool | None:
     """本机 OpenCode 的数据库里有没有这个会话：跑一次 `opencode export`（输出落到守护进程的私有
-    临时目录，不读进内存）。有为 True，明确报找不到为 False，探不出来（超时、别的错误）为 None。"""
+    临时目录，只读开头几 KB）。有为 True，确切报找不到（见 missing_session）为 False，
+    其余（超时、别的错误、措辞不同）为 None。"""
     from .seats import cli_env
 
     folder = tempfile.mkdtemp(prefix="coreman-probe-", dir=export_base(agent))
@@ -1074,10 +1192,10 @@ def opencode_known(agent, session: str) -> bool | None:
             )
         with out_path.open("rb") as out, err_path.open("rb") as err:
             head = out.read(4096)
-            said = (head + err.read(4096)).lower()
+            said = err.read(4097)
         if result.returncode == 0 and head.lstrip().startswith(b"{"):
             return True
-        if result.returncode != 0 and b"not found" in said:
+        if len(said) <= 4096 and missing_session(result.returncode, head, said):
             return False
         return None
     except (OSError, subprocess.SubprocessError):
@@ -1304,6 +1422,9 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         if not owned:
             # 清单在员工写得到的目录里，不能凭它去动别的会话。
             raise Refused("镜像清单列了不属于这个会话的文件")
+        if daemon_private(rel):
+            # 守护进程自己的记录（如恢复中途的记录）只能由守护进程写，镜像不能带进来。
+            raise Refused("镜像清单列了守护进程自己的文件")
         base, parts = native_base(agent, working_dir, area, rel)
         step = Step(area, parts, base, size, log=is_log(area, rel))
         if area == "relay" and rel == f"{sid}/{binding_name}":
@@ -1379,6 +1500,7 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
                 and rollout is not None
                 and intent["thread"] == binding
                 and intent["rollout"] == "/".join(rollout.parts)
+                and intent["size"] > 0
                 and rollout.exists
                 and rollout.length >= intent["size"]
             ):
@@ -1654,6 +1776,8 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
                 if area == "relay" and path.name == OPENCODE_EXPORT:
                     continue
                 rel = path.relative_to(bases[area]).as_posix()
+                if daemon_private(rel):
+                    continue
                 # 大小经逐级打开的描述符取：不跟随链接。
                 fd = open_native(bases[area], PurePosixPath(rel).parts)
                 try:

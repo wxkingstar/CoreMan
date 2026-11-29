@@ -208,7 +208,8 @@ def fake_opencode(tmp_path, monkeypatch):
         'if [ -e ".fake-opencode/$2" ]; then\n'
         '  printf \'{"info":{"id":"%s"},"messages":[]}\' "$2"\n'
         "else\n"
-        '  echo "Error: Session not found: $2" >&2\n'
+        # 与驱动测试里的假 CLI 一样：真 CLI 找不到会话时在 stderr 打这一行（带颜色），退出码 1。
+        "  printf '\\033[91m\\033[1mError: \\033[0mSession not found\\n' >&2\n"
         "  exit 1\n"
         "fi\n"
     )
@@ -1622,3 +1623,319 @@ def test_log_without_a_complete_line_is_not_listed(agent):
         for item in json.loads((folder_of(agent, sid) / "manifest.json").read_text())["files"]
     }
     assert f"{sid}.jsonl" not in listed
+
+
+# ---- 安全修复第三轮 ----
+
+
+def scan_peak(data: bytes):
+    import tracemalloc
+
+    tracemalloc.start()
+    try:
+        result = state_mirror.export_session(data)
+        _current, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    return result, peak
+
+
+def test_export_scan_of_a_long_escaped_string_stays_small():
+    data = b'{"info":{"id":"ses_abc1234567"},"x":"' + b"\\\\" * (2 * 1024 * 1024) + b'"}'
+
+    result, peak = scan_peak(data)
+
+    assert result == "ses_abc1234567"
+    assert peak < 3 * len(data)
+
+
+def test_export_with_many_top_level_keys_is_refused_cheaply():
+    keys = b",".join(b'"k%d":0' % i for i in range(200_000))
+    data = b'{"info":{"id":"ses_abc1234567"},' + keys + b"}"
+    assert len(data) > 2 * 1024 * 1024
+
+    result, peak = scan_peak(data)
+
+    assert result is None
+    assert peak < 3 * len(data)
+
+
+def test_normal_export_still_parses():
+    data = b'{\n  "info": {"id": "ses_abc1234567", "title": "a \\"quoted\\" title"},\n'
+    data += b'  "messages": [{"parts": [{"text": "}]{[\\\\"}]}]\n}\n'
+    assert state_mirror.export_session(data) == "ses_abc1234567"
+    assert state_mirror.export_session(b'{"messages":[]}') is None
+    assert state_mirror.export_session(b'{"info":{"id":"ses_abc1234567"}') is None
+
+
+def install_relay_file(agent, sid, name, data: bytes):
+    """在镜像里加一份驱动会话目录下的文件，清单跟着列上（员工改得到这两样）。"""
+    rewrite_mirror_file(agent, sid, "relay", f"{sid}/{name}", data)
+
+
+def test_manifest_cannot_plant_the_daemons_own_record(codex_pair):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    rollout = codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    rel = rollout.relative_to(a.codex_sessions_dir()).as_posix()
+    record = json.dumps({"thread": thread, "rollout": rel, "size": 1}).encode()
+    install_relay_file(a, sid, state_mirror.INTENT, record)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert not (b.sessions_dir / sid).exists()
+    assert not (b.codex_sessions_dir() / rel).exists()
+
+
+@pytest.mark.parametrize("damage", ["size-zero", "other-thread", "other-path", "longer"])
+def test_hostile_intent_record_never_completes_a_binding(codex_pair, damage):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    rollout = codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    rel = rollout.relative_to(a.codex_sessions_dir()).as_posix()
+    # b 上已有这个 thread 的 rollout（没人绑着），再预先放一份记录。
+    local = b.codex_sessions_dir() / rel
+    local.parent.mkdir(parents=True)
+    local.write_bytes(rollout.read_bytes())
+    record = {"thread": thread, "rollout": rel, "size": rollout.stat().st_size}
+    if damage == "size-zero":
+        record["size"] = 0
+    elif damage == "other-thread":
+        record["thread"] = str(uuid.uuid4())
+    elif damage == "other-path":
+        record["rollout"] = rel.replace("2026/11/29", "2026/11/28")
+    else:
+        record["size"] = rollout.stat().st_size + 1
+    (b.sessions_dir / sid).mkdir(parents=True)
+    (b.sessions_dir / sid / state_mirror.INTENT).write_text(json.dumps(record))
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert not (b.sessions_dir / sid / state_mirror.INTENT).exists()
+    assert not (b.sessions_dir / sid / "codex_thread.txt").exists()
+
+
+def test_mirror_does_not_copy_the_daemons_own_record(codex):
+    sid = str(uuid.uuid4())
+    codex_session(codex, sid)
+    (codex.sessions_dir / sid / state_mirror.INTENT).write_text('{"thread":"x"}')
+
+    assert state_mirror.mirror(codex, "one", sid) == "mirrored"
+
+    folder = folder_of(codex, sid)
+    assert not (folder / f"files/relay/{sid}/{state_mirror.INTENT}").exists()
+    listed = json.loads((folder / "manifest.json").read_text())["files"]
+    assert all(state_mirror.INTENT not in item["path"] for item in listed)
+
+
+def test_transfer_leaves_out_a_session_whose_manifest_lists_a_reserved_name(codex):
+    sid = str(uuid.uuid4())
+    codex_session(codex, sid)
+    state_mirror.mirror(codex, "one", sid)
+    install_relay_file(codex, sid, state_mirror.INTENT, b"{}")
+
+    found = state_mirror.transfer_files(codex.root / "one", 1000, 10**9)
+
+    assert found is not None
+    assert not any(sid in entry["path"] for entry in found[0])
+
+
+def opencode_probe_says(tmp_path, script: str):
+    fake = tmp_path / "bin" / "opencode"
+    fake.write_text("#!/bin/sh\n" + script)
+
+
+@pytest.mark.parametrize(
+    ("script", "outcome"),
+    [
+        # 与驱动认的一样：stderr 只有这一行（可带颜色），退出码 1，stdout 为空。
+        ("printf '\\033[91m\\033[1mError: \\033[0mSession not found\\n' >&2\nexit 1\n", "restored"),
+        ("echo 'Error: Session not found' >&2\nexit 1\n", "restored"),
+        ("echo 'Error: config file not found, Session not found' >&2\nexit 1\n", "none"),
+        ("echo 'Error: Session not found' >&2\necho 'and something else' >&2\nexit 1\n", "none"),
+        ("echo 'Error: Session not found' >&2\nexit 2\n", "none"),
+        ("echo 'Error: Session not found'\nexit 1\n", "none"),
+        ("printf '{\"info\":{}}'\nexit 0\n", "none"),
+    ],
+)
+def test_opencode_absent_only_on_the_exact_message(tmp_path, monkeypatch, script, outcome):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    opencode_probe_says(tmp_path, script)
+
+    assert state_mirror.restore(b, "one", sid) == outcome
+
+
+def test_empty_directories_in_the_mirror_are_cleaned_up(agent, monkeypatch):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    monkeypatch.setattr(state_mirror, "ENTRY_LIMIT", 100)
+    junk = folder_of(agent, sid) / "files/junk"
+    for n in range(300):
+        (junk / f"d{n:03d}").mkdir(parents=True)
+
+    outcomes = [state_mirror.mirror(agent, "one", sid) for _ in range(10)]
+
+    assert outcomes[-1] == "mirrored"
+    assert not junk.exists()
+    assert (folder_of(agent, sid) / f"files/project/{sid}/subagents/a.jsonl").exists()
+
+
+def test_kept_directory_is_not_removed_even_when_empty(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    keep = agent.sessions_dir / sid / "attachments"
+    keep.mkdir()
+    (keep / "a.bin").write_bytes(b"x")
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+
+    assert (folder_of(agent, sid) / f"files/relay/{sid}/attachments/a.bin").exists()
+
+
+def test_linked_native_area_root_is_refused(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    project = b.claude_project_dir("one")
+    project.parent.mkdir(parents=True)
+    outside = tmp_path / "outside-area"
+    outside.mkdir()
+    project.symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert list(outside.iterdir()) == []
+
+
+def test_mirror_does_not_read_through_a_linked_area_root(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    real = tmp_path / "real-project"
+    real.mkdir()
+    (real / f"{sid}.jsonl").write_text('{"secret":"from-elsewhere"}\n')
+    project = a.claude_project_dir("one")
+    project.parent.mkdir(parents=True)
+    project.symlink_to(real, target_is_directory=True)
+
+    assert state_mirror.mirror(a, "one", sid) != "mirrored"
+
+    assert not mirror_contains(a, sid, b"from-elsewhere")
+
+
+def test_hard_linked_local_log_is_not_appended_to(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, lines(20))
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, lines(2))
+    other = tmp_path / "other-name.jsonl"
+    os.link(local, other)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert other.read_text() == lines(2)
+
+
+def test_local_log_that_grows_after_validation_is_not_appended_to(tmp_path, monkeypatch):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, lines(20))
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, lines(2))
+    real = state_mirror.install
+
+    def grow_then_install(folder, step):
+        if step.parts[-1] == f"{sid}.jsonl":
+            # 核对之后、追加之前，还在跑的进程又写了一行。
+            with local.open("a") as f:
+                f.write("late line\n")
+        return real(folder, step)
+
+    monkeypatch.setattr(state_mirror, "install", grow_then_install)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert local.read_text() == lines(2) + "late line\n"
+
+
+def test_dropping_a_mirror_withdraws_the_manifest_first(agent, monkeypatch):
+    sid = str(uuid.uuid4())
+    native = claude_session(agent, sid)
+    state_mirror.mirror(agent, "one", sid)
+    with native.open("a") as f:
+        f.write("x" * 4096 + "\n")
+    manifest = folder_of(agent, sid) / "manifest.json"
+    real = state_mirror.remove_contents
+    seen = []
+
+    def watching(fd, budget, depth=0):
+        if depth == 0:
+            seen.append(manifest.exists())
+        return real(fd, budget, depth)
+
+    monkeypatch.setattr(state_mirror, "remove_contents", watching)
+
+    assert state_mirror.mirror(agent, "one", sid, max_bytes=1024) == "oversized"
+
+    assert seen == [False]
+    assert not folder_of(agent, sid).exists()
+
+
+def test_manifest_is_invalidated_before_the_opencode_export_is_rewritten(tmp_path, monkeypatch):
+    a, _b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    manifest = folder_of(a, sid) / "manifest.json"
+    real = os.replace
+    seen = []
+
+    def watching(src, dst, *args, **kwargs):
+        if os.fspath(dst) == "opencode_import.json":
+            seen.append(manifest.exists())
+        return real(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", watching)
+
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+
+    assert seen == [False]
+
+
+def test_linked_codex_sessions_root_is_refused(codex_pair, tmp_path):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    outside = tmp_path / "outside-codex"
+    outside.mkdir()
+    b.codex_sessions_dir().parent.mkdir(parents=True)
+    b.codex_sessions_dir().symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert list(outside.iterdir()) == []
+
+
+def test_mirror_does_not_read_through_a_linked_codex_sessions_root(codex, tmp_path):
+    sid = str(uuid.uuid4())
+    real = tmp_path / "real-codex-sessions"
+    thread = str(uuid.uuid4())
+    rollout = real / f"2026/11/29/rollout-2026-11-29T08-00-00-{thread}.jsonl"
+    rollout.parent.mkdir(parents=True)
+    rollout.write_text('{"secret":"from-elsewhere"}\n')
+    codex.codex_sessions_dir().parent.mkdir(parents=True)
+    codex.codex_sessions_dir().symlink_to(real, target_is_directory=True)
+    (codex.sessions_dir / sid).mkdir(parents=True)
+    (codex.sessions_dir / sid / "codex_thread.txt").write_text(thread)
+
+    assert state_mirror.mirror(codex, "one", sid) != "mirrored"
+
+    assert not mirror_contains(codex, sid, b"from-elsewhere")
