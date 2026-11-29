@@ -466,3 +466,141 @@ async def test_readiness_check_holds_no_lock_on_the_employee(
     monkeypatch.setattr(workspace_transfer, "call_agent", watching)
     assert await ready(db_session, bot, target) is not None
     assert locked == [False] * 7
+
+
+# ---- 改绑之后：会话在新实例上的第一轮开轮前，把它的原生记录接过来 ----
+
+COPY = ["ping", "ping", "session-export", "session-read", "session-import"]
+
+
+async def rebound(
+    session: AsyncSession, bot: Bot, old: RelayServer, target: RelayServer, *sids: uuid.UUID
+) -> sessions.Rebound:
+    """员工已被只改绑定到 `target`；这些会话的原生记录还在 `old` 上。"""
+    origin = sessions.Rebound(old.id, bot.working_dir)
+    bot.relay_server_id = target.id
+    await sessions.mark_rebound(
+        session, bot.id, relay_sessions=set(sids), relay_id=old.id, directory=bot.working_dir
+    )
+    await session.commit()
+    return origin
+
+
+async def catch_up(
+    engine: AsyncEngine, bot: Bot, target: RelayServer, sid: uuid.UUID, origin: sessions.Rebound
+) -> bool:
+    from coreman.core.bots import rebind
+
+    return await rebind.catch_up(
+        make_session_factory(engine),
+        None,
+        bot_id=bot.id,
+        relay_session_id=sid,
+        origin=origin,
+        target_relay_id=target.id,
+    )
+
+
+async def test_catch_up_copies_nothing_when_both_nodes_vouch_for_the_mirror(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "u1")
+    origin = await rebound(db_session, bot, old, target, sid)
+
+    assert await catch_up(db_engine, bot, target, sid, origin) is True
+
+    # 源节点按它那边的目录问，目标节点按员工现在的目录问；没有搬任何文件。
+    assert nodes.calls == [STATUS, STATUS] and nodes.imported == []
+    assert [relay_id for relay_id, _ in nodes.asked] == [old.id, target.id]
+    assert all(payload["sessions"] == [str(sid)] for _, payload in nodes.asked)
+
+
+@pytest.mark.parametrize(
+    "why", ["unacknowledged", "not-current", "not-available", "running", "setting-off", "no-answer"]
+)
+async def test_catch_up_copies_the_session_the_old_way_when_the_mirror_is_not_vouched_for(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "u1", mirrored=why != "unacknowledged")
+    nodes.files = {sid: b'{"type":"user"}\n'}
+    asked = [STATUS, STATUS]
+    if why == "not-current":
+        nodes.current, asked = set(), [STATUS]
+    elif why == "not-available":
+        nodes.available = set()
+    elif why == "no-answer":
+        # 镜像问不到（比如节点回了错）：不凭镜像，照原来的方式搬。
+        nodes.status, asked = AgentError("Agent 未完成操作", code="operation_failed"), [STATUS]
+    elif why == "running":
+        # 原实例上还有这位员工别的轮次在跑：节点要等目录空闲才答镜像的事，不问，直接搬。
+        db_session.add(
+            ChatLog(
+                bot_id=bot.id,
+                bot_key=bot.bot_key,
+                platform=bot.platform,
+                chat_type="single",
+                session_key="elsewhere",
+                relay_session_id=uuid.uuid4(),
+                relay_server_id=old.id,
+                message_type="text",
+                status="running",
+                request_at=datetime.now(UTC),
+            )
+        )
+    elif why == "setting-off":
+        # 改绑之后开关被关掉：照样接过来，只是不再凭镜像省掉搬文件。
+        row = await db_session.get(Setting, state_mirror.SETTING_KEY)
+        assert row is not None
+        row.value = "off"
+    if why in ("unacknowledged", "running", "setting-off"):
+        asked = []
+    origin = await rebound(db_session, bot, old, target, sid)
+
+    assert await catch_up(db_engine, bot, target, sid, origin) is True
+
+    assert nodes.calls == [*asked, *COPY]
+    assert nodes.imported == [(target.id, f"{sid}.jsonl")]
+
+
+@pytest.mark.parametrize(
+    "why", ["no-files", "unreachable", "timeout", "instance-gone", "other-ai", "moved-on"]
+)
+async def test_catch_up_reports_failure_and_never_raises(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, why: str
+) -> None:
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    sid = await chat(db_session, bot, "u1", mirrored=False)
+    nodes.files = {sid: b'{"type":"user"}\n'}
+    origin = await rebound(db_session, bot, old, target, sid)
+    calls: list[str] = COPY[:3]
+    if why == "no-files":
+        # 原实例上没有这个会话的文件（早被清理了）。
+        nodes.files = {}
+    elif why == "unreachable":
+        nodes.down, calls = {old.id}, ["ping"]
+    elif why == "timeout":
+
+        async def slow(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+            if operation == "session-export":
+                nodes.calls.append(operation)
+                raise TimeoutError
+            return await nodes(relay, cipher, operation, payload)
+
+        monkeypatch.setattr(workspace_transfer, "call_agent", slow)
+    elif why == "instance-gone":
+        origin, calls = sessions.Rebound(uuid.uuid4(), bot.working_dir), []
+    elif why == "other-ai":
+        codex = await add_node_relay(db_session, name="node-3", provider="codex")
+        await db_session.commit()
+        origin, calls = sessions.Rebound(codex.id, bot.working_dir), []
+    else:
+        # 接手之前员工又被换走了：不替一个已经不是目标的实例搬东西。
+        bot.relay_server_id = old.id
+        await db_session.commit()
+        calls = []
+
+    assert await catch_up(db_engine, bot, target, sid, origin) is False
+
+    assert nodes.calls == calls and nodes.imported == []

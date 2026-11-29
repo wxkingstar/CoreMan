@@ -30,7 +30,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer
@@ -54,6 +54,9 @@ PROBE_SECONDS = 20.0
 CONFIRM_SECONDS = 10.0
 # 一次最多问这么多个会话（节点一次最多答 500 个），按最近活跃的取。
 CONFIRM_MAX = 500
+# 改绑之后一个会话在新实例上的第一轮开轮前，把它的原生记录接过来最多用这么久；超过就退回
+# 文字续接。
+CATCH_UP_SECONDS = 45.0
 # 只对这两种 AI 只改绑定：节点比得出它们的镜像是不是与原生文件一致。OpenCode 比不出（从不报
 # current），Antigravity 不镜像；即使哪台节点为它们报了能力位也不认。
 BACKENDS = ("claude", "codex")
@@ -195,3 +198,81 @@ async def ready(
         return None
     confirmed = await confirm(session, bot, old, target, directory, cipher)
     return Ready(old.id, bot.working_dir, directory, confirmed)
+
+
+async def catch_up(
+    factory: async_sessionmaker[AsyncSession],
+    cipher: Cipher | None,
+    *,
+    bot_id: uuid.UUID,
+    relay_session_id: uuid.UUID,
+    origin: sessions.Rebound,
+    target_relay_id: uuid.UUID,
+) -> bool:
+    """只改绑定之后，一个会话在新实例上的第一轮开轮前：把它的原生记录从上一个实例接过来。
+    返回接没接到；没接到的由调用方让这个会话换新、退回文字续接。
+
+    调用时平台已经按会话串行（同会话更早的任务都结束了），这个会话在哪个实例上都没有轮次在
+    写——原来的流程靠隔离和等待保证的就是这一点，所以这里用同一套办法，只是推迟到用到它的时候：
+
+    - 平台记着它最近一轮做过镜像、原实例上此刻又没有这位员工的轮次在跑（节点要等目录空闲才答）：
+      问两头节点，都认可镜像就不用搬，目标节点开轮前从镜像恢复；
+    - 否则照原来的方式把这个会话的文件从原实例搬到目标实例（`copy_sessions`）。
+
+    不持有任何锁，连节点时不占数据库连接。实例没了、连不上、超过 `CATCH_UP_SECONDS` 都算没接到。
+    开关此刻关着也照搬：只是不再凭镜像省掉这一步。
+    """
+    try:
+        async with factory() as session:
+            bot = await session.get(Bot, bot_id)
+            source = await session.get(RelayServer, origin.relay_id)
+            target = await session.get(RelayServer, target_relay_id)
+            if bot is None or source is None or target is None:
+                return False
+            provider = target.model_provider
+            if bot.relay_server_id != target.id or source.model_provider != provider:
+                return False
+            mirrored = (
+                await state_mirror.enabled(session)
+                and relay_session_id
+                in await state_mirror.mirrored_sessions(session, bot.id, provider)
+                and not await chat_logs.running_on(session, bot.id, source.id)
+            )
+            # 读完就把连接还回去：下面连节点可能要几十秒。
+            await session.commit()
+            async with asyncio.timeout(CATCH_UP_SECONDS):
+                if mirrored:
+                    try:
+                        if await workspace_transfer.mirrored_on_both(
+                            bot,
+                            source,
+                            target,
+                            origin.directory,
+                            bot.working_dir,
+                            {relay_session_id},
+                            cipher,
+                        ):
+                            return True
+                    except AgentError:
+                        # 镜像问不到：不凭镜像，照原来的方式搬。
+                        pass
+                carried = await workspace_transfer.copy_sessions(
+                    session,
+                    bot,
+                    source,
+                    target,
+                    origin.directory,
+                    bot.working_dir,
+                    cipher,
+                    only={relay_session_id},
+                    budget=CATCH_UP_SECONDS,
+                )
+            return relay_session_id in carried
+    except (AgentError, ApiError, TimeoutError, ValueError, KeyError) as exc:
+        log.info(
+            "rebind_catch_up_failed",
+            bot_id=str(bot_id),
+            session=str(relay_session_id),
+            error=type(exc).__name__,
+        )
+        return False

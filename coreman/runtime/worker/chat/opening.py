@@ -138,6 +138,17 @@ MOBILE_NOTE = (
 )
 
 
+class ReboundPending(Exception):
+    """只改绑定之后，这个会话的原生记录还在上一个实例上：开流的事务回滚，调用方不持锁把它接
+    过来，再开一次（见 `OpenStage._settle_rebound`）。"""
+
+    def __init__(
+        self, relay_session_id: uuid.UUID, origin: sessions.Rebound, relay_id: uuid.UUID
+    ) -> None:
+        super().__init__("rebound session pending")
+        self.relay_session_id, self.origin, self.relay_id = relay_session_id, origin, relay_id
+
+
 class OpenStage(ChatStageBase):
     """开流：同会话串行、会话与提示词、task_streams 与超时看护。"""
 
@@ -285,6 +296,8 @@ class OpenStage(ChatStageBase):
             )
             if asked is None or asked.status != "resuming" or asked.resume_task_id != ctx.task.id:
                 raise ValueError("collaboration cancelled before dispatch")
+        # 认领之后员工被换到了别的实例（只改绑定不等手上的任务）。
+        moved = relay.id != current_relay.id
         relay = current_relay
         intake = replace(intake, bot=bot, relay=relay)
         if intake.speaker.known:
@@ -307,6 +320,16 @@ class OpenStage(ChatStageBase):
             writer.set_thinking_line(msg("queued_notice", ctx.locale, seconds=queued))
         backend = backend_of(bot.model, relay.model_provider)
         info = await self._session_info(session, ctx, intake, backend)
+        if moved and info.rebound_from is None:
+            # 自己指定 relay 会话的入口（如问卷答案提交）不经 get_or_create：现查一次它的原生
+            # 记录是不是还在上一个实例上。
+            origin = await sessions.rebound_for(
+                session, bot.id, intake.session_key, info.relay_session_id
+            )
+            if origin is not None:
+                info = await self._settle_rebound(
+                    session, ctx, intake, replace(info, rebound_from=origin)
+                )
         transcript = None
         if is_assistant(bot):
             from coreman.core.assistants import transcripts
@@ -865,6 +888,62 @@ class OpenStage(ChatStageBase):
             or payload.get("api_task_id")
         )
 
+    async def _settle_rebound(
+        self,
+        session: AsyncSession,
+        ctx: TaskContext,
+        intake: Intake,
+        info: sessions.SessionInfo,
+        session_key: str | None = None,
+    ) -> sessions.SessionInfo:
+        """只改绑定之后，这个会话在新实例上的第一轮：它的原生记录还在上一个实例上
+        （`info.rebound_from`）。没有这个记号时什么都不查，直接返回。
+
+        - 员工又换回了那个实例：记录本来就在这里，去掉记号。
+        - 它的后台任务还在那个实例上跑：那个进程还在写这个原生会话，不能在现在的实例上再续它，
+          否则同一段历史分叉成两份。会话键换一个新会话、首轮带上原对话；那段后台阶段不动，
+          结果照常通知。
+        - 其余：这里持有 bot 行锁，不能连节点。第一次抛 `ReboundPending`，调用方回滚开流的事务、
+          不持锁把记录接过来（`rebind.catch_up`），再开一次；第二次按接的结果办：接到了就去掉
+          记号照常续，没接到就换新会话、退回文字续接。
+
+        换新会话的效果与原来的流程里「这个会话没带过去」相同：续接只进原会话的入口（凭证、审批
+        的续接）会因此按「会话已变」收场。
+        """
+        origin, relay = info.rebound_from, intake.relay
+        if origin is None or relay is None:
+            return info
+        key = session_key or intake.session_key
+
+        async def text_carry(reason: str) -> sessions.SessionInfo:
+            ctx.log.info("rebound_session_detached", reason=reason)
+            return await sessions.detach(session, bot_id=intake.bot.id, session_key=key, info=info)
+
+        if origin.relay_id != relay.id:
+            from coreman.core.chat import background_runs
+
+            run = await background_runs.running_for(session, intake.bot.id, key)
+            if (
+                run is not None
+                and run.relay_session_id == info.relay_session_id
+                and run.relay_server_id not in (None, relay.id)
+            ):
+                return await text_carry("background")
+            done = ctx.rebound_result
+            if done is None or done[:3] != (info.relay_session_id, origin.relay_id, relay.id):
+                if ctx.rebound_tried:
+                    return await text_carry("changed")
+                raise ReboundPending(info.relay_session_id, origin, relay.id)
+            if not done[3]:
+                return await text_carry("not_caught_up")
+        await sessions.settle_rebound(
+            session,
+            bot_id=intake.bot.id,
+            session_key=key,
+            relay_session_id=info.relay_session_id,
+        )
+        return replace(info, rebound_from=None)
+
     async def _live_mode(
         self,
         session: AsyncSession,
@@ -954,7 +1033,22 @@ class OpenStage(ChatStageBase):
                 raise ValueError("collaboration source session changed or expired")
             current.last_active_at = datetime.now(UTC)
             current.last_speaker_user_id = intake.speaker.user_id
-            return sessions.SessionInfo(row.source_relay_session_id, False, False)
+            resumed = await self._settle_rebound(
+                session,
+                ctx,
+                intake,
+                sessions.SessionInfo(
+                    row.source_relay_session_id,
+                    False,
+                    False,
+                    rebound_from=sessions.rebound_of(current),
+                ),
+                session_key=row.source_session_key,
+            )
+            if resumed.relay_session_id != row.source_relay_session_id:
+                # 只改绑定之后原会话的记录没接过来：与换运行时没带走它一样，协作续不上。
+                raise ValueError("collaboration source session changed or expired")
+            return resumed
         ttl = int(await ctx.settings_store.get("session_ttl_hours", default=72))
         info = await sessions.get_or_create(
             session,
@@ -964,6 +1058,7 @@ class OpenStage(ChatStageBase):
             ttl_hours=ttl,
             speaker_user_id=intake.speaker.user_id,
         )
+        info = await self._settle_rebound(session, ctx, intake, info)
         if self.DAILY_SESSIONS and is_assistant(intake.bot):
             from coreman.runtime.worker.chat import assistant_day
 

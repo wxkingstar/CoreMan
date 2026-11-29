@@ -27,7 +27,7 @@ from datetime import UTC, datetime
 
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
-from coreman.core.db.models import Task
+from coreman.core.db.models import RelayServer, Task
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
 from coreman.runtime.worker.chat import queued_batch
@@ -38,7 +38,7 @@ from coreman.runtime.worker.chat.converse import ConverseStage
 from coreman.runtime.worker.chat.finalize import FinalizeStage
 from coreman.runtime.worker.chat.intake import IntakeStage
 from coreman.runtime.worker.chat.models import Intake, Prepared
-from coreman.runtime.worker.chat.opening import OpenStage
+from coreman.runtime.worker.chat.opening import OpenStage, ReboundPending
 from coreman.runtime.worker.chat.session_switch import SessionSwitchStage
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import reply_once
@@ -296,9 +296,7 @@ class ChatTaskHandler(
             await self._cancelled_before_open(ctx)
             return None
         await self._read_group_cards(ctx, intake)
-        async with ctx.session_factory() as session:
-            pre = await self._open(session, ctx, intake, relay, started)
-            await session.commit()
+        pre = await self._open_turn(ctx, intake, relay, started)
         # 首帧必须等流建好并提交之后再写：flush 走的是另一个事务，看不见未提交的那一行。
         await pre.writer.flush(force=True)
         if self._needs_content():
@@ -314,6 +312,48 @@ class ChatTaskHandler(
                 ),
             )
         ctx.log.info("task_started", bot_key=intake.bot.bot_key, chat_type=intake.chat_type)
+        return pre
+
+    async def _open_turn(
+        self, ctx: TaskContext, intake: Intake, relay: RelayServer, started: float
+    ) -> Prepared:
+        """开流。只改绑定之后这个会话的第一轮：原生记录还在上一个实例上时，开流的事务先回滚，
+        不持锁把记录接过来，再开一次（重开时按接的结果办，见 `_settle_rebound`）。一轮最多重开
+        一次；接手出任何错都按没接到算，这个会话退回文字续接。"""
+        try:
+            async with ctx.session_factory() as session:
+                pre = await self._open(session, ctx, intake, relay, started)
+                await session.commit()
+        except ReboundPending as pending:
+            from coreman.core.bots import rebind
+
+            try:
+                caught = await rebind.catch_up(
+                    ctx.session_factory,
+                    ctx.cipher,
+                    bot_id=intake.bot.id,
+                    relay_session_id=pending.relay_session_id,
+                    origin=pending.origin,
+                    target_relay_id=pending.relay_id,
+                )
+            except Exception:  # noqa: BLE001 接不过来只是退回文字续接，不能拦住这一轮
+                ctx.log.warning("rebound_catch_up_failed", exc_info=True)
+                caught = False
+            ctx.log.info("rebound_catch_up", caught=caught)
+            ctx.rebound_result = (
+                pending.relay_session_id,
+                pending.origin.relay_id,
+                pending.relay_id,
+                caught,
+            )
+        else:
+            return pre
+        finally:
+            # 之后再开流（包括驱动拒收后的重发）不再为此重开：还接不上的直接退回文字续接。
+            ctx.rebound_tried = True
+        async with ctx.session_factory() as session:
+            pre = await self._open(session, ctx, intake, relay, started)
+            await session.commit()
         return pre
 
     async def _take_session(self, ctx: TaskContext, intake: Intake) -> bool:

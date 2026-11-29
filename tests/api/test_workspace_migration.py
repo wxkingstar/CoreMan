@@ -2382,3 +2382,143 @@ async def test_codex_session_whose_binding_was_reaped_on_the_target_is_copied(
     assert (a.codex_sessions_dir() / rollout).read_text() == (
         b.codex_sessions_dir() / rollout
     ).read_text()
+
+
+# ---- 只改绑定：两台真实节点 Agent 上，把一个会话的原生记录接过来 ----
+
+
+async def _declare_state_mirror(db_session, *relays, backend="claude"):
+    """这些实例所在的节点声明能镜像会话状态（心跳里的 state_mirror_v1）。"""
+    from coreman.core.db.models import RuntimeNode
+
+    for relay in relays:
+        node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+        node.capabilities = {
+            **node.capabilities,
+            backend: {**node.capabilities[backend], "state_mirror_v1": True},
+        }
+    await db_session.commit()
+
+
+async def _acknowledged(db_session, bot, key="u1"):
+    """节点确认过这个会话最近一轮做了状态镜像（平台记在 chat_sessions.mirrored_session_id）。"""
+    from coreman.core.db.models import ChatSession
+
+    row = await db_session.get(ChatSession, (bot.id, key), populate_existing=True)
+    row.mirrored_session_id = row.relay_session_id
+    await db_session.commit()
+
+
+async def _rebind_scene(db_session, tmp_path, monkeypatch):
+    """共享盘上的两台节点，开关开着、两头都声明了能力；u1 有镜像且节点确认过，u2 没镜像。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    # 预览接口直接用 agent_client 里的那一个：也接到这两个真实 Agent 上。
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    mirrored = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    plain = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2", mirror=False)
+    await _acknowledged(db_session, bot, "u1")
+    await _turn_on_state_mirror(db_session)
+    await _declare_state_mirror(db_session, old, target)
+    seen.clear()
+    return bot, old, target, agents, seen, mirrored, plain
+
+
+async def _catch_up(db_engine, db_session, bot, old, target, sid):
+    """员工已被只改绑定到 target、这个会话的原生记录还在 old 上：它的第一轮开轮前接过来。"""
+    from coreman.core.bots import rebind
+    from coreman.core.chat import sessions
+    from coreman.core.db.session import make_session_factory
+
+    bot.relay_server_id = target.id
+    await db_session.commit()
+    return await rebind.catch_up(
+        make_session_factory(db_engine),
+        None,
+        bot_id=bot.id,
+        relay_session_id=uuid.UUID(sid),
+        origin=sessions.Rebound(old.id, bot.working_dir),
+        target_relay_id=target.id,
+    )
+
+
+COPY_ONE_SESSION = ["ping", "ping", "session-export", "session-read", "session-import"]
+
+
+async def test_catch_up_takes_the_mirror_when_both_real_nodes_vouch_for_it(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, mirrored) is True
+
+    # 只问了两头节点，没有搬文件；目标节点开轮前从同一份目录里的镜像恢复。
+    assert [op for op, _ in seen] == ["session-mirror-status", "session-mirror-status"]
+    assert node_mirror.restore(agents[target.id], bot.working_dir, mirrored) == "restored"
+
+
+async def test_catch_up_copies_a_session_that_has_no_mirror_the_old_way(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen, _, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, plain) is True
+
+    assert [op for op, _ in seen] == COPY_ONE_SESSION
+    assert seen[2][1]["sessions"] == [plain]
+    copied = agents[target.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert copied.read_text() == '{"type":"user"}\n' * 20
+
+
+async def test_catch_up_never_resumes_from_a_mirror_older_than_the_native_session(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    """镜像之后原实例上又聊了几轮、没镜像成：源节点说镜像不是最新的，照原来的方式搬全。"""
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    native = agents[old.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl"
+    native.write_text(native.read_text() + '{"type":"assistant"}\n')
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, mirrored) is True
+
+    assert [op for op, _ in seen] == ["session-mirror-status", *COPY_ONE_SESSION]
+    copied = agents[target.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl"
+    assert copied.read_text() == native.read_text()
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_an_intact_mirror_is_trusted_only_with_the_platforms_own_record(
+    db_engine, db_session, monkeypatch, tmp_path, acknowledged
+):
+    """原实例上已经没有这个会话的原生文件，目录里还留着一份完好的镜像。平台记着它最近一轮做了
+    镜像时，这份镜像就是最新的；平台没记着（开关关过、中间有过没镜像的轮次）时不能凭它续，
+    原实例又搬不出文件，就算没接到——由调用方退回文字续接。"""
+    from coreman.core.db.models import ChatSession
+
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    (agents[old.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl").unlink()
+    if not acknowledged:
+        row = await db_session.get(ChatSession, (bot.id, "u1"), populate_existing=True)
+        row.mirrored_session_id = None
+        await db_session.commit()
+
+    caught = await _catch_up(db_engine, db_session, bot, old, target, mirrored)
+
+    assert caught is acknowledged
+    operations = [op for op, _ in seen]
+    if acknowledged:
+        assert operations == ["session-mirror-status", "session-mirror-status"]
+    else:
+        assert operations == COPY_ONE_SESSION[:3]

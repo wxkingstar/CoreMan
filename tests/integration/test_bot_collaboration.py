@@ -942,3 +942,60 @@ async def test_real_stop_ingress_reports_the_work_it_already_cancelled(db_engine
     stream = await db_session.get(TaskStream, command.id)
     assert stream.final_text == msg("stopped")
     assert "新要求" not in row.error
+
+
+async def test_resume_after_a_rebind_first_brings_the_source_session_over(db_engine, db_session):
+    """只改绑定之后协作的续接：原会话的原生记录还在上一个实例上时先接过来；接不过来就和换
+    运行时没带走它一样，协作续不上，不会在一个新会话里续。"""
+    from dataclasses import replace
+
+    from coreman.runtime.worker.chat.collaboration import resolve
+    from coreman.runtime.worker.chat.opening import OpenStage, ReboundPending
+    from tests.integration.worker_helpers import build_ctx
+
+    a, b, actor, route, task, row = await setup(db_session)
+    row.status = "resuming"
+    resume = await tasks.enqueue(
+        db_session,
+        tasks.NewTask(
+            bot_id=a.id,
+            kind="chat",
+            inbound_event_id=task.inbound_event_id,
+            session_key=task.session_key,
+            payload={"collaboration_id": str(row.id), "collaboration_phase": "resume"},
+        ),
+    )
+    row.resume_task_id = resume.id
+    row.response = "feedback"
+    await db_session.flush()
+    ctx = build_ctx(db_engine, resume)
+    intake, relay, parts = await resolve(db_session, ctx)
+    source, previous, here = row.source_relay_session_id, uuid.uuid4(), uuid.uuid4()
+    intake = replace(intake, relay=SimpleNamespace(id=here))
+
+    async def left_behind() -> None:
+        await sessions.mark_rebound(
+            db_session, a.id, relay_sessions={source}, relay_id=previous, directory="/data/old"
+        )
+
+    await left_behind()
+    # 第一次开流：要先让出锁去接，带着接什么、从哪接、接到哪。
+    with pytest.raises(ReboundPending) as pending:
+        await OpenStage()._session_info(db_session, ctx, intake, "claude")
+    asked = pending.value
+    assert (asked.relay_session_id, asked.origin.relay_id, asked.relay_id) == (
+        source,
+        previous,
+        here,
+    )
+    assert asked.origin.directory == "/data/old"
+    # 接到了：照常续原会话，记号去掉。
+    ctx.rebound_tried, ctx.rebound_result = True, (source, previous, here, True)
+    info = await OpenStage()._session_info(db_session, ctx, intake, "claude")
+    assert info.relay_session_id == source and info.rebound_from is None
+    assert await sessions.rebound_for(db_session, a.id, row.source_session_key, source) is None
+    # 没接到：原会话续不上。
+    await left_behind()
+    ctx.rebound_result = (source, previous, here, False)
+    with pytest.raises(ValueError, match="source session changed"):
+        await OpenStage()._session_info(db_session, ctx, intake, "claude")

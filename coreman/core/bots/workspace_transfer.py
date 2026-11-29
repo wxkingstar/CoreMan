@@ -653,6 +653,8 @@ async def copy_sessions(
     *,
     mirror_visible: bool = False,
     carried: set[tuple[str, str]] | None = None,
+    only: set[uuid.UUID] | None = None,
+    budget: float = SESSION_COPY_TIMEOUT,
 ) -> set[uuid.UUID]:
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
 
@@ -667,19 +669,27 @@ async def copy_sessions(
     凭 rollout 自行补上本机状态库），OpenCode → OpenCode 搬导出的会话与绑定（目标机驱动导入）。
     两端都要报对应能力位，老节点不报就全部文本续接。
     尽力而为，失败不影响换机。`progress(已完成, 总数)` 在每个会话搬完后调用。
+    only：只搬这几个 relay 会话（只改绑定之后接手单个会话时用）；给了就不读库，`session` 用不到。
+    budget：整个过程的时限（秒）。
     """
     provider = source.model_provider
     if provider not in SESSION_CAPABILITY or target.model_provider != provider:
         return set()
-    rows = [row for row in await sessions.list_for_bot(session, bot.id) if row.backend == provider]
-    if not rows:
+    if only is None:
+        rows = [
+            row for row in await sessions.list_for_bot(session, bot.id) if row.backend == provider
+        ]
+        ids = [row.relay_session_id for row in rows]
+    else:
+        ids = sorted(only)
+    if not ids:
         return set()
     copied: set[uuid.UUID] = set()
     transfer_id = str(uuid.uuid4())
     try:
-        async with asyncio.timeout(SESSION_COPY_TIMEOUT):
+        async with asyncio.timeout(budget):
             pings = [await call_agent(relay, cipher, "ping") for relay in (source, target)]
-            wanted = [str(row.relay_session_id) for row in rows]
+            wanted = [str(sid) for sid in ids]
             if mirror_visible and all(
                 ping.get("session_mirror") == 1 and ping.get("workspace_state") == 1
                 for ping in pings
