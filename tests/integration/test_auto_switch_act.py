@@ -1235,7 +1235,12 @@ async def test_employee_changed_between_plan_and_lock_gets_no_job(
 
     around_validate(monkeypatch, change_employee)
     result = await asyncio.wait_for(act(db_engine, bot), 10)
-    assert result.kind == "wait" and await switch_tasks(db_session) == []
+    assert await switch_tasks(db_session) == []
+    if change == "moved":
+        # 被同一位员工的另一轮换到了有余量的实例上：按现状继续，不记跳过、也不等额度。
+        assert result == Act("healthy") and await events(db_session) == []
+        return
+    assert result.kind == "wait"
     skipped, *_ = await events(db_session)
     assert (skipped.outcome, skipped.kind) == ("skipped", "relay")
 
@@ -1734,3 +1739,161 @@ async def test_first_switch_between_two_nodes_goes_through_a_job_that_only_rebin
     assert event.detail["rebind"] is True
     # 探测的结论记了下来：下一次排方案就知道，可以当场改绑定。
     assert await node_links.shared_with(db_session, node.id) == {spare.runtime_node_id}
+
+
+async def move_to(db_engine: AsyncEngine, bot_id: uuid.UUID, relay_id: uuid.UUID) -> None:
+    """同一位员工的另一轮刚把它换到了 `relay_id`（另一个连接里提交）。"""
+    async with make_session_factory(db_engine)() as other:
+        await other.execute(update(Bot).where(Bot.id == bot_id).values(relay_server_id=relay_id))
+        await other.commit()
+
+
+async def test_rebind_that_finds_the_employee_already_moved_continues_where_it_is(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def winner(bot_id: uuid.UUID) -> None:
+        # 现场确认之后、锁员工之前，同一位员工的另一轮已经把它改绑到了这个实例。
+        await move_to(db_engine, bot_id, spare.id)
+
+    around_validate(monkeypatch, winner)
+    assert await asyncio.wait_for(act(db_engine, bot), 10) == Act("healthy")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    # 不记跳过（不会把这个候选挡上半小时）、不排作业、不告诉使用者在等额度。
+    assert await events(db_session) == [] and await switch_tasks(db_session) == []
+    assert probe.calls == PROBE
+
+
+async def test_employee_moved_onto_an_exhausted_account_is_handled_as_exhausted_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    full = await other_relay(db_session, "node-3", used=(100, 100))
+    await db_session.commit()
+    moves: list[uuid.UUID] = []
+
+    async def winner(bot_id: uuid.UUID) -> None:
+        # 只在第一次：另一轮把员工换到了一个账号也已用完的实例上。
+        if not moves:
+            moves.append(bot_id)
+            await move_to(db_engine, bot_id, full.id)
+
+    around_validate(monkeypatch, winner)
+    assert await asyncio.wait_for(act(db_engine, bot), 10) == Act("relay", started=True)
+    # 按员工此刻所在的实例（用完了）重新排了一次方案：从那里换去有余量的实例。
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert task.payload["auto"]["origin"]["relay_id"] == str(full.id)
+    # 只记真正试过的：第一次被换走的那一试什么都不记，排作业的结论由作业去记。
+    assert await events(db_session) == []
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == full.id and relay.id != full.id
+
+
+async def test_unexpected_error_from_the_live_check_queues_the_candidate_as_before(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def broken(*_args: object, **_kwargs: object) -> None:
+        raise ValueError("unexpected")
+
+    monkeypatch.setattr(rebind, "ready", broken)
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert await events(db_session) == []
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+
+
+async def test_exhausted_unknown_quota_rebind_candidate_is_skipped_before_the_live_check(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, agent = await scene(db_session, monkeypatch)
+    spare = await other_relay(
+        db_session,
+        "node-2",
+        used=None,
+        capabilities={"claude": backend(seat_quota_probe_v1=True)},
+    )
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+    agent.quota = {"seven_day": {"used_percentage": 100, "resets_at": datetime.now(UTC) + SOON}}
+
+    result = await act(db_engine, bot)
+    assert result.kind == "wait"
+    # 先读额度（便宜）：读出来已用完就不去探测目录、不问镜像。
+    assert agent.operations() == ["seat-quota-probe"] and probe.calls == []
+    skipped, *_ = await events(db_session)
+    assert (skipped.outcome, skipped.target_relay_id) == ("skipped", spare.id)
+    assert "额度已用完" in (skipped.error or "")
+    assert skipped.detail["plan"][0]["rebind"] is True
+
+
+async def test_rebind_whose_conditions_changed_under_the_lock_falls_back_to_a_job(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def changed(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(auto_switch_act, "rebind_bound", changed)
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert await events(db_session) == []
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+
+
+async def test_database_error_while_rebinding_fails_that_candidate_and_tries_the_next(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    near = await other_relay(db_session, "node-2", used=(10, 5))
+    far = await other_relay(db_session, "node-3", used=(30, 30))
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, near, far)
+    original = auto_switch_act.rebind_bound
+
+    async def busy_first(session: AsyncSession, **kwargs: object) -> object:
+        if kwargs["target"].id == near.id:  # type: ignore[attr-defined]
+            raise DBAPIError("UPDATE bots", {}, Exception("lock timeout"))
+        return await original(session, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auto_switch_act, "rebind_bound", busy_first)
+    assert await act(db_engine, bot) == Act("rebound")
+    failed, done = await events(db_session)
+    assert (failed.outcome, failed.target_relay_id, failed.error) == (
+        "failed",
+        near.id,
+        "数据库繁忙，稍后再试",
+    )
+    assert (done.outcome, done.target_relay_id) == ("switched", far.id)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == far.id

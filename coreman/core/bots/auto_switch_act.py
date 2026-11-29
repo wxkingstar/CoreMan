@@ -366,6 +366,11 @@ async def _try_seat(
     return True
 
 
+def _moved(bot: Bot, origin: Origin) -> bool:
+    """员工还能切换，只是已经不在排方案时的那个实例上了：同一位员工的另一轮刚把它换走。"""
+    return bot.relay_server_id != origin.relay_id and auto_switch.plannable(bot)
+
+
 async def _try_relay(
     factory: async_sessionmaker[AsyncSession],
     store: SettingsStore,
@@ -378,14 +383,15 @@ async def _try_relay(
     plan: list[Candidate],
     hit: bool,
     now: datetime,
-) -> Literal["queued", "in_flight", "failed", "off"]:
+) -> Literal["queued", "in_flight", "failed", "off", "moved"]:
     """排一个换到这个实例的后台切换作业（与管理台的切换同一个处理器，载荷 origin=auto）。
 
     加锁顺序与管理台发起切换一致：先按员工创建人的身份过切换的全部校验（无人值守：创建人按
     普通成员算；其中会取目标节点的锁），再锁住员工，并在锁下把校验之后可能变了的再看一遍
     （档位还是 on、没有切换在进行、还在原来的实例上、还能切换、创建人账号还在用）。反过来
     先锁员工再取节点锁，会与管理台同时切换同一位员工时互相等死。数据库报错（死锁、锁超时）
-    当作这个候选失败。已有切换在进行时不再排。`hit` 记进载荷：
+    当作这个候选失败。已有切换在进行时不再排。员工已经被别的轮次换走（只有这一条不成立）时返回
+    `moved`，什么都不记：调用方按员工此刻的状态重新看。`hit` 记进载荷：
     这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。作业的结论由处理器记进
     `auto_switch_events`。
     """
@@ -402,6 +408,8 @@ async def _try_relay(
             bot = await session.get(Bot, bot_id, populate_existing=True)
             if bot is None:
                 raise _Skip("员工已不存在")
+            if _moved(bot, origin):
+                return "moved"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
             creator = await session.get(User, bot.created_by, populate_existing=True)
@@ -426,6 +434,8 @@ async def _try_relay(
             await session.refresh(bot, with_for_update=True)
             if await _switch_in_flight(session, bot):
                 return "in_flight"
+            if _moved(bot, origin):
+                return "moved"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
             await session.refresh(creator)
@@ -494,17 +504,19 @@ async def _try_rebind(
     candidate: Candidate,
     plan: list[Candidate],
     now: datetime,
-) -> Literal["rebound", "unavailable", "in_flight", "failed", "off"]:
+) -> Literal["rebound", "unavailable", "in_flight", "failed", "off", "moved"]:
     """方案里标了「只改绑定」的候选：现场确认条件还成立，就当场把员工改绑过去，不排切换作业。
 
     - `rebound`：改好了，记了一条 `switched`（`detail.rebind` 为真）。
-    - `unavailable`：条件不成立（开关关了、节点没了能力、探测出来不是同一份目录、探测超时……），
-      什么都没改也不记：调用方照原来的方式给这个候选排切换作业，由那边记结论。
-    - `in_flight` / `off` / `failed`：与 `_try_relay` 同义（`failed` 已记一条原因）。
+    - `unavailable`：条件不成立（开关关了、节点没了能力、探测出来不是同一份目录、探测超时、
+      现场确认出了意料之外的错……），什么都没改也不记：调用方照原来的方式给这个候选排切换作业，
+      由那边记结论。
+    - `in_flight` / `off` / `failed` / `moved`：与 `_try_relay` 同义（`failed` 已记一条原因）。
 
-    加锁顺序、锁下的那一组复查都与 `_try_relay` 相同：先确认条件（要连节点，这时不持有任何
-    锁；探测与问镜像各有时限），再过切换的全部校验（取节点锁），再看档位，再锁员工并把之后
-    可能变了的再看一遍，最后在同一个事务里改绑定并记录。
+    加锁顺序、锁下的那一组复查都与 `_try_relay` 相同：余量不知道的先读一次额度（便宜，读不出
+    余量就不必再去探测目录），再确认条件（要连节点，这时不持有任何锁；探测与问镜像各有时限），
+    再过切换的全部校验（取节点锁），再看档位，再锁员工并把之后可能变了的再看一遍，最后在同一个
+    事务里改绑定并记录。
     """
     started = time.monotonic()
     try:
@@ -512,22 +524,30 @@ async def _try_rebind(
             target = await session.get(RelayServer, candidate.relay_id)
             if target is None:
                 raise _Skip("目标实例已不存在")
-            bot = await session.get(Bot, bot_id, populate_existing=True)
-            if bot is None:
-                raise _Skip("员工已不存在")
-            if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
-                raise _Skip("员工已不在原来的运行时上，或现在不能切换")
-            ready = await rebind.ready(
-                session, bot=bot, target=target, requested=None, cipher=cipher
-            )
-            # 探测的结论（两台节点是不是同一份目录）先落库，下次排方案用得上。
-            await session.commit()
-            if ready is None:
-                return "unavailable"
             if candidate.needs_probe:
                 node = await session.get(RuntimeNode, target.runtime_node_id)
                 seat = accounts.active_seat(node, target.model_provider)
                 await _probe(session, target, seat, cipher, now, active=True)
+            bot = await session.get(Bot, bot_id, populate_existing=True)
+            if bot is None:
+                raise _Skip("员工已不存在")
+            if _moved(bot, origin):
+                return "moved"
+            if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
+                raise _Skip("员工已不在原来的运行时上，或现在不能切换")
+            try:
+                ready = await rebind.ready(
+                    session, bot=bot, target=target, requested=None, cipher=cipher
+                )
+            except Exception as exc:  # noqa: BLE001 现场确认出任何错都按条件不成立：照旧排作业
+                log.warning(
+                    "auto_switch_rebind_check_failed", bot_id=str(bot_id), error=type(exc).__name__
+                )
+                return "unavailable"
+            # 探测的结论（两台节点是不是同一份目录）先落库，下次排方案用得上。
+            await session.commit()
+            if ready is None:
+                return "unavailable"
             creator = await session.get(User, bot.created_by, populate_existing=True)
             if creator is None or creator.status != "active":
                 raise _Skip("员工的创建人账号已停用或不存在")
@@ -550,6 +570,8 @@ async def _try_rebind(
             await session.refresh(bot, with_for_update=True)
             if await _switch_in_flight(session, bot):
                 return "in_flight"
+            if _moved(bot, origin):
+                return "moved"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
             await session.refresh(creator)
@@ -795,6 +817,7 @@ async def ensure_capacity(
     hit: bool = False,
     hit_seat: str | None = None,
     hit_relay_id: uuid.UUID | None = None,
+    again: bool = False,
 ) -> Act:
     """这位员工当前席位的账号用完了就换运行时；返回这一轮该怎么办（见 `Act`）。
 
@@ -807,6 +830,10 @@ async def ensure_capacity(
     - 撞限的是已经换走的旧席位；
     - 旧驱动不报席位（`hit_seat` 为空），而这台节点的席位刚被自动换过：说不清是哪个席位撞的，
       这条消息第一次撞限时先当作旧席位的，让它在新席位上再试一次。
+
+    试候选的工夫员工被同一位员工的另一轮换走了（几轮同时撞上同一个用完的账号）：不再试剩下的
+    候选，按员工此刻所在的实例从头再看一次（`again`，撞限不再算依据）——那边有余量就是
+    `healthy`，也用完了就按用完照常处理；只再看这一次，又被换走就等。
     """
     if await auto_switch.mode(store) != "on":
         return Act("off")
@@ -882,6 +909,7 @@ async def ensure_capacity(
         except seat_switch.SeatSwitchBusy:
             # 别人的换席位迟迟没做完：这一轮先放回去，稍后再看。
             return Act("relay")
+    moved = False
     for candidate in [c for c in plan if c.kind == "relay"]:
         attempted += 1
         if candidate.rebind:
@@ -906,6 +934,9 @@ async def ensure_capacity(
                 return Act("off")
             if done == "in_flight":
                 return Act("relay")
+            if done == "moved":
+                moved = True
+                break
             if done == "failed":
                 continue
         result = await _try_relay(
@@ -922,8 +953,25 @@ async def ensure_capacity(
         )
         if result == "off":
             return Act("off")
+        if result == "moved":
+            moved = True
+            break
         if result != "failed":
             return Act("relay", started=result == "queued")
+    if moved:
+        attempted -= 1
+        if not again:
+            return await ensure_capacity(
+                factory,
+                store,
+                cipher,
+                bot_id=bot_id,
+                trigger=trigger,
+                now=now,
+                session_key=session_key,
+                switches=switches,
+                again=True,
+            )
     return await _wait(
         factory,
         bot_id=bot_id,
