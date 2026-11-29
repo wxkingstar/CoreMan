@@ -35,7 +35,7 @@
 
 ### 升级说明
 
-- 数据库迁移 `0142` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
+- 数据库迁移 `0149` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
 - 不回填数据：升级后每个账号在第一次上报时建记录，并从实例上已有的数字接着算；升级前按席位存下的快照，在对应账号有新观测之前仍会显示。
 - `relay_servers.seat_quotas` 一列保留但不再写入。
 - 接口：`GET /api/admin/runtime-nodes` 的每个席位多一项 `quota`，实例多 `account`、`plan_type`；新增 `POST /api/admin/runtime-nodes/{节点}/{AI}/seats/{席位}/quota-probe`（平台管理员、AI 委员会，记审计 `runtime.seat_quota_probe`）。
