@@ -21,6 +21,7 @@ from coreman.core.assistants.records import (
     visible_to,
 )
 from coreman.core.audit import diff_dict, record_audit
+from coreman.core.bots import rebind
 from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.permissions import can_switch_relay, relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
@@ -30,6 +31,7 @@ from coreman.core.bots.relay_policy import (
     validate_backend_ready,
     validate_model_for_relay,
 )
+from coreman.core.bots.workspace import reserve_workspace
 from coreman.core.bots.workspace_transfer import (
     WorkspaceMode,
     prepare_switch,
@@ -69,6 +71,8 @@ class SwitchResult:
     # 切换时这个员工的会话数，以及其中原生会话原样续用的：回执据此如实说明上下文。
     sessions_total: int = 0
     sessions_native: int = 0
+    # 这次是只改绑定（见 core/bots/rebind.py）：没有隔离、没有等待，也没有搬任何东西。
+    rebind: bool = False
 
 
 async def validate_switch(
@@ -172,6 +176,85 @@ def is_moving(bot: Bot, target: RelayServer, target_directory: str | None) -> bo
     )
 
 
+async def rebind_bound(
+    session: AsyncSession,
+    *,
+    bot: Bot,
+    target: RelayServer,
+    ready: rebind.Ready,
+    new_model: str,
+    actor: User,
+    ip: str | None,
+    automatic: bool = False,
+) -> SwitchResult | None:
+    """只改绑定（条件与效果见 core/bots/rebind.py）。
+
+    调用方已经过了 `validate_switch`、锁住了员工这一行并做完自己的复查。这里在同一个事务里把
+    `ready` 确认过的条件带锁再看一遍，然后改绑定、处理会话、记审计；不调任何节点，不改
+    `workspace_state`。条件不再成立时返回 None，什么都没改，调用方照原来的流程换。提交由调用方做，
+    所以要么整个改成，要么一点没改。
+    """
+    old = await session.get(RelayServer, ready.source_relay_id)
+    if (
+        old is None
+        or bot.relay_server_id != ready.source_relay_id
+        or bot.working_dir != ready.source_dir
+        or bot.workspace_state != "ready"
+        or not await rebind.qualifies(session, bot, old, target)
+    ):
+        return None
+    try:
+        await reserve_workspace(session, target.id, ready.directory, bot_id=bot.id)
+    except ApiError:
+        # 目录被别的员工占着、项目主目录正在改：原来的流程会报出同样的原因。
+        return None
+    catalog = await load_catalog(session)
+    old_model, old_effort, old_directory = bot.model, bot.effort_level, bot.working_dir
+    # 以下只改内存里的行，由调用方一次提交。
+    bot.working_dir = ready.directory
+    bot.relay_server_id, bot.model = target.id, new_model
+    if bot.effort_level:
+        bot.effort_level = fit_effort(new_model, bot.effort_level, catalog)
+    # 还在后台阶段的会话不关：进程留在原实例上跑完，观察与控制按那一段自己记的实例走。
+    total, kept = await rebind.carry_sessions(session, bot, old.model_provider, ready)
+    await record_audit(
+        session,
+        action="bot.switch_relay",
+        actor_id=None if automatic else actor.id,
+        actor_login="auto-switch" if automatic else actor.login_name,
+        target_type="bot",
+        target_id=str(bot.id),
+        diff=diff_dict(
+            {
+                "working_dir": old_directory,
+                "relay_server_id": str(old.id),
+                "model": old_model,
+                "effort_level": old_effort,
+                "rebind": None,
+            },
+            {
+                "working_dir": ready.directory,
+                "relay_server_id": str(target.id),
+                "model": new_model,
+                "effort_level": bot.effort_level,
+                "rebind": True,
+            },
+        ),
+        ip=ip,
+    )
+    await notify_bot_changed(session, bot.id)
+    return SwitchResult(
+        old.id,
+        target.id,
+        old_model,
+        new_model,
+        bot.effort_level,
+        sessions_total=total,
+        sessions_native=kept,
+        rebind=True,
+    )
+
+
 async def switch_relay(
     session: AsyncSession,
     *,
@@ -195,7 +278,17 @@ async def switch_relay(
     `automatic=True` 是额度用完时平台自己换的：校验按无人值守的规则过（`actor` 是员工创建人，
     见 `validate_switch` 的 `unattended`），审计里的操作人记成平台（auto-switch），不记到创建人
     头上。
+
+    目标看得到同一份工作目录、会话状态又镜像在目录里时只改绑定（见 core/bots/rebind.py）：
+    不隔离、不等手上这一轮、不调 `prepare_switch`。条件在取锁之前确认一次（要探测节点），锁住
+    员工之后再看一遍；任何一条不成立就照下面原来的流程换。
     """
+    ready = None
+    if can_switch_relay(actor, bot, member_ids) and visible_to(bot, actor):
+        # 没有权限的人下面的校验会拒绝：不为他去连节点。
+        ready = await rebind.ready(
+            session, bot=bot, target=target, requested=target_directory, cipher=cipher
+        )
     new_model = await validate_switch(
         session,
         bot=bot,
@@ -215,6 +308,19 @@ async def switch_relay(
     await session.refresh(bot, with_for_update=True)
     if bot.version != expected_version:
         raise SwitchError(409, "机器人已被其他操作修改，请刷新后重试", VERSION_CONFLICT)
+    if ready is not None:
+        rebound = await rebind_bound(
+            session,
+            bot=bot,
+            target=target,
+            ready=ready,
+            new_model=new_model,
+            actor=actor,
+            ip=ip,
+            automatic=automatic,
+        )
+        if rebound is not None:
+            return rebound
     changing_directory = bool(target_directory and target_directory != bot.working_dir)
     if (
         bot.workspace_state in {"migrating", "initializing", "busy"}

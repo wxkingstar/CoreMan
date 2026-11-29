@@ -37,7 +37,7 @@ from coreman.core.bots import workspace_transfer
 from coreman.core.bus import tasks
 from coreman.core.chat import chat_logs, sessions
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, ChatSession, RelayServer, RuntimeNode
+from coreman.core.db.models import BackgroundRun, Bot, ChatSession, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
 from coreman.core.logging import get_logger
 from coreman.core.relay import node_links
@@ -199,6 +199,54 @@ async def ready(
     if not same:
         return None
     return Ready(old.id, bot.working_dir, directory, confirmed)
+
+
+async def carry_sessions(
+    session: AsyncSession, bot: Bot, backend: str, ready: Ready
+) -> tuple[int, int]:
+    """改绑时处理这位员工的会话（调用方持有员工行锁，不连节点）。返回（会话总数，原样留着的
+    个数）。
+
+    - 这种 AI（`backend`）的会话都原样留着、首轮把原对话交给驱动备用；只有后台任务还在跑的
+      例外：那个进程留在原实例上接着写它，换新会话、首轮带上原对话。
+    - 留着的里面，`ready.confirmed` 确认过、确认之后又没开过轮（活跃时间没变）的直接续用；其余
+      记下原生记录还在原实例上，各自的第一轮开轮前再接（`catch_up`）。早先已经记着更早一个实例
+      的不改。
+    """
+    rows = list(
+        await session.scalars(
+            select(ChatSession)
+            .where(ChatSession.bot_id == bot.id)
+            .execution_options(populate_existing=True)
+        )
+    )
+    background = set(
+        await session.scalars(
+            select(BackgroundRun.relay_session_id).where(
+                BackgroundRun.bot_id == bot.id, BackgroundRun.state == "running"
+            )
+        )
+    )
+    keep = {
+        row.relay_session_id
+        for row in rows
+        if row.backend == backend and row.relay_session_id not in background
+    }
+    waiting = {
+        row.relay_session_id
+        for row in rows
+        if row.relay_session_id in keep
+        and ready.confirmed.get(row.relay_session_id) != row.last_active_at
+    }
+    await sessions.carry_over(session, bot.id, backend=backend, keep=keep)
+    await sessions.mark_rebound(
+        session,
+        bot.id,
+        relay_sessions=waiting,
+        relay_id=ready.source_relay_id,
+        directory=ready.source_dir,
+    )
+    return len(rows), len(keep)
 
 
 async def catch_up(
