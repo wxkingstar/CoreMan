@@ -70,6 +70,9 @@ class TaskContext:
     secrets: frozenset[str] = frozenset()
     # 这一轮挂了本人的企业微信工具：对话记录只给本人看。
     private_turn: bool = False
+    # 这一轮挂了本人的飞书或企业微信个人工具（不管调没调）：对话记录的工具轨迹上记一个记号，
+    # 这样的会话不写接续摘要。
+    personal_tools_turn: bool = False
     # 这一轮已经判断过是不是单人群（`chat.solo.apply`）：入站阶段判断过，开流前不再问一次飞书。
     solo_checked: bool = False
     # 各能力写给本轮块的状态（授权状态、已保存的凭证、续接阶段等），一条一段。会变的内容只能

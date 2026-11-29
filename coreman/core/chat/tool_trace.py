@@ -22,6 +22,10 @@ NAME_CHARS = 80
 TARGET_CHARS = 120
 # 过闸门之前保留的长度：留足余量，开头 TARGET_CHARS 个字符里出现的凭据都还是完整的。
 RAW_CHARS = 2000
+# 这一轮挂了本人的飞书 / 企微个人工具时，平台在轨迹开头记的一条（`{"tool": PERSONAL_MARK}`）：
+# 调没调、驱动报的工具名认不认得出都记，接续摘要按它挡掉整个会话（见 core/chat/handoff.py）。
+# 它不是一次调用：写成一行时不出现。
+PERSONAL_MARK = "__personal__"
 
 # 参数里可能是操作对象的键（去掉下划线、转小写后比较），按优先级排。
 _KEYS = (
@@ -160,6 +164,8 @@ def render(trace: Any, *, last: int | None = None) -> str:
     parts = []
     for item in trace:
         if not isinstance(item, dict) or not isinstance(item.get("tool"), str):
+            continue
+        if item["tool"] == PERSONAL_MARK:
             continue
         target = item.get("target")
         named = isinstance(target, str) and target

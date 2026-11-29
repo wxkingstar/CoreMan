@@ -240,6 +240,51 @@ async def test_sessions_that_used_the_owners_personal_tools_are_never_sent(
     assert row.handoff_summary is None and row.handoff_summary_for == old
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        # 这一轮挂了本人的个人工具、一次都没调：对话记录上只有平台记下的记号。
+        ("tool_trace", [{"tool": "__personal__"}]),
+        # 驱动报的工具名是空的：认不出是哪个工具，只有记号可依。
+        ("tool_trace", [{"tool": "__personal__"}, {"tool": "", "target": "收件箱"}]),
+        # 没有记号时按工具名认：Antigravity 可能报的几种写法，和企微个人工具的原名。
+        ("tool_trace", [{"tool": "mcp_coreman_feishu_personal_feishu_mail_search", "target": ""}]),
+        ("tool_trace", [{"tool": "feishu_mail_search", "target": "发票"}]),
+        ("tool_trace", [{"tool": "feishu_authorize", "target": ""}]),
+        ("tools_used", ["feishu_calendar_list"]),
+        ("tools_used", ["wecom_call"]),
+    ],
+)
+async def test_turns_with_the_owners_personal_tools_mounted_are_caught_however_tools_are_named(
+    db_engine: AsyncEngine, db_session: AsyncSession, field: str, value: Any
+) -> None:
+    """不靠猜工具名：挂了本人工具的一轮由平台记在对话记录上；工具名只是第二道防线。"""
+    bot = await _bot(db_session)
+    sid = await _session(db_session, bot, "a")
+    await add_turns(db_session, bot, "a", sid, THREE_TURNS)
+    await add_turns(
+        db_session,
+        bot,
+        "a",
+        sid,
+        [("看下我的邮件", "有三封")],
+        start=datetime.now(UTC),
+        **{field: value},
+    )
+    old, _ = await moved_to(db_session, bot, "a", "codex")
+    stub = StubSummarizer()
+
+    assert await _ensure(db_engine, stub, bot) == "skipped"
+
+    assert stub.transcripts == []
+    row = await _row(db_session, bot)
+    assert row.handoff_summary is None and row.handoff_summary_for == old
+    from coreman.core.chat import tool_trace
+
+    # 用例里写的就是平台记的那个记号。
+    assert tool_trace.PERSONAL_MARK == "__personal__"
+
+
 async def test_other_mcp_tools_do_not_stop_the_summary(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
@@ -251,7 +296,11 @@ async def test_other_mcp_tools_do_not_stop_the_summary(
         "a",
         sid,
         THREE_TURNS,
-        tool_trace=[{"tool": "mcp__coreman_collaboration__search_collaborators", "target": ""}],
+        tool_trace=[
+            {"tool": "mcp__coreman_collaboration__search_collaborators", "target": ""},
+            # 群文档工具不是本人的个人工具。
+            {"tool": "mcp__coreman_feishu_docs__feishu_doc_read", "target": ""},
+        ],
         tools_used=["mcp__coreman_collaboration__search_collaborators"],
     )
     await moved_to(db_session, bot, "a", "codex")

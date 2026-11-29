@@ -190,3 +190,16 @@ def test_trace_leaves_look_alikes_without_a_secret_word_alone() -> None:
 def test_trace_drops_nul_characters() -> None:
     (entry,) = _trace(("Ba\x00sh", "echo a\x00b", ""))
     assert entry == {"tool": "Bash", "target": "echo ab"}
+
+
+def test_render_never_shows_the_personal_tools_mark() -> None:
+    """「这一轮挂了本人的个人工具」的记号只给平台自己看：轨迹写成一行时不出现。"""
+    from coreman.core.chat import tool_trace
+
+    mark = {"tool": tool_trace.PERSONAL_MARK}
+    assert tool_trace.render([mark]) == ""
+    trace = [mark, *_trace(*[("Bash", f"step {i}", "") for i in range(3)])]
+    assert tool_trace.render(trace) == "Bash（step 0）；Bash（step 1）；Bash（step 2）"
+    left_out = "（更早的 1 次调用略）；Bash（step 1）；Bash（step 2）"
+    assert tool_trace.render(trace, last=2) == left_out
+    assert tool_trace.PERSONAL_MARK not in tool_trace.render(trace, last=1)

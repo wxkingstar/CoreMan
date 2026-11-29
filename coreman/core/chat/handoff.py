@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import re
 import time
@@ -160,16 +161,37 @@ _MARKERS = re.compile(
     re.IGNORECASE,
 )
 # 本人的飞书 / 企微个人工具（各驱动按这两个服务名挂上）：工具名是「mcp__服务名__工具名」，
-# OpenCode 是「服务名_工具名」。用过它们的轮次里有本人的邮件、文档、日程等内容。
+# OpenCode 是「服务名_工具名」，别的驱动可能是「mcp_服务名_工具名」或只报工具原名。用过它们的
+# 轮次里有本人的邮件、文档、日程等内容。
 PERSONAL_TOOL_SERVERS = ("coreman_feishu_personal", "coreman_wecom_personal")
 
 
+@functools.cache
+def _personal_tool_names() -> frozenset[str]:
+    """两套个人工具清单里的工具原名（驱动只报原名时按它认）。用到时才导入清单。"""
+    from coreman.core.feishu_personal import tools as feishu_tools
+    from coreman.core.wecom_personal import tools as wecom_tools
+
+    wecom = {item["name"] for item in wecom_tools.definitions("all")}
+    return frozenset(feishu_tools.TOOLS) | feishu_tools.AUTH_TOOLS | wecom
+
+
 def _used_personal_tools(row: ChatLog) -> bool:
+    """这一轮挂过或用过本人的个人工具。
+
+    先看平台在开轮时记下的记号（挂了就记，调没调、工具名是什么都不影响）；工具名只是第二道防线，
+    给记号出现之前的记录和万一漏记的情况。
+    """
     names = list(row.tools_used or [])
     for call in row.tool_trace or []:
         if isinstance(call, dict) and isinstance(call.get("tool"), str):
             names.append(call["tool"])
-    return any(name.removeprefix("mcp__").startswith(PERSONAL_TOOL_SERVERS) for name in names)
+    if tool_trace.PERSONAL_MARK in names:
+        return True
+    bare = _personal_tool_names()
+    return any(
+        name in bare or any(server in name for server in PERSONAL_TOOL_SERVERS) for name in names
+    )
 
 
 def _turn(row: ChatLog) -> str:
@@ -192,9 +214,9 @@ async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
 
     以下情况返回 None（这个会话不生成摘要，什么也不发出去，照旧带原文）：取到的轮次不足
     MIN_TURNS；或其中任何一轮是只给本人看的（`private`：挂了本人工具的私聊、单人群、助理调度来的
-    一轮）；或任何一轮用过本人的飞书 / 企微个人工具（`tools_used` 或工具轨迹里有
-    PERSONAL_TOOL_SERVERS 的工具）。调用方保证不是个人助理的会话（助理的正文在库里是密文，这里
-    不还原、也不该读）。
+    一轮）；或任何一轮挂过本人的飞书 / 企微个人工具（工具轨迹上有平台记的 PERSONAL_MARK），
+    或 `tools_used`、工具轨迹里有个人工具的名字。调用方保证不是个人助理的会话（助理的正文在库里
+    是密文，这里不还原、也不该读）。
     """
     ids = [row.relay_session_id]
     for entry in row.lineage or []:

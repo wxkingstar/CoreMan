@@ -78,6 +78,11 @@ DATA_RULES = "\n".join(
 )
 
 
+def mounted(env: dict[str, str]) -> bool:
+    """这一轮挂了本人的飞书工具（发了调用凭证就算，授权到了哪一步都一样）。"""
+    return policy.PREFIX + "TOKEN" in env
+
+
 def connect_requested(text: str) -> bool:
     """本人要连接飞书：整句「连接飞书」「连接我的飞书」或斜杠指令 /connect。"""
     return command_text(text) in CONNECT_WORDS or normalize(text) == CONNECT_SLASH_COMMAND

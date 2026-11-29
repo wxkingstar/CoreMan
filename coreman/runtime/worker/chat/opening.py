@@ -850,6 +850,11 @@ class OpenStage(ChatStageBase):
         ctx.private_turn = (
             wecom_personal.mounted(env) or ctx.task.kind == BOT_HELP_KIND or intake.solo
         )
+        from coreman.runtime.worker.chat import personal
+
+        # 挂了本人的个人工具：对话记录上记下（见 records.log_entry），这个会话不写接续摘要。
+        # 按这里实际下发的凭证认，不靠各驱动报上来的工具名。
+        ctx.personal_tools_turn = personal.mounted(env) or wecom_personal.mounted(env)
         # env 到这里才齐（业务系统 + 协作 + 两套个人工具 + 本人定时任务 + 个人凭证），
         # 出站闸门必须按最终的这一份建；个人凭证按值强制脱敏，不看键名。
         # 写进后台阶段的进程时，进程里还是开工那一轮的凭据：出站按那一份一起过滤。

@@ -510,6 +510,45 @@ async def test_verified_oauth_completion_preserves_new_attempt_capability(
         assert value(response) == {"error": "authorization_changed"}
 
 
+@pytest.mark.parametrize("scenario", ["normal", "error_finish"])
+async def test_a_turn_with_the_personal_tools_mounted_is_marked_on_its_chat_log(
+    db_session, app, db_engine, scenario
+):
+    """挂了本人飞书工具的一轮，对话记录的工具轨迹开头记一个记号（一次工具都没调的也记）：
+    接续摘要按它挡掉整个会话，不靠认工具名。记号不改这一轮的可见范围。"""
+    from sqlalchemy import select
+
+    from coreman.core.chat import tool_trace
+    from coreman.core.db.models import ChatLog
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+    from tests.api.test_feishu_personal import grant
+    from tests.fakes.fake_relay import FakeRelay
+
+    bot, user, task = await setup(db_session, app)
+    await grant(db_session, app, bot, user)
+    message = "看看我的邮件"
+    intake = await intake_for(db_session, bot, task, message)
+    intake.inbound.payload = {
+        **intake.inbound.payload,
+        "parts": [{"type": "text", "text": message}],
+    }
+    task.payload = {**task.payload, "message": intake.inbound.payload}
+    await db_session.commit()
+    fake = FakeRelay(scenario)
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    await ChatTaskHandler().run(ctx)
+    await ctx.chat_logs.drain(5)
+    assert fake.requests[0]["env_vars"][policy.PREFIX + "TOKEN"]
+
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log is not None and log.status != "running" and log.private is False
+    mark = {"tool": tool_trace.PERSONAL_MARK}
+    # 「normal」调过一次 Bash；「error_finish」一个工具都没调。
+    expected = [mark, {"tool": "Bash", "target": ""}] if scenario == "normal" else [mark]
+    assert log.tool_trace == expected
+    assert tool_trace.PERSONAL_MARK not in tool_trace.render(log.tool_trace)
+
+
 async def test_session_link_rules_by_chat_type_and_identity(db_session, app, db_engine):
     from dataclasses import replace
 
