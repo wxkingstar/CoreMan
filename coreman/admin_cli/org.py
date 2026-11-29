@@ -11,7 +11,7 @@ from coreman.admin_cli.client import AdminClient, CliError
 
 TEAMS = "/api/admin/teams"
 USERS = "/api/admin/users"
-TEAM_FIELDS = ("slug", "name_zh", "name_ja", "name_en", "sort_order", "enabled")
+TEAM_FIELDS = ("slug", "name_zh", "name_ja", "name_en", "sort_order", "enabled", "is_default")
 TEAM_OPTIONS = {"name": "name_zh", "name_ja": "name_ja", "name_en": "name_en", "sort": "sort_order"}
 ROLES = ("platform_admin", "ai_committee", "team_lead", "member")
 
@@ -43,6 +43,12 @@ def register(sub: Any) -> None:
     p.add_argument("--name-en")
     p.add_argument("--sort", type=int)
     p.add_argument("--enabled", type=on_off, metavar="on|off")
+    p.add_argument(
+        "--default",
+        type=on_off,
+        metavar="on|off",
+        help="新成员默认团队：同步新建的成员没命中归属规则时归入；只能有一个，设了会取消原来的",
+    )
     p = leaf(ops, "delete", "删除团队（须先移走成员、AI 员工与运行时）", delete_team)
     p.add_argument("team")
     add_yes(p)
@@ -99,6 +105,7 @@ async def list_teams(c: AdminClient, args: argparse.Namespace) -> int:
                 ("slug", "slug"),
                 ("名称", "name_zh"),
                 ("状态", output.enabled),
+                ("默认", lambda t: "是" if t.get("is_default") else ""),
                 ("成员数", "member_count"),
                 ("归属规则", lambda t: len(t["rules"])),
             ],
@@ -133,6 +140,7 @@ async def show_team(c: AdminClient, args: argparse.Namespace) -> int:
             ("id", "id"),
             ("状态", output.enabled),
             ("排序", "sort_order"),
+            ("新成员默认团队", lambda t: "是" if t.get("is_default") else "否"),
             ("成员数", "member_count"),
         ],
     )
@@ -152,7 +160,9 @@ async def create_team(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 async def set_team(c: AdminClient, args: argparse.Namespace) -> int:
-    updates = changed(args, {**TEAM_OPTIONS, "slug": "slug", "enabled": "enabled"})
+    updates = changed(
+        args, {**TEAM_OPTIONS, "slug": "slug", "enabled": "enabled", "default": "is_default"}
+    )
     if not updates:
         raise CliError("没有要修改的字段，见 --help")
     team = await c.team(args.team)
