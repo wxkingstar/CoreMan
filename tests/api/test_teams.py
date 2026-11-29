@@ -44,6 +44,31 @@ async def test_team_crud_and_rules(client: httpx.AsyncClient, db_session: AsyncS
     assert (await client.get("/api/admin/teams")).json()["data"][0]["member_count"] == 1
 
 
+async def test_only_one_default_team(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    await login_as(client, db_session, role="platform_admin")
+    first = await client.post("/api/admin/teams", json={**TEAM, "is_default": True})
+    assert first.status_code == 201 and first.json()["data"]["is_default"] is True
+    second = await client.post("/api/admin/teams", json={**TEAM, "slug": "other"})
+    assert second.json()["data"]["is_default"] is False
+    sid = second.json()["data"]["id"]
+    upd = await client.put(
+        f"/api/admin/teams/{sid}", json={**TEAM, "slug": "other", "is_default": True}
+    )
+    assert upd.status_code == 200, upd.text
+    flags = {
+        t["slug"]: t["is_default"] for t in (await client.get("/api/admin/teams")).json()["data"]
+    }
+    assert flags == {"backend": False, "other": True}
+    third = await client.post(
+        "/api/admin/teams", json={**TEAM, "slug": "third", "is_default": True}
+    )
+    assert third.status_code == 201, third.text
+    flags = {
+        t["slug"]: t["is_default"] for t in (await client.get("/api/admin/teams")).json()["data"]
+    }
+    assert flags == {"backend": False, "other": False, "third": True}
+
+
 async def test_duplicate_slug_409_and_delete_audit_diff(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
