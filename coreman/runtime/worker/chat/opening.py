@@ -56,7 +56,7 @@ from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.runtime.worker.background import TimeoutSupervisor
 from coreman.runtime.worker.chat.base import ChatStageBase
-from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE
+from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE, IMMEDIATE_ORIGINS
 from coreman.runtime.worker.chat.models import Intake, Prepared
 from coreman.runtime.worker.chat.records import log_entry
 from coreman.runtime.worker.context import TaskContext
@@ -195,6 +195,41 @@ class OpenStage(ChatStageBase):
             await group_observe.read_cards(lines, intake.bot, intake.chat_id, ctx.cipher)
         except Exception as exc:  # noqa: BLE001 见上
             ctx.log.warning("group_cards_read_failed", error_type=type(exc).__name__)
+
+    async def _prepare_handoff(self, ctx: TaskContext, intake: Intake) -> None:
+        """换到另一种底座之后这个会话的第一轮：开轮之前把接续摘要写好——开轮时持有 bot 行锁，
+        不能在那里等外部接口。部署没配摘要模型时什么都不做，也不查库。
+
+        只为按会话键续接的轮次做。自己指定 relay 会话的入口（改写了 `_session_info` 的：问卷
+        提交、凭证与审批的续接、助理的几种回合）和协作的续接不带续接文本，用不上；旁听插话与
+        调度是当下才有意义的轮次，不为它等（会话上已经有写好的摘要时照样用）。个人助理不写。
+        出任何意外都不拦这一轮：这一轮照旧带原文。
+        """
+        summarizer = ctx.handoff_summarizer
+        if summarizer is None or is_assistant(intake.bot):
+            return
+        payload = ctx.task.payload
+        if (
+            type(self)._session_info is not OpenStage._session_info
+            or payload.get("origin") in IMMEDIATE_ORIGINS
+            or payload.get("collaboration_phase") == "resume"
+        ):
+            return
+        from coreman.core.chat import handoff
+
+        try:
+            outcome = await handoff.ensure(
+                ctx.session_factory,
+                summarizer,
+                bot_id=intake.bot.id,
+                session_key=intake.session_key,
+                ttl_hours=int(await ctx.settings_store.get("session_ttl_hours", default=72)),
+            )
+        except Exception as exc:  # noqa: BLE001 摘要只是锦上添花，出什么错都不拦这一轮
+            ctx.log.warning("handoff_summary_step_failed", error_type=type(exc).__name__)
+            return
+        if outcome != "none":
+            ctx.log.info("handoff_summary", outcome=outcome)
 
     async def _wait_transcript(self, ctx: TaskContext, intake: Intake) -> bool:
         """个人助理：上一轮被取消、它的转录还在从节点传回来的路上时，等它到了再开轮。

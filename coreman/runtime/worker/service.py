@@ -91,6 +91,9 @@ class WorkerService(Service):
         from coreman.core.chat.transcribe import from_settings as transcriber_from_settings
 
         self._transcriber = transcriber_from_settings(settings)
+        from coreman.core.chat.handoff import from_settings as summarizer_from_settings
+
+        self._handoff_summarizer = summarizer_from_settings(settings)
         from coreman.core.assistants.approvals import attachments
 
         self._tmp_store = attachments.store(settings)
@@ -275,6 +278,7 @@ class WorkerService(Service):
             openuserid=self._openuserid,
             media_fetcher=self._media_fetcher,
             transcriber=self._transcriber,
+            handoff_summarizer=self._handoff_summarizer,
             tmp_store=self._tmp_store,
         )
         run = asyncio.create_task(self._run(ctx), name=f"task-{task.id}")

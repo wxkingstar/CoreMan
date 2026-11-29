@@ -119,6 +119,7 @@ def build_ctx(
     openuserid=None,
     media_fetcher=None,
     public_base_url: str = "http://localhost",
+    handoff_summarizer=None,
 ) -> TaskContext:  # type: ignore[no-untyped-def]
     factory = make_session_factory(engine)
     return TaskContext(
@@ -132,6 +133,7 @@ def build_ctx(
         public_base_url=public_base_url,
         openuserid=openuserid,
         media_fetcher=media_fetcher,
+        handoff_summarizer=handoff_summarizer,
         **({"clock": clock} if clock else {}),
     )
 

@@ -1,0 +1,256 @@
+"""换到另一种底座之后的第一轮：开轮之前写接续摘要。部署没配摘要模型时，开轮与以前完全一样。"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+from sqlalchemy import select, text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+
+from coreman.core.chat import sessions
+from coreman.core.db.models import Bot, ChatLog, ChatSession
+from coreman.runtime.worker.chat_handler import ChatTaskHandler
+from tests.fakes.fake_relay import FakeRelay
+from tests.integration.handoff_helpers import SUMMARY, StubSummarizer
+from tests.integration.test_chat_handler import chat_task, seed_bot
+from tests.integration.worker_helpers import build_ctx
+
+QUESTIONS = ("第一问", "第二问", "第三问", "第四问")
+
+
+@pytest.fixture(autouse=True)
+def _fresh_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    from coreman.core.chat import handoff
+
+    monkeypatch.setattr(handoff, "_paused_until", 0.0)
+
+
+async def run(  # type: ignore[no-untyped-def]
+    engine: AsyncEngine, task, relay: FakeRelay, summarizer: Any = None
+):
+    """跑一轮；`summarizer` 是部署配置的摘要模型（默认没配）。"""
+    ctx = build_ctx(
+        engine,
+        task,
+        relay_client_factory=lambda _r: relay.client(),
+        **({"handoff_summarizer": summarizer} if summarizer is not None else {}),
+    )
+    await asyncio.wait_for(ChatTaskHandler().run(ctx), 30)
+    await ctx.chat_logs.drain(5)
+    return ctx
+
+
+async def session_row(db_session: AsyncSession, bot: Bot, key: str = "zs") -> ChatSession:
+    row = await db_session.get(ChatSession, (bot.id, key), populate_existing=True)
+    assert row is not None
+    return row
+
+
+async def from_another_backend(
+    db_engine: AsyncEngine, db_session: AsyncSession, **bot: Any
+) -> tuple[Bot, FakeRelay, uuid.UUID]:
+    """员工聊过四轮，然后从另一种底座换到了现在这一种：原生会话带不过来，会话键换了新的 relay
+    会话、等着首轮的文字续接。返回（员工，假 relay，被留在身后的那个 relay 会话）。"""
+    seeded, _, _ = await seed_bot(db_session, **bot)
+    fake = FakeRelay("normal")
+    for question in QUESTIONS:
+        await run(db_engine, await chat_task(db_session, seeded, question), fake)
+    row = await session_row(db_session, seeded)
+    behind = row.relay_session_id
+    # 那四轮当作是在另一种底座上聊的：换运行时把它记进沿革，换到现在的底座。
+    row.backend = "codex"
+    await sessions.carry_over(db_session, seeded.id, backend="claude", keep=set())
+    await db_session.commit()
+    row = await session_row(db_session, seeded)
+    assert sessions.handoff_target(row) == behind
+    return seeded, fake, behind
+
+
+async def test_first_turn_on_another_backend_gets_its_summary_written_before_it_opens(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, fake, behind = await from_another_backend(db_engine, db_session)
+    asked_at: list[tuple[int, str]] = []
+
+    class Probing(StubSummarizer):
+        async def summarize(self, transcript: str) -> str | None:
+            # 等摘要的时候：这一轮还没派给运行时；没有人占着员工的行（另一条连接能立即锁住它）。
+            async with db_engine.connect() as other:
+                await other.execute(
+                    text("SELECT 1 FROM bots WHERE id = :id FOR UPDATE NOWAIT"), {"id": bot.id}
+                )
+                await other.rollback()
+            asked_at.append((len(fake.requests), transcript))
+            return await super().summarize(transcript)
+
+    stub = Probing()
+    fake.scenario = "error_finish"
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+
+    ((sent_before, transcript),) = asked_at
+    assert sent_before == len(QUESTIONS) and "第一问" in transcript and "第四问" in transcript
+    # 这一轮没成功：摘要留在会话上，下一轮直接用，不再问摘要模型。
+    row = await session_row(db_session, bot)
+    assert row.handoff_summary == SUMMARY and row.handoff_summary_for == behind
+    fake.scenario = "normal"
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake, stub)
+    assert len(stub.transcripts) == 1
+    # 首轮成功：和续接记号一起清掉；之后的轮次不再查、不再问。
+    row = await session_row(db_session, bot)
+    assert (row.inherited_from, row.handoff_summary, row.handoff_summary_for) == (None, None, None)
+    await run(db_engine, await chat_task(db_session, bot, "第六问"), fake, stub)
+    assert len(stub.transcripts) == 1
+
+
+@pytest.mark.parametrize("case", ["hang", "error", "raises_outside"])
+async def test_turn_still_runs_when_the_summary_cannot_be_written(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    """摘要接口一直不回、报错，或这一步自己出了意外：这一轮照常开、照常回复。"""
+    from coreman.core.chat import handoff
+
+    bot, fake, _ = await from_another_backend(db_engine, db_session)
+    monkeypatch.setattr(handoff, "TIMEOUT_SECONDS", 0.05)
+    stub = StubSummarizer(hang=True) if case == "hang" else StubSummarizer(error=OSError("x"))
+    if case == "raises_outside":
+
+        async def broken(*_args: Any, **_kwargs: Any) -> str:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(handoff, "ensure", broken)
+    task = await chat_task(db_session, bot, "第五问")
+
+    await run(db_engine, task, fake, stub)
+
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log is not None and log.status == "success"
+    assert len(fake.requests) == len(QUESTIONS) + 1
+
+
+async def test_without_a_summary_model_the_step_touches_nothing(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """部署没配摘要模型（默认）：开轮前这一步不查库、不调用任何东西。"""
+    from coreman.core.chat import handoff
+
+    bot, fake, _ = await from_another_backend(db_engine, db_session)
+    called: list[object] = []
+
+    async def spy(*args: Any, **_kwargs: Any) -> str:
+        called.append(args)
+        return "none"
+
+    monkeypatch.setattr(handoff, "ensure", spy)
+
+    def no_database() -> Any:
+        raise AssertionError("开轮前这一步不该碰数据库")
+
+    ctx: Any = SimpleNamespace(
+        handoff_summarizer=None,
+        session_factory=no_database,
+        settings_store=_Settings(called),
+        task=SimpleNamespace(payload={}),
+        log=SimpleNamespace(info=called.append, warning=called.append),
+    )
+    await ChatTaskHandler()._prepare_handoff(ctx, SimpleNamespace(bot=bot, session_key="zs"))
+    assert called == []
+    # 整轮跑下来同样不调用它。
+    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake)
+    assert called == []
+    # 对照：配了摘要模型，这一步才会读会话有效期、去看这个会话。
+    ctx.handoff_summarizer = StubSummarizer()
+    await ChatTaskHandler()._prepare_handoff(ctx, SimpleNamespace(bot=bot, session_key="zs"))
+    assert called[0] == "session_ttl_hours" and len(called) == 2
+
+
+class _Settings:
+    """只认会话有效期的假设置：记下读了哪一项。"""
+
+    def __init__(self, seen: list[Any] | None = None) -> None:
+        self.seen = seen if seen is not None else []
+
+    async def get(self, key: str, default: Any = None) -> Any:
+        self.seen.append(key)
+        return 48
+
+
+def _handlers() -> list[type]:
+    """对话流水线的全部任务处理器（`ChatTaskHandler` 和它的各级子类；模块清单同 worker 入口）。"""
+    import importlib
+
+    for name in (
+        "approval_resume",
+        "assistant_approvals",
+        "assistant_bot_help",
+        "assistant_cold_start",
+        "assistant_handover",
+        "assistant_jobs",
+        "choice_submit",
+        "credential_resume",
+        "platform_turn",
+    ):
+        importlib.import_module(f"coreman.runtime.worker.{name}")
+    found: list[type] = []
+    pending: list[type] = [ChatTaskHandler]
+    while pending:
+        current = pending.pop()
+        # 别的用例文件里为测试临时定义的子类不算。
+        if current.__module__.startswith("coreman."):
+            found.append(current)
+        pending.extend(current.__subclasses__())
+    return found
+
+
+async def test_only_turns_that_carry_by_session_key_wait_for_a_summary(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """哪些轮次会在开轮前等摘要：按会话键续接的；自己指定 relay 会话的入口、个人助理、旁听
+    插话、调度回合、协作的续接都不等。"""
+    from coreman.core.chat import handoff
+    from coreman.runtime.worker.chat.opening import OpenStage
+
+    bot, _, _ = await seed_bot(db_session)
+    called: list[tuple[str, int]] = []
+
+    async def spy(*_args: Any, **kwargs: Any) -> str:
+        called.append((kwargs["session_key"], kwargs["ttl_hours"]))
+        return "none"
+
+    monkeypatch.setattr(handoff, "ensure", spy)
+
+    async def waits(handler: type, payload: dict[str, Any], bot_row: Any = bot) -> bool:
+        called.clear()
+        ctx: Any = SimpleNamespace(
+            handoff_summarizer=StubSummarizer(),
+            session_factory=None,
+            settings_store=_Settings(),
+            task=SimpleNamespace(payload=payload),
+            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+        )
+        await handler()._prepare_handoff(ctx, SimpleNamespace(bot=bot_row, session_key="zs"))
+        return called == [("zs", 48)]
+
+    handlers = _handlers()
+    own_session = {h for h in handlers if h._session_info is not OpenStage._session_info}
+    # 这份名单变了（新加了一种自己指定 relay 会话的入口）要回来看这条用例。
+    assert {h.__name__ for h in own_session} == {
+        "ChoiceSubmitHandler",
+        "CredentialResumeHandler",
+        "ApprovalResumeHandler",
+        "AssistantHandoverHandler",
+        "AssistantBotHelpHandler",
+        "AssistantSubtaskHandler",
+    }
+    for handler in handlers:
+        assert await waits(handler, {}) is (handler not in own_session), handler.__name__
+    assert await waits(ChatTaskHandler, {"continue_after_limit": 1})
+    assert await waits(ChatTaskHandler, {"api_task_id": "t1"})
+    assert not await waits(ChatTaskHandler, {"origin": "observe"})
+    assert not await waits(ChatTaskHandler, {"origin": "dispatch"})
+    assert not await waits(ChatTaskHandler, {"collaboration_phase": "resume"})
+    assistant = SimpleNamespace(id=bot.id, kind="assistant")
+    assert not await waits(ChatTaskHandler, {}, assistant)
