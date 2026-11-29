@@ -279,8 +279,10 @@ async def create(
     review_required: bool | None = None,
     priority: str = "normal",
     due_at: datetime | None = None,
+    source: str = "web",
+    origin_bot_id: uuid.UUID | None = None,
 ) -> WorkTask:
-    """网页上建任务：建的人就是发起人和代表人。"""
+    """人建任务（网页上，或在 AI 员工私聊里确认建立）：建的人就是发起人和代表人。"""
     title = _require(title, "标题", TITLE_MAX)
     summary = _require(summary, "一句话说明", SUMMARY_MAX, required=False)
     brief = _require(brief, "背景与要求", BRIEF_MAX, required=False)
@@ -293,7 +295,8 @@ async def create(
         summary=summary,
         brief=brief,
         status="todo",
-        source="web",
+        source=source,
+        origin_bot_id=origin_bot_id,
         requester_user_id=user.id,
         requester_name=name_of(user),
         principal_user_id=user.id,

@@ -6,14 +6,16 @@
 
 ## 读什么，不读什么
 
-读五类来源：
+读七类来源：
 
 | 来源 | 内容 |
 |---|---|
 | 各 AI 员工的规则文档 | 工作目录里的 `AGENTS.md` 与 `docs/`（自带代码仓库的员工也读） |
 | 业务系统目录 | 系统说明、使用指引、模块与操作的一句话说明、哪些 AI 员工可用；不含地址 |
 | 名录 | 团队、成员的姓名与职位、AI 员工的说明、职责、提示词、创建人与管理成员 |
-| 任务平台 | 已完成的任务：网页上建的、多人群里调度出来的，以及它们的子任务 |
+| 任务平台 | 已完成的任务：网页上建的、多人群里调度出来的，以及它们的子任务；带上过程里的关键节点（问了谁、谁怎么答复、交给了谁、谁验收、哪里失败） |
+| 定时任务 | AI 员工按时自动执行、结果发到群里的任务：名称、时间表与时区、要做的事、创建人；目标群都要在群名单里判定为可读 |
+| 调用统计 | 近 30 天 AI 员工经平台代理实际执行的业务系统调用，按系统、操作、AI 员工汇总成「很常用 / 常用 / 时常用到 / 偶尔用到」几档；只有次数，没有调用内容和调用人 |
 | 群对话 | 内部工作群里人的发言和 AI 员工的回复，按天读已经过完的日子 |
 
 不读，由代码排除：
@@ -22,6 +24,7 @@
 - 只给本人看的回合（挂了本人工具的、单人群里的），即使发生在群里。
 - 私聊、单人群里发起的任务；认不出是不是多人群的也不读。
 - 镜像进任务平台的业务系统任务和求助记录。
+- 发给个人的定时任务、一次性的提醒、发到不可读的群的定时任务；只是发起等人确认、被拒绝的调用；测试环境系统的调用。
 - 成员的邮箱、手机号；服务账号；停用的员工。
 
 对话原文不进调度员的工作目录。平台从库里读材料，交给一轮抽取，只留下抽出的事实条目。
@@ -85,15 +88,15 @@
 
 ## 开启
 
-在管理台的「知识库」页选一个调度员、打开「每天自动运行」并保存。或者在平台容器里用命令行（`./deploy/coreman knowledge …`）：
+在管理台的「知识库」页选一个调度员、打开「每天自动运行」并保存。或者用命令行：在自己电脑上 `coreman login` 之后直接执行，或在平台容器里用 `./deploy/coreman knowledge … --as <平台管理员登录名>`。除了 `run`，这些命令都经管理接口执行，要平台管理员身份，并记审计：
 
 ```bash
-./deploy/coreman knowledge set --bot <调度员的标识> --enable
+coreman knowledge set --bot <调度员的标识> --enable
 ```
 
 承接知识库的 AI 员工必须是调度员角色，全平台只有一个。开启后 scheduler 每天在约定时间之后跑一次（默认 2 点，时区默认 `Asia/Shanghai`）。
 
-第一次对已有数据跑一轮（冷启动）：
+第一次对已有数据跑一轮（冷启动）。`run` 直连数据库，只能在平台容器里执行，不需要 `--as`：
 
 ```bash
 ./deploy/coreman knowledge run --cold-start
@@ -104,16 +107,18 @@
 其他命令：
 
 ```bash
-./deploy/coreman knowledge set --hour 3 --timezone Asia/Tokyo   # 每天几点开始
-./deploy/coreman knowledge set --quota-7d 60 --quota-5h 70      # 额度用到百分之几就不再用
-./deploy/coreman knowledge set --review weekly                  # 审阅通知：daily / weekly / off
-./deploy/coreman knowledge set --keywords 董事会,并购             # 敏感群名关键词（整体替换）
-./deploy/coreman knowledge set --disable                        # 关闭每天自动运行
-./deploy/coreman knowledge status                               # 设置、条目计数、最近几次运行
-./deploy/coreman knowledge chats                                # 见过的群和各自的状态
-./deploy/coreman knowledge exclude <群标识>                      # 加入黑名单并清除它的条目
-./deploy/coreman knowledge include <群标识>                      # 移出黑名单
-./deploy/coreman knowledge purge K-123 K-124                    # 清除条目，并当场把 Wiki 里的内容去掉
+coreman knowledge set --hour 3 --timezone Asia/Tokyo   # 每天几点开始
+coreman knowledge set --quota-7d 60 --quota-5h 70      # 额度用到百分之几就不再用
+coreman knowledge set --review weekly                  # 审阅通知：daily / weekly / off
+coreman knowledge set --keywords 董事会,并购             # 敏感群名关键词（整体替换；空字符串清空）
+coreman knowledge set --disable                        # 关闭每天自动运行
+coreman knowledge status                               # 设置、条目计数、最近几次运行
+coreman knowledge runs [--limit 20]                    # 运行记录
+coreman knowledge chats [--state scanning|skipped|manual]   # 见过的群和各自的状态
+coreman knowledge exclude <群标识> --yes                # 加入黑名单并清除它的条目
+coreman knowledge include <群标识>                      # 移出黑名单
+coreman knowledge items [--source group] [--kind role] [--status compiled] [--search 退款|K-123]
+coreman knowledge purge K-123 K-124 --yes              # 清除条目；Wiki 里的内容由 scheduler 几分钟内去掉
 ```
 
 ## Wiki 的结构
@@ -129,6 +134,7 @@ docs/
   bots/<员工>.md          每个 AI 员工一页
   decisions/<年月>.md     决策记录
   playbooks/<场景>.md     常见场景怎么派
+  playbooks/定时任务.md   各 AI 员工按时发到群里的报表和提醒
 ```
 
 `AGENTS.md` 里 `<!-- knowledge:routes:start -->` 与 `<!-- knowledge:routes:end -->` 之间的内容由编译维护，其余部分编译不改。调度员的定位、原则和授权边界请写在标记之外。
@@ -144,3 +150,6 @@ docs/
 - 规则过滤是兜底，会误伤（例如带金额的规则说明会被丢弃），也可能漏。首版 Wiki 建议全量看一遍。
 - 通知是文字消息，不是卡片；不带备份仓库的提交链接。
 - 管理台不能触发运行；立即运行用命令行。
+- 新增来源之前已经读过的任务不会补读过程节点，只有之后完成的任务带上。
+- 定时任务停用或删除后，Wiki 里原来的说法不会自动去掉；需要时在管理台删掉对应条目。
+- 调用统计档位变化（例如从「常用」变成「很常用」）时，这个系统的统计会重抽一次。

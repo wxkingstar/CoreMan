@@ -41,6 +41,16 @@ npm run build
 
 请勿让测试连接生产数据库。真实平台的权限、回调、网络及 AI CLI 登录状态需要在自己的部署环境中验证；模拟测试通过不代表外部平台接入已完成。
 
+## 管理接口与命令行同步
+
+管理台能做的事，`coreman` 命令行也要能做。新增或修改 `/api/admin/*`、`/api/me/*`、`/api/self-reminders/*` 接口时，在同一个 PR 里：
+
+1. 在 `coreman/admin_cli` 补上命令或参数（写接口请求体的新字段也要有参数）；
+2. 更新 [管理命令](admin-cli.md)，命令行帮助站页面 `coreman/docs_site/pages/coreman-cli.md` 的常用命令有变化时一并更新；
+3. 给新命令写测试（参照 `tests/api/test_admin_cli*.py`）。
+
+`tests/unit/test_cli_coverage.py` 会检查每个这类接口的路径和请求体字段在命令行源码里都有对应，缺了就失败。确实不该做成命令的（例如只对本人在管理台里的登录开放的接口），写进该文件的 `ROUTE_EXEMPT` 或 `FIELD_EXEMPT` 并写明原因。
+
 ## 目录结构
 
 | 目录 | 内容 |

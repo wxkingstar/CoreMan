@@ -94,8 +94,12 @@ async def test_the_owners_turn_gets_tokens_and_the_mcp_system(
         db_session, bot, "查一下", sender="owner_pid", chat_type="single", chat_id="oc_private"
     )
     env = (await sent(db_engine, task, ChatTaskHandler()))["env_vars"]
-    assert tokens(env) == {"BOT_TOKEN_STOCK", "BOT_TOKEN_LOOKUP"}
-    assert live_mounts(env) == [{"key": "lookup", "url": MCP_URL}]
+    # 所有者本人在场的私聊另挂任务工具（只有建任务的那两个，见 work_tasks/tools）。
+    assert tokens(env) == {"BOT_TOKEN_STOCK", "BOT_TOKEN_LOOKUP", "BOT_TOKEN_COREMAN_TASKS"}
+    assert live_mounts(env) == [
+        {"key": "lookup", "url": MCP_URL},
+        {"key": "coreman_tasks", "url": "http://localhost/api/runtime/work-tasks/mcp"},
+    ]
     assert env["SHOP_REGION"] == "east" and env["COREMAN_USER_SUBJECT"] == "owner"
     assert await issues(db_session) == 2
 

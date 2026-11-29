@@ -507,7 +507,7 @@ export default {
     myOpen: '自分が依頼して進行中のもの', upcoming: 'このあと声がかかるもの', upcomingHint: '進行中で、あとのステップにあなたの名前があります。いまは対応不要です。',
     statuses: { shadow: '試運転', todo: '未着手', in_progress: '進行中', waiting: '待ち', review: '検収待ち', done: '完了', cancelled: 'キャンセル' },
     views: { needs_me: '自分の対応待ち', created: '自分が依頼', watching: 'ウォッチ中', all: 'すべて', stats: '統計' },
-    source: '発生元', sources: { dispatch: 'ディスパッチャー', web: 'Web', agent: 'AI 社員', api: 'API タスク', collaboration: '協力依頼' },
+    source: '発生元', sources: { dispatch: 'ディスパッチャー', web: 'Web', agent: 'AI 社員', api: 'API タスク', collaboration: '協力依頼', chat: '個別チャット' },
     statHandoffs: '平均引き継ぎ回数', statFirstPass: 'AI 社員の一発検収率（{n} 件）', statBySource: '直近 {days} 日・発生元別', statRecords: '自動記録（API タスク・相談。滞留には含めません）', statCreated: '作成', statDone: '完了', statAvgHours: '平均時間（時間）', statBacklog: '滞留（未完了タスク）', statOpen: '未完了', statOverdue: '期限切れ',
     create: '新規タスク', person: '同僚', aiEmployee: 'AI 社員', pickBot: 'AI 社員を選択', pickPerson: '同僚を選択',
     other: 'その他', onBehalf: '{name} の代わりに回答', reasonRequired: '理由を一言書いてください', addNote: '一言（任意）', submitAnswer: '送信',

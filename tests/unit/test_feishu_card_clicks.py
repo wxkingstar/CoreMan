@@ -32,6 +32,7 @@ def test_event_keys_match_the_cards_that_send_them() -> None:
     from coreman.core.systems_catalog import batch as systems_batch
     from coreman.core.systems_catalog import confirm as systems
     from coreman.core.systems_catalog import member_writes
+    from coreman.core.work_tasks import chat_create
     from coreman.runtime.worker import assistant_stop
 
     assert {
@@ -41,6 +42,7 @@ def test_event_keys_match_the_cards_that_send_them() -> None:
         systems.CARD_EVENT,
         systems_batch.CARD_EVENT,
         member_writes.CARD_EVENT,
+        chat_create.CARD_EVENT,
     } == rb.WRITE_CARD_EVENTS
     assert systems.RESEND == "resend"
     assert set(rb.TOPIC_EVENTS) == {topics.NEW, topics.FORK}
