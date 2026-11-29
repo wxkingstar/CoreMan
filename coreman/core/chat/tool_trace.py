@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from typing import Any
 
@@ -35,6 +36,39 @@ _KEYS = (
     "query",
     "url",
     "path",
+)
+
+_ENV_WORDS = "TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY|ACCESS_KEY|PRIVATE_KEY|CREDENTIAL"
+_QUERY_NAMES = (
+    "token|access_token|api_key|apikey|key|secret|password|sig|signature"
+    "|x-amz-signature|x-amz-credential"
+)
+_FLAGS = "password|passwd|pass|token|api-key|apikey|secret|client-secret|access-key"
+# 出站闸门只认本轮的凭据字面值；轨迹还会进对话记录、交给外部模型，所以再按常见写法
+# 把凭据部分换成 ***。每条 (正则, 替换)；输入已限制在 RAW_CHARS 以内。
+_MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
+    # 认证头：Authorization / Proxy-Authorization（可带一个认证方案词）。
+    (
+        re.compile(r"((?:proxy-)?authorization\s*:\s*)(?:\w+\s+)?[^\s'\"]+", re.I),
+        r"\1***",
+    ),
+    # 其他以 -Token / -Key / -Secret 结尾的头，如 X-Api-Key。
+    (re.compile(r"(\b[\w-]*-(?:token|key|secret)\s*:\s*)[^\s'\"]+", re.I), r"\1***"),
+    # 命令行参数：--flag=值、--flag 值。
+    (re.compile(rf"(--(?:{_FLAGS}))(?:=|\s+)[^\s'\"]+", re.I), r"\1=***"),
+    # mysql / mysqldump 的 -p口令（紧跟在 -p 后）。
+    (re.compile(r"(\bmysql(?:dump)?\s(?:[^|;&]*?\s)?-p)[^\s'\"-][^\s'\"]*"), r"\1***"),
+    # 环境变量赋值：名字里带口令类的词。
+    (
+        re.compile(rf"(\b\w*(?:{_ENV_WORDS})\w*=)(?:\"[^\"]*\"|'[^']*'|\S+)", re.I),
+        r"\1***",
+    ),
+    # 网址查询参数。
+    (re.compile(rf"([?&](?:{_QUERY_NAMES})=)[^&\s'\"#]+", re.I), r"\1***"),
+    # 网址里的 user:password@。
+    (re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]+:)[^/\s@]+@", re.I), r"\1***@"),
+    # 私钥：从起始行到结尾。
+    (re.compile(r"-----BEGIN.*", re.S), "***"),
 )
 
 
@@ -90,6 +124,11 @@ def raw_target(explicit: Any, arguments: Any) -> str:
     return _changed_files(found.get("changes"))
 
 
+def _encodable(text: str) -> str:
+    # NUL：PostgreSQL 的 JSONB 不收 \u0000，一条带 NUL 的轨迹会让整行对话记录写不进去。
+    return text.encode("utf-8", "replace").decode("utf-8").replace("\x00", "")
+
+
 def add(
     trace: list[dict[str, str]],
     *,
@@ -99,7 +138,11 @@ def add(
     redact: Callable[[str | None], str | None],
 ) -> None:
     """往这一轮的轨迹里记一条。`redact` 是这一轮的出站闸门（`TaskContext.redact`）。"""
-    cleaned = (redact(target or summary) or "").strip()
+    # 先去掉无法编码的字符（孤立代理项），否则后面写库、发请求会抛 UnicodeEncodeError。
+    name = _encodable(name)
+    cleaned = (redact(_encodable(target or summary)) or "").strip()
+    for pattern, replacement in _MASKS:
+        cleaned = pattern.sub(replacement, cleaned)
     if len(cleaned) > TARGET_CHARS:
         cleaned = cleaned[: TARGET_CHARS - 1] + "…"
     trace.append({"tool": name[:NAME_CHARS], "target": cleaned})

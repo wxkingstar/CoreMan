@@ -98,14 +98,18 @@ def test_trace_keeps_the_last_sixty_entries() -> None:
 def test_trace_is_redacted_before_it_is_cut_short() -> None:
     secret = "s3cr3t-" + "k" * 60
     # 凭据从第 70 个字符附近开始、到第 120 个字符之后才结束：先截短再脱敏的话会留下半截。
-    command = "curl " + "a" * 55 + f" -H 'X-Key: {secret}' https://erp.example"
+    command = "curl " + "a" * 55 + f" -H 'X-Key: {secret}' https://api.example.com"
     assert command.index(secret) < 120 < command.index(secret) + len(secret)
     (entry,) = _trace(("Bash", command, ""), secrets=frozenset({secret}))
-    assert "s3cr3t" not in entry["target"] and PLACEHOLDER in entry["target"]
+    # 头部写法的凭据随后还会被固定的模式换成 ***，两种屏蔽都算。
+    assert "s3cr3t" not in entry["target"]
+    assert PLACEHOLDER in entry["target"] or "***" in entry["target"]
     # JWT 形状的串不在本轮凭据里也一样屏蔽。
     jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ6cyJ9.c2lnbmF0dXJl"
-    (entry,) = _trace(("Bash", f"curl -H 'Authorization: Bearer {jwt}' https://erp.example", ""))
-    assert "eyJ" not in entry["target"] and PLACEHOLDER in entry["target"]
+    command = f"curl -H 'Authorization: Bearer {jwt}' https://api.example.com"
+    (entry,) = _trace(("Bash", command, ""))
+    assert "eyJ" not in entry["target"]
+    assert PLACEHOLDER in entry["target"] or "***" in entry["target"]
 
 
 def test_render_writes_one_line_and_tolerates_unexpected_shapes() -> None:
@@ -124,3 +128,65 @@ def test_render_can_keep_only_the_last_calls_and_says_how_many_it_left_out() -> 
         tool_trace.render(trace, last=2) == "（更早的 3 次调用略）；Bash（step 3）；Bash（step 4）"
     )
     assert tool_trace.render(trace, last=5) == tool_trace.render(trace)
+
+
+def test_trace_replaces_characters_that_cannot_be_encoded() -> None:
+    (entry,) = _trace(("Bash\ud800", "echo a\ud800b", ""))
+    for text in entry.values():
+        text.encode("utf-8")
+    assert entry["target"].startswith("echo a") and entry["target"].endswith("b")
+
+
+_VALUE = "Zq9Xv7Lm2Kd8Wp4Rt6Yb1Nc5Hf3Gj0Sa8Ue"
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "curl -H 'Authorization: Bearer ",
+        "curl -H 'Proxy-Authorization: Basic ",
+        "curl -H 'X-Api-Key: ",
+        "curl -H 'X-Auth-Token: ",
+        "curl -H 'X-Client-Secret: ",
+        "mysql -u root -p",
+        "tool --password ",
+        "tool --password=",
+        "tool --passwd ",
+        "tool --pass=",
+        "tool --token ",
+        "tool --api-key=",
+        "tool --apikey ",
+        "tool --secret=",
+        "tool --client-secret ",
+        "tool --access-key=",
+        "export GITHUB_TOKEN=",
+        "DB_PASSWORD=",
+        "AWS_SECRET_ACCESS_KEY=",
+        "export my_api_key=",
+        "SIGNING_PRIVATE_KEY=",
+        "SERVICE_CREDENTIAL=",
+        "curl https://api.example.com/v1?a=1&access_token=",
+        "curl https://api.example.com/v1?key=",
+        "curl https://api.example.com/v1?X-Amz-Signature=",
+        "curl https://api.example.com/v1?x-amz-credential=",
+        "curl https://app:",
+        "echo -----BEGIN PRIVATE KEY----- ",
+    ],
+)
+def test_trace_masks_common_credential_shapes_that_straddle_the_cut(prefix: str) -> None:
+    tail = "@db.example.com/x" if prefix.endswith("app:") else " --next"
+    command = "x" * (100 - len(prefix) % 100) + " " + prefix + _VALUE + tail
+    assert command.index(_VALUE) < 120 < command.index(_VALUE) + len(_VALUE)
+    (entry,) = _trace(("Bash", command, ""))
+    assert _VALUE[:6] not in entry["target"] and "***" in entry["target"]
+
+
+def test_trace_leaves_look_alikes_without_a_secret_word_alone() -> None:
+    command = "tool --pass-through KEY_NAME=x --keyword=abc https://api.example.com/?page=2"
+    (entry,) = _trace(("Bash", command, ""))
+    assert entry["target"] == command
+
+
+def test_trace_drops_nul_characters() -> None:
+    (entry,) = _trace(("Ba\x00sh", "echo a\x00b", ""))
+    assert entry == {"tool": "Bash", "target": "echo ab"}
