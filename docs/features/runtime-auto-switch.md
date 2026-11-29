@@ -98,6 +98,6 @@
 
 ### 升级说明
 
-- 数据库迁移 `0142`：`bots.auto_switch`（默认 `on`）、`runtime_node_links`、`auto_switch_events`，只增不减，上一个版本可以和它并存。
+- 数据库迁移 `0143`：`bots.auto_switch`（默认 `on`）、`runtime_node_links`、`auto_switch_events`，只增不减，上一个版本可以和它并存。
 - 不需要升级运行时节点。
 - 这一期除了切换卡片的推荐目标，不改变任何人看到的对话内容。
