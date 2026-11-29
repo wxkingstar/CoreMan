@@ -374,6 +374,11 @@ def _degraded(kind: str, model: BaseModel, raw: str) -> str:
         return f"```json\n{raw}\n```"
 
 
+def _bare(line: str) -> str:
+    """去掉 Markdown 标记和空白，只比文字。"""
+    return re.sub(r"[\s*_`#>~]+", "", line)
+
+
 class _Builder:
     """把片段渲染成单元；半宽块两两并排。"""
 
@@ -384,6 +389,7 @@ class _Builder:
         self.followups: _Unit | None = None
         self.rich = False
         self._half: _Unit | None = None
+        self._subtitle: tuple[int, str] | None = None
 
     def add(self, unit: _Unit) -> None:
         self._flush_half()
@@ -392,6 +398,14 @@ class _Builder:
 
     def add_markdown(self, text: str) -> None:
         self._flush_half()
+        if self._subtitle is not None:
+            # 模型常把副标题在正文第一行原样再写一遍：紧跟着的正文以它开头时不显示副标题。
+            index, subtitle = self._subtitle
+            first = next((line for line in text.splitlines() if line.strip()), None)
+            if first is not None:
+                self._subtitle = None
+                if index == len(self.units) - 1 and _bare(first) == _bare(subtitle):
+                    del self.units[index]
         self.units.extend(_markdown_units(text, self.ctx))
 
     def add_half(self, unit: _Unit) -> None:
@@ -438,6 +452,7 @@ class _Builder:
                 self.header = render_header(model)
                 if model.subtitle:
                     self.add(_Unit(render_subtitle(model, self.ctx), model.subtitle))
+                    self._subtitle = (len(self.units) - 1, model.subtitle)
             else:
                 self.add_markdown(text)
             return
