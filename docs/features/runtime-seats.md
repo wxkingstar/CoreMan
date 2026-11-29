@@ -1,8 +1,6 @@
 # 运行时席位
 
-一台运行时上的 Claude Code、Codex 或 OpenCode 可以登录多个账号（席位），同一时间只用其中一个。某个账号的额度用完时，平台管理员或 AI 委员会成员在管理台把这台机器切到另一个席位，机器上的 AI 员工不用换运行时，接着工作。整个过程不需要登录到运行时机器上。
-
-Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时](antigravity-runtime.md)。
+一台运行时上的 Claude Code、Antigravity、Codex 或 OpenCode 可以登录多个账号（席位），同一时间只用其中一个。某个账号的额度用完时，平台管理员或 AI 委员会成员在管理台把这台机器切到另一个席位，机器上的 AI 员工不用换运行时，接着工作。整个过程不需要登录到运行时机器上。
 
 ## 管理入口
 
@@ -14,6 +12,7 @@ Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时
   - Claude：在浏览器里用这个席位的账号授权，把页面上显示的认证码贴回管理台，点「完成登录」。
   - Codex：设备码登录。在浏览器里用这个席位的账号登录并输入管理台显示的一次性代码，再点「我已完成」。
   - OpenCode：没有浏览器授权。在 OpenCode 控制台生成 OpenCode Go 的 API Key，贴回管理台，节点写进该席位的 `opencode/auth.json`。见 [OpenCode 运行时](opencode-runtime.md)。
+  - Antigravity：节点在一个临时目录里启动 `agy` 并选 Google 登录。在浏览器里用这个席位的账号授权，把页面上显示的授权码贴回管理台，点「完成登录」。授权码只能用一次，也只对这一次登录有效；失败了重新点「登录」。
   - 令牌由 CLI 自己保存在该席位目录里，平台不保存。登录会话 15 分钟有效。
 - **设为当前**：只能选已登录的席位。新对话用新席位；切换时正在进行的对话在原席位上跑完。
 - **移除**：不能移除当前席位。节点会在该席位上退出登录并删除它的配置目录。
@@ -27,6 +26,7 @@ Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时
 | Claude | `projects/`（会话与记忆）、`plugins/`、`skills/`、`agents/`、`commands/`、`hooks/`、`settings.json`、`CLAUDE.md` |
 | Codex | `sessions/`、`archived_sessions/`、`prompts/`、`skills/`、`config.toml`、`AGENTS.md` |
 | OpenCode | 会话库（驱动用 `OPENCODE_DB` 指向默认位置）；席位目录经 `OPENCODE_SEAT_HOME` 给出，只在运行 `opencode` 时作为 `XDG_DATA_HOME` |
+| Antigravity | 除登录令牌外的全部内容（会话、设置、插件都在 `~/.gemini`，各席位共用） |
 
 不共用的有：CLI 自己的全局状态文件（Claude 的 `.claude.json`，其中包括用户级 MCP 配置），以及 MCP 技能的 OAuth 令牌。已授权的 MCP 技能切到新席位后需要重新授权。
 
@@ -44,3 +44,11 @@ Antigravity 只有一个账号，不支持多席位，见 [Antigravity 运行时
 - 接口：`POST /api/admin/runtime-nodes/{节点}/{AI}/seats`，以及 `…/seats/{席位}/login`、`…/login/complete`、`…/activate`、`DELETE …/seats/{席位}`，给平台管理员和 AI 委员会，并记审计（`runtime.seat_create`、`runtime.seat_login`、`runtime.seat_activate`、`runtime.seat_remove`）。
 
 需要数据库迁移 `0069`，运行时节点也要升级；未升级的节点在弹框里提示先升级。
+
+## Antigravity 的席位
+
+Antigravity 的 CLI 不能换配置目录，登录令牌是运行时用户主目录下的一个文件（`~/.gemini/antigravity-cli/antigravity-oauth-token`，1.5.19 在没有系统钥匙串的 Linux 上实测）。所以它的席位不靠环境变量区分：当前席位的令牌放在这个默认位置，其它席位的令牌收在 `<数据目录>/seats/antigravity/<席位 id>/` 下的同名路径里，「设为当前」时节点把两个文件对调。员工执行命令时的主目录不变；节点只在查看其它席位的登录状态时，把 `agy` 的 `HOME` 指到席位目录。
+
+- 在 Linux 机器上直接执行 `agy` 登录或退出，改的是当前席位。
+- 移除席位只删除节点上的令牌文件，不会到 Google 那边撤销授权；需要撤销时在 Google 账号的「第三方应用」里操作。
+- 运行时启动 `agy` 时都带 `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true`，只认这个令牌文件。macOS 上 CLI 默认把令牌存进钥匙串，在机器上直接执行 `agy` 登录的账号运行时看不到：请在管理台登录，或手动登录时带上这个变量（带上后 macOS 也把令牌存在同一个文件里，1.5.19 实测）。
