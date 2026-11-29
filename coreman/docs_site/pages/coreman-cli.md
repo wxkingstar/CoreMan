@@ -65,6 +65,24 @@ coreman tasks answer T-12 accept                   # 接受；拒绝、退回要
 coreman tasks complete T-12 "已放进共享表"
 ```
 
+### 切换运行时或模型
+
+`switch-relay` 把 AI 员工换到另一个运行时，也可以顺便换模型。不加 `--yes` 只打印预览（目标目录是否已存在、是否为空、原运行时是否在线等），看过没问题再加 `--yes` 执行：
+
+```bash
+coreman bots switch-relay demo-bot 运行时                       # 预览
+coreman bots switch-relay demo-bot 运行时 --model 模型 --yes    # 执行
+coreman bots switch-relay demo-bot 运行时 --background --yes    # 排成后台作业，打印作业 id
+coreman bots switch-job demo-bot 123 --wait 600                # 查进度，等到结束
+coreman bots switch-cancel demo-bot 123                        # 开始迁移前可取消
+```
+
+- 运行时写名称、节点名或 id。只换模型时写当前运行时，当场完成；也可以直接用 `bots set --model`。
+- 不写 `--model` 时沿用当前模型，目标运行时须支持它。
+- 工作目录默认复制过去（`--mode copy`）；`--mode existing` 改用目标上已有的目录，`--dir` 指定目录名，默认与原目录同名。
+- 原运行时离线时，加 `--allow-stored-memory` 用平台上的记忆快照（只能配合 `--mode existing`）。
+- 目录大时建议加 `--background`：等员工手上这一轮结束再迁移，命令立即返回。`switch-job` 切换成功时退出码为 0，失败或取消时为 1。
+
 没有专用命令的管理台操作，用 `api` 直接调对应接口，输出返回的数据：
 
 ```bash
