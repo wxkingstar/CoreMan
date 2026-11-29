@@ -363,11 +363,21 @@ def plan(ws):
     stage = ws.stage()
     files, meta = stage / "files", stage / "transfer.json"
     ws.validate_manifest(manifest, files)
+    listed = {entry["path"] for entry in manifest}
     for entry in manifest:
         link = entry.get("link")
         # 清单校验只放行一种绝对链接：带走的虚拟环境指向解释器的那个。本机没有这个解释器就整遍
         # 不做（平台改为不带依赖目录），不留下一个用不了的虚拟环境。
         if link and os.path.isabs(link) and not (os.path.isfile(link) and os.access(link, os.X_OK)):
+            raise ws.error("目标节点上没有这个虚拟环境用的解释器")
+        # 同目录的相对解释器链接（python3 -> python）：它指向的名字不在清单里（源上因解释器不认得
+        # 被丢掉了），带过去就是悬空的，同样整遍不做。
+        if (
+            link
+            and not os.path.isabs(link)
+            and ws.interpreter_link(entry["path"], link)
+            and str(PurePosixPath(entry["path"]).with_name(link)) not in listed
+        ):
             raise ws.error("目标节点上没有这个虚拟环境用的解释器")
     if not delta_manifest(ws, manifest):
         # 整包复制的清单不带开发模式的 worktree、可克隆仓库里的文件也不在里面：拿它比对，

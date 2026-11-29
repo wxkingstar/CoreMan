@@ -1,6 +1,7 @@
 """环境跟着走（节点一侧）：平台点名的依赖目录随增量同步原样带走。"""
 
 import os
+import shutil
 import sys
 import uuid
 
@@ -205,7 +206,7 @@ def test_absolute_links_are_refused_anywhere_else(agent, pair):
             call(agent, "delta", "two", manifest=[{"path": path, "link": link}], **kw)
     # 没点名带走时，同一个链接照旧被拒绝。
     kw.pop("carry")
-    with pytest.raises(OperationError):
+    with pytest.raises(OperationError, match="不允许访问"):
         call(
             agent,
             "delta",
@@ -260,3 +261,115 @@ def test_the_two_lists_of_dependency_names_agree():
     from runtime_daemon import envsync, workspace
 
     assert set(envsync.DEPENDENCY_DIRS) == set(workspace.DEPENDENCY_NAMES)
+
+
+def test_interpreter_links_are_never_resolved_on_validation(agent, pair, monkeypatch):
+    from pathlib import Path
+
+    resolved = []
+    original = Path.resolve
+
+    def spy(self, *args, **kwargs):
+        resolved.append(str(self))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "resolve", spy)
+    call(
+        agent,
+        "delta",
+        "two",
+        action="plan",
+        transfer_id=str(uuid.uuid4()),
+        delta=True,
+        carry=CARRY,
+        manifest=[{"path": "api/.venv/bin/python", "link": sys.executable}],
+    )
+    assert sys.executable not in resolved
+
+
+def test_interpreter_check_reads_the_link_only_with_carry_and_survives_a_swap(
+    agent, pair, monkeypatch
+):
+    from runtime_daemon.workspace import Workspace
+
+    one, _ = pair
+    plain = Workspace(agent, {"working_dir": "one", "bot_id": "b1", "delta": True})
+    carried = Workspace(
+        agent, {"working_dir": "one", "bot_id": "b1", "delta": True, "carry": CARRY}
+    )
+    reads = []
+    real = Workspace.readlink_interpreter
+
+    def spy(self, rel, target):
+        reads.append(rel)
+        return real(self, rel, target)
+
+    monkeypatch.setattr(Workspace, "readlink_interpreter", spy)
+    (one / "plainlink").symlink_to(sys.executable)
+    with pytest.raises(OperationError):
+        plain.path("plainlink", allow_link=True, transfer=True)
+    assert reads == []
+    carried.path("api/.venv/bin/python", allow_link=True, transfer=True)
+    assert reads == ["api/.venv/bin/python"]
+    monkeypatch.setattr(Workspace, "readlink_interpreter", real)
+
+    def swapped(path, *args, **kwargs):
+        raise OSError("changed under us")
+
+    monkeypatch.setattr(os, "readlink", swapped)
+    assert (
+        carried.readlink_interpreter("api/.venv/bin/python", one / "api/.venv/bin/python") is False
+    )
+
+
+def test_target_refuses_a_relative_interpreter_link_whose_target_is_not_sent(agent, pair):
+    kw = {"action": "plan", "transfer_id": str(uuid.uuid4()), "delta": True, "carry": CARRY}
+    with pytest.raises(OperationError, match="没有这个虚拟环境用的解释器"):
+        call(
+            agent,
+            "delta",
+            "two",
+            manifest=[{"path": "api/.venv/bin/python3", "link": "python"}],
+            **kw,
+        )
+    both = [
+        {"path": "api/.venv/bin/python", "link": sys.executable},
+        {"path": "api/.venv/bin/python3", "link": "python"},
+    ]
+    call(agent, "delta", "two", manifest=both, **kw)
+
+
+def test_a_carry_root_that_is_a_link_on_the_source_is_not_descended(agent, pair, tmp_path):
+    one, _ = pair
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.js").write_text("别人的文件\n")
+    (one / "extra").mkdir()
+    (one / "extra/node_modules").symlink_to(outside)
+    manifest = call(agent, "export", "one", delta=True, carry=[*CARRY, "extra/node_modules"])[
+        "manifest"
+    ]
+    assert not any(e["path"].startswith("extra/node_modules/") for e in manifest)
+    assert not any(e["path"] == "extra/node_modules" for e in manifest)
+
+
+def test_target_only_private_names_inside_a_carried_root_are_left_alone(agent, pair):
+    one, two = pair
+    sync(agent, "one", "two", carry=CARRY)
+    root = two / "web/node_modules"
+    (root / ".coreman-x").write_text("平台自己的\n")
+    (root / ".ssh").mkdir()
+    (root / ".ssh/id").write_text("目标自己的\n")
+    sync(agent, "one", "two", carry=CARRY)
+    assert (root / ".coreman-x").exists() and (root / ".ssh/id").exists()
+
+
+def test_a_named_root_missing_on_the_source(agent, pair):
+    one, two = pair
+    sync(agent, "one", "two", carry=CARRY)
+    shutil.rmtree(one / "web/node_modules")
+    sync(agent, "one", "two", final=False, tolerant=True, carry=CARRY)
+    assert (two / "web/node_modules/left-pad/index.js").exists()
+    sync(agent, "one", "two", carry=CARRY)
+    assert not (two / "web/node_modules/left-pad").exists()
+    assert not (two / "web/node_modules/.bin").exists()

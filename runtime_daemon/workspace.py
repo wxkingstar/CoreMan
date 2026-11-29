@@ -1144,7 +1144,12 @@ class Workspace:
         ):
             raise self.error("该文件路径不允许访问")
         target = root / p
-        if allow_link and target.is_symlink() and self.interpreter_link(name, os.readlink(target)):
+        if (
+            self.carry
+            and allow_link
+            and target.is_symlink()
+            and self.readlink_interpreter(name, target)
+        ):
             # 带走的虚拟环境里指向解释器的链接：它指向工作目录之外是预期的，只核对它所在的目录。
             resolved = target.parent.resolve() / target.name
         else:
@@ -1639,6 +1644,13 @@ class Workspace:
         parts = PurePosixPath(rel).parts
         return any(parts[: len(root)] == root for root in self.carry)
 
+    def readlink_interpreter(self, rel, target):
+        """target（磁盘上的链接）是不是上面说的解释器链接；读不出来（刚被换掉）就不算。"""
+        try:
+            return self.interpreter_link(rel, os.readlink(target))
+        except OSError:
+            return False
+
     def interpreter_link(self, rel, link):
         """rel 是不是带走的虚拟环境里指向解释器的链接：<虚拟环境>/bin/python*，指向一个解释器的
         绝对路径，或同目录里另一个这样的名字（python3 -> python）。这种链接最终落在工作目录
@@ -2003,19 +2015,21 @@ class Workspace:
             seen.add(name)
             if "link" in entry:
                 link = entry["link"]
-                target = (p.parent / link).resolve()
-                if not self.interpreter_link(name, link) and (
-                    os.path.isabs(link)
-                    or not target.is_relative_to(root.resolve())
-                    or forbidden(
-                        target.relative_to(root.resolve()).as_posix(),
-                        True,
-                        False,
-                        self.delta_mode,
-                        self.carry,
-                    )
-                ):
-                    raise self.error("迁移链接越界")
+                if not self.interpreter_link(name, link):
+                    # 解释器链接照原样带、从不解析；别的链接才算出落点来核对。
+                    target = (p.parent / link).resolve()
+                    if (
+                        os.path.isabs(link)
+                        or not target.is_relative_to(root.resolve())
+                        or forbidden(
+                            target.relative_to(root.resolve()).as_posix(),
+                            True,
+                            False,
+                            self.delta_mode,
+                            self.carry,
+                        )
+                    ):
+                        raise self.error("迁移链接越界")
             else:
                 size = entry.get("size")
                 if (
