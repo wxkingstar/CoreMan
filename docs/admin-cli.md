@@ -411,7 +411,7 @@ coreman runtimes link-revoke 3f2a
 
 `link-create` 打印一行安装命令，在要注册的主机上执行即可；链接 24 小时内有效，只能用一次。
 
-`evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
+`evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
 
 ### 席位
 
