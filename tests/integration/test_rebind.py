@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import uuid
 from datetime import UTC, datetime, timedelta
@@ -466,6 +467,97 @@ async def test_readiness_check_holds_no_lock_on_the_employee(
     monkeypatch.setattr(workspace_transfer, "call_agent", watching)
     assert await ready(db_session, bot, target) is not None
     assert locked == [False] * 7
+
+
+async def test_readiness_check_holds_no_lock_on_the_node_link_while_asking_the_nodes(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    assert old.runtime_node_id is not None and target.runtime_node_id is not None
+    # 记录先建好：这样探测之后的写入会改这一行，行锁要等调用方提交才放。
+    await node_links.record(
+        db_session, old.runtime_node_id, target.runtime_node_id, False, datetime.now(UTC)
+    )
+    await chat(db_session, bot, "u1")
+    locked: list[bool] = []
+
+    async def watching(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        if operation == STATUS:
+            async with make_session_factory(db_engine)() as other:
+                try:
+                    await other.execute(
+                        text("SELECT node_a FROM runtime_node_links FOR UPDATE NOWAIT")
+                    )
+                    locked.append(False)
+                except DBAPIError:
+                    locked.append(True)
+        return await nodes(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", watching)
+    assert await ready(db_session, bot, target) is not None
+    assert locked == [False, False]
+    await db_session.commit()
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == {target.runtime_node_id}
+
+
+@pytest.mark.parametrize("stage", ["probe", "confirm"])
+async def test_nodes_that_never_answer_are_given_up_on(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    from coreman.core.bots import rebind
+
+    bot, _, target, nodes = await scene(db_session, monkeypatch)
+    await chat(db_session, bot, "u1")
+    hanging = "workspace-probe" if stage == "probe" else STATUS
+
+    async def silent(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        if operation == hanging:
+            await asyncio.Event().wait()
+        return await nodes(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", silent)
+    monkeypatch.setattr(rebind, "PROBE_SECONDS" if stage == "probe" else "CONFIRM_SECONDS", 0.05)
+
+    found = await ready(db_session, bot, target)
+
+    if stage == "probe":
+        assert found is None
+    else:
+        assert found is not None and found.confirmed == {}
+
+
+@pytest.mark.parametrize("field", ["current", "available"])
+async def test_answers_that_only_look_like_lists_confirm_nothing(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, field: str
+) -> None:
+    bot, _, target, nodes = await scene(db_session, monkeypatch)
+    one = await chat(db_session, bot, "u1")
+    # 字符串和字典都能对会话号做 `in` 判断并且判得「在」：没有列表这一层检查就会被当成认可。
+    for odd in (str(one), {str(one): True}):
+        nodes.status = None
+        nodes.current = {one} if field == "available" else None
+        original = nodes.__call__
+
+        async def answer(relay, cipher, operation, payload=None, odd=odd, original=original):  # type: ignore[no-untyped-def]
+            reply = await original(relay, cipher, operation, payload)
+            if operation == STATUS:
+                reply[field] = odd
+            return reply
+
+        monkeypatch.setattr(workspace_transfer, "call_agent", answer)
+        found = await ready(db_session, bot, target)
+        assert found is not None and found.confirmed == {}
+
+
+async def test_target_without_a_node_is_not_a_rebind(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, target, nodes = await scene(db_session, monkeypatch)
+    target.runtime_node_id = None
+    await db_session.commit()
+
+    assert await ready(db_session, bot, target) is None
+    assert nodes.calls == []
 
 
 # ---- 改绑之后：会话在新实例上的第一轮开轮前，把它的原生记录接过来 ----

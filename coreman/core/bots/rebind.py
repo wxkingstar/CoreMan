@@ -186,6 +186,8 @@ async def ready(
         log.info("rebind_probe_failed", bot_id=str(bot.id), error=type(exc).__name__)
         return None
     assert old.runtime_node_id is not None and target.runtime_node_id is not None
+    # 先问镜像、最后才记探测结论：记录那一行的锁要到调用方提交才放，不能带着它去连节点。
+    confirmed = await confirm(session, bot, old, target, directory, cipher) if same else {}
     try:
         # 记下这两台节点是不是同一份目录：自动切换排候选时据此分层。
         async with session.begin_nested():
@@ -196,7 +198,6 @@ async def ready(
         log.warning("runtime_node_link_not_recorded", exc_info=True)
     if not same:
         return None
-    confirmed = await confirm(session, bot, old, target, directory, cipher)
     return Ready(old.id, bot.working_dir, directory, confirmed)
 
 
