@@ -1,0 +1,377 @@
+"""环境跟着走（平台一侧）的纯判断：哪些依赖目录能原样带走、带多少、没带过去的怎么记。"""
+
+from types import SimpleNamespace
+
+import pytest
+from pydantic import ValidationError
+
+from coreman.api.routers.runtime_protocol import Capability
+from coreman.core.relay import agent_client
+from coreman.core.settings_schema import SETTING_DEFAULTS, SettingsPatch
+
+LINUX = {"os": "linux", "arch": "x86_64", "libc": "glibc-2.39"}
+PY = "/usr/bin/python3"
+REAL = "/usr/bin/python3.12"
+
+
+def ping(tag=LINUX, flag=1):
+    return {"workspace_env": flag, "platform": tag}
+
+
+def raw(path, files=10, size=1000, **extra):
+    return {
+        "path": path,
+        "kind": "x",
+        "manager": None,
+        "lock": None,
+        "files": files,
+        "bytes": size,
+    } | extra
+
+
+def test_setting_defaults_to_off_and_accepts_two_values():
+    assert SETTING_DEFAULTS["workspace_env_carry"] == "off"
+    for value in ("off", "on"):
+        assert SettingsPatch(workspace_env_carry=value).changes() == {"workspace_env_carry": value}
+    with pytest.raises(ValidationError):
+        SettingsPatch(workspace_env_carry="observe")
+
+
+def test_heartbeat_keeps_the_capability_flag_and_the_operation_is_registered():
+    from coreman.core.bots import workspace_env
+
+    stored = Capability.model_validate({"workspace_env_v1": True}).model_dump()
+    assert stored["workspace_env_v1"] is True
+    assert Capability.model_validate({}).workspace_env_v1 is False
+    assert workspace_env.RUNTIME_CAPABILITY == "workspace_env_v1"
+    assert "workspace-env" in agent_client.OPERATIONS
+    # 只读、有自己的时限：不算慢操作，响应也不大。
+    assert "workspace-env" not in agent_client.SLOW_OPERATIONS
+    assert "workspace-env" not in agent_client.LARGE_RESPONSES
+    # 平台与节点都不执行包管理器：没有重建这个命令。
+    assert "workspace-rebuild-env" not in agent_client.OPERATIONS
+
+
+@pytest.mark.parametrize(
+    "source,target,expected",
+    [
+        (ping(), ping(), True),
+        (ping(), ping(flag=0), False),
+        (ping(), {"platform": LINUX}, False),
+        ({}, ping(), False),
+    ],
+)
+def test_both_nodes_must_report_the_capability(source, target, expected):
+    from coreman.core.bots.workspace_env import supported
+
+    assert supported(source, target) is expected
+
+
+@pytest.mark.parametrize(
+    "source,target,expected",
+    [
+        (LINUX, dict(LINUX), True),
+        (LINUX, LINUX | {"libc": "glibc-2.35"}, False),
+        (LINUX, LINUX | {"arch": "aarch64"}, False),
+        (LINUX, {"os": "darwin", "arch": "arm64", "libc": ""}, False),
+        # macOS 上 C 库为空：两端都空算相同。
+        (
+            {"os": "darwin", "arch": "arm64", "libc": ""},
+            {"os": "darwin", "arch": "arm64", "libc": ""},
+            True,
+        ),
+        (LINUX, None, False),
+        ({"os": "", "arch": "", "libc": ""}, {"os": "", "arch": "", "libc": ""}, False),
+        (LINUX, {"os": "linux", "arch": "x86_64"}, False),
+        (LINUX, LINUX | {"libc": 7}, False),
+    ],
+)
+def test_platform_tags_must_match_completely(source, target, expected):
+    from coreman.core.bots.workspace_env import same_platform
+
+    assert same_platform({"platform": source}, {"platform": target}) is expected
+
+
+def test_node_answers_are_reduced_to_known_fields_and_types():
+    from coreman.core.bots.workspace_env import Entry, clean_entries
+
+    cleaned = clean_entries(
+        [
+            raw("web/node_modules", manager="npm", lock="package-lock.json", extra="x"),
+            raw("api/.venv", manager="uv", lock="uv.lock", interpreter=PY, real=REAL),
+            raw("svc/venv", manager="pip", lock="requirements-dev.txt"),
+            # 包管理器与锁文件名对不上、或不认识：当作没有锁文件。
+            raw("a/node_modules", manager="npm", lock="uv.lock"),
+            raw("b/node_modules", manager="yarn", lock="yarn.lock"),
+            raw("c/.venv", manager="pip", lock="requirements.txt; rm -rf /"),
+            # 太大没数完、或数字不像样：大小不明。
+            raw("d/node_modules", capped=True),
+            raw("e/node_modules", files=True),
+            raw("f/node_modules", files=-1),
+            # 解释器路径不像样：当作认不出解释器。
+            raw("g/.venv", interpreter="python3", real=REAL),
+            # 这些整项丢掉。
+            raw("web/node_modules"),
+            raw("web/src"),
+            raw("../x/node_modules"),
+            raw("x//node_modules"),
+            raw("y" * 400 + "/node_modules"),
+            {"path": 7},
+            "node_modules",
+        ]
+    )
+    assert cleaned[0] == Entry("web/node_modules", "node", "npm", "package-lock.json", 10, 1000)
+    assert cleaned[1] == Entry("api/.venv", "python", "uv", "uv.lock", 10, 1000, PY, REAL)
+    assert cleaned[2].manager == "pip" and cleaned[2].lock == "requirements-dev.txt"
+    by_path = {entry.path: entry for entry in cleaned}
+    assert list(by_path) == [
+        "web/node_modules",
+        "api/.venv",
+        "svc/venv",
+        "a/node_modules",
+        "b/node_modules",
+        "c/.venv",
+        "d/node_modules",
+        "e/node_modules",
+        "f/node_modules",
+        "g/.venv",
+    ]
+    for path in ("a/node_modules", "b/node_modules", "c/.venv"):
+        assert by_path[path].manager is None and by_path[path].lock is None
+    for path in ("d/node_modules", "e/node_modules", "f/node_modules"):
+        assert by_path[path].files is None and by_path[path].size is None
+    assert by_path["g/.venv"].interpreter is None and by_path["g/.venv"].real is None
+    assert clean_entries(None) == [] and clean_entries({"path": "node_modules"}) == []
+    assert len(clean_entries([raw(f"p{i}/node_modules") for i in range(80)])) == 50
+
+
+def _entries(*items):
+    from coreman.core.bots.workspace_env import clean_entries
+
+    return clean_entries(list(items))
+
+
+@pytest.mark.parametrize(
+    "same_platform,same_root,interpreters,expected",
+    [
+        (True, True, {PY: REAL}, ("web/node_modules", "api/.venv")),
+        (False, True, {PY: REAL}, ()),
+        (True, False, {PY: REAL}, ()),
+        # 目标上没有这个解释器，或那个路径背后是另一个版本：虚拟环境不带，别的照带。
+        (True, True, {}, ("web/node_modules",)),
+        (True, True, {PY: "/usr/bin/python3.11"}, ("web/node_modules",)),
+    ],
+)
+def test_what_can_be_carried(same_platform, same_root, interpreters, expected):
+    from coreman.core.bots.workspace_env import decide
+
+    entries = _entries(
+        raw("web/node_modules"),
+        raw("api/.venv", interpreter=PY, real=REAL),
+        # 认不出解释器的虚拟环境、太大没数完的：不带。
+        raw("old/venv"),
+        raw("big/node_modules", capped=True),
+    )
+    assert (
+        decide(entries, same_platform=same_platform, same_root=same_root, interpreters=interpreters)
+        == expected
+    )
+
+
+def _plan(*items, eligible=None, present=(), truncated=False):
+    from coreman.core.bots.workspace_env import EnvPlan
+
+    entries = tuple(_entries(*items))
+    chosen = tuple(e.path for e in entries) if eligible is None else tuple(eligible)
+    return EnvPlan(entries, chosen, frozenset(present), truncated)
+
+
+def test_presync_carries_up_to_a_share_of_the_route_limits():
+    from coreman.core.bots import workspace_env
+
+    plan = _plan(
+        raw("a/node_modules", files=24000, size=100),
+        raw("b/node_modules", files=2000, size=100),
+        raw("c/node_modules", files=90000, size=100),
+    )
+    # 中转上限 5 万个文件，留一半给别的：a、b 合计超过 25000，从小的挑起只带 b。
+    assert workspace_env.presync_carry(plan, direct=False) == ("b/node_modules",)
+    plan = _plan(raw("a/node_modules", files=24000, size=100), raw("c/node_modules", files=70000))
+    assert workspace_env.presync_carry(plan, direct=False) == ("a/node_modules",)
+    # 直连上限 20 万个：都带得下。
+    assert workspace_env.presync_carry(plan, direct=True) == ("a/node_modules", "c/node_modules")
+
+
+def test_what_was_left_behind_is_recorded_with_its_state():
+    from coreman.core.bots.workspace_env import Outcome
+
+    plan = _plan(
+        raw("web/node_modules", manager="npm", lock="package-lock.json"),
+        raw("api/.venv", manager="uv", lock="uv.lock"),
+        raw("old/venv"),
+        raw("tried/node_modules"),
+        present=("old/venv",),
+    )
+    outcome = Outcome(plan, carried=("web/node_modules",), attempted=("tried/node_modules",))
+    assert outcome.left(replaced=False) == {
+        "left": [
+            {"path": "api/.venv", "manager": "uv", "lock": "uv.lock", "state": "missing"},
+            # 目标上原来就有一份、或这次带到一半：可能和锁文件对不上。
+            {"path": "old/venv", "manager": None, "lock": None, "state": "stale"},
+            {"path": "tried/node_modules", "manager": None, "lock": None, "state": "stale"},
+        ],
+        "more": 0,
+        "truncated": False,
+    }
+    # 整包复制把目标目录整个换掉了：一个都不在。
+    replaced = Outcome(plan, carried=(), attempted=("tried/node_modules",)).left(replaced=True)
+    assert [item["state"] for item in replaced["left"]] == ["missing"] * 4
+    # 都带到了：没有可说的。
+    done = Outcome(_plan(raw("web/node_modules")), carried=("web/node_modules",), attempted=())
+    assert done.left(replaced=False) is None
+    assert Outcome(_plan(), carried=(), attempted=()).left(replaced=False) is None
+    # 源节点没看全：即使看到的都带到了，也要留一句。
+    partial = Outcome(
+        _plan(raw("web/node_modules"), truncated=True), carried=("web/node_modules",), attempted=()
+    )
+    assert partial.left(replaced=False) == {"left": [], "more": 0, "truncated": True}
+
+
+def test_long_lists_are_cut_and_counted():
+    from coreman.core.bots.workspace_env import MAX_NOTE_PATHS, Outcome
+
+    plan = _plan(*(raw(f"p{i:02d}/node_modules") for i in range(MAX_NOTE_PATHS + 5)))
+    left = Outcome(plan, carried=(), attempted=()).left(replaced=True)
+    assert len(left["left"]) == MAX_NOTE_PATHS and left["more"] == 5
+
+
+BOT = SimpleNamespace(id="b1", working_dir="/srv/demo-bot")
+
+
+def _nodes(monkeypatch, answers):
+    """把 workspace_transfer.call_agent 换成按（实例, action）作答的桩；返回收到的调用。"""
+    from coreman.core.bots import workspace_transfer
+
+    seen = []
+
+    async def fake(relay, cipher, operation, payload=None):
+        assert operation in agent_client.OPERATIONS, operation
+        seen.append((relay, operation, payload))
+        answer = answers[(relay, payload["action"])]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", fake)
+    return seen
+
+
+async def _ask(source_ping=None, target_ping=None):
+    from coreman.core.bots import workspace_env
+
+    return await workspace_env.ask(
+        BOT,
+        "source",
+        "target",
+        "/srv/demo-bot",
+        None,
+        source_ping=ping() if source_ping is None else source_ping,
+        target_ping=ping() if target_ping is None else target_ping,
+    )
+
+
+SCAN = {
+    "root": "/srv/demo-bot",
+    "truncated": False,
+    "entries": [raw("web/node_modules"), raw("api/.venv", interpreter=PY, real=REAL)],
+}
+PROBE = {
+    "root": "/srv/demo-bot",
+    "present": ["api/.venv", "other/venv"],
+    "interpreters": {PY: REAL},
+}
+
+
+async def test_ask_puts_both_answers_together(monkeypatch):
+    from coreman.core.bots import workspace_env
+
+    assert not hasattr(workspace_env, "call_agent")
+    seen = _nodes(monkeypatch, {("source", "scan"): SCAN, ("target", "probe"): PROBE})
+    plan = await _ask()
+    assert plan.eligible == ("web/node_modules", "api/.venv")
+    assert plan.present == frozenset({"api/.venv"}) and plan.truncated is False
+    assert [(relay, operation, payload["action"]) for relay, operation, payload in seen] == [
+        ("source", "workspace-env", "scan"),
+        ("target", "workspace-env", "probe"),
+    ]
+    assert seen[0][2] == {"working_dir": "/srv/demo-bot", "bot_id": "b1", "action": "scan"}
+    assert seen[1][2] == {
+        "working_dir": "/srv/demo-bot",
+        "bot_id": "b1",
+        "action": "probe",
+        "paths": ["web/node_modules", "api/.venv"],
+        "interpreters": [PY],
+    }
+
+
+@pytest.mark.parametrize(
+    "probe,expected",
+    [
+        # 两个节点各自报的目录路径不一样：都不带。
+        (PROBE | {"root": "/data/demo-bot"}, ()),
+        (PROBE | {"root": None}, ()),
+        (PROBE | {"interpreters": {PY: None}}, ("web/node_modules",)),
+        (PROBE | {"interpreters": "yes"}, ("web/node_modules",)),
+    ],
+)
+async def test_ask_decides_from_what_both_nodes_say(monkeypatch, probe, expected):
+    _nodes(monkeypatch, {("source", "scan"): SCAN, ("target", "probe"): probe})
+    assert (await _ask()).eligible == expected
+
+
+async def test_ask_does_not_carry_across_platforms(monkeypatch):
+    _nodes(monkeypatch, {("source", "scan"): SCAN, ("target", "probe"): PROBE})
+    plan = await _ask(target_ping=ping(LINUX | {"arch": "aarch64"}))
+    assert plan.eligible == () and len(plan.entries) == 2
+
+
+async def test_ask_asks_nobody_when_a_node_lacks_the_capability(monkeypatch):
+    seen = _nodes(monkeypatch, {})
+    assert await _ask(source_ping={"platform": LINUX}) is None
+    assert await _ask(target_ping=ping(flag=0)) is None
+    assert seen == []
+
+
+async def test_ask_does_not_bother_the_target_when_there_is_nothing(monkeypatch):
+    seen = _nodes(monkeypatch, {("source", "scan"): SCAN | {"entries": [], "truncated": True}})
+    plan = await _ask()
+    assert plan.entries == () and plan.truncated is True
+    assert [payload["action"] for _, _, payload in seen] == ["scan"]
+
+
+@pytest.mark.parametrize("failing", ["scan", "probe"])
+async def test_ask_gives_up_quietly_when_a_node_fails(monkeypatch, failing):
+    from coreman.core.relay.agent_client import AgentError
+
+    answers = {("source", "scan"): SCAN, ("target", "probe"): PROBE}
+    key = ("source", "scan") if failing == "scan" else ("target", "probe")
+    answers[key] = AgentError("Agent 未完成操作", code="operation_failed", detail="迁移参数无效")
+    _nodes(monkeypatch, answers)
+    assert await _ask() is None
+
+
+async def test_ask_is_bounded_in_time(monkeypatch):
+    """节点一直不答：到时限就放弃，不拖住切换。等待用一个永不置位的事件，不靠睡眠赛跑。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    never = asyncio.Event()
+
+    async def hang(relay, cipher, operation, payload=None):
+        await never.wait()
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", hang)
+    monkeypatch.setattr(workspace_env, "ASK_SECONDS", 0.01)
+    # 外面再套一个宽松得多的时限：里面的时限失效时这条用例是失败，而不是挂住整个测试进程。
+    assert await asyncio.wait_for(_ask(), 10) is None
