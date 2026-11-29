@@ -2,7 +2,7 @@
 // 避免在文案里写 @ { } |：vue-i18n 会当成语法。插值参数名只用 name、count、n、total、time、value、detail。
 export const knowledgeZh = {
   title: '知识库',
-  intro: '调度员的团队知识库：平台每天从规则文档、业务系统目录、名录、已完成的任务和工作群对话里抽出事实，编进调度员工作目录的 Wiki。私聊、单人群、个人助理的内容不读。',
+  intro: '调度员的团队知识库：平台每天从规则文档、业务系统目录、名录、已完成的任务、发到群里的定时任务、业务系统调用统计和工作群对话里抽出事实，编进调度员工作目录的 Wiki。私聊、单人群、个人助理的内容不读。',
   refresh: '刷新',
   tabs: { settings: '设置', runs: '运行记录', chats: '群', items: '条目' },
   status: {
@@ -51,6 +51,8 @@ export const knowledgeZh = {
     notes: '这次没读的材料',
     noteKinds: {
       tasks_skipped: '不够条件的任务',
+      cron_skipped_personal: '发给个人的定时任务',
+      cron_skipped_chat: '发到不可读的群的定时任务',
       rules_inactive: '工作目录没就绪的员工',
       rules_unreadable: '规则文档读不到的员工',
       rules_truncated: '规则文档超过上限、只读了一部分的员工',
@@ -88,7 +90,7 @@ export const knowledgeZh = {
   items: {
     hint: '条目是抽出来的事实，Wiki 里每句知识末尾的 K 编号指回这里。删除条目会把它在 Wiki 里的内容一起去掉。',
     source: '来源',
-    sources: { task: '任务', rules: '规则文档', catalog: '业务系统目录', roster: '名录', group: '群对话' },
+    sources: { task: '任务', rules: '规则文档', catalog: '业务系统目录', roster: '名录', cron: '定时任务', usage: '调用统计', group: '群对话' },
     kind: '类型',
     kinds: { system: '系统', role: '职责', bot: 'AI 员工', decision: '决定', process: '做法', term: '术语' },
     status: '状态',
@@ -115,7 +117,7 @@ export const knowledgeZh = {
 
 export const knowledgeEn = {
   title: 'Knowledge base',
-  intro: 'The dispatcher\'s team knowledge base. Every day the platform extracts facts from rule documents, the business system catalog, the roster, finished tasks and work group chats, and compiles them into the wiki in the dispatcher\'s working directory. Direct chats, one-person groups and personal assistants are never read.',
+  intro: 'The dispatcher\'s team knowledge base. Every day the platform extracts facts from rule documents, the business system catalog, the roster, finished tasks, scheduled jobs posted to groups, business system call statistics and work group chats, and compiles them into the wiki in the dispatcher\'s working directory. Direct chats, one-person groups and personal assistants are never read.',
   refresh: 'Refresh',
   tabs: { settings: 'Settings', runs: 'Runs', chats: 'Groups', items: 'Items' },
   status: {
@@ -164,6 +166,8 @@ export const knowledgeEn = {
     notes: 'Material that was not read this time',
     noteKinds: {
       tasks_skipped: 'Tasks that do not qualify',
+      cron_skipped_personal: 'Scheduled jobs sent to individuals',
+      cron_skipped_chat: 'Scheduled jobs posted to groups that are not read',
       rules_inactive: 'Employees whose working directory is not ready',
       rules_unreadable: 'Employees whose rule documents could not be read',
       rules_truncated: 'Employees whose rule documents exceed the limit and were read in part',
@@ -201,7 +205,7 @@ export const knowledgeEn = {
   items: {
     hint: 'Items are the extracted facts. The K number at the end of each sentence in the wiki points back here. Deleting an item also removes its content from the wiki.',
     source: 'Source',
-    sources: { task: 'Tasks', rules: 'Rule documents', catalog: 'Business system catalog', roster: 'Roster', group: 'Group chats' },
+    sources: { task: 'Tasks', rules: 'Rule documents', catalog: 'Business system catalog', roster: 'Roster', cron: 'Scheduled jobs', usage: 'Call statistics', group: 'Group chats' },
     kind: 'Type',
     kinds: { system: 'System', role: 'Responsibility', bot: 'AI employee', decision: 'Decision', process: 'Process', term: 'Term' },
     status: 'Status',
@@ -228,7 +232,7 @@ export const knowledgeEn = {
 
 export const knowledgeJa = {
   title: 'ナレッジベース',
-  intro: 'ディスパッチャーのチームナレッジベースです。プラットフォームは毎日、ルール文書、業務システムカタログ、名簿、完了したタスク、業務グループの会話から事実を抽出し、ディスパッチャーの作業ディレクトリの Wiki にまとめます。個人チャット、一人だけのグループ、個人アシスタントの内容は読みません。',
+  intro: 'ディスパッチャーのチームナレッジベースです。プラットフォームは毎日、ルール文書、業務システムカタログ、名簿、完了したタスク、グループに送る定期タスク、業務システムの呼び出し統計、業務グループの会話から事実を抽出し、ディスパッチャーの作業ディレクトリの Wiki にまとめます。個人チャット、一人だけのグループ、個人アシスタントの内容は読みません。',
   refresh: '更新',
   tabs: { settings: '設定', runs: '実行記録', chats: 'グループ', items: '項目' },
   status: {
@@ -277,6 +281,8 @@ export const knowledgeJa = {
     notes: '今回読まなかった資料',
     noteKinds: {
       tasks_skipped: '条件を満たさないタスク',
+      cron_skipped_personal: '個人宛ての定期タスク',
+      cron_skipped_chat: '読まないグループに送る定期タスク',
       rules_inactive: '作業ディレクトリが未準備の社員',
       rules_unreadable: 'ルール文書を読めなかった社員',
       rules_truncated: 'ルール文書が上限を超え、一部のみ読んだ社員',
@@ -314,7 +320,7 @@ export const knowledgeJa = {
   items: {
     hint: '項目は抽出された事実です。Wiki の各文末にある K 番号がここを指します。項目を削除すると、Wiki の該当内容も取り除かれます。',
     source: '出典',
-    sources: { task: 'タスク', rules: 'ルール文書', catalog: '業務システムカタログ', roster: '名簿', group: 'グループ会話' },
+    sources: { task: 'タスク', rules: 'ルール文書', catalog: '業務システムカタログ', roster: '名簿', cron: '定期タスク', usage: '呼び出し統計', group: 'グループ会話' },
     kind: '種類',
     kinds: { system: 'システム', role: '担当', bot: 'AI 社員', decision: '決定', process: '手順', term: '用語' },
     status: '状態',

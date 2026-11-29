@@ -351,21 +351,38 @@ def _child(row: WorkTask, me: Bot, *, title: str, summary: str, brief: str) -> W
 async def find_assignees(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
-    query = str(args.get("query") or "").strip()
-    like = f"%{query}%"
-    stmt = select(Bot).where(
-        Bot.enabled.is_(True), Bot.platform == "feishu", Bot.accept_bot_help.is_(True)
+    return await candidates(
+        session,
+        str(args.get("query") or ""),
+        principal_id=row.principal_user_id,
+        exclude=await _chain_bots(session, row) | {me.id},
+        helpers_only=True,
     )
+
+
+async def candidates(
+    session: AsyncSession,
+    query: str,
+    *,
+    principal_id: uuid.UUID | None,
+    exclude: set[uuid.UUID],
+    helpers_only: bool,
+) -> dict[str, Any]:
+    """能接活的 AI 员工和同事。`helpers_only`：只列接受协作的员工（员工之间拆子任务时）。"""
+    query = query.strip()
+    like = f"%{query}%"
+    stmt = select(Bot).where(Bot.enabled.is_(True), Bot.platform == "feishu")
+    if helpers_only:
+        stmt = stmt.where(Bot.accept_bot_help.is_(True))
     if query:
         stmt = stmt.where(
             or_(Bot.name.ilike(like), Bot.bot_key.ilike(like), Bot.description.ilike(like))
         )
-    chain = await _chain_bots(session, row)
     bots = []
     for bot in await session.scalars(stmt.order_by(Bot.name).limit(30)):
-        if bot.id in chain or bot.id == me.id or is_assistant(bot):
+        if bot.id in exclude or is_assistant(bot):
             continue
-        if row.principal_user_id and not await allowed_to_use(session, bot, row.principal_user_id):
+        if principal_id and not await allowed_to_use(session, bot, principal_id):
             continue
         bots.append(
             {

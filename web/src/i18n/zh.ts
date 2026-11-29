@@ -505,7 +505,7 @@ export default {
     myOpen: '我发起、还在进行的', upcoming: '接下来会找你', upcomingHint: '这些事还在做，后面的步骤里点到了你；现在不用处理。',
     statuses: { shadow: '试运行', todo: '待开始', in_progress: '进行中', waiting: '等待中', review: '待验收', done: '已完成', cancelled: '已取消' },
     views: { needs_me: '待我处理', created: '我发起的', watching: '我关注的', all: '全部', stats: '统计' },
-    source: '来源', sources: { dispatch: '群调度', web: '网页', agent: 'AI 员工', api: 'API 任务', collaboration: '求助' },
+    source: '来源', sources: { dispatch: '群调度', web: '网页', agent: 'AI 员工', api: 'API 任务', collaboration: '求助', chat: '私聊' },
     statHandoffs: '平均交接次数', statFirstPass: 'AI 员工一次验收通过率（共 {n} 件）', statBySource: '近 {days} 天按来源', statRecords: '自动记录（接口任务、求助，不算进积压）', statCreated: '新建', statDone: '完成', statAvgHours: '平均用时（小时）', statBacklog: '积压（进行中的任务）', statOpen: '未结', statOverdue: '已超期',
     create: '新建任务', person: '同事', aiEmployee: 'AI 员工', pickBot: '选择 AI 员工', pickPerson: '选择同事',
     other: '其他', onBehalf: '代 {name} 回答', reasonRequired: '请写一句理由', addNote: '写一句话（可选）', submitAnswer: '提交',

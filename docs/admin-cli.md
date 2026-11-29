@@ -531,9 +531,10 @@ coreman me credential-set 销售 DEMO_PIN --value-file pin.txt --as alice
 coreman me credential-delete 销售 DEMO_PIN --yes --as alice
 coreman me credential-request <表单 id> --as alice              # 表单链接里的 id
 coreman me credential-submit <表单 id> --values-file values.json --as alice
+coreman me credential-submit <表单 id> --values-file values.json --use DEMO_PIN=<凭证 id> --as alice
 ```
 
-AI 员工写名称或 id。`--values-file` 是 JSON 对象 `{"变量名": "值"}`，默认从标准输入读。
+AI 员工写名称或 id。`--values-file` 是 JSON 对象 `{"变量名": "值"}`，默认从标准输入读。表单要保存凭证时，`credential-request` 会列出可直接沿用的已有凭证；`--use 变量名=凭证id`（可重复）让这一项不填值、改用那条凭证。
 
 一条凭证可以绑给多个 AI 员工（在网页「我的凭证」里设置）：列表按 AI 员工逐行列出，共用的凭证在每个 AI 员工下各出现一次；`credential-set` 改的是这条凭证本身，用它的 AI 员工一起生效；`credential-delete` 只让这个 AI 员工不再用它，没有别的 AI 员工在用时才删除凭证。
 
@@ -720,6 +721,7 @@ coreman tasks cancel T-12 ["原因"] --yes
 coreman tasks update T-12 [--title …] [--summary …] [--brief-file …] [--priority …] [--due … | --no-due] \
   [--reviewer … | --no-reviewer] [--review on|off]
 coreman tasks watch T-12 --on|--off
+coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理的事：勾成办了、改回没办，或建成新任务
 ```
 
 - 执行人可以是 AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；同一个名字两边都有时写 `bot:sales_bot` 或 `user:bob`。
@@ -727,7 +729,27 @@ coreman tasks watch T-12 --on|--off
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
+- `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和平台管理员。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
+
+## 调度员知识库
+
+只有平台管理员能用，与管理台「知识库」页一致，见 [调度员知识库](features/dispatcher-knowledge-base.md)：
+
+```bash
+coreman knowledge status                               # 设置、条目计数、最近几次运行、可承接的调度员
+coreman knowledge set [--bot 调度员] [--enable | --disable] [--hour 2] [--timezone Asia/Shanghai] \
+  [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--keywords 董事会,并购]
+coreman knowledge runs [--limit 20]
+coreman knowledge chats [--state scanning|skipped|manual]
+coreman knowledge exclude <群标识> [--platform feishu|wecom] --yes
+coreman knowledge include <群标识> [--platform feishu|wecom]
+coreman knowledge items [--source …] [--kind …] [--status …] [--search 词或 K-123] [--limit 50]
+coreman knowledge purge K-123 K-124 --yes
+./deploy/coreman knowledge run [--cold-start] [--limit 500] [--apply]   # 只能在平台容器里执行
+```
+
+`--keywords` 整体替换，空字符串清空。`exclude` 会清除从这个群抽出的条目，`purge` 清除指定条目，两者都要 `--yes`；Wiki 里对应的内容由 scheduler 在几分钟内去掉。`run` 直连数据库、不经管理接口，不需要 `--as`，不加 `--apply` 只列出会读多少材料。
 
 ## 其余操作
 

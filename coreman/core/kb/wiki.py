@@ -58,6 +58,7 @@ Wiki 的结构：
 - `docs/bots/<员工>.md`：每个 AI 员工一页，写能做什么、不能做什么、怎么交接
 - `docs/decisions/<年月>.md`：决策记录，写背景、结论、日期
 - `docs/playbooks/<场景>.md`：常见场景怎么派、交付标准
+- `docs/playbooks/定时任务.md`：各 AI 员工按时自动发到群里的报表和提醒：谁发、什么时候、做什么
 
 规则：
 1. 只做增量。把新条目并进对应页面；没有对应页面就新建，并登记到 `docs/index.md`。\
@@ -132,7 +133,8 @@ class Tree(dict[str, str]):
 def source_label(item: KnowledgeItem, names: Mapping[str, str]) -> str:
     """写进来源标记的那部分：任务写编号，群对话写日期，其余写来源的种类和名字。
 
-    `names` 把 `rules:<员工标识>`、`catalog:<系统标识>` 换成员工名、系统名；查不到就用标识。
+    `names` 把 `rules:` / `cron:<员工标识>`、`catalog:` / `usage:<系统标识>` 换成员工名、系统名；
+    查不到就用标识。
     """
     if item.source_kind == "task":
         return item.source_ref
@@ -145,6 +147,10 @@ def source_label(item: KnowledgeItem, names: Mapping[str, str]) -> str:
         return f"规则文档 {names.get(f'rules:{key}', key)}"
     if kind == "catalog":
         return f"系统目录 {names.get(item.source_ref, rest)}"
+    if kind == "cron":
+        return f"定时任务 {names.get(item.source_ref, rest)}"
+    if kind == "usage":
+        return f"调用统计 {names.get(item.source_ref, rest)}"
     return "名录"
 
 
