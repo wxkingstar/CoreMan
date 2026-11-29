@@ -1341,3 +1341,58 @@ async def test_employee_the_platform_cannot_plan_for_carries_on_as_before(
     assert await act(db_engine, bot) == Act("off")
     assert agent.calls == [] and await events(db_session) == []
     assert await switch_tasks(db_session) == []
+
+
+@pytest.mark.parametrize("spare", [True, False])
+@pytest.mark.parametrize("seats", [1, 2])
+async def test_antigravity_seats_are_never_switched_automatically(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    seats: int,
+    spare: bool,
+) -> None:
+    from coreman.core.relay.models import default_model, load_catalog
+
+    # 员工在 node-1 / antigravity 上，当前席位的账号已知用完；两个席位时另一个席位的账号有余量。
+    # 换 Antigravity 的席位要对调正在跑的对话也在用的令牌文件，所以和只有一个席位时一样：
+    # 有别的实例就换过去，没有就等，从不去动节点上的席位。
+    bot, relay, _ = await seed_bot(db_session)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    await set_mode(db_session, "on")
+    listed = [seat("default", "g@example.com", active=True), seat(S1, "h@example.com")][:seats]
+    await bring_online(db_session, node, {"antigravity": backend(*listed)})
+    here = await other_relay(db_session, "node-1", "antigravity", node=node, used=None)
+    recovers = datetime.now(UTC) + SOON
+    await account_quota(
+        db_session, "antigravity", "g@example.com", used=(40, 40), exhausted_until=recovers
+    )
+    await account_quota(db_session, "antigravity", "h@example.com", used=(10, 10))
+    target = None
+    if spare:
+        target = await other_relay(
+            db_session,
+            "node-2",
+            "antigravity",
+            capabilities={"antigravity": backend(seat("default", "k@example.com", active=True))},
+        )
+    model = default_model("antigravity", await load_catalog(db_session))
+    assert model is not None
+    bot.relay_server_id, bot.model = here.id, model
+    await db_session.commit()
+    agent = SeatAgent(listed)
+    monkeypatch.setattr(auto_switch_act, "call_agent", agent)
+    monkeypatch.setattr(seat_probe, "call_agent", agent)
+    result = await act(db_engine, bot)
+    assert agent.calls == []
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "antigravity") == "default"
+    if spare:
+        assert target is not None
+        assert result == Act("relay", started=True)
+        (task,) = await switch_tasks(db_session)
+        assert task.payload["target_relay_server_id"] == str(target.id)
+    else:
+        assert result == Act("wait", resume_at=recovers, first=True)
+        assert await switch_tasks(db_session) == []
