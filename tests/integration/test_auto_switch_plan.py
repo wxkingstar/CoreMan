@@ -732,3 +732,84 @@ async def test_unattended_plan_treats_a_manager_creator_as_a_plain_member(
         "other-team",
         "admins-only",
     }
+
+
+async def test_only_same_ai_candidates_on_the_same_directory_are_marked_rebind_only(
+    db_session: AsyncSession,
+) -> None:
+    from coreman.core.bots.auto_switch import Candidate
+    from coreman.core.db.models import Setting
+
+    mirror = {"state_mirror_v1": True}
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(
+        db_session,
+        bot,
+        claude=backend(
+            seat("default", "a@example.com", active=True), seat(S1, "b@example.com"), **mirror
+        ),
+        codex=backend(**mirror),
+    )
+    await account_quota(db_session, "claude", "b@example.com", used=(20, 30))
+    await other_relay(db_session, "node-1", "codex", node=node)
+    both = {"claude": backend(**mirror), "codex": backend(**mirror)}
+    far = await other_relay(db_session, "node-2", "claude", capabilities=both)
+    far_node = await db_session.get(RuntimeNode, far.runtime_node_id)
+    await other_relay(db_session, "node-2", "codex", node=far_node)
+    near = await other_relay(db_session, "node-3", "claude", capabilities=both)
+    near_node = await db_session.get(RuntimeNode, near.runtime_node_id)
+    await other_relay(db_session, "node-3", "codex", node=near_node)
+    old = await other_relay(db_session, "node-4", "claude")
+    for shared in (near, old):
+        await node_links.record(
+            db_session, node.id, shared.runtime_node_id, True, datetime.now(UTC)
+        )
+    await db_session.commit()
+    tiers = [
+        (1, "seat", "node-1", "claude", S1),
+        (2, "relay", "node-3", "claude", None),
+        (2, "relay", "node-4", "claude", None),
+        (3, "relay", "node-2", "claude", None),
+        (4, "relay", "node-1", "codex", None),
+        (4, "relay", "node-3", "codex", None),
+        (5, "relay", "node-2", "codex", None),
+    ]
+
+    # 开关默认关：谁都不标，顺序照旧。
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert brief(plan) == tiers and [c.rebind for c in plan] == [False] * 7
+
+    db_session.add(Setting(key="session_state_mirror", value="on"))
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    # 顺序不变。只有「另一台节点上的同一份目录 + 同一种 AI + 两头节点都能镜像」的那一个标上：
+    # 换席位不用标；node-4 没升级；node-2 是另一份存储；换了 AI 的（第 4、5 层）带不走原生会话，
+    # 哪怕是在同一份目录上。
+    assert brief(plan) == tiers
+    assert [c.rebind for c in plan] == [False, True, False, False, False, False, False]
+    marked = plan[1]
+    assert marked.relay_id == near.id and marked.as_json()["rebind"] is True
+    assert Candidate.from_json(marked.as_json()) == marked
+    # 切换作业的载荷可能是升级前排的，没有这个键：按不是算。
+    legacy = {k: v for k, v in marked.as_json().items() if k != "rebind"}
+    assert Candidate.from_json(legacy).rebind is False
+
+
+async def test_opencode_candidates_are_never_marked_rebind_only(db_session: AsyncSession) -> None:
+    from coreman.core.db.models import Setting
+
+    mirror = {"state_mirror_v1": True}
+    bot, relay, _ = await seed_bot(db_session, model="opencode/demo-model")
+    relay.model_provider = "opencode"
+    node = await home(db_session, bot, opencode=backend(**mirror))
+    near = await other_relay(
+        db_session, "node-2", "opencode", capabilities={"opencode": backend(**mirror)}
+    )
+    await node_links.record(db_session, node.id, near.runtime_node_id, True, datetime.now(UTC))
+    db_session.add(Setting(key="session_state_mirror", value="on"))
+    await db_session.commit()
+
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+
+    # OpenCode 的镜像比不出是不是最新的：同一份目录上的同种 AI 也照原来的流程换。
+    assert [(c.tier, c.kind, c.rebind) for c in plan] == [(2, "relay", False)]

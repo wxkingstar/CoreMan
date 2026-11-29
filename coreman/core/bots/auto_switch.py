@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import runtime as assistant_runtime
 from coreman.core.assistants.records import inactive_assistant, is_assistant
+from coreman.core.bots import rebind
 from coreman.core.bots.permissions import relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
     backend_unavailable_reason,
@@ -32,6 +33,7 @@ from coreman.core.relay import accounts, node_links
 from coreman.core.relay.capacity import of_account
 from coreman.core.relay.labels import load_nodes
 from coreman.core.relay.models import default_model, effective_models, load_catalog
+from coreman.core.runtime_nodes import state_mirror
 from coreman.core.runtime_nodes.transport import online
 from coreman.core.settings_store import SettingsStore
 
@@ -71,7 +73,8 @@ class Candidate:
     `kind` 为 `seat` 时 `relay_id` 是员工当前的实例、`seat_id` 是要换上的席位；为 `relay` 时
     `relay_id` 是目标实例。`account` 是给人看的账号。`capacity` 通常只会是 ok / tight / unknown：
     用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；
-    unknown 的 `needs_probe` 为真，动手前要先读一次额度。
+    unknown 的 `needs_probe` 为真，动手前要先读一次额度。`rebind` 为真表示排方案时看，换过去
+    只用改绑定（见 core/bots/rebind.py）：只是提示，不影响排序，动手前还要现场确认。
     """
 
     tier: int
@@ -88,6 +91,7 @@ class Candidate:
     needs_probe: bool
     bound: int = 0
     until: datetime | None = None
+    rebind: bool = False
 
     def as_json(self) -> dict[str, Any]:
         data = asdict(self)
@@ -255,6 +259,9 @@ async def plan_switch(
         )
     }
     family = allowed_providers(provider)
+    # 会话状态镜像开着时，另一台节点上同一份目录、同一种 AI 的候选标成「只改绑定」（见
+    # Candidate.rebind）。开关只在遇到第一个这样的候选时读一次。
+    mirroring: bool | None = None
     for relay in relays:
         node = nodes.get(relay.runtime_node_id)
         if (
@@ -299,6 +306,9 @@ async def plan_switch(
         same_backend = relay.model_provider in family
         same_directory = node.id == current.runtime_node_id or node.id in shared
         tier = (2 if same_directory else 3) if same_backend else (4 if same_directory else 5)
+        rebind_only = same_directory and rebind.matches(bot, current, here, relay, node)
+        if rebind_only and mirroring is None:
+            mirroring = await state_mirror.enabled(session)
         out.append(
             Candidate(
                 tier=tier,
@@ -315,6 +325,7 @@ async def plan_switch(
                 needs_probe=room.state == "unknown",
                 bound=bound.get(relay.id, 0),
                 until=room.until,
+                rebind=bool(rebind_only and mirroring),
             )
         )
     return sorted(out, key=_order)
