@@ -343,10 +343,13 @@ async def test_teams_and_users(cli, db_session):
     code, _, err = await cli("teams", "rule-add", "销售部", "/公司/销售", "--as", "ops")
     assert code == 0, err
     assert (await cli("teams", "rule-add", "sales", "/公司/销售", "--as", "ops"))[0] == 1
+    code, _, err = await cli("teams", "set", "sales", "--default", "on", "--as", "ops")
+    assert code == 0, err
     code, _, err = await cli("teams", "set", "sales", "--name-en", "Sales", "--as", "ops")
     assert code == 0, err
     team = await db_session.scalar(select(Team).where(Team.slug == "sales"))
-    assert (team.name_zh, team.name_en) == ("销售部", "Sales")
+    # 只改英文名时不会把默认团队标记清掉
+    assert (team.name_zh, team.name_en, team.is_default) == ("销售部", "Sales", True)
 
     code, _, err = await cli("users", "set", "dave", "--team", "sales", "--as", "ops")
     assert code == 0, err

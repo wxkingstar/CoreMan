@@ -15,7 +15,7 @@ export type UserPatch = Partial<Pick<UserOut, 'team_id' | 'role' | 'locale' | 'b
 export interface RuleIn { platform: Platform | null; dept_path_contains: string; sort_order: number }
 export interface TeamOut {
   id: string; slug: string; name_zh: string; name_ja: string | null; name_en: string | null
-  sort_order: number; enabled: boolean; member_count: number; rules: (RuleIn & { id: string })[]
+  sort_order: number; enabled: boolean; is_default: boolean; member_count: number; rules: (RuleIn & { id: string })[]
 }
 export type TeamIn = Omit<TeamOut, 'id' | 'member_count' | 'rules'>
 export interface DeptNode { id: string; platform_dept_id: string; name: string; path: string; sort_order: number; member_count: number; children: DeptNode[] }
