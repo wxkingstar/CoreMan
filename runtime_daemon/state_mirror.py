@@ -895,8 +895,14 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             raise Refused("镜像里的会话绑定与本机的不一致")
         if bound_elsewhere(agent, sid, binding_name, binding):
             raise Refused("镜像里的会话绑定属于本机的另一个会话")
-        if agent.provider == "opencode" and local == binding:
-            # 本机已有这个 OpenCode 会话：本机那份至少一样新，不再导入（清单的 writer 员工改得到）。
+        if (
+            agent.provider == "opencode"
+            and local == binding
+            and manifest.get("writer") == agent.relay_id
+        ):
+            # 本机绑着同一个会话、镜像也是本实例写的：本机那份就是最新的，不再导入。镜像是别的实例
+            # 写的（在那边续过几轮）就照常导入；归属已由本机一致的绑定认定，员工改 writer 至多让
+            # 本员工自己的会话多导入一次。
             return "none"
     plan = []
     rollouts = []
@@ -962,8 +968,9 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         behind = any(step[6] for step in logs)
         empty = not any(step[3].exists() for step in logs)
     else:
-        # OpenCode 没有可比大小的原生文件：本机没有绑定（有且一致的上面已经返回）就算落后。
-        behind = empty = True
+        # OpenCode 没有可比大小的原生文件：走到这里就是本机没有绑定，或镜像是别的实例写的，算落后。
+        behind = True
+        empty = local_binding(agent, sid, binding_name) is None
     if not plan or not behind:
         return "none"
     if mark is not None and has_fallback and empty:

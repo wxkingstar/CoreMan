@@ -1050,18 +1050,32 @@ def test_opencode_export_for_another_session_is_refused(tmp_path, monkeypatch):
     assert not (b.sessions_dir / sid).exists()
 
 
-def test_opencode_session_this_node_already_has_is_not_imported_again(tmp_path, monkeypatch):
+def test_opencode_session_continued_elsewhere_is_restored_on_the_way_back(tmp_path, monkeypatch):
     a, b = opencode_pair(tmp_path, monkeypatch)
     sid = str(uuid.uuid4())
     bind_opencode(a, sid, "ses_abc1234567")
     state_mirror.mirror(a, "one", sid)
-    # 员工改了清单里的 writer：不能借此让本机每轮都重新导入。
-    manifest_path = folder_of(a, sid) / "manifest.json"
-    manifest = json.loads(manifest_path.read_text())
-    manifest["writer"] = "relay-someone-else"
-    manifest_path.write_text(json.dumps(manifest))
+    # 换到 b：b 恢复、续了几轮、镜像回工作目录。
+    assert state_mirror.restore(b, "one", sid) == "restored"
+    assert state_mirror.mirror(b, "one", sid) == "mirrored"
+    newer = b'{"info":{"id":"ses_abc1234567"},"messages":[{"text":"turn on b"}]}'
+    rewrite_mirror_file(b, sid, "relay", f"{sid}/opencode_import.json", newer)
+
+    # 回到 a：a 还绑着同一个 OpenCode 会话，但镜像是 b 写的，要把 b 上的几轮导回来。
+    assert state_mirror.restore(a, "one", sid) == "restored"
+
+    assert (a.sessions_dir / sid / "opencode_import.json").read_bytes() == newer
+    assert (a.sessions_dir / sid / "opencode_session.txt").read_text() == "ses_abc1234567"
+
+
+def test_opencode_mirror_written_by_this_instance_is_not_imported_again(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
 
     assert state_mirror.restore(a, "one", sid) == "none"
+
     assert not (a.sessions_dir / sid / "opencode_import.json").exists()
 
 
