@@ -198,12 +198,27 @@ def test_codex_rollout_and_binding_are_mirrored_and_a_replaced_thread_is_dropped
 
 
 def fake_opencode(tmp_path, monkeypatch):
+    """假的 opencode：每个实例的数据库是它 home 下的 .fake-opencode/（CLI 在 home 里跑），
+    有这个会话就导出，没有就像真 CLI 一样报找不到。"""
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     fake = bin_dir / "opencode"
-    fake.write_text('#!/bin/sh\nprintf \'{"info":{"id":"%s"},"messages":[]}\' "$2"\n')
+    fake.write_text(
+        "#!/bin/sh\n"
+        'if [ -e ".fake-opencode/$2" ]; then\n'
+        '  printf \'{"info":{"id":"%s"},"messages":[]}\' "$2"\n'
+        "else\n"
+        '  echo "Error: Session not found: $2" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+    )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+
+def known_to_opencode(agent, session):
+    (agent.home / ".fake-opencode").mkdir(exist_ok=True)
+    (agent.home / ".fake-opencode" / session).write_text("")
 
 
 def test_opencode_session_is_exported_into_the_mirror_not_the_driver_directory(
@@ -215,6 +230,7 @@ def test_opencode_session_is_exported_into_the_mirror_not_the_driver_directory(
     sid = str(uuid.uuid4())
     (agent.sessions_dir / sid).mkdir(parents=True)
     (agent.sessions_dir / sid / "opencode_session.txt").write_text("ses_abc1234567")
+    known_to_opencode(agent, "ses_abc1234567")
 
     assert state_mirror.mirror(agent, "one", sid) == "mirrored"
 
@@ -414,6 +430,7 @@ def test_opencode_export_is_handed_to_the_driver_of_another_instance(tmp_path, m
     sid = str(uuid.uuid4())
     (a.sessions_dir / sid).mkdir(parents=True)
     (a.sessions_dir / sid / "opencode_session.txt").write_text("ses_abc1234567")
+    known_to_opencode(a, "ses_abc1234567")
     state_mirror.mirror(a, "one", sid)
     # 写镜像的实例自己不用恢复。
     assert state_mirror.restore(a, "one", sid) == "none"
@@ -1011,6 +1028,7 @@ def opencode_pair(tmp_path, monkeypatch):
 def bind_opencode(agent, sid, session):
     (agent.sessions_dir / sid).mkdir(parents=True, exist_ok=True)
     (agent.sessions_dir / sid / "opencode_session.txt").write_text(session)
+    known_to_opencode(agent, session)
 
 
 def test_opencode_mirror_naming_another_sessions_binding_is_refused(tmp_path, monkeypatch):
@@ -1057,6 +1075,8 @@ def test_opencode_session_continued_elsewhere_is_restored_on_the_way_back(tmp_pa
     state_mirror.mirror(a, "one", sid)
     # 换到 b：b 恢复、续了几轮、镜像回工作目录。
     assert state_mirror.restore(b, "one", sid) == "restored"
+    # b 的驱动下一轮导入了这份导出：b 的数据库里有了这个会话。
+    known_to_opencode(b, "ses_abc1234567")
     assert state_mirror.mirror(b, "one", sid) == "mirrored"
     newer = b'{"info":{"id":"ses_abc1234567"},"messages":[{"text":"turn on b"}]}'
     rewrite_mirror_file(b, sid, "relay", f"{sid}/opencode_import.json", newer)
@@ -1079,14 +1099,14 @@ def test_opencode_mirror_written_by_this_instance_is_not_imported_again(tmp_path
     assert not (a.sessions_dir / sid / "opencode_import.json").exists()
 
 
-def test_mirror_that_does_not_extend_the_local_log_is_refused(tmp_path):
+def test_mirror_that_does_not_extend_the_local_log_is_reported_as_diverged(tmp_path):
     a, b = two_instances(tmp_path)
     sid = str(uuid.uuid4())
     claude_session(a, sid, lines(20, "a"))
     state_mirror.mirror(a, "one", sid)
     local = claude_session(b, sid, lines(2, "b"))
 
-    assert state_mirror.restore(b, "one", sid) == "none"
+    assert state_mirror.restore(b, "one", sid) == "diverged"
 
     assert local.read_text() == lines(2, "b")
 
@@ -1332,3 +1352,273 @@ def test_whole_file_with_the_same_size_but_new_content_is_mirrored_again(agent):
     assert state_mirror.mirror(agent, "one", sid) == "mirrored"
 
     assert (folder_of(agent, sid) / f"files/project/{sid}/note.txt").read_text() == "version-2"
+
+
+# ---- 资源上限、中断补完与分叉（安全修复第二轮） ----
+
+
+def test_opencode_export_above_the_cap_is_not_read(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    big = b'{"info":{"id":"ses_abc1234567"},"pad":[' + b"0," * 5000 + b"0]}"
+    rewrite_mirror_file(a, sid, "relay", f"{sid}/opencode_import.json", big)
+    monkeypatch.setattr(state_mirror, "OPENCODE_EXPORT_MAX", 1000)
+    reads = []
+    real = state_mirror.pread_exact
+
+    def counting(fd, size, offset):
+        reads.append(size)
+        return real(fd, size, offset)
+
+    monkeypatch.setattr(state_mirror, "pread_exact", counting)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert all(size <= 1001 for size in reads)
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_opencode_export_naming_a_second_session_later_is_refused(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    # JSON 里重复的键以最后一个为准：导入时认的会是后面那个会话。
+    forged = b'{"info":{"id":"ses_abc1234567"},"messages":[],"info":{"id":"ses_victim12345"}}'
+    rewrite_mirror_file(a, sid, "relay", f"{sid}/opencode_import.json", forged)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def nested(depth: int) -> bytes:
+    return b"[" * depth + b"]" * depth
+
+
+def test_deeply_nested_manifest_never_raises(agent):
+    sid, gone = str(uuid.uuid4()), str(uuid.uuid4())
+    claude_session(agent, sid)
+    state_mirror.mirror(agent, "one", sid)
+    (folder_of(agent, sid) / "manifest.json").write_bytes(nested(100_000))
+    state_mirror.mark_open(agent, "one", gone)
+    (folder_of(agent, gone) / "manifest.json").write_bytes(nested(100_000))
+
+    assert state_mirror.status(agent, "one", [sid]) == {"current": [], "available": []}
+    assert state_mirror.restore(agent, "one", sid) == "none"
+    assert state_mirror.mirror(agent, "one", gone) == "absent"
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    result = agent.session_mirror_status({"working_dir": "one", "sessions": [gone]})
+    assert result == {"success": True, "current": [], "available": []}
+
+
+def test_deeply_nested_opencode_export_never_raises(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    rewrite_mirror_file(
+        a,
+        sid,
+        "relay",
+        f"{sid}/opencode_import.json",
+        b'{"info":' + nested(100_000) + b',"messages":[]}',
+    )
+    assert state_mirror.restore(b, "one", sid) == "none"
+    rewrite_mirror_file(a, sid, "relay", f"{sid}/opencode_import.json", nested(100_000))
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+
+def test_opencode_session_already_on_this_node_is_not_taken_over(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    # b 的数据库里已有这个会话（没有哪个 relay 会话绑着它，如节点主人自己的会话）。
+    known_to_opencode(b, "ses_abc1234567")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_opencode_probe_that_fails_refuses_the_restore(tmp_path, monkeypatch):
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    state_mirror.mirror(a, "one", sid)
+    broken = tmp_path / "bin" / "opencode"
+    broken.write_text("#!/bin/sh\necho 'database is locked' >&2\nexit 3\n")
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert not (b.sessions_dir / sid).exists()
+
+
+def test_codex_restore_interrupted_before_the_binding_is_completed_later(codex_pair, monkeypatch):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    real = state_mirror.install_data
+
+    def failing(step):
+        if step.parts[-1] == "codex_thread.txt":
+            raise OSError(28, "disk full")
+        return real(step)
+
+    monkeypatch.setattr(state_mirror, "install_data", failing)
+    assert state_mirror.restore(b, "one", sid) == "none"
+    assert b.codex_rollout(sid) is None and not (b.sessions_dir / sid / "codex_thread.txt").exists()
+    monkeypatch.setattr(state_mirror, "install_data", real)
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    assert (b.sessions_dir / sid / "codex_thread.txt").read_text() == thread
+    assert b.codex_rollout(sid) is not None
+    assert not (b.sessions_dir / sid / state_mirror.INTENT).exists()
+
+
+def test_intent_record_for_another_thread_is_ignored_and_removed(codex_pair):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    rollout = codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    rel = rollout.relative_to(a.codex_sessions_dir())
+    local = b.codex_sessions_dir() / rel
+    local.parent.mkdir(parents=True)
+    local.write_bytes(rollout.read_bytes())
+    (b.sessions_dir / sid).mkdir(parents=True)
+    record = b.sessions_dir / sid / state_mirror.INTENT
+    record.write_text(
+        json.dumps({"thread": str(uuid.uuid4()), "rollout": rel.as_posix(), "size": 1})
+    )
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert not record.exists()
+    assert not (b.sessions_dir / sid / "codex_thread.txt").exists()
+
+
+def test_cleanup_of_a_huge_mirror_directory_is_bounded(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    junk = folder_of(agent, sid) / "files/junk"
+    for d in range(300):
+        folder = junk / f"d{d:03d}"
+        folder.mkdir(parents=True)
+        for n in range(100):
+            (folder / f"f{n:03d}").touch()
+    state_mirror.mark_open(agent, "one", sid)
+    started = time.monotonic()
+
+    assert state_mirror.mirror(agent, "one", sid, seconds=0.5) == "incomplete"
+
+    assert time.monotonic() - started < 10
+    assert (folder_of(agent, sid) / "turn.open").exists()
+    # 下一次接着清，清完就是完整的镜像。
+    outcomes = [state_mirror.mirror(agent, "one", sid) for _ in range(3)]
+    assert outcomes[-1] == "mirrored"
+
+
+def test_prune_is_bounded_too(agent, monkeypatch):
+    backend = agent.root / "one" / STATE_DIR / "claude"
+    backend.mkdir(parents=True)
+    for _ in range(50):
+        (backend / str(uuid.uuid4())).mkdir()
+    monkeypatch.setattr(state_mirror, "ENTRY_LIMIT", 10)
+
+    removed = state_mirror.prune(agent.root / "one", 0, now=time.time() + 10**6)
+
+    assert 0 < removed < 50
+
+
+def test_diverged_restore_with_fallback_text_sets_the_local_session_aside(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, lines(20, "a"))
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, lines(2, "b"))
+    queue = state_mirror.MirrorQueue({"claude": b})
+    turn = queue.admit("claude", "one", sid, {})
+
+    queue.prepare(turn, has_fallback=True)
+
+    # 与「镜像过期 + 有续接文本」同一条路：本机没有可续的原生会话，驱动用文本开新会话。
+    assert not local.exists()
+    aside = [p for p in local.parent.iterdir() if p.name.startswith(f"{sid}.jsonl.")]
+    assert len(aside) == 1 and aside[0].read_text() == lines(2, "b")
+    assert b.claude_project_dir("one") / f"{sid}.jsonl" not in aside
+    queue.finish(turn)
+
+
+def test_diverged_restore_without_fallback_text_keeps_the_local_session(tmp_path, caplog):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid, lines(20, "a"))
+    state_mirror.mirror(a, "one", sid)
+    local = claude_session(b, sid, lines(2, "b"))
+    queue = state_mirror.MirrorQueue({"claude": b})
+    turn = queue.admit("claude", "one", sid, {})
+
+    with caplog.at_level("WARNING", logger="coreman-runtime"):
+        queue.prepare(turn, has_fallback=False)
+
+    assert local.read_text() == lines(2, "b")
+    assert any("diverged" in record.getMessage() for record in caplog.records)
+    queue.finish(turn)
+
+
+def test_binding_is_installed_as_the_validated_id(codex_pair):
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    codex_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    # Python 的 strip 去得掉 \x1c，Go 的 TrimSpace 去不掉：装到本机的必须是核对过的那个 ID。
+    rewrite_mirror_file(a, sid, "relay", f"{sid}/codex_thread.txt", (thread + "\x1c").encode())
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    assert (b.sessions_dir / sid / "codex_thread.txt").read_bytes() == thread.encode()
+
+
+def test_unreadable_old_open_mark_is_not_waited_for(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    mark = folder_of(a, sid) / "turn.open"
+    os.mkfifo(mark)
+    old = time.time() - 3600
+    os.utime(mark, (old, old))
+    started = time.monotonic()
+
+    assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "stale"
+
+    assert time.monotonic() - started < 2
+
+
+def test_missing_gitignore_is_written_again(agent):
+    sid = str(uuid.uuid4())
+    assert state_mirror.mark_open(agent, "one", sid)
+    ignore = agent.root / "one" / STATE_DIR / ".gitignore"
+    ignore.unlink()
+
+    assert state_mirror.mark_open(agent, "one", sid)
+
+    assert ignore.read_text() == "*\n"
+
+
+def test_log_without_a_complete_line_is_not_listed(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid, '{"type":"user"')
+
+    state_mirror.mirror(agent, "one", sid)
+
+    listed = {
+        item["path"]
+        for item in json.loads((folder_of(agent, sid) / "manifest.json").read_text())["files"]
+    }
+    assert f"{sid}.jsonl" not in listed

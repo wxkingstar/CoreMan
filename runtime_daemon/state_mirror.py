@@ -27,8 +27,10 @@ import json
 import logging
 import os
 import queue
+import re
 import shutil
 import stat
+import subprocess
 import tempfile
 import threading
 import time
@@ -71,6 +73,17 @@ MARK_LIMIT = 200
 # 恢复时不认的稀疏文件：至少这么大、实际占用的空间不到长度的 1/SPARSE_RATIO。
 SPARSE_MIN = 1024 * 1024
 SPARSE_RATIO = 16
+# 恢复时 OpenCode 导出最多这么大（更大的照常镜像，只是不从镜像恢复）；其中会话头（info）
+# 最多这么大：只解析这一段，不把整份导出读成对象。
+OPENCODE_EXPORT_MAX = 64 * 1024 * 1024
+OPENCODE_INFO_MAX = 1024 * 1024
+# 恢复前探一下 OpenCode 的会话在本机是否已有，最多等这么久。
+PROBE_SECONDS = 30.0
+# 清理与删除镜像目录时一次最多走这么多项（加上本次镜像的时限）；没走完下次接着来。
+ENTRY_LIMIT = 20_000
+PRUNE_SECONDS = 10.0
+# 恢复 Codex 会话时，绑定写上之前先在驱动的会话目录里记一笔；中途断了，下次据此补上绑定。
+INTENT = ".coreman-restore.json"
 # 镜像目录里的目录最多这么深：员工造的深层目录不能把清理拖进无底的递归。
 MAX_DEPTH = 64
 # 一次镜像最多做这么久；没做完的部分下一轮接着补。
@@ -110,6 +123,38 @@ class Expired(Exception):
 
 class Refused(OSError):
     """镜像目录里有链接、别人的文件或不像样的东西：这次不做。"""
+
+
+class Unfinished(Exception):
+    """清理走到了本次的项数或时间上限：剩下的下次接着来。"""
+
+
+class Budget:
+    """一次清理最多走的项数与截止时刻（time.monotonic()）。"""
+
+    def __init__(self, deadline: float, entries: int | None = None) -> None:
+        self.deadline = deadline
+        self.left = ENTRY_LIMIT if entries is None else entries
+
+    def tick(self) -> None:
+        self.left -= 1
+        if self.left < 0 or time.monotonic() > self.deadline:
+            raise Unfinished
+
+
+def scan(fd: int):
+    """逐项列目录（不一次性全读进来）。"""
+    entries = os.scandir(fd)
+    try:
+        yield from entries
+    finally:
+        close = getattr(entries, "close", None)
+        if close is not None:
+            close()
+
+
+# 解析失败时的异常：不像样的 JSON、嵌套过深、过大。
+JSON_ERRORS = (ValueError, RecursionError, MemoryError)
 
 
 # ---- 按目录描述符操作的几样基本动作 ----
@@ -162,16 +207,19 @@ def open_dirs(parent: int, parts, *, create: bool = False) -> int:
 
 
 def open_state(workspace: Path, *, create: bool = False) -> int:
-    """工作目录下的 `.coreman-state/`。新建时放一份忽略规则：员工的仓库不管有没有自己的
-    .gitignore，都不会把镜像提交进去。"""
+    """工作目录下的 `.coreman-state/`。为写而打开时，没有忽略规则就放一份：员工的仓库不管有没有
+    自己的 .gitignore，都不会把镜像提交进去。"""
     top = os.open(workspace, DIR_FLAGS)
     try:
         state, created = open_dir(top, STATE_DIR, create=create)
     finally:
         os.close(top)
-    if created:
+    if create:
         try:
-            replace_file(state, ".gitignore", b"*\n")
+            try:
+                os.stat(".gitignore", dir_fd=state, follow_symlinks=False)
+            except FileNotFoundError:
+                replace_file(state, ".gitignore", b"*\n")
         except BaseException:
             os.close(state)
             raise
@@ -361,16 +409,18 @@ def unlink_quietly(parent: int, name: str) -> None:
         pass
 
 
-def remove_contents(fd: int, depth: int = 0) -> None:
-    """删掉目录 fd 里的一切：只沿着打开的描述符往下走，链接只删链接本身。"""
+def remove_contents(fd: int, budget: Budget, depth: int = 0) -> None:
+    """删掉目录 fd 里的一切：只沿着打开的描述符往下走，链接只删链接本身。
+    超过 budget 抛 Unfinished。"""
     if depth > MAX_DEPTH:
         raise Refused("镜像目录过深")
-    for entry in list(os.scandir(fd)):
+    for entry in scan(fd):
+        budget.tick()
         try:
             if entry.is_dir(follow_symlinks=False):
                 child, _created = open_dir(fd, entry.name)
                 try:
-                    remove_contents(child, depth + 1)
+                    remove_contents(child, budget, depth + 1)
                 finally:
                     os.close(child)
                 os.rmdir(entry.name, dir_fd=fd)
@@ -380,14 +430,14 @@ def remove_contents(fd: int, depth: int = 0) -> None:
             continue
 
 
-def remove_session(backend: int, sid: str, folder: int | None = None) -> None:
+def remove_session(backend: int, sid: str, budget: Budget, folder: int | None = None) -> None:
     """删掉一个会话的镜像：先撤清单，免得半删的目录还像一份完整的镜像。"""
     own = folder is None
     if folder is None:
         folder, _created = open_dir(backend, sid)
     try:
         unlink_quietly(folder, MANIFEST)
-        remove_contents(folder)
+        remove_contents(folder, budget)
     finally:
         if own:
             os.close(folder)
@@ -401,7 +451,7 @@ def read_manifest(folder: int) -> dict | None:
     """会话镜像目录（描述符）里的清单；不像样（含重复的文件）时返回 None。"""
     try:
         data = json.loads(read_file(folder, (MANIFEST,), MANIFEST_LIMIT))
-    except (OSError, ValueError):
+    except (OSError, *JSON_ERRORS):
         return None
     files = data.get("files") if isinstance(data, dict) else None
     if not isinstance(files, list) or len(files) > MAX_FILES:
@@ -529,18 +579,24 @@ def open_source(base: Path, parts, expected: os.stat_result) -> int | None:
 
 
 def clean_files(
-    fd: int, keep: set[tuple[str, ...]], before_remove: Callable[[], None], prefix=()
+    fd: int,
+    keep: set[tuple[str, ...]],
+    before_remove: Callable[[], None],
+    budget: Budget,
+    prefix=(),
 ) -> None:
-    """删掉 files/ 下清单之外的旧副本（如换了 thread 之后原来那份 rollout）。"""
+    """删掉 files/ 下清单之外的旧副本（如换了 thread 之后原来那份 rollout）。
+    超过 budget（项数或时间）抛 Unfinished：员工可能在这里放了海量文件。"""
     if len(prefix) > MAX_DEPTH:
         return
-    for entry in list(os.scandir(fd)):
+    for entry in scan(fd):
+        budget.tick()
         rel = (*prefix, entry.name)
         try:
             if entry.is_dir(follow_symlinks=False):
                 child, _created = open_dir(fd, entry.name)
                 try:
-                    clean_files(child, keep, before_remove, rel)
+                    clean_files(child, keep, before_remove, budget, rel)
                 finally:
                     os.close(child)
             elif rel not in keep:
@@ -579,7 +635,7 @@ def export_opencode(agent, sid: str, deadline: float, limit: int) -> bytes | Non
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def drop(workspace: Path, provider: str, sid: str) -> None:
+def drop(workspace: Path, provider: str, sid: str, deadline: float) -> None:
     try:
         state = open_state(workspace)
         try:
@@ -587,10 +643,10 @@ def drop(workspace: Path, provider: str, sid: str) -> None:
         finally:
             os.close(state)
         try:
-            remove_session(backend, sid)
+            remove_session(backend, sid, Budget(deadline))
         finally:
             os.close(backend)
-    except OSError:
+    except (OSError, Unfinished):
         pass
 
 
@@ -649,7 +705,7 @@ def mirror(
         entries.append((area, rel, bases[area], info))
     total = sum(info.st_size for _area, _rel, _base, info in entries)
     if len(entries) > MAX_FILES or total > max_bytes:
-        drop(workspace, agent.provider, sid)
+        drop(workspace, agent.provider, sid, deadline)
         return "oversized"
     try:
         folder = open_session(workspace, agent.provider, sid, create=True)
@@ -659,7 +715,7 @@ def mirror(
         return mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, deadline)
     except Expired:
         raise
-    except (OSError, ValueError, OperationError) as exc:
+    except (OSError, OperationError, Unfinished, *JSON_ERRORS) as exc:
         LOG.warning(
             "state mirror incomplete: provider=%s session=%s %s",
             agent.provider,
@@ -703,13 +759,16 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
             # 源文件在拷贝途中被截短：清单不能替没拷到的字节作保，下一轮重新来。
             invalidate()
             return "incomplete"
+        if size == 0 and info.st_size > 0:
+            # 对话记录还没有一整行：不列进清单（否则会被恢复成一份空文件）。
+            continue
         total += size
         listed.append({"area": area, "path": rel, "size": size})
     if agent.provider == "opencode":
         invalidate()
         data = export_opencode(agent, sid, deadline, max_bytes - total)
         if data == b"":
-            drop(workspace, agent.provider, sid)
+            drop(workspace, agent.provider, sid, deadline)
             return "oversized"
         if data is None:
             return "incomplete"
@@ -732,7 +791,11 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
 
     files = open_dirs(folder, (FILES,), create=True)
     try:
-        clean_files(files, keep, before_remove)
+        clean_files(files, keep, before_remove, Budget(deadline))
+    except Unfinished:
+        # 没清完：不写清单，turn.open 留着，下一轮接着清。
+        invalidate()
+        raise
     finally:
         os.close(files)
     manifest = {
@@ -773,8 +836,9 @@ class Step:
     data: bytes | None = None
     log: bool = False
     local: int | None = None
-    # 本机原生位置上已有一份。
+    # 本机原生位置上已有一份，及其长度。
     exists: bool = False
+    length: int = 0
     # 这一轮要不要写：对话记录本机不比镜像短时不写。
     needed: bool = True
 
@@ -914,6 +978,198 @@ def mirror_binding(folder: int, sid: str, name: str, pattern) -> tuple[str, byte
     return value, raw
 
 
+# OpenCode 导出的顶层结构：只扫括号与字符串，不建对象（导出可达几十 MB）。
+JSON_TOKEN = re.compile(rb'[\[\]{}"]')
+JSON_STRING = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
+JSON_SCALAR = re.compile(rb"[^,}\]\s]*")
+JSON_SPACE = re.compile(rb"\s*")
+
+
+def skip_value(data: bytes, pos: int) -> int:
+    """data[pos:] 开头的一个 JSON 值到哪里结束（只认括号与字符串，不校验内容）。"""
+    first = data[pos : pos + 1]
+    if first == b'"':
+        match = JSON_STRING.match(data, pos)
+        if match is None:
+            raise ValueError("unterminated string")
+        return match.end()
+    if first not in (b"{", b"["):
+        return JSON_SCALAR.match(data, pos).end()  # type: ignore[union-attr]
+    depth = 0
+    while True:
+        token = JSON_TOKEN.search(data, pos)
+        if token is None:
+            raise ValueError("unterminated value")
+        if token.group() == b'"':
+            match = JSON_STRING.match(data, token.start())
+            if match is None:
+                raise ValueError("unterminated string")
+            pos = match.end()
+            continue
+        depth += 1 if token.group() in (b"{", b"[") else -1
+        pos = token.end()
+        if depth == 0:
+            return pos
+
+
+def export_session(data: bytes) -> str | None:
+    """OpenCode 导出（{"info": {...,"id": ...}, "messages": [...]}）里的会话 ID。
+
+    只扫顶层：顶层必须是对象、键不重复（重复时 opencode 导入认最后一个），只解析 info 那一段
+    （不超过 OPENCODE_INFO_MAX）。不像样时返回 None。
+    """
+    pos = JSON_SPACE.match(data, 0).end()  # type: ignore[union-attr]
+    if data[pos : pos + 1] != b"{":
+        return None
+    pos += 1
+    keys: dict[str, tuple[int, int]] = {}
+    while True:
+        pos = JSON_SPACE.match(data, pos).end()  # type: ignore[union-attr]
+        if data[pos : pos + 1] == b"}":
+            break
+        key = JSON_STRING.match(data, pos)
+        if key is None:
+            return None
+        name = json.loads(key.group())
+        pos = JSON_SPACE.match(data, key.end()).end()  # type: ignore[union-attr]
+        if data[pos : pos + 1] != b":":
+            return None
+        start = JSON_SPACE.match(data, pos + 1).end()  # type: ignore[union-attr]
+        pos = skip_value(data, start)
+        if name in keys:
+            return None
+        keys[name] = (start, pos)
+        pos = JSON_SPACE.match(data, pos).end()  # type: ignore[union-attr]
+        if data[pos : pos + 1] == b",":
+            pos += 1
+        elif data[pos : pos + 1] != b"}":
+            return None
+    if data[pos + 1 :].strip() or "info" not in keys:
+        return None
+    start, end = keys["info"]
+    if end - start > OPENCODE_INFO_MAX:
+        return None
+    header = json.loads(data[start:end])
+    value = header.get("id") if isinstance(header, dict) else None
+    return value if isinstance(value, str) else None
+
+
+def opencode_known(agent, session: str) -> bool | None:
+    """本机 OpenCode 的数据库里有没有这个会话：跑一次 `opencode export`（输出落到守护进程的私有
+    临时目录，不读进内存）。有为 True，明确报找不到为 False，探不出来（超时、别的错误）为 None。"""
+    from .seats import cli_env
+
+    folder = tempfile.mkdtemp(prefix="coreman-probe-", dir=export_base(agent))
+    try:
+        out_path, err_path = Path(folder) / "out", Path(folder) / "err"
+        with out_path.open("wb") as out, err_path.open("wb") as err:
+            result = subprocess.run(
+                ["opencode", "export", session],
+                cwd=agent.home,
+                env=cli_env(dict(os.environ)),
+                stdin=subprocess.DEVNULL,
+                stdout=out,
+                stderr=err,
+                timeout=PROBE_SECONDS,
+            )
+        with out_path.open("rb") as out, err_path.open("rb") as err:
+            head = out.read(4096)
+            said = (head + err.read(4096)).lower()
+        if result.returncode == 0 and head.lstrip().startswith(b"{"):
+            return True
+        if result.returncode != 0 and b"not found" in said:
+            return False
+        return None
+    except (OSError, subprocess.SubprocessError):
+        return None
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def read_intent(agent, sid: str) -> dict | None:
+    """驱动会话目录里记的「Codex 恢复做到一半」；没有或不像样为 None（不像样的会被删掉）。"""
+    try:
+        fd = open_native(agent.sessions_dir, (sid, INTENT))
+    except FileNotFoundError:
+        return None
+    except OSError:
+        drop_intent(agent, sid)
+        return None
+    try:
+        record = json.loads(read_upto(fd, 4096))
+    except (OSError, *JSON_ERRORS):
+        record = None
+    finally:
+        os.close(fd)
+    if (
+        not isinstance(record, dict)
+        or not isinstance(record.get("thread"), str)
+        or not isinstance(record.get("rollout"), str)
+        or not isinstance(record.get("size"), int)
+    ):
+        drop_intent(agent, sid)
+        return None
+    return record
+
+
+def write_intent(agent, sid: str, record: dict) -> None:
+    parent = open_native_dir(agent.sessions_dir, (sid,), create=True)
+    try:
+        replace_file(parent, INTENT, json.dumps(record).encode())
+    finally:
+        os.close(parent)
+
+
+def drop_intent(agent, sid: str) -> None:
+    try:
+        parent = open_native_dir(agent.sessions_dir, (sid,))
+    except OSError:
+        return
+    try:
+        unlink_quietly(parent, INTENT)
+    except OSError:
+        pass
+    finally:
+        os.close(parent)
+
+
+def set_aside(agent, working_dir: str, sid: str) -> bool:
+    """把本机这个会话的对话记录改名留底（`<名字>.diverged-<时间>`），驱动就续不上它、改用平台的
+    续接文本开新会话：与「镜像过期、本机什么都没有」走同一条路。改了名返回 True。"""
+    stamp = int(time.time())
+    targets: list[tuple[Path, tuple[str, ...]]] = []
+    try:
+        if agent.provider == "codex":
+            rollout = agent.codex_rollout(sid)
+            if rollout is not None:
+                base = agent.codex_sessions_dir()
+                targets.append((base, rollout.relative_to(base).parts))
+        elif agent.provider == "claude":
+            for base in (
+                agent.claude_project_dir(working_dir),
+                agent.worktree_project_dir(working_dir, sid),
+            ):
+                targets.append((base, (f"{sid}.jsonl",)))
+    except (OSError, ValueError, OperationError):
+        return False
+    moved = False
+    for base, parts in targets:
+        try:
+            parent = open_native_dir(base, parts[:-1])
+        except OSError:
+            continue
+        try:
+            os.rename(
+                parts[-1], f"{parts[-1]}.diverged-{stamp}", src_dir_fd=parent, dst_dir_fd=parent
+            )
+            moved = True
+        except OSError:
+            continue
+        finally:
+            os.close(parent)
+    return moved
+
+
 def restore(
     agent,
     working_dir: str,
@@ -923,7 +1179,8 @@ def restore(
     wait: float = RESTORE_WAIT,
     max_bytes: int = MAX_BYTES,
 ) -> str:
-    """开轮前：本机没有这个会话的原生文件、或比镜像短时，从镜像恢复。返回 none / restored / stale。
+    """开轮前：本机没有这个会话的原生文件、或比镜像短时，从镜像恢复。
+    返回 none / restored / stale / diverged。
 
     - turn.open 是本实例留下的：本机上一轮之后还没镜像成，本机的原生文件才是最新的，不恢复。
     - 是别的实例留下的：那边可能正在镜像，等一小会儿（标记早已过了镜像时限的不等）。一直不消失
@@ -933,7 +1190,11 @@ def restore(
     镜像在员工写得到的目录里：清单与绑定只当作待核对的说法。只恢复这个 relay 会话自己的文件，
     本机已知属于别的会话的 thread / OpenCode 会话不碰；本机的对话记录只会被接长，不会被换成另一份；
     超过总量、个数上限或像稀疏文件的不恢复。先核对全部再动手，绑定最后装：中途失败时会话没有绑上
-    半份状态（驱动退回文本续接）。任何问题都返回 none，不抛异常。max_bytes 同镜像的大小上限。
+    半份状态（驱动退回文本续接）；Codex 恢复断在绑定之前的，下次据驱动会话目录里的记录补上绑定。
+    任何问题都返回 none，不抛异常。max_bytes 同镜像的大小上限。
+
+    - diverged：本机有这个会话的对话记录，镜像是别的实例写的，却不是本机那份的接续（本机最后
+      一轮没镜像成、别的实例又续了几轮）。什么都不写，由调用方决定用续接文本开新会话。
     """
     if not SUPPORTED or agent.provider not in PROVIDERS or not SESSION_ID.fullmatch(sid):
         return "none"
@@ -943,7 +1204,7 @@ def restore(
         return "none"
     try:
         return restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
-    except (OSError, ValueError, OperationError) as exc:
+    except (OSError, OperationError, *JSON_ERRORS) as exc:
         LOG.warning(
             "state mirror restore refused: provider=%s session=%s %s: %s",
             agent.provider,
@@ -963,14 +1224,21 @@ def mark_info(folder: int) -> tuple[str | None, float]:
     except FileNotFoundError:
         return None, 0.0
     except OSError:
-        return "", time.time()
+        # 读不了（链接、管道、目录）：时间取它自己的 mtime；连这个都取不到就当早已过期。
+        try:
+            return "", os.stat(OPEN_MARK, dir_fd=folder, follow_symlinks=False).st_mtime
+        except OSError:
+            return "", 0.0
     try:
         info = os.fstat(fd)
         if info.st_size > MARK_LIMIT:
             return "", info.st_mtime
-        return read_upto(fd, MARK_LIMIT).decode(errors="replace").strip(), info.st_mtime
+        try:
+            return read_upto(fd, MARK_LIMIT).decode(errors="replace").strip(), info.st_mtime
+        except OSError:
+            return "", info.st_mtime
     except OSError:
-        return "", time.time()
+        return "", 0.0
     finally:
         os.close(fd)
 
@@ -998,6 +1266,7 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         return "none"
     # 镜像里的绑定：核对过的内容直接写到本机，不再从镜像里重新读（读完之后可能被改）。
     binding_name, binding, raw_binding = "", "", b""
+    local: str | None = None
     if agent.provider == "codex":
         binding_name = "codex_thread.txt"
         binding, raw_binding = mirror_binding(folder, sid, binding_name, SESSION_ID)
@@ -1021,6 +1290,8 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             return "none"
     plan: list[Step] = []
     rollouts = []
+    foreign = manifest.get("writer") != agent.relay_id
+    diverged = False
     for item in items:
         area, rel, size = item["area"], item["path"], item["size"]
         parts = PurePosixPath(rel).parts
@@ -1038,7 +1309,8 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         if area == "relay" and rel == f"{sid}/{binding_name}":
             if len(raw_binding) != size:
                 raise Refused("镜像里的会话绑定与清单不一致")
-            step.data = raw_binding
+            # 装核对过的 ID 本身，不装读到的原始字节（两边去空白的规则不一样）。
+            step.data = binding.encode()
         source = open_mirror_file(folder, area, parts)
         try:
             info = os.fstat(source)
@@ -1049,26 +1321,29 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             if size >= SPARSE_MIN and info.st_blocks * 512 * SPARSE_RATIO < size:
                 raise Refused("会话状态镜像像是稀疏文件")
             if agent.provider == "opencode" and rel == f"{sid}/{OPENCODE_EXPORT}":
+                if size > OPENCODE_EXPORT_MAX:
+                    raise Refused("镜像里的 OpenCode 导出过大")
                 step.data = pread_exact(source, size, 0)
-                exported = json.loads(step.data)
-                header = exported.get("info") if isinstance(exported, dict) else None
-                if not isinstance(header, dict) or header.get("id") != binding:
+                if export_session(step.data) != binding:
                     raise Refused("镜像里的 OpenCode 导出不是绑定的那个会话")
-            local = local_file(base, parts)
-            if local is not None:
+            local_fd = local_file(base, parts)
+            if local_fd is not None:
                 try:
-                    length = os.fstat(local).st_size
+                    step.length = os.fstat(local_fd).st_size
                     if step.log:
-                        if length >= size:
+                        common = min(step.length, size)
+                        if not same_prefix(source, local_fd, common):
+                            if not foreign:
+                                raise Refused("会话状态镜像与本机的对话记录对不上")
+                            # 别的实例写的镜像不是本机那份的接续：两边各续了几轮。
+                            diverged = True
+                        if step.length >= size:
                             step.needed = False
-                        elif not same_prefix(source, local, length):
-                            # 镜像不是本机那份的接续：不能拿另一份对话换掉本机的。
-                            raise Refused("会话状态镜像与本机的对话记录对不上")
                         else:
-                            step.local = length
+                            step.local = step.length
                 finally:
-                    os.close(local)
-            step.exists = local is not None
+                    os.close(local_fd)
+            step.exists = local_fd is not None
         finally:
             os.close(source)
         plan.append(step)
@@ -1080,18 +1355,56 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         for path in base.glob(f"*/*/*/rollout-*-{binding}.jsonl"):
             if path.relative_to(base).as_posix() not in rollouts:
                 raise Refused("这个 thread 在本机已有别的记录")
+    if diverged:
+        return "diverged"
     logs = [step for step in plan if step.log]
     if agent.provider == "opencode":
         # OpenCode 没有可比大小的原生文件：走到这里就是本机没有绑定，或镜像是别的实例写的，算落后。
         behind = True
-        empty = local_binding(agent, sid, binding_name) is None
+        empty = local is None
     else:
         behind = any(step.needed for step in logs)
         empty = not any(step.exists for step in logs)
+    bind = next((step for step in plan if step.parts[-1] == binding_name), None)
+    if agent.provider == "codex" and local is not None:
+        # 绑定已在：之前留下的记录（写完绑定、删记录之前断的）没用了。
+        drop_intent(agent, sid)
+    elif agent.provider == "codex":
+        intent = read_intent(agent, sid)
+        if intent is not None:
+            rollout = next((step for step in plan if step.area == "codex"), None)
+            if (
+                not behind
+                and bind is not None
+                and rollout is not None
+                and intent["thread"] == binding
+                and intent["rollout"] == "/".join(rollout.parts)
+                and rollout.exists
+                and rollout.length >= intent["size"]
+            ):
+                # 上次装完 rollout、没来得及写绑定：补上绑定。
+                install_data(bind)
+                drop_intent(agent, sid)
+                return "restored"
+            drop_intent(agent, sid)
     if not plan or not behind:
         return "none"
     if mark is not None and has_fallback and empty:
         return "stale"
+    if agent.provider == "opencode" and local is None:
+        # 本机还没绑这个会话：OpenCode 的数据库里已有同 ID 的会话（没有哪个 relay 会话绑着它，
+        # 如换过绑定留下的、节点主人自己的），导入会把镜像的内容并进去。探不出来也不恢复。
+        known = opencode_known(agent, binding)
+        if known is not False:
+            raise Refused("这个 OpenCode 会话在本机已有，或探不出来")
+    if agent.provider == "codex" and local is None and bind is not None:
+        rollout = next((step for step in plan if step.area == "codex"), None)
+        if rollout is not None:
+            write_intent(
+                agent,
+                sid,
+                {"thread": binding, "rollout": "/".join(rollout.parts), "size": rollout.size},
+            )
     # 对话记录先装，驱动会话目录里的文件随后，绑定最后。整份的文件（不是对话记录）只在这一轮
     # 确实要恢复对话记录（本机没有或落后）时才装，装就整份替换本机那份。
     for step in sorted(
@@ -1107,6 +1420,8 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             install_data(step)
         else:
             install(folder, step)
+    if agent.provider == "codex":
+        drop_intent(agent, sid)
     return "restored"
 
 
@@ -1372,10 +1687,15 @@ def idle_since(folder: int) -> float:
 
 
 def prune(workspace: Path, ttl_hours: int, now: float | None = None) -> int:
-    """删掉闲置超过会话有效期的镜像：平台那边这些会话早已换新，留着只占地方。返回删了几个。"""
+    """删掉闲置超过会话有效期的镜像：平台那边这些会话早已换新，留着只占地方。返回删了几个。
+
+    一次最多走 ENTRY_LIMIT 项、PRUNE_SECONDS 秒（目录员工写得到，可能塞满了东西）：到了就停，
+    下次接着删。
+    """
     if not SUPPORTED:
         return 0
     cutoff = (time.time() if now is None else now) - ttl_hours * 3600
+    budget = Budget(time.monotonic() + PRUNE_SECONDS)
     try:
         state = open_state(workspace)
     except OSError:
@@ -1388,12 +1708,8 @@ def prune(workspace: Path, ttl_hours: int, now: float | None = None) -> int:
             except OSError:
                 continue
             try:
-                entries = list(os.scandir(backend))
-            except OSError:
-                os.close(backend)
-                continue
-            try:
-                for entry in entries:
+                for entry in scan(backend):
+                    budget.tick()
                     try:
                         if not SESSION_ID.fullmatch(entry.name) or not entry.is_dir(
                             follow_symlinks=False
@@ -1403,14 +1719,18 @@ def prune(workspace: Path, ttl_hours: int, now: float | None = None) -> int:
                         try:
                             if idle_since(folder) >= cutoff:
                                 continue
-                            remove_session(backend, entry.name, folder)
+                            remove_session(backend, entry.name, budget, folder)
                         finally:
                             os.close(folder)
                         removed += 1
                     except OSError:
                         continue
+            except OSError:
+                continue
             finally:
                 os.close(backend)
+    except Unfinished:
+        pass
     finally:
         os.close(state)
     return removed
@@ -1503,7 +1823,19 @@ class MirrorQueue:
                     has_fallback=has_fallback,
                     max_bytes=self.max_bytes,
                 )
-                if outcome != "none":
+                if outcome == "diverged":
+                    # 本机那份与别的实例续过的镜像对不上：有续接文本时与「镜像过期」同一条路，
+                    # 本机那份改名留底，驱动续不上原会话，用续接文本开新会话；没有就续本机那份。
+                    aside = has_fallback and set_aside(agent, turn.working_dir, turn.session_id)
+                    LOG.warning(
+                        "state mirror diverged: provider=%s session=%s %s",
+                        turn.provider,
+                        turn.session_id,
+                        "local session set aside, starting from the text continuation"
+                        if aside
+                        else "resuming the local session",
+                    )
+                elif outcome != "none":
                     LOG.info(
                         "state mirror %s: provider=%s session=%s",
                         outcome,
