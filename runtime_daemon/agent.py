@@ -295,6 +295,10 @@ class Agent:
         """等这个工作目录里刚结束的轮次把会话状态镜像完（见 state_mirror）；由守护进程提供。"""
         return True
 
+    def state_mirror_enabled(self) -> bool:
+        """本节点参与会话状态镜像（见 state_mirror）；由守护进程按配置提供。"""
+        return True
+
     def project_dir_for(self, path: Path) -> Path:
         """Claude Code 按目录存会话与记忆的位置：路径里非字母数字的字符都换成 -。"""
         base = (self.home / ".claude/projects").resolve()
@@ -1422,6 +1426,8 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 换机复制可带上工作目录里的会话状态镜像（.coreman-state/），平台要求时才带。
+                "workspace_state": 1,
                 # 能报告各会话的镜像是否与本机一致（session-mirror-status），一致的不用再逐个搬。
                 "session_mirror": (
                     1 if state_mirror.SUPPORTED and self.provider in state_mirror.PROVIDERS else 0

@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -990,6 +991,110 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         else:
             install(folder, area, parts, ident, target, size)
     return "restored"
+
+
+# ---- 换机复制 ----
+
+
+def transfer_files(
+    workspace: Path, max_files: int, max_total: int
+) -> tuple[list[dict], int] | None:
+    """换机时随工作目录带走的镜像文件：（清单项，总字节数）；带不下（超过文件数或总量上限）返回
+    None。没有镜像目录、平台不支持时是空清单。
+
+    和镜像目录里的其他读写一样只走目录描述符：链接、管道、设备、别处还有硬链接的文件、不是本用户的
+    文件，一律不带，也不进清单（员工写得到这个目录）。哈希与大小来自打开的描述符本身。
+    """
+    if not SUPPORTED:
+        return [], 0
+    try:
+        state = open_state(workspace)
+    except OSError:
+        return [], 0
+    entries: list[dict] = []
+    total = 0
+
+    def walk(folder: int, prefix: tuple[str, ...]) -> bool:
+        nonlocal total
+        if len(prefix) > MAX_DEPTH:
+            return True
+        try:
+            found = sorted(os.scandir(folder), key=lambda entry: entry.name)
+        except OSError:
+            return True
+        for entry in found:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    child, _created = open_dir(folder, entry.name)
+                    try:
+                        if not walk(child, (*prefix, entry.name)):
+                            return False
+                    finally:
+                        os.close(child)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                fd = open_regular(folder, entry.name)
+            except OSError:
+                continue
+            try:
+                if not owned_file(fd):
+                    continue
+                digest = hashlib.sha256()
+                size = 0
+                while chunk := os.read(fd, COPY_CHUNK):
+                    digest.update(chunk)
+                    size += len(chunk)
+                    if total + size > max_total:
+                        return False
+                mode = stat.S_IMODE(os.fstat(fd).st_mode) & 0o777
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
+            total += size
+            entries.append(
+                {
+                    "path": "/".join((STATE_DIR, *prefix, entry.name)),
+                    "size": size,
+                    "hash": digest.hexdigest(),
+                    "mode": mode,
+                }
+            )
+            if len(entries) > max_files:
+                return False
+        return True
+
+    try:
+        if not walk(state, ()):
+            return None
+    finally:
+        os.close(state)
+    return entries, total
+
+
+def open_transfer_file(workspace: Path, rel: str):
+    """打包时读镜像里的一个文件（路径形如 `.coreman-state/...`）：按目录描述符逐级打开，
+    不跟随链接，必须是本用户、没有别的硬链接的普通文件。出错抛 OSError。"""
+    parts = PurePosixPath(rel).parts
+    if not SUPPORTED or len(parts) < 2 or parts[0] != STATE_DIR or len(parts) > MAX_DEPTH + 2:
+        raise Refused("镜像路径无效")
+    state = open_state(workspace)
+    try:
+        folder = open_dirs(state, parts[1:-1])
+    finally:
+        os.close(state)
+    try:
+        fd = open_regular(folder, parts[-1])
+    finally:
+        os.close(folder)
+    try:
+        if not owned_file(fd):
+            raise Refused("镜像里的文件不是本用户的普通文件")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 # ---- 查询与清理 ----

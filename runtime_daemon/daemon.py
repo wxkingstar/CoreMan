@@ -621,6 +621,13 @@ class RuntimeAgent(Agent):
     def state_mirror_idle(self, working_dir: str, timeout: float) -> bool:
         return self.daemon.state_mirror.wait_idle(str(self.workspace(working_dir)), timeout)
 
+    def state_mirror_enabled(self) -> bool:
+        return (
+            self.provider in MIRROR_PROVIDERS
+            and not self.assistant_only
+            and self.daemon.config.get("state_mirror", True) is not False
+        )
+
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位的增删、登录与切换（见 seats）。不占实例锁：等管理员授权期间其它操作照常。"""
         seats, provider = self.daemon.seats, self.provider
