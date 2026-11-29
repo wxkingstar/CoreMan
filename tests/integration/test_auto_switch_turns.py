@@ -1333,3 +1333,146 @@ async def test_waiting_longer_than_a_week_after_a_limit_hit_says_so_and_stops(
     assert s.final_text == msg("auto_switch_wait_expired") and s.pending_card is None
     queued = await db_session.execute(select(Task.id).where(Task.id != t.id))
     assert queued.scalars().all() == []
+
+
+# ---- 只改绑定：目标看得到同一份工作目录 ----
+
+STATUS = "session-mirror-status"
+COPY = ["ping", "ping", "session-export", "session-read", "session-import"]
+
+
+def acknowledged(monkeypatch: pytest.MonkeyPatch, scenario: str) -> str:
+    """同一个场景，但节点在流的第一帧里确认这一轮结束后会做状态镜像。返回新场景的名字。"""
+    first = fake_relay._chunk(
+        None, usage=None, extra={"x_runtime": {"seat_id": "default", "state_mirror": True}}
+    )
+    name = f"{scenario}_mirrored"
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS, name, lambda: [first, *fake_relay.SCENARIOS[scenario]()]
+    )
+    return name
+
+
+async def test_exhausted_account_rebinds_and_the_turn_runs_at_once_on_the_new_runtime(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.db.models import ChatLog
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    await run(db_engine, t, fake)
+    # 没有放回队列、没有排切换作业：改了绑定，这一轮当场在新实例上跑完。
+    assert len(fake.requests) == 1
+    done = await task_row(db_session, t.id)
+    assert done.status == "succeeded" and done.payload["auto_switches"] == 1
+    assert await db_session.scalar(select(Task.id).where(Task.kind == "relay_switch")) is None
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == t.id))
+    assert log is not None and log.relay_server_id == spare.id
+    assert await outcomes(db_session) == ["switched"] and await sent(db_session) == []
+
+
+@pytest.mark.parametrize("carried", ["mirror", "copy", "text"])
+async def test_limit_hit_rebinds_and_the_continuation_follows_the_session(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    carried: str,
+) -> None:
+    """撞限后当场改绑定，续跑马上开始。会话怎么带过去有三种：两头节点当场确认了镜像（直接续）；
+    没有镜像，续跑开轮前照原来的方式把会话文件搬过来（照样原生续）；搬不过来（换新会话、带上
+    原对话，并告诉模型上一次做到一半）。"""
+    from coreman.core.db.models import ChatLog
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    nodes = await mirror_ready(db_session, monkeypatch, relay, spare)
+    await _creator_identity(db_session, bot)
+    mirrored = carried == "mirror"
+    normal = acknowledged(monkeypatch, "normal") if mirrored else "normal"
+    hit = acknowledged(monkeypatch, "rate_limit") if mirrored else "rate_limit"
+    # 先正常聊过一轮，再撞限。
+    await run(db_engine, await chat_task(db_session, bot, "先问一句"), FakeRelay(normal))
+    row = await db_session.scalar(select(ChatSession).where(ChatSession.bot_id == bot.id))
+    assert row is not None
+    native = row.relay_session_id
+    if carried == "copy":
+        nodes.files = {native: b'{"type":"user"}\n'}
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, FakeRelay(hit))
+    s = await stream_of(db_session, t.id)
+    assert s.final_text == msg("auto_switch_continuing")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    assert await db_session.scalar(select(Task.id).where(Task.kind == "relay_switch")) is None
+    probed = nodes.calls[:5]
+    # 改绑时：做过镜像的会话当场问了两头节点；没做过的不问。
+    assert nodes.calls[5:] == ([STATUS, STATUS] if mirrored else [])
+    # 续跑马上可以认领（下面当场就认领到了）：不用等切换作业。
+    more = await continuation(db_session, t)
+    fake = FakeRelay("normal")
+    claimed = await tasks.claim(db_session, lane="normal", instance_id="worker-test")
+    await db_session.commit()
+    assert claimed is not None and claimed.id == more.id
+    await run(db_engine, claimed, fake)
+    (body,) = fake.requests
+    block = turn_block(body)
+    if carried == "text":
+        # 搬不过来：换新会话，首轮带上原对话，并告诉模型上一次做到一半。
+        assert body["session_id"] != str(native)
+        assert INTERRUPTED_NOTE in block and CONTINUE_NOTE not in block
+        assert "先问一句" in block and not body.get("resume_fallback")
+        assert nodes.calls == [*probed, *COPY[:3]]
+    else:
+        # 同一个原生会话在新实例上接着做；原对话只交给驱动备用，不进本轮说明。
+        assert body["session_id"] == str(native)
+        assert CONTINUE_NOTE in block and INTERRUPTED_NOTE not in block
+        assert "先问一句" in body["resume_fallback"] and "先问一句" not in block
+        # 当场确认过的续跑时不再连节点；没镜像的在续跑开轮前搬了一次。
+        assert nodes.calls == [*probed, *([STATUS, STATUS] if mirrored else COPY)]
+    assert (await task_row(db_session, more.id)).status == "succeeded"
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == more.id))
+    assert log is not None and log.relay_server_id == spare.id
+
+
+async def test_next_turn_of_a_session_waits_for_the_previous_one_still_running_on_the_old_runtime(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """只改绑定不等手上这一轮；同一个会话的下一轮开轮前照旧先等它结束（按会话串行，与员工绑定
+    在哪个实例上无关），所以不会有两台实例同时写同一个原生会话。"""
+    from coreman.core.db.models import ChatLog
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+
+    bot, _, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    # 这个会话的上一轮已被认领、正在原实例上跑。
+    earlier = await chat_task(db_session, bot, "一个要跑很久的任务")
+    # 员工这时被改绑到另一个实例（只改绑定：不隔离，也不等上一轮）。
+    bot.relay_server_id = spare.id
+    await db_session.commit()
+    later = await chat_task(db_session, bot, "顺便问一下")
+    fake = FakeRelay("normal")
+    handler = ChatTaskHandler()
+    handler.SUPERSEDE_WAIT_SECONDS = 0.3
+    ctx = build_ctx(db_engine, later, relay_client_factory=lambda _r: fake.client())
+    await handler.run(ctx)
+    # 上一轮还没结束：这一轮没有开，放回队列稍后再认领。
+    assert fake.requests == []
+    assert (await task_row(db_session, later.id)).status == "queued"
+    # 上一轮结束之后，这一轮才开，落在新实例上。
+    await tasks.finish(db_session, earlier.id, status="cancelled")
+    await db_session.commit()
+    await run(db_engine, await reclaim(db_session, later.id), fake)
+    assert len(fake.requests) == 1
+    assert (await task_row(db_session, later.id)).status == "succeeded"
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == later.id))
+    assert log is not None and log.relay_server_id == spare.id

@@ -169,6 +169,7 @@ class RelaySwitchHandler:
                         new_model=result.new_model,
                         error=None,
                         now=datetime.now(UTC),
+                        rebind=result.rebind,
                     )
             if chat_id:
                 await outbox.add(

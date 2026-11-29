@@ -125,3 +125,27 @@ class SeatAgent:
 
     def operations(self) -> list[str]:
         return [name for name, _ in self.calls]
+
+
+async def mirror_ready(session: AsyncSession, monkeypatch: Any, *relays: RelayServer, **agent: Any):  # type: ignore[no-untyped-def]
+    """会话状态镜像开着，这些实例所在的节点都对 Claude 声明了能力，两两已知是同一份目录。
+    节点由 `tests.integration.test_rebind.Nodes` 扮演（`agent` 是它的参数：`found` 是现场探测的
+    回答，`current` / `available` 是对镜像的回答，`files` 是能搬出来的会话文件），返回它。"""
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.relay import node_links
+    from tests.integration.test_rebind import Nodes
+
+    session.add(Setting(key="session_state_mirror", value="on"))
+    nodes = []
+    for relay in relays:
+        node = await session.get(RuntimeNode, relay.runtime_node_id)
+        assert node is not None
+        claude = {**(node.capabilities.get("claude") or {}), "state_mirror_v1": True}
+        node.capabilities = {**node.capabilities, "claude": claude}
+        nodes.append(node)
+    for other in nodes[1:]:
+        await node_links.record(session, nodes[0].id, other.id, True, datetime.now(UTC))
+    await session.commit()
+    fake = Nodes(**agent)
+    monkeypatch.setattr(workspace_transfer, "call_agent", fake)
+    return fake

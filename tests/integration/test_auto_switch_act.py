@@ -1396,3 +1396,341 @@ async def test_antigravity_seats_are_never_switched_automatically(
     else:
         assert result == Act("wait", resume_at=recovers, first=True)
         assert await switch_tasks(db_session) == []
+
+
+# ---- 只改绑定：目标看得到同一份工作目录、会话状态镜像在目录里 ----
+
+PROBE = ["ping", "ping", "workspace-probe", "workspace-probe", "workspace-probe"]
+STATUS = "session-mirror-status"
+
+
+async def mirrored_session(session: AsyncSession, bot: Bot, key: str = "zs") -> uuid.UUID:
+    """一个节点确认过做了状态镜像的会话。"""
+    info = await sessions.get_or_create(
+        session,
+        bot_id=bot.id,
+        session_key=key,
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await sessions.note_state_mirror(
+        session,
+        bot_id=bot.id,
+        session_key=key,
+        relay_session_id=info.relay_session_id,
+        mirrored=True,
+    )
+    await session.commit()
+    return info.relay_session_id
+
+
+async def test_candidate_on_the_same_directory_is_rebound_on_the_spot(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    bot.model = await served_model(db_session)
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+    sid = await mirrored_session(db_session, bot)
+    plain = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="ls",
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    # 手上还有一轮在跑（别的入口的任务）：只改绑定不等它。
+    busy = Task(bot_id=bot.id, kind="chat", status="running", payload={})
+    db_session.add(busy)
+    await db_session.commit()
+
+    assert await act(db_engine, bot, trigger="limit_hit") == Act("rebound")
+
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    assert bot.workspace_state == "ready" and bot.workspace_operation_id is None
+    # 没有排切换作业，没有走准备目标目录的流程；对节点只做了一次目录探测、各问了一次镜像。
+    assert await switch_tasks(db_session) == [] and prepared == []
+    assert probe.calls == [*PROBE, STATUS, STATUS]
+    # 做过镜像的会话当场确认了，直接续用；另一个也留着，记下原生记录还在原实例上。
+    row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
+    assert row is not None and row.relay_session_id == sid and row.inherited_from == sid
+    assert row.switch_notice is None and sessions.rebound_of(row) is None
+    other = await db_session.get(ChatSession, (bot.id, "ls"), populate_existing=True)
+    assert other is not None and other.relay_session_id == plain.relay_session_id
+    assert sessions.rebound_of(other) == sessions.Rebound(relay.id, bot.working_dir)
+    (event,) = await events(db_session)
+    assert (event.trigger, event.outcome, event.kind, event.tier, event.lossy) == (
+        "limit_hit",
+        "switched",
+        "relay",
+        2,
+        False,
+    )
+    assert (event.from_relay_id, event.target_relay_id) == (relay.id, spare.id)
+    assert event.detail["rebind"] is True and event.detail["plan"][0]["rebind"] is True
+    audit = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "bot.switch_relay"))
+    ).scalar_one()
+    assert (audit.actor_id, audit.actor_login) == (None, "auto-switch")
+    assert audit.diff["rebind"] == [None, True]
+    # 换好之后当前账号有余量：再来一次什么都不做。
+    assert await act(db_engine, bot) == Act("healthy")
+    assert probe.calls == [*PROBE, STATUS, STATUS]
+
+
+@pytest.mark.parametrize("problem", ["not-shared", "timeout"])
+async def test_candidate_whose_directory_cannot_be_confirmed_gets_a_switch_job(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+    problem: str,
+) -> None:
+    from coreman.core.relay import node_links
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, node, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    # 记录里说两台是同一份目录，现场一探测却不是（盘被卸了、换了挂载），或者探测迟迟没有结果。
+    probe = await mirror_ready(
+        db_session,
+        monkeypatch,
+        relay,
+        spare,
+        found=False,
+        fail=TimeoutError() if problem == "timeout" else None,
+    )
+
+    assert await act(db_engine, bot) == Act("relay", started=True)
+
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+    assert probe.calls == (PROBE if problem == "not-shared" else PROBE[:3])
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    assert task.payload["auto"]["candidate"]["rebind"] is True
+    # 没改成也不算失败：结论由切换作业去记。探测出不是同一份时把记录改了过来。
+    assert await events(db_session) == []
+    shared = await node_links.shared_with(db_session, node.id)
+    assert shared == (set() if problem == "not-shared" else {spare.runtime_node_id})
+
+
+@pytest.mark.parametrize("missing", ["setting", "capability", "link"])
+async def test_candidate_is_queued_as_before_when_rebinding_does_not_apply(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    missing: str,
+) -> None:
+    from coreman.core.relay import node_links
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, node, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+    if missing == "setting":
+        await db_session.execute(
+            update(Setting).where(Setting.key == "session_state_mirror").values(value="off")
+        )
+    elif missing == "capability":
+        there = await db_session.get(RuntimeNode, spare.runtime_node_id)
+        assert there is not None
+        there.capabilities = {"claude": backend()}
+    else:
+        await node_links.record(
+            db_session, node.id, spare.runtime_node_id, False, datetime.now(UTC)
+        )
+    await db_session.commit()
+
+    assert await act(db_engine, bot) == Act("relay", started=True)
+
+    # 排方案时就没有标成只改绑定：不连节点，照原来的方式排切换作业。
+    assert probe.calls == []
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["auto"]["candidate"]["rebind"] is False
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+
+
+@pytest.mark.parametrize("when", ["before-probing", "before-locking"])
+async def test_rebind_stops_when_the_mode_is_lowered(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, when: str
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def lower(*_args: object, **_kwargs: object) -> None:
+        await set_live_mode(db_session, "observe")
+
+    if when == "before-locking":
+        around_validate(monkeypatch, lower)
+    else:
+        # 排完方案、还没动手时档位被调低：不再去探测节点。
+        original = auto_switch_act._fresh_plan
+
+        async def plan_then_lower(*args: object, **kwargs: object) -> list:
+            found = await original(*args, **kwargs)  # type: ignore[arg-type]
+            await lower()
+            return found
+
+        monkeypatch.setattr(auto_switch_act, "_fresh_plan", plan_then_lower)
+    assert await asyncio.wait_for(act_live(db_engine, bot), 10) == Act("off")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id
+    assert await events(db_session) == [] and await switch_tasks(db_session) == []
+    assert probe.calls == ([] if when == "before-probing" else PROBE)
+
+
+async def test_rebind_gives_way_to_a_switch_that_started_meanwhile(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def someone_else(bot_id: uuid.UUID) -> None:
+        # 校验之后、锁员工之前，管理台给这位员工排了一个切换作业。
+        async with make_session_factory(db_engine)() as other:
+            other.add(Task(bot_id=bot_id, kind="relay_switch", status="queued", payload={}))
+            await other.commit()
+
+    around_validate(monkeypatch, someone_else)
+    assert await asyncio.wait_for(act(db_engine, bot), 10) == Act("relay")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id and await events(db_session) == []
+    assert len(await switch_tasks(db_session)) == 1
+
+
+async def test_rebind_validates_and_checks_the_directory_before_it_locks_the_employee(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+    seen: list[tuple[bool, int]] = []
+
+    async def probe_lock(bot_id: uuid.UUID) -> None:
+        # 与管理台同一顺序：连节点、过校验（取节点锁）都在锁员工之前。
+        async with make_session_factory(db_engine)() as other:
+            try:
+                await other.execute(
+                    text("SELECT id FROM bots WHERE id = :id FOR UPDATE NOWAIT"), {"id": bot_id}
+                )
+                seen.append((False, len(probe.calls)))
+            except DBAPIError:
+                seen.append((True, len(probe.calls)))
+
+    around_validate(monkeypatch, probe_lock)
+    assert await act(db_engine, bot) == Act("rebound")
+    assert seen == [(False, len(PROBE))]
+    assert probe.calls == PROBE
+
+
+async def test_rebind_refused_by_the_rules_is_recorded_and_the_next_candidate_is_tried(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    near = await other_relay(db_session, "node-2", used=(10, 5))
+    far = await other_relay(db_session, "node-3", used=(30, 30))
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, near, far)
+    original = auto_switch_act.validate_switch
+
+    async def refuse_first(session: AsyncSession, **kwargs: object) -> str:
+        if kwargs["target"].id == near.id:  # type: ignore[attr-defined]
+            raise switch_relay.SwitchError(422, "目标运行时未注册或不可用")
+        return await original(session, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auto_switch_act, "validate_switch", refuse_first)
+    assert await act(db_engine, bot) == Act("rebound")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == far.id
+    failed, done = await events(db_session)
+    assert (failed.outcome, failed.target_relay_id, failed.error) == (
+        "failed",
+        near.id,
+        "目标运行时未注册或不可用",
+    )
+    assert (done.outcome, done.target_relay_id) == ("switched", far.id)
+    assert await switch_tasks(db_session) == []
+
+
+async def test_failing_to_record_the_result_does_not_undo_the_rebind(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    async def boom(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(auto_switch, "record", boom)
+    assert await act(db_engine, bot) == Act("rebound")
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id and await events(db_session) == []
+
+
+async def test_first_switch_between_two_nodes_goes_through_a_job_that_only_rebinds(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+) -> None:
+    from sqlalchemy import delete
+
+    from coreman.core.db.models import RuntimeNodeLink
+    from coreman.core.relay import node_links
+    from tests.integration.auto_switch_helpers import mirror_ready
+
+    bot, relay, node, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    bot.model = await served_model(db_session)
+    await db_session.commit()
+    probe = await mirror_ready(db_session, monkeypatch, relay, spare)
+    # 这两台节点还从没探测过：排方案时不知道它们是同一份目录。
+    await db_session.execute(delete(RuntimeNodeLink))
+    await db_session.commit()
+
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    assert probe.calls == []
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["auto"]["candidate"]["tier"] == 3
+    done = await run_switch(db_engine, db_session)
+
+    # 作业里现场探测出是同一份目录：只改绑定，不走准备目标目录的流程。
+    assert done.status == "succeeded" and done.result["rebind"] is True
+    assert prepared == [] and probe.calls == PROBE
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id and bot.workspace_state == "ready"
+    (event,) = await events(db_session)
+    assert (event.outcome, event.target_relay_id) == ("switched", spare.id)
+    assert event.detail["rebind"] is True
+    # 探测的结论记了下来：下一次排方案就知道，可以当场改绑定。
+    assert await node_links.shared_with(db_session, node.id) == {spare.runtime_node_id}

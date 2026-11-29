@@ -156,8 +156,9 @@ class CapacityStage(ChatStageBase):
         )
         if act.kind in ("off", "healthy"):
             return False
-        if act.kind == "seat":
-            # 换了席位，实例没变：这一轮照常开；记下次数，防同一条消息换个不停。
+        if act.kind in ("seat", "rebound"):
+            # 换了席位（实例没变），或只改了绑定（开轮时按员工此刻绑定的实例派发）：这一轮照常开；
+            # 记下次数，防同一条消息换个不停。
             ctx.task.payload = {**payload, SWITCHES_KEY: switches + 1}
             try:
                 async with ctx.session_factory() as session:

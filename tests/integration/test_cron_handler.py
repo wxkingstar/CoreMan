@@ -935,3 +935,35 @@ async def test_cron_run_cancelled_after_hitting_the_limit_triggers_no_switch(
     # 按取消结单，没有记成撞限失败：不换席位、不留记录。
     assert (run.error_message or "") == "cancelled"
     assert agent.calls == [] and await _events(db_session) == []
+
+
+async def test_cron_run_goes_ahead_at_once_on_the_runtime_it_was_rebound_to(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """账号用完、另一台看得见同一份工作目录的实例有余量：只改绑定，这次执行不用放回队列。"""
+    from coreman.core.db.models import RelayServer
+    from tests.integration.auto_switch_helpers import mirror_ready, other_relay
+
+    task, _ = await _claimed(db_engine, db_session, monkeypatch, spare=False)
+    bot = await db_session.get(Bot, task.bot_id)
+    assert bot is not None
+    relay = await db_session.get(RelayServer, bot.relay_server_id)
+    assert relay is not None
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+
+    fake = await _run_claimed(db_engine, task)
+
+    assert len(fake.requests) == 1
+    done = await db_session.get(Task, task.id, populate_existing=True)
+    assert done is not None and done.status == "succeeded"
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id
+    run = await db_session.scalar(select(CronRun).where(CronRun.task_id == task.id))
+    assert run is not None and run.status == "success"
+    # 这次执行落在新实例上。
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log is not None and log.relay_server_id == spare.id
+    assert [e.outcome for e in await _events(db_session)] == ["switched"]
+    assert await db_session.scalar(select(Task.id).where(Task.kind == "relay_switch")) is None
