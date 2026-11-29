@@ -9,7 +9,9 @@ from urllib.parse import urlparse
 def thinking_preview(thinking: str) -> str:
     # Five logical lines; client wrapping depends on its viewport and font size.
     lines = [line for line in thinking.splitlines() if line.strip()]
-    return "\n".join(line[-240:] for line in lines[-5:]) or "正在思考，请稍候…"
+    # 超长的一行只留末尾，开头补省略号，看得出前面被截掉了。
+    shown = (line if len(line) <= 240 else "…" + line[-239:] for line in lines[-5:])
+    return "\n".join(shown) or "正在思考，请稍候…"
 
 
 def thinking_panel(

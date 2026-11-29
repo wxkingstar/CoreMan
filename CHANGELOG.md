@@ -109,6 +109,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Feishu reply cards: a header subtitle that the reply repeats as its first body line is no longer shown twice, a thinking step that begins with blank lines no longer leaves its marker alone on a line, and a long line in the thinking preview that is cut at the front now starts with an ellipsis.
 - A runtime's "quota used up" notice was counted as an answer. Chat turns, scheduled jobs and task sessions that hit the limit are now recorded as a quota interruption and failed, instead of succeeding with the notice as the reply.
 - After switching seats, the account shown in the admin console changes to the new seat's at once (needs runtime nodes upgraded).
 - The text carried over on a runtime switch now follows the session lineage, so switching away and back no longer loses the first part of the conversation. Migration `0139` adds the lineage column.
