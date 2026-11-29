@@ -3251,18 +3251,30 @@ async def test_fenced_switch_elsewhere_takes_a_pending_session_from_its_holder_n
     db_session, monkeypatch, tmp_path
 ):
     from coreman.core.bots import switch_relay as domain
+    from coreman.core.bots import workspace_transfer
 
     bot, old, target, agents, seen, plain, actor = await _rebound_then(
         db_session, tmp_path, monkeypatch
     )
     await _stale_copy_on(agents, target, bot, plain)
     third = await _third_node(db_session, tmp_path, agents)
+    original = workspace_transfer.call_agent
+    exported: list[uuid.UUID] = []
+
+    async def noting(relay, cipher, operation, payload=None):
+        if operation == "session-export" and plain in (payload or {}).get("sessions", []):
+            exported.append(relay.id)
+        return await original(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", noting)
 
     await domain.switch_relay(
         db_session, bot=bot, target=third, model=None, actor=actor, member_ids=set(), ip=None
     )
     await db_session.commit()
 
+    # 只导出了一次，而且是从原生记录所在的 old 导出，正要离开的 target 上那份旧的没被导出。
+    assert exported == [old.id]
     on_third = agents[third.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
     assert on_third.read_text() == NEWEST
     rows = await _sessions_by_key(db_session, bot)

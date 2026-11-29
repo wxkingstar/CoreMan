@@ -251,7 +251,10 @@ async def switch_to(
     选的正是会话键现在这个会话、它又还没从上一个实例接过来（`rebound_of`）：续接照旧留着，
     记号里的活跃时间跟着刷新，记号仍然有效——它在下一轮开轮前照样接过来。
     """
-    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    # 带锁读：同一时刻一轮可能正在开流、去掉这个记号；按它提交之后的值判断，不拿旧快照写回。
+    row = await session.get(
+        ChatSession, (bot_id, session_key), populate_existing=True, with_for_update=True
+    )
     pending = (
         row is not None
         and row.relay_session_id == relay_session_id

@@ -824,7 +824,8 @@ async def test_one_unresponsive_holder_does_not_hold_up_the_others(
     await db_session.commit()
     stuck, fine = uuid.uuid4(), uuid.uuid4()
     nodes.files = {stuck: b"a\n", fine: b"b\n"}
-    monkeypatch.setattr(rebind, "CATCH_UP_SECONDS", 0.05)
+    # 正常回答的那一台也要在这个上限之内搬完：留够余量，慢机器上也不会误判。
+    monkeypatch.setattr(rebind, "CATCH_UP_SECONDS", 0.5)
 
     async def hanging(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
         if relay.id == old.id:

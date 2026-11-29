@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.chat import sessions
 from coreman.core.db.models import Bot, ChatSession, User
@@ -672,3 +672,68 @@ async def test_choosing_the_current_session_keeps_its_pending_note_and_fallback(
     await db_session.commit()
     row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
     assert row is not None and row.inherited_from is None and sessions.rebound_of(row) is None
+
+
+async def test_choosing_the_current_session_while_a_turn_settles_it_does_not_bring_the_note_back(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    import asyncio
+
+    from sqlalchemy import text
+
+    from coreman.core.db.session import make_session_factory
+
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await db_session.commit()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def someone_waits_on_a_lock() -> None:
+        async with factory() as probe:
+            while not await probe.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ):
+                await probe.rollback()
+                await asyncio.sleep(0.01)
+
+    async with factory() as turn, factory() as chooser:
+        # 这一轮的（第二次）开流：取会话、去掉记号，还没提交。
+        again = await _session(turn, bot)
+        assert again.rebound_from is not None
+        await sessions.settle_rebound(
+            turn,
+            bot_id=bot.id,
+            session_key="g1",
+            relay_session_id=info.relay_session_id,
+            keep_fallback=True,
+        )
+        # 同时本人在会话列表里选了现在这个会话（另一个 worker）。
+        pick = asyncio.ensure_future(
+            sessions.switch_to(
+                chooser,
+                bot_id=bot.id,
+                session_key="g1",
+                relay_session_id=info.relay_session_id,
+                backend="claude",
+                speaker_user_id=None,
+            )
+        )
+        await asyncio.wait_for(someone_waits_on_a_lock(), 5)
+        await turn.commit()
+        await asyncio.wait_for(pick, 5)
+        await chooser.commit()
+
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    # 已经接过来的会话不能又被记成「还在上一个实例上」：否则下一轮会拿旧文件盖掉新的。
+    assert row is not None and sessions.rebound_of(row) is None, row.rebound_from
