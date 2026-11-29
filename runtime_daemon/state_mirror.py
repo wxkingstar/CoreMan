@@ -1306,6 +1306,8 @@ class Turn:
     ttl_hours: int = DEFAULT_TTL_HOURS
     # 开轮前的准备（恢复、写 turn.open）做成了：只有这样的一轮结束后才镜像，也才告诉平台。
     marked: bool = False
+    # 已记进 marked_inflight（见 MirrorQueue）：写 turn.open 之前先记上，写不成再撤掉。
+    counted: bool = False
 
     @property
     def key(self) -> tuple[str, str, str]:
@@ -1333,9 +1335,10 @@ class MirrorQueue:
         self.lock = threading.Condition()
         # 各工作目录里在跑的轮数加上排着或正在做的镜像数（见 wait_idle）。
         self.active: dict[str, int] = {}
-        # 同一会话（后端、工作目录、会话标识）的状态，都在 lock 下读写：在跑的轮数、
-        # 自上次镜像以来有没有新结束的轮、有没有已排上的镜像、正在做的镜像。
-        self.inflight: dict[tuple[str, str, str], int] = {}
+        # 同一会话（后端、工作目录、会话标识）的状态，都在 lock 下读写：写了 turn.open、还在跑的
+        # 轮数（准备没成功的轮不算：它没写标记，也不会排镜像）、自上次镜像拿走之后有没有新结束的
+        # 轮、有没有已排上的镜像、正在做的镜像。
+        self.marked_inflight: dict[tuple[str, str, str], int] = {}
         self.dirty: set[tuple[str, str, str]] = set()
         self.queued: set[tuple[str, str, str]] = set()
         self.running: set[tuple[str, str, str]] = set()
@@ -1366,7 +1369,6 @@ class MirrorQueue:
         turn = Turn(provider, working_dir, session_id, ttl if valid else DEFAULT_TTL_HOURS)
         with self.lock:
             self.active[working_dir] = self.active.get(working_dir, 0) + 1
-            self.inflight[turn.key] = self.inflight.get(turn.key, 0) + 1
         return turn
 
     def prepare(self, turn: Turn, *, restore_first: bool = True, has_fallback: bool = False):
@@ -1388,6 +1390,10 @@ class MirrorQueue:
                         turn.provider,
                         turn.session_id,
                     )
+            # 先记上再写标记：镜像做完时据此知道有一轮的标记要留着，不会在两步之间漏掉。
+            with self.lock:
+                turn.counted = True
+                self.marked_inflight[turn.key] = self.marked_inflight.get(turn.key, 0) + 1
             turn.marked = mark_open(agent, turn.working_dir, turn.session_id)
         except Exception as exc:  # noqa: BLE001 镜像出任何问题都不能拦住这一轮
             LOG.warning(
@@ -1396,6 +1402,21 @@ class MirrorQueue:
                 turn.session_id,
                 type(exc).__name__,
             )
+        finally:
+            if turn.counted and not turn.marked:
+                with self.lock:
+                    self.uncount(turn)
+
+    def uncount(self, turn: Turn) -> None:
+        """（持有 lock 时调）这一轮不再算写了标记的进行中轮次。"""
+        if not turn.counted:
+            return
+        turn.counted = False
+        left = self.marked_inflight.get(turn.key, 1) - 1
+        if left > 0:
+            self.marked_inflight[turn.key] = left
+        else:
+            self.marked_inflight.pop(turn.key, None)
 
     def release(self, working_dir: str) -> None:
         """（持有 lock 时调）一份占用结束：轮结束，或镜像做完、被跳过。"""
@@ -1414,14 +1435,10 @@ class MirrorQueue:
         """
         with self.lock:
             key = turn.key
-            left = self.inflight.get(key, 1) - 1
-            if left > 0:
-                self.inflight[key] = left
-            else:
-                self.inflight.pop(key, None)
+            self.uncount(turn)
             if turn.marked:
                 self.dirty.add(key)
-            if key in self.dirty and key not in self.queued and key not in self.inflight:
+            if key in self.dirty and key not in self.queued and key not in self.marked_inflight:
                 self.queued.add(key)
                 # 这份镜像自己占一份，直到做完或被跳过。
                 self.active[turn.working_dir] = self.active.get(turn.working_dir, 0) + 1
@@ -1439,7 +1456,8 @@ class MirrorQueue:
             key = turn.key
             with self.lock:
                 self.queued.discard(key)
-                skip = key in self.inflight
+                # 没写标记的轮不影响清单是否有效，不拦着镜像。
+                skip = key in self.marked_inflight
                 if not skip:
                     self.dirty.discard(key)
                     self.running.add(key)
@@ -1456,12 +1474,14 @@ class MirrorQueue:
                 )
             finally:
                 with self.lock:
-                    self.running.discard(key)
-                    restart = key in self.inflight and not skip
+                    # 做的时候有写了标记的轮开始、或开始又结束了（dirty：还排着镜像）：
+                    # 这次镜像撤掉了它们的 turn.open，补写回去，直到覆盖它们的那次镜像做完。
+                    restart = not skip and (key in self.marked_inflight or key in self.dirty)
                 if restart:
-                    # 镜像做的时候下一轮开始了：做完会撤掉它刚写的 turn.open，补写回去。
                     self.remark(turn)
                 with self.lock:
+                    # running 到补写之后才清：测试与等待者据此知道这个会话的后续步骤做完了。
+                    self.running.discard(key)
                     self.release(turn.working_dir)
 
     def remark(self, turn: Turn) -> None:

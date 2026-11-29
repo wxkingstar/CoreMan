@@ -422,23 +422,27 @@ async def test_node_that_stays_out_ignores_the_field_per_request(daemon, monkeyp
 
 
 class Recorder:
-    """假镜像：记下每次运行时 turn.open 在不在，可让第一次阻塞；真正去做镜像（带清单与撤标记）。"""
+    """假镜像：每次运行记下 turn.open 在不在；块住的几次等测试放行；真去做镜像。"""
 
-    def __init__(self, daemon, monkeypatch, block_first=False):
+    def __init__(self, daemon, monkeypatch, block=()):
+        import collections
         import threading
 
-        self.daemon, self.runs, self.marks = daemon, [], []
-        self.started, self.release = threading.Event(), threading.Event()
-        self.block_first = block_first
+        self.runs: list[str] = []
+        self.marks: list[bool] = []
+        self.started = collections.defaultdict(threading.Event)
+        self.release = collections.defaultdict(threading.Event)
+        self.block = set(block)
         self.real = state_mirror.mirror
         monkeypatch.setattr(state_mirror, "mirror", self.mirror)
 
     def mirror(self, agent, working_dir, sid, **kwargs):
         self.runs.append(sid)
+        number = len(self.runs)
         self.marks.append(folder_has(agent, working_dir, sid, "turn.open"))
-        if self.block_first and len(self.runs) == 1:
-            self.started.set()
-            assert self.release.wait(5)
+        self.started[number].set()
+        if number in self.block:
+            assert self.release[number].wait(5)
         return self.real(agent, working_dir, sid, **kwargs)
 
 
@@ -455,27 +459,57 @@ def start_turn(daemon, sid, text):
     return turn
 
 
-def test_next_turn_keeps_the_mark_until_a_mirror_that_covers_it(daemon, monkeypatch):
-    import time
+def job_done(queue, sid):
+    """等这个会话的镜像做完、连同做完之后的补写标记（工作线程在同一把锁下才清掉 running）。"""
+    with queue.lock:
+        return queue.lock.wait_for(lambda: not any(key[2] == sid for key in queue.running), 5)
 
+
+def test_next_turn_keeps_the_mark_until_a_mirror_that_covers_it(daemon, monkeypatch):
     sid = str(uuid.uuid4())
-    recorder = Recorder(daemon, monkeypatch, block_first=True)
+    recorder = Recorder(daemon, monkeypatch, block={1})
     queue = daemon.state_mirror
     agent = daemon.agents["claude"]
     wd = str(agent.workspace("one"))
 
     first = start_turn(daemon, sid, "turn a\n")
     queue.finish(first)
-    assert recorder.started.wait(5)
-    # 第一次镜像还在做的时候，同一会话的下一轮开始了。
+    assert recorder.started[1].wait(5)
+    # 第一次镜像还在做的时候，同一会话的下一轮开始了：它写了标记。
     second = start_turn(daemon, sid, "turn b\n")
-    recorder.release.set()
-    # 第一次镜像做完：它撤过标记，但下一轮还在跑，标记必须还在。
-    deadline = time.monotonic() + 5
-    while queue.running and time.monotonic() < deadline:
-        time.sleep(0.02)
     assert folder_has(agent, "one", sid, "turn.open")
+    recorder.release[1].set()
+    # 第一次镜像做完（撤过标记）、工作线程的后续步骤也做完：下一轮还在跑，标记必须还在。
+    assert job_done(queue, sid)
+    assert folder_has(agent, "one", sid, "turn.open")
+    assert len(recorder.runs) == 1
     queue.finish(second)
+    assert queue.wait_idle(wd, 5)
+
+    # 第二次镜像开始时标记在；它在 B 结束之后才开始，做完后才撤标记。
+    assert recorder.marks == [True, True]
+    folder = mirror_dir(daemon, sid)
+    assert (folder / f"files/project/{sid}.jsonl").read_text() == "turn a\nturn b\n"
+    assert (folder / "manifest.json").exists() and not (folder / "turn.open").exists()
+
+
+def test_turn_that_starts_and_ends_during_a_mirror_still_leaves_the_mark(daemon, monkeypatch):
+    sid = str(uuid.uuid4())
+    recorder = Recorder(daemon, monkeypatch, block={1, 2})
+    queue = daemon.state_mirror
+    agent = daemon.agents["claude"]
+    wd = str(agent.workspace("one"))
+
+    queue.finish(start_turn(daemon, sid, "turn a\n"))
+    assert recorder.started[1].wait(5)
+    # B 整个都在第一次镜像进行时开始并结束：它的字节不在第一次的清单里。
+    queue.finish(start_turn(daemon, sid, "turn b\n"))
+    recorder.release[1].set()
+    # 第二次镜像开始时（第一次的后续步骤已做完）标记必须在，另一个实例才知道清单偏旧。
+    assert recorder.started[2].wait(5)
+    assert recorder.marks == [True, True]
+    assert folder_has(agent, "one", sid, "turn.open")
+    recorder.release[2].set()
     assert queue.wait_idle(wd, 5)
 
     folder = mirror_dir(daemon, sid)
@@ -483,17 +517,43 @@ def test_next_turn_keeps_the_mark_until_a_mirror_that_covers_it(daemon, monkeypa
     assert (folder / "manifest.json").exists() and not (folder / "turn.open").exists()
 
 
+def test_turn_that_never_marked_leaves_no_mark_and_no_job(daemon, monkeypatch):
+    sid = str(uuid.uuid4())
+    recorder = Recorder(daemon, monkeypatch, block={1})
+    queue = daemon.state_mirror
+    agent = daemon.agents["claude"]
+    wd = str(agent.workspace("one"))
+
+    queue.finish(start_turn(daemon, sid, "turn a\n"))
+    assert recorder.started[1].wait(5)
+    # 另一轮的准备没成功（镜像目录用不了）：它没有写标记，也没有要镜像的东西。
+    write_native(daemon, sid, "turn b\n")
+    unmarked = queue.admit("claude", wd, sid, {"ttl_hours": 72})
+    with monkeypatch.context() as patched:
+        patched.setattr(state_mirror, "mark_open", lambda *args, **kwargs: False)
+        queue.prepare(unmarked)
+    assert not unmarked.marked
+    recorder.release[1].set()
+    assert job_done(queue, sid)
+    assert not folder_has(agent, "one", sid, "turn.open")
+    queue.finish(unmarked)
+    assert queue.wait_idle(wd, 5)
+
+    assert len(recorder.runs) == 1 and not queue.queued
+    assert not folder_has(agent, "one", sid, "turn.open")
+
+
 def test_quick_turns_of_one_session_are_mirrored_once_or_twice(daemon, monkeypatch):
     sid = str(uuid.uuid4())
-    recorder = Recorder(daemon, monkeypatch, block_first=True)
+    recorder = Recorder(daemon, monkeypatch, block={1})
     queue = daemon.state_mirror
     wd = str(daemon.agents["claude"].workspace("one"))
 
     queue.finish(start_turn(daemon, sid, "t0\n"))
-    assert recorder.started.wait(5)
+    assert recorder.started[1].wait(5)
     for n in range(1, 10):
         queue.finish(start_turn(daemon, sid, f"t{n}\n"))
-    recorder.release.set()
+    recorder.release[1].set()
     assert queue.wait_idle(wd, 5)
 
     assert len(recorder.runs) <= 2
