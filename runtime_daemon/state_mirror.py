@@ -285,8 +285,8 @@ def pread_exact(fd: int, size: int, offset: int) -> bytes:
     return b"".join(chunks)
 
 
-def replace_file(parent: int, name: str, data: bytes) -> None:
-    """原子写 parent 下的一份文件（0600）：同目录里 O_EXCL 建临时文件，写完再改名替换。"""
+def replace_with(parent: int, name: str, fill: Callable[[int], None]) -> None:
+    """原子写 parent 下的一份文件（0600）：同目录里 O_EXCL 建临时文件，fill 写完再改名替换。"""
     check_name(name)
     part = f".{name}.coreman-{os.urandom(8).hex()}"
     fd = os.open(
@@ -295,7 +295,7 @@ def replace_file(parent: int, name: str, data: bytes) -> None:
     try:
         try:
             os.fchmod(fd, 0o600)
-            write_at(fd, data, 0)
+            fill(fd)
         finally:
             os.close(fd)
         os.replace(part, name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -305,6 +305,53 @@ def replace_file(parent: int, name: str, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+def replace_file(parent: int, name: str, data: bytes) -> None:
+    replace_with(parent, name, lambda fd: write_at(fd, data, 0))
+
+
+# ---- 原生一侧（CLI 自己的会话目录）：同样从区域根目录起逐级打开 ----
+
+
+def open_base(base: Path, *, create: bool = False) -> int:
+    """一个区域的根目录（如 Claude 的项目目录、Codex 的 sessions、驱动会话目录）：不跟随链接，
+    必须是本用户的目录。create 时先按路径建出来（根目录本身在守护进程自己的目录树里）。"""
+    if create:
+        base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd = os.open(base, DIR_FLAGS)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise Refused("会话目录不是本用户的目录")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_native_dir(base: Path, dirs, *, create: bool = False) -> int:
+    """区域根目录下逐级打开（create 时逐级建）的一个目录。"""
+    top = open_base(base, create=create)
+    try:
+        return open_dirs(top, dirs, create=create)
+    finally:
+        os.close(top)
+
+
+def open_native(base: Path, parts) -> int:
+    """区域根目录下的一份原生文件，只读、逐级不跟随链接；中途哪一级不在抛 FileNotFoundError。"""
+    *dirs, name = parts
+    folder = open_native_dir(base, dirs)
+    try:
+        return open_regular(folder, name)
+    finally:
+        os.close(folder)
+
+
+def is_log(area: str, rel: str) -> bool:
+    """只追加的对话记录：只有日志区域里的 *.jsonl。别的文件（工具结果、元数据、附件）整份算。"""
+    return area in LOG_AREAS and rel.endswith(".jsonl")
 
 
 def unlink_quietly(parent: int, name: str) -> None:
@@ -431,7 +478,8 @@ def sync_file(
     invalidate: Callable[[], None],
     log: bool,
 ) -> int | None:
-    """把 source 的前 size 字节镜像到 parent 下的 name：已是它的前缀就只补后面的，否则整份重写。
+    """把 source 的前 size 字节镜像到 parent 下的 name。对话记录（log）已是它的前缀就只补后面的；
+    别的文件大小相同、末尾（小文件即全文）一致就不动；其余整份重写。
 
     重写之前先调 invalidate()（作废清单）：重写到一半的文件不能按旧清单恢复出去。返回镜像里
     真正落下的字节数（对话记录截到最后一个完整的行）；源文件比预期短（拷贝途中被截短）时返回 None。
@@ -439,7 +487,7 @@ def sync_file(
     target = open_target(parent, name)
     try:
         have = os.fstat(target).st_size
-        if have <= size and same_prefix(source, target, have):
+        if (have <= size if log else have == size) and same_prefix(source, target, have):
             offset = have
         else:
             offset = 0
@@ -463,20 +511,21 @@ def sync_file(
         os.close(target)
 
 
-def open_source(path: Path, expected: os.stat_result) -> int | None:
-    """本机的一份原生文件：不跟随链接，必须仍是列文件时 lstat 到的那份普通文件。"""
+def open_source(base: Path, parts, expected: os.stat_result) -> int | None:
+    """本机的一份原生文件：从区域根目录起逐级打开、不跟随链接，必须仍是列文件时 lstat 到的那份
+    普通文件（列文件按路径走，中间一级被换成链接时这里打不开或不是同一个 inode）。"""
     try:
-        fd = os.open(path, READ_FLAGS)
+        fd = open_native(base, parts)
     except OSError:
         return None
-    info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or (info.st_dev, info.st_ino) != (
-        expected.st_dev,
-        expected.st_ino,
-    ):
-        os.close(fd)
-        return None
-    return fd
+    try:
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == (expected.st_dev, expected.st_ino):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
 
 
 def clean_files(
@@ -597,8 +646,8 @@ def mirror(
         if not stat.S_ISREG(info.st_mode):
             complete = False
             continue
-        entries.append((area, rel, path, info))
-    total = sum(info.st_size for _area, _rel, _path, info in entries)
+        entries.append((area, rel, bases[area], info))
+    total = sum(info.st_size for _area, _rel, _base, info in entries)
     if len(entries) > MAX_FILES or total > max_bytes:
         drop(workspace, agent.provider, sid)
         return "oversized"
@@ -633,9 +682,9 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
         pass
     total = 0
     listed = []
-    for area, rel, path, info in entries:
+    for area, rel, base, info in entries:
         parts = PurePosixPath(rel).parts
-        source = open_source(path, info)
+        source = open_source(base, parts, info)
         if source is None:
             # 列文件之后变成了链接或不再是那份文件：不拷，这次也不算镜像完。
             complete = False
@@ -644,7 +693,7 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
             parent = open_dirs(folder, (FILES, area, *parts[:-1]), create=True)
             try:
                 size = sync_file(
-                    source, parent, parts[-1], info.st_size, deadline, invalidate, area in LOG_AREAS
+                    source, parent, parts[-1], info.st_size, deadline, invalidate, is_log(area, rel)
                 )
             finally:
                 os.close(parent)
@@ -702,22 +751,6 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
 # ---- 恢复 ----
 
 
-def write_native(target: Path, fill: Callable[[int], None]) -> None:
-    """写原生位置的一份文件：同目录 O_EXCL 临时文件写完再原子替换（0600），与换机导入一致。"""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    part = target.parent / f".{target.name}.coreman-{os.urandom(8).hex()}"
-    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600)
-    try:
-        try:
-            fill(fd)
-            os.fchmod(fd, 0o600)
-        finally:
-            os.close(fd)
-        os.replace(part, target)
-    finally:
-        part.unlink(missing_ok=True)
-
-
 def open_mirror_file(folder: int, area: str, parts) -> int:
     *dirs, name = parts
     parent = open_dirs(folder, (FILES, area, *dirs))
@@ -727,29 +760,117 @@ def open_mirror_file(folder: int, area: str, parts) -> int:
         os.close(parent)
 
 
-def install(folder: int, area: str, parts, expected, target: Path, size: int) -> None:
-    """把镜像里的一份文件（前 size 字节）装到原生位置。
+@dataclass
+class Step:
+    """恢复计划里的一份文件。local 为本机已有那份的长度（没有为 None）。"""
 
-    expected 是核对时那份文件的（设备，inode）：之后被换成别的文件就不装。
+    area: str
+    parts: tuple[str, ...]
+    base: Path
+    size: int
+    ident: tuple[int, int] = (0, 0)
+    # 核对过、直接写到本机的内容（绑定、OpenCode 导出）；None 时从镜像里拷。
+    data: bytes | None = None
+    log: bool = False
+    local: int | None = None
+    # 本机原生位置上已有一份。
+    exists: bool = False
+    # 这一轮要不要写：对话记录本机不比镜像短时不写。
+    needed: bool = True
+
+
+def native_base(agent, working_dir: str, area: str, rel: str) -> tuple[Path, tuple[str, ...]]:
+    """恢复的落点：先走换机导入的路径校验（区域、文件名、Codex 的 rollout 格式），
+    再给出区域根目录与其下的各级名字。是否有链接、是不是目录，由之后逐级打开的描述符决定。"""
+    agent.session_path(working_dir, area, rel)
+    parts = PurePosixPath(rel).parts
+    if area == "worktree":
+        base = agent.worktree_project_dir(working_dir, parts[0].removesuffix(".jsonl"))
+    else:
+        base = agent.session_areas(working_dir)[area]
+    for part in parts:
+        check_name(part)
+    return base, parts
+
+
+def local_file(base: Path, parts) -> int | None:
+    """本机原生位置上已有的那份（逐级不跟随链接打开）；任一级还不在时为 None。
+    有链接、不是普通文件、不是本用户的或别处还有硬链接时拒绝（抛 OSError）。"""
+    try:
+        fd = open_native(base, parts)
+    except FileNotFoundError:
+        return None
+    try:
+        if not owned_file(fd):
+            raise Refused("本机的会话文件不是本用户的普通文件")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def install(folder: int, step: Step) -> None:
+    """把镜像里的一份文件装到原生位置，全程经目录描述符（逐级建目录、不跟随链接）。
+
+    本机已有的对话记录只在末尾追加 [本机长度, size) 这一段，前面的字节一个不改；本机没有时
+    写临时文件再在同一目录里原子替换。核对时那份镜像文件（设备，inode）之后被换掉就不装。
     """
-    source = open_mirror_file(folder, area, parts)
+    source = open_mirror_file(folder, step.area, step.parts)
     try:
         info = os.fstat(source)
-        if (info.st_dev, info.st_ino) != expected or info.st_size < size:
+        if (info.st_dev, info.st_ino) != step.ident or info.st_size < step.size:
             raise Refused("会话状态镜像在恢复途中被改动")
+        start = step.local or 0
 
         def fill(fd: int) -> None:
             position = 0
-            while position < size:
-                chunk = os.pread(source, min(COPY_CHUNK, size - position), position)
+            while position < step.size:
+                chunk = os.pread(source, min(COPY_CHUNK, step.size - position), position)
                 if not chunk:
                     raise Refused("会话状态镜像不完整")
                 write_at(fd, chunk, position)
                 position += len(chunk)
 
-        write_native(target, fill)
+        parent = open_native_dir(step.base, step.parts[:-1], create=True)
+        try:
+            if step.local is None:
+                replace_with(parent, step.parts[-1], fill)
+                return
+            fd = os.open(
+                step.parts[-1],
+                os.O_WRONLY | os.O_APPEND | NOFOLLOW | NONBLOCK | CLOEXEC,
+                dir_fd=parent,
+            )
+            try:
+                if not owned_file(fd) or os.fstat(fd).st_size != step.local:
+                    raise Refused("本机的会话文件在恢复途中变了")
+                # O_APPEND：写入位置由内核放在文件末尾，pwrite 的偏移不起作用（Linux），
+                # 这里用 write 逐块追加。
+                position = start
+                while position < step.size:
+                    chunk = os.pread(source, min(COPY_CHUNK, step.size - position), position)
+                    if not chunk:
+                        raise Refused("会话状态镜像不完整")
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view) :]
+                    position += len(chunk)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(parent)
     finally:
         os.close(source)
+
+
+def install_data(step: Step) -> None:
+    """把核对过的内容（绑定、OpenCode 导出）写到原生位置，同样经目录描述符原子替换。"""
+    data = step.data or b""
+    parent = open_native_dir(step.base, step.parts[:-1], create=True)
+    try:
+        replace_file(parent, step.parts[-1], data)
+    finally:
+        os.close(parent)
 
 
 def local_binding(agent, sid: str, name: str) -> str | None:
@@ -791,19 +912,6 @@ def mirror_binding(folder: int, sid: str, name: str, pattern) -> tuple[str, byte
     if not pattern.fullmatch(value):
         raise Refused("镜像里的会话绑定无效")
     return value, raw
-
-
-def checked_target(agent, working_dir: str, area: str, rel: str) -> Path:
-    """恢复的落点：走换机导入的路径校验；不能是目录，最近的已有上级必须是目录。"""
-    target = agent.session_path(working_dir, area, rel)
-    if target.is_dir():
-        raise Refused("会话文件位置被目录占用")
-    parent = target.parent
-    while not parent.exists() and not parent.is_symlink():
-        parent = parent.parent
-    if parent.is_symlink() or not parent.is_dir():
-        raise Refused("会话文件的上级不是目录")
-    return target
 
 
 def restore(
@@ -911,7 +1019,7 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             # 写的（在那边续过几轮）就照常导入；归属已由本机一致的绑定认定，员工改 writer 至多让
             # 本员工自己的会话多导入一次。
             return "none"
-    plan = []
+    plan: list[Step] = []
     rollouts = []
     for item in items:
         area, rel, size = item["area"], item["path"], item["size"]
@@ -925,43 +1033,45 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         if not owned:
             # 清单在员工写得到的目录里，不能凭它去动别的会话。
             raise Refused("镜像清单列了不属于这个会话的文件")
-        target = checked_target(agent, working_dir, area, rel)
-        data = None
+        base, parts = native_base(agent, working_dir, area, rel)
+        step = Step(area, parts, base, size, log=is_log(area, rel))
         if area == "relay" and rel == f"{sid}/{binding_name}":
             if len(raw_binding) != size:
                 raise Refused("镜像里的会话绑定与清单不一致")
-            data = raw_binding
+            step.data = raw_binding
         source = open_mirror_file(folder, area, parts)
         try:
             info = os.fstat(source)
+            step.ident = (info.st_dev, info.st_ino)
             if info.st_size < size:
                 raise Refused("会话状态镜像不完整")
             # 稀疏文件：几乎不占空间，却要往本机写满 size 字节。
             if size >= SPARSE_MIN and info.st_blocks * 512 * SPARSE_RATIO < size:
                 raise Refused("会话状态镜像像是稀疏文件")
             if agent.provider == "opencode" and rel == f"{sid}/{OPENCODE_EXPORT}":
-                data = pread_exact(source, size, 0)
-                exported = json.loads(data)
+                step.data = pread_exact(source, size, 0)
+                exported = json.loads(step.data)
                 header = exported.get("info") if isinstance(exported, dict) else None
                 if not isinstance(header, dict) or header.get("id") != binding:
                     raise Refused("镜像里的 OpenCode 导出不是绑定的那个会话")
-            install_now = True
-            if area in LOG_AREAS and (target.exists() or target.is_symlink()):
-                local_fd = os.open(target, READ_FLAGS)
+            local = local_file(base, parts)
+            if local is not None:
                 try:
-                    local_info = os.fstat(local_fd)
-                    if not stat.S_ISREG(local_info.st_mode):
-                        raise Refused("本机的会话文件不是普通文件")
-                    if local_info.st_size >= size:
-                        install_now = False
-                    elif not same_prefix(source, local_fd, local_info.st_size):
-                        # 镜像不是本机那份的接续：不能拿另一份对话换掉本机的。
-                        raise Refused("会话状态镜像与本机的对话记录对不上")
+                    length = os.fstat(local).st_size
+                    if step.log:
+                        if length >= size:
+                            step.needed = False
+                        elif not same_prefix(source, local, length):
+                            # 镜像不是本机那份的接续：不能拿另一份对话换掉本机的。
+                            raise Refused("会话状态镜像与本机的对话记录对不上")
+                        else:
+                            step.local = length
                 finally:
-                    os.close(local_fd)
+                    os.close(local)
+            step.exists = local is not None
         finally:
             os.close(source)
-        plan.append((area, parts, (info.st_dev, info.st_ino), target, size, data, install_now))
+        plan.append(step)
     if len(rollouts) > 1:
         raise Refused("镜像清单列了多份 rollout")
     if agent.provider == "codex":
@@ -970,29 +1080,33 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         for path in base.glob(f"*/*/*/rollout-*-{binding}.jsonl"):
             if path.relative_to(base).as_posix() not in rollouts:
                 raise Refused("这个 thread 在本机已有别的记录")
-    logs = [step for step in plan if step[0] in LOG_AREAS]
-    if logs:
-        behind = any(step[6] for step in logs)
-        empty = not any(step[3].exists() for step in logs)
-    else:
+    logs = [step for step in plan if step.log]
+    if agent.provider == "opencode":
         # OpenCode 没有可比大小的原生文件：走到这里就是本机没有绑定，或镜像是别的实例写的，算落后。
         behind = True
         empty = local_binding(agent, sid, binding_name) is None
+    else:
+        behind = any(step.needed for step in logs)
+        empty = not any(step.exists for step in logs)
     if not plan or not behind:
         return "none"
     if mark is not None and has_fallback and empty:
         return "stale"
-    # 对话记录先装，驱动会话目录里的文件随后，绑定最后。
-    order = {area: 0 for area in LOG_AREAS}
-    for area, parts, ident, target, size, data, install_now in sorted(
-        plan, key=lambda step: (order.get(step[0], 1) + (step[1][-1] == binding_name), step[1])
+    # 对话记录先装，驱动会话目录里的文件随后，绑定最后。整份的文件（不是对话记录）只在这一轮
+    # 确实要恢复对话记录（本机没有或落后）时才装，装就整份替换本机那份。
+    for step in sorted(
+        plan,
+        key=lambda step: (
+            0 if step.log else 1 + (step.parts[-1] == binding_name),
+            step.parts,
+        ),
     ):
-        if not install_now:
+        if not step.needed:
             continue
-        if data is not None:
-            write_native(target, lambda fd, data=data: write_at(fd, data, 0))
+        if step.data is not None:
+            install_data(step)
         else:
-            install(folder, area, parts, ident, target, size)
+            install(folder, step)
     return "restored"
 
 
@@ -1220,11 +1334,17 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
             if found is None:
                 continue
             bases, candidates = found
-            native = {
-                (area, path.relative_to(bases[area]).as_posix()): path.stat().st_size
-                for area, path in candidates
-                if not (area == "relay" and path.name == OPENCODE_EXPORT)
-            }
+            native = {}
+            for area, path in candidates:
+                if area == "relay" and path.name == OPENCODE_EXPORT:
+                    continue
+                rel = path.relative_to(bases[area]).as_posix()
+                # 大小经逐级打开的描述符取：不跟随链接。
+                fd = open_native(bases[area], PurePosixPath(rel).parts)
+                try:
+                    native[(area, rel)] = os.fstat(fd).st_size
+                finally:
+                    os.close(fd)
         except (OSError, ValueError, OperationError):
             continue
         listed = {

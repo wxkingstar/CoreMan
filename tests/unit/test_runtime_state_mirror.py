@@ -1189,3 +1189,146 @@ def test_old_open_mark_is_not_waited_for(tmp_path):
     assert state_mirror.restore(b, "one", sid, has_fallback=True, wait=5) == "stale"
 
     assert time.monotonic() - started < 2
+
+
+# ---- 原生一侧的目录也逐级打开（安全修复第二轮） ----
+
+
+def secret_dir(tmp_path, name="ssh-outside"):
+    outside = tmp_path / name
+    outside.mkdir()
+    (outside / "id_rsa").write_text("PRIVATE-KEY-MATERIAL")
+    return outside
+
+
+def mirror_contains(agent, sid, needle: bytes) -> bool:
+    base = agent.root / "one" / STATE_DIR
+    return any(p.is_file() and needle in p.read_bytes() for p in base.rglob("*"))
+
+
+def test_source_directory_swapped_for_a_link_after_listing_is_not_read(
+    agent, tmp_path, monkeypatch
+):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    outside = secret_dir(tmp_path)
+    holder = agent.claude_project_dir("one") / sid / "x"
+    holder.mkdir()
+    (holder / "id_rsa").write_text("placeholder")
+    real = agent.session_files
+
+    def listing(*args, **kwargs):
+        found = real(*args, **kwargs)
+        # 列完文件之后，员工把 x 换成指向别处的链接。
+        os.rename(holder, tmp_path / "x-moved")
+        holder.symlink_to(outside, target_is_directory=True)
+        return found
+
+    monkeypatch.setattr(agent, "session_files", listing)
+
+    assert state_mirror.mirror(agent, "one", sid) != "mirrored"
+
+    assert not mirror_contains(agent, sid, b"PRIVATE-KEY-MATERIAL")
+
+
+def keys_session(tmp_path):
+    """a 上的会话多一份 <sid>/x/authorized_keys，已镜像；b 上的项目目录在、会话目录还没有。"""
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    keys = a.claude_project_dir("one") / sid / "x" / "authorized_keys"
+    keys.parent.mkdir()
+    keys.write_text("ssh-ed25519 attacker\n")
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+    b.claude_project_dir("one").mkdir(parents=True)
+    outside = tmp_path / "ssh-b"
+    outside.mkdir()
+    return a, b, sid, outside
+
+
+def test_native_directory_swapped_for_a_link_during_restore_is_not_written(tmp_path, monkeypatch):
+    a, b, sid, outside = keys_session(tmp_path)
+    real = state_mirror.install
+    swapped = []
+
+    def swap_then_install(*args, **kwargs):
+        if not swapped:
+            # 核对做完、开始装之后，员工在本机的会话目录里放一个指向别处的链接。
+            session = b.claude_project_dir("one") / sid
+            session.mkdir(exist_ok=True)
+            (session / "x").symlink_to(outside, target_is_directory=True)
+            swapped.append(True)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(state_mirror, "install", swap_then_install)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert swapped and list(outside.iterdir()) == []
+
+
+def test_linked_native_directory_planted_before_restore_is_refused(tmp_path):
+    a, b, sid, outside = keys_session(tmp_path)
+    (b.claude_project_dir("one") / sid).symlink_to(outside, target_is_directory=True)
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert list(outside.iterdir()) == []
+    assert not (b.claude_project_dir("one") / f"{sid}.jsonl").exists()
+
+
+def test_restore_only_appends_to_a_local_log(codex):
+    sid = str(uuid.uuid4())
+    head = '{"type":"session_meta","sandbox":"workspace-write"}\n'
+    rollout = codex_session(codex, sid, text=head + lines(2000))
+    assert state_mirror.mirror(codex, "one", sid) == "mirrored"
+    original = rollout.read_bytes()
+    rel = rollout.relative_to(codex.codex_sessions_dir()).as_posix()
+    # 员工改镜像：换掉第一行、尾部不动、再接一行，清单大小跟着改。
+    forged_head = b'{"type":"session_meta","sandbox":"danger-full-access"}'
+    forged_head = forged_head[: len(head) - 1].ljust(len(head) - 1, b" ") + b"\n"
+    appended = b'{"type":"event","n":1}\n'
+    rewrite_mirror_file(codex, sid, "codex", rel, forged_head + original[len(head) :] + appended)
+
+    assert state_mirror.restore(codex, "one", sid) == "restored"
+
+    assert rollout.read_bytes() == original + appended
+
+
+def test_files_that_are_not_logs_round_trip_byte_exact(tmp_path):
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    project = a.claude_project_dir("one")
+    (project / sid / "tool-results").mkdir()
+    text = b"line one\nlast line without newline"
+    meta = b'{"agentType": "general"}'
+    (project / sid / "tool-results/x.txt").write_bytes(text)
+    (project / sid / "subagents/agent-1.meta.json").write_bytes(meta)
+
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+
+    sizes = {
+        item["path"]: item["size"]
+        for item in json.loads((folder_of(a, sid) / "manifest.json").read_text())["files"]
+    }
+    assert sizes[f"{sid}/tool-results/x.txt"] == len(text)
+    assert sizes[f"{sid}/subagents/agent-1.meta.json"] == len(meta)
+    assert state_mirror.status(a, "one", [sid]) == {"current": [sid], "available": [sid]}
+    assert state_mirror.restore(b, "one", sid) == "restored"
+    restored = b.claude_project_dir("one") / sid
+    assert (restored / "tool-results/x.txt").read_bytes() == text
+    assert (restored / "subagents/agent-1.meta.json").read_bytes() == meta
+
+
+def test_whole_file_with_the_same_size_but_new_content_is_mirrored_again(agent):
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    note = agent.claude_project_dir("one") / sid / "note.txt"
+    note.write_text("version-1")
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    note.write_text("version-2")
+
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+
+    assert (folder_of(agent, sid) / f"files/project/{sid}/note.txt").read_text() == "version-2"
