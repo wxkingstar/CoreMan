@@ -1,6 +1,7 @@
 """知识库的来源：读什么、排除什么都在这里由代码决定，不靠提示词。
 
-第一期四类来源：各 AI 员工的规则文档、业务系统目录、名录、任务平台。群对话是第二期。
+这里是四类结构化的来源：各 AI 员工的规则文档、业务系统目录、名录、任务平台。群对话在
+`chats.py`。
 
 永不读：个人助理（员工、任务都排除）、私聊和单人群里发起的任务、镜像进任务平台的账本记录
 （业务系统任务、求助）。成员的邮箱、手机号不进名录。
@@ -40,7 +41,7 @@ from coreman.core.relay.agent_client import AgentError
 
 log = get_logger(__name__)
 
-SOURCES = ("rules", "catalog", "roster", "task")
+SOURCES = ("rules", "catalog", "roster", "task", "group")
 # 一批交给抽取回合的材料上限（字符）。每一轮都要单独起一次 CLI，带着它固定的系统提示和工具说明，
 # 批切得太碎，这部分固定开销就成了大头；一个员工的全部规则文档通常放得进一批。
 BATCH_CHARS = 60_000
@@ -68,6 +69,9 @@ class Batch:
     label: str
     text: str
     dates: Mapping[str, date] = field(default_factory=dict)
+    # 给了就只把它当来源标识给模型看，真正的来源（唯一的那个 `refs`）由平台填。群对话用：
+    # 群的标识不进模型的输入。
+    alias: str = ""
 
 
 @dataclass(frozen=True)
@@ -84,6 +88,8 @@ class Collected:
     units: list[Unit] = field(default_factory=list)
     # 读不到的员工、不够条件的任务等，给运行记录看。
     notes: dict[str, int] = field(default_factory=dict)
+    # 这类来源还有没收进来的材料（到了这次的上限）。
+    more: bool = False
 
     def note(self, name: str, count: int = 1) -> None:
         if count:

@@ -159,6 +159,8 @@ COLUMN_REFERENCES = {
     "coreman/core/escalations/service.py": 1,  # 下划线开头的明文键
     "coreman/core/feishu_docs/access.py": 2,  # 明文键 doc_links（取回的封装顶层就有）
     "coreman/core/feishu_docs/consent.py": 1,  # 下划线开头的明文键
+    # 知识库读群对话：入站消息和对话记录都只取普通机器人的行（没有封存），个人助理的一概不读
+    "coreman/core/kb/chats.py": 3,
     "coreman/core/knowledge/installation.py": 1,  # 明文键 skill_id
     "coreman/core/personal_schedules.py": 1,  # 明文键 user_id
     "coreman/core/reminders.py": 1,  # 明文键 user_id

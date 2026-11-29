@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from coreman.core.kb import extract, filters, rounds, runner, sources, wiki
+from coreman.core.kb import chats, extract, filters, rounds, runner, sources, wiki
 
 TODAY = date(2026, 11, 28)
 
@@ -265,3 +265,94 @@ def test_quota_ignores_windows_that_already_reset() -> None:
     assert rounds.within_quota(relay(70, 10, later), quota, now) is False  # type: ignore[arg-type]
     assert rounds.within_quota(relay(10, 80, later), quota, now) is False  # type: ignore[arg-type]
     assert rounds.within_quota(relay(99, 99, earlier), quota, now) is True  # type: ignore[arg-type]
+
+
+def test_group_batch_shows_an_alias_instead_of_the_chat_id() -> None:
+    ref = chats.ref("feishu", "oc_abc", date(2026, 11, 27))
+    assert ref == "group:feishu:oc_abc:2026-11-27" and ref.startswith(
+        chats.ref_prefix("feishu", "oc_abc")
+    )
+    item = sources.Batch(
+        source="group", refs=(ref,), label="群对话", text="张三：好", alias="群聊 2026-11-27"
+    )
+    shown = extract.content(item)
+    assert "可用的来源标识：群聊 2026-11-27" in shown and "oc_abc" not in shown
+    # 模型照抄别名，条目的来源仍是平台填的那个。
+    output = json.dumps(
+        [{"kind": "role", "topic": "分工", "text": "张三负责对接。", "source": "群聊 2026-11-27"}]
+    )
+    (draft,) = extract.parse(output, item)
+    assert draft.source_ref == ref
+    label = wiki.source_label(SimpleNamespace(source_kind="group", source_ref=ref), {})  # type: ignore[arg-type]
+    assert label == "群聊 2026-11-27"
+
+
+@pytest.mark.parametrize(
+    ("info", "reason"),
+    [
+        (None, "unknown"),
+        (chats.Info(name="供应商", external=True, humans=9), "external"),
+        (chats.Info(name="就我自己", external=False, humans=1), "solo"),
+        (chats.Info(name="HR 周会", external=False, humans=4), "sensitive_name"),
+        (chats.Info(name="薪酬方案讨论", external=False, humans=4), "sensitive_name"),
+        (chats.Info(name="订单对接", external=False, humans=4), None),
+    ],
+)
+def test_group_verdict(info: chats.Info | None, reason: str | None) -> None:
+    assert chats.verdict(info, chats.DEFAULT_KEYWORDS) == reason
+
+
+def test_keywords_setting_replaces_the_defaults() -> None:
+    assert chats.keywords_of(None) == chats.DEFAULT_KEYWORDS
+    assert chats.keywords_of([" 董事会 ", "", 3, "Board"]) == ("董事会", "board")
+    assert chats.verdict(chats.Info("薪酬讨论", False, 3), chats.keywords_of(["董事会"])) is None
+
+
+def test_message_text_reads_text_and_voice_transcripts() -> None:
+    payload = {
+        "parts": [
+            {"type": "text", "text": " 先这样 "},
+            {"type": "image", "key": "k"},
+            {"type": "audio", "transcript": "明天再看"},
+        ]
+    }
+    assert chats.message_text(payload) == "先这样\n明天再看"
+    assert chats.message_text({}) == ""
+
+
+def test_lint_finds_oversize_broken_links_and_orphans() -> None:
+    tree = wiki.Tree(
+        {
+            "AGENTS.md": agents(
+                "入口见 [目录](docs/index.md) 和 [没有的页](docs/gone.md)\n" + "长" * 8000
+            ),
+            "docs/index.md": "- [职责](roles.md)\n- [外部](https://example.com/a.md)\n- [锚点](#x)",
+            "docs/roles.md": "见 [系统](systems/orders.md) 和 [丢了](systems/none.md)",
+            "docs/systems/orders.md": "回 [职责](../roles.md)\n" + "字" * wiki.PAGE_CHARS,
+            "docs/alone.md": "没人链接",
+        }
+    )
+    assert [(p.kind, p.path) for p in wiki.lint(tree)] == [
+        ("routes_too_long", "AGENTS.md"),
+        ("page_too_long", "docs/systems/orders.md"),
+        ("broken_link", "AGENTS.md"),
+        ("broken_link", "docs/roles.md"),
+        ("orphan", "docs/alone.md"),
+    ]
+    # 有文件没读全时不断定断链和孤立页。
+    tree.partial = True
+    assert {p.kind for p in wiki.lint(tree)} == {"routes_too_long", "page_too_long"}
+
+
+def test_cited_by_page_and_round_inputs() -> None:
+    tree = {"AGENTS.md": "K-1", "docs/a.md": "一（T-1，K-7）", "docs/b.md": "没有来源"}
+    assert wiki.cited_by_page(tree) == {"docs/a.md": {7}, "docs/b.md": set()}
+    assert wiki.purge_content([7, 9], "2026-11-29").endswith("- K-7\n- K-9")
+    problem = wiki.Problem("orphan", "docs/a.md", "没有任何页面链接到它")
+    assert "- docs/a.md：没有任何页面链接到它" in wiki.tidy_content([problem])
+
+
+def test_chat_state_names_why_a_group_is_not_read() -> None:
+    assert runner.chat_state(SimpleNamespace(manual=True, skip_reason="external")) == "manual"  # type: ignore[arg-type]
+    assert runner.chat_state(SimpleNamespace(manual=False, skip_reason="solo")) == "solo"  # type: ignore[arg-type]
+    assert runner.chat_state(SimpleNamespace(manual=False, skip_reason=None)) == "scanning"  # type: ignore[arg-type]
