@@ -76,6 +76,13 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def mask(text: str) -> str:
+    """按上面的常见写法把凭据部分换成 ***（出站闸门之外的又一道）。调用方先把长度限制在合理范围。"""
+    for pattern, replacement in _MASKS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
 def _first_line(text: str) -> str:
     line = next((part.strip() for part in text.splitlines() if part.strip()), "")
     return line[:RAW_CHARS]
@@ -144,9 +151,7 @@ def add(
     """往这一轮的轨迹里记一条。`redact` 是这一轮的出站闸门（`TaskContext.redact`）。"""
     # 先去掉无法编码的字符（孤立代理项），否则后面写库、发请求会抛 UnicodeEncodeError。
     name = _encodable(name)
-    cleaned = (redact(_encodable(target or summary)) or "").strip()
-    for pattern, replacement in _MASKS:
-        cleaned = pattern.sub(replacement, cleaned)
+    cleaned = mask((redact(_encodable(target or summary)) or "").strip())
     if len(cleaned) > TARGET_CHARS:
         cleaned = cleaned[: TARGET_CHARS - 1] + "…"
     trace.append({"tool": name[:NAME_CHARS], "target": cleaned})

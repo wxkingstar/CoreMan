@@ -1,6 +1,8 @@
 import uuid
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -960,3 +962,78 @@ async def test_handoff_summary_dies_with_the_session(db_session: AsyncSession) -
     assert detached.relay_session_id != info.relay_session_id
     assert detached.handoff_summary is None
     assert await stored() == (None, None)
+
+
+async def test_reusing_the_session_keeps_a_summary_noted_meanwhile(
+    db_session: AsyncSession, db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """开轮读到会话之后、写回之前，另一处（后台写完的接续摘要）刚记上摘要：续用这个会话时
+    不能拿开轮时读到的旧值把它盖掉。"""
+    from coreman.core.db.session import make_session_factory
+
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    sid = row.relay_session_id
+    factory = make_session_factory(db_engine)
+    original = db_session.get
+
+    async def read_then_noted_elsewhere(*args: Any, **kwargs: Any) -> Any:
+        found = await original(*args, **kwargs)
+        async with factory() as other:
+            assert await sessions.note_handoff(
+                other,
+                bot_id=bot.id,
+                session_key="a",
+                relay_session_id=sid,
+                target=first.relay_session_id,
+                summary="刚写好的摘要",
+            )
+            await other.commit()
+        return found
+
+    monkeypatch.setattr(db_session, "get", read_then_noted_elsewhere)
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        backend="codex",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    monkeypatch.undo()
+
+    assert info.relay_session_id == sid
+    row = await _handoff_row(db_session, bot)
+    assert (row.handoff_summary, row.handoff_summary_for) == (
+        "刚写好的摘要",
+        first.relay_session_id,
+    )
+    # 下一轮就带上它。
+    assert (await _handoff_turn(db_session, bot, "codex")).handoff_summary == "刚写好的摘要"
+
+
+async def test_no_summary_is_noted_once_the_carry_has_settled(db_session: AsyncSession) -> None:
+    """等摘要的工夫首轮已经成功收尾（续接记号清掉了）：晚到的摘要不再写上去，留着也没人用。"""
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    sid = (await _handoff_row(db_session, bot)).relay_session_id
+    await sessions.settle_carry(db_session, bot_id=bot.id, session_key="a", relay_session_id=sid)
+    await db_session.commit()
+
+    assert not await sessions.note_handoff(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        relay_session_id=sid,
+        target=first.relay_session_id,
+        summary="写晚了",
+    )
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert (row.handoff_summary, row.handoff_summary_for) == (None, None)

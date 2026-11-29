@@ -122,8 +122,10 @@ async def get_or_create(
                 "forked_from": forked,
                 "lineage": lineage,
                 "switch_notice": notice,
-                "handoff_summary": kept.handoff_summary if kept else None,
-                "handoff_summary_for": kept.handoff_summary_for if kept else None,
+                # 续用时留着库里此刻的值，不用上面读到的：读完到这里的工夫，后台写完的摘要可能
+                # 刚记上（note_handoff 不拿员工的行锁）。
+                "handoff_summary": ChatSession.handoff_summary if kept else None,
+                "handoff_summary_for": ChatSession.handoff_summary_for if kept else None,
             },
         )
     )
@@ -529,23 +531,25 @@ async def note_handoff(
     summary: str | None,
 ) -> bool:
     """记下为这个会话写好的接续摘要；`summary` 为 None 表示试过、没写成。`target` 是它为哪个
-    relay 会话写的（`handoff_target`）。会话键已经不指向 `relay_session_id`（等摘要的工夫被
-    换新、又换了一次运行时）、或这一次续接已经记过（先写上的作数）就不写，返回 False。"""
-    result = cast(
-        CursorResult[Any],
-        await session.execute(
-            update(ChatSession)
-            .where(
-                ChatSession.bot_id == bot_id,
-                ChatSession.session_key == session_key,
-                ChatSession.relay_session_id == relay_session_id,
-                # 先写上的作数：同一次续接晚到的一次（尤其是没写成的）抹不掉已经写好的摘要。
-                ChatSession.handoff_summary_for.is_distinct_from(target),
-            )
-            .values(handoff_summary=summary, handoff_summary_for=target)
-        ),
+    relay 会话写的（`handoff_target`）。以下情况不写，返回 False：会话键已经不指向
+    `relay_session_id`（等摘要的工夫被换新、又换了一次运行时）；这一次续接已经不在等了（首轮已经
+    成功收尾，`handoff_target` 不再是 `target`），写了也没人用；这一次续接已经记过（先写上的作数）。
+
+    锁住这一行再比对：判断和写入之间不会被别处改掉。调用方提交时放锁，期间不能等别的。"""
+    row = await session.get(
+        ChatSession, (bot_id, session_key), populate_existing=True, with_for_update=True
     )
-    return bool(result.rowcount)
+    if (
+        row is None
+        or row.relay_session_id != relay_session_id
+        or handoff_target(row) != target
+        # 先写上的作数：同一次续接晚到的一次（尤其是没写成的）抹不掉已经写好的摘要。
+        or row.handoff_summary_for == target
+    ):
+        return False
+    row.handoff_summary, row.handoff_summary_for = summary, target
+    await session.flush()
+    return True
 
 
 async def list_for_bot(session: AsyncSession, bot_id: uuid.UUID) -> list[ChatSession]:

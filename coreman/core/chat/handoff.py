@@ -18,6 +18,7 @@ import functools
 import json
 import re
 import time
+import unicodedata
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
@@ -131,9 +132,15 @@ def from_settings(cfg: Settings) -> Summarizer | None:
     return ChatCompletionsSummarizer(cfg.handoff_summary_base_url, key, cfg.handoff_summary_model)
 
 
+# 小节标题要单独起一行、写成「## 标题」：拒答、答非所问里顺口点到这几个标题的不算。
+_HEADINGS = tuple(
+    re.compile(rf"^[ \t]*#{{1,6}}[ \t]*{re.escape(title)}", re.MULTILINE) for title in SECTIONS
+)
+
+
 def usable(summary: str) -> bool:
-    """返回的内容像不像一份摘要：六个小节标题里至少出现四个。"""
-    return sum(title in summary for title in SECTIONS) >= MIN_SECTIONS
+    """返回的内容像不像一份摘要：六个小节标题里至少有四个以「## 标题」起头成行。"""
+    return sum(bool(heading.search(summary)) for heading in _HEADINGS) >= MIN_SECTIONS
 
 
 # 只给最近还在用的会话写：这么久没说过话的不写（按部署的会话有效期已经过期的也不写：开轮时
@@ -194,16 +201,22 @@ def _used_personal_tools(row: ChatLog) -> bool:
     )
 
 
+def _masked(text: str, limit: int) -> str:
+    """正文按工具轨迹的那张表脱敏（命令行参数、认证头、环境变量赋值、网址参数、user:pass@、
+    私钥），再截短：先截短的话，被截掉一半的凭据就认不出来了。超出上限很多的部分不用看。"""
+    return clip(tool_trace.mask(text.strip()[: limit + tool_trace.RAW_CHARS]), limit)
+
+
 def _turn(row: ChatLog) -> str:
     speaker = row.user_name or row.user_login or "用户"
     lines = []
     if row.message_content:
-        lines.append(f"{speaker}：{clip(row.message_content, MAX_MESSAGE)}")
+        lines.append(f"{speaker}：{_masked(row.message_content, MAX_MESSAGE)}")
     done = tool_trace.render(row.tool_trace, last=TRACE_CALLS)
     if done:
         lines.append(f"操作：{done}")
     if row.response_content:
-        lines.append(f"员工：{clip(row.response_content, MAX_REPLY)}")
+        lines.append(f"员工：{_masked(row.response_content, MAX_REPLY)}")
     if row.status not in ("success", "ask_user"):
         lines.append(f"（这一轮没有完成：{row.error_code or row.status}）")
     return "\n".join(lines)
@@ -253,8 +266,21 @@ async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
         return None
     body = "\n\n".join(f"【第 {n} 轮】\n{text}" for n, text in enumerate(reversed(turns), 1))
     # 各轮入库时已按当轮的凭据过滤过；整份发出去之前再过一遍闸门。这一遍只有按写法认的规则
-    # （手上没有各轮当时的凭据原值）。
+    # （手上没有各轮当时的凭据原值）：JWT 形状的串在这里认，其余常见写法在各轮正文上（_masked）。
     return redaction.redact(body, frozenset())
+
+
+def _strip_markers(text: str) -> str:
+    """去掉会被当成本轮块边界的标签，全角、小号等写法按 NFKC 折叠后一样认。只有带着标签的行
+    才折叠：别的行原样留着，中文的全角标点不变成半角。"""
+    lines = []
+    for line in text.split("\n"):
+        folded = unicodedata.normalize("NFKC", line)
+        lines.append(_MARKERS.sub("", folded) if _MARKERS.search(folded) else line)
+    joined = _MARKERS.sub("", "\n".join(lines))
+    # 跨行写的标签：整份折叠后还认得出，就整份按折叠后的去掉。
+    folded = unicodedata.normalize("NFKC", joined)
+    return _MARKERS.sub("", folded) if _MARKERS.search(folded) else joined
 
 
 def clean(summary: str | None) -> str | None:
@@ -262,10 +288,10 @@ def clean(summary: str | None) -> str | None:
 
     它是外部接口写的，依据的又是对话里谁都能写进去的文字：过出站闸门（只有按写法认的规则，没有
     凭据原值），按用户输入的规矩去掉冒充平台身份标签的行（含全角、零宽字符等变体），再去掉会被
-    当成本轮块边界的标签，限长；六个小节凑不够的不用。
+    当成本轮块边界的标签（含全角等变体），限长；六个小节凑不够的不用。
     """
     redacted = redaction.redact((summary or "").strip(), frozenset()) or ""
-    text = _MARKERS.sub("", sanitize_user_input(redacted))
+    text = _strip_markers(sanitize_user_input(redacted))
     if not usable(text):
         return None
     return clip(text, MAX_SUMMARY)

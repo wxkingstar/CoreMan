@@ -69,6 +69,8 @@ if TYPE_CHECKING:
 
 # 等摘要时这一轮被停掉、留在后台写完的接续摘要（见 `OpenStage._prepare_handoff`）。
 HANDOFF_WRITES: set[asyncio.Task[None]] = set()
+# 同一份按（员工, 会话键）记：还在写的时候同一个会话键的下一轮等它，不再问摘要接口第二次。
+HANDOFF_IN_FLIGHT: dict[tuple[uuid.UUID, str], asyncio.Task[None]] = {}
 
 
 def session_viewer_url(ctx: TaskContext, relay: RelayServer, relay_session_id: uuid.UUID) -> str:
@@ -224,12 +226,25 @@ class OpenStage(ChatStageBase):
             return
         # 等摘要期间收到停止或新消息：立即返回，由调用方按开轮前取消收尾；摘要在后台照常写完，
         # 留给下一轮用。后台任务放进 HANDOFF_WRITES 留住引用，免得没写完就被回收。
-        writing = asyncio.create_task(self._write_handoff(ctx, summarizer, intake))
-        HANDOFF_WRITES.add(writing)
-        writing.add_done_callback(HANDOFF_WRITES.discard)
+        key = (intake.bot.id, intake.session_key)
+        writing = HANDOFF_IN_FLIGHT.get(key)
+        # 上一轮留在后台的那一份还没写完：等它，最多等一次摘要的时限（它开始得早，一般更快）。
+        timeout: float | None = None
+        if writing is None:
+            writing = asyncio.create_task(self._write_handoff(ctx, summarizer, intake))
+            HANDOFF_WRITES.add(writing)
+            writing.add_done_callback(HANDOFF_WRITES.discard)
+            HANDOFF_IN_FLIGHT[key] = writing
+            writing.add_done_callback(lambda _done: HANDOFF_IN_FLIGHT.pop(key, None))
+        else:
+            from coreman.core.chat import handoff
+
+            timeout = handoff.TIMEOUT_SECONDS
         stopped = asyncio.create_task(ctx.cancel_event.wait())
         try:
-            await asyncio.wait({writing, stopped}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(
+                {writing, stopped}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
         finally:
             stopped.cancel()
         if not writing.done():

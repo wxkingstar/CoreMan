@@ -386,6 +386,36 @@ async def test_text_sent_out_and_the_summary_stored_both_pass_the_outbound_gate(
     assert stored is not None and JWT not in stored and PLACEHOLDER in stored
 
 
+async def test_common_credential_shapes_in_messages_are_masked_before_they_are_sent(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """正文里按常见写法出现的凭据（命令行参数、认证头、网址参数）：和工具轨迹一样换成 ***，
+    不止 JWT 形状的串。"""
+    value = "Zq9Xv7Lm2Kd8Wp4Rt6Yb"
+    bot = await _bot(db_session)
+    sid = await _session(db_session, bot, "a")
+    turns = [
+        (f"登录用 tool --password={value}1 试一下", "好的"),
+        (f"请求头加上 Authorization: Bearer {value}2", "收到"),
+        (
+            f"回调地址是 https://api.example.com/cb?a=1&token={value}3",
+            f"已改成 https://api.example.com/cb?token={value}4",
+        ),
+    ]
+    await add_turns(db_session, bot, "a", sid, turns)
+    await moved_to(db_session, bot, "a", "codex")
+    stub = StubSummarizer()
+
+    assert await _ensure(db_engine, stub, bot) == "written"
+
+    (text,) = stub.transcripts
+    assert value not in text
+    assert "--password=***" in text and "Authorization: ***" in text
+    assert "&token=***" in text and "?token=***" in text
+    # 普通的话不受影响。
+    assert "张三：回调地址是 https://api.example.com/cb?a=1&" in text
+
+
 async def test_summary_cannot_carry_block_markers_and_is_cut_to_size(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

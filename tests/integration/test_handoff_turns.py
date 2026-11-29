@@ -441,3 +441,64 @@ async def test_session_resumed_natively_keeps_the_raw_text_as_the_driver_fallbac
     assert stub.transcripts == [] and body["session_id"] == str(sid)
     assert "第一问" in body["resume_fallback"] and "handoff_summary" not in body["resume_fallback"]
     assert "上下文续接" not in turn_block(body)
+
+
+async def test_a_turn_that_comes_while_the_summary_is_still_being_written_shares_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """上一轮等摘要时被停掉、摘要还在后台写：同一个会话键的下一轮等那一份（同样最多等
+    TIMEOUT_SECONDS、同样能被停掉），不再向摘要接口问第二次。"""
+    from coreman.core.chat import handoff
+    from coreman.runtime.worker.chat.opening import HANDOFF_WRITES
+
+    calls: list[str] = []
+    asked, release = asyncio.Event(), asyncio.Event()
+
+    async def slow(*_args: Any, **kwargs: Any) -> str:
+        calls.append(kwargs["session_key"])
+        asked.set()
+        await release.wait()
+        return "written"
+
+    monkeypatch.setattr(handoff, "ensure", slow)
+    bot = SimpleNamespace(id=uuid.uuid4(), kind="standard")
+
+    def ctx() -> Any:
+        return SimpleNamespace(
+            handoff_summarizer=StubSummarizer(),
+            session_factory=None,
+            settings_store=_Settings(),
+            task=SimpleNamespace(payload={}),
+            log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            cancel_event=asyncio.Event(),
+            cancel_reason="user_stop",
+        )
+
+    def prepare(context: Any, key: str = "zs") -> asyncio.Task[None]:
+        intake = SimpleNamespace(bot=bot, session_key=key)
+        return asyncio.create_task(ChatTaskHandler()._prepare_handoff(context, intake))
+
+    first = ctx()
+    waiting = prepare(first)
+    await asyncio.wait_for(asked.wait(), 5)
+    first.cancel_event.set()
+    await asyncio.wait_for(waiting, 5)
+    # 第二轮：等的是还在写的那一份。
+    second = ctx()
+    joined = prepare(second)
+    other_key = prepare(ctx(), "ls")
+    for _ in range(20):
+        await asyncio.sleep(0)
+    assert calls == ["zs", "ls"] and not joined.done()
+    # 等的时候照样能被停掉。
+    second.cancel_event.set()
+    await asyncio.wait_for(joined, 5)
+    # 等的上限：还在写的那一份一直不完，下一轮最多等 TIMEOUT_SECONDS。
+    monkeypatch.setattr(handoff, "TIMEOUT_SECONDS", 0.05)
+    await asyncio.wait_for(prepare(ctx()), 5)
+    assert calls == ["zs", "ls"]
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*HANDOFF_WRITES, other_key), 5)
+    # 写完了：之后的一轮重新走一遍（ensure 自己看会话上记没记过）。
+    await asyncio.wait_for(prepare(ctx()), 5)
+    assert calls == ["zs", "ls", "zs"]
