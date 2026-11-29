@@ -265,15 +265,17 @@ async def copy_files(
     occupied: bool,
     capability: dict[str, Any],
     with_state: bool = False,
-) -> bool:
+) -> set[tuple[str, str]]:
     """用源目录完全覆盖目标目录（含 .git）；目标原有内容整体替换掉。
 
     两端都支持时，有远端的仓库由目标节点重新克隆，只复制改动、未跟踪文件和未推送的提交；
     克隆不了的仓库（没有凭证、远端不可达）退回整仓复制。
 
     with_state（会话状态镜像开着）且两端都报 workspace_state 时，请源节点把工作目录里的
-    `.coreman-state/` 一并带走。返回镜像是否真的随文件到了目标：源节点带不下时不带。
-    打包时镜像被重写（节点报源文件变了）就不带镜像重来一次，镜像不能让本来能成的换机失败。
+    `.coreman-state/` 一并带走。返回镜像真的随文件到了目标的会话（后端, relay 会话 id）：
+    源节点带不下、或整个会话文件夹被节点略过的不在里面。
+    打包时有文件在复制途中变了（节点对任何文件都报同一句，不止镜像）且这一趟带着镜像，就不带镜像
+    重来一次，镜像不能让本来能成的换机失败；重来后没有会话算带到。
     """
     try:
         return await copy_files_once(
@@ -302,6 +304,16 @@ async def copy_files(
     )
 
 
+def carried_mirrors(manifest: list[dict[str, Any]]) -> set[tuple[str, str]]:
+    """实际随换机传过去的会话镜像：清单里有它的 manifest.json 的（后端, relay 会话 id）。"""
+    found: set[tuple[str, str]] = set()
+    for entry in manifest:
+        parts = PurePosixPath(str(entry.get("path"))).parts
+        if len(parts) == 4 and parts[0] == ".coreman-state" and parts[3] == "manifest.json":
+            found.add((parts[1], parts[2]))
+    return found
+
+
 class MirrorChanged(Exception):
     """带着会话状态镜像打包时，节点发现源文件在复制途中变了。"""
 
@@ -317,7 +329,7 @@ async def copy_files_once(
     occupied: bool,
     capability: dict[str, Any],
     with_state: bool = False,
-) -> bool:
+) -> set[tuple[str, str]]:
     src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id)}
     dst: dict[str, Any] = {
         "working_dir": directory,
@@ -399,7 +411,9 @@ async def copy_files_once(
             "repos": cloned,
         },
     )
-    return export.get("state_included") is True
+    if export.get("state_included") is not True:
+        return set()
+    return carried_mirrors(manifest)
 
 
 async def transfer_pack(
@@ -627,12 +641,15 @@ async def copy_sessions(
     progress: Callable[[int, int], Awaitable[None]] | None = None,
     *,
     mirror_visible: bool = False,
+    carried: set[tuple[str, str]] | None = None,
 ) -> set[uuid.UUID]:
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
 
     mirror_visible：目标看得到这份工作目录里的会话状态镜像（同一份目录，或镜像已随文件搬过去）。
     这时先问源节点哪些会话的镜像与原生文件一致，这些不用再搬，直接算带到了：目标节点下一轮
     开始前会从镜像恢复。
+    carried：镜像随文件搬过去时，实际带到目标的会话（后端, 会话 id）；只有同时在这里的才跳过
+    （节点会整个略过有问题的会话文件夹）。None 表示目标直接看得到源这份目录（同一份目录或共享盘）。
 
     只做同后端：Claude → Claude 搬对话记录，Codex → Codex 搬 thread 的 rollout 与绑定（Codex
     凭 rollout 自行补上本机状态库），OpenCode → OpenCode 搬导出的会话与绑定（目标机驱动导入）。
@@ -671,10 +688,14 @@ async def copy_sessions(
                         "session_mirror_status_failed",
                         bot_id=str(bot.id),
                         error=type(exc).__name__,
-                        code=getattr(exc, "code", None),
+                        **({"code": exc.code} if isinstance(exc, AgentError) else {}),
                     )
                 else:
-                    current = {sid for sid in reported if sid in wanted}
+                    current = {
+                        sid
+                        for sid in reported
+                        if sid in wanted and (carried is None or (provider, sid) in carried)
+                    }
                     copied |= {uuid.UUID(sid) for sid in current}
                     wanted = [sid for sid in wanted if sid not in current]
             if not wanted or any(ping.get(SESSION_CAPABILITY[provider]) != 1 for ping in pings):
@@ -958,6 +979,7 @@ async def prepare_switch(
             # 不用逐个搬。
             mirroring = await state_mirror.enabled(session)
             mirror_visible = mirroring and (same_directory or shared)
+            mirrors: set[tuple[str, str]] | None = None
             if same_directory or shared or mode == "existing":
                 await call_agent(
                     target,
@@ -970,7 +992,7 @@ async def prepare_switch(
                     },
                 )
             elif old:
-                mirror_visible = await copy_files(
+                mirrors = await copy_files(
                     bot,
                     old,
                     target,
@@ -981,6 +1003,7 @@ async def prepare_switch(
                     capability=capability,
                     with_state=mirroring,
                 )
+                mirror_visible = mirroring and bool(mirrors)
             else:
                 await call_agent(
                     target,
@@ -1016,6 +1039,7 @@ async def prepare_switch(
                     cipher,
                     report,
                     mirror_visible=mirror_visible,
+                    carried=mirrors,
                 )
             # Reacquire lock before final binding, fail closed on stale operation identity.
             await session.refresh(bot, with_for_update=True)

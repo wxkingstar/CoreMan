@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -1924,6 +1925,50 @@ async def test_cross_storage_switch_carries_the_mirror_instead_of_copying_sessio
     assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
 
 
+@pytest.mark.parametrize("node_status_is_blind", [True, False])
+async def test_a_session_whose_mirror_did_not_travel_is_still_copied_one_by_one(
+    client, db_session, monkeypatch, tmp_path, node_status_is_blind
+):
+    """镜像文件坏了：节点整个略过这个会话文件夹（换机仍报带了镜像），它不能被跳过。
+
+    node_status_is_blind=True 模拟只看清单的旧版 session-mirror-status（把所有会话报成 current），
+    平台自己也要核对清单里实际带过去的会话；False 是节点自己就不报它为 current。
+    """
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.chat import sessions
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    intact = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    broken = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2")
+    copy = Path(bot.working_dir) / ".coreman-state" / "claude" / broken / "files" / "project"
+    (copy / f"{broken}.jsonl").write_text("x")
+    await _turn_on_state_mirror(db_session)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "session-mirror-status" and node_status_is_blind:
+            result = {**result, "current": list((payload or {})["sessions"])}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    exports = [p for op, p in seen if op == "session-export"]
+    assert [p["sessions"] for p in exports] == [[broken]]
+    assert {p["path"] for op, p in seen if op == "session-import"} == {f"{broken}.jsonl"}
+    target_project = agents[target.id].claude_project_dir(bot.working_dir)
+    assert (target_project / f"{broken}.jsonl").read_text() == '{"type":"user"}\n' * 20
+    # 两个会话的映射都原样保留：首轮开始前，镜像完好的那个恢复，别的原生续聊或退回文本续接。
+    rows = await sessions.list_for_bot(db_session, bot.id)
+    assert {str(r.relay_session_id) for r in rows} == {intact, broken}
+    assert all(r.relay_session_id == r.inherited_from for r in rows)
+
+
 async def test_cross_storage_switch_is_unchanged_while_the_setting_is_off(
     client, db_session, monkeypatch, tmp_path
 ):
@@ -2017,6 +2062,9 @@ async def test_switch_retries_without_the_mirror_when_it_changes_while_packing(
     assert not any("state_mirror" in p for _, p in after)
     assert not (tmp_path / "destination" / bot.bot_key / ".coreman-state").exists()
     assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+    # 重来之后没有镜像到目标：会话不能被跳过，照旧逐个搬。
+    operations = [op for op, _ in after]
+    assert "session-mirror-status" not in operations and "session-import" in operations
 
 
 async def test_other_pack_failures_are_not_retried_without_the_mirror(

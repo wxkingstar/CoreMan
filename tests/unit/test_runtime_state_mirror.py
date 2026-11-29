@@ -491,6 +491,30 @@ def test_status_tells_current_mirrors_from_available_ones(tmp_path):
         )
 
 
+@pytest.mark.parametrize("damage", ["short", "symlink", "missing"])
+def test_status_does_not_call_a_session_current_when_its_mirror_file_is_damaged(agent, damage):
+    """原生文件与清单一致、镜像文件本身却坏了：换机不会带走它，不能算 current。"""
+    intact, broken = str(uuid.uuid4()), str(uuid.uuid4())
+    for sid in (intact, broken):
+        claude_session(agent, sid)
+        state_mirror.mirror(agent, "one", sid)
+    copy = folder_of(agent, broken) / "files" / "project" / f"{broken}.jsonl"
+    if damage == "short":
+        copy.write_text("x")
+    elif damage == "symlink":
+        other = copy.parent / "elsewhere"
+        other.write_text(copy.read_text())
+        copy.unlink()
+        copy.symlink_to(other)
+    else:
+        copy.unlink()
+
+    result = state_mirror.status(agent, "one", [intact, broken])
+
+    assert result["current"] == [intact]
+    assert broken in result["available"]
+
+
 def test_ping_reports_whether_sessions_can_be_mirrored(tmp_path):
     assert make_agent(tmp_path).dispatch({"type": "ping"})["session_mirror"] == 1
     other = make_agent(tmp_path, provider="antigravity")

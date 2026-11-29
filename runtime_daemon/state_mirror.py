@@ -1594,6 +1594,58 @@ def transfer_candidates(
     return found
 
 
+def candidate_fd(folder: int, parts) -> int | None:
+    """会话镜像里一个随换机带的文件，按目录描述符逐级打开：必须是本用户、没有别的硬链接的普通文件；
+    不行返回 None。换机的挑选与 `status` 共用这一条规则。"""
+    try:
+        parent = open_dirs(folder, parts[:-1])
+    except OSError:
+        return None
+    try:
+        fd = open_regular(parent, parts[-1])
+    except OSError:
+        return None
+    finally:
+        os.close(parent)
+    try:
+        if owned_file(fd):
+            return fd
+    except OSError:
+        pass
+    os.close(fd)
+    return None
+
+
+def listed_sizes(manifest: dict) -> dict:
+    """清单列的原生文件副本在会话镜像里的名字（逐级目录）与大小：副本不能比这短。"""
+    return {
+        (FILES, item["area"], *PurePosixPath(item["path"]).parts): item["size"]
+        for item in manifest["files"]
+    }
+
+
+def transferable(folder: int, provider: str, sid: str) -> bool:
+    """这个会话的镜像换机时会不会被带走：transfer_files 对一个会话的挑选，只看描述符属性
+    （不读内容、不算哈希）。"""
+    listed = transfer_candidates(folder, provider, sid)
+    manifest = read_manifest(folder)
+    if listed is None or manifest is None:
+        return False
+    minimum = listed_sizes(manifest)
+    for _rel, parts in listed:
+        fd = candidate_fd(folder, parts)
+        if fd is None:
+            return False
+        try:
+            if os.fstat(fd).st_size < minimum.get(parts, 0):
+                return False
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
+    return True
+
+
 def transfer_files(
     workspace: Path, max_files: int, max_total: int, deadline: float | None = None
 ) -> tuple[list[dict], int] | None:
@@ -1617,19 +1669,10 @@ def transfer_files(
     def take(folder: int, parts, rel: str, minimum: int = 0) -> dict | None:
         """folder 下的一个文件的清单项；不能带返回 None；超过总量上限或 deadline 抛 Expired。"""
         nonlocal total
-        try:
-            parent = open_dirs(folder, parts[:-1])
-        except OSError:
+        fd = candidate_fd(folder, parts)
+        if fd is None:
             return None
         try:
-            fd = open_regular(parent, parts[-1])
-        except OSError:
-            return None
-        finally:
-            os.close(parent)
-        try:
-            if not owned_file(fd):
-                return None
             digest = hashlib.sha256()
             size = 0
             while chunk := os.read(fd, COPY_CHUNK):
@@ -1676,10 +1719,7 @@ def transfer_files(
                         if listed is None:
                             continue
                         mark, before = len(entries), total
-                        minimum = {
-                            (FILES, item["area"], *PurePosixPath(item["path"]).parts): item["size"]
-                            for item in (read_manifest(folder) or {"files": []})["files"]
-                        }
+                        minimum = listed_sizes(read_manifest(folder) or {"files": []})
                         for rel, parts in listed:
                             entry = take(folder, parts, rel, minimum.get(parts, 0))
                             if entry is None:
@@ -1731,7 +1771,8 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
     """这些会话的镜像情况。会话列表不像样（不是列表、超过 500 个、有不是 uuid 的）时两项都为空。
 
     available：这个目录里有完整的镜像（有清单、没有未落好的一轮）。
-    current：在此之上，镜像与本机的原生文件一致，换走时不用再逐个搬会话文件。
+    current：在此之上，镜像与本机的原生文件一致、镜像文件本身也完好（换机时会被带走），换走时不用再
+    逐个搬会话文件。available 只看清单与 turn.open：它不代表镜像文件完好，平台只据 current 行事。
     """
     current: list[str] = []
     available: list[str] = []
@@ -1756,6 +1797,7 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
         try:
             manifest = read_manifest(folder)
             mark = read_mark(folder)
+            intact = transferable(folder, agent.provider, sid)
         finally:
             os.close(folder)
         if (
@@ -1792,8 +1834,10 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
             if not (item["area"] == "relay" and item["path"].endswith("/" + OPENCODE_EXPORT))
         }
         # OpenCode 的会话在数据库里比不了大小：清单是本实例写的、之后没有新的一轮，就是一致的。
-        if native == listed and (
-            agent.provider != "opencode" or manifest.get("writer") == agent.relay_id
+        if (
+            intact
+            and native == listed
+            and (agent.provider != "opencode" or manifest.get("writer") == agent.relay_id)
         ):
             current.append(sid)
     return result
