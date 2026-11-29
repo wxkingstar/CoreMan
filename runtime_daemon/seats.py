@@ -8,6 +8,11 @@ OpenCode 的凭据在数据目录（`$XDG_DATA_HOME/opencode/auth.json`），整
 别的程序，所以席位目录放在 `OPENCODE_SEAT_HOME`，只在运行 opencode 时换成它的 XDG_DATA_HOME
 （`cli_env`，驱动里同样处理）；会话库用 OPENCODE_DB 固定在默认位置，各席位共用。
 
+Antigravity 的 CLI 没有换配置目录的办法，登录令牌是 HOME 下的一个文件
+（`~/.gemini/antigravity-cli/antigravity-oauth-token`，实测 1.5.19）。当前席位的令牌放在这个
+默认位置，其它席位的令牌各自收在席位目录里；切换席位就是把两个文件对调，员工跑命令时的 HOME
+不变，会话等其余数据本来就共用。查别的席位的登录状态、额度时，才把 HOME 指到席位目录。
+
 当前席位写进守护进程自己的环境变量：之后启动的驱动、健康检查、技能安装、MCP 授权都用它。
 登录由节点上的 CLI 完成（见 `SeatLogins`），令牌留在该席位目录里，不经过 CoreMan。
 """
@@ -24,23 +29,22 @@ import shutil
 import signal
 import struct
 import subprocess
+import tempfile
 import termios
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from .agent import OperationError
+from .antigravity import ANTIGRAVITY_TOKEN, forget_antigravity_usage
 
 DEFAULT = "default"
 SEAT_ID = re.compile(r"(?:default|[a-f0-9]{12})")
 SEAT_HOME_ENV = "OPENCODE_SEAT_HOME"
-# Antigravity 的凭据不跟配置目录走（实测 macOS 上换 --gemini-dir 仍是原账号），只有默认席位；
-# 这个变量只为让各处按后端取键时有值，CLI 不读它。
+# Antigravity 的席位不靠环境变量切换（见模块说明）；这个变量只为让各处按后端取键时有值，CLI 不读它。
 ANTIGRAVITY_SEAT_ENV = "COREMAN_ANTIGRAVITY_SEAT"
-ANTIGRAVITY_SEATS = (
-    "Antigravity 暂不支持多席位和在管理台登录，请在运行时所在机器上执行 agy 完成登录"
-)
 ENV_KEY = {
     "claude": "CLAUDE_CONFIG_DIR",
     "codex": "CODEX_HOME",
@@ -177,6 +181,9 @@ class Seats:
     def env(self, provider: str, seat_id: str) -> dict[str, str]:
         """以该席位运行 CLI 的环境（守护进程环境去掉 COREMAN_ 变量）。"""
         env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+        if provider == "antigravity" and seat_id != self.active(provider):
+            # 不是当前席位：令牌在席位目录里，把 HOME 指过去查它的登录状态和额度。
+            env["HOME"] = str(self.antigravity_home(seat_id))
         key, directory = ENV_KEY[provider], self.directory(provider, seat_id)
         value = str(directory) if directory is not None else self.base[key]
         if value:
@@ -194,6 +201,50 @@ class Seats:
         else:
             os.environ.pop(key, None)
 
+    def antigravity_home(self, seat_id: str) -> Path:
+        """席位不是当前席位时收令牌的目录（当作 HOME 用）；默认席位也有一个。"""
+        return self.data_dir / "seats" / "antigravity" / seat_id
+
+    def antigravity_token(self, seat_id: str) -> Path:
+        """该席位的令牌文件现在所在的位置：当前席位在默认位置，其它在各自的席位目录。"""
+        home = (
+            self.home if seat_id == self.active("antigravity") else self.antigravity_home(seat_id)
+        )
+        return home / ANTIGRAVITY_TOKEN
+
+    def save_antigravity_token(self, seat_id: str, source: Path) -> None:
+        """把刚登录得到的令牌文件放到该席位的位置。"""
+        with self.lock:
+            target = self.antigravity_token(seat_id)
+            target.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            shutil.move(str(source), str(target))
+            target.chmod(0o600)
+        forget_antigravity_usage()
+
+    def swap_antigravity_token(self, seat_id: str) -> None:
+        """把当前席位的令牌收回它的席位目录，再把 seat_id 的令牌放到默认位置。调用方持锁。"""
+        real = self.home / ANTIGRAVITY_TOKEN
+        park = self.antigravity_home(self.active("antigravity")) / ANTIGRAVITY_TOKEN
+        store = self.antigravity_home(seat_id) / ANTIGRAVITY_TOKEN
+        if not store.is_file():
+            raise OperationError("该席位未登录，请先登录")
+        parked = False
+        try:
+            if real.is_file() or real.is_symlink():
+                park.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                shutil.move(str(real), str(park))
+                parked = True
+            real.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            shutil.move(str(store), str(real))
+        except OSError:
+            if parked and not real.exists():
+                try:
+                    shutil.move(str(park), str(real))
+                except OSError:
+                    pass
+            raise OperationError("无法切换 Antigravity 的登录令牌") from None
+        forget_antigravity_usage()
+
     def link_shared(self, provider: str, directory: Path) -> None:
         source = self.default_dir(provider)
         source.mkdir(parents=True, exist_ok=True)
@@ -208,8 +259,6 @@ class Seats:
             link.symlink_to(target)
 
     def create(self, provider: str, label: object) -> str:
-        if provider == "antigravity":
-            raise OperationError(ANTIGRAVITY_SEATS)
         name = clean_label(label)
         with self.lock:
             items = self.state(provider)["items"]
@@ -230,6 +279,8 @@ class Seats:
             if directory is not None:
                 # 默认席位后来才有的设置文件，这时补上软链。
                 self.link_shared(provider, directory)
+            if provider == "antigravity" and seat_id != self.active(provider):
+                self.swap_antigravity_token(seat_id)
             self.state(provider)["active"] = seat_id
             self.save()
             self.apply_env(provider)
@@ -276,6 +327,11 @@ CLAUDE_URL = re.compile(r"https://\S+/oauth/authorize\?\S+")
 CODEX_URL = re.compile(r"https://\S+/device\b\S*")
 CODEX_CODE = re.compile(r"\b[A-Z0-9]{4}-[A-Z0-9]{4,6}\b")
 CODE = re.compile(r"[A-Za-z0-9_\-.~#=+/]{8,2000}")
+# Antigravity：未登录时先出登录方式菜单（第一项 Google OAuth），选中后给授权链接并等授权码。
+ANTIGRAVITY_MENU = re.compile(r"Select login method|accounts\.google\.com/o/oauth2/")
+ANTIGRAVITY_URL = re.compile(r"https://accounts\.google\.com/o/oauth2/\S+")
+ANTIGRAVITY_PROMPT = re.compile(r"authorization code", re.I)
+ANTIGRAVITY_FAILED = re.compile(r"Got an error|token exchange failed", re.I)
 
 
 @dataclass
@@ -286,6 +342,9 @@ class LoginSession:
     seat_id: str
     created: float = field(default_factory=time.monotonic)
     output: bytearray = field(default_factory=bytearray)
+    # Antigravity：登录用的临时 HOME，以及登录成功后收走令牌文件的函数。
+    scratch: Path | None = None
+    deliver: Callable[[Path], None] | None = None
 
 
 class SeatLogins:
@@ -294,6 +353,9 @@ class SeatLogins:
     Claude：浏览器授权后页面给出认证码，贴回来写进 CLI 的输入；Codex：设备码登录，浏览器里输入
     一次性代码即完成，这边只等 CLI 退出。OpenCode：没有登录命令可驱动，管理员在 OpenCode 控制台
     生成 OpenCode Go 的 API Key 贴回来，直接写进席位的 auth.json（只落在节点上）。
+    Antigravity：没有单独的登录命令，在一个临时 HOME 里起 `agy`，选 Google OAuth 拿到授权链接，
+    授权码贴回来写进它的输入；令牌文件出现后收到该席位的位置。临时 HOME 保证已登录的席位也能
+    重新登录，且登录到一半不影响正在用的令牌。
     """
 
     def __init__(self) -> None:
@@ -319,6 +381,8 @@ class SeatLogins:
             os.close(session.master)
         except OSError:
             pass
+        if session.scratch is not None:
+            shutil.rmtree(session.scratch, ignore_errors=True)
 
     def reap(self) -> None:
         # 已退出的进程不在这里清：Codex 的设备码登录在浏览器授权后自己退出，要留给 complete 读结果。
@@ -391,9 +455,14 @@ class SeatLogins:
             self.pending_keys.pop(key, None)
         return {"success": True, "message": "登录完成"}
 
-    def start(self, provider: str, seat_id: str, env: dict[str, str], cwd: Path) -> dict:
-        if provider == "antigravity":
-            raise OperationError(ANTIGRAVITY_SEATS)
+    def start(
+        self,
+        provider: str,
+        seat_id: str,
+        env: dict[str, str],
+        cwd: Path,
+        deliver: Callable[[Path], None] | None = None,
+    ) -> dict:
         if provider == "opencode":
             return self.start_key_login(seat_id, env)
         with self.lock:
@@ -403,11 +472,23 @@ class SeatLogins:
                     self.close(key)  # 同一席位重新开始登录，旧的作废
             if len(self.sessions) >= MAX_SESSIONS:
                 raise OperationError("进行中的登录过多，请稍后再试")
-        command = (
-            ["claude", "auth", "login"]
-            if provider == "claude"
-            else ["codex", "login", "--device-auth"]
-        )
+        command = {
+            "claude": ["claude", "auth", "login"],
+            "codex": ["codex", "login", "--device-auth"],
+            "antigravity": ["agy"],
+        }[provider]
+        extra = {"TERM": "dumb", "NO_COLOR": "1", "BROWSER": "true"}
+        scratch = None
+        if provider == "antigravity":
+            scratch = Path(tempfile.mkdtemp(prefix="coreman-agy-login-"))
+            # 它是全屏界面，TERM=dumb 下不画；强制把令牌存成文件（macOS 默认存钥匙串）。
+            extra = {
+                "TERM": "xterm-256color",
+                "BROWSER": "true",
+                "HOME": str(scratch),
+                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+            }
         # 链接很长，终端放宽，免得折行；BROWSER 设成 true，CLI 不在节点上尝试打开浏览器。
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
@@ -415,7 +496,7 @@ class SeatLogins:
             proc = subprocess.Popen(
                 command,
                 cwd=cwd,
-                env={**env, "TERM": "dumb", "NO_COLOR": "1", "BROWSER": "true"},
+                env={**env, **extra},
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,
@@ -423,18 +504,27 @@ class SeatLogins:
             )
         except OSError:
             os.close(master)
+            if scratch is not None:
+                shutil.rmtree(scratch, ignore_errors=True)
             raise OperationError("无法启动 CLI 登录") from None
         finally:
             os.close(slave)
-        session = LoginSession(proc, master, provider, seat_id)
+        session = LoginSession(proc, master, provider, seat_id, scratch=scratch, deliver=deliver)
         key = secrets.token_urlsafe(24)
         with self.lock:
             self.sessions[key] = session
         timer = threading.Timer(SESSION_TTL, self.expire, args=(key, session))
         timer.daemon = True
         timer.start()
-        patterns = (CLAUDE_URL,) if provider == "claude" else (CODEX_URL, CODEX_CODE)
-        text = self.read(session, time.monotonic() + START_TIMEOUT, *patterns)
+        patterns: tuple[re.Pattern, ...]
+        deadline = time.monotonic() + START_TIMEOUT
+        if provider == "antigravity":
+            patterns = (ANTIGRAVITY_URL, ANTIGRAVITY_PROMPT)
+            if not ANTIGRAVITY_URL.search(self.read(session, deadline, ANTIGRAVITY_MENU)):
+                os.write(master, b"\r")  # 菜单默认停在 Google OAuth
+        else:
+            patterns = (CLAUDE_URL,) if provider == "claude" else (CODEX_URL, CODEX_CODE)
+        text = self.read(session, deadline, *patterns)
         url = patterns[0].search(text)
         code = CODEX_CODE.search(text) if provider == "codex" else None
         if url is None or (provider == "codex" and code is None):
@@ -446,7 +536,7 @@ class SeatLogins:
             "session_id": key,
             "authorization_url": url.group(0),
             "user_code": code.group(0) if code else "",
-            "needs_code": provider == "claude",
+            "needs_code": provider in ("claude", "antigravity"),
             "expires_in": SESSION_TTL,
         }
 
@@ -458,6 +548,8 @@ class SeatLogins:
             session = self.sessions.get(key)
         if session is None or session.provider != provider or session.seat_id != seat_id:
             raise OperationError("登录已过期，请重新开始")
+        if provider == "antigravity":
+            return self.complete_antigravity(key, session, code)
         if provider == "claude":
             text = str(code or "").strip()
             if not CODE.fullmatch(text):
@@ -478,4 +570,36 @@ class SeatLogins:
             self.close(key)
         if status != 0:
             raise OperationError("CLI 未能完成登录，请重新开始")
+        return {"success": True, "message": "登录完成"}
+
+    def complete_antigravity(self, key: str, session: LoginSession, code: object) -> dict:
+        text = str(code or "").strip()
+        if not CODE.fullmatch(text):
+            raise OperationError("授权码格式不对，请复制浏览器页面上的完整授权码")
+        assert session.scratch is not None
+        token = session.scratch / ANTIGRAVITY_TOKEN
+        os.write(session.master, (text + "\r").encode())
+        deadline = time.monotonic() + COMPLETE_TIMEOUT
+        done = False
+        while time.monotonic() < deadline and not done:
+            output = self.read(session, time.monotonic() + 1)
+            try:
+                done = isinstance(json.loads(token.read_text()), dict)
+            except (OSError, ValueError):
+                pass  # 还没写出来，或只写了一半
+            if not done and (
+                ANTIGRAVITY_FAILED.search(output[len(output) - 2000 :])
+                or session.proc.poll() is not None
+            ):
+                break
+        try:
+            if done and session.deliver is not None:
+                session.deliver(token)
+        except OSError:
+            raise OperationError("无法保存 Antigravity 的登录令牌") from None
+        finally:
+            with self.lock:
+                self.close(key)
+        if not done:
+            raise OperationError("授权码不对或已失效，请重新开始")
         return {"success": True, "message": "登录完成"}
