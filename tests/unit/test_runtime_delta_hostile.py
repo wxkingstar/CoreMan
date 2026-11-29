@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import pathlib
+import stat
 import tarfile
 import time
 import uuid
@@ -332,16 +333,18 @@ def test_final_apply_does_not_hang_on_a_fifo_recreated_at_claude_md(agent, pair,
     one, two = pair
     real = delta.clear_memory
 
-    def hook(root):
+    def hook(root, walk):
         (two / "CLAUDE.md").unlink()
         os.mkfifo(two / "CLAUDE.md")
-        return real(root)
+        return real(root, walk)
 
     monkeypatch.setattr(delta, "clear_memory", hook)
     box = bounded(
         lambda: sync(agent, "one", "two"), release=lambda: open_fifo_writer(two / "CLAUDE.md")
     )
     assert isinstance(box["error"], OperationError)
+    # 管道真的建了（钩子跑到了），调用照样回来了。
+    assert stat.S_ISFIFO(os.lstat(two / "CLAUDE.md").st_mode)
     assert not agent.lock.locked()
 
 
@@ -544,30 +547,57 @@ def test_names_that_fold_together_are_refused(agent, pair, folds, names):
     assert (pair[1] / "keep.txt").exists()
 
 
-def test_apply_checks_the_folded_names_again_before_touching_anything(agent, pair, monkeypatch):
-    """比对时盘还分大小写（或记录被改过）：落位之前再按折叠后的名字查一遍。"""
+@pytest.mark.parametrize("case", ["placed", "removed"])
+def test_apply_checks_the_folded_names_again_before_touching_anything(
+    agent, pair, monkeypatch, case
+):
+    """比对时盘还分大小写（或记录被改过）：落位之前再按折叠后的名字查一遍——要落的和要删的
+    都查。清单就是目标自己的样子，要做的只有那一项。"""
     from runtime_daemon import delta
 
     one, two = pair
     (two / "node_modules/pkg").mkdir(parents=True)
     (two / "node_modules/pkg/index.js").write_text("x\n")
-    full = call(agent, "export", "one", delta=True)["manifest"]
+    (two / ".COREMAN-NOTES").write_text("a name that folds onto the platform prefix\n")
+    own = call(agent, "export", "two", delta=True)["manifest"]
+    own = [e for e in own if e["path"] != ".COREMAN-NOTES"]
+    if case == "placed":
+        own.append({"path": "NODE_MODULES", "link": "keep.txt"})
+        (two / ".COREMAN-NOTES").unlink()
     transfer = str(uuid.uuid4())
     kw = {"transfer_id": transfer, "final": True, "delta": True}
     monkeypatch.setattr(delta, "folding", lambda root: False)
-    call(
-        agent,
-        "delta",
-        "two",
-        action="plan",
-        manifest=full + [{"path": "NODE_MODULES", "link": "keep.txt"}],
-        **kw,
-    )
+    planned = call(agent, "delta", "two", action="plan", manifest=own, **kw)
+    assert planned["need"] == (["NODE_MODULES"] if case == "placed" else [])
+    assert planned["remove"] == (0 if case == "placed" else 1)
     monkeypatch.setattr(delta, "folding", lambda root: True)
-    with pytest.raises(OperationError):
+    with pytest.raises(OperationError, match="不允许访问"):
         call(agent, "delta", "two", action="apply", **kw)
     assert (two / "node_modules/pkg/index.js").exists()
+    assert case == "placed" or (two / ".COREMAN-NOTES").exists()
     assert call(agent, "info", "two")["partial"] is False
+
+
+def test_plan_checks_the_folded_removal_names(agent, pair, folds):
+    one, two = pair
+    (two / ".COREMAN-NOTES").write_text("a name that folds onto the platform prefix\n")
+    own = [
+        e
+        for e in call(agent, "export", "two", delta=True)["manifest"]
+        if e["path"] != ".COREMAN-NOTES"
+    ]
+    with pytest.raises(OperationError, match="不允许访问"):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="plan",
+            manifest=own,
+            transfer_id=str(uuid.uuid4()),
+            final=True,
+            delta=True,
+        )
+    assert (two / ".COREMAN-NOTES").exists()
 
 
 def test_on_a_case_sensitive_volume_nothing_changes(agent, pair, monkeypatch):

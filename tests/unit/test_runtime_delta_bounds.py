@@ -633,3 +633,89 @@ def test_planning_again_forgets_that_the_final_pass_was_done(agent, pair):
     ship(agent, transfer, export, planned)
     assert call(agent, "delta", "two", action="apply", **kw)["applied"] == 1
     assert (two / "later.txt").exists()
+
+
+# ---- 几处守卫的用例（钉住现在的行为） ----
+
+
+@pytest.mark.parametrize("tolerant", [False, True])
+def test_listed_file_swapped_for_a_link_is_never_read(agent, tmp_path, monkeypatch, tolerant):
+    """清单列到一个普通文件，紧接着它本身被换成指向外面的链接：最后一级也不跟随。"""
+    import pathlib
+
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "a.txt").write_text("a\n")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"SECRET\n")
+    real = pathlib.Path.is_file
+    done = []
+
+    def is_file(self):
+        result = real(self)
+        if self == one / "a.txt" and not done:
+            done.append(True)
+            self.unlink()
+            self.symlink_to(outside)
+        return result
+
+    monkeypatch.setattr(pathlib.Path, "is_file", is_file)
+    flags = {"delta": True, **({"tolerant": True} if tolerant else {})}
+    if not tolerant:
+        with pytest.raises(OperationError):
+            call(agent, "export", "one", **flags)
+        return
+    manifest = call(agent, "export", "one", **flags)["manifest"]
+    assert done and hashlib.sha256(b"SECRET\n").hexdigest() not in {e.get("hash") for e in manifest}
+
+
+@pytest.mark.parametrize("change", ["grew", "shrank"])
+def test_hashing_a_file_that_changes_size_fails(tmp_path, change):
+    path = tmp_path / "f"
+    path.write_bytes(b"0123456789")
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        with pytest.raises(OSError):
+            workspace_module.hash_fd(fd, 5 if change == "grew" else 20)
+    finally:
+        os.close(fd)
+
+
+def test_the_record_of_finished_final_passes_is_bounded(agent, pair, monkeypatch):
+    monkeypatch.setattr(delta, "APPLIED_LIMIT", 1)
+    sync(agent, "one", "two")
+    (agent.root / "one" / "x.txt").write_text("x\n")
+    sync(agent, "one", "two")
+    assert len(agent.delta_applied) == 1
+
+
+def test_init_reads_the_marker_without_waiting_on_a_fifo(agent):
+    call(agent, "init", "one")
+    marker = agent.root / "one" / MARKER
+    marker.unlink()
+    os.mkfifo(marker)
+    box = bounded(lambda: call(agent, "init", "one"))
+    assert isinstance(box["error"], OperationError)
+    assert not agent.lock.locked()
+
+
+def test_gitignore_is_never_written_through_a_link_planted_after_the_check(
+    agent, tmp_path, monkeypatch
+):
+    outside = tmp_path / "planted"
+    (agent.root / "one").mkdir()
+    real = workspace_module.entry_at
+    done = []
+
+    def entry_at(parent, name):
+        result = real(parent, name)
+        if name == ".gitignore" and not done:
+            done.append(True)
+            os.symlink(str(outside), ".gitignore", dir_fd=parent)
+        return result
+
+    monkeypatch.setattr(workspace_module, "entry_at", entry_at)
+    call(agent, "init", "one")
+    assert done and not outside.exists()
+    assert (agent.root / "one/.gitignore").is_file()
+    assert not (agent.root / "one/.gitignore").is_symlink()

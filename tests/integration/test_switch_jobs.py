@@ -202,3 +202,77 @@ async def test_only_console_jobs_ask_for_a_presync(
     (kw,) = asked
     assert kw["drain"] is True and kw["presync"] is expected
     assert kw["automatic"] is (origin == "auto")
+
+
+async def _presyncing(db_session: AsyncSession, bot: Bot) -> None:
+    """员工正被另一个（管理台的）切换预同步着：还没隔离，只有进度那句和时限。"""
+    from datetime import timedelta
+
+    from coreman.core.bots import workspace_delta
+
+    bot.workspace_phase = workspace_delta.PRESYNC_PHASE
+    bot.workspace_deadline = utcnow() + timedelta(minutes=20)
+    await db_session.commit()
+
+
+@pytest.mark.parametrize("origin", ["admin", "card"])
+async def test_a_failing_job_touches_the_presync_phase_only_when_it_owns_it(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    origin: str,
+):
+    """作业里出了意料之外的错：管理台的作业（预同步是它做的）换掉那句进度，别的作业不碰。"""
+    from coreman.core.bots import workspace_delta
+    from coreman.runtime.worker import relay_switch
+
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    target = await add_node_relay(db_session, name="target")
+    user = await db_session.get(User, bot.created_by)
+    job = await _job(db_session, bot, user, target.id)
+    if origin == "card":
+        job.payload = {k: v for k, v in job.payload.items() if k != "origin"}
+    await _presyncing(db_session, bot)
+
+    async def broken(session, **kw):  # type: ignore[no-untyped-def]
+        raise RuntimeError("synthetic")
+
+    monkeypatch.setattr(relay_switch, "switch_relay", broken)
+    with pytest.raises(RuntimeError):
+        await RelaySwitchHandler().run(build_ctx(db_engine, job))
+    await db_session.refresh(bot)
+    if origin == "admin":
+        assert bot.workspace_phase == "切换中断，原绑定已保留" and bot.workspace_deadline is None
+    else:
+        assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
+        assert bot.workspace_deadline is not None and bot.workspace_error is None
+
+
+@pytest.mark.parametrize("origin", ["admin", "card"])
+async def test_reaper_touches_the_presync_phase_only_for_the_owning_job(
+    db_session: AsyncSession, origin: str
+):
+    from coreman.core.bots import workspace_delta
+
+    bot, _, _ = await seed_bot(db_session)
+    target = await add_node_relay(db_session, name="target")
+    user = await db_session.get(User, bot.created_by)
+    job = await _job(db_session, bot, user, target.id)
+    if origin == "card":
+        job.payload = {k: v for k, v in job.payload.items() if k != "origin"}
+        await db_session.commit()
+    await tasks.claim(db_session, lane="normal", instance_id=await _worker(db_session))
+    await db_session.execute(
+        Task.__table__.update()
+        .where(Task.id == job.id)
+        .values(heartbeat_at=utcnow().replace(year=2020))
+    )
+    await _presyncing(db_session, bot)
+    assert await reap_lost_tasks(db_session, utcnow()) == 1
+    await db_session.commit()
+    await db_session.refresh(bot)
+    if origin == "admin":
+        assert bot.workspace_phase == "切换中断，原绑定已保留" and bot.workspace_deadline is None
+    else:
+        assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
+        assert bot.workspace_deadline is not None

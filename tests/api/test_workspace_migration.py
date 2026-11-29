@@ -4853,6 +4853,11 @@ async def _other_switch(factory, bot, target_id, *, kind, monkeypatch):
                 cipher=None,
                 **kw,
             )
+        except domain.SwitchError:
+            # 被拒绝时也要确认：只改绑定那一步根本没走到（别的地方拒绝的不算数）。
+            if kind == "bind-only":
+                assert reached == []
+            raise
         finally:
             await other.rollback()
         if kind == "bind-only":
@@ -5056,3 +5061,89 @@ async def test_initializing_is_refused_while_a_presync_runs(db_session):
     assert refused.value.status_code == 409
     assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
     assert bot.workspace_state == "ready"
+
+
+async def _fenced(db_session, bot, old, target, tmp_path, restart):
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    capability = await workspace_transfer.call_agent(target, None, "ping")
+    return await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        str(tmp_path / "destination" / bot.bot_key),
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=None,
+        with_state=False,
+        restart=restart,
+    )
+
+
+async def test_the_callers_timeout_is_not_taken_for_the_delta_budget(
+    db_session, monkeypatch, tmp_path
+):
+    """调用方的时限到了（不是这一遍自己的 DELTA_BUDGET）：照常往外抛，不当成「没做成」。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    call = _hang_on(workspace_transfer.call_agent, seen, ("workspace-delta", "plan"))
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    restarted = []
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.3):
+            await _fenced(db_session, bot, old, target, tmp_path, lambda: restarted.append(1))
+    assert restarted == []
+
+
+async def test_restart_only_after_a_pass_was_attempted(db_session, monkeypatch, tmp_path):
+    """源节点连 ping 都没通（一遍都没做）：退回整包复制，但不重新给满时限。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "ping" and relay.id == old.id:
+            raise workspace_transfer.AgentError("Agent 连接失败（ConnectError）")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    restarted = []
+    result = await _fenced(db_session, bot, old, target, tmp_path, lambda: restarted.append(1))
+    assert result is None and restarted == []
+
+
+async def test_presync_clears_its_deadline_when_it_relocks(db_session, monkeypatch, tmp_path):
+    from coreman.core.bots import workspace_delta
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    await db_session.refresh(bot, with_for_update=True)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    result = await workspace_delta.presync(db_session, bot, old, target, directory, None)
+    assert result is not None
+    assert bot.workspace_phase is None and bot.workspace_deadline is None
+
+
+async def test_a_timeout_that_is_not_the_delta_budget_propagates(db_session, monkeypatch, tmp_path):
+    """这一遍里某一步自己报了 TimeoutError（不是 DELTA_BUDGET 到点）：照旧往外抛。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if (payload or {}).get("action") == "plan":
+            raise TimeoutError
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    restarted = []
+    with pytest.raises(TimeoutError):
+        await _fenced(db_session, bot, old, target, tmp_path, lambda: restarted.append(1))
+    assert restarted == []
