@@ -416,3 +416,29 @@ async def test_resend_after_another_rebind_while_the_turn_was_live_falls_back_to
     assert "先问一句" in turn_block(body) and not body.get("resume_fallback")
     row = await session_row(db_session, bot)
     assert row.relay_session_id != sid and sessions.rebound_of(row) is None
+
+
+async def test_choosing_the_pending_session_from_the_list_still_brings_it_over(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, target, nodes, sid = await talked(db_engine, db_session, monkeypatch)
+    # 本人在会话列表里选了现在这个会话（sessions 命令的序号切换）。
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        relay_session_id=sid,
+        backend="claude",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "接着说")
+
+    await run(db_engine, t, fake)
+
+    # 下一轮照样先接过来，再在新实例上原生续；续不上时驱动有原对话可用。
+    assert nodes.calls == [STATUS, STATUS]
+    (body,) = fake.requests
+    assert body["session_id"] == str(sid) and "先问一句" in body["resume_fallback"]
+    assert await served_on(db_session, t.id) == target.id

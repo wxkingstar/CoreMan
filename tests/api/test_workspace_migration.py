@@ -3202,3 +3202,69 @@ async def test_switch_that_will_be_refused_does_not_call_any_node(
         assert (refused.value.status, refused.value.message) == (422, "目标运行时未注册或不可用")
     else:
         assert refused.value.status == 403
+
+
+NEWEST = '{"type":"user"}\n' * 20
+STALE = '{"type":"stale"}\n' * 3
+
+
+async def _stale_copy_on(agents, relay, bot, sid):
+    """正要离开的实例上留着这个会话一份更旧的原生文件（来回改绑过）。"""
+    folder = agents[relay.id].claude_project_dir(bot.working_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{sid}.jsonl").write_text(STALE)
+
+
+async def test_fenced_switch_back_never_overwrites_the_newest_files_with_a_stale_copy(
+    db_session, monkeypatch, tmp_path
+):
+    """old → target 只改绑定（u2 的最新原生文件在 old 上），target 上还留着 u2 一份更旧的副本。
+    再照原来的流程换回 old：不从 target 导出 u2，old 上最新的文件不被盖掉，会话留着、记号去掉。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    on_old = agents[old.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert on_old.read_text() == NEWEST
+    await _stale_copy_on(agents, target, bot, plain)
+    await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+    await db_session.commit()
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=old, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    assert result.rebind is False
+    assert on_old.read_text() == NEWEST
+    imported = [p["path"] for op, p in seen if op == "session-import"]
+    assert f"{plain}.jsonl" not in imported
+    assert all(plain not in p.get("sessions", []) for op, p in seen if op == "session-export")
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
+    assert await _raw_note_is_null(db_session, bot, "u2") is True
+
+
+async def test_fenced_switch_elsewhere_takes_a_pending_session_from_its_holder_not_a_stale_copy(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import switch_relay as domain
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    await _stale_copy_on(agents, target, bot, plain)
+    third = await _third_node(db_session, tmp_path, agents)
+
+    await domain.switch_relay(
+        db_session, bot=bot, target=third, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    on_third = agents[third.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert on_third.read_text() == NEWEST
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain
+    assert await _raw_note_is_null(db_session, bot, "u2") is True

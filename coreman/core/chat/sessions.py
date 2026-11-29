@@ -247,14 +247,32 @@ async def switch_to(
 
     同时刷 `last_active_at`：刚切过去的会话要是还挂着几天前的活跃时间，下一条消息就会被
     TTL 判成过期，用户刚切完又被弹回一个新会话。
+
+    选的正是会话键现在这个会话、它又还没从上一个实例接过来（`rebound_of`）：续接照旧留着，
+    记号里的活跃时间跟着刷新，记号仍然有效——它在下一轮开轮前照样接过来。
     """
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    pending = (
+        row is not None
+        and row.relay_session_id == relay_session_id
+        and row.backend == backend
+        and rebound_of(row) is not None
+    )
+    now: Any = func.now()
+    kept: dict[str, Any] = {}
+    if pending and row is not None:
+        now = datetime.now(UTC)
+        kept = {
+            "inherited_from": row.inherited_from,
+            "rebound_from": {**(row.rebound_from or {}), "at": now.isoformat()},
+        }
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
         relay_session_id=relay_session_id,
         backend=backend,
         last_speaker_user_id=speaker_user_id,
-        last_active_at=func.now(),
+        last_active_at=now,
     )
     await session.execute(
         stmt.on_conflict_do_update(
@@ -263,13 +281,14 @@ async def switch_to(
                 "relay_session_id": relay_session_id,
                 "backend": backend,
                 "last_speaker_user_id": speaker_user_id,
-                "last_active_at": func.now(),
+                "last_active_at": now,
                 "inherited_from": None,
                 "forked_from": None,
                 # 指向历史会话或换新时沿革作废。
                 "lineage": [],
                 # 「已改用〈模型〉接着处理」说的是原来那个会话：换了会话就不说了。
                 "switch_notice": None,
+                **kept,
             },
         )
     )

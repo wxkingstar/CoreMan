@@ -620,3 +620,55 @@ async def test_settle_rebound_after_a_catch_up_keeps_a_text_fallback(
     two = await db_session.get(ChatSession, (bot.id, "g2"), populate_existing=True)
     assert one is not None and one.inherited_from == a.relay_session_id
     assert two is not None and two.inherited_from == earlier
+
+
+async def test_choosing_the_current_session_keeps_its_pending_note_and_fallback(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    row.inherited_from = info.relay_session_id
+    previous = uuid.uuid4()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=previous,
+        directory="/data/old",
+    )
+    await db_session.commit()
+
+    # 会话列表里选的正是现在这个会话：记号仍有效、续接留着。
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="g1",
+        relay_session_id=info.relay_session_id,
+        backend="claude",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    assert sessions.rebound_of(row) == sessions.Rebound(previous, "/data/old")
+    assert row.inherited_from == info.relay_session_id
+    again = await _session(db_session, bot)
+    assert again.rebound_from == sessions.Rebound(previous, "/data/old")
+    assert again.inherited_from == info.relay_session_id and not again.is_new
+
+    # 选另一个历史会话：和以前一样，续接与记号都不跟过去。
+    other = uuid.uuid4()
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="g1",
+        relay_session_id=other,
+        backend="claude",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None and row.inherited_from is None and sessions.rebound_of(row) is None

@@ -782,3 +782,61 @@ async def test_catch_up_hands_its_time_limit_to_the_copy(
 
     assert await catch_up(db_engine, bot, target, sid, origin) is True
     assert budgets == [({sid}, rebind.CATCH_UP_SECONDS)]
+
+
+async def fetch(session: AsyncSession, bot: Bot, target: RelayServer, pending, **kw):  # type: ignore[no-untyped-def]
+    return await workspace_transfer.fetch_rebound(
+        session,
+        bot,
+        target,
+        bot.working_dir,
+        None,
+        pending=pending,
+        budget=kw.get("budget", 300.0),
+    )
+
+
+async def test_pending_session_on_the_target_is_kept_in_place_only_in_the_same_directory(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, target, nodes = await scene(db_session, monkeypatch)
+    sid = uuid.uuid4()
+    nodes.files = {sid: b'{"type":"user"}\n'}
+
+    # 记号指向目标、目录也相同：原生记录就在那里，不用搬。
+    here = {sid: ("u1", sessions.Rebound(target.id, bot.working_dir))}
+    assert await fetch(db_session, bot, target, here) == {sid: "u1"}
+    assert nodes.calls == []
+
+    # 目标上的目录换了路径：节点按目录存原生会话，同一台节点上照样导出、读、导入一遍。
+    moved = {sid: ("u1", sessions.Rebound(target.id, "/data/elsewhere"))}
+    assert await fetch(db_session, bot, target, moved) == {sid: "u1"}
+    assert nodes.calls == COPY and nodes.imported == [(target.id, f"{sid}.jsonl")]
+
+
+async def test_one_unresponsive_holder_does_not_hold_up_the_others(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+
+    bot, old, target, nodes = await scene(db_session, monkeypatch)
+    other = await add_node_relay(db_session, name="node-3")
+    await db_session.commit()
+    stuck, fine = uuid.uuid4(), uuid.uuid4()
+    nodes.files = {stuck: b"a\n", fine: b"b\n"}
+    monkeypatch.setattr(rebind, "CATCH_UP_SECONDS", 0.05)
+
+    async def hanging(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        if relay.id == old.id:
+            await asyncio.Event().wait()
+        return await nodes(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", hanging)
+    pending = {
+        stuck: ("u1", sessions.Rebound(old.id, bot.working_dir)),
+        fine: ("u2", sessions.Rebound(other.id, bot.working_dir)),
+    }
+
+    # 一个实例最多等 CATCH_UP_SECONDS：不等它，另一个照常取到。
+    found = await asyncio.wait_for(fetch(db_session, bot, target, pending), 5)
+    assert found == {fine: "u2"}
