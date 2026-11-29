@@ -250,3 +250,29 @@ def test_bad_rotation_config_fails_at_startup(monkeypatch: pytest.MonkeyPatch) -
     _env(monkeypatch, MASTER_KEY_ID="有冒号:的")
     with pytest.raises(ValueError, match="MASTER_KEY_ID"):
         Settings()
+
+
+def test_handoff_summary_is_off_by_default_and_checks_the_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("HANDOFF_SUMMARY_BASE_URL", "HANDOFF_SUMMARY_MODEL", "HANDOFF_SUMMARY_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    _env(monkeypatch)
+    s = Settings()
+    assert s.handoff_summary_base_url == "" and s.handoff_summary_model == ""
+    assert s.handoff_summary_api_key is None
+    _env(
+        monkeypatch,
+        HANDOFF_SUMMARY_BASE_URL=" https://llm.example.com/v1/ ",
+        HANDOFF_SUMMARY_MODEL="demo-model",
+        HANDOFF_SUMMARY_API_KEY="handoff-key-3c9e1f52",
+    )
+    s = Settings()
+    assert s.handoff_summary_base_url == "https://llm.example.com/v1"
+    assert s.handoff_summary_api_key is not None
+    assert s.handoff_summary_api_key.get_secret_value() == "handoff-key-3c9e1f52"
+    # 误把配置写进日志时不带出密钥。
+    assert "handoff-key-3c9e1f52" not in repr(s) and "handoff-key-3c9e1f52" not in str(s)
+    _env(monkeypatch, HANDOFF_SUMMARY_BASE_URL="llm.example.com/v1")
+    with pytest.raises(ValueError, match="HANDOFF_SUMMARY_BASE_URL"):
+        Settings()
