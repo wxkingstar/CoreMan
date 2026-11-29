@@ -269,6 +269,9 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "group_queued": "收到，我先把手上的事做完，接着就处理这个。",
         "switch_in_progress": "正在换运行时，换好后自动处理这条消息，不用重发。",
+        "switch_in_progress_eta": (
+            "正在换运行时，预计还要大约 {seconds} 秒，换好后自动处理这条消息，不用重发。"
+        ),
         # 额度用完时自动换运行时（全平台自动切换为「开」时）。
         "auto_switch_continuing": "额度用完了，正在换一个运行时接着做",
         "auto_switch_model_changed": "额度原因，已改用 {model} 接着处理",
@@ -745,6 +748,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "group_queued": "了解です。今の作業が終わったら続けてこれに対応します。",
         "switch_in_progress": (
             "ランタイムを切り替え中です。完了後にこのメッセージを自動で処理しますので、再送は不要です。"
+        ),
+        "switch_in_progress_eta": (
+            "ランタイムを切り替え中です。あと約 {seconds} 秒の見込みです。"
+            "完了後にこのメッセージを自動で処理しますので、再送は不要です。"
         ),
         "auto_switch_continuing": "利用枠を使い切りました。別のランタイムに切り替えて続けます",
         "auto_switch_model_changed": "利用枠の都合により、{model} に切り替えて続けています",
