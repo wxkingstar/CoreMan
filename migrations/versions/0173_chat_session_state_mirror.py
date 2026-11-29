@@ -12,8 +12,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0152"
-down_revision = "0151"
+revision = "0173"
+down_revision = "0172"
 branch_labels = None
 depends_on = None
 
