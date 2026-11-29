@@ -158,7 +158,9 @@ def test_digest_cache_limit_is_wider_for_delta(agent, source, monkeypatch):
     monkeypatch.setattr(workspace_module, "digest", lambda path: hashed.append(path) or real(path))
     real_fd = workspace_module.hash_fd
     monkeypatch.setattr(
-        workspace_module, "hash_fd", lambda fd, size: hashed.append(fd) or real_fd(fd, size)
+        workspace_module,
+        "hash_fd",
+        lambda fd, size, deadline=None: hashed.append(fd) or real_fd(fd, size, deadline),
     )
     # 老路径还是原来的上限：超过就整个清掉重来。
     agent.digests.clear()

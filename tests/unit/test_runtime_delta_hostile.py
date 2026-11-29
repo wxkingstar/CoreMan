@@ -229,7 +229,9 @@ def test_delta_cache_survives_the_ordinary_cache_and_has_its_own_limit(agent, so
     hashed = []
     real = workspace_module.hash_fd
     monkeypatch.setattr(
-        workspace_module, "hash_fd", lambda fd, size: hashed.append(size) or real(fd, size)
+        workspace_module,
+        "hash_fd",
+        lambda fd, size, deadline=None: hashed.append(size) or real(fd, size, deadline),
     )
     call(agent, "export", "one", delta=True)
     first = len(hashed)

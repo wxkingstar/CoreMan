@@ -23,6 +23,7 @@ final 不为真的是预同步（员工还在源节点上干活）：只增不�
 from __future__ import annotations
 
 import errno
+import itertools
 import json
 import os
 import re
@@ -40,7 +41,6 @@ from .workspace import (
     delta_digest,
     digest,
     forbidden,
-    marker_data,
     parse_object,
     secret_name,
     sweep_stages,
@@ -65,6 +65,10 @@ SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
 SKILL_KEY = re.compile(r"[A-Za-z0-9-]{1,64}")
 MAX_SKILLS = 500
 MCP_CONFIG_LIMIT = 1024 * 1024
+# 删一个目录时每次列出这么多项删掉，再重新列。
+REMOVE_BATCH = 1000
+# 守护进程记着最近做完的最后一遍（暂存目录名），平台重发时据此答「做完了」；最多记这么多条。
+APPLIED_LIMIT = 1000
 
 
 def guard(ws):
@@ -204,7 +208,7 @@ def hash_at(ws, parent, name, rel):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             return None
-        return delta_digest(ws.agent.delta_digests, ws.root / rel, info, fd)
+        return delta_digest(ws.agent.delta_digests, ws.root / rel, info, fd, ws.deadline)
     except OSError:
         return None
     finally:
@@ -212,8 +216,24 @@ def hash_at(ws, parent, name, rel):
 
 
 def names_in(fd):
+    """逐项列目录（不一次性全读进来）。"""
     with os.scandir(fd) as entries:
-        return [entry.name for entry in entries]
+        for entry in entries:
+            yield entry.name
+
+
+class Walk:
+    """一次遍历的总量与时限：见到的每一项（文件、目录、不归这里管而跳过的名字）都算数，
+    过了上限或平台给的时限就以固定提示停下。"""
+
+    def __init__(self, ws):
+        self.ws, self.left = ws, 2 * DIRECT_MAX_FILES
+
+    def tick(self):
+        self.left -= 1
+        if self.left < 0:
+            raise self.ws.error("目标目录里的文件过多，不能增量同步")
+        self.ws.deadline.check()
 
 
 def tree(ws, root, wanted, state):
@@ -224,11 +244,13 @@ def tree(ws, root, wanted, state):
     管道、设备之类记成 other：源上没有就删，挡了路也删。
     """
     found, folders = {}, set()
+    walk = Walk(ws)
 
     def visit(fd, prefix, depth):
         if depth > MAX_DEPTH:
             raise ws.error("目标目录层级过深，不能增量同步")
         for name in names_in(fd):
+            walk.tick()
             rel = prefix + name
             if not managed(rel, state):
                 continue
@@ -267,8 +289,6 @@ def tree(ws, root, wanted, state):
                 )
             else:
                 found[rel] = ("other",)
-            if len(found) > 2 * DIRECT_MAX_FILES:
-                raise ws.error("目标目录里的文件过多，不能增量同步")
 
     visit(root, "", 0)
     return found, folders
@@ -282,11 +302,25 @@ def worktree_records(manifest):
         if "link" in entry:
             continue
         parts = PurePosixPath(entry["path"]).parts
+        if parts[0] == STATE_DIR:
+            # 会话状态镜像里的东西不是工作树（名字碰巧叫 .git 也不算）。
+            continue
         if parts[-1] == ".git" or (
             len(parts) >= 4 and parts[-1] == "gitdir" and parts[-4:-2] == (".git", "worktrees")
         ):
             found.append(entry["path"])
     return found
+
+
+def delta_manifest(ws, manifest):
+    """这份清单是不是源节点按增量同步列的：请求带 delta，镜像以外的每个文件都带着 mtime
+    （只有增量同步的清单才记）。"""
+    return ws.delta_mode and all(
+        "link" in entry
+        or PurePosixPath(entry["path"]).parts[:1] == (STATE_DIR,)
+        or type(entry.get("mtime")) is int
+        for entry in manifest
+    )
 
 
 def plan(ws):
@@ -296,6 +330,10 @@ def plan(ws):
     stage = ws.stage()
     files, meta = stage / "files", stage / "transfer.json"
     ws.validate_manifest(manifest, files)
+    if not delta_manifest(ws, manifest):
+        # 整包复制的清单不带开发模式的 worktree、可克隆仓库里的文件也不在里面：拿它比对，
+        # 最后一遍会把这些都当成源上没有的删掉。
+        raise ws.error("迁移清单无效")
     wanted = {entry["path"]: entry for entry in manifest}
     if not final and any(PurePosixPath(name).parts[:1] == (STATE_DIR,) for name in wanted):
         # 会话状态镜像只随最后一遍走（那时没有哪一轮还能改它）。
@@ -379,9 +417,10 @@ def plan(ws):
     }
 
 
-def remove_entry(parent, name, depth=0):
+def remove_entry(parent, name, walk, depth=0):
     """删掉 parent 下的一项：文件、链接、管道删它本身，目录沿着描述符往下删干净（不跟随链接）。
-    不在了返回 False。"""
+    每删一项都记在 walk 上（总量与时限）。不在了返回 False。"""
+    walk.tick()
     try:
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
@@ -393,15 +432,20 @@ def remove_entry(parent, name, depth=0):
         raise OSError(errno.ELOOP, "directory too deep")
     fd = os.open(name, DIR_FLAGS, dir_fd=parent)
     try:
-        for child in names_in(fd):
-            remove_entry(fd, child, depth + 1)
+        while True:
+            # 边列边删时有的系统会漏项：每次列出一批删掉，再从头列，直到列空。
+            batch = list(itertools.islice(names_in(fd), REMOVE_BATCH))
+            if not batch:
+                break
+            for child in batch:
+                remove_entry(fd, child, walk, depth + 1)
     finally:
         os.close(fd)
     os.rmdir(name, dir_fd=parent)
     return True
 
 
-def discard(root, parts):
+def discard(root, parts, walk):
     """删掉本目录里的一项（文件、链接，或挡路的整个目录）。不在了、或它上面哪一级已经不是目录
     （那一级自己会被删掉），都算没有东西可删。返回是否删了东西。"""
     try:
@@ -413,7 +457,7 @@ def discard(root, parts):
             return False
         raise
     try:
-        return remove_entry(parent, parts[-1])
+        return remove_entry(parent, parts[-1], walk)
     finally:
         os.close(parent)
 
@@ -441,12 +485,28 @@ def prune(root, names):
 
 
 def mark_syncing(ws, root):
-    """动手之前在标记里记下「正同步到一半」（workspace-info 报成 partial）。最后一遍的
-    Workspace.init 重写标记时去掉；整包复制把目录整个换掉，也就没有了。"""
-    raw = read_at(root, MARKER, MARKER_LIMIT)
-    data = {**parse_object(raw), "syncing": ws.data.get("transfer_id")}
+    """动手之前在标记里记下「正同步到一半」（workspace-info 报成 partial）。最后一遍收尾的
+    Workspace.init 去掉；整包复制把目录整个换掉，也就没有了。
+
+    记的是 true，不是迁移标识：标记员工写得到，重发的最后一遍做没做完不看它（见 apply）。
+    经描述符重读的标记读不了、或记着别的员工，就不动手。"""
+    try:
+        fd = os.open(MARKER, READ_FLAGS, dir_fd=root)
+    except OSError:
+        raise ws.error(NO_BASELINE) from None
+    try:
+        info = os.fstat(fd)
+        raw = None
+        if stat.S_ISREG(info.st_mode) and info.st_size <= MARKER_LIMIT:
+            raw = os.read(fd, MARKER_LIMIT + 1)
+    finally:
+        os.close(fd)
+    current = parse_object(raw)
+    if raw is None or len(raw) > MARKER_LIMIT or current.get("bot_id") != ws.bot:
+        raise ws.error(NO_BASELINE)
+    data = {**current, "syncing": True}
     # 标记可能与别的实例用户共用（见 workspace.replace_file），权限照原来的。
-    mode = stat.S_IMODE(os.stat(MARKER, dir_fd=root, follow_symlinks=False).st_mode)
+    mode = stat.S_IMODE(info.st_mode)
     temporary = f".coreman-tmp-{os.urandom(8).hex()}"
     fd = os.open(
         temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o666, dir_fd=root
@@ -464,7 +524,7 @@ def mark_syncing(ws, root):
         raise
 
 
-def clear_memory(root):
+def clear_memory(root, walk):
     """记忆以平台上的快照为准（随后由 deploy-memory 部署）：这里留着的旧记忆先清掉，与整目录
     替换的结果一致。"""
     try:
@@ -472,9 +532,12 @@ def clear_memory(root):
     except OSError:
         return
     try:
+        names = []
         for name in names_in(fd):
-            if not name.endswith(".md"):
-                continue
+            walk.tick()
+            if name.endswith(".md"):
+                names.append(name)
+        for name in names:
             try:
                 if stat.S_ISREG(os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode):
                     os.unlink(name, dir_fd=fd)
@@ -485,16 +548,15 @@ def clear_memory(root):
 
 
 def apply(ws):
+    guard(ws)
     final = ws.data.get("final") is True
     tolerant = ws.data.get("tolerant") is True
-    transfer = ws.data.get("transfer_id")
-    if final and transfer and ws.owned() and marker_data(ws.root).get("transfer_id") == transfer:
-        # 平台重发：上一次已经做完了（标记最后写）。
+    stage = ws.stage()
+    if final and str(stage) in ws.agent.delta_applied:
+        # 平台重发：这一遍守护进程自己记着已经做完了（不看员工写得到的标记）。
         return {"applied": 0, "removed": 0, "skipped": 0}
-    guard(ws)
     if final and tolerant:
         raise ws.error("迁移参数无效")
-    stage = ws.stage()
     files, meta = stage / "files", stage / "transfer.json"
     if not meta.is_file():
         raise ws.error("迁移清单尚未建立")
@@ -522,6 +584,7 @@ def apply(ws):
         member(ws, name, False)
     ready, skipped = [], 0
     for entry in entries:
+        ws.deadline.check()
         if "link" in entry:
             continue
         # 暂存目录在工作目录之外，是守护进程自己建的：照整包复制的做法按路径核对。
@@ -548,8 +611,10 @@ def apply(ws):
             check_folded(ws, plan_record["remove"], final, distinct=False)
         if doomed or ready or links:
             mark_syncing(ws, root)
-        removed = sum(1 for parts in doomed if discard(root, parts))
+        walk = Walk(ws)
+        removed = sum(1 for parts in doomed if discard(root, parts, walk))
         for entry, staged in ready:
+            ws.deadline.check()
             parts = placed[entry["path"]]
             private = parts[0] == STATE_DIR
             parent = open_parent(root, parts, create=True, private=private)
@@ -558,6 +623,7 @@ def apply(ws):
             finally:
                 os.close(parent)
         for entry in links:
+            ws.deadline.check()
             parts = placed[entry["path"]]
             parent = open_parent(root, parts, create=True)
             try:
@@ -573,20 +639,25 @@ def apply(ws):
                     if not final:
                         skipped += 1
                         continue
-                    remove_entry(parent, parts[-1])
+                    remove_entry(parent, parts[-1], walk)
                 os.symlink(entry["link"], parts[-1], dir_fd=parent)
             finally:
                 os.close(parent)
         prune(root, plan_record["remove"])
         if final:
-            clear_memory(root)
+            clear_memory(root, walk)
     finally:
         os.close(root)
     if final:
-        ws.init()
+        ws.deadline.check()
+        ws.init(clear_syncing=True)
         # git worktree 两头记的都是源节点的绝对路径：与整包复制一样让主仓库改成这里的
         # （开发模式的 .coreman-worktrees/ 和员工自己建的都算）。尽力而为，修不了不影响同步结果。
         ws.repair_worktrees([{"path": name} for name in worktrees])
+    if final:
+        if len(ws.agent.delta_applied) >= APPLIED_LIMIT:
+            ws.agent.delta_applied.clear()
+        ws.agent.delta_applied.add(str(stage))
     shutil.rmtree(stage, ignore_errors=True)
     return {"applied": len(ready), "removed": removed, "skipped": skipped}
 

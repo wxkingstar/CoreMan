@@ -1,0 +1,474 @@
+"""增量同步（目标节点）的总量、时限与几处收紧：遍历见到的每一项都算数，按平台给的 deadline
+停下；只认增量同步的清单；重发看守护进程自己的记录；worktree 路径不经 git 修。"""
+
+import hashlib
+import json
+import logging
+import os
+import uuid
+
+import pytest
+
+import runtime_daemon.workspace as workspace_module
+from runtime_daemon import delta
+from runtime_daemon.agent import OperationError
+from runtime_daemon.workspace import MARKER, Workspace
+from tests.unit.runtime_delta_helpers import bounded, call, git, make_agent, snapshot, sync
+
+SID = "11111111-1111-4111-8111-111111111111"
+
+
+@pytest.fixture
+def agent(tmp_path):
+    return make_agent(tmp_path)
+
+
+@pytest.fixture
+def pair(agent):
+    for name in ("one", "two"):
+        call(agent, "init", name)
+        (agent.root / name / "keep.txt").write_text("same\n")
+    one, two = agent.root / "one", agent.root / "two"
+    (one / "new.txt").write_text("new\n")
+    (one / "more.txt").write_text("more\n")
+    return one, two
+
+
+def stage_of(agent, transfer, target="two"):
+    return Workspace(
+        agent, {"working_dir": target, "bot_id": "b1", "transfer_id": transfer}
+    ).stage()
+
+
+def plan(agent, final=True, source="one", **kw):
+    transfer = str(uuid.uuid4())
+    export = call(agent, "export", source, delta=True, **({} if final else {"tolerant": True}))
+    planned = call(
+        agent,
+        "delta",
+        "two",
+        action="plan",
+        transfer_id=transfer,
+        manifest=export["manifest"],
+        final=final,
+        delta=True,
+        **kw,
+    )
+    return transfer, export, planned
+
+
+def ship(agent, transfer, export, planned, **kw):
+    """把比对要的文件打包送进目标的暂存目录（不落位）。"""
+    need = [e for e in export["manifest"] if e["path"] in set(planned["need"])]
+    flags = {"transfer_id": transfer, "delta": True, **kw}
+    packed = call(agent, "pack", "one", action="create", manifest=need, **flags)
+    chunk = call(agent, "pack", "one", action="read", **flags)
+    call(agent, "unpack", "two", action="write", data=chunk["data"], **flags)
+    call(
+        agent, "unpack", "two", action="extract", size=packed["size"], hash=packed["hash"], **flags
+    )
+
+
+def no_stage(agent):
+    return not list(agent.root.glob(".coreman-transfer-*"))
+
+
+class Clock:
+    """拨钟：每问一次往前走一秒。"""
+
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        self.t += 1
+        return self.t
+
+
+# ---- B3：遍历的总量 ----
+
+
+def test_empty_directories_count_against_the_limit(agent, pair, monkeypatch):
+    """E8：3000 个空目录也是 3000 项。"""
+    one, two = pair
+    for i in range(3000):
+        (two / f"d{i}").mkdir()
+    monkeypatch.setattr(delta, "DIRECT_MAX_FILES", 5)
+    box = bounded(lambda: plan(agent))
+    assert "文件过多" in str(box["error"])
+    assert no_stage(agent)
+
+
+def test_skipped_names_count_against_the_limit(agent, pair, monkeypatch):
+    one, two = pair
+    for i in range(30):
+        (two / f".coreman-leftover-{i}").write_text("x")
+    monkeypatch.setattr(delta, "DIRECT_MAX_FILES", 5)
+    with pytest.raises(OperationError, match="文件过多"):
+        plan(agent)
+
+
+def test_removing_a_directory_is_bounded_too(agent, pair, monkeypatch):
+    one, two = pair
+    (two / "big").mkdir()
+    for i in range(40):
+        (two / "big" / f"f{i}").write_text("x")
+    ws = Workspace(agent, {"working_dir": "two", "bot_id": "b1"})
+    monkeypatch.setattr(delta, "DIRECT_MAX_FILES", 5)
+    fd = os.open(two, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(OperationError, match="文件过多"):
+            delta.remove_entry(fd, "big", delta.Walk(ws))
+    finally:
+        os.close(fd)
+
+
+# ---- C4：节点按 deadline 停下 ----
+
+
+def test_deadline_of_zero_stops_every_step_cleanly(agent, pair):
+    one, two = pair
+    before = snapshot(two)
+    with pytest.raises(OperationError, match="超过时限"):
+        call(agent, "export", "one", delta=True, deadline=0)
+    transfer, export, planned = plan(agent)
+    with pytest.raises(OperationError, match="超过时限"):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="plan",
+            transfer_id=str(uuid.uuid4()),
+            manifest=export["manifest"],
+            final=True,
+            delta=True,
+            deadline=0,
+        )
+    need = [e for e in export["manifest"] if e["path"] in set(planned["need"])]
+    with pytest.raises(OperationError, match="超过时限"):
+        call(
+            agent,
+            "pack",
+            "one",
+            action="create",
+            transfer_id=transfer,
+            manifest=need,
+            delta=True,
+            deadline=0,
+        )
+    ship(agent, transfer, export, planned)
+    with pytest.raises(OperationError, match="超过时限"):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="apply",
+            transfer_id=transfer,
+            final=True,
+            delta=True,
+            deadline=0,
+        )
+    assert snapshot(two) == before
+    assert call(agent, "info", "two")["partial"] is False
+    assert not agent.lock.locked()
+
+
+def test_without_a_deadline_nothing_changes(agent, pair):
+    planned, applied = sync(agent, "one", "two")
+    assert applied["applied"] == 2
+    with pytest.raises(OperationError, match="迁移参数无效"):
+        call(agent, "export", "one", delta=True, deadline="soon")
+
+
+@pytest.mark.parametrize("step", ["export", "plan"])
+def test_listing_and_plan_stop_part_way_on_a_patched_clock(agent, pair, monkeypatch, step):
+    one, two = pair
+    for i in range(50):
+        (one / f"f{i}.txt").write_text(str(i))
+        (two / f"f{i}.txt").write_text(str(i))
+    transfer, export, _ = plan(agent)
+    monkeypatch.setattr(workspace_module, "now", Clock())
+    if step == "export":
+        work = lambda: call(agent, "export", "one", delta=True, deadline=10)  # noqa: E731
+    else:
+        work = lambda: call(  # noqa: E731
+            agent,
+            "delta",
+            "two",
+            action="plan",
+            transfer_id=str(uuid.uuid4()),
+            manifest=export["manifest"],
+            final=True,
+            delta=True,
+            deadline=10,
+        )
+    box = bounded(work)
+    assert "超过时限" in str(box["error"])
+
+
+def test_final_apply_stopped_after_its_first_change_stays_partial(agent, pair, monkeypatch):
+    """C4 + B6：落了第一项之后到点，标记里留着 syncing（整包复制随后把目录整个换掉）。"""
+    one, two = pair
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+    clock = Clock()
+    monkeypatch.setattr(workspace_module, "now", clock)
+    real = delta.open_parent
+    placed = []
+
+    def open_parent(root, parts, *, create=False, private=False):
+        if create:
+            placed.append(parts)
+            if len(placed) == 2:
+                clock.t += 10_000  # 第一项落好之后时间到了
+        return real(root, parts, create=create, private=private)
+
+    monkeypatch.setattr(delta, "open_parent", open_parent)
+    with pytest.raises(OperationError, match="超过时限"):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="apply",
+            transfer_id=transfer,
+            final=True,
+            delta=True,
+            deadline=100,
+        )
+    assert call(agent, "info", "two")["partial"] is True
+    assert json.loads((two / MARKER).read_text())["syncing"] is True
+
+
+# ---- B4：几处收紧 ----
+
+
+def test_plan_refuses_a_manifest_that_was_not_listed_for_delta(agent, pair):
+    """E9：整包复制的清单（不带 worktree、不带 mtime）拿来比对，最后一遍会删掉目标上的 worktree。"""
+    one, two = pair
+    (two / ".coreman-worktrees/s1").mkdir(parents=True)
+    (two / ".coreman-worktrees/s1/file.txt").write_text("wt\n")
+    full = call(agent, "export", "one")["manifest"]
+    kw = {"action": "plan", "transfer_id": str(uuid.uuid4()), "manifest": full, "final": True}
+    for flags in ({}, {"delta": True}):
+        with pytest.raises(OperationError, match="迁移清单无效"):
+            call(agent, "delta", "two", **kw, **flags)
+    assert (two / ".coreman-worktrees/s1/file.txt").exists()
+    assert no_stage(agent)
+
+
+def test_assistant_instance_refuses_apply_replays_and_abort(agent, pair):
+    sync(agent, "one", "two")
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+    kw = {"transfer_id": transfer, "final": True, "delta": True}
+    call(agent, "delta", "two", action="apply", **kw)
+    agent.assistant_only = True
+    with pytest.raises(OperationError, match="不支持的工作区操作"):
+        call(agent, "delta", "two", action="apply", **kw)
+    with pytest.raises(OperationError, match="不支持的工作区操作"):
+        call(agent, "delta", "two", action="abort", transfer_id=transfer, delta=True)
+
+
+def test_forged_transfer_id_in_the_marker_does_not_make_a_replay(agent, pair):
+    """E10：员工把标记里的迁移标识改成这一遍的；落位不能答「早就做完了」而什么都不做。"""
+    one, two = pair
+    (two / "stale.txt").write_text("stale\n")
+    transfer, _, _ = plan(agent)
+    marker = json.loads((two / MARKER).read_text())
+    (two / MARKER).write_text(json.dumps({**marker, "transfer_id": transfer, "syncing": transfer}))
+    with pytest.raises(OperationError):
+        call(agent, "delta", "two", action="apply", transfer_id=transfer, final=True, delta=True)
+    assert (two / "stale.txt").exists() and not (two / "new.txt").exists()
+
+
+def test_syncing_is_true_and_a_plain_init_keeps_it(agent, pair):
+    """E3：预同步动过的目录单独初始化一次，仍是半截的；只有最后一遍收尾才去掉。"""
+    sync(agent, "one", "two", final=False, tolerant=True)
+    two = agent.root / "two"
+    assert json.loads((two / MARKER).read_text())["syncing"] is True
+    call(agent, "init", "two")
+    assert call(agent, "info", "two")["partial"] is True
+    sync(agent, "one", "two")
+    assert call(agent, "info", "two")["partial"] is False
+
+
+@pytest.mark.parametrize("marker", ["other", "unreadable"])
+def test_mark_syncing_refuses_a_marker_changed_under_it(agent, pair, monkeypatch, marker):
+    one, two = pair
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+    real = delta.folding
+
+    def swap(root):
+        path = two / MARKER
+        path.unlink()
+        if marker == "other":
+            path.write_text(json.dumps({"bot_id": "b2", "workspace_protocol": 1}))
+        else:
+            os.mkfifo(path)
+        return real(root)
+
+    monkeypatch.setattr(delta, "folding", swap)
+    box = bounded(
+        lambda: call(
+            agent, "delta", "two", action="apply", transfer_id=transfer, final=True, delta=True
+        )
+    )
+    assert isinstance(box["error"], OperationError)
+    assert not (two / "new.txt").exists()
+
+
+# ---- B5：worktree 路径不经 git 修 ----
+
+
+def hostile_worktree(agent, tmp_path):
+    """工作目录 one 里：主仓库 app 记着工作树 side，side/.git 却指向工作目录外别人仓库的记录。"""
+    victim = tmp_path / "victim"
+    git(tmp_path, "init", "-q", "-b", "main", str(victim))
+    (victim / "f").write_text("x\n")
+    git(victim, "add", ".")
+    git(victim, "commit", "-q", "-m", "init")
+    git(victim, "worktree", "add", "-q", "-b", "wt", str(tmp_path / "victim-wt"))
+    record = victim / ".git/worktrees/victim-wt/gitdir"
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    git(one, "init", "-q", "-b", "main", str(one / "app"))
+    (one / "app/.git/worktrees/x").mkdir(parents=True)
+    (one / "app/.git/worktrees/x/gitdir").write_text("/somewhere/else/side/.git\n")
+    (one / "side").mkdir()
+    (one / "side/.git").write_text(f"gitdir: {victim}/.git/worktrees/victim-wt\n")
+    manifest = [{"path": "side/.git"}, {"path": "app/.git/worktrees/x/gitdir"}]
+    return one, record, manifest
+
+
+@pytest.mark.parametrize("route", ["full-copy", "delta"])
+def test_worktree_pointing_into_another_repository_is_left_alone(agent, tmp_path, caplog, route):
+    one, record, manifest = hostile_worktree(agent, tmp_path)
+    before = record.read_bytes()
+    pointer = (one / "side/.git").read_bytes()
+    ws = Workspace(agent, {"working_dir": "one", "bot_id": "b1", "delta": route == "delta"})
+    with caplog.at_level(logging.INFO, logger="coreman-runtime"):
+        ws.repair_worktrees(manifest)
+    assert record.read_bytes() == before
+    assert (one / "side/.git").read_bytes() == pointer
+    assert "worktree repair skipped" in caplog.text
+
+
+def test_matching_worktree_records_are_rewritten_to_this_directory(agent, tmp_path):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    git(one, "init", "-q", "-b", "main", str(one / "app"))
+    (one / "app/.git/worktrees/side").mkdir(parents=True)
+    (one / "app/.git/worktrees/side/gitdir").write_text("/old/place/side/.git\n")
+    (one / "side").mkdir()
+    (one / "side/.git").write_text("gitdir: /old/place/app/.git/worktrees/side\n")
+    ws = Workspace(agent, {"working_dir": "one", "bot_id": "b1"})
+    ws.repair_worktrees([{"path": "side/.git"}, {"path": "app/.git/worktrees/side/gitdir"}])
+    assert (one / "side/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/side\n"
+    assert (one / "app/.git/worktrees/side/gitdir").read_text() == f"{one}/side/.git\n"
+
+
+def test_git_entries_inside_the_session_mirror_are_not_worktrees(agent, pair):
+    """镜像里碰巧有个叫 .git 的文件：最后一遍照常做完（以前整遍失败）。"""
+    one, two = pair
+    assert delta.worktree_records([{"path": f".coreman-state/claude/{SID}/files/x/.git"}]) == []
+    entry = {
+        "path": f".coreman-state/claude/{SID}/files/x/.git",
+        "size": 2,
+        "hash": hashlib.sha256(b"x\n").hexdigest(),
+        "mode": 0o600,
+    }
+    transfer = str(uuid.uuid4())
+    export = call(agent, "export", "one", delta=True)["manifest"]
+    kw = {"transfer_id": transfer, "final": True, "delta": True, "state_mirror": True}
+    call(agent, "delta", "two", action="plan", manifest=[*export, entry], **kw)
+    stage = stage_of(agent, transfer)
+    for item in [*export, entry]:
+        target = stage / "files" / item["path"]
+        if "link" in item:
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source = one / item["path"]
+        target.write_bytes(source.read_bytes() if source.exists() else b"x\n")
+    applied = call(agent, "delta", "two", action="apply", **kw)
+    assert applied["success"] is True
+
+
+# ---- B6：partial 的语义、abort 与失败的 plan 不留暂存 ----
+
+
+def test_syncing_is_stamped_before_the_first_change(agent, pair, monkeypatch):
+    one, two = pair
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+    real = delta.open_parent
+    placed = []
+
+    def open_parent(root, parts, *, create=False, private=False):
+        if create:
+            placed.append(parts)
+            if len(placed) == 2:
+                raise OSError("synthetic failure after the first placement")
+        return real(root, parts, create=create, private=private)
+
+    monkeypatch.setattr(delta, "open_parent", open_parent)
+    with pytest.raises(OperationError):
+        call(agent, "delta", "two", action="apply", transfer_id=transfer, final=True, delta=True)
+    assert call(agent, "info", "two")["partial"] is True
+    assert sum((two / name).exists() for name in ("new.txt", "more.txt")) == 1
+
+
+def test_abort_and_a_failed_plan_leave_no_stage(agent, pair):
+    transfer, _, _ = plan(agent)
+    assert not no_stage(agent)
+    assert call(agent, "delta", "two", action="abort", transfer_id=transfer, delta=True) == {
+        "success": True,
+        "removed": True,
+    }
+    assert no_stage(agent)
+    with pytest.raises(OperationError):
+        call(
+            agent,
+            "delta",
+            "two",
+            action="plan",
+            transfer_id=str(uuid.uuid4()),
+            manifest=[{"path": "../x", "size": 1, "hash": "0" * 64, "mtime": 0}],
+            final=True,
+            delta=True,
+        )
+    assert no_stage(agent)
+
+
+# ---- B7：技能 ----
+
+
+def test_skills_edge_cases(agent, tmp_path, monkeypatch):
+    call(agent, "init", "two")
+    two = agent.root / "two"
+    (two / ".agents/skills/query").mkdir(parents=True)
+    (two / ".agents/skills/query/SKILL.md").write_text("# query\n")
+    asked = [
+        {"id": "1", "name": "query", "kind": "git"},
+        {"id": "2", "name": "docs", "kind": "mcp", "server": "docs-ab12cd34"},
+    ]
+    many = [{"id": str(i), "name": "query", "kind": "git"} for i in range(501)]
+    with pytest.raises(OperationError, match="技能列表无效"):
+        call(agent, "skills", "two", skills=many)
+    # .mcp.json 是链接：不跟过去读，MCP 型的不报，也不算错。
+    real = tmp_path / "real.json"
+    real.write_text(json.dumps({"mcpServers": {"docs-ab12cd34": {"url": "x"}}}))
+    (two / ".mcp.json").symlink_to(real)
+    assert call(agent, "skills", "two", skills=asked)["present"] == ["1"]
+    # 超过上限：同样。
+    (two / ".mcp.json").unlink()
+    (two / ".mcp.json").write_text(real.read_text())
+    monkeypatch.setattr(delta, "MCP_CONFIG_LIMIT", 8)
+    assert call(agent, "skills", "two", skills=asked)["present"] == ["1"]
+    # server 字段在、却是 null：不像样，整份拒绝（平台照旧全部重装）。
+    with pytest.raises(OperationError, match="技能列表无效"):
+        call(
+            agent,
+            "skills",
+            "two",
+            skills=[{"id": "3", "name": "docs", "kind": "mcp", "server": None}],
+        )
