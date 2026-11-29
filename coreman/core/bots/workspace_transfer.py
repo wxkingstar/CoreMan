@@ -646,8 +646,9 @@ async def copy_sessions(
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
 
     mirror_visible：目标看得到这份工作目录里的会话状态镜像（同一份目录，或镜像已随文件搬过去）。
-    这时先问源节点哪些会话的镜像与原生文件一致，这些不用再搬，直接算带到了：目标节点下一轮
-    开始前会从镜像恢复。
+    这时先问源节点哪些会话的镜像与原生文件一致，再问目标节点其中哪些它打得开（available），两边都
+    认可的不用再搬，直接算带到了：目标节点下一轮开始前会从镜像恢复。哪一端问不到或回得不像样，
+    一个都不跳过。
     carried：镜像随文件搬过去时，实际带到目标的会话（后端, 会话 id）；只有同时在这里的才跳过
     （节点会整个略过有问题的会话文件夹）。None 表示目标直接看得到源这份目录（同一份目录或共享盘）。
 
@@ -682,8 +683,31 @@ async def copy_sessions(
                     reported = status.get("current")
                     if not isinstance(reported, list):
                         raise ValueError("镜像状态无效")
+                    candidates = [
+                        sid
+                        for sid in wanted
+                        if sid in reported and (carried is None or (provider, sid) in carried)
+                    ]
+                    current: set[str] = set()
+                    if candidates:
+                        # 目标也要打得开这份镜像（共享盘上两台节点用户不同时打不开）：文件此时
+                        # 已落到目标，问它自己。
+                        answer = await call_agent(
+                            target,
+                            cipher,
+                            "session-mirror-status",
+                            {
+                                "working_dir": target_dir,
+                                "bot_id": str(bot.id),
+                                "sessions": candidates,
+                            },
+                        )
+                        readable = answer.get("available")
+                        if not isinstance(readable, list):
+                            raise ValueError("镜像状态无效")
+                        current = {sid for sid in candidates if sid in readable}
                 except (AgentError, ValueError) as exc:
-                    # 问不到、回得不像样：照旧逐个搬。
+                    # 哪一端问不到、回得不像样：一个都不跳过，照旧逐个搬。
                     log.warning(
                         "session_mirror_status_failed",
                         bot_id=str(bot.id),
@@ -691,11 +715,6 @@ async def copy_sessions(
                         **({"code": exc.code} if isinstance(exc, AgentError) else {}),
                     )
                 else:
-                    current = {
-                        sid
-                        for sid in reported
-                        if sid in wanted and (carried is None or (provider, sid) in carried)
-                    }
                     copied |= {uuid.UUID(sid) for sid in current}
                     wanted = [sid for sid in wanted if sid not in current]
             if not wanted or any(ping.get(SESSION_CAPABILITY[provider]) != 1 for ping in pings):

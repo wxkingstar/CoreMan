@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from coreman.core.db.models import Bot, ChatLog, InteractionState, RelayServer, User, UserIdentity
 from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
+from coreman.core.relay import agent_client
 from coreman.core.wecom.media import MediaFetcher
 from coreman.runtime.gateway_wecom.service import GatewayWecomService
 from coreman.runtime.gateway_wecom.ws_client import WsConfig
@@ -268,6 +269,8 @@ async def test_rate_limit_offer_and_switch(
     await db_session.commit()
 
     async def manage(configured, cipher, operation, payload=None):
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         return agents[configured.id].dispatch({"type": operation, **(payload or {})})
 
     monkeypatch.setattr(workspace_transfer, "call_agent", manage)

@@ -1772,7 +1772,9 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
 
     available：这个目录里有完整的镜像（有清单、没有未落好的一轮）。
     current：在此之上，镜像与本机的原生文件一致、镜像文件本身也完好（换机时会被带走），换走时不用再
-    逐个搬会话文件。available 只看清单与 turn.open：它不代表镜像文件完好，平台只据 current 行事。
+    逐个搬会话文件；本机没有这个会话的原生文件时，完好的镜像就算 current。OpenCode 的会话从不算
+    current。available 只看清单与 turn.open：它不代表镜像文件完好，平台只据 current 行事（目标节点的
+    available 用来确认它打得开这份镜像）。
     """
     current: list[str] = []
     available: list[str] = []
@@ -1808,9 +1810,17 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
         ):
             continue
         available.append(sid)
+        if agent.provider == "opencode":
+            # OpenCode 本机只有一个定长的绑定文件，比不出镜像是不是最后一轮之后的：这一版不跳过，
+            # 换机时照旧逐个搬（镜像照样随文件走，搬完绑定后用得上）。
+            continue
         try:
             found = agent.session_files(working_dir, sid, with_worktree=True, export=False)
             if found is None:
+                # 本机没有这个会话：完好的镜像就是这里唯一、也是最新的一份（如经镜像换过来、
+                # 还没聊过一轮），再换走时照样不用逐个搬。
+                if intact:
+                    current.append(sid)
                 continue
             bases, candidates = found
             native = {}
@@ -1833,12 +1843,7 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
             for item in manifest["files"]
             if not (item["area"] == "relay" and item["path"].endswith("/" + OPENCODE_EXPORT))
         }
-        # OpenCode 的会话在数据库里比不了大小：清单是本实例写的、之后没有新的一轮，就是一致的。
-        if (
-            intact
-            and native == listed
-            and (agent.provider != "opencode" or manifest.get("writer") == agent.relay_id)
-        ):
+        if intact and native == listed:
             current.append(sid)
     return result
 

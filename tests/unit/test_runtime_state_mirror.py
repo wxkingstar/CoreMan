@@ -477,9 +477,10 @@ def test_status_tells_current_mirrors_from_available_ones(tmp_path):
     assert result["success"] is True
     assert result["current"] == [current]
     assert result["available"] == [current, grown]
-    # 别的实例看得到这份目录：镜像可用，但它本机没有这些会话，谈不上一致。
+    # 别的实例看得到这份目录、本机没有这些会话：完好的镜像就是它那里唯一、也是最新的一份
+    # （如经镜像换过来、还没聊过一轮），算 current，再换走时照样不用逐个搬。
     other = state_mirror.status(b, "one", [current, grown, open_turn, missing])
-    assert other == {"current": [], "available": [current, grown]}
+    assert other == {"current": [current, grown], "available": [current, grown]}
     with pytest.raises(OperationError):
         a.dispatch(
             {
@@ -513,6 +514,28 @@ def test_status_does_not_call_a_session_current_when_its_mirror_file_is_damaged(
 
     assert result["current"] == [intact]
     assert broken in result["available"]
+
+
+def test_session_known_only_through_a_damaged_mirror_is_not_current(tmp_path):
+    """本机没有原生文件时只凭镜像本身：镜像文件坏了就不算 current。"""
+    a, b = two_instances(tmp_path)
+    sid = str(uuid.uuid4())
+    claude_session(a, sid)
+    state_mirror.mirror(a, "one", sid)
+    (folder_of(a, sid) / "files" / "project" / f"{sid}.jsonl").write_text("x")
+
+    assert state_mirror.status(b, "one", [sid]) == {"current": [], "available": [sid]}
+
+
+def test_opencode_sessions_are_never_reported_current(tmp_path, monkeypatch):
+    """OpenCode 的原生状态只有一个定长的绑定文件，比不出镜像是不是最新：只报 available。"""
+    a, b = opencode_pair(tmp_path, monkeypatch)
+    sid = str(uuid.uuid4())
+    bind_opencode(a, sid, "ses_abc1234567")
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+
+    assert state_mirror.status(a, "one", [sid]) == {"current": [], "available": [sid]}
+    assert state_mirror.status(b, "one", [sid]) == {"current": [], "available": [sid]}
 
 
 def test_ping_reports_whether_sessions_can_be_mirrored(tmp_path):
