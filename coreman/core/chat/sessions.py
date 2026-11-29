@@ -48,6 +48,8 @@ class SessionInfo:
     state_mirrored: bool = False
     # 只改绑定之后还没接过来：原生记录还在这个实例上（见 mark_rebound），开轮前要先接过来。
     rebound_from: Rebound | None = None
+    # 换到另一种底座后的首轮：开轮前为这个会话写好的接续摘要，代替原会话的对话原文。
+    handoff_summary: str | None = None
 
 
 # 沿革最多记这么多项：再往前的对话早已超出续接文本的长度上限。
@@ -94,6 +96,8 @@ async def get_or_create(
     notice = row.switch_notice if (fresh and row is not None) else None
     # 记号在这一轮把活跃时间刷新之前看：刷新之后它就作废了（见 rebound_of）。
     rebound = rebound_of(row) if fresh else None
+    # 接续摘要随会话走：续用旧会话时原样留着（作不作数见 handoff_of），换了新会话就清掉。
+    kept = row if (fresh and row is not None) else None
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
@@ -118,6 +122,8 @@ async def get_or_create(
                 "forked_from": forked,
                 "lineage": lineage,
                 "switch_notice": notice,
+                "handoff_summary": kept.handoff_summary if kept else None,
+                "handoff_summary_for": kept.handoff_summary_for if kept else None,
             },
         )
     )
@@ -132,6 +138,7 @@ async def get_or_create(
         notice,
         state_mirrored=bool(fresh and row is not None and row.mirrored_session_id == sid),
         rebound_from=rebound,
+        handoff_summary=handoff_of(kept),
     )
 
 
@@ -159,7 +166,7 @@ async def renew(
 async def settle_carry(
     session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
 ) -> None:
-    """换运行时后的首轮成功了：上下文已进了新会话，之后不再附续接。"""
+    """换运行时后的首轮成功了：上下文已进了新会话，之后不再附续接（接续摘要一并清掉）。"""
     await session.execute(
         update(ChatSession)
         .where(
@@ -167,7 +174,7 @@ async def settle_carry(
             ChatSession.session_key == session_key,
             ChatSession.relay_session_id == relay_session_id,
         )
-        .values(inherited_from=None)
+        .values(inherited_from=None, handoff_summary=None, handoff_summary_for=None)
     )
 
 
@@ -291,6 +298,9 @@ async def switch_to(
                 "lineage": [],
                 # 「已改用〈模型〉接着处理」说的是原来那个会话：换了会话就不说了。
                 "switch_notice": None,
+                # 接续摘要是给换底座后的首轮用的：指向别的会话就用不上了。
+                "handoff_summary": None,
+                "handoff_summary_for": None,
                 **kept,
             },
         )
@@ -461,6 +471,8 @@ async def detach(
     earlier = [item for item in (row.lineage or []) if item.get("id") != entry["id"]]
     row.lineage = [*earlier, entry][-LINEAGE_MAX:]
     row.relay_session_id = uuid.uuid4()
+    # 接续摘要是为上一次换底座写的：这里又换了一个新会话（底座没变），不再用它。
+    row.handoff_summary, row.handoff_summary_for = None, None
     await session.flush()
     return replace(
         info,
@@ -469,7 +481,69 @@ async def detach(
         lineage=tuple(uuid.UUID(item["id"]) for item in row.lineage),
         state_mirrored=False,
         rebound_from=None,
+        handoff_summary=None,
     )
+
+
+def handoff_target(row: ChatSession | None) -> uuid.UUID | None:
+    """这一行会话换到了另一种底座、还在等首轮的文字续接：返回被留在身后的那个 relay 会话
+    （沿革最后一项），接续摘要就是为它写的。其余情况返回 None：没换过、原生会话带过来了
+    （`inherited_from == relay_session_id`）、同一种底座之间没带过来（照旧带原文）、沿革记得
+    不像样。
+
+    摘要和「试过了」的记号都按这个值认：之后再换一次底座，沿革多出一项，为上一次写的自然对不上，
+    不用谁来清（包括不认识这两列的旧版本做的切换）。
+    """
+    if row is None or row.inherited_from is None or row.inherited_from == row.relay_session_id:
+        return None
+    lineage: list[Any] = list(row.lineage or [])
+    last = lineage[-1] if lineage else None
+    if not isinstance(last, dict) or last.get("backend") in (None, row.backend):
+        return None
+    try:
+        return uuid.UUID(str(last.get("id")))
+    except ValueError:
+        return None
+
+
+def handoff_tried(row: ChatSession | None) -> bool:
+    """这一次续接已经试过写摘要了（写成没写成都算）：不再试。"""
+    target = handoff_target(row)
+    return row is not None and target is not None and row.handoff_summary_for == target
+
+
+def handoff_of(row: ChatSession | None) -> str | None:
+    """这一行会话此刻该带给首轮的接续摘要；没有、或不是为这一次续接写的，返回 None。"""
+    if row is None or not handoff_tried(row):
+        return None
+    return row.handoff_summary or None
+
+
+async def note_handoff(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    target: uuid.UUID,
+    summary: str | None,
+) -> bool:
+    """记下为这个会话写好的接续摘要；`summary` 为 None 表示试过、没写成。`target` 是它为哪个
+    relay 会话写的（`handoff_target`）。会话键已经不指向 `relay_session_id`（等摘要的工夫被
+    换新、又换了一次运行时）就不写，返回 False。"""
+    result = cast(
+        CursorResult[Any],
+        await session.execute(
+            update(ChatSession)
+            .where(
+                ChatSession.bot_id == bot_id,
+                ChatSession.session_key == session_key,
+                ChatSession.relay_session_id == relay_session_id,
+            )
+            .values(handoff_summary=summary, handoff_summary_for=target)
+        ),
+    )
+    return bool(result.rowcount)
 
 
 async def list_for_bot(session: AsyncSession, bot_id: uuid.UUID) -> list[ChatSession]:

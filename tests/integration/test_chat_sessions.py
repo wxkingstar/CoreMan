@@ -737,3 +737,202 @@ async def test_choosing_the_current_session_while_a_turn_settles_it_does_not_bri
     row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
     # 已经接过来的会话不能又被记成「还在上一个实例上」：否则下一轮会拿旧文件盖掉新的。
     assert row is not None and sessions.rebound_of(row) is None, row.rebound_from
+
+
+# ---- 接续摘要：只对「换了底座、还在等首轮文字续接」的那一次作数 ----
+
+
+async def _handoff_turn(db_session: AsyncSession, bot: Bot, backend: str) -> sessions.SessionInfo:
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        backend=backend,
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    return info
+
+
+async def _handoff_row(db_session: AsyncSession, bot: Bot) -> ChatSession:
+    row = await db_session.get(ChatSession, (bot.id, "a"), populate_existing=True)
+    assert row is not None
+    return row
+
+
+async def test_handoff_summary_is_wanted_only_for_a_text_carry_across_backends(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    # 没换过运行时：不需要摘要。
+    assert sessions.handoff_target(await _handoff_row(db_session, bot)) is None
+    # 同一种底座、原生会话带过去了：原样续，不需要。
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep={first.relay_session_id})
+    await db_session.commit()
+    assert sessions.handoff_target(await _handoff_row(db_session, bot)) is None
+    # 同一种底座、没带过去：文字续接，但不是换底座，照旧带原文。
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert row.inherited_from == first.relay_session_id != row.relay_session_id
+    assert sessions.handoff_target(row) is None
+    # 换到另一种底座：要为被留在身后的那个 relay 会话（沿革最后一项）写摘要。
+    behind = row.relay_session_id
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert sessions.handoff_target(row) == behind
+    assert not sessions.handoff_tried(row) and sessions.handoff_of(row) is None
+    # 沿革里的记法不像样（缺底座、编号不是 UUID）：当作不需要，照旧带原文。
+    recorded = list(row.lineage)
+    for entry in ({"id": str(behind)}, {"id": "junk", "backend": "claude"}, "junk"):
+        row.lineage = [entry]  # type: ignore[list-item]
+        assert sessions.handoff_target(row) is None
+    row.lineage = recorded
+    # 首轮成功之后，同一种底座之间又换了一次、这回原生会话带过去了：沿革里还留着另一种底座的
+    # 旧项，但这一次是原样续（续接记着它自己），不需要。
+    current = row.relay_session_id
+    await sessions.settle_carry(
+        db_session, bot_id=bot.id, session_key="a", relay_session_id=current
+    )
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep={current})
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert row.inherited_from == row.relay_session_id == current
+    assert row.lineage[-1]["backend"] == "claude" != row.backend
+    assert sessions.handoff_target(row) is None
+
+
+async def test_handoff_summary_lives_from_the_first_turn_until_it_succeeds(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    sid, behind = row.relay_session_id, first.relay_session_id
+
+    async def note(summary: str | None, **changes: uuid.UUID) -> bool:
+        values = {"relay_session_id": sid, "target": behind} | changes
+        done = await sessions.note_handoff(
+            db_session, bot_id=bot.id, session_key="a", summary=summary, **values
+        )
+        await db_session.commit()
+        return done
+
+    # 会话键已经不指向这个 relay 会话（等摘要的工夫被换新了）：不写。
+    assert not await note("写晚了", relay_session_id=uuid.uuid4())
+    assert (await _handoff_row(db_session, bot)).handoff_summary_for is None
+    # 写成了：首轮带上；首轮没成功，下一轮仍带（不重写）。
+    assert await note("摘要一")
+    row = await _handoff_row(db_session, bot)
+    assert sessions.handoff_tried(row) and sessions.handoff_of(row) == "摘要一"
+    second = await _handoff_turn(db_session, bot, "codex")
+    assert second.relay_session_id == sid and second.handoff_summary == "摘要一"
+    assert (await _handoff_turn(db_session, bot, "codex")).handoff_summary == "摘要一"
+    # 首轮成功收尾：和续接记号一起清掉。
+    await sessions.settle_carry(db_session, bot_id=bot.id, session_key="a", relay_session_id=sid)
+    await db_session.commit()
+    assert (await _handoff_turn(db_session, bot, "codex")).handoff_summary is None
+    row = await _handoff_row(db_session, bot)
+    assert (row.handoff_summary, row.handoff_summary_for) == (None, None)
+
+
+async def test_failed_attempt_is_remembered_and_an_older_summary_never_counts(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    middle = row.relay_session_id
+    # 没写成（超时、内容不像摘要）：记下试过了，这一次续接不再试，首轮照旧带原文。
+    assert await sessions.note_handoff(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        relay_session_id=middle,
+        target=first.relay_session_id,
+        summary=None,
+    )
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert sessions.handoff_tried(row) and sessions.handoff_of(row) is None
+    assert (await _handoff_turn(db_session, bot, "codex")).handoff_summary is None
+    # 首轮还没成功又换了一次底座：上一次的记号（哪怕带着摘要）是为更早那个 relay 会话写的，
+    # 对这一次不作数——不用，也不算试过。
+    row = await _handoff_row(db_session, bot)
+    row.handoff_summary = "上一次的摘要"
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    assert sessions.handoff_target(row) == middle
+    assert not sessions.handoff_tried(row) and sessions.handoff_of(row) is None
+    assert (await _handoff_turn(db_session, bot, "claude")).handoff_summary is None
+
+
+async def test_handoff_summary_dies_with_the_session(db_session: AsyncSession) -> None:
+    """会话过期换新、指向历史会话、退回文字续接换新：摘要都作废，库里也不留着。"""
+    bot = await _bot(db_session)
+
+    async def carried() -> tuple[ChatSession, uuid.UUID]:
+        first = await _handoff_turn(db_session, bot, "claude")
+        await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+        await db_session.commit()
+        row = await _handoff_row(db_session, bot)
+        assert await sessions.note_handoff(
+            db_session,
+            bot_id=bot.id,
+            session_key="a",
+            relay_session_id=row.relay_session_id,
+            target=first.relay_session_id,
+            summary="摘要",
+        )
+        await db_session.commit()
+        return await _handoff_row(db_session, bot), first.relay_session_id
+
+    async def stored() -> tuple[str | None, uuid.UUID | None]:
+        row = await _handoff_row(db_session, bot)
+        return row.handoff_summary, row.handoff_summary_for
+
+    # 过期换新。
+    row, _ = await carried()
+    row.last_active_at = datetime.now(UTC) - timedelta(hours=100)
+    await db_session.commit()
+    renewed = await _handoff_turn(db_session, bot, "codex")
+    assert renewed.is_new and renewed.handoff_summary is None
+    assert await stored() == (None, None)
+    # 指向历史会话。
+    await sessions.clear(db_session, bot.id, "a")
+    row, _ = await carried()
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        relay_session_id=uuid.uuid4(),
+        backend="codex",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    assert await stored() == (None, None)
+    # 只改绑定之后接不过来、退回文字续接：换了新的 relay 会话，手上那份信息里的摘要也不能再用。
+    await sessions.clear(db_session, bot.id, "a")
+    row, _ = await carried()
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="a",
+        backend="codex",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    assert info.handoff_summary == "摘要"
+    detached = await sessions.detach(db_session, bot_id=bot.id, session_key="a", info=info)
+    await db_session.commit()
+    assert detached.relay_session_id != info.relay_session_id
+    assert detached.handoff_summary is None
+    assert await stored() == (None, None)
