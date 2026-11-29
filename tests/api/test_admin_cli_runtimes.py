@@ -359,3 +359,58 @@ async def test_queue_commands(cli, db_session):  # noqa: F811
     assert code == 0, err
     worker = await db_session.get(ProcessInstance, "worker-a:h:2:1", populate_existing=True)
     assert worker.drain_requested_at is not None
+
+
+async def test_evacuate_previews_and_then_queues_one_job_per_employee(cli, db_session):  # noqa: F811
+    from tests.integration.auto_switch_helpers import other_relay
+    from tests.integration.evacuate_helpers import crew, switch_tasks
+
+    await crew(db_session, 2)
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await add_user(db_session, "bob")
+    await add_user(db_session, "ops", "platform_admin")
+
+    code, _, err = await cli("runtimes", "evacuate", "node-1", "--dry-run", "--as", "bob")
+    assert code == 1 and err.strip()
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--dry-run", "--as", "ops")
+    assert code == 0, err
+    lines = out.strip().splitlines()
+    assert "演示00" in lines[1] and "node-1 / claude" in lines[1] and "会换到" in lines[1]
+    assert "第 3 层 node-2 / claude" in lines[1]
+    assert "合计：会换到 2" in out and "这是预览" in out
+    assert await switch_tasks(db_session) == []
+
+    # 不带 --dry-run 要 --yes。
+    code, _, err = await cli("runtimes", "evacuate", "node-1", "--as", "ops")
+    assert code == 1 and "--yes" in err
+    assert await switch_tasks(db_session) == []
+    code, out, err = await cli(
+        "runtimes", "evacuate", "node-1", "--provider", "codex", "--yes", "--as", "ops"
+    )
+    assert code == 0 and "没有要迁的 AI 员工" in out, err
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--yes", "--json", "--as", "ops")
+    assert code == 0, err
+    data = json.loads(out)
+    assert data["counts"] == {"queued": 2} and data["dry_run"] is False
+    queued = await switch_tasks(db_session)
+    assert [item["task_id"] for item in data["items"]] == [t.id for t in queued]
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--yes", "--as", "ops")
+    assert code == 0 and "合计：跳过 2" in out and "已有切换" in out, err
+
+
+async def test_evacuate_to_another_backend_needs_the_flag(cli, db_session):  # noqa: F811
+    from tests.integration.auto_switch_helpers import other_relay
+    from tests.integration.evacuate_helpers import crew
+
+    await crew(db_session)
+    await other_relay(db_session, "node-2", "codex")
+    await db_session.commit()
+    await add_user(db_session, "ops", "platform_admin")
+
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--dry-run", "--as", "ops")
+    assert code == 0 and "没有可去的运行时" in out and "--cross-backend" in out, err
+    code, out, err = await cli(
+        "runtimes", "evacuate", "node-1", "--dry-run", "--cross-backend", "--as", "ops"
+    )
+    assert code == 0 and "node-2 / codex" in out and "会换到 1" in out, err

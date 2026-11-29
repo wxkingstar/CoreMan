@@ -59,6 +59,7 @@ from coreman.api.routers import (
     relay_agent,
     relay_servers,
     runtime,
+    runtime_evacuate,
     runtime_nodes,
     runtime_protocol,
     runtime_seats,
@@ -219,6 +220,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(runtime_nodes.router)
     app.include_router(runtime_protocol.router)
     app.include_router(runtime_seats.router)
+    app.include_router(runtime_evacuate.router)
     app.include_router(feishu_personal.router)
     app.include_router(feishu_docs.router)
     app.include_router(feishu_apps.router)
