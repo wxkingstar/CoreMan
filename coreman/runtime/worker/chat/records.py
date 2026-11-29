@@ -6,6 +6,7 @@ import uuid
 from datetime import UTC, datetime
 
 from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
+from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.card_replies import is_click
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.content import BuiltContent
@@ -23,6 +24,7 @@ def log_entry(
     relay_session_id: uuid.UUID | None = None,
     response_content: str | None = None,
     tools_used: list[str] | None = None,
+    tool_trace: list[dict[str, str]] | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
     usage: UsageEvent | None = None,
@@ -69,6 +71,8 @@ def log_entry(
         file_info=content.file_info if content else None,
         response_content=ctx.redact(response_content),
         tools_used=list(tools_used or []),
+        # 个人助理的对话内容是封存的，这一列不在封存范围里：助理的轨迹不记。
+        tool_trace=None if is_assistant(intake.bot) else (list(tool_trace or []) or None),
         error_code=error_code,
         error_message=error_message,
         latency_ms=int((now - request_at).total_seconds() * 1000) if finished else None,

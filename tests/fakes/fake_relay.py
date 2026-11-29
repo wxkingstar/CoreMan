@@ -64,16 +64,16 @@ def _think(t: str) -> str:
     return _chunk({"role": "assistant", "content": None, "thinking": t})
 
 
-def _tool(name: str, tid: str, args: str = "") -> str:
-    return _chunk(
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [
-                {"id": tid, "type": "function", "function": {"name": name, "arguments": args}}
-            ],
-        }
-    )
+def _tool(name: str, tid: str, args: str = "", target: str = "") -> str:
+    call: dict[str, Any] = {
+        "id": tid,
+        "type": "function",
+        "function": {"name": name, "arguments": args},
+    }
+    if target:
+        # 驱动直接给的操作对象（`tool_trace_v1`）。
+        call["x_target"] = target
+    return _chunk({"role": "assistant", "content": None, "tool_calls": [call]})
 
 
 def _normal(*, actual_model: str | None = None) -> list[str]:
@@ -101,6 +101,17 @@ SCENARIOS: dict[str, Callable[[], list[str]]] = {
         ": ping\n\n",
         _tool("Bash", "t1"),
         _tool("Read", "t2"),
+        FINISH,
+        _chunk(None, usage=USAGE),
+        DONE,
+    ],
+    # 带操作对象的工具调用：驱动直接给的、参数里带的、什么都没有的各一个。
+    "tool_trace": lambda: [
+        _text("我看一下"),
+        _tool("Read", "t1", target="docs/guide.md"),
+        _tool("Bash", "t2", '{"command":"npm test","description":"跑测试"}'),
+        _tool("update_plan", "t3", '{"items":[]}'),
+        _text("好了"),
         FINISH,
         _chunk(None, usage=USAGE),
         DONE,
@@ -269,6 +280,19 @@ def _leaked_credential_frames(body: dict[str, Any]) -> list[str]:
     ]
 
 
+def _leaked_tool_frames(body: dict[str, Any]) -> list[str]:
+    """模型把机器人配置的密钥写进了命令里。"""
+    key = (body.get("env_vars") or {}).get("MY_API_KEY", "")
+    command = f"curl -H 'X-Api-Key: {key}' https://erp.example/orders"
+    return [
+        _tool("Bash", "t1", json.dumps({"command": command})),
+        _text("查到了"),
+        FINISH,
+        _chunk(None, usage=USAGE),
+        DONE,
+    ]
+
+
 def _leaked_personal_frames(body: dict[str, Any]) -> list[str]:
     """模型把本轮注入的个人凭证原样打了出来（键名不含 token/password 等标记）。"""
     value = (body.get("env_vars") or {}).get("DEMO_PIN", "")
@@ -332,6 +356,8 @@ class FakeRelay:
             frames = _leaked_credential_frames(body)
         elif self.scenario == "leaks_personal":
             frames = _leaked_personal_frames(body)
+        elif self.scenario == "leaks_in_tool":
+            frames = _leaked_tool_frames(body)
         elif self.scenario in NODE_ERRORS:
             frames = [_text("半截")]
         else:

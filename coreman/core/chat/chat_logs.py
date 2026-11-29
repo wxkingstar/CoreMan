@@ -75,6 +75,7 @@ class ChatLogEntry:
     file_info: dict[str, Any] | None = None
     response_content: str | None = None
     tools_used: list[str] = field(default_factory=list)
+    tool_trace: list[dict[str, str]] | None = None
     error_code: str | None = None
     error_message: str | None = None
     latency_ms: int | None = None

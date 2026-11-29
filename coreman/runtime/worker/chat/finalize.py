@@ -354,6 +354,7 @@ class FinalizeStage(ChatStageBase):
                     relay_session_id=pre.info.relay_session_id,
                     response_content=verdict.final_text,
                     tools_used=out.tools,
+                    tool_trace=out.tool_trace,
                 )
                 # 协作 helper 的回答只是交给平台解析的 JSON；子任务、静默的业务系统任务是完整的
                 # 一轮，用量照常记。
@@ -367,6 +368,7 @@ class FinalizeStage(ChatStageBase):
                     relay_session_id=pre.info.relay_session_id,
                     response_content=verdict.final_text,
                     tools_used=out.tools,
+                    tool_trace=out.tool_trace,
                     error_code=verdict.error_code,
                     error_message=verdict.error_message,
                     usage=out.usage,
