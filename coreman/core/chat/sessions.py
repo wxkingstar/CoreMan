@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
@@ -17,6 +17,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import ChatSession
+
+
+@dataclass(frozen=True)
+class Rebound:
+    """只改绑定之后，一个 relay 会话的原生记录还留在哪：上一个实例，和它那边的工作目录。"""
+
+    relay_id: uuid.UUID
+    directory: str
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,8 @@ class SessionInfo:
     switch_notice: str | None = None
     # 这个 relay 会话的上一轮由节点确认做了状态镜像（见 note_state_mirror）。
     state_mirrored: bool = False
+    # 只改绑定之后还没接过来：原生记录还在这个实例上（见 mark_rebound），开轮前要先接过来。
+    rebound_from: Rebound | None = None
 
 
 # 沿革最多记这么多项：再往前的对话早已超出续接文本的长度上限。
@@ -119,6 +129,7 @@ async def get_or_create(
         tuple(uuid.UUID(item["id"]) for item in lineage),
         notice,
         state_mirrored=bool(fresh and row is not None and row.mirrored_session_id == sid),
+        rebound_from=rebound_of(row) if fresh else None,
     )
 
 
@@ -308,6 +319,97 @@ async def carry_over(
         row.lineage = [*earlier, entry][-LINEAGE_MAX:]
         row.relay_session_id = uuid.uuid4()
         row.backend = backend
+
+
+def rebound_of(row: ChatSession | None) -> Rebound | None:
+    """这一行会话「原生记录还在上一个实例上」的记号。没有记、记的不是它现在这个 relay 会话
+    （会话换新之后旧记号自然对不上）、或记得不像样，都返回 None。"""
+    note = row.rebound_from if row is not None else None
+    if row is None or not isinstance(note, dict):
+        return None
+    if note.get("session") != str(row.relay_session_id):
+        return None
+    try:
+        return Rebound(uuid.UUID(str(note["relay"])), str(note["dir"]))
+    except (KeyError, ValueError):
+        return None
+
+
+async def rebound_for(
+    session: AsyncSession, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
+) -> Rebound | None:
+    """同 `rebound_of`，按会话键现查一次：给不经 `get_or_create`、自己指定 relay 会话的入口用。
+    会话键现在指的不是这个 relay 会话时返回 None。"""
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None or row.relay_session_id != relay_session_id:
+        return None
+    return rebound_of(row)
+
+
+async def mark_rebound(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    *,
+    relay_sessions: set[uuid.UUID],
+    relay_id: uuid.UUID,
+    directory: str,
+) -> None:
+    """只改绑定之后：这些 relay 会话的原生记录还在 `relay_id` 那个实例上（它那边的工作目录是
+    `directory`），各自在新实例上的第一轮开轮前再接过来。
+
+    已经记着更早一个实例的不改：连着改绑两次、中间没聊过的会话，原生记录仍在最初那个实例上。
+    """
+    for row in await list_for_bot(session, bot_id):
+        if row.relay_session_id in relay_sessions and rebound_of(row) is None:
+            row.rebound_from = {
+                "session": str(row.relay_session_id),
+                "relay": str(relay_id),
+                "dir": directory,
+            }
+    await session.flush()
+
+
+async def settle_rebound(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
+) -> None:
+    """这个 relay 会话的原生记录已经在员工现在的实例上了：去掉「还在上一个实例上」的记号。"""
+    await session.execute(
+        update(ChatSession)
+        .where(
+            ChatSession.bot_id == bot_id,
+            ChatSession.session_key == session_key,
+            ChatSession.relay_session_id == relay_session_id,
+        )
+        .values(rebound_from=None)
+    )
+
+
+async def detach(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, info: SessionInfo
+) -> SessionInfo:
+    """这个会话键离开 `info` 里的 relay 会话、换一个新的：原会话记进沿革，首轮带上原对话。
+    与 `carry_over` 对带不过去的会话做的一样，只动这一个会话键。
+
+    只改绑定之后原生记录接不过来时用（上一个实例连不上、它的后台任务还在写这个会话）：现在的
+    实例不能续同一个会话，退回文字续接。会话键已经不指向 `info` 里那个会话时什么都不做。
+    """
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None or row.relay_session_id != info.relay_session_id:
+        return info
+    row.inherited_from = row.inherited_from or row.relay_session_id
+    entry = {"id": str(row.relay_session_id), "backend": row.backend}
+    earlier = [item for item in (row.lineage or []) if item.get("id") != entry["id"]]
+    row.lineage = [*earlier, entry][-LINEAGE_MAX:]
+    row.relay_session_id = uuid.uuid4()
+    await session.flush()
+    return replace(
+        info,
+        relay_session_id=row.relay_session_id,
+        inherited_from=row.inherited_from,
+        lineage=tuple(uuid.UUID(item["id"]) for item in row.lineage),
+        state_mirrored=False,
+        rebound_from=None,
+    )
 
 
 async def list_for_bot(session: AsyncSession, bot_id: uuid.UUID) -> list[ChatSession]:
