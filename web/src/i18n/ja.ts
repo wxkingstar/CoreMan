@@ -715,7 +715,7 @@ export default {
     skills: "スキル管理",
     skillApprovals: "スキル承認",
     credentials: "API と署名鍵",
-    home: 'ワークスペース', bots: 'AI スタッフ', relays: 'ランタイム管理', users: 'チームとユーザー', apps: 'プラットフォームアプリ',
+    home: 'ワークスペース', bots: 'AI スタッフ', relays: 'ランタイム管理', autoSwitch: '自動切り替え記録', users: 'チームとユーザー', apps: 'プラットフォームアプリ',
     cron: '定期タスク', announcements: 'お知らせ', batches: "一括タスク", workTasks: 'タスク', chatLogs: '会話ログ', statistics: '利用統計',
     approvals: '承認', systems: '業務システム', runtime: '稼働状況', audit: '監査ログ', settings: '設定',
   },

@@ -713,7 +713,7 @@ export default {
     skills: "技能管理",
     skillApprovals: "技能审批",
     credentials: "接口与密钥",
-    home: '工作台', bots: 'AI 员工', relays: '运行时管理', users: '团队与用户', apps: '平台应用',
+    home: '工作台', bots: 'AI 员工', relays: '运行时管理', autoSwitch: '自动切换记录', users: '团队与用户', apps: '平台应用',
     cron: '定时任务', announcements: '公告', batches: "批量任务", workTasks: '任务', chatLogs: '对话记录', statistics: '使用统计',
     approvals: '审批', systems: '业务系统', runtime: '平台运行状态', audit: '审计日志', settings: '设置',
   },

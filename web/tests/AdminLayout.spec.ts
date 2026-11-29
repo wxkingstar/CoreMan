@@ -47,6 +47,22 @@ describe('AdminLayout menu', () => {
     expect(entry?.roles).toEqual(['ai_committee', 'platform_admin'])
   })
 
+  // 自动切换记录紧跟在运行时管理后面，只给能读记录的两种角色。
+  it('lists the automatic switching log after runtime management for managers only', () => {
+    const label = i18n.global.t('menu.autoSwitch')
+    for (const role of ['ai_committee', 'platform_admin']) {
+      const labels = mountAs(role).findAll('.el-menu-item').map((el) => el.text())
+      const runtimes = labels.indexOf(i18n.global.t('menu.relays'))
+      expect(runtimes).toBeGreaterThanOrEqual(0)
+      expect(labels[runtimes + 1]).toBe(label)
+    }
+    expect(mountAs('member').text()).not.toContain(label)
+    expect(mountAs('team_lead').text()).not.toContain(label)
+    const entry = MENU.find((m) => m.key === 'autoSwitch')
+    expect(entry?.path).toBe('/auto-switch')
+    expect(entry?.roles).toEqual(['ai_committee', 'platform_admin'])
+  })
+
   it('lists My WeCom next to My Feishu for every signed-in user', () => {
     const labels = mountAs('member').findAll('.el-menu-item').map((el) => el.text())
     const feishu = labels.indexOf(i18n.global.t('menu.myFeishu'))

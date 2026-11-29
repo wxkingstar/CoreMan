@@ -43,6 +43,12 @@ export const router = createRouter({
         { path: 'bots/:id', name: 'bot-detail', component: () => import('@/views/BotDetailView.vue') },
         { path: 'relays', redirect: '/runtimes' },
         { path: 'runtimes', name: 'relays', component: () => import('@/views/RuntimeNodesView.vue') },
+        {
+          path: 'auto-switch',
+          name: 'auto-switch',
+          component: () => import('@/views/AutoSwitchEventsView.vue'),
+          meta: { roles: ['ai_committee', 'platform_admin'] },
+        },
         { path: 'skills', name: 'skills', component: () => import('@/views/SkillsView.vue') },
         { path: 'skill-approvals', name: 'skill-approvals', component: () => import('@/views/SkillApprovalsView.vue'), meta: { roles: ['ai_committee', 'platform_admin'] } },
         { path: 'cron', name: 'cron', component: () => import('@/views/CronView.vue') },
