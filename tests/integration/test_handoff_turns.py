@@ -15,18 +15,15 @@ from coreman.core.chat import sessions
 from coreman.core.db.models import Bot, ChatLog, ChatSession
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from tests.fakes.fake_relay import FakeRelay
-from tests.integration.handoff_helpers import SUMMARY, StubSummarizer
+from tests.integration.handoff_helpers import (
+    SUMMARY,
+    StubSummarizer,
+    fresh_breaker,  # noqa: F401  fixture
+)
 from tests.integration.test_chat_handler import chat_task, seed_bot
 from tests.integration.worker_helpers import build_ctx
 
 QUESTIONS = ("第一问", "第二问", "第三问", "第四问")
-
-
-@pytest.fixture(autouse=True)
-def _fresh_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
-    from coreman.core.chat import handoff
-
-    monkeypatch.setattr(handoff, "_paused_until", 0.0)
 
 
 async def run(  # type: ignore[no-untyped-def]

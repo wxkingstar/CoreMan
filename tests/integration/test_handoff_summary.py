@@ -20,18 +20,11 @@ from tests.integration.handoff_helpers import (
     THREE_TURNS,
     StubSummarizer,
     add_turns,
+    fresh_breaker,  # noqa: F401  fixture
     moved_to,
 )
 
 JWT = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ6cyJ9.c2lnbmF0dXJl"
-
-
-@pytest.fixture(autouse=True)
-def _fresh_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """「接口刚出过问题，暂时不问」是进程里的状态：每条用例从没出过问题开始。"""
-    from coreman.core.chat import handoff
-
-    monkeypatch.setattr(handoff, "_paused_until", 0.0, raising=False)
 
 
 async def _bot(session: AsyncSession) -> Bot:
@@ -208,6 +201,64 @@ async def test_sessions_that_do_not_qualify_are_marked_and_keep_the_raw_text_car
     row = await _row(db_session, bot)
     assert row.handoff_summary is None and row.handoff_summary_for == old
     assert sessions.handoff_tried(row) and await _ensure(db_engine, stub, bot) == "none"
+
+
+@pytest.mark.parametrize(
+    ("field", "tool"),
+    [
+        ("tool_trace", "mcp__coreman_feishu_personal__feishu_mail_get"),
+        ("tools_used", "mcp__coreman_feishu_personal__feishu_calendar_list"),
+        # OpenCode 给 MCP 工具起名是「服务名_工具名」。
+        ("tool_trace", "coreman_feishu_personal_feishu_doc_read"),
+        ("tools_used", "mcp__coreman_wecom_personal__wecom_doc_read"),
+    ],
+)
+async def test_sessions_that_used_the_owners_personal_tools_are_never_sent(
+    db_engine: AsyncEngine, db_session: AsyncSession, field: str, tool: str
+) -> None:
+    """用过本人的飞书 / 企微个人工具的轮次里有本人的邮件、文档、日程：整段都不发给摘要模型。"""
+    bot = await _bot(db_session)
+    sid = await _session(db_session, bot, "a")
+    await add_turns(db_session, bot, "a", sid, THREE_TURNS)
+    value: Any = [{"tool": tool, "target": ""}] if field == "tool_trace" else [tool]
+    await add_turns(
+        db_session,
+        bot,
+        "a",
+        sid,
+        [("看下我的邮件", "有三封")],
+        start=datetime.now(UTC),
+        **{field: value},
+    )
+    old, _ = await moved_to(db_session, bot, "a", "codex")
+    stub = StubSummarizer()
+
+    assert await _ensure(db_engine, stub, bot) == "skipped"
+
+    assert stub.transcripts == []
+    row = await _row(db_session, bot)
+    assert row.handoff_summary is None and row.handoff_summary_for == old
+
+
+async def test_other_mcp_tools_do_not_stop_the_summary(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot = await _bot(db_session)
+    sid = await _session(db_session, bot, "a")
+    await add_turns(
+        db_session,
+        bot,
+        "a",
+        sid,
+        THREE_TURNS,
+        tool_trace=[{"tool": "mcp__coreman_collaboration__search_collaborators", "target": ""}],
+        tools_used=["mcp__coreman_collaboration__search_collaborators"],
+    )
+    await moved_to(db_session, bot, "a", "codex")
+    stub = StubSummarizer()
+
+    assert await _ensure(db_engine, stub, bot) == "written"
+    assert len(stub.transcripts) == 1
 
 
 @pytest.mark.parametrize("case", ["error", "empty", "timeout"])

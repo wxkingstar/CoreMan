@@ -530,7 +530,7 @@ async def note_handoff(
 ) -> bool:
     """记下为这个会话写好的接续摘要；`summary` 为 None 表示试过、没写成。`target` 是它为哪个
     relay 会话写的（`handoff_target`）。会话键已经不指向 `relay_session_id`（等摘要的工夫被
-    换新、又换了一次运行时）就不写，返回 False。"""
+    换新、又换了一次运行时）、或这一次续接已经记过（先写上的作数）就不写，返回 False。"""
     result = cast(
         CursorResult[Any],
         await session.execute(
@@ -539,6 +539,8 @@ async def note_handoff(
                 ChatSession.bot_id == bot_id,
                 ChatSession.session_key == session_key,
                 ChatSession.relay_session_id == relay_session_id,
+                # 先写上的作数：同一次续接晚到的一次（尤其是没写成的）抹不掉已经写好的摘要。
+                ChatSession.handoff_summary_for.is_distinct_from(target),
             )
             .values(handoff_summary=summary, handoff_summary_for=target)
         ),

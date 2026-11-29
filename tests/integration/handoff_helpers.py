@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat import sessions
@@ -29,6 +30,17 @@ THREE_TURNS = [
     ("重点写升级步骤", "明白，升级步骤单独成节"),
     ("记得用中文", "已经改成中文"),
 ]
+
+
+@pytest.fixture(autouse=True)
+def fresh_breaker(monkeypatch: pytest.MonkeyPatch) -> None:
+    """「接口刚出过问题，暂时不问」是进程里的状态：每条用例从没出过问题开始。
+
+    用到接续摘要的用例文件都要导入它（autouse，导入即生效），免得被前面文件里失败过的用例
+    暂停住。"""
+    from coreman.core.chat import handoff
+
+    monkeypatch.setattr(handoff, "_paused_until", 0.0)
 
 
 class StubSummarizer:

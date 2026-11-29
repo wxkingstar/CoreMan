@@ -31,6 +31,7 @@ from coreman.core.chat.session_carry import clip
 from coreman.core.config import Settings
 from coreman.core.db.models import CHAT_LOG_RUNNING, Bot, ChatLog, ChatSession
 from coreman.core.logging import get_logger
+from coreman.core.prompting.sanitize import sanitize_user_input
 
 log = get_logger(__name__)
 
@@ -155,9 +156,20 @@ _paused_until = 0.0
 
 # 返回的摘要里不能留着会被当成本轮块边界的写法。
 _MARKERS = re.compile(
-    r"</?\s*(?:handoff_summary|previous_conversation)\s*>|\[/?SYS_[A-Z]+:[^\]\n]*\]",
+    r"<\s*/?\s*(?:handoff_summary|previous_conversation)\b[^>]*>|\[/?SYS_[A-Z]+:[^\]\n]*\]",
     re.IGNORECASE,
 )
+# 本人的飞书 / 企微个人工具（各驱动按这两个服务名挂上）：工具名是「mcp__服务名__工具名」，
+# OpenCode 是「服务名_工具名」。用过它们的轮次里有本人的邮件、文档、日程等内容。
+PERSONAL_TOOL_SERVERS = ("coreman_feishu_personal", "coreman_wecom_personal")
+
+
+def _used_personal_tools(row: ChatLog) -> bool:
+    names = list(row.tools_used or [])
+    for call in row.tool_trace or []:
+        if isinstance(call, dict) and isinstance(call.get("tool"), str):
+            names.append(call["tool"])
+    return any(name.removeprefix("mcp__").startswith(PERSONAL_TOOL_SERVERS) for name in names)
 
 
 def _turn(row: ChatLog) -> str:
@@ -178,9 +190,11 @@ def _turn(row: ChatLog) -> str:
 async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
     """这个会话交给摘要模型的记录：沿革里各个 relay 会话的轮次，按时间顺序，超长丢最早的。
 
-    轮次不足 MIN_TURNS、或其中有只给本人看的轮次（挂了本人工具的私聊、单人群、助理调度来的一轮）
-    时返回 None：这个会话不生成摘要，照旧带原文。调用方保证不是个人助理的会话（助理的正文在库里
-    是密文，这里不还原、也不该读）。
+    以下情况返回 None（这个会话不生成摘要，什么也不发出去，照旧带原文）：取到的轮次不足
+    MIN_TURNS；或其中任何一轮是只给本人看的（`private`：挂了本人工具的私聊、单人群、助理调度来的
+    一轮）；或任何一轮用过本人的飞书 / 企微个人工具（`tools_used` 或工具轨迹里有
+    PERSONAL_TOOL_SERVERS 的工具）。调用方保证不是个人助理的会话（助理的正文在库里是密文，这里
+    不还原、也不该读）。
     """
     ids = [row.relay_session_id]
     for entry in row.lineage or []:
@@ -201,7 +215,7 @@ async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
             .limit(MAX_TURNS)
         )
     ).all()
-    if any(item.private for item in logs):
+    if any(item.private or _used_personal_tools(item) for item in logs):
         return None
     turns: list[str] = []
     total = 0
@@ -216,17 +230,20 @@ async def transcript(session: AsyncSession, row: ChatSession) -> str | None:
     if len(turns) < MIN_TURNS:
         return None
     body = "\n\n".join(f"【第 {n} 轮】\n{text}" for n, text in enumerate(reversed(turns), 1))
-    # 各轮入库时已按当轮的凭据过滤过；整份发出去之前再过一遍闸门。
+    # 各轮入库时已按当轮的凭据过滤过；整份发出去之前再过一遍闸门。这一遍只有按写法认的规则
+    # （手上没有各轮当时的凭据原值）。
     return redaction.redact(body, frozenset())
 
 
 def clean(summary: str | None) -> str | None:
     """把接口返回的内容收拾成能放进提示词的摘要；不像一份摘要的返回 None。
 
-    它是外部接口写的，依据的又是对话里谁都能写进去的文字：过出站闸门，去掉会被当成本轮块边界
-    的标签，限长；六个小节凑不够的不用。
+    它是外部接口写的，依据的又是对话里谁都能写进去的文字：过出站闸门（只有按写法认的规则，没有
+    凭据原值），按用户输入的规矩去掉冒充平台身份标签的行（含全角、零宽字符等变体），再去掉会被
+    当成本轮块边界的标签，限长；六个小节凑不够的不用。
     """
-    text = _MARKERS.sub("", redaction.redact((summary or "").strip(), frozenset()) or "")
+    redacted = redaction.redact((summary or "").strip(), frozenset()) or ""
+    text = _MARKERS.sub("", sanitize_user_input(redacted))
     if not usable(text):
         return None
     return clip(text, MAX_SUMMARY)
@@ -253,7 +270,7 @@ async def ensure(
     - `failed`：接口没给出回答；记下试过了，并暂停 BREAK_SECONDS。
     - `unusable`：接口的回答不像一份摘要；记下试过了。
     - `written`：写成了。
-    - `stale`：等的工夫会话键换了 relay 会话，没写。
+    - `stale`：等的工夫会话键换了 relay 会话，或这一次续接已经被别处先记上了，没写。
     """
     global _paused_until
     if _clock() < _paused_until:

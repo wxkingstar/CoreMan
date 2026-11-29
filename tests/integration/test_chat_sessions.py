@@ -841,6 +841,30 @@ async def test_handoff_summary_lives_from_the_first_turn_until_it_succeeds(
     assert (row.handoff_summary, row.handoff_summary_for) == (None, None)
 
 
+async def test_first_note_for_a_handoff_wins(db_session: AsyncSession) -> None:
+    """同一次续接有两处同时在写（一处写成了、另一处晚一步没写成）：先写上的作数，晚到的「没写成」
+    抹不掉已经写好的摘要。"""
+    bot = await _bot(db_session)
+    first = await _handoff_turn(db_session, bot, "claude")
+    await sessions.carry_over(db_session, bot.id, backend="codex", keep=set())
+    await db_session.commit()
+    row = await _handoff_row(db_session, bot)
+    values = {
+        "bot_id": bot.id,
+        "session_key": "a",
+        "relay_session_id": row.relay_session_id,
+        "target": first.relay_session_id,
+    }
+
+    assert await sessions.note_handoff(db_session, summary="摘要一", **values)
+    await db_session.commit()
+    assert not await sessions.note_handoff(db_session, summary=None, **values)
+    await db_session.commit()
+
+    row = await _handoff_row(db_session, bot)
+    assert sessions.handoff_of(row) == "摘要一"
+
+
 async def test_failed_attempt_is_remembered_and_an_older_summary_never_counts(
     db_session: AsyncSession,
 ) -> None:
