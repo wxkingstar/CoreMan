@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from typing import Any, Protocol
 
@@ -75,26 +76,29 @@ class ChatCompletionsSummarizer:
             ],
         }
         # 不跟跳转（httpx 默认如此）：密钥只发给配置的那个地址。
+        # httpx 的超时是每次操作各算各的，对方每隔一会儿滴一个字节就能无限拖下去：整个请求
+        # 连同流式读取一起再套一个总时限。
         client = self._http or httpx.AsyncClient(timeout=TIMEOUT_SECONDS)
         try:
-            async with client.stream(
-                "POST",
-                self._url,
-                json=body,
-                headers={"Authorization": f"Bearer {self._key}"},
-                timeout=TIMEOUT_SECONDS,
-            ) as response:
-                if response.status_code != 200:
-                    log.info("handoff_summary_http_error", status=response.status_code)
-                    return None
-                raw = bytearray()
-                async for chunk in response.aiter_bytes():
-                    raw += chunk
-                    if len(raw) > MAX_RESPONSE_BYTES:
-                        log.info("handoff_summary_reply_too_large")
+            async with asyncio.timeout(TIMEOUT_SECONDS):
+                async with client.stream(
+                    "POST",
+                    self._url,
+                    json=body,
+                    headers={"Authorization": f"Bearer {self._key}"},
+                    timeout=TIMEOUT_SECONDS,
+                ) as response:
+                    if response.status_code != 200:
+                        log.info("handoff_summary_http_error", status=response.status_code)
                         return None
+                    raw = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        raw += chunk
+                        if len(raw) > MAX_RESPONSE_BYTES:
+                            log.info("handoff_summary_reply_too_large")
+                            return None
             data: Any = json.loads(raw)
-        except (httpx.HTTPError, ValueError) as exc:
+        except (httpx.HTTPError, ValueError, RecursionError, TimeoutError) as exc:
             log.info("handoff_summary_request_failed", error=type(exc).__name__)
             return None
         finally:

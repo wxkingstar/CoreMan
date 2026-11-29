@@ -283,7 +283,7 @@ def _leaked_credential_frames(body: dict[str, Any]) -> list[str]:
 def _leaked_tool_frames(body: dict[str, Any]) -> list[str]:
     """模型把机器人配置的密钥写进了命令里。"""
     key = (body.get("env_vars") or {}).get("MY_API_KEY", "")
-    command = f"curl -H 'X-Api-Key: {key}' https://erp.example/orders"
+    command = f"curl -H 'X-Api-Key: {key}' https://api.example.com/orders"
     return [
         _tool("Bash", "t1", json.dumps({"command": command})),
         _text("查到了"),

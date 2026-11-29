@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import uuid
 from typing import Literal
@@ -1049,6 +1050,8 @@ async def test_tool_trace_goes_through_the_outbound_gate(
     await run(db_engine, await chat_task(db_session, bot, "查订单"), fake)
     assert fake.requests[0]["env_vars"]["MY_API_KEY"] == "bot-level-secret-value"
     log = (await db_session.execute(select(ChatLog))).scalar_one()
-    assert log.tool_trace == [
-        {"tool": "Bash", "target": f"curl -H 'X-Api-Key: {PLACEHOLDER}' https://erp.example/orders"}
-    ]
+    # 密钥不在，请求头的值被盖掉（新的口令写法表打成 ***，或闸门的占位符）。
+    assert "bot-level-secret-value" not in json.dumps(log.tool_trace, ensure_ascii=False)
+    [entry] = log.tool_trace
+    assert entry["tool"] == "Bash" and "https://api.example.com/orders" in entry["target"]
+    assert "***" in entry["target"] or PLACEHOLDER in entry["target"]

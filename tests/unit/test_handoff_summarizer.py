@@ -1,3 +1,4 @@
+import asyncio
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -130,3 +131,66 @@ def test_usable_wants_most_of_the_section_titles() -> None:
     assert handoff.usable("当前目标：写发布说明\n已完成：无\n进行中：无\n下一步：无")
     assert not handoff.usable("抱歉，我无法处理这个请求。")
     assert not handoff.usable("")
+
+
+async def test_summarizer_gives_up_on_a_reply_that_never_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """一直不发完的回答：整个请求有总时限，不靠每次读的超时。"""
+    from coreman.core.chat import handoff
+
+    monkeypatch.setattr(handoff, "TIMEOUT_SECONDS", 0.05)
+    never = asyncio.Event()
+
+    async def body():  # type: ignore[no-untyped-def]
+        yield b"{"
+        await never.wait()
+
+    summarizer, http = _summarizer(lambda request: httpx.Response(200, content=body()))
+    assert await summarizer.summarize("记录") is None
+    await http.aclose()
+
+
+async def test_summarizer_returns_none_for_a_deeply_nested_reply() -> None:
+    depth = 200_000
+    nested = "[" * depth + "]" * depth
+    summarizer, http = _summarizer(lambda request: httpx.Response(200, text=nested))
+    assert await summarizer.summarize("记录") is None
+    await http.aclose()
+
+
+def test_from_settings_holds_no_http_client() -> None:
+    from coreman.core.chat.handoff import from_settings
+
+    cfg = SimpleNamespace(
+        handoff_summary_base_url="https://llm.example.com/v1",
+        handoff_summary_model="demo-model",
+        handoff_summary_api_key=SecretStr("sk-synthetic"),
+    )
+    assert from_settings(cfg)._http is None  # type: ignore[union-attr]
+
+
+async def test_summarizer_without_a_shared_client_makes_and_closes_its_own(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from coreman.core.chat import handoff
+
+    made: list[httpx.AsyncClient] = []
+    real = httpx.AsyncClient
+
+    def factory(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        client = real(
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(
+                    200, json={"choices": [{"message": {"content": _summary()}}]}
+                )
+            )
+        )
+        made.append(client)
+        return client
+
+    monkeypatch.setattr(handoff.httpx, "AsyncClient", factory)
+    summarizer = handoff.ChatCompletionsSummarizer("https://llm.example.com/v1", "k", "m")
+    assert await summarizer.summarize("记录") == _summary()
+    [client] = made
+    assert client.is_closed
