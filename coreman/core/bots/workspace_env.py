@@ -519,3 +519,39 @@ async def take_note(
     ):
         return None
     return text
+
+
+async def preview(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    *,
+    source_ping: dict[str, Any] | None,
+    target_ping: dict[str, Any],
+    baseline: bool,
+) -> str:
+    """预检里依赖目录预计怎么处理。只是预计：按两端的 `ping`、设置与库里的状态估，不为它多连
+    节点；有哪些依赖目录、解释器是不是同一个、目录有多大，都要到切换时才问。
+
+    `off`：这项功能用不上（开关关着、节点不支持、原运行时不在线、个人助理），不提。
+    `carry`：预计能带——增量同步也开着且两端支持、平台标签相同、目录路径相同（按平台记的路径
+    比，切换时按两个节点各自报的比）、目标上有可比对的副本（`baseline`）。
+    `reinstall`：预计不带，员工换过去之后要重装。
+    """
+    if (
+        source_ping is None
+        or not supported(source_ping, target_ping)
+        or not await wanted(session, bot, source, target)
+    ):
+        return "off"
+    if (
+        baseline
+        and directory == bot.working_dir
+        and same_platform(source_ping, target_ping)
+        and workspace_delta.supported(source_ping, target_ping)
+        and await workspace_delta.enabled(session)
+    ):
+        return "carry"
+    return "reinstall"

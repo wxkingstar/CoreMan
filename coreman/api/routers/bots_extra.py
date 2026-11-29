@@ -47,7 +47,9 @@ from coreman.core.db.models import (
     BotAllowedUser,
     BotApprover,
     BotMember,
+    BotSkill,
     RelayServer,
+    Skill,
     Task,
     User,
 )
@@ -602,6 +604,35 @@ class WorkspacePreviewIn(BaseModel):
     target_directory: str | None = Field(default=None, min_length=1, max_length=500)
 
 
+async def _mcp_reauthorize(
+    session: AsyncSession, bot: Bot, target: RelayServer
+) -> list[dict[str, Any]]:
+    """换到 `target` 之后预计要重新授权的 MCP 技能：装着的、需要 OAuth、按平台的记录此刻授权在
+    当前实例上的。
+
+    授权存在实例所在节点的 CLI 里，平台按实例记（`bot_skills.mcp_authorized_relay_id`），换了
+    实例就不再认；凭据不随换运行时搬。只读库里的记录：节点上的凭据实际还在不在、换席位之后还
+    有没有效，平台不知道。个人助理不开放 MCP 授权。
+    """
+    if target.id == bot.relay_server_id or is_assistant(bot):
+        return []
+    rows = await session.execute(
+        select(Skill.id, Skill.name)
+        .join(BotSkill, BotSkill.skill_id == Skill.id)
+        .where(
+            BotSkill.bot_id == bot.id,
+            BotSkill.status == "installed",
+            BotSkill.mcp_authorized_at.is_not(None),
+            BotSkill.mcp_authorized_relay_id == bot.relay_server_id,
+            Skill.install_type == "mcp",
+            Skill.mcp_oauth.is_(True),
+            Skill.deleted_at.is_(None),
+        )
+        .order_by(Skill.name)
+    )
+    return [{"skill_id": str(skill_id), "name": name} for skill_id, name in rows]
+
+
 @router.post("/{bot_id}/workspace/switch-preview")
 async def workspace_switch_preview(
     bot_id: uuid.UUID,
@@ -610,7 +641,7 @@ async def workspace_switch_preview(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    from coreman.core.bots import rebind
+    from coreman.core.bots import rebind, workspace_env
     from coreman.core.bots.permissions import relay_allowed_for_bot
     from coreman.core.bots.relay_policy import relay_available, relay_visible
     from coreman.core.bots.workspace_transfer import (
@@ -649,7 +680,7 @@ async def workspace_switch_preview(
         raise ApiError(422, 422, "目标运行时未注册或不可用")
     directory = await target_path(session, bot, target, body.target_directory)
     try:
-        await require_workspace(target, request.app.state.cipher)
+        target_ping = await require_workspace(target, request.app.state.cipher)
         info = await call_agent(
             target,
             request.app.state.cipher,
@@ -662,11 +693,13 @@ async def workspace_switch_preview(
     except AgentError as exc:
         raise ApiError(502, 502, "无法检查目标目录，请检查运行时连接") from exc
     source_online = shared = rebind_only = False
+    source_ping: dict[str, Any] | None = None
+    env = "off"
     if bot.relay_server_id:
         source = await session.get(RelayServer, bot.relay_server_id)
         if source:
             try:
-                await require_workspace(source, request.app.state.cipher)
+                source_ping = await require_workspace(source, request.app.state.cipher)
                 source_online = True
             except (AgentError, ApiError):
                 pass
@@ -689,6 +722,23 @@ async def workspace_switch_preview(
         # 在目录里。只用于展示；真正换的时候还会现场探测、带锁再判一次。
         if source and shared and bot.workspace_state == "ready":
             rebind_only = await rebind.qualifies(session, bot, source, target)
+        same = bool(
+            source
+            and source.runtime_node_id == target.runtime_node_id
+            and directory == bot.working_dir
+        )
+        if source and not shared and not same:
+            # 要搬文件的切换才涉及依赖目录。只按两端 ping 与库里的状态估，不多连节点。
+            env = await workspace_env.preview(
+                session,
+                bot,
+                source,
+                target,
+                directory,
+                source_ping=source_ping,
+                target_ping=target_ping,
+                baseline=bool(info.get("exists") and not info.get("empty") and info.get("owned")),
+            )
     return {
         "code": 0,
         "data": {
@@ -709,5 +759,12 @@ async def workspace_switch_preview(
             # 目标实例的推理检查结果：登录失效、额度用完时切过去也回不了话，提前看到。
             "target_health": target.health_status,
             "target_health_detail": target.health_detail,
+            # 换过去之后预计要重新授权的 MCP 技能（按平台的记录；凭据不随换运行时搬），以及
+            # 目标实例能不能从管理台发起授权（不能的要到节点的 CLI 里做）。
+            "reauthorize": await _mcp_reauthorize(session, bot, target),
+            "reauthorize_console": target_ping.get("mcp_oauth") == 1,
+            # 依赖目录预计怎么处理：off 不涉及，carry 预计随文件带过去，reinstall 预计不带、
+            # 员工换过去之后重装。真正换的时候才问节点，以那时的为准。
+            "env": env,
         },
     }

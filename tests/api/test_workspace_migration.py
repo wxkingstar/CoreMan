@@ -6238,3 +6238,179 @@ async def test_rebind_only_switch_leaves_the_note_alone(client, db_session, monk
     assert bot.relay_server_id == target.id
     # 记的是上一个实例：留着也不作数（见 workspace_env.current_note）。
     assert bot.workspace_env_note == earlier
+
+
+# ---- 预检：换过去之后要重新授权的 MCP 技能、依赖目录预计怎么处理 ----
+
+
+async def _preview(client, db_session, bot, target, **body):
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/workspace/switch-preview",
+        json={"relay_server_id": str(target.id), **body},
+    )
+    assert response.status_code == 200, response.text
+    return response.json()["data"]
+
+
+async def _oauth_skills(db_session, bot, old, target):
+    """五个装着的技能：两个 MCP（需要 OAuth）分别授权在当前实例和别处，一个 MCP 没授权过，
+    一个 MCP 不需要 OAuth（却留着一条授权记录），一个不是 MCP。"""
+    from coreman.core.db.models import BotSkill, Skill, SkillSource
+
+    source = SkillSource(key="tools", label="Tools", git_url="https://github.com/example/s.git")
+    db_session.add(source)
+    await db_session.flush()
+    skills = {
+        name: Skill(
+            name=name,
+            source_id=source.id,
+            enabled=True,
+            install_type="git" if name == "query" else "mcp",
+            mcp_oauth=name not in ("query", "plain"),
+        )
+        for name in ("docs", "board", "wiki", "plain", "query")
+    }
+    db_session.add_all(skills.values())
+    await db_session.flush()
+    authorized = {"docs": old.id, "board": target.id, "plain": old.id}
+    db_session.add_all(
+        [
+            BotSkill(
+                bot_id=bot.id,
+                skill_id=skill.id,
+                status="installed",
+                mcp_authorized_at=utcnow() if name in authorized else None,
+                mcp_authorized_relay_id=authorized.get(name),
+            )
+            for name, skill in skills.items()
+        ]
+    )
+    await db_session.commit()
+    return skills
+
+
+async def test_preview_lists_the_mcp_skills_authorized_on_the_instance_being_left(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    skills = await _oauth_skills(db_session, bot, old, target)
+    seen.clear()
+    data = await _preview(client, db_session, bot, target)
+    # 只列按平台的记录此刻授权在当前实例上的：换过去之后平台就不再认它（授权按实例记）。
+    assert data["reauthorize"] == [{"skill_id": str(skills["docs"].id), "name": "docs"}]
+    assert data["reauthorize_console"] is True
+    # 只读库里的状态：预检发给节点的命令和原来一样，一条不多。
+    assert [op for op, _ in seen] == ["ping", "workspace-info", "ping"]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id
+
+
+async def test_preview_says_when_reauthorizing_cannot_be_started_from_the_console(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    await _oauth_skills(db_session, bot, old, target)
+    _intercept(
+        monkeypatch,
+        lambda relay, operation, payload, result: (
+            {**result, "mcp_oauth": 0}
+            if result is not None and operation == "ping" and relay.id == target.id
+            else None
+        ),
+    )
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    data = await _preview(client, db_session, bot, target)
+    assert [item["name"] for item in data["reauthorize"]] == ["docs"]
+    assert data["reauthorize_console"] is False
+
+
+async def test_preview_of_a_rebind_only_switch_still_lists_reauthorization(
+    client, db_session, monkeypatch, tmp_path
+):
+    """只改绑定不搬文件，但实例换了：MCP 授权照样要重新做；依赖目录不涉及。"""
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, _, _ = await _rebind_scene(db_session, tmp_path, monkeypatch)
+    db_session.add(Setting(key="workspace_env_carry", value="on"))
+    await db_session.commit()
+    await _declare_env(db_session, old, target)
+    await _oauth_skills(db_session, bot, old, target)
+    data = await _preview(client, db_session, bot, target, target_directory=bot.working_dir)
+    assert data["rebind"] is True and data["env"] == "off"
+    assert [item["name"] for item in data["reauthorize"]] == ["docs"]
+
+
+@pytest.mark.parametrize("setting", ["on", "off", None])
+async def test_preview_predicts_what_happens_to_dependency_directories(
+    client, db_session, monkeypatch, tmp_path, setting
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, setting=setting
+    )
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    seen.clear()
+    data = await _preview(client, db_session, bot, target)
+    # 两台节点上的目录路径不同（这里是两个临时目录）：预计不带，员工换过去之后重装。
+    assert data["env"] == ("reinstall" if setting == "on" else "off")
+    assert data["reauthorize"] == []
+    # 预检不为这件事多问节点一句（有哪些依赖目录要到切换时才问）。
+    assert "workspace-env" not in [op for op, _ in seen]
+
+
+LINUX_TAG = {"os": "linux", "arch": "x86_64", "libc": "glibc-2.39"}
+
+
+@pytest.mark.parametrize(
+    "case,expected",
+    [
+        ("all-match", "carry"),
+        ("other-platform", "reinstall"),
+        ("other-path", "reinstall"),
+        ("no-baseline", "reinstall"),
+        ("delta-off", "reinstall"),
+        ("setting-off", "off"),
+        ("source-offline", "off"),
+        ("old-target", "off"),
+        ("not-declared", "off"),
+    ],
+)
+async def test_dependency_prediction_matrix(db_session, monkeypatch, tmp_path, case, expected):
+    """预计能带：开关都开着、两端都支持、平台标签相同、目录路径相同、目标上有可比对的副本。
+    少一样就是预计不带；这项功能用不上时不提。"""
+    from coreman.core.bots import workspace_env
+
+    bot, old, target, agents, seen = await _env_agents(
+        db_session,
+        tmp_path,
+        monkeypatch,
+        setting="off" if case == "setting-off" else "on",
+        delta="off" if case == "delta-off" else "on",
+        declare=case != "not-declared",
+    )
+    ping = {"workspace_env": 1, "workspace_delta": 1, "workspace_pack": 1, "platform": LINUX_TAG}
+    target_ping = dict(ping)
+    if case == "other-platform":
+        target_ping["platform"] = LINUX_TAG | {"arch": "aarch64"}
+    if case == "old-target":
+        target_ping.pop("workspace_env")
+    seen.clear()
+    result = await workspace_env.preview(
+        db_session,
+        bot,
+        old,
+        target,
+        "/srv/elsewhere" if case == "other-path" else bot.working_dir,
+        source_ping=None if case == "source-offline" else ping,
+        target_ping=target_ping,
+        baseline=case != "no-baseline",
+    )
+    assert result == expected
+    assert seen == []
