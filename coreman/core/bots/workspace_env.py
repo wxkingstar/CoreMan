@@ -7,8 +7,8 @@
   架构、C 库相同，工作目录的绝对路径相同，（虚拟环境）解释器也是同一个：这个依赖目录可以随增量
   同步原样带走（`decide`）。
 - 带走是增量同步的一个参数（`carry`）。预同步那一遍在隔离之外，能带的都带；隔离之内的那一遍
-  只带预同步带过的，和合计不超过 `FENCED_MAX_*` 的小目录——不让依赖目录把隔离时间拖长。
-  带着依赖目录的一遍没做成，就不带再做一遍（`sync_fenced`）。
+  只带合计不超过 `FENCED_MAX_*` 的（预同步带过的先挑）——不让依赖目录把隔离时间拖长；预同步
+  带过、这一遍放不下的记成可能不全。带着依赖目录的一遍没做成，就不带再做一遍（`sync_fenced`）。
 - 没带过去的记下来（`Outcome.left`），由调用方随绑定一起存到员工身上，员工在自己的轮次里重装。
 
 平台和节点都不执行包管理器：清单与锁文件是员工写的，替它在没有人看着的时候安装，等于让工作
@@ -47,7 +47,7 @@ PING_CAPABILITY = "workspace_env"
 RUNTIME_CAPABILITY = "workspace_env_v1"
 # 问两端节点（找依赖目录、核对目标）总共最多等这么久；问不到就和没有这项功能时一样。
 ASK_SECONDS = 30
-# 隔离之内带走的依赖目录合计不超过这么多；超过的（预同步已经带过的除外）不带。
+# 隔离之内带走的依赖目录合计不超过这么多（预同步带过的也算在里面）；超过的不带。
 FENCED_MAX_FILES = 20000
 FENCED_MAX_BYTES = 512 * 1024 * 1024
 # 预同步带走的依赖目录合计不超过整次迁移上限的这一部分，给别的文件留出余量。
@@ -356,11 +356,17 @@ async def ask(
 
 
 def fenced_carry(plan: EnvPlan, presynced: workspace_delta.Pass | None) -> tuple[str, ...]:
-    """隔离之内那一遍带哪些：预同步带过的（剩下的差别很小），加上合计不超过 `FENCED_MAX_*`
-    的小目录。大的、又没有预同步过的不带——不让依赖目录把隔离时间拖长。"""
+    """隔离之内那一遍带哪些：合计不超过 `FENCED_MAX_*`，预同步带过的先挑（要传的差别通常很小），
+    再挑小目录，都从小的挑起。目标节点每一遍都要把带的目录重新列一遍、按内容算一遍哈希，所以
+    预同步带过的也算在上限里：放不下的不带——不让依赖目录把隔离时间拖长。"""
     done = set(presynced.carried) if presynced is not None else set()
-    small = set(within(plan, FENCED_MAX_FILES, FENCED_MAX_BYTES, skip=done))
-    return tuple(path for path in plan.eligible if path in done or path in small)
+    sizes = {entry.path: entry for entry in plan.entries}
+    again = within(plan, FENCED_MAX_FILES, FENCED_MAX_BYTES, skip=set(plan.eligible) - done)
+    files = sum(sizes[path].files or 0 for path in again)
+    size = sum(sizes[path].size or 0 for path in again)
+    small = within(plan, FENCED_MAX_FILES - files, FENCED_MAX_BYTES - size, skip=done)
+    chosen = set(again) | set(small)
+    return tuple(path for path in plan.eligible if path in chosen)
 
 
 async def sync_fenced(
@@ -409,8 +415,14 @@ async def sync_fenced(
     report: dict[str, Any] = {}
     synced = await workspace_delta.sync_fenced(*args, **common, carry=carry, report=report)
     carried = tuple(report.get("carried", ())) if synced is not None else ()
-    # 想带而没带成的：目标上可能留着带到一半的（整包复制会把它们连目录一起换掉）。
-    outcome = Outcome(plan, carried=carried, attempted=tuple(p for p in carry if p not in carried))
+    # 想带而没带成的、预同步带过这一遍又放不下的：目标上可能留着带到一半的（整包复制会把它们
+    # 连目录一起换掉）。
+    unfinished = tuple(p for p in presynced.carried if p not in carry) if presynced else ()
+    outcome = Outcome(
+        plan,
+        carried=carried,
+        attempted=tuple(p for p in carry if p not in carried) + unfinished,
+    )
     log.info(
         "workspace_env_decided",
         bot_id=str(bot.id),

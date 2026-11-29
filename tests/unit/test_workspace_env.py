@@ -470,12 +470,17 @@ def test_inside_the_fence_only_small_directories_and_presynced_ones_are_carried(
     )
     # 从小的挑起：c、b 放得下，a 再加就超过 20000 项；d 一个就超过字节上限。
     assert workspace_env.fenced_carry(plan, None) == ("b/node_modules", "c/node_modules")
-    # 预同步带过的照带（剩下的差别很小），不占小目录的额度。
+    # 预同步带过的先挑，但同样占这一遍的额度（目标每一遍都要重新列、重新算哈希）：a 之后只放得下 c。
     assert workspace_env.fenced_carry(plan, _presynced("a/node_modules", "gone/node_modules")) == (
         "a/node_modules",
-        "b/node_modules",
         "c/node_modules",
     )
+    # 预同步带过、自己就超过上限的：这一遍不带（调用方把它记成可能不全）。
+    big = _plan(
+        raw("a/node_modules", files=workspace_env.FENCED_MAX_FILES + 1, size=100),
+        raw("b/node_modules", files=4000, size=100),
+    )
+    assert workspace_env.fenced_carry(big, _presynced("a/node_modules")) == ("b/node_modules",)
     # 这一次判断不能带的，预同步带过也不带。
     narrowed = _plan(raw("a/node_modules", files=15000, size=100), eligible=())
     assert workspace_env.fenced_carry(narrowed, _presynced("a/node_modules")) == ()

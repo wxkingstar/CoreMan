@@ -5964,22 +5964,43 @@ async def test_inside_the_fence_large_dependency_directories_are_not_carried(
     assert (moved / "web/node_modules").exists() and not (moved / "api/.venv").exists()
 
 
+@pytest.mark.parametrize("fence_limit", [None, 2, 0])
 async def test_presync_carries_dependency_directories_outside_the_fence(
-    db_session, monkeypatch, tmp_path
+    db_session, monkeypatch, tmp_path, fence_limit
 ):
-    """管理台发起的切换：依赖目录第一遍就带（隔离之外）；最后一遍带同样的名单，只补差别——
-    哪怕它们超过了隔离之内的大小上限。"""
+    """管理台发起的切换：依赖目录第一遍就带（隔离之外）。最后一遍再带一次预同步带过的，但目标
+    要把带的目录重新列一遍、算一遍哈希，所以合计也不能超过隔离之内的上限：放不下的这一遍不带，
+    目标上留着预同步那份（可能不全），记下来让员工核对。"""
     from coreman.core.bots import workspace_env
 
     bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
-    monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
+    if fence_limit is not None:
+        # 2：只放得下项数少的 node_modules；0：一个都放不下。
+        monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", fence_limit)
     await _background_switch(db_session, bot, target, presync=True)
     plans = [
         (p["final"], p.get("tolerant"), p.get("carry"))
         for op, p in seen
         if op == "workspace-delta" and p["action"] == "plan"
     ]
-    assert plans == [(False, True, ENV_CARRY), (True, None, ENV_CARRY)]
+    fenced = {None: ENV_CARRY, 2: ["web/node_modules"], 0: None}[fence_limit]
+    assert plans == [(False, True, ENV_CARRY), (True, None, fenced)]
+    await db_session.refresh(bot)
+    note = bot.workspace_env_note
+    stale = {
+        None: [],
+        2: [{"path": "api/.venv", "manager": "uv", "lock": "uv.lock", "state": "stale"}],
+        0: [
+            {"path": "api/.venv", "manager": "uv", "lock": "uv.lock", "state": "stale"},
+            {
+                "path": "web/node_modules",
+                "manager": "npm",
+                "lock": "package-lock.json",
+                "state": "stale",
+            },
+        ],
+    }[fence_limit]
+    assert (note["left"] if note is not None else []) == stale
     packs = [
         sorted(e["path"] for e in p["manifest"])
         for op, p in seen
@@ -6480,6 +6501,72 @@ async def test_a_mirror_change_while_carrying_drops_the_carry_too(
     assert synced is not None
     assert passes == [(ENV_CARRY, True), ([], False)]
     assert "workspace-finish" not in [op for op, _ in seen]
+
+
+async def test_the_pass_without_dependency_directories_gets_the_whole_budget(
+    db_session, monkeypatch, tmp_path
+):
+    """带着依赖目录的一遍卡到自己的时间窗用完：不带重做的那一遍从开始起有完整的 DELTA_BUDGET，
+    不只是剩下的那一点——没有这项功能时做得成的增量，不会因此变成整包复制。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_delta
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    # 时限压到三秒（带着依赖目录的时间窗一秒半）。不带的那一遍做完之后，拖到原来整个时限的终点
+    # 之后才交回：比原来留给它的长，比一个完整的时限短。
+    monkeypatch.setattr(workspace_delta, "DELTA_BUDGET", 3.0)
+    loop = asyncio.get_running_loop()
+    real = workspace_delta.run_pass
+    passes, started = [], []
+
+    async def run_pass(*args, **kw):
+        passes.append(list(kw["carry"]))
+        if kw["carry"]:
+            started.append(loop.time())
+            await asyncio.Event().wait()
+        result = await real(*args, **kw)
+        await asyncio.sleep(started[0] + workspace_delta.DELTA_BUDGET + 0.1 - loop.time())
+        return result
+
+    monkeypatch.setattr(workspace_delta, "run_pass", run_pass)
+    synced = await asyncio.wait_for(_env_fenced(db_session, bot, old, target, tmp_path), 60)
+    assert passes == [ENV_CARRY, []]
+    assert synced is not None
+    assert "workspace-finish" not in [op for op, _ in seen]
+
+
+async def test_presync_retry_without_dependency_directories_stays_within_the_presync_limit(
+    db_session, monkeypatch, tmp_path
+):
+    """预同步在隔离之外、只为省时间：不带重做的那一遍仍在同一个 PRESYNC_TIMEOUT 里（节点拿到的
+    时限是剩下的那些），不另外拿一份——到点就进隔离，由隔离之内那一遍补齐。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    now = [0.0]
+    monkeypatch.setattr(workspace_delta, "clock", lambda: now[0])
+
+    def fail(relay, op, payload, result):
+        if (
+            result is None
+            and "carry" in payload
+            and op == "workspace-delta"
+            and payload.get("action") == "plan"
+            and not payload["final"]
+        ):
+            # 带着依赖目录的那一遍用掉了预同步时限的九成才没做成。
+            now[0] += workspace_delta.PRESYNC_TIMEOUT * 0.9
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+            )
+        return None
+
+    _intercept(monkeypatch, fail)
+    await _background_switch(db_session, bot, target, presync=True)
+    exports = [p for op, p in seen if op == "workspace-export" and p.get("tolerant")]
+    assert ["carry" in p for p in exports] == [True, False]
+    assert exports[1]["deadline"] == round(workspace_delta.PRESYNC_TIMEOUT * 0.1)
 
 
 async def test_presync_retry_without_dependency_directories_uses_a_new_stage(

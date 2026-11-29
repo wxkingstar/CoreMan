@@ -59,8 +59,9 @@ PRESYNC_TIMEOUT = 20 * 60
 DELTA_BUDGET = 600.0
 # 丢掉目标暂存目录（abort）最多等这么久：等不到也不要紧，节点会把过期的暂存目录扫掉。
 ABORT_TIMEOUT = 30.0
-# 带着依赖目录的那一遍最多用掉所在时限（DELTA_BUDGET、PRESYNC_TIMEOUT）的这一部分：没做成
-# 还来得及不带再做一遍，两遍合起来仍在同一个时限之内。
+# 带着依赖目录的那一遍最多用掉所在时限（DELTA_BUDGET、PRESYNC_TIMEOUT）的这一部分，没做成就
+# 不带再做一遍：隔离之内不带的那一遍从它开始起重新拿到完整的 DELTA_BUDGET（不比没有这项功能时
+# 少）；预同步的两遍合起来仍在同一个 PRESYNC_TIMEOUT 之内（它只为省时间，做不完由隔离之内补齐）。
 CARRY_SHARE = 0.5
 # 第一遍至少传了这么多，测出来的速度才拿来估第二遍。
 MIN_SAMPLE_BYTES = 256 * 1024
@@ -359,7 +360,8 @@ async def presync(
                 direct = transfer.direct_route(source_ping, target_ping) is not None
                 carry = workspace_env.presync_carry(env, direct=direct)
         if carry:
-            # 带着依赖目录的这一遍最多用掉预同步时限的一部分，节点也按它停下。
+            # 带着依赖目录的这一遍最多用掉预同步时限的一部分，节点也按它停下。不带重做的那一遍
+            # 只用剩下的（PRESYNC_TIMEOUT 是预同步整体的上限，员工的预同步期限按它记）。
             share = PRESYNC_TIMEOUT * CARRY_SHARE
             part: asyncio.Timeout | None = None
             try:
@@ -470,9 +472,11 @@ async def sync_fenced(
     拿到完整的时限），返回 None。
 
     `carry`：这一遍原样带走的依赖目录（见 workspace_env.sync_fenced，它包着这个函数）。带着它们的
-    一遍没做成、或用掉了时限的 `CARRY_SHARE` 还没做完，就不带再做一遍（只这一次），两遍共用
-    同一个 DELTA_BUDGET。`report`：调用方给一个字典，做成时这里记下 `report["carried"]`
-    （最后做成的那一遍带了哪些）。
+    一遍没做成、或用掉了时限的 `CARRY_SHARE` 还没做完，就不带再做一遍（只这一次）；不带的那一遍
+    从它开始起重新拿到完整的 DELTA_BUDGET，不比没有这项功能时少。所以这一遍最长是
+    `CARRY_SHARE·DELTA_BUDGET` + 丢弃暂存（ABORT_TIMEOUT）+ DELTA_BUDGET，约 15 分半，仍在隔离的
+    期限（FENCE_WINDOW，30 分钟）之内；没做成改走整包复制时期限再从那时起延长。`report`：调用方
+    给一个字典，做成时这里记下 `report["carried"]`（最后做成的那一遍带了哪些）。
     """
     if (
         not baseline
@@ -513,14 +517,20 @@ async def sync_fenced(
                 until = clock() + DELTA_BUDGET
                 state, using = with_state, tuple(carry)
                 # 带着依赖目录的时间窗只算一次（终点固定）：不管重来几遍，带着它们的总共只用这个
-                # 时限的 CARRY_SHARE，剩下的留给不带的那一遍。
+                # 时限的 CARRY_SHARE；不带的那一遍另有完整的时限（见 fresh）。
                 carry_until = until - DELTA_BUDGET * (1 - CARRY_SHARE)
                 carry_end = asyncio.get_running_loop().time() + DELTA_BUDGET * CARRY_SHARE
 
+                def fresh(budget: asyncio.Timeout) -> float:
+                    # 不带的那一遍从现在起重新拿到完整的 DELTA_BUDGET（节点的时限跟着算），
+                    # 与没有这项功能时一样。
+                    budget.reschedule(asyncio.get_running_loop().time() + DELTA_BUDGET)
+                    return clock() + DELTA_BUDGET
+
                 async def drop_carry(exc: BaseException, transfer_id: str) -> None:
-                    # 依赖目录不能让本来能成的同步失败：不带再做一遍（只这一次），剩下的时限
-                    # 都归它。先等上一遍里还没做完的提交，会话才能接着用；那一遍估的时间不作数，
-                    # 提示回到这一遍开头的样子。
+                    # 依赖目录不能让本来能成的同步失败：不带再做一遍（只这一次）。先等上一遍里
+                    # 还没做完的提交，会话才能接着用；那一遍估的时间不作数，提示回到这一遍开头的
+                    # 样子。
                     log.warning(
                         "workspace_env_carry_dropped",
                         bot_id=str(bot.id),
@@ -571,7 +581,7 @@ async def sync_fenced(
                         if using:
                             # 带着依赖目录时连它们一起去掉：重来的那一遍两样都不带。
                             await drop_carry(exc, transfer_id)
-                            using = ()
+                            using, until = (), fresh(budget)
                         else:
                             await discard_stage(bot, target, directory, cipher, transfer_id)
                         state = False
@@ -588,7 +598,7 @@ async def sync_fenced(
                             # 没带依赖目录的一遍没做成、或到点的是整个时限：照原样往外传。
                             raise
                         await drop_carry(exc, transfer_id)
-                        using = ()
+                        using, until = (), fresh(budget)
         except TimeoutError:
             # 只有这一遍自己的时限到了才算没做成；调用方的时限、取消照常往外传。
             if budget is None or not budget.expired():
