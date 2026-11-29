@@ -20,3 +20,23 @@ def test_steps_to_markdown() -> None:
 
 def test_empty_collector() -> None:
     assert ThinkingCollector().to_markdown() == ""
+
+
+def test_generated_text_starting_with_blank_lines_keeps_the_marker_on_its_line() -> None:
+    c = ThinkingCollector()
+    c.add_generating("\n\n工具参数 · run_command\n{}\n")
+    assert c.step_count == 1 and c.to_markdown().startswith("💭 工具参数 · run_command")
+    c.add_tool_call("run_command")
+    c.add_generating("\n\n")
+    assert c.step_count == 2
+    c.add_tool_call("read_file")
+    assert c.to_markdown().split("\n")[0] == "💭 工具参数 · run_command"
+    assert "💭 \n" not in c.to_markdown() and not c.to_markdown().endswith("💭 ")
+
+
+def test_preview_marks_a_long_line_cut_at_the_front() -> None:
+    from coreman.core.feishu_cards.thinking import thinking_preview
+
+    assert thinking_preview("短的一行") == "短的一行"
+    cut = thinking_preview("a" * 100 + "b" * 240)
+    assert len(cut) == 240 and cut.startswith("…b") and cut.endswith("b")
