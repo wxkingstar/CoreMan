@@ -513,3 +513,65 @@ async def test_messages_parked_for_quota_are_woken_once_the_employee_has_moved(
     assert done.result["ok"] is True
     assert await due(db_session, waiting)
     assert not await due(db_session, later)
+
+
+async def _reap(db_engine: AsyncEngine, session: AsyncSession, task_id: int) -> None:
+    """这个作业的心跳停了一分钟以上：看护把它收走（记失败）。"""
+    from coreman.core.db.session import make_session_factory
+    from coreman.runtime.scheduler import reaper
+
+    now = datetime.now(UTC)
+    row = await session.get(Task, task_id, populate_existing=True)
+    assert row is not None
+    row.status, row.heartbeat_at = "running", now - timedelta(seconds=61)
+    await session.commit()
+    assert await reaper.reap_lost_tasks(
+        session, now, chat_logs_factory=make_session_factory(db_engine)
+    )
+    await session.commit()
+
+
+@pytest.mark.parametrize("ending", ["switched", "refused", "error"])
+async def test_job_reaped_while_its_worker_still_runs_is_recorded_once(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+    ending: str,
+) -> None:
+    """worker 卡了一阵、被看护当成没了收走，之后它自己又把作业做完（换成了、被规则挡下、出了
+    意料之外的错）：不再记第二条，也不把任务改回成功。"""
+    from coreman.core.bots.switch_relay import SwitchError
+    from coreman.runtime.worker import relay_switch
+
+    bots, _, node = await crew(db_session)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    await run(db_engine, node, actor)
+    (task,) = await switch_tasks(db_session)
+    task_id = task.id
+    real = relay_switch.switch_relay
+
+    async def stalled(*args: object, **kwargs: object):  # type: ignore[no-untyped-def]
+        # 动手之前卡住，看护以为它没了。
+        await _reap(db_engine, db_session, task_id)
+        if ending == "refused":
+            raise SwitchError(409, "目标运行时已下线")
+        if ending == "error":
+            raise RuntimeError("synthetic")
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(relay_switch, "switch_relay", stalled)
+    task.status = "claimed"
+    await db_session.commit()
+
+    if ending == "error":
+        with pytest.raises(RuntimeError):
+            await RelaySwitchHandler().run(build_ctx(db_engine, task))
+    else:
+        await RelaySwitchHandler().run(build_ctx(db_engine, task))
+
+    done = await db_session.get(Task, task_id, populate_existing=True)
+    assert done is not None and (done.status, done.error_code) == ("failed", "worker_lost")
+    (event,) = await events(db_session)
+    assert (event.bot_id, event.outcome, event.error) == (bots[0].id, "failed", evacuate.REAPED)
