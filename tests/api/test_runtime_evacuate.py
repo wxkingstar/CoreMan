@@ -217,3 +217,18 @@ async def test_cancelling_a_queued_switch_that_is_not_an_evacuation_records_noth
     assert r.status_code == 200, r.text
     assert await events(db_session) == []
 
+
+async def test_report_says_whether_the_node_is_draining(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, _, node = await crew(db_session)
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await login_as(client, db_session, role="platform_admin")
+    url = f"{BASE}/{node.id}/evacuate"
+    r = await client.post(url, params={"dry_run": "true"})
+    assert r.json()["data"]["draining"] is False
+    node.draining = True
+    await db_session.commit()
+    assert (await client.post(url, params={"dry_run": "true"})).json()["data"]["draining"] is True
+    assert (await client.post(url)).json()["data"]["draining"] is True

@@ -175,3 +175,34 @@ async def test_personal_assistant_gets_no_session_outlook(db_session: AsyncSessi
 
     # 助理的会话不估（内容是封存的，换运行时也不带目录内容）；层照常给。
     assert await look(db_session, bot, target, summarizing=True) == {"tier": 3, "sessions": None}
+
+
+async def test_same_backend_that_cannot_move_session_files_means_text(
+    db_session: AsyncSession,
+) -> None:
+    bots, relay, _ = await crew(db_session)
+    bot = bots[0]
+    # 这种 AI 的节点不支持搬会话文件：同一种 AI 换实例，会话也只能带对话原文。
+    relay.model_provider = "antigravity"
+    await talk(db_session, bot, "zs", backend="antigravity", ago=timedelta(hours=1))
+    await talk(db_session, bot, "group-1", backend="antigravity", ago=timedelta(hours=2))
+    target = await other_relay(db_session, "node-2", "antigravity")
+
+    seen = await look(db_session, bot, target)
+
+    assert seen == {"tier": 3, "sessions": {"native": 0, "summary": 0, "text": 2}}
+
+
+async def test_session_of_another_backend_means_text_in_a_normal_switch(
+    db_session: AsyncSession,
+) -> None:
+    bots, _, _ = await crew(db_session)
+    bot = bots[0]
+    await talk(db_session, bot, "zs", ago=timedelta(hours=1))
+    # 以前在另一种 AI 上聊的会话：搬过去的只有这种 AI 的会话文件。
+    await talk(db_session, bot, "group-1", backend="codex", ago=timedelta(hours=2))
+    target = await other_relay(db_session, "node-2")
+
+    seen = await look(db_session, bot, target)
+
+    assert seen["sessions"] == {"native": 1, "summary": 0, "text": 1}

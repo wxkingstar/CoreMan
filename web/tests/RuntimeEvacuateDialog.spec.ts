@@ -140,6 +140,28 @@ describe('RuntimeEvacuateDialog', () => {
     wrapper.unmount()
   })
 
+  // 节点没在排空：别的切换仍可能把员工换进来。平台不替管理员排空，只提醒。
+  it('warns when the node is not draining', async () => {
+    vi.mocked(runtimeNodes.evacuate).mockResolvedValueOnce(report(true, [plan[0]], 0, { draining: false }) as never)
+    let wrapper = open()
+    await flushPromises()
+    expect(q('[data-test="evacuate-not-draining"]')!.textContent).toContain(i18n.global.t('autoSwitch.evacuate.notDraining'))
+    wrapper.unmount()
+    document.body.innerHTML = ''
+    vi.mocked(runtimeNodes.evacuate).mockResolvedValueOnce(report(true, [plan[0]], 0, { draining: true }) as never)
+    wrapper = open()
+    await flushPromises()
+    expect(q('[data-test="evacuate-not-draining"]')).toBeNull()
+    wrapper.unmount()
+    // 旧版本的接口不报这一项：不提醒。
+    document.body.innerHTML = ''
+    vi.mocked(runtimeNodes.evacuate).mockResolvedValueOnce(report(true, [plan[0]]) as never)
+    wrapper = open()
+    await flushPromises()
+    expect(q('[data-test="evacuate-not-draining"]')).toBeNull()
+    wrapper.unmount()
+  })
+
   it('cannot be confirmed when nobody can move or the preview failed', async () => {
     vi.mocked(runtimeNodes.evacuate).mockResolvedValueOnce(report(true, [plan[2]]) as never)
     let wrapper = open()

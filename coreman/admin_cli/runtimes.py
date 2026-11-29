@@ -418,6 +418,12 @@ async def evacuate(c: AdminClient, args: argparse.Namespace) -> int:
             f"{left['background_runs']} 个在跑的后台任务：节点停掉后，这些会话的下一轮退回"
             "带对话原文续接，后台任务中断"
         )
+    if data.get("draining") is False:
+        # 旧版本的接口不报这一项：不提醒。
+        print(
+            f"这台节点没有在排空：自动切换、另一次迁出或手动切换仍可能把员工换到它上面；"
+            f"要让它保持空着，先排空：coreman runtimes set {node['name']} --draining on"
+        )
     if args.dry_run:
         print("这是预览，什么都没改；确认无误后去掉 --dry-run、加 --yes 执行")
     elif data["counts"].get("queued"):

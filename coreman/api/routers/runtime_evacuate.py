@@ -62,7 +62,7 @@ async def evacuate_node(
         )
     provider = body.provider if body else None
     cross_backend = bool(body and body.cross_backend)
-    name, actor_id = node.name, actor.id
+    name, actor_id, draining = node.name, actor.id, bool(node.draining)
     # 下面逐个员工各开各的短事务，不占着这个请求的事务。
     await session.commit()
     report = await evacuate.evacuate(
@@ -99,6 +99,9 @@ async def evacuate_node(
             "provider": provider,
             "dry_run": dry_run,
             "cross_backend": cross_backend,
+            # 节点此刻是否在排空：没在排空时，别的切换（自动切换、另一次迁出、手动切换）仍可能把
+            # 员工换到这台节点上。平台不替管理员排空，只在对话框与命令行里提醒。
+            "draining": draining,
             "items": [item.as_json() for item in report.items],
             "counts": counts,
             # 只因为没允许换到另一种 AI 而留在原处的员工数。

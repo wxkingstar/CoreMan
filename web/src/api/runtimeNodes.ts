@@ -74,6 +74,8 @@ export interface EvacuateReport {
   assistants: number
   /** 已经换到别处的员工留在这台节点上、没接过去的会话数与在跑的后台任务数（上限）。 */
   left_behind: { sessions: number; background_runs: number }
+  /** 节点此刻是否在排空；旧版本的接口不报。 */
+  draining?: boolean
 }
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {

@@ -78,6 +78,8 @@ async def outlook(
         counts["native"] = len(rows)
         return {"tier": tier, "sessions": counts}
     if source.model_provider != target.model_provider:
+        # 同一种底座里换了 provider（如 claude 与 minimax）对会话也算换了底座：只改绑定要求两边
+        # provider 相同，搬会话文件要求目标的 provider 就是原来的（见 workspace_transfer）。
         # 换了底座：原生会话带不过去。配了摘要模型时，最近聊过的会话首轮带摘要（与写摘要时的
         # 时限同一个，见 core/chat/handoff.py 的 ensure）。
         recent = now - min(handoff.ACTIVE_WITHIN, timedelta(hours=ttl_hours))

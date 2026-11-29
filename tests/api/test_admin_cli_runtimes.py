@@ -414,3 +414,24 @@ async def test_evacuate_to_another_backend_needs_the_flag(cli, db_session):  # n
         "runtimes", "evacuate", "node-1", "--dry-run", "--cross-backend", "--as", "ops"
     )
     assert code == 0 and "node-2 / codex" in out and "会换到 1" in out, err
+
+
+async def test_evacuate_warns_when_the_node_is_not_draining(cli, db_session):  # noqa: F811
+    from tests.integration.auto_switch_helpers import other_relay
+    from tests.integration.evacuate_helpers import crew
+
+    _, _, node = await crew(db_session)
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await add_user(db_session, "ops", "platform_admin")
+    warning = "没有在排空"
+
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--dry-run", "--as", "ops")
+    assert code == 0, err
+    (line,) = [line for line in out.splitlines() if warning in line]
+    assert "coreman runtimes set node-1 --draining on" in line
+    # 排空中的节点不提醒；平台也不会替管理员排空。
+    node.draining = True
+    await db_session.commit()
+    code, out, err = await cli("runtimes", "evacuate", "node-1", "--dry-run", "--as", "ops")
+    assert code == 0 and warning not in out, err

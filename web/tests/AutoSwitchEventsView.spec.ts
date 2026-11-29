@@ -2,6 +2,7 @@ import { flushPromises, mount, RouterLinkStub } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { createMemoryHistory, createRouter } from 'vue-router'
 
 const seat = { tier: 1, kind: 'seat', node_name: 'node-1', provider: 'claude', seat_id: 'aaaaaaaaaaaa', account: 'b@example.com', capacity: 'ok', used: 20, lossy: false, needs_probe: false }
 const other = { tier: 5, kind: 'relay', node_name: 'node-2', provider: 'codex', seat_id: null, account: 'c@example.com', capacity: 'unknown', used: null, lossy: true, needs_probe: true, bound: 3 }
@@ -88,6 +89,17 @@ describe('AutoSwitchEventsView', () => {
     await wrapper.get('[data-test="reset"]').trigger('click')
     await flushPromises()
     expect(autoSwitch.list).toHaveBeenLastCalledWith({ page: 1, per_page: 50 })
+    wrapper.unmount()
+  })
+
+  // 迁出节点对话框里的链接带着筛选条件：打开就只看这些记录。
+  it('starts with the filters given in the address', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'ops', display_name: 'Ops', role: 'platform_admin', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/auto-switch', component: AutoSwitchEventsView }] })
+    await router.push('/auto-switch?trigger=manual_evacuate&bot_id=b1')
+    const wrapper = mount(AutoSwitchEventsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(vi.mocked(autoSwitch.list).mock.calls[0][0]).toMatchObject({ trigger: 'manual_evacuate', bot_id: 'b1' })
     wrapper.unmount()
   })
 

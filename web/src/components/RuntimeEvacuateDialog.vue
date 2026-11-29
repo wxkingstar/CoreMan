@@ -155,6 +155,13 @@ function tierLabel(tier: number | undefined): string {
         data-test="evacuate-cross-only"
       />
       <el-alert
+        v-if="report.draining === false"
+        :title="t('autoSwitch.evacuate.notDraining')"
+        type="warning"
+        :closable="false"
+        data-test="evacuate-not-draining"
+      />
+      <el-alert
         v-if="report.left_behind.sessions || report.left_behind.background_runs"
         :title="t('autoSwitch.evacuate.leftBehind', { sessions: report.left_behind.sessions, runs: report.left_behind.background_runs })"
         type="warning"
