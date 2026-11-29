@@ -85,15 +85,15 @@
 
 ## 开启
 
-在管理台的「知识库」页选一个调度员、打开「每天自动运行」并保存。或者在平台容器里用命令行（`./deploy/coreman knowledge …`）：
+在管理台的「知识库」页选一个调度员、打开「每天自动运行」并保存。或者用命令行：在自己电脑上 `coreman login` 之后直接执行，或在平台容器里用 `./deploy/coreman knowledge … --as <平台管理员登录名>`。除了 `run`，这些命令都经管理接口执行，要平台管理员身份，并记审计：
 
 ```bash
-./deploy/coreman knowledge set --bot <调度员的标识> --enable
+coreman knowledge set --bot <调度员的标识> --enable
 ```
 
 承接知识库的 AI 员工必须是调度员角色，全平台只有一个。开启后 scheduler 每天在约定时间之后跑一次（默认 2 点，时区默认 `Asia/Shanghai`）。
 
-第一次对已有数据跑一轮（冷启动）：
+第一次对已有数据跑一轮（冷启动）。`run` 直连数据库，只能在平台容器里执行，不需要 `--as`：
 
 ```bash
 ./deploy/coreman knowledge run --cold-start
@@ -104,16 +104,18 @@
 其他命令：
 
 ```bash
-./deploy/coreman knowledge set --hour 3 --timezone Asia/Tokyo   # 每天几点开始
-./deploy/coreman knowledge set --quota-7d 60 --quota-5h 70      # 额度用到百分之几就不再用
-./deploy/coreman knowledge set --review weekly                  # 审阅通知：daily / weekly / off
-./deploy/coreman knowledge set --keywords 董事会,并购             # 敏感群名关键词（整体替换）
-./deploy/coreman knowledge set --disable                        # 关闭每天自动运行
-./deploy/coreman knowledge status                               # 设置、条目计数、最近几次运行
-./deploy/coreman knowledge chats                                # 见过的群和各自的状态
-./deploy/coreman knowledge exclude <群标识>                      # 加入黑名单并清除它的条目
-./deploy/coreman knowledge include <群标识>                      # 移出黑名单
-./deploy/coreman knowledge purge K-123 K-124                    # 清除条目，并当场把 Wiki 里的内容去掉
+coreman knowledge set --hour 3 --timezone Asia/Tokyo   # 每天几点开始
+coreman knowledge set --quota-7d 60 --quota-5h 70      # 额度用到百分之几就不再用
+coreman knowledge set --review weekly                  # 审阅通知：daily / weekly / off
+coreman knowledge set --keywords 董事会,并购             # 敏感群名关键词（整体替换；空字符串清空）
+coreman knowledge set --disable                        # 关闭每天自动运行
+coreman knowledge status                               # 设置、条目计数、最近几次运行
+coreman knowledge runs [--limit 20]                    # 运行记录
+coreman knowledge chats [--state scanning|skipped|manual]   # 见过的群和各自的状态
+coreman knowledge exclude <群标识> --yes                # 加入黑名单并清除它的条目
+coreman knowledge include <群标识>                      # 移出黑名单
+coreman knowledge items [--source group] [--kind role] [--status compiled] [--search 退款|K-123]
+coreman knowledge purge K-123 K-124 --yes              # 清除条目；Wiki 里的内容由 scheduler 几分钟内去掉
 ```
 
 ## Wiki 的结构
