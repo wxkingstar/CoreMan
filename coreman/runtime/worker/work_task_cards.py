@@ -25,7 +25,7 @@ from coreman.core.work_tasks.service import (
 from coreman.runtime.worker.context import TaskContext
 
 
-async def _clicker(session: AsyncSession, inbound: InboundEvent) -> User | None:
+async def clicker(session: AsyncSession, inbound: InboundEvent) -> User | None:
     pid = str(inbound.sender_platform_user_id or "")
     if not pid:
         return None
@@ -65,7 +65,7 @@ async def handle(
     except (KeyError, ValueError, IndexError):
         return "ignored"
     row = await session.get(WorkTask, task_pk, with_for_update=True)
-    user = await _clicker(session, inbound)
+    user = await clicker(session, inbound)
     if action.get("event_key") == due.EVENT_KEY:
         return await _postpone(session, ctx, bot, inbound, row, user, option)
     # 群里进展卡上的问题：卡是根任务的，按问题编号找到被问的那一件。这张卡是整件事共用的，

@@ -8,8 +8,9 @@
 进展卡上的是 `work_task_progress_ask`（任务 id 是根任务的），都由 worker 的
 `work_task_cards.handle` 处理。
 
-用哪个飞书员工发：跟这件事有关的 AI 员工（执行员工、发起的员工、调度员），都没有时用系统设置
-里的「任务通知员工」（`work_task_notifier_bot_id`）。对方不在这个应用的可用范围内时发不出去，
+用哪个飞书员工发：跟这件事有关的 AI 员工（执行员工、发起的员工、调度员、建它的那个私聊的员工），
+都没有时用系统设置里的「任务通知员工」（`work_task_notifier_bot_id`）。在私聊里建的事，完成、
+取消的通知先由建它的那个私聊的员工发。对方不在这个应用的可用范围内时发不出去，
 出站箱记失败，网页上照样能处理。
 """
 
@@ -70,9 +71,13 @@ def card_task_id(row: WorkTask) -> str:
     return f"personal:{row.id}"
 
 
-async def sender(session: AsyncSession, row: WorkTask) -> Bot | None:
-    """发卡片的飞书员工：和这件事有关的优先，否则用系统设置里的任务通知员工。"""
+async def sender(session: AsyncSession, row: WorkTask, *, origin_first: bool = False) -> Bot | None:
+    """发卡片的飞书员工：和这件事有关的优先，否则用系统设置里的任务通知员工。
+
+    `origin_first`：在 AI 员工私聊里建的事，完成、取消的通知由那位员工发，回到原来的私聊。
+    """
     candidates = [row.assignee_bot_id, row.requester_bot_id, row.dispatcher_bot_id]
+    candidates.insert(0 if origin_first else len(candidates), row.origin_bot_id)
     setting = await session.get(Setting, NOTIFIER_SETTING)
     if setting is not None and setting.value:
         try:
@@ -359,7 +364,7 @@ async def _notify(
     AI 员工拆出来的子任务和它问的问题，结果交回上级任务，不再逐件私信代表人；从群里发起的事
     在群里有进展卡。这两类只通知自己点了关注的人。
     """
-    bot = await sender(session, row)
+    bot = await sender(session, row, origin_first=True)
     if bot is None:
         return
     watchers = set(
