@@ -11,7 +11,16 @@ import time
 from typing import Any
 
 from coreman.admin_cli import output
-from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
+from coreman.admin_cli.base import (
+    add_yes,
+    changed,
+    group,
+    leaf,
+    on_off,
+    pairs,
+    read_text,
+    require_yes,
+)
 from coreman.admin_cli.client import AdminClient, CliError, one
 
 CRON = "/api/admin/cron-jobs"
@@ -745,6 +754,12 @@ def register_me(sub: Any) -> None:
         metavar="文件",
         help='JSON 对象 {"变量名": "值"}；默认从标准输入读',
     )
+    p.add_argument(
+        "--use",
+        action="append",
+        metavar="变量名=凭证id",
+        help="这一项不填值，改用自己已有的这条凭证（id 见 credential-request），可重复",
+    )
 
     leaf(ops, "feishu-auth", "列出我给各 AI 员工的飞书个人授权", feishu_auth)
     p = leaf(ops, "feishu-revoke", "撤销给某个 AI 员工的飞书个人授权", feishu_revoke)
@@ -853,6 +868,12 @@ async def credential_request(c: AdminClient, args: argparse.Namespace) -> int:
         data["fields"],
         [("变量名", "key"), ("说明", "label"), ("保密", lambda f: f.get("secret", True))],
     )
+    saved = [
+        {"key": key, **item} for key, items in (data.get("choices") or {}).items() for item in items
+    ]
+    if saved:
+        print("\n可直接沿用的已有凭证（credential-submit --use 变量名=凭证id）：")
+        output.table(saved, [("变量名", "key"), ("凭证 id", "id"), ("名称", "label")])
     print(f"\n{data['security_note']}")
     return 0
 
@@ -865,9 +886,8 @@ async def credential_submit(c: AdminClient, args: argparse.Namespace) -> int:
         raise CliError("--values-file 不是合法 JSON") from None
     if not isinstance(values, dict):
         raise CliError('--values-file 应为 JSON 对象 {"变量名": "值"}')
-    data = await c.request(
-        "POST", f"{ME}/credential-requests/{args.id}/submit", body={"values": values}
-    )
+    body = {"values": values, "use": pairs(args.use)}
+    data = await c.request("POST", f"{ME}/credential-requests/{args.id}/submit", body=body)
     if args.json:
         output.dump(data)
     else:

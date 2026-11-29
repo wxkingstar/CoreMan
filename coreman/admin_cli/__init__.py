@@ -18,6 +18,7 @@ import httpx
 from coreman.admin_cli import (
     approvals,
     bots,
+    knowledge,
     org,
     output,
     platform,
@@ -30,7 +31,7 @@ from coreman.admin_cli import (
 from coreman.admin_cli.base import group, leaf, read_text
 from coreman.admin_cli.client import AdminClient, CliError, connect
 
-__all__ = ["register", "register_skills", "run"]
+__all__ = ["register", "register_knowledge", "register_skills", "run"]
 
 
 def register(sub: Any) -> None:
@@ -68,6 +69,11 @@ def register(sub: Any) -> None:
 
 def register_skills(ops: Any) -> None:
     skills.register(ops)
+
+
+def register_knowledge(sub: Any) -> Any:
+    """注册 `knowledge` 命令组并返回子命令表；只能在服务器上跑的 `run` 由 coreman.cli 再挂。"""
+    return knowledge.register(sub)
 
 
 def _login(args: argparse.Namespace) -> int:
