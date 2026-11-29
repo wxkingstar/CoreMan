@@ -101,6 +101,17 @@ async def require_workspace(relay: RelayServer, cipher: Cipher | None) -> dict[s
     return result
 
 
+async def node_call(
+    relay: RelayServer,
+    cipher: Cipher | None,
+    operation: str,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """给 workspace_delta 用的节点调用：经本模块里 `call_agent` 这个名字发出去，测试替换它就接管
+    换运行时的全部节点调用（workspace_delta 自己不导入 call_agent）。"""
+    return await call_agent(relay, cipher, operation, payload)
+
+
 async def shared_directory(
     bot: Bot,
     source: RelayServer,
@@ -1055,7 +1066,11 @@ async def prepare_switch(
     same_directory = bool(
         old and old.runtime_node_id == target.runtime_node_id and directory == bot.working_dir
     )
+    # workspace_delta 顶层导入了本模块，反过来只能在函数里导入。
+    from coreman.core.bots import workspace_delta
+
     operation_id = uuid.uuid4()
+    bot.workspace_eta = None
     bot.workspace_state, bot.workspace_error = "migrating", None
     bot.workspace_phase = "等待进行中的任务结束" if drain else "检查目标目录"
     bot.workspace_operation_id = operation_id
@@ -1084,6 +1099,14 @@ async def prepare_switch(
                 if mode == "existing":
                     if not info.get("exists") or not claimable(info):
                         raise ApiError(409, 409, "目标目录不存在或属于其他员工，请选择复制当前文件")
+                    if info.get("partial") is True:
+                        # 被一遍没收尾的增量同步动过：既不是员工上次留下的样子，也不是现在的。
+                        raise ApiError(
+                            409,
+                            409,
+                            "目标目录里是一次没做完的增量同步留下的内容，不能直接使用，"
+                            "请选择复制当前文件",
+                        )
                 elif occupied and not claimable(info):
                     raise ApiError(409, 409, "目标目录属于其他员工，不能覆盖，请选择其他目录")
                 elif occupied and not old:
@@ -1155,17 +1178,33 @@ async def prepare_switch(
                     },
                 )
             elif old:
-                mirrors = await copy_files(
+                # 目标目录里有本员工上次留下的副本、两端节点都支持时只传有变化的文件；用不上或
+                # 没做成（返回 None）照旧整包复制。
+                mirrors = await workspace_delta.sync_fenced(
+                    session,
                     bot,
                     old,
                     target,
                     directory,
                     cipher,
                     operation_id,
-                    occupied=occupied,
                     capability=capability,
+                    baseline=occupied and bool(info.get("owned")),
+                    presynced=None,
                     with_state=mirroring,
                 )
+                if mirrors is None:
+                    mirrors = await copy_files(
+                        bot,
+                        old,
+                        target,
+                        directory,
+                        cipher,
+                        operation_id,
+                        occupied=occupied,
+                        capability=capability,
+                        with_state=mirroring,
+                    )
                 mirror_visible = mirroring and bool(mirrors)
             else:
                 await call_agent(
@@ -1237,6 +1276,7 @@ async def prepare_switch(
                     session, bot_id=bot.id, session_key=key, relay_session_id=sid
                 )
             bot.workspace_phase = "完成切换"
+            bot.workspace_eta = None
             return status, same_directory or shared, carried
     except (ApiError, AgentError, TimeoutError, ValueError, KeyError, OSError) as exc:
         log.warning(
@@ -1255,6 +1295,7 @@ async def prepare_switch(
         # 目标预留一并释放，不然目标运行时会一直显示「有员工正在迁移过来」。
         bot.workspace_state, bot.workspace_phase = "ready", "迁移失败，原绑定已保留"
         bot.workspace_error = failure_message(exc)
+        bot.workspace_eta = None
         bot.workspace_deadline, bot.workspace_operation_id = None, None
         bot.workspace_target_relay_id, bot.workspace_target_dir = None, None
         await session.commit()
@@ -1274,6 +1315,7 @@ async def release_fence(session: AsyncSession, bot_id: uuid.UUID, reason: str) -
         return False
     bot.workspace_state, bot.workspace_phase = "ready", "切换中断，原绑定已保留"
     bot.workspace_error = reason
+    bot.workspace_eta = None
     bot.workspace_deadline, bot.workspace_operation_id = None, None
     bot.workspace_target_relay_id, bot.workspace_target_dir = None, None
     return True

@@ -26,6 +26,9 @@ OPERATIONS = {
     "workspace-git-status",
     "workspace-git-diff",
     "workspace-probe",
+    # 增量同步（节点 ping 报 workspace_delta 才发）：目标比对并就地落位；换机后查技能文件在不在。
+    "workspace-delta",
+    "workspace-skills",
     # 个人助理停用或换走之后删它的工作目录（只有助理专用实例接）。
     "workspace-remove",
     "ping",
@@ -66,7 +69,13 @@ SLOW_OPERATIONS = {
     "workspace-clone",
     "workspace-pack",
     "workspace-unpack",
+    # 增量同步：比对要给目标目录里没缓存过的文件算哈希，落位要逐个核对收到的文件。
+    "workspace-delta",
 }
+
+# 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
+# 其他操作的响应都很小。控制通道单次响应上限 128MB。
+LARGE_RESPONSES = {"workspace-export", "workspace-delta"}
 
 
 class AgentError(Exception):
@@ -111,9 +120,12 @@ async def call_agent(
     del cipher
     if operation not in OPERATIONS or not relay.is_active or relay.runtime_node_id is None:
         raise AgentError("实例未启用、未绑定运行时节点或操作不支持")
-    timeout = 950 if operation in SLOW_OPERATIONS else 130
-    # 换机清单最多 20 万条（局域网直连），其他操作的响应都很小；控制通道单次响应上限 128MB。
-    limit = 120 * 1024 * 1024 if operation == "workspace-export" else 4 * 1024 * 1024
+    # 增量同步的清单要给 .git 在内的每个文件算哈希（整包复制时可克隆的仓库不用算），按慢操作等。
+    slow = operation in SLOW_OPERATIONS or (
+        operation == "workspace-export" and (payload or {}).get("delta") is True
+    )
+    timeout = 950 if slow else 130
+    limit = 120 * 1024 * 1024 if operation in LARGE_RESPONSES else 4 * 1024 * 1024
     try:
         async with make_http(relay) as client:
             async with client.stream(

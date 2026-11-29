@@ -55,6 +55,10 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # 会话状态镜像：节点每轮结束把会话的原生文件留一份在员工工作目录里，换到看得见同一份目录的
     # 实例后原生续聊。要先在一对节点上人工验证过（见 docs/features/runtime-auto-switch.md）再开。
     "session_state_mirror": "off",
+    # 换运行时的增量同步：目标节点留着上次的副本当基准，只传有变化的文件；管理台发起的切换分两遍
+    # （第一遍员工照常工作）。要先在一对节点上人工验证过（见
+    # docs/features/runtime-auto-switch.md）再开。
+    "workspace_delta_sync": "off",
     # 提示词段落：默认值由 CoreMan 提供，管理台可逐段覆盖。
     **PROMPT_DEFAULTS_BY_KEY,
 }
@@ -129,6 +133,7 @@ class SettingsPatch(BaseModel):
     work_task_notifier_bot_id: _UUID | Literal[""] | None = None
     auto_switch_mode: Literal["off", "observe", "on"] | None = None
     session_state_mirror: Literal["off", "on"] | None = None
+    workspace_delta_sync: Literal["off", "on"] | None = None
     # 提示词段落：min_length=1 挡住「存成空串」——空串不会被 _check_not_null 当成置空，
     # 却会让安全策略/运行模式整段消失。20000 字符够放最长的 codex 输出契约还有余量。
     # 组织背景出厂就是空的，存成空串即「不加这一段」，所以不设 min_length。

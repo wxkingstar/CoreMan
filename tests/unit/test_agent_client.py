@@ -135,3 +135,46 @@ async def test_older_node_execution_failure_keeps_its_frame_code(monkeypatch):
     with pytest.raises(agent_client.AgentError) as caught:
         await agent_client.call_agent(_relay(), None, "install-skill")
     assert caught.value.code is None
+
+
+def test_delta_sync_operations_are_registered():
+    """没登记的操作 call_agent 根本不发：新增的节点命令必须在名单里。"""
+    assert {"workspace-delta", "workspace-skills"} <= agent_client.OPERATIONS
+    # 比对要给目标目录里没缓存过的文件算哈希，落位要核对收到的每个文件。
+    assert "workspace-delta" in agent_client.SLOW_OPERATIONS
+    assert "workspace-skills" not in agent_client.SLOW_OPERATIONS
+
+
+@pytest.mark.parametrize(
+    "operation,payload,seconds",
+    [
+        ("workspace-delta", {"action": "plan"}, 950),
+        # 增量同步的清单要给 .git 在内的每个文件算哈希。
+        ("workspace-export", {"delta": True}, 950),
+        ("workspace-export", {}, 130),
+        ("workspace-export", {"delta": "yes"}, 130),
+        ("workspace-skills", {}, 130),
+    ],
+)
+async def test_delta_sync_operations_get_the_time_they_need(
+    monkeypatch, operation, payload, seconds
+):
+    seen = []
+
+    def handler(req):
+        seen.append(req.extensions["timeout"])
+        return httpx.Response(200, json={"success": True})
+
+    _fake_http(monkeypatch, handler)
+    await agent_client.call_agent(_relay(), None, operation, payload)
+    assert seen[0]["read"] == seconds
+
+
+async def test_delta_plan_may_answer_with_a_long_list_of_paths(monkeypatch):
+    """比对结果是要传的路径（最多 20 万条）：响应上限与换机清单一样，别的操作仍是 4MB。"""
+    body = {"success": True, "need": ["x" * 100] * 50000}
+    _fake_http(monkeypatch, lambda r: httpx.Response(200, json=body))
+    result = await agent_client.call_agent(_relay(), None, "workspace-delta", {"action": "plan"})
+    assert len(result["need"]) == 50000
+    with pytest.raises(agent_client.AgentError, match="Agent 响应超过上限"):
+        await agent_client.call_agent(_relay(), None, "workspace-info")
