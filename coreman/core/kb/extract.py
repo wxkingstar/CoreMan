@@ -79,7 +79,7 @@ class ParseError(Exception):
 
 def content(batch: Batch) -> str:
     """交给抽取回合的本轮内容：来源标识由平台给，材料包在标签里当数据。"""
-    refs = "、".join(batch.refs)
+    refs = batch.alias or "、".join(batch.refs)
     return (
         f"这批材料是：{batch.label}。\n"
         f"可用的来源标识：{refs}\n\n"

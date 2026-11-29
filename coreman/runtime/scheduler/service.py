@@ -485,7 +485,9 @@ class SchedulerService(Service):
         while not self._stop.is_set():
             try:
                 if self.is_leader:
-                    report = await runner.run_due(self._factory, self._store, datetime.now(UTC))
+                    report = await runner.run_due(
+                        self._factory, self._store, datetime.now(UTC), cipher=self._cipher
+                    )
                     if report is not None:
                         self._log.info(
                             "knowledge_run_done",

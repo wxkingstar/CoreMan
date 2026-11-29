@@ -705,6 +705,7 @@ export default {
     selfReminders: "自分の定期タスク",
     myAssistant: "マイアシスタント",
     assistants: "個人アシスタント",
+    knowledge: "ナレッジベース",
     myFeishu: "マイ飛書",
     myWecom: "マイ WeCom",
     myCredentials: "マイ認証情報",

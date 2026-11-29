@@ -18,17 +18,22 @@ from coreman.core.db.models import (
     Bot,
     BotSystemGrant,
     BusinessSystem,
+    ChatLog,
     InboundEvent,
+    KnowledgeChat,
     KnowledgeItem,
     KnowledgeRun,
+    OutboxItem,
+    PlatformApp,
     RelayServer,
     SystemCatalog,
     Team,
     User,
+    UserIdentity,
     WorkTask,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.kb import extract, rounds, runner, wiki
+from coreman.core.kb import chats, extract, notify, rounds, runner, wiki
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.settings_store import SettingsStore
 from tests.fakes.runtime_node import add_node_relay
@@ -46,11 +51,16 @@ class Node:
             LEAD_DIR: {"AGENTS.md": "# 调度员\n\n人写的定位说明。\n"},
             ALPHA_DIR: {"AGENTS.md": ALPHA_RULES, "docs/refund.md": "# 退款\n原路退回。\n"},
         }
+        self.session_purge = 0
+        self.purged: list[str] = []
 
     async def call_agent(self, relay, cipher, operation, payload=None):
         payload = payload or {}
         if operation == "ping":
-            return {"success": True, "workspace_protocol": 1}
+            return {"success": True, "workspace_protocol": 1, "session_purge": self.session_purge}
+        if operation == "session-purge":
+            self.purged.extend(payload["sessions"])
+            return {"success": True, "removed": 1}
         files = self.files.get(payload["working_dir"])
         if files is None:
             raise AgentError("Agent 连接失败（ConnectError）")
@@ -81,6 +91,9 @@ class Model:
         self.extract_extra: list[dict[str, str]] = []
         self.leak = ""
         self.fix_works = True
+        self.tidy_works = True
+        self.tidy_drops = ""
+        self.purge_works = True
         self.skip_ids: set[int] = set()
         self.fail_with: Exception | None = None
         self.before_call: Any = None
@@ -92,6 +105,7 @@ class Model:
                 "dir": working_dir,
                 "prompt": system_prompt,
                 "content": content,
+                "purge": _.get("purge", False),
             }
         )
         if self.before_call is not None:
@@ -115,6 +129,29 @@ class Model:
             self.extract_extra = []
             return json.dumps(items + extra, ensure_ascii=False)
         files = self.node.files[working_dir]
+        if system_prompt == wiki.TIDY_PROMPT:
+            if self.tidy_drops:
+                files["docs/roles.md"] = "\n".join(
+                    line
+                    for line in files["docs/roles.md"].splitlines()
+                    if self.tidy_drops not in line
+                )
+            if self.tidy_works:
+                pages = sorted(p for p in files if p.startswith("docs/") and p != "docs/index.md")
+                files["docs/index.md"] = "\n".join(
+                    f"- [{page}]({page.removeprefix('docs/')})" for page in pages
+                )
+            return "完成"
+        if system_prompt == wiki.PURGE_PROMPT:
+            gone = set(re.findall(r"K-\d+", content))
+            if self.purge_works:
+                for path, text in files.items():
+                    files[path] = "\n".join(
+                        line
+                        for line in text.splitlines()
+                        if not gone & set(re.findall(r"K-\d+", line))
+                    )
+            return "完成"
         if system_prompt == wiki.FIX_PROMPT:
             if self.fix_works:
                 files["docs/roles.md"] = files["docs/roles.md"].replace(self.leak, "")
@@ -139,6 +176,7 @@ class Model:
 def node(monkeypatch: pytest.MonkeyPatch) -> Node:
     fake = Node()
     monkeypatch.setattr(rules_backup, "call_agent", fake.call_agent)
+    monkeypatch.setattr(rounds, "call_agent", fake.call_agent)
     return fake
 
 
@@ -637,3 +675,529 @@ async def test_round_records_the_quota_it_brings_back(
     async with factory() as session:
         saved = await session.get(RelayServer, relay_id)
         assert saved is not None and saved.rate_limit_7d_used_pct == Decimal(96)
+
+
+async def test_round_asks_the_node_to_drop_its_session_record(
+    db_engine: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.relay import probe
+    from coreman.core.relay.sse import FinishEvent, TextDelta
+
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        relay = await add_node_relay(session, health_status="healthy")
+        await session.commit()
+    seen: list[Any] = []
+
+    class Recording(FakeStream):
+        async def chat_stream(self, request, *, total_timeout):
+            seen.append(request.session_id)
+            async for event in super().chat_stream(request, total_timeout=total_timeout):
+                yield event
+
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def call_agent(relay, cipher, operation, payload=None):
+        calls.append((operation, payload or {}))
+        if operation == "session-purge":
+            raise AgentError("节点操作失败")
+        return {"success": True}
+
+    monkeypatch.setattr(
+        probe, "make_client", lambda relay: Recording([TextDelta("好"), FinishEvent("stop")])
+    )
+    monkeypatch.setattr(rounds, "call_agent", call_agent)
+    backend = rounds.Backend(relay=relay, provider="claude", model="m")
+    common = {"system_prompt": "s", "content": "c", "max_turns": 1, "limit_seconds": 5}
+
+    assert await rounds.run_round(backend, working_dir="w", **common) == "好"
+    assert seen == [""] and calls == []
+
+    # 一次性的会话标识；节点删不掉也不影响这一轮的结果。
+    assert await rounds.run_round(backend, working_dir="w", purge=True, **common) == "好"
+    assert uuid.UUID(seen[1])
+    assert calls == [("session-purge", {"working_dir": "w", "sessions": [seen[1]]})]
+
+
+def spoken(text: str, sender: str, kind: str = "user") -> dict[str, Any]:
+    return {
+        "sender": {"sender_type": kind, "platform_user_id": sender},
+        "parts": [{"type": "text", "text": text}],
+    }
+
+
+LONG = (
+    "订单同步这件事以后由订单助手负责接口对接，运营这边只提需求和验收，"
+    "遇到口径不一致的地方由运营负责人拍板。接口文档以订单系统的为准，下游各系统按它适配；"
+    "改接口之前先在这个群里说一声，等运营负责人确认以后再动，验收通过才算做完。"
+)
+YESTERDAY = NOW - timedelta(hours=10)
+
+
+async def seed_groups(engine: AsyncEngine) -> None:
+    """昨天的群对话：一个正常的群、一个外部群、一个群名敏感的群，外加私聊。"""
+    async with make_session_factory(engine)() as session:
+        bots = {row.bot_key: row for row in (await session.execute(select(Bot))).scalars()}
+        owner = (await session.execute(select(User).where(User.login_name == "owner"))).scalar_one()
+        session.add(UserIdentity(user_id=owner.id, platform="feishu", platform_user_id="u1"))
+
+        def said(bot: str, chat: str, msg: str, payload: dict[str, Any], **values: Any):
+            return InboundEvent(
+                bot_id=bots[bot].id,
+                platform="feishu",
+                platform_msg_id=msg,
+                kind="message",
+                chat_type=values.pop("chat_type", "group"),
+                chat_id=chat,
+                sender_platform_user_id=payload["sender"]["platform_user_id"],
+                payload=payload,
+                reply_context={},
+                received_at=values.pop("at", YESTERDAY),
+            )
+
+        def answered(chat: str, answer: str, **values: Any) -> ChatLog:
+            return ChatLog(
+                bot_id=bots["alpha"].id,
+                bot_key="alpha",
+                platform="feishu",
+                user_name="王小明",
+                chat_type="group",
+                chat_id=chat,
+                message_type="text",
+                message_content="问一下",
+                response_content=answer,
+                status="success",
+                request_at=YESTERDAY + timedelta(minutes=2),
+                response_at=YESTERDAY + timedelta(minutes=3),
+                **values,
+            )
+
+        first, second = spoken(LONG, "u1"), spoken("好的，就这么定。" + LONG, "u2")
+        session.add_all(
+            [
+                # 同一条消息被两个 AI 员工各收到一次。
+                said("lead", "oc_group", "om_1", first),
+                said("alpha", "oc_group", "om_1", first),
+                said("lead", "oc_group", "om_2", second, at=YESTERDAY + timedelta(minutes=1)),
+                said("lead", "oc_group", "om_3", spoken("卡片", "", "bot")),
+                answered("oc_group", "收到，订单同步由我来接。"),
+                answered("oc_group", "这是只给本人看的回复", private=True),
+                said("lead", "oc_ext", "om_4", spoken(LONG, "u1")),
+                said("lead", "oc_ext", "om_5", spoken(LONG, "u2")),
+                said("lead", "oc_hr", "om_6", spoken(LONG, "u1")),
+                said("lead", "oc_hr", "om_7", spoken(LONG, "u2")),
+                said("lead", "oc_solo", "om_8", spoken(LONG, "u1")),
+                said(
+                    "lead", "oc_p2p", "om_9", spoken("私聊里的话" + LONG, "u1"), chat_type="single"
+                ),
+            ]
+        )
+        await session.commit()
+
+
+@pytest.fixture
+def group_info(monkeypatch: pytest.MonkeyPatch) -> dict[str, chats.Info | None]:
+    known: dict[str, chats.Info | None] = {
+        "oc_group": chats.Info(name="订单对接", external=False, humans=2),
+        "oc_ext": chats.Info(name="供应商沟通", external=True, humans=5),
+        "oc_hr": chats.Info(name="人事绩效沟通", external=False, humans=3),
+        "oc_solo": chats.Info(name="我的小群", external=False, humans=1),
+    }
+
+    async def lookup(cipher, bot, chat_id):
+        return known.get(chat_id)
+
+    monkeypatch.setattr(chats, "lookup", lookup)
+    return known
+
+
+CIPHER: Any = object()
+
+
+async def test_group_dialogs_are_read_only_from_ordinary_internal_groups(
+    db_engine: AsyncEngine, model, group_info
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+
+    # 节点还不能删会话记录：群对话不读，并说明原因。
+    old = await runner.run(factory, store, NOW, apply=False, cipher=CIPHER)
+    assert "group" not in old["sources"] and old["notes"]["group_needs_node_upgrade"] == 1
+    # 没给密钥（查不了群信息）：也不读。
+    model.node.session_purge = 1
+    assert "group" not in (await runner.run(factory, store, NOW, apply=False))["sources"]
+
+    report = await runner.run(factory, store, NOW, cipher=CIPHER)
+
+    assert report["status"] == "ok" and report["sources"]["group"] == {"units": 1, "batches": 1}
+    assert report["notes"]["group_skipped_external"] == 1
+    assert report["notes"]["group_skipped_sensitive_name"] == 1
+    assert report["notes"]["group_skipped_solo"] == 1
+    extraction = model.of(extract.SYSTEM_PROMPT)
+    assert all(call["purge"] for call in extraction)
+    (call,) = [item for item in extraction if "工作群" in item["content"]]
+    text = call["content"]
+    assert "可用的来源标识：群聊 2026-11-28" in text and "oc_group" not in text
+    assert text.count("王小明：订单同步这件事") == 1
+    assert "同事 1：好的，就这么定。" in text and "AI 员工「订单助手」：收到" in text
+    assert "只给本人看" not in text and "卡片" not in text
+    sent = "\n".join(item["content"] for item in extraction)
+    assert "私聊里的话" not in sent and "供应商" not in sent
+    (row,) = [item for item in await items(db_engine) if item.source_kind == "group"]
+    assert row.source_ref == "group:feishu:oc_group:2026-11-28" and row.status == "compiled"
+    assert row.occurred_on is not None and row.occurred_on.isoformat() == "2026-11-28"
+    assert "（群聊 2026-11-28，K-" in model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert "oc_group" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert await store.get(runner.CURSOR_PREFIX + "group") == {"feishu:oc_group": "2026-11-28"}
+    states = {row["chat_id"]: row["state"] for row in await runner.chat_rows(factory)}
+    assert states == {
+        "oc_group": "scanning",
+        "oc_ext": "external",
+        "oc_hr": "sensitive_name",
+        "oc_solo": "solo",
+    }
+
+    # 读过的日子不再读；查不到群信息的群按外部群处理。
+    group_info["oc_group"] = None
+    again = await runner.run(factory, store, NOW + timedelta(days=1), cipher=CIPHER)
+    assert "group" not in again["sources"]
+
+
+async def test_blocking_a_group_purges_what_came_from_it(
+    db_engine: AsyncEngine, model, group_info
+) -> None:
+    store = await seed(db_engine)
+    await seed_groups(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.session_purge = 1
+    await runner.run(factory, store, NOW, cipher=CIPHER)
+    (row,) = [item for item in await items(db_engine) if item.source_kind == "group"]
+    marker = f"K-{row.id}）"
+    assert marker in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+    async with factory() as session:
+        owner = (
+            await session.execute(select(User.id).where(User.login_name == "owner"))
+        ).scalar_one()
+    assert await runner.exclude_chat(factory, store, "feishu", "oc_group", actor_id=owner) == 1
+
+    (gone,) = [item for item in await items(db_engine) if item.source_kind == "group"]
+    assert gone.status == "purged" and gone.text == ""
+    assert (await runner.status(factory, store))["purge_pending"] is True
+    # 还没到每天的运行时间，也马上清。
+    report = await runner.run_due(factory, store, NOW + timedelta(minutes=10), cipher=CIPHER)
+    assert report is not None and report["mode"] == "purge" and report["purged"] == 1
+    assert marker not in model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert f"- K-{row.id}" in model.of(wiki.PURGE_PROMPT)[0]["content"]
+    assert (await runner.status(factory, store))["purge_pending"] is False
+    assert await runner.run_due(factory, store, NOW + timedelta(minutes=20)) is None
+    async with factory() as session:
+        chat = await session.get(KnowledgeChat, ("feishu", "oc_group"))
+        assert chat is not None and chat.manual and chat.excluded_by == owner
+        session.add(
+            InboundEvent(
+                bot_id=row.bot_id,
+                platform="feishu",
+                platform_msg_id="om_later",
+                kind="message",
+                chat_type="group",
+                chat_id="oc_group",
+                sender_platform_user_id="u1",
+                payload=spoken(LONG + LONG, "u1"),
+                reply_context={},
+                received_at=NOW + timedelta(hours=1),
+            )
+        )
+        await session.commit()
+
+    # 黑名单里的群不再读。
+    later = await runner.run(factory, store, NOW + timedelta(days=1), cipher=CIPHER)
+    assert "group" not in later["sources"] and later["notes"]["group_skipped_manual"] == 1
+
+    # 移出黑名单：只读移出之后的日子。
+    assert await runner.include_chat(factory, store, "feishu", "oc_group") is True
+    assert await runner.include_chat(factory, store, "feishu", "oc_group") is False
+    async with factory() as session:
+        chat = await session.get(KnowledgeChat, ("feishu", "oc_group"))
+        assert chat is not None and not chat.manual and chat.scan_from is not None
+    resumed = await runner.run(factory, store, NOW + timedelta(days=1), cipher=CIPHER)
+    assert "group" not in resumed["sources"]
+
+
+async def test_purge_that_leaves_traces_is_flagged_and_not_retried_every_few_minutes(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    target = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+    model.purge_works = False
+    model.calls.clear()
+
+    assert await runner.purge_items(factory, store, [target.id, 999_999]) == 1
+    report = await runner.cleanup(factory, store, NOW + timedelta(minutes=5))
+
+    assert report is not None and report["status"] == "needs_review"
+    assert report["purge_left"] == [target.id]
+    assert len(model.of(wiki.PURGE_PROMPT)) == 1 + wiki.MAX_FIXES
+    assert await runner.cleanup(factory, store, NOW + timedelta(minutes=15)) is None
+    # 每日运行里再试一次，这次清掉了。
+    model.purge_works = True
+    daily = await runner.run(factory, store, NOW + timedelta(days=1))
+    assert daily["status"] == "ok" and daily["purged"] == 1
+    assert f"K-{target.id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+
+
+async def test_dead_run_is_closed_and_a_live_one_blocks(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        lead = (await session.execute(select(Bot).where(Bot.bot_key == "lead"))).scalar_one()
+        live = KnowledgeRun(bot_id=lead.id, mode="daily", heartbeat_at=datetime.now(UTC))
+        session.add(live)
+        await session.commit()
+        live_id = live.id
+
+    with pytest.raises(runner.KnowledgeError, match="已有一次"):
+        await runner.run(factory, store, NOW)
+
+    # 心跳停了：按中断收尾，新的运行照常开始。
+    async with factory() as session:
+        await session.execute(
+            update(KnowledgeRun)
+            .where(KnowledgeRun.id == live_id)
+            .values(heartbeat_at=datetime.now(UTC) - 2 * runner.STALE_RUNNING)
+        )
+        await session.commit()
+    report = await runner.run(factory, store, NOW)
+    assert report["status"] == "ok"
+    async with factory() as session:
+        dead = await session.get(KnowledgeRun, live_id)
+        assert dead is not None and dead.status == "failed" and dead.error == runner.INTERRUPTED
+        done = (
+            await session.execute(select(KnowledgeRun).where(KnowledgeRun.id != live_id))
+        ).scalar_one()
+        assert done.heartbeat_at is not None
+
+
+async def test_no_backend_means_no_source_is_read(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    await over_quota(db_engine, "claude", "codex")
+
+    async def collect(*args: Any, **kwargs: Any):
+        raise AssertionError("没有后端时不该读来源")
+
+    monkeypatch.setattr(runner, "collect", collect)
+
+    report = await runner.run(make_session_factory(db_engine), store, NOW)
+
+    assert report["status"] == "skipped" and report["sources"] == {}
+
+
+async def test_items_left_from_last_time_are_compiled_before_new_material(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        lead = (await session.execute(select(Bot).where(Bot.bot_key == "lead"))).scalar_one()
+        session.add(
+            KnowledgeItem(
+                bot_id=lead.id,
+                kind="role",
+                topic="遗留",
+                text="上次抽出来还没编进去的一条。",
+                source_kind="task",
+                source_ref="T-1",
+            )
+        )
+        await session.commit()
+
+    report = await runner.run(factory, store, NOW)
+
+    kinds = [call["prompt"] for call in model.calls]
+    assert kinds[0] == wiki.SYSTEM_PROMPT and "上次抽出来还没编进去" in model.calls[0]["content"]
+    assert kinds.index(extract.SYSTEM_PROMPT) == 1
+    assert report["compiled"] == 7
+
+
+async def test_structure_problems_get_one_tidy_round_and_are_reported(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+
+    fixed = await runner.run(factory, store, NOW)
+
+    # 新写出来的页没有登记到目录：整理回合补上。
+    assert len(model.of(wiki.TIDY_PROMPT)) == 1
+    assert "docs/roles.md：没有任何页面链接到它" in model.of(wiki.TIDY_PROMPT)[0]["content"]
+    assert fixed["lint"] == [] and fixed["status"] == "ok"
+
+    # 修不好的问题：报告出来，试过几次就不再每晚重试。
+    model.tidy_works = False
+    del model.node.files[LEAD_DIR]["docs/index.md"]
+    for day in range(1, 5):
+        model.calls.clear()
+        report = await runner.run(factory, store, NOW + timedelta(days=day))
+        assert [item["kind"] for item in report["lint"]] == ["orphan"]
+        assert len(model.of(wiki.TIDY_PROMPT)) == (1 if day <= runner.TIDY_TRIES else 0)
+        assert report["status"] == "ok"
+
+
+async def test_tidy_round_that_loses_a_citation_needs_review(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    model.tidy_drops = "（名录，K-"
+
+    report = await runner.run(factory, store, NOW)
+
+    (lost,) = [item for item in await items(db_engine) if item.source_ref == "roster"]
+    assert report["status"] == "needs_review" and report["lost"] == [lost.id]
+
+
+async def seed_admins(engine: AsyncEngine) -> None:
+    async with make_session_factory(engine)() as session:
+        admin = User(login_name="root", display_name="管理员", role="platform_admin", source="sync")
+        session.add(admin)
+        await session.flush()
+        session.add_all(
+            [
+                UserIdentity(user_id=admin.id, platform="feishu", platform_user_id="u_admin"),
+                PlatformApp(
+                    platform="feishu", name="通知应用", capabilities=["notify"], secret_enc="unused"
+                ),
+            ]
+        )
+        await session.commit()
+
+
+async def notices(engine: AsyncEngine) -> list[str]:
+    async with make_session_factory(engine)() as session:
+        rows = await session.execute(
+            select(OutboxItem).where(OutboxItem.kind == "notify").order_by(OutboxItem.id)
+        )
+        return [row.payload["content"] for row in rows.scalars()]
+
+
+async def test_review_goes_to_platform_admins_after_a_run_that_changed_something(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    factory = make_session_factory(db_engine)
+
+    await runner.run(factory, store, NOW)
+
+    (first,) = await notices(db_engine)
+    assert "并入 Wiki 6 条" in first and "改了 docs/roles.md" in first
+    assert "2026-11-29 的运行：正常完成" in first
+    # 什么都没变的一次运行不打扰人。
+    await runner.run(factory, store, NOW + timedelta(days=1))
+    assert len(await notices(db_engine)) == 1
+
+    # 关掉审阅通知后，需要人看的问题照样发。
+    await runner.configure(factory, store, review="off")
+    model.leak, model.fix_works = "- 联系 13800138000", False
+    model.node.files[ALPHA_DIR]["docs/refund.md"] = "# 退款\n原路退回。\n\n## 时限\n七天内。\n"
+    await runner.run(factory, store, NOW + timedelta(days=2))
+    alert = (await notices(db_engine))[-1]
+    assert "需要处理：编译后检查仍有 1 处命中规则过滤" in alert and "手机号" in alert
+    assert "13800138000" not in alert
+
+
+async def test_admins_hear_about_it_when_nothing_has_run_for_days(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    await over_quota(db_engine, "claude", "codex")
+    factory = make_session_factory(db_engine)
+    async with factory() as session:
+        await session.execute(
+            update(RelayServer).values(rate_limit_7d_resets_at=NOW + timedelta(days=30))
+        )
+        lead = (await session.execute(select(Bot).where(Bot.bot_key == "lead"))).scalar_one()
+        session.add(
+            KnowledgeRun(
+                bot_id=lead.id,
+                mode="daily",
+                status="skipped",
+                started_at=NOW - timedelta(days=4),
+                finished_at=NOW - timedelta(days=4),
+            )
+        )
+        await session.commit()
+
+    await runner.run_due(factory, store, NOW)
+    await runner.run_due(factory, store, NOW + timedelta(hours=1))
+
+    (alert,) = await notices(db_engine)
+    assert "连续 3 天以上没有跑成" in alert and "额度超过阈值" in alert
+
+
+def test_review_text_lists_what_needs_a_person() -> None:
+    report = {
+        "status": "needs_review",
+        "compiled": 3,
+        "extracted": 4,
+        "dropped": 1,
+        "dropped_reasons": {"金额": 1},
+        "purge_left": [5, 6],
+        "lint": [{"kind": "broken_link", "path": "docs/a.md", "detail": "x"}],
+    }
+    text = notify.run_text(report, "2026-11-29")
+    assert "规则过滤丢弃 1 条（金额 1）" in text
+    assert "清除之后 Wiki 里仍然有这些条目的内容：K-5、K-6" in text and "体检：断链 1" in text
+
+
+async def test_item_purged_while_a_purge_is_running_is_picked_up_next_time(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    by_ref = {item.source_ref: item for item in await items(db_engine)}
+    first, late = by_ref["T-1"], by_ref["T-2"]
+    model.calls.clear()
+
+    async def purge_another(count: int) -> None:
+        if count == 1:
+            await runner.purge_items(factory, store, [late.id])
+
+    model.before_call = purge_another
+    await runner.purge_items(factory, store, [first.id])
+    report = await runner.cleanup(factory, store, NOW + timedelta(minutes=5))
+
+    text = model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert report is not None and report["status"] == "ok" and report["purged"] == 1
+    assert f"K-{first.id}）" not in text and f"K-{late.id}）" in text
+    # 标志还在：下一次接着把后来那条清掉。
+    model.before_call = None
+    again = await runner.cleanup(factory, store, NOW + timedelta(minutes=15))
+    assert again is not None and again["purged"] == 1
+    assert f"K-{late.id}）" not in model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert await runner.cleanup(factory, store, NOW + timedelta(minutes=25)) is None
+
+
+async def test_cleanup_that_cannot_start_is_not_recorded_as_a_failed_daily_run(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    await runner.run(factory, store, NOW)
+    target = next(item for item in await items(db_engine) if item.source_ref == "T-1")
+    await runner.purge_items(factory, store, [target.id])
+    async with factory() as session:
+        session.add(
+            KnowledgeRun(bot_id=target.bot_id, mode="daily", heartbeat_at=datetime.now(UTC))
+        )
+        await session.commit()
+
+    assert await runner.run_due(factory, store, NOW + timedelta(minutes=10)) is None
+
+    assert (await store.get(runner.STATE_KEY))["status"] == "ok"
+    assert (await runner.status(factory, store))["purge_pending"] is True
