@@ -8,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -62,6 +62,13 @@ from coreman.runtime.worker.chat.records import log_entry
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import open_stream
 from coreman.runtime.worker.stream_writer import StreamWriter
+
+if TYPE_CHECKING:
+    from coreman.core.chat.handoff import Summarizer
+
+
+# 等摘要时这一轮被停掉、留在后台写完的接续摘要（见 `OpenStage._prepare_handoff`）。
+HANDOFF_WRITES: set[asyncio.Task[None]] = set()
 
 
 def session_viewer_url(ctx: TaskContext, relay: RelayServer, relay_session_id: uuid.UUID) -> str:
@@ -215,6 +222,23 @@ class OpenStage(ChatStageBase):
             or payload.get("collaboration_phase") == "resume"
         ):
             return
+        # 等摘要期间收到停止或新消息：立即返回，由调用方按开轮前取消收尾；摘要在后台照常写完，
+        # 留给下一轮用。后台任务放进 HANDOFF_WRITES 留住引用，免得没写完就被回收。
+        writing = asyncio.create_task(self._write_handoff(ctx, summarizer, intake))
+        HANDOFF_WRITES.add(writing)
+        writing.add_done_callback(HANDOFF_WRITES.discard)
+        stopped = asyncio.create_task(ctx.cancel_event.wait())
+        try:
+            await asyncio.wait({writing, stopped}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            stopped.cancel()
+        if not writing.done():
+            ctx.log.info("handoff_summary_left_running", reason=ctx.cancel_reason)
+
+    async def _write_handoff(
+        self, ctx: TaskContext, summarizer: Summarizer, intake: Intake
+    ) -> None:
+        """`_prepare_handoff` 的后台部分：写接续摘要。出什么错都只记日志，不往外抛。"""
         from coreman.core.chat import handoff
 
         try:

@@ -8,9 +8,10 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from sqlalchemy import select, text
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core.bus import tasks
 from coreman.core.chat import sessions
 from coreman.core.db.models import Bot, ChatLog, ChatSession
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
@@ -152,16 +153,54 @@ async def test_without_a_summary_model_the_step_touches_nothing(
         settings_store=_Settings(called),
         task=SimpleNamespace(payload={}),
         log=SimpleNamespace(info=called.append, warning=called.append),
+        cancel_event=asyncio.Event(),
     )
     await ChatTaskHandler()._prepare_handoff(ctx, SimpleNamespace(bot=bot, session_key="zs"))
     assert called == []
-    # 整轮跑下来同样不调用它。
-    await run(db_engine, await chat_task(db_session, bot, "第五问"), fake)
+    # 整轮跑下来同样不调用它，发出的 SQL 也和把这一步整个去掉时一样多。
+    with_step = await _statements(db_engine, await chat_task(db_session, bot, "第五问"), fake)
     assert called == []
+    await _move_again(db_session, bot)
+
+    async def skipped(*_args: Any) -> None:
+        return None
+
+    with monkeypatch.context() as patched:
+        patched.setattr(ChatTaskHandler, "_prepare_handoff", skipped)
+        without_step = await _statements(
+            db_engine, await chat_task(db_session, bot, "第六问"), fake
+        )
+    assert with_step == without_step > 0
     # 对照：配了摘要模型，这一步才会读会话有效期、去看这个会话。
     ctx.handoff_summarizer = StubSummarizer()
     await ChatTaskHandler()._prepare_handoff(ctx, SimpleNamespace(bot=bot, session_key="zs"))
     assert called[0] == "session_ttl_hours" and len(called) == 2
+
+
+async def _statements(  # type: ignore[no-untyped-def]
+    engine: AsyncEngine, task, relay: FakeRelay
+) -> int:
+    """跑一轮（不配摘要模型），数这一轮在库上执行了多少条 SQL。"""
+    seen: list[str] = []
+
+    def count(*args: Any) -> None:
+        seen.append(args[2])
+
+    event.listen(engine.sync_engine, "before_cursor_execute", count)
+    try:
+        await run(engine, task, relay)
+    finally:
+        event.remove(engine.sync_engine, "before_cursor_execute", count)
+    return len(seen)
+
+
+async def _move_again(db_session: AsyncSession, bot: Bot) -> None:
+    """再换一次底座：会话键又换了新的 relay 会话、等着首轮的文字续接。"""
+    row = await session_row(db_session, bot)
+    row.backend = "codex"
+    await sessions.carry_over(db_session, bot.id, backend="claude", keep=set())
+    await db_session.commit()
+    assert sessions.handoff_target(await session_row(db_session, bot)) is not None
 
 
 class _Settings:
@@ -227,6 +266,7 @@ async def test_only_turns_that_carry_by_session_key_wait_for_a_summary(
             settings_store=_Settings(),
             task=SimpleNamespace(payload=payload),
             log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: None),
+            cancel_event=asyncio.Event(),
         )
         await handler()._prepare_handoff(ctx, SimpleNamespace(bot=bot_row, session_key="zs"))
         return called == [("zs", 48)]
@@ -251,3 +291,47 @@ async def test_only_turns_that_carry_by_session_key_wait_for_a_summary(
     assert not await waits(ChatTaskHandler, {"collaboration_phase": "resume"})
     assistant = SimpleNamespace(id=bot.id, kind="assistant")
     assert not await waits(ChatTaskHandler, {}, assistant)
+
+
+@pytest.mark.parametrize("reason", ["user_stop", "superseded"])
+async def test_stop_or_newer_message_while_waiting_ends_the_turn_cleanly(
+    db_engine: AsyncEngine, db_session: AsyncSession, reason: str
+) -> None:
+    """等摘要的时候用户停了这一轮、或来了新消息：这一轮按开轮前取消干净地结束、不再开流；
+    摘要在后台照常写完，留给下一轮。"""
+    from coreman.runtime.worker.chat.opening import HANDOFF_WRITES
+
+    bot, fake, behind = await from_another_backend(db_engine, db_session)
+    asked, release = asyncio.Event(), asyncio.Event()
+
+    class Blocking(StubSummarizer):
+        async def summarize(self, transcript: str) -> str | None:
+            asked.set()
+            await release.wait()
+            return await super().summarize(transcript)
+
+    task = await chat_task(db_session, bot, "第五问")
+    ctx = build_ctx(
+        db_engine,
+        task,
+        relay_client_factory=lambda _r: fake.client(),
+        handoff_summarizer=Blocking(),
+    )
+    runner = asyncio.create_task(ChatTaskHandler().run(ctx))
+    await asyncio.wait_for(asked.wait(), 10)
+    assert await tasks.request_cancel(db_session, task.id, reason) is True
+    await db_session.commit()
+    await ctx.heartbeat()
+
+    # 不等摘要接口：这一轮立即结束，也不当成处理器崩溃往外抛。
+    await asyncio.wait_for(runner, 5)
+    await ctx.chat_logs.drain(5)
+    row = await tasks.get(db_session, task.id)
+    assert row is not None and (row.status, row.error_code) == ("cancelled", reason)
+    assert len(fake.requests) == len(QUESTIONS)
+    assert len(HANDOFF_WRITES) == 1
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*HANDOFF_WRITES), 10)
+    session = await session_row(db_session, bot)
+    assert session.handoff_summary == SUMMARY and session.handoff_summary_for == behind
