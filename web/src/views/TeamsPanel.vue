@@ -36,7 +36,7 @@ onMounted(async () => {
 })
 
 function emptyForm(): TeamIn {
-  return { slug: '', name_zh: '', name_ja: null, name_en: null, sort_order: 0, enabled: true }
+  return { slug: '', name_zh: '', name_ja: null, name_en: null, sort_order: 0, enabled: true, is_default: false }
 }
 
 const dialogVisible = ref(false)
@@ -70,6 +70,7 @@ function openEdit(team: TeamOut) {
     name_en: team.name_en,
     sort_order: team.sort_order,
     enabled: team.enabled,
+    is_default: team.is_default,
   })
   dialogVisible.value = true
 }
@@ -189,9 +190,20 @@ async function saveRules() {
       />
       <el-table-column
         min-width="140"
-        prop="name_zh"
         :label="t('teams.nameZh')"
-      />
+      >
+        <template #default="{ row }: { row: TeamOut }">
+          {{ row.name_zh }}
+          <el-tag
+            v-if="row.is_default"
+            size="small"
+            type="primary"
+            :data-test="'default-team-' + row.id"
+          >
+            {{ t('teams.defaultTag') }}
+          </el-tag>
+        </template>
+      </el-table-column>
       <el-table-column
         min-width="140"
         prop="name_ja"
@@ -307,6 +319,15 @@ async function saveRules() {
         <el-form-item :label="t('common.enabled')">
           <el-switch v-model="form.enabled" />
         </el-form-item>
+        <el-form-item :label="t('teams.isDefault')">
+          <el-switch
+            v-model="form.is_default"
+            data-test="team-is-default"
+          />
+          <div class="hint">
+            {{ t('teams.isDefaultHint') }}
+          </div>
+        </el-form-item>
       </el-form>
       <template #footer>
         <el-button @click="dialogVisible = false">
@@ -407,4 +428,6 @@ async function saveRules() {
 
 <style scoped>
 .toolbar { margin-bottom: 12px; }
+.hint { width: 100%; font-size: 12px; line-height: 1.5; color: var(--el-text-color-secondary); }
+.el-tag { margin-left: 6px; }
 </style>

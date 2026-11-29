@@ -32,6 +32,11 @@ PLATFORM_CHECK = "platform IN ('wecom','feishu')"
 
 class Team(TimestampMixin, Base):
     __tablename__ = "teams"
+    __table_args__ = (
+        Index(
+            "teams_is_default_uk", "is_default", unique=True, postgresql_where=text("is_default")
+        ),
+    )
     id: Mapped[uuid.UUID] = mapped_column(
         Uuid, primary_key=True, server_default=text("gen_random_uuid()")
     )
@@ -41,6 +46,8 @@ class Team(TimestampMixin, Base):
     name_en: Mapped[str | None] = mapped_column(Text)
     sort_order: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    # 新成员默认团队：同步新建的成员没命中任何部门规则时归到这里；至多一个
+    is_default: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
 
 
 class TeamRule(TimestampMixin, Base):
