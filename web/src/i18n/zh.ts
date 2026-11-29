@@ -703,6 +703,7 @@ export default {
     selfReminders: "我的定时任务",
     myAssistant: "我的助理",
     assistants: "个人助理",
+    knowledge: "知识库",
     myFeishu: "我的飞书",
     myWecom: "我的企业微信",
     myCredentials: "我的凭证",

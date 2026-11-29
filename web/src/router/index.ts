@@ -79,6 +79,12 @@ export const router = createRouter({
           meta: { roles: ['ai_committee', 'platform_admin'] },
         },
         {
+          path: 'knowledge',
+          name: 'knowledge',
+          component: () => import('@/views/KnowledgeView.vue'),
+          meta: { roles: ['platform_admin'] },
+        },
+        {
           path: 'settings',
           name: 'settings',
           component: () => import('@/views/SettingsView.vue'),
