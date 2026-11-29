@@ -4971,3 +4971,88 @@ async def test_presync_failing_in_an_unexpected_way_still_switches(
     assert [p.get("final") for p in applies] == [True]
     await db_session.refresh(bot)
     assert bot.workspace_phase is None and bot.workspace_deadline is None
+
+
+# ---- 退回整包复制时隔离期限跟着延长；预同步期间不重新初始化 ----
+
+
+async def test_fence_deadline_moves_with_the_fallback_full_copy(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    """R5：增量这一遍用掉了 10 分钟才退回整包复制；整包复制做到原来那 30 分钟之后，另一个
+    切换仍被拒绝（隔离没有作废）。"""
+    import asyncio
+
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.bots import workspace_delta, workspace_transfer
+    from coreman.core.db.models import Bot
+    from coreman.core.db.session import make_session_factory
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+    paused, resume = asyncio.Event(), asyncio.Event()
+    started = utcnow()
+    real_now = workspace_transfer.utcnow
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if operation == "workspace-delta" and payload.get("action") == "plan":
+            # 增量这一遍到第 10 分钟才失败。
+            monkeypatch.setattr(
+                workspace_delta, "utcnow", lambda: real_now() + timedelta(minutes=10)
+            )
+            raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+        if operation == "workspace-import":
+            paused.set()
+            await resume.wait()
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    job = asyncio.ensure_future(_background_switch(db_session, bot, target))
+    factory = make_session_factory(db_engine)
+    refused = None
+    deadline = None
+    try:
+        await asyncio.wait_for(paused.wait(), 30)
+        async with factory() as other:
+            row = await other.get(Bot, bot.id)
+            deadline = row.workspace_deadline
+        # 先看期限：没跟着延长的话，到第 31 分钟隔离就作废了，下面那个切换就不试了。
+        assert row.workspace_state == "migrating"
+        if deadline > started + timedelta(minutes=35):
+            # 整包复制做到了第 31 分钟。
+            monkeypatch.setattr(
+                workspace_transfer, "utcnow", lambda: real_now() + timedelta(minutes=31)
+            )
+            try:
+                await asyncio.wait_for(
+                    _other_switch(factory, bot, target.id, kind="sync", monkeypatch=monkeypatch),
+                    10,
+                )
+            except domain.SwitchError as exc:
+                refused = exc
+    finally:
+        monkeypatch.setattr(workspace_transfer, "utcnow", real_now)
+        resume.set()
+        result = await asyncio.wait_for(job, 60)
+    assert deadline is not None and deadline > started + timedelta(minutes=35)
+    assert refused is not None
+    assert (refused.status, refused.message) == (409, "工作目录操作正在进行，请等待完成")
+    assert result.new_relay_id == target.id
+
+
+async def test_initializing_is_refused_while_a_presync_runs(db_session):
+    """M6：重新初始化会清掉预同步的进度与时限，让别的切换以为它不在了。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+    from coreman.core.errors import ApiError
+
+    bot, old, _ = await seed_bot(db_session)
+    deadline = utcnow() + timedelta(minutes=20)
+    bot.workspace_phase, bot.workspace_deadline = workspace_delta.PRESYNC_PHASE, deadline
+    await db_session.commit()
+    with pytest.raises(ApiError) as refused:
+        await workspace_transfer.initialize_workspace(db_session, bot, None)
+    assert refused.value.status_code == 409
+    assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
+    assert bot.workspace_state == "ready"

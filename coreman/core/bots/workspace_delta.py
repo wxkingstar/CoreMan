@@ -417,6 +417,7 @@ async def sync_fenced(
         return None
     before = round(presynced.seconds) if presynced is not None else None
     transfer_id: str | None = None
+    commits: list[asyncio.Future[None]] = []
     try:
         source_ping = await transfer.require_workspace(source, cipher)
         if not supported(source_ping, capability):
@@ -433,7 +434,10 @@ async def sync_fenced(
             # 网关据此在「正在换运行时」的提示里说大约还要多久。
             bot.workspace_eta = utcnow() + timedelta(seconds=seconds)
             bot.workspace_phase = f"同步改动的文件（{count} 项，预计 {seconds} 秒）"
-            await session.commit()
+            # 这一遍的时限可能正好在提交时到：提交照样做完（改走整包复制之前等它），会话还能用。
+            commit = asyncio.ensure_future(session.commit())
+            commits.append(commit)
+            await asyncio.shield(commit)
 
         result: Pass | None = None
         budget: asyncio.Timeout | None = None
@@ -480,12 +484,18 @@ async def sync_fenced(
             error=type(exc).__name__,
             detail=getattr(exc, "detail", None),
         )
+        for commit in commits:
+            with contextlib.suppress(Exception):
+                await commit
         if transfer_id is not None:
             await discard_stage(bot, target, directory, cipher, transfer_id)
         # 估的是增量这一遍；改走整包复制就不作数了，提示回到整包复制的第一步（失败日志据此
         # 说得出是哪一步）。
         bot.workspace_eta = None
         bot.workspace_phase = transfer.COPY_PHASE
+        # 整包复制从现在起重新拿到完整的时限（restart），隔离的期限跟着延长：增量这一遍用掉的
+        # 时间不能让别的切换在整包复制还在做时就把隔离当成作废。
+        bot.workspace_deadline = utcnow() + timedelta(minutes=30)
         await session.commit()
         if transfer_id is not None and restart is not None:
             restart()

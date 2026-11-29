@@ -176,6 +176,11 @@ async def initialize_workspace(session: AsyncSession, bot: Bot, cipher: Cipher |
     relay = await session.get(RelayServer, bot.relay_server_id)
     if relay is None:
         raise ApiError(422, 422, "运行时不存在")
+    from coreman.core.bots import workspace_delta
+
+    if workspace_delta.presync_in_flight(bot):
+        # 切换正在预同步：重新初始化会清掉它的进度与时限，让别的切换以为它不在了。
+        raise ApiError(409, 409, "工作目录操作正在进行，请等待完成")
     await memory_transfer.ensure_idle(session, bot)
     if is_assistant(bot):
         if inactive_assistant(bot):
