@@ -743,18 +743,39 @@ async def test_first_reply_after_a_switch_that_changed_the_model_names_it_once(
     await db_session.commit()
     first = await chat_task(db_session, bot, "你好")
     await run(db_engine, first, FakeRelay("normal"))
-    # 自动切换换了模型之后（换了底座，或目标实例不提供原来的模型），这个会话被标记。
-    await sessions.mark_switch_notice(db_session, bot.id, "codex/demo")
+    # 自动切换换了模型之后（换了底座，或目标实例不提供原来的模型），这个会话被标记；记的是
+    # 换完之后员工用的模型。
+    assert msg("auto_switch_model_changed", model="codex/demo") == (
+        "额度原因，已改用 codex/demo 接着处理"
+    )
+    await sessions.mark_switch_notice(db_session, bot.id, bot.model)
     await db_session.commit()
     second = await chat_task(db_session, bot, "接着说")
     await run(db_engine, second, FakeRelay("normal"))
     s = await stream_of(db_session, second.id)
-    line = msg("auto_switch_model_changed", model="codex/demo")
-    assert line == "额度原因，已改用 codex/demo 接着处理"
+    line = msg("auto_switch_model_changed", model=bot.model)
     assert s.final_text.endswith("\n\n" + line + msg("done_suffix"))
     third = await chat_task(db_session, bot, "再说")
     await run(db_engine, third, FakeRelay("normal"))
     assert line not in (await stream_of(db_session, third.id)).final_text
+
+
+async def test_notice_naming_a_model_this_turn_did_not_run_on_is_dropped_silently(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, exhausted=False)
+    await db_session.commit()
+    first = await chat_task(db_session, bot, "你好")
+    await run(db_engine, first, FakeRelay("normal"))
+    # 记下之后员工又被换了模型（比如管理员手动换回来）：那句话已经不对了。
+    await sessions.mark_switch_notice(db_session, bot.id, "codex/other")
+    await db_session.commit()
+    second = await chat_task(db_session, bot, "接着说")
+    await run(db_engine, second, FakeRelay("normal"))
+    s = await stream_of(db_session, second.id)
+    assert "codex/other" not in s.final_text and s.final_text.endswith(msg("done_suffix"))
+    row = await db_session.get(ChatSession, (bot.id, "zs"), populate_existing=True)
+    assert row is not None and row.switch_notice is None
 
 
 @pytest.mark.usefixtures("assistant_master")
@@ -1102,13 +1123,22 @@ async def test_continuation_leaves_the_queue_state_of_the_original_behind(
         "busy_offer": True,
         "interrupted_previous_task": 7,
         "background_waited": True,
+        "background_hold": "12",
+        "background_offer": True,
         "queued_migrating": True,
     }
     await db_session.commit()
     t.payload = dict(row.payload)
     await run(db_engine, t, FakeRelay("rate_limit"))
     more = await continuation(db_session, t)
-    for key in ("busy_offer", "interrupted_previous_task", "background_waited", "queued_migrating"):
+    for key in (
+        "busy_offer",
+        "interrupted_previous_task",
+        "background_waited",
+        "background_hold",
+        "background_offer",
+        "queued_migrating",
+    ):
         assert key not in more.payload
     assert more.payload["message"] == t.payload["message"]
 

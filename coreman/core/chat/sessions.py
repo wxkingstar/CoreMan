@@ -232,6 +232,8 @@ async def switch_to(
                 "forked_from": None,
                 # 指向历史会话或换新时沿革作废。
                 "lineage": [],
+                # 「已改用〈模型〉接着处理」说的是原来那个会话：换了会话就不说了。
+                "switch_notice": None,
             },
         )
     )

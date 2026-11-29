@@ -321,3 +321,30 @@ async def test_switch_notice_is_taken_once_and_dropped_with_the_session(
     assert (await turn("stale")).switch_notice is None
     assert (await turn("group-1", backend="claude")).switch_notice is None
     assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="stale") is None
+
+
+async def test_switching_to_another_session_drops_the_switch_notice(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        backend="codex",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await sessions.mark_switch_notice(db_session, bot.id, "codex/demo")
+    await db_session.commit()
+    # 指向历史会话或换新（renew）之后，「接着处理」说的已经不是这个会话了。
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="zs",
+        relay_session_id=uuid.uuid4(),
+        backend="codex",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs") is None

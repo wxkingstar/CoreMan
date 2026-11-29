@@ -329,18 +329,22 @@ async def _try_seat(
                 target_id=str(relay.runtime_node_id),
                 diff={"seat": [previous, candidate.seat_id], "bot": [None, str(bot_id)]},
             )
-            await auto_switch.record(
-                session,
-                bot_id=bot_id,
-                trigger=trigger,
-                mode="on",
-                origin=origin,
-                outcome="switched",
-                now=now,
-                chosen=candidate,
-                plan=plan,
-                duration_ms=int((time.monotonic() - started) * 1000),
-            )
+            try:
+                async with session.begin_nested():
+                    await auto_switch.record(
+                        session,
+                        bot_id=bot_id,
+                        trigger=trigger,
+                        mode="on",
+                        origin=origin,
+                        outcome="switched",
+                        now=now,
+                        chosen=candidate,
+                        plan=plan,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    )
+            except Exception:  # noqa: BLE001 节点已经换了席位：记录出错不能让席位和额度回滚
+                log.warning("auto_switch_seat_not_recorded", bot_id=str(bot_id), exc_info=True)
             await session.commit()
     except (_Skip, AgentError, ApiError, TimeoutError) as exc:
         await _attempt_failed(

@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import auto_switch, auto_switch_act, switch_relay
 from coreman.core.bots.auto_switch_act import Act, ensure_capacity
+from coreman.core.bus import tasks
 from coreman.core.chat import sessions
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
@@ -189,6 +190,118 @@ async def test_switches_to_another_seat_and_records_it(
     # 换好之后当前账号有余量：再来一次什么都不做。
     assert await act(db_engine, bot) == Act("healthy")
     assert len(agent.calls) == 1
+
+
+async def test_failing_to_record_a_seat_switch_keeps_the_switch(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await account_quota(db_session, "claude", "b@example.com", used=(20, 30))
+    await db_session.commit()
+    original = auto_switch.record
+
+    async def broken(*args: object, **kwargs: object) -> AutoSwitchEvent:
+        if kwargs.get("outcome") == "switched":
+            raise RuntimeError("boom")
+        return await original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(auto_switch, "record", broken)
+    # 节点已经换了席位：记录写不进去也不能把平台这边的席位和额度回滚。
+    assert await act(db_engine, bot) == Act("seat")
+    assert agent.calls == [("seat-activate", {"seat_id": S1})]
+    await db_session.refresh(node)
+    assert accounts.active_seat(node, "claude") == S1
+    await db_session.refresh(relay)
+    assert float(relay.rate_limit_7d_used_pct) == 30.0
+    assert await events(db_session) == []
+
+
+async def test_seat_guard_is_released_when_the_body_raises(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    _, relay, _ = await seed_bot(db_session)
+    factory = make_session_factory(db_engine)
+    with pytest.raises(RuntimeError):
+        async with seat_switch.guard(factory, relay.runtime_node_id, "claude"):
+            raise RuntimeError("boom")
+    async with seat_switch.guard(
+        factory, relay.runtime_node_id, "claude", wait_seconds=0.2, poll_seconds=0.05
+    ):
+        pass
+
+
+async def test_seat_activation_commits_before_it_calls_the_node(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, relay, node, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+    seen: list[bool] = []
+    async with factory() as session:
+        fresh = await session.get(type(relay), relay.id)
+        assert fresh is not None
+
+        async def call(operation: str, payload: dict) -> dict:
+            # 等节点期间这条会话不占着事务（也就不占着锁）。
+            seen.append(session.in_transaction())
+            return await agent(fresh, None, operation, payload)
+
+        await seat_switch.activate(session, node.id, fresh, "claude", S1, call)
+        await session.commit()
+    assert seen == [False]
+
+
+async def test_unexpected_error_in_an_automatic_job_releases_the_fence_and_is_recorded(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.runtime.worker import relay_switch as handler_module
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+
+    async def broken(session: AsyncSession, *, bot: Bot, **_kwargs: object) -> None:
+        bot.workspace_state = "migrating"
+        await session.commit()
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(handler_module, "switch_relay", broken)
+    with pytest.raises(RuntimeError):
+        await run_switch(db_engine, db_session)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == relay.id and bot.workspace_state == "ready"
+    (event,) = await events(db_session)
+    assert (event.outcome, event.target_relay_id) == ("failed", spare.id)
+    assert event.error == "切换中断：RuntimeError"
+
+
+async def test_manual_job_without_an_origin_behaves_as_before(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """旧版服务端排的切换作业载荷里没有 origin：不复查、不记自动切换记录，照常换。"""
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+
+    async def never(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("不该复查")
+
+    monkeypatch.setattr(auto_switch_act, "recheck", never)
+    await tasks.enqueue(
+        db_session,
+        tasks.NewTask(
+            bot_id=bot.id,
+            kind="relay_switch",
+            payload={"user_id": str(bot.created_by), "target_relay_server_id": str(spare.id)},
+        ),
+    )
+    await db_session.commit()
+    done = await run_switch(db_engine, db_session)
+    assert done.status == "succeeded" and done.result["ok"] is True
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == spare.id and relay.id != spare.id
+    assert await events(db_session) == []
 
 
 async def test_seat_without_a_reading_is_probed_before_it_is_chosen(

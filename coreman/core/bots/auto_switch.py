@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -94,11 +94,13 @@ class Candidate:
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Candidate:
-        """`as_json` 的逆运算：切换作业的载荷里带着选中的候选。"""
+        """`as_json` 的逆运算：切换作业的载荷里带着选中的候选。别的版本写的载荷可能少了或多了
+        字段：少了的用默认值，不认识的不要。"""
         until = data.get("until")
+        known = {f.name for f in fields(cls)}
         return cls(
             **{
-                **data,
+                **{k: v for k, v in data.items() if k in known},
                 "node_id": uuid.UUID(str(data["node_id"])),
                 "relay_id": uuid.UUID(str(data["relay_id"])),
                 "until": datetime.fromisoformat(until) if until else None,

@@ -650,6 +650,10 @@ async def test_exhausted_accounts_can_be_listed_with_their_recovery_time(
     # 切换作业的载荷里带着选中的候选：转成 JSON 再读回来是同一个。
     for candidate in plan:
         assert Candidate.from_json(candidate.as_json()) == candidate
+    # 旧版本写的载荷没有 `until`，新版本写的可能多出这里不认识的键：都读得出来。
+    legacy = {k: v for k, v in plan[0].as_json().items() if k != "until"}
+    assert Candidate.from_json(legacy) == plan[0]
+    assert Candidate.from_json({**plan[1].as_json(), "added_later": 1}) == plan[1]
 
 
 async def test_unattended_plan_treats_a_manager_creator_as_a_plain_member(

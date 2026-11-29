@@ -55,6 +55,10 @@ QUEUE_STATE_KEYS = (
     "busy_offer",
     "interrupted_previous_task",
     "background_waited",
+    # 排在别人的后台阶段后面（`background_hold` 是那次后台阶段，`background_offer` 是给这条
+    # 发过「等它还是停掉」的卡）：续跑不在那个队里。
+    "background_hold",
+    "background_offer",
     "queued_migrating",
 )
 WAIT_EXPIRED_CODE = "quota_wait_expired"
@@ -353,7 +357,8 @@ class CapacityStage(ChatStageBase):
         except Exception:  # noqa: BLE001 只是多说一句，不能耽误这条回复
             ctx.log.warning("auto_switch_notice_failed", exc_info=True)
             return verdict
-        if not model:
+        if not model or model != pre.request.model:
+            # 记下之后员工又换了模型（比如管理员手动换过）：这句话已经不对了，取走不说。
             return verdict
         note = "\n\n" + msg("auto_switch_model_changed", ctx.locale, model=model)
         done = msg("done_suffix", ctx.locale)
