@@ -171,6 +171,7 @@ WRITE_CARD_EVENTS = frozenset(
         "systems_write",
         "systems_batch",
         "member_write",
+        "work_task_create",
     }
 )
 SCHEDULE_EVENT = "personal_schedule"

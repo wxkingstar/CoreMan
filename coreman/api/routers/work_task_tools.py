@@ -61,6 +61,8 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     # 只有调用这些工具时才锁任务行，列工具、领取别的任务都不锁。
     locking = method == "tools/call" and params.get("name") in agent_tools.NAMES
     current = await _current(session, task, bot, lock=locking)
+    # 私聊的对话回合：find_assignees、create_task 是提议建任务的那两个（与做任务的同名）。
+    private = capability.private and current is None
     hello = mcp_rpc.hello(rid, method, params, "coreman-tasks")
     if hello is not None:
         return hello
@@ -68,7 +70,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     if method in ("ping", "tools/list"):
         if params:
             return mcp_rpc.error(rid, -32602, "Invalid params")
-        listed = tools.definitions() + (agent_tools.definitions() if current else [])
+        listed = tools.definitions(private=private) + (agent_tools.definitions() if current else [])
         result = {} if method == "ping" else {"tools": listed}
     elif method == "tools/call":
         if (
@@ -79,7 +81,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             return mcp_rpc.error(rid, -32602, "Invalid params")
         name, arguments = params["name"], params.get("arguments", {})
         value: dict[str, Any] | str
-        if name in agent_tools.NAMES:
+        if name in agent_tools.NAMES and not (private and name in tools.PRIVATE_NAMES):
             value = (
                 await agent_tools.invoke(
                     session,

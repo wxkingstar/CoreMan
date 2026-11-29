@@ -25,6 +25,7 @@ def mount(
     kind: str,
     public_base_url: str,
     mcp_supported: bool,
+    private: bool = False,
 ) -> bool:
     """在 env 里加上任务工具的挂载；挂不了时返回 False（不改 env）。"""
     if not mcp_supported or bot.platform != "feishu" or is_assistant(bot):
@@ -37,6 +38,6 @@ def mount(
     mounts.append({"key": tools.MOUNT_KEY, "url": public_base_url.rstrip("/") + tools.API_PATH})
     env[MCP_MOUNTS_ENV] = json.dumps(mounts)
     env[token_env_var(tools.MOUNT_KEY)] = tools.issue_capability(
-        cipher, task_id=task_id, bot_id=bot.id, actor_id=actor_id, kind=kind
+        cipher, task_id=task_id, bot_id=bot.id, actor_id=actor_id, kind=kind, private=private
     )
     return True
