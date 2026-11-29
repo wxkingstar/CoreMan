@@ -4563,3 +4563,223 @@ async def test_reaper_clears_the_presync_phase_of_a_lost_switch_job(db_session):
     await db_session.commit()
     await db_session.refresh(bot)
     assert bot.workspace_phase is None and bot.workspace_error is None
+
+
+# ---- 增量同步单独限时，做不成时整包复制仍有完整的时间 ----
+
+
+def _hang_on(real, seen, *steps):
+    """`steps` 里的 (操作, action) 永远不回答（节点还占着操作锁）；别的照常转给真实节点。"""
+    import asyncio
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if (operation, payload.get("action")) in steps:
+            seen.append((operation, payload))
+            await asyncio.Event().wait()
+        return await real(relay, cipher, operation, payload)
+
+    return call
+
+
+@pytest.mark.parametrize("abort_hangs", [False, True])
+async def test_delta_pass_that_never_answers_leaves_the_full_copy_its_whole_budget(
+    client, db_session, monkeypatch, tmp_path, abort_hangs
+):
+    import asyncio
+
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(workspace_delta, "DELTA_BUDGET", 0.3)
+    monkeypatch.setattr(workspace_delta, "ABORT_TIMEOUT", 0.2)
+    steps = [("workspace-delta", "plan")]
+    if abort_hangs:
+        steps.append(("workspace-delta", "abort"))
+    call = _hang_on(workspace_transfer.call_agent, seen, *steps)
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    restarted = []
+    real_reschedule = asyncio.Timeout.reschedule
+
+    def reschedule(self, when):
+        # asyncio.timeout 进入时自己也调一次：只记增量这一遍开始之后、往后挪到 24 分钟以外的
+        # 那一次（重新给满时限）。
+        started = any(op == "workspace-delta" for op, _ in seen)
+        if started and when is not None and when - asyncio.get_running_loop().time() > 24 * 60:
+            restarted.append(when)
+        return real_reschedule(self, when)
+
+    monkeypatch.setattr(asyncio.Timeout, "reschedule", reschedule)
+    # 回归时切换会一直等着：让测试失败，而不是挂住整个测试集。
+    response = await asyncio.wait_for(_copy_switch(client, db_session, bot, target), 30)
+    assert response.status_code == 200, response.text
+    steps_seen = _workspace_steps(seen)
+    assert steps_seen.count(("workspace-delta", "abort")) == 1
+    assert ("workspace-finish", None) in steps_seen
+    # 整包复制从现在起重新拿到完整的 25 分钟。
+    assert len(restarted) == 1
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "changed.txt").read_text() == "新内容"
+
+
+async def test_every_delta_call_carries_a_shrinking_deadline(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_delta
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    ticks = iter(range(0, 10_000, 7))
+    monkeypatch.setattr(workspace_delta, "clock", lambda: float(next(ticks)))
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    calls = [
+        (op, p)
+        for op, p in seen
+        if op in ("workspace-export", "workspace-delta", "workspace-pack", "workspace-unpack")
+    ]
+    assert calls and all(type(p.get("deadline")) is int and p["deadline"] >= 1 for _, p in calls)
+    deadlines = [p["deadline"] for _, p in calls]
+    assert deadlines == sorted(deadlines, reverse=True) and deadlines[0] > deadlines[-1]
+    assert deadlines[0] <= workspace_delta.DELTA_BUDGET
+
+
+async def test_full_copy_after_a_failed_delta_pass_shows_its_own_first_step(
+    db_session, monkeypatch, tmp_path
+):
+    """没做成改走整包复制：提示回到整包复制的第一步，不再说「同步改动的文件」。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if (payload or {}).get("action") == "plan":
+            raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    capability = await real(target, None, "ping")
+    restarted = []
+    result = await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        directory,
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=None,
+        with_state=False,
+        restart=lambda: restarted.append(True),
+    )
+    assert result is None and restarted == [True]
+    await db_session.refresh(bot)
+    assert bot.workspace_phase == workspace_transfer.COPY_PHASE
+
+
+async def test_sync_fenced_never_runs_for_an_assistant(client, db_session, monkeypatch, tmp_path):
+    from coreman.core.bots import workspace_delta
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen = await _assistant_agents(
+        client, db_session, tmp_path, monkeypatch
+    )
+    db_session.add(Setting(key="workspace_delta_sync", value="on"))
+    await db_session.commit()
+    seen.clear()
+    result = await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        str(tmp_path / "destination" / bot.bot_key),
+        None,
+        uuid.uuid4(),
+        capability={"workspace_delta": 1, "workspace_pack": 1},
+        baseline=True,
+        presynced=None,
+        with_state=False,
+    )
+    assert result is None and seen == []
+
+
+async def test_plan_naming_a_path_outside_the_manifest_is_not_trusted(
+    client, db_session, monkeypatch, tmp_path
+):
+    """目标说要一个源清单里没有的路径：这一遍不做，改走整包复制（落位本身其实做得成）。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if (payload or {}).get("action") == "plan":
+            result = {**result, "need": [*result["need"], "ghost.txt"]}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    steps = _workspace_steps(seen)
+    assert ("workspace-delta", "apply") not in steps and ("workspace-finish", None) in steps
+
+
+async def test_delta_pass_reads_small_chunks_from_an_older_source(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "ping" and relay.id == old.id:
+            result = {k: v for k, v in result.items() if k != "workspace_read_raw"}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    reads = [p for op, p in seen if op == "workspace-pack" and p.get("action") == "read"]
+    assert reads and all(
+        p["delta"] and p["length"] <= workspace_transfer.LEGACY_READ_CHUNK for p in reads
+    )
+
+
+async def test_fault_on_the_direct_route_falls_back_to_the_full_copy(
+    client, db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    nodes = _direct(monkeypatch, tmp_path, agents, ["office", "office"])
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        payload = payload or {}
+        if payload.get("delta") and payload.get("action") == "extract":
+            seen.append((operation, payload))
+            raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    try:
+        response = await _copy_switch(client, db_session, bot, target)
+    finally:
+        for node in nodes:
+            node.close()
+    assert response.status_code == 200, response.text
+    steps = _workspace_steps(seen)
+    assert ("workspace-unpack", "fetch") in steps
+    assert ("workspace-delta", "abort") in steps and ("workspace-finish", None) in steps

@@ -54,6 +54,10 @@ DIRECT_MAX_FILES = 200000
 DIRECT_POLL_SECONDS = 1.0
 DIRECT_STALL_SECONDS = 120
 SESSION_COPY_TIMEOUT = 5 * 60
+# 换运行时从开始准备目标到收尾的总时限；增量同步没做成改走整包复制时，整包复制重新拿到这么多。
+SWITCH_TIMEOUT = 25 * 60
+# 整包复制第一步的提示（增量同步没做成、改走整包复制时也回到这一句）。
+COPY_PHASE = "准备目标工作文件"
 # 节点打包时发现源文件（含会话状态镜像）在复制途中变了，报的固定提示。
 SOURCE_CHANGED = "源文件在复制时发生变化，请重试"
 # 各会话的文件互不相干，并行搬；每个会话内部仍按块串行。
@@ -451,18 +455,25 @@ async def transfer_pack(
     chunk_size: int,
     *,
     route: dict[str, Any] | None = None,
+    extra: Callable[[], dict[str, Any]] | None = None,
 ) -> None:
     """两端都支持时整包传：源节点把清单里的文件打成一个压缩包，按块读走、写到目标，目标核对
     大小与哈希后只按清单解开。调用次数从「每个文件至少一读一写」降到「每块一读一写」。
 
     `route` 是同一网络区里源节点的直连信息：压缩包由目标节点直接从源节点拉取，平台只下发令牌
-    与核对结果。拉不通且目录在中转上限之内时退回按块中转，超出上限就停下（绑定不变）。"""
+    与核对结果。拉不通且目录在中转上限之内时退回按块中转，超出上限就停下（绑定不变）。
+
+    `extra()` 给的字段并进这里发的每一条命令（增量同步给每一步带上剩下的时限 deadline）。"""
     if not any("link" not in entry for entry in manifest):
         return
+
+    def more() -> dict[str, Any]:
+        return extra() if extra is not None else {}
+
     job = {**src, "transfer_id": dst["transfer_id"]}
     token = secrets.token_hex(32) if route else None
     try:
-        create: dict[str, Any] = {**job, "action": "create", "manifest": manifest}
+        create: dict[str, Any] = {**job, "action": "create", "manifest": manifest, **more()}
         if token:
             create["serve_token"] = token
         packed = await call_agent(source, cipher, "workspace-pack", create)
@@ -475,7 +486,7 @@ async def transfer_pack(
                     target,
                     cipher,
                     "workspace-unpack",
-                    {**dst, "action": "extract", "size": size, "hash": pack_hash},
+                    {**dst, "action": "extract", "size": size, "hash": pack_hash, **more()},
                 )
                 return
 
@@ -484,7 +495,7 @@ async def transfer_pack(
                 source,
                 cipher,
                 "workspace-pack",
-                {**job, "action": "read", "offset": offset, "length": chunk_size},
+                {**job, "action": "read", "offset": offset, "length": chunk_size, **more()},
             )
 
         async def write(_: dict[str, Any], offset: int, chunk: dict[str, Any]) -> None:
@@ -495,7 +506,7 @@ async def transfer_pack(
                 target,
                 cipher,
                 "workspace-unpack",
-                {**dst, "action": "write", "offset": offset, "data": chunk["data"]},
+                {**dst, "action": "write", "offset": offset, "data": chunk["data"], **more()},
             )
 
         steps: list[tuple[dict[str, Any], int]] = [
@@ -506,12 +517,14 @@ async def transfer_pack(
             target,
             cipher,
             "workspace-unpack",
-            {**dst, "action": "extract", "size": size, "hash": pack_hash},
+            {**dst, "action": "extract", "size": size, "hash": pack_hash, **more()},
         )
     finally:
         # 源节点的暂存压缩包用完就删；删不掉也会被过期清理扫掉，不影响结果。
         with contextlib.suppress(AgentError, TimeoutError):
-            await call_agent(source, cipher, "workspace-pack", {**job, "action": "remove"})
+            await call_agent(
+                source, cipher, "workspace-pack", {**job, "action": "remove", **more()}
+            )
 
 
 def within_relay_limits(manifest: list[dict[str, Any]]) -> bool:
@@ -1097,7 +1110,7 @@ async def prepare_switch(
             bot.workspace_phase = "检查目标目录"
             bot.workspace_deadline = utcnow() + timedelta(minutes=30)
             await session.commit()
-        async with asyncio.timeout(25 * 60):
+        async with asyncio.timeout(SWITCH_TIMEOUT) as budget:
             capability = await require_workspace(target, cipher)
             info = await call_agent(
                 target,
@@ -1173,7 +1186,7 @@ async def prepare_switch(
                 allow_stored=allow_stored_memory and mode != "copy",
             )
             await memory_transfer.require_shared_layout(session, bot, target, capability)
-            bot.workspace_phase = "共享存储，跳过文件复制" if shared else "准备目标工作文件"
+            bot.workspace_phase = "共享存储，跳过文件复制" if shared else COPY_PHASE
             await session.commit()  # Snapshot survives subsequent transfer failure.
             # 会话状态镜像开着时，目标看得到镜像（同一份目录，或镜像随文件搬了过去）的会话
             # 不用逐个搬。
@@ -1206,6 +1219,10 @@ async def prepare_switch(
                     baseline=occupied and bool(info.get("owned")),
                     presynced=presynced,
                     with_state=mirroring,
+                    # 做过一遍又没做成：整包复制重新拿到完整的时限，不被那一遍用掉的时间饿着。
+                    restart=lambda: budget.reschedule(
+                        asyncio.get_running_loop().time() + SWITCH_TIMEOUT
+                    ),
                 )
                 if mirrors is None:
                     mirrors = await copy_files(

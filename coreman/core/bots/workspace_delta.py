@@ -55,6 +55,10 @@ RUNTIME_CAPABILITY = "workspace_delta_v1"
 # 预同步期间员工不隔离，工作目录面板上显示这一句。
 PRESYNC_PHASE = "预同步文件（员工照常工作）"
 PRESYNC_TIMEOUT = 20 * 60
+# 隔离之后那一遍自己的时限：到点就当没做成，改走整包复制（整包复制另有完整的时限）。
+DELTA_BUDGET = 600.0
+# 丢掉目标暂存目录（abort）最多等这么久：等不到也不要紧，节点会把过期的暂存目录扫掉。
+ABORT_TIMEOUT = 30.0
 # 第一遍至少传了这么多，测出来的速度才拿来估第二遍。
 MIN_SAMPLE_BYTES = 256 * 1024
 # 文件之外的收尾（部署记忆、会话、改绑定）估这么多秒；估出来的数按 5 秒取整。
@@ -119,6 +123,7 @@ async def run_pass(
     final: bool,
     with_state: bool,
     planned: Callable[[int, int], Awaitable[None]] | None = None,
+    until: float | None = None,
 ) -> Pass:
     """一遍同步：源出清单 → 目标比对 → 只传有变化的 → 目标就地落位。
 
@@ -129,8 +134,17 @@ async def run_pass(
     会话状态镜像只随最后一遍走（那时手上的轮次都结束了，没有谁还会改它），而且要两端都报
     `workspace_state`：这一遍的每一步都带 `state_mirror`，源节点照整包复制的规矩挑会话镜像。
     带着镜像打包时节点报「源文件在复制时发生变化」，抛 `transfer.MirrorChanged`。
+
+    `until`（clock() 的时刻）是这一遍的时限：每条命令都带上剩下的整秒数 deadline（至少 1），
+    节点到点就停下，平台按它定这条命令等多久（见 agent_client.call_agent）。
     """
     started = clock()
+
+    def remaining() -> dict[str, Any]:
+        if until is None:
+            return {}
+        return {"deadline": max(1, int(until - clock()))}
+
     src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id), "delta": True}
     dst: dict[str, Any] = {
         "working_dir": directory,
@@ -156,7 +170,10 @@ async def run_pass(
         int(target_ping.get("workspace_chunk") or transfer.CHUNK_SIZE),
         transfer.MAX_CHUNK,
     )
-    export = await transfer.node_call(source, cipher, "workspace-export", src)
+    if not source_ping.get("workspace_read_raw"):
+        # 与整包复制同一条规则（copy_files_once）：旧源节点读块时还附原文，块大了会超出响应上限。
+        chunk_size = min(chunk_size, transfer.LEGACY_READ_CHUNK)
+    export = await transfer.node_call(source, cipher, "workspace-export", {**src, **remaining()})
     manifest = export.get("manifest")
     limit = transfer.DIRECT_MAX_FILES if route else transfer.MAX_FILES
     if not isinstance(manifest, list) or len(manifest) > limit:
@@ -165,7 +182,7 @@ async def run_pass(
         target,
         cipher,
         "workspace-delta",
-        {**dst, "action": "plan", "final": final, "manifest": manifest},
+        {**dst, "action": "plan", "final": final, "manifest": manifest, **remaining()},
     )
     wanted = plan.get("need")
     if not isinstance(wanted, list):
@@ -181,7 +198,7 @@ async def run_pass(
     moving = clock()
     try:
         await transfer.transfer_pack(
-            source, target, cipher, src, dst, need, chunk_size, route=route
+            source, target, cipher, src, dst, need, chunk_size, route=route, extra=remaining
         )
     except AgentError as exc:
         if state and exc.detail == transfer.SOURCE_CHANGED:
@@ -197,6 +214,7 @@ async def run_pass(
             "action": "apply",
             "final": final,
             "content": transfer.instruction_content(bot),
+            **remaining(),
         },
     )
     # 最后一遍是严格的：清单里的每一项要么目标上原来就一样（比对时按哈希认的），要么这一遍落了位
@@ -220,20 +238,22 @@ async def run_pass(
 async def discard_stage(
     bot: Bot, target: RelayServer, directory: str, cipher: Cipher | None, transfer_id: str
 ) -> None:
-    """一遍没做完：让目标节点把暂存目录删掉。删不掉不要紧，节点会把过期的暂存目录扫掉。"""
+    """一遍没做完：让目标节点把暂存目录删掉。删不掉、等不到（最多等 ABORT_TIMEOUT）都不要紧，
+    节点会把过期的暂存目录扫掉；它的失败从不盖住原来的错误。"""
     with contextlib.suppress(AgentError, TimeoutError):
-        await transfer.node_call(
-            target,
-            cipher,
-            "workspace-delta",
-            {
-                "working_dir": directory,
-                "bot_id": str(bot.id),
-                "transfer_id": transfer_id,
-                "delta": True,
-                "action": "abort",
-            },
-        )
+        async with asyncio.timeout(ABORT_TIMEOUT):
+            await transfer.node_call(
+                target,
+                cipher,
+                "workspace-delta",
+                {
+                    "working_dir": directory,
+                    "bot_id": str(bot.id),
+                    "transfer_id": transfer_id,
+                    "delta": True,
+                    "action": "abort",
+                },
+            )
 
 
 async def presync(
@@ -287,10 +307,13 @@ async def presync(
             target_ping=target_ping,
             final=False,
             with_state=False,
+            until=until,
         )
 
     result: Pass | None = None
     stopped = False
+    # 节点那边按同一个时限停下（PRESYNC_TIMEOUT 到点时平台不再等，节点也不再占着操作锁）。
+    until = clock() + PRESYNC_TIMEOUT
     work = asyncio.ensure_future(first_pass())
     waiter = asyncio.ensure_future(cancelled.wait()) if cancelled is not None else None
     try:
@@ -357,6 +380,7 @@ async def sync_fenced(
     baseline: bool,
     presynced: Pass | None,
     with_state: bool,
+    restart: Callable[[], None] | None = None,
 ) -> set[tuple[str, str]] | None:
     """隔离之后的那一遍。返回会话状态镜像随文件到了目标的会话（与 copy_files 的返回值同义）。
 
@@ -364,6 +388,10 @@ async def sync_fenced(
     复制——整包复制会把目标目录整个换掉，增量做到一半留下的东西不碍事。
     `baseline`：目标目录里已经有本员工的副本。`presynced` 是预同步的结果，用来估这一遍要多久。
     带着镜像的一遍因为源文件途中变了没做成时，不带镜像再做一遍（与整包复制同一条规则）。
+
+    这一遍有自己的时限 DELTA_BUDGET（不与整包复制共用调用方的时限）：到点、或任何一步没做成，
+    丢掉目标的暂存目录，把提示改回整包复制的第一步，调用 `restart()`（调用方据此让整包复制重新
+    拿到完整的时限），返回 None。
     """
     if (
         not baseline
@@ -393,28 +421,41 @@ async def sync_fenced(
             await session.commit()
 
         result: Pass | None = None
-        for attempt, state in enumerate((with_state, False)):
-            # 暂存目录按迁移标识分开：重来一遍、或这条路没做成改走整包复制时，各自的暂存互不相干。
-            transfer_id = str(uuid.uuid5(operation_id, f"delta-{attempt}"))
-            try:
-                result = await run_pass(
-                    bot,
-                    source,
-                    target,
-                    directory,
-                    cipher,
-                    transfer_id=transfer_id,
-                    source_ping=source_ping,
-                    target_ping=capability,
-                    final=True,
-                    with_state=state,
-                    planned=planned,
-                )
-                break
-            except transfer.MirrorChanged:
-                # 镜像不能让本来能成的同步失败：丢掉这一遍的暂存，不带镜像重来（只这一次）。
-                log.warning("workspace_state_changed_retry", bot_id=str(bot.id), route="delta")
-                await discard_stage(bot, target, directory, cipher, transfer_id)
+        budget: asyncio.Timeout | None = None
+        try:
+            async with asyncio.timeout(DELTA_BUDGET) as budget:
+                until = clock() + DELTA_BUDGET
+                for attempt, state in enumerate((with_state, False)):
+                    # 暂存目录按迁移标识分开：重来一遍、或这条路没做成改走整包复制时，各自的暂存
+                    # 互不相干。
+                    transfer_id = str(uuid.uuid5(operation_id, f"delta-{attempt}"))
+                    try:
+                        result = await run_pass(
+                            bot,
+                            source,
+                            target,
+                            directory,
+                            cipher,
+                            transfer_id=transfer_id,
+                            source_ping=source_ping,
+                            target_ping=capability,
+                            final=True,
+                            with_state=state,
+                            planned=planned,
+                            until=until,
+                        )
+                        break
+                    except transfer.MirrorChanged:
+                        # 镜像不能让本来能成的同步失败：丢掉这一遍的暂存，不带镜像重来（只这一次）。
+                        log.warning(
+                            "workspace_state_changed_retry", bot_id=str(bot.id), route="delta"
+                        )
+                        await discard_stage(bot, target, directory, cipher, transfer_id)
+        except TimeoutError:
+            # 只有这一遍自己的时限到了才算没做成；调用方的时限、取消照常往外传。
+            if budget is None or not budget.expired():
+                raise
+            raise ApiError(504, 504, "增量同步超过时限") from None
         if result is None:
             raise ApiError(409, 409, transfer.SOURCE_CHANGED)
     except (ApiError, AgentError, ValueError, KeyError, TypeError) as exc:
@@ -426,10 +467,13 @@ async def sync_fenced(
         )
         if transfer_id is not None:
             await discard_stage(bot, target, directory, cipher, transfer_id)
-        if bot.workspace_eta is not None:
-            # 估的是增量这一遍；改走整包复制就不作数了，提示回到原来那句。
-            bot.workspace_eta = None
-            await session.commit()
+        # 估的是增量这一遍；改走整包复制就不作数了，提示回到整包复制的第一步（失败日志据此
+        # 说得出是哪一步）。
+        bot.workspace_eta = None
+        bot.workspace_phase = transfer.COPY_PHASE
+        await session.commit()
+        if transfer_id is not None and restart is not None:
+            restart()
         return None
     spent = round(result.seconds)
     log.info(

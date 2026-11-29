@@ -76,6 +76,8 @@ SLOW_OPERATIONS = {
 # 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
 # 其他操作的响应都很小。控制通道单次响应上限 128MB。
 LARGE_RESPONSES = {"workspace-export", "workspace-delta"}
+# 带 deadline（秒）的请求：节点到点就停下报错，这边最多多等这么久收它的回答。
+DEADLINE_MARGIN = 15
 
 
 class AgentError(Exception):
@@ -121,10 +123,17 @@ async def call_agent(
     if operation not in OPERATIONS or not relay.is_active or relay.runtime_node_id is None:
         raise AgentError("实例未启用、未绑定运行时节点或操作不支持")
     # 增量同步的清单要给 .git 在内的每个文件算哈希（整包复制时可克隆的仓库不用算），按慢操作等。
-    slow = operation in SLOW_OPERATIONS or (
-        operation == "workspace-export" and (payload or {}).get("delta") is True
-    )
+    # 增量同步丢掉暂存目录（abort）很快，不按慢操作等。
+    request = payload or {}
+    slow = (
+        operation in SLOW_OPERATIONS
+        and not (operation == "workspace-delta" and request.get("action") == "abort")
+    ) or (operation == "workspace-export" and request.get("delta") is True)
     timeout = 950 if slow else 130
+    deadline = request.get("deadline")
+    if type(deadline) is int and deadline > 0:
+        # 平台给这一步定了时限（增量同步）：节点到点会停下，这边不必再按操作本来的上限等。
+        timeout = min(timeout, deadline + DEADLINE_MARGIN)
     limit = 120 * 1024 * 1024 if operation in LARGE_RESPONSES else 4 * 1024 * 1024
     try:
         async with make_http(relay) as client:

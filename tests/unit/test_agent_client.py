@@ -154,6 +154,13 @@ def test_delta_sync_operations_are_registered():
         ("workspace-export", {}, 130),
         ("workspace-export", {"delta": "yes"}, 130),
         ("workspace-skills", {}, 130),
+        # 丢掉暂存目录很快，不按慢操作等。
+        ("workspace-delta", {"action": "abort"}, 130),
+        # 带 deadline 的一步：节点到点就停，这边等 deadline 加一点余量，不超过本来的上限。
+        ("workspace-delta", {"action": "plan", "deadline": 100}, 115),
+        ("workspace-export", {"delta": True, "deadline": 5000}, 950),
+        ("workspace-pack", {"action": "read", "deadline": 1}, 16),
+        ("workspace-delta", {"action": "plan", "deadline": True}, 950),
     ],
 )
 async def test_delta_sync_operations_get_the_time_they_need(
