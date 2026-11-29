@@ -280,6 +280,9 @@ MESSAGES: dict[str, dict[str, str]] = {
             "各运行时的额度都用完了，预计 {duration} 后恢复并自动继续，不用重发"
         ),
         "auto_switch_still_waiting": "额度还没恢复，恢复后自动继续，不用重发",
+        "auto_switch_waiting_evacuation": (
+            "额度用完了，我正排队等着迁到别的运行时，迁好后自动处理这条消息，不用重发"
+        ),
         "auto_switch_wait_expired": (
             "运行时额度等了 7 天仍未恢复，这条消息没有处理，需要的话请重新发送"
         ),
@@ -765,6 +768,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "auto_switch_still_waiting": (
             "利用枠はまだ回復していません。回復したら自動で続けます。再送は不要です"
+        ),
+        "auto_switch_waiting_evacuation": (
+            "利用枠を使い切りました。別のランタイムへの移行を順番待ちしています。"
+            "移行後にこのメッセージを自動で処理しますので、再送は不要です"
         ),
         "auto_switch_wait_expired": (
             "ランタイムの利用枠が 7 日待っても回復しなかったため、"

@@ -26,6 +26,7 @@ from coreman.core.api_tasks import uploads as api_task_uploads
 from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
 from coreman.core.assistants import access_log, platform_turns, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
+from coreman.core.bots import evacuate
 from coreman.core.bots.auto_switch import EVACUATE_ORIGIN
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
@@ -159,6 +160,8 @@ async def reap_lost_tasks(
         )
         entry = _lost_entry(task, stream, bot, now) if turn else None
         task_id = task.id
+        # 同上：finish 之后再读要多打一次 SELECT。
+        payload, started_at = dict(task.payload or {}), task.started_at
         await tasks.finish(
             session,
             task.id,
@@ -176,6 +179,17 @@ async def reap_lost_tasks(
                 # 断掉的是会做预同步的作业（管理台发起的、迁出节点的）才换掉预同步的进度。
                 presync=(task.payload or {}).get("origin") in ("admin", EVACUATE_ORIGIN),
             )
+            if bot is not None:
+                # 迁出节点排的作业也记一条结论：一次迁出的记录条数等于排上的作业数。
+                await evacuate.closed_early(
+                    session,
+                    bot,
+                    payload,
+                    error=evacuate.REAPED,
+                    skipped=False,
+                    now=now,
+                    started_at=started_at,
+                )
         if task.kind == "choice_submit":
             try:
                 state_id = uuid.UUID(str(task.payload.get("state_id")))

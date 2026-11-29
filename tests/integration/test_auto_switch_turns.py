@@ -365,6 +365,58 @@ async def test_message_that_waited_behind_a_switch_is_told_once_when_it_waits_fo
     assert await sent(db_session) == [text] and fake.requests == []
 
 
+async def _queued_switch_job(session: AsyncSession, bot_id: uuid.UUID, payload: dict) -> Task:
+    """这位员工排着、还没开始做的一个切换作业。"""
+    job = await tasks.enqueue(
+        session,
+        tasks.NewTask(bot_id=bot_id, kind="relay_switch", lane="normal", payload=payload),
+    )
+    assert job is not None
+    await session.commit()
+    return job
+
+
+async def test_message_waiting_for_a_queued_evacuation_job_is_told_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import evacuate
+
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    # 管理员在迁出这台节点：这位员工的作业排在别人后面，还没开始。
+    await _queued_switch_job(
+        db_session, bot.id, {"origin": evacuate.ORIGIN, evacuate.NODE_KEY: str(node.id)}
+    )
+    await run(db_engine, t, fake)
+    # 照旧排在后面等作业（不插队），但告诉发消息的人一次：在等着迁到别的运行时。
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == [msg("auto_switch_waiting_evacuation")]
+    # 再被认领、接着等：不再说第二遍。
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == [msg("auto_switch_waiting_evacuation")]
+    # 没有另排作业。
+    rows = await db_session.scalars(select(Task.id).where(Task.kind == "relay_switch"))
+    assert len(list(rows)) == 1
+
+
+async def test_message_waiting_for_another_switch_job_is_not_told(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    # 管理台发起的切换排着：和以前一样不出声地等。
+    await _queued_switch_job(db_session, bot.id, {"origin": "admin"})
+    await run(db_engine, t, fake)
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == []
+
+
 async def test_turn_cancelled_before_it_is_put_back_finishes_as_cancelled(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

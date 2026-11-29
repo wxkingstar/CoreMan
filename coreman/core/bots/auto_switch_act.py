@@ -720,10 +720,14 @@ async def relay_done(
     now: datetime,
     skipped: bool = False,
     rebind: bool = False,
+    started_at: datetime | None = None,
 ) -> None:
     """自动排的切换作业有了结论：记一条 `switched`、`failed` 或 `skipped`。换完之后员工用的模型
     变了（换了底座，或目标实例不提供原来的模型）的，给它的每个会话记下「下一条回复末尾说一句
-    换成了哪个模型」。提交由调用方（切换作业的处理器）做；这里出错只记日志，不影响切换本身。"""
+    换成了哪个模型」。提交由调用方（切换作业的处理器）做；这里出错只记日志，不影响切换本身。
+
+    耗时从排作业的时候算起；给了 `started_at`（迁出节点的作业：可能排了几个小时）就从作业真正
+    开始做的时候算起。"""
     info: dict[str, Any] = payload.get("auto") or {}
     try:
         candidate = Candidate.from_json(info["candidate"])
@@ -745,7 +749,7 @@ async def relay_done(
                 outcome=outcome,
                 now=now,
                 chosen=candidate,
-                duration_ms=int((now - queued_at).total_seconds() * 1000),
+                duration_ms=int((now - (started_at or queued_at)).total_seconds() * 1000),
                 error=error,
                 detail={
                     "candidates_at_decision": info.get("candidates"),

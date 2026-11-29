@@ -73,6 +73,10 @@ NO_CANDIDATE = "别的节点上没有这位员工能用、且有余量的运行�
 CROSS_ONLY = "别的节点上只有另一种 AI 的运行时可去（换过去模型会变），这次没有允许"
 QUEUE_EXPIRED = "排在前面的迁出作业太久没有做完，这位员工没有迁"
 DB_BUSY = "数据库繁忙，稍后再试"
+# 迁出的作业没走到切换就结束了时记录里写的原因：每个作业都有一条结论，一次迁出的记录条数等于
+# 排上的作业数。
+CANCELLED_WHILE_QUEUED = "排队时被取消，这位员工没有迁"
+REAPED = "作业中断（处理进程没了），这位员工没有迁，原绑定已保留"
 # 作业载荷里记着从哪台节点迁出：同一台节点的作业按这个键排队，一个一个做。
 NODE_KEY = "evacuate_node"
 # 前面还有同一台节点的作业没做完时，隔这么久再看一次。排在最前面的那个开始做了这么久还没结束，
@@ -419,6 +423,49 @@ async def _left_behind(session: AsyncSession, here: Any) -> tuple[int, int]:
         )
     )
     return int(sessions_left or 0), int(background_left or 0)
+
+
+async def queued_for(session: AsyncSession, bot_id: uuid.UUID) -> bool:
+    """这位员工有没有迁出排的、还没结束的切换作业。"""
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == bot_id,
+            Task.kind == "relay_switch",
+            Task.status.in_(tasks.OPEN),
+            Task.payload.has_key(NODE_KEY),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def closed_early(
+    session: AsyncSession,
+    bot: Bot,
+    payload: dict[str, Any],
+    *,
+    error: str,
+    skipped: bool,
+    now: datetime,
+    started_at: datetime | None = None,
+) -> None:
+    """迁出的作业没走到切换就结束了（排着时被取消、被看护收走）：照样记一条结论（`skipped`
+    记成跳过，否则记成失败）。耗时从作业开始做的时候（`started_at`，还没开始做的为现在）算起。
+    载荷里没有迁出节点的（别的切换作业）不记。提交由调用方做。"""
+    if not payload.get(NODE_KEY):
+        return
+    await auto_switch_act.relay_done(
+        session,
+        bot,
+        payload,
+        old_model=None,
+        new_model=None,
+        error=error,
+        now=now,
+        skipped=skipped,
+        started_at=started_at or now,
+    )
 
 
 async def ahead(session: AsyncSession, task_id: int, payload: dict[str, Any]) -> bool:

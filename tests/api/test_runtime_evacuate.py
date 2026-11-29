@@ -143,3 +143,77 @@ async def test_another_backend_is_only_used_when_asked_for(
     assert data["cross_only"] == 0
     assert data["items"][0]["target"]["lossy"] is True
     assert data["items"][0]["target"]["runtime"] == "node-2 / codex"
+
+
+async def test_every_queued_job_ends_in_a_record(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    db_engine,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """一次迁出排了几个作业，记录就有几条：做完的、排着时被取消的、进程没了被看护收走的。"""
+    from datetime import UTC, datetime, timedelta
+
+    from coreman.core.bots import evacuate, switch_relay
+    from coreman.core.db.models import Task
+    from coreman.core.db.session import make_session_factory
+    from coreman.runtime.scheduler import reaper
+    from coreman.runtime.worker.relay_switch import RelaySwitchHandler
+    from tests.integration.worker_helpers import build_ctx
+
+    async def not_configured(*_args: object, **_kwargs: object) -> tuple[str, bool, set]:
+        return "not_configured", False, set()
+
+    monkeypatch.setattr(switch_relay, "prepare_switch", not_configured)
+    bots, _, node = await crew(db_session, 3)
+    await other_relay(db_session, "node-2")
+    await db_session.commit()
+    await login_as(client, db_session, role="platform_admin")
+    r = await client.post(f"{BASE}/{node.id}/evacuate")
+    assert r.json()["data"]["counts"] == {"queued": 3}
+    done, cancelled, lost = await switch_tasks(db_session)
+
+    # 第二个排着时被取消。
+    r = await client.post(f"/api/admin/bots/{bots[1].id}/switch-jobs/{cancelled.id}/cancel")
+    assert r.status_code == 200, r.text
+    # 第一个照常做完。
+    done.status = "claimed"
+    await db_session.commit()
+    await RelaySwitchHandler().run(build_ctx(db_engine, done))
+    # 第三个轮到了、做的时候进程没了。
+    now = datetime.now(UTC)
+    lost = await db_session.get(Task, lost.id, populate_existing=True)
+    assert lost is not None
+    lost.status = "running"
+    lost.heartbeat_at = now - timedelta(seconds=61)
+    await db_session.commit()
+    assert await reaper.reap_lost_tasks(
+        db_session, now, chat_logs_factory=make_session_factory(db_engine)
+    )
+    await db_session.commit()
+
+    rows = await events(db_session)
+    assert [(e.bot_id, e.trigger, e.outcome, e.error) for e in rows] == [
+        (bots[1].id, "manual_evacuate", "skipped", evacuate.CANCELLED_WHILE_QUEUED),
+        (bots[0].id, "manual_evacuate", "switched", None),
+        (bots[2].id, "manual_evacuate", "failed", evacuate.REAPED),
+    ]
+
+
+async def test_cancelling_a_queued_switch_that_is_not_an_evacuation_records_nothing(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from coreman.core.bus import tasks
+
+    bots, _, _ = await crew(db_session)
+    job = await tasks.enqueue(
+        db_session,
+        tasks.NewTask(bot_id=bots[0].id, kind="relay_switch", payload={"origin": "admin"}),
+    )
+    assert job is not None
+    await db_session.commit()
+    await login_as(client, db_session, role="platform_admin")
+    r = await client.post(f"/api/admin/bots/{bots[0].id}/switch-jobs/{job.id}/cancel")
+    assert r.status_code == 200, r.text
+    assert await events(db_session) == []
+

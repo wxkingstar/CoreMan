@@ -37,6 +37,7 @@ from coreman.core.assistants.records import (
     visible_to,
 )
 from coreman.core.audit import diff_dict, record_audit
+from coreman.core.bots import evacuate
 from coreman.core.bots.switch_relay import SwitchError, is_moving, validate_switch
 from coreman.core.bots.switch_relay import switch_relay as domain_switch_relay
 from coreman.core.bus import tasks
@@ -341,6 +342,15 @@ async def cancel_switch_job(
     if task.status == "queued":
         await tasks.finish(
             session, task.id, status="cancelled", error_message="已取消", bot_id=task.bot_id
+        )
+        # 迁出节点排的作业排着时被取消：也记一条结论（别的切换作业不记）。
+        await evacuate.closed_early(
+            session,
+            bot,
+            task.payload or {},
+            error=evacuate.CANCELLED_WHILE_QUEUED,
+            skipped=True,
+            now=utcnow(),
         )
     elif task.status in ACTIVE:
         await tasks.request_cancel(session, task.id, "已取消")

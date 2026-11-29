@@ -284,7 +284,67 @@ async def test_job_asked_to_cancel_while_waiting_its_turn_ends_cancelled(
 
     done = await db_session.get(Task, second.id, populate_existing=True)
     assert done is not None and done.status == "cancelled"
-    assert prepared == [] and await events(db_session) == []
+    assert prepared == []
+    # 没迁也有一条记录：迁出的每个作业都有结论。
+    (event,) = await events(db_session)
+    assert (event.bot_id, event.trigger, event.outcome, event.error) == (
+        bots[1].id,
+        "manual_evacuate",
+        "skipped",
+        evacuate.CANCELLED_WHILE_QUEUED,
+    )
+
+
+@pytest.mark.parametrize("ending", ["failed", "lost"])
+async def test_front_job_that_failed_or_was_lost_lets_the_next_one_run(
+    db_engine: AsyncEngine, db_session: AsyncSession, prepared: list[dict], ending: str
+) -> None:
+    from coreman.core.bus import tasks
+    from coreman.core.db.session import make_session_factory
+    from coreman.runtime.scheduler import reaper
+
+    bots, _, node = await crew(db_session, 2)
+    target = await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    await run(db_engine, node, actor)
+    first, second = await switch_tasks(db_session)
+    assert (await run_job(db_engine, db_session, second)).status == "queued"
+    # 排在最前面的那个没做完就结束了：失败，或做到一半进程没了被看护收走。
+    now = datetime.now(UTC)
+    if ending == "failed":
+        first.status = "running"
+        await db_session.commit()
+        await tasks.finish(db_session, first.id, status="failed", error_code="boom")
+    else:
+        first.status = "running"
+        first.heartbeat_at = now - timedelta(seconds=61)
+        await db_session.commit()
+        assert await reaper.reap_lost_tasks(
+            db_session, now, chat_logs_factory=make_session_factory(db_engine)
+        )
+    await db_session.commit()
+
+    # 下一次看就轮到排在后面的那个。
+    second = await db_session.get(Task, second.id, populate_existing=True)
+    assert second is not None
+    assert (await run_job(db_engine, db_session, second)).result["ok"] is True
+    await db_session.refresh(bots[1])
+    assert bots[1].relay_server_id == target.id
+
+
+async def test_duration_of_an_evacuation_record_leaves_out_the_time_in_the_queue(
+    db_engine: AsyncEngine, db_session: AsyncSession, prepared: list[dict]
+) -> None:
+    bots, _, node = await crew(db_session)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    # 三小时前排上的作业，现在才轮到。
+    await run(db_engine, node, actor, now=datetime.now(UTC) - timedelta(hours=3))
+
+    assert (await run_job(db_engine, db_session)).result["ok"] is True
+
+    (event,) = await events(db_session)
+    assert event.duration_ms is not None and 0 <= event.duration_ms < 10 * 60 * 1000
 
 
 async def test_job_that_waited_too_long_for_its_turn_stands_down(
@@ -393,6 +453,13 @@ async def test_lost_evacuation_job_releases_the_fence_without_telling_anyone(
     assert bots[0].workspace_deadline is None and bots[0].relay_server_id == relay.id
     assert (await db_session.execute(select(ChatLog))).scalars().all() == []
     assert await db_session.scalar(select(OutboxItem.id).limit(1)) is None
+    # 迁出的作业都有结论：被看护收走的记一条失败。
+    (event,) = await events(db_session)
+    assert (event.trigger, event.outcome, event.error) == (
+        "manual_evacuate",
+        "failed",
+        evacuate.REAPED,
+    )
 
 
 async def test_unexpected_error_in_an_evacuation_job_is_recorded_and_clears_the_presync(

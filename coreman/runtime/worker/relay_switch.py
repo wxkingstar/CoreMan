@@ -73,15 +73,25 @@ class RelaySwitchHandler:
                 # 同一台节点迁出的作业一个一个做：前面的还没结束，放回队列过一会儿再看。这期间
                 # 员工没有被隔离，照常工作。放不回去的是刚被请求取消的，按取消收尾。
                 if not await tasks.defer(session, ctx.task.id, seconds=evacuate.QUEUE_POLL_SECONDS):
-                    await tasks.finish(
+                    if await tasks.finish(
                         session,
                         ctx.task.id,
                         status="cancelled",
                         error_code=ctx.cancel_reason or "cancelled",
                         only_active=True,
-                    )
+                    ):
+                        await evacuate.closed_early(
+                            session,
+                            bot,
+                            p,
+                            error=evacuate.CANCELLED_WHILE_QUEUED,
+                            skipped=True,
+                            now=datetime.now(UTC),
+                        )
                 await session.commit()
                 return
+            # 迁出的作业从这里才真正开始做：记录里的耗时不算排队的时间。
+            started_at = datetime.now(UTC) if evacuating else None
             outcome: dict[str, Any]
             # 迁出的员工此刻的账号还能用（`evacuate.recheck` 的结论）：先预同步。
             working = False
@@ -149,6 +159,7 @@ class RelaySwitchHandler:
                         error=exc.message,
                         now=datetime.now(UTC),
                         skipped=isinstance(exc, auto_switch_act.Superseded),
+                        started_at=started_at,
                     )
             except Exception as exc:
                 # 中途未预期的异常：绑定没改，解除迁移隔离，员工继续在原运行时上工作。
@@ -170,6 +181,7 @@ class RelaySwitchHandler:
                         new_model=None,
                         error=f"切换中断：{type(exc).__name__}",
                         now=datetime.now(UTC),
+                        started_at=started_at,
                     )
                 await session.commit()
                 raise
@@ -213,6 +225,7 @@ class RelaySwitchHandler:
                         error=None,
                         now=datetime.now(UTC),
                         rebind=result.rebind,
+                        started_at=started_at,
                     )
                 # 换好了：这位员工等额度而排着的消息不用等到原定时间了。
                 await tasks.wake_quota_waiters(session, bot_id=bot.id)
