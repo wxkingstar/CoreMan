@@ -19,6 +19,7 @@ from coreman.core.db.models import (
     BotSystemGrant,
     BusinessSystem,
     ChatLog,
+    CronJob,
     InboundEvent,
     KnowledgeChat,
     KnowledgeItem,
@@ -26,11 +27,13 @@ from coreman.core.db.models import (
     OutboxItem,
     PlatformApp,
     RelayServer,
+    SystemCall,
     SystemCatalog,
     Team,
     User,
     UserIdentity,
     WorkTask,
+    WorkTaskEvent,
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.kb import chats, extract, notify, rounds, runner, wiki
@@ -1201,3 +1204,143 @@ async def test_cleanup_that_cannot_start_is_not_recorded_as_a_failed_daily_run(
 
     assert (await store.get(runner.STATE_KEY))["status"] == "ok"
     assert (await runner.status(factory, store))["purge_pending"] is True
+
+
+async def seed_activity(engine: AsyncEngine) -> None:
+    """定时任务、调用记录和任务过程：发到可读群的、发给个人的、发到外部群的定时任务各一个。"""
+    async with make_session_factory(engine)() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        owner = (await session.execute(select(User).where(User.login_name == "owner"))).scalar_one()
+        session.add_all(
+            [
+                KnowledgeChat(platform="feishu", chat_id="oc_group", checked_at=NOW),
+                KnowledgeChat(
+                    platform="feishu", chat_id="oc_ext", skip_reason="external", checked_at=NOW
+                ),
+            ]
+        )
+
+        def job(name: str, **values: Any) -> CronJob:
+            return CronJob(
+                bot_id=alpha.id,
+                name=name,
+                cron_expression="0 9 * * *",
+                timezone="America/New_York",
+                prompt=f"{name}：按纽约时间前一天统计退款单",
+                created_by=owner.id,
+                **values,
+            )
+
+        session.add_all(
+            [
+                job("退款日报", target_chats=["oc_group"]),
+                job("给我的提醒", target_users=[owner.id]),
+                job("外部群周报", target_chats=["oc_ext"]),
+                job(
+                    "一次性提醒",
+                    target_chats=["oc_group"],
+                    schedule_kind="once",
+                    run_at=NOW + timedelta(days=1),
+                ),
+            ]
+        )
+        session.add(BusinessSystem(key="orders_test", name="订单系统测试", environment="test"))
+
+        def call(system: str, op: str, outcome: str = "ok", days: int = 1) -> SystemCall:
+            return SystemCall(
+                called_at=NOW - timedelta(days=days),
+                bot_id=alpha.id,
+                system_key=system,
+                operation_id=op,
+                method="GET",
+                risk="read",
+                outcome=outcome,
+            )
+
+        session.add_all(
+            [
+                *[call("orders", "a", days=day) for day in range(1, 7)],
+                # 只是发起、等人确认的不算；目录里没有的操作、太久以前的、测试环境的都不算。
+                *[call("orders", "a", outcome="proposed") for _ in range(20)],
+                *[call("orders", "zzz") for _ in range(10)],
+                *[call("orders", "a", days=40) for _ in range(10)],
+                *[call("orders_test", "a") for _ in range(10)],
+            ]
+        )
+        t2 = (await session.execute(select(WorkTask).where(WorkTask.code == "T-2"))).scalar_one()
+        session.add_all(
+            [
+                WorkTaskEvent(
+                    work_task_id=t2.id,
+                    kind="asked",
+                    actor_type="bot",
+                    human_text="调度员问王小明：要不要先在测试环境试？",
+                    agent_detail={},
+                ),
+                WorkTaskEvent(
+                    work_task_id=t2.id,
+                    kind="answer",
+                    actor_type="human",
+                    human_text="王小明：先在测试环境试",
+                    agent_detail={},
+                ),
+                WorkTaskEvent(
+                    work_task_id=t2.id,
+                    kind="progress",
+                    actor_type="bot",
+                    human_text="跑到一半了",
+                    agent_detail={},
+                ),
+            ]
+        )
+        await session.commit()
+
+
+async def test_scheduled_jobs_call_statistics_and_task_steps_are_read(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    await seed_activity(db_engine)
+    factory = make_session_factory(db_engine)
+
+    report = await runner.run(factory, store, NOW)
+
+    assert report["status"] == "ok"
+    assert report["sources"]["cron"] == {"units": 1, "batches": 1}
+    assert report["sources"]["usage"] == {"units": 1, "batches": 1}
+    assert report["notes"]["cron_skipped_personal"] == 1
+    assert report["notes"]["cron_skipped_chat"] == 1
+    sent = "\n".join(call["content"] for call in model.of(extract.SYSTEM_PROMPT))
+    # 只有发到可读群的定时任务；不带群的标识。
+    assert "## 「退款日报」" in sent and "时间表：`0 9 * * *`（时区 America/New_York）" in sent
+    assert "发到：1 个群" in sent and "oc_group" not in sent
+    for name in ("给我的提醒", "外部群周报", "一次性提醒"):
+        assert name not in sent
+    # 调用统计只有档位和发起的 AI 员工；目录里没有的操作、测试环境的系统都不出现。
+    (usage_call,) = [
+        call for call in model.of(extract.SYSTEM_PROMPT) if "调用统计" in call["content"]
+    ]
+    assert "- 查退款单（读）：时常用到，主要由 AI 员工「订单助手」发起" in usage_call["content"]
+    assert "zzz" not in usage_call["content"] and "订单系统测试" not in usage_call["content"]
+    # 任务带上过程里的问答，进度一类的不带。
+    assert "### 过程" in sent and "王小明：先在测试环境试" in sent and "跑到一半了" not in sent
+    wiki_text = model.node.files[LEAD_DIR]["docs/roles.md"]
+    assert "（定时任务 订单助手，K-" in wiki_text and "（调用统计 订单系统，K-" in wiki_text
+
+    # 次数变了但档位没变：不重抽。
+    async with factory() as session:
+        alpha = (await session.execute(select(Bot).where(Bot.bot_key == "alpha"))).scalar_one()
+        session.add(
+            SystemCall(
+                called_at=NOW,
+                bot_id=alpha.id,
+                system_key="orders",
+                operation_id="a",
+                method="GET",
+                risk="read",
+                outcome="ok",
+            )
+        )
+        await session.commit()
+    again = await runner.run(factory, store, NOW + timedelta(days=1))
+    assert "usage" not in again["sources"] and "cron" not in again["sources"]

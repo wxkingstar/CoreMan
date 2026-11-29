@@ -37,7 +37,7 @@ from coreman.core.db.models import (
     KnowledgeItem,
     KnowledgeRun,
 )
-from coreman.core.kb import chats, extract, filters, notify, rounds, sources, wiki
+from coreman.core.kb import activity, chats, extract, filters, notify, rounds, sources, wiki
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.settings_store import SettingsStore
@@ -229,6 +229,8 @@ async def collect(
         parts.append(await sources.catalog(session, cursor["catalog"], today))
         parts.append(await sources.roster(session, bot, cursor["roster"], today))
         parts.append(await sources.tasks(session, cursor["task"]))
+        parts.append(await activity.reports(session, bot, cursor["cron"], today))
+        parts.append(await activity.usage(session, cursor["usage"], today, now))
         session.expunge_all()
     if groups:
         parts.append(
@@ -415,15 +417,17 @@ async def _compile(
             ).scalars()
         )
         names = {
-            f"rules:{key}": name
+            f"{kind}:{key}": name
             for key, name in (await session.execute(select(Bot.bot_key, Bot.name))).all()
+            for kind in ("rules", "cron")
         }
         names.update(
             {
-                f"catalog:{key}": name
+                f"{kind}:{key}": name
                 for key, name in (
                     await session.execute(select(BusinessSystem.key, BusinessSystem.name))
                 ).all()
+                for kind in ("catalog", "usage")
             }
         )
         session.expunge_all()

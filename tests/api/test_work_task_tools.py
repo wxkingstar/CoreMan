@@ -360,3 +360,35 @@ async def test_the_creator_reviews_by_default_even_when_someone_else_assigned_it
     await service.assign(db_session, row, bob, service.Assignee("bot", bot.id))
     # 创建人是提需求的人：验收默认归她，不归转交的人。
     assert row.reviewer_user_id == alice.id and row.principal_user_id == bob.id
+
+
+async def test_only_private_chat_turns_can_propose_a_task(
+    client: httpx.AsyncClient, app, db_session: AsyncSession
+) -> None:
+    bot, alice, turn, _, _ = await _setup(db_session)
+
+    async def tools_of(private: bool) -> tuple[set[str], dict]:
+        token = tools.issue_capability(
+            app.state.cipher,
+            task_id=turn.id,
+            bot_id=bot.id,
+            actor_id=alice.id,
+            kind="chat",
+            private=private,
+        )
+        auth = {"Authorization": f"Bearer {token}"}
+        listed = await client.post(
+            URL, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, headers=auth
+        )
+        found = await client.post(URL, json=_call("find_assignees", {}), headers=auth)
+        names = {t["name"] for t in listed.json()["result"]["tools"]}
+        return names, json.loads(found.json()["result"]["content"][0]["text"])
+
+    names, found = await tools_of(private=False)
+    assert "create_task" not in names and "find_assignees" not in names
+    assert found["error"] == "not_in_task"
+
+    names, found = await tools_of(private=True)
+    assert {"create_task", "find_assignees"} <= names
+    # 私聊里可以派给自己。
+    assert [b["name"] for b in found["ai_employees"]] == [bot.name]

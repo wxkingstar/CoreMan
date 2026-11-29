@@ -463,7 +463,7 @@ const en = {
     myOpen: 'Started by me, still in progress', upcoming: 'Coming your way', upcomingHint: 'These are still in progress and a later step names you; nothing to do yet.',
     statuses: { shadow: 'Trial', todo: 'To do', in_progress: 'In progress', waiting: 'Waiting', review: 'In review', done: 'Done', cancelled: 'Cancelled' },
     views: { needs_me: 'Needs me', created: 'Created by me', watching: 'Watching', all: 'All', stats: 'Stats' },
-    source: 'Source', sources: { dispatch: 'Group dispatcher', web: 'Web', agent: 'AI employee', api: 'API task', collaboration: 'Help request' },
+    source: 'Source', sources: { dispatch: 'Group dispatcher', web: 'Web', agent: 'AI employee', api: 'API task', collaboration: 'Help request', chat: 'Private chat' },
     statHandoffs: 'Average handoffs', statFirstPass: 'AI first-pass review rate ({n} tasks)', statBySource: 'By source, last {days} days', statRecords: 'Automatic records (API tasks and help requests, not counted in the backlog)', statCreated: 'Created', statDone: 'Done', statAvgHours: 'Average hours', statBacklog: 'Backlog (open tasks)', statOpen: 'Open', statOverdue: 'Overdue',
     create: 'New task', person: 'Colleague', aiEmployee: 'AI employee', pickBot: 'Choose an AI employee', pickPerson: 'Choose a colleague',
     other: 'Other', onBehalf: 'answering for {name}', reasonRequired: 'Please give a reason', addNote: 'Add a note (optional)', submitAnswer: 'Submit',

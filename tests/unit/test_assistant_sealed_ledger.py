@@ -123,6 +123,7 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/member_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/systems_batch_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/cloud_write_cards.py": 1,  # 交互状态，session.scalar
+    "coreman/runtime/worker/work_task_create_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/assistant_write_cards.py": 1,  # 交互状态，session.scalar
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
@@ -164,6 +165,8 @@ COLUMN_REFERENCES = {
     "coreman/core/systems_catalog/confirm.py": 1,
     # 成员本机写操作待确认数：按明文键 user_id 计数（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_writes.py": 1,
+    # 私聊建任务待确认数：按明文键 user_id 计数（个人助理不接任务工具）
+    "coreman/core/work_tasks/chat_create.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
     # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
@@ -249,6 +252,7 @@ WRITE_STATEMENTS = {
     # 个人助理云服务写操作确认：经 ORM 新建与修改，flush 钩子用所有者的数据密钥封存暂存的请求
     "coreman/core/cloud_proxy/confirm.py": 1,
     "coreman/core/feishu_docs/confirm.py": 1,  # 群聊写入确认：经 ORM 新建，flush 钩子封存
+    "coreman/core/work_tasks/chat_create.py": 1,  # 私聊建任务确认：经 ORM 新建，flush 钩子封存
     # 业务系统写操作确认：经 ORM 新建与修改，flush 钩子封存（暂存的请求另以任务为 AAD 加密）
     "coreman/core/systems_catalog/confirm.py": 1,
     # 成员本机写操作确认：经 ORM 新建，flush 钩子封存（暂存的请求另以确认单与成员为 AAD 加密）
