@@ -56,7 +56,8 @@ async def mirrored_sessions(
     """这位员工在这种后端上，哪些 relay 会话的最近一轮由节点确认做了状态镜像。
 
     只看平台自己记的（ChatSession.mirrored_session_id），不问节点：节点确认的是「这一轮结束后会
-    镜像」，镜像没做成时节点恢复前自己认得出来、退回文本续接。
+    镜像」，镜像没做成时节点恢复前自己认得出来、退回文本续接。结果只是提示：不检查会话是否已过期，
+    `sessions.switch_to` 切回历史 relay 会话时更早的确认会重新算数；以节点恢复时的判断为准。
     """
     rows = await session.scalars(
         select(ChatSession.relay_session_id).where(

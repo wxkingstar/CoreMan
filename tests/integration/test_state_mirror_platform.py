@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+import structlog.testing
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -179,19 +180,71 @@ async def test_renewed_session_is_not_counted_as_mirrored(
     assert await state_mirror.mirrored_sessions(db_session, bot.id, "claude") == set()
 
 
-async def test_a_failure_to_record_never_fails_the_turn(
+async def test_a_failed_statement_while_recording_never_fails_the_turn(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from coreman.core.chat import sessions
+    from sqlalchemy import text
 
-    async def broken(*args: object, **kwargs: object) -> None:
-        raise RuntimeError("boom")
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import ChatLog
+
+    async def broken(session: AsyncSession, **kwargs: object) -> None:
+        # 让数据库真的报错：保存点必须把外层事务保护住，这一轮的收尾照常提交。
+        await session.execute(text("UPDATE chat_sessions SET no_such_column = 1"))
 
     monkeypatch.setattr(sessions, "note_state_mirror", broken)
     bot, _, _ = await seed_bot(db_session)
     mirrored_scenario(monkeypatch, acknowledged=True)
     task = await chat_task(db_session, bot, "第一问")
-    await run(db_engine, task, FakeRelay("observed"))
+    with structlog.testing.capture_logs() as logs:
+        await run(db_engine, task, FakeRelay("observed"))
 
     await db_session.refresh(task)
     assert task.status == "succeeded"
+    assert any(item["event"] == "state_mirror_note_failed" for item in logs)
+    logged = (await db_session.scalars(select(ChatLog).where(ChatLog.bot_id == bot.id))).all()
+    assert [item.status for item in logged] == ["success"]
+    row = await db_session.scalar(
+        select(ChatSession)
+        .where(ChatSession.bot_id == bot.id)
+        .execution_options(populate_existing=True)
+    )
+    assert row is not None and row.mirrored_session_id is None
+
+
+async def test_a_turn_that_never_got_the_nodes_first_frame_keeps_the_mark(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+
+    async def mirrored() -> set[object]:
+        return await state_mirror.mirrored_sessions(db_session, bot.id, "claude")
+
+    mirrored_scenario(monkeypatch, acknowledged=True)
+    await run(db_engine, await chat_task(db_session, bot, "第一问"), FakeRelay("observed"))
+    assert len(await mirrored()) == 1
+
+    # 连不上节点：没收到首帧，不知道镜像还在不在，不改记号。
+    await run(db_engine, await chat_task(db_session, bot, "第二问"), FakeRelay("connect_error"))
+    assert len(await mirrored()) == 1
+
+    # 收到首帧但没确认：才清掉。
+    mirrored_scenario(monkeypatch, acknowledged=False)
+    await run(db_engine, await chat_task(db_session, bot, "第三问"), FakeRelay("observed"))
+    assert await mirrored() == set()
+
+
+async def test_setting_off_never_records_anything(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.chat import sessions
+
+    calls: list[object] = []
+
+    async def spy(*args: object, **kwargs: object) -> None:
+        calls.append(kwargs)
+
+    monkeypatch.setattr(sessions, "note_state_mirror", spy)
+    bot, _, _ = await seed_bot(db_session)
+    await run(db_engine, await chat_task(db_session, bot, "你好"), FakeRelay("normal"))
+    assert calls == []
