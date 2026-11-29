@@ -1,9 +1,12 @@
-"""AI 员工的任务工具（第一期：领取类与只读类）：列出派给自己的任务、领取开工、读一个任务。
+"""AI 员工的任务工具：列出派给自己的任务、领取开工、读一个任务；私聊里还能提议建任务。
 
 挂法：借业务系统 MCP 的通用挂载（`COREMAN_SYSTEM_MCPS`，服务名 `system_coreman_tasks`），
 令牌放在 `BOT_TOKEN_COREMAN_TASKS`，不用改运行时驱动。令牌里是这一轮的队列任务 id、执行员工、
-触发人（对话里叫它的人或定时任务的执行人）和轮次类型，30 分钟有效。
-见 docs/superpowers/specs/2026-11-25-company-task-platform.md §5.1、§6。
+触发人（对话里叫它的人或定时任务的执行人）、轮次类型，以及这一轮是不是私聊（含单人群）。
+私聊的对话回合另有 `find_assignees`、`create_task`：建任务要先经私聊里的人在确认卡上点确认。
+个人助理不接任务，只在所有者和它的私聊里有这两个工具。
+见 docs/superpowers/specs/2026-11-25-company-task-platform.md §5.1、§6，
+docs/superpowers/specs/2026-11-29-private-chat-create-task.md。
 """
 
 from __future__ import annotations
@@ -17,9 +20,10 @@ from typing import Any
 from sqlalchemy import and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.assistants.records import is_assistant
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, User, WorkTask
-from coreman.core.work_tasks import execute, markdown, view
+from coreman.core.db.models import Bot, Task, User, WorkTask
+from coreman.core.work_tasks import agent_tools, chat_create, execute, markdown, view
 from coreman.core.work_tasks.service import (
     WorkTaskError,
     add_event,
@@ -56,8 +60,33 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
 - A task link (a URL with /work-tasks/T-12) is the task page; do not open or fetch it. Call
   get_task with the code from the link instead: it returns the same content as plain text.
 - If start_task fails, relay the reason as given; do not start the work here instead.
-- You cannot create, assign or cancel tasks from a conversation; people do that on the task page.
+- You cannot assign or cancel tasks from a conversation; people do that on the task page.
 - Every member can see every task.
+"""
+# 个人助理：它不接任务，只能替所有者提议建任务（接在 PRIVATE_POLICY 前面）。
+ASSISTANT_POLICY = """
+# Tasks
+The CoreMan task platform (codes like T-12) tracks work between colleagues and AI employees, and
+every member can see every task. You do not take tasks; you can only propose one for your owner.
+Create a platform task only for work someone else should do and that needs visible follow-up;
+your owner's own to-dos and reminders stay in your follow-ups.
+"""
+# 私聊（含单人群）的对话回合另加：可以提议建任务，由私聊里的人在确认卡上点确认。
+PRIVATE_POLICY = """
+# Creating tasks in this private chat
+When the person asks you to create a task, or agrees when you suggest one, call create_task.
+- Every task needs an assignee: a colleague or an AI employee (possibly you). Call
+  find_assignees first and pick by role; if it is unclear who should take it, ask the person.
+- Every member can see every task: write only what the assignee needs (goal, background,
+  requirements, acceptance criteria, deadline); leave out private details from this
+  conversation that the task does not need.
+- create_task only proposes: the person reviews a confirmation card here and the task exists
+  only after they confirm. Say one line asking them to check the card, then end the turn; do not
+  claim it was created or give a task code.
+- A task assigned to an AI employee does not start on its own; it starts when someone tells that
+  employee to start it (or clicks start on the task page). Do not start it in this conversation.
+- Suggest a task when the conversation turns up follow-up work, but create it only after the
+  person agrees.
 """
 CRON_POLICY = f"""
 # Tasks
@@ -84,6 +113,19 @@ DESCRIPTIONS = {
     "get_task": (
         "读一个任务（编号如 T-12，或从任务链接 …/work-tasks/T-12 里取编号），返回纯文本："
         "现状、子任务、背景与要求、经过与细节。自己接的、发起的随时能读；有人叫你时任何任务都能读。"
+    ),
+}
+# 只在私聊的对话回合列出。
+PRIVATE_DESCRIPTIONS = {
+    "find_assignees": (
+        "按名字或能力关键词找能接任务的 AI 员工和同事，返回 type、id、名字与职责。"
+        "AI 员工只列出这位成员能用的（含你自己）；同事只在给了 query 时才列出。"
+    ),
+    "create_task": (
+        "提议建一个任务：在这个私聊发确认卡，对方核对后点确认才建。必须指定接手人"
+        "（find_assignees 返回的 type 和 id）。title 最多 30 字、summary 最多 60 字，"
+        "给人看、先说结论；brief 给接手的人看：目标、背景、已知数据和在哪、要求、验收标准、截止。"
+        "派给 AI 员工的建好后不会自己开工。"
     ),
 }
 SCHEMAS: dict[str, dict[str, Any]] = {
@@ -118,7 +160,33 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["code"],
         "additionalProperties": False,
     },
+    "find_assignees": {
+        "type": "object",
+        "properties": {"query": {"type": "string", "description": "名字或能力关键词"}},
+        "additionalProperties": False,
+    },
+    "create_task": {
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "maxLength": 30},
+            "summary": {"type": "string", "maxLength": 60},
+            "brief": {"type": "string"},
+            "assignee": {
+                "type": "object",
+                "properties": {
+                    "type": {"type": "string", "enum": ["human", "bot"]},
+                    "id": {"type": "string"},
+                },
+                "required": ["type", "id"],
+                "additionalProperties": False,
+            },
+            "priority": {"type": "string", "enum": ["normal", "high", "urgent"]},
+        },
+        "required": ["title", "brief", "assignee"],
+        "additionalProperties": False,
+    },
 }
+PRIVATE_NAMES = frozenset(PRIVATE_DESCRIPTIONS)
 
 
 @dataclass(frozen=True)
@@ -128,6 +196,8 @@ class Capability:
     # 叫它开工的人：对话里的发言者，或定时任务的执行人。
     actor_id: uuid.UUID | None
     kind: str  # chat | cron
+    # 私聊或单人群的对话回合（不含任务会话）：能提议建任务。
+    private: bool = False
 
 
 def issue_capability(
@@ -137,6 +207,7 @@ def issue_capability(
     bot_id: uuid.UUID,
     actor_id: uuid.UUID | None,
     kind: str,
+    private: bool = False,
     now: float | None = None,
 ) -> str:
     return cipher.encrypt(
@@ -146,6 +217,7 @@ def issue_capability(
                 "bot": str(bot_id),
                 "actor": str(actor_id) if actor_id else "",
                 "kind": kind,
+                "private": private and kind == "chat",
                 "exp": (time.time() if now is None else now) + TTL_SECONDS,
             }
         ),
@@ -164,13 +236,17 @@ def read_capability(cipher: Cipher, token: str, *, now: float | None = None) -> 
         uuid.UUID(data["bot"]),
         uuid.UUID(data["actor"]) if data["actor"] else None,
         str(data["kind"]),
+        bool(data.get("private")) and data["kind"] == "chat",
     )
 
 
-def definitions() -> list[dict[str, Any]]:
+def definitions(*, private: bool = False, assistant: bool = False) -> list[dict[str, Any]]:
+    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。"""
+    base = {} if assistant else DESCRIPTIONS
+    described = {**base, **(PRIVATE_DESCRIPTIONS if private else {})}
     return [
-        {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
-        for name in DESCRIPTIONS
+        {"name": name, "description": text, "inputSchema": SCHEMAS[name]}
+        for name, text in described.items()
     ]
 
 
@@ -346,6 +422,8 @@ async def invoke(
     session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
 ) -> dict[str, Any] | str:
     """工具结果：多数是 JSON 对象；get_task 直接回纯文本，省得 Markdown 被转义成一行。"""
+    if is_assistant(bot) and name not in PRIVATE_NAMES:
+        return {"error": "assistant", "stop": True, "message": "个人助理不接任务"}
     if name == "list_my_tasks":
         return await list_my_tasks(session, bot, args)
     if name == "start_task":
@@ -359,4 +437,29 @@ async def invoke(
         if not isinstance(args.get("code"), str):
             return {"error": "invalid_arguments", "message": "code 要是任务编号"}
         return await get_task(session, bot, capability, args)
+    if name in PRIVATE_NAMES:
+        return await _private_tool(session, capability, bot, name, args)
     return {"error": "unknown_tool"}
+
+
+async def _private_tool(
+    session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    if not capability.private:
+        return {"error": "not_private", "stop": True, "message": "只有私聊里能建任务"}
+    actor = await session.get(User, capability.actor_id) if capability.actor_id else None
+    if actor is None or actor.status != "active":
+        return {"error": "actor_unknown", "stop": True, "message": "认不出私聊里的是哪位成员"}
+    if is_assistant(bot) and actor.id != bot.owner_id:
+        return {"error": "not_owner", "stop": True, "message": "只有所有者本人能让助理建任务"}
+    if name == "find_assignees":
+        return await agent_tools.candidates(
+            session,
+            str(args.get("query") or ""),
+            principal_id=actor.id,
+            exclude=set(),
+            helpers_only=False,
+        )
+    chat_task = await session.get(Task, capability.task_id)
+    assert chat_task is not None  # 端点已核对这一轮还在跑
+    return await chat_create.propose(session, bot=bot, chat_task=chat_task, user=actor, args=args)

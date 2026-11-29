@@ -42,7 +42,7 @@ WORK_TASK_STATUSES = (
 )
 WORK_TASK_OPEN = ("todo", "in_progress", "waiting", "review")
 WORK_TASK_ACTORS = ("human", "bot", "system")
-WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration")
+WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat")
 WORK_TASK_PRIORITIES = ("normal", "high", "urgent")
 # waiting：这一轮派出子任务或问了人，任务在等结果。
 WORK_TASK_RUN_STATUSES = ("running", "done", "confirm", "failed", "cancelled", "waiting")
@@ -56,7 +56,7 @@ class WorkTask(Base):
             name="status",
         ),
         CheckConstraint(
-            "source IN ('dispatch','web','agent','api','collaboration')", name="source"
+            "source IN ('dispatch','web','agent','api','collaboration','chat')", name="source"
         ),
         CheckConstraint("priority IN ('normal','high','urgent')", name="priority"),
         CheckConstraint("start_mode IN ('auto','manual')", name="start_mode"),
@@ -115,6 +115,10 @@ class WorkTask(Base):
         Uuid, ForeignKey("bots.id", ondelete="SET NULL")
     )
     dispatcher_bot_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("bots.id", ondelete="SET NULL")
+    )
+    # 在哪位 AI 员工的私聊里建的（source=chat）：完成、取消的通知由它发，回到原来那个私聊。
+    origin_bot_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("bots.id", ondelete="SET NULL")
     )
     decision_id: Mapped[int | None] = mapped_column(BigInteger)

@@ -9,7 +9,7 @@ import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
 
 const { t, te } = useI18n()
-const SOURCES = ['rules', 'catalog', 'roster', 'task', 'group']
+const SOURCES = ['rules', 'catalog', 'roster', 'task', 'cron', 'usage', 'group']
 const KINDS = ['system', 'role', 'bot', 'decision', 'process', 'term']
 const STATUSES = ['pending', 'compiled', 'dropped', 'purged']
 const REVIEWS: ReviewMode[] = ['daily', 'weekly', 'off']
