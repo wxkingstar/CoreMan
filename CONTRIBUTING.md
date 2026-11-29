@@ -47,6 +47,8 @@ npm run build
 
 Runtime driver changes also require `go test ./...` from `runtime_daemon/drivers`.
 
+Everything the admin console can do must also be possible from the `coreman` CLI. When you add or change an `/api/admin/*`, `/api/me/*` or `/api/self-reminders/*` endpoint, add the matching command or option in `coreman/admin_cli`, document it in [docs/admin-cli.md](docs/admin-cli.md) and test it in the same pull request. `tests/unit/test_cli_coverage.py` fails when an endpoint path or request-body field has no CLI counterpart; endpoints that must not be exposed (for example those only open to the owner's own console login) go into its `ROUTE_EXEMPT` or `FIELD_EXEMPT` table with a reason.
+
 Never point tests at a production database. Permissions, callbacks, networking and AI CLI sign-in on real platforms must be verified in your own deployment; passing simulated tests does not mean the external platform integration is complete.
 
 A Chinese version of these notes is in [docs/development.md](docs/development.md).
