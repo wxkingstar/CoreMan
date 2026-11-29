@@ -425,3 +425,24 @@ async def test_unexpected_error_in_an_evacuation_job_is_recorded_and_clears_the_
     (event,) = await events(db_session)
     assert (event.trigger, event.outcome) == ("manual_evacuate", "failed")
     assert event.error == "切换中断：RuntimeError"
+
+
+async def test_messages_parked_for_quota_are_woken_once_the_employee_has_moved(
+    db_engine: AsyncEngine, db_session: AsyncSession, prepared: list[dict]
+) -> None:
+    from tests.integration.evacuate_helpers import due, parked
+
+    bots, _, node = await crew(db_session)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    waiting = await parked(db_session, bots[0])
+    later = await parked(db_session, bots[0], waiting=False)
+    await run(db_engine, node, actor)
+    # 排作业本身不提前：员工还在原来的账号上。
+    assert not await due(db_session, waiting)
+
+    done = await run_job(db_engine, db_session)
+
+    assert done.result["ok"] is True
+    assert await due(db_session, waiting)
+    assert not await due(db_session, later)

@@ -37,7 +37,7 @@ CONTINUE_KEY = queued_batch.CONTINUE_KEY
 # 这条消息在开轮前已经引发过几次切换。
 SWITCHES_KEY = "auto_switches"
 # 这条消息从什么时候开始等（等换实例的作业或等额度，ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
-WAIT_SINCE_KEY = "quota_wait_since"
+WAIT_SINCE_KEY = tasks.QUOTA_WAIT_KEY
 # 这条消息已经被告知在等额度：每条消息只说一次。
 WAIT_TOLD_KEY = "quota_wait_told"
 # 这条消息为等额度、等换实例被放回队列过几次：每次再认领都会让 attempts 加一，会话忙时的重试

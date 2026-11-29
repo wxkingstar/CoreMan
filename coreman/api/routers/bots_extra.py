@@ -194,6 +194,9 @@ async def switch_relay(
         )
     except SwitchError as exc:
         raise ApiError(exc.status, exc.code, exc.message) from exc
+    if result.old_relay_id != result.new_relay_id:
+        # 换了实例：这位员工等额度而排着的消息不用等到原定时间了。
+        await tasks.wake_quota_waiters(session, bot_id=bot.id)
     await session.commit()
     await session.refresh(bot)
     set_etag(response, bot.version)

@@ -624,6 +624,8 @@ async def _try_rebind(
                         await sessions.mark_switch_notice(session, bot.id, new_model)
             except Exception:  # noqa: BLE001 记录出错不能让已经做完的改绑回滚
                 log.warning("auto_switch_result_not_recorded", bot_id=str(bot_id), exc_info=True)
+            # 换好了：这位员工等额度而排着的别的消息不用等到原定时间了。
+            await tasks.wake_quota_waiters(session, bot_id=bot_id)
             await session.commit()
     except (_Skip, SwitchError, AgentError, ApiError, TimeoutError, DBAPIError) as exc:
         message = exc.message if isinstance(exc, SwitchError) else str(exc)

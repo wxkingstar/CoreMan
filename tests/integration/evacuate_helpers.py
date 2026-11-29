@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core.bus import tasks
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, Task, User
 from coreman.core.db.session import make_session_factory
 from coreman.core.relay.models import default_model, load_catalog
@@ -96,3 +97,29 @@ async def run(  # type: ignore[no-untyped-def]
         dry_run=dry_run,
         **values,
     )
+
+
+async def parked(
+    session: AsyncSession, bot: Bot, *, waiting: bool = True, status: str = "queued"
+) -> Task:
+    """三小时后才到时间的一条排队任务；`waiting` 表示它是等额度被放回去的。"""
+    now = datetime.now(UTC)
+    task = await tasks.enqueue(
+        session,
+        tasks.NewTask(
+            bot_id=bot.id,
+            kind="cron",
+            payload={tasks.QUOTA_WAIT_KEY: now.isoformat()} if waiting else {"note": "later"},
+            run_after=now + timedelta(hours=3),
+        ),
+    )
+    assert task is not None
+    task.status = status
+    await session.commit()
+    return task
+
+
+async def due(session: AsyncSession, task: Task) -> bool:
+    """这条任务现在是不是已经到时间、可以被认领了。"""
+    await session.refresh(task)
+    return task.run_after <= datetime.now(UTC) + timedelta(seconds=1)

@@ -214,6 +214,8 @@ class RelaySwitchHandler:
                         now=datetime.now(UTC),
                         rebind=result.rebind,
                     )
+                # 换好了：这位员工等额度而排着的消息不用等到原定时间了。
+                await tasks.wake_quota_waiters(session, bot_id=bot.id)
             if chat_id:
                 await outbox.add(
                     session,

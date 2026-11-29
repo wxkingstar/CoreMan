@@ -16,8 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.assistants.kinds import ORIGIN_KINDS
 from coreman.core.bus.notify import notify
-from coreman.core.db.models import Task
+from coreman.core.db.models import Bot, Task
+from coreman.core.logging import get_logger
 from coreman.core.observability.metrics import TASK_DURATION, after_commit
+
+log = get_logger(__name__)
+# 等运行时额度（或等换实例的作业）而放回队列的任务，载荷里带这个键，值是开始等的时间。
+QUOTA_WAIT_KEY = "quota_wait_since"
 
 # 认领语句只 RETURNING id，随后按主键取回 ORM 行。工作目录未就绪的员工不认领任务；切换作业例外，
 # 它本身就是让员工离开未就绪状态的途径（初始化失败、未分配运行时），被别的迁移占着时它自己会拒绝。
@@ -340,6 +345,46 @@ async def defer(session: AsyncSession, task_id: int, *, seconds: float) -> bool:
         return False
     await notify(session, "tasks_queued", {"lane": row[0], "bot_id": str(row[1])})
     return True
+
+
+async def wake_quota_waiters(
+    session: AsyncSession, *, bot_id: uuid.UUID | None = None, relay_id: uuid.UUID | None = None
+) -> int:
+    """员工换了账号（整机换席位、换运行时）之后，把它等额度而放回队列的任务提前到现在；返回
+    提前了几条。`bot_id` 是这一位员工的，`relay_id` 是绑在这个实例上的所有员工的，二选一。
+
+    只动还没到时间的排队任务。再认领时照常先看额度：还是没有就接着等，不会再告诉使用者一次。
+    个人助理的任务载荷是封存的，这个键不在明文里，筛不到——它们照旧等到原定时间。
+    在保存点里做，出错只记日志、返回 0：没提前只是多等一会儿，不能让调用方已经做完的切换回滚。
+    提交由调用方做。
+    """
+    owner = (
+        Task.bot_id == bot_id
+        if bot_id is not None
+        else Task.bot_id.in_(select(Bot.id).where(Bot.relay_server_id == relay_id))
+    )
+    try:
+        async with session.begin_nested():
+            rows = (
+                await session.execute(
+                    update(Task)
+                    .where(
+                        owner,
+                        Task.status == "queued",
+                        Task.run_after > func.now(),
+                        Task.payload.has_key(QUOTA_WAIT_KEY),
+                    )
+                    .values(run_after=func.now())
+                    .returning(Task.lane, Task.bot_id)
+                    .execution_options(synchronize_session=False)
+                )
+            ).all()
+            for lane, owner_id in {(row[0], row[1]) for row in rows}:
+                await notify(session, "tasks_queued", {"lane": lane, "bot_id": str(owner_id)})
+    except Exception:  # noqa: BLE001 见上：没提前也只是多等一会儿
+        log.warning("quota_waiters_not_woken", exc_info=True)
+        return 0
+    return len(rows)
 
 
 async def has_newer(

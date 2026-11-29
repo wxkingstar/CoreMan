@@ -18,6 +18,7 @@ from pydantic import BaseModel, Field, StrictBool, field_validator
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.bus import tasks
 from coreman.core.db.models import RelayServer, RuntimeNode
 from coreman.core.relay import accounts
 
@@ -118,6 +119,8 @@ async def activate(
             new_account=new_account,
             seat_id=seat_id,
         )
+        # 这台节点上等额度而排着的消息不用等到原定时间了：换了账号，再认领时重新看额度。
+        await tasks.wake_quota_waiters(session, relay_id=relay.id)
     return previous
 
 
