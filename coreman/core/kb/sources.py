@@ -1,7 +1,7 @@
 """知识库的来源：读什么、排除什么都在这里由代码决定，不靠提示词。
 
 这里是四类结构化的来源：各 AI 员工的规则文档、业务系统目录、名录、任务平台。群对话在
-`chats.py`。
+`chats.py`，定时任务和调用统计在 `activity.py`。
 
 永不读：个人助理（员工、任务都排除）、私聊和单人群里发起的任务、镜像进任务平台的账本记录
 （业务系统任务、求助）。成员的邮箱、手机号不进名录。
@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any
@@ -35,13 +35,14 @@ from coreman.core.db.models import (
     Team,
     User,
     WorkTask,
+    WorkTaskEvent,
 )
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
 
 log = get_logger(__name__)
 
-SOURCES = ("rules", "catalog", "roster", "task", "group")
+SOURCES = ("rules", "catalog", "roster", "task", "cron", "usage", "group")
 # 一批交给抽取回合的材料上限（字符）。每一轮都要单独起一次 CLI，带着它固定的系统提示和工具说明，
 # 批切得太碎，这部分固定开销就成了大头；一个员工的全部规则文档通常放得进一批。
 BATCH_CHARS = 60_000
@@ -57,6 +58,11 @@ TASK_REPORT_CHARS = 3_000
 # 任务来源：网页上建的、群里调度出来的，以及它们拆出的子任务。api / collaboration 是别处账本的
 # 镜像（业务系统任务、求助），内容不属于任务平台，不读。
 TASK_SOURCES = ("web", "dispatch", "agent")
+# 任务过程里调度员要知道的节点：问了谁、谁答复了什么、交给了谁、谁验收、哪里失败。
+TASK_EVENT_KINDS = ("asked", "answer", "need_confirm", "handoff", "failed")
+TASK_EVENT_PREFIXES = ("review_", "accept_")
+TASK_EVENTS = 20
+TASK_EVENT_CHARS = 300
 RISKS = {"read": "读", "write": "写", "destructive": "不可恢复", "financial": "资金"}
 
 
@@ -392,8 +398,18 @@ async def roster(
     return out
 
 
+def key_event(kind: str) -> bool:
+    return kind in TASK_EVENT_KINDS or kind.startswith(TASK_EVENT_PREFIXES)
+
+
 def render_task(
-    row: WorkTask, *, requester: str, assignee: str, parent: str | None, closed: date
+    row: WorkTask,
+    *,
+    requester: str,
+    assignee: str,
+    parent: str | None,
+    closed: date,
+    steps: Sequence[tuple[date, str]] = (),
 ) -> str:
     lines = [f"## {row.code} {clip(row.title, 200)}", f"- 完成日期：{closed.isoformat()}"]
     if requester:
@@ -411,6 +427,9 @@ def render_task(
     ):
         if value:
             lines.append(f"### {title}\n{clip(value, limit)}")
+    if steps:
+        lines.append("### 过程")
+        lines.extend(f"- {day.isoformat()} {text}" for day, text in steps[-TASK_EVENTS:])
     return "\n".join(lines)
 
 
@@ -482,6 +501,17 @@ async def tasks(session: AsyncSession, cursor: Mapping[str, Any]) -> Collected:
         ).all():
             users[user_id] = display_name
 
+    steps: dict[int, list[tuple[date, str]]] = {}
+    for event in (
+        await session.execute(
+            select(WorkTaskEvent)
+            .where(WorkTaskEvent.work_task_id.in_([row.id for row in rows]))
+            .order_by(WorkTaskEvent.created_at, WorkTaskEvent.id)
+        )
+    ).scalars():
+        if key_event(event.kind) and (text := clip(event.human_text, TASK_EVENT_CHARS)):
+            steps.setdefault(event.work_task_id, []).append((event.created_at.date(), text))
+
     def standard(row: WorkTask) -> bool:
         involved = (row.assignee_bot_id, row.requester_bot_id, row.dispatcher_bot_id)
         return all(bots[i].kind == "standard" for i in involved if i is not None and i in bots)
@@ -542,6 +572,7 @@ async def tasks(session: AsyncSession, cursor: Mapping[str, Any]) -> Collected:
             assignee=name_of(row.assignee_bot_id) or users.get(row.assignee_user_id, ""),
             parent=parent.code if parent is not None else None,
             closed=row.closed_at.date(),
+            steps=steps.get(row.id, []),
         )
         if pending and size + len(text) > BATCH_CHARS:
             flush(last)

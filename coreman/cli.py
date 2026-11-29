@@ -11,9 +11,8 @@
 `rules-backup [--apply]`：立即备份一轮员工规则文档（scheduler 每天自动跑），
 见 core.bots.rules_backup。
 
-`knowledge status | set | run [--cold-start] [--apply] | chats | exclude | include | purge`：
-调度员知识库的设置、状态、立即运行、群黑名单与清除条目
-（scheduler 每天自动跑），见 core.kb。
+`knowledge run [--cold-start] [--apply]`：立即运行一次调度员知识库（scheduler 每天自动跑），
+见 core.kb；知识库的其余命令走管理 API，见 coreman.admin_cli.knowledge。
 
 `assistant-keys rewrap [--apply]`：轮换 MASTER_KEY 之后，把个人助理的数据密钥改由新主密钥包裹，
 见 core.assistants.keys。
@@ -267,52 +266,15 @@ async def _knowledge(args: argparse.Namespace) -> int:
     store = SettingsStore(factory)
     runtime_transport.configure(factory)
     try:
-        if args.operation == "set":
-            enabled = True if args.enable else False if args.disable else None
-            await runner.configure(
-                factory,
-                store,
-                bot_key=args.bot,
-                enabled=enabled,
-                hour=args.hour,
-                timezone=args.timezone,
-                seven_day=args.quota_7d,
-                five_hour=args.quota_5h,
-                review=args.review,
-                keywords=args.keywords.split(",") if args.keywords is not None else None,
-            )
-        result: object
-        if args.operation == "run":
-            result = await runner.run(
-                factory,
-                store,
-                datetime.now(UTC),
-                apply=args.apply,
-                cold_start=args.cold_start,
-                limit=args.limit,
-                cipher=settings.build_cipher(),
-            )
-        elif args.operation == "chats":
-            result = await runner.chat_rows(factory)
-        elif args.operation == "exclude":
-            purged = await runner.exclude_chat(factory, store, args.platform, args.chat_id)
-            result = {"excluded": args.chat_id, "purged_items": purged}
-        elif args.operation == "include":
-            done = await runner.include_chat(factory, store, args.platform, args.chat_id)
-            result = {"included": args.chat_id if done else None}
-        elif args.operation == "purge":
-            ids = [int(str(value).upper().removeprefix("K-")) for value in args.items]
-            purged = await runner.purge_items(factory, store, ids)
-            # 能清就当场把 Wiki 里的内容也清掉；现在没有可用的后端时留给下一次运行。
-            result = {
-                "purged_items": purged,
-                "cleanup": await runner.cleanup(factory, store, datetime.now(UTC)),
-            }
-        else:
-            result = await runner.status(factory, store)
-    except ValueError:
-        print("条目编号要写成 K-123 这样", file=sys.stderr)
-        return 1
+        result = await runner.run(
+            factory,
+            store,
+            datetime.now(UTC),
+            apply=args.apply,
+            cold_start=args.cold_start,
+            limit=args.limit,
+            cipher=settings.build_cipher(),
+        )
     except runner.KnowledgeError as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -411,41 +373,11 @@ def main(argv: list[str] | None = None) -> int:
     tower_ops.add_parser("reconcile", help="翻 Tower 状态接口，补上丢失回调的审批决定")
     backup = sub.add_parser("rules-backup", help="立即备份员工规则文档到共用 GitHub 仓库")
     backup.add_argument("--apply", action="store_true", help="真正提交；不加只读取并列出改动")
-    kb = sub.add_parser("knowledge", help="调度员知识库")
-    kb_ops = kb.add_subparsers(dest="operation", required=True)
-    kb_ops.add_parser("status", help="查看设置、条目计数和最近几次运行")
-    kb_set = kb_ops.add_parser("set", help="指定承接员工、开关和运行时间")
-    kb_set.add_argument("--bot", default=None, help="承接知识库的 AI 员工标识（必须是调度员）")
-    kb_toggle = kb_set.add_mutually_exclusive_group()
-    kb_toggle.add_argument("--enable", action="store_true", help="开启每天自动运行")
-    kb_toggle.add_argument("--disable", action="store_true", help="关闭每天自动运行")
-    kb_set.add_argument("--hour", type=int, default=None, help="每天几点开始（0-23）")
-    kb_set.add_argument("--timezone", default=None, help="上面这个钟点的时区，如 Asia/Shanghai")
-    kb_set.add_argument("--quota-7d", type=int, default=None, help="7 天额度用到百分之几就不再用")
-    kb_set.add_argument("--quota-5h", type=int, default=None, help="5 小时额度用到百分之几就不再用")
-    kb_run = kb_ops.add_parser("run", help="立即抽取并编译一次")
+    kb_ops = admin_cli.register_knowledge(sub)
+    kb_run = kb_ops.add_parser("run", help="立即抽取并编译一次（只能在服务器上运行）")
     kb_run.add_argument("--apply", action="store_true", help="真正运行；不加只列出会读多少材料")
     kb_run.add_argument("--cold-start", action="store_true", help="清空进度，从头对已有数据跑一轮")
     kb_run.add_argument("--limit", type=int, default=None, help="这次最多抽取多少批")
-    kb_set.add_argument(
-        "--review",
-        choices=("daily", "weekly", "off"),
-        default=None,
-        help="审阅通知多久发一次：每次运行后、每周汇总，或不发",
-    )
-    kb_set.add_argument(
-        "--keywords", default=None, help="敏感群名关键词，逗号分隔；群名带其中一个就不读这个群"
-    )
-    kb_ops.add_parser("chats", help="列出见过的群：在读的、自动跳过的（带原因）、黑名单里的")
-    for name, text in (
-        ("exclude", "把一个群加进黑名单，并清除已经从它抽出来的条目"),
-        ("include", "把一个群移出黑名单；从今天之后的对话读起"),
-    ):
-        kb_chat = kb_ops.add_parser(name, help=text)
-        kb_chat.add_argument("chat_id", help="群的标识（见 chats 的输出）")
-        kb_chat.add_argument("--platform", default="feishu", choices=("feishu", "wecom"))
-    kb_purge = kb_ops.add_parser("purge", help="清除指定条目，并把它们的内容从 Wiki 里去掉")
-    kb_purge.add_argument("items", nargs="+", metavar="K-编号", help="条目编号，如 K-123")
     akeys = sub.add_parser("assistant-keys", help="个人助理数据密钥")
     akeys_ops = akeys.add_subparsers(dest="operation", required=True)
     rewrap = akeys_ops.add_parser("rewrap", help="主密钥轮换后重新包裹数据密钥")
@@ -477,7 +409,7 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_contact_sync(args.app))
     if args.command == "assistant-keys" and args.operation == "rewrap":
         return asyncio.run(_assistant_keys_rewrap(args.apply))
-    if args.command == "knowledge":
+    if args.command == "knowledge" and args.operation == "run":
         return asyncio.run(_knowledge(args))
     if args.command == "rules-backup":
         return asyncio.run(_rules_backup(args.apply))

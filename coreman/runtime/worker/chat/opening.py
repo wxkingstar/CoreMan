@@ -629,6 +629,14 @@ class OpenStage(ChatStageBase):
             )
             from coreman.runtime.worker.chat import work_tools
 
+            # 私聊（含单人群）里能提议建任务；任务会话里的是做任务用的同名工具。
+            # 个人助理只在所有者本人和它私聊时能建（它不接任务，别的任务工具都不挂）。
+            in_work = intake.session_key.startswith("work:")
+            private_tasks = (
+                intake.private
+                and not in_work
+                and (not is_assistant(bot) or intake.speaker.user_id == bot.owner_id)
+            )
             if work_tools.mount(
                 env,
                 cipher=ctx.cipher,
@@ -638,12 +646,18 @@ class OpenStage(ChatStageBase):
                 kind="chat",
                 public_base_url=ctx.public_base_url,
                 mcp_supported=mcp_ok and not unattended,
+                private=private_tasks,
             ):
                 from coreman.core.work_tasks import agent_tools
                 from coreman.core.work_tasks import tools as work_task_tools
 
-                extra += work_task_tools.POLICY
-                if intake.session_key.startswith("work:"):
+                if is_assistant(bot):
+                    extra += work_task_tools.ASSISTANT_POLICY
+                else:
+                    extra += work_task_tools.POLICY
+                if private_tasks:
+                    extra += work_task_tools.PRIVATE_POLICY
+                if in_work:
                     extra += agent_tools.TASK_POLICY
             from coreman.runtime.worker.chat import credentials
 
