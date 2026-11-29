@@ -394,6 +394,8 @@ async def sync_fenced(
     }
     plan: EnvPlan | None = None
     if capability.get(PING_CAPABILITY) == 1 and await wanted(session, bot, source, target):
+        # 读完库里的条件就结束这个事务：问节点期间不留着一个空闲的事务。
+        await session.commit()
         try:
             source_ping = await transfer.require_workspace(source, cipher)
         except (AgentError, ApiError):

@@ -5322,17 +5322,27 @@ def _known_interpreter(monkeypatch):
 
 
 async def _env_agents(
-    db_session, tmp_path, monkeypatch, *, setting="on", delta="on", same_root=True, declare=True
+    db_session,
+    tmp_path,
+    monkeypatch,
+    *,
+    setting="on",
+    delta="on",
+    same_root=True,
+    declare=True,
+    known=True,
 ):
     """`_delta_agents` 加上 `_env_scene`；开关按 `setting` 设，两端节点都声明能力。
 
     一台机器上造不出「两台节点、同一个绝对路径」：`same_root` 为真时把目标节点对 probe 的回答里
-    的目录路径改成源目录的，其余都是两个真实 Agent 自己的行为。
+    的目录路径改成源目录的，其余都是两个真实 Agent 自己的行为。`known` 为真时测试用的解释器
+    算作节点认得的（见 `_known_interpreter`）。
     """
     from coreman.core.bots import workspace_transfer
     from coreman.core.db.models import Setting
 
-    _known_interpreter(monkeypatch)
+    if known:
+        _known_interpreter(monkeypatch)
     bot, old, target, agents, seen = await _delta_agents(
         db_session, tmp_path, monkeypatch, setting=delta
     )
@@ -5899,8 +5909,14 @@ async def test_a_pass_stuck_on_dependency_directories_only_uses_its_share_of_the
     from coreman.core.bots import workspace_delta, workspace_env, workspace_transfer
 
     bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
-    # 时限本身不动（十分钟、二十分钟），只把带着依赖目录那一遍的份额压到几十毫秒。
-    monkeypatch.setattr(workspace_delta, "CARRY_SHARE", 0.0001)
+    # 时限本身不动（十分钟、二十分钟），只把带着依赖目录那一遍的份额压到一秒上下：足够走到
+    # 第一条带着名单的调用，结果不随机器快慢变。
+    monkeypatch.setattr(
+        workspace_delta,
+        "CARRY_SHARE",
+        1
+        / (workspace_delta.DELTA_BUDGET if where == "fenced" else workspace_delta.PRESYNC_TIMEOUT),
+    )
     if where == "presync":
         monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
     never = asyncio.Event()
@@ -5909,12 +5925,9 @@ async def test_a_pass_stuck_on_dependency_directories_only_uses_its_share_of_the
 
     async def call(relay, cipher, operation, payload=None):
         payload = payload or {}
-        if (
-            operation == "workspace-delta"
-            and payload.get("action") == "plan"
-            and "carry" in payload
-        ):
-            stuck.append(payload["final"])
+        if "carry" in payload:
+            # 带着名单的第一条调用（出清单）就卡住。
+            stuck.append(operation)
             await never.wait()
         return await real(relay, cipher, operation, payload)
 
@@ -5924,7 +5937,7 @@ async def test_a_pass_stuck_on_dependency_directories_only_uses_its_share_of_the
     await asyncio.wait_for(
         _background_switch(db_session, bot, target, presync=where == "presync"), 120
     )
-    assert stuck == [where == "fenced"]
+    assert stuck == ["workspace-export"]
     assert "workspace-finish" not in [op for op, _ in seen]
     applied = [
         (p["final"], "carry" in p)
@@ -6414,3 +6427,189 @@ async def test_dependency_prediction_matrix(db_session, monkeypatch, tmp_path, c
     )
     assert result == expected
     assert seen == []
+
+
+async def _env_fenced(db_session, bot, old, target, tmp_path, *, with_state=False, presynced=None):
+    """直接做隔离之后那一遍，带着 ENV_CARRY。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    capability = await workspace_transfer.call_agent(target, None, "ping")
+    return await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        str(tmp_path / "destination" / bot.bot_key),
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=presynced,
+        with_state=with_state,
+        carry=ENV_CARRY,
+    )
+
+
+async def test_a_mirror_change_while_carrying_drops_the_carry_too(
+    db_session, monkeypatch, tmp_path
+):
+    """带着镜像和依赖目录的一遍碰上源文件途中变了：重来的那一遍两样都不带——依赖目录不会因此
+    再拿一份时限，把整个 DELTA_BUDGET 用完。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(workspace_delta, "CARRY_SHARE", 1 / workspace_delta.DELTA_BUDGET)
+    real = workspace_delta.run_pass
+    passes = []
+
+    async def run_pass(*args, **kw):
+        passes.append((list(kw["carry"]), kw["with_state"]))
+        if kw["carry"]:
+            if len(passes) == 1:
+                raise workspace_transfer.MirrorChanged
+            # 再带一次就卡住：只有份额到点才放得开。
+            await asyncio.Event().wait()
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(workspace_delta, "run_pass", run_pass)
+    synced = await asyncio.wait_for(
+        _env_fenced(db_session, bot, old, target, tmp_path, with_state=True), 60
+    )
+    assert synced is not None
+    assert passes == [(ENV_CARRY, True), ([], False)]
+    assert "workspace-finish" not in [op for op, _ in seen]
+
+
+async def test_presync_retry_without_dependency_directories_uses_a_new_stage(
+    db_session, monkeypatch, tmp_path
+):
+    """带着依赖目录的第一遍没做成：丢掉的是那一遍的暂存，不带重做的那一遍换一个迁移标识——晚到的
+    丢弃不会把重做的暂存删掉。"""
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    monkeypatch.setattr(workspace_env, "FENCED_MAX_FILES", 0)
+    failed = []
+
+    def fail(relay, op, payload, result):
+        if (
+            result is None
+            and "carry" in payload
+            and op == "workspace-delta"
+            and payload.get("action") == "plan"
+        ):
+            failed.append(payload["transfer_id"])
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+            )
+        return None
+
+    _intercept(monkeypatch, fail)
+    await _background_switch(db_session, bot, target, presync=True)
+    aborted = [
+        p["transfer_id"] for op, p in seen if op == "workspace-delta" and p["action"] == "abort"
+    ]
+    plans = [
+        p["transfer_id"]
+        for op, p in seen
+        if op == "workspace-delta" and p["action"] == "plan" and not p["final"]
+    ]
+    assert len(failed) == 1 and aborted == failed
+    assert len(plans) == 1 and plans[0] != failed[0]
+    applied = [
+        p["transfer_id"] for op, p in seen if op == "workspace-delta" and p["action"] == "apply"
+    ]
+    assert applied[0] == plans[0]
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+async def test_dropping_the_carry_resets_the_progress_shown(db_session, monkeypatch, tmp_path):
+    """带着依赖目录的一遍估过时间又没做成：不带重做之前，估的时间去掉、提示回到这一遍开头的
+    样子，并且已经提交。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+    from coreman.core.bots.workspace_delta import Pass
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+
+    def fail(relay, op, payload, result):
+        if result is None and "carry" in payload and op == "workspace-delta":
+            if payload.get("action") == "apply":
+                raise workspace_transfer.AgentError(
+                    "Agent 未完成操作", code="operation_failed", detail="工作区操作失败"
+                )
+        return None
+
+    _intercept(monkeypatch, fail)
+    real = workspace_delta.run_pass
+    shown = []
+
+    async def run_pass(*args, **kw):
+        if not kw["carry"]:
+            shown.append((bot.workspace_eta, bot.workspace_phase, bot in db_session.dirty))
+        return await real(*args, **kw)
+
+    monkeypatch.setattr(workspace_delta, "run_pass", run_pass)
+    presynced = Pass(
+        files=1,
+        size=1024 * 1024,
+        removed=0,
+        skipped=0,
+        seconds=3.0,
+        transfer_seconds=1.0,
+        mirrors=frozenset(),
+    )
+    synced = await _env_fenced(db_session, bot, old, target, tmp_path, presynced=presynced)
+    assert synced is not None
+    assert shown == [(None, "同步改动的文件（预同步已用 3 秒）", False)]
+
+
+async def test_no_transaction_stays_open_while_the_nodes_are_asked(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import workspace_env, workspace_transfer
+
+    bot, old, target, agents, seen = await _env_agents(db_session, tmp_path, monkeypatch)
+    open_while_asking = []
+
+    def watch(relay, op, payload, result):
+        if result is None and op == "workspace-env":
+            open_while_asking.append(db_session.in_transaction())
+        return None
+
+    _intercept(monkeypatch, watch)
+    capability = await workspace_transfer.call_agent(target, None, "ping")
+    await db_session.commit()
+    synced, outcome = await workspace_env.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        str(tmp_path / "destination" / bot.bot_key),
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=None,
+        with_state=False,
+    )
+    assert synced is not None and outcome is not None
+    assert open_while_asking == [False, False]
+
+
+async def test_a_venv_whose_interpreter_the_nodes_do_not_know_is_never_carried(
+    client, db_session, monkeypatch, tmp_path
+):
+    """虚拟环境的解释器不在节点认得的目录里：从头到尾都不带它，node_modules 照带。"""
+    bot, old, target, agents, seen = await _env_agents(
+        db_session, tmp_path, monkeypatch, known=False
+    )
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    carries = [carry for _, _, carry in _carries(seen)]
+    assert carries and all(carry == ["web/node_modules"] for carry in carries)
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / "web/node_modules/left-pad/index.js").exists()
+    assert not (moved / "api/.venv").exists()

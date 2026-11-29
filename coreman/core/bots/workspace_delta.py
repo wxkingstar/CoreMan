@@ -314,6 +314,7 @@ async def presync(
     started: list[bool] = []
 
     async def first_pass() -> Pass | None:
+        nonlocal transfer_id
         source_ping = await transfer.node_call(source, cipher, "ping")
         target_ping = await transfer.node_call(target, cipher, "ping")
         if not supported(source_ping, target_ping):
@@ -377,6 +378,8 @@ async def presync(
                     detail=getattr(exc, "detail", None),
                 )
                 await discard_stage(bot, target, directory, cipher, transfer_id)
+                # 重做的那一遍换一个迁移标识：上一遍的丢弃没等到、晚到时删不着它的暂存。
+                transfer_id = str(uuid.uuid4())
         return await one((), until)
 
     result: Pass | None = None
@@ -485,9 +488,10 @@ async def sync_fenced(
         source_ping = await transfer.require_workspace(source, cipher)
         if not supported(source_ping, capability):
             return None
-        bot.workspace_phase = (
+        opening = (
             "同步改动的文件" if before is None else f"同步改动的文件（预同步已用 {before} 秒）"
         )
+        bot.workspace_phase = opening
         await session.commit()
 
         async def planned(size: int, count: int) -> None:
@@ -508,16 +512,39 @@ async def sync_fenced(
             async with asyncio.timeout(DELTA_BUDGET) as budget:
                 until = clock() + DELTA_BUDGET
                 state, using = with_state, tuple(carry)
+                # 带着依赖目录的时间窗只算一次（终点固定）：不管重来几遍，带着它们的总共只用这个
+                # 时限的 CARRY_SHARE，剩下的留给不带的那一遍。
+                carry_until = until - DELTA_BUDGET * (1 - CARRY_SHARE)
+                carry_end = asyncio.get_running_loop().time() + DELTA_BUDGET * CARRY_SHARE
+
+                async def drop_carry(exc: BaseException, transfer_id: str) -> None:
+                    # 依赖目录不能让本来能成的同步失败：不带再做一遍（只这一次），剩下的时限
+                    # 都归它。先等上一遍里还没做完的提交，会话才能接着用；那一遍估的时间不作数，
+                    # 提示回到这一遍开头的样子。
+                    log.warning(
+                        "workspace_env_carry_dropped",
+                        bot_id=str(bot.id),
+                        stage="fenced",
+                        error=type(exc).__name__,
+                        detail=getattr(exc, "detail", None),
+                    )
+                    for commit in commits:
+                        with contextlib.suppress(Exception):
+                            await commit
+                    await discard_stage(bot, target, directory, cipher, transfer_id)
+                    bot.workspace_eta = None
+                    bot.workspace_phase = opening
+                    await session.commit()
+
                 # 最多三遍：带着镜像与依赖目录的、去掉其中一样的、两样都去掉的。
                 for attempt in range(3):
                     # 暂存目录按迁移标识分开：重来一遍、或这条路没做成改走整包复制时，各自的暂存
                     # 互不相干。
                     transfer_id = str(uuid.uuid5(operation_id, f"delta-{attempt}"))
-                    # 带着依赖目录的那一遍只用这个时限的一部分（节点也按它停下）。
-                    share = DELTA_BUDGET * CARRY_SHARE if using else None
                     part: asyncio.Timeout | None = None
                     try:
-                        async with asyncio.timeout(share) as part:
+                        # 带着依赖目录的那一遍只用到上面那个时间窗的终点（节点也按它停下）。
+                        async with asyncio.timeout_at(carry_end if using else None) as part:
                             result = await run_pass(
                                 bot,
                                 source,
@@ -530,18 +557,23 @@ async def sync_fenced(
                                 final=True,
                                 with_state=state,
                                 planned=planned,
-                                until=until if share is None else min(until, clock() + share),
+                                until=min(until, carry_until) if using else until,
                                 carry=using,
                             )
                         break
-                    except transfer.MirrorChanged:
+                    except transfer.MirrorChanged as exc:
                         if not state:
                             break
                         # 镜像不能让本来能成的同步失败：丢掉这一遍的暂存，不带镜像重来（只这一次）。
                         log.warning(
                             "workspace_state_changed_retry", bot_id=str(bot.id), route="delta"
                         )
-                        await discard_stage(bot, target, directory, cipher, transfer_id)
+                        if using:
+                            # 带着依赖目录时连它们一起去掉：重来的那一遍两样都不带。
+                            await drop_carry(exc, transfer_id)
+                            using = ()
+                        else:
+                            await discard_stage(bot, target, directory, cipher, transfer_id)
                         state = False
                     except (
                         ApiError,
@@ -555,19 +587,7 @@ async def sync_fenced(
                         if not using or (isinstance(exc, TimeoutError) and not own):
                             # 没带依赖目录的一遍没做成、或到点的是整个时限：照原样往外传。
                             raise
-                        # 依赖目录不能让本来能成的同步失败：不带再做一遍（只这一次），剩下的时限
-                        # 都归它。先等上一遍里还没做完的提交，会话才能接着用。
-                        log.warning(
-                            "workspace_env_carry_dropped",
-                            bot_id=str(bot.id),
-                            stage="fenced",
-                            error=type(exc).__name__,
-                            detail=getattr(exc, "detail", None),
-                        )
-                        for commit in commits:
-                            with contextlib.suppress(Exception):
-                                await commit
-                        await discard_stage(bot, target, directory, cipher, transfer_id)
+                        await drop_carry(exc, transfer_id)
                         using = ()
         except TimeoutError:
             # 只有这一遍自己的时限到了才算没做成；调用方的时限、取消照常往外传。
