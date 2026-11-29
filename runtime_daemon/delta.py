@@ -88,15 +88,16 @@ def git_lock(parts):
     return ".git" in parts[:-1] and parts[-1].endswith(".lock")
 
 
-def managed(name, state):
-    """这个相对路径归增量同步管（会被比对，可能被删、被换）。state 为真时含顶层的镜像目录。
+def managed(name, state, carry=()):
+    """这个相对路径归增量同步管（会被比对，可能被删、被换）。state 为真时含顶层的镜像目录；
+    carry 是这一遍原样带走的依赖目录（见 workspace.forbidden），不在其中的依赖目录仍然整棵不看。
 
     目标这边 .git 里留着的锁文件也归这里管：源清单里没有它，所以只会被删掉。
     """
     parts = PurePosixPath(name).parts
     if git_lock(parts):
-        return not forbidden("/".join(parts[:-1]), True, state, True)
-    return not forbidden(name, True, state, True)
+        return not forbidden("/".join(parts[:-1]), True, state, True, carry)
+    return not forbidden(name, True, state, True, carry)
 
 
 def member(ws, name, state):
@@ -105,7 +106,7 @@ def member(ws, name, state):
     if not isinstance(name, str) or not name or "\x00" in name:
         raise ws.error("文件路径无效")
     parts = name.split("/")
-    if any(part in ("", ".", "..") for part in parts) or not managed(name, state):
+    if any(part in ("", ".", "..") for part in parts) or not managed(name, state, ws.carry):
         raise ws.error("该文件路径不允许访问")
     return parts
 
@@ -184,9 +185,11 @@ def check_folded(ws, names, state, *, distinct):
     `.coreman-*`、凭据名、排除的目录），distinct 时折叠后还不能与另一个名字撞上（含一个是另一个
     的上级目录）。有一个不合格整遍不做，平台改走整包复制。"""
     seen = set()
+    # 带走的依赖目录（见 managed）也按折叠后的写法比。
+    carry = tuple(tuple(fold(part) for part in root) for root in ws.carry)
     for name in names:
         folded = fold(name)
-        if not managed(folded, state) or secret_name(folded) != secret_name(name):
+        if not managed(folded, state, carry) or secret_name(folded) != secret_name(name):
             raise ws.error("该文件路径不允许访问")
         for part, folded_part in zip(name.split("/"), folded.split("/"), strict=True):
             # 换个写法指到平台保留、排除的名字上（如 `.COREMAN-STATE/…` 就是 `.coreman-state/`）：
@@ -282,7 +285,7 @@ def tree(ws, root, wanted, state):
         for name in names_in(fd):
             walk.tick()
             rel = prefix + name
-            if not managed(rel, state):
+            if not managed(rel, state, ws.carry):
                 continue
             try:
                 info = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -360,6 +363,12 @@ def plan(ws):
     stage = ws.stage()
     files, meta = stage / "files", stage / "transfer.json"
     ws.validate_manifest(manifest, files)
+    for entry in manifest:
+        link = entry.get("link")
+        # 清单校验只放行一种绝对链接：带走的虚拟环境指向解释器的那个。本机没有这个解释器就整遍
+        # 不做（平台改为不带依赖目录），不留下一个用不了的虚拟环境。
+        if link and os.path.isabs(link) and not (os.path.isfile(link) and os.access(link, os.X_OK)):
+            raise ws.error("目标节点上没有这个虚拟环境用的解释器")
     if not delta_manifest(ws, manifest):
         # 整包复制的清单不带开发模式的 worktree、可克隆仓库里的文件也不在里面：拿它比对，
         # 最后一遍会把这些都当成源上没有的删掉。

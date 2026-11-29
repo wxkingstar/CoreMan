@@ -75,6 +75,9 @@ EXCLUDED = {
     ".codex",
     MARKER,
 }
+# 依赖目录的名字（与 envsync.DEPENDENCY_DIRS 一致）。平时都不随换机走；增量同步时平台点名的
+# 那几个原样带走（请求里的 carry）。
+DEPENDENCY_NAMES = ("node_modules", ".venv", "venv")
 
 
 MAX_DIFF = 256 * 1024
@@ -375,10 +378,12 @@ def secret_name(name):
     )
 
 
-def forbidden(name, transfer=False, state=False, delta=False):
+def forbidden(name, transfer=False, state=False, delta=False, carry=()):
     """transfer=True 用于换机复制：.git 随工作目录一起迁移，文件管理里仍然看不到它。
     再加 state=True（平台要求带上会话状态镜像）时，放行工作目录顶层的 .coreman-state/。
     再加 delta=True（增量同步）时，放行工作目录顶层的 .coreman-worktrees/。
+    carry 是随增量同步原样带走的依赖目录（各自的路径分段，见 Workspace.carry_roots）：它们
+    里面嵌套的依赖目录不再排除，别的照常——缓存、凭据目录、`.coreman-` 开头的名字仍然不带。
 
     换机复制不在这里按凭据名拦：源节点上由 Workspace.shareable 判断，被 Git 跟踪的照常带走
     （内容本来就在随迁的 .git 里，如多语言包 messages/en/auth.json、.env.example）。
@@ -387,6 +392,13 @@ def forbidden(name, transfer=False, state=False, delta=False):
     parts = PurePosixPath(name).parts
     if transfer and ".git" in parts[:-1] and parts[-1].endswith(".lock"):
         return True
+    for root in carry:
+        if transfer and parts[: len(root)] == root:
+            return any(
+                (p in EXCLUDED and p not in DEPENDENCY_NAMES and p != ".git")
+                or p.startswith(".coreman-")
+                for p in parts[len(root) :]
+            )
     if transfer and state and parts[:1] == (STATE_DIR,):
         # 只放行顶层这一个目录名：它里面的路径照常检查。
         parts = parts[1:]
@@ -1107,6 +1119,8 @@ class Workspace:
         self.delta_mode = data.get("delta") is True
         # 平台给增量同步的每一步带的时限（秒）：列清单、比对、落位、打包都按它停下。
         self.deadline = Deadline(self.error, data.get("deadline"), received, COMMAND_CANCEL.get())
+        # 随增量同步原样带走的依赖目录（平台核对过两端的系统、架构、路径与解释器才会传）。
+        self.carry = self.carry_roots(data.get("carry")) if self.delta_mode else ()
         self.bot = str(data.get("bot_id") or "")
         if not self.bot:
             raise self.error("缺少员工标识")
@@ -1126,15 +1140,19 @@ class Workspace:
         if (
             p.is_absolute()
             or ".." in p.parts
-            or forbidden(name, transfer, self.state, self.delta_mode)
+            or forbidden(name, transfer, self.state, self.delta_mode, self.carry)
         ):
             raise self.error("该文件路径不允许访问")
         target = root / p
-        resolved = target.resolve()
+        if allow_link and target.is_symlink() and self.interpreter_link(name, os.readlink(target)):
+            # 带走的虚拟环境里指向解释器的链接：它指向工作目录之外是预期的，只核对它所在的目录。
+            resolved = target.parent.resolve() / target.name
+        else:
+            resolved = target.resolve()
         if not resolved.is_relative_to(root.resolve()):
             raise self.error("文件超出工作目录")
         rel = resolved.relative_to(root.resolve()).as_posix()
-        if forbidden(rel, transfer, self.state, self.delta_mode):
+        if forbidden(rel, transfer, self.state, self.delta_mode, self.carry):
             raise self.error("链接目标不允许访问")
         # 源节点读工作目录本身时，凭据名文件只放行被 Git 跟踪的；目标节点写的是暂存目录。
         if transfer and root == self.root and not self.shareable(rel):
@@ -1483,7 +1501,9 @@ class Workspace:
                 self.deadline.check()
                 path = here / name
                 rel = path.relative_to(self.root).as_posix()
-                if forbidden(rel, True, False, self.delta_mode) or not self.shareable(rel):
+                if forbidden(rel, True, False, self.delta_mode, self.carry) or not (
+                    self.shareable(rel)
+                ):
                     excluded.append(rel)
                     if name in dirs:
                         dirs.remove(name)
@@ -1496,6 +1516,10 @@ class Workspace:
                     if name in dirs:
                         dirs.remove(name)
                     link = os.readlink(path)
+                    if self.interpreter_link(rel, link):
+                        # 带走的虚拟环境里指向解释器的链接：照原样记下，目标节点核对后重建。
+                        manifest.append({"path": rel, "link": link})
+                        continue
                     if (
                         os.path.isabs(link)
                         or not path.resolve().is_relative_to(self.root)
@@ -1504,6 +1528,7 @@ class Workspace:
                             True,
                             False,
                             self.delta_mode,
+                            self.carry,
                         )
                         or not self.shareable(path.resolve().relative_to(self.root).as_posix())
                     ):
@@ -1591,8 +1616,46 @@ class Workspace:
         return state_mirror.transfer_files(self.root, files_left, bytes_left, deadline)
 
     def shareable(self, rel):
-        """换机复制能否带走：不像凭据，或虽然像凭据但被所在仓库跟踪。"""
-        return not secret_name(rel) or self.tracked(rel)
+        """换机复制能否带走：不像凭据，或虽然像凭据但被所在仓库跟踪。原样带走的依赖目录里不看
+        名字（包里常有 cacert.pem、auth.json 这类文件）。"""
+        return self.carried(rel) or not secret_name(rel) or self.tracked(rel)
+
+    def carry_roots(self, raw):
+        """核对平台给的「原样带走的依赖目录」：每项是工作目录里一个依赖目录的规范相对路径
+        （见 envsync.dependency_path）。返回各自的路径分段。"""
+        from .envsync import MAX_ENTRIES, dependency_path
+
+        if raw is None:
+            return ()
+        if not isinstance(raw, list) or len(raw) > MAX_ENTRIES:
+            raise self.error("迁移参数无效")
+        roots = tuple(dependency_path(rel) for rel in raw)
+        if None in roots:
+            raise self.error("迁移参数无效")
+        return roots
+
+    def carried(self, rel):
+        """rel 是否在某个原样带走的依赖目录里（含目录本身）。"""
+        parts = PurePosixPath(rel).parts
+        return any(parts[: len(root)] == root for root in self.carry)
+
+    def interpreter_link(self, rel, link):
+        """rel 是不是带走的虚拟环境里指向解释器的链接：<虚拟环境>/bin/python*，指向一个解释器的
+        绝对路径，或同目录里另一个这样的名字（python3 -> python）。这种链接最终落在工作目录
+        之外，照原样带；别处指向外面的链接一律不带。"""
+        from .envsync import INTERPRETER, interpreter_path
+
+        parts = PurePosixPath(rel).parts
+        return (
+            isinstance(link, str)
+            and (interpreter_path(link) or bool(INTERPRETER.fullmatch(link)))
+            and any(
+                root[-1] != "node_modules"
+                and parts[:-1] == (*root, "bin")
+                and bool(INTERPRETER.fullmatch(parts[-1]))
+                for root in self.carry
+            )
+        )
 
     def tracked(self, rel):
         """rel 是否被它所在的 Git 仓库（含 git worktree 建的工作树）跟踪。"""
@@ -1941,11 +2004,15 @@ class Workspace:
             if "link" in entry:
                 link = entry["link"]
                 target = (p.parent / link).resolve()
-                if (
+                if not self.interpreter_link(name, link) and (
                     os.path.isabs(link)
                     or not target.is_relative_to(root.resolve())
                     or forbidden(
-                        target.relative_to(root.resolve()).as_posix(), True, False, self.delta_mode
+                        target.relative_to(root.resolve()).as_posix(),
+                        True,
+                        False,
+                        self.delta_mode,
+                        self.carry,
                     )
                 ):
                     raise self.error("迁移链接越界")
