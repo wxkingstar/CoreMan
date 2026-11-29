@@ -51,7 +51,7 @@ from coreman.core.prompting import (
 from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.labels import relay_label
 from coreman.core.relay.models import backend_of
-from coreman.core.runtime_nodes import dev_preview
+from coreman.core.runtime_nodes import dev_preview, state_mirror
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.runtime.worker.background import TimeoutSupervisor
@@ -736,6 +736,12 @@ class OpenStage(ChatStageBase):
         session_url = await session_link(session, ctx, intake, relay, info.relay_session_id)
         # 只记键名：env 的值里混着机器人配的密钥，一个都不能进日志流。
         ctx.log.info("request_built", backend=backend, env_keys=env_keys_for_log(env))
+        # 个人助理在沙箱里的一轮不镜像会话状态；其余由开关与节点能力决定。
+        mirror = (
+            None
+            if transcript is not None
+            else await state_mirror.request_field(session, ctx.settings_store, bot, relay, backend)
+        )
         request = ChatRequest(
             model=bot.model,
             system_prompt=system_prompt,
@@ -754,6 +760,7 @@ class OpenStage(ChatStageBase):
             live_owner=live.owner if live else "",
             live_deadline=live.deadline if live else None,
             live_join=joined,
+            state_mirror=mirror,
         )
         if reuse is not None:
             # 正文沿用已经组装好的那一份（含下载好的媒体）。

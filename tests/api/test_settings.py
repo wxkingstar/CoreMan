@@ -192,3 +192,14 @@ async def test_defaults_endpoint_derives_default_model(
         "default_effort_level": None,
         "wecom_qr_provisioning_enabled": True,
     }
+
+
+async def test_session_state_mirror_defaults_to_off_and_only_accepts_on_or_off(
+    admin_client: httpx.AsyncClient,
+) -> None:
+    url = "/api/admin/settings"
+    assert (await admin_client.get(url)).json()["data"]["session_state_mirror"] == "off"
+    for bad in (None, "observe", True):
+        assert (await admin_client.put(url, json={"session_state_mirror": bad})).status_code == 422
+    r = await admin_client.put(url, json={"session_state_mirror": "on"})
+    assert r.status_code == 200 and r.json()["data"]["session_state_mirror"] == "on"
