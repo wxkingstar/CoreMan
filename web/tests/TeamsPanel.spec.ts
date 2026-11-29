@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/admin', () => ({
   teams: {
-    list: vi.fn().mockResolvedValue([{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, member_count: 2, rules: [{ id: 'r1', platform: null, dept_path_contains: '技术', sort_order: 0 }] }]),
+    list: vi.fn().mockResolvedValue([{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, is_default: false, member_count: 2, rules: [{ id: 'r1', platform: null, dept_path_contains: '技术', sort_order: 0 }] }]),
     create: vi.fn(), update: vi.fn(), remove: vi.fn(), replaceRules: vi.fn().mockResolvedValue({}),
   },
 }))
@@ -31,7 +31,7 @@ describe('TeamsPanel', () => {
     expect(teams.list).not.toHaveBeenCalled()
 
     await wrapper.setProps({
-      teams: [{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, member_count: 2, rules: [] }],
+      teams: [{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, is_default: false, member_count: 2, rules: [] }],
     })
     await flushPromises()
     expect(wrapper.text()).toContain('甲')
@@ -47,6 +47,24 @@ describe('TeamsPanel', () => {
     await document.querySelector<HTMLButtonElement>('[data-test="save-rules"]')!.click()
     await flushPromises()
     expect(teams.replaceRules).toHaveBeenCalledWith('t1', [{ platform: null, dept_path_contains: '技术', sort_order: 0 }])
+    wrapper.unmount()
+  })
+
+  it('marks the default team and sends is_default when saving', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'c', display_name: 'C', role: 'ai_committee', locale: 'zh' } as never
+    vi.mocked(teams.update).mockResolvedValueOnce({} as never)
+    const wrapper = mount(TeamsPanel, {
+      props: { teams: [{ id: 't2', slug: 'bb', name_zh: '乙', name_ja: null, name_en: null, sort_order: 0, enabled: true, is_default: true, member_count: 0, rules: [] }] },
+      global: { plugins: [ElementPlus, i18n] },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    expect(wrapper.find('[data-test="default-team-t2"]').exists()).toBe(true)
+    await wrapper.get('[data-test="edit-team-t2"]').trigger('click')
+    await flushPromises()
+    document.querySelector<HTMLButtonElement>('[data-test="save-team"]')!.click()
+    await vi.waitFor(() => expect(teams.update).toHaveBeenCalled())
+    expect(teams.update).toHaveBeenCalledWith('t2', expect.objectContaining({ is_default: true }))
     wrapper.unmount()
   })
 

@@ -35,7 +35,7 @@
 
 ### 升级说明
 
-- 数据库迁移 `0149` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
+- 数据库迁移 `0170` 新增 `runtime_accounts` 表，只增不减，上一个版本可以和它并存。
 - 不回填数据：升级后每个账号在第一次上报时建记录，并从实例上已有的数字接着算；升级前按席位存下的快照，在对应账号有新观测之前仍会显示。
 - `relay_servers.seat_quotas` 一列保留但不再写入。
 - 接口：`GET /api/admin/runtime-nodes` 的每个席位多一项 `quota`，实例多 `account`、`plan_type`；新增 `POST /api/admin/runtime-nodes/{节点}/{AI}/seats/{席位}/quota-probe`（平台管理员、AI 委员会，记审计 `runtime.seat_quota_probe`）。
@@ -98,7 +98,7 @@
 
 ### 升级说明
 
-- 数据库迁移 `0150`：`bots.auto_switch`（默认 `on`）、`runtime_node_links`、`auto_switch_events`，只增不减，上一个版本可以和它并存。
+- 数据库迁移 `0171`：`bots.auto_switch`（默认 `on`）、`runtime_node_links`、`auto_switch_events`，只增不减，上一个版本可以和它并存。
 - 不需要升级运行时节点。
 - 这一期除了切换卡片的推荐目标，不改变任何人看到的对话内容。
 
@@ -222,7 +222,7 @@
 ### 升级说明
 
 - 上一个版本的设置页提示说「开」和「只记录」效果一样。如果已经把「自动换运行时」设成了「开」，升级之前先改回「只记录」：从这个版本起「开」会立即动手。
-- 数据库迁移 `0151`：`chat_sessions.switch_notice`，只增不减。
+- 数据库迁移 `0172`：`chat_sessions.switch_notice`，只增不减。
 - 不需要升级运行时节点。读备用席位额度用的是第 1 期的 `seat_quota_probe_v1`，节点没升级时余量不知道的席位会被跳过。
 - 管理台手动换席位：同一台节点上另一次换席位还没做完时，会等最多 30 秒，等不到返回 409「稍后再试」。
 - 无人值守排方案时创建人按普通成员算：升级后「只记录」档位下记录里的方案可能比之前少（少了仅管理员可见的和别的团队的运行时）。

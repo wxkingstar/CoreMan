@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
@@ -11,7 +12,14 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
 from coreman.core.contacts.types import Directory, DirectoryUser
-from coreman.core.db.models import Department, TeamRule, User, UserDepartment, UserIdentity
+from coreman.core.db.models import (
+    Department,
+    Team,
+    TeamRule,
+    User,
+    UserDepartment,
+    UserIdentity,
+)
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -21,6 +29,12 @@ DISABLE_LIMIT = 100
 async def _team_rules(session: AsyncSession) -> list[TeamRule]:
     stmt = select(TeamRule).order_by(TeamRule.sort_order, TeamRule.created_at)
     return list((await session.execute(stmt)).scalars().all())
+
+
+async def _default_team_id(session: AsyncSession) -> uuid.UUID | None:
+    """新成员默认团队（已启用的才算）；没设为 None。"""
+    stmt = select(Team.id).where(Team.is_default.is_(True), Team.enabled.is_(True))
+    return (await session.execute(stmt)).scalar_one_or_none()
 
 
 class SyncAborted(Exception):
@@ -83,10 +97,13 @@ class ContactSyncService:
             dept_map = await self._sync_departments(session, directory)
             stats.departments = len(dept_map)
             rules = await _team_rules(session)
+            default_team = await _default_team_id(session)
             seen: set[str] = set()
             for du in directory.users:
                 seen.add(du.platform_user_id)
-                await self._merge_user(session, directory.platform, du, dept_map, rules, stats)
+                await self._merge_user(
+                    session, directory.platform, du, dept_map, rules, default_team, stats
+                )
             await self._disable_missing(session, directory.platform, seen, stats)
             if stats.disabled > DISABLE_LIMIT:
                 await session.rollback()
@@ -120,7 +137,8 @@ class ContactSyncService:
                 ).scalars()
             }
             rules = await _team_rules(session)
-            await self._merge_user(session, platform, du, dept_map, rules, stats)
+            default_team = await _default_team_id(session)
+            await self._merge_user(session, platform, du, dept_map, rules, default_team, stats)
             await session.commit()
         log.info(
             "contact_user_merged",
@@ -243,13 +261,18 @@ class ContactSyncService:
         du: DirectoryUser,
         dept_map: dict[str, Department],
         rules: list[TeamRule],
+        default_team: uuid.UUID | None,
         stats: SyncStats,
     ) -> None:
-        """归并单个目录成员：找人或建人、刷新字段、生成 login_name、重建部门关联、命中团队规则。"""
+        """归并单个目录成员：找人或建人、刷新字段、生成 login_name、重建部门关联、命中团队规则。
+
+        新建的成员没命中任何部门规则时归到默认团队；已有成员不改。
+        """
         user, ident = await self._find_user(session, platform, du)
         now = datetime.now(UTC)
         was_active = user is not None and user.status == "active"
         manual = set(user.manual_fields or []) if user is not None else set()
+        is_new = user is None
         if user is None:
             user = User(display_name=du.name, source="sync")
             session.add(user)
@@ -327,6 +350,8 @@ class ContactSyncService:
                 ):
                     user.team_id = rule.team_id
                     break
+            if is_new and user.team_id is None:
+                user.team_id = default_team
         await session.flush()
 
     async def _disable_missing(

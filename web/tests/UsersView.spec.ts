@@ -15,7 +15,7 @@ vi.mock('@/api/admin', () => ({
     list: vi.fn().mockResolvedValue({ items: [mockUser], total: 1, page: 1, per_page: 50 }),
     patch: vi.fn().mockImplementation(async (_id: string, body: Record<string, unknown>) => ({ ...body })),
   },
-  teams: { list: vi.fn().mockResolvedValue([{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, member_count: 0, rules: [] }]) },
+  teams: { list: vi.fn().mockResolvedValue([{ id: 't1', slug: 'a', name_zh: '甲', name_ja: null, name_en: null, sort_order: 0, enabled: true, is_default: false, member_count: 0, rules: [] }]) },
   departments: { tree: vi.fn().mockResolvedValue([]) },
 }))
 
