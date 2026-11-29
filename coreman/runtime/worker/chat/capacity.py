@@ -40,6 +40,9 @@ SWITCHES_KEY = "auto_switches"
 WAIT_SINCE_KEY = "quota_wait_since"
 # 这条消息已经被告知在等额度：每条消息只说一次。
 WAIT_TOLD_KEY = "quota_wait_told"
+# 这条消息为等额度、等换实例被放回队列过几次：每次再认领都会让 attempts 加一，会话忙时的重试
+# 次数（`handler._session_busy`）要把这些扣掉。
+DEFERRALS_KEY = "capacity_deferrals"
 # 续跑一轮的本轮说明：原生会话带得过去时用；带不过去的首轮本来就附着原会话的对话。
 CONTINUE_NOTE = "上一轮因额度中断，接着把刚才的请求做完，已经完成的步骤不要重做。"
 # 续跑一轮带不过去原生会话时用：上一次做到一半，已经做过的写操作不要重复。
@@ -100,7 +103,8 @@ class CapacityStage(ChatStageBase):
             if deferred:
                 current = await tasks.get(session, ctx.task.id)
                 if current is not None:
-                    current.payload = {**current.payload, **patch}
+                    deferrals = int(current.payload.get(DEFERRALS_KEY) or 0) + 1
+                    current.payload = {**current.payload, **patch, DEFERRALS_KEY: deferrals}
             await session.commit()
         return deferred
 
@@ -294,11 +298,19 @@ class CapacityStage(ChatStageBase):
             text = waiting_text(ctx, pre.intake.bot.platform, act, now)
         try:
             async with ctx.session_factory() as session:
-                # 从库里的这一行取载荷：认领后并进这一轮的消息（`merged`）只记在库里。
+                # 认领后并进这一轮的消息（`merged`、`busy_wait`）只记在库里：只从库里的这一行取
+                # 这两项。库里其余后来写进去的（协作工具的计数等）只属于被打断的那一轮，不带走。
                 row = await tasks.get(session, ctx.task.id)
                 if row is not None:
                     await sealed.open_row(session, row)
-                    payload = row.payload
+                    payload = {
+                        **payload,
+                        **{
+                            k: row.payload[k]
+                            for k in (queued_batch.MERGED, "busy_wait")
+                            if k in row.payload
+                        },
+                    }
                 await tasks.enqueue(
                     session,
                     tasks.NewTask(
@@ -314,6 +326,7 @@ class CapacityStage(ChatStageBase):
                                 payload,
                                 WAIT_SINCE_KEY,
                                 WAIT_TOLD_KEY,
+                                DEFERRALS_KEY,
                                 SWITCHES_KEY,
                                 *QUEUE_STATE_KEYS,
                             ),

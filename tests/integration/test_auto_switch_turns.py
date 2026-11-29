@@ -1186,6 +1186,80 @@ async def test_continuation_carries_the_messages_merged_into_the_interrupted_tur
     assert "先跑一下报表" in text and "顺便把汇总也发我" in text
 
 
+async def test_continuation_takes_only_the_batching_keys_from_the_task_row(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch, seat(S1, "b@example.com"), exhausted=False)
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    # 认领时的那份载荷留在手上；认领之后这一轮在库里记下的：并进来的消息，和协作工具的计数
+    # （只属于这一轮）。
+    claimed_payload = dict(t.payload)
+    db_session.expunge(t)
+    at = datetime.now(UTC).isoformat()
+    await db_session.execute(
+        update(Task)
+        .where(Task.id == t.id)
+        .values(
+            payload={
+                **claimed_payload,
+                "capacity_deferrals": 2,
+                "merged": [{"text": "顺便把汇总也发我", "at": at}],
+                "collaboration_budget": {"calls": 3},
+                "collaboration_attempt_error": "boom",
+                # 真的交接出去的一轮不会按撞限收尾，这里只看这个键不被带走。
+                "collaboration_handoff": False,
+            }
+        )
+    )
+    await db_session.commit()
+    assert t.payload == claimed_payload
+    await run(db_engine, t, FakeRelay("rate_limit"))
+    more = await continuation(db_session, t)
+    assert [m["text"] for m in more.payload["merged"]] == ["顺便把汇总也发我"]
+    for key in (
+        "collaboration_budget",
+        "collaboration_attempt_error",
+        "collaboration_handoff",
+        "capacity_deferrals",
+    ):
+        assert key not in more.payload
+
+
+async def test_capacity_deferrals_do_not_use_up_the_session_busy_retries(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    # 上一轮一直停不下来（认领着却没人收尾）。
+    await chat_task(db_session, bot, "first")
+    t = await chat_task(db_session, bot, "second")
+    fake = FakeRelay("normal")
+    await run(db_engine, t, fake)
+    for _ in range(2):
+        await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert (await task_row(db_session, t.id)).payload["capacity_deferrals"] == 3
+    # 额度恢复了，可上一轮还没停：和没等过额度的消息一样放回队列再等，不按会话忙失败。
+    row = await db_session.get(RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.exhausted_until = None
+    await db_session.commit()
+    again = await reclaim(db_session, t.id)
+    assert again.attempts == 4
+    handler = ChatTaskHandler()
+    handler.SUPERSEDE_WAIT_SECONDS = 0.2
+    handler.SUPERSEDE_RETRY_SECONDS = 600
+    ctx = build_ctx(db_engine, again, relay_client_factory=lambda _r: fake.client())
+    await handler.run(ctx)
+    await ctx.chat_logs.drain(5)
+    done = await task_row(db_session, t.id)
+    assert done.status == "queued" and done.error_code is None
+    assert fake.requests == []
+
+
 async def test_card_submission_is_never_deferred_for_capacity(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

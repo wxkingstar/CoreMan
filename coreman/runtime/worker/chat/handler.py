@@ -31,7 +31,7 @@ from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
 from coreman.runtime.worker.chat import queued_batch
-from coreman.runtime.worker.chat.capacity import CapacityStage
+from coreman.runtime.worker.chat.capacity import DEFERRALS_KEY, CapacityStage
 from coreman.runtime.worker.chat.classify import ClassifyStage
 from coreman.runtime.worker.chat.content import ContentStage
 from coreman.runtime.worker.chat.converse import ConverseStage
@@ -355,7 +355,9 @@ class ChatTaskHandler(
         等待期间还没开流、没碰会话，放回队列是干净的；再认领时照旧先等更早的任务退出，
         同会话串行不变。
         """
-        if ctx.task.attempts < self.SUPERSEDE_MAX_ATTEMPTS:
+        # 为等额度、等换实例放回队列的那几次认领不算会话忙的重试。
+        tries = ctx.task.attempts - int(ctx.task.payload.get(DEFERRALS_KEY) or 0)
+        if tries < self.SUPERSEDE_MAX_ATTEMPTS:
             async with ctx.session_factory() as session:
                 deferred = await tasks.defer(
                     session, ctx.task.id, seconds=self.SUPERSEDE_RETRY_SECONDS
