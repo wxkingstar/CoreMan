@@ -471,7 +471,12 @@ export default {
   "login": {
     "ready": "ログイン済み",
     "required": "ログインが必要",
-    "unknown": "ログイン状態未確認"
+    "unknown": "ログイン状態未確認",
+    "failed": "ログイン無効",
+    "failedReason": "無効になった理由",
+    "failedCheckedAt": "{time} に確認",
+    "failedNoDetail": "ノードから理由が報告されていません",
+    "failedShowReason": "ログインが無効になった理由を表示"
   },
   "linkState": {
     "ready": "利用可能",
@@ -700,6 +705,7 @@ export default {
     selfReminders: "自分の定期タスク",
     myAssistant: "マイアシスタント",
     assistants: "個人アシスタント",
+    knowledge: "ナレッジベース",
     myFeishu: "マイ飛書",
     myWecom: "マイ WeCom",
     myCredentials: "マイ認証情報",
