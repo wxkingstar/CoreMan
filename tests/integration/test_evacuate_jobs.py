@@ -152,6 +152,7 @@ async def test_evacuation_to_another_backend_alerts_but_adds_no_quota_notice(
         ("offline", "目标运行时已离线或正在下线"),
         ("unhealthy", "目标运行时状态异常"),
         ("exhausted", "目标账号的额度已用完"),
+        ("disabled", evacuate.MOVED),
     ],
 )
 async def test_job_stands_down_when_the_employee_moved_or_the_target_became_unusable(
@@ -178,6 +179,9 @@ async def test_job_stands_down_when_the_employee_moved_or_the_target_became_unus
         target_node.heartbeat_at = datetime.now(UTC) - timedelta(hours=1)
     elif change == "unhealthy":
         target.health_status = "auth_fail"
+    elif change == "disabled":
+        # 排着的这段时间员工被停用了：不搬。
+        bots[0].enabled = False
     else:
         await account_quota(
             db_session,
@@ -289,10 +293,12 @@ async def test_job_that_waited_too_long_for_its_turn_stands_down(
     bots, relay, node = await crew(db_session, 2)
     await other_relay(db_session, "node-2")
     actor = await manager(db_session)
-    # 七小时前排的：前面的作业到现在还没结束。
+    # 前面的作业七小时前开始做，到现在还没结束。
     long_ago = datetime.now(UTC) - evacuate.QUEUE_MAX - timedelta(hours=1)
     await run(db_engine, node, actor, now=long_ago)
-    _, second = await switch_tasks(db_session)
+    first, second = await switch_tasks(db_session)
+    first.status, first.started_at = "running", long_ago
+    await db_session.commit()
 
     done = await run_job(db_engine, db_session, second)
 

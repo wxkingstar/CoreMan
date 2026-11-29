@@ -23,7 +23,8 @@
 
 同一台节点迁出的作业一个一个做（`ahead`）：节点上的目录操作本来就是串行的，一起开始只会让
 后面的员工隔离着干等前面的搬完。排在后面的作业不占槽位，每隔 `QUEUE_POLL_SECONDS` 看一次；
-这期间它的员工照常在原节点上工作。等过了 `QUEUE_MAX` 的不做了，记成跳过。
+这期间它的员工照常在原节点上工作。排在最前面的那个做了超过 `QUEUE_MAX` 还没结束（卡住了）时，
+后面的不做了，记成跳过（`expired`）；队伍一直在动时，排在后面的等多久都照样做。
 
 迁出的作业从不「只改绑定」（见 core/bots/rebind.py）：那条路把手上的轮次、后台任务和还没接
 过来的会话留在原节点上，而迁出就是为了让原节点可以停。它照原来的流程隔离、等手上这一轮、
@@ -71,12 +72,15 @@ MOVED = "员工已不在原来的运行时上，或现在不能切换"
 NO_CANDIDATE = "别的节点上没有这位员工能用、且有余量的运行时"
 CROSS_ONLY = "别的节点上只有另一种 AI 的运行时可去（换过去模型会变），这次没有允许"
 QUEUE_EXPIRED = "排在前面的迁出作业太久没有做完，这位员工没有迁"
+DB_BUSY = "数据库繁忙，稍后再试"
 # 作业载荷里记着从哪台节点迁出：同一台节点的作业按这个键排队，一个一个做。
 NODE_KEY = "evacuate_node"
-# 前面还有同一台节点的作业没做完时，隔这么久再看一次；从排作业算起最多等这么久。任务的认领
-# 次数是 16 位整数，每看一次加一：等待必须有上限。
+# 前面还有同一台节点的作业没做完时，隔这么久再看一次。排在最前面的那个开始做了这么久还没结束，
+# 算卡住了，后面的不再等。
 QUEUE_POLL_SECONDS = 30.0
 QUEUE_MAX = timedelta(hours=6)
+# 一个作业最多看这么多次（约一周）：任务的认领次数是 16 位整数，每看一次加一，等待必须有上限。
+POLL_MAX = 20_000
 
 
 @dataclass(frozen=True)
@@ -247,13 +251,15 @@ async def _attempt(
         return "denied", exc.message, None
     except DBAPIError:
         log.warning("evacuate_db_error", bot_id=str(bot_id), exc_info=True)
-        return "failed", "数据库繁忙，稍后再试", None
+        return "failed", DB_BUSY, None
 
 
 async def _one(
     factory: async_sessionmaker[AsyncSession],
     *,
     bot_id: uuid.UUID,
+    bot_key: str,
+    bot_name: str,
     node_id: uuid.UUID,
     actor_id: uuid.UUID,
     incoming: Counter[uuid.UUID],
@@ -262,36 +268,43 @@ async def _one(
     ip: str | None,
     now: datetime,
 ) -> Item | None:
-    """一位员工：排出候选，按顺序试到第一个过了校验的。"""
-    async with factory() as session:
-        bot = await session.get(Bot, bot_id)
-        actor = await session.get(User, actor_id)
-        relay = (
-            await session.get(RelayServer, bot.relay_server_id)
-            if bot is not None and bot.relay_server_id
-            else None
-        )
-        if bot is None or actor is None or relay is None or relay.runtime_node_id != node_id:
-            # 列出来之后被删了，或者已经不在这台节点上：不用迁。
-            return None
-        node = await session.get(RuntimeNode, node_id)
-        item = partial(
-            Item,
-            bot_id=bot.id,
-            bot_key=bot.bot_key,
-            bot_name=bot.name,
-            from_runtime=relay_label(relay, node),
-        )
-        if not bot.enabled:
-            return item(status="skipped", reason="员工已停用，要迁请手动切换")
-        if await auto_switch_act._switch_in_flight(session, bot):
-            return item(status="skipped", reason=IN_FLIGHT)
-        if not auto_switch.plannable(bot):
-            return item(status="skipped", reason="工作目录不是就绪状态")
-        plan, cross_only = await _targets(
-            session, bot, node_id, actor, incoming, cross_backend, now
-        )
-        origin = await auto_switch.origin_of(session, relay, None)
+    """一位员工：排出候选，按顺序试到第一个过了校验的。`bot_key` / `bot_name` 是列出员工时读到
+    的，排候选时数据库出错也能报出是谁。"""
+    item = partial(Item, bot_id=bot_id, bot_key=bot_key, bot_name=bot_name, from_runtime="")
+    try:
+        async with factory() as session:
+            bot = await session.get(Bot, bot_id)
+            actor = await session.get(User, actor_id)
+            relay = (
+                await session.get(RelayServer, bot.relay_server_id)
+                if bot is not None and bot.relay_server_id
+                else None
+            )
+            if bot is None or actor is None or relay is None or relay.runtime_node_id != node_id:
+                # 列出来之后被删了，或者已经不在这台节点上：不用迁。
+                return None
+            node = await session.get(RuntimeNode, node_id)
+            item = partial(
+                Item,
+                bot_id=bot.id,
+                bot_key=bot.bot_key,
+                bot_name=bot.name,
+                from_runtime=relay_label(relay, node),
+            )
+            if not bot.enabled:
+                return item(status="skipped", reason="员工已停用，要迁请手动切换")
+            if await auto_switch_act._switch_in_flight(session, bot):
+                return item(status="skipped", reason=IN_FLIGHT)
+            if not auto_switch.plannable(bot):
+                return item(status="skipped", reason="工作目录不是就绪状态")
+            plan, cross_only = await _targets(
+                session, bot, node_id, actor, incoming, cross_backend, now
+            )
+            origin = await auto_switch.origin_of(session, relay, None)
+    except DBAPIError:
+        # 与排作业时一样：这一位记成失败，接着处理下一位。
+        log.warning("evacuate_db_error", bot_id=str(bot_id), exc_info=True)
+        return item(status="failed", reason=DB_BUSY)
     if not plan:
         return item(status="no_candidate", reason=CROSS_ONLY if cross_only else NO_CANDIDATE)
     refused: str | None = None
@@ -348,7 +361,7 @@ async def evacuate(
             relays = relays.where(RelayServer.model_provider == provider)
         rows = (
             await session.execute(
-                select(Bot.id, Bot.kind)
+                select(Bot.id, Bot.kind, Bot.bot_key, Bot.name)
                 .where(Bot.relay_server_id.in_(relays))
                 .order_by(Bot.name, Bot.id)
             )
@@ -356,12 +369,14 @@ async def evacuate(
         incoming = await auto_switch_act._incoming(session, now)
         sessions_left, background_left = await _left_behind(session, here)
     items: list[Item] = []
-    for bot_id, kind in rows:
+    for bot_id, kind, bot_key, bot_name in rows:
         if kind != "standard":
             continue
         item = await _one(
             factory,
             bot_id=bot_id,
+            bot_key=bot_key,
+            bot_name=bot_name,
             node_id=node_id,
             actor_id=actor_id,
             incoming=incoming,
@@ -374,7 +389,7 @@ async def evacuate(
             items.append(item)
     report = Report(
         items,
-        assistants=sum(1 for _, kind in rows if kind != "standard"),
+        assistants=sum(1 for _, kind, _, _ in rows if kind != "standard"),
         sessions_left=sessions_left,
         background_left=background_left,
     )
@@ -383,7 +398,9 @@ async def evacuate(
 
 
 async def _left_behind(session: AsyncSession, here: Any) -> tuple[int, int]:
-    """已经换到别处的员工留在这台节点（`here` 是它上面的实例）上的会话数与后台任务数。"""
+    """已经换到别处的员工留在这台节点（`here` 是它上面的实例）上的会话数与后台任务数。
+
+    数的是这台节点上所有实例留下的，不论这次迁出给没给 `provider`：节点停掉时它们都受影响。"""
     names = [str(relay_id) for relay_id in await session.scalars(here)]
     if not names:
         return 0, 0
@@ -410,29 +427,54 @@ async def ahead(session: AsyncSession, task_id: int, payload: dict[str, Any]) ->
     只看任务号更小的：号最小的那个永远不用等，所以不会互相等死。前面的作业结束（做完、失败、
     被取消、进程没了被看护收走）后就不再挡着。载荷里没有节点（别的版本排的）时不等。
     """
+    return await _front(session, task_id, payload) is not None
+
+
+async def _front(
+    session: AsyncSession, task_id: int, payload: dict[str, Any]
+) -> tuple[str, datetime | None] | None:
+    """同一台节点迁出的作业里排在这个作业前面、还没结束的、号最小的那个（队伍的最前面）：它的
+    状态和开始做的时间（还没开始的为空）。没有、或载荷里没记节点时为 None。"""
     node = payload.get(NODE_KEY)
     if not node:
-        return False
-    found = await session.scalar(
-        select(Task.id)
-        .where(
-            Task.kind == "relay_switch",
-            Task.status.in_(tasks.OPEN),
-            Task.id < task_id,
-            Task.payload[NODE_KEY].astext == str(node),
+        return None
+    row = (
+        await session.execute(
+            select(Task.status, func.coalesce(Task.started_at, Task.claimed_at))
+            .where(
+                Task.kind == "relay_switch",
+                Task.status.in_(tasks.OPEN),
+                Task.id < task_id,
+                Task.payload[NODE_KEY].astext == str(node),
+            )
+            .order_by(Task.id)
+            .limit(1)
         )
-        .limit(1)
-    )
-    return found is not None
+    ).first()
+    return (row[0], row[1]) if row is not None else None
 
 
-def expired(payload: dict[str, Any], now: datetime) -> bool:
-    """这个作业从排上算起已经等过了 `QUEUE_MAX`（排的时间读不出来的按没过算）。"""
-    try:
-        queued_at = datetime.fromisoformat(str((payload.get("auto") or {}).get("at")))
-        return now - queued_at > QUEUE_MAX
-    except (TypeError, ValueError):
+async def expired(
+    session: AsyncSession,
+    task_id: int,
+    payload: dict[str, Any],
+    now: datetime,
+    *,
+    attempts: int = 0,
+) -> bool:
+    """这个作业不再等前面的了：排在最前面的那个开始做了超过 `QUEUE_MAX` 还没结束（卡住了），
+    或者这个作业已经看了 `POLL_MAX` 次。
+
+    从最前面那个开始做的时候算起，不从这个作业排上的时候算起：队伍一直在动（前面的一个个
+    做完）时，排在后面的等多久都不算过期。最前面的还没开始做（在等空闲的槽位）不算卡住。
+    """
+    if attempts >= POLL_MAX:
+        return True
+    front = await _front(session, task_id, payload)
+    if front is None:
         return False
+    status, started = front
+    return status in tasks.ACTIVE and started is not None and now - started > QUEUE_MAX
 
 
 async def recheck(
@@ -442,15 +484,18 @@ async def recheck(
     `auto_switch_act.Superseded`（记成跳过）。
 
     与自动切换的复查不同：不看全平台档位、不看员工自己的设置，原来的账号有没有余量也不拦——
-    迁出不是因为额度。员工已经不在排作业时的那个实例上（有人手动换过），或目标已经不能用
-    （离线、在下线、状态异常、账号额度用完），才不换。前面还有同一台节点的作业没做完（处理器
-    只在等过了 `QUEUE_MAX` 时才会带着这种情况走到这里）也不换。
+    迁出不是因为额度。员工已经停用或工作目录不是就绪状态、已经不在排作业时的那个实例上（有人
+    手动换过），或目标已经不能用（离线、在下线、状态异常、账号额度用完），才不换。前面还有同一
+    台节点的作业没做完（处理器只在 `expired` 时才会带着这种情况走到这里）也不换。
 
     返回员工此刻的账号还能不能用（余量不知道的算能用）。能用时处理器先预同步：那期间员工照常
     工作；已经用完的本来就干不了活，一开始就隔离，和额度引发的切换一样。
     """
     if await ahead(session, task_id, payload):
         raise auto_switch_act.Superseded(QUEUE_EXPIRED)
+    # 排着的这段时间员工被停用了（或工作目录被别的操作占着）：不搬。
+    if not auto_switch.plannable(bot):
+        raise auto_switch_act.Superseded(MOVED)
     source: dict[str, Any] = (payload.get("auto") or {}).get("origin") or {}
     if bot.relay_server_id is None or str(bot.relay_server_id) != str(source.get("relay_id")):
         raise auto_switch_act.Superseded("员工已不在原来的运行时上")

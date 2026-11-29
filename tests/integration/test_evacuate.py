@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import uuid
 from collections import Counter
 from datetime import UTC, datetime, timedelta
@@ -423,12 +424,21 @@ async def test_jobs_of_one_node_go_one_at_a_time(
     other = dict(third.payload, **{evacuate.NODE_KEY: str(uuid.uuid4())})
     assert not await evacuate.ahead(db_session, third.id, other)
     assert not await evacuate.ahead(db_session, third.id, {"origin": "evacuate"})
-    # 等待有上限：从排上算起超过 QUEUE_MAX 的算过期（时间读不出来的不算）。
+
+    # 等待有上限：排在最前面的那个开始做了超过 QUEUE_MAX 还没结束，后面的算过期；最前面的还没
+    # 开始做时不算。
+    async def stale(task: Task, now: datetime, **kw: Any) -> bool:
+        return await evacuate.expired(db_session, task.id, task.payload, now, **kw)
+
     now = datetime.now(UTC)
-    assert not evacuate.expired(third.payload, now + evacuate.QUEUE_MAX - timedelta(minutes=1))
-    assert evacuate.expired(third.payload, now + evacuate.QUEUE_MAX + timedelta(minutes=1))
-    assert not evacuate.expired({"auto": {"at": "soon"}}, now)
-    assert not evacuate.expired({}, now)
+    assert not await stale(third, now + evacuate.QUEUE_MAX + timedelta(hours=1))
+    second.status, second.started_at = "running", now
+    await db_session.commit()
+    assert not await stale(third, now + evacuate.QUEUE_MAX - timedelta(minutes=1))
+    assert await stale(third, now + evacuate.QUEUE_MAX + timedelta(minutes=1))
+    # 载荷里没记节点的不算；看过太多次的一律算（认领次数是 16 位整数）。
+    assert not await evacuate.expired(db_session, third.id, {}, now + timedelta(days=30))
+    assert await stale(third, now, attempts=evacuate.POLL_MAX)
 
 
 async def test_report_counts_what_employees_that_already_left_still_keep_on_the_node(
@@ -486,3 +496,134 @@ async def test_report_counts_what_employees_that_already_left_still_keep_on_the_
     assert spare is not None
     other = await run(db_engine, spare, actor, dry_run=True)
     assert (other.sessions_left, other.background_left) == (0, 0)
+
+
+async def test_nothing_on_this_node_is_a_target_even_with_another_backend_allowed(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.bots import evacuate
+
+    bots, _, node = await crew(db_session)
+    # 本机的另一种 AI，和本机同一种 AI 的另一个实例（同一个账号）：都不算迁出。
+    await other_relay(db_session, "node-1", "codex", node=node)
+    await other_relay(db_session, "node-1-spare", node=node)
+    actor = await manager(db_session)
+    plan = await auto_switch.plan_switch(
+        db_session, bots[0], datetime.now(UTC), setting="on", actor=actor, same_account=True
+    )
+    assert {c.node_id for c in plan if c.kind == "relay"} == {node.id}
+
+    report = await run(db_engine, node, actor, dry_run=True, cross_backend=True)
+
+    assert [(i.status, i.reason) for i in report.items] == [("no_candidate", evacuate.NO_CANDIDATE)]
+
+
+async def test_another_seat_on_this_node_is_never_the_target(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from tests.integration.auto_switch_helpers import bring_online
+
+    bots, _, node = await crew(db_session)
+    seats = backend(seat("default", "a@example.com", active=True), seat("spare", "b@example.com"))
+    await bring_online(db_session, node, {"claude": seats, "codex": backend()})
+    target = await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    await db_session.commit()
+    # 自动切换会先换席位：迁出不换。
+    plan = await auto_switch.plan_switch(db_session, bots[0], datetime.now(UTC), setting="on")
+    assert plan[0].kind == "seat"
+
+    report = await run(db_engine, node, actor, dry_run=True)
+
+    (item,) = report.items
+    assert item.candidate is not None
+    assert (item.candidate.kind, item.candidate.relay_id) == ("relay", target.id)
+
+
+async def test_the_check_under_the_lock_keeps_one_job_per_employee(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import evacuate
+
+    bots, _, node = await crew(db_session, 3)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    real = auto_switch_act._switch_in_flight
+
+    async def late(session: AsyncSession, bot: Bot) -> bool:
+        # 锁外排候选时（`_one`）的那次一律看不到别的作业，好像另一位管理员的作业正好在排候选与
+        # 锁员工之间排上；锁下的那次照实看。
+        if sys._getframe(1).f_code.co_name == "_one":
+            return False
+        return await real(session, bot)
+
+    monkeypatch.setattr(auto_switch_act, "_switch_in_flight", late)
+
+    first = await run(db_engine, node, actor)
+    second = await run(db_engine, node, actor)
+
+    assert first.counts() == {"queued": 3}
+    assert [(i.status, i.reason) for i in second.items] == [("skipped", evacuate.IN_FLIGHT)] * 3
+    assert sorted(t.bot_id for t in await switch_tasks(db_session)) == sorted(b.id for b in bots)
+
+
+async def test_a_long_moving_queue_never_expires_but_a_stuck_one_does(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.bots import evacuate
+
+    _, _, node = await crew(db_session, 40)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    await run(db_engine, node, actor)
+    jobs = await switch_tasks(db_session)
+    assert len(jobs) == 40
+    start = clock = datetime.now(UTC)
+
+    async def stale(task: Task) -> bool:
+        return await evacuate.expired(db_session, task.id, task.payload, clock)
+
+    # 前 38 个作业各做了五个小时：排在最后的等了 190 个小时，队伍一直在动，谁都不过期。
+    for front, behind in zip(jobs[:-2], jobs[1:-1], strict=True):
+        front.status, front.started_at = "running", clock
+        await db_session.commit()
+        clock += timedelta(hours=5)
+        assert not await stale(behind) and not await stale(jobs[-1])
+        front.status = "succeeded"
+        await db_session.commit()
+    assert clock - start == timedelta(hours=190)
+    # 最前面的卡住了：做了超过 QUEUE_MAX 还没结束，后面的不再等。
+    jobs[-2].status, jobs[-2].started_at = "running", clock
+    await db_session.commit()
+    clock += evacuate.QUEUE_MAX - timedelta(minutes=1)
+    assert not await stale(jobs[-1])
+    clock += timedelta(minutes=2)
+    assert await stale(jobs[-1])
+
+
+async def test_a_database_error_for_one_employee_does_not_stop_the_batch(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sqlalchemy.exc import DBAPIError
+
+    bots, _, node = await crew(db_session, 3)
+    await other_relay(db_session, "node-2")
+    actor = await manager(db_session)
+    real = auto_switch_act.tried_targets
+
+    async def busy(session: AsyncSession, bot_id: uuid.UUID, now: datetime) -> set:
+        if bot_id == bots[1].id:
+            raise DBAPIError("SELECT 1", {}, Exception("lock timeout"))
+        return await real(session, bot_id, now)
+
+    monkeypatch.setattr(auto_switch_act, "tried_targets", busy)
+
+    report = await run(db_engine, node, actor)
+
+    assert [(i.bot_name, i.status) for i in report.items] == [
+        ("演示00", "queued"),
+        ("演示01", "failed"),
+        ("演示02", "queued"),
+    ]
+    assert report.items[1].reason == "数据库繁忙，稍后再试"
+    assert len(await switch_tasks(db_session)) == 2

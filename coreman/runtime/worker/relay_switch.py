@@ -65,8 +65,10 @@ class RelaySwitchHandler:
             evacuating = p.get("origin") == evacuate.ORIGIN
             if (
                 evacuating
-                and not evacuate.expired(p, datetime.now(UTC))
                 and await evacuate.ahead(session, ctx.task.id, p)
+                and not await evacuate.expired(
+                    session, ctx.task.id, p, datetime.now(UTC), attempts=ctx.task.attempts
+                )
             ):
                 # 同一台节点迁出的作业一个一个做：前面的还没结束，放回队列过一会儿再看。这期间
                 # 员工没有被隔离，照常工作。放不回去的是刚被请求取消的，按取消收尾。
