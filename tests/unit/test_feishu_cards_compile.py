@@ -245,3 +245,15 @@ def test_empty_reply_still_produces_a_valid_card() -> None:
     compiled = compile_reply("")
     assert compiled.problems == []
     assert compiled.cards[0]["body"]["elements"]
+
+
+def test_subtitle_repeated_as_first_body_line_is_dropped() -> None:
+    header = '```card:header\n{"title": "测试通过", "subtitle": "当前模型：甲（高推理）"}\n```\n\n'
+    repeated = compile_reply(header + "**当前模型**：甲（高推理）\n\n其余正文")
+    body = repeated.cards[0]["body"]["elements"]
+    assert [e["tag"] for e in body] == ["markdown"]
+    assert json.dumps(body, ensure_ascii=False).count("甲（高推理）") == 1
+    assert repeated.cards[0]["header"]["title"]["content"] == "测试通过"
+    # 正文第一行不一样时副标题照常显示。
+    kept = compile_reply(header + "其余正文\n\n**当前模型**：甲（高推理）")
+    assert kept.cards[0]["body"]["elements"][0]["tag"] == "div"

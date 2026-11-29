@@ -17,7 +17,9 @@ class ThinkingCollector:
 
     def _flush(self) -> None:
         if self._tail is not None:
-            self._lines.append("💭 " + self._tail)
+            # 驱动常以空行开头接着写工具参数：去掉开头的空白，免得 💭 单独占一行。
+            if self._tail.strip():
+                self._lines.append("💭 " + self._tail.lstrip())
             self._tail = None
 
     def add_start(self, content: str) -> None:
@@ -39,8 +41,9 @@ class ThinkingCollector:
 
     @property
     def step_count(self) -> int:
-        return len(self._lines) + int(self._tail is not None)
+        return len(self._lines) + int(bool(self._tail and self._tail.strip()))
 
     def to_markdown(self) -> str:
-        lines = self._lines if self._tail is None else [*self._lines, "💭 " + self._tail]
+        pending = (self._tail or "").lstrip()
+        lines = [*self._lines, "💭 " + pending] if pending else self._lines
         return "\n".join(lines)
