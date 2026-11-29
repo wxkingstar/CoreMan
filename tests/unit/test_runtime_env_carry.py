@@ -6,6 +6,7 @@ import uuid
 
 import pytest
 
+from runtime_daemon import envsync
 from runtime_daemon.agent import OperationError
 from tests.unit.runtime_delta_helpers import call, make_agent, sync
 
@@ -13,6 +14,16 @@ from tests.unit.runtime_delta_helpers import call, make_agent, sync
 @pytest.fixture
 def agent(tmp_path):
     return make_agent(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def test_interpreter_is_known(monkeypatch):
+    """测试用的解释器（sys.executable）所在的目录当作认得的解释器目录。"""
+    folders = {os.path.dirname(sys.executable), os.path.dirname(os.path.realpath(sys.executable))}
+    monkeypatch.setattr(
+        "runtime_daemon.envsync.INTERPRETER_ROOTS",
+        envsync.INTERPRETER_ROOTS + tuple(sorted(folders)),
+    )
 
 
 @pytest.fixture
@@ -171,7 +182,7 @@ def test_dependency_directory_of_a_dev_mode_worktree_can_be_carried(agent, pair)
 def test_target_refuses_a_virtualenv_whose_interpreter_it_does_not_have(agent, pair):
     one, two = pair
     (one / "api/.venv/bin/python").unlink()
-    (one / "api/.venv/bin/python").symlink_to("/nonexistent/bin/python3")
+    (one / "api/.venv/bin/python").symlink_to("/usr/local/lib/nonexistent/bin/python3")
     with pytest.raises(OperationError, match="没有这个虚拟环境用的解释器"):
         sync(agent, "one", "two", carry=CARRY)
     # 比对阶段就拒绝：目标目录一个字节都没动。

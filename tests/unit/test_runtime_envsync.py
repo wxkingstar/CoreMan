@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from runtime_daemon import envsync
 from runtime_daemon.agent import OperationError
 from tests.unit.runtime_delta_helpers import call, make_agent
 
@@ -12,6 +13,16 @@ from tests.unit.runtime_delta_helpers import call, make_agent
 @pytest.fixture
 def agent(tmp_path):
     return make_agent(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def test_interpreter_is_known(monkeypatch):
+    """测试用的解释器（sys.executable）所在的目录当作认得的解释器目录；别的位置照旧不认。"""
+    folders = {os.path.dirname(sys.executable), os.path.dirname(os.path.realpath(sys.executable))}
+    monkeypatch.setattr(
+        "runtime_daemon.envsync.INTERPRETER_ROOTS",
+        envsync.INTERPRETER_ROOTS + tuple(sorted(folders)),
+    )
 
 
 def _venv(folder, interpreter=sys.executable):
@@ -171,8 +182,10 @@ def test_scan_stops_at_the_depth_limit(agent, monkeypatch):
     (one / "a/b/node_modules").mkdir(parents=True)
     (one / "a/b/c/node_modules").mkdir(parents=True)
     monkeypatch.setattr("runtime_daemon.envsync.SCAN_DEPTH", 3)
-    paths = [entry["path"] for entry in _scan(agent)["entries"]]
-    assert paths == ["a/b/node_modules"]
+    found = _scan(agent)
+    assert [entry["path"] for entry in found["entries"]] == ["a/b/node_modules"]
+    # 层数是写明的范围（离根最多这么多层），超出的不算没看全。
+    assert found["truncated"] is False
 
 
 def test_scan_reports_when_it_did_not_see_everything(agent, project, monkeypatch):
@@ -214,14 +227,14 @@ def test_probe_reports_the_directory_what_is_already_there_and_the_interpreters(
         "one",
         action="probe",
         paths=["web/node_modules", "pkg/node_modules", "gone/.venv", "api/.venv"],
-        interpreters=[sys.executable, "/nonexistent/bin/python3"],
+        interpreters=[sys.executable, "/usr/local/lib/nonexistent/bin/python3"],
     )
     assert result["root"] == str(project)
     # 链接不算在；不存在的也不算。
     assert result["present"] == ["web/node_modules", "api/.venv"]
     assert result["interpreters"] == {
         sys.executable: os.path.realpath(sys.executable),
-        "/nonexistent/bin/python3": None,
+        "/usr/local/lib/nonexistent/bin/python3": None,
     }
 
 
@@ -297,3 +310,169 @@ def test_the_module_never_runs_a_program():
     }
     assert not {"subprocess", "shutil", "pty", "multiprocessing"} & (names | imported)
     assert not any(word in source for word in ("os.system", "os.exec", "os.spawn", "os.popen"))
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "/net/203.0.113.1/python3",
+        "/proc/self/cwd/python3",
+        "/Volumes/x/python3",
+        "/tmp/python3",
+        "../../python3",
+        "/usr/bin/../../tmp/python3",
+        "/usr/binx/python3",
+    ],
+)
+def test_interpreter_outside_the_known_directories_is_neither_reported_nor_touched(
+    agent, monkeypatch, link
+):
+    touched = []
+    real_realpath, real_stat = os.path.realpath, os.stat
+    monkeypatch.setattr(
+        os.path, "realpath", lambda path, *a, **k: touched.append(path) or real_realpath(path)
+    )
+
+    def spy_stat(path, *args, **kwargs):
+        touched.append(path)
+        return real_stat(path, *args, **kwargs)
+
+    call(agent, "init", "one")
+    venv = agent.root / "one/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to(link)
+    monkeypatch.setattr(os, "stat", spy_stat)
+    (entry,) = _scan(agent)["entries"]
+    assert "interpreter" not in entry and "real" not in entry
+    assert link not in touched
+    assert not envsync.interpreter_path(link)
+    with pytest.raises(OperationError, match="迁移参数无效"):
+        call(agent, "env", "one", action="probe", interpreters=[link])
+    assert link not in touched
+
+
+def test_interpreter_that_resolves_outside_the_known_directories_is_not_reported(
+    agent, monkeypatch
+):
+    call(agent, "init", "one")
+    venv = agent.root / "one/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to("/usr/bin/python3.12")
+    real_realpath = os.path.realpath
+    monkeypatch.setattr(
+        "os.path.realpath",
+        lambda path, *a, **k: (
+            "/srv/elsewhere/python3.12"
+            if path == "/usr/bin/python3.12"
+            else real_realpath(path, *a, **k)
+        ),
+    )
+    (entry,) = _scan(agent)["entries"]
+    assert "interpreter" not in entry
+
+
+def test_interpreters_under_the_node_users_home_are_known(agent, monkeypatch):
+    monkeypatch.setenv("HOME", "/home/node-1")
+    for text in (
+        "/home/node-1/.pyenv/versions/3.12.1/bin/python3",
+        "/home/node-1/.local/share/uv/python/cpython-3.12/bin/python3.12",
+        "/home/node-1/.local/bin/python3",
+        "/usr/bin/python3",
+        "/opt/homebrew/bin/python3.12",
+    ):
+        assert envsync.interpreter_path(text), text
+    for text in ("/home/node-1/project/python3", "/home/other/.pyenv/bin/python3"):
+        assert not envsync.interpreter_path(text), text
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_an_unreadable_directory_inside_a_dependency_directory_makes_the_size_unknown(
+    agent, project
+):
+    locked = project / "web/node_modules/big"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        entries = {entry["path"]: entry for entry in _scan(agent)["entries"]}
+    finally:
+        locked.chmod(0o755)
+    node = entries["web/node_modules"]
+    assert node["capped"] is True and "files" not in node
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads everything")
+def test_an_unreadable_directory_makes_the_scan_incomplete_but_not_failed(agent, project):
+    locked = project / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        found = _scan(agent)
+    finally:
+        locked.chmod(0o755)
+    assert found["truncated"] is True
+    assert {entry["path"] for entry in found["entries"]} == {"web/node_modules", "api/.venv"}
+
+
+def test_scan_stops_when_the_platform_deadline_is_past_or_the_command_is_cancelled(
+    agent, project, monkeypatch
+):
+    from runtime_daemon import workspace
+
+    calls = []
+
+    def check(self):
+        calls.append(1)
+        raise self.error(workspace.TIMED_OUT)
+
+    monkeypatch.setattr(workspace.Deadline, "check", check)
+    found = _scan(agent)
+    assert calls and found["truncated"] is True and found["entries"] == []
+
+
+@pytest.mark.parametrize("spelling", [".GIT", ".SSH", ".Coreman-state", ".CACHE"])
+def test_scan_and_probe_do_not_go_into_other_spellings_of_reserved_names(agent, project, spelling):
+    (project / spelling / "node_modules").mkdir(parents=True)
+    assert sorted(e["path"] for e in _scan(agent)["entries"]) == ["api/.venv", "web/node_modules"]
+    assert envsync.dependency_path(spelling + "/node_modules") is None
+    with pytest.raises(OperationError, match="迁移参数无效"):
+        call(agent, "env", "one", action="probe", paths=[spelling + "/node_modules"])
+
+
+@pytest.mark.parametrize(
+    "name", ["bad\x85name", "bad\u2028name", "bad\u202ename", "bad\u2066name", "bad\u2069name"]
+)
+def test_names_with_display_tricks_are_skipped(agent, project, name):
+    (project / name / "node_modules").mkdir(parents=True)
+    assert sorted(e["path"] for e in _scan(agent)["entries"]) == ["api/.venv", "web/node_modules"]
+    assert envsync.dependency_path(name + "/node_modules") is None
+
+
+def test_a_pipe_in_place_of_a_file_blocks_nothing(agent, project):
+    os.mkfifo(project / "web/package-lock.json.fifo")
+    (project / "web/package-lock.json").unlink()
+    os.mkfifo(project / "web/package-lock.json")
+    os.mkfifo(project / "web/node_modules/pipe")
+    os.mkfifo(project / "api/.venv/pyvenv.cfg.tmp")
+    entries = {entry["path"]: entry for entry in _scan(agent)["entries"]}
+    node = entries["web/node_modules"]
+    assert node["manager"] is None and node["lock"] is None and node["files"] == 6
+    (project / "api/.venv/pyvenv.cfg").unlink()
+    os.mkfifo(project / "api/.venv/pyvenv.cfg")
+    assert "api/.venv" not in {entry["path"] for entry in _scan(agent)["entries"]}
+
+
+def test_a_dependency_directory_nested_deeper_than_the_walk_allows_is_marked(
+    agent, project, monkeypatch
+):
+    (project / "web/node_modules/a/b/c").mkdir(parents=True)
+    monkeypatch.setattr("runtime_daemon.delta.MAX_DEPTH", 2)
+    entries = {entry["path"]: entry for entry in _scan(agent)["entries"]}
+    assert entries["web/node_modules"]["capped"] is True
+
+
+@pytest.mark.skipif(sys.platform == "darwin", reason="macOS file names must be UTF-8")
+def test_a_name_that_is_not_valid_text_is_skipped(agent, project):
+    os.makedirs(os.fsencode(str(project)) + b"/bad\xffname/node_modules")
+    assert sorted(e["path"] for e in _scan(agent)["entries"]) == ["api/.venv", "web/node_modules"]

@@ -18,6 +18,7 @@ carry，见 workspace.forbidden 与 delta.py）；带不走的由平台告诉员
 
 from __future__ import annotations
 
+import errno
 import os
 import platform
 import re
@@ -42,12 +43,26 @@ SCAN_SECONDS = 15.0
 COUNT_LIMIT = 200000
 MAX_PATH = 400
 # 回给平台的名字：不含控制字符、斜杠与反斜杠。
-NAME = re.compile(r"[^\x00-\x1f\x7f/\\]{1,255}")
+# 也不含 C1 控制字符与改变显示方向、行分隔的字符。
+NAME = re.compile(r"[^\x00-\x1f\x7f-\x9f/\\\u2028\u2029\u202a-\u202e\u2066-\u2069]{1,255}")
 REQUIREMENTS = re.compile(r"requirements[A-Za-z0-9._-]{0,60}\.txt")
 INTERPRETER = re.compile(r"python[0-9.]{0,10}")
 # 各包管理器的锁文件名（pip 的是 requirements*.txt，见 REQUIREMENTS）。只用来告诉员工旁边有
 # 什么：守护进程不读它们的内容。
 LOCKFILES = {"npm": "package-lock.json", "pnpm": "pnpm-lock.yaml", "uv": "uv.lock"}
+
+
+# 虚拟环境的解释器只认这些位置下的（链接是员工写的：任何别的路径，守护进程都不去 stat、
+# realpath，免得员工借它去碰自动挂载的网络路径、/proc 或探测别处的文件）。home 下的三处另算。
+INTERPRETER_ROOTS = (
+    "/usr/bin",
+    "/usr/local/bin",
+    "/opt/homebrew",
+    "/opt/local",
+    "/usr/lib",
+    "/usr/local/lib",
+)
+HOME_INTERPRETER_ROOTS = (".pyenv", ".local/share/uv/python", ".local/bin")
 
 
 class _Stop(Exception):
@@ -68,6 +83,38 @@ def platform_tag():
         "arch": clean.sub("", platform.machine().lower())[:40],
         "libc": clean.sub("", libc.lower())[:40],
     }
+
+
+def interpreter_roots():
+    """认得的解释器目录：固定的几处，加上节点用户 home（取自守护进程的环境）下的三处。"""
+    roots = list(INTERPRETER_ROOTS)
+    home = os.path.normpath(os.environ.get("HOME", ""))
+    if os.path.isabs(home) and home != "/":
+        roots.extend(home + "/" + sub for sub in HOME_INTERPRETER_ROOTS)
+    return tuple(roots)
+
+
+def under_roots(text):
+    """text（规范的绝对路径）是不是在认得的解释器目录里面。只比字符串，不碰文件系统。"""
+    return any(text.startswith(root + "/") for root in interpreter_roots())
+
+
+def disguised(name):
+    """换个大小写、Unicode 写法指到 .git、平台保留或排除的名字上（在不分大小写的盘上就是同一个
+    目录）：与增量同步一样，只认原样的写法，别的不进去。"""
+    folded = delta.fold(name)
+    return folded != name and (
+        folded == ".git" or folded.startswith(".coreman-") or folded in delta.FOLDED_EXCLUDED
+    )
+
+
+def cancelled(ws):
+    """平台给的时限到了、或守护进程取消了这条命令：停下，不报错（回答里标没看全）。"""
+    try:
+        ws.deadline.check()
+    except ws.error:
+        return True
+    return False
 
 
 def guard(ws):
@@ -106,6 +153,7 @@ def dependency_path(rel):
         any(part in ("", ".", "..") or not usable(part) for part in parts)
         or parts[-1] not in DEPENDENCY_DIRS
         or ".git" in parts[:-1]
+        or any(disguised(part) for part in parts[:-1])
         or (len(parts) > 1 and forbidden("/".join(parts[:-1]), True, False, True))
     ):
         return None
@@ -113,7 +161,8 @@ def dependency_path(rel):
 
 
 def interpreter_path(text):
-    """像一个解释器的绝对路径：规范、没有 ..，文件名是 python、python3、python3.12 这样的。"""
+    """像一个解释器的绝对路径：规范、没有 ..，文件名是 python、python3、python3.12 这样的，
+    并且在认得的解释器目录里面（见 INTERPRETER_ROOTS）。"""
     return (
         isinstance(text, str)
         and 0 < len(text) <= MAX_PATH
@@ -121,6 +170,7 @@ def interpreter_path(text):
         and os.path.isabs(text)
         and os.path.normpath(text) == text
         and bool(INTERPRETER.fullmatch(PurePosixPath(text).name))
+        and under_roots(text)
     )
 
 
@@ -164,7 +214,11 @@ def interpreter(venv):
             except OSError:
                 return {}
             if interpreter_path(text):
-                return {"interpreter": text, "real": os.path.realpath(text)}
+                real = os.path.realpath(text)
+                # 解析之后也得还在认得的目录里；不在就当没认出来。
+                if under_roots(real):
+                    return {"interpreter": text, "real": real}
+                return {}
             if not INTERPRETER.fullmatch(text):
                 return {}
             name = text
@@ -173,35 +227,39 @@ def interpreter(venv):
         os.close(folder)
 
 
-def measure(fd, deadline):
+def measure(fd, expired):
     """这个目录（描述符）里共有多少项、其中普通文件共多少字节：(项数, 字节数)。不跟随链接。
-    数到 COUNT_LIMIT、层级过深或到了时限返回 None（大小不明）。"""
+    数到 COUNT_LIMIT、层级过深、有读不开的目录或到了时限（expired() 为真）返回 None（大小不明）。"""
     total = [0, 0]
 
     def walk(current, depth):
-        if clock() > deadline:
+        if expired():
             raise _Stop
         folders = []
-        with os.scandir(current) as entries:
-            for entry in entries:
-                total[0] += 1
-                if total[0] > COUNT_LIMIT:
-                    raise _Stop
-                try:
-                    info = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if stat.S_ISREG(info.st_mode):
-                    total[1] += info.st_size
-                elif stat.S_ISDIR(info.st_mode):
-                    folders.append(entry.name)
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    total[0] += 1
+                    if total[0] > COUNT_LIMIT:
+                        raise _Stop
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        total[1] += info.st_size
+                    elif stat.S_ISDIR(info.st_mode):
+                        folders.append(entry.name)
+        except OSError:
+            # 读不开的目录：数出来的只是一部分，大小不明。
+            raise _Stop from None
         if folders and depth >= delta.MAX_DEPTH:
             raise _Stop
         for name in folders:
             try:
                 child = os.open(name, delta.DIR_FLAGS, dir_fd=current)
             except OSError:
-                continue
+                raise _Stop from None
             try:
                 walk(child, depth + 1)
             finally:
@@ -227,31 +285,44 @@ def scan(ws):
     deadline = clock() + SCAN_SECONDS
     visited = [0]
 
+    def expired():
+        return clock() > deadline or cancelled(ws)
+
     def visit(fd, prefix, depth):
         visited[0] += 1
-        if visited[0] > MAX_VISITED or clock() > deadline:
+        if visited[0] > MAX_VISITED or expired():
             raise _Stop
         folders, names = [], set()
-        with os.scandir(fd) as found:
-            for entry in found:
-                names.add(entry.name)
-                if len(names) > MAX_NAMES:
-                    raise _Stop
-                if entry.is_dir(follow_symlinks=False):
-                    folders.append(entry.name)
+        try:
+            with os.scandir(fd) as found:
+                for entry in found:
+                    names.add(entry.name)
+                    if len(names) > MAX_NAMES:
+                        raise _Stop
+                    if entry.is_dir(follow_symlinks=False):
+                        folders.append(entry.name)
+        except OSError:
+            # 读不开的目录：这一处没看，其余的接着看，回答里标没看全。
+            result["truncated"] = True
+            return
         for name in sorted(folders):
             rel = prefix + name
             if not usable(name) or len(rel) > MAX_PATH:
                 continue
             dependency = name in DEPENDENCY_DIRS
             if not dependency and (
-                name == ".git" or forbidden(rel, True, False, True) or depth + 1 >= SCAN_DEPTH
+                name == ".git"
+                or disguised(name)
+                or forbidden(rel, True, False, True)
+                or depth + 1 >= SCAN_DEPTH
             ):
                 continue
             try:
                 child = os.open(name, delta.DIR_FLAGS, dir_fd=fd)
-            except OSError:
-                # 刚才还是目录、现在打不开（被换成了链接或别的）：不看。
+            except OSError as error:
+                # 没有权限读：没看，标没看全。别的（刚才还是目录、现在被换成了链接）：不看。
+                if error.errno in (errno.EACCES, errno.EPERM):
+                    result["truncated"] = True
                 continue
             try:
                 if not dependency:
@@ -264,7 +335,7 @@ def scan(ws):
                     raise _Stop
                 manager, lock = lockfile(fd, name, names)
                 item = {"path": rel, "kind": kind, "manager": manager, "lock": lock}
-                size = measure(child, deadline)
+                size = measure(child, expired)
                 if size is None:
                     item["capped"] = True
                 else:
@@ -277,7 +348,7 @@ def scan(ws):
 
     try:
         visit(root, "", 0)
-        if clock() > deadline:
+        if expired():
             raise _Stop
     except _Stop:
         result["truncated"] = True
