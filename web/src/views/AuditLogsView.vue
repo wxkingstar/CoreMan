@@ -12,9 +12,9 @@ const { t } = useI18n()
 // 后端 action 前缀匹配（audit_logs.py: `action LIKE '<prefix>%'`）。这里列的是应用真正写入的
 // 前缀，与 coreman/api/routers/*.py 里的 record_audit(action=...) 一一对应；下拉可自由输入，
 // 想查具体动作（bot.switch_relay）直接敲即可。
-const ACTION_PREFIXES = ['bot.', 'relay.', 'catalog.', 'platform_app.', 'user.', 'team.', 'settings.', 'auth.']
+const ACTION_PREFIXES = ['bot.', 'relay.', 'catalog.', 'platform_app.', 'user.', 'team.', 'settings.', 'knowledge.', 'auth.']
 // 同样取自 record_audit(target_type=...)：这是精确匹配，拼错就查不到，所以给下拉。
-const TARGET_TYPES = ['bot', 'relay_server', 'model_catalog', 'platform_app', 'user', 'team', 'settings']
+const TARGET_TYPES = ['bot', 'relay_server', 'model_catalog', 'platform_app', 'user', 'team', 'settings', 'knowledge']
 
 type AuditFilters = {
   actor: string

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import uuid
 from contextlib import aclosing
 from dataclasses import dataclass
 from datetime import datetime
@@ -23,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.db.models import Bot, RelayServer
 from coreman.core.logging import get_logger
 from coreman.core.relay import probe
+from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.client import ChatRequest, RelayError
 from coreman.core.relay.models import default_model, effective_models, load_catalog
 from coreman.core.relay.quota import parse_quota, save_quota
@@ -113,6 +115,14 @@ async def pick(
     return None, "；".join(reasons) or "承接员工所在节点没有 Claude 或 Codex 运行时"
 
 
+async def can_purge(relay: RelayServer) -> bool:
+    """这个节点能不能按会话删掉一轮留下的对话记录；老版本的节点不能。"""
+    try:
+        return (await call_agent(relay, None, "ping")).get("session_purge") == 1
+    except AgentError:
+        return False
+
+
 async def record_quota(
     factory: async_sessionmaker[AsyncSession], relay_id: Any, limits: dict[str, Any]
 ) -> None:
@@ -137,18 +147,23 @@ async def run_round(
     max_turns: int,
     limit_seconds: float,
     factory: async_sessionmaker[AsyncSession] | None = None,
+    purge: bool = False,
 ) -> str:
     """跑一轮，返回全部正文。给了 `factory` 就把这一轮带回的额度记到运行时上（出错的轮次也记）。
+
+    `purge` 为真时这一轮用一个一次性的会话标识，结束后让节点把它留下的对话记录删掉（节点要支持，
+    见 `can_purge`）：材料不留在节点上。删不掉只记日志，不影响这一轮的结果。
 
     Raises:
         RoundError: 节点不可达、驱动报错、没有正常结束或输出过长
     """
+    sid = str(uuid.uuid4()) if purge else ""
     request = ChatRequest(
         model=backend.model,
         system_prompt=system_prompt,
         user_content=content,
         working_dir=working_dir,
-        session_id="",
+        session_id=sid,
         backend=backend.provider,
         max_turns=max_turns,
     )
@@ -182,6 +197,16 @@ async def run_round(
         await client.aclose()
         if factory is not None and limits is not None:
             await record_quota(factory, backend.relay.id, {**limits, "seat_id": seat})
+        if sid:
+            try:
+                await call_agent(
+                    backend.relay,
+                    None,
+                    "session-purge",
+                    {"working_dir": working_dir, "sessions": [sid]},
+                )
+            except AgentError as exc:
+                log.warning("kb_session_not_purged", relay_id=str(backend.relay.id), code=exc.code)
     if not finished:
         raise RoundError("这一轮没有正常结束")
     return "".join(parts)

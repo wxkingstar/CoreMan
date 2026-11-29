@@ -2,6 +2,7 @@
 import { errorMessage } from '@/utils/errors'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
+import { WarningFilled } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { runtimeNodes, type RuntimeNode, type InstallInput, type InstallLink } from '@/api/runtimeNodes'
 import { relays, teams } from '@/api/admin'
@@ -188,8 +189,11 @@ function needsBackgroundUpgrade(node: RuntimeNode, provider: string) {
   return provider === 'claude' && !!cap?.installed && cap.claude_background_sessions_v1 !== true
 }
 /** 本地凭据还在（auth status 报已登录），但推理检查被拒：账号已被停用、令牌已吊销等。 */
+function backendOf(node: RuntimeNode, provider: string) {
+  return node.backends.find(b => b.model_provider === provider)
+}
 function authFailed(node: RuntimeNode, provider: string) {
-  const backend = node.backends.find(b => b.model_provider === provider)
+  const backend = backendOf(node, provider)
   return modelHealth(backend?.model_health) === 'auth_fail' || backend?.health_status === 'auth_fail'
 }
 /** 版本号只留数字部分：列头已标明是哪个 CLI，「2.1.310 (Claude Code)」「codex-cli 0.164.0」不用再重复。 */
@@ -414,13 +418,44 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
               </template>
               <template #default="{ row }: { row: RuntimeNode }">
                 <div class="provider-cell">
-                  <span :class="{ 'auth-failed': row.online && authFailed(row, provider) }">{{ capabilityState(row, provider) }}</span><div
+                  <span
                     v-if="row.online && authFailed(row, provider)"
-                    class="muted auth-detail"
-                    data-test="auth-detail"
+                    class="auth-failed"
+                  >{{ capabilityState(row, provider) }}<el-popover
+                    trigger="hover"
+                    placement="bottom-start"
+                    :width="340"
+                    :show-after="80"
                   >
-                    {{ row.backends.find(b => b.model_provider === provider)?.health_detail }}
-                  </div><div
+                    <template #reference>
+                      <button
+                        type="button"
+                        class="auth-fail-mark"
+                        :aria-label="t('runtimeNodes.login.failedShowReason')"
+                        data-test="auth-fail-mark"
+                      >
+                        <el-icon><WarningFilled /></el-icon>
+                      </button>
+                    </template>
+                    <div
+                      class="auth-fail-panel"
+                      data-test="auth-detail"
+                    >
+                      <div class="auth-fail-head">
+                        <el-icon class="auth-fail-icon"><WarningFilled /></el-icon>
+                        <ProviderBadge :provider="provider" />
+                        <span class="auth-fail-title">{{ t('runtimeNodes.login.failed') }}</span>
+                      </div>
+                      <div class="auth-fail-label">{{ t('runtimeNodes.login.failedReason') }}</div>
+                      <pre class="auth-fail-reason">{{ backendOf(row, provider)?.health_detail || t('runtimeNodes.login.failedNoDetail') }}</pre>
+                      <div
+                        v-if="backendOf(row, provider)?.health_checked_at"
+                        class="auth-fail-time"
+                      >
+                        {{ t('runtimeNodes.login.failedCheckedAt', { time: formatDateTime(backendOf(row, provider)?.health_checked_at) }) }}
+                      </div>
+                    </div>
+                  </el-popover></span><span v-else>{{ capabilityState(row, provider) }}</span><div
                     v-if="row.capabilities[provider]?.version"
                     class="muted"
                   >
@@ -876,8 +911,16 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
 .visibility-tag { margin-left: 6px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
-.auth-failed { color: var(--el-color-danger); }
-.auth-detail { max-width: 220px; overflow-wrap: anywhere; }
+.auth-failed { color: var(--el-color-danger); display: inline-flex; align-items: center; gap: 4px; }
+.auth-fail-mark { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--el-color-danger); font-size: 15px; line-height: 1; cursor: help; border-radius: 50%; }
+.auth-fail-mark:hover, .auth-fail-mark:focus-visible { color: var(--el-color-danger-light-3); outline: none; box-shadow: 0 0 0 3px var(--el-color-danger-light-8); }
+.auth-fail-panel { display: flex; flex-direction: column; gap: 8px; margin: -12px; padding: 12px 14px; border-top: 3px solid var(--el-color-danger); border-radius: 4px; }
+.auth-fail-head { display: flex; align-items: center; gap: 6px; }
+.auth-fail-icon { color: var(--el-color-danger); font-size: 16px; }
+.auth-fail-title { color: var(--el-color-danger); font-weight: 600; }
+.auth-fail-label { color: var(--el-text-color-secondary); font-size: 12px; }
+.auth-fail-reason { margin: 0; max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: 4px; background: var(--el-color-danger-light-9); color: var(--el-text-color-primary); font-family: var(--el-font-family); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.auth-fail-time { color: var(--el-text-color-placeholder); font-size: 12px; }
 .provider-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
 .provider-account { max-width: 100%; overflow-wrap: anywhere; }
 .provider-quota { width: 100%; margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--el-border-color-lighter); }

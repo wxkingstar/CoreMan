@@ -22,6 +22,7 @@ from coreman.core.db.session import make_engine, make_session_factory
 
 ROOT = Path(__file__).resolve().parents[1]
 BUSINESS_TABLES = [
+    "knowledge_chats",
     "knowledge_items",
     "knowledge_runs",
     "assistant_reports",
