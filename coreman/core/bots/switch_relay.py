@@ -41,6 +41,7 @@ from coreman.core.chat import sessions
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, RelayServer, RuntimeNode, User
 from coreman.core.errors import VERSION_CONFLICT, ApiError
+from coreman.core.knowledge import memory_transfer
 from coreman.core.knowledge.installation import reinstall_after_switch
 from coreman.core.relay.models import (
     backend_of,
@@ -169,6 +170,33 @@ async def validate_switch(
     return new_model
 
 
+async def _may_target(
+    session: AsyncSession,
+    *,
+    bot: Bot,
+    target: RelayServer | None,
+    actor: User,
+    member_ids: set[uuid.UUID],
+    unattended: bool,
+) -> bool:
+    """`validate_switch` 里不用连节点、马上就能拒绝的那几条：有权切换这位员工、看得到它，目标
+    可用、看得到、允许给这个团队用（无人值守时还要普通成员能用）。只用来决定要不要先去连节点
+    （只改绑定的现场确认）；说「行」不代表校验会过，最终仍以 `validate_switch` 为准。"""
+    if not can_switch_relay(actor, bot, member_ids) or not visible_to(bot, actor):
+        return False
+    if target is None or not relay_available(target) or not relay_visible(actor, target):
+        return False
+    creator = await session.get(User, bot.created_by)
+    creator_team_id = creator.team_id if creator else None
+    if not relay_allowed_for_bot(
+        actor, target, bot_team_id=bot.team_id, creator_team_id=creator_team_id
+    ):
+        return False
+    return not unattended or member_can_use(
+        actor, target, bot_team_id=bot.team_id, creator_team_id=creator_team_id
+    )
+
+
 def is_moving(bot: Bot, target: RelayServer, target_directory: str | None) -> bool:
     """换到另一个实例或另一个目录：要动工作目录，走后台作业；只换模型的当场完成。"""
     return target.id != bot.relay_server_id or bool(
@@ -201,6 +229,9 @@ async def rebind_bound(
         or bot.working_dir != ready.source_dir
         or bot.workspace_state != "ready"
         or not await rebind.qualifies(session, bot, old, target)
+        # 技能安装在排队或进行中：原来的流程会等它装完（或拒绝），只改绑定不等，装到一半的
+        # 会因为实例变了被标成失败。
+        or await memory_transfer.install_pending(session, bot)
     ):
         return None
     try:
@@ -284,8 +315,10 @@ async def switch_relay(
     员工之后再看一遍；任何一条不成立就照下面原来的流程换。
     """
     ready = None
-    if can_switch_relay(actor, bot, member_ids) and visible_to(bot, actor):
-        # 没有权限的人下面的校验会拒绝：不为他去连节点。
+    if await _may_target(
+        session, bot=bot, target=target, actor=actor, member_ids=member_ids, unattended=automatic
+    ):
+        # 没有权限的人、去不了的目标，下面的校验会拒绝：不为它去连节点。
         ready = await rebind.ready(
             session, bot=bot, target=target, requested=target_directory, cipher=cipher
         )
@@ -330,7 +363,10 @@ async def switch_relay(
         raise SwitchError(409, "工作目录操作正在进行，请完成后再切换模型")
     memory_status = "unchanged"
     # 会话文件已在目标运行时上的 relay 会话：原样续用。同一实例同一目录（只换模型）全部续用。
-    carried = {row.relay_session_id for row in await sessions.list_for_bot(session, bot.id)}
+    listed = await sessions.list_for_bot(session, bot.id)
+    carried = {row.relay_session_id for row in listed}
+    # 只改绑定之后还没接过来的会话（原生记录在更早的实例上）：搬会话时从那里取。
+    pending = {row.relay_session_id for row in listed if sessions.rebound_of(row) is not None}
     moved_skills: list[BotSkill] = []
     # 还是原来那个目录（同一节点同一路径，或共享盘上的同一份）：换完之后旧目录照常在用，不能删。
     reused = True
@@ -350,6 +386,7 @@ async def switch_relay(
                 allow_stored_memory=allow_stored_memory,
                 drain=drain,
                 cancelled=cancelled,
+                rebound=pending,
             )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
