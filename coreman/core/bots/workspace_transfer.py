@@ -191,12 +191,13 @@ async def initialize_workspace(session: AsyncSession, bot: Bot, cipher: Cipher |
     bot.workspace_phase, bot.workspace_operation_id, bot.workspace_deadline = None, None, None
 
 
-async def target_path(
+async def planned_path(
     session: AsyncSession,
     bot: Bot,
     target: RelayServer,
     requested: str | None = None,
 ) -> str:
+    """换到 `target` 时落在哪个目录：只算路径、做格式校验，不占用目录，也不取任何锁。"""
     node = await session.get(RuntimeNode, target.runtime_node_id)
     if node is None:
         raise ApiError(422, 422, "目标运行时未注册")
@@ -209,8 +210,18 @@ async def target_path(
     path = PurePosixPath(value)
     if not path.is_absolute() or ".." in path.parts or "\x00" in value:
         raise ApiError(422, 422, "目标目录须为无上级跳转的绝对路径")
-    await reserve_workspace(session, target.id, str(path), bot_id=bot.id)
     return str(path)
+
+
+async def target_path(
+    session: AsyncSession,
+    bot: Bot,
+    target: RelayServer,
+    requested: str | None = None,
+) -> str:
+    path = await planned_path(session, bot, target, requested)
+    await reserve_workspace(session, target.id, path, bot_id=bot.id)
+    return path
 
 
 def direct_route(source: dict[str, Any], target: dict[str, Any]) -> dict[str, Any] | None:
@@ -778,6 +789,45 @@ async def copy_sessions(
     except (AgentError, ApiError, TimeoutError, ValueError, KeyError) as exc:
         log.warning("session_copy_skipped", bot_id=str(bot.id), error=type(exc).__name__)
     return copied
+
+
+async def mirrored_on_both(
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    source_dir: str,
+    target_dir: str,
+    wanted: set[uuid.UUID],
+    cipher: Cipher | None,
+) -> set[uuid.UUID]:
+    """`wanted` 里两头节点都认可镜像的会话：源节点说镜像与它的原生文件一致、镜像本身完好
+    （current），目标节点说这份镜像它打得开、恢复不会被拒（available）。与换机时「不用逐个搬」
+    用的是同一条判断。哪一头回得不像样都算一个也没有；连不上抛 `AgentError`。"""
+    ids = sorted(str(sid) for sid in wanted)
+    if not ids:
+        return set()
+    status = await call_agent(
+        source,
+        cipher,
+        "session-mirror-status",
+        {"working_dir": source_dir, "bot_id": str(bot.id), "sessions": ids},
+    )
+    current = status.get("current")
+    if not isinstance(current, list):
+        return set()
+    candidates = [sid for sid in ids if sid in current]
+    if not candidates:
+        return set()
+    answer = await call_agent(
+        target,
+        cipher,
+        "session-mirror-status",
+        {"working_dir": target_dir, "bot_id": str(bot.id), "sessions": candidates},
+    )
+    readable = answer.get("available")
+    if not isinstance(readable, list):
+        return set()
+    return {uuid.UUID(sid) for sid in candidates if sid in readable}
 
 
 async def copy_session_files(

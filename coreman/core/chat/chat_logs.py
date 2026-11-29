@@ -208,6 +208,21 @@ async def open_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
     return True
 
 
+async def running_on(session: AsyncSession, bot_id: uuid.UUID, relay_id: uuid.UUID) -> bool:
+    """这位员工有没有哪一轮此刻正在这个实例上跑（开流时写下的进行中记录）。只是提示：开流时
+    记录没写成的轮次看不到。"""
+    found = await session.scalar(
+        select(ChatLog.id)
+        .where(
+            ChatLog.bot_id == bot_id,
+            ChatLog.relay_server_id == relay_id,
+            ChatLog.status == CHAT_LOG_RUNNING,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def finish_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
     """收尾时在调用方事务里写终态；返回是否写成，没写成的交给 `ChatLogWriter.submit_finish`。
 

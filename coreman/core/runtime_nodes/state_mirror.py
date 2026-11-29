@@ -67,3 +67,9 @@ async def mirrored_sessions(
         )
     )
     return set(rows)
+
+
+def node_capable(node: RuntimeNode | None, backend: str) -> bool:
+    """这台节点上的这种后端有没有声明能镜像会话状态（心跳里的 `state_mirror_v1`）。"""
+    capability = ((node.capabilities if node else None) or {}).get(backend) or {}
+    return isinstance(capability, dict) and capability.get(RUNTIME_CAPABILITY) is True
