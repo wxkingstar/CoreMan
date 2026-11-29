@@ -1432,7 +1432,11 @@ class Agent:
                 else 0,
                 # 能报告各会话的镜像是否与本机一致（session-mirror-status），一致的不用再逐个搬。
                 "session_mirror": (
-                    1 if state_mirror.SUPPORTED and self.provider in state_mirror.PROVIDERS else 0
+                    1
+                    if state_mirror.SUPPORTED
+                    and self.provider in state_mirror.PROVIDERS
+                    and self.state_mirror_enabled()
+                    else 0
                 ),
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,

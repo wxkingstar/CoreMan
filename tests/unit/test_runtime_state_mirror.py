@@ -272,6 +272,27 @@ def two_instances(tmp_path):
     return a, b
 
 
+def test_mirror_leaves_another_instances_open_mark_alone(tmp_path):
+    """镜像做完只撤自己写的 turn.open：迟到的旧节点不能撤掉新节点这一轮的标记。"""
+    a, b = two_instances(tmp_path)
+    sid, empty = str(uuid.uuid4()), str(uuid.uuid4())
+    claude_session(a, sid)
+    for one in (sid, empty):
+        assert state_mirror.mark_open(b, "one", one)
+
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+    # 本机没有这个会话、也没有更早的镜像：同样不撤别人的标记。
+    assert state_mirror.mirror(a, "one", empty) == "absent"
+
+    for one in (sid, empty):
+        assert (folder_of(a, one) / "turn.open").read_text() == b.relay_id
+    assert (folder_of(a, sid) / "manifest.json").exists()
+    # 自己的标记照常撤掉。
+    assert state_mirror.mark_open(a, "one", sid)
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+    assert not (folder_of(a, sid) / "turn.open").exists()
+
+
 def test_restore_when_the_session_is_missing_locally(tmp_path):
     a, b = two_instances(tmp_path)
     sid = str(uuid.uuid4())
@@ -542,6 +563,13 @@ def test_ping_reports_whether_sessions_can_be_mirrored(tmp_path):
     assert make_agent(tmp_path).dispatch({"type": "ping"})["session_mirror"] == 1
     other = make_agent(tmp_path, provider="antigravity")
     assert other.dispatch({"type": "ping"})["session_mirror"] == 0
+
+
+def test_ping_reports_no_session_mirror_when_this_node_opted_out(tmp_path, monkeypatch):
+    """节点配置里关了镜像：与 workspace_state 一样不报 session_mirror。"""
+    agent = make_agent(tmp_path)
+    monkeypatch.setattr(agent, "state_mirror_enabled", lambda: False)
+    assert agent.dispatch({"type": "ping"})["session_mirror"] == 0
 
 
 def test_prune_removes_mirrors_idle_longer_than_the_session_ttl(agent):
@@ -1527,6 +1555,50 @@ def test_codex_restore_interrupted_before_the_binding_is_completed_later(codex_p
     assert not (b.sessions_dir / sid / state_mirror.INTENT).exists()
 
 
+def orphan_prefix(a, b, sid):
+    """b 上已有 a 这个会话 thread 的一段 rollout（前一半），b 上没有任何会话绑着它。"""
+    rollout = codex_session(a, sid, text='{"type":"session_meta"}\n' * 20)
+    state_mirror.mirror(a, "one", sid)
+    rel = rollout.relative_to(a.codex_sessions_dir())
+    local = b.codex_sessions_dir() / rel
+    local.parent.mkdir(parents=True)
+    local.write_bytes(rollout.read_bytes()[: len('{"type":"session_meta"}\n') * 10])
+    return rollout, rel, local
+
+
+def test_codex_restore_does_not_attach_to_an_unbound_local_thread(codex_pair, caplog):
+    """本机已有这个 thread 的 rollout、却没有哪个会话绑着它（也不是本守护进程恢复到一半留下的）：
+    不接长它、不绑上，免得会话读到一份来历不明的记录。"""
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    _rollout, _rel, local = orphan_prefix(a, b, sid)
+    before = local.read_bytes()
+
+    assert state_mirror.restore(b, "one", sid) == "none"
+
+    assert local.read_bytes() == before
+    assert not (b.sessions_dir / sid / "codex_thread.txt").exists()
+    assert "state mirror restore refused" in caplog.text
+
+
+def test_codex_restore_interrupted_while_appending_is_completed_later(codex_pair):
+    """本守护进程恢复到一半（rollout 接了一半就断了，记录还在）：下次接着补完、绑上。"""
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    rollout, rel, local = orphan_prefix(a, b, sid)
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    (b.sessions_dir / sid).mkdir(parents=True)
+    (b.sessions_dir / sid / state_mirror.INTENT).write_text(
+        json.dumps({"thread": thread, "rollout": rel.as_posix(), "size": rollout.stat().st_size})
+    )
+
+    assert state_mirror.restore(b, "one", sid) == "restored"
+
+    assert local.read_bytes() == rollout.read_bytes()
+    assert (b.sessions_dir / sid / "codex_thread.txt").read_text() == thread
+    assert not (b.sessions_dir / sid / state_mirror.INTENT).exists()
+
+
 def test_intent_record_for_another_thread_is_ignored_and_removed(codex_pair):
     a, b = codex_pair
     sid = str(uuid.uuid4())
@@ -1715,6 +1787,52 @@ def test_normal_export_still_parses():
     assert state_mirror.export_session(b'{"info":{"id":"ses_abc1234567"}') is None
 
 
+@pytest.mark.parametrize("run", [16, 17, 4096, 4097, 8208, 8209])
+def test_quote_behind_a_long_run_of_backslashes_is_classified_like_json(run):
+    """逐个往回看 16 个、再按 4096 分块数：跨过这些边界的反斜杠串与 json.loads 的判断一致。"""
+    head = b'{"info":{"id":"ses_abc1234567"},"x":"'
+    quote = len(head) + run
+    document = head + b"\\" * run + b'"' + (b'"}' if run % 2 else b"}")
+    value = json.loads(document)["x"]
+
+    assert state_mirror.escaped(document, len(head), quote) == value.endswith('"')
+    assert value == "\\" * (run // 2) + ('"' if run % 2 else "")
+    assert state_mirror.export_session(document) == "ses_abc1234567"
+
+
+def test_export_with_too_many_tokens_is_refused(monkeypatch):
+    data = b'{"info":{"id":"ses_abc1234567"},"messages":[' + b",".join([b"[]"] * 20) + b"]}"
+    assert state_mirror.export_session(data) == "ses_abc1234567"
+    monkeypatch.setattr(state_mirror, "EXPORT_TOKENS_MAX", 10)
+    assert state_mirror.export_session(data) is None
+
+
+def test_export_with_a_long_run_of_whitespace_is_refused():
+    space = b" " * (state_mirror.EXPORT_SPACE_MAX + 1)
+    assert state_mirror.export_session(b'{"info":{"id":"ses_abc1234567"}' + space + b"}") is None
+    allowed = b" " * state_mirror.EXPORT_SPACE_MAX
+    assert state_mirror.export_session(b'{"info":{"id":"ses_abc1234567"}' + allowed + b"}") == (
+        "ses_abc1234567"
+    )
+
+
+def test_export_with_data_after_the_top_level_object_is_refused():
+    data = b'{"info":{"id":"ses_abc1234567"}}'
+    assert state_mirror.export_session(data + b"\n") == "ses_abc1234567"
+    assert state_mirror.export_session(data + b'{"info":{"id":"ses_other0000000"}}') is None
+    assert state_mirror.export_session(data + b"x") is None
+
+
+def test_status_ignores_the_daemons_own_files(agent):
+    """会话目录里有守护进程自己的记录（`.coreman-` 开头，镜像不带）：会话照样算 current。"""
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    (agent.sessions_dir / sid / state_mirror.INTENT).write_text("{}")
+
+    assert state_mirror.status(agent, "one", [sid]) == {"current": [sid], "available": [sid]}
+
+
 def install_relay_file(agent, sid, name, data: bytes):
     """在镜像里加一份驱动会话目录下的文件，清单跟着列上（员工改得到这两样）。"""
     rewrite_mirror_file(agent, sid, "relay", f"{sid}/{name}", data)
@@ -1736,7 +1854,9 @@ def test_manifest_cannot_plant_the_daemons_own_record(codex_pair):
     assert not (b.codex_sessions_dir() / rel).exists()
 
 
-@pytest.mark.parametrize("damage", ["size-zero", "other-thread", "other-path", "longer"])
+@pytest.mark.parametrize(
+    "damage", ["size-zero", "size-true", "size-negative", "other-thread", "other-path", "longer"]
+)
 def test_hostile_intent_record_never_completes_a_binding(codex_pair, damage):
     a, b = codex_pair
     sid = str(uuid.uuid4())
@@ -1751,6 +1871,11 @@ def test_hostile_intent_record_never_completes_a_binding(codex_pair, damage):
     record = {"thread": thread, "rollout": rel, "size": rollout.stat().st_size}
     if damage == "size-zero":
         record["size"] = 0
+    elif damage == "size-true":
+        # JSON 的 true 在 Python 里也是 int：不能当成 1 字节。
+        record["size"] = True
+    elif damage == "size-negative":
+        record["size"] = -1
     elif damage == "other-thread":
         record["thread"] = str(uuid.uuid4())
     elif damage == "other-path":
@@ -1789,6 +1914,41 @@ def test_transfer_leaves_out_a_session_whose_manifest_lists_a_reserved_name(code
 
     assert found is not None
     assert not any(sid in entry["path"] for entry in found[0])
+
+
+@pytest.mark.parametrize("swap_after", [1, 2])
+def test_transfer_uses_the_manifest_it_checked(agent, monkeypatch, swap_after):
+    """挑选换机要带的文件时清单被换掉（员工写得到这个目录）：这个会话要么不带，要么带的清单就是
+    核对过大小的那一份，不会带上一份列的比副本更长的清单。"""
+    import hashlib
+
+    sid = str(uuid.uuid4())
+    claude_session(agent, sid)
+    assert state_mirror.mirror(agent, "one", sid) == "mirrored"
+    path = folder_of(agent, sid) / "manifest.json"
+    checked = path.read_bytes()
+    longer = json.loads(checked)
+    for item in longer["files"]:
+        item["size"] += 1000
+    real = state_mirror.read_file
+    reads = []
+
+    def swapping(parent, parts, limit):
+        data = real(parent, parts, limit)
+        if tuple(parts) == ("manifest.json",):
+            reads.append(1)
+            if len(reads) == swap_after:
+                path.write_text(json.dumps(longer))
+        return data
+
+    monkeypatch.setattr(state_mirror, "read_file", swapping)
+
+    found = state_mirror.transfer_files(agent.root / "one", 1000, 10**9)
+
+    assert found is not None
+    carried = [entry for entry in found[0] if sid in entry["path"]]
+    manifests = [entry for entry in carried if entry["path"].endswith("/manifest.json")]
+    assert carried == [] or [m["hash"] for m in manifests] == [hashlib.sha256(checked).hexdigest()]
 
 
 def opencode_probe_says(tmp_path, script: str):

@@ -455,8 +455,15 @@ def remove_session(backend: int, sid: str, budget: Budget, folder: int | None = 
 
 def read_manifest(folder: int) -> dict | None:
     """会话镜像目录（描述符）里的清单；不像样（含重复的文件）时返回 None。"""
+    found = read_manifest_bytes(folder)
+    return None if found is None else found[0]
+
+
+def read_manifest_bytes(folder: int) -> tuple[dict, bytes] | None:
+    """同 read_manifest，另带读到的原文：换机挑选据此确认带走的清单就是核对过的那一份。"""
     try:
-        data = json.loads(read_file(folder, (MANIFEST,), MANIFEST_LIMIT))
+        raw = read_file(folder, (MANIFEST,), MANIFEST_LIMIT)
+        data = json.loads(raw)
     except (OSError, *JSON_ERRORS):
         return None
     files = data.get("files") if isinstance(data, dict) else None
@@ -476,12 +483,18 @@ def read_manifest(folder: int) -> dict | None:
         ):
             return None
         seen.add((item["area"], item["path"]))
-    return data
+    return data, raw
 
 
 def read_mark(folder: int) -> str | None:
     """turn.open 里记的实例；没有这个文件返回 None，读不出来（链接、过大）按「别的实例」算。"""
     return mark_info(folder)[0]
+
+
+def drop_own_mark(folder: int, relay_id: str) -> None:
+    """撤掉 turn.open，只撤本实例写的：别的实例（如换过去之后的新节点）这一轮的标记留着。"""
+    if read_mark(folder) == relay_id:
+        unlink_quietly(folder, OPEN_MARK)
 
 
 def mark_open(agent, working_dir: str, sid: str) -> bool:
@@ -696,7 +709,7 @@ def mirror(
         try:
             if read_manifest(folder) is None:
                 # 这一轮没留下原生会话，也没有更早的镜像：没有什么可过期的，不留标记。
-                unlink_quietly(folder, OPEN_MARK)
+                drop_own_mark(folder, agent.relay_id)
         except OSError:
             pass
         finally:
@@ -825,7 +838,7 @@ def mirror_into(agent, workspace, folder, sid, entries, complete, max_bytes, dea
         "files": listed,
     }
     replace_file(folder, MANIFEST, json.dumps(manifest).encode())
-    unlink_quietly(folder, OPEN_MARK)
+    drop_own_mark(folder, agent.relay_id)
     return "mirrored"
 
 
@@ -1224,6 +1237,8 @@ def read_intent(agent, sid: str) -> dict | None:
         or not isinstance(record.get("thread"), str)
         or not isinstance(record.get("rollout"), str)
         or not isinstance(record.get("size"), int)
+        or isinstance(record["size"], bool)
+        or record["size"] <= 0
     ):
         drop_intent(agent, sid)
         return None
@@ -1492,15 +1507,19 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         drop_intent(agent, sid)
     elif agent.provider == "codex":
         intent = read_intent(agent, sid)
+        rollout = next((step for step in plan if step.area == "codex"), None)
+        ours = (
+            intent is not None
+            and bind is not None
+            and rollout is not None
+            and intent["thread"] == binding
+            and intent["rollout"] == "/".join(rollout.parts)
+        )
         if intent is not None:
-            rollout = next((step for step in plan if step.area == "codex"), None)
             if (
-                not behind
-                and bind is not None
+                ours
+                and not behind
                 and rollout is not None
-                and intent["thread"] == binding
-                and intent["rollout"] == "/".join(rollout.parts)
-                and intent["size"] > 0
                 and rollout.exists
                 and rollout.length >= intent["size"]
             ):
@@ -1508,7 +1527,12 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
                 install_data(bind)
                 drop_intent(agent, sid)
                 return "restored"
+            # 接着恢复的话下面会重新写一份。
             drop_intent(agent, sid)
+        if rollout is not None and rollout.exists and not ours:
+            # 本机已有这个 thread 的 rollout，却没有会话绑着它，也不是本守护进程恢复到一半留下的：
+            # 来历不明，不接长、不绑上。
+            raise Refused("这个 thread 在本机已有记录，却没有绑定")
     if not plan or not behind:
         return "none"
     if mark is not None and has_fallback and empty:
@@ -1552,9 +1576,10 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
 
 def transfer_candidates(
     folder: int, provider: str, sid: str
-) -> list[tuple[str, tuple[str, ...]]] | None:
+) -> tuple[list[tuple[str, tuple[str, ...]]], dict, bytes] | None:
     """一个会话镜像里随换机带的文件（相对 `.coreman-state/` 的名字，逐级目录）：清单与它列的
-    原生文件副本。镜像不完整（没有像样的清单、有 turn.open、清单对不上这个会话）或有不能带的名字
+    原生文件副本；连同核对过的清单与它的原文一起返回，这个会话的挑选只用这一份（清单只读一次）。
+    镜像不完整（没有像样的清单、有 turn.open、清单对不上这个会话）或有不能带的名字
     （打包与导入会拒绝的）时返回 None。"""
     try:
         os.stat(OPEN_MARK, dir_fd=folder, follow_symlinks=False)
@@ -1563,8 +1588,11 @@ def transfer_candidates(
         pass
     except OSError:
         return None
-    manifest = read_manifest(folder)
-    if manifest is None or manifest.get("provider") != provider or manifest.get("session") != sid:
+    checked = read_manifest_bytes(folder)
+    if checked is None:
+        return None
+    manifest, raw = checked
+    if manifest.get("provider") != provider or manifest.get("session") != sid:
         return None
     names = [(MANIFEST,)]
     for item in manifest["files"]:
@@ -1591,7 +1619,7 @@ def transfer_candidates(
         str(parent) in rels for rel in rels for parent in PurePosixPath(rel).parents
     ):
         return None
-    return found
+    return found, manifest, raw
 
 
 def candidate_fd(folder: int, parts) -> int | None:
@@ -1627,10 +1655,10 @@ def listed_sizes(manifest: dict) -> dict:
 def transferable(folder: int, provider: str, sid: str) -> bool:
     """这个会话的镜像换机时会不会被带走：transfer_files 对一个会话的挑选，只看描述符属性
     （不读内容、不算哈希）。"""
-    listed = transfer_candidates(folder, provider, sid)
-    manifest = read_manifest(folder)
-    if listed is None or manifest is None:
+    checked = transfer_candidates(folder, provider, sid)
+    if checked is None:
         return False
+    listed, manifest, _raw = checked
     minimum = listed_sizes(manifest)
     for _rel, parts in listed:
         fd = candidate_fd(folder, parts)
@@ -1666,8 +1694,11 @@ def transfer_files(
     entries: list[dict] = []
     total = 0
 
-    def take(folder: int, parts, rel: str, minimum: int = 0) -> dict | None:
-        """folder 下的一个文件的清单项；不能带返回 None；超过总量上限或 deadline 抛 Expired。"""
+    def take(
+        folder: int, parts, rel: str, minimum: int = 0, expect: str | None = None
+    ) -> dict | None:
+        """folder 下的一个文件的清单项；不能带（或给了 expect、读到的内容哈希不是它）返回 None；
+        超过总量上限或 deadline 抛 Expired。"""
         nonlocal total
         fd = candidate_fd(folder, parts)
         if fd is None:
@@ -1687,7 +1718,7 @@ def transfer_files(
             return None
         finally:
             os.close(fd)
-        if size < minimum:
+        if size < minimum or (expect is not None and digest.hexdigest() != expect):
             return None
         total += size
         return {"path": rel, "size": size, "hash": digest.hexdigest(), "mode": mode}
@@ -1715,13 +1746,18 @@ def transfer_files(
                     except OSError:
                         continue
                     try:
-                        listed = transfer_candidates(folder, provider, sid)
-                        if listed is None:
+                        checked = transfer_candidates(folder, provider, sid)
+                        if checked is None:
                             continue
+                        listed, manifest, raw = checked
                         mark, before = len(entries), total
-                        minimum = listed_sizes(read_manifest(folder) or {"files": []})
+                        minimum = listed_sizes(manifest)
+                        # 带走的清单必须就是上面核对过的那一份：中途被换掉就整个会话不带。
+                        expect = {(MANIFEST,): hashlib.sha256(raw).hexdigest()}
                         for rel, parts in listed:
-                            entry = take(folder, parts, rel, minimum.get(parts, 0))
+                            entry = take(
+                                folder, parts, rel, minimum.get(parts, 0), expect.get(parts)
+                            )
                             if entry is None:
                                 del entries[mark:]
                                 total = before
