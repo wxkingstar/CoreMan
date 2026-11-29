@@ -76,8 +76,14 @@ SLOW_OPERATIONS = {
 # 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
 # 其他操作的响应都很小。控制通道单次响应上限 128MB。
 LARGE_RESPONSES = {"workspace-export", "workspace-delta"}
+# 慢操作这边最多等这么久（秒），其他操作 130 秒。
+SLOW_TIMEOUT = 950
 # 带 deadline（秒）的请求：节点到点就停下报错，这边最多多等这么久收它的回答。
 DEADLINE_MARGIN = 15
+# 平台给节点的 deadline 最多这么多：节点一定在这边放弃等待之前停下、放开操作锁（再留几秒余量），
+# 不然这边不等了、节点还占着锁，接下来的命令排在它后面超时。
+DEADLINE_SLACK = 5
+MAX_DEADLINE = SLOW_TIMEOUT - DEADLINE_MARGIN - DEADLINE_SLACK
 
 
 class AgentError(Exception):
@@ -129,7 +135,7 @@ async def call_agent(
         operation in SLOW_OPERATIONS
         and not (operation == "workspace-delta" and request.get("action") == "abort")
     ) or (operation == "workspace-export" and request.get("delta") is True)
-    timeout = 950 if slow else 130
+    timeout = SLOW_TIMEOUT if slow else 130
     deadline = request.get("deadline")
     if type(deadline) is int and deadline > 0:
         # 平台给这一步定了时限（增量同步）：节点到点会停下，这边不必再按操作本来的上限等。

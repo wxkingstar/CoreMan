@@ -43,7 +43,7 @@ from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
 from coreman.core.errors import ApiError
 from coreman.core.knowledge.skill_policy import mcp_server_name
 from coreman.core.logging import get_logger
-from coreman.core.relay.agent_client import AgentError
+from coreman.core.relay.agent_client import MAX_DEADLINE, AgentError
 from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
@@ -146,15 +146,16 @@ async def run_pass(
     `workspace_state`：这一遍的每一步都带 `state_mirror`，源节点照整包复制的规矩挑会话镜像。
     带着镜像打包时节点报「源文件在复制时发生变化」，抛 `transfer.MirrorChanged`。
 
-    `until`（clock() 的时刻）是这一遍的时限：每条命令都带上剩下的整秒数 deadline（至少 1），
-    节点到点就停下，平台按它定这条命令等多久（见 agent_client.call_agent）。
+    `until`（clock() 的时刻）是这一遍的时限：每条命令都带上剩下的整秒数 deadline（至少 1，
+    至多 MAX_DEADLINE），节点到点就停下，平台按它定这条命令等多久（见 agent_client.call_agent）。
     """
     started = clock()
 
     def remaining() -> dict[str, Any]:
         if until is None:
             return {}
-        return {"deadline": max(1, int(until - clock()))}
+        # 不超过 MAX_DEADLINE：节点在平台放弃等这一条之前停下（预同步整体的时限比它长）。
+        return {"deadline": min(MAX_DEADLINE, max(1, int(until - clock())))}
 
     src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id), "delta": True}
     dst: dict[str, Any] = {

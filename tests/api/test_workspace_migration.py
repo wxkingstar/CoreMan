@@ -4415,6 +4415,25 @@ async def test_presync_stops_when_the_employee_was_changed_meanwhile(
             assert row.workspace_operation_id is None
 
 
+async def test_presync_node_calls_end_before_the_platform_stops_waiting(
+    db_session, monkeypatch, tmp_path
+):
+    """预同步整体有 20 分钟，但每一条命令带的 deadline 都让节点在平台放弃等待之前停下：
+    平台不等了节点却还占着操作锁，隔离之后的第一条命令就会排在它后面超时。"""
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.relay import agent_client
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    await workspace_transfer.prepare_switch(
+        db_session, bot, target, None, directory=directory, drain=True, presync=True
+    )
+    early = [p for _, p in seen if p.get("tolerant")]
+    assert early and all(type(p.get("deadline")) is int for p in early)
+    assert all(p["deadline"] <= agent_client.MAX_DEADLINE for p in early), early
+    assert agent_client.MAX_DEADLINE + agent_client.DEADLINE_MARGIN < agent_client.SLOW_TIMEOUT
+
+
 @pytest.mark.parametrize("failure", ["node-error", "timeout", "garbled"])
 async def test_failed_presync_still_switches_with_one_fenced_pass(
     db_session, monkeypatch, tmp_path, failure

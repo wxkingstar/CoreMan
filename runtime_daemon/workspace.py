@@ -484,19 +484,24 @@ def now():
 
 
 class Deadline:
-    """平台给的时限（请求里的 deadline，整数秒）：从收到请求起算，过了就以固定提示报错，
-    守护进程照常放开操作锁。请求不带 deadline 时什么都不查。"""
+    """平台给的时限（请求里的 deadline，整数秒）：从收到请求起算（`received`，now() 的时刻；
+    排在操作锁后面等的时间也算），过了就以固定提示报错，守护进程照常放开操作锁。
 
-    def __init__(self, error, seconds):
-        self.error = error
+    `cancel` 是守护进程给这条命令的取消事件（平台不再等它时置位）：置位了也以同一提示停下。
+    请求不带 deadline、也没有取消事件时什么都不查。"""
+
+    def __init__(self, error, seconds, received=None, cancel=None):
+        self.error, self.cancel = error, cancel
         if seconds is None:
             self.at = None
             return
         if type(seconds) is not int or seconds < 0:
             raise error("迁移参数无效")
-        self.at = now() + seconds
+        self.at = (now() if received is None else received) + seconds
 
     def check(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise self.error(TIMED_OUT)
         if self.at is not None and now() >= self.at:
             raise self.error(TIMED_OUT)
 
@@ -1068,9 +1073,9 @@ class InstructionsConflict(Exception):
 
 
 class Workspace:
-    def __init__(self, agent, data):
+    def __init__(self, agent, data, received=None):
         self.agent, self.data = agent, data
-        from .agent import OperationError
+        from .agent import COMMAND_CANCEL, OperationError
 
         self.error = OperationError
         raw = Path(str(data.get("working_dir") or "")).expanduser()
@@ -1090,7 +1095,7 @@ class Workspace:
         # 增量同步（两端都报 workspace_delta 时平台才会传）：带上开发模式的 worktree。
         self.delta_mode = data.get("delta") is True
         # 平台给增量同步的每一步带的时限（秒）：列清单、比对、落位、打包都按它停下。
-        self.deadline = Deadline(self.error, data.get("deadline"))
+        self.deadline = Deadline(self.error, data.get("deadline"), received, COMMAND_CANCEL.get())
         self.bot = str(data.get("bot_id") or "")
         if not self.bot:
             raise self.error("缺少员工标识")

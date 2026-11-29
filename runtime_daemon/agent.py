@@ -1582,13 +1582,19 @@ class Agent:
             return self.seat_quota_probe(data)
         if kind in SEAT_OPERATIONS:
             return self.seat_operation(kind, data)
+        received = None
+        if isinstance(kind, str) and kind.startswith("workspace-"):
+            from . import workspace
+
+            # 平台给的时限从收到请求算起：排在操作锁后面等的时间也算。
+            received = workspace.now()
         with self.lock:
             if cancelled is not None and cancelled.is_set():
                 raise OperationError("操作已取消")
             if isinstance(kind, str) and kind.startswith("workspace-"):
                 from .workspace import Workspace
 
-                return Workspace(self, data).dispatch()
+                return Workspace(self, data, received).dispatch()
             if kind == "init":
                 return self.initialize_repo(data)
             if kind == "pr":

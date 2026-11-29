@@ -719,3 +719,66 @@ def test_gitignore_is_never_written_through_a_link_planted_after_the_check(
     assert done and not outside.exists()
     assert (agent.root / "one/.gitignore").is_file()
     assert not (agent.root / "one/.gitignore").is_symlink()
+
+
+# ---- 平台放弃等待之前停下：时限从收到请求算起，取消的命令也停 ----
+
+
+def test_deadline_counts_from_receipt_not_from_getting_the_lock(agent, pair, monkeypatch):
+    """排在操作锁后面等掉的时间也算：节点不会在平台已经不等了之后才开始干、再占满整段时限。"""
+    import threading
+
+    box = {"t": 0.0}
+    asked = threading.Event()
+
+    def now():
+        asked.set()
+        return box["t"]
+
+    monkeypatch.setattr(workspace_module, "now", now)
+    agent.lock.acquire()
+    try:
+        result: dict = {}
+        worker = threading.Thread(
+            target=lambda: result.update(
+                bounded(lambda: call(agent, "export", "one", delta=True, deadline=5), timeout=10)
+            ),
+            daemon=True,
+        )
+        worker.start()
+        # 等它报到（排上锁之前看过一次钟），再让钟走过时限，最后放开锁。
+        asked.wait(5)
+        box["t"] = 100.0
+    finally:
+        agent.lock.release()
+    worker.join(10)
+    assert not worker.is_alive()
+    assert "超过时限" in str(result.get("error"))
+
+
+def test_a_cancelled_call_stops_at_the_next_check(agent, pair, monkeypatch):
+    """平台不等了、守护进程把这条命令标成取消：下一次查时限时就停下，放开操作锁。"""
+    import threading
+
+    from runtime_daemon import agent as agent_module
+
+    for i in range(20):
+        (pair[0] / f"f{i}.txt").write_text(str(i))
+    cancelled = threading.Event()
+    real = workspace_module.hash_fd
+    hashed = []
+
+    def hash_fd(fd, size, deadline=None):
+        hashed.append(size)
+        cancelled.set()
+        return real(fd, size, deadline)
+
+    monkeypatch.setattr(workspace_module, "hash_fd", hash_fd)
+    token = agent_module.COMMAND_CANCEL.set(cancelled)
+    try:
+        with pytest.raises(OperationError, match="超过时限"):
+            call(agent, "export", "one", delta=True)
+    finally:
+        agent_module.COMMAND_CANCEL.reset(token)
+    assert len(hashed) == 1
+    assert not agent.lock.locked()
