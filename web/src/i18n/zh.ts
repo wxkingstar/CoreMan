@@ -470,7 +470,11 @@ export default {
     "ready": "已登录",
     "required": "待登录",
     "unknown": "登录状态待确认",
-    "failed": "登录失效"
+    "failed": "登录失效",
+    "failedReason": "失效原因",
+    "failedCheckedAt": "检测于 {time}",
+    "failedNoDetail": "节点没有返回具体原因",
+    "failedShowReason": "查看登录失效原因"
   },
   "linkState": {
     "ready": "可安装",
@@ -699,6 +703,7 @@ export default {
     selfReminders: "我的定时任务",
     myAssistant: "我的助理",
     assistants: "个人助理",
+    knowledge: "知识库",
     myFeishu: "我的飞书",
     myWecom: "我的企业微信",
     myCredentials: "我的凭证",

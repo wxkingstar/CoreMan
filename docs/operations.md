@@ -177,6 +177,10 @@ relay 超过两小时没有新健康上报时，调度器每分钟最多补探�
 
 数据库整体故障时 CoreMan 无法写通知队列，须由独立监控负责外部送达。Prometheus 的 7 条规则可直接查看；未自动配置外部 Alertmanager 或外部通知凭证。
 
+### 知识库
+
+管理台「平台管理 → 知识库」（仅平台管理员）管理调度员知识库：设置、运行记录、群与黑名单、条目与删除，数据来自 `/api/admin/knowledge`。抽取和编译由 scheduler 每天跑一次，页面上不能触发运行；立即运行、冷启动用 `./deploy/coreman knowledge run`。删除条目或把群加进黑名单后，Wiki 里对应的内容由 scheduler 在几分钟内清掉。读群对话要求节点支持 `session-purge`，升级节点前运行记录里会注明群对话没读。详见 [调度员知识库](features/dispatcher-knowledge-base.md)。
+
 ### 个人助理列表
 
 管理台「平台管理 → 个人助理」（仅平台管理员）列出每一位助理，数据来自 `GET /api/admin/assistants`。这一页与这个接口只有元数据：看不到任何人的对话、知识库、待跟进、审批单内容、重点群。
