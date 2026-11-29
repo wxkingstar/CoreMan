@@ -2234,6 +2234,17 @@ class Workspace:
 
         return delta.skills(self)
 
+    def env(self):
+        """依赖目录（见 envsync）：scan 在源节点找出来，probe 在目标节点核对。都只读。"""
+        from . import envsync
+
+        action = self.data.get("action")
+        if action == "scan":
+            return envsync.scan(self)
+        if action == "probe":
+            return envsync.probe(self)
+        raise self.error("迁移参数无效")
+
     def install(self, files, replace=False):
         if self.root.exists() and not replace:
             names = [p.name for p in self.root.iterdir()]
@@ -2500,6 +2511,7 @@ class Workspace:
             "remove",
             "delta",
             "skills",
+            "env",
         }:
             raise self.error("不支持的工作区操作")
         try:

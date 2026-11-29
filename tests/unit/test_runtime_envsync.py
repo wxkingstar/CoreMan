@@ -1,0 +1,299 @@
+"""环境跟着走（节点一侧）：找出工作目录里的依赖目录、核对目标节点、报告平台标签。"""
+
+import os
+import sys
+
+import pytest
+
+from runtime_daemon.agent import OperationError
+from tests.unit.runtime_delta_helpers import call, make_agent
+
+
+@pytest.fixture
+def agent(tmp_path):
+    return make_agent(tmp_path)
+
+
+def _venv(folder, interpreter=sys.executable):
+    (folder / "bin").mkdir(parents=True)
+    (folder / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (folder / "bin/python3").symlink_to(interpreter)
+    (folder / "bin/python").symlink_to("python3")
+    (folder / "lib").mkdir()
+    (folder / "lib/site.py").write_text("x = 1\n")
+
+
+@pytest.fixture
+def project(agent):
+    """一个工作目录 one，里面有几种依赖目录。"""
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "web/node_modules/left-pad/node_modules/inner").mkdir(parents=True)
+    (one / "web/node_modules/left-pad/index.js").write_text("module.exports = 1\n")
+    (one / "web/node_modules/left-pad/node_modules/inner/index.js").write_text("x\n")
+    (one / "web/package-lock.json").write_text("{}")
+    _venv(one / "api/.venv")
+    (one / "api/uv.lock").write_text("version = 1\n")
+    (one / "tools/venv").mkdir(parents=True)  # 没有 pyvenv.cfg：只是个叫 venv 的目录
+    (one / "tools/venv/readme.txt").write_text("not a virtualenv\n")
+    return one
+
+
+def _scan(agent, working_dir="one"):
+    return call(agent, "env", working_dir, action="scan")
+
+
+def test_scan_lists_dependency_directories_with_their_lockfiles_and_sizes(agent, project):
+    found = _scan(agent)
+    assert found["root"] == str(project) and found["truncated"] is False
+    entries = {entry["path"]: entry for entry in found["entries"]}
+    assert set(entries) == {"web/node_modules", "api/.venv"}
+    node = entries["web/node_modules"]
+    assert (node["kind"], node["manager"], node["lock"]) == ("node", "npm", "package-lock.json")
+    # left-pad、index.js、嵌套的 node_modules、inner、index.js：嵌套的算在里面，不另列。
+    assert node["files"] == 5 and node["bytes"] == len("module.exports = 1\n") + len("x\n")
+    venv = entries["api/.venv"]
+    assert (venv["kind"], venv["manager"], venv["lock"]) == ("python", "uv", "uv.lock")
+    assert venv["interpreter"] == sys.executable
+    assert venv["real"] == os.path.realpath(sys.executable)
+
+
+@pytest.mark.parametrize(
+    "name,files,expected",
+    [
+        ("node_modules", ["pnpm-lock.yaml", "package-lock.json"], ("pnpm", "pnpm-lock.yaml")),
+        ("node_modules", ["yarn.lock"], (None, None)),
+        ("node_modules", [], (None, None)),
+        (".venv", ["uv.lock", "requirements.txt"], ("uv", "uv.lock")),
+        ("venv", ["uv.lock", "requirements.txt"], ("pip", "requirements.txt")),
+        (".venv", ["requirements-dev.txt"], ("pip", "requirements-dev.txt")),
+        # 有好几个又没有 requirements.txt：不猜。
+        (".venv", ["requirements-dev.txt", "requirements-test.txt"], (None, None)),
+        (".venv", ["poetry.lock"], (None, None)),
+    ],
+)
+def test_lockfile_next_to_a_dependency_directory(agent, name, files, expected):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    if name == "node_modules":
+        (one / name).mkdir()
+    else:
+        _venv(one / name)
+    for file in files:
+        (one / file).write_text("x\n")
+    (entry,) = _scan(agent)["entries"]
+    assert (entry["manager"], entry["lock"]) == expected
+
+
+def test_a_lockfile_that_is_a_link_does_not_count(agent, tmp_path):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "node_modules").mkdir()
+    outside = tmp_path / "outside-lock.json"
+    outside.write_text("{}")
+    (one / "package-lock.json").symlink_to(outside)
+    (entry,) = _scan(agent)["entries"]
+    assert entry["manager"] is None and entry["lock"] is None
+
+
+def test_scan_does_not_look_inside_excluded_or_reserved_directories(agent, project):
+    for hidden in (".git/hooks", ".ssh", ".coreman-memory", "web/node_modules/pkg", ".cache"):
+        (project / hidden / "node_modules").mkdir(parents=True)
+    paths = [entry["path"] for entry in _scan(agent)["entries"]]
+    assert sorted(paths) == ["api/.venv", "web/node_modules"]
+
+
+def test_scan_covers_dev_mode_worktrees(agent, project):
+    """开发模式的 worktree 随增量同步走，里面的依赖目录同样列出来。"""
+    (project / ".coreman-worktrees/feat-x/node_modules/dep").mkdir(parents=True)
+    paths = [entry["path"] for entry in _scan(agent)["entries"]]
+    assert ".coreman-worktrees/feat-x/node_modules" in paths
+
+
+def test_scan_never_follows_links(agent, project, tmp_path):
+    outside = tmp_path / "outside"
+    (outside / "node_modules/secret").mkdir(parents=True)
+    (outside / "node_modules/secret/key.txt").write_text("k" * 100)
+    (project / "linked").symlink_to(outside)  # 指向外面的目录
+    (project / "pkg").mkdir()
+    (project / "pkg/node_modules").symlink_to(outside / "node_modules")  # 依赖目录本身是链接
+    (project / "web/node_modules/escape").symlink_to(outside)  # 依赖目录里的链接不往里数
+    entries = {entry["path"]: entry for entry in _scan(agent)["entries"]}
+    assert set(entries) == {"web/node_modules", "api/.venv"}
+    assert entries["web/node_modules"]["files"] == 6  # 多的那一项是链接本身
+    assert entries["web/node_modules"]["bytes"] == len("module.exports = 1\n") + len("x\n")
+
+
+def test_scan_skips_names_that_cannot_be_reported(agent, project):
+    (project / "bad\nname/node_modules").mkdir(parents=True)
+    paths = [entry["path"] for entry in _scan(agent)["entries"]]
+    assert sorted(paths) == ["api/.venv", "web/node_modules"]
+
+
+@pytest.mark.parametrize(
+    "link,found",
+    [
+        ("/usr/bin/python3.12", True),
+        ("../../elsewhere/python3", False),
+        ("/usr/bin/../bin/python3", False),
+        ("/bin/sh", False),
+        ("sh", False),
+    ],
+)
+def test_interpreter_is_reported_only_for_a_plain_absolute_python_path(agent, link, found):
+    call(agent, "init", "one")
+    venv = agent.root / "one/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "bin/python").symlink_to(link)
+    (entry,) = _scan(agent)["entries"]
+    assert ("interpreter" in entry) is found
+    if found:
+        assert entry["interpreter"] == link
+
+
+def test_interpreter_link_is_followed_only_inside_bin(agent):
+    """bin/python 指到 bin 之外的另一个链接，哪怕那个链接最后指向一个解释器：不跟出去。"""
+    call(agent, "init", "one")
+    venv = agent.root / "one/.venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "other").mkdir()
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (venv / "other/python3").symlink_to("/usr/bin/python3.12")
+    (venv / "bin/python").symlink_to("../other/python3")
+    (entry,) = _scan(agent)["entries"]
+    assert "interpreter" not in entry and "real" not in entry
+
+
+def test_scan_stops_at_the_depth_limit(agent, monkeypatch):
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "a/b/node_modules").mkdir(parents=True)
+    (one / "a/b/c/node_modules").mkdir(parents=True)
+    monkeypatch.setattr("runtime_daemon.envsync.SCAN_DEPTH", 3)
+    paths = [entry["path"] for entry in _scan(agent)["entries"]]
+    assert paths == ["a/b/node_modules"]
+
+
+def test_scan_reports_when_it_did_not_see_everything(agent, project, monkeypatch):
+    monkeypatch.setattr("runtime_daemon.envsync.MAX_ENTRIES", 1)
+    found = _scan(agent)
+    assert len(found["entries"]) == 1 and found["truncated"] is True
+    monkeypatch.setattr("runtime_daemon.envsync.MAX_ENTRIES", 50)
+    monkeypatch.setattr("runtime_daemon.envsync.MAX_VISITED", 1)
+    found = _scan(agent)
+    assert found["entries"] == [] and found["truncated"] is True
+
+
+def test_scan_gives_up_at_its_deadline_without_failing(agent, project, monkeypatch):
+    ticks = iter(range(0, 10_000, 10))
+    monkeypatch.setattr("runtime_daemon.envsync.clock", lambda: next(ticks))
+    found = _scan(agent)
+    # 第一次看钟定下时限，之后每看一次过去 10 秒：一个目录都没走完。
+    assert found["truncated"] is True and found["entries"] == []
+
+
+def test_a_dependency_directory_too_big_to_count_is_marked(agent, project, monkeypatch):
+    monkeypatch.setattr("runtime_daemon.envsync.COUNT_LIMIT", 3)
+    entries = {entry["path"]: entry for entry in _scan(agent)["entries"]}
+    node = entries["web/node_modules"]
+    assert node["capped"] is True and "files" not in node and "bytes" not in node
+
+
+def test_scan_of_a_directory_that_is_not_this_employees_reports_nothing(agent, project):
+    (project / ".coreman-workspace.json").unlink()
+    assert _scan(agent)["entries"] == []
+
+
+def test_probe_reports_the_directory_what_is_already_there_and_the_interpreters(agent, project):
+    (project / "pkg").mkdir()
+    (project / "pkg/node_modules").symlink_to(project / "web/node_modules")
+    result = call(
+        agent,
+        "env",
+        "one",
+        action="probe",
+        paths=["web/node_modules", "pkg/node_modules", "gone/.venv", "api/.venv"],
+        interpreters=[sys.executable, "/nonexistent/bin/python3"],
+    )
+    assert result["root"] == str(project)
+    # 链接不算在；不存在的也不算。
+    assert result["present"] == ["web/node_modules", "api/.venv"]
+    assert result["interpreters"] == {
+        sys.executable: os.path.realpath(sys.executable),
+        "/nonexistent/bin/python3": None,
+    }
+
+
+def test_probe_answers_for_a_directory_that_does_not_exist_yet(agent):
+    result = call(agent, "env", "fresh", action="probe", paths=["web/node_modules"])
+    assert result["root"] == str(agent.root / "fresh")
+    assert result["present"] == [] and result["interpreters"] == {}
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"paths": "web/node_modules"},
+        {"paths": ["web/src"]},
+        {"paths": ["../one/node_modules"]},
+        {"paths": ["/abs/node_modules"]},
+        {"paths": ["web//node_modules"]},
+        {"paths": [".ssh/node_modules"]},
+        {"paths": [".git/node_modules"]},
+        {"paths": ["a/node_modules/b/node_modules"]},
+        {"paths": [7]},
+        {"paths": ["node_modules"] * 51},
+        {"interpreters": ["python3"]},
+        {"interpreters": ["/usr/bin/../bin/python3"]},
+        {"interpreters": ["/bin/sh"]},
+        {"interpreters": ["/usr/bin/python3\x00"]},
+        {"interpreters": [None]},
+    ],
+)
+def test_probe_validates_what_it_is_asked(agent, project, bad):
+    with pytest.raises(OperationError, match="迁移参数无效"):
+        call(agent, "env", "one", action="probe", **bad)
+
+
+def test_unknown_action_is_refused(agent, project):
+    with pytest.raises(OperationError, match="迁移参数无效"):
+        call(agent, "env", "one", action="rebuild")
+
+
+@pytest.mark.parametrize("flag", ["assistant_only", "env_sync", "delta_sync"])
+@pytest.mark.parametrize("action", ["scan", "probe"])
+def test_instances_that_stay_out_refuse_both_actions(agent, project, flag, action):
+    setattr(agent, flag, flag == "assistant_only")
+    with pytest.raises(OperationError, match="不支持的工作区操作"):
+        call(agent, "env", "one", action=action)
+
+
+def test_ping_reports_the_capability_and_the_platform_tag(agent):
+    ping = agent.dispatch({"type": "ping"})
+    assert ping["workspace_env"] == 1
+    tag = ping["platform"]
+    assert set(tag) == {"os", "arch", "libc"}
+    assert tag["os"] and tag["arch"]
+    assert all(isinstance(value, str) and len(value) <= 40 for value in tag.values())
+    agent.env_sync = False
+    assert agent.dispatch({"type": "ping"})["workspace_env"] == 0
+
+
+def test_the_module_never_runs_a_program():
+    """守护进程不替员工执行包管理器：这个模块里没有任何启动进程的手段。"""
+    import ast
+    from pathlib import Path
+
+    from runtime_daemon import envsync
+
+    source = Path(envsync.__file__).read_text()
+    names = {node.id for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Name)}
+    imported = {
+        alias.name.split(".")[0]
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    }
+    assert not {"subprocess", "shutil", "pty", "multiprocessing"} & (names | imported)
+    assert not any(word in source for word in ("os.system", "os.exec", "os.spawn", "os.popen"))
