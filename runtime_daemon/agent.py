@@ -1396,6 +1396,8 @@ class Agent:
             raise OperationError("操作已取消")
         kind = data.get("type")
         if kind == "ping":
+            from . import state_mirror
+
             return {
                 "success": True,
                 "message": "pong",
@@ -1421,7 +1423,9 @@ class Agent:
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
                 # 能报告各会话的镜像是否与本机一致（session-mirror-status），一致的不用再逐个搬。
-                "session_mirror": 1 if self.provider in ("claude", "codex", "opencode") else 0,
+                "session_mirror": (
+                    1 if state_mirror.SUPPORTED and self.provider in state_mirror.PROVIDERS else 0
+                ),
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。

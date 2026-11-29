@@ -25,11 +25,14 @@ from __future__ import annotations
 import json
 import logging
 import os
+import queue
 import shutil
 import stat
 import tempfile
+import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from .agent import (
@@ -1110,3 +1113,143 @@ def prune(workspace: Path, ttl_hours: int, now: float | None = None) -> int:
     finally:
         os.close(state)
     return removed
+
+
+@dataclass
+class Turn:
+    """一轮要镜像的对话：开轮时登记，响应发完后排队镜像。"""
+
+    provider: str
+    working_dir: str
+    session_id: str
+    ttl_hours: int = DEFAULT_TTL_HOURS
+    # 开轮前的准备（恢复、写 turn.open）做成了：只有这样的一轮结束后才镜像，也才告诉平台。
+    marked: bool = False
+
+
+class MirrorQueue:
+    """守护进程里排队做镜像的地方：一轮的响应发完之后才镜像，一次只做一个，不占这一轮的槽位。
+
+    第一次有带 state_mirror 的请求结束时才起线程；平台没开时这里不起线程、不碰磁盘。
+    """
+
+    def __init__(self, agents: dict, max_bytes: object = None) -> None:
+        self.agents = agents
+        valid = isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0
+        self.max_bytes = max_bytes if valid else MAX_BYTES
+        self.jobs: queue.SimpleQueue[Turn] = queue.SimpleQueue()
+        self.lock = threading.Condition()
+        # 各工作目录里已经开轮、镜像还没做完的轮数（见 wait_idle）。
+        self.active: dict[str, int] = {}
+        # 超过大小上限的会话：之后不再试，也不再告诉平台它有镜像。
+        self.oversized: set[tuple[str, str]] = set()
+        self.pruned: dict[str, float] = {}
+        self.thread: threading.Thread | None = None
+
+    def admit(self, provider: str, working_dir: object, session_id: object, spec: object):
+        """这一轮要不要镜像；要就登记并返回 Turn（之后必须交给 finish），否则返回 None。
+
+        在事件循环里调，不碰磁盘。spec 是请求里的 state_mirror，认不出就当没带。
+        """
+        if (
+            not isinstance(spec, dict)
+            or provider not in PROVIDERS
+            or provider not in self.agents
+            or not isinstance(working_dir, str)
+            or not working_dir
+            or not isinstance(session_id, str)
+            or not SESSION_ID.fullmatch(session_id)
+            or (provider, session_id) in self.oversized
+        ):
+            return None
+        ttl = spec.get("ttl_hours")
+        valid = isinstance(ttl, int) and not isinstance(ttl, bool) and 1 <= ttl <= 720
+        turn = Turn(provider, working_dir, session_id, ttl if valid else DEFAULT_TTL_HOURS)
+        with self.lock:
+            self.active[working_dir] = self.active.get(working_dir, 0) + 1
+        return turn
+
+    def prepare(self, turn: Turn, *, restore_first: bool = True, has_fallback: bool = False):
+        """开轮前（在线程里调）：先从镜像恢复，再记下这一轮开始了。出错只记日志，这一轮不镜像。"""
+        agent = self.agents[turn.provider]
+        try:
+            if restore_first:
+                outcome = restore(
+                    agent,
+                    turn.working_dir,
+                    turn.session_id,
+                    has_fallback=has_fallback,
+                    max_bytes=self.max_bytes,
+                )
+                if outcome != "none":
+                    LOG.info(
+                        "state mirror %s: provider=%s session=%s",
+                        outcome,
+                        turn.provider,
+                        turn.session_id,
+                    )
+            turn.marked = mark_open(agent, turn.working_dir, turn.session_id)
+        except Exception as exc:  # noqa: BLE001 镜像出任何问题都不能拦住这一轮
+            LOG.warning(
+                "state mirror unavailable: provider=%s session=%s %s",
+                turn.provider,
+                turn.session_id,
+                type(exc).__name__,
+            )
+
+    def finish(self, turn: Turn) -> None:
+        """这一轮的响应已经发完（或已失败、被取消）：排队镜像，不等它。"""
+        self.jobs.put(turn)
+        with self.lock:
+            if self.thread is None or not self.thread.is_alive():
+                self.thread = threading.Thread(
+                    target=self.run, daemon=True, name="coreman-state-mirror"
+                )
+                self.thread.start()
+
+    def run(self) -> None:
+        while True:
+            turn = self.jobs.get()
+            try:
+                if turn.marked:
+                    self.mirror_one(turn)
+            except Exception as exc:  # noqa: BLE001 镜像失败只记日志
+                LOG.warning(
+                    "state mirror failed: provider=%s session=%s %s",
+                    turn.provider,
+                    turn.session_id,
+                    type(exc).__name__,
+                )
+            finally:
+                with self.lock:
+                    left = self.active.get(turn.working_dir, 1) - 1
+                    if left > 0:
+                        self.active[turn.working_dir] = left
+                    else:
+                        self.active.pop(turn.working_dir, None)
+                    self.lock.notify_all()
+
+    def mirror_one(self, turn: Turn) -> None:
+        agent = self.agents[turn.provider]
+        started = time.monotonic()
+        outcome = mirror(agent, turn.working_dir, turn.session_id, max_bytes=self.max_bytes)
+        if outcome == "oversized":
+            self.oversized.add((turn.provider, turn.session_id))
+        # 每次镜像记一行结果与耗时：上线前核对大会话的镜像开销就看它。
+        LOG.log(
+            logging.INFO if outcome in ("mirrored", "absent") else logging.WARNING,
+            "state mirror %s: provider=%s session=%s seconds=%.2f",
+            outcome,
+            turn.provider,
+            turn.session_id,
+            time.monotonic() - started,
+        )
+        last = self.pruned.get(turn.working_dir)
+        if last is None or time.monotonic() - last >= PRUNE_EVERY:
+            self.pruned[turn.working_dir] = time.monotonic()
+            prune(agent.workspace(turn.working_dir), turn.ttl_hours)
+
+    def wait_idle(self, working_dir: str, timeout: float) -> bool:
+        """等这个工作目录里已经开轮的镜像都做完；超时返回 False。"""
+        with self.lock:
+            return self.lock.wait_for(lambda: not self.active.get(working_dir), timeout)

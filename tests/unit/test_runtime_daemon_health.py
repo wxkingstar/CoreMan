@@ -372,3 +372,37 @@ async def test_antigravity_does_not_declare_seat_quota_probe(healing_daemon, mon
     declare_capabilities(healing_daemon, monkeypatch, "antigravity", {})
     await healing_daemon.discover()
     assert healing_daemon.capabilities["antigravity"]["seat_quota_probe_v1"] is False
+
+
+@pytest.mark.parametrize(
+    "provider,expected",
+    [("claude", True), ("codex", True), ("opencode", True), ("antigravity", False)],
+)
+async def test_state_mirror_capability_is_declared_by_the_daemon_per_backend(
+    healing_daemon, monkeypatch, provider, expected
+):
+    """会话状态镜像是守护进程自己的能力，不看驱动；Antigravity 的会话不随换机迁移，不声明。"""
+    declare_capabilities(healing_daemon, monkeypatch, provider, {})
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities[provider]["state_mirror_v1"] is expected
+
+
+@pytest.mark.parametrize("reason", ["assistant-only", "switched-off"])
+async def test_node_can_stay_out_of_state_mirroring(healing_daemon, reason):
+    # 助理专用实例只跑沙箱里的轮次；config.json 里 state_mirror 为 false 的节点由运维排除在外。
+    if reason == "assistant-only":
+        healing_daemon.assistant_only = True
+    else:
+        healing_daemon.config["state_mirror"] = False
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["state_mirror_v1"] is False
+
+
+async def test_node_without_the_directory_primitives_stays_out_of_state_mirroring(
+    healing_daemon, monkeypatch
+):
+    from runtime_daemon import state_mirror
+
+    monkeypatch.setattr(state_mirror, "SUPPORTED", False)
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["state_mirror_v1"] is False
