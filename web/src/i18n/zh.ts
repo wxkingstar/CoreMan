@@ -699,7 +699,9 @@ export default {
     },
   },
   layout: { logout: '退出登录', darkMode: '深色模式', language: '语言', timezone: '显示时区', zones: { 'Asia/Shanghai': '北京时间', 'America/New_York': '美东时间', 'America/Los_Angeles': '美西时间' } },
+  releaseNotes: {"intro": "CoreMan 每天都在迭代。这里按天列出从第一个版本到现在，大家能用到的新功能、改进和修复。", "days": "迭代天数", "since": "第一个版本", "type": "类型", "area": "模块", "all": "全部", "allAreas": "全部模块", "search": "搜索功能或 PR 编号", "empty": "没有符合条件的更新", "reset": "清除筛选", "today": "今天", "yesterday": "昨天", "languageNote": "更新内容目前只有中文版本。", "types": {"new": "新功能", "improved": "改进", "fixed": "修复"}, "areas": {"feishu": "飞书", "wecom": "企业微信", "runtime": "运行时", "skills": "技能", "systems": "业务系统", "assistant": "个人助理", "tasks": "任务与调度", "console": "管理台", "platform": "平台"}},
   menu: {
+    releaseNotes: "版本更新",
     selfReminders: "我的定时任务",
     myAssistant: "我的助理",
     assistants: "个人助理",

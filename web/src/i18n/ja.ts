@@ -701,7 +701,9 @@ export default {
     },
   },
   layout: { logout: 'ログアウト', darkMode: 'ダークモード', language: '言語', timezone: '表示タイムゾーン', zones: { 'Asia/Shanghai': '北京時間', 'America/New_York': '米国東部', 'America/Los_Angeles': '米国西部' } },
+  releaseNotes: {"intro": "CoreMan は毎日更新されています。最初のバージョンから現在まで、使える新機能・改善・修正を日ごとに一覧にしています。", "days": "更新日数", "since": "最初のバージョン", "type": "種類", "area": "領域", "all": "すべて", "allAreas": "すべての領域", "search": "機能または PR 番号で検索", "empty": "条件に合う更新はありません", "reset": "絞り込みを解除", "today": "今日", "yesterday": "昨日", "languageNote": "更新内容は現在中国語のみです。", "types": {"new": "新機能", "improved": "改善", "fixed": "修正"}, "areas": {"feishu": "Feishu", "wecom": "WeCom", "runtime": "ランタイム", "skills": "スキル", "systems": "業務システム", "assistant": "パーソナルアシスタント", "tasks": "タスクと振り分け", "console": "管理コンソール", "platform": "プラットフォーム"}},
   menu: {
+    releaseNotes: "更新履歴",
     selfReminders: "自分の定期タスク",
     myAssistant: "マイアシスタント",
     assistants: "個人アシスタント",
