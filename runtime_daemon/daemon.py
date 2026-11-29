@@ -623,8 +623,14 @@ class RuntimeAgent(Agent):
             result = {"success": True, "seat_id": seat_id}
         elif kind == "seat-login-start":
             seat_id = seats.require(provider, data.get("seat_id"))
+            deliver = None
+            if provider == "antigravity":
+
+                def deliver(token: Path, seat_id: str = seat_id) -> None:
+                    seats.save_antigravity_token(seat_id, token)
+
             result = self.daemon.seat_logins.start(
-                provider, seat_id, seats.env(provider, seat_id), self.home
+                provider, seat_id, seats.env(provider, seat_id), self.home, deliver
             )
         elif kind == "seat-login-complete":
             seat_id = seats.require(provider, data.get("seat_id"))
