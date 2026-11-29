@@ -30,6 +30,7 @@ from coreman.core.bots.auto_switch import Candidate, Origin
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bus import tasks
 from coreman.core.chat import sessions
+from coreman.core.chat.rate_limit import _UNHEALTHY
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AutoSwitchEvent,
@@ -497,6 +498,7 @@ async def recheck(
     - 员工已经不在排作业时的那个实例上（有人手动换过）；
     - 当前席位的账号已经有余量（额度恢复了，或席位被换过）——除非当初凭的是撞限本身、
       席位也没变；
+    - 目标实例所在节点离线、在下线，或目标实例状态异常（与排方案时同一条规则）；
     - 目标实例当前席位的账号此刻已经用完。
     """
     info: dict[str, Any] = payload.get("auto") or {}
@@ -517,7 +519,15 @@ async def recheck(
     except ValueError:
         return
     target, _, there = await _current(session, target_id, now)
-    if target is not None and there.state == "exhausted":
+    if target is None:
+        return
+    # 与排方案时同一条规则：离线、在下线、不健康的目标不去，否则员工要隔离到准备超时。
+    node = await session.get(RuntimeNode, target.runtime_node_id, populate_existing=True)
+    if not auto_switch.usable(node):
+        raise Superseded("目标运行时已离线或正在下线")
+    if target.health_status in _UNHEALTHY:
+        raise Superseded("目标运行时状态异常")
+    if there.state == "exhausted":
         raise Superseded("目标账号的额度已用完")
 
 
@@ -582,7 +592,8 @@ async def _wait(
 ) -> Act:
     """哪儿都没有余量（或候选全都失败）：算出最早什么时候恢复，记下这次等待。
 
-    恢复时间取当前账号与各候选账号里最早的那个；都不知道就过一阵再试（从半小时起逐次加倍，
+    恢复时间取当前账号与各候选账号里最早的那个，有没用完的候选（刚失败过、被跳过）时也算上
+    `RETRY_AFTER` 之后再试它；都不知道就过一阵再试（从半小时起逐次加倍，
     最长 `WAIT_FALLBACK_MAX`）。同一个会话在同一次事件里只算第一次（`first`），之后的等待只
     更新那条记录。
     """
@@ -606,12 +617,11 @@ async def _wait(
         waits = 0 if first or previous is None else int(previous.detail.get("waits") or 1)
         bot = await session.get(Bot, bot_id)
         untils = [room.until] if room.until is not None else []
-        if bot is not None:
-            untils += [
-                c.until
-                for c in await auto_switch.plan_switch(session, bot, now, exhausted=True)
-                if c.capacity == "exhausted" and c.until is not None
-            ]
+        plan = await auto_switch.plan_switch(session, bot, now, exhausted=True) if bot else []
+        untils += [c.until for c in plan if c.capacity == "exhausted" and c.until is not None]
+        if any(c.capacity != "exhausted" for c in plan):
+            # 有没用完、只是刚失败过或被跳过的候选：过了 `RETRY_AFTER` 就会再试它。
+            untils.append(now + RETRY_AFTER)
         fallback = now + min(WAIT_FALLBACK * 2 ** min(waits, 8), WAIT_FALLBACK_MAX)
         resume_at = max(min(untils, default=fallback), now + timedelta(minutes=1))
         if previous is not None and not first:

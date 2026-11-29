@@ -284,15 +284,19 @@ async def test_message_in_an_already_waiting_session_is_still_told_it_is_waiting
     intake = SimpleNamespace(bot=bot, session_key=o.session_key)
     assert await ChatTaskHandler()._capacity_before_turn(build_ctx(db_engine, o), intake) is False  # type: ignore[arg-type]
     assert await outcomes(db_session) == ["waiting"] and await sent(db_session) == []
-    # 同会话的普通消息：事件已有（first 为假），照样要告诉发消息的人一次，说「还没恢复」。
+    # 同会话的普通消息：事件已有（first 为假），照样要告诉发消息的人一次，而且说恢复时间——
+    # 它自己还没听过。
     fake = FakeRelay("normal")
     t = await chat_task(db_session, bot, "你好")
     await run(db_engine, t, fake)
     assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
-    assert await sent(db_session) == [msg("auto_switch_still_waiting")]
+    (text,) = await sent(db_session)
+    assert text.startswith("各运行时的额度都用完了，预计") and text != msg(
+        "auto_switch_still_waiting"
+    )
     # 再被认领：不重复说。
     await run(db_engine, await reclaim(db_session, t.id), fake)
-    assert await sent(db_session) == [msg("auto_switch_still_waiting")]
+    assert await sent(db_session) == [text]
 
 
 async def test_each_plain_message_in_a_waiting_session_gets_one_notice(
@@ -306,10 +310,59 @@ async def test_each_plain_message_in_a_waiting_session_gets_one_notice(
     second = await chat_task(db_session, bot, "第二条")
     await run(db_engine, second, fake)
     one, two = await sent(db_session)
-    assert one.startswith("各运行时的额度都用完了，预计") and two == msg(
-        "auto_switch_still_waiting"
-    )
+    assert one.startswith("各运行时的额度都用完了，预计")
+    assert two.startswith("各运行时的额度都用完了，预计")
     assert fake.requests == []
+
+
+async def test_waiting_behind_a_switch_for_more_than_seven_days_gives_up(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "你好")
+    row = await task_row(db_session, t.id)
+    since = datetime.now(UTC) - timedelta(days=30)
+    row.payload = {**row.payload, "quota_wait_since": since.isoformat()}
+    # 换实例的作业一直没做完。
+    await tasks.enqueue(db_session, tasks.NewTask(bot_id=bot.id, kind="relay_switch"))
+    await db_session.commit()
+    t.payload = dict(row.payload)
+    fake = FakeRelay("normal")
+    await run(db_engine, t, fake)
+    assert fake.requests == []
+    done = await task_row(db_session, t.id)
+    assert (done.status, done.error_code) == ("failed", "quota_wait_expired")
+    assert await sent(db_session) == [msg("auto_switch_wait_expired")]
+
+
+async def test_message_that_waited_behind_a_switch_is_told_once_when_it_waits_for_quota(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    await run(db_engine, t, fake)
+    # 先等换实例的作业：不说什么，但从这时起算等了多久。
+    waiting = await task_row(db_session, t.id)
+    assert waiting.status == "queued" and waiting.payload["quota_wait_since"]
+    assert await sent(db_session) == []
+    # 作业没换成，别处也没地方了：改为等额度，告诉发消息的人一次。
+    switch = await db_session.scalar(select(Task).where(Task.kind == "relay_switch"))
+    assert switch is not None
+    await tasks.finish(db_session, switch.id, status="cancelled")
+    spare.is_active = False
+    await db_session.commit()
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    (text,) = await sent(db_session)
+    assert text.startswith("各运行时的额度都用完了，预计")
+    after = await task_row(db_session, t.id)
+    assert after.payload["quota_wait_since"] == waiting.payload["quota_wait_since"]
+    # 再被认领：不再说。
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert await sent(db_session) == [text] and fake.requests == []
 
 
 async def test_turn_cancelled_before_it_is_put_back_finishes_as_cancelled(

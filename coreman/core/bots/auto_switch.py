@@ -136,7 +136,8 @@ def spread(plan: Sequence[Candidate], incoming: Mapping[uuid.UUID, int]) -> list
     )
 
 
-def _usable(node: RuntimeNode | None) -> bool:
+def usable(node: RuntimeNode | None) -> bool:
+    """这台节点能不能换去：启用、没在下线、在线。自动切换作业开始时也按它复查目标。"""
     return bool(node is not None and node.is_active and not node.draining and online(node))
 
 
@@ -187,7 +188,7 @@ async def plan_switch(
     out: list[Candidate] = []
     current_account = accounts.seat_ref(here, provider, None).account
     cap = ((here.capabilities or {}).get(provider) or {}) if here is not None else {}
-    if here is not None and _usable(here) and cap.get("seat_switch_v1") is True:
+    if here is not None and usable(here) and cap.get("seat_switch_v1") is True:
         for seat in cap.get("seats") or []:
             if not isinstance(seat, dict) or seat.get("active") or seat.get("login") != "ready":
                 continue
@@ -248,7 +249,7 @@ async def plan_switch(
         node = nodes.get(relay.runtime_node_id)
         if (
             node is None
-            or not _usable(node)
+            or not usable(node)
             or backend_unavailable_reason(relay, node) is not None
             or relay.health_status in _UNHEALTHY
         ):

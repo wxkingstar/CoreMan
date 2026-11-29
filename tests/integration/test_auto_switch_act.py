@@ -394,6 +394,9 @@ STALE = {
     "opted_out": "自动换运行时已关闭",
     "moved": "员工已不在原来的运行时上",
     "target_full": "目标账号的额度已用完",
+    "target_offline": "目标运行时已离线或正在下线",
+    "target_draining": "目标运行时已离线或正在下线",
+    "target_unhealthy": "目标运行时状态异常",
 }
 
 
@@ -429,6 +432,15 @@ async def test_queued_switch_is_dropped_when_things_changed_before_it_ran(
         bot.auto_switch = "seat_only"
     elif change == "moved":
         bot.relay_server_id = elsewhere.id
+    elif change in ("target_offline", "target_draining"):
+        target_node = await db_session.get(RuntimeNode, spare.runtime_node_id)
+        assert target_node is not None
+        if change == "target_offline":
+            target_node.heartbeat_at = datetime.now(UTC) - timedelta(hours=1)
+        else:
+            target_node.draining = True
+    elif change == "target_unhealthy":
+        spare.health_status = "down"
     else:
         spare.rate_limit_5h_used_pct = Decimal("100")
     await db_session.commit()
@@ -594,13 +606,36 @@ async def test_all_candidates_failing_is_recorded_as_a_failure(
     await account_quota(db_session, "claude", "b@example.com")
     await db_session.commit()
     agent.fail = AgentError("席位操作未完成")
-    result = await act(db_engine, bot)
+    now = datetime.now(UTC)
+    result = await act(db_engine, bot, now=now)
     assert result.kind == "wait" and result.first is True
+    # 失败的候选过了重试间隔会再试：比当前账号恢复（两小时后）早。
+    assert result.resume_at == now + auto_switch_act.RETRY_AFTER
     attempt, final = await events(db_session)
     assert (attempt.outcome, attempt.kind) == ("failed", "seat")
     # 收口的那条没有目标：候选都没换成。告警按它报「自动切换失败」。
     assert (final.outcome, final.kind, final.error) == ("failed", None, "所有候选都没有换成")
     assert final.resume_at == result.resume_at
+
+
+async def test_wait_behind_a_long_exhaustion_retries_a_failed_candidate_first(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, agent = await scene(db_session, monkeypatch, seat(S1, "b@example.com"))
+    now = datetime.now(UTC)
+    # 当前账号五天后才恢复；另一个席位有余量，只是这次没换成。
+    current = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert current is not None
+    current.exhausted_until = now + timedelta(days=5)
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    agent.fail = AgentError("席位操作未完成")
+    first = await act(db_engine, bot, now=now)
+    assert first == Act("wait", resume_at=now + auto_switch_act.RETRY_AFTER, first=True)
+    # 重试间隔之内再来：候选被跳过（不重试），等待时间仍按它可以再试的时刻算。
+    later = now + timedelta(minutes=5)
+    again = await act(db_engine, bot, now=later)
+    assert again.kind == "wait" and again.resume_at == later + auto_switch_act.RETRY_AFTER
 
 
 async def test_a_message_stops_switching_after_three_times(

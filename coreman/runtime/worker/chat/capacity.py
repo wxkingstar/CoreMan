@@ -36,8 +36,10 @@ from coreman.runtime.worker.context import TaskContext
 CONTINUE_KEY = queued_batch.CONTINUE_KEY
 # 这条消息在开轮前已经引发过几次切换。
 SWITCHES_KEY = "auto_switches"
-# 这条消息从什么时候开始等额度（ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
+# 这条消息从什么时候开始等（等换实例的作业或等额度，ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
 WAIT_SINCE_KEY = "quota_wait_since"
+# 这条消息已经被告知在等额度：每条消息只说一次。
+WAIT_TOLD_KEY = "quota_wait_told"
 # 续跑一轮的本轮说明：原生会话带得过去时用；带不过去的首轮本来就附着原会话的对话。
 CONTINUE_NOTE = "上一轮因额度中断，接着把刚才的请求做完，已经完成的步骤不要重做。"
 # 续跑一轮带不过去原生会话时用：上一次做到一半，已经做过的写操作不要重复。
@@ -62,9 +64,17 @@ IMMEDIATE_ORIGINS = ("observe", "dispatch")
 NOTICE_TIMEOUT_SECONDS = 5
 
 
-def waiting_text(ctx: TaskContext, platform: str, act: auto_switch_act.Act, now: datetime) -> str:
-    """「都没余量」时告诉会话的那一句。同一次事件里说过了就只说还在等。"""
-    if not act.first or act.resume_at is None:
+def waiting_text(
+    ctx: TaskContext,
+    platform: str,
+    act: auto_switch_act.Act,
+    now: datetime,
+    *,
+    timed: bool = False,
+) -> str:
+    """「都没余量」时告诉会话的那一句。同一次事件里说过了就只说还在等；`timed` 时只要知道恢复
+    时间就说时间。"""
+    if act.resume_at is None or not (act.first or timed):
         return msg("auto_switch_still_waiting", ctx.locale)
     if platform == "feishu":
         # 飞书卡片按看的人的时区显示时刻。
@@ -157,20 +167,24 @@ class CapacityStage(ChatStageBase):
             # 只有普通消息放回队列等：卡片提交、任务会话、确认后的续接、平台轮次在开轮之前
             # 已经推进了各自的状态，放回去再认领就接不上了；照旧开（撞限就按原来的方式收尾）。
             return False
+        # 等换实例的作业和等额度共用一个起点（只记一次），一起算 `WAIT_MAX`。
+        since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
         # 等的是平台的事：再认领时不按「等太久」问一次还要不要处理。
-        patch: dict[str, Any] = {"queued_migrating": True}
+        patch: dict[str, Any] = {"queued_migrating": True, WAIT_SINCE_KEY: since.isoformat()}
+        tell = False
         try:
+            if now - since > auto_switch_act.WAIT_MAX:
+                await self._wait_expired(ctx, intake)
+                return True
             if act.kind == "relay":
                 seconds = auto_switch_act.RELAY_WAIT_SECONDS
                 patch[SWITCHES_KEY] = switches + (1 if act.started else 0)
             else:
-                since = parse_ts(payload.get(WAIT_SINCE_KEY)) or now
                 assert act.resume_at is not None
-                if now - since > auto_switch_act.WAIT_MAX:
-                    await self._wait_expired(ctx, intake)
-                    return True
                 seconds = (act.resume_at - now).total_seconds()
-                patch[WAIT_SINCE_KEY] = since.isoformat()
+                # 每条消息第一次放回去等额度时告诉发消息的人一次（先等过换实例的也一样）。
+                tell = not payload.get(WAIT_TOLD_KEY)
+                patch[WAIT_TOLD_KEY] = True
             deferred = await self._defer_for_capacity(ctx, seconds, patch)
         except Exception:  # noqa: BLE001 没放回去：任务还在手上，这一轮照旧开
             ctx.log.warning("auto_switch_before_turn_failed", exc_info=True)
@@ -188,15 +202,12 @@ class CapacityStage(ChatStageBase):
                         only_active=True,
                     )
                     await session.commit()
-            elif (
-                act.kind == "wait"
-                and WAIT_SINCE_KEY not in payload
-                and queued_batch.is_plain(ctx.task)
-            ):
-                # 每条消息第一次放回去等时告诉发消息的人一次；再认领时载荷已带等待起点，不重复。
+            elif tell:
+                # 再认领时载荷已记着说过，不重复。知道恢复时间就说时间：同一次事件里别的轮次
+                # （旁听插话、超时没等到结论的一次）可能已经用掉了「第一次」，这条消息还没听过。
                 async with ctx.session_factory() as session:
                     await self._say_waiting(
-                        session, ctx, intake, waiting_text(ctx, "plain", act, now)
+                        session, ctx, intake, waiting_text(ctx, "plain", act, now, timed=True)
                     )
                     await session.commit()
         except Exception:  # noqa: BLE001
@@ -295,13 +306,24 @@ class CapacityStage(ChatStageBase):
                         dedupe_key=f"auto-continue:{ctx.task.id}",
                         run_after=run_after,
                         payload={
-                            **carried(payload, WAIT_SINCE_KEY, SWITCHES_KEY, *QUEUE_STATE_KEYS),
+                            **carried(
+                                payload,
+                                WAIT_SINCE_KEY,
+                                WAIT_TOLD_KEY,
+                                SWITCHES_KEY,
+                                *QUEUE_STATE_KEYS,
+                            ),
                             CONTINUE_KEY: times + 1,
                             # 同一会话串行：排在这个会话已有的消息后面。
                             "serialize_session": True,
                             # 等的是平台的事，不再问「还要不要做」。
                             "stale_confirmed": True,
-                            **({WAIT_SINCE_KEY: since.isoformat()} if since else {}),
+                            # 等额度的那一行状态已经说了在等：续跑开轮前再等也不再说。
+                            **(
+                                {WAIT_SINCE_KEY: since.isoformat(), WAIT_TOLD_KEY: True}
+                                if since
+                                else {}
+                            ),
                         },
                     ),
                 )
