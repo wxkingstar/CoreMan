@@ -30,6 +30,7 @@ from coreman.core.knowledge import memory_transfer
 from coreman.core.logging import get_logger
 from coreman.core.relay import node_links
 from coreman.core.relay.agent_client import AgentError, call_agent
+from coreman.core.runtime_nodes import state_mirror
 from coreman.core.timeutils import utcnow
 
 log = get_logger(__name__)
@@ -50,6 +51,8 @@ DIRECT_MAX_FILES = 200000
 DIRECT_POLL_SECONDS = 1.0
 DIRECT_STALL_SECONDS = 120
 SESSION_COPY_TIMEOUT = 5 * 60
+# 节点打包时发现源文件（含会话状态镜像）在复制途中变了，报的固定提示。
+SOURCE_CHANGED = "源文件在复制时发生变化，请重试"
 # 各会话的文件互不相干，并行搬；每个会话内部仍按块串行。
 SESSION_COPY_CONCURRENCY = 4
 # 会话随换机迁移所需的节点能力位，按后端区分。
@@ -261,13 +264,61 @@ async def copy_files(
     *,
     occupied: bool,
     capability: dict[str, Any],
-) -> None:
+    with_state: bool = False,
+) -> bool:
     """用源目录完全覆盖目标目录（含 .git）；目标原有内容整体替换掉。
 
     两端都支持时，有远端的仓库由目标节点重新克隆，只复制改动、未跟踪文件和未推送的提交；
     克隆不了的仓库（没有凭证、远端不可达）退回整仓复制。
+
+    with_state（会话状态镜像开着）且两端都报 workspace_state 时，请源节点把工作目录里的
+    `.coreman-state/` 一并带走。返回镜像是否真的随文件到了目标：源节点带不下时不带。
+    打包时镜像被重写（节点报源文件变了）就不带镜像重来一次，镜像不能让本来能成的换机失败。
     """
-    src = {"working_dir": bot.working_dir, "bot_id": str(bot.id)}
+    try:
+        return await copy_files_once(
+            bot,
+            source,
+            target,
+            directory,
+            cipher,
+            operation_id,
+            occupied=occupied,
+            capability=capability,
+            with_state=with_state,
+        )
+    except MirrorChanged:
+        log.warning("workspace_state_changed_retry", bot_id=str(bot.id))
+    # 重来换新的传输标识：目标暂存区里留着上一次带镜像的清单。
+    return await copy_files_once(
+        bot,
+        source,
+        target,
+        directory,
+        cipher,
+        uuid.uuid4(),
+        occupied=occupied,
+        capability=capability,
+    )
+
+
+class MirrorChanged(Exception):
+    """带着会话状态镜像打包时，节点发现源文件在复制途中变了。"""
+
+
+async def copy_files_once(
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    operation_id: uuid.UUID,
+    *,
+    occupied: bool,
+    capability: dict[str, Any],
+    with_state: bool = False,
+) -> bool:
+    src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id)}
     dst: dict[str, Any] = {
         "working_dir": directory,
         "bot_id": str(bot.id),
@@ -287,6 +338,14 @@ async def copy_files(
         # 直连时两端按放宽后的上限导出、校验清单与压缩包。
         src = {**src, "limits": "direct"}
         dst = {**dst, "limits": "direct"}
+    if (
+        with_state
+        and source_capability.get("workspace_state")
+        and capability.get("workspace_state")
+    ):
+        # 两端每一步都带上：源节点导出、打包，目标节点校验清单、解包时才放行这个目录。
+        src = {**src, "state_mirror": True}
+        dst = {**dst, "state_mirror": True}
     log.info(
         "workspace_transfer_route",
         bot_id=str(bot.id),
@@ -319,10 +378,15 @@ async def copy_files(
     ):
         raise ApiError(409, 409, "目标运行时版本较旧，不能覆盖已有目录或复制 .git，请先升级运行时")
     await call_agent(target, cipher, "workspace-import", {**dst, "manifest": manifest})
-    if source_capability.get("workspace_pack") and capability.get("workspace_pack"):
-        await transfer_pack(source, target, cipher, src, dst, manifest, chunk_size, route=route)
-    else:
-        await transfer_each_file(source, target, cipher, src, dst, manifest, chunk_size)
+    try:
+        if source_capability.get("workspace_pack") and capability.get("workspace_pack"):
+            await transfer_pack(source, target, cipher, src, dst, manifest, chunk_size, route=route)
+        else:
+            await transfer_each_file(source, target, cipher, src, dst, manifest, chunk_size)
+    except AgentError as exc:
+        if src.get("state_mirror") and exc.detail == SOURCE_CHANGED:
+            raise MirrorChanged from exc
+        raise
     await call_agent(
         target,
         cipher,
@@ -335,6 +399,7 @@ async def copy_files(
             "repos": cloned,
         },
     )
+    return export.get("state_included") is True
 
 
 async def transfer_pack(
@@ -560,8 +625,14 @@ async def copy_sessions(
     target_dir: str,
     cipher: Cipher | None,
     progress: Callable[[int, int], Awaitable[None]] | None = None,
+    *,
+    mirror_visible: bool = False,
 ) -> set[uuid.UUID]:
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
+
+    mirror_visible：目标看得到这份工作目录里的会话状态镜像（同一份目录，或镜像已随文件搬过去）。
+    这时先问源节点哪些会话的镜像与原生文件一致，这些不用再搬，直接算带到了：目标节点下一轮
+    开始前会从镜像恢复。
 
     只做同后端：Claude → Claude 搬对话记录，Codex → Codex 搬 thread 的 rollout 与绑定（Codex
     凭 rollout 自行补上本机状态库），OpenCode → OpenCode 搬导出的会话与绑定（目标机驱动导入）。
@@ -579,8 +650,35 @@ async def copy_sessions(
     try:
         async with asyncio.timeout(SESSION_COPY_TIMEOUT):
             pings = [await call_agent(relay, cipher, "ping") for relay in (source, target)]
-            if any(ping.get(SESSION_CAPABILITY[provider]) != 1 for ping in pings):
-                return set()
+            wanted = [str(row.relay_session_id) for row in rows]
+            if mirror_visible and all(
+                ping.get("session_mirror") == 1 and ping.get("workspace_state") == 1
+                for ping in pings
+            ):
+                try:
+                    status = await call_agent(
+                        source,
+                        cipher,
+                        "session-mirror-status",
+                        {"working_dir": source_dir, "bot_id": str(bot.id), "sessions": wanted},
+                    )
+                    reported = status.get("current")
+                    if not isinstance(reported, list):
+                        raise ValueError("镜像状态无效")
+                except (AgentError, ValueError) as exc:
+                    # 问不到、回得不像样：照旧逐个搬。
+                    log.warning(
+                        "session_mirror_status_failed",
+                        bot_id=str(bot.id),
+                        error=type(exc).__name__,
+                        code=getattr(exc, "code", None),
+                    )
+                else:
+                    current = {sid for sid in reported if sid in wanted}
+                    copied |= {uuid.UUID(sid) for sid in current}
+                    wanted = [sid for sid in wanted if sid not in current]
+            if not wanted or any(ping.get(SESSION_CAPABILITY[provider]) != 1 for ping in pings):
+                return copied
             listing = await call_agent(
                 source,
                 cipher,
@@ -588,7 +686,7 @@ async def copy_sessions(
                 {
                     "working_dir": source_dir,
                     "bot_id": str(bot.id),
-                    "sessions": [str(row.relay_session_id) for row in rows],
+                    "sessions": wanted,
                     # 开发模式的 Claude 会话记录按 worktree 路径存：目标认得这个区域才导出。
                     "worktree": pings[1].get("session_worktree") == 1,
                 },
@@ -856,6 +954,10 @@ async def prepare_switch(
             await memory_transfer.require_shared_layout(session, bot, target, capability)
             bot.workspace_phase = "共享存储，跳过文件复制" if shared else "准备目标工作文件"
             await session.commit()  # Snapshot survives subsequent transfer failure.
+            # 会话状态镜像开着时，目标看得到镜像（同一份目录，或镜像随文件搬了过去）的会话
+            # 不用逐个搬。
+            mirroring = await state_mirror.enabled(session)
+            mirror_visible = mirroring and (same_directory or shared)
             if same_directory or shared or mode == "existing":
                 await call_agent(
                     target,
@@ -868,7 +970,7 @@ async def prepare_switch(
                     },
                 )
             elif old:
-                await copy_files(
+                mirror_visible = await copy_files(
                     bot,
                     old,
                     target,
@@ -877,6 +979,7 @@ async def prepare_switch(
                     operation_id,
                     occupied=occupied,
                     capability=capability,
+                    with_state=mirroring,
                 )
             else:
                 await call_agent(
@@ -904,7 +1007,15 @@ async def prepare_switch(
                     await session.commit()
 
                 carried = await copy_sessions(
-                    session, bot, old, target, bot.working_dir, directory, cipher, report
+                    session,
+                    bot,
+                    old,
+                    target,
+                    bot.working_dir,
+                    directory,
+                    cipher,
+                    report,
+                    mirror_visible=mirror_visible,
                 )
             # Reacquire lock before final binding, fail closed on stale operation identity.
             await session.refresh(bot, with_for_update=True)
