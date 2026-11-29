@@ -134,18 +134,15 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	if bound != "" {
 		log.Printf("Resuming opencode session=%s for session_id=%s", bound, req.SessionID)
 	}
-	input := buildInput(&req, model, bound, uploadDir, systemFile)
-	if bound == "" {
-		if forked, ok := forkedInput(&req, model, uploadDir, systemFile); ok {
-			input = forked
-			// The handler takes the gate; one it never took must not keep the
-			// source held.
-			defer func() {
-				if gate := takeForkGate(req.SessionID); gate != nil {
-					gate.done()
-				}
-			}()
-		}
+	input, forked := turnInput(&req, model, bound, uploadDir, systemFile)
+	if forked {
+		// The handler takes the gate; one it never took must not keep the
+		// source held.
+		defer func() {
+			if gate := takeForkGate(req.SessionID); gate != nil {
+				gate.done()
+			}
+		}()
 	}
 
 	chatID := openai.GenerateChatID()

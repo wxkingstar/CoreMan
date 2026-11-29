@@ -2313,3 +2313,72 @@ async def test_opencode_sessions_are_always_moved_the_old_way(db_session, monkey
     assert (agents[target.id].sessions_dir / sid / "opencode_session.txt").read_text() == (
         "ses_abc1234567"
     )
+
+
+async def test_codex_session_whose_binding_was_reaped_on_the_target_is_copied(
+    db_session, monkeypatch, tmp_path
+):
+    """A → B → A：回到 A 时 A 的驱动早已清掉这个会话的绑定（闲置超过有效期），rollout 还在。A 上的
+    恢复会拒绝这份来历不明的 rollout，所以 A 不能报它可用：会话照旧逐个搬，搬完在 A 上绑好。"""
+    from coreman.core.bots.workspace_transfer import copy_sessions
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    bot, a_relay, b_relay, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True, provider="codex"
+    )
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="u1",
+        backend="codex",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    sid, thread = str(info.relay_session_id), str(uuid.uuid4())
+    a, b = agents[a_relay.id], agents[b_relay.id]
+    rollout = f"2026/10/21/rollout-2026-10-21T08-00-00-{thread}.jsonl"
+    (a.codex_sessions_dir() / rollout).parent.mkdir(parents=True)
+    (a.codex_sessions_dir() / rollout).write_text('{"type":"session_meta"}\n' * 10)
+    (a.sessions_dir / sid).mkdir(parents=True)
+    (a.sessions_dir / sid / "codex_thread.txt").write_text(thread)
+    assert node_mirror.mirror(a, bot.working_dir, sid) == "mirrored"
+    # A → B：经镜像带过去；B 上恢复、聊了一轮、镜像回工作目录。
+    first = await copy_sessions(
+        db_session,
+        bot,
+        a_relay,
+        b_relay,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+    assert first == {uuid.UUID(sid)}
+    assert node_mirror.restore(b, bot.working_dir, sid) == "restored"
+    with (b.codex_sessions_dir() / rollout).open("a") as f:
+        f.write('{"type":"turn on b"}\n')
+    assert node_mirror.mirror(b, bot.working_dir, sid) == "mirrored"
+    # A 的驱动清掉了闲置会话的目录（连同绑定），rollout 留着。
+    (a.sessions_dir / sid / "codex_thread.txt").unlink()
+    seen.clear()
+
+    back = await copy_sessions(
+        db_session,
+        bot,
+        b_relay,
+        a_relay,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+
+    assert back == {uuid.UUID(sid)}
+    assert any(op == "session-import" and p["path"] == f"{sid}/codex_thread.txt" for op, p in seen)
+    assert (a.sessions_dir / sid / "codex_thread.txt").read_text() == thread
+    assert (a.codex_sessions_dir() / rollout).read_text() == (
+        b.codex_sessions_dir() / rollout
+    ).read_text()

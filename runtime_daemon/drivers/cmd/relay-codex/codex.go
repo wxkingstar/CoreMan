@@ -71,9 +71,10 @@ type codexInput struct {
 	IsResume  bool              // true = `codex exec resume <thread_id>` pattern
 	ImagePath []string          // images to attach via -i (collected from latest user message)
 	Env       map[string]string // literal env values of project MCP servers
-	// Carried is set on a rebuilt input whose request brought a text
-	// continuation: the earlier context reaches the new thread, so the answer
-	// must not claim the conversation record is gone.
+	// Carried is set on a fresh input whose request brought a text
+	// continuation (no thread bound, or a rebuilt one): the earlier context
+	// reaches the new thread, so the answer must not claim the conversation
+	// record is gone.
 	Carried bool
 }
 
@@ -331,6 +332,26 @@ func flattenForFreshSession(messages []openai.ChatMessage, sessionDir string) (p
 	}
 	prompt = strings.Join(parts, "\n\n")
 	return
+}
+
+// turnInput is the first input for a turn. A bound thread is resumed. With no
+// thread, a fork of another session comes first; otherwise the turn starts a
+// fresh thread, with the platform's text continuation when the request brings
+// one: the platform sends it only for a session it believes was carried over
+// natively, so no thread here means that state did not arrive.
+func turnInput(req *openai.ChatCompletionRequest, model, threadID, sessionDir string) codexInput {
+	input := buildCodexInput(req, model, threadID, sessionDir)
+	if threadID != "" {
+		return input
+	}
+	if forked, ok := forkedInput(req, model, sessionDir); ok {
+		return forked
+	}
+	if req.ResumeFallback != "" {
+		input.Stdin = withResumeFallback(input.Stdin, req.ResumeFallback)
+		input.Carried = true
+	}
+	return input
 }
 
 // newRebuildFresh builds the retry closure used when resuming a codex thread

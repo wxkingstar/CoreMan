@@ -1571,6 +1571,40 @@ def orphan_prefix(a, b, sid):
     return rollout, rel, local
 
 
+@pytest.mark.parametrize(
+    "local", ["fresh", "reaped-binding", "other-binding", "same-binding", "bound-elsewhere"]
+)
+def test_status_leaves_out_what_a_restore_here_would_refuse(codex_pair, local):
+    """available 的意思是「在这里恢复会被接受，或用不着恢复」：恢复会以归属为由拒绝的会话
+    两项都不报，平台照旧逐个搬它。"""
+    a, b = codex_pair
+    sid = str(uuid.uuid4())
+    rollout = codex_session(a, sid)
+    assert state_mirror.mirror(a, "one", sid) == "mirrored"
+    thread = (a.sessions_dir / sid / "codex_thread.txt").read_text()
+    copy = b.codex_sessions_dir() / rollout.relative_to(a.codex_sessions_dir())
+    if local in ("reaped-binding", "same-binding"):
+        # b 上留着这个 thread 的 rollout（驱动清掉了闲置会话的绑定，rollout 还在）。
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(rollout.read_bytes())
+    if local in ("other-binding", "same-binding"):
+        (b.sessions_dir / sid).mkdir(parents=True)
+        value = thread if local == "same-binding" else str(uuid.uuid4())
+        (b.sessions_dir / sid / "codex_thread.txt").write_text(value)
+    if local == "bound-elsewhere":
+        other = str(uuid.uuid4())
+        (b.sessions_dir / other).mkdir(parents=True)
+        (b.sessions_dir / other / "codex_thread.txt").write_text(thread)
+
+    result = state_mirror.status(b, "one", [sid])
+
+    if local in ("fresh", "same-binding"):
+        assert result == {"current": [sid], "available": [sid]}
+    else:
+        assert result == {"current": [], "available": []}
+        assert state_mirror.restore(b, "one", sid) == "none"
+
+
 def test_codex_restore_does_not_attach_to_an_unbound_local_thread(codex_pair, caplog):
     """本机已有这个 thread 的 rollout、却没有哪个会话绑着它（也不是本守护进程恢复到一半留下的）：
     不接长它、不绑上，免得会话读到一份来历不明的记录。"""

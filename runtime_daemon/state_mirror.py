@@ -991,18 +991,65 @@ def local_binding(agent, sid: str, name: str) -> str | None:
         os.close(fd)
 
 
-def bound_elsewhere(agent, sid: str, name: str, value: str) -> bool:
-    """本机还有别的 relay 会话绑着同一个 thread / OpenCode 会话。"""
+def local_bindings(agent, name: str) -> dict[str, str]:
+    """本机各 relay 会话记的这种绑定（会话 → 绑定）：扫一遍驱动会话目录。"""
     try:
         entries = list(os.scandir(agent.sessions_dir))
     except FileNotFoundError:
-        return False
-    return any(
-        entry.name != sid
-        and SESSION_ID.fullmatch(entry.name)
-        and local_binding(agent, entry.name, name) == value
-        for entry in entries
+        return {}
+    found = {}
+    for entry in entries:
+        if SESSION_ID.fullmatch(entry.name):
+            value = local_binding(agent, entry.name, name)
+            if value is not None:
+                found[entry.name] = value
+    return found
+
+
+def bound_elsewhere(
+    agent, sid: str, name: str, value: str, bindings: dict[str, str] | None = None
+) -> bool:
+    """本机还有别的 relay 会话绑着同一个 thread / OpenCode 会话。bindings 是 local_bindings 的结果
+    （一次查很多会话时只扫一遍）；不给就现扫。"""
+    if bindings is None:
+        bindings = local_bindings(agent, name)
+    return any(other != sid and bound == value for other, bound in bindings.items())
+
+
+def binding_conflict(
+    agent,
+    sid: str,
+    name: str,
+    binding: str,
+    local: str | None,
+    bindings: dict[str, str] | None = None,
+) -> str | None:
+    """镜像里的绑定与本机已知的冲突时给出原因（恢复据此拒绝，status 据此不报可用）；
+    不冲突为 None。"""
+    if local is not None and local != binding:
+        return "镜像里的会话绑定与本机的不一致"
+    if bound_elsewhere(agent, sid, name, binding, bindings):
+        return "镜像里的会话绑定属于本机的另一个会话"
+    return None
+
+
+def own_intent(intent: dict | None, binding: str, rollout: str | None, lists_binding: bool) -> bool:
+    """驱动会话目录里的记录是本守护进程这次要恢复的那个 thread 与 rollout 留下的。"""
+    return (
+        intent is not None
+        and lists_binding
+        and rollout is not None
+        and intent["thread"] == binding
+        and intent["rollout"] == rollout
     )
+
+
+def unclaimed_rollout(
+    exists: bool, intent: dict | None, binding: str, rollout: str | None, lists_binding: bool
+) -> bool:
+    """（本机没有这个会话的绑定时）本机已有这个 thread 的 rollout，却不是本守护进程恢复到一半
+    留下的：来历不明，恢复不接长它、不绑上。"""
+    return exists and not own_intent(intent, binding, rollout, lists_binding)
 
 
 def mirror_binding(folder: int, sid: str, name: str, pattern) -> tuple[str, bytes]:
@@ -1222,14 +1269,16 @@ def opencode_known(agent, session: str) -> bool | None:
         shutil.rmtree(folder, ignore_errors=True)
 
 
-def read_intent(agent, sid: str) -> dict | None:
-    """驱动会话目录里记的「Codex 恢复做到一半」；没有或不像样为 None（不像样的会被删掉）。"""
+def read_intent(agent, sid: str, *, drop: bool = True) -> dict | None:
+    """驱动会话目录里记的「Codex 恢复做到一半」；没有或不像样为 None（drop 时不像样的会被删掉，
+    只查询的 status 不删）。"""
     try:
         fd = open_native(agent.sessions_dir, (sid, INTENT))
     except FileNotFoundError:
         return None
     except OSError:
-        drop_intent(agent, sid)
+        if drop:
+            drop_intent(agent, sid)
         return None
     try:
         record = json.loads(read_upto(fd, 4096))
@@ -1245,7 +1294,8 @@ def read_intent(agent, sid: str) -> dict | None:
         or isinstance(record["size"], bool)
         or record["size"] <= 0
     ):
-        drop_intent(agent, sid)
+        if drop:
+            drop_intent(agent, sid)
         return None
     return record
 
@@ -1413,10 +1463,9 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
         binding, raw_binding = mirror_binding(folder, sid, binding_name, OPENCODE_SESSION)
     if binding_name:
         local = local_binding(agent, sid, binding_name)
-        if local is not None and local != binding:
-            raise Refused("镜像里的会话绑定与本机的不一致")
-        if bound_elsewhere(agent, sid, binding_name, binding):
-            raise Refused("镜像里的会话绑定属于本机的另一个会话")
+        conflict = binding_conflict(agent, sid, binding_name, binding, local)
+        if conflict is not None:
+            raise Refused(conflict)
         if (
             agent.provider == "opencode"
             and local == binding
@@ -1513,13 +1562,8 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
     elif agent.provider == "codex":
         intent = read_intent(agent, sid)
         rollout = next((step for step in plan if step.area == "codex"), None)
-        ours = (
-            intent is not None
-            and bind is not None
-            and rollout is not None
-            and intent["thread"] == binding
-            and intent["rollout"] == "/".join(rollout.parts)
-        )
+        rollout_rel = None if rollout is None else "/".join(rollout.parts)
+        ours = own_intent(intent, binding, rollout_rel, bind is not None)
         if intent is not None:
             if (
                 ours
@@ -1534,9 +1578,9 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
                 return "restored"
             # 接着恢复的话下面会重新写一份。
             drop_intent(agent, sid)
-        if rollout is not None and rollout.exists and not ours:
-            # 本机已有这个 thread 的 rollout，却没有会话绑着它，也不是本守护进程恢复到一半留下的：
-            # 来历不明，不接长、不绑上。
+        if unclaimed_rollout(
+            rollout is not None and rollout.exists, intent, binding, rollout_rel, bind is not None
+        ):
             raise Refused("这个 thread 在本机已有记录，却没有绑定")
     if not plan or not behind:
         return "none"
@@ -1811,7 +1855,9 @@ def open_transfer_file(workspace: Path, rel: str):
 def status(agent, working_dir: str, sids: list[str]) -> dict:
     """这些会话的镜像情况。会话列表不像样（不是列表、超过 500 个、有不是 uuid 的）时两项都为空。
 
-    available：这个目录里有完整的镜像（有清单、没有未落好的一轮）。
+    available：这个目录里有完整的镜像（有清单、没有未落好的一轮），并且在这里恢复会被接受或用不着
+    恢复：恢复会以归属为由拒绝的（镜像里的绑定与本机的冲突、Codex 本机已有这个 thread 来历不明的
+    rollout）两项都不报，平台照旧逐个搬它。
     current：在此之上，镜像与本机的原生文件一致、镜像文件本身也完好（换机时会被带走），换走时不用再
     逐个搬会话文件；本机没有这个会话的原生文件时，完好的镜像就算 current。OpenCode 的会话从不算
     current。available 只看清单与 turn.open：它不代表镜像文件完好，平台只据 current 行事（目标节点的
@@ -1832,6 +1878,15 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
         workspace = agent.workspace(working_dir)
     except (OSError, OperationError):
         return result
+    # 别的会话的绑定每次查询只扫一遍；扫不了时恢复也会拒绝，一个都不报。
+    try:
+        bindings = (
+            local_bindings(agent, BINDINGS[agent.provider][0])
+            if agent.provider in BINDINGS and agent.sessions_dir is not None
+            else None
+        )
+    except OSError:
+        return result
     for sid in sids:
         try:
             folder = open_session(workspace, agent.provider, sid)
@@ -1841,6 +1896,11 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
             manifest = read_manifest(folder)
             mark = read_mark(folder)
             intact = transferable(folder, agent.provider, sid)
+            refused = (
+                manifest is not None
+                and bindings is not None
+                and refused_here(agent, working_dir, sid, folder, manifest, bindings)
+            )
         finally:
             os.close(folder)
         if (
@@ -1848,6 +1908,7 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
             or mark is not None
             or manifest.get("provider") != agent.provider
             or manifest.get("session") != sid
+            or refused
         ):
             continue
         available.append(sid)
@@ -1887,6 +1948,45 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
         if intact and native == listed:
             current.append(sid)
     return result
+
+
+BINDINGS = {
+    "codex": ("codex_thread.txt", SESSION_ID),
+    "opencode": ("opencode_session.txt", OPENCODE_SESSION),
+}
+
+
+def refused_here(agent, working_dir: str, sid: str, folder: int, manifest: dict, bindings) -> bool:
+    """在这里恢复会以归属为由被拒绝（与 restore_from 用同样的判断）：镜像里的绑定不像样、与本机
+    已知的冲突，或 Codex 本机已有这个 thread 的来历不明的 rollout。只做几次打开与小读取。"""
+    if agent.provider not in BINDINGS:
+        return False
+    name, pattern = BINDINGS[agent.provider]
+    try:
+        binding, _raw = mirror_binding(folder, sid, name, pattern)
+    except (OSError, ValueError):
+        return True
+    local = local_binding(agent, sid, name)
+    if binding_conflict(agent, sid, name, binding, local, bindings) is not None:
+        return True
+    if agent.provider != "codex" or local is not None:
+        return False
+    rollouts = [item["path"] for item in manifest["files"] if item["area"] == "codex"]
+    if len(rollouts) != 1:
+        return False
+    lists_binding = any(
+        item["area"] == "relay" and item["path"] == f"{sid}/{name}" for item in manifest["files"]
+    )
+    try:
+        base, parts = native_base(agent, working_dir, "codex", rollouts[0])
+        fd = local_file(base, parts)
+    except (OSError, OperationError, ValueError):
+        return True
+    if fd is not None:
+        os.close(fd)
+    return unclaimed_rollout(
+        fd is not None, read_intent(agent, sid, drop=False), binding, "/".join(parts), lists_binding
+    )
 
 
 def idle_since(folder: int) -> float:

@@ -119,3 +119,42 @@ func TestUsageMeterReadsBaselineReplacedOnDisk(t *testing.T) {
 		t.Fatalf("turn = (%d, %d), want (100, 10)", in, out)
 	}
 }
+
+// A session the platform believes was carried natively but with no thread on
+// this node starts a fresh thread with the platform's text continuation.
+func TestFreshTurnWithoutThreadCarriesResumeFallback(t *testing.T) {
+	withSessionState(t)
+	req := &openai.ChatCompletionRequest{
+		SessionID:      "s1",
+		Messages:       []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		ResumeFallback: "- carried",
+	}
+	input := turnInput(req, "m", "", "")
+	if input.IsResume || !strings.Contains(input.Stdin, "- carried") || !input.Carried {
+		t.Fatalf("resume=%v carried=%v stdin=%q", input.IsResume, input.Carried, input.Stdin)
+	}
+
+	plain := *req
+	plain.ResumeFallback = ""
+	if got := turnInput(&plain, "m", "", ""); got.Carried || got.Stdin != buildCodexInput(&plain, "m", "", "").Stdin {
+		t.Errorf("an ordinary new conversation is unchanged: carried=%v stdin=%q", got.Carried, got.Stdin)
+	}
+
+	// A bound thread resumes; the continuation is used only if the resume fails.
+	resumed := turnInput(req, "m", "thread-1", "")
+	if !resumed.IsResume || strings.Contains(resumed.Stdin, "- carried") || resumed.Carried {
+		t.Errorf("resume=%v carried=%v stdin=%q", resumed.IsResume, resumed.Carried, resumed.Stdin)
+	}
+}
+
+func TestForkTakesPrecedenceOverTheResumeFallback(t *testing.T) {
+	withSessionState(t)
+	stubFork(t, "forked-thread", nil)
+	if err := threads.Set("main", "main-thread"); err != nil {
+		t.Fatal(err)
+	}
+	input := turnInput(forkRequest(), "m", "", "")
+	if !input.IsResume || strings.Contains(input.Stdin, "carried") || input.Carried {
+		t.Fatalf("resume=%v carried=%v stdin=%q", input.IsResume, input.Carried, input.Stdin)
+	}
+}

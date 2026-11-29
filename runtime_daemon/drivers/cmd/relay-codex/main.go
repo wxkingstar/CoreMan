@@ -134,12 +134,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		log.Printf("Resuming codex thread_id=%s for session_id=%s", threadID, req.SessionID)
 	}
 
-	input := buildCodexInput(&req, model, threadID, sessionDir)
-	if threadID == "" {
-		if forked, ok := forkedInput(&req, model, sessionDir); ok {
-			input = forked
-		}
-	}
+	input := turnInput(&req, model, threadID, sessionDir)
 
 	chatID := openai.GenerateChatID()
 	created := time.Now().Unix()

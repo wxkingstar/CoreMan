@@ -177,3 +177,43 @@ func TestForkWaitEndsWithTheClient(t *testing.T) {
 		t.Error("the fork must not run after the client left")
 	}
 }
+
+// A session the platform believes was carried natively but with no opencode
+// session bound on this node starts fresh with the platform's text continuation.
+func TestFreshTurnWithoutBindingCarriesResumeFallback(t *testing.T) {
+	withSessionState(t)
+	req := &openai.ChatCompletionRequest{
+		SessionID:      "s1",
+		Messages:       []openai.ChatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		ResumeFallback: "- carried",
+	}
+	input, forked := turnInput(req, "m", "", "", "")
+	if forked || input.IsResume || !strings.Contains(input.Stdin, "- carried") || !input.Carried {
+		t.Fatalf("forked=%v resume=%v carried=%v stdin=%q", forked, input.IsResume, input.Carried, input.Stdin)
+	}
+
+	plain := *req
+	plain.ResumeFallback = ""
+	got, _ := turnInput(&plain, "m", "", "", "")
+	if got.Carried || got.Stdin != buildInput(&plain, "m", "", "", "").Stdin {
+		t.Errorf("an ordinary new conversation is unchanged: carried=%v stdin=%q", got.Carried, got.Stdin)
+	}
+
+	// A bound session resumes; the continuation is used only if the resume fails.
+	resumed, _ := turnInput(req, "m", "ses_bound", "", "")
+	if !resumed.IsResume || strings.Contains(resumed.Stdin, "- carried") || resumed.Carried {
+		t.Errorf("resume=%v carried=%v stdin=%q", resumed.IsResume, resumed.Carried, resumed.Stdin)
+	}
+}
+
+func TestForkTakesPrecedenceOverTheResumeFallback(t *testing.T) {
+	withSessionState(t)
+	if err := bindings.Set("main", "ses_main"); err != nil {
+		t.Fatal(err)
+	}
+	input, forked := turnInput(forkRequest(), "m", "", "", "")
+	defer takeForkGate("topic").done()
+	if !forked || !input.IsResume || strings.Contains(input.Stdin, "[group context]") || input.Carried {
+		t.Fatalf("forked=%v resume=%v carried=%v stdin=%q", forked, input.IsResume, input.Carried, input.Stdin)
+	}
+}

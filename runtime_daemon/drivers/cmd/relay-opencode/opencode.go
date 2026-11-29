@@ -124,9 +124,10 @@ type opencodeInput struct {
 	Session  string            // the opencode session being continued
 	Files    []string          // attachments passed with -f
 	Env      map[string]string // OPENCODE_CONFIG_CONTENT and project MCP literals
-	// Carried is set on a rebuilt input whose request brought a text
-	// continuation: the earlier context reaches the new session, so the answer
-	// must not claim the conversation record is gone.
+	// Carried is set on a fresh input whose request brought a text
+	// continuation (no session bound, or a rebuilt one): the earlier context
+	// reaches the new session, so the answer must not claim the conversation
+	// record is gone.
 	Carried bool
 }
 
@@ -262,6 +263,27 @@ func flattenForFreshSession(messages []openai.ChatMessage, uploadDir string) (pr
 		}
 	}
 	return strings.Join(parts, "\n\n"), files
+}
+
+// turnInput is the first input for a turn and whether it is a fork. A bound
+// session is resumed. With no binding, a fork of another session comes first;
+// otherwise the turn starts a fresh session, with the platform's text
+// continuation when the request brings one: the platform sends it only for a
+// session it believes was carried over natively, so no binding here means that
+// state did not arrive.
+func turnInput(req *openai.ChatCompletionRequest, model, bound, uploadDir, systemFile string) (opencodeInput, bool) {
+	input := buildInput(req, model, bound, uploadDir, systemFile)
+	if bound != "" {
+		return input, false
+	}
+	if forked, ok := forkedInput(req, model, uploadDir, systemFile); ok {
+		return forked, true
+	}
+	if req.ResumeFallback != "" {
+		input.Stdin = withResumeFallback(input.Stdin, req.ResumeFallback)
+		input.Carried = true
+	}
+	return input, false
 }
 
 // newRebuildFresh builds the retry used when the bound opencode session no
