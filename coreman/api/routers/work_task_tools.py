@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.api import mcp_rpc
 from coreman.api.deps import get_session
 from coreman.api.errors import ApiError
+from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, WorkTask
 from coreman.core.work_tasks import agent_tools, tools
@@ -70,7 +71,9 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     if method in ("ping", "tools/list"):
         if params:
             return mcp_rpc.error(rid, -32602, "Invalid params")
-        listed = tools.definitions(private=private) + (agent_tools.definitions() if current else [])
+        listed = tools.definitions(private=private, assistant=is_assistant(bot)) + (
+            agent_tools.definitions() if current else []
+        )
         result = {} if method == "ping" else {"tools": listed}
     elif method == "tools/call":
         if (

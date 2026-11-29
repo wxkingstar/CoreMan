@@ -4,6 +4,7 @@
 令牌放在 `BOT_TOKEN_COREMAN_TASKS`，不用改运行时驱动。令牌里是这一轮的队列任务 id、执行员工、
 触发人（对话里叫它的人或定时任务的执行人）、轮次类型，以及这一轮是不是私聊（含单人群）。
 私聊的对话回合另有 `find_assignees`、`create_task`：建任务要先经私聊里的人在确认卡上点确认。
+个人助理不接任务，只在所有者和它的私聊里有这两个工具。
 见 docs/superpowers/specs/2026-11-25-company-task-platform.md §5.1、§6，
 docs/superpowers/specs/2026-11-29-private-chat-create-task.md。
 """
@@ -19,6 +20,7 @@ from typing import Any
 from sqlalchemy import and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.assistants.records import is_assistant
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, Task, User, WorkTask
 from coreman.core.work_tasks import agent_tools, chat_create, execute, markdown, view
@@ -60,6 +62,14 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
 - If start_task fails, relay the reason as given; do not start the work here instead.
 - You cannot assign or cancel tasks from a conversation; people do that on the task page.
 - Every member can see every task.
+"""
+# 个人助理：它不接任务，只能替所有者提议建任务（接在 PRIVATE_POLICY 前面）。
+ASSISTANT_POLICY = """
+# Tasks
+The CoreMan task platform (codes like T-12) tracks work between colleagues and AI employees, and
+every member can see every task. You do not take tasks; you can only propose one for your owner.
+Create a platform task only for work someone else should do and that needs visible follow-up;
+your owner's own to-dos and reminders stay in your follow-ups.
 """
 # 私聊（含单人群）的对话回合另加：可以提议建任务，由私聊里的人在确认卡上点确认。
 PRIVATE_POLICY = """
@@ -230,8 +240,10 @@ def read_capability(cipher: Cipher, token: str, *, now: float | None = None) -> 
     )
 
 
-def definitions(*, private: bool = False) -> list[dict[str, Any]]:
-    described = {**DESCRIPTIONS, **(PRIVATE_DESCRIPTIONS if private else {})}
+def definitions(*, private: bool = False, assistant: bool = False) -> list[dict[str, Any]]:
+    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。"""
+    base = {} if assistant else DESCRIPTIONS
+    described = {**base, **(PRIVATE_DESCRIPTIONS if private else {})}
     return [
         {"name": name, "description": text, "inputSchema": SCHEMAS[name]}
         for name, text in described.items()
@@ -410,6 +422,8 @@ async def invoke(
     session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
 ) -> dict[str, Any] | str:
     """工具结果：多数是 JSON 对象；get_task 直接回纯文本，省得 Markdown 被转义成一行。"""
+    if is_assistant(bot) and name not in PRIVATE_NAMES:
+        return {"error": "assistant", "stop": True, "message": "个人助理不接任务"}
     if name == "list_my_tasks":
         return await list_my_tasks(session, bot, args)
     if name == "start_task":
@@ -436,6 +450,8 @@ async def _private_tool(
     actor = await session.get(User, capability.actor_id) if capability.actor_id else None
     if actor is None or actor.status != "active":
         return {"error": "actor_unknown", "stop": True, "message": "认不出私聊里的是哪位成员"}
+    if is_assistant(bot) and actor.id != bot.owner_id:
+        return {"error": "not_owner", "stop": True, "message": "只有所有者本人能让助理建任务"}
     if name == "find_assignees":
         return await agent_tools.candidates(
             session,

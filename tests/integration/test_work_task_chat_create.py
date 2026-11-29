@@ -5,7 +5,8 @@ from __future__ import annotations
 import uuid
 from types import SimpleNamespace
 
-from sqlalchemy import select
+import pytest
+from sqlalchemy import select, text
 
 from coreman.core.bus import tasks
 from coreman.core.db.models import (
@@ -17,8 +18,9 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
 )
-from coreman.core.work_tasks import cards, chat_create, service
+from coreman.core.work_tasks import cards, chat_create, service, tools
 from coreman.runtime.worker import work_task_create_cards
+from tests.integration.approval_helpers import assistant_turn
 from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
@@ -210,3 +212,65 @@ async def test_cancel_and_ai_assignee_waits_for_a_start(db_session):
         )
     )
     assert note is not None and note.bot_id == bot.id
+
+
+@pytest.mark.usefixtures("assistant_master", "runtime_settings")
+async def test_an_assistant_proposes_for_its_owner_only_and_keeps_the_draft_sealed(db_session):
+    bot, owner, scope = await assistant_turn(db_session)
+    turn = scope.task
+    bob = await _person(db_session, "bob")
+    await db_session.commit()
+    cap = tools.Capability(turn.id, bot.id, owner.id, "chat", private=True)
+
+    # 不接任务：只列、只能调建任务的那两个。
+    assert {t["name"] for t in tools.definitions(private=True, assistant=True)} == {
+        "find_assignees",
+        "create_task",
+    }
+    refused = await tools.invoke(db_session, cap, bot, "list_my_tasks", {})
+    assert refused["error"] == "assistant"
+    found = await tools.invoke(db_session, cap, bot, "find_assignees", {"query": "bob"})
+    assert found["people"][0]["id"] == str(bob.id) and found["ai_employees"] == []
+    # 不是所有者：不能让助理建。
+    other = tools.Capability(turn.id, bot.id, bob.id, "chat", private=True)
+    assert (await tools.invoke(db_session, other, bot, "create_task", _args("human", bob.id)))[
+        "error"
+    ] == "not_owner"
+
+    result = await tools.invoke(db_session, cap, bot, "create_task", _args("human", bob.id))
+    assert result["status"] == "pending_confirmation"
+    await db_session.commit()
+    # 暂存的草稿按助理的规则加密存放，只有 user_id 留明文。
+    raw = (await db_session.execute(text("SELECT state::text FROM interaction_states"))).scalar()
+    assert "核对商城促销" not in raw and str(owner.id) in raw
+    state = await db_session.scalar(select(InteractionState))
+
+    inbound = InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id=f"action:{uuid.uuid4()}",
+        kind="card_action",
+        chat_type="single",
+        chat_id="oc_assistant",
+        sender_platform_user_id="zhangsan",
+        payload={},
+        reply_context={"chat_id": "oc_assistant", "message_id": "om_card"},
+    )
+    db_session.add(inbound)
+    await db_session.flush()
+    ctx = SimpleNamespace(
+        public_base_url=BASE,
+        task=SimpleNamespace(kind="card_action", status="running", cancel_requested_at=None),
+    )
+    action = {
+        "task_id": f"personal:{turn.id}",
+        "event_key": chat_create.CARD_EVENT,
+        "level": f"confirm:{state.id}",
+    }
+    assert await work_task_create_cards.handle(db_session, ctx, bot, inbound, action) == (
+        "work_task_created"
+    )
+    await db_session.commit()
+    row = await db_session.scalar(select(WorkTask))
+    assert row.title == "核对商城促销" and row.origin_bot_id == bot.id
+    assert row.principal_user_id == owner.id and row.assignee_user_id == bob.id

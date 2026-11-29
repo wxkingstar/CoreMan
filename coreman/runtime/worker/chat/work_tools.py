@@ -1,6 +1,7 @@
 """把任务工具挂进这一轮：借业务系统 MCP 的通用挂载，服务名 `system_coreman_tasks`。
 
-只挂给能挂载 MCP 系统的运行时（节点声明了 `system_mcp_v1`）上的飞书员工；个人助理不接任务。
+只挂给能挂载 MCP 系统的运行时（节点声明了 `system_mcp_v1`）上的飞书员工。个人助理不接任务，
+只在所有者和它的私聊里挂建任务的那两个工具（端点按员工类型只列这两个）。
 """
 
 from __future__ import annotations
@@ -28,7 +29,7 @@ def mount(
     private: bool = False,
 ) -> bool:
     """在 env 里加上任务工具的挂载；挂不了时返回 False（不改 env）。"""
-    if not mcp_supported or bot.platform != "feishu" or is_assistant(bot):
+    if not mcp_supported or bot.platform != "feishu" or (is_assistant(bot) and not private):
         return False
     mounts = [
         m
