@@ -293,7 +293,9 @@ async def test_opencode_seats_count_as_usable_until_they_hit_the_limit(
     ]
 
 
-async def test_antigravity_is_its_own_backend_with_a_single_seat(db_session: AsyncSession) -> None:
+async def test_antigravity_is_its_own_backend_and_its_seats_are_never_chosen(
+    db_session: AsyncSession,
+) -> None:
     bot, relay, _ = await seed_bot(db_session)
     node = await home(
         db_session,
@@ -312,15 +314,48 @@ async def test_antigravity_is_its_own_backend_with_a_single_seat(db_session: Asy
     )
     await db_session.commit()
     plan = await plan_switch(db_session, bot, datetime.now(UTC))
-    assert [(c.tier, c.provider, c.relay_id, c.lossy, c.used) for c in plan] == [
-        (4, "antigravity", here.id, True, 40.0)
+    assert [(c.tier, c.kind, c.provider, c.relay_id, c.lossy, c.used) for c in plan] == [
+        (4, "relay", "antigravity", here.id, True, 40.0)
     ]
-    # 员工本来就在 Antigravity 上：它只有默认席位，没有第 1 层；别的底座都是跨底座。
+    # 员工本来就在 Antigravity 上，本机只有默认席位：没有第 1 层；别的底座都是跨底座。
     bot.relay_server_id, bot.model = here.id, "antigravity/demo"
     await db_session.commit()
     plan = await plan_switch(db_session, bot, datetime.now(UTC))
     assert [(c.tier, c.kind, c.provider, c.relay_id) for c in plan] == [
         (4, "relay", "claude", relay.id)
+    ]
+    # 本机的 Antigravity 有两个已登录的席位，另一台机器上还有一个有余量的 Antigravity：
+    # 换席位要对调正在跑的对话也在用的令牌文件，所以自动切换从不选它的席位，只换去别的实例。
+    node.capabilities = {
+        **node.capabilities,
+        "antigravity": backend(
+            seat("default", "g@example.com", active=True), seat(S1, "h@example.com")
+        ),
+    }
+    far = await other_relay(
+        db_session,
+        "node-3",
+        "antigravity",
+        capabilities={"antigravity": backend(seat("default", "k@example.com", active=True))},
+    )
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [(c.tier, c.kind, c.provider, c.relay_id) for c in plan] == [
+        (3, "relay", "antigravity", far.id),
+        (4, "relay", "claude", relay.id),
+    ]
+    assert await plan_switch(db_session, bot, datetime.now(UTC), setting="seat_only") == []
+    # 同样两个席位的 Codex 照常有第 1 层。
+    node.capabilities = {
+        **node.capabilities,
+        "codex": backend(seat("default", "c@example.com", active=True), seat(S2, "d@example.com")),
+    }
+    codex = await other_relay(db_session, "node-1", "codex", node=node)
+    bot.relay_server_id, bot.model = codex.id, "codex/demo"
+    await db_session.commit()
+    plan = await plan_switch(db_session, bot, datetime.now(UTC))
+    assert [(c.tier, c.kind, c.provider, c.seat_id) for c in plan if c.kind == "seat"] == [
+        (1, "seat", "codex", S2)
     ]
 
 
