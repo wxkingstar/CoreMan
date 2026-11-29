@@ -359,6 +359,7 @@ coreman teams list
 coreman teams show sales
 coreman teams create sales --name 销售部 [--name-en Sales]
 coreman teams set sales --name 销售中心 --enabled off
+coreman teams set sales --default on    # 新成员默认团队：同步新建的成员没命中归属规则时归入，只能有一个
 coreman teams members sales
 coreman teams rule-add sales /公司/销售 [--platform feishu]   # 部门路径包含该文本的成员同步时归入本团队
 coreman teams rule-remove sales /公司/销售
