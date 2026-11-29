@@ -28,6 +28,7 @@ import os
 import re
 import shutil
 import stat
+import unicodedata
 from pathlib import PurePosixPath
 
 from .workspace import (
@@ -134,6 +135,39 @@ def open_root(ws):
         os.close(root)
         raise ws.error(NO_BASELINE)
     return root
+
+
+def folding(root):
+    """本目录所在的盘是不是不分大小写（macOS 默认的 APFS、HFS+）：换个大小写去找所有权标记，
+    找得到就是。这样的盘也当作不区分 Unicode 的写法（NFC / NFD），不去猜。"""
+    try:
+        os.stat(MARKER.swapcase(), dir_fd=root, follow_symlinks=False)
+    except OSError:
+        return False
+    return True
+
+
+def fold(name):
+    """在不分大小写的盘上，一个相对路径实际指到的名字：逐级 NFC 再 casefold。"""
+    return "/".join(unicodedata.normalize("NFC", part).casefold() for part in name.split("/"))
+
+
+def check_folded(ws, names, state, *, distinct):
+    """不分大小写的盘：每个名字按折叠后的写法再过一遍同样的规则（归不归这里管、平台保留的
+    `.coreman-*`、凭据名、排除的目录），distinct 时折叠后还不能与另一个名字撞上（含一个是另一个
+    的上级目录）。有一个不合格整遍不做，平台改走整包复制。"""
+    seen = set()
+    for name in names:
+        folded = fold(name)
+        if not managed(folded, state) or secret_name(folded) != secret_name(name):
+            raise ws.error("该文件路径不允许访问")
+        if distinct and folded in seen:
+            raise ws.error("迁移清单路径冲突")
+        seen.add(folded)
+    if distinct:
+        for folded in seen:
+            if any(str(p) in seen for p in PurePosixPath(folded).parents if str(p) != "."):
+                raise ws.error("迁移清单目录冲突")
 
 
 def open_parent(root, parts, *, create=False, private=False):
@@ -269,6 +303,9 @@ def plan(ws):
     parents = {str(p) for name in wanted for p in PurePosixPath(name).parents if str(p) != "."}
     root = open_root(ws)
     try:
+        folds = folding(root)
+        if folds:
+            check_folded(ws, wanted, final, distinct=True)
         have, folders = tree(ws, root, wanted, final)
     finally:
         os.close(root)
@@ -311,6 +348,8 @@ def plan(ws):
             or not secret_name(name)
         ):
             remove.append(name)
+    if folds:
+        check_folded(ws, remove, final, distinct=False)
     if not stage.exists():
         sweep_stages(ws.root.parent)
     # 同一个迁移标识重来一遍：上一次的半截不要。
@@ -503,6 +542,10 @@ def apply(ws):
     links = [entry for entry in entries if "link" in entry]
     root = open_root(ws)
     try:
+        if folding(root):
+            # 动手之前：落的、删的名字按折叠后的写法再查一遍。
+            check_folded(ws, placed, final, distinct=True)
+            check_folded(ws, plan_record["remove"], final, distinct=False)
         if doomed or ready or links:
             mark_syncing(ws, root)
         removed = sum(1 for parts in doomed if discard(root, parts))

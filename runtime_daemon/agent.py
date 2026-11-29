@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -370,20 +371,58 @@ class Agent:
                     return target
                 raise OperationError("Claude 记忆目录已链接到别处，请核对后处理")
             if legacy.is_dir():
-                for path in legacy.glob("*.md"):
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    dest = target / path.name
-                    newer = path.stat().st_mtime > dest.stat().st_mtime if dest.exists() else True
-                    if newer and not (dest.is_file() and dest.read_bytes() == path.read_bytes()):
-                        atomic_write(dest, path.read_text(encoding="utf-8"))
-                        os.utime(dest, (path.stat().st_atime, path.stat().st_mtime))
+                self.merge_legacy_memory(legacy, target)
                 legacy.rename(legacy.with_name(f"memory.migrated-{int(time.time())}"))
             elif legacy.exists():
                 raise OperationError("Claude 记忆目录位置被文件占用，请核对后处理")
             legacy.parent.mkdir(parents=True, exist_ok=True)
             legacy.symlink_to(target, target_is_directory=True)
             return target
+
+    def merge_legacy_memory(self, legacy: Path, target: Path) -> None:
+        """Claude 原来记忆目录里的 *.md 合并进中立记忆目录（较新的才覆盖，内容一样的不动）。
+
+        中立记忆目录在工作目录里，员工写得到：经不跟随链接打开的目录描述符读写，文件不在管道上
+        等，写是同目录临时文件再改名（0600，修改时间照原文件）。
+        """
+        from .workspace import (
+            NOFOLLOW_DIR,
+            TEXT_LIMIT,
+            as_text,
+            entry_at,
+            read_regular_at,
+            read_small,
+            replace_at,
+        )
+
+        try:
+            folder = os.open(target, NOFOLLOW_DIR)
+        except OSError as exc:
+            raise OperationError("记忆目录不能是链接或文件") from exc
+        try:
+            for path in legacy.glob("*.md"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                raw = read_small(path, TEXT_LIMIT)
+                if raw is None:
+                    continue
+                source = path.stat()
+                dest = entry_at(folder, path.name)
+                newer = source.st_mtime > dest.st_mtime if dest is not None else True
+                if not newer:
+                    continue
+                if dest is not None and stat.S_ISREG(dest.st_mode):
+                    if read_regular_at(folder, path.name) == raw:
+                        continue
+                replace_at(
+                    folder,
+                    path.name,
+                    as_text(raw, "utf-8").encode("utf-8"),
+                    mode=0o600,
+                    times=(source.st_atime, source.st_mtime),
+                )
+        finally:
+            os.close(folder)
 
     def codex_sessions_dir(self) -> Path:
         """Codex 存 thread 记录的目录；驱动与 Codex CLI 继承守护进程的环境，同样认 CODEX_HOME。"""

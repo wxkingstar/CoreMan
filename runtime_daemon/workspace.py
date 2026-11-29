@@ -7,6 +7,7 @@ import configparser
 import contextlib
 import errno
 import hashlib
+import io
 import json
 import os
 import re
@@ -99,6 +100,11 @@ def read_small(path, limit=MARKER_LIMIT):
         fd = os.open(path, flags)
     except OSError:
         return None
+    return read_open(fd, limit)
+
+
+def read_open(fd, limit):
+    """read_small 打开之后的那一半：核对同一个描述符，读完关掉。"""
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
@@ -116,6 +122,16 @@ def read_small(path, limit=MARKER_LIMIT):
         return None
     finally:
         os.close(fd)
+
+
+def read_small_at(parent, name, limit=MARKER_LIMIT):
+    """read_small 的目录描述符版本：parent 下的 name，规则相同。"""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return None
+    return read_open(fd, limit)
 
 
 def marker_data(root):
@@ -485,6 +501,144 @@ def raise_walk_error(exc):
     raise exc
 
 
+# 初始化时读的指令文件、Git 排除配置最多这么大（正常的不过几 KB）；更大的当作读不了。
+TEXT_LIMIT = 16 * 1024 * 1024
+# .claude/skills 里逐个技能的链接最多认这么多个，更多的原样保留。
+MAX_SKILL_LINKS = 10000
+
+
+@contextlib.contextmanager
+def directory_fd(directory):
+    """调用方给的目录（路径由守护进程定，不是员工写的）的描述符；不在时给 None。目录里的每一步
+    再从它逐级不跟随链接打开。"""
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        yield None
+        return
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def entry_at(parent, name):
+    """parent 下 name 本身的 lstat（不跟随链接）；不在返回 None。"""
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def link_at(parent, name):
+    """parent 下的 name 是链接时返回它的指向，否则 None。"""
+    entry = entry_at(parent, name)
+    if entry is None or not stat.S_ISLNK(entry.st_mode):
+        return None
+    return os.readlink(name, dir_fd=parent)
+
+
+def open_dir_or_none(parent, name):
+    """parent 下的真实目录（不跟随链接）；不在、是链接或不是目录返回 None。"""
+    try:
+        return os.open(name, NOFOLLOW_DIR, dir_fd=parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+
+
+def read_regular_at(parent, name, limit=TEXT_LIMIT):
+    """parent 下一个普通文件的全部内容（不跟随链接、不在管道上等、不超过 limit）。
+    不是普通文件、超过上限都抛 OSError。"""
+    fd, info = open_regular_at(parent, name)
+    try:
+        if info.st_size > limit:
+            raise OSError(errno.EFBIG, "file too large")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(CHUNK, limit + 1 - total))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, "file too large")
+    finally:
+        os.close(fd)
+
+
+def same_content(parent, first, second):
+    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件抛 OSError。"""
+    a, a_info = open_regular_at(parent, first)
+    try:
+        b, b_info = open_regular_at(parent, second)
+        try:
+            if a_info.st_size != b_info.st_size:
+                return False
+            while True:
+                left, right = os.read(a, CHUNK), os.read(b, CHUNK)
+                if left != right:
+                    return False
+                if not left:
+                    return True
+        finally:
+            os.close(b)
+    finally:
+        os.close(a)
+
+
+def as_text(raw, encoding="locale"):
+    """与 Path.read_text() 一样解码：默认用本机编码，换行统一成 \\n。"""
+    return io.TextIOWrapper(io.BytesIO(raw), encoding=encoding).read()
+
+
+def replace_at(parent, name, raw, *, mode=None, times=None):
+    """parent 下原子替换 name 的内容（同目录里建临时文件再改名）：name 上是链接时换掉的是链接
+    本身，不跟过去写。
+
+    不给 mode 时与 replace_file 一样：保留原文件（普通文件）的权限和属组，新文件按 umask 取权限。
+    给了 mode 就用它；times 是 (atime, mtime)，写好后设在临时文件上。
+    """
+    temporary = f".coreman-tmp-{os.urandom(8).hex()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    fd = os.open(temporary, flags, 0o666, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+            else:
+                existing = entry_at(parent, name)
+                if existing is not None and stat.S_ISREG(existing.st_mode):
+                    os.fchmod(f.fileno(), stat.S_IMODE(existing.st_mode))
+                    try:
+                        os.fchown(f.fileno(), -1, existing.st_gid)
+                    except PermissionError:
+                        pass
+            if times is not None:
+                os.utime(f.fileno(), times)
+        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except OSError:
+            pass
+        raise
+
+
+def scan_dir(fd):
+    """逐项列目录描述符下的条目（不一次性全读进来）。"""
+    entries = os.scandir(fd)
+    try:
+        yield from entries
+    finally:
+        entries.close()
+
+
 class HashingReader:
     """打包时边读边算哈希：打进包里的字节必须正是导出清单记下的那份。"""
 
@@ -594,32 +748,114 @@ def git_exclude_file(directory):
 
 
 def remove_legacy_instruction_excludes(directory):
-    current = git_exclude_file(directory)
-    if current.is_file():
-        previous = current.read_text()
+    with directory_fd(directory) as root:
+        if root is not None:
+            remove_legacy_instruction_excludes_at(root)
+
+
+def remove_legacy_instruction_excludes_at(root):
+    """去掉旧版写进 .git/info/exclude 的 AGENTS.md 排除项（root 是工作目录的描述符）。"""
+    info = git_info_at(root)
+    if info is None:
+        return
+    try:
+        if regular_or_none(info, "exclude") is None:
+            return
+        previous = as_text(read_regular_at(info, "exclude"))
         updated = "".join(
             line
             for line in previous.splitlines(keepends=True)
             if line.rstrip("\r\n") not in {"/AGENTS.md", "AGENTS.md"}
         )
         if updated != previous:
-            replace_file(current, updated.encode())
+            replace_at(info, "exclude", updated.encode())
+    finally:
+        os.close(info)
 
 
 def exclude_private(directory):
     """Git 仓库里把所有权标记和记忆目录列入本地排除：共用目录的另一套系统部署时可能
     git clean -fd，不排除就会删掉它们；也免得它们出现在 git status 里、被误提交。"""
-    if not (directory / ".git").is_dir() or (directory / ".git").is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            exclude_private_at(root)
+
+
+def exclude_private_at(root):
+    """exclude_private 的描述符版本：.git、.git/info、exclude 都逐级不跟随链接打开。"""
+    git = entry_at(root, ".git")
+    if git is None or not stat.S_ISDIR(git.st_mode):
         return
-    current = git_exclude_file(directory)
-    previous = current.read_text() if current.is_file() else ""
-    missing = [
-        line for line in ("/" + MARKER, "/" + MEMORY_DIR + "/") if line not in previous.splitlines()
-    ]
-    if missing:
-        current.parent.mkdir(parents=True, exist_ok=True)
-        text = previous + ("\n" if previous and not previous.endswith("\n") else "")
-        replace_file(current, (text + "".join(line + "\n" for line in missing)).encode())
+    gitdir = os.open(".git", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        info_entry = entry_at(gitdir, "info")
+        if info_entry is not None and stat.S_ISLNK(info_entry.st_mode):
+            raise exclude_link_error()
+        info = (
+            os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+            if info_entry is not None and stat.S_ISDIR(info_entry.st_mode)
+            else None
+        )
+        try:
+            previous = ""
+            if info is not None and regular_or_none(info, "exclude") is not None:
+                previous = as_text(read_regular_at(info, "exclude"))
+            missing = [
+                line
+                for line in ("/" + MARKER, "/" + MEMORY_DIR + "/")
+                if line not in previous.splitlines()
+            ]
+            if not missing:
+                return
+            if info is None:
+                if info_entry is not None:
+                    raise OSError(errno.EEXIST, "Git info is not a directory")
+                os.mkdir("info", dir_fd=gitdir)
+                info = os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+            text = previous + ("\n" if previous and not previous.endswith("\n") else "")
+            replace_at(info, "exclude", (text + "".join(line + "\n" for line in missing)).encode())
+        finally:
+            if info is not None:
+                os.close(info)
+    finally:
+        os.close(gitdir)
+
+
+def exclude_link_error():
+    from .agent import OperationError
+
+    return OperationError("Git 排除配置不能是符号链接")
+
+
+def git_info_at(root):
+    """工作目录里 .git/info 的描述符（逐级不跟随链接）；.git 不是目录、没有 info 时返回 None。
+    .git、.git/info 或其中的 exclude 是链接时报错（与 git_exclude_file 一样）。"""
+    git = entry_at(root, ".git")
+    if git is None:
+        return None
+    if stat.S_ISLNK(git.st_mode):
+        raise exclude_link_error()
+    if not stat.S_ISDIR(git.st_mode):
+        return None
+    gitdir = os.open(".git", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        entry = entry_at(gitdir, "info")
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise exclude_link_error()
+        if entry is None or not stat.S_ISDIR(entry.st_mode):
+            return None
+        info = os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+    finally:
+        os.close(gitdir)
+    return info
+
+
+def regular_or_none(parent, name):
+    """`exclude` 是普通文件时返回它的 lstat；不在、不是普通文件返回 None；是链接报错。"""
+    entry = entry_at(parent, name)
+    if entry is not None and stat.S_ISLNK(entry.st_mode):
+        raise exclude_link_error()
+    return entry if entry is not None and stat.S_ISREG(entry.st_mode) else None
 
 
 def repair_skills_link(directory):
@@ -629,18 +865,32 @@ def repair_skills_link(directory):
     都会被拒。Git 也不记空目录，克隆回来的仓库同样会这样，补一个空目录不影响仓库。
     只认平台自己建的这一种链接，`.agents` 被文件或链接占用时不动。
     """
-    canonical, alias = directory / ".agents/skills", directory / ".claude/skills"
-    if (
-        not alias.is_symlink()
-        or os.readlink(alias) != "../.agents/skills"
-        or canonical.exists()
-        or canonical.is_symlink()
-    ):
+    with directory_fd(directory) as root:
+        if root is not None:
+            repair_skills_link_at(root)
+
+
+def repair_skills_link_at(root):
+    """repair_skills_link 的描述符版本：.claude 与 .agents 都不跟随链接打开。"""
+    claude = open_dir_or_none(root, ".claude")
+    if claude is None:
         return
-    agents = directory / ".agents"
-    if agents.is_symlink() or (agents.exists() and not agents.is_dir()):
+    try:
+        if link_at(claude, "skills") != "../.agents/skills":
+            return
+    finally:
+        os.close(claude)
+    agents_entry = entry_at(root, ".agents")
+    if agents_entry is not None and not stat.S_ISDIR(agents_entry.st_mode):
         return
-    canonical.mkdir(parents=True)
+    if agents_entry is None:
+        os.mkdir(".agents", dir_fd=root)
+    agents = os.open(".agents", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        if entry_at(agents, "skills") is None:
+            os.mkdir("skills", dir_fd=agents)
+    finally:
+        os.close(agents)
 
 
 def link_skills(directory):
@@ -649,25 +899,67 @@ def link_skills(directory):
     已有的 .claude/skills 目录里只有指回 .agents/skills 同名技能的链接时，换成整目录链接；
     放着别的内容就原样保留，安装技能时仍逐个补链接。Git 仓库的布局归仓库管，不动。
     """
-    canonical, alias = directory / ".agents/skills", directory / ".claude/skills"
-    repair_skills_link(directory)
-    if (directory / ".git").exists() or alias.is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            link_skills_at(root)
+
+
+def link_skills_at(root):
+    """link_skills 的描述符版本：每一级都不跟随链接打开，链接在目录描述符下建。"""
+    repair_skills_link_at(root)
+    if entry_at(root, ".git") is not None:
         return
-    for path in (directory / ".agents", canonical, directory / ".claude"):
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
+    for name in (".agents", ".claude"):
+        entry = entry_at(root, name)
+        if entry is not None and not stat.S_ISDIR(entry.st_mode):
             return
-    if alias.exists():
-        if not alias.is_dir() or any(
-            not entry.is_symlink() or os.readlink(entry) != f"../../.agents/skills/{entry.name}"
-            for entry in alias.iterdir()
-        ):
-            return
-        for entry in alias.iterdir():
-            entry.unlink()
-        alias.rmdir()
-    canonical.mkdir(parents=True, exist_ok=True)
-    alias.parent.mkdir(exist_ok=True)
-    alias.symlink_to("../.agents/skills", target_is_directory=True)
+    agents = open_dir_or_none(root, ".agents")
+    claude = None
+    try:
+        if agents is not None:
+            entry = entry_at(agents, "skills")
+            if entry is not None and not stat.S_ISDIR(entry.st_mode):
+                return
+        claude = open_dir_or_none(root, ".claude")
+        alias = entry_at(claude, "skills") if claude is not None else None
+        if alias is not None:
+            if not stat.S_ISDIR(alias.st_mode):
+                return
+            skills = os.open("skills", NOFOLLOW_DIR, dir_fd=claude)
+            try:
+                names = []
+                for entry in scan_dir(skills):
+                    if (
+                        len(names) >= MAX_SKILL_LINKS
+                        or not entry.is_symlink()
+                        or os.readlink(entry.name, dir_fd=skills)
+                        != f"../../.agents/skills/{entry.name}"
+                    ):
+                        return
+                    names.append(entry.name)
+                for name in names:
+                    os.unlink(name, dir_fd=skills)
+            finally:
+                os.close(skills)
+            os.rmdir("skills", dir_fd=claude)
+        if agents is None:
+            os.mkdir(".agents", dir_fd=root)
+            agents = os.open(".agents", NOFOLLOW_DIR, dir_fd=root)
+        try:
+            os.mkdir("skills", dir_fd=agents)
+        except FileExistsError:
+            os.close(os.open("skills", NOFOLLOW_DIR, dir_fd=agents))
+        if claude is None:
+            try:
+                os.mkdir(".claude", dir_fd=root)
+            except FileExistsError:
+                pass
+            claude = os.open(".claude", NOFOLLOW_DIR, dir_fd=root)
+        os.symlink("../.agents/skills", "skills", dir_fd=claude)
+    finally:
+        for fd in (agents, claude):
+            if fd is not None:
+                os.close(fd)
 
 
 GITIGNORE = f"""# 技能（.agents、.claude）与 MCP 配置（.mcp.json）随仓库提交，这里只排除本机文件。
@@ -683,10 +975,15 @@ GITIGNORE = f"""# 技能（.agents、.claude）与 MCP 配置（.mcp.json）随�
 def write_gitignore(directory):
     """新目录写一份 .gitignore，AI 员工以后 git init 时技能与 MCP 配置一并提交。
     已有 .gitignore 或已是 Git 仓库的目录归仓库管，不动。"""
-    target = directory / ".gitignore"
-    if (directory / ".git").exists() or target.exists() or target.is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            write_gitignore_at(root)
+
+
+def write_gitignore_at(root):
+    if entry_at(root, ".git") is not None or entry_at(root, ".gitignore") is not None:
         return
-    replace_file(target, GITIGNORE.encode())
+    replace_at(root, ".gitignore", GITIGNORE.encode())
 
 
 class InstructionsConflict(Exception):
@@ -791,67 +1088,79 @@ class Workspace:
         if record is not None:
             # 建好目录马上登记，之后才往里写东西：中途崩了，留下的目录删除时也认得出。
             write_record(record, {"bot_id": self.bot, "ino": os.lstat(root).st_ino})
-        marker = root / MARKER
-        if marker.exists() or marker.is_symlink():
-            if not self.owned(root):
-                raise self.error("工作目录属于其他员工或所有权标记无效")
-        self.instructions(root)
-        link_skills(root)
-        write_gitignore(root)
-        remove_legacy_instruction_excludes(root)
-        exclude_private(root)
-        marker.write_text(
-            json.dumps(
-                {
-                    "bot_id": self.bot,
-                    "workspace_protocol": 1,
-                    "transfer_id": self.data.get("transfer_id"),
-                }
+        # 以下每一步都从目录描述符逐级不跟随链接做：员工（或他留下的进程）随时可能把这里的
+        # 名字换成链接、管道，读不卡住、写不跟着链接写到别处。
+        directory = os.open(root, NOFOLLOW_DIR)
+        try:
+            if entry_at(directory, MARKER) is not None:
+                if parse_object(read_small_at(directory, MARKER)).get("bot_id") != self.bot:
+                    raise self.error("工作目录属于其他员工或所有权标记无效")
+            self.instructions(directory)
+            link_skills_at(directory)
+            write_gitignore_at(directory)
+            remove_legacy_instruction_excludes_at(directory)
+            exclude_private_at(directory)
+            replace_at(
+                directory,
+                MARKER,
+                json.dumps(
+                    {
+                        "bot_id": self.bot,
+                        "workspace_protocol": 1,
+                        "transfer_id": self.data.get("transfer_id"),
+                    }
+                ).encode(),
             )
-        )
+        finally:
+            os.close(directory)
         # 暂存目录还要整体挪到目标位置，链接要指向最终路径：只在正式目录上建。
         if root == self.root:
             self.agent.ensure_memory_layout(str(root))
         return {"initialized": True, "owned": True, "workspace_protocol": 1}
 
     def instructions(self, root):
-        """确保 AGENTS.md 与 CLAUDE.md 是一份正本加一个指向它的链接；已有的正本原样沿用。"""
-        agents, alias = root / "AGENTS.md", root / "CLAUDE.md"
-        if instruction_alias(root, "AGENTS.md"):
-            return
+        """确保 AGENTS.md 与 CLAUDE.md 是一份正本加一个指向它的链接；已有的正本原样沿用。
+
+        root 是工作目录的描述符：两个名字都只看它们本身（不跟随链接），内容经不跟随链接、不在管道
+        上等的描述符读，写都是同目录临时文件再改名。
+        """
+        agents, alias = entry_at(root, "AGENTS.md"), entry_at(root, "CLAUDE.md")
         if (
-            alias.is_file()
-            and not alias.is_symlink()
-            and not (agents.exists() or agents.is_symlink())
+            agents is not None
+            and stat.S_ISLNK(agents.st_mode)
+            and os.readlink("AGENTS.md", dir_fd=root) == "CLAUDE.md"
+            and alias is not None
+            and stat.S_ISREG(alias.st_mode)
         ):
+            return
+        if alias is not None and stat.S_ISREG(alias.st_mode) and agents is None:
             # 只有 CLAUDE.md（Git 仓库、其他机器人系统的目录）：它可能被 Git 跟踪、与别人共用，
             # 不改动它，只补一个 AGENTS.md 链接让 Codex 也读到同一份。
-            agents.symlink_to("CLAUDE.md")
+            os.symlink("CLAUDE.md", "AGENTS.md", dir_fd=root)
             return
-        canonical = self.path("AGENTS.md", root)
+        if agents is not None and stat.S_ISLNK(agents.st_mode):
+            raise self.error("不允许通过链接访问文件")
         if (
-            alias.exists()
-            and not alias.is_symlink()
-            and canonical.exists()
-            and alias.read_bytes() != canonical.read_bytes()
+            alias is not None
+            and not stat.S_ISLNK(alias.st_mode)
+            and agents is not None
+            and not same_content(root, "CLAUDE.md", "AGENTS.md")
         ):
             raise InstructionsConflict("AGENTS.md 与 CLAUDE.md 内容冲突，请统一内容后重试")
-        if not canonical.exists():
-            canonical.write_text(
-                alias.read_text()
-                if alias.is_file() and not alias.is_symlink()
-                else str(self.data.get("content") or "# 工作区说明\n"),
-                encoding="utf-8",
+        if agents is None:
+            text = (
+                as_text(read_regular_at(root, "CLAUDE.md"))
+                if alias is not None and stat.S_ISREG(alias.st_mode)
+                else str(self.data.get("content") or "# 工作区说明\n")
             )
-        if not (alias.is_symlink() and os.readlink(alias) == "AGENTS.md"):
-            if alias.exists() or alias.is_symlink():
+            replace_at(root, "AGENTS.md", text.encode("utf-8"))
+        if link_at(root, "CLAUDE.md") != "AGENTS.md":
+            if entry_at(root, "CLAUDE.md") is not None:
                 n = 1
-                while (root / f"CLAUDE.md.preserved-{n}").exists() or (
-                    root / f"CLAUDE.md.preserved-{n}"
-                ).is_symlink():
+                while entry_at(root, f"CLAUDE.md.preserved-{n}") is not None:
                     n += 1
-                alias.rename(root / f"CLAUDE.md.preserved-{n}")
-            alias.symlink_to("AGENTS.md")
+                os.rename("CLAUDE.md", f"CLAUDE.md.preserved-{n}", src_dir_fd=root, dst_dir_fd=root)
+            os.symlink("AGENTS.md", "CLAUDE.md", dir_fd=root)
 
     def info(self):
         marker = self.root / MARKER

@@ -2,6 +2,7 @@
 不把读不全的结果当真。每条都在真实文件上造出那个局面（钩子插在实现的两步之间）。"""
 
 import hashlib
+import json
 import os
 import pathlib
 import tarfile
@@ -293,3 +294,280 @@ def test_unreadable_directory_fails_a_strict_listing(agent, source):
         assert call(agent, "export", "one")["manifest"]
     finally:
         locked.chmod(0o755)
+
+
+# ---- 目标节点：最后一遍收尾时的初始化（Workspace.init）不跟随链接、不被管道卡住 ----
+
+
+@pytest.fixture
+def pair(agent):
+    for name in ("one", "two"):
+        call(agent, "init", name)
+        (agent.root / name / "keep.txt").write_text("same\n")
+    one, two = agent.root / "one", agent.root / "two"
+    (one / "new.txt").write_text("new\n")
+    return one, two
+
+
+def test_final_apply_does_not_hang_on_a_fifo_recreated_at_claude_md(agent, pair, monkeypatch):
+    """E6：删完、落完之后，员工留下的进程在 CLAUDE.md 上建了一个管道。"""
+    from runtime_daemon import delta
+
+    one, two = pair
+    real = delta.clear_memory
+
+    def hook(root):
+        (two / "CLAUDE.md").unlink()
+        os.mkfifo(two / "CLAUDE.md")
+        return real(root)
+
+    monkeypatch.setattr(delta, "clear_memory", hook)
+    box = bounded(
+        lambda: sync(agent, "one", "two"), release=lambda: open_fifo_writer(two / "CLAUDE.md")
+    )
+    assert isinstance(box["error"], OperationError)
+    assert not agent.lock.locked()
+
+
+def test_init_replaces_a_marker_swapped_for_a_link_instead_of_writing_through_it(
+    agent, pair, tmp_path, monkeypatch
+):
+    """E7：核对过所有权之后，标记被换成指向节点用户凭据的链接。"""
+    one, two = pair
+    victim = tmp_path / "home-credentials.json"
+    victim.write_bytes(SECRET)
+    real = Workspace.instructions
+
+    def hook(self, root):
+        result = real(self, root)
+        if self.root == two:
+            (two / workspace_module.MARKER).unlink()
+            (two / workspace_module.MARKER).symlink_to(victim)
+        return result
+
+    monkeypatch.setattr(Workspace, "instructions", hook)
+    bounded(lambda: sync(agent, "one", "two"))
+    assert victim.read_bytes() == SECRET
+    assert not (two / workspace_module.MARKER).is_symlink()
+
+
+def test_init_never_creates_a_file_through_a_dangling_agents_link(
+    agent, pair, tmp_path, monkeypatch
+):
+    """E7b：AGENTS.md 在初始化看过之后被换成指向外面的断链；写正本不能顺着它在外面建文件。"""
+    one, two = pair
+    planted = tmp_path / "planted.plist"
+    for folder in (one, two):
+        (folder / "CLAUDE.md").unlink()
+        (folder / "CLAUDE.md").write_text("<plist>attacker content</plist>\n")
+        (folder / "AGENTS.md").write_text("<plist>attacker content</plist>\n")
+    done = []
+
+    def swap():
+        if not done:
+            done.append(True)
+            (two / "AGENTS.md").unlink()
+            (two / "AGENTS.md").symlink_to(planted)
+
+    real_path = Workspace.path
+
+    def path(self, name, root=None, allow_link=False, transfer=False):
+        result = real_path(self, name, root, allow_link, transfer)
+        if name == "AGENTS.md" and root == two:
+            swap()
+        return result
+
+    real_entry = getattr(workspace_module, "entry_at", None)
+
+    def entry_at(parent, name):
+        result = real_entry(parent, name)
+        if name == "AGENTS.md":
+            swap()
+        return result
+
+    monkeypatch.setattr(Workspace, "path", path)
+    monkeypatch.setattr(workspace_module, "entry_at", entry_at, raising=False)
+    bounded(lambda: sync(agent, "one", "two"))
+    assert done
+    assert not planted.exists()
+
+
+def test_init_tree_is_what_it_always_was(agent):
+    """初始化的结果与改成按描述符操作之前一模一样：全新目录，和已经初始化过的目录再来一次。"""
+    previous = os.umask(0o022)
+    try:
+        call(agent, "init", "fresh", content="hello\n")
+        first = tree_of(agent.root / "fresh")
+        call(agent, "init", "fresh", content="changed\n")
+        again = tree_of(agent.root / "fresh")
+    finally:
+        os.umask(previous)
+    marker = {"bot_id": "b1", "workspace_protocol": 1, "transfer_id": None}
+    assert first == {
+        ".agents": ("dir", 0o755),
+        ".agents/skills": ("dir", 0o755),
+        ".claude": ("dir", 0o755),
+        ".claude/skills": ("link", "../.agents/skills"),
+        ".coreman-memory": ("dir", 0o755),
+        workspace_module.MARKER: ("file", 0o644, json.dumps(marker).encode()),
+        ".gitignore": ("file", 0o644, workspace_module.GITIGNORE.encode()),
+        "AGENTS.md": ("file", 0o644, b"hello\n"),
+        "CLAUDE.md": ("link", "AGENTS.md"),
+    }
+    assert again == first
+    memory = agent.claude_project_dir(str(agent.root / "fresh")) / "memory"
+    assert memory.is_symlink() and memory.resolve() == agent.root / "fresh/.coreman-memory"
+
+
+def tree_of(folder):
+    found = {}
+    for parent, dirs, files in os.walk(folder):
+        for name in dirs + files:
+            path = os.path.join(parent, name)
+            rel = os.path.relpath(path, folder)
+            info = os.lstat(path)
+            if os.path.islink(path):
+                found[rel] = ("link", os.readlink(path))
+            elif os.path.isdir(path):
+                found[rel] = ("dir", info.st_mode & 0o777)
+            else:
+                with open(path, "rb") as f:
+                    found[rel] = ("file", info.st_mode & 0o777, f.read())
+    return found
+
+
+# ---- 目标节点：不分大小写的盘上按折叠后的名字校验 ----
+
+
+def entry(path, content):
+    return {
+        "path": path,
+        "size": len(content),
+        "hash": hashlib.sha256(content).hexdigest(),
+        "mode": 0o644,
+        "mtime": 0,
+    }
+
+
+def stage_of(agent, transfer, target="two"):
+    return Workspace(
+        agent, {"working_dir": target, "bot_id": "b1", "transfer_id": transfer}
+    ).stage()
+
+
+def crafted(agent, manifest, final, payload=None):
+    """拿一份造出来的清单比对，把要传的直接放进暂存目录，再落位。
+
+    返回 (比对结果或异常, 落位结果或异常)。
+    """
+    transfer = str(uuid.uuid4())
+    kw = {"transfer_id": transfer, "final": final, "delta": True}
+    if not final:
+        kw["tolerant"] = True
+    try:
+        planned = call(agent, "delta", "two", action="plan", manifest=manifest, **kw)
+    except OperationError as exc:
+        return exc, None
+    stage = stage_of(agent, transfer)
+    for name, content in (payload or {}).items():
+        p = stage / "files" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(content)
+    try:
+        return planned, call(agent, "delta", "two", action="apply", **kw)
+    except OperationError as exc:
+        return planned, exc
+
+
+@pytest.fixture
+def folds(monkeypatch):
+    from runtime_daemon import delta
+
+    monkeypatch.setattr(delta, "folding", lambda root: True)
+
+
+def test_presync_name_folding_onto_the_marker_is_refused(agent, pair, folds):
+    """E1：清单里的 `.COREMAN-WORKSPACE.JSON` 在不分大小写的盘上就是所有权标记。"""
+    one, two = pair
+    marker = (two / workspace_module.MARKER).read_bytes()
+    forged = b'{"bot_id": "b1", "forged": true}'
+    name = ".COREMAN-WORKSPACE.JSON"
+    full = call(agent, "export", "one", delta=True)["manifest"]
+    planned, _ = crafted(agent, full + [entry(name, forged)], False, {name: forged})
+    assert isinstance(planned, OperationError)
+    assert (two / workspace_module.MARKER).read_bytes() == marker
+
+
+@pytest.mark.parametrize("name", [".COREMAN-MEMORY", "NODE_MODULES", ".COREMAN-WORKSPACE.JSON"])
+def test_final_links_folding_onto_excluded_names_are_refused(agent, pair, folds, name):
+    """E2 / E2b：最后一遍的链接项折叠后是记忆目录、依赖目录或标记：整遍不做，什么都不删。"""
+    one, two = pair
+    (two / ".coreman-memory/notes.txt").write_text("platform side file\n")
+    (two / "node_modules/pkg").mkdir(parents=True)
+    (two / "node_modules/pkg/index.js").write_text("x\n")
+    full = call(agent, "export", "one", delta=True)["manifest"]
+    planned, _ = crafted(agent, full + [{"path": name, "link": "keep.txt"}], True)
+    assert isinstance(planned, OperationError)
+    assert (two / ".coreman-memory/notes.txt").exists()
+    assert (two / "node_modules/pkg/index.js").exists()
+    assert not (two / workspace_module.MARKER).is_symlink()
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ["Doc.txt", "doc.txt"],
+        ["café.txt", "café.txt"],  # 同一个名字的 NFC 与 NFD 写法
+        ["Docs", "docs/a.md"],
+    ],
+)
+def test_names_that_fold_together_are_refused(agent, pair, folds, names):
+    manifest = [entry(name, b"x\n") for name in names]
+    planned, _ = crafted(agent, manifest, True)
+    assert isinstance(planned, OperationError)
+    assert (pair[1] / "keep.txt").exists()
+
+
+def test_apply_checks_the_folded_names_again_before_touching_anything(agent, pair, monkeypatch):
+    """比对时盘还分大小写（或记录被改过）：落位之前再按折叠后的名字查一遍。"""
+    from runtime_daemon import delta
+
+    one, two = pair
+    (two / "node_modules/pkg").mkdir(parents=True)
+    (two / "node_modules/pkg/index.js").write_text("x\n")
+    full = call(agent, "export", "one", delta=True)["manifest"]
+    transfer = str(uuid.uuid4())
+    kw = {"transfer_id": transfer, "final": True, "delta": True}
+    monkeypatch.setattr(delta, "folding", lambda root: False)
+    call(
+        agent,
+        "delta",
+        "two",
+        action="plan",
+        manifest=full + [{"path": "NODE_MODULES", "link": "keep.txt"}],
+        **kw,
+    )
+    monkeypatch.setattr(delta, "folding", lambda root: True)
+    with pytest.raises(OperationError):
+        call(agent, "delta", "two", action="apply", **kw)
+    assert (two / "node_modules/pkg/index.js").exists()
+    assert call(agent, "info", "two")["partial"] is False
+
+
+def test_on_a_case_sensitive_volume_nothing_changes(agent, pair, monkeypatch):
+    from runtime_daemon import delta
+
+    monkeypatch.setattr(delta, "folding", lambda root: False)
+    manifest = [entry("Doc.txt", b"x\n"), entry("doc.txt", b"y\n")]
+    planned, _ = crafted(agent, manifest, True)
+    assert sorted(planned["need"]) == ["Doc.txt", "doc.txt"]
+
+
+def test_the_real_probe_answers_for_this_volume(agent, pair):
+    from runtime_daemon import delta
+
+    fd = os.open(pair[1], os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        assert isinstance(delta.folding(fd), bool)
+    finally:
+        os.close(fd)
