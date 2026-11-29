@@ -76,6 +76,8 @@ TURN_BUDGET_SECONDS = 60.0
 FLAP_WINDOW = timedelta(minutes=10)
 # 同一次事件里别的员工刚被换去、或正要换去的实例往后排：看这么久之内的。
 HERD_WINDOW = timedelta(minutes=10)
+# 平台替员工挑目标的切换作业：额度用完时自动排的，和管理员迁出节点时排的。
+PLACED_ORIGINS = ("auto", auto_switch.EVACUATE_ORIGIN)
 
 
 @dataclass(frozen=True)
@@ -151,8 +153,9 @@ async def _seat_just_switched(session: AsyncSession, relay_id: uuid.UUID, now: d
 
 
 async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
-    """各实例上「平台正要换来」和「刚换来」的员工数：排队或进行中的自动切换作业，加上
-    `HERD_WINDOW` 之内换成的。绑定数要等作业做完才变，一个账号用完时它上面的员工会同时来挑。"""
+    """各实例上「平台正要换来」和「刚换来」的员工数：排队或进行中的、由平台挑目标的切换作业
+    （自动切换与迁出节点），加上 `HERD_WINDOW` 之内换成的。绑定数要等作业做完才变，一个账号
+    用完、或一台节点迁出时，上面的员工会同时来挑。"""
     counts: Counter[uuid.UUID] = Counter()
     target = Task.payload["target_relay_server_id"].astext
     queued = await session.execute(
@@ -160,7 +163,7 @@ async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
         .where(
             Task.kind == "relay_switch",
             Task.status.in_(tasks.OPEN),
-            Task.payload["origin"].astext == "auto",
+            Task.payload["origin"].astext.in_(PLACED_ORIGINS),
         )
         .group_by(target)
     )
@@ -188,20 +191,27 @@ def _target(kind: str | None, relay_id: uuid.UUID | None, seat_id: str | None) -
     return (kind, relay_id, seat_id)
 
 
-async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
-    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
-    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+async def tried_targets(
+    session: AsyncSession, bot_id: uuid.UUID, now: datetime
+) -> set[tuple[Any, ...]]:
+    """这位员工在 `RETRY_AFTER` 之内失败过或被跳过的候选，每个是（kind，实例，席位）。"""
     rows = await session.execute(
         select(
             AutoSwitchEvent.kind, AutoSwitchEvent.target_relay_id, AutoSwitchEvent.target_seat_id
         ).where(
-            AutoSwitchEvent.bot_id == bot.id,
+            AutoSwitchEvent.bot_id == bot_id,
             AutoSwitchEvent.outcome.in_(("failed", "skipped")),
             AutoSwitchEvent.kind.is_not(None),
             AutoSwitchEvent.created_at > now - RETRY_AFTER,
         )
     )
-    tried = {_target(*row) for row in rows}
+    return {_target(*row) for row in rows}
+
+
+async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
+    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
+    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+    tried = await tried_targets(session, bot.id, now)
     plan = [
         c
         for c in await auto_switch.plan_switch(session, bot, now)
@@ -674,6 +684,12 @@ async def recheck(
         info.get("hit") and current.seat_id == source.get("seat_id")
     ):
         raise Superseded("当前账号已有余量，不用换了")
+    await recheck_target(session, payload, now)
+
+
+async def recheck_target(session: AsyncSession, payload: dict[str, Any], now: datetime) -> None:
+    """切换作业开始执行时看目标还能不能去：目标实例所在节点离线、在下线，目标实例状态异常，
+    或它当前席位的账号此刻已经用完，都抛 `Superseded`。自动切换与迁出节点的作业共用。"""
     try:
         target_id = uuid.UUID(str(payload.get("target_relay_server_id")))
     except ValueError:
