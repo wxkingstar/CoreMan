@@ -561,12 +561,16 @@ class FinalizeStage(ChatStageBase):
                 # 进了后台阶段的不算做完：完成由后台逐条回复。
                 await self._notify_long_task(ctx, pre, verdict, done, elapsed)
         # 额度表 / 预警是抢到终态之后才接上的，记录里的回复要补成用户实际收到的这一份。
+        # 续跑排上了的除外：记录留着被打断那一轮真的回过的话，续跑那一轮要据此告诉模型做到了哪
+        # （用户看到的那行状态不是模型说的）。
         if not logged:
             # 同事务里没写成（已记告警）：交给写入端事后补写；中途出错没走到这里的，由巡检结掉。
             ctx.chat_logs.submit_finish(
-                replace(entry, response_content=ctx.redact(verdict.final_text))
+                entry
+                if continued is not None
+                else replace(entry, response_content=ctx.redact(verdict.final_text))
             )
-        elif verdict.final_text != logged_text:
+        elif continued is None and verdict.final_text != logged_text:
             ctx.chat_logs.submit_amend(
                 ctx.task.id, ctx.redact(verdict.final_text), bot_id=ctx.task.bot_id
             )

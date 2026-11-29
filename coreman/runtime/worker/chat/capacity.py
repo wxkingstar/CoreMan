@@ -32,8 +32,8 @@ from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Intake, Outcome, Prepared, Verdict
 from coreman.runtime.worker.context import TaskContext
 
-# 续跑任务的载荷：这是原消息因额度中断后的第几次续跑。
-CONTINUE_KEY = "continue_after_limit"
+# 续跑任务的载荷：这是原消息因额度中断后的第几次续跑（定义在合并排队消息的模块里：续跑不参与合并）。
+CONTINUE_KEY = queued_batch.CONTINUE_KEY
 # 这条消息在开轮前已经引发过几次切换。
 SWITCHES_KEY = "auto_switches"
 # 这条消息从什么时候开始等额度（ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
@@ -227,8 +227,9 @@ class CapacityStage(ChatStageBase):
         """这一轮撞了限：换运行时，并在同一个会话里另排一轮把原消息接着做完。
 
         返回改写过终稿的判定（只有一行状态，不附额度表、不发切换卡）；返回 None 表示不归自动
-        切换管（没开、这位员工设为不换、不是普通的一条消息、沙箱里的轮次），照旧走额度表与
-        切换卡。自动切换出错、超时，或续跑没排上，同样返回 None：使用者拿到的至少和以前一样。
+        切换管（没开、这位员工设为不换、不是普通的一条消息、沙箱里的轮次、已经续跑过三次），
+        照旧走额度表与切换卡。自动切换出错、超时，或续跑没排上，同样返回 None：使用者拿到的
+        至少和以前一样。
         任务此刻已经按失败结束，这里不再改它。
         """
         if (
@@ -240,6 +241,9 @@ class CapacityStage(ChatStageBase):
             return None
         payload, now = ctx.task.payload, datetime.now(UTC)
         times = int(payload.get(CONTINUE_KEY) or 0)
+        if times >= auto_switch_act.MAX_SWITCHES:
+            # 一条消息最多自动续跑这么多次：之后照旧给告示、额度表和切换卡（不记录、不再换）。
+            return None
         act = await auto_switch_act.ensure_within(
             auto_switch_act.TURN_BUDGET_SECONDS,
             ctx.session_factory,
@@ -256,12 +260,9 @@ class CapacityStage(ChatStageBase):
         )
         if act.kind == "off":
             return None
-        # 别人已经换好、重跑一次就行（healthy）最多一次；其余立即续跑的情形也有总数上限，
-        # 否则节点一直报告平台认为不在用的席位时，会不停地立即重跑。等额度（wait）由恢复时间与
-        # WAIT_MAX 限定。
+        # 别人已经换好、重跑一次就行（healthy）最多一次：节点一直报告平台认为不在用的席位时，
+        # 每次撞限都会得到 healthy。
         if act.kind == "healthy" and times >= 1:
-            return None
-        if act.kind in ("seat", "relay", "healthy") and times >= auto_switch_act.MAX_SWITCHES:
             return None
         text = msg("auto_switch_continuing", ctx.locale)
         run_after: datetime | None = None
