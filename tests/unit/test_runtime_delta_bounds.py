@@ -517,11 +517,12 @@ def test_worktree_repair_honours_the_deadline_and_the_record_cap(agent, monkeypa
     box = bounded(lambda: ws.repair_worktrees(manifest))
     assert "超过时限" in str(box["error"])
     assert (one / "t0/.git").read_text().startswith("gitdir: /old/place/")
-    # 整包复制没有时限：按清单的文件数上限封顶，超过就停下，只记一行。
-    monkeypatch.setattr(workspace_module, "MAX_FILES", 5)
+    # 整包复制没有时限：打开的目录总数按清单的文件数上限封顶（每条五级，25 够五条），超过就
+    # 停下，只记一行。
+    monkeypatch.setattr(workspace_module, "MAX_FILES", 25)
     with caplog.at_level(logging.INFO, logger="coreman-runtime"):
         Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).repair_worktrees(manifest)
-    assert caplog.text.count("too many records") == 1
+    assert caplog.text.count("too many directory opens") == 1
     assert (one / "t4/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/w4\n"
     assert (one / "t5/.git").read_text().startswith("gitdir: /old/place/")
 
@@ -607,17 +608,6 @@ def test_deadline_is_honoured_while_checking_a_manifest(agent, pair):
             delta=True,
             deadline=0,
         )
-
-
-def test_instruction_comparison_is_capped(agent, monkeypatch):
-    call(agent, "init", "one")
-    one = agent.root / "one"
-    (one / "CLAUDE.md").unlink()
-    (one / "CLAUDE.md").write_text("same long text\n")
-    (one / "AGENTS.md").write_text("same long text\n")
-    monkeypatch.setattr(workspace_module, "TEXT_LIMIT", 4)
-    with pytest.raises(OperationError):
-        call(agent, "init", "one")
 
 
 def test_planning_again_forgets_that_the_final_pass_was_done(agent, pair):
@@ -782,3 +772,73 @@ def test_a_cancelled_call_stops_at_the_next_check(agent, pair, monkeypatch):
         agent_module.COMMAND_CANCEL.reset(token)
     assert len(hashed) == 1
     assert not agent.lock.locked()
+
+
+# ---- 终审后补的：worktree 修复的日志与总量、落位之后修不完不算失败 ----
+
+
+def test_worktree_repair_logs_one_summary_line(agent, tmp_path, caplog):
+    one, manifest = many_worktrees(agent, 6)
+    for i in range(3):
+        (one / f"t{i}/.git").write_text("gitdir: /elsewhere/.git/worktrees/nope\n")
+    with caplog.at_level(logging.INFO, logger="coreman-runtime"):
+        Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).repair_worktrees(manifest)
+    lines = [r.getMessage() for r in caplog.records if "worktree repair" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "3 skipped" in lines[0] and "3 repaired" in lines[0]
+
+
+def test_worktree_repair_caps_the_directory_opens_of_the_whole_call(agent, monkeypatch, caplog):
+    """很深的目录结构每条记录要打开很多级目录：整次调用打开的目录总数封顶，到顶就停，只记一行。"""
+    one, manifest = many_worktrees(agent, 20)
+    real = workspace_module.open_dirs_at
+    opened = []
+
+    def counting(root, parts):
+        opened.append(len(parts))
+        return real(root, parts)
+
+    monkeypatch.setattr(workspace_module, "open_dirs_at", counting)
+    # 每条记录打开 app/.git/worktrees/wN 四级加 tN 一级：上限 12 只够两条。
+    monkeypatch.setattr(workspace_module, "MAX_FILES", 12)
+    with caplog.at_level(logging.INFO, logger="coreman-runtime"):
+        Workspace(agent, {"working_dir": "one", "bot_id": "b1"}).repair_worktrees(manifest)
+    assert sum(opened) <= 12
+    assert caplog.text.count("worktree repair") == 1
+    assert "too many directory opens" in caplog.text
+    assert (one / "t1/.git").read_text() == f"gitdir: {one}/app/.git/worktrees/w1\n"
+    assert (one / "t2/.git").read_text().startswith("gitdir: /old/place/")
+
+
+def test_final_apply_is_not_failed_by_a_worktree_repair_that_runs_out_of_time(
+    agent, pair, monkeypatch, caplog
+):
+    """落好、初始化好之后修 worktree 到点：尽力而为，这一遍仍算做成（不改走整包复制）。"""
+    one, two = pair
+    transfer, export, planned = plan(agent)
+    ship(agent, transfer, export, planned)
+
+    def repair(self, manifest):
+        raise self.error(workspace_module.TIMED_OUT)
+
+    monkeypatch.setattr(Workspace, "repair_worktrees", repair)
+    with caplog.at_level(logging.INFO, logger="coreman-runtime"):
+        applied = call(
+            agent, "delta", "two", action="apply", transfer_id=transfer, final=True, delta=True
+        )
+    assert applied["success"] is True
+    assert call(agent, "info", "two")["partial"] is False
+    assert (two / "new.txt").read_text() == "new\n"
+    assert caplog.text.count("worktree repair") == 1
+
+
+def test_oversized_equal_instruction_files_are_a_conflict(agent, monkeypatch):
+    """两份一样的指令文件超过上限：当作内容冲突（让人自己统一），不报笼统的失败。"""
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    (one / "CLAUDE.md").unlink()
+    (one / "CLAUDE.md").write_text("same long text\n")
+    (one / "AGENTS.md").write_text("same long text\n")
+    monkeypatch.setattr(workspace_module, "TEXT_LIMIT", 4)
+    result = call(agent, "init", "one")
+    assert result["success"] is False and result["code"] == "instructions_conflict"

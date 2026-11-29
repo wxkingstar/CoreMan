@@ -496,7 +496,7 @@ async def sync_fenced(
         bot.workspace_phase = transfer.COPY_PHASE
         # 整包复制从现在起重新拿到完整的时限（restart），隔离的期限跟着延长：增量这一遍用掉的
         # 时间不能让别的切换在整包复制还在做时就把隔离当成作废。
-        bot.workspace_deadline = utcnow() + timedelta(minutes=30)
+        bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
         await session.commit()
         if transfer_id is not None and restart is not None:
             restart()

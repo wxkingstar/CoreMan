@@ -4704,6 +4704,110 @@ async def test_full_copy_after_a_failed_delta_pass_shows_its_own_first_step(
     assert bot.workspace_phase == workspace_transfer.COPY_PHASE
 
 
+async def test_fence_window_after_a_fallback_is_the_shared_constant(
+    db_session, monkeypatch, tmp_path
+):
+    """增量没做成改走整包复制时，隔离期限用的是和隔离时同一个时长（一处定义）。"""
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real = workspace_transfer.call_agent
+    monkeypatch.setattr(workspace_transfer, "FENCE_WINDOW", timedelta(hours=2))
+
+    async def call(relay, cipher, operation, payload=None):
+        if (payload or {}).get("action") == "plan":
+            raise workspace_transfer.AgentError("Agent 未完成操作", code="operation_failed")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    capability = await real(target, None, "ping")
+    result = await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        directory,
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=None,
+        with_state=False,
+        restart=lambda: None,
+    )
+    assert result is None
+    await db_session.refresh(bot)
+    assert bot.workspace_deadline > utcnow() + timedelta(minutes=100)
+
+
+async def test_budget_expiring_during_the_estimate_commit_lets_the_commit_finish(
+    db_session, monkeypatch, tmp_path
+):
+    """M4：这一遍的时限正好在提交估计时间时到：提交照样做完（不在中途被取消），随后照常改走
+    整包复制，会话还能用。时限由提交自己拨到（不靠真实的时间赛跑）。"""
+    import asyncio
+
+    from coreman.core.bots import workspace_delta, workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    real_timeout = asyncio.timeout
+    budgets: list[asyncio.Timeout] = []
+
+    def timeout(delay):
+        made = real_timeout(delay)
+        if delay == workspace_delta.DELTA_BUDGET:
+            budgets.append(made)
+        return made
+
+    monkeypatch.setattr(asyncio, "timeout", timeout)
+    real_commit = db_session.commit
+    finished = []
+
+    async def commit():
+        if "预计" in (bot.workspace_phase or "") and not finished:
+            # 时限就在这时到：先拨到现在，让出几轮事件循环（取消在这里落下），再真的提交。
+            budgets[-1].reschedule(asyncio.get_running_loop().time())
+            for _ in range(5):
+                await asyncio.sleep(0)
+            await real_commit()
+            finished.append(True)
+            return
+        await real_commit()
+
+    monkeypatch.setattr(db_session, "commit", commit)
+    directory = str(tmp_path / "destination" / bot.bot_key)
+    capability = await workspace_transfer.call_agent(target, None, "ping")
+    sample = workspace_delta.Pass(
+        files=1,
+        size=10 * 1024 * 1024,
+        removed=0,
+        skipped=0,
+        seconds=1.0,
+        transfer_seconds=1.0,
+        mirrors=frozenset(),
+    )
+    restarted = []
+    result = await workspace_delta.sync_fenced(
+        db_session,
+        bot,
+        old,
+        target,
+        directory,
+        None,
+        uuid.uuid4(),
+        capability=capability,
+        baseline=True,
+        presynced=sample,
+        with_state=False,
+        restart=lambda: restarted.append(True),
+    )
+    assert result is None and restarted == [True]
+    assert finished == [True]
+    await db_session.refresh(bot)
+    assert bot.workspace_phase == workspace_transfer.COPY_PHASE
+
+
 async def test_sync_fenced_never_runs_for_an_assistant(client, db_session, monkeypatch, tmp_path):
     from coreman.core.bots import workspace_delta
     from coreman.core.db.models import Setting

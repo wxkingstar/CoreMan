@@ -22,11 +22,13 @@ final 不为真的是预同步（员工还在源节点上干活）：只增不�
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import itertools
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import unicodedata
@@ -35,6 +37,7 @@ from pathlib import PurePosixPath
 from .workspace import (
     DIRECT_MAX_FILES,
     EXCLUDED,
+    LOG,
     MARKER,
     MARKER_LIMIT,
     MEMORY_DIR,
@@ -143,13 +146,27 @@ def open_root(ws):
 
 
 def folding(root):
-    """本目录所在的盘是不是不分大小写（macOS 默认的 APFS、HFS+）：换个大小写去找所有权标记，
-    找得到就是。这样的盘也当作不区分 Unicode 的写法（NFC / NFD），不去猜。"""
+    """本目录所在的盘是不是不分大小写（macOS 默认的 APFS、HFS+）：在目录里建一个随机名字的空文件，
+    换个大小写去找，找得到就是（不用员工删得掉的所有权标记来探）。建不了就当作不分大小写（校验
+    更严，不合格的改走整包复制）。这样的盘也当作不区分 Unicode 的写法（NFC / NFD），不去猜。"""
+    name = f".coreman-case-{secrets.token_hex(8)}"
     try:
-        os.stat(MARKER.swapcase(), dir_fd=root, follow_symlinks=False)
+        os.close(
+            os.open(
+                name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | NOFOLLOW | CLOEXEC, 0o600, dir_fd=root
+            )
+        )
+    except OSError:
+        return True
+    try:
+        os.stat(name.swapcase(), dir_fd=root, follow_symlinks=False)
     except OSError:
         return False
-    return True
+    else:
+        return True
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(name, dir_fd=root)
 
 
 def fold(name):
@@ -668,8 +685,12 @@ def apply(ws):
         ws.deadline.check()
         ws.init(clear_syncing=True)
         # git worktree 两头记的都是源节点的绝对路径：与整包复制一样让主仓库改成这里的
-        # （开发模式的 .coreman-worktrees/ 和员工自己建的都算）。尽力而为，修不了不影响同步结果。
-        ws.repair_worktrees([{"path": name} for name in worktrees])
+        # （开发模式的 .coreman-worktrees/ 和员工自己建的都算）。尽力而为，修不了不影响同步结果：
+        # 文件都落好、目录也初始化好了，这时到点（或平台不等了）只记一行，不算这一遍失败。
+        try:
+            ws.repair_worktrees([{"path": name} for name in worktrees])
+        except ws.error:
+            LOG.info("worktree repair stopped: out of time")
     if final:
         if len(ws.agent.delta_applied) >= APPLIED_LIMIT:
             ws.agent.delta_applied.clear()

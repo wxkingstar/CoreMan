@@ -646,8 +646,8 @@ def read_regular_at(parent, name, limit=TEXT_LIMIT):
 
 
 def same_content(parent, first, second, deadline=None):
-    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件、超过 TEXT_LIMIT
-    抛 OSError；带 deadline 时每块查一次。"""
+    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件抛 OSError；超过
+    TEXT_LIMIT 当作不一样（调用方报指令文件内容冲突，让人自己统一）；带 deadline 时每块查一次。"""
     a, a_info = open_regular_at(parent, first)
     try:
         b, b_info = open_regular_at(parent, second)
@@ -655,7 +655,7 @@ def same_content(parent, first, second, deadline=None):
             if a_info.st_size != b_info.st_size:
                 return False
             if a_info.st_size > TEXT_LIMIT:
-                raise OSError(errno.EFBIG, "file too large")
+                return False
             while True:
                 if deadline is not None:
                     deadline.check()
@@ -1066,6 +1066,17 @@ def write_gitignore_at(root):
     if entry_at(root, ".git") is not None or entry_at(root, ".gitignore") is not None:
         return
     replace_at(root, ".gitignore", GITIGNORE.encode())
+
+
+class RepairBudget(Exception):
+    """修 worktree 时整次调用能打开的目录数用完了。"""
+
+
+def spend(budget, count):
+    """从 budget（[剩下几次]）里扣掉 count 次目录打开，不够就抛 RepairBudget。"""
+    if budget[0] < count:
+        raise RepairBudget
+    budget[0] -= count
 
 
 class InstructionsConflict(Exception):
@@ -1661,34 +1672,53 @@ class Workspace:
         except OSError:
             return
         # 每条记录只读一次，从它记的路径推出工作树在哪（集合里查），按条目线性处理。整包复制没有
-        # 平台给的时限，按清单的文件数上限封顶。
-        cap = self.limits()[0]
+        # 平台给的时限：整次调用打开的目录总数按清单的文件数上限封顶（很深的目录结构每条记录要
+        # 打开很多级），到顶就停。日志整次调用最多一行（只有数目，没有路径）。
+        budget = [self.limits()[0]]
+        repaired = skipped = 0
+        stopped = None
         try:
-            for done, parts in enumerate(records):
-                if done >= cap:
-                    LOG.info("worktree repair stopped: too many records")
-                    break
+            for parts in records:
                 self.deadline.check()
                 try:
-                    self.repair_worktree(root, parts[:-4], parts[-2], linked)
+                    outcome = self.repair_worktree(root, parts[:-4], parts[-2], linked, budget)
+                except RepairBudget:
+                    stopped = "too many directory opens"
+                    break
                 except (OSError, ValueError):
-                    LOG.info("worktree repair skipped: unreadable record")
+                    outcome = "skipped"
+                repaired += outcome == "repaired"
+                skipped += outcome == "skipped"
         finally:
             os.close(root)
+            if stopped is not None:
+                LOG.info(
+                    "worktree repair stopped: %s (%d repaired, %d skipped)",
+                    stopped,
+                    repaired,
+                    skipped,
+                )
+            elif skipped:
+                LOG.info(
+                    "worktree repair skipped records: %d repaired, %d skipped", repaired, skipped
+                )
 
-    def repair_worktree(self, root, main, name, linked):
+    def repair_worktree(self, root, main, name, linked, budget):
         """一条记录：主仓库（main 是它的各级目录名）里名为 name 的工作树记录。它记的原路径
         `…/<工作树>/.git` 里、在 linked（清单里工作树 .git 的位置）中的后缀就是工作树；对得上就
-        改写两头。最多记一行日志。"""
+        改写两头，返回 "repaired"；有候选却对不上返回 "skipped"，没有候选返回 None。
+
+        budget（[剩下几次]）是整次调用还能打开几级目录，用完抛 RepairBudget。"""
         record = (*main, ".git", "worktrees", name)
         if forbidden("/".join((*record, "gitdir")), True, False, True):
-            return
+            return None
+        spend(budget, len(record))
         folder = open_dirs_at(root, record)
         try:
             old = as_text(read_regular_at(folder, "gitdir", WORKTREE_RECORD_LIMIT)).strip()
             parts = old.split("/")
             if len(parts) < 2 or parts[-1] != ".git":
-                return
+                return None
             places = [
                 rel
                 # 工作树在工作目录里最多这么深：只看记录末尾这几级，记录再长也不多算。
@@ -1703,6 +1733,7 @@ class Workspace:
                     rel + "/.git", True, False, True
                 ):
                     continue
+                spend(budget, len(rel.split("/")))
                 tree = open_dirs_at(root, rel.split("/"))
                 try:
                     pointer = as_text(read_regular_at(tree, ".git", WORKTREE_RECORD_LIMIT)).strip()
@@ -1712,11 +1743,10 @@ class Workspace:
                         continue
                     replace_at(tree, ".git", f"gitdir: {self.root}{suffix}\n".encode())
                     replace_at(folder, "gitdir", f"{self.root}/{rel}/.git\n".encode())
-                    return
+                    return "repaired"
                 finally:
                     os.close(tree)
-            if places:
-                LOG.info("worktree repair skipped: pointer does not match its record")
+            return "skipped" if places else None
         finally:
             os.close(folder)
 

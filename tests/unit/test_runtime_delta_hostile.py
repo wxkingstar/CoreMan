@@ -715,3 +715,57 @@ def test_an_oversized_worktree_pointer_is_not_read(agent, source, monkeypatch):
     assert "wt/.env" not in paths
     # 指针文件按大小就不读；它本身随增量同步走，算哈希时按块读，没有哪一次读超过一块。
     assert max(read, default=0) <= workspace_module.CHUNK
+
+
+def volume_folds(folder):
+    """这个盘到底分不分大小写：自己建一个文件，换个大小写去找。"""
+    probe = folder / "case-probe-x"
+    probe.write_text("")
+    try:
+        return (folder / "CASE-PROBE-X").exists()
+    finally:
+        probe.unlink()
+
+
+def test_folding_probe_does_not_depend_on_the_marker_staying(agent, pair):
+    """员工在打开目录之后、探测之前删掉所有权标记：不分大小写的盘不能因此被当成分大小写的。"""
+    from runtime_daemon import delta
+
+    two = pair[1]
+    expected = volume_folds(two.parent)
+    fd = os.open(two, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        (two / workspace_module.MARKER).unlink()
+        assert delta.folding(fd) is expected
+        # 探测用的文件不留下来。
+        assert [p.name for p in two.iterdir() if p.name.lower().startswith(".coreman-case")] == []
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("name", [".ENV", ".ENV.local", "app/.Env.production"])
+def test_secret_names_in_other_cases_fall_back_on_a_folding_volume(agent, pair, folds, name):
+    """`.ENV*` 在不分大小写的盘上就是 `.env*`：按折叠后的名字算凭据名，整遍不做（改走整包复制）。"""
+    planned, _ = crafted(agent, [entry(name, b"TOKEN=1\n")], True, {name: b"TOKEN=1\n"})
+    assert isinstance(planned, OperationError)
+    assert not (pair[1] / name).exists() or (pair[1] / name).read_bytes() != b"TOKEN=1\n"
+
+
+def test_an_old_mtime_with_a_recent_ctime_is_not_cached(agent, source, monkeypatch):
+    """R1：修改时间被改回很久以前，ctime 却是刚才：时间戳还可能没变，哈希不进缓存。"""
+    target = source / "docs/a.md"
+    target.write_text("b\n")
+    os.utime(target, (time.time() - 3600, time.time() - 3600))
+    agent.delta_digests.clear()
+    hashed = []
+    real = workspace_module.hash_fd
+
+    def spy(fd, size, deadline=None):
+        hashed.append(size)
+        return real(fd, size, deadline)
+
+    monkeypatch.setattr(workspace_module, "hash_fd", spy)
+    call(agent, "export", "one", delta=True)
+    first = len(hashed)
+    call(agent, "export", "one", delta=True)
+    assert first and len(hashed) == 2 * first

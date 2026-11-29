@@ -56,6 +56,8 @@ DIRECT_STALL_SECONDS = 120
 SESSION_COPY_TIMEOUT = 5 * 60
 # 换运行时从开始准备目标到收尾的总时限；增量同步没做成改走整包复制时，整包复制重新拿到这么多。
 SWITCH_TIMEOUT = 25 * 60
+# 隔离的期限：每进一步（隔离、等手上的一轮结束、增量没做成改走整包复制）从当时起往后算这么久。
+FENCE_WINDOW = timedelta(minutes=30)
 # 整包复制第一步的提示（增量同步没做成、改走整包复制时也回到这一句）。
 COPY_PHASE = "准备目标工作文件"
 # 节点打包时发现源文件（含会话状态镜像）在复制途中变了，报的固定提示。
@@ -1110,13 +1112,13 @@ async def prepare_switch(
     bot.workspace_phase = "等待进行中的任务结束" if drain else "检查目标目录"
     bot.workspace_operation_id = operation_id
     bot.workspace_target_relay_id, bot.workspace_target_dir = target.id, directory
-    bot.workspace_deadline = utcnow() + timedelta(minutes=30)
+    bot.workspace_deadline = utcnow() + FENCE_WINDOW
     await session.commit()
     try:
         if drain:
             await memory_transfer.drain(session, bot, cancelled=cancelled)
             bot.workspace_phase = "检查目标目录"
-            bot.workspace_deadline = utcnow() + timedelta(minutes=30)
+            bot.workspace_deadline = utcnow() + FENCE_WINDOW
             await session.commit()
         async with asyncio.timeout(SWITCH_TIMEOUT) as budget:
             capability = await require_workspace(target, cipher)
