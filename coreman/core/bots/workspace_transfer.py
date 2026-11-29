@@ -1040,6 +1040,7 @@ async def prepare_switch(
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
     rebound: set[uuid.UUID] | None = None,
+    notes: dict[str, Any] | None = None,
 ) -> tuple[str, bool, set[uuid.UUID]]:
     """Caller owns bot row lock. Intermediate commits persist fence and recovered memory.
 
@@ -1056,6 +1057,9 @@ async def prepare_switch(
     `rebound`：调用方已经读到的、带着「原生记录还在更早的实例上」记号的会话（只改绑定之后还
     没接过来的）。搬会话那一步按库里此刻的值重读：记号仍有效、指向别的实例的不从正要离开的实例
     导出，从记号里的实例取（`fetch_rebound`）；没有就不多查也不多问。
+
+    `notes`：调用方给一个字典，这里把换过去之后文件已经在目标目录里的技能记进
+    `notes["skills_present"]`（见 workspace_delta.skills_present），调用方据此不再重装它们。
     """
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
@@ -1206,6 +1210,10 @@ async def prepare_switch(
                         with_state=mirroring,
                     )
                 mirror_visible = mirroring and bool(mirrors)
+                if notes is not None:
+                    notes["skills_present"] = await workspace_delta.skills_present(
+                        session, bot, target, directory, cipher, capability
+                    )
             else:
                 await call_agent(
                     target,

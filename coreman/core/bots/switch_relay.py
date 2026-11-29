@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -370,6 +371,8 @@ async def switch_relay(
     moved_skills: list[BotSkill] = []
     # 还是原来那个目录（同一节点同一路径，或共享盘上的同一份）：换完之后旧目录照常在用，不能删。
     reused = True
+    # prepare_switch 往里记：换过去之后文件已经在目标目录里的技能（增量同步的开关开着时才有）。
+    notes: dict[str, Any] = {}
     requested_directory = target_directory
     target_directory = bot.working_dir
     if not same_relay or changing_directory:
@@ -387,6 +390,7 @@ async def switch_relay(
                 drain=drain,
                 cancelled=cancelled,
                 rebound=pending,
+                notes=notes,
             )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
@@ -402,7 +406,11 @@ async def switch_relay(
                     ),
                 )
             )
+            present = notes.get("skills_present") or set()
             for item in installed:
+                if item.status == "installed" and item.skill_id in present:
+                    # 文件随这次复制到了目标目录，内容与源一致：不用重装。
+                    continue
                 item.status = "failed"
                 item.error_message = "实例已切换，原授权仍保留，请重新安装以确认目标实例代码。"
                 moved_skills.append(item)

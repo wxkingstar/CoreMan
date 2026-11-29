@@ -3980,3 +3980,109 @@ async def test_delta_switch_fetches_a_session_still_held_by_an_earlier_instance(
     assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
     assert str(rows["u2"].inherited_from) == plain
     assert await _raw_note_is_null(db_session, bot, "u2") is True
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["delta", "full-copy", "setting-off", "old-target", "node-error", "garbled-answer"],
+)
+async def test_skills_whose_files_arrived_are_not_reinstalled(
+    client, db_session, monkeypatch, tmp_path, case
+):
+    import shutil
+
+    from coreman.core.bots import switch_relay as switch_module
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.db.models import BotSkill, Skill, SkillSource
+
+    bot, old, target, agents, seen = await _delta_agents(
+        db_session, tmp_path, monkeypatch, setting="off" if case == "setting-off" else "on"
+    )
+    if case == "full-copy":
+        # 第一次换到这台：没有基准，走整包复制；文件一样是按哈希核对过才落位的。
+        shutil.rmtree(tmp_path / "destination" / bot.bot_key)
+    source_row = SkillSource(key="tools", label="Tools", git_url="https://github.com/example/s.git")
+    db_session.add(source_row)
+    await db_session.flush()
+    skills = {
+        name: Skill(name=name, source_id=source_row.id, enabled=True)
+        for name in ("query", "gone", "broken")
+    }
+    # 需要 OAuth 的 MCP 技能：.mcp.json 里的服务名按员工取。
+    skills["docs"] = Skill(
+        name="docs", source_id=source_row.id, enabled=True, install_type="mcp", mcp_oauth=True
+    )
+    db_session.add_all(skills.values())
+    await db_session.flush()
+    db_session.add_all(
+        [
+            BotSkill(bot_id=bot.id, skill_id=skills["query"].id, status="installed"),
+            BotSkill(bot_id=bot.id, skill_id=skills["gone"].id, status="installed"),
+            # 之前就装坏了的：文件在也照旧重装。
+            BotSkill(
+                bot_id=bot.id, skill_id=skills["broken"].id, status="failed", installed_at=utcnow()
+            ),
+            BotSkill(bot_id=bot.id, skill_id=skills["docs"].id, status="installed"),
+        ]
+    )
+    await db_session.commit()
+    source = tmp_path / "source" / bot.bot_key
+    for name in ("query", "broken"):
+        (source / ".agents/skills" / name).mkdir(parents=True)
+        (source / ".agents/skills" / name / "SKILL.md").write_text(f"# {name}\n")
+    server = f"docs-{bot.id.hex[:8]}"
+    (source / ".mcp.json").write_text(json.dumps({"mcpServers": {server: {"url": "https://x"}}}))
+    reinstalled = []
+
+    async def reinstall(session, cipher, *, bot, rows, actor):
+        reinstalled.extend(row.skill_id for row in rows)
+
+    monkeypatch.setattr(switch_module, "reinstall_after_switch", reinstall)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "workspace-skills" and case == "node-error":
+            seen.append((operation, payload or {}))
+            raise workspace_transfer.AgentError("Agent 连接失败（ReadTimeout）")
+        result = await real(relay, cipher, operation, payload)
+        if operation == "ping" and relay.id == target.id and case == "old-target":
+            result = {k: v for k, v in result.items() if k != "workspace_delta"}
+        if operation == "workspace-skills" and case == "garbled-answer":
+            result = {**result, "present": "all"}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    seen.clear()
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+
+    async def status(name):
+        row = await db_session.get(BotSkill, (bot.id, skills[name].id), populate_existing=True)
+        return row.status, row.error_message
+
+    asked = [p for op, p in seen if op == "workspace-skills"]
+    if case in ("delta", "full-copy"):
+        # 文件在、原来就装好的两个不动；文件没到的、之前就装坏了的照旧重装。
+        assert await status("query") == ("installed", None)
+        assert await status("docs") == ("installed", None)
+        assert sorted(reinstalled) == sorted([skills["gone"].id, skills["broken"].id])
+        # 只问原来装好的；MCP 型带上按员工取的服务名。
+        (payload,) = asked
+        assert payload["working_dir"] == str(tmp_path / "destination" / bot.bot_key)
+        assert sorted((item["name"], item["kind"]) for item in payload["skills"]) == [
+            ("docs", "mcp"),
+            ("gone", "git"),
+            ("query", "git"),
+        ]
+        assert next(i for i in payload["skills"] if i["name"] == "docs")["server"] == server
+        # 问在文件落位之后。
+        operations = [op for op, _ in seen]
+        placed = "workspace-finish" if case == "full-copy" else "workspace-delta"
+        assert operations.index("workspace-skills") > operations.index(placed)
+    else:
+        # 开关关着、目标不支持、问不到、答得不像样：和今天一样，装过的全部重装。
+        assert (await status("query"))[0] == "failed"
+        assert sorted(reinstalled) == sorted(skill.id for skill in skills.values())
+        assert len(asked) == (0 if case in ("setting-off", "old-target") else 1)
+    assert (await status("gone"))[0] == "failed"

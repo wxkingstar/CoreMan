@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -24,13 +25,15 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer as transfer
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, RelayServer, Setting
+from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
 from coreman.core.errors import ApiError
+from coreman.core.knowledge.skill_policy import mcp_server_name
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.timeutils import utcnow
@@ -46,6 +49,10 @@ MIN_SAMPLE_BYTES = 256 * 1024
 # 文件之外的收尾（部署记忆、会话、改绑定）估这么多秒；估出来的数按 5 秒取整。
 ETA_OVERHEAD_SECONDS = 10
 ETA_STEP = 5
+# 节点只认这样的技能名与服务名（与 install-skill 同一条规则）；别的不问，照旧重装。
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+# 一次最多问这么多个（节点的上限）；装得更多的不问，照旧全部重装。
+MAX_SKILLS = 500
 
 
 def clock() -> float:
@@ -323,3 +330,54 @@ async def sync_fenced(
     )
     await session.commit()
     return set(result.mirrors)
+
+
+async def skills_present(
+    session: AsyncSession,
+    bot: Bot,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    capability: dict[str, Any],
+) -> set[uuid.UUID]:
+    """换过去之后，哪些装着的技能文件已经在目标目录里：它们随文件到了（内容与源一致），不用重装。
+
+    开关关着、目标节点不支持、问不到或答得不像样时返回空集合，调用方照旧全部重装。
+    """
+    if capability.get(PING_CAPABILITY) != 1 or not await enabled(session):
+        return set()
+    rows = (
+        await session.execute(
+            select(Skill)
+            .join(BotSkill, BotSkill.skill_id == Skill.id)
+            .where(
+                BotSkill.bot_id == bot.id,
+                BotSkill.status == "installed",
+                Skill.deleted_at.is_(None),
+            )
+        )
+    ).scalars()
+    asked: list[dict[str, str]] = []
+    for skill in rows:
+        item = {"id": str(skill.id), "name": skill.name, "kind": skill.install_type}
+        if skill.install_type == "mcp":
+            item["server"] = mcp_server_name(skill, bot.id)
+        if all(SKILL_NAME.fullmatch(item[key]) for key in ("name", "server") if key in item):
+            asked.append(item)
+    if not asked or len(asked) > MAX_SKILLS:
+        return set()
+    try:
+        result = await transfer.node_call(
+            target,
+            cipher,
+            "workspace-skills",
+            {"working_dir": directory, "bot_id": str(bot.id), "skills": asked},
+        )
+    except (AgentError, TimeoutError) as exc:
+        log.info("workspace_skills_check_failed", bot_id=str(bot.id), error=type(exc).__name__)
+        return set()
+    known = {item["id"] for item in asked}
+    present = result.get("present")
+    if not isinstance(present, list):
+        return set()
+    return {uuid.UUID(key) for key in present if isinstance(key, str) and key in known}
