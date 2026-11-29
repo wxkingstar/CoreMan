@@ -1010,9 +1010,14 @@ class Workspace:
 
         if not state_mirror.SUPPORTED or not self.agent.state_mirror_enabled():
             return None
-        if not self.agent.state_mirror_idle(str(self.root), state_mirror.IDLE_WAIT):
+        # 等镜像与列清单、算哈希共用一份时间：不能让带镜像把导出拖过平台的超时。
+        deadline = time.monotonic() + state_mirror.STATE_EXPORT_BUDGET
+        wait = min(state_mirror.IDLE_WAIT, deadline - time.monotonic())
+        if not self.agent.state_mirror_idle(str(self.root), wait):
             return None
-        return state_mirror.transfer_files(self.root, files_left, bytes_left)
+        if time.monotonic() >= deadline:
+            return None
+        return state_mirror.transfer_files(self.root, files_left, bytes_left, deadline)
 
     def shareable(self, rel):
         """换机复制能否带走：不像凭据，或虽然像凭据但被所在仓库跟踪。"""
@@ -1545,6 +1550,11 @@ class Workspace:
             if not p.is_file() or p.stat().st_size != entry["size"] or digest(p) != entry["hash"]:
                 raise self.error("迁移文件不完整或校验失败")
             p.chmod(int(entry.get("mode", 0o644)) & 0o777)
+            if PurePosixPath(entry["path"]).parts[:1] == (STATE_DIR,):
+                # 镜像目录只给本用户：解包时建的目录按默认权限，这里收紧。
+                for parent in PurePosixPath(entry["path"]).parents:
+                    if str(parent) != ".":
+                        (files / parent).chmod(0o700)
         for entry in record["manifest"]:
             if "link" in entry:
                 p = self.path(entry["path"], files, allow_link=True, transfer=True)

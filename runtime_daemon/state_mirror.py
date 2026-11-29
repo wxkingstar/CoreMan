@@ -43,7 +43,7 @@ from .agent import (
     SESSION_ONE_FILES,
     OperationError,
 )
-from .workspace import STATE_DIR
+from .workspace import STATE_DIR, forbidden, secret_name
 
 LOG = logging.getLogger("coreman-runtime")
 
@@ -82,6 +82,9 @@ RESTORE_WAIT = 5.0
 RESTORE_POLL = 0.2
 # 导出、查询前等刚结束的那一轮镜像完，最多这么久。
 IDLE_WAIT = 30.0
+# 换机导出里带上镜像这一步（等刚结束的一轮镜像完、列清单、算哈希）一共最多这么久：平台调用
+# workspace-export 的超时是 130 秒，带镜像不能让本来能成的换机超时。超了就不带。
+STATE_EXPORT_BUDGET = 45.0
 DEFAULT_TTL_HOURS = 72
 PRUNE_EVERY = 3600.0
 
@@ -996,14 +999,60 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
 # ---- 换机复制 ----
 
 
-def transfer_files(
-    workspace: Path, max_files: int, max_total: int
-) -> tuple[list[dict], int] | None:
-    """换机时随工作目录带走的镜像文件：（清单项，总字节数）；带不下（超过文件数或总量上限）返回
-    None。没有镜像目录、平台不支持时是空清单。
+def transfer_candidates(
+    folder: int, provider: str, sid: str
+) -> list[tuple[str, tuple[str, ...]]] | None:
+    """一个会话镜像里随换机带的文件（相对 `.coreman-state/` 的名字，逐级目录）：清单与它列的
+    原生文件副本。镜像不完整（没有像样的清单、有 turn.open、清单对不上这个会话）或有不能带的名字
+    （打包与导入会拒绝的）时返回 None。"""
+    try:
+        os.stat(OPEN_MARK, dir_fd=folder, follow_symlinks=False)
+        return None
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return None
+    manifest = read_manifest(folder)
+    if manifest is None or manifest.get("provider") != provider or manifest.get("session") != sid:
+        return None
+    names = [(MANIFEST,)]
+    for item in manifest["files"]:
+        parts = PurePosixPath(item["path"]).parts
+        if not parts or str(PurePosixPath(item["path"])) != item["path"] or ".." in parts:
+            return None
+        names.append((FILES, item["area"], *parts))
+    found = []
+    for parts in names:
+        rel = "/".join((STATE_DIR, provider, sid, *parts))
+        try:
+            rel.encode("utf-8")
+        except UnicodeEncodeError:
+            return None
+        if (
+            any(ord(c) < 32 or ord(c) == 127 or c == "\\" for c in rel)
+            or forbidden(rel, transfer=True, state=True)
+            or secret_name(rel)
+        ):
+            return None
+        found.append((rel, parts))
+    rels = {rel for rel, _parts in found}
+    if len(rels) != len(found) or any(
+        str(parent) in rels for rel in rels for parent in PurePosixPath(rel).parents
+    ):
+        return None
+    return found
 
-    和镜像目录里的其他读写一样只走目录描述符：链接、管道、设备、别处还有硬链接的文件、不是本用户的
-    文件，一律不带，也不进清单（员工写得到这个目录）。哈希与大小来自打开的描述符本身。
+
+def transfer_files(
+    workspace: Path, max_files: int, max_total: int, deadline: float | None = None
+) -> tuple[list[dict], int] | None:
+    """换机时随工作目录带走的镜像文件：（清单项，总字节数）；带不下（超过文件数、总量上限或
+    deadline）返回 None。没有镜像目录、平台不支持时是空清单。
+
+    只带真正的镜像内容：顶层的 `.gitignore`，和每个完整会话镜像（见 transfer_candidates）的清单
+    与它列的文件；别的名字（员工写得到这个目录）一律不带。每个文件按目录描述符打开：链接、管道、
+    设备、别处还有硬链接的文件、不是本用户的文件、比清单列的短的文件，都使整个会话不带。哈希与大小来自
+    打开的描述符本身。deadline 是 time.monotonic() 的时刻。
     """
     if not SUPPORTED:
         return [], 0
@@ -1014,60 +1063,87 @@ def transfer_files(
     entries: list[dict] = []
     total = 0
 
-    def walk(folder: int, prefix: tuple[str, ...]) -> bool:
+    def take(folder: int, parts, rel: str, minimum: int = 0) -> dict | None:
+        """folder 下的一个文件的清单项；不能带返回 None；超过总量上限或 deadline 抛 Expired。"""
         nonlocal total
-        if len(prefix) > MAX_DEPTH:
-            return True
         try:
-            found = sorted(os.scandir(folder), key=lambda entry: entry.name)
+            parent = open_dirs(folder, parts[:-1])
         except OSError:
-            return True
-        for entry in found:
-            try:
-                if entry.is_dir(follow_symlinks=False):
-                    child, _created = open_dir(folder, entry.name)
-                    try:
-                        if not walk(child, (*prefix, entry.name)):
-                            return False
-                    finally:
-                        os.close(child)
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                fd = open_regular(folder, entry.name)
-            except OSError:
-                continue
-            try:
-                if not owned_file(fd):
-                    continue
-                digest = hashlib.sha256()
-                size = 0
-                while chunk := os.read(fd, COPY_CHUNK):
-                    digest.update(chunk)
-                    size += len(chunk)
-                    if total + size > max_total:
-                        return False
-                mode = stat.S_IMODE(os.fstat(fd).st_mode) & 0o777
-            except OSError:
-                continue
-            finally:
-                os.close(fd)
-            total += size
-            entries.append(
-                {
-                    "path": "/".join((STATE_DIR, *prefix, entry.name)),
-                    "size": size,
-                    "hash": digest.hexdigest(),
-                    "mode": mode,
-                }
-            )
-            if len(entries) > max_files:
-                return False
-        return True
+            return None
+        try:
+            fd = open_regular(parent, parts[-1])
+        except OSError:
+            return None
+        finally:
+            os.close(parent)
+        try:
+            if not owned_file(fd):
+                return None
+            digest = hashlib.sha256()
+            size = 0
+            while chunk := os.read(fd, COPY_CHUNK):
+                if deadline is not None and time.monotonic() > deadline:
+                    raise Expired
+                digest.update(chunk)
+                size += len(chunk)
+                if total + size > max_total:
+                    raise Expired
+            mode = stat.S_IMODE(os.fstat(fd).st_mode) & 0o777
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+        if size < minimum:
+            return None
+        total += size
+        return {"path": rel, "size": size, "hash": digest.hexdigest(), "mode": mode}
 
     try:
-        if not walk(state, ()):
-            return None
+        top = take(state, (".gitignore",), f"{STATE_DIR}/.gitignore")
+        if top is not None:
+            entries.append(top)
+        for provider in PROVIDERS:
+            try:
+                backend = open_dirs(state, (provider,))
+                names = sorted(
+                    entry.name
+                    for entry in os.scandir(backend)
+                    if SESSION_ID.fullmatch(entry.name) and entry.is_dir(follow_symlinks=False)
+                )
+            except OSError:
+                continue
+            try:
+                for sid in names:
+                    if deadline is not None and time.monotonic() > deadline:
+                        raise Expired
+                    try:
+                        folder, _created = open_dir(backend, sid)
+                    except OSError:
+                        continue
+                    try:
+                        listed = transfer_candidates(folder, provider, sid)
+                        if listed is None:
+                            continue
+                        mark, before = len(entries), total
+                        minimum = {
+                            (FILES, item["area"], *PurePosixPath(item["path"]).parts): item["size"]
+                            for item in (read_manifest(folder) or {"files": []})["files"]
+                        }
+                        for rel, parts in listed:
+                            entry = take(folder, parts, rel, minimum.get(parts, 0))
+                            if entry is None:
+                                del entries[mark:]
+                                total = before
+                                break
+                            entries.append(entry)
+                            if len(entries) > max_files:
+                                raise Expired
+                    finally:
+                        os.close(folder)
+            finally:
+                os.close(backend)
+    except Expired:
+        return None
     finally:
         os.close(state)
     return entries, total

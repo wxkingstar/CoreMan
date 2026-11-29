@@ -263,3 +263,150 @@ def test_target_accepts_state_paths_only_with_the_flag(agent):
                 manifest=[{**entry, "path": path}],
                 state_mirror=True,
             )
+
+
+def test_only_complete_session_mirrors_travel_and_junk_cannot_break_the_switch(agent):
+    call(agent, "init", "one")
+    good, native = mirrored_session(agent)
+    open_turn, _ = mirrored_session(agent)
+    broken, _ = mirrored_session(agent)
+    missing, _ = mirrored_session(agent)
+    base = agent.root / "one" / STATE_DIR
+    secret = base / "claude"
+    (secret / open_turn / "turn.open").write_text("relay-b")
+    (secret / broken / "manifest.json").write_text("{")
+    (secret / missing / "files" / "project" / f"{missing}.jsonl").unlink()
+    for name in (".env", "id.key", ".coreman-x", "bad\nname"):
+        (base / name).write_text("junk")
+        (secret / good / name).write_text("junk")
+    other = base / "other" / str(uuid.uuid4())
+    other.mkdir(parents=True)
+    (other / "manifest.json").write_text("{}")
+    (base / "claude" / "not-a-session").mkdir()
+    (base / "claude" / "not-a-session" / "x").write_text("junk")
+
+    export = pack_to(agent, "one", "two", state_mirror=True)
+
+    assert export["state_included"] is True
+    assert set(state_paths(export["manifest"])) == {
+        f"{STATE_DIR}/.gitignore",
+        f"{STATE_DIR}/claude/{good}/manifest.json",
+        f"{STATE_DIR}/claude/{good}/files/project/{good}.jsonl",
+    }
+    target = agent.root / "two" / STATE_DIR
+    assert sorted(p.name for p in (target / "claude").iterdir()) == [good]
+    assert not (target / "other").exists() and not (target / ".env").exists()
+    assert state_mirror.status(agent, "two", [good])["available"] == [good]
+    assert state_mirror.restore(agent, "two", good) == "restored"
+    assert (agent.claude_project_dir("two") / f"{good}.jsonl").read_bytes() == native.read_bytes()
+
+
+def test_the_state_step_has_a_time_budget_for_hashing(agent, monkeypatch):
+    call(agent, "init", "one")
+    (agent.root / "one/notes.md").write_text("work files\n")
+    mirrored_session(agent)
+    plain = call(agent, "export", "one")
+    clock = [1000.0]
+    monkeypatch.setattr(state_mirror.time, "monotonic", lambda: clock[0])
+    real = state_mirror.os.read
+
+    def slow(fd, size):
+        clock[0] += state_mirror.STATE_EXPORT_BUDGET
+        return real(fd, size)
+
+    monkeypatch.setattr(state_mirror.os, "read", slow)
+
+    asked = call(agent, "export", "one", state_mirror=True)
+
+    assert asked["state_included"] is False
+    assert {k: v for k, v in asked.items() if k != "state_included"} == plain
+
+
+def test_the_idle_wait_counts_against_the_same_budget(agent, monkeypatch):
+    call(agent, "init", "one")
+    mirrored_session(agent)
+    plain = call(agent, "export", "one")
+    clock = [1000.0]
+    monkeypatch.setattr(state_mirror.time, "monotonic", lambda: clock[0])
+    waits = []
+
+    def idle(working_dir, timeout):
+        waits.append(timeout)
+        clock[0] += timeout
+        return True
+
+    agent.state_mirror_idle = idle
+    monkeypatch.setattr(state_mirror, "IDLE_WAIT", state_mirror.STATE_EXPORT_BUDGET + 100)
+
+    asked = call(agent, "export", "one", state_mirror=True)
+
+    assert waits == [state_mirror.STATE_EXPORT_BUDGET]
+    assert asked["state_included"] is False
+    assert {k: v for k, v in asked.items() if k != "state_included"} == plain
+
+
+def swap_before_open(monkeypatch, make):
+    """让镜像里的文件在打包真正打开它之前被换成别的东西。"""
+    real = state_mirror.open_transfer_file
+
+    def swapped(workspace, rel):
+        if rel.endswith(".jsonl"):
+            path = workspace / rel
+            path.unlink()
+            make(path)
+        return real(workspace, rel)
+
+    monkeypatch.setattr(state_mirror, "open_transfer_file", swapped)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "fifo"])
+def test_a_mirror_file_swapped_before_it_is_read_fails_the_pack_cleanly(agent, monkeypatch, kind):
+    call(agent, "init", "one")
+    mirrored_session(agent)
+    asked = call(agent, "export", "one", state_mirror=True)
+    outside = agent.root / "outside.bin"
+    outside.write_bytes(os.urandom(4096))
+
+    def make(path):
+        if kind == "symlink":
+            path.symlink_to(outside)
+        else:
+            os.mkfifo(path)
+
+    swap_before_open(monkeypatch, make)
+
+    with pytest.raises(OperationError):
+        call(
+            agent,
+            "pack",
+            "one",
+            action="create",
+            manifest=asked["manifest"],
+            transfer_id=str(uuid.uuid4()),
+            state_mirror=True,
+        )
+    needle = outside.read_bytes()[:64]
+    for path in agent.root.glob(".coreman-transfer-*/**/*"):
+        if path.is_file():
+            assert needle not in path.read_bytes()
+
+
+def test_ping_reports_state_transfer_only_when_this_instance_would_include_it(agent, monkeypatch):
+    assert agent.dispatch({"type": "ping"})["workspace_state"] == 1
+    monkeypatch.setattr(agent, "state_mirror_enabled", lambda: False)
+    assert agent.dispatch({"type": "ping"})["workspace_state"] == 0
+    monkeypatch.undo()
+    monkeypatch.setattr(state_mirror, "SUPPORTED", False)
+    assert agent.dispatch({"type": "ping"})["workspace_state"] == 0
+
+
+def test_directories_made_for_the_mirror_on_the_target_are_private(agent):
+    call(agent, "init", "one")
+    sid, _ = mirrored_session(agent)
+
+    pack_to(agent, "one", "two", state_mirror=True)
+
+    target = agent.root / "two" / STATE_DIR
+    folders = [target, *(p for p in target.rglob("*") if p.is_dir())]
+    assert len(folders) >= 5
+    assert {oct(p.stat().st_mode & 0o777) for p in folders} == {"0o700"}
