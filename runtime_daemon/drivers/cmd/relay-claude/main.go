@@ -269,6 +269,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			// A resume_fallback note is used when --resume finds no session.
 			"resume_fallback_v1": true,
 			"session_fork_v1":    true,
+			// Tool starts carry x_target (what the call acts on) for the
+			// platform's tool trace.
+			"tool_trace_v1": true,
 		},
 	})
 }

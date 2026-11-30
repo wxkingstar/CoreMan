@@ -85,6 +85,8 @@ class Outcome:
     tool_events: int = 0
     usage_events: int = 0
     tools: list[str] = field(default_factory=list)
+    # 工具轨迹：每次工具调用的工具名与操作对象（已过出站闸门），收尾时记到对话记录上。
+    tool_trace: list[dict[str, str]] = field(default_factory=list)
     usage: UsageEvent | None = None
     # 运行时随响应带回的订阅额度原样保存，收尾时校验后写入实例。
     rate_limits: dict[str, Any] | None = None

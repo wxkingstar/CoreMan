@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import AsyncIterator
 
 from coreman.core.bus import outbox
-from coreman.core.chat import dispatch, group_observe
+from coreman.core.chat import dispatch, group_observe, tool_trace
 from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import LiveConflictError
@@ -236,6 +236,13 @@ class ConverseStage(ChatStageBase):
         elif isinstance(event, ToolUseStart):
             out.tool_events += 1
             out.tools.append(event.name)
+            tool_trace.add(
+                out.tool_trace,
+                name=event.name,
+                target=event.target,
+                summary=event.summary,
+                redact=ctx.redact,
+            )
             writer.add_tool(event.name, event.summary, event.command)
         elif isinstance(event, PlanUpdate):
             writer.set_plan(event.items)

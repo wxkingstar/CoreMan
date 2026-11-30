@@ -283,6 +283,20 @@ def test_both_drivers_declare_additive_personal_tools():
         assert "session_fork_v1" in module.DRIVER_CAPABILITIES[provider]
 
 
+@pytest.mark.parametrize("advertised", [None, "true", True])
+async def test_tool_trace_capability_is_forwarded_for_claude_only(
+    healing_daemon, monkeypatch, advertised
+):
+    """工具轨迹的操作对象只有 Claude 驱动要补：它声明了才上报；别的驱动声明了也不转发。"""
+    daemon = healing_daemon
+    declare_capabilities(daemon, monkeypatch, "claude", {"tool_trace_v1": advertised})
+    await daemon.discover()
+    assert daemon.capabilities["claude"]["tool_trace_v1"] is (advertised is True)
+    declare_capabilities(daemon, monkeypatch, "codex", {"tool_trace_v1": True})
+    await daemon.discover()
+    assert "tool_trace_v1" not in daemon.capabilities["codex"]
+
+
 async def test_opencode_waits_for_its_relay_then_starts_an_agent(healing_daemon, monkeypatch):
     """注册早于 OpenCode 支持的节点：装上 CLI 先照常上报，心跳补来 relay 后再起 Agent。"""
     daemon = healing_daemon

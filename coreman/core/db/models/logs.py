@@ -87,6 +87,9 @@ class ChatLog(Base):
     file_info: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     response_content: Mapped[str | None] = mapped_column(Text)
     tools_used: Mapped[list[str]] = mapped_column(ARRAY(Text()), server_default=text("'{}'"))
+    # 这一轮的工具轨迹：[{"tool", "target"}]，只有工具名和操作对象，不含工具输出；已过出站闸门。
+    # 个人助理不记（它的对话内容是封存的）。见 core/chat/tool_trace.py。
+    tool_trace: Mapped[list[dict[str, Any]] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(Text)
     error_code: Mapped[str | None] = mapped_column(Text)
     error_message: Mapped[str | None] = mapped_column(Text)

@@ -296,6 +296,11 @@ class ChatTaskHandler(
             await self._cancelled_before_open(ctx)
             return None
         await self._read_group_cards(ctx, intake)
+        # 换到另一种底座之后的第一轮：开轮前先把接续摘要写好（没配摘要模型时什么都不做）。
+        await self._prepare_handoff(ctx, intake)
+        if ctx.cancel_event.is_set():
+            await self._cancelled_before_open(ctx)
+            return None
         pre = await self._open_turn(ctx, intake, relay, started)
         # 首帧必须等流建好并提交之后再写：flush 走的是另一个事务，看不见未提交的那一行。
         await pre.writer.flush(force=True)

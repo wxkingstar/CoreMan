@@ -91,6 +91,8 @@ ENTITY_SELECTS = {
     "coreman/core/chat/human_collaboration.py": 2,  # session.scalar，自动还原
     "coreman/core/chat/interactions.py": 2,  # 交互状态：显式还原，读不出来的当作没有
     "coreman/core/chat/session_carry.py": 1,  # 显式还原
+    # 接续摘要的输入：只读普通员工的对话记录（先按员工类型挡掉个人助理，助理的行一概不读）
+    "coreman/core/chat/handoff.py": 1,
     "coreman/core/escalations/media_recovery.py": 1,  # session.scalar
     "coreman/core/escalations/service.py": 2,  # session.scalar；只读状态
     "coreman/core/knowledge/installation.py": 1,  # session.scalar

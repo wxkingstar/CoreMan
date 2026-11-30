@@ -1476,3 +1476,93 @@ async def test_next_turn_of_a_session_waits_for_the_previous_one_still_running_o
     assert (await task_row(db_session, later.id)).status == "succeeded"
     log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == later.id))
     assert log is not None and log.relay_server_id == spare.id
+
+
+# ---- 被打断那一轮做过什么：续跑的一轮看得到它的工具轨迹；与接续摘要并存时不重复 ----
+
+
+async def _traced(db_session: AsyncSession, claimed: Task, trace: list[dict] | None) -> None:
+    """给被打断的那一轮的对话记录补上（或去掉）工具轨迹。"""
+    from coreman.core.db.models import ChatLog
+
+    origin = int(str(claimed.dedupe_key).removeprefix("auto-continue:"))
+    await db_session.execute(
+        update(ChatLog).where(ChatLog.task_id == origin).values(tool_trace=trace)
+    )
+    await db_session.commit()
+
+
+async def test_continuation_hears_which_tools_the_interrupted_turn_had_called(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.runtime.worker.chat.capacity import INTERRUPTED_TRACE
+
+    claimed = await _interrupt(db_session, db_engine, monkeypatch, "已写入 3 条记录", native=False)
+    calls = [{"tool": "Bash", "target": f"python load.py --part {i}"} for i in range(25)]
+    await _traced(db_session, claimed, calls)
+    fake = FakeRelay("normal")
+    await run(db_engine, claimed, fake)
+    block = turn_block(fake.requests[0])
+    # 紧跟在中断前已回复的内容后面；太长只留最后 20 次。
+    assert f"已写入 3 条记录\n{INTERRUPTED_TRACE}（更早的 5 次调用略）；" in block
+    assert "Bash（python load.py --part 24）" in block and "--part 4）" not in block
+
+
+async def test_continuation_without_a_trace_gets_the_same_note_as_before(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """被打断的那一轮没调过工具（或记录上没有轨迹，比如旧版本写的）：说明和以前一字不差。"""
+    from coreman.runtime.worker.chat.capacity import INTERRUPTED_TRACE
+
+    claimed = await _interrupt(db_session, db_engine, monkeypatch, "已写入 3 条记录", native=False)
+    await _traced(db_session, claimed, None)
+    fake = FakeRelay("normal")
+    await run(db_engine, claimed, fake)
+    block = turn_block(fake.requests[0])
+    # 说明后面紧接着的是本轮块里的下一条（或块的结尾），没有多出来的一行。
+    after = block.split(f"{INTERRUPTED_NOTE}\n已写入 3 条记录\n", 1)[1]
+    assert after.startswith(("- ", "[/SYS_TURN"))
+    assert INTERRUPTED_TRACE not in block
+
+
+async def test_continuation_on_another_backend_gets_the_summary_and_the_interrupted_note_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """换了底座后的续跑：接续摘要和中断说明各说各的，各出现一次；「不要重做」只由中断说明讲。"""
+    from coreman.runtime.worker.chat.capacity import INTERRUPTED_TRACE
+    from coreman.runtime.worker.chat_handler import ChatTaskHandler
+    from tests.integration.handoff_helpers import SUMMARY, StubSummarizer
+
+    claimed = await _interrupt(db_session, db_engine, monkeypatch, "已写入 3 条记录", native=False)
+    await _traced(db_session, claimed, [{"tool": "Bash", "target": "python load.py"}])
+    behind = uuid.uuid4()
+    await db_session.execute(
+        update(ChatSession)
+        .where(ChatSession.bot_id == claimed.bot_id)
+        .values(
+            inherited_from=behind,
+            lineage=[{"id": str(behind), "backend": "codex"}],
+            handoff_summary=SUMMARY,
+            handoff_summary_for=behind,
+        )
+    )
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    # 部署配了摘要模型（摘要已经写好，这一轮不会再去问它）。
+    stub = StubSummarizer()
+    ctx = build_ctx(
+        db_engine,
+        claimed,
+        relay_client_factory=lambda _r: fake.client(),
+        handoff_summarizer=stub,
+    )
+    await ChatTaskHandler().run(ctx)
+    await ctx.chat_logs.drain(5)
+    assert stub.transcripts == []
+    block = turn_block(fake.requests[0])
+    assert f"<handoff_summary>\n{SUMMARY}\n</handoff_summary>" in block
+    assert block.count(INTERRUPTED_NOTE) == 1 and CONTINUE_NOTE not in block
+    assert block.index("</handoff_summary>") < block.index(INTERRUPTED_NOTE)
+    assert f"已写入 3 条记录\n{INTERRUPTED_TRACE}Bash（python load.py）" in block
+    assert block.count("不要重做") == 1
+    assert (await task_row(db_session, claimed.id)).status == "succeeded"

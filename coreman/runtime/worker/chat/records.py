@@ -6,9 +6,11 @@ import uuid
 from datetime import UTC, datetime
 
 from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
+from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.card_replies import is_click
 from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.content import BuiltContent
+from coreman.core.chat.tool_trace import PERSONAL_MARK
 from coreman.core.db.models import CHAT_LOG_RUNNING
 from coreman.core.relay.sse import UsageEvent
 from coreman.runtime.worker.chat.models import Intake
@@ -23,6 +25,7 @@ def log_entry(
     relay_session_id: uuid.UUID | None = None,
     response_content: str | None = None,
     tools_used: list[str] | None = None,
+    tool_trace: list[dict[str, str]] | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
     usage: UsageEvent | None = None,
@@ -36,6 +39,10 @@ def log_entry(
     now = datetime.now(UTC)
     request_at = ctx.task.claimed_at or now
     finished = status != CHAT_LOG_RUNNING
+    trace = list(tool_trace or [])
+    if ctx.personal_tools_turn:
+        # 挂了本人的个人工具：一次没调也记上（开流时写的那一行就有，只结掉终态的收尾也留着它）。
+        trace = [{"tool": PERSONAL_MARK}, *trace]
     speaker = intake.speaker
     return ChatLogEntry(
         bot_id=intake.bot.id,
@@ -69,6 +76,8 @@ def log_entry(
         file_info=content.file_info if content else None,
         response_content=ctx.redact(response_content),
         tools_used=list(tools_used or []),
+        # 个人助理的对话内容是封存的，这一列不在封存范围里：助理的轨迹不记。
+        tool_trace=None if is_assistant(intake.bot) else (trace or None),
         error_code=error_code,
         error_message=error_message,
         latency_ms=int((now - request_at).total_seconds() * 1000) if finished else None,

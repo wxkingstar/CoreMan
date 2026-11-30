@@ -144,6 +144,13 @@ class Settings(BaseSettings):
     openai_api_key: SecretStr | None = Field(default=None, alias="OPENAI_API_KEY")
     # 飞书语音消息转文字（同一个 OPENAI_API_KEY）。
     transcribe_model: str = Field(default="gpt-4o-transcribe", alias="TRANSCRIBE_MODEL")
+    # 跨底座换运行时的接续摘要（core/chat/handoff.py）：一个通用的 chat completions 接口，地址写到
+    # `/v1` 这一级（平台请求 `<地址>/chat/completions`）。三项都填才启用；任一为空时不调用任何
+    # 外部接口，换过去的新会话照旧带最近的对话原文。启用后，换到另一种底座的会话在新底座上
+    # 第一轮开轮之前，它的对话正文与工具轨迹会发给这个接口。只有 worker 进程用到。
+    handoff_summary_base_url: str = Field(default="", alias="HANDOFF_SUMMARY_BASE_URL")
+    handoff_summary_model: str = Field(default="", alias="HANDOFF_SUMMARY_MODEL")
+    handoff_summary_api_key: SecretStr | None = Field(default=None, alias="HANDOFF_SUMMARY_API_KEY")
     # 飞书链接预览（core/feishu_link_preview）：注册了管理台网址规则的那个飞书应用，与它在开发者
     # 后台「事件与回调」里的 Verification Token、Encrypt Key（没开加密可不填）。缺一项就不展开。
     feishu_preview_app_id: str | None = Field(default=None, alias="FEISHU_PREVIEW_APP_ID")
@@ -266,6 +273,14 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_slash(cls, v: str) -> str:
         return v.rstrip("/")
+
+    @field_validator("handoff_summary_base_url")
+    @classmethod
+    def _check_handoff_url(cls, v: str) -> str:
+        v = v.strip().rstrip("/")
+        if v and not re.fullmatch(r"https?://\S+", v):
+            raise ValueError("HANDOFF_SUMMARY_BASE_URL 必须是 http(s) 地址")
+        return v
 
     @field_validator("master_key")
     @classmethod

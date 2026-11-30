@@ -1,4 +1,5 @@
 import asyncio
+import json
 import re
 import uuid
 from typing import Literal
@@ -1019,3 +1020,38 @@ async def test_turn_that_is_opened_again_still_carries_the_note(
     assert not await chat_logs.turned_since(
         db_session, relay_session_id=uuid.uuid4(), since=earlier, **where
     )
+
+
+async def test_tool_trace_is_recorded_with_the_turn(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """每轮把工具名和操作对象记到对话记录上：驱动直接给的、参数里带的都认，没有的留空。"""
+    bot, _, _ = await seed_bot(db_session)
+    await run(db_engine, await chat_task(db_session, bot, "跑一下测试"), FakeRelay("tool_trace"))
+    log = (await db_session.execute(select(ChatLog))).scalar_one()
+    assert log.tools_used == ["Read", "Bash", "update_plan"]
+    assert log.tool_trace == [
+        {"tool": "Read", "target": "docs/guide.md"},
+        {"tool": "Bash", "target": "npm test"},
+        {"tool": "update_plan", "target": ""},
+    ]
+    # 没调工具的一轮不记（NULL，不是空数组）。
+    await run(db_engine, await chat_task(db_session, bot, "谢谢"), FakeRelay("no_usage"))
+    logs = (await db_session.execute(select(ChatLog).order_by(ChatLog.id))).scalars().all()
+    assert logs[1].tool_trace is None
+
+
+async def test_tool_trace_goes_through_the_outbound_gate(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """命令里带着本轮注入的密钥：记到库里的操作对象只能是占位符。"""
+    bot, _, _ = await seed_bot(db_session, env={"MY_API_KEY": "bot-level-secret-value"})
+    fake = FakeRelay("leaks_in_tool")
+    await run(db_engine, await chat_task(db_session, bot, "查订单"), fake)
+    assert fake.requests[0]["env_vars"]["MY_API_KEY"] == "bot-level-secret-value"
+    log = (await db_session.execute(select(ChatLog))).scalar_one()
+    # 密钥不在，请求头的值被盖掉（新的口令写法表打成 ***，或闸门的占位符）。
+    assert "bot-level-secret-value" not in json.dumps(log.tool_trace, ensure_ascii=False)
+    [entry] = log.tool_trace
+    assert entry["tool"] == "Bash" and "https://api.example.com/orders" in entry["target"]
+    assert "***" in entry["target"] or PLACEHOLDER in entry["target"]

@@ -8,7 +8,7 @@ import time
 import uuid
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -56,12 +56,21 @@ from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.runtime.worker.background import TimeoutSupervisor
 from coreman.runtime.worker.chat.base import ChatStageBase
-from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE
+from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE, IMMEDIATE_ORIGINS
 from coreman.runtime.worker.chat.models import Intake, Prepared
 from coreman.runtime.worker.chat.records import log_entry
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.replies import open_stream
 from coreman.runtime.worker.stream_writer import StreamWriter
+
+if TYPE_CHECKING:
+    from coreman.core.chat.handoff import Summarizer
+
+
+# 等摘要时这一轮被停掉、留在后台写完的接续摘要（见 `OpenStage._prepare_handoff`）。
+HANDOFF_WRITES: set[asyncio.Task[None]] = set()
+# 同一份按（员工, 会话键）记：还在写的时候同一个会话键的下一轮等它，不再问摘要接口第二次。
+HANDOFF_IN_FLIGHT: dict[tuple[uuid.UUID, str], asyncio.Task[None]] = {}
 
 
 def session_viewer_url(ctx: TaskContext, relay: RelayServer, relay_session_id: uuid.UUID) -> str:
@@ -195,6 +204,71 @@ class OpenStage(ChatStageBase):
             await group_observe.read_cards(lines, intake.bot, intake.chat_id, ctx.cipher)
         except Exception as exc:  # noqa: BLE001 见上
             ctx.log.warning("group_cards_read_failed", error_type=type(exc).__name__)
+
+    async def _prepare_handoff(self, ctx: TaskContext, intake: Intake) -> None:
+        """换到另一种底座之后这个会话的第一轮：开轮之前把接续摘要写好——开轮时持有 bot 行锁，
+        不能在那里等外部接口。部署没配摘要模型时什么都不做，也不查库。
+
+        只为按会话键续接的轮次做。自己指定 relay 会话的入口（改写了 `_session_info` 的：问卷
+        提交、凭证与审批的续接、助理的几种回合）和协作的续接不带续接文本，用不上；旁听插话与
+        调度是当下才有意义的轮次，不为它等（会话上已经有写好的摘要时照样用）。个人助理不写。
+        出任何意外都不拦这一轮：这一轮照旧带原文。
+        """
+        summarizer = ctx.handoff_summarizer
+        if summarizer is None or is_assistant(intake.bot):
+            return
+        payload = ctx.task.payload
+        if (
+            type(self)._session_info is not OpenStage._session_info
+            or payload.get("origin") in IMMEDIATE_ORIGINS
+            or payload.get("collaboration_phase") == "resume"
+        ):
+            return
+        # 等摘要期间收到停止或新消息：立即返回，由调用方按开轮前取消收尾；摘要在后台照常写完，
+        # 留给下一轮用。后台任务放进 HANDOFF_WRITES 留住引用，免得没写完就被回收。
+        key = (intake.bot.id, intake.session_key)
+        writing = HANDOFF_IN_FLIGHT.get(key)
+        # 上一轮留在后台的那一份还没写完：等它，最多等一次摘要的时限（它开始得早，一般更快）。
+        timeout: float | None = None
+        if writing is None:
+            writing = asyncio.create_task(self._write_handoff(ctx, summarizer, intake))
+            HANDOFF_WRITES.add(writing)
+            writing.add_done_callback(HANDOFF_WRITES.discard)
+            HANDOFF_IN_FLIGHT[key] = writing
+            writing.add_done_callback(lambda _done: HANDOFF_IN_FLIGHT.pop(key, None))
+        else:
+            from coreman.core.chat import handoff
+
+            timeout = handoff.TIMEOUT_SECONDS
+        stopped = asyncio.create_task(ctx.cancel_event.wait())
+        try:
+            await asyncio.wait(
+                {writing, stopped}, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            stopped.cancel()
+        if not writing.done():
+            ctx.log.info("handoff_summary_left_running", reason=ctx.cancel_reason)
+
+    async def _write_handoff(
+        self, ctx: TaskContext, summarizer: Summarizer, intake: Intake
+    ) -> None:
+        """`_prepare_handoff` 的后台部分：写接续摘要。出什么错都只记日志，不往外抛。"""
+        from coreman.core.chat import handoff
+
+        try:
+            outcome = await handoff.ensure(
+                ctx.session_factory,
+                summarizer,
+                bot_id=intake.bot.id,
+                session_key=intake.session_key,
+                ttl_hours=int(await ctx.settings_store.get("session_ttl_hours", default=72)),
+            )
+        except Exception as exc:  # noqa: BLE001 摘要只是锦上添花，出什么错都不拦这一轮
+            ctx.log.warning("handoff_summary_step_failed", error_type=type(exc).__name__)
+            return
+        if outcome != "none":
+            ctx.log.info("handoff_summary", outcome=outcome)
 
     async def _wait_transcript(self, ctx: TaskContext, intake: Intake) -> bool:
         """个人助理：上一轮被取消、它的转录还在从节点传回来的路上时，等它到了再开轮。
@@ -560,15 +634,28 @@ class OpenStage(ChatStageBase):
                     ctx.turn_notes.append(opening_gap)
         resume_fallback = ""
         if info.inherited_from is not None:
-            from coreman.core.chat.session_carry import carried_context
+            from coreman.core.chat.session_carry import carried_context, handoff_context
 
-            carried = await carried_context(
-                session,
-                bot_id=bot.id,
-                session_key=intake.session_key,
-                # 沿革在前：来回换过运行时的，最初那一段也在里面。
-                relay_session_ids=list(dict.fromkeys([*info.lineage, info.inherited_from])),
-            )
+            # 沿革在前：来回换过运行时的，最初那一段也在里面。
+            carried_ids = list(dict.fromkeys([*info.lineage, info.inherited_from]))
+            carried: str | None
+            if info.handoff_summary and ctx.handoff_summarizer is not None:
+                # 换了底座、开轮前写好了接续摘要：带摘要和最后几轮原文，不带整段原文。部署把
+                # 摘要模型的配置去掉之后，之前写好还没用上的也不再用。
+                carried = await handoff_context(
+                    session,
+                    bot_id=bot.id,
+                    session_key=intake.session_key,
+                    relay_session_ids=carried_ids,
+                    summary=info.handoff_summary,
+                )
+            else:
+                carried = await carried_context(
+                    session,
+                    bot_id=bot.id,
+                    session_key=intake.session_key,
+                    relay_session_ids=carried_ids,
+                )
             if carried and info.inherited_from != info.relay_session_id:
                 ctx.turn_notes.append(carried)
             elif carried:
@@ -778,6 +865,11 @@ class OpenStage(ChatStageBase):
         ctx.private_turn = (
             wecom_personal.mounted(env) or ctx.task.kind == BOT_HELP_KIND or intake.solo
         )
+        from coreman.runtime.worker.chat import personal
+
+        # 挂了本人的个人工具：对话记录上记下（见 records.log_entry），这个会话不写接续摘要。
+        # 按这里实际下发的凭证认，不靠各驱动报上来的工具名。
+        ctx.personal_tools_turn = personal.mounted(env) or wecom_personal.mounted(env)
         # env 到这里才齐（业务系统 + 协作 + 两套个人工具 + 本人定时任务 + 个人凭证），
         # 出站闸门必须按最终的这一份建；个人凭证按值强制脱敏，不看键名。
         # 写进后台阶段的进程时，进程里还是开工那一轮的凭据：出站按那一份一起过滤。

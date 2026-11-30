@@ -348,6 +348,12 @@ class ChatSession(Base):
     # 上的第一轮开轮前把它接过来（或退回文字续接）并清空；"session" 与 relay_session_id 对不上
     # 的就是过期的，不算数。
     rebound_from: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 换到另一种底座之后、首轮开轮之前为这个会话写的接续摘要（见 core/chat/handoff.py），以及
+    # 它是为哪个 relay 会话写的（被留在身后的那个，即沿革最后一项）。首轮用它代替对话原文，
+    # 首轮成功即清空。只有 `handoff_summary_for`、没有正文：试过、没写成，这一次续接不再试。
+    # 与沿革最后一项对不上的就是为更早一次切换写的，不算数（见 sessions.handoff_of）。
+    handoff_summary: Mapped[str | None] = mapped_column(Text)
+    handoff_summary_for: Mapped[uuid.UUID | None] = mapped_column(Uuid)
 
 
 class UserReached(Base):

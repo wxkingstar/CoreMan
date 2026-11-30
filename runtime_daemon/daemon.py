@@ -84,6 +84,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "tool_trace_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",

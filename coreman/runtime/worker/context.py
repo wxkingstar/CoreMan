@@ -25,6 +25,7 @@ from coreman.core.settings_store import SettingsStore
 
 if TYPE_CHECKING:  # 只用于类型标注，避免 worker 启动时连带拉起企微与解析器模块。
     from coreman.core.assistants.approvals.attachments import Store
+    from coreman.core.chat.handoff import Summarizer
     from coreman.core.chat.openuserid import OpenUseridResolver
     from coreman.core.chat.transcribe import Transcriber
     from coreman.core.cloud_proxy.risk_policy import CloudProxyPolicy
@@ -58,6 +59,8 @@ class TaskContext:
     media_fetcher: MediaFetcher | None = None
     # 飞书语音转文字；部署没配 OPENAI_API_KEY 时为 None（语音照旧回「暂不支持」）。
     transcriber: Transcriber | None = None
+    # 跨底座换运行时的接续摘要模型；部署没配 HANDOFF_SUMMARY_* 时为 None（换过去照旧带原文）。
+    handoff_summarizer: Summarizer | None = None
     # 文件中转站的临时桶（ASSISTANT_TMP_S3_*）；API 任务多出来的图片经它给节点下载链接。
     tmp_store: Store | None = None
     cancel_event: asyncio.Event = field(default_factory=asyncio.Event)
@@ -67,6 +70,9 @@ class TaskContext:
     secrets: frozenset[str] = frozenset()
     # 这一轮挂了本人的企业微信工具：对话记录只给本人看。
     private_turn: bool = False
+    # 这一轮挂了本人的飞书或企业微信个人工具（不管调没调）：对话记录的工具轨迹上记一个记号，
+    # 这样的会话不写接续摘要。
+    personal_tools_turn: bool = False
     # 这一轮已经判断过是不是单人群（`chat.solo.apply`）：入站阶段判断过，开流前不再问一次飞书。
     solo_checked: bool = False
     # 各能力写给本轮块的状态（授权状态、已保存的凭证、续接阶段等），一条一段。会变的内容只能
