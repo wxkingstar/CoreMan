@@ -90,6 +90,20 @@ def active_seat(node: RuntimeNode | None, provider: str) -> str:
     return next((str(s.get("id")) for s in seats if s.get("active")), "default")
 
 
+async def lock_node(session: AsyncSession, relay_id: uuid.UUID) -> None:
+    """改实例行之前先给它所在的节点行加 KEY SHARE 锁，和心跳「先锁节点、再改实例」同一顺序。
+
+    同一事务里第二次改同一实例行时，PostgreSQL 会重查外键、给节点行加 KEY SHARE；那时实例行
+    已经被我们锁着，正好撞上持有节点 FOR UPDATE、等着改这一行的心跳，互相等成死锁。
+    """
+    node_id = select(RelayServer.runtime_node_id).where(RelayServer.id == relay_id)
+    await session.execute(
+        select(RuntimeNode.id)
+        .where(RuntimeNode.id == node_id.scalar_subquery())
+        .with_for_update(key_share=True)
+    )
+
+
 async def lock(
     session: AsyncSession, provider: str, accounts: list[str]
 ) -> dict[str, RuntimeAccount]:

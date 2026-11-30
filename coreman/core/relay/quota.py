@@ -80,6 +80,7 @@ async def save_quota(session: AsyncSession, relay_id: uuid.UUID, quota: Quota) -
     返回是否真的写了东西（账号行或上报实例）：备用席位账号未知、上报比已有的旧或时间在未来时
     什么也没写，返回 False。
     """
+    await accounts.lock_node(session, relay_id)
     origin = await session.get(RelayServer, relay_id)
     if origin is None:
         return False
