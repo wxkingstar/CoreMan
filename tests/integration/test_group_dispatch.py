@@ -384,12 +384,17 @@ async def test_simple_requests_say_who_took_it_without_a_task_code(
     assert decision.dispatch["said"] == stream.final_text
 
     done, body, _ = await _run_work_turn(
-        db_engine, db_session, monkeypatch, staff[1].bot_id, "找运维开通，发来页面上的 IP 即可。"
+        db_engine,
+        db_session,
+        monkeypatch,
+        staff[1].bot_id,
+        "找运维开通，发来页面上的 IP 即可。\n开通后多久生效暂时无法确认。",
     )
     turn = body["messages"][-1]["content"]
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "不要写任务编号" in turn and task.code not in turn
     await db_session.refresh(task)
+    # 不跟进的事答完就是做完了：正文里的「无法确认」不当成在等人确认。
     assert task.status == "done" and task.summary == "找运维开通，发来页面上的 IP 即可。"
 
 

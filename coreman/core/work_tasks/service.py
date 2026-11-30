@@ -698,10 +698,12 @@ def drive(row: WorkTask, user_id: uuid.UUID) -> bool:
 
 
 def restartable(row: WorkTask) -> bool:
-    """人派给 AI 员工的任务这一轮停下来等代表人（卡住、等确认、没交出去）：叫它再做一次。"""
+    """派给 AI 员工的任务这一轮停下来等代表人（卡住、等确认、没交出去）：叫它再做一次。
+
+    不论人派的还是调度员派的（auto）：停下来等人时都要有办法交回它接着做。
+    """
     return (
         row.assignee_bot_id is not None
-        and row.start_mode == "manual"
         and row.status == "waiting"
         and (row.waiting_on or {}).get("kind") == "human"
     )

@@ -593,3 +593,36 @@ def test_timeline_keeps_milestones_for_people() -> None:
     assert not milestone(event("started", "销售继续处理"))
     assert not milestone(event("subtask", "拆出 T-9：拉退货明细（销售）"))
     assert not milestone(event("waiting", ""))
+
+
+async def test_a_dispatched_task_waiting_on_a_person_can_be_handed_back(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """调度员派的任务（auto）停下来等代表人：页面上同样能叫它接着做，评论也交回它。"""
+    bot = await _feishu_bot(db_session)
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    db_session.add(UserReached(bot_id=bot.id, user_id=alice.id, platform_chat_id="oc_dm"))
+    row = WorkTask(
+        title="核对邮件可见性",
+        status="waiting",
+        start_mode="auto",
+        assignee_bot_id=bot.id,
+        principal_user_id=alice.id,
+        requester_user_id=alice.id,
+        waiting_on={"kind": "human", "user_id": str(alice.id), "human_text": "等确认：查完了"},
+    )
+    db_session.add(row)
+    await db_session.commit()
+    row.claimed_at = row.created_at
+    await db_session.commit()
+    detail = (await client.get(f"/api/admin/work-tasks/{row.code}")).json()["data"]
+    assert detail["needs_drive"] is True and "接着做" in detail["now"]
+    commented = await client.post(
+        f"/api/admin/work-tasks/{row.code}/comment", json={"text": "再查未匹配的邮件"}
+    )
+    data = commented.json()["data"]
+    assert data["status"] == "waiting" and data["now"] == f"排队等{bot.name}开始"
+    queued = await db_session.scalar(select(Task))
+    assert queued.payload["work_trigger"] == "comment"
+    assert queued.payload["work_note"] == "再查未匹配的邮件"
