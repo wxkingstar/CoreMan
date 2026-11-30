@@ -22,6 +22,19 @@ export interface ReleaseDay {
 
 export const RELEASE_NOTES: ReleaseDay[] = [
   {
+    date: '2026-11-30',
+    title: '额度用完时自动换运行时，新增自动切换记录页和一键迁出节点',
+    items: [
+      { type: 'new', area: 'runtime', text: '运行时额度用完时自动换：先换同一台机器上的备用席位，再换同一种 AI 的其他机器，都不行才换另一种 AI；被额度打断的消息会接着做完，没有余量时排队等额度恢复并告诉发消息的人。', prs: [456, 457, 458] },
+      { type: 'improved', area: 'runtime', text: '额度按账号记，换了席位之后各处显示的账号和余量跟着变；备用席位可以单独刷新额度。', prs: [456] },
+      { type: 'new', area: 'runtime', text: '换运行时可以带上更多：同一种 AI 换机器时接着原会话聊、共享盘上换机器只改绑定，跨存储换机只传有变化的文件、依赖目录能带就带；这几项默认关闭，由平台管理员打开。', prs: [460, 464, 469, 473] },
+      { type: 'improved', area: 'runtime', text: '换到另一种 AI 之后，可以由摘要模型写一份接续摘要交给新会话；续跑时看得到被打断那一轮做过哪些操作。', prs: [474] },
+      { type: 'new', area: 'console', text: '管理台新增「自动切换记录」页；运行时页可以一键迁出一台节点上的全部 AI 员工；换运行时的预检会说明属于哪一种换法、各会话预计怎么接上。', prs: [475] },
+      { type: 'new', area: 'platform', text: '可以设一个默认团队，通讯录同步新建的成员没命中部门规则时自动归入。', prs: [472] },
+      { type: 'new', area: 'console', text: '管理台新增「版本更新」页，按天列出新功能、改进和修复；左侧菜单拆出「我的」分组。', prs: [470, 471] },
+    ],
+  },
+  {
     date: '2026-11-29',
     title: '任务页能直接叫 AI 员工开工，新增 Antigravity 运行时，知识库上管理台',
     items: [
