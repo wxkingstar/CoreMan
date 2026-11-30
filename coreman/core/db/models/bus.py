@@ -343,6 +343,11 @@ class ChatSession(Base):
     # 最近一轮由节点确认会做状态镜像的 relay 会话（见 core/runtime_nodes/state_mirror.py）。
     # 为空或与 relay_session_id 不同，都表示「不确定有镜像」；会话换新后自然对不上，不用另外清。
     mirrored_session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    # 只改绑定的切换（见 core/bots/rebind.py）之后，这个 relay 会话的原生记录还在上一个实例上：
+    # {"session": relay 会话, "relay": 上一个实例, "dir": 那个实例上的工作目录}。这个会话在新实例
+    # 上的第一轮开轮前把它接过来（或退回文字续接）并清空；"session" 与 relay_session_id 对不上
+    # 的就是过期的，不算数。
+    rebound_from: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
 
 
 class UserReached(Base):

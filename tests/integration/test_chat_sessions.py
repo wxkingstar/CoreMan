@@ -2,7 +2,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.chat import sessions
 from coreman.core.db.models import Bot, ChatSession, User
@@ -348,3 +348,392 @@ async def test_switching_to_another_session_drops_the_switch_notice(
     )
     await db_session.commit()
     assert await sessions.take_switch_notice(db_session, bot_id=bot.id, session_key="zs") is None
+
+
+# ---- 只改绑定之后：原生记录还在上一个实例上的记号 ----
+
+
+async def _session(session: AsyncSession, bot: Bot, key: str = "g1") -> sessions.SessionInfo:
+    return await sessions.get_or_create(
+        session,
+        bot_id=bot.id,
+        session_key=key,
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+
+
+async def test_rebound_note_belongs_to_the_relay_session_it_was_written_for(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    first = await _session(db_session, bot)
+    assert first.rebound_from is None
+    previous = uuid.uuid4()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={first.relay_session_id},
+        relay_id=previous,
+        directory="/data/old",
+    )
+    await db_session.commit()
+
+    found = await sessions.rebound_for(db_session, bot.id, "g1", first.relay_session_id)
+    again = await _session(db_session, bot)
+    assert again.rebound_from == sessions.Rebound(previous, "/data/old")
+    assert found == again.rebound_from
+    # 会话键现在指的不是这个 relay 会话、或根本没有这个会话键：不算。
+    assert await sessions.rebound_for(db_session, bot.id, "g1", uuid.uuid4()) is None
+    assert await sessions.rebound_for(db_session, bot.id, "nobody", first.relay_session_id) is None
+    # 会话过期换新之后，旧记号自然作废（列里的值不用清）。
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    row.last_active_at = datetime.now(UTC) - timedelta(hours=100)
+    await db_session.commit()
+    renewed = await _session(db_session, bot)
+    await db_session.commit()
+    assert renewed.is_new and renewed.rebound_from is None
+    await db_session.refresh(row)
+    assert row.rebound_from is not None and sessions.rebound_of(row) is None
+
+
+async def test_malformed_rebound_note_counts_as_none(db_session: AsyncSession) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    sid = str(info.relay_session_id)
+    notes: list[object] = [
+        {"session": sid, "relay": "not-a-uuid", "dir": "/d"},
+        {"session": sid, "dir": "/d"},
+        {"session": sid, "relay": str(uuid.uuid4())},
+        {"relay": str(uuid.uuid4()), "dir": "/d"},
+        ["not", "an", "object"],
+        "text",
+    ]
+    for note in notes:
+        row.rebound_from = note  # type: ignore[assignment]
+        await db_session.commit()
+        assert sessions.rebound_of(row) is None, note
+        assert (await _session(db_session, bot)).rebound_from is None, note
+    assert sessions.rebound_of(None) is None
+
+
+async def test_mark_rebound_keeps_an_earlier_note_and_touches_only_the_named_sessions(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    a, b, _ = [await _session(db_session, bot, key) for key in ("g1", "g2", "g3")]
+    first, second = uuid.uuid4(), uuid.uuid4()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={a.relay_session_id},
+        relay_id=first,
+        directory="/data/one",
+    )
+    # 又改绑了一次：g1 中间没聊过，原生记录仍在最初那个实例上；g2 这次才记上；g3 没点名。
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={a.relay_session_id, b.relay_session_id},
+        relay_id=second,
+        directory="/data/two",
+    )
+    await db_session.commit()
+
+    assert (await _session(db_session, bot, "g1")).rebound_from == sessions.Rebound(
+        first, "/data/one"
+    )
+    assert (await _session(db_session, bot, "g2")).rebound_from == sessions.Rebound(
+        second, "/data/two"
+    )
+    assert (await _session(db_session, bot, "g3")).rebound_from is None
+
+
+async def test_settle_rebound_clears_only_the_relay_session_it_names(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    a, b = [await _session(db_session, bot, key) for key in ("g1", "g2")]
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={a.relay_session_id, b.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    # 点的不是会话键现在这个 relay 会话：不动。
+    await sessions.settle_rebound(
+        db_session, bot_id=bot.id, session_key="g1", relay_session_id=uuid.uuid4()
+    )
+    await db_session.commit()
+    assert (await _session(db_session, bot, "g1")).rebound_from is not None
+
+    await sessions.settle_rebound(
+        db_session, bot_id=bot.id, session_key="g1", relay_session_id=a.relay_session_id
+    )
+    await db_session.commit()
+    assert (await _session(db_session, bot, "g1")).rebound_from is None
+    assert (await _session(db_session, bot, "g2")).rebound_from is not None
+
+
+async def test_detach_gives_the_key_a_new_session_and_keeps_the_old_one_in_the_lineage(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    old = info.relay_session_id
+    # 节点确认过这个会话做了状态镜像：换新之后的会话不再算做过。
+    await sessions.note_state_mirror(
+        db_session, bot_id=bot.id, session_key="g1", relay_session_id=old, mirrored=True
+    )
+    await sessions.mark_rebound(
+        db_session, bot.id, relay_sessions={old}, relay_id=uuid.uuid4(), directory="/data/old"
+    )
+    await db_session.commit()
+    info = await _session(db_session, bot)
+    assert info.rebound_from is not None and info.state_mirrored
+
+    detached = await sessions.detach(db_session, bot_id=bot.id, session_key="g1", info=info)
+    await db_session.commit()
+
+    # 换了新会话：原会话进沿革，首轮带上原对话；新会话没有「还在上一个实例上」的记号。
+    assert detached.relay_session_id != old and detached.inherited_from == old
+    assert detached.lineage == (old,) and detached.rebound_from is None
+    assert not detached.state_mirrored
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None and row.relay_session_id == detached.relay_session_id
+    assert row.lineage == [{"id": str(old), "backend": "claude"}]
+    again = await _session(db_session, bot)
+    assert again.relay_session_id == detached.relay_session_id
+    assert again.inherited_from == old and again.rebound_from is None
+    # 会话键已经不指向 info 里那个会话：什么都不做，原样返回。
+    assert await sessions.detach(db_session, bot_id=bot.id, session_key="g1", info=info) is info
+    await db_session.refresh(row)
+    assert row.relay_session_id == detached.relay_session_id
+    assert row.lineage == [{"id": str(old), "backend": "claude"}]
+
+
+async def test_rebound_note_is_void_once_a_turn_opened_on_the_session(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await db_session.commit()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None and row.rebound_from is not None
+    # 记下了记号当时的活跃时间。
+    assert datetime.fromisoformat(row.rebound_from["at"]) == row.last_active_at
+    assert sessions.rebound_of(row) is not None
+
+    # 不认识记号的旧版本照常开了一轮（刷新了活跃时间）：这一轮看到的仍是记号之前的状态，
+    # 但之后记号作废，不会再从上一个实例搬来更旧的记录。
+    opened = await _session(db_session, bot)
+    await db_session.commit()
+    assert opened.rebound_from is not None
+    await db_session.refresh(row)
+    assert sessions.rebound_of(row) is None
+    assert (await _session(db_session, bot)).rebound_from is None
+    assert await sessions.rebound_for(db_session, bot.id, "g1", info.relay_session_id) is None
+
+
+async def test_rebound_note_without_a_timestamp_still_counts(db_session: AsyncSession) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    relay = uuid.uuid4()
+    row.rebound_from = {"session": str(info.relay_session_id), "relay": str(relay), "dir": "/d"}
+    row.last_active_at = datetime.now(UTC) - timedelta(minutes=1)
+    await db_session.commit()
+    assert sessions.rebound_of(row) == sessions.Rebound(relay, "/d")
+    row.rebound_from = {**row.rebound_from, "at": "not-a-time"}
+    await db_session.commit()
+    assert sessions.rebound_of(row) is None
+
+
+async def test_settled_rebound_note_is_sql_null(db_session: AsyncSession) -> None:
+    from sqlalchemy import text
+
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    await sessions.settle_rebound(
+        db_session, bot_id=bot.id, session_key="g1", relay_session_id=info.relay_session_id
+    )
+    await db_session.commit()
+    # 运维按 `rebound_from IS NOT NULL` 数还没接过来的会话：接过来的不能算进去。
+    settled = await db_session.scalar(
+        text(
+            "SELECT rebound_from IS NULL FROM chat_sessions"
+            " WHERE bot_id = :b AND session_key = 'g1'"
+        ),
+        {"b": bot.id},
+    )
+    assert settled is True
+
+
+async def test_settle_rebound_after_a_catch_up_keeps_a_text_fallback(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    a, b = [await _session(db_session, bot, key) for key in ("g1", "g2")]
+    row = await db_session.get(ChatSession, (bot.id, "g2"), populate_existing=True)
+    assert row is not None
+    earlier = uuid.uuid4()
+    row.inherited_from = earlier
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={a.relay_session_id, b.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    for key, info in (("g1", a), ("g2", b)):
+        await sessions.settle_rebound(
+            db_session,
+            bot_id=bot.id,
+            session_key=key,
+            relay_session_id=info.relay_session_id,
+            keep_fallback=True,
+        )
+    await db_session.commit()
+    # 续接被清掉的指向自己；本来就有的不动。
+    one = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    two = await db_session.get(ChatSession, (bot.id, "g2"), populate_existing=True)
+    assert one is not None and one.inherited_from == a.relay_session_id
+    assert two is not None and two.inherited_from == earlier
+
+
+async def test_choosing_the_current_session_keeps_its_pending_note_and_fallback(
+    db_session: AsyncSession,
+) -> None:
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    row.inherited_from = info.relay_session_id
+    previous = uuid.uuid4()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=previous,
+        directory="/data/old",
+    )
+    await db_session.commit()
+
+    # 会话列表里选的正是现在这个会话：记号仍有效、续接留着。
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="g1",
+        relay_session_id=info.relay_session_id,
+        backend="claude",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None
+    assert sessions.rebound_of(row) == sessions.Rebound(previous, "/data/old")
+    assert row.inherited_from == info.relay_session_id
+    again = await _session(db_session, bot)
+    assert again.rebound_from == sessions.Rebound(previous, "/data/old")
+    assert again.inherited_from == info.relay_session_id and not again.is_new
+
+    # 选另一个历史会话：和以前一样，续接与记号都不跟过去。
+    other = uuid.uuid4()
+    await sessions.switch_to(
+        db_session,
+        bot_id=bot.id,
+        session_key="g1",
+        relay_session_id=other,
+        backend="claude",
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    assert row is not None and row.inherited_from is None and sessions.rebound_of(row) is None
+
+
+async def test_choosing_the_current_session_while_a_turn_settles_it_does_not_bring_the_note_back(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    import asyncio
+
+    from sqlalchemy import text
+
+    from coreman.core.db.session import make_session_factory
+
+    bot = await _bot(db_session)
+    info = await _session(db_session, bot)
+    await db_session.commit()
+    await sessions.mark_rebound(
+        db_session,
+        bot.id,
+        relay_sessions={info.relay_session_id},
+        relay_id=uuid.uuid4(),
+        directory="/data/old",
+    )
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def someone_waits_on_a_lock() -> None:
+        async with factory() as probe:
+            while not await probe.scalar(
+                text(
+                    "SELECT count(*) FROM pg_stat_activity"
+                    " WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ):
+                await probe.rollback()
+                await asyncio.sleep(0.01)
+
+    async with factory() as turn, factory() as chooser:
+        # 这一轮的（第二次）开流：取会话、去掉记号，还没提交。
+        again = await _session(turn, bot)
+        assert again.rebound_from is not None
+        await sessions.settle_rebound(
+            turn,
+            bot_id=bot.id,
+            session_key="g1",
+            relay_session_id=info.relay_session_id,
+            keep_fallback=True,
+        )
+        # 同时本人在会话列表里选了现在这个会话（另一个 worker）。
+        pick = asyncio.ensure_future(
+            sessions.switch_to(
+                chooser,
+                bot_id=bot.id,
+                session_key="g1",
+                relay_session_id=info.relay_session_id,
+                backend="claude",
+                speaker_user_id=None,
+            )
+        )
+        await asyncio.wait_for(someone_waits_on_a_lock(), 5)
+        await turn.commit()
+        await asyncio.wait_for(pick, 5)
+        await chooser.commit()
+
+    row = await db_session.get(ChatSession, (bot.id, "g1"), populate_existing=True)
+    # 已经接过来的会话不能又被记成「还在上一个实例上」：否则下一轮会拿旧文件盖掉新的。
+    assert row is not None and sessions.rebound_of(row) is None, row.rebound_from

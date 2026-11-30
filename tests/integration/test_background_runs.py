@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import httpx
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -1038,3 +1039,127 @@ async def test_usage_only_turn_end_posts_nothing(
     assert [i for i in await outbox_items(db_session) if "markdown" in i.payload] == []
     log = (await db_session.execute(select(ChatLog))).scalar_one()
     assert log.output_tokens == USAGE["completion_tokens"]
+
+
+# ---- 只改绑定之后：后台阶段留在原实例上 -----------------------------------------------
+
+
+async def rebound(session: AsyncSession, bot: Bot, old: RelayServer) -> RelayServer:
+    """员工被只改绑定到另一台节点上的 Claude 实例：后台阶段没有关，会话原样留着，并记着它的
+    原生记录还在原实例上（改绑时那一轮还在跑，没法当场确认）。"""
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import ChatSession
+    from tests.fakes.runtime_node import add_node_relay
+
+    target = await add_node_relay(session, name="node-2")
+    node = await session.get(RuntimeNode, target.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        "claude": {"installed": True, "login": "ready", background_runs.CAPABILITY: True}
+    }
+    node.heartbeat_at = datetime.now(UTC)
+    bot.relay_server_id = target.id
+    for row in await session.scalars(select(ChatSession).where(ChatSession.bot_id == bot.id)):
+        row.inherited_from = row.relay_session_id
+        await sessions.mark_rebound(
+            session,
+            bot.id,
+            relay_sessions={row.relay_session_id},
+            relay_id=old.id,
+            directory=bot.working_dir,
+        )
+    await session.commit()
+    return target
+
+
+async def test_owner_message_does_not_resume_a_session_still_working_on_the_previous_runtime(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import rebind
+    from coreman.core.db.models import ChatSession
+    from tests.integration.worker_helpers import turn_block
+
+    bot, relay_row = await feishu_bot(db_session)
+    first = LiveRelay(chats=[main_turn_with_background()])
+    await run_chat(db_engine, await feishu_task(db_session, bot, "开工"), first)
+    run = await db_session.scalar(select(BackgroundRun))
+    assert run is not None and run.state == "running"
+    native = run.relay_session_id
+    # 那一轮在跑的时候员工被改绑到了看得见同一份目录的另一个实例，之后它进了后台阶段。
+    await rebound(db_session, bot, relay_row)
+    fetched: list[object] = []
+
+    async def never(*args: object, **kwargs: object) -> bool:
+        fetched.append(kwargs)
+        return True
+
+    monkeypatch.setattr(rebind, "catch_up", never)
+
+    later = LiveRelay(chats=[plain_turn("新会话里的回答")])
+    t = await feishu_task(db_session, bot, "顺便问一下")
+    await run_chat(db_engine, t, later)
+
+    # 没有去接那个进程，没有把原生记录接过来，也没有在新实例上续同一个原生会话：换了新会话，
+    # 首轮带上原对话。
+    [body] = later.bodies("/v1/chat/completions")
+    assert not body.get("live_join") and body["session_id"] != str(native)
+    assert "开工" in turn_block(body) and fetched == []
+    row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
+    assert row is not None and str(row.relay_session_id) == body["session_id"]
+    assert row.lineage == [{"id": str(native), "backend": "claude"}]
+    # 原来那段后台阶段原样留着：还在跑，还记着原实例。
+    await db_session.refresh(run)
+    assert run.state == "running" and run.close_requested_at is None
+    assert (run.relay_server_id, run.relay_session_id) == (relay_row.id, native)
+    current = await tasks.get(db_session, t.id)
+    assert current is not None and current.status == "succeeded"
+
+
+async def test_owner_message_still_joins_when_the_background_work_is_on_the_current_runtime(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """对照：没有改绑时，本人的消息照旧写进那个进程，会话不换。"""
+    from coreman.core.db.models import ChatSession
+
+    bot, _ = await feishu_bot(db_session)
+    first = LiveRelay(chats=[main_turn_with_background()])
+    await run_chat(db_engine, await feishu_task(db_session, bot, "开工"), first)
+    run = await db_session.scalar(select(BackgroundRun))
+    assert run is not None
+    joined = LiveRelay(
+        chats=[[runtime({"live_joined": {"tasks": [bg_task("a")]}}), *plain_turn("还在跑")]]
+    )
+    await run_chat(db_engine, await feishu_task(db_session, bot, "现在什么进展"), joined)
+    [body] = joined.bodies("/v1/chat/completions")
+    assert body["live_join"] is True and body["session_id"] == str(run.relay_session_id)
+    row = await db_session.get(ChatSession, (bot.id, "oc_chat"), populate_existing=True)
+    assert row is not None and row.relay_session_id == run.relay_session_id and row.lineage == []
+
+
+async def test_control_and_watch_go_to_the_runtime_the_background_work_started_on(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, relay_row = await feishu_bot(db_session)
+    run = await make_run(db_session, bot, relay_row)
+    await rebound(db_session, bot, relay_row)
+    relay = LiveRelay(
+        attaches=[[runtime({"background_finished": {"tasks": [bg_task("a", "completed")]}}), DONE]]
+    )
+    asked: list[uuid.UUID] = []
+
+    def factory(target: RelayServer) -> RelayClient:
+        asked.append(target.id)
+        return relay.client()
+
+    payload = {"run_id": run.id, "action": "stop_task", "task_id": "a"}
+    t = await system_task(db_session, bot, background_runs.CONTROL_KIND, payload)
+    await BackgroundControlHandler().run(build_ctx(db_engine, t, relay_client_factory=factory))
+    watch = await system_task(db_session, bot, background_runs.WATCH_KIND, {"run_id": run.id})
+    await BackgroundWatchHandler(reconnect=()).run(
+        build_ctx(db_engine, watch, relay_client_factory=factory)
+    )
+    # 两样都发给了那段后台阶段自己记的实例，不是员工现在绑定的实例。
+    assert asked and set(asked) == {relay_row.id}
+    assert ("/live/stop_task", {"session_id": str(run.relay_session_id), "task_id": "a"}) in (
+        relay.requests
+    )

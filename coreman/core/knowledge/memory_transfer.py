@@ -8,7 +8,7 @@ import json
 from datetime import timedelta
 from typing import Any
 
-from sqlalchemy import func, select
+from sqlalchemy import ColumnElement, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus.tasks import ACTIVE, OPEN
@@ -22,13 +22,26 @@ from coreman.core.timeutils import utcnow
 _TASK_LABELS = {"chat": "对话", "cron_run": "定时任务", "skill_install": "技能安装"}
 
 
-async def ensure_idle(session: AsyncSession, bot: Bot) -> None:
+def _install_open(bot: Bot) -> ColumnElement[bool]:
     # 排队中的技能安装也要等它跑完再动工作目录。但工作目录未就绪时它根本不会被认领，
     # 从没认领过的就不拦，否则「初始化 / 重试」和这条安装会互相等；它之后照常执行，
     # 实例或目录已变的由安装任务自己按「目标已变化」失败收尾。
     install = (Task.kind == "skill_install") & Task.status.in_(OPEN)
     if bot.workspace_state != "ready":
         install &= ~((Task.status == "queued") & (Task.attempts == 0))
+    return install
+
+
+async def install_pending(session: AsyncSession, bot: Bot) -> bool:
+    """这位员工有没有要等的技能安装（与 `ensure_idle` 同一条判断）。"""
+    found = await session.scalar(
+        select(Task.id).where(Task.bot_id == bot.id, _install_open(bot)).limit(1)
+    )
+    return found is not None
+
+
+async def ensure_idle(session: AsyncSession, bot: Bot) -> None:
+    install = _install_open(bot)
     rows = await session.execute(
         select(Task.kind, func.count())
         .where(

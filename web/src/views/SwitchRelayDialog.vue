@@ -401,7 +401,7 @@ defineExpose({ pick, confirm, checkTarget })
         </p>
         <template v-if="preview">
           <el-alert
-            v-if="activeTasks"
+            v-if="activeTasks && !preview.rebind"
             :title="t('bots.switch.waitTasks', { tasks: activeTasks })"
             type="info"
             :closable="false"
@@ -415,7 +415,14 @@ defineExpose({ pick, confirm, checkTarget })
             data-test="switch-target-unhealthy"
           />
           <el-alert
-            v-if="preview.shared"
+            v-if="preview.rebind"
+            :title="t('workspaceFiles.rebind')"
+            type="success"
+            :closable="false"
+            data-test="workspace-rebind"
+          />
+          <el-alert
+            v-else-if="preview.shared"
             :title="t('workspaceFiles.shared')"
             type="info"
             :closable="false"

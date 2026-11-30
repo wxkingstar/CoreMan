@@ -2382,3 +2382,901 @@ async def test_codex_session_whose_binding_was_reaped_on_the_target_is_copied(
     assert (a.codex_sessions_dir() / rollout).read_text() == (
         b.codex_sessions_dir() / rollout
     ).read_text()
+
+
+# ---- 只改绑定：两台真实节点 Agent 上，把一个会话的原生记录接过来 ----
+
+
+async def _declare_state_mirror(db_session, *relays, backend="claude"):
+    """这些实例所在的节点声明能镜像会话状态（心跳里的 state_mirror_v1）。"""
+    from coreman.core.db.models import RuntimeNode
+
+    for relay in relays:
+        node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+        node.capabilities = {
+            **node.capabilities,
+            backend: {**node.capabilities[backend], "state_mirror_v1": True},
+        }
+    await db_session.commit()
+
+
+async def _acknowledged(db_session, bot, key="u1"):
+    """节点确认过这个会话最近一轮做了状态镜像（平台记在 chat_sessions.mirrored_session_id）。"""
+    from coreman.core.db.models import ChatSession
+
+    row = await db_session.get(ChatSession, (bot.id, key), populate_existing=True)
+    row.mirrored_session_id = row.relay_session_id
+    await db_session.commit()
+
+
+async def _rebind_scene(db_session, tmp_path, monkeypatch):
+    """共享盘上的两台节点，开关开着、两头都声明了能力；u1 有镜像且节点确认过，u2 没镜像。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    # 预览接口直接用 agent_client 里的那一个：也接到这两个真实 Agent 上。
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    mirrored = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    plain = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2", mirror=False)
+    await _acknowledged(db_session, bot, "u1")
+    await _turn_on_state_mirror(db_session)
+    await _declare_state_mirror(db_session, old, target)
+    seen.clear()
+    return bot, old, target, agents, seen, mirrored, plain
+
+
+async def _catch_up(db_engine, db_session, bot, old, target, sid):
+    """员工已被只改绑定到 target、这个会话的原生记录还在 old 上：它的第一轮开轮前接过来。"""
+    from coreman.core.bots import rebind
+    from coreman.core.chat import sessions
+    from coreman.core.db.session import make_session_factory
+
+    bot.relay_server_id = target.id
+    await db_session.commit()
+    return await rebind.catch_up(
+        make_session_factory(db_engine),
+        None,
+        bot_id=bot.id,
+        relay_session_id=uuid.UUID(sid),
+        origin=sessions.Rebound(old.id, bot.working_dir),
+        target_relay_id=target.id,
+    )
+
+
+COPY_ONE_SESSION = ["ping", "ping", "session-export", "session-read", "session-import"]
+
+
+async def test_catch_up_takes_the_mirror_when_both_real_nodes_vouch_for_it(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, mirrored) is True
+
+    # 只问了两头节点，没有搬文件；目标节点开轮前从同一份目录里的镜像恢复。
+    assert [op for op, _ in seen] == ["session-mirror-status", "session-mirror-status"]
+    assert node_mirror.restore(agents[target.id], bot.working_dir, mirrored) == "restored"
+
+
+async def test_catch_up_copies_a_session_that_has_no_mirror_the_old_way(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen, _, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, plain) is True
+
+    assert [op for op, _ in seen] == COPY_ONE_SESSION
+    assert seen[2][1]["sessions"] == [plain]
+    copied = agents[target.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert copied.read_text() == '{"type":"user"}\n' * 20
+
+
+async def test_catch_up_never_resumes_from_a_mirror_older_than_the_native_session(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    """镜像之后原实例上又聊了几轮、没镜像成：源节点说镜像不是最新的，照原来的方式搬全。"""
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    native = agents[old.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl"
+    native.write_text(native.read_text() + '{"type":"assistant"}\n')
+
+    assert await _catch_up(db_engine, db_session, bot, old, target, mirrored) is True
+
+    assert [op for op, _ in seen] == ["session-mirror-status", *COPY_ONE_SESSION]
+    copied = agents[target.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl"
+    assert copied.read_text() == native.read_text()
+
+
+@pytest.mark.parametrize("acknowledged", [True, False])
+async def test_an_intact_mirror_is_trusted_only_with_the_platforms_own_record(
+    db_engine, db_session, monkeypatch, tmp_path, acknowledged
+):
+    """原实例上已经没有这个会话的原生文件，目录里还留着一份完好的镜像。平台记着它最近一轮做了
+    镜像时，这份镜像就是最新的；平台没记着（开关关过、中间有过没镜像的轮次）时不能凭它续，
+    原实例又搬不出文件，就算没接到——由调用方退回文字续接。"""
+    from coreman.core.db.models import ChatSession
+
+    bot, old, target, agents, seen, mirrored, _ = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    (agents[old.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl").unlink()
+    if not acknowledged:
+        row = await db_session.get(ChatSession, (bot.id, "u1"), populate_existing=True)
+        row.mirrored_session_id = None
+        await db_session.commit()
+
+    caught = await _catch_up(db_engine, db_session, bot, old, target, mirrored)
+
+    assert caught is acknowledged
+    operations = [op for op, _ in seen]
+    if acknowledged:
+        assert operations == ["session-mirror-status", "session-mirror-status"]
+    else:
+        assert operations == COPY_ONE_SESSION[:3]
+
+
+# ---- 只改绑定：switch_relay 在条件成立时不隔离、不等、不搬 ----
+
+# 只改绑定时平台对节点的全部调用：两台各 ping 一次，建、查、删一个探测文件，再各问一次镜像。
+REBIND_OPERATIONS = [
+    "ping",
+    "ping",
+    "workspace-probe",
+    "workspace-probe",
+    "workspace-probe",
+    "session-mirror-status",
+    "session-mirror-status",
+]
+
+
+async def _sessions_by_key(db_session, bot):
+    from coreman.core.chat import sessions
+
+    rows = {row.session_key: row for row in await sessions.list_for_bot(db_session, bot.id)}
+    for row in rows.values():
+        await db_session.refresh(row)
+    return rows
+
+
+async def test_shared_storage_switch_only_rebinds_and_does_not_wait_for_the_running_turn(
+    client, db_engine, db_session, monkeypatch, tmp_path
+):
+    """开关开着、两头都能镜像、目标看得到同一份目录：不隔离、不等手上这一轮、不搬任何东西。"""
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import AuditLog
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    directory = bot.working_dir
+    # 手上有一轮在跑：原来的流程会因此拒绝（或在后台作业里等它跑完）。
+    running = await tasks.enqueue(db_session, tasks.NewTask(bot_id=bot.id, kind="chat"))
+    running.status = "running"
+    await db_session.commit()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["data"]["memory_status"] == "unchanged"
+    assert [op for op, _ in seen] == REBIND_OPERATIONS
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.working_dir == directory
+    # 从头到尾没有进过迁移隔离。
+    assert bot.workspace_state == "ready" and bot.workspace_operation_id is None
+    assert bot.workspace_phase is None and bot.workspace_target_relay_id is None
+    rows = await _sessions_by_key(db_session, bot)
+    # 两个会话都原样留着，并把续接文本留给驱动备用（inherited_from 指向自己）。
+    assert str(rows["u1"].relay_session_id) == mirrored and rows["u1"].lineage == []
+    assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
+    assert str(rows["u1"].inherited_from) == mirrored and str(rows["u2"].inherited_from) == plain
+    # u1：两头节点当场确认过镜像，直接续用——目标实例开轮前从同一份目录里的镜像恢复。
+    assert sessions.rebound_of(rows["u1"]) is None
+    assert node_mirror.restore(agents[target.id], directory, mirrored) == "restored"
+    # u2：没有镜像，记下原生记录还在原实例上；它的第一轮开轮前照原来的方式搬过来。
+    assert sessions.rebound_of(rows["u2"]) == sessions.Rebound(old.id, directory)
+    seen.clear()
+    assert await _catch_up(db_engine, db_session, bot, old, target, plain) is True
+    assert [op for op, _ in seen] == COPY_ONE_SESSION
+    audit = (
+        await db_session.execute(select(AuditLog).where(AuditLog.action == "bot.switch_relay"))
+    ).scalar_one()
+    assert audit.diff["rebind"] == [None, True]
+    assert audit.diff["relay_server_id"] == [str(old.id), str(target.id)]
+    assert "working_dir" not in audit.diff
+
+
+@pytest.mark.parametrize("missing", ["setting", "source", "target"])
+async def test_shared_storage_switch_is_unchanged_without_the_setting_or_a_capability(
+    client, db_session, monkeypatch, tmp_path, missing
+):
+    """开关关着，或任意一头的节点没声明能力：走原来的流程，发给节点的命令和以前一样。"""
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import RuntimeNode, Setting
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    if missing == "setting":
+        row = await db_session.get(Setting, "session_state_mirror")
+        await db_session.delete(row)
+    else:
+        relay = old if missing == "source" else target
+        node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+        claude = {k: v for k, v in node.capabilities["claude"].items() if k != "state_mirror_v1"}
+        node.capabilities = {**node.capabilities, "claude": claude}
+    await db_session.commit()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+
+    assert response.status_code == 200, response.text
+    operations = [op for op, _ in seen]
+    expected = [
+        "ping",
+        "workspace-info",
+        "ping",
+        "ping",
+        "workspace-probe",
+        "workspace-probe",
+        "workspace-probe",
+        "ping",
+        "read-memory",
+        "workspace-init",
+        "ping",
+        "ping",
+        "ping",
+    ]
+    assert operations[: len(expected)] == expected
+    # 之后是逐个搬会话的那一段：开关关着时两个会话都搬；开着时有镜像的那个由两头节点确认后不搬。
+    tail = operations[len(expected) :]
+    if missing == "setting":
+        assert sorted(tail) == sorted(["session-export", *["session-read", "session-import"] * 2])
+    else:
+        assert tail == [
+            "session-mirror-status",
+            "session-mirror-status",
+            "session-export",
+            "session-read",
+            "session-import",
+        ]
+    # 参数也和以前一样：每个操作带的字段、目录、会话、动作。
+    d, b = bot.working_dir, str(bot.id)
+    base = {"working_dir": d, "bot_id": b}
+    probe = ("working_dir", "bot_id", "token", "action")
+    expected_shapes = [
+        ("ping", (), {}),
+        ("workspace-info", ("working_dir", "bot_id"), base),
+        ("ping", (), {}),
+        ("ping", (), {}),
+        ("workspace-probe", probe, {**base, "action": "create"}),
+        ("workspace-probe", probe, {**base, "action": "check"}),
+        ("workspace-probe", probe, {**base, "action": "remove"}),
+        ("ping", (), {}),
+        ("read-memory", ("working_dir", "bot_id"), base),
+        ("workspace-init", ("working_dir", "bot_id", "content"), base),
+        ("ping", (), {}),
+        ("ping", (), {}),
+        ("ping", (), {}),
+    ]
+    export = ("working_dir", "bot_id", "sessions", "worktree")
+    read = ("working_dir", "bot_id", "area", "path", "offset", "length")
+    write = (
+        "working_dir",
+        "bot_id",
+        "transfer_id",
+        "area",
+        "path",
+        "offset",
+        "size",
+        "hash",
+        "data",
+    )
+    status = ("working_dir", "bot_id", "sessions")
+    both = sorted([mirrored, plain])
+
+    def one(sid):
+        return {**base, "area": "project", "path": f"{sid}.jsonl"}
+
+    if missing == "setting":
+        expected_tail = [
+            ("session-export", export, {**base, "sessions": both}),
+            *[("session-read", read, one(sid)) for sid in both],
+            *[("session-import", write, one(sid)) for sid in both],
+        ]
+    else:
+        expected_tail = [
+            ("session-mirror-status", status, {**base, "sessions": both}),
+            ("session-mirror-status", status, {**base, "sessions": [mirrored]}),
+            ("session-export", export, {**base, "sessions": [plain]}),
+            ("session-read", read, one(plain)),
+            ("session-import", write, one(plain)),
+        ]
+    stable = ("working_dir", "bot_id", "action", "sessions", "area", "path")
+
+    def shape(op, payload):
+        kept = {k: v for k, v in payload.items() if k in stable}
+        if "sessions" in kept:
+            kept["sessions"] = sorted(kept["sessions"])
+        return (op, tuple(sorted(payload)), kept)
+
+    def expect(op, keys, values):
+        return (op, tuple(sorted(keys)), values)
+
+    shapes = [shape(op, payload) for op, payload in seen]
+    assert shapes[: len(expected_shapes)] == [expect(*item) for item in expected_shapes]
+    assert sorted(shapes[len(expected_shapes) :], key=repr) == sorted(
+        (expect(*item) for item in expected_tail), key=repr
+    )
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+    # 原来的流程不留「原生记录还在原实例上」的记号：会话文件在切换里就搬完了。
+    rows = await _sessions_by_key(db_session, bot)
+    assert all(sessions.rebound_of(row) is None for row in rows.values())
+
+
+async def test_rebind_leaves_background_work_running_and_does_not_keep_that_session(
+    client, db_session, monkeypatch, tmp_path
+):
+    """还在后台阶段的会话：那一段留在原实例上跑完、不关；这个会话换新，不在目标实例上续同一个。"""
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import BackgroundRun, OutboxItem, Task
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    run = BackgroundRun(
+        bot_id=bot.id,
+        session_key="u1",
+        relay_session_id=uuid.UUID(mirrored),
+        origin_task_id=1,
+        owner_platform_user_id="ou_owner",
+        node_id=old.runtime_node_id,
+        relay_server_id=old.id,
+        platform="feishu",
+        chat_id="oc_chat",
+        chat_type="single",
+        tasks=[{"id": "a", "description": "任务a", "status": "running"}],
+        deadline=utcnow() + timedelta(hours=1),
+        card_ref={"task_id": 1},
+    )
+    db_session.add(run)
+    await db_session.commit()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+
+    assert response.status_code == 200, response.text
+    assert [op for op, _ in seen] == REBIND_OPERATIONS
+    await db_session.refresh(run)
+    assert run.state == "running" and run.close_requested_at is None
+    assert run.relay_server_id == old.id
+    # 没有发关闭指令，也没有「后台任务已停止」的通知。
+    assert (await db_session.execute(select(Task).where(Task.bot_id == bot.id))).all() == []
+    assert (await db_session.execute(select(OutboxItem))).all() == []
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u1"].relay_session_id) != mirrored
+    assert rows["u1"].lineage == [{"id": mirrored, "backend": "claude"}]
+    assert sessions.rebound_of(rows["u1"]) is None
+
+
+async def test_session_that_opened_a_turn_after_it_was_confirmed_is_left_to_its_first_turn(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    """两头节点确认镜像之后、锁住员工之前，这个会话又开了一轮（那一轮在原实例上跑）：当场的确认
+    作废，记下原生记录还在原实例上，等它的下一轮再接。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import ChatSession
+    from coreman.core.db.session import make_session_factory
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    directory = bot.working_dir
+    original = domain.validate_switch
+
+    async def a_turn_opens(session, **kwargs):
+        # 校验在确认之后、锁员工之前：这时另一条连接上有一轮开了（开轮会刷新会话的活跃时间）。
+        async with make_session_factory(db_engine)() as other:
+            row = await other.get(ChatSession, (bot.id, "u1"))
+            row.last_active_at = utcnow()
+            await other.commit()
+        return await original(session, **kwargs)
+
+    monkeypatch.setattr(domain, "validate_switch", a_turn_opens)
+    actor = await db_session.get(User, bot.created_by)
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    assert result.rebind is True and [op for op, _ in seen] == REBIND_OPERATIONS
+    assert (result.sessions_total, result.sessions_native) == (2, 2)
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u1"].relay_session_id) == mirrored
+    assert sessions.rebound_of(rows["u1"]) == sessions.Rebound(old.id, directory)
+
+
+@pytest.mark.parametrize("change", ["setting", "capability", "directory", "busy", "occupied"])
+async def test_rebind_changes_nothing_when_a_condition_no_longer_holds_under_the_lock(
+    db_session, monkeypatch, tmp_path, change
+):
+    """取锁之前确认过可以只改绑定，锁住员工时条件已经变了：返回 None，绑定与会话一点没动。"""
+    from coreman.core.bots import rebind
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.chat import sessions
+    from coreman.core.db.models import Bot, RuntimeNode, Setting
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    actor = await db_session.get(User, bot.created_by)
+    ready = await rebind.ready(db_session, bot=bot, target=target, requested=None, cipher=None)
+    assert ready is not None and set(ready.confirmed) == {uuid.UUID(mirrored)}
+    if change == "setting":
+        await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+    elif change == "capability":
+        node = await db_session.get(RuntimeNode, target.runtime_node_id)
+        node.capabilities = {**node.capabilities, "claude": {"installed": True, "login": "ready"}}
+    elif change == "directory":
+        bot.working_dir = bot.working_dir + "-moved"
+    elif change == "busy":
+        bot.workspace_state = "busy"
+    else:
+        # 目标节点上的同一个目录被另一位员工占了。
+        db_session.add(
+            Bot(
+                bot_key="demo-bot",
+                platform="wecom",
+                name="demo-bot",
+                created_by=actor.id,
+                relay_server_id=target.id,
+                model=bot.model,
+                working_dir=bot.working_dir,
+                credentials_enc="enc:v1:x",
+            )
+        )
+    await db_session.commit()
+    await db_session.refresh(bot, with_for_update=True)
+
+    rebound = await domain.rebind_bound(
+        db_session, bot=bot, target=target, ready=ready, new_model=bot.model, actor=actor, ip=None
+    )
+    await db_session.commit()
+
+    assert rebound is None
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id
+    rows = await _sessions_by_key(db_session, bot)
+    assert {str(row.relay_session_id) for row in rows.values()} == {mirrored, plain}
+    assert all(sessions.rebound_of(row) is None for row in rows.values())
+    assert all(row.inherited_from is None for row in rows.values())
+
+
+async def test_switch_runs_the_ordinary_flow_when_the_rebind_is_called_off(
+    db_engine, db_session, monkeypatch, tmp_path
+):
+    """锁住员工之后只改绑定不成立了：这次切换照原来的流程做完（隔离、初始化目录、搬会话）。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Setting
+    from coreman.core.db.session import make_session_factory
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    original = domain.validate_switch
+
+    async def setting_turned_off(session, **kwargs):
+        async with make_session_factory(db_engine)() as other:
+            await other.delete(await other.get(Setting, "session_state_mirror"))
+            await other.commit()
+        return await original(session, **kwargs)
+
+    monkeypatch.setattr(domain, "validate_switch", setting_turned_off)
+    actor = await db_session.get(User, bot.created_by)
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    operations = [op for op, _ in seen]
+    assert result.rebind is False and operations[: len(REBIND_OPERATIONS)] == REBIND_OPERATIONS
+    assert {"workspace-info", "workspace-init", "session-export"} <= set(operations)
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+async def test_switch_does_not_call_any_node_for_someone_who_may_not_switch(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import switch_relay as domain
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    stranger = User(login_name="stranger", display_name="stranger")
+    db_session.add(stranger)
+    await db_session.commit()
+
+    with pytest.raises(domain.SwitchError) as refused:
+        await domain.switch_relay(
+            db_session,
+            bot=bot,
+            target=target,
+            model=None,
+            actor=stranger,
+            member_ids=set(),
+            ip=None,
+        )
+
+    assert refused.value.status == 403 and seen == []
+
+
+async def test_background_switch_job_only_rebinds_and_says_so(
+    client, db_session, db_engine, monkeypatch, tmp_path
+):
+    """管理台、命令行走的后台切换作业：条件成立时作业里只改绑定，结果里带 rebind。"""
+    from coreman.runtime.worker.relay_switch import RelaySwitchHandler
+    from tests.integration.worker_helpers import build_ctx
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay?background=true",
+        json={
+            "relay_server_id": str(target.id),
+            "workspace_mode": "copy",
+            "target_directory": bot.working_dir,
+        },
+        headers={"If-Match": str(bot.version)},
+    )
+    assert response.status_code == 202, response.text
+    claimed = await _claim(db_session)
+    assert claimed is not None and claimed.id == response.json()["data"]["task_id"]
+
+    await RelaySwitchHandler().run(build_ctx(db_engine, claimed))
+
+    assert [op for op, _ in seen] == REBIND_OPERATIONS
+    status = await client.get(f"/api/admin/bots/{bot.id}/switch-jobs/{claimed.id}")
+    result = status.json()["data"]["result"]
+    assert result["ok"] is True and result["rebind"] is True
+    assert result["new_relay_id"] == str(target.id) and result["memory_status"] == "unchanged"
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id and bot.workspace_state == "ready"
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+async def test_preview_says_whether_the_switch_only_rebinds(
+    client, db_session, monkeypatch, tmp_path, setting
+):
+    """预览：目标看得到同一份目录、会话状态镜像开着时说明这次只改绑定；开关关着时不这么说。"""
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    if setting == "off":
+        await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+        await db_session.commit()
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    preview = await client.post(
+        f"/api/admin/bots/{bot.id}/workspace/switch-preview",
+        json={"relay_server_id": str(target.id), "target_directory": bot.working_dir},
+    )
+
+    assert preview.status_code == 200, preview.text
+    data = preview.json()["data"]
+    assert data["shared"] is True and data["rebind"] is (setting == "on")
+    # 预览不改任何东西，也不问节点镜像的事（那是真正换的时候才做的）。
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id
+    assert "session-mirror-status" not in [op for op, _ in seen]
+
+
+# ---- 只改绑定之后的收尾：技能安装、还没接过来的会话、去不了的目标 ----
+
+
+@pytest.mark.parametrize("install", ["queued", "running", None])
+async def test_switch_with_a_skill_install_in_flight_takes_the_ordinary_flow(
+    db_session, monkeypatch, tmp_path, install
+):
+    """技能安装在排队或进行中：不只改绑定，照原来的流程（同步调用要求空闲，所以被拒）。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Task
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    if install is not None:
+        db_session.add(Task(bot_id=bot.id, kind="skill_install", status=install, payload={}))
+        await db_session.commit()
+    actor = await db_session.get(User, bot.created_by)
+    old_id = old.id
+
+    if install is None:
+        result = await domain.switch_relay(
+            db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+        )
+        await db_session.commit()
+        assert result.rebind is True
+        await db_session.refresh(bot)
+        assert bot.relay_server_id == target.id
+        return
+    with pytest.raises(domain.SwitchError) as refused:
+        await domain.switch_relay(
+            db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+        )
+    await db_session.rollback()
+    # 与以前一样：现场确认之后走原来的流程，那边因为有安装在等而拒绝；绑定没动。
+    assert refused.value.status == 409 and "技能安装" in refused.value.message
+    assert [op for op, _ in seen] == REBIND_OPERATIONS
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old_id and bot.workspace_state == "ready"
+
+
+async def _third_node(db_session, tmp_path, agents, name="third"):
+    """另一台自己一块盘的节点（不与前两台共享目录，也不声明能镜像会话状态）。"""
+    from runtime_daemon.agent import Agent
+
+    root = tmp_path / name
+    root.mkdir()
+    relay = await add_node_relay(db_session, name=name, provider="claude", workspace_root=str(root))
+    await db_session.commit()
+    agents[relay.id] = Agent(
+        root=root,
+        home=tmp_path / f"home-{name}",
+        api_url="http://test",
+        token="x" * 32,
+        relay_id=str(relay.id),
+        provider="claude",
+        sessions_dir=tmp_path / f"home-{name}" / "relay-sessions",
+    )
+    return relay
+
+
+async def _rebound_then(db_session, tmp_path, monkeypatch):
+    """先只改绑定到共享盘上的 target：u2 没镜像，记着原生记录还在 old 上。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.chat import sessions
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    actor = await db_session.get(User, bot.created_by)
+    first = await domain.switch_relay(
+        db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+    assert first.rebind is True
+    rows = await _sessions_by_key(db_session, bot)
+    assert sessions.rebound_of(rows["u2"]) == sessions.Rebound(old.id, bot.working_dir)
+    seen.clear()
+    return bot, old, target, agents, seen, plain, actor
+
+
+async def _raw_note_is_null(db_session, bot, key):
+    from sqlalchemy import text
+
+    return await db_session.scalar(
+        text(
+            "SELECT rebound_from IS NULL FROM chat_sessions WHERE bot_id = :b AND session_key = :k"
+        ),
+        {"b": bot.id, "k": key},
+    )
+
+
+async def test_fenced_switch_fetches_a_pending_session_from_the_instance_that_holds_it(
+    db_session, monkeypatch, tmp_path
+):
+    """只改绑定之后、还没接过来的会话，再照原来的流程换到第三台：从原生记录所在的实例取。"""
+    from coreman.core.bots import switch_relay as domain
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    source_dir = bot.working_dir
+    third = await _third_node(db_session, tmp_path, agents)
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=third, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    assert result.rebind is False
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == third.id
+    # 从 old 上按它那边的目录导出这一个会话，导进第三台。
+    exports = [payload for op, payload in seen if op == "session-export"]
+    assert {"working_dir": source_dir, "sessions": [plain]}.items() <= exports[-1].items()
+    copied = agents[third.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert copied.read_text() == '{"type":"user"}\n' * 20
+    # 留着原来的会话、原生续（续不上时有原对话），记号去掉了。
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
+    assert str(rows["u2"].inherited_from) == plain
+    assert await _raw_note_is_null(db_session, bot, "u2") is True
+
+
+async def test_fenced_switch_renews_a_pending_session_whose_instance_is_gone(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import switch_relay as domain
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    third = await _third_node(db_session, tmp_path, agents)
+    await db_session.delete(old)
+    await db_session.commit()
+
+    await domain.switch_relay(
+        db_session, bot=bot, target=third, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    # 与以前一样：取不到就换新会话、首轮带上原对话。
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) != plain
+    assert rows["u2"].lineage == [{"id": plain, "backend": "claude"}]
+
+
+async def test_fenced_switch_back_to_the_instance_that_holds_the_session_keeps_it(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    # 开关关了：换回 old 走原来的流程。
+    await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+    await db_session.commit()
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=old, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    assert result.rebind is False
+    # 原生记录本来就在 old 上：不用搬，留着、去掉记号。
+    assert "session-import" not in [op for op, _ in seen]
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
+    assert await _raw_note_is_null(db_session, bot, "u2") is True
+
+
+@pytest.mark.parametrize("why", ["target", "employee"])
+async def test_switch_that_will_be_refused_does_not_call_any_node(
+    db_session, monkeypatch, tmp_path, why
+):
+    """校验会马上拒绝的切换（去不了的目标、看不见的员工）：不先去连节点。"""
+    from coreman.core.bots import switch_relay as domain
+
+    bot, old, target, agents, seen, mirrored, plain = await _rebind_scene(
+        db_session, tmp_path, monkeypatch
+    )
+    actor = await db_session.get(User, bot.created_by)
+    if why == "target":
+        # 有权切换这位员工，但这个实例只给管理员用。
+        target.visibility = "admins"
+    else:
+        monkeypatch.setattr(domain, "visible_to", lambda _bot, _actor: False)
+    await db_session.commit()
+
+    with pytest.raises(domain.SwitchError) as refused:
+        await domain.switch_relay(
+            db_session, bot=bot, target=target, model=None, actor=actor, member_ids=set(), ip=None
+        )
+
+    assert seen == []
+    if why == "target":
+        assert (refused.value.status, refused.value.message) == (422, "目标运行时未注册或不可用")
+    else:
+        assert refused.value.status == 403
+
+
+NEWEST = '{"type":"user"}\n' * 20
+STALE = '{"type":"stale"}\n' * 3
+
+
+async def _stale_copy_on(agents, relay, bot, sid):
+    """正要离开的实例上留着这个会话一份更旧的原生文件（来回改绑过）。"""
+    folder = agents[relay.id].claude_project_dir(bot.working_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{sid}.jsonl").write_text(STALE)
+
+
+async def test_fenced_switch_back_never_overwrites_the_newest_files_with_a_stale_copy(
+    db_session, monkeypatch, tmp_path
+):
+    """old → target 只改绑定（u2 的最新原生文件在 old 上），target 上还留着 u2 一份更旧的副本。
+    再照原来的流程换回 old：不从 target 导出 u2，old 上最新的文件不被盖掉，会话留着、记号去掉。"""
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.db.models import Setting
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    on_old = agents[old.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert on_old.read_text() == NEWEST
+    await _stale_copy_on(agents, target, bot, plain)
+    await db_session.delete(await db_session.get(Setting, "session_state_mirror"))
+    await db_session.commit()
+
+    result = await domain.switch_relay(
+        db_session, bot=bot, target=old, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    assert result.rebind is False
+    assert on_old.read_text() == NEWEST
+    imported = [p["path"] for op, p in seen if op == "session-import"]
+    assert f"{plain}.jsonl" not in imported
+    assert all(plain not in p.get("sessions", []) for op, p in seen if op == "session-export")
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain and rows["u2"].lineage == []
+    assert await _raw_note_is_null(db_session, bot, "u2") is True
+
+
+async def test_fenced_switch_elsewhere_takes_a_pending_session_from_its_holder_not_a_stale_copy(
+    db_session, monkeypatch, tmp_path
+):
+    from coreman.core.bots import switch_relay as domain
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen, plain, actor = await _rebound_then(
+        db_session, tmp_path, monkeypatch
+    )
+    await _stale_copy_on(agents, target, bot, plain)
+    third = await _third_node(db_session, tmp_path, agents)
+    original = workspace_transfer.call_agent
+    exported: list[uuid.UUID] = []
+
+    async def noting(relay, cipher, operation, payload=None):
+        if operation == "session-export" and plain in (payload or {}).get("sessions", []):
+            exported.append(relay.id)
+        return await original(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", noting)
+
+    await domain.switch_relay(
+        db_session, bot=bot, target=third, model=None, actor=actor, member_ids=set(), ip=None
+    )
+    await db_session.commit()
+
+    # 只导出了一次，而且是从原生记录所在的 old 导出，正要离开的 target 上那份旧的没被导出。
+    assert exported == [old.id]
+    on_third = agents[third.id].claude_project_dir(bot.working_dir) / f"{plain}.jsonl"
+    assert on_third.read_text() == NEWEST
+    rows = await _sessions_by_key(db_session, bot)
+    assert str(rows["u2"].relay_session_id) == plain
+    assert await _raw_note_is_null(db_session, bot, "u2") is True

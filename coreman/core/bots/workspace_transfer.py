@@ -7,12 +7,14 @@ import base64
 import contextlib
 import hashlib
 import secrets
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import PurePosixPath
 from typing import Any, Literal
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import (
@@ -21,10 +23,11 @@ from coreman.core.assistants.records import (
     is_assistant,
     unsupported,
 )
+from coreman.core.bots.relay_policy import relay_available
 from coreman.core.bots.workspace import reserve_workspace
 from coreman.core.chat import sessions
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, RelayServer, RuntimeNode
+from coreman.core.db.models import Bot, ChatSession, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.logging import get_logger
@@ -191,12 +194,13 @@ async def initialize_workspace(session: AsyncSession, bot: Bot, cipher: Cipher |
     bot.workspace_phase, bot.workspace_operation_id, bot.workspace_deadline = None, None, None
 
 
-async def target_path(
+async def planned_path(
     session: AsyncSession,
     bot: Bot,
     target: RelayServer,
     requested: str | None = None,
 ) -> str:
+    """换到 `target` 时落在哪个目录：只算路径、做格式校验，不占用目录，也不取任何锁。"""
     node = await session.get(RuntimeNode, target.runtime_node_id)
     if node is None:
         raise ApiError(422, 422, "目标运行时未注册")
@@ -209,8 +213,18 @@ async def target_path(
     path = PurePosixPath(value)
     if not path.is_absolute() or ".." in path.parts or "\x00" in value:
         raise ApiError(422, 422, "目标目录须为无上级跳转的绝对路径")
-    await reserve_workspace(session, target.id, str(path), bot_id=bot.id)
     return str(path)
+
+
+async def target_path(
+    session: AsyncSession,
+    bot: Bot,
+    target: RelayServer,
+    requested: str | None = None,
+) -> str:
+    path = await planned_path(session, bot, target, requested)
+    await reserve_workspace(session, target.id, path, bot_id=bot.id)
+    return path
 
 
 def direct_route(source: dict[str, Any], target: dict[str, Any]) -> dict[str, Any] | None:
@@ -642,6 +656,8 @@ async def copy_sessions(
     *,
     mirror_visible: bool = False,
     carried: set[tuple[str, str]] | None = None,
+    only: set[uuid.UUID] | None = None,
+    budget: float = SESSION_COPY_TIMEOUT,
 ) -> set[uuid.UUID]:
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
 
@@ -656,19 +672,28 @@ async def copy_sessions(
     凭 rollout 自行补上本机状态库），OpenCode → OpenCode 搬导出的会话与绑定（目标机驱动导入）。
     两端都要报对应能力位，老节点不报就全部文本续接。
     尽力而为，失败不影响换机。`progress(已完成, 总数)` 在每个会话搬完后调用。
+    only：只搬这几个 relay 会话（只改绑定之后接手单个会话、换运行时跳过还没接过来的会话时用）；
+    给了就不读库，`session` 用不到；给的是空集合时什么都不搬。
+    budget：整个过程的时限（秒）。
     """
     provider = source.model_provider
     if provider not in SESSION_CAPABILITY or target.model_provider != provider:
         return set()
-    rows = [row for row in await sessions.list_for_bot(session, bot.id) if row.backend == provider]
-    if not rows:
+    if only is None:
+        rows = [
+            row for row in await sessions.list_for_bot(session, bot.id) if row.backend == provider
+        ]
+        ids = [row.relay_session_id for row in rows]
+    else:
+        ids = sorted(only)
+    if not ids:
         return set()
     copied: set[uuid.UUID] = set()
     transfer_id = str(uuid.uuid4())
     try:
-        async with asyncio.timeout(SESSION_COPY_TIMEOUT):
+        async with asyncio.timeout(budget):
             pings = [await call_agent(relay, cipher, "ping") for relay in (source, target)]
-            wanted = [str(row.relay_session_id) for row in rows]
+            wanted = [str(sid) for sid in ids]
             if mirror_visible and all(
                 ping.get("session_mirror") == 1 and ping.get("workspace_state") == 1
                 for ping in pings
@@ -780,6 +805,120 @@ async def copy_sessions(
     return copied
 
 
+async def mirrored_on_both(
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    source_dir: str,
+    target_dir: str,
+    wanted: set[uuid.UUID],
+    cipher: Cipher | None,
+) -> set[uuid.UUID]:
+    """`wanted` 里两头节点都认可镜像的会话：源节点说镜像与它的原生文件一致、镜像本身完好
+    （current），目标节点说这份镜像它打得开、恢复不会被拒（available）。与换机时「不用逐个搬」
+    用的是同一条判断。哪一头回得不像样都算一个也没有；连不上抛 `AgentError`。"""
+    ids = sorted(str(sid) for sid in wanted)
+    if not ids:
+        return set()
+    status = await call_agent(
+        source,
+        cipher,
+        "session-mirror-status",
+        {"working_dir": source_dir, "bot_id": str(bot.id), "sessions": ids},
+    )
+    current = status.get("current")
+    if not isinstance(current, list):
+        return set()
+    candidates = [sid for sid in ids if sid in current]
+    if not candidates:
+        return set()
+    answer = await call_agent(
+        target,
+        cipher,
+        "session-mirror-status",
+        {"working_dir": target_dir, "bot_id": str(bot.id), "sessions": candidates},
+    )
+    readable = answer.get("available")
+    if not isinstance(readable, list):
+        return set()
+    return {uuid.UUID(sid) for sid in candidates if sid in readable}
+
+
+async def pending_elsewhere(
+    session: AsyncSession, bot: Bot, provider: str
+) -> tuple[set[uuid.UUID], dict[uuid.UUID, tuple[str, sessions.Rebound]]]:
+    """这位员工这种 AI 的全部 relay 会话，以及其中只改绑定之后还没接过来、原生记录不在正要离开的
+    实例上的（relay 会话 →（会话键，记号））。按库里此刻的值读（等完手上那一轮之后），只认还有效的
+    记号（见 `sessions.rebound_of`）。只在调用方读到过记号时调用。"""
+    rows = list(
+        await session.scalars(
+            select(ChatSession)
+            .where(ChatSession.bot_id == bot.id, ChatSession.backend == provider)
+            .execution_options(populate_existing=True)
+        )
+    )
+    elsewhere: dict[uuid.UUID, tuple[str, sessions.Rebound]] = {}
+    for row in rows:
+        note = sessions.rebound_of(row)
+        if note is not None and note.relay_id != bot.relay_server_id:
+            elsewhere[row.relay_session_id] = (row.session_key, note)
+    return {row.relay_session_id for row in rows}, elsewhere
+
+
+async def fetch_rebound(
+    session: AsyncSession,
+    bot: Bot,
+    target: RelayServer,
+    target_dir: str,
+    cipher: Cipher | None,
+    *,
+    pending: dict[uuid.UUID, tuple[str, sessions.Rebound]],
+    budget: float,
+) -> dict[uuid.UUID, str]:
+    """换运行时（原来的流程）时，只改绑定之后还没接过来的会话（`pending`，见 `pending_elsewhere`）：
+    原生记录在记号里那个实例上，从那里搬到目标。返回原生记录已在目标上的会话（relay 会话 →
+    会话键），调用方把它们算作带过去了，并在最后的事务里去掉记号。
+
+    记号指的就是目标、目录也相同（换回原生记录所在的地方）：不用搬。目标上的目录换了路径时照样
+    搬：节点按工作目录存原生会话，同一台节点上也经导出、读、导入搬一遍。实例没了、停用了、连不上、
+    超时、搬不出来的都不算，与原来一样由调用方改为文字续接。`budget` 是整个过程的时限（秒），
+    一个实例最多等 `rebind.CATCH_UP_SECONDS`。不持有员工行锁时调用。
+    """
+    from coreman.core.bots import rebind
+
+    found: dict[uuid.UUID, str] = {}
+    by_relay: dict[uuid.UUID, dict[str, dict[uuid.UUID, str]]] = {}
+    for sid, (key, note) in pending.items():
+        if note.relay_id == target.id and note.directory == target_dir:
+            found[sid] = key
+        else:
+            by_relay.setdefault(note.relay_id, {}).setdefault(note.directory, {})[sid] = key
+    deadline = time.monotonic() + budget
+    for relay_id, directories in by_relay.items():
+        source = await session.get(RelayServer, relay_id)
+        if source is None or not relay_available(source):
+            continue
+        # 一台连不上、迟迟不回的实例不能把隔离拖到整个搬会话的时限。
+        until = min(deadline, time.monotonic() + rebind.CATCH_UP_SECONDS)
+        for directory, keys in directories.items():
+            left = until - time.monotonic()
+            if left <= 0:
+                break
+            copied = await copy_sessions(
+                session,
+                bot,
+                source,
+                target,
+                directory,
+                target_dir,
+                cipher,
+                only=set(keys),
+                budget=left,
+            )
+            found.update({sid: keys[sid] for sid in copied if sid in keys})
+    return found
+
+
 async def copy_session_files(
     bot: Bot,
     source: RelayServer,
@@ -889,6 +1028,7 @@ async def prepare_switch(
     allow_stored_memory: bool = False,
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
+    rebound: set[uuid.UUID] | None = None,
 ) -> tuple[str, bool, set[uuid.UUID]]:
     """Caller owns bot row lock. Intermediate commits persist fence and recovered memory.
 
@@ -901,6 +1041,10 @@ async def prepare_switch(
 
     `drain=True`（后台切换作业）：不要求员工空闲，先隔离（不再认领新任务），再等已在跑的
     这一轮结束；`cancelled` 置位时放弃。同步调用仍要求空闲，有任务在跑直接 409。
+
+    `rebound`：调用方已经读到的、带着「原生记录还在更早的实例上」记号的会话（只改绑定之后还
+    没接过来的）。搬会话那一步按库里此刻的值重读：记号仍有效、指向别的实例的不从正要离开的实例
+    导出，从记号里的实例取（`fetch_rebound`）；没有就不多查也不多问。
     """
     if bot.workspace_state in {"migrating", "initializing", "busy"}:
         if bot.workspace_deadline is None or bot.workspace_deadline > utcnow():
@@ -1040,6 +1184,7 @@ async def prepare_switch(
                 session, bot, target, cipher, target_directory=directory, overwrite=True
             )
             carried: set[uuid.UUID] = set()
+            fetched: dict[uuid.UUID, str] = {}
             if old is not None:
                 bot.workspace_phase = "迁移会话记录"
                 await session.commit()
@@ -1048,6 +1193,14 @@ async def prepare_switch(
                     bot.workspace_phase = f"迁移会话记录（{done}/{total}）"
                     await session.commit()
 
+                copy_started = time.monotonic()
+                # 还没接过来的会话不从正要离开的实例导出：那里至多是一份更旧的副本。
+                only: set[uuid.UUID] | None = None
+                elsewhere: dict[uuid.UUID, tuple[str, sessions.Rebound]] = {}
+                if rebound:
+                    every, elsewhere = await pending_elsewhere(session, bot, old.model_provider)
+                    if elsewhere:
+                        only = every - set(elsewhere)
                 carried = await copy_sessions(
                     session,
                     bot,
@@ -1059,12 +1212,30 @@ async def prepare_switch(
                     report,
                     mirror_visible=mirror_visible,
                     carried=mirrors,
+                    only=only,
                 )
+                if elsewhere:
+                    # 同一个时限之内：搬会话这一步总共不超过 SESSION_COPY_TIMEOUT。
+                    fetched = await fetch_rebound(
+                        session,
+                        bot,
+                        target,
+                        directory,
+                        cipher,
+                        pending=elsewhere,
+                        budget=SESSION_COPY_TIMEOUT - (time.monotonic() - copy_started),
+                    )
+                    carried |= set(fetched)
             # Reacquire lock before final binding, fail closed on stale operation identity.
             await session.refresh(bot, with_for_update=True)
             if bot.workspace_operation_id != operation_id:
                 raise ApiError(409, 409, "迁移状态已变化，请刷新后重试")
             await reserve_workspace(session, target.id, directory, bot_id=bot.id)
+            for sid, key in fetched.items():
+                # 原生记录已在目标上：与绑定同一事务去掉记号。
+                await sessions.settle_rebound(
+                    session, bot_id=bot.id, session_key=key, relay_session_id=sid
+                )
             bot.workspace_phase = "完成切换"
             return status, same_directory or shared, carried
     except (ApiError, AgentError, TimeoutError, ValueError, KeyError, OSError) as exc:

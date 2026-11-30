@@ -610,6 +610,7 @@ async def workspace_switch_preview(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    from coreman.core.bots import rebind
     from coreman.core.bots.permissions import relay_allowed_for_bot
     from coreman.core.bots.relay_policy import relay_available, relay_visible
     from coreman.core.bots.workspace_transfer import (
@@ -660,7 +661,7 @@ async def workspace_switch_preview(
         )
     except AgentError as exc:
         raise ApiError(502, 502, "无法检查目标目录，请检查运行时连接") from exc
-    source_online = shared = False
+    source_online = shared = rebind_only = False
     if bot.relay_server_id:
         source = await session.get(RelayServer, bot.relay_server_id)
         if source:
@@ -684,6 +685,10 @@ async def workspace_switch_preview(
                 shared = await shared_directory(
                     bot, source, target, directory, request.app.state.cipher
                 )
+        # 只改绑定（见 core/bots/rebind.py）：目标在另一台节点上、看得到同一份目录，会话状态镜像
+        # 在目录里。只用于展示；真正换的时候还会现场探测、带锁再判一次。
+        if source and shared and bot.workspace_state == "ready":
+            rebind_only = await rebind.qualifies(session, bot, source, target)
     return {
         "code": 0,
         "data": {
@@ -696,6 +701,8 @@ async def workspace_switch_preview(
             "source_online": source_online,
             # 与当前运行时共享同一个目录（共享盘）：换机不复制文件。
             "shared": shared,
+            # 这次切换只改绑定：不等进行中的任务、不搬文件，确认后立即生效。
+            "rebind": rebind_only,
             "memory_snapshot_at": bot.memory_snapshot_at,
             # 切换会先等这些进行中的任务结束（按类别计数），排队中的不等。
             "active_tasks": await active_counts(session, bot.id),

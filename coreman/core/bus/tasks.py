@@ -271,6 +271,16 @@ async def active_for_session(
     return rows
 
 
+async def active_session_keys(session: AsyncSession, bot_id: uuid.UUID) -> set[str]:
+    """这位员工此刻有任务在手上（已认领或执行中）的会话键。只取会话键，不碰任务内容。"""
+    rows = await session.scalars(
+        select(Task.session_key)
+        .where(Task.bot_id == bot_id, Task.status.in_(ACTIVE), Task.session_key.is_not(None))
+        .distinct()
+    )
+    return {key for key in rows if key is not None}
+
+
 async def open_for_session(
     session: AsyncSession, bot_id: uuid.UUID, session_key: str, kind: str
 ) -> list[Task]:

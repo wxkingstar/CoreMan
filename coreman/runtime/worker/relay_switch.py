@@ -140,6 +140,9 @@ class RelaySwitchHandler:
                     "new_model": result.new_model,
                     "memory_status": result.memory_status,
                 }
+                if result.rebind:
+                    # 只改绑定：没有隔离、没有等待，管理台与命令行据此说明。
+                    outcome["rebind"] = True
                 lost = result.sessions_total - result.sessions_native
                 text = msg(
                     "relay_switch_ok",
@@ -166,6 +169,7 @@ class RelaySwitchHandler:
                         new_model=result.new_model,
                         error=None,
                         now=datetime.now(UTC),
+                        rebind=result.rebind,
                     )
             if chat_id:
                 await outbox.add(

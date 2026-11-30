@@ -8,15 +8,23 @@
 from __future__ import annotations
 
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, Delete, delete, func, select, update
+from sqlalchemy import CursorResult, Delete, delete, func, null, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import ChatSession
+
+
+@dataclass(frozen=True)
+class Rebound:
+    """只改绑定之后，一个 relay 会话的原生记录还留在哪：上一个实例，和它那边的工作目录。"""
+
+    relay_id: uuid.UUID
+    directory: str
 
 
 @dataclass(frozen=True)
@@ -38,6 +46,8 @@ class SessionInfo:
     switch_notice: str | None = None
     # 这个 relay 会话的上一轮由节点确认做了状态镜像（见 note_state_mirror）。
     state_mirrored: bool = False
+    # 只改绑定之后还没接过来：原生记录还在这个实例上（见 mark_rebound），开轮前要先接过来。
+    rebound_from: Rebound | None = None
 
 
 # 沿革最多记这么多项：再往前的对话早已超出续接文本的长度上限。
@@ -82,6 +92,8 @@ async def get_or_create(
     lineage = list(row.lineage or []) if (fresh and row is not None) else []
     # 换了新会话也就没有「接着处理」可言：不再提醒换过模型。
     notice = row.switch_notice if (fresh and row is not None) else None
+    # 记号在这一轮把活跃时间刷新之前看：刷新之后它就作废了（见 rebound_of）。
+    rebound = rebound_of(row) if fresh else None
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
@@ -119,6 +131,7 @@ async def get_or_create(
         tuple(uuid.UUID(item["id"]) for item in lineage),
         notice,
         state_mirrored=bool(fresh and row is not None and row.mirrored_session_id == sid),
+        rebound_from=rebound,
     )
 
 
@@ -234,14 +247,35 @@ async def switch_to(
 
     同时刷 `last_active_at`：刚切过去的会话要是还挂着几天前的活跃时间，下一条消息就会被
     TTL 判成过期，用户刚切完又被弹回一个新会话。
+
+    选的正是会话键现在这个会话、它又还没从上一个实例接过来（`rebound_of`）：续接照旧留着，
+    记号里的活跃时间跟着刷新，记号仍然有效——它在下一轮开轮前照样接过来。
     """
+    # 带锁读：同一时刻一轮可能正在开流、去掉这个记号；按它提交之后的值判断，不拿旧快照写回。
+    row = await session.get(
+        ChatSession, (bot_id, session_key), populate_existing=True, with_for_update=True
+    )
+    pending = (
+        row is not None
+        and row.relay_session_id == relay_session_id
+        and row.backend == backend
+        and rebound_of(row) is not None
+    )
+    now: Any = func.now()
+    kept: dict[str, Any] = {}
+    if pending and row is not None:
+        now = datetime.now(UTC)
+        kept = {
+            "inherited_from": row.inherited_from,
+            "rebound_from": {**(row.rebound_from or {}), "at": now.isoformat()},
+        }
     stmt = insert(ChatSession).values(
         bot_id=bot_id,
         session_key=session_key,
         relay_session_id=relay_session_id,
         backend=backend,
         last_speaker_user_id=speaker_user_id,
-        last_active_at=func.now(),
+        last_active_at=now,
     )
     await session.execute(
         stmt.on_conflict_do_update(
@@ -250,13 +284,14 @@ async def switch_to(
                 "relay_session_id": relay_session_id,
                 "backend": backend,
                 "last_speaker_user_id": speaker_user_id,
-                "last_active_at": func.now(),
+                "last_active_at": now,
                 "inherited_from": None,
                 "forked_from": None,
                 # 指向历史会话或换新时沿革作废。
                 "lineage": [],
                 # 「已改用〈模型〉接着处理」说的是原来那个会话：换了会话就不说了。
                 "switch_notice": None,
+                **kept,
             },
         )
     )
@@ -308,6 +343,133 @@ async def carry_over(
         row.lineage = [*earlier, entry][-LINEAGE_MAX:]
         row.relay_session_id = uuid.uuid4()
         row.backend = backend
+
+
+def rebound_of(row: ChatSession | None) -> Rebound | None:
+    """这一行会话「原生记录还在上一个实例上」的记号。没有记、记的不是它现在这个 relay 会话
+    （会话换新之后旧记号自然对不上）、或记得不像样，都返回 None。
+
+    记号只在记下之后这个会话还没开过轮时有效：记的时候存了当时的活跃时间（`at`），开轮会刷新
+    它（`get_or_create` 等）。之后有一轮没经过接手就开了（比如还不认识这个记号的旧版本处理了
+    它），现在的实例上已经有了更新的原生记录，再从上一个实例搬过来会盖掉它，所以作废。收尾
+    不刷新活跃时间：改绑时正在跑的那一轮跑完不影响它。没有 `at` 的记号照旧算数。
+    """
+    note = row.rebound_from if row is not None else None
+    if row is None or not isinstance(note, dict):
+        return None
+    if note.get("session") != str(row.relay_session_id):
+        return None
+    if "at" in note:
+        try:
+            if datetime.fromisoformat(str(note["at"])) != row.last_active_at:
+                return None
+        except ValueError:
+            return None
+    try:
+        return Rebound(uuid.UUID(str(note["relay"])), str(note["dir"]))
+    except (KeyError, ValueError):
+        return None
+
+
+async def rebound_for(
+    session: AsyncSession, bot_id: uuid.UUID, session_key: str, relay_session_id: uuid.UUID
+) -> Rebound | None:
+    """同 `rebound_of`，按会话键现查一次：给不经 `get_or_create`、自己指定 relay 会话的入口用。
+    会话键现在指的不是这个 relay 会话时返回 None。"""
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None or row.relay_session_id != relay_session_id:
+        return None
+    return rebound_of(row)
+
+
+async def mark_rebound(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    *,
+    relay_sessions: set[uuid.UUID],
+    relay_id: uuid.UUID,
+    directory: str,
+) -> None:
+    """只改绑定之后：这些 relay 会话的原生记录还在 `relay_id` 那个实例上（它那边的工作目录是
+    `directory`），各自在新实例上的第一轮开轮前再接过来。
+
+    已经记着更早一个实例的不改：连着改绑两次、中间没聊过的会话，原生记录仍在最初那个实例上。
+    """
+    # 按库里此刻的值读：记号里存的活跃时间必须是这一行真正的值（见 rebound_of）。先把调用方
+    # 改过还没写下去的（carry_over）写下去，重读时才不会丢。
+    await session.flush()
+    rows = await session.scalars(
+        select(ChatSession)
+        .where(ChatSession.bot_id == bot_id)
+        .execution_options(populate_existing=True)
+    )
+    for row in rows:
+        if row.relay_session_id in relay_sessions and rebound_of(row) is None:
+            row.rebound_from = {
+                "session": str(row.relay_session_id),
+                "relay": str(relay_id),
+                "dir": directory,
+                "at": row.last_active_at.isoformat(),
+            }
+    await session.flush()
+
+
+async def settle_rebound(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    keep_fallback: bool = False,
+) -> None:
+    """这个 relay 会话的原生记录已经在员工现在的实例上了：去掉「还在上一个实例上」的记号（写成
+    SQL 的 NULL，`rebound_from IS NOT NULL` 数得出还没接过来的）。
+
+    `keep_fallback`：刚从上一个实例接过来。续接已经被清掉的（改绑时手上那一轮正是上一次切换
+    后的首轮，它收尾时清了）重新指向自己：目标上原生续不上时仍有原对话可用。
+    """
+    values: dict[str, Any] = {"rebound_from": null()}
+    if keep_fallback:
+        values["inherited_from"] = func.coalesce(
+            ChatSession.inherited_from, ChatSession.relay_session_id
+        )
+    await session.execute(
+        update(ChatSession)
+        .where(
+            ChatSession.bot_id == bot_id,
+            ChatSession.session_key == session_key,
+            ChatSession.relay_session_id == relay_session_id,
+        )
+        .values(**values)
+    )
+
+
+async def detach(
+    session: AsyncSession, *, bot_id: uuid.UUID, session_key: str, info: SessionInfo
+) -> SessionInfo:
+    """这个会话键离开 `info` 里的 relay 会话、换一个新的：原会话记进沿革，首轮带上原对话。
+    与 `carry_over` 对带不过去的会话做的一样，只动这一个会话键。
+
+    只改绑定之后原生记录接不过来时用（上一个实例连不上、它的后台任务还在写这个会话）：现在的
+    实例不能续同一个会话，退回文字续接。会话键已经不指向 `info` 里那个会话时什么都不做。
+    """
+    row = await session.get(ChatSession, (bot_id, session_key), populate_existing=True)
+    if row is None or row.relay_session_id != info.relay_session_id:
+        return info
+    row.inherited_from = row.inherited_from or row.relay_session_id
+    entry = {"id": str(row.relay_session_id), "backend": row.backend}
+    earlier = [item for item in (row.lineage or []) if item.get("id") != entry["id"]]
+    row.lineage = [*earlier, entry][-LINEAGE_MAX:]
+    row.relay_session_id = uuid.uuid4()
+    await session.flush()
+    return replace(
+        info,
+        relay_session_id=row.relay_session_id,
+        inherited_from=row.inherited_from,
+        lineage=tuple(uuid.UUID(item["id"]) for item in row.lineage),
+        state_mirrored=False,
+        rebound_from=None,
+    )
 
 
 async def list_for_bot(session: AsyncSession, bot_id: uuid.UUID) -> list[ChatSession]:
