@@ -231,7 +231,9 @@ async def test_rate_limit_offer_and_switch(
     idle.rate_limit_7d_used_pct = Decimal("5")
     idle.rate_limit_probed_at = datetime.now(UTC)
     db_session.add(idle)
-    await attach_node(db_session, idle)
+    idle_node = await attach_node(db_session, idle)
+    # 切换卡片只推荐在线的节点。
+    idle_node.heartbeat_at = datetime.now(UTC)
     await db_session.commit()
 
     # Run the new management channel against real ephemeral daemon workspaces.

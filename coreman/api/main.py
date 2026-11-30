@@ -20,6 +20,7 @@ from coreman.api.routers import (
     auth_feishu,
     auth_oidc,
     auth_wecom,
+    auto_switch,
     bot_alert_sources,
     bot_group_observe,
     bot_memories,
@@ -205,6 +206,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(bots_extra.router)
     app.include_router(settings_router.router)
     app.include_router(audit_logs.router)
+    app.include_router(auto_switch.router)
     app.include_router(system_batches.router)
     app.include_router(chat_logs.router)
     app.include_router(cron_jobs.router)

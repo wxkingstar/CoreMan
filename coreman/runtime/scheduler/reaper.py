@@ -37,6 +37,7 @@ from coreman.core.config import get_settings
 from coreman.core.db.models import (
     CHAT_LOG_RUNNING,
     CHAT_TYPES,
+    AutoSwitchEvent,
     Bot,
     BotLease,
     ChatLog,
@@ -75,6 +76,7 @@ INBOUND_RETENTION_DAYS = 90
 OUTBOX_FAILED_RETENTION_DAYS = 30
 # 群聊旁听的判断记录带群消息摘录，只为复核留一个月。
 OBSERVE_DECISION_RETENTION_DAYS = 30
+AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
 # 保留期清理分批删：每批一个短事务，一轮最多这么多批——积压几十万行时也不会长时间持锁。
 RETENTION_BATCH = 1000
 RETENTION_MAX_BATCHES = 20
@@ -620,6 +622,23 @@ async def cleanup_observe_decisions(
     return await _affected(session, stmt)
 
 
+async def cleanup_auto_switch_events(
+    session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
+) -> int:
+    cutoff = now - timedelta(days=AUTO_SWITCH_EVENT_RETENTION_DAYS)
+    doomed = (
+        select(AutoSwitchEvent.id)
+        .where(AutoSwitchEvent.created_at < cutoff)
+        .order_by(AutoSwitchEvent.id)
+        .limit(limit)
+        .correlate(None)
+    )
+    stmt = (
+        delete(AutoSwitchEvent).where(AutoSwitchEvent.id.in_(doomed)).returning(AutoSwitchEvent.id)
+    )
+    return await _affected(session, stmt)
+
+
 async def run_retention(
     factory: async_sessionmaker[AsyncSession],
     now: datetime,
@@ -637,6 +656,7 @@ async def run_retention(
         "old_outbox": cleanup_outbox,
         "old_feishu_sent": cleanup_feishu_sent,
         "old_observe_decisions": cleanup_observe_decisions,
+        "old_auto_switch_events": cleanup_auto_switch_events,
         "old_credential_requests": credential_requests.cleanup,
         "old_doc_consents": doc_consents.cleanup,
         # 个人助理的访问记录留 180 天。

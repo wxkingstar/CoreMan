@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, encrypt_json
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import AuditLog, Bot, ModelCatalog, RelayServer, User
+from coreman.core.db.models import AuditLog, Bot, ModelCatalog, PlatformApp, RelayServer, User
 from tests.api.conftest import MASTER_KEY, login_as, login_existing
 from tests.api.test_bots import _bot_body, _team
 from tests.fakes.runtime_node import attach_node
@@ -453,6 +453,34 @@ async def test_unprompted_system_tokens_switch_is_off_by_default_and_audited(
     assert diffs == [{"unprompted_system_tokens": [False, True]}]
 
 
+async def test_auto_switch_setting_defaults_to_on_and_is_audited(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    bot, _, _ = await _setup(client, db_session)
+    url = f"/api/admin/bots/{bot['id']}"
+    assert bot["auto_switch"] == "on"
+
+    async def patch(value: object) -> httpx.Response:
+        current = (await client.get(url)).json()["data"]
+        return await client.patch(
+            url, json={"auto_switch": value}, headers={"If-Match": f'"{current["version"]}"'}
+        )
+
+    assert (await patch(None)).status_code == 422
+    assert (await patch("sometimes")).status_code == 422
+    r = await patch("seat_only")
+    assert r.status_code == 200 and r.json()["data"]["auto_switch"] == "seat_only"
+    row = await db_session.get(Bot, uuid.UUID(str(bot["id"])), populate_existing=True)
+    assert row is not None and row.auto_switch == "seat_only"
+    assert (await patch("off")).json()["data"]["auto_switch"] == "off"
+    diffs = [
+        a.diff
+        for a in (await db_session.execute(select(AuditLog).order_by(AuditLog.id))).scalars()
+        if a.action == "bot.update"
+    ]
+    assert diffs == [{"auto_switch": ["on", "seat_only"]}, {"auto_switch": ["seat_only", "off"]}]
+
+
 async def test_routes_hide_someone_elses_assistant_from_managers(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -488,3 +516,34 @@ async def test_routes_hide_someone_elses_assistant_from_managers(
     assert bot.enabled is True
     await login_existing(client, db_session, owner)
     assert (await client.get(base + "/members")).status_code == 200
+
+
+async def test_assistant_view_shows_effective_auto_switch_and_locks_it(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    bot, _, creator = await _setup(client, db_session)
+    url = f"/api/admin/bots/{bot['id']}"
+    normal = (await client.get(url)).json()["data"]
+    assert normal["auto_switch"] == "on" and normal["auto_switch_locked"] is False
+    row = await db_session.get(Bot, uuid.UUID(str(bot["id"])))
+    assert row is not None
+    app = PlatformApp(
+        platform="feishu",
+        name="个人助理",
+        capabilities=["assistant"],
+        app_id="cli_example",
+        secret_enc="x",
+    )
+    db_session.add(app)
+    await db_session.flush()
+    row.kind, row.platform, row.owner_id, row.platform_app_id = (
+        "assistant",
+        "feishu",
+        creator.id,
+        app.id,
+    )
+    await db_session.commit()
+    view = (await client.get(url)).json()["data"]
+    assert view["auto_switch"] == "seat_only" and view["auto_switch_locked"] is True
+    await db_session.refresh(row)
+    assert row.auto_switch == "on"

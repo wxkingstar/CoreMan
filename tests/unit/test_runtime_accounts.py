@@ -168,3 +168,20 @@ def test_clear_if_recovered(five, seven, observed_after, clears):
     row = recovered_row(five, seven, observed=hit + timedelta(seconds=observed_after), hit=hit)
     clear_if_recovered(row)
     assert (row.exhausted_until is None) is clears
+
+
+def test_active_seat_is_the_one_marked_active_or_default() -> None:
+    from coreman.core.relay.accounts import active_seat
+
+    assert active_seat(node(SEATS), "claude") == "default"
+    switched = {
+        "seats": [
+            {"id": "default", "account": "a@example.com", "active": False},
+            {"id": SEAT, "account": "b@example.com", "active": True},
+        ]
+    }
+    assert active_seat(node(switched), "claude") == SEAT
+    # 旧节点不报席位清单、别的 AI、没有节点：都只有默认席位。
+    assert active_seat(node({"account": "solo@example.com"}), "claude") == "default"
+    assert active_seat(node(SEATS), "codex") == "default"
+    assert active_seat(None, "claude") == "default"

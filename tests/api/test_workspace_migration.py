@@ -1065,6 +1065,10 @@ async def test_switch_over_shared_storage_skips_copy_even_when_asked_to_copy(
     # 还是同一份目录，技能代码都在：不重装，状态不变。
     row = await db_session.get(BotSkill, (bot.id, skill.id), populate_existing=True)
     assert row.status == "installed" and reinstalled == []
+    # 探测的结论记了下来：自动切换据此知道这两台节点是同一份目录。
+    from coreman.core.relay import node_links
+
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == {target.runtime_node_id}
 
 
 async def test_existing_mode_on_shared_storage_behaves_like_copy(
@@ -1714,3 +1718,29 @@ async def test_different_zones_keep_relaying_with_normal_limits(
     assert ("workspace-pack", "read") in steps
     export = next(p for op, p in seen if op == "workspace-export")
     assert "limits" not in export
+
+
+async def test_switch_still_completes_when_the_node_link_cannot_be_recorded(
+    client, db_session, monkeypatch, tmp_path
+):
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.relay import agent_client, node_links
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(node_links, "record", broken)
+    monkeypatch.setattr(agent_client, "call_agent", workspace_transfer.call_agent)
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == set()

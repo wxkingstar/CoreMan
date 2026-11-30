@@ -64,7 +64,16 @@ coreman bots enable|disable sales_bot
 coreman bots delete sales_bot --yes
 ```
 
-`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`。切换运行时见下文 `switch-relay`。
+`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`、`--auto-switch`（额度用完时自动换运行时的范围：`on` 都可以换、`seat_only` 只换席位、`off` 不换；个人助理固定为 `seat_only`）。切换运行时见下文 `switch-relay`。
+
+自动切换记录（AI 委员会与平台管理员；全平台档位用 `coreman settings set auto_switch_mode=off|observe|on` 设置，默认 `observe` 只记录、什么都不动）：
+
+```bash
+coreman bots auto-switch-log                                  # 最新的在前，默认 50 条
+coreman bots auto-switch-log --bot sales_bot --outcome observed --since 2026-01-01T00:00:00Z
+```
+
+每行是一次决定：时间、员工、原因、从哪个运行时与席位、会换到（或已换到）第几层的哪里、结果。见 `docs/features/runtime-auto-switch.md`。
 
 环境变量：
 

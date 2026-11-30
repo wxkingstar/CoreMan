@@ -101,6 +101,8 @@ BUSINESS_TABLES = [
     "bots",
     "relay_servers",
     "runtime_accounts",
+    "runtime_node_links",
+    "auto_switch_events",
     "model_catalog",
     "contact_sync_runs",
     "platform_apps",

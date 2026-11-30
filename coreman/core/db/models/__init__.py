@@ -149,11 +149,15 @@ from coreman.core.db.models.logs import CHAT_LOG_RUNNING, CHAT_LOG_STATUSES, CHA
 from coreman.core.db.models.oauth import OAuthAccessToken, OAuthClient, OAuthGrant
 from coreman.core.db.models.platform import CAPABILITIES, ContactSyncRun, PlatformApp
 from coreman.core.db.models.relay import (
+    AUTO_SWITCH_OUTCOMES,
+    AUTO_SWITCH_TRIGGERS,
     HEALTH_STATUSES,
     RUNTIME_ENVS,
+    AutoSwitchEvent,
     ModelCatalog,
     RelayServer,
     RuntimeAccount,
+    RuntimeNodeLink,
 )
 from coreman.core.db.models.runtime_nodes import (
     RuntimeCall,
@@ -278,6 +282,10 @@ __all__ = [
     "ProcessInstance",
     "RelayServer",
     "RuntimeAccount",
+    "RuntimeNodeLink",
+    "AutoSwitchEvent",
+    "AUTO_SWITCH_OUTCOMES",
+    "AUTO_SWITCH_TRIGGERS",
     "Setting",
     "Task",
     "TaskStream",

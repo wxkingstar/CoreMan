@@ -71,6 +71,28 @@ async def test_defaults_endpoint_for_member_and_settings_forbidden(
     ).status_code == 403
 
 
+async def test_auto_switch_mode_defaults_to_observe_and_is_audited(
+    admin_client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    url = "/api/admin/settings"
+    assert (await admin_client.get(url)).json()["data"]["auto_switch_mode"] == "observe"
+    for bad in (None, "auto", True):
+        assert (await admin_client.put(url, json={"auto_switch_mode": bad})).status_code == 422
+    r = await admin_client.put(url, json={"auto_switch_mode": "on"})
+    assert r.status_code == 200 and r.json()["data"]["auto_switch_mode"] == "on"
+    assert (await admin_client.put(url, json={"auto_switch_mode": "off"})).status_code == 200
+    diffs = [
+        a.diff
+        for a in await db_session.scalars(
+            select(AuditLog).where(AuditLog.action == "settings.update").order_by(AuditLog.id)
+        )
+    ]
+    assert diffs == [
+        {"auto_switch_mode": ["observe", "on"]},
+        {"auto_switch_mode": ["on", "off"]},
+    ]
+
+
 async def test_null_only_allowed_for_effort_level(admin_client: httpx.AsyncClient) -> None:
     # null 会被存成「有值且为 None」：引导登录守卫会被绕过
     for key in ("bootstrap_admin_enabled", "session_ttl_hours"):

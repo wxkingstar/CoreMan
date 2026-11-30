@@ -56,6 +56,8 @@ def test_locked_changes_only_for_assistants() -> None:
     changes = {"name": "新名字", "group_observe": "on", "credentials": {}, "team_id": None}
     assert locked_changes(assistant, changes) == ["credentials", "group_observe", "team_id"]
     assert locked_changes(assistant, {"name": "新名字", "model": "m2"}) == []
+    # 自动切换对助理固定为只跟着换席位，这一列不让改。
+    assert locked_changes(assistant, {"auto_switch": "off"}) == ["auto_switch"]
     assert locked_changes(_standard(owner), changes) == []
 
 

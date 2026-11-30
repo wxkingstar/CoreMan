@@ -8,13 +8,17 @@ from decimal import Decimal
 from typing import Any
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
+    Identity,
+    Index,
     Integer,
     Numeric,
     PrimaryKeyConstraint,
+    SmallInteger,
     Text,
     UniqueConstraint,
     Uuid,
@@ -148,3 +152,69 @@ class RuntimeAccount(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class RuntimeNodeLink(Base):
+    """两台节点上同一位员工的工作目录是不是同一份（共享盘）。换运行时探测过一次就记一行，
+    自动切换据此判断换过去要不要搬文件；没有记录的一对按不共享算。`node_a` 是两个 id 里
+    字符串较小的那个，一对节点只有一行。"""
+
+    __tablename__ = "runtime_node_links"
+    __table_args__ = (PrimaryKeyConstraint("node_a", "node_b"),)
+    node_a: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("runtime_nodes.id", ondelete="CASCADE")
+    )
+    node_b: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("runtime_nodes.id", ondelete="CASCADE")
+    )
+    shared: Mapped[bool] = mapped_column(Boolean)
+    checked_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+
+
+AUTO_SWITCH_TRIGGERS = ("pre_turn", "limit_hit", "manual_evacuate")
+AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
+
+
+class AutoSwitchEvent(Base):
+    """自动切换的一次决定：什么时候、哪位员工、因为什么、从哪换到哪、结果如何。
+
+    `mode` 是当时全平台的档位（observe 只记不动手）。`from_account` / `target_account` 是给人看
+    的账号（OpenCode 是服务商名），不是 runtime_accounts 的键。`detail.plan` 是当时排好的候选
+    （截断）。`resume_at` 只在 outcome=waiting 时有：预计额度恢复、自动继续的时间。
+    """
+
+    __tablename__ = "auto_switch_events"
+    __table_args__ = (
+        CheckConstraint("trigger IN ('pre_turn','limit_hit','manual_evacuate')", name="trigger"),
+        CheckConstraint("mode IN ('observe','on')", name="mode"),
+        CheckConstraint(
+            "outcome IN ('observed','switched','waiting','failed','skipped')", name="outcome"
+        ),
+        CheckConstraint("kind IS NULL OR kind IN ('seat','relay')", name="kind"),
+        Index("auto_switch_events_bot_idx", "bot_id", "id"),
+        Index("auto_switch_events_created_idx", "created_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    trigger: Mapped[str] = mapped_column(Text)
+    mode: Mapped[str] = mapped_column(Text)
+    from_relay_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    from_seat_id: Mapped[str | None] = mapped_column(Text)
+    from_account: Mapped[str | None] = mapped_column(Text)
+    # 选中的候选；没有可选的为空。
+    tier: Mapped[int | None] = mapped_column(SmallInteger)
+    kind: Mapped[str | None] = mapped_column(Text)
+    target_relay_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
+    target_seat_id: Mapped[str | None] = mapped_column(Text)
+    target_account: Mapped[str | None] = mapped_column(Text)
+    outcome: Mapped[str] = mapped_column(Text)
+    lossy: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    duration_ms: Mapped[int | None] = mapped_column(Integer)
+    detail: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    error: Mapped[str | None] = mapped_column(Text)
+    resume_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 import uuid
@@ -13,18 +14,19 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import SILENT_KEY
+from coreman.core.bots import auto_switch
 from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bus import outbox, streams, tasks
 from coreman.core.chat import chat_logs, interactions, liveness, sessions
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
     is_rate_limited,
-    pick_idle_server,
     quota_table,
     quota_warning,
 )
 from coreman.core.db.models import (
     BackgroundRun,
+    Bot,
     BotMember,
     RelayServer,
     Task,
@@ -60,6 +62,10 @@ def never_reached_node(error: BaseException | None) -> bool:
     """这一轮的请求确定没有到过节点：排队超时，且撤销时调用仍在排队（节点从没领到）。"""
     cause = error.__cause__ if isinstance(error, RelayBusyError) else None
     return isinstance(cause, RuntimeQueueTimeout) and cause.unclaimed
+
+
+# 撞限记录发生在送达回复之前，最多等这么久（秒）。
+OBSERVE_TIMEOUT_SECONDS = 5
 
 
 class FinalizeStage(ChatStageBase):
@@ -159,14 +165,13 @@ class FinalizeStage(ChatStageBase):
             # 切换是写操作：认不出人、或者这个人本来就没权限，就只给表不给卡。
             if user is None or not can_switch_relay(user, pre.intake.bot, member_ids):
                 return verdict, None
-            creator = await session.get(User, pre.intake.bot.created_by)
-            target = pick_idle_server(
-                relays,
-                current=current,
-                bot=pre.intake.bot,
-                user=user,
-                creator_team_id=creator.team_id if creator else None,
-            )
+            # 推荐目标取自动切换方案里第一个同底座的实例：两个窗口都看，同一个已用完账号的
+            # 实例、离线或排空中的节点都不会被推荐。
+            try:
+                target = await auto_switch.card_target(session, pre.intake.bot, user, now)
+            except Exception:  # noqa: BLE001 推荐目标只是锦上添花，出错就当没有合适的、不发卡片
+                ctx.log.warning("auto_switch_card_target_failed", exc_info=True)
+                target = None
             if target is None:
                 return verdict, None
             prefix = make_ratelimit_prefix(
@@ -184,7 +189,7 @@ class FinalizeStage(ChatStageBase):
                 "current_relay_id": str(current.id),
                 "current_name": labels[current.id],
                 "target_relay_id": str(target.id),
-                "target_name": labels[target.id],
+                "target_name": labels.get(target.id, target.name),
                 "target_pct_7d": pct,
                 "chat_id": pre.intake.chat_id,
                 "chat_type": pre.intake.chat_type,
@@ -206,11 +211,39 @@ class FinalizeStage(ChatStageBase):
         return verdict, switch_offer_card(
             task_id=question_task_id(prefix, 0),
             current_name=labels[current.id],
-            target_name=labels[target.id],
+            target_name=labels.get(target.id, target.name),
             pct_text=f"{pct:.0f}%" if pct is not None else msg("rl_pct_unknown", ctx.locale),
             icon_url=await self._icon_url(ctx),
             locale=ctx.locale,
         )
+
+    async def _observe_auto_switch(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
+        """这一轮撞了限：全平台自动切换不是「关」时，记下此刻会把这位员工换到哪。只记录，
+        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。"""
+
+        async def record() -> None:
+            mode = await auto_switch.mode(ctx.settings_store)
+            if mode == "off":
+                return
+            async with ctx.session_factory() as session:
+                bot = await session.get(Bot, pre.intake.bot.id)
+                if bot is None:
+                    return
+                await auto_switch.observe(
+                    session,
+                    bot,
+                    relay_id=pre.relay.id,
+                    seat_id=out.runtime_seat_id,
+                    trigger="limit_hit",
+                    mode=mode,
+                    now=datetime.now(UTC),
+                )
+                await session.commit()
+
+        try:
+            await asyncio.wait_for(record(), timeout=OBSERVE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 只是记录，失败或超时都不能影响这一轮
+            ctx.log.warning("auto_switch_observe_failed", exc_info=True)
 
     async def _finalize(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
         intake = pre.intake
@@ -446,6 +479,8 @@ class FinalizeStage(ChatStageBase):
         if not owned:
             ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)
             return
+        if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
+            await self._observe_auto_switch(ctx, pre, out)
         if run is not None:
             from coreman.core.chat import background_runs
 

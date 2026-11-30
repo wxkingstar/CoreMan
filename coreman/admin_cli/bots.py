@@ -20,6 +20,22 @@ from coreman.admin_cli.client import AdminClient, CliError
 
 BOTS = "/api/admin/bots"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
+AUTO_SWITCH = ("on", "seat_only", "off")
+AUTO_SWITCH_TEXT = {"on": "开", "seat_only": "只换席位", "off": "关"}
+AUTO_SWITCH_EVENTS = "/api/admin/auto-switch-events"
+AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
+AUTO_SWITCH_OUTCOME_TEXT = {
+    "observed": "只记录",
+    "switched": "已切换",
+    "waiting": "等额度恢复",
+    "failed": "失败",
+    "skipped": "跳过",
+}
+AUTO_SWITCH_TRIGGER_TEXT = {
+    "pre_turn": "开轮前",
+    "limit_hit": "轮中撞限",
+    "manual_evacuate": "手动迁出",
+}
 
 
 def register(sub: Any) -> None:
@@ -46,9 +62,24 @@ def register(sub: Any) -> None:
     p.add_argument("--welcome", help="欢迎语；空字符串为清除")
     p.add_argument("--rich-cards", type=on_off, metavar="on|off", help="飞书富卡片回复")
     p.add_argument("--timeout", type=int, metavar="秒", help="单次任务超时（1800–43200）")
+    p.add_argument(
+        "--auto-switch",
+        choices=AUTO_SWITCH,
+        help="额度用完时自动换：on 席位、节点、另一种 AI 都可换，seat_only 只换席位，off 不换",
+    )
     p = leaf(ops, "delete", "删除 AI 员工", delete)
     p.add_argument("bot")
     add_yes(p)
+    p = leaf(
+        ops,
+        "auto-switch-log",
+        "查看自动切换记录，最新的在前（AI 委员会与平台管理员）",
+        auto_switch_log,
+    )
+    p.add_argument("--bot", help="只看这位 AI 员工（标识、名称或 id）")
+    p.add_argument("--since", metavar="时间", help="起始时间（ISO 8601，如 2026-01-01T00:00:00Z）")
+    p.add_argument("--outcome", choices=AUTO_SWITCH_OUTCOMES, help="只看这种结果")
+    p.add_argument("--limit", type=int, default=50, help="最多显示几条，默认 50")
 
     leaf(ops, "env", "列出环境变量（值已脱敏）", env).add_argument("bot")
     p = leaf(ops, "env-set", "新增或修改环境变量", env_set)
@@ -166,6 +197,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("工作目录", "working_dir"),
             ("工作目录状态", "workspace_state"),
             ("富卡片回复", "rich_cards"),
+            ("自动切换", lambda b: AUTO_SWITCH_TEXT.get(b.get("auto_switch") or "", "-")),
             ("任务超时（秒）", "sse_timeout_seconds"),
             ("协作者", "member_count"),
             (
@@ -233,6 +265,7 @@ async def set_bot(c: AdminClient, args: argparse.Namespace) -> int:
             "verbosity": "verbosity_level",
             "rich_cards": "rich_cards",
             "timeout": "sse_timeout_seconds",
+            "auto_switch": "auto_switch",
         },
     )
     if args.effort is not None:
@@ -246,6 +279,58 @@ async def set_bot(c: AdminClient, args: argparse.Namespace) -> int:
     if not body:
         raise CliError("没有要修改的字段，见 --help")
     return await patch(c, await c.bot(args.bot), body, args.json)
+
+
+def switch_side(runtime: str | None, seat: str | None, account: str | None) -> str:
+    """记录里的一头：运行时、席位、账号，有哪样写哪样。"""
+    parts = [runtime or "", f"席位 {seat}" if seat else "", account or ""]
+    return " · ".join(p for p in parts if p) or "-"
+
+
+def switch_source(row: dict[str, Any]) -> str:
+    return switch_side(row.get("from_runtime"), row.get("from_seat_id"), row.get("from_account"))
+
+
+def switch_target(row: dict[str, Any]) -> str:
+    if row.get("tier") is None:
+        return "没有可换的"
+    seat = row["target_seat_id"] if row.get("kind") == "seat" else None
+    side = switch_side(row.get("target_runtime"), seat, row.get("target_account"))
+    return f"第 {row['tier']} 层 {side}"
+
+
+async def auto_switch_log(c: AdminClient, args: argparse.Namespace) -> int:
+    from coreman.admin_cli.platform import footer, take
+
+    bot_id = (await c.bot(args.bot))["id"] if args.bot else None
+    rows, total = await take(
+        c,
+        AUTO_SWITCH_EVENTS,
+        args.limit,
+        bot_id=bot_id,
+        since=args.since,
+        outcome=args.outcome,
+    )
+    if args.json:
+        output.dump(rows)
+        return 0
+    output.table(
+        rows,
+        [
+            ("时间", "created_at"),
+            ("AI 员工", lambda r: r.get("bot_name") or r["bot_id"]),
+            ("原因", lambda r: AUTO_SWITCH_TRIGGER_TEXT.get(r["trigger"], r["trigger"])),
+            ("从", switch_source),
+            ("到", switch_target),
+            ("结果", lambda r: AUTO_SWITCH_OUTCOME_TEXT.get(r["outcome"], r["outcome"])),
+            ("有损", "lossy"),
+            ("耗时(ms)", "duration_ms"),
+            ("说明", "error"),
+        ],
+        empty="（没有符合条件的自动切换记录）",
+    )
+    footer(len(rows), total)
+    return 0
 
 
 async def delete(c: AdminClient, args: argparse.Namespace) -> int:
