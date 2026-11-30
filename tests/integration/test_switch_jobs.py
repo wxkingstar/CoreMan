@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from coreman.core.bots import switch_relay, workspace_transfer
 from coreman.core.bus import instances, tasks
 from coreman.core.bus.tasks import NewTask
-from coreman.core.db.models import Bot, Task, User
+from coreman.core.db.models import Bot, InboundEvent, Task, User, UserIdentity
 from coreman.core.knowledge import memory_transfer
 from coreman.core.timeutils import utcnow
 from coreman.runtime.scheduler.reaper import reap_lost_tasks
@@ -279,3 +279,43 @@ async def test_reaper_touches_the_presync_phase_only_for_the_owning_job(
     else:
         assert bot.workspace_phase == workspace_delta.PRESYNC_PHASE
         assert bot.workspace_deadline is not None
+
+
+async def test_drain_phase_names_who_started_the_running_turns(db_session: AsyncSession):
+    """等待那一步写出发起人：飞书消息按发送者认人，定时任务等带 user_id 的直接认。"""
+    bot, _, _ = await seed_bot(db_session)
+    sender = User(login_name="li", display_name="李四", email="li@example.test", source="sync")
+    db_session.add(sender)
+    await db_session.flush()
+    db_session.add(
+        UserIdentity(user_id=sender.id, platform=bot.platform, platform_user_id="li_pid")
+    )
+    event = InboundEvent(
+        bot_id=bot.id,
+        platform=bot.platform,
+        platform_msg_id="m-li",
+        kind="message",
+        chat_type="single",
+        chat_id="oc_li",
+        sender_platform_user_id="li_pid",
+        payload={"parts": []},
+        reply_context={},
+    )
+    db_session.add(event)
+    await db_session.flush()
+    creator = await db_session.get(User, bot.created_by)
+    await tasks.enqueue(db_session, NewTask(bot_id=bot.id, kind="chat", inbound_event_id=event.id))
+    await tasks.enqueue(db_session, NewTask(bot_id=bot.id, kind="cron_run", user_id=creator.id))
+    await db_session.commit()
+    worker = await _worker(db_session)
+    for _ in range(2):
+        await tasks.claim(db_session, lane="normal", instance_id=worker)
+    await db_session.commit()
+    cancelled = asyncio.Event()
+    run = asyncio.create_task(memory_transfer.drain(db_session, bot, cancelled=cancelled))
+    await asyncio.sleep(0.2)
+    cancelled.set()
+    with pytest.raises(Exception, match="切换已取消"):
+        await asyncio.wait_for(run, 5)
+    who = f"李四（私聊）、{creator.display_name}"
+    assert bot.workspace_phase == f"等待进行中的任务结束（对话 1 个、定时任务 1 个；发起人：{who}）"
