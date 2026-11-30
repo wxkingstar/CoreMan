@@ -30,6 +30,12 @@ export const onboardingZh = {
     loginHint: '在这台电脑的终端里运行 {command} 完成登录，页面会自动刷新。',
     boundary: 'AI 会以这台电脑当前用户的身份运行，能读写该用户可访问的文件。正式使用请改用独立的系统用户或机器。',
     prereqMac: 'macOS：需要 Git 与 Python 3。',
+    defaultMac: '我的 Mac',
+    defaultPc: '我的电脑',
+    offline: '离线',
+    cliMissing: '未安装',
+    cliLogin: '未登录',
+    cliReady: '就绪',
     prereqLinux: 'Linux：需要 Git、Python 3（Debian / Ubuntu 先安装 python3-venv），并运行 loginctl enable-linger 让运行时在退出登录后继续工作。',
   },
   bot: {
@@ -44,6 +50,7 @@ export const onboardingZh = {
     connectFailed: '连接状态：{state}。请到 AI 员工详情页查看。',
     wecomHint: '企业微信扫码建出的机器人默认「仅个人使用」，要让同事也能用，请在电脑端企业微信里把它改为「多人使用」。',
     needRuntime: '请先完成上一步。',
+    noRuntime: '还没有可用的运行时，请等运行时上报登录状态后再试。',
   },
   message: {
     title: '发第一条消息',
@@ -97,6 +104,12 @@ export const onboardingEn: typeof onboardingZh = {
     loginHint: 'Run {command} in a terminal on this computer to sign in. This page refreshes on its own.',
     boundary: 'The AI runs as the current user of this computer and can read and write that user\'s files. For real use, switch to a dedicated system user or machine.',
     prereqMac: 'macOS: requires Git and Python 3.',
+    defaultMac: 'My Mac',
+    defaultPc: 'My computer',
+    offline: 'Offline',
+    cliMissing: 'Not installed',
+    cliLogin: 'Not signed in',
+    cliReady: 'Ready',
     prereqLinux: 'Linux: requires Git and Python 3 (install python3-venv first on Debian or Ubuntu). Run loginctl enable-linger so the runtime keeps working after you sign out.',
   },
   bot: {
@@ -111,6 +124,7 @@ export const onboardingEn: typeof onboardingZh = {
     connectFailed: 'Connection state: {state}. Check the AI employee\'s detail page.',
     wecomHint: 'A WeCom bot created by scanning is for personal use only by default. To let colleagues use it, switch it to multi-user mode in the WeCom desktop app.',
     needRuntime: 'Finish the previous step first.',
+    noRuntime: 'No runtime is ready yet. Try again once the runtime reports a signed-in CLI.',
   },
   message: {
     title: 'Send the first message',
@@ -164,6 +178,12 @@ export const onboardingJa: typeof onboardingZh = {
     loginHint: 'このコンピューターのターミナルで {command} を実行してログインしてください。ページは自動で更新されます。',
     boundary: 'AI はこのコンピューターの現在のユーザーとして動作し、そのユーザーがアクセスできるファイルを読み書きできます。本番では専用のシステムユーザーかマシンを使ってください。',
     prereqMac: 'macOS：Git と Python 3 が必要です。',
+    defaultMac: '自分の Mac',
+    defaultPc: '自分のコンピューター',
+    offline: 'オフライン',
+    cliMissing: '未インストール',
+    cliLogin: '未ログイン',
+    cliReady: '利用可能',
     prereqLinux: 'Linux：Git と Python 3 が必要です（Debian / Ubuntu では先に python3-venv を入れてください）。ログアウト後もランタイムが動くよう loginctl enable-linger を実行してください。',
   },
   bot: {
@@ -178,6 +198,7 @@ export const onboardingJa: typeof onboardingZh = {
     connectFailed: '接続状態：{state}。AI スタッフの詳細ページで確認してください。',
     wecomHint: 'WeCom で QR コードから作ったボットは、初期設定では「個人利用のみ」です。同僚にも使わせるには、WeCom のパソコン版で「複数人で利用」に変更してください。',
     needRuntime: '先に前の手順を完了してください。',
+    noRuntime: '利用できるランタイムがまだありません。ランタイムがログイン状態を報告してから、もう一度お試しください。',
   },
   message: {
     title: '最初のメッセージを送る',

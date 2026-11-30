@@ -8,7 +8,7 @@ import { computed, nextTick, onMounted, provide, reactive, ref, watch } from 'vu
 import { useI18n } from 'vue-i18n'
 import { bots, catalog, relays, settings, teams as teamsApi } from '@/api/admin'
 import { ApiError } from '@/api/client'
-import type { BotIn, BotOut, BotPatch, CatalogOut, Platform, RelayOut, TeamOut } from '@/api/types'
+import type { BotIn, BotOut, BotPatch, CatalogOut, RelayOut, TeamOut } from '@/api/types'
 import type { FeishuRegistration } from '@/api/feishuApps'
 import type { WecomProvision } from '@/api/wecomBots'
 import BotFormExperience from '@/components/botForm/BotFormExperience.vue'
@@ -19,6 +19,7 @@ import { botFormKey } from '@/components/botForm/context'
 import FeishuRegistrationDialog from '@/components/feishuApp/FeishuRegistrationDialog.vue'
 import WecomProvisionDialog from '@/components/wecomBot/WecomProvisionDialog.vue'
 import { useAuthStore } from '@/stores/auth'
+import { CRED_KEYS, credDefaults, emptyBotForm } from '@/utils/botDefaults'
 
 const props = defineProps<{ mode: 'create' | 'edit'; bot?: BotOut }>()
 const emit = defineEmits<{ saved: [BotOut]; cancel: [] }>()
@@ -27,44 +28,12 @@ const { t } = useI18n()
 const auth = useAuthStore()
 const isManager = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
 
-// 与后端 coreman/core/bots/secrets.py 的 CREDENTIAL_KEYS 一一对应（顺序也一致）。
-const CRED_KEYS: Record<Platform, readonly string[]> = {
-  wecom: ['bot_id', 'secret'],
-  feishu: ['app_id', 'app_secret', 'encrypt_key', 'verification_token'],
-}
-
 const BOT_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,49}$/
-
-function credDefaults(platform: Platform): Record<string, string> {
-  return Object.fromEntries(CRED_KEYS[platform].map((k) => [k, '']))
-}
 
 /** 新建时直接展示的必填项；其余字段收在「更多设置」里，出错时自动展开。 */
 const ESSENTIAL_FIELDS = new Set(['platform', 'bot_key', 'name', 'relay_server_id'])
 
-function emptyForm(): BotIn {
-  return {
-    bot_key: '',
-    platform: 'feishu',
-    name: '',
-    description: '',
-    avatar_url: null,
-    team_id: auth.user?.team_id ?? null,
-    relay_server_id: null,
-    model: '',
-    working_dir: '',
-    system_prompt: '',
-    verbosity_level: 4,
-    effort_level: null,
-    sse_timeout_seconds: 3600,
-    credentials: credDefaults('feishu'),
-    env_vars: {},
-    welcome_message: null,
-    rich_cards: true,
-    dev_mode: false,
-    enabled: true,
-  }
-}
+const emptyForm = (): BotIn => emptyBotForm(auth.user)
 
 const form = reactive<BotIn>(emptyForm())
 const formRef = ref<FormInstance>()
