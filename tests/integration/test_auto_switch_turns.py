@@ -743,6 +743,45 @@ async def test_message_continued_three_times_gets_the_usual_limit_output(
     assert queued.scalars().all() == []
 
 
+class SeatSwitchingRelay(FakeRelay):
+    """撞限的一轮进行中，节点的当前席位被换成了 S1（旧节点不在流里报席位）。"""
+
+    def __init__(self, engine: AsyncEngine, node_id: uuid.UUID) -> None:
+        super().__init__("rate_limit")
+        self.engine, self.node_id = engine, node_id
+
+    async def _handle(self, request):  # type: ignore[no-untyped-def]
+        if request.url.path == "/v1/chat/completions":
+            async with AsyncSession(self.engine, expire_on_commit=False) as other:
+                node = await other.get(RuntimeNode, self.node_id)
+                assert node is not None
+                listed = [seat("default", "a@example.com"), seat(S1, "b@example.com", active=True)]
+                await bring_online(other, node, {"claude": backend(*listed), "codex": backend()})
+                await other.commit()
+        return await super()._handle(request)
+
+
+async def test_limit_hit_without_a_seat_frame_marks_the_seat_the_turn_started_on(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, _ = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), mode="observe", exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, SeatSwitchingRelay(db_engine, node.id))
+    rows = {
+        row.account: row
+        for row in await db_session.scalars(
+            select(RuntimeAccount).execution_options(populate_existing=True)
+        )
+    }
+    # 撞限的是开流时的席位（a），不是这一轮进行中换上来的新席位（b）。
+    assert rows["a@example.com"].exhausted_until is not None
+    assert rows["b@example.com"].exhausted_until is None
+
+
 @pytest.mark.parametrize("mode", ["off", "observe"])
 async def test_limit_hit_keeps_the_table_and_card_when_not_on(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, mode: str

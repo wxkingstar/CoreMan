@@ -396,7 +396,11 @@ class FinalizeStage(ChatStageBase):
             if owned and not sandboxed and verdict.error_code == RATE_LIMITED_CODE:
                 # 撞限也是一次观测：给这一轮所用席位的账号记下「已用完」。放在保存额度之后，
                 # 这一轮自己带回的用量不会把刚记下的状态清掉。
-                await note_limit_hit(session, pre.relay.id, out.runtime_seat_id)
+                # 节点没在流里报席位（未升级）时按开流时的当前席位记：这一轮进行中席位可能被换走，
+                # 按收尾时的当前席位记会把换过去的新账号标成用完。
+                await note_limit_hit(
+                    session, pre.relay.id, out.runtime_seat_id or ctx.dispatch_seat_id
+                )
             # Actual provider output proves inference; cancellations, queue
             # waits and business/tool failures do not prove a model failure.
             observation = None

@@ -48,6 +48,7 @@ from coreman.core.prompting import (
     load_segments,
     sanitize_user_input,
 )
+from coreman.core.relay.accounts import active_seat
 from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.labels import relay_label
 from coreman.core.relay.models import backend_of
@@ -961,6 +962,11 @@ class OpenStage(ChatStageBase):
             platform=bot.platform,
             started_at=started,
         )
+        node = (
+            await session.get(RuntimeNode, relay.runtime_node_id) if relay.runtime_node_id else None
+        )
+        # 开流时节点的当前席位：节点不在流里报席位时，撞限按它记（这一轮进行中席位可能被换走）。
+        ctx.dispatch_seat_id = active_seat(node, relay.model_provider)
         pre = Prepared(
             intake,
             relay,
@@ -970,12 +976,7 @@ class OpenStage(ChatStageBase):
             session_url,
             started,
             supervisor,
-            relay_label=relay_label(
-                relay,
-                await session.get(RuntimeNode, relay.runtime_node_id)
-                if relay.runtime_node_id
-                else None,
-            ),
+            relay_label=relay_label(relay, node),
             live_origin=live_origin,
         )
         self._after_supervisor(pre)

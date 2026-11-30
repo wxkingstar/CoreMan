@@ -178,6 +178,13 @@ class CronRunHandler:
         if payload.get("human_collaboration_id") or payload.get("approval_external_id"):
             # 续跑要回到原执行的会话，不在这里换。
             return False
+        try:
+            # 档位不是「开」时什么都不做：不为它多查库、也不起后台任务。
+            if await auto_switch.mode(ctx.settings_store) != "on":
+                return False
+        except Exception:  # noqa: BLE001 读不到档位就照常执行
+            ctx.log.warning("auto_switch_mode_unreadable", exc_info=True)
+            return False
         if not await self._will_run(ctx):
             return False
         now = utcnow()
