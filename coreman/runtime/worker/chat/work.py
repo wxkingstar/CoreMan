@@ -665,8 +665,10 @@ async def final_transition(
     elif reported is not None:
         outcome, kind = "failed", "failed"
     elif verdict.log_status == "success" and not stuck:
-        # 没按格式写开头的（含不跟进的事）：在等代表人确认就是等确认，否则当作做完了。
-        waiting = not first.startswith(f"{row.code} 完成") and "确认" in body
+        # 不跟进的事要求直接回答、不写编号：答完就是做完了，不从正文里猜
+        # （「暂时无法确认」不是在等人）。跟进的事没按格式写开头的：在等代表人确认就是等确认，
+        # 否则当作做完了。
+        waiting = row.tracked and not first.startswith(f"{row.code} 完成") and "确认" in body
         outcome, kind = ("confirm", "need_confirm") if waiting else ("done", "done")
     elif verdict.log_status == "ask_user":
         outcome, kind = "confirm", "need_confirm"
