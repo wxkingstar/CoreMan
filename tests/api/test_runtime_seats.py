@@ -562,3 +562,49 @@ def test_heartbeat_keeps_the_seat_quota_probe_capability():
 
     assert Capability.model_validate({"seat_quota_probe_v1": True}).seat_quota_probe_v1 is True
     assert Capability.model_validate({}).seat_quota_probe_v1 is False
+
+
+async def test_seat_switch_guard_lets_one_holder_in_at_a_time(db_engine, db_session):
+    from coreman.core.db.session import make_session_factory
+    from coreman.core.relay import seat_switch
+
+    _, relay, _ = await seed_bot(db_session)
+    node_id = relay.runtime_node_id
+    factory = make_session_factory(db_engine)
+    async with seat_switch.guard(factory, node_id, "claude"):
+        # 同一台节点同一种 AI：第二个人等不到就放弃。
+        with pytest.raises(seat_switch.SeatSwitchBusy):
+            async with seat_switch.guard(
+                factory, node_id, "claude", wait_seconds=0.2, poll_seconds=0.05
+            ):
+                raise AssertionError("不该进来")
+        # 另一种 AI、另一台节点各用各的锁。
+        async with seat_switch.guard(factory, node_id, "codex", wait_seconds=0.2):
+            pass
+    # 前一个人做完就能进。
+    async with seat_switch.guard(factory, node_id, "claude", wait_seconds=0.2, poll_seconds=0.05):
+        pass
+
+
+async def test_manual_switch_is_refused_while_another_switch_is_in_flight(
+    client, db_session, db_engine, monkeypatch
+):
+    from coreman.core.db.session import make_session_factory
+    from coreman.core.relay import seat_switch
+
+    node, _ = await prepare(client, db_session)
+    calls = fake_node(monkeypatch)
+    original = seat_switch.guard
+
+    def impatient(factory, node_id, provider, **kwargs):
+        return original(factory, node_id, provider, wait_seconds=0.2, poll_seconds=0.05)
+
+    monkeypatch.setattr(seat_switch, "guard", impatient)
+    async with original(make_session_factory(db_engine), node.id, "claude"):
+        response = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert response.status_code == 409 and "正在切换席位" in response.json()["message"]
+    assert calls == []
+    # 锁放开之后照常能换。
+    response = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert response.status_code == 200, response.text
+    assert [name for name, _ in calls] == ["seat-activate"]

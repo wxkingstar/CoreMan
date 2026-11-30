@@ -8,7 +8,7 @@ from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode, Setting
 from tests.fakes.runtime_node import add_node
 
 NOW = datetime.now(UTC)
@@ -90,3 +90,38 @@ async def account_quota(
     session.add(row)
     await session.flush()
     return row
+
+
+async def set_mode(session: AsyncSession, value: str) -> None:
+    """全平台自动切换的档位（off / observe / on）。"""
+    session.add(Setting(key="auto_switch_mode", value=value))
+    await session.commit()
+
+
+class SeatAgent:
+    """假的节点席位操作：记下收到的操作，`seat-activate` 之后返回换好的席位清单。
+
+    `fail` 给了就让换席位报这个错；`quota` 是 `seat-quota-probe` 返回的额度（None 表示读不到）。
+    """
+
+    def __init__(self, seats: list[dict[str, Any]], *, fail: Exception | None = None) -> None:
+        self.seats = [dict(s) for s in seats]
+        self.fail = fail
+        self.quota: dict[str, Any] | None = None
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def __call__(
+        self, relay: RelayServer, cipher: object, operation: str, payload: dict | None = None
+    ) -> dict[str, Any]:
+        self.calls.append((operation, dict(payload or {})))
+        if operation == "seat-quota-probe":
+            return {"success": True, "rate_limits": self.quota}
+        if self.fail is not None:
+            raise self.fail
+        if operation == "seat-activate":
+            for item in self.seats:
+                item["active"] = item["id"] == (payload or {})["seat_id"]
+        return {"success": True, "seats": self.seats}
+
+    def operations(self) -> list[str]:
+        return [name for name, _ in self.calls]

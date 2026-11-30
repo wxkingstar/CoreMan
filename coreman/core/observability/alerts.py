@@ -12,6 +12,7 @@ from coreman.core.bus import outbox
 from coreman.core.db.models import (
     AlertState,
     AppLease,
+    AutoSwitchEvent,
     Bot,
     BotLease,
     OutboxItem,
@@ -24,6 +25,9 @@ from coreman.core.db.models import (
     WecomBotProvision,
 )
 from coreman.core.i18n.messages import msg
+
+# 自动换运行时的告警按这么久之内的记录判断。
+AUTO_SWITCH_WINDOW = timedelta(minutes=30)
 
 
 async def emit(session: AsyncSession, row: AlertState, *, recovered: bool) -> None:
@@ -174,6 +178,33 @@ async def tick(session: AsyncSession, now: datetime) -> None:
     )
     await observe(session, "wecom_provision", bool(drifted), "alert_wecom_provision", now)
     seen = {"queue", "outbox", "task_failure", "reaper", "wecom_provision"}
+    # 自动换运行时：用了跨底座、各处都没余量、候选全都没换成。按最近的记录判断，一段时间内
+    # 不论涉及几位员工、几条消息都只报一次，记录不再出现后自动恢复。
+    window = now - AUTO_SWITCH_WINDOW
+    for key, message_key, condition in (
+        (
+            "auto_switch:cross_backend",
+            "alert_auto_switch_cross_backend",
+            (AutoSwitchEvent.outcome == "switched")
+            & AutoSwitchEvent.lossy.is_(True)
+            & (AutoSwitchEvent.created_at > window),
+        ),
+        (
+            "auto_switch:no_capacity",
+            "alert_auto_switch_no_capacity",
+            (AutoSwitchEvent.outcome == "waiting") & (AutoSwitchEvent.resume_at > now),
+        ),
+        (
+            "auto_switch:failed",
+            "alert_auto_switch_failed",
+            (AutoSwitchEvent.outcome == "failed")
+            & AutoSwitchEvent.kind.is_(None)
+            & ((AutoSwitchEvent.created_at > window) | (AutoSwitchEvent.resume_at > now)),
+        ),
+    ):
+        found = await session.scalar(select(AutoSwitchEvent.id).where(condition).limit(1))
+        seen.add(key)
+        await observe(session, key, found is not None, message_key, now)
     for identity, state in await session.execute(
         select(RelayServer.id, RelayServer.health_status).where(RelayServer.is_active)
     ):

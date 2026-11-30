@@ -25,7 +25,7 @@ from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.db.models import RelayServer, RuntimeNode, User
-from coreman.core.relay import accounts, seat_probe
+from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.transport import online
@@ -86,25 +86,7 @@ async def store_seats(
     session: AsyncSession, node_id: uuid.UUID, provider: str, seats: Any
 ) -> list[dict[str, Any]]:
     """节点在操作结果里带回的最新席位清单，先写进 capabilities，管理台不必等下一次心跳。"""
-    from coreman.api.routers.runtime_protocol import SeatState
-
-    states = [SeatState.model_validate(s).model_dump() for s in (seats or [])][:21]
-    node = await session.get(RuntimeNode, node_id, with_for_update=True)
-    if node is not None:
-        caps = dict(node.capabilities or {})
-        previous = active_seat(node, provider)
-        entry = {**(caps.get(provider) or {}), "seats": states}
-        active = next((s for s in states if s.get("active")), None)
-        if active is not None:
-            # 节点列表显示的账号取顶层这两项：跟着当前席位立刻换，不等下一次心跳。
-            entry["account"], entry["login"] = active.get("account", ""), active.get("login")
-            if active.get("id") != previous:
-                # 套餐与验证状态是旧席位的：先去掉，下一次心跳带来新席位的。
-                entry.pop("plan_type", None)
-                entry.pop("account_verified", None)
-        caps[provider] = entry
-        node.capabilities = caps
-    return states
+    return await seat_switch.store_seats(session, node_id, provider, seats)
 
 
 async def audit(
@@ -128,8 +110,7 @@ async def audit(
 
 
 def active_seat(node: RuntimeNode, provider: str) -> str:
-    seats = ((node.capabilities or {}).get(provider) or {}).get("seats") or []
-    return next((s["id"] for s in seats if s.get("active")), "default")
+    return accounts.active_seat(node, provider)
 
 
 async def seats_out(
@@ -239,45 +220,30 @@ async def activate_seat(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """切换当前席位：新对话用新席位，节点上进行中的对话在原席位上跑完。"""
-    node, relay = await target(session, node_id, provider)
-    previous = active_seat(node, provider)
-    old_account = accounts.seat_ref(node, provider, None).account
-    # 新席位的账号取切换前清单里它自己那一项（备用席位的账号是节点逐个查出来的）；未升级的节点
-    # 在切换结果里给新当前席位的仍是旧账号，不能用。清单里没有时才用切换结果里的。
-    new_account = accounts.seat_ref(node, provider, seat_id).account
-    known = next(
-        (
-            s.get("account")
-            for s in ((node.capabilities or {}).get(provider) or {}).get("seats") or []
-            if isinstance(s, dict) and s.get("id") == seat_id
-        ),
-        None,
-    )
-    result = await seat_call(relay, request, "seat-activate", {"seat_id": seat_path(seat_id)})
-    reported = result.get("seats")
-    if known and previous != seat_id:
-        # 同样的原因，存进 capabilities 的新当前席位也用切换前清单里的账号，下一次心跳会覆盖。
-        reported = [
-            {**s, "account": known} if isinstance(s, dict) and s.get("id") == seat_id else s
-            for s in reported or []
-        ]
-    await store_seats(session, node_id, provider, reported)
-    if previous != seat_id:
-        if not new_account:
-            fresh = await session.get(RuntimeNode, node_id)
-            new_account = accounts.seat_ref(fresh, provider, None).account
-        await accounts.switch_seat_quota(
-            session,
-            relay.id,
-            provider,
-            old_account=old_account,
-            new_account=new_account,
-            seat_id=seat_id,
-        )
-        await audit(
-            session, request, actor, "runtime.seat_activate", node_id, {"seat": [previous, seat_id]}
-        )
-    await session.commit()
+    _, relay = await target(session, node_id, provider)
+    seat = seat_path(seat_id)
+
+    async def call(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return await seat_call(relay, request, operation, payload)
+
+    try:
+        # 与自动切换共用一把锁：同一台节点同一种 AI 的换席位一次只做一个。
+        async with seat_switch.guard(
+            request.app.state.session_factory, node_id, provider, wait_seconds=30.0
+        ):
+            previous = await seat_switch.activate(session, node_id, relay, provider, seat, call)
+            if previous != seat_id:
+                await audit(
+                    session,
+                    request,
+                    actor,
+                    "runtime.seat_activate",
+                    node_id,
+                    {"seat": [previous, seat_id]},
+                )
+            await session.commit()
+    except seat_switch.SeatSwitchBusy as exc:
+        raise ApiError(409, 409, "这台运行时正在切换席位，请稍后再试") from exc
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
 
 

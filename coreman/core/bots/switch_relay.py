@@ -24,6 +24,7 @@ from coreman.core.audit import diff_dict, record_audit
 from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.permissions import can_switch_relay, relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
+    member_can_use,
     relay_available,
     relay_visible,
     validate_backend_ready,
@@ -80,11 +81,16 @@ async def validate_switch(
     member_ids: set[uuid.UUID],
     workspace_mode: WorkspaceMode = "copy",
     target_directory: str | None = None,
+    unattended: bool = False,
 ) -> str:
     """只做判定、不改任何东西：权限、目标可用、团队、后端就绪、模型；返回换过去用的模型。
 
     后台切换作业在入队前先用它把能当场拒绝的都拒绝掉，作业执行时 switch_relay 还会再判一次。
+    `unattended=True` 是额度用完时平台自己换（`actor` 是员工创建人）：没有人在场确认，所以
+    另外要求员工在用、创建人账号在用，并且把创建人当普通成员过可见性与团队策略。
     """
+    if unattended and (not bot.enabled or actor.status != "active"):
+        raise SwitchError(403, "员工已停用或创建人账号不可用，不自动切换")
     if not can_switch_relay(actor, bot, member_ids) or not visible_to(bot, actor):
         # 助理只有所有者能改绑：上线前由管理者排进队列的作业执行时也在这里挡下。
         raise SwitchError(403, "没有权限执行该操作")
@@ -109,6 +115,17 @@ async def validate_switch(
         actor, target, bot_team_id=bot.team_id, creator_team_id=creator.team_id if creator else None
     ):
         raise SwitchError(422, "目标运行时不属于本团队或公共池")
+    if (
+        unattended
+        and not same_relay
+        and not member_can_use(
+            actor,
+            target,
+            bot_team_id=bot.team_id,
+            creator_team_id=creator.team_id if creator else None,
+        )
+    ):
+        raise SwitchError(422, "自动切换不去仅管理员可见或别的团队的运行时")
     catalog = await load_catalog(session)
     if not same_relay:
         try:
@@ -170,10 +187,14 @@ async def switch_relay(
     allow_stored_memory: bool = False,
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
+    automatic: bool = False,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
 
     `drain=True` 用于后台切换作业：不要求员工空闲，隔离后等已在跑的这一轮结束再迁移。
+    `automatic=True` 是额度用完时平台自己换的：校验按无人值守的规则过（`actor` 是员工创建人，
+    见 `validate_switch` 的 `unattended`），审计里的操作人记成平台（auto-switch），不记到创建人
+    头上。
     """
     new_model = await validate_switch(
         session,
@@ -184,6 +205,7 @@ async def switch_relay(
         member_ids=member_ids,
         workspace_mode=workspace_mode,
         target_directory=target_directory,
+        unattended=automatic,
     )
     if target is None:  # validate_switch 已拒绝，这里只为收窄类型
         raise SwitchError(422, "目标运行时未注册或不可用")
@@ -275,8 +297,8 @@ async def switch_relay(
     await record_audit(
         session,
         action="bot.switch_relay",
-        actor_id=actor.id,
-        actor_login=actor.login_name,
+        actor_id=None if automatic else actor.id,
+        actor_login="auto-switch" if automatic else actor.login_name,
         target_type="bot",
         target_id=str(bot.id),
         # effort_level 一起进去：自动降档也是这次操作改的，diff_dict 只列变化的键。

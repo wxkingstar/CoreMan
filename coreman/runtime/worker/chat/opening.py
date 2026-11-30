@@ -56,6 +56,7 @@ from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.runtime.worker.background import TimeoutSupervisor
 from coreman.runtime.worker.chat.base import ChatStageBase
+from coreman.runtime.worker.chat.capacity import CONTINUE_KEY, CONTINUE_NOTE
 from coreman.runtime.worker.chat.models import Intake, Prepared
 from coreman.runtime.worker.chat.records import log_entry
 from coreman.runtime.worker.context import TaskContext
@@ -536,6 +537,13 @@ class OpenStage(ChatStageBase):
             elif carried:
                 # 会话文件已带到新运行时，原生续聊；驱动续不上时才把它放进本轮块。
                 resume_fallback = carried
+        if ctx.task.payload.get(CONTINUE_KEY):
+            if not info.is_new and info.inherited_from in (None, info.relay_session_id):
+                # 额度中断后的续跑、原生会话还在：告诉模型接着做。
+                ctx.turn_notes.append(CONTINUE_NOTE)
+            else:
+                # 带不过去的会话：上面附的原对话里没有被打断的那一轮，告诉模型它做到了哪。
+                ctx.turn_notes.append(await self._interrupted_note(ctx))
         fork_session_id = ""
         if info.forked_from is not None:
             from coreman.core.chat import topics
@@ -835,6 +843,9 @@ class OpenStage(ChatStageBase):
             live_origin=live_origin,
         )
         self._after_supervisor(pre)
+        if ctx.task.payload.get(CONTINUE_KEY) and bot.platform == "wecom":
+            # 续跑的流从创建起就是主动推送（见 `_stream_kwargs`），超时看护也从主动模式起步。
+            pre.supervisor.start_proactive(pre.started_clock)
         if ctx.task.payload.get("work_silent") or ctx.task.payload.get(SILENT_KEY):
             # 子任务、静默执行的业务系统任务这样不出声的一轮：进度与超时通知也不推。
             pre.supervisor.silent = True
@@ -1051,6 +1062,25 @@ class OpenStage(ChatStageBase):
 
     def _stream_kwargs(self, ctx: TaskContext, intake: Intake) -> dict[str, Any]:
         """覆盖 `open_stream` 的关键字参数（流 id、投递模式、回复上下文）。默认不覆盖。"""
+        if ctx.task.payload.get(CONTINUE_KEY) and intake.bot.platform == "wecom":
+            # 额度中断后的续跑：原消息的 req_id 已被撞限那一轮用掉，企业微信的流从创建起就走
+            # outbox 主动推送；飞书沿用原消息的回复上下文。
+            now = datetime.now(UTC).isoformat()
+            return {
+                "delivery_mode": "proactive",
+                "background_state": {
+                    "mode": "proactive",
+                    "offset": 0,
+                    "finish_suffix": "",
+                    "switched_at": now,
+                },
+                "reply_context": {
+                    "gateway_instance": ctx.instance_id,
+                    "received_at": now,
+                    "chat_type": intake.chat_type,
+                    "chat_id": intake.chat_id,
+                },
+            }
         if ctx.task.payload.get("collaboration_phase") == "helper":
             return {
                 "reply_context": {**intake.inbound.reply_context, "_collaboration_helper": True}

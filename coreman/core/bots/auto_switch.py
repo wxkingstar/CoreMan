@@ -10,8 +10,8 @@
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -21,7 +21,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import runtime as assistant_runtime
 from coreman.core.assistants.records import inactive_assistant, is_assistant
 from coreman.core.bots.permissions import relay_allowed_for_bot
-from coreman.core.bots.relay_policy import backend_unavailable_reason, relay_visible
+from coreman.core.bots.relay_policy import (
+    backend_unavailable_reason,
+    member_can_use,
+    relay_visible,
+)
 from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, node_links
@@ -34,8 +38,8 @@ from coreman.core.settings_store import SettingsStore
 MODE_KEY = "auto_switch_mode"
 MODES = ("off", "observe", "on")
 Setting = Literal["on", "seat_only", "off"]
-# 同一层里的先后：可用 → 不知道（动手前先读一次额度）→ 紧张。
-_RANK = {"ok": 0, "unknown": 1, "tight": 2}
+# 同一层里的先后：可用 → 不知道（动手前先读一次额度）→ 紧张；用完的只在算恢复时间时才列出。
+_RANK = {"ok": 0, "unknown": 1, "tight": 2, "exhausted": 3}
 # 只记录时：同一位员工在同一个账号上撞限，这么久之内只记一条。
 OBSERVE_EVERY = timedelta(minutes=10)
 # 记录里保留方案的前几项。
@@ -65,8 +69,9 @@ class Candidate:
     层（`tier`）：1 本机同一种 AI 的另一个席位；2 同底座、同一份工作目录的另一台；3 同底座、
     另一份存储；4 另一种底座、同一份工作目录（含本机的另一种 AI）；5 另一种底座、另一份存储。
     `kind` 为 `seat` 时 `relay_id` 是员工当前的实例、`seat_id` 是要换上的席位；为 `relay` 时
-    `relay_id` 是目标实例。`account` 是给人看的账号。`capacity` 只会是 ok / tight / unknown：
-    用完的不进候选；unknown 的 `needs_probe` 为真，动手前要先读一次额度。
+    `relay_id` 是目标实例。`account` 是给人看的账号。`capacity` 通常只会是 ok / tight / unknown：
+    用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；
+    unknown 的 `needs_probe` 为真，动手前要先读一次额度。
     """
 
     tier: int
@@ -82,11 +87,28 @@ class Candidate:
     lossy: bool
     needs_probe: bool
     bound: int = 0
+    until: datetime | None = None
 
     def as_json(self) -> dict[str, Any]:
         data = asdict(self)
         data["node_id"], data["relay_id"] = str(self.node_id), str(self.relay_id)
+        data["until"] = self.until.isoformat() if self.until else None
         return data
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> Candidate:
+        """`as_json` 的逆运算：切换作业的载荷里带着选中的候选。别的版本写的载荷可能少了或多了
+        字段：少了的用默认值，不认识的不要。"""
+        until = data.get("until")
+        known = {f.name for f in fields(cls)}
+        return cls(
+            **{
+                **{k: v for k, v in data.items() if k in known},
+                "node_id": uuid.UUID(str(data["node_id"])),
+                "relay_id": uuid.UUID(str(data["relay_id"])),
+                "until": datetime.fromisoformat(until) if until else None,
+            }
+        )
 
 
 def _order(c: Candidate) -> tuple[Any, ...]:
@@ -102,7 +124,25 @@ def _order(c: Candidate) -> tuple[Any, ...]:
     )
 
 
-def _usable(node: RuntimeNode | None) -> bool:
+def spread(plan: Sequence[Candidate], incoming: Mapping[uuid.UUID, int]) -> list[Candidate]:
+    """动手前重排：同一层、同一档余量里，别的员工刚被换去或正要换去的实例往后排。
+
+    `incoming` 是各实例上这样的员工数。一个账号用完时它上面的员工会同时来挑，绑定数要等切换
+    做完才变：不这样排，所有人都会挑中同一台。其余顺序不变（排序是稳定的）；换席位的候选
+    整台节点一起换，不参与。
+    """
+    return sorted(
+        plan,
+        key=lambda c: (
+            c.tier,
+            _RANK[c.capacity],
+            incoming.get(c.relay_id, 0) if c.kind == "relay" else 0,
+        ),
+    )
+
+
+def usable(node: RuntimeNode | None) -> bool:
+    """这台节点能不能换去：启用、没在下线、在线。自动切换作业开始时也按它复查目标。"""
     return bool(node is not None and node.is_active and not node.draining and online(node))
 
 
@@ -124,6 +164,7 @@ async def plan_switch(
     *,
     setting: Setting | None = None,
     actor: User | None = None,
+    exhausted: bool = False,
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
@@ -131,11 +172,14 @@ async def plan_switch(
     （正在换机、初始化或忙）时也为空，已经在进行的切换不会被排到前面去。创建人账号停用或已删除
     时只剩第 1 层（可见性与团队策略按创建人的身份算，停用的人不再能授权别的实例）。
     不会换回员工当前正在用的账号：同一种 AI 上账号相同的席位和实例都不进候选，不论账号
-    有没有记过用完。`seat_only`（含个人助理）只有第 1 层。换到别的实例的
-    候选按员工创建人的身份过可见性与团队策略，和手动切换时的校验一致。`setting` 给了就不看
+    有没有记过用完。`seat_only`（含个人助理）只有第 1 层。`setting` 给了就不看
     员工自己的设置（限流切换卡片是人来点的，不受自动切换的范围限制）。
-    `actor` 给了就按这个人的身份过可见性与团队策略（限流切换卡片是给触发它的人的，点的时候也
-    按点的人校验），创建人停用或已删除时也不再只剩席位；不给（无人值守）就按创建人的身份。
+    换到别的实例的候选要过可见性与团队策略：`actor` 给了就按这个人的身份过，和手动切换时的
+    校验一致（限流切换卡片是给触发它的人的，点的时候也按点的人校验），创建人停用或已删除时
+    也不再只剩席位。不给（无人值守）就按员工创建人的身份过，而且创建人一律按普通成员算
+    （`member_can_use`）：没有人在场确认，管理者身份带来的「仅管理员可见」和别的团队的实例
+    都不去。`exhausted=True` 时账号已用完的也列出来（排在各层最后，带预计恢复时间），用来算
+    「都没余量时等到什么时候」。
     """
     if not plannable(bot):
         return []
@@ -151,7 +195,7 @@ async def plan_switch(
     cap = ((here.capabilities or {}).get(provider) or {}) if here is not None else {}
     if (
         here is not None
-        and _usable(here)
+        and usable(here)
         and cap.get("seat_switch_v1") is True
         and provider not in NO_AUTO_SEAT_PROVIDERS
     ):
@@ -161,7 +205,9 @@ async def plan_switch(
             seat_id = str(seat.get("id") or "")
             ref = accounts.seat_ref(here, provider, seat_id)
             room = of_account(rows.get((provider, ref.account)), provider, now)
-            if room.state == "exhausted" or (current_account and ref.account == current_account):
+            if current_account and ref.account == current_account:
+                continue
+            if room.state == "exhausted" and not exhausted:
                 continue
             out.append(
                 Candidate(
@@ -177,6 +223,7 @@ async def plan_switch(
                     used=room.used,
                     lossy=False,
                     needs_probe=room.state == "unknown",
+                    until=room.until,
                 )
             )
     creator = await session.get(User, bot.created_by)
@@ -212,14 +259,21 @@ async def plan_switch(
         node = nodes.get(relay.runtime_node_id)
         if (
             node is None
-            or not _usable(node)
+            or not usable(node)
             or backend_unavailable_reason(relay, node) is not None
             or relay.health_status in _UNHEALTHY
-            or not relay_visible(who, relay)
-            or not relay_allowed_for_bot(
+        ):
+            continue
+        if actor is None:
+            # 无人值守：创建人按普通成员算，管理者身份不带来额外的去处。
+            permitted = member_can_use(
                 who, relay, bot_team_id=bot.team_id, creator_team_id=creator_team_id
             )
-        ):
+        else:
+            permitted = relay_visible(who, relay) and relay_allowed_for_bot(
+                who, relay, bot_team_id=bot.team_id, creator_team_id=creator_team_id
+            )
+        if not permitted:
             continue
         if (
             bot.model not in effective_models(relay, catalog)
@@ -230,7 +284,7 @@ async def plan_switch(
         room = of_account(
             rows.get((relay.model_provider, ref.account)), relay.model_provider, now, relay=relay
         )
-        if room.state == "exhausted":
+        if room.state == "exhausted" and not exhausted:
             continue
         if current_account and relay.model_provider == provider and ref.account == current_account:
             continue
@@ -260,6 +314,7 @@ async def plan_switch(
                 lossy=not same_backend,
                 needs_probe=room.state == "unknown",
                 bound=bound.get(relay.id, 0),
+                until=room.until,
             )
         )
     return sorted(out, key=_order)

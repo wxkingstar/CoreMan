@@ -126,21 +126,6 @@ async def test_mode_off_records_nothing(
     assert await events(db_session) == []
 
 
-async def test_mode_on_still_only_records_in_this_version(
-    db_engine: AsyncEngine, db_session: AsyncSession
-) -> None:
-    bot, relay, _ = await seed_bot(db_session)
-    await other_relay(db_session, "node-2")
-    await set_mode(db_session, "on")
-    await _creator_identity(db_session, bot)
-    stream = await limit_hit(db_engine, db_session, bot)
-    assert "**📊 服务器额度总览**" in stream.final_text and stream.pending_card is not None
-    (row,) = await events(db_session)
-    assert (row.mode, row.outcome) == ("on", "observed")
-    await db_session.refresh(bot)
-    assert bot.relay_server_id == relay.id
-
-
 async def test_turn_that_did_not_hit_the_limit_records_nothing(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

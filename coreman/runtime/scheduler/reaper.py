@@ -150,7 +150,11 @@ async def reap_lost_tasks(
             "escalation_media",
             "skill_install",
             "systems_batch_run",
-        } and not (task.kind == "relay_switch" and (task.payload or {}).get("origin") == "admin")
+        } and not (
+            task.kind == "relay_switch"
+            # 平台自己排的切换同样不是对话轮次：不补对话记录，也不往聊天里发「进程没了」。
+            and (task.payload or {}).get("origin") in ("admin", "auto")
+        )
         entry = _lost_entry(task, stream, bot, now) if turn else None
         task_id = task.id
         await tasks.finish(

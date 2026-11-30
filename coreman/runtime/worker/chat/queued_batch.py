@@ -29,6 +29,9 @@ from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
 
 MERGED = "merged"
+# 额度中断后的续跑任务（`chat/capacity.py`）：载荷里记这是第几次续跑。续跑单独成一轮，
+# 不并进别的任务，也不收别的消息。
+CONTINUE_KEY = "continue_after_limit"
 _NOT_PLAIN = (
     "origin",
     "collaboration_id",
@@ -79,7 +82,7 @@ async def gather(
     merged = list(head.payload.get(MERGED) or [])
     busy_wait = bool(head.payload.get("busy_wait"))
     sender = head.payload.get("platform_user_id")
-    if sender and intake.session_key == head.session_key:
+    if sender and intake.session_key == head.session_key and not ctx.task.payload.get(CONTINUE_KEY):
         rows = await session.execute(
             select(Task, InboundEvent.received_at)
             .join(InboundEvent, Task.inbound_event_id == InboundEvent.id)
@@ -110,6 +113,7 @@ async def gather(
                     )
                 )
                 or not is_plain(task)
+                or task.payload.get(CONTINUE_KEY)
                 or task.payload.get("platform_user_id") != sender
                 or task.payload.get("stale_hold")
             ):

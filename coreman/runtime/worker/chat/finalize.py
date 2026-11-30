@@ -218,12 +218,13 @@ class FinalizeStage(ChatStageBase):
         )
 
     async def _observe_auto_switch(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
-        """这一轮撞了限：全平台自动切换不是「关」时，记下此刻会把这位员工换到哪。只记录，
-        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。"""
+        """这一轮撞了限：全平台自动切换为「只记录」时，记下此刻会把这位员工换到哪。只记录，
+        什么都不动；出错或超时只记日志，不影响这一轮收尾（这一步在送达回复之前，不能拖慢）。
+        「开」时不记这一条：自动切换自己记它实际做了什么。"""
 
         async def record() -> None:
             mode = await auto_switch.mode(ctx.settings_store)
-            if mode == "off":
+            if mode != "observe":
                 return
             async with ctx.session_factory() as session:
                 bot = await session.get(Bot, pre.intake.bot.id)
@@ -508,7 +509,14 @@ class FinalizeStage(ChatStageBase):
                 ctx.chat_logs.submit_finish(entry)
             return
         logged_text = verdict.final_text
-        verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
+        verdict = await self._switch_notice(ctx, pre, verdict)
+        # 撞限且自动切换接手了：终稿只有一行状态，不附额度表、不发切换卡。
+        continued = await self._continue_after_limit(ctx, pre, verdict, out)
+        offer: dict[str, Any] | None = None
+        if continued is not None:
+            verdict = continued
+        else:
+            verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
         verdict = await self._attach_files(ctx, pre, verdict)
         if (
             ctx.task.payload.get("api_client")
@@ -553,12 +561,16 @@ class FinalizeStage(ChatStageBase):
                 # 进了后台阶段的不算做完：完成由后台逐条回复。
                 await self._notify_long_task(ctx, pre, verdict, done, elapsed)
         # 额度表 / 预警是抢到终态之后才接上的，记录里的回复要补成用户实际收到的这一份。
+        # 续跑排上了的除外：记录留着被打断那一轮真的回过的话，续跑那一轮要据此告诉模型做到了哪
+        # （用户看到的那行状态不是模型说的）。
         if not logged:
             # 同事务里没写成（已记告警）：交给写入端事后补写；中途出错没走到这里的，由巡检结掉。
             ctx.chat_logs.submit_finish(
-                replace(entry, response_content=ctx.redact(verdict.final_text))
+                entry
+                if continued is not None
+                else replace(entry, response_content=ctx.redact(verdict.final_text))
             )
-        elif verdict.final_text != logged_text:
+        elif continued is None and verdict.final_text != logged_text:
             ctx.chat_logs.submit_amend(
                 ctx.task.id, ctx.redact(verdict.final_text), bot_id=ctx.task.bot_id
             )

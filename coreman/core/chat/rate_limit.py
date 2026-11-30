@@ -60,6 +60,15 @@ def ends_with_rate_limit(text: str) -> bool:
     return is_rate_limited(text[-NOTICE_TAIL_CHARS:])
 
 
+def strip_rate_limit_notice(text: str) -> str:
+    """去掉输出末尾的「撞额度」告示（连同它所在的那一行），留下告示之前已经写出的部分。"""
+    start = max(len(text) - NOTICE_TAIL_CHARS, 0)
+    found = RATE_LIMIT_PATTERN.search(text, start)
+    if found is None:
+        return text
+    return text[: text.rfind("\n", 0, found.start()) + 1].rstrip()
+
+
 # 额度告示不是一轮该有的结果：各处收尾统一用这组错误码与说明。
 RATE_LIMITED_CODE = "rate_limited"
 RATE_LIMITED_MESSAGE = "运行时额度用完"

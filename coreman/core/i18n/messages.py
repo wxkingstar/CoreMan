@@ -269,6 +269,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "group_queued": "收到，我先把手上的事做完，接着就处理这个。",
         "switch_in_progress": "正在换运行时，换好后自动处理这条消息，不用重发。",
+        # 额度用完时自动换运行时（全平台自动切换为「开」时）。
+        "auto_switch_continuing": "额度用完了，正在换一个运行时接着做",
+        "auto_switch_model_changed": "额度原因，已改用 {model} 接着处理",
+        "auto_switch_waiting_at": ("各运行时的额度都用完了，预计 {time} 恢复后自动继续，不用重发"),
+        "auto_switch_waiting_in": (
+            "各运行时的额度都用完了，预计 {duration} 后恢复并自动继续，不用重发"
+        ),
+        "auto_switch_still_waiting": "额度还没恢复，恢复后自动继续，不用重发",
+        "auto_switch_wait_expired": (
+            "运行时额度等了 7 天仍未恢复，这条消息没有处理，需要的话请重新发送"
+        ),
         "assistant_private_only": (
             "这个应用是个人助理，只支持私聊，我已经退出刚才的群。有事请直接私聊我。"
         ),
@@ -387,6 +398,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_reaper": "检测到 worker 失联任务，已由看护流程收尾。",
         "alert_relay": "运行时健康异常，请查看运行时健康报告。",
         "alert_gateway": "机器人连接异常或凭证被拒绝，请检查租约和平台配置。",
+        "alert_auto_switch_cross_backend": (
+            "运行时额度用完，有 AI 员工被自动换到了另一种 AI（模型变了）。"
+            "用 coreman bots auto-switch-log 查看是哪几位。"
+        ),
+        "alert_auto_switch_no_capacity": (
+            "各运行时的额度都用完了，有消息在排队等额度恢复。请检查席位与账号的额度。"
+        ),
+        "alert_auto_switch_failed": (
+            "自动换运行时没有成功：候选都没换成，消息在排队等待。"
+            "用 coreman bots auto-switch-log --outcome failed 查看原因。"
+        ),
         "alert_wecom_provision": (
             "扫码创建企业微信机器人的接口返回了无法识别的结构，可能已经改版。"
             "可在平台设置中关闭扫码创建，改为手动填写 Bot ID 与 Secret。"
@@ -724,6 +746,23 @@ MESSAGES: dict[str, dict[str, str]] = {
         "switch_in_progress": (
             "ランタイムを切り替え中です。完了後にこのメッセージを自動で処理しますので、再送は不要です。"
         ),
+        "auto_switch_continuing": "利用枠を使い切りました。別のランタイムに切り替えて続けます",
+        "auto_switch_model_changed": "利用枠の都合により、{model} に切り替えて続けています",
+        "auto_switch_waiting_at": (
+            "すべてのランタイムの利用枠を使い切りました。{time} ごろ回復したら自動で続けます。"
+            "再送は不要です"
+        ),
+        "auto_switch_waiting_in": (
+            "すべてのランタイムの利用枠を使い切りました。"
+            "約 {duration} 後に回復したら自動で続けます。再送は不要です"
+        ),
+        "auto_switch_still_waiting": (
+            "利用枠はまだ回復していません。回復したら自動で続けます。再送は不要です"
+        ),
+        "auto_switch_wait_expired": (
+            "ランタイムの利用枠が 7 日待っても回復しなかったため、"
+            "このメッセージは処理していません。必要であれば再送してください"
+        ),
         "assistant_private_only": (
             "このアプリは個人アシスタントで、個別チャットのみ対応しています。"
             "先ほどのグループからは退出しました。ご用の際は直接メッセージをお送りください。"
@@ -876,6 +915,19 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_gateway": (
             "ボットの接続または認証に問題があります。"
             "リースとプラットフォーム設定を確認してください。"
+        ),
+        "alert_auto_switch_cross_backend": (
+            "ランタイムの利用枠が尽きたため、AI 社員が別の AI に自動で切り替えられました"
+            "（モデルが変わっています）。coreman bots auto-switch-log で確認してください。"
+        ),
+        "alert_auto_switch_no_capacity": (
+            "すべてのランタイムの利用枠を使い切り、回復待ちのメッセージがあります。"
+            "シートとアカウントの利用枠を確認してください。"
+        ),
+        "alert_auto_switch_failed": (
+            "ランタイムの自動切り替えに失敗しました。候補はいずれも切り替えられず、"
+            "メッセージが待機しています。"
+            "coreman bots auto-switch-log --outcome failed で原因を確認してください。"
         ),
         "alert_wecom_provision": (
             "WeCom ボットの QR 作成 API が想定外の応答を返しました。"

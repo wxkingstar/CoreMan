@@ -337,6 +337,9 @@ class ChatSession(Base):
     local_day: Mapped[date | None] = mapped_column(Date)
     # 引用回复已带进这个 relay 会话的 API 任务：{"relay_session_id", "ids"}；会话换新即作废。
     api_tasks_loaded: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 额度用完时的自动切换换了模型（换了底座，或目标实例不提供原来的模型）：这个会话下一条
+    # 成功的回复末尾告诉使用者换成了哪个模型（值是模型名），说过一次即清空；会话换新也作废。
+    switch_notice: Mapped[str | None] = mapped_column(Text)
 
 
 class UserReached(Base):

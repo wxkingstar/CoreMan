@@ -43,6 +43,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.relay.models import BACKENDS, default_model, known_effort_flags
+from coreman.core.relay.seat_switch import SeatState
 from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import PROTOCOL_VERSION, absolute_root, token_digest
 from coreman.core.runtime_nodes.transport import (
@@ -106,21 +107,6 @@ class EnrollIn(BaseModel):
     protocol: int = Field(default=1, ge=1, le=1000)
 
     _root = field_validator("workspace_root")(absolute_root)
-
-
-class SeatState(BaseModel):
-    """节点上一个席位（同一种 AI 的一个登录账号）的状态，只用于管理台展示与切换。"""
-
-    id: str = Field(pattern=r"^(default|[a-f0-9]{12})$")
-    label: str = Field(default="", max_length=60)
-    account: str = Field(default="", max_length=255)
-    login: Literal["ready", "required", "unknown"] = "unknown"
-    active: StrictBool = False
-
-    @field_validator("label", mode="before")
-    @classmethod
-    def printable(cls, value: object) -> str:
-        return "".join(c for c in str(value or "") if c.isprintable()).strip()[:60]
 
 
 class Capability(BaseModel):
