@@ -132,6 +132,7 @@ async def decide(session: AsyncSession, confirmation: str, status: str, **kw: An
         status=status,
         reason=kw.get("reason"),
         decided_at=None,
+        reject_kind=kw.get("reject_kind", ""),
     )
     await session.commit()
     return applied
@@ -181,7 +182,12 @@ async def test_active_member_approves_in_tower_and_it_runs_once(
         assert sent["requester"] == "zhangsan" and sent["caller"] == bot.bot_key
         assert sent["external_id"] == member_tower.external_id(uuid.UUID(confirmation))
         assert json.loads(sent["body"])["body"] == WRITE["body"]
-        assert "TW-1" in sent["content"]
+        # Rich text built from this request, a title of its own and the header fields.
+        assert sent["content"].startswith("<md>\n") and "```item" in sent["content"]
+        assert "| sku | TW\\-1 |" in sent["content"] and "| quantity | 4 |" in sent["content"]
+        assert "来自本机 Claude Code（客户端自报）" in sent["content"]
+        assert sent["abstract"].startswith("库存") and len(sent["abstract"]) <= 40
+        assert sent["effect"] == "write" and sent["env"] in ("prod", "test", "local")
         waiting = await call(client, "systems_call_result", {"confirmation_id": confirmation})
         assert waiting["status"] == "pending" and waiting["via"] == "tower"
         assert not posts(fake)
@@ -386,3 +392,45 @@ async def test_the_wait_is_a_setting(
     )
     await db_session.commit()
     assert moved == 1 and len(await cards(db_session, bot.id)) == 1
+
+
+@pytest.mark.parametrize("kind", ["revise", "handled"])
+async def test_sent_back_or_handled_in_tower(
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,  # noqa: F811
+    towered: FakeTower,
+    kind: str,
+) -> None:
+    _, _, _, access = await setup(db_session)
+    async with agent(app, access) as client:
+        staged = await call(client, "systems_call", WRITE)
+        reason = "数量改成 2" if kind == "revise" else "我在后台改好了"
+        decided = await decide(
+            db_session, staged["confirmation_id"], "rejected", reason=reason, reject_kind=kind
+        )
+        assert decided.known and not decided.resumed
+        done = await call(
+            client, "systems_call_result", {"confirmation_id": staged["confirmation_id"]}
+        )
+        assert done["status"] == "rejected" and done["reject_kind"] == kind
+        assert reason in done["message"]
+        if kind == "revise":
+            assert "重新提交" in done["message"] and "systems_call" in done["message"]
+            # Resubmitting the fixed request is a new staged write with a new Tower request.
+            again = await call(
+                client, "systems_call", {**WRITE, "body": {"sku": "TW-1", "quantity": 2}}
+            )
+            assert again["via"] == "tower" and again["confirmation_id"] != staged["confirmation_id"]
+            first, second = towered.submitted
+            assert first["external_id"] != second["external_id"]
+        else:
+            assert "不要再做" in done["message"]
+    assert not posts(fake)
+
+
+def test_reject_kind_of_tower_messages() -> None:
+    assert decisions.reject_kind_of("revise") == "revise"
+    assert decisions.reject_kind_of("handled") == "handled"
+    for other in ("", None, "later", 3):
+        assert decisions.reject_kind_of(other) == ""

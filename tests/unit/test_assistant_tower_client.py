@@ -124,6 +124,31 @@ async def test_submit_sends_the_owner_as_requester_and_no_approvers(
     }
 
 
+async def test_header_fields_are_sent_only_when_given(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = _serve(monkeypatch, lambda _: httpx.Response(201, json={"approval_id": "apv-1"}))
+    common: dict[str, Any] = {
+        "external_id": "e",
+        "requester": "r",
+        "caller": "c",
+        "abstract": "a",
+        "content": "x",
+        "body": b"{}",
+        "expires_at": DUE,
+    }
+    await tower.submit(CFG, **common)
+    await tower.submit(CFG, **common, env="prod", effect="grant", rollback="在后台去掉这 3 个权限")
+    await tower.submit(CFG, **common, env="", effect="write", rollback="")
+    plain, full, partial = (json.loads(request.content) for request in seen)
+    # A Tower without these fields refuses unknown keys: nothing is sent unless given.
+    assert not {"env", "effect", "rollback"} & plain.keys()
+    assert (full["env"], full["effect"], full["rollback"]) == (
+        "prod",
+        "grant",
+        "在后台去掉这 3 个权限",
+    )
+    assert partial["effect"] == "write" and not {"env", "rollback"} & partial.keys()
+
+
 async def test_resubmitting_the_same_external_id_reports_an_update(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

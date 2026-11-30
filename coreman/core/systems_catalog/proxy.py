@@ -103,6 +103,13 @@ class Note(BaseModel):
     """What the model says a write does; shown on the confirmation card as unverified text."""
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True, strict=True)
+    title: str | None = Field(
+        default=None,
+        max_length=60,
+        description="What this request does, at most 40 characters: action + object + key "
+        "numbers, e.g. 给岗位 sales-lead 加 3 个权限. Describe this call, not the operation in "
+        "general: never name an effect the request does not have (only adding means no 删除)",
+    )
     target: str | None = Field(
         default=None,
         max_length=200,

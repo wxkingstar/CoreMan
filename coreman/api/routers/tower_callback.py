@@ -104,6 +104,7 @@ async def tower_callback(request: Request, session: AsyncSession = Depends(get_s
         status=status,
         reason=reason if isinstance(reason, str) else None,
         decided_at=parse_ts(data.get("decided_at")),
+        reject_kind=decisions.reject_kind_of(data.get("reject_kind")),
     )
     if not outcome.known:
         # 别的发送端流程或非代理发起的审批：记下即可，挂起单不归它管
