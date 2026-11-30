@@ -32,6 +32,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BusinessSystem, InteractionState, Setting, SystemCall, User
 from coreman.core.db.models.oauth import OAuthClient, OAuthGrant
 from coreman.core.systems_catalog import confirm, member_tower, proxy, service
+from coreman.core.systems_catalog import member_tower_text as tower_text
 from coreman.core.systems_catalog.context import OWN_AGENT_TOKEN_TTL, Context
 from coreman.core.timeutils import aware_utc, utcnow
 
@@ -65,7 +66,9 @@ RESULT_DESCRIPTION = (
     "approve it, in Tower or on the Feishu card (`via` says where). status pending means not "
     "answered yet: tell the member to check it, then call again. ok / failed / unknown come with "
     "the business system's response (unknown: it may have taken effect, read it back before "
-    "anything else); refused, rejected, cancelled and expired mean nothing ran."
+    "anything else); refused, rejected, cancelled and expired mean nothing ran. A Tower rejection "
+    "with reject_kind revise was sent back: fix what the message says and call systems_call "
+    "again; reject_kind handled means it was done another way, do nothing more."
 )
 PENDING = (
     "没有执行。已通过飞书给你本人发了一张确认卡，在卡片上点「确认」后平台才会执行。告诉用户去飞书"
@@ -249,6 +252,7 @@ async def propose(ctx: Context, p: proxy.Prepared, args: proxy.Call) -> dict[str
         "method": p.op["method"],
         "path": p.op["path"],
         "risk": p.op["risk"],
+        "env": tower_text.env_of(p.system.base_url, p.system.environment),
         "op_digest": confirm.op_digest(p.op),
         "path_params": args.path_params,
         "query": args.query,
@@ -293,6 +297,7 @@ async def propose(ctx: Context, p: proxy.Prepared, args: proxy.Call) -> dict[str
         client=client,
         now=now,
         wait=await member_tower.wait_of(session),
+        requester_name=member.user.display_name or "",
     )
     if not via_tower:
         await confirm.send_card(session, state, card_body(state, item), now=now)

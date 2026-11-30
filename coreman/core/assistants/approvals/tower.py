@@ -172,16 +172,27 @@ async def submit(
     body: bytes,
     expires_at: datetime,
     url: str | None = None,
+    env: str = "",
+    effect: str = "",
+    rollback: str = "",
 ) -> Submitted:
     """提交一张单；`external_id` 已有待批的单时 Tower 原地替换内容与请求、作废旧令牌并重新通知。
 
     审批人不填：Tower 让发起人本人确认。`expires_at` 是平台算的到期时刻（Tower 最长接受
-    7 天），两边按同一个时刻过期。
+    7 天），两边按同一个时刻过期。`env`（prod/sand/test/local）、`effect`
+    （read/write/grant/irreversible）与 `rollback`（一行）画在卡片头部，只在非空时发：
+    不认识它们的 Tower 会拒收整张单。
     """
+    extra = {
+        key: value
+        for key, value in (("env", env), ("effect", effect), ("rollback", rollback))
+        if value
+    }
     status, data = await _post(
         cfg,
         "/v1/approvals",
         {
+            **extra,
             "external_id": external_id,
             "approvers": [],
             "abstract": abstract,

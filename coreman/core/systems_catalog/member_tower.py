@@ -32,6 +32,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import InteractionState, Setting
 from coreman.core.logging import get_logger
 from coreman.core.systems_catalog import confirm
+from coreman.core.systems_catalog import member_tower_text as text
 from coreman.core.timeutils import aware_utc, utcnow
 
 log = get_logger(__name__)
@@ -134,6 +135,7 @@ async def submit(
     client: str,
     now: datetime,
     wait: timedelta,
+    requester_name: str = "",
 ) -> bool:
     """Send the staged write to Tower when the member uses it; False means send the card.
 
@@ -147,20 +149,20 @@ async def submit(
         return False
     external = external_id(state.id)
     expires_at = now + wait + MARGIN
-    system = item.get("system_name") or item["system"]
-    headline = confirm.headline(1, item, numbered=False)
     try:
         sent = await tower.submit(
             cfg,
             external_id=external,
             requester=username,
             caller=caller,
-            abstract=confirm._plain(f"{system}：{headline}", 120),
-            content=f"来自你本机的 {confirm._plain(client, 40)}（客户端自报名称）\n\n"
-            + confirm.card_text([item]),
+            abstract=text.title_of(item),
+            content=text.content_of(item, client=client, requester=requester_name),
             body=request_body(item),
             expires_at=expires_at,
             url=request_url(cfg, external),
+            env=str(item.get("env") or ""),
+            effect=text.effect_of(item),
+            rollback=text.rollback_of(item),
         )
     except tower.TowerError as exc:
         log.warning("member_write_tower_submit_failed", state=str(state.id), code=exc.code)
@@ -187,6 +189,7 @@ async def decide(
     status: str,
     reason: str | None,
     decided_at: datetime | None,
+    reject_kind: str = "",
 ) -> tuple[bool, bool]:
     """Tower's decision on a member write; shared by the callback and reconciliation. Returns
     (known, queued). Only an open request still on the Tower route moves, so replays, late
@@ -225,15 +228,39 @@ async def decide(
             ),
         )
         return True, task is not None
-    note = f"（理由：{confirm._plain(reason, 200)}）" if reason else ""
     outcome = (
-        {"status": "rejected", "message": f"在 Tower 被拒绝了{note}，没有执行。不要重试。"}
+        rejection(reason, reject_kind)
         if status == "rejected"
         else {"status": "expired", "message": "Tower 审批单已过期，没有执行。需要的话重新提交。"}
     )
     state.status = "cancelled" if status == "rejected" else "expired"
     state.state = {**state.state, "decided_at": when, "result": outcome}
     return True, False
+
+
+def rejection(reason: str | None, reject_kind: str) -> dict[str, Any]:
+    """What the agent is told about a rejection. Tower tells three apart: `revise` (sent back,
+    the reason says what to change: fix it and call again, which makes a new request), `handled`
+    (done some other way: do nothing more) and a plain rejection."""
+    said = confirm._plain(reason, 200) if reason else ""
+    if reject_kind == "revise":
+        advice = f"修改意见：{said}。" if said else "审批人没写修改意见，先问用户要改什么。"
+        return {
+            "status": "rejected",
+            "reject_kind": "revise",
+            "message": f"在 Tower 被退回修改，没有执行。{advice}照意见改好后再调用一次 "
+            "systems_call 重新提交（会生成新的审批单），不要原样重提。",
+        }
+    if reject_kind == "handled":
+        note = f"（说明：{said}）" if said else ""
+        return {
+            "status": "rejected",
+            "reject_kind": "handled",
+            "message": f"审批人表示已在线下处理{note}，没有执行。不要再做，也不要重新提交，"
+            "把这个结果告诉用户。",
+        }
+    note = f"（理由：{said}）" if said else ""
+    return {"status": "rejected", "message": f"在 Tower 被拒绝了{note}，没有执行。不要重试。"}
 
 
 def runnable(state: InteractionState) -> bool:

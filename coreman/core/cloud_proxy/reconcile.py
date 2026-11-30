@@ -82,6 +82,7 @@ async def apply_item(session: AsyncSession, item: Any) -> bool:
         status=status,
         reason=reason if isinstance(reason, str) else None,
         decided_at=parse_ts(item.get("decided_at")),
+        reject_kind=decisions.reject_kind_of(item.get("reject_kind")),
     )
     return outcome.known
 

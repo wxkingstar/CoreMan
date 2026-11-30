@@ -16,6 +16,12 @@ from coreman.core.timeutils import utcnow
 
 # Tower 的审批编号会进 Agent 提示，只收它实际使用的字符
 APPROVAL_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
+REJECT_KINDS = ("revise", "handled")
+
+
+def reject_kind_of(value: object) -> str:
+    """Tower 报文里的 `reject_kind`；缺省、认不出的值都按普通拒绝（空串）。"""
+    return value if isinstance(value, str) and value in REJECT_KINDS else ""
 
 
 @dataclass(frozen=True)
@@ -34,8 +40,13 @@ async def apply(
     status: str,
     reason: str | None,
     decided_at: datetime | None,
+    reject_kind: str = "",
 ) -> Applied:
-    """调用方须先校验 status 属于 RESUME_STATUSES、approval_id 合乎 APPROVAL_ID，并负责提交。"""
+    """调用方须先校验 status 属于 RESUME_STATUSES、approval_id 合乎 APPROVAL_ID，并负责提交。
+
+    `reject_kind` 只对 rejected 有意义：`revise` 退回修改、`handled` 已线下处理、空串是拒绝；
+    目前只有成员本机 Agent 的写操作区分它们，其余照旧按拒绝处理。
+    """
     from coreman.core.systems_catalog import member_tower  # 依赖面广，延迟导入
 
     if external_id.startswith(member_tower.EXTERNAL_PREFIX):
@@ -47,6 +58,7 @@ async def apply(
             status=status,
             reason=reason,
             decided_at=decided_at,
+            reject_kind=reject_kind,
         )
         return Applied(known=known, resumed=queued)
     if external_id.startswith(assistant_approvals.EXTERNAL_PREFIX):
