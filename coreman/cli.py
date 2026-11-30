@@ -351,6 +351,18 @@ async def _feishu_preview(args: argparse.Namespace, texts: dict[str, str]) -> in
     return 0 if ok else 1
 
 
+def _setup_info() -> int:
+    """只在使用者主动运行时打印；不写日志，不连服务器或数据库。"""
+    settings = get_settings()
+    if not settings.bootstrap_admin_username or not settings.bootstrap_admin_password:
+        print("未配置引导管理员")
+        return 1
+    print(f"管理台：{settings.public_base_url}/")
+    print(f"用户名：{settings.bootstrap_admin_username}")
+    print(f"密码：{settings.bootstrap_admin_password}")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口：运维命令（contact-sync、skills sync、wecom-bots audit、feishu-cards preview）
     与管理命令（见 coreman.admin_cli）。"""
@@ -365,6 +377,7 @@ def main(argv: list[str] | None = None) -> int:
     sync.add_argument("--source", required=True, help="来源标识")
     admin_cli.register_skills(operations)
     admin_cli.register(sub)
+    sub.add_parser("setup-info", help="打印管理台地址与首次登录的引导管理员账号密码")
     wecom = sub.add_parser("wecom-bots", help="企业微信 AI 员工机器人检查")
     wecom_ops = wecom.add_subparsers(dest="operation", required=True)
     wecom_ops.add_parser("audit", help="只读检查机器人是否带着创建者的企业微信数据权限")
@@ -396,6 +409,8 @@ def main(argv: list[str] | None = None) -> int:
         return int(args.local(args))
     if getattr(args, "admin", None):
         return admin_cli.run(args)
+    if args.command == "setup-info":
+        return _setup_info()
     if args.command == "feishu-cards" and args.operation == "preview":
         texts = _preview_texts(args)
         return 2 if texts is None else asyncio.run(_feishu_preview(args, texts))

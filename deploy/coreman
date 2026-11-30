@@ -439,7 +439,7 @@ cmd_up() {
     echo "部分服务未在 ${WAIT_TIMEOUT} 秒内健康：coreman status 查看状态，coreman logs <服务> 查看原因" >&2
     return 1
   fi
-  echo "CoreMan 已启动：管理台 $(caddy_base_url)/ ，引导账号见 $ENV_FILE"
+  echo "CoreMan 已启动：管理台 $(caddy_base_url)/ ，首次登录的账号密码运行 deploy/coreman setup-info 查看"
 }
 
 cmd_down() { compose down "$@"; }
@@ -514,6 +514,8 @@ cmd_build() {
     echo "滚动升级：coreman upgrade all $tag"
   fi
 }
+
+cmd_setup_info() { compose run --rm --no-deps migrate /app/.venv/bin/python -m coreman.cli setup-info; }
 
 cmd_contact_sync() { compose run --rm migrate /app/.venv/bin/python -m coreman.cli contact-sync "$@"; }
 
@@ -658,6 +660,7 @@ usage() {
   upgrade gateway <wecom|feishu> [tag]      网关 a/b 排空接管，并记录新的活跃侧
   rollback <tag>              回退到保留的镜像标签，不回退数据库
   skills sync URL --source KEY 同步已登记的技能目录
+  setup-info                  打印管理台地址与首次登录账号密码
   contact-sync [--app 名称]     同步企业微信或飞书通讯录
   feishu-cards preview --to 成员 [--bot 标识] [--sample 名称] [--stream] [--apply]
                               飞书富卡片真机预览；不加 --apply 只做飞书校验
@@ -685,6 +688,7 @@ main() {
     build) cmd_build "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
     skills|bots|approvals|systems|teams|users|api) cmd_admin "$cmd" "$@" ;;
+    setup-info) cmd_setup_info "$@" ;;
     contact-sync) cmd_contact_sync "$@" ;;
     feishu-cards) compose run --rm migrate /app/.venv/bin/python -m coreman.cli feishu-cards "$@" ;;
     rules-backup) compose run --rm migrate /app/.venv/bin/python -m coreman.cli rules-backup "$@" ;;
