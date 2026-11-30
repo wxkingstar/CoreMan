@@ -157,6 +157,8 @@ class Capability(BaseModel):
     # Claude 驱动能让带后台任务的进程长驻（后台阶段，见 core/chat/background_runs.py）。
     # 旧节点没有，后台任务仍由 CLI 等 10 分钟后停掉。
     claude_background_sessions_v1: StrictBool = False
+    # 节点能按席位读额度（seat-quota-probe）。旧节点没有，管理台不给「刷新额度」。
+    seat_quota_probe_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
     @field_validator("assistant_sandbox_v1", mode="before")

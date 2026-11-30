@@ -118,3 +118,33 @@ class ModelCatalog(TimestampMixin, Base):
     supports_xhigh: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     supports_max: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     sort_order: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+
+class RuntimeAccount(Base):
+    """运行时账号的额度。额度属于席位登录的账号，不属于实例或席位：同一个账号在别的节点、
+    在备用席位上都是这一行。实例上的 rate_limit_* / quota_observation 是当前席位账号的投影。
+
+    `account` 是小写邮箱；OpenCode 没有邮箱，按席位区分（`服务商名#节点 id:席位 id`，见
+    core/relay/accounts.py 的 seat_ref）。两个窗口的数值与实例列同一口径；
+    `observation` 与 `relay_servers.quota_observation` 同结构，`probed_at` 对应
+    `rate_limit_probed_at`。`exhausted_until` 是已知用完时预计恢复的时间，过了就不算用完。
+    """
+
+    __tablename__ = "runtime_accounts"
+    __table_args__ = (PrimaryKeyConstraint("provider", "account"),)
+    provider: Mapped[str] = mapped_column(Text)
+    account: Mapped[str] = mapped_column(Text)
+    plan_type: Mapped[str | None] = mapped_column(Text)
+    five_hour_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    five_hour_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    five_hour_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seven_day_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    seven_day_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seven_day_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    probed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    observation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    exhausted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_limit_hit_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )

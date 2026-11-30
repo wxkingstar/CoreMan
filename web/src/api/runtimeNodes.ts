@@ -1,8 +1,12 @@
 import { call, http } from './client'
 import type { RelayOut, Visibility } from './types'
 /** 节点上同一种 AI 的一个登录账号；default 是 CLI 原来的位置。 */
+/** 席位的账号此刻的额度：与实例额度同名的几项，外加已知用完时预计恢复的时间。 */
+export type SeatQuota = Pick<RelayOut, 'rate_limit_5h_used_pct' | 'rate_limit_5h_resets_at' | 'rate_limit_7d_used_pct' | 'rate_limit_7d_resets_at' | 'rate_limit_probed_at' | 'quota_observation'> & { exhausted_until: string | null }
 export interface SeatState {
   id: string; label: string; account: string; login: 'ready' | 'required' | 'unknown'; active: boolean
+  /** 额度按账号记；没有任何数据时为 null。升级前的服务端不返回这一项。 */
+  quota?: SeatQuota | null
 }
 export interface Capability {
   /** CLI 登录的账号邮箱；旧版 Daemon 未上报或读不到时缺省或为空。 */
@@ -11,6 +15,8 @@ export interface Capability {
   health: string; detail: string; models: string[]
   /** 节点支持多席位切换；旧版 Daemon 缺省。 */
   seat_switch_v1?: boolean; seats?: SeatState[]
+  /** 节点能按席位读额度（席位弹框的「刷新额度」）；旧版 Daemon 缺省。 */
+  seat_quota_probe_v1?: boolean
   /** Claude 驱动能让带后台任务的进程长驻、由平台看着做完；旧版 Daemon 缺省。 */
   claude_background_sessions_v1?: boolean
 }
@@ -69,4 +75,7 @@ export const runtimeSeats = {
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),
   remove: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.delete(`${seatBase(node, provider)}/${seat}`)),
+  /** 用这个席位读一次额度；observed 为 false 表示没有读到用量。 */
+  probeQuota: (node: string, provider: string, seat: string) =>
+    call<{ observed: boolean; seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/quota-probe`, {}, { timeout: 150000 })),
 }

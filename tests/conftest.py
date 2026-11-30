@@ -100,6 +100,7 @@ BUSINESS_TABLES = [
     "bot_members",
     "bots",
     "relay_servers",
+    "runtime_accounts",
     "model_catalog",
     "contact_sync_runs",
     "platform_apps",

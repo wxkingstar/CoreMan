@@ -51,6 +51,8 @@ OPERATIONS = {
     "seat-login-complete",
     "seat-activate",
     "seat-remove",
+    # 按席位读一次额度（节点声明 seat_quota_probe_v1 才发）。
+    "seat-quota-probe",
 }
 
 # 可能跑上好几分钟的操作：Git 拉取克隆、装技能、整包换机的打包与解包（最多 4G）。

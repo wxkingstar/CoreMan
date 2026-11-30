@@ -32,7 +32,7 @@ from coreman.core.bots.relay_policy import (
     relay_visible_clause,
 )
 from coreman.core.db.models import Bot, ModelCatalog, RelayServer, RuntimeNode, Team, User
-from coreman.core.relay import probe
+from coreman.core.relay import accounts, probe
 from coreman.core.relay.client import RelayClient
 from coreman.core.relay.labels import relay_label
 from coreman.core.relay.models import default_model, effective_models
@@ -65,6 +65,7 @@ async def relay_out(
 
     eff = effective_models(relay, catalog)
     node = await session.get(RuntimeNode, relay.runtime_node_id) if relay.runtime_node_id else None
+    cap = ((node.capabilities or {}).get(relay.model_provider) or {}) if node else {}
     return {
         "id": str(relay.id),
         "name": relay_label(relay, node),
@@ -95,7 +96,12 @@ async def relay_out(
         "rate_limit_7d_used_pct": _pct(relay.rate_limit_7d_used_pct),
         "rate_limit_7d_resets_at": relay.rate_limit_7d_resets_at,
         "rate_limit_probed_at": relay.rate_limit_probed_at,
+        # 不再写入，只为滚动升级期间的旧前端保留；各席位的额度见节点列表里席位的 quota。
         "seat_quotas": relay.seat_quotas or {},
+        # 当前席位登录的账号（给人看的那个：邮箱小写，OpenCode 是服务商名）与套餐：换席位后
+        # 跟着变。套餐取账号额度里的，没有时取节点报的。
+        "account": accounts.seat_ref(node, relay.model_provider, None).name or None,
+        "plan_type": (relay.quota_observation or {}).get("plan_type") or cap.get("plan_type"),
         "health_status": relay.health_status,
         "health_checked_at": relay.health_checked_at,
         "health_detail": relay.health_detail,

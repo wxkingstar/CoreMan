@@ -13,6 +13,7 @@ vi.mock('@/api/runtimeNodes', () => ({
     completeLogin: vi.fn().mockResolvedValue({ seats: [seat('default', '', true), seat('aaaaaaaaaaaa', '张三', false)] }),
     activate: vi.fn().mockResolvedValue({ seats: [seat('default', '', false), seat('aaaaaaaaaaaa', '张三', true)] }),
     remove: vi.fn().mockResolvedValue({ seats: [seat('default', '', true)] }),
+    probeQuota: vi.fn().mockResolvedValue({ observed: true, seats: [] }),
   },
 }))
 import { runtimeSeats } from '@/api/runtimeNodes'
@@ -92,6 +93,48 @@ describe('RuntimeSeatsDialog', () => {
     expect(runtimeSeats.startLogin).toHaveBeenCalledWith('n1', 'opencode', 'default')
     expect(document.body.textContent).toContain('OpenCode Go')
     expect(q<HTMLInputElement>('[data-test="seat-login-code"] input, input[data-test="seat-login-code"]')?.placeholder).toBe('API Key')
+    wrapper.unmount()
+  })
+
+  it('shows each seat with its account quota and marks an exhausted account', async () => {
+    const quota = (five: number | null, seven: number | null, exhausted: string | null = null) => ({
+      rate_limit_5h_used_pct: five, rate_limit_5h_resets_at: null, rate_limit_7d_used_pct: seven, rate_limit_7d_resets_at: null,
+      rate_limit_probed_at: new Date().toISOString(), quota_observation: null, exhausted_until: exhausted,
+    })
+    const soon = new Date(Date.now() + 3600_000).toISOString()
+    const past = new Date(Date.now() - 3600_000).toISOString()
+    const wrapper = mountDialog({ seat_switch_v1: true, seats: [
+      { ...seat('default', '', true), quota: quota(100, 40, soon) },
+      // 备用席位用它账号的额度，不看实例上按席位存的旧快照（那里是 5%）。
+      { ...seat('aaaaaaaaaaaa', '张三', false), quota: quota(61, null, past) },
+      // 账号没有任何数据：不画进度条。
+      { ...seat('bbbbbbbbbbbb', '李四', false), quota: null },
+    ] })
+    await flushPromises()
+    expect(document.querySelectorAll('[data-test="quota-bar"]').length).toBe(4)
+    expect(document.body.textContent).toContain('61%')
+    expect(document.body.textContent).not.toContain('5%')
+    // 只有还没到恢复时间的才标「已用完」。
+    const marks = document.querySelectorAll('[data-test="seat-exhausted"]')
+    expect(marks.length).toBe(1)
+    expect(marks[0].textContent).toContain('已用完')
+    // 未声明能力的节点没有「刷新额度」。
+    expect(q('[data-test="probe-aaaaaaaaaaaa"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('refreshes one seat quota on a runtime that supports it', async () => {
+    const fresh = { rate_limit_5h_used_pct: 12, rate_limit_5h_resets_at: null, rate_limit_7d_used_pct: null, rate_limit_7d_resets_at: null, rate_limit_probed_at: new Date().toISOString(), quota_observation: null, exhausted_until: null }
+    vi.mocked(runtimeSeats.probeQuota).mockResolvedValueOnce({ observed: true, seats: [{ ...seat('default', '', true), quota: null }, { ...seat('aaaaaaaaaaaa', '张三', false), quota: fresh }] } as never)
+    const wrapper = mountDialog({ seat_switch_v1: true, seat_quota_probe_v1: true, seats: [{ ...seat('default', '', true), quota: null }, { ...seat('aaaaaaaaaaaa', '张三', false, 'required'), quota: null }, { ...seat('bbbbbbbbbbbb', '李四', false), quota: null }] })
+    await flushPromises()
+    // 未登录的席位读不了额度。
+    expect(q('[data-test="probe-aaaaaaaaaaaa"]')).toBeNull()
+    expect(document.querySelectorAll('[data-test="quota-bar"]').length).toBe(0)
+    await click('[data-test="probe-bbbbbbbbbbbb"]')
+    expect(runtimeSeats.probeQuota).toHaveBeenCalledWith('n1', 'claude', 'bbbbbbbbbbbb')
+    expect(document.body.textContent).toContain('12%')
+    expect(wrapper.emitted('changed')?.length).toBe(1)
     wrapper.unmount()
   })
 })

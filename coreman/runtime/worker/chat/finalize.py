@@ -17,6 +17,7 @@ from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bus import outbox, streams, tasks
 from coreman.core.chat import chat_logs, interactions, liveness, sessions
 from coreman.core.chat.rate_limit import (
+    RATE_LIMITED_CODE,
     is_rate_limited,
     pick_idle_server,
     quota_table,
@@ -30,6 +31,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.i18n.messages import msg
+from coreman.core.relay.accounts import note_limit_hit
 from coreman.core.relay.client import (
     RelayBusyError,
     RelayError,
@@ -355,6 +357,10 @@ class FinalizeStage(ChatStageBase):
                 await save_quota(
                     session, pre.relay.id, quota.model_copy(update={"source": "conversation"})
                 )
+            if owned and not sandboxed and verdict.error_code == RATE_LIMITED_CODE:
+                # 撞限也是一次观测：给这一轮所用席位的账号记下「已用完」。放在保存额度之后，
+                # 这一轮自己带回的用量不会把刚记下的状态清掉。
+                await note_limit_hit(session, pre.relay.id, out.runtime_seat_id)
             # Actual provider output proves inference; cancellations, queue
             # waits and business/tool failures do not prove a model failure.
             observation = None

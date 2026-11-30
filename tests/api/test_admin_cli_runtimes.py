@@ -18,6 +18,7 @@ from coreman.core.db.models import (
     Task,
     Team,
 )
+from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.api.test_admin_cli import add_user, cli  # noqa: F401
 from tests.api.test_runtime import _seed
 from tests.integration.worker_helpers import seed_bot
@@ -142,7 +143,7 @@ async def test_install_links(cli, db_session, tmp_path):  # noqa: F811
 
 
 async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # noqa: F811
-    await online_node(db_session)
+    _, relay = await online_node(db_session)
     await add_user(db_session, "alice")
     await add_user(db_session, "ops", "platform_admin")
     calls = []
@@ -188,6 +189,13 @@ async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # n
     assert code == 0, err
     assert "bob" in out
 
+    # 每个席位带着它的账号此刻的额度。
+    await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=34)))
+    await db_session.commit()
+    code, out, err = await cli("runtimes", "seats", "node-1", "claude", "--as", "ops")
+    assert code == 0, err
+    assert "额度" in out and "7d 34" in out
+
     code, out, err = await cli("runtimes", "seat-login", "node-1", "claude", "bob", "--as", "ops")
     assert code == 0, err
     assert "https://login.example.com/authorize" in out and "login-1" in out
@@ -210,6 +218,31 @@ async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # n
         "seat-login-complete",
         {"seat_id": SEAT, "session_id": "login-1", "code": "abc#s"},
     )
+
+    # 按席位读额度：结果写到这个席位的账号上，席位清单里带出来。
+    from coreman.core.relay import seat_probe
+
+    async def probe_agent(relay, cipher, operation, payload=None):  # type: ignore[no-untyped-def]
+        calls.append((operation, payload))
+        return {"success": True, "rate_limits": {"seven_day": {"used_percentage": 12}}}
+
+    monkeypatch.setattr(seat_probe, "call_agent", probe_agent)
+    code, _, err = await cli("runtimes", "seat-probe", "node-1", "claude", "bob", "--as", "ops")
+    assert code == 1 and "升级" in err
+    node = await db_session.scalar(
+        select(RuntimeNode)
+        .where(RuntimeNode.name == "node-1")
+        .execution_options(populate_existing=True)
+    )
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seat_quota_probe_v1": True},
+    }
+    await db_session.commit()
+    code, out, err = await cli("runtimes", "seat-probe", "node-1", "claude", "bob", "--as", "ops")
+    assert code == 0, err
+    assert calls[-1] == ("seat-quota-probe", {"seat_id": SEAT})
+    assert "已读取席位" in out and "7d 12" in out
 
     code, _, err = await cli("runtimes", "seat-activate", "node-1", "claude", "bob", "--as", "ops")
     assert code == 1 and "--yes" in err

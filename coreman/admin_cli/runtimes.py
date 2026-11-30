@@ -114,6 +114,8 @@ def register_runtimes(sub: Any) -> None:
     p = leaf(ops, "seat-remove", "移除席位（节点上的登录一并删除）", seat_remove)
     seat_args(p)
     add_yes(p)
+    p = leaf(ops, "seat-probe", "用这个席位读一次额度（Claude 会发一次最小请求）", seat_probe)
+    seat_args(p)
 
     p = leaf(ops, "backends", "列出 AI 实例（每个节点按 AI 各一个）", list_backends)
     p.add_argument("--provider", choices=PROVIDERS, help="只看这种 AI")
@@ -240,6 +242,14 @@ def seat_rows(node: dict[str, Any], provider: str) -> list[dict[str, Any]]:
     return list(cap.get("seats") or [])
 
 
+def seat_quota_text(seat: dict[str, Any]) -> str:
+    """席位账号此刻的额度；已知用完时带上预计恢复的时间。"""
+    quota = seat.get("quota") or {}
+    text = quota_text(quota)
+    until = quota.get("exhausted_until")
+    return f"{text}（已用完，约 {until} 恢复）" if until else text
+
+
 def print_seats(rows: list[dict[str, Any]]) -> None:
     output.table(
         rows,
@@ -249,6 +259,8 @@ def print_seats(rows: list[dict[str, Any]]) -> None:
             ("账号", "account"),
             ("登录", "login"),
             ("当前", lambda s: "●" if s.get("active") else ""),
+            ("额度", seat_quota_text),
+            ("观测时间", lambda s: (s.get("quota") or {}).get("rate_limit_probed_at")),
         ],
         empty="（节点没有上报席位，可能需要升级 Runtime）",
     )
@@ -505,6 +517,15 @@ async def seat_remove(c: AdminClient, args: argparse.Namespace) -> int:
     require_yes(args, f"移除 {node['name']} 上的 {args.provider} 席位 {seat}")
     data = await c.request("DELETE", f"{seat_base(node, args.provider)}/{seat}")
     report_seats(args, data, f"已移除席位 {seat}")
+    return 0
+
+
+async def seat_probe(c: AdminClient, args: argparse.Namespace) -> int:
+    node = await find_node(c, args.node)
+    seat = find_seat(node, args.provider, args.seat)
+    data = await c.request("POST", f"{seat_base(node, args.provider)}/{seat}/quota-probe")
+    done = f"已读取席位 {seat} 的额度" if data.get("observed") else f"席位 {seat} 没有读到额度数据"
+    report_seats(args, data, done)
     return 0
 
 

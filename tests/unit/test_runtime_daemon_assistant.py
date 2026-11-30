@@ -425,6 +425,7 @@ ALLOWED_OPERATIONS = [
     "seat-login-complete",
     "seat-activate",
     "seat-remove",
+    "seat-quota-probe",
 ]
 
 

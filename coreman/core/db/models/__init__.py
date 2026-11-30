@@ -153,6 +153,7 @@ from coreman.core.db.models.relay import (
     RUNTIME_ENVS,
     ModelCatalog,
     RelayServer,
+    RuntimeAccount,
 )
 from coreman.core.db.models.runtime_nodes import (
     RuntimeCall,
@@ -276,6 +277,7 @@ __all__ = [
     "PlatformApp",
     "ProcessInstance",
     "RelayServer",
+    "RuntimeAccount",
     "Setting",
     "Task",
     "TaskStream",
