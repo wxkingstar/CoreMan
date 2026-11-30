@@ -1,0 +1,200 @@
+# CoreMan 快速体验版：仅供体验，不支持迁移到生产部署（生产请用仓库里的 deploy/coreman）。
+# 使用：docker compose up -d --wait，然后 docker compose run --rm setup-info 查看首次登录信息。
+name: coreman-quickstart
+
+x-logging: &logging
+  driver: json-file
+  options: {max-size: "20m", max-file: "3"}
+
+x-hc: &hc
+  interval: 15s
+  timeout: 5s
+  retries: 4
+  start_period: 20s
+
+x-env: &env
+  PUBLIC_BASE_URL: "${COREMAN_PUBLIC_URL:-http://localhost:${COREMAN_PORT:-8080}}"
+  COREMAN_DEPLOYMENT: quickstart
+  COREMAN_ENV: prod
+  OBJECT_STORAGE: local
+  LOG_LEVEL: INFO
+
+x-load-secrets: &load_secrets
+  ["/bin/sh", "-c", "set -a; . /run/coreman/coreman.env; set +a; exec \"$$@\"", "--"]
+
+x-coreman: &coreman
+  image: __IMAGE_PREFIX__coreman-runtime:__IMAGE_TAG__
+  entrypoint: *load_secrets
+  restart: unless-stopped
+  logging: *logging
+  volumes: [secrets:/run/coreman:ro, storage:/data/storage]
+  depends_on:
+    migrate: {condition: service_completed_successfully}
+    storage-init: {condition: service_completed_successfully}
+  networks: [coreman]
+
+services:
+  init:
+    image: __IMAGE_PREFIX__coreman-runtime:__IMAGE_TAG__
+    user: "0:0"
+    restart: "no"
+    network_mode: none
+    volumes: [secrets:/run/coreman]
+    environment:
+      PUBLIC_BASE_URL: "${COREMAN_PUBLIC_URL:-http://localhost:${COREMAN_PORT:-8080}}"
+    command:
+      - /app/.venv/bin/python
+      - -c
+      - |
+        import base64, os, pathlib, pwd, secrets
+        d = pathlib.Path("/run/coreman")
+        env, pg = d / "coreman.env", d / "postgres_password"
+        if not env.exists():
+            pw = secrets.token_hex(16)
+            values = {
+                "MASTER_KEY": base64.b64encode(os.urandom(32)).decode(),
+                "SESSION_SECRET": secrets.token_urlsafe(32),
+                "BOOTSTRAP_ADMIN_USERNAME": "admin",
+                "BOOTSTRAP_ADMIN_PASSWORD": secrets.token_urlsafe(24),
+                "POSTGRES_PASSWORD": pw,
+                "DATABASE_URL": f"postgresql+asyncpg://coreman:{pw}@postgres:5432/coreman",
+            }
+            env.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
+            pg.write_text(pw)
+        user = pwd.getpwnam("coreman")
+        for f in (env, pg):
+            os.chown(f, user.pw_uid, user.pw_gid)
+            f.chmod(0o600)
+        os.chmod(pg, 0o644)
+        print("CoreMan 管理台：" + os.environ["PUBLIC_BASE_URL"] + "/")
+        print("首次登录的账号密码：docker compose run --rm setup-info")
+
+  postgres:
+    image: postgres:16
+    restart: unless-stopped
+    logging: *logging
+    shm_size: 256mb
+    environment:
+      POSTGRES_DB: coreman
+      POSTGRES_USER: coreman
+      POSTGRES_PASSWORD_FILE: /run/coreman/postgres_password
+    volumes: [pgdata:/var/lib/postgresql/data, secrets:/run/coreman:ro]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U coreman -d coreman"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks: [coreman]
+
+  migrate:
+    image: __IMAGE_PREFIX__coreman-api:__IMAGE_TAG__
+    entrypoint: *load_secrets
+    command: ["/app/.venv/bin/alembic", "upgrade", "head"]
+    environment: *env
+    volumes: [secrets:/run/coreman:ro]
+    restart: "no"
+    depends_on:
+      postgres: {condition: service_healthy}
+    networks: [coreman]
+
+  storage-init:
+    image: __IMAGE_PREFIX__coreman-runtime:__IMAGE_TAG__
+    user: "0:0"
+    entrypoint: *load_secrets
+    command: ["/app/.venv/bin/python", "-m", "coreman.runtime.init_storage"]
+    environment: *env
+    volumes: [secrets:/run/coreman:ro, storage:/data/storage]
+    depends_on:
+      init: {condition: service_completed_successfully}
+    network_mode: none
+    restart: "no"
+
+  api:
+    image: __IMAGE_PREFIX__coreman-api:__IMAGE_TAG__
+    entrypoint: *load_secrets
+    command: ["/app/.venv/bin/uvicorn", "coreman.api.main:app", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers"]
+    environment:
+      <<: *env
+      COREMAN_INSTANCE_NAME: api
+      FORWARDED_ALLOW_IPS: "${COREMAN_EDGE_SUBNET:-10.250.251.0/28}"
+    restart: unless-stopped
+    logging: *logging
+    volumes: [secrets:/run/coreman:ro, storage:/data/storage]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      storage-init: {condition: service_completed_successfully}
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=3)"]
+    networks: [coreman, edge]
+
+  worker:
+    <<: *coreman
+    command: ["/app/.venv/bin/python", "-m", "coreman.runtime.worker"]
+    environment: {<<: *env, COREMAN_INSTANCE_NAME: worker, COREMAN_SERVICE: worker}
+    stop_grace_period: 300s
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9103/health',timeout=3)"]
+
+  scheduler:
+    <<: *coreman
+    command: ["/app/.venv/bin/python", "-m", "coreman.runtime.scheduler"]
+    environment: {<<: *env, COREMAN_INSTANCE_NAME: scheduler, COREMAN_SERVICE: scheduler}
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9104/health',timeout=3)"]
+
+  gateway-feishu:
+    <<: *coreman
+    command: ["/app/.venv/bin/python", "-m", "coreman.runtime.gateway_feishu"]
+    environment: {<<: *env, COREMAN_INSTANCE_NAME: gateway-feishu, COREMAN_SERVICE: gateway-feishu}
+    stop_grace_period: 120s
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9102/health',timeout=3)"]
+
+  gateway-wecom:
+    <<: *coreman
+    command: ["/app/.venv/bin/python", "-m", "coreman.runtime.gateway_wecom"]
+    environment: {<<: *env, COREMAN_INSTANCE_NAME: gateway-wecom, COREMAN_SERVICE: gateway-wecom}
+    stop_grace_period: 120s
+    healthcheck:
+      <<: *hc
+      test: ["CMD", "/app/.venv/bin/python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:9101/health',timeout=3)"]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    logging: *logging
+    command: ["caddy", "reverse-proxy", "--from", ":80", "--to", "api:8000"]
+    ports: ["${COREMAN_PORT:-8080}:80"]
+    volumes: [caddy_data:/data, caddy_config:/config]
+    depends_on: [api]
+    networks: [edge]
+
+  setup-info:
+    image: __IMAGE_PREFIX__coreman-api:__IMAGE_TAG__
+    profiles: [tools]
+    entrypoint: *load_secrets
+    command: ["/app/.venv/bin/python", "-m", "coreman.cli", "setup-info"]
+    environment: *env
+    volumes: [secrets:/run/coreman:ro]
+    network_mode: none
+    restart: "no"
+
+volumes:
+  secrets: {}
+  pgdata: {}
+  storage: {}
+  caddy_data: {}
+  caddy_config: {}
+
+networks:
+  coreman: {}
+  edge:
+    ipam:
+      config:
+        - subnet: "${COREMAN_EDGE_SUBNET:-10.250.251.0/28}"

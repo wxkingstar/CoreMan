@@ -201,7 +201,7 @@ jobs:
       - name: ShellCheck
         run: >-
           docker run --rm -v "$PWD:/mnt" -w /mnt koalaman/shellcheck:v0.11.0
-          deploy/coreman runtime_daemon/install.sh scripts/exercise-upgrade scripts/ci-runner/runner-pool.sh
+          deploy/coreman runtime_daemon/install.sh scripts/exercise-upgrade scripts/ci-runner/runner-pool.sh deploy/quickstart/render.sh
       - name: Compose config (example env, all profiles)
         env:
           COREMAN_ENV_FILE: .env.example
@@ -210,3 +210,8 @@ jobs:
           compose=(docker compose --project-directory . --env-file .env.example -f deploy/docker-compose.yml)
           "${compose[@]}" config --quiet
           "${compose[@]}" --profile standby --profile monitoring --profile tools config --quiet
+      - name: Validate quickstart compose
+        run: |
+          deploy/quickstart/render.sh "" ci > "$RUNNER_TEMP/quickstart.yaml"
+          docker compose -f "$RUNNER_TEMP/quickstart.yaml" config --quiet
+          docker compose -f "$RUNNER_TEMP/quickstart.yaml" --profile tools config --quiet
