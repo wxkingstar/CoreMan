@@ -50,7 +50,26 @@ flowchart LR
 
 ## 快速开始
 
-下面的流程在一台电脑上就能跑通。
+下面的流程在一台电脑上就能跑通。有两条路：先用「快速体验」几分钟跑起来；要长期使用再走「正式部署」。
+
+### 快速体验（推荐先用这个）
+
+**准备：** 一台装有 Docker（含 Compose v2）的电脑，并在这台电脑上装好、登录 Claude Code 或 Codex 等至少一个。
+
+```bash
+mkdir coreman && cd coreman
+curl -fsSLO https://github.com/wxkingstar/CoreMan/releases/latest/download/compose.yaml
+docker compose up -d --wait
+docker compose run --rm setup-info
+```
+
+打开打印出的地址登录，按引导完成四步：确认访问地址，在这台电脑上接入运行时，扫码创建第一个 AI 员工，在聊天里发第一条消息。
+
+- 8080 端口被占用时，改用 `COREMAN_PORT=9000 docker compose up -d`（端口随意）。
+- 快速体验版仅供体验，不能迁移到正式部署；不要了就 `docker compose down -v`，会清掉全部数据。
+- 部署细节与升级见 [运行维护](docs/operations.md#快速体验版)。
+
+### 正式部署
 
 **准备：**
 
@@ -58,7 +77,7 @@ flowchart LR
 - 一个装好并登录了 Claude Code、Codex、OpenCode 或 Antigravity 中至少一个的 Linux / macOS 用户环境，用来运行 Runtime。试用时可以就是上面这台电脑。
 - 一个飞书或企业微信账号，用来扫码创建机器人。
 
-### 1. 启动 CoreMan
+#### 1. 启动 CoreMan
 
 ```bash
 git clone https://github.com/wxkingstar/CoreMan.git
@@ -73,12 +92,12 @@ cp .env.example .env
 启动后打开 <http://localhost/>，用户名为 `admin`，密码用下面的命令查看：
 
 ```bash
-grep BOOTSTRAP_ADMIN_PASSWORD .env
+./deploy/coreman setup-info
 ```
 
 80 端口被占用时，先在 `.env` 里设置 `CADDY_HTTP_PORT=8080`、`CADDY_HTTPS_PORT=8443`、`PUBLIC_BASE_URL=http://localhost:8080`，再执行 `./deploy/coreman up`。
 
-### 2. 接入 Runtime
+#### 2. 接入 Runtime
 
 在「运行时管理」点「安装运行时」，填写项目主目录（AI 员工的工作目录都会建在它下面），生成安装命令。到已经登录这些 CLI 的用户环境里执行这条命令，安装完成后列表里就会出现这台机器，并显示各个 CLI 的登录状态和额度。
 

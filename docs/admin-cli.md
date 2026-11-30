@@ -758,6 +758,15 @@ coreman knowledge purge K-123 K-124 --yes
 
 `--keywords` 整体替换，空字符串清空。`exclude` 会清除从这个群抽出的条目，`purge` 清除指定条目，两者都要 `--yes`；Wiki 里对应的内容由 scheduler 在几分钟内去掉。`run` 直连数据库、不经管理接口，不需要 `--as`，不加 `--apply` 只列出会读多少材料。
 
+## 首次登录信息
+
+```bash
+./deploy/coreman setup-info                # 正式部署
+docker compose run --rm setup-info         # 快速体验版
+```
+
+打印管理台地址、引导管理员的用户名和密码，不需要 `--as`，也不经管理接口；从部署的密钥文件读取，不会写进日志。
+
 ## 其余操作
 
 管理后台的其他操作可以直接调接口，路径与管理后台请求的一致，返回接口的 `data`：

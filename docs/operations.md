@@ -96,6 +96,25 @@ API 升级先重载 Caddy 的指标隔离规则，再迁移并逐台健康升级
 
 `status` 依次输出 `docker compose ps`、各容器（含已停止的备用网关）的镜像标签与状态、部署标签、未完成的升级、PostgreSQL 客户端连接数与 `max_connections`，最后检查 API `/health`。运行中的 CoreMan 容器使用多个标签时提示混合版本；客户端连接达到 `max_connections` 的 80% 时告警。
 
+## 快速体验版
+
+面向第一次试用：只需要 Docker，不需要克隆仓库。每个发布版本都会把渲染好的 `compose.yaml` 作为发布附件，镜像标签写死为该版本。仅供体验，没有从它迁移到正式部署的路径；要正式使用请按上面的方式部署。
+
+```bash
+mkdir coreman && cd coreman
+curl -fsSLO https://github.com/wxkingstar/CoreMan/releases/latest/download/compose.yaml
+docker compose up -d --wait
+docker compose run --rm setup-info      # 打印管理台地址、用户名、密码
+```
+
+服务组成：`init`（首次生成密钥）、`postgres`、`migrate`、`storage-init`、`api`、`worker`、`scheduler`、`gateway-feishu`、`gateway-wecom`、`caddy`，另有 `tools` profile 下的 `setup-info`。
+
+- **密钥**：加密密钥、数据库密码和管理员密码由 `init` 首次生成，存在 `secrets` 卷（容器内 `/run/coreman/coreman.env`），不写进日志。需要登录信息时随时运行 `docker compose run --rm setup-info`。
+- **环境变量**：`COREMAN_PORT`（默认 8080）、`COREMAN_PUBLIC_URL`（默认 `http://localhost:${COREMAN_PORT}`）、`COREMAN_EDGE_SUBNET`。端口被占用时 `COREMAN_PORT=9000 docker compose up -d`。
+- **首次上手**：登录后管理台进入 `/setup`，依次确认访问地址、在这台电脑上安装运行时（默认目录 `~/CoreMan`，沿用这台电脑上已登录的 CLI，AI 以当前用户身份运行）、扫码创建第一个 AI 员工、发第一条消息并做实时检查，可随时跳过或结束。扫码创建机器人的飞书用户私聊新机器人后会成为平台管理员（仅在引导未结束时，且仅限引导管理员创建的机器人）。已有机器人的部署不显示引导页。
+- **升级**：下载新版本的 `compose.yaml` 覆盖（或改其中的镜像标签），再 `docker compose up -d`。
+- **重置**：`docker compose down -v` 会同时删除数据库和 `secrets` 卷。只删 `secrets` 卷而保留 `pgdata` 会让数据库密码对不上，服务无法启动，不要这样做。
+
 ## 镜像回退
 
 ```bash
