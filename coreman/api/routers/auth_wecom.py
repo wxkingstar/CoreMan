@@ -22,6 +22,7 @@ from coreman.api.security import _db_ip, create_admin_session, set_login_cookies
 from coreman.core.audit import record_audit
 from coreman.core.db.models import AuthNonce, PlatformApp, UserIdentity
 from coreman.core.logging import get_logger
+from coreman.core.onboarding import is_completed
 from coreman.core.platforms.wecom import WeComClient, WeComError, oauth_url, qr_login_url
 
 log = get_logger(__name__)
@@ -60,14 +61,29 @@ async def providers(
     from coreman.api.routers.auth_feishu import _login_app as _feishu_login_app
 
     settings = request.app.state.settings
+    store = request.app.state.settings_store
+    wecom_on = await _login_app(session) is not None
+    feishu_on = await _feishu_login_app(session) is not None
+    # 配了通用 OIDC 登录时给出按钮上显示的名字，没配为 None。
+    oidc = settings.oidc_display_name if settings.oidc_enabled else None
+    # 全新部署、只能用引导管理员登录时，登录页提示首次使用路径。
+    first_run_hint = (
+        not await is_completed(store)
+        and bool(await store.get("bootstrap_admin_enabled", default=True))
+        and bool(settings.bootstrap_admin_username and settings.bootstrap_admin_password)
+        and not wecom_on
+        and not feishu_on
+        and oidc is None
+    )
 
     return {
         "code": 0,
         "data": {
-            "wecom": await _login_app(session) is not None,
-            "feishu": await _feishu_login_app(session) is not None,
-            # 配了通用 OIDC 登录时给出按钮上显示的名字，没配为 None。
-            "oidc": settings.oidc_display_name if settings.oidc_enabled else None,
+            "wecom": wecom_on,
+            "feishu": feishu_on,
+            "oidc": oidc,
+            "deployment": settings.deployment,
+            "first_run_hint": first_run_hint,
         },
     }
 
