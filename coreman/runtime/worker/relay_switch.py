@@ -1,9 +1,10 @@
 """relay_switch 任务处理器：切换运行时的后台作业。
 
-三个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
-管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里），以及额度用完时
-平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录）。都不要求
-员工空闲：先隔离，等手上这一轮结束再迁移。作业中途没了由 reaper 解除隔离（绑定不变）。
+四个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
+管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里）、额度用完时
+平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录），以及管理员
+迁出节点时排的（载荷 origin=evacuate，同一台节点的一个一个做，结论同样记进自动切换记录）。
+都不要求员工空闲：先隔离，等手上这一轮结束再迁移。作业中途没了由 reaper 解除隔离（绑定不变）。
 
 任务终态一律 succeeded：切换被规则挡下（权限没了、目标实例被下线）是业务结论，不是可重试
 的故障——重试一百次结论也一样，只会把同一句失败回执刷进聊天。结论以回执的形式告诉用户。
@@ -18,13 +19,13 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bots import auto_switch_act
+from coreman.core.bots import auto_switch_act, evacuate
 from coreman.core.bots.switch_relay import SwitchError, switch_relay
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import interactions
 from coreman.core.chat.identity import resolve_speaker
-from coreman.core.db.models import Bot, BotMember, RelayServer, User
+from coreman.core.db.models import Bot, BotMember, RelayServer, Task, User
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.context import TaskContext
 
@@ -59,7 +60,43 @@ class RelaySwitchHandler:
             )
             admin = p.get("origin") == "admin"
             auto = p.get("origin") == "auto"
+            # 管理员迁出节点时排的（见 core/bots/evacuate.py）：按那位管理员的身份换，不发回执，
+            # 结论和自动切换的一样记进自动切换记录。
+            evacuating = p.get("origin") == evacuate.ORIGIN
+            if (
+                evacuating
+                and await evacuate.ahead(session, ctx.task.id, p)
+                and not await evacuate.expired(
+                    session, ctx.task.id, p, datetime.now(UTC), attempts=ctx.task.attempts
+                )
+            ):
+                # 同一台节点迁出的作业一个一个做：前面的还没结束，放回队列过一会儿再看。这期间
+                # 员工没有被隔离，照常工作。放不回去的是刚被请求取消的，按取消收尾。
+                if not await tasks.defer(session, ctx.task.id, seconds=evacuate.QUEUE_POLL_SECONDS):
+                    if await tasks.finish(
+                        session,
+                        ctx.task.id,
+                        status="cancelled",
+                        error_code=ctx.cancel_reason or "cancelled",
+                        only_active=True,
+                    ):
+                        await evacuate.closed_early(
+                            session,
+                            bot,
+                            p,
+                            error=evacuate.CANCELLED_WHILE_QUEUED,
+                            skipped=True,
+                            now=datetime.now(UTC),
+                        )
+                await session.commit()
+                return
+            # 迁出的作业从这里才真正开始做：记录里的耗时不算排队的时间。
+            started_at = datetime.now(UTC) if evacuating else None
             outcome: dict[str, Any]
+            # 要记进自动切换记录的结论（自动排的、迁出的作业）：任务结束时还归这个 worker 才记。
+            record: dict[str, Any] | None = None
+            # 迁出的员工此刻的账号还能用（`evacuate.recheck` 的结论）：先预同步。
+            working = False
             try:
                 if user is None:
                     # 认不出人就当没权限：切换是写操作，宁可让用户去管理台。
@@ -69,6 +106,10 @@ class RelaySwitchHandler:
                     await auto_switch_act.recheck(
                         session, ctx.settings_store, bot, p, datetime.now(UTC)
                     )
+                elif evacuating:
+                    working = await evacuate.recheck(
+                        session, bot, p, datetime.now(UTC), task_id=ctx.task.id
+                    )
                 # 不要求员工空闲：隔离后等已在跑的这一轮结束（用户定：默认等它跑完）。
                 result = await switch_relay(
                     session,
@@ -77,7 +118,7 @@ class RelaySwitchHandler:
                     model=p.get("model") if admin else None,
                     actor=user,
                     member_ids=member_ids,
-                    ip=p.get("ip") if admin else None,
+                    ip=p.get("ip") if admin or evacuating else None,
                     cipher=ctx.cipher,
                     workspace_mode=p.get("workspace_mode") or "copy",
                     target_directory=p.get("target_directory") if admin else None,
@@ -85,9 +126,12 @@ class RelaySwitchHandler:
                     drain=True,
                     cancelled=ctx.cancel_event,
                     automatic=auto,
-                    # 管理台发起的切换：员工还在正常干活，隔离之前先同步一遍文件。额度引发的
-                    # （限流卡片、自动切换）不做：那时员工已经干不了活，一开始就隔离。
-                    presync=admin,
+                    # 管理台发起的切换、迁出时账号还能用的员工：员工还在正常干活，隔离之前先同步
+                    # 一遍文件。额度引发的（限流卡片、自动切换）不做：那时员工已经干不了活，一开始
+                    # 就隔离。
+                    presync=admin or working,
+                    # 迁出是为了让原节点可以停：不走只改绑定那条把轮次和会话留在原节点上的路。
+                    allow_rebind=not evacuating,
                 )
             except SwitchError as exc:
                 outcome = {
@@ -107,35 +151,44 @@ class RelaySwitchHandler:
                     detail=detail,
                 )
                 ctx.log.info("relay_switch_failed", status=exc.status)
-                if auto:
-                    await auto_switch_act.relay_done(
-                        session,
-                        bot,
-                        p,
-                        old_model=bot.model,
-                        new_model=None,
-                        error=exc.message,
-                        now=datetime.now(UTC),
-                        skipped=isinstance(exc, auto_switch_act.Superseded),
-                    )
+                if auto or evacuating:
+                    record = {
+                        "old_model": bot.model,
+                        "new_model": None,
+                        "error": exc.message,
+                        "skipped": isinstance(exc, auto_switch_act.Superseded),
+                    }
             except Exception as exc:
                 # 中途未预期的异常：绑定没改，解除迁移隔离，员工继续在原运行时上工作。
                 await session.rollback()
-                # 只有管理台发起的后台切换会做预同步：别的作业不碰它的进度。
+                # 只有管理台发起的后台切换和迁出节点的作业会做预同步：别的作业不碰它的进度。
                 # 回滚之后 bot 的属性都过期了（异步会话里再读会出错）：用作业里的员工编号。
                 await release_fence(
-                    session, ctx.task.bot_id, "切换中断，原绑定已保留，请重试", presync=admin
+                    session,
+                    ctx.task.bot_id,
+                    "切换中断，原绑定已保留，请重试",
+                    presync=admin or evacuating,
                 )
-                if auto:
-                    await auto_switch_act.relay_done(
-                        session,
-                        bot,
-                        p,
-                        old_model=None,
-                        new_model=None,
-                        error=f"切换中断：{type(exc).__name__}",
-                        now=datetime.now(UTC),
+                if auto or evacuating:
+                    # 已经被看护收走（记过一条「作业中断」）的不再记。回滚之后原来的 bot 已过期：
+                    # 按作业里的员工编号重新取。
+                    lost = await session.scalar(
+                        select(Task.id).where(
+                            Task.id == ctx.task.id, Task.status.not_in(tasks.ACTIVE)
+                        )
                     )
+                    current_bot = await session.get(Bot, ctx.task.bot_id)
+                    if lost is None and current_bot is not None:
+                        await auto_switch_act.relay_done(
+                            session,
+                            current_bot,
+                            p,
+                            old_model=None,
+                            new_model=None,
+                            error=f"切换中断：{type(exc).__name__}",
+                            now=datetime.now(UTC),
+                            started_at=started_at,
+                        )
                 await session.commit()
                 raise
             else:
@@ -166,18 +219,17 @@ class RelaySwitchHandler:
                 ctx.log.info(
                     "relay_switch_done", new_relay=str(result.new_relay_id), model=result.new_model
                 )
-                if auto:
-                    # 不发回执：模型没变时使用者无感；模型变了的，各会话下一条回复末尾说一句。
-                    await auto_switch_act.relay_done(
-                        session,
-                        bot,
-                        p,
-                        old_model=result.old_model,
-                        new_model=result.new_model,
-                        error=None,
-                        now=datetime.now(UTC),
-                        rebind=result.rebind,
-                    )
+                if auto or evacuating:
+                    # 不发回执：模型没变时使用者无感；模型变了的，各会话下一条回复末尾说一句
+                    # （迁出节点的不说，见 relay_done）。
+                    record = {
+                        "old_model": result.old_model,
+                        "new_model": result.new_model,
+                        "error": None,
+                        "rebind": result.rebind,
+                    }
+                # 换好了：这位员工等额度而排着的消息不用等到原定时间了。
+                await tasks.wake_quota_waiters(session, bot_id=bot.id)
             if chat_id:
                 await outbox.add(
                     session,
@@ -191,9 +243,33 @@ class RelaySwitchHandler:
             if p.get("state_id"):
                 # 这轮卡片到此为止：状态留着只会让用户再点一次旧卡又排一个切换任务。
                 await interactions.remove(session, uuid.UUID(str(p["state_id"])))
-            await tasks.finish(
-                session, ctx.task.id, status="succeeded", result=outcome, bot_id=ctx.task.bot_id
+            # 只在任务还归这个 worker 时写终态：卡住期间被看护收走的（已按失败结束、记过一条
+            # 「作业中断」）不改回成功，也不再记第二条。
+            finished = await tasks.finish(
+                session,
+                ctx.task.id,
+                status="succeeded",
+                result=outcome,
+                bot_id=ctx.task.bot_id,
+                only_active=True,
             )
+            if not finished and outcome.get("ok"):
+                # 被看护当成进程没了收走之后，这个进程还是把切换做完了：绑定已经换了。任务终态与
+                # 自动切换记录都改成实际结果，换掉看护记的那条「作业中断」。
+                finished = await tasks.finish(
+                    session,
+                    ctx.task.id,
+                    status="succeeded",
+                    result=outcome,
+                    bot_id=ctx.task.bot_id,
+                    only_lost=True,
+                )
+                if finished and record is not None:
+                    await evacuate.drop_reaped(session, bot.id, p)
+            if finished and record is not None:
+                await auto_switch_act.relay_done(
+                    session, bot, p, now=datetime.now(UTC), started_at=started_at, **record
+                )
             await session.commit()
 
     async def _actor(

@@ -334,6 +334,36 @@ def test_init_and_prepare_remove_only_legacy_instruction_excludes(agent):
     assert exclude.read_text() == "cache/\n"
 
 
+def test_prepare_copies_claude_md_into_a_missing_agents_md(agent):
+    root = agent.root / "repo"
+    root.mkdir()
+    (root / "CLAUDE.md").write_text("# 说明\n")
+    agent.prepare_workspace(root)
+    assert (root / "AGENTS.md").read_text() == "# 说明\n"
+
+
+def test_prepare_does_not_wait_on_a_fifo_claude_md(agent):
+    import os
+
+    root = agent.root / "repo"
+    root.mkdir()
+    os.mkfifo(root / "CLAUDE.md")
+    # 换成管道的指令文件不读（读了会一直等写端）：不生成 AGENTS.md，照常返回。
+    agent.prepare_workspace(root)
+    assert not (root / "AGENTS.md").exists()
+
+
+def test_prepare_skips_an_oversized_claude_md(agent, monkeypatch):
+    from runtime_daemon import workspace
+
+    monkeypatch.setattr(workspace, "TEXT_LIMIT", 16)
+    root = agent.root / "repo"
+    root.mkdir()
+    (root / "CLAUDE.md").write_text("x" * 17)
+    agent.prepare_workspace(root)
+    assert not (root / "AGENTS.md").exists()
+
+
 def test_git_cancellation_stops_subprocess(agent, tmp_path, monkeypatch):
     import os
     import subprocess

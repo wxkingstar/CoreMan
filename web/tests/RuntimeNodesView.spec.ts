@@ -22,6 +22,7 @@ vi.mock('@/api/runtimeNodes', () => ({ runtimeNodes: {
   list: vi.fn(async () => [{ id: 'node1', name: 'AI Server', hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false,
     team_id: null, team_name: null, visibility: 'all', owner_id: null, owner_name: null, can_manage: true, root_edit_supported: true, capabilities: { claude: { installed: true, version: '2.1.310 (Claude Code)', login: 'ready', account: 'ops@example.com' }, codex: { installed: true, version: 'codex-cli 0.164.0', login: 'required' }, opencode: { installed: true, version: '1.19.5', login: 'ready', account: 'opencode-go' } }, backends: [] }]),
   links: vi.fn().mockResolvedValue([]), createLink: vi.fn().mockResolvedValue({ id: 'link1', command: 'curl -fsSL https://example.test/install | sh', expires_at: '2026-09-14T00:00:00Z' }), patch: vi.fn(), remove: vi.fn(), revokeLink: vi.fn(),
+  evacuate: vi.fn().mockResolvedValue({ node: { id: 'node1', name: 'AI Server' }, provider: null, dry_run: true, cross_backend: false, items: [], counts: {}, cross_only: 0, assistants: 0, left_behind: { sessions: 0, background_runs: 0 } }),
 } }))
 vi.mock('@/api/admin', () => ({ relays: { probe: vi.fn() }, teams: { list: vi.fn().mockResolvedValue([{ id: 'team1', slug: 'dev', name_zh: '研发', name_ja: null, name_en: null }]) }, catalog: { list: vi.fn().mockResolvedValue([]) } }))
 type EditVm = { editForm: { name: string; team_id: string | null }; editDialog: boolean; saveEdit: () => Promise<void> }
@@ -391,5 +392,28 @@ it('marks Claude runtimes that cannot keep background tasks as needing an upgrad
   const tags = wrapper.findAll('[data-test="background-upgrade"]')
   expect(tags).toHaveLength(1)
   expect(tags[0].text()).toContain('待升级：后台任务')
+  wrapper.unmount()
+})
+// 迁出员工与席位管理同一组角色；节点上没有员工时按钮是灰的。
+it('lets managers evacuate a runtime that has employees and opens the preview first', async () => {
+  const [node] = await vi.mocked(runtimeNodes.list)()
+  const busy = { ...node, backends: [{ id: 'relay1', model_provider: 'claude', bot_count: 2, effective_models: [] }] }
+  for (const [role, visible] of [['platform_admin', true], ['ai_committee', true], ['team_lead', false], ['member', false]] as const) {
+    vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...busy }] as never)
+    const wrapper = mountPage(role); await flushPromises()
+    expect(wrapper.find('[data-test="evacuate-runtime"]').exists()).toBe(visible)
+    wrapper.unmount()
+  }
+  // 没有员工绑在上面：不用迁。
+  let wrapper = mountPage('platform_admin'); await flushPromises()
+  expect(wrapper.get('[data-test="evacuate-runtime"]').attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...busy }] as never)
+  vi.mocked(runtimeNodes.evacuate).mockClear()
+  wrapper = mountPage('platform_admin'); await flushPromises()
+  await wrapper.get('[data-test="evacuate-runtime"]').trigger('click'); await flushPromises()
+  // 点开只是预览（dry_run），不排任何作业。
+  expect(runtimeNodes.evacuate).toHaveBeenCalledTimes(1)
+  expect(runtimeNodes.evacuate).toHaveBeenLastCalledWith('node1', { provider: null, cross_backend: false }, true)
   wrapper.unmount()
 })

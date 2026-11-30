@@ -55,12 +55,37 @@ export interface InstallInput {
   /** ca_pem：私有 CA 证书（PEM，≤64 KB）；留空时不传该键。 */
   options: { control_proxy?: string; environment?: string; proxy: string; ca_pem?: string; claude_path: string; codex_path: string; git_hosts: string[]; max_concurrent: number }
 }
+/** 迁出节点时一位员工的结论：planned 只在预览里出现，queued 是已经排了切换作业。 */
+export interface EvacuateItem {
+  bot_id: string; bot_key: string; bot_name: string; from_runtime: string
+  status: 'planned' | 'queued' | 'no_candidate' | 'skipped' | 'denied' | 'failed'
+  reason: string | null
+  target: { relay_id: string; runtime: string; provider: string; account: string; tier: number; lossy: boolean; capacity: string } | null
+  task_id: number | null
+}
+export interface EvacuateReport {
+  node: { id: string; name: string }; provider: string | null; dry_run: boolean
+  /** 这次是否允许把员工换到另一种 AI 上。 */
+  cross_backend: boolean
+  items: EvacuateItem[]; counts: Partial<Record<EvacuateItem['status'], number>>
+  /** 只因为没允许换到另一种 AI 而留在原处的员工数。 */
+  cross_only: number
+  /** 这台节点上不随迁出移动的个人助理个数。 */
+  assistants: number
+  /** 已经换到别处的员工留在这台节点上、没接过去的会话数与在跑的后台任务数（上限）。 */
+  left_behind: { sessions: number; background_runs: number }
+  /** 节点此刻是否在排空；旧版本的接口不报。 */
+  draining?: boolean
+}
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {
   list: () => call<RuntimeNode[]>(http.get(base)),
   /** team_id 传 null 表示改为公共池；不传表示不改团队。 */
   patch: (id: string, body: { name?: string; workspace_root?: string; team_id?: string | null; visibility?: Visibility; is_active?: boolean; draining?: boolean }) => call<null>(http.patch(`${base}/${id}`, body)),
   remove: (id: string) => call<null>(http.delete(`${base}/${id}`)),
+  /** 迁出节点上的 AI 员工：dryRun 只返回每位员工会换到哪，不改任何东西。员工多时要逐个校验、排作业，放宽超时。 */
+  evacuate: (id: string, body: { provider: string | null; cross_backend: boolean }, dryRun: boolean) =>
+    call<EvacuateReport>(http.post(`${base}/${id}/evacuate`, body, { params: dryRun ? { dry_run: true } : {}, timeout: 300000 })),
   createLink: (body: InstallInput) => call<InstallLink>(http.post(`${base}/install-links`, body)),
 }
 const seatBase = (node: string, provider: string) => `${base}/${node}/${provider}/seats`

@@ -16,8 +16,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import sealed
 from coreman.core.assistants.kinds import ORIGIN_KINDS
 from coreman.core.bus.notify import notify
-from coreman.core.db.models import Task
+from coreman.core.db.models import Bot, Task
+from coreman.core.logging import get_logger
 from coreman.core.observability.metrics import TASK_DURATION, after_commit
+
+log = get_logger(__name__)
+# 等运行时额度（或等换实例的作业）而放回队列的任务，载荷里带这个键，值是开始等的时间。
+QUOTA_WAIT_KEY = "quota_wait_since"
+# reaper 把处理进程没了的任务收走时记的错误码。
+LOST_ERROR_CODE = "worker_lost"
 
 # 认领语句只 RETURNING id，随后按主键取回 ORM 行。工作目录未就绪的员工不认领任务；切换作业例外，
 # 它本身就是让员工离开未就绪状态的途径（初始化失败、未分配运行时），被别的迁移占着时它自己会拒绝。
@@ -189,12 +196,15 @@ async def finish(
     error_code: str | None = None,
     error_message: str | None = None,
     only_active: bool = False,
+    only_lost: bool = False,
     bot_id: uuid.UUID | None = None,
 ) -> bool:
     """写终态；返回是否真的写进去了。
 
     `only_active=True` 时加 `status IN ACTIVE` 守卫：被 reaper 收割过的行不得再被原持有者
     改回 succeeded（守卫与 UPDATE 同一条语句，不存在读后写的窗口）。
+    `only_lost=True` 时只改被 reaper 当成进程没了收走的行（`failed` / `worker_lost`）：给事后发现
+    其实做完了的作业把终态改成实际结果用，别的终态（取消、失败）一律不动。
 
     Args:
         bot_id: 任务所属的机器人，封存 `result` 与 `error_message` 时用；没传且有这两样要写时
@@ -217,6 +227,8 @@ async def finish(
     stmt = update(Task).where(Task.id == task_id)
     if only_active:
         stmt = stmt.where(Task.status.in_(ACTIVE))
+    if only_lost:
+        stmt = stmt.where(Task.status == "failed", Task.error_code == LOST_ERROR_CODE)
     row = (
         await session.execute(
             stmt.values(
@@ -340,6 +352,46 @@ async def defer(session: AsyncSession, task_id: int, *, seconds: float) -> bool:
         return False
     await notify(session, "tasks_queued", {"lane": row[0], "bot_id": str(row[1])})
     return True
+
+
+async def wake_quota_waiters(
+    session: AsyncSession, *, bot_id: uuid.UUID | None = None, relay_id: uuid.UUID | None = None
+) -> int:
+    """员工换了账号（整机换席位、换运行时）之后，把它等额度而放回队列的任务提前到现在；返回
+    提前了几条。`bot_id` 是这一位员工的，`relay_id` 是绑在这个实例上的所有员工的，二选一。
+
+    只动还没到时间的排队任务。再认领时照常先看额度：还是没有就接着等，不会再告诉使用者一次。
+    个人助理的任务载荷是封存的，这个键不在明文里，筛不到——它们照旧等到原定时间。
+    在保存点里做，出错只记日志、返回 0：没提前只是多等一会儿，不能让调用方已经做完的切换回滚。
+    提交由调用方做。
+    """
+    owner = (
+        Task.bot_id == bot_id
+        if bot_id is not None
+        else Task.bot_id.in_(select(Bot.id).where(Bot.relay_server_id == relay_id))
+    )
+    try:
+        async with session.begin_nested():
+            rows = (
+                await session.execute(
+                    update(Task)
+                    .where(
+                        owner,
+                        Task.status == "queued",
+                        Task.run_after > func.now(),
+                        Task.payload.has_key(QUOTA_WAIT_KEY),
+                    )
+                    .values(run_after=func.now())
+                    .returning(Task.lane, Task.bot_id)
+                    .execution_options(synchronize_session=False)
+                )
+            ).all()
+            for lane, owner_id in {(row[0], row[1]) for row in rows}:
+                await notify(session, "tasks_queued", {"lane": lane, "bot_id": str(owner_id)})
+    except Exception:  # noqa: BLE001 见上：没提前也只是多等一会儿
+        log.warning("quota_waiters_not_woken", exc_info=True)
+        return 0
+    return len(rows)
 
 
 async def has_newer(

@@ -26,6 +26,8 @@ from coreman.core.api_tasks import uploads as api_task_uploads
 from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
 from coreman.core.assistants import access_log, platform_turns, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
+from coreman.core.bots import evacuate
+from coreman.core.bots.auto_switch import EVACUATE_ORIGIN
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
@@ -81,7 +83,7 @@ AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
 RETENTION_BATCH = 1000
 RETENTION_MAX_BATCHES = 20
 TERMINAL_TASK_STATUSES = ("succeeded", "failed", "cancelled", "timed_out")
-LOST_ERROR_CODE = "worker_lost"
+LOST_ERROR_CODE = tasks.LOST_ERROR_CODE
 LOST_ERROR_MESSAGE = "worker 心跳超时"
 # 任务结束这么久了对话记录还在进行中，才由巡检按任务终态结掉（见 close_abandoned_turns）。
 ABANDONED_TURN_GRACE_SECONDS = 120
@@ -152,11 +154,14 @@ async def reap_lost_tasks(
             "systems_batch_run",
         } and not (
             task.kind == "relay_switch"
-            # 平台自己排的切换同样不是对话轮次：不补对话记录，也不往聊天里发「进程没了」。
-            and (task.payload or {}).get("origin") in ("admin", "auto")
+            # 平台自己排的切换、迁出节点排的同样不是对话轮次：不补对话记录，也不往聊天里发
+            # 「进程没了」。
+            and (task.payload or {}).get("origin") in ("admin", "auto", EVACUATE_ORIGIN)
         )
         entry = _lost_entry(task, stream, bot, now) if turn else None
         task_id = task.id
+        # 同上：finish 之后再读要多打一次 SELECT。
+        payload, started_at = dict(task.payload or {}), task.started_at
         await tasks.finish(
             session,
             task.id,
@@ -171,9 +176,20 @@ async def reap_lost_tasks(
                 session,
                 task.bot_id,
                 "切换中断，原绑定已保留，请重试",
-                # 断掉的是会做预同步的作业（管理台发起的）才换掉预同步的进度。
-                presync=(task.payload or {}).get("origin") == "admin",
+                # 断掉的是会做预同步的作业（管理台发起的、迁出节点的）才换掉预同步的进度。
+                presync=(task.payload or {}).get("origin") in ("admin", EVACUATE_ORIGIN),
             )
+            if bot is not None:
+                # 迁出节点排的作业也记一条结论：一次迁出的记录条数等于排上的作业数。
+                await evacuate.closed_early(
+                    session,
+                    bot,
+                    payload,
+                    error=evacuate.REAPED,
+                    skipped=False,
+                    now=now,
+                    started_at=started_at,
+                )
         if task.kind == "choice_submit":
             try:
                 state_id = uuid.UUID(str(task.payload.get("state_id")))

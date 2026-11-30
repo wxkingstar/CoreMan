@@ -6784,3 +6784,64 @@ async def test_a_venv_whose_interpreter_the_nodes_do_not_know_is_never_carried(
     moved = tmp_path / "destination" / bot.bot_key
     assert (moved / "web/node_modules/left-pad/index.js").exists()
     assert not (moved / "api/.venv").exists()
+
+
+async def test_preview_says_which_tier_it_is_and_how_sessions_continue(
+    app, client, db_session, monkeypatch
+):
+    """预检：这次切换属于候选分层里的哪一层，各会话换过去之后预计怎么接上（只看库里的状态）。"""
+    from pydantic import SecretStr
+
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.db.models import ChatSession
+
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    target = await add_node_relay(db_session, name="target")
+    codex = await add_node_relay(db_session, name="other", provider="codex")
+    db_session.add(
+        ChatSession(
+            bot_id=bot.id, session_key="zs", relay_session_id=uuid.uuid4(), backend="claude"
+        )
+    )
+    await db_session.commit()
+    seen: list[str] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        assert operation in agent_client.OPERATIONS, operation
+        seen.append(operation)
+        if operation == "ping":
+            return {"success": True, "workspace_protocol": 1}
+        if operation == "workspace-info":
+            return {"success": True, "exists": False, "empty": True, "owned": False}
+        raise AssertionError(operation)
+
+    monkeypatch.setattr(agent_client, "call_agent", call)
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+
+    async def preview(relay):
+        response = await client.post(
+            f"/api/admin/bots/{bot.id}/workspace/switch-preview",
+            json={"relay_server_id": str(relay.id)},
+        )
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    # 同一种 AI、另一台节点上的空目录：第 3 层，会话文件预计跟着搬过去。
+    data = await preview(target)
+    assert data["tier"] == 3
+    assert data["sessions"] == {"native": 1, "summary": 0, "text": 0}
+    # 这两项只看库里的状态，没有为它们多连节点：目标一次 ping、一次目录信息，原运行时一次 ping。
+    assert seen == ["ping", "workspace-info", "ping"]
+    # 另一种 AI：第 5 层，会话换新；没配摘要模型时首轮带对话原文，配了预计带接续摘要。
+    data = await preview(codex)
+    assert data["tier"] == 5
+    assert data["sessions"] == {"native": 0, "summary": 0, "text": 1}
+    cfg = app.state.settings
+    cfg.handoff_summary_base_url = "https://llm.example.com/v1"
+    cfg.handoff_summary_model = "demo-model"
+    cfg.handoff_summary_api_key = SecretStr("k")
+    assert (await preview(codex))["sessions"] == {"native": 0, "summary": 1, "text": 0}
+    # 预检不改任何东西。
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == old.id

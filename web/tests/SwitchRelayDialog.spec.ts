@@ -394,4 +394,48 @@ describe('SwitchRelayDialog', () => {
       for (const locale of ['zh', 'en'] as const) expect(i18n.global.t(`workspaceFiles.${key}`, {}, { locale })).toMatch(locale === 'zh' ? /预计/ : /expect/i)
     }
   })
+
+  // 预检：说明这次切换属于哪一层，以及还在有效期内的会话换过去之后预计怎么接上。
+  it('says which tier the switch is and how the sessions are expected to continue', async () => {
+    const open = async (extra: Record<string, unknown>) => {
+      vi.mocked(workspace.preview).mockClear().mockResolvedValueOnce({ ...fresh, ...extra } as never)
+      const wrapper = mount(SwitchRelayDialog, {
+        props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/home/ai/project' } as never, visible: true },
+        global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+      })
+      await flushPromises()
+      await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
+      await flushPromises()
+      return wrapper
+    }
+    const note = () => document.querySelector('[data-test="switch-outlook"]')
+    let wrapper = await open({ tier: 5, sessions: { native: 0, summary: 2, text: 1 } })
+    expect(note()!.textContent).toContain(i18n.global.t('autoSwitch.tiers.5'))
+    expect(note()!.textContent).toContain(i18n.global.t('autoSwitch.preview.tierDetail.5'))
+    expect(note()!.textContent).toContain(i18n.global.t('autoSwitch.preview.sessions.summary', { n: 2 }))
+    expect(note()!.textContent).toContain(i18n.global.t('autoSwitch.preview.sessions.text', { n: 1 }))
+    // 个数为 0 的不提。
+    expect(note()!.textContent).not.toContain(i18n.global.t('autoSwitch.preview.sessions.native', { n: 0 }))
+    expect(note()!.querySelector('.el-alert__description')).not.toBeNull()
+    wrapper.unmount()
+    document.body.innerHTML = ''
+    // 没有还在有效期内的会话、个人助理（不估会话）：只说属于哪一层。
+    for (const sessions of [{ native: 0, summary: 0, text: 0 }, null]) {
+      wrapper = await open({ tier: 3, sessions })
+      expect(note()!.textContent).toContain(i18n.global.t('autoSwitch.tiers.3'))
+      expect(note()!.querySelector('.el-alert__description')).toBeNull()
+      wrapper.unmount()
+      document.body.innerHTML = ''
+    }
+    // 同一个实例（没有层）、升级前的服务端（不返回这两项）：不显示这一条。
+    for (const extra of [{ tier: null, sessions: { native: 1, summary: 0, text: 0 } }, {}]) {
+      wrapper = await open(extra)
+      expect(note()).toBeNull()
+      wrapper.unmount()
+      document.body.innerHTML = ''
+    }
+    // 会话怎么接上是估的：文案里说明是预计。
+    expect(i18n.global.t('autoSwitch.preview.sessionsNote', { parts: '' }, { locale: 'zh' })).toMatch(/预计/)
+    expect(i18n.global.t('autoSwitch.preview.sessionsNote', { parts: '' }, { locale: 'en' })).toMatch(/estimate/i)
+  })
 })

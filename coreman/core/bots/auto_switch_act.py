@@ -76,6 +76,8 @@ TURN_BUDGET_SECONDS = 60.0
 FLAP_WINDOW = timedelta(minutes=10)
 # 同一次事件里别的员工刚被换去、或正要换去的实例往后排：看这么久之内的。
 HERD_WINDOW = timedelta(minutes=10)
+# 平台替员工挑目标的切换作业：额度用完时自动排的，和管理员迁出节点时排的。
+PLACED_ORIGINS = ("auto", auto_switch.EVACUATE_ORIGIN)
 
 
 @dataclass(frozen=True)
@@ -151,8 +153,9 @@ async def _seat_just_switched(session: AsyncSession, relay_id: uuid.UUID, now: d
 
 
 async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
-    """各实例上「平台正要换来」和「刚换来」的员工数：排队或进行中的自动切换作业，加上
-    `HERD_WINDOW` 之内换成的。绑定数要等作业做完才变，一个账号用完时它上面的员工会同时来挑。"""
+    """各实例上「平台正要换来」和「刚换来」的员工数：排队或进行中的、由平台挑目标的切换作业
+    （自动切换与迁出节点），加上 `HERD_WINDOW` 之内换成的。绑定数要等作业做完才变，一个账号
+    用完、或一台节点迁出时，上面的员工会同时来挑。"""
     counts: Counter[uuid.UUID] = Counter()
     target = Task.payload["target_relay_server_id"].astext
     queued = await session.execute(
@@ -160,7 +163,7 @@ async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
         .where(
             Task.kind == "relay_switch",
             Task.status.in_(tasks.OPEN),
-            Task.payload["origin"].astext == "auto",
+            Task.payload["origin"].astext.in_(PLACED_ORIGINS),
         )
         .group_by(target)
     )
@@ -188,20 +191,27 @@ def _target(kind: str | None, relay_id: uuid.UUID | None, seat_id: str | None) -
     return (kind, relay_id, seat_id)
 
 
-async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
-    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
-    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+async def tried_targets(
+    session: AsyncSession, bot_id: uuid.UUID, now: datetime
+) -> set[tuple[Any, ...]]:
+    """这位员工在 `RETRY_AFTER` 之内失败过或被跳过的候选，每个是（kind，实例，席位）。"""
     rows = await session.execute(
         select(
             AutoSwitchEvent.kind, AutoSwitchEvent.target_relay_id, AutoSwitchEvent.target_seat_id
         ).where(
-            AutoSwitchEvent.bot_id == bot.id,
+            AutoSwitchEvent.bot_id == bot_id,
             AutoSwitchEvent.outcome.in_(("failed", "skipped")),
             AutoSwitchEvent.kind.is_not(None),
             AutoSwitchEvent.created_at > now - RETRY_AFTER,
         )
     )
-    tried = {_target(*row) for row in rows}
+    return {_target(*row) for row in rows}
+
+
+async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
+    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
+    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+    tried = await tried_targets(session, bot.id, now)
     plan = [
         c
         for c in await auto_switch.plan_switch(session, bot, now)
@@ -614,6 +624,8 @@ async def _try_rebind(
                         await sessions.mark_switch_notice(session, bot.id, new_model)
             except Exception:  # noqa: BLE001 记录出错不能让已经做完的改绑回滚
                 log.warning("auto_switch_result_not_recorded", bot_id=str(bot_id), exc_info=True)
+            # 换好了：这位员工等额度而排着的别的消息不用等到原定时间了。
+            await tasks.wake_quota_waiters(session, bot_id=bot_id)
             await session.commit()
     except (_Skip, SwitchError, AgentError, ApiError, TimeoutError, DBAPIError) as exc:
         message = exc.message if isinstance(exc, SwitchError) else str(exc)
@@ -674,6 +686,12 @@ async def recheck(
         info.get("hit") and current.seat_id == source.get("seat_id")
     ):
         raise Superseded("当前账号已有余量，不用换了")
+    await recheck_target(session, payload, now)
+
+
+async def recheck_target(session: AsyncSession, payload: dict[str, Any], now: datetime) -> None:
+    """切换作业开始执行时看目标还能不能去：目标实例所在节点离线、在下线，目标实例状态异常，
+    或它当前席位的账号此刻已经用完，都抛 `Superseded`。自动切换与迁出节点的作业共用。"""
     try:
         target_id = uuid.UUID(str(payload.get("target_relay_server_id")))
     except ValueError:
@@ -702,10 +720,14 @@ async def relay_done(
     now: datetime,
     skipped: bool = False,
     rebind: bool = False,
+    started_at: datetime | None = None,
 ) -> None:
     """自动排的切换作业有了结论：记一条 `switched`、`failed` 或 `skipped`。换完之后员工用的模型
     变了（换了底座，或目标实例不提供原来的模型）的，给它的每个会话记下「下一条回复末尾说一句
-    换成了哪个模型」。提交由调用方（切换作业的处理器）做；这里出错只记日志，不影响切换本身。"""
+    换成了哪个模型」。提交由调用方（切换作业的处理器）做；这里出错只记日志，不影响切换本身。
+
+    耗时从排作业的时候算起；给了 `started_at`（迁出节点的作业：可能排了几个小时）就从作业真正
+    开始做的时候算起。"""
     info: dict[str, Any] = payload.get("auto") or {}
     try:
         candidate = Candidate.from_json(info["candidate"])
@@ -727,7 +749,7 @@ async def relay_done(
                 outcome=outcome,
                 now=now,
                 chosen=candidate,
-                duration_ms=int((now - queued_at).total_seconds() * 1000),
+                duration_ms=int((now - (started_at or queued_at)).total_seconds() * 1000),
                 error=error,
                 detail={
                     "candidates_at_decision": info.get("candidates"),
@@ -736,7 +758,13 @@ async def relay_done(
                     **({"rebind": True} if rebind else {}),
                 },
             )
-            if error is None and new_model and new_model != old_model:
+            # 迁出节点换了模型的不记这句：那句话说的是「额度原因」，迁出不是。
+            if (
+                error is None
+                and new_model
+                and new_model != old_model
+                and info.get("trigger") != auto_switch.EVACUATE_TRIGGER
+            ):
                 await sessions.mark_switch_notice(session, bot.id, new_model)
     except Exception:  # noqa: BLE001 记录出错不能让已经做完的切换回滚
         log.warning("auto_switch_result_not_recorded", bot_id=str(bot.id), exc_info=True)

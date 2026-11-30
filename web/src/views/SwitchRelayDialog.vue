@@ -37,6 +37,18 @@ let unmounted = false
 const activeTasks = computed(() => Object.entries(preview.value?.active_tasks ?? {}).map(([kind, n]) => `${kind} ${n}`).join('、'))
 const targetUnhealthy = computed(() => !!preview.value?.target_health && ['down', 'auth_fail', 'timeout'].includes(preview.value.target_health))
 const reauthorize = computed(() => (preview.value?.reauthorize ?? []).map((item) => item.name).join('、'))
+/** 这次切换属于候选分层里的哪一层（2～5）；同一个实例、旧服务端没有这一项时为空。 */
+const tierNote = computed(() => {
+  const tier = preview.value?.tier
+  return tier ? t('autoSwitch.preview.tier', { n: tier, name: t(`autoSwitch.tiers.${tier}`), detail: t(`autoSwitch.preview.tierDetail.${tier}`) }) : ''
+})
+/** 有效期内的各个会话换过去之后预计怎么接上（服务端按当前状态估的）；没有会话、个人助理时为空。 */
+const sessionsNote = computed(() => {
+  const counts = preview.value?.sessions
+  if (!counts) return ''
+  const parts = (['native', 'summary', 'text'] as const).filter(key => counts[key] > 0).map(key => t(`autoSwitch.preview.sessions.${key}`, { n: counts[key] }))
+  return parts.length ? t('autoSwitch.preview.sessionsNote', { parts: parts.join(t('autoSwitch.preview.separator')) }) : ''
+})
 const moving = computed(() => !!targetId.value && (targetId.value !== props.bot.relay_server_id || targetDirectory.value !== props.bot.working_dir))
 // 使用已有目录：本员工的，或没有任何员工认领（如另一套机器人系统在用的目录，直接接管）。
 // 复制当前文件会整体覆盖目标目录，但不能覆盖其他员工的目录。
@@ -428,6 +440,14 @@ defineExpose({ pick, confirm, checkTarget })
             type="info"
             :closable="false"
             data-test="switch-env"
+          />
+          <el-alert
+            v-if="tierNote"
+            :title="tierNote"
+            :description="sessionsNote || undefined"
+            type="info"
+            :closable="false"
+            data-test="switch-outlook"
           />
           <el-alert
             v-if="preview.rebind"

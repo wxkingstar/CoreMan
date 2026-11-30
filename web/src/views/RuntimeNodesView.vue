@@ -15,6 +15,7 @@ import RuntimeTelemetry from '@/components/RuntimeTelemetry.vue'
 import { quotaWindows as observedQuotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import CatalogPanel from '@/views/CatalogPanel.vue'
 import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
+import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS } from '@/utils/models'
 const { t } = useI18n()
@@ -26,6 +27,10 @@ const anyManaged = computed(() => canManage.value || nodes.value.some(n => n.can
 const visibilityOptions = computed<Visibility[]>(() => canManage.value ? ['all', 'private', 'admins'] : ['all', 'private'])
 const seatNodeId = ref('')
 const seatNode = computed(() => nodes.value.find(n => n.id === seatNodeId.value))
+/** 正在迁出员工的节点（打开迁出对话框）。 */
+const evacuateNodeId = ref('')
+const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeId.value))
+const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
 const nodes = ref<RuntimeNode[]>([])
 const teamList = ref<TeamOut[]>([])
 const query = ref('')
@@ -521,7 +526,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             <el-table-column
               v-if="anyManaged"
               :label="t('common.actions')"
-              min-width="290"
+              min-width="350"
             >
               <template #default="{ row }: { row: RuntimeNode }">
                 <div
@@ -544,6 +549,16 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                     @click="seatNodeId = row.id"
                   >
                     {{ t('runtimeSeats.manage') }}
+                  </el-button>
+                  <el-button
+                    v-if="canManage"
+                    text
+                    type="primary"
+                    :disabled="!boundBots(row)"
+                    data-test="evacuate-runtime"
+                    @click="evacuateNodeId = row.id"
+                  >
+                    {{ t('autoSwitch.evacuate.action') }}
                   </el-button>
                   <el-switch
                     :model-value="row.is_active"
@@ -587,6 +602,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
       :node="seatNode"
       :visible="!!seatNode"
       @update:visible="seatNodeId = $event ? seatNodeId : ''"
+      @changed="refresh(true)"
+    />
+    <RuntimeEvacuateDialog
+      v-if="evacuateNode"
+      :node="evacuateNode"
+      :visible="!!evacuateNode"
+      @update:visible="evacuateNodeId = $event ? evacuateNodeId : ''"
       @changed="refresh(true)"
     />
     <el-dialog

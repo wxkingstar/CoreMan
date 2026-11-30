@@ -277,6 +277,9 @@ async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkey
     assert "换过去之后预计要在目标节点的 CLI 里重新授权：docs" in out
     # 环境跟着走没打开：不提依赖目录。
     assert "依赖目录" not in out
+    # 预检里说明这次切换属于哪一层、各会话预计怎么接上（同一种 AI 的另一台节点，还没有会话）。
+    assert "第 3 层：同一种 AI，另一份存储（要搬文件）" in out
+    assert "会话预计怎么接上" in out
     await db_session.refresh(bot)
     assert bot.relay_server_id != target.id
     # 同一运行时只换模型：不预览目录，同样要 --yes 才执行

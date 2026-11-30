@@ -19,7 +19,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
-from coreman.core.bots import auto_switch_act
+from coreman.core.bots import auto_switch_act, evacuate
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import liveness, sessions, tool_trace
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE, countdown, strip_rate_limit_notice
@@ -37,9 +37,11 @@ CONTINUE_KEY = queued_batch.CONTINUE_KEY
 # 这条消息在开轮前已经引发过几次切换。
 SWITCHES_KEY = "auto_switches"
 # 这条消息从什么时候开始等（等换实例的作业或等额度，ISO 时间）：最长等 `auto_switch_act.WAIT_MAX`。
-WAIT_SINCE_KEY = "quota_wait_since"
+WAIT_SINCE_KEY = tasks.QUOTA_WAIT_KEY
 # 这条消息已经被告知在等额度：每条消息只说一次。
 WAIT_TOLD_KEY = "quota_wait_told"
+# 这条消息已经被告知在等迁出节点的作业把员工搬走：每条消息只说一次。
+EVACUATE_TOLD_KEY = "evacuate_wait_told"
 # 这条消息为等额度、等换实例被放回队列过几次：每次再认领都会让 attempts 加一，会话忙时的重试
 # 次数（`handler._session_busy`）要把这些扣掉。
 DEFERRALS_KEY = "capacity_deferrals"
@@ -184,6 +186,7 @@ class CapacityStage(ChatStageBase):
         # 等的是平台的事：再认领时不按「等太久」问一次还要不要处理。
         patch: dict[str, Any] = {"queued_migrating": True, WAIT_SINCE_KEY: since.isoformat()}
         tell = False
+        moving: str | None = None
         try:
             if now - since > auto_switch_act.WAIT_MAX:
                 await self._wait_expired(ctx, intake)
@@ -191,6 +194,13 @@ class CapacityStage(ChatStageBase):
             if act.kind == "relay":
                 seconds = auto_switch_act.RELAY_WAIT_SECONDS
                 patch[SWITCHES_KEY] = switches + (1 if act.started else 0)
+                if not payload.get(EVACUATE_TOLD_KEY):
+                    # 等的是管理员迁出节点时排的作业：它排在同一台节点别的员工后面，可能要等很久。
+                    # 照旧排着等（节点上的目录操作一个一个做），告诉发消息的人一次。
+                    async with ctx.session_factory() as session:
+                        if await evacuate.queued_for(session, intake.bot.id):
+                            moving = msg("auto_switch_waiting_evacuation", ctx.locale)
+                            patch[EVACUATE_TOLD_KEY] = True
             else:
                 assert act.resume_at is not None
                 seconds = (act.resume_at - now).total_seconds()
@@ -213,6 +223,10 @@ class CapacityStage(ChatStageBase):
                         error_code=ctx.cancel_reason or "cancelled",
                         only_active=True,
                     )
+                    await session.commit()
+            elif moving is not None:
+                async with ctx.session_factory() as session:
+                    await self._say_waiting(session, ctx, intake, moving)
                     await session.commit()
             elif tell:
                 # 再认领时载荷已记着说过，不重复。知道恢复时间就说时间：同一次事件里别的轮次
@@ -330,6 +344,7 @@ class CapacityStage(ChatStageBase):
                                 payload,
                                 WAIT_SINCE_KEY,
                                 WAIT_TOLD_KEY,
+                                EVACUATE_TOLD_KEY,
                                 DEFERRALS_KEY,
                                 SWITCHES_KEY,
                                 *QUEUE_STATE_KEYS,

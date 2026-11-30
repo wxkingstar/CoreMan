@@ -608,3 +608,25 @@ async def test_manual_switch_is_refused_while_another_switch_is_in_flight(
     response = await client.post(f"{base(node)}/{SEAT}/activate")
     assert response.status_code == 200, response.text
     assert [name for name, _ in calls] == ["seat-activate"]
+
+
+async def test_switching_seats_wakes_messages_parked_for_quota(client, db_session, monkeypatch):
+    from coreman.core.db.models import Bot
+    from tests.integration.evacuate_helpers import due, parked
+
+    node, relay = await prepare(client, db_session)
+    fake_node(monkeypatch)
+    bot = await db_session.scalar(select(Bot).where(Bot.relay_server_id == relay.id))
+    waiting = await parked(db_session, bot)
+    later = await parked(db_session, bot, waiting=False)
+
+    # 换到本来就在用的席位：什么都没变，不提前。
+    same = await client.post(f"{base(node)}/default/activate")
+    assert same.status_code == 200, same.text
+    assert not await due(db_session, waiting)
+
+    switched = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert switched.status_code == 200, switched.text
+    # 换了账号：等额度的那条不用等到原定时间了；本来就定在以后的不动。
+    assert await due(db_session, waiting)
+    assert not await due(db_session, later)

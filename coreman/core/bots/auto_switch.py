@@ -49,6 +49,10 @@ PLAN_KEPT = 20
 # 不自动换席位的 AI：Antigravity 换席位是对调正在跑的对话也在用的令牌文件，跑着的 agy 会不会
 # 把刷新的令牌写回去还没实测，自动切换偏偏在有对话时发生；它的员工只换到别的实例。
 NO_AUTO_SEAT_PROVIDERS = frozenset({"antigravity"})
+# 管理员迁出一台节点上的全部员工（见 core/bots/evacuate.py）：切换作业载荷里的 origin，
+# 以及记录里的 trigger。
+EVACUATE_ORIGIN = "evacuate"
+EVACUATE_TRIGGER = "manual_evacuate"
 
 
 async def mode(store: SettingsStore) -> str:
@@ -169,6 +173,7 @@ async def plan_switch(
     setting: Setting | None = None,
     actor: User | None = None,
     exhausted: bool = False,
+    same_account: bool = False,
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
@@ -183,7 +188,8 @@ async def plan_switch(
     也不再只剩席位。不给（无人值守）就按员工创建人的身份过，而且创建人一律按普通成员算
     （`member_can_use`）：没有人在场确认，管理者身份带来的「仅管理员可见」和别的团队的实例
     都不去。`exhausted=True` 时账号已用完的也列出来（排在各层最后，带预计恢复时间），用来算
-    「都没余量时等到什么时候」。
+    「都没余量时等到什么时候」。`same_account=True`（迁出节点时）别的实例上与当前账号相同的
+    也列出来：那时换机不是因为账号用完，另一台机器上的同一个账号照样能用。
     """
     if not plannable(bot):
         return []
@@ -293,7 +299,12 @@ async def plan_switch(
         )
         if room.state == "exhausted" and not exhausted:
             continue
-        if current_account and relay.model_provider == provider and ref.account == current_account:
+        if (
+            not same_account
+            and current_account
+            and relay.model_provider == provider
+            and ref.account == current_account
+        ):
             continue
         # 助理只能去助理池或所有者本人的私有运行时；普通员工不能进助理的节点。
         problem = (

@@ -71,6 +71,8 @@ coreman bots delete sales_bot --yes
 ```bash
 coreman bots auto-switch-log                                  # 最新的在前，默认 50 条
 coreman bots auto-switch-log --bot sales_bot --outcome observed --since 2026-01-01T00:00:00Z
+coreman bots auto-switch-log --trigger manual_evacuate --until 2026-01-02T00:00:00Z
+coreman bots auto-switch-log --gates                        # 档位与相关开关此刻的状态
 ```
 
 每行是一次决定：时间、员工、原因、从哪个运行时与席位、会换到（或已换到）第几层的哪里、结果。见 `docs/features/runtime-auto-switch.md`。
@@ -398,6 +400,8 @@ coreman runtimes set node-1 --active off           # 停用：同时取消节点
 coreman runtimes set node-1 --team sales           # 分配给团队；--team "" 改回公共池
 coreman runtimes set node-1 --workspace-root /data/ai   # 节点在线且没有 AI 员工在用时才能改，由节点确认后生效
 coreman runtimes delete node-1 --yes               # 仍有 AI 员工使用（含迁移目标）时拒绝
+coreman runtimes evacuate node-1 --dry-run         # 只看每位 AI 员工会换到哪个节点，什么都不改
+coreman runtimes evacuate node-1 --yes             # 给每位员工排一个切换作业；--provider claude 只迁一种 AI
 
 coreman runtimes link-create --name laptop --visibility private
 coreman runtimes link-create --proxy http://proxy.example.com:3128 --git-host git.example.com --ca-file ca.pem
@@ -406,6 +410,8 @@ coreman runtimes link-revoke 3f2a
 ```
 
 `link-create` 打印一行安装命令，在要注册的主机上执行即可；链接 24 小时内有效，只能用一次。
+
+`evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
 
 ### 席位
 

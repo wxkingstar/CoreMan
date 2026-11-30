@@ -73,6 +73,8 @@ class TaskContext:
     # 这一轮挂了本人的飞书或企业微信个人工具（不管调没调）：对话记录的工具轨迹上记一个记号，
     # 这样的会话不写接续摘要。
     personal_tools_turn: bool = False
+    # 开流时节点上这种 AI 的当前席位：节点不在流里报席位时，撞限按它记到账号上。
+    dispatch_seat_id: str | None = None
     # 这一轮已经判断过是不是单人群（`chat.solo.apply`）：入站阶段判断过，开流前不再问一次飞书。
     solo_checked: bool = False
     # 各能力写给本轮块的状态（授权状态、已保存的凭证、续接阶段等），一条一段。会变的内容只能

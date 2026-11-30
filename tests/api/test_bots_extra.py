@@ -547,3 +547,30 @@ async def test_assistant_view_shows_effective_auto_switch_and_locks_it(
     assert view["auto_switch"] == "seat_only" and view["auto_switch_locked"] is True
     await db_session.refresh(row)
     assert row.auto_switch == "on"
+
+
+async def test_switching_in_the_request_wakes_messages_parked_for_quota(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from tests.integration.evacuate_helpers import due, parked
+
+    created, ids, _ = await _setup(client, db_session)
+    bot = await db_session.get(Bot, uuid.UUID(str(created["id"])))
+    assert bot is not None
+    waiting = await parked(db_session, bot)
+    # 只换模型：账号没变，不提前。
+    r = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-5"},
+        headers={"If-Match": f'"{created["version"]}"'},
+    )
+    assert r.status_code == 200, r.text
+    assert not await due(db_session, waiting)
+
+    r = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": ids["codex01"]},
+        headers={"If-Match": f'"{r.json()["data"]["bot"]["version"]}"'},
+    )
+    assert r.status_code == 200, r.text
+    assert await due(db_session, waiting)

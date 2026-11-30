@@ -134,6 +134,9 @@ COLUMN_REFERENCES = {
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
     # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
     "coreman/core/bots/auto_switch_act.py": 2,
+    # 同一台节点迁出的作业排队、某位员工有没有排着的迁出作业：只按明文载荷键 evacuate_node 筛
+    # relay_switch 作业；个人助理不迁出
+    "coreman/core/bots/evacuate.py": 2,
     # 取消群承接任务：按明文载荷键 api_task_id 找群主会话里它的续接轮；群承接不用于个人助理
     "coreman/core/api_tasks/control.py": 1,
     # 群承接任务的写操作：按明文载荷键 api_task_id 筛群主会话里的轮次；群承接不用于个人助理
@@ -148,7 +151,9 @@ COLUMN_REFERENCES = {
     "coreman/core/assistants/digest.py": 2,
     "coreman/core/assistants/notes.py": 1,  # 列索引时 defer 掉正文，不读它
     "coreman/core/assistants/transcripts.py": 1,  # 上传时 defer 掉旧的转录，不读它
-    "coreman/core/bus/tasks.py": 3,  # 明文键 serialize_session、stale_hold
+    # 明文键 serialize_session、stale_hold；提前等额度的任务按 quota_wait_since 筛：只有普通员工的
+    # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间
+    "coreman/core/bus/tasks.py": 4,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段
     "coreman/core/chat/background_runs.py": 4,
@@ -245,7 +250,8 @@ WRITE_STATEMENTS = {
     "coreman/core/assistants/watch_inbox.py": 5,
     "coreman/core/bus/outbox.py": 8,  # add 封存载荷；其余只写状态与 last_error
     "coreman/core/bus/streams.py": 6,  # update_state / complete 封存；其余只写元数据
-    "coreman/core/bus/tasks.py": 6,  # enqueue / finish 封存；其余只写状态
+    # enqueue / finish 封存；其余只写状态，或把等额度的任务的 run_after 提前
+    "coreman/core/bus/tasks.py": 7,
     # 交互状态：open_state 经 ORM 新建（flush 钩子封存）、patch_state 两条（助理的封存后写回）；
     # 其余只写状态
     "coreman/core/chat/interactions.py": 5,

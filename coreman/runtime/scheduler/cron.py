@@ -98,6 +98,12 @@ async def run_tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> 
                 # 保留强制运行请求，活动任务结束后执行；常规时钟推进防积压。
                 if job.next_run_at is not None and job.next_run_at <= now:
                     job.next_run_at = next_run(job.cron_expression, job.timezone, now)
+                    if running.status == "queued" and tasks.QUOTA_WAIT_KEY in (
+                        running.payload or {}
+                    ):
+                        # 上一次在等运行时额度（最长 7 天）：额度回来只补跑那一次，期间到点的
+                        # 不逐次记「跳过」，免得频繁的任务把执行记录刷满。
+                        continue
                     session.add(
                         CronRun(
                             cron_job_id=job.id,

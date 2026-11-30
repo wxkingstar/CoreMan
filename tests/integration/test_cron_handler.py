@@ -490,7 +490,13 @@ async def test_cron_run_waits_for_quota_instead_of_failing_when_auto_switch_is_o
     assert event.resume_at is not None and event.from_account == "a@example.com"
     # 等待期间到点的下一次按「上一次还在执行」跳过：恢复后只补跑这一次。
     assert await run_tick(factory, now + timedelta(minutes=1)) == 0
+    assert await run_tick(factory, now + timedelta(minutes=2)) == 0
     assert len((await db_session.scalars(select(Task))).all()) == 1
+    # 等额度期间到点的几次不逐次记「跳过」：执行记录只有这一次。
+    runs = (await db_session.scalars(select(CronRun))).all()
+    assert [r.task_id for r in runs] == [task.id]
+    clock = await db_session.get(type(row), row.id, populate_existing=True)
+    assert clock is not None and clock.next_run_at > now + timedelta(minutes=2)
     account = await db_session.get(RuntimeAccount, ("claude", "a@example.com"))
     assert account is not None
     account.exhausted_until = None
@@ -505,8 +511,12 @@ async def test_cron_run_waits_for_quota_instead_of_failing_when_auto_switch_is_o
 
 
 async def test_cron_run_is_not_held_back_when_auto_switch_only_observes(
-    db_engine: AsyncEngine, db_session: AsyncSession
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    async def unexpected(*_args: object) -> bool:
+        raise AssertionError("档位不是「开」时不该为自动切换查库")
+
+    monkeypatch.setattr(CronRunHandler, "_will_run", unexpected)
     now = datetime.now(UTC)
     row = await job(db_session, now, target_chats=["test-group"])
     bot = await db_session.get(Bot, row.bot_id)

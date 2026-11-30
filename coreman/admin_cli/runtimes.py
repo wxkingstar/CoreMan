@@ -74,6 +74,21 @@ def register_runtimes(sub: Any) -> None:
     p = leaf(ops, "delete", "删除节点及其 AI 实例（仍有 AI 员工在用时拒绝）", delete_node)
     node_arg(p)
     add_yes(p)
+    p = leaf(
+        ops,
+        "evacuate",
+        "把节点上的 AI 员工全部换到别的节点（每位员工排一个切换作业）",
+        evacuate,
+    )
+    node_arg(p)
+    p.add_argument("--provider", choices=PROVIDERS, help="只迁这种 AI 上的员工")
+    p.add_argument(
+        "--cross-backend",
+        action="store_true",
+        help="允许把员工换到另一种 AI 上（模型会变）；默认只换到同一种 AI",
+    )
+    p.add_argument("--dry-run", action="store_true", help="只看每位员工会换到哪，不执行")
+    add_yes(p)
 
     leaf(ops, "links", "列出安装链接", list_links)
     p = leaf(ops, "link-create", "生成安装链接（24 小时有效，只能用一次）", create_link)
@@ -338,6 +353,85 @@ async def delete_node(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 # ---- 安装链接 ----
+
+
+EVACUATE_STATUS_TEXT = {
+    "planned": "会换到",
+    "queued": "已排队",
+    "no_candidate": "没有可去的运行时",
+    "skipped": "跳过",
+    "denied": "被规则挡下",
+    "failed": "失败",
+}
+
+
+def evacuate_target(row: dict[str, Any]) -> str:
+    target = row.get("target")
+    if not target:
+        return "-"
+    parts = [f"第 {target['tier']} 层 {target['runtime']}", target.get("account") or ""]
+    return " · ".join(p for p in parts if p)
+
+
+async def evacuate(c: AdminClient, args: argparse.Namespace) -> int:
+    node = await find_node(c, args.node)
+    if not args.dry_run:
+        require_yes(args, f"把 {node['name']} 上的 AI 员工全部换到别的节点")
+    data = await c.request(
+        "POST",
+        f"{NODES}/{node['id']}/evacuate",
+        params={"dry_run": "true" if args.dry_run else None},
+        body={"provider": args.provider, "cross_backend": args.cross_backend},
+    )
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        data["items"],
+        [
+            ("AI 员工", "bot_name"),
+            ("从", "from_runtime"),
+            ("结果", lambda r: EVACUATE_STATUS_TEXT.get(r["status"], r["status"])),
+            ("到", evacuate_target),
+            ("换模型", lambda r: bool(r["target"] and r["target"]["lossy"])),
+            ("说明", "reason"),
+            ("作业", "task_id"),
+        ],
+        empty="（这台节点上没有要迁的 AI 员工）",
+    )
+    counts = "、".join(
+        f"{EVACUATE_STATUS_TEXT.get(status, status)} {n}" for status, n in data["counts"].items()
+    )
+    if counts:
+        print(f"合计：{counts}")
+    if data["assistants"]:
+        print(f"另有 {data['assistants']} 个个人助理不随迁出移动（只有所有者本人能给它换运行时）")
+    if data["cross_only"]:
+        print(
+            f"{data['cross_only']} 位员工只有另一种 AI 的运行时可去："
+            "要迁它们加 --cross-backend（模型会变）"
+        )
+    left = data["left_behind"]
+    if left["sessions"] or left["background_runs"]:
+        print(
+            f"已经换到别处的员工在这台节点上还留着 {left['sessions']} 个没接过去的会话、"
+            f"{left['background_runs']} 个在跑的后台任务：节点停掉后，这些会话的下一轮退回"
+            "带对话原文续接，后台任务中断"
+        )
+    if data.get("draining") is False:
+        # 旧版本的接口不报这一项：不提醒。
+        print(
+            f"这台节点没有在排空：自动切换、另一次迁出或手动切换仍可能把员工换到它上面；"
+            f"要让它保持空着，先排空：coreman runtimes set {node['name']} --draining on"
+        )
+    if args.dry_run:
+        print("这是预览，什么都没改；确认无误后去掉 --dry-run、加 --yes 执行")
+    elif data["counts"].get("queued"):
+        print(
+            "作业一个一个做。进度：coreman bots auto-switch-log，"
+            "或 coreman bots switch-job <AI员工> <作业>"
+        )
+    return 0
 
 
 async def list_links(c: AdminClient, args: argparse.Namespace) -> int:

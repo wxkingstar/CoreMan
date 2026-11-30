@@ -1947,3 +1947,27 @@ async def test_seat_switch_that_finds_the_employee_already_moved_continues_where
     # 不记跳过（不会把那个席位挡上半小时）、不换席位、不排作业。
     assert await events(db_session) == [] and agent.operations() == []
     assert await switch_tasks(db_session) == []
+
+
+async def test_rebinding_on_the_spot_wakes_the_employees_other_parked_messages(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    prepared: list[dict],
+) -> None:
+    from tests.integration.auto_switch_helpers import mirror_ready
+    from tests.integration.evacuate_helpers import due, parked
+
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    spare = await other_relay(db_session, "node-2")
+    bot.model = await served_model(db_session)
+    await db_session.commit()
+    await mirror_ready(db_session, monkeypatch, relay, spare)
+    waiting = await parked(db_session, bot)
+    later = await parked(db_session, bot, waiting=False)
+
+    assert await act(db_engine, bot, trigger="limit_hit") == Act("rebound")
+
+    # 换到了有余量的账号：等额度的那条不用等到原定时间；本来就定在以后的不动。
+    assert await due(db_session, waiting)
+    assert not await due(db_session, later)

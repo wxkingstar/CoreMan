@@ -72,6 +72,9 @@ async def test_switch_job_waits_for_the_running_turn(
 
     monkeypatch.setattr(switch_relay, "prepare_switch", prepare)
     job = await _job(db_session, bot, user, target.id)
+    # 处理器拿到的总是已认领的作业：只有还归它的作业才写终态。
+    job.status = "claimed"
+    await db_session.commit()
     run = asyncio.create_task(RelaySwitchHandler().run(build_ctx(db_engine, job)))
     await asyncio.sleep(0.2)
     assert not run.done()

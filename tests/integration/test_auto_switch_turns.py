@@ -365,6 +365,58 @@ async def test_message_that_waited_behind_a_switch_is_told_once_when_it_waits_fo
     assert await sent(db_session) == [text] and fake.requests == []
 
 
+async def _queued_switch_job(session: AsyncSession, bot_id: uuid.UUID, payload: dict) -> Task:
+    """这位员工排着、还没开始做的一个切换作业。"""
+    job = await tasks.enqueue(
+        session,
+        tasks.NewTask(bot_id=bot_id, kind="relay_switch", lane="normal", payload=payload),
+    )
+    assert job is not None
+    await session.commit()
+    return job
+
+
+async def test_message_waiting_for_a_queued_evacuation_job_is_told_once(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.bots import evacuate
+
+    bot, _, node, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    # 管理员在迁出这台节点：这位员工的作业排在别人后面，还没开始。
+    await _queued_switch_job(
+        db_session, bot.id, {"origin": evacuate.ORIGIN, evacuate.NODE_KEY: str(node.id)}
+    )
+    await run(db_engine, t, fake)
+    # 照旧排在后面等作业（不插队），但告诉发消息的人一次：在等着迁到别的运行时。
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == [msg("auto_switch_waiting_evacuation")]
+    # 再被认领、接着等：不再说第二遍。
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == [msg("auto_switch_waiting_evacuation")]
+    # 没有另排作业。
+    rows = await db_session.scalars(select(Task.id).where(Task.kind == "relay_switch"))
+    assert len(list(rows)) == 1
+
+
+async def test_message_waiting_for_another_switch_job_is_not_told(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    await other_relay(db_session, "node-2")
+    fake = FakeRelay("normal")
+    t = await chat_task(db_session, bot, "你好")
+    # 管理台发起的切换排着：和以前一样不出声地等。
+    await _queued_switch_job(db_session, bot.id, {"origin": "admin"})
+    await run(db_engine, t, fake)
+    await run(db_engine, await reclaim(db_session, t.id), fake)
+    assert fake.requests == [] and (await task_row(db_session, t.id)).status == "queued"
+    assert await sent(db_session) == []
+
+
 async def test_turn_cancelled_before_it_is_put_back_finishes_as_cancelled(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -689,6 +741,45 @@ async def test_message_continued_three_times_gets_the_usual_limit_output(
     assert "You've hit your limit" in s.final_text and TABLE in s.final_text
     queued = await db_session.execute(select(Task.id).where(Task.id != t.id))
     assert queued.scalars().all() == []
+
+
+class SeatSwitchingRelay(FakeRelay):
+    """撞限的一轮进行中，节点的当前席位被换成了 S1（旧节点不在流里报席位）。"""
+
+    def __init__(self, engine: AsyncEngine, node_id: uuid.UUID) -> None:
+        super().__init__("rate_limit")
+        self.engine, self.node_id = engine, node_id
+
+    async def _handle(self, request):  # type: ignore[no-untyped-def]
+        if request.url.path == "/v1/chat/completions":
+            async with AsyncSession(self.engine, expire_on_commit=False) as other:
+                node = await other.get(RuntimeNode, self.node_id)
+                assert node is not None
+                listed = [seat("default", "a@example.com"), seat(S1, "b@example.com", active=True)]
+                await bring_online(other, node, {"claude": backend(*listed), "codex": backend()})
+                await other.commit()
+        return await super()._handle(request)
+
+
+async def test_limit_hit_without_a_seat_frame_marks_the_seat_the_turn_started_on(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, node, _ = await scene(
+        db_session, monkeypatch, seat(S1, "b@example.com"), mode="observe", exhausted=False
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下报表")
+    await run(db_engine, t, SeatSwitchingRelay(db_engine, node.id))
+    rows = {
+        row.account: row
+        for row in await db_session.scalars(
+            select(RuntimeAccount).execution_options(populate_existing=True)
+        )
+    }
+    # 撞限的是开流时的席位（a），不是这一轮进行中换上来的新席位（b）。
+    assert rows["a@example.com"].exhausted_until is not None
+    assert rows["b@example.com"].exhausted_until is None
 
 
 @pytest.mark.parametrize("mode", ["off", "observe"])

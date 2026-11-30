@@ -629,6 +629,34 @@ def _register_switch(ops: Any) -> None:
     p.add_argument("users", nargs="*", metavar="成员", help="登录名、邮箱、姓名或 id")
 
 
+# 候选分层的第 2～5 层（第 1 层是换席位，不经过这条命令）。
+SWITCH_TIER_TEXT = {
+    2: "第 2 层：同一种 AI，同一份工作目录",
+    3: "第 3 层：同一种 AI，另一份存储（要搬文件）",
+    4: "第 4 层：另一种 AI，同一份工作目录（模型会变）",
+    5: "第 5 层：另一种 AI，另一份存储（要搬文件，模型会变）",
+}
+
+
+def switch_tier_text(preview: dict[str, Any]) -> str:
+    return SWITCH_TIER_TEXT.get(preview.get("tier") or 0, "-")
+
+
+def switch_sessions_text(preview: dict[str, Any]) -> str:
+    """预检里各会话换过去之后预计怎么接上。"""
+    counts = preview.get("sessions") or {}
+    parts = [
+        f"{label} {counts[key]}"
+        for key, label in (
+            ("native", "原生续聊"),
+            ("summary", "带接续摘要"),
+            ("text", "带对话原文"),
+        )
+        if counts.get(key)
+    ]
+    return "、".join(parts) or "-"
+
+
 async def switch_relay(c: AdminClient, args: argparse.Namespace) -> int:
     bot = await c.bot(args.bot)
     target = await _relay(c, args.runtime)
@@ -658,6 +686,8 @@ async def switch_relay(c: AdminClient, args: argparse.Namespace) -> int:
                     ("与原目录共享", "shared"),
                     ("预计只改绑定", "rebind"),
                     ("记忆快照", "memory_snapshot_at"),
+                    ("属于哪一层", switch_tier_text),
+                    ("会话预计怎么接上", switch_sessions_text),
                 ],
             )
             env = {

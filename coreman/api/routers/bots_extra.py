@@ -37,6 +37,7 @@ from coreman.core.assistants.records import (
     visible_to,
 )
 from coreman.core.audit import diff_dict, record_audit
+from coreman.core.bots import evacuate
 from coreman.core.bots.switch_relay import SwitchError, is_moving, validate_switch
 from coreman.core.bots.switch_relay import switch_relay as domain_switch_relay
 from coreman.core.bus import tasks
@@ -194,6 +195,9 @@ async def switch_relay(
         )
     except SwitchError as exc:
         raise ApiError(exc.status, exc.code, exc.message) from exc
+    if result.old_relay_id != result.new_relay_id:
+        # 换了实例：这位员工等额度而排着的消息不用等到原定时间了。
+        await tasks.wake_quota_waiters(session, bot_id=bot.id)
     await session.commit()
     await session.refresh(bot)
     set_etag(response, bot.version)
@@ -338,6 +342,15 @@ async def cancel_switch_job(
     if task.status == "queued":
         await tasks.finish(
             session, task.id, status="cancelled", error_message="已取消", bot_id=task.bot_id
+        )
+        # 迁出节点排的作业排着时被取消：也记一条结论（别的切换作业不记）。
+        await evacuate.closed_early(
+            session,
+            bot,
+            task.payload or {},
+            error=evacuate.CANCELLED_WHILE_QUEUED,
+            skipped=True,
+            now=utcnow(),
         )
     elif task.status in ACTIVE:
         await tasks.request_cancel(session, task.id, "已取消")
@@ -641,7 +654,7 @@ async def workspace_switch_preview(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    from coreman.core.bots import rebind, workspace_env
+    from coreman.core.bots import rebind, switch_outlook, workspace_env
     from coreman.core.bots.permissions import relay_allowed_for_bot
     from coreman.core.bots.relay_policy import relay_available, relay_visible
     from coreman.core.bots.workspace_transfer import (
@@ -649,6 +662,7 @@ async def workspace_switch_preview(
         shared_directory,
         target_path,
     )
+    from coreman.core.chat import handoff
     from coreman.core.knowledge.memory_transfer import active_counts
     from coreman.core.relay.agent_client import AgentError, call_agent
 
@@ -766,5 +780,21 @@ async def workspace_switch_preview(
             # 依赖目录预计怎么处理：off 不涉及，carry 预计随文件带过去，reinstall 预计不带、
             # 员工换过去之后重装。真正换的时候才问节点，以那时的为准。
             "env": env,
+            # 属于候选分层里的哪一层（tier），以及各会话换过去之后预计怎么接上（sessions）：只看
+            # 库里的状态，不为它们连节点，是预计。
+            **await switch_outlook.outlook(
+                session,
+                bot,
+                target,
+                directory,
+                shared=shared,
+                source_online=source_online,
+                rebind_only=rebind_only,
+                summarizing=handoff.from_settings(request.app.state.settings) is not None,
+                ttl_hours=int(
+                    await request.app.state.settings_store.get("session_ttl_hours", default=72)
+                ),
+                now=utcnow(),
+            ),
         },
     }

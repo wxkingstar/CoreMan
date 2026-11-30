@@ -10,16 +10,19 @@ import uuid
 from datetime import datetime
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import get_session
+from coreman.api.deps import get_session, get_store
 from coreman.api.pagination import PageParams, paginate
 from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
+from coreman.core.bots import auto_switch
+from coreman.core.chat import handoff
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, User
 from coreman.core.relay.labels import load_nodes, relay_label
+from coreman.core.settings_store import SettingsStore
 from coreman.core.timeutils import aware_utc
 
 router = APIRouter(
@@ -29,6 +32,10 @@ router = APIRouter(
 )
 _READERS = require_roles("ai_committee", "platform_admin")
 Outcome = Literal["observed", "switched", "waiting", "failed", "skipped"]
+Trigger = Literal["pre_turn", "limit_hit", "manual_evacuate"]
+# 页面上一并显示的另外三个开关（都是 off / on，默认 off）：会话状态镜像、跨存储增量同步、
+# 依赖目录跟着走。它们各自的含义见 docs/features/runtime-auto-switch.md。
+GATE_KEYS = ("session_state_mirror", "workspace_delta_sync", "workspace_env_carry")
 
 
 def event_out(
@@ -65,7 +72,9 @@ def event_out(
 async def list_events(
     bot_id: uuid.UUID | None = None,
     since: datetime | None = None,
+    until: datetime | None = None,
     outcome: Outcome | None = None,
+    trigger: Trigger | None = None,
     _: User = Depends(_READERS),
     params: PageParams = Depends(),
     session: AsyncSession = Depends(get_session),
@@ -80,8 +89,12 @@ async def list_events(
         stmt = stmt.where(AutoSwitchEvent.bot_id == bot_id)
     if since is not None:
         stmt = stmt.where(AutoSwitchEvent.created_at >= aware_utc(since))
+    if until is not None:
+        stmt = stmt.where(AutoSwitchEvent.created_at <= aware_utc(until))
     if outcome is not None:
         stmt = stmt.where(AutoSwitchEvent.outcome == outcome)
+    if trigger is not None:
+        stmt = stmt.where(AutoSwitchEvent.trigger == trigger)
     page = await paginate(session, stmt, params)
     rows: list[AutoSwitchEvent] = page["items"]
     bots = {
@@ -96,3 +109,20 @@ async def list_events(
         "code": 0,
         "data": {**page, "items": [event_out(r, bots.get(r.bot_id), labels) for r in rows]},
     }
+
+
+@router.get("/gates")
+async def gates(
+    request: Request,
+    _: User = Depends(_READERS),
+    store: SettingsStore = Depends(get_store),
+) -> dict[str, Any]:
+    """自动切换相关的几个开关此刻的状态，给记录页顶上的那一栏用。只读：档位在平台设置里改，
+    另外三个开关用设置接口或命令行改，接续摘要的模型在部署的环境变量里配。"""
+    data: dict[str, Any] = {"auto_switch_mode": await auto_switch.mode(store)}
+    for key in GATE_KEYS:
+        data[key] = "on" if await store.get(key, default="off") == "on" else "off"
+    # 跨底座的接续摘要：部署配了摘要模型才有（没配时换底座带的是最近的对话原文）。用到它的是
+    # worker 进程；这里按接口进程自己读到的同一组环境变量判断，两类进程配得不一样时以 worker 为准。
+    data["handoff_summary"] = handoff.from_settings(request.app.state.settings) is not None
+    return {"code": 0, "data": data}

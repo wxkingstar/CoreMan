@@ -36,6 +36,15 @@ AUTO_SWITCH_TRIGGER_TEXT = {
     "limit_hit": "轮中撞限",
     "manual_evacuate": "手动迁出",
 }
+AUTO_SWITCH_MODE_TEXT = {"off": "关", "observe": "只记录", "on": "开"}
+# 记录接口 /gates 返回的各项：（键，名称）。
+AUTO_SWITCH_GATES = (
+    ("auto_switch_mode", "自动切换档位"),
+    ("session_state_mirror", "会话状态镜像"),
+    ("workspace_delta_sync", "跨存储增量同步"),
+    ("workspace_env_carry", "依赖目录跟着走"),
+    ("handoff_summary", "跨底座接续摘要"),
+)
 
 
 def register(sub: Any) -> None:
@@ -78,8 +87,13 @@ def register(sub: Any) -> None:
     )
     p.add_argument("--bot", help="只看这位 AI 员工（标识、名称或 id）")
     p.add_argument("--since", metavar="时间", help="起始时间（ISO 8601，如 2026-01-01T00:00:00Z）")
+    p.add_argument("--until", metavar="时间", help="截止时间（含这一刻）")
     p.add_argument("--outcome", choices=AUTO_SWITCH_OUTCOMES, help="只看这种结果")
+    p.add_argument("--trigger", choices=tuple(AUTO_SWITCH_TRIGGER_TEXT), help="只看这种原因")
     p.add_argument("--limit", type=int, default=50, help="最多显示几条，默认 50")
+    p.add_argument(
+        "--gates", action="store_true", help="不列记录，只看自动切换档位与相关开关此刻的状态"
+    )
 
     leaf(ops, "env", "列出环境变量（值已脱敏）", env).add_argument("bot")
     p = leaf(ops, "env-set", "新增或修改环境变量", env_set)
@@ -299,9 +313,29 @@ def switch_target(row: dict[str, Any]) -> str:
     return f"第 {row['tier']} 层 {side}"
 
 
+def gate_text(value: Any) -> str:
+    if isinstance(value, bool):
+        return "已配置" if value else "未配置"
+    return AUTO_SWITCH_MODE_TEXT.get(str(value), str(value))
+
+
+async def auto_switch_gates(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{AUTO_SWITCH_EVENTS}/gates")
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        [{"name": name, "value": gate_text(data.get(key))} for key, name in AUTO_SWITCH_GATES],
+        [("开关", "name"), ("状态", "value")],
+    )
+    return 0
+
+
 async def auto_switch_log(c: AdminClient, args: argparse.Namespace) -> int:
     from coreman.admin_cli.platform import footer, take
 
+    if args.gates:
+        return await auto_switch_gates(c, args)
     bot_id = (await c.bot(args.bot))["id"] if args.bot else None
     rows, total = await take(
         c,
@@ -309,7 +343,9 @@ async def auto_switch_log(c: AdminClient, args: argparse.Namespace) -> int:
         args.limit,
         bot_id=bot_id,
         since=args.since,
+        until=args.until,
         outcome=args.outcome,
+        trigger=args.trigger,
     )
     if args.json:
         output.dump(rows)
