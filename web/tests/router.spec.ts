@@ -146,6 +146,24 @@ describe('router guard', () => {
     expect(router.currentRoute.value.name).toBe('home')
   })
 
+  it('checks onboarding again after logout', async () => {
+    vi.mocked(api.me).mockResolvedValue({ id: 'a', role: 'platform_admin' } as never)
+    vi.mocked(onboarding.status).mockResolvedValue({ completed_at: null } as never)
+    await router.push('/bots')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('setup')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('home')
+    expect(onboarding.status).toHaveBeenCalledTimes(1)
+    vi.mocked(api.logout).mockResolvedValueOnce(null as never)
+    await useAuthStore().logout()
+    useAuthStore().user = { id: 'a', role: 'platform_admin' } as never
+    await router.push('/bots')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('setup')
+    expect(onboarding.status).toHaveBeenCalledTimes(2)
+  })
+
   it('never checks onboarding for members', async () => {
     vi.mocked(api.me).mockResolvedValue({ id: 'm', role: 'member' } as never)
     await router.push('/bots')

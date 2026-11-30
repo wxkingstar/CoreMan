@@ -5,6 +5,7 @@ import { onboarding } from '@/api/onboarding'
 import { i18n } from '@/i18n'
 import { installPageMemory, pageScrollBehavior } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
+import { markOnboardingChecked, onboardingCheckedFor } from './onboardingCheck'
 
 declare module 'vue-router' {
   interface RouteMeta {
@@ -13,9 +14,7 @@ declare module 'vue-router' {
   }
 }
 
-// 已检查过首次引导的用户 id：每次登录会话只查一次；退出登录后换人或重新登录会再查。
-let onboardingChecked: string | null = null
-export function resetOnboardingCheck() { onboardingChecked = null }
+export { resetOnboardingCheck } from './onboardingCheck'
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -156,8 +155,8 @@ router.beforeEach(async (to) => {
     ElMessage.warning(i18n.global.t('common.noPermissionPage'))
     return { name: 'home' }
   }
-  if (to.name === 'home' && auth.user?.role === 'platform_admin' && onboardingChecked !== auth.user.id) {
-    onboardingChecked = auth.user.id
+  if (to.name === 'home' && auth.user?.role === 'platform_admin' && !onboardingCheckedFor(auth.user.id)) {
+    markOnboardingChecked(auth.user.id)
     try {
       const status = await onboarding.status()
       if (!status.completed_at) return { name: 'setup' }
