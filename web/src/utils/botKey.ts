@@ -17,3 +17,10 @@ export function makeBotKey(name: string, random: () => number = Math.random): st
     .replace(/[-_]+$/g, '')
   return RE.test(slug) ? slug : `bot-${randomSuffix(6, random)}`
 }
+
+/** 标识被占用时的备选：截短 makeBotKey 的结果给 -<4 位随机> 留位置，结果仍满足后端规则。 */
+export function suffixedBotKey(name: string, random: () => number = Math.random): string {
+  const suffix = `-${randomSuffix(4, random)}`
+  const base = makeBotKey(name, random).slice(0, 50 - suffix.length).replace(/[-_]+$/g, '')
+  return `${base}${suffix}`
+}

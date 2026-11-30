@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { makeBotKey } from '@/utils/botKey'
+import { makeBotKey, suffixedBotKey } from '@/utils/botKey'
 
 const RE = /^[a-z0-9][a-z0-9_-]{1,49}$/
 
@@ -15,5 +15,15 @@ describe('makeBotKey', () => {
     for (const name of ['a', '--x--', 'A'.repeat(80), '数据 Bot', '_lead']) {
       expect(makeBotKey(name)).toMatch(RE)
     }
+  })
+  it('keeps suffixed keys within the backend pattern', () => {
+    const long = 'abcdefghij'.repeat(5)
+    expect(makeBotKey(long)).toHaveLength(50)
+    for (const name of [long, 'abcdefghij'.repeat(4) + 'abcd-fghij', 'Weekly Bot', '周报助手']) {
+      const key = suffixedBotKey(name)
+      expect(key).toMatch(RE)
+      expect(key).toMatch(/[a-z0-9]-[a-z0-9]{4}$/)
+    }
+    expect(suffixedBotKey('Weekly Bot', () => 0)).toBe('weekly-bot-aaaa')
   })
 })

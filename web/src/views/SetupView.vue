@@ -5,9 +5,9 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onboarding, type OnboardingStatus } from '@/api/onboarding'
 import { runtimeNodes } from '@/api/runtimeNodes'
-import { bots, relays, settings as settingsApi } from '@/api/admin'
+import { bots, catalog, relays, settings as settingsApi } from '@/api/admin'
 import { ApiError } from '@/api/client'
-import type { BotIn, Platform } from '@/api/types'
+import type { BotIn, Platform, SettingsDefaults } from '@/api/types'
 import type { FeishuRegistration } from '@/api/feishuApps'
 import type { WecomProvision } from '@/api/wecomBots'
 import FeishuRegistrationDialog from '@/components/feishuApp/FeishuRegistrationDialog.vue'
@@ -17,7 +17,8 @@ import SetupMessageStep from '@/components/onboarding/SetupMessageStep.vue'
 import SetupRuntimeStep from '@/components/onboarding/SetupRuntimeStep.vue'
 import { useAuthStore } from '@/stores/auth'
 import { emptyBotForm } from '@/utils/botDefaults'
-import { makeBotKey, randomSuffix } from '@/utils/botKey'
+import { makeBotKey, suffixedBotKey } from '@/utils/botKey'
+import { fitEffort, supportedEfforts } from '@/utils/effort'
 import { errorMessage } from '@/utils/errors'
 
 const { t } = useI18n()
@@ -53,7 +54,8 @@ const allDone = computed(() => runtimeDone.value && botDone.value && firstDone.v
 // 第 3 步：扫码创建第一个 AI 员工
 const platform = ref<Platform>('feishu')
 const botName = ref('')
-const wecomEnabled = ref(false)
+const defaults = ref<SettingsDefaults | null>(null)
+const wecomEnabled = computed(() => defaults.value?.wecom_qr_provisioning_enabled === true)
 const payload = ref<BotIn | null>(null)
 const feishuVisible = ref(false)
 const wecomVisible = ref(false)
@@ -61,6 +63,8 @@ const preparing = ref(false)
 const creating = ref(false)
 const createdAt = ref<number | null>(null)
 const createdPlatform = ref<Platform | null>(null)
+/** 已创建过（等长连接建立中）或正在创建时不能再扫码，免得重复建应用和员工。 */
+const canCreate = computed(() => runtimeDone.value && !creating.value && createdAt.value === null)
 const statusBot = computed(() => status.value?.steps.bot.bot ?? null)
 const connectFailed = computed(() => !botDone.value && createdAt.value !== null && now.value - createdAt.value > ONE_MINUTE)
 
@@ -72,15 +76,21 @@ async function buildPayload(name: string): Promise<BotIn | null> {
   const relay = (await relays.list({ is_active: true, per_page: 200 })).items.find(r =>
     r.runtime_node_id === node.id && r.unavailable_reason === null && r.effective_models.length > 0)
   if (!relay) return null
-  const models = await relays.models(relay.id)
+  const [models, catalogRows] = await Promise.all([relays.models(relay.id), catalog.list()])
+  // 与新建表单一致：平台默认模型在这个后端可用就用它，否则用后端默认；详细度、思考档位取平台默认，档位按模型降档。
+  const d = defaults.value
+  const model = d?.default_model && models.models.includes(d.default_model) ? d.default_model : models.default ?? models.models[0] ?? ''
+  const form = emptyBotForm(auth.user)
   const botKey = makeBotKey(name)
   return {
-    ...emptyBotForm(auth.user),
+    ...form,
     platform: platform.value,
     name,
     bot_key: botKey,
     relay_server_id: relay.id,
-    model: models.default ?? models.models[0] ?? '',
+    model,
+    verbosity_level: d?.default_verbosity_level ?? form.verbosity_level,
+    effort_level: d?.default_effort_level ? fitEffort(d.default_effort_level, supportedEfforts(model, catalogRows)) : form.effort_level,
     working_dir: `${node.workspace_root}/${botKey}`,
     // 凭证由扫码会话交付给后端，表单里不带。
     credentials: {},
@@ -97,7 +107,7 @@ async function startScan() {
     ElMessage.error(t('login.required', { field: t('onboarding.bot.name') }))
     return
   }
-  if (preparing.value) return
+  if (preparing.value || creating.value || createdAt.value !== null) return
   preparing.value = true
   try {
     let next = await buildPayload(name)
@@ -111,7 +121,7 @@ async function startScan() {
     } catch (e) {
       // 标识（或由它拼出的工作目录）已被占用：加 4 位随机后缀再试一次。
       if (!(e instanceof ApiError && e.status === 409)) throw e
-      next = withBotKey(next, `${makeBotKey(name)}-${randomSuffix(4)}`)
+      next = withBotKey(next, suffixedBotKey(name))
       await bots.validate(next)
     }
     payload.value = next
@@ -164,7 +174,7 @@ async function skip() {
 onMounted(async () => {
   await refresh()
   try {
-    wecomEnabled.value = (await settingsApi.defaults()).wecom_qr_provisioning_enabled === true
+    defaults.value = await settingsApi.defaults()
   } catch {
     // 读不到平台设置时只提供飞书。
   }
@@ -224,7 +234,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         <el-form
           label-position="top"
           class="inline-form"
-          :disabled="!runtimeDone"
+          :disabled="!canCreate"
           @submit.prevent
         >
           <el-form-item :label="t('onboarding.bot.platform')">
@@ -254,7 +264,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
         </el-form>
         <el-button
           type="primary"
-          :disabled="!runtimeDone"
+          :disabled="!canCreate"
           :loading="preparing"
           data-test="scan-create"
           @click="startScan"

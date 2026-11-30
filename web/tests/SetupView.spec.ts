@@ -8,7 +8,7 @@ import SetupView from '@/views/SetupView.vue'
 import { useAuthStore } from '@/stores/auth'
 import { onboarding, type OnboardingLastTurn, type OnboardingStatus } from '@/api/onboarding'
 import { runtimeNodes } from '@/api/runtimeNodes'
-import { bots, relays, settings } from '@/api/admin'
+import { bots, catalog, relays, settings } from '@/api/admin'
 import { ApiError } from '@/api/client'
 
 const push = vi.fn()
@@ -18,6 +18,7 @@ vi.mock('@/api/runtimeNodes', () => ({ runtimeNodes: { createLink: vi.fn(), list
 vi.mock('@/api/admin', () => ({
   bots: { validate: vi.fn(), create: vi.fn() },
   relays: { list: vi.fn(), models: vi.fn() },
+  catalog: { list: vi.fn() },
   settings: { defaults: vi.fn() },
 }))
 
@@ -115,6 +116,8 @@ it('scans to create with defaults and retries a taken bot key once', async () =>
     { id: 'r1', runtime_node_id: 'n1', unavailable_reason: null, effective_models: ['sonnet', 'opus'] },
   ] } as never)
   vi.mocked(relays.models).mockResolvedValue({ models: ['sonnet', 'opus'], default: 'opus' } as never)
+  vi.mocked(settings.defaults).mockResolvedValue({ default_model: 'sonnet', default_verbosity_level: 2, default_effort_level: 'max', wecom_qr_provisioning_enabled: false } as never)
+  vi.mocked(catalog.list).mockResolvedValue([{ model: 'sonnet', supports_xhigh: true, supports_max: false }] as never)
   vi.mocked(bots.validate).mockRejectedValueOnce(new ApiError(409, 409, 'taken')).mockResolvedValueOnce({ valid: true })
   vi.mocked(bots.create).mockResolvedValue({ id: 'b1' } as never)
   const wrapper = await mountSetup()
@@ -125,7 +128,8 @@ it('scans to create with defaults and retries a taken bot key once', async () =>
   expect(relays.models).toHaveBeenCalledWith('r1')
   expect(bots.validate).toHaveBeenCalledTimes(2)
   expect(vi.mocked(bots.validate).mock.calls[0][0]).toMatchObject({
-    bot_key: 'weekly-bot', name: 'Weekly Bot', platform: 'feishu', relay_server_id: 'r1', model: 'opus',
+    bot_key: 'weekly-bot', name: 'Weekly Bot', platform: 'feishu', relay_server_id: 'r1', model: 'sonnet',
+    verbosity_level: 2, effort_level: 'xhigh',
     working_dir: '/home/demo/CoreMan/weekly-bot', credentials: {},
   })
   const retry = vi.mocked(bots.validate).mock.calls[1][0]
@@ -136,5 +140,26 @@ it('scans to create with defaults and retries a taken bot key once', async () =>
   dialog.vm.$emit('succeeded', { id: 'reg-1' })
   await flushPromises()
   expect(bots.create).toHaveBeenCalledWith(expect.objectContaining({ bot_key: retry.bot_key, credentials: {}, feishu_registration_id: 'reg-1' }))
+  // 建好后等长连接期间不能再扫码，免得重复建应用和员工。
+  expect(wrapper.get('[data-test="scan-create"]').attributes('disabled')).toBeDefined()
+  await wrapper.get('[data-test="scan-create"]').trigger('click')
+  await flushPromises()
+  expect(bots.validate).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+})
+
+it('falls back to the backend default model when the platform default is not offered', async () => {
+  vi.mocked(onboarding.status).mockResolvedValue(status({ runtime: true }))
+  vi.mocked(runtimeNodes.list).mockResolvedValue([{ id: 'n1', online: true, workspace_root: '/home/demo/CoreMan', capabilities: { claude: { installed: true, login: 'ready' } } }] as never)
+  vi.mocked(relays.list).mockResolvedValue({ items: [{ id: 'r1', runtime_node_id: 'n1', unavailable_reason: null, effective_models: ['opus'] }] } as never)
+  vi.mocked(relays.models).mockResolvedValue({ models: ['opus'], default: 'opus' } as never)
+  vi.mocked(settings.defaults).mockResolvedValue({ default_model: 'other', default_verbosity_level: 3, default_effort_level: null } as never)
+  vi.mocked(catalog.list).mockResolvedValue([] as never)
+  vi.mocked(bots.validate).mockResolvedValue({ valid: true })
+  const wrapper = await mountSetup()
+  await wrapper.get('[data-test="bot-name"]').setValue('Ops')
+  await wrapper.get('[data-test="scan-create"]').trigger('click')
+  await flushPromises()
+  expect(vi.mocked(bots.validate).mock.calls[0][0]).toMatchObject({ model: 'opus', verbosity_level: 3, effort_level: null })
   wrapper.unmount()
 })
