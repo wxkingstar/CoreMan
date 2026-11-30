@@ -227,3 +227,17 @@ def test_plan_delta_keeps_known_statuses_only() -> None:
         PlanUpdate((("读取订单", "completed"), ("汇总", "in_progress")))
     ]
     assert p.feed_line(chunk({"role": "assistant", "content": None, "plan": []})) == []
+
+
+def test_node_says_whether_the_turn_will_be_mirrored() -> None:
+    parser = SseParser("claude")
+    line = 'data: {"x_runtime":{"seat_id":"default","state_mirror":true},"choices":[]}'
+    assert parser.feed_line(line) == [RuntimeObservationEvent("default", True)]
+    # 只认字面的 true；没带就是没有。
+    for value in ("yes", 1, False):
+        runtime = {"seat_id": "default", "state_mirror": value}
+        line = "data: " + json.dumps({"x_runtime": runtime, "choices": []})
+        assert parser.feed_line(line) == [RuntimeObservationEvent("default", False)]
+    assert parser.feed_line('data: {"x_runtime":{"seat_id":"default"},"choices":[]}') == [
+        RuntimeObservationEvent("default")
+    ]

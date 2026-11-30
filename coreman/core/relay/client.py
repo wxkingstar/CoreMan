@@ -118,6 +118,8 @@ class ChatRequest:
     live_owner: str = ""
     live_deadline: int | None = None
     live_join: bool = False
+    # 请节点这一轮镜像会话状态（见 core/runtime_nodes/state_mirror.py）；None 表示不要。
+    state_mirror: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         # 沙箱与转录交接成对出现：只有一个，说明调用方拼错了。
@@ -138,7 +140,7 @@ class ChatRequest:
         `max_turns` 仅 claude backend 携带；`effort`、`env_vars`、`resume_fallback`、
         `fork_session_id` 非空才带，
         `worktree`、`sandbox` 为真才带（后者连同 `transcript`）；`session_id` 原样透传（cron 与
-        体检传空字符串）。
+        体检传空字符串）；`state_mirror` 不为 None 且不是沙箱里的一轮才带。
         """
         body: dict[str, Any] = {
             "model": self.model,
@@ -172,6 +174,8 @@ class ChatRequest:
                 body["live_deadline"] = self.live_deadline
             if self.live_join:
                 body["live_join"] = True
+        if self.state_mirror is not None and not self.sandbox:
+            body["state_mirror"] = dict(self.state_mirror)
         return body
 
 

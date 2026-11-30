@@ -391,6 +391,27 @@ func TestMissingConversationStartsFreshWithFallback(t *testing.T) {
 	}
 }
 
+// A session with no conversation bound here but with the platform's text
+// continuation (it believed the session was carried over) starts fresh with it.
+func TestUnboundSessionStartsFreshWithFallback(t *testing.T) {
+	f := newFake(t, "ok")
+	post(t, map[string]any{"stream": true, "session_id": "s1", "working_dir": t.TempDir(), "resume_fallback": "(carried context)",
+		"messages": []map[string]any{{"role": "system", "content": "Rules."}, {"role": "user", "content": "hello"}}})
+	post(t, map[string]any{"stream": true, "session_id": "s2", "working_dir": t.TempDir(),
+		"messages": []map[string]any{{"role": "system", "content": "Rules."}, {"role": "user", "content": "hello"}}})
+	prompts := f.params("session/prompt")
+	if len(prompts) != 2 {
+		t.Fatalf("prompts=%v", prompts)
+	}
+	carried := prompts[0]["prompt"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(carried, "(carried context)") || !strings.Contains(carried, "hello") {
+		t.Fatalf("prompt=%q", carried)
+	}
+	if plain := prompts[1]["prompt"].([]any)[0].(map[string]any)["text"].(string); plain != "hello" {
+		t.Fatalf("an ordinary new conversation is unchanged, got %q", plain)
+	}
+}
+
 func TestNotLoggedInFailsVisibly(t *testing.T) {
 	newFake(t, "auth")
 	rec := post(t, map[string]any{"stream": true, "session_id": "s1", "working_dir": t.TempDir(), "messages": user("hi")})

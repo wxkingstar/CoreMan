@@ -89,6 +89,8 @@ class Outcome:
     # 运行时随响应带回的订阅额度原样保存，收尾时校验后写入实例。
     rate_limits: dict[str, Any] | None = None
     runtime_seat_id: str | None = None
+    # 节点确认这一轮结束后会做会话状态镜像（流的第一帧 `x_runtime.state_mirror`）。
+    state_mirrored: bool = False
     actual_model: str | None = None
     saw_event: bool = False
     finish_reason: str | None = None

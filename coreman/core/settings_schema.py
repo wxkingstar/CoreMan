@@ -52,6 +52,9 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # 运行时账号额度用完时自动换运行时：off 不做，沿用切换卡；observe 只算出会换到哪并记下来，
     # 不动手；on 自动切换。上线先用 observe 对照记录，再打开。
     "auto_switch_mode": "observe",
+    # 会话状态镜像：节点每轮结束把会话的原生文件留一份在员工工作目录里，换到看得见同一份目录的
+    # 实例后原生续聊。要先在一对节点上人工验证过（见 docs/features/runtime-auto-switch.md）再开。
+    "session_state_mirror": "off",
     # 提示词段落：默认值由 CoreMan 提供，管理台可逐段覆盖。
     **PROMPT_DEFAULTS_BY_KEY,
 }
@@ -125,6 +128,7 @@ class SettingsPatch(BaseModel):
     # 空串 = 不指定（只用和任务有关的 AI 员工发卡片）。
     work_task_notifier_bot_id: _UUID | Literal[""] | None = None
     auto_switch_mode: Literal["off", "observe", "on"] | None = None
+    session_state_mirror: Literal["off", "on"] | None = None
     # 提示词段落：min_length=1 挡住「存成空串」——空串不会被 _check_not_null 当成置空，
     # 却会让安全策略/运行模式整段消失。20000 字符够放最长的 codex 输出契约还有余量。
     # 组织背景出厂就是空的，存成空串即「不加这一段」，所以不设 min_length。

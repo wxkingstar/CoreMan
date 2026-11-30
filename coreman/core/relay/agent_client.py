@@ -46,6 +46,8 @@ OPERATIONS = {
     "session-read",
     "session-import",
     "session-purge",
+    # 各会话在工作目录里的镜像是否可用（节点声明 session_mirror 才发）。
+    "session-mirror-status",
     "seat-create",
     "seat-login-start",
     "seat-login-complete",

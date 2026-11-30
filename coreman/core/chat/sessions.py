@@ -36,6 +36,8 @@ class SessionInfo:
     lineage: tuple[uuid.UUID, ...] = ()
     # 自动切换换了模型、还没告诉过使用者：这一轮成功时在回复末尾说一句（值是模型名）。
     switch_notice: str | None = None
+    # 这个 relay 会话的上一轮由节点确认做了状态镜像（见 note_state_mirror）。
+    state_mirrored: bool = False
 
 
 # 沿革最多记这么多项：再往前的对话早已超出续接文本的长度上限。
@@ -116,6 +118,7 @@ async def get_or_create(
         forked,
         tuple(uuid.UUID(item["id"]) for item in lineage),
         notice,
+        state_mirrored=bool(fresh and row is not None and row.mirrored_session_id == sid),
     )
 
 
@@ -195,6 +198,26 @@ async def settle_fork(
             ChatSession.relay_session_id == relay_session_id,
         )
         .values(forked_from=None)
+    )
+
+
+async def note_state_mirror(
+    session: AsyncSession,
+    *,
+    bot_id: uuid.UUID,
+    session_key: str,
+    relay_session_id: uuid.UUID,
+    mirrored: bool,
+) -> None:
+    """记下这个 relay 会话的最近一轮有没有被节点确认做状态镜像。"""
+    await session.execute(
+        update(ChatSession)
+        .where(
+            ChatSession.bot_id == bot_id,
+            ChatSession.session_key == session_key,
+            ChatSession.relay_session_id == relay_session_id,
+        )
+        .values(mirrored_session_id=relay_session_id if mirrored else None)
     )
 
 

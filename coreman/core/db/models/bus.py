@@ -340,6 +340,9 @@ class ChatSession(Base):
     # 额度用完时的自动切换换了模型（换了底座，或目标实例不提供原来的模型）：这个会话下一条
     # 成功的回复末尾告诉使用者换成了哪个模型（值是模型名），说过一次即清空；会话换新也作废。
     switch_notice: Mapped[str | None] = mapped_column(Text)
+    # 最近一轮由节点确认会做状态镜像的 relay 会话（见 core/runtime_nodes/state_mirror.py）。
+    # 为空或与 relay_session_id 不同，都表示「不确定有镜像」；会话换新后自然对不上，不用另外清。
+    mirrored_session_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
 
 
 class UserReached(Base):

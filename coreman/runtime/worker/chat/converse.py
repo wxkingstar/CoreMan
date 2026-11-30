@@ -209,6 +209,7 @@ class ConverseStage(ChatStageBase):
             return
         if isinstance(event, RuntimeObservationEvent):
             out.runtime_seat_id = event.seat_id
+            out.state_mirrored = event.state_mirror
             return
         if isinstance(event, ActualModelEvent):
             out.actual_model = event.model

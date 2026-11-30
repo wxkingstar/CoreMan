@@ -36,6 +36,7 @@ def test_patch_partial_and_bounds() -> None:
         "assistant_backends",
         "work_task_notifier_bot_id",
         "auto_switch_mode",
+        "session_state_mirror",
         "prompt_org_context",
         "prompt_security_policy",
         "prompt_codex_contract",
@@ -139,3 +140,13 @@ def test_auto_switch_mode_defaults_to_observe_and_accepts_three_values() -> None
         assert SettingsPatch(auto_switch_mode=value).changes() == {"auto_switch_mode": value}
     with pytest.raises(ValidationError):
         SettingsPatch(auto_switch_mode="auto")
+
+
+def test_session_state_mirror_defaults_to_off_and_accepts_two_values() -> None:
+    assert SETTING_DEFAULTS["session_state_mirror"] == "off"
+    for value in ("off", "on"):
+        assert SettingsPatch(session_state_mirror=value).changes() == {
+            "session_state_mirror": value
+        }
+    with pytest.raises(ValidationError):
+        SettingsPatch(session_state_mirror="observe")

@@ -294,6 +294,14 @@ class Agent:
         """本实例处于后台阶段的会话（进程长驻、后台任务还在跑）；由运行时守护进程提供。"""
         return []
 
+    def state_mirror_idle(self, working_dir: str, timeout: float) -> bool:
+        """等这个工作目录里刚结束的轮次把会话状态镜像完（见 state_mirror）；由守护进程提供。"""
+        return True
+
+    def state_mirror_enabled(self) -> bool:
+        """本节点参与会话状态镜像（见 state_mirror）；由守护进程按配置提供。"""
+        return True
+
     def project_dir_for(self, path: Path) -> Path:
         """Claude Code 按目录存会话与记忆的位置：路径里非字母数字的字符都换成 -。"""
         base = (self.home / ".claude/projects").resolve()
@@ -414,17 +422,26 @@ class Agent:
         ]
         return matches[0] if len(matches) == 1 else None
 
-    def opencode_export(self, sid: str) -> bool:
-        """把 relay 会话绑定的 OpenCode 会话导出到 <会话>/opencode_import.json；目标节点的驱动
-        下一轮续聊前导入（实测 opencode import 保留会话 ID，已有同 ID 会话时合并不丢消息）。"""
+    def opencode_session(self, sid: str) -> str | None:
+        """relay 会话绑定的 OpenCode 会话 ID（驱动记在 <会话>/opencode_session.txt）；没有或不合法
+        时为 None。"""
         if self.sessions_dir is None:
-            return False
+            return None
         folder = self.sessions_dir / sid
         marker = folder / "opencode_session.txt"
         if folder.is_symlink() or not marker.is_file() or marker.is_symlink():
-            return False
+            return None
         session = marker.read_text(errors="replace").strip()
-        if not OPENCODE_SESSION.fullmatch(session):
+        return session if OPENCODE_SESSION.fullmatch(session) else None
+
+    def opencode_export(self, sid: str, dest: Path | None = None, timeout: float = 120) -> bool:
+        """把 relay 会话绑定的 OpenCode 会话导出到 <会话>/opencode_import.json；目标节点的驱动
+        下一轮续聊前导入（实测 opencode import 保留会话 ID，已有同 ID 会话时合并不丢消息）。
+
+        给了 dest 就导出到那里：会话状态镜像用，不落在驱动的会话目录里，免得驱动下一轮白导入一次。
+        """
+        session = self.opencode_session(sid)
+        if session is None or self.sessions_dir is None:
             return False
         from .seats import cli_env
 
@@ -435,13 +452,16 @@ class Agent:
                 env=cli_env(dict(os.environ)),
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
-                timeout=120,
+                timeout=timeout,
             )
         except (OSError, subprocess.SubprocessError):
             return False
         if result.returncode != 0 or not result.stdout.strip().startswith(b"{"):
             return False
-        atomic_write(folder / "opencode_import.json", result.stdout.decode(errors="replace"))
+        atomic_write(
+            dest or self.sessions_dir / sid / "opencode_import.json",
+            result.stdout.decode(errors="replace"),
+        )
         return True
 
     def worktree_project_dir(self, working_dir: str, sid: str) -> Path:
@@ -483,12 +503,63 @@ class Agent:
                 raise OperationError("会话文件不能是链接")
         return current
 
-    def session_export(self, data: dict) -> dict:
-        """列出要带走的会话文件：Claude 的对话记录与子代理记录（Codex 是 thread 的 rollout），
-        以及驱动存的附件、用量基线与 Codex thread 绑定。每项带上所属 relay 会话。
+    def session_files(
+        self, working_dir: str, sid: str, *, with_worktree: bool, export: bool = True
+    ) -> tuple[dict[str, Path], list[tuple[str, Path]]] | None:
+        """一个 relay 会话由哪些文件组成：Claude 的对话记录与子代理记录（Codex 是 thread 的
+        rollout），以及驱动存的附件、用量基线与 thread 绑定。换机导出与会话状态镜像共用这一份定义。
 
-        平台确认目标节点认得 worktree 区域时传 worktree=true：开发模式的会话在自己的 worktree 里跑，
-        对话记录按 worktree 路径存，主目录下没有；两处都有时取最近写过的那份。
+        返回（各区域的根目录，[(区域, 文件)]）；本机没有这个会话时返回 None。
+
+        with_worktree 为真时也看开发模式的 worktree：会话在自己的 worktree 里跑，对话记录按
+        worktree 路径存，主目录下没有；两处都有时取最近写过的那份。export=False 时不现导出
+        OpenCode 会话（镜像自己导出到镜像目录）。
+        """
+        bases = self.session_areas(working_dir)
+        if self.provider == "codex":
+            rollout = self.codex_rollout(sid)
+            if rollout is None:
+                return None
+            candidates = [("codex", rollout)]
+        elif self.provider == "antigravity":
+            return None
+        elif self.provider == "opencode":
+            if not (self.opencode_export(sid) if export else self.opencode_session(sid)):
+                return None
+            candidates = []
+        else:
+            found = [("project", self.claude_project_dir(working_dir))]
+            if with_worktree:
+                found.append(("worktree", self.worktree_project_dir(working_dir, sid)))
+            found = [
+                (area, base)
+                for area, base in found
+                if (base / f"{sid}.jsonl").is_file() and not (base / f"{sid}.jsonl").is_symlink()
+            ]
+            if not found:
+                return None
+            area, base = max(found, key=lambda item: (item[1] / f"{sid}.jsonl").stat().st_mtime)
+            # 子代理记录跟对话记录在同一个项目目录（主目录的或 worktree 的）。
+            del bases["project"]
+            bases[area] = base
+            candidates = [(area, base / f"{sid}.jsonl")]
+        for area, base in bases.items():
+            folder = base / sid
+            if not folder.is_dir() or folder.is_symlink():
+                continue
+            for parent, dirs, names in os.walk(folder, followlinks=False):
+                dirs[:] = [d for d in dirs if not (Path(parent) / d).is_symlink()]
+                candidates += [
+                    (area, Path(parent) / n)
+                    for n in names
+                    if (Path(parent) / n).is_file() and not (Path(parent) / n).is_symlink()
+                ]
+        return bases, candidates
+
+    def session_export(self, data: dict) -> dict:
+        """列出要带走的会话文件（哪些文件见 session_files），每项带上所属 relay 会话。
+
+        平台确认目标节点认得 worktree 区域时传 worktree=true。
         """
         working_dir = str(data.get("working_dir") or "")
         with_worktree = data.get("worktree") is True
@@ -499,46 +570,10 @@ class Agent:
         for sid in wanted:
             if not isinstance(sid, str) or not SESSION_ID.fullmatch(sid):
                 raise OperationError("会话列表无效")
-            bases = self.session_areas(working_dir)
-            if self.provider == "codex":
-                rollout = self.codex_rollout(sid)
-                if rollout is None:
-                    continue
-                candidates = [("codex", rollout)]
-            elif self.provider == "antigravity":
+            found = self.session_files(working_dir, sid, with_worktree=with_worktree)
+            if found is None:
                 continue
-            elif self.provider == "opencode":
-                if not self.opencode_export(sid):
-                    continue
-                candidates = []
-            else:
-                found = [("project", self.claude_project_dir(working_dir))]
-                if with_worktree:
-                    found.append(("worktree", self.worktree_project_dir(working_dir, sid)))
-                found = [
-                    (area, base)
-                    for area, base in found
-                    if (base / f"{sid}.jsonl").is_file()
-                    and not (base / f"{sid}.jsonl").is_symlink()
-                ]
-                if not found:
-                    continue
-                area, base = max(found, key=lambda item: (item[1] / f"{sid}.jsonl").stat().st_mtime)
-                # 子代理记录跟对话记录在同一个项目目录（主目录的或 worktree 的）。
-                del bases["project"]
-                bases[area] = base
-                candidates = [(area, base / f"{sid}.jsonl")]
-            for area, base in bases.items():
-                folder = base / sid
-                if not folder.is_dir() or folder.is_symlink():
-                    continue
-                for parent, dirs, names in os.walk(folder, followlinks=False):
-                    dirs[:] = [d for d in dirs if not (Path(parent) / d).is_symlink()]
-                    candidates += [
-                        (area, Path(parent) / n)
-                        for n in names
-                        if (Path(parent) / n).is_file() and not (Path(parent) / n).is_symlink()
-                    ]
+            bases, candidates = found
             sizes = [(area, path, path.stat().st_size) for area, path in candidates]
             size = sum(n for _area, _path, n in sizes)
             # 一个超大的会话（长会话的 rollout 可达数百 MB）不能拖垮其他会话：只跳过它自己。
@@ -562,6 +597,22 @@ class Agent:
                     }
                 )
         return {"success": True, "files": files, "skipped": skipped}
+
+    def session_mirror_status(self, data: dict) -> dict:
+        """这些会话在工作目录里的镜像情况（见 state_mirror.status）。"""
+        from . import state_mirror
+
+        working_dir = str(data.get("working_dir") or "")
+        wanted = data.get("sessions")
+        if (
+            not isinstance(wanted, list)
+            or len(wanted) > 500
+            or any(not isinstance(sid, str) or not SESSION_ID.fullmatch(sid) for sid in wanted)
+        ):
+            raise OperationError("会话列表无效")
+        # 刚结束的那一轮可能还在镜像：等它落好再看。
+        self.state_mirror_idle(working_dir, state_mirror.IDLE_WAIT)
+        return {"success": True, **state_mirror.status(self, working_dir, wanted)}
 
     def session_read(self, data: dict) -> dict:
         path = self.session_path(
@@ -1392,6 +1443,8 @@ class Agent:
             raise OperationError("操作已取消")
         kind = data.get("type")
         if kind == "ping":
+            from . import state_mirror
+
             return {
                 "success": True,
                 "message": "pong",
@@ -1416,6 +1469,18 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 换机复制可带上工作目录里的会话状态镜像（.coreman-state/），平台要求时才带。
+                "workspace_state": 1
+                if state_mirror.SUPPORTED and self.state_mirror_enabled()
+                else 0,
+                # 能报告各会话的镜像是否与本机一致（session-mirror-status），一致的不用再逐个搬。
+                "session_mirror": (
+                    1
+                    if state_mirror.SUPPORTED
+                    and self.provider in state_mirror.PROVIDERS
+                    and self.state_mirror_enabled()
+                    else 0
+                ),
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
@@ -1473,11 +1538,18 @@ class Agent:
                 return self.install_skill(data)
             if kind == "session-purge":
                 return self.session_purge(data)
-            if kind in {"session-export", "session-read", "session-import"}:
+            if kind in {
+                "session-export",
+                "session-read",
+                "session-import",
+                "session-mirror-status",
+            }:
                 from .workspace import Workspace
 
                 # 只为本员工自己的工作目录读写会话。
                 Workspace(self, data)
+                if kind == "session-mirror-status":
+                    return self.session_mirror_status(data)
                 if kind == "session-export":
                     return self.session_export(data)
                 if kind == "session-read":

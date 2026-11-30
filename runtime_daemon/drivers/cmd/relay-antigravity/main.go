@@ -294,7 +294,9 @@ func prepare(ctx context.Context, req *openai.ChatCompletionRequest, spec *turnS
 		log.Printf("Resuming antigravity conversation=%s for session_id=%s", spec.Resume, req.SessionID)
 		spec.Prompt = lastUserPrompt(req.Messages, uploadDir)
 	} else {
-		spec.Prompt = freshPrompt(req.Messages, uploadDir, "")
+		// No conversation here: the platform's text continuation (sent only for
+		// a session it believes was carried over) goes into the fresh prompt.
+		spec.Prompt = freshPrompt(req.Messages, uploadDir, req.ResumeFallback)
 	}
 	appendText, notice, err := stageRules(joinSystemMessages(req.Messages), spec.RulesDir, spec.Resume == "")
 	spec.SystemAppend = appendText

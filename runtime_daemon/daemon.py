@@ -7,6 +7,7 @@ import asyncio
 import base64
 import contextlib
 import fcntl
+import functools
 import getpass
 import hashlib
 import hmac
@@ -30,6 +31,7 @@ from pathlib import Path
 import httpx
 
 from runtime_daemon import PROTOCOL_VERSION, __version__, live, worktree
+from runtime_daemon import state_mirror as mirror_module
 from runtime_daemon.agent import (
     COMMAND_CANCEL,
     SEAT_OPERATIONS,
@@ -61,6 +63,8 @@ from runtime_daemon.logs import (
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
 from runtime_daemon.sandbox import remove_tree
 from runtime_daemon.seats import SeatLogins, Seats, opencode_auth_file
+from runtime_daemon.state_mirror import PROVIDERS as MIRROR_PROVIDERS
+from runtime_daemon.state_mirror import MirrorQueue
 from runtime_daemon.tls import build_trust_bundle, client_context
 from runtime_daemon.workspace import MARKER, TRASH_DIR, TRASH_ENTRY_NAME, reserved
 
@@ -615,6 +619,12 @@ class RuntimeAgent(Agent):
     def live_sessions(self) -> list[str]:
         return self.daemon.live_table.ids() if self.provider == "claude" else []
 
+    def state_mirror_idle(self, working_dir: str, timeout: float) -> bool:
+        return self.daemon.state_mirror.wait_idle(str(self.workspace(working_dir)), timeout)
+
+    def state_mirror_enabled(self) -> bool:
+        return self.daemon.mirror_enabled(self.provider)
+
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位的增删、登录与切换（见 seats）。不占实例锁：等管理员授权期间其它操作照常。"""
         seats, provider = self.daemon.seats, self.provider
@@ -966,6 +976,10 @@ class Daemon:
         )
         self.seat_logins = SeatLogins()
         self.agents: dict[str, RuntimeAgent] = {}
+        # 会话状态镜像（见 state_mirror）：对话请求带 state_mirror 时才工作。
+        self.state_mirror = MirrorQueue(
+            self.agents, self.config.get("state_mirror_max_bytes"), self.mirror_enabled
+        )
         self.tasks: dict[str, asyncio.Task] = {}
         self.task_info: dict[str, dict] = {}
         # claude 各代驱动手上的后台阶段会话（见 live），以及正在转发的 /live/* 调用（不占槽位）。
@@ -1383,6 +1397,11 @@ class Daemon:
             cap = await asyncio.to_thread(cli_status, provider)
             # 守护进程自己的能力，不看驱动：记忆在工作目录的 .coreman-memory/，两种后端共用。
             cap["memory_layout_v1"] = True
+            # 也是守护进程自己的能力：每轮结束把会话状态镜像到工作目录、开轮前恢复（见
+            # state_mirror）。Antigravity 的会话不随换机迁移；助理专用实例只跑沙箱里的轮次；
+            # 缺少逐级打开目录所需接口的平台上镜像不工作；config.json 里 state_mirror 设为
+            # false 的节点不参与（平台就不会向它要镜像）。
+            cap["state_mirror_v1"] = self.mirror_enabled(provider)
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。
@@ -1447,6 +1466,15 @@ class Daemon:
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["seats"] = await asyncio.to_thread(self.seat_states, provider)
+
+    def mirror_enabled(self, provider: str) -> bool:
+        """本节点在这个后端上参与会话状态镜像：能力位与每个请求都按它判断。"""
+        return (
+            mirror_module.SUPPORTED
+            and provider in MIRROR_PROVIDERS
+            and not self.assistant_only
+            and self.config.get("state_mirror", True) is not False
+        )
 
     def validate_command(self, command: dict) -> dict:
         provider = command["provider"]
@@ -1545,6 +1573,8 @@ class Daemon:
         frames = FrameBatcher(lambda batch: self.send_frames(identity, batch))
         operation_name = ""
         chat_gen = None
+        mirror_turn = None
+        prepare = None
 
         try:
             data = self.validate_command(command)
@@ -1552,6 +1582,12 @@ class Daemon:
                 # 后台阶段的观察与控制：不记在途对话（会话本身已按后台会话计数）。
                 await self.execute_live(command, data, frames)
                 return
+            # 会话状态镜像的要求只给守护进程看，不转给驱动。
+            mirror_spec = (
+                data.pop("state_mirror", None)
+                if command["path"] == "/v1/chat/completions"
+                else None
+            )
             if command["path"] == "/v1/chat/completions" and "sandbox" in data:
                 # 个人助理的一轮：在沙箱里另起驱动（见 assistant_turns），帧与收尾都在里面发。
                 await self.assistant.run(identity, provider, data, frames)
@@ -1562,6 +1598,25 @@ class Daemon:
                 self.live_calls.add(identity)
             if command["path"] == "/v1/chat/completions" and not live_join:
                 await self.attach_memory(provider, data)
+            if mirror_spec is not None:
+                mirror_turn = self.state_mirror.admit(
+                    provider, data.get("working_dir"), data.get("session_id"), mirror_spec
+                )
+            if mirror_turn is not None:
+                # 开轮前先从镜像恢复（本机没有这个会话的原生文件、或比镜像旧），再记下这一轮开始了。
+                # 写进后台阶段的进程时不恢复：那个进程正写着本机的文件。
+                # 请求在这里被取消时线程还会跑完（可能写下 turn.open）：用 shield 留着它，
+                # 收尾时等它做完再排镜像，免得留下没人清的标记。
+                prepare = asyncio.get_running_loop().run_in_executor(
+                    None,
+                    functools.partial(
+                        self.state_mirror.prepare,
+                        mirror_turn,
+                        restore_first=not live_join,
+                        has_fallback=bool(data.get("resume_fallback")),
+                    ),
+                )
+                await asyncio.shield(prepare)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 data["working_dir"] = str(
@@ -1639,10 +1694,14 @@ class Daemon:
                             seat = self.driver_seats.get(
                                 (provider, gen), self.seats.active(provider)
                             )
+                            runtime: dict = {"seat_id": seat}
+                            if mirror_turn is not None and mirror_turn.marked:
+                                # 告诉平台：这一轮结束后会把会话状态镜像到工作目录。
+                                runtime["state_mirror"] = True
                             await frames.add(
                                 (
                                     "data: "
-                                    + json.dumps({"x_runtime": {"seat_id": seat}, "choices": []})
+                                    + json.dumps({"x_runtime": runtime, "choices": []})
                                     + "\n\n"
                                 ).encode()
                             )
@@ -1674,6 +1733,15 @@ class Daemon:
             with contextlib.suppress(Exception):
                 await frames.finish(error="execution_failed")
         finally:
+            if mirror_turn is not None:
+                # 响应已经发完（或这一轮已失败、被取消）：排队镜像，不等它。准备步骤还在线程里
+                # 跑时（取消得早）等它跑完再排，这样 finish 看到的 marked 是最终值。
+                if prepare is not None and not prepare.done():
+                    prepare.add_done_callback(
+                        lambda _done, turn=mirror_turn: self.state_mirror.finish(turn)
+                    )
+                else:
+                    self.state_mirror.finish(mirror_turn)
             self.task_info.pop(identity, None)
             self.live_calls.discard(identity)
             if provider == "claude" and chat_gen is not None:

@@ -45,6 +45,8 @@ PROBE_TOKEN = re.compile(r"[0-9a-f]{32}")
 MARKER = ".coreman-workspace.json"
 # 员工记忆：Claude 与 Codex 共用；`.coreman-` 前缀让文件管理看不到、换机复制不带（经平台库部署）。
 MEMORY_DIR = ".coreman-memory"
+# 会话状态镜像（见 state_mirror.py）：每个 relay 会话的原生文件在工作目录里留的一份副本。
+STATE_DIR = ".coreman-state"
 EXCLUDED = {
     ".git",
     ".ssh",
@@ -337,8 +339,9 @@ def secret_name(name):
     )
 
 
-def forbidden(name, transfer=False):
+def forbidden(name, transfer=False, state=False):
     """transfer=True 用于换机复制：.git 随工作目录一起迁移，文件管理里仍然看不到它。
+    再加 state=True（平台要求带上会话状态镜像）时，放行工作目录顶层的 .coreman-state/。
 
     换机复制不在这里按凭据名拦：源节点上由 Workspace.shareable 判断，被 Git 跟踪的照常带走
     （内容本来就在随迁的 .git 里，如多语言包 messages/en/auth.json、.env.example）。
@@ -347,6 +350,9 @@ def forbidden(name, transfer=False):
     parts = PurePosixPath(name).parts
     if transfer and ".git" in parts[:-1] and parts[-1].endswith(".lock"):
         return True
+    if transfer and state and parts[:1] == (STATE_DIR,):
+        # 只放行顶层这一个目录名：它里面的路径照常检查。
+        parts = parts[1:]
     return any(
         (p in EXCLUDED and not (transfer and p == ".git")) or p.startswith(".coreman-")
         for p in parts
@@ -556,6 +562,7 @@ def link_skills(directory):
 GITIGNORE = f"""# 技能（.agents、.claude）与 MCP 配置（.mcp.json）随仓库提交，这里只排除本机文件。
 /{MARKER}
 /{MEMORY_DIR}/
+/{STATE_DIR}/
 .env
 .env.*
 .claude/settings.local.json
@@ -593,6 +600,8 @@ class Workspace:
                 inside = True
         self.root = agent.workspace(str(data.get("working_dir") or ""))
         self.checked_repos = set()
+        # 平台要求换机复制带上会话状态镜像（.coreman-state/）；两端都报 workspace_state 时才会传。
+        self.state = data.get("state_mirror") is True
         self.bot = str(data.get("bot_id") or "")
         if not self.bot:
             raise self.error("缺少员工标识")
@@ -609,14 +618,14 @@ class Workspace:
         if not isinstance(name, str) or "\x00" in name or "\\" in name:
             raise self.error("文件路径无效")
         p = PurePosixPath(name)
-        if p.is_absolute() or ".." in p.parts or forbidden(name, transfer):
+        if p.is_absolute() or ".." in p.parts or forbidden(name, transfer, self.state):
             raise self.error("该文件路径不允许访问")
         target = root / p
         resolved = target.resolve()
         if not resolved.is_relative_to(root.resolve()):
             raise self.error("文件超出工作目录")
         rel = resolved.relative_to(root.resolve()).as_posix()
-        if forbidden(rel, transfer):
+        if forbidden(rel, transfer, self.state):
             raise self.error("链接目标不允许访问")
         # 源节点读工作目录本身时，凭据名文件只放行被 Git 跟踪的；目标节点写的是暂存目录。
         if transfer and root == self.root and not self.shareable(rel):
@@ -978,12 +987,37 @@ class Workspace:
                     raise self.error(
                         "工作目录超过迁移上限（5 万个文件或 4G，可从远端重新克隆的仓库不计）"
                     )
-        return {
+        result = {
             "manifest": manifest,
             "excluded": excluded[:1000],
             "total_size": total,
             "repos": descriptors,
         }
+        if self.state:
+            # 镜像带不下（会让整次迁移超限）、或刚结束的一轮还没镜像完，就不带：平台据此改回逐个
+            # 搬会话文件，不会因为镜像让本来能成的换机失败。
+            found = self.state_files(max_files - len(manifest), max_total - total)
+            if found is not None:
+                manifest += found[0]
+                result["total_size"] = total + found[1]
+            result["state_included"] = found is not None
+        return result
+
+    def state_files(self, files_left, bytes_left):
+        """会话状态镜像（.coreman-state/）里随换机带走的文件：(清单项, 总大小)。不带时返回 None：
+        节点不参与镜像、刚结束的一轮还没镜像完、或带上会超过迁移上限。"""
+        from . import state_mirror
+
+        if not state_mirror.SUPPORTED or not self.agent.state_mirror_enabled():
+            return None
+        # 等镜像与列清单、算哈希共用一份时间：不能让带镜像把导出拖过平台的超时。
+        deadline = state_mirror.now() + state_mirror.STATE_EXPORT_BUDGET
+        wait = min(state_mirror.IDLE_WAIT, deadline - state_mirror.now())
+        if not self.agent.state_mirror_idle(str(self.root), wait):
+            return None
+        if state_mirror.now() >= deadline:
+            return None
+        return state_mirror.transfer_files(self.root, files_left, bytes_left, deadline)
 
     def shareable(self, rel):
         """换机复制能否带走：不像凭据，或虽然像凭据但被所在仓库跟踪。"""
@@ -1363,7 +1397,7 @@ class Workspace:
                     continue
                 info = tarfile.TarInfo(entry["path"])
                 info.size, info.mode = entry["size"], 0o600
-                with self.path(entry["path"], transfer=True).open("rb") as f:
+                with self.source_file(entry["path"]) as f:
                     reader = HashingReader(f)
                     try:
                         tar.addfile(info, reader)
@@ -1381,6 +1415,17 @@ class Workspace:
             direct = self.agent.direct
             result["served"] = direct is not None and direct.serve(token, pack)
         return result
+
+    def source_file(self, rel):
+        """打包时读源文件。会话状态镜像里的文件（员工写得到）只经目录描述符打开，不跟随链接。"""
+        if self.state and PurePosixPath(rel).parts[:1] == (STATE_DIR,):
+            from . import state_mirror
+
+            try:
+                return state_mirror.open_transfer_file(self.root, rel)
+            except OSError as exc:
+                raise self.error("源文件在复制时发生变化，请重试") from exc
+        return self.path(rel, transfer=True).open("rb")
 
     def unpack(self):
         """目标节点整包换机：按顺序接收压缩包，收齐后核对大小与哈希，只按清单解出普通文件。
@@ -1505,6 +1550,11 @@ class Workspace:
             if not p.is_file() or p.stat().st_size != entry["size"] or digest(p) != entry["hash"]:
                 raise self.error("迁移文件不完整或校验失败")
             p.chmod(int(entry.get("mode", 0o644)) & 0o777)
+            if PurePosixPath(entry["path"]).parts[:1] == (STATE_DIR,):
+                # 镜像目录只给本用户：解包时建的目录按默认权限，这里收紧。
+                for parent in PurePosixPath(entry["path"]).parents:
+                    if str(parent) != ".":
+                        (files / parent).chmod(0o700)
         for entry in record["manifest"]:
             if "link" in entry:
                 p = self.path(entry["path"], files, allow_link=True, transfer=True)

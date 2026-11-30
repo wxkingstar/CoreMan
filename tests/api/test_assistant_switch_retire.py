@@ -10,6 +10,7 @@ from sqlalchemy import select
 from coreman.core.assistants import retired_dirs
 from coreman.core.db.models import AssistantRetiredDir, RelayServer, User
 from coreman.core.db.session import make_session_factory
+from coreman.core.relay import agent_client
 from runtime_daemon import workspace as node_workspace
 from tests.api.conftest import login_existing
 from tests.api.test_workspace_migration import _assistant_agents, _real_agents, _switch
@@ -32,6 +33,8 @@ async def test_switching_away_retires_the_old_directory_and_the_node_removes_it(
 
     async def call(relay, cipher, operation, payload=None):
         calls.append(operation)
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         return agents[relay.id].dispatch({"type": operation, **(payload or {})})
 
     monkeypatch.setattr(retired_dirs, "call_agent", call)

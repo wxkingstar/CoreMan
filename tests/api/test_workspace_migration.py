@@ -5,6 +5,7 @@ import json
 import os
 import uuid
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
@@ -12,6 +13,7 @@ from sqlalchemy import select
 from coreman.core.bus import tasks
 from coreman.core.db.models import Memory, User
 from coreman.core.knowledge import memory_transfer
+from coreman.core.relay import agent_client
 from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_existing
 from tests.fakes.runtime_node import add_node_relay
@@ -166,6 +168,8 @@ async def test_existing_mode_takes_over_unmarked_shared_directory(
     (shared / "report.csv").write_text("a,b\n")
 
     async def call(relay, cipher, operation, payload=None):
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         try:
             result = agents[relay.id].dispatch({"type": operation, **(payload or {})})
         except OperationError as exc:
@@ -275,6 +279,8 @@ async def test_copy_moves_real_files_and_memory_before_binding(
         if operation == "deploy-memory":
             await db_session.refresh(bot)
             assert bot.relay_server_id == old.id
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         try:
             result = agents[relay.id].dispatch({"type": operation, **(payload or {})})
         except OperationError as exc:
@@ -380,6 +386,8 @@ async def test_copy_replaces_occupied_target_with_git_and_newer_memory(
     os.utime(stale_memory, (later, later))
 
     async def call(relay, cipher, operation, payload=None):
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         try:
             result = agents[relay.id].dispatch({"type": operation, **(payload or {})})
         except OperationError as exc:
@@ -536,8 +544,11 @@ async def _real_agents(
     from coreman.core.db.models import RuntimeNode
     from runtime_daemon.agent import Agent, OperationError
 
-    model = "codex/gpt-6.1-sol" if provider == "codex" else "claude-sonnet-5-5"
+    model = {"codex": "codex/gpt-6.1-sol", "opencode": "opencode/demo"}.get(
+        provider, "claude-sonnet-5-5"
+    )
     bot, old, _ = await seed_bot(db_session, model=model)
+    old.model_provider = provider
     src_root = tmp_path / "source"
     dst_root = src_root if shared else tmp_path / "destination"
     src_root.mkdir()
@@ -568,6 +579,8 @@ async def _real_agents(
 
     async def call(relay, cipher, operation, payload=None):
         seen.append((operation, payload or {}))
+        # 平台没登记的操作 call_agent 不会发出去：假节点也不能接。
+        assert operation in agent_client.OPERATIONS, operation
         try:
             result = agents[relay.id].dispatch({"type": operation, **(payload or {})})
         except OperationError as exc:
@@ -1744,3 +1757,628 @@ async def test_switch_still_completes_when_the_node_link_cannot_be_recorded(
     await db_session.refresh(bot)
     assert bot.relay_server_id == target.id
     assert await node_links.shared_with(db_session, old.runtime_node_id) == set()
+
+
+async def _mirrored_claude_session(db_session, bot, agent, key="u1", *, mirror=True):
+    """给员工建一个聊过的 Claude 会话（原生文件在 agent 上），mirror=True 时节点已镜像好。"""
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key=key,
+        backend="claude",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    sid = str(info.relay_session_id)
+    project = agent.claude_project_dir(bot.working_dir)
+    project.mkdir(parents=True, exist_ok=True)
+    (project / f"{sid}.jsonl").write_text('{"type":"user"}\n' * 20)
+    if mirror:
+        assert node_mirror.mirror(agent, bot.working_dir, sid) == "mirrored"
+    return sid
+
+
+async def _turn_on_state_mirror(db_session):
+    from coreman.core.db.models import Setting
+
+    db_session.add(Setting(key="session_state_mirror", value="on"))
+    await db_session.commit()
+
+
+async def test_sessions_with_a_current_mirror_are_not_copied_one_by_one(
+    db_session, monkeypatch, tmp_path
+):
+    """目标看得到同一份目录里的镜像：镜像与原生文件一致的会话直接算带到，其余照旧逐个搬。"""
+    from coreman.core.bots.workspace_transfer import copy_sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    mirrored = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    plain = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2", mirror=False)
+    seen.clear()
+
+    copied = await copy_sessions(
+        db_session, bot, old, target, bot.working_dir, bot.working_dir, None, mirror_visible=True
+    )
+
+    assert copied == {uuid.UUID(mirrored), uuid.UUID(plain)}
+    exports = [p for op, p in seen if op == "session-export"]
+    assert [p["sessions"] for p in exports] == [[plain]]
+    moved = {p["path"] for op, p in seen if op == "session-import"}
+    assert moved == {f"{plain}.jsonl"}
+    # 有镜像的那个：目标节点下一轮开始前自己从工作目录恢复。
+    assert node_mirror.restore(agents[target.id], bot.working_dir, mirrored) == "restored"
+    restored = agents[target.id].claude_project_dir(bot.working_dir) / f"{mirrored}.jsonl"
+    assert restored.read_text() == '{"type":"user"}\n' * 20
+
+
+@pytest.mark.parametrize("case", ["not-visible", "old-target", "target-opted-out"])
+async def test_sessions_are_copied_as_before_without_a_visible_mirror(
+    db_session, monkeypatch, tmp_path, case
+):
+    """镜像没随文件到目标、目标节点没升级或退出了镜像：不问镜像，全部照旧逐个搬。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    real = workspace_transfer.call_agent
+    drop = {"old-target": "session_mirror", "target-opted-out": "workspace_state"}.get(case)
+
+    async def legacy(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "ping" and relay.id == target.id and drop:
+            result = {k: v for k, v in result.items() if k != drop}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", legacy)
+    seen.clear()
+
+    copied = await workspace_transfer.copy_sessions(
+        db_session,
+        bot,
+        old,
+        target,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=case != "not-visible",
+    )
+
+    assert copied == {uuid.UUID(sid)}
+    operations = [op for op, _ in seen]
+    assert "session-mirror-status" not in operations and "session-import" in operations
+
+
+@pytest.mark.parametrize("failure", ["error", "garbage"])
+async def test_sessions_are_copied_as_before_when_the_mirror_status_is_unusable(
+    db_session, monkeypatch, tmp_path, failure
+):
+    """查镜像状态失败或回得不像样：不能让换机因此失败，全部照旧逐个搬。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    real = workspace_transfer.call_agent
+
+    async def broken(relay, cipher, operation, payload=None):
+        if operation == "session-mirror-status":
+            seen.append((operation, payload or {}))
+            if failure == "error":
+                raise workspace_transfer.AgentError("超时", code="timeout")
+            return {"success": True, "current": "oops"}
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", broken)
+    seen.clear()
+
+    copied = await workspace_transfer.copy_sessions(
+        db_session,
+        bot,
+        old,
+        target,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+
+    assert copied == {uuid.UUID(sid)}
+    assert "session-import" in [op for op, _ in seen]
+
+
+async def _copy_switch(client, db_session, bot, target):
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    return await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(bot.version)},
+    )
+
+
+async def test_cross_storage_switch_carries_the_mirror_instead_of_copying_sessions(
+    client, db_session, monkeypatch, tmp_path
+):
+    """开关开着的跨存储换机：.coreman-state/ 随文件一起到目标，会话不再逐个搬，映射原样保留。"""
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    moved = tmp_path / "destination" / bot.bot_key
+    assert (moved / ".coreman-state" / "claude" / sid / "manifest.json").exists()
+    operations = [op for op, _ in seen]
+    assert "session-mirror-status" in operations
+    assert "session-export" not in operations and "session-import" not in operations
+    # 换机的每一步都带着这个参数，两端节点才放行镜像目录。
+    steps = [p for op, p in seen if op.startswith("workspace-") and op != "workspace-info"]
+    assert steps and all(p.get("state_mirror") is True for p in steps)
+    (row,) = await sessions.list_for_bot(db_session, bot.id)
+    await db_session.refresh(row)
+    assert str(row.relay_session_id) == sid and str(row.inherited_from) == sid
+    # 目标上的下一轮开始前，会话从带过来的镜像恢复。
+    assert node_mirror.restore(agents[target.id], bot.working_dir, sid) == "restored"
+    assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+
+
+@pytest.mark.parametrize("node_status_is_blind", [True, False])
+async def test_a_session_whose_mirror_did_not_travel_is_still_copied_one_by_one(
+    client, db_session, monkeypatch, tmp_path, node_status_is_blind
+):
+    """镜像文件坏了：节点整个略过这个会话文件夹（换机仍报带了镜像），它不能被跳过。
+
+    node_status_is_blind=True 模拟只看清单的旧版 session-mirror-status（把所有会话报成 current），
+    平台自己也要核对清单里实际带过去的会话；False 是节点自己就不报它为 current。
+    """
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.chat import sessions
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    intact = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    broken = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2")
+    copy = Path(bot.working_dir) / ".coreman-state" / "claude" / broken / "files" / "project"
+    (copy / f"{broken}.jsonl").write_text("x")
+    await _turn_on_state_mirror(db_session)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "session-mirror-status" and node_status_is_blind:
+            result = {**result, "current": list((payload or {})["sessions"])}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    exports = [p for op, p in seen if op == "session-export"]
+    assert [p["sessions"] for p in exports] == [[broken]]
+    assert {p["path"] for op, p in seen if op == "session-import"} == {f"{broken}.jsonl"}
+    target_project = agents[target.id].claude_project_dir(bot.working_dir)
+    assert (target_project / f"{broken}.jsonl").read_text() == '{"type":"user"}\n' * 20
+    # 两个会话的映射都原样保留：首轮开始前，镜像完好的那个恢复，别的原生续聊或退回文本续接。
+    rows = await sessions.list_for_bot(db_session, bot.id)
+    assert {str(r.relay_session_id) for r in rows} == {intact, broken}
+    assert all(r.relay_session_id == r.inherited_from for r in rows)
+
+
+async def test_cross_storage_switch_is_unchanged_while_the_setting_is_off(
+    client, db_session, monkeypatch, tmp_path
+):
+    """开关默认关：镜像目录不随换机走，会话照旧逐个搬，发给节点的命令里没有新参数。"""
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert not (tmp_path / "destination" / bot.bot_key / ".coreman-state").exists()
+    operations = [op for op, _ in seen]
+    assert "session-mirror-status" not in operations and "session-import" in operations
+    assert not any("state_mirror" in p for _, p in seen)
+    assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+
+
+async def test_switch_does_not_ask_for_the_mirror_when_the_target_cannot_take_it(
+    client, db_session, monkeypatch, tmp_path
+):
+    """目标节点没升级（不报 workspace_state）：换机不带镜像参数，会话照旧逐个搬。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "ping" and relay.id == target.id:
+            result = {
+                k: v for k, v in result.items() if k not in {"workspace_state", "session_mirror"}
+            }
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert not any("state_mirror" in p for _, p in seen)
+    assert not (tmp_path / "destination" / bot.bot_key / ".coreman-state").exists()
+    assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+
+
+async def test_switch_retries_without_the_mirror_when_it_changes_while_packing(
+    client, db_session, monkeypatch, tmp_path
+):
+    """打包时镜像被重写（节点报「源文件在复制时发生变化」）：不带镜像重来一次，换机照常成功。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    real = workspace_transfer.call_agent
+    raised: list[bool] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if (
+            operation == "workspace-pack"
+            and (payload or {}).get("action") == "create"
+            and (payload or {}).get("state_mirror") is True
+        ):
+            seen.append((operation, payload))
+            raised.append(True)
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作",
+                code="operation_failed",
+                detail="源文件在复制时发生变化，请重试",
+            )
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert raised == [True]
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert len(exports) == 2
+    assert exports[0].get("state_mirror") is True and "state_mirror" not in exports[1]
+    # 重来的一次是干净的：新的传输标识，所有步骤都没有镜像参数。
+    after = seen[[i for i, (op, _) in enumerate(seen) if op == "workspace-export"][1] :]
+    assert not any("state_mirror" in p for _, p in after)
+    assert not (tmp_path / "destination" / bot.bot_key / ".coreman-state").exists()
+    assert (agents[target.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+    # 重来之后没有镜像到目标：会话不能被跳过，照旧逐个搬。
+    operations = [op for op, _ in after]
+    assert "session-mirror-status" not in operations and "session-import" in operations
+
+
+async def test_other_pack_failures_are_not_retried_without_the_mirror(
+    client, db_session, monkeypatch, tmp_path
+):
+    """只认「源文件在复制时发生变化」这一种：别的打包失败照旧让换机失败。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "workspace-pack" and (payload or {}).get("action") == "create":
+            raise workspace_transfer.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="迁移超过大小限制"
+            )
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code != 200
+    assert len([1 for op, _ in seen if op == "workspace-export"]) == 1
+
+
+def _mirror_status_calls(seen, relay):
+    """发给某个实例的 session-mirror-status 的会话列表（seen 里记了收到它的实例）。"""
+    return [p["sessions"] for op, p, r in seen if op == "session-mirror-status" and r == relay.id]
+
+
+def _record_relays(monkeypatch, seen):
+    """在 seen 里同时记下每次调用发给了哪个实例：(操作, 参数, 实例 id)。"""
+    from coreman.core.bots import workspace_transfer
+
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        seen.append((operation, payload or {}, relay.id))
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+
+
+async def test_a_session_is_skipped_only_when_the_target_confirms_it_can_read_the_mirror(
+    db_session, monkeypatch, tmp_path
+):
+    """源节点说镜像一致、目标也打得开这份镜像：才算带到；目标被问的只是源认可的那几个。"""
+    from coreman.core.bots.workspace_transfer import copy_sessions
+
+    bot, old, target, agents, _ = await _real_agents(db_session, tmp_path, monkeypatch, shared=True)
+    mirrored = await _mirrored_claude_session(db_session, bot, agents[old.id], "u1")
+    plain = await _mirrored_claude_session(db_session, bot, agents[old.id], "u2", mirror=False)
+    seen: list = []
+    _record_relays(monkeypatch, seen)
+
+    copied = await copy_sessions(
+        db_session, bot, old, target, bot.working_dir, bot.working_dir, None, mirror_visible=True
+    )
+
+    assert copied == {uuid.UUID(mirrored), uuid.UUID(plain)}
+    assert [set(asked) for asked in _mirror_status_calls(seen, old)] == [{mirrored, plain}]
+    assert _mirror_status_calls(seen, target) == [[mirrored]]
+    assert {p["path"] for op, p, _ in seen if op == "session-import"} == {f"{plain}.jsonl"}
+
+
+@pytest.mark.parametrize("answer", ["blind", "error", "garbage"])
+async def test_sessions_are_copied_as_before_when_the_target_cannot_use_the_mirror(
+    db_session, monkeypatch, tmp_path, answer
+):
+    """目标打不开镜像（如共享盘上两台节点用户不同，它的 available 里没有）、问不到或回得不像样：
+    一个都不跳过，全部照旧逐个搬。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    real = workspace_transfer.call_agent
+    asked: list[str] = []
+
+    async def call(relay, cipher, operation, payload=None):
+        if operation == "session-mirror-status" and relay.id == target.id:
+            asked.append(operation)
+            if answer == "error":
+                raise workspace_transfer.AgentError("超时", code="timeout")
+            if answer == "garbage":
+                return {"success": True, "current": [sid], "available": "oops"}
+            result = await real(relay, cipher, operation, payload)
+            return {**result, "available": []}
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    seen.clear()
+
+    copied = await workspace_transfer.copy_sessions(
+        db_session,
+        bot,
+        old,
+        target,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+
+    assert asked == ["session-mirror-status"]
+    assert copied == {uuid.UUID(sid)}
+    assert {p["path"] for op, p in seen if op == "session-import"} == {f"{sid}.jsonl"}
+
+
+async def test_cross_storage_switch_asks_the_target_after_the_files_arrived(
+    client, db_session, monkeypatch, tmp_path
+):
+    """跨存储换机：文件（连同镜像）落到目标之后才问目标，问的是目标上的那份目录。"""
+    bot, old, target, agents, _ = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    seen: list = []
+    _record_relays(monkeypatch, seen)
+
+    response = await _copy_switch(client, db_session, bot, target)
+
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    operations = [op for op, _, _ in seen]
+    asked = next(
+        i
+        for i, (op, _, relay) in enumerate(seen)
+        if op == "session-mirror-status" and relay == target.id
+    )
+    assert operations.index("workspace-finish") < asked
+    assert seen[asked][1]["working_dir"] == str(tmp_path / "destination" / bot.bot_key)
+    assert seen[asked][1]["sessions"] == [sid]
+    assert "session-import" not in operations
+
+
+async def _third_runtime(db_session, tmp_path, agents, provider="claude"):
+    """第三台节点（自己的存储与 home）：同一夹具里接着往下换。"""
+    from runtime_daemon.agent import Agent
+
+    root = tmp_path / "third"
+    root.mkdir()
+    relay = await add_node_relay(
+        db_session, name="third", provider=provider, workspace_root=str(root)
+    )
+    await db_session.commit()
+    agents[relay.id] = Agent(
+        root=root,
+        home=tmp_path / "home3",
+        api_url="http://test",
+        token="x" * 32,
+        relay_id=str(relay.id),
+        provider=provider,
+        sessions_dir=tmp_path / "home3" / "relay-sessions",
+    )
+    return relay
+
+
+async def test_session_kept_through_its_mirror_survives_the_next_switch_without_a_turn(
+    client, db_session, monkeypatch, tmp_path
+):
+    """A→B 经镜像带过去、在 B 上还没聊过一轮又换到 C：照样经镜像带走，不改成文本续接。"""
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    bot, old, middle, agents, seen = await _real_agents(db_session, tmp_path, monkeypatch)
+    sid = await _mirrored_claude_session(db_session, bot, agents[old.id])
+    await _turn_on_state_mirror(db_session)
+    third = await _third_runtime(db_session, tmp_path, agents)
+
+    first = await _copy_switch(client, db_session, bot, middle)
+    assert first.status_code == 200, first.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == middle.id
+    # B 上没有这个会话的原生文件：它只在镜像里。
+    assert not (agents[middle.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl").exists()
+    seen.clear()
+
+    second = await _copy_switch(client, db_session, bot, third)
+
+    assert second.status_code == 200, second.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == third.id
+    operations = [op for op, _ in seen]
+    assert "session-mirror-status" in operations
+    assert "session-export" not in operations and "session-import" not in operations
+    (row,) = await sessions.list_for_bot(db_session, bot.id)
+    await db_session.refresh(row)
+    assert str(row.relay_session_id) == sid
+    assert node_mirror.restore(agents[third.id], bot.working_dir, sid) == "restored"
+    restored = agents[third.id].claude_project_dir(bot.working_dir) / f"{sid}.jsonl"
+    assert restored.read_text() == '{"type":"user"}\n' * 20
+
+
+async def test_opencode_sessions_are_always_moved_the_old_way(db_session, monkeypatch, tmp_path):
+    """OpenCode 的镜像比不出是不是最新的：即使镜像就在同一份目录里，会话也照旧逐个搬。"""
+    from coreman.core.bots.workspace_transfer import copy_sessions
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+    from tests.unit.test_runtime_state_mirror import fake_opencode, known_to_opencode
+
+    fake_opencode(tmp_path, monkeypatch)
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True, provider="opencode"
+    )
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="u1",
+        backend="opencode",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    sid = str(info.relay_session_id)
+    source = agents[old.id]
+    (source.sessions_dir / sid).mkdir(parents=True)
+    (source.sessions_dir / sid / "opencode_session.txt").write_text("ses_abc1234567")
+    known_to_opencode(source, "ses_abc1234567")
+    assert node_mirror.mirror(source, bot.working_dir, sid) == "mirrored"
+    seen.clear()
+
+    copied = await copy_sessions(
+        db_session, bot, old, target, bot.working_dir, bot.working_dir, None, mirror_visible=True
+    )
+
+    assert copied == {uuid.UUID(sid)}
+    moved = {p["path"] for op, p in seen if op == "session-import"}
+    assert f"{sid}/opencode_session.txt" in moved
+    assert (agents[target.id].sessions_dir / sid / "opencode_session.txt").read_text() == (
+        "ses_abc1234567"
+    )
+
+
+async def test_codex_session_whose_binding_was_reaped_on_the_target_is_copied(
+    db_session, monkeypatch, tmp_path
+):
+    """A → B → A：回到 A 时 A 的驱动早已清掉这个会话的绑定（闲置超过有效期），rollout 还在。A 上的
+    恢复会拒绝这份来历不明的 rollout，所以 A 不能报它可用：会话照旧逐个搬，搬完在 A 上绑好。"""
+    from coreman.core.bots.workspace_transfer import copy_sessions
+    from coreman.core.chat import sessions
+    from runtime_daemon import state_mirror as node_mirror
+
+    monkeypatch.delenv("CODEX_HOME", raising=False)
+    bot, a_relay, b_relay, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True, provider="codex"
+    )
+    info = await sessions.get_or_create(
+        db_session,
+        bot_id=bot.id,
+        session_key="u1",
+        backend="codex",
+        ttl_hours=72,
+        speaker_user_id=None,
+    )
+    await db_session.commit()
+    sid, thread = str(info.relay_session_id), str(uuid.uuid4())
+    a, b = agents[a_relay.id], agents[b_relay.id]
+    rollout = f"2026/10/21/rollout-2026-10-21T08-00-00-{thread}.jsonl"
+    (a.codex_sessions_dir() / rollout).parent.mkdir(parents=True)
+    (a.codex_sessions_dir() / rollout).write_text('{"type":"session_meta"}\n' * 10)
+    (a.sessions_dir / sid).mkdir(parents=True)
+    (a.sessions_dir / sid / "codex_thread.txt").write_text(thread)
+    assert node_mirror.mirror(a, bot.working_dir, sid) == "mirrored"
+    # A → B：经镜像带过去；B 上恢复、聊了一轮、镜像回工作目录。
+    first = await copy_sessions(
+        db_session,
+        bot,
+        a_relay,
+        b_relay,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+    assert first == {uuid.UUID(sid)}
+    assert node_mirror.restore(b, bot.working_dir, sid) == "restored"
+    with (b.codex_sessions_dir() / rollout).open("a") as f:
+        f.write('{"type":"turn on b"}\n')
+    assert node_mirror.mirror(b, bot.working_dir, sid) == "mirrored"
+    # A 的驱动清掉了闲置会话的目录（连同绑定），rollout 留着。
+    (a.sessions_dir / sid / "codex_thread.txt").unlink()
+    seen.clear()
+
+    back = await copy_sessions(
+        db_session,
+        bot,
+        b_relay,
+        a_relay,
+        bot.working_dir,
+        bot.working_dir,
+        None,
+        mirror_visible=True,
+    )
+
+    assert back == {uuid.UUID(sid)}
+    assert any(op == "session-import" and p["path"] == f"{sid}/codex_thread.txt" for op, p in seen)
+    assert (a.sessions_dir / sid / "codex_thread.txt").read_text() == thread
+    assert (a.codex_sessions_dir() / rollout).read_text() == (
+        b.codex_sessions_dir() / rollout
+    ).read_text()
