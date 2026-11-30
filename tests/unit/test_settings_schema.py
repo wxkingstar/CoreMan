@@ -16,6 +16,7 @@ def test_patch_partial_and_bounds() -> None:
         SettingsPatch(jwt_issuer="Bad Issuer")
     assert set(SETTING_DEFAULTS) == {
         "bootstrap_admin_enabled",
+        "onboarding_completed_at",
         "default_verbosity_level",
         "default_effort_level",
         "session_ttl_hours",
