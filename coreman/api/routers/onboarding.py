@@ -40,16 +40,17 @@ async def complete(
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
-    stamp = await mark_completed(store, actor.id)
-    await record_audit(
-        session,
-        action="onboarding.complete",
-        actor_id=actor.id,
-        actor_login=actor.login_name,
-        target_type="settings",
-        target_id="onboarding_completed_at",
-        diff={"onboarding_completed_at": [None, stamp]},
-        ip=client_ip(request),
-    )
-    await session.commit()
+    stamp, created = await mark_completed(store, actor.id)
+    if created:  # 重复提交不再记审计
+        await record_audit(
+            session,
+            action="onboarding.complete",
+            actor_id=actor.id,
+            actor_login=actor.login_name,
+            target_type="settings",
+            target_id="onboarding_completed_at",
+            diff={"onboarding_completed_at": [None, stamp]},
+            ip=client_ip(request),
+        )
+        await session.commit()
     return {"code": 0, "data": {"completed_at": stamp}}
