@@ -46,9 +46,30 @@ services:
       - /app/.venv/bin/python
       - -c
       - |
-        import base64, os, pathlib, pwd, secrets
+        import base64, os, pathlib, pwd, secrets, sys
         d = pathlib.Path("/run/coreman")
         env, pg = d / "coreman.env", d / "postgres_password"
+        user = pwd.getpwnam("coreman")
+        modes = {env: 0o600, pg: 0o644}
+
+        def put(path, text):
+            # 先写临时文件、设好属主和权限，再原子替换：中途失败不会留下半个文件。
+            tmp = path.with_name(path.name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+            os.chown(tmp, user.pw_uid, user.pw_gid)
+            os.chmod(tmp, modes[path])
+            os.replace(tmp, path)
+
+        if env.exists() != pg.exists():
+            # 只剩一半时不能补生成：数据库可能已用旧密码初始化。
+            print(
+                "secrets 卷不完整（coreman.env 与 postgres_password 只有一个）。"
+                "体验数据会全部清空：先运行 docker compose down -v，再 docker compose up -d --wait。",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         if not env.exists():
             pw = secrets.token_hex(16)
             values = {
@@ -59,13 +80,11 @@ services:
                 "POSTGRES_PASSWORD": pw,
                 "DATABASE_URL": f"postgresql+asyncpg://coreman:{pw}@postgres:5432/coreman",
             }
-            env.write_text("".join(f"{k}={v}\n" for k, v in values.items()))
-            pg.write_text(pw)
-        user = pwd.getpwnam("coreman")
-        for f in (env, pg):
+            put(pg, pw)
+            put(env, "".join(f"{k}={v}\n" for k, v in values.items()))
+        for f, mode in modes.items():
             os.chown(f, user.pw_uid, user.pw_gid)
-            f.chmod(0o600)
-        os.chmod(pg, 0o644)
+            f.chmod(mode)
         print("CoreMan 管理台：" + os.environ["PUBLIC_BASE_URL"] + "/")
         print("首次登录的账号密码：docker compose run --rm setup-info")
 

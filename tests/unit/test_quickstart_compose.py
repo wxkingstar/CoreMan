@@ -1,4 +1,7 @@
+import os
+import stat
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -61,3 +64,59 @@ def test_init_never_prints_password():
     assert "BOOTSTRAP_ADMIN_PASSWORD" not in "".join(
         line for line in script.splitlines() if "print(" in line
     )
+
+
+def _run_init(tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    """在临时目录里跑 init 脚本：换掉卷路径，属主改成当前用户。"""
+    _, doc = _render()
+    script = doc["services"]["init"]["command"][-1]
+    assert 'pathlib.Path("/run/coreman")' in script
+    assert 'pwd.getpwnam("coreman")' in script
+    script = script.replace('"/run/coreman"', repr(str(tmp_path))).replace(
+        'pwd.getpwnam("coreman")', "pwd.getpwuid(os.getuid())"
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PUBLIC_BASE_URL": "http://localhost:8080"},
+    )
+
+
+def _env_values(path: Path) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in path.read_text().splitlines())
+
+
+def test_init_generates_both_files_and_keeps_them(tmp_path):
+    first = _run_init(tmp_path)
+    assert first.returncode == 0, first.stderr
+    env, pg = tmp_path / "coreman.env", tmp_path / "postgres_password"
+    values = _env_values(env)
+    assert pg.read_text() == values["POSTGRES_PASSWORD"]
+    assert stat.S_IMODE(env.stat().st_mode) == 0o600
+    assert stat.S_IMODE(pg.stat().st_mode) == 0o644
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["coreman.env", "postgres_password"]
+    assert values["BOOTSTRAP_ADMIN_PASSWORD"] not in first.stdout + first.stderr
+    second = _run_init(tmp_path)
+    assert second.returncode == 0, second.stderr
+    assert _env_values(env) == values
+
+
+def test_init_refuses_half_written_secrets(tmp_path):
+    for keep in ("coreman.env", "postgres_password"):
+        (tmp_path / keep).write_text("old")
+        res = _run_init(tmp_path)
+        assert res.returncode != 0
+        assert "docker compose down -v" in res.stderr
+        # 不补生成另一半，也不动已有的那个。
+        assert [p.name for p in tmp_path.iterdir()] == [keep]
+        assert (tmp_path / keep).read_text() == "old"
+        (tmp_path / keep).unlink()
+
+
+def test_init_writes_postgres_password_first_via_replace():
+    _, doc = _render()
+    script = doc["services"]["init"]["command"][-1]
+    assert script.index("put(pg, pw)") < script.index("put(env,")
+    assert "os.replace(tmp, path)" in script
+    assert script.index("os.chmod(tmp") < script.index("os.replace(tmp")
