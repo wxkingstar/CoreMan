@@ -188,4 +188,4 @@ docker compose run --rm setup-info
   - `PUBLIC_BASE_URL` 与访问地址不一致；
   - CLI 未登录；
   - 飞书应用不在发消息人的可用范围内。
-- 已有部署升级后不受影响：`onboarding_completed_at` 为空但已有启用的员工时，迁移直接写入完成时间，不弹引导。
+- 已有部署升级后不受影响：`onboarding_completed_at` 为空但已在使用（有任何 AI 员工记录、引导管理员以外的成员或运行时节点）时，迁移直接写入完成时间，不弹引导。
