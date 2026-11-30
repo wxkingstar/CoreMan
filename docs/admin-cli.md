@@ -589,6 +589,15 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 停用不可撤销：撤掉授权、销毁数据密钥、清理工作目录，返回的只是「已开始停用」。开通范围与可选 AI 在平台设置里改（`assistant_eligibility`、`assistant_backends`）。助理里的内容（知识库、跟进事项、设置等）只对所有者本人在管理台里开放，命令行一律不受理。
 
+## 首次上手引导
+
+需要平台管理员角色。
+
+```bash
+coreman onboarding status      # Runtime、AI 员工、首条消息三步是否完成
+coreman onboarding complete    # 标记引导已完成；重复执行不再记审计
+```
+
 ## 平台设置
 
 需要平台管理员角色（`settings defaults` 除外）。
