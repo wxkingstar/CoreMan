@@ -1,8 +1,12 @@
+import asyncio
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.db.models import RelayServer, RuntimeNode
+from coreman.core.db.session import make_session_factory
 from coreman.core.relay.observations import HealthObservation, save_health
 from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.fakes.runtime_node import add_node, add_node_relay
@@ -329,3 +333,50 @@ async def test_shared_quota_skips_failed_reads_stale_values_and_other_plans(db_s
     )
     await db_session.refresh(b)
     assert b.rate_limit_7d_used_pct == 31
+
+
+async def test_turn_bookkeeping_and_node_heartbeat_do_not_deadlock(db_engine):
+    """收尾先后两次改同一实例行时，第二次会重查外键、要节点行的 KEY SHARE 锁；心跳先锁节点、
+    再改这一行。两边都得按「先节点、后实例」加锁，否则互相等成死锁、整轮回复被回滚。"""
+    factory = make_session_factory(db_engine)
+    async with factory() as setup:
+        relay = await add_node_relay(setup)
+        await setup.commit()
+    relay_id, node_id = relay.id, relay.runtime_node_id
+    now = datetime.now(UTC)
+
+    async with factory() as heartbeat, factory() as turn:
+        # 心跳：先锁节点行。
+        await heartbeat.execute(
+            select(RuntimeNode.id).where(RuntimeNode.id == node_id).with_for_update()
+        )
+
+        async def finalize() -> None:
+            for at in (now - timedelta(seconds=1), now):
+                await save_health(
+                    turn,
+                    relay_id,
+                    HealthObservation(
+                        status="healthy",
+                        check_kind="conversation",
+                        observed_at=at,
+                        reply_verified=True,
+                    ),
+                )
+            await turn.commit()
+
+        task = asyncio.create_task(finalize())
+        await asyncio.sleep(0.3)
+        # 心跳：再改这个节点的实例行。
+        await heartbeat.execute(
+            update(RelayServer)
+            .where(RelayServer.runtime_node_id == node_id)
+            .values(relay_version="9.9.9")
+        )
+        await heartbeat.commit()
+        await asyncio.wait_for(task, timeout=10)
+
+    async with factory() as check:
+        row = await check.get(RelayServer, relay_id)
+        assert row.relay_version == "9.9.9"
+        assert row.model_health["observed_at"] == now.isoformat()

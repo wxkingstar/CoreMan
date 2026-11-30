@@ -11,6 +11,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RelayServer, RuntimeNode
+from coreman.core.relay.accounts import lock_node
 
 
 class HealthObservation(BaseModel):
@@ -47,6 +48,7 @@ async def save_health(
     session: AsyncSession, relay_id: uuid.UUID, observation: HealthObservation
 ) -> None:
     """Serialize writers and reject out-of-order results without changing config version."""
+    await lock_node(session, relay_id)
     relay = await session.scalar(
         select(RelayServer).where(RelayServer.id == relay_id).with_for_update()
     )
