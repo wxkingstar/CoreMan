@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -85,44 +86,53 @@ async def resolve_speaker(
     return Speaker(userid, user.id, user.login_name, user.display_name)
 
 
-async def resolve_feishu_event_speaker(
-    session: AsyncSession, *, bot: Bot, event: InboundEvent, cipher: Cipher
-) -> Speaker:
-    """Resolve union identity from authenticated gateway's durable event only.
+@dataclass(frozen=True)
+class VerifiedFeishuSender:
+    """经过一致性核对的飞书发言者 id；`user_id` 可能为空（应用没开通 user_id 权限）。"""
 
-    Raw event and normalized columns must agree with the current bot app.
-    App-specific open_id is comparison evidence, never a global lookup key.
-    A reply-button click (`card.action.trigger`) is checked the same way against its operator;
-    its chat type is decided server-side by the gateway, so only the chat id is compared.
+    open_id: str
+    user_id: str
+    union_id: str
+
+
+def _raw_sender(event: InboundEvent) -> tuple[dict[str, Any], dict[str, Any], object, bool]:
+    """原始事件里的 header、发言者 id、发言者类型与「来源对得上」的判定。"""
+    raw = event.payload.get("raw") or {}
+    header = raw.get("header") or {}
+    source = raw.get("event") or {}
+    if header.get("event_type") == "card.action.trigger":
+        ids = source.get("operator") or {}
+        context = source.get("context") or {}
+        raw_sender_type: object = "user"  # 回调的 operator 只会是人
+        origin_ok = context.get("open_chat_id") == event.chat_id
+    else:
+        raw_sender = source.get("sender") or {}
+        ids = raw_sender.get("sender_id") or {}
+        message = source.get("message") or {}
+        raw_chat_type = message.get("chat_type")
+        raw_sender_type = raw_sender.get("sender_type")
+        origin_ok = (
+            header.get("event_type") == "im.message.receive_v1"
+            and message.get("chat_id") == event.chat_id
+            and message.get("message_id") == event.platform_msg_id
+            and isinstance(raw_chat_type, str)
+            and {"p2p": "single", "group": "group"}.get(raw_chat_type) == event.chat_type
+        )
+    return header, ids, raw_sender_type, origin_ok
+
+
+def verify_feishu_event_sender(
+    *, bot: Bot, event: InboundEvent, cipher: Cipher
+) -> VerifiedFeishuSender | None:
+    """核对已认证网关落库的事件：原始事件、归一化列与当前员工的应用必须一致。
+
+    对不上（别的应用的 app_id、发言者不是人、id 前后不一致、缺 union_id……）返回 None。
     """
     pid = event.sender_platform_user_id or ""
-    unknown = Speaker(pid, None, None, None)
     try:
         sender = event.payload.get("sender") or {}
-        raw = event.payload.get("raw") or {}
-        header = raw.get("header") or {}
-        source = raw.get("event") or {}
-        if header.get("event_type") == "card.action.trigger":
-            ids = source.get("operator") or {}
-            context = source.get("context") or {}
-            raw_sender_type: object = "user"  # 回调的 operator 只会是人
-            origin_ok = context.get("open_chat_id") == event.chat_id
-        else:
-            raw_sender = source.get("sender") or {}
-            ids = raw_sender.get("sender_id") or {}
-            message = source.get("message") or {}
-            raw_chat_type = message.get("chat_type")
-            raw_sender_type = raw_sender.get("sender_type")
-            origin_ok = (
-                header.get("event_type") == "im.message.receive_v1"
-                and message.get("chat_id") == event.chat_id
-                and message.get("message_id") == event.platform_msg_id
-                and isinstance(raw_chat_type, str)
-                and {"p2p": "single", "group": "group"}.get(raw_chat_type) == event.chat_type
-            )
+        header, ids, raw_sender_type, origin_ok = _raw_sender(event)
         union_id = ids.get("union_id")
-        if not union_id and not sender.get("union_id"):
-            return await resolve_speaker(session, platform="feishu", platform_user_id=pid)
         credentials = decrypt_json(cipher, bot.credentials_enc, CREDENTIALS_AAD)
         if (
             event.bot_id != bot.id
@@ -145,9 +155,36 @@ async def resolve_feishu_event_speaker(
             or not union_id.strip()
             or sender.get("union_id") != union_id
         ):
-            return unknown
+            return None
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return VerifiedFeishuSender(event.sender_open_id, pid, union_id)
+
+
+async def resolve_feishu_event_speaker(
+    session: AsyncSession, *, bot: Bot, event: InboundEvent, cipher: Cipher
+) -> Speaker:
+    """Resolve union identity from authenticated gateway's durable event only.
+
+    Raw event and normalized columns must agree with the current bot app
+    (`verify_feishu_event_sender`).
+    App-specific open_id is comparison evidence, never a global lookup key.
+    A reply-button click (`card.action.trigger`) is checked the same way against its operator;
+    its chat type is decided server-side by the gateway, so only the chat id is compared.
+    """
+    pid = event.sender_platform_user_id or ""
+    unknown = Speaker(pid, None, None, None)
+    try:
+        sender = event.payload.get("sender") or {}
+        _, ids, _, _ = _raw_sender(event)
+        if not ids.get("union_id") and not sender.get("union_id"):
+            return await resolve_speaker(session, platform="feishu", platform_user_id=pid)
     except (AttributeError, TypeError, ValueError):
         return unknown
+    verified = verify_feishu_event_sender(bot=bot, event=event, cipher=cipher)
+    if verified is None:
+        return unknown
+    union_id = verified.union_id
     rows = (
         await session.execute(
             select(User, UserIdentity)

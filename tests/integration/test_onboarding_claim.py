@@ -48,12 +48,40 @@ async def _setup(db_session, *, source="bootstrap", owner="ou_owner"):
     return admin, bot, cipher
 
 
-def _event(open_id="ou_owner", user_id="u_owner"):
-    class E:  # 只用到这两个字段
-        sender_open_id = open_id
-        sender_platform_user_id = user_id
+def _payload(open_id="ou_owner", user_id="u_owner", *, app_id="cli_a", union_id="on_owner"):
+    return {
+        "sender": {
+            "platform_user_id": user_id,
+            "open_id": open_id,
+            "union_id": union_id,
+            "sender_type": "user",
+        },
+        "raw": {
+            "header": {"app_id": app_id, "event_type": "im.message.receive_v1"},
+            "event": {
+                "sender": {
+                    "sender_type": "user",
+                    "sender_id": {"open_id": open_id, "union_id": union_id, "user_id": user_id},
+                },
+                "message": {"chat_id": "oc1", "chat_type": "p2p", "message_id": "om1"},
+            },
+        },
+    }
 
-    return E()
+
+def _event(bot, open_id="ou_owner", user_id="u_owner", *, kind="message", payload=None):
+    return InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id="om1",
+        kind=kind,
+        chat_type="single",
+        chat_id="oc1",
+        sender_platform_user_id=user_id,
+        sender_open_id=open_id,
+        payload=payload if payload is not None else _payload(open_id, user_id),
+        reply_context={},
+    )
 
 
 def _member(user_id="u_owner"):
@@ -81,7 +109,7 @@ async def _claim(
     return await claim_owner(
         db_session,
         bot=bot,
-        inbound=event or _event(),
+        inbound=event or _event(bot),
         chat_type=chat_type,
         store=store,
         cipher=cipher,
@@ -112,40 +140,7 @@ async def test_claimed_owner_resolves_as_known_speaker(db_session, store, factor
     from coreman.core.chat.identity import resolve_feishu_event_speaker
 
     _, bot, cipher = await _setup(db_session)
-    payload = {
-        "sender": {
-            "platform_user_id": "u_owner",
-            "open_id": "ou_owner",
-            "union_id": "on_owner",
-            "sender_type": "user",
-        },
-        "raw": {
-            "header": {"app_id": "cli_a", "event_type": "im.message.receive_v1"},
-            "event": {
-                "sender": {
-                    "sender_type": "user",
-                    "sender_id": {
-                        "open_id": "ou_owner",
-                        "union_id": "on_owner",
-                        "user_id": "u_owner",
-                    },
-                },
-                "message": {"chat_id": "oc1", "chat_type": "p2p", "message_id": "om1"},
-            },
-        },
-    }
-    event = InboundEvent(
-        bot_id=bot.id,
-        platform="feishu",
-        platform_msg_id="om1",
-        kind="message",
-        chat_type="single",
-        chat_id="oc1",
-        sender_platform_user_id="u_owner",
-        sender_open_id="ou_owner",
-        payload=payload,
-        reply_context={},
-    )
+    event = _event(bot)
     db_session.add(event)
     await db_session.commit()
     before = await resolve_feishu_event_speaker(db_session, bot=bot, event=event, cipher=cipher)
@@ -158,8 +153,46 @@ async def test_claimed_owner_resolves_as_known_speaker(db_session, store, factor
 async def test_other_sender_is_ignored(db_session, store, factory):
     _, bot, cipher = await _setup(db_session)
     assert not await _claim(
-        db_session, bot, cipher, store, factory, event=_event(open_id="ou_other")
+        db_session, bot, cipher, store, factory, event=_event(bot, open_id="ou_other")
     )
+
+
+async def _no_member_created(db_session):
+    found = await db_session.scalar(
+        select(UserIdentity).where(UserIdentity.platform_user_id == "u_owner")
+    )
+    return found is None
+
+
+async def test_forged_app_id_is_ignored(db_session, store, factory):
+    _, bot, cipher = await _setup(db_session)
+    event = _event(bot, payload=_payload(app_id="cli_other"))
+    assert not await _claim(db_session, bot, cipher, store, factory, event=event)
+    assert await _no_member_created(db_session)
+
+
+async def test_inconsistent_ids_are_ignored(db_session, store, factory):
+    _, bot, cipher = await _setup(db_session)
+    # 归一化列声称是扫码人，原始事件里却是别人。
+    forged = _event(bot, payload=_payload(open_id="ou_other", user_id="u_other"))
+    assert not await _claim(db_session, bot, cipher, store, factory, event=forged)
+    # 没有 union_id 的事件核对不了。
+    bare = _event(bot, payload=_payload(union_id=""))
+    assert not await _claim(db_session, bot, cipher, store, factory, event=bare)
+    # 发言者不是人。
+    payload = _payload()
+    payload["raw"]["event"]["sender"]["sender_type"] = "app"
+    assert not await _claim(
+        db_session, bot, cipher, store, factory, event=_event(bot, payload=payload)
+    )
+    assert await _no_member_created(db_session)
+
+
+async def test_non_message_event_is_ignored(db_session, store, factory):
+    _, bot, cipher = await _setup(db_session)
+    event = _event(bot, kind="enter_chat")
+    assert not await _claim(db_session, bot, cipher, store, factory, event=event)
+    assert await _no_member_created(db_session)
 
 
 async def test_group_chat_is_ignored(db_session, store, factory):

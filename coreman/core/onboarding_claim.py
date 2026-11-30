@@ -13,6 +13,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.audit import record_audit
+from coreman.core.chat.identity import verify_feishu_event_sender
 from coreman.core.contacts.feishu_source import fetch_feishu_user
 from coreman.core.contacts.sync import ContactSyncService, SyncAborted
 from coreman.core.contacts.types import DirectoryUser
@@ -42,11 +43,12 @@ async def _fetch_with_bot(cipher: Cipher, bot: Bot, user_id: str) -> DirectoryUs
 
 
 async def _identity(session: AsyncSession, user_id: str) -> UserIdentity | None:
-    return await session.scalar(
+    ident: UserIdentity | None = await session.scalar(
         select(UserIdentity).where(
             UserIdentity.platform == "feishu", UserIdentity.platform_user_id == user_id
         )
     )
+    return ident
 
 
 async def claim_owner(
@@ -66,10 +68,13 @@ async def claim_owner(
     让认领与成员行一起落库，不随本轮后面的处理回滚。调用前本会话没有写入、也不持锁，
     `merge_one` 的咨询锁不会等它。
     """
-    open_id = inbound.sender_open_id or ""
-    user_id = inbound.sender_platform_user_id or ""
-    if bot.platform != "feishu" or chat_type != "single" or not open_id or not user_id:
+    if bot.platform != "feishu" or chat_type != "single" or inbound.kind != "message":
         return False
+    # 与发言者解析同一套核对：只认当前员工应用的、前后一致的真人消息事件。
+    verified = verify_feishu_event_sender(bot=bot, event=inbound, cipher=cipher)
+    if verified is None or not verified.user_id:
+        return False
+    open_id, user_id = verified.open_id, verified.user_id
     if await is_completed(store):
         return False
     creator = await session.get(User, bot.created_by) if bot.created_by else None
