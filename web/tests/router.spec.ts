@@ -9,9 +9,11 @@ vi.mock('@/api/client', () => ({
   },
   setUnauthorizedHandler: vi.fn(),
 }))
+vi.mock('@/api/onboarding', () => ({ onboarding: { status: vi.fn() } }))
 
 import { api, ApiError, setUnauthorizedHandler } from '@/api/client'
-import { router } from '@/router'
+import { onboarding } from '@/api/onboarding'
+import { resetOnboardingCheck, router } from '@/router'
 import { useAuthStore } from '@/stores/auth'
 
 // router/index.ts 在模块加载时把回调注册进 setUnauthorizedHandler 这个 mock；
@@ -22,6 +24,8 @@ describe('router guard', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     vi.spyOn(console, 'error').mockImplementation(() => {})
+    resetOnboardingCheck()
+    vi.mocked(onboarding.status).mockReset()
   })
 
   // 必须放在本文件最先执行的两个用例：断言依赖 router 仍处于模块加载后的初始 START_LOCATION（fullPath '/'），
@@ -116,5 +120,37 @@ describe('router guard', () => {
     expect(assign).toHaveBeenCalledTimes(1)
     vi.mocked(api.me).mockReset()
     vi.restoreAllMocks()
+  })
+
+  it('sends a platform admin with unfinished onboarding to setup', async () => {
+    vi.mocked(api.me).mockResolvedValue({ id: 'a', role: 'platform_admin' } as never)
+    vi.mocked(onboarding.status).mockResolvedValue({ completed_at: null } as never)
+    await router.push('/bots')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('setup')
+  })
+
+  it('keeps a platform admin on home after onboarding', async () => {
+    vi.mocked(api.me).mockResolvedValue({ id: 'a', role: 'platform_admin' } as never)
+    vi.mocked(onboarding.status).mockResolvedValue({ completed_at: '2026-12-01T00:00:00+00:00' } as never)
+    await router.push('/bots')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('home')
+  })
+
+  it('does not redirect when the onboarding status cannot be read', async () => {
+    vi.mocked(api.me).mockResolvedValue({ id: 'a', role: 'platform_admin' } as never)
+    vi.mocked(onboarding.status).mockRejectedValue(new Error('down'))
+    await router.push('/bots')
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('home')
+  })
+
+  it('never checks onboarding for members', async () => {
+    vi.mocked(api.me).mockResolvedValue({ id: 'm', role: 'member' } as never)
+    await router.push('/bots')
+    await router.push('/')
+    expect(onboarding.status).not.toHaveBeenCalled()
+    expect(router.currentRoute.value.name).toBe('home')
   })
 })

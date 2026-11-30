@@ -296,4 +296,28 @@ describe('LoginView', () => {
     expect(router.currentRoute.value.path).toBe('/login')
     vi.unstubAllGlobals()
   })
+
+  it('shows the first-run hint with the quickstart command', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, first_run_hint: true, deployment: 'quickstart' })
+    const router = makeRouter()
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.get('[data-test="first-run-hint"]').text()).toContain('docker compose run --rm setup-info')
+  })
+
+  it('shows the first-run hint with the standard command', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, first_run_hint: true, deployment: 'standard' })
+    const router = makeRouter()
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.get('[data-test="first-run-hint"]').text()).toContain('deploy/coreman setup-info')
+  })
+
+  it('hides the first-run hint when the server does not ask for it', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, first_run_hint: false, deployment: 'standard' })
+    const router = makeRouter()
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="first-run-hint"]').exists()).toBe(false)
+  })
 })

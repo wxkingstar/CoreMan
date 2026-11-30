@@ -6,6 +6,10 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 
 vi.mock('@/api/client', () => ({ api: { me: vi.fn(), bootstrapLogin: vi.fn(), logout: vi.fn() }, ApiError: class extends Error {} }))
 
+vi.mock('@/api/admin', () => ({ auth: { providers: vi.fn().mockResolvedValue({ wecom: false, feishu: false, deployment: 'standard' }) } }))
+
+import { flushPromises } from '@vue/test-utils'
+import { auth as authApi } from '@/api/admin'
 import { i18n } from '@/i18n'
 import AdminLayout, { MENU } from '@/layouts/AdminLayout.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -86,5 +90,22 @@ describe('AdminLayout menu', () => {
     const labels = (role: string) => mountAs(role).findAll('.el-menu-item').map((el) => el.text())
     expect(labels('platform_admin')).toContain(label)
     for (const role of ['member', 'team_lead', 'ai_committee']) expect(labels(role)).not.toContain(label)
+  })
+
+  it('shows the quickstart notice only for the quickstart deployment', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, deployment: 'quickstart' })
+    const quick = mountAs('platform_admin')
+    await flushPromises()
+    expect(quick.find('[data-test="quickstart-notice"]').exists()).toBe(true)
+    const standard = mountAs('platform_admin')
+    await flushPromises()
+    expect(standard.find('[data-test="quickstart-notice"]').exists()).toBe(false)
+  })
+
+  it('ignores a failed providers request', async () => {
+    vi.mocked(authApi.providers).mockRejectedValueOnce(new Error('down'))
+    const wrapper = mountAs('platform_admin')
+    await flushPromises()
+    expect(wrapper.find('[data-test="quickstart-notice"]').exists()).toBe(false)
   })
 })

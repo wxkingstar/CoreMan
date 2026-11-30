@@ -1,6 +1,7 @@
 import { ElMessage } from 'element-plus'
 import { createRouter, createWebHistory } from 'vue-router'
 import { setUnauthorizedHandler } from '@/api/client'
+import { onboarding } from '@/api/onboarding'
 import { i18n } from '@/i18n'
 import { installPageMemory, pageScrollBehavior } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
@@ -11,6 +12,10 @@ declare module 'vue-router' {
     roles?: string[]
   }
 }
+
+// 已检查过首次引导的用户 id：每次登录会话只查一次；退出登录后换人或重新登录会再查。
+let onboardingChecked: string | null = null
+export function resetOnboardingCheck() { onboardingChecked = null }
 
 export const router = createRouter({
   history: createWebHistory(),
@@ -26,6 +31,7 @@ export const router = createRouter({
       children: [
         { path: ':pathMatch(.*)*', name: 'not-found', component: () => import('@/views/NotFoundView.vue') },
         { path: '', name: 'home', component: () => import('@/views/HomeView.vue') },
+        { path: 'setup', name: 'setup', component: () => import('@/views/SetupView.vue'), meta: { roles: ['platform_admin'] } },
         { path: 'self-reminders', name: 'self-reminders', component: () => import('@/views/SelfRemindersView.vue') },
         { path: 'my-assistant', name: 'my-assistant', component: () => import('@/views/MyAssistantView.vue') },
         { path: 'my-feishu', name: 'my-feishu', component: () => import('@/views/MyFeishuView.vue') },
@@ -149,6 +155,15 @@ router.beforeEach(async (to) => {
   if (to.meta.roles && auth.user && !to.meta.roles.includes(auth.user.role)) {
     ElMessage.warning(i18n.global.t('common.noPermissionPage'))
     return { name: 'home' }
+  }
+  if (to.name === 'home' && auth.user?.role === 'platform_admin' && onboardingChecked !== auth.user.id) {
+    onboardingChecked = auth.user.id
+    try {
+      const status = await onboarding.status()
+      if (!status.completed_at) return { name: 'setup' }
+    } catch (e) {
+      console.error(e)
+    }
   }
   return true
 })
