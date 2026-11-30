@@ -660,6 +660,19 @@ async def switch_relay(c: AdminClient, args: argparse.Namespace) -> int:
                     ("记忆快照", "memory_snapshot_at"),
                 ],
             )
+            env = {
+                "carry": "预计随文件带过去（切换时还要核对路径、解释器与目录大小）",
+                "reinstall": "预计不带过去，换过去之后员工下一轮开头会被告知哪些要重装",
+            }.get(preview.get("env"))
+            if env:
+                print(f"依赖目录：{env}")
+            names = "、".join(item["name"] for item in preview.get("reauthorize") or [])
+            if names:
+                where = "技能页" if preview.get("reauthorize_console") else "目标节点的 CLI 里"
+                print(
+                    "按平台的记录，这些 MCP 技能的授权记在当前运行时上，不随切换带走；"
+                    f"换过去之后预计要在{where}重新授权：{names}"
+                )
         print("确认无误后加 --yes 执行切换")
         return 0
     body = {"relay_server_id": target["id"], "model": model}

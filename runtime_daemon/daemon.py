@@ -617,6 +617,12 @@ class RuntimeAgent(Agent):
         （平台对它照旧整包复制）。"""
         return self.daemon.delta_sync()
 
+    @property
+    def env_sync(self) -> bool:
+        """依赖目录的带走：要先参与增量同步；config.json 里 workspace_env 设为 false 的节点
+        不参与。"""
+        return self.daemon.env_sync()
+
     def active_tasks(self) -> list[dict]:
         return [
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
@@ -1408,6 +1414,10 @@ class Daemon:
             and self.config.get("workspace_delta", True) is not False
         )
 
+    def env_sync(self) -> bool:
+        """本节点是否参与依赖目录的带走：参与增量同步的才行，config.json 可以单独关掉。"""
+        return self.delta_sync() and self.config.get("workspace_env", True) is not False
+
     async def discover(self) -> None:
         for provider in PROVIDERS:
             metadata_seat = self.seats.active(provider)
@@ -1422,6 +1432,8 @@ class Daemon:
             # 也是守护进程自己的能力，只跟工作目录有关，不分后端：换运行时可以只收有变化的文件
             # （见 delta.py）。
             cap["workspace_delta_v1"] = self.delta_sync()
+            # 同上：能找出依赖目录、增量同步时可原样带走平台点名的（见 envsync.py）。
+            cap["workspace_env_v1"] = self.env_sync()
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。

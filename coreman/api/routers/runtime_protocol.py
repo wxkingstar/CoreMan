@@ -151,6 +151,9 @@ class Capability(BaseModel):
     # 守护进程换运行时可以只收有变化的文件（见 runtime_daemon/delta.py）。旧节点没有，
     # 平台对它照旧整包复制。
     workspace_delta_v1: StrictBool = False
+    # 守护进程能找出工作目录里的依赖目录、增量同步时原样带走平台点名的（见
+    # runtime_daemon/envsync.py）。旧节点没有，平台不向它问，也不带。
+    workspace_env_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
     @field_validator("assistant_sandbox_v1", mode="before")

@@ -913,3 +913,109 @@ async def test_a_resumed_turn_reruns_the_same_message(
     row = await tasks.get(db_session, again.id)
     assert row and row.status == "succeeded"
     assert (await stream_of(db_session, again.id)).is_complete
+
+
+def _env_note(bot: Bot, **changes):  # type: ignore[no-untyped-def]
+    from coreman.core.timeutils import utcnow
+
+    note = {
+        "left": [
+            {
+                "path": "web/node_modules",
+                "manager": "npm",
+                "lock": "package-lock.json",
+                "state": "missing",
+            }
+        ],
+        "more": 0,
+        "truncated": False,
+        "relay": str(bot.relay_server_id),
+        "dir": bot.working_dir,
+        "at": utcnow().isoformat(),
+    }
+    return note | changes
+
+
+ENV_NOTE = "`web/node_modules`（这台机器上没有；旁边有 package-lock.json，可用 `npm ci` 重装）"
+
+
+async def test_first_turn_of_each_session_after_a_switch_says_what_was_not_carried(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    fake = FakeRelay("normal")
+    await run(db_engine, await chat_task(db_session, bot, "换之前的一轮"), fake)
+    assert ENV_NOTE not in turn_block(fake.requests[0])
+    bot.workspace_env_note = _env_note(bot)
+    await db_session.commit()
+    await run(db_engine, await chat_task(db_session, bot, "换之后的第一轮"), fake)
+    assert ENV_NOTE in turn_block(fake.requests[1])
+    # 同一个会话说过一次就不再说；另一个会话（另一个人的私聊）的第一轮照说。
+    await run(db_engine, await chat_task(db_session, bot, "第二轮"), fake)
+    assert ENV_NOTE not in turn_block(fake.requests[2])
+    await run(db_engine, await chat_task(db_session, bot, "另一个会话", sender="ls"), fake)
+    assert ENV_NOTE in turn_block(fake.requests[3])
+    # 只读：说明不因为说过而改动员工那一行。
+    version = bot.version
+    await db_session.refresh(bot)
+    assert bot.version == version and bot.workspace_env_note["left"]
+
+
+@pytest.mark.parametrize("why", ["another-instance", "another-directory", "too-old", "nothing"])
+async def test_note_that_no_longer_applies_is_not_shown(
+    db_engine: AsyncEngine, db_session: AsyncSession, why: str
+) -> None:
+    from datetime import timedelta
+
+    from coreman.core.timeutils import utcnow
+
+    bot, _, _ = await seed_bot(db_session)
+    bot.workspace_env_note = {
+        "another-instance": lambda: _env_note(bot, relay=str(uuid.uuid4())),
+        "another-directory": lambda: _env_note(bot, dir="/srv/elsewhere"),
+        "too-old": lambda: _env_note(bot, at=(utcnow() - timedelta(hours=25)).isoformat()),
+        "nothing": lambda: None,
+    }[why]()
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    await run(db_engine, await chat_task(db_session, bot, "hi"), fake)
+    assert "环境：换运行时的时候" not in turn_block(fake.requests[0])
+
+
+async def test_turn_that_is_opened_again_still_carries_the_note(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """同一轮重新开流（它自己的进行中记录已经在库里）：说明还在，不算「说过了」。"""
+    from coreman.core.bots import workspace_env
+    from coreman.core.chat import chat_logs
+    from coreman.core.timeutils import utcnow
+
+    bot, _, _ = await seed_bot(db_session)
+    bot.workspace_env_note = _env_note(bot)
+    await db_session.commit()
+    fake = FakeRelay("normal")
+    task = await chat_task(db_session, bot, "hi")
+    await run(db_engine, task, fake)
+    log = (await db_session.execute(select(ChatLog))).scalar_one()
+    same = {
+        "session_key": log.session_key,
+        "relay_session_id": log.relay_session_id,
+        "now": utcnow(),
+    }
+    assert await workspace_env.take_note(db_session, bot, task_id=task.id, **same) is not None
+    assert await workspace_env.take_note(db_session, bot, task_id=task.id + 1, **same) is None
+    from datetime import timedelta
+
+    where = {"bot_id": bot.id, "session_key": log.session_key, "except_task": None}
+    earlier = utcnow() - timedelta(hours=1)
+    assert await chat_logs.turned_since(
+        db_session, relay_session_id=log.relay_session_id, since=earlier, **where
+    )
+    # 这个时刻之后还没有轮次。
+    assert not await chat_logs.turned_since(
+        db_session, relay_session_id=log.relay_session_id, since=utcnow(), **where
+    )
+    # 同一个会话键换了新的 relay 会话（过期、续不上原会话）：新会话还没有轮次，它的第一轮照说。
+    assert not await chat_logs.turned_since(
+        db_session, relay_session_id=uuid.uuid4(), since=earlier, **where
+    )

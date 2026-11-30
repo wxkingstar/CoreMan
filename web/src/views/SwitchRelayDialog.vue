@@ -36,6 +36,7 @@ const jobId = ref<number | null>(null)
 let unmounted = false
 const activeTasks = computed(() => Object.entries(preview.value?.active_tasks ?? {}).map(([kind, n]) => `${kind} ${n}`).join('、'))
 const targetUnhealthy = computed(() => !!preview.value?.target_health && ['down', 'auth_fail', 'timeout'].includes(preview.value.target_health))
+const reauthorize = computed(() => (preview.value?.reauthorize ?? []).map((item) => item.name).join('、'))
 const moving = computed(() => !!targetId.value && (targetId.value !== props.bot.relay_server_id || targetDirectory.value !== props.bot.working_dir))
 // 使用已有目录：本员工的，或没有任何员工认领（如另一套机器人系统在用的目录，直接接管）。
 // 复制当前文件会整体覆盖目标目录，但不能覆盖其他员工的目录。
@@ -413,6 +414,20 @@ defineExpose({ pick, confirm, checkTarget })
             type="warning"
             :closable="false"
             data-test="switch-target-unhealthy"
+          />
+          <el-alert
+            v-if="reauthorize"
+            :title="t(preview.reauthorize_console === false ? 'workspaceFiles.reauthorizeNode' : 'workspaceFiles.reauthorize', { names: reauthorize })"
+            type="warning"
+            :closable="false"
+            data-test="switch-reauthorize"
+          />
+          <el-alert
+            v-if="(preview.env === 'carry' || preview.env === 'reinstall') && workspaceMode !== 'existing'"
+            :title="t(preview.env === 'carry' ? 'workspaceFiles.envCarry' : 'workspaceFiles.envReinstall')"
+            type="info"
+            :closable="false"
+            data-test="switch-env"
           />
           <el-alert
             v-if="preview.rebind"

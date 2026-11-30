@@ -214,3 +214,14 @@ async def test_workspace_delta_sync_defaults_to_off_and_only_accepts_on_or_off(
         assert (await admin_client.put(url, json={"workspace_delta_sync": bad})).status_code == 422
     r = await admin_client.put(url, json={"workspace_delta_sync": "on"})
     assert r.status_code == 200 and r.json()["data"]["workspace_delta_sync"] == "on"
+
+
+async def test_workspace_env_carry_defaults_to_off_and_only_accepts_on_or_off(
+    admin_client: httpx.AsyncClient,
+) -> None:
+    url = "/api/admin/settings"
+    assert (await admin_client.get(url)).json()["data"]["workspace_env_carry"] == "off"
+    for bad in (None, "observe", True):
+        assert (await admin_client.put(url, json={"workspace_env_carry": bad})).status_code == 422
+    r = await admin_client.put(url, json={"workspace_env_carry": "on"})
+    assert r.status_code == 200 and r.json()["data"]["workspace_env_carry"] == "on"

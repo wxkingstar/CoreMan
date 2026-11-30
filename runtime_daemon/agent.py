@@ -196,6 +196,8 @@ class Agent:
     # 是否接受增量同步（workspace-delta）；守护进程按 config.json 与实例类型定（见
     # daemon.RuntimeAgent）。
     delta_sync = True
+    # 是否参与依赖目录的带走（workspace-env、增量同步的 carry）；同上由守护进程定。
+    env_sync = True
 
     def __init__(
         self,
@@ -1501,7 +1503,7 @@ class Agent:
             raise OperationError("操作已取消")
         kind = data.get("type")
         if kind == "ping":
-            from . import delta, state_mirror
+            from . import delta, envsync, state_mirror
 
             return {
                 "success": True,
@@ -1530,6 +1532,14 @@ class Agent:
                 # 换机可只传有变化的文件（workspace-delta、workspace-skills）：目标留着上次的副本
                 # 当基准。
                 "workspace_delta": 1 if delta.SUPPORTED and self.delta_sync is True else 0,
+                # 能找出工作目录里的依赖目录（workspace-env），增量同步时可原样带走平台点名的
+                # （carry）；platform 是本机的平台标签，平台据此判断带过去能不能用。
+                "workspace_env": (
+                    1
+                    if delta.SUPPORTED and self.delta_sync is True and self.env_sync is True
+                    else 0
+                ),
+                "platform": envsync.platform_tag(),
                 # 换机复制可带上工作目录里的会话状态镜像（.coreman-state/），平台要求时才带。
                 "workspace_state": 1
                 if state_mirror.SUPPORTED and self.state_mirror_enabled()

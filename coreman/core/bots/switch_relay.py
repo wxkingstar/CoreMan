@@ -22,7 +22,7 @@ from coreman.core.assistants.records import (
     visible_to,
 )
 from coreman.core.audit import diff_dict, record_audit
-from coreman.core.bots import rebind
+from coreman.core.bots import rebind, workspace_env
 from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.permissions import can_switch_relay, relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
@@ -51,6 +51,7 @@ from coreman.core.relay.models import (
     fit_effort,
     load_catalog,
 )
+from coreman.core.timeutils import utcnow
 
 
 class SwitchError(Exception):
@@ -436,6 +437,12 @@ async def switch_relay(
         bot.workspace_target_relay_id, bot.workspace_target_dir = None, None
     bot.working_dir = target_directory
     bot.relay_server_id, bot.model = target.id, new_model
+    if "env" in notes:
+        # 这次看过依赖目录：没带过去的随绑定一起记下，绑在换到的实例与目录上（都带到了是 None，
+        # 顺便清掉上一次的）。没看过的切换（开关关着、同一份目录、只改绑定……）不动这一列。
+        bot.workspace_env_note = workspace_env.bound_note(
+            notes["env"], relay_id=target.id, directory=target_directory, now=utcnow()
+        )
     if is_assistant(bot) and old_relay_id is not None and not reused:
         from coreman.core.assistants import retired_dirs
 

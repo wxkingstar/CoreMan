@@ -29,6 +29,8 @@ OPERATIONS = {
     # 增量同步（节点 ping 报 workspace_delta 才发）：目标比对并就地落位；换机后查技能文件在不在。
     "workspace-delta",
     "workspace-skills",
+    # 工作目录里的依赖目录（节点 ping 报 workspace_env 才发）：源节点找出来，目标节点核对。只读。
+    "workspace-env",
     # 个人助理停用或换走之后删它的工作目录（只有助理专用实例接）。
     "workspace-remove",
     "ping",

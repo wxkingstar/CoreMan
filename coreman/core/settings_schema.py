@@ -59,6 +59,11 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # （第一遍员工照常工作）。要先在一对节点上人工验证过（见
     # docs/features/runtime-auto-switch.md）再开。
     "workspace_delta_sync": "off",
+    # 换运行时时环境跟着走：两端节点的系统、架构、路径、解释器都相同的依赖目录（node_modules、
+    # 虚拟环境）随增量同步原样带走，没带过去的在员工下一轮开头告诉它重装。带走只发生在增量同步
+    # 里，要一起打开 workspace_delta_sync；要先在一对节点上人工验证过（见
+    # docs/features/runtime-auto-switch.md）再开。
+    "workspace_env_carry": "off",
     # 提示词段落：默认值由 CoreMan 提供，管理台可逐段覆盖。
     **PROMPT_DEFAULTS_BY_KEY,
 }
@@ -134,6 +139,7 @@ class SettingsPatch(BaseModel):
     auto_switch_mode: Literal["off", "observe", "on"] | None = None
     session_state_mirror: Literal["off", "on"] | None = None
     workspace_delta_sync: Literal["off", "on"] | None = None
+    workspace_env_carry: Literal["off", "on"] | None = None
     # 提示词段落：min_length=1 挡住「存成空串」——空串不会被 _check_not_null 当成置空，
     # 却会让安全策略/运行模式整段消失。20000 字符够放最长的 codex 输出契约还有余量。
     # 组织背景出厂就是空的，存成空串即「不加这一段」，所以不设 min_length。

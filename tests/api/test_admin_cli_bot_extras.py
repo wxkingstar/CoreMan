@@ -239,6 +239,29 @@ async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkey
     async def agent(relay: Any, cipher: Any, operation: str, payload: Any = None) -> Any:
         return {"success": True, "workspace_protocol": 1, "exists": False, "empty": True}
 
+    # 一个授权在当前实例上的 MCP 技能：预览要提到它。
+    from coreman.core.db.models import BotSkill, Skill, SkillSource
+    from coreman.core.timeutils import utcnow
+
+    source_row = SkillSource(key="tools", label="Tools", git_url="https://github.com/example/s.git")
+    db_session.add(source_row)
+    await db_session.flush()
+    skill = Skill(
+        name="docs", source_id=source_row.id, enabled=True, install_type="mcp", mcp_oauth=True
+    )
+    db_session.add(skill)
+    await db_session.flush()
+    db_session.add(
+        BotSkill(
+            bot_id=bot.id,
+            skill_id=skill.id,
+            status="installed",
+            mcp_authorized_at=utcnow(),
+            mcp_authorized_relay_id=bot.relay_server_id,
+        )
+    )
+    await db_session.commit()
+
     monkeypatch.setattr(switch_domain, "prepare_switch", not_configured)
     monkeypatch.setattr(agent_client, "call_agent", agent)
     monkeypatch.setattr(workspace_transfer, "call_agent", agent)
@@ -250,6 +273,10 @@ async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkey
         line.lstrip().startswith("预计只改绑定") and line.rstrip().endswith("否")
         for line in out.splitlines()
     ), out
+    # 这个桩节点的 ping 没有 mcp_oauth：重新授权发起不了，要到节点的 CLI 里做。
+    assert "换过去之后预计要在目标节点的 CLI 里重新授权：docs" in out
+    # 环境跟着走没打开：不提依赖目录。
+    assert "依赖目录" not in out
     await db_session.refresh(bot)
     assert bot.relay_server_id != target.id
     # 同一运行时只换模型：不预览目录，同样要 --yes 才执行

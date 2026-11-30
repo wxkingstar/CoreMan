@@ -357,4 +357,41 @@ describe('SwitchRelayDialog', () => {
     expect(document.querySelector('[data-test="switch-confirm"]')!.hasAttribute('disabled')).toBe(false)
     wrapper.unmount()
   })
+
+  // 预检：要重新授权的 MCP 技能、依赖目录预计怎么处理，都说成预计。
+  it('lists MCP skills to authorize again and predicts what happens to dependency directories', async () => {
+    const base = { directory: '/home/ai/project', exists: true, empty: false, owned: true, marked: true, source_online: true, shared: false, memory_snapshot_at: null }
+    const open = async (extra: Record<string, unknown>) => {
+      vi.mocked(workspace.preview).mockClear().mockResolvedValueOnce({ ...base, ...extra } as never)
+      const wrapper = mount(SwitchRelayDialog, {
+        props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/home/ai/project' } as never, visible: true },
+        global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+      })
+      await flushPromises()
+      await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
+      await flushPromises()
+      return wrapper
+    }
+    const text = (name: string) => document.querySelector(`[data-test="${name}"]`)?.textContent ?? null
+    let wrapper = await open({ reauthorize: [{ skill_id: 's1', name: 'docs' }, { skill_id: 's2', name: 'board' }], reauthorize_console: true, env: 'carry' })
+    expect(text('switch-reauthorize')).toContain(i18n.global.t('workspaceFiles.reauthorize', { names: 'docs、board' }))
+    expect(text('switch-env')).toContain(i18n.global.t('workspaceFiles.envCarry'))
+    wrapper.unmount()
+    wrapper = await open({ reauthorize: [{ skill_id: 's1', name: 'docs' }], reauthorize_console: false, env: 'reinstall' })
+    expect(text('switch-reauthorize')).toContain(i18n.global.t('workspaceFiles.reauthorizeNode', { names: 'docs' }))
+    expect(text('switch-env')).toContain(i18n.global.t('workspaceFiles.envReinstall'))
+    wrapper.unmount()
+    // 没有要重新授权的、这项功能用不上：两条都不出现；旧版本服务端不带这几个字段也一样。
+    wrapper = await open({ reauthorize: [], env: 'off' })
+    expect(text('switch-reauthorize')).toBeNull()
+    expect(text('switch-env')).toBeNull()
+    wrapper.unmount()
+    wrapper = await open({})
+    expect(text('switch-reauthorize')).toBeNull()
+    expect(text('switch-env')).toBeNull()
+    wrapper.unmount()
+    for (const key of ['reauthorize', 'reauthorizeNode', 'envCarry', 'envReinstall']) {
+      for (const locale of ['zh', 'en'] as const) expect(i18n.global.t(`workspaceFiles.${key}`, {}, { locale })).toMatch(locale === 'zh' ? /预计/ : /expect/i)
+    }
+  })
 })
