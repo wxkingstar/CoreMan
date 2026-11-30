@@ -225,3 +225,8 @@ async def test_workspace_env_carry_defaults_to_off_and_only_accepts_on_or_off(
         assert (await admin_client.put(url, json={"workspace_env_carry": bad})).status_code == 422
     r = await admin_client.put(url, json={"workspace_env_carry": "on"})
     assert r.status_code == 200 and r.json()["data"]["workspace_env_carry"] == "on"
+
+
+async def test_onboarding_completed_at_default_is_null(admin_client: httpx.AsyncClient) -> None:
+    data = (await admin_client.get("/api/admin/settings")).json()["data"]
+    assert data["onboarding_completed_at"] is None

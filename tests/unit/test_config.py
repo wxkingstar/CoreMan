@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from pydantic import ValidationError
 
 from coreman.core.config import Settings, get_settings, reset_settings_cache
 from coreman.core.crypto import Cipher
@@ -275,4 +276,20 @@ def test_handoff_summary_is_off_by_default_and_checks_the_url(
     assert "handoff-key-3c9e1f52" not in repr(s) and "handoff-key-3c9e1f52" not in str(s)
     _env(monkeypatch, HANDOFF_SUMMARY_BASE_URL="llm.example.com/v1")
     with pytest.raises(ValueError, match="HANDOFF_SUMMARY_BASE_URL"):
+        Settings()
+
+
+def test_deployment_defaults_to_standard(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch)
+    assert Settings().deployment == "standard"
+
+
+def test_deployment_quickstart(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, COREMAN_DEPLOYMENT="quickstart")
+    assert Settings().deployment == "quickstart"
+
+
+def test_deployment_rejects_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
+    _env(monkeypatch, COREMAN_DEPLOYMENT="other")
+    with pytest.raises(ValidationError):
         Settings()
