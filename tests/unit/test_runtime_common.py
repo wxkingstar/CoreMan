@@ -19,5 +19,8 @@ def test_root_matches():
     assert root_matches("~/work/ai", "/home/demo/work/ai")
     assert not root_matches("~/CoreMan", "/srv/demo/Other")
     assert not root_matches("~/CoreMan", "CoreMan")
+    assert not root_matches("~/CoreMan", "/CoreMan")
+    assert not root_matches("~/work/ai", "/work/ai")
+    assert root_matches("~/CoreMan", "/root/CoreMan")
     assert root_matches("/home/ai", "/home/ai")
     assert not root_matches("/home/ai", "/home/ai2")

@@ -61,7 +61,9 @@ def root_matches(link_root: str, node_root: str) -> bool:
     if not node_root.startswith("/"):
         return False
     tail = PurePosixPath(link_root[2:]).parts
-    return PurePosixPath(node_root).parts[-len(tail) :] == tail
+    parts = PurePosixPath(node_root).parts
+    # 前面至少还得有一级主目录：`~/CoreMan` 不能对上 `/CoreMan`。
+    return len(parts) > len(tail) + 1 and parts[-len(tail) :] == tail
 
 
 def validate_ca_pem(value: str) -> str:
