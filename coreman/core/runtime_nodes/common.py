@@ -44,6 +44,26 @@ def absolute_root(value: str) -> str:
     return result
 
 
+def install_root(value: str) -> str:
+    """安装链接上的项目主目录：绝对路径，或在目标机器上按运行用户展开的 ``~/相对路径``。"""
+    if value.startswith("~/"):
+        parts = [p for p in value[2:].split("/") if p]
+        if not parts or ".." in parts or any(ord(c) < 32 for c in value) or "\x7f" in value:
+            raise ValueError("项目主目录必须是无上级跳转的绝对路径，或以 ~/ 开头的相对路径")
+        return "~/" + "/".join(parts)
+    return absolute_root(value)
+
+
+def root_matches(link_root: str, node_root: str) -> bool:
+    """注册时核对：节点上报的绝对路径是否就是安装链接上的主目录（``~/`` 已展开）。"""
+    if not link_root.startswith("~/"):
+        return node_root == link_root
+    if not node_root.startswith("/"):
+        return False
+    tail = PurePosixPath(link_root[2:]).parts
+    return PurePosixPath(node_root).parts[-len(tail) :] == tail
+
+
 def validate_ca_pem(value: str) -> str:
     """安装链接里的私有 CA：只接受一个或多个 PEM 证书，≤64 KB，不能夹带私钥或其它内容。"""
     text = value.replace("\r\n", "\n").strip()

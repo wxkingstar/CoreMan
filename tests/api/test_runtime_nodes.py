@@ -1115,3 +1115,39 @@ async def test_delete_runtime_refuses_while_assistant_directories_wait_for_remov
     await db_session.delete(await db_session.get(AssistantRetiredDir, pending_id))
     await db_session.commit()
     assert (await client.delete(url)).status_code == 200
+
+
+async def test_install_link_accepts_home_relative_root(client, db_session):
+    await login_as(client, db_session, role="platform_admin")
+    url = "/api/admin/runtime-nodes/install-links"
+    ok = await client.post(url, json={"workspace_root": "~/CoreMan", "visibility": "all"})
+    assert ok.status_code == 200, ok.text
+    bad = await client.post(url, json={"workspace_root": "~/../x"})
+    assert bad.status_code == 422
+
+
+async def test_home_relative_link_enrolls_with_expanded_root(client, db_session):
+    await login_as(client, db_session, role="platform_admin")
+    response = await client.post(
+        "/api/admin/runtime-nodes/install-links", json={"workspace_root": "~/CoreMan"}
+    )
+    token = response.json()["data"]["url"].split("/install/")[1].split("/")[0]
+
+    def payload(root):
+        return {
+            "install_token": token,
+            "node_id": str(uuid.uuid4()),
+            "node_token": "n" * 43,
+            "hostname": "testhost",
+            "username": "ai",
+            "platform": "linux",
+            "architecture": "amd64",
+            "version": "test",
+            "workspace_root": root,
+        }
+
+    wrong = await client.post("/api/runtime/enroll", json=payload("/home/demo/Other"))
+    assert wrong.status_code == 422
+    assert "不一致" in wrong.text
+    right = await client.post("/api/runtime/enroll", json=payload("/home/demo/CoreMan"))
+    assert right.status_code == 200, right.text

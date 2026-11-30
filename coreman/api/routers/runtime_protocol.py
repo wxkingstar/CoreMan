@@ -45,7 +45,12 @@ from coreman.core.logging import get_logger
 from coreman.core.relay.models import BACKENDS, default_model, known_effort_flags
 from coreman.core.relay.seat_switch import SeatState
 from coreman.core.runtime_nodes.bundle import stale_bundle_reason
-from coreman.core.runtime_nodes.common import PROTOCOL_VERSION, absolute_root, token_digest
+from coreman.core.runtime_nodes.common import (
+    PROTOCOL_VERSION,
+    absolute_root,
+    root_matches,
+    token_digest,
+)
 from coreman.core.runtime_nodes.transport import (
     CHUNK_SIZE,
     LEASE_SECONDS,
@@ -419,7 +424,7 @@ async def enroll(
             raise ApiError(410, 410, "安装链接已过期")
         if node:
             raise ApiError(409, 409, "节点身份已存在")
-        if body.workspace_root != link.workspace_root:
+        if not root_matches(link.workspace_root, body.workspace_root):
             raise ApiError(422, 422, "项目主目录与安装链接不一致")
         node = RuntimeNode(
             id=body.node_id,

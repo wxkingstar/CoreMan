@@ -47,6 +47,7 @@ from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.common import (
     MAX_CA_PEM_BYTES,
     absolute_root,
+    install_root,
     token_digest,
     validate_ca_pem,
 )
@@ -121,7 +122,7 @@ class InstallIn(BaseModel):
     visibility: Visibility = "all"
     options: InstallOptions = Field(default_factory=InstallOptions)
 
-    _root = field_validator("workspace_root")(absolute_root)
+    _root = field_validator("workspace_root")(install_root)
 
 
 class NodePatch(BaseModel):
