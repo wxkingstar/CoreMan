@@ -65,7 +65,7 @@ docker compose run --rm setup-info
 
 Open the printed address, sign in, and follow the guide through four steps: confirm the address, connect a runtime on this computer, scan to create your first AI employee, and send the first message in chat.
 
-- If port 8080 is taken, use `COREMAN_PORT=9000 docker compose up -d` (any free port).
+- If port 8080 is taken, or you reach it at another address, create a `.env` file next to `compose.yaml` containing `COREMAN_PORT=9000` (any free port; add `COREMAN_PUBLIC_URL=...` if needed), then run the commands above. Compose reads that file automatically, so `setup-info` later prints the same address.
 - The quickstart is for evaluation only and cannot be migrated to a production deployment. To discard it, run `docker compose down -v`, which deletes all its data.
 - See [operations](docs/operations.md#快速体验版) (in Chinese) for details and upgrades.
 

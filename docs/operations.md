@@ -107,11 +107,13 @@ docker compose up -d --wait
 docker compose run --rm setup-info      # 打印管理台地址、用户名、密码
 ```
 
+`init`、`migrate`、`storage-init` 是跑完就退出的一次性服务，`docker compose up -d --wait` 的输出里会列出它们。个别 Compose 版本遇到这类服务会让 `--wait` 报错退出；这时改用 `docker compose up -d`，再用 `docker compose ps` 确认其余服务都在运行（`docker compose ps -a` 能看到一次性服务的退出码，应为 0）。
+
 服务组成：`init`（首次生成密钥）、`postgres`、`migrate`、`storage-init`、`api`、`worker`、`scheduler`、`gateway-feishu`、`gateway-wecom`、`caddy`，另有 `tools` profile 下的 `setup-info`。
 
 - **密钥**：加密密钥、数据库密码和管理员密码由 `init` 首次生成，存在 `secrets` 卷（容器内 `/run/coreman/coreman.env`），不写进日志。需要登录信息时随时运行 `docker compose run --rm setup-info`。
-- **环境变量**：`COREMAN_PORT`（默认 8080）、`COREMAN_PUBLIC_URL`（默认 `http://localhost:${COREMAN_PORT}`）、`COREMAN_EDGE_SUBNET`。端口被占用时 `COREMAN_PORT=9000 docker compose up -d`。
-- **首次上手**：登录后管理台进入 `/setup`，依次确认访问地址、在这台电脑上安装运行时（默认目录 `~/CoreMan`，沿用这台电脑上已登录的 CLI，AI 以当前用户身份运行）、扫码创建第一个 AI 员工、发第一条消息并做实时检查，可随时跳过或结束。扫码创建机器人的飞书用户私聊新机器人后会成为平台管理员（仅在引导未结束时，且仅限引导管理员创建的机器人）。已有机器人的部署不显示引导页。
+- **环境变量**：`COREMAN_PORT`（默认 8080）、`COREMAN_PUBLIC_URL`（默认 `http://localhost:${COREMAN_PORT}`）、`COREMAN_EDGE_SUBNET`。要改时写进 `compose.yaml` 旁边的 `.env` 文件（例如一行 `COREMAN_PORT=9000`），不要只加在某条命令前面：Compose 每次都会自动读 `.env`，`setup-info` 打印的地址也用这两个变量，只在 `up` 前临时加的话它会打印默认地址。
+- **首次上手**：登录后管理台进入 `/setup`，依次确认访问地址、在这台电脑上安装运行时（默认目录 `~/CoreMan`，沿用这台电脑上已登录的 CLI，AI 以当前用户身份运行）、扫码创建第一个 AI 员工、发第一条消息并做实时检查，可随时跳过或结束。扫码创建机器人的飞书用户私聊新机器人后会成为平台管理员（仅在引导未结束时，且仅限引导管理员创建的机器人）。已在使用的部署（有任何 AI 员工、引导管理员以外的成员或运行时节点）升级后不显示引导页。
 - **升级**：下载新版本的 `compose.yaml` 覆盖（或改其中的镜像标签），再 `docker compose up -d`。
 - **重置**：`docker compose down -v` 会同时删除数据库和 `secrets` 卷。只删 `secrets` 卷而保留 `pgdata` 会让数据库密码对不上，服务无法启动，不要这样做。
 

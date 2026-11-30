@@ -65,7 +65,7 @@ docker compose run --rm setup-info
 
 打开打印出的地址登录，按引导完成四步：确认访问地址，在这台电脑上接入运行时，扫码创建第一个 AI 员工，在聊天里发第一条消息。
 
-- 8080 端口被占用时，改用 `COREMAN_PORT=9000 docker compose up -d`（端口随意）。
+- 8080 端口被占用，或要用别的地址访问时，在 `compose.yaml` 旁边建一个 `.env` 文件写上 `COREMAN_PORT=9000`（端口随意；需要时再加一行 `COREMAN_PUBLIC_URL=...`），再执行上面的命令。Compose 会自动读这个文件，之后的 `setup-info` 也会打印同一个地址。
 - 快速体验版仅供体验，不能迁移到正式部署；不要了就 `docker compose down -v`，会清掉全部数据。
 - 部署细节与升级见 [运行维护](docs/operations.md#快速体验版)。
 
