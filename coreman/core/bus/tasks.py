@@ -23,6 +23,8 @@ from coreman.core.observability.metrics import TASK_DURATION, after_commit
 log = get_logger(__name__)
 # 等运行时额度（或等换实例的作业）而放回队列的任务，载荷里带这个键，值是开始等的时间。
 QUOTA_WAIT_KEY = "quota_wait_since"
+# reaper 把处理进程没了的任务收走时记的错误码。
+LOST_ERROR_CODE = "worker_lost"
 
 # 认领语句只 RETURNING id，随后按主键取回 ORM 行。工作目录未就绪的员工不认领任务；切换作业例外，
 # 它本身就是让员工离开未就绪状态的途径（初始化失败、未分配运行时），被别的迁移占着时它自己会拒绝。
@@ -194,12 +196,15 @@ async def finish(
     error_code: str | None = None,
     error_message: str | None = None,
     only_active: bool = False,
+    only_lost: bool = False,
     bot_id: uuid.UUID | None = None,
 ) -> bool:
     """写终态；返回是否真的写进去了。
 
     `only_active=True` 时加 `status IN ACTIVE` 守卫：被 reaper 收割过的行不得再被原持有者
     改回 succeeded（守卫与 UPDATE 同一条语句，不存在读后写的窗口）。
+    `only_lost=True` 时只改被 reaper 当成进程没了收走的行（`failed` / `worker_lost`）：给事后发现
+    其实做完了的作业把终态改成实际结果用，别的终态（取消、失败）一律不动。
 
     Args:
         bot_id: 任务所属的机器人，封存 `result` 与 `error_message` 时用；没传且有这两样要写时
@@ -222,6 +227,8 @@ async def finish(
     stmt = update(Task).where(Task.id == task_id)
     if only_active:
         stmt = stmt.where(Task.status.in_(ACTIVE))
+    if only_lost:
+        stmt = stmt.where(Task.status == "failed", Task.error_code == LOST_ERROR_CODE)
     row = (
         await session.execute(
             stmt.values(

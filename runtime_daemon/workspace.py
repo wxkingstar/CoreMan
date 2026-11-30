@@ -423,6 +423,22 @@ def open_regular(path):
     return fd
 
 
+def read_instruction_file(path, limit=None):
+    """指令文件的全部内容（跟随链接，同 open_regular）；不在、不是普通文件、超过上限（默认
+    TEXT_LIMIT）或读不了都返回 None。"""
+    limit = TEXT_LIMIT if limit is None else limit
+    try:
+        fd = open_regular(path)
+    except OSError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        try:
+            raw = f.read(limit + 1)
+        except OSError:
+            return None
+    return None if len(raw) > limit else raw
+
+
 def digest(path):
     h = hashlib.sha256()
     with os.fdopen(open_regular(path), "rb") as f:

@@ -83,7 +83,7 @@ AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
 RETENTION_BATCH = 1000
 RETENTION_MAX_BATCHES = 20
 TERMINAL_TASK_STATUSES = ("succeeded", "failed", "cancelled", "timed_out")
-LOST_ERROR_CODE = "worker_lost"
+LOST_ERROR_CODE = tasks.LOST_ERROR_CODE
 LOST_ERROR_MESSAGE = "worker 心跳超时"
 # 任务结束这么久了对话记录还在进行中，才由巡检按任务终态结掉（见 close_abandoned_turns）。
 ABANDONED_TURN_GRACE_SECONDS = 120

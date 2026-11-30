@@ -892,10 +892,13 @@ class Agent:
         for relative in ("CLAUDE.md", "AGENTS.md", ".git/info/exclude"):
             if not (directory / relative).resolve().is_relative_to(directory):
                 raise OperationError("仓库文件链接指向工作区外")
-        if (directory / "CLAUDE.md").is_file() and not (directory / "AGENTS.md").exists():
-            atomic_write(directory / "AGENTS.md", (directory / "CLAUDE.md").read_text())
-        from .workspace import remove_legacy_instruction_excludes
+        from .workspace import as_text, read_instruction_file, remove_legacy_instruction_excludes
 
+        if not (directory / "AGENTS.md").exists():
+            # 读之前确认是普通文件、不在管道上等、不超过上限：员工随时可能把它换成管道或大文件。
+            raw = read_instruction_file(directory / "CLAUDE.md")
+            if raw is not None:
+                atomic_write(directory / "AGENTS.md", as_text(raw))
         remove_legacy_instruction_excludes(directory)
 
     def pull(self, data: dict) -> dict:

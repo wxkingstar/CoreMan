@@ -253,6 +253,19 @@ class RelaySwitchHandler:
                 bot_id=ctx.task.bot_id,
                 only_active=True,
             )
+            if not finished and outcome.get("ok"):
+                # 被看护当成进程没了收走之后，这个进程还是把切换做完了：绑定已经换了。任务终态与
+                # 自动切换记录都改成实际结果，换掉看护记的那条「作业中断」。
+                finished = await tasks.finish(
+                    session,
+                    ctx.task.id,
+                    status="succeeded",
+                    result=outcome,
+                    bot_id=ctx.task.bot_id,
+                    only_lost=True,
+                )
+                if finished and record is not None:
+                    await evacuate.drop_reaped(session, bot.id, p)
             if finished and record is not None:
                 await auto_switch_act.relay_done(
                     session, bot, p, now=datetime.now(UTC), started_at=started_at, **record

@@ -540,11 +540,13 @@ async def test_job_reaped_while_its_worker_still_runs_is_recorded_once(
     ending: str,
 ) -> None:
     """worker 卡了一阵、被看护当成没了收走，之后它自己又把作业做完（换成了、被规则挡下、出了
-    意料之外的错）：不再记第二条，也不把任务改回成功。"""
+    意料之外的错）：一次迁出始终只有一条记录。被挡下、出错的维持「作业中断」；真的换成了的，
+    任务与记录都改成换成了（绑定确实换了）。"""
     from coreman.core.bots.switch_relay import SwitchError
     from coreman.runtime.worker import relay_switch
 
     bots, _, node = await crew(db_session)
+    home = bots[0].relay_server_id
     await other_relay(db_session, "node-2")
     actor = await manager(db_session)
     await run(db_engine, node, actor)
@@ -572,6 +574,13 @@ async def test_job_reaped_while_its_worker_still_runs_is_recorded_once(
         await RelaySwitchHandler().run(build_ctx(db_engine, task))
 
     done = await db_session.get(Task, task_id, populate_existing=True)
-    assert done is not None and (done.status, done.error_code) == ("failed", "worker_lost")
+    assert done is not None
     (event,) = await events(db_session)
-    assert (event.bot_id, event.outcome, event.error) == (bots[0].id, "failed", evacuate.REAPED)
+    if ending == "switched":
+        assert (done.status, done.error_code) == ("succeeded", None)
+        assert (event.bot_id, event.outcome, event.error) == (bots[0].id, "switched", None)
+        moved = await db_session.get(type(bots[0]), bots[0].id, populate_existing=True)
+        assert moved is not None and moved.relay_server_id != home
+    else:
+        assert (done.status, done.error_code) == ("failed", "worker_lost")
+        assert (event.bot_id, event.outcome, event.error) == (bots[0].id, "failed", evacuate.REAPED)

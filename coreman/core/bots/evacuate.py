@@ -40,7 +40,7 @@ from datetime import datetime, timedelta
 from functools import partial
 from typing import Any, Literal
 
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -49,6 +49,7 @@ from coreman.core.bots.auto_switch import Candidate, Origin
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bus import tasks
 from coreman.core.db.models import (
+    AutoSwitchEvent,
     BackgroundRun,
     Bot,
     BotMember,
@@ -466,6 +467,31 @@ async def closed_early(
         skipped=skipped,
         started_at=started_at or now,
     )
+
+
+async def drop_reaped(session: AsyncSession, bot_id: uuid.UUID, payload: dict[str, Any]) -> None:
+    """看护收走这个迁出作业时记的那条「作业中断」（`closed_early` 写的）：作业事后其实做完了，
+    由调用方改记实际结果，这一条删掉，一次迁出的记录条数仍等于排上的作业数。载荷里没有迁出
+    节点的（别的切换作业，看护不为它记）什么都不做。提交由调用方做。"""
+    if not payload.get(NODE_KEY):
+        return
+    try:
+        queued_at = datetime.fromisoformat(str((payload.get("auto") or {})["at"]))
+    except (KeyError, TypeError, ValueError):
+        return
+    newest = await session.scalar(
+        select(AutoSwitchEvent.id)
+        .where(
+            AutoSwitchEvent.bot_id == bot_id,
+            AutoSwitchEvent.outcome == "failed",
+            AutoSwitchEvent.error == REAPED,
+            AutoSwitchEvent.created_at >= queued_at,
+        )
+        .order_by(AutoSwitchEvent.id.desc())
+        .limit(1)
+    )
+    if newest is not None:
+        await session.execute(delete(AutoSwitchEvent).where(AutoSwitchEvent.id == newest))
 
 
 async def ahead(session: AsyncSession, task_id: int, payload: dict[str, Any]) -> bool:
