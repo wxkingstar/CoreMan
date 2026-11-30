@@ -1,0 +1,47 @@
+name: Daily release notes
+
+# 把管理台「版本更新」页的按天记录（web/src/content/releaseNotes.ts）同步成 GitHub Release：
+# 每个过完的北京时间日期一条 daily-YYYY-MM-DD，记录改了就更新对应的 Release。
+on:
+  push:
+    branches: [main]
+    paths:
+      - web/src/content/releaseNotes.ts
+      - web/scripts/github-releases.mjs
+      - .github/workflows/daily-release.yml
+  schedule:
+    # 北京时间每天 00:17，发前一天的记录
+    - cron: "17 16 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  publish:
+    name: Publish daily releases
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # 每天的标签要打在当天最后一个合进 main 的提交上，需要完整历史
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: "22"
+      - name: Sync GitHub releases with the release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: node web/scripts/github-releases.mjs

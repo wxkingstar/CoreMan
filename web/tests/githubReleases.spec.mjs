@@ -1,0 +1,58 @@
+import { describe, expect, it } from 'vitest'
+import { RELEASE_NOTES } from '../src/content/releaseNotes.ts'
+import { beijingToday, plan, renderBody, tagFor, titleFor } from '../scripts/github-releases.mjs'
+
+const day = {
+  date: '2026-11-02',
+  title: '示例',
+  items: [
+    { type: 'fixed', area: 'feishu', text: '修了一个问题。', prs: [3] },
+    { type: 'new', area: 'runtime', text: '新功能一', prs: [1, 2] },
+    { type: 'improved', area: 'console', text: '改进一。' },
+  ],
+}
+
+describe('GitHub Release 每日更新记录', () => {
+  it('按新功能、改进、修复分组，模块用中文名，PR 编号放在句号前', () => {
+    const body = renderBody(day)
+    expect(body.indexOf('### 新功能')).toBeLessThan(body.indexOf('### 改进'))
+    expect(body.indexOf('### 改进')).toBeLessThan(body.indexOf('### 修复'))
+    expect(body).toContain('- **运行时**：新功能一（#1、#2）')
+    expect(body).toContain('- **管理台**：改进一。')
+    expect(body).toContain('- **飞书**：修了一个问题（#3）。')
+  })
+
+  it('只发已经过完的日期，打过版本标签的那天跳过，最新的一天标为 Latest', () => {
+    const days = [
+      { ...day, date: '2026-11-03' },
+      { ...day, date: '2026-11-01', version: 'v0.3.0' },
+      day,
+      { ...day, date: '2026-11-04' },
+    ]
+    const actions = plan(days, new Map(), '2026-11-04')
+    expect(actions.map(action => [action.kind, action.tag, action.latest])).toEqual([
+      ['create', 'daily-2026-11-02', false],
+      ['create', 'daily-2026-11-03', true],
+    ])
+  })
+
+  it('已发布且内容一致时不动，标题或内容变了就更新', () => {
+    const same = new Map([[tagFor(day), { name: titleFor(day), body: `${renderBody(day).replace(/\n/g, '\r\n')}\n` }]])
+    expect(plan([day], same, '2026-11-03')).toEqual([])
+    const stale = new Map([[tagFor(day), { name: titleFor(day), body: '旧内容' }]])
+    expect(plan([day], stale, '2026-11-03').map(action => action.kind)).toEqual(['update'])
+  })
+
+  it('北京时间换日按东八区算', () => {
+    expect(beijingToday(new Date('2026-11-30T15:59:59Z'))).toBe('2026-11-30')
+    expect(beijingToday(new Date('2026-11-30T16:00:00Z'))).toBe('2026-12-01')
+  })
+
+  it('现有每一天都能生成完整的说明', () => {
+    for (const entry of RELEASE_NOTES) {
+      const body = renderBody(entry)
+      expect(body, entry.date).not.toContain('undefined')
+      expect(body, entry.date).toContain('### ')
+    }
+  })
+})
