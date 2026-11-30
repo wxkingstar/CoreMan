@@ -37,6 +37,7 @@ def test_patch_partial_and_bounds() -> None:
         "work_task_notifier_bot_id",
         "auto_switch_mode",
         "session_state_mirror",
+        "workspace_delta_sync",
         "prompt_org_context",
         "prompt_security_policy",
         "prompt_codex_contract",

@@ -26,6 +26,9 @@ OPERATIONS = {
     "workspace-git-status",
     "workspace-git-diff",
     "workspace-probe",
+    # 增量同步（节点 ping 报 workspace_delta 才发）：目标比对并就地落位；换机后查技能文件在不在。
+    "workspace-delta",
+    "workspace-skills",
     # 个人助理停用或换走之后删它的工作目录（只有助理专用实例接）。
     "workspace-remove",
     "ping",
@@ -66,7 +69,21 @@ SLOW_OPERATIONS = {
     "workspace-clone",
     "workspace-pack",
     "workspace-unpack",
+    # 增量同步：比对要给目标目录里没缓存过的文件算哈希，落位要逐个核对收到的文件。
+    "workspace-delta",
 }
+
+# 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
+# 其他操作的响应都很小。控制通道单次响应上限 128MB。
+LARGE_RESPONSES = {"workspace-export", "workspace-delta"}
+# 慢操作这边最多等这么久（秒），其他操作 130 秒。
+SLOW_TIMEOUT = 950
+# 带 deadline（秒）的请求：节点到点就停下报错，这边最多多等这么久收它的回答。
+DEADLINE_MARGIN = 15
+# 平台给节点的 deadline 最多这么多：节点一定在这边放弃等待之前停下、放开操作锁（再留几秒余量），
+# 不然这边不等了、节点还占着锁，接下来的命令排在它后面超时。
+DEADLINE_SLACK = 5
+MAX_DEADLINE = SLOW_TIMEOUT - DEADLINE_MARGIN - DEADLINE_SLACK
 
 
 class AgentError(Exception):
@@ -111,9 +128,19 @@ async def call_agent(
     del cipher
     if operation not in OPERATIONS or not relay.is_active or relay.runtime_node_id is None:
         raise AgentError("实例未启用、未绑定运行时节点或操作不支持")
-    timeout = 950 if operation in SLOW_OPERATIONS else 130
-    # 换机清单最多 20 万条（局域网直连），其他操作的响应都很小；控制通道单次响应上限 128MB。
-    limit = 120 * 1024 * 1024 if operation == "workspace-export" else 4 * 1024 * 1024
+    # 增量同步的清单要给 .git 在内的每个文件算哈希（整包复制时可克隆的仓库不用算），按慢操作等。
+    # 增量同步丢掉暂存目录（abort）很快，不按慢操作等。
+    request = payload or {}
+    slow = (
+        operation in SLOW_OPERATIONS
+        and not (operation == "workspace-delta" and request.get("action") == "abort")
+    ) or (operation == "workspace-export" and request.get("delta") is True)
+    timeout = SLOW_TIMEOUT if slow else 130
+    deadline = request.get("deadline")
+    if type(deadline) is int and deadline > 0:
+        # 平台给这一步定了时限（增量同步）：节点到点会停下，这边不必再按操作本来的上限等。
+        timeout = min(timeout, deadline + DEADLINE_MARGIN)
+    limit = 120 * 1024 * 1024 if operation in LARGE_RESPONSES else 4 * 1024 * 1024
     try:
         async with make_http(relay) as client:
             async with client.stream(

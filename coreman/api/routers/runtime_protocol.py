@@ -148,6 +148,9 @@ class Capability(BaseModel):
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False
+    # 守护进程换运行时可以只收有变化的文件（见 runtime_daemon/delta.py）。旧节点没有，
+    # 平台对它照旧整包复制。
+    workspace_delta_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
     @field_validator("assistant_sandbox_v1", mode="before")

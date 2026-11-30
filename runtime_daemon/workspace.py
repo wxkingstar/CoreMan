@@ -5,8 +5,11 @@ from __future__ import annotations
 import base64
 import configparser
 import contextlib
+import errno
 import hashlib
+import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -20,6 +23,12 @@ import time
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
+LOG = logging.getLogger("coreman-runtime")
+# worktree 两头的记录（一行路径）最多读这么多。
+WORKTREE_RECORD_LIMIT = 64 * 1024
+WORKTREE_DEPTH = 100
+# 查看源目录的 Git 配置时最多读这么多（正常的不过几 KB）；更大的、不是普通文件的当作配置无效。
+GIT_CONFIG_LIMIT = 1024 * 1024
 # 换机分块：平台按两端 ping 报的 workspace_chunk 取小，旧平台仍按 256KB 读写。
 CHUNK = 2 * 1024 * 1024
 MAX_TEXT = 1024 * 1024
@@ -40,6 +49,9 @@ DIRECT_MAX_TOTAL = 32 * 1024**3
 DIRECT_PACK_LIMIT = DIRECT_MAX_TOTAL + DIRECT_MAX_FILES * 1024 + CHUNK
 # 换机暂存目录超过这个时长还在，一定是中断的迁移留下的（单次迁移最长 30 分钟）。
 STALE_STAGE = 6 * 3600
+# 哈希缓存的条数上限。增量同步两遍之间靠它免去重算，按直连的文件数上限放宽。
+DIGEST_LIMIT = 20000
+DELTA_DIGEST_LIMIT = 250000
 SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 PROBE_TOKEN = re.compile(r"[0-9a-f]{32}")
 MARKER = ".coreman-workspace.json"
@@ -47,6 +59,9 @@ MARKER = ".coreman-workspace.json"
 MEMORY_DIR = ".coreman-memory"
 # 会话状态镜像（见 state_mirror.py）：每个 relay 会话的原生文件在工作目录里留的一份副本。
 STATE_DIR = ".coreman-state"
+# 开发模式的 worktree（worktree.py 的 DIRECTORY；那边会反向导入本模块，这里不 import）。
+# 平时换机复制不带，增量同步（delta）时带上，目标节点再用 git worktree repair 改成新路径。
+WORKTREES_DIR = ".coreman-worktrees"
 EXCLUDED = {
     ".git",
     ".ssh",
@@ -92,6 +107,11 @@ def read_small(path, limit=MARKER_LIMIT):
         fd = os.open(path, flags)
     except OSError:
         return None
+    return read_open(fd, limit)
+
+
+def read_open(fd, limit):
+    """read_small 打开之后的那一半：核对同一个描述符，读完关掉。"""
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
@@ -109,6 +129,16 @@ def read_small(path, limit=MARKER_LIMIT):
         return None
     finally:
         os.close(fd)
+
+
+def read_small_at(parent, name, limit=MARKER_LIMIT):
+    """read_small 的目录描述符版本：parent 下的 name，规则相同。"""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return None
+    return read_open(fd, limit)
 
 
 def marker_data(root):
@@ -310,7 +340,13 @@ def untracked_diff(name, path):
         return header + f"+{os.readlink(path)}\n\\ 符号链接\n"
     if path.is_dir():
         return header + "\\ 未跟踪的目录\n"
-    with path.open("rb") as f:
+    try:
+        fd = open_regular(path)
+    except OSError as exc:
+        from .agent import OperationError
+
+        raise OperationError("文件类型或大小不支持") from exc
+    with os.fdopen(fd, "rb") as f:
         raw = f.read(MAX_DIFF + 1)
     if b"\0" in raw:
         return header + "\\ 二进制文件\n"
@@ -339,9 +375,10 @@ def secret_name(name):
     )
 
 
-def forbidden(name, transfer=False, state=False):
+def forbidden(name, transfer=False, state=False, delta=False):
     """transfer=True 用于换机复制：.git 随工作目录一起迁移，文件管理里仍然看不到它。
     再加 state=True（平台要求带上会话状态镜像）时，放行工作目录顶层的 .coreman-state/。
+    再加 delta=True（增量同步）时，放行工作目录顶层的 .coreman-worktrees/。
 
     换机复制不在这里按凭据名拦：源节点上由 Workspace.shareable 判断，被 Git 跟踪的照常带走
     （内容本来就在随迁的 .git 里，如多语言包 messages/en/auth.json、.env.example）。
@@ -353,39 +390,349 @@ def forbidden(name, transfer=False, state=False):
     if transfer and state and parts[:1] == (STATE_DIR,):
         # 只放行顶层这一个目录名：它里面的路径照常检查。
         parts = parts[1:]
+    if transfer and delta and parts[:1] == (WORKTREES_DIR,):
+        parts = parts[1:]
     return any(
         (p in EXCLUDED and not (transfer and p == ".git")) or p.startswith(".coreman-")
         for p in parts
     ) or (not transfer and secret_name(name))
 
 
+def open_regular(path):
+    """打开一个只读的普通文件（跟随链接，指令文件的别名就是链接）：不在 FIFO、设备上等待
+    （O_NONBLOCK 打开、fstat 只认普通文件），不是普通文件抛 OSError。"""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
 def digest(path):
     h = hashlib.sha256()
-    with path.open("rb") as f:
+    with os.fdopen(open_regular(path), "rb") as f:
         for chunk in iter(lambda: f.read(CHUNK), b""):
             h.update(chunk)
     return h.hexdigest()
 
 
-def cached_digest(cache, path):
+def cached_digest(cache, path, limit=None):
     """换机按块读取时每块都要带整文件哈希；按 inode、大小与修改时间缓存，大文件不再每块重算。"""
     st = path.stat()
     key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
     if key not in cache:
-        if len(cache) > 20000:
+        if len(cache) > (DIGEST_LIMIT if limit is None else limit):
             cache.clear()
         cache[key] = digest(path)
     return cache[key]
 
 
+# 增量同步读工作目录里的内容：每一级目录都不跟随链接打开，文件不在 FIFO、设备上等待。
+NOFOLLOW_DIR = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+NOFOLLOW_READ = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def open_dirs_at(root, parts):
+    """从目录描述符 root 起逐级打开 parts（每一级不跟随链接、必须是目录），返回最后一级的
+    描述符（parts 为空时是 root 的副本）。哪一级是链接、不是目录或不在了都抛 OSError。"""
+    fd = os.dup(root)
+    try:
+        for part in parts:
+            child = os.open(part, NOFOLLOW_DIR, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def open_regular_at(parent, name):
+    """parent 下的一个普通文件，只读打开（不跟随链接、不在管道上等）：返回 (描述符, fstat)。
+    不是普通文件抛 OSError。"""
+    fd = os.open(name, NOFOLLOW_READ, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError(errno.EINVAL, "not a regular file")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, info
+
+
+# 节点按平台给的 deadline 停下时报的固定提示（平台据此改走整包复制）。
+TIMED_OUT = "增量同步超过时限"
+
+
+def now():
+    """deadline 的计时（time.monotonic()）：测试替换它就能拨钟，不动整个进程的时钟。"""
+    return time.monotonic()
+
+
+class Deadline:
+    """平台给的时限（请求里的 deadline，整数秒）：从收到请求起算（`received`，now() 的时刻；
+    排在操作锁后面等的时间也算），过了就以固定提示报错，守护进程照常放开操作锁。
+
+    `cancel` 是守护进程给这条命令的取消事件（平台不再等它时置位）：置位了也以同一提示停下。
+    请求不带 deadline、也没有取消事件时什么都不查。"""
+
+    def __init__(self, error, seconds, received=None, cancel=None):
+        self.error, self.cancel = error, cancel
+        if seconds is None:
+            self.at = None
+            return
+        if type(seconds) is not int or seconds < 0:
+            raise error("迁移参数无效")
+        self.at = (now() if received is None else received) + seconds
+
+    def check(self):
+        if self.cancel is not None and self.cancel.is_set():
+            raise self.error(TIMED_OUT)
+        if self.at is not None and now() >= self.at:
+            raise self.error(TIMED_OUT)
+
+
+def hash_fd(fd, size, deadline=None):
+    """从描述符读满 size 字节算哈希；读到的比 size 少或多（文件在途中变了）都抛 OSError。"""
+    h, left = hashlib.sha256(), size
+    while left:
+        if deadline is not None:
+            deadline.check()
+        chunk = os.read(fd, min(CHUNK, left))
+        if not chunk:
+            raise OSError(errno.EIO, "file shrank while hashing")
+        h.update(chunk)
+        left -= len(chunk)
+    if os.read(fd, 1):
+        raise OSError(errno.EIO, "file grew while hashing")
+    return h.hexdigest()
+
+
+# 修改时间或 ctime 离开始算哈希不到这么久的文件，哈希不进缓存：时间戳按内核的时钟节拍走，
+# 同一个节拍里原地再改一次，大小和两个时间戳都可能不变（与 Git 的「racy」规则同理）。
+RACY_MARGIN_NS = 2 * 10**9
+
+
+def wall_ns():
+    """与文件时间戳比较用的当前时刻（纳秒）：测试替换它就能拨钟。"""
+    return time.time_ns()
+
+
+def delta_digest(cache, path, info, fd, deadline=None):
+    """增量同步自己的哈希缓存（Agent.delta_digests，与普通读取的缓存分开）：按 inode、大小、
+    修改时间与 ctime 缓存（原地改写再把修改时间改回去，ctime 也会变）。时间戳还可能没变的
+    （离现在不到 RACY_MARGIN_NS）只算不存。超过上限整个清掉。"""
+    key = (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    if key in cache:
+        return cache[key]
+    started = wall_ns()
+    value = hash_fd(fd, info.st_size, deadline)
+    if max(info.st_mtime_ns, info.st_ctime_ns) < started - RACY_MARGIN_NS:
+        if len(cache) > DELTA_DIGEST_LIMIT:
+            cache.clear()
+        cache[key] = value
+    return value
+
+
+class DirChain:
+    """增量同步列清单时用：从工作目录根起逐级不跟随链接打开目录，同一时刻只开着当前这一级。"""
+
+    def __init__(self, root):
+        self.root = os.open(root, NOFOLLOW_DIR)
+        self.parts, self.fd = None, None
+
+    def folder(self, parts):
+        if parts != self.parts:
+            self.release()
+            self.fd = open_dirs_at(self.root, parts)
+            self.parts = parts
+        return self.fd
+
+    def release(self):
+        if self.fd is not None:
+            os.close(self.fd)
+        self.parts, self.fd = None, None
+
+    def close(self):
+        self.release()
+        os.close(self.root)
+
+
+def raise_walk_error(exc):
+    raise exc
+
+
+# 初始化时读的指令文件、Git 排除配置最多这么大（正常的不过几 KB）；更大的当作读不了。
+TEXT_LIMIT = 16 * 1024 * 1024
+# .claude/skills 里逐个技能的链接最多认这么多个，更多的原样保留。
+MAX_SKILL_LINKS = 10000
+
+
+@contextlib.contextmanager
+def directory_fd(directory):
+    """调用方给的目录（路径由守护进程定，不是员工写的）的描述符；不在时给 None。目录里的每一步
+    再从它逐级不跟随链接打开。"""
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | os.O_CLOEXEC)
+    except (FileNotFoundError, NotADirectoryError):
+        yield None
+        return
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def entry_at(parent, name):
+    """parent 下 name 本身的 lstat（不跟随链接）；不在返回 None。"""
+    try:
+        return os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def link_at(parent, name):
+    """parent 下的 name 是链接时返回它的指向，否则 None。"""
+    entry = entry_at(parent, name)
+    if entry is None or not stat.S_ISLNK(entry.st_mode):
+        return None
+    return os.readlink(name, dir_fd=parent)
+
+
+def open_dir_or_none(parent, name):
+    """parent 下的真实目录（不跟随链接）；不在、是链接或不是目录返回 None。"""
+    try:
+        return os.open(name, NOFOLLOW_DIR, dir_fd=parent)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return None
+        raise
+
+
+def read_regular_at(parent, name, limit=TEXT_LIMIT):
+    """parent 下一个普通文件的全部内容（不跟随链接、不在管道上等、不超过 limit）。
+    不是普通文件、超过上限都抛 OSError。"""
+    fd, info = open_regular_at(parent, name)
+    try:
+        if info.st_size > limit:
+            raise OSError(errno.EFBIG, "file too large")
+        chunks, total = [], 0
+        while True:
+            chunk = os.read(fd, min(CHUNK, limit + 1 - total))
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > limit:
+                raise OSError(errno.EFBIG, "file too large")
+    finally:
+        os.close(fd)
+
+
+def same_content(parent, first, second, deadline=None):
+    """parent 下两个普通文件内容是否一样（逐块比，不整份读进来）。不是普通文件抛 OSError；超过
+    TEXT_LIMIT 当作不一样（调用方报指令文件内容冲突，让人自己统一）；带 deadline 时每块查一次。"""
+    a, a_info = open_regular_at(parent, first)
+    try:
+        b, b_info = open_regular_at(parent, second)
+        try:
+            if a_info.st_size != b_info.st_size:
+                return False
+            if a_info.st_size > TEXT_LIMIT:
+                return False
+            while True:
+                if deadline is not None:
+                    deadline.check()
+                left, right = os.read(a, CHUNK), os.read(b, CHUNK)
+                if left != right:
+                    return False
+                if not left:
+                    return True
+        finally:
+            os.close(b)
+    finally:
+        os.close(a)
+
+
+def as_text(raw, encoding="locale"):
+    """与 Path.read_text() 一样解码：默认用本机编码，换行统一成 \\n。"""
+    return io.TextIOWrapper(io.BytesIO(raw), encoding=encoding).read()
+
+
+def replace_at(parent, name, raw, *, mode=None, times=None):
+    """parent 下原子替换 name 的内容（同目录里建临时文件再改名）：name 上是链接时换掉的是链接
+    本身，不跟过去写。
+
+    不给 mode 时与 replace_file 一样：保留原文件（普通文件）的权限和属组，新文件按 umask 取权限。
+    给了 mode 就用它；times 是 (atime, mtime)，写好后设在临时文件上。
+    """
+    temporary = f".coreman-tmp-{os.urandom(8).hex()}"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | os.O_CLOEXEC
+    fd = os.open(temporary, flags, 0o666, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            if mode is not None:
+                os.fchmod(f.fileno(), mode)
+            else:
+                existing = entry_at(parent, name)
+                if existing is not None and stat.S_ISREG(existing.st_mode):
+                    os.fchmod(f.fileno(), stat.S_IMODE(existing.st_mode))
+                    try:
+                        os.fchown(f.fileno(), -1, existing.st_gid)
+                    except PermissionError:
+                        pass
+            if times is not None:
+                os.utime(f.fileno(), times)
+        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+    except BaseException:
+        try:
+            os.unlink(temporary, dir_fd=parent)
+        except OSError:
+            pass
+        raise
+
+
+def scan_dir(fd):
+    """逐项列目录描述符下的条目（不一次性全读进来）。"""
+    entries = os.scandir(fd)
+    try:
+        yield from entries
+    finally:
+        entries.close()
+
+
 class HashingReader:
     """打包时边读边算哈希：打进包里的字节必须正是导出清单记下的那份。"""
 
-    def __init__(self, f):
-        self.f, self.hash = f, hashlib.sha256()
+    def __init__(self, f, pad=False, deadline=None):
+        self.f, self.hash, self.pad, self.deadline = f, hashlib.sha256(), pad, deadline
 
     def read(self, size=-1):
+        if self.deadline is not None:
+            self.deadline.check()
         data = self.f.read(size)
+        if self.pad and 0 <= len(data) < size:
+            # 宽容模式（增量同步的预同步）：文件在打包途中变短了就补零凑够长度，包不坏；
+            # 哈希对不上，目标节点会丢掉这一份、留着旧的，等第二遍再补。
+            data += bytes(size - len(data))
         self.hash.update(data)
         return data
 
@@ -483,32 +830,114 @@ def git_exclude_file(directory):
 
 
 def remove_legacy_instruction_excludes(directory):
-    current = git_exclude_file(directory)
-    if current.is_file():
-        previous = current.read_text()
+    with directory_fd(directory) as root:
+        if root is not None:
+            remove_legacy_instruction_excludes_at(root)
+
+
+def remove_legacy_instruction_excludes_at(root):
+    """去掉旧版写进 .git/info/exclude 的 AGENTS.md 排除项（root 是工作目录的描述符）。"""
+    info = git_info_at(root)
+    if info is None:
+        return
+    try:
+        if regular_or_none(info, "exclude") is None:
+            return
+        previous = as_text(read_regular_at(info, "exclude"))
         updated = "".join(
             line
             for line in previous.splitlines(keepends=True)
             if line.rstrip("\r\n") not in {"/AGENTS.md", "AGENTS.md"}
         )
         if updated != previous:
-            replace_file(current, updated.encode())
+            replace_at(info, "exclude", updated.encode())
+    finally:
+        os.close(info)
 
 
 def exclude_private(directory):
     """Git 仓库里把所有权标记和记忆目录列入本地排除：共用目录的另一套系统部署时可能
     git clean -fd，不排除就会删掉它们；也免得它们出现在 git status 里、被误提交。"""
-    if not (directory / ".git").is_dir() or (directory / ".git").is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            exclude_private_at(root)
+
+
+def exclude_private_at(root):
+    """exclude_private 的描述符版本：.git、.git/info、exclude 都逐级不跟随链接打开。"""
+    git = entry_at(root, ".git")
+    if git is None or not stat.S_ISDIR(git.st_mode):
         return
-    current = git_exclude_file(directory)
-    previous = current.read_text() if current.is_file() else ""
-    missing = [
-        line for line in ("/" + MARKER, "/" + MEMORY_DIR + "/") if line not in previous.splitlines()
-    ]
-    if missing:
-        current.parent.mkdir(parents=True, exist_ok=True)
-        text = previous + ("\n" if previous and not previous.endswith("\n") else "")
-        replace_file(current, (text + "".join(line + "\n" for line in missing)).encode())
+    gitdir = os.open(".git", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        info_entry = entry_at(gitdir, "info")
+        if info_entry is not None and stat.S_ISLNK(info_entry.st_mode):
+            raise exclude_link_error()
+        info = (
+            os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+            if info_entry is not None and stat.S_ISDIR(info_entry.st_mode)
+            else None
+        )
+        try:
+            previous = ""
+            if info is not None and regular_or_none(info, "exclude") is not None:
+                previous = as_text(read_regular_at(info, "exclude"))
+            missing = [
+                line
+                for line in ("/" + MARKER, "/" + MEMORY_DIR + "/")
+                if line not in previous.splitlines()
+            ]
+            if not missing:
+                return
+            if info is None:
+                if info_entry is not None:
+                    raise OSError(errno.EEXIST, "Git info is not a directory")
+                os.mkdir("info", dir_fd=gitdir)
+                info = os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+            text = previous + ("\n" if previous and not previous.endswith("\n") else "")
+            replace_at(info, "exclude", (text + "".join(line + "\n" for line in missing)).encode())
+        finally:
+            if info is not None:
+                os.close(info)
+    finally:
+        os.close(gitdir)
+
+
+def exclude_link_error():
+    from .agent import OperationError
+
+    return OperationError("Git 排除配置不能是符号链接")
+
+
+def git_info_at(root):
+    """工作目录里 .git/info 的描述符（逐级不跟随链接）；.git 不是目录、没有 info 时返回 None。
+    .git、.git/info 或其中的 exclude 是链接时报错（与 git_exclude_file 一样）。"""
+    git = entry_at(root, ".git")
+    if git is None:
+        return None
+    if stat.S_ISLNK(git.st_mode):
+        raise exclude_link_error()
+    if not stat.S_ISDIR(git.st_mode):
+        return None
+    gitdir = os.open(".git", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        entry = entry_at(gitdir, "info")
+        if entry is not None and stat.S_ISLNK(entry.st_mode):
+            raise exclude_link_error()
+        if entry is None or not stat.S_ISDIR(entry.st_mode):
+            return None
+        info = os.open("info", NOFOLLOW_DIR, dir_fd=gitdir)
+    finally:
+        os.close(gitdir)
+    return info
+
+
+def regular_or_none(parent, name):
+    """`exclude` 是普通文件时返回它的 lstat；不在、不是普通文件返回 None；是链接报错。"""
+    entry = entry_at(parent, name)
+    if entry is not None and stat.S_ISLNK(entry.st_mode):
+        raise exclude_link_error()
+    return entry if entry is not None and stat.S_ISREG(entry.st_mode) else None
 
 
 def repair_skills_link(directory):
@@ -518,18 +947,32 @@ def repair_skills_link(directory):
     都会被拒。Git 也不记空目录，克隆回来的仓库同样会这样，补一个空目录不影响仓库。
     只认平台自己建的这一种链接，`.agents` 被文件或链接占用时不动。
     """
-    canonical, alias = directory / ".agents/skills", directory / ".claude/skills"
-    if (
-        not alias.is_symlink()
-        or os.readlink(alias) != "../.agents/skills"
-        or canonical.exists()
-        or canonical.is_symlink()
-    ):
+    with directory_fd(directory) as root:
+        if root is not None:
+            repair_skills_link_at(root)
+
+
+def repair_skills_link_at(root):
+    """repair_skills_link 的描述符版本：.claude 与 .agents 都不跟随链接打开。"""
+    claude = open_dir_or_none(root, ".claude")
+    if claude is None:
         return
-    agents = directory / ".agents"
-    if agents.is_symlink() or (agents.exists() and not agents.is_dir()):
+    try:
+        if link_at(claude, "skills") != "../.agents/skills":
+            return
+    finally:
+        os.close(claude)
+    agents_entry = entry_at(root, ".agents")
+    if agents_entry is not None and not stat.S_ISDIR(agents_entry.st_mode):
         return
-    canonical.mkdir(parents=True)
+    if agents_entry is None:
+        os.mkdir(".agents", dir_fd=root)
+    agents = os.open(".agents", NOFOLLOW_DIR, dir_fd=root)
+    try:
+        if entry_at(agents, "skills") is None:
+            os.mkdir("skills", dir_fd=agents)
+    finally:
+        os.close(agents)
 
 
 def link_skills(directory):
@@ -538,25 +981,67 @@ def link_skills(directory):
     已有的 .claude/skills 目录里只有指回 .agents/skills 同名技能的链接时，换成整目录链接；
     放着别的内容就原样保留，安装技能时仍逐个补链接。Git 仓库的布局归仓库管，不动。
     """
-    canonical, alias = directory / ".agents/skills", directory / ".claude/skills"
-    repair_skills_link(directory)
-    if (directory / ".git").exists() or alias.is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            link_skills_at(root)
+
+
+def link_skills_at(root):
+    """link_skills 的描述符版本：每一级都不跟随链接打开，链接在目录描述符下建。"""
+    repair_skills_link_at(root)
+    if entry_at(root, ".git") is not None:
         return
-    for path in (directory / ".agents", canonical, directory / ".claude"):
-        if path.is_symlink() or (path.exists() and not path.is_dir()):
+    for name in (".agents", ".claude"):
+        entry = entry_at(root, name)
+        if entry is not None and not stat.S_ISDIR(entry.st_mode):
             return
-    if alias.exists():
-        if not alias.is_dir() or any(
-            not entry.is_symlink() or os.readlink(entry) != f"../../.agents/skills/{entry.name}"
-            for entry in alias.iterdir()
-        ):
-            return
-        for entry in alias.iterdir():
-            entry.unlink()
-        alias.rmdir()
-    canonical.mkdir(parents=True, exist_ok=True)
-    alias.parent.mkdir(exist_ok=True)
-    alias.symlink_to("../.agents/skills", target_is_directory=True)
+    agents = open_dir_or_none(root, ".agents")
+    claude = None
+    try:
+        if agents is not None:
+            entry = entry_at(agents, "skills")
+            if entry is not None and not stat.S_ISDIR(entry.st_mode):
+                return
+        claude = open_dir_or_none(root, ".claude")
+        alias = entry_at(claude, "skills") if claude is not None else None
+        if alias is not None:
+            if not stat.S_ISDIR(alias.st_mode):
+                return
+            skills = os.open("skills", NOFOLLOW_DIR, dir_fd=claude)
+            try:
+                names = []
+                for entry in scan_dir(skills):
+                    if (
+                        len(names) >= MAX_SKILL_LINKS
+                        or not entry.is_symlink()
+                        or os.readlink(entry.name, dir_fd=skills)
+                        != f"../../.agents/skills/{entry.name}"
+                    ):
+                        return
+                    names.append(entry.name)
+                for name in names:
+                    os.unlink(name, dir_fd=skills)
+            finally:
+                os.close(skills)
+            os.rmdir("skills", dir_fd=claude)
+        if agents is None:
+            os.mkdir(".agents", dir_fd=root)
+            agents = os.open(".agents", NOFOLLOW_DIR, dir_fd=root)
+        try:
+            os.mkdir("skills", dir_fd=agents)
+        except FileExistsError:
+            os.close(os.open("skills", NOFOLLOW_DIR, dir_fd=agents))
+        if claude is None:
+            try:
+                os.mkdir(".claude", dir_fd=root)
+            except FileExistsError:
+                pass
+            claude = os.open(".claude", NOFOLLOW_DIR, dir_fd=root)
+        os.symlink("../.agents/skills", "skills", dir_fd=claude)
+    finally:
+        for fd in (agents, claude):
+            if fd is not None:
+                os.close(fd)
 
 
 GITIGNORE = f"""# 技能（.agents、.claude）与 MCP 配置（.mcp.json）随仓库提交，这里只排除本机文件。
@@ -572,10 +1057,26 @@ GITIGNORE = f"""# 技能（.agents、.claude）与 MCP 配置（.mcp.json）随�
 def write_gitignore(directory):
     """新目录写一份 .gitignore，AI 员工以后 git init 时技能与 MCP 配置一并提交。
     已有 .gitignore 或已是 Git 仓库的目录归仓库管，不动。"""
-    target = directory / ".gitignore"
-    if (directory / ".git").exists() or target.exists() or target.is_symlink():
+    with directory_fd(directory) as root:
+        if root is not None:
+            write_gitignore_at(root)
+
+
+def write_gitignore_at(root):
+    if entry_at(root, ".git") is not None or entry_at(root, ".gitignore") is not None:
         return
-    replace_file(target, GITIGNORE.encode())
+    replace_at(root, ".gitignore", GITIGNORE.encode())
+
+
+class RepairBudget(Exception):
+    """修 worktree 时整次调用能打开的目录数用完了。"""
+
+
+def spend(budget, count):
+    """从 budget（[剩下几次]）里扣掉 count 次目录打开，不够就抛 RepairBudget。"""
+    if budget[0] < count:
+        raise RepairBudget
+    budget[0] -= count
 
 
 class InstructionsConflict(Exception):
@@ -583,9 +1084,9 @@ class InstructionsConflict(Exception):
 
 
 class Workspace:
-    def __init__(self, agent, data):
+    def __init__(self, agent, data, received=None):
         self.agent, self.data = agent, data
-        from .agent import OperationError
+        from .agent import COMMAND_CANCEL, OperationError
 
         self.error = OperationError
         raw = Path(str(data.get("working_dir") or "")).expanduser()
@@ -602,6 +1103,10 @@ class Workspace:
         self.checked_repos = set()
         # 平台要求换机复制带上会话状态镜像（.coreman-state/）；两端都报 workspace_state 时才会传。
         self.state = data.get("state_mirror") is True
+        # 增量同步（两端都报 workspace_delta 时平台才会传）：带上开发模式的 worktree。
+        self.delta_mode = data.get("delta") is True
+        # 平台给增量同步的每一步带的时限（秒）：列清单、比对、落位、打包都按它停下。
+        self.deadline = Deadline(self.error, data.get("deadline"), received, COMMAND_CANCEL.get())
         self.bot = str(data.get("bot_id") or "")
         if not self.bot:
             raise self.error("缺少员工标识")
@@ -618,14 +1123,18 @@ class Workspace:
         if not isinstance(name, str) or "\x00" in name or "\\" in name:
             raise self.error("文件路径无效")
         p = PurePosixPath(name)
-        if p.is_absolute() or ".." in p.parts or forbidden(name, transfer, self.state):
+        if (
+            p.is_absolute()
+            or ".." in p.parts
+            or forbidden(name, transfer, self.state, self.delta_mode)
+        ):
             raise self.error("该文件路径不允许访问")
         target = root / p
         resolved = target.resolve()
         if not resolved.is_relative_to(root.resolve()):
             raise self.error("文件超出工作目录")
         rel = resolved.relative_to(root.resolve()).as_posix()
-        if forbidden(rel, transfer, self.state):
+        if forbidden(rel, transfer, self.state, self.delta_mode):
             raise self.error("链接目标不允许访问")
         # 源节点读工作目录本身时，凭据名文件只放行被 Git 跟踪的；目标节点写的是暂存目录。
         if transfer and root == self.root and not self.shareable(rel):
@@ -644,7 +1153,9 @@ class Workspace:
     def assistant_only(self):
         return getattr(self.agent, "assistant_only", False) is True
 
-    def init(self, root=None):
+    def init(self, root=None, *, clear_syncing=False):
+        """初始化工作目录。标记里记着「增量同步到一半」（syncing）的照样留着：只有增量同步最后一遍
+        的收尾（clear_syncing）才去掉它，单独的 workspace-init 不能让半截的目录看起来是好的。"""
         root = root or self.root
         if self.assistant_only and root == self.root and root.exists():
             # 助理专用实例只在全新的目录上初始化，绝不读写助理在沙箱里写过的文件：标记是本员工的说明
@@ -674,67 +1185,79 @@ class Workspace:
         if record is not None:
             # 建好目录马上登记，之后才往里写东西：中途崩了，留下的目录删除时也认得出。
             write_record(record, {"bot_id": self.bot, "ino": os.lstat(root).st_ino})
-        marker = root / MARKER
-        if marker.exists() or marker.is_symlink():
-            if not self.owned(root):
-                raise self.error("工作目录属于其他员工或所有权标记无效")
-        self.instructions(root)
-        link_skills(root)
-        write_gitignore(root)
-        remove_legacy_instruction_excludes(root)
-        exclude_private(root)
-        marker.write_text(
-            json.dumps(
-                {
-                    "bot_id": self.bot,
-                    "workspace_protocol": 1,
-                    "transfer_id": self.data.get("transfer_id"),
-                }
-            )
-        )
+        # 以下每一步都从目录描述符逐级不跟随链接做：员工（或他留下的进程）随时可能把这里的
+        # 名字换成链接、管道，读不卡住、写不跟着链接写到别处。
+        directory = os.open(root, NOFOLLOW_DIR)
+        try:
+            previous = {}
+            if entry_at(directory, MARKER) is not None:
+                previous = parse_object(read_small_at(directory, MARKER))
+                if previous.get("bot_id") != self.bot:
+                    raise self.error("工作目录属于其他员工或所有权标记无效")
+            self.instructions(directory)
+            link_skills_at(directory)
+            write_gitignore_at(directory)
+            remove_legacy_instruction_excludes_at(directory)
+            exclude_private_at(directory)
+            marker = {
+                "bot_id": self.bot,
+                "workspace_protocol": 1,
+                "transfer_id": self.data.get("transfer_id"),
+            }
+            # 只在正式目录上沿用：暂存目录里（整包复制带来的）标记说什么都不算。
+            if previous.get("syncing") and not clear_syncing and root == self.root:
+                marker["syncing"] = True
+            replace_at(directory, MARKER, json.dumps(marker).encode())
+        finally:
+            os.close(directory)
         # 暂存目录还要整体挪到目标位置，链接要指向最终路径：只在正式目录上建。
         if root == self.root:
             self.agent.ensure_memory_layout(str(root))
         return {"initialized": True, "owned": True, "workspace_protocol": 1}
 
     def instructions(self, root):
-        """确保 AGENTS.md 与 CLAUDE.md 是一份正本加一个指向它的链接；已有的正本原样沿用。"""
-        agents, alias = root / "AGENTS.md", root / "CLAUDE.md"
-        if instruction_alias(root, "AGENTS.md"):
-            return
+        """确保 AGENTS.md 与 CLAUDE.md 是一份正本加一个指向它的链接；已有的正本原样沿用。
+
+        root 是工作目录的描述符：两个名字都只看它们本身（不跟随链接），内容经不跟随链接、不在管道
+        上等的描述符读，写都是同目录临时文件再改名。
+        """
+        agents, alias = entry_at(root, "AGENTS.md"), entry_at(root, "CLAUDE.md")
         if (
-            alias.is_file()
-            and not alias.is_symlink()
-            and not (agents.exists() or agents.is_symlink())
+            agents is not None
+            and stat.S_ISLNK(agents.st_mode)
+            and os.readlink("AGENTS.md", dir_fd=root) == "CLAUDE.md"
+            and alias is not None
+            and stat.S_ISREG(alias.st_mode)
         ):
+            return
+        if alias is not None and stat.S_ISREG(alias.st_mode) and agents is None:
             # 只有 CLAUDE.md（Git 仓库、其他机器人系统的目录）：它可能被 Git 跟踪、与别人共用，
             # 不改动它，只补一个 AGENTS.md 链接让 Codex 也读到同一份。
-            agents.symlink_to("CLAUDE.md")
+            os.symlink("CLAUDE.md", "AGENTS.md", dir_fd=root)
             return
-        canonical = self.path("AGENTS.md", root)
+        if agents is not None and stat.S_ISLNK(agents.st_mode):
+            raise self.error("不允许通过链接访问文件")
         if (
-            alias.exists()
-            and not alias.is_symlink()
-            and canonical.exists()
-            and alias.read_bytes() != canonical.read_bytes()
+            alias is not None
+            and not stat.S_ISLNK(alias.st_mode)
+            and agents is not None
+            and not same_content(root, "CLAUDE.md", "AGENTS.md", self.deadline)
         ):
             raise InstructionsConflict("AGENTS.md 与 CLAUDE.md 内容冲突，请统一内容后重试")
-        if not canonical.exists():
-            canonical.write_text(
-                alias.read_text()
-                if alias.is_file() and not alias.is_symlink()
-                else str(self.data.get("content") or "# 工作区说明\n"),
-                encoding="utf-8",
+        if agents is None:
+            text = (
+                as_text(read_regular_at(root, "CLAUDE.md"))
+                if alias is not None and stat.S_ISREG(alias.st_mode)
+                else str(self.data.get("content") or "# 工作区说明\n")
             )
-        if not (alias.is_symlink() and os.readlink(alias) == "AGENTS.md"):
-            if alias.exists() or alias.is_symlink():
+            replace_at(root, "AGENTS.md", text.encode("utf-8"))
+        if link_at(root, "CLAUDE.md") != "AGENTS.md":
+            if entry_at(root, "CLAUDE.md") is not None:
                 n = 1
-                while (root / f"CLAUDE.md.preserved-{n}").exists() or (
-                    root / f"CLAUDE.md.preserved-{n}"
-                ).is_symlink():
+                while entry_at(root, f"CLAUDE.md.preserved-{n}") is not None:
                     n += 1
-                alias.rename(root / f"CLAUDE.md.preserved-{n}")
-            alias.symlink_to("AGENTS.md")
+                os.rename("CLAUDE.md", f"CLAUDE.md.preserved-{n}", src_dir_fd=root, dst_dir_fd=root)
+            os.symlink("AGENTS.md", "CLAUDE.md", dir_fd=root)
 
     def info(self):
         marker = self.root / MARKER
@@ -745,6 +1268,8 @@ class Workspace:
             # 有标记但不属于本员工 = 其他员工的目录；没有标记的已有目录（如另一套机器人系统在用的）
             # 可以接管。
             "marked": marker.exists() or marker.is_symlink(),
+            # 被一遍还没收尾的增量同步动过（见 delta.mark_syncing）：内容半新半旧，不能直接拿来用。
+            "partial": self.owned() and bool(marker_data(self.root).get("syncing")),
             "workspace_protocol": 1,
         }
 
@@ -879,7 +1404,7 @@ class Workspace:
         if offset < 0 or length < 1 or length > CHUNK:
             raise self.error("读取范围无效")
         size = path.stat().st_size
-        with path.open("rb") as f:
+        with os.fdopen(open_regular(path), "rb") as f:
             f.seek(offset)
             raw = f.read(length)
         # 换机复制只用 data：再带一份原文，2MB 的文本块经 JSON 转义后会超出平台 4MB 的响应上限。
@@ -921,15 +1446,30 @@ class Workspace:
 
         git=True 时，有远端、能在目标节点重新克隆的仓库只带描述（远端、分支、未推送提交的 bundle），
         仓库里与 HEAD 一致的已跟踪文件不进清单，由目标节点克隆还原；expand 里的仓库仍整仓复制。
+
+        增量同步（delta）时文件内容只经从工作目录根起逐级不跟随链接打开的描述符读（见 DirChain）：
+        大小、权限、修改时间与哈希都取自同一个描述符。
         """
-        git_aware = self.data.get("git") is True
+        chain = DirChain(self.root) if self.delta_mode else None
+        try:
+            return self.list_files(chain)
+        finally:
+            if chain is not None:
+                chain.close()
+
+    def list_files(self, chain):
+        git_aware = self.data.get("git") is True and not self.delta_mode
         expand = self.data.get("expand") or []
         if not isinstance(expand, list):
             raise self.error("迁移参数无效")
         manifest, excluded, total = [], [], 0
         repos, descriptors = {}, []
         max_files, max_total = self.limits()
-        for parent, dirs, files in os.walk(self.root, followlinks=False):
+        tolerant = self.delta_mode and self.data.get("tolerant") is True
+        # 增量同步的严格一遍：列不了的目录不能悄悄漏掉（最后一遍会把它当成源上没有、在目标删掉）。
+        onerror = raise_walk_error if self.delta_mode and not tolerant else None
+        for parent, dirs, files in os.walk(self.root, followlinks=False, onerror=onerror):
+            self.deadline.check()
             here = Path(parent)
             rel_dir = here.relative_to(self.root).as_posix()
             rel_dir = "" if rel_dir == "." else rel_dir
@@ -940,9 +1480,10 @@ class Workspace:
                     repos[rel_dir] = described[1]
                     dirs.remove(".git")
             for name in list(dirs) + files:
+                self.deadline.check()
                 path = here / name
                 rel = path.relative_to(self.root).as_posix()
-                if forbidden(rel, transfer=True) or not self.shareable(rel):
+                if forbidden(rel, True, False, self.delta_mode) or not self.shareable(rel):
                     excluded.append(rel)
                     if name in dirs:
                         dirs.remove(name)
@@ -959,7 +1500,10 @@ class Workspace:
                         os.path.isabs(link)
                         or not path.resolve().is_relative_to(self.root)
                         or forbidden(
-                            path.resolve().relative_to(self.root).as_posix(), transfer=True
+                            path.resolve().relative_to(self.root).as_posix(),
+                            True,
+                            False,
+                            self.delta_mode,
                         )
                         or not self.shareable(path.resolve().relative_to(self.root).as_posix())
                     ):
@@ -967,16 +1511,26 @@ class Workspace:
                         continue
                     manifest.append({"path": rel, "link": link})
                 elif path.is_file():
-                    size = path.stat().st_size
+                    try:
+                        if chain is not None:
+                            entry = self.listed_file(chain, rel_dir, name, path, rel)
+                            size = entry["size"]
+                        else:
+                            size = path.stat().st_size
+                            entry = {
+                                "path": rel,
+                                "size": size,
+                                "hash": cached_digest(self.agent.digests, path),
+                                "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
+                            }
+                    except OSError:
+                        # 预同步（增量同步带 tolerant）时员工还在干活：列出来之后才删掉、挪走、换成
+                        # 管道或链接的文件跳过，隔离之后那一遍再看。别的时候照旧报错。
+                        if not tolerant:
+                            raise
+                        continue
                     total += size
-                    manifest.append(
-                        {
-                            "path": rel,
-                            "size": size,
-                            "hash": cached_digest(self.agent.digests, path),
-                            "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
-                        }
-                    )
+                    manifest.append(entry)
                 elif name in files:
                     excluded.append(rel)
                 if (len(manifest) > max_files or total > max_total) and self.direct_limits():
@@ -1002,6 +1556,23 @@ class Workspace:
                 result["total_size"] = total + found[1]
             result["state_included"] = found is not None
         return result
+
+    def listed_file(self, chain, rel_dir, name, path, rel):
+        """增量同步清单里的一个文件：一个描述符（逐级不跟随链接打开、只认普通文件）给出全部信息。
+        打不开、不是普通文件、算哈希途中变长变短都抛 OSError。"""
+        folder = chain.folder(PurePosixPath(rel_dir).parts if rel_dir else ())
+        fd, info = open_regular_at(folder, name)
+        try:
+            return {
+                "path": rel,
+                "size": info.st_size,
+                "hash": delta_digest(self.agent.delta_digests, path, info, fd, self.deadline),
+                "mode": stat.S_IMODE(info.st_mode) & 0o777,
+                # 修改时间只随增量同步的清单带着（给人排查用），判断一律看哈希。
+                "mtime": int(info.st_mtime),
+            }
+        finally:
+            os.close(fd)
 
     def state_files(self, files_left, bytes_left):
         """会话状态镜像（.coreman-state/）里随换机带走的文件：(清单项, 总大小)。不带时返回 None：
@@ -1049,7 +1620,12 @@ class Workspace:
         元数据目录必须形如 <主仓库>/.git/worktrees/<名字>；否则返回 (None, None)。
         """
         root = self.root.resolve()
-        text = (repo / ".git").read_text(errors="replace")[:4096].strip()
+        # 员工可以把 .git 换成管道或超大文件：只读有上限的普通文件，读不了当作不是工作树。
+        raw = read_small(repo / ".git", WORKTREE_RECORD_LIMIT)
+        if raw is None:
+            return None, None
+        text = io.TextIOWrapper(io.BytesIO(raw), encoding="locale", errors="replace").read()
+        text = text[:4096].strip()
         if not text.startswith("gitdir:"):
             return None, None
         gitdir = Path(text[len("gitdir:") :].strip())
@@ -1067,29 +1643,112 @@ class Workspace:
 
     def repair_worktrees(self, manifest):
         """换机后 git worktree 两头记的都是源节点的绝对路径：按清单找出工作目录里的工作树，
-        让主仓库 git worktree repair 改成新路径。尽力而为，修不了不影响迁移结果。"""
-        linked = [
+        把两头改成新路径。尽力而为，修不了不影响迁移结果。
+
+        不调 git（git worktree repair 会顺着工作树里 .git 写的指向去改别的仓库）：只认一对互相
+        对得上的记录——主仓库的 <主仓库>/.git/worktrees/<名字>/gitdir 记着 <工作树>/.git，而
+        <工作树>/.git 写着 `gitdir: …/<主仓库>/.git/worktrees/<名字>`——两边都在工作目录里，
+        都经逐级不跟随链接打开的描述符读写。对不上的跳过，记一行日志。
+        """
+        linked = {
             str(PurePosixPath(e["path"]).parent)
             for e in manifest
             if "link" not in e and PurePosixPath(e["path"]).name == ".git"
+        }
+        linked.discard(".")
+        # <主仓库>/.git/worktrees/<名字>/gitdir 记着工作树 .git 的原路径。
+        records = [
+            PurePosixPath(e["path"]).parts
+            for e in manifest
+            if "link" not in e
+            and PurePosixPath(e["path"]).name == "gitdir"
+            and len(PurePosixPath(e["path"]).parts) >= 4
+            and PurePosixPath(e["path"]).parts[-4:-2] == (".git", "worktrees")
         ]
-        if not linked:
+        if not linked or not records:
             return
-        for entry in manifest:
-            path = PurePosixPath(entry["path"])
-            # <主仓库>/.git/worktrees/<名字>/gitdir 记着工作树 .git 的原路径。
-            if "link" in entry or path.name != "gitdir" or len(path.parts) < 4:
-                continue
-            if path.parts[-3] != "worktrees" or path.parts[-4] != ".git":
-                continue
-            main = self.root.joinpath(*path.parts[:-4])
-            try:
-                old = (self.root / path).read_text(errors="replace").strip()
-            except OSError:
-                continue
-            for rel in linked:
-                if rel != "." and old.endswith("/" + rel + "/.git"):
-                    self.optional(["worktree", "repair", str(self.root / rel)], main)
+        try:
+            root = os.open(self.root, NOFOLLOW_DIR)
+        except OSError:
+            return
+        # 每条记录只读一次，从它记的路径推出工作树在哪（集合里查），按条目线性处理。整包复制没有
+        # 平台给的时限：整次调用打开的目录总数按清单的文件数上限封顶（很深的目录结构每条记录要
+        # 打开很多级），到顶就停。日志整次调用最多一行（只有数目，没有路径）。
+        budget = [self.limits()[0]]
+        repaired = skipped = 0
+        stopped = None
+        try:
+            for parts in records:
+                self.deadline.check()
+                try:
+                    outcome = self.repair_worktree(root, parts[:-4], parts[-2], linked, budget)
+                except RepairBudget:
+                    stopped = "too many directory opens"
+                    break
+                except (OSError, ValueError):
+                    outcome = "skipped"
+                repaired += outcome == "repaired"
+                skipped += outcome == "skipped"
+        finally:
+            os.close(root)
+            if stopped is not None:
+                LOG.info(
+                    "worktree repair stopped: %s (%d repaired, %d skipped)",
+                    stopped,
+                    repaired,
+                    skipped,
+                )
+            elif skipped:
+                LOG.info(
+                    "worktree repair skipped records: %d repaired, %d skipped", repaired, skipped
+                )
+
+    def repair_worktree(self, root, main, name, linked, budget):
+        """一条记录：主仓库（main 是它的各级目录名）里名为 name 的工作树记录。它记的原路径
+        `…/<工作树>/.git` 里、在 linked（清单里工作树 .git 的位置）中的后缀就是工作树；对得上就
+        改写两头，返回 "repaired"；有候选却对不上返回 "skipped"，没有候选返回 None。
+
+        budget（[剩下几次]）是整次调用还能打开几级目录，用完抛 RepairBudget。"""
+        record = (*main, ".git", "worktrees", name)
+        if forbidden("/".join((*record, "gitdir")), True, False, True):
+            return None
+        spend(budget, len(record))
+        folder = open_dirs_at(root, record)
+        try:
+            old = as_text(read_regular_at(folder, "gitdir", WORKTREE_RECORD_LIMIT)).strip()
+            parts = old.split("/")
+            if len(parts) < 2 or parts[-1] != ".git":
+                return None
+            places = [
+                rel
+                # 工作树在工作目录里最多这么深：只看记录末尾这几级，记录再长也不多算。
+                for rel in (
+                    "/".join(parts[i:-1])
+                    for i in range(max(0, len(parts) - 1 - WORKTREE_DEPTH), len(parts) - 1)
+                )
+                if rel in linked
+            ]
+            for rel in places:
+                if any(part in ("", ".", "..") for part in rel.split("/")) or forbidden(
+                    rel + "/.git", True, False, True
+                ):
+                    continue
+                spend(budget, len(rel.split("/")))
+                tree = open_dirs_at(root, rel.split("/"))
+                try:
+                    pointer = as_text(read_regular_at(tree, ".git", WORKTREE_RECORD_LIMIT)).strip()
+                    suffix = "/" + "/".join(record)
+                    target = pointer[len("gitdir:") :].strip()
+                    if not pointer.startswith("gitdir:") or not target.endswith(suffix):
+                        continue
+                    replace_at(tree, ".git", f"gitdir: {self.root}{suffix}\n".encode())
+                    replace_at(folder, "gitdir", f"{self.root}/{rel}/.git\n".encode())
+                    return "repaired"
+                finally:
+                    os.close(tree)
+            return "skipped" if places else None
+        finally:
+            os.close(folder)
 
     def git_paths(self, args, repo):
         from .agent import MAX_BODY
@@ -1273,6 +1932,7 @@ class Workspace:
             raise self.error("迁移清单无效")
         seen, total = set(), 0
         for entry in manifest:
+            self.deadline.check()
             name = entry["path"]
             p = self.path(name, root, allow_link="link" in entry, transfer=True)
             if not name or str(PurePosixPath(name)) != name or name in seen:
@@ -1284,7 +1944,9 @@ class Workspace:
                 if (
                     os.path.isabs(link)
                     or not target.is_relative_to(root.resolve())
-                    or forbidden(target.relative_to(root.resolve()).as_posix(), transfer=True)
+                    or forbidden(
+                        target.relative_to(root.resolve()).as_posix(), True, False, self.delta_mode
+                    )
                 ):
                     raise self.error("迁移链接越界")
             else:
@@ -1391,19 +2053,29 @@ class Workspace:
         sweep_stages(self.root.parent)
         stage.mkdir(mode=0o700, parents=True, exist_ok=True)
         count = 0
+        # 宽容模式只用于增量同步的预同步：员工还在干活，打包途中改掉、删掉的文件跳过不算失败，
+        # 第二遍（隔离之后，不带这个参数）再补。
+        tolerant = self.delta_mode and self.data.get("tolerant") is True
         with tarfile.open(pack, "w:gz", compresslevel=PACK_LEVEL, format=tarfile.PAX_FORMAT) as tar:
             for entry in manifest:
+                self.deadline.check()
                 if "link" in entry:
                     continue
                 info = tarfile.TarInfo(entry["path"])
                 info.size, info.mode = entry["size"], 0o600
-                with self.source_file(entry["path"]) as f:
-                    reader = HashingReader(f)
+                try:
+                    source = self.source_file(entry["path"])
+                except (OSError, self.error):
+                    if tolerant:
+                        continue
+                    raise
+                with source as f:
+                    reader = HashingReader(f, pad=tolerant, deadline=self.deadline)
                     try:
                         tar.addfile(info, reader)
                     except OSError as exc:  # 文件变短了：tarfile 读不够 size 个字节
                         raise self.error("源文件在复制时发生变化，请重试") from exc
-                if reader.hash.hexdigest() != entry["hash"]:
+                if reader.hash.hexdigest() != entry["hash"] and not tolerant:
                     raise self.error("源文件在复制时发生变化，请重试")
                 count += 1
         result = {"size": pack.stat().st_size, "hash": digest(pack), "files": count}
@@ -1425,7 +2097,29 @@ class Workspace:
                 return state_mirror.open_transfer_file(self.root, rel)
             except OSError as exc:
                 raise self.error("源文件在复制时发生变化，请重试") from exc
-        return self.path(rel, transfer=True).open("rb")
+        path = self.path(rel, transfer=True)
+        if self.delta_mode:
+            # 增量同步：与列清单一样从工作目录根起逐级不跟随链接打开。
+            parts = PurePosixPath(rel).parts
+            root = os.open(self.root, NOFOLLOW_DIR)
+            try:
+                folder = open_dirs_at(root, parts[:-1])
+            finally:
+                os.close(root)
+            try:
+                fd, _ = open_regular_at(folder, parts[-1])
+            finally:
+                os.close(folder)
+        else:
+            # 不跟随最后一级的链接、不在管道上等：导出之后被换掉的文件打开失败，不会卡住打包。
+            fd = os.open(path, NOFOLLOW_READ)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file")
+            except BaseException:
+                os.close(fd)
+                raise
+        return os.fdopen(fd, "rb")
 
     def unpack(self):
         """目标节点整包换机：按顺序接收压缩包，收齐后核对大小与哈希，只按清单解出普通文件。
@@ -1493,6 +2187,7 @@ class Workspace:
         mismatch = self.error("迁移压缩包内容与清单不符")
         with tarfile.open(pack, "r:gz") as tar:
             for member in tar:
+                self.deadline.check()
                 entry = wanted.get(member.name)
                 if (
                     entry is None
@@ -1509,10 +2204,35 @@ class Workspace:
                 with src, target.open("wb") as out:
                     shutil.copyfileobj(src, out, CHUNK)
                 done.add(member.name)
-        if len(done) != len(wanted):
+        # 增量同步的预同步（宽容模式）：源节点跳过了打包途中删掉的文件，包里可以少几项。
+        partial = "delta" in record and self.data.get("tolerant") is True
+        if len(done) != len(wanted) and not partial:
             raise mismatch
         pack.unlink()
         return {"extracted": len(done)}
+
+    def delta(self):
+        """增量同步（目标节点）：plan 拿源清单跟本目录比出要传、要删的；apply 把收到的落到位；
+        abort 丢掉没做完的那一遍留下的暂存目录。"""
+        from . import delta
+
+        action = self.data.get("action")
+        if action == "plan":
+            return delta.plan(self)
+        if action == "apply":
+            return delta.apply(self)
+        if action == "abort":
+            # 这一遍没做完：暂存目录不要了。目录名由本目录、员工与迁移标识算出，删不到别人的。
+            delta.guard(self)
+            shutil.rmtree(self.stage(), ignore_errors=True)
+            return {"removed": True}
+        raise self.error("迁移参数无效")
+
+    def skills(self):
+        """换机后这些技能的文件在不在本目录里（在的不用重装）。"""
+        from . import delta
+
+        return delta.skills(self)
 
     def install(self, files, replace=False):
         if self.root.exists() and not replace:
@@ -1617,8 +2337,12 @@ class Workspace:
             # Existing repositories can contain local executable filters, includes or
             # alternate SSH/proxy programs. Never run admin Git with such configuration.
             config = configparser.RawConfigParser(strict=False)
+            # 不跟随链接、不在管道上等、有上限：读不了与读坏了一样当作配置无效。
+            raw = read_small(config_path, GIT_CONFIG_LIMIT)
+            if raw is None:
+                raise self.error("Git 配置无效")
             try:
-                config.read_string(config_path.read_text())
+                config.read_string(as_text(raw))
             except (OSError, configparser.Error) as exc:
                 raise self.error("Git 配置无效") from exc
             for section in config.sections():
@@ -1774,6 +2498,8 @@ class Workspace:
             "git_diff",
             "probe",
             "remove",
+            "delta",
+            "skills",
         }:
             raise self.error("不支持的工作区操作")
         try:

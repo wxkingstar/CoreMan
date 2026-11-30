@@ -473,7 +473,8 @@ def test_init_registers_before_writing_anything_into_the_directory(agent, monkey
 
     def crash(self, root):
         assert json.loads(record_of(agent).read_text())["bot_id"] == "b1"
-        (root / "half").write_text("x")
+        # instructions 拿到的是工作目录的描述符。
+        os.close(os.open("half", os.O_WRONLY | os.O_CREAT, 0o644, dir_fd=root))
         raise OSError("synthetic")
 
     monkeypatch.setattr(workspace.Workspace, "instructions", crash)

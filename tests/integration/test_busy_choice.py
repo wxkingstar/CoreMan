@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -409,3 +410,88 @@ async def test_migration_notice_on_feishu_quotes_the_message_with_text(
     assert item is not None
     assert item.payload == {"text": msg("switch_in_progress"), "_reply": True}
     assert item.target == {"chat_id": "oc_demo", "message_id": "om_demo"}
+
+
+NOON = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "seconds,expected",
+    [(None, None), (42, 45), (40, 40), (3, 5), (0, None), (-30, None)],
+)
+async def test_migration_notice_says_how_long_when_an_estimate_exists(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    seconds: int | None,
+    expected: int | None,
+) -> None:
+    from coreman.runtime.gateway_common import inbound
+
+    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    bot, _, _ = await seed_bot(db_session)
+    bot.workspace_state, bot.workspace_operation_id = "migrating", uuid.uuid4()
+    if seconds is not None:
+        bot.workspace_eta = NOON + timedelta(seconds=seconds)
+    await db_session.commit()
+    await _say(db_session, bot, "在吗")
+    notice = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.startswith("migrating:"))
+    )
+    assert notice is not None
+    text = (
+        msg("switch_in_progress")
+        if expected is None
+        else msg("switch_in_progress_eta", seconds=expected)
+    )
+    assert notice.payload["markdown"] == text
+    if expected is not None:
+        # 说的是预计，不是保证；「换好后自动处理」那半句与原来一样。
+        assert f"预计还要大约 {expected} 秒" in text and "换好后自动处理这条消息" in text
+
+
+async def test_migration_notice_with_an_estimate_on_feishu_quotes_with_text(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.runtime.gateway_common import inbound
+
+    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    bot, _, _ = await seed_bot(db_session)
+    bot.workspace_state = "migrating"
+    bot.workspace_eta = NOON + timedelta(seconds=18)
+    await db_session.commit()
+    snapshot = SimpleNamespace(id=bot.id, bot_key=bot.bot_key, welcome_message=None)
+    message = SimpleNamespace(
+        platform="feishu", chat_id="oc_demo", reply_context={"message_id": "om_demo"}
+    )
+    await inbound._notice_migrating(db_session, snapshot, message, "oc_demo", uuid.uuid4())  # type: ignore[arg-type]
+    await db_session.commit()
+    item = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.startswith("migrating:"))
+    )
+    assert item is not None
+    # 飞书引用回复读的是 text。
+    assert item.payload == {"text": msg("switch_in_progress_eta", seconds=20), "_reply": True}
+
+
+async def test_estimate_left_over_from_an_earlier_switch_is_not_used(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """估计时间只在迁移中才看：上一次留下的（员工已经回到 ready）不会被说出去。"""
+    from coreman.runtime.gateway_common import inbound
+
+    monkeypatch.setattr(inbound, "utcnow", lambda: NOON, raising=False)
+    bot, _, _ = await seed_bot(db_session)
+    bot.workspace_eta = NOON + timedelta(seconds=60)
+    await db_session.commit()
+    assert await inbound._switch_seconds(db_session, bot.id) is None
+    bot.workspace_state = "migrating"
+    await db_session.commit()
+    assert await inbound._switch_seconds(db_session, bot.id) == 60
+
+
+def test_estimate_wording_exists_in_both_languages() -> None:
+    assert "预计还要大约 15 秒" in msg("switch_in_progress_eta", "zh", seconds=15)
+    assert "15" in msg("switch_in_progress_eta", "ja", seconds=15)
+    assert msg("switch_in_progress_eta", "ja", seconds=15) != msg(
+        "switch_in_progress_eta", "zh", seconds=15
+    )

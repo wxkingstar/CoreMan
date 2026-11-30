@@ -17,6 +17,7 @@ import select
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -29,7 +30,7 @@ import requests
 
 from .antigravity import antigravity_limits, antigravity_usage
 from .workspace import CHUNK as WORKSPACE_CHUNK
-from .workspace import cached_digest, digest, repair_skills_link
+from .workspace import as_text, cached_digest, digest, read_small, repair_skills_link
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMORY = 256 * 1024
@@ -192,6 +193,9 @@ def atomic_write(path: Path, content: str, *, durable: bool = False) -> None:
 class Agent:
     # 是否跑遍历所有工作目录的定时任务；助理专用实例关掉（见 daemon.RuntimeAgent）。
     workspace_jobs = True
+    # 是否接受增量同步（workspace-delta）；守护进程按 config.json 与实例类型定（见
+    # daemon.RuntimeAgent）。
+    delta_sync = True
 
     def __init__(
         self,
@@ -216,6 +220,10 @@ class Agent:
         # 驱动按会话存的附件与用量基线（<sessions_dir>/<会话>/）；不在守护进程里跑时为空。
         self.sessions_dir = sessions_dir
         self.digests: dict = {}
+        # 增量同步两遍之间免去重算的哈希缓存：单独一份，普通读取按小上限清缓存时不受牵连。
+        self.delta_digests: dict = {}
+        # 做完的增量同步最后一遍（暂存目录路径）：平台重发时据此答「做完了」（见 delta.apply）。
+        self.delta_applied: set[str] = set()
         # 局域网直连换机（runtime_daemon/direct_transfer.py）；守护进程按 config.json 配置。
         self.direct = None
         self.git_hosts = set(git_hosts)
@@ -365,20 +373,58 @@ class Agent:
                     return target
                 raise OperationError("Claude 记忆目录已链接到别处，请核对后处理")
             if legacy.is_dir():
-                for path in legacy.glob("*.md"):
-                    if path.is_symlink() or not path.is_file():
-                        continue
-                    dest = target / path.name
-                    newer = path.stat().st_mtime > dest.stat().st_mtime if dest.exists() else True
-                    if newer and not (dest.is_file() and dest.read_bytes() == path.read_bytes()):
-                        atomic_write(dest, path.read_text(encoding="utf-8"))
-                        os.utime(dest, (path.stat().st_atime, path.stat().st_mtime))
+                self.merge_legacy_memory(legacy, target)
                 legacy.rename(legacy.with_name(f"memory.migrated-{int(time.time())}"))
             elif legacy.exists():
                 raise OperationError("Claude 记忆目录位置被文件占用，请核对后处理")
             legacy.parent.mkdir(parents=True, exist_ok=True)
             legacy.symlink_to(target, target_is_directory=True)
             return target
+
+    def merge_legacy_memory(self, legacy: Path, target: Path) -> None:
+        """Claude 原来记忆目录里的 *.md 合并进中立记忆目录（较新的才覆盖，内容一样的不动）。
+
+        中立记忆目录在工作目录里，员工写得到：经不跟随链接打开的目录描述符读写，文件不在管道上
+        等，写是同目录临时文件再改名（0600，修改时间照原文件）。
+        """
+        from .workspace import (
+            NOFOLLOW_DIR,
+            TEXT_LIMIT,
+            as_text,
+            entry_at,
+            read_regular_at,
+            read_small,
+            replace_at,
+        )
+
+        try:
+            folder = os.open(target, NOFOLLOW_DIR)
+        except OSError as exc:
+            raise OperationError("记忆目录不能是链接或文件") from exc
+        try:
+            for path in legacy.glob("*.md"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                raw = read_small(path, TEXT_LIMIT)
+                if raw is None:
+                    continue
+                source = path.stat()
+                dest = entry_at(folder, path.name)
+                newer = source.st_mtime > dest.st_mtime if dest is not None else True
+                if not newer:
+                    continue
+                if dest is not None and stat.S_ISREG(dest.st_mode):
+                    if read_regular_at(folder, path.name) == raw:
+                        continue
+                replace_at(
+                    folder,
+                    path.name,
+                    as_text(raw, "utf-8").encode("utf-8"),
+                    mode=0o600,
+                    times=(source.st_atime, source.st_mtime),
+                )
+        finally:
+            os.close(folder)
 
     def codex_sessions_dir(self) -> Path:
         """Codex 存 thread 记录的目录；驱动与 Codex CLI 继承守护进程的环境，同样认 CODEX_HOME。"""
@@ -763,9 +809,11 @@ class Agent:
             if not folder.is_dir():
                 raise OperationError("记忆工作目录不存在")
             for path in self.memory_dir(str(folder)).glob("*.md"):
-                if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_MEMORY:
+                # 链接、管道、超过上限的都跳过；核对与读取在同一个描述符上。
+                raw = read_small(path, MAX_MEMORY)
+                if raw is None:
                     continue
-                content = path.read_text(encoding="utf-8")
+                content = as_text(raw, "utf-8")
                 if not content.strip():
                     continue
                 result.append(
@@ -819,7 +867,9 @@ class Agent:
                     if target.stat().st_size > MAX_MEMORY:
                         raise OperationError("目标记忆文件过大，不能覆盖")
                     if target.stat().st_mtime > mtime + 0.001 and (
-                        deleted or target.read_text(encoding="utf-8") != content
+                        deleted
+                        or (current := read_small(target, MAX_MEMORY)) is None
+                        or as_text(current, "utf-8") != content
                     ):
                         raise OperationError("目标记忆更新，请先回收核对，不能覆盖")
             targets.append((target, content, deleted, mtime, original))
@@ -940,7 +990,15 @@ class Agent:
             target = path / ".mcp.json"
             if target.is_symlink():
                 raise OperationError("MCP 配置不能是符号链接")
-            current = json.loads(target.read_text()) if target.exists() else {}
+            from .delta import MCP_CONFIG_LIMIT
+
+            current = {}
+            if target.exists():
+                # 不在管道上等、不读超大的文件：读不了就报错，不覆盖。
+                raw = read_small(target, MCP_CONFIG_LIMIT)
+                if raw is None:
+                    raise OperationError("MCP 配置无法读取")
+                current = json.loads(as_text(raw))
             servers = current.setdefault("mcpServers", {})
             if server != name:
                 servers.pop(name, None)
@@ -1443,7 +1501,7 @@ class Agent:
             raise OperationError("操作已取消")
         kind = data.get("type")
         if kind == "ping":
-            from . import state_mirror
+            from . import delta, state_mirror
 
             return {
                 "success": True,
@@ -1469,6 +1527,9 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 换机可只传有变化的文件（workspace-delta、workspace-skills）：目标留着上次的副本
+                # 当基准。
+                "workspace_delta": 1 if delta.SUPPORTED and self.delta_sync is True else 0,
                 # 换机复制可带上工作目录里的会话状态镜像（.coreman-state/），平台要求时才带。
                 "workspace_state": 1
                 if state_mirror.SUPPORTED and self.state_mirror_enabled()
@@ -1521,13 +1582,19 @@ class Agent:
             return self.seat_quota_probe(data)
         if kind in SEAT_OPERATIONS:
             return self.seat_operation(kind, data)
+        received = None
+        if isinstance(kind, str) and kind.startswith("workspace-"):
+            from . import workspace
+
+            # 平台给的时限从收到请求算起：排在操作锁后面等的时间也算。
+            received = workspace.now()
         with self.lock:
             if cancelled is not None and cancelled.is_set():
                 raise OperationError("操作已取消")
             if isinstance(kind, str) and kind.startswith("workspace-"):
                 from .workspace import Workspace
 
-                return Workspace(self, data).dispatch()
+                return Workspace(self, data, received).dispatch()
             if kind == "init":
                 return self.initialize_repo(data)
             if kind == "pr":

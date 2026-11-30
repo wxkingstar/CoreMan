@@ -167,7 +167,13 @@ async def reap_lost_tasks(
         )
         if task.kind == "relay_switch":
             # 切换作业断了：绑定只在最后一个事务里改，员工仍在原运行时上，解除迁移隔离。
-            await release_fence(session, task.bot_id, "切换中断，原绑定已保留，请重试")
+            await release_fence(
+                session,
+                task.bot_id,
+                "切换中断，原绑定已保留，请重试",
+                # 断掉的是会做预同步的作业（管理台发起的）才换掉预同步的进度。
+                presync=(task.payload or {}).get("origin") == "admin",
+            )
         if task.kind == "choice_submit":
             try:
                 state_id = uuid.UUID(str(task.payload.get("state_id")))

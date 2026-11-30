@@ -642,3 +642,76 @@ def test_workspace_init_repairs_broken_skills_link(tmp_path):
     (other / ".agents").write_text("x")
     link_skills(other)
     assert (other / ".agents").is_file()
+
+
+def finishes(fn, path, seconds: float = 5.0):
+    """在线程里跑 fn：卡在管道 `path` 上就打开写端放开它，再判失败。
+
+    返回 fn 抛的异常（没抛为 None）。"""
+    import os
+
+    box: dict = {}
+
+    def run() -> None:
+        try:
+            fn()
+        except Exception as exc:  # noqa: BLE001 交给断言
+            box["error"] = exc
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    hung = thread.is_alive()
+    if hung:
+        fd = os.open(path, os.O_WRONLY | os.O_NONBLOCK)
+        os.close(fd)
+        thread.join(seconds)
+    assert not hung, "blocked"
+    return box.get("error")
+
+
+def test_a_fifo_mcp_config_never_hangs_install_skill(agent):
+    import os
+
+    bot = agent.root / "bot"
+    bot.mkdir()
+    os.mkfifo(bot / ".mcp.json")
+    error = finishes(
+        lambda: agent.install_skill(
+            {
+                "project_dir": str(bot),
+                "install_type": "mcp",
+                "skill_name": "docs",
+                "mcp_config": {"url": "https://example.com/mcp"},
+            }
+        ),
+        bot / ".mcp.json",
+    )
+    assert isinstance(error, agent_module.OperationError)
+
+
+def test_a_fifo_memory_file_never_hangs_deploy_or_collect(agent):
+    import hashlib
+    import os
+    import time
+
+    bot = agent.root / "bot"
+    bot.mkdir()
+    folder = agent.memory_dir(str(bot))
+    folder.mkdir(parents=True, exist_ok=True)
+    fifo = folder / "note.md"
+    os.mkfifo(fifo)
+    now = time.time()
+    os.utime(fifo, (now, now))
+    row = {
+        "working_dir": str(bot),
+        "file_name": "note.md",
+        "content": "first",
+        "content_hash": hashlib.sha256(b"first").hexdigest(),
+        "file_mtime": now - 10,
+        "deleted": False,
+    }
+    # 读不了目标上较新的那份：当作已改过，不覆盖。
+    error = finishes(lambda: agent.deploy_memory([row], 2), fifo)
+    assert isinstance(error, agent_module.OperationError)
+    assert finishes(lambda: agent.collect_memory(str(bot)), fifo) is None

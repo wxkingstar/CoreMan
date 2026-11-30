@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import Any, Protocol
 
@@ -21,6 +22,7 @@ from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_ca
 from coreman.core.db.models import InboundEvent, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
+from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, text_of
 
 __all__ = ["InboundBot", "InboundMessage", "enqueue_inbound"]
@@ -186,6 +188,21 @@ async def _migrating(session: AsyncSession, bot_id: uuid.UUID) -> uuid.UUID | No
     return row.workspace_operation_id or uuid.UUID(int=0)
 
 
+async def _switch_seconds(session: AsyncSession, bot_id: uuid.UUID) -> int | None:
+    """这次换运行时估计还要多少秒（按 5 秒向上取整）；没有估计、或估的时间已经到了返回 None。"""
+    from sqlalchemy import select
+
+    from coreman.core.db.models import Bot
+
+    eta = await session.scalar(
+        select(Bot.workspace_eta).where(Bot.id == bot_id, Bot.workspace_state == "migrating")
+    )
+    if eta is None:
+        return None
+    left = (eta - utcnow()).total_seconds()
+    return None if left <= 0 else max(5, math.ceil(left / 5) * 5)
+
+
 async def _notice_migrating(
     session: AsyncSession,
     bot: InboundBot,
@@ -193,14 +210,21 @@ async def _notice_migrating(
     session_key: str | None,
     migration: uuid.UUID,
 ) -> None:
-    """换运行时期间来的消息：每个会话每次迁移只说一次「换好后自动处理」。"""
+    """换运行时期间来的消息：每个会话每次迁移只说一次「换好后自动处理」。估得出还要多久时
+    （增量同步的第二遍开始之后）说「预计还要大约 N 秒」：是估计，不是保证。"""
+    seconds = await _switch_seconds(session, bot.id)
+    text = (
+        msg("switch_in_progress")
+        if seconds is None
+        else msg("switch_in_progress_eta", seconds=seconds)
+    )
     target: dict[str, Any] = {"chat_id": message.chat_id}
-    payload: dict[str, Any] = {"markdown": msg("switch_in_progress")}
+    payload: dict[str, Any] = {"markdown": text}
     message_id = message.reply_context.get("message_id")
     if message.platform == "feishu" and message_id:
         # 飞书引用回复读的是 text，不读 markdown。
         target["message_id"] = message_id
-        payload = {"text": msg("switch_in_progress"), "_reply": True}
+        payload = {"text": text, "_reply": True}
     await outbox.add(
         session,
         bot_id=bot.id,

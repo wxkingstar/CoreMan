@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from dataclasses import dataclass
+from typing import Any
 
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -302,8 +303,12 @@ async def switch_relay(
     drain: bool = False,
     cancelled: asyncio.Event | None = None,
     automatic: bool = False,
+    presync: bool = False,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
+
+    `presync=True`（管理台发起的后台切换）：要搬文件时，隔离之前先增量同步一遍，员工照常工作
+    （见 workspace_delta.presync）；额度引发的切换不传。
 
     `drain=True` 用于后台切换作业：不要求员工空闲，隔离后等已在跑的这一轮结束再迁移。
     `automatic=True` 是额度用完时平台自己换的：校验按无人值守的规则过（`actor` 是员工创建人，
@@ -341,6 +346,13 @@ async def switch_relay(
     await session.refresh(bot, with_for_update=True)
     if bot.version != expected_version:
         raise SwitchError(409, "机器人已被其他操作修改，请刷新后重试", VERSION_CONFLICT)
+    # workspace_delta 顶层导入了 workspace_transfer，这里在函数里导入。
+    from coreman.core.bots.workspace_delta import presync_in_flight
+
+    if presync_in_flight(bot):
+        # 另一个切换正在预同步（还没隔离）：只改绑定、只换模型、别的切换都会让它把旧文件落进
+        # 已经在用的目录，与隔离中的员工一样拒绝（先来的那个接着做完）。
+        raise SwitchError(409, "工作目录操作正在进行，请等待完成")
     if ready is not None:
         rebound = await rebind_bound(
             session,
@@ -370,6 +382,8 @@ async def switch_relay(
     moved_skills: list[BotSkill] = []
     # 还是原来那个目录（同一节点同一路径，或共享盘上的同一份）：换完之后旧目录照常在用，不能删。
     reused = True
+    # prepare_switch 往里记：换过去之后文件已经在目标目录里的技能（增量同步的开关开着时才有）。
+    notes: dict[str, Any] = {}
     requested_directory = target_directory
     target_directory = bot.working_dir
     if not same_relay or changing_directory:
@@ -387,6 +401,10 @@ async def switch_relay(
                 drain=drain,
                 cancelled=cancelled,
                 rebound=pending,
+                notes=notes,
+                # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
+                # 目录是同一份，没有东西可预同步。
+                presync=presync and ready is None,
             )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
@@ -402,7 +420,11 @@ async def switch_relay(
                     ),
                 )
             )
+            present = notes.get("skills_present") or set()
             for item in installed:
+                if item.status == "installed" and item.skill_id in present:
+                    # 文件随这次复制到了目标目录，内容与源一致：不用重装。
+                    continue
                 item.status = "failed"
                 item.error_message = "实例已切换，原授权仍保留，请重新安装以确认目标实例代码。"
                 moved_skills.append(item)

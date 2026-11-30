@@ -101,6 +101,8 @@ class Bot(TimestampMixin, Base):
     workspace_operation_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     workspace_target_relay_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     workspace_target_dir: Mapped[str | None] = mapped_column(Text)
+    # 换运行时估计什么时候换好（增量同步第二遍开始后才有）；网关据此在提示里说大约还要多久。
+    workspace_eta: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # git_* 六列已不再读取（Git 备份改由 AI 员工自己提交，管理台只读呈现），下个版本删除。
     git_url: Mapped[str | None] = mapped_column(Text)
     git_branch: Mapped[str] = mapped_column(Text, server_default=text("'main'"))

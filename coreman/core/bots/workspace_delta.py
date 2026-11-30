@@ -1,0 +1,572 @@
+"""换运行时的增量同步（平台一侧的编排）。
+
+员工换走之后，原来那台节点上的工作目录原样留着。再换回去时它就是基准：源节点出清单，目标节点
+拿清单跟自己那份比，只有新增和变了的文件经现有的整包通道传过去，源上已经没有的由目标删掉
+（节点一侧见 runtime_daemon/delta.py）。
+
+分两遍：第一遍（`presync`）在隔离之前做，员工照常干活，只增不删；第二遍（`sync_fenced`）在隔离、
+等手上这一轮结束之后做，补第一遍之后的变化并删掉源上已经没有的，所以隔离多久只看这段时间改了
+多少。第一遍只在管理台发起的切换里做：额度引发的切换（限流卡片、自动切换）时员工已经干不了活，
+不隔离只会让新来的消息再撞一次限或者没有回音，它们只做第二遍。
+
+设置项 `workspace_delta_sync` 为 `on`、两端节点 `ping` 都报 `workspace_delta`、目标目录里已经
+有本员工的副本，三样都满足才走这条路；否则、或者中途任何一步没做成，照旧整包复制
+（workspace_transfer.copy_files）——它把目标目录整个换掉，增量做到一半留下的东西不碍事。
+个人助理不走（它的目录在沙箱里，换运行时本来就不带内容）。
+
+对节点的调用一律经 `transfer.node_call`（它调的是 workspace_transfer 模块里 `call_agent` 那个
+名字），不在这里另外导入 `call_agent`：测试替换那一个名字就接管全部节点调用。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import math
+import re
+import time
+import uuid
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.exc import InvalidRequestError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.assistants.records import is_assistant
+from coreman.core.bots import workspace_transfer as transfer
+from coreman.core.bots.workspace import reserve_workspace
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
+from coreman.core.errors import ApiError
+from coreman.core.knowledge.skill_policy import mcp_server_name
+from coreman.core.logging import get_logger
+from coreman.core.relay.agent_client import MAX_DEADLINE, AgentError
+from coreman.core.timeutils import utcnow
+
+log = get_logger(__name__)
+
+SETTING_KEY = "workspace_delta_sync"
+# 节点 ping 里的能力位（换机时现问，按实例）；心跳里对应的是 workspace_delta_v1。
+PING_CAPABILITY = "workspace_delta"
+RUNTIME_CAPABILITY = "workspace_delta_v1"
+# 预同步期间员工不隔离，工作目录面板上显示这一句。
+PRESYNC_PHASE = "预同步文件（员工照常工作）"
+PRESYNC_TIMEOUT = 20 * 60
+# 隔离之后那一遍自己的时限：到点就当没做成，改走整包复制（整包复制另有完整的时限）。
+DELTA_BUDGET = 600.0
+# 丢掉目标暂存目录（abort）最多等这么久：等不到也不要紧，节点会把过期的暂存目录扫掉。
+ABORT_TIMEOUT = 30.0
+# 第一遍至少传了这么多，测出来的速度才拿来估第二遍。
+MIN_SAMPLE_BYTES = 256 * 1024
+# 文件之外的收尾（部署记忆、会话、改绑定）估这么多秒；估出来的数按 5 秒取整。
+ETA_OVERHEAD_SECONDS = 10
+ETA_STEP = 5
+# 节点只认这样的技能名与服务名（与 install-skill 同一条规则）；别的不问，照旧重装。
+SKILL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}")
+# 一次最多问这么多个（节点的上限）；装得更多的不问，照旧全部重装。
+MAX_SKILLS = 500
+
+
+def presync_in_flight(bot: Bot) -> bool:
+    """员工正在做预同步（还没隔离，只有进度那一句和时限）：别的切换、只改绑定、只换模型都要
+    等它做完，与隔离中的员工一样拒绝。时限过了（作业没了、旧版本的回收没清掉）就不作数。"""
+    return (
+        bot.workspace_state == "ready"
+        and bot.workspace_phase == PRESYNC_PHASE
+        and bot.workspace_deadline is not None
+        and bot.workspace_deadline > utcnow()
+    )
+
+
+def clock() -> float:
+    """一遍同步各段的计时（time.monotonic()）：测试替换它就能拨钟，不动整个进程的时钟。"""
+    return time.monotonic()
+
+
+@dataclass(frozen=True)
+class Pass:
+    """一遍同步的结果。"""
+
+    files: int  # 传了几项（文件与链接）
+    size: int  # 其中文件的总字节数
+    removed: int  # 目标上删了几项
+    skipped: int  # 预同步时途中变了、留给第二遍的
+    seconds: float  # 整遍用时
+    transfer_seconds: float  # 其中打包与传输用时
+    mirrors: frozenset[tuple[str, str]]  # 会话状态镜像随这一遍到了目标的会话（后端, 会话 id）
+
+
+async def enabled(session: AsyncSession) -> bool:
+    """全平台开关，直接读库：换运行时是低频流程，改了立刻生效。"""
+    row = await session.get(Setting, SETTING_KEY, populate_existing=True)
+    return row is not None and row.value == "on"
+
+
+def supported(source: dict[str, Any], target: dict[str, Any]) -> bool:
+    """两端节点都能增量同步（要传的文件走整包通道，所以也都要能整包传）。"""
+    return all(
+        ping.get(PING_CAPABILITY) == 1 and bool(ping.get("workspace_pack"))
+        for ping in (source, target)
+    )
+
+
+def estimate_seconds(pending: int, sample: Pass | None) -> int | None:
+    """第二遍大约还要多久：按第一遍测出来的速度估。第一遍没做、或传得太少测不准时返回 None。"""
+    if sample is None or sample.size < MIN_SAMPLE_BYTES or sample.transfer_seconds <= 0:
+        return None
+    seconds = pending / (sample.size / sample.transfer_seconds) + ETA_OVERHEAD_SECONDS
+    return max(ETA_STEP, math.ceil(seconds / ETA_STEP) * ETA_STEP)
+
+
+async def run_pass(
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    *,
+    transfer_id: str,
+    source_ping: dict[str, Any],
+    target_ping: dict[str, Any],
+    final: bool,
+    with_state: bool,
+    planned: Callable[[int, int], Awaitable[None]] | None = None,
+    until: float | None = None,
+) -> Pass:
+    """一遍同步：源出清单 → 目标比对 → 只传有变化的 → 目标就地落位。
+
+    `final=False` 是预同步：员工还在改文件，打包途中变了的跳过不算失败。`final=True` 是隔离之后
+    那一遍：任何文件对不上都失败，做完目标写标记、整理指令文件、修好 worktree 的路径。
+    `planned(字节数, 项数)` 在算出要传多少之后、开始传之前调用。
+
+    会话状态镜像只随最后一遍走（那时手上的轮次都结束了，没有谁还会改它），而且要两端都报
+    `workspace_state`：这一遍的每一步都带 `state_mirror`，源节点照整包复制的规矩挑会话镜像。
+    带着镜像打包时节点报「源文件在复制时发生变化」，抛 `transfer.MirrorChanged`。
+
+    `until`（clock() 的时刻）是这一遍的时限：每条命令都带上剩下的整秒数 deadline（至少 1，
+    至多 MAX_DEADLINE），节点到点就停下，平台按它定这条命令等多久（见 agent_client.call_agent）。
+    """
+    started = clock()
+
+    def remaining() -> dict[str, Any]:
+        if until is None:
+            return {}
+        # 不超过 MAX_DEADLINE：节点在平台放弃等这一条之前停下（预同步整体的时限比它长）。
+        return {"deadline": min(MAX_DEADLINE, max(1, int(until - clock())))}
+
+    src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id), "delta": True}
+    dst: dict[str, Any] = {
+        "working_dir": directory,
+        "bot_id": str(bot.id),
+        "transfer_id": transfer_id,
+        "delta": True,
+    }
+    route = transfer.direct_route(source_ping, target_ping)
+    if route is not None:
+        src["limits"] = dst["limits"] = "direct"
+    state = bool(
+        final
+        and with_state
+        and source_ping.get("workspace_state")
+        and target_ping.get("workspace_state")
+    )
+    if state:
+        src["state_mirror"] = dst["state_mirror"] = True
+    if not final:
+        src["tolerant"] = dst["tolerant"] = True
+    chunk_size = min(
+        int(source_ping.get("workspace_chunk") or transfer.CHUNK_SIZE),
+        int(target_ping.get("workspace_chunk") or transfer.CHUNK_SIZE),
+        transfer.MAX_CHUNK,
+    )
+    if not source_ping.get("workspace_read_raw"):
+        # 与整包复制同一条规则（copy_files_once）：旧源节点读块时还附原文，块大了会超出响应上限。
+        chunk_size = min(chunk_size, transfer.LEGACY_READ_CHUNK)
+    export = await transfer.node_call(source, cipher, "workspace-export", {**src, **remaining()})
+    manifest = export.get("manifest")
+    limit = transfer.DIRECT_MAX_FILES if route else transfer.MAX_FILES
+    if not isinstance(manifest, list) or len(manifest) > limit:
+        raise ApiError(502, 502, "源文件清单无效")
+    plan = await transfer.node_call(
+        target,
+        cipher,
+        "workspace-delta",
+        {**dst, "action": "plan", "final": final, "manifest": manifest, **remaining()},
+    )
+    wanted = plan.get("need")
+    if not isinstance(wanted, list):
+        raise ApiError(502, 502, "目标节点的比对结果无效")
+    names = set(wanted)
+    need = [entry for entry in manifest if entry["path"] in names]
+    if len(need) != len(names):
+        # 目标要的东西不在源清单里：比对结果不可信，这一遍不做。
+        raise ApiError(502, 502, "目标节点的比对结果无效")
+    size = sum(int(entry["size"]) for entry in need if "link" not in entry)
+    if planned is not None:
+        await planned(size, len(need))
+    moving = clock()
+    try:
+        await transfer.transfer_pack(
+            source, target, cipher, src, dst, need, chunk_size, route=route, extra=remaining
+        )
+    except AgentError as exc:
+        if state and exc.detail == transfer.SOURCE_CHANGED:
+            raise transfer.MirrorChanged from exc
+        raise
+    moved = clock() - moving
+    applied = await transfer.node_call(
+        target,
+        cipher,
+        "workspace-delta",
+        {
+            **dst,
+            "action": "apply",
+            "final": final,
+            "content": transfer.instruction_content(bot),
+            **remaining(),
+        },
+    )
+    # 最后一遍是严格的：清单里的每一项要么目标上原来就一样（比对时按哈希认的），要么这一遍落了位
+    # （落位前核对过哈希）。源节点说带了镜像（state_included），清单里列着的会话镜像就都到了。
+    mirrors = (
+        transfer.carried_mirrors(manifest)
+        if state and export.get("state_included") is True
+        else set()
+    )
+    return Pass(
+        files=len(need),
+        size=size,
+        removed=int(applied.get("removed") or 0),
+        skipped=int(applied.get("skipped") or 0),
+        seconds=clock() - started,
+        transfer_seconds=moved,
+        mirrors=frozenset(mirrors),
+    )
+
+
+async def discard_stage(
+    bot: Bot, target: RelayServer, directory: str, cipher: Cipher | None, transfer_id: str
+) -> None:
+    """一遍没做完：让目标节点把暂存目录删掉。删不掉、等不到（最多等 ABORT_TIMEOUT）都不要紧，
+    节点会把过期的暂存目录扫掉；它的失败从不盖住原来的错误。"""
+    with contextlib.suppress(AgentError, TimeoutError):
+        async with asyncio.timeout(ABORT_TIMEOUT):
+            await transfer.node_call(
+                target,
+                cipher,
+                "workspace-delta",
+                {
+                    "working_dir": directory,
+                    "bot_id": str(bot.id),
+                    "transfer_id": transfer_id,
+                    "delta": True,
+                    "action": "abort",
+                },
+            )
+
+
+async def presync(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    *,
+    cancelled: asyncio.Event | None = None,
+) -> Pass | None:
+    """隔离之前先同步一遍，员工照常工作。调用方持有员工的行锁；用不上这条路时什么都不做。
+
+    要做的话先提交一次（把行锁放掉，员工继续接任务；之后的节点调用都不在持锁时做），做完重新
+    加锁并核对员工还在原处。没做成返回 None（隔离之后那一遍会把该传的都传了）；取消了、或这期间
+    员工被别的操作动过，抛 409，这时员工没有被隔离，绑定也没变。
+
+    这一遍不带会话状态镜像，目标节点只增不删。目标目录就是源目录本身（共享盘）时绝不能做：
+    两边是同一份，员工还在往里写。
+    """
+    if is_assistant(bot) or bot.workspace_state != "ready" or not await enabled(session):
+        return None
+    origin = (bot.relay_server_id, bot.working_dir, bot.model)
+    bot.workspace_phase = PRESYNC_PHASE
+    # 记成一次有时限的操作：这期间别的切换看得到它（见 presync_in_flight）。
+    bot.workspace_deadline = utcnow() + timedelta(seconds=PRESYNC_TIMEOUT + 300)
+    await session.commit()
+    transfer_id = str(uuid.uuid4())
+    started: list[bool] = []
+
+    async def first_pass() -> Pass | None:
+        source_ping = await transfer.node_call(source, cipher, "ping")
+        target_ping = await transfer.node_call(target, cipher, "ping")
+        if not supported(source_ping, target_ping):
+            return None
+        info = await transfer.node_call(
+            target, cipher, "workspace-info", {"working_dir": directory, "bot_id": str(bot.id)}
+        )
+        if not info.get("exists") or info.get("empty") or not info.get("owned"):
+            return None
+        if await transfer.shared_directory(bot, source, target, directory, cipher):
+            return None
+        started.append(True)
+        return await run_pass(
+            bot,
+            source,
+            target,
+            directory,
+            cipher,
+            transfer_id=transfer_id,
+            source_ping=source_ping,
+            target_ping=target_ping,
+            final=False,
+            with_state=False,
+            until=until,
+        )
+
+    result: Pass | None = None
+    stopped = False
+    # 节点那边按同一个时限停下（PRESYNC_TIMEOUT 到点时平台不再等，节点也不再占着操作锁）。
+    until = clock() + PRESYNC_TIMEOUT
+    work = asyncio.ensure_future(first_pass())
+    waiter = asyncio.ensure_future(cancelled.wait()) if cancelled is not None else None
+    try:
+        async with asyncio.timeout(PRESYNC_TIMEOUT):
+            await asyncio.wait(
+                {work} if waiter is None else {work, waiter},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        if work.done():
+            result = work.result()
+        else:
+            stopped = True
+    except Exception as exc:
+        # 预同步只是省时间：出什么错都不能让本来能成的切换失败，照常进隔离（取消仍往外传）。
+        log.warning(
+            "workspace_presync_failed",
+            bot_id=str(bot.id),
+            error=type(exc).__name__,
+            detail=getattr(exc, "detail", None),
+            exc_info=True,
+        )
+    finally:
+        for pending in (work, waiter):
+            if pending is not None and not pending.done():
+                pending.cancel()
+        await asyncio.gather(work, *([waiter] if waiter else []), return_exceptions=True)
+    if result is None and started:
+        await discard_stage(bot, target, directory, cipher, transfer_id)
+    try:
+        await session.refresh(bot, with_for_update=True)
+    except InvalidRequestError as exc:
+        # 这期间员工被删掉了。
+        raise ApiError(409, 409, "迁移状态已变化，请刷新后重试") from exc
+    moved = (bot.relay_server_id, bot.working_dir, bot.model) != origin
+    if bot.workspace_phase == PRESYNC_PHASE:
+        bot.workspace_phase, bot.workspace_deadline = None, None
+    if stopped or moved or bot.workspace_state != "ready":
+        await session.commit()
+        raise ApiError(
+            409, 409, "切换已取消，原绑定已保留" if stopped else "迁移状态已变化，请刷新后重试"
+        )
+    # 提交时放掉了目标目录的占用检查锁：重新占上，和没做预同步时进入隔离的状态一样。
+    await reserve_workspace(session, target.id, directory, bot_id=bot.id)
+    if result is not None:
+        log.info(
+            "workspace_presynced",
+            bot_id=str(bot.id),
+            files=result.files,
+            size=result.size,
+            skipped=result.skipped,
+            seconds=round(result.seconds, 1),
+        )
+    return result
+
+
+async def sync_fenced(
+    session: AsyncSession,
+    bot: Bot,
+    source: RelayServer,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    operation_id: uuid.UUID,
+    *,
+    capability: dict[str, Any],
+    baseline: bool,
+    presynced: Pass | None,
+    with_state: bool,
+    restart: Callable[[], None] | None = None,
+) -> set[tuple[str, str]] | None:
+    """隔离之后的那一遍。返回会话状态镜像随文件到了目标的会话（与 copy_files 的返回值同义）。
+
+    用不上这条路（开关关着、节点不支持、目标没有基准）或中途没做成时返回 None，调用方照旧整包
+    复制——整包复制会把目标目录整个换掉，增量做到一半留下的东西不碍事。
+    `baseline`：目标目录里已经有本员工的副本。`presynced` 是预同步的结果，用来估这一遍要多久。
+    带着镜像的一遍因为源文件途中变了没做成时，不带镜像再做一遍（与整包复制同一条规则）。
+
+    这一遍有自己的时限 DELTA_BUDGET（不与整包复制共用调用方的时限）：到点、或任何一步没做成，
+    丢掉目标的暂存目录，把提示改回整包复制的第一步，调用 `restart()`（调用方据此让整包复制重新
+    拿到完整的时限），返回 None。
+    """
+    if (
+        not baseline
+        or is_assistant(bot)
+        or capability.get(PING_CAPABILITY) != 1
+        or not await enabled(session)
+    ):
+        return None
+    before = round(presynced.seconds) if presynced is not None else None
+    transfer_id: str | None = None
+    commits: list[asyncio.Future[None]] = []
+    try:
+        source_ping = await transfer.require_workspace(source, cipher)
+        if not supported(source_ping, capability):
+            return None
+        bot.workspace_phase = (
+            "同步改动的文件" if before is None else f"同步改动的文件（预同步已用 {before} 秒）"
+        )
+        await session.commit()
+
+        async def planned(size: int, count: int) -> None:
+            seconds = estimate_seconds(size, presynced)
+            if seconds is None:
+                return
+            # 网关据此在「正在换运行时」的提示里说大约还要多久。
+            bot.workspace_eta = utcnow() + timedelta(seconds=seconds)
+            bot.workspace_phase = f"同步改动的文件（{count} 项，预计 {seconds} 秒）"
+            # 这一遍的时限可能正好在提交时到：提交照样做完（改走整包复制之前等它），会话还能用。
+            commit = asyncio.ensure_future(session.commit())
+            commits.append(commit)
+            await asyncio.shield(commit)
+
+        result: Pass | None = None
+        budget: asyncio.Timeout | None = None
+        try:
+            async with asyncio.timeout(DELTA_BUDGET) as budget:
+                until = clock() + DELTA_BUDGET
+                for attempt, state in enumerate((with_state, False)):
+                    # 暂存目录按迁移标识分开：重来一遍、或这条路没做成改走整包复制时，各自的暂存
+                    # 互不相干。
+                    transfer_id = str(uuid.uuid5(operation_id, f"delta-{attempt}"))
+                    try:
+                        result = await run_pass(
+                            bot,
+                            source,
+                            target,
+                            directory,
+                            cipher,
+                            transfer_id=transfer_id,
+                            source_ping=source_ping,
+                            target_ping=capability,
+                            final=True,
+                            with_state=state,
+                            planned=planned,
+                            until=until,
+                        )
+                        break
+                    except transfer.MirrorChanged:
+                        # 镜像不能让本来能成的同步失败：丢掉这一遍的暂存，不带镜像重来（只这一次）。
+                        log.warning(
+                            "workspace_state_changed_retry", bot_id=str(bot.id), route="delta"
+                        )
+                        await discard_stage(bot, target, directory, cipher, transfer_id)
+        except TimeoutError:
+            # 只有这一遍自己的时限到了才算没做成；调用方的时限、取消照常往外传。
+            if budget is None or not budget.expired():
+                raise
+            raise ApiError(504, 504, "增量同步超过时限") from None
+        if result is None:
+            raise ApiError(409, 409, transfer.SOURCE_CHANGED)
+    except (ApiError, AgentError, ValueError, KeyError, TypeError) as exc:
+        log.warning(
+            "workspace_delta_fallback",
+            bot_id=str(bot.id),
+            error=type(exc).__name__,
+            detail=getattr(exc, "detail", None),
+        )
+        for commit in commits:
+            with contextlib.suppress(Exception):
+                await commit
+        if transfer_id is not None:
+            await discard_stage(bot, target, directory, cipher, transfer_id)
+        # 估的是增量这一遍；改走整包复制就不作数了，提示回到整包复制的第一步（失败日志据此
+        # 说得出是哪一步）。
+        bot.workspace_eta = None
+        bot.workspace_phase = transfer.COPY_PHASE
+        # 整包复制从现在起重新拿到完整的时限（restart），隔离的期限跟着延长：增量这一遍用掉的
+        # 时间不能让别的切换在整包复制还在做时就把隔离当成作废。
+        bot.workspace_deadline = utcnow() + transfer.FENCE_WINDOW
+        await session.commit()
+        if transfer_id is not None and restart is not None:
+            restart()
+        return None
+    spent = round(result.seconds)
+    log.info(
+        "workspace_delta_synced",
+        bot_id=str(bot.id),
+        files=result.files,
+        size=result.size,
+        removed=result.removed,
+        mirrors=len(result.mirrors),
+        presync_seconds=before,
+        fenced_seconds=spent,
+    )
+    bot.workspace_phase = (
+        f"文件已同步（{spent} 秒）"
+        if before is None
+        else f"文件已同步（预同步 {before} 秒，隔离内 {spent} 秒）"
+    )
+    await session.commit()
+    return set(result.mirrors)
+
+
+async def skills_present(
+    session: AsyncSession,
+    bot: Bot,
+    target: RelayServer,
+    directory: str,
+    cipher: Cipher | None,
+    capability: dict[str, Any],
+) -> set[uuid.UUID]:
+    """换过去之后，哪些装着的技能文件已经在目标目录里：它们随文件到了（内容与源一致），不用重装。
+
+    开关关着、目标节点不支持、问不到或答得不像样时返回空集合，调用方照旧全部重装。
+    """
+    if capability.get(PING_CAPABILITY) != 1 or not await enabled(session):
+        return set()
+    rows = (
+        await session.execute(
+            select(Skill)
+            .join(BotSkill, BotSkill.skill_id == Skill.id)
+            .where(
+                BotSkill.bot_id == bot.id,
+                BotSkill.status == "installed",
+                Skill.deleted_at.is_(None),
+            )
+        )
+    ).scalars()
+    asked: list[dict[str, str]] = []
+    for skill in rows:
+        item = {"id": str(skill.id), "name": skill.name, "kind": skill.install_type}
+        if skill.install_type == "mcp":
+            item["server"] = mcp_server_name(skill, bot.id)
+        if all(SKILL_NAME.fullmatch(item[key]) for key in ("name", "server") if key in item):
+            asked.append(item)
+    if not asked or len(asked) > MAX_SKILLS:
+        return set()
+    try:
+        result = await transfer.node_call(
+            target,
+            cipher,
+            "workspace-skills",
+            {"working_dir": directory, "bot_id": str(bot.id), "skills": asked},
+        )
+    except (AgentError, TimeoutError) as exc:
+        log.info("workspace_skills_check_failed", bot_id=str(bot.id), error=type(exc).__name__)
+        return set()
+    known = {item["id"] for item in asked}
+    present = result.get("present")
+    if not isinstance(present, list):
+        return set()
+    return {uuid.UUID(key) for key in present if isinstance(key, str) and key in known}
