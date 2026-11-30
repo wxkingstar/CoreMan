@@ -264,6 +264,66 @@ def finish(row: WorkTask, result: str) -> None:
         row.summary = clip(result, SUMMARY_MAX)
 
 
+# ---- AI 员工卡住了：交到人手上 ---------------------------------------------------------------
+
+# 处理人点「处理好了」；需求方点「我来处理」或选一位建议人选（key 是 user:<id>）。
+HANDLED = "handled"
+SELF = "self"
+CANDIDATE = "user:"
+CANDIDATES_MAX = 3
+STUCK_TEXT_MAX = 120
+
+
+def stuck_owner(row: WorkTask) -> uuid.UUID | None:
+    """不清楚谁来处理时回到需求方：建任务的人；AI 员工拆出来的子任务回代表人。"""
+    return row.requester_user_id or row.principal_user_id
+
+
+def ask_handle(to_user_id: uuid.UUID, reason: str) -> dict[str, Any]:
+    ask = make_ask(
+        kind="handle",
+        to_user_id=to_user_id,
+        question=clip(f"卡住了：{reason}", LINE_MAX),
+        options=[{"key": HANDLED, "label": "处理好了"}],
+        why="处理好后点「处理好了」，或写一句补充，AI 员工会接着做",
+    )
+    return {**ask, "reason": reason}
+
+
+def ask_pick(to_user_id: uuid.UUID, reason: str, people: list[User]) -> dict[str, Any]:
+    options = [{"key": f"{CANDIDATE}{p.id}", "label": clip(name_of(p), 20)} for p in people]
+    ask = make_ask(
+        kind="pick",
+        to_user_id=to_user_id,
+        question=clip(f"卡住了：{reason}。谁来处理？", LINE_MAX),
+        options=[*options, {"key": SELF, "label": "我来处理"}],
+        why="选一位处理人，平台会通知他；也可以直接写补充，AI 员工会接着做",
+    )
+    return {**ask, "reason": reason}
+
+
+def stuck(row: WorkTask, reason: str, *, handler: User | None, candidates: list[User]) -> None:
+    """AI 员工卡住了，停下来等人：知道谁来处理就交到他手上（发卡片、进他的待我处理）；
+    不清楚就回到需求方，附上建议人选让他指定。执行人仍是 AI 员工，人处理好或补了话它接着做。
+
+    AI 员工拆出来的子任务不发卡：结果交回上级员工，由它决定找谁。
+    """
+    subtask = row.requester_bot_id is not None
+    owner = handler.id if handler is not None and not subtask else stuck_owner(row)
+    row.status, row.closed_at = "waiting", None
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": str(owner) if owner else None,
+        "human_text": f"卡住了：{reason}"[:STUCK_TEXT_MAX],
+    }
+    if owner is None or subtask:
+        row.ask = None
+    elif handler is None and candidates:
+        row.ask = ask_pick(owner, reason, candidates[:CANDIDATES_MAX])
+    else:
+        row.ask = ask_handle(owner, reason)
+
+
 # ---- 建与指派 ------------------------------------------------------------------------------
 
 
@@ -438,9 +498,10 @@ async def mark_followup(
 
 @dataclass
 class Answered:
-    """回答后要做的事：交给 AI 员工重跑的说明（验收退回）。"""
+    """回答后要做的事：交给 AI 员工重跑的说明（验收退回），或卡住后人处理好、补了话接着做。"""
 
     rerun_note: str | None = None
+    resume_note: str | None = None
 
 
 async def answer(
@@ -483,6 +544,25 @@ async def answer(
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
         row.summary = clip(f"{label}" + (f"：{text}" if text else ""), SUMMARY_MAX)
         human_event(session, row, user, "answer", line, detail)
+        return result
+    if kind == "handle" or (kind == "pick" and option == OTHER):
+        # 卡住的事：处理好了或补了一句话，都交回 AI 员工接着做。
+        row.ask = None
+        said = f"{who}处理好了" if option == HANDLED else f"{who}补充"
+        result.resume_note = said + (f"：{text}" if text else "")
+        human_event(session, row, user, f"{kind}_{option}", line, detail)
+        return result
+    if kind == "pick":
+        person = (
+            user
+            if option == SELF
+            else await active_user(session, uuid.UUID(option.removeprefix(CANDIDATE)))
+        )
+        reason = str(ask.get("reason") or "")
+        row.ask = ask_handle(person.id, reason)
+        row.waiting_on = {**(row.waiting_on or {"kind": "human"}), "user_id": str(person.id)}
+        line = f"{who}：交给{name_of(person)}处理" + (f"，{text}" if text else "")
+        human_event(session, row, user, "pick", line, {**detail, "handler": str(person.id)})
         return result
     if option == OTHER:
         # 平台的选择题里选「其他」：当作写一句话回给对方，问题还留着，之后照样可以选。
@@ -698,9 +778,9 @@ def drive(row: WorkTask, user_id: uuid.UUID) -> bool:
 
 
 def restartable(row: WorkTask) -> bool:
-    """派给 AI 员工的任务这一轮停下来等代表人（卡住、等确认、没交出去）：叫它再做一次。
+    """AI 员工这一轮停下来等人（卡住、等确认、没交出去）：人补了话或叫它，就再做一次。
 
-    不论人派的还是调度员派的（auto）：停下来等人时都要有办法交回它接着做。
+    人派的、调度员派的都一样：人回复了就该唤起它，看补的信息能不能让事情接着往下走。
     """
     return (
         row.assignee_bot_id is not None
@@ -739,6 +819,10 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
         return "已取消"
     if row.ask:
         to = names.get(row.ask.get("to_user_id") or "", "")
+        if row.ask.get("kind") == "handle":
+            return f"卡住了，等{to}处理：{row.ask.get('reason', '')}"
+        if row.ask.get("kind") == "pick":
+            return f"卡住了，等{to}指定处理人：{row.ask.get('reason', '')}"
         return f"等{to}回答：{row.ask.get('question', '')}"
     if row.status == "review":
         return f"等{names.get(str(row.reviewer_user_id), '')}验收"

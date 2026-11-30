@@ -31,7 +31,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
-from coreman.core.work_tasks import cards, flow, progress
+from coreman.core.work_tasks import cards, flow, progress, service
 from coreman.core.work_tasks.service import name_of, to_review
 from coreman.runtime.worker.chat.inbound import joined_text, message_type_of
 from coreman.runtime.worker.chat.models import Intake, Verdict
@@ -81,6 +81,16 @@ def _wait_on_principal(row: WorkTask, text: str) -> None:
         "user_id": str(principal) if principal else None,
         "human_text": text[:SUMMARY_LIMIT],
     }
+
+
+async def _user(session: AsyncSession, raw: Any) -> User | None:
+    if not raw:
+        return None
+    try:
+        user = await session.get(User, uuid.UUID(str(raw)))
+    except ValueError:
+        return None
+    return user if user is not None and user.status == "active" else None
 
 
 async def _close(session: AsyncSession, row: WorkTask, text: str, chat_task_id: int) -> None:
@@ -426,7 +436,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "做完了用 submit_result 交付；没有这个工具时，"
             f"第一行写「{link} 完成：」加一句话结果（这一句会写进任务，"
             "给人看，要直击要害，不超过 60 字）；"
-            f"做不了或卡住了，第一行写「{link} 卡住了：」并写清卡在哪里、需要谁做什么。"
+            "做不了或卡住了，先用 report_stuck 写明要谁处理（没有这个工具时跳过），"
+            f"第一行写「{link} 卡住了：」并写清卡在哪里、需要谁做什么。"
         )
         if row.review_required:
             reviewer = await session.get(User, row.reviewer_user_id or principal_of(row))
@@ -558,8 +569,12 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         reviewer = await session.get(User, row.reviewer_user_id or principal_of(row))
         return f"🟡 等{name_of(reviewer)}验收"
     if row.status == "waiting" and waiting.get("kind") == "human":
-        owner = await session.get(User, principal_of(row)) if principal_of(row) else None
+        owner = await _user(session, waiting.get("user_id")) or await _user(
+            session, principal_of(row)
+        )
         who = name_of(owner) if owner else "发起人"
+        if (row.ask or {}).get("kind") == "pick":
+            return f"🟡 卡住了，等{who}指定处理人"
         stuck = str(waiting.get("human_text") or "").startswith("卡住")
         return f"🟡 卡住了，等{who}处理" if stuck else f"🟡 等{who}确认"
     if row.status == "waiting" and waiting.get("kind") == "task":
@@ -632,10 +647,23 @@ async def final_transition(
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
+    # 这一轮用 report_stuck 报过卡住：以它写的处理人、建议人选为准。
+    reported = await session.scalar(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == "stuck",
+            WorkTaskEvent.chat_task_id == ctx.task.id,
+        )
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
     stuck = first.startswith(f"{row.code} 卡住")
     if submitted is not None and verdict.log_status in ("success", "ask_user"):
         outcome, kind = "done", "done"
         first = f"{row.code} 完成：{submitted.agent_detail.get('result', '')}"
+    elif reported is not None:
+        outcome, kind = "failed", "failed"
     elif verdict.log_status == "success" and not stuck:
         # 不跟进的事要求直接回答、不写编号：答完就是做完了，不从正文里猜
         # （「暂时无法确认」不是在等人）。跟进的事没按格式写开头的：在等代表人确认就是等确认，
@@ -658,9 +686,19 @@ async def final_transition(
             row.summary = result
     elif outcome == "confirm":
         _wait_on_principal(row, f"等确认：{result}")
+    elif reported is not None:
+        detail = reported.agent_detail or {}
+        handler = await _user(session, detail.get("handler"))
+        people = [await _user(session, i) for i in detail.get("candidates") or []]
+        service.stuck(
+            row,
+            str(detail.get("reason") or ""),
+            handler=handler,
+            candidates=[p for p in people if p is not None],
+        )
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
-        _wait_on_principal(row, f"卡住了：{reason}")
+        service.stuck(row, reason, handler=None, candidates=[])
     if run is not None:
         run.status, run.outcome, run.ended_at = outcome, text, now
     if outcome == "done" and not row.report:

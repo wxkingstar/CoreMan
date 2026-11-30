@@ -281,6 +281,9 @@ async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]
     if users or (root.status == "waiting" and waiting.get("kind") == "human"):
         if root.principal_user_id:
             users.add(root.principal_user_id)
+        if waiting.get("user_id"):
+            # 卡住了交到谁手上，他在群里说的话也是在回这件事。
+            users.add(uuid.UUID(str(waiting["user_id"])))
     return users
 
 
@@ -420,15 +423,14 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             on=root,
         )
     waiting = root.waiting_on or {}
-    if root.status == "waiting" and waiting.get("kind") == "human" and root.principal_user_id:
+    # 在等谁：卡住了交到谁手上就点谁，没写时点代表人。卡住要人处理或指定处理人时，上面已经
+    # 作为一个问题画出来了，这里不再重复。
+    owner = uuid.UUID(str(waiting["user_id"])) if waiting.get("user_id") else root.principal_user_id
+    if root.status == "waiting" and waiting.get("kind") == "human" and owner and not root.ask:
         found = (
-            await cards.group_mention(session, root, bot_id, root.principal_user_id)
-            if bot_id is not None
-            else None
+            await cards.group_mention(session, root, bot_id, owner) if bot_id is not None else None
         )
-        who = (
-            found[0] if found else f"**{name_of(await session.get(User, root.principal_user_id))}**"
-        )
+        who = found[0] if found else f"**{name_of(await session.get(User, owner))}**"
         text = clip(str(waiting.get("human_text") or "等你处理"), LINE_MAX)
         attn.append(f"wait:{text}")
         need.append({"tag": "markdown", "content": f"{who} {text}（在群里回复就行）"})

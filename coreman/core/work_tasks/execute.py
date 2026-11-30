@@ -307,3 +307,33 @@ async def answer(
                 human_text=f"没能自动交回{bot.name}重做：{exc.message}",
                 detail={"reason": exc.message, "note": result.rerun_note},
             )
+    if result.resume_note is not None:
+        await resume(session, row, user, result.resume_note)
+
+
+async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) -> None:
+    """AI 员工卡住了等人：人处理好、补了话（评论、回答卡片），交回它接着做，以这个人的身份做。
+
+    交不回去（例如没私聊过它）：话照样记下，任务仍等人，页面提示怎么叫它接着做。
+    """
+    if row.assignee_bot_id is None or not service.restartable(row):
+        return
+    bot = await session.get(Bot, row.assignee_bot_id)
+    if bot is None:
+        return
+    # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
+    before = row.principal_user_id
+    service.drive(row, user.id)
+    try:
+        async with session.begin_nested():
+            await start(
+                session,
+                row,
+                bot=bot,
+                trigger="comment",
+                triggered_by={"user_id": str(user.id), "name": name_of(user)},
+                note=note,
+                silent=row.requester_bot_id is not None,
+            )
+    except WorkTaskError:
+        row.principal_user_id = before
