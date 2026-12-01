@@ -158,6 +158,7 @@ class CardActionHandler:
                 from coreman.core.work_tasks import cards as work_task_cards_core
                 from coreman.core.work_tasks import chat_create as work_task_chat_create
                 from coreman.core.work_tasks import due as work_task_due
+                from coreman.core.work_tasks import group_manage as work_task_group
                 from coreman.runtime.worker import (
                     app_scope_cards,
                     assistant_range,
@@ -172,6 +173,7 @@ class CardActionHandler:
                     systems_write_cards,
                     work_task_cards,
                     work_task_create_cards,
+                    work_task_group_cards,
                 )
                 from coreman.runtime.worker.group_write_cards import handle as handle_group_write
                 from coreman.runtime.worker.personal_cards import handle_schedule, handle_selection
@@ -195,6 +197,7 @@ class CardActionHandler:
                     work_task_cards_core.PROGRESS_EVENT: work_task_cards.handle,
                     work_task_due.EVENT_KEY: work_task_cards.handle,
                     work_task_chat_create.CARD_EVENT: work_task_create_cards.handle,
+                    work_task_group.DISSOLVE_EVENT: work_task_group_cards.handle,
                 }.get(str(action.get("event_key")), handle_selection)
                 result = await handle(session, ctx, bot, inbound, action)
                 await tasks.finish(

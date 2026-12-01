@@ -40,6 +40,7 @@ INTERACTION_KINDS = (
     "systems_batch",
     "member_write",
     "work_task_create",
+    "work_task_group_dissolve",
 )
 INTERACTION_STATUSES = ("open", "submitted", "cancelled", "expired")
 ANNOUNCEMENT_SCOPES = ("global", "relay", "bot")

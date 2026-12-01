@@ -526,6 +526,7 @@ async def open_group(
     people: list[tuple[str, str]],
     bots: list[tuple[str, str]],
     dedupe: str,
+    tab_url: str = "",
 ) -> tuple[str, str]:
     """以调度员的应用身份建群（先只带群主），再分批拉人和 AI 员工。
 
@@ -553,6 +554,24 @@ async def open_group(
             raise WorkTaskError(502, "建群失败：飞书没有返回群号")
         missed = await _add(client, chat_id, "user_id", people, PEOPLE_BATCH)
         missed += await _add(client, chat_id, "app_id", bots, BOT_BATCH)
+        if tab_url:
+            # 群里挂一个「任务页」标签页；挂不上不影响建群。
+            try:
+                await client.call(
+                    "POST",
+                    f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}/chat_tabs",
+                    json={
+                        "chat_tabs": [
+                            {
+                                "tab_name": "任务页",
+                                "tab_type": "url",
+                                "tab_content": {"url": tab_url},
+                            }
+                        ]
+                    },
+                )
+            except FeishuError as exc:
+                log.warning("work_task_group_tab_failed", code=exc.code)
         note = f"这些没拉进群，请在群里手动拉：{'、'.join(missed)}" if missed else ""
         return chat_id, note
     finally:
@@ -616,6 +635,7 @@ async def create(
         people=pids,
         bots=app_ids,
         dedupe=str(state.id),
+        tab_url=task_url(base_url, row.code) if base_url else "",
     )
     row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
     row.dispatcher_bot_id = dispatcher.id

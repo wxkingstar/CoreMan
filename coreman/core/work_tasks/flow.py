@@ -53,6 +53,10 @@ async def settle(
     if row.parent_id and settled(row) and not _was_settled(before_status, row):
         await resume_parent(session, row.parent_id, base_url=base_url)
     await progress.refresh(session, row, base_url=base_url)
+    # 调度员自己建的任务群：做完或取消时群名加上标记。group_manage 经建群模块引用本模块。
+    from coreman.core.work_tasks import group_manage
+
+    await group_manage.mark_finished(session, row, before_status)
 
 
 def _was_settled(before_status: str, row: WorkTask) -> bool:

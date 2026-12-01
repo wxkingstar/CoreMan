@@ -55,9 +55,41 @@
 - 开工走 `execute.start_now`：任务带 `dispatcher_bot_id` 和群 `chat_id`，执行回合的回复落在
   新群里。
 
+## 群管理（第二期）
+
+调度员是自己建的任务群的管家。「自己建的」指任务由它牵头（`dispatcher_bot_id = assignee`）、
+有群，而且任务经过里有建群那一笔（`agent_detail.chat_id` 等于当前群）。只有这样的群，做任务
+工具里才列出下面这些（`agent_tools.GROUP_TOOLS`），实现在 `work_tasks/group_manage.py`，都以
+调度员的应用身份调飞书：
+
+| 工具 | 做什么 | 要人确认 |
+|---|---|---|
+| `add_to_group` | 拉同事或 AI 员工进群（`succeed_type=1`，拉不进的带原因返回） | 否 |
+| `update_group` | 改群名（≤60 字）、群描述（≤100 字） | 否 |
+| `set_announcement` | 整篇替换新版群公告（docx 块：标题、列表、编号、正文、链接），可同时置顶 | 否 |
+| `set_top_notice` | 以调度员身份发一条消息并置顶 / 置顶群公告 / 取消置顶 | 否 |
+| `set_speaking` | 发言权限：所有人 / 仅群主和管理员 / 指定名单 | 否 |
+| `remove_from_group` | 移出同事或 AI 员工 | 否 |
+| `add_group_tab` | 加 URL 标签页 | 否 |
+| `dissolve_group` | 在群里发确认卡，群主或代表人点「确认解散」才解散 | 是 |
+
+- 建群时平台自动加一个「任务页」标签页。
+- 顶层任务做完或取消时（`flow.settle`），平台把群名改成「【已完成】…」/「【已取消】…」并撤掉
+  群置顶，群保留。失败只记日志。
+- 解散后任务留着，`chat_id` 清空，进展卡不再往这个群发。解散确认的暂存用新的交互类型
+  `work_task_group_dissolve`（迁移 0180）。
+- 群公告只支持新版（docx）。2025-05-27 之后建的群都是新版；旧版直接说明改不了。
+- 加、删群管理员要群主身份，调度员做不了，不提供。
+- 牵头说明里写明：有群就在群里沟通不私聊；开工写好公告并置顶，计划变了重写；关键决定置顶；
+  只有有人明确要求才申请解散。
+- 用到的应用身份权限：`im:chat:update`（或 `im:chat:operate_as_owner`）、
+  `im:chat.announcement:write_only`、`im:chat.top_notice:write_only`、
+  `im:chat:moderation:write_only`、`im:chat.members:write_only`、`im:chat.tabs:write_only`、
+  `im:chat:delete`、`im:message:send_as_bot`。
+
 ## 不做
 
 - 卡上不放飞书的人员选择器：选出来的是调度员应用下的 open_id，还要另外换成成员，先用
   「跟调度员说一声、重新出卡」代替。
-- 任务结束后不自动解散或归档群。
+- 任务结束后不自动解散群（只改名标记）。
 - 不改群里叫调度员的流程；普通 AI 员工的私聊不建群。
