@@ -16,7 +16,12 @@ URL = "https://coreman.example.com/api/systems/mcp?token_env=SSO_TOKEN"
 @pytest.fixture
 def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
     """installed：本机有哪些命令；fail：哪条命令（前三个词）返回非 0；calls：执行过的命令。"""
-    state: dict = {"installed": {"claude", "codex", "opencode", "agy"}, "fail": set(), "calls": []}
+    state: dict = {
+        "installed": {"claude", "codex", "opencode", "agy"},
+        "fail": set(),
+        "calls": [],
+        "stdout": "",
+    }
     monkeypatch.setenv(remote.CONFIG_ENV, str(tmp_path))
     monkeypatch.delenv(remote.SERVER_ENV, raising=False)
 
@@ -27,7 +32,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
         cmd = [Path(command[0]).name, *command[1:]]
         state["calls"].append(cmd)
         code = 1 if tuple(cmd[:3]) in state["fail"] else 0
-        return subprocess.CompletedProcess(cmd, code, "", "boom" if code else "")
+        return subprocess.CompletedProcess(cmd, code, state["stdout"], "boom" if code else "")
 
     monkeypatch.setattr(mcp_install.shutil, "which", which)
     monkeypatch.setattr(mcp_install.subprocess, "run", run)
@@ -37,6 +42,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
 def test_installs_into_every_tool_found(env: dict, capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["mcp", "install", "--server", "https://coreman.example.com/"]) == 0
     assert env["calls"] == [
+        ["claude", "mcp", "get", "coreman-systems"],
         ["claude", "mcp", "remove", "-s", "user", "coreman-systems"],
         ["claude", "mcp", "add", "--transport", "http", "-s", "user", "coreman-systems", URL],
         ["codex", "mcp", "add", "coreman_systems", "--url", URL],
@@ -52,7 +58,11 @@ def test_skips_missing_tools_and_ignores_missing_old_claude_entry(env: dict) -> 
     env["installed"] = {"claude"}
     env["fail"] = {("claude", "mcp", "remove")}
     assert main(["mcp", "install", "--server", "https://coreman.example.com"]) == 0
-    assert [c[:3] for c in env["calls"]] == [["claude", "mcp", "remove"], ["claude", "mcp", "add"]]
+    assert [c[:3] for c in env["calls"]] == [
+        ["claude", "mcp", "get"],
+        ["claude", "mcp", "remove"],
+        ["claude", "mcp", "add"],
+    ]
 
 
 def test_failure_is_reported_and_others_still_install(
@@ -89,3 +99,37 @@ def test_server_from_login(env: dict) -> None:
 def test_needs_a_server(env: dict) -> None:
     assert main(["mcp", "install"]) == 2
     assert main(["mcp", "install", "--server", "http://coreman.example.com"]) == 2
+
+
+CLAUDE_GET = """coreman-systems:
+  Scope: {scope}
+  Status: ✔ Connected
+  Type: http
+  URL: {url}
+
+To remove this server, run: claude mcp remove coreman-systems -s user
+"""
+
+
+def test_same_claude_address_is_left_alone_to_keep_its_login(env: dict) -> None:
+    env["installed"] = {"claude"}
+    env["stdout"] = CLAUDE_GET.format(scope="User config (available in all your projects)", url=URL)
+    assert main(["mcp", "install", "--server", "https://coreman.example.com"]) == 0
+    assert env["calls"] == [["claude", "mcp", "get", "coreman-systems"]]
+
+
+@pytest.mark.parametrize(
+    ("scope", "url"),
+    [
+        ("User config (available in all your projects)", URL.replace("SSO_TOKEN", "OLD")),
+        ("Local config (private to you in this project)", URL),
+    ],
+)
+def test_other_claude_entry_is_replaced(env: dict, scope: str, url: str) -> None:
+    env["installed"] = {"claude"}
+    env["stdout"] = CLAUDE_GET.format(scope=scope, url=url)
+    assert main(["mcp", "install", "--server", "https://coreman.example.com"]) == 0
+    assert [c[:3] for c in env["calls"]][1:] == [
+        ["claude", "mcp", "remove"],
+        ["claude", "mcp", "add"],
+    ]
