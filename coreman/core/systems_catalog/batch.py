@@ -1743,6 +1743,9 @@ async def revive(session: AsyncSession, now: datetime) -> int:
                 InteractionState.kind == KIND,
                 InteractionState.status == "submitted",
                 InteractionState.expires_at.is_(None),
+                # 只看开跑后没收尾的；留档的（已结束、确认了没开跑）也是 expires_at 为空。
+                InteractionState.state.has_key("chunk"),
+                ~InteractionState.state.has_key("finished_at"),
             )
         )
     )

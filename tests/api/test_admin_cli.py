@@ -271,7 +271,7 @@ async def test_system_batches_list_and_stop(cli, db_session):
     await add_user(db_session, "ops", "platform_admin")
     await add_user(db_session, "bob")
     code, out, err = await cli("systems", "batches", "--as", "ops")
-    assert code == 0 and "24 小时" in out, err
+    assert code == 0 and "没有批量写操作" in out and "共 0 批" in out, err
 
     creator = await db_session.scalar(select(User).where(User.login_name == "creator"))
     # 直接落一批「执行中」的数据：已确认、已排过第一段，五项里做完三项。

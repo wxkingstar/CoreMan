@@ -145,7 +145,7 @@ async def handle(
         await batch.resume(session, origin, state, "用户取消了这批写操作，都没有执行。不要重试。")
         return "systems_batch_cancelled"
     # 先落库再复查：复查会提交事务、放掉行锁，状态必须先离开「待确认」，之后的取消、过期、
-    # 再点确认才都不会生效。进程在这之后没了的话，这一批不会执行，保留期满由清理任务删掉。
+    # 再点确认才都不会生效。进程在这之后没了的话，这一批不会执行，保留期满后留档、不能再开跑。
     state.status = "submitted"
     state.expires_at = now + confirm.KEEP
     if str(who[0]) != staged.get("user_id"):
