@@ -283,3 +283,13 @@ async def test_cron_stream_classification_keeps_relay_reason() -> None:
 
     with pytest.raises(RelayError, match="连接失败"):
         await CronRunHandler()._consume(_ctx(), transport(), _BOT)
+
+
+def test_incomplete_marker_only_counts_as_the_last_line() -> None:
+    from coreman.core.cron import outcome
+
+    assert outcome.split("日报已生成") == ("日报已生成", None)
+    assert outcome.split("没生成。\n\nCRON_INCOMPLETE: 表不存在\n") == ("没生成。", "表不存在")
+    assert outcome.split("没生成。\n`CRON_INCOMPLETE：`") == ("没生成。", "未说明原因")
+    quoted = "规则是以 CRON_INCOMPLETE: 结尾。\n本次已完成。"
+    assert outcome.split(quoted) == (quoted, None)

@@ -24,7 +24,7 @@ from coreman.core.assistants import kinds
 from coreman.core.assistants.kinds import APPROVAL_RESULT_KIND, PLATFORM_TURN_KINDS
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks
-from coreman.core.chat import solo_group, topics
+from coreman.core.chat import card_replies, solo_group, topics
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.chat.reachability import private_chat
 from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_RESUME_KIND
@@ -40,7 +40,6 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
-from coreman.core.feishu_cards.reply_buttons import parse_reply
 from coreman.core.personal_credentials.service import RESUME_KIND
 
 AAD = "feishu_personal.task_capability.v1"
@@ -81,6 +80,10 @@ class Scope:
     event: InboundEvent | None = None
     # 个人助理里平台自己发起的一轮：没有入站事件，但和私聊一轮一样跑在助理会话里。
     platform: bool = False
+    # 定时执行的结果还会发给别人（群、同事、邮件）：只能用云文档、表格、多维表格与知识库工具
+    # （`tools.SHARED_RUN_TOOLS`），读不到消息、邮件、日程等个人数据。飞书文档有版本记录，
+    # 写错了能找回，所以这些写操作不需要确认。
+    shared_run: bool = False
 
     @property
     def scheduled(self) -> bool:
@@ -201,25 +204,12 @@ def _verified_message(
         raise ValueError("verified_private_origin_required")
 
 
-def _verified_click(header: dict[str, Any], source: dict[str, Any], event: InboundEvent) -> None:
-    """回复按钮点出来的消息：原始回调是提问人本人点的回复按钮，会话与点击人与落库的列一致。
+def _verified_click(event: InboundEvent) -> None:
+    """回复按钮或表单点出来的消息：原始回调是提问人本人点的，会话与点击人与落库的列一致。
 
     是不是私聊由调用方另按私聊记录核验（回调本身不带会话类型）。
     """
-    operator, context = source.get("operator") or {}, source.get("context") or {}
-    action = source.get("action") or {}
-    if not isinstance(operator, dict) or not isinstance(context, dict):
-        raise ValueError("verified_private_origin_required")
-    click = parse_reply(action.get("value") if isinstance(action, dict) else None)
-    if (
-        click is None
-        or not header.get("tenant_key")
-        or not header.get("app_id")
-        or context.get("open_chat_id") != event.chat_id
-        or operator.get("open_id") != event.sender_open_id
-        or operator.get("user_id") != event.sender_platform_user_id
-        or click.requester != event.sender_platform_user_id
-    ):
+    if not card_replies.asker_click(event):
         raise ValueError("verified_private_origin_required")
 
 
@@ -251,7 +241,7 @@ async def verified_origin_scope(session: AsyncSession, task: Task, actor: str) -
         raise ValueError("verified_private_origin_required")
     click = header.get("event_type") == "card.action.trigger"
     if click:
-        _verified_click(header, source, event)
+        _verified_click(event)
     else:
         _verified_message(header, source, event, solo=solo)
     speaker = await resolve_speaker(
@@ -307,10 +297,11 @@ def self_only(config: dict[str, Any], owner: uuid.UUID | str) -> bool:
 
 
 async def scheduled_scope(session: AsyncSession, task_id: int, actor: str) -> Scope:
-    """A running job may act as its owner only while it stays owned, private and authorized.
+    """A running job may act as its owner only while it stays owned and authorized.
 
     Owner and executor must be the same person (another administrator's forced run is not the
-    owner), and every destination in the delivery snapshot must be the owner's private chat.
+    owner). When every destination in the delivery snapshot is the owner's private chat the
+    whole grant applies; otherwise the scope is `shared_run` and only document tools work.
     """
     task = await session.get(Task, task_id, populate_existing=True)
     if (
@@ -333,9 +324,10 @@ async def scheduled_scope(session: AsyncSession, task_id: int, actor: str) -> Sc
         or str(job.created_by) != actor
         or job.bot_id != task.bot_id
         or not isinstance(config, dict)
-        or not self_only(config, job.created_by)
+        or config.get("execution_mode", "ai") not in PERSONAL_JOB_MODES
     ):
         raise ValueError("private_owned_schedule_required")
+    shared = not self_only(config, job.created_by)
     bot = await session.get(Bot, task.bot_id, populate_existing=True)
     user = await session.get(User, job.created_by, populate_existing=True)
     allowed = list(
@@ -376,6 +368,7 @@ async def scheduled_scope(session: AsyncSession, task_id: int, actor: str) -> Sc
         grant.open_id,
         grant.platform_user_id,
         reached.platform_chat_id,
+        shared_run=shared,
     )
 
 

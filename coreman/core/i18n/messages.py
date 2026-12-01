@@ -252,6 +252,12 @@ MESSAGES: dict[str, dict[str, str]] = {
         "api_push_footer": "\n\n---\n🔗 此消息由 API 任务推送，不在当前对话上下文中。",
         "cron_failed": "**定时任务执行失败**\n> 任务：{name}\n> 机器人：{bot}\n> 原因：{reason}",
         "cron_worker_lost": "执行进程中断，请查看运行记录",
+        # 跑完了但任务要的结果没做成（模型以 CRON_INCOMPLETE 行结尾，见 core.cron.outcome）。
+        "cron_incomplete_notice": "> ⚠️ 本次未完成：{reason}\n\n",
+        "cron_incomplete_owner": (
+            "**定时任务本次未完成**\n> 任务：{name}\n> 机器人：{bot}\n> 原因：{reason}\n\n"
+            "结果已按原接收人推送。如果任务需要调整，请在管理台修改。"
+        ),
         "cron_result_truncated": "\n\n…（结果过长，已截断，仅保留前 {limit} 个字符）",
         "cron_delivery_truncated": "\n\n…（内容过长，已截断，完整结果见定时任务运行记录）",
         "queued_notice": "⏳ 当前使用人数较多，您的请求已排队 {seconds} 秒，现在开始处理…",
@@ -727,6 +733,12 @@ MESSAGES: dict[str, dict[str, str]] = {
             "> タスク：{name}\n> ボット：{bot}\n> 原因：{reason}"
         ),
         "cron_worker_lost": "実行プロセスが中断されました。実行履歴を確認してください",
+        "cron_incomplete_notice": "> ⚠️ 今回は未完了：{reason}\n\n",
+        "cron_incomplete_owner": (
+            "**定期タスクは今回未完了です**\n> タスク：{name}\n> ボット：{bot}\n"
+            "> 原因：{reason}\n\n"
+            "結果は通常の宛先に送信済みです。タスクの変更が必要な場合は管理画面で修正してください。"
+        ),
         "cron_result_truncated": ("\n\n…（結果が長すぎるため、先頭 {limit} 文字のみ保持しました）"),
         "cron_delivery_truncated": (
             "\n\n…（内容が長すぎるため省略しました。全文は定期タスクの実行履歴をご確認ください）"

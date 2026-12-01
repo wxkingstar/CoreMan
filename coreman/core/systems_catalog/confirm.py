@@ -24,7 +24,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import outbox
 from coreman.core.chat import solo_group
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, InboundEvent, InteractionState, OutboxItem, Task
+from coreman.core.db.models import (
+    Bot,
+    InboundEvent,
+    InteractionState,
+    OutboxItem,
+    Task,
+    UserReached,
+)
 from coreman.core.systems_catalog import uploads
 from coreman.core.systems_catalog.context import Context
 from coreman.core.systems_catalog.proxy import SINGLE_RISKS, Call, Prepared, record
@@ -68,9 +75,16 @@ PENDING_HINT = (
     "已加入本轮的待确认列表，没有执行。本轮还要做的写操作继续提交；本轮结束时平台给提问人发一张"
     "确认卡，点确认后才执行。告诉用户需要在卡片上确认，不要说已经完成。"
 )
+SCHEDULED_HINT = (
+    "已加入这次定时执行的待确认列表，没有执行。还要做的写操作继续提交；执行结束后平台把确认卡"
+    "私聊发给任务执行人，有效期到下一次执行前（最长 24 小时），点确认后才执行，执行结果显示在"
+    "卡片上。在结果里写明哪些修改在等确认，不要说已经完成。"
+)
+# 定时执行的确认卡有效期：到下一次执行前，但不短于 `TTL`、不长于暂存内容的保留期 `KEEP`。
+SCHEDULED_TTL_MAX = timedelta(hours=24)
 UNAVAILABLE = (
-    "这一轮无人能当场确认（定时任务、AI 员工之间的协作、卡片按钮触发的回合、非飞书会话等），"
-    "不执行写操作。告诉用户应该怎么做，或请提问人直接发一条消息说明要做的事。"
+    "这一轮无人能确认（AI 员工之间的协作、点确认卡等操作按钮开的回合、非飞书会话、"
+    "执行人没私聊过这个机器人的定时任务等），不执行写操作。告诉用户应该怎么做，或请提问人直接发一条消息说明要做的事。"
 )
 BATCH_FULL = (
     f"一次最多确认 {MAX_ITEMS} 个写操作，这一个没有加入。更多的修改请让用户在业务系统里用批量"
@@ -119,18 +133,28 @@ def _digest(args: Call) -> str:
 
 
 async def confirmable_origin(
-    session: AsyncSession, task_id: int, user_id: uuid.UUID, *, api_tasks: bool = False
+    session: AsyncSession,
+    task_id: int,
+    user_id: uuid.UUID,
+    *,
+    api_tasks: bool = False,
+    scheduled: bool = False,
 ) -> tuple[str, str] | None:
     """(chat_id, chat_type) when the member typed this turn's message in a Feishu chat and can
     click a card there; None for turns nobody can confirm on the spot. Locks the task row so a
     turn's proposals are staged one at a time.
 
     With `api_tasks`, a turn a business system started for the member (and its follow-ups) counts
-    too: its card goes to the member's private chat with the AI employee, where its reply is."""
+    too: its card goes to the member's private chat with the AI employee, where its reply is.
+
+    With `scheduled`, a scheduled run counts too: nobody is there during the run, so its card goes
+    to the private chat of the person it runs as once the run ends (`scheduled_origin`)."""
     from coreman.core.feishu_personal.policy import verified_origin_scope
     from coreman.core.personal_schedules import verified_group_origin
 
     task = await session.get(Task, task_id, with_for_update=True, populate_existing=True)
+    if scheduled and task is not None and task.kind == "cron_run":
+        return await scheduled_origin(session, task, user_id)
     if task is None or task.kind != "chat" or task.inbound_event_id is None:
         return None
     payload = task.payload or {}
@@ -158,6 +182,29 @@ async def confirmable_origin(
     return None
 
 
+async def scheduled_origin(
+    session: AsyncSession, task: Task, user_id: uuid.UUID
+) -> tuple[str, str] | None:
+    """A scheduled run's card goes to the private chat (a real one, `UserReached`) of the person
+    it runs as: the owner for a scheduled run, whoever pressed 「立即运行」 for a manual one."""
+    bot = await session.get(Bot, task.bot_id)
+    if bot is None or bot.platform != "feishu" or task.user_id is None:
+        return None
+    if str(task.user_id) != str(user_id):
+        return None
+    reached = await session.get(UserReached, (bot.id, task.user_id), populate_existing=True)
+    if reached is None or not reached.platform_chat_id:
+        return None
+    return reached.platform_chat_id, "single"
+
+
+def scheduled_ttl(next_run_at: datetime | None, now: datetime) -> timedelta:
+    """Until the next run, within [`TTL`, `SCHEDULED_TTL_MAX`]."""
+    if next_run_at is None:
+        return SCHEDULED_TTL_MAX
+    return min(max(aware_utc(next_run_at) - now, TTL), SCHEDULED_TTL_MAX)
+
+
 async def _batch(
     session: AsyncSession, bot_id: Any, task_id: int, *, kind: str = KIND
 ) -> InteractionState | None:
@@ -178,7 +225,9 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     """Stage a checked write into this turn's batch."""
     session, member = ctx.session, ctx.member
     assert member.task_id is not None
-    origin = await confirmable_origin(session, member.task_id, member.user.id, api_tasks=True)
+    origin = await confirmable_origin(
+        session, member.task_id, member.user.id, api_tasks=True, scheduled=True
+    )
     if origin is None:
         await session.commit()
         return {"error": "confirmation_unavailable", "message": UNAVAILABLE}
@@ -252,7 +301,9 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     else:
         state.state = sealed
     await record(ctx, p.system, p.operation_id, p.op, "proposed")
-    return {"status": "pending_confirmation", "pending": len(items), "hint": PENDING_HINT}
+    task = await session.get(Task, member.task_id)
+    hint = SCHEDULED_HINT if task is not None and task.kind == "cron_run" else PENDING_HINT
+    return {"status": "pending_confirmation", "pending": len(items), "hint": hint}
 
 
 def _value(value: Any) -> str:
@@ -661,7 +712,13 @@ async def lost_click(session: AsyncSession, cipher: Cipher, action: Any) -> bool
 
 
 async def release(
-    session: AsyncSession, cipher: Cipher, *, bot_id: uuid.UUID, task_id: int, send: bool
+    session: AsyncSession,
+    cipher: Cipher,
+    *,
+    bot_id: uuid.UUID,
+    task_id: int,
+    send: bool,
+    ttl: timedelta = TTL,
 ) -> bool:
     """At the end of a turn: send the card for its staged writes, or drop them when the turn did
     not finish normally. True when a card was queued."""
@@ -672,7 +729,7 @@ async def release(
         state.status = "cancelled"
         return False
     items = unseal(cipher, task_id, state.state)
-    await send_card(session, state, card(task_id, state.id, items), now=utcnow())
+    await send_card(session, state, card(task_id, state.id, items), now=utcnow(), ttl=ttl)
     return True
 
 
@@ -683,9 +740,14 @@ def card_key(kind: str, state_id: uuid.UUID, number: int) -> str:
 
 
 async def send_card(
-    session: AsyncSession, state: InteractionState, body: dict[str, Any], *, now: datetime
+    session: AsyncSession,
+    state: InteractionState,
+    body: dict[str, Any],
+    *,
+    now: datetime,
+    ttl: timedelta = TTL,
 ) -> None:
-    """Send (or send again) the card of a batch; it can be answered for `TTL` from now.
+    """Send (or send again) the card of a batch; it can be answered for `ttl` from now.
 
     The first send is remembered: the staged content is kept `KEEP` after it, then purged."""
     staged = state.state
@@ -699,7 +761,7 @@ async def send_card(
         "card_key": key,
     }
     state.status = "open"
-    state.expires_at = now + TTL
+    state.expires_at = now + ttl
     await outbox.add(
         session,
         bot_id=state.bot_id,

@@ -977,3 +977,70 @@ async def test_cron_run_goes_ahead_at_once_on_the_runtime_it_was_rebound_to(
     assert log is not None and log.relay_server_id == spare.id
     assert [e.outcome for e in await _events(db_session)] == ["switched"]
     assert await db_session.scalar(select(Task.id).where(Task.kind == "relay_switch")) is None
+
+
+@pytest.mark.parametrize("owner_listed", [False, True])
+async def test_run_reporting_incomplete_is_recorded_and_owner_told(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch, owner_listed: bool
+) -> None:
+    from coreman.core.i18n.messages import msg
+    from tests.fakes import fake_relay as fr
+
+    monkeypatch.setitem(
+        fr.SCENARIOS,
+        "incomplete",
+        lambda: [
+            fr._text("广告表已迁库，日报未生成。"),
+            fr._text("\nCRON_INCOMPLETE: 数据表不存在"),
+            fr.FINISH,
+            fr._chunk(None, usage=fr.USAGE),
+            fr.DONE,
+        ],
+    )
+    now = datetime.now(UTC)
+    row = await job(db_session, now, target_chats=["test-group"])
+    if owner_listed:
+        row.target_users = [str(row.created_by)]
+    db_session.add(
+        UserReached(bot_id=row.bot_id, user_id=row.created_by, platform_chat_id="creator-dm")
+    )
+    await db_session.commit()
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    fake = FakeRelay("incomplete")
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: fake.client())
+    await CronRunHandler().run(ctx)
+    run = await db_session.scalar(select(CronRun))
+    assert run is not None and run.status == "incomplete"
+    assert run.reply == "广告表已迁库，日报未生成。"
+    assert run.error_message == "cron_incomplete: 数据表不存在"
+    await db_session.refresh(row)
+    assert row.last_status == "incomplete"
+    items = (await db_session.scalars(select(OutboxItem).order_by(OutboxItem.id))).all()
+    group = [item for item in items if item.target.get("chat_id") == "test-group"]
+    pushed = group[0].payload["markdown"]
+    assert msg("cron_incomplete_notice", reason="数据表不存在") in pushed
+    assert "CRON_INCOMPLETE" not in pushed
+    told = [item for item in items if "定时任务本次未完成" in str(item.payload)]
+    assert len(told) == (0 if owner_listed else 1)
+    log = await db_session.scalar(select(ChatLog))
+    assert log is not None and log.status == "error" and log.error_code == "cron_incomplete"
+    assert (await tasks.get(db_session, task.id)).status == "succeeded"  # type: ignore[union-attr]
+
+
+async def test_skipped_run_writes_no_chat_log(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    now = datetime.now(UTC)
+    await job(
+        db_session,
+        now,
+        precheck_script='def should_trigger(ctx):\n return {"trigger": False, "reason": "quiet"}',
+    )
+    await run_tick(make_session_factory(db_engine), now)
+    task = await claim(db_session)
+    ctx = build_ctx(db_engine, task, relay_client_factory=lambda _: FakeRelay().client())
+    await CronRunHandler().run(ctx)
+    run = await db_session.scalar(select(CronRun))
+    assert run is not None and run.status == "skipped"
+    assert await db_session.scalar(select(ChatLog)) is None

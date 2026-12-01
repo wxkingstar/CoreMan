@@ -374,7 +374,9 @@ def upstream(monkeypatch):
 
 
 async def invoke(name, args):
-    scope = SimpleNamespace(open_id="ou_self", platform_user_id="u_self", scheduled=False)
+    scope = SimpleNamespace(
+        open_id="ou_self", platform_user_id="u_self", scheduled=False, shared_run=False
+    )
     session = SimpleNamespace(flush=AsyncMock())
     return await tools.dispatch(session, None, scope, name, args, RELAY.get("current"))
 

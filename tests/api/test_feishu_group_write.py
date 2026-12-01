@@ -836,6 +836,43 @@ async def test_turn_opened_by_a_card_click_refuses_to_propose(app, db_session, v
     assert await statuses(db_session) == []
 
 
+async def test_turn_opened_by_the_askers_reply_button_can_propose(app, db_session):
+    bot, user, task = await group(db_session, app)
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    event.sender_open_id = event.sender_open_id or "ou_human"
+    event.payload = {
+        **event.payload,
+        "raw": {
+            "header": {
+                "event_type": "card.action.trigger",
+                "app_id": "cli_test",
+                "tenant_key": "tenant-test",
+            },
+            "event": {
+                "operator": {
+                    "user_id": event.sender_platform_user_id,
+                    "open_id": event.sender_open_id,
+                },
+                "context": {"open_chat_id": event.chat_id, "open_message_id": "om_prev"},
+                "action": {
+                    "value": {
+                        "action": "reply",
+                        "text": "删掉",
+                        "requester": event.sender_platform_user_id,
+                    }
+                },
+            },
+        },
+    }
+    await db_session.commit()
+    scope = policy.DocsScope(task, bot, event, "oc_group", user.id)
+    out = await confirm.propose(
+        db_session, scope, "feishu_calendar_delete_event", DELETE, None, "digest"
+    )
+    assert out.get("error") != "confirmation_unavailable"
+    assert (await db_session.scalars(select(InteractionState))).all()
+
+
 def test_group_rules_cover_writing():
     for phrase in (
         "以提问人身份",

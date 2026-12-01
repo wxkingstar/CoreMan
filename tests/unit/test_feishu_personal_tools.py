@@ -14,7 +14,7 @@ def upstream(monkeypatch):
 
 
 async def invoke(name, args):
-    scope = SimpleNamespace(open_id="ou_self", scheduled=False)
+    scope = SimpleNamespace(open_id="ou_self", scheduled=False, shared_run=False)
     return await tools.dispatch(None, None, scope, name, args)
 
 
