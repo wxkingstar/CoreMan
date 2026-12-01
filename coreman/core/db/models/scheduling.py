@@ -27,7 +27,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from coreman.core.db.base import Base, TimestampMixin, enum_check
 
-CRON_STATUSES = ("running", "success", "failed", "skipped", "failed_precheck")
+CRON_STATUSES = ("running", "success", "failed", "skipped", "failed_precheck", "incomplete")
 ESCALATION_STATUSES = ("pending", "queued", "replied", "completed", "expired", "cancelled")
 
 

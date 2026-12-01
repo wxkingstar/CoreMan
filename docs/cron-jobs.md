@@ -17,6 +17,8 @@
 
 Scheduler 每 10 秒尝试；job 行锁 + task dedupe_key 防止多实例重复入队。同一任务不重叠执行。定时记录、任务和下一次运行时间在同一事务提交。调用模型之前先写入进行中的对话记录，与执行记录的私密标记同一事务；运行完成时终态、cron_runs、chat_logs 与结果 outbox 同事务提交，对话记录原地改成终态。
 
+执行前检查判断跳过时只留运行记录（`skipped`），不调用模型，也不写对话记录。
+
 进程中断后，reaper 结掉失联任务，cron 看护补齐执行历史和失败通知，不自动重复调用模型。每次执行使用独立 Relay 会话，不覆盖用户聊天会话。
 
 ## 向同事求助
@@ -46,6 +48,7 @@ def should_trigger(ctx):
 - 未配置任何接收人、群、邮箱或 Webhook 时，结果按私聊路径兜底推给任务创建者，运行记录的 delivery 带 `fallback_user_id`；「测试通知」不兜底。
 - 成功推送带任务名、机器人与耗时的头，以及「定时任务自动推送、不在当前对话上下文中」的尾注；失败推送同样标注任务、机器人与原因。运行记录保存模型原文。
 - 结果正文超过 100,000 字符时保留前部并附截断提示，执行仍记成功。各渠道另有条数上限，超出截断并提示查看运行记录：私聊/群 5 条×20 KB、通知应用 5 条×2 KB、群 Webhook 10 条×4 KB；邮件发送全文。
+- **未完成**：执行跑完了、但任务要的结果没做成（数据源不可用、没有权限、该写的没写）时，定时执行的约束提示词要求模型以单独一行 `CRON_INCOMPLETE: 原因` 结尾。平台去掉这一行，把这次执行记成 `incomplete`（任务列表显示「未完成」，对话记录为 error、错误码 `cron_incomplete`），推送正文前加「本次未完成：原因」；创建者不在私聊接收人里时（只发群、邮件等）另私聊提醒创建者。覆盖了 `prompt_cron_mode` 的部署要自己加上这条约定，否则仍按成功记。
 - 执行成功与投递成功独立显示。投递采用至少一次语义、退避重试，失败可由运行状态页重投。SMTP Message-ID 重用不等于收件端保证去重；平台重复检查也有时间窗口。
 
 管理 API：`/api/admin/cron-jobs`（GET/POST）、`/{id}`（PUT/DELETE）、`/{id}/run`、`/{id}/disable`、`/{id}/cancel-run`、`/{id}/runs`、`/precheck/test`。修改需 If-Match。SMTP：`/api/admin/notification-settings`（GET/PUT），首次版本为 0。
@@ -58,7 +61,7 @@ def should_trigger(ctx):
 - **需要本人确认**：新建、修改、重新启用只生成草稿，并在发起的私聊或群里发确认卡片（飞书为卡片按钮；企业微信先发一条完整说明，再发按钮卡片），只有本人在同一私聊或群里点击才生效，群里其他人点击无效，确认有效期 30 分钟。确认时按当时的规则重新校验；卡片发出后任务被改过则不生效。暂停、删除、立即运行和查看直接执行。
 - **接收人**：私聊里发起默认只发本人私聊；群里发起、没指定接收人时只发到这个群，不要求私聊过机器人。群里要同时发给本人（`include_self: true`），本人需要私聊过这个机器人，否则拟草稿时提示先私聊。只发群、不发本人的群任务以发起的群为锚点，每次执行前重查本人仍在这个群里和机器人说过话，否则跳过并停用。可以另加私聊过这个机器人、仍启用且绑定了平台身份的同事（最多 20 位），以及本人在里面和机器人说过话的群（最多 10 个）；每次执行前重查本人是否仍在这些群里说过话，否则跳过并停用。不支持邮件和群 Webhook。只要接收人里有别人，执行时就不挂载本人的飞书或企业微信个人工具。
 - **执行前检查**：可以附带 `should_trigger(ctx)` 脚本，规则同上文；`/precheck/test` 可以用示例上下文试跑。
-- **限制**：每人每个机器人最多 10 个启用中的任务、5 个待确认草稿；周期任务相邻两次至少间隔 1 小时，一次性任务须在 1 分钟之后、30 天之内；时间按北京时间；指令最多 8000 字。
+- **限制**：每人每个机器人最多 10 个启用中的任务、5 个待确认草稿；周期任务相邻两次至少间隔 1 小时，一次性任务须在 1 分钟之后、30 天之内；时区可选北京时间（默认）、美东时间、美西时间（草稿字段 `timezone`：`Asia/Shanghai`、`America/New_York`、`America/Los_Angeles`），cron 表达式和卡片、列表里显示的时间都按所选时区，夏令时由平台处理；指令最多 8000 字。
 
 | 方法与路径 | 作用 |
 |---|---|
@@ -70,7 +73,7 @@ def should_trigger(ctx):
 | `GET …/{id}/runs` | 最近的运行记录与投递状态 |
 | `POST …/precheck/test` | 试跑执行前检查 |
 
-请求头 `Authorization: Bearer $COREMAN_SCHEDULE_TOKEN`，浏览器来源（带 `Origin`）一律拒绝。草稿字段：`name`、`prompt`、`cron_expression` 或 `run_at`（带时区的 ISO 8601）二选一，可选 `expires_at`、`include_self`、`recipient_user_ids`、`recipient_chat_ids`、`precheck_script`。
+请求头 `Authorization: Bearer $COREMAN_SCHEDULE_TOKEN`，浏览器来源（带 `Origin`）一律拒绝。草稿字段：`name`、`prompt`、`cron_expression` 或 `run_at`（带时区的 ISO 8601）二选一，可选 `timezone`、`expires_at`、`include_self`、`recipient_user_ids`、`recipient_chat_ids`、`precheck_script`。
 
 ## 验证边界
 

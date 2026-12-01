@@ -2,6 +2,7 @@
 
 import uuid
 from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -467,3 +468,24 @@ async def grant_epoch(session, bot, user):
 
     row = await session.get(FeishuPersonalGrant, (bot.id, user.id), populate_existing=True)
     return row.context_epoch
+
+
+async def test_member_picks_the_time_zone_of_the_schedule(client, app, db_session, db_engine):
+    bot, user, task, result = await propose(
+        client, app, db_session, cron_expression="0 9 * * *", timezone="America/Los_Angeles"
+    )
+    assert result["status"] == "awaiting_confirmation" and "美西时间" in result["schedule"]
+    assert all(at.endswith("09:00") for at in result["next_runs"])
+    state = await db_session.scalar(select(InteractionState))
+    pressed = await click(db_session, bot, task, "confirm", state.id)
+    await CardActionHandler().run(build_ctx(db_engine, pressed))
+    job = await db_session.scalar(select(CronJob).where(CronJob.name == "未读汇总"))
+    assert job is not None and job.timezone == "America/Los_Angeles"
+    local = job.next_run_at.astimezone(ZoneInfo("America/Los_Angeles"))
+    assert (local.hour, local.minute) == (9, 0)
+    assert schedules.job_view(job)["timezone"] == "America/Los_Angeles"
+
+
+async def test_unknown_time_zone_is_refused(client, app, db_session):
+    *_, result = await propose(client, app, db_session, timezone="Europe/Paris")
+    assert result["error"] == "invalid_tool_or_arguments"

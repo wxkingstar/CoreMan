@@ -106,6 +106,7 @@ async def list_jobs(
                 "max_recipients": schedules.MAX_RECIPIENTS,
                 "max_chats": schedules.MAX_CHATS,
                 "timezone": schedules.TIMEZONE,
+                "timezones": list(schedules.TIMEZONES),
             },
         },
     }

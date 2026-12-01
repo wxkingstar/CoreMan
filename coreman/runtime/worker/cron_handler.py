@@ -29,6 +29,7 @@ from coreman.core.chat.rate_limit import (
 )
 from coreman.core.chat.redaction import collect_secrets
 from coreman.core.cloud_proxy import resume as approval_resume
+from coreman.core.cron import outcome
 from coreman.core.cron.access import require_operator
 from coreman.core.cron.delivery import enqueue_result
 from coreman.core.cron.precheck import PrecheckError, PrecheckResult, run_precheck_in_thread
@@ -583,7 +584,11 @@ class CronRunHandler:
                             reply += msg(
                                 "cron_result_truncated", ctx.locale, limit=RESULT_MAX_CHARS
                             )
-                        status = "success"
+                        reply, unmet = outcome.split(reply)
+                        if unmet is None:
+                            status = "success"
+                        else:
+                            status, error, detail = "incomplete", "cron_incomplete", unmet
             finally:
                 stop.cancel()
                 consume.cancel()
@@ -899,7 +904,7 @@ class CronRunHandler:
                     job.enabled = False
             task_status = (
                 "succeeded"
-                if status in {"success", "skipped"}
+                if status in {"success", "skipped", "incomplete"}
                 else (
                     "cancelled"
                     if error == "cancelled"
@@ -923,7 +928,7 @@ class CronRunHandler:
             if bot is not None:
                 config = task.payload.get("config", {})
                 if status != "skipped" and error != "cancelled":
-                    if status == "success":
+                    if status in {"success", "incomplete"}:
                         # 头尾标明是哪个定时任务、跑了多久：主动推送和对话回复长得一样，
                         # 不加标记用户会把它当成某次对话的回答。cron_runs.reply 仍存原文。
                         seconds = max(0, int((now - run.started_at).total_seconds()))
@@ -934,6 +939,11 @@ class CronRunHandler:
                                 name=run.job_name,
                                 bot=bot.name,
                                 seconds=seconds,
+                            )
+                            + (
+                                msg("cron_incomplete_notice", ctx.locale, reason=detail)
+                                if status == "incomplete"
+                                else ""
                             )
                             + reply
                             + msg("cron_push_footer", ctx.locale)
@@ -956,6 +966,8 @@ class CronRunHandler:
                         locale=ctx.locale,
                         fallback_user_id=job.created_by if job else None,
                     )
+                    if status == "incomplete" and job is not None:
+                        await self._tell_owner(ctx, session, bot, job, run, config, detail)
                 run.cost_usd = await estimate(
                     session,
                     model=execution_model,
@@ -965,13 +977,17 @@ class CronRunHandler:
                     cache_read_tokens=run.cache_read_tokens,
                     cache_creation_tokens=run.cache_creation_tokens,
                 )
-                # 调用过模型的执行已有进行中的记录，这里原地改成终态；预检跳过等没开始的补一行。
+                if status == "skipped":
+                    # 执行前检查跳过：没调用模型，不算一轮对话，只留运行记录。
+                    await session.commit()
+                    return limited
+                # 调用过模型的执行已有进行中的记录，这里原地改成终态；没开始的（检查失败等）补一行。
                 entry = self._log_entry(
                     task,
                     bot,
                     actor,
                     run,
-                    status="success" if status in {"success", "skipped"} else "error",
+                    status="success" if status == "success" else "error",
                     relay_session_id=relay_session_id,
                     relay_server_id=execution_relay_id,
                     model=execution_model,
@@ -993,6 +1009,44 @@ class CronRunHandler:
             # 同事务里没写成（已记告警）：交给写入端事后补写，别让记录停在进行中。
             ctx.chat_logs.submit_finish(unlogged)
         return limited
+
+    @staticmethod
+    async def _tell_owner(
+        ctx: TaskContext,
+        session: AsyncSession,
+        bot: Bot,
+        job: CronJob,
+        run: CronRun,
+        config: dict[str, Any],
+        reason: str | None,
+    ) -> None:
+        """未完成：推送已带原因；创建者不在私聊接收人里时（只发群、邮件等），另私聊告诉他。
+
+        没配任何接收人时结果本来就按私聊兜底推给创建者，不重复发。
+        """
+        recipients = {str(uid) for uid in config.get("target_users") or []}
+        has_channel = bool(
+            recipients
+            or config.get("target_chats")
+            or config.get("notify_emails")
+            or config.get("notify_webhook")
+        )
+        if not has_channel or str(job.created_by) in recipients:
+            return
+        sent = await enqueue_result(
+            session,
+            bot=bot,
+            config={"target_users": [str(job.created_by)]},
+            run_id=f"{run.id}:incomplete",
+            content=msg(
+                "cron_incomplete_owner", ctx.locale, name=run.job_name, bot=bot.name, reason=reason
+            ),
+            cipher=ctx.cipher,
+            locale=ctx.locale,
+        )
+        delivery = dict(run.delivery or {})
+        delivery["owner_notice"] = sent
+        run.delivery = delivery
 
     @staticmethod
     def _log_entry(

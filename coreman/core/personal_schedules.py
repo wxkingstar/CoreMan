@@ -19,7 +19,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, Protocol
+from typing import Annotated, Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 from pydantic import (
@@ -61,6 +61,13 @@ MODE = "personal_ai"
 KIND = "personal_schedule"
 PLATFORMS = ("feishu", "wecom")
 TIMEZONE = "Asia/Shanghai"
+# 成员能选的时区：业务按美东、美西统计的任务不必再用执行前检查去凑夏令时。
+TIMEZONES = {
+    "Asia/Shanghai": "北京时间",
+    "America/New_York": "美东时间",
+    "America/Los_Angeles": "美西时间",
+}
+Zone = Literal["Asia/Shanghai", "America/New_York", "America/Los_Angeles"]
 MAX_ACTIVE = 10
 MAX_PENDING = 5
 MIN_INTERVAL = timedelta(hours=1)
@@ -135,11 +142,17 @@ class Propose(_Arguments):
     )
     cron_expression: Cron | None = Field(
         default=None,
-        description="Recurring: five-field cron (minute hour day month weekday) in Beijing time",
+        description="Recurring: five-field cron (minute hour day month weekday) in `timezone`",
     )
     run_at: When | None = Field(
         default=None,
         description="One-off: ISO 8601 time with timezone offset, e.g. 2026-01-02T09:00:00+08:00",
+    )
+    timezone: Zone = Field(
+        default="Asia/Shanghai",
+        description="Time zone of cron_expression and of the times shown to the user: "
+        "Asia/Shanghai (Beijing), America/New_York (US Eastern) or America/Los_Angeles "
+        "(US Pacific). Pick the one the user states the time in.",
     )
 
     @model_validator(mode="after")
@@ -196,14 +209,24 @@ def _aware(value: str, field: str) -> datetime:
     return parsed.astimezone(UTC)
 
 
-def plan(cron_expression: str | None, run_at: str | datetime | None, now: datetime) -> Plan:
+def zone(value: Any) -> str:
+    """存下来的时区；不在可选范围里（旧数据、管理台建的）按北京时间显示。"""
+    return value if isinstance(value, str) and value in TIMEZONES else TIMEZONE
+
+
+def plan(
+    cron_expression: str | None,
+    run_at: str | datetime | None,
+    now: datetime,
+    timezone: str = TIMEZONE,
+) -> Plan:
     """校验执行时间并给出接下来几次触发；不合规抛 `ScheduleError`。"""
     if cron_expression:
         runs: list[datetime] = []
         after = now
         for _ in range(INTERVAL_SAMPLES):
             try:
-                upcoming = next_run(cron_expression, TIMEZONE, after)
+                upcoming = next_run(cron_expression, timezone, after)
             except ValueError as exc:
                 raise ScheduleError("invalid_schedule", str(exc)) from exc
             if runs and upcoming - runs[-1] < MIN_INTERVAL:
@@ -242,16 +265,19 @@ def check_precheck(script: str | None) -> str | None:
     return script
 
 
-def shown(at: datetime | None) -> str:
+def shown(at: datetime | None, timezone: str = TIMEZONE) -> str:
     if at is None:
         return "—"
-    return at.astimezone(ZoneInfo(TIMEZONE)).strftime("%Y-%m-%d %H:%M")
+    return at.astimezone(ZoneInfo(zone(timezone))).strftime("%Y-%m-%d %H:%M")
 
 
-def describe(schedule_kind: str, cron_expression: str, run_at: datetime | None) -> str:
+def describe(
+    schedule_kind: str, cron_expression: str, run_at: datetime | None, timezone: str = TIMEZONE
+) -> str:
+    label = TIMEZONES[zone(timezone)]
     if schedule_kind == "once":
-        return f"一次性，{shown(run_at)}（北京时间）"
-    return f"周期，cron `{cron_expression}`（北京时间）"
+        return f"一次性，{shown(run_at, timezone)}（{label}）"
+    return f"周期，cron `{cron_expression}`（{label}）"
 
 
 async def active_count(session: AsyncSession, bot_id: uuid.UUID, user_id: uuid.UUID) -> int:
@@ -413,13 +439,14 @@ async def resolve_targets(
 
 def _summary(draft: dict[str, Any], next_runs: list[datetime]) -> list[str]:
     run_at = datetime.fromisoformat(draft["run_at"]) if draft.get("run_at") else None
+    tz = zone(draft.get("timezone"))
     lines = [
-        "执行时间：" + describe(draft["schedule_kind"], draft["cron_expression"], run_at),
-        "接下来：" + "、".join(shown(at) for at in next_runs),
+        "执行时间：" + describe(draft["schedule_kind"], draft["cron_expression"], run_at, tz),
+        "接下来：" + "、".join(shown(at, tz) for at in next_runs),
         "接收人：" + "、".join(draft.get("recipient_labels") or [SELF_LABEL]),
     ]
     if draft.get("expires_at"):
-        lines.append("到期：" + shown(datetime.fromisoformat(draft["expires_at"])))
+        lines.append("到期：" + shown(datetime.fromisoformat(draft["expires_at"]), tz))
     if draft.get("precheck_script"):
         lines.append("执行前检查：每次执行前先运行，判断不需要执行时跳过")
     return lines
@@ -620,7 +647,7 @@ async def open_draft(
     if group:
         args = group_defaults(args, origin.chat_id)
     try:
-        result = plan(args.cron_expression, args.run_at, now)
+        result = plan(args.cron_expression, args.run_at, now, args.timezone)
         expires = expiry(args.expires_at, result, now)
         script = check_precheck(args.precheck_script)
         users, chats, labels = await resolve_targets(
@@ -658,6 +685,7 @@ async def open_draft(
         "schedule_kind": result.schedule_kind,
         "cron_expression": result.cron_expression,
         "run_at": result.run_at.isoformat() if result.run_at else None,
+        "timezone": args.timezone,
         "expires_at": expires.isoformat() if expires else None,
         "target_users": [str(uid) for uid in users],
         "target_chats": chats,
@@ -700,8 +728,10 @@ async def open_draft(
     return {
         "status": "awaiting_confirmation",
         "draft_id": str(state.id),
-        "schedule": describe(result.schedule_kind, result.cron_expression, result.run_at),
-        "next_runs": [shown(at) for at in result.next_runs],
+        "schedule": describe(
+            result.schedule_kind, result.cron_expression, result.run_at, args.timezone
+        ),
+        "next_runs": [shown(at, args.timezone) for at in result.next_runs],
         "recipients": labels,
         "message": "已发送确认卡片；用户点确认后才会生效，在此之前不要说已经完成。",
     }
@@ -716,6 +746,7 @@ def draft_of(job: CronJob) -> dict[str, Any]:
         "cron_expression": job.cron_expression if job.schedule_kind == "recurring" else None,
         "run_at": job.run_at.isoformat() if job.schedule_kind == "once" and job.run_at else None,
         "expires_at": job.expires_at.isoformat() if job.expires_at else None,
+        "timezone": zone(job.timezone),
         "include_self": owner in job.target_users,
         "recipient_user_ids": [str(uid) for uid in job.target_users if uid != owner],
         "recipient_chat_ids": list(job.target_chats or []),
@@ -745,9 +776,9 @@ def job_view(job: CronJob) -> dict[str, Any]:
         "id": str(job.id),
         "name": job.name,
         "enabled": job.enabled,
-        "schedule": describe(job.schedule_kind, job.cron_expression, job.run_at),
-        "next_run": shown(job.next_run_at) if job.enabled else None,
-        "last_run_at": shown(job.last_run_at) if job.last_run_at else None,
+        "schedule": describe(job.schedule_kind, job.cron_expression, job.run_at, job.timezone),
+        "next_run": shown(job.next_run_at, job.timezone) if job.enabled else None,
+        "last_run_at": shown(job.last_run_at, job.timezone) if job.last_run_at else None,
         "last_status": job.last_status,
         "running": job.running_task_id is not None,
         "run_requested": job.force_run_at is not None,
@@ -774,9 +805,11 @@ async def list_own(session: AsyncSession, scope: Origin) -> dict[str, Any]:
             {
                 "type": "定时任务" if row.execution_mode == MODE else "一次性提醒",
                 "name": row.name if row.execution_mode == MODE else row.prompt,
-                "schedule": describe(row.schedule_kind, row.cron_expression, row.run_at),
+                "schedule": describe(
+                    row.schedule_kind, row.cron_expression, row.run_at, row.timezone
+                ),
                 "enabled": row.enabled,
-                "next_run": shown(row.next_run_at) if row.enabled else None,
+                "next_run": shown(row.next_run_at, row.timezone) if row.enabled else None,
                 "last_status": row.last_status,
             }
             for row in rows
@@ -814,7 +847,8 @@ async def apply_confirmed(
         # 要发本人时以本人私聊为锚点；群聊本身不能确立这个地址。
         chat_id = await private_chat_of(session, bot, actor.id)
     # 只发别处的群任务以发起的群为锚点，执行前重查本人仍在这个群里和机器人说过话。
-    result = plan(draft.get("cron_expression") or None, draft.get("run_at"), now)
+    timezone = zone(draft.get("timezone"))
+    result = plan(draft.get("cron_expression") or None, draft.get("run_at"), now, timezone)
     expires = expiry(draft.get("expires_at"), result, now)
     script = check_precheck(draft.get("precheck_script"))
     users, chats, _ = await resolve_targets(
@@ -857,7 +891,7 @@ async def apply_confirmed(
         "run_at": result.run_at,
         "next_run_at": result.next_runs[0],
         "consumed_at": None,
-        "timezone": TIMEZONE,
+        "timezone": timezone,
         "prompt": str(draft["prompt"])[:PROMPT_MAX],
         "target_users": users,
         "target_chats": chats,

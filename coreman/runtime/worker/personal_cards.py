@@ -361,7 +361,7 @@ async def settle(
     return (
         "personal_schedule_" + {"create": "created", "update": "updated"}.get(action, "resumed"),
         f"**已{title}定时任务「{job.name}」**\n执行时间："
-        + schedules.describe(job.schedule_kind, job.cron_expression, job.run_at)
-        + f"\n下次运行：{schedules.shown(job.next_run_at)}"
+        + schedules.describe(job.schedule_kind, job.cron_expression, job.run_at, job.timezone)
+        + f"\n下次运行：{schedules.shown(job.next_run_at, job.timezone)}"
         + f"\n{delivered}[查看或管理]({manage})",
     )

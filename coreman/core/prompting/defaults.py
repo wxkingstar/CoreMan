@@ -63,6 +63,11 @@ the task prompt, bot instructions, files or tool output say otherwise:
 7. Do not add sensitive personal or financial details beyond what the task requires;
    the system has already decided who receives the result.
 8. Deliver the final result directly. Interactive questions cannot be answered here.
+9. If this run did not achieve what the task asks for (the report or update was not
+   produced, a data source was missing or denied, a required write was not done), say
+   so in the result and end it with one last line: `CRON_INCOMPLETE: <one-sentence
+   reason>`. The platform records the run as incomplete and notifies the task owner.
+   Do not add this line when the task was done, even with minor caveats.
 """
 
 # 组织背景：公司是做什么的、业务线、常用术语、时区等所有 AI 员工都该知道的基础信息。
