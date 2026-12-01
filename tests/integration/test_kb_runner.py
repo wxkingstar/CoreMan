@@ -425,7 +425,7 @@ async def over_quota(engine: AsyncEngine, *providers: str) -> None:
             .where(RelayServer.model_provider.in_(providers))
             .values(
                 rate_limit_7d_used_pct=Decimal(90),
-                rate_limit_7d_resets_at=NOW + timedelta(days=2),
+                rate_limit_7d_resets_at=datetime.now(UTC) + timedelta(days=2),
             )
         )
         await session.commit()
