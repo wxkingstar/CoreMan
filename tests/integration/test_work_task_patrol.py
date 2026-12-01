@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select, update
@@ -64,11 +65,13 @@ async def test_ai_held_work_wakes_the_lead_after_the_check_in(
     child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == row.id))
     await db_session.commit()
 
-    await _age(db_session, row, 10)
+    await _age(db_session, row, 5)
+    await _age(db_session, child, 5)
     assert await patrol.judge(db_session, row, utcnow()) is None
-    await _age(db_session, row, 31)
-    note = await patrol.judge(db_session, row, utcnow())
-    assert note is not None and child.code in note and "AI 员工" in note
+    await _age(db_session, row, 11)
+    await _age(db_session, child, 11)
+    verdict = await patrol.judge(db_session, row, utcnow())
+    assert verdict is not None and child.code in verdict.note and "AI 员工" in verdict.note
 
     assert await patrol.tick(db_session, utcnow()) == 1
     await db_session.commit()
@@ -102,20 +105,72 @@ async def test_human_held_work_is_not_chased(db_session, monkeypatch: pytest.Mon
     assert await patrol.judge(db_session, row, utcnow()) is None
 
 
-async def test_idle_lead_is_woken_and_check_in_is_respected(
-    db_session, monkeypatch: pytest.MonkeyPatch
-):
+async def test_idle_lead_is_woken(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     await _finish_runs(db_session, row)
     row.status, row.waiting_on = "in_progress", None
     await _age(db_session, row, 5)
     assert await patrol.judge(db_session, row, utcnow()) is None
     await _age(db_session, row, 11)
-    assert "没有在跑" in (await patrol.judge(db_session, row, utcnow()) or "")
+    verdict = await patrol.judge(db_session, row, utcnow())
+    assert verdict is not None and "没有在跑" in verdict.note
 
-    row.status = "waiting"
-    row.waiting_on = {"kind": "task", "codes": ["T-x"], "check_in_minutes": 90}
-    assert patrol.check_in(row) == timedelta(minutes=90)
+
+class Decider:
+    def __init__(self, probability: float) -> None:
+        self.probability = probability
+        self.calls = 0
+
+    async def should_interject(self, state, *, instruction=""):
+        self.calls += 1
+        return SimpleNamespace(probability=self.probability, error=None, refused=False)
+
+
+async def test_review_interval_grows_and_the_judge_can_skip_waking(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "create_task",
+        {
+            "title": "改页面",
+            "brief": "两步提交",
+            "assignee": {"type": "bot", "id": str(staff[0].id)},
+        },
+    )
+    assert made.get("code"), made
+    assert (await _use(db_session, row, lead, turn, "wait_for", {}))["ok"]
+    await _finish_runs(db_session, row)
+    await db_session.commit()
+    # 子任务还在跑（没有卡住的迹象）：从 10 分钟起。
+    await _age(db_session, row, 11)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == row.id))
+    await _age(db_session, child, 11)
+    assert await patrol.interval(db_session, row, utcnow() - timedelta(hours=1)) == timedelta(
+        minutes=10
+    )
+    calm = Decider(0.1)
+    assert await patrol.tick(db_session, utcnow(), calm) == 0
+    await db_session.commit()
+    assert calm.calls == 1
+    skipped = await db_session.scalar(
+        select(WorkTaskEvent).where(WorkTaskEvent.kind == patrol.KIND)
+    )
+    assert skipped.agent_detail["woke"] is False
+    # 巡检过一次没有新进展：下一次要隔 20 分钟。
+    assert await patrol.interval(db_session, row, utcnow() - timedelta(hours=1)) == timedelta(
+        minutes=20
+    )
+    assert await patrol.judge(db_session, row, utcnow()) is None
+    await _age(db_session, row, 21)
+    await _age(db_session, child, 21)
+    worried = Decider(0.9)
+    assert await patrol.tick(db_session, utcnow(), worried) == 1
+    assert worried.calls == 1
 
 
 async def test_restart_and_cancel_a_stalled_child(db_session, monkeypatch: pytest.MonkeyPatch):

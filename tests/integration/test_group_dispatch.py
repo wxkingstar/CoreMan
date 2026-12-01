@@ -1229,3 +1229,38 @@ async def test_someone_else_adding_to_a_task_in_the_group_drives_it_from_then_on
         )
     )
     assert "李四补充，之后以李四的身份做" in texts
+
+
+async def test_messages_in_a_task_group_go_straight_to_its_lead(db_engine, db_session, monkeypatch):
+    """调度员自己建的任务群：一个群一件事，人说的话直接补充给它，不跑分诊、不问判断模型。"""
+    from coreman.core.db.models import WorkTaskEvent
+
+    async def human_count(bot, chat_id, cipher):
+        return 5
+
+    monkeypatch.setattr(dispatch, "human_count", human_count)
+    bot = await dispatcher_bot(db_session, "on")
+    bot.platform = "feishu"
+    goal = await _led_goal(db_session, bot, status="waiting", waiting_on={"kind": "queue"})
+    # 建群那一笔：这个群是调度员自己建的。
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=goal.id,
+            kind="comment",
+            actor_type="human",
+            human_text="建了任务群",
+            agent_detail={"chat_id": CHAT},
+        )
+    )
+    await db_session.commit()
+    await say(db_session, bot, "om1", "先把人拉进群", user="u1")
+    (observe,) = await tasks_of(db_session, bot, "group_observe")
+    await quiet_down(db_session, bot)
+    decider = FakeDecider(0.0)
+    await run_observe(db_engine, db_session, observe, decider)
+    decision = await db_session.scalar(select(GroupObserveDecision))
+    assert decision.outcome == "task_group" and decider.instructions == []
+    chats = await tasks_of(db_session, bot, "chat")
+    # 没有分诊回合，只有它牵头那件事的一轮，补充的原话带进去。
+    assert [c.session_key for c in chats] == [f"work:{goal.code}"]
+    assert "先把人拉进群" in chats[0].payload["work_note"]

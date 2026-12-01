@@ -366,6 +366,7 @@ class SchedulerService(Service):
 
     async def _work_tasks_loop(self) -> None:
         """任务平台：账本镜像（API 任务、求助）与截止提醒。"""
+        from coreman.core.chat import decider as decider_mod
         from coreman.core.work_tasks import due, ledger, patrol
 
         while not self._stop.is_set():
@@ -380,9 +381,11 @@ class SchedulerService(Service):
                         reminded = await due.tick(session, now, get_settings().public_base_url)
                         reminded += await due.remind_asks(session, now)
                         await session.commit()
-                    # 巡检另起事务：调度员牵头的事停了就叫醒它。
+                    # 巡检另起事务：调度员牵头的事停了就叫醒它；复盘前先问判断模型。
                     async with self._factory() as session:
-                        woke = await patrol.tick(session, now)
+                        woke = await patrol.tick(
+                            session, now, decider_mod.from_settings(get_settings())
+                        )
                         await session.commit()
                     if mirrored or reminded or woke:
                         self._log.info(
