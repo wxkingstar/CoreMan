@@ -33,8 +33,11 @@ log = get_logger(__name__)
 MODE = "group"
 MAX_BOTS = 10
 MAX_PEOPLE = 30
-# 飞书：建群时一次最多拉 5 个机器人，之后拉人每次也最多 5 个机器人。
+# 飞书：拉群成员每次最多 5 个机器人、50 个人。
 BOT_BATCH = 5
+PEOPLE_BATCH = 50
+REQUESTER = "requester"
+ROLE_LABELS = {"requirement": "需求负责人", "tech": "技术负责人"}
 GROUP_NAME_MAX = 60
 PENDING = {
     "status": "pending_confirmation",
@@ -53,16 +56,25 @@ instead of create_task:
 - Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
   the list short: only those who will actually work on it or must decide something. The person
   asking is always in the group; do not list them.
+- Every task group needs a requirement owner (decides what to build and accepts the result) and
+  a tech owner (decides how it is built and answers technical questions), both colleagues.
+  Before proposing, make sure both are clear from the conversation. If the person did not say,
+  ask them; if you can tell who fits from the roles, name them explicitly and tell the person
+  so they can change it. Pass them as requirement_owner and tech_owner ("requester" means the
+  person asking). They are always added to the group.
 - create_task_group only proposes: a confirmation card shows the plan and the member lists, and
   the person can untick members there. If they want someone added, call create_task_group again
   with the new list. Nothing is created until they confirm.
 - After they confirm, the platform creates the task and a Feishu group named after it, adds
-  everyone, and you lead the task in that group. Do not start the work in this private chat.
+  everyone, and you lead the task in that group: mention both owners, state who does what, and
+  start pushing right away. Do not start the work in this private chat.
 """
 DESCRIPTION = (
     "提议为一件事建任务群：在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
-    "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）。title 最多 30 字、"
+    "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"
+    "（需求负责人）、tech_owner（技术负责人）必填，是同事的 id，提需求的人自己填 requester。"
+    "title 最多 30 字、"
     "summary 最多 60 字；brief 写目标、背景、要求、验收标准、截止。"
 )
 SCHEMA: dict[str, Any] = {
@@ -74,8 +86,10 @@ SCHEMA: dict[str, Any] = {
         "priority": {"type": "string", "enum": ["normal", "high", "urgent"]},
         "ai_employees": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_BOTS},
         "people": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_PEOPLE},
+        "requirement_owner": {"type": "string"},
+        "tech_owner": {"type": "string"},
     },
-    "required": ["title", "brief"],
+    "required": ["title", "brief", "requirement_owner", "tech_owner"],
     "additionalProperties": False,
 }
 
@@ -140,6 +154,14 @@ async def propose(
         people.append({"id": str(person.id), "name": name_of(person)})
     if not await feishu_user_id(session, user.id):
         return {"error": "no_feishu", "stop": True, "message": "认不出你的飞书身份，建不了群"}
+    roles: dict[str, dict[str, str]] = {}
+    for key, field in (("requirement", "requirement_owner"), ("tech", "tech_owner")):
+        role = await _role(session, user, args.get(field), field, ROLE_LABELS[key])
+        if isinstance(role, str):
+            return _retry(role)
+        roles[key] = role
+    # 负责人一定进群，不放进可去掉的名单里。
+    people = [p for p in people if p["id"] not in {r["id"] for r in roles.values()}]
     event = (
         await session.get(InboundEvent, chat_task.inbound_event_id)
         if chat_task.inbound_event_id
@@ -156,6 +178,7 @@ async def propose(
     )
     digest = chat_create._digest(draft) + ":" + ",".join(b["id"] for b in bots)
     digest += ":" + ",".join(p["id"] for p in people)
+    digest += ":" + ",".join(r["id"] for r in roles.values())
     prefix = f"{chat_task.id}:{MODE}:{uuid.uuid5(uuid.NAMESPACE_URL, digest).hex[:16]}:"
     if await session.scalar(
         select(InteractionState.id)
@@ -183,6 +206,7 @@ async def propose(
             "draft": draft.as_state(),
             "bots": bots,
             "people": people,
+            "roles": roles,
             "user_id": str(user.id),
             "chat_id": event.chat_id,
             "origin_task_id": chat_task.id,
@@ -199,9 +223,32 @@ async def propose(
         kind="send",
         dedupe_key=f"work-task-group:{state.id}",
         target={"chat_id": event.chat_id},
-        payload={"card": card(chat_task.id, state.id, draft, bots, people)},
+        payload={"card": card(chat_task.id, state.id, draft, bots, people, roles)},
     )
     return dict(PENDING)
+
+
+async def _role(
+    session: AsyncSession, user: User, raw: Any, field: str, label: str
+) -> dict[str, str] | str:
+    """负责人：提需求的人自己（requester）或一位有飞书身份的在职同事。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return f"缺 {field}（{label}）：问清楚是谁，或按分工明确指定一位并告诉对方"
+    if raw.strip() == REQUESTER:
+        return {"id": str(user.id), "name": name_of(user)}
+    try:
+        person = await service.active_user(session, uuid.UUID(raw.strip()))
+    except ValueError:
+        return f"{field} 要用 find_assignees 返回的同事 id，提需求的人自己填 {REQUESTER}"
+    except WorkTaskError as exc:
+        return f"{label}：{exc.message}；换一位"
+    if not await feishu_user_id(session, person.id):
+        return f"{label}{name_of(person)}没有飞书身份，拉不进群；换一位"
+    return {"id": str(person.id), "name": name_of(person)}
+
+
+def role_lines(roles: dict[str, dict[str, str]]) -> list[str]:
+    return [f"{label}：{roles[key]['name']}" for key, label in ROLE_LABELS.items() if key in roles]
 
 
 def _plain(text: str) -> dict[str, str]:
@@ -214,6 +261,7 @@ def card(
     draft: Draft,
     bots: list[dict[str, str]],
     people: list[dict[str, str]],
+    roles: dict[str, dict[str, str]],
 ) -> dict[str, Any]:
     card_task = f"personal:{origin_task_id}"
 
@@ -250,6 +298,7 @@ def card(
         f"标题：{draft.title}",
         f"一句话：{draft.summary or '—'}",
         f"优先级：{PRIORITY_LABELS[draft.priority]}",
+        *role_lines(roles),
         "",
         "背景与要求：",
         brief,
@@ -266,8 +315,8 @@ def card(
             picker("people", "选择同事", people),
         ]
     notes = (
-        "点确认后建任务、建群（群名是任务标题和编号，你是群主），由我在群里牵头开工。"
-        "可以去掉不要的人；要加人直接告诉我，我再出一张卡。"
+        "点确认后建任务、建群（群名是任务标题和编号，你是群主），两位负责人一定进群，"
+        "由我在群里牵头开工。可以去掉不要的人；要加人或换负责人直接告诉我，我再出一张卡。"
         "所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"
         "只有你能操作，24 小时内有效。"
     )
@@ -339,14 +388,48 @@ make_client: ClientFactory = _default_client
 
 def _reason(exc: FeishuError) -> str:
     hints = {
-        232024: "有同事不在我的可用范围内，请管理员把他们加进来",
-        232043: "名单里有无效的成员",
-        232021: "找不到其中一个 AI 员工的机器人",
-        232025: "其中一个 AI 员工没开机器人能力",
-        232034: "其中一个 AI 员工的应用没启用",
+        232024: "你不在我的可用范围内，请管理员把你加进来",
+        232043: "飞书认不出你的身份（群主）",
         232019: "飞书限流，稍后再点一次",
     }
     return hints.get(exc.code, f"飞书返回错误 {exc.code}")
+
+
+# 拉成员时 succeed_type=1：能拉的都拉进来，拉不进的逐个列出（字段 → 原因）。
+_MISSED = {
+    "invalid_id_list": "不在可用范围、已离职或应用没启用",
+    "not_existed_id_list": "飞书里找不到",
+    "pending_approval_id_list": "等群主或管理员审批",
+}
+
+
+async def _add(
+    client: FeishuClient, chat_id: str, id_type: str, members: list[tuple[str, str]], size: int
+) -> list[str]:
+    """分批拉进群，返回没拉进来的「名字（原因）」。"""
+    missed: list[str] = []
+    for start in range(0, len(members), size):
+        batch = dict(members[start : start + size])
+        try:
+            body = await client.call(
+                "POST",
+                f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}/members",
+                params={"member_id_type": id_type, "succeed_type": "1"},
+                json={"id_list": list(batch)},
+            )
+        except FeishuError as exc:
+            log.warning(
+                "work_task_group_add_failed", code=exc.code, id_type=id_type, ids=list(batch)
+            )
+            missed += [f"{name}（飞书返回错误 {exc.code}）" for name in batch.values()]
+            continue
+        data = body.get("data") or {}
+        for field, why in _MISSED.items():
+            ids = [str(i) for i in data.get(field) or [] if str(i) in batch]
+            if ids:
+                log.warning("work_task_group_member_missed", field=field, id_type=id_type, ids=ids)
+            missed += [f"{batch[i]}（{why}）" for i in ids]
+    return missed
 
 
 async def open_group(
@@ -355,11 +438,15 @@ async def open_group(
     *,
     name: str,
     owner_pid: str,
-    people_pids: list[str],
-    bot_app_ids: list[str],
+    people: list[tuple[str, str]],
+    bots: list[tuple[str, str]],
     dedupe: str,
 ) -> tuple[str, str]:
-    """以调度员的应用身份建群，返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError。"""
+    """以调度员的应用身份建群（先只带群主），再分批拉人和 AI 员工。
+
+    返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError；个别成员拉不进来只写进说明，
+    一个人有问题不拖累整个群。people / bots 是（飞书 user_id 或 app_id，名字）。
+    """
     try:
         config = credentials(dispatcher, cipher)
     except ValueError as exc:
@@ -371,12 +458,7 @@ async def open_group(
                 "POST",
                 "/open-apis/im/v1/chats",
                 params={"user_id_type": "user_id", "set_bot_manager": "true", "uuid": dedupe},
-                json={
-                    "name": name,
-                    "owner_id": owner_pid,
-                    "user_id_list": people_pids,
-                    "bot_id_list": bot_app_ids[:BOT_BATCH],
-                },
+                json={"name": name, "owner_id": owner_pid},
             )
         except FeishuError as exc:
             log.warning("work_task_group_create_failed", code=exc.code)
@@ -384,21 +466,9 @@ async def open_group(
         chat_id = str((body.get("data") or {}).get("chat_id") or "")
         if not chat_id:
             raise WorkTaskError(502, "建群失败：飞书没有返回群号")
-        missed = 0
-        rest = bot_app_ids[BOT_BATCH:]
-        for start in range(0, len(rest), BOT_BATCH):
-            batch = rest[start : start + BOT_BATCH]
-            try:
-                await client.call(
-                    "POST",
-                    f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}/members",
-                    params={"member_id_type": "app_id"},
-                    json={"id_list": batch},
-                )
-            except FeishuError as exc:
-                log.warning("work_task_group_add_bots_failed", code=exc.code)
-                missed += len(batch)
-        note = f"有 {missed} 个 AI 员工没拉进群，请在群里手动拉。" if missed else ""
+        missed = await _add(client, chat_id, "user_id", people, PEOPLE_BATCH)
+        missed += await _add(client, chat_id, "app_id", bots, BOT_BATCH)
+        note = f"这些没拉进群，请在群里手动拉：{'、'.join(missed)}" if missed else ""
         return chat_id, note
     finally:
         await client.aclose()
@@ -421,28 +491,33 @@ async def create(
     data = state.state
     draft = Draft.from_state(data["draft"])
     bots, people = chosen(data, selected)
+    roles: dict[str, dict[str, str]] = data.get("roles") or {}
+    for role in roles.values():
+        if role["id"] != str(user.id) and role["id"] not in {p["id"] for p in people}:
+            people.append(role)
     owner_pid = await feishu_user_id(session, user.id)
     if not owner_pid:
         raise WorkTaskError(409, "认不出你的飞书身份，建不了群")
-    app_ids: list[str] = []
+    app_ids: list[tuple[str, str]] = []
     for item in bots:
         member = await service.usable_bot(session, uuid.UUID(item["id"]), user.id)
         try:
-            app_ids.append(credentials(member, cipher)["app_id"])
+            app_ids.append((credentials(member, cipher)["app_id"], member.name))
         except ValueError:
             raise WorkTaskError(409, f"「{member.name}」没有配好飞书应用，去掉它再试") from None
-    pids: list[str] = []
+    pids: list[tuple[str, str]] = []
     for item in people:
         pid = await feishu_user_id(session, uuid.UUID(item["id"]))
         if not pid:
             raise WorkTaskError(409, f"{item['name']}没有飞书身份，去掉这位再试")
-        pids.append(pid)
+        pids.append((pid, item["name"]))
+    lines = role_lines(roles)
     row = await service.create(
         session,
         user,
         title=draft.title,
         summary=draft.summary,
-        brief=draft.brief,
+        brief="\n".join([*lines, "", draft.brief]) if lines else draft.brief,
         assignee=Assignee("bot", dispatcher.id),
         priority=draft.priority,
         source="chat",
@@ -453,8 +528,8 @@ async def create(
         cipher,
         name=group_name(row.title, row.code),
         owner_pid=owner_pid,
-        people_pids=pids,
-        bot_app_ids=app_ids,
+        people=pids,
+        bots=app_ids,
         dedupe=str(state.id),
     )
     row.platform, row.chat_id, row.tracked = "feishu", chat_id, True

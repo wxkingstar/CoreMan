@@ -32,9 +32,13 @@ CHAT = "oc_dm_alice"
 
 
 class FakeFeishu:
-    def __init__(self, fail: FeishuError | None = None) -> None:
+    def __init__(
+        self, fail: FeishuError | None = None, missed: dict[str, list[str]] | None = None
+    ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
+        # 拉成员时飞书拒收的：字段 → id。
+        self.missed = missed or {}
 
     def __call__(self, app_id: str, secret: str) -> FakeFeishu:
         self.app_id = app_id
@@ -44,6 +48,12 @@ class FakeFeishu:
         self.calls.append({"method": method, "path": path, **kwargs})
         if self.fail is not None:
             raise self.fail
+        if path.endswith("/members"):
+            ids = set(kwargs["json"]["id_list"])
+            return {
+                "code": 0,
+                "data": {k: [i for i in v if i in ids] for k, v in self.missed.items()},
+            }
         return {"code": 0, "data": {"chat_id": "oc_task_group"}}
 
     async def aclose(self) -> None:
@@ -113,8 +123,12 @@ async def _setup(db_session, *, employees: int = 2):
     return lead, cipher, alice, bob, staff, turn
 
 
-def _args(staff: list[Bot], people: list[User]) -> dict[str, Any]:
+def _args(
+    staff: list[Bot], people: list[User], *, need: str = "requester", tech: str | None = None
+) -> dict[str, Any]:
     return {
+        "requirement_owner": need,
+        "tech_owner": tech or (str(people[0].id) if people else "requester"),
         "title": "上线退货新流程",
         "summary": "改退货页面和运营后台，周五前上线",
         "brief": (
@@ -181,8 +195,10 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     monkeypatch.setattr(group_create, "make_client", fake)
     cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
 
-    # 名单里带了提需求的人自己和调度员：自动去掉。
-    args = _args([*staff, lead], [bob, carol, alice])
+    dave = await _person(db_session, "dave")
+    await db_session.commit()
+    # 名单里带了提需求的人自己和调度员：自动去掉。技术负责人 dave 不在名单里也一定进群。
+    args = _args([*staff, lead], [bob, carol, alice], tech=str(dave.id))
     result = await tools.invoke(db_session, cap, lead, "create_task_group", args)
     assert result["status"] == "pending_confirmation"
     # 同一轮同样的方案只出一张卡。
@@ -192,6 +208,7 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     assert len(sent) == 1 and sent[0].target == {"chat_id": CHAT}
     flat = json.dumps(sent[0].payload["card"], ensure_ascii=False)
     assert "建群并开工" in flat and "员工e0" in flat and "carol" in flat
+    assert "需求负责人：alice" in flat and "技术负责人：dave" in flat
     assert str(alice.id) not in flat and str(lead.id) not in flat
     assert await db_session.scalar(select(WorkTask.id)) is None
     state = await db_session.scalar(select(InteractionState))
@@ -224,6 +241,7 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     assert row.assignee_bot_id == lead.id and row.dispatcher_bot_id == lead.id
     assert row.chat_id == "oc_task_group" and row.platform == "feishu" and row.tracked
     assert row.requester_user_id == alice.id and row.principal_user_id == alice.id
+    assert row.brief.startswith("需求负责人：alice\n技术负责人：dave\n")
     # 已经开工：排进了调度员在任务会话里的一轮，回复落在新群。
     assert row.claimed_at is not None
     work_turn = await db_session.scalar(select(Task).where(Task.session_key == f"work:{row.code}"))
@@ -231,16 +249,18 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     start_event = await db_session.get(InboundEvent, work_turn.inbound_event_id)
     assert start_event.chat_id == "oc_task_group" and start_event.chat_type == "group"
 
-    create, more = fake.calls
+    # 先只带群主建群，再分批拉人、拉 AI 员工（每批最多 5 个机器人），拉不进的逐个列出。
+    create, users, first, second = fake.calls
     assert create["path"] == "/open-apis/im/v1/chats"
     assert create["params"]["uuid"] == str(state.id)
-    body = create["json"]
-    assert body["name"] == f"上线退货新流程（{row.code}）"
-    assert body["owner_id"] == "ou_alice" and body["user_id_list"] == ["ou_bob"]
-    assert body["bot_id_list"] == [f"cli_e{i}" for i in range(5)]
-    # 第六个员工建群后再拉。
-    assert more["path"] == "/open-apis/im/v1/chats/oc_task_group/members"
-    assert more["json"] == {"id_list": ["cli_e5"]}
+    assert create["json"] == {"name": f"上线退货新流程（{row.code}）", "owner_id": "ou_alice"}
+    members = "/open-apis/im/v1/chats/oc_task_group/members"
+    assert users["path"] == members and users["params"]["member_id_type"] == "user_id"
+    assert users["params"]["succeed_type"] == "1"
+    assert users["json"] == {"id_list": ["ou_bob", "ou_dave"]}
+    assert first["params"]["member_id_type"] == "app_id"
+    assert first["json"] == {"id_list": [f"cli_e{i}" for i in range(5)]}
+    assert second["json"] == {"id_list": ["cli_e5"]}
 
     updated = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id.desc())
@@ -261,7 +281,38 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
         )
         == "expired"
     )
-    assert len(fake.calls) == 2
+    assert len(fake.calls) == 4
+
+
+async def test_members_feishu_refuses_are_named_and_the_rest_still_join(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    fake = FakeFeishu(missed={"invalid_id_list": ["cli_e1"], "not_existed_id_list": ["ou_bob"]})
+    monkeypatch.setattr(group_create, "make_client", fake)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    await tools.invoke(db_session, cap, lead, "create_task_group", _args(staff, [bob]))
+    await db_session.commit()
+    state = await db_session.scalar(select(InteractionState))
+    selected = {"bots": [str(b.id) for b in staff], "people": []}
+    result = await _click(
+        db_session, lead, cipher, turn, state.id, user="alice", verb="confirm", selected=selected
+    )
+    assert result == "work_task_group_created"
+    assert (await db_session.scalar(select(WorkTask))).chat_id == "oc_task_group"
+    updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    done = json.dumps(updated.payload["card"], ensure_ascii=False)
+    assert "bob（飞书里找不到）" in done and "员工e1（不在可用范围" in done
+
+
+async def test_owners_are_required(db_session):
+    lead, _, alice, bob, staff, turn = await _setup(db_session)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    args = _args(staff, [bob])
+    del args["tech_owner"]
+    result = await tools.invoke(db_session, cap, lead, "create_task_group", args)
+    assert "tech_owner" in json.dumps(result, ensure_ascii=False)
+    assert await db_session.scalar(select(InteractionState.id)) is None
 
 
 async def test_a_failed_group_creates_no_task(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -289,3 +340,4 @@ async def test_a_failed_group_creates_no_task(db_session, monkeypatch: pytest.Mo
     assert state.status == "cancelled"
     updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
     assert "可用范围" in json.dumps(updated.payload["card"], ensure_ascii=False)
+    assert len(fake.calls) == 1
