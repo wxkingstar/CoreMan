@@ -164,3 +164,11 @@ it('falls back to the backend default model when the platform default is not off
   expect(vi.mocked(bots.validate).mock.calls[0][0]).toMatchObject({ model: 'opus', verbosity_level: 3, effort_level: null })
   wrapper.unmount()
 })
+
+it('tells how to sign in to Antigravity so the runtime can read the token file', async () => {
+  const s = status({ runtime: false })
+  s.steps.runtime.nodes[0].providers.antigravity = { installed: true, login: 'required' }
+  vi.mocked(onboarding.status).mockResolvedValue(s)
+  const wrapper = await mountSetup()
+  expect(wrapper.text()).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy')
+})

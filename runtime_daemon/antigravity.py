@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -23,6 +24,28 @@ ANTIGRAVITY_USAGE_TTL = 300.0
 _antigravity_usage: dict[str, tuple[float, str, dict]] = {}
 # 每次丢缓存加一：读之前记下，读完已变了说明中途换过席位，结果不写回缓存。
 _antigravity_usage_epoch = 0
+
+
+_NO_BROWSER_DIR: str | None = None
+_NO_BROWSER_SCRIPT = "#!/bin/sh\n# CoreMan：只检测、不在本机打开浏览器。\nexit 0\n"
+
+
+def no_browser_env(env: dict) -> dict:
+    """让 agy 打不开浏览器的环境：PATH 最前面放一个什么都不做的 open / xdg-open。
+
+    agy 不认 BROWSER，未登录时直接调 PATH 上的 open（macOS）或 xdg-open（Linux）打开 Google
+    授权页（实测 1.5.x）。Runtime 装在自己电脑上时，每次检测登录都会弹一次浏览器。"""
+    global _NO_BROWSER_DIR
+    if _NO_BROWSER_DIR is None or not os.path.isdir(_NO_BROWSER_DIR):
+        path = tempfile.mkdtemp(prefix="coreman-no-browser-", dir=tempfile.gettempdir())
+        for name in ("open", "xdg-open"):
+            shim = os.path.join(path, name)
+            with open(shim, "w") as f:
+                f.write(_NO_BROWSER_SCRIPT)
+            os.chmod(shim, 0o700)
+        _NO_BROWSER_DIR = path
+    rest = env.get("PATH") or os.environ.get("PATH", "")
+    return {**env, "PATH": _NO_BROWSER_DIR + (":" + rest if rest else ""), "BROWSER": "true"}
 
 
 def antigravity_usage(
@@ -48,11 +71,14 @@ def antigravity_usage(
             text=True,
             timeout=20,
             # 只认令牌文件、不读系统钥匙串：席位靠对调这个文件切换，驱动里同样设置。
-            env={
-                **env,
-                "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
-                "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
-            },
+            # 只检测，不在本机弹浏览器。
+            env=no_browser_env(
+                {
+                    **env,
+                    "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
+                    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
+                }
+            ),
         )
         output = proc.stdout + proc.stderr
         body = json.loads(proc.stdout)

@@ -11,7 +11,13 @@ const props = defineProps<{ done: boolean; nodes: OnboardingNode[]; now: number 
 const { t } = useI18n()
 
 const FIVE_MINUTES = 5 * 60 * 1000
-const LOGIN_COMMANDS: Record<string, string> = { claude: 'claude', codex: 'codex login', opencode: 'opencode auth login' }
+// Antigravity 的命令是 agy；运行时只读令牌文件，不读钥匙串，登录时要带这个变量。
+const LOGIN_COMMANDS: Record<string, string> = {
+  claude: 'claude',
+  codex: 'codex login',
+  opencode: 'opencode auth login',
+  antigravity: 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy',
+}
 const isMac = /Mac/i.test(navigator.platform)
 const link = reactive({ name: t(isMac ? 'onboarding.runtime.defaultMac' : 'onboarding.runtime.defaultPc'), workspace_root: '~/CoreMan' })
 const creating = ref(false)
