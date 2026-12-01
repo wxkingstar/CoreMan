@@ -275,3 +275,45 @@ async def test_backfill_fills_only_finished_complete_records(app, client, db_ses
     assert await db_session.scalar(select(ChatLog.cost_usd).where(ChatLog.task_id == 1)) == Decimal(
         "3.000000"
     )
+
+
+async def test_statistics_single_day_groups_by_local_hour(client, db_session):
+    import uuid
+
+    actor = await login_as(client, db_session)
+    # 上海时间 2026-09-02 01:xx、01:xx、09:xx；前一天的记录不计入。
+    for moment, count in (
+        (datetime(2026, 9, 1, 17, 5, tzinfo=UTC), 5),
+        (datetime(2026, 9, 1, 17, 40, tzinfo=UTC), 7),
+        (datetime(2026, 9, 2, 1, 0, tzinfo=UTC), 1),
+        (datetime(2026, 9, 1, 15, 0, tzinfo=UTC), 100),
+    ):
+        db_session.add(
+            ChatLog(
+                bot_id=uuid.uuid4(),
+                bot_key="bot",
+                platform="wecom",
+                user_id=actor.id,
+                user_name="me",
+                chat_type="single",
+                message_type="text",
+                status="success",
+                request_at=moment,
+                input_tokens=count,
+            )
+        )
+    await db_session.commit()
+    result = await client.get(
+        "/api/admin/statistics",
+        params={"start": "2026-09-02", "end": "2026-09-02", "timezone": "Asia/Shanghai"},
+    )
+    assert result.status_code == 200, result.text
+    hourly = result.json()["data"]["hourly"]
+    assert [(row["hour"], row["messages"], row["input_tokens"]) for row in hourly] == [
+        (1, 2, 12),
+        (9, 1, 1),
+    ]
+    multi = await client.get(
+        "/api/admin/statistics", params={"start": "2026-09-01", "end": "2026-09-02"}
+    )
+    assert multi.json()["data"]["hourly"] == []

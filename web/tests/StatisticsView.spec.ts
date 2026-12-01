@@ -43,3 +43,22 @@ it('labels missing costs as unmeasured and hides price management from members',
   wrapper.unmount()
   expect(disconnect).toHaveBeenCalled()
 })
+
+it('loads today in the selected timezone and draws hourly bars for a single day', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const base = { timezone: 'Asia/Shanghai', total: { messages: 0, users: 0, bots: 0, cost_usd: null, cost_usd_measured: 0 }, daily: [], by_bot: [], by_user: [] }
+  vi.mocked(statistics.get).mockReset()
+  vi.mocked(statistics.get).mockResolvedValueOnce({ ...base, start: '2026-09-01', end: '2026-09-02' } as never)
+  const wrapper = mount(StatisticsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+  await flushPromises()
+  const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+  vi.mocked(statistics.get).mockResolvedValueOnce({ ...base, start: today, end: today, hourly: [{ hour: 9, messages: 3, users: 1, bots: 1, input_tokens: 100, output_tokens: 20, cache_read_tokens: null, cache_creation_tokens: 0 }] } as never)
+  await wrapper.findAll('.statistics-filters button').find(button => button.text() === '今日使用情况')!.trigger('click')
+  await flushPromises()
+  expect(vi.mocked(statistics.get).mock.lastCall?.[0]).toMatchObject({ start: today, end: today })
+  expect(wrapper.get('.trend-heading h3').text()).toBe('每小时使用趋势')
+  const titles = wrapper.findAll('svg[role=img] rect title').map(node => node.text())
+  expect(titles).toHaveLength(24)
+  expect(titles[9]).toBe(`${today} 09:00: 120`)
+  wrapper.unmount()
+})
