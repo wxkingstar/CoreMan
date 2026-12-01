@@ -24,11 +24,20 @@ const lockModel = ref(false)
 const money = (value: number | null) => value == null ? t('statistics.unknown') : `$${Math.round(value).toLocaleString()}`
 const number = (value: number | null) => value == null ? t('statistics.unknown') : value.toLocaleString()
 const fail = (e: unknown) => ElMessage.error(errorMessage(e))
+// 所选时区的今天，与后端按时区切日的口径一致。
+const todayIn = (zone: string) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
+// 只看一天（如「今日使用情况」）时按小时画柱，否则按天。
+const hourly = computed(() => !!data.value && data.value.start === data.value.end)
 const chart = computed(() => {
   if (!data.value) return []
+  const pick = (row: Statistics['total']) => metric.value === 'tokens' ? totalTokens(row) : row[metric.value]
+  if (hourly.value) {
+    const values = new Map((data.value.hourly ?? []).map(row => [row.hour, pick(row)]))
+    return Array.from({ length: 24 }, (_, hour) => { const label = `${String(hour).padStart(2, '0')}:00`; return { key: label, label, title: `${data.value!.start} ${label}`, value: values.get(hour) ?? 0 } })
+  }
   const first = Date.parse(data.value.start), last = Date.parse(data.value.end)
-  const values = new Map(data.value.daily.map(row => [row.day, metric.value === 'tokens' ? totalTokens(row) : row[metric.value]]))
-  return Array.from({ length: Math.round((last - first) / 86400000) + 1 }, (_, index) => { const day = new Date(first + index * 86400000).toISOString().slice(0, 10); return { day, value: values.get(day) ?? 0 } })
+  const values = new Map(data.value.daily.map(row => [row.day, pick(row)]))
+  return Array.from({ length: Math.round((last - first) / 86400000) + 1 }, (_, index) => { const day = new Date(first + index * 86400000).toISOString().slice(0, 10); return { key: day, label: day.slice(5), title: day, value: values.get(day) ?? 0 } })
 })
 const peak = computed(() => Math.max(1, ...chart.value.map(row => row.value)))
 const chartHost = ref<HTMLElement>()
@@ -56,6 +65,7 @@ const axisLabel = (value: number) => new Intl.NumberFormat(locale.value, { notat
 const loadError = ref('')
 const { persist } = useListQuery({ range, timezone, metric }, () => { void load() })
 async function load() { persist(); loadError.value = ''; if (busy.value) return; busy.value = true; try { data.value = await statistics.get({ start: range.value?.[0], end: range.value?.[1], timezone: timezone.value }); range.value = [data.value.start, data.value.end] } catch (e) { loadError.value = errorMessage(e); data.value = null; fail(e) } finally { busy.value = false } }
+function loadToday() { const day = todayIn(timezone.value); range.value = [day, day]; void load() }
 async function loadPrices() { try { prices.value = await statistics.prices() } catch (e) { fail(e) } }
 function edit(row?: ModelPrice) { const builtin = row?.source === 'builtin'; Object.assign(price, row ?? emptyPrice(), builtin ? { effective_from: today(), version: 0, source: 'custom' } : {}); lockModel.value = builtin || (row?.version ?? 0) > 0; editing.value = true }
 async function save() { saving.value = true; try { await statistics.savePrice(price); editing.value = false; await loadPrices() } catch (e) { fail(e) } finally { saving.value = false } }
@@ -100,6 +110,11 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
         @click="load"
       >
         {{ t('common.refresh') }}
+      </el-button><el-button
+        :disabled="busy"
+        @click="loadToday"
+      >
+        {{ t('statistics.today') }}
       </el-button>
     </div>
     <el-alert
@@ -131,7 +146,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
       </div>
       <section class="trend-panel">
         <div class="trend-heading">
-          <h3>{{ t('statistics.trend') }}</h3>
+          <h3>{{ hourly ? t('statistics.hourlyTrend') : t('statistics.trend') }}</h3>
           <el-radio-group
             v-model="metric"
             size="small"
@@ -154,7 +169,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
           <svg
             :viewBox="`0 0 ${chartWidth} 260`"
             role="img"
-            :aria-label="t('statistics.trend')"
+            :aria-label="hourly ? t('statistics.hourlyTrend') : t('statistics.trend')"
           >
             <g
               v-for="tick in [0, 1, 2, 3, 4]"
@@ -176,7 +191,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
             </g>
             <g
               v-for="(row, index) in chart"
-              :key="row.day"
+              :key="row.key"
             >
               <rect
                 :x="48 + (index + .5) * barStep - barWidth / 2"
@@ -186,7 +201,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
                 rx="2"
                 fill="var(--el-color-primary)"
               >
-                <title>{{ row.day }}: {{ number(row.value) }}</title>
+                <title>{{ row.title }}: {{ number(row.value) }}</title>
               </rect>
               <text
                 v-if="index % labelEvery === 0"
@@ -194,7 +209,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
                 y="245"
                 text-anchor="middle"
                 class="axis-label"
-              >{{ row.day.slice(5) }}</text>
+              >{{ row.label }}</text>
             </g>
           </svg>
         </div>

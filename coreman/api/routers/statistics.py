@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
-from sqlalchemy import func, select, text
+from sqlalchemy import Integer, cast, func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, current_user, get_session
@@ -81,6 +81,22 @@ async def statistics(
         .mappings()
         .all()
     )
+    # 只看一天时按所选时区的小时分组，供页面画小时柱状图。
+    hourly: list[Any] = []
+    if start == end:
+        hour = cast(func.extract("hour", func.timezone(timezone, ChatLog.request_at)), Integer)
+        hourly = list(
+            (
+                await session.execute(
+                    select(hour.label("hour"), *aggregates())
+                    .where(*conditions)
+                    .group_by(hour)
+                    .order_by(hour)
+                )
+            )
+            .mappings()
+            .all()
+        )
     by_bot = (
         (
             await session.execute(
@@ -132,6 +148,7 @@ async def statistics(
             "timezone": timezone,
             "total": aggregate_out(total),
             "daily": [aggregate_out(row) for row in daily],
+            "hourly": [aggregate_out(row) for row in hourly],
             "by_bot": [aggregate_out(row) for row in by_bot],
             "by_user": [aggregate_out(row) for row in by_user],
             "cost_type": "estimate",
