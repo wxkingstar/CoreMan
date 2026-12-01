@@ -8,6 +8,7 @@ Antigravity。
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shlex
@@ -27,19 +28,64 @@ CODEX_NAME = "coreman_systems"
 DEFAULT_TOKEN_ENV = "SSO_TOKEN"
 TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 TIMEOUT = 60
+# agy 与新版 Antigravity 桌面版共用的配置（agy mcp add 写这里）。
+AGY_CONFIG = (".gemini", "config", "mcp_config.json")
+# 桌面版各自的配置：旧版 Antigravity 与 Antigravity IDE。新版安装时会把前者换成指向
+# AGY_CONFIG 的软链接，这种情况由 agy 负责，不重复写。
+DESKTOP_CONFIGS = (
+    (".gemini", "antigravity", "mcp_config.json"),
+    (".gemini", "antigravity-ide", "mcp_config.json"),
+)
 
 
 @dataclass(frozen=True)
 class Client:
     key: str
     label: str
-    executable: str
+    # 用来判断装没装的命令；直接写配置文件的工具为空，看 files。
+    executable: str | None
     server_name: str
     # 返回要依次执行的命令；第二项为 True 表示这条失败也继续（如先删掉可能不存在的旧配置）。
     commands: Callable[[str], list[tuple[list[str], bool]]]
     login: str
     # 已经装的是这个地址时返回 True，跳过重装（重装会丢掉工具里保存的登录）。
     unchanged: Callable[[str], bool] | None = None
+    # 没有命令行的工具：返回本机存在的配置文件，直接写进去。
+    files: Callable[[], list[Path]] | None = None
+
+
+def _desktop_configs() -> list[Path]:
+    """本机 Antigravity 桌面版的 MCP 配置文件：所在目录存在、且不是 agy 那份。"""
+    home = Path.home()
+    shared = (home.joinpath(*AGY_CONFIG)).resolve()
+    out: list[Path] = []
+    for parts in DESKTOP_CONFIGS:
+        path = home.joinpath(*parts)
+        target = path.resolve()
+        if path.parent.is_dir() and target != shared and target not in out:
+            out.append(target)
+    return out
+
+
+def _write_desktop_config(path: Path, url: str) -> bool:
+    """把服务写进桌面版的 mcp_config.json；已经是这个地址时不动并返回 False。"""
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        text = ""
+    data = json.loads(text) if text.strip() else {}
+    servers = data.setdefault("mcpServers", {}) if isinstance(data, dict) else None
+    if not isinstance(servers, dict):
+        raise ValueError('文件内容不是 {"mcpServers": {...}}')
+    if isinstance(servers.get(NAME), dict) and servers[NAME].get("serverUrl") == url:
+        return False
+    servers[NAME] = {"serverUrl": url}
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if path.exists():
+        os.chmod(tmp, path.stat().st_mode & 0o777)
+    os.replace(tmp, path)
+    return True
 
 
 def _claude_unchanged(url: str) -> bool:
@@ -96,6 +142,15 @@ CLIENTS = (
         lambda url: [(["agy", "mcp", "add", "--type", "http", NAME, url], False)],
         f"在 agy 里执行 /mcp，选 {NAME} 登录",
     ),
+    Client(
+        "antigravity-desktop",
+        "Antigravity 桌面版",
+        None,
+        NAME,
+        lambda url: [],
+        f"重启桌面版，在 MCP 服务器列表里点 {NAME} 的登录",
+        files=_desktop_configs,
+    ),
 )
 BY_KEY = {c.key: c for c in CLIENTS}
 
@@ -109,7 +164,7 @@ def register(sub: Any) -> None:
         help=f"把业务系统目录 MCP 一次装进本机的 {names}",
         description=(
             f"找出本机装了的 {names}，用各自的 mcp add 加上业务系统目录（全局配置，"
-            "已有同名配置时换成新地址），最后列出每个工具还要做的登录步骤。"
+            "桌面版直接写它的配置文件；已有同名配置时换成新地址），最后列出每个工具还要做的登录步骤。"
         ),
     )
     p.add_argument(
@@ -159,6 +214,34 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[str]:
     )
 
 
+def _install_files(client: Client, url: str, args: argparse.Namespace) -> bool | None:
+    """写配置文件的工具：装上返回 True，失败返回 False，本机没有返回 None。"""
+    assert client.files is not None
+    paths = client.files()
+    if not paths:
+        if args.client:
+            print(f"✗ {client.label}：没找到它的配置目录", file=sys.stderr)
+            return False
+        print(f"- {client.label}：没装（没找到单独的配置目录），跳过")
+        return None
+    ok = True
+    for path in paths:
+        if args.dry_run:
+            print(f"  写入 {path}")
+            continue
+        try:
+            changed = _write_desktop_config(path, url)
+        except (OSError, ValueError) as exc:
+            print(f"✗ {client.label}：写不了 {path}：{exc}", file=sys.stderr)
+            ok = False
+            continue
+        if changed:
+            print(f"✓ {client.label}：已加上 {client.server_name}（{path}）")
+        else:
+            print(f"✓ {client.label}：已经是这个地址，保留原来的配置和登录（{path}）")
+    return ok
+
+
 def install(args: argparse.Namespace) -> int:
     if not TOKEN_ENV.fullmatch(args.token_env):
         print("--token-env 只能用字母、数字、下划线，不以数字开头，最长 64 个字符", file=sys.stderr)
@@ -175,6 +258,14 @@ def install(args: argparse.Namespace) -> int:
     done: list[Client] = []
     failed = False
     for client in chosen:
+        if client.files is not None:
+            outcome = _install_files(client, url, args)
+            if outcome is True:
+                done.append(client)
+            elif outcome is False:
+                failed = True
+            continue
+        assert client.executable is not None
         if shutil.which(client.executable) is None:
             if args.client:
                 print(f"✗ {client.label}：没找到命令 {client.executable}", file=sys.stderr)
@@ -209,7 +300,7 @@ def install(args: argparse.Namespace) -> int:
             failed = True
 
     if not done and not failed:
-        names = "、".join(c.executable for c in CLIENTS)
+        names = "、".join(c.label for c in CLIENTS)
         print(f"本机没找到可安装的工具（{names}）", file=sys.stderr)
         return 1
     if done and not args.dry_run:
