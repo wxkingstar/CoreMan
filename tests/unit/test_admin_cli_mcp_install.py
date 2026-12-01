@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -23,6 +25,7 @@ def env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict:
         "stdout": "",
     }
     monkeypatch.setenv(remote.CONFIG_ENV, str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.delenv(remote.SERVER_ENV, raising=False)
 
     def which(name: str) -> str | None:
@@ -133,3 +136,50 @@ def test_other_claude_entry_is_replaced(env: dict, scope: str, url: str) -> None
         ["claude", "mcp", "remove"],
         ["claude", "mcp", "add"],
     ]
+
+
+def _gemini(tmp_path: Path) -> Path:
+    return tmp_path / "home" / ".gemini"
+
+
+def test_antigravity_desktop_config_is_written(env: dict, tmp_path: Path) -> None:
+    env["installed"] = set()
+    ide = _gemini(tmp_path) / "antigravity-ide"
+    ide.mkdir(parents=True)
+    (ide / "mcp_config.json").write_text("")  # 桌面版建的空文件
+    old = _gemini(tmp_path) / "antigravity"
+    old.mkdir()
+    (old / "mcp_config.json").write_text(json.dumps({"mcpServers": {"other": {"command": "x"}}}))
+    args = ["mcp", "install", "--server", "https://coreman.example.com"]
+    assert main(args) == 0
+    for d in (ide, old):
+        servers = json.loads((d / "mcp_config.json").read_text())["mcpServers"]
+        assert servers["coreman-systems"] == {"serverUrl": URL}
+    assert "other" in json.loads((old / "mcp_config.json").read_text())["mcpServers"]
+    before = (ide / "mcp_config.json").stat().st_mtime_ns
+    assert main(args) == 0
+    assert (ide / "mcp_config.json").stat().st_mtime_ns == before
+
+
+def test_antigravity_desktop_link_to_agy_config_is_left_to_agy(env: dict, tmp_path: Path) -> None:
+    env["installed"] = set()
+    shared = _gemini(tmp_path) / "config"
+    shared.mkdir(parents=True)
+    (shared / "mcp_config.json").write_text("{}")
+    (_gemini(tmp_path) / "antigravity").mkdir()
+    os.symlink(shared / "mcp_config.json", _gemini(tmp_path) / "antigravity" / "mcp_config.json")
+    assert main(["mcp", "install", "--server", "https://coreman.example.com"]) == 1
+    assert (shared / "mcp_config.json").read_text() == "{}"
+
+
+def test_antigravity_desktop_bad_json_is_not_overwritten(
+    env: dict, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    env["installed"] = set()
+    ide = _gemini(tmp_path) / "antigravity-ide"
+    ide.mkdir(parents=True)
+    (ide / "mcp_config.json").write_text("{oops")
+    args = ["mcp", "install", "--server", "https://coreman.example.com"]
+    assert main([*args, "--client", "antigravity-desktop"]) == 1
+    assert (ide / "mcp_config.json").read_text() == "{oops"
+    assert "写不了" in capsys.readouterr().err

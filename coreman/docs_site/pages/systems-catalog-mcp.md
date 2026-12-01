@@ -42,7 +42,7 @@ export SSO_TOKEN='你的个人访问令牌'
 
 ### 一次装进所有工具
 
-装了 [命令行 coreman](coreman-cli.md) 的话，一条命令装进本机的 Claude Code、Codex、OpenCode、Antigravity：
+装了 [命令行 coreman](coreman-cli.md) 的话，一条命令装进本机的 Claude Code、Codex、OpenCode、Antigravity（命令行和桌面版）：
 
 ```bash
 coreman mcp install --server {{COREMAN_BASE_URL}}
@@ -95,6 +95,20 @@ agy mcp add --type http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?to
 ```
 
 然后在 `agy` 里执行 `/mcp`，选 `coreman-systems` 完成登录。
+
+新版 Antigravity 桌面版和 `agy` 共用这份配置（`~/.gemini/config/mcp_config.json`）。Antigravity IDE 和没升级的旧版桌面版各有一份，在 `~/.gemini/antigravity-ide/mcp_config.json`、`~/.gemini/antigravity/mcp_config.json`，`coreman mcp install` 会一并写上；手动配置时在 `mcpServers` 里加：
+
+```json
+{
+  "mcpServers": {
+    "coreman-systems": {
+      "serverUrl": "{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN"
+    }
+  }
+}
+```
+
+重启桌面版，在 MCP 服务器列表里点 `coreman-systems` 的登录。
 
 ### 其他客户端
 
