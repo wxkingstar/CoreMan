@@ -274,7 +274,10 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     assert tab["json"]["chat_tabs"][0]["tab_content"]["url"] == f"{BASE}/work-tasks/{row.code}"
     assert create["path"] == "/open-apis/im/v1/chats"
     assert create["params"]["uuid"] == str(state.id)
-    assert create["json"] == {"name": f"上线退货新流程（{row.code}）", "owner_id": "ou_alice"}
+    assert create["json"] == {
+        "name": f"🛠 开发中｜上线退货新流程（{row.code}）",
+        "owner_id": "ou_alice",
+    }
     members = "/open-apis/im/v1/chats/oc_task_group/members"
     assert users["path"] == members and users["params"]["member_id_type"] == "user_id"
     assert users["params"]["succeed_type"] == "1"
