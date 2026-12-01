@@ -48,6 +48,8 @@ from coreman.core.feishu_cards.thinking import thinking_panel, thinking_preview
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import bounded, sent_text
+from coreman.core.richtext.blocks import has_blocks
+from coreman.core.richtext.degrade import to_markdown
 from coreman.runtime.gateway_feishu import feed
 from coreman.runtime.gateway_feishu.cards import (
     BACKGROUND_PANEL_ID,
@@ -1217,7 +1219,9 @@ class FeishuTransport:
             rows: list[list[dict[str, Any]]] = []
             if item.payload.get("_mention_user_id"):
                 rows.append([{"tag": "at", "user_id": item.payload["_mention_user_id"]}])
-            rows.append([{"tag": "md", "text": item.payload["markdown"]}])
+            # post 不认 ```card:``` 块（后台任务回合常带建议追问）：先降级成 Markdown，不露 JSON。
+            body = item.payload["markdown"]
+            rows.append([{"tag": "md", "text": to_markdown(body) if has_blocks(body) else body}])
             direct = item.target.get("user_id")
             mid = await self.send(
                 str(direct or item.target.get("chat_id") or ""),

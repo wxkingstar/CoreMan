@@ -20,6 +20,7 @@ from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
 from coreman.core.work_tasks import cards, execute, progress
 from coreman.core.work_tasks.service import (
+    CANDIDATES_MAX,
     SUMMARY_MAX,
     TITLE_MAX,
     WorkTaskError,
@@ -102,7 +103,12 @@ Ending a turn: do exactly one of these.
   "<code> 待确认：" plus exactly what you will do. This turn's context may say which actions
   need no confirmation (for example work inside a test environment that belongs to a goal a
   dispatcher is leading) and which always do; follow it exactly.
-- Stuck: first line "<code> 卡住了：" plus where it is stuck and who must do what. Do not submit.
+- Stuck: call report_stuck, then make the first line "<code> 卡住了：" plus where it is stuck
+  and who must do what. Do not submit. The task goes into a person's hands: if you know exactly
+  who must act (an admin who grants access, the owner of a system), name them as handler_id;
+  otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
+  requester picks one. Look people up with find_assignees and a query; never guess an id. When
+  that person replies or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
 
@@ -174,6 +180,13 @@ DESCRIPTIONS = {
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做。"
         "没有在等的子任务或问题时会失败，这时直接交付。"
+    ),
+    "report_stuck": (
+        f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
+        "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
+        f"不清楚时不填，candidate_ids 给最多 {CANDIDATES_MAX} 位可能的人，由需求方指定。"
+        "人的 id 用 find_assignees 带 query 查，不要猜。"
+        "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
     ),
 }
 _STR = {"type": "string"}
@@ -250,6 +263,17 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "additionalProperties": False,
     },
     "wait_for": {"type": "object", "properties": {}, "additionalProperties": False},
+    "report_stuck": {
+        "type": "object",
+        "properties": {
+            "reason": _STR,
+            "detail": _STR,
+            "handler_id": _STR,
+            "candidate_ids": {"type": "array", "items": _STR, "maxItems": CANDIDATES_MAX},
+        },
+        "required": ["reason"],
+        "additionalProperties": False,
+    },
 }
 
 
@@ -739,6 +763,52 @@ async def wait_for(session: AsyncSession, row: WorkTask, me: Bot) -> dict[str, A
     return {"ok": True, "next": "结束这一轮；都有结果时平台把结果交回你"}
 
 
+async def _person(session: AsyncSession, raw: Any, label: str) -> User:
+    person = await session.get(User, _uuid(raw, label))
+    if person is None or person.status != "active":
+        raise Invalid(f"{label}不存在或未启用，请先用 find_assignees 查")
+    return person
+
+
+async def report_stuck(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
+) -> dict[str, Any]:
+    reason = _text(args, "reason", LINE_MAX, "卡在哪")
+    detail = _long(args, "detail", "细节", required=False)
+    handler = (
+        await _person(session, args["handler_id"], "handler_id") if args.get("handler_id") else None
+    )
+    raw = args.get("candidate_ids")
+    ids = [i for i in raw if i] if isinstance(raw, list) else []
+    if len(ids) > CANDIDATES_MAX:
+        raise Invalid(f"candidate_ids 最多 {CANDIDATES_MAX} 位")
+    people: list[User] = []
+    for value in ids:
+        person = await _person(session, value, "candidate_ids")
+        if person.id not in {p.id for p in people}:
+            people.append(person)
+    # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。
+    add_event(
+        session,
+        row,
+        kind="stuck",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=f"卡住了：{reason}",
+        detail={
+            "reason": reason,
+            "detail": detail,
+            "handler": str(handler.id) if handler else None,
+            "candidates": [str(p.id) for p in people],
+        },
+        chat_task_id=chat_task_id,
+    )
+    return {
+        "ok": True,
+        "next": f"结束这一轮，第一行写「{row.code} 卡住了：」加一句卡在哪、要谁做什么",
+    }
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -769,6 +839,8 @@ async def invoke(
                 return await submit_result(session, row, me, args, chat_task_id)
             if name == "handoff_task":
                 return await handoff_task(session, row, me, args)
+            if name == "report_stuck":
+                return await report_stuck(session, row, me, args, chat_task_id)
             if name == "wait_for":
                 waited = await wait_for(session, row, me)
                 await progress.refresh(session, row, base_url=base_url)

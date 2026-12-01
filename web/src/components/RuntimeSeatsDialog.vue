@@ -94,17 +94,25 @@ async function remove(provider: string, seat: SeatState) {
   await run(`remove-${seat.id}`, () => runtimeSeats.remove(props.node.id, provider, seat.id), provider, t('runtimeSeats.removed'))
 }
 
-const login = reactive({ visible: false, provider: '', seat: null as SeatState | null, data: null as SeatLogin | null, code: '' })
+const login = reactive({ visible: false, provider: '', seat: null as SeatState | null, data: null as SeatLogin | null, code: '', method: 'oauth' as 'oauth' | 'token' })
 const loginMinutes = computed(() => Math.round((login.data?.expires_in ?? 0) / 60))
 // OpenCode 没有浏览器授权：在 OpenCode 控制台生成 OpenCode Go 的 API Key 贴回来。
 const loginHint = computed(() => {
   if (login.provider === 'opencode') return t('runtimeSeats.loginOpencodeHint')
+  if (login.method === 'token') return t('runtimeSeats.loginTokenHint')
   return login.data?.needs_code ? t('runtimeSeats.loginClaudeHint') : t('runtimeSeats.loginCodexHint')
 })
-async function startLogin(provider: string, seat: SeatState) {
-  busy.value = `login-${seat.id}`
+// Claude 的长期令牌（setup-token）：1 年有效，不用每月重登；节点声明支持才给这个入口。
+const canUseToken = (provider: string) => provider === 'claude' && props.node.capabilities.claude?.claude_setup_token_v1 === true
+/** 长期令牌登录的席位：到期日期；不是长期令牌时为空。 */
+function tokenUntil(seat: SeatState) {
+  if (seat.auth !== 'token') return ''
+  return seat.token_expires_at ? t('runtimeSeats.tokenUntil', { date: formatDateTime(new Date(seat.token_expires_at * 1000).toISOString()) }) : t('runtimeSeats.tokenSeat')
+}
+async function startLogin(provider: string, seat: SeatState, method: 'oauth' | 'token' = 'oauth') {
+  busy.value = `login-${method}-${seat.id}`
   try {
-    Object.assign(login, { provider, seat, code: '', data: await runtimeSeats.startLogin(props.node.id, provider, seat.id), visible: true })
+    Object.assign(login, { provider, seat, method, code: '', data: await runtimeSeats.startLogin(props.node.id, provider, seat.id, method), visible: true })
   } catch (error) {
     ElMessage.error(errorMessage(error))
   } finally {
@@ -178,6 +186,13 @@ async function finishLogin() {
           >
             <template #default="{ row }: { row: SeatState }">
               {{ row.account || '—' }}
+              <div
+                v-if="tokenUntil(row)"
+                class="muted seat-token"
+                :data-test="`token-${row.id}`"
+              >
+                {{ tokenUntil(row) }}
+              </div>
             </template>
           </el-table-column>
           <el-table-column
@@ -214,17 +229,27 @@ async function finishLogin() {
           </el-table-column>
           <el-table-column
             :label="t('common.actions')"
-            min-width="300"
+            min-width="400"
           >
             <template #default="{ row }: { row: SeatState }">
               <el-button
                 text
                 type="primary"
-                :loading="busy === `login-${row.id}`"
+                :loading="busy === `login-oauth-${row.id}`"
                 :data-test="`login-${row.id}`"
                 @click="startLogin(provider, row)"
               >
                 {{ row.login === 'ready' ? t('runtimeSeats.signInAgain') : t('runtimeSeats.signIn') }}
+              </el-button>
+              <el-button
+                v-if="canUseToken(provider)"
+                text
+                type="primary"
+                :loading="busy === `login-token-${row.id}`"
+                :data-test="`login-token-${row.id}`"
+                @click="startLogin(provider, row, 'token')"
+              >
+                {{ t('runtimeSeats.signInToken') }}
               </el-button>
               <el-button
                 text
@@ -336,6 +361,7 @@ async function finishLogin() {
 .seat-provider h4 { margin: 0 0 8px; }
 .seat-current { margin-left: 6px; }
 .seat-exhausted { color: var(--el-color-danger); font-size: 12px; }
+.seat-token { font-size: 12px; }
 .seat-add { display: flex; gap: 8px; margin-top: 8px; max-width: 420px; }
 .user-code { font-family: var(--el-font-family-mono, monospace); font-size: 18px; letter-spacing: 2px; }
 </style>

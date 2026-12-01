@@ -41,6 +41,9 @@ KEEP = timedelta(hours=24)
 # The confirmation cards that share expiry, resending and purging. Each kind is also its card's
 # `event_key`; its outbox dedupe keys start with the kind spelled with dashes.
 CARD_KINDS = (KIND, "cloud_write", "assistant_write", "systems_batch", "member_write")
+# Kept for good after `KEEP` (with their items) instead of purged, for troubleshooting; past `KEEP`
+# they can no longer be sent again or continued, only viewed.
+RETAINED_KINDS = ("systems_batch",)
 # A member's own agent's write (`member_writes`): sent to the member's private chat with the public
 # bot, never sent again once expired.
 MEMBER_KIND = "member_write"
@@ -762,6 +765,8 @@ def expired_card(ref: str, state: InteractionState, *, again: bool) -> dict[str,
         if again
         else "这张确认卡已过期，没有执行。如果还要做，请回到发起的地方重新提交。"
         if state.kind == MEMBER_KIND
+        else "这张确认卡已过期，没有执行，也已超过重新发起的期限（第一次发卡后 24 小时）。"
+        if state.kind in RETAINED_KINDS
         else "这张确认卡已过期，没有执行。暂存的内容已经清理，不能再重新发起。"
     )
     elements: list[dict[str, Any]] = [
@@ -916,6 +921,12 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
             # 样子时先改成不能重发。
             if until is not None and state.status in ("open", "expired"):
                 await expire(session, state, now, dedupe_key=f"{key}:purged")
+            if state.kind in RETAINED_KINDS:
+                # 批量写操作留档备查（管理台「批量任务」翻页看）：不删，只是不再被清理任务捡起。
+                if state.status == "open":
+                    state.status = "expired"
+                state.expires_at = None
+                continue
             await purge(session, state)
         elif state.status in ("cancelled", "submitted"):
             # 已确认或已取消：不能再重发，保留期满再清。

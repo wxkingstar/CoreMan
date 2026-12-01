@@ -24,7 +24,13 @@ from tests.unit.runtime_daemon_support import make_daemon
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     # 席位写的是进程环境；monkeypatch 记下原值，用例结束还原。
-    for key in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "OPENCODE_SEAT_HOME", "XDG_DATA_HOME"):
+    for key in (
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "OPENCODE_SEAT_HOME",
+        "XDG_DATA_HOME",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+    ):
         monkeypatch.delenv(key, raising=False)
 
 
@@ -118,6 +124,22 @@ FAKE_CLI = textwrap.dedent(
         open(os.path.join(home, ".credentials.json"), "w").write("{{}}")
         print("Login successful", flush=True)
         sys.exit(0)
+    if os.path.basename(sys.argv[0]) == "claude" and args[:1] == ["setup-token"]:
+        if os.environ.get("CLAUDE_CODE_OAUTH_TOKEN"):
+            print("already has a token", flush=True)
+            sys.exit(2)
+        print("Browser didn't open? Use the url below to sign in", flush=True)
+        print("https://claude.com/cai/oauth/authorize?code=true&scope=user%3Ainference", flush=True)
+        print("Paste code here if prompted > ", end="", flush=True)
+        code = sys.stdin.readline().strip()
+        if code != "good-code-123#state":
+            print("OAuth error: invalid code", flush=True)
+            sys.exit(1)
+        print("Long-lived authentication token created successfully!", flush=True)
+        print("Your OAuth token (valid for 1 year):", flush=True)
+        print("\x1b[1msk-ant-oat01-" + "A" * 60 + "_b-9\x1b[0m", flush=True)
+        print("Store this token securely.", flush=True)
+        sys.exit(0)
     if os.path.basename(sys.argv[0]) == "codex" and args[:2] == ["login", "--device-auth"]:
         print("1. Open this link in your browser and sign in to your account", flush=True)
         print("   \\x1b[94mhttps://auth.openai.com/codex/device\\x1b[0m", flush=True)
@@ -162,6 +184,86 @@ def test_claude_login_hands_out_the_link_and_feeds_the_code_back(tmp_path, cli):
     assert (seats.directory("claude", seat) / ".credentials.json").exists()
     with pytest.raises(OperationError, match="过期"):
         logins.complete(started["session_id"], "claude", seat, "good-code-123#state")
+
+
+TOKEN = "sk-ant-oat01-" + "A" * 60 + "_b-9"
+
+
+def test_claude_setup_token_login_saves_the_token_on_the_seat(tmp_path, cli):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    saved: list = []
+
+    def on_token(token):
+        saved.append(token)
+        seats.save_claude_token(seat, token)
+
+    logins = SeatLogins()
+    started = logins.start(
+        "claude", seat, seats.env("claude", seat), tmp_path, method="token", on_token=on_token
+    )
+    assert "scope=user%3Ainference" in started["authorization_url"]
+    assert started["needs_code"] is True
+    result = logins.complete(started["session_id"], "claude", seat, "good-code-123#state")
+    assert result["success"] is True and saved == [TOKEN]
+    path = seats.directory("claude", seat) / "coreman-oauth-token.json"
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert seats.env("claude", seat)["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seats.env("claude", DEFAULT)
+    assert seats.claude_token_expires(seat) == json.loads(path.read_text())["created_at"] + (
+        365 * 86400
+    )
+    # 已有令牌的席位还能重新登录：令牌不带进登录命令。浏览器登录成功后删掉长期令牌。
+    again = logins.start("claude", seat, seats.env("claude", seat), tmp_path, on_token=on_token)
+    logins.complete(again["session_id"], "claude", seat, "good-code-123#state")
+    assert saved[-1] is None and not path.exists()
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in seats.env("claude", seat)
+
+
+def test_claude_setup_token_with_a_wrong_code_saves_nothing(tmp_path, cli):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    saved: list = []
+    logins = SeatLogins()
+    started = logins.start(
+        "claude", seat, seats.env("claude", seat), tmp_path, method="token", on_token=saved.append
+    )
+    with pytest.raises(OperationError, match="长期令牌"):
+        logins.complete(started["session_id"], "claude", seat, "wrong-code-999")
+    assert saved == []
+
+
+def test_token_login_is_claude_only(tmp_path, cli):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("codex", "B")
+    with pytest.raises(OperationError, match="登录方式"):
+        SeatLogins().start("codex", seat, seats.env("codex", seat), tmp_path, method="token")
+
+
+def test_active_seat_token_goes_into_the_process_environment(tmp_path, monkeypatch):
+    # 服务环境原来给的令牌（节点整体用令牌登录）在没有自己令牌的席位上照旧。
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "service-token")
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    seats.save_claude_token(seat, TOKEN)
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "service-token"  # 不是当前席位，不动
+    seats.activate("claude", seat)
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    seats.activate("claude", DEFAULT)
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "service-token"
+    seats.save_claude_token(DEFAULT, TOKEN)  # 当前席位存令牌立刻生效
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    seats.save_claude_token(DEFAULT, None)
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == "service-token"
+
+
+def test_unreadable_token_file_counts_as_no_token(tmp_path):
+    seats, _ = make_seats(tmp_path)
+    seat = seats.create("claude", "B")
+    path = seats.directory("claude", seat) / "coreman-oauth-token.json"
+    for content in ("not json", '{"token": "x", "created_at": 1}', json.dumps({"token": TOKEN})):
+        path.write_text(content)
+        assert seats.claude_token(seat) is None and seats.claude_token_expires(seat) is None
 
 
 def test_claude_login_with_a_wrong_code_fails(tmp_path, cli):
@@ -711,3 +813,46 @@ def test_antigravity_seats_swap_the_token_file_and_leave_home_alone(tmp_path):
     assert module.antigravity_account(seats.env("antigravity", seat)) == "b@example.com"
     seats.remove("antigravity", seat)
     assert not seats.antigravity_home(seat).exists()
+
+
+def test_token_seat_reports_no_account_and_rotates_the_active_driver(daemon, cli, monkeypatch):
+    def fake_status(provider, env=None):
+        return {"installed": True, "login": "ready", "account": "old@example.com"}
+
+    monkeypatch.setattr(module, "cli_status", fake_status)
+    daemon.capabilities["claude"] = {"installed": True, "login": "ready", "account": "a@x.com"}
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    seat = agent.dispatch({"type": "seat-create", "label": "B"})["seat_id"]
+    started = agent.dispatch({"type": "seat-login-start", "seat_id": seat, "method": "token"})
+    assert "scope=user%3Ainference" in started["authorization_url"]
+    done = agent.dispatch(
+        {
+            "type": "seat-login-complete",
+            "seat_id": seat,
+            "session_id": started["session_id"],
+            "code": "good-code-123#state",
+        }
+    )
+    state = done["seats"][1]
+    # 配置目录里留下的旧账号不一定是这枚令牌的，不报。
+    assert state["auth"] == "token" and state["account"] == ""
+    assert state["token_expires_at"] == daemon.seats.claude_token_expires(seat)
+    assert daemon.driver_gen["claude"] == 0  # 不是当前席位，不换驱动
+    switched = agent.dispatch({"type": "seat-activate", "seat_id": seat})
+    assert switched["seats"][1]["account"] == "" and daemon.capabilities["claude"]["account"] == ""
+    assert os.environ["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert daemon.driver_gen["claude"] == 1
+    # 当前席位改回浏览器登录：删掉令牌、换驱动。
+    again = agent.dispatch({"type": "seat-login-start", "seat_id": seat})
+    agent.dispatch(
+        {
+            "type": "seat-login-complete",
+            "seat_id": seat,
+            "session_id": again["session_id"],
+            "code": "good-code-123#state",
+        }
+    )
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in os.environ
+    assert daemon.driver_gen["claude"] == 2
+    assert "auth" not in daemon.seat_states("claude")[1]
+    agent.stop.set()

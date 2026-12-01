@@ -113,7 +113,7 @@ Agent 以你的身份操作，能做的和你一样多，所以：
 - 删除、对所有人放开这类不可撤销的操作，让它先问你再加 `--yes`。
 - 不用时执行 `coreman logout`，或者在管理台撤销这次授权（见下文）。
 
-只想让 Agent 查业务系统接口的话，用权限更小的 [业务系统目录 MCP](systems-catalog-mcp.md)。
+只想让 Agent 查业务系统接口的话，用权限更小的 [业务系统目录 MCP](systems-catalog-mcp.md)。`coreman mcp install` 一次把它装进本机的 Claude Code、Codex、OpenCode、Antigravity。
 
 ## 5. 哪些操作命令行做不了
 

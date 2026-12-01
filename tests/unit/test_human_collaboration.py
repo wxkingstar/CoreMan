@@ -62,6 +62,40 @@ async def test_group_ask_replies_to_origin_with_platform_at_node():
     assert content[0] == [{"tag": "at", "user_id": "expert-id"}]
 
 
+async def test_mention_post_degrades_card_blocks():
+    # 后台任务回合走 @ 提问人的 post：```card:followups``` 不能原样露出 JSON。
+    api = RecordingAPI()
+    body = (
+        "**后台任务 ② 完成**\n\n4. **正式环境还没发**：#390 到 #393 都还没发。\n\n"
+        '```card:followups\n{"questions": ["发正式环境"]}\n```\n\n'
+        '```card:callout\n{"level": "info", "title": "提示", "text": "已发测试环境"}\n```'
+    )
+    item = OutboxItem(
+        id=3,
+        target={"chat_id": "group", "message_id": "origin"},
+        payload={"markdown": body, "_mention_user_id": "owner-id"},
+    )
+    await transport(api)._send_item(item)
+    content = json.loads(api.calls[-1][2]["json"]["content"])["zh_cn"]["content"]
+    text = content[1][0]["text"]
+    assert content[0] == [{"tag": "at", "user_id": "owner-id"}]
+    assert "card:" not in text and "questions" not in text
+    assert "#390 到 #393 都还没发" in text and "已发测试环境" in text
+
+
+async def test_mention_post_keeps_plain_markdown_untouched():
+    api = RecordingAPI()
+    body = "**完成**\n\n```python\nprint(1)\n```"
+    item = OutboxItem(
+        id=4,
+        target={"chat_id": "group", "message_id": "origin"},
+        payload={"markdown": body, "_mention_user_id": "owner-id"},
+    )
+    await transport(api)._send_item(item)
+    content = json.loads(api.calls[-1][2]["json"]["content"])["zh_cn"]["content"]
+    assert content[1] == [{"tag": "md", "text": body}]
+
+
 def test_reply_threading_keeps_root_id():
     from coreman.runtime.gateway_feishu.inbound import normalize_event
     from tests.unit.test_feishu_inbound import KW, RAW

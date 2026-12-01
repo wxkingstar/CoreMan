@@ -24,7 +24,6 @@ from coreman.api.security import verify_csrf
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     WORK_TASK_STATUSES,
-    Bot,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -598,27 +597,7 @@ async def comment_work_task(
         await service.comment(session, row, user, body.text)
         # AI 员工停下来等人（卡住、等确认）时，补的话直接交回它接着做：补话的人是触发人，
         # 以他的身份做（谁叫开工就以谁的身份做）。
-        if row.assignee_bot_id and service.restartable(row):
-            bot = await session.get(Bot, row.assignee_bot_id)
-            if bot is None:
-                return
-            # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
-            before = row.principal_user_id
-            service.drive(row, user.id)
-            try:
-                async with session.begin_nested():
-                    await execute.start(
-                        session,
-                        row,
-                        bot=bot,
-                        trigger="comment",
-                        triggered_by={"user_id": str(user.id), "name": service.name_of(user)},
-                        note=body.text.strip(),
-                        silent=row.requester_bot_id is not None,
-                    )
-            except WorkTaskError:
-                # 交不回去（例如没私聊过）：评论照样记下，页面仍提示怎么叫它开工。
-                row.principal_user_id = before
+        await execute.resume(session, row, user, body.text.strip())
 
     return await _act(request, session, user, code, op)
 

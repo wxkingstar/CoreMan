@@ -1,5 +1,6 @@
 // 版本功能介绍：按天记录合进 main 的、使用者看得到的变化（北京时间）。
 // 新增一天时在数组最前面加一项；只写使用者能感知的变化，测试、CI 与纯重构不写。
+// GitHub Release 也从这里生成（web/scripts/github-releases.mjs，每天一条 daily-YYYY-MM-DD），改了这里会同步更新。
 
 export type ChangeType = 'new' | 'improved' | 'fixed'
 export type ChangeArea = 'feishu' | 'wecom' | 'runtime' | 'skills' | 'systems' | 'assistant' | 'tasks' | 'console' | 'platform'

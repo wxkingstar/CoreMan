@@ -384,12 +384,17 @@ async def test_simple_requests_say_who_took_it_without_a_task_code(
     assert decision.dispatch["said"] == stream.final_text
 
     done, body, _ = await _run_work_turn(
-        db_engine, db_session, monkeypatch, staff[1].bot_id, "找运维开通，发来页面上的 IP 即可。"
+        db_engine,
+        db_session,
+        monkeypatch,
+        staff[1].bot_id,
+        "找运维开通，发来页面上的 IP 即可。\n开通后多久生效暂时无法确认。",
     )
     turn = body["messages"][-1]["content"]
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "不要写任务编号" in turn and task.code not in turn
     await db_session.refresh(task)
+    # 不跟进的事答完就是做完了：正文里的「无法确认」不当成在等人确认。
     assert task.status == "done" and task.summary == "找运维开通，发来页面上的 IP 即可。"
 
 
@@ -430,7 +435,8 @@ async def test_groups_with_several_people_still_reject_a_direct_reply(
 
 @pytest.mark.parametrize(
     ("humans", "quiet_for", "judged"),
-    [(3, 5, False), (3, 9, True), (1, 4, True), (1, 2, False)],
+    # 「还没安静够」的两例离阈值都留 3 秒：从挪时间到判定之间 CI 上可能过去一秒多。
+    [(3, 5, False), (3, 9, True), (1, 4, True), (1, 0, False)],
 )
 async def test_dispatcher_waits_less_for_the_group_to_go_quiet(
     db_engine, db_session, monkeypatch, humans, quiet_for, judged

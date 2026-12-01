@@ -13,7 +13,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus.tasks import ACTIVE, OPEN
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, Memory, RelayServer, Task
+from coreman.core.db.models import (
+    Bot,
+    InboundEvent,
+    Memory,
+    RelayServer,
+    Task,
+    User,
+    UserIdentity,
+)
 from coreman.core.errors import ApiError
 from coreman.core.knowledge.memory import MAX_BATCH_BYTES, MemoryInput, collect
 from coreman.core.relay.agent_client import AgentError, call_agent
@@ -80,6 +88,44 @@ async def active_counts(session: AsyncSession, bot_id: Any) -> dict[str, int]:
     return counts
 
 
+_CHAT_TYPES = {"single": "私聊", "group": "群聊"}
+
+
+async def active_owners(session: AsyncSession, bot_id: Any) -> list[str]:
+    """正在执行的任务是谁发起的，如「张三（私聊）」：切换等待时好去找人先停下。
+
+    飞书消息触发的对话任务不带 user_id，按入站消息的发送者认人；认不出的不列。
+    """
+    task_user = User.__table__.alias("task_user")
+    sender = User.__table__.alias("sender")
+    rows = await session.execute(
+        select(
+            func.coalesce(task_user.c.display_name, sender.c.display_name),
+            InboundEvent.chat_type,
+        )
+        .select_from(Task)
+        .outerjoin(task_user, task_user.c.id == Task.user_id)
+        .outerjoin(InboundEvent, InboundEvent.id == Task.inbound_event_id)
+        .outerjoin(
+            UserIdentity,
+            (UserIdentity.platform == InboundEvent.platform)
+            & (UserIdentity.platform_user_id == InboundEvent.sender_platform_user_id),
+        )
+        .outerjoin(sender, sender.c.id == UserIdentity.user_id)
+        .where(Task.bot_id == bot_id, Task.status.in_(ACTIVE), Task.kind != "relay_switch")
+        .order_by(Task.id)
+    )
+    owners: list[str] = []
+    for name, chat_type in rows:
+        if not name:
+            continue
+        where = _CHAT_TYPES.get(chat_type or "")
+        label = f"{name}（{where}）" if where else name
+        if label not in owners:
+            owners.append(label)
+    return owners
+
+
 async def drain(
     session: AsyncSession,
     bot: Bot,
@@ -101,6 +147,9 @@ async def drain(
         if not counts:
             return
         running = "、".join(f"{label} {n} 个" for label, n in counts.items())
+        owners = await active_owners(session, bot.id)
+        if owners:
+            running += f"；发起人：{'、'.join(owners)}"
         bot.workspace_phase = f"等待进行中的任务结束（{running}）"
         bot.workspace_deadline = utcnow() + extend
         await session.commit()

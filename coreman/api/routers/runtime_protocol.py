@@ -154,6 +154,8 @@ class Capability(BaseModel):
     claude_background_sessions_v1: StrictBool = False
     # 节点能按席位读额度（seat-quota-probe）。旧节点没有，管理台不给「刷新额度」。
     seat_quota_probe_v1: StrictBool = False
+    # Claude 席位能用长期令牌登录（setup-token）。旧节点没有，管理台不给这个选项。
+    claude_setup_token_v1: StrictBool = False
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False
