@@ -121,6 +121,7 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "dispatcher": bot_out(row.dispatcher_bot_id, names),
         "review_required": row.review_required,
         "priority": row.priority,
+        "goal_kind": row.goal_kind,
         "due_at": row.due_at,
         "start_mode": row.start_mode,
         "claimed_at": row.claimed_at,
@@ -158,7 +159,7 @@ async def linked_of(session: AsyncSession, row: WorkTask, texts: list[str]) -> d
 # 「经过」里默认不给人看的流水：AI 员工开始/继续处理、等子任务、拆子任务（子任务表里有）、
 # 计划、没人回答的自动提醒，以及子任务都有结果后接着做、子任务被接手这类自动领取。
 # 页面上点「显示全部」才出来；给 AI 的纯文本版照旧全给。
-_ROUTINE_KINDS = frozenset({"started", "waiting", "subtask", "plan", "ask_reminded"})
+_ROUTINE_KINDS = frozenset({"started", "waiting", "subtask", "plan", "ask_reminded", "patrol"})
 _ROUTINE_TRIGGERS = frozenset({"resume", "subtask"})
 # 拆出来问人的那种子任务（agent_tools.ask_human 写的「问王五（T-9）：……」）算里程碑。
 _ASKED_PERSON = re.compile(r"问.+（T-\d+）：")

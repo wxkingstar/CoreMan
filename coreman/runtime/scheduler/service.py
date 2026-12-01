@@ -366,7 +366,7 @@ class SchedulerService(Service):
 
     async def _work_tasks_loop(self) -> None:
         """任务平台：账本镜像（API 任务、求助）与截止提醒。"""
-        from coreman.core.work_tasks import due, ledger
+        from coreman.core.work_tasks import due, ledger, patrol
 
         while not self._stop.is_set():
             try:
@@ -380,8 +380,14 @@ class SchedulerService(Service):
                         reminded = await due.tick(session, now, get_settings().public_base_url)
                         reminded += await due.remind_asks(session, now)
                         await session.commit()
-                    if mirrored or reminded:
-                        self._log.info("work_tasks_tick", mirrored=mirrored, reminded=reminded)
+                    # 巡检另起事务：调度员牵头的事停了就叫醒它。
+                    async with self._factory() as session:
+                        woke = await patrol.tick(session, now)
+                        await session.commit()
+                    if mirrored or reminded or woke:
+                        self._log.info(
+                            "work_tasks_tick", mirrored=mirrored, reminded=reminded, woke=woke
+                        )
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
                 self._log.warning("work_tasks_tick_failed", error=type(exc).__name__)
             await self._sleep(WORK_TASKS_SECONDS)

@@ -48,6 +48,7 @@ NEEDED_SCOPES: tuple[tuple[str, tuple[str, ...]], ...] = (
 # 飞书：应用没开通调这个接口要的权限。
 NO_SCOPE = 99991672
 GROUP_NAME_MAX = 60
+GOAL_LABELS = {"operation": "操作类（做完即结束）", "development": "开发类（上线才算结束）"}
 PENDING = {
     "status": "pending_confirmation",
     "hint": (
@@ -71,6 +72,9 @@ instead of create_task:
   ask them; if you can tell who fits from the roles, name them explicitly and tell the person
   so they can change it. Pass them as requirement_owner and tech_owner ("requester" means the
   person asking). They are always added to the group.
+- Decide the goal kind: "operation" when the work is to get something done (look things up,
+  change a setting, contact someone); "development" when code must change, which only ends when
+  the change is released. Ask if you cannot tell.
 - create_task_group only proposes: a confirmation card shows the plan and the member lists, and
   the person can untick members there. If they want someone added, call create_task_group again
   with the new list. Nothing is created until they confirm.
@@ -83,7 +87,8 @@ DESCRIPTION = (
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
     "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"
     "（需求负责人）、tech_owner（技术负责人）必填，是同事的 id，提需求的人自己填 requester。"
-    "title 最多 30 字、"
+    "goal_kind：operation 是把一件事做完（查数据、改配置、发通知等），development 是要改代码、"
+    "以上线为终点。title 最多 30 字、"
     "summary 最多 60 字；brief 写目标、背景、要求、验收标准、截止。"
 )
 SCHEMA: dict[str, Any] = {
@@ -95,10 +100,11 @@ SCHEMA: dict[str, Any] = {
         "priority": {"type": "string", "enum": ["normal", "high", "urgent"]},
         "ai_employees": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_BOTS},
         "people": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_PEOPLE},
+        "goal_kind": {"type": "string", "enum": ["operation", "development"]},
         "requirement_owner": {"type": "string"},
         "tech_owner": {"type": "string"},
     },
-    "required": ["title", "brief", "requirement_owner", "tech_owner"],
+    "required": ["title", "brief", "goal_kind", "requirement_owner", "tech_owner"],
     "additionalProperties": False,
 }
 
@@ -177,6 +183,9 @@ async def propose(
         roles[key] = role
     # 负责人一定进群，不放进可去掉的名单里。
     people = [p for p in people if p["id"] not in {r["id"] for r in roles.values()}]
+    goal = args.get("goal_kind")
+    if goal not in GOAL_LABELS:
+        return _retry("goal_kind 要是 operation（操作类）或 development（开发类）")
     # 先看应用身份权限够不够，免得群建出来了人却拉不进去。
     gap = await permission_gap(bot, cipher) if cipher is not None else ""
     if gap:
@@ -197,7 +206,7 @@ async def propose(
     )
     digest = chat_create._digest(draft) + ":" + ",".join(b["id"] for b in bots)
     digest += ":" + ",".join(p["id"] for p in people)
-    digest += ":" + ",".join(r["id"] for r in roles.values())
+    digest += ":" + ",".join(r["id"] for r in roles.values()) + f":{goal}"
     prefix = f"{chat_task.id}:{MODE}:{uuid.uuid5(uuid.NAMESPACE_URL, digest).hex[:16]}:"
     if await session.scalar(
         select(InteractionState.id)
@@ -226,6 +235,7 @@ async def propose(
             "bots": bots,
             "people": people,
             "roles": roles,
+            "goal_kind": goal,
             "user_id": str(user.id),
             "chat_id": event.chat_id,
             "origin_task_id": chat_task.id,
@@ -242,7 +252,7 @@ async def propose(
         kind="send",
         dedupe_key=f"work-task-group:{state.id}",
         target={"chat_id": event.chat_id},
-        payload={"card": card(chat_task.id, state.id, draft, bots, people, roles)},
+        payload={"card": card(chat_task.id, state.id, draft, bots, people, roles, goal)},
     )
     return dict(PENDING)
 
@@ -281,6 +291,7 @@ def card(
     bots: list[dict[str, str]],
     people: list[dict[str, str]],
     roles: dict[str, dict[str, str]],
+    goal: str = "",
 ) -> dict[str, Any]:
     card_task = f"personal:{origin_task_id}"
 
@@ -317,6 +328,7 @@ def card(
         f"标题：{draft.title}",
         f"一句话：{draft.summary or '—'}",
         f"优先级：{PRIORITY_LABELS[draft.priority]}",
+        *([f"类型：{GOAL_LABELS[goal]}"] if goal in GOAL_LABELS else []),
         *role_lines(roles),
         "",
         "背景与要求：",
@@ -638,6 +650,8 @@ async def create(
         tab_url=task_url(base_url, row.code) if base_url else "",
     )
     row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
+    if data.get("goal_kind") in GOAL_LABELS:
+        row.goal_kind = data["goal_kind"]
     row.dispatcher_bot_id = dispatcher.id
     service.add_event(
         session,

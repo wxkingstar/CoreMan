@@ -32,10 +32,11 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
 # rerun：验收退回；comment：停下后人补了话；subtask：上级 AI 员工派的子任务；
-# resume：等的子任务都有结果了；handoff：别的员工整件转交过来。
-TRIGGERS = ("chat", "web", "cron", "rerun", "comment", "subtask", "resume", "handoff")
+# resume：等的子任务都有结果了；handoff：别的员工整件转交过来；
+# patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
+TRIGGERS = ("chat", "web", "cron", "rerun", "comment", "subtask", "resume", "handoff", "patrol")
 # 不需要「待领取」状态就能开工的触发方式。
-_RESTART = ("rerun", "resume")
+_RESTART = ("rerun", "resume", "patrol")
 
 
 async def start(
@@ -143,6 +144,7 @@ async def start(
         "comment": f"{who}补充后交回{bot.name}接着做",
         "subtask": f"{bot.name}接手",
         "resume": f"等的事都有结果了，{bot.name}接着做",
+        "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
     add_event(

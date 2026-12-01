@@ -403,6 +403,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             )
         elif trigger == "comment":
             lines.append(f"这一轮是代表人看过后补充的话，按它接着做：{extra}")
+        elif trigger == "patrol":
+            lines.append(extra)
         else:
             lines.append(f"这一轮是补充：{extra}")
     if ctx.task.payload.get("work_silent") and row.parent_id is None and progress.group_root(row):
