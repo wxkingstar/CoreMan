@@ -10,7 +10,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import re
 import shlex
 import shutil
 import subprocess
@@ -25,8 +24,6 @@ from coreman.admin_cli import remote
 NAME = "coreman-systems"
 # Codex 的服务名沿用文档里的写法（config.toml 的表名）。
 CODEX_NAME = "coreman_systems"
-DEFAULT_TOKEN_ENV = "SSO_TOKEN"
-TOKEN_ENV = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 TIMEOUT = 60
 # agy 与新版 Antigravity 桌面版共用的配置（agy mcp add 写这里）。
 AGY_CONFIG = (".gemini", "config", "mcp_config.json")
@@ -173,12 +170,6 @@ def register(sub: Any) -> None:
         help=f"CoreMan 地址；不给时取环境变量 {remote.SERVER_ENV}，再取 coreman login 登录的地址",
     )
     p.add_argument(
-        "--token-env",
-        default=DEFAULT_TOKEN_ENV,
-        metavar="变量名",
-        help=f"直连系统的令牌放在哪个环境变量里（只传变量名，默认 {DEFAULT_TOKEN_ENV}）",
-    )
-    p.add_argument(
         "--client",
         action="append",
         choices=list(BY_KEY),
@@ -243,15 +234,12 @@ def _install_files(client: Client, url: str, args: argparse.Namespace) -> bool |
 
 
 def install(args: argparse.Namespace) -> int:
-    if not TOKEN_ENV.fullmatch(args.token_env):
-        print("--token-env 只能用字母、数字、下划线，不以数字开头，最长 64 个字符", file=sys.stderr)
-        return 2
     try:
         server = _server(args)
     except remote.RemoteError as exc:
         print(str(exc), file=sys.stderr)
         return 2
-    url = f"{server}/api/systems/mcp?token_env={args.token_env}"
+    url = f"{server}/api/systems/mcp"
     chosen = [BY_KEY[k] for k in dict.fromkeys(args.client)] if args.client else list(CLIENTS)
     print(f"接入地址：{url}")
 
@@ -307,7 +295,4 @@ def install(args: argparse.Namespace) -> int:
         print("\n还没登录过的，在工具里登录一次 CoreMan：")
         for client in done:
             print(f"- {client.label}：{client.login}")
-        print(
-            f"\n直连系统的令牌放进环境变量 {args.token_env}，不要写进 MCP 配置、提示词或代码仓库。"
-        )
     return 1 if failed else 0

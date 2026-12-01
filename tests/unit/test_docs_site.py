@@ -12,7 +12,7 @@ def test_every_page_has_a_source_and_fills_in_the_address() -> None:
         assert md.startswith("# "), page.slug
         assert docs_site.PLACEHOLDER not in md
         assert docs_site.PLACEHOLDER not in site.html(page.slug)
-    assert f"{BASE}/api/systems/mcp?token_env=SSO_TOKEN" in site.markdown("systems-catalog-mcp")
+    assert f"{BASE}/api/systems/mcp" in site.markdown("systems-catalog-mcp")
     assert f'BASE = "{BASE}"' in site.markdown("api-tasks")
     assert f'BASE = "{BASE}"' in site.markdown("business-system-tasks")
     assert f"]({BASE}/docs/business-system-tasks.md)" in site.markdown("api-tasks")
@@ -31,8 +31,8 @@ def test_links_between_pages() -> None:
 
 def test_html_has_outline_search_index_and_markdown_link() -> None:
     page = docs_site.DocsSite(BASE).html("systems-catalog-mcp")
-    assert '<h2 id="3-配置客户端">' in page
-    assert 'href="#3-配置客户端"' in page
+    assert '<h2 id="手动安装">' in page
+    assert 'href="#手动安装"' in page
     assert '<link rel="alternate" type="text/markdown" href="/docs/systems-catalog-mcp.md"' in page
     assert "aria-current=page" in page
     pattern = r'<script id="search-index" type="application/json">(.*?)</script>'
