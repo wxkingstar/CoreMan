@@ -11,10 +11,10 @@ CoreMan 登记了公司各业务系统的 OpenAPI 描述，并整理成分层的
 ## 快速开始（Claude Code）
 
 ```bash
-claude mcp add --transport http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
+claude mcp add --transport http -s user coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
 ```
 
-然后在 Claude Code 里执行 `/mcp`，选 `coreman-systems`，在打开的浏览器里登录 CoreMan 并点「允许」。之后直接对 Claude Code 说要查什么、做什么，例如「查一下库存系统有哪些和出库单相关的操作」。直连系统还要按第 1 节准备令牌；Codex 和其他客户端见第 3 节。想在终端里管理 AI 员工等，用 [命令行 coreman](coreman-cli.md)。
+然后在 Claude Code 里执行 `/mcp`，选 `coreman-systems`，在打开的浏览器里登录 CoreMan 并点「允许」。之后直接对 Claude Code 说要查什么、做什么，例如「查一下库存系统有哪些和出库单相关的操作」。直连系统还要按第 1 节准备令牌；本机还装了 Codex、OpenCode、Antigravity 的，可以用 `coreman mcp install` 一次全装上，见第 3 节。想在终端里管理 AI 员工等，用 [命令行 coreman](coreman-cli.md)。
 
 ## 1. 准备令牌
 
@@ -40,10 +40,25 @@ export SSO_TOKEN='你的个人访问令牌'
 
 ## 3. 配置客户端
 
+### 一次装进所有工具
+
+装了 [命令行 coreman](coreman-cli.md) 的话，一条命令装进本机的 Claude Code、Codex、OpenCode、Antigravity：
+
+```bash
+coreman mcp install --server {{COREMAN_BASE_URL}}
+```
+
+- 已经 `coreman login` 过的可以省掉 `--server`，用登录的地址。
+- 只装找得到的工具，没装的跳过；`--client codex` 只装某一个（可重复）。
+- 调各工具自己的 `mcp add`，写进全局配置；已有同名配置时换成新地址，重复执行没关系。
+- 令牌变量不叫 `SSO_TOKEN` 时加 `--token-env 变量名`；`--dry-run` 只打印要执行的命令。
+
+装完按最后打印的步骤，在每个工具里各登录一次。也可以按下面各节逐个手动装。
+
 ### Claude Code
 
 ```bash
-claude mcp add --transport http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
+claude mcp add --transport http -s user coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
 ```
 
 然后在 Claude Code 里执行 `/mcp`，选 `coreman-systems` 完成登录。
@@ -64,6 +79,22 @@ url = "{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN"
 然后执行 `codex mcp login coreman_systems` 完成登录。
 
 不要配 `--bearer-token-env-var` 这类认证参数：业务系统令牌不该发给 CoreMan，CoreMan 的登录由客户端自己完成。
+
+### OpenCode
+
+```bash
+opencode mcp add --global --url '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN' coreman-systems
+```
+
+然后执行 `opencode mcp auth coreman-systems` 完成登录。
+
+### Antigravity
+
+```bash
+agy mcp add --type http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
+```
+
+然后在 `agy` 里执行 `/mcp`，选 `coreman-systems` 完成登录。
 
 ### 其他客户端
 
@@ -116,7 +147,7 @@ url = "{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN"
 
 | 现象 | 原因 | 处理 |
 |---|---|---|
-| 401 | 还没登录，或授权已过期、被撤销 | 在客户端里重新登录（Claude Code 用 `/mcp`，Codex 用 `codex mcp login`）。 |
+| 401 | 还没登录，或授权已过期、被撤销 | 在客户端里重新登录（Claude Code、Antigravity 用 `/mcp`，Codex 用 `codex mcp login`，OpenCode 用 `opencode mcp auth`）。 |
 | 登录时提示「回调地址只能是本机回环地址」 | 客户端用的不是本机回调 | 只支持在本机运行、回调到 `127.0.0.1`、`localhost` 的客户端。 |
 | 403 `Browser origins are not supported` | 请求带了 `Origin` 头，例如从浏览器页面发起 | 只从本机 Agent 或命令行调用。 |
 | 400 `token_env must be an environment variable name` | `token_env` 不是合法的变量名 | 改成字母、数字、下划线组成的变量名。 |
