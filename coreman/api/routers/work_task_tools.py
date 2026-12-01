@@ -15,7 +15,7 @@ from coreman.api.errors import ApiError
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, WorkTask
-from coreman.core.work_tasks import agent_tools, tools
+from coreman.core.work_tasks import agent_tools, group_create, tools
 
 router = APIRouter(tags=["work-tasks"])
 MAX_BODY = 65_536
@@ -71,9 +71,11 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     if method in ("ping", "tools/list"):
         if params:
             return mcp_rpc.error(rid, -32602, "Invalid params")
-        listed = tools.definitions(private=private, assistant=is_assistant(bot)) + (
-            agent_tools.definitions() if current else []
-        )
+        listed = tools.definitions(
+            private=private,
+            assistant=is_assistant(bot),
+            dispatcher=group_create.is_dispatcher(bot),
+        ) + (agent_tools.definitions() if current else [])
         result = {} if method == "ping" else {"tools": listed}
     elif method == "tools/call":
         if (

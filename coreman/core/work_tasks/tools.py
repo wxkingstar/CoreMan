@@ -23,7 +23,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants.records import is_assistant
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, Task, User, WorkTask
-from coreman.core.work_tasks import agent_tools, chat_create, execute, markdown, view
+from coreman.core.work_tasks import (
+    agent_tools,
+    chat_create,
+    execute,
+    group_create,
+    markdown,
+    view,
+)
 from coreman.core.work_tasks.service import (
     WorkTaskError,
     add_event,
@@ -186,7 +193,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "additionalProperties": False,
     },
 }
-PRIVATE_NAMES = frozenset(PRIVATE_DESCRIPTIONS)
+GROUP_TOOL = "create_task_group"
+SCHEMAS[GROUP_TOOL] = group_create.SCHEMA
+# 调度员的私聊另有：提议建任务群。
+PRIVATE_NAMES = frozenset({*PRIVATE_DESCRIPTIONS, GROUP_TOOL})
 
 
 @dataclass(frozen=True)
@@ -240,10 +250,14 @@ def read_capability(cipher: Cipher, token: str, *, now: float | None = None) -> 
     )
 
 
-def definitions(*, private: bool = False, assistant: bool = False) -> list[dict[str, Any]]:
-    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。"""
+def definitions(
+    *, private: bool = False, assistant: bool = False, dispatcher: bool = False
+) -> list[dict[str, Any]]:
+    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。调度员的私聊另有建任务群。"""
     base = {} if assistant else DESCRIPTIONS
     described = {**base, **(PRIVATE_DESCRIPTIONS if private else {})}
+    if private and dispatcher and not assistant:
+        described[GROUP_TOOL] = group_create.DESCRIPTION
     return [
         {"name": name, "description": text, "inputSchema": SCHEMAS[name]}
         for name, text in described.items()
@@ -462,4 +476,10 @@ async def _private_tool(
         )
     chat_task = await session.get(Task, capability.task_id)
     assert chat_task is not None  # 端点已核对这一轮还在跑
+    if name == GROUP_TOOL:
+        if not group_create.is_dispatcher(bot) or is_assistant(bot):
+            return {"error": "not_dispatcher", "stop": True, "message": "只有调度员能建任务群"}
+        return await group_create.propose(
+            session, bot=bot, chat_task=chat_task, user=actor, args=args
+        )
     return await chat_create.propose(session, bot=bot, chat_task=chat_task, user=actor, args=args)

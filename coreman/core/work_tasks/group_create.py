@@ -1,0 +1,502 @@
+"""调度员私聊里一键建任务群：调度员出方案，提需求的人在确认卡上改名单、点确认，平台建任务、
+以调度员的应用身份建飞书群，任务归到新群，由调度员牵头开工。
+
+暂存复用私聊建任务的 `work_task_create`（`state.mode = "group"`），点击走同一个处理器。
+见 docs/superpowers/specs/2026-12-01-dispatcher-task-group.md。
+"""
+
+from __future__ import annotations
+
+import uuid
+from collections.abc import Callable
+from typing import Any
+from urllib.parse import quote
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.api_tasks.service import feishu_user_id
+from coreman.core.bus import outbox
+from coreman.core.chat.collaboration_setup import credentials
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User, WorkTask
+from coreman.core.logging import get_logger
+from coreman.core.platforms.feishu import FeishuClient, FeishuError
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import chat_create, execute, flow, service
+from coreman.core.work_tasks.cards import task_url
+from coreman.core.work_tasks.chat_create import PRIORITY_LABELS, Draft, _retry
+from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, name_of
+
+log = get_logger(__name__)
+
+MODE = "group"
+MAX_BOTS = 10
+MAX_PEOPLE = 30
+# 飞书：建群时一次最多拉 5 个机器人，之后拉人每次也最多 5 个机器人。
+BOT_BATCH = 5
+GROUP_NAME_MAX = 60
+PENDING = {
+    "status": "pending_confirmation",
+    "hint": (
+        "已在这个私聊发了建群确认卡，对方核对名单后点「建群并开工」才会建任务、建群。说一句请他"
+        "核对（可以在卡上去掉不要的人，要加人就告诉你，你再出一张卡），然后结束本轮；"
+        "不要说群已经建好，也不要给编号。"
+    ),
+}
+
+POLICY = """
+# Starting a task group from this private chat
+You coordinate work across AI employees and colleagues. When the person describes a piece of
+work that needs several people or AI employees, propose a task group with create_task_group
+instead of create_task:
+- Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
+  the list short: only those who will actually work on it or must decide something. The person
+  asking is always in the group; do not list them.
+- create_task_group only proposes: a confirmation card shows the plan and the member lists, and
+  the person can untick members there. If they want someone added, call create_task_group again
+  with the new list. Nothing is created until they confirm.
+- After they confirm, the platform creates the task and a Feishu group named after it, adds
+  everyone, and you lead the task in that group. Do not start the work in this private chat.
+"""
+DESCRIPTION = (
+    "提议为一件事建任务群：在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
+    "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
+    "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）。title 最多 30 字、"
+    "summary 最多 60 字；brief 写目标、背景、要求、验收标准、截止。"
+)
+SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "title": {"type": "string", "maxLength": 30},
+        "summary": {"type": "string", "maxLength": 60},
+        "brief": {"type": "string"},
+        "priority": {"type": "string", "enum": ["normal", "high", "urgent"]},
+        "ai_employees": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_BOTS},
+        "people": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_PEOPLE},
+    },
+    "required": ["title", "brief"],
+    "additionalProperties": False,
+}
+
+
+def is_dispatcher(bot: Bot) -> bool:
+    return bot.group_role == "dispatcher" and bot.platform == "feishu"
+
+
+def _ids(raw: Any, label: str, limit: int) -> list[uuid.UUID] | str:
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        return f"{label} 要是 find_assignees 返回的 id 列表"
+    out: list[uuid.UUID] = []
+    for item in raw:
+        try:
+            value = uuid.UUID(str(item))
+        except ValueError:
+            return f"{label} 里要用 find_assignees 返回的 id"
+        if value not in out:
+            out.append(value)
+    if len(out) > limit:
+        return f"{label} 最多 {limit} 个"
+    return out
+
+
+async def propose(
+    session: AsyncSession, *, bot: Bot, chat_task: Task, user: User, args: dict[str, Any]
+) -> dict[str, Any]:
+    """校验、暂存，在这个私聊里发建群确认卡。同一轮同样的参数只出一张卡。"""
+    # 牵头的是调度员自己：借私聊建任务的校验，接手人固定为它。
+    draft = chat_create.parse({**args, "assignee": {"type": "bot", "id": str(bot.id)}})
+    if isinstance(draft, dict):
+        return draft
+    bot_ids = _ids(args.get("ai_employees"), "ai_employees", MAX_BOTS)
+    if isinstance(bot_ids, str):
+        return _retry(bot_ids)
+    people_ids = _ids(args.get("people"), "people", MAX_PEOPLE)
+    if isinstance(people_ids, str):
+        return _retry(people_ids)
+    bot_ids = [b for b in bot_ids if b != bot.id]
+    people_ids = [p for p in people_ids if p != user.id]
+    try:
+        await service.usable_bot(session, bot.id, user.id)
+    except WorkTaskError as exc:
+        return {"error": "not_usable", "stop": True, "message": exc.message}
+    bots: list[dict[str, str]] = []
+    for bot_id in bot_ids:
+        try:
+            member = await service.usable_bot(session, bot_id, user.id)
+        except WorkTaskError as exc:
+            return _retry(f"{exc.message}；换一位或去掉")
+        bots.append({"id": str(member.id), "name": member.name})
+    people: list[dict[str, str]] = []
+    for person_id in people_ids:
+        try:
+            person = await service.active_user(session, person_id)
+        except WorkTaskError as exc:
+            return _retry(f"{exc.message}；去掉这位或换一位")
+        if not await feishu_user_id(session, person.id):
+            return _retry(f"{name_of(person)}没有飞书身份，拉不进群；去掉这位")
+        people.append({"id": str(person.id), "name": name_of(person)})
+    if not await feishu_user_id(session, user.id):
+        return {"error": "no_feishu", "stop": True, "message": "认不出你的飞书身份，建不了群"}
+    event = (
+        await session.get(InboundEvent, chat_task.inbound_event_id)
+        if chat_task.inbound_event_id
+        else None
+    )
+    if event is None or not event.chat_id:
+        return {"error": "no_chat", "stop": True, "message": "找不到这段私聊，发不了确认卡"}
+    await session.scalar(select(Task.id).where(Task.id == chat_task.id).with_for_update())
+    now = utcnow()
+    live = (
+        InteractionState.kind == chat_create.KIND,
+        InteractionState.status == "open",
+        InteractionState.expires_at > now,
+    )
+    digest = chat_create._digest(draft) + ":" + ",".join(b["id"] for b in bots)
+    digest += ":" + ",".join(p["id"] for p in people)
+    prefix = f"{chat_task.id}:{MODE}:{uuid.uuid5(uuid.NAMESPACE_URL, digest).hex[:16]}:"
+    if await session.scalar(
+        select(InteractionState.id)
+        .where(*live, InteractionState.scope_key.startswith(prefix, autoescape=True))
+        .limit(1)
+    ):
+        return dict(PENDING)
+    pending = await session.scalar(
+        select(func.count())
+        .select_from(InteractionState)
+        .where(*live, InteractionState.state["user_id"].astext == str(user.id))
+    )
+    if (pending or 0) >= chat_create.MAX_OPEN_PER_USER:
+        return {
+            "error": "too_many_pending",
+            "stop": True,
+            "message": f"已有 {chat_create.MAX_OPEN_PER_USER} 张确认卡没处理，请他先确认或取消那些",
+        }
+    state = InteractionState(
+        bot_id=bot.id,
+        kind=chat_create.KIND,
+        scope_key=f"{prefix}{uuid.uuid4()}",
+        state={
+            "mode": MODE,
+            "draft": draft.as_state(),
+            "bots": bots,
+            "people": people,
+            "user_id": str(user.id),
+            "chat_id": event.chat_id,
+            "origin_task_id": chat_task.id,
+        },
+        status="open",
+        expires_at=now + chat_create.TTL,
+    )
+    session.add(state)
+    await session.flush()
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task-group:{state.id}",
+        target={"chat_id": event.chat_id},
+        payload={"card": card(chat_task.id, state.id, draft, bots, people)},
+    )
+    return dict(PENDING)
+
+
+def _plain(text: str) -> dict[str, str]:
+    return {"tag": "plain_text", "content": text}
+
+
+def card(
+    origin_task_id: int,
+    state_id: uuid.UUID,
+    draft: Draft,
+    bots: list[dict[str, str]],
+    people: list[dict[str, str]],
+) -> dict[str, Any]:
+    card_task = f"personal:{origin_task_id}"
+
+    def callback(verb: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "type": "callback",
+                "value": {
+                    "task_id": card_task,
+                    "event_key": chat_create.CARD_EVENT,
+                    "level": f"{verb}:{state_id}",
+                },
+            }
+        ]
+
+    def picker(name: str, placeholder: str, items: list[dict[str, str]]) -> dict[str, Any]:
+        # 名字是别人起的：只放进纯文本选项。
+        return {
+            "tag": "multi_select_static",
+            "name": name,
+            "placeholder": _plain(placeholder),
+            "required": False,
+            "options": [{"text": _plain(i["name"]), "value": i["id"]} for i in items],
+            "selected_values": [i["id"] for i in items],
+        }
+
+    brief = draft.brief
+    if len(brief) > chat_create.CARD_BRIEF_MAX:
+        brief = (
+            brief[: chat_create.CARD_BRIEF_MAX]
+            + f"…（共 {len(draft.brief)} 字，建好后在任务页看全文）"
+        )
+    lines = [
+        f"标题：{draft.title}",
+        f"一句话：{draft.summary or '—'}",
+        f"优先级：{PRIORITY_LABELS[draft.priority]}",
+        "",
+        "背景与要求：",
+        brief,
+    ]
+    fields: list[dict[str, Any]] = []
+    if bots:
+        fields += [
+            {"tag": "markdown", "content": "**拉进群的 AI 员工**"},
+            picker("bots", "选择 AI 员工", bots),
+        ]
+    if people:
+        fields += [
+            {"tag": "markdown", "content": "**拉进群的同事**"},
+            picker("people", "选择同事", people),
+        ]
+    notes = (
+        "点确认后建任务、建群（群名是任务标题和编号，你是群主），由我在群里牵头开工。"
+        "可以去掉不要的人；要加人直接告诉我，我再出一张卡。"
+        "所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"
+        "只有你能操作，24 小时内有效。"
+    )
+    return {
+        "schema": "2.0",
+        "task_id": card_task,
+        "header": {"template": "orange", "title": _plain("确认：建任务群")},
+        "body": {
+            "elements": [
+                # 参数来自模型、可能受对话内容影响：纯文本展示，不让其中的标记生效。
+                {"tag": "div", "text": _plain("\n".join(lines))},
+                {
+                    "tag": "form",
+                    "name": "task_group_form",
+                    "elements": [
+                        *fields,
+                        {
+                            "tag": "button",
+                            "name": "submit",
+                            "form_action_type": "submit",
+                            "type": "primary",
+                            "text": _plain("建群并开工"),
+                            "behaviors": callback("confirm"),
+                        },
+                    ],
+                },
+                {
+                    "tag": "button",
+                    "text": _plain("取消"),
+                    "type": "default",
+                    "behaviors": callback("cancel"),
+                },
+                {"tag": "markdown", "content": f"<font color='grey'>{notes}</font>"},
+            ]
+        },
+    }
+
+
+def chosen(state: dict[str, Any], selected: dict[str, Any]) -> tuple[list[dict[str, str]], ...]:
+    """表单里还勾着的：只收卡上原本列出的；提交时没带的字段按全部去掉处理。"""
+
+    def keep(key: str) -> list[dict[str, str]]:
+        raw = selected.get(key)
+        picked = {str(v) for v in raw} if isinstance(raw, list) else set()
+        return [item for item in state.get(key) or [] if item["id"] in picked]
+
+    return keep("bots"), keep("people")
+
+
+def group_name(title: str, code: str) -> str:
+    suffix = f"（{code}）"
+    return clip(title, GROUP_NAME_MAX - len(suffix)) + suffix
+
+
+def chat_link(chat_id: str) -> str:
+    return f"https://applink.feishu.cn/client/chat/open?openChatId={quote(chat_id, safe='')}"
+
+
+ClientFactory = Callable[[str, str], FeishuClient]
+
+
+def _default_client(app_id: str, secret: str) -> FeishuClient:
+    return FeishuClient(app_id, secret)
+
+
+# 测试替换成假的飞书客户端。
+make_client: ClientFactory = _default_client
+
+
+def _reason(exc: FeishuError) -> str:
+    hints = {
+        232024: "有同事不在我的可用范围内，请管理员把他们加进来",
+        232043: "名单里有无效的成员",
+        232021: "找不到其中一个 AI 员工的机器人",
+        232025: "其中一个 AI 员工没开机器人能力",
+        232034: "其中一个 AI 员工的应用没启用",
+        232019: "飞书限流，稍后再点一次",
+    }
+    return hints.get(exc.code, f"飞书返回错误 {exc.code}")
+
+
+async def open_group(
+    dispatcher: Bot,
+    cipher: Cipher,
+    *,
+    name: str,
+    owner_pid: str,
+    people_pids: list[str],
+    bot_app_ids: list[str],
+    dedupe: str,
+) -> tuple[str, str]:
+    """以调度员的应用身份建群，返回（群 id，没拉进来的说明）。建群本身失败抛 WorkTaskError。"""
+    try:
+        config = credentials(dispatcher, cipher)
+    except ValueError as exc:
+        raise WorkTaskError(409, str(exc)) from None
+    client = make_client(config["app_id"], config["app_secret"])
+    try:
+        try:
+            body = await client.call(
+                "POST",
+                "/open-apis/im/v1/chats",
+                params={"user_id_type": "user_id", "set_bot_manager": "true", "uuid": dedupe},
+                json={
+                    "name": name,
+                    "owner_id": owner_pid,
+                    "user_id_list": people_pids,
+                    "bot_id_list": bot_app_ids[:BOT_BATCH],
+                },
+            )
+        except FeishuError as exc:
+            log.warning("work_task_group_create_failed", code=exc.code)
+            raise WorkTaskError(502, f"建群失败：{_reason(exc)}") from None
+        chat_id = str((body.get("data") or {}).get("chat_id") or "")
+        if not chat_id:
+            raise WorkTaskError(502, "建群失败：飞书没有返回群号")
+        missed = 0
+        rest = bot_app_ids[BOT_BATCH:]
+        for start in range(0, len(rest), BOT_BATCH):
+            batch = rest[start : start + BOT_BATCH]
+            try:
+                await client.call(
+                    "POST",
+                    f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}/members",
+                    params={"member_id_type": "app_id"},
+                    json={"id_list": batch},
+                )
+            except FeishuError as exc:
+                log.warning("work_task_group_add_bots_failed", code=exc.code)
+                missed += len(batch)
+        note = f"有 {missed} 个 AI 员工没拉进群，请在群里手动拉。" if missed else ""
+        return chat_id, note
+    finally:
+        await client.aclose()
+
+
+async def create(
+    session: AsyncSession,
+    state: InteractionState,
+    user: User,
+    dispatcher: Bot,
+    cipher: Cipher,
+    *,
+    selected: dict[str, Any],
+    base_url: str,
+) -> tuple[WorkTask, str]:
+    """确认后：建任务、建群、任务归到新群并由调度员牵头开工。返回任务和卡上的结果说明。
+
+    在调用方的保存点里做：建群失败抛 WorkTaskError，任务一起回滚。
+    """
+    data = state.state
+    draft = Draft.from_state(data["draft"])
+    bots, people = chosen(data, selected)
+    owner_pid = await feishu_user_id(session, user.id)
+    if not owner_pid:
+        raise WorkTaskError(409, "认不出你的飞书身份，建不了群")
+    app_ids: list[str] = []
+    for item in bots:
+        member = await service.usable_bot(session, uuid.UUID(item["id"]), user.id)
+        try:
+            app_ids.append(credentials(member, cipher)["app_id"])
+        except ValueError:
+            raise WorkTaskError(409, f"「{member.name}」没有配好飞书应用，去掉它再试") from None
+    pids: list[str] = []
+    for item in people:
+        pid = await feishu_user_id(session, uuid.UUID(item["id"]))
+        if not pid:
+            raise WorkTaskError(409, f"{item['name']}没有飞书身份，去掉这位再试")
+        pids.append(pid)
+    row = await service.create(
+        session,
+        user,
+        title=draft.title,
+        summary=draft.summary,
+        brief=draft.brief,
+        assignee=Assignee("bot", dispatcher.id),
+        priority=draft.priority,
+        source="chat",
+        origin_bot_id=dispatcher.id,
+    )
+    chat_id, note = await open_group(
+        dispatcher,
+        cipher,
+        name=group_name(row.title, row.code),
+        owner_pid=owner_pid,
+        people_pids=pids,
+        bot_app_ids=app_ids,
+        dedupe=str(state.id),
+    )
+    row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
+    row.dispatcher_bot_id = dispatcher.id
+    service.add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="human",
+        actor_id=str(user.id),
+        human_text=clip(
+            f"{name_of(user)}建了任务群，拉了"
+            + "、".join(
+                [*(b["name"] for b in bots), *(p["name"] for p in people)] or ["（没有别人）"]
+            ),
+            200,
+        ),
+        detail={"chat_id": chat_id, "bots": bots, "people": people},
+    )
+    failed = await execute.start_now(session, row, user)
+    await flow.settle(
+        session, row, before_ask=None, before_status="", actor_id=user.id, base_url=base_url
+    )
+    line = "已建好任务和群，我在群里牵头开工。"
+    if failed:
+        line = f"已建好任务和群，但没能开工：{failed}"
+    return row, line + (f"\n{note}" if note else "")
+
+
+def done_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
+    page = task_url(base_url, row.code)
+    links = f"[进群]({chat_link(row.chat_id or '')}) · [在任务页查看 {row.code}]({page})"
+    return {
+        "schema": "2.0",
+        "header": {
+            "template": "green",
+            "title": _plain(clip(f"{row.code} {row.title}", 60)),
+        },
+        "body": {
+            "elements": [
+                {"tag": "div", "text": _plain(line)},
+                {"tag": "markdown", "content": links},
+            ]
+        },
+    }
