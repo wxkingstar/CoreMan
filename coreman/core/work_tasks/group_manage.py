@@ -41,6 +41,19 @@ DISSOLVE_KIND = "work_task_group_dissolve"
 DISSOLVE_EVENT = "work_task_group_dissolve"
 DISSOLVE_TTL = timedelta(hours=24)
 FINISHED_MARKS = {"done": "【已完成】", "cancelled": "【已取消】"}
+ANNOUNCEMENT_READ_MAX = 3000
+# 群名前的阶段标记：开发类按阶段，操作类进行中。做完、取消由 FINISHED_MARKS 接手。
+STAGE_MARKS = {
+    "developing": "🛠 开发中｜",
+    "pr_open": "🔍 待评审｜",
+    "testing": "🧪 测试中｜",
+    "merge_approved": "🔀 待合并｜",
+    "merged": "🔀 已合并｜",
+    "release_approved": "🚀 待发布｜",
+    "released": "🚀 已上线｜",
+}
+OPERATION_MARK = "⏳ 进行中｜"
+_MARK = re.compile(r"^(?:【已(?:完成|取消)】|\S+ [^｜]{1,4}｜)")
 SPEAKING_MODES = ("all_members", "only_owner", "moderator_list")
 TASK_TAB = "任务页"
 # 新版群公告一次最多插 50 个块。
@@ -463,28 +476,114 @@ async def dissolve(
     )
 
 
-async def mark_finished(session: AsyncSession, row: WorkTask, before_status: str) -> None:
-    """顶层任务刚做完或取消：群名前加标记、撤掉群置顶。失败只记日志，不影响任务。"""
-    mark = FINISHED_MARKS.get(row.status)
-    if mark is None or before_status == row.status or row.parent_id is not None:
+def _texts(block: dict[str, Any]) -> str:
+    for value in block.values():
+        if isinstance(value, dict) and isinstance(value.get("elements"), list):
+            return "".join(
+                str((el.get("text_run") or {}).get("content") or "")
+                for el in value["elements"]
+                if isinstance(el, dict)
+            )
+    return ""
+
+
+async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
+    """读新版群公告的纯文本（按块一行）；读不到返回空，不影响这一轮。"""
+    if not chat_id:
+        return ""
+    try:
+        client = _client(bot, cipher)
+    except WorkTaskError:
+        return ""
+    try:
+        body = await client.call(
+            "GET",
+            f"/open-apis/docx/v1/chats/{quote(chat_id, safe='')}/announcement/blocks",
+            params={"page_size": 500},
+        )
+    except FeishuError as exc:
+        log.warning("work_task_group_announcement_read_failed", code=exc.code)
+        return ""
+    finally:
+        await client.aclose()
+    items = (body.get("data") or {}).get("items") or []
+    lines = [_texts(b) for b in items if isinstance(b, dict) and b.get("block_id") != chat_id]
+    # 按块分行，不用 clip（它会把换行压成空格）。
+    return "\n".join(x for x in lines if x.strip())[:ANNOUNCEMENT_READ_MAX]
+
+
+def marked(name: str, mark: str) -> str:
+    return clip(mark + _MARK.sub("", name), NAME_MAX)
+
+
+async def sync_name(session: AsyncSession, row: WorkTask, cipher: Cipher | None = None) -> None:
+    """群名前的阶段标记跟着任务走；失败只记日志。"""
+    if row.parent_id is not None or row.status not in ("todo", "in_progress", "waiting", "review"):
         return
+    if row.goal_kind == "development":
+        mark = STAGE_MARKS.get(str((row.delivery or {}).get("stage") or "developing"), "")
+    elif row.goal_kind == "operation":
+        mark = OPERATION_MARK
+    else:
+        return
+    await _rename(session, row, mark, cipher)
+
+
+def _platform_cipher(cipher: Cipher | None) -> Cipher | None:
+    if cipher is not None:
+        return cipher
+    try:
+        return get_settings().build_cipher()
+    except Exception:  # noqa: BLE001 拿不到配置（如测试环境）就不改群名
+        return None
+
+
+async def _rename(
+    session: AsyncSession, row: WorkTask, mark: str, cipher: Cipher | None = None
+) -> None:
     if row.dispatcher_bot_id is None or not row.chat_id:
         return
     me = await session.get(Bot, row.dispatcher_bot_id)
-    if me is None or not await own_group(session, row, me):
+    key = _platform_cipher(cipher)
+    if me is None or key is None or not await own_group(session, row, me):
         return
     try:
-        client = _client(me, get_settings().build_cipher())
+        client = _client(me, key)
     except WorkTaskError:
         return
     path = f"/open-apis/im/v1/chats/{_chat(row)}"
     try:
         info = await client.call("GET", path)
         name = str((info.get("data") or {}).get("name") or row.title)
-        name = re.sub(r"^【已(完成|取消)】", "", name)
-        await client.call("PUT", path, json={"name": clip(mark + name, NAME_MAX)})
-        if row.status == "done":
-            await client.call("POST", f"{path}/top_notice/delete_top_notice")
+        new = marked(name, mark)
+        if new != name:
+            await client.call("PUT", path, json={"name": new})
+    except FeishuError as exc:
+        log.warning("work_task_group_rename_failed", code=exc.code, code_task=row.code)
+    finally:
+        await client.aclose()
+
+
+async def mark_finished(session: AsyncSession, row: WorkTask, before_status: str) -> None:
+    """顶层任务刚做完或取消：群名前加标记、撤掉群置顶。失败只记日志，不影响任务。"""
+    mark = FINISHED_MARKS.get(row.status)
+    if mark is None or before_status == row.status or row.parent_id is not None:
+        return
+    await _rename(session, row, mark)
+    if row.status != "done" or row.dispatcher_bot_id is None or not row.chat_id:
+        return
+    me = await session.get(Bot, row.dispatcher_bot_id)
+    key = _platform_cipher(None)
+    if me is None or key is None or not await own_group(session, row, me):
+        return
+    try:
+        client = _client(me, key)
+    except WorkTaskError:
+        return
+    try:
+        await client.call(
+            "POST", f"/open-apis/im/v1/chats/{_chat(row)}/top_notice/delete_top_notice"
+        )
     except FeishuError as exc:
         log.warning("work_task_group_mark_failed", code=exc.code, code_task=row.code)
     finally:

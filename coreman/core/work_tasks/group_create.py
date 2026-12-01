@@ -402,6 +402,16 @@ def group_name(title: str, code: str) -> str:
     return clip(title, GROUP_NAME_MAX - len(suffix)) + suffix
 
 
+def _first_name(title: str, code: str, goal: Any) -> str:
+    """建群时的群名：前面带上类型对应的阶段标记。"""
+    from coreman.core.work_tasks import group_manage
+
+    mark = {"development": group_manage.STAGE_MARKS["developing"]}.get(
+        str(goal), group_manage.OPERATION_MARK if goal == "operation" else ""
+    )
+    return group_manage.marked(group_name(title, code), mark) if mark else group_name(title, code)
+
+
 def chat_link(chat_id: str) -> str:
     return f"https://applink.feishu.cn/client/chat/open?openChatId={quote(chat_id, safe='')}"
 
@@ -642,7 +652,7 @@ async def create(
     chat_id, note = await open_group(
         dispatcher,
         cipher,
-        name=group_name(row.title, row.code),
+        name=_first_name(row.title, row.code, data.get("goal_kind")),
         owner_pid=owner_pid,
         people=pids,
         bots=app_ids,

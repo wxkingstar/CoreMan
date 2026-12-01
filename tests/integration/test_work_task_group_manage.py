@@ -225,3 +225,53 @@ async def test_finished_task_marks_the_group_name(db_session, monkeypatch: pytes
     renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
     assert renamed[-1]["json"] == {"name": "【已完成】改过的群名（T-1）"}
     assert fake.calls[-1]["path"] == f"{GROUP}/top_notice/delete_top_notice"
+
+
+def test_group_name_marks_replace_each_other():
+    name = group_manage.marked("上线退货新流程（T-1）", group_manage.STAGE_MARKS["developing"])
+    assert name == "🛠 开发中｜上线退货新流程（T-1）"
+    name = group_manage.marked(name, group_manage.STAGE_MARKS["released"])
+    assert name == "🚀 已上线｜上线退货新流程（T-1）"
+    assert group_manage.marked(name, "【已完成】") == "【已完成】上线退货新流程（T-1）"
+
+
+async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+
+    class Settings:
+        def build_cipher(self):
+            return cipher
+
+    monkeypatch.setattr(group_manage, "get_settings", lambda: Settings())
+    staged = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "record_stage",
+        {"stage": "pr_open", "url": "https://git.example.com/o/r/pull/1"},
+    )
+    assert staged["ok"], staged
+    renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
+    assert renamed[-1]["json"] == {"name": "🔍 待评审｜改过的群名（T-1）"}
+
+    class Board(GroupFeishu):
+        async def call(self, method, path, **kwargs):
+            if path == f"{ANN}/blocks":
+                items = [
+                    {"block_id": "oc_task_group", "children": ["a", "b"]},
+                    {"block_id": "a", "text": {"elements": [{"text_run": {"content": "目标"}}]}},
+                    {
+                        "block_id": "b",
+                        "text": {"elements": [{"text_run": {"content": "需求负责人：alice"}}]},
+                    },
+                ]
+                return {"code": 0, "data": {"items": items}}
+            return await super().call(method, path, **kwargs)
+
+    monkeypatch.setattr(group_create, "make_client", Board())
+    text = await group_manage.read_announcement(lead, cipher, "oc_task_group")
+    assert text == "目标\n需求负责人：alice"

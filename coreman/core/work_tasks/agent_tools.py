@@ -1228,6 +1228,8 @@ async def invoke(
                 return made
             if name == "update_task":
                 updated = await update_task(session, row, me, args)
+                if args.get("goal_kind") is not None:
+                    await group_manage.sync_name(session, row, cipher)
                 # 这一行的最近进展、后面的步骤都画在群里的清单上。
                 await progress.refresh(session, row, base_url=base_url)
                 return updated
@@ -1247,6 +1249,7 @@ async def invoke(
                         raise Invalid(exc.message) from None
                     raise
                 await progress.refresh(session, row, base_url=base_url)
+                await group_manage.sync_name(session, await delivery.root_of(session, row), cipher)
                 return staged
             if name in ("restart_task", "cancel_task"):
                 fixed = await (restart_task if name == "restart_task" else cancel_task)(
