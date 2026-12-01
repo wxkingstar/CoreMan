@@ -23,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks import writes
 from coreman.core.auth.system_access import SubjectUnavailable, granted_systems, token_subject
 from coreman.core.bus import outbox, tasks
+from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSystemGrant, InboundEvent, InteractionState, Task, User
 from coreman.core.systems_catalog import confirm, proxy, service
@@ -43,6 +44,8 @@ async def _clicker(
 ) -> tuple[uuid.UUID, str] | None:
     """(user_id, chat_id) of a click made by the asker of `origin` in its chat (for a business
     system's group delivery: by any group member allowed to use the bot)."""
+    if origin.kind == "cron_run":
+        return await _scheduled_clicker(session, origin, inbound)
     if (origin.payload or {}).get("api_client"):
         # A business system started the turn: the card is in the member's private chat, or in
         # the group of a group delivery.
@@ -55,6 +58,35 @@ async def _clicker(
         return (scope.user_id, scope.chat_id) if scope else None
     except (ValueError, KeyError, TypeError):
         return None
+
+
+async def _scheduled_clicker(
+    session: AsyncSession, origin: Task, inbound: InboundEvent
+) -> tuple[uuid.UUID, str] | None:
+    """A scheduled run's card is in the private chat of the person the run ran as: only they count,
+    clicking in that chat (`confirm.scheduled_origin`)."""
+    speaker = await resolve_speaker(
+        session, platform="feishu", platform_user_id=inbound.sender_platform_user_id or ""
+    )
+    if not speaker.known or speaker.user_id is None or speaker.user_id != origin.user_id:
+        return None
+    if await confirm.scheduled_origin(session, origin, speaker.user_id) != (
+        inbound.chat_id,
+        "single",
+    ):
+        return None
+    raw = inbound.payload.get("raw") or {}
+    header, event = raw.get("header") or {}, raw.get("event") or {}
+    operator, context = event.get("operator") or {}, event.get("context") or {}
+    if (
+        header.get("event_type") != "card.action.trigger"
+        or context.get("open_chat_id") != inbound.chat_id
+        or context.get("open_message_id") != inbound.reply_context.get("message_id")
+        or operator.get("user_id") != inbound.sender_platform_user_id
+        or operator.get("open_id") != inbound.sender_open_id
+    ):
+        return None
+    return speaker.user_id, inbound.chat_id
 
 
 def _answerer(
@@ -343,12 +375,13 @@ async def handle(
     lines = confirm.outcome_lines(items, progress)
     notes = confirm.outcome_notes(items, progress, briefs)
     unknown = "unknown" in progress
+    follow = "" if origin.kind == "cron_run" else "AI 员工会接着说明。"
     tail = (
         ""
         if all_ok
-        else "\n有一项的结果未知，可能已经生效，请先到业务系统核对；AI 员工会接着说明。"
+        else "\n有一项的结果未知，可能已经生效，请先到业务系统核对；" + follow
         if unknown
-        else "\n遇到失败已停下，AI 员工会接着说明原因。"
+        else "\n遇到失败已停下，后面的没有执行。" + follow
     )
     await _update(
         session,
@@ -379,6 +412,9 @@ async def handle(
 
 
 async def _resume(session: AsyncSession, origin: Task, state: InteractionState, note: str) -> None:
+    if origin.kind == "cron_run":
+        # 定时执行早已结束，没有会话可续：结果就写在卡片上。
+        return
     await confirm.resume(session, origin, state, note)
 
 

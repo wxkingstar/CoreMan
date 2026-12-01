@@ -80,6 +80,7 @@ from coreman.core.relay.sse import (
     paragraph_gap,
 )
 from coreman.core.runtime_nodes import dev_preview
+from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.timeutils import parse_ts, utcnow
 from coreman.core.wecom_personal import policy as wecom_policy
@@ -431,7 +432,10 @@ class CronRunHandler:
                         session, ctx, job, bot, actor, relay, backend, config, env
                     )
                 )
-                if personal_prompt or job.execution_mode == "personal_ai":
+                if (
+                    personal_prompt and policy.self_only(config, actor.id)
+                ) or job.execution_mode == "personal_ai":
+                    # 只发本人、用了本人授权的执行只给本人看；结果本来就发给别人的不算私密。
                     run.private = True
                 if asked is not None:
                     # 续跑沿用原执行的会话，Codex 不会重读 system prompt：阶段说明只能进本轮块。
@@ -641,16 +645,21 @@ class CronRunHandler:
         config: dict[str, Any],
         env: dict[str, str],
     ) -> str:
-        """本人创建、本人执行、只发本人的任务，可以以本人身份用飞书或企业微信。
+        """本人创建、本人执行的任务，可以以本人身份用飞书或企业微信。
+
+        只发本人的任务可用本人的全部授权；结果还发给别人的飞书任务只能用云文档、表格、多维表格
+        与知识库工具（`Scope.shared_run`），企业微信仍只限只发本人的任务。
 
         返回要追加到 system prompt 的规则；授权范围等状态写进 ctx.turn_notes。
 
         不满足就原样跳过，任务照常运行：授权撤销或运行时太旧不该让定时任务失败。
         """
+        private = policy.self_only(config, actor.id)
         if (
             bot.platform not in ("feishu", "wecom")
             or job.created_by != actor.id
-            or not policy.self_only(config, actor.id)
+            or (bot.platform == "wecom" and not private)
+            or config.get("execution_mode", "ai") not in policy.PERSONAL_JOB_MODES
             or relay.runtime_node_id is None
         ):
             return ""
@@ -681,7 +690,7 @@ class CronRunHandler:
             base_session_id=None,
             ttl_seconds=bot.sse_timeout_seconds + policy.CAPABILITY_GRACE,
         )
-        rules, note = feishu_guidance(grant, base_url, scheduled=True)
+        rules, note = feishu_guidance(grant, base_url, scheduled=True, shared=not private)
         ctx.turn_notes.append(note)
         return rules
 
@@ -968,6 +977,16 @@ class CronRunHandler:
                     )
                     if status == "incomplete" and job is not None:
                         await self._tell_owner(ctx, session, bot, job, run, config, detail)
+                # 这次执行暂存的业务系统写操作：跑完了就把确认卡私聊发给执行人，到下次执行前有效；
+                # 没跑完（失败、取消）整批作废。
+                await systems_confirm.release(
+                    session,
+                    ctx.cipher,
+                    bot_id=bot.id,
+                    task_id=task.id,
+                    send=status in {"success", "incomplete"},
+                    ttl=systems_confirm.scheduled_ttl(job.next_run_at if job else None, now),
+                )
                 run.cost_usd = await estimate(
                     session,
                     model=execution_model,

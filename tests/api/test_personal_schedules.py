@@ -24,7 +24,7 @@ from coreman.core.db.models import (
     UserReached,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.feishu_personal import policy
+from coreman.core.feishu_personal import policy, tools
 from coreman.runtime.scheduler.cron import run_tick
 from coreman.runtime.worker.card_actions import CardActionHandler
 from coreman.runtime.worker.cron_handler import CronRunHandler
@@ -343,7 +343,9 @@ async def test_admin_job_acts_as_owner_only_when_owned_and_private(
     _, fake = await run_due(db_session, db_engine, job)
     env = fake.requests[0]["env_vars"]
     run = await db_session.scalar(select(CronRun))
-    assert (policy.PREFIX + "TOKEN" in env) is (variation == "owner")
+    # 结果还发到群里的任务也能用本人授权，但只限文档类工具（见 test_shared_run_lists_only_docs），
+    # 执行记录不算私密；别人代跑的不以本人身份。
+    assert (policy.PREFIX + "TOKEN" in env) is (variation != "forced_by_other")
     assert run.private is (variation == "owner")
 
 
@@ -457,8 +459,19 @@ async def test_scheduled_capability_revalidates_the_job(app, client, db_session,
     assert "feishu_search_messages" in names
     assert not names & {"feishu_authorize", "schedule_propose", "schedule_list"}
     assert value(await client.post(URL, headers=auth, json=rpc("feishu_authorize")))["error"]
-    # Once the job targets a group, the owner's grant is off limits for this run.
+    # Once the job also delivers to a group, only document tools remain for this run.
     task.payload = {**task.payload, "config": {**task.payload["config"], "target_chats": ["g"]}}
+    await db_session.commit()
+    listed = await client.post(
+        URL, headers=auth, json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    )
+    shared = {tool["name"] for tool in listed.json()["result"]["tools"]}
+    assert shared and shared <= tools.SHARED_RUN_TOOLS
+    assert "feishu_search_messages" not in shared and "feishu_share_document" not in shared
+    refused = value(await client.post(URL, headers=auth, json=rpc("feishu_search_messages")))
+    assert refused["error"] == "not_available_in_shared_run"
+    # Someone else running it is never the owner.
+    task.user_id = uuid.uuid4()
     await db_session.commit()
     assert (await client.post(URL, headers=auth, json=rpc("schedule_list"))).status_code == 403
 

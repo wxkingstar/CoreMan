@@ -103,6 +103,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             owner_present=not scope.unattended,
             level=level,
             scopes=granted,
+            shared_run=scope.shared_run,
         )
         if assistant:
             # 个人助理：写类工具改为提交审批（没有 approval 组的轮次不列出），另加助理自有的工具。

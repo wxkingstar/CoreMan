@@ -20,6 +20,7 @@ from coreman.core.db.models import (
     OutboxItem,
     SystemCall,
     Task,
+    UserReached,
 )
 from coreman.core.systems_catalog import confirm
 from coreman.core.systems_catalog.context import BUDGET_KEY
@@ -702,3 +703,76 @@ async def test_click_for_someone_else_stages_nothing(client, app, db_session, fa
     await db_session.commit()
     (out,) = await stage(client, app, task, user, draft("SKU-1"))
     assert out["error"] == "confirmation_unavailable"
+
+
+async def _scheduled_run(db_session: AsyncSession, bot: Any, user: Any) -> Task:
+    run = await tasks.enqueue(
+        db_session,
+        tasks.NewTask(
+            bot_id=bot.id,
+            kind="cron_run",
+            user_id=user.id,
+            payload={"config": {}},
+            dedupe_key=f"cron:{uuid.uuid4()}",
+        ),
+    )
+    assert run is not None
+    run.status = "running"
+    await db_session.commit()
+    return run
+
+
+async def test_scheduled_run_writes_wait_for_the_runner_on_a_card(
+    client, app, db_session, db_engine, fake
+) -> None:
+    bot, user, _ = await turn(db_session, app)
+    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="oc_private"))
+    run = await _scheduled_run(db_session, bot, user)
+    (out,) = await stage(client, app, run, user, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation" and out["hint"] == confirm.SCHEDULED_HINT
+    assert posts(fake) == []
+    async with app.state.session_factory() as session:
+        assert await confirm.release(
+            session,
+            app.state.cipher,
+            bot_id=bot.id,
+            task_id=run.id,
+            send=True,
+            ttl=confirm.scheduled_ttl(utcnow() + timedelta(hours=6), utcnow()),
+        )
+        await session.commit()
+    state = await batch(db_session)
+    assert state.expires_at is not None
+    assert timedelta(hours=5) < state.expires_at - utcnow() <= timedelta(hours=6)
+    card = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert card is not None and card.target == {"chat_id": "oc_private"}
+    run.status = "succeeded"
+    await db_session.commit()
+    pressed = await press(db_session, bot, run, state.id)
+    await run_click(db_session, db_engine, pressed)
+    assert await outcomes(db_session) == [
+        ("createDraft", "proposed"),
+        ("createDraft", "confirmed_ok"),
+    ]
+    assert "已完成" in str(
+        (
+            await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+        ).payload
+    )
+    assert await resumed(db_session) == []
+
+
+async def test_scheduled_run_without_a_private_chat_stages_nothing(
+    client, app, db_session, fake
+) -> None:
+    bot, user, _ = await turn(db_session, app)
+    run = await _scheduled_run(db_session, bot, user)
+    (out,) = await stage(client, app, run, user, draft("SKU-1"))
+    assert out["error"] == "confirmation_unavailable"
+
+
+def test_scheduled_card_lasts_until_the_next_run_within_bounds() -> None:
+    now = utcnow()
+    assert confirm.scheduled_ttl(now + timedelta(minutes=5), now) == confirm.TTL
+    assert confirm.scheduled_ttl(now + timedelta(days=7), now) == confirm.SCHEDULED_TTL_MAX
+    assert confirm.scheduled_ttl(None, now) == confirm.SCHEDULED_TTL_MAX

@@ -169,8 +169,18 @@ async def intercept(session: AsyncSession, ctx: TaskContext, intake: Intake) -> 
     return True
 
 
+SHARED_RUN_RULES = (
+    "\n\n# 创建者的飞书文档\n"
+    "这次定时执行以创建者本人的身份运行，可以用 coreman_feishu_personal 的 feishu_* 工具读写"
+    "创建者能访问的云文档、电子表格、多维表格和知识库：任务要求更新文档或表格时直接写，"
+    "不需要确认（飞书保留版本记录）。写之前先读出要改的部分，只改任务要求的范围；"
+    "写完读回核对。结果会发给创建者以外的人，只读任务点名的文档，"
+    "不要把与任务无关的文档内容写进结果。消息、邮件、日程等个人数据在这里不可用。"
+)
+
+
 def feishu_guidance(
-    row: FeishuPersonalGrant | None, base_url: str, *, scheduled: bool
+    row: FeishuPersonalGrant | None, base_url: str, *, scheduled: bool, shared: bool = False
 ) -> tuple[str, str]:
     """返回（规则, 本轮状态）。
 
@@ -180,6 +190,12 @@ def feishu_guidance(
     connected = row is not None and row.status == "connected" and bool(row.token_enc)
     if scheduled and not connected:
         return "", ""
+    if shared:
+        # 结果还发给别人的定时执行：只挂了文档类工具（`tools.SHARED_RUN_TOOLS`）。
+        return SHARED_RUN_RULES + "\n" + DATA_RULES, (
+            "- 本人飞书：本次定时任务以创建者本人的身份运行，结果还会发给别人，"
+            "只能用云文档、表格、多维表格与知识库工具。"
+        )
     manage = "授权管理：[我的飞书](" + base_url + "/my-feishu)。"
     connect = (
         ""

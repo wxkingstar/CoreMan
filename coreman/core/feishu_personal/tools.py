@@ -17,11 +17,23 @@ from coreman.core.feishu_personal import endpoints, inflow, service
 from coreman.core.feishu_personal.files import FileRelay
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.feishu_personal.toolbase import Arguments, Call, Page, Tool, bounded
-from coreman.core.feishu_personal.toolsets import ALL
+from coreman.core.feishu_personal.toolsets import ALL, docs
 
 TOOLS: dict[str, Tool] = {item.name: item for item in ALL}
 if len(TOOLS) != len(ALL):
     raise RuntimeError("duplicate personal tool name")
+# 结果还会发给别人的定时执行（`Scope.shared_run`）只能用这些：云文档、表格、多维表格与知识库。
+# 改分享权限、移动文件不在内：它们改的是谁能看到、东西在哪，飞书的版本记录找不回来。
+SHARED_RUN_TOOLS = frozenset(item.name for item in docs.TOOLS) - {
+    "feishu_share_document",
+    "feishu_move_file",
+}
+SHARED_RUN_ONLY = {
+    "error": "not_available_in_shared_run",
+    "hint": "This scheduled run also delivers its result to other people, so only Feishu "
+    "document, sheet, base and wiki tools are available. Do not read the owner's messages, "
+    "mail or calendar here.",
+}
 
 
 class Authorize(Arguments):
@@ -70,6 +82,7 @@ def definitions(
     owner_present: bool = True,
     level: str | None = None,
     scopes: Iterable[str] = (),
+    shared_run: bool = False,
 ) -> list[dict[str, Any]]:
     """`auth`: the authorization tools (private chat only).
 
@@ -88,6 +101,7 @@ def definitions(
         item.definition()
         for item in TOOLS.values()
         if endpoints.denied(endpoints.ENDPOINTS[item.endpoint], level, granted) is None
+        and (not shared_run or item.name in SHARED_RUN_TOOLS)
     ]
 
 
@@ -122,6 +136,8 @@ async def dispatch(
     item = TOOLS.get(name)
     if item is None:
         return {"error": "invalid_tool_or_arguments"}
+    if scope.shared_run and name not in SHARED_RUN_TOOLS:
+        return dict(SHARED_RUN_ONLY)
     try:
         args = item.args.model_validate(arguments)
     except ValidationError as exc:
