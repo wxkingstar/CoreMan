@@ -68,6 +68,7 @@ vi.mock('@/api/workTasks', () => ({
     markdown: vi.fn().mockResolvedValue('# T-7 查上周退货率\n\n- 状态：待开始\n'),
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
+    comment: vi.fn(),
     followup: vi.fn(),
     create: vi.fn(),
     stats: vi.fn().mockResolvedValue({
@@ -426,6 +427,44 @@ describe('WorkTasksView', () => {
     expect(workTasks.markdown).toHaveBeenCalledWith('T-7')
     expect(wrapper.find('[data-test="work-task-plain"]').text()).toContain('# T-7 查上周退货率')
     expect(wrapper.find('[data-test="work-task-detail"]').exists()).toBe(false)
+  })
+
+  it('puts the newest round of the history on top under the comment box, oldest-first inside a round', async () => {
+    const at = (m: number) => `2026-11-02T00:${String(m).padStart(2, '0')}:00Z`
+    const ev = (id: number, kind: string, actor_type: 'human' | 'bot', human_text: string, milestone = true) =>
+      ({ id, kind, actor_type, actor_name: actor_type === 'bot' ? '数据助手' : '李雷', human_text, agent_detail: {}, created_at: at(id), milestone })
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...base,
+      events: [
+        ev(1, 'created', 'human', '李雷建了任务'),
+        ev(2, 'started', 'bot', '数据助手开始处理', false),
+        ev(3, 'progress', 'bot', '第一轮进展'),
+        ev(4, 'waiting', 'bot', '等子任务', false),
+        ev(5, 'comment', 'human', '李雷：按金额再算一遍'),
+        ev(6, 'started', 'bot', '数据助手继续处理', false),
+        ev(7, 'progress', 'bot', '第二轮进展'),
+      ],
+    })
+    vi.mocked(workTasks.comment).mockResolvedValue(base)
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    const groups = wrapper.findAll('[data-test="event-group"]').map(g => g.text())
+    expect(groups).toHaveLength(2)
+    // 新的一轮在上面，叫它接着做的评论跟着这一轮、排在它做的事前面。
+    expect(groups[0]).toMatch(/按金额再算一遍[\s\S]*第二轮进展/)
+    expect(groups[1]).toMatch(/李雷建了任务[\s\S]*第一轮进展/)
+    expect(wrapper.find('.event.latest').text()).toContain('第二轮进展')
+    // 评论框在经过上面；⌘/Ctrl + Enter 直接发。
+    const html = wrapper.html()
+    expect(html.indexOf('data-test="comment-input"')).toBeLessThan(html.indexOf('data-test="work-task-timeline"'))
+    await wrapper.find('textarea[data-test="comment-input"], [data-test="comment-input"] textarea').setValue('补一句')
+    await wrapper.find('textarea[data-test="comment-input"], [data-test="comment-input"] textarea').trigger('keydown', { key: 'Enter', metaKey: true })
+    await flushPromises()
+    expect(workTasks.comment).toHaveBeenCalledWith('T-7', '补一句')
+    wrapper.unmount()
   })
 
   it('goes back to the list from a task opened by link', async () => {
