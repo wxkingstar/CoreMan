@@ -38,13 +38,18 @@ async function createLink() {
       name, workspace_root: root, team_id: null, visibility: 'all',
       options: { control_proxy: '', environment: 'auto', proxy: '', claude_path: '', codex_path: '', git_hosts: ['github.com'], max_concurrent: 10 },
     })
-    installCommand.value = created.command ?? ''
+    // 引导默认带 --replace：这台电脑装过 Runtime 时直接停止并备份旧的再重装，不再让人回终端改命令。
+    installCommand.value = withReplace(created.command ?? '')
     createdAt.value = Date.now()
   } catch (e) {
     ElMessage.error(errorMessage(e))
   } finally {
     creating.value = false
   }
+}
+
+function withReplace(command: string): string {
+  return command.replace(/\| sh$/, '| sh -s -- --replace')
 }
 
 async function copyCommand() {
@@ -111,6 +116,12 @@ async function copyCommand() {
         >
           {{ t('onboarding.runtime.copy') }}
         </el-button>
+        <p
+          class="hint"
+          data-test="replace-note"
+        >
+          {{ t('onboarding.runtime.replaceNote') }}
+        </p>
       </div>
       <p class="hint">
         {{ isMac ? t('onboarding.runtime.prereqMac') : t('onboarding.runtime.prereqLinux') }}

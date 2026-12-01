@@ -76,7 +76,8 @@ it('shows the install command after generating a link', async () => {
   await wrapper.get('[data-test="create-install-link"]').trigger('click')
   await flushPromises()
   expect(runtimeNodes.createLink).toHaveBeenCalledWith(expect.objectContaining({ workspace_root: '~/CoreMan', visibility: 'all' }))
-  expect(wrapper.get('[data-test="install-command"]').element).toHaveProperty('value', "curl -fsSL 'http://localhost:8080/x' | sh")
+  expect(wrapper.get('[data-test="install-command"]').element).toHaveProperty('value', "curl -fsSL 'http://localhost:8080/x' | sh -s -- --replace")
+  expect(wrapper.find('[data-test="replace-note"]').exists()).toBe(true)
   wrapper.unmount()
 })
 
