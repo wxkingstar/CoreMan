@@ -12,7 +12,7 @@ import pytest
 from coreman.admin_cli import mcp_install, remote
 from coreman.cli import main
 
-URL = "https://coreman.example.com/api/systems/mcp?token_env=SSO_TOKEN"
+URL = "https://coreman.example.com/api/systems/mcp"
 
 
 @pytest.fixture
@@ -84,12 +84,11 @@ def test_named_client_must_exist(env: dict) -> None:
     assert env["calls"] == []
 
 
-def test_dry_run_and_token_env(env: dict, capsys: pytest.CaptureFixture[str]) -> None:
+def test_dry_run(env: dict, capsys: pytest.CaptureFixture[str]) -> None:
     args = ["mcp", "install", "--server", "https://coreman.example.com"]
-    assert main([*args, "--client", "codex", "--token-env", "MY_PAT", "--dry-run"]) == 0
+    assert main([*args, "--client", "codex", "--dry-run"]) == 0
     assert env["calls"] == []
-    assert "token_env=MY_PAT" in capsys.readouterr().out
-    assert main([*args, "--token-env", "1bad"]) == 2
+    assert f"codex mcp add coreman_systems --url {URL}" in capsys.readouterr().out
 
 
 def test_server_from_login(env: dict) -> None:
@@ -124,7 +123,7 @@ def test_same_claude_address_is_left_alone_to_keep_its_login(env: dict) -> None:
 @pytest.mark.parametrize(
     ("scope", "url"),
     [
-        ("User config (available in all your projects)", URL.replace("SSO_TOKEN", "OLD")),
+        ("User config (available in all your projects)", URL + "?token_env=SSO_TOKEN"),
         ("Local config (private to you in this project)", URL),
     ],
 )
