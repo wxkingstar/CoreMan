@@ -594,6 +594,30 @@ async def open_group(
                 )
             except FeishuError as exc:
                 log.warning("work_task_group_tab_failed", code=exc.code)
+            # 群菜单：飞书群菜单只能放链接，平台动作（暂停、继续）在进展卡的按钮上。
+            base = tab_url.split("/work-tasks/", 1)[0]
+            items = [("任务页", tab_url), ("所有任务", f"{base}/work-tasks")]
+            try:
+                await client.call(
+                    "POST",
+                    f"/open-apis/im/v1/chats/{quote(chat_id, safe='')}/menu_tree",
+                    json={
+                        "menu_tree": {
+                            "chat_menu_top_levels": [
+                                {
+                                    "chat_menu_item": {
+                                        "action_type": "REDIRECT_LINK",
+                                        "redirect_link": {"common_url": url},
+                                        "name": name,
+                                    }
+                                }
+                                for name, url in items
+                            ]
+                        }
+                    },
+                )
+            except FeishuError as exc:
+                log.warning("work_task_group_menu_failed", code=exc.code)
         note = f"这些没拉进群，请在群里手动拉：{'、'.join(missed)}" if missed else ""
         return chat_id, note
     finally:

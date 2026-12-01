@@ -269,7 +269,10 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     assert start_event.chat_id == "oc_task_group" and start_event.chat_type == "group"
 
     # 先只带群主建群，再分批拉人、拉 AI 员工（每批最多 5 个机器人），拉不进的逐个列出。
-    create, users, first, second, tab = fake.calls
+    create, users, first, second, tab, menu = fake.calls
+    assert menu["path"] == "/open-apis/im/v1/chats/oc_task_group/menu_tree"
+    names = [m["chat_menu_item"]["name"] for m in menu["json"]["menu_tree"]["chat_menu_top_levels"]]
+    assert names == ["任务页", "所有任务"]
     assert tab["path"] == "/open-apis/im/v1/chats/oc_task_group/chat_tabs"
     assert tab["json"]["chat_tabs"][0]["tab_content"]["url"] == f"{BASE}/work-tasks/{row.code}"
     assert create["path"] == "/open-apis/im/v1/chats"
@@ -305,7 +308,7 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
         )
         == "expired"
     )
-    assert len(fake.calls) == 5
+    assert len(fake.calls) == 6
 
 
 async def test_members_feishu_refuses_are_named_and_the_rest_still_join(

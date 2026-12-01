@@ -1,0 +1,100 @@
+"""进展卡上的「暂停 / 继续推进」：能管这件事的人点了才算。
+
+暂停：停掉执行员工正在跑的那一轮，任务停在「已暂停」，巡检和子任务交回都不再叫醒它；
+继续推进：排一轮让执行员工接着做。调用方（`card_actions`）已核对卡片确实是我们发到这个群的。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bus import tasks
+from coreman.core.chat.dispatch import work_session_key
+from coreman.core.db.models import Bot, InboundEvent, Task, WorkTask
+from coreman.core.work_tasks import execute, progress, service
+from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
+from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.work_task_cards import clicker
+
+
+async def handle(
+    session: AsyncSession,
+    ctx: TaskContext,
+    bot: Bot,
+    inbound: InboundEvent,
+    action: dict[str, Any],
+) -> str:
+    verb = str(action.get("level") or "")
+    kind, _, raw = str(action.get("task_id") or "").partition(":")
+    if verb not in ("pause", "resume") or kind != "personal" or not raw.isdigit():
+        return "ignored"
+    if ctx.task.kind != "card_action" or inbound.kind != "card_action" or inbound.bot_id != bot.id:
+        return "ignored"
+    row = await session.get(WorkTask, int(raw), with_for_update=True)
+    user = await clicker(session, inbound)
+    if row is None or user is None or row.chat_id != inbound.chat_id:
+        return "ignored"
+    if not service.can_manage(row, user) or row.assignee_bot_id is None:
+        return "not_allowed"
+    if row.status not in ("todo", "in_progress", "waiting"):
+        return "expired"
+    if verb == "pause":
+        if progress.is_paused(row):
+            return "expired"
+        live = await session.scalars(
+            select(Task.id).where(
+                Task.bot_id == row.assignee_bot_id,
+                Task.session_key == work_session_key(row.code),
+                Task.status.in_(tasks.OPEN),
+            )
+        )
+        for turn_id in live:
+            await tasks.request_cancel(session, turn_id, "有人在进展卡上点了暂停")
+        row.status = "waiting"
+        row.waiting_on = {"kind": "paused", "human_text": f"{name_of(user)}暂停了"}
+        add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="human",
+            actor_id=str(user.id),
+            human_text=f"{name_of(user)}暂停了这件事",
+            detail={"paused": True},
+        )
+        result = "work_task_paused"
+    else:
+        if not progress.is_paused(row):
+            return "expired"
+        worker = await session.get(Bot, row.assignee_bot_id)
+        if worker is None:
+            return "ignored"
+        row.waiting_on = None
+        add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="human",
+            actor_id=str(user.id),
+            human_text=f"{name_of(user)}让这件事继续推进",
+            detail={"paused": False},
+        )
+        try:
+            async with session.begin_nested():
+                await execute.start(
+                    session,
+                    row,
+                    bot=worker,
+                    trigger="patrol",
+                    triggered_by={"resumed_by": str(user.id)},
+                    note=f"{name_of(user)}在进展卡上点了「继续推进」：看一下各件事的状态，接着往下推。",
+                    silent=row.requester_bot_id is not None or progress.group_root(row),
+                )
+        except WorkTaskError:
+            row.waiting_on = {"kind": "paused", "human_text": "没能继续，请再点一次"}
+            return "work_task_resume_failed"
+        result = "work_task_resumed"
+    await progress.refresh(session, row, base_url=ctx.public_base_url)
+    return result

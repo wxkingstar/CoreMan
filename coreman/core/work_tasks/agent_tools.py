@@ -31,6 +31,7 @@ from coreman.core.work_tasks import (
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
+    FORWARD,
     SUMMARY_MAX,
     TITLE_MAX,
     WorkTaskError,
@@ -770,6 +771,7 @@ async def ask_human(
     if not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
+    child.ask["options"].append(dict(FORWARD))
     add_event(
         session,
         child,
