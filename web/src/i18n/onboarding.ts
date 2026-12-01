@@ -64,7 +64,7 @@ export const onboardingZh = {
     logs: '查看对话记录',
     sending: 'AI 已经回复，正在发到聊天里…',
     deliveryFailed: 'AI 已经回复，但发到聊天里失败了：{reason}',
-    tokenDenied: '飞书拒绝给这个应用签发访问令牌（21001），所以发不出消息。最常见的原因是扫码建应用时用的是个人账号（例如豆包账号），不属于任何企业；请在飞书里切换到企业账号，再重新创建这个 AI 员工。',
+    tokenDenied: '飞书拒绝给这个应用签发访问令牌（21001），所以发不出消息。最常见的原因是扫码建应用时用的是个人账号（例如豆包账号），不属于任何企业；请在飞书里切换到企业账号，再重新创建这个 AI 员工；还没有企业的话，可以在飞书里免费创建一个企业（团队）。',
   },
   finish: {
     title: '已经可以在聊天里使用了',
@@ -142,7 +142,7 @@ export const onboardingEn: typeof onboardingZh = {
     logs: 'View chat logs',
     sending: 'The AI has replied; sending it to the chat…',
     deliveryFailed: 'The AI replied, but sending it to the chat failed: {reason}',
-    tokenDenied: 'Feishu refused to issue an access token to this app (21001), so no message can be sent. Most often the app was created by scanning with a personal account (such as a Doubao account) that belongs to no organization. Switch to an organization account in Feishu and create this AI employee again.',
+    tokenDenied: 'Feishu refused to issue an access token to this app (21001), so no message can be sent. Most often the app was created by scanning with a personal account (such as a Doubao account) that belongs to no organization. Switch to an organization account in Feishu and create this AI employee again. If you have no organization yet, create one for free in Feishu (a team works).',
   },
   finish: {
     title: 'You can now use it in chat',
@@ -220,7 +220,7 @@ export const onboardingJa: typeof onboardingZh = {
     logs: '会話ログを見る',
     sending: 'AI は返信しました。チャットに送信しています…',
     deliveryFailed: 'AI は返信しましたが、チャットへの送信に失敗しました：{reason}',
-    tokenDenied: 'Feishu がこのアプリへのアクセストークン発行を拒否しました（21001）。そのためメッセージを送れません。多くの場合、どの組織にも属さない個人アカウント（Doubao アカウントなど）でスキャンしてアプリを作成したことが原因です。Feishu で組織のアカウントに切り替えて、この AI 従業員をもう一度作成してください。',
+    tokenDenied: 'Feishu がこのアプリへのアクセストークン発行を拒否しました（21001）。そのためメッセージを送れません。多くの場合、どの組織にも属さない個人アカウント（Doubao アカウントなど）でスキャンしてアプリを作成したことが原因です。Feishu で組織のアカウントに切り替えて、この AI 従業員をもう一度作成してください。組織がまだない場合は、Feishu で組織（チーム）を無料で作成できます。',
   },
   finish: {
     title: 'チャットで使えるようになりました',
