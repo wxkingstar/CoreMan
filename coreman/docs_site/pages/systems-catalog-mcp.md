@@ -11,7 +11,7 @@ CoreMan 登记了公司各业务系统的 OpenAPI 描述，并整理成分层的
 ## 快速开始（Claude Code）
 
 ```bash
-claude mcp add --transport http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
+claude mcp add --transport http -s user coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
 ```
 
 然后在 Claude Code 里执行 `/mcp`，选 `coreman-systems`，在打开的浏览器里登录 CoreMan 并点「允许」。之后直接对 Claude Code 说要查什么、做什么，例如「查一下库存系统有哪些和出库单相关的操作」。直连系统还要按第 1 节准备令牌；本机还装了 Codex、OpenCode、Antigravity 的，可以用 `coreman mcp install` 一次全装上，见第 3 节。想在终端里管理 AI 员工等，用 [命令行 coreman](coreman-cli.md)。
@@ -58,7 +58,7 @@ coreman mcp install --server {{COREMAN_BASE_URL}}
 ### Claude Code
 
 ```bash
-claude mcp add --transport http coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
+claude mcp add --transport http -s user coreman-systems '{{COREMAN_BASE_URL}}/api/systems/mcp?token_env=SSO_TOKEN'
 ```
 
 然后在 Claude Code 里执行 `/mcp`，选 `coreman-systems` 完成登录。
