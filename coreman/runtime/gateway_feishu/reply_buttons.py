@@ -102,6 +102,9 @@ Outcome = Literal[
     "background_stop_late",
     # 建议追问超过有效期。
     "reply_expired",
+    # 任务提问卡：已收下；这张卡已经认不出来（换成了新卡、记录对不上），点了不会生效。
+    "work_task_answer",
+    "card_stale",
 ]
 _BUSY_KEYS = frozenset(
     {
@@ -240,7 +243,26 @@ def _card_click(message: InboundMessage) -> Outcome | None:
         return "choice_other" if CHOICE_OTHER in picked else "choice_submit"
     if key == SWITCH_SUBMIT:
         return next((SWITCH_OPTIONS[p] for p in picked if p in SWITCH_OPTIONS), None)
+    if key in WORK_TASK_ASK_EVENTS:
+        return "work_task_answer"
     return None
+
+
+async def _card_known(session: AsyncSession, bot_id: uuid.UUID, message: InboundMessage) -> bool:
+    """点的这张卡在出站记录里认得出来（worker 按同样的条件核对，认不出就不处理）。"""
+    task_id = str((message.card_action or {}).get("task_id") or "")
+    mid = str(message.reply_context.get("message_id") or "")
+    found = await session.scalar(
+        select(OutboxItem.id)
+        .where(
+            OutboxItem.bot_id == bot_id,
+            OutboxItem.status == "sent",
+            OutboxItem.payload["_feishu_message_id"].astext == mid,
+            OutboxItem.payload["card"]["task_id"].astext == task_id,
+        )
+        .limit(1)
+    )
+    return bool(mid) and found is not None
 
 
 # 只有发起人能点的确认卡：按钮 value 的 task_id 是 `personal:<发起那条消息的任务>`；
@@ -342,6 +364,13 @@ async def admit(
     if _not_asked(message):
         # 群里的任务提问卡只有被问的人（和代表人）能回答：别人点了不入队，卡片也不动。
         return "not_asked"
+    if (
+        message.kind == "card_action"
+        and (message.card_action or {}).get("event_key") in WORK_TASK_ASK_EVENTS
+        and not await _card_known(session, bot.id, message)
+    ):
+        # 认不出的任务提问卡：worker 也会丢掉，不入队，提示他去任务页或最新的卡片上点。
+        return "card_stale"
     task = await enqueue_inbound(session, bot, message, lease_generation=lease_generation)
     if not is_reply_click(message):
         outcome = (

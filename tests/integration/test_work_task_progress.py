@@ -19,9 +19,11 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.core.work_tasks import agent_tools, cards, due, flow, progress, service, view
 from coreman.runtime.gateway_feishu import reply_buttons
+from coreman.runtime.gateway_feishu.channel import card_toast
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
 from tests.integration.worker_helpers import seed_bot
@@ -445,6 +447,52 @@ async def test_a_buried_card_moves_to_the_bottom_when_something_real_changes(db_
     await _finish(db_session, other, "仓储侧已上线测试环境")
     again = await _progress_items(db_session, root)
     assert len(again) == len(items) and "**已完成（2）**" in _blocks(again[-2])[-1]
+
+
+async def test_a_card_sent_while_refreshing_keeps_its_message_id(db_session, db_engine):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
+    (card,) = await _progress_items(db_session, root)
+    assert card.status == "pending"
+
+    # 网关在另一个连接上把它发了出去、记下消息 id；这边手里还是发送前读到的那份。
+    async with make_session_factory(db_engine)() as gateway:
+        sent = await gateway.get(OutboxItem, card.id)
+        assert sent is not None
+        sent.status, sent.sent_at = "sent", datetime.now(UTC)
+        sent.payload = {**sent.payload, "_feishu_message_id": "om_card"}
+        await gateway.commit()
+
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "仓储侧开发"))
+    first, update = await _progress_items(db_session, root)
+    assert first.payload["_feishu_message_id"] == "om_card"
+    assert update.kind == "card_update" and update.target["message_id"] == "om_card"
+
+
+async def test_gateway_only_admits_clicks_on_cards_it_can_find(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+
+    def click(message_id: str) -> InboundMessage:
+        return InboundMessage(
+            platform="feishu",
+            bot_id=lead.id,
+            kind="card_action",
+            chat_type="group",
+            chat_id=GROUP,
+            sender=Sender(platform_user_id="ou_alice"),
+            message_id="action:evt",
+            card_action={"task_id": f"personal:{root.id}", "event_key": cards.PROGRESS_EVENT},
+            reply_context={"chat_id": GROUP, "message_id": message_id},
+        )
+
+    assert reply_buttons._card_click(click("om_card")) == "work_task_answer"
+    assert await reply_buttons._card_known(db_session, lead.id, click("om_card"))
+    # 换成了新卡、记录里对不上的旧卡：worker 也认不出，网关当场说卡片已失效。
+    assert not await reply_buttons._card_known(db_session, lead.id, click("om_other"))
+    assert card_toast("card_stale")["type"] == "warning"
 
 
 async def test_tasks_not_started_in_a_group_get_no_progress_card(db_session):
