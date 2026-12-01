@@ -75,7 +75,11 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             private=private,
             assistant=is_assistant(bot),
             dispatcher=group_create.is_dispatcher(bot),
-        ) + (agent_tools.definitions() if current else [])
+        ) + (
+            agent_tools.definitions(group_lead=group_create.can_add(current, bot))
+            if current
+            else []
+        )
         result = {} if method == "ping" else {"tools": listed}
     elif method == "tools/call":
         if (
@@ -96,6 +100,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                     arguments,
                     chat_task_id=task.id,
                     base_url=request.app.state.settings.public_base_url,
+                    cipher=request.app.state.cipher,
                 )
                 if current is not None
                 else {"error": "not_in_task", "stop": True, "message": "这一轮不在做任务"}
