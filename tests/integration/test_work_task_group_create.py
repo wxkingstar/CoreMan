@@ -23,7 +23,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.platforms.feishu import FeishuError
-from coreman.core.work_tasks import chat_create, group_create, tools
+from coreman.core.work_tasks import agent_tools, chat_create, group_create, tools
 from coreman.runtime.worker import work_task_create_cards
 from tests.integration.worker_helpers import seed_bot
 
@@ -398,3 +398,55 @@ async def test_add_without_scope_says_which_permission(db_session, monkeypatch: 
     updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
     done = json.dumps(updated.payload["card"], ensure_ascii=False)
     assert "员工e0、员工e1（我的飞书应用缺少应用身份的「添加、移除群成员」权限" in done
+
+
+async def test_lead_pulls_people_into_the_task_group(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    carol = await _person(db_session, "carol")
+    await db_session.commit()
+    fake = FakeFeishu(missed={"invalid_id_list": ["cli_e1"]})
+    monkeypatch.setattr(group_create, "make_client", fake)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    await tools.invoke(db_session, cap, lead, "create_task_group", _args(staff, [bob]))
+    await db_session.commit()
+    state = await db_session.scalar(select(InteractionState))
+    selected = {"bots": [], "people": []}
+    await _click(
+        db_session, lead, cipher, turn, state.id, user="alice", verb="confirm", selected=selected
+    )
+    row = await db_session.scalar(select(WorkTask))
+    assert "add_to_group" in {t["name"] for t in agent_tools.definitions(group_lead=True)}
+    assert "add_to_group" not in {t["name"] for t in agent_tools.definitions()}
+    fake.calls.clear()
+
+    ids = [str(carol.id), str(staff[0].id), str(staff[1].id), str(lead.id)]
+    result = await agent_tools.invoke(
+        db_session,
+        row,
+        lead,
+        "add_to_group",
+        {"ids": ids},
+        chat_task_id=turn.id,
+        base_url=BASE,
+        cipher=cipher,
+    )
+    assert result["ok"] and result["added"] == ["carol", "员工e0"]
+    assert result["missed"] == ["员工e1（不在可用范围、已离职或应用没启用）"]
+    users, bots = fake.calls
+    assert users["path"] == "/open-apis/im/v1/chats/oc_task_group/members"
+    assert users["json"] == {"id_list": ["ou_carol"]}
+    assert bots["json"] == {"id_list": ["cli_e0", "cli_e1"]}
+
+    # 不是牵头的调度员：拉不了。
+    other = staff[0]
+    refused = await agent_tools.invoke(
+        db_session,
+        row,
+        other,
+        "add_to_group",
+        {"ids": [str(carol.id)]},
+        chat_task_id=turn.id,
+        base_url=BASE,
+        cipher=cipher,
+    )
+    assert refused["error"] == "refused"

@@ -14,11 +14,14 @@ from typing import Any
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.api_tasks.service import allowed_to_use
+from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
+from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import is_lead
+from coreman.core.crypto import Cipher
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
-from coreman.core.work_tasks import cards, execute, progress
+from coreman.core.work_tasks import cards, execute, group_create, progress
+from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
     SUMMARY_MAX,
@@ -46,6 +49,9 @@ WHY_MAX = 40
 LINE_MAX = 80
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
+ADD_MAX = 20
+# 只给牵头、而且这件事有群的调度员。
+GROUP_TOOLS = frozenset({"add_to_group"})
 
 TASK_POLICY = """
 # Working on a task
@@ -181,6 +187,11 @@ DESCRIPTIONS = {
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做。"
         "没有在等的子任务或问题时会失败，这时直接交付。"
     ),
+    "add_to_group": (
+        "把同事或 AI 员工拉进这件事的群：ids 是 find_assignees 返回的 id（同事要带 query 查）。"
+        "要在群里和人沟通、问人或派活前，先把他拉进群，不要私聊；已经在群里的不用拉。"
+        "返回拉进来的和没拉进来的（带原因），没拉进来的在群里说一句，请群主手动拉。"
+    ),
     "report_stuck": (
         f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
@@ -263,6 +274,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "additionalProperties": False,
     },
     "wait_for": {"type": "object", "properties": {}, "additionalProperties": False},
+    "add_to_group": {
+        "type": "object",
+        "properties": {"ids": {"type": "array", "items": _STR, "maxItems": ADD_MAX}},
+        "required": ["ids"],
+        "additionalProperties": False,
+    },
     "report_stuck": {
         "type": "object",
         "properties": {
@@ -281,10 +298,11 @@ class Invalid(Exception):
     """参数不合规：员工改了能重交（stop=false）。"""
 
 
-def definitions() -> list[dict[str, Any]]:
+def definitions(*, group_lead: bool = False) -> list[dict[str, Any]]:
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
+        if group_lead or name not in GROUP_TOOLS
     ]
 
 
@@ -809,6 +827,67 @@ async def report_stuck(
     }
 
 
+async def add_to_group(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], cipher: Cipher | None
+) -> dict[str, Any]:
+    if cipher is None or not group_create.can_add(row, me):
+        raise WorkTaskError(409, "只有牵头这件事的调度员能往这件事的群里拉人")
+    raw = args.get("ids")
+    if not isinstance(raw, list) or not raw or not all(isinstance(i, str) for i in raw):
+        raise Invalid("ids 要是 find_assignees 返回的 id 列表")
+    if len(raw) > ADD_MAX:
+        raise Invalid(f"ids 一次最多 {ADD_MAX} 个")
+    principal = await session.get(User, row.principal_user_id)
+    if principal is None:
+        raise WorkTaskError(409, "找不到这件事的代表人")
+    people: list[tuple[str, str]] = []
+    bots: list[tuple[str, str]] = []
+    for item in dict.fromkeys(raw):
+        try:
+            member_id = uuid.UUID(item)
+        except ValueError:
+            raise Invalid(f"{item} 不是 find_assignees 返回的 id") from None
+        if member_id == me.id:
+            continue
+        if await session.get(Bot, member_id) is not None:
+            try:
+                bot = await task_service.usable_bot(session, member_id, principal.id)
+                bots.append((credentials(bot, cipher)["app_id"], bot.name))
+            except (WorkTaskError, ValueError) as exc:
+                reason = exc.message if isinstance(exc, WorkTaskError) else str(exc)
+                raise Invalid(f"{reason}；去掉这位再试") from None
+            continue
+        try:
+            person = await task_service.active_user(session, member_id)
+        except WorkTaskError as exc:
+            raise Invalid(f"{exc.message}；去掉这位再试") from None
+        pid = await feishu_user_id(session, person.id)
+        if not pid:
+            raise Invalid(f"{name_of(person)}没有飞书身份，拉不进群；去掉这位再试")
+        people.append((pid, name_of(person)))
+    if not people and not bots:
+        raise Invalid("ids 里没有要拉的人")
+    missed = await group_create.add_members(me, cipher, row.chat_id or "", people=people, bots=bots)
+    names = [n for _, n in people + bots]
+    added = [n for n in names if not any(m.startswith(n) for m in missed)]
+    if added:
+        add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="bot",
+            actor_id=str(me.id),
+            human_text=clip(f"拉进群：{'、'.join(added)}", 200),
+            detail={"added": added, "missed": missed},
+        )
+    return {
+        "ok": True,
+        "added": added,
+        "missed": missed,
+        "next": "在群里说一句谁进群了、各自负责什么；没拉进来的请群主手动拉",
+    }
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -818,6 +897,7 @@ async def invoke(
     *,
     chat_task_id: int,
     base_url: str,
+    cipher: Cipher | None = None,
 ) -> dict[str, Any]:
     try:
         async with session.begin_nested():
@@ -841,6 +921,8 @@ async def invoke(
                 return await handoff_task(session, row, me, args)
             if name == "report_stuck":
                 return await report_stuck(session, row, me, args, chat_task_id)
+            if name == "add_to_group":
+                return await add_to_group(session, row, me, args, cipher)
             if name == "wait_for":
                 waited = await wait_for(session, row, me)
                 await progress.refresh(session, row, base_url=base_url)

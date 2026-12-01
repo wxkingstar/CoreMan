@@ -491,6 +491,32 @@ async def _add(
     return missed
 
 
+def can_add(row: WorkTask, bot: Bot) -> bool:
+    """牵头这件事、而且这件事有群的调度员，才能往群里拉人。"""
+    return is_dispatcher(bot) and row.dispatcher_bot_id == bot.id and bool(row.chat_id)
+
+
+async def add_members(
+    dispatcher: Bot,
+    cipher: Cipher,
+    chat_id: str,
+    *,
+    people: list[tuple[str, str]],
+    bots: list[tuple[str, str]],
+) -> list[str]:
+    """以调度员的应用身份把人和 AI 员工拉进已有的群，返回没拉进来的「名字（原因）」。"""
+    try:
+        config = credentials(dispatcher, cipher)
+    except ValueError as exc:
+        raise WorkTaskError(409, str(exc)) from None
+    client = make_client(config["app_id"], config["app_secret"])
+    try:
+        missed = await _add(client, chat_id, "user_id", people, PEOPLE_BATCH)
+        return missed + await _add(client, chat_id, "app_id", bots, BOT_BATCH)
+    finally:
+        await client.aclose()
+
+
 async def open_group(
     dispatcher: Bot,
     cipher: Cipher,
