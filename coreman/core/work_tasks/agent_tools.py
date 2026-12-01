@@ -20,7 +20,14 @@ from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
-from coreman.core.work_tasks import cards, execute, group_create, group_manage, progress
+from coreman.core.work_tasks import (
+    cards,
+    delivery,
+    execute,
+    group_create,
+    group_manage,
+    progress,
+)
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
@@ -166,6 +173,14 @@ DESCRIPTIONS = {
         "不能派给自己或链上已有的 AI 员工；"
         f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
     ),
+    "record_stage": (
+        "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
+        "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接）、"
+        "testing（测试环境验证）、merge_approved（批准合并）、"
+        "merged（已合并）、release_approved（批准发布）、released（已上线）。"
+        "批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事；"
+        "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
+    ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
@@ -196,7 +211,8 @@ DESCRIPTIONS = {
         "只能转给 AI 员工，而且要等所有子任务和问题都有结果。"
     ),
     "wait_for": (
-        "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做。"
+        "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
+        "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
         "没有在等的子任务或问题时会失败，这时直接交付。"
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘，check_in_minutes"
         "（15～240，默认 30）定下次多久后再看。"
@@ -276,6 +292,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "due_at": {"type": "string", "description": "ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
+            "on_behalf_of": {
+                "type": "string",
+                "description": "以谁的身份做：在这件事里回答过问题的同事 id，可选",
+            },
         },
         "required": ["title", "brief", "assignee"],
         "additionalProperties": False,
@@ -299,6 +319,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "human_text": _STR,
             "plan": {"type": "array", "items": _STR},
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
+            "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
         },
         "required": ["detail"],
         "additionalProperties": False,
@@ -332,7 +353,22 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "wait_for": {
         "type": "object",
-        "properties": {"check_in_minutes": {"type": "integer", "minimum": 15, "maximum": 240}},
+        "properties": {
+            "check_in_minutes": {"type": "integer", "minimum": 15, "maximum": 240},
+            "wake_on": {"type": "string", "enum": ["all", "any"]},
+        },
+        "additionalProperties": False,
+    },
+    "record_stage": {
+        "type": "object",
+        "properties": {
+            "stage": {"type": "string", "enum": list(delivery.STAGES)},
+            "url": _STR,
+            "version": _STR,
+            "approver_id": _STR,
+            "note": _STR,
+        },
+        "required": ["stage"],
         "additionalProperties": False,
     },
     "restart_task": {
@@ -464,7 +500,13 @@ async def _chain_bots(session: AsyncSession, row: WorkTask) -> set[uuid.UUID]:
 
 
 async def _target_bot(
-    session: AsyncSession, row: WorkTask, me: Bot, raw: Any, *, label: str
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    raw: Any,
+    *,
+    label: str,
+    principal: uuid.UUID | None = None,
 ) -> Bot:
     bot = await session.get(Bot, _uuid(raw, label))
     if bot is None or not bot.enabled or bot.platform != "feishu" or is_assistant(bot):
@@ -473,9 +515,8 @@ async def _target_bot(
         raise Invalid(f"「{bot.name}」已经在这条任务链上，不能再派给它（会转圈）")
     if not bot.accept_bot_help:
         raise Invalid(f"「{bot.name}」没有开启接受其他 AI 员工的协作")
-    if row.principal_user_id is None or not await allowed_to_use(
-        session, bot, row.principal_user_id
-    ):
+    who = principal or row.principal_user_id
+    if who is None or not await allowed_to_use(session, bot, who):
         raise Invalid(f"代表人不在「{bot.name}」的可用名单里")
     return bot
 
@@ -586,9 +627,24 @@ async def create_task(
             raise Invalid("due_at 要是 ISO 8601 时间") from None
     await _check_room(session, row)
     child = _child(row, me, title=title, summary=summary, brief=brief)
+    if args.get("on_behalf_of"):
+        approved = await delivery.approver(
+            session, await delivery.root_of(session, row), args["on_behalf_of"]
+        )
+        if approved is None:
+            raise Invalid("on_behalf_of 要是在这件事里用 ask_human 问过、而且回答了的同事")
+        # 谁拍板就以谁的身份做（例如同意合并、发布的技术负责人）。
+        child.principal_user_id = approved.id
     child.due_at = due_at
     if kind == "bot":
-        bot = await _target_bot(session, row, me, target.get("id"), label="assignee.id")
+        bot = await _target_bot(
+            session,
+            row,
+            me,
+            target.get("id"),
+            label="assignee.id",
+            principal=child.principal_user_id,
+        )
         child.assignee_bot_id, child.start_mode = bot.id, "auto"
         session.add(child)
         await session.flush()
@@ -771,6 +827,16 @@ async def update_task(
         if kind not in ("operation", "development"):
             raise Invalid("goal_kind 要是 operation 或 development")
         row.goal_kind = kind
+    if args.get("due_at") is not None:
+        if not is_lead(row) or row.parent_id is not None:
+            raise Invalid("due_at 只有牵头的调度员在顶层任务上能定")
+        try:
+            due = datetime.fromisoformat(str(args["due_at"]))
+        except ValueError:
+            raise Invalid("due_at 要是 ISO 8601 时间") from None
+        if due.tzinfo is None:
+            raise Invalid("due_at 要带时区，例如 2026-12-05T18:00:00+08:00")
+        row.due_at = due
     if steps is not None:
         # 群里清单最后那几行「还没开始的步骤」：每次给完整的剩余步骤，以最新一次为准。
         add_event(
@@ -804,6 +870,16 @@ async def submit_result(
         url = str(item.get("url") or "").strip()
         if title and url.startswith(("https://", "http://")):
             artifacts.append({"title": title, "url": url[:2000]})
+    if (
+        is_lead(row)
+        and row.parent_id is None
+        and row.goal_kind == "development"
+        and not delivery.released(row)
+    ):
+        raise Invalid(
+            "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人，拍板后让做 PR 的 AI 员工"
+            "以拍板人身份合并、发布，拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
+        )
     if progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
         open_asks = [q for q in await progress.pending_asks(session, row) if q.id != row.id]
@@ -904,6 +980,11 @@ async def wait_for(
         if not isinstance(minutes, int) or not 15 <= minutes <= 240:
             raise Invalid("check_in_minutes 要是 15～240 的整数")
         row.waiting_on["check_in_minutes"] = minutes
+    wake_on = (args or {}).get("wake_on")
+    if wake_on is not None:
+        if wake_on not in ("all", "any"):
+            raise Invalid("wake_on 要是 all 或 any")
+        row.waiting_on["wake_on"] = wake_on
     add_event(
         session,
         row,
@@ -1164,6 +1245,15 @@ async def invoke(
                 return await report_stuck(session, row, me, args, chat_task_id)
             if name == "add_to_group":
                 return await add_to_group(session, row, me, args, cipher)
+            if name == "record_stage":
+                try:
+                    staged = await delivery.record(session, row, me, args)
+                except WorkTaskError as exc:
+                    if exc.status == 422:
+                        raise Invalid(exc.message) from None
+                    raise
+                await progress.refresh(session, row, base_url=base_url)
+                return staged
             if name in ("restart_task", "cancel_task"):
                 fixed = await (restart_task if name == "restart_task" else cancel_task)(
                     session, row, me, args

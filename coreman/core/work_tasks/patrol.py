@@ -30,6 +30,7 @@ IDLE_AFTER = timedelta(minutes=10)
 # 一轮最多叫醒几件，别一下子把调度员的队排满。
 BATCH = 20
 NOTE_LIMIT = 6000
+OVERDUE_HEAD = "这一轮是平台巡检：已经过了截止时间"
 
 
 def check_in(row: WorkTask) -> timedelta:
@@ -98,6 +99,13 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> str | No
     """要不要叫醒牵头的调度员：要的话返回给它的说明，不要返回 None。"""
     if await _running(session, row):
         return None
+    if row.due_at is not None and now >= row.due_at and not await _overdue_told(session, row):
+        # 过了截止只叫一次，不管球在谁手里。
+        return (
+            f"{OVERDUE_HEAD}（{row.due_at.isoformat()}），{row.code} 还没完成。"
+            "看一下差在哪：能加快的加快，需要人的在群里说明情况；目标或截止要改的用 update_task"
+            " 改 due_at 并在群里讲清楚原因。"
+        )
     patrolled = await session.scalar(
         select(func.max(WorkTaskEvent.created_at)).where(
             WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == KIND
@@ -200,8 +208,22 @@ async def tick(session: AsyncSession, now: datetime) -> int:
     return woke
 
 
+async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == KIND,
+            WorkTaskEvent.agent_detail["overdue"].astext == "true",
+            WorkTaskEvent.created_at >= row.due_at,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 def _record(session: AsyncSession, row: WorkTask, note: str) -> None:
-    detail: dict[str, Any] = {"note": note[:NOTE_LIMIT]}
+    detail: dict[str, Any] = {"note": note[:NOTE_LIMIT], "overdue": note.startswith(OVERDUE_HEAD)}
     add_event(
         session,
         row,

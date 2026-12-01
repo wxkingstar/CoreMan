@@ -153,6 +153,8 @@ class WorkTask(Base):
     ask: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     priority: Mapped[str] = mapped_column(Text, server_default=text("'normal'"))
     goal_kind: Mapped[str | None] = mapped_column(Text)
+    # 开发类：走到哪一步、PR / 发布链接、线上版本号、拍板人与经过（work_tasks.delivery）。
+    delivery: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # auto：发起时就有人在等结果，交出去就开工；manual：人派给 AI 员工的，等人叫它或定时领取。
     start_mode: Mapped[str] = mapped_column(Text, server_default=text("'auto'"))
