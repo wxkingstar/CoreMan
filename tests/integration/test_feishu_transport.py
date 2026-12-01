@@ -2441,3 +2441,63 @@ async def test_background_panel_rides_on_the_final_card_and_refreshes_in_place(
         if method == "PATCH" and path.endswith("/elements/thinking_panel")
     ]
     assert headings[-1] == "✅ 后台全部完成"
+
+
+async def test_platform_refusal_of_a_reply_is_logged_once_with_its_code(db_session, db_engine):
+    # 飞书拒发令牌（21001）时回复发不出去：以前只记在投递行上、日志里什么都没有，
+    # 没人知道为什么没回复。
+    from structlog.testing import capture_logs
+
+    bot, row, generation = await seed(db_session)
+    factory = make_session_factory(db_engine)
+
+    class Refused(FakeAPI):
+        async def call(self, method, path, **kwargs):
+            if "/cardkit/" in path:
+                raise FeishuError(21001)
+            return await super().call(method, path, **kwargs)
+
+    transport = FeishuTransport(
+        factory, Refused(), bot_id=bot.id, instance_id="old", generation=generation
+    )
+    with capture_logs() as logs:
+        await transport.round()
+        async with factory() as session:
+            await session.execute(
+                sa_update(FeishuDelivery)
+                .where(FeishuDelivery.task_id == row.task_id)
+                .values(retry_at=None)
+            )
+            await session.commit()
+        await transport.round()
+    async with factory() as session:
+        delivery = await session.get(FeishuDelivery, row.task_id)
+        assert delivery.failures == 2 and "21001" in delivery.last_error
+    pushed = [e for e in logs if e["event"] == "feishu_push_failed"]
+    assert len(pushed) == 1 and pushed[0]["code"] == 21001 and pushed[0]["task_id"] == row.task_id
+
+
+async def test_final_outbox_platform_rejection_is_logged(db_session, db_engine):
+    from structlog.testing import capture_logs
+
+    bot, row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), FakeAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    async with factory() as session:
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key="notify",
+            target={"chat_id": "oc1"},
+            payload={"markdown": "notice"},
+        )
+        await session.commit()
+    api.failure = 230013
+    with capture_logs() as logs:
+        await transport.consume_one()
+    failed = [e for e in logs if e["event"] == "feishu_outbox_failed"]
+    assert len(failed) == 1 and failed[0]["code"] == 230013

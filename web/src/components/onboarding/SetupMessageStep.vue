@@ -16,6 +16,10 @@ const failedReason = computed(() => {
   if (props.done || !last || !FAILED.has(last.status)) return ''
   return last.error_message ?? last.error_code ?? last.status
 })
+// 回复做完了但还没送到聊天里：飞书要另调开放接口发卡片，被拒（例如 21001 不发令牌）时用户收不到。
+const delivery = computed(() => (props.done ? null : props.last?.delivery ?? null))
+const deliveryFailed = computed(() => (delivery.value?.state === 'failed' ? delivery.value.error ?? '' : null))
+const tokenDenied = computed(() => (deliveryFailed.value ?? '').includes('21001'))
 const noMessage = computed(() => !props.done && !props.last && botDoneAt.value !== null && props.now - botDoneAt.value > FIVE_MINUTES)
 </script>
 
@@ -39,7 +43,25 @@ const noMessage = computed(() => !props.done && !props.last && botDoneAt.value !
         {{ t('onboarding.message.sample') }}
       </blockquote>
       <el-alert
-        v-if="failedReason"
+        v-if="deliveryFailed !== null"
+        type="error"
+        :closable="false"
+        data-test="delivery-failed"
+        :title="t('onboarding.message.deliveryFailed', { reason: deliveryFailed || '-' })"
+      >
+        <p v-if="tokenDenied">
+          {{ t('onboarding.message.tokenDenied') }}
+        </p>
+      </el-alert>
+      <p
+        v-else-if="delivery?.state === 'sending'"
+        class="muted"
+        data-test="delivery-sending"
+      >
+        {{ t('onboarding.message.sending') }}
+      </p>
+      <el-alert
+        v-else-if="failedReason"
         type="error"
         :closable="false"
         :title="t('onboarding.message.failed', { reason: failedReason })"

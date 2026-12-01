@@ -62,6 +62,9 @@ export const onboardingZh = {
     failed: '这一轮没有成功：{reason}',
     noMessage: '还没有收到消息。飞书请确认你在应用的可用范围内；企业微信请确认机器人的使用模式。',
     logs: '查看对话记录',
+    sending: 'AI 已经回复，正在发到聊天里…',
+    deliveryFailed: 'AI 已经回复，但发到聊天里失败了：{reason}',
+    tokenDenied: '飞书拒绝给这个应用签发访问令牌（21001），所以发不出消息。常见原因是企业在飞书管理后台设置了 API 调用的 IP 白名单，而这台电脑的出口 IP 不在名单里；请管理员加上白名单，或把 CoreMan 部署到已在名单里的服务器。',
   },
   finish: {
     title: '已经可以在聊天里使用了',
@@ -137,6 +140,9 @@ export const onboardingEn: typeof onboardingZh = {
     failed: 'This turn did not succeed: {reason}',
     noMessage: 'No message yet. In Feishu, make sure you are within the app\'s availability; in WeCom, check the bot\'s usage mode.',
     logs: 'View chat logs',
+    sending: 'The AI has replied; sending it to the chat…',
+    deliveryFailed: 'The AI replied, but sending it to the chat failed: {reason}',
+    tokenDenied: 'Feishu refused to issue an access token to this app (21001), so no message can be sent. This usually means the organization set an IP allowlist for API calls in the Feishu admin console and this computer\'s outbound IP is not on it. Ask an admin to add it, or deploy CoreMan on a server that is already allowed.',
   },
   finish: {
     title: 'You can now use it in chat',
@@ -212,6 +218,9 @@ export const onboardingJa: typeof onboardingZh = {
     failed: '今回のやり取りは成功しませんでした：{reason}',
     noMessage: 'まだメッセージが届いていません。Feishu ではアプリの公開範囲に自分が入っているか、WeCom ではボットの利用モードを確認してください。',
     logs: '会話ログを見る',
+    sending: 'AI は返信しました。チャットに送信しています…',
+    deliveryFailed: 'AI は返信しましたが、チャットへの送信に失敗しました：{reason}',
+    tokenDenied: 'Feishu がこのアプリへのアクセストークン発行を拒否しました（21001）。そのためメッセージを送れません。多くの場合、組織が Feishu 管理コンソールで API 呼び出しの IP 許可リストを設定しており、このコンピューターの送信元 IP が含まれていません。管理者に追加を依頼するか、許可済みのサーバーに CoreMan をデプロイしてください。',
   },
   finish: {
     title: 'チャットで使えるようになりました',

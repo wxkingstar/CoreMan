@@ -146,6 +146,9 @@ COLUMN_REFERENCES = {
     "coreman/core/api_tasks/writes.py": 1,
     # 引用的是哪个 API 任务：只按明文键 _feishu_message_id 找出站项，取的是 dedupe_key
     "coreman/core/api_tasks/recall.py": 1,
+    # 首次上手引导：飞书回复改发文本后送没送到，只按明文键 _typing_task_id 找出站项，
+    # 取 status / last_error；引导只看 standard 员工，个人助理不在内
+    "coreman/core/onboarding.py": 1,
     "coreman/api/routers/chat_logs.py": 2,  # 关键词 ILIKE：助理记录搜不到，接受
     # 批量任务按发起人过滤：只用留明文的键 user_id
     "coreman/api/routers/system_batches.py": 1,

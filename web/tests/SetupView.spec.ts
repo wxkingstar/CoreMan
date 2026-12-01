@@ -172,3 +172,19 @@ it('tells how to sign in to Antigravity so the runtime can read the token file',
   const wrapper = await mountSetup()
   expect(wrapper.text()).toContain('AGY_CLI_FORCE_FILE_TOKEN_STORAGE=true agy')
 })
+
+it('explains a reply that was generated but never reached the chat', async () => {
+  const s = status({ runtime: true, bot: true, last: { status: 'success', error_code: null, error_message: null, request_at: null, delivery: { state: 'failed', error: 'Feishu 21001: API request failed' } } })
+  vi.mocked(onboarding.status).mockResolvedValue(s)
+  const wrapper = await mountSetup()
+  const alert = wrapper.get('[data-test="delivery-failed"]')
+  expect(alert.text()).toContain('21001')
+  expect(alert.text()).toContain('IP')
+})
+
+it('shows that a finished reply is still being sent', async () => {
+  const s = status({ runtime: true, bot: true, last: { status: 'success', error_code: null, error_message: null, request_at: null, delivery: { state: 'sending', error: null } } })
+  vi.mocked(onboarding.status).mockResolvedValue(s)
+  const wrapper = await mountSetup()
+  expect(wrapper.find('[data-test="delivery-sending"]').exists()).toBe(true)
+})
