@@ -62,12 +62,12 @@ describe('SystemBatchesPanel', () => {
     wrapper.unmount()
   })
 
-  it('explains that only recent batches are kept when the list is empty', async () => {
+  it('shows the empty text without claiming batches are cleaned up', async () => {
     vi.mocked(systemBatches.list).mockResolvedValue(page([]))
     const wrapper = mount(SystemBatchesPanel, { global: { plugins } })
     await flushPromises()
     expect(wrapper.text()).toContain(t('systemBatches.empty'))
-    expect(t('systemBatches.empty')).toContain('24')
+    expect(t('systemBatches.empty')).not.toContain('24')
     wrapper.unmount()
   })
 
