@@ -18,7 +18,7 @@ import WorkTaskOverview from '@/components/workTasks/WorkTaskOverview.vue'
 import WorkTaskTerm from '@/components/workTasks/WorkTaskTerm.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
-import { workTasks, type AssigneeIn, type WorkTask, type WorkTaskDetail } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
 import { errorMessage } from '@/utils/errors'
@@ -222,8 +222,39 @@ onBeforeUnmount(() => {
 })
 const humanEvents = computed(() => (detail.value?.events ?? []).filter(e => e.human_text))
 /** 「经过」默认只放里程碑；AI 员工开始/继续处理、拆子任务（表里有）这类流水点「显示全部」才出来。 */
-const shownEvents = computed(() => allEvents.value ? humanEvents.value : humanEvents.value.filter(e => e.milestone))
 const hiddenEvents = computed(() => humanEvents.value.length - humanEvents.value.filter(e => e.milestone).length)
+/** 叫 AI 员工开工的那几条：评论、补充、领取、转交和人做的动作。 */
+function triggers(e: WorkTaskEvent): boolean {
+  return e.actor_type === 'human' || ['comment', 'claimed', 'handoff'].includes(e.kind)
+}
+/**
+ * 「经过」按轮分组：AI 员工每开工一次算一轮，叫它开工的评论、领取跟着这一轮。
+ * 最新的一轮排最上面，轮内按先后排，「谁说了什么 → 它做了什么」读起来还是顺的。
+ */
+const eventGroups = computed(() => {
+  const groups: WorkTaskEvent[][] = [[]]
+  for (const e of humanEvents.value) {
+    let current = groups[groups.length - 1]
+    if (e.kind === 'started' && current.some(x => x.kind === 'started')) {
+      let cut = current.length
+      while (cut > 0 && triggers(current[cut - 1])) cut--
+      groups.push(current.splice(cut))
+      current = groups[groups.length - 1]
+    }
+    current.push(e)
+  }
+  return groups
+    .map(g => allEvents.value ? g : g.filter(e => e.milestone))
+    .filter(g => g.length)
+    .reverse()
+})
+/** 评论框里 ⌘/Ctrl + Enter 发出去；单按 Enter 换行。 */
+function commentKey(e: KeyboardEvent): void {
+  if ((e.metaKey || e.ctrlKey) && !e.isComposing) {
+    e.preventDefault()
+    void comment()
+  }
+}
 </script>
 
 <template>
@@ -446,47 +477,18 @@ const hiddenEvents = computed(() => humanEvents.value.length - humanEvents.value
               {{ allEvents ? t('workTasks.milestonesOnly') : t('workTasks.allEvents', { n: hiddenEvents }) }}
             </el-button>
           </div>
-          <ol
-            v-if="shownEvents.length"
-            class="events"
-            data-test="work-task-timeline"
-          >
-            <li
-              v-for="event in shownEvents"
-              :key="event.id"
-              class="event"
-            >
-              <time
-                class="event-at"
-                :datetime="event.created_at"
-                :title="formatDateTime(event.created_at)"
-              >{{ formatClock(event.created_at) }}</time>
-              <div class="event-text">
-                <strong
-                  v-if="event.actor_type === 'bot' && event.actor_name"
-                  class="event-actor"
-                ><WorkTaskActor :actor="{ type: 'bot', name: event.actor_name }" />：</strong><WorkTaskText
-                  :text="event.human_text"
-                  :linked="detail.linked"
-                />
-              </div>
-            </li>
-          </ol>
-          <el-empty
-            v-else
-            :description="t('workTasks.noEvents')"
-          />
+          <!-- 评论框在最上面，紧挨着最新的经过；平时一行，写多了自己长高，按钮跟在右下角。 -->
           <div class="comment-box">
             <el-input
               v-model="commentText"
               type="textarea"
-              :autosize="{ minRows: 2, maxRows: 6 }"
+              :autosize="{ minRows: 1, maxRows: 6 }"
               maxlength="4000"
               :placeholder="t('workTasks.commentPlaceholder')"
               data-test="comment-input"
+              @keydown.enter="commentKey"
             />
             <el-button
-              size="small"
               :disabled="!commentText.trim()"
               data-test="comment-submit"
               @click="comment"
@@ -494,6 +496,44 @@ const hiddenEvents = computed(() => humanEvents.value.length - humanEvents.value
               {{ t('workTasks.comment') }}
             </el-button>
           </div>
+          <div
+            v-if="eventGroups.length"
+            class="event-groups"
+            data-test="work-task-timeline"
+          >
+            <ol
+              v-for="(group, gi) in eventGroups"
+              :key="group[0].id"
+              class="events"
+              data-test="event-group"
+            >
+              <li
+                v-for="(event, ei) in group"
+                :key="event.id"
+                class="event"
+                :class="{ latest: gi === 0 && ei === group.length - 1 }"
+              >
+                <time
+                  class="event-at"
+                  :datetime="event.created_at"
+                  :title="formatDateTime(event.created_at)"
+                >{{ formatClock(event.created_at) }}</time>
+                <div class="event-text">
+                  <strong
+                    v-if="event.actor_type === 'bot' && event.actor_name"
+                    class="event-actor"
+                  ><WorkTaskActor :actor="{ type: 'bot', name: event.actor_name }" />：</strong><WorkTaskText
+                    :text="event.human_text"
+                    :linked="detail.linked"
+                  />
+                </div>
+              </li>
+            </ol>
+          </div>
+          <el-empty
+            v-else
+            :description="t('workTasks.noEvents')"
+          />
         </section>
         <section class="task-detail cm-panel">
           <!-- 任务信息：谁发起、代表谁、谁验收这些，平时用不上：一栏时收起来，两栏时在右边展开。 -->
@@ -758,9 +798,13 @@ const hiddenEvents = computed(() => humanEvents.value.length - humanEvents.value
   background: var(--el-bg-color); border: 1.5px solid var(--el-text-color-placeholder); box-sizing: border-box;
 }
 .event:last-child .event-text { padding-bottom: 2px; border-left-color: transparent; }
-.event:last-child .event-text::before { background: var(--el-color-primary); border-color: var(--el-color-primary); }
+.event.latest .event-text::before { background: var(--el-color-primary); border-color: var(--el-color-primary); }
 .event-actor { display: inline-flex; align-items: center; font-weight: 600; }
-.comment-box { display: flex; flex-direction: column; gap: 8px; align-items: flex-end; margin-top: 2px; }
+/* 一轮一段：新的一轮在上面，段与段之间留一道细分隔。 */
+.event-groups { display: flex; flex-direction: column; }
+.event-groups > .events + .events { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--el-border-color-lighter); }
+.comment-box { display: flex; gap: 8px; align-items: flex-end; }
+.comment-box .el-input { flex: 1; min-width: 0; }
 
 /* 折叠块在面板里：不再套一层边距和边线，标题和栏目标题一样。 */
 .task-detail :deep(.el-collapse) { padding: 0; border: 0; --el-collapse-header-height: 44px; }
