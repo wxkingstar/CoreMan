@@ -179,7 +179,7 @@ it('explains a reply that was generated but never reached the chat', async () =>
   const wrapper = await mountSetup()
   const alert = wrapper.get('[data-test="delivery-failed"]')
   expect(alert.text()).toContain('21001')
-  expect(alert.text()).toContain('IP')
+  expect(alert.text()).toContain('个人账号')
 })
 
 it('shows that a finished reply is still being sent', async () => {

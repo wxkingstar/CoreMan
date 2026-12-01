@@ -175,6 +175,12 @@ async def refresh(cipher: Cipher, row: FeishuAppRegistration) -> int | None:
         _clear(row, "failed", "app_mismatch")
         return None
     row.app_id = result.app_id
+    if row.purpose == "create" and await registration.token_refused(
+        result.app_id, result.app_secret
+    ):
+        # 个人账号建出的应用回复不了消息：不交给员工，让扫码人换企业账号重扫。
+        _clear(row, "failed", "personal_account")
+        return None
     row.owner_open_id = result.open_id or None
     row.secret_enc = cipher.encrypt(result.app_secret, _aad(row, "secret_enc"))
     row.expires_at = now + SECRET_TTL
@@ -239,7 +245,10 @@ def out(
         "purpose": row.purpose,
         "status": row.status,
         "bot_id": str(row.bot_id) if row.bot_id else None,
-        "app_id": row.app_id if row.status in ("succeeded", "consumed") else None,
+        # 个人账号建出的应用已经在飞书里了：给出 App ID，方便到开发者后台删掉。
+        "app_id": row.app_id
+        if row.status in ("succeeded", "consumed") or row.error == "personal_account"
+        else None,
         "url": pending_url(cipher, row),
         "expires_at": row.expires_at.isoformat(),
         "retry_after": retry_after,

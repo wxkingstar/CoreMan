@@ -247,6 +247,7 @@ const en = {
       denied: 'The person who scanned did not confirm.',
       expired: 'Generate a new QR code and scan again.',
       lark_unsupported: 'Lark (international) tenants are not supported yet.',
+      personal_account: 'You scanned with a personal account (such as a Doubao account) that belongs to no organization. Feishu does not issue access tokens to apps under personal accounts, so the bot could receive messages but never reply. Switch to an organization account in Feishu and scan again; you can delete the app just created in the Feishu developer console.',
       app_mismatch: 'The confirmed app is not the app currently linked to this employee.',
       failed: 'Feishu returned an error. Try again later.',
       cancelled: 'The scan was cancelled.',
