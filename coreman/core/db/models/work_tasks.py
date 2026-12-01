@@ -44,6 +44,8 @@ WORK_TASK_OPEN = ("todo", "in_progress", "waiting", "review")
 WORK_TASK_ACTORS = ("human", "bot", "system")
 WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat")
 WORK_TASK_PRIORITIES = ("normal", "high", "urgent")
+# 目标类型：operation 把一件事做完即结束；development 改动上线才算结束。调度员牵头时判定。
+WORK_TASK_GOAL_KINDS = ("operation", "development")
 # waiting：这一轮派出子任务或问了人，任务在等结果。
 WORK_TASK_RUN_STATUSES = ("running", "done", "confirm", "failed", "cancelled", "waiting")
 
@@ -60,6 +62,9 @@ class WorkTask(Base):
         ),
         CheckConstraint("priority IN ('normal','high','urgent')", name="priority"),
         CheckConstraint("start_mode IN ('auto','manual')", name="start_mode"),
+        CheckConstraint(
+            "goal_kind IS NULL OR goal_kind IN ('operation','development')", name="goal_kind"
+        ),
         CheckConstraint("assignee_bot_id IS NULL OR assignee_user_id IS NULL", name="one_assignee"),
         UniqueConstraint("code", name="uq_work_tasks_code"),
         Index("work_tasks_chat_idx", "chat_id", "created_at"),
@@ -147,6 +152,7 @@ class WorkTask(Base):
     # 当前待选择事项：网页和飞书卡片上同一份，任一处先回答即生效。见 core/work_tasks/asks.py。
     ask: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     priority: Mapped[str] = mapped_column(Text, server_default=text("'normal'"))
+    goal_kind: Mapped[str | None] = mapped_column(Text)
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # auto：发起时就有人在等结果，交出去就开工；manual：人派给 AI 员工的，等人叫它或定时领取。
     start_mode: Mapped[str] = mapped_column(Text, server_default=text("'auto'"))

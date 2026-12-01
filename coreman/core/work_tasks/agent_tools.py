@@ -33,6 +33,7 @@ from coreman.core.work_tasks.service import (
     make_ask,
     name_of,
 )
+from coreman.core.work_tasks.service import now as task_now
 
 MAX_DEPTH = 3
 MAX_OPEN_CHILDREN = 5
@@ -197,6 +198,16 @@ DESCRIPTIONS = {
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做。"
         "没有在等的子任务或问题时会失败，这时直接交付。"
+        "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘，check_in_minutes"
+        "（15～240，默认 30）定下次多久后再看。"
+    ),
+    "restart_task": (
+        "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
+        "只用于这一轮已经结束、却没交付的子任务；正在跑的不能重启。"
+    ),
+    "cancel_task": (
+        "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
+        "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
     ),
     "add_to_group": (
         "把同事或 AI 员工拉进这件事的群：ids 是 find_assignees 返回的 id（同事要带 query 查）。"
@@ -287,6 +298,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "detail": _STR,
             "human_text": _STR,
             "plan": {"type": "array", "items": _STR},
+            "goal_kind": {"type": "string", "enum": ["operation", "development"]},
         },
         "required": ["detail"],
         "additionalProperties": False,
@@ -318,7 +330,23 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["to_bot_id", "reason", "handoff"],
         "additionalProperties": False,
     },
-    "wait_for": {"type": "object", "properties": {}, "additionalProperties": False},
+    "wait_for": {
+        "type": "object",
+        "properties": {"check_in_minutes": {"type": "integer", "minimum": 15, "maximum": 240}},
+        "additionalProperties": False,
+    },
+    "restart_task": {
+        "type": "object",
+        "properties": {"code": _STR, "note": _STR},
+        "required": ["code"],
+        "additionalProperties": False,
+    },
+    "cancel_task": {
+        "type": "object",
+        "properties": {"code": _STR, "reason": _STR},
+        "required": ["code", "reason"],
+        "additionalProperties": False,
+    },
     "add_to_group": {
         "type": "object",
         "properties": {"ids": {"type": "array", "items": _STR, "maxItems": ADD_MAX}},
@@ -736,6 +764,13 @@ async def update_task(
         human_text=human,
         detail={"detail": detail},
     )
+    kind = args.get("goal_kind")
+    if kind is not None:
+        if not is_lead(row) or row.parent_id is not None:
+            raise Invalid("goal_kind 只有牵头的调度员在顶层任务上能改")
+        if kind not in ("operation", "development"):
+            raise Invalid("goal_kind 要是 operation 或 development")
+        row.goal_kind = kind
     if steps is not None:
         # 群里清单最后那几行「还没开始的步骤」：每次给完整的剩余步骤，以最新一次为准。
         add_event(
@@ -845,7 +880,9 @@ async def handoff_task(
     return {"ok": True, "next": f"已交给{bot.name}，结束这一轮，简短说明转交给谁"}
 
 
-async def wait_for(session: AsyncSession, row: WorkTask, me: Bot) -> dict[str, Any]:
+async def wait_for(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any] | None = None
+) -> dict[str, Any]:
     children = list(
         await session.scalars(
             select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
@@ -862,6 +899,11 @@ async def wait_for(session: AsyncSession, row: WorkTask, me: Bot) -> dict[str, A
         "codes": [c.code for c in pending],
         "human_text": clip(f"等 {'、'.join(c.code for c in pending)} 的结果", SUMMARY_MAX),
     }
+    minutes = (args or {}).get("check_in_minutes")
+    if minutes is not None:
+        if not isinstance(minutes, int) or not 15 <= minutes <= 240:
+            raise Invalid("check_in_minutes 要是 15～240 的整数")
+        row.waiting_on["check_in_minutes"] = minutes
     add_event(
         session,
         row,
@@ -917,6 +959,82 @@ async def report_stuck(
         "ok": True,
         "next": f"结束这一轮，第一行写「{row.code} 卡住了：」加一句卡在哪、要谁做什么",
     }
+
+
+async def _own_child(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> WorkTask:
+    if not is_lead(row) or row.assignee_bot_id != me.id:
+        raise WorkTaskError(409, "只有牵头这件事的调度员能处理它派出的子任务")
+    code = args.get("code")
+    child: WorkTask | None = None
+    if isinstance(code, str):
+        child = await session.scalar(
+            select(WorkTask).where(WorkTask.code == code, WorkTask.parent_id == row.id)
+        )
+    if child is None:
+        raise Invalid(f"{code} 不是这件事直接派出的子任务")
+    if child.status not in WORK_TASK_OPEN:
+        raise Invalid(f"{child.code} 已经结束了")
+    return child
+
+
+async def restart_task(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    child = await _own_child(session, row, me, args)
+    note = _text(args, "note", 200, "补充", required=False)
+    if child.assignee_bot_id is None:
+        raise Invalid(f"{child.code} 在人手里，等他回复，不用重启")
+    from coreman.core.work_tasks import patrol
+
+    if await patrol._running(session, child):
+        raise Invalid(f"{child.code} 正在跑，不用重启")
+    bot = await session.get(Bot, child.assignee_bot_id)
+    if bot is None:
+        raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")
+    child.waiting_on = None
+    await execute.start(
+        session,
+        child,
+        bot=bot,
+        trigger="patrol",
+        triggered_by={"bot_id": str(me.id)},
+        note=f"牵头的{me.name}看到这件事停了，叫你接着做" + (f"：{note}" if note else "。"),
+        silent=True,
+    )
+    return {"ok": True, "next": "接着做别的，或 wait_for 等结果"}
+
+
+async def cancel_task(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    child = await _own_child(session, row, me, args)
+    reason = _text(args, "reason", LINE_MAX, "取消原因")
+    from coreman.core.bus import tasks as bus
+    from coreman.core.db.models import WorkTaskRun
+
+    run = await session.scalar(
+        select(WorkTaskRun)
+        .where(WorkTaskRun.work_task_id == child.id, WorkTaskRun.status == "running")
+        .order_by(WorkTaskRun.id.desc())
+        .limit(1)
+    )
+    if run is not None:
+        # 还挂着的那一轮一并停掉，免得取消后它又交回来。
+        await bus.request_cancel(session, run.chat_task_id, "牵头的调度员取消了这件子任务")
+    child.status, child.ask, child.waiting_on = "cancelled", None, None
+    child.closed_at = task_now()
+    add_event(
+        session,
+        child,
+        kind="cancelled",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(f"{me.name}取消：{reason}", 200),
+        detail={"reason": reason},
+    )
+    return {"ok": True, "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果"}
 
 
 async def add_to_group(
@@ -1046,10 +1164,16 @@ async def invoke(
                 return await report_stuck(session, row, me, args, chat_task_id)
             if name == "add_to_group":
                 return await add_to_group(session, row, me, args, cipher)
+            if name in ("restart_task", "cancel_task"):
+                fixed = await (restart_task if name == "restart_task" else cancel_task)(
+                    session, row, me, args
+                )
+                await progress.refresh(session, row, base_url=base_url)
+                return fixed
             if name in GROUP_TOOLS:
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
-                waited = await wait_for(session, row, me)
+                waited = await wait_for(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
     except Invalid as exc:
