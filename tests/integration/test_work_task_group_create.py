@@ -33,10 +33,20 @@ CHAT = "oc_dm_alice"
 
 class FakeFeishu:
     def __init__(
-        self, fail: FeishuError | None = None, missed: dict[str, list[str]] | None = None
+        self,
+        fail: FeishuError | None = None,
+        missed: dict[str, list[str]] | None = None,
+        *,
+        scopes: list[str] | None = None,
+        add_fail: FeishuError | None = None,
     ) -> None:
         self.calls: list[dict[str, Any]] = []
         self.fail = fail
+        self.add_fail = add_fail
+        # 应用身份已开通的权限（查权限时用）。
+        self.scopes = (
+            scopes if scopes is not None else ["im:chat:create", "im:chat.members:write_only"]
+        )
         # 拉成员时飞书拒收的：字段 → id。
         self.missed = missed or {}
 
@@ -46,9 +56,16 @@ class FakeFeishu:
 
     async def call(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append({"method": method, "path": path, **kwargs})
+        if path == "/open-apis/application/v6/applications/me":
+            items = [{"scope": s, "token_types": ["tenant"]} for s in self.scopes]
+            return {"code": 0, "data": {"app": {"scopes": items}}}
+        if path == "/open-apis/application/v6/scopes":
+            return {"code": 0, "data": {"scopes": []}}
         if self.fail is not None:
             raise self.fail
         if path.endswith("/members"):
+            if self.add_fail is not None:
+                raise self.add_fail
             ids = set(kwargs["json"]["id_list"])
             return {
                 "code": 0,
@@ -341,3 +358,43 @@ async def test_a_failed_group_creates_no_task(db_session, monkeypatch: pytest.Mo
     updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
     assert "可用范围" in json.dumps(updated.payload["card"], ensure_ascii=False)
     assert len(fake.calls) == 1
+
+
+async def test_missing_member_scope_stops_before_the_card(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    fake = FakeFeishu(scopes=["im:chat:create"])
+    monkeypatch.setattr(group_create, "make_client", fake)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    result = await tools.invoke(
+        db_session, cap, lead, "create_task_group", _args(staff, [bob]), cipher=cipher
+    )
+    assert result["error"] == "missing_app_scope"
+    assert "添加、移除群成员" in result["message"] and "创建群" not in result["message"]
+    assert await db_session.scalar(select(InteractionState.id)) is None
+
+    # 开通了 im:chat 也算够。
+    fake.scopes = ["im:chat"]
+    result = await tools.invoke(
+        db_session, cap, lead, "create_task_group", _args(staff, [bob]), cipher=cipher
+    )
+    assert result["status"] == "pending_confirmation"
+
+
+async def test_add_without_scope_says_which_permission(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn = await _setup(db_session)
+    fake = FakeFeishu(add_fail=FeishuError(99991672, "Access denied"))
+    monkeypatch.setattr(group_create, "make_client", fake)
+    cap = tools.Capability(turn.id, lead.id, alice.id, "chat", private=True)
+    await tools.invoke(db_session, cap, lead, "create_task_group", _args(staff, [bob]))
+    await db_session.commit()
+    state = await db_session.scalar(select(InteractionState))
+    selected = {"bots": [str(b.id) for b in staff], "people": []}
+    result = await _click(
+        db_session, lead, cipher, turn, state.id, user="alice", verb="confirm", selected=selected
+    )
+    assert result == "work_task_group_created"
+    updated = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    done = json.dumps(updated.payload["card"], ensure_ascii=False)
+    assert "员工e0、员工e1（我的飞书应用缺少应用身份的「添加、移除群成员」权限" in done

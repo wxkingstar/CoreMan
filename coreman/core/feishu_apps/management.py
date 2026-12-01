@@ -329,6 +329,28 @@ async def scope_permission(client: FeishuClient, scopes: tuple[str, ...]) -> str
     return "pending" if pending & set(scopes) else "granted"
 
 
+async def tenant_scope_states(client: FeishuClient, scopes: Sequence[str]) -> dict[str, str]:
+    """逐项看应用身份权限：granted / missing / pending，口径同 scope_permission，只查一次。"""
+    app = _dict((await _write(client.call("GET", V6_APP, params={"lang": "zh_cn"}))).get("app"))
+    tenant = {
+        item["scope"]
+        for item in app.get("scopes") or []
+        if isinstance(item, dict)
+        and isinstance(item.get("scope"), str)
+        and "tenant" in _strings(item.get("token_types"))
+    }
+    grants = await _write(client.call("GET", V6_SCOPES))
+    pending = {
+        str(item.get("scope_name"))
+        for item in grants.get("scopes") or []
+        if isinstance(item, dict) and item.get("grant_status") != 1
+    }
+    return {
+        s: "missing" if s not in tenant else "pending" if s in pending else "granted"
+        for s in scopes
+    }
+
+
 async def _write(coro: Any) -> dict[str, Any]:
     try:
         body = await coro

@@ -101,7 +101,9 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 else {"error": "not_in_task", "stop": True, "message": "这一轮不在做任务"}
             )
         else:
-            value = await tools.invoke(session, capability, bot, name, arguments)
+            value = await tools.invoke(
+                session, capability, bot, name, arguments, cipher=request.app.state.cipher
+            )
         await session.commit()
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         result = {
