@@ -53,12 +53,16 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "wecom": False,
         "feishu": False,
         "oidc": None,
+        "deployment": "standard",
+        "first_run_hint": True,
     }
     await _seed(db_session)
     assert (await client.get("/api/auth/providers")).json()["data"] == {
         "wecom": True,
         "feishu": False,
         "oidc": None,
+        "deployment": "standard",
+        "first_run_hint": False,
     }
 
 

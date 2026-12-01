@@ -53,6 +53,7 @@ from coreman.api.routers import (
     notification_settings,
     oauth,
     objects,
+    onboarding,
     personal_credentials,
     personal_schedules,
     platform_apps,
@@ -206,6 +207,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(bot_skills.router)
     app.include_router(bots_extra.router)
     app.include_router(settings_router.router)
+    app.include_router(onboarding.router)
     app.include_router(audit_logs.router)
     app.include_router(auto_switch.router)
     app.include_router(system_batches.router)

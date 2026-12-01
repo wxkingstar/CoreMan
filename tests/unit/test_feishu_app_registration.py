@@ -190,3 +190,17 @@ def test_assistant_scopes_are_not_requested_for_ordinary_bots():
     assert not set(manifest.ASSISTANT_SCOPES) & set(manifest.missing_scopes([], kind="tenant"))
     assert "私聊" in msg("assistant_private_only")
     assert all("assistant_private_only" in table for table in MESSAGES.values())
+
+
+@pytest.mark.parametrize(("raised", "refused"), [(None, False), (21001, True), (10014, False)])
+async def test_token_refused_only_for_the_platform_policy_code(monkeypatch, raised, refused):
+    # 21001：飞书不给个人账号（如豆包账号）名下的应用发令牌；凭证错误、网络问题等不算。
+    from coreman.core.platforms.feishu import FeishuClient, FeishuError
+
+    async def get_token(self, *, force=False, kind="tenant"):
+        if raised is not None:
+            raise FeishuError(raised)
+        return "t-token"
+
+    monkeypatch.setattr(FeishuClient, "get_token", get_token)
+    assert await registration.token_refused("cli_x", "secret") is refused

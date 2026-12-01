@@ -62,7 +62,7 @@ from runtime_daemon.logs import (
 )
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
 from runtime_daemon.sandbox import remove_tree
-from runtime_daemon.seats import SeatLogins, Seats, opencode_auth_file
+from runtime_daemon.seats import SeatLogins, Seats, cli_env, opencode_auth_file
 from runtime_daemon.state_mirror import PROVIDERS as MIRROR_PROVIDERS
 from runtime_daemon.state_mirror import MirrorQueue
 from runtime_daemon.tls import build_trust_bundle, client_context
@@ -332,12 +332,44 @@ async def optional_capabilities(client: httpx.AsyncClient) -> dict:
 
 
 def opencode_auth(env: dict | None = None) -> dict:
-    """OpenCode 的凭据（auth.json，按服务商分键）；读不到时为空。"""
+    """OpenCode 的凭据（按服务商分键）；读不到时为空。
+
+    1.x 存在 auth.json；2.x 存进 opencode.db、不再写 auth.json，这时按 `opencode auth list`
+    里标 stored 的服务商算（环境变量提供的 Key 不算登录）。"""
+    env = dict(os.environ if env is None else env)
     try:
-        data = json.loads(opencode_auth_file(dict(os.environ if env is None else env)).read_text())
+        data = json.loads(opencode_auth_file(env).read_text())
     except (OSError, ValueError):
+        data = {}
+    if isinstance(data, dict) and data:
+        return data
+    return opencode_stored(env)
+
+
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def opencode_stored(env: dict) -> dict:
+    """`opencode auth list` 里存了凭据的服务商；CLI 不在或出错时为空。"""
+    path = shutil.which(cli_binary("opencode"))
+    if not path:
         return {}
-    return data if isinstance(data, dict) else {}
+    try:
+        proc = subprocess.run(
+            [path, "auth", "list"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            env=cli_env(env),
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    stored: dict = {}
+    for line in _ANSI.sub("", proc.stdout).splitlines():
+        if re.search(r"\sstored\s*$", line):
+            stored.setdefault(re.split(r"\s{2,}", line.strip())[0], {})
+    return stored
 
 
 def login_account(provider: str, status: dict, env: dict | None = None) -> str:

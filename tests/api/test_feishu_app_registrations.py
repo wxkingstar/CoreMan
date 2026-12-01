@@ -51,6 +51,9 @@ class FakeFeishu:
     async def poll(self, device_code: str) -> registration.Poll:
         return self.results.pop(0) if self.results else registration.Poll("pending")
 
+    async def token_refused(self, app_id: str, secret: str) -> bool:
+        return False
+
     async def ensure_default_commands(self, client: FeishuClient) -> list[str]:
         self.default_commands.append(client.app_id)
         return ["new", "stop", "sessions", "connect", "help"]
@@ -67,6 +70,7 @@ def _fake(monkeypatch) -> FakeFeishu:  # type: ignore[no-untyped-def]
     fake = FakeFeishu()
     monkeypatch.setattr(registration, "begin", fake.begin)
     monkeypatch.setattr(registration, "poll", fake.poll)
+    monkeypatch.setattr(registration, "token_refused", fake.token_refused)
     monkeypatch.setattr(management, "ensure_default_commands", fake.ensure_default_commands)
     return fake
 
@@ -352,3 +356,31 @@ async def test_update_is_marked_failed_when_bot_switched_apps_during_scan(
     bot = await db_session.get(Bot, uuid.UUID(bot_id))
     assert bot is not None
     assert decrypt_json(CIPHER, bot.credentials_enc, CREDENTIALS_AAD)["app_id"] == "cli_second"
+
+
+async def test_scan_with_a_personal_account_is_refused(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch
+) -> None:
+    # 不属于任何企业的个人账号（如豆包账号）扫码也能建出应用，但飞书不给它签发访问令牌（21001）：
+    # 机器人收得到消息却回复不了。扫码一成功就试取令牌，取不到就拦下并说明原因。
+    fake = _fake(monkeypatch)
+    refused: list[str] = []
+
+    async def token_refused(app_id: str, secret: str) -> bool:
+        refused.append(app_id)
+        return True
+
+    monkeypatch.setattr(registration, "token_refused", token_refused)
+    await _member(client, db_session)
+    r = await client.post(
+        "/api/admin/feishu-app-registrations", json={"purpose": "create", "name": "助手"}
+    )
+    started = r.json()["data"]
+    fake.results.append(registration.Poll("succeeded", "cli_personal", "secret", "ou_owner"))
+    await _due(db_session, started["id"])
+    done = (await client.get(f"/api/admin/feishu-app-registrations/{started['id']}")).json()["data"]
+    assert refused == ["cli_personal"]
+    assert done["status"] == "failed" and done["error"] == "personal_account"
+    assert done["app_id"] == "cli_personal"
+    r = await client.post("/api/admin/bots", json=_body(feishu_registration_id=started["id"]))
+    assert r.status_code == 422

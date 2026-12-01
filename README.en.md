@@ -50,7 +50,26 @@ See the [architecture overview](docs/architecture.md) for how the services fit t
 
 ## Quick start
 
-You can run everything below on a single computer.
+You can run everything below on a single computer. There are two paths: the quickstart gets you running in a few minutes; use the production deployment for long-term use.
+
+### Quickstart (try this first)
+
+**You need:** a computer with Docker (with Compose v2), and at least one of Claude Code or Codex installed and signed in on that same computer.
+
+```bash
+mkdir coreman && cd coreman
+curl -fsSLO https://github.com/wxkingstar/CoreMan/releases/latest/download/compose.yaml
+docker compose up -d --wait
+docker compose run --rm setup-info
+```
+
+Open the printed address, sign in, and follow the guide through four steps: confirm the address, connect a runtime on this computer, scan to create your first AI employee, and send the first message in chat.
+
+- If port 8080 is taken, or you reach it at another address, create a `.env` file next to `compose.yaml` containing `COREMAN_PORT=9000` (any free port; add `COREMAN_PUBLIC_URL=...` if needed), then run the commands above. Compose reads that file automatically, so `setup-info` later prints the same address.
+- The quickstart is for evaluation only and cannot be migrated to a production deployment. To discard it, run `docker compose down -v`, which deletes all its data.
+- See [operations](docs/operations.md#快速体验版) (in Chinese) for details and upgrades.
+
+### Production deployment
 
 **You need:**
 
@@ -58,7 +77,7 @@ You can run everything below on a single computer.
 - A Linux or macOS user environment with at least one of Claude Code, Codex, OpenCode or Antigravity installed and signed in, to run the runtime. For a trial, this can be the same computer.
 - A Feishu or WeCom account to scan the QR code that creates the bot.
 
-### 1. Start CoreMan
+#### 1. Start CoreMan
 
 ```bash
 git clone https://github.com/wxkingstar/CoreMan.git
@@ -73,12 +92,12 @@ The first build downloads container images plus Python, Node.js and Go dependenc
 Open <http://localhost/> and sign in as `admin`. To see the password:
 
 ```bash
-grep BOOTSTRAP_ADMIN_PASSWORD .env
+./deploy/coreman setup-info
 ```
 
 If port 80 is taken, set `CADDY_HTTP_PORT=8080`, `CADDY_HTTPS_PORT=8443` and `PUBLIC_BASE_URL=http://localhost:8080` in `.env`, then run `./deploy/coreman up` again.
 
-### 2. Connect a runtime
+#### 2. Connect a runtime
 
 Under "Runtime management", click "Install runtime", enter a project root directory (AI employees' working directories are created under it) and generate the install command. Run it in the user environment where those CLIs are signed in. Once it finishes, the machine appears in the list with the sign-in status and quota of each CLI.
 

@@ -4,6 +4,7 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { bots } from '@/api/admin'
 import { cron, type CronOut } from '@/api/cron'
+import { onboarding, type OnboardingStatus } from '@/api/onboarding'
 import { statistics, type Statistics } from '@/api/statistics'
 import type { BotOut, Page } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
@@ -14,6 +15,8 @@ const auth = useAuthStore()
 const employees = ref<Page<BotOut> | null>(null), enabled = ref<number | null>(null)
 const jobs = ref<Page<CronOut> | null>(null), usage = ref<Statistics | null>(null)
 const insights = ref<InstanceType<typeof WorkbenchInsights>>()
+const onboardingStatus = ref<OnboardingStatus | null>(null)
+const showOnboardingBanner = computed(() => auth.user?.role === 'platform_admin' && onboardingStatus.value !== null && !onboardingStatus.value.completed_at)
 const busy = ref(false), updatedAt = ref('')
 const errors = reactive({ employees: '', enabled: '', jobs: '', usage: '' })
 const manager = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
@@ -22,6 +25,9 @@ async function load() {
   busy.value = true
   Object.assign(errors, { employees: '', enabled: '', jobs: '', usage: '' })
   // Each endpoint independently applies its existing resource-level authorization.
+  if (auth.user?.role === 'platform_admin') {
+    onboarding.status().then((s) => { onboardingStatus.value = s }, () => { onboardingStatus.value = null })
+  }
   const results = await Promise.allSettled([
     bots.list({ scope: 'all', page: 1, per_page: 6 }),
     bots.list({ scope: 'all', enabled: true, page: 1, per_page: 1 }),
@@ -53,6 +59,20 @@ onMounted(load)
         {{ t('common.refresh') }}
       </el-button>
     </div>
+    <el-alert
+      v-if="showOnboardingBanner"
+      data-test="onboarding-banner"
+      type="info"
+      :closable="false"
+      show-icon
+    >
+      <template #title>
+        {{ t('onboarding.banner') }}
+        <router-link :to="{ name: 'setup' }">
+          {{ t('onboarding.bannerAction') }}
+        </router-link>
+      </template>
+    </el-alert>
     <p class="cm-page-intro">
       {{ t('workspace.homeHint') }}
     </p>

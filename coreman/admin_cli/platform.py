@@ -27,6 +27,7 @@ AUDIT = "/api/admin/audit-logs"
 CHATS = "/api/admin/chat-logs"
 TASKS = "/api/admin/work-tasks"
 ASSISTANTS = "/api/admin/assistants"
+ONBOARDING = "/api/admin/onboarding"
 # 设置页里篇幅很长的提示词段落：show 只显示字数，全文用 get 看。
 LONG_TEXT = 80
 
@@ -41,6 +42,7 @@ def register(sub: Any) -> None:
     register_chats(sub)
     register_tasks(sub)
     register_assistants(sub)
+    register_onboarding(sub)
 
 
 # ---- 平台设置 ----
@@ -1822,4 +1824,48 @@ async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> in
         output.dump(data)
     else:
         print(f"已开始停用 {assistant_owner(row)} 的个人助理（{data['state']}）")
+    return 0
+
+
+# ---- 首次上手引导 ----
+
+
+def register_onboarding(sub: Any) -> None:
+    ops = group(sub, "onboarding", "首次上手引导的进度与完成标记（平台管理员）")
+    leaf(ops, "status", "查看引导进度：Runtime、AI 员工、首条消息三步是否完成", onboarding_status)
+    leaf(ops, "complete", "标记引导已完成（重复执行不再记审计）", onboarding_complete)
+
+
+async def onboarding_status(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(ONBOARDING)
+    if args.json:
+        output.dump(data)
+        return 0
+    steps = data["steps"]
+    mark = {True: "已完成", False: "未完成"}
+    output.fields(
+        {
+            "completed_at": data["completed_at"] or "未标记完成",
+            "public_base_url": data["public_base_url"],
+            "runtime": mark[steps["runtime"]["done"]],
+            "bot": mark[steps["bot"]["done"]],
+            "first_message": mark[steps["first_message"]["done"]],
+        },
+        [
+            ("完成时间", "completed_at"),
+            ("访问地址", "public_base_url"),
+            ("Runtime", "runtime"),
+            ("AI 员工", "bot"),
+            ("首条消息", "first_message"),
+        ],
+    )
+    return 0
+
+
+async def onboarding_complete(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.request("POST", f"{ONBOARDING}/complete")
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已标记引导完成：{data['completed_at']}")
     return 0

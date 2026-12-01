@@ -24,6 +24,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.observability.metrics import WHITELIST_DENIED, after_commit
+from coreman.core.onboarding_claim import claim_owner
 from coreman.core.timeutils import parse_ts
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.inbound import (
@@ -114,6 +115,19 @@ class IntakeStage(ChatStageBase):
             speaker = await resolve_feishu_event_speaker(
                 session, bot=bot, event=inbound, cipher=ctx.cipher
             )
+            # 首次上手：引导管理员扫码建的员工，扫码人第一次私聊时认领为平台管理员。
+            if speaker.user_id is None and await claim_owner(
+                session,
+                bot=bot,
+                inbound=inbound,
+                chat_type=chat_type,
+                store=ctx.settings_store,
+                cipher=ctx.cipher,
+                factory=ctx.session_factory,
+            ):
+                speaker = await resolve_feishu_event_speaker(
+                    session, bot=bot, event=inbound, cipher=ctx.cipher
+                )
         else:
             speaker = await resolve_speaker(
                 session,

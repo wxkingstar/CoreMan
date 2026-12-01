@@ -193,6 +193,25 @@ function changeLocale(l: Locale) {
               {{ t('login.title') }}
             </h2><p>{{ t('login.entryHint') }}</p>
           </div>
+          <el-alert
+            v-if="providers?.first_run_hint"
+            data-test="first-run-hint"
+            type="info"
+            :closable="false"
+            show-icon
+            class="login-alert"
+          >
+            <template #title>
+              <i18n-t
+                keypath="onboarding.firstRunHint"
+                tag="span"
+              >
+                <template #command>
+                  <code>{{ providers?.deployment === 'quickstart' ? 'docker compose run --rm setup-info' : 'deploy/coreman setup-info' }}</code>
+                </template>
+              </i18n-t>
+            </template>
+          </el-alert>
           <el-form
             ref="formRef"
             :model="form"

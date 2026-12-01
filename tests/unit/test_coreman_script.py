@@ -170,6 +170,7 @@ def test_up_message_omits_port_80(env_file: Path) -> None:
     assert r.returncode == 0, r.stderr
     assert "http://localhost/ " in r.stdout
     assert "localhost:80" not in r.stdout
+    assert "deploy/coreman setup-info" in r.stdout
 
 
 def test_up_message_includes_custom_port(env_file: Path) -> None:
@@ -180,6 +181,13 @@ def test_up_message_includes_custom_port(env_file: Path) -> None:
     r = run("up", env_file=env_file)
     assert r.returncode == 0, r.stderr
     assert "http://localhost:8081/" in r.stdout
+    assert "deploy/coreman setup-info" in r.stdout
+
+
+def test_setup_info_runs_cli(env_file: Path) -> None:
+    r = run("setup-info", env_file=env_file)
+    assert r.returncode == 0, r.stderr
+    assert "python -m coreman.cli setup-info" in r.stdout
 
 
 def test_missing_env_file_is_silent_on_stderr(tmp_path: Path) -> None:

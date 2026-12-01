@@ -44,10 +44,11 @@ export const MENU: readonly MenuItem[] = [
 
 <script setup lang="ts">
 import BrandLogo from '@/components/BrandLogo.vue'
-import { computed, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { Menu as MenuIcon, Close, Grid, User, Collection, Timer, AlarmClock, ChatDotRound, ChatLineRound, DataLine, DocumentChecked, Bell, Monitor, Reading, Setting, Connection, Document, Key, Lock, OfficeBuilding, SwitchButton, Moon, Tickets, Service, Avatar, Operation, MagicStick, Switch } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
+import { auth as authApi } from '@/api/admin'
 import { getLocale, setLocale, type Locale } from '@/i18n'
 import { DISPLAY_ZONES, displayZone, setDisplayZone } from '@/utils/displayZone'
 import { useAuthStore } from '@/stores/auth'
@@ -56,6 +57,12 @@ const auth = useAuthStore(), router = useRouter(), route = useRoute()
 const locale = ref<Locale>(getLocale())
 const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
+const deployment = ref<'standard' | 'quickstart'>('standard')
+onMounted(async () => {
+  try {
+    deployment.value = (await authApi.providers()).deployment ?? 'standard'
+  } catch { /* 取不到就当标准部署，不显示快速体验版提示 */ }
+})
 const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, releaseNotes: MagicStick, relays: Connection, autoSwitch: Switch, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
 const groups = [
   { key: 'collaboration', keys: ['bots', 'workTasks', 'batches', 'skills', 'cron', 'chatLogs'] },
@@ -215,6 +222,13 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
         id="main-content"
         tabindex="-1"
       >
+        <el-alert
+          v-if="deployment === 'quickstart'"
+          data-test="quickstart-notice"
+          type="warning"
+          :closable="false"
+          :title="t('onboarding.quickstartNotice')"
+        />
         <router-view :key="route.path" />
       </el-main>
     </el-container>

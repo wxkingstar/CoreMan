@@ -30,6 +30,7 @@ def _fake_scan(monkeypatch) -> FakeFeishu:
     fake = FakeFeishu()
     monkeypatch.setattr(registration, "begin", fake.begin)
     monkeypatch.setattr(registration, "poll", fake.poll)
+    monkeypatch.setattr(registration, "token_refused", fake.token_refused)
     return fake
 
 

@@ -589,6 +589,15 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 停用不可撤销：撤掉授权、销毁数据密钥、清理工作目录，返回的只是「已开始停用」。开通范围与可选 AI 在平台设置里改（`assistant_eligibility`、`assistant_backends`）。助理里的内容（知识库、跟进事项、设置等）只对所有者本人在管理台里开放，命令行一律不受理。
 
+## 首次上手引导
+
+需要平台管理员角色。
+
+```bash
+coreman onboarding status      # Runtime、AI 员工、首条消息三步是否完成
+coreman onboarding complete    # 标记引导已完成；重复执行不再记审计
+```
+
 ## 平台设置
 
 需要平台管理员角色（`settings defaults` 除外）。
@@ -757,6 +766,15 @@ coreman knowledge purge K-123 K-124 --yes
 ```
 
 `--keywords` 整体替换，空字符串清空。`exclude` 会清除从这个群抽出的条目，`purge` 清除指定条目，两者都要 `--yes`；Wiki 里对应的内容由 scheduler 在几分钟内去掉。`run` 直连数据库、不经管理接口，不需要 `--as`，不加 `--apply` 只列出会读多少材料。
+
+## 首次登录信息
+
+```bash
+./deploy/coreman setup-info                # 正式部署
+docker compose run --rm setup-info         # 快速体验版
+```
+
+打印管理台地址、引导管理员的用户名和密码，不需要 `--as`，也不经管理接口；从部署的密钥文件读取，不会写进日志。
 
 ## 其余操作
 

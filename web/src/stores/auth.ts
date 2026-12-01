@@ -1,5 +1,6 @@
 import { defineStore } from 'pinia'
 import { ApiError, api, type User } from '@/api/client'
+import { resetOnboardingCheck } from '@/router/onboardingCheck'
 
 export const useAuthStore = defineStore('auth', {
   state: () => ({ user: null as User | null, loaded: false }),
@@ -24,6 +25,7 @@ export const useAuthStore = defineStore('auth', {
         await api.logout()
       } finally {
         this.user = null
+        resetOnboardingCheck()
       }
     },
   },

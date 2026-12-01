@@ -358,6 +358,10 @@ class FeishuTransport:
                         if code == 300317:
                             # 本地序号落后于飞书（接管、回滚）：一次抬高，下一轮就能继续。
                             delivery.sequence += 1000
+                        if code is not None and delivery.failures == 0 and code != 300317:
+                            # 飞书拒绝（例如 21001 不发令牌）时回复一直发不出去：首次失败留一条，
+                            # 之后的重试只记在投递行上。
+                            log.warning("feishu_push_failed", task_id=row.task_id, code=code)
                         delivery.failures += 1
                         delivery.last_error = str(exc) if code is not None else type(exc).__name__
                         delivery.retry_at = datetime.now(UTC) + timedelta(
@@ -1187,6 +1191,8 @@ class FeishuTransport:
                     status = "failed"
                 else:
                     status = await outbox.mark_failed(session, item.id, str(exc))
+                if status == "failed":
+                    log.warning("feishu_outbox_failed", item_id=item.id, code=exc.code)
                 if status == "failed" and item.payload.get("_typing_task_id"):
                     await typing(self, int(item.payload["_typing_task_id"]), done=True)
             except LeaseLost:

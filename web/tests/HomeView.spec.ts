@@ -9,8 +9,10 @@ import { bots, runtime } from '@/api/admin'
 import { skills } from '@/api/skills'
 import { cron } from '@/api/cron'
 import { statistics } from '@/api/statistics'
+import { onboarding } from '@/api/onboarding'
 vi.mock('@/api/admin', () => ({ bots: { list: vi.fn() }, runtime: { queue: vi.fn().mockResolvedValue({ outbox_failed: 0 }) } }))
 vi.mock('@/api/skills', () => ({ skills: { approvals: vi.fn() } }))
+vi.mock('@/api/onboarding', () => ({ onboarding: { status: vi.fn() } }))
 vi.mock('@/api/cron', () => ({ cron: { list: vi.fn() } }))
 vi.mock('@/api/statistics', async () => ({ ...await vi.importActual('@/api/statistics'), statistics: { get: vi.fn() } }))
 beforeEach(() => { setActivePinia(createPinia()); vi.resetAllMocks(); useAuthStore().user = { id: 'u', role: 'member', display_name: 'User' } as never })
@@ -43,5 +45,22 @@ it('isolates request failures without presenting a failed count as zero', async 
   expect(wrapper.text()).toContain('usage unavailable')
   expect(wrapper.text()).toContain('7')
   expect(wrapper.text()).not.toContain('$0')
+  wrapper.unmount()
+})
+
+it.each([
+  ['platform_admin', null, true],
+  ['platform_admin', '2026-12-01T00:00:00+00:00', false],
+  ['member', null, false],
+])('onboarding banner for %s with completed_at %s: %s', async (role, completedAt, shown) => {
+  useAuthStore().user = { id: 'u', role, display_name: 'User' } as never
+  vi.mocked(bots.list).mockResolvedValue({ items: [], total: 1 } as never)
+  vi.mocked(cron.list).mockResolvedValue({ items: [], total: 1 } as never)
+  vi.mocked(statistics.get).mockRejectedValue(new Error('x'))
+  vi.mocked(onboarding.status).mockResolvedValue({ completed_at: completedAt } as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs: { RouterLink: { template: '<a><slot /></a>' } } } })
+  await flushPromises()
+  expect(wrapper.find('[data-test="onboarding-banner"]').exists()).toBe(shown)
+  if (role === 'member') expect(onboarding.status).not.toHaveBeenCalled()
   wrapper.unmount()
 })

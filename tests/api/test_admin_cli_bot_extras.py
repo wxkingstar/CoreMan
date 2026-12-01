@@ -60,6 +60,7 @@ async def test_create_with_credentials_or_scan(cli, db_session, monkeypatch):
     fake = FakeFeishu()
     monkeypatch.setattr(registration, "begin", fake.begin)
     monkeypatch.setattr(registration, "poll", fake.poll)
+    monkeypatch.setattr(registration, "token_refused", fake.token_refused)
     monkeypatch.setattr(management, "ensure_default_commands", fake.ensure_default_commands)
     await add_user(db_session, "ops", "platform_admin")
     await add_user(db_session, "loner")  # 没有团队的普通成员不能建

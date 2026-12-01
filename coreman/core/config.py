@@ -98,6 +98,9 @@ class Settings(BaseSettings):
     service_name: str = Field(default="api", alias="COREMAN_SERVICE")
     instance_name: str = Field(default="", alias="COREMAN_INSTANCE_NAME")
     image_tag: str = Field(default="dev", alias="COREMAN_IMAGE_TAG")
+    deployment: Literal["standard", "quickstart"] = Field(
+        default="standard", alias="COREMAN_DEPLOYMENT"
+    )
     # 可选：沿用已有签发方的密钥签业务系统令牌，让已信任该签发方的系统不改动即可验签。
     bot_jwt_private_key: SecretStr | None = Field(default=None, alias="BOT_JWT_PRIVATE_KEY")
     bot_jwt_public_key: str | None = Field(default=None, alias="BOT_JWT_PUBLIC_KEY")

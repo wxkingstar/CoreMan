@@ -301,6 +301,26 @@ def test_codex_device_login_completes_after_the_cli_has_already_exited(tmp_path,
         logins.complete(started["session_id"], "codex", seat, None)
 
 
+def test_opencode_2_credentials_in_its_database_count_as_logged_in(tmp_path, monkeypatch):
+    # OpenCode 2.x 把凭据存进 opencode.db、不再写 auth.json；没有 auth.json 时
+    # 按 `opencode auth list` 里标 stored 的服务商判断（环境变量提供的不算登录）。
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    cli = tmp_path / "opencode"
+    listing = tmp_path / "listing.txt"
+    cli.write_text(f'#!/bin/sh\n[ "$1 $2" = "auth list" ] && cat "{listing}"\n')
+    cli.chmod(0o755)
+    monkeypatch.setattr(module.shutil, "which", lambda name: str(cli))
+    listing.write_text(
+        "\x1b[1mOpenCode Go\x1b[0m      OpenCode Go 2      stored\n"
+        "OpenCode Go      OpenCode Go        stored\n"
+        "Google           GEMINI_API_KEY     environment\n"
+    )
+    status = module.cli_status("opencode", {"HOME": str(tmp_path / "home")})
+    assert status["login"] == "ready" and status["account"] == "OpenCode Go"
+    listing.write_text("Google           GEMINI_API_KEY     environment\n")
+    assert module.cli_status("opencode", {"HOME": str(tmp_path / "home")})["login"] == "required"
+
+
 def test_opencode_seat_logs_in_with_an_api_key_kept_on_the_node(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     seats, _ = make_seats(tmp_path)
@@ -312,6 +332,8 @@ def test_opencode_seat_logs_in_with_an_api_key_kept_on_the_node(tmp_path, monkey
     run = cli_env(env)
     assert run["XDG_DATA_HOME"] == str(directory) and "OPENCODE_SEAT_HOME" not in run
     assert run["OPENCODE_DB"] == str(tmp_path / "home/.local/share/opencode/opencode.db")
+    # 不跑本机真装的 opencode（它会在席位目录里建数据目录）。
+    monkeypatch.setattr(module.shutil, "which", lambda name: None)
     assert module.cli_status("opencode", env)["login"] in {"required", "unknown"}
 
     logins = SeatLogins()

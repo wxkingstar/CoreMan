@@ -161,6 +161,25 @@ async def begin(
     return Begin(device_code, url, interval, expires_in)
 
 
+# 飞书不给不属于任何企业的个人账号（例如豆包账号）名下的应用签发访问令牌（实测返回 21001
+# Access denied due to platform policy）：这样的应用收得到消息，却回复不了、也查不了通讯录。
+PERSONAL_ACCOUNT_CODES = {21001}
+
+
+async def token_refused(app_id: str, secret: str) -> bool:
+    """新建的应用能不能取到访问令牌：被飞书按平台策略拒绝时为 True；网络等其他失败不拦。"""
+    from coreman.core.platforms.feishu import FeishuClient, FeishuError
+
+    client = FeishuClient(app_id, secret)
+    try:
+        await client.get_token()
+        return False
+    except FeishuError as exc:
+        return exc.code in PERSONAL_ACCOUNT_CODES
+    finally:
+        await client.aclose()
+
+
 async def poll(device_code: str, *, http: httpx.AsyncClient | None = None) -> Poll:
     body = await _post({"action": "poll", "device_code": device_code}, http=http)
     app_id, secret = body.get("client_id"), body.get("client_secret")

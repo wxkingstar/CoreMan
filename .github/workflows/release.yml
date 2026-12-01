@@ -78,6 +78,9 @@ jobs:
       contents: write
       packages: read
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
           registry: ghcr.io
@@ -113,6 +116,13 @@ jobs:
           done
           sha256sum "${bundles[@]}" > SHA256SUMS
           ls -l
+      - name: Render quickstart compose
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          deploy/quickstart/render.sh "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/" "$TAG" > dist/compose.yaml
+          (cd dist && sha256sum compose.yaml >> SHA256SUMS)
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

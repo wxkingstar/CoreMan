@@ -16,6 +16,8 @@ PROMPT_SETTING_KEYS: tuple[str, ...] = tuple(PROMPT_DEFAULTS_BY_KEY)
 
 SETTING_DEFAULTS: dict[str, Any] = {
     "bootstrap_admin_enabled": True,
+    # 首次上手引导完成（或跳过）的时间，ISO 8601；None 表示还没完成。
+    "onboarding_completed_at": None,
     # 4 档（详细）即模型默认，不加篇幅说明。
     "default_verbosity_level": 4,
     "default_effort_level": None,

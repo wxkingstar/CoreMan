@@ -42,7 +42,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .agent import OperationError
-from .antigravity import ANTIGRAVITY_TOKEN, forget_antigravity_usage
+from .antigravity import ANTIGRAVITY_TOKEN, forget_antigravity_usage, no_browser_env
 
 DEFAULT = "default"
 SEAT_ID = re.compile(r"(?:default|[a-f0-9]{12})")
@@ -563,13 +563,17 @@ class SeatLogins:
                 "AGY_CLI_FORCE_FILE_TOKEN_STORAGE": "true",
             }
         # 链接很长，终端放宽，免得折行；BROWSER 设成 true，CLI 不在节点上尝试打开浏览器。
+        # agy 不认 BROWSER、直接调 open / xdg-open，所以再换掉 PATH 上的这两个命令。
+        launch_env = {**env, **extra}
+        if provider == "antigravity":
+            launch_env = no_browser_env(launch_env)
         master, slave = os.openpty()
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 4000, 0, 0))
         try:
             proc = subprocess.Popen(
                 command,
                 cwd=cwd,
-                env={**env, **extra},
+                env=launch_env,
                 stdin=slave,
                 stdout=slave,
                 stderr=slave,

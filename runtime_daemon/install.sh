@@ -27,7 +27,8 @@ system = platform.system().lower()
 arch = {'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64'}.get(platform.machine())
 if system not in ('linux', 'darwin') or not arch:
     raise SystemExit('目前支持 Linux/macOS 的 amd64 与 arm64，不支持 Windows')
-root = pathlib.Path(cfg['workspace_root'])
+root = pathlib.Path(os.path.expanduser(cfg['workspace_root']))
+cfg['workspace_root'] = str(root)
 if not root.is_absolute() or str(root) == '/' or '..' in root.parts:
     raise SystemExit('项目主目录无效')
 root.mkdir(parents=True, exist_ok=True)
