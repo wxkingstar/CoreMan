@@ -264,10 +264,10 @@ def planned(units: list[sources.Unit]) -> dict[str, dict[str, int]]:
 
 
 async def _repick(
-    factory: async_sessionmaker[AsyncSession], bot: Bot, quota: dict[str, Any]
+    factory: async_sessionmaker[AsyncSession], bot: Bot, quota: dict[str, Any], now: datetime
 ) -> tuple[rounds.Backend | None, str]:
     async with factory() as session:
-        picked, reason = await rounds.pick(session, bot, quota, datetime.now(UTC))
+        picked, reason = await rounds.pick(session, bot, quota, now)
         session.expunge_all()
     return picked, reason
 
@@ -311,7 +311,8 @@ async def extract_batch(
 class _Run:
     """一次运行里边走边记的数。"""
 
-    def __init__(self) -> None:
+    def __init__(self, now: datetime) -> None:
+        self.at = now
         self.batches = 0
         self.failed_batches = 0
         self.extracted = 0
@@ -332,6 +333,10 @@ class _Run:
 
     def out_of_time(self) -> bool:
         return time.monotonic() - self.started > MAX_RUN_SECONDS
+
+    def now(self) -> datetime:
+        """运行开始时传入的时刻加上已经过去的时间。"""
+        return self.at + timedelta(seconds=time.monotonic() - self.started)
 
 
 async def _extract(
@@ -355,7 +360,7 @@ async def _extract(
         for batch in unit.batches:
             # 每一批之前都重新看额度：上一轮用掉的已经记上了。超过阈值就换后端，都不够就停，
             # 把余量留给调度回合。
-            picked, reason = await _repick(factory, bot, quota)
+            picked, reason = await _repick(factory, bot, quota, state.now())
             if picked is None:
                 state.more, state.stopped = True, reason
                 return backend
@@ -438,7 +443,7 @@ async def _compile(
         if state.out_of_time():
             state.more = True
             return backend
-        picked, reason = await _repick(factory, bot, quota)
+        picked, reason = await _repick(factory, bot, quota, state.now())
         if picked is None:
             state.more, state.stopped = True, reason
             return backend
@@ -524,7 +529,7 @@ async def _cleanup(
             if state.out_of_time():
                 state.more = True
                 return backend
-            picked, reason = await _repick(factory, bot, quota)
+            picked, reason = await _repick(factory, bot, quota, state.now())
             if picked is None:
                 state.more, state.stopped = True, reason
                 return backend
@@ -622,7 +627,7 @@ async def _tidy(
         # 同一批问题整理过几次都没修好，就不再每晚重试，留给人看。
         picked = None
         if tries < TIDY_TRIES and not state.out_of_time():
-            picked, _ = await _repick(factory, bot, quota)
+            picked, _ = await _repick(factory, bot, quota, state.now())
         if picked is not None:
             backend = picked
             await _round(
@@ -895,7 +900,7 @@ async def run(
             await store.set(CURSOR_PREFIX + source, {})
         await store.set(COLD_KEY, True)
     run_id = await _start(factory, bot, report["mode"], backend, why)
-    state = _Run()
+    state = _Run(now)
     state.purge_sessions = purge_sessions
     status: str = "ok"
     error: str | None = None
@@ -963,7 +968,7 @@ async def cleanup(
         raise KnowledgeError("已有一次知识库运行在进行，等它结束再试")
     report: dict[str, Any] = {"at": now.isoformat(), "mode": "purge", "bot_key": bot.bot_key}
     run_id = await _start(factory, bot, "purge", backend, why)
-    state = _Run()
+    state = _Run(now)
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None
