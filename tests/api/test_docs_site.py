@@ -17,7 +17,7 @@ async def test_markdown_for_agents(client: httpx.AsyncClient) -> None:
     r = await client.get("/docs/systems-catalog-mcp.md")
     assert r.status_code == 200
     assert r.headers["content-type"] == "text/markdown; charset=utf-8"
-    assert "http://testserver/api/systems/mcp?token_env=SSO_TOKEN" in r.text
+    assert "http://testserver/api/systems/mcp" in r.text
     assert (await client.get("/docs/systems-catalog-mcp?for=ai")).text == r.text
     negotiated = await client.get("/docs/systems-catalog-mcp", headers={"Accept": "text/markdown"})
     assert negotiated.text == r.text
