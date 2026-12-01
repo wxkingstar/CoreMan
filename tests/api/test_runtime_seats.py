@@ -329,6 +329,8 @@ def test_heartbeat_keeps_reported_seats():
         "account": "b@example.com",
         "login": "ready",
         "active": True,
+        "auth": "oauth",
+        "token_expires_at": None,
     }
 
 
@@ -630,3 +632,49 @@ async def test_switching_seats_wakes_messages_parked_for_quota(client, db_sessio
     # 换了账号：等额度的那条不用等到原定时间了；本来就定在以后的不动。
     assert await due(db_session, waiting)
     assert not await due(db_session, later)
+
+
+async def test_token_login_needs_a_node_that_supports_it(client, db_session, monkeypatch):
+    node, _ = await prepare(client, db_session)
+    calls = fake_node(monkeypatch)
+    refused = await client.post(f"{base(node)}/default/login", json={"method": "token"})
+    assert refused.status_code == 422 and "升级" in refused.text and calls == []
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "claude_setup_token_v1": True},
+    }
+    await db_session.commit()
+    started = await client.post(f"{base(node)}/default/login", json={"method": "token"})
+    assert started.status_code == 200, started.text
+    assert calls[-1] == ("seat-login-start", {"seat_id": "default", "method": "token"})
+    # 不带方式、或带 oauth：照旧浏览器登录，不往节点传方式。
+    await client.post(f"{base(node)}/default/login", json={"method": "oauth"})
+    assert calls[-1] == ("seat-login-start", {"seat_id": "default"})
+    bad = await client.post(f"{base(node)}/default/login", json={"method": "other"})
+    assert bad.status_code == 422
+
+
+async def test_token_seat_state_is_stored(client, db_session, monkeypatch):
+    node, _ = await prepare(client, db_session)
+    token_seats = [
+        {
+            "id": "default",
+            "label": "",
+            "account": "",
+            "login": "ready",
+            "active": True,
+            "auth": "token",
+            "token_expires_at": 1830000000,
+        },
+    ]
+
+    async def agent(relay, cipher, operation, payload=None):
+        return {"success": True, "seats": token_seats}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    done = await client.post(
+        f"{base(node)}/default/login/complete", json={"session_id": "login-1", "code": "abc"}
+    )
+    assert done.status_code == 200, done.text
+    seat = done.json()["data"]["seats"][0]
+    assert seat["auth"] == "token" and seat["token_expires_at"] == 1830000000

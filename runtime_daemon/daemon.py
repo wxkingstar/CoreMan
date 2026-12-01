@@ -646,14 +646,29 @@ class RuntimeAgent(Agent):
             result = {"success": True, "seat_id": seat_id}
         elif kind == "seat-login-start":
             seat_id = seats.require(provider, data.get("seat_id"))
-            deliver = None
+            deliver = on_token = None
             if provider == "antigravity":
 
                 def deliver(token: Path, seat_id: str = seat_id) -> None:
                     seats.save_antigravity_token(seat_id, token)
 
+            if provider == "claude":
+
+                def on_token(token: str | None, seat_id: str = seat_id) -> None:
+                    had = seats.claude_token(seat_id) is not None
+                    seats.save_claude_token(seat_id, token)
+                    if seat_id == seats.active(provider) and (token is not None or had):
+                        # 驱动启动时带着当时的环境；换了登录方式要重启它才生效。
+                        self.daemon.rotate_driver(provider)
+
             result = self.daemon.seat_logins.start(
-                provider, seat_id, seats.env(provider, seat_id), self.home, deliver
+                provider,
+                seat_id,
+                seats.env(provider, seat_id),
+                self.home,
+                deliver,
+                method=str(data.get("method") or "oauth"),
+                on_token=on_token,
             )
         elif kind == "seat-login-complete":
             seat_id = seats.require(provider, data.get("seat_id"))
@@ -669,6 +684,8 @@ class RuntimeAgent(Agent):
                     "seats": self.daemon.seat_states(provider),
                 }
             status = cli_status(provider, seats.env(provider, seat_id))
+            if provider == "claude" and seats.claude_token(seat_id) is not None:
+                status["account"] = ""  # 长期令牌读不到账号（见 seat_states）
             if status["login"] != "ready":
                 raise OperationError("该席位未登录，请先登录")
             with self.daemon.driver_lock:
@@ -1356,15 +1373,18 @@ class Daemon:
                 status = {"account": cap.get("account", ""), "login": cap.get("login", "unknown")}
             else:
                 status = cli_status(provider, self.seats.env(provider, seat_id))
-            states.append(
-                {
-                    "id": seat_id,
-                    "label": self.seats.label(provider, seat_id),
-                    "account": status.get("account", ""),
-                    "login": status.get("login", "unknown"),
-                    "active": seat_id == active,
-                }
-            )
+            state = {
+                "id": seat_id,
+                "label": self.seats.label(provider, seat_id),
+                "account": status.get("account", ""),
+                "login": status.get("login", "unknown"),
+                "active": seat_id == active,
+            }
+            expires = self.seats.claude_token_expires(seat_id) if provider == "claude" else None
+            if expires is not None:
+                # 长期令牌读不到账号；配置目录里留下的旧账号不一定是它，不报。
+                state.update(account="", auth="token", token_expires_at=expires)
+            states.append(state)
         return states
 
     def driver_fault(self, provider: str) -> str:
@@ -1423,6 +1443,8 @@ class Daemon:
         for provider in PROVIDERS:
             metadata_seat = self.seats.active(provider)
             cap = await asyncio.to_thread(cli_status, provider)
+            if provider == "claude" and self.seats.claude_token(metadata_seat) is not None:
+                cap["account"] = ""  # 长期令牌读不到账号（见 seat_states）
             # 守护进程自己的能力，不看驱动：记忆在工作目录的 .coreman-memory/，两种后端共用。
             cap["memory_layout_v1"] = True
             # 也是守护进程自己的能力：每轮结束把会话状态镜像到工作目录、开轮前恢复（见
@@ -1498,6 +1520,7 @@ class Daemon:
                 cap["seat_switch_v1"] = True
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
+                cap["claude_setup_token_v1"] = provider == "claude"
                 cap["seats"] = await asyncio.to_thread(self.seat_states, provider)
 
     def mirror_enabled(self, provider: str) -> bool:

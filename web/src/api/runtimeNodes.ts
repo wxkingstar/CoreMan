@@ -5,6 +5,8 @@ import type { RelayOut, Visibility } from './types'
 export type SeatQuota = Pick<RelayOut, 'rate_limit_5h_used_pct' | 'rate_limit_5h_resets_at' | 'rate_limit_7d_used_pct' | 'rate_limit_7d_resets_at' | 'rate_limit_probed_at' | 'quota_observation'> & { exhausted_until: string | null }
 export interface SeatState {
   id: string; label: string; account: string; login: 'ready' | 'required' | 'unknown'; active: boolean
+  /** Claude 的登录方式：token 是长期令牌（读不到账号），token_expires_at 是预计到期（Unix 秒）。旧版缺省。 */
+  auth?: 'oauth' | 'token'; token_expires_at?: number | null
   /** 额度按账号记；没有任何数据时为 null。升级前的服务端不返回这一项。 */
   quota?: SeatQuota | null
 }
@@ -17,6 +19,8 @@ export interface Capability {
   seat_switch_v1?: boolean; seats?: SeatState[]
   /** 节点能按席位读额度（席位弹框的「刷新额度」）；旧版 Daemon 缺省。 */
   seat_quota_probe_v1?: boolean
+  /** Claude 席位能用长期令牌（setup-token）登录；旧版 Daemon 缺省。 */
+  claude_setup_token_v1?: boolean
   /** Claude 驱动能让带后台任务的进程长驻、由平台看着做完；旧版 Daemon 缺省。 */
   claude_background_sessions_v1?: boolean
 }
@@ -92,8 +96,8 @@ const seatBase = (node: string, provider: string) => `${base}/${node}/${provider
 export const runtimeSeats = {
   create: (node: string, provider: string, label: string) =>
     call<{ seat_id: string; seats: SeatState[] }>(http.post(seatBase(node, provider), { label })),
-  startLogin: (node: string, provider: string, seat: string) =>
-    call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`)),
+  startLogin: (node: string, provider: string, seat: string, method: 'oauth' | 'token' = 'oauth') =>
+    call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`, { method })),
   completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string }) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body)),
   activate: (node: string, provider: string, seat: string) =>

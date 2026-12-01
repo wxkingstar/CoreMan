@@ -12,7 +12,7 @@ from __future__ import annotations
 import re
 import uuid
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
@@ -38,6 +38,11 @@ SEAT_ID = r"^(default|[a-f0-9]{12})$"
 
 class SeatIn(BaseModel):
     label: str = Field(min_length=1, max_length=60)
+
+
+class LoginStartIn(BaseModel):
+    # Claude：oauth 浏览器登录（约一个月要重登）；token 长期令牌（setup-token，1 年）。
+    method: Literal["oauth", "token"] = "oauth"
 
 
 class LoginCompleteIn(BaseModel):
@@ -164,13 +169,20 @@ async def start_login(
     provider: Provider,
     seat_id: str,
     request: Request,
+    body: LoginStartIn | None = None,
     actor: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """节点上的 CLI 发起登录，返回授权链接（Codex 另给一次性代码）。"""
     del actor
-    _, relay = await target(session, node_id, provider)
-    data = await seat_call(relay, request, "seat-login-start", {"seat_id": seat_path(seat_id)})
+    node, relay = await target(session, node_id, provider)
+    payload: dict[str, Any] = {"seat_id": seat_path(seat_id)}
+    if body is not None and body.method == "token":
+        cap = (node.capabilities or {}).get(provider) or {}
+        if provider != "claude" or cap.get("claude_setup_token_v1") is not True:
+            raise ApiError(422, 422, "这台运行时不支持长期令牌登录，请先升级")
+        payload["method"] = "token"
+    data = await seat_call(relay, request, "seat-login-start", payload)
     keys = ("session_id", "authorization_url", "user_code", "needs_code", "expires_in")
     return {"code": 0, "data": {key: data.get(key) for key in keys}}
 

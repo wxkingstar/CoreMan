@@ -185,3 +185,23 @@ def test_active_seat_is_the_one_marked_active_or_default() -> None:
     assert active_seat(node({"account": "solo@example.com"}), "claude") == "default"
     assert active_seat(node(SEATS), "codex") == "default"
     assert active_seat(None, "claude") == "default"
+
+
+def test_claude_token_seats_are_keyed_by_seat_and_show_the_label():
+    """长期令牌登录的 Claude 席位读不到邮箱：键按节点和席位区分，给人看席位名。"""
+    cap = {
+        "account": "",
+        "seats": [
+            {"id": "default", "account": "", "active": True, "auth": "token", "label": ""},
+            {"id": SEAT, "account": "", "active": False, "auth": "token", "label": "张三"},
+            {"id": "cccccccccccc", "account": "", "active": False, "label": "未登录"},
+        ],
+    }
+    one = node(cap, node_id="node-1")
+    assert seat_ref(one, "claude", None) == SeatRef("token#node-1:default", True, "")
+    assert seat_ref(one, "claude", SEAT) == SeatRef(f"token#node-1:{SEAT}", False, "张三")
+    assert seat_ref(one, "claude", "cccccccccccc") == SeatRef("", False, "")
+    assert seat_ref(node(cap, node_id="node-2"), "claude", SEAT).account == f"token#node-2:{SEAT}"
+    # 节点报了邮箱就按邮箱。
+    cap["seats"][1]["account"] = "B@example.com"
+    assert seat_ref(one, "claude", SEAT) == SeatRef("b@example.com", False, "b@example.com")
