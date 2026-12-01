@@ -1,5 +1,7 @@
 """私聊里建任务的确认卡点击：只有提议时私聊里的那个人点才算，点确认后按暂存的草稿建任务。
 
+调度员私聊里的建任务群（`state.mode = "group"`）也走这里：确认后建任务、建群、开工。
+
 调用方（`card_actions`）已核对卡片确实是我们发到这个会话的。
 """
 
@@ -12,9 +14,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
-from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task
+from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, chat_create, flow
+from coreman.core.work_tasks import cards, chat_create, flow, group_create
 from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -75,6 +77,8 @@ async def handle(
         state.status = "cancelled"
         await _update(session, bot, inbound, _note_card("已取消，没有建任务。"))
         return "work_task_create_cancelled"
+    if draft.get("mode") == group_create.MODE:
+        return await _create_group(session, ctx, bot, inbound, state, user, action)
     try:
         async with session.begin_nested():
             row = await chat_create.create(session, state, user, bot)
@@ -94,6 +98,38 @@ async def handle(
     line = await chat_create.done_line(session, row)
     await _update(session, bot, inbound, cards.result_card(row, line, ctx.public_base_url))
     return "work_task_created"
+
+
+async def _create_group(
+    session: AsyncSession,
+    ctx: TaskContext,
+    bot: Bot,
+    inbound: InboundEvent,
+    state: InteractionState,
+    user: User,
+    action: dict[str, Any],
+) -> str:
+    selected = action.get("selected")
+    try:
+        async with session.begin_nested():
+            row, line = await group_create.create(
+                session,
+                state,
+                user,
+                bot,
+                ctx.cipher,
+                selected=selected if isinstance(selected, dict) else {},
+                base_url=ctx.public_base_url,
+            )
+    except WorkTaskError as exc:
+        # 建群失败（多半是名单或权限问题）：任务一起回滚，这张卡作废，改好后让调度员重新出卡。
+        state.status = "cancelled"
+        note = f"没有建成：{exc.message}。改好后跟我说一声，我重新出一张卡。"
+        await _update(session, bot, inbound, _note_card(note))
+        return "work_task_group_failed"
+    state.status = "submitted"
+    await _update(session, bot, inbound, group_create.done_card(row, line, ctx.public_base_url))
+    return "work_task_group_created"
 
 
 def _note_card(text: str) -> dict[str, Any]:
