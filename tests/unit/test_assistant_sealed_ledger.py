@@ -185,7 +185,8 @@ COLUMN_REFERENCES = {
     # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
     "coreman/runtime/gateway_common/inbound.py": 11,
     "coreman/runtime/gateway_feishu/assistant_inbound.py": 1,  # 下划线开头的明文键
-    "coreman/runtime/gateway_feishu/reply_buttons.py": 2,  # 下划线开头的明文键
+    # 下划线开头的明文键；任务提问卡点击按消息编号与 card.task_id 的明文镜像核对（同 card_actions）
+    "coreman/runtime/gateway_feishu/reply_buttons.py": 4,
     "coreman/runtime/gateway_feishu/transport.py": 2,  # 下划线开头的明文键
     "coreman/runtime/scheduler/reaper.py": 1,  # 任务报错：取值后 open_value
     "coreman/runtime/worker/busy_choice.py": 1,  # 明文键 platform_user_id

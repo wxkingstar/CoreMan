@@ -623,6 +623,10 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     if current is None:
         await post(_key(root))
         return
+    # 锁住再重读：网关发送时锁着这一行，发完才写进消息 id、改成已发出。不锁就可能按发送前的
+    # 旧内容走下面「还没发出去」那条路，写回时把网关刚记下的消息 id 冲掉，卡片从此再不更新，
+    # 卡上的按钮也认不出来。
+    await session.refresh(current, with_for_update=True)
     if current.status == "pending":
         # 卡片还没发出去：直接换成最新的内容，发出去就是此刻的状态。
         current.payload = {**current.payload, "card": rendered.card, **meta}
