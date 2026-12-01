@@ -169,3 +169,14 @@ def test_every_click_outcome_has_its_own_toast():
     assert set(get_args(Outcome)) == set(TOASTS)
     assert DEFAULT_TOAST["content"] != "✓"
     assert all(t["type"] in {"info", "success", "warning", "error"} for t in TOASTS.values())
+
+
+async def test_reaction_events_are_handled_quietly():
+    async def accept(raw):
+        raise AssertionError("reaction events are not persisted")
+
+    channel = DurableChannel(accept=accept, app_id="cli_test", app_secret="synthetic")
+    handlers = channel._build_dispatcher()._processorMap
+    # 不注册的话飞书 SDK 每次都打 processor not found 的 ERROR。
+    for kind in ("created", "deleted"):
+        assert f"p2.im.message.reaction.{kind}_v1" in handlers

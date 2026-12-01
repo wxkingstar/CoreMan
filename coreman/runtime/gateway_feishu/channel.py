@@ -130,6 +130,11 @@ def card_response(accepted: object) -> dict[str, Any]:
     return response
 
 
+def _ignore(_data: Any) -> None:
+    """收到就丢的事件。"""
+    return None
+
+
 class DurableChannel(FeishuChannel):  # type: ignore[misc]  # SDK has no py.typed marker
     def __init__(
         self,
@@ -181,6 +186,10 @@ class DurableChannel(FeishuChannel):  # type: ignore[misc]  # SDK has no py.type
             .register_p2_card_action_trigger(self._on_p2_card_action_trigger)
             .register_p2_im_chat_member_bot_added_v1(self._on_p2_bot_added)
             .register_p2_im_chat_access_event_bot_p2p_chat_entered_v1(self._persist_before_ack)
+            # 应用订阅了表情回应（给消息加表情要用这类权限），但我们不处理这两个事件：
+            # 不注册的话飞书 SDK 每次都打一行 processor not found 的 ERROR。
+            .register_p2_im_message_reaction_created_v1(_ignore)
+            .register_p2_im_message_reaction_deleted_v1(_ignore)
             .build()
         )
 
