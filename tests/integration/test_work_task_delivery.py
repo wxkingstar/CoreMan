@@ -150,8 +150,8 @@ async def test_overdue_wakes_the_lead_once(db_session, monkeypatch: pytest.Monke
     # 球在人手里也叫：过了截止就看一眼。
     row.status, row.waiting_on = "waiting", {"kind": "human"}
     await db_session.commit()
-    note = await patrol.judge(db_session, row, utcnow())
-    assert note is not None and note.startswith(patrol.OVERDUE_HEAD)
+    verdict = await patrol.judge(db_session, row, utcnow())
+    assert verdict is not None and verdict.note.startswith(patrol.OVERDUE_HEAD)
     assert await patrol.tick(db_session, utcnow()) == 1
     await db_session.commit()
     await _finish_runs(db_session, row)

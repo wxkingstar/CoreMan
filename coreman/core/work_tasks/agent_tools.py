@@ -214,8 +214,8 @@ DESCRIPTIONS = {
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
         "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
         "没有在等的子任务或问题时会失败，这时直接交付。"
-        "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘，check_in_minutes"
-        "（15～240，默认 30）定下次多久后再看。"
+        "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
+        "就一次比一次长）。"
     ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
@@ -354,7 +354,6 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     "wait_for": {
         "type": "object",
         "properties": {
-            "check_in_minutes": {"type": "integer", "minimum": 15, "maximum": 240},
             "wake_on": {"type": "string", "enum": ["all", "any"]},
         },
         "additionalProperties": False,
@@ -975,11 +974,6 @@ async def wait_for(
         "codes": [c.code for c in pending],
         "human_text": clip(f"等 {'、'.join(c.code for c in pending)} 的结果", SUMMARY_MAX),
     }
-    minutes = (args or {}).get("check_in_minutes")
-    if minutes is not None:
-        if not isinstance(minutes, int) or not 15 <= minutes <= 240:
-            raise Invalid("check_in_minutes 要是 15～240 的整数")
-        row.waiting_on["check_in_minutes"] = minutes
     wake_on = (args or {}).get("wake_on")
     if wake_on is not None:
         if wake_on not in ("all", "any"):
