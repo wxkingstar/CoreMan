@@ -433,7 +433,13 @@ async def get_task(
 
 
 async def invoke(
-    session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
+    session: AsyncSession,
+    capability: Capability,
+    bot: Bot,
+    name: str,
+    args: dict[str, Any],
+    *,
+    cipher: Cipher | None = None,
 ) -> dict[str, Any] | str:
     """工具结果：多数是 JSON 对象；get_task 直接回纯文本，省得 Markdown 被转义成一行。"""
     if is_assistant(bot) and name not in PRIVATE_NAMES:
@@ -452,12 +458,17 @@ async def invoke(
             return {"error": "invalid_arguments", "message": "code 要是任务编号"}
         return await get_task(session, bot, capability, args)
     if name in PRIVATE_NAMES:
-        return await _private_tool(session, capability, bot, name, args)
+        return await _private_tool(session, capability, bot, name, args, cipher)
     return {"error": "unknown_tool"}
 
 
 async def _private_tool(
-    session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
+    session: AsyncSession,
+    capability: Capability,
+    bot: Bot,
+    name: str,
+    args: dict[str, Any],
+    cipher: Cipher | None,
 ) -> dict[str, Any]:
     if not capability.private:
         return {"error": "not_private", "stop": True, "message": "只有私聊里能建任务"}
@@ -480,6 +491,6 @@ async def _private_tool(
         if not group_create.is_dispatcher(bot) or is_assistant(bot):
             return {"error": "not_dispatcher", "stop": True, "message": "只有调度员能建任务群"}
         return await group_create.propose(
-            session, bot=bot, chat_task=chat_task, user=actor, args=args
+            session, bot=bot, chat_task=chat_task, user=actor, args=args, cipher=cipher
         )
     return await chat_create.propose(session, bot=bot, chat_task=chat_task, user=actor, args=args)

@@ -20,6 +20,8 @@ from coreman.core.bus import outbox
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User, WorkTask
+from coreman.core.errors import ApiError
+from coreman.core.feishu_apps import management
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
@@ -38,6 +40,13 @@ BOT_BATCH = 5
 PEOPLE_BATCH = 50
 REQUESTER = "requester"
 ROLE_LABELS = {"requirement": "需求负责人", "tech": "技术负责人"}
+# 以应用身份建群、拉人要的权限：开发者后台里的名字 → 开通其中任一即可。
+NEEDED_SCOPES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("创建群", ("im:chat:create", "im:chat")),
+    ("添加、移除群成员", ("im:chat.members:write_only", "im:chat")),
+)
+# 飞书：应用没开通调这个接口要的权限。
+NO_SCOPE = 99991672
 GROUP_NAME_MAX = 60
 PENDING = {
     "status": "pending_confirmation",
@@ -117,7 +126,13 @@ def _ids(raw: Any, label: str, limit: int) -> list[uuid.UUID] | str:
 
 
 async def propose(
-    session: AsyncSession, *, bot: Bot, chat_task: Task, user: User, args: dict[str, Any]
+    session: AsyncSession,
+    *,
+    bot: Bot,
+    chat_task: Task,
+    user: User,
+    args: dict[str, Any],
+    cipher: Cipher | None = None,
 ) -> dict[str, Any]:
     """校验、暂存，在这个私聊里发建群确认卡。同一轮同样的参数只出一张卡。"""
     # 牵头的是调度员自己：借私聊建任务的校验，接手人固定为它。
@@ -162,6 +177,10 @@ async def propose(
         roles[key] = role
     # 负责人一定进群，不放进可去掉的名单里。
     people = [p for p in people if p["id"] not in {r["id"] for r in roles.values()}]
+    # 先看应用身份权限够不够，免得群建出来了人却拉不进去。
+    gap = await permission_gap(bot, cipher) if cipher is not None else ""
+    if gap:
+        return {"error": "missing_app_scope", "stop": True, "message": gap}
     event = (
         await session.get(InboundEvent, chat_task.inbound_event_id)
         if chat_task.inbound_event_id
@@ -386,8 +405,43 @@ def _default_client(app_id: str, secret: str) -> FeishuClient:
 make_client: ClientFactory = _default_client
 
 
+def _scope_hint(label: str) -> str:
+    return f"我的飞书应用缺少应用身份的「{label}」权限，请管理员在开发者后台开通并发布新版本"
+
+
+async def permission_gap(dispatcher: Bot, cipher: Cipher) -> str:
+    """建群、拉人要的应用身份权限缺哪项（说给人听）；都有时返回空。查不到不拦，建群时再报。"""
+    try:
+        config = credentials(dispatcher, cipher)
+    except ValueError as exc:
+        return str(exc)
+    client = make_client(config["app_id"], config["app_secret"])
+    try:
+        states = await management.tenant_scope_states(
+            client, sorted({s for _, options in NEEDED_SCOPES for s in options})
+        )
+    except ApiError as exc:
+        log.warning("work_task_group_scope_check_failed", error=str(exc))
+        return ""
+    finally:
+        await client.aclose()
+    gaps: list[str] = []
+    for label, options in NEEDED_SCOPES:
+        if any(states.get(s) == "granted" for s in options):
+            continue
+        waiting = any(states.get(s) == "pending" for s in options)
+        gaps.append(f"「{label}」（{options[0]}，{'待管理员审核' if waiting else '没开通'}）")
+    if not gaps:
+        return ""
+    return (
+        f"我的飞书应用缺少应用身份的{'、'.join(gaps)}权限，建不了任务群。请管理员在开发者后台"
+        "给应用身份开通并发布新版本后再试"
+    )
+
+
 def _reason(exc: FeishuError) -> str:
     hints = {
+        NO_SCOPE: _scope_hint("创建群"),
         232024: "你不在我的可用范围内，请管理员把你加进来",
         232043: "飞书认不出你的身份（群主）",
         232019: "飞书限流，稍后再点一次",
@@ -421,7 +475,12 @@ async def _add(
             log.warning(
                 "work_task_group_add_failed", code=exc.code, id_type=id_type, ids=list(batch)
             )
-            missed += [f"{name}（飞书返回错误 {exc.code}）" for name in batch.values()]
+            why = (
+                _scope_hint("添加、移除群成员")
+                if exc.code == NO_SCOPE
+                else (f"飞书返回错误 {exc.code}")
+            )
+            missed.append(f"{'、'.join(batch.values())}（{why}）")
             continue
         data = body.get("data") or {}
         for field, why in _MISSED.items():
