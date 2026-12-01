@@ -1073,3 +1073,80 @@ async def test_a_group_asker_is_mentioned(client, app, db_session, fake) -> None
     await batch.notify(db_session, state, "t", "批量操作已结束")
     await db_session.commit()
     assert (await notices(db_session))[-1] == "<at id=ou_human></at> 批量操作已结束"
+
+
+async def test_an_ended_batch_is_kept_for_good_but_cannot_be_retried_after_a_day(
+    client, app, db_session, db_engine, fake
+) -> None:
+    bot, user, task = await turn(db_session, app)
+    await submit(client, app, task, user, lines(row("A"), row("BAD-2")))
+    await release(app, task)
+    state = await state_of(db_session)
+    await click(db_session, db_engine, bot, task, state.id, "confirm")
+    await run_all(db_session, db_engine)
+    assert await statuses(db_session) == ["ok", "http_error"]
+    later = utcnow() + confirm.KEEP + timedelta(minutes=1)
+    async with app.state.session_factory() as session:
+        assert await confirm.sweep(session, later) == 1
+        await session.commit()
+    kept = await state_of(db_session)
+    assert kept.expires_at is None and batch.phase(kept) == "finished"
+    assert await statuses(db_session) == ["ok", "http_error"]
+    async with app.state.session_factory() as session:
+        # 留档的批次不再被清理任务和补排捡起，也不能再重试。
+        assert await confirm.sweep(session, later + timedelta(days=30)) == 0
+        assert await batch.revive(session, later) == 0
+        locked = await session.get(InteractionState, state.id, with_for_update=True)
+        assert locked is not None
+        assert await batch.requeue(session, locked, batch.RETRY, later) == 0
+        await session.commit()
+    assert await statuses(db_session) == ["ok", "http_error"]
+
+
+async def test_an_unanswered_card_is_kept_as_expired_after_a_day(
+    client, app, db_session, db_engine, fake
+) -> None:
+    _, user, task = await turn(db_session, app)
+    await submit(client, app, task, user, lines(row("A")))
+    await release(app, task)
+    card = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert card is not None
+    card.status = "sent"
+    card.payload = {**card.payload, "_feishu_message_id": "om_card"}
+    await db_session.commit()
+    async with app.state.session_factory() as session:
+        await confirm.sweep(session, utcnow() + confirm.TTL + timedelta(minutes=1))
+        await session.commit()
+    assert (await state_of(db_session)).status == "expired"
+    async with app.state.session_factory() as session:
+        assert await confirm.sweep(session, utcnow() + confirm.KEEP + timedelta(minutes=1)) == 1
+        await session.commit()
+    kept = await state_of(db_session)
+    assert kept.status == "expired" and kept.expires_at is None
+    assert await statuses(db_session) == ["pending"]
+    assert "超过重新发起的期限" in text_of((await updates(db_session))[-1])
+    assert fake.sent == []  # type: ignore[attr-defined]
+
+
+async def test_a_confirmed_batch_that_never_started_is_kept_and_never_revived(
+    client, app, db_session, fake
+) -> None:
+    _, user, task = await turn(db_session, app)
+    await submit(client, app, task, user, lines(row("A")))
+    await release(app, task)
+    state = await state_of(db_session)
+    # 确认后进程没了、没开跑：已确认、没有段号，保留期满。
+    state.status = "submitted"
+    state.expires_at = utcnow() - timedelta(minutes=1)
+    await db_session.commit()
+    later = utcnow() + confirm.KEEP + timedelta(minutes=1)
+    async with app.state.session_factory() as session:
+        # 先挪到第一次发卡后 24 小时，到期再留档。
+        assert await confirm.sweep(session, utcnow()) == 1
+        await session.commit()
+        assert await confirm.sweep(session, later) == 1
+        await session.commit()
+        assert await batch.revive(session, later) == 0
+    kept = await state_of(db_session)
+    assert kept.expires_at is None and batch.phase(kept) == "not_started"
+    assert fake.sent == []  # type: ignore[attr-defined]

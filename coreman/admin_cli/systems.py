@@ -137,7 +137,9 @@ def register(sub: Any) -> None:
     p = leaf(ops, "delete", "删除业务系统", delete)
     p.add_argument("key")
     add_yes(p)
-    leaf(ops, "batches", "列出近期的批量写操作（结束 24 小时后清理）", batches)
+    p = leaf(ops, "batches", "按页列出批量写操作（新的在前，长期留档）", batches)
+    p.add_argument("--page", type=int, default=1, help="第几页，默认 1")
+    p.add_argument("--per-page", type=int, default=50, help="每页几批，默认 50，最多 200")
     p = leaf(ops, "batch-items", "查看批量写操作的各项：参数、状态与结果摘要", batch_items)
     p.add_argument("id", help="批次 id，可以只写开头几位（见 systems batches）")
     p.add_argument("--status", choices=ITEM_STATUSES, help="只看这种结果的项")
@@ -440,12 +442,12 @@ def batch_result(row: dict[str, Any]) -> str | None:
 
 
 async def batches(c: AdminClient, args: argparse.Namespace) -> int:
-    rows = await c.collect(BATCHES)
+    data = await c.get(BATCHES, page=args.page, per_page=args.per_page)
     if args.json:
-        output.dump(rows)
+        output.dump(data["items"])
     else:
         output.table(
-            rows,
+            data["items"],
             [
                 ("批次 id", lambda r: r["id"][:8]),
                 ("发起时间", "created_at"),
@@ -456,8 +458,10 @@ async def batches(c: AdminClient, args: argparse.Namespace) -> int:
                 ("进度", batch_progress),
                 ("结果", batch_result),
             ],
-            empty="（没有近期的批量写操作；批次在结束 24 小时后清理）",
+            empty="（这一页没有批量写操作）",
         )
+        pages = -(-data["total"] // data["per_page"]) if data["per_page"] else 1
+        print(f"\n第 {data['page']}/{max(pages, 1)} 页，共 {data['total']} 批")
     return 0
 
 
