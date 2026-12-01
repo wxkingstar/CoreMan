@@ -24,7 +24,7 @@ from coreman.core.assistants import kinds
 from coreman.core.assistants.kinds import APPROVAL_RESULT_KIND, PLATFORM_TURN_KINDS
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks
-from coreman.core.chat import solo_group, topics
+from coreman.core.chat import card_replies, solo_group, topics
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.chat.reachability import private_chat
 from coreman.core.cloud_proxy.resume import RESUME_KIND as APPROVAL_RESUME_KIND
@@ -40,7 +40,6 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
-from coreman.core.feishu_cards.reply_buttons import parse_reply
 from coreman.core.personal_credentials.service import RESUME_KIND
 
 AAD = "feishu_personal.task_capability.v1"
@@ -201,25 +200,12 @@ def _verified_message(
         raise ValueError("verified_private_origin_required")
 
 
-def _verified_click(header: dict[str, Any], source: dict[str, Any], event: InboundEvent) -> None:
-    """回复按钮点出来的消息：原始回调是提问人本人点的回复按钮，会话与点击人与落库的列一致。
+def _verified_click(event: InboundEvent) -> None:
+    """回复按钮或表单点出来的消息：原始回调是提问人本人点的，会话与点击人与落库的列一致。
 
     是不是私聊由调用方另按私聊记录核验（回调本身不带会话类型）。
     """
-    operator, context = source.get("operator") or {}, source.get("context") or {}
-    action = source.get("action") or {}
-    if not isinstance(operator, dict) or not isinstance(context, dict):
-        raise ValueError("verified_private_origin_required")
-    click = parse_reply(action.get("value") if isinstance(action, dict) else None)
-    if (
-        click is None
-        or not header.get("tenant_key")
-        or not header.get("app_id")
-        or context.get("open_chat_id") != event.chat_id
-        or operator.get("open_id") != event.sender_open_id
-        or operator.get("user_id") != event.sender_platform_user_id
-        or click.requester != event.sender_platform_user_id
-    ):
+    if not card_replies.asker_click(event):
         raise ValueError("verified_private_origin_required")
 
 
@@ -251,7 +237,7 @@ async def verified_origin_scope(session: AsyncSession, task: Task, actor: str) -
         raise ValueError("verified_private_origin_required")
     click = header.get("event_type") == "card.action.trigger"
     if click:
-        _verified_click(header, source, event)
+        _verified_click(event)
     else:
         _verified_message(header, source, event, solo=solo)
     speaker = await resolve_speaker(

@@ -657,3 +657,48 @@ async def test_declared_headers_are_staged_and_sent_as_confirmed(
     pressed = await press(db_session, bot, task, state.id)
     assert await run_click(db_session, db_engine, pressed) == "systems_write_done"
     assert fake.matched == ["12"]  # type: ignore[attr-defined]
+
+
+def _as_click(event: InboundEvent, *, requester: str = "human", form: bool = False) -> None:
+    """把这一轮的入站改成回复按钮点出来的消息（或表单提交），点击人是 human。"""
+    value: dict[str, Any] = (
+        {"action": "form", "requester": requester, "title": "补全", "labels": {"a": "金额"}}
+        if form
+        else {"action": "reply", "text": "提交收款", "requester": requester}
+    )
+    event.payload = {
+        **event.payload,
+        "raw": {
+            "header": {
+                "event_type": "card.action.trigger",
+                "app_id": "cli_test",
+                "tenant_key": "tenant-test",
+            },
+            "event": {
+                "operator": {"user_id": "human", "open_id": "ou_human"},
+                "context": {"open_chat_id": event.chat_id, "open_message_id": "om_prev"},
+                "action": {"value": value, "form_value": {"a": "100"} if form else None},
+            },
+        },
+    }
+
+
+@pytest.mark.parametrize("form", [False, True])
+async def test_asker_click_in_group_can_stage_writes(client, app, db_session, fake, form) -> None:
+    _, user, task = await turn(db_session, app, "group")
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    assert event is not None
+    _as_click(event, form=form)
+    await db_session.commit()
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation"
+
+
+async def test_click_for_someone_else_stages_nothing(client, app, db_session, fake) -> None:
+    _, user, task = await turn(db_session, app, "group")
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    assert event is not None
+    _as_click(event, requester="someone-else")
+    await db_session.commit()
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out["error"] == "confirmation_unavailable"

@@ -11,6 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox
+from coreman.core.chat import card_replies
 from coreman.core.db.models import InteractionState, Task
 from coreman.core.feishu_docs import resume
 from coreman.core.feishu_docs.policy import DocsScope
@@ -18,7 +19,7 @@ from coreman.core.timeutils import utcnow
 
 CARD_EVENT = "feishu_group_write"
 KIND = "feishu_group_write"
-TTL = timedelta(minutes=10)
+TTL = timedelta(minutes=60)
 RESULT_KEY = resume.CONFIRM_RESULT_KEY
 MAX_VALUE = 500
 TITLES = {
@@ -94,7 +95,7 @@ def card(
                     "tag": "markdown",
                     "content": (
                         "<font color='grey'>只有提问人能操作，将以提问人身份执行，"
-                        "10 分钟内有效。</font>"
+                        "60 分钟内有效。</font>"
                     ),
                 },
             ]
@@ -112,15 +113,16 @@ async def propose(
 ) -> dict[str, Any]:
     from coreman.core.feishu_docs import write_tools
 
-    raw = scope.event.payload.get("raw") or {}
-    if (
-        scope.event.kind != "message"
-        or (raw.get("header") or {}).get("event_type") == "card.action.trigger"
+    if scope.event.kind != "message" or (
+        card_replies.is_click(scope.event.payload or {})
+        and not card_replies.asker_click(scope.event)
     ):
-        # 点卡片开的回合过不了 group_card_scope 的来源核验，发出去的确认卡永远点不动。
+        # 只有提问人本人打字、点回复按钮或提交表单开的回合，确认卡才过得了 group_card_scope。
         return {
             "error": "confirmation_unavailable",
-            "hint": "这一轮由卡片按钮触发，无法发确认卡。请提问人直接发一条消息说明要做的事。",
+            "hint": (
+                "这一轮不是提问人本人发起的，无法发确认卡。请提问人直接发一条消息说明要做的事。"
+            ),
         }
     # 按任务串行，同参数并发提议时只出一张卡。
     await session.scalar(select(Task.id).where(Task.id == scope.task.id).with_for_update())

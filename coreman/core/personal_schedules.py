@@ -36,7 +36,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants.records import is_assistant, unsupported
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat import interactions, topics
+from coreman.core.chat import card_replies, interactions, topics
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.cron.precheck import PrecheckError, validate_script
 from coreman.core.cron.schedule import next_run
@@ -1015,11 +1015,14 @@ async def group_scope(session: AsyncSession, task: Task, actor: str) -> GroupOri
 
 
 def _group_message(platform: str, raw: dict[str, Any], event: InboundEvent) -> bool:
-    """原始回调就是这个群里、这位发送人打字发来的消息，与落库的列一致。"""
+    """原始回调就是这个群里、这位发送人打字发来的消息，或他本人点的回复按钮、提交的表单，与落库
+    的列一致。"""
     if platform == "feishu":
         header, source = raw.get("header") or {}, raw.get("event") or {}
         if not isinstance(header, dict) or not isinstance(source, dict):
             return False
+        if header.get("event_type") == card_replies.CLICK_EVENT:
+            return card_replies.asker_click(event)
         message, sender = source.get("message") or {}, source.get("sender") or {}
         ids = sender.get("sender_id") if isinstance(sender, dict) else None
         return (
@@ -1047,7 +1050,7 @@ def _group_message(platform: str, raw: dict[str, Any], event: InboundEvent) -> b
 
 
 async def verified_group_origin(session: AsyncSession, task: Task, actor: str) -> GroupOrigin:
-    """核验持久化的群聊来源：发言人本人打字发来的消息。任务生命周期由调用方另行检查。"""
+    """核验持久化的群聊来源：发言人本人打字发来的消息，或他本人点的回复按钮、提交的表单。任务生命周期由调用方另行检查。"""
     event = (
         await session.get(InboundEvent, task.inbound_event_id) if task.inbound_event_id else None
     )
