@@ -306,7 +306,19 @@ async def group_mention(
     if open_id is None and (
         await session.scalar(select(InboundEvent.id).where(*spoke).limit(1)) is None
     ):
-        return None
+        # 调度员自己建的任务群：人是它拉进来的，问题照样画在群里（不私聊），
+        # 「等你处理」消息流卡片负责提醒他（见 nudges）。
+        built = await session.scalar(
+            select(WorkTaskEvent.id)
+            .where(
+                WorkTaskEvent.work_task_id == root.id,
+                WorkTaskEvent.kind == "comment",
+                WorkTaskEvent.agent_detail["chat_id"].astext == root.chat_id,
+            )
+            .limit(1)
+        )
+        if built is None:
+            return None
     person = await session.get(User, user_id)
     return (f"<at id={open_id}></at>" if open_id else f"**{name_of(person)}**"), [pid]
 
