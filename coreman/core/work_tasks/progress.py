@@ -41,6 +41,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
+from coreman.core.work_tasks import delivery
 from coreman.core.work_tasks.service import clip, name_of
 
 ASK_PREFIX = "[问题]"
@@ -467,6 +468,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             elements.append({"tag": "markdown", "content": "\n".join(["**还要人处理**", *todo])})
     elif root.summary:
         elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
+    stage = delivery.line(root)
+    if stage:
+        elements.append({"tag": "markdown", "content": stage})
     if need:
         elements.append({"tag": "markdown", "content": f"**现在要你定** {one}".rstrip()})
         elements += need

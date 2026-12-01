@@ -122,6 +122,7 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "review_required": row.review_required,
         "priority": row.priority,
         "goal_kind": row.goal_kind,
+        "delivery": row.delivery,
         "due_at": row.due_at,
         "start_mode": row.start_mode,
         "claimed_at": row.claimed_at,

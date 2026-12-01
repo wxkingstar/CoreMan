@@ -1,0 +1,148 @@
+"""开发类任务以上线为终点：阶段记在顶层任务上，合并、发布前要人拍板，上线要有证据。
+
+阶段：开发 → 开 PR → 测试环境验证 → 批准合并 → 已合并 → 批准发布 → 已上线。
+做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；批准两步要写明拍板人，
+平台核对他在这件事里确实回答过问题（`ask_human`）。开发类没到「已上线」，牵头的调度员不能交付。
+见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
+"""
+
+from __future__ import annotations
+
+import uuid
+from typing import Any
+
+from sqlalchemy import or_, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import Bot, User, WorkTask
+from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now
+
+STAGES = {
+    "developing": "开发",
+    "pr_open": "已开 PR",
+    "testing": "测试环境验证",
+    "merge_approved": "批准合并",
+    "merged": "已合并",
+    "release_approved": "批准发布",
+    "released": "已上线",
+}
+ORDER = list(STAGES)
+APPROVALS = {"merge_approved": "merged", "release_approved": "released"}
+URL_MAX = 2000
+NOTE_MAX = 200
+
+
+async def root_of(session: AsyncSession, row: WorkTask) -> WorkTask:
+    if row.root_id is None or row.root_id == row.id:
+        return row
+    root = await session.get(WorkTask, row.root_id)
+    return root or row
+
+
+async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | None:
+    """这件事里回答过问题的同事：拍板人只能是他们。"""
+    try:
+        user_id = uuid.UUID(str(raw))
+    except ValueError:
+        return None
+    from coreman.core.work_tasks.progress import ASK_PREFIX
+
+    answered = await session.scalar(
+        select(WorkTask.id)
+        .where(
+            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            WorkTask.assignee_user_id == user_id,
+            WorkTask.status == "done",
+            WorkTask.brief.startswith(ASK_PREFIX, autoescape=True),
+        )
+        .limit(1)
+    )
+    if answered is None:
+        return None
+    user = await session.get(User, user_id)
+    return user if user is not None and user.status == "active" else None
+
+
+def _url(value: Any) -> str:
+    url = value.strip() if isinstance(value, str) else ""
+    if url and not url.startswith(("https://", "http://")):
+        raise WorkTaskError(422, "url 要以 https:// 开头")
+    return url[:URL_MAX]
+
+
+async def record(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    """记一个阶段。参数问题抛 422（员工改了重交）。"""
+    root = await root_of(session, row)
+    if root.goal_kind != "development":
+        raise WorkTaskError(422, f"{root.code} 不是开发类任务，不用记阶段")
+    stage = args.get("stage")
+    if stage not in STAGES:
+        raise WorkTaskError(422, f"stage 要是 {'、'.join(STAGES)} 之一")
+    url = _url(args.get("url"))
+    note = clip(str(args.get("note") or "").strip(), NOTE_MAX)
+    data: dict[str, Any] = dict(root.delivery or {})
+    history = list(data.get("history") or [])
+    done = {h.get("stage") for h in history}
+    entry: dict[str, Any] = {"stage": stage, "at": now().isoformat(), "by": me.name}
+    if stage == "pr_open":
+        if not url:
+            raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
+        data["pr_url"] = url
+    if stage in APPROVALS:
+        who = await approver(session, root, args.get("approver_id"))
+        if who is None:
+            raise WorkTaskError(
+                422,
+                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；先问技术负责人，"
+                "他同意后再记",
+            )
+        entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
+        data[f"{stage}_by"] = str(who.id)
+    if stage == "merged" and "merge_approved" not in done:
+        raise WorkTaskError(422, "合并前要先有人批准合并（merge_approved）")
+    if stage == "released":
+        if "release_approved" not in done:
+            raise WorkTaskError(422, "发布前要先有人批准发布（release_approved）")
+        version = clip(str(args.get("version") or "").strip(), 100)
+        if not url or not version:
+            raise WorkTaskError(422, "已上线要给 url（发布记录）和 version（线上版本号）作为证据")
+        data["release_url"], data["version"] = url, version
+        entry["version"] = version
+    if url:
+        entry["url"] = url
+    if note:
+        entry["note"] = note
+    history.append(entry)
+    data["stage"], data["history"] = stage, history
+    root.delivery = data
+    text = f"阶段：{STAGES[stage]}"
+    if entry.get("approver"):
+        text += f"（{entry['approver']}拍板）"
+    if stage == "released":
+        text += f"，线上版本 {entry['version']}"
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(text, 200),
+        detail=entry,
+    )
+    return {"ok": True, "stage": stage}
+
+
+def released(root: WorkTask) -> bool:
+    return (root.delivery or {}).get("stage") == "released"
+
+
+def line(root: WorkTask) -> str:
+    """进展卡上的一行：走到哪一步了。"""
+    if root.goal_kind != "development":
+        return ""
+    stage = (root.delivery or {}).get("stage") or "developing"
+    at = ORDER.index(stage) if stage in ORDER else 0
+    steps = [f"**{STAGES[s]}**" if i == at else STAGES[s] for i, s in enumerate(ORDER)]
+    return "**阶段**：" + " → ".join(steps)

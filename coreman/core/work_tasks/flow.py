@@ -110,7 +110,12 @@ async def resume_parent(session: AsyncSession, parent_id: int, *, base_url: str)
             select(WorkTask).where(WorkTask.parent_id == parent.id, WorkTask.code.in_(codes))
         )
     )
-    if not children or not all(settled(c) for c in children):
+    # wake_on=any：有一件有结果就交回，其余的接着等（交回的只带已有结果的那几件）。
+    if (parent.waiting_on or {}).get("wake_on") == "any":
+        children = [c for c in children if settled(c)]
+        if not children:
+            return
+    elif not children or not all(settled(c) for c in children):
         return
     bot = await session.get(Bot, parent.assignee_bot_id)
     if bot is None:
