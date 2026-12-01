@@ -15,7 +15,7 @@ from coreman.api.errors import ApiError
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, WorkTask
-from coreman.core.work_tasks import agent_tools, group_create, tools
+from coreman.core.work_tasks import agent_tools, group_create, group_manage, tools
 
 router = APIRouter(tags=["work-tasks"])
 MAX_BODY = 65_536
@@ -76,7 +76,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             assistant=is_assistant(bot),
             dispatcher=group_create.is_dispatcher(bot),
         ) + (
-            agent_tools.definitions(group_lead=group_create.can_add(current, bot))
+            agent_tools.definitions(group_lead=await group_manage.own_group(session, current, bot))
             if current
             else []
         )

@@ -20,7 +20,7 @@ from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
-from coreman.core.work_tasks import cards, execute, group_create, progress
+from coreman.core.work_tasks import cards, execute, group_create, group_manage, progress
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
@@ -51,7 +51,18 @@ LONG_MAX = 20000
 ARTIFACTS_MAX = 20
 ADD_MAX = 20
 # 只给牵头、而且这件事有群的调度员。
-GROUP_TOOLS = frozenset({"add_to_group"})
+GROUP_TOOLS = frozenset(
+    {
+        "add_to_group",
+        "update_group",
+        "set_announcement",
+        "set_top_notice",
+        "set_speaking",
+        "remove_from_group",
+        "add_group_tab",
+        "dissolve_group",
+    }
+)
 
 TASK_POLICY = """
 # Working on a task
@@ -192,6 +203,40 @@ DESCRIPTIONS = {
         "要在群里和人沟通、问人或派活前，先把他拉进群，不要私聊；已经在群里的不用拉。"
         "返回拉进来的和没拉进来的（带原因），没拉进来的在群里说一句，请群主手动拉。"
     ),
+    "update_group": (
+        f"改这件事的群名（≤{group_manage.NAME_MAX} 字）或群描述"
+        f"（≤{group_manage.DESCRIPTION_MAX} 字），至少给一个。群名保留任务编号。"
+    ),
+    "set_announcement": (
+        f"整篇替换群公告（≤{group_manage.ANNOUNCEMENT_MAX} 字）。content 按行写："
+        "「# 」标题、「## 」小标题、「- 」列表、「1. 」编号，其余是正文，"
+        "链接写成 [文字](https://…)。写目标、需求负责人和技术负责人、分工、里程碑、"
+        "验收标准、任务页链接；计划或分工变了就重写。pin=true 时同时把公告置顶。"
+    ),
+    "set_top_notice": (
+        "群置顶：what=message 时以你的身份在群里发 text（"
+        f"≤{group_manage.NOTICE_MAX} 字）并置顶，用于关键决定、截止时间、当前最要紧的事；"
+        "what=announcement 置顶群公告；what=clear 取消置顶。群里同时只有一条置顶。"
+    ),
+    "set_speaking": (
+        "群发言权限：mode=all_members 所有人可发言；only_owner 只有群主和管理员（含你）可发言；"
+        "moderator_list 只有 ids 里的同事（find_assignees 返回的 id）可发言"
+        "（会把名单改成正好这些人）。"
+        "只在讨论跑偏、刷屏或进入需要安静收尾的阶段时用，用完记得改回 all_members，并在群里说明。"
+    ),
+    "remove_from_group": (
+        "把同事或 AI 员工移出这件事的群：ids 是 find_assignees 返回的 id。"
+        "只移出确实不再参与的人，并在群里说明原因；群主移不出。"
+    ),
+    "add_group_tab": (
+        "给群加一个标签页：name ≤30 字，url 以 https:// 开头。"
+        "放这件事常用的文档、需求、看板、PR 列表等链接；任务页平台建群时已经加好。"
+    ),
+    "dissolve_group": (
+        "申请解散这件事的群：reason ≤80 字。平台在群里发确认卡，群主或代表人点确认才解散，"
+        "解散后群聊记录不保留。只在有人明确要求解散时用；任务做完平台会自动给群名加「已完成」，"
+        "不用解散。"
+    ),
     "report_stuck": (
         f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
@@ -278,6 +323,53 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"ids": {"type": "array", "items": _STR, "maxItems": ADD_MAX}},
         "required": ["ids"],
+        "additionalProperties": False,
+    },
+    "update_group": {
+        "type": "object",
+        "properties": {"name": _STR, "description": _STR},
+        "additionalProperties": False,
+    },
+    "set_announcement": {
+        "type": "object",
+        "properties": {"content": _STR, "pin": {"type": "boolean"}},
+        "required": ["content"],
+        "additionalProperties": False,
+    },
+    "set_top_notice": {
+        "type": "object",
+        "properties": {
+            "what": {"type": "string", "enum": ["message", "announcement", "clear"]},
+            "text": _STR,
+        },
+        "required": ["what"],
+        "additionalProperties": False,
+    },
+    "set_speaking": {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": list(group_manage.SPEAKING_MODES)},
+            "ids": {"type": "array", "items": _STR, "maxItems": 50},
+        },
+        "required": ["mode"],
+        "additionalProperties": False,
+    },
+    "remove_from_group": {
+        "type": "object",
+        "properties": {"ids": {"type": "array", "items": _STR, "maxItems": ADD_MAX}},
+        "required": ["ids"],
+        "additionalProperties": False,
+    },
+    "add_group_tab": {
+        "type": "object",
+        "properties": {"name": _STR, "url": _STR},
+        "required": ["name", "url"],
+        "additionalProperties": False,
+    },
+    "dissolve_group": {
+        "type": "object",
+        "properties": {"reason": _STR},
+        "required": ["reason"],
         "additionalProperties": False,
     },
     "report_stuck": {
@@ -830,8 +922,8 @@ async def report_stuck(
 async def add_to_group(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], cipher: Cipher | None
 ) -> dict[str, Any]:
-    if cipher is None or not group_create.can_add(row, me):
-        raise WorkTaskError(409, "只有牵头这件事的调度员能往这件事的群里拉人")
+    if cipher is None or not await group_manage.own_group(session, row, me):
+        raise WorkTaskError(409, "只有牵头这件事、自己建了群的调度员能往群里拉人")
     raw = args.get("ids")
     if not isinstance(raw, list) or not raw or not all(isinstance(i, str) for i in raw):
         raise Invalid("ids 要是 find_assignees 返回的 id 列表")
@@ -888,6 +980,37 @@ async def add_to_group(
     }
 
 
+_MANAGE = {
+    "update_group": group_manage.update_group,
+    "set_announcement": group_manage.set_announcement,
+    "set_top_notice": group_manage.set_top_notice,
+    "set_speaking": group_manage.set_speaking,
+    "remove_from_group": group_manage.remove_from_group,
+    "add_group_tab": group_manage.add_tab,
+}
+
+
+async def _manage(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    name: str,
+    args: dict[str, Any],
+    cipher: Cipher | None,
+) -> dict[str, Any]:
+    """管理自己建的任务群：参数问题让员工改了重交，飞书或权限问题如实交回。"""
+    if cipher is None or not await group_manage.own_group(session, row, me):
+        raise WorkTaskError(409, "只有牵头这件事、自己建了群的调度员能管理这个群")
+    try:
+        if name == "dissolve_group":
+            return await group_manage.request_dissolve(session, row, me, args)
+        return await _MANAGE[name](session, row, me, cipher, args)
+    except WorkTaskError as exc:
+        if exc.status == 422:
+            raise Invalid(exc.message) from None
+        raise
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -923,6 +1046,8 @@ async def invoke(
                 return await report_stuck(session, row, me, args, chat_task_id)
             if name == "add_to_group":
                 return await add_to_group(session, row, me, args, cipher)
+            if name in GROUP_TOOLS:
+                return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
                 waited = await wait_for(session, row, me)
                 await progress.refresh(session, row, base_url=base_url)

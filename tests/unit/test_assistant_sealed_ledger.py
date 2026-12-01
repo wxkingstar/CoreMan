@@ -130,6 +130,7 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/systems_batch_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/cloud_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_create_cards.py": 1,  # 交互状态，session.scalar
+    "coreman/runtime/worker/work_task_group_cards.py": 1,  # 解散确认的交互状态，session.scalar
     "coreman/runtime/worker/assistant_write_cards.py": 1,  # 交互状态，session.scalar
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
@@ -278,6 +279,8 @@ WRITE_STATEMENTS = {
     "coreman/core/work_tasks/chat_create.py": 1,  # 私聊建任务确认：经 ORM 新建，flush 钩子封存
     # 调度员建任务群确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/group_create.py": 1,
+    # 任务群解散确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
+    "coreman/core/work_tasks/group_manage.py": 1,
     # 业务系统写操作确认：经 ORM 新建与修改，flush 钩子封存（暂存的请求另以任务为 AAD 加密）
     "coreman/core/systems_catalog/confirm.py": 1,
     # 成员本机写操作确认：经 ORM 新建，flush 钩子封存（暂存的请求另以确认单与成员为 AAD 加密）
