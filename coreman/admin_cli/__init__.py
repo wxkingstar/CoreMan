@@ -19,6 +19,7 @@ from coreman.admin_cli import (
     approvals,
     bots,
     knowledge,
+    mcp_install,
     org,
     output,
     platform,
@@ -57,6 +58,7 @@ def register(sub: Any) -> None:
     p.set_defaults(local=_login)
     p = sub.add_parser("logout", help="吊销本机的登录并删掉保存的令牌")
     p.set_defaults(local=_logout)
+    mcp_install.register(sub)
     leaf(sub, "whoami", "当前以谁的身份操作", whoami)
     ops = group(sub, "api", "直接调用管理 API（覆盖其余管理后台操作）")
     for method in ("get", "post", "put", "patch", "delete"):
