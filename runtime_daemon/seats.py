@@ -15,6 +15,10 @@ Antigravity 的 CLI 没有换配置目录的办法，登录令牌是 HOME 下的
 
 当前席位写进守护进程自己的环境变量：之后启动的驱动、健康检查、技能安装、MCP 授权都用它。
 登录由节点上的 CLI 完成（见 `SeatLogins`），令牌留在该席位目录里，不经过 CoreMan。
+
+Claude 席位还可以用长期令牌登录（`claude setup-token`，有效 1 年、只有推理权限、不能刷新）：
+令牌存在席位目录的 `CLAUDE_TOKEN_FILE` 里，以这个席位运行 CLI 时经 `CLAUDE_CODE_OAUTH_TOKEN`
+交给它（环境变量优先于配置目录里的登录文件）。这种登录读不到账号邮箱。
 """
 
 from __future__ import annotations
@@ -75,6 +79,11 @@ SHARED = {
     "opencode": (),
     "antigravity": (),
 }
+# Claude 的长期令牌（setup-token）：存放的文件、交给 CLI 的环境变量、有效天数（CLI 自己说 1 年）。
+CLAUDE_TOKEN_FILE = "coreman-oauth-token.json"
+CLAUDE_TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"
+CLAUDE_TOKEN_DAYS = 365
+CLAUDE_TOKEN = re.compile(r"sk-ant-oat\d{2}-[A-Za-z0-9_-]{40,}")
 # OpenCode Go 的 API Key 在控制台生成；管理员贴回来写进席位的 auth.json。
 OPENCODE_KEYS_URL = "https://opencode.ai/auth"
 OPENCODE_PROVIDER = "opencode-go"
@@ -138,7 +147,7 @@ class Seats:
         self.data_dir, self.config, self.save = data_dir, config, save
         self.home = home or Path.home()
         # 服务环境原来给的目录就是默认席位，切回默认时还原它。
-        self.base = {key: os.environ.get(key) for key in ENV_KEY.values()}
+        self.base = {key: os.environ.get(key) for key in (*ENV_KEY.values(), CLAUDE_TOKEN_ENV)}
         self.lock = threading.Lock()
 
     def state(self, provider: str) -> dict:
@@ -190,16 +199,68 @@ class Seats:
             env[key] = value
         else:
             env.pop(key, None)
+        if provider == "claude":
+            # 席位有长期令牌就用它；没有就还原服务环境原来给的（节点整体用令牌登录时）。
+            saved = self.claude_token(seat_id)
+            token = saved["token"] if saved else self.base[CLAUDE_TOKEN_ENV]
+            if token:
+                env[CLAUDE_TOKEN_ENV] = token
+            else:
+                env.pop(CLAUDE_TOKEN_ENV, None)
         return env
 
     def apply_env(self, provider: str) -> None:
         """把当前席位写进守护进程环境；之后启动的 CLI 与驱动都继承它。"""
-        key = ENV_KEY[provider]
-        value = self.env(provider, self.active(provider)).get(key)
-        if value:
-            os.environ[key] = value
-        else:
-            os.environ.pop(key, None)
+        env = self.env(provider, self.active(provider))
+        keys = (
+            (ENV_KEY[provider], CLAUDE_TOKEN_ENV) if provider == "claude" else (ENV_KEY[provider],)
+        )
+        for key in keys:
+            value = env.get(key)
+            if value:
+                os.environ[key] = value
+            else:
+                os.environ.pop(key, None)
+
+    def config_dir(self, provider: str, seat_id: str) -> Path:
+        directory = self.directory(provider, seat_id)
+        return directory if directory is not None else self.default_dir(provider)
+
+    def claude_token(self, seat_id: str) -> dict | None:
+        """该席位存的长期令牌：{"token", "created_at"（秒）}；没有或读不懂时为 None。"""
+        try:
+            data = json.loads((self.config_dir("claude", seat_id) / CLAUDE_TOKEN_FILE).read_text())
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        token, created = data.get("token"), data.get("created_at")
+        if not isinstance(token, str) or not CLAUDE_TOKEN.fullmatch(token):
+            return None
+        if not isinstance(created, int | float) or isinstance(created, bool):
+            return None
+        return {"token": token, "created_at": created}
+
+    def claude_token_expires(self, seat_id: str) -> int | None:
+        """长期令牌预计到期的时间（秒）；不是长期令牌登录时为 None。"""
+        saved = self.claude_token(seat_id)
+        return int(saved["created_at"]) + CLAUDE_TOKEN_DAYS * 86400 if saved else None
+
+    def save_claude_token(self, seat_id: str, token: str | None) -> None:
+        """存下席位的长期令牌（0600）；None 表示改回浏览器登录，删掉令牌文件。"""
+        path = self.config_dir("claude", seat_id) / CLAUDE_TOKEN_FILE
+        with self.lock:
+            if token is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as handle:
+                    json.dump({"token": token, "created_at": int(time.time())}, handle)
+                os.replace(tmp, path)
+            if seat_id == self.active("claude"):
+                self.apply_env("claude")
 
     def antigravity_home(self, seat_id: str) -> Path:
         """席位不是当前席位时收令牌的目录（当作 HOME 用）；默认席位也有一个。"""
@@ -345,6 +406,10 @@ class LoginSession:
     # Antigravity：登录用的临时 HOME，以及登录成功后收走令牌文件的函数。
     scratch: Path | None = None
     deliver: Callable[[Path], None] | None = None
+    # Claude：oauth（浏览器登录，令牌在 .credentials.json）或 token（setup-token 长期令牌）；
+    # 登录成功后交出长期令牌，浏览器登录交 None（删掉旧的长期令牌）。
+    method: str = "oauth"
+    on_token: Callable[[str | None], None] | None = None
 
 
 class SeatLogins:
@@ -462,9 +527,13 @@ class SeatLogins:
         env: dict[str, str],
         cwd: Path,
         deliver: Callable[[Path], None] | None = None,
+        method: str = "oauth",
+        on_token: Callable[[str | None], None] | None = None,
     ) -> dict:
         if provider == "opencode":
             return self.start_key_login(seat_id, env)
+        if method not in ("oauth", "token") or (method == "token" and provider != "claude"):
+            raise OperationError("不支持的登录方式")
         with self.lock:
             self.reap()
             for key, session in list(self.sessions.items()):
@@ -473,11 +542,15 @@ class SeatLogins:
             if len(self.sessions) >= MAX_SESSIONS:
                 raise OperationError("进行中的登录过多，请稍后再试")
         command = {
-            "claude": ["claude", "auth", "login"],
+            "claude": (
+                ["claude", "setup-token"] if method == "token" else ["claude", "auth", "login"]
+            ),
             "codex": ["codex", "login", "--device-auth"],
             "antigravity": ["agy"],
         }[provider]
         extra = {"TERM": "dumb", "NO_COLOR": "1", "BROWSER": "true"}
+        # 席位已有的长期令牌不带进登录命令，免得 CLI 以为已经登录。
+        env = {k: v for k, v in env.items() if k != CLAUDE_TOKEN_ENV}
         scratch = None
         if provider == "antigravity":
             scratch = Path(tempfile.mkdtemp(prefix="coreman-agy-login-"))
@@ -509,7 +582,16 @@ class SeatLogins:
             raise OperationError("无法启动 CLI 登录") from None
         finally:
             os.close(slave)
-        session = LoginSession(proc, master, provider, seat_id, scratch=scratch, deliver=deliver)
+        session = LoginSession(
+            proc,
+            master,
+            provider,
+            seat_id,
+            scratch=scratch,
+            deliver=deliver,
+            method=method,
+            on_token=on_token,
+        )
         key = secrets.token_urlsafe(24)
         with self.lock:
             self.sessions[key] = session
@@ -556,6 +638,8 @@ class SeatLogins:
                 raise OperationError("认证码格式不对，请复制浏览器页面上的完整认证码")
             os.write(session.master, (text + "\r").encode())
             deadline = time.monotonic() + COMPLETE_TIMEOUT
+            if session.method == "token":
+                return self.complete_token(key, session, deadline)
         else:
             # 设备码：浏览器里完成后 CLI 自己退出；还在等就说明没完成，会话留着可以再点。
             deadline = time.monotonic() + 5
@@ -570,6 +654,27 @@ class SeatLogins:
             self.close(key)
         if status != 0:
             raise OperationError("CLI 未能完成登录，请重新开始")
+        if session.on_token is not None:
+            try:
+                session.on_token(None)
+            except OSError:
+                raise OperationError("无法清除该席位原来的长期令牌") from None
+        return {"success": True, "message": "登录完成"}
+
+    def complete_token(self, key: str, session: LoginSession, deadline: float) -> dict:
+        """setup-token：令牌只打印在输出里，不落盘；取出来交给席位保存。"""
+        text = self.read(session, deadline, CLAUDE_TOKEN)
+        found = CLAUDE_TOKEN.findall(text)
+        try:
+            if found and session.on_token is not None:
+                session.on_token(found[-1])
+        except OSError:
+            raise OperationError("无法保存长期令牌") from None
+        finally:
+            with self.lock:
+                self.close(key)
+        if not found:
+            raise OperationError("CLI 未能生成长期令牌，请重新开始")
         return {"success": True, "message": "登录完成"}
 
     def complete_antigravity(self, key: str, session: LoginSession, code: object) -> dict:

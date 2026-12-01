@@ -34,6 +34,10 @@ class SeatState(BaseModel):
     account: str = Field(default="", max_length=255)
     login: Literal["ready", "required", "unknown"] = "unknown"
     active: StrictBool = False
+    # Claude 的登录方式：oauth 浏览器登录；token 长期令牌（setup-token），读不到账号，
+    # token_expires_at 是预计到期时间（Unix 秒）。旧节点不报，按 oauth。
+    auth: Literal["oauth", "token"] = "oauth"
+    token_expires_at: int | None = Field(default=None, ge=0)
 
     @field_validator("label", mode="before")
     @classmethod
