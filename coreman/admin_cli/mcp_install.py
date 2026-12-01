@@ -38,6 +38,24 @@ class Client:
     # 返回要依次执行的命令；第二项为 True 表示这条失败也继续（如先删掉可能不存在的旧配置）。
     commands: Callable[[str], list[tuple[list[str], bool]]]
     login: str
+    # 已经装的是这个地址时返回 True，跳过重装（重装会丢掉工具里保存的登录）。
+    unchanged: Callable[[str], bool] | None = None
+
+
+def _claude_unchanged(url: str) -> bool:
+    """用户作用域里已有同名、同地址的配置。claude mcp remove 会连同保存的登录一起删掉。"""
+    try:
+        result = _run(["claude", "mcp", "get", NAME])
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if result.returncode != 0:
+        return False
+    fields = {}
+    for line in result.stdout.splitlines():
+        key, sep, value = line.partition(":")
+        if sep:
+            fields[key.strip()] = value.strip()
+    return fields.get("Scope", "").startswith("User") and fields.get("URL") == url
 
 
 CLIENTS = (
@@ -52,6 +70,7 @@ CLIENTS = (
             (["claude", "mcp", "add", "--transport", "http", "-s", "user", NAME, url], False),
         ],
         f"在 Claude Code 里执行 /mcp，选 {NAME}，在浏览器里登录 CoreMan 并点「允许」",
+        _claude_unchanged,
     ),
     Client(
         "codex",
@@ -168,6 +187,10 @@ def install(args: argparse.Namespace) -> int:
                 print(f"  {shlex.join(command)}")
             done.append(client)
             continue
+        if client.unchanged is not None and client.unchanged(url):
+            print(f"✓ {client.label}：已经是这个地址，保留原来的配置和登录")
+            done.append(client)
+            continue
         error = None
         for command, optional in client.commands(url):
             try:
@@ -190,7 +213,7 @@ def install(args: argparse.Namespace) -> int:
         print(f"本机没找到可安装的工具（{names}）", file=sys.stderr)
         return 1
     if done and not args.dry_run:
-        print("\n还要在每个工具里登录一次 CoreMan：")
+        print("\n还没登录过的，在工具里登录一次 CoreMan：")
         for client in done:
             print(f"- {client.label}：{client.login}")
         print(
