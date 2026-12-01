@@ -84,6 +84,17 @@ async def _wait(pred, timeout: float = 5.0) -> None:  # type: ignore[no-untyped-
     raise AssertionError("条件未满足")
 
 
+async def _wait_first_frame(service: GatewayWecomService, bot_id, fake, req: str) -> None:  # type: ignore[no-untyped-def]
+    """等推送器把 s1 的第一帧记进帧历史，之后才能拨时钟。
+
+    假服务端收到帧时，推送器还在等确认，发送时间要等确认之后才记；这时拨时钟，第一帧就会记成
+    拨过之后的时间，落在延迟预算之内，不算确认送达。
+    """
+    await _wait(lambda: bool(fake.stream_contents(req)))
+    pusher = service.runners[bot_id].pusher
+    await _wait(lambda: bool(pusher._frames.get("s1")))
+
+
 async def test_lease_connect_inbound_dedupe_and_welcome(
     db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
 ) -> None:  # type: ignore[no-untyped-def]
@@ -550,7 +561,7 @@ async def test_dead_stream_hands_the_rest_over_to_the_worker(
         await _wait(lambda: "bot1" in fake.connections and bool(service.runners))
         req = await fake.send_message("bot1", text="hi", msgid="m1")
         task_id = await _seed_stream(db_engine, bot.id, service, req)  # pending_text="正文"
-        await _wait(lambda: bool(fake.stream_contents(req)))
+        await _wait_first_frame(service, bot.id, fake, req)
         # 时钟往后拨：第一帧就此落在 errcode 的延迟预算之外，算它确认送达；预算之内发出去
         # 的（下面那一帧）一律不算——错误码是异步回的，谁被拒只能按时间推断。
         clock = [time.monotonic() + 100.0]
@@ -596,7 +607,7 @@ async def test_rejected_finish_frame_sends_the_final_text_via_outbox(
         await _wait(lambda: "bot1" in fake.connections and bool(service.runners))
         req = await fake.send_message("bot1", text="hi", msgid="m1")
         task_id = await _seed_stream(db_engine, bot.id, service, req)
-        await _wait(lambda: bool(fake.stream_contents(req)))
+        await _wait_first_frame(service, bot.id, fake, req)
         # 时钟往后拨：第一帧就此落在 errcode 的延迟预算之外，算它确认送达；预算之内发出去
         # 的（下面那一帧）一律不算——错误码是异步回的，谁被拒只能按时间推断。
         clock = [time.monotonic() + 100.0]
@@ -891,7 +902,7 @@ async def test_rejected_proactive_finish_frame_queues_the_missing_gap(
         await _wait(lambda: "bot1" in fake.connections and bool(service.runners))
         req = await fake.send_message("bot1", text="hi", msgid="m1")
         task_id = await _seed_stream(db_engine, bot.id, service, req)  # pending_text="正文"
-        await _wait(lambda: bool(fake.stream_contents(req)))
+        await _wait_first_frame(service, bot.id, fake, req)
         pusher = service.runners[bot.id].pusher
         # 时钟往后拨 100 秒：第一帧就此落在「errcode 延迟预算」之外，算它确认送达。
         clock = [time.monotonic() + 100.0]
