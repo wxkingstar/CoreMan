@@ -547,6 +547,7 @@ function commentKey(e: KeyboardEvent): void {
                   <el-tag
                     v-if="eventLabel(event)"
                     class="event-tag"
+                    :class="`tag-${eventTag(event.kind, event.human_text)!.label}`"
                     :type="eventLabel(event)!.type"
                     size="small"
                     effect="light"
@@ -568,10 +569,12 @@ function commentKey(e: KeyboardEvent): void {
                     :text="splitLead(event.human_text)[0]"
                     :linked="detail.linked"
                     :people="people"
+                    :avatars="detail.avatars"
                   /></span><WorkTaskText
                     :text="splitLead(event.human_text)[1]"
                     :linked="detail.linked"
                     :people="people"
+                    :avatars="detail.avatars"
                   />
                 </div>
               </li>
@@ -848,6 +851,19 @@ function commentKey(e: KeyboardEvent): void {
 .event.latest .event-text::before { background: var(--el-color-primary); border-color: var(--el-color-primary); }
 .event-actor { display: inline-flex; align-items: center; font-weight: 600; }
 .event-tag { margin-right: 6px; vertical-align: 1px; }
+/* 常见的几类各用一个颜色，一眼分开；其余沿用按轻重分的颜色。 */
+.event-tag.tag-progress { --el-tag-text-color: #2563eb; --el-tag-bg-color: #eff6ff; --el-tag-border-color: #bfdbfe; }
+.event-tag.tag-claimed { --el-tag-text-color: #7c3aed; --el-tag-bg-color: #f5f3ff; --el-tag-border-color: #ddd6fe; }
+.event-tag.tag-handoff { --el-tag-text-color: #0e7490; --el-tag-bg-color: #ecfeff; --el-tag-border-color: #a5f3fc; }
+.event-tag.tag-comment { --el-tag-text-color: #b45309; --el-tag-bg-color: #fffbeb; --el-tag-border-color: #fde68a; }
+.event-tag.tag-started { --el-tag-text-color: #0f766e; --el-tag-bg-color: #f0fdfa; --el-tag-border-color: #99f6e4; }
+.event-tag.tag-subtask { --el-tag-text-color: #4f46e5; --el-tag-bg-color: #eef2ff; --el-tag-border-color: #c7d2fe; }
+html.dark .event-tag.tag-progress { --el-tag-text-color: #93c5fd; --el-tag-bg-color: #172554; --el-tag-border-color: #1e3a8a; }
+html.dark .event-tag.tag-claimed { --el-tag-text-color: #c4b5fd; --el-tag-bg-color: #2e1065; --el-tag-border-color: #4c1d95; }
+html.dark .event-tag.tag-handoff { --el-tag-text-color: #67e8f9; --el-tag-bg-color: #083344; --el-tag-border-color: #155e75; }
+html.dark .event-tag.tag-comment { --el-tag-text-color: #fcd34d; --el-tag-bg-color: #451a03; --el-tag-border-color: #78350f; }
+html.dark .event-tag.tag-started { --el-tag-text-color: #5eead4; --el-tag-bg-color: #042f2e; --el-tag-border-color: #115e59; }
+html.dark .event-tag.tag-subtask { --el-tag-text-color: #a5b4fc; --el-tag-bg-color: #1e1b4b; --el-tag-border-color: #3730a3; }
 .event-lead { color: var(--el-text-color-secondary); }
 /* 一轮一段：新的一轮在上面，段与段之间留一道细分隔。 */
 .event-groups { display: flex; flex-direction: column; }

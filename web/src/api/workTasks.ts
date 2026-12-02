@@ -78,6 +78,8 @@ export interface WorkTaskOverview {
 }
 export interface WorkTaskDetail extends WorkTask {
   watching: boolean; watchers: { id: string; name: string }[]
+  /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
+  avatars?: Record<string, string>
   parent: { code: string; title: string } | null; children: WorkTask[]
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */

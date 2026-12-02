@@ -530,6 +530,30 @@ describe('WorkTasksView', () => {
     expect(byText('不认识').find('[data-test="event-tag"]').exists()).toBe(false)
   })
 
+  it('shows real avatars for people and keeps environment words apart from a bot named the same', async () => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...base,
+      avatars: { 李雷: 'https://example.com/a.png' },
+      events: [
+        { id: 1, kind: 'progress', actor_type: 'bot', actor_name: '测试', human_text: '李雷让测试在测试环境验收', agent_detail: {}, created_at: '2026-11-02T00:01:00Z', milestone: true },
+      ],
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const line = wrapper.find('.event')
+    // 「测试环境」是关键词，单独高亮；单独的「测试」才是 AI 员工。
+    expect(line.findAll('[data-test="keyword"]').map(k => k.text())).toEqual(['测试环境'])
+    expect(line.findAll('[data-test="person-chip"]').map(c => c.text())).toEqual(['测试', '李雷', '测试'])
+    // 有头像的真人用真实头像，不画人形图标。
+    expect(line.find('[data-test="person-avatar"]').attributes('src')).toBe('https://example.com/a.png')
+    expect(line.find('[data-test="person-mark"]').exists()).toBe(false)
+    expect(line.find('[data-test="event-tag"]').classes()).toContain('tag-progress')
+    wrapper.unmount()
+  })
+
   it('goes back to the list from a task opened by link', async () => {
     const router = makeRouter()
     await router.push('/work-tasks/T-7')
