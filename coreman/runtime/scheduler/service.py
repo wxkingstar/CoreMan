@@ -367,7 +367,7 @@ class SchedulerService(Service):
     async def _work_tasks_loop(self) -> None:
         """任务平台：账本镜像（API 任务、求助）与截止提醒。"""
         from coreman.core.chat import decider as decider_mod
-        from coreman.core.work_tasks import due, ledger, patrol
+        from coreman.core.work_tasks import due, ledger, nudges, patrol
 
         while not self._stop.is_set():
             try:
@@ -387,9 +387,20 @@ class SchedulerService(Service):
                             session, now, decider_mod.from_settings(get_settings())
                         )
                         await session.commit()
-                    if mirrored or reminded or woke:
+                    # 等你处理的消息流卡片、每天 10 点的每日进展：都不用模型。
+                    async with self._factory() as session:
+                        nudged = await nudges.pending_tick(session, now)
+                        nudged += await nudges.daily_tick(
+                            session, now, get_settings().public_base_url
+                        )
+                        await session.commit()
+                    if mirrored or reminded or woke or nudged:
                         self._log.info(
-                            "work_tasks_tick", mirrored=mirrored, reminded=reminded, woke=woke
+                            "work_tasks_tick",
+                            mirrored=mirrored,
+                            reminded=reminded,
+                            woke=woke,
+                            nudged=nudged,
                         )
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
                 self._log.warning("work_tasks_tick_failed", error=type(exc).__name__)

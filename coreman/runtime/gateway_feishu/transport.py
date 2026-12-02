@@ -1269,6 +1269,9 @@ class FeishuTransport:
         if isinstance(item.payload.get("_feed_delete"), dict):
             await self.expire_feed(item.payload["_feed_delete"])
             return
+        if isinstance(item.payload.get("_pending_feed"), dict):
+            await self.pending_feed(item)
+            return
         if isinstance(item.payload.get("_long_done"), dict) and (
             await self.long_done_feed(item) or await self.long_done_reply(item)
         ):
@@ -1562,6 +1565,37 @@ class FeishuTransport:
             )
             await session.commit()
         return True
+
+    async def pending_feed(self, item: OutboxItem) -> None:
+        """「等你处理」：被问的人消息列表里这个群的卡片改成待处理并提醒，点开定位到进展卡。"""
+        meta = item.payload["_pending_feed"]
+        user, chat = meta.get("user"), str(item.target.get("chat_id") or "")
+        mid = str(meta.get("message_id") or "")
+        if not isinstance(user, str) or not user or not chat or not mid:
+            return
+        position = await self.message_position(mid)
+        prefix = "还在等你：" if meta.get("again") else ""
+        await feed.upsert(
+            self,
+            biz_id=feishu_open.chat_biz(chat),
+            user_id=user,
+            title=f"{self.bot_name}：等你处理",
+            preview=f"{prefix}{meta.get('question') or ''}（{meta.get('code') or ''}）",
+            status=("等你处理", "danger"),
+            link=feed.open_link(self, chat, position=position),
+            notify=True,
+        )
+
+    async def message_position(self, mid: str) -> str | None:
+        """一条消息在会话里的位置（message_position），读不到返回 None。"""
+        try:
+            result = await self.call("GET", f"/open-apis/im/v1/messages/{api_id(mid)}")
+        except FeishuError as exc:
+            log.info("feishu_message_position_failed", code=exc.code)
+            return None
+        items = (result.get("data") or {}).get("items") or [{}]
+        position = items[0].get("message_position")
+        return str(position) if position not in (None, "") else None
 
     async def expire_feed(self, marker: dict[str, Any]) -> None:
         """删卡片：点开（不带 `task`）直接删；某一轮的删卡（收尾、到期）只删还归这一轮的卡片。
