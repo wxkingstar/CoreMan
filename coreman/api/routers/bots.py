@@ -530,16 +530,15 @@ async def _active_tasks(
 @router.get("/{bot_id}/active-tasks")
 async def list_active_tasks(
     bot_id: uuid.UUID,
-    user: User = Depends(current_user),
+    _: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """员工手上进行中的任务：开始时间与触发人，最早开始的排前面。
 
     触发人先看任务记的 user_id；没有时按入站消息的发送人反查平台身份。
+    不含对话内容，登录用户都能看（个人助理也一样）。
     """
     bot = await load_bot(session, bot_id)
-    if not visible_to(bot, user):
-        raise not_found("机器人不存在")
     since = func.coalesce(Task.started_at, Task.claimed_at)
     rows = (
         await session.execute(

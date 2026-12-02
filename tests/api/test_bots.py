@@ -469,6 +469,10 @@ async def test_bot_active_tasks_detail(client: httpx.AsyncClient, db_session: As
         ("chat", "发消息的人", "group"),
     ]
     assert datetime.fromisoformat(rows[0]["started_at"]) == early
+    # 不含对话内容：别的团队的成员也能看。
+    await login_as(client, db_session, role="member")
+    resp = await client.get(f"/api/admin/bots/{bot.id}/active-tasks")
+    assert resp.status_code == 200 and len(resp.json()["data"]) == 2
 
 
 async def test_patch_delete_and_locking(
