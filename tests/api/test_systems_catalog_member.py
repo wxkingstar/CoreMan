@@ -131,12 +131,21 @@ async def test_member_catalog_is_filtered_and_proxied_as_the_member(
         systems = await call(client, "systems_browse", {})
         stock = systems["systems"][0]
         assert stock["call_mode"] == "proxy" and stock["permission_check"] == "filtered"
-        # stock:report:read is not held: the daily report is left out.
-        assert (await call(client, "systems_search", {"query": "每日 统计"}))["items"] == []
+        # stock:report:read is not held: the daily report is left out of the results and only
+        # named apart, with the code it needs.
+        found = await call(client, "systems_search", {"query": "每日 统计"})
+        assert found["items"] == []
+        denied = {item["operation"].split()[0]: item for item in found["permission_denied"]}
+        assert denied["dailyReport"]["missing"] == ["stock:report:read"]
         hidden = await call(
             client, "systems_describe", {"system": "stock", "operation_id": "dailyReport"}
         )
-        assert hidden["error"] == "operation_not_found"
+        assert hidden["error"] == "permission_denied"
+        assert hidden["required"] == hidden["missing"] == ["stock:report:read"]
+        missing = await call(
+            client, "systems_describe", {"system": "stock", "operation_id": "noSuchThing"}
+        )
+        assert missing["error"] == "operation_not_found"
         detail = await call(
             client, "systems_describe", {"system": "stock", "operation_id": "createDraft"}
         )
@@ -201,8 +210,58 @@ async def test_permission_lookup_hides_operations_the_member_lacks(
             "systems_call",
             {"system": "stock", "operation_id": "createDraft", "body": {"sku": "A", "quantity": 1}},
         )
-    assert refused["error"] == "operation_not_found"
+    assert refused["error"] == "permission_denied"
+    assert refused["required"] == refused["missing"] == ["stock:doc:write"]
     assert not any(r.method == "POST" for r in fake.requests)
+
+
+async def test_granted_permission_counts_after_a_short_recheck(
+    app: Any, db_session: AsyncSession, fake: FakeBusinessSystem, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.systems_catalog import context
+
+    _, _, _, access = await setup(db_session)
+    fake.permissions = ["stock:doc:read"]
+    now = [1_000_000.0]
+    monkeypatch.setattr(context.time, "time", lambda: now[0])
+
+    def lookups() -> int:
+        return sum(1 for r in fake.requests if r.url.path == "/api/stock/me")
+
+    args = {"system": "stock", "operation_id": "createDraft"}
+    async with agent(app, access) as client:
+        assert (await call(client, "systems_describe", args))["error"] == "permission_denied"
+        first = lookups()
+        # The permission is granted. Codes this fresh are not fetched again on every denial.
+        fake.permissions = ["stock:doc:read", "stock:doc:write"]
+        now[0] += context.PERMISSIONS_RECHECK_SECONDS - 1
+        assert (await call(client, "systems_describe", args))["error"] == "permission_denied"
+        assert lookups() == first
+        # Older codes are, long before the 15-minute cache would end.
+        now[0] += 2
+        detail = await call(client, "systems_describe", args)
+        assert "error" not in detail and detail["permission"] == ["stock:doc:write"]
+        assert lookups() == first + 1
+        # Covered operations never trigger a recheck.
+        await call(client, "systems_describe", {"system": "stock", "operation_id": "listDocuments"})
+        assert lookups() == first + 1
+
+
+async def test_business_system_403_carries_the_required_codes(
+    app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    _, _, _, access = await setup(db_session)
+    fake.routes[("GET", "/api/stock/documents")] = lambda request: httpx.Response(
+        403, json={"code": 403, "message": "forbidden"}
+    )
+    async with agent(app, access) as client:
+        refused = await call(
+            client,
+            "systems_call",
+            {"system": "stock", "operation_id": "listDocuments", "query": {"status": "draft"}},
+        )
+    assert refused["status"] == 403 and refused["required"] == ["stock:doc:read"]
+    assert "403" in refused["message"] and "岗位" in refused["next"]
 
 
 async def test_direct_systems_stay_direct(

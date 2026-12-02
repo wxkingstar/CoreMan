@@ -37,7 +37,8 @@ PAGES: tuple[Page, ...] = (
     Page(
         "systems-catalog-mcp",
         "本机接入业务系统目录",
-        "把业务系统操作目录接成本机 Claude Code、Codex 的 MCP，用自己的令牌直连业务系统。",
+        "把业务系统操作目录接成本机 Claude Code、Codex 的 MCP：按本人权限查找操作，"
+        "由 CoreMan 以你的身份调用，修改经你批准后执行。",
     ),
     Page(
         "coreman-cli",

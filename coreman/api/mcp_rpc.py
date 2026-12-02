@@ -237,22 +237,21 @@ def parse(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, str, dict[str, A
     return rid, method, params
 
 
-def initialize(rid: Any, params: dict[str, Any], server_name: str) -> Response:
+def initialize(
+    rid: Any, params: dict[str, Any], server_name: str, instructions: str | None = None
+) -> Response:
     if set(params) - {"protocolVersion", "capabilities", "clientInfo"}:
         return error(rid, -32602, "Invalid params")
     requested = params.get("protocolVersion")
     version = requested if requested in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0]
-    return response(
-        {
-            "jsonrpc": "2.0",
-            "id": rid,
-            "result": {
-                "protocolVersion": version,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": server_name, "version": SERVER_VERSION},
-            },
-        }
-    )
+    result: dict[str, Any] = {
+        "protocolVersion": version,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": server_name, "version": SERVER_VERSION},
+    }
+    if instructions:
+        result["instructions"] = instructions
+    return response({"jsonrpc": "2.0", "id": rid, "result": result})
 
 
 def hello(
@@ -262,15 +261,17 @@ def hello(
     server_name: str,
     *,
     extensions: dict[str, Any] | None = None,
+    instructions: str | None = None,
 ) -> Response | None:
     """两代协议各自的开场：旧版 `initialize`，新版 `server/discover`。别的方法返回 None。
 
-    每个端点解析完请求先调它：服务名也在这里记下，新版的每个结果都带上。
+    每个端点解析完请求先调它：服务名也在这里记下，新版的每个结果都带上。`instructions` 是给
+    Agent 的服务说明，放在 `initialize` 的结果里。
     """
     call = _current()
     call.server = server_name
     if method == "initialize":
-        return initialize(rid, params, server_name)
+        return initialize(rid, params, server_name, instructions)
     if method != "server/discover" or not call.modern:
         return None
     if params:

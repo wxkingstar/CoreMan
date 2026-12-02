@@ -48,7 +48,11 @@ class Catalogs:
             return self.loaded
 
         async def held(
-            ctx: context.Context, system: BusinessSystem, loaded: service.Loaded
+            ctx: context.Context,
+            system: BusinessSystem,
+            loaded: service.Loaded,
+            *,
+            max_age: float | None = None,
         ) -> service.Held | None:
             return self.held.get(id(ctx))
 
@@ -395,7 +399,12 @@ async def test_permissions_never_leak_between_members(
     # Refunds, plus getMe (x-permission: none) in Settings.
     assert overview["permission_check"] == "filtered" and overview["total_operations"] == 3
     hidden = await run(clerk, "systems_describe", {"system": "ops", "operation_id": "retryRefund"})
-    assert hidden["error"] == "operation_not_found"
+    assert hidden["error"] == "permission_denied" and hidden["missing"] == ["ops:refunds:write"]
+    # Search names the best few write operations apart, never another member's view.
+    assert {item["operation"].split()[0] for item in found["permission_denied"]} <= {
+        op for op in ids(await run(finance, "systems_search", {"query": "退款"}))
+    }
+    assert found["permission_denied_total"] >= len(found["permission_denied"]) > 0
     assert "retryRefund" in ids(await run(finance, "systems_search", {"query": "退款"}))
 
 
