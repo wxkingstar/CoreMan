@@ -57,6 +57,9 @@ async def test_development_group_keeps_the_tech_owner_as_principal(
     assert changed["ok"], changed
     row = await _fresh(db_session, row)
     assert row.owners["tech"]["name"] == "alice" and row.principal_user_id == alice.id
+    # 还开着的子任务跟着换代表人。
+    child = await _fresh(db_session, child)
+    assert child.principal_user_id == alice.id and child.principal_pinned
     # 改成操作类：不再锁定，谁补充就以谁的身份做。
     await _use(
         db_session,
