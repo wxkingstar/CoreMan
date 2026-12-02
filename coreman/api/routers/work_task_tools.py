@@ -3,19 +3,28 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from typing import Any
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api import mcp_rpc
 from coreman.api.deps import get_session
 from coreman.api.errors import ApiError
+from coreman.api.routers.objects import serve
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, WorkTask
-from coreman.core.work_tasks import agent_tools, group_create, group_manage, tools
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    StoredObject,
+    Task,
+    WorkTask,
+    WorkTaskAttachment,
+)
+from coreman.core.work_tasks import agent_tools, attachments, group_create, group_manage, tools
 
 router = APIRouter(tags=["work-tasks"])
 MAX_BODY = 65_536
@@ -123,3 +132,19 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
 @router.get(tools.API_PATH)
 async def no_sse() -> Response:
     return Response(status_code=405, headers={"Allow": "POST", **mcp_rpc.NO_STORE})
+
+
+@router.get(attachments.DOWNLOAD_PATH)
+async def attachment_download(
+    request: Request,
+    token: str = Query("", max_length=4096),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """任务附件的限时下载链接：AI 员工用 read_attachment 取到，在节点上用 curl 下载。"""
+    target = attachments.link_target(request.app.state.cipher, token, datetime.now(UTC))
+    found = await session.get(WorkTaskAttachment, target) if target is not None else None
+    row = await session.get(StoredObject, found.object_id) if found is not None else None
+    # 伪造、过期、附件已删都是同一个回答。
+    if row is None:
+        raise ApiError(404, 404, "附件不存在或链接已过期")
+    return await serve(request.app.state.settings, row)

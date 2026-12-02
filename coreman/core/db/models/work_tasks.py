@@ -241,3 +241,37 @@ class WorkTaskWatcher(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class WorkTaskAttachment(Base):
+    """挂在顶层任务上的文件：群里发给这件事的、任务页上传的。内容在对象存储里。"""
+
+    __tablename__ = "work_task_attachments"
+    __table_args__ = (
+        CheckConstraint("source IN ('feishu','web')", name="source"),
+        UniqueConstraint("work_task_id", "sha256", name="uq_work_task_attachments_task_sha256"),
+        Index("work_task_attachments_task_idx", "work_task_id", "id"),
+        Index("work_task_attachments_object_idx", "object_id"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    work_task_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("work_tasks.id", ondelete="CASCADE")
+    )
+    object_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("stored_objects.id", ondelete="CASCADE")
+    )
+    filename: Mapped[str] = mapped_column(Text)
+    content_type: Mapped[str] = mapped_column(Text)
+    size: Mapped[int] = mapped_column(BigInteger)
+    sha256: Mapped[str] = mapped_column(Text)
+    source: Mapped[str] = mapped_column(Text)
+    # 群里的文件：哪条消息、哪个资源（同一条消息的同一个文件只收一次）。
+    message_id: Mapped[str | None] = mapped_column(Text)
+    file_key: Mapped[str | None] = mapped_column(Text)
+    added_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("users.id", ondelete="SET NULL")
+    )
+    added_by_name: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )

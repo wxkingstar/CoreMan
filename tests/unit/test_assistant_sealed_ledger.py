@@ -134,6 +134,9 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/assistant_write_cards.py": 1,  # 交互状态，session.scalar
     # 进展卡的出站记录：只取明文载荷键 _feishu_message_id（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/nudges.py": 1,
+    # 任务附件：读群消息入站事件的 parts 找文件（调度员与执行员工不是个人助理，载荷不封存；
+    # 封存的取不到 parts，就当没有文件）
+    "coreman/core/work_tasks/attachments.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {

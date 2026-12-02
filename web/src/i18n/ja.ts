@@ -502,6 +502,7 @@ export default {
     allEvents: 'すべて表示（ほか AI の記録 {n} 件）', milestonesOnly: 'マイルストーンのみ', aiHint: 'AI 社員です',
     eventTags: { created: '作成', handoff: '引き継ぎ', claimed: '担当', started: '着手', progress: '進捗', comment: 'コメント', asked: '質問', reminded: 'リマインド', answer: '回答', waiting: '待機', review: '確認待ち', delivered: '納品', done: '完了', stuck: '停滞', failed: 'エラー', dueSoon: '期限間近', overdue: '期限超過', reopened: '再開', cancelled: '取消', subtask: '分割' },
     report: '完全な報告', artifacts: '成果物',
+    attachments: { title: '添付ファイル', hint: 'グループでこのタスク宛てに送られたファイルと、ここでアップロードしたファイルです。担当の AI 社員はいつでも開けます。', upload: 'アップロード', uploaded: 'アップロードしました', failed: 'アップロードに失敗しました', empty: '添付ファイルはまだありません' },
     brief: '背景と要件', digest: 'タスク記録', decision: '振り分けの根拠',
     probability: '判断確率', dispatchRaw: 'ディスパッチャーの出力', recentMessages: '当時のグループメッセージ', detail: '詳細',
     notFound: 'タスクが見つかりません', unassigned: '未割り当て', empty: 'タスクはまだありません', nothingForMe: 'いま対応が必要なことはありません',

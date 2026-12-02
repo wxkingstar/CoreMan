@@ -206,6 +206,33 @@ class OpenStage(ChatStageBase):
         except Exception as exc:  # noqa: BLE001 见上
             ctx.log.warning("group_cards_read_failed", error_type=type(exc).__name__)
 
+    async def _collect_attachments(self, ctx: TaskContext, intake: Intake) -> None:
+        """任务回合开轮之前，把群里发给这件事的文件存成任务附件（开轮时持有 bot 行锁，不能下载）。
+
+        只是让员工随时能再取到文件，出了意外都不拦这一轮。
+        """
+        from coreman.runtime.worker.chat import work
+
+        code = work.code_of(intake.session_key)
+        if not code or intake.bot.platform != "feishu" or intake.chat_type != "group":
+            return
+        from coreman.core.config import get_settings
+        from coreman.core.work_tasks import attachments
+
+        try:
+            saved = await attachments.collect(
+                ctx.session_factory,
+                get_settings,
+                ctx.cipher,
+                code=code,
+                event_id=ctx.task.inbound_event_id,
+            )
+        except Exception as exc:  # noqa: BLE001 见上
+            ctx.log.warning("work_task_attachments_failed", error_type=type(exc).__name__)
+            return
+        if saved:
+            ctx.log.info("work_task_attachments_saved", count=saved)
+
     async def _prepare_handoff(self, ctx: TaskContext, intake: Intake) -> None:
         """换到另一种底座之后这个会话的第一轮：开轮之前把接续摘要写好——开轮时持有 bot 行锁，
         不能在那里等外部接口。部署没配摘要模型时什么都不做，也不查库。

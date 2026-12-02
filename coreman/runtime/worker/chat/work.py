@@ -31,7 +31,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
-from coreman.core.work_tasks import cards, flow, group_manage, progress, service
+from coreman.core.work_tasks import attachments, cards, flow, group_manage, progress, service
 from coreman.core.work_tasks.service import name_of, to_review
 from coreman.runtime.worker.chat.inbound import joined_text, message_type_of
 from coreman.runtime.worker.chat.models import Intake, Verdict
@@ -396,6 +396,9 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     history = await _history(session, row)
     if history:
         lines.append(history)
+    files = await attachments.note(session, row)
+    if files:
+        lines.append(files)
     if "work_task_id" not in ctx.task.payload:
         lines.append(
             f"这一轮是{owner}接着找你。上面的要求是之前那件事的；"
