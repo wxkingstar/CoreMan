@@ -8,7 +8,10 @@ import { useI18n } from 'vue-i18n'
 import { credentials, type ApiClient, type ApiClientGroupRoute, type GroupRouteOptions, type JwtKey, type SilentWriteOption } from '@/api/infrastructure'
 import { bots as botsApi } from '@/api/admin'
 import { formatDateTime } from '@/utils/format'
+import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
+// AI 委员会能管 API 调用方；JWT 签名密钥只给平台管理员。
+const isPlatformAdmin = computed(() => useAuthStore().user?.role === 'platform_admin')
 const rows = ref<ApiClient[]>([]), keys = ref<JwtKey[]>([])
 const tab = ref('clients')
 const page = ref(1), total = ref(0), busy = ref(false), visible = ref(false), secret = ref('')
@@ -25,10 +28,10 @@ function fail(e: unknown) { if (e !== 'cancel' && e !== 'close') ElMessage.error
 const listLoading = ref(false), listError = ref('')
 const { persist: persistQuery } = useListQuery({ page, tab }, () => { void load() })
 async function load() {
-  if (!['clients', 'keys'].includes(tab.value)) tab.value = 'clients'
+  if (!(isPlatformAdmin.value ? ['clients', 'keys'] : ['clients']).includes(tab.value)) tab.value = 'clients'
   persistQuery(); listLoading.value = true; listError.value = ''
 
-  try { const [data, k] = await Promise.all([credentials.clients(page.value), credentials.keys()]); rows.value = data.items; total.value = data.total; keys.value = k }
+  try { const [data, k] = await Promise.all([credentials.clients(page.value), isPlatformAdmin.value ? credentials.keys() : Promise.resolve([])]); rows.value = data.items; total.value = data.total; keys.value = k }
   catch (e) { listError.value = errorMessage(e); fail(e) }
  finally { listLoading.value = false }
 }
@@ -240,6 +243,7 @@ onMounted(load)
         />
       </el-tab-pane>
       <el-tab-pane
+        v-if="isPlatformAdmin"
         name="keys"
         :label="t('infra.jwtKeys')"
       >

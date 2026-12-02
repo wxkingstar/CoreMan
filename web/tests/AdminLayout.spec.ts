@@ -85,11 +85,12 @@ describe('AdminLayout menu', () => {
     }
   })
 
-  it('shows Personal assistants to platform administrators only', () => {
-    const label = i18n.global.t('menu.assistants')
+  it('shows assistants, knowledge, credentials and settings to the AI committee and platform administrators', () => {
+    const keys = ['menu.assistants', 'menu.knowledge', 'menu.credentials', 'menu.settings']
     const labels = (role: string) => mountAs(role).findAll('.el-menu-item').map((el) => el.text())
-    expect(labels('platform_admin')).toContain(label)
-    for (const role of ['member', 'team_lead', 'ai_committee']) expect(labels(role)).not.toContain(label)
+    for (const role of ['platform_admin', 'ai_committee']) for (const k of keys) expect(labels(role)).toContain(i18n.global.t(k))
+    for (const role of ['member', 'team_lead']) for (const k of keys) expect(labels(role)).not.toContain(i18n.global.t(k))
+    expect(labels('ai_committee')).not.toContain(i18n.global.t('menu.apps'))
   })
 
   it('shows the quickstart notice only for the quickstart deployment', async () => {

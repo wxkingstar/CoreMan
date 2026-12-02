@@ -1,5 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
+import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 import SystemsView from '@/views/SystemsView.vue'
@@ -7,6 +8,7 @@ import CredentialsView from '@/views/CredentialsView.vue'
 import SystemGrants from '@/components/SystemGrants.vue'
 import { credentials, systemBatches, systems } from '@/api/infrastructure'
 import { allSkills } from '@/api/skills'
+import { useAuthStore } from '@/stores/auth'
 
 vi.mock('@/api/admin', () => ({ bots: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }) } }))
 vi.mock('@/api/skills', () => ({ allSkills: vi.fn().mockResolvedValue([]) }))
@@ -22,6 +24,9 @@ const plugins = [ElementPlus, i18n]
 describe('Infrastructure management', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    setActivePinia(createPinia())
+    const role = 'platform_admin'
+    useAuthStore().user = { id: 'me', login_name: 'x', display_name: 'X', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
     vi.mocked(systems.providers).mockResolvedValue([{ id: 'builtin', max_token_ttl_seconds: null }, { id: 'issuer', max_token_ttl_seconds: 120 }])
     vi.mocked(systems.list).mockResolvedValue(page)
     vi.mocked(systemBatches.list).mockResolvedValue({ items: [], total: 0, page: 1, per_page: 20 })
@@ -400,6 +405,18 @@ describe('Infrastructure management', () => {
     expect(systems.create).toHaveBeenCalledWith(expect.objectContaining({ token_delivery: 'mcp', mcp_url: 'https://mcp.example.test/mcp', openapi_url: '', companion_skill_id: 'sk1' }))
     wrapper.unmount()
   })
+  // AI 委员会能管 API 调用方，看不到 JWT 签名密钥（接口只给平台管理员）。
+  it('hides the signing keys tab from the AI committee', async () => {
+    const role = 'ai_committee'
+    useAuthStore().user = { id: 'me', login_name: 'x', display_name: 'X', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    expect(credentials.clients).toHaveBeenCalled()
+    expect(credentials.keys).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain(i18n.global.t('infra.jwtKeys'))
+    wrapper.unmount()
+  })
+
   it('tells which companion skill a grant change installs or removes', async () => {
     const lookup = { ...erp, key: 'lookup', name: 'Lookup', token_delivery: 'mcp' as const, mcp_url: 'https://mcp.example.test/mcp', companion_skill_id: 'sk1' }
     const other = { ...lookup, key: 'other', name: 'Other' }

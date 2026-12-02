@@ -19,7 +19,7 @@ from coreman.core.db.models import AlertState, PlatformApp, Setting, User, UserI
 router = APIRouter(
     prefix="/api/admin/alert-settings", tags=["alerts"], dependencies=[Depends(verify_csrf)]
 )
-ADMIN = require_roles("platform_admin")
+ADMIN = require_roles("ai_committee", "platform_admin")
 
 
 class Channel(BaseModel):

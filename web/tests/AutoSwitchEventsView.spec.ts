@@ -64,11 +64,10 @@ describe('AutoSwitchEventsView', () => {
     wrapper.unmount()
   })
 
-  it('tells an AI committee member who can change the mode instead of linking to settings', async () => {
+  it('links an AI committee member to settings to change the mode', async () => {
     const wrapper = mountPage('ai_committee')
     await flushPromises()
-    expect(wrapper.find('[data-test="auto-switch-settings"]').exists()).toBe(false)
-    expect(wrapper.get('[data-test="auto-switch-gates"]').text()).toContain(i18n.global.t('autoSwitch.changeModeAdmin'))
+    expect(wrapper.find('[data-test="auto-switch-settings"]').exists()).toBe(true)
     wrapper.unmount()
   })
 

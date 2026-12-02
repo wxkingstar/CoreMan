@@ -34,7 +34,7 @@ REASON_MAX = 200
 COMMENT_MAX = 4000
 BRIEF_MAX = 20000
 ANSWER_MAX = 2000
-MANAGER_ROLE = "platform_admin"
+MANAGER_ROLES = ("ai_committee", "platform_admin")
 # 人类执行人「待我处理」里算还在手上的状态。
 HELD = ("todo", "in_progress", "waiting")
 
@@ -132,8 +132,8 @@ def human_event(
 
 
 def can_manage(row: WorkTask, user: User) -> bool:
-    """发起人、代表人、执行人、验收人和平台管理员能改；其他成员只能评论和关注。"""
-    return user.role == MANAGER_ROLE or user.id in {
+    """发起人、代表人、执行人、验收人和管理员（MANAGER_ROLES）能改；其他成员只能评论和关注。"""
+    return user.role in MANAGER_ROLES or user.id in {
         row.requester_user_id,
         row.principal_user_id,
         row.assignee_user_id,
@@ -146,7 +146,7 @@ def _manage(row: WorkTask, user: User) -> None:
         # 镜像的账本记录（API 任务、求助）：在原处处理，这里只能看、评论、关注。
         raise WorkTaskError(409, "这是自动记下的记录，请在原处处理")
     if not can_manage(row, user):
-        raise WorkTaskError(403, "只有发起人、代表人、执行人、验收人或平台管理员能这样做")
+        raise WorkTaskError(403, "只有发起人、代表人、执行人、验收人或管理员能这样做")
 
 
 def _open(row: WorkTask) -> None:
@@ -237,9 +237,9 @@ def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, A
 
 
 def can_answer(row: WorkTask, user: User) -> bool:
-    """被问的人自己，或代表人、平台管理员代答。"""
+    """被问的人自己，或代表人、管理员代答。"""
     return bool(row.ask) and (
-        user.id == ask_to(row) or user.id == row.principal_user_id or user.role == MANAGER_ROLE
+        user.id == ask_to(row) or user.id == row.principal_user_id or user.role in MANAGER_ROLES
     )
 
 
@@ -522,7 +522,7 @@ async def answer(
         raise WorkTaskError(409, "这个问题已经回答过了或已经变了，请刷新")
     on_behalf = user.id != ask_to(row)
     if not can_answer(row, user):
-        raise WorkTaskError(403, "只有被问的人能回答（代表人和平台管理员可以代答）")
+        raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
     keys = {o["key"] for o in ask.get("options", [])} | ({OTHER} if ask.get("other") else set())
     if option not in keys:
         raise WorkTaskError(422, "没有这个选项")

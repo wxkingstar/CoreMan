@@ -1,6 +1,6 @@
 """运行状态（总线表与排空）：实例、租约、队列、任务与出站箱。
 
-读（team_lead 及以上）只看总线表，不碰进程；写（platform_admin）只写「请求」列——
+读（team_lead 及以上）只看总线表，不碰进程；写（ai_committee / platform_admin）只写「请求」列——
 重试、取消、排空都是把意图落库 + pg_notify，真正动手的是网关/工作进程自己。
 """
 
@@ -36,7 +36,7 @@ router = APIRouter(
 )
 # B008：同 platform_apps，require_roles(...) 不能写进参数默认值里，挪成模块级单例。
 _READERS = require_roles("team_lead", "ai_committee", "platform_admin")
-_ADMINS = require_roles("platform_admin")
+_WRITERS = require_roles("ai_committee", "platform_admin")
 # 活体判定与 reaper 对齐：stopped_at 只由 reaper / 优雅退出写，心跳断了但没人收尸时靠这个。
 ALIVE_SECONDS = 60
 DEFAULT_LIMIT = 200
@@ -260,7 +260,7 @@ async def list_outbox(
 async def retry_outbox(
     item_id: int,
     request: Request,
-    actor: User = Depends(_ADMINS),
+    actor: User = Depends(_WRITERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     item = await session.get(OutboxItem, item_id, populate_existing=True)
@@ -291,7 +291,7 @@ async def cancel_task(
     task_id: int,
     request: Request,
     body: CancelIn | None = None,
-    actor: User = Depends(_ADMINS),
+    actor: User = Depends(_WRITERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     row = await tasks.get(session, task_id)
@@ -322,7 +322,7 @@ async def cancel_task(
 async def request_drain(
     body: DrainIn,
     request: Request,
-    actor: User = Depends(_ADMINS),
+    actor: User = Depends(_WRITERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """排空：按实例（整个进程不再接活）或按 bot（只让这一个 bot 换个网关）二选一。"""

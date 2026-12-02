@@ -6,12 +6,10 @@ import { bots as botsApi } from '@/api/admin'
 import { autoSwitch, type AutoSwitchCandidate, type AutoSwitchEvent, type AutoSwitchGates } from '@/api/autoSwitch'
 import type { BotOut } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
-import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/format'
 
 /** 自动切换记录：额度用完时平台把员工换到了哪（或「只记录」时会换到哪），以及管理员迁出节点的结果。 */
 const { t } = useI18n()
-const auth = useAuthStore()
 
 // 与 coreman/core/db/models/relay.py 的 AUTO_SWITCH_OUTCOMES / AUTO_SWITCH_TRIGGERS 一一对应。
 const OUTCOMES = ['observed', 'switched', 'waiting', 'failed', 'skipped'] as const
@@ -37,8 +35,6 @@ const paged = usePaged<AutoSwitchEvent, Filters>((q) => autoSwitch.list(clean(q)
 })
 const gates = ref<AutoSwitchGates | null>(null)
 const botList = ref<BotOut[]>([])
-/** 档位在平台设置里改，那一页只有平台管理员进得去。 */
-const canEditMode = computed(() => auth.user?.role === 'platform_admin')
 const modeType = computed(() => ({ on: 'success', observe: 'warning', off: 'info' } as const)[gates.value?.auto_switch_mode ?? 'observe'])
 const filtered = computed(() => Object.values(paged.filters).some(v => v !== '' && v !== null))
 /** 一条都没有时说明原因：筛选没命中、档位关着（不会有记录）、或者只是还没发生过。 */
@@ -163,16 +159,11 @@ defineExpose({ paged, range })
         </el-tag>
         <span class="muted">{{ t(`autoSwitch.modeHint.${gates.auto_switch_mode}`) }}</span>
         <router-link
-          v-if="canEditMode"
           to="/settings"
           data-test="auto-switch-settings"
         >
           {{ t('autoSwitch.changeMode') }}
         </router-link>
-        <span
-          v-else
-          class="muted"
-        >{{ t('autoSwitch.changeModeAdmin') }}</span>
       </div>
       <div class="gate-others">
         <el-tag

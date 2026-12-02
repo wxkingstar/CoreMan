@@ -1,4 +1,4 @@
-"""平台管理员看个人助理：谁开通了、在哪个运行时、开通与停用走到哪一步；可以停用某人的助理。
+"""管理员看个人助理：谁开通了、在哪个运行时、开通与停用走到哪一步；可以停用某人的助理。
 
 只出元数据（人、实例、节点、状态、时间、错误代码、盯消息的健康状态、今天的轮次与预算、待交回的
 条目数、冷启动走到哪一步、按设置此刻是否在班、进行中的子任务数、最近一次非所有者访问个人
@@ -37,11 +37,11 @@ from coreman.core.db.models import (
 from coreman.core.runtime_nodes.transport import online
 from coreman.core.timeutils import utcnow
 
-_require_platform_admin = require_roles("platform_admin")
+_require_managers = require_roles("ai_committee", "platform_admin")
 router = APIRouter(
     prefix="/api/admin/assistants",
     tags=["assistants"],
-    dependencies=[Depends(verify_csrf), Depends(_require_platform_admin)],
+    dependencies=[Depends(verify_csrf), Depends(_require_managers)],
 )
 
 
@@ -201,7 +201,7 @@ async def deprovision(
     bot_id: uuid.UUID,
     body: DeprovisionIn,
     request: Request,
-    user: User = Depends(_require_platform_admin),
+    user: User = Depends(_require_managers),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     if body.confirm is not True:

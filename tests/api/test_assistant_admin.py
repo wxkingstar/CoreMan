@@ -53,6 +53,10 @@ async def test_the_list_shows_who_where_and_what_state_only(
     owner = await login_as(client, db_session, role="member", display_name="张三")
     bot = await _assistant(db_session, owner)
     assert (await client.get("/api/admin/assistants")).status_code == 403
+    await login_as(client, db_session, role="team_lead")
+    assert (await client.get("/api/admin/assistants")).status_code == 403
+    await login_as(client, db_session, role="ai_committee")
+    assert (await client.get("/api/admin/assistants")).status_code == 200
     await login_as(client, db_session, role="platform_admin")
     response = await client.get("/api/admin/assistants")
     assert response.status_code == 200

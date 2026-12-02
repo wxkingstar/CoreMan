@@ -1078,6 +1078,25 @@ async def seed_admins(engine: AsyncEngine) -> None:
         await session.commit()
 
 
+async def test_ai_committee_also_hears_about_reviews(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    await seed_admins(db_engine)
+    async with make_session_factory(db_engine)() as session:
+        for login, role in (("amy", "ai_committee"), ("lee", "team_lead")):
+            user = User(login_name=login, display_name=login, role=role, source="sync")
+            session.add(user)
+            await session.flush()
+            session.add(UserIdentity(user_id=user.id, platform="feishu", platform_user_id=login))
+        await session.commit()
+
+    await runner.run(make_session_factory(db_engine), store, NOW)
+
+    async with make_session_factory(db_engine)() as session:
+        rows = await session.execute(select(OutboxItem).where(OutboxItem.kind == "notify"))
+        to = sorted(row.target["platform_user_id"] for row in rows.scalars())
+    assert to == ["amy", "u_admin"]
+
+
 async def notices(engine: AsyncEngine) -> list[str]:
     async with make_session_factory(engine)() as session:
         rows = await session.execute(

@@ -168,3 +168,15 @@ async def test_drain_bot_without_a_live_holder_is_409(
         await admin_client.post("/api/admin/runtime/drain", json={"bot_key": "bb"})
     ).status_code == 409
     assert bot.id
+
+
+async def test_ai_committee_can_use_runtime_write_actions(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="team_lead")
+    assert (await client.post("/api/admin/runtime/outbox/999999/retry")).status_code == 403
+    assert (await client.post("/api/admin/runtime/tasks/999999/cancel")).status_code == 403
+    await login_as(client, db_session, role="ai_committee")
+    assert (await client.post("/api/admin/runtime/outbox/999999/retry")).status_code == 404
+    assert (await client.post("/api/admin/runtime/tasks/999999/cancel")).status_code == 404
+    assert (await client.post("/api/admin/runtime/drain", json={})).status_code == 422

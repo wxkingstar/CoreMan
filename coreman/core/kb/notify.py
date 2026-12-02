@@ -1,9 +1,9 @@
-"""知识库运行后给平台管理员的通知。
+"""知识库运行后给管理员（AI 委员会、平台管理员）的通知。
 
 三种情况会发：这次运行有需要人看的问题（立刻发，不受审阅频率影响）；连续几天没跑成（每天最多
 一条）；平常的审阅摘要（每次运行后发，或每周汇总一次，可以关掉）。
 
-走平台的通知应用，私聊发给全部在职的平台管理员。承接员工所在平台没有、或有不止一个带通知能力的
+走平台的通知应用，私聊发给全部在职的管理员。承接员工所在平台没有、或有不止一个带通知能力的
 平台应用时发不出去，返回 0。
 """
 
@@ -135,7 +135,7 @@ async def _week_text(session: AsyncSession, bot: Bot, since: datetime, day: str)
 
 
 async def send(session: AsyncSession, bot: Bot, key: str, content: str) -> int:
-    """发给全部平台管理员，返回发给了几个人。同一个 `key` 对同一个人只发一次。"""
+    """发给全部管理员，返回发给了几个人。同一个 `key` 对同一个人只发一次。"""
     apps = list(
         await session.scalars(
             select(PlatformApp).where(
@@ -153,7 +153,7 @@ async def send(session: AsyncSession, bot: Bot, key: str, content: str) -> int:
             .join(UserIdentity, UserIdentity.user_id == User.id)
             .where(
                 User.status == "active",
-                User.role == "platform_admin",
+                User.role.in_(("ai_committee", "platform_admin")),
                 UserIdentity.platform == bot.platform,
             )
         )
