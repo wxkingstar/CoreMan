@@ -14,7 +14,7 @@ const { bot } = vi.hoisted(() => {
 })
 
 vi.mock('@/api/admin', () => ({
-  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn() },
+  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn(), activeTasks: vi.fn() },
   relays: { list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, per_page: 200 }) },
   catalog: { list: vi.fn().mockResolvedValue([]) },
 }))
@@ -38,6 +38,29 @@ describe('BotsView', () => {
     await wrapper.get('[data-test="toggle-b1"]').trigger('click')
     await flushPromises()
     expect(bots.toggle).toHaveBeenCalledWith('b1')
+  })
+
+  it('clicking the active-task count lists start time, elapsed time and who triggered it', async () => {
+    const started = new Date(Date.now() - 75 * 60_000).toISOString()
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, active_tasks: { count: 2, latest_started_at: started } }] as never, total: 1, page: 1, per_page: 50 })
+    vi.mocked(bots.activeTasks).mockResolvedValueOnce([
+      { id: 1, kind: 'chat', status: 'running', started_at: started, chat_type: 'group', triggered_by: '张三' },
+      { id: 2, kind: 'cron_run', status: 'claimed', started_at: null, chat_type: null, triggered_by: null },
+    ])
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    await wrapper.get('[data-test="active-b1"]').trigger('click')
+    await flushPromises()
+    expect(bots.activeTasks).toHaveBeenCalledWith('b1')
+    const table = document.querySelector('[data-test="active-tasks-table"]')!.textContent!
+    expect(table).toContain('张三')
+    expect(table).toContain('1 小时 15 分钟')
+    expect(table).toContain('群聊')
+    expect(table).toContain('对话')
+    expect(table).toContain('定时任务')
+    wrapper.unmount()
   })
 
   it('opens the switch dialog in place, stays on the list and reloads after switching', async () => {

@@ -66,11 +66,13 @@ from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
     BotMember,
+    InboundEvent,
     RelayServer,
     RuntimeNode,
     Task,
     Team,
     User,
+    UserIdentity,
     WecomBotProvision,
 )
 from coreman.core.feishu_apps import management as feishu_management
@@ -523,6 +525,83 @@ async def _active_tasks(
     return {
         str(bot_id): {"count": count, "latest_started_at": latest} for bot_id, count, latest in rows
     }
+
+
+@router.get("/{bot_id}/active-tasks")
+async def list_active_tasks(
+    bot_id: uuid.UUID,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """员工手上进行中的任务：开始时间与触发人，最早开始的排前面。
+
+    触发人先看任务记的 user_id；没有时按入站消息的发送人反查平台身份。
+    """
+    bot = await load_bot(session, bot_id)
+    if not visible_to(bot, user):
+        raise not_found("机器人不存在")
+    since = func.coalesce(Task.started_at, Task.claimed_at)
+    rows = (
+        await session.execute(
+            select(
+                Task.id,
+                Task.kind,
+                Task.status,
+                since,
+                Task.user_id,
+                InboundEvent.platform,
+                InboundEvent.chat_type,
+                InboundEvent.sender_platform_user_id,
+            )
+            .outerjoin(InboundEvent, InboundEvent.id == Task.inbound_event_id)
+            .where(Task.bot_id == bot.id, Task.status.in_(("claimed", "running")))
+            .order_by(since.asc().nulls_last(), Task.id)
+            .limit(100)
+        )
+    ).all()
+    user_ids = {r.user_id for r in rows if r.user_id is not None}
+    senders = {
+        (r.platform, r.sender_platform_user_id)
+        for r in rows
+        if r.user_id is None and r.sender_platform_user_id
+    }
+    names: dict[uuid.UUID, str] = {}
+    if user_ids:
+        found = await session.execute(
+            select(User.id, User.display_name).where(User.id.in_(user_ids))
+        )
+        names.update({uid: name for uid, name in found})
+    by_sender: dict[tuple[str, str], str] = {}
+    if senders:
+        found = await session.execute(
+            select(UserIdentity.platform, UserIdentity.platform_user_id, User.display_name)
+            .join(User, User.id == UserIdentity.user_id)
+            .where(
+                or_(
+                    *(
+                        (UserIdentity.platform == p) & (UserIdentity.platform_user_id == pid)
+                        for p, pid in senders
+                    )
+                )
+            )
+        )
+        by_sender.update({(p, pid): name for p, pid, name in found})
+    items = [
+        {
+            "id": r.id,
+            "kind": r.kind,
+            "status": r.status,
+            "started_at": r[3],
+            "chat_type": r.chat_type,
+            "triggered_by": (
+                names.get(r.user_id)
+                if r.user_id is not None
+                else by_sender.get((r.platform, r.sender_platform_user_id))
+            ),
+        }
+        for r in rows
+    ]
+    return {"code": 0, "data": items}
 
 
 @router.post("", status_code=201)

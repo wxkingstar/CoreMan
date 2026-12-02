@@ -103,6 +103,9 @@ def register(sub: Any) -> None:
     p.add_argument("bot")
     p.add_argument("keys", nargs="+", metavar="KEY")
 
+    leaf(ops, "active-tasks", "列出进行中的任务（开始时间、触发人）", active_tasks).add_argument(
+        "bot"
+    )
     leaf(ops, "members", "列出协作者", members).add_argument("bot")
     for name, handler, text in (
         ("member-add", member_add, "添加协作者"),
@@ -414,6 +417,27 @@ async def env_unset(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 USER_COLUMNS: list[output.Column] = [("登录名", "login_name"), ("姓名", "display_name")]
+
+
+async def active_tasks(c: AdminClient, args: argparse.Namespace) -> int:
+    bot = await c.bot(args.bot)
+    rows = await c.get(f"{BOTS}/{bot['id']}/active-tasks")
+    if args.json:
+        output.dump(rows)
+    else:
+        output.table(
+            rows,
+            [
+                ("任务", "id"),
+                ("类型", "kind"),
+                ("状态", "status"),
+                ("开始", "started_at"),
+                ("触发人", "triggered_by"),
+                ("场景", "chat_type"),
+            ],
+            empty="（没有进行中的任务）",
+        )
+    return 0
 
 
 async def members(c: AdminClient, args: argparse.Namespace) -> int:

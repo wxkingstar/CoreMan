@@ -85,6 +85,12 @@ coreman bots env-set sales_bot API_BASE=https://example.com TIMEOUT=30
 coreman bots env-unset sales_bot TIMEOUT
 ```
 
+进行中的任务（开始时间、触发人）：
+
+```bash
+coreman bots active-tasks sales_bot
+```
+
 协作者与使用白名单（白名单为空表示所有人都能使用）：
 
 ```bash

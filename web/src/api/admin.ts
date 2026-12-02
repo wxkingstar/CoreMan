@@ -1,6 +1,6 @@
 import { call, http } from '@/api/client'
 import type {
-  AllowedUserOut, AnnouncementIn, AnnouncementOut, AuditLogOut, BotIn, BotMemberOut, BotOut, BotPatch, CatalogIn, CatalogOut, CatalogPatch, CatalogReplaceIn, CatalogReplacePlan,
+  AllowedUserOut, AnnouncementIn, AnnouncementOut, AuditLogOut, BotActiveTaskOut, BotIn, BotMemberOut, BotOut, BotPatch, CatalogIn, CatalogOut, CatalogPatch, CatalogReplaceIn, CatalogReplacePlan,
   ChatLogOut, ChatLogStats, DeptNode, DrainIn, FeishuQr, Page, PlatformAppIn, PlatformAppOut, ProbeResult, Providers,
   RelayModels, RelayOut, RuleIn, RuntimeInstance, RuntimeLease, RuntimeOutboxItem, RuntimeQueue,
   RuntimeTask, SettingsDefaults, SettingsOut, SettingsPatch, SwitchJobOut, SwitchRelayIn, SwitchRelayOut, SyncRun, TeamIn,
@@ -71,6 +71,7 @@ export const bots = {
   switchJob: (id: string, taskId: number) => call<SwitchJobOut>(http.get(`/api/admin/bots/${id}/switch-jobs/${taskId}`)),
   cancelSwitch: (id: string, taskId: number) => call<{ task_id: number }>(http.post(`/api/admin/bots/${id}/switch-jobs/${taskId}/cancel`)),
   toggle: (id: string) => call<BotOut>(http.post(`/api/admin/bots/${id}/toggle`)),
+  activeTasks: (id: string) => call<BotActiveTaskOut[]>(http.get(`/api/admin/bots/${id}/active-tasks`)),
   members: (id: string) => call<BotMemberOut[]>(http.get(`/api/admin/bots/${id}/members`)),
   addMember: (id: string, userId: string) => call<BotMemberOut>(http.post(`/api/admin/bots/${id}/members`, { user_id: userId })),
   removeMember: (id: string, userId: string) => call<null>(http.delete(`/api/admin/bots/${id}/members/${userId}`)),

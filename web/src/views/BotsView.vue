@@ -6,10 +6,11 @@ import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
 import { bots, catalog, relays } from '@/api/admin'
-import type { BotOut, CatalogOut, Platform, RelayOut, SwitchRelayOut } from '@/api/types'
+import type { BotActiveTaskOut, BotOut, CatalogOut, Platform, RelayOut, SwitchRelayOut } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
+import { formatDateTime } from '@/utils/format'
 import { providerIcon, providerLabel } from '@/utils/models'
 import { quotaWindows } from '@/utils/runtimeTelemetry'
 import { useAuthStore } from '@/stores/auth'
@@ -18,7 +19,7 @@ import SwitchRelayDialog from '@/views/SwitchRelayDialog.vue'
 
 const botFormRef = ref<InstanceType<typeof BotForm>>()
 async function closeForm(done: () => void) { if (!botFormRef.value || await botFormRef.value.confirmDiscard()) done() }
-const { t } = useI18n()
+const { t, te } = useI18n()
 const auth = useAuthStore()
 const router = useRouter()
 
@@ -91,6 +92,27 @@ function activeDuration(since: string | null): string {
   if (minutes < 1) return t('bots.activeJustNow')
   if (minutes < 60) return t('bots.activeMinutes', { n: minutes })
   return t('bots.activeHours', { h: Math.floor(minutes / 60), m: minutes % 60 })
+}
+
+// 点「N 个进行中」打开弹框，看每条的开始时间、已运行多久、谁触发的。
+const activeBot = ref<BotOut | null>(null)
+const activeRows = ref<BotActiveTaskOut[]>([])
+const activeLoading = ref(false)
+async function openActive(row: BotOut): Promise<void> {
+  activeBot.value = row
+  activeRows.value = []
+  activeLoading.value = true
+  try {
+    activeRows.value = await bots.activeTasks(row.id)
+  } catch (e) {
+    fail(e)
+  } finally {
+    activeLoading.value = false
+  }
+}
+function kindLabel(kind: string): string {
+  const key = `bots.activeDialog.kinds.${kind}`
+  return te(key) ? t(key) : kind
 }
 
 function fail(e: unknown): void {
@@ -451,13 +473,19 @@ onMounted(async () => {
       >
         <template #default="{ row }: { row: BotOut }">
           <template v-if="row.active_tasks">
-            <el-tag
+            <button
+              type="button"
+              class="active-btn"
               :data-test="'active-' + row.id"
-              size="small"
-              type="success"
+              @click="openActive(row)"
             >
-              {{ t('bots.activeCount', { n: row.active_tasks.count }) }}
-            </el-tag>
+              <el-tag
+                size="small"
+                type="success"
+              >
+                {{ t('bots.activeCount', { n: row.active_tasks.count }) }}
+              </el-tag>
+            </button>
             <div class="muted">
               {{ t('bots.activeLatest', { d: activeDuration(row.active_tasks.latest_started_at) }) }}
             </div>
@@ -545,6 +573,60 @@ onMounted(async () => {
       />
     </el-dialog>
 
+    <el-dialog
+      :model-value="!!activeBot"
+      :title="t('bots.activeDialog.title', { name: activeBot?.name ?? '' })"
+      width="720px"
+      @update:model-value="!$event && (activeBot = null)"
+    >
+      <el-table
+        v-loading="activeLoading"
+        :data="activeRows"
+        data-test="active-tasks-table"
+      >
+        <el-table-column
+          :label="t('bots.activeDialog.started')"
+          min-width="160"
+        >
+          <template #default="{ row }: { row: BotActiveTaskOut }">
+            {{ formatDateTime(row.started_at) }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('bots.activeDialog.elapsed')"
+          min-width="110"
+        >
+          <template #default="{ row }: { row: BotActiveTaskOut }">
+            {{ activeDuration(row.started_at) }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('bots.activeDialog.who')"
+          min-width="110"
+        >
+          <template #default="{ row }: { row: BotActiveTaskOut }">
+            {{ row.triggered_by ?? t('bots.activeDialog.unknown') }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('bots.activeDialog.kind')"
+          min-width="100"
+        >
+          <template #default="{ row }: { row: BotActiveTaskOut }">
+            {{ kindLabel(row.kind) }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('bots.activeDialog.chat')"
+          min-width="80"
+        >
+          <template #default="{ row }: { row: BotActiveTaskOut }">
+            {{ row.chat_type ? t('bots.activeDialog.' + row.chat_type) : t('bots.activeDialog.unknown') }}
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
+
     <SwitchRelayDialog
       v-if="switchingBot"
       :bot="switchingBot"
@@ -558,6 +640,7 @@ onMounted(async () => {
 <style scoped>
 .scope { margin-bottom: 12px; }
 .muted { color: var(--el-text-color-secondary); font-size: 12px; }
+.active-btn { padding: 0; border: 0; background: none; cursor: pointer; }
 .cell-line { display: flex; align-items: center; gap: 6px; }
 .health-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--el-color-info-light-5); }
 .health-healthy { background: var(--el-color-success); }
