@@ -74,6 +74,22 @@ function goOidc() {
   window.location.assign(`/api/auth/oidc/start?redirect=${encodeURIComponent(wecomRedirect())}`)
 }
 
+// 只剩统一登录一种方式时，打开登录页直接跳过去，不再停在只有一个按钮的卡片上（飞书等客户端的内置浏览器
+// 每个新窗口都是空 cookie，点一次链接就要过一次登录页）。刚跳过又回来（15 秒内，如 cookie 没存上）、
+// 带着错误回来、或刚点了退出时不跳，停在卡片上，免得来回跳转或退出后又被静默登录回去。
+const OIDC_REDIRECT_KEY = 'coreman.oidcRedirectAt'
+const OIDC_LOOP_WINDOW_MS = 15_000
+
+function shouldAutoOidc(): boolean {
+  if (errorKey.value || route.query.logout) return false
+  try {
+    const at = Number(sessionStorage.getItem(OIDC_REDIRECT_KEY))
+    if (at > 0 && Date.now() - at < OIDC_LOOP_WINDOW_MS) return false
+    sessionStorage.setItem(OIDC_REDIRECT_KEY, String(Date.now()))
+  } catch { /* 存不了就不防循环，照常跳 */ }
+  return true
+}
+
 onMounted(async () => {
   let loaded: Providers = { wecom: false, feishu: false, password: true }
   try {
@@ -85,6 +101,7 @@ onMounted(async () => {
     if (/wxwork/i.test(navigator.userAgent) && loaded.wecom) return goWecom('oauth')
     if (/Lark|Feishu/i.test(navigator.userAgent) && loaded.feishu) return goFeishu()
   }
+  if (loaded.oidc && !loaded.feishu && !loaded.wecom && loaded.password === false && shouldAutoOidc()) return goOidc()
   providers.value = loaded
   let saved: string | null = null
   try { saved = localStorage.getItem(PLATFORM_KEY) } catch { /* storage unavailable */ }
