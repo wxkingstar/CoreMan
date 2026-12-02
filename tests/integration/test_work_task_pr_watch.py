@@ -1,0 +1,58 @@
+"""平台盯着开发类任务的 PR：合并了自动记「已合并」，被关掉记一笔，5 分钟内不重复查。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+
+import httpx
+import pytest
+
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import pr_watch
+from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_patrol import _use
+
+PR = "https://github.com/acme/shop/pull/7"
+
+
+def _github(state: dict, seen: list[str]) -> httpx.AsyncClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(str(request.url))
+        assert request.headers["authorization"] == "Bearer t0ken"
+        return httpx.Response(200, json={"html_url": PR, **state})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+async def test_merged_pr_is_recorded_and_checks_are_spaced(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert (
+        await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    )["ok"]
+    assert await pr_watch.tick(db_session, utcnow(), None) == 0
+    seen: list[str] = []
+    open_pr = _github({"state": "open", "merged": False}, seen)
+    now = utcnow()
+    assert await pr_watch.tick(db_session, now, "t0ken", open_pr) == 0
+    assert seen == ["https://api.github.com/repos/acme/shop/pulls/7"]
+    # 5 分钟内不再查。
+    assert await pr_watch.tick(db_session, now + timedelta(minutes=1), "t0ken", open_pr) == 0
+    assert len(seen) == 1
+    merged = _github({"state": "closed", "merged": True}, seen)
+    assert await pr_watch.tick(db_session, now + timedelta(minutes=6), "t0ken", merged) == 1
+    assert row.delivery["stage"] == "merged"
+    last = row.delivery["history"][-1]
+    assert last["by"] == "平台" and "没有记录到有人批准" in last["note"]
+
+
+async def test_closed_pr_is_noted_once(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    seen: list[str] = []
+    closed = _github({"state": "closed", "merged": False}, seen)
+    now = utcnow()
+    assert await pr_watch.tick(db_session, now, "t0ken", closed) == 1
+    assert row.delivery["pr_closed"] is True
+    assert await pr_watch.tick(db_session, now + timedelta(hours=1), "t0ken", closed) == 0

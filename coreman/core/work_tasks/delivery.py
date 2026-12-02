@@ -134,6 +134,30 @@ async def record(
     return {"ok": True, "stage": stage}
 
 
+def record_system(
+    session: AsyncSession, root: WorkTask, stage: str, *, url: str = "", note: str = ""
+) -> None:
+    """平台自己看到的阶段变化（例如 PR 合并了）：不核对拍板人，经过里写明是平台记的。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    entry: dict[str, Any] = {"stage": stage, "at": now().isoformat(), "by": "平台"}
+    if url:
+        entry["url"] = url[:URL_MAX]
+    if note:
+        entry["note"] = clip(note, NOTE_MAX)
+    data["stage"], data["history"] = stage, [*(data.get("history") or []), entry]
+    root.delivery = data
+    text = f"阶段：{STAGES[stage]}（平台看到的）" + (f"，{note}" if note else "")
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=text,
+        detail=entry,
+    )
+
+
 def released(root: WorkTask) -> bool:
     return (root.delivery or {}).get("stage") == "released"
 

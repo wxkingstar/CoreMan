@@ -172,6 +172,8 @@ class Settings(BaseSettings):
     # 令牌只需该仓库的 Contents 读写权限。任一缺失时不备份。
     rules_backup_repo: str | None = Field(default=None, alias="RULES_BACKUP_REPO")
     rules_backup_token: SecretStr | None = Field(default=None, alias="RULES_BACKUP_TOKEN")
+    # 开发类任务的 PR 由平台盯着（合并了自动记阶段）：只要读 Pull requests 的令牌；没配不查。
+    work_task_github_token: SecretStr | None = Field(default=None, alias="WORK_TASK_GITHUB_TOKEN")
 
     @property
     def cloud_proxy_ready(self) -> bool:
