@@ -231,19 +231,22 @@ function triggers(e: WorkTaskEvent): boolean {
 /**
  * 「经过」按轮分组：AI 员工每开工一次算一轮，叫它开工的评论、领取跟着这一轮。
  * 最新的一轮排最上面，轮内按先后排，「谁说了什么 → 它做了什么」读起来还是顺的。
+ * 上一轮之后刚发的评论（AI 员工还没开工）也先单独算新的一轮，不然刚评论完排在最下面、刷新后才跳到最上面。
  */
 const eventGroups = computed(() => {
   const groups: WorkTaskEvent[][] = [[]]
-  for (const e of humanEvents.value) {
-    let current = groups[groups.length - 1]
-    if (e.kind === 'started' && current.some(x => x.kind === 'started')) {
-      let cut = current.length
-      while (cut > 0 && triggers(current[cut - 1])) cut--
-      groups.push(current.splice(cut))
-      current = groups[groups.length - 1]
-    }
-    current.push(e)
+  const splitTriggers = (): void => {
+    const current = groups[groups.length - 1]
+    if (!current.some(x => x.kind === 'started')) return
+    let cut = current.length
+    while (cut > 0 && triggers(current[cut - 1])) cut--
+    if (cut < current.length) groups.push(current.splice(cut))
   }
+  for (const e of humanEvents.value) {
+    if (e.kind === 'started') splitTriggers()
+    groups[groups.length - 1].push(e)
+  }
+  splitTriggers()
   return groups
     .map(g => allEvents.value ? g : g.filter(e => e.milestone))
     .filter(g => g.length)
