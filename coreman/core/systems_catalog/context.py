@@ -18,6 +18,10 @@ TRUST = {"content_trust": "system_declared"}
 BUDGET_KEY = "systems_catalog"
 # A failed permission lookup is retried after this long instead of on every call.
 PERMISSIONS_RETRY_SECONDS = 60
+# An operation the cached codes do not cover is checked again with fresh codes when the cache is
+# older than this, so a permission granted after the lookup works on the next try. Each process
+# (and each task) keeps its own cache and refreshes it itself, so replicas need no coordination.
+PERMISSIONS_RECHECK_SECONDS = 60
 PROXY_TOKEN_AAD = "systems_catalog.proxy_token.v1"
 # Default variable the anonymous catalog's call templates read the caller's own credential from.
 DIRECT_TOKEN_ENV = "SYSTEMS_TOKEN"
@@ -25,9 +29,10 @@ DIRECT_TOKEN_ENV = "SYSTEMS_TOKEN"
 TOKEN_MARGIN_SECONDS = 30
 # A member's own agent (no task): its tokens live this long, cached in this process only.
 OWN_AGENT_TOKEN_TTL = 900
-# Per process, keyed by (OAuth grant id, system key): (issued token) and (until, codes or None).
+# Per process, keyed by (OAuth grant id, system key): (issued token) and
+# (until, codes or None, fetched at).
 _own_tokens: dict[tuple[Any, str], IssuedToken] = {}
-_own_perms: dict[tuple[Any, str], tuple[float, list[str] | None]] = {}
+_own_perms: dict[tuple[Any, str], tuple[float, list[str] | None, float]] = {}
 _OWN_CACHE_MAX = 10_000
 
 
@@ -179,36 +184,55 @@ async def _own_token(ctx: Context, system: BusinessSystem) -> IssuedToken:
 
 
 async def _own_held(
-    ctx: Context, system: BusinessSystem, loaded: service.Loaded
+    ctx: Context, system: BusinessSystem, loaded: service.Loaded, max_age: float | None
 ) -> service.Held | None:
     key = (ctx.member.oauth_grant_id, system.key)
     cached = _own_perms.get(key)
-    if cached is not None and cached[0] > time.time():
-        return service.Held(cached[1]) if cached[1] is not None else None
-    codes: list[str] | None = None
+    now = time.time()
+    if cached is not None and cached[0] > now:
+        until, codes, at = cached
+        if codes is None or max_age is None or now - at <= max_age:
+            return service.Held(codes) if codes is not None else None
+    fresh: list[str] | None = None
     try:
-        codes = await service.held_permissions(
+        fresh = await service.held_permissions(
             loaded, system.base_url or "", await _own_token(ctx, system)
         )
     except TokenProviderError:
-        codes = None
-    until = time.time() + (OWN_AGENT_TOKEN_TTL if codes is not None else PERMISSIONS_RETRY_SECONDS)
+        fresh = None
+    if fresh is None and cached is not None and cached[0] > now and cached[1] is not None:
+        # A failed recheck keeps the codes it meant to refresh; it is tried again later.
+        _own_perms[key] = (cached[0], cached[1], now)
+        return service.Held(cached[1])
+    until = now + (OWN_AGENT_TOKEN_TTL if fresh is not None else PERMISSIONS_RETRY_SECONDS)
     _prune(_own_perms)
-    _own_perms[key] = (until, codes)
-    return service.Held(codes) if codes is not None else None
+    _own_perms[key] = (until, fresh, now)
+    return service.Held(fresh) if fresh is not None else None
 
 
-async def held(ctx: Context, system: BusinessSystem, loaded: service.Loaded) -> service.Held | None:
-    """The member's permission codes for this system, cached in the task; None = no filtering."""
+async def held(
+    ctx: Context,
+    system: BusinessSystem,
+    loaded: service.Loaded,
+    *,
+    max_age: float | None = None,
+) -> service.Held | None:
+    """The member's permission codes for this system, cached in the task; None = no filtering.
+
+    `max_age`: codes fetched longer ago than this are fetched again (see `access`).
+    """
     if ctx.anonymous or not isinstance(loaded.compiled.get("permissions"), dict):
         return None
     if ctx.own_agent:
-        return await _own_held(ctx, system, loaded)
+        return await _own_held(ctx, system, loaded, max_age)
+    now = time.time()
     cached = ctx.perms.get(system.key)
     if isinstance(cached, dict):
         if isinstance(cached.get("codes"), list):
-            return service.Held(cached["codes"])
-        if cached.get("until", 0) > time.time():
+            # Codes cached before `at` was kept count as old.
+            if max_age is None or now - float(cached.get("at") or 0) <= max_age:
+                return service.Held(cached["codes"])
+        elif cached.get("until", 0) > now:
             return None
     codes: list[str] | None = None
     try:
@@ -220,8 +244,13 @@ async def held(ctx: Context, system: BusinessSystem, loaded: service.Loaded) -> 
         codes = await service.held_permissions(loaded, system.base_url or "", token)
     except TokenProviderError:
         codes = None
-    retry = time.time() + PERMISSIONS_RETRY_SECONDS
-    ctx.perms[system.key] = {"codes": codes} if codes is not None else {"until": retry}
+    if codes is None and isinstance(cached, dict) and isinstance(cached.get("codes"), list):
+        # A failed recheck keeps the codes it meant to refresh; it is tried again later.
+        ctx.perms[system.key] = {"codes": cached["codes"], "at": now}
+        ctx.perms_changed = True
+        return service.Held(cached["codes"])
+    retry = now + PERMISSIONS_RETRY_SECONDS
+    ctx.perms[system.key] = {"codes": codes, "at": now} if codes is not None else {"until": retry}
     ctx.perms_changed = True
     return service.Held(codes) if codes is not None else None
 
@@ -234,6 +263,25 @@ def permissions_unknown(ctx: Context, loaded: service.Loaded, codes: service.Hel
 
 def visible(op: dict[str, Any], codes: service.Held | None) -> bool:
     return codes is None or codes.allows(op.get("permission") or [])
+
+
+async def access(
+    ctx: Context, system: BusinessSystem, loaded: service.Loaded, operation_id: str
+) -> tuple[service.Held | None, dict[str, Any] | None]:
+    """The member's codes for an existing operation, and the refusal when they do not cover it.
+
+    Codes that do not cover the operation are fetched again once they are older than
+    `PERMISSIONS_RECHECK_SECONDS`, so a permission granted after the lookup counts right away.
+    """
+    op = loaded.compiled["operations"][operation_id]
+    codes = await held(ctx, system, loaded)
+    if visible(op, codes):
+        return codes, None
+    codes = await held(ctx, system, loaded, max_age=PERMISSIONS_RECHECK_SECONDS)
+    if visible(op, codes):
+        return codes, None
+    assert codes is not None
+    return codes, permission_denied(system, operation_id, op, codes)
 
 
 async def catalog(ctx: Context, system: BusinessSystem) -> service.Loaded | None:
@@ -266,6 +314,62 @@ def operation_not_found(system: BusinessSystem, operation_id: str) -> dict[str, 
         "error": "operation_not_found",
         "system": system.key,
         "operation_id": operation_id,
-        "message": "目录中没有这个操作，或当前用户没有权限使用它。"
-        "用 systems_search 查找，不要猜测路径或改用相近的操作。",
+        "message": "目录中没有这个操作。用 systems_search 查找，不要猜测路径或改用相近的操作。",
+    }
+
+
+# How an agent gets a missing permission: the same rules are in the MCP server instructions.
+APPLY_RULES = (
+    "权限按身份系统（SSO）的岗位分配，岗位就是角色。按这个顺序处理，不要绕过权限，"
+    "不要换身份、换相近的操作或直接拼请求重试：\n"
+    "1. 在身份系统的目录里用 systems_search 找「按权限码查岗位」的操作，用缺的权限码反查"
+    "哪些岗位带这些码；再用「查本人信息」的操作看本人现有的岗位（positions）和岗位类别"
+    "（category）。\n"
+    "2. 本人还没有这个岗位，且岗位类别与本人现有岗位相符：把岗位名和用途告诉用户，用户确认后"
+    "代提交岗位申请。身份系统不返回岗位或类别时，把候选岗位和本人现有岗位都列给用户，由用户"
+    "判断要不要申请。\n"
+    "3. 岗位类别与本人现有岗位明显不符（例如运营人员申请技术岗）：不代申请，向用户说明原因，"
+    "请用户找主管确认。\n"
+    "4. 反查不到带这个码的岗位，或合适的岗位就是本人已有的岗位、只是岗位里没有这个码：在身份"
+    "系统里查这个业务系统的负责人，告诉用户去找负责人给岗位加权限；身份系统提供「给岗位加权限」"
+    "的申请操作时，用户确认后可以代提交。\n"
+    "审批通过后直接重试原来的操作，平台会重新拉取本人的权限。"
+)
+
+
+def permission_denied(
+    system: BusinessSystem,
+    operation_id: str,
+    op: dict[str, Any],
+    codes: service.Held | None,
+    *,
+    status: int | None = None,
+) -> dict[str, Any]:
+    """The operation exists but the member lacks its permission codes (`required`, `missing`).
+
+    `status`: the business system itself refused (403) although the catalog check passed or
+    could not be made.
+    """
+    required = list(op.get("permission") or [])
+    missing = (
+        [code for code in required if not codes.covers(code)] if codes is not None else required
+    )
+    if status is not None:
+        message = "业务系统拒绝了当前用户（403）。"
+    else:
+        message = "这个操作存在，但当前用户没有它要求的权限，平台没有调用业务系统。"
+    if missing and status is None:
+        message += f"缺少权限码：{'、'.join(missing)}。"
+    elif required:
+        message += f"这个操作要求的权限码：{'、'.join(required)}。"
+    else:
+        message += "目录里没有声明这个操作的权限码，按返回内容里的提示向用户说明。"
+    return {
+        "error": "permission_denied",
+        "system": system.key,
+        "operation_id": operation_id,
+        "required": required,
+        "missing": missing,
+        "message": message,
+        "next": APPLY_RULES,
     }

@@ -7,6 +7,7 @@ permission filtering, budgets and the task-bound capability.
 from __future__ import annotations
 
 import json
+import time
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -32,7 +33,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.prompting.system_prompt import Speaker
-from coreman.core.systems_catalog import policy, service, tools
+from coreman.core.systems_catalog import context, policy, service, tools
 from tests.api.conftest import login_as
 from tests.fakes.business_system import BASE_URL, SPEC_URL, FakeBusinessSystem, install
 from tests.integration.worker_helpers import MASTER, seed_bot
@@ -249,6 +250,7 @@ async def test_layered_tools_with_permission_filter(
         headers=auth,
     )
     assert init.json()["result"]["serverInfo"]["name"] == "coreman-systems"
+    assert "permission_denied" in init.json()["result"]["instructions"]
     listed = await client.post(
         URL, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, headers=auth
     )
@@ -304,9 +306,12 @@ async def test_layered_tools_with_permission_filter(
     missing = await call(
         client, auth, "systems_describe", {"system": "stock", "operation_id": "noSuchThing"}
     )
-    # Invisible and missing look the same, and nothing similar is offered instead.
-    assert hidden["error"] == missing["error"] == "operation_not_found"
-    assert hidden["message"] == missing["message"]
+    # A missing operation and one the member lacks codes for are told apart; nothing similar is
+    # offered instead of either.
+    assert missing["error"] == "operation_not_found"
+    assert hidden["error"] == "permission_denied"
+    assert hidden["required"] == hidden["missing"] == ["stock:doc:confirm"]
+    assert "岗位" in hidden["next"] and "负责人" in hidden["next"]
     detail = await call(
         client, auth, "systems_describe", {"system": "stock", "operation_id": "listDocuments"}
     )
@@ -328,6 +333,32 @@ async def test_layered_tools_with_permission_filter(
         ).scalars()
     )
     assert purposes == {"catalog"}
+
+
+async def test_task_rechecks_stale_codes_on_denial(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, member, task = await turn(db_session)
+    auth = bearer(app, task, member)
+    now = [time.time()]
+    monkeypatch.setattr(context.time, "time", lambda: now[0])
+    args = {"system": "stock", "operation_id": "cancelDocument"}
+    assert (await call(client, auth, "systems_describe", args))["error"] == "permission_denied"
+    fake.permissions = ["stock:doc:read", "stock:doc:confirm"]
+    # The task keeps its codes: within the short threshold a denial does not fetch them again.
+    expand = {**args, "expand": "parameters"}
+    assert (await call(client, auth, "systems_describe", expand))["error"] == "permission_denied"
+    now[0] += context.PERMISSIONS_RECHECK_SECONDS + 1
+    detail = await call(client, auth, "systems_describe", args)
+    assert "error" not in detail and detail["permission"] == ["stock:doc:confirm"]
+    assert len([r for r in fake.requests if r.url.path == "/api/stock/me"]) == 2
+    await db_session.refresh(task)
+    cached = task.payload[context.BUDGET_KEY]["perms"]["stock"]
+    assert "stock:doc:confirm" in cached["codes"] and cached["at"] == now[0]
 
 
 async def test_wildcards_unknown_permissions_and_search(

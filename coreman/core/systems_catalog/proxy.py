@@ -599,9 +599,11 @@ async def operation(
     if loaded is None:
         return context.unavailable(system)
     op = loaded.compiled["operations"].get(operation_id)
-    codes = await context.held(ctx, system, loaded) if op is not None else None
-    if op is None or not context.visible(op, codes):
+    if op is None:
         return context.operation_not_found(system, operation_id)
+    _, denied = await context.access(ctx, system, loaded, operation_id)
+    if denied is not None:
+        return denied
     if "validate" not in op:
         return context.unavailable(system)
     return system, loaded, op
@@ -798,9 +800,10 @@ async def send(
         object_id=object_id,
     )
     if response.status_code == 403:
-        result["message"] = (
-            "业务系统拒绝了当前用户（403）：按返回内容里的权限码提示用户去申请，不要换身份重试。"
-        )
+        refused = context.permission_denied(system, p.operation_id, op, None, status=403)
+        result["required"] = refused["required"]
+        result["message"] = refused["message"] + "返回内容里有权限码时以它为准。不要换身份重试。"
+        result["next"] = refused["next"]
     return {"system": system.key, "operation_id": p.operation_id, **result, **DATA_TRUST}
 
 

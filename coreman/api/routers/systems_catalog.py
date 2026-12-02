@@ -241,7 +241,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     if isinstance(parsed, Response):
         return parsed
     rid, method, params = parsed
-    hello = mcp_rpc.hello(rid, method, params, "coreman-systems")
+    hello = mcp_rpc.hello(rid, method, params, "coreman-systems", instructions=tools.INSTRUCTIONS)
     if hello is not None:
         return hello
     result: dict[str, Any]
@@ -449,7 +449,12 @@ async def public_mcp(request: Request, session: AsyncSession = Depends(get_sessi
         return parsed
     rid, method, params = parsed
     hello = mcp_rpc.hello(
-        rid, method, params, "coreman-systems", extensions={mcp_rpc.TASKS_EXTENSION: {}}
+        rid,
+        method,
+        params,
+        "coreman-systems",
+        extensions={mcp_rpc.TASKS_EXTENSION: {}},
+        instructions=tools.INSTRUCTIONS,
     )
     if hello is not None:
         return hello
