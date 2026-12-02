@@ -231,6 +231,20 @@ class ClassifyStage(ChatStageBase):
                 # 已经写出的进度照留，群里才看得出停在哪一步。
                 f"{text.rstrip()}\n\n{notice}" if text.strip() else notice,
             )
+        if reason == "stuck_timeout":
+            from coreman.core.chat.liveness import STUCK_STOP_SECONDS
+
+            notice = (
+                f"这一轮已经 {STUCK_STOP_SECONDS // 60} 分钟没有任何动静（不是在等已知的长任务），"
+                "平台判断卡住了，已自动停止。已经写出的内容留在这里，可以再发一次让我接着做。"
+            )
+            return Verdict(
+                "timeout",
+                "timed_out",
+                "stuck_timeout",
+                "长时间没有动静，已自动停止",
+                f"{text.rstrip()}\n\n{notice}" if text.strip() else notice,
+            )
         if reason == "user_stop":
             return Verdict(
                 "stopped",

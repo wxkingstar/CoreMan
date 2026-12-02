@@ -27,6 +27,9 @@ from typing import Any
 QUIET_SECONDS = 5 * 60
 # 命令行这么久一个事件都没有、又不在已知长等待里：状态行标「疑似卡住」，只提示不中断。
 STUCK_SECONDS = 15 * 60
+# 一个事件都没有、又不在已知长等待里这么久：平台判断卡住了，自动停掉这一轮并说明原因。
+# 前台命令（如 Claude 的 Bash）本身最长 10 分钟，这么久没动静基本是真卡住。
+STUCK_STOP_SECONDS = 40 * 60
 # 状态行里动作说明的长度上限：面板标题在手机上一行放不下太长的字。
 LABEL_CHARS = 36
 # 消息列表预览里动作说明的长度上限（预览只显示一行）。
@@ -45,6 +48,7 @@ REASON_RELAY_SILENT = "运行节点 2 分钟没有响应"
 REASON_RELAY_INTERRUPTED = "运行节点连接中断"
 REASON_HARD_TTL = "超过单次最长运行时间"
 REASON_RECOVERED = "处理没有正常结束"
+REASON_STUCK = f"{STUCK_STOP_SECONDS // 60} 分钟没有任何动静，已自动停止"
 
 # 工具名 → 人话动作；不认识的工具统一叫「调用工具」，状态行不露内部工具名。
 _TOOL_ACTIONS = {
@@ -105,6 +109,19 @@ _RULES: tuple[tuple[re.Pattern[str], LongWait], ...] = (
 # sleep 太短不算长等待：一分钟内本来就不会报静默。
 _SLEEP_MIN_SECONDS = 60
 _SLEEP_MAX_SECONDS = 6 * 3600
+
+
+# 让命令行在后台等结果的工具：开了之后可能很久都没有新事件，在它的期限内不算卡住。
+# Monitor 默认 30 分钟到期；TaskOutput / BashOutput 最多等 10 分钟。
+_TOOL_WAITS = {
+    "monitor": LongWait("等后台监控的结果", 60, 30 * 60),
+    "taskoutput": LongWait("等后台任务的输出", 30, 10 * 60),
+    "bashoutput": LongWait("等后台命令的输出", 30, 10 * 60),
+}
+
+
+def tool_wait(name: str) -> LongWait | None:
+    return _TOOL_WAITS.get(name.lower())
 
 
 def long_wait(command: str) -> LongWait | None:
@@ -195,7 +212,7 @@ def tool_activity(
     说明优先用节点给的 summary，其次命令首行；都没有就只写动作（老节点）。
     """
     action = tool_action(name)
-    wait = long_wait(command)
+    wait = long_wait(command) or tool_wait(name)
     # Codex 没有人写的说明，节点拿命令本身充当 summary：认得出的长等待用规则里的说法更好懂。
     if summary and wait and summary.rstrip("…") in command:
         summary = ""
@@ -284,6 +301,8 @@ def interrupt_reason(error_code: str | None, error_message: str | None) -> str |
         return REASON_RELAY_INTERRUPTED
     if error_code == "hard_ttl":
         return REASON_HARD_TTL
+    if error_code == "stuck_timeout":
+        return REASON_STUCK
     if error_code == "RelayError" and "秒无字节" in (error_message or ""):
         return REASON_RELAY_SILENT
     return None

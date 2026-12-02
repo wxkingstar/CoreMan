@@ -464,3 +464,35 @@ async def test_platform_policy_ignores_legacy_settings_after_ten_minutes(
         assert row.delivery_mode == "proactive"
     log = (await db_session.execute(select(ChatLog).where(ChatLog.task_id == task.id))).scalar_one()
     assert log.status == "success"
+
+
+async def test_a_turn_silent_far_past_suspected_stuck_is_stopped_with_a_reason(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """标了疑似卡住之后仍然一点动静都没有：自动停掉，回复里说明原因，任务记超时。"""
+    from coreman.core.chat import liveness
+
+    monkeypatch.setattr(liveness, "STUCK_SECONDS", 1)
+    monkeypatch.setattr(liveness, "STUCK_STOP_SECONDS", 2)
+    SCENARIOS["hang_after_tool"] = lambda: [
+        _tool("Bash", "t1", '{"command": "make check"}'),
+        _text("不会到这里"),
+        FINISH,
+        DONE,
+    ]
+
+    class Quick(ChatTaskHandler):
+        SILENT_WARN_SECONDS = 0.2
+
+    bot, _, _ = await seed_bot(db_session)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "跑一下检查")
+    fake = FakeRelay("hang_after_tool", chunk_delay=30.0)
+    ctx = build_ctx(db_engine, t, relay_client_factory=lambda _r: fake.client())
+    await asyncio.wait_for(Quick(timing=FAST).run(ctx), 20)
+    await ctx.chat_logs.drain(5)
+    row = await tasks.get(db_session, t.id)
+    assert row and row.status == "timed_out" and row.error_code == "stuck_timeout"
+    s = await stream_of(db_session, t.id)
+    assert "平台判断卡住了，已自动停止" in (s.final_text or "")
+    assert fake.aborted == 1

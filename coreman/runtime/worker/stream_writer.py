@@ -40,6 +40,8 @@ class StreamWriter:
         self.extra_lines: list[str] = []
         self.plan: list[dict[str, str]] = []
         self.activity: dict[str, Any] = {}
+        # 后台等结果的期限（Monitor 等）：之后写回复、思考会换掉 activity，期限要另外记着。
+        self.waiting_until: datetime | None = None
         self.interrupted: str | None = None
         self.background: dict[str, Any] | None = None
         self._last_written: tuple[str, str, tuple[int, ...], str, str] | None = None
@@ -71,6 +73,9 @@ class StreamWriter:
             name, self.ctx.redact(summary) or "", self.ctx.redact(command) or "", _now()
         )
         self.activity = activity
+        until = liveness.parse_time(activity.get("until"))
+        if until is not None and liveness.tool_wait(name) is not None:
+            self.waiting_until = max(until, self.waiting_until or until)
         self.thinking.add_tool_call(name, line)
         self.boundaries.append(len(self.pending_text))
 
@@ -84,13 +89,30 @@ class StreamWriter:
         """
         now = _now()
         at = liveness.parse_time(self.activity.get("at"))
-        until = liveness.parse_time(self.activity.get("until"))
-        if self.activity.get("stuck") or at is None or (until is not None and now < until):
+        if self.activity.get("stuck") or at is None or self._waiting(now):
             return False
         if (now - at).total_seconds() < liveness.STUCK_SECONDS:
             return False
         self.activity = {**self.activity, "stuck": True}
         return True
+
+    def _waiting(self, now: datetime) -> bool:
+        """在已知的长等待里：当前动作的预计结束时间，或者后台在等的结果还没到期。"""
+        until = liveness.parse_time(self.activity.get("until"))
+        return (until is not None and now < until) or (
+            self.waiting_until is not None and now < self.waiting_until
+        )
+
+    def stuck_too_long(self) -> bool:
+        """已经标了疑似卡住，又一直没有动静到 `STUCK_STOP_SECONDS`：该自动停了。"""
+        now = _now()
+        at = liveness.parse_time(self.activity.get("at"))
+        return bool(
+            self.activity.get("stuck")
+            and at is not None
+            and not self._waiting(now)
+            and (now - at).total_seconds() >= liveness.STUCK_STOP_SECONDS
+        )
 
     def set_plan(self, items: tuple[tuple[str, str], ...]) -> None:
         self.plan = [
