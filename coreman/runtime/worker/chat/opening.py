@@ -222,7 +222,7 @@ class OpenStage(ChatStageBase):
         try:
             saved = await attachments.collect(
                 ctx.session_factory,
-                get_settings(),
+                get_settings,
                 ctx.cipher,
                 code=code,
                 event_id=ctx.task.inbound_event_id,

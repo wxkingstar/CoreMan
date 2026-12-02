@@ -114,14 +114,17 @@ async def test_group_files_of_the_same_person_become_attachments_once(
     monkeypatch.setattr(attachments, "_download", fake_download)
     factory = async_sessionmaker(db_engine, expire_on_commit=False)
     args = dict(code=row.code, event_id=trigger.id)
-    saved = await attachments.collect(factory, app.state.settings, app.state.cipher, **args)
+    saved = await attachments.collect(factory, lambda: app.state.settings, app.state.cipher, **args)
     assert saved == 2 and sorted(fetched) == ["om_pdf", "om_xlsx"]
     names = [a.filename for a in await attachments.listed(db_session, row.id)]
     assert sorted(names) == ["价目表.pdf", "收费表.xlsx"]
 
     # 再来一轮：收过的不再下载。
     fetched.clear()
-    assert await attachments.collect(factory, app.state.settings, app.state.cipher, **args) == 0
+    assert (
+        await attachments.collect(factory, lambda: app.state.settings, app.state.cipher, **args)
+        == 0
+    )
     assert fetched == []
 
     # 本轮提示里列出附件，并说用 read_attachment 取。

@@ -12,7 +12,7 @@ AI 员工用 `list_attachments` 看有哪些，`read_attachment` 取一个限时
 from __future__ import annotations
 
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any
@@ -241,7 +241,7 @@ def _image_name(mime: str, index: str) -> str:
 
 async def collect(
     factory: async_sessionmaker[AsyncSession],
-    cfg: Settings,
+    settings: Callable[[], Settings],
     cipher: Cipher,
     *,
     code: str,
@@ -260,6 +260,9 @@ async def collect(
         wanted = {p.bot_id for p in todo}
         bots = {b.id: b for b in await session.scalars(select(Bot).where(Bot.id.in_(wanted)))}
         root_id = root.id
+    if not todo:
+        return 0
+    cfg = settings()
     saved = 0
     for item in todo:
         bot = bots.get(item.bot_id)
