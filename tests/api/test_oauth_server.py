@@ -118,6 +118,7 @@ async def test_metadata(client: httpx.AsyncClient) -> None:
     "body",
     [
         {"redirect_uris": ["https://evil.example/cb"]},
+        {"redirect_uris": ["https://antigravity.google/oauth-callback"]},
         {"redirect_uris": ["http://192.0.2.1:8000/cb"]},
         {"redirect_uris": ["http://127.0.0.1.evil.example/cb"]},
         {"redirect_uris": ["http://user@127.0.0.1/cb"]},
@@ -539,6 +540,87 @@ async def test_client_id_metadata_document(
             "/api/oauth/authorize", params=authorize_params(DOCUMENT_ID, challenge)
         )
         assert page.status_code == 400, broken
+
+
+PINNED_ID = "https://antigravity.google/oauth/client-metadata.json"
+PINNED_CALLBACK = "https://antigravity.google/oauth-callback"
+
+
+async def test_pinned_metadata_client_may_use_its_hosted_callback(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.oauth import server
+
+    documents: dict[str, Any] = {
+        PINNED_ID: {
+            "client_id": PINNED_ID,
+            "client_name": "Test Agent",
+            "redirect_uris": [PINNED_CALLBACK],
+            "token_endpoint_auth_method": "none",
+        },
+        DOCUMENT_ID: {
+            "client_id": DOCUMENT_ID,
+            "client_name": "Test Agent",
+            "redirect_uris": [PINNED_CALLBACK, REDIRECT],
+            "token_endpoint_auth_method": "none",
+        },
+    }
+
+    async def fetch(url: str) -> Any:
+        return documents[url]
+
+    monkeypatch.setattr(server, "fetch_client_document", fetch)
+    await login_as(client, db_session, display_name="张三")
+    _, challenge = pkce()
+    page = await client.get(
+        "/api/oauth/authorize",
+        params=authorize_params(PINNED_ID, challenge, redirect_uri=PINNED_CALLBACK),
+    )
+    assert page.status_code == 200, page.text
+    assert PINNED_CALLBACK in page.text and "交给本机" not in page.text
+    query, verifier = await authorize(client, PINNED_ID, redirect_uri=PINNED_CALLBACK)
+    r = await token(
+        client,
+        grant_type="authorization_code",
+        code=query["code"][0],
+        client_id=PINNED_ID,
+        redirect_uri=PINNED_CALLBACK,
+        code_verifier=verifier,
+    )
+    assert r.status_code == 200, r.text
+    # Still only that exact callback: no other path on the host.
+    for other in (PINNED_CALLBACK + "/x", "https://antigravity.google/other"):
+        bad = await client.get(
+            "/api/oauth/authorize",
+            params=authorize_params(PINNED_ID, challenge, redirect_uri=other),
+        )
+        assert bad.status_code == 400 and "location" not in bad.headers
+
+    # Another document listing the same callback does not get it.
+    other_doc = await client.get(
+        "/api/oauth/authorize",
+        params=authorize_params(DOCUMENT_ID, challenge, redirect_uri=PINNED_CALLBACK),
+    )
+    assert other_doc.status_code == 400 and "location" not in other_doc.headers
+    documents[DOCUMENT_ID]["redirect_uris"] = [PINNED_CALLBACK]
+    only_hosted = await client.get(
+        "/api/oauth/authorize", params=authorize_params(DOCUMENT_ID, challenge)
+    )
+    assert only_hosted.status_code == 400
+
+    # The pinned callback must also be in the fetched document.
+    documents[PINNED_ID]["redirect_uris"] = [REDIRECT]
+    dropped = await client.get(
+        "/api/oauth/authorize",
+        params=authorize_params(PINNED_ID, challenge, redirect_uri=PINNED_CALLBACK),
+    )
+    assert dropped.status_code == 400 and "location" not in dropped.headers
+    documents[PINNED_ID]["redirect_uris"] = ["https://antigravity.google/elsewhere"]
+    none_left = await client.get(
+        "/api/oauth/authorize",
+        params=authorize_params(PINNED_ID, challenge, redirect_uri=PINNED_CALLBACK),
+    )
+    assert none_left.status_code == 400
 
 
 @pytest.mark.parametrize(

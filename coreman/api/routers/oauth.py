@@ -234,8 +234,12 @@ async def authorize(request: Request, session: AsyncSession = Depends(get_sessio
             if document_client
             else ""
         )
-        + f"<p>授权后令牌交给本机的 <b>{html.escape(port)}</b>。"
-        "只在你刚刚亲自从本机应用发起登录时才允许。</p>"
+        + (
+            f"<p>授权后令牌经客户端提供方的回调 <b>{html.escape(req.redirect_uri)}</b> 交给应用。"
+            if server.pinned_redirect(req.client.client_id, req.redirect_uri)
+            else f"<p>授权后令牌交给本机的 <b>{html.escape(port)}</b>。"
+        )
+        + "只在你刚刚亲自从本机应用发起登录时才允许。</p>"
         f"<p>以 <b>{html.escape(user.display_name)}</b> 的身份：</p><ul>{scopes}</ul>"
         f'<form method="post" action="{AUTHORIZE_PATH}">'
         f'<input type="hidden" name="ticket" value="{html.escape(ticket)}">'
