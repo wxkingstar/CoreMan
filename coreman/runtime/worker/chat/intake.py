@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
     RelayServer,
+    Task,
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.observability.metrics import WHITELIST_DENIED, after_commit
@@ -193,6 +194,13 @@ class IntakeStage(ChatStageBase):
                     parent_id=parent if isinstance(parent, str) and parent else None,
                     speaker_id=speaker.user_id,
                 )
+                if continued and continued != session_key:
+                    # 队列里这一条也改记到任务会话：群文档、个人工具的凭证按队列记录的会话核对，
+                    # 不改会被当成「会话变了」拒掉。
+                    queued = await session.get(Task, ctx.task.id)
+                    if queued is not None:
+                        queued.session_key = continued
+                    ctx.task.session_key = continued
                 session_key = continued or session_key
         relay = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
         intake = Intake(
