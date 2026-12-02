@@ -577,7 +577,12 @@ async def test_pinned_metadata_client_may_use_its_hosted_callback(
         params=authorize_params(PINNED_ID, challenge, redirect_uri=PINNED_CALLBACK),
     )
     assert page.status_code == 200, page.text
-    assert PINNED_CALLBACK in page.text and "交给本机" not in page.text
+    assert PINNED_CALLBACK in page.text and "本机" not in page.text
+    assert "只在你刚刚亲自从这个应用发起登录时才允许" in page.text
+    loopback = await client.get(
+        "/api/oauth/authorize", params=authorize_params(DOCUMENT_ID, challenge)
+    )
+    assert "只在你刚刚亲自从本机应用发起登录时才允许" in loopback.text
     query, verifier = await authorize(client, PINNED_ID, redirect_uri=PINNED_CALLBACK)
     r = await token(
         client,
