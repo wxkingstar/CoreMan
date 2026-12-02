@@ -1,17 +1,66 @@
 <!--
   任务附件：群里发给这件事的文件、在这里上传的，做这件事的 AI 员工随时能取。
+  每个文件标出类型（左侧色块写扩展名，下面写类型名）；整块都能拖文件进来上传，一次可多个。
 -->
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
+import { Loading, UploadFilled } from '@element-plus/icons-vue'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
+import { formatBytes, formatClock } from '@/utils/format'
 
 const props = defineProps<{ code: string }>()
 const { t } = useI18n()
 const items = ref<WorkTaskAttachment[]>([])
-const uploading = ref(false)
+const queue = ref<{ key: number; name: string; size: number }[]>([])
+const dragging = ref(false)
 const picker = ref<HTMLInputElement | null>(null)
+let depth = 0
+let seq = 0
+
+type Kind = 'image' | 'pdf' | 'doc' | 'sheet' | 'slide' | 'archive' | 'video' | 'audio' | 'code' | 'text' | 'other'
+const EXT: Record<string, Kind> = {
+  png: 'image', jpg: 'image', jpeg: 'image', gif: 'image', webp: 'image', bmp: 'image', svg: 'image', heic: 'image', ico: 'image',
+  pdf: 'pdf',
+  doc: 'doc', docx: 'doc', rtf: 'doc', odt: 'doc', pages: 'doc',
+  xls: 'sheet', xlsx: 'sheet', xlsm: 'sheet', csv: 'sheet', tsv: 'sheet', ods: 'sheet', numbers: 'sheet',
+  ppt: 'slide', pptx: 'slide', key: 'slide', odp: 'slide',
+  zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive', tgz: 'archive', bz2: 'archive', xz: 'archive',
+  mp4: 'video', mov: 'video', avi: 'video', mkv: 'video', webm: 'video',
+  mp3: 'audio', wav: 'audio', m4a: 'audio', aac: 'audio', flac: 'audio', ogg: 'audio', opus: 'audio',
+  json: 'code', yaml: 'code', yml: 'code', xml: 'code', html: 'code', sql: 'code', py: 'code', js: 'code', ts: 'code',
+  go: 'code', java: 'code', sh: 'code', css: 'code', vue: 'code',
+  txt: 'text', md: 'text', log: 'text',
+}
+
+function ext(name: string): string {
+  const dot = name.lastIndexOf('.')
+  return dot > 0 && dot < name.length - 1 ? name.slice(dot + 1).toLowerCase() : ''
+}
+
+/** 先看扩展名，没有或不认识再看 content_type。 */
+function kind(name: string, mime = ''): Kind {
+  const byExt = EXT[ext(name)]
+  if (byExt) return byExt
+  const m = mime.toLowerCase()
+  if (m.startsWith('image/')) return 'image'
+  if (m.startsWith('video/')) return 'video'
+  if (m.startsWith('audio/')) return 'audio'
+  if (m === 'application/pdf') return 'pdf'
+  if (m.startsWith('text/')) return 'text'
+  return 'other'
+}
+
+/** 色块里的字：扩展名（最多 4 个字母），没有扩展名就写类型。 */
+function badge(name: string, mime = ''): string {
+  const e = ext(name)
+  if (e && e.length <= 4) return e.toUpperCase()
+  return kind(name, mime) === 'other' ? 'FILE' : t(`workTasks.attachments.kinds.${kind(name, mime)}`)
+}
+
+const files = computed(() => items.value.map((item) => ({ ...item, kind: kind(item.filename, item.content_type) })))
+const busy = computed(() => queue.value.length > 0)
 
 async function load(): Promise<void> {
   try {
@@ -21,25 +70,55 @@ async function load(): Promise<void> {
   }
 }
 
-function size(n: number): string {
-  return n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.floor(n / 1024))}KB`
+async function upload(list: File[]): Promise<void> {
+  if (!list.length) return
+  const entries = list.map((file) => ({ key: ++seq, name: file.name, size: file.size, file }))
+  queue.value.push(...entries.map(({ key, name, size }) => ({ key, name, size })))
+  let ok = 0
+  for (const entry of entries) {
+    try {
+      await workTasks.uploadAttachment(props.code, entry.file)
+      ok += 1
+    } catch (err) {
+      const why = err instanceof Error && err.message ? err.message : t('workTasks.attachments.failed')
+      ElMessage.error(t('workTasks.attachments.fileFailed', { name: entry.name, why }))
+    } finally {
+      queue.value = queue.value.filter((q) => q.key !== entry.key)
+    }
+  }
+  if (ok) {
+    ElMessage.success(ok > 1 ? t('workTasks.attachments.uploadedMany', { n: ok }) : t('workTasks.attachments.uploaded'))
+    await load()
+  }
 }
 
-async function picked(event: Event): Promise<void> {
+function picked(event: Event): void {
   const input = event.target as HTMLInputElement
-  const file = input.files?.[0]
+  const list = Array.from(input.files ?? [])
   input.value = ''
-  if (!file) return
-  uploading.value = true
-  try {
-    await workTasks.uploadAttachment(props.code, file)
-    ElMessage.success(t('workTasks.attachments.uploaded'))
-    await load()
-  } catch (err) {
-    ElMessage.error(err instanceof Error && err.message ? err.message : t('workTasks.attachments.failed'))
-  } finally {
-    uploading.value = false
-  }
+  void upload(list)
+}
+
+const carriesFiles = (event: DragEvent) => Array.from(event.dataTransfer?.types ?? []).includes('Files')
+
+function dragEnter(event: DragEvent): void {
+  if (!carriesFiles(event)) return
+  depth += 1
+  dragging.value = true
+}
+function dragOver(event: DragEvent): void {
+  if (!carriesFiles(event)) return
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy'
+}
+function dragLeave(event: DragEvent): void {
+  if (!carriesFiles(event)) return
+  depth = Math.max(0, depth - 1)
+  if (!depth) dragging.value = false
+}
+function dropped(event: DragEvent): void {
+  depth = 0
+  dragging.value = false
+  void upload(Array.from(event.dataTransfer?.files ?? []))
 }
 
 onMounted(load)
@@ -47,16 +126,25 @@ onMounted(load)
 
 <template>
   <div
-    class="block"
+    class="block attachments"
+    :class="{ dragging }"
     data-test="work-task-attachments"
+    @dragenter.prevent="dragEnter"
+    @dragover.prevent="dragOver"
+    @dragleave.prevent="dragLeave"
+    @drop.prevent="dropped"
   >
     <h4 class="label">
       {{ t('workTasks.attachments.title') }}
+      <span
+        v-if="items.length"
+        class="count"
+      >{{ items.length }}</span>
       <el-button
         link
         type="primary"
         size="small"
-        :loading="uploading"
+        :disabled="busy"
         data-test="attachment-upload"
         @click="picker?.click()"
       >
@@ -65,34 +153,81 @@ onMounted(load)
       <input
         ref="picker"
         type="file"
+        multiple
         hidden
+        data-test="attachment-picker"
         @change="picked"
       >
     </h4>
     <p class="sub">
       {{ t('workTasks.attachments.hint') }}
     </p>
+
     <ul
-      v-if="items.length"
+      v-if="files.length || queue.length"
       class="files"
     >
       <li
-        v-for="item in items"
+        v-for="item in files"
         :key="item.id"
+        class="file"
+        data-test="attachment-item"
       >
-        <a
-          :href="workTasks.attachmentUrl(code, item.id)"
-          rel="noopener noreferrer"
-        >{{ item.filename }}</a>
-        <span class="sub">{{ size(item.size) }} · {{ item.from }}</span>
+        <span
+          class="badge"
+          :class="`k-${item.kind}`"
+          data-test="attachment-badge"
+        >{{ badge(item.filename, item.content_type) }}</span>
+        <span class="body">
+          <a
+            class="name"
+            :href="workTasks.attachmentUrl(code, item.id)"
+            :title="item.filename"
+            rel="noopener noreferrer"
+          >{{ item.filename }}</a>
+          <span class="meta">
+            <span data-test="attachment-kind">{{ t(`workTasks.attachments.kinds.${item.kind}`) }}</span>
+            <span>{{ formatBytes(item.size) }}</span>
+            <span>{{ item.from }}</span>
+            <span v-if="item.added_at">{{ formatClock(item.added_at) }}</span>
+          </span>
+        </span>
+      </li>
+      <li
+        v-for="q in queue"
+        :key="`q${q.key}`"
+        class="file pending"
+        data-test="attachment-uploading"
+      >
+        <span
+          class="badge"
+          :class="`k-${kind(q.name)}`"
+        >{{ badge(q.name) }}</span>
+        <span class="body">
+          <span class="name">{{ q.name }}</span>
+          <span class="meta">
+            <span class="uploading"><el-icon class="is-loading"><Loading /></el-icon>{{ t('workTasks.attachments.uploading') }}</span>
+            <span>{{ formatBytes(q.size) }}</span>
+          </span>
+        </span>
       </li>
     </ul>
-    <p
-      v-else
-      class="sub"
+
+    <button
+      type="button"
+      class="drop"
+      :class="{ compact: files.length || queue.length }"
+      data-test="attachment-drop"
+      @click="picker?.click()"
     >
-      {{ t('workTasks.attachments.empty') }}
-    </p>
+      <el-icon class="drop-icon">
+        <UploadFilled />
+      </el-icon>
+      <span>
+        <strong>{{ dragging ? t('workTasks.attachments.dropNow') : t('workTasks.attachments.drop') }}</strong>
+        <span class="limit">{{ t('workTasks.attachments.limit') }}</span>
+      </span>
+    </button>
   </div>
 </template>
 
@@ -101,9 +236,74 @@ onMounted(load)
   display: flex; align-items: center; gap: 8px; margin: 0 0 6px;
   font-size: 13px; line-height: 1.5; font-weight: 600; color: var(--el-text-color-secondary);
 }
+.count {
+  min-width: 18px; padding: 0 6px; border-radius: 9px; text-align: center;
+  font-size: 12px; font-weight: 500; background: var(--el-fill-color); color: var(--el-text-color-regular);
+}
 .block p { margin: 0; }
-.files { margin: 6px 0 0; padding: 0; list-style: none; display: grid; gap: 4px; font-size: 14px; }
-.files li { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; min-width: 0; }
-.files a { overflow-wrap: anywhere; }
 .sub { color: var(--el-text-color-secondary); font-size: 13px; }
+
+.attachments { position: relative; border-radius: 8px; transition: background-color .15s; }
+.attachments.dragging { background: var(--el-color-primary-light-9); }
+
+.files { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.file {
+  display: flex; gap: 10px; align-items: center; min-width: 0; padding: 8px 10px;
+  border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color);
+}
+.file:hover { border-color: var(--el-border-color); }
+.file.pending { opacity: .75; }
+.body { display: grid; gap: 2px; min-width: 0; flex: 1; }
+.name {
+  font-size: 14px; color: var(--el-text-color-primary);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+a.name { color: var(--el-color-primary); text-decoration: none; }
+a.name:hover { text-decoration: underline; }
+.meta { display: flex; flex-wrap: wrap; gap: 0 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.uploading { display: inline-flex; align-items: center; gap: 4px; color: var(--el-color-primary); }
+
+.badge {
+  --c: var(--el-color-info);
+  flex: none; width: 40px; height: 40px; border-radius: 6px;
+  display: grid; place-items: center; padding: 0 2px; overflow: hidden;
+  font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 1.1; text-align: center; word-break: break-all;
+  color: var(--c); background: color-mix(in srgb, var(--c) 14%, transparent);
+}
+.k-pdf { --c: #D9363E; }
+.k-doc { --c: #2B6CD4; }
+.k-sheet { --c: #1A8A4A; }
+.k-slide { --c: #D2691E; }
+.k-image { --c: #8E44AD; }
+.k-video { --c: #C2185B; }
+.k-audio { --c: #00838F; }
+.k-archive { --c: #8D6E2F; }
+.k-code { --c: #455A9C; }
+.k-text { --c: var(--el-text-color-regular); }
+:global(html.dark) .k-pdf { --c: #F0757B; }
+:global(html.dark) .k-doc { --c: #79A8F2; }
+:global(html.dark) .k-sheet { --c: #5FC98B; }
+:global(html.dark) .k-slide { --c: #F2A35E; }
+:global(html.dark) .k-image { --c: #C38FDB; }
+:global(html.dark) .k-video { --c: #F27BA5; }
+:global(html.dark) .k-audio { --c: #5CC8D2; }
+:global(html.dark) .k-archive { --c: #D2B272; }
+:global(html.dark) .k-code { --c: #94A6E0; }
+
+.drop {
+  box-sizing: border-box; width: 100%; margin-top: 10px; padding: 18px 12px;
+  display: flex; align-items: center; justify-content: center; gap: 10px;
+  border: 1px dashed var(--el-border-color); border-radius: 8px; background: transparent;
+  color: var(--el-text-color-secondary); font: inherit; font-size: 13px; cursor: pointer; text-align: left;
+  transition: border-color .15s, color .15s, background-color .15s;
+}
+.drop.compact { padding: 10px 12px; }
+.drop:hover, .drop:focus-visible, .dragging .drop {
+  border-color: var(--el-color-primary); color: var(--el-color-primary); outline: none;
+}
+.dragging .drop { border-style: solid; background: var(--el-bg-color); }
+.drop strong { font-weight: 500; margin-right: 8px; }
+.drop-icon { font-size: 22px; flex: none; }
+.drop.compact .drop-icon { font-size: 18px; }
+.limit { color: var(--el-text-color-secondary); font-size: 12px; }
 </style>
