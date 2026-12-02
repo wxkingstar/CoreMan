@@ -765,7 +765,12 @@ class FinalizeStage(ChatStageBase):
             return verdict
         inbound = pre.intake.inbound
         async with ctx.session_factory() as session:
-            text = await ReplyFiles(bot, pre.relay, ctx.cipher).attach(
+            text = await ReplyFiles(
+                bot,
+                pre.relay,
+                ctx.cipher,
+                session_id=pre.request.session_id if pre.request.worktree else "",
+            ).attach(
                 session,
                 verdict.final_text,
                 task_id=ctx.task.id,

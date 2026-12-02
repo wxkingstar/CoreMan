@@ -160,6 +160,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- Files a developer-mode AI employee links in its Feishu reply (mockups, reports) are sent on the first try instead of showing "（文件发送失败）". These employees run each session in their own worktree under `.coreman-worktrees/<session id>`, so a relative link such as `mockups/a.png` points into that worktree, but the platform read it from the employee's working directory (where the file is not) and the node refuses `.coreman-` paths there. The platform now reads from the session worktree first, passing it to the node as the working directory, and falls back to the working directory (repositories without commits run there). In the 7 days to 2026-12-02 this was 34 of the 44 failed files. `reply_file_failed` now also logs the node's error code and reason. No node upgrade or migration.
+
 - `coreman mcp install` no longer signs Claude Code out of the systems catalog when it is run again: Claude Code drops a server's saved sign-in when the server is removed, and the command removed and re-added the entry every time. It now leaves a user-scope entry with the same address alone and only replaces it when the address differs.
 - A background runtime switch job that hit an unexpected error now releases the fence. The cleanup read the employee after rolling back the session and failed itself, so the employee stayed fenced until the fence expired.
 - Feishu reply cards: a header subtitle that the reply repeats as its first body line is no longer shown twice, a thinking step that begins with blank lines no longer leaves its marker alone on a line, and a long line in the thinking preview that is cut at the front now starts with an ellipsis.

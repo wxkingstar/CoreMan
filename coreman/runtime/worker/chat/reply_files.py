@@ -5,6 +5,10 @@
 飞书凭证上传换 file_key，再排一条出站文件消息，引用提问那条消息。正文里的链接换成一行说明，
 卡片上不再留一个用户点不开的本地路径。
 
+开发模式的员工每个会话在工作目录下自己的 worktree（`.coreman-worktrees/<会话 id>`）里跑，模型说的
+相对路径是相对 worktree 的；节点按工作目录读时 `.coreman-` 开头的路径一律不给。所以开发模式先把
+worktree 当作工作目录去读，读不到（仓库还没有提交、没建 worktree）再按工作目录读。
+
 只处理飞书的普通 AI 员工：个人助理的工作目录不经守护进程读（会照办助理放进去的链接）。
 不需要升级节点：用的是节点早已支持的读文件操作。
 """
@@ -46,6 +50,9 @@ _LINK = re.compile(r"(?<!!)\[([^\]\n]{1,200})\]\(\s*<?([^\s<>()]{1,1024})>?\s*\)
 _SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _EXT = re.compile(r"\.[A-Za-z0-9]{1,8}$")
 _UNSAFE_NAME = re.compile(r"[\[\]\n\r]")
+# 开发模式会话 worktree 所在的目录（与节点 runtime_daemon/worktree.py 的 DIRECTORY 一致）。
+WORKTREES = ".coreman-worktrees"
+_SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
 # 飞书文件消息的 file_type：这些扩展名有专门类型，其余一律 stream。
 _FILE_TYPES = {
     "pdf": "pdf",
@@ -118,10 +125,17 @@ def relative_path(target: str, working_dir: str) -> str | None:
 class ReplyFiles:
     """一轮回复一份：读文件、上传、排出站，返回换掉链接后的正文。"""
 
-    def __init__(self, bot: Bot, relay: RelayServer, cipher: Cipher) -> None:
+    def __init__(
+        self, bot: Bot, relay: RelayServer, cipher: Cipher, *, session_id: str = ""
+    ) -> None:
+        """`session_id`：开发模式（请求带 worktree）这一轮的会话 id，按它找会话自己的 worktree。"""
         self.bot, self.relay, self.cipher = bot, relay, cipher
         self._client: FeishuClient | None = None
         self._chunk: int | None = None
+        root = (bot.working_dir or "").rstrip("/")
+        self.worktree = (
+            f"{root}/{WORKTREES}/{session_id}" if root and _SESSION.fullmatch(session_id) else None
+        )
 
     @staticmethod
     def applies(bot: Bot) -> bool:
@@ -144,17 +158,25 @@ class ReplyFiles:
         try:
             for index, link in enumerate(links):
                 name = _UNSAFE_NAME.sub(" ", PurePosixPath(link.path).name).strip() or "文件"
-                rel = relative_path(link.path, self.bot.working_dir or "")
-                if rel is None:
+                sources = self._sources(link.path)
+                if not sources:
                     notes.append(f"📎 {name}（不在工作目录里，发不出来）")
                     continue
                 try:
-                    key, size, media = await asyncio.wait_for(self._upload(rel, name), FILE_SECONDS)
+                    key, size, media = await asyncio.wait_for(
+                        self._upload(sources, name), FILE_SECONDS
+                    )
                 except _TooLarge:
                     notes.append(f"📎 {name}（超过 30MB，飞书发不了，可以让我压缩或拆分）")
                     continue
                 except (AgentError, FeishuError, TimeoutError, ValueError) as exc:
-                    log.warning("reply_file_failed", error=type(exc).__name__)
+                    log.warning(
+                        "reply_file_failed",
+                        error=type(exc).__name__,
+                        code=getattr(exc, "code", None),
+                        detail=getattr(exc, "detail", None),
+                        worktree=self.worktree is not None,
+                    )
                     notes.append(f"📎 {name}（文件发送失败）")
                     continue
                 await outbox.add(
@@ -190,7 +212,29 @@ class ReplyFiles:
             self._chunk = min(raw, MAX_CHUNK) if isinstance(raw, int) and raw > 0 else DEFAULT_CHUNK
         return self._chunk
 
-    async def _read(self, rel: str) -> bytes:
+    def _sources(self, target: str) -> list[tuple[str, str]]:
+        """依次尝试的 (工作目录, 相对路径)：开发模式先会话 worktree，再员工工作目录。"""
+        out: list[tuple[str, str]] = []
+        if self.worktree is not None:
+            rel = relative_path(target, self.worktree)
+            if rel is not None:
+                out.append((self.worktree, rel))
+        rel = relative_path(target, self.bot.working_dir or "")
+        if rel is not None:
+            out.append((self.bot.working_dir or "", rel))
+        return out
+
+    async def _read_any(self, sources: list[tuple[str, str]]) -> bytes:
+        """按顺序读，第一个读得到的为准；都读不到时报最后一个的错。"""
+        for index, (working_dir, rel) in enumerate(sources):
+            try:
+                return await self._read(working_dir, rel)
+            except (AgentError, ValueError):
+                if index == len(sources) - 1:
+                    raise
+        raise ValueError("没有可读的位置")
+
+    async def _read(self, working_dir: str, rel: str) -> bytes:
         chunk = await self._chunk_size()
         data = bytearray()
         while True:
@@ -202,7 +246,7 @@ class ReplyFiles:
                     "path": rel,
                     "offset": len(data),
                     "length": chunk,
-                    "working_dir": self.bot.working_dir,
+                    "working_dir": working_dir,
                     "bot_id": str(self.bot.id),
                 },
             )
@@ -221,9 +265,11 @@ class ReplyFiles:
             raise ValueError("空文件")
         return bytes(data)
 
-    async def _upload(self, rel: str, name: str) -> tuple[str, int, str | None]:
+    async def _upload(
+        self, sources: list[tuple[str, str]], name: str
+    ) -> tuple[str, int, str | None]:
         """返回 (file_key, 字节数, video|audio|None)：MP4、OPUS 读得出时长的，卡片里直接播放。"""
-        data = await self._read(rel)
+        data = await self._read_any(sources)
         if self._client is None:
             creds = decrypt_json(self.cipher, self.bot.credentials_enc, CREDENTIALS_AAD)
             self._client = FeishuClient(creds.get("app_id", ""), creds.get("app_secret", ""))

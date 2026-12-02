@@ -155,3 +155,99 @@ def test_media_card_is_not_forwardable() -> None:
     assert video["body"]["elements"][1]["tag"] == "video"
     audio = media_card("audio", "file_v3_y", "a.opus")
     assert audio["body"]["elements"][1]["tag"] == "audio"
+
+
+async def test_dev_mode_reads_session_worktree_first(monkeypatch) -> None:
+    """开发模式的会话在自己的 worktree 里跑：相对路径先按 worktree 读，读不到再按工作目录。"""
+    reads: list[tuple[str, str]] = []
+    worktree = "/srv/ws/bot1/.coreman-worktrees/s-1"
+    files_at = {(worktree, "mockups/a.png"), ("/srv/ws/bot1/", "old.png")}
+
+    async def call_agent(relay, cipher, op, payload=None):
+        if op == "ping":
+            return {"workspace_protocol": 1}
+        reads.append((payload["working_dir"], payload["path"]))
+        if (payload["working_dir"], payload["path"]) not in files_at:
+            raise reply_files.AgentError("Agent 未完成操作", code="operation_failed", detail="x")
+        return {"data": base64.b64encode(b"png").decode(), "size": 3, "eof": True}
+
+    queued: list[dict[str, Any]] = []
+
+    async def add(session, **kw):
+        queued.append(kw)
+
+    def upload(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"code": 0, "data": {"file_key": "file_v3_abc"}})
+
+    monkeypatch.setattr(reply_files, "call_agent", call_agent)
+    monkeypatch.setattr(reply_files.outbox, "add", add)
+    bot: Any = SimpleNamespace(
+        id=uuid.uuid4(), platform="feishu", working_dir="/srv/ws/bot1/", credentials_enc=""
+    )
+    files = ReplyFiles(bot, SimpleNamespace(), None, session_id="s-1")  # type: ignore[arg-type]
+    files._client = _feishu(upload)
+    text = f"[图](mockups/a.png) [绝对]({worktree}/mockups/a.png) [旧](old.png) [无](none.png)"
+    out = await files.attach(None, text, task_id=7, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
+    assert out.count("已作为文件发送") == 3 and "📎 none.png（文件发送失败）" in out
+    assert reads == [
+        (worktree, "mockups/a.png"),
+        (worktree, "mockups/a.png"),
+        (worktree, "old.png"),
+        ("/srv/ws/bot1/", "old.png"),
+        (worktree, "none.png"),
+        ("/srv/ws/bot1/", "none.png"),
+    ]
+    assert len(queued) == 3
+
+
+def test_worktree_only_with_valid_session() -> None:
+    bot: Any = SimpleNamespace(working_dir="/srv/ws/bot1")
+    assert ReplyFiles(bot, None, None).worktree is None  # type: ignore[arg-type]
+    assert ReplyFiles(bot, None, None, session_id="../x").worktree is None  # type: ignore[arg-type]
+    files = ReplyFiles(bot, None, None, session_id="abc-1")  # type: ignore[arg-type]
+    assert files.worktree == "/srv/ws/bot1/.coreman-worktrees/abc-1"
+
+
+def test_node_reads_dev_worktree_as_working_dir(tmp_path) -> None:
+    """节点契约：开发模式会话 worktree 当作工作目录传，老节点的 workspace-read 就读得到；
+    按员工工作目录读 `.coreman-worktrees/...` 则一律拒绝（这就是原来第一次总发送失败的原因）。"""
+    import subprocess
+
+    from runtime_daemon import worktree
+    from runtime_daemon.agent import Agent, OperationError
+
+    root = tmp_path / "workspaces"
+    repo = root / "bot1"
+    repo.mkdir(parents=True)
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i"],
+    ):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    agent = Agent(
+        root=root,
+        home=tmp_path / "home",
+        api_url="https://example.com",
+        token="synthetic-test-token-123456789",
+        relay_id="test",
+    )
+    agent.dispatch({"type": "workspace-init", "working_dir": "bot1", "bot_id": "b1"})
+    tree = worktree.ensure(repo, "s-1")
+    (tree / "mockups").mkdir()
+    (tree / "mockups" / "a.png").write_bytes(b"\x89PNG")
+
+    files = ReplyFiles(SimpleNamespace(working_dir="bot1"), None, None, session_id="s-1")  # type: ignore[arg-type]
+    [(working_dir, rel), _] = files._sources("mockups/a.png")
+    ok = agent.dispatch(
+        {"type": "workspace-read", "working_dir": working_dir, "bot_id": "b1", "path": rel}
+    )
+    assert ok["success"] is True and base64.b64decode(ok["data"]) == b"\x89PNG"
+    with pytest.raises(OperationError, match="不允许访问"):
+        agent.dispatch(
+            {
+                "type": "workspace-read",
+                "working_dir": "bot1",
+                "bot_id": "b1",
+                "path": ".coreman-worktrees/s-1/mockups/a.png",
+            }
+        )
