@@ -536,6 +536,8 @@ async def answer(
         "by": str(user.id),
         "on_behalf": on_behalf,
         "channel": channel,
+        # 合并卡：拍板人在哪个 PR、哪个提交上点的同意（批准合并只认这个，见 merge_review）。
+        **({"merge": ask["merge"]} if ask.get("merge") else {}),
     }
     who = name_of(user) + ("（代答）" if on_behalf else "")
     line = f"{who}：{label}" + (f"，{text}" if text else "")

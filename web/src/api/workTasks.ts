@@ -8,6 +8,10 @@ export interface WorkTaskOption { key: string; label: string }
 /** 待选择事项：网页和飞书卡片上是同一份，任一处先回答即生效。 */
 export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
+  /** 问的员工写的背景（太长的截断）。 */
+  context?: string
+  /** 合并卡：PR 的 GitHub 链接、分支测试环境、平台读到的 PR 标题和提交。 */
+  merge?: { pr_url: string; preview_url: string; title: string; head: string } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 被问的人自己，或代表人、平台管理员代答。 */
   can_answer: boolean

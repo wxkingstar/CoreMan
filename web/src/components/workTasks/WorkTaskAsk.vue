@@ -60,6 +60,30 @@ async function submit(option: string): Promise<void> {
     >
       {{ ask.why }}
     </div>
+    <div
+      v-if="ask.merge"
+      class="task-ask-merge"
+      data-test="ask-merge"
+    >
+      <span>{{ t('workTasks.mergeFirst') }}</span>
+      <a
+        :href="ask.merge.pr_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ ask.merge.title || t('workTasks.mergePr') }}</a>
+      <code v-if="ask.merge.head">{{ ask.merge.head.slice(0, 7) }}</code>
+      <a
+        :href="ask.merge.preview_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ t('workTasks.mergePreview') }}</a>
+    </div>
+    <div
+      v-else-if="ask.context"
+      class="muted"
+    >
+      {{ t('workTasks.askContext') }}{{ ask.context }}
+    </div>
     <div class="task-ask-options">
       <el-button
         v-for="(option, index) in options"
@@ -112,6 +136,8 @@ async function submit(option: string): Promise<void> {
 .task-ask { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 6px; background: var(--el-color-primary-light-9); }
 .task-ask.compact { padding: 6px 8px; margin-top: 6px; }
 .task-ask-question { font-weight: 600; }
+.task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
+.task-ask-merge a { overflow-wrap: anywhere; }
 .task-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-ask-options .el-button + .el-button { margin-left: 0; }
 .task-ask-text { display: flex; flex-direction: column; gap: 6px; }

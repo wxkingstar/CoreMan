@@ -139,6 +139,14 @@ def ask_elements(
     elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
     if ask.get("why"):
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{ask['why']}</font>"})
+    merge = ask.get("merge") or {}
+    if merge:
+        elements += merge_elements(merge)
+    elif ask.get("context"):
+        # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
+        elements.append(
+            {"tag": "markdown", "content": f"<font color='grey'>背景：{ask['context']}</font>"}
+        )
     plain = [o for o in ask["options"] if o["key"] not in NEEDS_TEXT]
     texted = [o for o in ask["options"] if o["key"] in NEEDS_TEXT]
     buttons = [
@@ -191,6 +199,32 @@ WIDE_LABEL_MAX = {2: 12, 3: 8, 4: 6}
 def _label_width(button: dict[str, Any]) -> float:
     """按钮上的字有多宽：汉字算一个，字母数字算半个。"""
     return sum(1.0 if ord(c) > 0x2E7F else 0.5 for c in str(button["text"]["content"]))
+
+
+def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
+    return {
+        "tag": "button",
+        "text": {"tag": "plain_text", "content": label},
+        "type": "primary" if primary else "default",
+        "behaviors": [{"type": "open_url", "default_url": url}],
+    }
+
+
+def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
+    """合并卡上要人先看的两样：PR（平台读到的标题和提交）和这个分支的测试环境。"""
+    title = merge.get("title") or "PR"
+    head = str(merge.get("head") or "")[:7]
+    line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
+    return [
+        {"tag": "markdown", "content": line},
+        _side_by_side(
+            [
+                _open_button("看 PR", merge["pr_url"], False),
+                _open_button("打开分支测试环境", merge["preview_url"], True),
+            ],
+            narrow="none",
+        ),
+    ]
 
 
 def _option_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:

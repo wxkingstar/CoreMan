@@ -499,6 +499,7 @@ export default {
     plainText: '纯文本版（给 AI 读）', backToList: '任务列表', progress: '进展',
     allEvents: '显示全部（另有 {n} 条 AI 流水）', milestonesOnly: '只看里程碑', aiHint: '这是 AI 员工',
     eventTags: { created: '新建', handoff: '转交', claimed: '接手', started: '开工', progress: '进展', comment: '评论', asked: '提问', reminded: '提醒', answer: '回答', waiting: '等待', review: '待验收', delivered: '交付', done: '完成', stuck: '卡住', failed: '出错', dueSoon: '快到期', overdue: '超期', reopened: '重开', cancelled: '取消', subtask: '拆分' },
+    mergeFirst: '合并前请先看：', mergePr: 'PR', mergePreview: '打开分支测试环境', askContext: '背景：',
     report: '完整汇报', artifacts: '产出',
     attachments: { title: '附件', hint: '群里发给这件事的文件、这里上传的都在这里，做这件事的 AI 员工随时能取。', upload: '上传附件', uploaded: '已上传', failed: '上传失败', empty: '还没有附件' },
     brief: '背景与要求', digest: '任务记要', decision: '调度依据',
