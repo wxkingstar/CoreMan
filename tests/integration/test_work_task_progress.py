@@ -142,6 +142,9 @@ def _blocks(item: OutboxItem) -> list[str]:
             out.append(f"[{element['text']['content']}]")
         elif element.get("tag") == "input":
             out.append(f"〔{element['placeholder']['content']}〕")
+    # 最后是任务页链接和「暂停 / 继续推进」按钮：都不算。
+    while out and out[-1] in ("[暂停]", "[继续推进]"):
+        out.pop()
     return out[:-1]
 
 
@@ -568,11 +571,12 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
     assert moved.kind == "send" and stub.kind == "card_update"
     assert _subtitle(moved) == "等人处理 □□□□□□□□ 0/1"
     # 点名并在「现在要你定」那一行，不另起一行。
-    assert _blocks(moved)[:6] == [
+    assert _blocks(moved)[:7] == [
         "**现在要你定** <at id=ou_open_alice></at>",
         "退货单作废还是放宽校验？",
         "[作废]",
         "[放宽]",
+        "[该问别人]",
         "〔其他答案〕",
         "[提交]",
     ]
@@ -582,7 +586,8 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
         for e in moved.payload["card"]["body"]["elements"]
         if e.get("tag") in ("column_set", "form")
     ]
-    assert [len(rows[0]["columns"]), rows[1]["elements"][0]["tag"]] == [2, "column_set"]
+    # 两个选项加一个「该问别人」。
+    assert [len(rows[0]["columns"]), rows[1]["elements"][0]["tag"]] == [3, "column_set"]
     # 输入框撑满自己那一格，不在和「提交」之间留一截空白。
     entry = rows[1]["elements"][0]["columns"][0]["elements"][0]
     assert entry["tag"] == "input" and entry["width"] == "fill"

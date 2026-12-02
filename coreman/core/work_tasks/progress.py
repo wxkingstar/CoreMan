@@ -57,6 +57,14 @@ BURIED_AFTER = 10
 BAR_CELLS = 8
 
 
+# 进展卡上的「暂停 / 继续推进」。
+CONTROL_EVENT = "work_task_control"
+
+
+def is_paused(row: WorkTask) -> bool:
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
+
+
 def _key(root: WorkTask) -> str:
     return f"work-task:{root.id}:progress"
 
@@ -511,6 +519,26 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             elements.append({"tag": "markdown", "content": f"<font color='grey'>{line}</font>"})
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
     elements.append({"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"})
+    paused = is_paused(root)
+    if root.status in ("todo", "in_progress", "waiting") and root.assignee_bot_id is not None:
+        verb, label = ("resume", "继续推进") if paused else ("pause", "暂停")
+        elements.append(
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": label},
+                "type": "primary" if paused else "default",
+                "behaviors": [
+                    {
+                        "type": "callback",
+                        "value": {
+                            "task_id": f"personal:{root.id}",
+                            "event_key": CONTROL_EVENT,
+                            "level": verb,
+                        },
+                    }
+                ],
+            }
+        )
     content = {
         "schema": "2.0",
         # 卡上的按钮按这个任务 id 核对「这张卡是我们发的」，见 worker 的 card_actions。
@@ -522,7 +550,13 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         },
         "body": {"elements": elements},
     }
-    sig = {"steps": step_states, "asks": sorted(attn), "plan": plan, "status": root.status}
+    sig = {
+        "steps": step_states,
+        "asks": sorted(attn),
+        "plan": plan,
+        "status": root.status,
+        "paused": paused,
+    }
     return Rendered(content, sig, attn)
 
 

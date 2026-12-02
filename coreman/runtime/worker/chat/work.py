@@ -630,7 +630,13 @@ async def final_transition(
     run = await session.scalar(
         select(WorkTaskRun).where(WorkTaskRun.chat_task_id == ctx.task.id).with_for_update()
     )
-    if row is None or row.status in ("shadow", "cancelled") or row.assignee_bot_id != intake.bot.id:
+    if (
+        row is None
+        or row.status in ("shadow", "cancelled")
+        or row.assignee_bot_id != intake.bot.id
+        # 有人在进展卡上点了暂停：这一轮已被停掉，任务保持「已暂停」，等人点继续。
+        or progress.is_paused(row)
+    ):
         if run is not None and run.ended_at is None:
             run.status, run.ended_at = "cancelled", datetime.now(UTC)
         return None

@@ -192,6 +192,8 @@ async def assignee_name(session: AsyncSession, row: WorkTask) -> str:
 OTHER = "other"
 ACCEPT_OPTIONS = [{"key": "accept", "label": "接受"}, {"key": "decline", "label": "拒绝"}]
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
+# 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
+FORWARD = {"key": "forward", "label": "该问别人"}
 # 这些选项要写一句理由。
 NEEDS_TEXT = {"decline", "reject", OTHER}
 

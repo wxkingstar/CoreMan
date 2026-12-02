@@ -87,7 +87,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
         pid = await feishu_user_id(session, to)
         if not mid or not pid:
             continue
-        asked_at = (row.ask or {}).get("at")
+        asked_at = (row.ask or {}).get("created_at")
         try:
             since = datetime.fromisoformat(asked_at) if asked_at else row.created_at
         except ValueError:
