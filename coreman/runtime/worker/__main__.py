@@ -14,6 +14,7 @@ from coreman.runtime.worker.assistant_jobs import (
 )
 from coreman.runtime.worker.background_watch import (
     BackgroundControlHandler,
+    BackgroundHandbackHandler,
     BackgroundWatchHandler,
 )
 from coreman.runtime.worker.card_actions import CardActionHandler
@@ -55,6 +56,7 @@ asyncio.run(
             "member_write_execute": MemberWriteExecuteHandler(),
             "background_watch": BackgroundWatchHandler(),
             "background_control": BackgroundControlHandler(),
+            "background_handback": BackgroundHandbackHandler(),
         }
     ).run()
 )

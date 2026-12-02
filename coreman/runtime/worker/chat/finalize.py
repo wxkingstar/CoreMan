@@ -327,7 +327,18 @@ class FinalizeStage(ChatStageBase):
                 from coreman.runtime.worker.chat import work
 
                 done_suffix = msg("done_suffix", ctx.locale)
-                state = await work.final_transition(session, ctx, intake, verdict, done_suffix)
+                held, state = (
+                    # 任务的一轮说完一句、后台任务还在跑：这句多半是「在等」，结果等后台阶段收尾
+                    # 再交回任务（background_handback），这里只写状态行。
+                    await work.hold_for_background(session, ctx, intake)
+                    if run is not None and verdict.task_status != "cancelled"
+                    else (False, None)
+                )
+                if held:
+                    assert run is not None
+                    run.handback = True
+                else:
+                    state = await work.final_transition(session, ctx, intake, verdict, done_suffix)
                 if (
                     state
                     and not ctx.task.payload.get("work_silent")
@@ -850,6 +861,7 @@ class FinalizeStage(ChatStageBase):
             tasks=list(out.background_tasks),
             deadline=datetime.fromtimestamp(deadline, UTC),
             card_ref={"task_id": ctx.task.id},
+            silent=bool(ctx.task.payload.get("work_silent")),
         )
         session.add(run)
         await session.flush()

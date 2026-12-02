@@ -21,7 +21,8 @@ import (
 // a writable stdin (CLI 2.1.318 shapes): a message containing "spawn" starts
 // background tasks t1 and t2 (t1 with a nested task c1); a file
 // complete_<id> in $FAKE_DIR finishes a task and continues with a turn; a
-// file "crash" makes it exit abruptly; stop_task / interrupt control
+// file "crash" makes it exit abruptly; a file "missing_session" makes the
+// next --resume launch fail like a session the node does not have; stop_task / interrupt control
 // requests behave like the CLI; a message containing "hang" waits for an
 // interrupt; $FAKE_ABSORB seconds lets a completion turn absorb a message
 // written while it runs. Every stdin line is logged to $FAKE_DIR/stdin.log.
@@ -30,6 +31,11 @@ const fakeLiveClaude = `#!/usr/bin/env python3
 import json, os, sys, threading, queue, time
 D = os.environ["FAKE_DIR"]
 open(os.path.join(D, "launches"), "a").write("x\n")
+open(os.path.join(D, "argv.log"), "a").write(" ".join(sys.argv[1:]) + "\n")
+if "--resume" in sys.argv and os.path.exists(os.path.join(D, "missing_session")):
+    os.remove(os.path.join(D, "missing_session"))
+    sys.stderr.write("No conversation found with session ID: " + sys.argv[sys.argv.index("--resume") + 1] + "\n")
+    sys.exit(1)
 open(os.path.join(D, "ceiling"), "w").write(os.environ.get("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", ""))
 def out(o):
     sys.stdout.write(json.dumps(o) + "\n"); sys.stdout.flush()
@@ -841,5 +847,30 @@ func TestLiveCeilingEnvAndHealth(t *testing.T) {
 	json.NewDecoder(resp.Body).Decode(&health)
 	if health["live_sessions"] != true || health["live_count"] != float64(0) {
 		t.Fatalf("health = %v", health)
+	}
+}
+
+// A resumed session the node no longer has: the retry with --session-id keeps
+// stdin open too, and its turn enters the background phase like any other.
+func TestLiveResumeFallbackKeepsTheBackgroundPhase(t *testing.T) {
+	e := newLiveEnv(t)
+	e.touch("missing_session")
+	body := e.startLiveSession("sess-gone", deadlineIn(time.Hour))
+	if !strings.Contains(body, `"background":{`) || !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("first turn after the fallback:\n%s", body)
+	}
+	argv, _ := os.ReadFile(filepath.Join(e.dir, "argv.log"))
+	launches := strings.Split(strings.TrimSpace(string(argv)), "\n")
+	if len(launches) != 2 || !strings.Contains(launches[0], "--resume sess-gone") || !strings.Contains(launches[1], "--session-id sess-gone") {
+		t.Fatalf("launches:\n%s", argv)
+	}
+	if !strings.Contains(e.stdinLog(), "spawn work") {
+		t.Fatalf("retry did not get the message on stdin:\n%s", e.stdinLog())
+	}
+	attach := e.stream(context.Background(), "/live/attach", []byte(`{"session_id":"sess-gone"}`))
+	attach.until(`"background_tasks"`, 2*time.Second)
+	e.touch("complete_t1")
+	if got := attach.until(`"turn_end"`, 5*time.Second); !strings.Contains(got, "done t1 BG-OK") {
+		t.Fatalf("completion turn after the fallback:\n%s", got)
 	}
 }

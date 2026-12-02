@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
+    BackgroundRun,
     Bot,
     GroupObserveDecision,
     Task,
@@ -255,6 +256,18 @@ async def stalled_of(
         if live
         else {}
     )
+    # 说完一句、后台任务还在跑的那一轮：对话那一轮结束了，事情还在做，不算没人在做。
+    background = (
+        set(
+            await session.scalars(
+                select(BackgroundRun.origin_task_id).where(
+                    BackgroundRun.origin_task_id.in_(live), BackgroundRun.state == "running"
+                )
+            )
+        )
+        if live
+        else set()
+    )
     out: dict[int, dict[str, Any]] = {}
     for row in active:
         kind, since = "", None
@@ -266,6 +279,8 @@ async def stalled_of(
             if run is None:
                 continue
             turn = turns.get(run.chat_task_id)
+            if run.status == "running" and run.chat_task_id in background:
+                continue
             if run.status != "running":
                 kind, since = "idle", run.ended_at or run.started_at
             elif turn is None or turn[0] not in ("queued", "claimed", "running"):

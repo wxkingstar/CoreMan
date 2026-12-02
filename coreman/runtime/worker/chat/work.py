@@ -21,6 +21,7 @@ from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import LEAD_NOTE, is_lead, task_link, work_session_key
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import (
+    BackgroundRun,
     Bot,
     BotAllowedUser,
     FeishuSentMessage,
@@ -634,19 +635,111 @@ async def final_transition(
 
     返回接在回复末尾的状态行（见 `state_line`）；这一轮不动任务时返回 None。
     """
+    return await settle_turn(
+        session,
+        code=code_of(intake.session_key),
+        bot_id=intake.bot.id,
+        chat_task_id=ctx.task.id,
+        body=verdict.final_text.removesuffix(suffix).strip(),
+        log_status=verdict.log_status,
+        error_message=verdict.error_message,
+        base_url=ctx.public_base_url,
+    )
+
+
+async def hold_for_background(
+    session: AsyncSession, ctx: TaskContext, intake: Intake
+) -> tuple[bool, str | None]:
+    """这一轮进了后台阶段：任务的结果先不按主回合的回复定，等后台阶段收尾再交回。
+
+    返回（是否留到收尾、接在回复末尾的状态行）。这一轮已经用 submit_result / report_stuck
+    交代过的照常按主回合收尾；不属于任务、任务已不归它的，也照常走 `final_transition`。
+    """
     code = code_of(intake.session_key)
     row = (
         await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
         if code
         else None
     )
-    run = await session.scalar(
-        select(WorkTaskRun).where(WorkTaskRun.chat_task_id == ctx.task.id).with_for_update()
-    )
     if (
         row is None
         or row.status in ("shadow", "cancelled")
         or row.assignee_bot_id != intake.bot.id
+        or progress.is_paused(row)
+    ):
+        return False, None
+    told = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind.in_(("submitted", "stuck")),
+            WorkTaskEvent.chat_task_id == ctx.task.id,
+        )
+        .limit(1)
+    )
+    if told is not None:
+        return False, None
+    # 运行记录保持「运行中」：任务页照常显示它在做，收尾时由 settle_turn 定下来。
+    return True, await state_line(session, row)
+
+
+async def settle_background(session: AsyncSession, run: BackgroundRun, base_url: str) -> None:
+    """后台阶段收尾：把那一轮的结果交回任务（和 `final_transition` 同一套判定）。
+
+    做完了用最后一个续出的回合当回复；到期、被停、节点中断按没做完交回，写明停在哪。
+    """
+    state = run.state
+    text = (run.result_text or "").strip()
+    if state == "finished" and text:
+        body, status, error = text, "success", None
+    else:
+        error = BACKGROUND_ENDINGS.get(state, BACKGROUND_ENDINGS["finished"])
+        body, status = f"{error}\n\n{text}".strip(), "error"
+    await settle_turn(
+        session,
+        code=code_of(run.session_key),
+        bot_id=run.bot_id,
+        chat_task_id=run.origin_task_id,
+        body=body,
+        log_status=status,
+        error_message=error,
+        base_url=base_url,
+    )
+
+
+# 后台阶段没做完就收尾时交回任务的那句话（finished 指做完了却没写结论）。
+BACKGROUND_ENDINGS = {
+    "finished": "后台任务都结束了，但没有写结论",
+    "expired": "后台任务到了时限还没做完，已停止",
+    "stopped": "后台任务被停止，没有做完",
+    "lost": "运行节点中断，后台任务停了",
+}
+
+
+async def settle_turn(
+    session: AsyncSession,
+    *,
+    code: str | None,
+    bot_id: uuid.UUID,
+    chat_task_id: int,
+    body: str,
+    log_status: str,
+    error_message: str | None,
+    base_url: str,
+) -> str | None:
+    """`final_transition` 的本体：按一轮的回复（body，已去掉末尾提示）定任务的结果。"""
+    row = (
+        await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
+        if code
+        else None
+    )
+    run = await session.scalar(
+        select(WorkTaskRun).where(WorkTaskRun.chat_task_id == chat_task_id).with_for_update()
+    )
+    if (
+        row is None
+        or row.status in ("shadow", "cancelled")
+        or row.assignee_bot_id != bot_id
         # 有人在进展卡上点了暂停：这一轮已被停掉，任务保持「已暂停」，等人点继续。
         or progress.is_paused(row)
     ):
@@ -654,7 +747,6 @@ async def final_transition(
             run.status, run.ended_at = "cancelled", datetime.now(UTC)
         return None
     before_ask, before_status = row.ask, row.status
-    body = verdict.final_text.removesuffix(suffix).strip()
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
     # 编号按要求写成了任务页链接：判断开头和记成一句话时都只看编号。
     first = _LINKED.sub(r"\1", first)
@@ -672,7 +764,7 @@ async def final_transition(
         .where(
             WorkTaskEvent.work_task_id == row.id,
             WorkTaskEvent.kind == "submitted",
-            WorkTaskEvent.chat_task_id == ctx.task.id,
+            WorkTaskEvent.chat_task_id == chat_task_id,
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
@@ -683,7 +775,7 @@ async def final_transition(
         .where(
             WorkTaskEvent.work_task_id == row.id,
             WorkTaskEvent.kind == "stuck",
-            WorkTaskEvent.chat_task_id == ctx.task.id,
+            WorkTaskEvent.chat_task_id == chat_task_id,
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
@@ -693,25 +785,25 @@ async def final_transition(
     missing = str((submitted.agent_detail or {}).get("missing") or "") if submitted else ""
     if not missing and (found := _MISSING.match(first)):
         missing = found.group(1).strip()
-    if missing and verdict.log_status in ("success", "ask_user"):
+    if missing and log_status in ("success", "ask_user"):
         outcome, kind = "input", "need_confirm"
         first = f"还缺：{missing}"
-    elif submitted is not None and verdict.log_status in ("success", "ask_user"):
+    elif submitted is not None and log_status in ("success", "ask_user"):
         outcome, kind = "done", "done"
         first = f"{row.code} 完成：{submitted.agent_detail.get('result', '')}"
     elif reported is not None:
         outcome, kind = "failed", "failed"
-    elif verdict.log_status == "success" and not stuck:
+    elif log_status == "success" and not stuck:
         # 不跟进的事要求直接回答、不写编号：答完就是做完了，不从正文里猜
         # （「暂时无法确认」不是在等人）。跟进的事没按格式写开头的：在等代表人确认就是等确认，
         # 否则当作做完了。
         waiting = row.tracked and not first.startswith(f"{row.code} 完成") and "确认" in body
         outcome, kind = ("confirm", "need_confirm") if waiting else ("done", "done")
-    elif verdict.log_status == "ask_user":
+    elif log_status == "ask_user":
         outcome, kind = "confirm", "need_confirm"
     else:
         outcome, kind = "failed", "failed"
-    text = first[:SUMMARY_LIMIT] or (verdict.error_message or verdict.log_status)[:SUMMARY_LIMIT]
+    text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
     if outcome == "done":
@@ -754,7 +846,7 @@ async def final_transition(
                     kind="missing_report",
                     actor_type="system",
                     human_text="交付时没有附完整汇报",
-                    chat_task_id=ctx.task.id,
+                    chat_task_id=chat_task_id,
                 )
             )
     session.add(
@@ -762,10 +854,10 @@ async def final_transition(
             work_task_id=row.id,
             kind=kind,
             actor_type="bot",
-            actor_id=str(intake.bot.id),
+            actor_id=str(bot_id),
             human_text=text,
-            agent_detail={"status": verdict.log_status, "reply": body[:4000]},
-            chat_task_id=ctx.task.id,
+            agent_detail={"status": log_status, "reply": body[:4000]},
+            chat_task_id=chat_task_id,
         )
     )
     await session.flush()
@@ -775,6 +867,6 @@ async def final_transition(
         before_ask=before_ask,
         before_status=before_status,
         actor_id=None,
-        base_url=ctx.public_base_url,
+        base_url=base_url,
     )
     return await state_line(session, row)

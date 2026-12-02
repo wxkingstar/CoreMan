@@ -101,6 +101,12 @@ async def handle(
         )
         for turn_id in live:
             await tasks.request_cancel(session, turn_id, "有人在进展卡上点了暂停")
+        from coreman.core.chat import background_runs
+
+        # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
+        await background_runs.close_for_session(
+            session, row.assignee_bot_id, work_session_key(row.code), "user"
+        )
         row.status = "waiting"
         row.waiting_on = {"kind": "paused", "human_text": f"{name_of(user)}暂停了"}
         add_event(

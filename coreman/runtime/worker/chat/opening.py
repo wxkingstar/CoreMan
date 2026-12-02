@@ -1098,6 +1098,10 @@ class OpenStage(ChatStageBase):
     def _joinable(self, ctx: TaskContext, intake: Intake) -> bool:
         """这一轮能不能进（或写进）后台阶段：飞书上普通员工、本人当面发起、续同一会话的轮次。
 
+        子任务的一轮（`work_silent`）也能开后台阶段：不给人回复，续出的回合与结局交回任务
+        （见 finalize 的 `_enter_background`、worker 的 background_handback）；它不写进已在
+        后台阶段的进程（`_writes_into_live`）。
+
         主动插话、调度、告警、协作、API、个人助理这些回合要么没人可通知，要么回复交给平台解析，
         按原来的一轮一进程跑；会话正在后台阶段时它们排队等（见 `_hold_for_background`）。
         """
@@ -1109,12 +1113,20 @@ class OpenStage(ChatStageBase):
             or intake.bot.platform != "feishu"
             or is_assistant(intake.bot)
             or not intake.speaker.platform_user_id
-            or self._structured_reply(ctx)
+            or (self._structured_reply(ctx) and not payload.get("work_silent"))
             or payload.get("origin") in ("observe", "dispatch", alert_sources.ORIGIN)
             or payload.get("collaboration_id")
             or payload.get("human_collaboration_id")
             or payload.get("api_task_id")
         )
+
+    def _writes_into_live(self, ctx: TaskContext, intake: Intake) -> bool:
+        """会话正在后台阶段时，这一轮能不能写进那个进程（本人接着说话）。
+
+        子任务的一轮不写进去：它的回复要单独交回任务，并进别人那一轮就分不出来了；等那段后台
+        阶段收尾再开新进程。
+        """
+        return self._joinable(ctx, intake) and not ctx.task.payload.get("work_silent")
 
     async def _settle_rebound(
         self,
@@ -1206,6 +1218,7 @@ class OpenStage(ChatStageBase):
         if (
             allow_join
             and run is not None
+            and self._writes_into_live(ctx, intake)
             and run.close_requested_at is None
             and run.owner_platform_user_id == intake.speaker.platform_user_id
             and run.relay_session_id == info.relay_session_id

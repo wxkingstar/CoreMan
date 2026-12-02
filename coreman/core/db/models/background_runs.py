@@ -11,6 +11,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DateTime,
     ForeignKey,
@@ -77,6 +78,14 @@ class BackgroundRun(Base):
     # 后台续出、已经单独发出去的回合数（并入新消息那一轮的不算）。
     turns: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     card_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # 开工那一轮不给任何人回复（子任务的一轮，结果交回牵头的任务）：续出的回合、卡片区块与
+    # 收尾通知都不发到聊天里。
+    silent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 开工那一轮属于一件任务、进后台阶段时没按主回合的回复给任务定结果：收尾时平台用
+    # `result_text` 交回任务（见 worker 的 background_handback）。
+    handback: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 后台续出的最近一个回合的正文（已脱敏）：收尾时作为这一轮的结果交回任务。
+    result_text: Mapped[str | None] = mapped_column(Text)
     # 节点心跳里第一次不见这个会话的时刻：持续不见才判丢失。
     missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(

@@ -153,8 +153,9 @@ class ChatTaskHandler(
 
         另起进程续同一个会话会让 CLI 把后台任务误判成已停、会话记录分叉；不带 owner 的请求又会
         被驱动拒收。所以会话有一段在跑时，这一轮要么写进去（本人、能接的轮次，判据与
-        `_live_mode` 同一个 `_joinable`），要么等：群里别人的消息等后台结束时放行（网关已发过
-        选择卡片），主动插话直接让掉，正在关的几秒后再看。早该结束还没结束的，就地按到期收尾。
+        `_live_mode` 同一个 `_writes_into_live`），要么等：群里别人的消息等后台结束时放行
+        （网关已发过选择卡片），主动插话直接让掉，正在关的几秒后再看。早该结束还没结束的，
+        就地按到期收尾。
         """
         from coreman.core.chat import background_runs
 
@@ -171,7 +172,7 @@ class ChatTaskHandler(
                 await session.commit()
                 return False
             owner = (
-                self._joinable(ctx, intake)
+                self._writes_into_live(ctx, intake)
                 and intake.speaker.platform_user_id == run.owner_platform_user_id
             )
             if owner and run.close_requested_at is None:
