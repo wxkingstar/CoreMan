@@ -577,6 +577,7 @@ onMounted(async () => {
       :model-value="!!activeBot"
       :title="t('bots.activeDialog.title', { name: activeBot?.name ?? '' })"
       width="720px"
+      align-center
       @update:model-value="!$event && (activeBot = null)"
     >
       <el-table
