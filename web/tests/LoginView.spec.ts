@@ -139,6 +139,28 @@ describe('LoginView', () => {
     vi.unstubAllGlobals()
   })
 
+  it('shows a single SSO card when it is the only sign-in method left', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, password: false, oidc: '统一登录' })
+    const router = makeRouter()
+    await router.push('/login')
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="sso-only"]').exists()).toBe(true)
+    expect(wrapper.get('[data-test="oidc-login"]').text()).toBe('使用 统一登录 登录')
+    expect(wrapper.find('[data-test="username"]').exists()).toBe(false)
+  })
+
+  it('hides the password option under the QR code when password sign-in is off', async () => {
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: true, password: false })
+    const router = makeRouter()
+    await router.push('/login')
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="sso-only"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="use-password"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('leads with the embedded Feishu QR code and signs in with the tmp_code it posts back', async () => {
     const assign = vi.fn()
     vi.stubGlobal('location', { ...window.location, assign })

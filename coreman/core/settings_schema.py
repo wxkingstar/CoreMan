@@ -16,6 +16,10 @@ PROMPT_SETTING_KEYS: tuple[str, ...] = tuple(PROMPT_DEFAULTS_BY_KEY)
 
 SETTING_DEFAULTS: dict[str, Any] = {
     "bootstrap_admin_enabled": True,
+    # 登录页的飞书、企业微信登录：关掉后不再显示、也不能走登录流程（应用的其他能力不受影响），
+    # 例如只保留统一登录（OIDC）。
+    "feishu_login_enabled": True,
+    "wecom_login_enabled": True,
     # 首次上手引导完成（或跳过）的时间，ISO 8601；None 表示还没完成。
     "onboarding_completed_at": None,
     # 4 档（详细）即模型默认，不加篇幅说明。
@@ -114,6 +118,8 @@ def platform_default_model(catalog: Sequence[ModelCatalog]) -> str | None:
 
 class SettingsPatch(BaseModel):
     bootstrap_admin_enabled: bool | None = None
+    feishu_login_enabled: bool | None = None
+    wecom_login_enabled: bool | None = None
     default_verbosity_level: int | None = Field(default=None, ge=1, le=4)
     default_effort_level: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     session_ttl_hours: int | None = Field(default=None, ge=1, le=720)

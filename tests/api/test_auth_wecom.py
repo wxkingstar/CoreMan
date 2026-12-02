@@ -53,6 +53,7 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "wecom": False,
         "feishu": False,
         "oidc": None,
+        "password": True,
         "deployment": "standard",
         "first_run_hint": True,
     }
@@ -61,6 +62,7 @@ async def test_providers(client: httpx.AsyncClient, db_session: AsyncSession) ->
         "wecom": True,
         "feishu": False,
         "oidc": None,
+        "password": True,
         "deployment": "standard",
         "first_run_hint": False,
     }

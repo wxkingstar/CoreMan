@@ -230,3 +230,34 @@ async def test_workspace_env_carry_defaults_to_off_and_only_accepts_on_or_off(
 async def test_onboarding_completed_at_default_is_null(admin_client: httpx.AsyncClient) -> None:
     data = (await admin_client.get("/api/admin/settings")).json()["data"]
     assert data["onboarding_completed_at"] is None
+
+
+async def test_cannot_turn_off_the_last_login_method(
+    admin_client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    db_session.add(
+        PlatformApp(
+            platform="feishu",
+            name="login",
+            capabilities=["login"],
+            app_id="cli_x",
+            secret_enc="enc:v1:x",
+        )
+    )
+    await db_session.commit()
+    # 只剩飞书登录可用：可以关引导登录，但不能再把飞书登录也关掉
+    put = admin_client.put
+    assert (
+        await put("/api/admin/settings", json={"bootstrap_admin_enabled": False})
+    ).status_code == 200
+    r = await put("/api/admin/settings", json={"feishu_login_enabled": False})
+    assert r.status_code == 422 and "登录" in r.json()["message"]
+    # 关企业微信登录不受影响（本来就没配）；一起打开引导登录再关飞书也可以
+    assert (
+        await put("/api/admin/settings", json={"wecom_login_enabled": False})
+    ).status_code == 200
+    r = await put(
+        "/api/admin/settings",
+        json={"bootstrap_admin_enabled": True, "feishu_login_enabled": False},
+    )
+    assert r.status_code == 200 and r.json()["data"]["feishu_login_enabled"] is False

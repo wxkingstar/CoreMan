@@ -59,6 +59,16 @@ async def _login_app(session: AsyncSession) -> PlatformApp | None:
     return (await session.execute(stmt.order_by(PlatformApp.created_at))).scalars().first()
 
 
+async def _enabled_login_app(request: Request, session: AsyncSession) -> PlatformApp | None:
+    """登录流程用的登录应用：管理台关了飞书登录时按未配置处理。
+
+    应用本身照常可用（可用范围管理等仍走它），只是不能拿来登录。
+    """
+    if not await request.app.state.settings_store.get("feishu_login_enabled", default=True):
+        return None
+    return await _login_app(session)
+
+
 async def _identity(session: AsyncSession, userid: str) -> UserIdentity | None:
     stmt = (
         select(UserIdentity)
@@ -125,7 +135,7 @@ async def _begin(
 
     同一浏览器沿用已有的绑定值：登录页一打开就领二维码，多个标签页各领一次时不能互相顶掉。
     """
-    app = await _login_app(session)
+    app = await _enabled_login_app(request, session)
     if app is None:
         return None
     state = secrets.token_urlsafe(24)
@@ -243,7 +253,7 @@ async def _handle_callback(
     if not bind or not secrets.compare_digest(hashlib.sha256(bind.encode()).hexdigest(), expected):
         log.warning("feishu_login_state_unbound", ip=ip)
         return _fail("invalid_state")
-    app = await _login_app(session)
+    app = await _enabled_login_app(request, session)
     if app is None:
         return _fail("feishu_not_configured")
     if str(app.id) != payload.get("app_id") or app.version != payload.get("app_version"):

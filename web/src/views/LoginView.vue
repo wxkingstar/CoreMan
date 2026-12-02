@@ -2,7 +2,7 @@
 import BrandLogo from '@/components/BrandLogo.vue'
 import LoginCompanions from '@/components/LoginCompanions.vue'
 import LoginScan, { type ScanPlatform } from '@/components/LoginScan.vue'
-import { Moon } from '@element-plus/icons-vue'
+import { Key, Moon } from '@element-plus/icons-vue'
 import type { FormInstance, FormRules } from 'element-plus'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, reactive, ref } from 'vue'
@@ -35,6 +35,10 @@ const PLATFORM_KEY = 'coreman.loginPlatform'
 const scanPlatforms = computed(() => (['feishu', 'wecom'] as const).filter((p) => providers.value?.[p]))
 const scanPlatform = ref<ScanPlatform | null>(null)
 const usePassword = ref(false)
+// 账号密码（引导管理员）在设置里关掉、或部署时没配时不显示表单。
+const passwordOn = computed(() => providers.value?.password !== false)
+// 只剩统一登录一种方式：不用挑，整块换成一张居中的 SSO 卡片。
+const ssoOnly = computed(() => !!providers.value?.oidc && !scanPlatforms.value.length && !passwordOn.value)
 const platformOptions = computed(() => scanPlatforms.value.map((p) => ({ value: p, label: t('login.platforms.' + p) })))
 
 const errorKey = computed(() => {
@@ -71,7 +75,7 @@ function goOidc() {
 }
 
 onMounted(async () => {
-  let loaded: Providers = { wecom: false, feishu: false }
+  let loaded: Providers = { wecom: false, feishu: false, password: true }
   try {
     loaded = await authApi.providers()
   } catch { /* 取不到按都没配处理 */ }
@@ -160,114 +164,147 @@ function changeLocale(l: Locale) {
           :closable="false"
           class="login-alert"
         />
-        <el-button
-          v-if="providers.oidc"
-          type="primary"
-          plain
-          class="oidc-login"
-          data-test="oidc-login"
-          @click="goOidc"
+        <div
+          v-if="ssoOnly"
+          class="sso-only"
+          data-test="sso-only"
         >
-          {{ t('login.useOidc', { name: providers.oidc }) }}
-        </el-button>
-        <el-segmented
-          v-if="platformOptions.length > 1 && !usePassword"
-          :model-value="scanPlatform ?? undefined"
-          :options="platformOptions"
-          block
-          class="platform-switch"
-          data-test="platform-switch"
-          @change="pickPlatform"
-        />
-        <LoginScan
-          v-if="scanPlatform && !usePassword"
-          :key="scanPlatform"
-          :platform="scanPlatform"
-          :redirect="wecomRedirect()"
-          @account="scanPlatform === 'feishu' ? goFeishu() : goWecom('qr')"
-          @password="usePassword = true"
-        />
+          <div class="sso-badge">
+            <BrandLogo :size="40" />
+          </div>
+          <h2 class="sso-title">
+            {{ t('login.title') }}
+          </h2>
+          <p class="sso-hint">
+            {{ t('login.entryHint') }}
+          </p>
+          <el-button
+            type="primary"
+            size="large"
+            class="sso-button"
+            data-test="oidc-login"
+            @click="goOidc"
+          >
+            <el-icon class="sso-button-icon">
+              <Key />
+            </el-icon>{{ t('login.useOidc', { name: providers.oidc }) }}
+          </el-button>
+          <p class="sso-note">
+            {{ t('login.ssoNote', { name: providers.oidc }) }}
+          </p>
+        </div>
         <template v-else>
-          <div class="login-header">
-            <BrandLogo :size="42" /><h2 class="login-title">
-              {{ t('login.title') }}
-            </h2><p>{{ t('login.entryHint') }}</p>
-          </div>
-          <el-alert
-            v-if="providers?.first_run_hint"
-            data-test="first-run-hint"
-            type="info"
-            :closable="false"
-            show-icon
-            class="login-alert"
+          <el-button
+            v-if="providers.oidc"
+            type="primary"
+            plain
+            class="oidc-login"
+            data-test="oidc-login"
+            @click="goOidc"
           >
-            <template #title>
-              <i18n-t
-                keypath="onboarding.firstRunHint"
-                tag="span"
+            {{ t('login.useOidc', { name: providers.oidc }) }}
+          </el-button>
+          <el-segmented
+            v-if="platformOptions.length > 1 && !usePassword"
+            :model-value="scanPlatform ?? undefined"
+            :options="platformOptions"
+            block
+            class="platform-switch"
+            data-test="platform-switch"
+            @change="pickPlatform"
+          />
+          <LoginScan
+            v-if="scanPlatform && !usePassword"
+            :key="scanPlatform"
+            :platform="scanPlatform"
+            :redirect="wecomRedirect()"
+            :allow-password="passwordOn"
+            @account="scanPlatform === 'feishu' ? goFeishu() : goWecom('qr')"
+            @password="usePassword = true"
+          />
+          <template v-else>
+            <div class="login-header">
+              <BrandLogo :size="42" /><h2 class="login-title">
+                {{ t('login.title') }}
+              </h2><p>{{ t('login.entryHint') }}</p>
+            </div>
+            <el-alert
+              v-if="providers?.first_run_hint"
+              data-test="first-run-hint"
+              type="info"
+              :closable="false"
+              show-icon
+              class="login-alert"
+            >
+              <template #title>
+                <i18n-t
+                  keypath="onboarding.firstRunHint"
+                  tag="span"
+                >
+                  <template #command>
+                    <code>{{ providers?.deployment === 'quickstart' ? 'docker compose run --rm setup-info' : 'deploy/coreman setup-info' }}</code>
+                  </template>
+                </i18n-t>
+              </template>
+            </el-alert>
+            <el-form
+              v-if="passwordOn"
+              ref="formRef"
+              :model="form"
+              :rules="rules"
+              label-position="top"
+              @submit.prevent
+            >
+              <el-form-item
+                :label="t('login.username')"
+                prop="username"
               >
-                <template #command>
-                  <code>{{ providers?.deployment === 'quickstart' ? 'docker compose run --rm setup-info' : 'deploy/coreman setup-info' }}</code>
-                </template>
-              </i18n-t>
-            </template>
-          </el-alert>
-          <el-form
-            ref="formRef"
-            :model="form"
-            :rules="rules"
-            label-position="top"
-            @submit.prevent
-          >
-            <el-form-item
-              :label="t('login.username')"
-              prop="username"
+                <el-input
+                  v-model="form.username"
+                  data-test="username"
+                  autocomplete="username"
+                />
+              </el-form-item>
+              <el-form-item
+                :label="t('login.password')"
+                prop="password"
+              >
+                <el-input
+                  v-model="form.password"
+                  data-test="password"
+                  type="password"
+                  show-password
+                  autocomplete="current-password"
+                  @focus="passwordFocused = true"
+                  @blur="passwordFocused = false"
+                  @keyup.enter="submit"
+                />
+              </el-form-item>
+              <el-button
+                type="primary"
+                native-type="button"
+                :loading="loading"
+                data-test="submit"
+                style="width: 100%"
+                @click="submit"
+              >
+                {{ t('login.submit') }}
+              </el-button>
+            </el-form>
+            <div
+              v-if="scanPlatform"
+              class="back-to-scan"
             >
-              <el-input
-                v-model="form.username"
-                data-test="username"
-                autocomplete="username"
-              />
-            </el-form-item>
-            <el-form-item
-              :label="t('login.password')"
-              prop="password"
-            >
-              <el-input
-                v-model="form.password"
-                data-test="password"
-                type="password"
-                show-password
-                autocomplete="current-password"
-                @focus="passwordFocused = true"
-                @blur="passwordFocused = false"
-                @keyup.enter="submit"
-              />
-            </el-form-item>
-            <el-button
-              type="primary"
-              native-type="button"
-              :loading="loading"
-              data-test="submit"
-              style="width: 100%"
-              @click="submit"
-            >
-              {{ t('login.submit') }}
-            </el-button>
-          </el-form>
-          <div
-            v-if="scanPlatform"
-            class="back-to-scan"
-          >
-            <el-button
-              link
-              type="primary"
-              data-test="back-to-scan"
-              @click="usePassword = false"
-            >
-              {{ t('login.backToScan', { platform: t('login.platforms.' + scanPlatform) }) }}
-            </el-button>
-          </div>
+              <el-button
+                link
+                type="primary"
+                data-test="back-to-scan"
+                @click="usePassword = false"
+              >
+                {{ t('login.backToScan', { platform: t('login.platforms.' + scanPlatform) }) }}
+              </el-button>
+            </div>
+          </template>
         </template>
       </el-card>
       <p class="entry-footer">
@@ -290,4 +327,10 @@ function changeLocale(l: Locale) {
 @media(max-width:1023px) { .login-page { grid-template-columns: minmax(0,1fr) minmax(360px,1fr); }.login-story { padding: 32px 24px 24px; }.story-copy { margin-top: 70px; }.story-copy h1 { font-size: 38px; }.login-entry { padding: 100px 30px 64px; } }
 @media(max-width:767px) { .login-page { grid-template-columns: 1fr; }.login-story { min-height: auto; padding: 24px 24px 0; }.story-brand { font-size: 22px; }.story-brand :deep(img) { width: 36px; height: 36px; }.story-copy { margin: 26px 0 0; }.story-copy h1 { font-size: 33px; white-space: pre-line; letter-spacing: -1px; max-width: 12em; }.story-copy p { font-size: 13px; margin-bottom: 0; }.companion-scene { max-width: 430px; margin-top: -6px; }.story-footer { display: none; }.login-entry { padding: 88px 24px 64px; }.login-tools { top: 22px; right: 24px; }.login-header { margin-bottom: 28px; }.login-title { font-size: 26px; margin-top: 0; } }
 .oidc-login { width: 100%; margin-bottom: 16px; }
+.sso-only { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 40px 32px 32px; border: 1px solid var(--cm-border, var(--el-border-color-lighter)); border-radius: 20px; background: linear-gradient(180deg, color-mix(in srgb, var(--el-color-primary) 7%, transparent), transparent 62%), var(--cm-surface); box-shadow: 0 18px 48px -28px rgba(33, 72, 63, .35); }
+.sso-badge { width: 76px; height: 76px; border-radius: 22px; display: grid; place-items: center; background: var(--cm-surface); box-shadow: 0 0 0 8px color-mix(in srgb, var(--el-color-primary) 9%, transparent), 0 8px 22px -10px rgba(33, 72, 63, .45); margin-bottom: 26px; }
+.sso-title { font-size: 27px; font-weight: 650; letter-spacing: -1px; margin: 0 0 10px; }.sso-hint { color: var(--cm-muted); font-size: 14px; margin: 0 0 30px; }
+.sso-button { width: 100%; height: 48px; font-size: 15px; font-weight: 600; border-radius: 12px; }.sso-button-icon { margin-right: 8px; font-size: 17px; }
+.sso-note { color: var(--cm-muted); font-size: 12px; line-height: 1.6; margin: 18px 0 0; }
+@media(max-width:767px) { .sso-only { padding: 32px 22px 26px; } }
 </style>

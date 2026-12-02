@@ -247,3 +247,14 @@ async def test_embedded_qr_returns_passport_goto_and_logs_in(client, db_session,
 async def test_embedded_qr_without_login_app(client):
     response = await client.post("/api/auth/feishu/qr")
     assert response.status_code == 404
+
+
+async def test_feishu_login_disabled_hides_and_blocks(client, app, db_session, monkeypatch):
+    await seed(db_session)
+    state = await start(client)
+    await app.state.settings_store.set("feishu_login_enabled", False)
+    assert (await client.get("/api/auth/providers")).json()["data"]["feishu"] is False
+    assert (await client.post("/api/auth/feishu/qr")).status_code == 404
+    # 关之前已经领到的 state 也不能再用来登录
+    response = await client.get("/api/auth/feishu/callback", params={"code": "c", "state": state})
+    assert response.headers["location"] == "/login?error=feishu_not_configured"

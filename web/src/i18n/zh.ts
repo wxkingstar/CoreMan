@@ -685,6 +685,7 @@ export default {
     backToScan: '返回{platform}扫码登录',
 
     useOidc: '使用 {name} 登录',
+    ssoNote: '使用公司统一账号登录，验证后自动回到这里。',
     required: '请输入{field}',
     failed: '登录失败',
     errors: {
@@ -1110,7 +1111,7 @@ export default {
     autoSwitchMode: '自动换运行时', autoSwitchModeHint: '运行时账号的额度用完时，平台自己把 AI 员工换到还有额度的席位、节点或另一种 AI。「只记录」不动手，只记下会换到哪，用 coreman bots auto-switch-log 对照是否合理；确认之后再改成「开」。「开」时换席位是整台节点一起换：这台节点上自己设为「不换」的员工也会跟着换到新账号。「关」和「只记录」时照旧给员工管理员发切换卡片。', autoSwitchModes: { off: '关', observe: '只记录', on: '开' }, busyConfirmMinutes: '排队消息确认（分钟）', busyConfirmHint: '排队的消息等了这么久，开工前先发卡片问还要不要做；0 表示不问。', workTaskNotifier: '公共机器人', workTaskNotifierPlaceholder: '选择一位飞书 AI 员工', workTaskNotifierHint: '代表平台说话的飞书 AI 员工，用在不该由某位 AI 员工出面的地方：和哪位 AI 员工都无关的任务卡片（例如网页上派给同事），以及成员本机 Agent 写业务系统时的确认卡。对方要在这个应用的可用范围内。不设置时，这类任务只在网页上提醒，成员本机 Agent 不能做写操作。',
     groupObserve: '群聊旁听', observeThreshold: '判断阈值', observeQuiet: '安静多久再判断（秒）', observeMaxWait: '最长等待（秒）', observeStreak: '机器人连续发言上限', groupObserveHint: '判断模型给出的概率高于阈值才插话，调低更主动；群里安静这么久才判断，一直有人说话时最长等这么久；最近一条人类消息之后机器人消息连续达到上限就暂停主动插话，防止机器人之间无限接话。',
     title: '设置',
-    bootstrapEnabled: '引导登录',
+    bootstrapEnabled: '引导登录', feishuLoginEnabled: '飞书登录', wecomLoginEnabled: '企业微信登录', loginMethodsHint: '关掉后登录页不再显示对应的登录方式，应用的其他能力不受影响。至少要保留一种已配置的登录方式；只保留统一登录（SSO）时，登录页只有一个 SSO 按钮。',
     bootstrapHint: '关闭前请先配置并启用一个具备登录能力的平台应用，否则任何人都无法登录。',
     defaultModel: '默认模型',
     defaultModelHint: '由模型目录中标记为「默认」的模型决定，这里只读；如需更改，请在「运行时管理 → 模型目录」中设置默认模型。',

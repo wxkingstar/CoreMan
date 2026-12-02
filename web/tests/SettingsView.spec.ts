@@ -5,7 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { serverSettings } = vi.hoisted(() => ({
   serverSettings: {
-    bootstrap_admin_enabled: true, default_model: 'vllm/claude-sonnet-4-6', default_verbosity_level: 1,
+    bootstrap_admin_enabled: true, feishu_login_enabled: true, wecom_login_enabled: true, default_model: 'vllm/claude-sonnet-4-6', default_verbosity_level: 1,
     default_effort_level: null, session_ttl_hours: 72, jwt_issuer: 'coreman',
     max_concurrent_tasks: 30, fast_lane_slots: 2, card_icon_url: 'https://cdn.example.com/i.png', wecom_qr_provisioning_enabled: true,
     group_observe_threshold: 0.3, group_observe_quiet_seconds: 8, group_observe_max_wait_seconds: 60, group_observe_bot_streak_limit: 6, busy_confirm_minutes: 10, auto_switch_mode: 'observe', work_task_notifier_bot_id: '',

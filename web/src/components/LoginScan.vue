@@ -6,7 +6,7 @@ import { getLocale } from '@/i18n'
 
 export type ScanPlatform = 'feishu' | 'wecom'
 
-const props = defineProps<{ platform: ScanPlatform; redirect: string }>()
+const props = withDefaults(defineProps<{ platform: ScanPlatform; redirect: string; allowPassword?: boolean }>(), { allowPassword: true })
 const emit = defineEmits<{ account: []; password: [] }>()
 const { t } = useI18n()
 
@@ -159,7 +159,10 @@ onBeforeUnmount(() => {
     <p class="scan-note">
       {{ t('login.accountHint.' + platform) }}
     </p>
-    <div class="scan-password">
+    <div
+      v-if="allowPassword"
+      class="scan-password"
+    >
       <el-button
         link
         type="primary"
