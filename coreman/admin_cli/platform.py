@@ -1737,7 +1737,9 @@ async def tasks_attachments_upload(c: AdminClient, args: argparse.Namespace) -> 
     if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
         message = payload.get("message") if isinstance(payload, dict) else None
         raise CliError(message or f"HTTP {resp.status_code}")
-    row = payload["data"]
+    row = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(row, dict):
+        raise CliError("上传结果读不出来")
     if args.json:
         output.dump(row)
     else:
