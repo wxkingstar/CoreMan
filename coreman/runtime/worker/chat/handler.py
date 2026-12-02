@@ -296,6 +296,9 @@ class ChatTaskHandler(
             await self._cancelled_before_open(ctx)
             return None
         await self._read_group_cards(ctx, intake)
+        if not await self._recheck_trigger(ctx, intake):
+            await self._cancelled_before_open(ctx)
+            return None
         await self._collect_attachments(ctx, intake)
         # 换到另一种底座之后的第一轮：开轮前先把接续摘要写好（没配摘要模型时什么都不做）。
         await self._prepare_handoff(ctx, intake)

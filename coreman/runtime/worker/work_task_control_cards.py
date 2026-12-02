@@ -13,11 +13,55 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
-from coreman.core.db.models import Bot, InboundEvent, Task, WorkTask
-from coreman.core.work_tasks import execute, progress, service
+from coreman.core.db.models import Bot, InboundEvent, Task, User, WorkTask, WorkTaskMessage
+from coreman.core.work_tasks import execute, progress, service, sources
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
+
+RECALL_VERBS = (sources.CHOICE_KEEP, sources.CHOICE_DROP)
+
+
+async def _after_recall(
+    session: AsyncSession, ctx: TaskContext, row: WorkTask, user: User, verb: str
+) -> str:
+    """原消息撤回后没重发，问发起人还做不做：继续就交回员工，不做了就取消。"""
+    waiting = row.waiting_on or {}
+    if not progress.is_paused(row) or waiting.get("by") != sources.RECALL_KIND:
+        return "expired"
+    mark = await session.scalar(
+        select(WorkTaskMessage)
+        .where(WorkTaskMessage.work_task_id == row.id, WorkTaskMessage.state == "asked")
+        .order_by(WorkTaskMessage.id.desc())
+        .limit(1)
+    )
+    if mark is not None:
+        mark.state = "settled"
+    if verb == sources.CHOICE_DROP:
+        try:
+            await service.cancel(session, row, user, "依据的消息已撤回，发起人选了不做了")
+        except WorkTaskError:
+            return "expired"
+        return "work_task_dropped_after_recall"
+    event_id = row.origin_event_id or (mark.event_id if mark is not None else None)
+    if event_id is None:
+        return "expired"
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="human",
+        actor_id=str(user.id),
+        human_text=f"{name_of(user)}确认原消息撤回后这件事继续做",
+        detail={"paused": False},
+    )
+    note = (
+        f"{name_of(user)}撤回了原来那条消息"
+        + (f"「{mark.content}」" if mark is not None and mark.content else "")
+        + "，但确认这件事继续做：按已有的要求接着推进，撤回的那条内容不再作数。"
+    )
+    await sources.hand_back(session, row, event_id, note)
+    return "work_task_resumed"
 
 
 async def handle(
@@ -29,7 +73,7 @@ async def handle(
 ) -> str:
     verb = str(action.get("level") or "")
     kind, _, raw = str(action.get("task_id") or "").partition(":")
-    if verb not in ("pause", "resume") or kind != "personal" or not raw.isdigit():
+    if verb not in ("pause", "resume", *RECALL_VERBS) or kind != "personal" or not raw.isdigit():
         return "ignored"
     if ctx.task.kind != "card_action" or inbound.kind != "card_action" or inbound.bot_id != bot.id:
         return "ignored"
@@ -41,6 +85,10 @@ async def handle(
         return "not_allowed"
     if row.status not in ("todo", "in_progress", "waiting"):
         return "expired"
+    if verb in RECALL_VERBS:
+        result = await _after_recall(session, ctx, row, user, verb)
+        await progress.refresh(session, row, base_url=ctx.public_base_url)
+        return result
     if verb == "pause":
         if progress.is_paused(row):
             return "expired"
@@ -81,6 +129,12 @@ async def handle(
             human_text=f"{name_of(user)}让这件事继续推进",
             detail={"paused": False},
         )
+        if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
+            # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
+            note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"
+            await sources.hand_back(session, row, row.origin_event_id, note)
+            await progress.refresh(session, row, base_url=ctx.public_base_url)
+            return "work_task_resumed"
         try:
             async with session.begin_nested():
                 await execute.start(

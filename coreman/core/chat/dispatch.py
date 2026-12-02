@@ -866,8 +866,11 @@ async def hand_off(
     event_id: int | None,
     requester_pid: str,
     note: str = "",
+    dedupe: str = "",
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
+
+    `dedupe`：同一条消息要再交一次时（例如它被改过）加的区分，不然会被当成重复的同一轮。
 
     不靠飞书把调度员那条 @ 推给执行员工（机器人之间的推送要额外权限）。这一轮以发起人的
     身份做，执行员工的回合里会再核对一遍发起人和白名单。
@@ -892,7 +895,7 @@ async def hand_off(
             user_id=row.requester_user_id,
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
-            dedupe_key=f"work:{row.id}:{event_id}",
+            dedupe_key=f"work:{row.id}:{event_id}" + (f":{dedupe}" if dedupe else ""),
             payload={
                 "work_task_id": row.id,
                 "work_note": note,

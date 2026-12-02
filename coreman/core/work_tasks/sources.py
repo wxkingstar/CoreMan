@@ -1,0 +1,460 @@
+"""群里的事依据的消息被撤回、被改过：平台回头查，不靠飞书事件，不经模型。
+
+每件群里的事记下它依据的消息（发起、补充、续上的话、发来的文件），调度器每分钟用收到那条消息的
+机器人身份读一遍 48 小时内、事情还没结束的那些（`tick`）：
+
+- 撤回 = 暂停 + 复盘：撤回说明对刚发的那条不认可，可能重发，也可能不做了。先暂停这件事（停掉
+  正在跑的那一轮、删掉那条消息带来的附件），`RESEND_WAIT` 后再看：同一个人在同一个群里、撤回
+  之后发了新消息，就当是重发，按新内容交回员工接着做；没重发，就在群里问发起人还做不做
+  （卡片上「继续」「不做了」），由人定。
+- 改过：以改后的这版为准，作为补充交回员工；办完的事不打扰。
+
+飞书不给撤回时间：重发只认晚于「上一次看到原消息还在」的新消息，撤回之前就发出的不算。
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any
+
+from sqlalchemy import or_, select
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bus import outbox, tasks
+from coreman.core.chat.collaboration_setup import credentials
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    InboundEvent,
+    StoredObject,
+    Task,
+    User,
+    WorkTask,
+    WorkTaskAttachment,
+    WorkTaskMessage,
+)
+from coreman.core.logging import get_logger
+from coreman.core.platforms.feishu import FeishuClient, FeishuError
+from coreman.core.platforms.feishu_content import render
+from coreman.core.work_tasks.service import add_event, clip, name_of
+
+log = get_logger(__name__)
+
+TRACK = timedelta(hours=48)
+CHECK_EVERY = timedelta(minutes=1)
+RESEND_WAIT = timedelta(minutes=5)
+PER_TICK = 60
+TEXT_MAX = 2000
+# 飞书「消息已删除 / 已撤回」。
+DELETED_CODES = frozenset({230110})
+RECALL_KIND = "recall"
+CHOICE_KEEP, CHOICE_DROP = "keep", "drop"
+
+
+@dataclass(frozen=True)
+class Probe:
+    deleted: bool
+    updated: bool
+    text: str
+
+
+def _plain(parts: list[Any]) -> str:
+    texts = [
+        str(p.get("text") or "")
+        for p in parts
+        if isinstance(p, dict) and p.get("type") == "text" and p.get("text")
+    ]
+    names = [
+        f"[文件: {p.get('filename') or '文件'}]" if p.get("type") == "file" else "[图片]"
+        for p in parts
+        if isinstance(p, dict) and p.get("type") in ("file", "image")
+    ]
+    return clip(" ".join([*texts, *names]).strip(), TEXT_MAX)
+
+
+def trackable(event: InboundEvent) -> bool:
+    """群里真人发的一条消息（不是平台合成的开工消息、卡片点击）。"""
+    from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
+
+    return (
+        event.platform == "feishu"
+        and event.chat_type == "group"
+        and event.kind == "message"
+        and bool(event.chat_id)
+        and not event.platform_msg_id.startswith(WORK_SYNTHETIC_PREFIX)
+        and ((event.payload or {}).get("sender") or {}).get("sender_type", "user") == "user"
+    )
+
+
+async def remember(session: AsyncSession, root: WorkTask, event: InboundEvent) -> None:
+    """记下这件事依据的一条群消息；记过的不重复。"""
+    if not trackable(event):
+        return
+    await session.execute(
+        insert(WorkTaskMessage)
+        .values(
+            work_task_id=root.id,
+            bot_id=event.bot_id,
+            event_id=event.id,
+            chat_id=event.chat_id,
+            message_id=event.platform_msg_id,
+            sender_pid=event.sender_platform_user_id,
+            content=_plain((event.payload or {}).get("parts") or []),
+            alive_at=event.received_at,
+        )
+        .on_conflict_do_nothing(constraint="uq_work_task_messages_task_message")
+    )
+
+
+async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
+    """用机器人身份读一条消息；读不到（权限、网络）返回 None，不当成撤回。"""
+    try:
+        config = credentials(bot, cipher)
+    except ValueError:
+        return None
+    client = FeishuClient(config["app_id"], config["app_secret"])
+    try:
+        body = await client.call("GET", f"/open-apis/im/v1/messages/{message_id}")
+    except FeishuError as exc:
+        if exc.code in DELETED_CODES:
+            return Probe(True, False, "")
+        log.info("work_task_source_probe_failed", code=exc.code)
+        return None
+    except Exception as exc:  # noqa: BLE001 网络、超时、畸形响应都当没读到
+        log.info("work_task_source_probe_failed", error=type(exc).__name__)
+        return None
+    finally:
+        await client.aclose()
+    items = ((body or {}).get("data") or {}).get("items") or []
+    item = next(
+        (i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None
+    )
+    if item is None:
+        return None
+    if item.get("deleted"):
+        return Probe(True, False, "")
+    rendered = render(str(item.get("msg_type") or ""), (item.get("body") or {}).get("content"))
+    text = ""
+    if rendered is not None:
+        text = clip(" ".join(s for s in rendered.segments if isinstance(s, str)).strip(), TEXT_MAX)
+    return Probe(False, bool(item.get("updated")), text)
+
+
+def _root_open(root: WorkTask | None) -> bool:
+    return root is not None and root.status in WORK_TASK_OPEN
+
+
+async def _cancel_turns(session: AsyncSession, root: WorkTask, reason: str) -> None:
+    from coreman.core.chat.dispatch import work_session_key
+
+    if root.assignee_bot_id is None:
+        return
+    live = await session.scalars(
+        select(Task.id).where(
+            Task.bot_id == root.assignee_bot_id,
+            Task.session_key == work_session_key(root.code),
+            Task.status.in_(tasks.OPEN),
+        )
+    )
+    for turn_id in live:
+        await tasks.request_cancel(session, turn_id, reason)
+
+
+async def recalled(
+    session: AsyncSession, root: WorkTask, row: WorkTaskMessage, now: datetime, base_url: str
+) -> None:
+    """依据的消息被撤回：先暂停这件事，删掉那条消息带来的附件，等 `RESEND_WAIT` 再复盘。"""
+    from coreman.core.work_tasks import progress
+
+    row.state, row.recalled_at = "recalled", now
+    attached = list(
+        await session.scalars(
+            select(WorkTaskAttachment).where(
+                WorkTaskAttachment.work_task_id == root.id,
+                WorkTaskAttachment.message_id == row.message_id,
+            )
+        )
+    )
+    for item in attached:
+        stored = await session.get(StoredObject, item.object_id)
+        if stored is not None:
+            stored.expires_at = now  # 对象存储清理时删掉；附件行先删
+        await session.delete(item)
+    if not _root_open(root):
+        return
+    who = await _sender_name(session, row)
+    if not progress.is_paused(root):
+        await _cancel_turns(session, root, "依据的消息被撤回")
+        root.status, root.ask = "waiting", None
+        root.waiting_on = {
+            "kind": "paused",
+            "by": RECALL_KIND,
+            "human_text": "原消息已撤回，先暂停",
+        }
+    add_event(
+        session,
+        root,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(f"{who}撤回了一条消息，先暂停：{row.content or '（内容未知）'}", 200),
+        detail={"recalled": row.message_id, "files_removed": len(attached)},
+    )
+    await progress.refresh(session, root, base_url=base_url)
+
+
+async def _sender_name(session: AsyncSession, row: WorkTaskMessage) -> str:
+    from coreman.core.db.models import UserIdentity
+
+    if not row.sender_pid:
+        return "有人"
+    user = await session.scalar(
+        select(User)
+        .join(UserIdentity, UserIdentity.user_id == User.id)
+        .where(UserIdentity.platform == "feishu", UserIdentity.platform_user_id == row.sender_pid)
+    )
+    return name_of(user) if user else "有人"
+
+
+async def _resends(session: AsyncSession, row: WorkTaskMessage) -> list[InboundEvent]:
+    """撤回之后，同一个人在同一个群里发的新消息（按消息去重，取最早收到的那份）。"""
+    if not row.sender_pid or row.recalled_at is None:
+        return []
+    events = await session.scalars(
+        select(InboundEvent)
+        .where(
+            InboundEvent.platform == "feishu",
+            InboundEvent.chat_id == row.chat_id,
+            InboundEvent.kind == "message",
+            InboundEvent.sender_platform_user_id == row.sender_pid,
+            InboundEvent.received_at > row.alive_at,
+            InboundEvent.received_at <= row.recalled_at + RESEND_WAIT,
+            InboundEvent.platform_msg_id != row.message_id,
+        )
+        .order_by(InboundEvent.received_at)
+    )
+    seen: dict[str, InboundEvent] = {}
+    for event in events:
+        seen.setdefault(event.platform_msg_id, event)
+    return list(seen.values())
+
+
+async def hand_back(session: AsyncSession, root: WorkTask, event_id: int, note: str) -> bool:
+    """作为补充交回执行员工（回复挂在 `event_id` 那条消息上）。"""
+    from coreman.core.chat.dispatch import hand_off
+    from coreman.core.db.models import UserIdentity
+
+    if root.assignee_bot_id is None:
+        return False
+    pid = ""
+    principal = root.principal_user_id or root.requester_user_id
+    if principal is not None:
+        pid = (
+            await session.scalar(
+                select(UserIdentity.platform_user_id).where(
+                    UserIdentity.user_id == principal, UserIdentity.platform == "feishu"
+                )
+            )
+            or ""
+        )
+    root.waiting_on = None
+    await hand_off(
+        session, root, event_id=event_id, requester_pid=pid, note=note, dedupe=uuid.uuid4().hex
+    )
+    return True
+
+
+async def review(
+    session: AsyncSession, root: WorkTask, row: WorkTaskMessage, base_url: str
+) -> None:
+    """撤回 `RESEND_WAIT` 之后：重发了就按新内容接着做，没重发就问发起人还做不做。"""
+    from coreman.core.work_tasks import progress
+
+    if not _root_open(root) or not progress.is_paused(root):
+        # 这期间已经有人点了继续、取消，或事情结束了：以人的处理为准。
+        row.state = "settled"
+        return
+    if (root.waiting_on or {}).get("by") != RECALL_KIND:
+        row.state = "settled"
+        return
+    found = await _resends(session, row)
+    if found:
+        for event in found:
+            await remember(session, root, event)
+        new = "；".join(_plain((e.payload or {}).get("parts") or []) for e in found)
+        note = clip(
+            f"发起人撤回了原来那条，重发了：旧「{row.content or '（内容未知）'}」→ 新「{new}」。"
+            "按新内容重新判断怎么做（之前按旧内容做的，该改的改）。",
+            1500,
+        )
+        row.state = "resent"
+        add_event(
+            session,
+            root,
+            kind="comment",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(f"撤回后重发，按新内容接着做：{new}", 200),
+            detail={"recalled": row.message_id, "resent": [e.platform_msg_id for e in found]},
+        )
+        await hand_back(session, root, found[-1].id, note)
+        await progress.refresh(session, root, base_url=base_url)
+        return
+    row.state = "asked"
+    await _ask(session, root, row)
+
+
+async def _ask(session: AsyncSession, root: WorkTask, row: WorkTaskMessage) -> None:
+    """没重发：在群里问发起人这件事还做不做。"""
+    from coreman.core.api_tasks.service import feishu_user_id
+    from coreman.core.work_tasks.progress import CONTROL_EVENT, sender_id
+
+    bot_id = sender_id(root) or row.bot_id
+    principal = root.principal_user_id or root.requester_user_id
+    pid = await feishu_user_id(session, principal) if principal else None
+    mention = f"<at id={pid}></at> " if pid else ""
+    text = (
+        f"{mention}你撤回了 {root.code}（{clip(root.title, 30)}）依据的那条消息"
+        f"「{clip(row.content or '（内容未知）', 80)}」，这件事先暂停了。还要继续吗？"
+    )
+
+    def button(label: str, verb: str, kind: str) -> dict[str, Any]:
+        return {
+            "tag": "button",
+            "text": {"tag": "plain_text", "content": label},
+            "type": kind,
+            "behaviors": [
+                {
+                    "type": "callback",
+                    "value": {
+                        "task_id": f"personal:{root.id}",
+                        "event_key": CONTROL_EVENT,
+                        "level": verb,
+                    },
+                }
+            ],
+        }
+
+    card = {
+        "schema": "2.0",
+        "task_id": f"personal:{root.id}",
+        "header": {
+            "template": "orange",
+            "title": {"tag": "plain_text", "content": clip(f"{root.code} 原消息已撤回", 60)},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": text},
+                button("继续", CHOICE_KEEP, "primary"),
+                button("不做了", CHOICE_DROP, "default"),
+            ]
+        },
+    }
+    await outbox.add(
+        session,
+        bot_id=bot_id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{root.id}:recall:{row.id}",
+        target={"chat_id": row.chat_id},
+        payload={"card": card},
+    )
+    add_event(
+        session,
+        root,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text="原消息撤回后没重发：在群里问发起人还做不做",
+        detail={"recalled": row.message_id},
+    )
+
+
+async def edited(
+    session: AsyncSession, root: WorkTask, row: WorkTaskMessage, new: str, base_url: str
+) -> None:
+    """依据的消息改过：以这版为准，作为补充交回员工；暂停中、已结束的只记下新内容。"""
+    from coreman.core.work_tasks import progress
+
+    old, row.content = row.content, new
+    if not _root_open(root):
+        return
+    add_event(
+        session,
+        root,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(f"发起人改过原消息，以这版为准：{new}", 200),
+        detail={"edited": row.message_id},
+    )
+    if progress.is_paused(root) or row.event_id is None:
+        return
+    note = clip(
+        f"发起人改过这条消息，以这版为准：「{new}」（原来是「{old or '（内容未知）'}」）。"
+        "按改后的内容接着做，之前按旧内容做的该改的改。",
+        1500,
+    )
+    await hand_back(session, root, row.event_id, note)
+    await progress.refresh(session, root, base_url=base_url)
+
+
+async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: str) -> int:
+    """查一轮：读该查的依据消息，处理撤回、改过；撤回满 `RESEND_WAIT` 的复盘。返回处理了几件。"""
+    changed = 0
+    due = list(
+        await session.execute(
+            select(WorkTaskMessage, WorkTask)
+            .join(WorkTask, WorkTask.id == WorkTaskMessage.work_task_id)
+            .where(
+                WorkTaskMessage.state == "alive",
+                WorkTaskMessage.created_at >= now - TRACK,
+                WorkTask.status.in_(WORK_TASK_OPEN),
+                or_(
+                    WorkTaskMessage.checked_at.is_(None),
+                    WorkTaskMessage.checked_at <= now - CHECK_EVERY,
+                ),
+            )
+            .order_by(WorkTaskMessage.checked_at.asc().nulls_first())
+            .limit(PER_TICK)
+        )
+    )
+    bots: dict[uuid.UUID, Bot | None] = {}
+    for row, root in due:
+        if row.bot_id not in bots:
+            bots[row.bot_id] = await session.get(Bot, row.bot_id)
+        bot = bots[row.bot_id]
+        if bot is None or bot.platform != "feishu":
+            row.checked_at = now
+            continue
+        seen = await probe(bot, cipher, row.message_id)
+        row.checked_at = now
+        if seen is None:
+            continue
+        if seen.deleted:
+            await recalled(session, root, row, now, base_url)
+            changed += 1
+        else:
+            row.alive_at = now
+            if seen.updated and seen.text and seen.text != row.content:
+                await edited(session, root, row, seen.text, base_url)
+                changed += 1
+    waiting = list(
+        await session.execute(
+            select(WorkTaskMessage, WorkTask)
+            .join(WorkTask, WorkTask.id == WorkTaskMessage.work_task_id)
+            .where(
+                WorkTaskMessage.state == "recalled",
+                WorkTaskMessage.recalled_at <= now - RESEND_WAIT,
+            )
+            .limit(PER_TICK)
+        )
+    )
+    for row, root in waiting:
+        await review(session, root, row, base_url)
+        changed += 1
+    return changed

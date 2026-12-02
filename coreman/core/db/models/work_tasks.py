@@ -275,3 +275,33 @@ class WorkTaskAttachment(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class WorkTaskMessage(Base):
+    """一件事依据的群消息（发起、补充、发来的文件）：平台回头查有没有被撤回、改过。"""
+
+    __tablename__ = "work_task_messages"
+    __table_args__ = (
+        CheckConstraint("state IN ('alive','recalled','resent','asked','settled')", name="state"),
+        UniqueConstraint("work_task_id", "message_id", name="uq_work_task_messages_task_message"),
+        Index("work_task_messages_state_idx", "state", "checked_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    work_task_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("work_tasks.id", ondelete="CASCADE")
+    )
+    # 收到这条消息的机器人：回头查时用它的身份读（它在这个群里）。
+    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    event_id: Mapped[int | None] = mapped_column(BigInteger)
+    chat_id: Mapped[str] = mapped_column(Text)
+    message_id: Mapped[str] = mapped_column(Text)
+    sender_pid: Mapped[str | None] = mapped_column(Text)
+    content: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    state: Mapped[str] = mapped_column(Text, server_default=text("'alive'"))
+    # 上一次看到它还在的时间：撤回后算「重发」只认晚于它的新消息。
+    alive_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    recalled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
