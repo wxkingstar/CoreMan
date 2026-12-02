@@ -221,28 +221,35 @@ async def authorize(request: Request, session: AsyncSession = Depends(get_sessio
     user, login = found
     ticket = await server.start_consent(session, req, user, login.id)
     await session.commit()
+    hosted = server.pinned_redirect(req.client.client_id, req.redirect_uri)
+    title = "授权应用" if hosted else "授权本机应用"
     port = req.redirect_uri.split("//", 1)[1].split("/", 1)[0]
     scopes = "".join(
         f"<li>{html.escape(server.SCOPES[name])}</li>"
         for name in server.parse_scope(req.scope).split()
     )
     body = (
-        "<h1>授权本机应用</h1>"
+        f"<h1>{title}</h1>"
         f"<p>客户端自报名称：<b>{html.escape(req.client.client_name)}</b></p>"
         + (
             f"<p>客户端标识：<b>{html.escape(req.client.client_id)}</b></p>"
             if document_client
             else ""
         )
-        + f"<p>授权后令牌交给本机的 <b>{html.escape(port)}</b>。"
-        "只在你刚刚亲自从本机应用发起登录时才允许。</p>"
-        f"<p>以 <b>{html.escape(user.display_name)}</b> 的身份：</p><ul>{scopes}</ul>"
+        + (
+            f"<p>授权后令牌经客户端提供方的回调 <b>{html.escape(req.redirect_uri)}</b> 交给应用。"
+            "只在你刚刚亲自从这个应用发起登录时才允许。</p>"
+            if hosted
+            else f"<p>授权后令牌交给本机的 <b>{html.escape(port)}</b>。"
+            "只在你刚刚亲自从本机应用发起登录时才允许。</p>"
+        )
+        + f"<p>以 <b>{html.escape(user.display_name)}</b> 的身份：</p><ul>{scopes}</ul>"
         f'<form method="post" action="{AUTHORIZE_PATH}">'
         f'<input type="hidden" name="ticket" value="{html.escape(ticket)}">'
         '<div class="row"><button name="decision" value="deny">拒绝</button>'
         '<button class="primary" name="decision" value="allow">允许</button></div></form>'
     )
-    return _page("授权本机应用", body)
+    return _page(title, body)
 
 
 async def _form(request: Request) -> dict[str, str]:

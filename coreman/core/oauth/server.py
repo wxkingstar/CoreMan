@@ -58,6 +58,16 @@ REGISTER_PER_HOUR = 30
 # 客户端元数据文档：只取这么大、等这么久，不跟随重定向。
 DOCUMENT_MAX = 16_384
 DOCUMENT_TIMEOUT = 5.0
+# 单独放行的元数据文档客户端：client_id（元数据地址）逐字相等时，额外允许这些 https 回调，且回调还得
+# 写在取回的文档里。只按「这个 client_id + 这个回调」精确放行，不放开域名：动态注册和别的元数据文档
+# 照旧只能用本机回环回调。元数据地址和回调同属一个域名，只有该域名的主人能发布这份文档；
+# PKCE 照旧必填。
+PINNED_DOCUMENT_REDIRECTS: dict[str, frozenset[str]] = {
+    # Google Antigravity 托管回调（2026-12-02 核对元数据：公开客户端，只有这一个回调）
+    "https://antigravity.google/oauth/client-metadata.json": frozenset(
+        {"https://antigravity.google/oauth-callback"}
+    ),
+}
 _VERIFIER = re.compile(r"[A-Za-z0-9\-._~]{43,128}")
 _CHALLENGE = re.compile(r"[A-Za-z0-9\-_]{43}")
 
@@ -96,7 +106,14 @@ def _redirect_parts(uri: str) -> tuple[str, str, str] | None:
     return host.lower(), parts.path or "/", parts.query
 
 
+def pinned_redirect(client_id: str, uri: str) -> bool:
+    """`uri` 是不是 `client_id` 单独放行的托管回调（逐字相等）。"""
+    return uri in PINNED_DOCUMENT_REDIRECTS.get(client_id, ())
+
+
 def redirect_allowed(client: OAuthClient, uri: str) -> bool:
+    if pinned_redirect(client.client_id, uri):
+        return uri in client.redirect_uris
     presented = _redirect_parts(uri)
     return presented is not None and any(
         _redirect_parts(registered) == presented for registered in client.redirect_uris
@@ -184,7 +201,8 @@ async def fetch_client_document(client_id: str) -> Any:
 async def sync_metadata_client(
     session: AsyncSession, client_id: str, document: Any, ip: str | None
 ) -> OAuthClient:
-    """按刚取回的元数据文档登记或更新客户端。和动态注册一样只收公开客户端、本机回环回调。"""
+    """按刚取回的元数据文档登记或更新客户端。和动态注册一样只收公开客户端、本机回环回调；
+    PINNED_DOCUMENT_REDIRECTS 里的 client_id 另外可用它单独放行、且写在文档里的托管回调。"""
     if not isinstance(document, dict) or document.get("client_id") != client_id:
         raise OAuthError("invalid_client", "客户端元数据文档里的 client_id 与它的地址不一致")
     name = document.get("client_name")
@@ -193,7 +211,11 @@ async def sync_metadata_client(
         raise OAuthError("invalid_client", "客户端元数据文档缺少 client_name 或 redirect_uris")
     if document.get("token_endpoint_auth_method", "none") != "none":
         raise OAuthError("invalid_client", "只支持公开客户端（token_endpoint_auth_method=none）")
-    loopback = [u for u in dict.fromkeys(uris) if isinstance(u, str) and _redirect_parts(u)]
+    loopback = [
+        u
+        for u in dict.fromkeys(uris)
+        if isinstance(u, str) and (_redirect_parts(u) or pinned_redirect(client_id, u))
+    ]
     if not loopback:
         raise OAuthError(
             "invalid_client",
