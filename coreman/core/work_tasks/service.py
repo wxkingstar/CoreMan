@@ -236,6 +236,10 @@ def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, A
     )
 
 
+# 讨论结论确认卡（agent_tools.propose_plan）的背景开头：交回调度员时带上确认的是哪版结论。
+PLAN_BRIEF_PREFIX = "[问题]\n讨论结论："
+
+
 def can_answer(row: WorkTask, user: User) -> bool:
     """被问的人自己，或代表人、管理员代答。"""
     return bool(row.ask) and (

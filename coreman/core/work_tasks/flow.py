@@ -16,7 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import cards, execute, progress
-from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
+from coreman.core.work_tasks.service import PLAN_BRIEF_PREFIX, WorkTaskError, add_event, name_of
 
 DETAIL_LIMIT = 6000
 NOTE_LIMIT = 20000
@@ -76,6 +76,9 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
     lines = [f"### {child.code} {child.title}（{who}，{status}）", f"结果：{child.summary or '—'}"]
     if child.status == "waiting":
         lines.append(f"卡在：{(child.waiting_on or {}).get('human_text') or ''}")
+    if (child.brief or "").startswith(PLAN_BRIEF_PREFIX):
+        # 讨论结论确认：技术负责人确认的是这一版。
+        lines.append("确认的讨论结论与做法：\n" + child.brief.removeprefix("[问题]\n"))
     if child.digest:
         lines.append(f"记要：\n{child.digest}")
     if child.report:
@@ -98,6 +101,41 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         detail = json.dumps(last.agent_detail, ensure_ascii=False)[:DETAIL_LIMIT]
         lines.append(f"细节（{last.kind}）：{detail}")
     return "\n".join(lines)
+
+
+async def _answerer(
+    session: AsyncSession, parent: WorkTask, children: list[WorkTask]
+) -> User | None:
+    """代表人锁定的事（开发类任务群）：问的人答复后，以答复人的身份交回调度员推进。
+
+    答复人是在卡片上点的人（含代答的人），或调度员按群里的话记成完成时那件事在等的人。
+    这一批里只有一位不是代表人的答复人时以他的身份做；没有、或有好几位时仍以代表人的身份做
+    （别人的话要动手，由调度员请技术负责人确认）。
+    """
+    if not parent.principal_pinned:
+        return None
+    found: set[uuid.UUID] = set()
+    for child in children:
+        if child.status != "done" or child.assignee_user_id is None:
+            continue
+        last = await session.scalar(
+            select(WorkTaskEvent)
+            .where(
+                WorkTaskEvent.work_task_id == child.id,
+                WorkTaskEvent.kind.in_(("answer", "done", "delivered")),
+            )
+            .order_by(WorkTaskEvent.id.desc())
+            .limit(1)
+        )
+        if last is None:
+            continue
+        by = (last.agent_detail or {}).get("by") if last.kind == "answer" else None
+        found.add(uuid.UUID(by) if by else child.assignee_user_id)
+    others = found - {parent.principal_user_id}
+    if len(others) != 1:
+        return None
+    user = await session.get(User, others.pop())
+    return user if user is not None and user.status == "active" else None
 
 
 async def resume_parent(session: AsyncSession, parent_id: int, *, base_url: str) -> None:
@@ -125,6 +163,7 @@ async def resume_parent(session: AsyncSession, parent_id: int, *, base_url: str)
         :NOTE_LIMIT
     ]
     parent.waiting_on = None
+    as_user = await _answerer(session, parent, children)
     try:
         async with session.begin_nested():
             await execute.start(
@@ -134,6 +173,7 @@ async def resume_parent(session: AsyncSession, parent_id: int, *, base_url: str)
                 trigger="resume",
                 triggered_by={"children": [c.code for c in children]},
                 note=note,
+                as_user=as_user,
                 # 从群里发起的事：接着做的这一轮不往群里发消息，群里看那张进展卡（见 progress）。
                 silent=parent.requester_bot_id is not None or progress.group_root(parent),
             )

@@ -18,7 +18,14 @@ from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat.dispatch import LEAD_NOTE, is_lead, task_link, work_session_key
+from coreman.core.chat.dispatch import (
+    DISCUSSION,
+    DISCUSSION_NOTE,
+    LEAD_NOTE,
+    is_lead,
+    task_link,
+    work_session_key,
+)
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
@@ -79,6 +86,20 @@ _MISSING = re.compile(r"^(?:T-\d+\s*)?还缺[:：]\s*(.+)$")
 
 def code_of(session_key: str) -> str | None:
     return session_key[len(PREFIX) :] if session_key.startswith(PREFIX) else None
+
+
+def discussing(ctx: TaskContext) -> bool:
+    """任务群里的讨论汇总这一轮（平台排的，见 dispatch.DISCUSSION）。"""
+    return ctx.task.payload.get("work_mode") == DISCUSSION
+
+
+def acting_as(ctx: TaskContext) -> uuid.UUID | None:
+    """答复后平台以答复人的身份交回的那一轮：答复人（见 flow.resume_parent）。"""
+    raw = (ctx.task.payload.get("work_triggered_by") or {}).get("act_as")
+    try:
+        return uuid.UUID(str(raw)) if raw else None
+    except ValueError:
+        return None
 
 
 def principal_of(row: WorkTask) -> uuid.UUID | None:
@@ -148,8 +169,12 @@ async def resolve(
     reason = None
     if not bot.enabled:
         reason = "执行员工已停用"
-    elif speaker.user_id != principal_of(row):
-        # 和交出去时的代表人对不上（身份变了）：不替他办。
+    elif discussing(ctx):
+        # 讨论汇总：这一轮不以任何人的身份做事（开轮时不签发令牌、不挂业务系统和 MCP），
+        # 说话的是谁都交给调度员汇总。
+        pass
+    elif speaker.user_id != principal_of(row) and speaker.user_id != acting_as(ctx):
+        # 和交出去时的代表人对不上（身份变了）：不替他办。答复后以答复人身份交回的除外。
         reason = "代表人身份已变更，没有交给执行员工"
     elif allowed and speaker.user_id not in allowed:
         reason = "代表人不在执行员工的可用名单里"
@@ -435,8 +460,12 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             lines.append(f"这一轮是代表人看过后补充的话，按它接着做：{extra}")
         elif trigger == "patrol":
             lines.append(extra)
+        elif discussing(ctx):
+            lines.append(f"这一批群里的讨论：\n{extra}")
         else:
             lines.append(f"这一轮是补充：{extra}")
+    if discussing(ctx):
+        lines.append(DISCUSSION_NOTE)
     if ctx.task.payload.get("work_silent") and row.parent_id is None and progress.group_root(row):
         reply = (
             "怎么回复：这一轮是你等的事有了结果、接着往下安排，回复不会发到群里——"

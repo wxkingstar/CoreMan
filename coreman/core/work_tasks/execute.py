@@ -48,8 +48,12 @@ async def start(
     triggered_by: dict[str, Any],
     note: str = "",
     silent: bool = False,
+    as_user: User | None = None,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
+
+    `as_user`：这一轮以他的身份做，不以代表人（问的人答复后交回、以答复人身份推进时用，
+    见 flow.resume_parent）；代表人不变。
 
     回复发到哪：不出声的一轮不发；调度员交来的任务回到原群；其余发到代表人和它的私聊。
     代表人还没和它私聊过时也不出声：结果记在任务上，要他验收、回答时平台照常发卡片给他，
@@ -69,10 +73,13 @@ async def start(
     principal = await session.get(User, row.principal_user_id)
     if principal is None or principal.status != "active":
         raise WorkTaskError(409, f"{row.code} 的代表人已停用")
-    await usable_bot(session, bot.id, principal.id)
-    pid = await feishu_user_id(session, principal.id)
+    actor = as_user or principal
+    await usable_bot(session, bot.id, actor.id)
+    pid = await feishu_user_id(session, actor.id)
     if not pid:
-        raise WorkTaskError(409, f"{name_of(principal)}没有飞书身份，没法以他的身份去做")
+        raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
+    if as_user is not None:
+        triggered_by = {**triggered_by, "act_as": str(as_user.id), "act_as_name": name_of(as_user)}
     chat_type = "single"
     unreached = False
     if silent:
@@ -147,6 +154,8 @@ async def start(
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
+    if as_user is not None:
+        line += f"，以{name_of(as_user)}的身份做"
     add_event(
         session,
         row,
@@ -169,7 +178,7 @@ async def start(
         tasks.NewTask(
             bot_id=bot.id,
             kind="chat",
-            user_id=principal.id,
+            user_id=actor.id,
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
             dedupe_key=f"work:{row.id}:{event_id}",
