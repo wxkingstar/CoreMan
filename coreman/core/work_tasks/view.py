@@ -307,6 +307,8 @@ def _step_note(child: WorkTask, kind: str, asked: list[str], names: dict[str, st
         return str((child.waiting_on or {}).get("human_text") or "等人处理")
     if child.status == "review":
         return "等验收"
+    if child.status == "in_progress":
+        return f"{who}处理中"
     return f"等{who}接手"
 
 
@@ -397,7 +399,8 @@ async def overview(
         or waiting_human
         or row.status == "review"
         or (row.status == "waiting" and waiting.get("kind") == "human")
-        or (row.status == "todo" and (row.assignee_user_id or service.needs_drive(row)))
+        or progress.held_by_person(row)
+        or (row.status == "todo" and service.needs_drive(row))
     ):
         state = "need_human"
     else:

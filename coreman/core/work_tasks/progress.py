@@ -136,6 +136,11 @@ async def _latest(session: AsyncSession, child: WorkTask, now: datetime) -> str:
     return f"，{clip(event.human_text, 40)}（{clock(event.created_at, now)}）"
 
 
+def held_by_person(row: WorkTask) -> bool:
+    """在成员手里还没交付：等他接手，或他接了正在处理。这时没有 AI 员工在跑，算在等人。"""
+    return row.assignee_user_id is not None and row.status in ("todo", "in_progress")
+
+
 def step_kind(child: WorkTask, asked: list[str]) -> str:
     """一件子任务此刻算哪一类：done / cancelled / waiting_human（在等人）/ running。
 
@@ -147,7 +152,7 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
         return "waiting_human"
-    if child.status == "todo" and child.assignee_user_id:
+    if held_by_person(child):
         return "waiting_human"
     return "running"
 
@@ -196,6 +201,9 @@ async def _line_text(
         return clip(f"🟡 {head}，等验收", LINE_MAX)
     if child.status == "todo" and child.assignee_user_id:
         return clip(f"🟡 等 **{who}** 接手：{child.title}", LINE_MAX)
+    if held_by_person(child):
+        text = clip(f"🟡 **{who}** 处理中：{child.title}", LINE_MAX)
+        return f"{text} · {since} 开始"
     return f"{clip(f'⏳ {head}', LINE_MAX)} · {since} 开始{await _latest(session, child, now)}"
 
 
@@ -461,7 +469,12 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         state, template = (f"已完成，还有 {len(left)} 件事要人处理" if left else "已完成"), "green"
     elif root.status == "cancelled":
         state, template = "已取消", "grey"
-    elif need or private or any(kind == "waiting_human" for _, kind in step_states):
+    elif (
+        need
+        or private
+        or held_by_person(root)
+        or any(kind == "waiting_human" for _, kind in step_states)
+    ):
         state, template = "等人处理", "orange"
     else:
         state, template = "进行中", "blue"
