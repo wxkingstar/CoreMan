@@ -80,6 +80,11 @@ async def _root(session: AsyncSession, row: WorkTask) -> WorkTask | None:
     return await session.get(WorkTask, row.root_id) if row.root_id else None
 
 
+def _led(root: WorkTask) -> bool:
+    """调度员自己牵头的事（执行人就是调度员）。"""
+    return root.dispatcher_bot_id is not None and root.assignee_bot_id == root.dispatcher_bot_id
+
+
 def group_root(root: WorkTask | None) -> bool:
     """这件事是不是从群里发起、由调度员交接出来的：进展卡和提问卡都发在那个群里。"""
     return (
@@ -362,7 +367,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             .order_by(WorkTask.id)
         )
     )
-    if not children:
+    if not children and (root.assignee_bot_id is None or _led(root)):
         return None
     bot_id = sender_id(root)
     now = datetime.now(UTC)
@@ -389,6 +394,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         else:
             doing.append(text)
     closed = root.status in ("done", "cancelled")
+    if not children and root.status in ("todo", "in_progress"):
+        # 一位员工直接办的事（没有拆步骤）：一行写谁在办。
+        doing.append(f"⏳ {await _who(session, root)} 在处理")
     plan = [] if closed else await plan_steps(session, root, {c.title for c in children})
     steps_total += len(plan)
 
@@ -659,6 +667,13 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         )
 
     if current is None:
+        if not await session.scalar(
+            select(WorkTask.id).where(WorkTask.parent_id == root.id).limit(1)
+        ):
+            # 一位员工直接办的事：顺利办完的不发卡（回复里就有结果），停下来等人时才发，
+            # 之后原地更新到办完。
+            if root.status != "waiting":
+                return
         await post(_key(root))
         return
     # 锁住再重读：网关发送时锁着这一行，发完才写进消息 id、改成已发出。不锁就可能按发送前的
