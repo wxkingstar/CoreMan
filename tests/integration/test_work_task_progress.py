@@ -920,3 +920,28 @@ async def test_a_led_goal_cannot_be_delivered_while_a_question_is_still_open(db_
     assert refused["error"] == "invalid_arguments"
     assert f"还有 1 个问题在等人回答（{asked['code']}）" in refused["message"]
     assert "wait_for" in refused["message"]
+
+
+async def test_a_step_a_person_took_over_waits_on_that_person(db_session):
+    """成员接手后状态是 in_progress，但没有 AI 员工在跑：两边页面都算在等人，不写「进行中」。"""
+    lead, helper, alice, root = await _setup(db_session)
+    made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "开通测试权限"))
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    child.assignee_bot_id, child.assignee_user_id = None, alice.id
+    child.status, child.claimed_at = "in_progress", datetime.now(UTC)
+    await db_session.commit()
+
+    own = (await view.detail(db_session, child, alice))["overview"]
+    assert own["state"] == "need_human"
+    seen = (await view.detail(db_session, root, alice))["overview"]
+    assert seen["state"] == "need_human"
+    (doing,) = seen["doing"]
+    assert (doing["code"], doing["kind"], doing["note"]) == (
+        made["code"],
+        "waiting_human",
+        "alice处理中",
+    )
+
+    text, kind = await progress._line(db_session, child, [], datetime.now(UTC))
+    assert kind == "waiting_human"
+    assert text.startswith("🟡 **alice** 处理中：开通测试权限 · ")
