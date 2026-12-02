@@ -68,13 +68,19 @@ class StreamWriter:
         if not text.lstrip("\n").startswith(_TOOL_ECHO):
             self._touch("思考")
 
-    def add_tool(self, name: str, summary: str = "", command: str = "") -> None:
+    def add_tool(
+        self, name: str, summary: str = "", command: str = "", *, background: bool = False
+    ) -> None:
         activity, line = liveness.tool_activity(
-            name, self.ctx.redact(summary) or "", self.ctx.redact(command) or "", _now()
+            name,
+            self.ctx.redact(summary) or "",
+            self.ctx.redact(command) or "",
+            _now(),
+            background=background,
         )
         self.activity = activity
         until = liveness.parse_time(activity.get("until"))
-        if until is not None and liveness.tool_wait(name) is not None:
+        if until is not None and (background or liveness.tool_wait(name) is not None):
             self.waiting_until = max(until, self.waiting_until or until)
         self.thinking.add_tool_call(name, line)
         self.boundaries.append(len(self.pending_text))

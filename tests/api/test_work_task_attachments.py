@@ -242,3 +242,79 @@ async def test_attachments_are_kept_90_days_after_the_task_closes(
     await db_session.refresh(stored)
     assert stored.expires_at > datetime.now(UTC) + timedelta(days=3000)
     assert await db_session.scalar(select(WorkTaskAttachment.id)) == added.id
+
+
+async def test_uploader_or_task_manager_can_delete_and_others_cannot(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    row = await _task(db_session)
+    task_id, path = row.id, f"/api/admin/work-tasks/{row.code}/attachments"
+    await login_as(client, db_session, role="member", display_name="王五")
+    added = (await client.post(path, files={"file": ("a.txt", b"aaa", "text/plain")})).json()
+    attachment_id = added["data"]["id"]
+    kept = (await client.post(path, files={"file": ("b.txt", b"bbb", "text/plain")})).json()
+    assert [a["can_delete"] for a in (await client.get(path)).json()["data"]] == [True, True]
+
+    found = await db_session.get(WorkTaskAttachment, attachment_id)
+    assert found is not None
+    stored_id = found.object_id
+    gone = await client.delete(f"{path}/{attachment_id}")
+    assert gone.status_code == 200, gone.text
+    assert [a["filename"] for a in (await client.get(path)).json()["data"]] == ["b.txt"]
+    assert (await client.get(f"{path}/{attachment_id}/download")).status_code == 404
+    assert (await client.delete(f"{path}/{attachment_id}")).status_code == 404
+    db_session.expire_all()
+    stored = await db_session.get(StoredObject, stored_id)
+    assert stored is not None and stored.expires_at <= datetime.now(UTC)
+    texts = list(
+        await db_session.scalars(
+            select(WorkTaskEvent.human_text).where(WorkTaskEvent.work_task_id == task_id)
+        )
+    )
+    assert "删了附件：a.txt" in texts
+
+    # 删掉后同样的内容可以再传。
+    again = await client.post(path, files={"file": ("a.txt", b"aaa", "text/plain")})
+    assert again.status_code == 200 and again.json()["data"]["id"] != attachment_id
+
+    # 不是上传的人、也管不了这件事：看得到但删不了。
+    await login_as(client, db_session, role="member", display_name="赵六")
+    assert [a["can_delete"] for a in (await client.get(path)).json()["data"]] == [False, False]
+    denied = await client.delete(f"{path}/{kept['data']['id']}")
+    assert denied.status_code == 403
+
+
+async def test_deleted_group_file_is_not_collected_again(
+    app: FastAPI, db_engine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.db.models import User
+
+    row = await _task(db_session)
+    now = datetime.now(UTC)
+    trigger = _event(row.assignee_bot_id, "om_x", "u1", now, [_file("om_x", "fk_x", "错发.pdf")])
+    db_session.add(trigger)
+    await db_session.commit()
+
+    async def fake_download(bot, cipher, item):  # type: ignore[no-untyped-def]
+        return b"oops", "application/pdf", item.filename
+
+    monkeypatch.setattr(attachments, "_download", fake_download)
+    factory = async_sessionmaker(db_engine, expire_on_commit=False)
+    args = dict(code=row.code, event_id=trigger.id)
+
+    async def collect() -> int:
+        return await attachments.collect(
+            factory, lambda: app.state.settings, app.state.cipher, **args
+        )
+
+    assert await collect() == 1
+
+    admin = User(login_name="boss", display_name="老板", role="platform_admin")
+    db_session.add(admin)
+    await db_session.flush()
+    (found,) = await attachments.listed(db_session, row.id)
+    await attachments.remove(db_session, row, found, admin, now)
+    await db_session.commit()
+
+    assert await collect() == 0
+    assert await attachments.listed(db_session, row.id) == []

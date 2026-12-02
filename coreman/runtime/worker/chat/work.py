@@ -21,6 +21,7 @@ from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import LEAD_NOTE, is_lead, task_link, work_session_key
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     BackgroundRun,
     Bot,
     BotAllowedUser,
@@ -34,7 +35,15 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.prompting.system_prompt import Speaker
-from coreman.core.work_tasks import attachments, cards, flow, group_manage, progress, service
+from coreman.core.work_tasks import (
+    attachments,
+    cards,
+    delivery,
+    flow,
+    group_manage,
+    progress,
+    service,
+)
 from coreman.core.work_tasks.service import name_of, to_review
 from coreman.runtime.worker.chat.inbound import joined_text, message_type_of
 from coreman.runtime.worker.chat.models import Intake, Verdict
@@ -56,6 +65,7 @@ HISTORY_KINDS = (
     "accept_accept",
     "accept_decline",
     "review_reject",
+    "review_other",
     "reopened",
     "updated",
     "rerun",
@@ -435,7 +445,12 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     extra = str(ctx.task.payload.get("work_note") or "")
     if extra:
         trigger = ctx.task.payload.get("work_trigger")
-        if trigger == "rerun":
+        if trigger == "remark":
+            lines.append(
+                f"这一轮是验收人看过交付后写的话（没有选通过或退回）：{extra}\n"
+                "按这句话处理：要改的改，要解释的在回复里说清楚；处理完再交付。"
+            )
+        elif trigger == "rerun":
             lines.append(f"这一轮是验收没通过、交回给你重做。退回理由：{extra}")
         elif trigger == "resume":
             lines.append(
@@ -741,6 +756,44 @@ BACKGROUND_ENDINGS = {
 }
 
 
+async def _lead_continues(
+    session: AsyncSession,
+    row: WorkTask,
+    run: WorkTaskRun | None,
+    first: str,
+    now: datetime,
+    base_url: str,
+) -> str | None:
+    """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回），没有就停在
+    进行中，巡检过一阵会叫醒它。"""
+    open_codes = list(
+        await session.scalars(
+            select(WorkTask.code)
+            .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+            .order_by(WorkTask.id)
+        )
+    )
+    before_ask, before_status = row.ask, row.status
+    row.updated_at, row.closed_at = now, None
+    if open_codes:
+        row.status = "waiting"
+        row.waiting_on = {"kind": "task", "codes": open_codes, "wake_on": "any"}
+    else:
+        row.status, row.waiting_on = "in_progress", None
+    if run is not None:
+        run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        actor_id=None,
+        base_url=base_url,
+    )
+    return await state_line(session, row)
+
+
 async def settle_turn(
     session: AsyncSession,
     *,
@@ -810,6 +863,22 @@ async def settle_turn(
     missing = str((submitted.agent_detail or {}).get("missing") or "") if submitted else ""
     if not missing and (found := _MISSING.match(first)):
         missing = found.group(1).strip()
+    if (
+        is_lead(row)
+        and row.parent_id is None
+        and submitted is None
+        and reported is None
+        and not stuck
+        and not missing
+        and log_status == "success"
+        and (
+            not first.startswith(f"{row.code} 完成")
+            or (row.goal_kind == "development" and not delivery.released(row))
+        )
+    ):
+        # 牵头的调度员这一轮只是回了群里的话（例如有人问它为什么拉某人进群）、没用 submit_result：
+        # 不算交付，目标接着推进。开发类没上线时写了「完成」也不算（submit_result 同样拦）。
+        return await _lead_continues(session, row, run, first, now, base_url)
     if missing and log_status in ("success", "ask_user"):
         outcome, kind = "input", "need_confirm"
         first = f"还缺：{missing}"

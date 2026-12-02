@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from coreman.core.chat import background_runs, liveness
 from coreman.core.chat.busy_choice import BG_STOP, BG_WAIT, background_offer_card
 from coreman.core.chat.stream_stop import CONFIRMED, confirm_card
-from coreman.core.prompting.defaults import BACKGROUND_TASKS_RULE
+from coreman.core.prompting.defaults import BACKGROUND_TASKS_RULE, CODEX_COMMANDS_RULE
 from coreman.core.prompting.system_prompt import build_system_prompt
 from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.sse import (
@@ -188,3 +188,10 @@ def test_prompt_rules_only_when_the_node_supports_background_sessions() -> None:
     assert BACKGROUND_TASKS_RULE in _prompt(background_tasks=True)
     assert BACKGROUND_TASKS_RULE not in _prompt()
     assert BACKGROUND_TASKS_RULE not in _prompt(backend="codex", background_tasks=True)
+
+
+def test_codex_is_told_that_commands_end_with_the_turn() -> None:
+    """codex exec 退出时还在跑的命令一并被杀：只对 Codex 说，别的后端不受影响。"""
+    assert CODEX_COMMANDS_RULE in _prompt(backend="codex")
+    for backend in ("claude", "opencode", "antigravity"):
+        assert CODEX_COMMANDS_RULE not in _prompt(backend=backend)

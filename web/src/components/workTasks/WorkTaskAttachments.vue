@@ -1,12 +1,13 @@
 <!--
   任务附件：群里发给这件事的文件、在这里上传的，做这件事的 AI 员工随时能取。
   每个文件标出类型（左侧色块写扩展名，下面写类型名）；整块都能拖文件进来上传，一次可多个。
+  上传的人和能管这件事的人可以删（后端给 can_delete）。
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { ElMessage } from 'element-plus'
-import { Loading, UploadFilled } from '@element-plus/icons-vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Delete, Loading, UploadFilled } from '@element-plus/icons-vue'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
 import { formatBytes, formatClock } from '@/utils/format'
 
@@ -15,6 +16,7 @@ const { t } = useI18n()
 const items = ref<WorkTaskAttachment[]>([])
 const queue = ref<{ key: number; name: string; size: number }[]>([])
 const dragging = ref(false)
+const removing = ref<number | null>(null)
 const picker = ref<HTMLInputElement | null>(null)
 let depth = 0
 let seq = 0
@@ -89,6 +91,28 @@ async function upload(list: File[]): Promise<void> {
   if (ok) {
     ElMessage.success(ok > 1 ? t('workTasks.attachments.uploadedMany', { n: ok }) : t('workTasks.attachments.uploaded'))
     await load()
+  }
+}
+
+async function remove(item: WorkTaskAttachment): Promise<void> {
+  try {
+    await ElMessageBox.confirm(
+      t('workTasks.attachments.deleteConfirm', { name: item.filename }),
+      t('workTasks.attachments.deleteTitle'),
+      { type: 'warning', confirmButtonText: t('workTasks.attachments.delete'), cancelButtonText: t('common.cancel') },
+    )
+  } catch {
+    return
+  }
+  removing.value = item.id
+  try {
+    await workTasks.deleteAttachment(props.code, item.id)
+    items.value = items.value.filter((x) => x.id !== item.id)
+    ElMessage.success(t('workTasks.attachments.deleted'))
+  } catch (err) {
+    ElMessage.error(err instanceof Error && err.message ? err.message : t('workTasks.attachments.deleteFailed'))
+  } finally {
+    removing.value = null
   }
 }
 
@@ -192,6 +216,19 @@ onMounted(load)
             <span v-if="item.added_at">{{ formatClock(item.added_at) }}</span>
           </span>
         </span>
+        <el-button
+          v-if="item.can_delete"
+          class="remove"
+          text
+          circle
+          size="small"
+          :icon="Delete"
+          :loading="removing === item.id"
+          :aria-label="t('workTasks.attachments.delete')"
+          :title="t('workTasks.attachments.delete')"
+          data-test="attachment-delete"
+          @click="remove(item)"
+        />
       </li>
       <li
         v-for="q in queue"
@@ -252,6 +289,8 @@ onMounted(load)
   border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color);
 }
 .file:hover { border-color: var(--el-border-color); }
+.remove { flex: none; color: var(--el-text-color-secondary); }
+.remove:hover, .remove:focus-visible { color: var(--el-color-danger); }
 .file.pending { opacity: .75; }
 .body { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .name {

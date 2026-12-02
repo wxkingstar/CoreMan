@@ -579,19 +579,16 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
         "[作废]",
         "[放宽]",
         "[该问别人]",
-        "〔其他答案〕",
+        "〔其他意见〕",
         "[提交]",
     ]
-    # 选项并排成一行，输入框和提交按钮也在同一行：不让一个问题把卡片撑出一屏。
-    rows = [
-        e
-        for e in moved.payload["card"]["body"]["elements"]
-        if e.get("tag") in ("column_set", "form")
-    ]
+    # 选项并排成一行，输入框和给「其他」的提交按钮在下一行，都在同一个表单里。
+    (form,) = [e for e in moved.payload["card"]["body"]["elements"] if e.get("tag") == "form"]
+    options, other = form["elements"]
     # 两个选项加一个「该问别人」。
-    assert [len(rows[0]["columns"]), rows[1]["elements"][0]["tag"]] == [3, "column_set"]
+    assert [len(options["columns"]), other["tag"]] == [3, "column_set"]
     # 输入框撑满自己那一格，不在和「提交」之间留一截空白。
-    entry = rows[1]["elements"][0]["columns"][0]["elements"][0]
+    entry = other["columns"][0]["elements"][0]
     assert entry["tag"] == "input" and entry["width"] == "fill"
     value = _buttons(moved)[0]["behaviors"][0]["value"]
     assert value["task_id"] == cards.card_task_id(root) == moved.payload["card"]["task_id"]
@@ -828,7 +825,8 @@ async def test_two_questions_on_one_card_keep_their_form_names_apart(db_session)
         if e.get("tag") in ("input", "button") and "name" in e
     ]
     forms = [e["name"] for e in card.payload["card"]["body"]["elements"] if e.get("tag") == "form"]
-    assert len(named) == 4 and len(set(named)) == 4 and len(set(forms)) == 2
+    # 每个问题：两个选项、「该问别人」、输入框、「提交」。
+    assert len(named) == 10 and len(set(named)) == 10 and len(set(forms)) == 2
     # 两个问题都是问同一个人：只在标题那一行点一次名，问题按顺序编号。
     texts = _blocks(card)
     assert texts[0] == "**现在要你定** <at id=ou_open_alice></at>"

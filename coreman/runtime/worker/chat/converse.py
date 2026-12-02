@@ -248,7 +248,7 @@ class ConverseStage(ChatStageBase):
                 summary=event.summary,
                 redact=ctx.redact,
             )
-            writer.add_tool(event.name, event.summary, event.command)
+            writer.add_tool(event.name, event.summary, event.command, background=event.background)
         elif isinstance(event, PlanUpdate):
             writer.set_plan(event.items)
         elif isinstance(event, RelayErrorEvent):

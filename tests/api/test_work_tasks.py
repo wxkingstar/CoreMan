@@ -293,14 +293,19 @@ async def test_person_to_person_accept_and_deliver(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "decline"}
     )
     assert bad.status_code == 422
-    # 选「其他」写一句话：记下来，问题还在。
+    # 选「其他」写一句话：记下来，问题还在；换了新编号、写明收到了什么（卡片重画、输入框清空）。
     other = await client.post(
         f"/api/admin/work-tasks/{code}/answer",
         json={"ask_id": ask["id"], "option": "other", "text": "明天再看可以吗"},
     )
-    assert other.json()["data"]["ask"]["id"] == ask["id"]
-    ok = await client.post(
+    renewed = other.json()["data"]["ask"]
+    assert renewed["id"] != ask["id"] and renewed["question"] == ask["question"]
+    stale = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "accept"}
+    )
+    assert stale.status_code == 409
+    ok = await client.post(
+        f"/api/admin/work-tasks/{code}/answer", json={"ask_id": renewed["id"], "option": "accept"}
     )
     assert ok.json()["data"]["status"] == "in_progress" and ok.json()["data"]["ask"] is None
     # 同一个问题再答一次（例如卡片上又点了）：已经变了。

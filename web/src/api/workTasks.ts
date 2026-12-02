@@ -124,6 +124,8 @@ export interface WorkTaskStats {
 /** 任务附件：群里发给这件事的、任务页上传的。 */
 export interface WorkTaskAttachment {
   id: number; filename: string; content_type: string; size: number; from: string; added_at: string | null
+  /** 当前用户能不能删：上传的人，或发起人、代表人、执行人、验收人、管理员。 */
+  can_delete?: boolean
 }
 const base = '/api/admin/work-tasks'
 const one = (code: string) => `${base}/${encodeURIComponent(code)}`
@@ -162,4 +164,5 @@ export const workTasks = {
     form.append('file', file)
     return call<WorkTaskAttachment>(http.post(`${one(code)}/attachments`, form))
   },
+  deleteAttachment: (code: string, id: number) => call<null>(http.delete(`${one(code)}/attachments/${id}`)),
 }

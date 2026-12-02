@@ -503,7 +503,7 @@ export default {
     eventTags: { created: '作成', handoff: '引き継ぎ', claimed: '担当', started: '着手', progress: '進捗', comment: 'コメント', asked: '質問', reminded: 'リマインド', answer: '回答', waiting: '待機', review: '確認待ち', delivered: '納品', done: '完了', stuck: '停滞', failed: 'エラー', dueSoon: '期限間近', overdue: '期限超過', reopened: '再開', cancelled: '取消', subtask: '分割' },
     mergeFirst: 'マージ前に確認：', mergePr: 'プルリクエスト', mergePreview: 'ブランチのテスト環境を開く', askContext: '背景：',
     report: '完全な報告', artifacts: '成果物',
-    attachments: { title: '添付ファイル', hint: 'グループでこのタスク宛てに送られたファイルと、ここでアップロードしたファイルです。担当の AI 社員はいつでも開けます。', upload: 'アップロード', uploaded: 'アップロードしました', uploadedMany: '{n} 件アップロードしました', uploading: 'アップロード中', failed: 'アップロードに失敗しました', fileFailed: '{name} のアップロードに失敗しました：{why}', drop: 'ここにファイルをドラッグ、またはクリックして選択', dropNow: '離すとアップロード', limit: '複数可、1 件 100MB まで、1 タスク 50 件まで', kinds: { image: '画像', pdf: 'PDF', doc: 'Word 文書', sheet: '表計算', slide: 'プレゼンテーション', archive: '圧縮ファイル', video: '動画', audio: '音声', code: 'コード / データ', text: 'テキスト', other: 'その他' } },
+    attachments: { title: '添付ファイル', hint: 'グループでこのタスク宛てに送られたファイルと、ここでアップロードしたファイルです。担当の AI 社員はいつでも開けます。', upload: 'アップロード', uploaded: 'アップロードしました', uploadedMany: '{n} 件アップロードしました', uploading: 'アップロード中', failed: 'アップロードに失敗しました', fileFailed: '{name} のアップロードに失敗しました：{why}', drop: 'ここにファイルをドラッグ、またはクリックして選択', dropNow: '離すとアップロード', limit: '複数可、1 件 100MB まで、1 タスク 50 件まで', delete: '削除', deleteTitle: '添付ファイルを削除', deleteConfirm: '「{name}」を削除しますか？削除すると AI 社員も開けなくなり、元に戻せません。', deleted: '削除しました', deleteFailed: '削除に失敗しました', kinds: { image: '画像', pdf: 'PDF', doc: 'Word 文書', sheet: '表計算', slide: 'プレゼンテーション', archive: '圧縮ファイル', video: '動画', audio: '音声', code: 'コード / データ', text: 'テキスト', other: 'その他' } },
     brief: '背景と要件', digest: 'タスク記録', decision: '振り分けの根拠',
     probability: '判断確率', dispatchRaw: 'ディスパッチャーの出力', recentMessages: '当時のグループメッセージ', detail: '詳細',
     notFound: 'タスクが見つかりません', unassigned: '未割り当て', empty: 'タスクはまだありません', nothingForMe: 'いま対応が必要なことはありません',
@@ -528,7 +528,7 @@ export default {
     confirmAssign: '確定', principal: '代理元', reviewer: '検収者', noReview: '検収なし', parent: '親タスク', children: 'サブタスク',
     commentPlaceholder: 'コメント：全員が見られ、担当の AI 社員にも渡されます', comment: 'コメント',
     runs: 'AI 社員の実行記録（{n} 回）', fullEvents: 'すべてのイベントと詳細',
-    triggers: { subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', web: 'Web から開始', followup: '続きの依頼', api: 'API' },
+    triggers: { subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', remark: '検収コメント後に再開', web: 'Web から開始', followup: '続きの依頼', api: 'API' },
     runStatuses: { running: '実行中', done: '納品済み', confirm: '確認待ち', failed: '行き詰まり', cancelled: 'キャンセル', waiting: 'サブタスク待ち' },
     overview: {
       states: { need_human: '人の対応待ち', running: '進行中', todo: '未着手', done: '完了', cancelled: 'キャンセル済み', shadow: '試運転' },

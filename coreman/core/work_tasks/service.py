@@ -504,6 +504,8 @@ class Answered:
 
     rerun_note: str | None = None
     resume_note: str | None = None
+    # 验收时没选通过也没选退回、写了自己的话：交回 AI 员工按这句处理后再交付。
+    remark_note: str | None = None
 
 
 async def answer(
@@ -576,9 +578,18 @@ async def answer(
         line = f"{who}：交给{name_of(person)}处理" + (f"，{text}" if text else "")
         human_event(session, row, user, "pick", line, {**detail, "handler": str(person.id)})
         return result
+    if option == OTHER and kind == "review" and row.assignee_bot_id is not None:
+        # AI 员工交付的事验收时写了自己的话：交回它按这句处理，处理完再交付验收。
+        row.ask, row.closed_at, row.waiting_on = None, None, None
+        row.status = "todo"
+        result.remark_note = f"{who}：{text}"
+        human_event(session, row, user, "review_other", line, detail)
+        return result
     if option == OTHER:
         # 平台的选择题里选「其他」：当作写一句话回给对方，问题还留着，之后照样可以选。
+        # 换一个新编号、在卡上写明收到了什么：卡片重画，输入框清空，不像还没提交。
         human_event(session, row, user, "answer", line, detail)
+        row.ask = {**ask, "id": uuid.uuid4().hex, "noted": clip(f"{who}：{text}", SUMMARY_MAX)}
         if kind == "accept" and row.requester_bot_id is not None and row.parent_id is not None:
             # AI 员工派给他的事：他写了自己的话（例如直接给了要的东西），算有了结果，交回
             # 派活的员工判断解决没有（平台在收尾时交回上级）。问题还留着，他之后照样可以接。
