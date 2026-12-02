@@ -2,6 +2,7 @@
   任务附件：群里发给这件事的文件、在这里上传的，做这件事的 AI 员工随时能取。
   每个文件标出类型（左侧色块写扩展名，下面写类型名）；整块都能拖文件进来上传，一次可多个。
   上传的人和能管这件事的人可以删（后端给 can_delete）。
+  图片、PDF、文本、音视频点文件名在页面上全屏预览，其他类型点了直接下载。
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
@@ -10,6 +11,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Loading, UploadFilled } from '@element-plus/icons-vue'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
 import { formatBytes, formatClock } from '@/utils/format'
+import WorkTaskAttachmentPreview, { type PreviewKind } from './WorkTaskAttachmentPreview.vue'
 
 const props = defineProps<{ code: string }>()
 const { t } = useI18n()
@@ -61,7 +63,46 @@ function badge(name: string, mime = ''): string {
   return kind(name, mime) === 'other' ? 'FILE' : t(`workTasks.attachments.kinds.${kind(name, mime)}`)
 }
 
-const files = computed(() => items.value.map((item) => ({ ...item, kind: kind(item.filename, item.content_type) })))
+/** 浏览器能直接显示的才预览；表格里只有 CSV/TSV 是纯文本。 */
+function previewKind(name: string, k: Kind): PreviewKind | null {
+  if (k === 'image' || k === 'pdf' || k === 'video' || k === 'audio') return k
+  if (k === 'text' || k === 'code') return 'text'
+  if (k === 'sheet' && ['csv', 'tsv'].includes(ext(name))) return 'text'
+  return null
+}
+
+const MIME: Record<string, string> = {
+  jpg: 'image/jpeg', svg: 'image/svg+xml', ico: 'image/x-icon', mov: 'video/quicktime', mkv: 'video/x-matroska',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', opus: 'audio/ogg',
+}
+
+/** 下载接口统一回 octet-stream，按类型补回真实类型（SVG、PDF 靠它才能显示）。 */
+function mimeOf(name: string, mime: string, k: PreviewKind): string {
+  if (k === 'pdf') return 'application/pdf'
+  if (k === 'text') return 'text/plain'
+  const m = mime.toLowerCase()
+  if (m.startsWith(`${k}/`)) return m
+  const e = ext(name)
+  return MIME[e] ?? `${k}/${e}`
+}
+
+const files = computed(() => items.value.map((item) => {
+  const k = kind(item.filename, item.content_type)
+  return { ...item, kind: k, preview: previewKind(item.filename, k) }
+}))
+const previewing = ref<{ url: string; filename: string; kind: PreviewKind; mime: string } | null>(null)
+
+/** 能预览的点了在页面上打开；按着 Cmd/Ctrl/Shift 点照旧走浏览器（新标签下载）。 */
+function open(event: MouseEvent, item: WorkTaskAttachment & { preview: PreviewKind | null }): void {
+  if (!item.preview || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
+  event.preventDefault()
+  previewing.value = {
+    url: workTasks.attachmentUrl(props.code, item.id),
+    filename: item.filename,
+    kind: item.preview,
+    mime: mimeOf(item.filename, item.content_type, item.preview),
+  }
+}
 const busy = computed(() => queue.value.length > 0)
 
 async function load(): Promise<void> {
@@ -208,6 +249,8 @@ onMounted(load)
             :href="workTasks.attachmentUrl(code, item.id)"
             :title="item.filename"
             rel="noopener noreferrer"
+            data-test="attachment-name"
+            @click="open($event, item)"
           >{{ item.filename }}</a>
           <span class="meta">
             <span data-test="attachment-kind">{{ t(`workTasks.attachments.kinds.${item.kind}`) }}</span>
@@ -265,6 +308,12 @@ onMounted(load)
         <span class="limit">{{ t('workTasks.attachments.limit') }}</span>
       </span>
     </button>
+
+    <WorkTaskAttachmentPreview
+      v-if="previewing"
+      v-bind="previewing"
+      @close="previewing = null"
+    />
   </div>
 </template>
 

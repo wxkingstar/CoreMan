@@ -10,6 +10,8 @@ const api = vi.hoisted(() => ({
   attachmentUrl: (code: string, id: number) => `/api/admin/work-tasks/${code}/attachments/${id}/download`,
 }))
 vi.mock('@/api/workTasks', () => ({ workTasks: api }))
+const httpGet = vi.hoisted(() => vi.fn())
+vi.mock('@/api/client', () => ({ http: { get: httpGet } }))
 
 import WorkTaskAttachments from '@/components/workTasks/WorkTaskAttachments.vue'
 
@@ -123,6 +125,64 @@ describe('WorkTaskAttachments', () => {
     expect(api.deleteAttachment).not.toHaveBeenCalled()
     expect(wrapper.findAll('[data-test="attachment-item"]')).toHaveLength(1)
     confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('图片点文件名全屏预览，Esc 关闭', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 7, filename: '截图.png', content_type: 'application/octet-stream', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockResolvedValue({ data: new Blob(['png']) })
+    const created = vi.fn(() => 'blob:preview')
+    const revoked = vi.fn()
+    Object.assign(URL, { createObjectURL: created, revokeObjectURL: revoked })
+    const wrapper = mountIt()
+    await flushPromises()
+    await wrapper.find('[data-test="attachment-name"]').trigger('click')
+    await flushPromises()
+    expect(httpGet).toHaveBeenCalledWith('/api/admin/work-tasks/T-1/attachments/7/download', expect.objectContaining({ responseType: 'blob' }))
+    expect((created.mock.calls[0] as unknown as [Blob])[0].type).toBe('image/png')
+    const img = document.querySelector('[data-test="attachment-preview-image"]') as HTMLImageElement
+    expect(img.getAttribute('src')).toBe('blob:preview')
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+    await flushPromises()
+    expect(document.querySelector('[data-test="attachment-preview"]')).toBeNull()
+    expect(revoked).toHaveBeenCalledWith('blob:preview')
+    wrapper.unmount()
+  })
+
+  it('文本按纯文本显示，点关闭按钮关掉', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 8, filename: 'notes.md', content_type: 'text/markdown', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockResolvedValue({ data: '<b>hi</b>' })
+    const wrapper = mountIt()
+    await flushPromises()
+    await wrapper.find('[data-test="attachment-name"]').trigger('click')
+    await flushPromises()
+    const pre = document.querySelector('[data-test="attachment-preview-text"]') as HTMLElement
+    expect(pre.textContent).toBe('<b>hi</b>')
+    expect(pre.querySelector('b')).toBeNull()
+    ;(document.querySelector('[data-test="attachment-preview-close"]') as HTMLElement).click()
+    await flushPromises()
+    expect(document.querySelector('[data-test="attachment-preview"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('不能预览的类型照旧下载', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 9, filename: '报表.xlsx', content_type: '', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockReset()
+    const wrapper = mountIt()
+    await flushPromises()
+    const link = wrapper.find('[data-test="attachment-name"]')
+    const event = new MouseEvent('click', { cancelable: true, bubbles: true })
+    link.element.dispatchEvent(event)
+    await flushPromises()
+    expect(event.defaultPrevented).toBe(false)
+    expect(httpGet).not.toHaveBeenCalled()
+    expect(document.querySelector('[data-test="attachment-preview"]')).toBeNull()
     wrapper.unmount()
   })
 })
