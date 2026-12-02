@@ -49,6 +49,7 @@ describe('LoginView', () => {
   beforeEach(() => {
     setActivePinia(createPinia())
     localStorage.clear()
+    sessionStorage.clear()
     vi.mocked(authApi.feishuQr).mockResolvedValue({ goto: FEISHU_GOTO })
     vi.mocked(authApi.wecomQr).mockResolvedValue({
       appid: 'ww1', agentid: '1000002', redirect_uri: 'https://example.com/api/auth/wecom/callback', state: 'w1',
@@ -139,10 +140,41 @@ describe('LoginView', () => {
     vi.unstubAllGlobals()
   })
 
+  it('goes straight to SSO when it is the only sign-in method left', async () => {
+    const assign = vi.fn()
+    vi.stubGlobal('location', { ...window.location, assign })
+    vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, password: false, oidc: '统一登录' })
+    const router = makeRouter()
+    await router.push('/login?redirect=%2Fbots')
+    const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(assign).toHaveBeenCalledWith('/api/auth/oidc/start?redirect=%2Fbots')
+    expect(wrapper.find('[data-test="sso-only"]').exists()).toBe(false)
+    vi.unstubAllGlobals()
+  })
+
+  it('stays on the SSO card right after a redirect, after logout, or with an error', async () => {
+    const assign = vi.fn()
+    vi.stubGlobal('location', { ...window.location, assign })
+    for (const path of ['/login', '/login?logout=1', '/login?error=oidc_error']) {
+      sessionStorage.clear()
+      if (path === '/login') sessionStorage.setItem('coreman.oidcRedirectAt', String(Date.now()))
+      vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, password: false, oidc: '统一登录' })
+      const router = makeRouter()
+      await router.push(path)
+      const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
+      await flushPromises()
+      expect(wrapper.find('[data-test="sso-only"]').exists()).toBe(true)
+      wrapper.unmount()
+    }
+    expect(assign).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
   it('shows a single SSO card when it is the only sign-in method left', async () => {
     vi.mocked(authApi.providers).mockResolvedValueOnce({ wecom: false, feishu: false, password: false, oidc: '统一登录' })
     const router = makeRouter()
-    await router.push('/login')
+    await router.push('/login?logout=1')
     const wrapper = mount(LoginView, { global: { plugins: [ElementPlus, i18n, router] } })
     await flushPromises()
     expect(wrapper.find('[data-test="sso-only"]').exists()).toBe(true)

@@ -77,7 +77,8 @@ const activePath = computed(() => route.path.startsWith('/bots/') ? '/bots' : ro
 const title = computed(() => t('menu.' + (MENU.find(item => item.path === activePath.value)?.key ?? 'home')))
 watch(() => route.path, () => { mobileOpen.value = false })
 function toggleDark() { dark.value = !dark.value; document.documentElement.classList.toggle('dark', dark.value); try { localStorage.setItem('coreman.dark', dark.value ? '1' : '0') } catch { /* unavailable storage */ } }
-async function logout() { await auth.logout(); await router.push({ name: 'login' }) }
+// 带 logout 标记：只剩统一登录时登录页会自动跳 SSO，退出后不能被静默登录回去。
+async function logout() { await auth.logout(); await router.push({ name: 'login', query: { logout: '1' } }) }
 </script>
 <template>
   <el-container class="layout">
