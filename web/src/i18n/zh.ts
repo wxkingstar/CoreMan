@@ -526,7 +526,7 @@ export default {
     confirmAssign: '确定', principal: '代表人', reviewer: '验收人', noReview: '不验收', parent: '父任务', children: '子任务',
     commentPlaceholder: '写评论：所有人都能看到，也会带给接手的 AI 员工', comment: '评论',
     runs: 'AI 员工运行记录（{n} 轮）', fullEvents: '完整事件与细节',
-    triggers: { subtask: '上级派的子任务', resume: '子任务有结果后接着做', comment: '补充后接着做', handoff: '别的员工转交', dispatch: '调度员交接', chat: '对话里叫它开工', cron: '定时领取', rerun: '退回重做', web: '网页开工', followup: '接着找它', api: '接口发起' },
+    triggers: { subtask: '上级派的子任务', resume: '子任务有结果后接着做', comment: '补充后接着做', handoff: '别的员工转交', dispatch: '调度员交接', chat: '对话里叫它开工', cron: '定时领取', rerun: '退回重做', remark: '验收意见后接着做', web: '网页开工', followup: '接着找它', api: '接口发起' },
     runStatuses: { running: '运行中', done: '已交付', confirm: '等确认', failed: '卡住了', cancelled: '已取消', waiting: '等子任务' },
     overview: {
       states: { need_human: '等人处理', running: '进行中', todo: '待开始', done: '已完成', cancelled: '已取消', shadow: '试运行' },

@@ -484,7 +484,7 @@ const en = {
     confirmAssign: 'Confirm', principal: 'Acting for', reviewer: 'Reviewer', noReview: 'No review', parent: 'Parent', children: 'Subtasks',
     commentPlaceholder: 'Comment: visible to everyone and passed to the AI employee working on it', comment: 'Comment',
     runs: 'AI employee runs ({n})', fullEvents: 'All events and details',
-    triggers: { subtask: 'Subtask from another employee', resume: 'Resumed with subtask results', comment: 'Resumed after a comment', handoff: 'Handed over', dispatch: 'Dispatcher handoff', chat: 'Told to start in chat', cron: 'Scheduled claim', rerun: 'Sent back to redo', web: 'Started from the web', followup: 'Follow-up', api: 'API' },
+    triggers: { subtask: 'Subtask from another employee', resume: 'Resumed with subtask results', comment: 'Resumed after a comment', handoff: 'Handed over', dispatch: 'Dispatcher handoff', chat: 'Told to start in chat', cron: 'Scheduled claim', rerun: 'Sent back to redo', remark: 'Resumed after review feedback', web: 'Started from the web', followup: 'Follow-up', api: 'API' },
     runStatuses: { running: 'Running', done: 'Delivered', confirm: 'Needs confirmation', failed: 'Stuck', cancelled: 'Cancelled', waiting: 'Waiting on subtasks' },
     overview: {
       states: { need_human: 'Waiting on people', running: 'In progress', todo: 'Not started', done: 'Done', cancelled: 'Cancelled', shadow: 'Dry run' },

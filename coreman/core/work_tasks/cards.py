@@ -128,7 +128,8 @@ def ask_elements(
 ) -> list[dict[str, Any]]:
     """一个问题的那几块：点名、问题、为什么问他、选项按钮，以及带输入框的表单。
 
-    要写理由的选项和「其他」放进表单，和输入框一起提交。`mention` 是开头点名的那一行，
+    有输入框时选项按钮和输入框放进同一个表单：选项并排，输入框旁边是给「其他」的「提交」，
+    退回、拒绝的理由也写在这个输入框里。`mention` 是开头点名的那一行，
     `number` 是一张卡上有几个问题时这是第几个，`allowed` 是能回答的人的飞书 user_id
     （发在群里时才有），`on` 见 `_button`。
     """
@@ -147,46 +148,59 @@ def ask_elements(
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>背景：{ask['context']}</font>"}
         )
-    plain = [o for o in ask["options"] if o["key"] not in NEEDS_TEXT]
+    if ask.get("noted"):
+        # 选「其他」写过的话：问题还在，写明已经收到了什么，输入框随新卡清空。
+        # 人写的话只放进纯文本，不当 markdown 解析。
+        elements.append(
+            {
+                "tag": "div",
+                "text": {
+                    "tag": "plain_text",
+                    "content": f"已收到：{ask['noted']}",
+                    "text_color": "grey",
+                },
+            }
+        )
     texted = [o for o in ask["options"] if o["key"] in NEEDS_TEXT]
-    buttons = [
-        _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
-        for i, option in enumerate(plain)
-    ]
-    elements += _option_rows(buttons)
-    # 只有它一个时就是输入框旁边的「提交」；和「退回」「拒绝」并排时还叫「其他」，免得分不清。
-    other = [{"key": OTHER, "label": "其他" if texted else "提交"}] if ask.get("other") else []
-    # 输入框和提交按钮的名字在整张卡里不能重复（飞书会拒收整张卡）：一张进展卡上可能同时
-    # 画着几个问题，名字带上问题所在任务的 id。
-    submits = [
-        {
-            **_button(row, ask["id"], o["key"], o["label"], False, allowed, on),
-            "name": f"{o['key']}_{row.id}",
+    if not texted and not ask.get("other"):
+        buttons = [
+            _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
+            for i, option in enumerate(ask["options"])
+        ]
+        return elements + _option_rows(buttons)
+
+    def submit(key: str, label: str, primary: bool) -> dict[str, Any]:
+        # 输入框和按钮的名字在整张卡里不能重复（飞书会拒收整张卡）：一张进展卡上可能同时
+        # 画着几个问题，名字带上问题所在任务的 id。
+        return {
+            **_button(row, ask["id"], key, label, primary, allowed, on),
+            "name": f"{key}_{row.id}",
             "form_action_type": "submit",
         }
-        for o in [*texted, *other]
-    ]
-    if submits:
-        entry: dict[str, Any] = {
-            "tag": "input",
-            "name": text_field(row),
-            "max_length": TEXT_MAX,
-            # 撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。
-            "width": "fill",
-            "placeholder": {
-                "tag": "plain_text",
-                # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
-                "content": "写一句理由，或你自己的答案" if texted else "其他答案",
-            },
-        }
-        # 只有「其他」时输入框和提交按钮放同一行；还有要写理由的选项（退回、拒绝）时，
-        # 输入框一行、几个按钮并排一行。
-        body = (
-            [_side_by_side([entry, submits[0]], weights=[3, 1])]
-            if len(submits) == 1
-            else [entry, _side_by_side(submits, narrow="bisect")]
-        )
-        elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
+
+    # 选项（通过、退回……）并排一行；输入框给「其他」，旁边是「提交」。退回、拒绝要写的理由
+    # 也写在这个输入框里，所以选项按钮和输入框放进同一个表单。
+    first_plain = next((o["key"] for o in ask["options"] if o["key"] not in NEEDS_TEXT), "")
+    choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in ask["options"]]
+    reasons = "、".join(o["label"] for o in texted)
+    entry: dict[str, Any] = {
+        "tag": "input",
+        "name": text_field(row),
+        "max_length": TEXT_MAX,
+        # 撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。
+        "width": "fill",
+        "placeholder": {
+            "tag": "plain_text",
+            # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
+            "content": f"{reasons}理由，或其他意见" if texted else "其他意见",
+        },
+    }
+    body = _option_rows(choices) if choices else []
+    if ask.get("other"):
+        body.append(_side_by_side([entry, submit(OTHER, "提交", False)], weights=[3, 1]))
+    else:
+        body.append(entry)
+    elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
     return elements
 
 
