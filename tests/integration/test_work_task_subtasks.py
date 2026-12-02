@@ -206,6 +206,50 @@ async def test_asking_a_person_sends_a_card_and_the_answer_resumes_the_task(db_s
     assert "只发管理层，薪资部分去掉" in resumed.payload["work_note"]
 
 
+async def test_an_answer_on_behalf_names_who_actually_answered(db_session):
+    """管理员替被问的人点了选项：交回的结果和群里关卡写明是谁代谁答的，不能当成被问的人定的。"""
+    lead, _, alice, parent, turn = await _setup(db_session)
+    asked = await agent_tools.invoke(
+        db_session,
+        parent,
+        lead,
+        "ask_human",
+        {
+            "question": "页面英文名用哪个？",
+            "options": ["Bank Deposits", "Bank Receipts"],
+            "context": "查账页只查入账",
+        },
+        chat_task_id=turn.id,
+        base_url=BASE,
+    )
+    await agent_tools.invoke(
+        db_session, parent, lead, "wait_for", {}, chat_task_id=turn.id, base_url=BASE
+    )
+    boss = User(
+        login_name="boss", display_name="boss", email="boss@example.test", role="platform_admin"
+    )
+    db_session.add(boss)
+    await db_session.commit()
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    before = child.status
+    await execute.answer(
+        db_session, child, boss, ask_id=child.ask["id"], option="o2", text="", channel="feishu"
+    )
+    await flow.settle(
+        db_session, child, before_ask=None, before_status=before, actor_id=boss.id, base_url=BASE
+    )
+    await db_session.commit()
+    child = await _fresh(db_session, child)
+    assert child.summary == "boss（代alice答）：Bank Receipts"
+    resumed = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{parent.code}",
+            Task.payload["work_trigger"].astext == "resume",
+        )
+    )
+    assert "boss（代alice答）：Bank Receipts" in resumed.payload["work_note"]
+
+
 async def test_a_turn_that_waits_on_subtasks_leaves_the_task_waiting(
     db_engine, db_session, monkeypatch
 ):

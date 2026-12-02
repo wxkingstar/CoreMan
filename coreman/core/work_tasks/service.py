@@ -539,14 +539,22 @@ async def answer(
         # 合并卡：拍板人在哪个 PR、哪个提交上点的同意（批准合并只认这个，见 merge_review）。
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
     }
-    who = name_of(user) + ("（代答）" if on_behalf else "")
+    who = name_of(user)
+    if on_behalf:
+        # 写明替谁答：只写「代答」时，交回 AI 员工和群里的结果都只看得到被问的人，会当成他本人定的。
+        asked = ask_to(row)
+        who += f"（代{name_of(await session.get(User, asked))}答）" if asked else "（代答）"
     line = f"{who}：{label}" + (f"，{text}" if text else "")
     result = Answered()
     kind = ask["kind"]
     if kind == "question":
         # AI 员工问的问题：选项和「其他」都是答复，这件小事就此完成，答复原文交回问的员工。
+        # 代答时结果里带上实际回答的人（子任务的承接人仍是被问的人）。
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
-        row.summary = clip(f"{label}" + (f"：{text}" if text else ""), SUMMARY_MAX)
+        row.summary = clip(
+            (f"{who}：" if on_behalf else "") + label + (f"：{text}" if text else ""),
+            SUMMARY_MAX,
+        )
         human_event(session, row, user, "answer", line, detail)
         return result
     if kind == "handle" or (kind == "pick" and option == OTHER):
