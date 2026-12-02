@@ -366,6 +366,45 @@ async def test_live_dispatcher_hands_the_task_over_and_the_assignee_reports_back
     assert kinds == ["created", "started", "done"]
 
 
+async def test_follow_up_moved_into_the_task_session_is_recorded_there(
+    db_engine, db_session, monkeypatch
+):
+    """接着任务说的话改投到任务会话：队列里那一条也记成任务会话。
+
+    群文档、个人工具的凭证按队列记录的会话核对；只改了本轮用的会话、没改队列记录时，
+    工具会被当成「会话变了」拒掉（读不到群里的文件）。
+    """
+    from coreman.core.db.models import Bot, ChatSession, Task
+
+    answer = plan(
+        action="create",
+        reason="数据问题",
+        tasks=[{"title": "查上周退货率", "assignee": "data_bot", "summary": "算退货率"}],
+    )
+    _, _, _, _, _, staff = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="on"
+    )
+    (task,) = list(await db_session.scalars(select(WorkTask)))
+    await _run_work_turn(db_engine, db_session, monkeypatch, staff[0].bot_id, "上周退货率 4.2%")
+    await db_session.refresh(task)
+    assert task.status == "done"
+
+    assignee = await db_session.get(Bot, staff[0].bot_id)
+    await _person(db_session, "u1", "alice")
+    await db_session.commit()
+    queued = await say(db_session, assignee, "om2", f"{task.code} 那上上周呢", mentions_bot=True)
+    assert queued.session_key == CHAT
+    done, _, _ = await _run_work_turn(
+        db_engine, db_session, monkeypatch, assignee.id, "上上周 3.9%"
+    )
+    key = dispatch.work_session_key(task.code)
+    assert done.session_key == key
+    used = await db_session.get(ChatSession, (assignee.id, key), populate_existing=True)
+    other = await db_session.get(ChatSession, (assignee.id, CHAT))
+    assert used is not None and other is None
+    assert (await db_session.get(Task, queued.id, populate_existing=True)).session_key == key
+
+
 async def test_simple_requests_say_who_took_it_without_a_task_code(
     db_engine, db_session, monkeypatch
 ):
