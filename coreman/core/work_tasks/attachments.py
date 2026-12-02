@@ -7,6 +7,9 @@
 AI 员工用 `list_attachments` 看有哪些，`read_attachment` 取一个限时下载链接（`LINK_TTL`）。
 任务没结束一直留着；结束（完成或取消）后再留 `CLOSED_KEEP`，重新打开又一直留着。
 同一件事里内容相同的文件只存一份。
+
+上传的人、能管这件事的人可以删（`remove`）：附件行马上删，文件交给对象存储清理。
+群里来的文件删掉后在时间线上记下是哪条消息的哪个文件，之后的回合不再收回来。
 """
 
 from __future__ import annotations
@@ -27,13 +30,16 @@ from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
     InboundEvent,
+    StoredObject,
+    User,
     WorkTask,
     WorkTaskAttachment,
+    WorkTaskEvent,
 )
 from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE, object_store
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks.service import WorkTaskError, add_event, clip
+from coreman.core.work_tasks.service import WorkTaskError, add_event, can_manage, clip
 
 if TYPE_CHECKING:
     from coreman.core.config import Settings
@@ -50,6 +56,8 @@ LINK_TTL = timedelta(minutes=30)
 LINK_AAD = "work_task_attachment_link.v1"
 DOWNLOAD_PATH = "/api/runtime/work-tasks/attachment"
 NOTE_NAMES = 8
+# 删附件那条时间线记录里 `agent_detail` 的键。
+REMOVED = "removed_attachment"
 
 
 @dataclass(frozen=True)
@@ -78,6 +86,37 @@ async def listed(session: AsyncSession, root_id: int) -> list[WorkTaskAttachment
             .where(WorkTaskAttachment.work_task_id == root_id)
             .order_by(WorkTaskAttachment.id)
         )
+    )
+
+
+def can_remove(root: WorkTask, row: WorkTaskAttachment, user: User) -> bool:
+    """上传的人，或能管这件事的人（发起人、代表人、执行人、验收人、管理员）。"""
+    return row.added_by_user_id == user.id or can_manage(root, user)
+
+
+async def remove(
+    session: AsyncSession, root: WorkTask, row: WorkTaskAttachment, user: User, now: datetime
+) -> None:
+    """删一个附件：附件行马上删，文件交给对象存储清理；没权限抛 WorkTaskError。"""
+    if root.origin_ref:
+        raise WorkTaskError(409, "这是自动记下的记录，请在原处处理")
+    if not can_remove(root, row, user):
+        raise WorkTaskError(403, "只有上传的人、发起人、代表人、执行人、验收人或管理员能删附件")
+    stored = await session.get(StoredObject, row.object_id)
+    if stored is not None:
+        stored.expires_at = now
+    gone: dict[str, Any] = {"id": row.id, "filename": row.filename}
+    if row.message_id and row.file_key:
+        gone |= {"message_id": row.message_id, "file_key": row.file_key}
+    await session.delete(row)
+    add_event(
+        session,
+        root,
+        kind="comment",
+        actor_type="human",
+        actor_id=str(user.id),
+        human_text=clip(f"删了附件：{row.filename}", 200),
+        detail={REMOVED: gone},
     )
 
 
@@ -205,6 +244,14 @@ async def pending(session: AsyncSession, root: WorkTask, event: InboundEvent) ->
             )
         )
     }
+    for detail in await session.scalars(
+        select(WorkTaskEvent.agent_detail).where(
+            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.agent_detail.has_key(REMOVED)
+        )
+    ):
+        gone = detail.get(REMOVED) or {}
+        if gone.get("message_id") and gone.get("file_key"):
+            known.add((gone["message_id"], gone["file_key"]))
     found: dict[tuple[str, str], Pending] = {}
     for item in events:
         for mid, key, kind, name in _media(item):

@@ -501,7 +501,7 @@ export default {
     eventTags: { created: '新建', handoff: '转交', claimed: '接手', started: '开工', progress: '进展', comment: '评论', asked: '提问', reminded: '提醒', answer: '回答', waiting: '等待', review: '待验收', delivered: '交付', done: '完成', stuck: '卡住', failed: '出错', dueSoon: '快到期', overdue: '超期', reopened: '重开', cancelled: '取消', subtask: '拆分' },
     mergeFirst: '合并前请先看：', mergePr: 'PR', mergePreview: '打开分支测试环境', askContext: '背景：',
     report: '完整汇报', artifacts: '产出',
-    attachments: { title: '附件', hint: '群里发给这件事的文件、这里上传的都在这里，做这件事的 AI 员工随时能取。', upload: '上传附件', uploaded: '已上传', uploadedMany: '已上传 {n} 个文件', uploading: '上传中', failed: '上传失败', fileFailed: '{name} 上传失败：{why}', drop: '把文件拖到这里，或点击选择', dropNow: '松开即上传', limit: '可一次多个，单个不超过 100MB，每件事最多 50 个', kinds: { image: '图片', pdf: 'PDF 文档', doc: 'Word 文档', sheet: '表格', slide: '演示文稿', archive: '压缩包', video: '视频', audio: '音频', code: '代码 / 数据', text: '文本', other: '其他文件' } },
+    attachments: { title: '附件', hint: '群里发给这件事的文件、这里上传的都在这里，做这件事的 AI 员工随时能取。', upload: '上传附件', uploaded: '已上传', uploadedMany: '已上传 {n} 个文件', uploading: '上传中', failed: '上传失败', fileFailed: '{name} 上传失败：{why}', drop: '把文件拖到这里，或点击选择', dropNow: '松开即上传', limit: '可一次多个，单个不超过 100MB，每件事最多 50 个', delete: '删除', deleteTitle: '删除附件', deleteConfirm: '删除「{name}」？删除后 AI 员工也取不到了，不能恢复。', deleted: '已删除', deleteFailed: '删除失败', kinds: { image: '图片', pdf: 'PDF 文档', doc: 'Word 文档', sheet: '表格', slide: '演示文稿', archive: '压缩包', video: '视频', audio: '音频', code: '代码 / 数据', text: '文本', other: '其他文件' } },
     brief: '背景与要求', digest: '任务记要', decision: '调度依据',
     probability: '判断概率', dispatchRaw: '调度员的原始输出', recentMessages: '当时的群聊', detail: '细节',
     notFound: '任务不存在', unassigned: '未指派', empty: '暂无任务', nothingForMe: '现在没有要你处理的事',
