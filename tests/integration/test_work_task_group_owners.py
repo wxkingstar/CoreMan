@@ -192,35 +192,3 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
         )
     )
     assert resumed is not None and "我提供了银行收款明细" in resumed.payload["work_note"]
-
-
-async def test_someone_else_speaking_in_a_pinned_group_still_reaches_the_lead(
-    db_session, monkeypatch: pytest.MonkeyPatch
-):
-    """代表人锁定为 bob：alice 在群里说的话照样交给员工，以 bob 的身份做，并写明是 alice 说的。"""
-    from types import SimpleNamespace
-
-    from coreman.runtime.worker.chat import work
-
-    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
-    assert row.assignee_bot_id == lead.id and row.principal_user_id == bob.id
-    await dispatch.hand_off(
-        db_session,
-        row,
-        event_id=turn.inbound_event_id,
-        requester_pid="ou_alice",
-        note="alice：改名",
-    )
-    await db_session.commit()
-    queued = await db_session.scalar(
-        select(Task).where(
-            Task.session_key == f"work:{row.code}",
-            Task.payload["work_trigger"].astext == "dispatch",
-        )
-    )
-    ctx = SimpleNamespace(task=queued, turn_notes=[])
-    resolved = await work.resolve(db_session, ctx)
-    assert resolved is not None
-    intake = resolved[0]
-    assert intake.speaker.user_id == bob.id
-    assert any("alice发的" in n for n in ctx.turn_notes)

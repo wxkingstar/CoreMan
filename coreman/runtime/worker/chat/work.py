@@ -29,12 +29,10 @@ from coreman.core.db.models import (
     InboundEvent,
     RelayServer,
     User,
-    UserIdentity,
     WorkTask,
     WorkTaskEvent,
     WorkTaskRun,
 )
-from coreman.core.prompting.system_prompt import Speaker
 from coreman.core.work_tasks import (
     attachments,
     cards,
@@ -108,19 +106,6 @@ async def _user(session: AsyncSession, raw: Any) -> User | None:
     return user if user is not None and user.status == "active" else None
 
 
-async def _principal_speaker(session: AsyncSession, row: WorkTask) -> Speaker | None:
-    """代表人的飞书身份；没绑定飞书时返回 None。"""
-    principal = principal_of(row)
-    pid = await session.scalar(
-        select(UserIdentity.platform_user_id).where(
-            UserIdentity.user_id == principal, UserIdentity.platform == "feishu"
-        )
-    )
-    if not pid:
-        return None
-    return await resolve_speaker(session, platform="feishu", platform_user_id=pid)
-
-
 async def _close(session: AsyncSession, row: WorkTask, text: str, chat_task_id: int) -> None:
     row.updated_at = datetime.now(UTC)
     _wait_on_principal(row, f"没交出去：{text}")
@@ -160,16 +145,6 @@ async def resolve(
     allowed = set(
         await session.scalars(select(BotAllowedUser.user_id).where(BotAllowedUser.bot_id == bot.id))
     )
-    if row.principal_pinned and speaker.user_id not in (None, principal_of(row)):
-        # 代表人锁定（开发类任务群固定技术负责人）：别人补充的话照样交给员工，这一轮仍以代表人
-        # 的身份做；消息是谁发的另外写明，不能当成代表人说的。
-        sender = speaker.display_name or speaker.login_name or "别人"
-        speaker = await _principal_speaker(session, row) or speaker
-        if speaker.user_id == principal_of(row):
-            ctx.turn_notes.append(
-                f"- 这条消息是{sender}发的，不是代表人{speaker.display_name or ''}；"
-                f"这一轮仍以{speaker.display_name or '代表人'}的身份做。转述时写明是{sender}说的。"
-            )
     reason = None
     if not bot.enabled:
         reason = "执行员工已停用"
