@@ -101,6 +101,8 @@ DM_UNREACHABLE = frozenset({230013})
 FOLLOWUPS_TTL_SECONDS = 30 * 60
 # 收尾时没有正文可做预览，消息列表显示这一句（盖掉流式期间的进度预览）。
 FINISHED_PREVIEW = "已回复"
+# 不展示思考过程时面板里的那一行（见 _thinking_hidden）。
+HIDDEN_THINKING = "过程不在群里展示，进展看任务页"
 log = get_logger(__name__)
 
 
@@ -623,7 +625,7 @@ class FeishuTransport:
                         stream_card(
                             "",
                             "",
-                            session_url=row.session_url,
+                            session_url=_session_url(row),
                             heading=self.status_heading(row),
                             stop_task=_stop_task(row),
                         ),
@@ -663,6 +665,8 @@ class FeishuTransport:
             row.final_text if row.is_complete and row.final_text is not None else row.pending_text
         )
         thinking, answer = visible_parts(row.thinking_md, answer)
+        if _thinking_hidden(row):
+            thinking = HIDDEN_THINKING
         if not row.is_complete and not delivery.is_static:
             await self.stream_update(row, delivery, card_id, thinking, answer, heading)
             if visible_parts("", answer)[1].strip():
@@ -682,7 +686,7 @@ class FeishuTransport:
             compiled = await self.final_cards(
                 thinking,
                 answer,
-                session_url=row.session_url,
+                session_url=_session_url(row),
                 heading=heading,
                 requester=requester if isinstance(requester, str) and requester else None,
                 plan=row.plan,
@@ -692,7 +696,7 @@ class FeishuTransport:
         else:
             # 升级前就已改成整卡替换的流式卡片：沿用旧路径直到结束。
             card = stream_card(
-                thinking, answer, streaming=False, session_url=row.session_url, heading=heading
+                thinking, answer, streaming=False, session_url=_session_url(row), heading=heading
             )
         if row.is_complete and not delivery.is_static:
             config: dict[str, Any] = {"streaming_mode": False}
@@ -724,7 +728,7 @@ class FeishuTransport:
                 # 富卡片飞书不认：整条换成只有 markdown 的简化卡（放不下就分几张），回答完整送达。
                 log.warning("feishu_rich_card_rejected", code=exc.code, task_id=row.task_id)
                 compiled = await self.plain_cards(
-                    thinking, answer, row.session_url, heading, plan=row.plan
+                    thinking, answer, _session_url(row), heading, plan=row.plan
                 )
                 await self.put_card(row.task_id, card_id, _with_background(compiled.cards[0], row))
         if row.is_complete:
@@ -779,9 +783,9 @@ class FeishuTransport:
         # 还没有可显示的正文（只有思考、标题栏或半行围栏）：保持占位，别把 answer 删掉。
         if units and not state.get("paused"):
             layout = state["units"] if "units" in state else list(INITIAL_LAYOUT)
-            shell = stream_card(thinking, "", session_url=row.session_url, heading=heading)
+            shell = stream_card(thinking, "", session_url=_session_url(row), heading=heading)
             shell["body"]["elements"] = _prefix(
-                thinking, row.session_url, heading, row.plan, stop_task=_stop_task(row)
+                thinking, _session_url(row), heading, row.plan, stop_task=_stop_task(row)
             )
             steps = plan(
                 layout,
@@ -832,8 +836,8 @@ class FeishuTransport:
         heading: str,
     ) -> Any:
         """布局对不上时整卡重建：流式模式保持开启，之后照常增量更新。"""
-        shell = stream_card(thinking, "", session_url=row.session_url, heading=heading)
-        prefix = _prefix(thinking, row.session_url, heading, row.plan, stop_task=_stop_task(row))
+        shell = stream_card(thinking, "", session_url=_session_url(row), heading=heading)
+        prefix = _prefix(thinking, _session_url(row), heading, row.plan, stop_task=_stop_task(row))
         shell["body"]["elements"] = prefix
         steps = plan(
             [],
@@ -1780,6 +1784,15 @@ def _with_background(card: dict[str, Any], row: TaskStream) -> dict[str, Any]:
     body = dict(card.get("body") or {})
     body["elements"] = [*(body.get("elements") or []), background_panel(view)]
     return {**card, "body": body}
+
+
+def _thinking_hidden(row: TaskStream) -> bool:
+    """调度员在群里的回复不展示思考过程：它的思考不代表接活的员工做得怎样，群里的人会看错。"""
+    return bool(row.reply_context.get("_hide_thinking"))
+
+
+def _session_url(row: TaskStream) -> str | None:
+    return None if _thinking_hidden(row) else row.session_url
 
 
 def _mobile_private(row: TaskStream) -> bool:

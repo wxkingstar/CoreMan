@@ -202,7 +202,9 @@ async def test_dissolve_needs_the_owner_to_confirm(db_session, monkeypatch: pyte
         await db_session.commit()
         return out
 
-    assert await click("bob") == "ignored"
+    # 不是群主也不是代表人（开发类的代表人是技术负责人 bob）：点了不算。
+    await _person(db_session, "carol")
+    assert await click("carol") == "ignored"
     assert await click("alice") == "work_task_group_dissolved"
     assert fake.calls[-1] == {"method": "DELETE", "path": GROUP}
     await db_session.refresh(row)

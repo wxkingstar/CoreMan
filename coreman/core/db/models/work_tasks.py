@@ -155,6 +155,10 @@ class WorkTask(Base):
     goal_kind: Mapped[str | None] = mapped_column(Text)
     # 开发类：走到哪一步、PR / 发布链接、线上版本号、拍板人与经过（work_tasks.delivery）。
     delivery: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 任务群的负责人：{requirement: {id, name}, tech: {id, name}}（建群时定，牵头的调度员可改）。
+    owners: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 代表人锁定：别人补充、叫开工都不换人（开发类任务群固定以技术负责人的身份做）。
+    principal_pinned: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     due_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # auto：发起时就有人在等结果，交出去就开工；manual：人派给 AI 员工的，等人叫它或定时领取。
     start_mode: Mapped[str] = mapped_column(Text, server_default=text("'auto'"))

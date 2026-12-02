@@ -258,8 +258,13 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     row = await db_session.scalar(select(WorkTask))
     assert row.assignee_bot_id == lead.id and row.dispatcher_bot_id == lead.id
     assert row.chat_id == "oc_task_group" and row.platform == "feishu" and row.tracked
-    assert row.requester_user_id == alice.id and row.principal_user_id == alice.id
     assert row.goal_kind == "development"
+    # 开发类：代表人固定为技术负责人 dave，别人补充不换人。
+    dave = await db_session.scalar(select(User).where(User.login_name == "dave"))
+    assert row.requester_user_id == alice.id and row.principal_user_id == dave.id
+    assert row.principal_pinned
+    assert row.owners["tech"] == {"id": str(dave.id), "name": "dave"}
+    assert row.owners["requirement"]["id"] == str(alice.id)
     assert row.brief.startswith("需求负责人：alice\n技术负责人：dave\n")
     # 已经开工：排进了调度员在任务会话里的一轮，回复落在新群。
     assert row.claimed_at is not None

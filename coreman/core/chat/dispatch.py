@@ -31,6 +31,7 @@ from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks as bus
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     Bot,
     BotAllowedUser,
     GroupObserveDecision,
@@ -40,7 +41,13 @@ from coreman.core.db.models import (
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.work_tasks import board
-from coreman.core.work_tasks.service import can_manage, drive, not_started, start_refusal
+from coreman.core.work_tasks.service import (
+    can_manage,
+    drive,
+    name_of,
+    not_started,
+    start_refusal,
+)
 
 ORIGIN = "dispatch"
 LIMIT_SECONDS = 60
@@ -134,6 +141,17 @@ LEAD_NOTE = (
     "要人才能解开的用 ask_human 找能解决的人。在人手里的事等人回复，不要反复催。"
     "平台会定时巡检：还在 AI 员工手里时每隔一段叫你复盘（从 10 分钟起，没有新进展就一次比"
     "一次长），确认在推进就 wait_for 接着等。\n"
+    "- 另派一件子任务接替卡住或走错的那件时，同一轮用 cancel_task 取消旧的（reason 写由哪件"
+    "接替）：卡住、已经有人接替的事不要留在进展卡上，群里的人会以为还要他们去处理。\n"
+    "- 在等人回答或接手时，他没点卡片、直接在群里回话、发文件，或在卡上选「其他」写了自己的话，"
+    "都可能就是答复：对照问题判断解决没有，解决了用 resolve_task 记成完成再往下推，"
+    "不要让那件事挂着等他再点一次；没解决就接着等他。\n"
+    "- 只推进这件事的目标：群里有人提和目标无关的新需求（另一个系统、另一个页面、另一件事），"
+    "不在这件事里推进——不拆子任务、不改计划、不并进进展卡，在群里回一句这不在这件事的目标里，"
+    "请他私聊你另建任务。和目标有关、只是补充或修正细节的照常处理。\n"
+    "- 开发类任务群固定以技术负责人的身份做：别人在群里补充、发文件不换代表人，子任务也以"
+    "技术负责人的身份做。别人的话照着做会改变要做的东西、要动正式环境的数据或配置、"
+    "或有别的执行风险时，先用 ask_human 问技术负责人能不能这样做，同意了再派。\n"
     "- 这件事有群时，所有沟通都在群里，不私聊：要问的人、要派活的同事和 AI 员工不在群里，"
     "先用 add_to_group 拉进群再问、再派。\n"
     "- 群是你建的，你就是这个群的管家：开工时用 set_announcement 写好群公告并置顶，"
@@ -734,7 +752,7 @@ async def record(
             )
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
             if live and assignee is not None and target.status != "shadow":
-                # 补充也是人工触发：以补充的人的身份接着做，他成为代表人。
+                # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
                 if requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
@@ -745,8 +763,11 @@ async def record(
                             **actor,
                         )
                     )
+                note = plan.note
+                if requester_id is not None and is_lead(target):
+                    note += await _speaker_notes(session, target, requester_id, requester_name)
                 await hand_off(
-                    session, target, event_id=event_id, requester_pid=requester_pid, note=plan.note
+                    session, target, event_id=event_id, requester_pid=requester_pid, note=note
                 )
                 if is_lead(target):
                     line = f"收到，记进 {task_link(target.code, base_url)} 了"
@@ -861,6 +882,55 @@ async def _adopt(
     if lead:
         return row, f"这件事我来牵头：{row.title}（{link}）"
     return row, f"@{name} 开工了：{row.title}（{link}）"
+
+
+async def _speaker_notes(
+    session: AsyncSession, lead: WorkTask, speaker_id: uuid.UUID, speaker: str
+) -> str:
+    """牵头的事里有人说话：交给调度员时补上它要判断的两件事。
+
+    1. 这件事里还在等他回答或接手的：他直接在群里回话、发文件，往往就是答复，要调度员判断；
+    2. 代表人锁定、他又不是代表人：话照样用，但有执行风险的先问技术负责人。
+    """
+    lines: list[str] = []
+    waiting = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(
+                WorkTask.root_id == lead.id,
+                WorkTask.id != lead.id,
+                WorkTask.status.in_(WORK_TASK_OPEN),
+                or_(
+                    WorkTask.assignee_user_id == speaker_id,
+                    WorkTask.ask["to_user_id"].astext == str(speaker_id),
+                ),
+            )
+            .order_by(WorkTask.id)
+            .limit(5)
+        )
+    )
+    if waiting:
+        items = "\n".join(
+            f"- {row.code}「{row.title}」"
+            + (f"，问的是：{row.ask.get('question')}" if row.ask else "")
+            for row in waiting
+        )
+        lines.append(
+            f"{speaker}还有在等他回答或接手的事：\n{items}\n"
+            "他没点卡片、直接在群里回话或发文件，也可能就是答复：对照问题判断这条消息是否已经"
+            "解决了它。解决了就用 resolve_task 把那件记成完成（result 写他给了什么），再接着推；"
+            "没解决就照常处理，那件事继续等他。"
+        )
+    if lead.principal_pinned and lead.principal_user_id not in (None, speaker_id):
+        principal = await session.get(User, lead.principal_user_id)
+        tech = (lead.owners or {}).get("tech") or {}
+        who = tech.get("name") or name_of(principal) or "技术负责人"
+        lines.append(
+            f"{speaker}不是这件事的代表人：这一轮和之后的子任务仍以技术负责人{who}的身份做。"
+            "他的话是补充信息，可以直接用；但照着做会改变要做的东西、要动正式环境的数据或配置、"
+            f"或有别的执行风险时，先用 ask_human 问{who}能不能这样做，同意了再派。"
+        )
+    return ("\n\n" + "\n\n".join(lines)) if lines else ""
 
 
 async def hand_off(

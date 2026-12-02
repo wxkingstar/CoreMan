@@ -1021,6 +1021,9 @@ class OpenStage(ChatStageBase):
             if code := work.code_of(intake.session_key):
                 # 回复存档时记下任务编号：有人回复这条，就续进这个任务的会话。
                 reply_context["_work_code"] = code
+            if bot.group_role == "dispatcher" and intake.chat_type == "group":
+                # 调度员在群里的思考不代表接活的员工做得怎样，展示出来会误导群里的人。
+                reply_context["_hide_thinking"] = True
         stream_kwargs: dict[str, Any] = {
             "reply_context": reply_context,
             "session_url": session_url,

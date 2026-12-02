@@ -686,6 +686,9 @@ async def create(
     row.platform, row.chat_id, row.tracked = "feishu", chat_id, True
     if data.get("goal_kind") in GOAL_LABELS:
         row.goal_kind = data["goal_kind"]
+    if roles:
+        row.owners = roles
+        service.pin_tech_owner(row)
     row.dispatcher_bot_id = dispatcher.id
     service.add_event(
         session,
