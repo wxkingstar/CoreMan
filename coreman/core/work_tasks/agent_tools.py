@@ -19,8 +19,9 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskAttachment
 from coreman.core.work_tasks import (
+    attachments,
     cards,
     delivery,
     execute,
@@ -156,6 +157,14 @@ Other rules:
 PHASE_MAX = 12
 
 DESCRIPTIONS = {
+    "list_attachments": (
+        "列出这件事的附件：群里发给这件事的文件、任务页上传的（整件事共用，子任务也看得到）。"
+        "返回 id、文件名、类型、大小、谁加的。"
+    ),
+    "read_attachment": (
+        "取一个附件的限时下载链接（30 分钟）：返回 download_url 和下载命令。"
+        "下载到临时目录里看，用完删掉；不要把链接发给别人。"
+    ),
     "find_assignees": (
         "按名字或能力关键词找能接子任务的 AI 员工和同事，返回 type、id、名字与职责。"
         "AI 员工只列出代表人能用、接受协作的。"
@@ -275,6 +284,13 @@ DESCRIPTIONS = {
 }
 _STR = {"type": "string"}
 SCHEMAS: dict[str, dict[str, Any]] = {
+    "list_attachments": {"type": "object", "properties": {}, "additionalProperties": False},
+    "read_attachment": {
+        "type": "object",
+        "properties": {"id": {"type": "integer", "description": "list_attachments 返回的 id"}},
+        "required": ["id"],
+        "additionalProperties": False,
+    },
     "find_assignees": {
         "type": "object",
         "properties": {"query": _STR},
@@ -1206,6 +1222,31 @@ async def _manage(
         raise
 
 
+async def _read_attachment(
+    session: AsyncSession,
+    row: WorkTask,
+    args: dict[str, Any],
+    base_url: str,
+    cipher: Cipher | None,
+) -> dict[str, Any]:
+    raw = args.get("id")
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise Invalid("id 要是 list_attachments 返回的整数")
+    root = await attachments.root_of(session, row)
+    found = await session.get(WorkTaskAttachment, raw)
+    if found is None or found.work_task_id != root.id:
+        raise Invalid(f"这件事没有 id 为 {raw} 的附件，先用 list_attachments 看")
+    if cipher is None:
+        raise WorkTaskError(503, "附件下载暂不可用")
+    url = attachments.link(cipher, base_url, found.id, task_now())
+    return {
+        **attachments.brief(found),
+        "download_url": url,
+        "expires_in_minutes": int(attachments.LINK_TTL.total_seconds() // 60),
+        "how": f'curl -fsSL -o "<临时目录>/{found.filename}" "{url}"；看完删掉',
+    }
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -1219,6 +1260,12 @@ async def invoke(
 ) -> dict[str, Any]:
     try:
         async with session.begin_nested():
+            if name == "list_attachments":
+                root = await attachments.root_of(session, row)
+                rows = await attachments.listed(session, root.id)
+                return {"attachments": [attachments.brief(a) for a in rows]}
+            if name == "read_attachment":
+                return await _read_attachment(session, row, args, base_url, cipher)
             if name == "find_assignees":
                 return await find_assignees(session, row, me, args)
             if name in ("create_task", "ask_human"):

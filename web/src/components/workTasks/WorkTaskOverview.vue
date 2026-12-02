@@ -10,6 +10,7 @@ import { useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import WorkTaskActor from './WorkTaskActor.vue'
 import WorkTaskAsk from './WorkTaskAsk.vue'
+import WorkTaskAttachments from './WorkTaskAttachments.vue'
 import WorkTaskCode from './WorkTaskCode.vue'
 import WorkTaskStatusIcon from './WorkTaskStatusIcon.vue'
 import WorkTaskText from './WorkTaskText.vue'
@@ -254,6 +255,11 @@ async function copyDrive(): Promise<void> {
         >{{ item.title }}</a>
       </p>
     </div>
+
+    <WorkTaskAttachments
+      v-if="!detail.mirror"
+      :code="detail.code"
+    />
 
     <div
       v-if="view.asks.length"

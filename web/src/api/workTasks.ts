@@ -117,6 +117,10 @@ export interface WorkTaskStats {
   by_source: { source: string; record: boolean; created: number; done: number; avg_hours: number | null }[]
   handoffs_per_task: number | null; agent_first_pass_rate: number | null; agent_reviewed: number
 }
+/** 任务附件：群里发给这件事的、任务页上传的。 */
+export interface WorkTaskAttachment {
+  id: number; filename: string; content_type: string; size: number; from: string; added_at: string | null
+}
 const base = '/api/admin/work-tasks'
 const one = (code: string) => `${base}/${encodeURIComponent(code)}`
 export const workTasks = {
@@ -147,4 +151,11 @@ export const workTasks = {
   reopen: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/reopen`, { text })),
   update: (code: string, body: WorkTaskPatch) => call<WorkTaskDetail>(http.patch(one(code), body)),
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
+  attachments: (code: string) => call<WorkTaskAttachment[]>(http.get(`${one(code)}/attachments`)),
+  attachmentUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/download`,
+  uploadAttachment: (code: string, file: File) => {
+    const form = new FormData()
+    form.append('file', file)
+    return call<WorkTaskAttachment>(http.post(`${one(code)}/attachments`, form))
+  },
 }

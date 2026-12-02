@@ -12,23 +12,28 @@ from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
 
-from fastapi import APIRouter, Depends, Query, Request
-from fastapi.responses import PlainTextResponse
+from fastapi import APIRouter, Depends, Query, Request, UploadFile
+from fastapi.responses import PlainTextResponse, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import current_user, get_session
 from coreman.api.errors import ApiError, not_found
+from coreman.api.routers.objects import serve
 from coreman.api.security import verify_csrf
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     WORK_TASK_STATUSES,
+    StoredObject,
     User,
     WorkTask,
+    WorkTaskAttachment,
     WorkTaskEvent,
 )
-from coreman.core.work_tasks import execute, flow, markdown, progress, service
+from coreman.core.object_store import MAX_SIZE
+from coreman.core.wecom.media import mime_for
+from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
@@ -669,3 +674,74 @@ async def watch_work_task(
     row = await _load(session, code)
     await service.watch(session, row, user, body.on)
     return await _done(session, row, user)
+
+
+# ---- 附件 ----------------------------------------------------------------------------------
+
+UPLOAD_CHUNK = 1024 * 1024
+
+
+@router.get("/{code}/attachments")
+async def list_attachments(
+    code: str,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    rows = await attachments.listed(session, root.id)
+    return {"code": 0, "data": [attachments.brief(a) for a in rows]}
+
+
+@router.get("/{code}/attachments/{attachment_id}/download", response_model=None)
+async def download_attachment(
+    code: str,
+    attachment_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    found = await session.get(WorkTaskAttachment, attachment_id)
+    stored = await session.get(StoredObject, found.object_id) if found else None
+    if found is None or found.work_task_id != root.id or stored is None:
+        raise not_found("附件不存在")
+    return await serve(request.app.state.settings, stored)
+
+
+@router.post("/{code}/attachments")
+async def upload_attachment(
+    code: str,
+    file: UploadFile,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    root = await _load(session, root.code, lock=True)
+    parts: list[bytes] = []
+    taken = 0
+    while chunk := await file.read(UPLOAD_CHUNK):
+        taken += len(chunk)
+        if taken > MAX_SIZE:
+            raise ApiError(413, 413, f"单个文件不能超过 {MAX_SIZE // 1024 // 1024}MB")
+        parts.append(chunk)
+    name = file.filename or "file"
+    try:
+        row = await attachments.add(
+            session,
+            request.app.state.settings,
+            root,
+            b"".join(parts),
+            filename=name,
+            content_type=file.content_type or mime_for(name),
+            source="web",
+            user_id=user.id,
+            by_name=service.name_of(user),
+        )
+    except WorkTaskError as exc:
+        raise _fail(exc) from exc
+    await session.commit()
+    return {"code": 0, "data": attachments.brief(row)}
