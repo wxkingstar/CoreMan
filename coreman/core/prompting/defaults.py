@@ -229,6 +229,16 @@ BACKGROUND_TASKS_RULE = """# Background Tasks
    task finishes is taken as this turn's result: put the conclusion there, in the format the
    task asks for."""
 
+# Codex 的追加段：`codex exec` 退出时还在跑的命令一并被杀（codex-cli 0.167.2 实测），
+# 这一轮说「在后台跑、稍后汇报」的事其实不会有下文。
+CODEX_COMMANDS_RULE = """# Long-Running Commands
+
+Commands you start end with this turn: anything still running when you send your final reply is
+stopped and its result is lost, and nothing reports back later. For long work (test suites,
+builds, deployments, waiting for CI), keep waiting in this turn until the command finishes and
+read its output before replying. Do not say that something keeps running in the background or
+that you will report back later."""
+
 # 开发模式的追加段：节点开了开发环境预览（心跳声明 dev_preview_v1）才给。
 DEV_PREVIEW_RULE = """# Development Preview
 

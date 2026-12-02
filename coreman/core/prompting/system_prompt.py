@@ -38,6 +38,7 @@ from dataclasses import dataclass
 from coreman.core.crypto import Cipher
 from coreman.core.prompting.defaults import (
     BACKGROUND_TASKS_RULE,
+    CODEX_COMMANDS_RULE,
     DEFAULT_CRON_MODE,
     DEV_MODE_RULE,
     DEV_PREVIEW_RULE,
@@ -230,6 +231,7 @@ def build_system_prompt(
         DEV_MODE_RULE if dev_mode else RULES_LAYOUT_RULE,
         DEV_PREVIEW_RULE if dev_mode and dev_preview else "",
         BACKGROUND_TASKS_RULE if background_tasks and not codex else "",
+        CODEX_COMMANDS_RULE if backend == "codex" else "",
         MEMORY_RULE.format(memory_dir=memory_dir) if codex and memory_dir else "",
         segments.cron_mode if scheduled else "",
         _framed(ORG_CONTEXT_FRAME, segments.org_context),

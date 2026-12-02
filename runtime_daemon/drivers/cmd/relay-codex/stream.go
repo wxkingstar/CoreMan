@@ -246,6 +246,7 @@ probe:
 		}
 		return resumedThread(input)
 	}
+	commands := newUnfinishedCommands()
 	emitToolStart := func(item *codexItem) {
 		if item == nil || item.ID == "" || startedTools[item.ID] {
 			return
@@ -287,6 +288,7 @@ probe:
 			return
 		}
 
+		commands.observe(ev)
 		switch ev.Type {
 		case "thread.started":
 			threadIDSeen = ev.ThreadID
@@ -347,6 +349,11 @@ probe:
 
 		case "turn.completed":
 			turnCompleted = true
+			if notice := commands.notice(); notice != "" {
+				log.Printf("[CODEX] turn ended with unfinished commands session_id=%s", sessionID)
+				textDelta(notice)
+				emittedAnyContent = true
+			}
 			if ev.Usage != nil {
 				input, output, cacheRead := turnUsage(sessionID, ev.Usage)
 				stats.Record(model, input, output, 0, cacheRead, 0)
@@ -494,6 +501,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 		turnCompleted bool
 		rebuilt       bool
 	)
+	commands := newUnfinishedCommands()
 
 	for {
 		sawEvent := false // any successfully parsed JSONL event this run
@@ -516,6 +524,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 				continue
 			}
 			sawEvent = true
+			commands.observe(ev)
 
 			switch ev.Type {
 			case "thread.started":
@@ -532,6 +541,7 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input codex
 				}
 			case "turn.completed":
 				turnCompleted = true
+				fullText.WriteString(commands.notice())
 				if ev.Usage != nil {
 					inp, out, cr := turnUsage(sessionID, ev.Usage)
 					stats.Record(model, inp, out, 0, cr, 0)
