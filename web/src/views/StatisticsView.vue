@@ -65,7 +65,8 @@ const axisLabel = (value: number) => new Intl.NumberFormat(locale.value, { notat
 const loadError = ref('')
 const { persist } = useListQuery({ range, timezone, metric }, () => { void load() })
 async function load() { persist(); loadError.value = ''; if (busy.value) return; busy.value = true; try { data.value = await statistics.get({ start: range.value?.[0], end: range.value?.[1], timezone: timezone.value }); range.value = [data.value.start, data.value.end] } catch (e) { loadError.value = errorMessage(e); data.value = null; fail(e) } finally { busy.value = false } }
-function loadToday() { const day = todayIn(timezone.value); range.value = [day, day]; void load() }
+// 今日 / 昨日：按所选时区取日期，范围设为单日（趋势图随之按小时）。
+function loadDay(offset: 0 | -1) { const day = new Date(Date.parse(todayIn(timezone.value)) + offset * 86400000).toISOString().slice(0, 10); range.value = [day, day]; void load() }
 async function loadPrices() { try { prices.value = await statistics.prices() } catch (e) { fail(e) } }
 function edit(row?: ModelPrice) { const builtin = row?.source === 'builtin'; Object.assign(price, row ?? emptyPrice(), builtin ? { effective_from: today(), version: 0, source: 'custom' } : {}); lockModel.value = builtin || (row?.version ?? 0) > 0; editing.value = true }
 async function save() { saving.value = true; try { await statistics.savePrice(price); editing.value = false; await loadPrices() } catch (e) { fail(e) } finally { saving.value = false } }
@@ -110,12 +111,21 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
         @click="load"
       >
         {{ t('common.refresh') }}
-      </el-button><el-button
-        :disabled="busy"
-        @click="loadToday"
-      >
-        {{ t('statistics.today') }}
-      </el-button>
+      </el-button><el-button-group class="quick-days">
+        <el-button
+          :disabled="busy"
+          :aria-label="t('statistics.today')"
+          @click="loadDay(0)"
+        >
+          <span class="label-full">{{ t('statistics.today') }}</span><span class="label-short">{{ t('statistics.todayShort') }}</span>
+        </el-button><el-button
+          :disabled="busy"
+          :aria-label="t('statistics.yesterday')"
+          @click="loadDay(-1)"
+        >
+          <span class="label-full">{{ t('statistics.yesterday') }}</span><span class="label-short">{{ t('statistics.yesterdayShort') }}</span>
+        </el-button>
+      </el-button-group>
     </div>
     <el-alert
       :title="t('statistics.hint')"
@@ -430,9 +440,18 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
 </template>
 <style scoped>
 
-.statistics-filters { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 22px 0 16px; }
+.statistics-filters { container-type: inline-size; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 22px 0 16px; }
 .statistics-filters :deep(.date-range) { flex: 0 1 320px; width: 320px; }
 .timezone { flex: 0 0 120px; width: 120px; }
+.statistics-filters > .el-button, .quick-days { flex: none; white-space: nowrap; }
+.quick-days .el-button { padding-inline: 12px; }
+.label-short { display: none; }
+/* 放不下一行时先缩成「今日 / 昨日」，再把日期范围单独放第一行，第二行的时区、刷新、今日、昨日不折行。 */
+@container (max-width: 800px) { .label-full { display: none; } .label-short { display: inline; } }
+@container (max-width: 640px) {
+  .statistics-filters :deep(.date-range) { flex-basis: 100%; width: 100%; }
+  .timezone { flex: 1 1 0; min-width: 84px; width: auto; }
+}
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
 .cards :deep(.el-card__body) { padding: 18px 20px; }
 .cards span { color: var(--cm-muted); font-size: 13px; }
@@ -455,7 +474,6 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
 .tokens { font-weight: 600; font-variant-numeric: tabular-nums; }
 @media (max-width: 800px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px) {
-  .statistics-filters :deep(.date-range) { flex-basis: 100%; width: 100%; }
   .cards { gap: 10px; }
   .cards :deep(.el-card__body) { padding: 14px; }
   .cards strong { font-size: 24px; }
