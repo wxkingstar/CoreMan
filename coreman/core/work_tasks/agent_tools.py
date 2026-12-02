@@ -911,6 +911,18 @@ async def update_task(
         # 开发类任务群固定以技术负责人的身份做；改成操作类就不再锁定。
         if not task_service.pin_tech_owner(row):
             row.principal_pinned = False
+        # 还开着的子任务和问题跟着换：它们建时抄的是当时的代表人，不跟着换就还以旧人的身份做、
+        # 还让旧人能代答。
+        for child in await session.scalars(
+            select(WorkTask).where(
+                WorkTask.root_id == row.id,
+                WorkTask.id != row.id,
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+        ):
+            child.principal_pinned = row.principal_pinned
+            if row.principal_pinned:
+                child.principal_user_id = row.principal_user_id
     if args.get("due_at") is not None:
         if not is_lead(row) or row.parent_id is not None:
             raise Invalid("due_at 只有牵头的调度员在顶层任务上能定")
