@@ -467,6 +467,36 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('puts a fresh comment on top right away, before the AI employee picks it up', async () => {
+    const at = (m: number) => `2026-11-02T00:${String(m).padStart(2, '0')}:00Z`
+    const ev = (id: number, kind: string, actor_type: 'human' | 'bot' | 'system', human_text: string, milestone = true) =>
+      ({ id, kind, actor_type, actor_name: actor_type === 'bot' ? '数据助手' : '李雷', human_text, agent_detail: {}, created_at: at(id), milestone })
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    const before = [
+      ev(1, 'created', 'human', '李雷建了任务'),
+      ev(2, 'started', 'bot', '数据助手开始处理', false),
+      ev(3, 'progress', 'bot', '第一轮进展'),
+    ]
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, events: before })
+    // 评论接口返回时 AI 员工还没开工：只有评论和交回接着做。
+    vi.mocked(workTasks.comment).mockResolvedValueOnce({
+      ...base,
+      events: [...before, ev(4, 'comment', 'human', '李雷：补一句'), ev(5, 'claimed', 'system', '李雷补充后交回数据助手接着做')],
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.find('textarea[data-test="comment-input"], [data-test="comment-input"] textarea').setValue('补一句')
+    await wrapper.find('[data-test="comment-submit"]').trigger('click')
+    await flushPromises()
+    const groups = wrapper.findAll('[data-test="event-group"]').map(g => g.text())
+    expect(groups).toHaveLength(2)
+    expect(groups[0]).toMatch(/补一句[\s\S]*交回数据助手接着做/)
+    expect(groups[1]).toMatch(/李雷建了任务[\s\S]*第一轮进展/)
+    wrapper.unmount()
+  })
+
   it('marks people and AI employees in the history and tags each line by its kind', async () => {
     const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
     const ev = (id: number, kind: string, actor_type: 'human' | 'bot' | 'system', actor_name: string, human_text: string) =>
