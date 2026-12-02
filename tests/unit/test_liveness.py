@@ -234,6 +234,47 @@ def test_a_background_monitor_is_a_known_wait_even_after_the_reply_text(
     assert w.stuck_too_long()
 
 
+def test_antigravity_command_that_may_go_to_the_background_is_parsed() -> None:
+    p = SseParser("antigravity")
+    args = json.dumps(
+        {"CommandLine": "go test ./...", "WaitMsBeforeAsync": 500, "toolSummary": "跑测试"}
+    )
+    call = {
+        "id": "a1",
+        "function": {"name": "run_command", "arguments": args},
+        "x_summary": "跑测试",
+    }
+    [start] = p.feed_line(_chunk(call))
+    assert start.command == "go test ./..." and start.background is True
+    # 其它工具、不带这个参数的命令照旧。
+    call = {"id": "a2", "function": {"name": "run_command", "arguments": '{"CommandLine": "ls"}'}}
+    [plain] = p.feed_line(_chunk(call))
+    assert plain.command == "ls" and plain.background is False
+    assert not liveness.background_command('{"command": "WaitMsBeforeAsync"}')
+
+
+def test_a_command_waiting_in_the_background_is_a_known_wait_even_after_the_reply_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Antigravity 把命令转到后台、说一句「已开始」后整段没有事件：一小时内不算卡住。"""
+    now = [START]
+    monkeypatch.setattr(stream_writer, "_now", lambda: now[0])
+    w = _writer()
+    w.add_tool("run_command", "跑回归", "go test ./...", background=True)
+    assert w.activity["expect"] == liveness.BACKGROUND_COMMAND_WAIT.expect
+    w.add_text("回归已在后台开始。")
+    now[0] = START + timedelta(minutes=59)
+    assert not w.check_stuck() and not w.stuck_too_long()
+    now[0] = START + timedelta(minutes=61)
+    assert w.check_stuck()
+    # 同名工具不带后台参数：不算长等待。
+    w = _writer()
+    w.add_tool("run_command", "", "ls")
+    w.add_text("好")
+    now[0] = START + timedelta(minutes=61 + liveness.STUCK_SECONDS // 60)
+    assert w.check_stuck()
+
+
 def test_stuck_too_long_only_after_the_stop_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
     now = [START]
     monkeypatch.setattr(stream_writer, "_now", lambda: now[0])

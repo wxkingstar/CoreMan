@@ -59,6 +59,8 @@ class ToolUseStart:
     command 是参数里的命令（用来认出已知的长等待）；老节点两个都可能没有，只显示工具名。
     两者都可能带凭据，展示前由 worker 脱敏。
     target 是这次调用的操作对象（文件路径、命令、检索词），记进工具轨迹；同样未脱敏。
+    background 表示命令可能转到后台、命令行等它做完才接着说（Antigravity 的 run_command
+    带 `WaitMsBeforeAsync`）：等的那段没有任何事件，不算卡住。
     """
 
     name: str
@@ -66,6 +68,7 @@ class ToolUseStart:
     summary: str = ""
     command: str = ""
     target: str = ""
+    background: bool = False
 
 
 PLAN_STATUSES = frozenset({"pending", "in_progress", "completed"})
@@ -424,7 +427,13 @@ def paragraph_gap(before: str, after: str) -> str:
 
 
 def _tool_start(call: dict[str, Any], name: str, args: Any) -> ToolUseStart:
-    from coreman.core.chat.liveness import COMMAND_CHARS, SUMMARY_CHARS, first_line, tool_detail
+    from coreman.core.chat.liveness import (
+        COMMAND_CHARS,
+        SUMMARY_CHARS,
+        background_command,
+        first_line,
+        tool_detail,
+    )
     from coreman.core.chat.tool_trace import raw_target
 
     description, command = tool_detail(args if isinstance(args, str) else "")
@@ -436,6 +445,7 @@ def _tool_start(call: dict[str, Any], name: str, args: Any) -> ToolUseStart:
         first_line(summary, SUMMARY_CHARS),
         command[:COMMAND_CHARS],
         raw_target(call.get("x_target"), args),
+        background_command(args if isinstance(args, str) else ""),
     )
 
 

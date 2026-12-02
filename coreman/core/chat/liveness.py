@@ -124,6 +124,23 @@ def tool_wait(name: str) -> LongWait | None:
     return _TOOL_WAITS.get(name.lower())
 
 
+# Antigravity 的 run_command 超过 WaitMsBeforeAsync 还没跑完就转到后台，命令行等它做完再接着说
+# （agy 1.5.20 实测：说完「已开始」之后整段没有事件，命令结束才续上）。要等多久看命令本身，
+# 按一小时算；超过员工任务超时的由总时限收场。
+BACKGROUND_COMMAND_WAIT = LongWait("等后台命令跑完", 60, 60 * 60)
+
+
+def background_command(arguments: str) -> bool:
+    """工具参数里带 `WaitMsBeforeAsync`：命令可能转到后台、命令行等它做完（Antigravity）。"""
+    if "WaitMsBeforeAsync" not in arguments:
+        return False
+    try:
+        parsed: Any = json.loads(arguments)
+    except ValueError:
+        return False
+    return isinstance(parsed, dict) and "WaitMsBeforeAsync" in parsed
+
+
 def long_wait(command: str) -> LongWait | None:
     """按关键词认出已知的长等待；认不出返回 None。多条命令连在一起时取最长的那个。"""
     if not command:
@@ -146,7 +163,8 @@ def tool_detail(arguments: str) -> tuple[str, str]:
         return "", ""
     if not isinstance(parsed, dict):
         return "", ""
-    command = parsed.get("command")
+    # Antigravity 的 run_command 把命令放在 CommandLine。
+    command = parsed.get("command") or parsed.get("CommandLine")
     if isinstance(command, list):
         command = " ".join(str(part) for part in command)
     description = parsed.get("description")
@@ -205,14 +223,17 @@ def _entity(char: str) -> str:
 
 
 def tool_activity(
-    name: str, summary: str, command: str, now: datetime
+    name: str, summary: str, command: str, now: datetime, *, background: bool = False
 ) -> tuple[dict[str, Any], str]:
     """一次工具开始的 activity 与思考区那一行（不含 🔧）。
 
     说明优先用节点给的 summary，其次命令首行；都没有就只写动作（老节点）。
+    `background`：命令可能转到后台、命令行等它做完（见 `background_command`）。
     """
     action = tool_action(name)
-    wait = long_wait(command) or tool_wait(name)
+    wait = (
+        long_wait(command) or tool_wait(name) or (BACKGROUND_COMMAND_WAIT if background else None)
+    )
     # Codex 没有人写的说明，节点拿命令本身充当 summary：认得出的长等待用规则里的说法更好懂。
     if summary and wait and summary.rstrip("…") in command:
         summary = ""
