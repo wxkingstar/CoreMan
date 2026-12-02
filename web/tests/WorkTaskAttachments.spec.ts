@@ -1,0 +1,91 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { i18n } from '@/i18n'
+
+const api = vi.hoisted(() => ({
+  attachments: vi.fn(),
+  uploadAttachment: vi.fn(),
+  attachmentUrl: (code: string, id: number) => `/api/admin/work-tasks/${code}/attachments/${id}/download`,
+}))
+vi.mock('@/api/workTasks', () => ({ workTasks: api }))
+
+import WorkTaskAttachments from '@/components/workTasks/WorkTaskAttachments.vue'
+
+function mountIt() {
+  return mount(WorkTaskAttachments, { props: { code: 'T-1' }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+}
+
+function file(name: string, type = ''): File {
+  return new File(['x'], name, { type })
+}
+
+describe('WorkTaskAttachments', () => {
+  beforeEach(() => {
+    api.attachments.mockReset()
+    api.uploadAttachment.mockReset()
+  })
+
+  it('标出每个文件的类型', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 1, filename: '退货率.xlsx', content_type: 'application/octet-stream', size: 2048, from: '李雷', added_at: null },
+      { id: 2, filename: '截图', content_type: 'image/png', size: 10, from: '群里发的', added_at: null },
+      { id: 3, filename: '合同.PDF', content_type: '', size: 10, from: '任务页上传', added_at: null },
+    ])
+    const wrapper = mountIt()
+    await flushPromises()
+    const badges = wrapper.findAll('[data-test="attachment-badge"]').map((b) => b.text())
+    const kinds = wrapper.findAll('[data-test="attachment-kind"]').map((b) => b.text())
+    expect(badges).toEqual(['XLSX', '图片', 'PDF'])
+    expect(kinds).toEqual(['表格', '图片', 'PDF 文档'])
+    expect(wrapper.find('[data-test="attachment-badge"]').classes()).toContain('k-sheet')
+    expect(wrapper.text()).toContain('2.0 KB')
+    wrapper.unmount()
+  })
+
+  it('拖进来的多个文件逐个上传，完了刷新列表', async () => {
+    api.attachments.mockResolvedValueOnce([]).mockResolvedValue([
+      { id: 1, filename: 'a.txt', content_type: 'text/plain', size: 1, from: '李雷', added_at: null },
+      { id: 2, filename: 'b.zip', content_type: 'application/zip', size: 1, from: '李雷', added_at: null },
+    ])
+    api.uploadAttachment.mockResolvedValue({})
+    const wrapper = mountIt()
+    await flushPromises()
+    const root = wrapper.find('[data-test="work-task-attachments"]')
+    const dataTransfer = { types: ['Files'], files: [file('a.txt'), file('b.zip')], dropEffect: 'none' }
+    await root.trigger('dragenter', { dataTransfer })
+    expect(root.classes()).toContain('dragging')
+    expect(wrapper.text()).toContain('松开即上传')
+    await root.trigger('drop', { dataTransfer })
+    expect(root.classes()).not.toContain('dragging')
+    await flushPromises()
+    expect(api.uploadAttachment.mock.calls.map((c) => (c[1] as File).name)).toEqual(['a.txt', 'b.zip'])
+    expect(wrapper.findAll('[data-test="attachment-item"]')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('拖的不是文件（比如选中的文字）不进拖拽状态', async () => {
+    api.attachments.mockResolvedValue([])
+    const wrapper = mountIt()
+    await flushPromises()
+    const root = wrapper.find('[data-test="work-task-attachments"]')
+    await root.trigger('dragenter', { dataTransfer: { types: ['text/plain'], files: [] } })
+    expect(root.classes()).not.toContain('dragging')
+    wrapper.unmount()
+  })
+
+  it('一个失败不影响其他文件', async () => {
+    api.attachments.mockResolvedValue([])
+    api.uploadAttachment.mockRejectedValueOnce(new Error('单个文件不能超过 100MB')).mockResolvedValue({})
+    const wrapper = mountIt()
+    await flushPromises()
+    const input = wrapper.find('[data-test="attachment-picker"]')
+    Object.defineProperty(input.element, 'files', { value: [file('big.mp4'), file('ok.md')], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    expect(api.uploadAttachment).toHaveBeenCalledTimes(2)
+    expect(document.body.textContent).toContain('big.mp4 上传失败：单个文件不能超过 100MB')
+    expect(api.attachments).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+})
