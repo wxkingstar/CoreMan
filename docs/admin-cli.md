@@ -451,7 +451,7 @@ coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off
 
 ## 任务总线
 
-网关、工作进程与任务队列的运行状态。查看需要团队负责人及以上角色，取消、重投、排空需要平台管理员。
+网关、工作进程与任务队列的运行状态。查看需要团队负责人及以上角色，取消、重投、排空需要 AI 委员会或平台管理员。
 
 ```bash
 coreman queue overview
@@ -580,7 +580,7 @@ coreman me oauth-revoke 7d3e91c0 --yes      # 授权 id 可以只写开头几位
 
 ## 个人助理
 
-平台管理员查看谁开通了个人助理、在哪个运行时、运行状况，以及停用某人的助理。只有元数据（人、实例、节点、状态、盯消息健康、今日轮次与预算、待交回条目数、子任务数、冷启动进度、最近一次非本人访问时间），不含任何内容：
+AI 委员会与平台管理员查看谁开通了个人助理、在哪个运行时、运行状况，以及停用某人的助理。只有元数据（人、实例、节点、状态、盯消息健康、今日轮次与预算、待交回条目数、子任务数、冷启动进度、最近一次非本人访问时间），不含任何内容：
 
 ```bash
 coreman assistants list
@@ -600,7 +600,7 @@ coreman onboarding complete    # 标记引导已完成；重复执行不再记�
 
 ## 平台设置
 
-需要平台管理员角色（`settings defaults` 除外）。
+需要 AI 委员会或平台管理员角色（`settings defaults` 所有成员可用）。AI 委员会能看全部设置，但 `bootstrap_admin_enabled`、`feishu_login_enabled`、`wecom_login_enabled`、`session_ttl_hours`、`jwt_issuer`、`prompt_security_policy` 只有平台管理员能改；通知邮箱凭证也只给平台管理员。
 
 ```bash
 coreman settings show                       # 全部设置；长文本只显示字数
@@ -669,7 +669,7 @@ coreman apps delete 企微通讯录 --yes
 
 ## 接口调用方与签名密钥
 
-接口调用方与 JWT 签名密钥需要平台管理员角色；令牌签发方 AI 委员会也能看。
+接口调用方需要 AI 委员会或平台管理员角色；JWT 签名密钥只给平台管理员。
 
 ```bash
 coreman clients list
@@ -749,11 +749,11 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 - 截止时间不带时区时按本机时区。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
 - `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
-- 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和平台管理员。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
+- 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
 
 ## 调度员知识库
 
-只有平台管理员能用，与管理台「知识库」页一致，见 [调度员知识库](features/dispatcher-knowledge-base.md)：
+AI 委员会与平台管理员能用，与管理台「知识库」页一致，见 [调度员知识库](features/dispatcher-knowledge-base.md)：
 
 ```bash
 coreman knowledge status                               # 设置、条目计数、最近几次运行、可承接的调度员

@@ -765,7 +765,7 @@ async def check_silent_writes(session: AsyncSession, refs: list[str] | None) -> 
 
 @router.get("/api-clients/silent-write-options")
 async def silent_write_options(
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """登记静默清单时可选的写操作：经平台代理的业务系统目录里的写、删除、资金类操作。"""
@@ -800,7 +800,7 @@ async def silent_write_options(
 
 @router.get("/api-clients")
 async def list_clients(
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
     page: PageParams = Depends(),
 ) -> dict[str, Any]:
@@ -825,7 +825,7 @@ async def list_clients(
 async def create_client(
     body: ClientCreate,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     if await session.get(ApiClient, body.app_key):
@@ -859,7 +859,7 @@ async def update_client(
     key: str,
     body: ClientIn,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     row = await session.get(ApiClient, key)
@@ -889,7 +889,7 @@ async def update_client(
 async def rotate_client(
     key: str,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     row = await session.get(ApiClient, key)
@@ -943,7 +943,7 @@ async def _client(session: AsyncSession, key: str) -> ApiClient:
 async def group_route_options(
     request: Request,
     bot_id: uuid.UUID | None = None,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """建群承接配置时可选的群和服务账号：AI 员工所在的群、告警来源的群、在用的服务账号。"""
@@ -955,7 +955,7 @@ async def group_route_options(
 async def list_group_routes(
     key: str,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """群承接配置列表；群名按各 AI 员工所在的飞书群查，取不到时为 null。"""
@@ -982,7 +982,7 @@ async def create_group_route(
     key: str,
     body: GroupRouteIn,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """群承接配置：调用方驱动这个 AI 员工时，以这个服务账号在这个群里跑。"""
@@ -1039,7 +1039,7 @@ async def delete_group_route(
     key: str,
     route_id: uuid.UUID,
     request: Request,
-    user: User = Depends(ADMINS),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     row = await session.get(ApiClientGroupRoute, route_id)

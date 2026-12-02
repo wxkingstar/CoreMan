@@ -1,4 +1,5 @@
-"""平台设置（settings 表）：platform_admin 读写全量，其余角色只读三个默认值键。
+"""平台设置（settings 表）：platform_admin 读写全量；ai_committee 读全量、写除
+`ADMIN_ONLY_KEYS` 以外的键；其余角色只读三个默认值键。
 
 `default_model` 是派生键：每次读取都从模型目录算（claude → codex 的默认模型），
 写入会被 `SettingsPatch` 以 422 拒绝；settings 表里遗留的同名行不再被读取。
@@ -33,7 +34,19 @@ router = APIRouter(
     prefix="/api/admin/settings", tags=["settings"], dependencies=[Depends(verify_csrf)]
 )
 # B008：同 platform_apps，require_roles(...) 不能写进参数默认值里，挪成模块级单例。
-_ADMINS = require_roles("platform_admin")
+_MANAGERS = require_roles("ai_committee", "platform_admin")
+# 登录方式、会话时长、令牌签发方和安全策略提示词：改错了会把人挡在门外或放宽 AI 员工的边界，
+# 只给 platform_admin 改；ai_committee 能看不能写。
+ADMIN_ONLY_KEYS = frozenset(
+    {
+        "bootstrap_admin_enabled",
+        "feishu_login_enabled",
+        "wecom_login_enabled",
+        "session_ttl_hours",
+        "jwt_issuer",
+        "prompt_security_policy",
+    }
+)
 
 
 async def _merged(store: SettingsStore, keys: tuple[str, ...] | None = None) -> dict[str, Any]:
@@ -112,7 +125,7 @@ async def _check_login_methods(
 
 @router.get("")
 async def get_settings_all(
-    _: User = Depends(_ADMINS),
+    _: User = Depends(_MANAGERS),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
@@ -123,13 +136,17 @@ async def get_settings_all(
 async def put_settings(
     body: SettingsPatch,
     request: Request,
-    actor: User = Depends(_ADMINS),
+    actor: User = Depends(_MANAGERS),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
     changes = body.changes()
     if not changes:
         raise ApiError(422, 422, "至少修改一个设置")
+    if actor.role != "platform_admin":
+        locked = sorted(ADMIN_ONLY_KEYS.intersection(changes))
+        if locked:
+            raise ApiError(403, 403, "只有平台管理员能修改：" + "、".join(locked))
     _check_not_null(changes)
     await _check_login_methods(request, session, store, changes)
     before = await _merged(store, tuple(changes))

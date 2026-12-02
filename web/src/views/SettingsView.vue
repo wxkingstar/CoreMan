@@ -3,9 +3,10 @@ import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
 import { useUnsavedChanges } from '@/composables/useUnsavedChanges'
 import { ElMessage } from 'element-plus'
-import { onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { bots, settings } from '@/api/admin'
+import { useAuthStore } from '@/stores/auth'
 import AlertSettings from '@/components/AlertSettings.vue'
 import AssistantPlatformSettings from '@/components/AssistantPlatformSettings.vue'
 import NotificationSettings from '@/components/NotificationSettings.vue'
@@ -13,6 +14,10 @@ import { PROMPT_SEGMENTS, type EffortLevel, type SettingsOut, type SettingsPatch
 import { EFFORT_LEVELS } from '@/utils/effort'
 
 const { t } = useI18n()
+// AI 委员会能看全部设置；登录方式、会话时长、令牌签发方、安全策略提示词和通知凭证只给平台管理员改
+// （后端 coreman/api/routers/settings.py::ADMIN_ONLY_KEYS）。
+const isPlatformAdmin = computed(() => useAuthStore().user?.role === 'platform_admin')
+const ADMIN_ONLY_PROMPTS = new Set(['security_policy'])
 
 const VERBOSITY_OPTIONS = [1, 2, 3, 4]
 const AUTO_SWITCH_MODES = ['off', 'observe', 'on'] as const
@@ -203,7 +208,10 @@ defineExpose({ form })
         :label="t('settings.bootstrapEnabled')"
         data-test="bootstrap"
       >
-        <el-switch v-model="form.bootstrap_admin_enabled" />
+        <el-switch
+          v-model="form.bootstrap_admin_enabled"
+          :disabled="!isPlatformAdmin"
+        />
       </el-form-item>
       <el-form-item v-if="!form.bootstrap_admin_enabled">
         <el-alert
@@ -219,13 +227,19 @@ defineExpose({ form })
         :label="t('settings.feishuLoginEnabled')"
         data-test="feishu-login"
       >
-        <el-switch v-model="form.feishu_login_enabled" />
+        <el-switch
+          v-model="form.feishu_login_enabled"
+          :disabled="!isPlatformAdmin"
+        />
       </el-form-item>
       <el-form-item
         :label="t('settings.wecomLoginEnabled')"
         data-test="wecom-login"
       >
-        <el-switch v-model="form.wecom_login_enabled" />
+        <el-switch
+          v-model="form.wecom_login_enabled"
+          :disabled="!isPlatformAdmin"
+        />
         <div class="hint">
           {{ t('settings.loginMethodsHint') }}
         </div>
@@ -293,6 +307,7 @@ defineExpose({ form })
       >
         <el-input-number
           :model-value="form.session_ttl_hours"
+          :disabled="!isPlatformAdmin"
           :min="1"
           :max="720"
           @update:model-value="setNumber('session_ttl_hours', $event)"
@@ -305,6 +320,7 @@ defineExpose({ form })
       >
         <el-input
           v-model="form.jwt_issuer"
+          :disabled="!isPlatformAdmin"
           style="width: 320px"
         />
       </el-form-item>
@@ -500,6 +516,7 @@ defineExpose({ form })
           >
             <el-input
               v-model="form[`prompt_${seg}`]"
+              :disabled="!isPlatformAdmin && ADMIN_ONLY_PROMPTS.has(seg)"
               type="textarea"
               :rows="8"
               :maxlength="20000"
@@ -542,7 +559,7 @@ defineExpose({ form })
     >
       {{ t('workspace.notifications') }}
     </h3>
-    <NotificationSettings />
+    <NotificationSettings v-if="isPlatformAdmin" />
     <AlertSettings />
   </div>
 </template>

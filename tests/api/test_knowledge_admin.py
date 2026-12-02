@@ -1,4 +1,4 @@
-"""调度员知识库的管理接口：只有平台管理员能用；设置、运行记录、群黑名单、条目与清除。"""
+"""调度员知识库的管理接口：只有 AI 委员会与平台管理员能用；设置、运行记录、群黑名单、条目与清除。"""
 
 from __future__ import annotations
 
@@ -78,8 +78,8 @@ async def seed(db_session, owner_id) -> Bot:
     return lead
 
 
-async def test_only_platform_admins_reach_the_knowledge_base(client, db_session) -> None:
-    await login_as(client, db_session, role="ai_committee")
+async def test_only_managers_reach_the_knowledge_base(client, db_session) -> None:
+    await login_as(client, db_session, role="team_lead")
     for method, path in (
         ("get", ""),
         ("get", "/runs"),
@@ -89,6 +89,9 @@ async def test_only_platform_admins_reach_the_knowledge_base(client, db_session)
         assert (await getattr(client, method)(BASE + path)).status_code == 403
     assert (await client.put(BASE + "/settings", json={"enabled": True})).status_code == 403
     assert (await client.post(BASE + "/items/purge", json={"ids": [1]})).status_code == 403
+    await login_as(client, db_session, role="ai_committee")
+    assert (await client.get(BASE)).status_code == 200
+    assert (await client.get(BASE + "/runs")).status_code == 200
 
 
 async def test_settings_runs_chats_and_items(client, db_session) -> None:

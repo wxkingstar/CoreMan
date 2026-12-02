@@ -12,7 +12,7 @@ import { formatDateTime } from '@/utils/format'
 const { t } = useI18n()
 const auth = useAuthStore()
 // 读端点对 team_lead / ai_committee / platform_admin 开放，写端点只对 platform_admin。
-const canWrite = computed(() => auth.user?.role === 'platform_admin')
+const canWrite = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
 
 const REFRESH_MS = 10_000
 

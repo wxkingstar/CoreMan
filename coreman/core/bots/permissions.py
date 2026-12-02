@@ -72,8 +72,8 @@ def can_toggle_bot(user: User, bot: Bot, member_ids: Collection[uuid.UUID]) -> b
 
 
 def can_delete_bot(user: User, bot: Bot) -> bool:
-    """删除机器人：创建者或 platform_admin。"""
-    return bot.created_by == user.id or user.role == "platform_admin"
+    """删除机器人：创建者或 manager。"""
+    return bot.created_by == user.id or is_manager(user)
 
 
 def can_manage_members(user: User, bot: Bot) -> bool:

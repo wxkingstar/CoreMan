@@ -91,8 +91,10 @@ def test_committee_and_admin() -> None:
         # 敏感字段不旁路
         assert not can_edit_bot(u, bot, set()) and not can_view_sensitive(u, bot, set())
     assert can_view_env_full(committee) and not can_view_env_full(admin)
-    assert can_delete_bot(admin, bot) and can_manage_members(admin, bot)
-    assert not can_delete_bot(committee, bot) and not can_manage_members(committee, bot)
+    for u in (committee, admin):
+        assert can_delete_bot(u, bot) and can_manage_members(u, bot)
+    lead = _user("team_lead", None)
+    assert not can_delete_bot(lead, bot) and not can_manage_members(lead, bot)
 
 
 def test_create_requires_team_for_member() -> None:

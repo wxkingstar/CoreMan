@@ -21,15 +21,44 @@ vi.mock('@/api/admin', () => ({
 
 vi.mock('@/components/AlertSettings.vue', () => ({ default: { template: '<div />' } }))
 
-vi.mock('@/components/NotificationSettings.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('@/components/NotificationSettings.vue', () => ({ default: { template: '<div data-test="notification-settings" />' } }))
 vi.mock('@/components/AssistantPlatformSettings.vue', () => ({ default: { template: '<div />' } }))
 
 import { settings } from '@/api/admin'
 import { i18n } from '@/i18n'
 import SettingsView from '@/views/SettingsView.vue'
+import { useAuthStore } from '@/stores/auth'
 
 describe('SettingsView', () => {
   beforeEach(() => setActivePinia(createPinia()))
+
+  // AI 委员会能看全部设置，登录方式、会话时长、签发方、安全策略提示词和通知凭证只读或不显示。
+  it('locks admin-only settings for the AI committee', async () => {
+    const role = 'ai_committee'
+    useAuthStore().user = { id: 'me', login_name: 'x', display_name: 'X', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const wrapper = mount(SettingsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    for (const k of ['bootstrap', 'feishu-login', 'wecom-login', 'session-ttl', 'jwt-issuer', 'prompt-security_policy']) {
+      expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(true)
+    }
+    for (const k of ['max-concurrent', 'prompt-runtime_tail']) {
+      expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(false)
+    }
+    expect(wrapper.find('[data-test="notification-settings"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('lets the platform admin edit every setting', async () => {
+    const role = 'platform_admin'
+    useAuthStore().user = { id: 'me', login_name: 'x', display_name: 'X', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const wrapper = mount(SettingsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    for (const k of ['bootstrap', 'session-ttl', 'jwt-issuer', 'prompt-security_policy']) {
+      expect(wrapper.get(`[data-test="${k}"]`).find('.is-disabled').exists()).toBe(false)
+    }
+    expect(wrapper.find('[data-test="notification-settings"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 
   it('submits only changed keys', async () => {
     const wrapper = mount(SettingsView, { global: { plugins: [ElementPlus, i18n] } })

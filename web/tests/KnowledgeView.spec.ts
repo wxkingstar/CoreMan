@@ -53,11 +53,11 @@ beforeEach(() => {
 })
 
 describe('dispatcher knowledge base (admin)', () => {
-  it('is open to platform administrators only', () => {
-    expect(MENU.find((entry) => entry.key === 'knowledge')).toMatchObject({ path: '/knowledge', roles: ['platform_admin'] })
+  it('is open to the AI committee and platform administrators', () => {
+    expect(MENU.find((entry) => entry.key === 'knowledge')).toMatchObject({ path: '/knowledge', roles: ['ai_committee', 'platform_admin'] })
     const route = router.resolve({ name: 'knowledge' })
     expect(route.path).toBe('/knowledge')
-    expect(route.meta.roles).toEqual(['platform_admin'])
+    expect(route.meta.roles).toEqual(['ai_committee', 'platform_admin'])
   })
 
   it('shows where things stand and what stops it from running', async () => {

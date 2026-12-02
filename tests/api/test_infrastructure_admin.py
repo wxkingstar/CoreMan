@@ -40,8 +40,13 @@ async def test_clients_secret_only_once_and_rotation_invalidates_previous(
     assert cipher.decrypt(row.secret_enc, "api_clients.secret_enc") != secret
     logs = list((await db_session.execute(select(AuditLog))).scalars())
     assert secret not in str([x.diff for x in logs])
-    await login_as(client, db_session, role="ai_committee")
+    # API 调用方 AI 委员会也能管；JWT 签名密钥只给平台管理员。
+    await login_as(client, db_session, role="team_lead")
     assert (await client.get("/api/admin/api-clients")).status_code == 403
+    await login_as(client, db_session, role="ai_committee")
+    assert (await client.get("/api/admin/api-clients")).status_code == 200
+    assert (await client.get("/api/admin/api-clients/silent-write-options")).status_code == 200
+    assert (await client.get("/api/admin/jwt-keys")).status_code == 403
     assert (await client.post("/api/admin/jwt-keys/rotate")).status_code == 403
 
 

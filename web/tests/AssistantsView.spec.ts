@@ -48,11 +48,11 @@ describe('personal assistants (admin)', () => {
     wrapper.unmount()
   })
 
-  it('is open to platform administrators only', () => {
-    expect(MENU.find((item) => item.key === 'assistants')).toMatchObject({ path: '/assistants', roles: ['platform_admin'] })
+  it('is open to the AI committee and platform administrators', () => {
+    expect(MENU.find((item) => item.key === 'assistants')).toMatchObject({ path: '/assistants', roles: ['ai_committee', 'platform_admin'] })
     const route = router.resolve({ name: 'assistants' })
     expect(route.path).toBe('/assistants')
-    expect(route.meta.roles).toEqual(['platform_admin'])
+    expect(route.meta.roles).toEqual(['ai_committee', 'platform_admin'])
   })
 
   it('shows who, where, health and counters, and says it is metadata only', async () => {

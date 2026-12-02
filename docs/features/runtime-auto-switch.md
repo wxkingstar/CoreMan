@@ -238,7 +238,7 @@
 
 ### 开关
 
-- 平台设置 `session_state_mirror`：`off`（默认）或 `on`。用 `coreman settings set session_state_mirror=on`，或 `PUT /api/admin/settings`（平台管理员）。设置页暂时没有这一项。
+- 平台设置 `session_state_mirror`：`off`（默认）或 `on`。用 `coreman settings set session_state_mirror=on`，或 `PUT /api/admin/settings`（AI 委员会或平台管理员）。设置页暂时没有这一项。
 - 只对声明了 `state_mirror_v1` 的节点生效，也就是升级到带这项能力的运行时版本的节点；没升级的节点照旧。缺少所需系统接口（逐级打开目录等）的平台上，节点把这项能力报成关。平台只在设置为 `on`、员工所在节点声明了能力时，才在对话请求里带上镜像字段。
 - 想让某台已升级的节点不参与：在这台节点的 `config.json` 里加 `"state_mirror": false` 后重启服务，它就不再声明这项能力。一个会话的原生文件超过多少字节就不镜像，由 `state_mirror_max_bytes` 控制，默认 1 GiB。
 - Claude、Codex、OpenCode 的会话会镜像；Antigravity 的会话不镜像（换运行时仍是文字续接）；个人助理从不镜像（它的目录在沙箱里）。
@@ -821,7 +821,7 @@
 - 层写成文字：换席位、同底座、同底座跨存储、跨底座、跨底座跨存储，对应「怎么排候选」里的第 1～5 层。「底座」指 AI 的种类：同底座是换到同一种 AI 的别的实例，跨底座是换到另一种 AI，模型会变。
 - 可以按员工、结果、原因、时间范围筛选；筛选条件写在地址栏里，刷新后还在。
 - 展开一行看当时排好的候选（最多保留前 20 个）：每个候选的层、去向、余量、已绑员工数，以及「有损」「只改绑定」「先读额度」这些标记（都是排方案时的提示）。切换作业的结论（已切换 / 失败 / 跳过）不存候选，只写当时有几个。
-- 顶上一栏是开关的状态：全平台档位（平台管理员有去「平台设置」的链接）；另外四项只显示——会话状态镜像（`session_state_mirror`）、跨存储增量同步（`workspace_delta_sync`）、依赖目录跟着走（`workspace_env_carry`）、跨底座接续摘要（有没有配 `HANDOFF_SUMMARY_*` 三个环境变量）。前三项仍用 `coreman settings set <设置项>=on` 或设置接口修改。前三项读的是进程里 60 秒的设置缓存，刚改完最多晚一分钟；接续摘要那一项看的是 api 进程自己的环境变量，而真正用它的是 worker 进程——两类进程的环境变量配得不一样时，这里显示的不代表实际。
+- 顶上一栏是开关的状态：全平台档位（带去「平台设置」的链接）；另外四项只显示——会话状态镜像（`session_state_mirror`）、跨存储增量同步（`workspace_delta_sync`）、依赖目录跟着走（`workspace_env_carry`）、跨底座接续摘要（有没有配 `HANDOFF_SUMMARY_*` 三个环境变量）。前三项仍用 `coreman settings set <设置项>=on` 或设置接口修改。前三项读的是进程里 60 秒的设置缓存，刚改完最多晚一分钟；接续摘要那一项看的是 api 进程自己的环境变量，而真正用它的是 worker 进程——两类进程的环境变量配得不一样时，这里显示的不代表实际。
 - 一条记录都没有时会说明原因：筛选没有命中；全平台档位是「关」（不自动换也不记录）；或者只是还没发生过。
 
 接口：`GET /api/admin/auto-switch-events` 多了 `until`（结束时间）与 `trigger`（原因）两个筛选；`GET /api/admin/auto-switch-events/gates` 返回上面那一栏的数据。命令行：`coreman bots auto-switch-log` 多了 `--until`、`--trigger`，`--gates` 只看上面那一栏。

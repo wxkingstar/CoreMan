@@ -30,14 +30,14 @@ export const MENU: readonly MenuItem[] = [
   { key: 'announcements', path: '/announcements', roles: ['ai_committee', 'platform_admin'] },
   { key: 'releaseNotes', path: '/release-notes' },
   { key: 'runtime', path: '/runtime', roles: ['team_lead', 'ai_committee', 'platform_admin'] },
-  { key: 'assistants', path: '/assistants', roles: ['platform_admin'] },
-  { key: 'knowledge', path: '/knowledge', roles: ['platform_admin'] },
+  { key: 'assistants', path: '/assistants', roles: ['ai_committee', 'platform_admin'] },
+  { key: 'knowledge', path: '/knowledge', roles: ['ai_committee', 'platform_admin'] },
   { key: 'users', path: '/users' },
   { key: 'apps', path: '/apps', roles: ['platform_admin'] },
   { key: 'audit', path: '/audit', roles: ['ai_committee', 'platform_admin'] },
   { key: 'systems', path: '/systems', roles: ['ai_committee', 'platform_admin'] },
-  { key: 'credentials', path: '/credentials', roles: ['platform_admin'] },
-  { key: 'settings', path: '/settings', roles: ['platform_admin'] },
+  { key: 'credentials', path: '/credentials', roles: ['ai_committee', 'platform_admin'] },
+  { key: 'settings', path: '/settings', roles: ['ai_committee', 'platform_admin'] },
 ]
 </script>
 

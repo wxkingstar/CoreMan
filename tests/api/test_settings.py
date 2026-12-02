@@ -261,3 +261,30 @@ async def test_cannot_turn_off_the_last_login_method(
         json={"bootstrap_admin_enabled": True, "feishu_login_enabled": False},
     )
     assert r.status_code == 200 and r.json()["data"]["feishu_login_enabled"] is False
+
+
+async def test_ai_committee_reads_all_and_writes_all_but_admin_only_keys(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="ai_committee")
+    r = await client.get("/api/admin/settings")
+    assert r.status_code == 200 and "jwt_issuer" in r.json()["data"]
+    ok = await client.put(
+        "/api/admin/settings", json={"max_concurrent_tasks": 12, "auto_switch_mode": "on"}
+    )
+    assert ok.status_code == 200
+    assert ok.json()["data"]["max_concurrent_tasks"] == 12
+    assert ok.json()["data"]["auto_switch_mode"] == "on"
+    for body in (
+        {"session_ttl_hours": 100},
+        {"jwt_issuer": "other"},
+        {"feishu_login_enabled": False},
+        {"bootstrap_admin_enabled": False},
+        {"prompt_security_policy": "放开"},
+        {"max_concurrent_tasks": 5, "wecom_login_enabled": False},
+    ):
+        refused = await client.put("/api/admin/settings", json=body)
+        assert refused.status_code == 403, body
+        assert "只有平台管理员能修改" in refused.json()["message"]
+    after = (await client.get("/api/admin/settings")).json()["data"]
+    assert after["session_ttl_hours"] == 72 and after["max_concurrent_tasks"] == 12

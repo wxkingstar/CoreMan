@@ -487,8 +487,10 @@ async def test_patch_delete_and_locking(
             f"/api/admin/bots/{bid}", json={"name": "x"}, headers={"If-Match": f'"{ver + 1}"'}
         )
     ).status_code == 403
+    # 删除：创建者或 manager（ai_committee / platform_admin）；外团队 team_lead 不行。
+    await login_as(client, db_session, role="team_lead")
     assert (await client.delete(f"/api/admin/bots/{bid}")).status_code == 403
-    await login_as(client, db_session, role="platform_admin")
+    await login_as(client, db_session, role="ai_committee")
     assert (await client.delete(f"/api/admin/bots/{bid}")).status_code == 200
     removed = (
         await db_session.execute(select(AuditLog).where(AuditLog.action == "bot.delete"))

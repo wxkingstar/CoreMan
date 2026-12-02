@@ -1,4 +1,4 @@
-"""调度员知识库的管理接口（仅 platform_admin 可用）：设置、运行记录、群与黑名单、条目与清除。
+"""调度员知识库的管理接口（ai_committee / platform_admin）：设置、运行记录、群与黑名单、条目与清除。
 
 抽取和编译都在后台跑（scheduler 每天一次，或命令行立即运行），这里不触发运行。清除条目和把群
 加进黑名单只改库：Wiki 里对应的内容由 scheduler 在几分钟内起清除回合去掉。
@@ -32,11 +32,11 @@ from coreman.core.db.models import (
 from coreman.core.kb import chats, runner
 from coreman.core.settings_store import SettingsStore
 
-_require_platform_admin = require_roles("platform_admin")
+_require_managers = require_roles("ai_committee", "platform_admin")
 router = APIRouter(
     prefix="/api/admin/knowledge",
     tags=["knowledge"],
-    dependencies=[Depends(verify_csrf), Depends(_require_platform_admin)],
+    dependencies=[Depends(verify_csrf), Depends(_require_managers)],
 )
 SETTING_FIELDS = ("enabled", "bot_key", "schedule", "quota", "review", "sensitive_keywords")
 PURGE_MAX = 200
@@ -111,7 +111,7 @@ async def overview(
 async def update_settings(
     body: SettingsIn,
     request: Request,
-    user: User = Depends(_require_platform_admin),
+    user: User = Depends(_require_managers),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
@@ -206,7 +206,7 @@ async def list_chats(
 async def exclude_chat(
     body: ChatIn,
     request: Request,
-    user: User = Depends(_require_platform_admin),
+    user: User = Depends(_require_managers),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
@@ -230,7 +230,7 @@ async def exclude_chat(
 async def include_chat(
     body: ChatIn,
     request: Request,
-    user: User = Depends(_require_platform_admin),
+    user: User = Depends(_require_managers),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
@@ -309,7 +309,7 @@ async def list_items(
 async def purge_items(
     body: PurgeIn,
     request: Request,
-    user: User = Depends(_require_platform_admin),
+    user: User = Depends(_require_managers),
     session: AsyncSession = Depends(get_session),
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:

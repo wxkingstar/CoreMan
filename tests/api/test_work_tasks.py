@@ -442,6 +442,12 @@ async def test_only_participants_change_a_task_but_anyone_can_comment(
     assert watched.json()["data"]["watching"] is True
     listed = (await client.get("/api/admin/work-tasks", params={"view": "watching"})).json()
     assert [i["code"] for i in listed["data"]["items"]] == [code]
+    # 管理员（AI 委员会、平台管理员）不是参与人也能改。
+    await login_as(client, db_session, display_name="dave", role="ai_committee")
+    assert (await client.get(f"/api/admin/work-tasks/{code}")).json()["data"]["can_manage"] is True
+    assert (
+        await client.post(f"/api/admin/work-tasks/{code}/cancel", json={"text": "不需要了"})
+    ).status_code == 200
 
 
 async def test_reject_still_counts_when_the_agent_cannot_take_it_back(

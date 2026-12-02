@@ -279,7 +279,10 @@ async def test_platform_apps_keep_secrets_out_of_argv_and_output(
 async def test_api_clients_and_jwt_keys(cli, db_session):
     await add_user(db_session, "ops", "platform_admin")
     await add_user(db_session, "bob", "ai_committee")
+    # AI 委员会能管 API 调用方，JWT 签名密钥只给平台管理员。
     code, _, err = await cli("clients", "list", "--as", "bob")
+    assert code == 0, err
+    code, _, err = await cli("clients", "jwt-keys", "--as", "bob")
     assert code == 1 and err.strip()
     code, out, err = await cli(
         "clients", "create", "demo-app", "--name", "演示", "--scope", "org", "--as", "ops"
