@@ -36,7 +36,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
 TRIGGERS = ("chat", "web", "cron", "rerun", "comment", "subtask", "resume", "handoff", "patrol")
 # 不需要「待领取」状态就能开工的触发方式。
-_RESTART = ("rerun", "resume", "patrol")
+_RESTART = ("rerun", "remark", "resume", "patrol")
 
 
 async def start(
@@ -274,11 +274,14 @@ async def answer(
     text: str,
     channel: Literal["web", "feishu"],
 ) -> None:
-    """网页和飞书卡片共用：回答，验收退回给 AI 员工的立刻排一轮重做。"""
+    """网页和飞书卡片共用：回答。验收退回、验收时写了自己的话，立刻交回 AI 员工排一轮。"""
     result = await service.answer(
         session, row, user, ask_id=ask_id, option=option, text=text, channel=channel
     )
-    if result.rerun_note is not None and row.assignee_bot_id:
+    # 退回重做，或验收时写了自己的话：都交回 AI 员工接着做（后者按补充的话处理）。
+    note = result.rerun_note if result.rerun_note is not None else result.remark_note
+    trigger = "rerun" if result.rerun_note is not None else "remark"
+    if note is not None and row.assignee_bot_id:
         bot = await session.get(Bot, row.assignee_bot_id)
         if bot is None:
             return
@@ -292,9 +295,9 @@ async def answer(
                     session,
                     row,
                     bot=bot,
-                    trigger="rerun",
+                    trigger=trigger,
                     triggered_by={"user_id": str(user.id), "name": name_of(user)},
-                    note=result.rerun_note,
+                    note=note,
                 )
         except WorkTaskError as exc:
             # 交不回去（例如代表人没私聊过它）：退回照样生效，改成等人叫它开工。
@@ -307,7 +310,7 @@ async def answer(
                 actor_type="system",
                 actor_id=None,
                 human_text=f"没能自动交回{bot.name}重做：{exc.message}",
-                detail={"reason": exc.message, "note": result.rerun_note},
+                detail={"reason": exc.message, "note": note},
             )
     if result.resume_note is not None:
         await resume(session, row, user, result.resume_note)
