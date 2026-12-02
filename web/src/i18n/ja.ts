@@ -932,6 +932,7 @@ export default {
     activeJustNow: '1 分未満',
     activeMinutes: '{n} 分',
     activeHours: '{h} 時間 {m} 分',
+    activeDialog: { title: '{name} の実行中タスク', started: '開始時刻', elapsed: '経過', who: '実行依頼者', kind: '種類', chat: '場所', unknown: '—', single: '個別チャット', group: 'グループ', kinds: { chat: '会話', cron_run: '定期タスク', command: 'コマンド', card_action: 'カード操作', group_observe: 'グループ傍聴', background_watch: 'バックグラウンド待機', assistant_subtask: 'サブタスク', systems_batch_run: '一括操作' } },
     publicPool: '共有プール',
     backend: { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', opencode: 'OpenCode' },
     saved: '保存しました',

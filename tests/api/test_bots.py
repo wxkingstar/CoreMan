@@ -11,10 +11,13 @@ from coreman.core.db.models import (
     AuditLog,
     Bot,
     BotMember,
+    InboundEvent,
     ModelCatalog,
     RelayServer,
     Task,
     Team,
+    User,
+    UserIdentity,
 )
 from tests.api.conftest import MASTER_KEY, login_as, login_existing
 from tests.fakes.runtime_node import attach_node
@@ -411,6 +414,61 @@ async def test_list_active_tasks(client: httpx.AsyncClient, db_session: AsyncSes
     active = items["busy"]["active_tasks"]
     assert active["count"] == 2
     assert datetime.fromisoformat(active["latest_started_at"]) == late
+
+
+async def test_bot_active_tasks_detail(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    team = await _team(db_session)
+    me = await login_as(client, db_session, role="member", team_id=team.id, display_name="我")
+    assert (await client.post("/api/admin/bots", json=_bot_body(bot_key="busy"))).status_code == 201
+    bot = (await db_session.execute(select(Bot))).scalars().one()
+    sender = User(login_name="sender", display_name="发消息的人", source="sync")
+    db_session.add(sender)
+    await db_session.flush()
+    db_session.add(UserIdentity(user_id=sender.id, platform="feishu", platform_user_id="ou_x"))
+    event = InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id="m1",
+        kind="message",
+        chat_type="group",
+        chat_id="oc_1",
+        sender_platform_user_id="ou_x",
+        payload={},
+        reply_context={},
+    )
+    db_session.add(event)
+    await db_session.flush()
+    early, late = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
+    db_session.add_all(
+        [
+            Task(
+                bot_id=bot.id,
+                kind="chat",
+                payload={},
+                status="claimed",
+                claimed_at=late,
+                inbound_event_id=event.id,
+            ),
+            Task(
+                bot_id=bot.id,
+                kind="cron_run",
+                payload={},
+                status="running",
+                started_at=early,
+                user_id=me.id,
+            ),
+            Task(bot_id=bot.id, kind="chat", payload={}, status="succeeded", started_at=early),
+        ]
+    )
+    await db_session.commit()
+    resp = await client.get(f"/api/admin/bots/{bot.id}/active-tasks")
+    assert resp.status_code == 200
+    rows = resp.json()["data"]
+    assert [(r["kind"], r["triggered_by"], r["chat_type"]) for r in rows] == [
+        ("cron_run", "我", None),
+        ("chat", "发消息的人", "group"),
+    ]
+    assert datetime.fromisoformat(rows[0]["started_at"]) == early
 
 
 async def test_patch_delete_and_locking(

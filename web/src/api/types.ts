@@ -168,6 +168,12 @@ export interface BotOut {
   env_vars?: Record<string, string>
   env_vars_full?: Record<string, string>
 }
+
+/** 员工手上进行中的一条任务；triggered_by 是触发人的显示名，查不到时为 null。 */
+export interface BotActiveTaskOut {
+  id: number; kind: string; status: string; started_at: string | null
+  chat_type: 'single' | 'group' | null; triggered_by: string | null
+}
 export interface BotIn {
   bot_key: string; platform: Platform; name: string; description: string
   avatar_url: string | null; team_id: string | null; relay_server_id: string | null

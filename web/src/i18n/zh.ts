@@ -930,6 +930,7 @@ export default {
     activeJustNow: '不到 1 分钟',
     activeMinutes: '{n} 分钟',
     activeHours: '{h} 小时 {m} 分钟',
+    activeDialog: { title: '{name} 进行中的任务', started: '开始时间', elapsed: '已运行', who: '触发人', kind: '类型', chat: '场景', unknown: '—', single: '私聊', group: '群聊', kinds: { chat: '对话', cron_run: '定时任务', command: '命令', card_action: '卡片操作', group_observe: '群聊旁听', background_watch: '后台等待', assistant_subtask: '子任务', systems_batch_run: '批量操作' } },
     publicPool: '公共池',
     backend: { claude: 'Claude', antigravity: 'Antigravity', codex: 'Codex', opencode: 'OpenCode' },
     saved: '已保存',
