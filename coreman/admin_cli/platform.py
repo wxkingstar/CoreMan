@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import mimetypes
 import sys
 from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 from coreman.admin_cli import output
@@ -1332,6 +1334,18 @@ def register_tasks(sub: Any) -> None:
     switch.add_argument("--on", dest="on", action="store_true", help="关注")
     switch.add_argument("--off", dest="on", action="store_false", help="取消关注")
 
+    p = leaf(ops, "attachments", "列出任务附件（群里发的、任务页上传的）", tasks_attachments)
+    p.add_argument("code", help="任务编号")
+
+    p = leaf(ops, "attachments-download", "下载一个任务附件", tasks_attachments_download)
+    p.add_argument("code", help="任务编号")
+    p.add_argument("id", type=int, help="附件 id（见 attachments）")
+    p.add_argument("-o", "--output", help="保存到的文件；不写时原样输出到标准输出")
+
+    p = leaf(ops, "attachments-upload", "给任务上传一个附件", tasks_attachments_upload)
+    p.add_argument("code", help="任务编号")
+    p.add_argument("file", help="本机文件路径")
+
     p = leaf(
         ops,
         "followup",
@@ -1668,6 +1682,67 @@ async def tasks_update(c: AdminClient, args: argparse.Namespace) -> int:
     if not body:
         raise CliError("没有要改的字段")
     return echo(args, await c.request("PATCH", f"{TASKS}/{args.code}", body=body))
+
+
+def _load(path: Path) -> bytes:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise CliError(f"读不了文件 {path}：{exc.strerror}") from None
+
+
+def _save(target: str, content: bytes) -> None:
+    try:
+        Path(target).write_bytes(content)
+    except OSError as exc:
+        raise CliError(f"写不了文件 {target}：{exc.strerror}") from None
+
+
+async def tasks_attachments(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = await c.request("GET", f"{TASKS}/{args.code}/attachments")
+    if args.json:
+        output.dump(rows)
+    elif not rows:
+        print("还没有附件")
+    else:
+        for row in rows:
+            print(f"{row['id']}\t{row['filename']}\t{row['size']}\t{row['from']}")
+    return 0
+
+
+async def tasks_attachments_download(c: AdminClient, args: argparse.Namespace) -> int:
+    resp = await c.http.get(f"{TASKS}/{args.code}/attachments/{args.id}/download")
+    if resp.status_code >= 400:
+        payload = resp.json() if resp.content else None
+        message = payload.get("message") if isinstance(payload, dict) else None
+        raise CliError(message or f"HTTP {resp.status_code}")
+    if args.output:
+        _save(args.output, resp.content)
+        print(f"已保存到 {args.output}（{len(resp.content)} 字节）")
+        return 0
+    sys.stdout.flush()
+    sys.stdout.buffer.write(resp.content)
+    sys.stdout.buffer.flush()
+    return 0
+
+
+async def tasks_attachments_upload(c: AdminClient, args: argparse.Namespace) -> int:
+    path = Path(args.file)
+    content = _load(path)
+    media = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    resp = await c.http.post(
+        f"{TASKS}/{args.code}/attachments", files={"file": (path.name, content, media)}
+    )
+    payload = resp.json() if resp.content else None
+    if resp.status_code >= 400 or (isinstance(payload, dict) and payload.get("code", 0) != 0):
+        message = payload.get("message") if isinstance(payload, dict) else None
+        raise CliError(message or f"HTTP {resp.status_code}")
+    row = payload["data"]
+    if args.json:
+        output.dump(row)
+    else:
+        print(f"已上传：{row['id']}\t{row['filename']}")
+    return 0
 
 
 async def tasks_watch(c: AdminClient, args: argparse.Namespace) -> int:

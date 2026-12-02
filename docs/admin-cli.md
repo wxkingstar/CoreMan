@@ -737,6 +737,9 @@ coreman tasks cancel T-12 ["原因"] --yes
 coreman tasks update T-12 [--title …] [--summary …] [--brief-file …] [--priority …] [--due … | --no-due] \
   [--reviewer … | --no-reviewer] [--review on|off]
 coreman tasks watch T-12 --on|--off
+coreman tasks attachments T-12                       # 任务附件：群里发给这件事的、任务页上传的
+coreman tasks attachments-download T-12 3 -o 价目表.pdf  # 下载一个附件（不写 -o 时输出到标准输出）
+coreman tasks attachments-upload T-12 ./报价.pdf      # 上传一个附件
 coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理的事：勾成办了、改回没办，或建成新任务
 ```
 
