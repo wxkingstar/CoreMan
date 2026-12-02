@@ -85,6 +85,18 @@ async def test_any_member_sees_tasks_and_the_agent_layer(
     assert (await client.get("/api/admin/work-tasks", params={"status": "x"})).status_code == 400
 
 
+async def test_detail_lists_avatars_of_the_people_in_it(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    task = await _seed(db_session)
+    me = await login_as(client, db_session, role="member", display_name="韩梅梅")
+    me.avatar_url = "https://example.com/hmm.png"
+    task.requester_user_id = me.id
+    await db_session.commit()
+    detail = (await client.get(f"/api/admin/work-tasks/{task.code}")).json()["data"]
+    assert detail["avatars"] == {"韩梅梅": "https://example.com/hmm.png"}
+
+
 async def test_the_list_shows_goals_only_and_counts_what_is_inside(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:

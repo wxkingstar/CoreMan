@@ -41,6 +41,18 @@ async def names_of(
     return names
 
 
+async def avatars_of(session: AsyncSession, user_ids: set[uuid.UUID]) -> dict[str, str]:
+    """成员名字 → 头像地址（没头像的不放）：任务页上提到人时画真实头像。"""
+    if not user_ids:
+        return {}
+    rows = await session.execute(
+        select(User.display_name, User.login_name, User.avatar_url).where(
+            User.id.in_(user_ids), User.avatar_url.is_not(None), User.avatar_url != ""
+        )
+    )
+    return {d or login: url for d, login, url in rows.all()}
+
+
 def ids_of(rows: list[WorkTask]) -> tuple[set[uuid.UUID], set[uuid.UUID]]:
     bots = {
         i for r in rows for i in (r.assignee_bot_id, r.dispatcher_bot_id, r.requester_bot_id) if i
@@ -480,6 +492,9 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
         "linked": linked,
         "watching": user is not None and user.id in watcher_ids,
         "watchers": [{"id": str(i), "name": names.get(str(i), "")} for i in watcher_ids],
+        "avatars": await avatars_of(
+            session, users | {t.assignee_user_id for t in tree if t.assignee_user_id}
+        ),
         "parent": {"code": parent.code, "title": parent.title} if parent else None,
         "children": children_out,
         "overview": await overview(session, row, children, tree, events, names, user),

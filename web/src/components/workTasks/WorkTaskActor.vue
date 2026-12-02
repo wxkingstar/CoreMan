@@ -1,12 +1,16 @@
 <script setup lang="ts">
 /**
  * 任务里的一个人或 AI 员工：AI 员工名字后面跟一个小图标，指上去（手机上点一下）提示这是 AI。
- * `chip`：嵌在一句话里时画成小胶囊，图标在前（真人是人形，AI 员工是机器人），一眼看出是谁。
+ * `chip`：嵌在一句话里时画成小胶囊，图标在前（真人有头像用真实头像、没有是人形，AI 员工是机器人），一眼看出是谁。
  */
+import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
-defineProps<{ actor: { type: string; name: string } | null; empty?: string; chip?: boolean }>()
+const props = defineProps<{ actor: { type: string; name: string } | null; empty?: string; chip?: boolean; avatar?: string }>()
 const { t } = useI18n()
+// 头像加载失败时退回人形图标。
+const broken = ref(false)
+watch(() => props.avatar, () => { broken.value = false })
 </script>
 
 <template>
@@ -15,8 +19,17 @@ const { t } = useI18n()
     class="task-actor"
     :class="{ chip, bot: actor.type === 'bot' }"
     :data-test="chip ? 'person-chip' : undefined"
+  ><img
+    v-if="chip && actor.type !== 'bot' && avatar && !broken"
+    class="person-avatar"
+    :src="avatar"
+    alt=""
+    referrerpolicy="no-referrer"
+    loading="lazy"
+    data-test="person-avatar"
+    @error="broken = true"
   ><svg
-    v-if="chip && actor.type !== 'bot'"
+    v-else-if="chip && actor.type !== 'bot'"
     class="person-mark"
     viewBox="0 0 16 16"
     aria-hidden="true"
@@ -91,6 +104,8 @@ const { t } = useI18n()
   background: var(--el-color-primary-light-9); box-shadow: inset 0 0 0 1px var(--el-color-primary-light-7);
 }
 .chip .ai-mark { width: 1.05em; height: 1.05em; }
+.chip:has(.person-avatar) { padding-left: 2px; }
+.person-avatar { width: 1.25em; height: 1.25em; flex-shrink: 0; border-radius: 50%; object-fit: cover; }
 .person-mark {
   width: 1.05em; height: 1.05em; flex-shrink: 0;
   fill: none; stroke: currentcolor; stroke-width: 1.5; stroke-linecap: round;
