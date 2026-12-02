@@ -338,7 +338,7 @@ class GroupObserveHandler:
     async def _awaited(
         self, session: Any, bot: Bot, chat_id: str, since: datetime, now: datetime
     ) -> list[str]:
-        """这一批里说话的人，正被调度员牵头的哪几件事等着（任务编号）。
+        """这一批里说话的人，正被调度员交接出去或牵头的哪几件事等着（任务编号）。
 
         等着的人见 `progress.awaited_users`：被问的人、代表人；办完不久、还留着要人处理的事时
         是代表人。
@@ -349,7 +349,8 @@ class GroupObserveHandler:
                 WorkTask.chat_id == chat_id,
                 WorkTask.source == "dispatch",
                 WorkTask.dispatcher_bot_id == bot.id,
-                WorkTask.assignee_bot_id == bot.id,
+                # 它牵头的，和它交给员工、正等人补充或确认的。
+                WorkTask.parent_id.is_(None),
                 or_(WorkTask.closed_at.is_(None), WorkTask.closed_at >= now - AWAITED_AFTER_DONE),
             )
             .order_by(WorkTask.id.desc())

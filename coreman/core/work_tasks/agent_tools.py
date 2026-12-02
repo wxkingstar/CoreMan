@@ -214,6 +214,9 @@ DESCRIPTIONS = {
         f"最多 {FOLLOWUPS_MAX} 条），会显示在群里这件事的卡上。要人点头后你还得接着做的事"
         "（例如同意合并）不写在这里：先用 ask_human 问，等答复、办完再交付。"
         "只在做完时用；卡住或等确认时不要交付。"
+        "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
+        "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
+        "补了平台交回你接着做。先用 list_attachments 看看是不是已经有了。"
     ),
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
@@ -349,6 +352,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "digest": _STR,
             "report": _STR,
             "followups": {"type": "array", "items": _STR},
+            "missing": _STR,
             "artifacts": {
                 "type": "array",
                 "items": {
@@ -915,6 +919,7 @@ async def submit_result(
         if not line or len(line) > LINE_MAX:
             raise Invalid(f"followups 第 {i + 1} 条要 1～{LINE_MAX} 字")
         followups.append(line)
+    missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
         session,
@@ -928,9 +933,15 @@ async def submit_result(
             "digest": digest,
             "report": report,
             "followups": followups,
+            "missing": missing,
         },
         chat_task_id=chat_task_id,
     )
+    if missing:
+        return {
+            "ok": True,
+            "next": "记下了：这件事停在等人补充。这一轮的回复先说已有的结论，再写清缺什么、请谁补",
+        }
     return {"ok": True, "next": "交付已记下，这一轮的回复简短说明结果即可"}
 
 

@@ -62,6 +62,8 @@ RELATED_TEXT_LIMIT = 300
 PAST_WINDOW = timedelta(days=90)
 _CODE = re.compile(r"\bT-\d+\b")
 _LINKED = re.compile(r"\[(T-\d+)\]\([^)]*\)")
+# 回复第一行写「还缺：…」（或「T-1 还缺：…」）：核心问题答不了，等人补。
+_MISSING = re.compile(r"^(?:T-\d+\s*)?还缺[:：]\s*(.+)$")
 
 
 def code_of(session_key: str) -> str | None:
@@ -458,6 +460,12 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             reply += f"做完后会交给{name_of(reviewer)}验收。"
     else:
         reply += "这是一件当场就能答完的事：直接回答，不要写任务编号。"
+    reply += (
+        "核心问题答不了（缺资料、缺权限、要人补信息）时不要当作做完：先用 list_attachments "
+        "看看文件是不是已经在任务上；还是缺的，第一行写「还缺：缺什么、请谁补」"
+        "（用 submit_result 时填 missing），后面再写已有的结论。"
+        "平台会停在等他补，补了交回你接着做。"
+    )
     root = row if row.parent_id is None else await session.get(WorkTask, row.root_id)
     if root is not None and is_lead(root):
         # 调度员牵头的目标：代表人把目标交出来时已经同意了测试环境里要做的事，不用一步一问；
@@ -589,8 +597,10 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         who = name_of(owner) if owner else "发起人"
         if (row.ask or {}).get("kind") == "pick":
             return f"🟡 卡住了，等{who}指定处理人"
-        stuck = str(waiting.get("human_text") or "").startswith("卡住")
-        return f"🟡 卡住了，等{who}处理" if stuck else f"🟡 等{who}确认"
+        said = str(waiting.get("human_text") or "")
+        if said.startswith("等补充"):
+            return f"🟡 等{who}补充（在群里回复或直接发文件就行）"
+        return f"🟡 卡住了，等{who}处理" if said.startswith("卡住") else f"🟡 等{who}确认"
     if row.status == "waiting" and waiting.get("kind") == "task":
         pending = [
             c
@@ -679,7 +689,14 @@ async def final_transition(
         .limit(1)
     )
     stuck = first.startswith(f"{row.code} 卡住")
-    if submitted is not None and verdict.log_status in ("success", "ask_user"):
+    # 核心问题还答不了（缺资料、要人补信息）：不算做完，停在等代表人补充，补了交回它接着做。
+    missing = str((submitted.agent_detail or {}).get("missing") or "") if submitted else ""
+    if not missing and (found := _MISSING.match(first)):
+        missing = found.group(1).strip()
+    if missing and verdict.log_status in ("success", "ask_user"):
+        outcome, kind = "input", "need_confirm"
+        first = f"还缺：{missing}"
+    elif submitted is not None and verdict.log_status in ("success", "ask_user"):
         outcome, kind = "done", "done"
         first = f"{row.code} 完成：{submitted.agent_detail.get('result', '')}"
     elif reported is not None:
@@ -706,6 +723,10 @@ async def final_transition(
             row.summary = result
     elif outcome == "confirm":
         _wait_on_principal(row, f"等确认：{result}")
+    elif outcome == "input":
+        # 不跟进的事也要跟进了：在群里出编号和卡片，等的人收到提醒。
+        row.tracked = True
+        _wait_on_principal(row, f"等补充：{missing}")
     elif reported is not None:
         detail = reported.agent_detail or {}
         handler = await _user(session, detail.get("handler"))
@@ -720,7 +741,8 @@ async def final_transition(
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
     if run is not None:
-        run.status, run.outcome, run.ended_at = outcome, text, now
+        status = "confirm" if outcome == "input" else outcome
+        run.status, run.outcome, run.ended_at = status, text, now
     if outcome == "done" and not row.report:
         has_children = await session.scalar(
             select(WorkTask.id).where(WorkTask.parent_id == row.id).limit(1)

@@ -437,6 +437,102 @@ async def test_simple_requests_say_who_took_it_without_a_task_code(
     assert task.status == "done" and task.summary == "找运维开通，发来页面上的 IP 即可。"
 
 
+async def test_a_reply_that_still_lacks_something_waits_for_the_requester(
+    db_engine, db_session, monkeypatch
+):
+    """核心问题答不了（缺资料）：不算做完，停在等发起人补充；群里出进展卡，他的消息流有提醒。"""
+    from coreman.core.db.models import OutboxItem
+    from coreman.core.work_tasks import nudges
+
+    answer = plan(
+        action="create",
+        reason="看文件",
+        tasks=[{"title": "分析收费表", "assignee": "data_bot", "summary": "看收费"}],
+    )
+
+    async def prepare(_bot):
+        await _person(db_session, "u1", "alice")
+        await db_session.commit()
+
+    _, _, _, _, _, staff = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="on", prepare=prepare
+    )
+    (task,) = list(await db_session.scalars(select(WorkTask)))
+    assert not task.tracked
+    _, body, reply = await _run_work_turn(
+        db_engine,
+        db_session,
+        monkeypatch,
+        staff[0].bot_id,
+        "还缺：两份 PDF 没收到，请发起人补发\nExcel 里没有这四种付款的单笔费用。",
+    )
+    turn = body["messages"][-1]["content"]
+    turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
+    assert "还缺：缺什么、请谁补" in turn
+    await db_session.refresh(task)
+    assert task.status == "waiting" and task.tracked
+    assert task.waiting_on["kind"] == "human"
+    assert task.waiting_on["user_id"] == str(task.requester_user_id)
+    assert task.waiting_on["human_text"] == "等补充：两份 PDF 没收到，请发起人补发"
+    assert "🟡 等alice补充" in reply.final_text
+
+    # 停下来等人：群里发一张进展卡，写明在等谁补什么。
+    (card,) = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key == f"work-task:{task.id}:progress")
+        )
+    )
+    shown = json.dumps(card.payload["card"], ensure_ascii=False)
+    assert "等补充：两份 PDF 没收到" in shown and "等人处理" in shown
+
+    # 卡片发出去之后，被等的人的消息流里出「等你处理」。
+    card.status, card.payload = "sent", {**card.payload, "_feishu_message_id": "om_card"}
+    await db_session.commit()
+    await nudges.pending_tick(db_session, datetime.now(UTC))
+    await db_session.commit()
+    feeds = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like(f"pending-feed:{task.id}:wait:%"))
+        )
+    )
+    assert len(feeds) == 1 and feeds[0].payload["_pending_feed"]["message_id"] == "om_card"
+
+
+async def test_asking_for_progress_lists_what_the_group_has_in_hand(
+    db_engine, db_session, monkeypatch
+):
+    """有人问「有结论了吗」：平台按库里的数据列出这个群在办的事，不让调度员自己编。"""
+
+    async def prepare(bot):
+        db_session.add(
+            WorkTask(
+                title="分析收费表",
+                status="waiting",
+                platform="feishu",
+                chat_id=CHAT,
+                tracked=True,
+                source="dispatch",
+                assignee_bot_id=bot.id,
+                dispatcher_bot_id=bot.id,
+                waiting_on={"kind": "human", "user_id": None, "human_text": "等补充：两份 PDF"},
+            )
+        )
+        await db_session.commit()
+
+    _, _, stream, decision, _, _ = await _dispatch_turn(
+        db_engine,
+        db_session,
+        monkeypatch,
+        plan(action="status", reason="问进展"),
+        mode="on",
+        prepare=prepare,
+        text_factory=lambda: "有结论了吗",
+    )
+    assert decision.outcome == "dispatch_status"
+    assert "这个群在办的事（1）" in stream.final_text
+    assert "分析收费表" in stream.final_text and "等补充：两份 PDF" in stream.final_text
+
+
 async def test_live_dispatcher_asks_in_the_group_when_unclear(db_engine, db_session, monkeypatch):
     answer = plan(action="clarify", reason="不清楚", question="要看线上还是门店？")
     _, _, stream, decision, _, _ = await _dispatch_turn(
@@ -987,7 +1083,7 @@ async def test_a_finished_goal_keeps_listening_only_while_it_left_things_for_peo
     assert await progress.awaited_users(db_session, goal) == {goal.principal_user_id}
 
     note = dispatch.note(STAFF, [], [goal], {}, awaited=[goal.code])
-    assert f"你牵头的 {goal.code} 正在等的人在说话" in note and "- none" in note
+    assert f"{goal.code} 正在等的人在说话" in note and "- none" in note
 
 
 async def _person(session, pid, name):

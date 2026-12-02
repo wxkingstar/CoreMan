@@ -11,6 +11,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import uuid
 from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -106,6 +108,53 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
                     "user": pid,
                     "message_id": mid,
                     "question": clip(question, 60),
+                    "code": root.code,
+                    "again": day > 0,
+                }
+            },
+        )
+        sent += 1 if made is not None else 0
+    return sent + await _waiting_tick(session, now)
+
+
+async def _waiting_tick(session: AsyncSession, now: datetime) -> int:
+    """群里的事停在等某人（补充、确认、卡住要他处理）：他的消息流里同样出「等你处理」。"""
+    roots = await session.scalars(
+        select(WorkTask).where(
+            WorkTask.parent_id.is_(None),
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "human",
+            WorkTask.dispatcher_bot_id.is_not(None),
+        )
+    )
+    sent = 0
+    for root in roots:
+        # 卡住了要人处理、指定处理人：已经作为问题画在卡上，由上面按问题提醒。
+        if root.ask or not progress.group_root(root) or root.dispatcher_bot_id is None:
+            continue
+        waiting = root.waiting_on or {}
+        raw = waiting.get("user_id") or root.principal_user_id
+        to = uuid.UUID(str(raw)) if raw else None
+        mid = await card_message_id(session, root)
+        pid = await feishu_user_id(session, to) if to else None
+        if not mid or not pid:
+            continue
+        text = str(waiting.get("human_text") or "等你处理")
+        since = root.updated_at or now
+        day = int((now - since) / DAY) if now > since else 0
+        mark = hashlib.sha256(text.encode()).hexdigest()[:8]
+        made = await outbox.add(
+            session,
+            bot_id=root.dispatcher_bot_id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=f"pending-feed:{root.id}:wait:{mark}:{day}",
+            target={"chat_id": root.chat_id, "user_id": pid},
+            payload={
+                "_pending_feed": {
+                    "user": pid,
+                    "message_id": mid,
+                    "question": clip(text, 60),
                     "code": root.code,
                     "again": day > 0,
                 }
