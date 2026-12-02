@@ -136,9 +136,14 @@ class ConverseStage(ChatStageBase):
                     ctx.log.warning("sse_silent", seconds=int(now - silent_since))
                     silent_since = now
                     if pre.writer.check_stuck():
-                        # 命令行很久没有任何事件、又不在已知长等待里：卡片标「疑似卡住」，不中断。
+                        # 命令行很久没有任何事件、又不在已知长等待里：卡片标「疑似卡住」，先不中断。
                         ctx.log.warning("cli_suspected_stuck")
                         await pre.writer.flush(force=True)
+                    elif pre.writer.stuck_too_long():
+                        # 标了疑似卡住之后仍然一直没有动静：自动停掉，告诉人停在哪、为什么。
+                        ctx.log.warning("cli_stuck_stopped")
+                        out.cancelled, out.reason = True, "stuck_timeout"
+                        return out
                 await supervisor.on_progress(now, pre.writer.pending_text, pre.writer.boundaries)
                 if out.ask_user:
                     return out

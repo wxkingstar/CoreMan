@@ -214,6 +214,42 @@ def test_writer_marks_stuck_once_outside_known_waits(monkeypatch: pytest.MonkeyP
     assert "stuck" not in w.activity
 
 
+def test_a_background_monitor_is_a_known_wait_even_after_the_reply_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """开了 Monitor 等后台结果、接着写一句「我等结果」：期限内不算卡住，也不会被自动停。"""
+    now = [START]
+    monkeypatch.setattr(stream_writer, "_now", lambda: now[0])
+    w = _writer()
+    w.add_tool("Monitor", "回归测试结果", "")
+    assert "until" in w.activity
+    w.add_text("回归还在跑，我等结果。")
+    now[0] = START + timedelta(minutes=29)
+    assert not w.check_stuck() and not w.stuck_too_long()
+    # Monitor 到期之后还是一点动静都没有：照常标疑似卡住，再到时限才自动停。
+    now[0] = START + timedelta(minutes=31)
+    assert w.check_stuck()
+    assert not w.stuck_too_long()
+    now[0] = START + timedelta(seconds=liveness.STUCK_STOP_SECONDS)
+    assert w.stuck_too_long()
+
+
+def test_stuck_too_long_only_after_the_stop_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [START]
+    monkeypatch.setattr(stream_writer, "_now", lambda: now[0])
+    w = _writer()
+    w.add_tool("Bash", "", "make check")
+    now[0] = START + timedelta(seconds=liveness.STUCK_SECONDS)
+    assert w.check_stuck() and not w.stuck_too_long()
+    now[0] = START + timedelta(seconds=liveness.STUCK_STOP_SECONDS - 1)
+    assert not w.stuck_too_long()
+    now[0] = START + timedelta(seconds=liveness.STUCK_STOP_SECONDS)
+    assert w.stuck_too_long()
+    w.add_text("回来了")  # 有了新动静就不算
+    assert not w.stuck_too_long()
+    assert liveness.interrupt_reason("stuck_timeout", None) == liveness.REASON_STUCK
+
+
 def test_preview_shows_the_last_action_quiet_and_stuck():
     from datetime import UTC, datetime, timedelta
 
