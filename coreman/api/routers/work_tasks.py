@@ -690,7 +690,13 @@ async def list_attachments(
     _active(user)
     root = await attachments.root_of(session, await _load(session, code))
     rows = await attachments.listed(session, root.id)
-    return {"code": 0, "data": [attachments.brief(a) for a in rows]}
+    return {
+        "code": 0,
+        "data": [
+            {**attachments.brief(a), "can_delete": attachments.can_remove(root, a, user)}
+            for a in rows
+        ],
+    }
 
 
 @router.get("/{code}/attachments/{attachment_id}/download", response_model=None)
@@ -708,6 +714,27 @@ async def download_attachment(
     if found is None or found.work_task_id != root.id or stored is None:
         raise not_found("附件不存在")
     return await serve(request.app.state.settings, stored)
+
+
+@router.delete("/{code}/attachments/{attachment_id}")
+async def delete_attachment(
+    code: str,
+    attachment_id: int,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    root = await _load(session, root.code, lock=True)
+    found = await session.get(WorkTaskAttachment, attachment_id)
+    if found is None or found.work_task_id != root.id:
+        raise not_found("附件不存在")
+    try:
+        await attachments.remove(session, root, found, user, datetime.now(UTC))
+    except WorkTaskError as exc:
+        raise _fail(exc) from exc
+    await session.commit()
+    return {"code": 0, "data": None}
 
 
 @router.post("/{code}/attachments")

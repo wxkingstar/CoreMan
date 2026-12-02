@@ -1,11 +1,12 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
 const api = vi.hoisted(() => ({
   attachments: vi.fn(),
   uploadAttachment: vi.fn(),
+  deleteAttachment: vi.fn(),
   attachmentUrl: (code: string, id: number) => `/api/admin/work-tasks/${code}/attachments/${id}/download`,
 }))
 vi.mock('@/api/workTasks', () => ({ workTasks: api }))
@@ -24,6 +25,7 @@ describe('WorkTaskAttachments', () => {
   beforeEach(() => {
     api.attachments.mockReset()
     api.uploadAttachment.mockReset()
+    api.deleteAttachment.mockReset()
   })
 
   it('标出每个文件的类型', async () => {
@@ -86,6 +88,41 @@ describe('WorkTaskAttachments', () => {
     expect(api.uploadAttachment).toHaveBeenCalledTimes(2)
     expect(document.body.textContent).toContain('big.mp4 上传失败：单个文件不能超过 100MB')
     expect(api.attachments).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('能删的才有删除按钮，确认后删掉', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 1, filename: 'mine.txt', content_type: 'text/plain', size: 1, from: '李雷', added_at: null, can_delete: true },
+      { id: 2, filename: 'theirs.txt', content_type: 'text/plain', size: 1, from: '韩梅梅', added_at: null, can_delete: false },
+    ])
+    api.deleteAttachment.mockResolvedValue(null)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = mountIt()
+    await flushPromises()
+    const buttons = wrapper.findAll('[data-test="attachment-delete"]')
+    expect(buttons).toHaveLength(1)
+    await buttons[0].trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledWith(expect.stringContaining('mine.txt'), expect.any(String), expect.any(Object))
+    expect(api.deleteAttachment).toHaveBeenCalledWith('T-1', 1)
+    expect(wrapper.findAll('[data-test="attachment-item"]').map((x) => x.text())).toEqual([expect.stringContaining('theirs.txt')])
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('取消确认就不删', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 1, filename: 'mine.txt', content_type: 'text/plain', size: 1, from: '李雷', added_at: null, can_delete: true },
+    ])
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    const wrapper = mountIt()
+    await flushPromises()
+    await wrapper.find('[data-test="attachment-delete"]').trigger('click')
+    await flushPromises()
+    expect(api.deleteAttachment).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[data-test="attachment-item"]')).toHaveLength(1)
+    confirm.mockRestore()
     wrapper.unmount()
   })
 })
