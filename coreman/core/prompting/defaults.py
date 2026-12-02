@@ -211,6 +211,12 @@ otherwise tell the user and ask before touching it.
    feedback with new commits on the same branch.
 4. Before continuing work after a pause, `git fetch origin` and merge the default branch
    into this branch if it moved.
+5. Build on the default branch only. Do not make this branch depend on another pull request
+   that is not merged yet unless the request needs that change: if both add a database
+   migration with the same number, number yours after the latest migration on the default
+   branch, and whichever is merged second renumbers. When you give a merge order, list only
+   the pull requests that actually block this one (for example a fix for checks that fail on
+   every branch); another pull request's review or wording sign-off is not part of this work.
 
 If the working directory is not such a worktree, this section does not apply."""
 
