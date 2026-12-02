@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.db.models import (
@@ -40,6 +41,9 @@ DAILY_HOUR = 10
 # 10 点之后这么久内发；调度器每 30 秒一轮，错过（例如正在发布）就等第二天。
 DAILY_WINDOW = timedelta(minutes=30)
 DAILY_LINES = 5
+# 回头看多久以内发出的「等你处理」「待确认」卡片。
+CLEAR_LOOKBACK = timedelta(days=7)
+CONFIRM_FEED_TTL = timedelta(hours=24)
 
 
 async def card_message_id(session: AsyncSession, root: WorkTask) -> str | None:
@@ -73,6 +77,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
         )
     )
     sent = 0
+    active: set[tuple[str, str]] = set()
     roots: dict[int, WorkTask | None] = {}
     for row in asks:
         to = ask_to(row)
@@ -96,6 +101,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
             since = row.created_at
         day = int((now - since) / DAY) if now > since else 0
         question = str((row.ask or {}).get("question") or row.title)
+        active.add((str(root.chat_id), pid))
         made = await outbox.add(
             session,
             bot_id=root.dispatcher_bot_id,
@@ -114,10 +120,68 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
             },
         )
         sent += 1 if made is not None else 0
-    return sent + await _waiting_tick(session, now)
+    sent += await _waiting_tick(session, now, active)
+    await _clear_answered(session, now, active)
+    await _expire_confirm_feeds(session, now)
+    return sent
 
 
-async def _waiting_tick(session: AsyncSession, now: datetime) -> int:
+async def _clear_answered(
+    session: AsyncSession, now: datetime, active: set[tuple[str, str]]
+) -> None:
+    """「等你处理」发出去以后，这个群里已经没有在等他的事了（答过、事情结束）：删掉那张卡片。"""
+    items = await session.scalars(
+        select(OutboxItem).where(
+            OutboxItem.kind == "send",
+            OutboxItem.status == "sent",
+            OutboxItem.dedupe_key.like("pending-feed:%"),
+            OutboxItem.created_at >= now - CLEAR_LOOKBACK,
+        )
+    )
+    for item in items:
+        chat = str((item.target or {}).get("chat_id") or "")
+        user = str((item.target or {}).get("user_id") or "")
+        if not chat or not user or (chat, user) in active:
+            continue
+        await outbox.add(
+            session,
+            bot_id=item.bot_id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=f"pending-feed-clear:{item.id}",
+            target={"user_id": user},
+            payload={"_feed_delete": {"biz": feishu_open.chat_biz(chat), "user": user}},
+        )
+
+
+async def _expire_confirm_feeds(session: AsyncSession, now: datetime) -> None:
+    """「待确认」卡片 24 小时没处理（确认卡多半被新的一张替掉了）：删掉，不一直挂在消息列表里。"""
+    items = await session.scalars(
+        select(OutboxItem).where(
+            OutboxItem.kind == "send",
+            OutboxItem.status == "sent",
+            OutboxItem.payload.has_key("_feed"),
+            OutboxItem.created_at < now - CONFIRM_FEED_TTL,
+            OutboxItem.created_at >= now - CLEAR_LOOKBACK,
+        )
+    )
+    for item in items:
+        marker = (item.payload or {}).get("_feed")
+        item.payload = {k: v for k, v in (item.payload or {}).items() if k != "_feed"}
+        if not isinstance(marker, dict) or not marker.get("biz") or not marker.get("user"):
+            continue
+        await outbox.add(
+            session,
+            bot_id=item.bot_id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=f"confirm-feed-ttl:{item.id}",
+            target={"user_id": str(marker["user"])},
+            payload={"_feed_delete": {"biz": str(marker["biz"]), "user": str(marker["user"])}},
+        )
+
+
+async def _waiting_tick(session: AsyncSession, now: datetime, active: set[tuple[str, str]]) -> int:
     """群里的事停在等某人（补充、确认、卡住要他处理）：他的消息流里同样出「等你处理」。"""
     roots = await session.scalars(
         select(WorkTask).where(
@@ -139,6 +203,7 @@ async def _waiting_tick(session: AsyncSession, now: datetime) -> int:
         pid = await feishu_user_id(session, to) if to else None
         if not mid or not pid:
             continue
+        active.add((str(root.chat_id), pid))
         text = str(waiting.get("human_text") or "等你处理")
         since = root.updated_at or now
         day = int((now - since) / DAY) if now > since else 0

@@ -1504,16 +1504,33 @@ class FeishuTransport:
             user = await self._initiator(card)
         if not user:
             return
-        biz = feed.confirm_biz(mid)
-        if await feed.create(
-            self,
-            biz_id=biz,
-            user_id=user,
-            title=f"{self.bot_name}：有一项操作等你确认",
-            preview=title or "点开会话处理",
-            status=("待确认", "danger"),
-            link=feed.open_link(self, str(item.target.get("chat_id") or "") or None),
-        ):
+        chat = str(item.target.get("chat_id") or "")
+        title_line = f"{self.bot_name}：有一项操作等你确认"
+        if chat:
+            # 一个会话一张：再出一张确认卡时改写同一张，不在消息列表里叠好几张。点开就删
+            # （人已经看到了），确认卡被点过、作废时也删，24 小时没处理的由任务平台清掉。
+            biz = feishu_open.chat_biz(chat)
+            made = await feed.upsert(
+                self,
+                biz_id=biz,
+                user_id=user,
+                title=title_line,
+                preview=title or "点开会话处理",
+                status=("待确认", "danger"),
+                link=feed.open_link(self, chat, clear=(item.id, user)),
+            )
+        else:
+            biz = feed.confirm_biz(mid)
+            made = await feed.create(
+                self,
+                biz_id=biz,
+                user_id=user,
+                title=title_line,
+                preview=title or "点开会话处理",
+                status=("待确认", "danger"),
+                link=feed.open_link(self, None),
+            )
+        if made:
             item.payload = {**item.payload, "_feed": {"biz": biz, "user": user}}
 
     async def long_done_feed(self, item: OutboxItem) -> bool:
@@ -1582,7 +1599,8 @@ class FeishuTransport:
             title=f"{self.bot_name}：等你处理",
             preview=f"{prefix}{meta.get('question') or ''}（{meta.get('code') or ''}）",
             status=("等你处理", "danger"),
-            link=feed.open_link(self, chat, position=position),
+            # 点开就删：人已经看到了；问题答完、事情不再等他时任务平台也会删。
+            link=feed.open_link(self, chat, position=position, clear=(item.id, user)),
             notify=True,
         )
 
