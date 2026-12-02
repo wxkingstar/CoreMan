@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 from sqlalchemy import select
 
 from coreman.core.chat import dispatch
 from coreman.core.db.models import Task, WorkTask
-from coreman.core.work_tasks import execute, flow, service
+from coreman.core.work_tasks import agent_tools, execute, flow, service
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_group_manage import _group, _use
 
@@ -74,9 +76,7 @@ async def test_development_group_keeps_the_tech_owner_as_principal(
     assert not row.principal_pinned and service.drive(row, bob.id)
 
 
-async def test_lead_hears_who_is_waited_on_and_the_risk_rule(
-    db_session, monkeypatch: pytest.MonkeyPatch
-):
+async def test_lead_hears_who_is_waited_on(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     made = await _use(
         db_session,
@@ -91,12 +91,11 @@ async def test_lead_hears_who_is_waited_on_and_the_risk_rule(
             "assignee": {"type": "human", "id": str(alice.id)},
         },
     )
-    note = await dispatch._speaker_notes(db_session, row, alice.id, "alice")
-    # alice 还有在等她接手的事：调度员要判断她这条话是不是答复；她不是代表人，有风险先问 bob。
+    note = await dispatch._waiting_notes(db_session, row, [str(alice.id)])
+    # alice 还有在等她接手的事：调度员要判断她这批话是不是答复。
     assert made["code"] in note and "resolve_task" in note
-    assert "技术负责人bob" in note and "ask_human" in note
-    # bob 是代表人、也没有在等他的事：不用补。
-    assert await dispatch._speaker_notes(db_session, row, bob.id, "bob") == ""
+    # bob 没有在等他的事：不用补。
+    assert await dispatch._waiting_notes(db_session, row, [str(bob.id)]) == ""
 
 
 async def test_lead_resolves_a_person_task_answered_another_way(
@@ -192,3 +191,227 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
         )
     )
     assert resumed is not None and "我提供了银行收款明细" in resumed.payload["work_note"]
+
+
+async def _discussion(db_session, row, speaker, speakers):
+    """有人在任务群里讨论：平台交给牵头调度员的那一轮（讨论汇总）。"""
+    await dispatch.hand_off(
+        db_session,
+        row,
+        event_id=(await db_session.scalar(select(Task).order_by(Task.id))).inbound_event_id,
+        requester_pid=f"ou_{speaker.login_name}",
+        note=f"{speaker.login_name}：页面改叫 Bank Deposits",
+        discussion=[str(u.id) for u in speakers],
+        dedupe=uuid.uuid4().hex,
+    )
+    await db_session.commit()
+    return await db_session.scalar(
+        select(Task)
+        .where(Task.session_key == f"work:{row.code}", Task.payload["work_mode"].astext != "")
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+
+
+async def test_someone_else_speaking_makes_a_discussion_turn(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """技术负责人 bob 固定：alice 在群里说话不换代表人，交给调度员的是一轮讨论汇总。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+    await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="append", task_code=row.code, note="alice：改个名字"),
+        dispatcher=lead,
+        chat_id=row.chat_id,
+        event_id=turn.inbound_event_id,
+        requester_id=alice.id,
+        requester_name="alice",
+        staff=[],
+        decision_id=None,
+        chat_task_id=turn.id,
+        live=True,
+        requester_pid="ou_alice",
+    )
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert row.principal_user_id == bob.id
+    queued = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}",
+            Task.payload["work_trigger"].astext == "dispatch",
+        )
+    )
+    assert queued.payload["work_mode"] == "discussion"
+    assert queued.payload["work_speakers"] == [str(alice.id)]
+
+    # 开轮时不因为说话的不是代表人而拦下。
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat import work
+
+    resolved = await work.resolve(db_session, SimpleNamespace(task=queued, turn_notes=[]))
+    assert resolved is not None and resolved[0].speaker.user_id == alice.id
+
+
+async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    talk = await _discussion(db_session, row, alice, [alice])
+    names = {t["name"] for t in agent_tools.definitions(group_lead=True, discussion=True)}
+    assert names == set(agent_tools.DISCUSSION_TOOLS)
+    assert "propose_plan" not in {t["name"] for t in agent_tools.definitions(group_lead=True)}
+    # 不以谁的身份做事：派活被拦下。
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "create_task",
+        {"title": "改名", "brief": "x", "assignee": {"type": "bot", "id": str(staff[0].id)}},
+    )
+    assert refused["error"] == "refused" and "propose_plan" in refused["message"]
+
+    first = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "alice 提议页面改叫 Bank Deposits", "plan": "派 Selling 改页面名"},
+    )
+    assert first["version"] == 1, first
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == first["code"]))
+    assert child.assignee_user_id == bob.id and child.ask["to_user_id"] == str(bob.id)
+    old_ask = child.ask["id"]
+
+    # 确认前又讨论了：同一件确认事项换成最新结论，旧卡作废。
+    talk = await _discussion(db_session, row, alice, [alice])
+    second = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "alice 改口：叫 Incoming Funds", "plan": "派 Selling 改页面名"},
+    )
+    assert second["code"] == first["code"] and second["version"] == 2
+    child = await _fresh(db_session, child)
+    assert child.ask["id"] != old_ask and "Incoming Funds" in child.ask["context"]
+    with pytest.raises(service.WorkTaskError):
+        await execute.answer(
+            db_session, child, bob, ask_id=old_ask, option="o1", text="", channel="feishu"
+        )
+
+    # 普通轮次没有 propose_plan。
+    assert (await _use(db_session, row, lead, cipher, turn, "propose_plan", {}))["error"] == (
+        "refused"
+    )
+
+    # bob 点了最新一版：交回调度员，以 bob（代表人）的身份推进，带上讨论结论。
+    row = await _fresh(db_session, row)
+    row.status = "waiting"
+    row.waiting_on = {"kind": "task", "codes": [child.code], "wake_on": "any"}
+    child = await _fresh(db_session, child)
+    await execute.answer(
+        db_session, child, bob, ask_id=child.ask["id"], option="o1", text="", channel="feishu"
+    )
+    await flow.settle(
+        db_session, child, before_ask=None, before_status="todo", actor_id=bob.id, base_url=BASE
+    )
+    await db_session.commit()
+    resumed = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}", Task.payload["work_trigger"].astext == "resume"
+        )
+    )
+    assert resumed.user_id == bob.id and "act_as" not in resumed.payload["work_triggered_by"]
+    assert "Incoming Funds" in resumed.payload["work_note"]
+
+
+async def test_an_answer_resumes_as_the_person_who_answered(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "ask_human",
+        {
+            "question": "页面用哪个名字？",
+            "options": ["A", "B"],
+            "context": "x",
+            "to_user_id": str(alice.id),
+        },
+    )
+    await _use(db_session, row, lead, cipher, turn, "wait_for", {})
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await execute.answer(
+        db_session, child, alice, ask_id=child.ask["id"], option="o2", text="", channel="feishu"
+    )
+    await flow.settle(
+        db_session, child, before_ask=None, before_status="todo", actor_id=alice.id, base_url=BASE
+    )
+    await db_session.commit()
+    resumed = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}", Task.payload["work_trigger"].astext == "resume"
+        )
+    )
+    assert resumed.user_id == alice.id
+    assert resumed.payload["work_triggered_by"]["act_as"] == str(alice.id)
+    row = await _fresh(db_session, row)
+    assert row.principal_user_id == bob.id
+
+    # 以答复人身份交回的那一轮开轮时不拦。
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat import work
+
+    resolved = await work.resolve(db_session, SimpleNamespace(task=resumed, turn_notes=[]))
+    assert resolved is not None and resolved[0].speaker.user_id == alice.id
+
+
+async def test_discussion_resolves_only_what_its_speakers_owed(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "create_task",
+        {"title": "提供样本", "brief": "x", "assignee": {"type": "human", "id": str(alice.id)}},
+    )
+    talk = await _discussion(db_session, row, bob, [bob])
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "resolve_task",
+        {"code": made["code"], "result": "给了"},
+    )
+    assert refused["error"] == "invalid_arguments"
+    talk = await _discussion(db_session, row, alice, [alice])
+    done = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "resolve_task",
+        {"code": made["code"], "result": "给了"},
+    )
+    assert done["ok"], done

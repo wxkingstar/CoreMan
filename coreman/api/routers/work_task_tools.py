@@ -16,6 +16,7 @@ from coreman.api.errors import ApiError
 from coreman.api.routers.objects import serve
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
+from coreman.core.chat.dispatch import DISCUSSION
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
@@ -85,7 +86,11 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             assistant=is_assistant(bot),
             dispatcher=group_create.is_dispatcher(bot),
         ) + (
-            agent_tools.definitions(group_lead=await group_manage.own_group(session, current, bot))
+            agent_tools.definitions(
+                group_lead=await group_manage.own_group(session, current, bot),
+                # 讨论汇总那一轮：只列能用的几个（调用时 agent_tools.invoke 也会拦）。
+                discussion=(task.payload or {}).get("work_mode") == DISCUSSION,
+            )
             if current
             else []
         )

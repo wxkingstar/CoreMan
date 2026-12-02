@@ -17,6 +17,7 @@ shadow 只记录。每次判断（含跳过）都写进 `group_observe_decisions
 
 from __future__ import annotations
 
+import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -525,6 +526,13 @@ class GroupObserveHandler:
             else None
         )
         note = "\n".join(f"{line.sender}：{line.text}" for line in heard)
+        # 代表人锁定（开发类任务群固定技术负责人）时，这一批里只要有别人说话，就是一轮讨论汇总：
+        # 不以谁的身份做事，要动手的请技术负责人确认（见 dispatch.DISCUSSION_NOTE）。
+        discussion: list[str] | None = None
+        if lead.principal_pinned:
+            ids = [await self._sender_id(session, line.event_id) for line in heard]
+            if any(uid != lead.principal_user_id for uid in ids):
+                discussion = list(dict.fromkeys(str(uid) for uid in ids if uid))
         row = await self._record(session, bot, chat_id, event_id, mode, "task_group")
         codes, _ = await dispatch.record(
             session,
@@ -540,6 +548,7 @@ class GroupObserveHandler:
             live=True,
             requester_pid=pid,
             base_url=ctx.public_base_url,
+            discussion=discussion,
         )
         row.dispatch = {
             "plan": {"action": "append", "task_code": lead.code, "note": note},
@@ -548,6 +557,20 @@ class GroupObserveHandler:
         }
         await self._finish(session, ctx, "succeeded", None, {"task_group": lead.code})
         return True
+
+    @staticmethod
+    async def _sender_id(session: Any, event_id: int | None) -> uuid.UUID | None:
+        """一条群消息的发言人对应的成员；认不出来时为 None。"""
+        inbound = await session.get(InboundEvent, event_id) if event_id else None
+        pid = str(inbound.sender_platform_user_id or "") if inbound is not None else ""
+        if not pid:
+            return None
+        found: uuid.UUID | None = await session.scalar(
+            select(UserIdentity.user_id).where(
+                UserIdentity.platform == "feishu", UserIdentity.platform_user_id == pid
+            )
+        )
+        return found
 
     async def _record(
         self,

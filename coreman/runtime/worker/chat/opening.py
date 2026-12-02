@@ -559,6 +559,12 @@ class OpenStage(ChatStageBase):
         # 冷启动归纳口吻的那一轮用不到这些，一样都不挂。机器人自己配的静态环境变量不受影响。
         unattended = platform_turns.unattended(ctx.task)
         cold_start = ctx.task.kind == COLD_START_KIND
+        # 任务群里的讨论汇总（技术负责人固定、有别人说话）：这一轮不以任何人的身份做事，
+        # 业务系统令牌与 MCP、操作目录、员工自己的环境变量、云签名代理、个人能力都不挂；
+        # 要动手的由调度员请技术负责人确认（见 dispatch.DISCUSSION）。
+        from coreman.core.chat.dispatch import DISCUSSION
+
+        discussion = ctx.task.payload.get("work_mode") == DISCUSSION
         # 没人点名的轮次（旁听插话、调度）由没人确认过的群消息触发，却会以消息作者的身份拿到
         # 令牌：令牌会进运行环境的系统（env、mcp）这类轮次不签发，平台代理的系统照常（写由服务端
         # 把住）。员工开了「没人点名时也下发」的照旧。告警轮次不在其内：它以管理员配置的服务用户
@@ -567,7 +573,7 @@ class OpenStage(ChatStageBase):
         unprompted = origin in ("observe", "dispatch") and not bot.unprompted_system_tokens
         catalog_mount = (
             None
-            if alert_turn or cold_start or joined
+            if alert_turn or cold_start or joined or discussion
             else await catalog_policy.mount_for(
                 session,
                 relay=relay,
@@ -590,7 +596,7 @@ class OpenStage(ChatStageBase):
             mcp_supported=mcp_ok,
             unattended=unattended,
             # 写进后台阶段的进程：环境沿用开工那一轮，本轮签发了也用不上，还会留下误导的签发记录。
-            withhold=cold_start or joined,
+            withhold=cold_start or joined or discussion,
             unprompted=unprompted,
             # 调度员只安排不干活，本来就不用这些系统：不必告诉它「本轮不可用」。
             unprompted_note=origin != "dispatch",
@@ -614,7 +620,9 @@ class OpenStage(ChatStageBase):
             platform_user_id=intake.speaker.platform_user_id,
             session_id=str(info.relay_session_id),
             speaker=intake.speaker,
-            bot_env={} if alert_turn else await effective_env(session, ctx.cipher, bot),
+            bot_env={}
+            if alert_turn or discussion
+            else await effective_env(session, ctx.cipher, bot),
         )
         if ctx.task.payload.get("origin") != "dispatch":
             # 调度员只安排不干活：调度回合不挂业务系统令牌。
@@ -831,27 +839,28 @@ class OpenStage(ChatStageBase):
         ):
             # 主动插话只答不做：求助同事、个人工具、定时任务、索要凭证这些有后果的能力都不挂，
             # 真要做就由它认领、等对方 @ 它，走正常回合。
-            from coreman.runtime.worker.chat.collaboration import configure
+            if not discussion:
+                from coreman.runtime.worker.chat.collaboration import configure
 
-            extra, env = await configure(session, ctx, intake, info, extra, env)
-            from coreman.runtime.worker.chat.personal import configure as configure_personal
+                extra, env = await configure(session, ctx, intake, info, extra, env)
+                from coreman.runtime.worker.chat.personal import configure as configure_personal
 
-            extra, env = await configure_personal(
-                session, ctx, intake, info.relay_session_id, extra, env
-            )
-            extra, env = await wecom_personal.configure(
-                session, ctx, intake, info.relay_session_id, extra, env
-            )
-            from coreman.runtime.worker.chat import schedules
+                extra, env = await configure_personal(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
+                extra, env = await wecom_personal.configure(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
+                from coreman.runtime.worker.chat import schedules
 
-            extra, env = await schedules.configure(
-                session, ctx, intake, info.relay_session_id, extra, env
-            )
-            from coreman.runtime.worker.chat import feishu_docs
+                extra, env = await schedules.configure(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
+                from coreman.runtime.worker.chat import feishu_docs
 
-            extra, env = await feishu_docs.configure(
-                session, ctx, intake, info.relay_session_id, extra, env
-            )
+                extra, env = await feishu_docs.configure(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
             from coreman.runtime.worker.chat import work_tools
 
             # 私聊（含单人群）里能提议建任务；任务会话里的是做任务用的同名工具。
@@ -890,7 +899,7 @@ class OpenStage(ChatStageBase):
                     extra += agent_tools.TASK_POLICY
             from coreman.runtime.worker.chat import credentials
 
-            if unattended:
+            if unattended or discussion:
                 extra, env = credentials.withhold(ctx, extra, env)
             else:
                 extra, env, personal_secrets = await credentials.configure(
@@ -906,7 +915,7 @@ class OpenStage(ChatStageBase):
             # 助理无人在场的一轮挂上，写由代理按任务类型拒绝；冷启动那一轮不挂。
             # 静默执行的业务系统任务也不挂：云产品写操作要在私聊里点确认卡。
             user_id=None
-            if alert_turn or cold_start or bot_help or joined or api_silent
+            if alert_turn or cold_start or bot_help or joined or api_silent or discussion
             else intake.speaker.user_id,
             origin_kind="chat",
             env=env,

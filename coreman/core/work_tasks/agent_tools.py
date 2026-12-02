@@ -17,9 +17,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.collaboration_setup import credentials
-from coreman.core.chat.dispatch import is_lead
+from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskAttachment
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask, WorkTaskAttachment
 from coreman.core.work_tasks import (
     attachments,
     cards,
@@ -34,6 +34,7 @@ from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
     FORWARD,
+    PLAN_BRIEF_PREFIX,
     SUMMARY_MAX,
     TITLE_MAX,
     WorkTaskError,
@@ -63,6 +64,13 @@ LINE_MAX = 80
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
 ADD_MAX = 20
+# 讨论汇总那一轮（见 dispatch.DISCUSSION）能用的：看附件、按答复记完成、请技术负责人确认。
+# 不以谁的身份做事，派活、改计划、群管理、交付都不行。
+DISCUSSION_TOOLS = frozenset(
+    {"list_attachments", "read_attachment", "resolve_task", "propose_plan"}
+)
+PLAN_QUESTION = "按讨论结论推进吗？"
+PLAN_APPROVE = {"key": "o1", "label": "同意，按这个推进"}
 # 只给牵头、而且这件事有群的调度员。
 GROUP_TOOLS = frozenset(
     {
@@ -254,6 +262,12 @@ DESCRIPTIONS = {
         "就用它把那件事记成完成（code），result ≤60 字给人看，写他给了什么"
         "（如「他发了 11 月的收款明细」）。没解决就不要用，那件事继续等他。"
     ),
+    "propose_plan": (
+        "讨论汇总那一轮用：群里讨论得出要做的事时，请技术负责人确认。summary 写讨论结论"
+        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给技术负责人；"
+        "确认前又有讨论，再调一次更新成最新结论（同一件确认事项，旧卡作废，他只看得到最新的）。"
+        "他确认后平台以他的身份交回你推进。"
+    ),
     "add_to_group": (
         "把同事或 AI 员工拉进这件事的群：ids 是 find_assignees 返回的 id（同事要带 query 查）。"
         "要在群里和人沟通、问人或派活前，先把他拉进群，不要私聊；已经在群里的不用拉。"
@@ -428,6 +442,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["code", "result"],
         "additionalProperties": False,
     },
+    "propose_plan": {
+        "type": "object",
+        "properties": {"summary": _STR, "plan": _STR},
+        "required": ["summary", "plan"],
+        "additionalProperties": False,
+    },
     "add_to_group": {
         "type": "object",
         "properties": {"ids": {"type": "array", "items": _STR, "maxItems": ADD_MAX}},
@@ -499,11 +519,13 @@ class Invalid(Exception):
     """参数不合规：员工改了能重交（stop=false）。"""
 
 
-def definitions(*, group_lead: bool = False) -> list[dict[str, Any]]:
+def definitions(*, group_lead: bool = False, discussion: bool = False) -> list[dict[str, Any]]:
+    """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan。"""
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
-        if group_lead or name not in GROUP_TOOLS
+        if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
+        and (group_lead or name not in GROUP_TOOLS)
     ]
 
 
@@ -1246,6 +1268,89 @@ async def resolve_task(
     return {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
 
 
+async def propose_plan(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
+) -> dict[str, Any]:
+    """讨论有了要做的事：请技术负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。"""
+    if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
+        raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
+    tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    if tech is None or tech.status != "active":
+        raise WorkTaskError(409, "技术负责人不存在或已停用：先在群里核实技术负责人")
+    summary = _long(args, "summary", "讨论结论")
+    plan = _long(args, "plan", "打算怎么做")
+    context = f"讨论结论：{summary}\n打算怎么做：{plan}"
+    child = await session.scalar(
+        select(WorkTask)
+        .where(
+            WorkTask.parent_id == row.id,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.ask["plan"].astext == "true",
+        )
+        .with_for_update()
+        .limit(1)
+    )
+    before = dict(child.ask) if child is not None and child.ask else None
+    version = int((before or {}).get("version") or 0) + 1
+    if child is None:
+        await _check_room(session, row)
+        child = _child(row, me, title=f"问：{PLAN_QUESTION}", summary="", brief="")
+        child.assignee_user_id, child.start_mode = tech.id, "manual"
+        number = await session.scalar(
+            select(func.count())
+            .select_from(WorkTask)
+            .where(WorkTask.parent_id == row.id, WorkTask.brief.like("[问题]%"))
+        )
+        child.code = f"{row.code}-Q{int(number or 0) + 1}"
+        session.add(child)
+        await session.flush()
+    child.brief = PLAN_BRIEF_PREFIX + context.removeprefix("讨论结论：")
+    ask = make_ask(
+        kind="question",
+        to_user_id=tech.id,
+        question=PLAN_QUESTION,
+        options=[dict(PLAN_APPROVE)],
+        why="群里的讨论有了结论，要你确认再推进",
+    )
+    # 只有最新一版的卡能点：卡片上的 ask id 变了，点旧卡会被拒绝（见 service.answer）。
+    child.ask = {**ask, "context": clip(context, CONTEXT_SHOWN), "plan": True, "version": version}
+    add_event(
+        session,
+        child,
+        kind="asked" if version == 1 else "plan_updated",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=(
+            f"{me.name}请{name_of(tech)}确认讨论结论"
+            + ("" if version == 1 else f"（第 {version} 版，旧卡作废）")
+        ),
+        detail={"summary": summary, "plan": plan, "version": version},
+    )
+    if version == 1:
+        add_event(
+            session,
+            row,
+            kind="subtask",
+            actor_type="bot",
+            actor_id=str(me.id),
+            human_text=f"请{name_of(tech)}确认讨论结论（{child.code}）",
+            detail={"child": child.code, "context": context},
+        )
+    await cards.sync(
+        session,
+        child,
+        before_ask=before,
+        before_status=child.status if before else "",
+        actor_id=None,
+        base_url=base_url,
+    )
+    return {
+        "code": child.code,
+        "version": version,
+        "next": f"结束这一轮；{name_of(tech)}确认后平台以他的身份交回你推进",
+    }
+
+
 async def add_to_group(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], cipher: Cipher | None
 ) -> dict[str, Any]:
@@ -1374,8 +1479,29 @@ async def invoke(
     base_url: str,
     cipher: Cipher | None = None,
 ) -> dict[str, Any]:
+    turn = await session.get(Task, chat_task_id)
+    payload = (turn.payload if turn is not None else None) or {}
+    discussion = payload.get("work_mode") == DISCUSSION
+    if discussion and name not in DISCUSSION_TOOLS:
+        return {
+            "error": "refused",
+            "stop": False,
+            "message": "讨论汇总这一轮不以谁的身份做事，只能汇总、回答：要动手就用 propose_plan "
+            "请技术负责人确认",
+        }
+    if name == "propose_plan" and not discussion:
+        return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}
     try:
         async with session.begin_nested():
+            if discussion and name == "resolve_task":
+                child = await _own_child(session, row, me, args)
+                speakers = {str(x) for x in payload.get("work_speakers") or []}
+                if str(child.assignee_user_id) not in speakers:
+                    raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
+            if name == "propose_plan":
+                proposed = await propose_plan(session, row, me, args, base_url)
+                await progress.refresh(session, row, base_url=base_url)
+                return proposed
             if name == "list_attachments":
                 root = await attachments.root_of(session, row)
                 rows = await attachments.listed(session, root.id)

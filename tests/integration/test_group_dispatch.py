@@ -1399,3 +1399,44 @@ async def test_messages_in_a_task_group_go_straight_to_its_lead(db_engine, db_se
     # 没有分诊回合，只有它牵头那件事的一轮，补充的原话带进去。
     assert [c.session_key for c in chats] == [f"work:{goal.code}"]
     assert "先把人拉进群" in chats[0].payload["work_note"]
+
+
+async def test_others_talking_in_a_pinned_task_group_make_a_discussion_turn(
+    db_engine, db_session, monkeypatch
+):
+    """技术负责人固定的任务群：这一批里有别人说话，交给调度员的是讨论汇总（不以谁的身份做事）。"""
+    from coreman.core.db.models import WorkTaskEvent
+
+    async def human_count(bot, chat_id, cipher):
+        return 5
+
+    monkeypatch.setattr(dispatch, "human_count", human_count)
+    bot = await dispatcher_bot(db_session, "on")
+    bot.platform = "feishu"
+    goal = await _led_goal(
+        db_session, bot, status="waiting", waiting_on={"kind": "queue"}, principal_pinned=True
+    )
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=goal.id,
+            kind="comment",
+            actor_type="human",
+            human_text="建了任务群",
+            agent_detail={"chat_id": CHAT},
+        )
+    )
+    await db_session.commit()
+    await say(db_session, bot, "om1", "页面名先定 A", user="u1")
+    await say(db_session, bot, "om2", "我觉得叫 B 更好", user="u2")
+    observes = await tasks_of(db_session, bot, "group_observe")
+    await quiet_down(db_session, bot)
+    # 两条消息各排了一次判断，跑最后那次（前一次被它取代）。
+    await run_observe(db_engine, db_session, observes[-1], FakeDecider(0.0))
+    decision = await db_session.scalar(select(GroupObserveDecision))
+    assert decision.outcome == "task_group", (decision.outcome, decision.dispatch)
+    (chat,) = await tasks_of(db_session, bot, "chat")
+    assert chat.payload["work_mode"] == "discussion"
+    assert chat.payload["work_speakers"] == [str(goal.principal_user_id)]
+    assert "我觉得叫 B 更好" in chat.payload["work_note"]
+    await db_session.refresh(goal)
+    assert goal.principal_user_id == goal.requester_user_id

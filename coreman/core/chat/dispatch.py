@@ -119,6 +119,23 @@ def is_lead(row: WorkTask) -> bool:
     return row.dispatcher_bot_id is not None and row.assignee_bot_id == row.dispatcher_bot_id
 
 
+# 任务群里代表人锁定、有别人说话时交给牵头调度员的那一轮（载荷 work_mode）。
+DISCUSSION = "discussion"
+DISCUSSION_NOTE = (
+    "这一轮是讨论汇总：群里有人（不只是技术负责人）讨论了这件事，上面是这一批的原话。"
+    "这一轮不以任何人的身份做事——业务系统、MCP、派活、改计划这些都用不了，只能：\n"
+    "- 只是问进度、闲聊、澄清已知的信息：直接回答，不出卡；\n"
+    "- 有人用别的方式答复了在等他的事：用 resolve_task 记成完成（by_user_id 写答复人），"
+    "平台会以答复人的身份交回你接着推；\n"
+    "- 讨论得出要做的事（改变要做的东西、派新的活、要查或改数据）：用 propose_plan 写下"
+    "讨论结论（summary，写明谁提的）和打算怎么做（plan），请技术负责人确认。确认前又有讨论，"
+    "再调一次 propose_plan 更新成最新结论（同一件确认事项，旧卡作废）。确认后平台以技术负责人"
+    "的身份交回你推进；\n"
+    "- 和目标无关的新需求照常拒绝，请他私聊另建任务。\n"
+    "回复会发到群里，写成一两句人话。"
+)
+
+
 # 牵头任务的本轮块：调度员在任务会话里按目标拆子任务、等结果、排下一步。
 LEAD_NOTE = (
     "这件事由你牵头。你仍然不自己查询、不动手改东西：做任务的规则里「能自己做就自己做」"
@@ -149,9 +166,9 @@ LEAD_NOTE = (
     "- 只推进这件事的目标：群里有人提和目标无关的新需求（另一个系统、另一个页面、另一件事），"
     "不在这件事里推进——不拆子任务、不改计划、不并进进展卡，在群里回一句这不在这件事的目标里，"
     "请他私聊你另建任务。和目标有关、只是补充或修正细节的照常处理。\n"
-    "- 开发类任务群固定以技术负责人的身份做：别人在群里补充、发文件不换代表人，子任务也以"
-    "技术负责人的身份做。别人的话照着做会改变要做的东西、要动正式环境的数据或配置、"
-    "或有别的执行风险时，先用 ask_human 问技术负责人能不能这样做，同意了再派。\n"
+    "- 开发类任务群固定以技术负责人的身份做：别人在群里讨论时，平台交给你的是「讨论汇总」"
+    "那一轮，不能以谁的身份做事，只汇总、回答，要动手的用 propose_plan 请技术负责人确认，"
+    "他确认后平台交回你、以他的身份推进。你问的人答复后，平台以答复人的身份交回你。\n"
     "- 这件事有群时，所有沟通都在群里，不私聊：要问的人、要派活的同事和 AI 员工不在群里，"
     "先用 add_to_group 拉进群再问、再派。\n"
     "- 群是你建的，你就是这个群的管家：开工时用 set_announcement 写好群公告并置顶，"
@@ -628,12 +645,17 @@ async def record(
     live: bool = False,
     requester_pid: str = "",
     base_url: str = "",
+    discussion: list[str] | None = None,
 ) -> tuple[list[str], str | None]:
     """把决定记成任务和事件；返回涉及的任务编号，以及要回在群里的一行（不发言时为 None）。
 
     试运行（`live = False`）：任务状态 shadow，不交接、不发消息。开启时任务直接排进执行员工
     的队列，追加的补充也排一轮给原执行员工。每次交接都在群里说一行交给了谁：跟进的任务带编号，
     不跟进的不带编号。
+
+    `discussion`：任务群里代表人锁定、这一批有别人说话时，说过话的人（用户 id）。补充照样交给
+    牵头的调度员，但那一轮是「讨论汇总」：不以谁的身份做事，只汇总、回答、出确认卡给技术负责人
+    （见 `DISCUSSION_NOTE`）。
     """
     by_key = {e.key: e for e in staff}
     actor = {"actor_type": "bot", "actor_id": str(dispatcher.id), "chat_task_id": chat_task_id}
@@ -753,7 +775,14 @@ async def record(
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
             if live and assignee is not None and target.status != "shadow":
                 # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
-                if requester_id is not None and drive(target, requester_id):
+                if (
+                    discussion is None
+                    and target.principal_pinned
+                    and requester_id != target.principal_user_id
+                ):
+                    # 代表人锁定（开发类任务群固定技术负责人）、说话的不是他：这一轮只是讨论汇总。
+                    discussion = [str(requester_id)] if requester_id else []
+                if discussion is None and requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
                             work_task_id=target.id,
@@ -764,10 +793,23 @@ async def record(
                         )
                     )
                 note = plan.note
-                if requester_id is not None and is_lead(target):
-                    note += await _speaker_notes(session, target, requester_id, requester_name)
+                if is_lead(target):
+                    note += await _waiting_notes(
+                        session,
+                        target,
+                        discussion
+                        if discussion is not None
+                        else [str(requester_id)]
+                        if requester_id
+                        else [],
+                    )
                 await hand_off(
-                    session, target, event_id=event_id, requester_pid=requester_pid, note=note
+                    session,
+                    target,
+                    event_id=event_id,
+                    requester_pid=requester_pid,
+                    note=note,
+                    discussion=discussion,
                 )
                 if is_lead(target):
                     line = f"收到，记进 {task_link(target.code, base_url)} 了"
@@ -884,15 +926,14 @@ async def _adopt(
     return row, f"@{name} 开工了：{row.title}（{link}）"
 
 
-async def _speaker_notes(
-    session: AsyncSession, lead: WorkTask, speaker_id: uuid.UUID, speaker: str
-) -> str:
-    """牵头的事里有人说话：交给调度员时补上它要判断的两件事。
+async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[str]) -> str:
+    """牵头的事里有人说话：这件事里还在等他们回答或接手的，交给调度员判断。
 
-    1. 这件事里还在等他回答或接手的：他直接在群里回话、发文件，往往就是答复，要调度员判断；
-    2. 代表人锁定、他又不是代表人：话照样用，但有执行风险的先问技术负责人。
+    他没点卡片、直接在群里回话或发文件，往往就是答复。
     """
-    lines: list[str] = []
+    ids = [uuid.UUID(raw) for raw in user_ids if raw]
+    if not ids:
+        return ""
     waiting = list(
         await session.scalars(
             select(WorkTask)
@@ -901,36 +942,34 @@ async def _speaker_notes(
                 WorkTask.id != lead.id,
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 or_(
-                    WorkTask.assignee_user_id == speaker_id,
-                    WorkTask.ask["to_user_id"].astext == str(speaker_id),
+                    WorkTask.assignee_user_id.in_(ids),
+                    WorkTask.ask["to_user_id"].astext.in_([str(i) for i in ids]),
                 ),
             )
             .order_by(WorkTask.id)
             .limit(5)
         )
     )
-    if waiting:
-        items = "\n".join(
-            f"- {row.code}「{row.title}」"
+    if not waiting:
+        return ""
+    names = {
+        user.id: name_of(user)
+        for user in await session.scalars(select(User).where(User.id.in_(ids)))
+    }
+    items = []
+    for row in waiting:
+        to = row.assignee_user_id
+        items.append(
+            f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）"
             + (f"，问的是：{row.ask.get('question')}" if row.ask else "")
-            for row in waiting
         )
-        lines.append(
-            f"{speaker}还有在等他回答或接手的事：\n{items}\n"
-            "他没点卡片、直接在群里回话或发文件，也可能就是答复：对照问题判断这条消息是否已经"
-            "解决了它。解决了就用 resolve_task 把那件记成完成（result 写他给了什么），再接着推；"
-            "没解决就照常处理，那件事继续等他。"
-        )
-    if lead.principal_pinned and lead.principal_user_id not in (None, speaker_id):
-        principal = await session.get(User, lead.principal_user_id)
-        tech = (lead.owners or {}).get("tech") or {}
-        who = tech.get("name") or name_of(principal) or "技术负责人"
-        lines.append(
-            f"{speaker}不是这件事的代表人：这一轮和之后的子任务仍以技术负责人{who}的身份做。"
-            "他的话是补充信息，可以直接用；但照着做会改变要做的东西、要动正式环境的数据或配置、"
-            f"或有别的执行风险时，先用 ask_human 问{who}能不能这样做，同意了再派。"
-        )
-    return ("\n\n" + "\n\n".join(lines)) if lines else ""
+    return (
+        "\n\n刚说话的人里有在等他回答或接手的事：\n"
+        + "\n".join(items)
+        + "\n他没点卡片、直接在群里回话或发文件，也可能就是答复：对照问题判断这批消息是否已经"
+        "解决了它。解决了就用 resolve_task 把那件记成完成（result 写他给了什么，by_user_id "
+        "写答复人），再接着推；没解决就照常处理，那件事继续等他。"
+    )
 
 
 async def hand_off(
@@ -941,6 +980,7 @@ async def hand_off(
     requester_pid: str,
     note: str = "",
     dedupe: str = "",
+    discussion: list[str] | None = None,
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
 
@@ -978,6 +1018,11 @@ async def hand_off(
                 "platform_user_id": requester_pid,
                 # 同一个任务的补充排在上一轮之后，不替代正在做的那一轮。
                 "serialize_session": True,
+                **(
+                    {"work_mode": DISCUSSION, "work_speakers": discussion}
+                    if discussion is not None
+                    else {}
+                ),
             },
         ),
     )
