@@ -367,7 +367,15 @@ class SchedulerService(Service):
     async def _work_tasks_loop(self) -> None:
         """任务平台：账本镜像（API 任务、求助）与截止提醒。"""
         from coreman.core.chat import decider as decider_mod
-        from coreman.core.work_tasks import attachments, due, ledger, nudges, patrol, pr_watch
+        from coreman.core.work_tasks import (
+            attachments,
+            due,
+            ledger,
+            nudges,
+            patrol,
+            pr_watch,
+            sources,
+        )
 
         while not self._stop.is_set():
             try:
@@ -402,6 +410,12 @@ class SchedulerService(Service):
                         await session.commit()
                     async with self._factory() as session:
                         await attachments.sweep(session, now)
+                        await session.commit()
+                    async with self._factory() as session:
+                        # 依据的群消息被撤回、改过：暂停复盘或交回员工（见 sources）。
+                        nudged += await sources.tick(
+                            session, now, self._cipher, get_settings().public_base_url
+                        )
                         await session.commit()
                     if mirrored or reminded or woke or nudged:
                         self._log.info(

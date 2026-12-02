@@ -233,6 +233,79 @@ class OpenStage(ChatStageBase):
         if saved:
             ctx.log.info("work_task_attachments_saved", count=saved)
 
+    async def _recheck_trigger(self, ctx: TaskContext, intake: Intake) -> bool:
+        """开轮之前回头看一眼触发这一轮的群消息：撤回了这一轮不做，改过了按改后的做。
+
+        任务回合还把这条消息记成这件事的依据（调度器之后接着回头查，见 `work_tasks.sources`）。
+        返回 False 表示这一轮不做了。读不到（权限、网络）照常做。
+        """
+        from coreman.runtime.worker.chat import work
+
+        code = work.code_of(intake.session_key)
+        dispatch_turn = ctx.task.payload.get("origin") == "dispatch"
+        if intake.bot.platform != "feishu" or intake.chat_type != "group":
+            return True
+        if not (code or dispatch_turn) or ctx.task.inbound_event_id is None:
+            return True
+        from coreman.core.db.models import Bot, InboundEvent, WorkTask
+        from coreman.core.work_tasks import sources
+
+        try:
+            async with ctx.session_factory() as session:
+                event = await session.get(InboundEvent, ctx.task.inbound_event_id)
+                if event is None or not sources.trackable(event):
+                    return True
+                root = None
+                if code:
+                    row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
+                    if row is not None:
+                        root = (
+                            row
+                            if row.root_id in (None, row.id)
+                            else await session.get(WorkTask, row.root_id)
+                        )
+                    if root is not None:
+                        await sources.remember(session, root, event)
+                        await session.commit()
+                receiver = await session.get(Bot, event.bot_id)
+                if receiver is None:
+                    return True
+                seen = await sources.probe(receiver, ctx.cipher, event.platform_msg_id)
+                if seen is None:
+                    return True
+                if seen.deleted:
+                    if root is not None:
+                        from coreman.core.db.models import WorkTaskMessage
+
+                        mark = await session.scalar(
+                            select(WorkTaskMessage).where(
+                                WorkTaskMessage.work_task_id == root.id,
+                                WorkTaskMessage.message_id == event.platform_msg_id,
+                            )
+                        )
+                        if mark is not None and mark.state == "alive":
+                            await sources.recalled(
+                                session, root, mark, datetime.now(UTC), ctx.public_base_url
+                            )
+                            await session.commit()
+                    ctx.log.info("trigger_recalled_before_turn")
+                    if dispatch_turn and root is None:
+                        # 调度回合看的是一批消息：只撤回了最新那条，其余的照常判断。
+                        ctx.turn_notes.append(
+                            "这批消息里最新那条已被发送人撤回：不要按它安排；"
+                            "其余消息照常判断，只有它的话就当没有要安排的。"
+                        )
+                        return True
+                    return False
+                if seen.updated and seen.text:
+                    ctx.turn_notes.append(
+                        "触发这一轮的那条消息发出后被改过，以改后的这版为准："
+                        f"「{seen.text}」（下面的原文是改之前的）。"
+                    )
+        except Exception as exc:  # noqa: BLE001 回头查只是补充，出了意外都不拦这一轮
+            ctx.log.warning("trigger_recheck_failed", error_type=type(exc).__name__)
+        return True
+
     async def _prepare_handoff(self, ctx: TaskContext, intake: Intake) -> None:
         """换到另一种底座之后这个会话的第一轮：开轮之前把接续摘要写好——开轮时持有 bot 行锁，
         不能在那里等外部接口。部署没配摘要模型时什么都不做，也不查库。

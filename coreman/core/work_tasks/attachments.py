@@ -62,6 +62,7 @@ class Pending:
     kind: str  # image / file
     filename: str | None
     sender_pid: str | None
+    event_id: int
 
 
 async def root_of(session: AsyncSession, row: WorkTask) -> WorkTask:
@@ -209,7 +210,7 @@ async def pending(session: AsyncSession, root: WorkTask, event: InboundEvent) ->
         for mid, key, kind, name in _media(item):
             if (mid, key) in known or (mid, key) in found:
                 continue
-            found[(mid, key)] = Pending(item.bot_id, mid, key, kind, name, sender)
+            found[(mid, key)] = Pending(item.bot_id, mid, key, kind, name, sender, item.id)
     return list(found.values())[:MAX_PER_ROUND]
 
 
@@ -257,6 +258,14 @@ async def collect(
             return 0
         root = await root_of(session, row)
         todo = await pending(session, root, event)
+        # 文件来自的消息也是这件事的依据：撤回时连附件一起处理（见 sources）。
+        from coreman.core.work_tasks import sources
+
+        for item_event_id in {p.event_id for p in todo}:
+            found = await session.get(InboundEvent, item_event_id)
+            if found is not None:
+                await sources.remember(session, root, found)
+        await session.commit()
         wanted = {p.bot_id for p in todo}
         bots = {b.id: b for b in await session.scalars(select(Bot).where(Bot.id.in_(wanted)))}
         root_id = root.id

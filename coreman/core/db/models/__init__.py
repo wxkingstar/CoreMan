@@ -334,6 +334,7 @@ from coreman.core.db.models.work_tasks import (
     WorkTask,
     WorkTaskAttachment,
     WorkTaskEvent,
+    WorkTaskMessage,
     WorkTaskRun,
     WorkTaskWatcher,
 )
@@ -355,6 +356,7 @@ __all__ += [
     "WorkTaskRun",
     "WorkTaskWatcher",
     "WorkTaskAttachment",
+    "WorkTaskMessage",
 ]
 
 __all__ += [
