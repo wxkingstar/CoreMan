@@ -35,6 +35,8 @@ from coreman.core.db.models import BackgroundRun, RelayServer, RuntimeNode, Task
 CAPABILITY = "claude_background_sessions_v1"
 WATCH_KIND = "background_watch"
 CONTROL_KIND = "background_control"
+# 收尾后把这一轮的结果交回任务（`handback` 的后台阶段）。
+HANDBACK_KIND = "background_handback"
 # 卡片上的「停止」与「停掉全部后台任务」：value 的 task_id 是 `bg@<run id>`，`bg_task` 是后台
 # 任务 id，`*` 表示全部。
 CARD_PREFIX = "bg@"
@@ -352,6 +354,18 @@ async def end(session: AsyncSession, run: BackgroundRun, state: str) -> bool:
     moment = datetime.now(UTC)
     run.state, run.ended_at, run.updated_at = state, moment, moment
     await session.flush()
+    if run.handback:
+        # 任务的一轮：结果等后台阶段收尾才定，交给 worker 按终态与最后一个回合交回任务。
+        await tasks.enqueue(
+            session,
+            NewTask(
+                bot_id=run.bot_id,
+                kind=HANDBACK_KIND,
+                lane="fast",
+                payload={"run_id": run.id},
+                dedupe_key=f"bg-handback:{run.id}",
+            ),
+        )
     await release_held(session, run)
     return True
 
@@ -403,7 +417,12 @@ def reply_target(run: BackgroundRun) -> dict[str, Any]:
 
 
 async def queue_card(session: AsyncSession, run: BackgroundRun, key: str) -> None:
-    """刷新开工那一轮卡片上的后台区块与标题（飞书网关按 `_background_card` 处理）。"""
+    """刷新开工那一轮卡片上的后台区块与标题（飞书网关按 `_background_card` 处理）。
+
+    不出声的一轮没有卡片：什么都不发。
+    """
+    if run.silent:
+        return
     run.card_updated_at = datetime.now(UTC)
     task_id = (run.card_ref or {}).get("task_id")
     if run.platform != "feishu" or not isinstance(task_id, int):
@@ -427,7 +446,10 @@ async def queue_notice(
     """被停、到期、丢失：主动告诉提问人（回复在原消息下并 @ 他），列出没做完的和已跑时长。
 
     `key` 给定时用这条文案（参数同样是 elapsed、lines），如换运行时关掉的那一种。
+    不出声的一轮没有提问人可告诉：结局随结果交回任务（见 `end`）。
     """
+    if run.silent:
+        return
     from coreman.core.bus import outbox
     from coreman.core.i18n.messages import msg
 

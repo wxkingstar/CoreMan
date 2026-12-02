@@ -224,7 +224,10 @@ BACKGROUND_TASKS_RULE = """# Background Tasks
    everything together once all of them are done.
 2. When asked about progress, go by the actual state of the background tasks. When a task
    shows `stopped`, say who stopped it and where it stopped; do not take it over and redo
-   it on your own unless the requester asks."""
+   it on your own unless the requester asks.
+3. In a turn of a task (one with a task code), the reply you write after the last background
+   task finishes is taken as this turn's result: put the conclusion there, in the format the
+   task asks for."""
 
 # 开发模式的追加段：节点开了开发环境预览（心跳声明 dev_preview_v1）才给。
 DEV_PREVIEW_RULE = """# Development Preview

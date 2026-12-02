@@ -1190,6 +1190,14 @@ async def cancel_task(
     if run is not None:
         # 还挂着的那一轮一并停掉，免得取消后它又交回来。
         await bus.request_cancel(session, run.chat_task_id, "牵头的调度员取消了这件子任务")
+    if child.assignee_bot_id is not None:
+        from coreman.core.chat import background_runs
+        from coreman.core.chat.dispatch import work_session_key
+
+        # 那一轮已经说完、后台任务还在跑：整段后台阶段一并关掉。
+        await background_runs.close_for_session(
+            session, child.assignee_bot_id, work_session_key(child.code), "user"
+        )
     child.status, child.ask, child.waiting_on = "cancelled", None, None
     child.closed_at = task_now()
     add_event(

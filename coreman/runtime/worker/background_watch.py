@@ -281,10 +281,20 @@ class _Watch:
         return finished
 
     async def _deliver(self, turn: _Turn) -> None:
-        """一个后台回合：新消息回复在原消息下并 @ 提问人，开头写明哪一项完成了。"""
+        """一个后台回合：新消息回复在原消息下并 @ 提问人，开头写明哪一项完成了。
+
+        任务的一轮（`handback`）还记下这个回合的正文，收尾时作为结果交回任务；不出声的一轮
+        （`silent`）只记不发。
+        """
         body = (self.ctx.redact(turn.text) or "").strip()
         if not body:
             # 只有用量没有正文（被本人消息接管的那一回合收尾）：不发空消息，完成情况看卡片。
+            return
+        if self.run.handback or self.run.silent:
+            await self._keep_result(body)
+        if self.run.silent:
+            self.delivered.append(body)
+            self.ctx.log.info("background_turn_kept", run_id=self.run.id)
             return
         which = "、".join(background_runs.number(i) for i, _ in turn.finished)
         head = (
@@ -322,6 +332,18 @@ class _Watch:
             return
         self.delivered.append(text)
         self.ctx.log.info("background_turn_delivered", run_id=self.run.id, turn=self.run.turns)
+
+    async def _keep_result(self, body: str) -> None:
+        async with self.ctx.session_factory() as session:
+            run = await session.get(
+                BackgroundRun, self.run.id, with_for_update=True, populate_existing=True
+            )
+            if run is not None:
+                run.result_text = body[:REPLY_CHARS]
+                run.updated_at = datetime.now(UTC)
+            await session.commit()
+        if run is not None:
+            self.run = run
 
     def _end_state(self, driver_state: str) -> str:
         if driver_state == "finished":
@@ -411,6 +433,38 @@ async def _next(stream: Any) -> SseEvent | None:
         return await anext(stream)
     except StopAsyncIteration:
         return None
+
+
+class BackgroundHandbackHandler:
+    """后台阶段收尾后，把开工那一轮的结果交回任务（`handback` 的后台阶段）。
+
+    和人在对话里那一轮收尾时的 `final_transition` 同一套判定：做完了按最后一个续出的回合，
+    没做完按没做完；子任务的结果由此交回牵头的任务。
+    """
+
+    kind = background_runs.HANDBACK_KIND
+
+    async def run(self, ctx: TaskContext) -> None:
+        from coreman.runtime.worker.chat import work
+
+        run_id = int(ctx.task.payload.get("run_id") or 0)
+        async with ctx.session_factory() as session:
+            run = await session.get(BackgroundRun, run_id)
+            outcome = "settled"
+            if run is None or not run.handback or run.state == "running":
+                outcome = "skipped"
+            else:
+                await work.settle_background(session, run, ctx.public_base_url)
+            await tasks.finish(
+                session,
+                ctx.task.id,
+                status="succeeded",
+                result={"outcome": outcome},
+                only_active=True,
+                bot_id=ctx.task.bot_id,
+            )
+            await session.commit()
+        ctx.log.info("background_handback_done", run_id=run_id, outcome=outcome)
 
 
 class BackgroundControlHandler:

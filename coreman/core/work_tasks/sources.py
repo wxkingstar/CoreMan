@@ -162,6 +162,12 @@ async def _cancel_turns(session: AsyncSession, root: WorkTask, reason: str) -> N
     )
     for turn_id in live:
         await tasks.request_cancel(session, turn_id, reason)
+    from coreman.core.chat import background_runs
+
+    # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
+    await background_runs.close_for_session(
+        session, root.assignee_bot_id, work_session_key(root.code), "user"
+    )
 
 
 async def recalled(

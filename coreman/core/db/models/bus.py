@@ -52,6 +52,7 @@ TASK_KINDS = (
     "systems_batch_run",
     "background_watch",
     "background_control",
+    "background_handback",
 )
 TASK_LANES = ("normal", "fast")
 TASK_STATUSES = ("queued", "claimed", "running", "succeeded", "failed", "cancelled", "timed_out")
