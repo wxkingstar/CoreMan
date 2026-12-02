@@ -22,6 +22,8 @@ const ADVANCED_PROMPT_SEGMENTS = PROMPT_SEGMENTS.filter((seg) => seg !== 'org_co
 // save() 只按这几个键做浅比较，default_model 永远不会进 PUT 请求体。
 const KEYS = [
   'bootstrap_admin_enabled',
+  'feishu_login_enabled',
+  'wecom_login_enabled',
   'default_verbosity_level',
   'default_effort_level',
   'session_ttl_hours',
@@ -51,6 +53,8 @@ const KEYS = [
 function empty(): SettingsOut {
   return {
     bootstrap_admin_enabled: true,
+    feishu_login_enabled: true,
+    wecom_login_enabled: true,
     default_model: null,
     default_verbosity_level: 4,
     default_effort_level: null,
@@ -210,6 +214,21 @@ defineExpose({ form })
         >
           {{ t('settings.bootstrapHint') }}
         </el-alert>
+      </el-form-item>
+      <el-form-item
+        :label="t('settings.feishuLoginEnabled')"
+        data-test="feishu-login"
+      >
+        <el-switch v-model="form.feishu_login_enabled" />
+      </el-form-item>
+      <el-form-item
+        :label="t('settings.wecomLoginEnabled')"
+        data-test="wecom-login"
+      >
+        <el-switch v-model="form.wecom_login_enabled" />
+        <div class="hint">
+          {{ t('settings.loginMethodsHint') }}
+        </div>
       </el-form-item>
 
       <el-form-item

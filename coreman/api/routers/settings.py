@@ -65,17 +65,49 @@ def _check_not_null(changes: dict[str, Any]) -> None:
         raise ApiError(422, 422, "设置项不能置空：" + "、".join(blank))
 
 
-async def _check_login_app(session: AsyncSession, changes: dict[str, Any]) -> None:
-    """关引导登录前必须已有别的登录入口，否则谁都进不来。"""
-    if changes.get("bootstrap_admin_enabled") is not False:
+_LOGIN_SWITCHES = ("bootstrap_admin_enabled", "feishu_login_enabled", "wecom_login_enabled")
+
+
+async def _check_login_methods(
+    request: Request, session: AsyncSession, store: SettingsStore, changes: dict[str, Any]
+) -> None:
+    """关掉某种登录方式后必须还剩一种能用的，否则谁都进不来。"""
+    if not any(changes.get(k) is False for k in _LOGIN_SWITCHES):
         return
-    stmt = (
-        select(PlatformApp.id)
-        .where(PlatformApp.enabled.is_(True), PlatformApp.capabilities.contains(["login"]))
-        .limit(1)
+    on = {
+        k: changes[k] if k in changes else await store.get(k, default=True) for k in _LOGIN_SWITCHES
+    }
+    settings = request.app.state.settings
+    if settings.oidc_enabled:
+        return
+    if (
+        on["bootstrap_admin_enabled"]
+        and settings.bootstrap_admin_username
+        and (settings.bootstrap_admin_password)
+    ):
+        return
+    platforms = [
+        p
+        for p, k in (("feishu", "feishu_login_enabled"), ("wecom", "wecom_login_enabled"))
+        if on[k]
+    ]
+    if platforms:
+        stmt = (
+            select(PlatformApp.id)
+            .where(
+                PlatformApp.enabled.is_(True),
+                PlatformApp.capabilities.contains(["login"]),
+                PlatformApp.platform.in_(platforms),
+            )
+            .limit(1)
+        )
+        if (await session.execute(stmt)).first() is not None:
+            return
+    raise ApiError(
+        422,
+        422,
+        "关闭后将没有可用的登录方式：请至少保留一种已配置的登录方式（统一登录、飞书、企业微信或引导登录）",
     )
-    if (await session.execute(stmt)).first() is None:
-        raise ApiError(422, 422, "请先配置并启用一个具备登录能力的平台应用，再关闭引导登录")
 
 
 @router.get("")
@@ -99,7 +131,7 @@ async def put_settings(
     if not changes:
         raise ApiError(422, 422, "至少修改一个设置")
     _check_not_null(changes)
-    await _check_login_app(session, changes)
+    await _check_login_methods(request, session, store, changes)
     before = await _merged(store, tuple(changes))
     for key, value in changes.items():
         await store.set(key, value, updated_by=actor.id)

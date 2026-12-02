@@ -54,23 +54,33 @@ async def _login_app(session: AsyncSession) -> PlatformApp | None:
     return (await session.execute(stmt.order_by(PlatformApp.created_at))).scalars().first()
 
 
+async def _enabled_login_app(request: Request, session: AsyncSession) -> PlatformApp | None:
+    """登录流程用的登录应用：管理台关了企业微信登录时按未配置处理。"""
+    if not await request.app.state.settings_store.get("wecom_login_enabled", default=True):
+        return None
+    return await _login_app(session)
+
+
 @router.get("/providers")
 async def providers(
     request: Request, session: AsyncSession = Depends(get_session)
 ) -> dict[str, Any]:
-    from coreman.api.routers.auth_feishu import _login_app as _feishu_login_app
+    from coreman.api.routers.auth_feishu import _enabled_login_app as _feishu_login_app
 
     settings = request.app.state.settings
     store = request.app.state.settings_store
-    wecom_on = await _login_app(session) is not None
-    feishu_on = await _feishu_login_app(session) is not None
+    wecom_on = await _enabled_login_app(request, session) is not None
+    feishu_on = await _feishu_login_app(request, session) is not None
     # 配了通用 OIDC 登录时给出按钮上显示的名字，没配为 None。
     oidc = settings.oidc_display_name if settings.oidc_enabled else None
+    # 引导管理员的账号密码登录：开关打开且部署时配了账号密码才显示表单。
+    password_on = bool(await store.get("bootstrap_admin_enabled", default=True)) and bool(
+        settings.bootstrap_admin_username and settings.bootstrap_admin_password
+    )
     # 全新部署、只能用引导管理员登录时，登录页提示首次使用路径。
     first_run_hint = (
         not await is_completed(store)
-        and bool(await store.get("bootstrap_admin_enabled", default=True))
-        and bool(settings.bootstrap_admin_username and settings.bootstrap_admin_password)
+        and password_on
         and not wecom_on
         and not feishu_on
         and oidc is None
@@ -82,6 +92,7 @@ async def providers(
             "wecom": wecom_on,
             "feishu": feishu_on,
             "oidc": oidc,
+            "password": password_on,
             "deployment": settings.deployment,
             "first_run_hint": first_run_hint,
         },
@@ -95,7 +106,7 @@ async def _begin(
 
     同一浏览器沿用已有的绑定值：登录页一打开就领二维码，多个标签页各领一次时不能互相顶掉。
     """
-    app = await _login_app(session)
+    app = await _enabled_login_app(request, session)
     if app is None:
         return None
     state = secrets.token_urlsafe(24)
@@ -211,7 +222,7 @@ async def _handle_callback(
     if not bind or not secrets.compare_digest(hashlib.sha256(bind.encode()).hexdigest(), expected):
         log.warning("wecom_login_state_unbound", ip=ip)
         return _fail("invalid_state")
-    app = await _login_app(session)
+    app = await _enabled_login_app(request, session)
     if app is None:
         return _fail("wecom_not_configured")
     client = WeComClient(app.corp_id or "", decrypt_secret(request.app.state.cipher, app))
