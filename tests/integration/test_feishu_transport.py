@@ -2098,6 +2098,54 @@ async def test_confirm_card_gets_a_waiting_feed_card_until_it_is_answered(db_ses
     ]
 
 
+async def test_confirm_card_in_a_chat_shares_one_feed_card_that_clears_on_click(
+    db_session, db_engine
+):
+    """在会话里的确认卡：一个会话一张「待确认」（再出卡改写同一张），点开链接就删。"""
+    from coreman.core import feishu_open
+
+    bot, _row, generation = await seed(db_session)
+    factory, api = make_session_factory(db_engine), FakeAPI()
+    card = {
+        "schema": "2.0",
+        "header": {"title": {"tag": "plain_text", "content": "确认：建任务群"}},
+        "body": {
+            "elements": [
+                {
+                    "tag": "button",
+                    "behaviors": [
+                        {
+                            "type": "callback",
+                            "value": {"event_key": "systems_write", "level": "confirm:s1"},
+                        }
+                    ],
+                }
+            ]
+        },
+        "task_id": "personal:1",
+    }
+    async with factory() as session:
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key="confirm:chat",
+            target={"chat_id": "oc_p2p", "user_id": "u1"},
+            payload={"card": card},
+        )
+        await session.commit()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await transport.round()
+    feeds = [b for m, p, b in api.calls if "app_feed_card" in p]
+    assert feeds, api.calls
+    shown = json.dumps(feeds[0], ensure_ascii=False)
+    assert feishu_open.chat_biz("oc_p2p") in shown
+    assert "s=" in shown  # 链接带点开即删的签名
+
+
 async def _long_done_item(
     factory, bot, *, group: bool, question: str = "你按这个来，行么？", task_id: int = 9
 ):

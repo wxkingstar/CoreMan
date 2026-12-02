@@ -132,14 +132,17 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/work_task_create_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_group_cards.py": 1,  # 解散确认的交互状态，session.scalar
     "coreman/runtime/worker/assistant_write_cards.py": 1,  # 交互状态，session.scalar
-    # 进展卡的出站记录：只取明文载荷键 _feishu_message_id（调度员不是个人助理，实际不封存）
-    "coreman/core/work_tasks/nudges.py": 1,
+    # 进展卡的出站记录：只取明文载荷键 _feishu_message_id（调度员不是个人助理，实际不封存）；
+    # 清「等你处理」「待确认」消息流卡片：只看出站记录的目标与明文载荷键 _feed
+    "coreman/core/work_tasks/nudges.py": 3,
     # 任务附件：读群消息入站事件的 parts 找文件（调度员与执行员工不是个人助理，载荷不封存；
     # 封存的取不到 parts，就当没有文件）
     "coreman/core/work_tasks/attachments.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
+    "coreman/core/work_tasks/nudges.py": 1,
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
     # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
     "coreman/core/bots/auto_switch_act.py": 2,

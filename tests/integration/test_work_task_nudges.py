@@ -73,6 +73,97 @@ async def test_pending_feed_once_a_day_and_questions_stay_in_the_group(
     assert first["again"] is False and again["again"] is True
 
 
+async def test_pending_feed_is_cleared_once_nobody_waits_on_that_person(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """问题答过了（或事情结束了）：这个群里已经没有在等他的事，那张「等你处理」删掉。"""
+    from coreman.core import feishu_open
+
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "退货口径按哪个？",
+            "options": ["A", "B"],
+            "context": "c",
+            "to_user_id": str(bob.id),
+        },
+    )
+    await _progress_card_sent(db_session, row)
+    now = utcnow()
+    assert await nudges.pending_tick(db_session, now) == 1
+    feed = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like("pending-feed:%"))
+    )
+    feed.status = "sent"
+    question = await db_session.scalar(
+        select(nudges.WorkTask).where(nudges.WorkTask.code == asked["code"])
+    )
+    # 还在等他：不删。
+    await nudges.pending_tick(db_session, now + timedelta(minutes=1))
+    assert (
+        await db_session.scalar(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like("pending-feed-clear:%"))
+        )
+        is None
+    )
+    question.status, question.ask = "done", None
+    await db_session.flush()
+    await nudges.pending_tick(db_session, now + timedelta(minutes=2))
+    (clear,) = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like("pending-feed-clear:%"))
+        )
+    )
+    assert clear.payload["_feed_delete"] == {
+        "biz": feishu_open.chat_biz(row.chat_id),
+        "user": "ou_bob",
+    }
+    # 再来一轮不重复删。
+    await nudges.pending_tick(db_session, now + timedelta(minutes=3))
+    cleared = await db_session.scalars(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like("pending-feed-clear:%"))
+    )
+    assert len(list(cleared)) == 1
+
+
+async def test_confirm_feed_cards_left_for_a_day_are_removed(db_session, monkeypatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    now = utcnow()
+    item = await outbox.add(
+        db_session,
+        bot_id=row.dispatcher_bot_id,
+        platform="feishu",
+        kind="send",
+        dedupe_key="confirm-card-1",
+        target={"chat_id": "oc_private"},
+        payload={"card": {}, "_feed": {"biz": "biz-1", "user": "ou_alice"}},
+    )
+    item.status = "sent"
+    item.created_at = now - timedelta(hours=1)
+    await db_session.flush()
+    await nudges.pending_tick(db_session, now)
+    assert (
+        await db_session.scalar(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like("confirm-feed-ttl:%"))
+        )
+        is None
+    )
+    await nudges.pending_tick(db_session, now + timedelta(hours=24))
+    (gone,) = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like("confirm-feed-ttl:%"))
+        )
+    )
+    assert gone.payload["_feed_delete"] == {"biz": "biz-1", "user": "ou_alice"}
+    await db_session.refresh(item)
+    assert "_feed" not in item.payload
+
+
 async def test_daily_progress_only_in_the_morning_and_only_when_something_moved(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
