@@ -571,6 +571,15 @@ async def answer(
     if option == OTHER:
         # 平台的选择题里选「其他」：当作写一句话回给对方，问题还留着，之后照样可以选。
         human_event(session, row, user, "answer", line, detail)
+        if kind == "accept" and row.requester_bot_id is not None and row.parent_id is not None:
+            # AI 员工派给他的事：他写了自己的话（例如直接给了要的东西），算有了结果，交回
+            # 派活的员工判断解决没有（平台在收尾时交回上级）。问题还留着，他之后照样可以接。
+            row.status = "waiting"
+            row.waiting_on = {
+                "kind": "human",
+                "user_id": str(user.id),
+                "human_text": clip(f"{who}回复：{text}", SUMMARY_MAX),
+            }
         return result
     if kind == "accept":
         if option == "accept":
@@ -774,8 +783,23 @@ def start_refusal(row: WorkTask, user: User, bot: Bot) -> str | None:
     )
 
 
+def pin_tech_owner(row: WorkTask) -> bool:
+    """开发类任务群：代表人固定为技术负责人，别人补充不换人。返回有没有锁上。"""
+    tech = (row.owners or {}).get("tech") or {}
+    if row.goal_kind != "development" or not tech.get("id"):
+        return False
+    row.principal_user_id = uuid.UUID(str(tech["id"]))
+    row.principal_pinned = True
+    return True
+
+
 def drive(row: WorkTask, user_id: uuid.UUID) -> bool:
-    """人工触发：以触发人的身份做，他成为代表人。返回代表人有没有换。"""
+    """人工触发：以触发人的身份做，他成为代表人。返回代表人有没有换。
+
+    代表人锁定的（开发类任务群，固定是技术负责人）不换：别人补充的话照样交给员工。
+    """
+    if row.principal_pinned and row.principal_user_id is not None:
+        return False
     changed = row.principal_user_id != user_id
     row.principal_user_id = user_id
     return changed

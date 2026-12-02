@@ -502,9 +502,9 @@ async def drive_follow_up(session: AsyncSession, ctx: TaskContext, intake: Intak
         or row.status in ("shadow", "cancelled")
         or speaker is None
         or speaker == principal_of(row)
+        or not service.drive(row, speaker)
     ):
         return
-    row.principal_user_id = speaker
     name = intake.speaker.display_name or "说话的人"
     session.add(
         WorkTaskEvent(

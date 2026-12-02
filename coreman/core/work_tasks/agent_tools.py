@@ -188,7 +188,8 @@ DESCRIPTIONS = {
     ),
     "record_stage": (
         "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
-        "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接）、"
+        "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接；只认改代码的 PR，"
+        "只放文档、方案的草稿 PR 不算，不要记）、"
         "testing（测试环境验证）、merge_approved（批准合并）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
         "批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事；"
@@ -211,6 +212,8 @@ DESCRIPTIONS = {
         "（会显示在群里清单上这件事的那一行，写成一句人话，如「正在等测试环境发布」）。"
         f"plan 可选：后面还没开始的步骤，每步一句人话（≤{TITLE_MAX} 字，最多 {PLAN_MAX} 步），"
         "显示在群里清单的最后；每次给出的是完整的剩余步骤，会替换上一次的。"
+        "tech_owner_id 可选（牵头任务群时）：核实技术负责人确实换了人（例如有人指出群公告写错）"
+        "时填新的同事 id，并重写群公告；开发类任务之后以他的身份做。"
     ),
     "submit_result": (
         "交付当前任务：result ≤60 字给人看，一句人话说清现在怎样了，"
@@ -244,6 +247,12 @@ DESCRIPTIONS = {
     "cancel_task": (
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
+    ),
+    "resolve_task": (
+        "牵头时用：派给同事的子任务或问同事的问题，他没点卡片、用别的方式给了答复"
+        "（在群里回话、发文件，或选了「其他」写了自己的话），你判断已经解决了，"
+        "就用它把那件事记成完成（code），result ≤60 字给人看，写他给了什么"
+        "（如「他发了 11 月的收款明细」）。没解决就不要用，那件事继续等他。"
     ),
     "add_to_group": (
         "把同事或 AI 员工拉进这件事的群：ids 是 find_assignees 返回的 id（同事要带 query 查）。"
@@ -349,6 +358,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "plan": {"type": "array", "items": _STR},
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
             "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
+            "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
         },
         "required": ["detail"],
         "additionalProperties": False,
@@ -410,6 +420,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {"code": _STR, "reason": _STR},
         "required": ["code", "reason"],
+        "additionalProperties": False,
+    },
+    "resolve_task": {
+        "type": "object",
+        "properties": {"code": _STR, "result": _STR},
+        "required": ["code", "result"],
         "additionalProperties": False,
     },
     "add_to_group": {
@@ -572,6 +588,8 @@ def _child(row: WorkTask, me: Bot, *, title: str, summary: str, brief: str) -> W
         requester_bot_id=me.id,
         requester_name=me.name,
         principal_user_id=row.principal_user_id,
+        # 开发类任务群锁定了技术负责人：子任务一样，别人补充不换人。
+        principal_pinned=row.principal_pinned,
         parent_id=row.id,
         root_id=row.root_id or row.id,
         depth=row.depth + 1,
@@ -873,6 +891,26 @@ async def update_task(
         if kind not in ("operation", "development"):
             raise Invalid("goal_kind 要是 operation 或 development")
         row.goal_kind = kind
+    owner = args.get("tech_owner_id")
+    if owner is not None:
+        if not is_lead(row) or row.parent_id is not None or row.owners is None:
+            raise Invalid("tech_owner_id 只有牵头任务群的调度员在顶层任务上能改")
+        person = await session.get(User, _uuid(owner, "tech_owner_id"))
+        if person is None or person.status != "active":
+            raise Invalid("tech_owner_id 不是在职同事，先用 find_assignees 带 query 查")
+        row.owners = {**row.owners, "tech": {"id": str(person.id), "name": name_of(person)}}
+        add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="bot",
+            actor_id=str(me.id),
+            human_text=f"技术负责人改为{name_of(person)}",
+        )
+    if (kind is not None or owner is not None) and row.owners:
+        # 开发类任务群固定以技术负责人的身份做；改成操作类就不再锁定。
+        if not task_service.pin_tech_owner(row):
+            row.principal_pinned = False
     if args.get("due_at") is not None:
         if not is_lead(row) or row.parent_id is not None:
             raise Invalid("due_at 只有牵头的调度员在顶层任务上能定")
@@ -1166,6 +1204,28 @@ async def cancel_task(
     return {"ok": True, "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果"}
 
 
+async def resolve_task(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    """同事用别的方式答复了（群里回话、发文件、选「其他」）：牵头的调度员判断解决了，记成完成。"""
+    child = await _own_child(session, row, me, args)
+    result = _text(args, "result", SUMMARY_MAX, "结果")
+    if child.assignee_user_id is None:
+        raise Invalid(f"{child.code} 在 AI 员工手里，等它交付；要停就用 cancel_task")
+    child.status, child.ask, child.waiting_on = "done", None, None
+    child.summary, child.closed_at = result, task_now()
+    add_event(
+        session,
+        child,
+        kind="done",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(f"{me.name}按答复记为完成：{result}", 200),
+        detail={"result": result},
+    )
+    return {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
+
+
 async def add_to_group(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], cipher: Cipher | None
 ) -> dict[str, Any]:
@@ -1336,10 +1396,13 @@ async def invoke(
                 await progress.refresh(session, row, base_url=base_url)
                 await group_manage.sync_name(session, await delivery.root_of(session, row), cipher)
                 return staged
-            if name in ("restart_task", "cancel_task"):
-                fixed = await (restart_task if name == "restart_task" else cancel_task)(
-                    session, row, me, args
-                )
+            if name in ("restart_task", "cancel_task", "resolve_task"):
+                handler = {
+                    "restart_task": restart_task,
+                    "cancel_task": cancel_task,
+                    "resolve_task": resolve_task,
+                }[name]
+                fixed = await handler(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return fixed
             if name in GROUP_TOOLS:

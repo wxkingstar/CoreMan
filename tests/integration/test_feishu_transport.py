@@ -2549,3 +2549,34 @@ async def test_final_outbox_platform_rejection_is_logged(db_session, db_engine):
         await transport.consume_one()
     failed = [e for e in logs if e["event"] == "feishu_outbox_failed"]
     assert len(failed) == 1 and failed[0]["code"] == 230013
+
+
+async def test_dispatcher_group_reply_hides_the_thinking(db_session, db_engine):
+    """调度员在群里的回复：思考面板只留一句说明，没有思考内容和「查看完整思考过程」。"""
+    from coreman.runtime.gateway_feishu.transport import HIDDEN_THINKING
+
+    bot, row, generation = await seed(db_session)
+    await db_session.execute(
+        sa_update(TaskStream)
+        .where(TaskStream.task_id == row.task_id)
+        .values(
+            reply_context={**row.reply_context, "_hide_thinking": True},
+            session_url="https://example.com/session/1",
+            thinking_md='🔧 wait_for {"wake_on":"any"}',
+        )
+    )
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), FakeAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await transport.round()
+    await streams.update(db_session, row.task_id, pending_text="进行中")
+    await db_session.commit()
+    await transport.round()
+    await streams.complete(db_session, row.task_id, final_text="已派给员工")
+    await db_session.commit()
+    await transport.round()
+    sent = json.dumps([b for _, _, b in api.calls], ensure_ascii=False)
+    assert "wait_for" not in sent and "session_link" not in sent
+    assert HIDDEN_THINKING in sent
