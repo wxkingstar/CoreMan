@@ -456,6 +456,7 @@ const en = {
     agentLayer: 'Details for AI', agentLayerHint: 'Folded by default; AI employees read them on their own. Anyone can expand them.',
     plainText: 'Plain text (for AI)', backToList: 'Tasks', progress: 'Progress',
     allEvents: 'Show all ({n} more AI steps)', milestonesOnly: 'Milestones only', aiHint: 'This is an AI employee',
+    eventTags: { created: 'Created', handoff: 'Handoff', claimed: 'Taken', started: 'Started', progress: 'Progress', comment: 'Comment', asked: 'Question', reminded: 'Reminder', answer: 'Answer', waiting: 'Waiting', review: 'Review', delivered: 'Delivered', done: 'Done', stuck: 'Stuck', failed: 'Error', dueSoon: 'Due soon', overdue: 'Overdue', reopened: 'Reopened', cancelled: 'Cancelled', subtask: 'Split' },
     report: 'Full report', artifacts: 'Deliverables',
     brief: 'Background and requirements', digest: 'Task digest', decision: 'Dispatch basis',
     probability: 'Decision probability', dispatchRaw: 'Raw dispatcher output', recentMessages: 'Group messages at the time', detail: 'Details',

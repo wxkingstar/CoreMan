@@ -467,6 +467,39 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('marks people and AI employees in the history and tags each line by its kind', async () => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    const ev = (id: number, kind: string, actor_type: 'human' | 'bot' | 'system', actor_name: string, human_text: string) =>
+      ({ id, kind, actor_type, actor_name, human_text, agent_detail: {}, created_at: `2026-11-02T00:0${id}:00Z`, milestone: true })
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...base,
+      watchers: [{ id: 'u3', name: '王小明' }, { id: 'u4', name: '明' }],
+      events: [
+        ev(1, 'handoff', 'human', '李雷', '李雷派给数据助手'),
+        ev(2, 'stuck', 'bot', '数据助手', '卡住了：要王小明开 ERP 权限，明天再说'),
+        ev(3, 'mystery', 'system', '', '一条不认识的记录'),
+      ],
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const lines = wrapper.findAll('.event')
+    const byText = (s: string) => lines.find(l => l.text().includes(s))!
+    // 人名画成胶囊：真人带人形图标，AI 员工带机器人图标；一个字的名字不标。
+    const handoff = byText('派给')
+    expect(handoff.findAll('[data-test="person-chip"]').map(c => c.text())).toEqual(['李雷', '数据助手'])
+    expect(handoff.findAll('[data-test="person-mark"]')).toHaveLength(1)
+    expect(handoff.findAll('[data-test="ai-mark"]')).toHaveLength(1)
+    const stuck = byText('卡住了')
+    expect(stuck.findAll('[data-test="person-chip"]').map(c => c.text())).toEqual(['数据助手', '王小明'])
+    // 句首按类型打标签；「动作：内容」的动作单独一段（页面上淡一些）。
+    expect(handoff.find('[data-test="event-tag"]').text()).toBe(i18n.global.t('workTasks.eventTags.handoff'))
+    expect(stuck.find('[data-test="event-tag"]').text()).toBe(i18n.global.t('workTasks.eventTags.stuck'))
+    expect(stuck.find('[data-test="event-lead"]').text()).toBe('卡住了：')
+    expect(byText('不认识').find('[data-test="event-tag"]').exists()).toBe(false)
+  })
+
   it('goes back to the list from a task opened by link', async () => {
     const router = makeRouter()
     await router.push('/work-tasks/T-7')

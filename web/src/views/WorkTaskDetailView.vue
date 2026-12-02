@@ -18,6 +18,7 @@ import WorkTaskOverview from '@/components/workTasks/WorkTaskOverview.vue'
 import WorkTaskTerm from '@/components/workTasks/WorkTaskTerm.vue'
 import WorkTaskStatusIcon from '@/components/workTasks/WorkTaskStatusIcon.vue'
 import WorkTaskText from '@/components/workTasks/WorkTaskText.vue'
+import { eventTag, splitLead, type EventTagType } from '@/components/workTasks/eventTag'
 import { workTasks, type AssigneeIn, type WorkTask, type WorkTaskDetail, type WorkTaskEvent } from '@/api/workTasks'
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
@@ -248,6 +249,27 @@ const eventGroups = computed(() => {
     .filter(g => g.length)
     .reverse()
 })
+/** 这件事里出现过的人和 AI 员工（名字 → 类型）：「经过」里提到他们时画成带图标的胶囊。 */
+const people = computed(() => {
+  const d = detail.value
+  const map: Record<string, 'human' | 'bot'> = {}
+  const add = (name: string | undefined, type: string | undefined): void => {
+    if (name && (type === 'human' || type === 'bot') && !(name in map)) map[name] = type
+  }
+  if (!d) return map
+  for (const a of [d.requester, d.principal, d.assignee, d.reviewer]) add(a?.name, a?.type)
+  add(d.dispatcher?.name, 'bot')
+  for (const w of d.watchers) add(w.name, 'human')
+  for (const e of d.events) add(e.actor_name, e.actor_type)
+  const o = d.overview
+  for (const s of [...o.doing, ...o.done]) add(s.assignee?.name, s.assignee?.type)
+  for (const a of o.asks) add(a.to?.name, a.to?.type)
+  return map
+})
+function eventLabel(e: WorkTaskEvent): { label: string; type: EventTagType } | null {
+  const tag = eventTag(e.kind, e.human_text)
+  return tag && { label: t(`workTasks.eventTags.${tag.label}`), type: tag.type }
+}
 /** 评论框里 ⌘/Ctrl + Enter 发出去；单按 Enter 换行。 */
 function commentKey(e: KeyboardEvent): void {
   if ((e.metaKey || e.ctrlKey) && !e.isComposing) {
@@ -519,12 +541,34 @@ function commentKey(e: KeyboardEvent): void {
                   :title="formatDateTime(event.created_at)"
                 >{{ formatClock(event.created_at) }}</time>
                 <div class="event-text">
-                  <strong
+                  <el-tag
+                    v-if="eventLabel(event)"
+                    class="event-tag"
+                    :type="eventLabel(event)!.type"
+                    size="small"
+                    effect="light"
+                    disable-transitions
+                    data-test="event-tag"
+                  >
+                    {{ eventLabel(event)!.label }}
+                  </el-tag><strong
                     v-if="event.actor_type === 'bot' && event.actor_name"
                     class="event-actor"
-                  ><WorkTaskActor :actor="{ type: 'bot', name: event.actor_name }" />：</strong><WorkTaskText
-                    :text="event.human_text"
+                  ><WorkTaskActor
+                    :actor="{ type: 'bot', name: event.actor_name }"
+                    chip
+                  />：</strong><span
+                    v-if="splitLead(event.human_text)[0]"
+                    class="event-lead"
+                    data-test="event-lead"
+                  ><WorkTaskText
+                    :text="splitLead(event.human_text)[0]"
                     :linked="detail.linked"
+                    :people="people"
+                  /></span><WorkTaskText
+                    :text="splitLead(event.human_text)[1]"
+                    :linked="detail.linked"
+                    :people="people"
                   />
                 </div>
               </li>
@@ -800,6 +844,8 @@ function commentKey(e: KeyboardEvent): void {
 .event:last-child .event-text { padding-bottom: 2px; border-left-color: transparent; }
 .event.latest .event-text::before { background: var(--el-color-primary); border-color: var(--el-color-primary); }
 .event-actor { display: inline-flex; align-items: center; font-weight: 600; }
+.event-tag { margin-right: 6px; vertical-align: 1px; }
+.event-lead { color: var(--el-text-color-secondary); }
 /* 一轮一段：新的一轮在上面，段与段之间留一道细分隔。 */
 .event-groups { display: flex; flex-direction: column; }
 .event-groups > .events + .events { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--el-border-color-lighter); }

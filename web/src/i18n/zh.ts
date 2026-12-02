@@ -498,6 +498,7 @@ export default {
     agentLayer: '给 AI 看的细节', agentLayerHint: '默认收起，AI 员工自己会读；所有人都能展开。',
     plainText: '纯文本版（给 AI 读）', backToList: '任务列表', progress: '进展',
     allEvents: '显示全部（另有 {n} 条 AI 流水）', milestonesOnly: '只看里程碑', aiHint: '这是 AI 员工',
+    eventTags: { created: '新建', handoff: '转交', claimed: '接手', started: '开工', progress: '进展', comment: '评论', asked: '提问', reminded: '提醒', answer: '回答', waiting: '等待', review: '待验收', delivered: '交付', done: '完成', stuck: '卡住', failed: '出错', dueSoon: '快到期', overdue: '超期', reopened: '重开', cancelled: '取消', subtask: '拆分' },
     report: '完整汇报', artifacts: '产出',
     brief: '背景与要求', digest: '任务记要', decision: '调度依据',
     probability: '判断概率', dispatchRaw: '调度员的原始输出', recentMessages: '当时的群聊', detail: '细节',
