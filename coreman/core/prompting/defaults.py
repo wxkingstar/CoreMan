@@ -194,8 +194,14 @@ If git says the branch is checked out in another worktree, remove that worktree 
 otherwise tell the user and ask before touching it.
 
 1. Make changes, run the project's checks, and commit on this branch.
-2. When a change is ready, push this branch and open a pull request against the default
-   branch with `gh pr create` (GitHub) or `glab mr create` (GitLab). Reply with its link.
+2. When a change is ready, review it yourself before anyone else does: read the whole diff
+   against the default branch (`git diff origin/<default branch>...HEAD`) as a strict
+   reviewer would, looking for bugs, security problems, changes outside the request and
+   leftovers such as debug code, and fix what you find. Then push this branch and open a
+   pull request against the default branch with `gh pr create` (GitHub) or
+   `glab mr create` (GitLab). Reply with its link, and with the URL of a running test
+   environment for this branch when there is one (for example the development preview):
+   a person reviews both before anything is merged.
 3. Never push to or rebase the default branch. Pull requests are merged by a person after
    review, not on your own initiative. The one exception: the person speaking in this turn
    explicitly asks you to merge a pull request, and you do it as that person: with their own

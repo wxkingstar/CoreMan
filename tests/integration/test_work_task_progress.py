@@ -571,9 +571,11 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
     assert moved.kind == "send" and stub.kind == "card_update"
     assert _subtitle(moved) == "等人处理 □□□□□□□□ 0/1"
     # 点名并在「现在要你定」那一行，不另起一行。
-    assert _blocks(moved)[:7] == [
+    assert _blocks(moved)[:8] == [
         "**现在要你定** <at id=ou_open_alice></at>",
         "退货单作废还是放宽校验？",
+        # 问的员工写的背景也在卡上：人看得到依据再回答。
+        "<font color='grey'>背景：背景</font>",
         "[作废]",
         "[放宽]",
         "[该问别人]",

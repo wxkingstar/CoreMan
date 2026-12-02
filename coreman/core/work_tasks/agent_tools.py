@@ -27,6 +27,7 @@ from coreman.core.work_tasks import (
     execute,
     group_create,
     group_manage,
+    merge_review,
     progress,
 )
 from coreman.core.work_tasks import service as task_service
@@ -56,6 +57,8 @@ QUESTION_MAX = 60
 OPTION_MAX = 20
 OPTIONS_MAX = 4
 WHY_MAX = 40
+# 提问卡上显示的背景：太长的截断，全文在任务页。
+CONTEXT_SHOWN = 300
 LINE_MAX = 80
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
@@ -195,6 +198,10 @@ DESCRIPTIONS = {
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
         "答复交回你。之后调用 wait_for。"
+        "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）和 preview_url（这个分支的测试环境 URL，"
+        "人点开就能验证）：卡片上是两个打开按钮，选项由平台定（「看过了，同意合并」，"
+        "不用写 options）；拿不到分支测试环境就不要问合并，先用 report_stuck 说明缺什么。"
+        "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
         f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
@@ -328,6 +335,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "why": _STR,
             "context": _STR,
             "to_user_id": _STR,
+            "pr_url": _STR,
+            "preview_url": _STR,
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -741,7 +750,12 @@ async def ask_human(
     question = _text(args, "question", QUESTION_MAX, "问题")
     why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
     context = _long(args, "context", "背景")
-    raw_options = args.get("options") or []
+    try:
+        merge_links = merge_review.links(args)
+        merge = await merge_review.facts(*merge_links) if merge_links else None
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    raw_options = [] if merge else args.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
         raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
     options = []
@@ -788,9 +802,14 @@ async def ask_human(
     child.ask = make_ask(
         kind="question", to_user_id=person.id, question=question, options=options, why=why
     )
-    if not options:
+    if merge:
+        # 合并卡：选项由平台定，人看过 PR 和分支测试环境后点「同意合并」，有意见写在「其他」。
+        child.ask["options"] = [dict(merge_review.APPROVE)]
+        child.ask["merge"] = merge
+    elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
+    child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
     add_event(
         session,
@@ -799,7 +818,13 @@ async def ask_human(
         actor_type="bot",
         actor_id=str(me.id),
         human_text=f"{me.name}问{name_of(person)}：{question}",
-        detail={"question": question, "options": options, "why": why, "context": context},
+        detail={
+            "question": question,
+            "options": options,
+            "why": why,
+            "context": context,
+            **({"merge": merge} if merge else {}),
+        },
     )
     add_event(
         session,

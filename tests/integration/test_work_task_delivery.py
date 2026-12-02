@@ -9,7 +9,7 @@ from sqlalchemy import select
 
 from coreman.core.db.models import Task, WorkTask
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import delivery, flow, patrol
+from coreman.core.work_tasks import cards, delivery, flow, merge_review, patrol, service
 from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
@@ -38,6 +38,40 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
     return question
 
 
+PR = "https://github.com/o/r/pull/7"
+PREVIEW = "https://r-session-1.dev.example.com"
+
+
+async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok"):
+    """问合并：带 PR 和分支测试环境；person 在卡上作答。"""
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意合并这个 PR 吗？",
+            "context": "看 PR 和分支测试环境",
+            "to_user_id": str(person.id),
+            "pr_url": PR,
+            "preview_url": PREVIEW,
+        },
+    )
+    assert asked.get("code"), asked
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await service.answer(
+        db_session,
+        question,
+        person,
+        ask_id=question.ask["id"],
+        option=answer,
+        text="" if answer == "merge_ok" else "先别合",
+    )
+    await db_session.flush()
+    return question
+
+
 async def test_development_task_ends_only_when_released(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -48,9 +82,8 @@ async def test_development_task_ends_only_when_released(
 
     bad = await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open"})
     assert bad["error"] == "invalid_arguments"
-    pr = "https://git.example.com/o/r/pull/7"
     assert (
-        await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": pr})
+        await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
     )["ok"]
     assert "**已开 PR**" in delivery.line(row)
 
@@ -64,7 +97,18 @@ async def test_development_task_ends_only_when_released(
         {"stage": "merge_approved", "approver_id": str(bob.id)},
     )
     assert nobody["error"] == "invalid_arguments"
+    # 一般的问题答过也不算：批准合并只认合并卡上的「同意合并」。
     await _ask_and_answer(db_session, row, lead, turn, bob)
+    plain = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert plain["error"] == "invalid_arguments" and "合并卡" in plain["message"]
+    await _merge_card(db_session, row, lead, turn, bob)
     for stage in ("merge_approved", "merged", "release_approved"):
         args = {"stage": stage, "approver_id": str(bob.id)} if "approved" in stage else {}
         args.setdefault("stage", stage)
@@ -158,3 +202,105 @@ async def test_overdue_wakes_the_lead_once(db_session, monkeypatch: pytest.Monke
     row.status, row.waiting_on = "waiting", {"kind": "human"}
     await db_session.commit()
     assert await patrol.judge(db_session, row, utcnow()) is None
+
+
+async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """问合并必须给 PR 链接和分支测试环境；卡上是两个打开按钮，选项由平台定。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    base = {"question": "同意合并吗？", "context": "背景", "to_user_id": str(bob.id)}
+    no_env = await _use(db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR})
+    assert no_env["error"] == "invalid_arguments" and "分支测试环境" in no_env["message"]
+    not_pr = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {**base, "pr_url": "https://example.com/x", "preview_url": PREVIEW},
+    )
+    assert not_pr["error"] == "invalid_arguments" and "GitHub PR" in not_pr["message"]
+
+    async def opened(url, *, http=None):
+        return merge_review.PullRequest(
+            title="Return intake", head="a" * 40, state="open", merged=False
+        )
+
+    monkeypatch.setattr(merge_review, "read", opened)
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {**base, "options": ["同意", "不同意"], "pr_url": PR, "preview_url": PREVIEW},
+    )
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    assert [o["key"] for o in question.ask["options"]] == ["merge_ok", "forward"]
+    assert question.ask["merge"] == {
+        "pr_url": PR,
+        "preview_url": PREVIEW,
+        "title": "Return intake",
+        "head": "a" * 40,
+    }
+    shown = str(cards.ask_elements(question, question.ask))
+    assert PR in shown and PREVIEW in shown and "打开分支测试环境" in shown and "aaaaaaa" in shown
+
+    async def merged(url, *, http=None):
+        return merge_review.PullRequest(title="x", head="b" * 40, state="closed", merged=True)
+
+    monkeypatch.setattr(merge_review, "read", merged)
+    done = await _use(
+        db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR, "preview_url": PREVIEW}
+    )
+    assert done["error"] == "invalid_arguments" and "已经合并" in done["message"]
+
+
+async def test_new_commits_after_the_approval_need_a_new_review(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """在哪个提交上点的同意就只认哪个提交；之后有新提交要重新给人看。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    head = {"sha": "a" * 40}
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head=head["sha"], state="open", merged=False)
+
+    monkeypatch.setattr(merge_review, "read", current)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    refused = await _merge_card(db_session, row, lead, turn, bob, answer="other")
+    assert refused.status == "done"
+    said_no = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert said_no["error"] == "invalid_arguments"  # 点的是「其他：先别合」，不算同意
+
+    await _merge_card(db_session, row, lead, turn, bob)
+    head["sha"] = "b" * 40
+    moved = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert moved["error"] == "invalid_arguments" and "新提交" in moved["message"]
+    head["sha"] = "a" * 40
+    ok = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert ok["ok"]
+    entry = row.delivery["history"][-1]
+    assert entry["preview_url"] == PREVIEW and entry["head"] == "a" * 40
