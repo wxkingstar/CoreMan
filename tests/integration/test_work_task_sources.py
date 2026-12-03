@@ -247,28 +247,13 @@ async def test_an_edit_that_adds_a_mention_and_changes_the_text_goes_back(db_ses
     assert "上上周" in turn.payload["work_note"]
 
 
-async def test_probe_names_the_mentions(monkeypatch):
-    """读回的消息把 @_user_N 换成名字，并带回名字，比较时一并去掉。"""
-    import json
-
+def _feishu_returns(monkeypatch, item):  # type: ignore[no-untyped-def]
     class Client:
         def __init__(self, *args):  # type: ignore[no-untyped-def]
             pass
 
         async def call(self, method, path):  # type: ignore[no-untyped-def]
-            return {
-                "data": {
-                    "items": [
-                        {
-                            "message_id": "om_ask",
-                            "msg_type": "text",
-                            "updated": True,
-                            "body": {"content": json.dumps({"text": "@_user_1 查一下上周退货率"})},
-                            "mentions": [{"key": "@_user_1", "name": "Mika", "id": "ou_x"}],
-                        }
-                    ]
-                }
-            }
+            return {"data": {"items": [{"message_id": "om_ask", **item}]}}
 
         async def aclose(self):  # type: ignore[no-untyped-def]
             pass
@@ -277,9 +262,48 @@ async def test_probe_names_the_mentions(monkeypatch):
         sources, "credentials", lambda bot, cipher: {"app_id": "a", "app_secret": "s"}
     )
     monkeypatch.setattr(sources, "FeishuClient", Client)
+
+
+async def test_probe_names_the_mentions(monkeypatch):
+    """读回的消息把 @_user_N 换成名字，并带回名字，比较时一并去掉。"""
+    import json
+
+    _feishu_returns(
+        monkeypatch,
+        {
+            "msg_type": "text",
+            "updated": True,
+            "create_time": "1796275015304",
+            "update_time": "1796275075304",
+            "body": {"content": json.dumps({"text": "@_user_1 查一下上周退货率"})},
+            "mentions": [{"key": "@_user_1", "name": "Mika", "id": "ou_x"}],
+        },
+    )
     seen = await sources.probe(SimpleNamespace(), CIPHER, "om_ask")
     assert seen == sources.Probe(False, True, "@Mika 查一下上周退货率", ("Mika",))
     assert not sources.substantively_changed(" 查一下上周退货率 [图片]", seen)
     assert sources.substantively_changed(
         "查一下上周退货率", sources.Probe(False, True, "@Mika 查一下上上周", ("Mika",))
     )
+
+
+@pytest.mark.parametrize(
+    ("times", "edited"),
+    [
+        # 线上实例：带图的富文本，发出 118 毫秒后飞书就标了已更新，人没有编辑。
+        ({"create_time": "1796275015304", "update_time": "1796275015422"}, False),
+        ({"create_time": "1796275015304", "update_time": "1796275075304"}, True),
+        # 时间读不出来：信飞书的标记。
+        ({}, True),
+    ],
+)
+async def test_an_update_right_after_sending_is_not_an_edit(monkeypatch, times, edited):
+    import json
+
+    content = {"content": [[{"tag": "text", "text": "查一下上周退货率"}]]}
+    _feishu_returns(
+        monkeypatch,
+        {"msg_type": "post", "updated": True, "body": {"content": json.dumps(content)}, **times},
+    )
+    seen = await sources.probe(SimpleNamespace(), CIPHER, "om_ask")
+    assert seen is not None and seen.updated is edited

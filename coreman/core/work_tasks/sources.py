@@ -7,8 +7,9 @@
   正在跑的那一轮、删掉那条消息带来的附件），`RESEND_WAIT` 后再看：同一个人在同一个群里、撤回
   之后发了新消息，就当是重发，按新内容交回员工接着做；没重发，就在群里问发起人还做不做
   （卡片上「继续」「不做了」），由人定。
-- 改过：以改后的这版为准，作为补充交回员工；办完的事不打扰。只补了 @、动了空白的不算改过
-  （发完再编辑补 @ 很常见，交回去员工会把同一条再回一遍）。
+- 改过：以改后的这版为准，作为补充交回员工；办完的事不打扰。两种不算改过，交回去员工会把同一条
+  再回一遍：飞书在发出后一两秒内自己标的「已更新」（带图的富文本发出约 0.1 秒就被标上，人并没有
+  编辑）；读回的文字和记下的只差 @、图片文件占位、空白（读回的版本 @ 是名字、不带图片占位）。
 
 飞书不给撤回时间：重发只认晚于「上一次看到原消息还在」的新消息，撤回之前就发出的不算。
 """
@@ -55,6 +56,8 @@ TEXT_MAX = 2000
 DELETED_CODES = frozenset({230110})
 RECALL_KIND = "recall"
 CHOICE_KEEP, CHOICE_DROP = "keep", "drop"
+# 发出后这么久之内的「已更新」是飞书自己标的，不是人改的。
+EDIT_AFTER_MS = 5000
 
 
 @dataclass(frozen=True)
@@ -165,7 +168,17 @@ async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
     text = ""
     if rendered is not None:
         text = clip(" ".join(s for s in rendered.segments if isinstance(s, str)).strip(), TEXT_MAX)
-    return Probe(False, bool(item.get("updated")), text, tuple(names.values()))
+    return Probe(False, _edited_by_someone(item), text, tuple(names.values()))
+
+
+def _edited_by_someone(item: dict[str, Any]) -> bool:
+    """飞书标了「已更新」、且更新时间晚于发出 `EDIT_AFTER_MS`；时间读不出来时信飞书的标记。"""
+    if not item.get("updated"):
+        return False
+    try:
+        return int(item["update_time"]) - int(item["create_time"]) >= EDIT_AFTER_MS
+    except (KeyError, TypeError, ValueError):
+        return True
 
 
 def _root_open(root: WorkTask | None) -> bool:
