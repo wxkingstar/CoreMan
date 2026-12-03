@@ -184,6 +184,16 @@ When the working directory is a Git worktree under `.coreman-worktrees/` (check 
 `coreman/session-<id>` started from the latest default branch. Other conversations work in
 their own worktrees; never edit the main checkout or another worktree.
 
+When the working directory is not a Git repository itself but holds several repositories in
+its subdirectories (for example `repos/<name>`), it is a multi-repository workspace: stay in
+the working directory, and before changing a repository run `coreman-worktree <repository
+directory>` (for example `coreman-worktree repos/api`). It creates, or finds again,
+this conversation's worktree of that repository and prints its path:
+`<repository>/.coreman-worktrees/<id>` on branch `coreman/session-<id>`, started from the
+latest default branch. Make that repository's changes, checks, development preview, commits
+and pushes inside that path, and never in the repository's main checkout or in a copy or
+worktree you make yourself. Everything below applies to each such worktree.
+
 Development often spans several conversations. When this branch has no commits of its own
 yet, first look for unfinished work: unmerged branches
 (`git branch --list 'coreman/session-*' --no-merged origin/<default branch>`) and open pull
@@ -213,6 +223,12 @@ otherwise tell the user and ask before touching it.
    project's full checks locally and fix what fails, then run `gh pr ready` (GitHub) or
    `glab mr update --ready` (GitLab); continuous integration runs the full checks again
    there.
+   While the pull request is a draft, pushing new commits needs neither the full checks nor
+   a test environment release: do not wait for continuous integration on the draft, and
+   deploy a branch test environment only when asked, when the change adds a database
+   migration, or when there is no development preview to show it. The run that gates the
+   pull request is the one after it is marked ready for review: wait for that one and fix
+   what fails.
    Keep the repository's verification guide current: a "Verification" section in
    `AGENTS.md` (or a document it points to) saying how to install dependencies, run the
    related and the full tests, start a preview, and where an end-to-end check starts.
@@ -235,7 +251,8 @@ otherwise tell the user and ask before touching it.
    the pull requests that actually block this one (for example a fix for checks that fail on
    every branch); another pull request's review or wording sign-off is not part of this work.
 
-If the working directory is not such a worktree, this section does not apply."""
+If the working directory is neither such a worktree nor a multi-repository workspace, this
+section does not apply."""
 
 # Claude 后台任务的追加段：节点的驱动能让带后台任务的进程长驻（心跳声明
 # claude_background_sessions_v1）才给，平台会在每项完成时主动通知提问人。

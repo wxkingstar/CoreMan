@@ -89,10 +89,23 @@ def test_trace_entry_has_the_tool_and_a_short_target_and_falls_back_to_the_summa
     assert len(trace[3]["target"]) == 120 and trace[3]["target"].endswith("…")
 
 
-def test_trace_keeps_the_last_sixty_entries() -> None:
-    trace = _trace(*[("Bash", f"step {i}", "") for i in range(75)])
-    assert len(trace) == 60
-    assert trace[0]["target"] == "step 15" and trace[-1]["target"] == "step 74"
+def test_trace_keeps_the_last_entries() -> None:
+    trace = _trace(*[("Bash", f"step {i}", "") for i in range(215)])
+    assert len(trace) == 200
+    assert trace[0]["target"] == "step 15" and trace[-1]["target"] == "step 214"
+
+
+def test_trace_entry_records_when_the_call_started() -> None:
+    from coreman.core.chat import tool_trace
+
+    trace: list[dict] = []
+    for name, target, at in (("Bash", "make test", 12.345), ("Read", "a.py", -1)):
+        tool_trace.add(trace, name=name, target=target, summary="", redact=lambda t: t, at=at)
+    assert trace == [
+        {"tool": "Bash", "target": "make test", "t": 12.3},
+        {"tool": "Read", "target": "a.py", "t": 0.0},
+    ]
+    assert tool_trace.render(trace) == "Bash（make test）；Read（a.py）"
 
 
 def test_trace_is_redacted_before_it_is_cut_short() -> None:

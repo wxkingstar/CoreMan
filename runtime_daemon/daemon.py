@@ -43,7 +43,7 @@ from runtime_daemon.agent import (
 )
 from runtime_daemon.antigravity import antigravity_account, antigravity_usage, cli_binary
 from runtime_daemon.assistant_turns import AssistantTurns
-from runtime_daemon.devpreview import DevPreview
+from runtime_daemon.devpreview import DevPreview, write_private
 from runtime_daemon.direct_transfer import DirectTransfer
 from runtime_daemon.lifecycle import (
     FatalConfigError,
@@ -1221,6 +1221,15 @@ class Daemon:
             self.dev_preview.write_command(bin_dir, self.config_path, release)
         else:
             (bin_dir / "coreman-dev").unlink(missing_ok=True)
+        # 开发模式的多仓库工作区：给本会话要改的仓库建 worktree（见 worktree.main）。
+        command = bin_dir / "coreman-worktree"
+        script = worktree.command_script(release)
+        with contextlib.suppress(OSError):
+            if command.read_text() == script:
+                script = ""
+        if script:
+            write_private(command, script)
+            command.chmod(0o700)
         self.apply_proxy()
         for provider in PROVIDERS:
             self.seats.apply_env(provider)
@@ -1712,6 +1721,12 @@ class Daemon:
                         worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
                     )
                 )
+                if data.get("session_id"):
+                    # 多仓库工作区：会话留在工作目录，改哪个仓库再用 coreman-worktree 建 worktree。
+                    data["env_vars"] = {
+                        **(data.get("env_vars") or {}),
+                        worktree.SESSION_ENV: data["session_id"],
+                    }
             env = data.get("env_vars") or {}
             self.task_info[identity] = {
                 "request_id": identity,

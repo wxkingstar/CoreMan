@@ -76,9 +76,10 @@ def test_delta_export_lists_everything_that_travels(agent, source):
     assert "state_included" not in export
 
 
-def test_only_the_top_level_worktrees_directory_is_let_through(agent, source):
-    (source / "docs" / WORKTREES).mkdir()
-    (source / "docs" / WORKTREES / "inner.txt").write_text("not the dev-mode directory\n")
+def test_worktrees_directories_deeper_than_nested_repositories_stay_out(agent, source):
+    deep = source / "docs" / "a" / "b" / WORKTREES
+    deep.mkdir(parents=True)
+    (deep / "inner.txt").write_text("not the dev-mode directory\n")
     export = call(agent, "export", "one", delta=True)
     assert not any(WORKTREES in entry["path"] for entry in export["manifest"])
 

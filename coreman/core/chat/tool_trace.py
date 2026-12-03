@@ -6,7 +6,8 @@
 
 操作对象取自流里工具调用帧已有的内容：驱动直接给的 `x_target`，没有就从参数里按常见的键取
 （文件路径、命令、检索词、网址），再没有就用驱动给的一句话说明。先过出站闸门再截短：先截短的话，
-被截掉一半的凭据就认不出来了。
+被截掉一半的凭据就认不出来了。每条带 `t`：这次调用开始时距这一轮开始的秒数，前后两条相减大致
+就是一次调用（含模型思考）用的时间，用来看一轮的时间花在哪。
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from collections.abc import Callable
 from typing import Any
 
 # 一轮最多记这么多条，超出时丢最早的：被打断的一轮里，最后做的事最要紧。
-MAX_ENTRIES = 60
+MAX_ENTRIES = 200
 NAME_CHARS = 80
 TARGET_CHARS = 120
 # 过闸门之前保留的长度：留足余量，开头 TARGET_CHARS 个字符里出现的凭据都还是完整的。
@@ -141,20 +142,25 @@ def _encodable(text: str) -> str:
 
 
 def add(
-    trace: list[dict[str, str]],
+    trace: list[dict[str, Any]],
     *,
     name: str,
     target: str,
     summary: str,
     redact: Callable[[str | None], str | None],
+    at: float | None = None,
 ) -> None:
-    """往这一轮的轨迹里记一条。`redact` 是这一轮的出站闸门（`TaskContext.redact`）。"""
+    """往这一轮的轨迹里记一条。`redact` 是这一轮的出站闸门（`TaskContext.redact`）；
+    `at` 是这次调用开始时距这一轮开始的秒数。"""
     # 先去掉无法编码的字符（孤立代理项），否则后面写库、发请求会抛 UnicodeEncodeError。
     name = _encodable(name)
     cleaned = mask((redact(_encodable(target or summary)) or "").strip())
     if len(cleaned) > TARGET_CHARS:
         cleaned = cleaned[: TARGET_CHARS - 1] + "…"
-    trace.append({"tool": name[:NAME_CHARS], "target": cleaned})
+    entry: dict[str, Any] = {"tool": name[:NAME_CHARS], "target": cleaned}
+    if at is not None:
+        entry["t"] = round(max(at, 0.0), 1)
+    trace.append(entry)
     if len(trace) > MAX_ENTRIES:
         del trace[: len(trace) - MAX_ENTRIES]
 

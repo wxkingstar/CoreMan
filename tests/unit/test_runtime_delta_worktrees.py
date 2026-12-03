@@ -77,6 +77,25 @@ def test_worktree_under_the_dev_mode_directory_travels_too(agent):
     assert worktree.ensure(agent.root / "two", "s1") == moved
 
 
+def test_worktree_of_a_repository_in_a_multi_repo_workspace_travels_too(agent):
+    """多仓库工作区：仓库在 repos/<名字>，会话的 worktree 在 <仓库>/.coreman-worktrees/<会话>。"""
+    call(agent, "init", "one")
+    one = agent.root / "one"
+    repo = one / "repos" / "api"
+    git(one, "init", "-q", "-b", "main", str(repo))
+    (repo / "app.py").write_text("print(1)\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "init")
+    tree = worktree.ensure(repo, "s1")
+    (tree / "app.py").write_text("print('session')\n")
+    call(agent, "init", "two")
+    sync(agent, "one", "two")
+    moved = agent.root / "two" / "repos" / "api" / WORKTREES_DIR / "s1"
+    assert (moved / "app.py").read_text() == "print('session')\n"
+    assert git(moved, "status", "--porcelain") == "M app.py"
+    assert worktree.ensure(agent.root / "two" / "repos" / "api", "s1") == moved
+
+
 def test_skills_reports_which_ones_are_present(agent, tmp_path):
     call(agent, "init", "two")
     two = agent.root / "two"

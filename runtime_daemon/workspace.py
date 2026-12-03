@@ -62,6 +62,8 @@ STATE_DIR = ".coreman-state"
 # 开发模式的 worktree（worktree.py 的 DIRECTORY；那边会反向导入本模块，这里不 import）。
 # 平时换机复制不带，增量同步（delta）时带上，目标节点再用 git worktree repair 改成新路径。
 WORKTREES_DIR = ".coreman-worktrees"
+# 多仓库工作区里仓库所在的最深层级（worktree.NESTED_DEPTH 用的也是它）。
+WORKTREES_DEPTH = 2
 EXCLUDED = {
     ".git",
     ".ssh",
@@ -402,8 +404,11 @@ def forbidden(name, transfer=False, state=False, delta=False, carry=()):
     if transfer and state and parts[:1] == (STATE_DIR,):
         # 只放行顶层这一个目录名：它里面的路径照常检查。
         parts = parts[1:]
-    if transfer and delta and parts[:1] == (WORKTREES_DIR,):
-        parts = parts[1:]
+    if transfer and delta and WORKTREES_DIR in parts[: WORKTREES_DEPTH + 1]:
+        # 开发模式的 worktree：工作目录下的，和多仓库工作区里两级以内各仓库下的
+        # （如 `repos/<名字>/`）。只放行第一个这样的目录名：它里面的路径照常检查。
+        at = parts.index(WORKTREES_DIR)
+        parts = parts[:at] + parts[at + 1 :]
     return any(
         (p in EXCLUDED and not (transfer and p == ".git")) or p.startswith(".coreman-")
         for p in parts
