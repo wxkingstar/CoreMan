@@ -77,6 +77,13 @@ async function submit(option: string): Promise<void> {
         target="_blank"
         rel="noopener noreferrer"
       >{{ t('workTasks.mergePreview') }}</a>
+      <a
+        v-if="ask.merge.report_url"
+        :href="ask.merge.report_url"
+        target="_blank"
+        rel="noopener noreferrer"
+        data-test="ask-merge-report"
+      >{{ t('workTasks.mergeReport') }}</a>
     </div>
     <div
       v-else-if="ask.context"

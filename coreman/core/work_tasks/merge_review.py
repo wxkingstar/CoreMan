@@ -1,11 +1,13 @@
-"""合并 PR 前要人审：问的时候必须给 PR 的 GitHub 链接和分支测试环境的 URL，卡片上两个按钮
-直接打开；平台自己读 PR 的标题和当前提交，人在哪个提交上点的「同意合并」就只认哪个提交。
+"""合并 PR 前要人审：问的时候必须给 PR 的 GitHub 链接、分支测试环境的 URL 和评审报告
+（链接加报告对应的提交），卡片上三个按钮直接打开；平台自己读 PR 的标题和当前提交，
+人在哪个提交上点的「同意合并」就只认哪个提交。
 
-- 问（`ask_human` 带 `pr_url` 和 `preview_url`）：PR 已合并或已关闭的不能问；选项由平台定。
+- 问（`ask_human` 带 `pr_url`、`preview_url`、`report_url`、`report_commit`）：PR 已合并或
+  已关闭的不能问；报告不是 PR 当前提交的也不能问（要评审员按当前提交重出）；选项由平台定。
 - 记「批准合并」（`record_stage merge_approved`）：拍板人必须在这样一张卡上点了同意，
   卡上的 PR 就是这件事的 PR；平台读得到 PR 时，当前提交要和他确认时一样，有新提交要重新问。
 
-读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要两个链接。
+读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要这些链接。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
 """
 
@@ -27,6 +29,7 @@ log = get_logger(__name__)
 APPROVE = {"key": "merge_ok", "label": "看过了，同意合并"}
 # 与 pr_watch 同一个口径（不从那里导入：它依赖 delivery，会循环导入）。
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
+COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 TIMEOUT = 10.0
 URL_MAX = 2000
 
@@ -84,14 +87,24 @@ async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullReques
     )
 
 
-def links(args: dict[str, Any]) -> tuple[str, str] | None:
-    """`ask_human` 是不是在问合并：给了 pr_url 或 preview_url 就是，两个都要合格。
+@dataclass(frozen=True)
+class Links:
+    pr_url: str
+    preview_url: str
+    report_url: str
+    report_commit: str
+
+
+def links(args: dict[str, Any]) -> Links | None:
+    """`ask_human` 是不是在问合并：给了 pr_url、preview_url、report_url 任一个就是，都要合格。
 
     不合格抛 ValueError（原因写给员工看）。
     """
     pr_url = str(args.get("pr_url") or "").strip()
     preview_url = str(args.get("preview_url") or "").strip()
-    if not pr_url and not preview_url:
+    report_url = str(args.get("report_url") or "").strip()
+    report_commit = str(args.get("report_commit") or "").strip().lower()
+    if not pr_url and not preview_url and not report_url:
         return None
     if not PR_URL.match(pr_url):
         raise ValueError(
@@ -102,17 +115,29 @@ def links(args: dict[str, Any]) -> tuple[str, str] | None:
             "合并前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
             "拿不到就不要问合并，用 report_stuck 说明缺什么、要谁解决"
         )
-    return pr_url[:URL_MAX], preview_url[:URL_MAX]
+    if not report_url.startswith(("https://", "http://")) or not COMMIT.match(report_commit):
+        raise ValueError(
+            "合并前要给评审报告：report_url（评审员出的报告链接）和 report_commit（报告评审、测试的"
+            "那个提交）；还没有报告就先派评审员按 PR 当前提交评审、跑端到端，拿到报告再问合并"
+        )
+    return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
 
 
-async def facts(pr_url: str, preview_url: str) -> dict[str, Any]:
-    """卡片上的合并信息；PR 已合并或已关闭抛 ValueError。"""
-    pr = await read(pr_url)
+async def facts(found: Links) -> dict[str, Any]:
+    """卡片上的合并信息；PR 已合并、已关闭，或报告不是 PR 当前提交的，抛 ValueError。"""
+    pr = await read(found.pr_url)
     if pr is not None and (pr.merged or pr.state == "closed"):
         raise ValueError("这个 PR 已经合并或关闭了，不用再问合并")
+    if pr is not None and pr.head and not pr.head.startswith(found.report_commit):
+        raise ValueError(
+            f"评审报告是提交 {found.report_commit[:7]} 的，PR 现在是 {pr.head[:7]}："
+            "先派评审员按当前提交补评审、重出报告，再问合并"
+        )
     return {
-        "pr_url": pr_url,
-        "preview_url": preview_url,
+        "pr_url": found.pr_url,
+        "preview_url": found.preview_url,
+        "report_url": found.report_url,
+        "report_commit": found.report_commit,
         "title": pr.title if pr else "",
         "head": pr.head if pr else "",
     }

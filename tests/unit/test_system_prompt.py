@@ -334,7 +334,9 @@ def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
     assert "do\n   not run checks first" in out
     assert "relative to the repository root, not to `dev/`" in out
     assert "before any\n   other checks" in out
-    assert "Before pushing, run the project's full checks" in out
+    assert "Pushing to the draft does not need the\n   full checks" in out
+    assert "gh pr create --draft" in out and "change summary" in out
+    assert "all changes to one repository go into one pull request" in out
     assert "never a shared one" in out
     assert "checks that\n   person's own authorization" in out
     assert "git switch <branch>" in out

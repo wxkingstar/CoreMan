@@ -40,10 +40,12 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
 
 PR = "https://github.com/o/r/pull/7"
 PREVIEW = "https://r-session-1.dev.example.com"
+REPORT = "https://files.example.com/review-7.html"
+REVIEW = {"report_url": REPORT, "report_commit": "a" * 40}
 
 
 async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok"):
-    """问合并：带 PR 和分支测试环境；person 在卡上作答。"""
+    """问合并：带 PR、分支测试环境和评审报告；person 在卡上作答。"""
     asked = await _use(
         db_session,
         row,
@@ -56,6 +58,7 @@ async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok")
             "to_user_id": str(person.id),
             "pr_url": PR,
             "preview_url": PREVIEW,
+            **REVIEW,
         },
     )
     assert asked.get("code"), asked
@@ -207,7 +210,7 @@ async def test_overdue_wakes_the_lead_once(db_session, monkeypatch: pytest.Monke
 async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """问合并必须给 PR 链接和分支测试环境；卡上是两个打开按钮，选项由平台定。"""
+    """问合并必须给 PR 链接、分支测试环境和当前提交的评审报告；卡上是三个打开按钮，选项由平台定。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     base = {"question": "同意合并吗？", "context": "背景", "to_user_id": str(bob.id)}
     no_env = await _use(db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR})
@@ -228,31 +231,59 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         )
 
     monkeypatch.setattr(merge_review, "read", opened)
+    no_report = await _use(
+        db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR, "preview_url": PREVIEW}
+    )
+    assert no_report["error"] == "invalid_arguments" and "评审报告" in no_report["message"]
+    stale = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {**base, "pr_url": PR, "preview_url": PREVIEW, **REVIEW, "report_commit": "c" * 7},
+    )
+    assert stale["error"] == "invalid_arguments" and "重出报告" in stale["message"]
     asked = await _use(
         db_session,
         row,
         lead,
         turn,
         "ask_human",
-        {**base, "options": ["同意", "不同意"], "pr_url": PR, "preview_url": PREVIEW},
+        {
+            **base,
+            "options": ["同意", "不同意"],
+            "pr_url": PR,
+            "preview_url": PREVIEW,
+            "report_url": REPORT,
+            "report_commit": "AAAAAAA",
+        },
     )
     question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
     assert [o["key"] for o in question.ask["options"]] == ["merge_ok", "forward"]
     assert question.ask["merge"] == {
         "pr_url": PR,
         "preview_url": PREVIEW,
+        "report_url": REPORT,
+        "report_commit": "aaaaaaa",
         "title": "Return intake",
         "head": "a" * 40,
     }
     shown = str(cards.ask_elements(question, question.ask))
     assert PR in shown and PREVIEW in shown and "打开分支测试环境" in shown and "aaaaaaa" in shown
+    assert REPORT in shown and "看评审报告" in shown
 
     async def merged(url, *, http=None):
         return merge_review.PullRequest(title="x", head="b" * 40, state="closed", merged=True)
 
     monkeypatch.setattr(merge_review, "read", merged)
     done = await _use(
-        db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR, "preview_url": PREVIEW}
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {**base, "pr_url": PR, "preview_url": PREVIEW, **REVIEW},
     )
     assert done["error"] == "invalid_arguments" and "已经合并" in done["message"]
 
@@ -304,3 +335,4 @@ async def test_new_commits_after_the_approval_need_a_new_review(
     assert ok["ok"]
     entry = row.delivery["history"][-1]
     assert entry["preview_url"] == PREVIEW and entry["head"] == "a" * 40
+    assert entry["report_url"] == REPORT

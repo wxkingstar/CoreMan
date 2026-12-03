@@ -10,8 +10,15 @@ export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
   context?: string
-  /** 合并卡：PR 的 GitHub 链接、分支测试环境、平台读到的 PR 标题和提交。 */
-  merge?: { pr_url: string; preview_url: string; title: string; head: string } | null
+  /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
+  merge?: {
+    pr_url: string
+    preview_url: string
+    report_url?: string
+    report_commit?: string
+    title: string
+    head: string
+  } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 被问的人自己，或代表人、平台管理员代答。 */
   can_answer: boolean

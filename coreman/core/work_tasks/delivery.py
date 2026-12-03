@@ -101,13 +101,16 @@ async def record(
         if seen is None:
             raise WorkTaskError(
                 422,
-                "批准合并要有人在合并卡上点过「同意合并」：用 ask_human 带 pr_url 和 preview_url"
-                "（分支测试环境）问技术负责人，他看过点了同意再记；卡上的 PR 要是这件事的 PR",
+                "批准合并要有人在合并卡上点过「同意合并」：用 ask_human 带 pr_url、preview_url"
+                "（分支测试环境）、report_url 和 report_commit（评审报告）问技术负责人，"
+                "他看过点了同意再记；卡上的 PR 要是这件事的 PR",
             )
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
         entry["preview_url"] = seen.get("preview_url")
+        if seen.get("report_url"):
+            entry["report_url"] = seen.get("report_url")
         entry["head"] = seen.get("head")
     if stage in APPROVALS:
         who = await approver(session, root, args.get("approver_id"))

@@ -207,9 +207,10 @@ DESCRIPTIONS = {
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
         "答复交回你。之后调用 wait_for。"
-        "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）和 preview_url（这个分支的测试环境 URL，"
-        "人点开就能验证）：卡片上是两个打开按钮，选项由平台定（「看过了，同意合并」，"
-        "不用写 options）；拿不到分支测试环境就不要问合并，先用 report_stuck 说明缺什么。"
+        "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
+        "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
+        "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
+        "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
@@ -360,6 +361,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "to_user_id": _STR,
             "pr_url": _STR,
             "preview_url": _STR,
+            "report_url": _STR,
+            "report_commit": _STR,
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -792,7 +795,7 @@ async def ask_human(
     context = _long(args, "context", "背景")
     try:
         merge_links = merge_review.links(args)
-        merge = await merge_review.facts(*merge_links) if merge_links else None
+        merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
     raw_options = [] if merge else args.get("options") or []
@@ -843,7 +846,8 @@ async def ask_human(
         kind="question", to_user_id=person.id, question=question, options=options, why=why
     )
     if merge:
-        # 合并卡：选项由平台定，人看过 PR 和分支测试环境后点「同意合并」，有意见写在「其他」。
+        # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点「同意合并」，
+        # 有意见写在「其他」。
         child.ask["options"] = [dict(merge_review.APPROVE)]
         child.ask["merge"] = merge
     elif not options:
