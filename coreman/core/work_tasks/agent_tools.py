@@ -1011,6 +1011,25 @@ async def submit_result(
                 f"还有 {len(open_asks)} 个问题在等人回答（{codes}）："
                 "这件事还不能交付。调用 wait_for 结束这一轮，答复回来、把后面的事办完再交付"
             )
+    if is_lead(row):
+        # 交付后这件事不再等子任务：还开着的子任务（在做、或卡住等人）有了结果也没人看。
+        open_children = list(
+            await session.scalars(
+                select(WorkTask.code)
+                .where(
+                    WorkTask.parent_id == row.id,
+                    WorkTask.assignee_bot_id.is_not(None),
+                    WorkTask.status.in_(WORK_TASK_OPEN),
+                )
+                .order_by(WorkTask.id)
+            )
+        )
+        if open_children:
+            raise Invalid(
+                f"还有 {len(open_children)} 件子任务没结束（{'、'.join(open_children[:5])}）："
+                "不再需要的用 cancel_task 取消（reason 写原因），还要的 wait_for 等它有结果，"
+                "都结束了再交付"
+            )
     raw = args.get("followups") or []
     if not isinstance(raw, list) or len(raw) > FOLLOWUPS_MAX:
         raise Invalid(f"followups 是交付后还要人处理的事，最多 {FOLLOWUPS_MAX} 条")
