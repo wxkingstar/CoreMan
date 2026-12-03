@@ -880,3 +880,171 @@ async def test_lapsed_authorization_on_read_sends_a_card(client, app, db_session
         )
     assert out["status"] == "authorization_sent"
     assert (await db_session.scalars(select(FeishuAuthWait))).one().status == "waiting"
+
+
+BASE = "https://example.feishu.cn/base/BaseToken123"
+BOARD = "/base/v3/bases/BaseToken123/dashboards"
+BLOCKS = [
+    {"block_id": "chtChart2", "name": "趋势", "type": "line", "position": {"x": 0, "y": 3}},
+    {"block_id": "chtTitle1", "name": "标题", "type": "text", "position": {"x": 0, "y": 0}},
+    {"block_id": "chtCount1", "name": "订单数", "type": "statistics", "position": {"x": 4, "y": 1}},
+]
+CONFIGS = {
+    "chtTitle1": {"text": "# 本周概览"},
+    "chtCount1": {
+        "table_name": "订单",
+        "series": [{"field_name": "数量", "rollup": "SUM"}],
+        "filter": {"conjunction": "and", "conditions": [{"field_name": "状态", "value": ["完成"]}]},
+        "viewModel": {"rules": {"statistics": {"customFontSizes": {"number": 26}}}},
+    },
+    "chtChart2": {"table_name": "订单", "series": [{"field_name": "金额", "rollup": "SUM"}]},
+}
+
+
+def shared_base(mock):
+    for path in ("members", "public"):
+        body = {"items": [{"member_type": "openchat", "member_id": "oc_group"}]}
+        if path == "public":
+            body = {"permission_public": {"link_share_entity": "closed"}}
+        mock.get(f"{OPEN}/drive/v1/permissions/BaseToken123/{path}").mock(
+            return_value=httpx.Response(200, json={"code": 0, "data": body})
+        )
+
+
+def dashboard(mock, *, failing=()):
+    listed = mock.get(f"{OPEN}{BOARD}/blkBoard12345/blocks").mock(
+        return_value=httpx.Response(
+            200, json={"code": 0, "data": {"items": BLOCKS, "has_more": False}}
+        )
+    )
+    for block_id, config in CONFIGS.items():
+        mock.get(f"{OPEN}{BOARD}/blkBoard12345/blocks/{block_id}").mock(
+            return_value=httpx.Response(
+                200,
+                json={"code": 0, "data": {"block_id": block_id, "data_config": config}},
+            )
+        )
+        data = httpx.Response(200, json={"code": 0, "data": {"main_data": [{"m": {"value": 121}}]}})
+        if block_id in failing:
+            data = httpx.Response(400, json={"code": 800004135, "msg": "unsupported"})
+        mock.get(f"{OPEN}{BOARD}/blocks/{block_id}/data").mock(return_value=data)
+    return listed
+
+
+async def test_the_app_reads_a_dashboard_shared_with_this_group(client, app, db_session):
+    link = f"{BASE}?table=blkBoard12345&view=vewAbc"
+    _, _, task = await group(db_session, app, text=f"看看 {link}")
+    with respx.mock as mock:
+        tenant(mock)
+        shared_base(mock)
+        listed = dashboard(mock, failing=("chtChart2",))
+        auth = await headers(app, task)
+        first = value(
+            await client.post(
+                URL, headers=auth, json=rpc("feishu_doc_base_dashboard", {"url": link, "limit": 2})
+            )
+        )
+        rest = value(
+            await client.post(
+                URL,
+                headers=auth,
+                json=rpc("feishu_doc_base_dashboard", {"url": link, "offset": 2}),
+            )
+        )
+        outside = value(
+            await client.post(
+                URL,
+                headers=auth,
+                json=rpc("feishu_doc_base_dashboard", {"url": link, "block_ids": ["chtOther9"]}),
+            )
+        )
+    assert first["read_as"] == "app" and first["total_blocks"] == 3
+    # 按仪表盘上的位置排：先上后下。
+    assert [item["block_id"] for item in first["outline"]] == [
+        "chtTitle1",
+        "chtCount1",
+        "chtChart2",
+    ]
+    title, count = first["blocks"]
+    assert title == {"block_id": "chtTitle1", "name": "标题", "type": "text", "text": "# 本周概览"}
+    assert count["data"] == {"main_data": [{"m": {"value": 121}}]}
+    assert count["config"]["filter"]["conditions"][0]["field_name"] == "状态"
+    assert "viewModel" not in count["config"]
+    assert first["next_offset"] == 2
+    assert listed.calls[0].request.headers["authorization"] == "Bearer t-app"
+    # 取不到算好数据的图表：给出配置并提示按原始记录算，不让它猜。
+    (chart,) = rest["blocks"]
+    assert chart["data_error"]["error"] == "app_read_failed" and "data" not in chart
+    assert "feishu_doc_base_records" in chart["data_hint"] and "next_offset" not in rest
+    # 只读这个仪表盘上的块，不借它取别处的块。
+    assert outside["error"] == "block_not_in_dashboard" and outside["block_ids"] == ["chtOther9"]
+
+
+async def test_records_tool_given_a_dashboard_reads_the_dashboard(client, app, db_session):
+    link = f"{BASE}?table=blkBoard12345"
+    _, _, task = await group(db_session, app, text=f"看看 {link}")
+    with respx.mock as mock:
+        tenant(mock)
+        shared_base(mock)
+        dashboard(mock)
+        search = mock.post(url__regex=r".*/records/search")
+        auth = await headers(app, task)
+        out = value(
+            await client.post(URL, headers=auth, json=rpc("feishu_doc_base_records", {"url": link}))
+        )
+        plain = value(
+            await client.post(
+                URL, headers=auth, json=rpc("feishu_doc_base_dashboard", {"url": BASE})
+            )
+        )
+        table = value(
+            await client.post(
+                URL,
+                headers=auth,
+                json=rpc("feishu_doc_base_dashboard", {"url": BASE, "dashboard_id": "tblOrders1"}),
+            )
+        )
+    assert not search.called
+    assert out["total_blocks"] == 3 and "blkBoard12345" in out["note"]
+    assert plain["error"] == "dashboard_id_required"
+    assert table["error"] == "not_a_dashboard"
+
+
+async def test_asker_without_dashboard_permission_is_asked_to_authorize(
+    client, app, db_session, monkeypatch
+):
+    link = f"{BASE}?table=blkBoard12345"
+    bot, user, task = await group(db_session, app, text=f"看看 {link}")
+    # 只授权了读数据表：读仪表盘要补授权，不能当成他打不开。
+    scopes = ["bitable:app:readonly", "offline_access"]
+    await grant(
+        db_session,
+        app,
+        bot,
+        user,
+        authorization_level="all",
+        scopes=scopes,
+        requested_scopes=scopes,
+    )
+
+    async def offered(*args, **kwargs):
+        return [*scopes, "base:dashboard:read"]
+
+    monkeypatch.setattr(service.permissions, "app_user_scopes", offered)
+    with respx.mock as mock:
+        tenant(mock)
+        for path in ("members", "public"):
+            mock.get(f"{OPEN}/drive/v1/permissions/BaseToken123/{path}").mock(
+                return_value=httpx.Response(403, json={"code": 1063002, "msg": "denied"})
+            )
+        listed = dashboard(mock)
+        device(mock)
+        out = value(
+            await client.post(
+                URL,
+                headers=await headers(app, task),
+                json=rpc("feishu_doc_base_dashboard", {"url": link}),
+            )
+        )
+    assert not listed.called
+    assert out["status"] == "upgrade_offered", out

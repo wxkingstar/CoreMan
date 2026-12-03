@@ -57,6 +57,8 @@ TENANT_SCOPES: tuple[str, ...] = (
     "wiki:wiki:readonly",
     "sheets:spreadsheet:readonly",
     "bitable:app:readonly",
+    # 多维表格仪表盘的图表块与算好的数据。
+    "base:dashboard:read",
 )
 
 # 群聊旁听：接收群里所有用户和其他机器人的消息（高级权限，需企业管理员审核）。只有开启旁听的
