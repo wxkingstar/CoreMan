@@ -128,7 +128,7 @@ export interface BotPermissions {
 }
 export type GroupObserveMode = 'off' | 'shadow' | 'on'
 /** 额度用完时自动换运行时的范围：都可换、只跟着换席位、不换。 */
-export type BotAutoSwitch = 'on' | 'seat_only' | 'off'
+export type BotAutoSwitch = 'on' | 'same_model' | 'seat_only' | 'off'
 /** 全平台自动切换的档位：不做、只记录会换到哪、自动切换。 */
 export type AutoSwitchMode = 'off' | 'observe' | 'on'
 /** 群聊角色：普通员工，或只负责把群里的事分派给员工的调度员。 */

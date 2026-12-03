@@ -916,7 +916,7 @@ export default {
     welcome: '欢迎语',
     richCards: '富卡片回复',
     richCardsHint: '回复里的图表、表格、指标块等用飞书卡片展示；关闭后只显示为普通文字卡片。',
-    autoSwitch: '额度用完时自动换运行时', autoSwitchHint: '全平台打开自动切换后才起作用。「都可以换」：本机换席位、换到别的节点、换另一种 AI；「只换席位」：只跟着本机换账号，不换节点、不换模型；「不换」：照旧发切换卡片。', autoSwitchOptions: { on: '都可以换', seat_only: '只换席位', off: '不换' }, devMode: '开发模式',
+    autoSwitch: '额度用完时自动换运行时', autoSwitchHint: '全平台打开自动切换后才起作用。「都可以换」：本机换席位、换到别的节点、换另一种 AI；「只换同模型」：只换到还能用当前模型的地方（本机换席位，或同一种 AI、有这个模型的别的节点），适合必须用指定模型的员工；「只换席位」：只跟着本机换账号，不换节点、不换模型；「不换」：照旧发切换卡片。', autoSwitchOptions: { on: '都可以换', same_model: '只换同模型', seat_only: '只换席位', off: '不换' }, devMode: '开发模式',
     devModeHint: '工作目录是 Git 仓库时，每个会话在自己的 worktree 和分支里修改，改完开 PR 由人合并进主干；运行时节点每 30 分钟拉取一次主干。',
     webhook: '通知 Webhook',
 

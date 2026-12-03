@@ -1,7 +1,10 @@
 """运行时额度用完时自动换运行时：档位、候选方案与决定记录。
 
 全平台档位（设置项 `auto_switch_mode`）：`off` 不做，`observe` 只算出会换到哪并记下来，`on` 才动手。
-每位员工另有 `bots.auto_switch`：`on` / `seat_only` / `off`，个人助理固定按 `seat_only`。
+每位员工另有 `bots.auto_switch`：`on` / `same_model` / `seat_only` / `off`，
+个人助理固定按 `seat_only`。
+`same_model` 只换到还能用员工当前这个模型的地方（同节点别的席位，或同一种 AI、提供这个模型的实例），
+给评审员这类必须用指定模型的员工。
 
 `plan_switch` 只读库、不改任何东西：给一位员工排出现在可以换去的地方，按优先级从前到后。
 限流切换卡片的推荐目标、只记录档位下的记录都用它。
@@ -39,7 +42,7 @@ from coreman.core.settings_store import SettingsStore
 
 MODE_KEY = "auto_switch_mode"
 MODES = ("off", "observe", "on")
-Setting = Literal["on", "seat_only", "off"]
+Setting = Literal["on", "same_model", "seat_only", "off"]
 # 同一层里的先后：可用 → 不知道（动手前先读一次额度）→ 紧张；用完的只在算恢复时间时才列出。
 _RANK = {"ok": 0, "unknown": 1, "tight": 2, "exhausted": 3}
 # 只记录时：同一位员工在同一个账号上撞限，这么久之内只记一条。
@@ -65,7 +68,7 @@ def setting_of(bot: Bot) -> Setting:
     """这位员工自动切换的范围。个人助理换机不带目录内容，只跟着整机换席位。"""
     if is_assistant(bot):
         return "seat_only"
-    return bot.auto_switch if bot.auto_switch in ("on", "seat_only", "off") else "on"  # type: ignore[return-value]
+    return bot.auto_switch if bot.auto_switch in ("on", "same_model", "seat_only", "off") else "on"  # type: ignore[return-value]
 
 
 @dataclass(frozen=True)
@@ -181,7 +184,8 @@ async def plan_switch(
     （正在换机、初始化或忙）时也为空，已经在进行的切换不会被排到前面去。创建人账号停用或已删除
     时只剩第 1 层（可见性与团队策略按创建人的身份算，停用的人不再能授权别的实例）。
     不会换回员工当前正在用的账号：同一种 AI 上账号相同的席位和实例都不进候选，不论账号
-    有没有记过用完。`seat_only`（含个人助理）只有第 1 层。`setting` 给了就不看
+    有没有记过用完。`seat_only`（含个人助理）只有第 1 层；`same_model` 另加同一种 AI、
+    提供员工当前模型的实例（不退回实例的默认模型）。`setting` 给了就不看
     员工自己的设置（限流切换卡片是人来点的，不受自动切换的范围限制）。
     换到别的实例的候选要过可见性与团队策略：`actor` 给了就按这个人的身份过，和手动切换时的
     校验一致（限流切换卡片是给触发它的人的，点的时候也按点的人校验），创建人停用或已删除时
@@ -239,7 +243,7 @@ async def plan_switch(
     creator = await session.get(User, bot.created_by)
     if actor is None and (creator is None or creator.status != "active"):
         return sorted(out, key=_order)
-    if setting != "on":
+    if setting not in ("on", "same_model"):
         return sorted(out, key=_order)
     who = actor or creator
     assert who is not None
@@ -288,7 +292,12 @@ async def plan_switch(
             )
         if not permitted:
             continue
-        if (
+        if setting == "same_model":
+            if relay.model_provider not in family or bot.model not in effective_models(
+                relay, catalog
+            ):
+                continue
+        elif (
             bot.model not in effective_models(relay, catalog)
             and default_model(relay.model_provider, catalog) is None
         ):

@@ -472,13 +472,18 @@ async def test_auto_switch_setting_defaults_to_on_and_is_audited(
     assert r.status_code == 200 and r.json()["data"]["auto_switch"] == "seat_only"
     row = await db_session.get(Bot, uuid.UUID(str(bot["id"])), populate_existing=True)
     assert row is not None and row.auto_switch == "seat_only"
+    assert (await patch("same_model")).json()["data"]["auto_switch"] == "same_model"
     assert (await patch("off")).json()["data"]["auto_switch"] == "off"
     diffs = [
         a.diff
         for a in (await db_session.execute(select(AuditLog).order_by(AuditLog.id))).scalars()
         if a.action == "bot.update"
     ]
-    assert diffs == [{"auto_switch": ["on", "seat_only"]}, {"auto_switch": ["seat_only", "off"]}]
+    assert diffs == [
+        {"auto_switch": ["on", "seat_only"]},
+        {"auto_switch": ["seat_only", "same_model"]},
+        {"auto_switch": ["same_model", "off"]},
+    ]
 
 
 async def test_routes_hide_someone_elses_assistant_from_managers(

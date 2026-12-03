@@ -267,6 +267,39 @@ async def test_bot_setting_limits_the_plan(db_session: AsyncSession) -> None:
     await db_session.rollback()
 
 
+async def test_same_model_setting_keeps_the_bot_on_its_model(db_session: AsyncSession) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    node = await home(
+        db_session,
+        bot,
+        claude=backend(seat("default", "a@example.com", active=True), seat(S1, "b@example.com")),
+        codex=backend(),
+    )
+    await account_quota(db_session, "claude", "b@example.com")
+    # 另一种 AI；同一种 AI 但白名单里没有员工的模型（「都可以换」会退回它的默认模型）；
+    # 同一种 AI、有员工的模型。
+    await other_relay(db_session, "node-1", "codex", node=node)
+    await other_relay(db_session, "narrow", supported_models_mode="restricted", supported_models=[])
+    keep = await other_relay(db_session, "keep")
+    from coreman.core.relay.models import default_model, load_catalog
+
+    bot.model = default_model("claude", await load_catalog(db_session))
+    await db_session.commit()
+    now = datetime.now(UTC)
+    assert len(await plan_switch(db_session, bot, now)) == 4
+    bot.auto_switch = "same_model"
+    plan = await plan_switch(db_session, bot, now)
+    assert brief(plan) == [
+        (1, "seat", "node-1", "claude", S1),
+        (3, "relay", "keep", "claude", None),
+    ]
+    assert plan[1].relay_id == keep.id
+    # 目录里没有这个模型时也只换席位，不退回实例的默认模型。
+    bot.model = "retired-or-unknown-model"
+    assert brief(await plan_switch(db_session, bot, now)) == [(1, "seat", "node-1", "claude", S1)]
+    await db_session.rollback()
+
+
 async def test_opencode_seats_count_as_usable_until_they_hit_the_limit(
     db_session: AsyncSession,
 ) -> None:
