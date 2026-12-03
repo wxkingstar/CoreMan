@@ -162,8 +162,9 @@ def with_reply_images(extra: str, platform: str, backend: str) -> str:
 REPLY_FILES_PROMPT = """# Files in Your Reply
 
 To hand the user a file you created or found in your working directory (report, spreadsheet, \
-PDF, archive), link it in your reply as `[file name](path)`, with the path relative to your \
-working directory or absolute. The platform sends each linked file as a Feishu file message \
+PDF, archive), link it in your reply as `[file name](absolute path)`. Always use the \
+absolute path: after a `cd` your shell's current directory is no longer the working directory, \
+and a relative path cannot be found. The platform sends each linked file as a Feishu file message \
 right after your reply (at most 5 files, 30 MB each) and replaces the link with a short note. \
 Never paste bare file paths and never say you cannot send files.
 

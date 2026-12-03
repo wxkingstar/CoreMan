@@ -36,6 +36,13 @@ def test_file_links_skip_images_urls_anchors_and_duplicates() -> None:
         ("./out/a.csv", "/srv/ws/bot1", "out/a.csv"),
         ("/srv/ws/bot1/out/a.csv", "/srv/ws/bot1", "out/a.csv"),
         ("/srv/ws/bot10/a.csv", "/srv/ws/bot1", None),
+        # Mac 节点：配置写 /users/...，模型给的是 /Users/...（含 worktree 里的隐藏目录、中文名）
+        (
+            "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups/PR-A_任务页效果图.png",
+            "/users/looply2/workspace/crm/.coreman-worktrees/s-1",
+            ".mockups/PR-A_任务页效果图.png",
+        ),
+        ("/Users/looply2/workspace/crm2/a.png", "/users/looply2/workspace/crm", None),
         ("/home/x/coreman/bot1/.worktrees/s1/a.csv", "bot1", ".worktrees/s1/a.csv"),
         ("/etc/passwd.txt", "bot1", None),
         ("../a.csv", "bot1", None),
@@ -251,3 +258,54 @@ def test_node_reads_dev_worktree_as_working_dir(tmp_path) -> None:
                 "path": ".coreman-worktrees/s-1/mockups/a.png",
             }
         )
+
+
+async def test_absolute_link_from_subdirectory_reaches_worktree(monkeypatch) -> None:
+    """cd 进子目录后给的绝对路径（大小写和配置不同）按 worktree 读到；失败时每次尝试都记下。"""
+    worktree = "/users/looply2/workspace/crm/.coreman-worktrees/s-1"
+    reads: list[tuple[str, str]] = []
+
+    async def call_agent(relay, cipher, op, payload=None):
+        if op == "ping":
+            return {"workspace_protocol": 1}
+        reads.append((payload["working_dir"], payload["path"]))
+        if payload["path"] != ".mockups/PR-A_任务页效果图.png":
+            raise reply_files.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="文件类型或大小不支持"
+            )
+        return {"data": base64.b64encode(b"png").decode(), "size": 3, "eof": True}
+
+    async def add(session, **kw):
+        pass
+
+    logged: list[dict[str, Any]] = []
+    monkeypatch.setattr(reply_files, "call_agent", call_agent)
+    monkeypatch.setattr(reply_files.outbox, "add", add)
+    monkeypatch.setattr(reply_files.log, "warning", lambda event, **kw: logged.append(kw))
+    bot: Any = SimpleNamespace(
+        id=uuid.uuid4(),
+        platform="feishu",
+        working_dir="/users/looply2/workspace/crm",
+        credentials_enc="",
+    )
+    files = ReplyFiles(bot, SimpleNamespace(), None, session_id="s-1")  # type: ignore[arg-type]
+    files._client = _feishu(
+        lambda request: httpx.Response(200, json={"code": 0, "data": {"file_key": "file_v3_a"}})
+    )
+    abs_dir = "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups"
+    text = f"[A]({abs_dir}/PR-A_任务页效果图.png) [旧](PR-B.png)"
+    out = await files.attach(None, text, task_id=1, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
+    assert (
+        out == "📎 **PR-A_任务页效果图.png**（已作为文件发送，见下方） 📎 PR-B.png（文件发送失败）"
+    )
+    assert reads[0] == (worktree, ".mockups/PR-A_任务页效果图.png")
+    assert logged[0]["attempts"] == [
+        "worktree: 文件类型或大小不支持",
+        "working_dir: 文件类型或大小不支持",
+    ]
+
+
+def test_prompt_asks_for_absolute_paths() -> None:
+    from coreman.core.prompting.rich_cards import REPLY_FILES_PROMPT
+
+    assert "absolute path" in REPLY_FILES_PROMPT and "relative to your" not in REPLY_FILES_PROMPT
