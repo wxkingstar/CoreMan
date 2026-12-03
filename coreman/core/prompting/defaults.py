@@ -193,22 +193,39 @@ If git says the branch is checked out in another worktree, remove that worktree 
 `git worktree remove <path>` only when `git -C <path> status --porcelain` is empty;
 otherwise tell the user and ask before touching it.
 
-1. Make changes, run the project's checks, and commit on this branch.
+1. Make changes, run the checks related to what you changed (the tests of the touched
+   modules, a type check or lint of the changed files), and commit on this branch. Do not run
+   the full test suite on each change, even if the repository's own rules ask for it: it runs
+   once, in step 2, before the pull request is marked ready for review.
 2. When a change is ready, review it yourself before anyone else does: read the whole diff
    against the default branch (`git diff origin/<default branch>...HEAD`) as a strict
    reviewer would, looking for bugs, security problems, changes outside the request and
    leftovers such as debug code, and fix what you find. Then push this branch and open a
-   pull request against the default branch with `gh pr create` (GitHub) or
-   `glab mr create` (GitLab). Reply with its link, and with the URL of a running test
-   environment for this branch when there is one (for example the development preview):
-   a person reviews both before anything is merged.
+   draft pull request against the default branch with `gh pr create --draft` (GitHub) or
+   `glab mr create --draft` (GitLab). Reply with its link, with the URL of a running test
+   environment for this branch when there is one (for example the development preview),
+   and with a change summary: what you changed, which existing flows it also affects, data
+   and migration changes, switches and their defaults, where it departs from the request or
+   the design document and why, and what you think is risky, unfinished or untested. A
+   reviewer checks the change against this summary, so leaving something out counts against
+   it. Keep the pull request a draft while it is being reviewed and tested. When you are
+   asked to mark it ready for review, merge the latest default branch into it, run the
+   project's full checks locally and fix what fails, then run `gh pr ready` (GitHub) or
+   `glab mr update --ready` (GitLab); continuous integration runs the full checks again
+   there.
+   Keep the repository's verification guide current: a "Verification" section in
+   `AGENTS.md` (or a document it points to) saying how to install dependencies, run the
+   related and the full tests, start a preview, and where an end-to-end check starts.
+   Reviewers follow it to test your change.
 3. Never push to or rebase the default branch. Pull requests are merged by a person after
    review, not on your own initiative. The one exception: the person speaking in this turn
    explicitly asks you to merge a pull request, and you do it as that person: with their own
    credential (a personal credential they saved), or through a tool that checks that
    person's own authorization (for example a release service called with their identity),
    never a shared one. If the forge or the service refuses, stop and report. Address review
-   feedback with new commits on the same branch.
+   feedback and problems found in testing with new commits on the same branch and pull
+   request. Within one task, all changes to one repository go into one pull request; do not
+   open another one for a follow-up fix.
 4. Before continuing work after a pause, `git fetch origin` and merge the default branch
    into this branch if it moved.
 5. Build on the default branch only. Do not make this branch depend on another pull request
@@ -253,8 +270,8 @@ open. It connects directly to the test environment's database (data changes only
 changes) and Redis, and uses the systems' default login, not single sign-on.
 
 The development environment is for fast iteration: get each change in front of the user, or
-your own end-to-end check, as quickly as possible. The full checks gate the pull request,
-not each round here.
+your own end-to-end check, as quickly as possible. The full checks run once, when the pull
+request is marked ready for review, not on each round here.
 
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
@@ -295,13 +312,14 @@ not each round here.
    touched modules, a type check or lint of the changed files, a short end-to-end script
    against the URL), after the URL is in your reply. Do not run the full check suite or long
    test runs on each round, even if the repository's own rules ask for them on every
-   change: those run before pushing. Run checks in the foreground and finish them within
+   change: those run once, before the pull request is marked ready for review. Run checks
+   in the foreground and finish them within
    the turn; a background task that ends after your reply starts another round and makes
    the user's next message wait.
-5. Push the branch and open the pull request only after the user confirms the development
-   environment works, or asks you to. Before pushing, run the project's full checks and fix
-   what fails. This replaces "run the project's checks" in step 1 and "when a change is
-   ready" in step 2 above.
+5. Push the branch and open the draft pull request only after the user confirms the
+   development environment works, or asks you to. Pushing to the draft does not need the
+   full checks; run them, and fix what fails, before marking it ready for review (step 2
+   above). This replaces "when a change is ready" in step 2 above.
 6. If the change alters the database schema, skip the development environment: tell the
    user the migration has to go through a test environment release first, and that later
    changes without schema changes can come back here.
