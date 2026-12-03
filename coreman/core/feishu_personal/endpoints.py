@@ -84,6 +84,7 @@ _SHEET_READ = (
 )
 _SHEET_WRITE = ("sheets:spreadsheet:write_only", "sheets:spreadsheet", "drive:drive")
 _TABLE = "/bitable/v1/apps/{app_token}/tables/{table_id}"
+_DASHBOARD = "/base/v3/bases/{app_token}/dashboards"
 _WIKI_READ = ("wiki:wiki:readonly", "wiki:wiki")
 _APPROVAL_READ = ("approval:approval:read", "approval:approval:readonly", "approval:approval")
 
@@ -566,6 +567,16 @@ ENDPOINTS: dict[str, Endpoint] = {
     ),
     "bitable.delete": _e(
         "DELETE", _TABLE + "/records/{record_id}", "write", "bitable:app", "base:record:delete"
+    ),
+    # 多维表格仪表盘：列图表块、取单块配置（筛选、字段）、取单块算好的数据。
+    "bitable.dashboard_blocks": _e(
+        "GET", _DASHBOARD + "/{dashboard_id}/blocks", "read", "base:dashboard:read"
+    ),
+    "bitable.dashboard_block": _e(
+        "GET", _DASHBOARD + "/{dashboard_id}/blocks/{block_id}", "read", "base:dashboard:read"
+    ),
+    "bitable.dashboard_block_data": _e(
+        "GET", _DASHBOARD + "/blocks/{block_id}/data", "read", "base:dashboard:read"
     ),
     # 知识库
     "wiki.spaces": _e("GET", "/wiki/v2/spaces", "read", "wiki:space:retrieve", *_WIKI_READ),

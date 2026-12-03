@@ -38,6 +38,9 @@ APP_ENDPOINTS = frozenset(
         "bitable.tables",
         "bitable.fields",
         "bitable.search",
+        "bitable.dashboard_blocks",
+        "bitable.dashboard_block",
+        "bitable.dashboard_block_data",
     }
 )
 # 每种文档读正文/清单要用的接口：提问人的档位与权限要够得着才谈得上放行。

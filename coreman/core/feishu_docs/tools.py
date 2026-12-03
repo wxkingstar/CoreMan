@@ -41,6 +41,17 @@ _MEDIA_HINT = (
     "图片和附件是 https://feishu.cn/file/<token> 链接，要登录飞书才能打开；"
     "要看时用 feishu_doc_media，url 传这篇文档的链接，tokens 传链接里的 token。"
 )
+# 仪表盘的 ID 以 blk 开头（数据表是 tbl）；仪表盘链接就是 ?table= 带着它的多维表格链接。
+_DASHBOARD_PREFIX = "blk"
+# 一次最多读几个图表块：每块要取配置和数据两次调用。
+MAX_BLOCKS = 20
+# 列图表块最多翻几页（每页 100 块）。
+_BLOCK_PAGES = 5
+DASHBOARD_ENDPOINTS = (
+    "bitable.dashboard_blocks",
+    "bitable.dashboard_block",
+    "bitable.dashboard_block_data",
+)
 _APP_TEXT_HINT = (
     "以应用身份只读到纯文本，图片和附件不在里面。确实需要看文档里的图时才用 feishu_doc_media"
     "（会以提问人身份读，他可能要先授权）。"
@@ -62,6 +73,20 @@ class BaseRecords(Page):
     url: Url
     table_id: Identifier | None = Field(default=None, description="Defaults to the link's table")
     view_id: Identifier | None = Field(default=None, description="Defaults to the link's view")
+
+
+class BaseDashboard(Arguments):
+    url: Url
+    dashboard_id: Identifier | None = Field(
+        default=None, description="The blk... ID; defaults to the link's ?table= if it is one"
+    )
+    block_ids: list[Identifier] = Field(
+        default_factory=list,
+        max_length=MAX_BLOCKS,
+        description="Read only these blocks (from outline); omit to read in layout order",
+    )
+    offset: int = Field(default=0, ge=0, description="Blocks to skip in layout order")
+    limit: int = Field(default=10, ge=1, le=MAX_BLOCKS)
 
 
 class DocMedia(Arguments):
@@ -89,7 +114,16 @@ _SPECS: dict[str, tuple[type[Arguments], str]] = {
         " For a spreadsheet or Base link it lists the sheets or tables instead.",
     ),
     "feishu_doc_sheet_read": (SheetRead, "Read cell ranges of a spreadsheet link."),
-    "feishu_doc_base_records": (BaseRecords, "List records of a Base (bitable) table link."),
+    "feishu_doc_base_records": (
+        BaseRecords,
+        "List records of a Base (bitable) table link. A table ID starting with blk is a"
+        " dashboard: use feishu_doc_base_dashboard for it.",
+    ),
+    "feishu_doc_base_dashboard": (
+        BaseDashboard,
+        "Read a Base (bitable) dashboard: each chart block's filters, fields and computed"
+        " values, and text blocks. A dashboard link is a Base link whose table= starts with blk.",
+    ),
     "feishu_doc_media": (
         DocMedia,
         "Get short-lived download links for images or attachments in a document link, e.g. to"
@@ -149,8 +183,10 @@ async def _read_any(
                 try:
                     kind, token = await _resolve(app, link)
                     return {**await read(app, kind, token, True), "read_as": "app"}
-                except PersonalError:
-                    pass
+                except PersonalError as exc:
+                    # 参数用错了换身份也一样错，直接告诉它，不去打扰提问人授权。
+                    if exc.code in _CALLER_ERRORS:
+                        raise
         finally:
             await client.aclose()
     if link.token not in await access.allowed_tokens(
@@ -188,12 +224,7 @@ async def _read_any(
             # 令牌刷新失败等：授权已失效，等同没连接。
             await session.flush()
             return await ask_authorization()
-        if getattr(exc, "code", "") in (
-            "unsupported_type",
-            "not_a_spreadsheet",
-            "not_a_base",
-            "table_id_required",
-        ):
+        if exc.code in _CALLER_ERRORS:
             raise
         return {**_no_access("asker_cannot_open"), "upstream": exc.payload()}
     return {
@@ -204,7 +235,14 @@ async def _read_any(
 
 
 # 调用方用错了工具或参数：如实返回，不算「他打不开」。
-_CALLER_ERRORS = ("unsupported_type", "not_a_spreadsheet", "not_a_base", "table_id_required")
+_CALLER_ERRORS = (
+    "unsupported_type",
+    "not_a_spreadsheet",
+    "not_a_base",
+    "table_id_required",
+    "dashboard_id_required",
+    "not_a_dashboard",
+)
 _HINTS = {
     "link_not_from_chat": (
         "这个链接不是本群有人发过的，也不是你近 7 天在本群为提问人新建的，"
@@ -233,7 +271,11 @@ async def _document(
         return {**data, "hint": "用 feishu_doc_sheet_read 读区域。"}
     if kind == "base":
         data = await docs.base_tables.run(docs.BaseApp(app_token=token), call)
-        return {**data, "hint": "用 feishu_doc_base_records 读记录。"}
+        return {
+            **data,
+            "hint": "用 feishu_doc_base_records 读记录；链接里 table= 以 blk 开头的是仪表盘，"
+            "用 feishu_doc_base_dashboard 读。",
+        }
     data = await docs.read_document.run(
         docs.ReadDocument(
             document_id=token,
@@ -284,6 +326,117 @@ async def _media(call: Call, kind: str, token: str, wanted: list[str]) -> dict[s
     return result
 
 
+def is_dashboard(table: str | None) -> bool:
+    return table is not None and table.startswith(_DASHBOARD_PREFIX)
+
+
+def _layout(block: dict[str, Any]) -> tuple[float, float]:
+    """按仪表盘上的位置排：先上后下、先左后右。"""
+    found = block.get("position")
+    position: dict[str, Any] = found if isinstance(found, dict) else {}
+    y, x = position.get("y"), position.get("x")
+    return (
+        float(y) if isinstance(y, (int, float)) else 0.0,
+        float(x) if isinstance(x, (int, float)) else 0.0,
+    )
+
+
+async def _dashboard_blocks(call: Call, token: str, board: str) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(_BLOCK_PAGES):
+        params: dict[str, Any] = {"page_size": 100}
+        if cursor:
+            params["page_token"] = cursor
+        data = await call(
+            "bitable.dashboard_blocks",
+            path={"app_token": token, "dashboard_id": board},
+            params=params,
+        )
+        items = data.get("items")
+        if isinstance(items, list):
+            found += [
+                item
+                for item in items
+                if isinstance(item, dict) and isinstance(item.get("block_id"), str)
+            ]
+        cursor = data.get("page_token") if isinstance(data.get("page_token"), str) else None
+        if not data.get("has_more") or not cursor:
+            break
+    return sorted(found, key=_layout)
+
+
+async def _dashboard_block(
+    call: Call, token: str, board: str, item: dict[str, Any]
+) -> dict[str, Any]:
+    """一个图表块：文本块给文字；图表给筛选、字段配置和算好的数据（已按图表的筛选算过）。"""
+    block_id = item["block_id"]
+    out: dict[str, Any] = {"block_id": block_id, "name": item.get("name"), "type": item.get("type")}
+    try:
+        got = await call(
+            "bitable.dashboard_block",
+            path={"app_token": token, "dashboard_id": board, "block_id": block_id},
+        )
+    except PersonalError as exc:
+        if exc.code == "authorization_required":
+            raise
+        return {**out, "error": exc.payload()}
+    # 接口的 data 就是这个块；有的封装会再包一层 block。
+    found = got.get("block")
+    block: dict[str, Any] = found if isinstance(found, dict) else got
+    found = block.get("data_config")
+    config: dict[str, Any] = found if isinstance(found, dict) else {}
+    if out["type"] == "text":
+        return {**out, "text": config.get("text")}
+    # viewModel 只是字号、颜色等展示设置。
+    out["config"] = {key: value for key, value in config.items() if key != "viewModel"}
+    try:
+        out["data"] = await call(
+            "bitable.dashboard_block_data", path={"app_token": token, "block_id": block_id}
+        )
+    except PersonalError as exc:
+        if exc.code == "authorization_required":
+            raise
+        out["data_error"] = exc.payload()
+        out["data_hint"] = (
+            "这个图表取不到算好的数据：按 config 里的数据表、字段和筛选条件，"
+            "用 feishu_doc_base_records 读原始记录自己算，不要猜数。"
+        )
+    return out
+
+
+async def _dashboard(
+    call: Call, token: str, board: str, args: BaseDashboard | None
+) -> dict[str, Any]:
+    blocks = await _dashboard_blocks(call, token, board)
+    outline = [
+        {"block_id": item["block_id"], "name": item.get("name"), "type": item.get("type")}
+        for item in blocks
+    ]
+    wanted = list(dict.fromkeys(args.block_ids)) if args is not None else []
+    offset = args.offset if args is not None else 0
+    limit = args.limit if args is not None else 10
+    if wanted:
+        known = {item["block_id"] for item in blocks}
+        outside = [block_id for block_id in wanted if block_id not in known]
+        if outside:
+            # 取数接口不校验仪表盘：只读这个仪表盘上列出来的块。
+            return {"error": "block_not_in_dashboard", "block_ids": outside, "outline": outline}
+        picked = [item for item in blocks if item["block_id"] in wanted]
+    else:
+        picked = blocks[offset : offset + limit]
+    result: dict[str, Any] = {
+        "dashboard_id": board,
+        "total_blocks": len(blocks),
+        "outline": outline,
+        "blocks": [await _dashboard_block(call, token, board, item) for item in picked],
+    }
+    if not wanted and offset + limit < len(blocks):
+        result["next_offset"] = offset + limit
+        result["hint"] = "还有图表块没读：传 next_offset 接着读，或按 outline 用 block_ids 挑着读。"
+    return result
+
+
 async def dispatch(
     session: AsyncSession,
     cipher: Cipher,
@@ -311,12 +464,16 @@ async def dispatch(
     try:
         if isinstance(args, RequestAccess):
             return await _request(session, cipher, scope, args)
-        assert isinstance(args, (DocRead, SheetRead, BaseRecords, DocMedia))
+        assert isinstance(args, (DocRead, SheetRead, BaseRecords, BaseDashboard, DocMedia))
         link = links.parse(args.url)
     except LinkError as exc:
         return {"error": exc.code}
     data: dict[str, Any]
     media = isinstance(args, DocMedia)
+    # 读仪表盘（含数据表工具收到仪表盘 ID 时）：授权时要把仪表盘接口一起申请上。
+    dashboard = isinstance(args, BaseDashboard) or (
+        isinstance(args, BaseRecords) and is_dashboard(args.table_id or link.table)
+    )
     if media and link.kind not in ("docx", "wiki"):
         return {"error": "unsupported_type"}
     if isinstance(args, DocRead):
@@ -328,6 +485,18 @@ async def dispatch(
 
         async def read(call: Call, kind: str, token: str, as_app: bool) -> dict[str, Any]:
             return await _media(call, kind, token, args.tokens)
+
+    elif isinstance(args, BaseDashboard):
+
+        async def read(call: Call, kind: str, token: str, as_app: bool) -> dict[str, Any]:
+            if kind != "base":
+                raise PersonalError("not_a_base")
+            board = args.dashboard_id or (link.table if is_dashboard(link.table) else None)
+            if board is None:
+                raise PersonalError("dashboard_id_required")
+            if not is_dashboard(board):
+                raise PersonalError("not_a_dashboard")
+            return await _dashboard(call, token, board, args)
 
     elif isinstance(args, SheetRead):
 
@@ -347,6 +516,14 @@ async def dispatch(
                 raise PersonalError("not_a_base")
             if table is None:
                 raise PersonalError("table_id_required")
+            if is_dashboard(table):
+                # 模型常把仪表盘 ID 当数据表 ID 传进来：直接按仪表盘读，免得它以为没权限。
+                data = await _dashboard(call, token, table, None)
+                return {
+                    **data,
+                    "note": f"{table} 是仪表盘不是数据表，已按仪表盘读取；"
+                    "要翻页或挑块读用 feishu_doc_base_dashboard。",
+                }
             data = await docs.base_search.run(
                 docs.SearchRecords(
                     app_token=token,
@@ -372,7 +549,7 @@ async def dispatch(
             read,
             files=files,
             as_app=not media,
-            also=("docs.media",) if media else (),
+            also=("docs.media",) if media else DASHBOARD_ENDPOINTS if dashboard else (),
         )
     except PersonalError as exc:
         data = exc.payload()

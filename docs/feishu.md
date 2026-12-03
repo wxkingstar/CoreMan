@@ -344,8 +344,9 @@ im:message.group_msg:get_as_user im:message.p2p_msg:get_as_user im:chat:read
 - **提问人授权还差一步时自动续接**：他还没连接飞书、授权还没完成或档位不含文档时，AI 员工调用 `feishu_authorize` 私信发授权卡片（或提示去飞书授权页点同意），平台记下这一轮（30 分钟内有效）。看护进程替他查授权结果，授权完成就自动接着处理原来那条消息，不用回私聊说「已授权」，也不用再发链接。
 - 读不到时工具返回具体原因（`reason`）：`link_not_from_chat`（不是本群有人发过的链接）、`unknown_speaker`（提问人不是平台成员）、`not_connected`、`authorization_pending`、`scope_missing`、`asker_cannot_open`（他本人也打不开：AI 员工会请他用自己的飞书打开链接、点「申请权限」，所有者通过后在群里说一声即可；飞书开放平台没有让应用代为申请权限的接口）。
 - **文档里的图片和附件**：以提问人身份读到的 Markdown 里，图片和附件是 `https://feishu.cn/file/<token>` 链接，要登录飞书才能打开。AI 员工用 `feishu_doc_media`（传文档链接，可指定 token，不指定就取前 10 张）以提问人身份下载，经文件中转拿到 30 分钟有效的下载链接，curl 到临时目录后查看。只能取这篇文档正文里出现的 token，链接同样要是本群发过的；应用身份只读得到纯文本，看图一律以提问人身份，需要他的授权含 `docs:document.media:download`（没有时自动发升级授权卡片）。
-- 支持新版文档（docx）、知识库里的文档、电子表格和多维表格；旧版文档、思维笔记、幻灯片、文件暂不支持。工具只收链接，不收 token。旁听插话、调度回合、机器人之间求助和定时任务都不挂这组工具；未绑定身份的提问人只有应用身份这一层。
-- 应用身份需要新增的权限（已包含在扫码创建清单里，已有应用在「飞书应用」页扫码补齐）：`docs:permission.member:retrieve` `docs:permission.setting:read` `docx:document:readonly` `wiki:wiki:readonly` `sheets:spreadsheet:readonly` `bitable:app:readonly`。未补齐时应用身份读不到，以提问人身份读不受影响。
+- **多维表格仪表盘**：仪表盘链接是 `?table=` 以 `blk` 开头的多维表格链接。AI 员工用 `feishu_doc_base_dashboard` 读：按仪表盘上的位置列出全部图表块（`outline`），逐块给出文本块的文字、图表的数据表、字段与筛选配置，以及按图表当前筛选算好的数据；一次最多 20 块，用 `offset` 翻页或用 `block_ids` 挑着读，只能读这个仪表盘上的块。个别图表取不到算好的数据时返回 `data_error`，并提示按配置读原始记录自己算。`feishu_doc_base_records` 收到 `blk` 开头的 ID 时直接按仪表盘读并说明。应用身份与提问人身份都需要 `base:dashboard:read`：已有应用要在「飞书应用」页扫码补齐，已连接飞书的提问人第一次读仪表盘时会收到补授权卡片。
+- 支持新版文档（docx）、知识库里的文档、电子表格和多维表格（含仪表盘）；旧版文档、思维笔记、幻灯片、文件暂不支持。工具只收链接，不收 token。旁听插话、调度回合、机器人之间求助和定时任务都不挂这组工具；未绑定身份的提问人只有应用身份这一层。
+- 应用身份需要新增的权限（已包含在扫码创建清单里，已有应用在「飞书应用」页扫码补齐）：`docs:permission.member:retrieve` `docs:permission.setting:read` `docx:document:readonly` `wiki:wiki:readonly` `sheets:spreadsheet:readonly` `bitable:app:readonly` `base:dashboard:read`。未补齐时应用身份读不到，以提问人身份读不受影响。
 - 需要数据库迁移 `0078`（`feishu_doc_consents`，保留 30 天）与 `0079`（等待授权、已续接两种状态），Runtime 上报 `feishu_group_docs_v1`（Claude、Codex、OpenCode 均支持）；旧节点上群里照常回答，只是没有这组工具。
 
 ## 群聊里以提问人身份写入
