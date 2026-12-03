@@ -38,6 +38,7 @@ def test_patch_partial_and_bounds() -> None:
         "assistant_eligibility",
         "assistant_backends",
         "work_task_notifier_bot_id",
+        "work_task_group_announcement_footer",
         "auto_switch_mode",
         "session_state_mirror",
         "workspace_delta_sync",

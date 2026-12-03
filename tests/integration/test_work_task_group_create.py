@@ -283,7 +283,7 @@ async def test_confirm_creates_the_task_and_the_group_and_starts_leading(
     assert create["path"] == "/open-apis/im/v1/chats"
     assert create["params"]["uuid"] == str(state.id)
     assert create["json"] == {
-        "name": f"🛠 开发中｜上线退货新流程（{row.code}）",
+        "name": f"🛠 开发中｜{row.code} 上线退货新流程",
         "owner_id": "ou_alice",
     }
     members = "/open-apis/im/v1/chats/oc_task_group/members"
