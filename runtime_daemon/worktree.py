@@ -6,20 +6,27 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 
 定期刷新：拉取远端、主检出干净且停在默认分支时快进；只清理分支已合进主干、没有未提交改动、
 闲置超过 IDLE_SECONDS 的 worktree，连分支一起删。没合并的一律留着，由人定期审查要不要保留。
+
+多仓库工作区：工作目录本身不是仓库，几个仓库放在子目录里（例如 `repos/<名字>`）。会话仍在工作
+目录里跑（续聊按目录），改哪个仓库就先用 `coreman-worktree <仓库目录>` 给本会话在那个仓库下建
+worktree（同样是 `<仓库>/.coreman-worktrees/<会话 id>`）；会话 id 由守护进程经环境变量 SESSION_ENV
+交给这条命令。定期刷新也处理这些子目录里的仓库。
 """
 
 from __future__ import annotations
 
+import argparse
 import fcntl
 import logging
 import os
 import re
+import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from .agent import OperationError, run_command
-from .workspace import git_exclude_file, replace_file
+from .workspace import WORKTREES_DEPTH, git_exclude_file, replace_file
 
 LOG = logging.getLogger("coreman-runtime")
 
@@ -30,6 +37,10 @@ IDLE_SECONDS = 7 * 24 * 3600
 # 没有提交进仓库的技能与项目 MCP 配置只在主检出里：链接进 worktree，并列入本地排除免得误提交。
 SHARED = (".mcp.json", ".agents/skills", ".claude/skills")
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
+# 开发模式这一轮的会话 id：守护进程放进对话进程的环境变量，coreman-worktree 靠它找 worktree。
+SESSION_ENV = "COREMAN_WORKTREE_SESSION"
+# 多仓库工作区里找仓库最多往下看几层（repos/<名字> 是两层）。
+NESTED_DEPTH = WORKTREES_DEPTH
 
 
 def is_repo(directory: Path) -> bool:
@@ -152,9 +163,40 @@ def create(repo: Path, tree: Path, branch: str) -> bool:
     return True
 
 
+def nested_repos(root: Path) -> list[Path]:
+    """多仓库工作区里的仓库：最多往下 NESTED_DEPTH 层，不进 `.` 开头的目录和链接；
+    worktree 的 `.git` 是文件，不算仓库。"""
+    found: list[Path] = []
+
+    def walk(directory: Path, depth: int) -> None:
+        try:
+            entries = sorted(directory.iterdir())
+        except OSError:
+            return
+        for entry in entries:
+            if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+                continue
+            if is_repo(entry):
+                found.append(entry)
+            elif depth < NESTED_DEPTH:
+                walk(entry, depth + 1)
+
+    walk(root, 1)
+    return found
+
+
 def refresh(repo: Path, now: float | None = None) -> None:
-    """定期任务：只处理用过开发模式（有 worktree 目录）的仓库。"""
-    if not is_repo(repo) or not (repo / DIRECTORY).is_dir():
+    """定期任务：只处理用过开发模式（有 worktree 目录）的仓库；多仓库工作区逐个处理里面的仓库，
+    一个失败不影响别的。"""
+    if not is_repo(repo):
+        for nested in nested_repos(repo):
+            if (nested / DIRECTORY).is_dir():
+                try:
+                    refresh(nested, now)
+                except OperationError as exc:
+                    LOG.warning("nested worktree refresh failed: %s", str(exc)[:200])
+        return
+    if not (repo / DIRECTORY).is_dir():
         return
     now = time.time() if now is None else now
     with locked(repo):
@@ -177,3 +219,50 @@ def prune(repo: Path, tree: Path, base: str | None) -> None:
         return
     git(repo, "worktree", "remove", "--", str(tree))
     git(repo, "branch", "-D", branch)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """`coreman-worktree <仓库目录>`：多仓库工作区里，给本会话要改的仓库建（或找到）worktree，
+    输出它的路径。"""
+    parser = argparse.ArgumentParser(
+        prog="coreman-worktree",
+        description="开发模式的多仓库工作区：给本会话要改的仓库建好自己的 worktree，输出路径",
+    )
+    parser.add_argument("repository", help="仓库主检出的目录，例如 repos/api")
+    args = parser.parse_args(argv)
+    session = os.environ.get(SESSION_ENV, "")
+    if not session:
+        print("这一轮不是开发模式的会话：没有会话 worktree，直接在仓库里改", file=sys.stderr)
+        return 2
+    repo = Path(args.repository).resolve()
+    if not is_repo(repo):
+        print(
+            "不是仓库的主检出：要给仓库目录本身（里面有 .git 目录），不是 worktree 或子目录",
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        tree = ensure(repo, session)
+    except OperationError as exc:
+        print(f"失败：{str(exc)[:200]}", file=sys.stderr)
+        return 1
+    if tree == repo:
+        print("这个仓库还没有任何提交，建不了 worktree", file=sys.stderr)
+        return 1
+    print(tree)
+    return 0
+
+
+def command_script(release: Path) -> str:
+    """守护进程写进 cli-bin 的 coreman-worktree。"""
+    import shlex
+
+    loader = (
+        'import sys; sys.argv[0] = "coreman-worktree"; sys.path.insert(0, sys.argv.pop(1)); '
+        "from runtime_daemon.worktree import main; raise SystemExit(main())"
+    )
+    command = [str(release / ".venv/bin/python"), "-I", "-c", loader, str(release)]
+    return (
+        "#!/bin/sh\n# CoreMan 开发模式多仓库命令，由守护进程生成，请勿手工修改。\n"
+        "exec " + " ".join(shlex.quote(part) for part in command) + ' "$@"\n'
+    )

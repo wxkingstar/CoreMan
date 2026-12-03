@@ -1030,6 +1030,8 @@ async def test_tool_trace_is_recorded_with_the_turn(
     await run(db_engine, await chat_task(db_session, bot, "跑一下测试"), FakeRelay("tool_trace"))
     log = (await db_session.execute(select(ChatLog))).scalar_one()
     assert log.tools_used == ["Read", "Bash", "update_plan"]
+    # t 是相对本轮开始的秒数，每条都有。
+    assert all(isinstance(entry.pop("t"), float) for entry in log.tool_trace)
     assert log.tool_trace == [
         {"tool": "Read", "target": "docs/guide.md"},
         {"tool": "Bash", "target": "npm test"},

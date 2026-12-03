@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from typing import Any
 
 from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
 from coreman.core.assistants.records import is_assistant
@@ -25,7 +26,7 @@ def log_entry(
     relay_session_id: uuid.UUID | None = None,
     response_content: str | None = None,
     tools_used: list[str] | None = None,
-    tool_trace: list[dict[str, str]] | None = None,
+    tool_trace: list[dict[str, Any]] | None = None,
     error_code: str | None = None,
     error_message: str | None = None,
     usage: UsageEvent | None = None,

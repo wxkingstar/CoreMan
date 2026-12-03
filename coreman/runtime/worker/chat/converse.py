@@ -248,6 +248,7 @@ class ConverseStage(ChatStageBase):
                 target=event.target,
                 summary=event.summary,
                 redact=ctx.redact,
+                at=(ctx.clock() - out.request_started if out.request_started is not None else None),
             )
             reply_files.touched(out.file_paths, event.name, event.target)
             writer.add_tool(event.name, event.summary, event.command, background=event.background)

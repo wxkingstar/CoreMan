@@ -195,3 +195,60 @@ async def test_daemon_rewrites_working_dir_only_for_dev_mode(tmp_path, repo, mon
     assert forwarded[0]["working_dir"] == str(repo / ".coreman-worktrees" / "s1")
     assert forwarded[1]["working_dir"] == str(repo)
     assert "worktree" not in forwarded[0] and "worktree" not in forwarded[1]
+
+
+@pytest.fixture
+def workspace(tmp_path, remote):
+    """多仓库工作区：工作目录本身不是仓库，仓库在 repos/<名字> 下。"""
+    root = tmp_path / "multi"
+    (root / "repos").mkdir(parents=True)
+    git(tmp_path, "clone", "-q", str(remote[1]), str(root / "repos" / "api"))
+    git(tmp_path, "clone", "-q", str(remote[1]), str(root / "repos" / "web"))
+    (root / "AGENTS.md").write_text("rules\n")
+    return root
+
+
+def test_multi_repo_workspace_stays_in_place_and_lists_its_repositories(workspace):
+    assert worktree.ensure(workspace, "s1") == workspace
+    assert worktree.nested_repos(workspace) == [
+        workspace / "repos" / "api",
+        workspace / "repos" / "web",
+    ]
+
+
+def test_command_makes_the_sessions_worktree_of_one_repository(
+    workspace, remote, monkeypatch, capsys
+):
+    api = workspace / "repos" / "api"
+    monkeypatch.chdir(workspace)
+    monkeypatch.delenv(worktree.SESSION_ENV, raising=False)
+    assert worktree.main(["repos/api"]) == 2
+    monkeypatch.setenv(worktree.SESSION_ENV, "s1")
+    push_upstream(remote, "two\n")
+    assert worktree.main(["repos/api"]) == 0
+    tree = api / worktree.DIRECTORY / "s1"
+    assert capsys.readouterr().out.strip() == str(tree)
+    assert (tree / "README.md").read_text() == "two\n"
+    assert git(tree, "branch", "--show-current") == worktree.BRANCH_PREFIX + "s1"
+    assert not (workspace / "repos" / "web" / worktree.DIRECTORY).exists()
+    # 再叫一次找到同一个；给的是 worktree 或不是仓库的目录时拒绝。
+    assert worktree.main(["repos/api"]) == 0
+    assert capsys.readouterr().out.strip() == str(tree)
+    assert worktree.main([str(tree)]) == 2
+    assert worktree.main(["repos"]) == 2
+
+
+def test_refresh_handles_repositories_inside_a_multi_repo_workspace(workspace, remote):
+    api = workspace / "repos" / "api"
+    tree = worktree.ensure(api, "s1")
+    push_upstream(remote, "two\n")
+    worktree.refresh(workspace, now=time.time() + worktree.IDLE_SECONDS + 1)
+    # 用过开发模式的仓库：主检出快进、闲置的空分支 worktree 清掉；没用过的不动。
+    assert (api / "README.md").read_text() == "two\n"
+    assert not tree.exists()
+    assert (workspace / "repos" / "web" / "README.md").read_text() == "one\n"
+
+
+def test_daemon_writes_the_worktree_command(tmp_path):
+    script = worktree.command_script(tmp_path / "release")
+    assert "runtime_daemon.worktree import main" in script and script.startswith("#!/bin/sh")
