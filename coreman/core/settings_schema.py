@@ -55,6 +55,9 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "member_write_tower_wait_minutes": 360,
     # 任务平台发卡片用的飞书员工（编号）：任务和哪位 AI 员工都无关时（网页上人派给人）用它发。
     "work_task_notifier_bot_id": "",
+    # 调度员建的任务群：每次写群公告，平台在末尾补上这一行（空 = 不补）。可写 [文字](链接)。
+    # 用来放给成员的使用说明；不再需要时清空，之后重写的公告就不带了。
+    "work_task_group_announcement_footer": "",
     # 运行时账号额度用完时自动换运行时：off 不做，沿用切换卡；observe 只算出会换到哪并记下来，
     # 不动手；on 自动切换。上线先用 observe 对照记录，再打开。
     "auto_switch_mode": "observe",
@@ -144,6 +147,7 @@ class SettingsPatch(BaseModel):
     )
     # 空串 = 不指定（只用和任务有关的 AI 员工发卡片）。
     work_task_notifier_bot_id: _UUID | Literal[""] | None = None
+    work_task_group_announcement_footer: str | None = Field(default=None, max_length=500)
     auto_switch_mode: Literal["off", "observe", "on"] | None = None
     session_state_mirror: Literal["off", "on"] | None = None
     workspace_delta_sync: Literal["off", "on"] | None = None

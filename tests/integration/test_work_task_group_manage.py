@@ -6,11 +6,12 @@ import json
 import uuid
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import quote
 
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import InboundEvent, InteractionState, OutboxItem, WorkTask
+from coreman.core.db.models import InboundEvent, InteractionState, OutboxItem, Setting, WorkTask
 from coreman.core.work_tasks import agent_tools, flow, group_create, group_manage, tools
 from coreman.runtime.worker import work_task_group_cards
 from tests.integration.test_work_task_group_create import (
@@ -225,16 +226,50 @@ async def test_finished_task_marks_the_group_name(db_session, monkeypatch: pytes
         db_session, row, before_ask=None, before_status=before, actor_id=alice.id, base_url=BASE
     )
     renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
-    assert renamed[-1]["json"] == {"name": "【已完成】改过的群名（T-1）"}
+    assert renamed[-1]["json"] == {"name": f"【已完成】{row.code} 改过的群名（T-1）"}
     assert fake.calls[-1]["path"] == f"{GROUP}/top_notice/delete_top_notice"
 
 
+async def test_announcement_gets_the_platform_footer_once(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    footer = "可选：按状态给任务群分标签 → [说明](https://docs.example.com/tags)"
+    db_session.add(Setting(key=group_manage.FOOTER_SETTING, value=footer))
+    await db_session.commit()
+
+    await _use(db_session, row, lead, cipher, turn, "set_announcement", {"content": "# 目标\n上线"})
+    children = fake.calls[-1]["json"]["children"]
+    assert len(children) == 3
+    last = children[-1]["text"]["elements"]
+    assert last[0]["text_run"]["content"] == "可选：按状态给任务群分标签 → "
+    assert last[1]["text_run"]["text_element_style"]["link"]["url"] == quote(
+        "https://docs.example.com/tags", safe=""
+    )
+
+    # 员工照着读回来的公告重写、已经带着这一行：不再补第二遍。
+    await _use(
+        db_session, row, lead, cipher, turn, "set_announcement", {"content": f"# 目标\n{footer}"}
+    )
+    assert len(fake.calls[-1]["json"]["children"]) == 2
+
+
 def test_group_name_marks_replace_each_other():
-    name = group_manage.marked("上线退货新流程（T-1）", group_manage.STAGE_MARKS["developing"])
-    assert name == "🛠 开发中｜上线退货新流程（T-1）"
-    name = group_manage.marked(name, group_manage.STAGE_MARKS["released"])
-    assert name == "🚀 已上线｜上线退货新流程（T-1）"
-    assert group_manage.marked(name, "【已完成】") == "【已完成】上线退货新流程（T-1）"
+    # 旧群名编号在末尾：改标记时挪到标记和标题之间。
+    name = group_manage.marked(
+        "上线退货新流程（T-1）", group_manage.STAGE_MARKS["developing"], "T-1"
+    )
+    assert name == "🛠 开发中｜T-1 上线退货新流程"
+    name = group_manage.marked(name, group_manage.STAGE_MARKS["released"], "T-1")
+    assert name == "🚀 已上线｜T-1 上线退货新流程"
+    assert group_manage.marked(name, "【已完成】", "T-1") == "【已完成】T-1 上线退货新流程"
+
+
+def test_long_group_name_keeps_the_code_and_clips_the_title():
+    name = group_manage.marked("长" * 80, group_manage.STAGE_MARKS["merged"], "T-221")
+    assert name.startswith("🔀 已合并｜T-221 长")
+    assert name.endswith("…")
+    assert len(name) == group_manage.NAME_MAX
 
 
 async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
@@ -258,7 +293,7 @@ async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
     )
     assert staged["ok"], staged
     renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
-    assert renamed[-1]["json"] == {"name": "🔍 待评审｜改过的群名（T-1）"}
+    assert renamed[-1]["json"] == {"name": f"🔍 待评审｜{row.code} 改过的群名（T-1）"}
 
     class Board(GroupFeishu):
         async def call(self, method, path, **kwargs):

@@ -398,8 +398,8 @@ def chosen(state: dict[str, Any], selected: dict[str, Any]) -> tuple[list[dict[s
 
 
 def group_name(title: str, code: str) -> str:
-    suffix = f"（{code}）"
-    return clip(title, GROUP_NAME_MAX - len(suffix)) + suffix
+    prefix = f"{code} "
+    return prefix + clip(title, GROUP_NAME_MAX - len(prefix))
 
 
 def _first_name(title: str, code: str, goal: Any) -> str:
@@ -409,7 +409,7 @@ def _first_name(title: str, code: str, goal: Any) -> str:
     mark = {"development": group_manage.STAGE_MARKS["developing"]}.get(
         str(goal), group_manage.OPERATION_MARK if goal == "operation" else ""
     )
-    return group_manage.marked(group_name(title, code), mark) if mark else group_name(title, code)
+    return group_manage.marked(title, mark, code) if mark else group_name(title, code)
 
 
 def chat_link(chat_id: str) -> str:

@@ -22,7 +22,14 @@ from coreman.core.bus import outbox
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, InteractionState, User, WorkTask, WorkTaskEvent
+from coreman.core.db.models import (
+    Bot,
+    InteractionState,
+    Setting,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+)
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
@@ -53,9 +60,17 @@ STAGE_MARKS = {
     "released": "🚀 已上线｜",
 }
 OPERATION_MARK = "⏳ 进行中｜"
-_MARK = re.compile(r"^(?:【已(?:完成|取消)】|\S+ [^｜]{1,4}｜)")
+_MARK = re.compile(
+    "^(?:"
+    + "|".join(
+        re.escape(m) for m in (*FINISHED_MARKS.values(), *STAGE_MARKS.values(), OPERATION_MARK)
+    )
+    + ")"
+)
 SPEAKING_MODES = ("all_members", "only_owner", "moderator_list")
 TASK_TAB = "任务页"
+# 系统设置：每篇任务群公告末尾由平台补上的一行（空 = 不补），例如给成员的使用说明链接。
+FOOTER_SETTING = "work_task_group_announcement_footer"
 # 新版群公告一次最多插 50 个块。
 BLOCK_BATCH = 50
 _LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^)\s]+)\)")
@@ -177,7 +192,8 @@ async def set_announcement(
     session: AsyncSession, row: WorkTask, me: Bot, cipher: Cipher, args: dict[str, Any]
 ) -> dict[str, Any]:
     content = _text(args.get("content"), ANNOUNCEMENT_MAX, "公告内容")
-    new = blocks(content)
+    footer = await _footer(session)
+    new = blocks(content if not footer or footer in content else f"{content}\n{footer}")
     base = f"/open-apis/docx/v1/chats/{_chat(row)}/announcement"
     client = _client(me, cipher)
     try:
@@ -210,6 +226,11 @@ async def set_announcement(
         await client.aclose()
     _note(session, row, me, "更新了群公告", {"content": content})
     return {"ok": True, "pinned": bool(args.get("pin"))}
+
+
+async def _footer(session: AsyncSession) -> str:
+    setting = await session.get(Setting, FOOTER_SETTING)
+    return str(setting.value).strip() if setting is not None and setting.value else ""
 
 
 async def _top_notice(client: FeishuClient, row: WorkTask, item: dict[str, str]) -> None:
@@ -512,8 +533,14 @@ async def read_announcement(bot: Bot, cipher: Cipher, chat_id: str) -> str:
     return "\n".join(x for x in lines if x.strip())[:ANNOUNCEMENT_READ_MAX]
 
 
-def marked(name: str, mark: str) -> str:
-    return clip(mark + _MARK.sub("", name), NAME_MAX)
+def marked(name: str, mark: str, code: str) -> str:
+    """群名 = 标记 + 任务编号 + 标题：编号放前面，屏幕窄时也看得到。
+
+    旧群名的编号在末尾全角括号里，改标记时顺手挪到前面。
+    """
+    title = _MARK.sub("", name).removeprefix(f"{code} ").removesuffix(f"（{code}）").strip()
+    head = f"{mark}{code} "
+    return head + clip(title, NAME_MAX - len(head))
 
 
 async def sync_name(session: AsyncSession, row: WorkTask, cipher: Cipher | None = None) -> None:
@@ -555,7 +582,7 @@ async def _rename(
     try:
         info = await client.call("GET", path)
         name = str((info.get("data") or {}).get("name") or row.title)
-        new = marked(name, mark)
+        new = marked(name, mark, row.code)
         if new != name:
             await client.call("PUT", path, json={"name": new})
     except FeishuError as exc:

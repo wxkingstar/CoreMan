@@ -277,7 +277,8 @@ DESCRIPTIONS = {
     ),
     "update_group": (
         f"改这件事的群名（≤{group_manage.NAME_MAX} 字）或群描述"
-        f"（≤{group_manage.DESCRIPTION_MAX} 字），至少给一个。群名保留任务编号。"
+        f"（≤{group_manage.DESCRIPTION_MAX} 字），至少给一个。"
+        "群名以任务编号开头（如「T-12 标题」），阶段标记由平台加。"
     ),
     "set_announcement": (
         f"整篇替换群公告（≤{group_manage.ANNOUNCEMENT_MAX} 字）。content 按行写："
