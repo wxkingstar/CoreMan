@@ -230,8 +230,8 @@ function triggers(e: WorkTaskEvent): boolean {
 }
 /**
  * 「经过」按轮分组：AI 员工每开工一次算一轮，叫它开工的评论、领取跟着这一轮。
- * 最新的一轮排最上面，轮内按先后排，「谁说了什么 → 它做了什么」读起来还是顺的。
- * 上一轮之后刚发的评论（AI 员工还没开工）也先单独算新的一轮，不然刚评论完排在最下面、刷新后才跳到最上面。
+ * 整体倒序：最新的一轮排最上面，轮内也是最新的在上，最先看到刚发生的事。
+ * 上一轮之后刚发的评论（AI 员工还没开工）也先单独算新的一轮，不然刚评论完会被归进上一轮。
  */
 const eventGroups = computed(() => {
   const groups: WorkTaskEvent[][] = [[]]
@@ -248,7 +248,7 @@ const eventGroups = computed(() => {
   }
   splitTriggers()
   return groups
-    .map(g => allEvents.value ? g : g.filter(e => e.milestone))
+    .map(g => (allEvents.value ? g : g.filter(e => e.milestone)).reverse())
     .filter(g => g.length)
     .reverse()
 })
@@ -536,7 +536,7 @@ function commentKey(e: KeyboardEvent): void {
                 v-for="(event, ei) in group"
                 :key="event.id"
                 class="event"
-                :class="{ latest: gi === 0 && ei === group.length - 1 }"
+                :class="{ latest: gi === 0 && ei === 0 }"
               >
                 <time
                   class="event-at"

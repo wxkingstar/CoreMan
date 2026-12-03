@@ -429,7 +429,7 @@ describe('WorkTasksView', () => {
     expect(wrapper.find('[data-test="work-task-detail"]').exists()).toBe(false)
   })
 
-  it('puts the newest round of the history on top under the comment box, oldest-first inside a round', async () => {
+  it('puts the history newest-first under the comment box, rounds and lines inside a round alike', async () => {
     const at = (m: number) => `2026-11-02T00:${String(m).padStart(2, '0')}:00Z`
     const ev = (id: number, kind: string, actor_type: 'human' | 'bot', human_text: string, milestone = true) =>
       ({ id, kind, actor_type, actor_name: actor_type === 'bot' ? '数据助手' : '李雷', human_text, agent_detail: {}, created_at: at(id), milestone })
@@ -453,9 +453,9 @@ describe('WorkTasksView', () => {
     await flushPromises()
     const groups = wrapper.findAll('[data-test="event-group"]').map(g => g.text())
     expect(groups).toHaveLength(2)
-    // 新的一轮在上面，叫它接着做的评论跟着这一轮、排在它做的事前面。
-    expect(groups[0]).toMatch(/按金额再算一遍[\s\S]*第二轮进展/)
-    expect(groups[1]).toMatch(/李雷建了任务[\s\S]*第一轮进展/)
+    // 整体倒序：新的一轮在上面，轮内也是最新的在上。
+    expect(groups[0]).toMatch(/第二轮进展[\s\S]*按金额再算一遍/)
+    expect(groups[1]).toMatch(/第一轮进展[\s\S]*李雷建了任务/)
     expect(wrapper.find('.event.latest').text()).toContain('第二轮进展')
     // 评论框在经过上面；⌘/Ctrl + Enter 直接发。
     const html = wrapper.html()
@@ -492,8 +492,8 @@ describe('WorkTasksView', () => {
     await flushPromises()
     const groups = wrapper.findAll('[data-test="event-group"]').map(g => g.text())
     expect(groups).toHaveLength(2)
-    expect(groups[0]).toMatch(/补一句[\s\S]*交回数据助手接着做/)
-    expect(groups[1]).toMatch(/李雷建了任务[\s\S]*第一轮进展/)
+    expect(groups[0]).toMatch(/交回数据助手接着做[\s\S]*补一句/)
+    expect(groups[1]).toMatch(/第一轮进展[\s\S]*李雷建了任务/)
     wrapper.unmount()
   })
 
