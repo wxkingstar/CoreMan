@@ -309,3 +309,53 @@ def test_prompt_asks_for_absolute_paths() -> None:
     from coreman.core.prompting.rich_cards import REPLY_FILES_PROMPT
 
     assert "absolute path" in REPLY_FILES_PROMPT and "relative to your" not in REPLY_FILES_PROMPT
+
+
+def test_touched_records_file_tools_only() -> None:
+    paths: list[str] = []
+    reply_files.touched(paths, "Read", "/w/.mockups/a.png")
+    reply_files.touched(paths, "Bash", "/w/run.sh")
+    reply_files.touched(paths, "Write", "relative.txt")
+    reply_files.touched(paths, "Write", "/w/b.png")
+    reply_files.touched(paths, "Read", "/w/.mockups/a.png")  # 再读一次挪到最后
+    assert paths == ["/w/b.png", "/w/.mockups/a.png"]
+
+
+async def test_relative_link_after_cd_uses_touched_file(monkeypatch) -> None:
+    """12-03 实测：模型 cd 进 .mockups/ 截图、Read 过绝对路径，链接只写了文件名。"""
+    worktree = "/users/looply2/workspace/crm/.coreman-worktrees/s-1"
+    name = "发图测试-线索列表.png"
+    reads: list[tuple[str, str]] = []
+
+    async def call_agent(relay, cipher, op, payload=None):
+        if op == "ping":
+            return {"workspace_protocol": 1}
+        reads.append((payload["working_dir"], payload["path"]))
+        if (payload["working_dir"], payload["path"]) != (worktree, f".mockups/{name}"):
+            raise reply_files.AgentError(
+                "Agent 未完成操作", code="operation_failed", detail="文件类型或大小不支持"
+            )
+        return {"data": base64.b64encode(b"png").decode(), "size": 3, "eof": True}
+
+    async def add(session, **kw):
+        pass
+
+    monkeypatch.setattr(reply_files, "call_agent", call_agent)
+    monkeypatch.setattr(reply_files.outbox, "add", add)
+    bot: Any = SimpleNamespace(
+        id=uuid.uuid4(),
+        platform="feishu",
+        working_dir="/users/looply2/workspace/crm",
+        credentials_enc="",
+    )
+    touched: list[str] = []
+    abs_dir = "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups"
+    reply_files.touched(touched, "Write", f"{abs_dir}/leads.html")
+    reply_files.touched(touched, "Read", f"{abs_dir}/{name}")
+    files = ReplyFiles(bot, SimpleNamespace(), None, session_id="s-1", touched=touched)  # type: ignore[arg-type]
+    files._client = _feishu(
+        lambda request: httpx.Response(200, json={"code": 0, "data": {"file_key": "file_v3_a"}})
+    )
+    out = await files.attach(None, f"[图]({name})", task_id=1, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
+    assert out == f"📎 **{name}**（已作为文件发送，见下方）"
+    assert reads == [(worktree, f".mockups/{name}")]
