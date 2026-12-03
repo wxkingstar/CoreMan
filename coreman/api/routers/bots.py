@@ -217,8 +217,9 @@ class BotPatch(BaseModel):
     group_role: Literal["member", "dispatcher"] | None = None
     # 没人点名的轮次（旁听插话、调度、告警）也下发 env / mcp 系统的令牌；默认不下发。
     unprompted_system_tokens: bool | None = None
-    # 额度用完时自动换运行时的范围：on 席位、节点、另一种 AI 都可换；seat_only 只换席位；off 不换。
-    auto_switch: Literal["on", "seat_only", "off"] | None = None
+    # 额度用完时自动换运行时的范围：on 席位、节点、另一种 AI 都可换；same_model 只换到还能用当前模型
+    # 的地方；seat_only 只换席位；off 不换。
+    auto_switch: Literal["on", "same_model", "seat_only", "off"] | None = None
 
     @field_validator("env_vars")
     @classmethod

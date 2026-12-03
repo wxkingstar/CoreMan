@@ -20,8 +20,8 @@ from coreman.admin_cli.client import AdminClient, CliError
 
 BOTS = "/api/admin/bots"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
-AUTO_SWITCH = ("on", "seat_only", "off")
-AUTO_SWITCH_TEXT = {"on": "开", "seat_only": "只换席位", "off": "关"}
+AUTO_SWITCH = ("on", "same_model", "seat_only", "off")
+AUTO_SWITCH_TEXT = {"on": "开", "same_model": "只换同模型", "seat_only": "只换席位", "off": "关"}
 AUTO_SWITCH_EVENTS = "/api/admin/auto-switch-events"
 AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
 AUTO_SWITCH_OUTCOME_TEXT = {
@@ -74,7 +74,10 @@ def register(sub: Any) -> None:
     p.add_argument(
         "--auto-switch",
         choices=AUTO_SWITCH,
-        help="额度用完时自动换：on 席位、节点、另一种 AI 都可换，seat_only 只换席位，off 不换",
+        help=(
+            "额度用完时自动换：on 席位、节点、另一种 AI 都可换，"
+            "same_model 只换到还能用当前模型的地方，seat_only 只换席位，off 不换"
+        ),
     )
     p = leaf(ops, "delete", "删除 AI 员工", delete)
     p.add_argument("bot")

@@ -675,7 +675,10 @@ async def recheck(
     """
     info: dict[str, Any] = payload.get("auto") or {}
     source: dict[str, Any] = info.get("origin") or {}
-    if await auto_switch.mode(store) != "on" or auto_switch.setting_of(bot) != "on":
+    if await auto_switch.mode(store) != "on" or auto_switch.setting_of(bot) not in (
+        "on",
+        "same_model",
+    ):
         raise Superseded("自动换运行时已关闭")
     if bot.relay_server_id is None or str(bot.relay_server_id) != str(source.get("relay_id")):
         raise Superseded("员工已不在原来的运行时上")

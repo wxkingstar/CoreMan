@@ -20,7 +20,7 @@ async def test_bots_default_to_auto_switch_on_and_reject_unknown_values(
     bot, _, _ = await seed_bot(db_session)
     await db_session.refresh(bot)
     assert bot.auto_switch == "on"
-    for value in ("seat_only", "off", "on"):
+    for value in ("same_model", "seat_only", "off", "on"):
         bot.auto_switch = value
         await db_session.commit()
     bot.auto_switch = "sometimes"

@@ -54,7 +54,7 @@ class Bot(TimestampMixin, Base):
         CheckConstraint("sse_timeout_seconds BETWEEN 1800 AND 43200", name="sse_timeout_seconds"),
         CheckConstraint("group_observe IN ('off','shadow','on')", name="group_observe"),
         CheckConstraint("group_role IN ('member','dispatcher')", name="group_role"),
-        CheckConstraint("auto_switch IN ('on','seat_only','off')", name="auto_switch"),
+        CheckConstraint("auto_switch IN ('on','same_model','seat_only','off')", name="auto_switch"),
         # 唯一约束在这里给全名（不再在列上写 unique=True），保证 alembic check 只看到一个同名约束。
         UniqueConstraint("bot_key", name="uq_bots_bot_key"),
         Index("bots_relay_idx", "relay_server_id"),
@@ -143,7 +143,8 @@ class Bot(TimestampMixin, Base):
     # 没人点名的轮次（旁听插话、调度、告警）也下发 env / mcp 系统的令牌。默认关闭：这些轮次的
     # 输入没人确认过，却以消息作者的身份签发。
     unprompted_system_tokens: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
-    # 运行时额度用完时自动换运行时：on 可以换席位、换节点、换另一种 AI；seat_only 只跟着本机换
+    # 运行时额度用完时自动换运行时：on 可以换席位、换节点、换另一种 AI；same_model 只换到还能用
+    # 当前模型的席位或同一种 AI 的实例；seat_only 只跟着本机换
     # 席位；off 不自动换。个人助理不论这一列是什么都按 seat_only 处理。
     auto_switch: Mapped[str] = mapped_column(Text, server_default=text("'on'"))
     # 已不再读写，下个版本删除：不通过 API 配置或展示，列暂留只为兼容现有数据库。

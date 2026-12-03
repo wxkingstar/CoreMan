@@ -1335,6 +1335,28 @@ async def test_seat_only_employee_never_gets_a_relay_job(
     assert await switch_tasks(db_session) == [] and agent.calls == []
 
 
+async def test_same_model_employee_moves_to_a_runtime_with_its_model(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    # 白名单里没有员工模型的实例排不进来；有的那台照常换过去，模型不变。
+    await other_relay(
+        db_session, "narrow", supported_models_mode="restricted", supported_models=[], used=(0, 0)
+    )
+    spare = await other_relay(db_session, "node-2", used=(30, 30))
+    bot.model = await served_model(db_session)
+    model = bot.model
+    bot.auto_switch = "same_model"
+    await db_session.commit()
+    assert await act(db_engine, bot, trigger="limit_hit") == Act("relay", started=True)
+    (task,) = await switch_tasks(db_session)
+    assert task.payload["target_relay_server_id"] == str(spare.id)
+    done = await run_switch(db_engine, db_session)
+    assert done.status == "succeeded"
+    await db_session.refresh(bot)
+    assert (bot.relay_server_id, bot.model) == (spare.id, model)
+
+
 async def test_employee_the_platform_cannot_plan_for_carries_on_as_before(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

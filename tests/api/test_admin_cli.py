@@ -121,6 +121,12 @@ async def test_bot_commands_keep_permissions_audit_and_masked_secrets(cli, db_se
     assert bot.auto_switch == "seat_only"
     code, out, _ = await cli("bots", "show", "sales_bot", "--as", "creator")
     assert "只换席位" in out
+    code, _, err = await cli(
+        "bots", "set", "sales_bot", "--auto-switch", "same_model", "--as", "creator"
+    )
+    assert code == 0, err
+    code, out, _ = await cli("bots", "show", "sales_bot", "--as", "creator")
+    assert "只换同模型" in out
     # 未改动的变量靠脱敏值回传保留原值
     assert decrypt_json(cipher, bot.env_vars_enc, ENV_AAD) == {
         "API_TOKEN": "keep-me-secret",
