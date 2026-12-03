@@ -545,7 +545,8 @@ async def test_a_turn_with_the_personal_tools_mounted_is_marked_on_its_chat_log(
     mark = {"tool": tool_trace.PERSONAL_MARK}
     # 「normal」调过一次 Bash；「error_finish」一个工具都没调。
     expected = [mark, {"tool": "Bash", "target": ""}] if scenario == "normal" else [mark]
-    assert log.tool_trace == expected
+    # 工具条目带 t（距本轮开始的秒数），这里只比对工具和对象。
+    assert [{k: v for k, v in e.items() if k != "t"} for e in log.tool_trace] == expected
     assert tool_trace.PERSONAL_MARK not in tool_trace.render(log.tool_trace)
 
 
