@@ -39,7 +39,7 @@ describe('WorkTaskAttachments', () => {
     const wrapper = mountIt()
     await flushPromises()
     const badges = wrapper.findAll('[data-test="attachment-badge"]').map((b) => b.text())
-    const kinds = wrapper.findAll('[data-test="attachment-kind"]').map((b) => b.text())
+    const kinds = wrapper.findAll('[data-test="attachment-badge"]').map((b) => b.attributes('title'))
     expect(badges).toEqual(['XLSX', '图片', 'PDF'])
     expect(kinds).toEqual(['表格', '图片', 'PDF 文档'])
     expect(wrapper.find('[data-test="attachment-badge"]').classes()).toContain('k-sheet')
@@ -151,14 +151,14 @@ describe('WorkTaskAttachments', () => {
     wrapper.unmount()
   })
 
-  it('文本按纯文本显示，点关闭按钮关掉', async () => {
+  it('文本按纯文本显示（点预览图标打开），点关闭按钮关掉', async () => {
     api.attachments.mockResolvedValue([
       { id: 8, filename: 'notes.md', content_type: 'text/markdown', size: 10, from: '李雷', added_at: null },
     ])
     httpGet.mockResolvedValue({ data: '<b>hi</b>' })
     const wrapper = mountIt()
     await flushPromises()
-    await wrapper.find('[data-test="attachment-name"]').trigger('click')
+    await wrapper.find('[data-test="attachment-preview-button"]').trigger('click')
     await flushPromises()
     const pre = document.querySelector('[data-test="attachment-preview-text"]') as HTMLElement
     expect(pre.textContent).toBe('<b>hi</b>')
@@ -169,13 +169,14 @@ describe('WorkTaskAttachments', () => {
     wrapper.unmount()
   })
 
-  it('不能预览的类型照旧下载', async () => {
+  it('不能预览的类型没有预览图标，照旧下载', async () => {
     api.attachments.mockResolvedValue([
       { id: 9, filename: '报表.xlsx', content_type: '', size: 10, from: '李雷', added_at: null },
     ])
     httpGet.mockReset()
     const wrapper = mountIt()
     await flushPromises()
+    expect(wrapper.find('[data-test="attachment-preview-button"]').exists()).toBe(false)
     const link = wrapper.find('[data-test="attachment-name"]')
     const event = new MouseEvent('click', { cancelable: true, bubbles: true })
     link.element.dispatchEvent(event)
