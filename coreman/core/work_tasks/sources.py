@@ -7,13 +7,16 @@
   正在跑的那一轮、删掉那条消息带来的附件），`RESEND_WAIT` 后再看：同一个人在同一个群里、撤回
   之后发了新消息，就当是重发，按新内容交回员工接着做；没重发，就在群里问发起人还做不做
   （卡片上「继续」「不做了」），由人定。
-- 改过：以改后的这版为准，作为补充交回员工；办完的事不打扰。
+- 改过：以改后的这版为准，作为补充交回员工；办完的事不打扰。两种不算改过，交回去员工会把同一条
+  再回一遍：飞书在发出后一两秒内自己标的「已更新」（带图的富文本发出约 0.1 秒就被标上，人并没有
+  编辑）；读回的文字和记下的只差 @、图片文件占位、空白（读回的版本 @ 是名字、不带图片占位）。
 
 飞书不给撤回时间：重发只认晚于「上一次看到原消息还在」的新消息，撤回之前就发出的不算。
 """
 
 from __future__ import annotations
 
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -39,7 +42,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.platforms.feishu_content import render
+from coreman.core.platforms.feishu_content import mention_names, render
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 log = get_logger(__name__)
@@ -53,6 +56,8 @@ TEXT_MAX = 2000
 DELETED_CODES = frozenset({230110})
 RECALL_KIND = "recall"
 CHOICE_KEEP, CHOICE_DROP = "keep", "drop"
+# 发出后这么久之内的「已更新」是飞书自己标的，不是人改的。
+EDIT_AFTER_MS = 5000
 
 
 @dataclass(frozen=True)
@@ -60,6 +65,25 @@ class Probe:
     deleted: bool
     updated: bool
     text: str
+    # 消息里 @ 到的人的名字：比较「改了什么」时一并去掉。
+    mentions: tuple[str, ...] = ()
+
+
+# 只比文字：@ 谁（含没换成名字的 @_user_N、@所有人）、图片和文件占位、空白都不算内容。
+_NOISE = re.compile(r"@_user_\d+|@_all|\[图片\]|\[文件: [^\]]*\]|\s+")
+
+
+def _substance(text: str, mentions: tuple[str, ...]) -> str:
+    for name in sorted(mentions, key=len, reverse=True):
+        text = text.replace(f"@{name}", "")
+    return _NOISE.sub("", text)
+
+
+def substantively_changed(old: str | None, seen: Probe) -> bool:
+    """改过的这版和记下的内容实质不同：只补了 @、动了空白不算。"""
+    return bool(seen.text) and _substance(old or "", seen.mentions) != _substance(
+        seen.text, seen.mentions
+    )
 
 
 def _plain(parts: list[Any]) -> str:
@@ -137,11 +161,24 @@ async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
         return None
     if item.get("deleted"):
         return Probe(True, False, "")
-    rendered = render(str(item.get("msg_type") or ""), (item.get("body") or {}).get("content"))
+    names = mention_names(item.get("mentions"))
+    rendered = render(
+        str(item.get("msg_type") or ""), (item.get("body") or {}).get("content"), names=names
+    )
     text = ""
     if rendered is not None:
         text = clip(" ".join(s for s in rendered.segments if isinstance(s, str)).strip(), TEXT_MAX)
-    return Probe(False, bool(item.get("updated")), text)
+    return Probe(False, _edited_by_someone(item), text, tuple(names.values()))
+
+
+def _edited_by_someone(item: dict[str, Any]) -> bool:
+    """飞书标了「已更新」、且更新时间晚于发出 `EDIT_AFTER_MS`；时间读不出来时信飞书的标记。"""
+    if not item.get("updated"):
+        return False
+    try:
+        return int(item["update_time"]) - int(item["create_time"]) >= EDIT_AFTER_MS
+    except (KeyError, TypeError, ValueError):
+        return True
 
 
 def _root_open(root: WorkTask | None) -> bool:
@@ -446,7 +483,7 @@ async def tick(session: AsyncSession, now: datetime, cipher: Cipher, base_url: s
             changed += 1
         else:
             row.alive_at = now
-            if seen.updated and seen.text and seen.text != row.content:
+            if seen.updated and substantively_changed(row.content, seen):
                 await edited(session, root, row, seen.text, base_url)
                 changed += 1
     waiting = list(
