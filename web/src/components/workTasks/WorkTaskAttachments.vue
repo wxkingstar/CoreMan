@@ -1,14 +1,14 @@
 <!--
   任务附件：群里发给这件事的文件、在这里上传的，做这件事的 AI 员工随时能取。
-  每个文件标出类型（左侧色块写扩展名，下面写类型名）；整块都能拖文件进来上传，一次可多个。
+  每个文件一张小卡片，一行能放几张；左侧色块写扩展名（悬停看类型名）。整块都能拖文件进来上传，一次可多个。
   上传的人和能管这件事的人可以删（后端给 can_delete）。
-  图片、PDF、文本、音视频点文件名在页面上全屏预览，其他类型点了直接下载。
+  图片、PDF、文本、音视频带一个预览图标，点图标或文件名在页面上全屏预览；其他类型点了直接下载。
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Loading, UploadFilled } from '@element-plus/icons-vue'
+import { Delete, Loading, UploadFilled, View } from '@element-plus/icons-vue'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
 import { formatBytes, formatClock } from '@/utils/format'
 import WorkTaskAttachmentPreview, { type PreviewKind } from './WorkTaskAttachmentPreview.vue'
@@ -96,6 +96,10 @@ const previewing = ref<{ url: string; filename: string; kind: PreviewKind; mime:
 function open(event: MouseEvent, item: WorkTaskAttachment & { preview: PreviewKind | null }): void {
   if (!item.preview || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return
   event.preventDefault()
+  show(item)
+}
+function show(item: WorkTaskAttachment & { preview: PreviewKind | null }): void {
+  if (!item.preview) return
   previewing.value = {
     url: workTasks.attachmentUrl(props.code, item.id),
     filename: item.filename,
@@ -103,7 +107,6 @@ function open(event: MouseEvent, item: WorkTaskAttachment & { preview: PreviewKi
     mime: mimeOf(item.filename, item.content_type, item.preview),
   }
 }
-const busy = computed(() => queue.value.length > 0)
 
 async function load(): Promise<void> {
   try {
@@ -205,16 +208,6 @@ onMounted(load)
         v-if="items.length"
         class="count"
       >{{ items.length }}</span>
-      <el-button
-        link
-        type="primary"
-        size="small"
-        :disabled="busy"
-        data-test="attachment-upload"
-        @click="picker?.click()"
-      >
-        {{ t('workTasks.attachments.upload') }}
-      </el-button>
       <input
         ref="picker"
         type="file"
@@ -241,6 +234,7 @@ onMounted(load)
         <span
           class="badge"
           :class="`k-${item.kind}`"
+          :title="t(`workTasks.attachments.kinds.${item.kind}`)"
           data-test="attachment-badge"
         >{{ badge(item.filename, item.content_type) }}</span>
         <span class="body">
@@ -253,15 +247,29 @@ onMounted(load)
             @click="open($event, item)"
           >{{ item.filename }}</a>
           <span class="meta">
-            <span data-test="attachment-kind">{{ t(`workTasks.attachments.kinds.${item.kind}`) }}</span>
             <span>{{ formatBytes(item.size) }}</span>
-            <span>{{ item.from }}</span>
+            <span
+              class="from"
+              :title="item.from"
+            >{{ item.from }}</span>
             <span v-if="item.added_at">{{ formatClock(item.added_at) }}</span>
           </span>
         </span>
         <el-button
+          v-if="item.preview"
+          class="action"
+          text
+          circle
+          size="small"
+          :icon="View"
+          :aria-label="t('workTasks.attachments.preview')"
+          :title="t('workTasks.attachments.preview')"
+          data-test="attachment-preview-button"
+          @click="show(item)"
+        />
+        <el-button
           v-if="item.can_delete"
-          class="remove"
+          class="action remove"
           text
           circle
           size="small"
@@ -332,30 +340,39 @@ onMounted(load)
 .attachments { position: relative; border-radius: 8px; transition: background-color .15s; }
 .attachments.dragging { background: var(--el-color-primary-light-9); }
 
-.files { margin: 10px 0 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.files {
+  margin: 10px 0 0; padding: 0; list-style: none;
+  display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+}
 .file {
-  display: flex; gap: 10px; align-items: center; min-width: 0; padding: 8px 10px;
+  display: flex; gap: 8px; align-items: center; min-width: 0; padding: 6px 6px 6px 8px;
   border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color);
 }
 .file:hover { border-color: var(--el-border-color); }
-.remove { flex: none; color: var(--el-text-color-secondary); }
+.action { flex: none; margin: 0 !important; color: var(--el-text-color-secondary); }
+.action:hover, .action:focus-visible { color: var(--el-color-primary); }
 .remove:hover, .remove:focus-visible { color: var(--el-color-danger); }
 .file.pending { opacity: .75; }
 .body { display: grid; gap: 2px; min-width: 0; flex: 1; }
 .name {
-  font-size: 14px; color: var(--el-text-color-primary);
+  font-size: 13px; color: var(--el-text-color-primary);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 a.name { color: var(--el-color-primary); text-decoration: none; }
 a.name:hover { text-decoration: underline; }
-.meta { display: flex; flex-wrap: wrap; gap: 0 10px; font-size: 12px; color: var(--el-text-color-secondary); }
+.meta {
+  display: flex; gap: 0 8px; font-size: 12px; color: var(--el-text-color-secondary);
+  overflow: hidden; white-space: nowrap;
+}
+.meta > span { flex: none; }
+.meta > span.from { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .uploading { display: inline-flex; align-items: center; gap: 4px; color: var(--el-color-primary); }
 
 .badge {
   --c: var(--el-color-info);
-  flex: none; width: 40px; height: 40px; border-radius: 6px;
+  flex: none; width: 34px; height: 34px; border-radius: 6px;
   display: grid; place-items: center; padding: 0 2px; overflow: hidden;
-  font-size: 11px; font-weight: 700; letter-spacing: .02em; line-height: 1.1; text-align: center; word-break: break-all;
+  font-size: 10px; font-weight: 700; line-height: 1.1; text-align: center; white-space: nowrap;
   color: var(--c); background: color-mix(in srgb, var(--c) 14%, transparent);
 }
 .k-pdf { --c: #D9363E; }
