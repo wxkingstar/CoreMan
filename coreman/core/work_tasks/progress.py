@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -53,6 +53,9 @@ MAX_PLAN = 8
 PLAN_KIND = "plan"
 # 卡片后面隔了这么多条消息、内容又有实质变化，就挪到最新的位置。
 BURIED_AFTER = 10
+# 新的要人定的事接连冒出来（例如一口气问了三个问题）时：卡片发出后这么久之内、上面已经在问人，
+# 就原地更新，不再新发一张——刚发的那张就在最下面，被问的人已经被 @ 到了。
+REPOST_MIN_GAP = timedelta(minutes=2)
 # 进度条的格数。
 BAR_CELLS = 8
 
@@ -706,7 +709,10 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         return
     fresh = [key for key in rendered.attn if key not in (before.get("attn") or [])]
     changed = rendered.sig != before.get("sig")
-    if fresh or (changed and await _buried(session, root, current)):
+    # 刚发的那张卡上已经有在问人的事：接着冒出来的问题原地加上，不再一问一张。
+    recent = (current.sent_at or current.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
+    just_asked = recent and any(key.startswith("ask:") for key in before.get("attn") or [])
+    if (fresh and not just_asked) or (changed and await _buried(session, root, current)):
         # 挪到最新的位置：新发一张，旧的缩成一行，旧卡上的按钮随之失效。
         await post(f"{_key(root)}:post:{items[-1].id}")
         await outbox.add(

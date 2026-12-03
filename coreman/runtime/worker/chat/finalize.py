@@ -706,6 +706,12 @@ class FinalizeStage(ChatStageBase):
                             ctx.task.payload.get("solo") or ctx.task.payload.get("mentioned")
                         ),
                         referenced=ctx.dispatch_referenced,
+                        # 没人直接找它（判断模型筛出来的那一轮）：只能补充已有的任务，不建新的。
+                        addressed=bool(
+                            ctx.task.payload.get("solo")
+                            or ctx.task.payload.get("mentioned")
+                            or ctx.task.payload.get("awaited")
+                        ),
                     )
                 except ValueError as exc:
                     outcome, result["error"] = "dispatch_invalid", str(exc)
@@ -719,6 +725,7 @@ class FinalizeStage(ChatStageBase):
                         "note": plan.note,
                         "question": plan.question,
                         "text": plan.text,
+                        "mode": plan.mode,
                     }
                     result["codes"], line = await dispatch.record(
                         session,

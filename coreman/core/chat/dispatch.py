@@ -6,6 +6,10 @@
 任务状态是 `shadow`，不交接、不往群里发任何消息。开启（`on`）时群里回一行简述，任务在内部
 直接交给执行员工：排一轮它的对话（会话键 `work:<编号>`），以发起人的身份去做。
 
+没人 @ 调度员、由判断模型筛出来的那一轮，只能把话补充给已有的任务（append）或不处理：
+不建新任务、不牵头、不接手、不在群里出声（见 `UNADDRESSED_ACTIONS`）。有人要停下一件事
+（暂停、终止）时用 stop，由平台直接停掉员工、催问和确认卡，不再交给员工去「停」。
+
 群里只有一位真人时（单人群），跳过第一段判断，每批消息都排调度回合；调度员每条都回应，
 不需要安排人的话（闲聊、致谢）用 `reply` 直接回一句。
 见 docs/superpowers/specs/2026-11-02-group-dispatcher-and-work-tasks.md。
@@ -35,6 +39,7 @@ from coreman.core.db.models import (
     Bot,
     BotAllowedUser,
     GroupObserveDecision,
+    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -63,13 +68,19 @@ RECENT_TASKS = 10
 REFERENCED_CODES = 5
 REFERENCED_ASSIGNED = 3
 _CODE = re.compile(r"\bT-\d+\b")
-ACTIONS = ("create", "lead", "append", "adopt", "status", "clarify", "reply", "none")
+ACTIONS = ("create", "lead", "append", "adopt", "stop", "status", "clarify", "reply", "none")
+# 没人 @ 调度员（判断模型筛出来的那一轮）时只能做的事：补充已有的任务，或者不处理。
+# 建任务、牵头、接手、问一句、报进展都要有人直接找它，不然群里随口一句话就被派成任务。
+UNADDRESSED_ACTIONS = ("append", "none")
+# stop 的两种：暂停（停在「已暂停」，能再继续）和终止（取消这件事和它还开着的子任务）。
+STOP_MODES = ("pause", "cancel")
 # 调度员记录在 group_observe_decisions.outcome 里的结果。
 OUTCOMES = {
     "create": "dispatched",
     "lead": "dispatch_lead",
     "append": "dispatch_append",
     "adopt": "dispatch_adopt",
+    "stop": "dispatch_stop",
     "status": "dispatch_status",
     "clarify": "dispatch_clarify",
     "reply": "dispatch_reply",
@@ -472,7 +483,9 @@ def note(
         )
     else:
         opening = (
-            "这一轮没有人 @ 你：判断模型认为新来的消息里有在请人办事的，需要你调度。"
+            "这一轮没有人 @ 你：判断模型认为新来的消息里可能在请人办事。"
+            "没人 @ 你时不建新任务、不牵头、不接手、不问也不报进展："
+            "只有新消息明显在补充或回答「这个群最近的任务」里的某一件时用 append，其余一律 none。"
             "你是调度员，只负责安排，自己不回答、不查询、不动手。"
         )
     lines = [
@@ -536,6 +549,10 @@ def note(
         "接手它（task_code 填编号，note 写说话人补充的要求，没有就留空）：指派给你的由你牵头，"
         "指派给别的员工的交给它开工；已经开工的不能 adopt。"
         + ("只问状态、不要推进的，用 reply 照上面的状态说明。\n" if direct else "\n")
+        + "- stop：有人要停下「这个群最近的任务」里的某一件（「暂停」「先别做了」「终止」「取消」"
+        "「不做了」）。task_code 填编号，mode 填 pause（暂停，之后还能继续）或 cancel（终止，"
+        "连同还在等人回答的问题一起关掉）。平台直接停掉员工、提醒和确认卡，不再交给员工；"
+        "不要为这种话用 append。\n"
         + "- status：有人问进展、结论、做到哪了（例如「有结论了吗」「那件事怎么样了」），"
         "不需要推进时用：平台会列出这个群在办的事和各自在等谁，你不用自己写。\n"
         "- clarify：需求不清、选错代价高时，问一句。\n"
@@ -561,7 +578,9 @@ def note(
         ' "lead": {"title": "lead 时填：≤30 字的标题", "summary": "给人看的一句话：目标是什么",\n'
         '          "brief": "目标、背景、怎么算完成、已知的约束和要先定的事",\n'
         '          "related": ["相关的任务编号"]},\n'
-        ' "task_code": "append / adopt 时填任务编号", "note": "append / adopt 时补充的内容",\n'
+        ' "task_code": "append / adopt / stop 时填任务编号",\n'
+        ' "note": "append / adopt 时补充的内容",\n'
+        ' "mode": "stop 时填 pause 或 cancel",\n'
         ' "question": "clarify 时问的一句话"'
         + (', "text": "reply 时回的话"' if direct else "")
         + "}\n```"
@@ -578,6 +597,7 @@ class Plan:
     note: str = ""
     question: str = ""
     text: str = ""
+    mode: str = ""
 
 
 _FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.S)
@@ -590,10 +610,13 @@ def parse(
     *,
     solo: bool = False,
     referenced: set[str] | frozenset[str] = frozenset(),
+    addressed: bool = True,
 ) -> Plan:
     """校验调度员的输出；不合格抛 ValueError（原因写进判断记录）。reply 只在单人群可用。
 
     `referenced`：消息提到、带给调度员看的任务编号，adopt 只能接手这些。
+    `addressed`：这一轮有没有人直接找它（单人群、@ 了它、正等着的人在说话）。没有时只认
+    `UNADDRESSED_ACTIONS`，别的决定一律当成 none，不建任务、不在群里出声。
     """
     match = _FENCE.search(text or "")
     raw = match.group(1) if match else (text or "").strip()
@@ -603,9 +626,11 @@ def parse(
         raise ValueError("not_json") from None
     if not isinstance(data, dict) or data.get("action") not in ACTIONS:
         raise ValueError("bad_action")
-    if data["action"] == "reply" and not solo:
-        raise ValueError("bad_action")
     plan = Plan(action=str(data["action"]), reason=str(data.get("reason") or "")[:300])
+    if not addressed and plan.action not in UNADDRESSED_ACTIONS:
+        return Plan(action="none", reason=f"没人 @ 调度员，不{plan.action}：{plan.reason}"[:300])
+    if plan.action == "reply" and not solo:
+        raise ValueError("bad_action")
     keys = {e.key for e in staff}
     if plan.action == "create":
         items = data.get("tasks")
@@ -655,6 +680,11 @@ def parse(
         plan.note = str(data.get("note") or "").strip()[:BRIEF_LIMIT]
         if plan.task_code not in referenced:
             raise ValueError("bad_adopt")
+    elif plan.action == "stop":
+        plan.task_code = str(data.get("task_code") or "").strip()
+        plan.mode = str(data.get("mode") or "").strip()
+        if plan.task_code not in known_codes or plan.mode not in STOP_MODES:
+            raise ValueError("bad_stop")
     elif plan.action == "clarify":
         plan.question = str(data.get("question") or "").strip()[:QUESTION_LIMIT]
         if not plan.question:
@@ -808,8 +838,16 @@ async def record(
             assignee = (
                 await session.get(Bot, target.assignee_bot_id) if target.assignee_bot_id else None
             )
+            if (
+                live
+                and assignee is not None
+                and (target.status not in WORK_TASK_OPEN or is_paused(target))
+            ):
+                # 暂停或已结束的事：补充只记下，不叫醒员工（叫醒就等于替人点了「继续推进」）。
+                state = "暂停" if is_paused(target) else "结束"
+                line = f"{task_link(target.code, base_url)} 已{state}，补充先记下了，不再推进"
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
-            if live and assignee is not None and target.status != "shadow":
+            elif live and assignee is not None and target.status != "shadow":
                 # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
                 if (
                     discussion is None
@@ -873,6 +911,23 @@ async def record(
         )
         if adopted is not None:
             codes.append(adopted.code)
+    elif plan.action == "stop":
+        target = await session.scalar(
+            select(WorkTask)
+            .where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
+            .with_for_update()
+        )
+        if target is not None:
+            codes.append(target.code)
+            if live:
+                line = await stop(
+                    session,
+                    target,
+                    requester_id=requester_id,
+                    mode=plan.mode,
+                    reason=plan.reason,
+                    base_url=base_url,
+                )
     elif plan.action == "status" and live:
         line = await board.text(session, chat_id, base_url)
     elif plan.action == "clarify" and live:
@@ -1006,6 +1061,99 @@ async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[s
         "解决了它。解决了就用 resolve_task 把那件记成完成（result 写他给了什么，by_user_id "
         "写答复人），再接着推；没解决就照常处理，那件事继续等他。"
     )
+
+
+def is_paused(row: WorkTask) -> bool:
+    """进展卡上点了暂停、或在群里叫调度员暂停的事（同 `progress.is_paused`，这里不引 progress）。"""
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
+
+
+async def stop(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    requester_id: uuid.UUID | None,
+    mode: str,
+    reason: str,
+    base_url: str = "",
+) -> str:
+    """有人在群里叫调度员停下一件事：停掉员工、催问和确认卡，返回回在群里的一行。
+
+    只有能管这件事的人（`can_manage`）说了才算。暂停和进展卡上的「暂停」一样：停掉员工正在跑的
+    那一轮，任务停在「已暂停」，巡检、子任务交回、催问都不再叫醒它。终止：取消这件事和它下面还开着
+    的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
+    """
+    from coreman.core.chat import background_runs
+    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks.service import add_event
+    from coreman.core.work_tasks.service import now as task_now
+
+    link = task_link(row.code, base_url)
+    user = await session.get(User, requester_id) if requester_id else None
+    if user is None or user.status != "active" or not can_manage(row, user):
+        return f"{link} 只有发起人、代表人或管理员能叫停，请他们在任务页处理"
+    if row.status not in WORK_TASK_OPEN:
+        return f"{link} 已经结束了"
+    if mode == "pause" and is_paused(row):
+        return f"{link} 已经暂停了"
+    rows = [row]
+    if mode == "cancel":
+        rows += list(
+            await session.scalars(
+                select(WorkTask)
+                .where(
+                    WorkTask.root_id == (row.root_id or row.id),
+                    WorkTask.id != row.id,
+                    WorkTask.status.in_(WORK_TASK_OPEN),
+                )
+                .with_for_update()
+            )
+        )
+    for each in rows:
+        if each.assignee_bot_id is None:
+            continue
+        live = await session.scalars(
+            select(Task.id).where(
+                Task.bot_id == each.assignee_bot_id,
+                Task.session_key == work_session_key(each.code),
+                Task.status.in_(bus.OPEN),
+            )
+        )
+        for turn_id in live:
+            await bus.request_cancel(session, turn_id, f"{name_of(user)}在群里叫停了这件事")
+        await background_runs.close_for_session(
+            session, each.assignee_bot_id, work_session_key(each.code), "user"
+        )
+    who = name_of(user)
+    if mode == "pause":
+        row.status, row.ask = "waiting", None
+        row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
+        add_event(
+            session,
+            row,
+            kind="comment",
+            actor_type="human",
+            actor_id=str(user.id),
+            human_text=f"{who}在群里叫调度员暂停了这件事",
+            detail={"paused": True, "reason": reason},
+        )
+        line = f"{link} 已暂停，员工停下了，不会再催确认；要继续点进展卡上的「继续推进」"
+    else:
+        at = task_now()
+        for each in rows:
+            each.status, each.ask, each.waiting_on, each.closed_at = "cancelled", None, None, at
+            add_event(
+                session,
+                each,
+                kind="cancelled",
+                actor_type="human",
+                actor_id=str(user.id),
+                human_text=f"{who}在群里叫调度员终止了这件事",
+                detail={"reason": reason},
+            )
+        line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉"
+    await progress.refresh(session, row, base_url=base_url)
+    return line
 
 
 async def hand_off(

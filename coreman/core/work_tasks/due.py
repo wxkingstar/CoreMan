@@ -159,13 +159,15 @@ async def remind_asks(session: AsyncSession, now: datetime) -> int:
         ask = row.ask or {}
         if not ask.get("id"):
             continue  # JSON 的 null：没有待答的问题
+        root = await session.get(WorkTask, row.root_id) if row.root_id else None
+        if root is not None and (root.status not in WORK_TASK_OPEN or progress.is_paused(root)):
+            continue  # 整件事暂停或已结束：问题不用再答，不催
         key = f"work-task:{row.id}:ask:{ask.get('id')}"
         card = await session.scalar(
             select(OutboxItem).where(OutboxItem.dedupe_key == key, OutboxItem.status == "sent")
         )
         if card is None:
             # 问题画在群里的进展卡上：提醒回复在那张卡（最新的一张）下面。
-            root = await session.get(WorkTask, row.root_id) if row.root_id else None
             card = await progress.current_card(session, root) if root is not None else None
             if card is not None and f"ask:{ask.get('id')}" not in (
                 ((card.payload or {}).get("_progress") or {}).get("attn") or []

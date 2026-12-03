@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -732,6 +733,40 @@ async def test_an_unanswered_group_question_is_nudged_once(db_session):
     assert "退货单作废还是放宽校验？" in nudge.payload["markdown"]
     # 只提醒一次。
     assert await due.remind_asks(db_session, later + timedelta(minutes=30)) == 0
+
+
+async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
+    """整件事暂停或取消了：还挂着的问题不再在群里催。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+    )
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    later = datetime.now(UTC) + due.ASK_REMIND_AFTER + timedelta(seconds=5)
+    root.status, root.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+    root.status, root.waiting_on = "cancelled", None
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+
+
+async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
+    """一口气问了几个问题：刚发的卡上已经在问人，后面的问题原地加上，不一问一张。"""
+    lead, _, _, root = await _setup(db_session)
+    question = {"options": ["是", "否"], "context": "背景"}
+    await _tool(db_session, root, lead, "ask_human", {**question, "question": "合不合并？"})
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    await _tool(db_session, root, lead, "ask_human", {**question, "question": "只做 C1 吗？"})
+    items = await _progress_items(db_session, root)
+    assert [i.kind for i in items] == ["send", "card_update"]
+    assert "只做 C1 吗？" in json.dumps(items[-1].payload, ensure_ascii=False)
 
 
 async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_environment(db_session):
