@@ -22,13 +22,14 @@ from coreman.core.db.models import Bot, RelayServer, User
 from coreman.core.i18n.messages import msg
 
 # 中间那个 `·` 是 relay 原样透传的告示里的字符，不是连字符：拿 `-` 去匹配一条都认不出来。
+# 限额名可能带连字符（2026-12 起 Claude 的告示是 `You've hit your 5-hour limit · resets …`）。
 # 中段是 Codex 的报错（驱动以 `[codex error] …` 回传）：撇号是弯引号 `’`，后面接 `.` 或
 # `for <模型>`，没有 `· resets`。最后是 OpenCode 的模型服务（驱动以 `[opencode error] …` 回传），
 # 实测免费额度用尽为 `Free usage limit reached.`，OpenCode Go 的套餐额度按同一措辞匹配。
 # Antigravity（驱动以 `[antigravity error] …` 回传）额度用尽的原话没有实测到，先按 Google 接口的
 # 状态名 RESOURCE_EXHAUSTED 和 quota 字样匹配，拿到真实告示后再收紧。
 RATE_LIMIT_PATTERN = re.compile(
-    r"You've hit your(?: \w+)? limit · resets|You['’]ve hit your usage limit\b"
+    r"You've hit your(?: [\w-]+)? limit · resets|You['’]ve hit your usage limit\b"
     r"|\[opencode error\] .*\b[Uu]sage limit reached\b"
     r"|\[antigravity error\] .*(?:RESOURCE_EXHAUSTED|\b[Qq]uota\b)"
 )

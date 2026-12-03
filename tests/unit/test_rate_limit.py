@@ -61,6 +61,7 @@ def test_ends_with_rate_limit_only_looks_at_the_tail() -> None:
 def test_pattern_and_helpers() -> None:
     assert is_rate_limited("blah You've hit your limit · resets 3pm")
     assert is_rate_limited("You've hit your weekly limit · resets Monday")
+    assert is_rate_limited("You've hit your 5-hour limit · resets 6am (America/Los_Angeles)")
     assert not is_rate_limited("You've hit your limit - resets")
     # Codex：弯撇号，接 `.` 或 `for <模型>`。
     assert is_rate_limited(
@@ -81,7 +82,7 @@ def test_pattern_and_helpers() -> None:
     assert not is_rate_limited('[antigravity error] model "x" is not available')
     assert not is_rate_limited("the quota report says RESOURCE_EXHAUSTED")
     assert RATE_LIMIT_PATTERN.pattern == (
-        r"You've hit your(?: \w+)? limit · resets|You['’]ve hit your usage limit\b"
+        r"You've hit your(?: [\w-]+)? limit · resets|You['’]ve hit your usage limit\b"
         r"|\[opencode error\] .*\b[Uu]sage limit reached\b"
         r"|\[antigravity error\] .*(?:RESOURCE_EXHAUSTED|\b[Qq]uota\b)"
     )
