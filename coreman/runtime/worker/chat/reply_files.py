@@ -100,6 +100,8 @@ def relative_path(target: str, working_dir: str) -> str | None:
 
     相对路径按工作目录算。绝对路径要能在里面找到工作目录：员工的工作目录配置成绝对路径时按前缀
     比；配置成相对名字时（节点按自己的根目录解析，平台不知道绝对位置）找路径里的这一段。
+    绝对的工作目录比前缀时不分大小写：Mac 节点的文件系统不分，配置里写 `/users/...`、模型看到的是
+    `/Users/...`；换算出的路径仍由节点按真实目录核对，不会读到工作目录外面。
     """
     path = posixpath.normpath(target)
     if not path.startswith("/"):
@@ -107,7 +109,8 @@ def relative_path(target: str, working_dir: str) -> str | None:
     else:
         root = posixpath.normpath(working_dir).rstrip("/")
         if root.startswith("/"):
-            if not path.startswith(root + "/"):
+            prefix = path[: len(root) + 1]
+            if prefix.lower() != (root + "/").lower():
                 return None
             rel = path[len(root) + 1 :]
         else:
@@ -132,6 +135,7 @@ class ReplyFiles:
         self.bot, self.relay, self.cipher = bot, relay, cipher
         self._client: FeishuClient | None = None
         self._chunk: int | None = None
+        self._attempts: list[str] = []
         root = (bot.working_dir or "").rstrip("/")
         self.worktree = (
             f"{root}/{WORKTREES}/{session_id}" if root and _SESSION.fullmatch(session_id) else None
@@ -175,6 +179,7 @@ class ReplyFiles:
                         error=type(exc).__name__,
                         code=getattr(exc, "code", None),
                         detail=getattr(exc, "detail", None),
+                        attempts=self._attempts,
                         worktree=self.worktree is not None,
                     )
                     notes.append(f"📎 {name}（文件发送失败）")
@@ -225,11 +230,15 @@ class ReplyFiles:
         return out
 
     async def _read_any(self, sources: list[tuple[str, str]]) -> bytes:
-        """按顺序读，第一个读得到的为准；都读不到时报最后一个的错。"""
+        """按顺序读，第一个读得到的为准；都读不到时报最后一个的错。每次失败的原因记在
+        `_attempts`（worktree / 工作目录各一条），失败日志里一起打出来。"""
+        self._attempts = []
         for index, (working_dir, rel) in enumerate(sources):
             try:
                 return await self._read(working_dir, rel)
-            except (AgentError, ValueError):
+            except (AgentError, ValueError) as exc:
+                where = "worktree" if working_dir == self.worktree else "working_dir"
+                self._attempts.append(f"{where}: {getattr(exc, 'detail', None) or exc}")
                 if index == len(sources) - 1:
                     raise
         raise ValueError("没有可读的位置")
