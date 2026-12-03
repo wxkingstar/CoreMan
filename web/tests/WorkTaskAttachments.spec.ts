@@ -28,6 +28,58 @@ describe('WorkTaskAttachments', () => {
     api.attachments.mockReset()
     api.uploadAttachment.mockReset()
     api.deleteAttachment.mockReset()
+    httpGet.mockReset()
+  })
+
+  it('图片直接显示缩略图，点缩略图全屏预览；太大的和取不到的照旧显示色块', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 1, filename: '现场.jpg', content_type: '', size: 2048, from: '李雷', added_at: null, can_delete: true },
+      { id: 2, filename: '原图.png', content_type: 'image/png', size: 20 * 1024 * 1024, from: '李雷', added_at: null },
+      { id: 3, filename: '坏图.png', content_type: 'image/png', size: 10, from: '李雷', added_at: null },
+      { id: 4, filename: '说明.txt', content_type: 'text/plain', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockImplementation((url: string) => (url.includes('/3/') ? Promise.reject(new Error('404')) : Promise.resolve({ data: new Blob(['x']) })))
+    api.deleteAttachment.mockResolvedValue(null)
+    const created = vi.fn(() => 'blob:thumb')
+    const revoked = vi.fn()
+    Object.assign(URL, { createObjectURL: created, revokeObjectURL: revoked })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = mountIt()
+    await flushPromises()
+    expect(httpGet.mock.calls.map((c) => c[0])).toEqual([
+      '/api/admin/work-tasks/T-1/attachments/1/download',
+      '/api/admin/work-tasks/T-1/attachments/3/download',
+    ])
+    expect((created.mock.calls[0] as unknown as [Blob])[0].type).toBe('image/jpeg')
+    const thumbs = wrapper.findAll('[data-test="attachment-thumb"]')
+    expect(thumbs).toHaveLength(1)
+    expect(thumbs[0].find('img').attributes('src')).toBe('blob:thumb')
+    expect(wrapper.findAll('[data-test="attachment-badge"]').map((b) => b.text())).toEqual(['PNG', 'PNG', 'TXT'])
+    await thumbs[0].trigger('click')
+    await flushPromises()
+    expect(document.querySelector('[data-test="attachment-preview-image"]')).not.toBeNull()
+    ;(document.querySelector('[data-test="attachment-preview-close"]') as HTMLElement).click()
+    await flushPromises()
+    revoked.mockClear()
+    await wrapper.find('[data-test="attachment-delete"]').trigger('click')
+    await flushPromises()
+    expect(revoked).toHaveBeenCalledWith('blob:thumb')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('浏览器显示不了的图片退回色块', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 5, filename: '手机.heic', content_type: '', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockResolvedValue({ data: new Blob(['x']) })
+    Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:heic'), revokeObjectURL: vi.fn() })
+    const wrapper = mountIt()
+    await flushPromises()
+    await wrapper.find('[data-test="attachment-thumb"] img').trigger('error')
+    expect(wrapper.find('[data-test="attachment-thumb"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="attachment-badge"]').text()).toBe('HEIC')
+    wrapper.unmount()
   })
 
   it('标出每个文件的类型', async () => {
