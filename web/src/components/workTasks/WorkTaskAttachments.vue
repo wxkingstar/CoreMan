@@ -1,14 +1,15 @@
 <!--
   任务附件：群里发给这件事的文件、在这里上传的，做这件事的 AI 员工随时能取。
-  每个文件一张小卡片，一行能放几张；左侧色块写扩展名（悬停看类型名）。整块都能拖文件进来上传，一次可多个。
+  每个文件一张小卡片，一行能放几张；左侧色块写扩展名（悬停看类型名），图片直接显示缩略图（点开全屏预览）。整块都能拖文件进来上传，一次可多个。
   上传的人和能管这件事的人可以删（后端给 can_delete）。
   图片、PDF、文本、音视频带一个预览图标，点图标或文件名在页面上全屏预览；其他类型点了直接下载。
 -->
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Loading, UploadFilled, View } from '@element-plus/icons-vue'
+import { http } from '@/api/client'
 import { workTasks, type WorkTaskAttachment } from '@/api/workTasks'
 import { formatBytes, formatClock } from '@/utils/format'
 import WorkTaskAttachmentPreview, { type PreviewKind } from './WorkTaskAttachmentPreview.vue'
@@ -90,6 +91,44 @@ const files = computed(() => items.value.map((item) => {
   const k = kind(item.filename, item.content_type)
   return { ...item, kind: k, preview: previewKind(item.filename, k) }
 }))
+/**
+ * 图片缩略图：下载接口要带登录态，取回字节包成对象链接再给 <img>。
+ * 太大的不取（免得一进页面就下几十兆），取不到或浏览器不认的格式（如 HEIC）照旧显示色块。
+ */
+const THUMB_LIMIT = 10 * 1024 * 1024
+const thumbs = ref<Record<number, string>>({})
+const thumbFailed = ref<Record<number, true>>({})
+const fetching = new Set<number>()
+let alive = true
+
+async function loadThumb(item: WorkTaskAttachment & { preview: PreviewKind | null }): Promise<void> {
+  if (item.preview !== 'image' || item.size > THUMB_LIMIT) return
+  if (thumbs.value[item.id] || thumbFailed.value[item.id] || fetching.has(item.id)) return
+  fetching.add(item.id)
+  try {
+    const blob = (await http.get<Blob>(workTasks.attachmentUrl(props.code, item.id), { responseType: 'blob', timeout: 0 })).data
+    const url = URL.createObjectURL(new Blob([blob], { type: mimeOf(item.filename, item.content_type, 'image') }))
+    if (alive && items.value.some((x) => x.id === item.id)) thumbs.value = { ...thumbs.value, [item.id]: url }
+    else URL.revokeObjectURL(url)
+  } catch {
+    thumbFailed.value = { ...thumbFailed.value, [item.id]: true }
+  } finally {
+    fetching.delete(item.id)
+  }
+}
+function thumbBroken(id: number): void {
+  dropThumb(id)
+  thumbFailed.value = { ...thumbFailed.value, [id]: true }
+}
+function dropThumb(id: number): void {
+  const url = thumbs.value[id]
+  if (!url) return
+  URL.revokeObjectURL(url)
+  const rest = { ...thumbs.value }
+  delete rest[id]
+  thumbs.value = rest
+}
+
 const previewing = ref<{ url: string; filename: string; kind: PreviewKind; mime: string } | null>(null)
 
 /** 能预览的点了在页面上打开；按着 Cmd/Ctrl/Shift 点照旧走浏览器（新标签下载）。 */
@@ -111,6 +150,7 @@ function show(item: WorkTaskAttachment & { preview: PreviewKind | null }): void 
 async function load(): Promise<void> {
   try {
     items.value = await workTasks.attachments(props.code)
+    files.value.forEach((item) => void loadThumb(item))
   } catch {
     items.value = []
   }
@@ -152,6 +192,7 @@ async function remove(item: WorkTaskAttachment): Promise<void> {
   try {
     await workTasks.deleteAttachment(props.code, item.id)
     items.value = items.value.filter((x) => x.id !== item.id)
+    dropThumb(item.id)
     ElMessage.success(t('workTasks.attachments.deleted'))
   } catch (err) {
     ElMessage.error(err instanceof Error && err.message ? err.message : t('workTasks.attachments.deleteFailed'))
@@ -190,6 +231,10 @@ function dropped(event: DragEvent): void {
 }
 
 onMounted(load)
+onBeforeUnmount(() => {
+  alive = false
+  Object.values(thumbs.value).forEach((url) => URL.revokeObjectURL(url))
+})
 </script>
 
 <template>
@@ -231,7 +276,22 @@ onMounted(load)
         class="file"
         data-test="attachment-item"
       >
+        <button
+          v-if="thumbs[item.id]"
+          type="button"
+          class="thumb"
+          :title="t('workTasks.attachments.preview')"
+          data-test="attachment-thumb"
+          @click="show(item)"
+        >
+          <img
+            :src="thumbs[item.id]"
+            :alt="item.filename"
+            @error="thumbBroken(item.id)"
+          >
+        </button>
         <span
+          v-else
           class="badge"
           :class="`k-${item.kind}`"
           :title="t(`workTasks.attachments.kinds.${item.kind}`)"
@@ -375,6 +435,12 @@ a.name:hover { text-decoration: underline; }
   font-size: 10px; font-weight: 700; line-height: 1.1; text-align: center; white-space: nowrap;
   color: var(--c); background: color-mix(in srgb, var(--c) 14%, transparent);
 }
+.thumb {
+  flex: none; width: 34px; height: 34px; padding: 0; border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px; overflow: hidden; background: var(--el-fill-color-light); cursor: zoom-in;
+}
+.thumb:hover, .thumb:focus-visible { border-color: var(--el-color-primary); outline: none; }
+.thumb img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .k-pdf { --c: #D9363E; }
 .k-doc { --c: #2B6CD4; }
 .k-sheet { --c: #1A8A4A; }
