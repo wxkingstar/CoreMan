@@ -53,6 +53,9 @@ _UNSAFE_NAME = re.compile(r"[\[\]\n\r]")
 # 开发模式会话 worktree 所在的目录（与节点 runtime_daemon/worktree.py 的 DIRECTORY 一致）。
 WORKTREES = ".coreman-worktrees"
 _SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
+# 读写文件的工具：调用对象就是文件路径（Claude 的 Read / Write / Edit 等）。
+FILE_TOOLS = {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit"}
+MAX_TOUCHED = 200
 # 飞书文件消息的 file_type：这些扩展名有专门类型，其余一律 stream。
 _FILE_TYPES = {
     "pdf": "pdf",
@@ -95,6 +98,21 @@ def file_links(text: str) -> list[FileLink]:
     return out
 
 
+def touched(paths: list[str], tool: str, target: str) -> None:
+    """记下这一轮读写过的文件（绝对路径，去重，最多 MAX_TOUCHED 个，新的在后）。
+
+    模型常先 `cd` 进子目录再按 shell 当前目录写相对链接（`PR-A.png`），平台不知道它的当前目录；
+    按它这一轮实际读写过的文件找，才能对上。
+    """
+    if tool not in FILE_TOOLS or not target.startswith("/") or "\n" in target:
+        return
+    path = posixpath.normpath(target)
+    if path in paths:
+        paths.remove(path)
+    paths.append(path)
+    del paths[:-MAX_TOUCHED]
+
+
 def relative_path(target: str, working_dir: str) -> str | None:
     """链接里的路径 → 相对工作目录的路径；认不出（不在工作目录里）返回 None。
 
@@ -129,13 +147,21 @@ class ReplyFiles:
     """一轮回复一份：读文件、上传、排出站，返回换掉链接后的正文。"""
 
     def __init__(
-        self, bot: Bot, relay: RelayServer, cipher: Cipher, *, session_id: str = ""
+        self,
+        bot: Bot,
+        relay: RelayServer,
+        cipher: Cipher,
+        *,
+        session_id: str = "",
+        touched: list[str] | None = None,
     ) -> None:
-        """`session_id`：开发模式（请求带 worktree）这一轮的会话 id，按它找会话自己的 worktree。"""
+        """`session_id`：开发模式（请求带 worktree）这一轮的会话 id，按它找会话自己的 worktree。
+        `touched`：这一轮读写过的文件（见 `touched()`），相对链接先按它对。"""
         self.bot, self.relay, self.cipher = bot, relay, cipher
         self._client: FeishuClient | None = None
         self._chunk: int | None = None
         self._attempts: list[str] = []
+        self._touched = list(touched or [])
         root = (bot.working_dir or "").rstrip("/")
         self.worktree = (
             f"{root}/{WORKTREES}/{session_id}" if root and _SESSION.fullmatch(session_id) else None
@@ -218,7 +244,19 @@ class ReplyFiles:
         return self._chunk
 
     def _sources(self, target: str) -> list[tuple[str, str]]:
-        """依次尝试的 (工作目录, 相对路径)：开发模式先会话 worktree，再员工工作目录。"""
+        """依次尝试的 (工作目录, 相对路径)：相对链接先对这一轮读写过的同名文件（最近的在前），
+        再按开发模式的会话 worktree、员工工作目录解释。"""
+        out: list[tuple[str, str]] = []
+        path = posixpath.normpath(target)
+        if not path.startswith("/") and path not in (".", ".."):
+            suffix = "/" + path
+            for seen in reversed(self._touched):
+                if seen.endswith(suffix):
+                    out.extend(self._roots(seen))
+        out.extend(self._roots(target))
+        return list(dict.fromkeys(out))
+
+    def _roots(self, target: str) -> list[tuple[str, str]]:
         out: list[tuple[str, str]] = []
         if self.worktree is not None:
             rel = relative_path(target, self.worktree)

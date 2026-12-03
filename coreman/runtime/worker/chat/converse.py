@@ -28,6 +28,7 @@ from coreman.core.relay.sse import (
     ToolUseStart,
     UsageEvent,
 )
+from coreman.runtime.worker.chat import reply_files
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared
 from coreman.runtime.worker.chat.reply_images import ReplyImages
@@ -248,6 +249,7 @@ class ConverseStage(ChatStageBase):
                 summary=event.summary,
                 redact=ctx.redact,
             )
+            reply_files.touched(out.file_paths, event.name, event.target)
             writer.add_tool(event.name, event.summary, event.command, background=event.background)
         elif isinstance(event, PlanUpdate):
             writer.set_plan(event.items)

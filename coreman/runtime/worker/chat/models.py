@@ -87,6 +87,8 @@ class Outcome:
     tools: list[str] = field(default_factory=list)
     # 工具轨迹：每次工具调用的工具名与操作对象（已过出站闸门），收尾时记到对话记录上。
     tool_trace: list[dict[str, str]] = field(default_factory=list)
+    # 这一轮读写过的文件的绝对路径（Read / Write / Edit 的对象）：回复里的相对链接按它找。
+    file_paths: list[str] = field(default_factory=list)
     usage: UsageEvent | None = None
     # 运行时随响应带回的订阅额度原样保存，收尾时校验后写入实例。
     rate_limits: dict[str, Any] | None = None

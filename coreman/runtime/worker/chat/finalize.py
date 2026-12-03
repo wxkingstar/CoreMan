@@ -550,7 +550,7 @@ class FinalizeStage(ChatStageBase):
             verdict = continued
         else:
             verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
-        verdict = await self._attach_files(ctx, pre, verdict)
+        verdict = await self._attach_files(ctx, pre, verdict, out)
         if (
             ctx.task.payload.get("api_client")
             and verdict.final_text
@@ -753,7 +753,9 @@ class FinalizeStage(ChatStageBase):
             "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
         )
 
-    async def _attach_files(self, ctx: TaskContext, pre: Prepared, verdict: Verdict) -> Verdict:
+    async def _attach_files(
+        self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
+    ) -> Verdict:
         """正文里链接的本地文件作为飞书文件消息发出，链接换成一行说明（见 reply_files）。"""
         bot = pre.intake.bot
         if (
@@ -770,6 +772,7 @@ class FinalizeStage(ChatStageBase):
                 pre.relay,
                 ctx.cipher,
                 session_id=pre.request.session_id if pre.request.worktree else "",
+                touched=out.file_paths,
             ).attach(
                 session,
                 verdict.final_text,
