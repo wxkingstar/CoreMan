@@ -57,7 +57,9 @@ async def _dispatch_turn(
     as_error: bool = False,
     answer_factory=None,
     text_factory=None,
+    addressed: bool = True,
 ):
+    """`addressed`：当作有人 @ 了调度员（默认）；False 时是判断模型筛出来、没人找它的那一轮。"""
     from coreman.core.bus import instances, tasks
     from coreman.runtime.worker.chat_handler import ChatTaskHandler
     from tests.fakes import fake_relay
@@ -115,6 +117,8 @@ async def _dispatch_turn(
     assert turn is not None and turn.payload["origin"] == "dispatch"
     assert turn.payload.get("solo", False) is (humans == 1)
     assert turn.session_key == dispatch.session_key(CHAT)
+    if addressed and humans != 1:
+        turn.payload = {**turn.payload, "mentioned": True}
     relay = fake_relay.FakeRelay("dispatch_plan")
     ctx = build_ctx_for(db_engine, turn, relay)
     await ChatTaskHandler().run(ctx)
@@ -562,10 +566,11 @@ async def test_groups_with_several_people_still_reject_a_direct_reply(
 ):
     answer = plan(action="reply", text="不客气")
     _, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, answer, mode="on", humans=3
+        db_engine, db_session, monkeypatch, answer, mode="on", humans=3, addressed=False
     )
     assert stream.final_text == group_observe.NO_REPLY
-    assert decision.outcome == "dispatch_invalid"
+    # 没人 @ 它：只能补充已有的任务，其余决定一律当成不处理。
+    assert decision.outcome == "dispatch_none"
 
 
 @pytest.mark.parametrize(
@@ -1440,3 +1445,163 @@ async def test_others_talking_in_a_pinned_task_group_make_a_discussion_turn(
     assert "我觉得叫 B 更好" in chat.payload["work_note"]
     await db_session.refresh(goal)
     assert goal.principal_user_id == goal.requester_user_id
+
+
+async def test_nobody_mentioned_the_dispatcher_so_it_creates_nothing(
+    db_engine, db_session, monkeypatch
+):
+    """群里随口一句话（没人 @ 调度员）：判断模型觉得像在请人办事，调度员也不建任务、不出声。"""
+    answer = plan(
+        action="create",
+        reason="有人在说口径",
+        tasks=[{"title": "改口径", "assignee": "data_bot", "track": True}],
+    )
+    _, _, stream, decision, _, _ = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="on", humans=3, addressed=False
+    )
+    assert stream.final_text == group_observe.NO_REPLY
+    assert decision.outcome == "dispatch_none"
+    assert await db_session.scalar(select(WorkTask.id)) is None
+
+
+def test_unaddressed_rounds_may_still_add_to_an_existing_task():
+    parsed = dispatch.parse(
+        plan(action="append", task_code="T-1", note="再加个渠道维度"),
+        STAFF,
+        {"T-1"},
+        addressed=False,
+    )
+    assert parsed.action == "append"
+    for action in ("lead", "adopt", "clarify", "status", "stop"):
+        parsed = dispatch.parse(plan(action=action), STAFF, {"T-1"}, addressed=False)
+        assert parsed.action == "none"
+
+
+def test_stop_needs_a_known_task_and_a_mode():
+    parsed = dispatch.parse(plan(action="stop", task_code="T-1", mode="cancel"), STAFF, {"T-1"})
+    assert (parsed.action, parsed.task_code, parsed.mode) == ("stop", "T-1", "cancel")
+    with pytest.raises(ValueError, match="bad_stop"):
+        dispatch.parse(plan(action="stop", task_code="T-2", mode="cancel"), STAFF, {"T-1"})
+    with pytest.raises(ValueError, match="bad_stop"):
+        dispatch.parse(plan(action="stop", task_code="T-1", mode="later"), STAFF, {"T-1"})
+
+
+async def _asked_task(db_session, bot, owner, helper):
+    row = WorkTask(
+        title="查重复 lead",
+        status="waiting",
+        waiting_on={"kind": "task", "human_text": "等确认"},
+        platform="feishu",
+        chat_id=CHAT,
+        assignee_bot_id=helper.id,
+        requester_user_id=owner.id,
+        principal_user_id=owner.id,
+        dispatcher_bot_id=bot.id,
+        tracked=True,
+    )
+    db_session.add(row)
+    await db_session.flush()
+    row.root_id = row.id
+    question = WorkTask(
+        title="问：合不合并？",
+        status="todo",
+        platform="feishu",
+        chat_id=CHAT,
+        parent_id=row.id,
+        root_id=row.id,
+        assignee_user_id=owner.id,
+        requester_bot_id=helper.id,
+    )
+    db_session.add(question)
+    await db_session.flush()
+    return row, question
+
+
+async def _stop(db_session, bot, row, user, mode):
+    return await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="stop", task_code=row.code, mode=mode, reason="叫停"),
+        dispatcher=bot,
+        chat_id=CHAT,
+        event_id=None,
+        requester_id=user.id,
+        requester_name=user.display_name,
+        staff=[],
+        decision_id=None,
+        chat_task_id=1,
+        live=True,
+        requester_pid="u1",
+    )
+
+
+async def test_saying_terminate_cancels_the_task_and_its_open_questions(db_session):
+    """「终止这个任务」：调度员直接取消这件事和还在等人答的问题，不再交给员工。"""
+    from coreman.core.bus import tasks as bus
+
+    bot = await dispatcher_bot(db_session, mode="on")
+    helper = await another_bot(db_session, bot, "data_bot", "数据助手")
+    owner = await _person(db_session, "u1", "张三")
+    row, question = await _asked_task(db_session, bot, owner, helper)
+    turn = await bus.enqueue(
+        db_session,
+        bus.NewTask(
+            bot_id=helper.id,
+            kind="chat",
+            session_key=dispatch.work_session_key(row.code),
+            payload={"work_task_id": row.id},
+        ),
+    )
+    codes, line = await _stop(db_session, bot, row, owner, "cancel")
+    await db_session.commit()
+    for each in (row, question, turn):
+        await db_session.refresh(each)
+    assert codes == [row.code] and "已终止" in line
+    assert row.status == "cancelled" and question.status == "cancelled"
+    assert turn.cancel_requested_at is not None or turn.status == "cancelled"
+
+
+async def test_saying_pause_stops_without_handing_back_and_later_notes_do_not_wake_it(db_session):
+    bot = await dispatcher_bot(db_session, mode="on")
+    helper = await another_bot(db_session, bot, "data_bot", "数据助手")
+    owner = await _person(db_session, "u1", "张三")
+    row, _ = await _asked_task(db_session, bot, owner, helper)
+    _, line = await _stop(db_session, bot, row, owner, "pause")
+    await db_session.flush()
+    assert "已暂停" in line and dispatch.is_paused(row)
+    # 暂停着又补充一句：只记下，不叫醒员工（叫醒等于替人点了「继续推进」）。
+    await say(db_session, bot, "om9", "终止这个任务", user="u1")
+    from coreman.core.db.models import InboundEvent, Task
+
+    inbound = await db_session.scalar(
+        select(InboundEvent).where(InboundEvent.platform_msg_id == "om9")
+    )
+    _, line = await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="append", task_code=row.code, note="终止"),
+        dispatcher=bot,
+        chat_id=CHAT,
+        event_id=inbound.id,
+        requester_id=owner.id,
+        requester_name="张三",
+        staff=[],
+        decision_id=None,
+        chat_task_id=1,
+        live=True,
+        requester_pid="u1",
+    )
+    await db_session.commit()
+    assert "已暂停" in line and dispatch.is_paused(row)
+    woken = await db_session.scalar(
+        select(Task.id).where(Task.session_key == dispatch.work_session_key(row.code))
+    )
+    assert woken is None
+
+
+async def test_only_people_who_manage_the_task_can_stop_it(db_session):
+    bot = await dispatcher_bot(db_session, mode="on")
+    helper = await another_bot(db_session, bot, "data_bot", "数据助手")
+    owner = await _person(db_session, "u1", "张三")
+    other = await _person(db_session, "u2", "李四")
+    row, _ = await _asked_task(db_session, bot, owner, helper)
+    _, line = await _stop(db_session, bot, row, other, "cancel")
+    assert "只有" in line and row.status == "waiting"
