@@ -162,6 +162,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- When the only thing left is someone confirming in an approval system that has already notified them (for example a release gate's confirmation card in Tower), the executing employee waits for the approval result in the background instead of reporting itself stuck, and the dispatcher neither pulls that person into the task group nor asks them again with `ask_human`.
 - Development tasks led by the dispatcher follow a review-first flow. The dispatcher writes acceptance cases from the requirement before development and completes them from the developer's change summary (regression cases for affected flows, cases for the risks it names; expected results always follow the requirement). One task keeps one pull request per repository. Developers run only related checks while iterating, open the pull request as a draft with a change summary, and run the full checks once, right before marking it ready for review. A reviewer AI employee (not the author) pulls the commit from GitHub, reviews the code, starts a preview and runs the cases end to end; after merging it runs them again in the test environment before release is requested.
 - The merge card now needs the review report: `ask_human` asking for a merge must also give `report_url` and `report_commit`, the commit must be the pull request's current head when the platform can read it, and the card and the task page show a third button for the report. Merge cards sent before this change keep working.
 
