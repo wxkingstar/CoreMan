@@ -85,6 +85,12 @@ _LINKED = re.compile(r"\[(T-\d+)\]\([^)]*\)")
 _MISSING = re.compile(r"^(?:T-\d+\s*)?还缺[:：]\s*(.+)$")
 _PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
 PR_LIMIT = 5
+# 代表人固定的事里别人说的话（不是牵头的调度员）：只作信息，这一轮不以任何人的身份做事。
+SIDE_NOTE = (
+    "这一轮是群里别人（不是代表人）补充的话，只作信息：这一轮不以任何人的身份做事，"
+    "业务系统、MCP 都用不了。能直接回答的就回答；要动手的写清楚要做什么、请代表人确认，"
+    "他确认后会交回你。回复会发到群里，写成一两句人话。"
+)
 
 
 def code_of(session_key: str) -> str | None:
@@ -176,9 +182,18 @@ async def resolve(
         # 讨论汇总：这一轮不以任何人的身份做事（开轮时不签发令牌、不挂业务系统和 MCP），
         # 说话的是谁都交给调度员汇总。
         pass
-    elif speaker.user_id != principal_of(row) and speaker.user_id != acting_as(ctx):
-        # 和交出去时的代表人对不上（身份变了）：不替他办。答复后以答复人身份交回的除外。
-        reason = "代表人身份已变更，没有交给执行员工"
+    elif speaker.user_id != principal_of(row) and speaker.user_id is None:
+        reason = "认不出说话的人，没有交给执行员工"
+    elif (
+        speaker.user_id is not None
+        and speaker.user_id != principal_of(row)
+        and speaker.user_id != acting_as(ctx)
+    ):
+        # 排队之后代表人换了：后面别人的补充换了代表人，或调度员把代表人固定成了技术负责人。
+        # 话照样交给执行员工，不丢：
+        await _principal_changed(session, ctx, row, bot, speaker.user_id, speaker.display_name)
+        if allowed and speaker.user_id not in allowed and not discussing(ctx):
+            reason = "说话的人不在执行员工的可用名单里"
     elif allowed and speaker.user_id not in allowed:
         reason = "代表人不在执行员工的可用名单里"
     relay = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
@@ -202,6 +217,44 @@ async def resolve(
         message_type_of(parts),
     )
     return intake, relay, parts
+
+
+async def _principal_changed(
+    session: AsyncSession,
+    ctx: TaskContext,
+    row: WorkTask,
+    bot: Bot,
+    speaker_id: uuid.UUID,
+    speaker_name: str | None,
+) -> None:
+    """交出这一轮时说话的人是代表人，排队期间代表人换了。
+
+    代表人固定了（开发类任务群固定技术负责人）：按讨论交给执行员工——这一轮不以任何人的身份做事，
+    只汇总、回答，要动手的请技术负责人确认（和交出去时就固定了一样，见 dispatch.DISCUSSION）。
+    没固定（后面别人的补充把代表人换成了别人）：排队时是他叫的，这一轮仍以他的身份做，
+    代表人不动（下一轮以新代表人的身份做）。
+    """
+    who = speaker_name or "说话的人"
+    if row.principal_pinned:
+        patch = {"work_mode": DISCUSSION, "work_speakers": [str(speaker_id)]}
+        ctx.task.payload = {**ctx.task.payload, **patch}
+        turn = await tasks.get(session, ctx.task.id)
+        if turn is not None:
+            turn.payload = {**turn.payload, **patch}
+        principal = await session.get(User, principal_of(row)) if principal_of(row) else None
+        text = f"代表人已固定为{name_of(principal)}，{who}的话按讨论交给{bot.name}"
+    else:
+        text = f"代表人在排队期间换了，{who}的这条仍以{who}的身份交给{bot.name}"
+    session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="comment",
+            actor_type="system",
+            human_text=text,
+            agent_detail={"speaker": str(speaker_id), "principal": str(principal_of(row))},
+            chat_task_id=ctx.task.id,
+        )
+    )
 
 
 async def continued(
@@ -468,7 +521,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         else:
             lines.append(f"这一轮是补充：{extra}")
     if discussing(ctx):
-        lines.append(DISCUSSION_NOTE)
+        lines.append(DISCUSSION_NOTE if is_lead(row) else SIDE_NOTE)
     if ctx.task.payload.get("work_silent") and row.parent_id is None and progress.group_root(row):
         reply = (
             "怎么回复：这一轮是你等的事有了结果、接着往下安排，回复不会发到群里——"
