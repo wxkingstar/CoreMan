@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from starlette.middleware.gzip import GZipMiddleware
 
 from coreman import __version__
 from coreman.api.errors import install_error_handlers
@@ -130,6 +131,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     install_error_handlers(app)
+    # 工作任务详情等接口的 JSON 可达 1MB 以上且前端会轮询，不压缩时传输时间远大于处理时间。
+    # Starlette 只在请求声明支持 gzip 时压缩，并跳过 SSE、zip/gzip、图片、206 分段与已压缩的响应；
+    # 流式响应逐块 Z_SYNC_FLUSH，不会被攒着不发。
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
     app.include_router(alert_settings.router)
     app.include_router(health.router)
     app.include_router(docs_site.router)

@@ -441,6 +441,34 @@ describe('WorkTasksView', () => {
     }
   })
 
+  it('does not stack refreshes while a slow one is still in flight', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const full = await vi.mocked(workTasks.get)('T-7')
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+      await flushPromises()
+      vi.mocked(workTasks.get).mockClear()
+      let release: (v: typeof full) => void = () => {}
+      vi.mocked(workTasks.get).mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      // 慢网络：上一次还没回来，后面两个 15 秒都不再叠发。
+      vi.advanceTimersByTime(15_000)
+      vi.advanceTimersByTime(15_000)
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenCalledTimes(1)
+      release(full)
+      await flushPromises()
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenCalledTimes(2)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('gives AI a plain-text page with ?format=md', async () => {
     const router = makeRouter()
     await router.push('/work-tasks/T-7?format=md')

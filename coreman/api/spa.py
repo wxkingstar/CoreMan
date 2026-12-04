@@ -7,7 +7,6 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
-from starlette.middleware.gzip import GZipMiddleware
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 RESERVED_PREFIXES = ("api", "health", "callbacks", "metrics", "docs", "openapi.json")
@@ -41,9 +40,8 @@ def mount_spa(app: FastAPI, dist_dir: Path) -> None:
     index = dist_dir / "index.html"
     resolved_dist_dir = dist_dir.resolve()
     if (dist_dir / "assets").is_dir():
-        # 只压缩静态资源，不在全局加 GZipMiddleware：API 里有流式响应，整体压缩会被缓冲。
-        # 主 JS 未压缩约 1.4MB，gzip 后约 460KB；带宽小的链路上体积直接决定首屏时间。
-        assets = GZipMiddleware(StaticFiles(directory=dist_dir / "assets"), compresslevel=6)
+        # 压缩由 main.py 的全局 GZipMiddleware 负责。
+        assets = StaticFiles(directory=dist_dir / "assets")
         app.mount("/assets", _CacheControl(assets, ASSETS_CACHE_CONTROL), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
