@@ -170,6 +170,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+- The "Feishu app is missing scopes" card is sent only to the owner of the Feishu app (whoever scanned to create it, or the employee's creator). Feishu's confirm page accepts only the app owner, so other admins who clicked "去飞书确认" saw "该应用不存在". Clicking a card sent earlier as a non-owner now says the owner has to do it instead of starting a scan.
 - An AI employee no longer replies twice to a group message a work task is based on when nobody edited it. Feishu marks a rich-text message with images as updated about 0.1 s after it is sent; the edit check took that for an edit, and the text it read back (mentions as names, no image placeholders) never matched the stored text, so the message was handed back to the employee a second time. An update within 5 s of sending no longer counts as an edit, and the comparison ignores mentions, image and file placeholders and whitespace (so an edit that only adds an @ does not count either). An edit that changes the words still goes back as before.
 - A file an AI employee links by a bare or relative name after `cd`-ing into a subfolder (`[图](发图测试.png)` after `cd .mockups`) is sent: the platform now matches the link against the absolute paths the model read or wrote this turn (Read / Write / Edit) before falling back to the working directory. The absolute-path prompt alone was not enough: in a live test on 2026-12-03 the model still linked the bare file name.
 

@@ -1,12 +1,14 @@
 """Admins chatting privately with their own AI employee get a card to top up missing app scopes."""
 
 import json
+import uuid
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 from sqlalchemy import select
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
-from coreman.core.db.models import AuditLog, BotMember, FeishuAppRegistration, OutboxItem
+from coreman.core.db.models import AuditLog, BotMember, FeishuAppRegistration, OutboxItem, User
 from coreman.core.feishu_apps import registration, scope_prompt
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from tests.api.test_feishu_app_registrations import URL, FakeFeishu
@@ -34,11 +36,31 @@ def _fake_scan(monkeypatch) -> FakeFeishu:
     return fake
 
 
+def _owns_app(db_session, bot, user):
+    """user is an admin of the bot and scanned to create its Feishu app (the app owner)."""
+    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    db_session.add(
+        FeishuAppRegistration(
+            id=uuid.uuid4(),
+            user_id=user.id,
+            bot_id=bot.id,
+            purpose="create",
+            status="consumed",
+            expires_at=datetime.now(UTC),
+            app_id="cli_test",
+        )
+    )
+
+
 async def _admin_setup(db_session, app):
     bot, user, task = await setup(db_session, app)
-    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    _owns_app(db_session, bot, user)
     await db_session.commit()
     return bot, user, task
+
+
+def _updates():
+    return select(FeishuAppRegistration).where(FeishuAppRegistration.purpose == "update")
 
 
 async def _outbox(db_session, kind):
@@ -98,7 +120,7 @@ async def test_no_card_for_strangers_or_a_complete_app(app, db_session, monkeypa
     assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
     assert calls == []  # not an admin: never asks Feishu
 
-    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    _owns_app(db_session, bot, user)
     await db_session.flush()
     _app_lacks(monkeypatch, [])
     assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
@@ -131,7 +153,7 @@ async def test_a_private_chat_turn_offers_the_card_only_to_admins(app, db_sessio
     await handler._offer_app_scopes(ctx, intake())
     assert logs == []
 
-    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    _owns_app(db_session, bot, user)
     await db_session.commit()
     await handler._offer_app_scopes(ctx, intake("group"))
     ctx.task.payload = {"origin": "observe"}
@@ -159,7 +181,7 @@ async def test_clicking_starts_a_scan_and_shows_the_feishu_link(app, db_session,
     await db_session.commit()
     assert out == "feishu_app_scopes_started"
     assert fake.begins[0]["app_id"] == "cli_test"
-    row = (await db_session.scalars(select(FeishuAppRegistration))).one()
+    row = (await db_session.scalars(_updates())).one()
     assert row.purpose == "update" and row.user_id == user.id and row.bot_id == bot.id
     assert row.notify_card == {
         "chat_id": "oc_private",
@@ -177,6 +199,41 @@ async def test_clicking_starts_a_scan_and_shows_the_feishu_link(app, db_session,
     assert audit.actor_id == user.id
 
 
+async def test_admins_who_do_not_own_the_feishu_app_get_no_card(app, db_session, monkeypatch):
+    # Feishu's confirm page only accepts the app owner; anyone else sees "该应用不存在".
+    bot, user, task = await setup(db_session, app)
+    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    await db_session.commit()
+    calls = _app_lacks(monkeypatch, MISSING)
+    fake = _fake_scan(monkeypatch)
+    cipher = app.state.cipher
+
+    assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
+    assert calls == [] and await _outbox(db_session, "send") == []
+
+    # a card sent before this fix: clicking explains who can do it instead of a dead link
+    out = await scope_prompt.handle(db_session, cipher, bot, _click(), _action(task))
+    assert out == "feishu_app_scopes_not_owner" and fake.begins == []
+    [update] = await _outbox(db_session, "card_update")
+    text = json.dumps(update.payload["card"], ensure_ascii=False)
+    assert "所有者" in text and "去飞书确认" not in text
+
+
+async def test_the_bot_creator_counts_as_the_app_owner(app, db_session, monkeypatch):
+    bot, user, task = await setup(db_session, app)
+    bot.created_by = user.id
+    # scanned under another CoreMan account (e.g. the bootstrap admin) by the same Feishu user
+    early = User(login_name="early-admin", display_name="引导管理员", source="bootstrap")
+    db_session.add(early)
+    await db_session.flush()
+    _owns_app(db_session, bot, early)
+    await db_session.commit()
+    _app_lacks(monkeypatch, MISSING)
+    assert await scope_prompt.offer(
+        db_session, app.state.cipher, bot, user.id, "oc_private", task.id
+    )
+
+
 async def test_clicking_after_someone_else_fixed_it_starts_nothing(app, db_session, monkeypatch):
     bot, _, task = await _admin_setup(db_session, app)
     _app_lacks(monkeypatch, [])
@@ -192,7 +249,7 @@ async def _started(db_session, app, monkeypatch):
     _app_lacks(monkeypatch, MISSING)
     fake = _fake_scan(monkeypatch)
     await scope_prompt.handle(db_session, app.state.cipher, bot, _click(), _action(task))
-    row = (await db_session.scalars(select(FeishuAppRegistration))).one()
+    row = (await db_session.scalars(_updates())).one()
     row.next_poll_at = None
     await db_session.commit()
     return bot, user, task, fake, row
