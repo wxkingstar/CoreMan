@@ -715,3 +715,20 @@ def test_a_fifo_memory_file_never_hangs_deploy_or_collect(agent):
     error = finishes(lambda: agent.deploy_memory([row], 2), fifo)
     assert isinstance(error, agent_module.OperationError)
     assert finishes(lambda: agent.collect_memory(str(bot)), fifo) is None
+
+
+def test_ping_reports_package_digest_and_cli_commands(agent, tmp_path, monkeypatch):
+    manifest = tmp_path / "SOURCE-MANIFEST.json"
+    monkeypatch.setattr(agent_module, "SOURCE_MANIFEST", manifest)
+    bin_dir = tmp_path / "cli-bin"
+    bin_dir.mkdir()
+    monkeypatch.setenv("PATH", str(bin_dir))
+    pong = agent.dispatch({"type": "ping"})
+    assert pong["source_digest"] is None and pong["cli_commands"] == []
+
+    manifest.write_text(json.dumps({"source_digest": "abc123", "files": {}}))
+    command = bin_dir / "coreman-worktree"
+    command.write_text("#!/bin/sh\n")
+    command.chmod(0o700)
+    pong = agent.dispatch({"type": "ping"})
+    assert pong["source_digest"] == "abc123" and pong["cli_commands"] == ["coreman-worktree"]
