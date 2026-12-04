@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.bus.leases import STALE_AFTER_SECONDS
 from coreman.core.db.models import ProcessInstance
 
 
@@ -56,6 +57,19 @@ async def heartbeat(session: AsyncSession, instance_id: str, running: int) -> bo
         )
     ).first()
     return bool(row and row[0] is not None)
+
+
+async def live_peers(session: AsyncSession, service: str, instance_id: str) -> int:
+    """同一服务里除本实例外、心跳没过期且没在排空的实例有几个（能接手本实例的连接）。"""
+    stale = func.now() - text(f"interval '{STALE_AFTER_SECONDS} seconds'")
+    stmt = select(func.count()).where(
+        ProcessInstance.service == service,
+        ProcessInstance.id != instance_id,
+        ProcessInstance.stopped_at.is_(None),
+        ProcessInstance.drain_requested_at.is_(None),
+        ProcessInstance.heartbeat_at >= stale,
+    )
+    return int((await session.execute(stmt)).scalar_one())
 
 
 async def mark_stopped(session: AsyncSession, instance_id: str) -> None:

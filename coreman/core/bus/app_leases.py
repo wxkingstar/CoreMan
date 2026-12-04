@@ -23,9 +23,10 @@ _ACQUIRE_SQL = text(
 UPDATE app_leases SET holder_instance=:me, generation=generation+1,
                       acquired_at=now(), heartbeat_at=now(),
                       drain_requested_by=NULL, drain_requested_at=NULL, released_at=NULL,
-                      connection_state='connecting'
+                      handoff_requested_at=NULL, connection_state='connecting'
 WHERE app_id=:app_id
-  AND (holder_instance IS NULL OR heartbeat_at < now() - make_interval(secs => :stale))
+  AND (holder_instance IS NULL OR heartbeat_at < now() - make_interval(secs => :stale)
+       OR (handoff_requested_at IS NOT NULL AND holder_instance <> :me))
 RETURNING generation
 """
 )
@@ -57,7 +58,9 @@ async def acquirable(session: AsyncSession) -> list[uuid.UUID]:
         .join(PlatformApp, PlatformApp.id == AppLease.app_id)
         .where(
             _serviceable(),
-            (AppLease.holder_instance.is_(None)) | (AppLease.heartbeat_at < stale),
+            (AppLease.holder_instance.is_(None))
+            | (AppLease.heartbeat_at < stale)
+            | AppLease.handoff_requested_at.is_not(None),
         )
         .order_by(AppLease.app_id)
     )
@@ -110,6 +113,7 @@ async def release(
             connection_state=state,
             drain_requested_by=None,
             drain_requested_at=None,
+            handoff_requested_at=None,
         )
     )
 
@@ -121,6 +125,28 @@ async def set_state(session: AsyncSession, key: uuid.UUID, state: str, *, instan
         .where(AppLease.app_id == key, AppLease.holder_instance == instance_id)
         .values(connection_state=state)
     )
+
+
+async def request_handoff(session: AsyncSession, instance_id: str) -> int:
+    """同 `leases.request_handoff`：本实例要停机，请别的网关先连上再接手。"""
+    rows = (
+        await session.execute(
+            update(AppLease)
+            .where(AppLease.holder_instance == instance_id)
+            .values(handoff_requested_at=func.now())
+            .returning(AppLease.app_id)
+        )
+    ).all()
+    return len(rows)
+
+
+async def standing(session: AsyncSession, keys: Sequence[uuid.UUID]) -> dict[uuid.UUID, AppLease]:
+    """同 `leases.standing`，键是 platform_apps.id。"""
+    if not keys:
+        return {}
+    stmt = select(AppLease).where(AppLease.app_id.in_(list(keys)))
+    rows = (await session.execute(stmt, execution_options={"populate_existing": True})).scalars()
+    return {row.app_id: row for row in rows}
 
 
 async def held_by(session: AsyncSession, instance_id: str) -> list[AppLease]:

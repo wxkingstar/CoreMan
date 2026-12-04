@@ -6,12 +6,17 @@
 | --- | --- | --- | --- |
 | `lease_connected()` | 每轮 | 持有 runner 的 bot | 有子进程记录的 bot |
 | `lease_connect(bot_id, generation)` | 刚认领到租约 | 解密凭证、起 WS | 起 SDK 子进程 |
-| `lease_orphaned(bot_id)` | 租约已不在本实例名下 | 断 WS（不释放） | 停子进程（不释放） |
+| `lease_orphaned(bot_id)` | 租约归了别人（见下文先连后断） | 断 WS（不释放） | 停子进程（不释放） |
 | `lease_drain(bot_id)` | 停用 / 被要求排空 | 排空流、断 WS、按代次释放 | 停子进程、按代次释放 |
 | `lease_maintain(leases)` | 每轮，对仍在服务的租约 | 无 | 凭证变更重启、崩溃退避重启 |
 
 规则只在这里写一份：先续心跳再干活；实例排空时不认领；冷却中的 bot 不认领；持有租约却
 没有连接（启动失败、竞态）就交回去；排空中的 bot 由 `lease_drain` 自己按代次交还，扫描不碰。
+
+先连后断（`await_successor`，飞书用）：飞书一个应用允许同时开多条长连接、每个事件只推给其中
+一条，入站又按消息 id 去重，所以租约换了实例之后，上一任的连接留到接手方连上（`subscribed`）
+再断，中间没有收不到事件的空档。停机的实例先 `request_handoff`，请活着的别的实例认领。企微新连接
+会把旧连接踢掉，不走这一套。
 
 租约放在哪张表由 `store` 决定：默认是按 bot 的 `bot_leases`（`BotLeases`），飞书网关另有一个
 扫描器用 `core.bus.app_leases`（个人助理应用，一个应用一条连接）。钩子里的 `bot_id` 在后一种
@@ -29,6 +34,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.bus import leases
 from coreman.core.logging import get_logger
+
+# 先连后断时，上一任的连接最多等接手方这么久：接手方一直没连上也得断（它的子进程会自己退避重连）。
+SUCCESSOR_WAIT_SECONDS = 30.0
 
 
 class LeaseHooks(Protocol):
@@ -79,6 +87,12 @@ class LeaseStore(Protocol):
         self, session: AsyncSession, keys: Sequence[uuid.UUID]
     ) -> set[uuid.UUID]: ...
 
+    async def request_handoff(self, session: AsyncSession, instance_id: str) -> int: ...
+
+    async def standing(self, session: AsyncSession, keys: Sequence[uuid.UUID]) -> dict[Any, Any]:
+        """这些键的租约行（带 `holder_instance`、`connection_state`）。"""
+        ...
+
 
 class BotLeases:
     """按 bot 的租约（`bot_leases`）：把 `core.bus.leases` 包成 `LeaseStore`。"""
@@ -116,6 +130,12 @@ class BotLeases:
     ) -> set[uuid.UUID]:
         return await leases.disabled_among(session, keys)
 
+    async def request_handoff(self, session: AsyncSession, instance_id: str) -> int:
+        return await leases.request_handoff(session, instance_id)
+
+    async def standing(self, session: AsyncSession, keys: Sequence[uuid.UUID]) -> dict[Any, Any]:
+        return await leases.standing(session, keys)
+
 
 class LeaseCoordinator:
     """一个网关实例的租约扫描器。
@@ -134,6 +154,7 @@ class LeaseCoordinator:
         hooks: LeaseHooks,
         heartbeat: bool = True,
         store: LeaseStore | None = None,
+        await_successor: bool = False,
     ) -> None:
         self.platform = platform
         # 每次现取：进程的实例 id 允许在构造之后才定下来（运维脚本、演练用例会改写它）。
@@ -145,6 +166,9 @@ class LeaseCoordinator:
         self.draining = False
         self.busy: set[uuid.UUID] = set()
         self._cooldown: dict[uuid.UUID, float] = {}
+        self.await_successor = await_successor
+        # 租约已经交出去、连接还留着的 bot：从哪一刻起算等接手方。
+        self._orphaned_since: dict[uuid.UUID, float] = {}
         self._log = get_logger(__name__).bind(platform=platform)
 
     @property
@@ -173,7 +197,8 @@ class LeaseCoordinator:
             disabled = await self.store.disabled_among(session, [x.key for x in held])
             await session.commit()
         held_ids = {lease.key for lease in held}
-        for bot_id in [b for b in self.hooks.lease_connected() if b not in held_ids]:
+        orphans = [b for b in self.hooks.lease_connected() if b not in held_ids]
+        for bot_id in await self._orphans_to_cut(orphans):
             await self.hooks.lease_orphaned(bot_id)
         serving: list[Any] = []
         for lease in held:
@@ -208,6 +233,39 @@ class LeaseCoordinator:
             await self.hooks.lease_drain(bot_id)
         finally:
             self.busy.discard(bot_id)
+
+    async def request_handoff(self) -> int:
+        """本实例要停机：请活着的别的实例先连上再接手；返回标了几条租约。"""
+        async with self.factory() as session:
+            count = await self.store.request_handoff(session, self.instance_id)
+            await session.commit()
+        return count
+
+    async def _orphans_to_cut(self, orphans: list[uuid.UUID]) -> list[uuid.UUID]:
+        """这一轮该断开的孤儿连接。
+
+        不等接手方时全部断开（原来的规则）。等接手方时，接手方已经连上（`subscribed`）、租约没人
+        持有（交回去了，没人会来接这条连接），或者等满 `SUCCESSOR_WAIT_SECONDS` 才断。
+        """
+        now = time.monotonic()
+        self._orphaned_since = {b: t for b, t in self._orphaned_since.items() if b in orphans}
+        if not self.await_successor or not orphans:
+            return orphans
+        async with self.factory() as session:
+            rows = await self.store.standing(session, orphans)
+            await session.commit()
+        cut: list[uuid.UUID] = []
+        for bot_id in orphans:
+            since = self._orphaned_since.setdefault(bot_id, now)
+            row = rows.get(bot_id)
+            if (
+                row is None
+                or row.holder_instance is None
+                or row.connection_state == "subscribed"
+                or now - since >= SUCCESSOR_WAIT_SECONDS
+            ):
+                cut.append(bot_id)
+        return cut
 
     async def release(
         self, bot_id: uuid.UUID, generation: int, *, state: str = "disconnected"
