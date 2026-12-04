@@ -65,6 +65,19 @@ const segments = computed(() => [
   ...view.value.doing.map(step => (step.kind === 'waiting_human' ? 'waiting' : 'doing')),
   ...view.value.plan.map(() => 'todo'),
 ])
+/** 步数多时一步一格挤不下（格子加间隔会撑出去压住右边的计数），同类相邻的合成一段、按步数占宽。 */
+const DENSE_STEPS = 24
+const bars = computed(() => {
+  const list = segments.value
+  if (list.length <= DENSE_STEPS) return list.map(kind => ({ kind, n: 1 }))
+  const runs: { kind: string; n: number }[] = []
+  for (const kind of list) {
+    const last = runs[runs.length - 1]
+    if (last && last.kind === kind) last.n += 1
+    else runs.push({ kind, n: 1 })
+  }
+  return runs
+})
 const segmentsLabel = computed(() => t('workTasks.overview.segments', {
   done: view.value.steps_done, doing: view.value.doing.length, todo: view.value.plan.length,
 }))
@@ -156,10 +169,11 @@ async function copyDrive(): Promise<void> {
           :aria-label="segmentsLabel"
           :title="segmentsLabel"
         ><span
-          v-for="(kind, index) in segments"
+          v-for="(bar, index) in bars"
           :key="index"
           class="segment"
-          :class="kind"
+          :class="bar.kind"
+          :style="bar.n > 1 ? { flexGrow: bar.n } : undefined"
         /></span>
         <span
           class="count"
@@ -585,7 +599,7 @@ async function copyDrive(): Promise<void> {
 .sub, .count, .note, .c-side, .who { color: var(--el-text-color-secondary); font-size: 13px; }
 
 .headline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
-.segments { display: flex; gap: 3px; flex: 1 1 120px; max-width: 260px; }
+.segments { display: flex; gap: 3px; flex: 1 1 120px; min-width: 0; max-width: 260px; overflow: hidden; }
 .segment { flex: 1 1 0; min-width: 2px; height: 8px; border-radius: 2px; background: var(--el-border-color); }
 .segment.done { background: var(--el-color-primary); }
 .segment.doing { background: var(--el-color-primary-light-5); }

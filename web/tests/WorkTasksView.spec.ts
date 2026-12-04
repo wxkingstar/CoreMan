@@ -363,6 +363,28 @@ describe('WorkTasksView', () => {
     expect(wrapper.find('[data-test="overview-latest"]').exists()).toBe(false)
   })
 
+  // 步数多时一步一格会撑出去压住右边的「做完 x / 共 y 步」：同类相邻的合成一段，按步数占宽。
+  it('merges progress segments into proportional runs when there are many steps', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...full,
+      overview: {
+        ...full.overview, steps_done: 72, steps_total: 80,
+        doing: [{ ...full.overview.doing[0], kind: 'waiting_human' }],
+        plan: Array.from({ length: 7 }, (_, i) => `第 ${i + 1} 步`),
+      },
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const bars = wrapper.findAll('[data-test="work-task-overview"] .segment')
+    expect(bars.map(el => el.classes().filter(c => c !== 'segment')[0])).toEqual(['done', 'waiting', 'todo'])
+    expect((bars[0].element as HTMLElement).style.flexGrow).toBe('72')
+    expect((bars[2].element as HTMLElement).style.flexGrow).toBe('7')
+    wrapper.unmount()
+  })
+
   it('starts a new task for an AI employee right away unless told to leave it', async () => {
     const created = await vi.mocked(workTasks.get)('T-7')
     vi.mocked(workTasks.create).mockResolvedValue({ ...created, start_error: '请他先私聊「数据助手」一次' } as never)
