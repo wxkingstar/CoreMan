@@ -8,8 +8,8 @@ it. Older gateways never set it and ignore it, so the column can land before or 
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0189"
-down_revision = "0188"
+revision = "0190"
+down_revision = "0189"
 branch_labels = None
 depends_on = None
 
