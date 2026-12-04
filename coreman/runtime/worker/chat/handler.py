@@ -84,7 +84,7 @@ class ChatTaskHandler(
             await offer
 
     async def _offer_app_scopes(self, ctx: TaskContext, intake: Intake) -> None:
-        """员工的管理员在私聊里说话、它的飞书应用又缺权限：发一张补齐卡片。出错不影响这一轮。"""
+        """员工的创建者在私聊里说话、它的飞书应用又缺权限：发一张补齐卡片。出错不影响这一轮。"""
         if (
             intake.bot.platform != "feishu"
             or intake.chat_type != "single"
