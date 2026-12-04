@@ -39,9 +39,6 @@ def gateway(db_engine: AsyncEngine, app_id: uuid.UUID) -> AssistantInbound:
         transport=httpx.MockTransport(lambda request: httpx.Response(500)),
     )
 
-    async def no_fence() -> None:
-        return None
-
     return AssistantInbound(
         factory=make_session_factory(db_engine),
         client=FeishuClient(APP_ID, "synthetic", http=http),
@@ -50,7 +47,6 @@ def gateway(db_engine: AsyncEngine, app_id: uuid.UUID) -> AssistantInbound:
         instance_id="gw-a",
         generation=1,
         cipher=CIPHER,
-        fence=no_fence,
     )
 
 

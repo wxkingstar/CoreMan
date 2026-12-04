@@ -99,6 +99,8 @@ class BotLease(Base):
     heartbeat_at: Mapped[datetime | None] = _ts()
     drain_requested_by: Mapped[str | None] = mapped_column(Text)
     drain_requested_at: Mapped[datetime | None] = _ts()
+    # 持有者要停机、请别的网关先连上再接手：有它时心跳没过期也能被别的实例认领。
+    handoff_requested_at: Mapped[datetime | None] = _ts()
     released_at: Mapped[datetime | None] = _ts()
     connection_state: Mapped[str] = mapped_column(Text, server_default=text("'disconnected'"))
 
@@ -126,6 +128,8 @@ class AppLease(Base):
     heartbeat_at: Mapped[datetime | None] = _ts()
     drain_requested_by: Mapped[str | None] = mapped_column(Text)
     drain_requested_at: Mapped[datetime | None] = _ts()
+    # 持有者要停机、请别的网关先连上再接手：有它时心跳没过期也能被别的实例认领。
+    handoff_requested_at: Mapped[datetime | None] = _ts()
     released_at: Mapped[datetime | None] = _ts()
     connection_state: Mapped[str] = mapped_column(Text, server_default=text("'disconnected'"))
 

@@ -12,9 +12,10 @@ from sqlalchemy import select
 
 from coreman.core.assistants import keys, sealed
 from coreman.core.assistants.records import new_assistant_bot
-from coreman.core.bus import outbox
+from coreman.core.bus import instances, outbox
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
+    AppLease,
     Bot,
     InboundEvent,
     PlatformApp,
@@ -30,7 +31,6 @@ from coreman.runtime.gateway_feishu.assistant_inbound import AssistantInbound
 from coreman.runtime.gateway_feishu.child import BotInfo
 from coreman.runtime.gateway_feishu.inbound import normalize_event
 from coreman.runtime.gateway_feishu.reply_buttons import admit
-from coreman.runtime.gateway_feishu.transport import LeaseLost
 from tests.integration.assistant_helpers import raw as raw_sql
 
 pytestmark = pytest.mark.usefixtures("assistant_master")
@@ -70,7 +70,7 @@ async def _seed(session):
     return app, zhang, li, wang, bots
 
 
-def _inbound(db_engine, app, calls, *, fence=None, leave_code=0):
+def _inbound(db_engine, app, calls, *, leave_code=0):
     def handler(request):
         if request.url.path.endswith("/tenant_access_token/internal"):
             return httpx.Response(200, json={"code": 0, "tenant_access_token": "t", "expire": 7200})
@@ -83,9 +83,6 @@ def _inbound(db_engine, app, calls, *, fence=None, leave_code=0):
         base_url="https://open.feishu.cn", transport=httpx.MockTransport(handler)
     )
 
-    async def no_fence():
-        return None
-
     inbound = AssistantInbound(
         factory=make_session_factory(db_engine),
         client=FeishuClient(APP, "synthetic", http=http),
@@ -94,7 +91,6 @@ def _inbound(db_engine, app, calls, *, fence=None, leave_code=0):
         instance_id="gw-a",
         generation=1,
         cipher=Cipher(b"\x05" * 32),
-        fence=fence or no_fence,
     )
     missing = []
 
@@ -373,20 +369,22 @@ async def test_standard_bot_click_still_depends_on_the_private_chat_record(db_se
     assert event.chat_type == "group" and event.reply_context["chat_type"] == "group"
 
 
-async def test_lost_lease_refuses_the_event(db_session, db_engine):
-    app, *_ = await _seed(db_session)
-
-    async def lost():
-        raise LeaseLost
-
-    inbound, http, _ = _inbound(db_engine, app, [], fence=lost)
+async def test_event_is_kept_after_the_app_lease_moved(db_session, db_engine):
+    """交接时上一任的连接还会收到事件：照收不误（按消息 id 去重），拒收的话飞书要几分钟后才重推。"""
+    app, zhang, _, _, bots = await _seed(db_session)
+    await instances.register(
+        db_session, instance_id="gw-b", service="gateway-feishu", version="t", capacity=None
+    )
+    db_session.add(AppLease(app_id=app.id, holder_instance="gw-b", generation=2))
+    await db_session.commit()
+    inbound, http, _ = _inbound(db_engine, app, [])  # 本连接是 gw-a 第 1 代
     try:
-        with pytest.raises(LeaseLost):
-            await inbound.accept(message("u_zhang", "om1"))
+        assert await inbound.accept(message("u_zhang", "om1")) is None
     finally:
         await inbound.aclose()
         await http.aclose()
-    assert (await db_session.scalars(select(InboundEvent))).all() == []
+    events = (await db_session.scalars(select(InboundEvent))).all()
+    assert [(e.bot_id, e.platform_msg_id) for e in events] == [(bots[zhang.id].id, "om1")]
 
 
 def test_hook_signature_is_stable_for_the_provisioning_plan():

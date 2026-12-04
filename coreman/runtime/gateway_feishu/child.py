@@ -52,6 +52,48 @@ POOL_SIZE, MAX_OVERFLOW = 1, 1
 IDLE_POLL_SECONDS = 3.0
 ERROR_BACKOFF_SECONDS = 5.0
 WAKE_CHANNELS = ("stream_updated", "outbox_added")
+# 应用独占锁：同一个飞书应用只许一个机器人（或一个助理应用连接）连。交接时上一任要到它下一轮
+# 发现租约没了才交出锁（最多一个兜底轮询），接手方等这么久再认定被别的机器人占着。
+APP_LOCK_WAIT_SECONDS = 30.0
+APP_LOCK_POLL_SECONDS = 0.5
+# 租约交出去之后连接最多留这么久：正常由 supervisor 在接手方连上后停掉本进程，这里只是兜底。
+LINGER_SECONDS = 60.0
+_APP_LOCK = text("SELECT pg_try_advisory_lock(hashtextextended(:key,0))")
+_APP_UNLOCK = text("SELECT pg_advisory_unlock(hashtextextended(:key,0))")
+
+
+def app_lock_key(feishu_app_id: str) -> str:
+    return f"feishu-app-connection:{feishu_app_id}"
+
+
+async def take_app_lock(
+    guard: AsyncConnection,
+    feishu_app_id: str,
+    *,
+    wait: float = APP_LOCK_WAIT_SECONDS,
+    poll: float = APP_LOCK_POLL_SECONDS,
+) -> bool:
+    """拿应用独占锁；拿不到就等上一任交出来（交接），等满 `wait` 秒还拿不到返回 False。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + wait
+    while True:
+        if await guard.scalar(_APP_LOCK, {"key": app_lock_key(feishu_app_id)}):
+            return True
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(poll)
+
+
+async def give_up_app_lock(guard: AsyncConnection, feishu_app_id: str) -> None:
+    await guard.scalar(_APP_UNLOCK, {"key": app_lock_key(feishu_app_id)})
+
+
+async def linger(stop: asyncio.Event, supervisor: Any, seconds: float = LINGER_SECONDS) -> None:
+    """租约交出去之后：长连接留着继续收事件，直到被停掉、supervisor 没了或到点。"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    while not stop.is_set() and supervisor.is_alive() and loop.time() < deadline:
+        await _sleep_unless_stopped(stop, 1.0)
 
 
 async def wait_for_notice(
@@ -141,11 +183,7 @@ async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> Non
             )
         app_id, secret = credentials["app_id"], credentials["app_secret"]
         app_guard = await guard_engine.connect()
-        exclusive = await app_guard.scalar(
-            text("SELECT pg_try_advisory_lock(hashtextextended(:key,0))"),
-            {"key": f"feishu-app-connection:{app_id}"},
-        )
-        if not exclusive:
+        if not await take_app_lock(app_guard, app_id):
             raise RuntimeError("application already connected by another bot")
         client = FeishuClient(app_id, secret)
         transport = FeishuTransport(
@@ -161,8 +199,12 @@ async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> Non
 
         cipher = cfg.build_cipher()
 
+        # 租约已经交给别的网关：不再发送，长连接留着收事件（见 `linger`）。
+        handed_over = False
+
         async def accept(raw: dict[str, Any]) -> Outcome | None:
-            await transport.fence()
+            # 入站不查租约围栏：落库按消息 id 去重，交接时新旧两条连接谁收到都一样。拒收的话飞书
+            # 要过几分钟才重推，用户就会看到「发了没反应、过一会又回」。
             assert channel is not None
             identity = channel.bot_identity
             bot_open_id = str(identity.open_id if identity else "")
@@ -189,6 +231,7 @@ async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> Non
                 await session.commit()
             if (
                 info.dispatch_live
+                and not handed_over
                 and message.kind == "message"
                 and message.chat_type == "group"
                 and message.sender.sender_type != "bot"
@@ -227,7 +270,13 @@ async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> Non
                 transport.bot_name = current.name
                 more = await transport.round()  # 租约围栏在这一轮开头查一次
             except LeaseLost:
-                raise
+                # 交接或被接管：出站锁与应用独占锁交给接手方，连接留到它连上。
+                log.info("feishu_child_lease_lost")
+                handed_over = True
+                await transport.release()
+                await give_up_app_lock(app_guard, app_id)
+                await linger(stop, supervisor)
+                break
             except FeishuError as exc:
                 log.warning("feishu_delivery_failed", code=exc.code)
                 await _sleep_unless_stopped(stop, ERROR_BACKOFF_SECONDS)
