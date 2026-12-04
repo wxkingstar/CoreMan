@@ -18,7 +18,7 @@ from coreman.core.api_tasks import WORK_SYNTHETIC_PREFIX
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.assistants import sealed
 from coreman.core.bus import outbox, tasks
-from coreman.core.chat.dispatch import work_session_key
+from coreman.core.chat.dispatch import is_lead, work_session_key
 from coreman.core.db.models import (
     Bot,
     InboundEvent,
@@ -74,7 +74,7 @@ async def start(
     elif not (
         (row.status == "todo" and row.claimed_at is None)
         or service.restartable(row)
-        or (wake and service.waiting_for_children(row))
+        or (wake and (service.waiting_for_children(row) or busy_lead(row)))
     ):
         raise WorkTaskError(409, f"{row.code} 已经开工或已结束，不用再领取")
     if row.principal_user_id is None:
@@ -388,14 +388,30 @@ async def answer(
         await resume(session, row, user, result.resume_note)
 
 
+def busy_lead(row: WorkTask) -> bool:
+    """牵头的调度员这一轮正在做或刚排上：顶层的事标着进行中，或在排队等它开始。"""
+    return (
+        is_lead(row)
+        and row.parent_id is None
+        and (
+            row.status == "in_progress"
+            or (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "queue")
+        )
+    )
+
+
 async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) -> bool:
     """AI 员工卡住了等人：人处理好、补了话（评论、回答卡片），交回它接着做，以这个人的身份做。
 
-    它在等子任务时，能管这件事的人补的话也交回它（任务照旧等子任务，等不等由它定）。
+    它在等子任务时，能管这件事的人补的话也交回它（任务照旧等子任务，等不等由它定）；牵头的
+    调度员正在做或刚排上时也一样，排在那一轮后面。
     交不回去（例如没私聊过它）：话照样记下，任务仍等人，页面提示怎么叫它接着做。
     返回交回了没有。
     """
-    if row.assignee_bot_id is None or not service.wakeable(row, user):
+    # 牵头的调度员这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，
+    # 和群里的补充一样，不等它这一轮停下来。
+    busy = busy_lead(row) and service.can_manage(row, user)
+    if row.assignee_bot_id is None or not (service.wakeable(row, user) or busy):
         return False
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
@@ -403,6 +419,12 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
     wake = service.waiting_for_children(row)
     if wake:
         note = await waiting_note(session, row, f"{name_of(user)}补充：{note}")
+    elif busy:
+        note = (
+            f"{name_of(user)}在任务页补充：{note}\n"
+            "（你上一轮正在做或刚排上时补的，那一轮看不到这句；按它调整接下来的安排。）"
+        )
+    wake = wake or busy
     # 改在保存点外面、失败时自己改回：保存点回滚会让改过的行过期，之后再读要重新加载。
     before = row.principal_user_id
     service.drive(row, user.id)
