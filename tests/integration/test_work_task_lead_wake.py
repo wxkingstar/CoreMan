@@ -151,3 +151,26 @@ async def test_wake_at_is_only_for_the_lead(db_session, monkeypatch: pytest.Monk
     at = (utcnow() + timedelta(hours=1)).isoformat()
     result = await _use(db_session, child, staff[0], turn, "wait_for", {"wake_at": at})
     assert result["error"] == "invalid_arguments"
+
+
+async def test_comment_reaches_the_lead_while_its_turn_is_running(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """调度员这一轮正在做：能管这件事的人在任务页补的话排在这一轮后面交给它，和群里补充一样。"""
+    lead, _, alice, bob, _, _, _, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+    before = await _last_turn(db_session, row)
+
+    assert not await execute.resume(db_session, row, carol, "随便说一句")
+    assert (await _last_turn(db_session, row)).id == before.id
+
+    assert await execute.resume(db_session, row, bob, "验收口径改成按天")
+    await db_session.commit()
+    woke = await _last_turn(db_session, row)
+    assert woke.id != before.id and woke.payload["work_trigger"] == "comment"
+    assert "验收口径改成按天" in woke.payload["work_note"]
+    # 正在跑的那一轮收尾时看到在排队，以下一轮为准。
+    await db_session.refresh(row)
+    assert row.status == "waiting" and row.waiting_on["kind"] == "queue"
