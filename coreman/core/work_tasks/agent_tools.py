@@ -198,9 +198,11 @@ DESCRIPTIONS = {
         "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
         "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接；只认改代码的 PR，"
         "只放文档、方案的草稿 PR 不算，不要记）、"
-        "testing（测试环境验证）、merge_approved（批准合并）、"
+        "testing（测试环境验证）、accepted（需求方验收：需求负责人在分支环境验收通过）、"
+        "merge_approved（批准合并，要先记过 accepted）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
-        "批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事；"
+        "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
+        "（验收是需求负责人；技术负责人拍板免验收的，note 写明理由）；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
     "ask_human": (
@@ -211,6 +213,7 @@ DESCRIPTIONS = {
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
+        "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
@@ -831,6 +834,8 @@ async def ask_human(
     limit = MAX_ASKS_PER_LEAD_CHAIN if top is not None and is_lead(top) else MAX_ASKS_PER_CHAIN
     if int(asked or 0) >= limit:
         raise WorkTaskError(409, f"这件事已经问过人 {limit} 次，先自己判断或交付说明")
+    if merge and top is not None and (gap := delivery.acceptance_gap(top, person.id)):
+        raise Invalid(gap)
     await _check_pending(session, person)
     await _check_room(session, row)
     child = _child(

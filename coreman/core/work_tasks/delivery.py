@@ -1,8 +1,9 @@
 """开发类任务以上线为终点：阶段记在顶层任务上，合并、发布前要人拍板，上线要有证据。
 
-阶段：开发 → 开 PR → 测试环境验证 → 批准合并 → 已合并 → 批准发布 → 已上线。
-做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；批准两步要写明拍板人，
-平台核对他在这件事里确实回答过问题（`ask_human`）。开发类没到「已上线」，牵头的调度员不能交付。
+阶段：开发 → 开 PR → 测试环境验证 → 需求方验收 → 批准合并 → 已合并 → 批准发布 → 已上线。
+做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；验收和批准两步要写明
+拍板人，平台核对他在这件事里确实回答过问题（`ask_human`）。需求方验收在分支环境上做，过了才能
+问合并：任务群定了需求负责人的，要由他验收；他验不了时技术负责人可以写明理由免验收。开发类没到「已上线」，牵头的调度员不能交付。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
 
@@ -22,6 +23,7 @@ STAGES = {
     "developing": "开发",
     "pr_open": "已开 PR",
     "testing": "测试环境验证",
+    "accepted": "需求方验收",
     "merge_approved": "批准合并",
     "merged": "已合并",
     "release_approved": "批准发布",
@@ -64,6 +66,27 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
     return user if user is not None and user.status == "active" else None
 
 
+def _owner(root: WorkTask, role: str) -> str:
+    return str(((root.owners or {}).get(role) or {}).get("id") or "")
+
+
+def acceptance_gap(root: WorkTask, person_id: uuid.UUID) -> str:
+    """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
+
+    问的正是需求负责人时，一张合并卡同时算他验收过（他点同意前会自己在分支环境看）。
+    """
+    if root.goal_kind != "development":
+        return ""
+    if any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or []):
+        return ""
+    if _owner(root, "requirement") == str(person_id):
+        return ""
+    return (
+        "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
+        "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
+    )
+
+
 def _url(value: Any) -> str:
     url = value.strip() if isinstance(value, str) else ""
     if url and not url.startswith(("https://", "http://")):
@@ -91,6 +114,28 @@ async def record(
         if not url:
             raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
         data["pr_url"] = url
+    if stage == "accepted":
+        who = await approver(session, root, args.get("approver_id"))
+        if who is None:
+            raise WorkTaskError(
+                422,
+                "approver_id 要是在这件事里用 ask_human 问过验收、而且回答了的同事："
+                "先带分支环境链接和用例问需求负责人，他验收通过后再记",
+            )
+        need, tech = _owner(root, "requirement"), _owner(root, "tech")
+        if need and str(who.id) != need and not (str(who.id) == tech and note):
+            raise WorkTaskError(
+                422,
+                "验收要由需求负责人来点；他验不了（如纯技术改动、没有能看的东西）时，"
+                "技术负责人可以拍板免验收，note 写明理由",
+            )
+        entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
+        data["accepted_by"] = str(who.id)
+    if stage == "merge_approved" and "accepted" not in done:
+        raise WorkTaskError(
+            422,
+            "批准合并前要先有需求方验收（accepted）：请需求负责人在分支环境验收，通过后记 accepted",
+        )
     if stage == "merge_approved":
         pr = url or str(data.get("pr_url") or "")
         seen = (
@@ -142,6 +187,8 @@ async def record(
     text = f"阶段：{STAGES[stage]}"
     if entry.get("approver"):
         text += f"（{entry['approver']}拍板）"
+    if stage == "accepted" and note:
+        text += f"，{note}"
     if stage == "released":
         text += f"，线上版本 {entry['version']}"
     add_event(
