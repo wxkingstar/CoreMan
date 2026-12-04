@@ -24,7 +24,7 @@ log = get_logger(__name__)
 
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 CHECK_EVERY = timedelta(minutes=5)
-WATCHED = ("pr_open", "testing", "merge_approved")
+WATCHED = ("pr_open", "testing", "accepted", "merge_approved")
 TIMEOUT = 10.0
 
 

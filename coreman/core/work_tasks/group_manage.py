@@ -54,6 +54,7 @@ STAGE_MARKS = {
     "developing": "🛠 开发中｜",
     "pr_open": "🔍 待评审｜",
     "testing": "🧪 测试中｜",
+    "accepted": "✅ 已验收｜",
     "merge_approved": "🔀 待合并｜",
     "merged": "🔀 已合并｜",
     "release_approved": "🚀 待发布｜",

@@ -852,7 +852,8 @@ async def _lead_to_release(
         + "\n".join(prs)
         + f"\n它的结果：{result}\n\n"
         "这件事转给你牵头推到终点：PR 是这件事改的代码、还没上线的，先用 update_task 把 goal_kind"
-        " 写成 development、record_stage 记 pr_open，再按开发类问技术负责人合并、发布，上线后交付；"
+        " 写成 development、record_stage 记 pr_open，再按开发类请需求负责人验收、"
+        "问技术负责人合并、发布，上线后交付；"
         "PR 已经上线，或这件事只是评审别人的 PR、本来就不用上线的，直接 submit_result 交付。"
     )
     try:
