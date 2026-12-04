@@ -34,9 +34,22 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # rerun：验收退回；comment：停下后人补了话；subtask：上级 AI 员工派的子任务；
 # resume：等的子任务都有结果了；handoff：别的员工整件转交过来；
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
-TRIGGERS = ("chat", "web", "cron", "rerun", "comment", "subtask", "resume", "handoff", "patrol")
+# ci：等的 CI 有结果了；github：PR 合并、冲突、发布结果这些 GitHub 事件（见 github_hooks）。
+TRIGGERS = (
+    "chat",
+    "web",
+    "cron",
+    "rerun",
+    "comment",
+    "subtask",
+    "resume",
+    "handoff",
+    "patrol",
+    "ci",
+    "github",
+)
 # 不需要「待领取」状态就能开工的触发方式。
-_RESTART = ("rerun", "remark", "resume", "patrol")
+_RESTART = ("rerun", "remark", "resume", "patrol", "ci", "github")
 
 
 async def start(
@@ -152,6 +165,8 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事都有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
+        "ci": f"CI 有结果了，{bot.name}接着做",
+        "github": f"GitHub 有新动静，{bot.name}接着推",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None:
@@ -281,7 +296,7 @@ async def answer(
     ask_id: str,
     option: str,
     text: str,
-    channel: Literal["web", "feishu"],
+    channel: Literal["web", "feishu", "github"],
 ) -> None:
     """网页和飞书卡片共用：回答。验收退回、验收时写了自己的话，立刻交回 AI 员工排一轮。"""
     result = await service.answer(

@@ -520,7 +520,7 @@ async def answer(
     ask_id: str,
     option: str,
     text: str = "",
-    channel: Literal["web", "feishu"] = "web",
+    channel: Literal["web", "feishu", "github"] = "web",
 ) -> Answered:
     """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。"""
     ask = row.ask

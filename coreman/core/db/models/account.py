@@ -82,6 +82,12 @@ class User(TimestampMixin, Base):
             "users_mobile_uk", "mobile", unique=True, postgresql_where=text("mobile IS NOT NULL")
         ),
         Index(
+            "users_github_login_uk",
+            func.lower(text("github_login")),
+            unique=True,
+            postgresql_where=text("github_login IS NOT NULL"),
+        ),
+        Index(
             "users_bootstrap_uk",
             "source",
             unique=True,
@@ -106,6 +112,8 @@ class User(TimestampMixin, Base):
     manual_fields: Mapped[list[str]] = mapped_column(JSONB, server_default=text("'[]'::jsonb"))
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source: Mapped[str] = mapped_column(Text, server_default=text("'sync'"))
+    # GitHub 用户名：GitHub 上的批准、评论（webhook）认到这个人。
+    github_login: Mapped[str | None] = mapped_column(Text)
     identities: Mapped[list[UserIdentity]] = relationship(
         "UserIdentity", back_populates="user", cascade="all, delete-orphan"
     )

@@ -86,6 +86,9 @@ def register(sub: Any) -> None:
     p.add_argument("--bot-accessible", type=on_off, metavar="on|off", help="能否使用 AI 员工")
     p.add_argument("--position", help="职位；空字符串为清除")
     p.add_argument("--skills", help="擅长领域；空字符串为清除")
+    p.add_argument(
+        "--github-login", help="GitHub 用户名（GitHub 上的批准、/merge 认到他）；空字符串为清除"
+    )
     leaf(ops, "enable", "启用用户（允许登录）", enable_user).add_argument("user")
     leaf(ops, "disable", "停用用户（禁止登录）", disable_user).add_argument("user")
 
@@ -276,6 +279,7 @@ async def show_user(c: AdminClient, args: argparse.Namespace) -> int:
             ("职位", "position"),
             ("擅长领域", "skills"),
             ("能用 AI 员工", "bot_accessible"),
+            ("GitHub 用户名", "github_login"),
             ("语言", "locale"),
             ("来源", "source"),
             ("部门", "departments"),
@@ -299,7 +303,7 @@ async def patch_user(c: AdminClient, args: argparse.Namespace, body: dict[str, A
 
 async def set_user(c: AdminClient, args: argparse.Namespace) -> int:
     body = changed(args, {"role": "role", "locale": "locale", "bot_accessible": "bot_accessible"})
-    for key in ("position", "skills"):
+    for key in ("position", "skills", "github_login"):
         value = getattr(args, key)
         if value is not None:
             body[key] = value or None
