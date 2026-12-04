@@ -217,7 +217,7 @@ DESCRIPTIONS = {
         "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接；只认改代码的 PR，"
         "只放文档、方案的草稿 PR 不算，不要记）、"
         "testing（测试环境验证）、accepted（需求方验收：需求负责人在分支环境验收通过）、"
-        "merge_approved（批准合并，要先记过 accepted）、"
+        "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
         "（验收是需求负责人；技术负责人拍板免验收的，note 写明理由）；"
@@ -234,6 +234,10 @@ DESCRIPTIONS = {
         "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
+        "轻量通道：小改动问合并时填 pr_url 和 light=true（preview_url 可选，不要报告），"
+        f"问技术负责人；平台读 PR 的 diff，改动超过 {merge_review.LIGHT_LINES_MAX} 行、"
+        f"{merge_review.LIGHT_FILES_MAX} 个文件或碰了迁移、依赖、CI 与部署、鉴权、配置就拒绝，"
+        "合格的卡上直接展示 diff，他点同意同时算需求方验收；他选「改走完整流程」就按完整流程走。"
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
         "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
@@ -403,6 +407,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "preview_url": _STR,
             "report_url": _STR,
             "report_commit": _STR,
+            "light": {"type": "boolean"},
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
@@ -914,10 +919,18 @@ async def ask_human(
                 else ""
             )
         )
+    if merge and merge.get("light") and top is not None:
+        tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
+        if tech and tech != str(person.id):
+            raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
     if (
         merge
         and top is not None
-        and (gap := delivery.acceptance_gap(top, person.id, str(merge.get("head") or "")))
+        and (
+            gap := delivery.acceptance_gap(
+                top, person.id, str(merge.get("head") or ""), bool(merge.get("light"))
+            )
+        )
     ):
         raise Invalid(gap)
     await _check_pending(session, person)
@@ -943,6 +956,9 @@ async def ask_human(
         # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点「同意合并」，
         # 有意见写在「其他」。
         child.ask["options"] = [dict(merge_review.APPROVE)]
+        if merge.get("light"):
+            # 轻量通道：技术负责人看了 diff 觉得不该走快速通道，一键退回完整流程。
+            child.ask["options"].append(dict(merge_review.FULL_FLOW))
         child.ask["merge"] = merge
     elif release:
         # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。

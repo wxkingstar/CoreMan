@@ -13,13 +13,19 @@ export interface WorkTaskAsk {
   /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
   merge?: {
     pr_url: string
-    preview_url: string
+    /** 轻量通道可以不给。 */
+    preview_url?: string
     report_url?: string
     report_commit?: string
     title: string
     head: string
     /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
     report_note?: string
+    /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
+    light?: boolean
+    lines?: number
+    files?: string[]
+    patch?: string
   } | null
   /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
   release?: {

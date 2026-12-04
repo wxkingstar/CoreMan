@@ -413,3 +413,131 @@ async def test_merge_card_to_the_requirement_owner_counts_as_acceptance(
     await _click(db_session, question, alice, "merge_ok")
     stages = [h["stage"] for h in row.delivery["history"]]
     assert stages[-2:] == ["accepted", "merge_approved"]
+
+
+def _files(*items: tuple[str, int, str]) -> list[dict[str, Any]]:
+    """PR 改动的文件列表：（文件名，改了几行，补丁）。"""
+    return [
+        {
+            "filename": name,
+            "status": "modified",
+            "additions": lines,
+            "deletions": 0,
+            "patch": f"@@ -1,1 +1,1 @@\n{body}",
+        }
+        for name, lines, body in items
+    ]
+
+
+COPY_CHANGE = _files(("web/src/i18n/zh.ts", 2, "-  save: '保存',\n+  save: '保存修改',"))
+LIGHT_CARD = {"pr_url": PR, "light": True}
+
+
+async def test_light_lane_rules_are_judged_from_the_real_diff(monkeypatch: pytest.MonkeyPatch):
+    """平台按 GitHub 上的 diff 判定轻量通道：行数、文件数、碰了敏感路径都不行。"""
+    await _fake_github(monkeypatch, {"files?per_page=4": COPY_CHANGE})
+    diff = await merge_review.light_diff(PR)
+    assert diff.lines == 2 and diff.files == ["web/src/i18n/zh.ts"]
+    assert "保存修改" in diff.patch
+
+    cases = {
+        "超过 20 行": _files(("app/x.py", 21, "+x")),
+        "超过 3 个文件": _files(*[(f"app/{i}.py", 1, "+x") for i in range(4)]),
+        "migrations": _files(("app/migrations/0001_x.py", 1, "+x")),
+        "auth": _files(("app/auth/login.py", 1, "+x")),
+        "package.json": _files(("web/package.json", 1, "+x")),
+    }
+    for reason, files in cases.items():
+        await _fake_github(monkeypatch, {"files?per_page=4": files})
+        with pytest.raises(ValueError, match=reason):
+            await merge_review.light_diff(PR)
+    # 文件名里带 author 不算鉴权。
+    await _fake_github(monkeypatch, {"files?per_page=4": _files(("app/author.py", 1, "+x"))})
+    assert (await merge_review.light_diff(PR)).lines == 1
+    # 读不到 PR 改动（没配令牌）不能走轻量通道。
+    await _fake_github(monkeypatch, {})
+    with pytest.raises(ValueError, match="读不到"):
+        await merge_review.light_diff(PR)
+
+
+async def test_light_lane_tech_lead_alone_approves_and_platform_merges(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """轻量通道：没有需求方验收、预览和报告，技术负责人看 diff 点一次同意就记验收、批准并合并。"""
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    data = dict(row.delivery)
+    data["history"] = [h for h in data["history"] if h.get("stage") != "accepted"]
+    row.delivery = data
+    await db_session.commit()
+    await _fake_github(monkeypatch, {"files?per_page=4": COPY_CHANGE})
+
+    # diff 卡只能问技术负责人（bob），问需求负责人不行。
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {"question": "同意吗？", "context": "改文案", "to_user_id": str(alice.id), **LIGHT_CARD},
+    )
+    assert refused["error"] == "invalid_arguments" and "技术负责人" in refused["message"]
+
+    question = await _ask(db_session, row, lead, turn, bob, LIGHT_CARD)
+    merge = question.ask["merge"]
+    assert merge["light"] and merge["lines"] == 2 and "preview_url" not in merge
+    assert [o["key"] for o in question.ask["options"]][:2] == ["merge_ok", "full_flow"]
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "保存修改" in shown and "轻量通道" in shown
+
+    await _click(db_session, question, bob, "merge_ok")
+    history = row.delivery["history"]
+    assert [h["stage"] for h in history[-2:]] == ["accepted", "merge_approved"]
+    assert history[-2]["approver_id"] == str(bob.id) and "轻量通道" in history[-2]["note"]
+    assert history[-1]["lane"] == "light"
+
+    assert await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE) == 1
+    await db_session.refresh(row)
+    assert gateway.subjects == ["bob"] and row.delivery["stage"] == "merged"
+
+
+async def test_light_lane_too_big_is_refused(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    await _fake_github(monkeypatch, {"files?per_page=4": _files(("app/x.py", 30, "+x"))})
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {"question": "同意吗？", "context": "改文案", "to_user_id": str(bob.id), **LIGHT_CARD},
+    )
+    assert refused["error"] == "invalid_arguments"
+    assert "超过 20 行" in refused["message"] and "完整流程" in refused["message"]
+
+
+async def test_light_lane_new_commits_only_count_if_the_diff_is_the_same(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    await _fake_github(monkeypatch, {"files?per_page=4": COPY_CHANGE})
+    diff = await merge_review.light_diff(PR)
+    card = {"pr_url": PR, "head": "a" * 40, "light": True, "digest": diff.digest}
+
+    async def ahead(url, *, http=None):
+        return merge_review.PullRequest("t", "b" * 40, "open", False, base="main")
+
+    monkeypatch.setattr(merge_review, "read", ahead)
+    # 只同步了主干：PR 的 diff 没变（行号变了也不算）。
+    synced = _files(("web/src/i18n/zh.ts", 2, "-  save: '保存',\n+  save: '保存修改',"))
+    synced[0]["patch"] = synced[0]["patch"].replace("@@ -1,1 +1,1 @@", "@@ -9,1 +9,1 @@")
+    await _fake_github(monkeypatch, {"files?per_page=4": synced})
+    assert await merge_review.check_head(card) is None
+    # 改了代码：要按新 diff 重新问。
+    await _fake_github(
+        monkeypatch, {"files?per_page=4": _files(("web/src/i18n/zh.ts", 2, "+  save: '存',"))}
+    )
+    moved = await merge_review.check_head(card)
+    assert moved is not None and "diff 变了" in moved

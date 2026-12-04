@@ -156,19 +156,29 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         return None
     if root.goal_kind == "development":
         stage = "merge_approved" if action == "merge" else "release_approved"
+        merge = ask.get("merge") or {}
         if action == "merge":
-            head = str((ask.get("merge") or {}).get("head") or "")
-            gap = delivery.acceptance_gap(root, user.id, head)
+            head = str(merge.get("head") or "")
+            light = bool(merge.get("light"))
+            gap = delivery.acceptance_gap(root, user.id, head, light)
             if gap:
                 raise WorkTaskError(409, gap)
             if delivery.needs_acceptance(root, head):
-                # 合并卡问的就是需求负责人：他点同意同时算验收（绑定卡上的提交），
-                # 先记验收再记批准合并。
+                # 合并卡问的就是需求负责人，或轻量通道上技术负责人看过 diff：点同意同时算验收
+                # （绑定卡上的提交），先记验收再记批准合并。
                 delivery.record_approval(
-                    session, root, "accepted", user, {"head": head} if head else {}
+                    session,
+                    root,
+                    "accepted",
+                    user,
+                    {
+                        **({"head": head} if head else {}),
+                        **({"note": delivery.LIGHT_NOTE} if light else {}),
+                    },
                 )
-        merge = ask.get("merge") or {}
         extra = {key: merge[key] for key in ("preview_url", "report_url", "head") if merge.get(key)}
+        if merge.get("light"):
+            extra["lane"] = "light"
         delivery.record_approval(session, root, stage, user, extra)
         from coreman.core.work_tasks import group_manage
 
