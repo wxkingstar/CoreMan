@@ -146,6 +146,10 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "now": service.current_line(row, names),
         "ask": ask_out(row, names, viewer),
         "can_manage": viewer is not None and service.can_manage(row, viewer),
+        # 在等子任务：能管这件事的人可以叫 AI 员工看一下（交回它，等不等由它定）。
+        "can_wake": viewer is not None
+        and service.waiting_for_children(row)
+        and service.can_manage(row, viewer),
         "related_codes": list(row.related_codes or []),
         "artifacts": list(row.artifacts or []),
         "created_at": row.created_at,

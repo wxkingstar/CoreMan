@@ -516,7 +516,7 @@ export default {
     titlePlaceholder: '动词开头，说清要什么结果', oneLine: '一句话说明', oneLinePlaceholder: '给人看的一句话，直击要害',
     manualStartHint: '先放着，不会自己开始：之后在任务页点「开工」，或在飞书里对它说「做 编号」，也可以给它配定时任务领取。默认由你验收。',
     startNow: '现在开工', startNowHint: '建好就开工：以你的身份做，结果发到你和它的飞书私聊；还没私聊过它的，结果看任务页，要你验收或回答时会发卡片给你。默认由你验收。',
-    start: '开工', resume: '接着做', started: '已经叫它开工了', startFailed: '任务已经建好、派好，但没能直接开工：{reason}',
+    start: '开工', resume: '接着做', wake: '叫它看一下', started: '已经叫它开工了', startFailed: '任务已经建好、派好，但没能直接开工：{reason}',
     briefInput: '背景与要求（给 AI 员工看）', briefPlaceholder: '目标、背景、已知数据、约束、验收标准……写得越全，AI 员工越不用回头问你',
     priority: '优先级', priorities: { normal: '普通', high: '高', urgent: '紧急' }, due: '截止', reviewRequired: '做完要我验收',
     needsDrive: '等你叫它开工', autoStart: '自动开工', claimed: '已领取',
@@ -526,7 +526,7 @@ export default {
     confirmAssign: '确定', principal: '代表人', reviewer: '验收人', noReview: '不验收', parent: '父任务', children: '子任务',
     commentPlaceholder: '写评论：所有人都能看到，也会带给接手的 AI 员工', comment: '评论',
     runs: 'AI 员工运行记录（{n} 轮）', fullEvents: '完整事件与细节',
-    triggers: { subtask: '上级派的子任务', resume: '子任务有结果后接着做', comment: '补充后接着做', handoff: '别的员工转交', dispatch: '调度员交接', chat: '对话里叫它开工', cron: '定时领取', rerun: '退回重做', remark: '验收意见后接着做', web: '网页开工', followup: '接着找它', api: '接口发起' },
+    triggers: { subtask: '上级派的子任务', resume: '子任务有结果后接着做', comment: '补充后接着做', child_comment: '子任务上有补充', handoff: '别的员工转交', dispatch: '调度员交接', chat: '对话里叫它开工', cron: '定时领取', rerun: '退回重做', remark: '验收意见后接着做', web: '网页开工', followup: '接着找它', api: '接口发起' },
     runStatuses: { running: '运行中', done: '已交付', confirm: '等确认', failed: '卡住了', cancelled: '已取消', waiting: '等子任务' },
     overview: {
       states: { need_human: '等人处理', running: '进行中', todo: '待开始', done: '已完成', cancelled: '已取消', shadow: '试运行' },

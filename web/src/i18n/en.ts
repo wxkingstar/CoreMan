@@ -474,7 +474,7 @@ const en = {
     titlePlaceholder: 'Start with a verb and name the result', oneLine: 'One-line summary', oneLinePlaceholder: 'One line for people, straight to the point',
     manualStartHint: 'Left for later, it will not start by itself: click "Start" on the task page, tell it "do T-12" (with the task code) in Feishu, or give it a scheduled task to claim work. You review the result by default.',
     startNow: 'Start now', startNowHint: 'Starts as soon as it is created: it works as you, and reports in your Feishu chat with it. If you have never chatted with it, the result stays on the task page and you get a card when it needs your review or an answer. You review the result by default.',
-    start: 'Start', resume: 'Continue', started: 'Told it to start', startFailed: 'The task is created and assigned, but could not start right away: {reason}',
+    start: 'Start', resume: 'Continue', wake: 'Ask it to take a look', started: 'Told it to start', startFailed: 'The task is created and assigned, but could not start right away: {reason}',
     briefInput: 'Background and requirements (for the AI employee)', briefPlaceholder: 'Goal, background, known data, constraints, acceptance criteria. The more complete, the fewer questions it has to ask you.',
     priority: 'Priority', priorities: { normal: 'Normal', high: 'High', urgent: 'Urgent' }, due: 'Due', reviewRequired: 'I review the result',
     needsDrive: 'Waiting for you to start it', autoStart: 'Starts automatically', claimed: 'Claimed',
@@ -484,7 +484,7 @@ const en = {
     confirmAssign: 'Confirm', principal: 'Acting for', reviewer: 'Reviewer', noReview: 'No review', parent: 'Parent', children: 'Subtasks',
     commentPlaceholder: 'Comment: visible to everyone and passed to the AI employee working on it', comment: 'Comment',
     runs: 'AI employee runs ({n})', fullEvents: 'All events and details',
-    triggers: { subtask: 'Subtask from another employee', resume: 'Resumed with subtask results', comment: 'Resumed after a comment', handoff: 'Handed over', dispatch: 'Dispatcher handoff', chat: 'Told to start in chat', cron: 'Scheduled claim', rerun: 'Sent back to redo', remark: 'Resumed after review feedback', web: 'Started from the web', followup: 'Follow-up', api: 'API' },
+    triggers: { subtask: 'Subtask from another employee', resume: 'Resumed with subtask results', comment: 'Resumed after a comment', child_comment: 'Comment on a subtask', handoff: 'Handed over', dispatch: 'Dispatcher handoff', chat: 'Told to start in chat', cron: 'Scheduled claim', rerun: 'Sent back to redo', remark: 'Resumed after review feedback', web: 'Started from the web', followup: 'Follow-up', api: 'API' },
     runStatuses: { running: 'Running', done: 'Delivered', confirm: 'Needs confirmation', failed: 'Stuck', cancelled: 'Cancelled', waiting: 'Waiting on subtasks' },
     overview: {
       states: { need_human: 'Waiting on people', running: 'In progress', todo: 'Not started', done: 'Done', cancelled: 'Cancelled', shadow: 'Dry run' },
