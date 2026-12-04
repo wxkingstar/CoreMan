@@ -2,7 +2,8 @@
 
 平台加了新能力、清单里多了权限之后，不用再逐个通知各员工的管理员去扫码：
 
-- 只提醒机器人的创建者和管理员（bot_members），只在他们和机器人的私聊里；
+- 只提醒飞书应用的所有者（扫码创建它的人，没有扫码记录时按机器人的创建者），只在私聊里：
+  飞书的确认页只认应用所有者，别的管理员点开只会看到「该应用不存在」；
 - 每个进程对每个机器人最多 10 分钟问一次飞书；同一组缺口每人每天最多一张卡片；
 - 点「补齐权限」才发起扫码会话（飞书确认链接 10 分钟内有效，计入每人每小时的发起次数），
   确认结果由 scheduler 替发起人取回（`sweep`），写回这张卡片；密钥若有轮换也一并写回机器人。
@@ -93,6 +94,22 @@ async def _admin(session: AsyncSession, bot: Bot, user_id: uuid.UUID | None) -> 
     return user
 
 
+async def _owner(session: AsyncSession, bot: Bot, app_id: str) -> uuid.UUID | None:
+    """飞书应用的所有者：扫码创建这个应用的人；不是扫码建的（开发者后台建好再绑定）按机器人的创建者。"""
+    scanned = await session.scalar(
+        select(FeishuAppRegistration.user_id)
+        .where(
+            FeishuAppRegistration.bot_id == bot.id,
+            FeishuAppRegistration.app_id == app_id,
+            FeishuAppRegistration.purpose == "create",
+            FeishuAppRegistration.status == "consumed",
+        )
+        .order_by(FeishuAppRegistration.created_at.desc())
+        .limit(1)
+    )
+    return scanned or bot.created_by
+
+
 async def offer(
     session: AsyncSession,
     cipher: Cipher,
@@ -105,7 +122,8 @@ async def offer(
     if bot.platform != "feishu" or not bot.enabled or not chat_id:
         return False
     user = await _admin(session, bot, user_id)
-    if user is None:
+    creds = _credentials(cipher, bot)
+    if user is None or creds is None or await _owner(session, bot, creds[0]) != user.id:
         return False
     missing = await _missing(cipher, bot)
     if not missing:
@@ -220,6 +238,19 @@ async def handle(
     if creds is None:
         await _patch(session, bot.id, target, key, "这个员工还没有关联飞书应用。")
         return "feishu_app_scopes_unbound"
+    owner_id = await _owner(session, bot, creds[0])
+    if owner_id != user.id:
+        owner = await session.get(User, owner_id) if owner_id else None
+        who = f"（{owner.display_name or owner.login_name}）" if owner else ""
+        await _patch(
+            session,
+            bot.id,
+            target,
+            key,
+            f"只有这个飞书应用的所有者{who}能在飞书里确认补齐，你点开只会看到「该应用不存在」。"
+            "你不用处理，所有者私聊这个员工时会收到同样的提醒。",
+        )
+        return "feishu_app_scopes_not_owner"
     if await _missing(cipher, bot, fresh=True) == ():
         await _patch(session, bot.id, target, key, "已经补齐了，不用再点。")
         return "feishu_app_scopes_complete"
