@@ -18,6 +18,17 @@ export interface WorkTaskAsk {
     report_commit?: string
     title: string
     head: string
+    /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
+    report_note?: string
+  } | null
+  /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
+  release?: {
+    repo_url: string
+    owner: string
+    repo: string
+    env: string
+    tag?: string
+    report_url?: string
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 被问的人自己，或代表人、平台管理员代答。 */
@@ -36,6 +47,8 @@ export interface WorkTask {
   /** 现在在谁手上、等什么：一句话。 */
   now: string
   ask: WorkTaskAsk | null; can_manage: boolean; related_codes: string[]
+  /** 在等子任务：能管这件事的人可以叫 AI 员工看一下。 */
+  can_wake?: boolean
   /** 产出物（给人看）。 */
   artifacts: { title: string; url: string }[]
   created_at: string; updated_at: string; closed_at: string | null

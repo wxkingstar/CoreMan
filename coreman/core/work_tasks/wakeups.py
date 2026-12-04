@@ -1,0 +1,618 @@
+"""外部条件解开时自动接着做：不用人去点「接着做」。
+
+一轮停下来常常不是因为事情本身，而是因为平台外面的条件：
+- 额度用完：停在「等额度」（`waiting_on.kind == "retry"`，带 `resume_at`），到点由巡检接着做；
+  worker 收尾时先试自动切换，换成了就把时间提前（见 chat/capacity.py `_work_after_limit`）。
+- 连接运行时出错、到了一轮的总时限：同样停在「等额度」这一类，一分钟后在同一个会话里接着做；
+  每件事一小时最多自动接着做两次，再出错照旧停下等人。
+- 运行节点不可用、缺命令：照旧停下等人，另记下是哪台节点、当时的版本；节点心跳恢复或升级后
+  （6 小时内）自动接着做一次。
+- 向人要凭证：停在等他填写凭证（`waiting_on.credential`）；他在表单或「我的凭证」里存了、
+  换了这些凭证，就以他的身份接着做。
+
+「等额度」这一类不算子任务有了结果（`flow.settled`），上级不会被叫醒；放弃自动接着做时才
+转成停下等人。每次自动动作都在经过里记一笔。
+"""
+
+from __future__ import annotations
+
+import re
+import uuid
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bus import tasks
+from coreman.core.chat.dispatch import work_session_key
+from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
+from coreman.core.db.models import (
+    Bot,
+    CredentialRequest,
+    RelayServer,
+    RuntimeNode,
+    Task,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskRun,
+)
+from coreman.core.logging import get_logger
+from coreman.core.timeutils import aware_utc
+from coreman.core.work_tasks import execute, flow, progress, service
+from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
+
+log = get_logger(__name__)
+
+RETRY = "retry"
+# 停下等自动接着做时记的经过（自动接着做时由 execute.start 记「开工」那一笔）。
+PARKED = "auto_wait"
+# 连接出错、到总时限这类：一分钟后接着做，一小时最多两次。
+TRANSIENT_CODES = ("hard_ttl", "RelayError", "incomplete_result", "stuck_timeout", "empty_stream")
+RETRY_DELAY = timedelta(minutes=1)
+RETRY_WINDOW = timedelta(hours=1)
+MAX_RETRIES = 2
+# 额度：一天最多自动接着做这么多次（重置时间认错时不至于一直撞）。
+QUOTA_WINDOW = timedelta(days=1)
+MAX_QUOTA_RETRIES = 6
+QUOTA_FALLBACK = timedelta(minutes=30)
+QUOTA_MAX_WAIT = timedelta(days=8)
+# 重置时间按告示算出来后多等一会儿，免得卡在刚好重置的那一刻。
+QUOTA_MARGIN = timedelta(minutes=1)
+# 运行节点：这些错误码算节点不可用；节点恢复或升级要在停下之后这么久之内。
+RUNTIME_CODES = ("runtime_busy", "run_interrupted")
+RUNTIME_WINDOW = timedelta(hours=6)
+ALIVE = timedelta(seconds=90)
+MISSING_COMMAND = re.compile(
+    r"command not found|命令不存在|找不到[^，。\n]{0,10}命令|没有[^，。\n]{0,10}命令"
+    r"|未安装|not installed",
+    re.IGNORECASE,
+)
+BATCH = 20
+ZONE = ZoneInfo("Asia/Shanghai")
+NOTE_CONTINUE = (
+    "接着刚才的做：已经完成的步骤不要重做；做过的写操作（改数据、发消息、提交）先确认做没做过，"
+    "做过的不要重复。"
+)
+
+_MONTHS = {
+    m: i + 1
+    for i, m in enumerate(
+        ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+    )
+}
+_AT = re.compile(
+    r"(?:resets|try again at)\s+(?:(?P<mon>[A-Za-z]{3})[a-z]*\.?\s+(?P<day>\d{1,2})(?:st|nd|rd|th)?"
+    r"(?:,?\s*(?P<year>\d{4}))?,?\s+(?:at\s+)?)?(?P<h>\d{1,2})(?::(?P<m>\d{2}))?\s*(?P<ap>[ap]\.?m\.?)?"
+    r"\s*(?:\((?P<tz>[A-Za-z_]+(?:/[A-Za-z_+-]+)*)\))?",
+    re.IGNORECASE,
+)
+_IN = re.compile(r"try again in\s+(?P<span>[\dA-Za-z ,]+)", re.IGNORECASE)
+_UNIT = re.compile(r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b", re.IGNORECASE)
+
+
+def parse_reset(text: str, now: datetime) -> datetime | None:
+    """从额度告示里认出重置时间。
+
+    Claude：`You've hit your 5-hour limit · resets 2:30am (America/Los_Angeles)`（可能带日期）；
+    Codex：`… try again in 2 hours 13 minutes.` 或 `… try again at Dec 5th, 2026 3:05 PM.`
+    认不出、或算出来不在将来 8 天以内时返回 None。没写时区按 UTC。
+    """
+    found = _IN.search(text)
+    if found:
+        total = timedelta()
+        for amount, unit in _UNIT.findall(found.group("span")):
+            first = unit[0].lower()
+            total += (
+                timedelta(days=int(amount))
+                if first == "d"
+                else timedelta(hours=int(amount))
+                if first == "h"
+                else timedelta(minutes=int(amount))
+            )
+        if total > timedelta():
+            return _sane(now + total, now)
+    found = _AT.search(text)
+    if not found:
+        return None
+    hour, minute = int(found.group("h")), int(found.group("m") or 0)
+    ap = (found.group("ap") or "").lower().replace(".", "")
+    if ap and not 1 <= hour <= 12:
+        return None
+    if ap == "pm" and hour != 12:
+        hour += 12
+    elif ap == "am" and hour == 12:
+        hour = 0
+    if hour > 23 or minute > 59:
+        return None
+    try:
+        zone = ZoneInfo(found.group("tz")) if found.group("tz") else ZoneInfo("UTC")
+    except (ZoneInfoNotFoundError, ValueError):
+        zone = ZoneInfo("UTC")
+    local_now = now.astimezone(zone)
+    mon = (found.group("mon") or "").lower()[:3]
+    try:
+        if mon in _MONTHS:
+            year = int(found.group("year") or local_now.year)
+            at = datetime(year, _MONTHS[mon], int(found.group("day")), hour, minute, tzinfo=zone)
+            if at < local_now - timedelta(days=1) and not found.group("year"):
+                at = at.replace(year=year + 1)
+        else:
+            at = local_now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if at <= local_now:
+                at += timedelta(days=1)
+    except ValueError:
+        return None
+    return _sane(at.astimezone(UTC), now)
+
+
+def _sane(at: datetime, now: datetime) -> datetime | None:
+    return at if now < at <= now + QUOTA_MAX_WAIT else None
+
+
+def shown(at: datetime) -> str:
+    return f"{at.astimezone(ZONE):%m-%d %H:%M}（北京时间）"
+
+
+def waiting_retry(row: WorkTask) -> bool:
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == RETRY
+
+
+async def _parked(
+    session: AsyncSession, row: WorkTask, reasons: tuple[str, ...], since: datetime
+) -> int:
+    count = await session.scalar(
+        select(func.count())
+        .select_from(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == PARKED,
+            WorkTaskEvent.agent_detail["reason"].astext.in_(reasons),
+            WorkTaskEvent.created_at >= since,
+        )
+    )
+    return int(count or 0)
+
+
+async def _relay_of(session: AsyncSession, bot_id: uuid.UUID) -> RelayServer | None:
+    bot = await session.get(Bot, bot_id)
+    if bot is None or bot.relay_server_id is None:
+        return None
+    return await session.get(RelayServer, bot.relay_server_id)
+
+
+async def park_failed(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    bot_id: uuid.UUID,
+    error_code: str | None,
+    body: str,
+    failure: str,
+    chat_task_id: int,
+    now: datetime,
+) -> bool:
+    """这一轮因额度用完、连接出错或到总时限失败：停在等自动接着做，返回停了没有。
+
+    次数用完（额度一天 6 次，其余一小时 2 次）返回 False，照旧按失败停下等人。
+    """
+    if error_code == RATE_LIMITED_CODE:
+        reason = "quota"
+        if await _parked(session, row, ("quota",), now - QUOTA_WINDOW) >= MAX_QUOTA_RETRIES:
+            return False
+        at = parse_reset(body, now)
+        source = "notice"
+        if at is None:
+            from coreman.core.api_tasks.quota import exhausted_until
+
+            relay = await _relay_of(session, bot_id)
+            at = exhausted_until(relay, now) if relay is not None else None
+            source = "quota" if at is not None else "fallback"
+        at = (at or now + QUOTA_FALLBACK) + (QUOTA_MARGIN if source != "fallback" else timedelta())
+        text = f"额度用完，{shown(at)} 自动接着做"
+    elif error_code in TRANSIENT_CODES:
+        reason = "relay"
+        if await _parked(session, row, ("relay", "runtime"), now - RETRY_WINDOW) >= MAX_RETRIES:
+            return False
+        at, source = now + RETRY_DELAY, "delay"
+        label = "这一轮到了总时限" if error_code == "hard_ttl" else "这一轮连接运行时出错"
+        text = f"{label}，平台一分钟后自动接着做"
+    else:
+        return False
+    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.waiting_on = {
+        "kind": RETRY,
+        "reason": reason,
+        "resume_at": at.isoformat(),
+        "human_text": text,
+        # 放弃自动接着做时停下等人用的那句话。
+        "failure": failure[: service.STUCK_TEXT_MAX],
+        "error_code": error_code,
+    }
+    add_event(
+        session,
+        row,
+        kind=PARKED,
+        actor_type="system",
+        actor_id=None,
+        human_text=text,
+        detail={
+            "reason": reason,
+            "error_code": error_code,
+            "resume_at": at.isoformat(),
+            "source": source,
+        },
+        chat_task_id=chat_task_id,
+    )
+    return True
+
+
+async def quota_switched(
+    session: AsyncSession, code: str, act: str, at: datetime, now: datetime
+) -> bool:
+    """任务停在等额度、worker 刚为它试过自动切换：换成了（或知道更早恢复）就把时间提前。"""
+    row = await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
+    if row is None or not waiting_retry(row):
+        return False
+    waiting = dict(row.waiting_on or {})
+    if waiting.get("reason") != "quota":
+        return False
+    current = datetime.fromisoformat(str(waiting["resume_at"]))
+    if at >= current:
+        return False
+    switched = act != "wait"
+    text = (
+        "额度用完，已自动换了运行时账号，马上接着做"
+        if switched
+        else f"额度用完，{shown(at)} 自动接着做"
+    )
+    row.waiting_on = {**waiting, "resume_at": at.isoformat(), "human_text": text}
+    add_event(
+        session,
+        row,
+        kind=PARKED,
+        actor_type="system",
+        actor_id=None,
+        human_text=text,
+        detail={"reason": "switch", "act": act, "resume_at": at.isoformat()},
+    )
+    return True
+
+
+async def mark_runtime(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    bot_id: uuid.UUID,
+    error_code: str | None,
+    now: datetime,
+    chat_task_id: int | None = None,
+) -> bool:
+    """这一轮因运行节点不可用、缺命令停下等人：记下节点和当时的版本，恢复或升级后自动接着做。"""
+    waiting = row.waiting_on or {}
+    if row.status != "waiting" or waiting.get("kind") != "human":
+        return False
+    said = str(waiting.get("human_text") or "")
+    if error_code in RUNTIME_CODES:
+        cause = "offline"
+    elif MISSING_COMMAND.search(said):
+        cause = "command"
+    else:
+        return False
+    relay = await _relay_of(session, bot_id)
+    node = (
+        await session.get(RuntimeNode, relay.runtime_node_id)
+        if relay and relay.runtime_node_id
+        else None
+    )
+    if node is None:
+        return False
+    if await _parked(session, row, ("relay", "runtime"), now - RETRY_WINDOW) >= MAX_RETRIES:
+        return False
+    row.waiting_on = {
+        **waiting,
+        "auto": {
+            "on": "runtime",
+            "cause": cause,
+            "node_id": str(node.id),
+            "version": node.version,
+            "at": now.isoformat(),
+        },
+    }
+    text = (
+        f"运行节点 {node.name} 升级后自动接着做"
+        if cause == "command"
+        else f"运行节点 {node.name} 恢复后自动接着做"
+    )
+    add_event(
+        session,
+        row,
+        kind=PARKED,
+        actor_type="system",
+        actor_id=None,
+        human_text=text,
+        detail={
+            "reason": "runtime",
+            "cause": cause,
+            "node_id": str(node.id),
+            "version": node.version,
+        },
+        chat_task_id=chat_task_id,
+    )
+    return True
+
+
+async def open_form(session: AsyncSession, chat_task_id: int) -> CredentialRequest | None:
+    """这一轮向人发出、还没填的凭证表单（一轮最多看一张：最早发的那张）。"""
+    found: CredentialRequest | None = await session.scalar(
+        select(CredentialRequest)
+        .where(CredentialRequest.origin_task_id == chat_task_id, CredentialRequest.status == "open")
+        .order_by(CredentialRequest.created_at)
+        .limit(1)
+    )
+    return found
+
+
+async def wait_for_form(session: AsyncSession, row: WorkTask, form: CredentialRequest) -> str:
+    """这一轮发了凭证表单就结束了：停下等他填，填了（或在「我的凭证」里存了）自动接着做。"""
+    user = await session.get(User, form.user_id)
+    keys = sorted(str(f.get("key")) for f in form.fields)
+    text = f"等{name_of(user)}填写凭证（{'、'.join(keys)}）"
+    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": str(form.user_id),
+        "human_text": text[: service.STUCK_TEXT_MAX],
+        "credential": {"user_id": str(form.user_id), "bot_id": str(form.bot_id), "keys": keys},
+    }
+    return text
+
+
+def _wants(row: WorkTask, user_id: uuid.UUID, keys: set[str]) -> bool:
+    waiting = row.waiting_on or {}
+    marker = waiting.get("credential")
+    if isinstance(marker, dict):
+        return str(marker.get("user_id")) == str(user_id) and bool(
+            keys & set(marker.get("keys") or [])
+        )
+    # 早先停下的：在等这个人、说的是缺这些变量。
+    who = waiting.get("user_id") or row.principal_user_id
+    said = str(waiting.get("human_text") or "")
+    return str(who) == str(user_id) and any(key in said for key in keys)
+
+
+async def _turn_open(session: AsyncSession, row: WorkTask) -> bool:
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def credential_saved(
+    session: AsyncSession, user: User, bot_ids: list[uuid.UUID], keys: list[str]
+) -> int:
+    """他存了、换了这些凭证：在等他这些凭证的任务以他的身份接着做。返回接着做了几件。
+
+    表单提交时平台已在原会话里续接的（任务会话里已经排了一轮），这里不再重复排。
+    """
+    if not bot_ids or not keys:
+        return 0
+    rows = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(
+                WorkTask.assignee_bot_id.in_(bot_ids),
+                WorkTask.status == "waiting",
+                WorkTask.waiting_on["kind"].astext == "human",
+            )
+            .order_by(WorkTask.id)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    woke = 0
+    for row in rows:
+        if woke >= BATCH or not _wants(row, user.id, set(keys)) or await _turn_open(session, row):
+            continue
+        note = (
+            f"{name_of(user)}已保存凭证 {'、'.join(sorted(keys))}（这一轮起可用）。" + NOTE_CONTINUE
+        )
+        if await _restart(
+            session, row, trigger="credential", note=note, user=user, detail={"keys": sorted(keys)}
+        ):
+            woke += 1
+    return woke
+
+
+async def _last_actor(session: AsyncSession, row: WorkTask) -> User | None:
+    """上一轮以谁的身份做（答复人身份交回的那种）：接着做仍以他的身份。"""
+    run = await session.scalar(
+        select(WorkTaskRun)
+        .where(WorkTaskRun.work_task_id == row.id)
+        .order_by(WorkTaskRun.id.desc())
+        .limit(1)
+    )
+    raw = (run.triggered_by or {}).get("act_as") if run is not None else None
+    if not raw:
+        return None
+    try:
+        user = await session.get(User, uuid.UUID(str(raw)))
+    except ValueError:
+        return None
+    return user if user is not None and user.status == "active" else None
+
+
+async def _restart(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    trigger: str,
+    note: str,
+    user: User | None = None,
+    detail: dict[str, Any] | None = None,
+) -> bool:
+    bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
+    if bot is None or not bot.enabled:
+        return False
+    waiting, code = dict(row.waiting_on or {}), row.code
+    before = row.principal_user_id
+    as_user: User | None = None
+    if user is not None:
+        # 人存的凭证：以他的身份做（代表人锁定的不换代表人，这一轮以他的身份做）。
+        service.drive(row, user.id)
+        as_user = user if row.principal_user_id != user.id else None
+    else:
+        as_user = await _last_actor(session, row)
+    try:
+        async with session.begin_nested():
+            await execute.start(
+                session,
+                row,
+                bot=bot,
+                trigger=trigger,
+                triggered_by={
+                    "auto": trigger,
+                    **(detail or {}),
+                    **({"user_id": str(user.id), "name": name_of(user)} if user else {}),
+                },
+                note=note,
+                silent=row.requester_bot_id is not None or progress.group_root(row),
+                as_user=as_user,
+            )
+    except WorkTaskError as exc:
+        # 保存点回滚让行过期：先重新读，再改回原样。
+        await session.refresh(row)
+        row.principal_user_id, row.waiting_on = before, waiting
+        log.warning("work_task_auto_resume_failed", code=code, reason=exc.message)
+        return False
+    return True
+
+
+async def _give_up(session: AsyncSession, row: WorkTask, reason: str, base_url: str) -> None:
+    """自动接着做没排上：转成停下等人，照常叫醒在等它的上级。"""
+    waiting = row.waiting_on or {}
+    before_ask, before_status = row.ask, row.status
+    service.stuck(row, str(waiting.get("failure") or reason), handler=None, candidates=[])
+    add_event(
+        session,
+        row,
+        kind="auto_resume_failed",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"没能自动接着做：{reason}",
+        detail={"reason": reason},
+    )
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        actor_id=None,
+        base_url=base_url,
+    )
+
+
+def _node_ready(node: RuntimeNode | None, auto: dict[str, Any], now: datetime) -> bool:
+    if node is None or not node.is_active or node.heartbeat_at is None:
+        return False
+    beat = aware_utc(node.heartbeat_at)
+    if now - beat > ALIVE:
+        return False
+    if auto.get("cause") == "command":
+        return node.version != auto.get("version")
+    # 节点不可用：停下之后又收到了心跳（多等一会儿，免得刚断就重试）。
+    return beat > datetime.fromisoformat(str(auto["at"])) + timedelta(minutes=1)
+
+
+async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
+    """到点的额度、中断接着做；运行节点恢复或升级的接着做。返回接着做了几件。"""
+    woke = 0
+    due = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(
+                WorkTask.status == "waiting",
+                WorkTask.waiting_on["kind"].astext == RETRY,
+                WorkTask.assignee_bot_id.is_not(None),
+            )
+            .order_by(WorkTask.id)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    for row in due:
+        if woke >= BATCH:
+            break
+        waiting = row.waiting_on or {}
+        try:
+            at = datetime.fromisoformat(str(waiting.get("resume_at")))
+        except ValueError:
+            at = now
+        if at > now:
+            continue
+        if waiting.get("reason") == "quota":
+            trigger, head = "quota", "上一轮因运行时额度用完中断，现在额度恢复了（或已换了账号）。"
+        else:
+            trigger, head = (
+                "retry",
+                f"上一轮中断了（{waiting.get('error_code') or '连接出错'}），平台自动接着做。",
+            )
+        if await _restart(
+            session,
+            row,
+            trigger=trigger,
+            note=head + NOTE_CONTINUE,
+            detail={"reason": waiting.get("reason")},
+        ):
+            woke += 1
+        else:
+            await _give_up(session, row, "执行员工停用或开不了工", base_url)
+    marked = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(
+                WorkTask.status == "waiting",
+                WorkTask.waiting_on["kind"].astext == "human",
+                WorkTask.waiting_on["auto"]["on"].astext == "runtime",
+                WorkTask.assignee_bot_id.is_not(None),
+            )
+            .order_by(WorkTask.id)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    for row in marked:
+        if woke >= BATCH:
+            break
+        auto = dict((row.waiting_on or {}).get("auto") or {})
+        try:
+            since = datetime.fromisoformat(str(auto.get("at")))
+            node_id = uuid.UUID(str(auto.get("node_id")))
+        except ValueError:
+            continue
+        if now - since > RUNTIME_WINDOW:
+            # 过了时限：不再等节点，标记去掉，照旧等人。
+            row.waiting_on = {k: v for k, v in (row.waiting_on or {}).items() if k != "auto"}
+            continue
+        if not _node_ready(await session.get(RuntimeNode, node_id), auto, now):
+            continue
+        what = "升级了" if auto.get("cause") == "command" else "恢复了"
+        head = (
+            f"上一轮因运行节点不可用或缺命令停下，节点现在{what}，平台自动接着做。"
+            "先确认之前缺的命令或环境现在有了，再"
+        )
+        if await _restart(
+            session,
+            row,
+            trigger="runtime",
+            note=head + NOTE_CONTINUE,
+            detail={"node_id": str(node_id), "cause": auto.get("cause")},
+        ):
+            woke += 1
+    return woke

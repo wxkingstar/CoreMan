@@ -44,6 +44,9 @@ PUBLIC_USER_FIELDS = (
 )
 
 
+GITHUB_LOGIN = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}")
+
+
 class UserPatch(BaseModel):
     """全部可选；用 model_fields_set 区分「未传」与「显式 null」。
 
@@ -57,6 +60,16 @@ class UserPatch(BaseModel):
     position: str | None = Field(default=None, max_length=200)
     skills: str | None = Field(default=None, max_length=2000)
     status: Literal["active", "disabled"] | None = None
+    # GitHub 用户名：GitHub 上的批准、`/merge` 评论认到这个人；空字符串或 null 为清除。
+    github_login: str | None = Field(default=None, max_length=39)
+
+    @field_validator("github_login")
+    @classmethod
+    def _github_login(cls, value: str | None) -> str | None:
+        value = (value or "").strip().removeprefix("@")
+        if value and not GITHUB_LOGIN.fullmatch(value):
+            raise ValueError("GitHub 用户名只能用字母、数字和短横线，不能以短横线开头")
+        return value or None
 
     def changes(self) -> dict[str, Any]:
         return self.model_dump(include=self.model_fields_set)
@@ -101,6 +114,7 @@ def user_out(
         "position": u.position,
         "skills": u.skills,
         "bot_accessible": u.bot_accessible,
+        "github_login": u.github_login,
         "manual_fields": list(u.manual_fields or []),
         "last_login_at": u.last_login_at,
         "identities": [
@@ -290,6 +304,11 @@ async def patch_user(
         k: (str(v) if isinstance(v, uuid.UUID) else v)
         for k, v in ((k, getattr(target, k)) for k in changes)
     }
+    login = changes.get("github_login")
+    if login and await session.scalar(
+        select(User.id).where(func.lower(User.github_login) == login.lower(), User.id != target.id)
+    ):
+        raise ApiError(409, 409, "这个 GitHub 用户名已经对应了别的成员")
     for k, v in changes.items():
         setattr(target, k, v)
     after = {

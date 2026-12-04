@@ -309,3 +309,37 @@ class WorkTaskMessage(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class GithubWebhookEvent(Base):
+    """收到的 GitHub webhook 事件：接口验签后只存一份裁剪过的载荷，调度器按顺序处理。
+
+    `delivery_id` 是 GitHub 的 X-GitHub-Delivery，重投同一条只存一次。处理完记 `processed_at`
+    和 `outcome`（做了什么、为什么忽略），保留 30 天。
+    """
+
+    __tablename__ = "github_webhook_events"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", name="uq_github_webhook_events_delivery"),
+        Index(
+            "github_webhook_events_pending_idx",
+            "id",
+            postgresql_where=text("processed_at IS NULL"),
+        ),
+        Index("github_webhook_events_head_idx", "repo", "head_sha"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    delivery_id: Mapped[str] = mapped_column(Text)
+    event: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    # owner/name，小写。
+    repo: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    head_sha: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    pr_numbers: Mapped[list[int]] = mapped_column(ARRAY(Integer()), server_default=text("'{}'"))
+    sender: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))

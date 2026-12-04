@@ -515,6 +515,8 @@ class FinalizeStage(ChatStageBase):
             return
         if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
             await self._observe_auto_switch(ctx, pre, out)
+            # 任务会话的一轮：任务已停在等额度，先试自动切换，换成了就提前接着做。
+            await self._work_after_limit(ctx, pre, out)
         if run is not None:
             from coreman.core.chat import background_runs
 

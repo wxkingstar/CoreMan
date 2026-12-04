@@ -70,6 +70,10 @@ def _owner(root: WorkTask, role: str) -> str:
     return str(((root.owners or {}).get(role) or {}).get("id") or "")
 
 
+def accepted(root: WorkTask) -> bool:
+    return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
+
+
 def acceptance_gap(root: WorkTask, person_id: uuid.UUID) -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
@@ -77,7 +81,7 @@ def acceptance_gap(root: WorkTask, person_id: uuid.UUID) -> str:
     """
     if root.goal_kind != "development":
         return ""
-    if any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or []):
+    if accepted(root):
         return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
@@ -223,6 +227,33 @@ def record_system(
         actor_type="system",
         actor_id=None,
         human_text=text,
+        detail=entry,
+    )
+
+
+def record_approval(
+    session: AsyncSession, root: WorkTask, stage: str, user: User, extra: dict[str, Any]
+) -> None:
+    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        **extra,
+    }
+    data[f"{stage}_by"] = str(user.id)
+    data["stage"], data["history"] = stage, [*(data.get("history") or []), entry]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
         detail=entry,
     )
 

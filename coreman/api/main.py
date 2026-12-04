@@ -39,6 +39,7 @@ from coreman.api.routers import (
     feishu_link_preview,
     feishu_open,
     feishu_personal,
+    github_webhook,
     health,
     health_report,
     infra_memories,
@@ -155,6 +156,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(systems_catalog.router)
     app.include_router(cloud_proxy.router)
     app.include_router(tower_callback.router)
+    app.include_router(github_webhook.router)
     app.include_router(feishu_link_preview.router)
     app.include_router(feishu_open.router)
     app.include_router(systems_catalog.admin_router)

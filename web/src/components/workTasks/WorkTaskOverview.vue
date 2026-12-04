@@ -208,6 +208,18 @@ async function copyDrive(): Promise<void> {
           {{ t('workTasks.copyDrive') }}
         </el-button>
       </span>
+      <span
+        v-else-if="detail.can_wake"
+        class="drive-actions"
+      >
+        <el-button
+          size="small"
+          data-test="wake-task"
+          @click="emit('start')"
+        >
+          {{ t('workTasks.wake') }}
+        </el-button>
+      </span>
     </div>
 
     <div

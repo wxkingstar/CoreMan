@@ -151,6 +151,8 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
     """
     if child.status in ("done", "cancelled"):
         return child.status
+    if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
+        return "running"
     if is_question(child) or asked or child.status == "review":
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
@@ -183,6 +185,10 @@ async def _line_text(
             return clip(f"✅ {who} 定了：{question}{answer}", LINE_MAX)
         if child.status == "cancelled":
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
+        if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
+            # 合并卡、发布卡点了同意，平台正在以他的身份合并、发布。
+            shipping = str((child.waiting_on or {}).get("human_text") or "平台正在处理")
+            return clip(f"⏳ {who} 同意了：{question} → {shipping}", LINE_MAX)
         text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
