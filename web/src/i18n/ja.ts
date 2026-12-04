@@ -518,7 +518,7 @@ export default {
     titlePlaceholder: '動詞から始め、求める結果を書く', oneLine: 'ひとこと説明', oneLinePlaceholder: '人向けの一文、要点だけ',
     manualStartHint: 'あとで始める場合、自動では始まりません。タスクページで「開始」を押すか、Feishu で「做 番号」と伝えるか、定期タスクで受け取らせてください。既定ではあなたが検収します。',
     startNow: 'いま開始', startNowHint: '作成するとすぐ始まります。あなたの立場で作業し、結果はあなたとの Feishu 個別チャットに届きます。まだ個別チャットがない場合、結果はタスクページに残り、検収や回答が必要なときにカードが届きます。既定ではあなたが検収します。',
-    start: '開始', resume: '続ける', started: '開始を指示しました', startFailed: 'タスクは作成・割り当て済みですが、すぐには開始できませんでした：{reason}',
+    start: '開始', resume: '続ける', wake: '確認を依頼', started: '開始を指示しました', startFailed: 'タスクは作成・割り当て済みですが、すぐには開始できませんでした：{reason}',
     briefInput: '背景と要件（AI 社員向け）', briefPlaceholder: '目的・背景・既知のデータ・制約・受け入れ基準など。詳しいほど聞き返しが減ります',
     priority: '優先度', priorities: { normal: '通常', high: '高', urgent: '緊急' }, due: '期限', reviewRequired: '完了後に自分が検収する',
     needsDrive: 'あなたの開始指示待ち', autoStart: '自動で開始', claimed: '受け取り済み',
@@ -528,7 +528,7 @@ export default {
     confirmAssign: '確定', principal: '代理元', reviewer: '検収者', noReview: '検収なし', parent: '親タスク', children: 'サブタスク',
     commentPlaceholder: 'コメント：全員が見られ、担当の AI 社員にも渡されます', comment: 'コメント',
     runs: 'AI 社員の実行記録（{n} 回）', fullEvents: 'すべてのイベントと詳細',
-    triggers: { subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', remark: '検収コメント後に再開', web: 'Web から開始', followup: '続きの依頼', api: 'API' },
+    triggers: { subtask: '上位からのサブタスク', resume: 'サブタスクの結果で再開', comment: 'コメント後に再開', child_comment: 'サブタスクへのコメント', handoff: '他の社員から引き継ぎ', dispatch: 'ディスパッチャーから引き継ぎ', chat: '会話で開始指示', cron: '定期タスクで受け取り', rerun: '差し戻して再実行', remark: '検収コメント後に再開', web: 'Web から開始', followup: '続きの依頼', api: 'API' },
     runStatuses: { running: '実行中', done: '納品済み', confirm: '確認待ち', failed: '行き詰まり', cancelled: 'キャンセル', waiting: 'サブタスク待ち' },
     overview: {
       states: { need_human: '人の対応待ち', running: '進行中', todo: '未着手', done: '完了', cancelled: 'キャンセル済み', shadow: '試運転' },

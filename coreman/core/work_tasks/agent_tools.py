@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -48,6 +49,9 @@ from coreman.core.work_tasks.service import now as task_now
 
 MAX_DEPTH = 3
 MAX_OPEN_CHILDREN = 5
+# wait_for 的 wake_at：到点由巡检叫醒牵头的调度员；时间按北京时间写给人看。
+WAKE_MAX = timedelta(days=7)
+WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_ASKS_PER_CHAIN = 3
 # 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。
 MAX_ASKS_PER_LEAD_CHAIN = 30
@@ -245,9 +249,12 @@ DESCRIPTIONS = {
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
         "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
-        "没有在等的子任务或问题时会失败，这时直接交付。"
+        "没有在等的子任务或问题、也没写 wake_at 时会失败，这时直接交付。"
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
-        "就一次比一次长）。"
+        "就一次比一次长）；要到某个时间再接着做（例如额度几点恢复、说好几点再叫某位员工），"
+        "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
+        "没有在等的子任务时也可以只写它。等的时候能管这件事的人补的话、在子任务上补的话"
+        "也会交回你，等不等由你定。"
     ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
@@ -417,6 +424,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
+            "wake_at": _STR,
         },
         "additionalProperties": False,
     },
@@ -1120,14 +1128,22 @@ async def wait_for(
     from coreman.core.work_tasks.flow import settled
 
     pending = [c for c in children if not settled(c)]
-    if not pending:
+    wake_at = _wake_at(row, (args or {}).get("wake_at"))
+    if not pending and wake_at is None:
         return {"error": "nothing_to_wait", "stop": False, "message": "没有在等结果的子任务或问题"}
     row.status, row.ask = "waiting", None
+    when = f"{wake_at.astimezone(WAKE_ZONE):%m-%d %H:%M}（北京时间）" if wake_at else ""
+    if pending:
+        text = f"等 {'、'.join(c.code for c in pending)} 的结果" + (f"，{when}再看" if when else "")
+    else:
+        text = f"{when}再接着做"
     row.waiting_on = {
         "kind": "task",
         "codes": [c.code for c in pending],
-        "human_text": clip(f"等 {'、'.join(c.code for c in pending)} 的结果", SUMMARY_MAX),
+        "human_text": clip(text, SUMMARY_MAX),
     }
+    if wake_at is not None:
+        row.waiting_on["wake_at"] = wake_at.isoformat()
     wake_on = (args or {}).get("wake_on")
     if wake_on is not None:
         if wake_on not in ("all", "any"):
@@ -1139,9 +1155,32 @@ async def wait_for(
         kind="waiting",
         actor_type="bot",
         actor_id=str(me.id),
-        detail={"codes": [c.code for c in pending]},
+        detail={
+            "codes": [c.code for c in pending],
+            **({"wake_at": wake_at.isoformat()} if wake_at else {}),
+        },
     )
-    return {"ok": True, "next": "结束这一轮；都有结果时平台把结果交回你"}
+    return {"ok": True, "next": "结束这一轮；有结果或到点时平台交回你"}
+
+
+def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
+    """到点叫醒：只给牵头的事（平台巡检到点叫醒它），要带时区、在将来、不超过 7 天。"""
+    if raw in (None, ""):
+        return None
+    if not is_lead(row) or row.parent_id is not None:
+        raise Invalid("wake_at 只能用在你牵头的事上")
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise Invalid("wake_at 要写成带时区的时间，如 2026-12-04T18:30:00+08:00") from exc
+    if at.tzinfo is None:
+        raise Invalid("wake_at 要带时区，如 2026-12-04T18:30:00+08:00")
+    now = task_now()
+    if at <= now:
+        raise Invalid("wake_at 要在将来")
+    if at - now > WAKE_MAX:
+        raise Invalid("wake_at 最多 7 天以后")
+    return at.astimezone(UTC)
 
 
 async def _person(session: AsyncSession, raw: Any, label: str) -> User:
