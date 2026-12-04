@@ -216,6 +216,14 @@ const closed = computed(() => !!detail.value && ['done', 'cancelled', 'shadow'].
 // 页面开着时每 15 秒悄悄取一次最新的：盯进展的人不用手动刷新。已经结束的任务、没在看的标签页、
 // 正在提交操作或正在选人指派时不取；取回来的和现在一样就不动页面。
 const REFRESH_MS = 15_000
+/** 把增量取回的经过接到已有的后面；等待期间页面可能已整份换过，按编号去重。 */
+function mergeEvents(base: WorkTaskDetail, fetched: WorkTaskDetail): WorkTaskDetail {
+  if (fetched.events_after === undefined) return fetched
+  const last = base.events[base.events.length - 1]?.id ?? 0
+  const merged: WorkTaskDetail = { ...fetched, events: [...base.events, ...fetched.events.filter(e => e.id > last)] }
+  delete merged.events_after
+  return merged
+}
 // 详情可能有上百 KB，慢网络下一次取超过 15 秒时，不再叠发新请求把连接越堵越慢。
 let refreshing = false
 async function refresh(): Promise<void> {
@@ -224,8 +232,10 @@ async function refresh(): Promise<void> {
   const current = code.value
   refreshing = true
   try {
-    const next = await workTasks.get(current)
-    if (code.value !== current || busy.value || assigning.value) return
+    // 经过只追加不改：只取最后一条之后的，长任务不用每次拉回上千条。
+    const fetched = await workTasks.get(current, detail.value.events[detail.value.events.length - 1]?.id)
+    if (code.value !== current || busy.value || assigning.value || !detail.value) return
+    const next = mergeEvents(detail.value, fetched)
     if (JSON.stringify(next) !== JSON.stringify(detail.value)) detail.value = next
   } catch {
     // 悄悄取失败不打扰人，下一次再取。

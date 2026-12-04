@@ -356,6 +356,7 @@ async def work_task_stats(
 async def get_work_task(
     code: str,
     format: Literal["json", "md"] = Query("json"),
+    after_event: int | None = Query(None, ge=0),
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any] | PlainTextResponse:
@@ -365,6 +366,11 @@ async def get_work_task(
     if format == "md":
         # 给 AI 读的纯文本：没有页面样式和按钮，只有内容。
         return PlainTextResponse(markdown.render(data), media_type="text/markdown; charset=utf-8")
+    if after_event is not None:
+        # 详情页定时刷新用：经过只追加不改，只回传这之后的几条，其余字段照旧全量。
+        # 长任务的经过可达上千条、几百 KB，每 15 秒全量回传会把慢网络堵住。
+        data["events"] = [e for e in data["events"] if e["id"] > after_event]
+        data["events_after"] = after_event
     return {"code": 0, "data": data}
 
 

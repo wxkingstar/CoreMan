@@ -577,6 +577,40 @@ async def test_detail_lists_status_of_every_task_code_on_the_page(
     }
 
 
+async def test_detail_returns_only_events_after_the_given_one(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    task = await _seed(db_session)
+    for text in ("拉明细", "算比率"):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=task.id, kind="progress", actor_type="system", human_text=text
+            )
+        )
+    await db_session.commit()
+    await login_as(client, db_session, role="member")
+    full = (await client.get(f"/api/admin/work-tasks/{task.code}")).json()["data"]
+    ids = [e["id"] for e in full["events"]]
+    assert len(ids) == 3
+    assert "events_after" not in full
+
+    part = (
+        await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": ids[0]})
+    ).json()["data"]
+    assert [e["id"] for e in part["events"]] == ids[1:]
+    assert part["events_after"] == ids[0]
+    # 其余字段照旧全量。
+    assert part["overview"] == full["overview"]
+    assert part["agent"] == full["agent"]
+
+    latest = (
+        await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": ids[-1]})
+    ).json()["data"]
+    assert latest["events"] == []
+    bad = await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": -1})
+    assert bad.status_code in (400, 422)
+
+
 async def test_detail_as_markdown_for_ai(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
