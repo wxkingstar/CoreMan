@@ -551,6 +551,7 @@ export default {
       autoStart: { name: '自動で開始', body: '作成するとすぐ始まり、指示は要りません。グループのディスパッチャー、API、AI 社員が分けたサブタスクがこれに当たります。' },
       claimed: { name: '受け取り済み', body: 'AI 社員がこの件を受け取り、作業を始めています。' },
     },
+    runningChildrenWarn: '配下の {n} 件のサブタスクが実行中です。このタスクを閉じると、それらも停止してキャンセルされます：{codes}。続けますか？',
     deliverPrompt: '結果をひとことで（人向け、60 字以内）', cancelPrompt: 'キャンセルの理由は？', reopenPrompt: '再開の理由は？（任意）',
   },
   groupObserve: {

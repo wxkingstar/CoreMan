@@ -549,6 +549,7 @@ export default {
       autoStart: { name: '自动开工', body: '建好就自己开始，不用人叫。群里调度员派的、接口发起的、AI 员工拆出来的子任务都是这样。' },
       claimed: { name: '已领取', body: 'AI 员工已经接手这件事，并且开过工。' },
     },
+    runningChildrenWarn: '下面有 {n} 件子任务正在执行，关掉这件会把它们一并叫停并取消：{codes}。确定继续吗？',
     deliverPrompt: '一句话写结果（给人看，60 字以内）', cancelPrompt: '为什么取消？', reopenPrompt: '为什么重开？（可选）',
   },
   groupObserve: {

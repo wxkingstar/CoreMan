@@ -507,6 +507,7 @@ const en = {
       autoStart: { name: 'Starts automatically', body: 'Starts as soon as it is created, with nobody telling it to. Tasks from a group dispatcher, the API, or split off by an AI employee work this way.' },
       claimed: { name: 'Claimed', body: 'The AI employee has taken this task and has started on it.' },
     },
+    runningChildrenWarn: '{n} subtask(s) below are still running. Closing this task stops and cancels them too: {codes}. Continue?',
     deliverPrompt: 'The result in one line (for people, up to 60 characters)', cancelPrompt: 'Why cancel?', reopenPrompt: 'Why reopen? (optional)',
   },
   groupObserve: {

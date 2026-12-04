@@ -12,13 +12,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     WORK_TASK_PRIORITIES,
     Bot,
     User,
@@ -768,25 +770,37 @@ async def watch(session: AsyncSession, row: WorkTask, user: User, on: bool) -> N
 # ---- 查询 ----------------------------------------------------------------------------------
 
 
+def parent_open() -> Any:
+    """顶层的事，或上级还没结束的子任务。上级关了还开着的子任务（级联之前留下的）不再找人、不再催。"""
+    parent = aliased(WorkTask)
+    return or_(
+        WorkTask.parent_id.is_(None),
+        exists().where(parent.id == WorkTask.parent_id, parent.status.in_(WORK_TASK_OPEN)),
+    )
+
+
 def needs_me(user_id: uuid.UUID) -> Any:
     """「待我处理」：我手上的、问我的、在等我的，以及我派给 AI 员工还没被领取的。"""
     me = str(user_id)
-    return or_(
-        and_(WorkTask.assignee_user_id == user_id, WorkTask.status.in_(HELD)),
-        WorkTask.ask["to_user_id"].astext == me,
-        and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
-        and_(
-            WorkTask.principal_user_id == user_id,
-            WorkTask.assignee_bot_id.is_not(None),
-            WorkTask.start_mode == "manual",
-            WorkTask.claimed_at.is_(None),
-            WorkTask.status == "todo",
-        ),
-        and_(
-            WorkTask.requester_user_id == user_id,
-            WorkTask.assignee_bot_id.is_(None),
-            WorkTask.assignee_user_id.is_(None),
-            WorkTask.status == "todo",
+    return and_(
+        parent_open(),
+        or_(
+            and_(WorkTask.assignee_user_id == user_id, WorkTask.status.in_(HELD)),
+            WorkTask.ask["to_user_id"].astext == me,
+            and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
+            and_(
+                WorkTask.principal_user_id == user_id,
+                WorkTask.assignee_bot_id.is_not(None),
+                WorkTask.start_mode == "manual",
+                WorkTask.claimed_at.is_(None),
+                WorkTask.status == "todo",
+            ),
+            and_(
+                WorkTask.requester_user_id == user_id,
+                WorkTask.assignee_bot_id.is_(None),
+                WorkTask.assignee_user_id.is_(None),
+                WorkTask.status == "todo",
+            ),
         ),
     )
 

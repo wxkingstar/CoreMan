@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, execute, progress
+from coreman.core.work_tasks import cards, cascade, execute, progress
 from coreman.core.work_tasks.service import PLAN_BRIEF_PREFIX, WorkTaskError, add_event, name_of
 
 DETAIL_LIMIT = 6000
@@ -42,6 +42,12 @@ async def settle(
     actor_id: uuid.UUID | None,
     base_url: str,
 ) -> None:
+    if row.status in cascade.CLOSED and before_status not in cascade.CLOSED:
+        # 这件刚结束：下面还开着的子任务一并取消，不再挂在人的待办里、不再催。
+        actor_type, actor = cascade.actor(actor_id)
+        await cascade.close_descendants(
+            session, row, actor_type=actor_type, actor_id=actor, base_url=base_url
+        )
     await cards.sync(
         session,
         row,

@@ -21,7 +21,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
 from coreman.core.work_tasks import cards
-from coreman.core.work_tasks.service import add_event, clip
+from coreman.core.work_tasks.service import add_event, clip, parent_open
 
 SOON = timedelta(hours=24)
 # 群里的提问卡发出后多久没人答就提醒一次；太久以前的不再补提醒。
@@ -102,6 +102,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 WorkTask.origin_ref.is_(None),
                 WorkTask.overdue_notified_at.is_(None),
+                parent_open(),
                 # 已经提醒过「快到期」、还没超期的不占名额。
                 or_(WorkTask.due_at <= now, WorkTask.due_reminded_at.is_(None)),
             )
@@ -147,6 +148,7 @@ async def remind_asks(session: AsyncSession, now: datetime) -> int:
                 WorkTask.assignee_user_id.is_not(None),
                 WorkTask.brief.like(f"{progress.ASK_PREFIX}%"),
                 WorkTask.status.in_(WORK_TASK_OPEN),
+                parent_open(),
                 WorkTask.created_at <= now - ASK_REMIND_AFTER,
                 WorkTask.created_at >= now - ASK_REMIND_WINDOW,
             )

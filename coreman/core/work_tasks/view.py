@@ -502,6 +502,12 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
         ),
         "parent": {"code": parent.code, "title": parent.title} if parent else None,
         "children": children_out,
+        # 关这件之前提示：下面还在执行的会被一并叫停、取消（见 cascade）。
+        "running_descendants": [
+            {"code": t.code, "title": t.title}
+            for t in tree[1:]
+            if row.status in WORK_TASK_OPEN and t.status == "in_progress"
+        ],
         "overview": await overview(session, row, children, tree, events, names, user),
         "events": [
             {

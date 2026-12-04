@@ -1316,7 +1316,7 @@ def register_tasks(sub: Any) -> None:
         p = leaf(ops, name, help_text, tasks_text)
         p.add_argument("code", help="任务编号")
         p.add_argument("text", nargs="?" if name != "comment" else None, default="", help="内容")
-        if name == "cancel":
+        if name in ("cancel", "complete"):
             add_yes(p)
 
     p = leaf(ops, "update", "修改任务（只改给出的字段）", tasks_update)
@@ -1663,6 +1663,15 @@ async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:
 async def tasks_text(c: AdminClient, args: argparse.Namespace) -> int:
     if args.operation == "cancel" and not args.yes:
         raise CliError(f"取消 {args.code} 会通知相关的人，确认无误后加 --yes 再执行")
+    if args.operation == "complete" and not args.yes:
+        # 关这件会把下面没结束的子任务一并取消：还在执行的先提示，确认后加 --yes。
+        running = (await c.get(f"{TASKS}/{args.code}")).get("running_descendants") or []
+        if running:
+            codes = "、".join(f"{r['code']} {r['title']}" for r in running[:5])
+            raise CliError(
+                f"{args.code} 下面有 {len(running)} 件子任务正在执行（{codes}），"
+                "完成这件会一并叫停并取消它们；确认后加 --yes 再执行"
+            )
     path = f"{TASKS}/{args.code}/{args.operation}"
     return echo(args, await c.request("POST", path, body={"text": args.text}))
 
