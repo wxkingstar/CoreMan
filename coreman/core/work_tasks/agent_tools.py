@@ -914,7 +914,11 @@ async def ask_human(
                 else ""
             )
         )
-    if merge and top is not None and (gap := delivery.acceptance_gap(top, person.id)):
+    if (
+        merge
+        and top is not None
+        and (gap := delivery.acceptance_gap(top, person.id, str(merge.get("head") or "")))
+    ):
         raise Invalid(gap)
     await _check_pending(session, person)
     await _check_room(session, row)

@@ -157,12 +157,16 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
     if root.goal_kind == "development":
         stage = "merge_approved" if action == "merge" else "release_approved"
         if action == "merge":
-            gap = delivery.acceptance_gap(root, user.id)
+            head = str((ask.get("merge") or {}).get("head") or "")
+            gap = delivery.acceptance_gap(root, user.id, head)
             if gap:
                 raise WorkTaskError(409, gap)
-            if not delivery.accepted(root):
-                # 合并卡问的就是需求负责人：他点同意同时算验收，先记验收再记批准合并。
-                delivery.record_approval(session, root, "accepted", user, {})
+            if delivery.needs_acceptance(root, head):
+                # 合并卡问的就是需求负责人：他点同意同时算验收（绑定卡上的提交），
+                # 先记验收再记批准合并。
+                delivery.record_approval(
+                    session, root, "accepted", user, {"head": head} if head else {}
+                )
         merge = ask.get("merge") or {}
         extra = {key: merge[key] for key in ("preview_url", "report_url", "head") if merge.get(key)}
         delivery.record_approval(session, root, stage, user, extra)
