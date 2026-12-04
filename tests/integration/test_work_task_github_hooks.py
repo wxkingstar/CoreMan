@@ -63,6 +63,11 @@ async def _pr_open(db_session, row, lead, turn) -> None:
     assert (
         await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
     )["ok"]
+    # 需求方已在分支环境验收过：之后才能问合并。
+    data = dict(row.delivery)
+    data["history"] = [*data["history"], {"stage": "accepted"}]
+    row.delivery = data
+    await db_session.flush()
 
 
 async def test_wait_for_ci_hands_back_failed_runs(db_session, monkeypatch: pytest.MonkeyPatch):

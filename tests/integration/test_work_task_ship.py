@@ -89,6 +89,11 @@ async def _setup(db_session, monkeypatch, result: mcp_client.ToolResult, *, merg
     monkeypatch.setattr(merge_review, "read", read)
     monkeypatch.setattr(mcp_client, "call_tool", call)
     await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    # 需求方已在分支环境验收过：之后才能问合并。
+    data = dict(row.delivery)
+    data["history"] = [*data["history"], {"stage": "accepted", "approver_id": str(alice.id)}]
+    row.delivery = data
+    await db_session.commit()
     return lead, bob, alice, turn, row, gateway
 
 
@@ -381,3 +386,30 @@ async def test_merge_card_says_the_report_is_still_valid(
     question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
     assert question.ask["merge"]["report_note"] == "报告基于 aaaaaaa，之后只改了测试"
     assert "之后只改了测试" in str(cards.ask_elements(question, question.ask))
+
+
+async def test_merge_card_to_the_requirement_owner_counts_as_acceptance(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    # 还没验收：问别人合并不行，问需求负责人（alice）可以，他点同意先记验收再记批准合并。
+    data = dict(row.delivery)
+    data["history"] = [h for h in data["history"] if h.get("stage") != "accepted"]
+    row.delivery = data
+    await db_session.commit()
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {"question": "同意吗？", "context": "看过再定", "to_user_id": str(bob.id), **MERGE_CARD},
+    )
+    assert refused["error"] == "invalid_arguments" and "验收" in refused["message"]
+
+    question = await _ask(db_session, row, lead, turn, alice, MERGE_CARD)
+    await _click(db_session, question, alice, "merge_ok")
+    stages = [h["stage"] for h in row.delivery["history"]]
+    assert stages[-2:] == ["accepted", "merge_approved"]
