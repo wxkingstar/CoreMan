@@ -64,6 +64,10 @@ SEAT_OPERATIONS = frozenset(
 )
 # 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
 SEAT_QUOTA_PROBE = "seat-quota-probe"
+# 守护进程写进 cli-bin、AI 照提示词会调的命令；ping 报出 PATH 里找得到哪些，巡检据此认出漏升的节点。
+CLI_COMMANDS = ("coreman-worktree", "coreman-dev")
+# 发布包根目录里的源码摘要清单（见 build.py）；从源码直接跑时没有。
+SOURCE_MANIFEST = Path(__file__).resolve().parents[1] / "SOURCE-MANIFEST.json"
 
 
 class OperationError(Exception):
@@ -188,6 +192,15 @@ def atomic_write(path: Path, content: str, *, durable: bool = False) -> None:
             os.fsync(parent_fd)
         finally:
             os.close(parent_fd)
+
+
+def package_digest() -> str | None:
+    """本机装的发布包的源码摘要，与平台下发的发布包清单比对即知是否最新；读不到返回 None。"""
+    try:
+        value = json.loads(SOURCE_MANIFEST.read_text())["source_digest"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
 
 
 class Agent:
@@ -1561,6 +1574,9 @@ class Agent:
                 "memory_layout": 2,
                 # 能按会话删掉一次性回合留下的对话记录（知识库的抽取回合用）。
                 "session_purge": 1 if self.provider in ("claude", "codex") else 0,
+                # 本机发布包的源码摘要与 cli-bin 里找得到的命令：巡检用来核对节点是否升到最新包。
+                "source_digest": package_digest(),
+                "cli_commands": [name for name in CLI_COMMANDS if shutil.which(name)],
                 # 同一网络区的节点之间，换机压缩包可由目标节点直接拉取，不经平台中转。
                 **(
                     {"workspace_direct": direct}
