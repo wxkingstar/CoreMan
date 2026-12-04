@@ -34,9 +34,25 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # rerun：验收退回；comment：停下后人补了话；subtask：上级 AI 员工派的子任务；
 # resume：等的子任务都有结果了；handoff：别的员工整件转交过来；
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
-TRIGGERS = ("chat", "web", "cron", "rerun", "comment", "subtask", "resume", "handoff", "patrol")
+# quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
+# 恢复或升级、人存好了凭证），见 wakeups。
+TRIGGERS = (
+    "chat",
+    "web",
+    "cron",
+    "rerun",
+    "comment",
+    "subtask",
+    "resume",
+    "handoff",
+    "patrol",
+    "quota",
+    "retry",
+    "runtime",
+    "credential",
+)
 # 不需要「待领取」状态就能开工的触发方式。
-_RESTART = ("rerun", "remark", "resume", "patrol")
+_RESTART = ("rerun", "remark", "resume", "patrol", "quota", "retry", "runtime")
 
 
 async def start(
@@ -152,6 +168,10 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事都有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
+        "quota": f"额度恢复，{bot.name}自动接着做",
+        "retry": f"上一轮中断，{bot.name}自动接着做",
+        "runtime": f"运行节点可用了，{bot.name}自动接着做",
+        "credential": f"{who}存好了凭证，{bot.name}接着做",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None:

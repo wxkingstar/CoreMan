@@ -832,11 +832,12 @@ def restartable(row: WorkTask) -> bool:
     """AI 员工这一轮停下来等人（卡住、等确认、没交出去）：人补了话或叫它，就再做一次。
 
     人派的、调度员派的都一样：人回复了就该唤起它，看补的信息能不能让事情接着往下走。
+    在等平台自动接着做的（额度、中断重试，见 wakeups）人也能先叫它。
     """
     return (
         row.assignee_bot_id is not None
         and row.status == "waiting"
-        and (row.waiting_on or {}).get("kind") == "human"
+        and (row.waiting_on or {}).get("kind") in ("human", "retry")
     )
 
 

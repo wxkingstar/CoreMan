@@ -375,6 +375,7 @@ class SchedulerService(Service):
             patrol,
             pr_watch,
             sources,
+            wakeups,
         )
 
         while not self._stop.is_set():
@@ -394,6 +395,10 @@ class SchedulerService(Service):
                         woke = await patrol.tick(
                             session, now, decider_mod.from_settings(get_settings())
                         )
+                        await session.commit()
+                    # 外部条件解开了（额度恢复、中断后重试、运行节点恢复或升级）：自动接着做。
+                    async with self._factory() as session:
+                        woke += await wakeups.tick(session, now, get_settings().public_base_url)
                         await session.commit()
                     # 等你处理的消息流卡片、每天 10 点的每日进展：都不用模型。
                     async with self._factory() as session:
