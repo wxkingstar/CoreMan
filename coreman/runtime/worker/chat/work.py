@@ -49,6 +49,7 @@ from coreman.core.work_tasks import (
     group_manage,
     progress,
     service,
+    wakeups,
 )
 from coreman.core.work_tasks.service import WorkTaskError, name_of, to_review
 from coreman.runtime.worker.chat.inbound import joined_text, message_type_of
@@ -514,7 +515,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             )
         elif trigger == "comment":
             lines.append(f"这一轮是代表人看过后补充的话，按它接着做：{extra}")
-        elif trigger == "patrol":
+        elif trigger in ("patrol", "quota", "retry", "runtime", "credential"):
             lines.append(extra)
         elif discussing(ctx):
             lines.append(f"这一批群里的讨论：\n{extra}")
@@ -688,6 +689,8 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
     waiting = row.waiting_on or {}
     if row.status == "done":
         return "✅ 已完成"
+    if wakeups.waiting_retry(row):
+        return f"⏳ {waiting.get('human_text') or '等平台自动接着做'}"
     if row.status == "review":
         reviewer = await session.get(User, row.reviewer_user_id or principal_of(row))
         return f"🟡 等{name_of(reviewer)}验收"
@@ -746,6 +749,7 @@ async def final_transition(
         log_status=verdict.log_status,
         error_message=verdict.error_message,
         base_url=ctx.public_base_url,
+        error_code=verdict.error_code,
     )
 
 
@@ -806,6 +810,8 @@ async def settle_background(session: AsyncSession, run: BackgroundRun, base_url:
         log_status=status,
         error_message=error,
         base_url=base_url,
+        # 节点中断按运行节点不可用记：节点恢复后自动接着做（见 wakeups）。
+        error_code="run_interrupted" if state == "lost" else None,
     )
 
 
@@ -951,6 +957,7 @@ async def settle_turn(
     log_status: str,
     error_message: str | None,
     base_url: str,
+    error_code: str | None = None,
 ) -> str | None:
     """`final_transition` 的本体：按一轮的回复（body，已去掉末尾提示）定任务的结果。"""
     row = (
@@ -1010,6 +1017,42 @@ async def settle_turn(
     missing = str((submitted.agent_detail or {}).get("missing") or "") if submitted else ""
     if not missing and (found := _MISSING.match(first)):
         missing = found.group(1).strip()
+    if submitted is None and reported is None and log_status not in ("success", "ask_user"):
+        # 额度用完、连接出错、到了总时限：不是事情本身做不下去，停下等平台自动接着做。
+        failure = (first or error_message or log_status)[:SUMMARY_LIMIT]
+        if await wakeups.park_failed(
+            session,
+            row,
+            bot_id=bot_id,
+            error_code=error_code,
+            body=body,
+            failure=failure,
+            chat_task_id=chat_task_id,
+            now=now,
+        ):
+            return await _parked(
+                session, row, run, before_ask, before_status, failure, now, base_url
+            )
+    form = (
+        await wakeups.open_form(session, chat_task_id)
+        if submitted is None and reported is None and not missing
+        else None
+    )
+    if form is not None:
+        # 这一轮向人要了凭证、表单还没填：停下等他填，填了平台接着做。
+        said = await wakeups.wait_for_form(session, row, form)
+        session.add(
+            WorkTaskEvent(
+                work_task_id=row.id,
+                kind="need_confirm",
+                actor_type="bot",
+                actor_id=str(bot_id),
+                human_text=said,
+                agent_detail={"status": log_status, "reply": body[:4000]},
+                chat_task_id=chat_task_id,
+            )
+        )
+        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
     if (
         is_lead(row)
         and row.parent_id is None
@@ -1087,6 +1130,11 @@ async def settle_turn(
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
+    if outcome == "failed":
+        # 运行节点不可用、缺命令：照旧停下等人，节点恢复或升级后平台自动接着做。
+        await wakeups.mark_runtime(
+            session, row, bot_id=bot_id, error_code=error_code, now=now, chat_task_id=chat_task_id
+        )
     if run is not None:
         status = "confirm" if outcome == "input" else outcome
         run.status, run.outcome, run.ended_at = status, text, now
@@ -1115,6 +1163,32 @@ async def settle_turn(
             chat_task_id=chat_task_id,
         )
     )
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        actor_id=None,
+        base_url=base_url,
+    )
+    return await state_line(session, row)
+
+
+async def _parked(
+    session: AsyncSession,
+    row: WorkTask,
+    run: WorkTaskRun | None,
+    before_ask: dict[str, Any] | None,
+    before_status: str,
+    outcome: str,
+    now: datetime,
+    base_url: str,
+) -> str | None:
+    """这一轮停在等外部条件（额度、重试、凭证）：记下运行记录，同步卡片。"""
+    if run is not None:
+        status = "confirm" if row.waiting_on and row.waiting_on.get("kind") == "human" else "failed"
+        run.status, run.outcome, run.ended_at = status, outcome[:SUMMARY_LIMIT], now
     await session.flush()
     await flow.settle(
         session,
