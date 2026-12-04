@@ -26,7 +26,7 @@ PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 CHECK_EVERY = timedelta(minutes=5)
 # 收 webhook 时（见 github_hooks）合并当场就记，轮询只防事件丢了。
 FALLBACK_EVERY = timedelta(minutes=30)
-WATCHED = ("pr_open", "testing", "merge_approved")
+WATCHED = ("pr_open", "testing", "accepted", "merge_approved")
 TIMEOUT = 10.0
 
 

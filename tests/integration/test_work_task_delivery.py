@@ -44,6 +44,20 @@ REPORT = "https://files.example.com/review-7.html"
 REVIEW = {"report_url": REPORT, "report_commit": "a" * 40}
 
 
+async def _accept(db_session, row, lead, turn, person):
+    """需求负责人在分支环境验收通过，记 accepted。"""
+    await _ask_and_answer(db_session, row, lead, turn, person)
+    done = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "accepted", "approver_id": str(person.id)},
+    )
+    assert done["ok"], done
+
+
 async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok"):
     """问合并：带 PR、分支测试环境和评审报告；person 在卡上作答。"""
     asked = await _use(
@@ -89,6 +103,7 @@ async def test_development_task_ends_only_when_released(
         await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
     )["ok"]
     assert "**已开 PR**" in delivery.line(row)
+    await _accept(db_session, row, lead, turn, alice)
 
     # 拍板人必须在这件事里回答过问题。
     nobody = await _use(
@@ -212,6 +227,7 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
 ):
     """问合并必须给 PR 链接、分支测试环境和当前提交的评审报告；卡上是三个打开按钮，选项由平台定。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _accept(db_session, row, lead, turn, alice)
     base = {"question": "同意合并吗？", "context": "背景", "to_user_id": str(bob.id)}
     no_env = await _use(db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR})
     assert no_env["error"] == "invalid_arguments" and "分支测试环境" in no_env["message"]
@@ -300,6 +316,7 @@ async def test_new_commits_after_the_approval_need_a_new_review(
 
     monkeypatch.setattr(merge_review, "read", current)
     await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    await _accept(db_session, row, lead, turn, alice)
     refused = await _merge_card(db_session, row, lead, turn, bob, answer="other")
     assert refused.status == "done"
     said_no = await _use(
@@ -336,3 +353,48 @@ async def test_new_commits_after_the_approval_need_a_new_review(
     entry = row.delivery["history"][-1]
     assert entry["preview_url"] == PREVIEW and entry["head"] == "a" * 40
     assert entry["report_url"] == REPORT
+
+
+async def test_merge_waits_for_the_requirement_owner_to_accept(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人在分支环境验收过才能问合并、记批准合并；别人不能替他验收，技术负责人可写明理由免验收。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert row.owners["requirement"]["id"] == str(alice.id)
+    assert row.owners["tech"]["id"] == str(bob.id)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    ask = {
+        "question": "同意合并吗？",
+        "context": "背景",
+        "to_user_id": str(bob.id),
+        "pr_url": PR,
+        "preview_url": PREVIEW,
+        **REVIEW,
+    }
+    early = await _use(db_session, row, lead, turn, "ask_human", ask)
+    assert early["error"] == "invalid_arguments" and "验收" in early["message"]
+    # 问的正是需求负责人：合并卡同时算他验收。
+    assert (
+        await _use(db_session, row, lead, turn, "ask_human", {**ask, "to_user_id": str(alice.id)})
+    ).get("code")
+
+    # 技术负责人不写理由不能替需求负责人验收；写明理由算免验收。
+    await _ask_and_answer(db_session, row, lead, turn, bob)
+    stage = {"stage": "accepted", "approver_id": str(bob.id)}
+    bare = await _use(db_session, row, lead, turn, "record_stage", stage)
+    assert bare["error"] == "invalid_arguments" and "需求负责人" in bare["message"]
+    nope = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert nope["error"] == "invalid_arguments" and "accepted" in nope["message"]
+    waived = await _use(
+        db_session, row, lead, turn, "record_stage", {**stage, "note": "只改了定时任务，没有页面"}
+    )
+    assert waived["ok"] and row.delivery["accepted_by"] == str(bob.id)
+    assert "**需求方验收**" in delivery.line(row)
+    assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
