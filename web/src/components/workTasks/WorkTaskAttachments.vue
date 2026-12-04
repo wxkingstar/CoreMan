@@ -116,6 +116,49 @@ async function loadThumb(item: WorkTaskAttachment & { preview: PreviewKind | nul
     fetching.delete(item.id)
   }
 }
+/**
+ * 缩略图要取回整张原图：滚到附近才取，同时最多取两张。
+ * 不然一进页面十几张图一起下，慢网络下会把任务详情和刷新请求都堵住。
+ */
+const THUMB_PARALLEL = 2
+type ThumbItem = WorkTaskAttachment & { preview: PreviewKind | null }
+const waiting: ThumbItem[] = []
+let active = 0
+function queueThumb(item: ThumbItem): void {
+  if (item.preview !== 'image' || item.size > THUMB_LIMIT) return
+  if (waiting.some((w) => w.id === item.id)) return
+  waiting.push(item)
+  pump()
+}
+function pump(): void {
+  while (alive && active < THUMB_PARALLEL && waiting.length) {
+    const next = waiting.shift()!
+    active += 1
+    void loadThumb(next).finally(() => {
+      active -= 1
+      pump()
+    })
+  }
+}
+const observer = typeof IntersectionObserver === 'undefined'
+  ? null
+  : new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue
+      observer?.unobserve(entry.target)
+      const item = files.value.find((f) => f.id === Number((entry.target as HTMLElement).dataset.attachmentId))
+      if (item) queueThumb(item)
+    }
+  }, { rootMargin: '200px' })
+function watchThumb(el: unknown, item: ThumbItem): void {
+  if (!(el instanceof HTMLElement) || item.preview !== 'image' || thumbs.value[item.id]) return
+  if (!observer) {
+    queueThumb(item)
+    return
+  }
+  el.dataset.attachmentId = String(item.id)
+  observer.observe(el)
+}
 function thumbBroken(id: number): void {
   dropThumb(id)
   thumbFailed.value = { ...thumbFailed.value, [id]: true }
@@ -150,7 +193,6 @@ function show(item: WorkTaskAttachment & { preview: PreviewKind | null }): void 
 async function load(): Promise<void> {
   try {
     items.value = await workTasks.attachments(props.code)
-    files.value.forEach((item) => void loadThumb(item))
   } catch {
     items.value = []
   }
@@ -233,6 +275,7 @@ function dropped(event: DragEvent): void {
 onMounted(load)
 onBeforeUnmount(() => {
   alive = false
+  observer?.disconnect()
   Object.values(thumbs.value).forEach((url) => URL.revokeObjectURL(url))
 })
 </script>
@@ -273,6 +316,7 @@ onBeforeUnmount(() => {
       <li
         v-for="item in files"
         :key="item.id"
+        :ref="(el) => watchThumb(el, item)"
         class="file"
         data-test="attachment-item"
       >
