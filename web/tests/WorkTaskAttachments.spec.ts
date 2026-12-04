@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
   uploadAttachment: vi.fn(),
   deleteAttachment: vi.fn(),
   attachmentUrl: (code: string, id: number) => `/api/admin/work-tasks/${code}/attachments/${id}/download`,
+  attachmentThumbUrl: (code: string, id: number) => `/api/admin/work-tasks/${code}/attachments/${id}/thumbnail`,
 }))
 vi.mock('@/api/workTasks', () => ({ workTasks: api }))
 const httpGet = vi.hoisted(() => vi.fn())
@@ -34,7 +35,7 @@ describe('WorkTaskAttachments', () => {
   it('图片直接显示缩略图，点缩略图全屏预览；太大的和取不到的照旧显示色块', async () => {
     api.attachments.mockResolvedValue([
       { id: 1, filename: '现场.jpg', content_type: '', size: 2048, from: '李雷', added_at: null, can_delete: true },
-      { id: 2, filename: '原图.png', content_type: 'image/png', size: 20 * 1024 * 1024, from: '李雷', added_at: null },
+      { id: 2, filename: '原图.png', content_type: 'image/png', size: 30 * 1024 * 1024, from: '李雷', added_at: null },
       { id: 3, filename: '坏图.png', content_type: 'image/png', size: 10, from: '李雷', added_at: null },
       { id: 4, filename: '说明.txt', content_type: 'text/plain', size: 10, from: '李雷', added_at: null },
     ])
@@ -47,10 +48,11 @@ describe('WorkTaskAttachments', () => {
     const wrapper = mountIt()
     await flushPromises()
     expect(httpGet.mock.calls.map((c) => c[0])).toEqual([
-      '/api/admin/work-tasks/T-1/attachments/1/download',
+      '/api/admin/work-tasks/T-1/attachments/1/thumbnail',
+      '/api/admin/work-tasks/T-1/attachments/3/thumbnail',
       '/api/admin/work-tasks/T-1/attachments/3/download',
     ])
-    expect((created.mock.calls[0] as unknown as [Blob])[0].type).toBe('image/jpeg')
+    expect((created.mock.calls[0] as unknown as [Blob])[0].type).toBe('image/webp')
     const thumbs = wrapper.findAll('[data-test="attachment-thumb"]')
     expect(thumbs).toHaveLength(1)
     expect(thumbs[0].find('img').attributes('src')).toBe('blob:thumb')
@@ -111,7 +113,7 @@ describe('WorkTaskAttachments', () => {
       expect(httpGet).not.toHaveBeenCalled()
       notify([{ isIntersecting: true, target: observed[0] }])
       await flushPromises()
-      expect(httpGet).toHaveBeenCalledWith('/api/admin/work-tasks/T-1/attachments/1/download', expect.anything())
+      expect(httpGet).toHaveBeenCalledWith('/api/admin/work-tasks/T-1/attachments/1/thumbnail', expect.anything())
       expect(wrapper.find('[data-test="attachment-thumb"]').exists()).toBe(true)
       wrapper.unmount()
     } finally {
@@ -244,7 +246,7 @@ describe('WorkTaskAttachments', () => {
     await wrapper.find('[data-test="attachment-name"]').trigger('click')
     await flushPromises()
     expect(httpGet).toHaveBeenCalledWith('/api/admin/work-tasks/T-1/attachments/7/download', expect.objectContaining({ responseType: 'blob' }))
-    expect((created.mock.calls[0] as unknown as [Blob])[0].type).toBe('image/png')
+    expect((created.mock.calls[created.mock.calls.length - 1] as unknown as [Blob])[0].type).toBe('image/png')
     const img = document.querySelector('[data-test="attachment-preview-image"]') as HTMLImageElement
     expect(img.getAttribute('src')).toBe('blob:preview')
     window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
@@ -287,6 +289,34 @@ describe('WorkTaskAttachments', () => {
     expect(event.defaultPrevented).toBe(false)
     expect(httpGet).not.toHaveBeenCalled()
     expect(document.querySelector('[data-test="attachment-preview"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('缩略图取不到时退回原图', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 3, filename: '现场.png', content_type: 'image/png', size: 10, from: '李雷', added_at: null },
+    ])
+    httpGet.mockRejectedValueOnce(new Error('415')).mockResolvedValue({ data: new Blob(['png']) })
+    Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:orig'), revokeObjectURL: vi.fn() })
+    const wrapper = mountIt()
+    await flushPromises()
+    expect(httpGet.mock.calls.map((c) => c[0])).toEqual([
+      '/api/admin/work-tasks/T-1/attachments/3/thumbnail',
+      '/api/admin/work-tasks/T-1/attachments/3/download',
+    ])
+    expect(wrapper.find('[data-test="attachment-thumb"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('原图太大时缩略图取不到就不再下原图', async () => {
+    api.attachments.mockResolvedValue([
+      { id: 4, filename: '大图.jpg', content_type: 'image/jpeg', size: 15 * 1024 * 1024, from: '李雷', added_at: null },
+    ])
+    httpGet.mockRejectedValue(new Error('415'))
+    const wrapper = mountIt()
+    await flushPromises()
+    expect(httpGet.mock.calls.map((c) => c[0])).toEqual(['/api/admin/work-tasks/T-1/attachments/4/thumbnail'])
+    expect(wrapper.find('[data-test="attachment-thumb"]').exists()).toBe(false)
     wrapper.unmount()
   })
 })
