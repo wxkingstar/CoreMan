@@ -13,6 +13,8 @@ MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）和它的合并、�
 3. 结果（合并后的提交、发布运行，或失败原因）写进问题子任务的结果和经过，合并卡改成结果，
    子任务完成，平台照常交回调度员。失败不重试：原因原样交回，由调度员安排修好后重新问。
    做到一半进程没了（超过 10 分钟还是「正在做」）也不重试，写明结果不明、请到 PR 上确认。
+4. 工具答复这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线（只有部分仓库接了发布服务）：
+   批准照样算数，交回调度员派做这个 PR 的员工以点的人的身份、用他本人的个人凭证去做，不再申请授权。
 """
 
 from __future__ import annotations
@@ -56,6 +58,8 @@ PLACEHOLDER = re.compile(r"\{(\w+)\}")
 STALE = timedelta(minutes=10)
 TOKEN_TTL = 300
 WORDS = {"merge": "合并", "release": "发布"}
+# 发布服务对没接入的仓库的固定答复里的这句：这类仓库由研发本人用个人 token 做。
+PERSONAL_TOKEN = "由研发本人用自己的 GitHub 个人 token"
 
 
 @dataclass(frozen=True)
@@ -221,6 +225,21 @@ class Outcome:
     line: str
     detail: dict[str, Any] = field(default_factory=dict)
     merged_commit: str = ""
+
+
+def personal(action: str, reply: str, user_name: str) -> Outcome | None:
+    """发布服务答复这个仓库由研发本人用个人 token 做：不算失败，交回写明怎么派。"""
+    if PERSONAL_TOKEN not in reply:
+        return None
+    word = WORDS[action]
+    return Outcome(
+        True,
+        f"这个仓库不经平台{word}，由研发本人用自己的 GitHub 个人 token {word}。"
+        f"批准已记下：请派做这个 PR 的 AI 员工以{user_name}的身份、用他本人个人凭证里的 "
+        f"GitHub token {word}（on_behalf_of 填他），不要为这个仓库申请 GitHub 授权，"
+        "也不要用别人的凭证",
+        {"personal_token": True, "tool": clip(reply, 300)},
+    )
 
 
 def render(template: str, values: dict[str, str]) -> dict[str, Any]:
@@ -428,9 +447,13 @@ async def merge(
             http=http,
         )
     except mcp_client.McpError as exc:
-        return Outcome(False, f"合并没成功：{exc.reason}")
+        return personal("merge", exc.reason, prepared.user_name) or Outcome(
+            False, f"合并没成功：{exc.reason}"
+        )
     if not result.ok:
-        return Outcome(False, f"合并没成功：{result.text or '工具没说原因'}", {"tool": result.text})
+        return personal("merge", result.text, prepared.user_name) or Outcome(
+            False, f"合并没成功：{result.text or '工具没说原因'}", {"tool": result.text}
+        )
     after = await merge_review.read(pr_url)
     if after is not None and not after.merged:
         # 工具接下了但 PR 还没合并（例如在排队）：照实交回，平台盯 PR 时合并了会自动记。
@@ -469,9 +492,11 @@ async def release(
             http=http,
         )
     except mcp_client.McpError as exc:
-        return Outcome(False, f"发布没触发成功：{exc.reason}")
+        return personal("release", exc.reason, prepared.user_name) or Outcome(
+            False, f"发布没触发成功：{exc.reason}"
+        )
     if not result.ok:
-        return Outcome(
+        return personal("release", result.text, prepared.user_name) or Outcome(
             False, f"发布没触发成功：{result.text or '工具没说原因'}", {"tool": result.text}
         )
     return Outcome(
