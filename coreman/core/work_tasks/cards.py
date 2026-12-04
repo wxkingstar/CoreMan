@@ -231,6 +231,8 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
     line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
+    if merge.get("light"):
+        return _light_elements(merge, line)
     buttons = [
         _open_button("看 PR", merge["pr_url"], False),
         _open_button("打开分支测试环境", merge["preview_url"], True),
@@ -247,6 +249,26 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
     return elements
+
+
+def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
+    """轻量通道的 diff 卡：平台从 GitHub 读的 diff 直接放在卡上，看完就能拍板。"""
+    files = len(merge.get("files") or [])
+    summary = (
+        f"<font color='grey'>轻量通道：改了 {merge.get('lines', 0)} 行、{files} 个文件，"
+        "diff 由平台从 GitHub 读取；同意即算验收并合并</font>"
+    )
+    # diff 里的 ``` 会提前结束代码块，换成形近字符。
+    patch = str(merge.get("patch") or "").replace("```", "ˋˋˋ")
+    buttons = [_open_button("看 PR", merge["pr_url"], False)]
+    if merge.get("preview_url"):
+        buttons.append(_open_button("打开预览", merge["preview_url"], False))
+    return [
+        {"tag": "markdown", "content": line},
+        {"tag": "markdown", "content": summary},
+        {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
+        _side_by_side(buttons),
+    ]
 
 
 def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:

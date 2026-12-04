@@ -73,6 +73,7 @@ async function submit(option: string): Promise<void> {
       >{{ ask.merge.title || t('workTasks.mergePr') }}</a>
       <code v-if="ask.merge.head">{{ ask.merge.head.slice(0, 7) }}</code>
       <a
+        v-if="ask.merge.preview_url"
         :href="ask.merge.preview_url"
         target="_blank"
         rel="noopener noreferrer"
@@ -89,6 +90,13 @@ async function submit(option: string): Promise<void> {
         class="muted"
         data-test="ask-merge-note"
       >{{ ask.merge.report_note }}</span>
+      <template v-if="ask.merge.light">
+        <span
+          class="muted"
+          data-test="ask-merge-light"
+        >{{ t('workTasks.mergeLight', { lines: ask.merge.lines ?? 0, files: ask.merge.files?.length ?? 0 }) }}</span>
+        <pre class="task-ask-diff">{{ ask.merge.patch }}</pre>
+      </template>
     </div>
     <div
       v-else-if="ask.release"
@@ -170,6 +178,7 @@ async function submit(option: string): Promise<void> {
 .task-ask-question { font-weight: 600; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
 .task-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-ask-options .el-button + .el-button { margin-left: 0; }
 .task-ask-text { display: flex; flex-direction: column; gap: 6px; }

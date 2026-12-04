@@ -3,7 +3,9 @@
 阶段：开发 → 开 PR → 测试环境验证 → 需求方验收 → 批准合并 → 已合并 → 批准发布 → 已上线。
 做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；验收和批准两步要写明
 拍板人，平台核对他在这件事里确实回答过问题（`ask_human`）。需求方验收在分支环境上做，过了才能
-问合并：任务群定了需求负责人的，要由他验收；他验不了时技术负责人可以写明理由免验收。开发类没到「已上线」，牵头的调度员不能交付。
+问合并：任务群定了需求负责人的，要由他验收；他验不了时技术负责人可以写明理由免验收。小改动走轻量通道
+（见 `merge_review.light_diff`）时，技术负责人在 diff 卡上点同意同时算验收。
+开发类没到「已上线」，牵头的调度员不能交付。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
 
@@ -98,13 +100,16 @@ def needs_acceptance(root: WorkTask, head: str = "") -> bool:
     return last is None or bool(_stale(last, head))
 
 
-def acceptance_gap(root: WorkTask, person_id: uuid.UUID, head: str = "") -> str:
+def acceptance_gap(
+    root: WorkTask, person_id: uuid.UUID, head: str = "", light: bool = False
+) -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
     问的正是需求负责人时，一张合并卡同时算他验收过（他点同意前会自己在分支环境看）。
     head 是合并卡上 PR 的当前提交，验收之后又有提交要重新验收。
+    轻量通道（`light`）由技术负责人看 diff 一人拍板，不另外验收。
     """
-    if root.goal_kind != "development":
+    if root.goal_kind != "development" or light:
         return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
@@ -115,6 +120,23 @@ def acceptance_gap(root: WorkTask, person_id: uuid.UUID, head: str = "") -> str:
         "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
         "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
     )
+
+
+LIGHT_NOTE = "轻量通道：技术负责人看过 diff 同意，代替需求方验收"
+
+
+def _light_accepted(user: User, head: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "stage": "accepted",
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        "note": LIGHT_NOTE,
+    }
+    if head:
+        entry["head"] = head
+    return entry
 
 
 def _url(value: Any) -> str:
@@ -165,11 +187,6 @@ async def record(
         pr_now = await merge_review.read(str(data.get("pr_url") or ""))
         if pr_now is not None and pr_now.head:
             entry["head"] = pr_now.head
-    if stage == "merge_approved" and "accepted" not in done:
-        raise WorkTaskError(
-            422,
-            "批准合并前要先有需求方验收（accepted）：请需求负责人在分支环境验收，通过后记 accepted",
-        )
     if stage == "merge_approved":
         pr = url or str(data.get("pr_url") or "")
         seen = (
@@ -177,6 +194,13 @@ async def record(
             if pr
             else None
         )
+        light = bool(seen and seen.get("light"))
+        if "accepted" not in done and not light:
+            raise WorkTaskError(
+                422,
+                "批准合并前要先有需求方验收（accepted）：请需求负责人在分支环境验收，"
+                "通过后记 accepted",
+            )
         if seen is None:
             raise WorkTaskError(
                 422,
@@ -189,12 +213,25 @@ async def record(
             raise WorkTaskError(422, moved)
         last = _accepted(root)
         stale = _stale(last, str(seen.get("head") or "")) if last else ""
-        if stale and _owner(root, "requirement") != str(args.get("approver_id") or ""):
+        if (
+            not light
+            and stale
+            and _owner(root, "requirement") != str(args.get("approver_id") or "")
+        ):
             raise WorkTaskError(422, stale)
-        entry["preview_url"] = seen.get("preview_url")
+        if seen.get("preview_url"):
+            entry["preview_url"] = seen.get("preview_url")
         if seen.get("report_url"):
             entry["report_url"] = seen.get("report_url")
         entry["head"] = seen.get("head")
+        if light:
+            entry["lane"] = "light"
+            if last is None or stale:
+                # 轻量通道：技术负责人看过 diff 点的同意同时算验收，先补记一条验收。
+                who = await approver(session, root, args.get("approver_id"))
+                if who is not None:
+                    history.append(_light_accepted(who, str(seen.get("head") or "")))
+                    data["accepted_by"] = str(who.id)
     if stage in APPROVALS:
         who = await approver(session, root, args.get("approver_id"))
         if who is None:

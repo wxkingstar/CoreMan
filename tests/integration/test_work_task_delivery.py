@@ -438,3 +438,61 @@ async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest
     )
     assert waived["ok"] and row.delivery["history"][-1]["head"] == "b" * 40
     assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
+
+
+async def test_light_lane_merge_approved_without_separate_acceptance(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """平台没配合并时：diff 卡上技术负责人点了同意，调度员记批准合并不用先记验收，平台补记一条。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head="a" * 40, state="open", merged=False)
+
+    async def get(path, *, http=None):
+        if path.endswith("files?per_page=4"):
+            return [
+                {
+                    "filename": "web/src/i18n/zh.ts",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-旧\n+新",
+                }
+            ]
+        return None
+
+    monkeypatch.setattr(merge_review, "read", current)
+    monkeypatch.setattr(merge_review, "_get", get)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意合并吗？",
+            "context": "改文案",
+            "to_user_id": str(bob.id),
+            "pr_url": PR,
+            "light": True,
+        },
+    )
+    assert asked.get("code"), asked
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await service.answer(db_session, question, bob, ask_id=question.ask["id"], option="merge_ok")
+    await db_session.flush()
+    done = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert done["ok"], done
+    stages = [h["stage"] for h in row.delivery["history"]]
+    assert stages[-2:] == ["accepted", "merge_approved"]
+    assert row.delivery["accepted_by"] == str(bob.id)
+    assert row.delivery["history"][-1]["lane"] == "light"
