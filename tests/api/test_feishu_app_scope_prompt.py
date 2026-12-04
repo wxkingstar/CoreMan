@@ -1,4 +1,4 @@
-"""Admins chatting privately with their own AI employee get a card to top up missing app scopes."""
+"""Creators chatting privately with their AI employee get a card to top up missing app scopes."""
 
 import json
 from types import SimpleNamespace
@@ -34,9 +34,9 @@ def _fake_scan(monkeypatch) -> FakeFeishu:
     return fake
 
 
-async def _admin_setup(db_session, app):
+async def _creator_setup(db_session, app):
     bot, user, task = await setup(db_session, app)
-    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    bot.created_by = user.id
     await db_session.commit()
     return bot, user, task
 
@@ -63,8 +63,8 @@ def _action(task):
     return {"task_id": f"personal:{task.id}", "event_key": scope_prompt.EVENT_KEY}
 
 
-async def test_an_admin_gets_one_card_a_day_for_the_same_gap(app, db_session, monkeypatch):
-    bot, user, task = await _admin_setup(db_session, app)
+async def test_the_creator_gets_one_card_a_day_for_the_same_gap(app, db_session, monkeypatch):
+    bot, user, task = await _creator_setup(db_session, app)
     calls = _app_lacks(monkeypatch, MISSING)
     cipher = app.state.cipher
 
@@ -82,7 +82,7 @@ async def test_an_admin_gets_one_card_a_day_for_the_same_gap(app, db_session, mo
 
 
 async def test_a_new_gap_is_offered_again_the_same_day(app, db_session, monkeypatch):
-    bot, user, task = await _admin_setup(db_session, app)
+    bot, user, task = await _creator_setup(db_session, app)
     cipher = app.state.cipher
     _app_lacks(monkeypatch, MISSING[:1])
     assert await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
@@ -91,21 +91,24 @@ async def test_a_new_gap_is_offered_again_the_same_day(app, db_session, monkeypa
     assert await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
 
 
-async def test_no_card_for_strangers_or_a_complete_app(app, db_session, monkeypatch):
+async def test_no_card_for_strangers_collaborators_or_a_complete_app(app, db_session, monkeypatch):
     bot, user, task = await setup(db_session, app)
     cipher = app.state.cipher
     calls = _app_lacks(monkeypatch, MISSING)
     assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
-    assert calls == []  # not an admin: never asks Feishu
-
     db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    await db_session.flush()
+    assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
+    assert calls == []  # not the creator: never asks Feishu
+
+    bot.created_by = user.id
     await db_session.flush()
     _app_lacks(monkeypatch, [])
     assert not await scope_prompt.offer(db_session, cipher, bot, user.id, "oc_private", task.id)
     assert await _outbox(db_session, "send") == []
 
 
-async def test_a_private_chat_turn_offers_the_card_only_to_admins(app, db_session, monkeypatch):
+async def test_a_private_chat_turn_offers_the_card_only_to_creators(app, db_session, monkeypatch):
     bot, user, task = await setup(db_session, app)
     _app_lacks(monkeypatch, MISSING)
     logs = []
@@ -131,7 +134,7 @@ async def test_a_private_chat_turn_offers_the_card_only_to_admins(app, db_sessio
     await handler._offer_app_scopes(ctx, intake())
     assert logs == []
 
-    db_session.add(BotMember(bot_id=bot.id, user_id=user.id))
+    bot.created_by = user.id
     await db_session.commit()
     await handler._offer_app_scopes(ctx, intake("group"))
     ctx.task.payload = {"origin": "observe"}
@@ -145,7 +148,7 @@ async def test_a_private_chat_turn_offers_the_card_only_to_admins(app, db_sessio
 
 
 async def test_clicking_starts_a_scan_and_shows_the_feishu_link(app, db_session, monkeypatch):
-    bot, user, task = await _admin_setup(db_session, app)
+    bot, user, task = await _creator_setup(db_session, app)
     _app_lacks(monkeypatch, MISSING)
     fake = _fake_scan(monkeypatch)
     cipher = app.state.cipher
@@ -178,7 +181,7 @@ async def test_clicking_starts_a_scan_and_shows_the_feishu_link(app, db_session,
 
 
 async def test_clicking_after_someone_else_fixed_it_starts_nothing(app, db_session, monkeypatch):
-    bot, _, task = await _admin_setup(db_session, app)
+    bot, _, task = await _creator_setup(db_session, app)
     _app_lacks(monkeypatch, [])
     fake = _fake_scan(monkeypatch)
     out = await scope_prompt.handle(db_session, app.state.cipher, bot, _click(), _action(task))
@@ -188,7 +191,7 @@ async def test_clicking_after_someone_else_fixed_it_starts_nothing(app, db_sessi
 
 
 async def _started(db_session, app, monkeypatch):
-    bot, user, task = await _admin_setup(db_session, app)
+    bot, user, task = await _creator_setup(db_session, app)
     _app_lacks(monkeypatch, MISSING)
     fake = _fake_scan(monkeypatch)
     await scope_prompt.handle(db_session, app.state.cipher, bot, _click(), _action(task))
@@ -240,10 +243,9 @@ async def test_a_pending_scan_waits_and_a_denial_offers_a_retry(app, db_session,
     assert "取消了确认" in text and f"personal:{task.id}" in text and "重新补齐" in text
 
 
-async def test_an_admin_removed_meanwhile_is_not_applied(app, db_session, monkeypatch):
+async def test_a_creator_disabled_meanwhile_is_not_applied(app, db_session, monkeypatch):
     bot, user, _, fake, row = await _started(db_session, app, monkeypatch)
-    member = await db_session.get(BotMember, (bot.id, user.id))
-    await db_session.delete(member)
+    user.status = "disabled"
     await db_session.commit()
     fake.results.append(registration.Poll("succeeded", "cli_test", "rotated-secret", "ou_x"))
 
@@ -254,4 +256,4 @@ async def test_an_admin_removed_meanwhile_is_not_applied(app, db_session, monkey
     creds = decrypt_json(app.state.cipher, bot.credentials_enc, CREDENTIALS_AAD)
     assert creds["app_secret"] == "app-secret"
     result = (await _outbox(db_session, "card_update"))[-1]
-    assert "不是这个 AI 员工的管理员" in json.dumps(result.payload["card"], ensure_ascii=False)
+    assert "不是这个 AI 员工的创建者" in json.dumps(result.payload["card"], ensure_ascii=False)

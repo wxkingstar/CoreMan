@@ -1,8 +1,9 @@
-"""管理员私聊自己的 AI 员工时，顺带看它的飞书应用缺不缺平台要的权限；缺就发一张卡片，点一下补齐。
+"""创建者私聊自己的 AI 员工时，顺带看它的飞书应用缺不缺平台要的权限；缺就发一张卡片，点一下补齐。
 
-平台加了新能力、清单里多了权限之后，不用再逐个通知各员工的管理员去扫码：
+平台加了新能力、清单里多了权限之后，不用再逐个通知各员工的创建者去扫码：
 
-- 只提醒机器人的创建者和管理员（bot_members），只在他们和机器人的私聊里；
+- 只提醒机器人的创建者，只在创建者和机器人的私聊里；协作者（bot_members）一般不是飞书应用的管理员，
+  点了也补不了，所以不提醒；
 - 每个进程对每个机器人最多 10 分钟问一次飞书；同一组缺口每人每天最多一张卡片；
 - 点「补齐权限」才发起扫码会话（飞书确认链接 10 分钟内有效，计入每人每小时的发起次数），
   确认结果由 scheduler 替发起人取回（`sweep`），写回这张卡片；密钥若有轮换也一并写回机器人。
@@ -30,7 +31,6 @@ from coreman.core.db.models import Bot, FeishuAppRegistration, InboundEvent, Use
 from coreman.core.errors import ApiError
 from coreman.core.feishu_apps import management
 from coreman.core.feishu_apps import service as registrations
-from coreman.core.knowledge import installation
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
 
@@ -44,11 +44,11 @@ _FAILED = {
     "denied": "你在飞书里取消了确认，权限没有补。",
     "expired": "确认链接过期了（10 分钟内有效），权限没有补。",
     "app_mismatch": "确认的不是这个员工绑定的飞书应用，权限没有补。",
-    "not_admin": "你已经不是这个 AI 员工的管理员，没有替你补。",
+    "not_admin": "你已经不是这个 AI 员工的创建者，没有替你补。",
 }
 _FAILED_DEFAULT = (
     "飞书没有完成补齐。通常是因为你不是这个飞书应用的管理员（扫码创建它的人默认是），"
-    "可以请应用管理员私聊它来点，或在飞书开发者后台补。"
+    "可以请飞书应用的管理员在飞书开发者后台补。"
 )
 
 # bot_id, app_id → （过期时刻, 缺的权限；None 表示没查到）。
@@ -86,9 +86,12 @@ async def _missing(cipher: Cipher, bot: Bot, *, fresh: bool = False) -> tuple[st
     return result
 
 
-async def _admin(session: AsyncSession, bot: Bot, user_id: uuid.UUID | None) -> User | None:
-    user = await session.get(User, user_id) if user_id else None
-    if user is None or not await installation.bot_admin(session, bot, user):
+async def _creator(session: AsyncSession, bot: Bot, user_id: uuid.UUID | None) -> User | None:
+    """只认创建者：协作者没有飞书应用的管理权限，扫码确认补不了。"""
+    if user_id is None or bot.created_by != user_id:
+        return None
+    user = await session.get(User, user_id)
+    if user is None or user.status != "active":
         return None
     return user
 
@@ -101,10 +104,10 @@ async def offer(
     chat_id: str,
     task_id: int,
 ) -> bool:
-    """私聊里说话的是这个员工的管理员、应用又缺权限：发一张补齐卡片。调用方提交事务。"""
+    """私聊里说话的是这个员工的创建者、应用又缺权限：发一张补齐卡片。调用方提交事务。"""
     if bot.platform != "feishu" or not bot.enabled or not chat_id:
         return False
-    user = await _admin(session, bot, user_id)
+    user = await _creator(session, bot, user_id)
     if user is None:
         return False
     missing = await _missing(cipher, bot)
@@ -153,7 +156,7 @@ def offer_card(task_id: int, bot_name: str, missing: Sequence[str]) -> dict[str,
     return {
         **_card(
             f"**{bot_name}** 的飞书应用还缺 {len(missing)} 项权限，用到相关能力时会失败。"
-            "你是它的管理员，点下面的按钮，在飞书里确认一次就能补齐，确认后自动生效。",
+            "你是它的创建者，点下面的按钮，在飞书里确认一次就能补齐，确认后自动生效。",
             _button(card_task, "补齐权限"),
             note=f"缺少：{shown}\n需要你也是这个飞书应用的管理员（扫码创建它的人默认是）。",
         ),
@@ -199,7 +202,7 @@ async def handle(
 ) -> str:
     """「补齐权限」的回调；调用方（`CardActionHandler`）已核对卡片由我们发到这个会话。
 
-    只认这个员工的管理员点的；点了才发起扫码会话，把飞书确认链接换到卡片上。
+    只认这个员工的创建者点的；点了才发起扫码会话，把飞书确认链接换到卡片上。
     """
     card_task = str(action.get("task_id") or "")
     target = {
@@ -212,7 +215,7 @@ async def handle(
     speaker = await resolve_speaker(
         session, platform="feishu", platform_user_id=str(inbound.sender_platform_user_id or "")
     )
-    user = await _admin(session, bot, speaker.user_id)
+    user = await _creator(session, bot, speaker.user_id)
     if user is None:
         return "ignored"
     key = f"{inbound.id}:card_update"
@@ -259,7 +262,7 @@ async def _advance(session: AsyncSession, cipher: Cipher, row: FeishuAppRegistra
     card: dict[str, Any] = row.notify_card
     if row.status == "succeeded":
         bot = await session.scalar(select(Bot).where(Bot.id == row.bot_id).with_for_update())
-        user = await _admin(session, bot, row.user_id) if bot is not None else None
+        user = await _creator(session, bot, row.user_id) if bot is not None else None
         if bot is None or user is None:
             registrations.cancel(row)
             row.error = "not_admin"
@@ -292,7 +295,7 @@ async def _advance(session: AsyncSession, cipher: Cipher, row: FeishuAppRegistra
 
 
 async def sweep(factory: async_sessionmaker[AsyncSession], cipher: Cipher) -> dict[str, int]:
-    """scheduler：替从卡片发起补齐的管理员取回结果。一行一个事务、跳过别人锁着的行。"""
+    """scheduler：替从卡片发起补齐的创建者取回结果。一行一个事务、跳过别人锁着的行。"""
     polled = 0
     for _ in range(SWEEP_LIMIT):
         async with factory() as session:
