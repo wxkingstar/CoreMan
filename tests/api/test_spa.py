@@ -40,6 +40,33 @@ async def test_spa_served_with_fallback(
                 assert "coreman spa" not in r.text
 
 
+async def test_spa_assets_gzip_and_cache_headers(
+    api_settings: Settings, dist: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """静态资源带 hash 可永久缓存并压缩传输；index.html 必须每次回源，否则发版后拿到旧入口。"""
+    big = "console.log('coreman');\n" * 500
+    (dist / "assets" / "index-abc123.js").write_text(big, encoding="utf-8")
+    monkeypatch.setenv("WEB_DIST_DIR", str(dist))
+    app: FastAPI = create_app(Settings())  # type: ignore[call-arg]
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://t"
+        ) as c:
+            r = await c.get("/assets/index-abc123.js", headers={"Accept-Encoding": "gzip"})
+            assert r.status_code == 200
+            assert r.headers["content-encoding"] == "gzip"
+            assert r.headers["cache-control"] == "public, max-age=31536000, immutable"
+            assert r.text == big
+
+            r = await c.get("/assets/missing.js")
+            assert r.status_code == 404
+            assert "cache-control" not in r.headers
+
+            for path in ("/", "/work-tasks/T-130"):
+                r = await c.get(path)
+                assert r.headers["cache-control"] == "no-cache", path
+
+
 async def test_spa_missing_dist_returns_json(client: httpx.AsyncClient) -> None:
     r = await client.get("/")
     assert r.status_code == 404

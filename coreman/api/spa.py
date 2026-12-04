@@ -7,15 +7,44 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 RESERVED_PREFIXES = ("api", "health", "callbacks", "metrics", "docs", "openapi.json")
+
+# Vite 产物文件名带内容 hash，内容变了文件名就变，可以让浏览器永久缓存；
+# index.html 引用这些文件名，必须每次回源校验，否则发版后浏览器还拿旧入口。
+ASSETS_CACHE_CONTROL = "public, max-age=31536000, immutable"
+INDEX_CACHE_CONTROL = "no-cache"
+
+
+class _CacheControl:
+    """给成功响应加 Cache-Control。"""
+
+    def __init__(self, app: ASGIApp, value: str) -> None:
+        self.app = app
+        self.value = value.encode("latin-1")
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        async def send_with_header(message: Message) -> None:
+            if message["type"] == "http.response.start" and message["status"] in (200, 304):
+                message["headers"] = [
+                    *message.get("headers", []),
+                    (b"cache-control", self.value),
+                ]
+            await send(message)
+
+        await self.app(scope, receive, send_with_header)
 
 
 def mount_spa(app: FastAPI, dist_dir: Path) -> None:
     index = dist_dir / "index.html"
     resolved_dist_dir = dist_dir.resolve()
     if (dist_dir / "assets").is_dir():
-        app.mount("/assets", StaticFiles(directory=dist_dir / "assets"), name="assets")
+        # 只压缩静态资源，不在全局加 GZipMiddleware：API 里有流式响应，整体压缩会被缓冲。
+        # 主 JS 未压缩约 1.4MB，gzip 后约 460KB；带宽小的链路上体积直接决定首屏时间。
+        assets = GZipMiddleware(StaticFiles(directory=dist_dir / "assets"), compresslevel=6)
+        app.mount("/assets", _CacheControl(assets, ASSETS_CACHE_CONTROL), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def _spa(full_path: str, request: Request) -> Response:
@@ -30,7 +59,7 @@ def mount_spa(app: FastAPI, dist_dir: Path) -> None:
             # 扫描器会误报为敏感文件可读，这里直接 404。
             return JSONResponse(status_code=404, content={"code": 404, "message": "文件不存在"})
         if index.is_file():
-            return FileResponse(index)
+            return FileResponse(index, headers={"Cache-Control": INDEX_CACHE_CONTROL})
         return JSONResponse(status_code=404, content={"code": 404, "message": "管理台未构建"})
 
 
