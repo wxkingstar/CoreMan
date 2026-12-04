@@ -425,7 +425,7 @@ describe('WorkTasksView', () => {
       // 每 15 秒悄悄取一次：页面上换成最新的进展，不闪加载圈。
       vi.advanceTimersByTime(15_000)
       await flushPromises()
-      expect(workTasks.get).toHaveBeenCalledWith('T-7')
+      expect(workTasks.get).toHaveBeenCalledWith('T-7', expect.any(Number))
       expect(wrapper.find('[data-test="overview-latest"]').text()).toContain('明细拉完了')
       // 已经结束的任务不再取。
       vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, status: 'done' })
@@ -435,6 +435,36 @@ describe('WorkTasksView', () => {
       vi.advanceTimersByTime(30_000)
       await flushPromises()
       expect(workTasks.get).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes only the events after the last one shown', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const full = await vi.mocked(workTasks.get)('T-7')
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+      await flushPromises()
+      const last = full.events[full.events.length - 1]
+      const added = { ...last, id: last.id + 1, kind: 'comment' as const, human_text: '退货率算好了：3.2%', milestone: true }
+      vi.mocked(workTasks.get).mockClear()
+      const partial = { ...full, events_after: last.id, events: [added] }
+      vi.mocked(workTasks.get).mockResolvedValueOnce(partial).mockResolvedValueOnce(partial)
+      // 带上最后一条的编号，只取回新增的那条并接在后面。
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenLastCalledWith('T-7', last.id)
+      const shown = wrapper.text().split(added.human_text).length
+      expect(shown).toBeGreaterThan(1)
+      // 下一轮从新的最后一条接着取；同一条又回来也不会重复显示。
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenLastCalledWith('T-7', added.id)
+      expect(wrapper.text().split(added.human_text).length).toBe(shown)
       wrapper.unmount()
     } finally {
       vi.useRealTimers()

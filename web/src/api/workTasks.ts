@@ -115,6 +115,8 @@ export interface WorkTaskDetail extends WorkTask {
   /** 页面上出现的别的任务编号 → 标题和状态（编号可点、旁边标状态）。 */
   linked: Record<string, { title: string; status: WorkTaskStatus }>
   events: WorkTaskEvent[]
+  /** 按 after_event 只取了之后的经过时回带那个编号：events 是增量，要接在已有的后面。 */
+  events_after?: number
   /** 给 Agent 看的那一层：页面上默认折叠。 */
   agent: {
     brief: string; digest: string; report: string
@@ -166,7 +168,9 @@ export const workTasks = {
       /** 「待我处理」才有：还在进行的事里，后续步骤点到我名字的。 */
       upcoming?: { code: string; title: string; step: string }[]
     }>(http.get(base, { params })),
-  get: (code: string) => call<WorkTaskDetail>(http.get(one(code))),
+  /** afterEvent：只要这条之后的经过（events_after 会回带它），其余字段照旧全量；定时刷新用。 */
+  get: (code: string, afterEvent?: number) =>
+    call<WorkTaskDetail>(http.get(one(code), afterEvent === undefined ? undefined : { params: { after_event: afterEvent } })),
   /** 给 AI 读的纯文本（Markdown）版。 */
   markdown: async (code: string): Promise<string> =>
     (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
