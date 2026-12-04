@@ -40,17 +40,18 @@ async def test_merge_cards_and_release_approvals_do_not_count_toward_the_lead_as
         )
 
     merge = {"pr_url": PR, "preview_url": PREVIEW, **REVIEW}
+    RELEASE = {"release_repo": "https://github.com/acme/web", "release_env": "prod"}
     assert "code" in await ask(merge)
-    assert "code" in await ask({"release": True})
+    assert "code" in await ask(RELEASE)
     assert "code" in await ask({})
     assert "code" in await ask({})
     refused = await ask({})
     assert refused["error"] == "ask_limit_reached" and refused["stop"] is False
     assert "合并卡和批准发布不算" in refused["message"]
-    assert "report_stuck" in refused["message"] and "release: true" in refused["message"]
+    assert "report_stuck" in refused["message"] and "release_repo" in refused["message"]
     # 用完了也照样能问合并、批准发布。
     assert "code" in await ask(merge)
-    assert "code" in await ask({"release": True})
+    assert "code" in await ask(RELEASE)
 
 
 async def _texts(db_session, row: WorkTask) -> list[str]:

@@ -501,7 +501,7 @@ export default {
     plainText: 'プレーンテキスト版（AI 向け）', backToList: 'タスク一覧', progress: '進捗',
     allEvents: 'すべて表示（ほか AI の記録 {n} 件）', milestonesOnly: 'マイルストーンのみ', aiHint: 'AI 社員です',
     eventTags: { created: '作成', handoff: '引き継ぎ', claimed: '担当', started: '着手', progress: '進捗', comment: 'コメント', asked: '質問', reminded: 'リマインド', answer: '回答', waiting: '待機', review: '確認待ち', delivered: '納品', done: '完了', stuck: '停滞', failed: 'エラー', dueSoon: '期限間近', overdue: '期限超過', reopened: '再開', cancelled: '取消', subtask: '分割' },
-    mergeFirst: 'マージ前に確認：', mergePr: 'プルリクエスト', mergePreview: 'ブランチのテスト環境を開く', mergeReport: 'レビューレポート', askContext: '背景：',
+    mergeFirst: 'マージ前に確認：', mergePr: 'プルリクエスト', mergePreview: 'ブランチのテスト環境を開く', mergeReport: 'レビューレポート', releaseFirst: 'リリース：', releaseReport: 'テストレポート', askContext: '背景：',
     report: '完全な報告', artifacts: '成果物',
     attachments: { preview: 'プレビュー', download: 'ダウンロード', closePreview: '閉じる（Esc）', previewLoading: '読み込み中…', previewFailed: 'このファイルはページ上でプレビューできません。', previewTruncated: 'ファイルが大きいため先頭部分のみ表示しています。全文はダウンロードしてください。', title: '添付ファイル', hint: 'グループでこのタスク宛てに送られたファイルと、ここでアップロードしたファイルです。担当の AI 社員はいつでも開けます。', uploaded: 'アップロードしました', uploadedMany: '{n} 件アップロードしました', uploading: 'アップロード中', failed: 'アップロードに失敗しました', fileFailed: '{name} のアップロードに失敗しました：{why}', drop: 'ここにファイルをドラッグ、またはクリックして選択', dropNow: '離すとアップロード', limit: '複数可、1 件 100MB まで、1 タスク 50 件まで', delete: '削除', deleteTitle: '添付ファイルを削除', deleteConfirm: '「{name}」を削除しますか？削除すると AI 社員も開けなくなり、元に戻せません。', deleted: '削除しました', deleteFailed: '削除に失敗しました', kinds: { image: '画像', pdf: 'PDF', doc: 'Word 文書', sheet: '表計算', slide: 'プレゼンテーション', archive: '圧縮ファイル', video: '動画', audio: '音声', code: 'コード / データ', text: 'テキスト', other: 'その他' } },
     brief: '背景と要件', digest: 'タスク記録', decision: '振り分けの根拠',

@@ -109,6 +109,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "why": ask.get("why") or "",
         "context": ask.get("context") or "",
         "merge": ask.get("merge"),
+        "release": ask.get("release"),
         "options": ask["options"],
         "other": bool(ask.get("other")),
         "needs_text": sorted(service.NEEDS_TEXT),
