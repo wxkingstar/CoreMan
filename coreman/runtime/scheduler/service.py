@@ -373,6 +373,7 @@ class SchedulerService(Service):
         from coreman.core.work_tasks import (
             attachments,
             due,
+            github_hooks,
             ledger,
             nudges,
             patrol,
@@ -406,11 +407,27 @@ class SchedulerService(Service):
                         )
                         await session.commit()
                     token = get_settings().work_task_github_token
+                    hooked = github_hooks.enabled()
                     async with self._factory() as session:
+                        # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。
                         nudged += await pr_watch.tick(
-                            session, now, token.get_secret_value() if token else None
+                            session,
+                            now,
+                            token.get_secret_value() if token else None,
+                            every=pr_watch.FALLBACK_EVERY if hooked else pr_watch.CHECK_EVERY,
                         )
                         await session.commit()
+                    if hooked:
+                        # GitHub 事件：CI 结果交回等它的任务，合并、冲突、发布结果叫醒牵头的员工。
+                        # 出错不拖累后面的附件清理、依据消息检查。
+                        try:
+                            async with self._factory() as session:
+                                nudged += await github_hooks.tick(
+                                    session, now, github_hooks.config()
+                                )
+                                await session.commit()
+                        except Exception as exc:  # noqa: BLE001
+                            self._log.warning("github_hooks_tick_failed", error=type(exc).__name__)
                     async with self._factory() as session:
                         await attachments.sweep(session, now)
                         await session.commit()

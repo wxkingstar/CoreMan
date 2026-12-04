@@ -331,6 +331,7 @@ from coreman.core.db.models.work_tasks import (
     WORK_TASK_OPEN,
     WORK_TASK_PRIORITIES,
     WORK_TASK_STATUSES,
+    GithubWebhookEvent,
     WorkTask,
     WorkTaskAttachment,
     WorkTaskEvent,
@@ -357,6 +358,7 @@ __all__ += [
     "WorkTaskWatcher",
     "WorkTaskAttachment",
     "WorkTaskMessage",
+    "GithubWebhookEvent",
 ]
 
 __all__ += [

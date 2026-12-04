@@ -34,6 +34,7 @@ from coreman.core.work_tasks import (
     cards,
     delivery,
     execute,
+    github_hooks,
     group_create,
     group_manage,
     merge_review,
@@ -139,6 +140,9 @@ Waiting (wait_for):
   or keep working on parts that depend on the answers.
 - A subtask that stopped to wait for a person counts as a result: continue without it if you can,
   otherwise report stuck and say what is missing.
+- Waiting for CI on a pull request: if you have the wait_for_ci tool, push, call it with the PR
+  link and end the turn instead of `gh run watch` or `gh pr checks --watch`; the platform gives
+  you another turn with the result. This replaces waiting for CI within the turn.
 
 Ending a turn: do exactly one of these.
 - Done: submit_result with result, output, digest, and artifacts for anything people should open.
@@ -269,6 +273,13 @@ DESCRIPTIONS = {
         "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
         "没有在等的子任务时也可以只写它。等的时候能管这件事的人补的话、在子任务上补的话"
         "也会交回你，等不等由你定。"
+    ),
+    "wait_for_ci": (
+        "等 GitHub 上一个 PR 的 CI：pr_url 填 PR 链接。推完提交后调用，然后结束这一轮，"
+        "不要在这一轮里 gh run watch 或 gh pr checks --watch；这个 PR 当前提交的检查都跑完时，"
+        "平台把结论、没过的 job 和运行链接交回你（已经跑完的直接返回结果）。"
+        "还有没结果的子任务时一起等，哪个先有结果先交回你；子任务先交回时 CI 的等待随之结束，"
+        "要接着等就再调一次。"
     ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
@@ -457,6 +468,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["stage"],
         "additionalProperties": False,
     },
+    "wait_for_ci": {
+        "type": "object",
+        "properties": {"pr_url": _STR},
+        "required": ["pr_url"],
+        "additionalProperties": False,
+    },
     "restart_task": {
         "type": "object",
         "properties": {"code": _STR, "note": _STR},
@@ -556,13 +573,17 @@ class AskLimit(Exception):
     """问人的次数用完：不能再问，但这一轮接着推（stop=false），错误里写明改怎么办。"""
 
 
-def definitions(*, group_lead: bool = False, discussion: bool = False) -> list[dict[str, Any]]:
-    """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan。"""
+def definitions(
+    *, group_lead: bool = False, discussion: bool = False, ci: bool = False
+) -> list[dict[str, Any]]:
+    """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan；
+    `ci`：平台收 GitHub webhook 时才有 wait_for_ci。"""
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
         if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
         and (group_lead or name not in GROUP_TOOLS)
+        and (ci or name != "wait_for_ci")
     ]
 
 
@@ -1239,6 +1260,25 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     return at.astimezone(UTC)
 
 
+async def wait_for_ci(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    if not github_hooks.enabled():
+        raise WorkTaskError(409, "平台没有接收 GitHub 事件，wait_for_ci 用不了：照旧自己看 CI")
+    from coreman.core.work_tasks.flow import settled
+
+    children = await session.scalars(
+        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+    )
+    pending = [c.code for c in children if not settled(c)]
+    try:
+        return await github_hooks.wait_ci(
+            session, row, me.id, str(args.get("pr_url") or "").strip(), pending, task_now()
+        )
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+
+
 async def _person(session: AsyncSession, raw: Any, label: str) -> User:
     person = await session.get(User, _uuid(raw, label))
     if person is None or person.status != "active":
@@ -1678,6 +1718,10 @@ async def invoke(
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
                 waited = await wait_for(session, row, me, args)
+                await progress.refresh(session, row, base_url=base_url)
+                return waited
+            if name == "wait_for_ci":
+                waited = await wait_for_ci(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
     except Invalid as exc:

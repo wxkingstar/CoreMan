@@ -86,6 +86,10 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
     return found is not None
 
 
+# 别的模块（github_hooks）叫醒前也要看这一轮是不是还在跑。
+running = _running
+
+
 async def _last_activity(session: AsyncSession, row: WorkTask) -> datetime:
     last = await session.scalar(
         select(func.max(WorkTaskEvent.created_at)).where(WorkTaskEvent.work_task_id == row.id)

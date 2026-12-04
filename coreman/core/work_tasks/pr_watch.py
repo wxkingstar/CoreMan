@@ -24,17 +24,19 @@ log = get_logger(__name__)
 
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 CHECK_EVERY = timedelta(minutes=5)
+# 收 webhook 时（见 github_hooks）合并当场就记，轮询只防事件丢了。
+FALLBACK_EVERY = timedelta(minutes=30)
 WATCHED = ("pr_open", "testing", "merge_approved")
 TIMEOUT = 10.0
 
 
-def _due(data: dict[str, Any], now: datetime) -> bool:
+def _due(data: dict[str, Any], now: datetime, every: timedelta) -> bool:
     raw = data.get("pr_checked_at")
     try:
         last = datetime.fromisoformat(raw) if isinstance(raw, str) else None
     except ValueError:
         last = None
-    return last is None or now - last >= CHECK_EVERY
+    return last is None or now - last >= every
 
 
 async def tick(
@@ -42,8 +44,9 @@ async def tick(
     now: datetime,
     token: str | None,
     http: httpx.AsyncClient | None = None,
+    every: timedelta = CHECK_EVERY,
 ) -> int:
-    """查一遍该查的 PR，返回记了几个变化。"""
+    """查一遍该查的 PR，返回记了几个变化。收 GitHub webhook 时 `every` 放长，轮询只作兜底。"""
     if not token:
         return 0
     rows = [
@@ -56,10 +59,7 @@ async def tick(
                 WorkTask.delivery.is_not(None),
             )
         )
-        if (row.delivery or {}).get("stage") in WATCHED
-        and PR_URL.match(str((row.delivery or {}).get("pr_url") or ""))
-        and not (row.delivery or {}).get("pr_closed")
-        and _due(row.delivery or {}, now)
+        if watched(row) and _due(row.delivery or {}, now, every)
     ]
     if not rows:
         return 0
@@ -100,8 +100,29 @@ async def _check(
     if response.status_code != 200:
         log.warning("work_task_pr_watch_failed", code_task=row.code, status=response.status_code)
         return 0
-    pr = response.json()
+    return 1 if await apply(session, row, response.json()) else 0
+
+
+def watched(row: WorkTask) -> bool:
+    """还在等合并的 PR：阶段在开 PR 到批准合并之间、没被关掉。"""
+    data = row.delivery or {}
+    return (
+        data.get("stage") in WATCHED
+        and PR_URL.match(str(data.get("pr_url") or "")) is not None
+        and not data.get("pr_closed")
+    )
+
+
+async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any]) -> bool:
+    """按 PR 的状态（GitHub 接口或 webhook 里的 pull_request）记阶段：合并了记「已合并」，
+    关掉没合并记一笔。返回记没记。轮询和 webhook 共用。"""
+    if not watched(row):
+        return False
+    data = dict(row.delivery or {})
     if pr.get("merged"):
+        if pr.get("merge_commit_sha"):
+            data["merge_sha"] = str(pr["merge_commit_sha"])
+            row.delivery = data
         approved = any(h.get("stage") == "merge_approved" for h in data.get("history") or [])
         delivery.record_system(
             session,
@@ -111,7 +132,7 @@ async def _check(
             note="" if approved else "合并前没有记录到有人批准合并",
         )
         await group_manage.sync_name(session, row)
-        return 1
+        return True
     if pr.get("state") == "closed":
         data["pr_closed"] = True
         row.delivery = data
@@ -124,5 +145,5 @@ async def _check(
             human_text="PR 被关掉了，没有合并",
             detail={"pr_url": data["pr_url"]},
         )
-        return 1
-    return 0
+        return True
+    return False

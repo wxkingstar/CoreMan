@@ -189,6 +189,14 @@ class Settings(BaseSettings):
         default='{"repo": "{repo}", "env": "{env}", "tag": "{tag}"}',
         alias="WORK_TASK_RELEASE_ARGS",
     )
+    # GitHub webhook（POST /api/github/webhook）的签名密钥：配了才收事件（CI 结果叫醒等它的任务、
+    # PR 合并立即记阶段、批准合并、发布结果）；没配时接口关闭，照旧靠上面的令牌轮询。
+    github_webhook_secret: SecretStr | None = Field(default=None, alias="GITHUB_WEBHOOK_SECRET")
+    # 哪些 workflow 是发布：仓库（owner/name，"*" 为所有仓库）→ {环境名: workflow 名的通配}，
+    # JSON 对象，如 {"*": {"test": "deploy-test*", "prod": "release*"}}；仓库自己的优先于 "*"。
+    github_deploy_workflows: dict[str, dict[str, str]] = Field(
+        default_factory=dict, alias="GITHUB_DEPLOY_WORKFLOWS"
+    )
 
     @property
     def cloud_proxy_ready(self) -> bool:
