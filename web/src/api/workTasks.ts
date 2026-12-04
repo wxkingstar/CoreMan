@@ -193,6 +193,7 @@ export const workTasks = {
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
   attachments: (code: string) => call<WorkTaskAttachment[]>(http.get(`${one(code)}/attachments`)),
   attachmentUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/download`,
+  attachmentThumbUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/thumbnail`,
   uploadAttachment: (code: string, file: File) => {
     const form = new FormData()
     form.append('file', file)

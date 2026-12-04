@@ -31,12 +31,15 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskEvent,
 )
+from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
+from coreman.core.s3_store import S3ObjectStore
 from coreman.core.wecom.media import mime_for
 from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
+log = get_logger(__name__)
 router = APIRouter(
     prefix="/api/admin/work-tasks", tags=["work-tasks"], dependencies=[Depends(verify_csrf)]
 )
@@ -723,6 +726,36 @@ async def download_attachment(
     if found is None or found.work_task_id != root.id or stored is None:
         raise not_found("附件不存在")
     return await serve(request.app.state.settings, stored)
+
+
+@router.get("/{code}/attachments/{attachment_id}/thumbnail", response_model=None)
+async def attachment_thumbnail(
+    code: str,
+    attachment_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """图片附件的缩略图：由 OSS 缩成小图，页面不用为了缩略图拉整张原图。"""
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    found = await session.get(WorkTaskAttachment, attachment_id)
+    stored = await session.get(StoredObject, found.object_id) if found else None
+    if found is None or found.work_task_id != root.id or stored is None:
+        raise not_found("附件不存在")
+    if stored.backend != "s3":
+        raise ApiError(415, 415, "该附件没有缩略图")
+    try:
+        data = await S3ObjectStore(request.app.state.settings).thumbnail(stored)
+    except Exception as exc:
+        # 页面会退回取原图，这里只记一笔，便于看出 OSS 图片处理是否可用。
+        log.warning("attachment_thumbnail_failed", attachment_id=attachment_id, error=repr(exc))
+        raise ApiError(415, 415, "无法生成缩略图") from None
+    return Response(
+        data,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.delete("/{code}/attachments/{attachment_id}")

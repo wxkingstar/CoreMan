@@ -92,22 +92,33 @@ const files = computed(() => items.value.map((item) => {
   return { ...item, kind: k, preview: previewKind(item.filename, k) }
 }))
 /**
- * 图片缩略图：下载接口要带登录态，取回字节包成对象链接再给 <img>。
- * 太大的不取（免得一进页面就下几十兆），取不到或浏览器不认的格式（如 HEIC）照旧显示色块。
+ * 图片缩略图：接口要带登录态，取回字节包成对象链接再给 <img>。
+ * 先取服务端缩好的小图；取不到（如本地存储、对象存储不支持处理）再退回原图，
+ * 原图太大的不取（免得一进页面就下几十兆）。都取不到或浏览器不认的格式照旧显示色块。
  */
 const THUMB_LIMIT = 10 * 1024 * 1024
+const THUMB_SOURCE_LIMIT = 20 * 1024 * 1024
 const thumbs = ref<Record<number, string>>({})
 const thumbFailed = ref<Record<number, true>>({})
 const fetching = new Set<number>()
 let alive = true
 
+async function fetchThumb(item: WorkTaskAttachment): Promise<Blob> {
+  const get = async (url: string) => (await http.get<Blob>(url, { responseType: 'blob', timeout: 0 })).data
+  try {
+    return new Blob([await get(workTasks.attachmentThumbUrl(props.code, item.id))], { type: 'image/webp' })
+  } catch (err) {
+    if (item.size > THUMB_LIMIT) throw err
+    return new Blob([await get(workTasks.attachmentUrl(props.code, item.id))], { type: mimeOf(item.filename, item.content_type, 'image') })
+  }
+}
+
 async function loadThumb(item: WorkTaskAttachment & { preview: PreviewKind | null }): Promise<void> {
-  if (item.preview !== 'image' || item.size > THUMB_LIMIT) return
+  if (item.preview !== 'image' || item.size > THUMB_SOURCE_LIMIT) return
   if (thumbs.value[item.id] || thumbFailed.value[item.id] || fetching.has(item.id)) return
   fetching.add(item.id)
   try {
-    const blob = (await http.get<Blob>(workTasks.attachmentUrl(props.code, item.id), { responseType: 'blob', timeout: 0 })).data
-    const url = URL.createObjectURL(new Blob([blob], { type: mimeOf(item.filename, item.content_type, 'image') }))
+    const url = URL.createObjectURL(await fetchThumb(item))
     if (alive && items.value.some((x) => x.id === item.id)) thumbs.value = { ...thumbs.value, [item.id]: url }
     else URL.revokeObjectURL(url)
   } catch {
@@ -117,7 +128,7 @@ async function loadThumb(item: WorkTaskAttachment & { preview: PreviewKind | nul
   }
 }
 /**
- * 缩略图要取回整张原图：滚到附近才取，同时最多取两张。
+ * 缩略图滚到附近才取，同时最多取两张（退回原图时一张可能有几兆）。
  * 不然一进页面十几张图一起下，慢网络下会把任务详情和刷新请求都堵住。
  */
 const THUMB_PARALLEL = 2
@@ -125,7 +136,7 @@ type ThumbItem = WorkTaskAttachment & { preview: PreviewKind | null }
 const waiting: ThumbItem[] = []
 let active = 0
 function queueThumb(item: ThumbItem): void {
-  if (item.preview !== 'image' || item.size > THUMB_LIMIT) return
+  if (item.preview !== 'image' || item.size > THUMB_SOURCE_LIMIT) return
   if (waiting.some((w) => w.id === item.id)) return
   waiting.push(item)
   pump()
