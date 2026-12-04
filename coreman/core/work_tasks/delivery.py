@@ -64,6 +64,37 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
     return user if user is not None and user.status == "active" else None
 
 
+async def _acceptance(
+    session: AsyncSession, root: WorkTask, approver_id: str, pr: str, seen: dict[str, Any]
+) -> str:
+    """批准合并前需求负责人要在同一个提交上点过「验收通过」：返回他的名字，不用验收时返回空。
+
+    没定需求负责人（不是任务群建的）、或拍板人就是需求负责人（合并卡就算验收）时不用。
+    """
+    owner = (root.owners or {}).get("requirement") or {}
+    owner_id, name = str(owner.get("id") or ""), str(owner.get("name") or "需求负责人")
+    if not owner_id or owner_id == approver_id:
+        return ""
+    accepted = await merge_review.approval(
+        session, root, owner_id, pr, chosen=merge_review.ACCEPT["key"]
+    )
+    if accepted is None:
+        raise WorkTaskError(
+            422,
+            f"合并前要需求负责人{name}在测试环境验收：用 ask_human 带 accept=true、pr_url、"
+            f"preview_url、report_url 和 report_commit 问他（to_user_id 填 {owner_id}），"
+            "他点了「验收通过」再问合并",
+        )
+    before, now_head = str(accepted.get("head") or ""), str(seen.get("head") or "")
+    if before and now_head and before != now_head:
+        raise WorkTaskError(
+            422,
+            f"{name}验收的是提交 {before[:7]}，合并卡上是 {now_head[:7]}："
+            "验收之后有新提交，要他按当前提交重新验收",
+        )
+    return name
+
+
 def _url(value: Any) -> str:
     url = value.strip() if isinstance(value, str) else ""
     if url and not url.startswith(("https://", "http://")):
@@ -108,6 +139,9 @@ async def record(
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
+        accepted = await _acceptance(session, root, str(args.get("approver_id") or ""), pr, seen)
+        if accepted:
+            entry["accepted_by"] = accepted
         entry["preview_url"] = seen.get("preview_url")
         if seen.get("report_url"):
             entry["report_url"] = seen.get("report_url")

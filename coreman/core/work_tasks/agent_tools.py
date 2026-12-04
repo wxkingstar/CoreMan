@@ -212,6 +212,8 @@ DESCRIPTIONS = {
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
+        "请需求负责人验收时同样带这四个链接，再加 accept=true：选项是「验收通过」；"
+        "任务群定了需求负责人、又不是拍板人自己时，他在同一个提交上验收通过之后才能记批准合并。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
         f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
@@ -368,6 +370,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "preview_url": _STR,
             "report_url": _STR,
             "report_commit": _STR,
+            "accept": {"type": "boolean"},
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -803,6 +806,9 @@ async def ask_human(
         merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
+    accept = merge is not None and args.get("accept") is True
+    if merge is not None and accept:
+        merge = {**merge, "purpose": "accept"}
     raw_options = [] if merge else args.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
         raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
@@ -852,8 +858,8 @@ async def ask_human(
     )
     if merge:
         # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点「同意合并」，
-        # 有意见写在「其他」。
-        child.ask["options"] = [dict(merge_review.APPROVE)]
+        # 有意见写在「其他」；验收卡是需求负责人在测试环境里看过后点「验收通过」。
+        child.ask["options"] = [dict(merge_review.ACCEPT if accept else merge_review.APPROVE)]
         child.ask["merge"] = merge
     elif not options:
         # 没有选项：只有「其他」（输入框）。

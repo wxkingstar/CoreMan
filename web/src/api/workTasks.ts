@@ -10,8 +10,10 @@ export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
   context?: string
-  /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
+  /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。
+   *  purpose 是 accept 时是给需求负责人的验收卡。 */
   merge?: {
+    purpose?: 'accept'
     pr_url: string
     preview_url: string
     report_url?: string

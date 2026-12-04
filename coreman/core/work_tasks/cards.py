@@ -225,14 +225,17 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
 
 
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
-    """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
+    """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。
+
+    验收卡（purpose=accept）给需求负责人：先打开测试环境，PR 只放在标题链接里。
+    """
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
-    line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
-    buttons = [
-        _open_button("看 PR", merge["pr_url"], False),
-        _open_button("打开分支测试环境", merge["preview_url"], True),
-    ]
+    accept = merge.get("purpose") == "accept"
+    first = "验收前请先在测试环境里试一下" if accept else "合并前请先看"
+    line = f"**{first}**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
+    buttons = [] if accept else [_open_button("看 PR", merge["pr_url"], False)]
+    buttons.append(_open_button("打开分支测试环境", merge["preview_url"], True))
     # 加评审报告之前发出的合并卡没有报告链接。
     if merge.get("report_url"):
         buttons.append(_open_button("看评审报告", merge["report_url"], False))

@@ -65,7 +65,7 @@ async function submit(option: string): Promise<void> {
       class="task-ask-merge"
       data-test="ask-merge"
     >
-      <span>{{ t('workTasks.mergeFirst') }}</span>
+      <span>{{ t(ask.merge.purpose === 'accept' ? 'workTasks.acceptFirst' : 'workTasks.mergeFirst') }}</span>
       <a
         :href="ask.merge.pr_url"
         target="_blank"

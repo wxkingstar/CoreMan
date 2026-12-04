@@ -44,8 +44,8 @@ REPORT = "https://files.example.com/review-7.html"
 REVIEW = {"report_url": REPORT, "report_commit": "a" * 40}
 
 
-async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok"):
-    """问合并：带 PR、分支测试环境和评审报告；person 在卡上作答。"""
+async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok", accept=False):
+    """问合并（accept 时问验收）：带 PR、分支测试环境和评审报告；person 在卡上作答。"""
     asked = await _use(
         db_session,
         row,
@@ -53,12 +53,13 @@ async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok")
         turn,
         "ask_human",
         {
-            "question": "同意合并这个 PR 吗？",
+            "question": "验收通过了吗？" if accept else "同意合并这个 PR 吗？",
             "context": "看 PR 和分支测试环境",
             "to_user_id": str(person.id),
             "pr_url": PR,
             "preview_url": PREVIEW,
             **REVIEW,
+            **({"accept": True} if accept else {}),
         },
     )
     assert asked.get("code"), asked
@@ -69,7 +70,7 @@ async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok")
         person,
         ask_id=question.ask["id"],
         option=answer,
-        text="" if answer == "merge_ok" else "先别合",
+        text="" if answer in ("merge_ok", "accept_ok") else "先别合",
     )
     await db_session.flush()
     return question
@@ -112,6 +113,18 @@ async def test_development_task_ends_only_when_released(
     )
     assert plain["error"] == "invalid_arguments" and "合并卡" in plain["message"]
     await _merge_card(db_session, row, lead, turn, bob)
+    # 需求负责人（alice）还没在测试环境验收，不能记批准合并。
+    unaccepted = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert unaccepted["error"] == "invalid_arguments" and "验收" in unaccepted["message"]
+    # 技术负责人代答的验收不算，要需求负责人本人点。
+    await _merge_card(db_session, row, lead, turn, alice, accept=True, answer="accept_ok")
     for stage in ("merge_approved", "merged", "release_approved"):
         args = {"stage": stage, "approver_id": str(bob.id)} if "approved" in stage else {}
         args.setdefault("stage", stage)
@@ -130,6 +143,8 @@ async def test_development_task_ends_only_when_released(
     )
     assert released["ok"]
     assert row.delivery["version"] == "1.2.3" and row.delivery["merge_approved_by"] == str(bob.id)
+    approved = next(h for h in row.delivery["history"] if h["stage"] == "merge_approved")
+    assert approved["accepted_by"] == service.name_of(alice)
     assert delivery.released(row)
 
 
@@ -312,6 +327,7 @@ async def test_new_commits_after_the_approval_need_a_new_review(
     )
     assert said_no["error"] == "invalid_arguments"  # 点的是「其他：先别合」，不算同意
 
+    await _merge_card(db_session, row, lead, turn, alice, accept=True, answer="accept_ok")
     await _merge_card(db_session, row, lead, turn, bob)
     head["sha"] = "b" * 40
     moved = await _use(
@@ -336,3 +352,66 @@ async def test_new_commits_after_the_approval_need_a_new_review(
     entry = row.delivery["history"][-1]
     assert entry["preview_url"] == PREVIEW and entry["head"] == "a" * 40
     assert entry["report_url"] == REPORT
+
+
+async def test_requirement_owner_accepts_on_the_same_commit(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """验收卡：选项是「验收通过」、先开测试环境；验收后有新提交要按新提交重新验收。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    head = {"sha": "a" * 40}
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head=head["sha"], state="open", merged=False)
+
+    monkeypatch.setattr(merge_review, "read", current)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    bare = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {"question": "验收吗？", "context": "背景", "to_user_id": str(alice.id), "accept": True},
+    )
+    assert bare["error"] == "invalid_arguments" and "GitHub PR" in bare["message"]
+    card = await _merge_card(db_session, row, lead, turn, alice, accept=True, answer="accept_ok")
+    asked = await db_session.scalar(
+        select(service.WorkTaskEvent)
+        .where(service.WorkTaskEvent.work_task_id == card.id)
+        .where(service.WorkTaskEvent.kind == "asked")
+    )
+    assert asked.agent_detail["merge"]["purpose"] == "accept"
+    shown = str(cards.merge_elements(asked.agent_detail["merge"]))
+    assert "验收前" in shown and "看 PR" not in shown and PREVIEW in shown
+
+    # 验收之后又有提交：评审员重出报告、技术负责人在新提交上同意，也要重新验收。
+    head["sha"] = "b" * 40
+    merge = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意合并吗？",
+            "context": "背景",
+            "to_user_id": str(bob.id),
+            "pr_url": PR,
+            "preview_url": PREVIEW,
+            "report_url": REPORT,
+            "report_commit": "b" * 40,
+        },
+    )
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == merge["code"]))
+    await service.answer(db_session, question, bob, ask_id=question.ask["id"], option="merge_ok")
+    await db_session.commit()
+    stale = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert stale["error"] == "invalid_arguments" and "重新验收" in stale["message"]

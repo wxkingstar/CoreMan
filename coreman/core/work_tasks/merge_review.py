@@ -6,6 +6,8 @@
   已关闭的不能问；报告不是 PR 当前提交的也不能问（要评审员按当前提交重出）；选项由平台定。
 - 记「批准合并」（`record_stage merge_approved`）：拍板人必须在这样一张卡上点了同意，
   卡上的 PR 就是这件事的 PR；平台读得到 PR 时，当前提交要和他确认时一样，有新提交要重新问。
+- 验收（`ask_human` 再带 `accept: true`）：同样的链接，问需求负责人，选项是「验收通过」。
+  任务群定了需求负责人、又不是拍板人自己时，批准合并前他要在同一个提交上点过验收通过。
 
 读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要这些链接。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
@@ -27,6 +29,7 @@ from coreman.core.logging import get_logger
 log = get_logger(__name__)
 
 APPROVE = {"key": "merge_ok", "label": "看过了，同意合并"}
+ACCEPT = {"key": "accept_ok", "label": "验收通过"}
 # 与 pr_watch 同一个口径（不从那里导入：它依赖 delivery，会循环导入）。
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
@@ -96,15 +99,17 @@ class Links:
 
 
 def links(args: dict[str, Any]) -> Links | None:
-    """`ask_human` 是不是在问合并：给了 pr_url、preview_url、report_url 任一个就是，都要合格。
+    """`ask_human` 是不是在问合并或验收：给了 pr_url、preview_url、report_url 任一个
+    （或 accept: true）就是，都要合格。
 
     不合格抛 ValueError（原因写给员工看）。
     """
+    what = "验收" if args.get("accept") is True else "合并"
     pr_url = str(args.get("pr_url") or "").strip()
     preview_url = str(args.get("preview_url") or "").strip()
     report_url = str(args.get("report_url") or "").strip()
     report_commit = str(args.get("report_commit") or "").strip().lower()
-    if not pr_url and not preview_url and not report_url:
+    if not pr_url and not preview_url and not report_url and what == "合并":
         return None
     if not PR_URL.match(pr_url):
         raise ValueError(
@@ -112,13 +117,14 @@ def links(args: dict[str, Any]) -> Links | None:
         )
     if not preview_url.startswith(("https://", "http://")):
         raise ValueError(
-            "合并前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
-            "拿不到就不要问合并，用 report_stuck 说明缺什么、要谁解决"
+            f"{what}前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
+            f"拿不到就不要问{what}，用 report_stuck 说明缺什么、要谁解决"
         )
     if not report_url.startswith(("https://", "http://")) or not COMMIT.match(report_commit):
         raise ValueError(
-            "合并前要给评审报告：report_url（评审员出的报告链接）和 report_commit（报告评审、测试的"
-            "那个提交）；还没有报告就先派评审员按 PR 当前提交评审、跑端到端，拿到报告再问合并"
+            f"{what}前要给评审报告：report_url（评审员出的报告链接）和 report_commit（报告评审、"
+            "测试的那个提交）；还没有报告就先派评审员按 PR 当前提交评审、跑端到端，"
+            f"拿到报告再问{what}"
         )
     return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
 
@@ -144,9 +150,10 @@ async def facts(found: Links) -> dict[str, Any]:
 
 
 async def approval(
-    session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
+    session: AsyncSession, root: WorkTask, user_id: str, pr_url: str, chosen: str = APPROVE["key"]
 ) -> dict[str, Any] | None:
-    """这位同事在这件事里、在这个 PR 的合并卡上点过「同意合并」：返回那张卡的合并信息。"""
+    """这位同事在这件事里、在这个 PR 的卡上点过 chosen（默认「同意合并」，验收传
+    ACCEPT 的 key）：返回最近那张卡的合并信息。"""
     tree = select(WorkTask.id).where(
         or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id)
     )
@@ -162,7 +169,7 @@ async def approval(
     for event in rows:
         detail = event.agent_detail or {}
         merge = detail.get("merge") or {}
-        if detail.get("chosen") == APPROVE["key"] and merge.get("pr_url") == pr_url:
+        if detail.get("chosen") == chosen and merge.get("pr_url") == pr_url:
             return dict(merge)
     return None
 
