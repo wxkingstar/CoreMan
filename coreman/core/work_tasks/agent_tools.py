@@ -20,7 +20,15 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask, WorkTaskAttachment
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    Task,
+    User,
+    WorkTask,
+    WorkTaskAttachment,
+    WorkTaskEvent,
+)
 from coreman.core.work_tasks import (
     attachments,
     cards,
@@ -53,7 +61,8 @@ MAX_OPEN_CHILDREN = 5
 WAKE_MAX = timedelta(days=7)
 WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_ASKS_PER_CHAIN = 3
-# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。
+# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。合并卡（带 PR 和测试环境）
+# 与批准发布（release）是开发类任务必经的流程，不算在里面。
 MAX_ASKS_PER_LEAD_CHAIN = 30
 FOLLOWUPS_MAX = 5
 MAX_PENDING_PER_PERSON = 5
@@ -216,8 +225,9 @@ DESCRIPTIONS = {
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
+        "问批准发布（上线）时填 release: true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
-        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
+        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）；"
         f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
     ),
     "update_task": (
@@ -375,6 +385,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "preview_url": _STR,
             "report_url": _STR,
             "report_commit": _STR,
+            "release": {"type": "boolean", "description": "问批准发布（上线）时填 true"},
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -533,6 +544,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 
 class Invalid(Exception):
     """参数不合规：员工改了能重交（stop=false）。"""
+
+
+class AskLimit(Exception):
+    """问人的次数用完：不能再问，但这一轮接着推（stop=false），错误里写明改怎么办。"""
 
 
 def definitions(*, group_lead: bool = False, discussion: bool = False) -> list[dict[str, Any]]:
@@ -800,6 +815,30 @@ async def _check_pending(session: AsyncSession, person: User) -> None:
         )
 
 
+async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
+    """这条任务链问过人几次。牵头的事里合并卡与批准发布是必经流程，不算。"""
+    query = (
+        select(func.count())
+        .select_from(WorkTask)
+        .where(
+            WorkTask.root_id == root,
+            WorkTask.source == "agent",
+            WorkTask.assignee_user_id.is_not(None),
+            WorkTask.brief.like("[问题]%"),
+        )
+    )
+    if lead:
+        flow_asks = select(WorkTaskEvent.work_task_id).where(
+            WorkTaskEvent.kind == "asked",
+            or_(
+                WorkTaskEvent.agent_detail.has_key("merge"),
+                WorkTaskEvent.agent_detail.has_key("release"),
+            ),
+        )
+        query = query.where(WorkTask.id.not_in(flow_asks))
+    return int(await session.scalar(query) or 0)
+
+
 async def ask_human(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
@@ -824,21 +863,26 @@ async def ask_human(
     person = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
     if person is None or person.status != "active":
         raise Invalid("to_user_id 对应的同事不存在或未启用")
+    release = args.get("release") is True
     root = row.root_id or row.id
-    asked = await session.scalar(
-        select(func.count())
-        .select_from(WorkTask)
-        .where(
-            WorkTask.root_id == root,
-            WorkTask.source == "agent",
-            WorkTask.assignee_user_id.is_not(None),
-            WorkTask.brief.like("[问题]%"),
-        )
-    )
     top = row if root == row.id else await session.get(WorkTask, root)
-    limit = MAX_ASKS_PER_LEAD_CHAIN if top is not None and is_lead(top) else MAX_ASKS_PER_CHAIN
-    if int(asked or 0) >= limit:
-        raise WorkTaskError(409, f"这件事已经问过人 {limit} 次，先自己判断或交付说明")
+    lead = top is not None and is_lead(top)
+    limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
+    if not (lead and (merge or release)) and await _asked(session, root, lead=lead) >= limit:
+        raise AskLimit(
+            f"这件事已经问过人 {limit} 次"
+            + ("（合并卡和批准发布不算）" if lead else "")
+            + "，不能再问了。不要停下："
+            "能自己判断的按你的判断推进，用 update_task 的 human_text 写清你定了什么、为什么；"
+            "确实只能人定的，用 report_stuck 写明要谁定什么，会交到他手上，他回复后交回你；"
+            "已经做完的照常交付，没定的事写进交付说明。"
+            + (
+                "合并 PR 用带 pr_url、preview_url 的合并卡问，批准发布带 release: true，"
+                "这两种不受次数限制。"
+                if lead
+                else ""
+            )
+        )
     await _check_pending(session, person)
     await _check_room(session, row)
     child = _child(
@@ -881,6 +925,7 @@ async def ask_human(
             "why": why,
             "context": context,
             **({"merge": merge} if merge else {}),
+            **({"release": True} if release else {}),
         },
     )
     add_event(
@@ -1626,6 +1671,8 @@ async def invoke(
                 return waited
     except Invalid as exc:
         return {"error": "invalid_arguments", "stop": False, "message": str(exc)}
+    except AskLimit as exc:
+        return {"error": "ask_limit_reached", "stop": False, "message": str(exc)}
     except WorkTaskError as exc:
         return {"error": "refused", "stop": True, "message": exc.message}
     return {"error": "unknown_tool"}
