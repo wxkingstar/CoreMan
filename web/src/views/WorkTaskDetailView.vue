@@ -216,16 +216,21 @@ const closed = computed(() => !!detail.value && ['done', 'cancelled', 'shadow'].
 // 页面开着时每 15 秒悄悄取一次最新的：盯进展的人不用手动刷新。已经结束的任务、没在看的标签页、
 // 正在提交操作或正在选人指派时不取；取回来的和现在一样就不动页面。
 const REFRESH_MS = 15_000
+// 详情可能有上百 KB，慢网络下一次取超过 15 秒时，不再叠发新请求把连接越堵越慢。
+let refreshing = false
 async function refresh(): Promise<void> {
   if (plain.value || !detail.value || closed.value || busy.value || loading.value || assigning.value) return
-  if (document.hidden) return
+  if (document.hidden || refreshing) return
   const current = code.value
+  refreshing = true
   try {
     const next = await workTasks.get(current)
     if (code.value !== current || busy.value || assigning.value) return
     if (JSON.stringify(next) !== JSON.stringify(detail.value)) detail.value = next
   } catch {
     // 悄悄取失败不打扰人，下一次再取。
+  } finally {
+    refreshing = false
   }
 }
 const refreshTimer = window.setInterval(() => void refresh(), REFRESH_MS)
