@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from sqlalchemy import select
 
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
-from coreman.core.db.models import AuditLog, BotMember, FeishuAppRegistration, OutboxItem
+from coreman.core.db.models import AuditLog, BotMember, FeishuAppRegistration, OutboxItem, User
 from coreman.core.feishu_apps import registration, scope_prompt
 from coreman.runtime.worker.chat.handler import ChatTaskHandler
 from tests.api.test_feishu_app_registrations import URL, FakeFeishu
@@ -219,9 +219,14 @@ async def test_admins_who_do_not_own_the_feishu_app_get_no_card(app, db_session,
     assert "所有者" in text and "去飞书确认" not in text
 
 
-async def test_the_bot_creator_owns_an_app_bound_without_scanning(app, db_session, monkeypatch):
+async def test_the_bot_creator_counts_as_the_app_owner(app, db_session, monkeypatch):
     bot, user, task = await setup(db_session, app)
     bot.created_by = user.id
+    # scanned under another CoreMan account (e.g. the bootstrap admin) by the same Feishu user
+    early = User(login_name="early-admin", display_name="引导管理员", source="bootstrap")
+    db_session.add(early)
+    await db_session.flush()
+    _owns_app(db_session, bot, early)
     await db_session.commit()
     _app_lacks(monkeypatch, MISSING)
     assert await scope_prompt.offer(

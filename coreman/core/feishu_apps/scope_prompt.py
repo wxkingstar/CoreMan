@@ -2,7 +2,7 @@
 
 平台加了新能力、清单里多了权限之后，不用再逐个通知各员工的管理员去扫码：
 
-- 只提醒飞书应用的所有者（扫码创建它的人，没有扫码记录时按机器人的创建者），只在私聊里：
+- 只提醒飞书应用的所有者（扫码创建它的人或员工的创建者），只在私聊里：
   飞书的确认页只认应用所有者，别的管理员点开只会看到「该应用不存在」；
 - 每个进程对每个机器人最多 10 分钟问一次飞书；同一组缺口每人每天最多一张卡片；
 - 点「补齐权限」才发起扫码会话（飞书确认链接 10 分钟内有效，计入每人每小时的发起次数），
@@ -94,20 +94,23 @@ async def _admin(session: AsyncSession, bot: Bot, user_id: uuid.UUID | None) -> 
     return user
 
 
-async def _owner(session: AsyncSession, bot: Bot, app_id: str) -> uuid.UUID | None:
-    """飞书应用的所有者：扫码创建这个应用的人；不是扫码建的（开发者后台建好再绑定）按机器人的创建者。"""
-    scanned = await session.scalar(
-        select(FeishuAppRegistration.user_id)
-        .where(
+async def _owners(session: AsyncSession, bot: Bot, app_id: str) -> list[User]:
+    """可能是这个飞书应用所有者的人：扫码创建它的人，以及员工的创建者。
+
+    飞书的确认页只认应用所有者。所有者本身查不到（读应用信息要企业管理员权限），
+    用这两类人近似：扫码记录可能记在别的 CoreMan 账号上（例如早期的引导管理员），
+    开发者后台建好再绑定的应用没有扫码记录，所以两类都算。
+    """
+    scanners = await session.scalars(
+        select(FeishuAppRegistration.user_id).where(
             FeishuAppRegistration.bot_id == bot.id,
             FeishuAppRegistration.app_id == app_id,
             FeishuAppRegistration.purpose == "create",
             FeishuAppRegistration.status == "consumed",
         )
-        .order_by(FeishuAppRegistration.created_at.desc())
-        .limit(1)
     )
-    return scanned or bot.created_by
+    ids = {*scanners, bot.created_by}
+    return list(await session.scalars(select(User).where(User.id.in_(ids))))
 
 
 async def offer(
@@ -123,7 +126,9 @@ async def offer(
         return False
     user = await _admin(session, bot, user_id)
     creds = _credentials(cipher, bot)
-    if user is None or creds is None or await _owner(session, bot, creds[0]) != user.id:
+    if user is None or creds is None:
+        return False
+    if user.id not in {owner.id for owner in await _owners(session, bot, creds[0])}:
         return False
     missing = await _missing(cipher, bot)
     if not missing:
@@ -238,10 +243,10 @@ async def handle(
     if creds is None:
         await _patch(session, bot.id, target, key, "这个员工还没有关联飞书应用。")
         return "feishu_app_scopes_unbound"
-    owner_id = await _owner(session, bot, creds[0])
-    if owner_id != user.id:
-        owner = await session.get(User, owner_id) if owner_id else None
-        who = f"（{owner.display_name or owner.login_name}）" if owner else ""
+    owners = await _owners(session, bot, creds[0])
+    if user.id not in {owner.id for owner in owners}:
+        names = [o.display_name for o in owners if o.source != "bootstrap" and o.display_name]
+        who = f"（{'或'.join(names)}）" if names else ""
         await _patch(
             session,
             bot.id,
