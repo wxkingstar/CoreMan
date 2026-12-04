@@ -49,6 +49,8 @@ RULES_BACKUP_CHECK_SECONDS = 600.0
 KNOWLEDGE_CHECK_SECONDS = 600.0
 # 任务平台的账本镜像与截止提醒。
 WORK_TASKS_SECONDS = 30
+# 合并卡、发布卡点了同意后平台去合并、发布：点完到动手最多这么久。
+WORK_TASK_SHIP_SECONDS = 5.0
 # 个人助理的开通与停用：多久推进一次（授权完成后最多这么久就开通好）。
 ASSISTANT_LIFECYCLE_SECONDS = 5.0
 # 个人助理盯消息：多久认领一次到期的助理（每位助理自己的轮询间隔是 60 秒起）。
@@ -145,6 +147,7 @@ class SchedulerService(Service):
                 ("scheduler-assistant-delivery", self._assistant_delivery_loop()),
                 ("scheduler-assistant-shift", self._assistant_shift_loop()),
                 ("scheduler-work-tasks", self._work_tasks_loop()),
+                ("scheduler-work-task-ship", self._work_task_ship_loop()),
             )
         ]
         self.ready = True
@@ -428,6 +431,33 @@ class SchedulerService(Service):
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
                 self._log.warning("work_tasks_tick_failed", error=type(exc).__name__)
             await self._sleep(WORK_TASKS_SECONDS)
+
+    async def _work_task_ship_loop(self) -> None:
+        """合并卡、发布卡点了同意：平台以点的人的身份合并、发布（单独一条循环，调外部慢了不拖别的）。"""
+        from coreman.core.systems_catalog.service import Issuance
+        from coreman.core.work_tasks import ship
+
+        while not self._stop.is_set():
+            try:
+                if self.is_leader:
+                    settings = get_settings()
+                    issuance = Issuance(
+                        cipher=self._cipher,
+                        issuer=str(await self._store.get("jwt_issuer", default="coreman")),
+                        external_key=settings.external_jwt_key,
+                        providers=settings.business_token_providers,
+                    )
+                    done = await ship.tick(
+                        self._factory,
+                        datetime.now(UTC),
+                        issuance,
+                        base_url=settings.public_base_url,
+                    )
+                    if done:
+                        self._log.info("work_task_ship", done=done)
+            except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
+                self._log.warning("work_task_ship_failed", error=type(exc).__name__)
+            await self._sleep(WORK_TASK_SHIP_SECONDS)
 
     async def _relay_health_loop(self) -> None:
         from coreman.core.observability.relay_health import tick

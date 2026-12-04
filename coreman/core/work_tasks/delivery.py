@@ -180,6 +180,33 @@ def record_system(
     )
 
 
+def record_approval(
+    session: AsyncSession, root: WorkTask, stage: str, user: User, extra: dict[str, Any]
+) -> None:
+    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        **extra,
+    }
+    data[f"{stage}_by"] = str(user.id)
+    data["stage"], data["history"] = stage, [*(data.get("history") or []), entry]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
+        detail=entry,
+    )
+
+
 def released(root: WorkTask) -> bool:
     return (root.delivery or {}).get("stage") == "released"
 

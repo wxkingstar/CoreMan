@@ -29,6 +29,7 @@ from coreman.core.work_tasks import (
     group_manage,
     merge_review,
     progress,
+    ship,
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
@@ -211,7 +212,11 @@ DESCRIPTIONS = {
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
-        "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
+        "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
+        "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
+        "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
+        "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
+        "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
         f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
@@ -368,6 +373,9 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "preview_url": _STR,
             "report_url": _STR,
             "report_commit": _STR,
+            "release_repo": _STR,
+            "release_env": _STR,
+            "release_tag": _STR,
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -799,11 +807,12 @@ async def ask_human(
     why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
     context = _long(args, "context", "背景")
     try:
-        merge_links = merge_review.links(args)
+        release = ship.release_links(args)
+        merge_links = None if release else merge_review.links(args)
         merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
-    raw_options = [] if merge else args.get("options") or []
+    raw_options = [] if merge or release else args.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
         raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
     options = []
@@ -855,6 +864,10 @@ async def ask_human(
         # 有意见写在「其他」。
         child.ask["options"] = [dict(merge_review.APPROVE)]
         child.ask["merge"] = merge
+    elif release:
+        # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。
+        child.ask["options"] = [dict(ship.RELEASE_APPROVE)]
+        child.ask["release"] = release
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
@@ -873,6 +886,7 @@ async def ask_human(
             "why": why,
             "context": context,
             **({"merge": merge} if merge else {}),
+            **({"release": release} if release else {}),
         },
     )
     add_event(
@@ -1004,8 +1018,9 @@ async def submit_result(
         and not delivery.released(row)
     ):
         raise Invalid(
-            "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人，拍板后让做 PR 的 AI 员工"
-            "以拍板人身份合并、发布，拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
+            "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人（合并卡、发布卡），"
+            "他点同意后平台以他的身份合并、发布并把结果交回你（平台没配时派做 PR 的 AI 员工以他的"
+            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
         )
     if progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。

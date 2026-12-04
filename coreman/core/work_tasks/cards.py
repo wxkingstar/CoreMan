@@ -143,6 +143,8 @@ def ask_elements(
     merge = ask.get("merge") or {}
     if merge:
         elements += merge_elements(merge)
+    elif ask.get("release"):
+        elements += release_elements(ask["release"])
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements.append(
@@ -238,7 +240,26 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         buttons.append(_open_button("看评审报告", merge["report_url"], False))
     # 三个按钮在手机上挤一行会截字，窄屏改成一个一行。
     narrow = "stretch" if len(buttons) > 2 else "none"
-    return [{"tag": "markdown", "content": line}, _side_by_side(buttons, narrow=narrow)]
+    elements = [{"tag": "markdown", "content": line}, _side_by_side(buttons, narrow=narrow)]
+    if merge.get("report_note"):
+        # 报告不是当前提交的，但之后只同步了主干或只改了测试：写明报告基于哪个提交。
+        elements.append(
+            {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
+        )
+    return elements
+
+
+def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
+    """发布卡上要人先看的：发哪个仓库、发到哪个环境（哪个版本），和测试报告。"""
+    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
+    line = (
+        f"**发布**：[{release['owner']}/{release['repo']}]({release['repo_url']})"
+        f" → `{release['env']}`{tag}"
+    )
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": line}]
+    if release.get("report_url"):
+        elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
+    return elements
 
 
 def _option_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -393,13 +414,22 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
     )
 
 
-async def _close_ask(
-    session: AsyncSession, row: WorkTask, ask: dict[str, Any], line: str, base_url: str
+async def close_ask(
+    session: AsyncSession,
+    row: WorkTask,
+    ask_id: str,
+    line: str,
+    base_url: str,
+    *,
+    step: str = "closed",
 ) -> None:
-    """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。"""
+    """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。
+
+    `step`：同一张卡改第几回（例如点了同意合并后先写「平台正在合并」，合并完再写结果）。
+    """
     sent = await session.scalar(
         select(OutboxItem).where(
-            OutboxItem.dedupe_key == _ask_key(row, ask["id"]), OutboxItem.status == "sent"
+            OutboxItem.dedupe_key == _ask_key(row, ask_id), OutboxItem.status == "sent"
         )
     )
     message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
@@ -410,7 +440,7 @@ async def _close_ask(
         bot_id=sent.bot_id,
         platform="feishu",
         kind="card_update",
-        dedupe_key=f"{_ask_key(row, ask['id'])}:closed",
+        dedupe_key=f"{_ask_key(row, ask_id)}:{step}",
         target={"chat_id": "", "message_id": message_id},
         payload={"card": result_card(row, line, base_url)},
     )
@@ -465,7 +495,7 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        await _close_ask(session, row, before_ask, await outcome_line(session, row), base_url)
+        await close_ask(session, row, before_ask["id"], await outcome_line(session, row), base_url)
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
     if row.status != before_status and row.status in ("done", "cancelled"):

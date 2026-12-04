@@ -544,6 +544,7 @@ async def answer(
         "channel": channel,
         # 合并卡：拍板人在哪个 PR、哪个提交上点的同意（批准合并只认这个，见 merge_review）。
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
+        **({"release": ask["release"]} if ask.get("release") else {}),
     }
     who = name_of(user)
     if on_behalf:
@@ -556,12 +557,27 @@ async def answer(
     if kind == "question":
         # AI 员工问的问题：选项和「其他」都是答复，这件小事就此完成，答复原文交回问的员工。
         # 代答时结果里带上实际回答的人（子任务的承接人仍是被问的人）。
+        # 合并卡、发布卡上点了同意：配了平台去做时先不交回，平台做完带上结果再交回（见 ship）。
+        action, manual = None, ""
+        if ask.get("merge") or ask.get("release"):
+            from coreman.core.work_tasks import ship
+
+            action = await ship.hold(session, row, user, option)
+            manual = ship.manual_note(ask, option) if action is None else ""
+            if manual:
+                # 只交回调度员看（答复的细节），群里的进展卡上不写。
+                detail["platform"] = manual
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
         row.summary = clip(
             (f"{who}：" if on_behalf else "") + label + (f"：{text}" if text else ""),
             SUMMARY_MAX,
         )
         human_event(session, row, user, "answer", line, detail)
+        if action is not None:
+            queued = ship.queue(row, user, action, ask)
+            add_event(
+                session, row, kind="ship", actor_type="system", actor_id=None, human_text=queued
+            )
         return result
     if kind == "handle" or (kind == "pick" and option == OTHER):
         # 卡住的事：处理好了或补了一句话，都交回 AI 员工接着做。

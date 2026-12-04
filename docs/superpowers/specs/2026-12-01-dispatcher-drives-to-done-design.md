@@ -108,3 +108,25 @@
 - 群菜单「任务页」「所有任务」；进展卡「暂停 / 继续推进」；问题卡「该问别人」。
 - 配 `WORK_TASK_GITHUB_TOKEN` 后平台每 5 分钟查一次开发任务的 PR：合并了自动记「已合并」（没批准
   记录时注明），关掉没合并记一笔。
+
+## 合并卡、发布卡由平台执行（2026-12-04）
+
+原来人点「同意合并」后，调度员再派一件 AI 子任务以拍板人身份去合并，常常卡在权限、令牌上，
+问人的大半是这类机械事。现在点同意就由平台以点的人的身份直接做，不再经过模型：
+
+- 部署方配一个已登记的 MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）和它的合并、发布
+  工具（`WORK_TASK_MERGE_TOOL`、`WORK_TASK_RELEASE_TOOL`，参数模板 `WORK_TASK_MERGE_ARGS`、
+  `WORK_TASK_RELEASE_ARGS`）。平台按点的人签发这个系统的令牌（与 AI 员工以他身份做事同一套签发），
+  调一次工具（`coreman/core/work_tasks/ship.py`、`coreman/core/systems_catalog/mcp_client.py`）。
+- 只认被问的人或技术负责人点同意；点完平台记 `merge_approved` / `release_approved`，问题子任务
+  停在 `waiting_on.kind = ship`，scheduler 每 5 秒做一遍：合并前再读 PR，已合并当成功、有实质改动
+  的新提交不合并；做完把结果（合并后的提交、发布运行或失败原因）写进子任务，合并卡改成结果，
+  照常交回调度员。合并成功时记 `merged`。失败不重试；做到一半中断（超过 10 分钟）写明结果不明。
+- 发布卡：`ask_human` 带 `release_repo`、`release_env`（可选 `release_tag`、`report_url`），选项
+  「同意发布」。平台只触发发布，确认跑完、记 `released`（带版本号）仍由调度员做。
+- 没配时照旧：答复交回调度员时写明平台没配，由它记批准、派员工去做。
+
+报告之后的新提交（`merge_review.delta`）：比较报告的提交和 PR 当前提交（GitHub compare）。
+只改了测试文件，或 PR 自己相对默认分支对非测试文件的改动（去掉行号的补丁）和报告时一样
+（只同步了主干），报告照样算数，合并卡上写「报告基于 X，之后只同步了主干 / 只改了测试」；
+否则问合并、记批准、平台合并时都拒绝，并给出只评审新增改动的对比链接。
