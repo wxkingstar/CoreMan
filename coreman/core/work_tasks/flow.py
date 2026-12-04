@@ -92,7 +92,8 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         select(WorkTaskEvent)
         .where(
             WorkTaskEvent.work_task_id == child.id,
-            WorkTaskEvent.kind.in_(("answer", "done", "delivered", "submitted", "failed")),
+            # ship：合并卡、发布卡点了同意后平台合并、发布的结果（见 ship）。
+            WorkTaskEvent.kind.in_(("answer", "done", "delivered", "submitted", "failed", "ship")),
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)

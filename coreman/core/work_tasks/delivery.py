@@ -70,6 +70,10 @@ def _owner(root: WorkTask, role: str) -> str:
     return str(((root.owners or {}).get(role) or {}).get("id") or "")
 
 
+def accepted(root: WorkTask) -> bool:
+    return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
+
+
 def _accepted(root: WorkTask) -> dict[str, Any] | None:
     """最近一次需求方验收（或免验收）的记录。"""
     history = (root.delivery or {}).get("history") or []
@@ -88,6 +92,12 @@ def _stale(accepted: dict[str, Any], head: str) -> str:
     )
 
 
+def needs_acceptance(root: WorkTask, head: str = "") -> bool:
+    """还没有验收，或最近一次验收不是 head 这个提交的。"""
+    last = _accepted(root)
+    return last is None or bool(_stale(last, head))
+
+
 def acceptance_gap(root: WorkTask, person_id: uuid.UUID, head: str = "") -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
@@ -98,9 +108,9 @@ def acceptance_gap(root: WorkTask, person_id: uuid.UUID, head: str = "") -> str:
         return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
-    accepted = _accepted(root)
-    if accepted is not None:
-        return _stale(accepted, head)
+    last = _accepted(root)
+    if last is not None:
+        return _stale(last, head)
     return (
         "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
         "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
@@ -177,8 +187,8 @@ async def record(
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
-        accepted = _accepted(root)
-        stale = _stale(accepted, str(seen.get("head") or "")) if accepted else ""
+        last = _accepted(root)
+        stale = _stale(last, str(seen.get("head") or "")) if last else ""
         if stale and _owner(root, "requirement") != str(args.get("approver_id") or ""):
             raise WorkTaskError(422, stale)
         entry["preview_url"] = seen.get("preview_url")
@@ -251,6 +261,33 @@ def record_system(
         actor_type="system",
         actor_id=None,
         human_text=text,
+        detail=entry,
+    )
+
+
+def record_approval(
+    session: AsyncSession, root: WorkTask, stage: str, user: User, extra: dict[str, Any]
+) -> None:
+    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        **extra,
+    }
+    data[f"{stage}_by"] = str(user.id)
+    data["stage"], data["history"] = stage, [*(data.get("history") or []), entry]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
         detail=entry,
     )
 

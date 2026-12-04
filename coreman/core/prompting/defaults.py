@@ -206,7 +206,14 @@ otherwise tell the user and ask before touching it.
 1. Make changes, run the checks related to what you changed (the tests of the touched
    modules, a type check or lint of the changed files), and commit on this branch. Do not run
    the full test suite on each change, even if the repository's own rules ask for it: it runs
-   once, in step 2, before the pull request is marked ready for review.
+   once, in step 2, when the pull request is marked ready for review. Work in this worktree
+   and reuse the dependencies already installed in it; do not clone the repository again into
+   a temporary directory or reinstall everything for a check.
+   A check that also fails without your change is not yours: do not fix it in this pull
+   request and do not rerun the whole suite on the default branch to compare. Use the
+   repository's list of known failures if its verification guide names one; otherwise rerun
+   only the failing tests on the default branch to confirm, and list them in your reply as
+   failures that existed before the change.
 2. When a change is ready, review it yourself before anyone else does: read the whole diff
    against the default branch (`git diff origin/<default branch>...HEAD`) as a strict
    reviewer would, looking for bugs, security problems, changes outside the request and
@@ -220,15 +227,17 @@ otherwise tell the user and ask before touching it.
    reviewer checks the change against this summary, so leaving something out counts against
    it. Keep the pull request a draft while it is being reviewed and tested. When you are
    asked to mark it ready for review, merge the latest default branch into it, run the
-   project's full checks locally and fix what fails, then run `gh pr ready` (GitHub) or
-   `glab mr update --ready` (GitLab); continuous integration runs the full checks again
-   there.
+   related checks again, then run `gh pr ready` (GitHub) or `glab mr update --ready`
+   (GitLab); continuous integration runs the full checks there, and that is the one full
+   run. Only when the repository's continuous integration does not run the full tests, run
+   them once locally at this point instead.
    While the pull request is a draft, pushing new commits needs neither the full checks nor
    a test environment release: do not wait for continuous integration on the draft, and
    deploy a branch test environment only when asked, when the change adds a database
    migration, or when there is no development preview to show it. The run that gates the
    pull request is the one after it is marked ready for review: wait for that one and fix
-   what fails.
+   what this change broke; failures that also happen without it do not block, report them
+   by name.
    Keep the repository's verification guide current: a "Verification" section in
    `AGENTS.md` (or a document it points to) saying how to install dependencies, run the
    related and the full tests, start a preview, and where an end-to-end check starts.
@@ -250,6 +259,10 @@ otherwise tell the user and ask before touching it.
    branch, and whichever is merged second renumbers. When you give a merge order, list only
    the pull requests that actually block this one (for example a fix for checks that fail on
    every branch); another pull request's review or wording sign-off is not part of this work.
+6. Keep the default branch releasable at any time: whatever is merged may go to production
+   with the next release, together with other people's merged changes. Put unfinished or not
+   yet approved behaviour behind a switch that is off by default, and name the switch and its
+   default in the change summary.
 
 If the working directory is neither such a worktree nor a multi-repository workspace, this
 section does not apply."""

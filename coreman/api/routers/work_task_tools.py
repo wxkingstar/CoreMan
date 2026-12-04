@@ -42,6 +42,11 @@ async def _current(session: AsyncSession, task: Task, bot: Bot, *, lock: bool) -
     return row
 
 
+def _webhook_on(request: Request) -> bool:
+    secret = request.app.state.settings.github_webhook_secret
+    return bool(secret and secret.get_secret_value())
+
+
 @router.post(tools.API_PATH)
 async def mcp(request: Request, session: AsyncSession = Depends(get_session)) -> Response:
     if "origin" in request.headers:
@@ -90,6 +95,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 group_lead=await group_manage.own_group(session, current, bot),
                 # 讨论汇总那一轮：只列能用的几个（调用时 agent_tools.invoke 也会拦）。
                 discussion=(task.payload or {}).get("work_mode") == DISCUSSION,
+                ci=_webhook_on(request),
             )
             if current
             else []
