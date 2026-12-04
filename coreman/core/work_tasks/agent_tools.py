@@ -834,7 +834,11 @@ async def ask_human(
     limit = MAX_ASKS_PER_LEAD_CHAIN if top is not None and is_lead(top) else MAX_ASKS_PER_CHAIN
     if int(asked or 0) >= limit:
         raise WorkTaskError(409, f"这件事已经问过人 {limit} 次，先自己判断或交付说明")
-    if merge and top is not None and (gap := delivery.acceptance_gap(top, person.id)):
+    if (
+        merge
+        and top is not None
+        and (gap := delivery.acceptance_gap(top, person.id, str(merge.get("head") or "")))
+    ):
         raise Invalid(gap)
     await _check_pending(session, person)
     await _check_room(session, row)

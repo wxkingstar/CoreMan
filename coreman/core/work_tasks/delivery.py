@@ -70,17 +70,37 @@ def _owner(root: WorkTask, role: str) -> str:
     return str(((root.owners or {}).get(role) or {}).get("id") or "")
 
 
-def acceptance_gap(root: WorkTask, person_id: uuid.UUID) -> str:
+def _accepted(root: WorkTask) -> dict[str, Any] | None:
+    """最近一次需求方验收（或免验收）的记录。"""
+    history = (root.delivery or {}).get("history") or []
+    return next((h for h in reversed(history) if h.get("stage") == "accepted"), None)
+
+
+def _stale(accepted: dict[str, Any], head: str) -> str:
+    """验收绑定在当时 PR 的提交上：之后有新提交，返回给员工看的原因；读不到提交时不拦。"""
+    before = str(accepted.get("head") or "")
+    if not before or not head or head.startswith(before) or before.startswith(head):
+        return ""
+    return (
+        f"需求方验收的是提交 {before[:7]}，PR 现在是 {head[:7]}：验收之后有新提交，"
+        "要请需求负责人按当前提交重新验收后再记 accepted；新提交他看不出区别的"
+        "（纯技术修复），技术负责人可以拍板免验收，note 写明理由"
+    )
+
+
+def acceptance_gap(root: WorkTask, person_id: uuid.UUID, head: str = "") -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
     问的正是需求负责人时，一张合并卡同时算他验收过（他点同意前会自己在分支环境看）。
+    head 是合并卡上 PR 的当前提交，验收之后又有提交要重新验收。
     """
     if root.goal_kind != "development":
         return ""
-    if any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or []):
-        return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
+    accepted = _accepted(root)
+    if accepted is not None:
+        return _stale(accepted, head)
     return (
         "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
         "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
@@ -131,6 +151,10 @@ async def record(
             )
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data["accepted_by"] = str(who.id)
+        # 记下验收时 PR 的提交：之后再有提交要重新验收（读不到 PR 时不绑定）。
+        pr_now = await merge_review.read(str(data.get("pr_url") or ""))
+        if pr_now is not None and pr_now.head:
+            entry["head"] = pr_now.head
     if stage == "merge_approved" and "accepted" not in done:
         raise WorkTaskError(
             422,
@@ -153,6 +177,10 @@ async def record(
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
+        accepted = _accepted(root)
+        stale = _stale(accepted, str(seen.get("head") or "")) if accepted else ""
+        if stale and _owner(root, "requirement") != str(args.get("approver_id") or ""):
+            raise WorkTaskError(422, stale)
         entry["preview_url"] = seen.get("preview_url")
         if seen.get("report_url"):
             entry["report_url"] = seen.get("report_url")

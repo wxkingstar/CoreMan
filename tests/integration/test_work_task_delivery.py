@@ -398,3 +398,43 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
     assert waived["ok"] and row.delivery["accepted_by"] == str(bob.id)
     assert "**需求方验收**" in delivery.line(row)
     assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
+
+
+async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest.MonkeyPatch):
+    """验收绑定在当时 PR 的提交上：之后有新提交，问合并前要重新验收或技术负责人写理由免验收。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    head = {"sha": "a" * 40}
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head=head["sha"], state="open", merged=False)
+
+    monkeypatch.setattr(merge_review, "read", current)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    await _accept(db_session, row, lead, turn, alice)
+    assert row.delivery["history"][-1]["head"] == "a" * 40
+
+    head["sha"] = "b" * 40
+    ask = {
+        "question": "同意合并吗？",
+        "context": "背景",
+        "to_user_id": str(bob.id),
+        "pr_url": PR,
+        "preview_url": PREVIEW,
+        "report_url": REPORT,
+        "report_commit": "b" * 40,
+    }
+    stale = await _use(db_session, row, lead, turn, "ask_human", ask)
+    assert stale["error"] == "invalid_arguments" and "重新验收" in stale["message"]
+
+    # 新提交是纯技术修复：技术负责人写明理由免验收，按新提交记下后就能问合并。
+    await _ask_and_answer(db_session, row, lead, turn, bob)
+    waived = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "accepted", "approver_id": str(bob.id), "note": "只改了日志，页面没变"},
+    )
+    assert waived["ok"] and row.delivery["history"][-1]["head"] == "b" * 40
+    assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
