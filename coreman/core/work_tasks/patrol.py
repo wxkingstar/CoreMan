@@ -4,7 +4,7 @@
 一次没有新进展就加 10 分钟（最多 70），有新进展回到 10；没有明显卡住时先问判断模型要不要叫它，
 不要就只记一笔；在人手里不定时跟进，人回复时平台照常交回；谁手里都没有（这一轮结束了却没在等
 任何事）停满 10 分钟就叫醒它；停下等人时下面还有子任务开着、有了它没看过的动静，满 30 分钟叫醒它；
-过了截止叫一次。见
+过了截止叫一次；它 wait_for 时定了到点叫醒（wake_at），到点叫它。见
 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
 """
 
@@ -44,6 +44,7 @@ ORPHAN_AFTER = timedelta(minutes=30)
 BATCH = 20
 NOTE_LIMIT = 6000
 OVERDUE_HEAD = "这一轮是平台巡检：已经过了截止时间"
+WAKE_HEAD = "这一轮是平台巡检：到了你定的叫醒时间"
 # 判断模型给出的「要调度员出手」概率高于这个才叫醒它。
 JUDGE_THRESHOLD = 0.5
 JUDGE_INSTRUCTION = (
@@ -83,6 +84,10 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
         .limit(1)
     )
     return found is not None
+
+
+# 别的模块（github_hooks）叫醒前也要看这一轮是不是还在跑。
+running = _running
 
 
 async def _last_activity(session: AsyncSession, row: WorkTask) -> datetime:
@@ -160,6 +165,15 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             "看一下差在哪：能加快的加快，需要人的在群里说明情况；目标或截止要改的用 update_task"
             " 改 due_at 并在群里讲清楚原因。"
         )
+    waiting = row.waiting_on or {}
+    wake_at = _wake_at(waiting) if row.status == "waiting" else None
+    if wake_at is not None and now >= wake_at:
+        # 它自己定的到点叫醒：不管球在谁手里、也不问判断模型。
+        return Verdict(
+            f"{WAKE_HEAD}（{wake_at.isoformat()}）。看一下现在的情况，接着推："
+            "该派的派、该问的问；还要等就再 wait_for（可以再写 wake_at）。",
+            stalled=True,
+        )
     progressed = await _progress_at(session, row)
     gap = await interval(session, row, progressed)
     patrolled = await session.scalar(
@@ -171,7 +185,6 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
     if patrolled is not None and now - patrolled < gap:
         return None
     last = await _last_activity(session, row)
-    waiting = row.waiting_on or {}
     if row.status == "in_progress":
         if now - last < IDLE_AFTER:
             return None
@@ -195,6 +208,9 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
 
     pending = [c for c in children if not settled(c)]
     if not pending:
+        if wake_at is not None and not codes:
+            # 只定了到点叫醒、没在等子任务：到点再叫。
+            return None
         if now - last < IDLE_AFTER:
             return None
         return Verdict(
@@ -220,6 +236,17 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
         "cancel_task 取消后换 AI 员工或拆一件排障子任务；要人才能解开的用 ask_human 找能解决的人。"
     )
     return Verdict("\n".join(lines), review=True, stalled=stalled)
+
+
+def _wake_at(waiting: dict[str, Any]) -> datetime | None:
+    raw = waiting.get("wake_at")
+    if not isinstance(raw, str):
+        return None
+    try:
+        at = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return at if at.tzinfo is not None else None
 
 
 async def _orphans(

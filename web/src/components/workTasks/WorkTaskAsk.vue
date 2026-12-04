@@ -84,6 +84,31 @@ async function submit(option: string): Promise<void> {
         rel="noopener noreferrer"
         data-test="ask-merge-report"
       >{{ t('workTasks.mergeReport') }}</a>
+      <span
+        v-if="ask.merge.report_note"
+        class="muted"
+        data-test="ask-merge-note"
+      >{{ ask.merge.report_note }}</span>
+    </div>
+    <div
+      v-else-if="ask.release"
+      class="task-ask-merge"
+      data-test="ask-release"
+    >
+      <span>{{ t('workTasks.releaseFirst') }}</span>
+      <a
+        :href="ask.release.repo_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ ask.release.owner }}/{{ ask.release.repo }}</a>
+      <code>{{ ask.release.env }}</code>
+      <code v-if="ask.release.tag">{{ ask.release.tag }}</code>
+      <a
+        v-if="ask.release.report_url"
+        :href="ask.release.report_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ t('workTasks.releaseReport') }}</a>
     </div>
     <div
       v-else-if="ask.context"
