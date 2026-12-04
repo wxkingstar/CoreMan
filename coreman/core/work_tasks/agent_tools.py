@@ -904,7 +904,8 @@ async def ask_human(
             "确实只能人定的，用 report_stuck 写明要谁定什么，会交到他手上，他回复后交回你；"
             "已经做完的照常交付，没定的事写进交付说明。"
             + (
-                "合并 PR 用带 pr_url、preview_url 的合并卡问，批准发布用带 release_repo、release_env 的发布卡问，"
+                "合并 PR 用带 pr_url、preview_url 的合并卡问，"
+                "批准发布用带 release_repo、release_env 的发布卡问，"
                 "这两种不受次数限制。"
                 if lead
                 else ""
