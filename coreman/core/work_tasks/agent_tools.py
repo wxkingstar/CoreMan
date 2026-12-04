@@ -32,6 +32,7 @@ from coreman.core.db.models import (
 from coreman.core.work_tasks import (
     attachments,
     cards,
+    cascade,
     delivery,
     execute,
     github_hooks,
@@ -295,6 +296,7 @@ DESCRIPTIONS = {
     "cancel_task": (
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
+        "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
     ),
     "resolve_task": (
         "牵头时用：派给同事的子任务或问同事的问题，他没点卡片、用别的方式给了答复"
@@ -1397,7 +1399,7 @@ async def restart_task(
 
 
 async def cancel_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
@@ -1432,11 +1434,20 @@ async def cancel_task(
         human_text=clip(f"{me.name}取消：{reason}", 200),
         detail={"reason": reason},
     )
-    return {"ok": True, "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果"}
+    done = await cascade.close_descendants(
+        session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
+    )
+    result: dict[str, Any] = {
+        "ok": True,
+        "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果",
+    }
+    if done.closed:
+        result["cascaded"] = done.line(f"{child.code} 已取消")
+    return result
 
 
 async def resolve_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
     """同事用别的方式答复了（群里回话、发文件、选「其他」）：牵头的调度员判断解决了，记成完成。"""
     child = await _own_child(session, row, me, args)
@@ -1454,7 +1465,13 @@ async def resolve_task(
         human_text=clip(f"{me.name}按答复记为完成：{result}", 200),
         detail={"result": result},
     )
-    return {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
+    done = await cascade.close_descendants(
+        session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
+    )
+    out: dict[str, Any] = {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
+    if done.closed:
+        out["cascaded"] = done.line(f"{child.code} 已完成")
+    return out
 
 
 async def propose_plan(
@@ -1732,12 +1749,12 @@ async def invoke(
                 await group_manage.sync_name(session, await delivery.root_of(session, row), cipher)
                 return staged
             if name in ("restart_task", "cancel_task", "resolve_task"):
-                handler = {
-                    "restart_task": restart_task,
-                    "cancel_task": cancel_task,
-                    "resolve_task": resolve_task,
-                }[name]
-                fixed = await handler(session, row, me, args)
+                if name == "restart_task":
+                    fixed = await restart_task(session, row, me, args)
+                elif name == "cancel_task":
+                    fixed = await cancel_task(session, row, me, args, base_url)
+                else:
+                    fixed = await resolve_task(session, row, me, args, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return fixed
             if name in GROUP_TOOLS:

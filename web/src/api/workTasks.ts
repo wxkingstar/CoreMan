@@ -107,6 +107,8 @@ export interface WorkTaskDetail extends WorkTask {
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
   avatars?: Record<string, string>
   parent: { code: string; title: string } | null; children: WorkTask[]
+  /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
+  running_descendants?: { code: string; title: string }[]
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string

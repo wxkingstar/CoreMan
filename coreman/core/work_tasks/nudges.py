@@ -33,7 +33,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.work_tasks import delivery, progress
 from coreman.core.work_tasks.cards import task_url
-from coreman.core.work_tasks.service import ask_to, clip, name_of
+from coreman.core.work_tasks.service import ask_to, clip, name_of, parent_open
 
 DAY = timedelta(days=1)
 DAILY_ZONE = ZoneInfo("Asia/Shanghai")
@@ -73,6 +73,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 WorkTask.root_id.is_not(None),
                 WorkTask.assignee_user_id.is_not(None),
+                parent_open(),
             )
         )
     )

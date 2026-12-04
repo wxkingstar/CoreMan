@@ -158,15 +158,30 @@ async function startTask(): Promise<void> {
   if (d) await act(() => workTasks.start(d.code), t('workTasks.started'))
 }
 
+/** 关这件之前：下面还有在执行的子任务，会被一并叫停、取消，先让人确认。 */
+async function confirmRunning(d: WorkTaskDetail): Promise<boolean> {
+  const running = d.running_descendants ?? []
+  if (!running.length) return true
+  const codes = running.slice(0, 5).map((c) => `${c.code} ${c.title}`).join('；')
+  try {
+    await ElMessageBox.confirm(t('workTasks.runningChildrenWarn', { n: running.length, codes }), {
+      type: 'warning',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function complete(): Promise<void> {
   const d = detail.value
-  if (!d) return
+  if (!d || !(await confirmRunning(d))) return
   const value = await prompt(t('workTasks.deliverPrompt'))
   if (value !== null) await act(() => workTasks.complete(d.code, value))
 }
 async function cancelTask(): Promise<void> {
   const d = detail.value
-  if (!d) return
+  if (!d || !(await confirmRunning(d))) return
   const value = await prompt(t('workTasks.cancelPrompt'))
   if (value !== null) await act(() => workTasks.cancel(d.code, value))
 }
