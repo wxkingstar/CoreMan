@@ -22,7 +22,7 @@ ROUTES_END = "<!-- knowledge:routes:end -->"
 ROUTES_CHARS = 8_000
 PAGE_CHARS = 16_000
 # 一轮编译并入的条目数、一个条目最多交给编译几次。
-CHUNK = 40
+CHUNK = 60
 MAX_ATTEMPTS = 3
 MAX_FIXES = 2
 MAX_TURNS = 120
@@ -53,7 +53,6 @@ SYSTEM_PROMPT = f"""你在维护当前工作目录里的团队知识库（Wiki�
 
 Wiki 的结构：
 - `docs/index.md`：全部页面的目录，一行一页（链接加一句话说明）
-- `docs/log.md`：编译日志，每次编译在末尾追加一段
 - `docs/company/`：公司与业务一页纸、业务线、术语与口径
 - `docs/systems/<系统>.md`：每个系统一页，写它做什么、归属哪个 AI 员工、上下游、文档位置、常见请求
 - `docs/roles.md`：职责名录，谁负责什么、谁能定什么
@@ -77,7 +76,8 @@ Wiki 的结构：
 公司一句话、系统与归属 AI 员工的对照表、职责名录的精简版、Wiki 入口链接，不超过 {ROUTES_CHARS} 字。\
 文件里没有这对标记时在末尾加上；标记之外的内容是人写的，一个字都不要改。\
 这批条目影响到摘要里的内容时才更新它。
-8. 在 `docs/log.md` 末尾追加一段：今天的日期、并入了多少条、改了哪些页、有哪些冲突。
+8. `docs/log.md` 和 `docs/log-*.md` 是停用的旧编译日志：不用读，也不要再往里写；\
+每次编译的记录由平台保存。
 
 做完后，在回复的最后用 <摘要></摘要> 包住一段给管理员看的变更摘要：改了哪些页，每页一句话。"""
 
@@ -103,9 +103,8 @@ PURGE_PROMPT = f"""你在维护当前工作目录里的团队知识库。下面�
 把它们从知识库里去掉。在 `docs/` 的全部页面和 `{AGENTS}` 的路由摘要里找出带这些编号的句子：
 - 一句知识的来源标记里还有别的编号时，只去掉列出的编号，这句知识保留。
 - 来源标记里只剩列出的编号时，删掉整句；删完后空掉的小节、表格行一并删掉。
-- 「已变更」小节和 `docs/log.md` 里出现的同样处理。
+- 「已变更」小节和旧编译日志（`docs/log.md`、`docs/log-*.md`）里出现的同样处理。
 
-然后在 `docs/log.md` 末尾追加一段：今天的日期、清除了哪些编号。只写编号，不写它们原来的内容和来源。\
 不要改动与这些编号无关的内容。你只能读写 `docs/` 和 `{AGENTS}`；`{AGENTS}` 里只能改 \
 `{ROUTES_START}` 和 `{ROUTES_END}` 之间的内容。改完回复「完成」。"""
 
@@ -235,7 +234,7 @@ def cited(tree: Mapping[str, str]) -> set[int]:
 def still_cited(tree: Mapping[str, str]) -> set[int]:
     """清除后还当作知识来源引用着的条目编号，用来核对清除有没有做完。
 
-    编译日志（`docs/log.md` 和归档）不算：清除回合按要求要在日志里记下清了哪些编号，
+    停用的旧编译日志（`docs/log.md` 和归档）不算：里面留着历史清除记录里的编号，
     算进去就永远清不干净。「K-1 至 K-9」这种批次范围也不算，它只说明一批的编号区间。
     """
     return {
@@ -292,7 +291,8 @@ def lint(tree: Mapping[str, str]) -> list[Problem]:
         )
     pages = {path: text for path, text in tree.items() if path.startswith(DOCS)}
     for path in sorted(pages):
-        if len(pages[path]) > PAGE_CHARS:
+        # 旧编译日志已停写，不再为它超长起整理回合。
+        if len(pages[path]) > PAGE_CHARS and not _LOG_PAGE.match(path):
             problems.append(
                 Problem("page_too_long", path, f"{len(pages[path])} 字，超过 {PAGE_CHARS} 字")
             )

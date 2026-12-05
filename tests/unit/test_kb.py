@@ -210,6 +210,20 @@ def test_still_cited_skips_logs_and_batch_ranges() -> None:
     assert wiki.still_cited(tree) == {7, 8, 50}
 
 
+def test_old_compile_logs_are_frozen() -> None:
+    # 编译和清除回合都不再往日志里追加，日志超长也不再起整理回合。
+    for prompt in (wiki.SYSTEM_PROMPT, wiki.PURGE_PROMPT):
+        assert "末尾追加" not in prompt
+    long = "x" * (wiki.PAGE_CHARS + 1)
+    tree = {
+        "docs/index.md": "[日志](log.md) [归档](log-归档-1.md) [甲](a.md)",
+        "docs/log.md": long,
+        "docs/log-归档-1.md": long,
+        "docs/a.md": long,
+    }
+    assert [(p.kind, p.path) for p in wiki.lint(tree)] == [("page_too_long", "docs/a.md")]
+
+
 def test_source_label_uses_names_and_falls_back_to_keys() -> None:
     def item(kind: str, ref: str) -> SimpleNamespace:
         return SimpleNamespace(source_kind=kind, source_ref=ref)
