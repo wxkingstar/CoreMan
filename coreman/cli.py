@@ -11,9 +11,6 @@
 `rules-backup [--apply]`：立即备份一轮员工规则文档（scheduler 每天自动跑），
 见 core.bots.rules_backup。
 
-`arch-doc [--apply]`：立即同步一轮项目员工的架构现状文档（scheduler 每天自动跑），
-见 core.bots.arch_doc。
-
 `knowledge run [--cold-start] [--apply]`：立即运行一次调度员知识库（scheduler 每天自动跑），
 见 core.kb；知识库的其余命令走管理 API，见 coreman.admin_cli.knowledge。
 
@@ -220,44 +217,6 @@ async def _tower_reconcile() -> int:
     return 0
 
 
-async def _arch_doc(apply: bool) -> int:
-    from datetime import UTC, datetime
-
-    from coreman.core.bots import arch_doc
-    from coreman.core.runtime_nodes import transport as runtime_transport
-    from coreman.core.settings_store import SettingsStore
-
-    settings = get_settings()
-    key = settings.arch_doc_app_private_key
-    if not (settings.arch_doc_repos and settings.arch_doc_app_id and key):
-        print(
-            "缺少 ARCH_DOC_REPOS、ARCH_DOC_APP_ID 或 ARCH_DOC_APP_PRIVATE_KEY 配置",
-            file=sys.stderr,
-        )
-        return 1
-    configure_logging(
-        service="cli", instance="arch-doc", level=settings.log_level, stream=sys.stderr
-    )
-    engine = make_engine(settings.database_url)
-    factory = make_session_factory(engine)
-    runtime_transport.configure(factory)
-    auth = arch_doc.AppAuth(settings.arch_doc_app_id, key.get_secret_value())
-    try:
-        report = await arch_doc.run(
-            factory, settings.arch_doc_repos, auth, datetime.now(UTC), apply=apply
-        )
-        if apply:
-            await SettingsStore(factory).set(arch_doc.STATE_KEY, report)
-    except arch_doc.SyncError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    finally:
-        runtime_transport.configure(None)
-        await engine.dispose()
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0
-
-
 async def _rules_backup(apply: bool) -> int:
     from datetime import UTC, datetime
 
@@ -427,8 +386,6 @@ def main(argv: list[str] | None = None) -> int:
     tower_ops.add_parser("reconcile", help="翻 Tower 状态接口，补上丢失回调的审批决定")
     backup = sub.add_parser("rules-backup", help="立即备份员工规则文档到共用 GitHub 仓库")
     backup.add_argument("--apply", action="store_true", help="真正提交；不加只读取并列出改动")
-    arch = sub.add_parser("arch-doc", help="立即把项目员工的架构现状文档同步进各自的仓库")
-    arch.add_argument("--apply", action="store_true", help="真正开 PR 并合并；不加只读取草稿")
     kb_ops = admin_cli.register_knowledge(sub)
     kb_run = kb_ops.add_parser("run", help="立即抽取并编译一次（只能在服务器上运行）")
     kb_run.add_argument("--apply", action="store_true", help="真正运行；不加只列出会读多少材料")
@@ -469,8 +426,6 @@ def main(argv: list[str] | None = None) -> int:
         return asyncio.run(_assistant_keys_rewrap(args.apply))
     if args.command == "knowledge" and args.operation == "run":
         return asyncio.run(_knowledge(args))
-    if args.command == "arch-doc":
-        return asyncio.run(_arch_doc(args.apply))
     if args.command == "rules-backup":
         return asyncio.run(_rules_backup(args.apply))
     return 2

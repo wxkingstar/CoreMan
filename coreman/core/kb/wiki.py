@@ -79,7 +79,7 @@ Wiki 的结构：
 8. `docs/log.md` 和 `docs/log-*.md` 是停用的旧编译日志：不用读，也不要再往里写；\
 每次编译的记录由平台保存。
 9. 系统现在是什么样（模块、接口、数据归属、部署、定时任务、对接）以各 AI 员工规则文档里的\
-`docs/架构现状.md` 为准。群聊和任务里说某个功能「要做、要改、新增」，记成计划或决定并写明日期，\
+`架构现状.md` 为准。群聊和任务里说某个功能「要做、要改、新增」，记成计划或决定并写明日期，\
 不要写成系统已经具备的能力；和架构现状文档说法不一致时，现状按文档写，群聊的说法记进决策记录。
 
 做完后，在回复的最后用 <摘要></摘要> 包住一段给管理员看的变更摘要：改了哪些页，每页一句话。"""
@@ -197,9 +197,10 @@ async def read_tree(relay: RelayServer, bot: Bot) -> Tree:
     不替换疑似密钥：编译后检查要按原文定位。
     """
     found = await rules_backup.collect(relay, bot, own_repo=True, redact_secrets=False)
-    tree = Tree(found.files if found is not None else {})
+    # 架构现状草稿不是 Wiki 的一页。
+    tree = Tree({p: t for p, t in found.files.items() if p != rules_backup.ARCH_DOC})
     # 图片一类的非文本文件本来就不读，不算没读全。
-    tree.partial = found is not None and any(p.endswith((".md", "/")) for p in found.skipped)
+    tree.partial = any(p.endswith((".md", "/")) for p in found.skipped)
     return tree
 
 

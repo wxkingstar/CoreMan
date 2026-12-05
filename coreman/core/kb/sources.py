@@ -23,7 +23,7 @@ from typing import Any
 from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from coreman.core.bots import arch_doc, rules_backup
+from coreman.core.bots import rules_backup
 from coreman.core.db.models import (
     Bot,
     BotMember,
@@ -202,25 +202,18 @@ async def rules(
             out.note("rules_unreadable")
             log.warning("kb_rules_unreadable", bot_key=bot.bot_key, reason=str(exc) or "timeout")
             continue
-        files = dict(found.files) if found is not None else {}
-        try:
-            async with asyncio.timeout(arch_doc.BOT_TIMEOUT_SECONDS):
-                draft = await arch_doc.read_draft(relay, bot)
-        except (AgentError, arch_doc.SyncError, TimeoutError) as exc:
-            draft = None
-            log.warning(
-                "kb_arch_draft_unreadable", bot_key=bot.bot_key, reason=str(exc) or "timeout"
-            )
-        if draft is not None:
-            # 员工维护的架构现状草稿比它本地签出的仓库新，以草稿为准。
-            files[arch_doc.TARGET] = rules_backup.redact(draft)[0]
+        files = dict(found.files)
         if "AGENTS.md" in files:
             # 两份都是文件时内容通常相同，只读正本。
             files.pop("CLAUDE.md", None)
         # 规则正本和架构现状排最前：文件多时截断的是其余文档。
         ordered = sorted(
             files,
-            key=lambda path: (path not in rules_backup.RULE_FILES, path != arch_doc.TARGET, path),
+            key=lambda path: (
+                path not in rules_backup.RULE_FILES,
+                path != rules_backup.ARCH_DOC,
+                path,
+            ),
         )
         total = 0
         marks: dict[str, Any] = {}

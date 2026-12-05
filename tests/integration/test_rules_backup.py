@@ -234,6 +234,44 @@ async def test_backup_commits_rule_documents_once(db_engine: AsyncEngine, agent)
     assert "CLAUDE.md" not in read and "notes.md" not in read
 
 
+def test_arch_status_needs_a_recent_checked_date() -> None:
+    today = datetime(2026, 12, 5).date()
+    fresh = rules_backup.arch_status("# 架构\n最后核对：2026-12-01（主分支 abc）\n", today)
+    assert fresh == {"checked": "2026-12-01", "stale": False}
+    assert rules_backup.arch_status("最后核对：2026-11-01", today)["stale"]
+    assert rules_backup.arch_status("没有日期", today) == {"checked": None, "stale": True}
+    assert rules_backup.arch_status("最后核对：2026-13-40", today)["checked"] is None
+
+
+async def test_architecture_doc_is_backed_up_even_for_own_repo_bots(
+    db_engine: AsyncEngine, agent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    draft = "# 架构现状\n\n最后核对：2026-11-09\n\n订单同步走推送加拉取。\n"
+    alpha = dict(NODES["/w/alpha"]["files"])
+    alpha[rules_backup.ARCH_DRAFT] = draft
+    monkeypatch.setitem(NODES, "/w/alpha", {**NODES["/w/alpha"], "files": alpha})
+    repo_files = {"AGENTS.md": "# 仓库规则\n", rules_backup.ARCH_DRAFT: draft}
+    monkeypatch.setitem(NODES, "/w/repo", {**NODES["/w/repo"], "files": repo_files})
+    await seed(db_engine)
+    # 自带仓库的员工删掉草稿后，仓库里它上一次的架构现状保留，其余文件也不碰。
+    github = FakeGitHub({"bots/locked/架构现状.md": "s9"})
+    async with github.client() as http:
+        report = await rules_backup.run(
+            make_session_factory(db_engine), "acme/rules", "secret-token", NOW, http=http
+        )
+
+    status = {"checked": "2026-11-09", "stale": False}
+    assert report["bots"]["alpha"]["arch_doc"] == status
+    assert report["bots"]["repo"] == {"status": "updated", "changed": 1, "arch_doc": status}
+    assert report["bots"]["locked"] == {"status": "own_repo"}
+    (tree,) = github.trees
+    changes = {e["path"]: e.get("content", e.get("sha")) for e in tree["tree"]}
+    assert changes["bots/alpha/架构现状.md"] == draft
+    assert changes["bots/repo/架构现状.md"] == draft
+    assert not any(p.startswith(("bots/repo/AGENTS", "bots/locked/")) for p in changes)
+    assert "`repo` | 员工 repo" in changes["INDEX.md"]
+
+
 async def test_dry_run_reads_but_does_not_commit(db_engine: AsyncEngine, agent) -> None:
     await seed(db_engine)
     github = FakeGitHub({})
