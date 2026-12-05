@@ -39,6 +39,8 @@ STALE_DAYS = 180
 DOCS = "docs/"
 INDEX = "docs/index.md"
 _ITEM_ID = re.compile(r"\bK-(\d+)\b")
+_ID_RANGE = re.compile(r"\bK-\d+\s*(?:至|到|~|～|-|–|—)\s*K-\d+\b")
+_LOG_PAGE = re.compile(r"^docs/log(?:-[^/]+)?\.md$")
 _SUMMARY = re.compile(r"<摘要>(.*?)</摘要>", re.DOTALL)
 _LINK = re.compile(r"\[[^\]\n]*\]\(([^)\s]+)\)")
 
@@ -228,6 +230,20 @@ def check(before: Mapping[str, str], after: Mapping[str, str]) -> list[Hit]:
 def cited(tree: Mapping[str, str]) -> set[int]:
     """Wiki 里出现过的条目编号。"""
     return {int(match) for text in tree.values() for match in _ITEM_ID.findall(text)}
+
+
+def still_cited(tree: Mapping[str, str]) -> set[int]:
+    """清除后还当作知识来源引用着的条目编号，用来核对清除有没有做完。
+
+    编译日志（`docs/log.md` 和归档）不算：清除回合按要求要在日志里记下清了哪些编号，
+    算进去就永远清不干净。「K-1 至 K-9」这种批次范围也不算，它只说明一批的编号区间。
+    """
+    return {
+        int(match)
+        for path, text in tree.items()
+        if not _LOG_PAGE.match(path)
+        for match in _ITEM_ID.findall(_ID_RANGE.sub("", text))
+    }
 
 
 def cited_by_page(tree: Mapping[str, str]) -> dict[str, set[int]]:

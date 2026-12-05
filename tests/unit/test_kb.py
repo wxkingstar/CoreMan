@@ -199,6 +199,17 @@ def test_cited_and_summary() -> None:
     assert wiki.summary("没按格式写") == "没按格式写"
 
 
+def test_still_cited_skips_logs_and_batch_ranges() -> None:
+    tree = {
+        "docs/a.md": "一（K-7）",
+        "docs/index-决策与日志.md": "四批（K-20 至 K-29）的编译记录，另见 K-8",
+        "docs/log.md": "清除 K-7、K-9",
+        "docs/log-归档-3.md": "（K-30 至 K-39），K-40",
+        "docs/logbook.md": "K-50",
+    }
+    assert wiki.still_cited(tree) == {7, 8, 50}
+
+
 def test_source_label_uses_names_and_falls_back_to_keys() -> None:
     def item(kind: str, ref: str) -> SimpleNamespace:
         return SimpleNamespace(source_kind=kind, source_ref=ref)
