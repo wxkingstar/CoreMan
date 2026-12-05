@@ -172,6 +172,14 @@ class Settings(BaseSettings):
     # 令牌只需该仓库的 Contents 读写权限。任一缺失时不备份。
     rules_backup_repo: str | None = Field(default=None, alias="RULES_BACKUP_REPO")
     rules_backup_token: SecretStr | None = Field(default=None, alias="RULES_BACKUP_TOKEN")
+    # 项目员工的「架构现状」文档每天由平台同步进仓库（见 core/bots/arch_doc.py）：
+    # 员工标识 → 仓库（owner/name）的 JSON 对象，加上一个装在这些仓库上的 GitHub App
+    # （Contents、Pull requests 写权限，并在主分支规则里放行）。任一缺失时不同步。
+    arch_doc_repos: dict[str, str] = Field(default_factory=dict, alias="ARCH_DOC_REPOS")
+    arch_doc_app_id: str = Field(default="", alias="ARCH_DOC_APP_ID")
+    arch_doc_app_private_key: SecretStr | None = Field(
+        default=None, alias="ARCH_DOC_APP_PRIVATE_KEY"
+    )
     # 开发类任务的 PR 由平台盯着（合并了自动记阶段）：只要读 Pull requests 的令牌；没配不查。
     work_task_github_token: SecretStr | None = Field(default=None, alias="WORK_TASK_GITHUB_TOKEN")
     # 合并卡、发布卡上点了同意，由平台以点的人的身份合并、发布（见 work_tasks/ship.py）：

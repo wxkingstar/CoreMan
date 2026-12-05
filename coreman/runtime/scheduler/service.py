@@ -141,6 +141,7 @@ class SchedulerService(Service):
                 ("scheduler-tower-reconcile", self._tower_reconcile_loop()),
                 ("scheduler-contact-sync", self._contact_sync_loop()),
                 ("scheduler-rules-backup", self._rules_backup_loop()),
+                ("scheduler-arch-doc", self._arch_doc_loop()),
                 ("scheduler-knowledge", self._knowledge_loop()),
                 ("scheduler-assistant-lifecycle", self._assistant_lifecycle_loop()),
                 ("scheduler-assistant-watch", self._assistant_watch_loop()),
@@ -571,6 +572,38 @@ class SchedulerService(Service):
                         )
             except Exception:
                 self._log.exception("rules_backup_failed")
+            await self._sleep(RULES_BACKUP_CHECK_SECONDS)
+
+    async def _arch_doc_loop(self) -> None:
+        """项目员工的架构现状文档每日同步进各自的仓库；没配仓库对照或 App 时不起作用。"""
+        from coreman.core.bots import arch_doc
+
+        settings = get_settings()
+        key = settings.arch_doc_app_private_key
+        if not (settings.arch_doc_repos and settings.arch_doc_app_id and key):
+            return
+        auth = arch_doc.AppAuth(settings.arch_doc_app_id, key.get_secret_value())
+        while not self._stop.is_set():
+            try:
+                if self.is_leader:
+                    report = await arch_doc.run_due(
+                        self._factory,
+                        self._store,
+                        settings.arch_doc_repos,
+                        auth,
+                        datetime.now(UTC),
+                    )
+                    if report is not None:
+                        bots = report.get("bots", {}).values()
+                        statuses = [b["status"] for b in bots]
+                        self._log.info(
+                            "arch_doc_done",
+                            error=report.get("error"),
+                            stale=sum(1 for b in bots if b.get("stale")),
+                            **{s: statuses.count(s) for s in set(statuses)},
+                        )
+            except Exception:
+                self._log.exception("arch_doc_failed")
             await self._sleep(RULES_BACKUP_CHECK_SECONDS)
 
     async def _knowledge_loop(self) -> None:

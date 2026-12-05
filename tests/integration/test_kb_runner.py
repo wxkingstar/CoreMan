@@ -13,7 +13,7 @@ import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from coreman.core.bots import rules_backup
+from coreman.core.bots import arch_doc, rules_backup
 from coreman.core.db.models import (
     Bot,
     BotSystemGrant,
@@ -182,6 +182,7 @@ class Model:
 def node(monkeypatch: pytest.MonkeyPatch) -> Node:
     fake = Node()
     monkeypatch.setattr(rules_backup, "call_agent", fake.call_agent)
+    monkeypatch.setattr(arch_doc, "call_agent", fake.call_agent)
     monkeypatch.setattr(rounds, "call_agent", fake.call_agent)
     return fake
 
@@ -406,6 +407,25 @@ async def test_changed_document_only_sends_the_new_section(db_engine: AsyncEngin
     (call,) = model.of(extract.SYSTEM_PROMPT)
     assert "发布走发布流程" in call["content"] and "负责订单查询和退款" not in call["content"]
     assert report["compiled"] == 1
+
+
+async def test_architecture_draft_overrides_the_checked_out_copy(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    files = model.node.files[ALPHA_DIR]
+    files[arch_doc.TARGET] = "# 架构现状\n订单同步走消息队列。\n"
+    files[arch_doc.DRAFT] = "# 架构现状\n订单同步走推送加拉取。\n"
+
+    await runner.run(make_session_factory(db_engine), store, NOW)
+
+    (rules_call,) = [
+        call
+        for call in model.of(extract.SYSTEM_PROMPT)
+        if "规则文档" in call["content"].split("\n")[0]
+    ]
+    assert f"【文件 {arch_doc.TARGET}】" in rules_call["content"]
+    assert "推送加拉取" in rules_call["content"] and "消息队列" not in rules_call["content"]
 
 
 async def test_preview_reads_sources_but_calls_no_model(db_engine: AsyncEngine, model) -> None:
