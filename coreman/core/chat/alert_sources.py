@@ -143,17 +143,17 @@ async def trigger(
     payload: dict[str, Any],
     event_id: int,
 ) -> Task | None:
-    """命中告警来源：shadow 只记录，on 建排查任务。"""
+    """命中告警来源：旁听开着时建排查任务。"""
     mode = await session.scalar(select(Bot.group_observe).where(Bot.id == source.bot_id))
-    if mode not in ("shadow", "on"):
+    if mode != "on":
         return None
     key = alert_key(message)
     state = {"alert_source_id": str(source.id), "alert_key": key}
-    outcome = "would_intervene" if mode == "shadow" else "alert_intervene"
+    outcome = "alert_intervene"
     task: Task | None = None
     if await _duplicate(session, source, key, event_id, datetime.now(UTC)):
         outcome = "alert_duplicate"
-    elif mode == "on":
+    else:
         digest = hashlib.sha256(key.encode()).hexdigest()[:16]
         task = await enqueue(
             session,

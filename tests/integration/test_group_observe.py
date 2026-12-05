@@ -212,17 +212,6 @@ async def test_judges_and_queues_an_interjection_turn(db_engine, db_session):
     assert decision.probability == 0.9
 
 
-async def test_shadow_mode_records_but_never_speaks(db_engine, db_session):
-    bot = await observing_bot(db_session, mode="shadow")
-    await say(db_session, bot, "om1", "上周退货率多少？")
-    (observe,) = await tasks_of(db_session, bot, "group_observe")
-    await quiet_down(db_session, bot)
-    await run_observe(db_engine, db_session, observe, FakeDecider(0.9))
-    assert await tasks_of(db_session, bot, "chat") == []
-    decision = await db_session.scalar(select(GroupObserveDecision))
-    assert decision.mode == "shadow" and decision.outcome == "interject"
-
-
 async def test_below_threshold_stays_quiet(db_engine, db_session):
     bot = await observing_bot(db_session)
     await say(db_session, bot, "om1", "哈哈哈")

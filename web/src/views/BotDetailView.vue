@@ -549,7 +549,6 @@ onMounted(async () => {
           <BotGroupObserve
             v-if="detailTab === 'group-observe'"
             :bot-id="botId"
-            :mode="bot.group_observe"
           />
         </el-tab-pane>
         <el-tab-pane
