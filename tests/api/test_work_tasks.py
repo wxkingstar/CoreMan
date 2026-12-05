@@ -611,6 +611,42 @@ async def test_detail_returns_only_events_after_the_given_one(
     assert bad.status_code in (400, 422)
 
 
+async def test_detail_limits_events_and_pages_older_ones(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    task = await _seed(db_session)
+    for i in range(5):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=task.id, kind="progress", actor_type="system", human_text=f"第{i}步"
+            )
+        )
+    await db_session.commit()
+    await login_as(client, db_session, role="member")
+    url = f"/api/admin/work-tasks/{task.code}"
+    full = (await client.get(url)).json()["data"]
+    ids = [e["id"] for e in full["events"]]
+    assert len(ids) == 6
+    assert "events_more" not in full
+
+    head = (await client.get(url, params={"events_limit": 2})).json()["data"]
+    assert [e["id"] for e in head["events"]] == ids[-2:]
+    assert head["events_more"] is True
+    assert head["overview"] == full["overview"]
+    # 条数不超过上限时不截，也不带 events_more。
+    assert "events_more" not in (await client.get(url, params={"events_limit": 6})).json()["data"]
+
+    older = (await client.get(f"{url}/events", params={"before": ids[-2], "limit": 3})).json()
+    assert [e["id"] for e in older["data"]["events"]] == ids[1:4]
+    assert older["data"]["events"][0] == full["events"][1]
+    assert older["data"]["events_more"] is True
+    oldest = (await client.get(f"{url}/events", params={"before": ids[1], "limit": 3})).json()
+    assert [e["id"] for e in oldest["data"]["events"]] == ids[:1]
+    assert oldest["data"]["events_more"] is False
+    missing = await client.get(f"{url}/events")
+    assert missing.status_code in (400, 422)
+
+
 async def test_detail_as_markdown_for_ai(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:

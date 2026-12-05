@@ -455,7 +455,7 @@ const en = {
     summary: 'One line', related: 'Related tasks', timeline: 'History', noEvents: 'Nothing recorded yet',
     agentLayer: 'Details for AI', agentLayerHint: 'Folded by default; AI employees read them on their own. Anyone can expand them.',
     plainText: 'Plain text (for AI)', backToList: 'Tasks', progress: 'Progress',
-    allEvents: 'Show all ({n} more AI steps)', milestonesOnly: 'Milestones only', aiHint: 'This is an AI employee',
+    allEvents: 'Show all ({n} more AI steps)', milestonesOnly: 'Milestones only', olderEvents: 'Load earlier history', aiHint: 'This is an AI employee',
     eventTags: { created: 'Created', handoff: 'Handoff', claimed: 'Taken', started: 'Started', progress: 'Progress', comment: 'Comment', asked: 'Question', reminded: 'Reminder', answer: 'Answer', waiting: 'Waiting', review: 'Review', delivered: 'Delivered', done: 'Done', stuck: 'Stuck', failed: 'Error', dueSoon: 'Due soon', overdue: 'Overdue', reopened: 'Reopened', cancelled: 'Cancelled', subtask: 'Split' },
     mergeFirst: 'Before merging, check:', mergePr: 'Pull request', mergePreview: 'Open branch test environment', mergeReport: 'Review report', mergeLight: 'Light lane: {lines} lines in {files} files; approving counts as acceptance and merges', releaseFirst: 'Release:', releaseReport: 'Test report', askContext: 'Context: ',
     report: 'Full report', artifacts: 'Deliverables',

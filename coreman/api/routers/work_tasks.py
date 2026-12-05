@@ -360,6 +360,7 @@ async def get_work_task(
     code: str,
     format: Literal["json", "md"] = Query("json"),
     after_event: int | None = Query(None, ge=0),
+    events_limit: int | None = Query(None, ge=1, le=1000),
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any] | PlainTextResponse:
@@ -374,7 +375,25 @@ async def get_work_task(
         # 长任务的经过可达上千条、几百 KB，每 15 秒全量回传会把慢网络堵住。
         data["events"] = [e for e in data["events"] if e["id"] > after_event]
         data["events_after"] = after_event
+    elif events_limit is not None and len(data["events"]) > events_limit:
+        # 详情页首屏只要最近的一段经过，更早的往下翻时按 /events 分页取。
+        data["events"] = data["events"][-events_limit:]
+        data["events_more"] = True
     return {"code": 0, "data": data}
+
+
+@router.get("/{code}/events", response_model=None)
+async def work_task_events(
+    code: str,
+    before: int = Query(ge=1),
+    limit: int = Query(default=200, ge=1, le=1000),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """更早的经过：编号在 before 之前的最近 limit 条；events_more 表示再往前还有。"""
+    _active(user)
+    row = await _load(session, code)
+    return {"code": 0, "data": await task_view.events_before(session, row, before, limit)}
 
 
 # ---- 操作 ----------------------------------------------------------------------------------

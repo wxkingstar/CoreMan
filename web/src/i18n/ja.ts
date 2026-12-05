@@ -499,7 +499,7 @@ export default {
     summary: 'ひとこと', related: '関連タスク', timeline: '経過', noEvents: 'まだ記録がありません',
     agentLayer: 'AI 向けの詳細', agentLayerHint: '既定で折りたたまれています。AI 社員が自分で読みます。誰でも展開できます。',
     plainText: 'プレーンテキスト版（AI 向け）', backToList: 'タスク一覧', progress: '進捗',
-    allEvents: 'すべて表示（ほか AI の記録 {n} 件）', milestonesOnly: 'マイルストーンのみ', aiHint: 'AI 社員です',
+    allEvents: 'すべて表示（ほか AI の記録 {n} 件）', milestonesOnly: 'マイルストーンのみ', olderEvents: 'それ以前の経過を読み込む', aiHint: 'AI 社員です',
     eventTags: { created: '作成', handoff: '引き継ぎ', claimed: '担当', started: '着手', progress: '進捗', comment: 'コメント', asked: '質問', reminded: 'リマインド', answer: '回答', waiting: '待機', review: '確認待ち', delivered: '納品', done: '完了', stuck: '停滞', failed: 'エラー', dueSoon: '期限間近', overdue: '期限超過', reopened: '再開', cancelled: '取消', subtask: '分割' },
     mergeFirst: 'マージ前に確認：', mergePr: 'プルリクエスト', mergePreview: 'ブランチのテスト環境を開く', mergeReport: 'レビューレポート', mergeLight: 'ライトレーン：{files} ファイル {lines} 行の変更。承認で受け入れ確認とマージ', releaseFirst: 'リリース：', releaseReport: 'テストレポート', askContext: '背景：',
     report: '完全な報告', artifacts: '成果物',

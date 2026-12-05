@@ -58,7 +58,7 @@ async function load(): Promise<void> {
   loading.value = true
   try {
     if (plain.value) text.value = await workTasks.markdown(code.value)
-    else detail.value = await workTasks.get(code.value)
+    else detail.value = await workTasks.get(code.value, undefined, EVENTS_FIRST)
   } catch (e) {
     loadError.value = errorMessage(e)
   } finally {
@@ -109,6 +109,28 @@ function startTag(row: WorkTask): { text: string; type: 'warning' | 'info' | 'su
   return { text: t('workTasks.claimed'), type: 'success', term: 'claimed' }
 }
 function pretty(value: unknown): string { return JSON.stringify(value, null, 2) }
+
+// 长任务的经过上千条：首屏只取最近一段，更早的在「经过」底下按需往前翻。
+const EVENTS_FIRST = 100
+const EVENTS_PAGE = 200
+const loadingOlder = ref(false)
+async function loadOlder(): Promise<void> {
+  const d = detail.value
+  const first = d?.events[0]?.id
+  if (!d || first === undefined || loadingOlder.value) return
+  loadingOlder.value = true
+  try {
+    const page = await workTasks.events(d.code, first, EVENTS_PAGE)
+    // 等待期间页面可能已整份换过（换了任务、操作后拿回了全量），对不上就不接。
+    const now = detail.value
+    if (!now || now.code !== d.code || now.events[0]?.id !== first) return
+    detail.value = { ...now, events: [...page.events.filter(e => e.id < first), ...now.events], events_more: page.events_more }
+  } catch (e) {
+    ElMessage.error(errorMessage(e))
+  } finally {
+    loadingOlder.value = false
+  }
+}
 
 async function act(run: () => Promise<WorkTaskDetail>, done?: string): Promise<void> {
   busy.value = true
@@ -222,6 +244,8 @@ function mergeEvents(base: WorkTaskDetail, fetched: WorkTaskDetail): WorkTaskDet
   const last = base.events[base.events.length - 1]?.id ?? 0
   const merged: WorkTaskDetail = { ...fetched, events: [...base.events, ...fetched.events.filter(e => e.id > last)] }
   delete merged.events_after
+  // 增量只管新的，首屏没取的更早经过照旧标着。
+  if (base.events_more) merged.events_more = true
   return merged
 }
 // 详情可能有上百 KB，慢网络下一次取超过 15 秒时，不再叠发新请求把连接越堵越慢。
@@ -614,6 +638,21 @@ function commentKey(e: KeyboardEvent): void {
             v-else
             :description="t('workTasks.noEvents')"
           />
+          <div
+            v-if="detail.events_more"
+            class="older-events"
+          >
+            <el-button
+              link
+              type="primary"
+              size="small"
+              :loading="loadingOlder"
+              data-test="older-events"
+              @click="loadOlder"
+            >
+              {{ t('workTasks.olderEvents') }}
+            </el-button>
+          </div>
         </section>
         <section class="task-detail cm-panel">
           <!-- 任务信息：谁发起、代表谁、谁验收这些，平时用不上：一栏时收起来，两栏时在右边展开。 -->
@@ -897,6 +936,7 @@ html.dark .event-tag.tag-subtask { --el-tag-text-color: #a5b4fc; --el-tag-bg-col
 .event-lead { color: var(--el-text-color-secondary); }
 /* 一轮一段：新的一轮在上面，段与段之间留一道细分隔。 */
 .event-groups { display: flex; flex-direction: column; }
+.older-events { margin-top: 10px; text-align: center; }
 .event-groups > .events + .events { margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--el-border-color-lighter); }
 .comment-box { display: flex; gap: 8px; align-items: flex-end; }
 .comment-box .el-input { flex: 1; min-width: 0; }

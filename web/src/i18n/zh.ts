@@ -497,7 +497,7 @@ export default {
     summary: '一句话', related: '相关任务', timeline: '经过', noEvents: '还没有记录',
     agentLayer: '给 AI 看的细节', agentLayerHint: '默认收起，AI 员工自己会读；所有人都能展开。',
     plainText: '纯文本版（给 AI 读）', backToList: '任务列表', progress: '进展',
-    allEvents: '显示全部（另有 {n} 条 AI 流水）', milestonesOnly: '只看里程碑', aiHint: '这是 AI 员工',
+    allEvents: '显示全部（另有 {n} 条 AI 流水）', milestonesOnly: '只看里程碑', olderEvents: '加载更早的经过', aiHint: '这是 AI 员工',
     eventTags: { created: '新建', handoff: '转交', claimed: '接手', started: '开工', progress: '进展', comment: '评论', asked: '提问', reminded: '提醒', answer: '回答', waiting: '等待', review: '待验收', delivered: '交付', done: '完成', stuck: '卡住', failed: '出错', dueSoon: '快到期', overdue: '超期', reopened: '重开', cancelled: '取消', subtask: '拆分' },
     mergeFirst: '合并前请先看：', mergePr: 'PR', mergePreview: '打开分支测试环境', mergeReport: '看评审报告', mergeLight: '轻量通道：改了 {lines} 行、{files} 个文件，同意即算验收并合并', releaseFirst: '发布：', releaseReport: '看测试报告', askContext: '背景：',
     report: '完整汇报', artifacts: '产出',
