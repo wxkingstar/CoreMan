@@ -154,6 +154,9 @@ class Model:
                         for line in text.splitlines()
                         if not gone & set(re.findall(r"K-\d+", line))
                     )
+                # 和线上回合一样，按提示在编译日志末尾记下清了哪些编号。
+                log = files.get("docs/log.md", "# 编译日志")
+                files["docs/log.md"] = f"{log}\n- 清除 {'、'.join(sorted(gone))}"
             return "完成"
         if system_prompt == wiki.FIX_PROMPT:
             if self.fix_works:

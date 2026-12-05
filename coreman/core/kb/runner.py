@@ -521,7 +521,7 @@ async def _cleanup(
             ).scalars()
         )
     tree = await wiki.read_tree(backend.relay, bot)
-    left = sorted(wiki.cited(tree) & purged)
+    left = sorted(wiki.still_cited(tree) & purged)
     for _ in range(1 + wiki.MAX_FIXES):
         if not left:
             break
@@ -547,7 +547,7 @@ async def _cleanup(
         state.hits.extend(
             {"path": h.path, "line": h.line, "rule": h.rule} for h in wiki.check(tree, after)
         )
-        remaining = sorted(wiki.cited(after) & purged)
+        remaining = sorted(wiki.still_cited(after) & purged)
         state.purged += len(left) - len(remaining)
         tree, left = after, remaining
     if left:
@@ -568,7 +568,7 @@ async def _cleanup(
                 )
             ).scalars()
         )
-    if not late & wiki.cited(tree):
+    if not late & wiki.still_cited(tree):
         await store.set(PURGE_KEY, False)
     return backend
 
