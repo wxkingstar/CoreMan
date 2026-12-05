@@ -408,6 +408,25 @@ async def test_changed_document_only_sends_the_new_section(db_engine: AsyncEngin
     assert report["compiled"] == 1
 
 
+async def test_architecture_doc_is_read_right_after_agents_md(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    model.node.files[ALPHA_DIR][rules_backup.ARCH_DRAFT] = "# 架构现状\n订单同步走推送加拉取。\n"
+
+    await runner.run(make_session_factory(db_engine), store, NOW)
+
+    (rules_call,) = [
+        call
+        for call in model.of(extract.SYSTEM_PROMPT)
+        if "规则文档" in call["content"].split("\n")[0]
+    ]
+    text = rules_call["content"]
+    assert "推送加拉取" in text
+    assert text.index("【文件 AGENTS.md】") < text.index(f"【文件 {rules_backup.ARCH_DOC}】")
+    assert text.index(f"【文件 {rules_backup.ARCH_DOC}】") < text.index("【文件 docs/refund.md】")
+
+
 async def test_preview_reads_sources_but_calls_no_model(db_engine: AsyncEngine, model) -> None:
     store = await seed(db_engine)
     factory = make_session_factory(db_engine)

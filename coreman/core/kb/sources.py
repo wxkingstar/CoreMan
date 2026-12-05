@@ -202,11 +202,19 @@ async def rules(
             out.note("rules_unreadable")
             log.warning("kb_rules_unreadable", bot_key=bot.bot_key, reason=str(exc) or "timeout")
             continue
-        files = dict(found.files) if found is not None else {}
+        files = dict(found.files)
         if "AGENTS.md" in files:
             # 两份都是文件时内容通常相同，只读正本。
             files.pop("CLAUDE.md", None)
-        ordered = sorted(files, key=lambda path: (path not in rules_backup.RULE_FILES, path))
+        # 规则正本和架构现状排最前：文件多时截断的是其余文档。
+        ordered = sorted(
+            files,
+            key=lambda path: (
+                path not in rules_backup.RULE_FILES,
+                path != rules_backup.ARCH_DOC,
+                path,
+            ),
+        )
         total = 0
         marks: dict[str, Any] = {}
         parts: list[str] = []
