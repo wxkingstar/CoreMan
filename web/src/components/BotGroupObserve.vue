@@ -7,7 +7,7 @@ import { useI18n } from 'vue-i18n'
 import { groupObserve, type ObserveChat, type ObserveDecision } from '@/api/groupObserve'
 import { formatDateTime } from '@/utils/format'
 
-const props = defineProps<{ botId: string; mode: string }>()
+const props = defineProps<{ botId: string }>()
 const { t, te } = useI18n()
 const loading = ref(false)
 const loadError = ref('')
@@ -59,7 +59,7 @@ function outcome(value: string): string {
   <section class="cm-panel">
     <h3>{{ t('groupObserve.title') }}</h3>
     <p class="panel-hint">
-      {{ mode === 'shadow' ? t('groupObserve.shadowHint') : t('groupObserve.panelHint') }}
+      {{ t('groupObserve.panelHint') }}
     </p>
     <div class="observe-toolbar">
       <el-select

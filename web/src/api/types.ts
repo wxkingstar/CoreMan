@@ -126,7 +126,7 @@ export interface BotPermissions {
   can_switch_relay: boolean; can_toggle: boolean; can_delete: boolean
   can_manage_members: boolean; can_reassign_team: boolean
 }
-export type GroupObserveMode = 'off' | 'shadow' | 'on'
+export type GroupObserveMode = 'off' | 'on'
 /** 额度用完时自动换运行时的范围：都可换、只跟着换席位、不换。 */
 export type BotAutoSwitch = 'on' | 'same_model' | 'seat_only' | 'off'
 /** 全平台自动切换的档位：不做、只记录会换到哪、自动切换。 */

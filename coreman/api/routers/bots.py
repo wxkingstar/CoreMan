@@ -212,7 +212,7 @@ class BotPatch(BaseModel):
     notify_webhook_url: str | None = Field(default=None, max_length=500)
     rich_cards: bool | None = None
     dev_mode: bool | None = None
-    group_observe: Literal["off", "shadow", "on"] | None = None
+    group_observe: Literal["off", "on"] | None = None
     group_observe_scope: str | None = Field(default=None, max_length=2000)
     group_role: Literal["member", "dispatcher"] | None = None
     # 没人点名的轮次（旁听插话、调度、告警）也下发 env / mcp 系统的令牌；默认不下发。
@@ -275,7 +275,7 @@ def _public(bot: Bot) -> dict[str, Any]:
     }
 
 
-def _check_group_observe(bot: Bot, mode: str, scope: str, role: str) -> None:
+def _check_group_observe(bot: Bot, mode: str, scope: str, role: str, description: str) -> None:
     if role == "dispatcher":
         if bot.platform != "feishu":
             raise ApiError(422, 422, "调度员只支持飞书机器人")
@@ -283,8 +283,9 @@ def _check_group_observe(bot: Bot, mode: str, scope: str, role: str) -> None:
         return
     if bot.platform != "feishu":
         raise ApiError(422, 422, "群聊旁听只支持飞书机器人")
-    if not scope.strip():
-        raise ApiError(422, 422, "开启群聊旁听前请先填写旁听职责说明")
+    # 没写旁听职责说明时，判断模型拿员工简介当职责（见 worker/group_observe）。
+    if not scope.strip() and not description.strip():
+        raise ApiError(422, 422, "开启群聊旁听前请先填写旁听职责说明或员工简介")
     if not get_settings().decision_ready:
         raise ApiError(409, 409, "部署未配置判断服务（OPENAI_API_KEY），不能开启群聊旁听")
 
@@ -690,6 +691,10 @@ async def create_bot(
         notify_webhook_url=body.notify_webhook_url,
         rich_cards=body.rich_cards,
         dev_mode=body.dev_mode,
+        # 飞书员工默认开着群聊旁听；部署没配判断服务时开不了，保持关闭。
+        group_observe=(
+            "on" if body.platform == "feishu" and get_settings().decision_ready else "off"
+        ),
     )
     session.add(bot)
     await session.flush()
@@ -822,6 +827,7 @@ async def patch_bot(
             changes.get("group_observe", bot.group_observe),
             changes.get("group_observe_scope", bot.group_observe_scope),
             changes.get("group_role", bot.group_role),
+            changes.get("description", bot.description),
         )
         # 从关闭到打开时确认飞书会推全部群消息：没有权限打开了也收不到，机器人看起来毫无反应。
         if bot.group_observe == "off" and changes.get("group_observe", "off") != "off":

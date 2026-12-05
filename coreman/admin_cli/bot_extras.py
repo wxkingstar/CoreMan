@@ -1018,9 +1018,7 @@ async def api_alias_remove(c: AdminClient, args: argparse.Namespace) -> int:
 def _register_observe(ops: Any) -> None:
     p = leaf(ops, "observe-set", "修改群聊旁听设置（只改给出的字段）", observe_set)
     _bot_arg(p)
-    p.add_argument(
-        "--mode", choices=("off", "shadow", "on"), help="off 关闭；shadow 只记录判断；on 插话"
-    )
+    p.add_argument("--mode", choices=("off", "on"), help="off 关闭；on 开启（判断该说话时插话）")
     p.add_argument("--scope", help="旁听时关注的话题范围；空字符串为清除")
     p.add_argument("--role", choices=("member", "dispatcher"), help="群里的角色：成员或调度员")
     p.add_argument(

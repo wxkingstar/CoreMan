@@ -25,7 +25,8 @@ router = APIRouter(
     dependencies=[Depends(verify_csrf)],
 )
 
-# 「会插话」：模型判断该说话（shadow 下只记录，on 下发出、被 agent 否决或让给同群别的机器人）。
+# 「会插话」：模型判断该说话（发出、被 agent 否决或让给同群别的机器人）。
+# would_intervene 是以前试运行留下的记录。
 WOULD_SPEAK = (
     "interject",
     "sent",

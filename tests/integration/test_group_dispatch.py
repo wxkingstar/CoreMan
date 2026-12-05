@@ -1,4 +1,4 @@
-"""群聊调度员（第一期试运行）：换判断题、排调度回合、校验决定并记成 shadow 任务，群里不发言。"""
+"""群聊调度员：换判断题、排调度回合、校验决定并记成任务、交给执行员工。"""
 
 import json
 import uuid
@@ -34,7 +34,7 @@ STAFF = [
 ]
 
 
-async def dispatcher_bot(session, mode="shadow"):
+async def dispatcher_bot(session, mode="on"):
     bot = await observing_bot(session, mode=mode)
     bot.group_role = "dispatcher"
     bot.group_observe_scope = "运营团队的工作群"
@@ -51,7 +51,7 @@ async def _dispatch_turn(
     db_session,
     monkeypatch,
     answer: str,
-    mode="shadow",
+    mode="on",
     humans: int | None = None,
     prepare=None,
     as_error: bool = False,
@@ -156,9 +156,7 @@ async def another_bot(session, first, key, name):
     return bot
 
 
-async def test_dispatcher_records_who_it_would_assign_and_stays_silent(
-    db_engine, db_session, monkeypatch
-):
+async def test_dispatcher_records_the_task_it_assigns(db_engine, db_session, monkeypatch):
     answer = plan(
         action="create",
         reason="数据问题",
@@ -179,11 +177,10 @@ async def test_dispatcher_records_who_it_would_assign_and_stays_silent(
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "`data_bot`（数据助手）" in turn and "只输出一个 JSON 代码块" in turn
     assert configured == []  # 调度员只安排：不挂定时任务这些能力
-    assert stream.final_text == group_observe.NO_REPLY  # 群里什么也不发
     assert decision.outcome == "dispatched"
     assert decision.dispatch["plan"]["action"] == "create"
     (task,) = list(await db_session.scalars(select(WorkTask)))
-    assert task.status == "shadow" and task.title == "查上周退货率"
+    assert task.status != "shadow" and task.title == "查上周退货率"
     assert task.assignee_bot_id == staff[0].bot_id and task.dispatcher_bot_id == bot.id
     assert task.related_codes == []  # 不认识的编号丢掉
     assert task.brief == "口径按退货单数除以签收单数" and task.decision_id == decision.id
@@ -202,14 +199,13 @@ async def test_invalid_dispatch_output_creates_nothing(db_engine, db_session, mo
 
 
 async def test_ordinary_observers_keep_the_interjection_question(db_engine, db_session):
-    bot = await observing_bot(db_session, mode="shadow")
+    bot = await observing_bot(db_session)
     await say(db_session, bot, "om1", "上周退货率多少？")
     (observe,) = await tasks_of(db_session, bot, "group_observe")
     await quiet_down(db_session, bot)
     decider = FakeDecider(0.9)
     await run_observe(db_engine, db_session, observe, decider)
     assert decider.instructions == [decider_mod.INSTRUCTION]
-    assert await tasks_of(db_session, bot, "chat") == []  # 普通员工试运行不排回合
 
 
 @pytest.mark.parametrize(
@@ -264,7 +260,7 @@ async def test_members_leave_groups_with_a_dispatcher_to_it(
     """群里有调度员（且它也收到了这批消息）时成员不判断；调度员早已不在这个群就照常判断。"""
     member = await observing_bot(db_session)
     other = await another_bot(db_session, member, "dispatcher_bot", "调度员")
-    other.group_role, other.group_observe = "dispatcher", "shadow"
+    other.group_role, other.group_observe = "dispatcher", "on"
     db_session.add(
         GroupObserveState(
             bot_id=other.id, chat_id=CHAT, last_message_at=datetime.now(UTC) - seen_ago
@@ -833,19 +829,6 @@ def test_parse_accepts_and_checks_lead():
     assert "- lead：" in dispatch.note(STAFF, [], [], {})
 
 
-async def test_dispatcher_in_trial_records_that_it_would_lead(db_engine, db_session, monkeypatch):
-    bot, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, plan(action="lead", reason="要分几步", lead=LEAD)
-    )
-    assert stream.final_text == group_observe.NO_REPLY and decision.outcome == "dispatch_lead"
-    (task,) = list(await db_session.scalars(select(WorkTask)))
-    assert task.status == "shadow" and dispatch.is_lead(task)
-    assert task.assignee_bot_id == bot.id
-    from coreman.core.db.models import Task
-
-    assert list(await db_session.scalars(select(Task).where(Task.status == "queued"))) == []
-
-
 async def test_live_dispatcher_leads_a_goal_in_its_own_task_session(
     db_engine, db_session, monkeypatch
 ):
@@ -931,14 +914,6 @@ async def test_live_dispatcher_says_so_when_its_runtime_is_out_of_quota(
     assert list(await db_session.scalars(select(WorkTask))) == []
 
 
-async def test_shadow_dispatcher_stays_silent_when_out_of_quota(db_engine, db_session, monkeypatch):
-    _, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, LIMIT_NOTICE
-    )
-    assert stream.final_text == group_observe.NO_REPLY
-    assert decision.outcome == "dispatch_failed" and decision.dispatch["error"] == "rate_limited"
-
-
 async def test_the_quota_notice_is_not_repeated_within_the_hour(db_engine, db_session, monkeypatch):
     async def said_already(bot):
         db_session.add(
@@ -993,11 +968,10 @@ async def test_mentioning_a_live_dispatcher_goes_to_a_dispatch_turn(
     assert "有人 @ 了你" in note and "- reply：" in note and "- none" not in note
 
 
-@pytest.mark.parametrize(("mode", "text"), [("shadow", "@调度员 跟进一下对接"), ("on", "/new")])
-async def test_trial_dispatchers_and_commands_keep_the_normal_turn(db_session, mode, text):
-    """试运行的调度员不在群里说话，@ 它照常对话；命令也不交给调度。"""
-    bot = await dispatcher_bot(db_session, mode)
-    turn = await say(db_session, bot, "om1", text, mentions_bot=True)
+async def test_commands_to_a_dispatcher_keep_the_normal_turn(db_session):
+    """命令不交给调度。"""
+    bot = await dispatcher_bot(db_session)
+    turn = await say(db_session, bot, "om1", "/new", mentions_bot=True)
     assert turn is not None and turn.payload.get("origin") is None
     assert await tasks_of(db_session, bot, "group_observe") == []
 

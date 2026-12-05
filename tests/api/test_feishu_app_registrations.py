@@ -1,11 +1,14 @@
 import base64
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.api.routers import bots as bots_router
+from coreman.api.routers import feishu_apps as feishu_apps_router
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json, encrypt_json
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AuditLog, Bot, FeishuAppRegistration, Team
@@ -133,12 +136,36 @@ async def test_scan_then_create_binds_credentials_without_exposing_secret(
     # 扫码创建的智能体默认补齐 CoreMan 内置斜杠指令。
     assert fake.default_commands == ["cli_new"]
 
+    # 新建的飞书员工默认开着群聊旁听，旁听要的权限随创建一起申请。
+    assert fake.begins[0]["observe"] is True and r.json()["data"]["group_observe"] == "on"
+
     # 已被消费的会话不能再建第二个员工。
     r = await client.post(
         "/api/admin/bots",
         json=_body(bot_key="other", working_dir="/data/o", feishu_registration_id=started["id"]),
     )
     assert r.status_code == 422
+
+
+async def test_new_bots_skip_group_observe_without_the_decision_service(
+    client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch
+) -> None:
+    fake = _fake(monkeypatch)
+    unready = SimpleNamespace(decision_ready=False)
+    monkeypatch.setattr(bots_router, "get_settings", lambda: unready)
+    monkeypatch.setattr(feishu_apps_router, "get_settings", lambda: unready)
+    await _member(client, db_session)
+
+    r = await client.post("/api/admin/feishu-app-registrations", json={"purpose": "create"})
+    assert r.status_code == 201, r.text
+    started = r.json()["data"]
+    assert fake.begins[0]["observe"] is False
+    fake.results.append(registration.Poll("succeeded", "cli_new", "app-secret-value", "ou_owner"))
+    await _due(db_session, started["id"])
+    await client.get(f"/api/admin/feishu-app-registrations/{started['id']}")
+    r = await client.post("/api/admin/bots", json=_body(feishu_registration_id=started["id"]))
+    assert r.status_code == 201, r.text
+    assert r.json()["data"]["group_observe"] == "off"
 
 
 async def test_unused_app_is_reused_and_only_visible_to_its_initiator(
@@ -250,6 +277,11 @@ async def test_update_refreshes_rotated_secret_for_bot_admin_only(
         json=_body(credentials={"app_id": "cli_bound", "app_secret": "old", "encrypt_key": "ek"}),
     )
     bot_id, created_version = r.json()["data"]["id"], r.json()["data"]["version"]
+    assert r.json()["data"]["group_observe"] == "on"  # 手填凭证新建的飞书员工也默认旁听
+    await db_session.execute(
+        update(Bot).where(Bot.id == uuid.UUID(bot_id)).values(group_observe="off")
+    )
+    await db_session.commit()
     r = await client.post(
         "/api/admin/feishu-app-registrations", json={"purpose": "update", "bot_id": bot_id}
     )

@@ -109,11 +109,11 @@ async def test_registered_bot_starts_task_when_on(db_session):
     assert await decisions(db_session, bot) == ["alert_intervene"]
 
 
-async def test_shadow_records_without_task(db_session):
-    bot, _, _ = await setup(db_session, mode="shadow")
+async def test_observe_off_ignores_alerts(db_session):
+    bot, _, _ = await setup(db_session, mode="off")
     assert await alert(db_session, bot, "m1", "告警名称: 网关异常") is None
     assert await chat_tasks(db_session, bot) == []
-    assert await decisions(db_session, bot) == ["would_intervene"]
+    assert await decisions(db_session, bot) == []
 
 
 async def test_unregistered_and_human_unchanged(db_session):

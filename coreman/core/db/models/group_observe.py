@@ -25,7 +25,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from coreman.core.db.base import Base
 
-GROUP_OBSERVE_MODES = ("off", "shadow", "on")
+GROUP_OBSERVE_MODES = ("off", "on")
 DECISION_REVIEWS = ("should", "should_not")
 
 

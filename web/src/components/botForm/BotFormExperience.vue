@@ -124,12 +124,6 @@ onMounted(() => {
           {{ t('groupObserve.modes.off') }}
         </el-radio-button>
         <el-radio-button
-          value="shadow"
-          :disabled="blocked()"
-        >
-          {{ t('groupObserve.modes.shadow') }}
-        </el-radio-button>
-        <el-radio-button
           value="on"
           :disabled="blocked()"
         >
