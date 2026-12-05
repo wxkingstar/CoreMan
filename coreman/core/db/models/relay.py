@@ -173,7 +173,7 @@ class RuntimeNodeLink(Base):
     )
 
 
-AUTO_SWITCH_TRIGGERS = ("pre_turn", "limit_hit", "manual_evacuate")
+AUTO_SWITCH_TRIGGERS = ("pre_turn", "limit_hit", "manual_evacuate", "dispatcher_request")
 AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
 
 
@@ -187,7 +187,10 @@ class AutoSwitchEvent(Base):
 
     __tablename__ = "auto_switch_events"
     __table_args__ = (
-        CheckConstraint("trigger IN ('pre_turn','limit_hit','manual_evacuate')", name="trigger"),
+        CheckConstraint(
+            "trigger IN ('pre_turn','limit_hit','manual_evacuate','dispatcher_request')",
+            name="trigger",
+        ),
         CheckConstraint("mode IN ('observe','on')", name="mode"),
         CheckConstraint(
             "outcome IN ('observed','switched','waiting','failed','skipped')", name="outcome"

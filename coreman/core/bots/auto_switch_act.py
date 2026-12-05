@@ -76,8 +76,8 @@ TURN_BUDGET_SECONDS = 60.0
 FLAP_WINDOW = timedelta(minutes=10)
 # 同一次事件里别的员工刚被换去、或正要换去的实例往后排：看这么久之内的。
 HERD_WINDOW = timedelta(minutes=10)
-# 平台替员工挑目标的切换作业：额度用完时自动排的，和管理员迁出节点时排的。
-PLACED_ORIGINS = ("auto", auto_switch.EVACUATE_ORIGIN)
+# 平台替员工挑目标的切换作业：额度用完时自动排的、管理员迁出节点时排的，和调度员替人排的。
+PLACED_ORIGINS = ("auto", auto_switch.EVACUATE_ORIGIN, auto_switch.DISPATCHER_ORIGIN)
 
 
 @dataclass(frozen=True)
@@ -761,16 +761,27 @@ async def relay_done(
                     **({"rebind": True} if rebind else {}),
                 },
             )
-            # 迁出节点换了模型的不记这句：那句话说的是「额度原因」，迁出不是。
+            # 迁出节点、调度员代切换了模型的不记这句：那句话说的是「额度原因」，这两种都不是。
             if (
                 error is None
                 and new_model
                 and new_model != old_model
-                and info.get("trigger") != auto_switch.EVACUATE_TRIGGER
+                and info.get("trigger")
+                not in (auto_switch.EVACUATE_TRIGGER, auto_switch.DISPATCHER_TRIGGER)
             ):
                 await sessions.mark_switch_notice(session, bot.id, new_model)
     except Exception:  # noqa: BLE001 记录出错不能让已经做完的切换回滚
         log.warning("auto_switch_result_not_recorded", bot_id=str(bot.id), exc_info=True)
+    if payload.get("origin") == auto_switch.DISPATCHER_ORIGIN:
+        from coreman.core.work_tasks import runtime_switch
+
+        try:
+            async with session.begin_nested():
+                await runtime_switch.job_done(
+                    session, bot, payload, outcome=outcome, error=error, new_model=new_model
+                )
+        except Exception:  # noqa: BLE001 回写确认卡出错不能让已经做完的切换回滚
+            log.warning("dispatcher_switch_card_not_updated", bot_id=str(bot.id), exc_info=True)
 
 
 async def _wait(

@@ -1,9 +1,10 @@
 """relay_switch 任务处理器：切换运行时的后台作业。
 
-四个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
+五个来源：限流切换卡片（card_actions._ratelimit 只负责在 5 秒内把卡收掉，结论回到聊天）、
 管理台的切换（载荷 origin=admin，管理台轮询任务状态，结论记在任务 result 里）、额度用完时
-平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录），以及管理员
-迁出节点时排的（载荷 origin=evacuate，同一台节点的一个一个做，结论同样记进自动切换记录）。
+平台自己排的切换（载荷 origin=auto，不往聊天里发回执，结论记进自动切换记录）、管理员
+迁出节点时排的（载荷 origin=evacuate，同一台节点的一个一个做，结论同样记进自动切换记录），
+以及调度员替人排的（载荷 origin=dispatcher，结论记进自动切换记录并回写确认卡）。
 都不要求员工空闲：先隔离，等手上这一轮结束再迁移。作业中途没了由 reaper 解除隔离（绑定不变）。
 
 任务终态一律 succeeded：切换被规则挡下（权限没了、目标实例被下线）是业务结论，不是可重试
@@ -19,7 +20,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bots import auto_switch_act, evacuate
+from coreman.core.bots import auto_switch, auto_switch_act, evacuate
 from coreman.core.bots.switch_relay import SwitchError, switch_relay
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import outbox, tasks
@@ -63,6 +64,10 @@ class RelaySwitchHandler:
             # 管理员迁出节点时排的（见 core/bots/evacuate.py）：按那位管理员的身份换，不发回执，
             # 结论和自动切换的一样记进自动切换记录。
             evacuating = p.get("origin") == evacuate.ORIGIN
+            # 调度员替人排的（见 core/work_tasks/runtime_switch.py）：按那位成员的身份、载荷里的
+            # 模型换，不发回执，结论记进自动切换记录并回写确认卡。不按节点排队。
+            dispatching = p.get("origin") == auto_switch.DISPATCHER_ORIGIN
+            recorded = auto or evacuating or dispatching
             if (
                 evacuating
                 and await evacuate.ahead(session, ctx.task.id, p)
@@ -91,7 +96,7 @@ class RelaySwitchHandler:
                 await session.commit()
                 return
             # 迁出的作业从这里才真正开始做：记录里的耗时不算排队的时间。
-            started_at = datetime.now(UTC) if evacuating else None
+            started_at = datetime.now(UTC) if evacuating or dispatching else None
             outcome: dict[str, Any]
             # 要记进自动切换记录的结论（自动排的、迁出的作业）：任务结束时还归这个 worker 才记。
             record: dict[str, Any] | None = None
@@ -106,7 +111,8 @@ class RelaySwitchHandler:
                     await auto_switch_act.recheck(
                         session, ctx.settings_store, bot, p, datetime.now(UTC)
                     )
-                elif evacuating:
+                elif evacuating or dispatching:
+                    # 人要的切换：不看全平台档位和员工自己的设置，只看员工还在原处、目标还能去。
                     working = await evacuate.recheck(
                         session, bot, p, datetime.now(UTC), task_id=ctx.task.id
                     )
@@ -115,7 +121,7 @@ class RelaySwitchHandler:
                     session,
                     bot=bot,
                     target=target,
-                    model=p.get("model") if admin else None,
+                    model=p.get("model") if admin or dispatching else None,
                     actor=user,
                     member_ids=member_ids,
                     ip=p.get("ip") if admin or evacuating else None,
@@ -151,7 +157,7 @@ class RelaySwitchHandler:
                     detail=detail,
                 )
                 ctx.log.info("relay_switch_failed", status=exc.status)
-                if auto or evacuating:
+                if recorded:
                     record = {
                         "old_model": bot.model,
                         "new_model": None,
@@ -167,9 +173,9 @@ class RelaySwitchHandler:
                     session,
                     ctx.task.bot_id,
                     "切换中断，原绑定已保留，请重试",
-                    presync=admin or evacuating,
+                    presync=admin or evacuating or dispatching,
                 )
-                if auto or evacuating:
+                if recorded:
                     # 已经被看护收走（记过一条「作业中断」）的不再记。回滚之后原来的 bot 已过期：
                     # 按作业里的员工编号重新取。
                     lost = await session.scalar(
@@ -219,7 +225,7 @@ class RelaySwitchHandler:
                 ctx.log.info(
                     "relay_switch_done", new_relay=str(result.new_relay_id), model=result.new_model
                 )
-                if auto or evacuating:
+                if recorded:
                     # 不发回执：模型没变时使用者无感；模型变了的，各会话下一条回复末尾说一句
                     # （迁出节点的不说，见 relay_done）。
                     record = {

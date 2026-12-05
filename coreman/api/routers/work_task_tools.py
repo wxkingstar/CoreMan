@@ -90,6 +90,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             private=private,
             assistant=is_assistant(bot),
             dispatcher=group_create.is_dispatcher(bot),
+            chat=capability.kind == "chat",
         ) + (
             agent_tools.definitions(
                 group_lead=await group_manage.own_group(session, current, bot),

@@ -32,7 +32,7 @@ router = APIRouter(
 )
 _READERS = require_roles("ai_committee", "platform_admin")
 Outcome = Literal["observed", "switched", "waiting", "failed", "skipped"]
-Trigger = Literal["pre_turn", "limit_hit", "manual_evacuate"]
+Trigger = Literal["pre_turn", "limit_hit", "manual_evacuate", "dispatcher_request"]
 # 页面上一并显示的另外三个开关（都是 off / on，默认 off）：会话状态镜像、跨存储增量同步、
 # 依赖目录跟着走。它们各自的含义见 docs/features/runtime-auto-switch.md。
 GATE_KEYS = ("session_state_mirror", "workspace_delta_sync", "workspace_env_carry")

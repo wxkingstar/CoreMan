@@ -56,6 +56,10 @@ NO_AUTO_SEAT_PROVIDERS = frozenset({"antigravity"})
 # 以及记录里的 trigger。
 EVACUATE_ORIGIN = "evacuate"
 EVACUATE_TRIGGER = "manual_evacuate"
+# 调度员替人排的切换（见 core/work_tasks/runtime_switch.py）：作业载荷里的 origin，以及记录里的
+# trigger。
+DISPATCHER_ORIGIN = "dispatcher"
+DISPATCHER_TRIGGER = "dispatcher_request"
 
 
 async def mode(store: SettingsStore) -> str:

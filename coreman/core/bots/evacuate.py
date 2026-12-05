@@ -441,6 +441,12 @@ async def queued_for(session: AsyncSession, bot_id: uuid.UUID) -> bool:
     return found is not None
 
 
+def recorded(payload: dict[str, Any]) -> bool:
+    """看护收走这个切换作业时要不要补记一条结论：迁出节点排的，和调度员替人排的（它们的结论
+    只靠自动切换记录交代，调度员的还要回写确认卡）。"""
+    return bool(payload.get(NODE_KEY)) or payload.get("origin") == auto_switch.DISPATCHER_ORIGIN
+
+
 async def closed_early(
     session: AsyncSession,
     bot: Bot,
@@ -453,8 +459,8 @@ async def closed_early(
 ) -> None:
     """迁出的作业没走到切换就结束了（排着时被取消、被看护收走）：照样记一条结论（`skipped`
     记成跳过，否则记成失败）。耗时从作业开始做的时候（`started_at`，还没开始做的为现在）算起。
-    载荷里没有迁出节点的（别的切换作业）不记。提交由调用方做。"""
-    if not payload.get(NODE_KEY):
+    调度员替人排的作业被看护收走时同样记一条。别的切换作业不记。提交由调用方做。"""
+    if not recorded(payload):
         return
     await auto_switch_act.relay_done(
         session,
@@ -471,9 +477,9 @@ async def closed_early(
 
 async def drop_reaped(session: AsyncSession, bot_id: uuid.UUID, payload: dict[str, Any]) -> None:
     """看护收走这个迁出作业时记的那条「作业中断」（`closed_early` 写的）：作业事后其实做完了，
-    由调用方改记实际结果，这一条删掉，一次迁出的记录条数仍等于排上的作业数。载荷里没有迁出
-    节点的（别的切换作业，看护不为它记）什么都不做。提交由调用方做。"""
-    if not payload.get(NODE_KEY):
+    由调用方改记实际结果，这一条删掉，一次迁出的记录条数仍等于排上的作业数。看护不为它记的
+    切换作业（见 `recorded`）什么都不做。提交由调用方做。"""
+    if not recorded(payload):
         return
     try:
         queued_at = datetime.fromisoformat(str((payload.get("auto") or {})["at"]))
