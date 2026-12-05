@@ -13,7 +13,7 @@ const { t } = useI18n()
 
 // 与 coreman/core/db/models/relay.py 的 AUTO_SWITCH_OUTCOMES / AUTO_SWITCH_TRIGGERS 一一对应。
 const OUTCOMES = ['observed', 'switched', 'waiting', 'failed', 'skipped'] as const
-const TRIGGERS = ['pre_turn', 'limit_hit', 'manual_evacuate'] as const
+const TRIGGERS = ['pre_turn', 'limit_hit', 'manual_evacuate', 'dispatcher_request'] as const
 // 另外三个开关：只能用设置接口或命令行改，这里只显示。
 const GATES = ['session_state_mirror', 'workspace_delta_sync', 'workspace_env_carry'] as const
 

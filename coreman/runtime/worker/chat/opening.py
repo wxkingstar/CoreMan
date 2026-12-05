@@ -889,12 +889,16 @@ class OpenStage(ChatStageBase):
                     extra += work_task_tools.ASSISTANT_POLICY
                 else:
                     extra += work_task_tools.POLICY
+                from coreman.core.work_tasks import group_create
+
                 if private_tasks:
                     extra += work_task_tools.PRIVATE_POLICY
-                    from coreman.core.work_tasks import group_create
-
                     if group_create.is_dispatcher(bot) and not is_assistant(bot):
                         extra += group_create.POLICY
+                if group_create.is_dispatcher(bot) and not is_assistant(bot):
+                    from coreman.core.work_tasks import runtime_switch
+
+                    extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
             from coreman.runtime.worker.chat import credentials
