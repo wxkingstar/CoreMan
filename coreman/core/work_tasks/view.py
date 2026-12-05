@@ -449,6 +449,39 @@ async def overview(
     }
 
 
+def event_out(e: WorkTaskEvent, names: dict[str, str]) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "kind": e.kind,
+        "actor_type": e.actor_type,
+        "actor_name": names.get(e.actor_id or "", ""),
+        "human_text": e.human_text,
+        "agent_detail": e.agent_detail,
+        "created_at": e.created_at,
+        "milestone": milestone(e),
+    }
+
+
+async def events_before(
+    session: AsyncSession, row: WorkTask, before: int, limit: int
+) -> dict[str, Any]:
+    """详情页往下翻时取更早的经过：编号在 before 之前的最近 limit 条，按时间正序。"""
+    rows = list(
+        await session.scalars(
+            select(WorkTaskEvent)
+            .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.id < before)
+            .order_by(WorkTaskEvent.id.desc())
+            .limit(limit + 1)
+        )
+    )
+    more = len(rows) > limit
+    rows = rows[:limit][::-1]
+    bots = {uuid.UUID(e.actor_id) for e in rows if e.actor_type == "bot" and e.actor_id}
+    users = {uuid.UUID(e.actor_id) for e in rows if e.actor_type == "human" and e.actor_id}
+    names = await names_of(session, bots, users)
+    return {"events": [event_out(e, names) for e in rows], "events_more": more}
+
+
 async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dict[str, Any]:
     """任务详情页的那份数据；user 是看的人（AI 员工读时为 None：没有「我的」视角）。"""
     events = list(
@@ -509,19 +542,7 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
             if row.status in WORK_TASK_OPEN and t.status == "in_progress"
         ],
         "overview": await overview(session, row, children, tree, events, names, user),
-        "events": [
-            {
-                "id": e.id,
-                "kind": e.kind,
-                "actor_type": e.actor_type,
-                "actor_name": names.get(e.actor_id or "", ""),
-                "human_text": e.human_text,
-                "agent_detail": e.agent_detail,
-                "created_at": e.created_at,
-                "milestone": milestone(e),
-            }
-            for e in events
-        ],
+        "events": [event_out(e, names) for e in events],
         # 给 Agent 看的那一层：页面上默认折叠，所有人都能展开。
         "agent": {
             "brief": row.brief,

@@ -117,6 +117,8 @@ export interface WorkTaskDetail extends WorkTask {
   events: WorkTaskEvent[]
   /** 按 after_event 只取了之后的经过时回带那个编号：events 是增量，要接在已有的后面。 */
   events_after?: number
+  /** 按 events_limit 只给了最近一段经过时为 true：更早的用 events() 往前翻。 */
+  events_more?: boolean
   /** 给 Agent 看的那一层：页面上默认折叠。 */
   agent: {
     brief: string; digest: string; report: string
@@ -168,9 +170,20 @@ export const workTasks = {
       /** 「待我处理」才有：还在进行的事里，后续步骤点到我名字的。 */
       upcoming?: { code: string; title: string; step: string }[]
     }>(http.get(base, { params })),
-  /** afterEvent：只要这条之后的经过（events_after 会回带它），其余字段照旧全量；定时刷新用。 */
-  get: (code: string, afterEvent?: number) =>
-    call<WorkTaskDetail>(http.get(one(code), afterEvent === undefined ? undefined : { params: { after_event: afterEvent } })),
+  /**
+   * afterEvent：只要这条之后的经过（events_after 会回带它），其余字段照旧全量；定时刷新用。
+   * eventsLimit：经过只给最近这么多条（更早的还有时 events_more 为 true）；首屏用。
+   */
+  get: (code: string, afterEvent?: number, eventsLimit?: number) =>
+    call<WorkTaskDetail>(http.get(
+      one(code),
+      afterEvent === undefined && eventsLimit === undefined
+        ? undefined
+        : { params: { after_event: afterEvent, events_limit: eventsLimit } },
+    )),
+  /** 编号在 before 之前的最近 limit 条经过（正序）；events_more 表示再往前还有。 */
+  events: (code: string, before: number, limit: number) =>
+    call<{ events: WorkTaskEvent[]; events_more: boolean }>(http.get(`${one(code)}/events`, { params: { before, limit } })),
   /** 给 AI 读的纯文本（Markdown）版。 */
   markdown: async (code: string): Promise<string> =>
     (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
