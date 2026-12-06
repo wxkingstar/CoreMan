@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { formatBytes, formatDateTime, resetCountdown, secondsBetween, secondsParts } from '@/utils/format'
+import { formatBytes, formatDateTime, localizeUtcStamps, resetCountdown, secondsBetween, secondsParts } from '@/utils/format'
 import { setDisplayZone, systemDisplayZone } from '@/utils/displayZone'
 
 describe('formatDateTime', () => {
@@ -104,5 +104,17 @@ describe('secondsBetween', () => {
     expect(secondsBetween('2026-10-01T00:00:00Z', null)).toBeNull()
     expect(secondsBetween('nope', '2026-10-01T00:00:00Z')).toBeNull()
     expect(secondsBetween('2026-10-01T00:00:01Z', '2026-10-01T00:00:00Z')).toBeNull()
+  })
+})
+
+describe('localizeUtcStamps', () => {
+  it('换成所选时区，跨年往后推一年', () => {
+    setDisplayZone('Asia/Shanghai')
+    expect(localizeUtcStamps('王鑫延期 1 天，截止改为 12-08 04:00 UTC', '2026-12-06T08:44:16Z'))
+      .toBe('王鑫延期 1 天，截止改为 12-08 12:00')
+    expect(localizeUtcStamps('快到期：截止 01-01 20:00 UTC', '2026-12-31T21:00:00Z')).toBe('快到期：截止 01-02 04:00')
+    setDisplayZone('America/New_York')
+    expect(localizeUtcStamps('已超期：截止 12-07 10:00 UTC', '2026-12-07T11:00:00Z')).toBe('已超期：截止 12-07 05:00')
+    expect(localizeUtcStamps('没有时间', '2026-12-07T11:00:00Z')).toBe('没有时间')
   })
 })
