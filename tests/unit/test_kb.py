@@ -381,3 +381,18 @@ def test_chat_state_names_why_a_group_is_not_read() -> None:
     assert runner.chat_state(SimpleNamespace(manual=True, skip_reason="external")) == "manual"  # type: ignore[arg-type]
     assert runner.chat_state(SimpleNamespace(manual=False, skip_reason="solo")) == "solo"  # type: ignore[arg-type]
     assert runner.chat_state(SimpleNamespace(manual=False, skip_reason=None)) == "scanning"  # type: ignore[arg-type]
+
+
+def test_runs_table_shows_total_and_phase_durations() -> None:
+    from coreman.admin_cli.knowledge import durations
+
+    row = durations(
+        {
+            "started_at": "2026-12-05T18:04:40+00:00",
+            "finished_at": "2026-12-05T18:30:30Z",
+            "detail": {"timings": {"collect": 12.4, "extract": 1110.0, "compile": 330.0}},
+        }
+    )
+    assert row["duration"] == "25.8m"
+    assert row["phases"] == "读12s 抽18.5m 编5.5m"
+    assert durations({"started_at": None})["duration"] == ""
