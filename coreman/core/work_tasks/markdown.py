@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Any
 
 STATUS_LABELS = {
-    "shadow": "试运行",
+    "shadow": "旁听",
     "todo": "待开始",
     "in_progress": "进行中",
     "waiting": "等待中",

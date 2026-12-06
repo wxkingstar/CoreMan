@@ -766,7 +766,7 @@ async def record(
     by_key = {e.key: e for e in staff}
     actor = {"actor_type": "bot", "actor_id": str(dispatcher.id), "chat_task_id": chat_task_id}
     detail = {"reason": plan.reason, "decision_id": decision_id}
-    trial = "" if live else "试运行："
+    trial = "" if live else "旁听："
     codes: list[str] = []
     line: str | None = None
     if plan.action == "create":

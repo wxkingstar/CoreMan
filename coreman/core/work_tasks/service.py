@@ -909,7 +909,7 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
     """详情页顶部「现在」那一行：这件事现在在谁手上、等什么。`names` 是 id → 名字。"""
     who = names.get(str(row.assignee_bot_id or row.assignee_user_id or ""), "")
     if row.status == "shadow":
-        return "调度试运行的记录，没有真的交出去"
+        return "调度员旁听时的记录，没有真的交出去"
     if row.status == "done":
         return f"已完成：{row.summary}" if row.summary else "已完成"
     if row.status == "cancelled":

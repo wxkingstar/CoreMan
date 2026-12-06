@@ -1257,7 +1257,7 @@ def register_tasks(sub: Any) -> None:
     p.add_argument("--bot", metavar="AI员工", help="承接任务的 AI 员工（同 --assignee bot:…）")
     p.add_argument("--chat-id", help="群聊 id")
     p.add_argument("--keyword", help="在编号、标题与摘要里搜索")
-    p.add_argument("--include-shadow", action="store_true", help="包含调度试运行（shadow）的记录")
+    p.add_argument("--include-shadow", action="store_true", help="包含调度员旁听（shadow）时的记录")
     p.add_argument(
         "--all",
         action="store_true",
