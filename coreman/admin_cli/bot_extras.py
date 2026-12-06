@@ -1019,7 +1019,7 @@ def _register_observe(ops: Any) -> None:
     p = leaf(ops, "observe-set", "修改群聊旁听设置（只改给出的字段）", observe_set)
     _bot_arg(p)
     p.add_argument(
-        "--mode", choices=("off", "shadow", "on"), help="off 关闭；shadow 只记录判断；on 插话"
+        "--mode", choices=("off", "shadow", "on"), help="off 关闭；shadow 旁听（不发言）；on 开启"
     )
     p.add_argument("--scope", help="旁听时关注的话题范围；空字符串为清除")
     p.add_argument("--role", choices=("member", "dispatcher"), help="群里的角色：成员或调度员")

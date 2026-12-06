@@ -56,6 +56,12 @@ PICK_DELAY_SECONDS = 3.0
 DISPATCHER_SEEN_SLACK = timedelta(minutes=1)
 
 
+def _role(bot: Bot) -> str:
+    """交给判断模型的职责：旁听职责说明，其次员工简介；都没写时让模型按名字理解它负责什么。"""
+    role = (bot.group_observe_scope or bot.description).strip()
+    return role or f"没写职责说明，按名字「{bot.name}」理解它负责什么；不确定是不是找它的就不说话。"
+
+
 class GroupObserveHandler:
     kind = "group_observe"
 
@@ -181,7 +187,7 @@ class GroupObserveHandler:
                 if await self._to_task_group(session, ctx, bot, chat_id, event_id, mode, lines):
                     return
         payload: dict[str, Any] = {
-            "bot": {"name": bot.name, "role": bot.group_observe_scope or bot.description},
+            "bot": {"name": bot.name, "role": _role(bot)},
             "recent_messages": [line.out() for line in lines],
         }
         # 单人群：那位真人说的每句话都由调度员回应，不用判断模型筛。

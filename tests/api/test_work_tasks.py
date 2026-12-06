@@ -660,7 +660,7 @@ async def test_detail_as_markdown_for_ai(
     assert resp.headers["content-type"].startswith("text/markdown")
     text = resp.text
     assert text.startswith(f"# {task.code} 查上周退货率\n")
-    assert "- 状态：试运行" in text
+    assert "- 状态：旁听" in text
     assert "- 执行人：销售（AI）" in text
     assert "## 子任务" in text
     assert f"| {child.code} | 拉退货\\|明细 | 已完成 |" in text

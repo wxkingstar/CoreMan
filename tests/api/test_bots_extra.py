@@ -393,7 +393,6 @@ async def test_group_observe_switch_rules(
     assert row is not None
     row.platform = "feishu"
     await db_session.commit()
-    assert (await patch({"group_observe": "shadow"})).status_code == 422  # 先写职责说明
     body = {"group_observe": "shadow", "group_observe_scope": "负责订单数据"}
     unready = SimpleNamespace(decision_ready=False)
     monkeypatch.setattr(bots_router, "get_settings", lambda: unready)
@@ -418,11 +417,14 @@ async def test_group_observe_switch_rules(
     listed = await client.get(f"/api/admin/bots/{bot['id']}/group-observe/decisions")
     assert listed.status_code == 200 and listed.json()["data"] == {"items": [], "chats": []}
     assert (await patch({"group_observe": "off"})).status_code == 200
-    # 调度员可以试运行，也可以开启（开启后真的交接）。
+    # 调度员可以旁听，也可以开启（开启后真的交接）。
     r = await patch({"group_role": "dispatcher", "group_observe": "shadow"})
     assert r.status_code == 200 and r.json()["data"]["group_role"] == "dispatcher"
     r = await patch({"group_observe": "on"})
     assert r.status_code == 200 and r.json()["data"]["group_observe"] == "on"
+    # 职责说明和简介都不是必填：判断模型按名字理解。
+    assert (await patch({"group_observe": "off", "group_observe_scope": ""})).status_code == 200
+    assert (await patch({"group_observe": "shadow"})).status_code == 200
 
 
 async def test_unprompted_system_tokens_switch_is_off_by_default_and_audited(
