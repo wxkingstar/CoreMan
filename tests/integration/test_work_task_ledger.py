@@ -135,21 +135,61 @@ async def test_due_reminders_go_once_and_cards_postpone(db_session):
     db_session.add(Setting(key=cards.NOTIFIER_SETTING, value=str(bot.id)))
     now = datetime.now(UTC)
     row = await service.create(
-        db_session, alice, title="交季度预算", due_at=now + timedelta(hours=3)
+        db_session, alice, title="交季度预算", due_at=now + timedelta(hours=30)
     )
     await db_session.commit()
-    assert await due.tick(db_session, now, BASE) == 1
-    assert await due.tick(db_session, now, BASE) == 0
+    later = now + timedelta(hours=10)
+    assert await due.tick(db_session, later, BASE) == 1
+    assert await due.tick(db_session, later, BASE) == 0
     await db_session.commit()
     sent = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
-    assert sent.target == {"user_id": "ou_a"} and "快到期" in str(sent.payload["card"])
-    assert "延期 1 天" in str(sent.payload["card"])
+    card = str(sent.payload["card"])
+    assert sent.target == {"user_id": "ou_a"} and "截止提醒 · 还剩 20 小时" in card
+    # 写明为什么找他、该怎么办，时间按看卡人的时区显示。
+    assert "你是这件事的代表人" in card and "还没指派" in card and "去处理" in card
+    assert "<local_datetime" in card and "UTC" not in card
+    assert "延期 1 天" in card
     # 过了截止：再提醒一次「已超期」。
-    assert await due.tick(db_session, now + timedelta(hours=4), BASE) == 1
+    assert await due.tick(db_session, now + timedelta(hours=31), BASE) == 1
     await db_session.commit()
     # 延期后重新计。
-    due.postpone(row, 1, now + timedelta(hours=4))
-    assert row.overdue_notified_at is None and row.due_at > now + timedelta(hours=20)
+    due.postpone(row, 1, now + timedelta(hours=31))
+    assert row.overdue_notified_at is None and row.due_at > now + timedelta(hours=50)
+
+
+async def test_due_soon_skips_ai_at_work_and_tight_deadlines(db_session):
+    bot, _, _ = await seed_bot(db_session)
+    bot.platform = "feishu"
+    alice = await _alice(db_session)
+    now = datetime.now(UTC)
+    working = await service.create(
+        db_session, alice, title="对账", due_at=now + timedelta(hours=20)
+    )
+    working.assignee_bot_id, working.status = bot.id, "in_progress"
+    working.created_at = now - timedelta(days=2)
+    # 建好时离截止就不到一天：定截止的人心里有数。
+    tight = await service.create(db_session, alice, title="补数据", due_at=now + timedelta(hours=3))
+    await db_session.commit()
+    soon = now + timedelta(hours=1)
+    assert await due.tick(db_session, soon, BASE) == 0
+    assert working.due_reminded_at is not None and tight.due_reminded_at is not None
+    # AI 员工卡住了、在等代表人：这时提醒，主按钮是「去处理」。
+    working.due_reminded_at = None
+    working.status = "waiting"
+    working.waiting_on = {"kind": "human", "user_id": str(alice.id), "human_text": "卡住了：要 DBA"}
+    await db_session.commit()
+    assert await due.tick(db_session, soon, BASE) == 1
+    await db_session.commit()
+    sent = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    card = str(sent.payload["card"])
+    assert "这件事在等你" in card and "去处理" in card and bot.name in card
+    # 超期照样提醒（AI 员工在做也提醒），卡片变红。
+    working.status, working.waiting_on = "in_progress", None
+    assert await due.tick(db_session, now + timedelta(hours=21), BASE) == 2
+    await db_session.commit()
+    rows = list(await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send")))
+    overdue = [str(r.payload["card"]) for r in rows if "'red'" in str(r.payload["card"])]
+    assert len(overdue) == 1 and "已超期 1 小时" in overdue[0] and "看进展" in overdue[0]
 
 
 async def test_escalations_are_mirrored_without_their_content(db_session):

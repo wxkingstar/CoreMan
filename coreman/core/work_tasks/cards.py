@@ -348,7 +348,13 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     }
 
 
-def result_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
+def result_card(row: WorkTask, line: str, base_url: str, *, rich: bool = False) -> dict[str, Any]:
+    """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。"""
+    text = (
+        {"tag": "markdown", "content": line}
+        if rich
+        else {"tag": "div", "text": {"tag": "plain_text", "content": line}}
+    )
     return {
         "schema": "2.0",
         "header": {
@@ -357,7 +363,7 @@ def result_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
         },
         "body": {
             "elements": [
-                {"tag": "div", "text": {"tag": "plain_text", "content": line}},
+                text,
                 {
                     "tag": "markdown",
                     "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})",

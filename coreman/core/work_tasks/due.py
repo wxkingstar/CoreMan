@@ -1,5 +1,9 @@
 """截止提醒：快到期（24 小时内）提醒一次，超期再提醒一次；卡片上可以直接延期。
 
+快到期只在人能做点什么时提醒：执行人是同事，或者事情停在人身上（等人回答、处理、验收、
+叫开工）。AI 员工自己在做的、建好时离截止就不到一天的，只在超期时提醒。卡片写明为什么找他、
+现在在谁手上、该怎么办，时间按看卡人的时区显示。
+
 提醒发给手上拿着这件事的人：执行人是同事就发给他，是 AI 员工就发给代表人（AI 员工不看卡片）。
 镜像的账本记录不提醒（在原处处理）。
 
@@ -19,9 +23,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
+from coreman.core.chat.liveness import clock, escape_markdown
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
-from coreman.core.work_tasks import cards
-from coreman.core.work_tasks.service import add_event, clip, parent_open
+from coreman.core.work_tasks import cards, view
+from coreman.core.work_tasks.service import add_event, ask_to, clip, current_line, parent_open
 
 SOON = timedelta(hours=24)
 # 群里的提问卡发出后多久没人答就提醒一次；太久以前的不再补提醒。
@@ -36,8 +41,96 @@ def holder(row: WorkTask) -> uuid.UUID | None:
     return row.assignee_user_id or row.principal_user_id or row.requester_user_id
 
 
-def due_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
-    buttons = [
+def waiting_person(row: WorkTask) -> uuid.UUID | None:
+    """事情停在谁身上：等他回答、处理、验收。没停在人身上是 None。"""
+    if (row.ask or {}).get("id") and ask_to(row):
+        return ask_to(row)
+    waiting = row.waiting_on or {}
+    if row.status == "waiting" and waiting.get("kind") == "human" and waiting.get("user_id"):
+        return uuid.UUID(str(waiting["user_id"]))
+    if row.status == "review":
+        return row.reviewer_user_id or row.requester_user_id or row.principal_user_id
+    return None
+
+
+def _unstarted(row: WorkTask) -> bool:
+    """派给 AI 员工、要人叫开工、还没叫。"""
+    return (
+        row.assignee_bot_id is not None
+        and row.start_mode == "manual"
+        and row.claimed_at is None
+        and row.status == "todo"
+    )
+
+
+def needs_person(row: WorkTask) -> bool:
+    """快到期时人能做点什么：执行人是同事，或者事情停在人身上。"""
+    stuck = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human"
+    unassigned = row.assignee_user_id is None and row.assignee_bot_id is None
+    return (
+        row.assignee_user_id is not None
+        or unassigned
+        or stuck
+        or waiting_person(row) is not None
+        or _unstarted(row)
+    )
+
+
+def _span(delta: timedelta) -> str:
+    minutes = max(int(delta.total_seconds() // 60), 1)
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    if minutes < 48 * 60:
+        return f"{minutes // 60} 小时"
+    return f"{minutes // (24 * 60)} 天"
+
+
+def _why(row: WorkTask, to: uuid.UUID, bot: str) -> str:
+    if to == row.assignee_user_id:
+        return "这件事由你来做"
+    role = "代表人" if to == row.principal_user_id else "发起人"
+    return f"你是这件事的{role}" + (f"，{bot}在做" if bot else "")
+
+
+def _advice(row: WorkTask, to: uuid.UUID, names: dict[str, str], bot: str) -> tuple[str, bool]:
+    """该怎么办，和这件事是不是在等他本人动手（决定主按钮叫「去处理」还是「看进展」）。"""
+    person = waiting_person(row)
+    if row.status == "review" and person == to:
+        return "等你验收：去任务页看交付结果，通过或退回", True
+    if person == to:
+        return "这件事在等你：先去任务页处理，处理好它会接着做；确实来不及再延期", True
+    if person is not None:
+        return f"在等{names.get(str(person), '别人')}处理，可以催一下；来不及就延期", False
+    if row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human":
+        return "卡住了，没指定谁来处理：去任务页看看找谁；来不及就延期", True
+    if row.assignee_user_id is None and row.assignee_bot_id is None:
+        return "还没指派：去任务页指派给同事或 AI 员工；不急就延期", True
+    if _unstarted(row):
+        return f"{bot}还没开工：去任务页点「开工」；不急就延期", True
+    if to == row.assignee_user_id:
+        return "做不完就延期，让大家知道新的时间", False
+    return f"{bot}还没做完：去任务页看看进展；需要更多时间就延期", False
+
+
+def due_card(
+    row: WorkTask, to: uuid.UUID, names: dict[str, str], base_url: str, now: datetime
+) -> dict[str, Any]:
+    """发给手上拿着这件事的人：为什么找他、现在怎样、该怎么办，主按钮去任务页，次按钮延期。"""
+    assert row.due_at is not None
+    overdue = row.due_at <= now
+    left = f"已超期 {_span(now - row.due_at)}" if overdue else f"还剩 {_span(row.due_at - now)}"
+    bot = names.get(str(row.assignee_bot_id), "") if row.assignee_bot_id else ""
+    advice, act = _advice(row, to, names, bot)
+    lines = [
+        f"**截止**：{clock(row.due_at, now)}（{left}）",
+        f"**为什么找你**：{escape_markdown(_why(row, to, bot))}",
+    ]
+    if not (to == row.assignee_user_id and row.status == "in_progress"):
+        # 他自己在做的事，「现在」那一行只会是「某某处理中」，不用再说。
+        lines.append(f"**现在**：{escape_markdown(clip(current_line(row, names), 120))}")
+    lines.append(f"**怎么办**：{escape_markdown(advice)}")
+    url = cards.task_url(base_url, row.code)
+    postpone = [
         {
             "tag": "button",
             "text": {"tag": "plain_text", "content": f"延期 {days} 天"},
@@ -59,27 +152,31 @@ def due_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
         "schema": "2.0",
         "task_id": cards.card_task_id(row),
         "header": {
-            "template": "orange",
+            "template": "red" if overdue else "orange",
             "title": {"tag": "plain_text", "content": clip(f"{row.code} {row.title}", 60)},
+            "subtitle": {
+                "tag": "plain_text",
+                "content": f"截止提醒 · {left}",
+            },
         },
         "body": {
             "elements": [
-                {"tag": "div", "text": {"tag": "plain_text", "content": line}},
-                *buttons,
-                {
-                    "tag": "markdown",
-                    "content": f"[在任务页查看 {row.code}]({cards.task_url(base_url, row.code)})",
-                },
+                {"tag": "markdown", "content": "\n".join(lines)},
+                cards._side_by_side([cards._open_button("去处理" if act else "看进展", url, True)]),
+                cards._side_by_side(postpone),
             ]
         },
     }
 
 
-async def _remind(session: AsyncSession, row: WorkTask, line: str, key: str, base: str) -> None:
+async def _remind(
+    session: AsyncSession, row: WorkTask, line: str, key: str, base: str, now: datetime
+) -> None:
     bot = await cards.sender(session, row)
     to = holder(row)
     pid = await feishu_user_id(session, to) if to else None
-    if bot is not None and pid:
+    if bot is not None and pid and to is not None:
+        names = await view.names_of(session, *view.ids_of([row]))
         await outbox.add(
             session,
             bot_id=bot.id,
@@ -87,7 +184,7 @@ async def _remind(session: AsyncSession, row: WorkTask, line: str, key: str, bas
             kind="send",
             dedupe_key=f"work-task:{row.id}:{key}:{row.due_at.isoformat() if row.due_at else ''}",
             target={"user_id": pid},
-            payload={"card": due_card(row, line, base)},
+            payload={"card": due_card(row, to, names, base, now)},
         )
     add_event(session, row, kind=key, actor_type="system", actor_id=None, human_text=line)
 
@@ -117,13 +214,22 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
         if row.due_at <= now:
             row.overdue_notified_at = now
             await _remind(
-                session, row, f"已超期：截止 {row.due_at:%m-%d %H:%M} UTC", "overdue", base_url
+                session, row, f"已超期：截止 {row.due_at:%m-%d %H:%M} UTC", "overdue", base_url, now
             )
             sent += 1
         elif row.due_reminded_at is None:
             row.due_reminded_at = now
+            if row.created_at > row.due_at - SOON or not needs_person(row):
+                # 建好时离截止就不到一天：定截止的人心里有数。AI 员工在做、没停在人身上：
+                # 人帮不上，超期再说。两种都只记下「提醒过了」，不发卡片。
+                continue
             await _remind(
-                session, row, f"快到期：截止 {row.due_at:%m-%d %H:%M} UTC", "due_soon", base_url
+                session,
+                row,
+                f"快到期：截止 {row.due_at:%m-%d %H:%M} UTC",
+                "due_soon",
+                base_url,
+                now,
             )
             sent += 1
     return sent

@@ -23,7 +23,7 @@ import { workTasks, type AssigneeIn, type WorkTask, type WorkTaskDetail, type Wo
 import { usePageMemory } from '@/composables/usePageMemory'
 import { useAuthStore } from '@/stores/auth'
 import { errorMessage } from '@/utils/errors'
-import { formatClock, formatDateTime } from '@/utils/format'
+import { formatClock, formatDateTime, localizeUtcStamps } from '@/utils/format'
 
 const { t, te } = useI18n()
 const route = useRoute(), router = useRouter()
@@ -616,16 +616,16 @@ function commentKey(e: KeyboardEvent): void {
                     :actor="{ type: 'bot', name: event.actor_name }"
                     chip
                   />：</strong><span
-                    v-if="splitLead(event.human_text)[0]"
+                    v-if="splitLead(localizeUtcStamps(event.human_text, event.created_at))[0]"
                     class="event-lead"
                     data-test="event-lead"
                   ><WorkTaskText
-                    :text="splitLead(event.human_text)[0]"
+                    :text="splitLead(localizeUtcStamps(event.human_text, event.created_at))[0]"
                     :linked="detail.linked"
                     :people="people"
                     :avatars="detail.avatars"
                   /></span><WorkTaskText
-                    :text="splitLead(event.human_text)[1]"
+                    :text="splitLead(localizeUtcStamps(event.human_text, event.created_at))[1]"
                     :linked="detail.linked"
                     :people="people"
                     :avatars="detail.avatars"
@@ -830,7 +830,7 @@ function commentKey(e: KeyboardEvent): void {
                 {{ formatDateTime(event.created_at) }} · {{ event.kind }}
               </div>
               <div v-if="event.human_text">
-                {{ event.human_text }}
+                {{ localizeUtcStamps(event.human_text, event.created_at) }}
               </div>
               <pre v-if="Object.keys(event.agent_detail).length">{{ pretty(event.agent_detail) }}</pre>
             </div>

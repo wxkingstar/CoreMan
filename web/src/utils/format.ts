@@ -105,3 +105,24 @@ export function pctColor(value: Pct): string {
   if (n >= 60) return '#e6a23c'
   return '#67c23a'
 }
+
+const UTC_STAMP = /(\d{2})-(\d{2}) (\d{2}):(\d{2}) UTC/g
+const HALF_YEAR_MS = 183 * 24 * 3600 * 1000
+
+/**
+ * 服务端写进文字里的「MM-DD HH:mm UTC」换成顶栏所选时区的「MM-DD HH:mm」。
+ * 文字里没有年份，按 `at`（这条记录的时间）所在年份补；跨年（12 月写 1 月的截止）往后推一年。
+ */
+export function localizeUtcStamps(text: string, at: string | null | undefined): string {
+  const base = at ? new Date(at) : new Date()
+  if (Number.isNaN(base.getTime())) return text
+  return text.replace(UTC_STAMP, (whole, mm, dd, hh, mi) => {
+    let ms = Date.UTC(base.getUTCFullYear(), Number(mm) - 1, Number(dd), Number(hh), Number(mi))
+    if (ms < base.getTime() - HALF_YEAR_MS) {
+      ms = Date.UTC(base.getUTCFullYear() + 1, Number(mm) - 1, Number(dd), Number(hh), Number(mi))
+    }
+    if (Number.isNaN(ms)) return whole
+    const p = Object.fromEntries(formatter(displayZone.value).formatToParts(new Date(ms)).map((x) => [x.type, x.value]))
+    return `${p.month}-${p.day} ${p.hour}:${p.minute}`
+  })
+}

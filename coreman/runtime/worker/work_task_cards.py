@@ -13,6 +13,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox
+from coreman.core.chat.liveness import clock
 from coreman.core.db.models import Bot, InboundEvent, User, UserIdentity, WorkTask
 from coreman.core.work_tasks import cards, due, execute, flow, progress
 from coreman.core.work_tasks.service import (
@@ -39,7 +40,14 @@ async def clicker(session: AsyncSession, inbound: InboundEvent) -> User | None:
 
 
 async def _show(
-    session: AsyncSession, bot: Bot, inbound: InboundEvent, row: WorkTask, line: str, base: str
+    session: AsyncSession,
+    bot: Bot,
+    inbound: InboundEvent,
+    row: WorkTask,
+    line: str,
+    base: str,
+    *,
+    rich: bool = False,
 ) -> None:
     await outbox.add(
         session,
@@ -48,7 +56,7 @@ async def _show(
         kind="card_update",
         dedupe_key=f"{inbound.id}:card_update",
         target={"chat_id": inbound.chat_id, "message_id": inbound.reply_context.get("message_id")},
-        payload={"card": cards.result_card(row, line, base)},
+        payload={"card": cards.result_card(row, line, base, rich=rich)},
     )
 
 
@@ -147,7 +155,8 @@ async def _postpone(
             session, bot, inbound, row, f"没有延期：{current_line(row, {})}", ctx.public_base_url
         )
         return "refused"
-    due.postpone(row, days, datetime.now(UTC))
+    now = datetime.now(UTC)
+    due.postpone(row, days, now)
     assert row.due_at is not None
     human_event(
         session,
@@ -162,7 +171,8 @@ async def _postpone(
         bot,
         inbound,
         row,
-        f"已延期 {days} 天，截止 {row.due_at:%m-%d %H:%M} UTC",
+        f"已延期 {days} 天，截止改为 {clock(row.due_at, now)}",
         ctx.public_base_url,
+        rich=True,
     )
     return "postponed"
