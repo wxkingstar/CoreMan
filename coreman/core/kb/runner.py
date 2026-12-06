@@ -330,6 +330,17 @@ class _Run:
         self.more = False
         self.stopped: str | None = None
         self.started = time.monotonic()
+        # 各阶段累计耗时（秒）：读材料、清除、抽取、编译、整理；编译一次运行里可能跑两段。
+        self.timings: dict[str, float] = {}
+
+    @contextlib.asynccontextmanager
+    async def timed(self, phase: str) -> AsyncIterator[None]:
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            spent = self.timings.get(phase, 0.0) + time.monotonic() - start
+            self.timings[phase] = round(spent, 1)
 
     def out_of_time(self) -> bool:
         return time.monotonic() - self.started > MAX_RUN_SECONDS
@@ -763,8 +774,10 @@ async def _finish(
         lost=state.lost[:50],
         lint=[{"kind": p.kind, "path": p.path, "detail": p.detail} for p in state.lint[:LINT_KEPT]],
         summary="\n\n".join(state.summaries)[: wiki.SUMMARY_CHARS],
+        timings=dict(state.timings),
     )
     kept = (
+        "timings",
         "sources",
         "notes",
         "dropped_reasons",
@@ -877,6 +890,7 @@ async def run(
             return report
     purge_sessions = backend is not None and await rounds.can_purge(backend.relay)
     cursor = {source: {} for source in sources.SOURCES} if cold_start else await cursors(store)
+    collect_started = time.monotonic()
     found = await collect(
         factory,
         bot,
@@ -902,32 +916,38 @@ async def run(
     run_id = await _start(factory, bot, report["mode"], backend, why)
     state = _Run(now)
     state.purge_sessions = purge_sessions
+    state.timings["collect"] = round(time.monotonic() - collect_started, 1)
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None
     day = today.isoformat()
     try:
         async with _alive(factory, run_id):
-            backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
+            async with state.timed("cleanup"):
+                backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
             if state.stopped is None:
-                backend = await _compile(factory, bot, backend, config.quota, day, state)
-            if state.stopped is None and not state.more:
-                backend = await _extract(
-                    factory,
-                    store,
-                    bot,
-                    backend,
-                    found.units,
-                    cursor,
-                    config.quota,
-                    run_id,
-                    cap,
-                    state,
-                )
-                if state.stopped is None:
+                async with state.timed("compile"):
                     backend = await _compile(factory, bot, backend, config.quota, day, state)
+            if state.stopped is None and not state.more:
+                async with state.timed("extract"):
+                    backend = await _extract(
+                        factory,
+                        store,
+                        bot,
+                        backend,
+                        found.units,
+                        cursor,
+                        config.quota,
+                        run_id,
+                        cap,
+                        state,
+                    )
+                if state.stopped is None:
+                    async with state.timed("compile"):
+                        backend = await _compile(factory, bot, backend, config.quota, day, state)
             if state.stopped is None and not state.out_of_time():
-                backend = await _tidy(factory, store, bot, backend, config.quota, state)
+                async with state.timed("tidy"):
+                    backend = await _tidy(factory, store, bot, backend, config.quota, state)
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
         state.more = True

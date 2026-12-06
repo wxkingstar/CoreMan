@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 from typing import Any
 
 from coreman.admin_cli import output
@@ -120,9 +121,36 @@ async def set_settings(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
+PHASES = (
+    ("collect", "读"),
+    ("cleanup", "清"),
+    ("extract", "抽"),
+    ("compile", "编"),
+    ("tidy", "整"),
+)
+
+
+def minutes(seconds: float) -> str:
+    return f"{seconds / 60:.1f}m" if seconds >= 60 else f"{seconds:.0f}s"
+
+
+def durations(row: dict[str, Any]) -> dict[str, Any]:
+    """总耗时与各阶段耗时（运行记录里有分阶段计时时）。"""
+    total = ""
+    if row.get("started_at") and row.get("finished_at"):
+        started = datetime.fromisoformat(row["started_at"])
+        spent = (datetime.fromisoformat(row["finished_at"]) - started).total_seconds()
+        total = minutes(spent)
+    timings = (row.get("detail") or {}).get("timings") or {}
+    phases = " ".join(
+        f"{label}{minutes(timings[key])}" for key, label in PHASES if timings.get(key)
+    )
+    return {**row, "duration": total, "phases": phases}
+
+
 def print_runs(rows: list[dict[str, Any]]) -> None:
     output.table(
-        rows,
+        [durations(row) for row in rows],
         [
             ("id", "id"),
             ("方式", "mode"),
@@ -133,6 +161,8 @@ def print_runs(rows: list[dict[str, Any]]) -> None:
             ("抽取", "extracted"),
             ("丢弃", "dropped"),
             ("编译", "compiled"),
+            ("耗时", "duration"),
+            ("阶段", "phases"),
             ("错误", "error"),
         ],
         empty="（还没有运行过）",

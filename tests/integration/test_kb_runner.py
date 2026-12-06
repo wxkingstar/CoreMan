@@ -384,6 +384,9 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
         run = (await session.execute(select(KnowledgeRun))).scalar_one()
     assert run.status == "ok" and run.batches == 4 and run.compiled == 6
     assert run.summary == "改了 docs/roles.md" and run.finished_at is not None
+    # 各阶段耗时记进运行详情；编译跑了两段，合成一项。
+    assert set(run.detail["timings"]) == {"collect", "cleanup", "extract", "compile", "tidy"}
+    assert all(seconds >= 0 for seconds in run.detail["timings"].values())
     assert (await store.get(runner.STATE_KEY))["status"] == "ok"
 
     # 什么都没变：第二次不再调用模型。
