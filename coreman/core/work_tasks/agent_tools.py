@@ -68,7 +68,6 @@ MAX_ASKS_PER_CHAIN = 3
 # 与批准发布（release）是开发类任务必经的流程，不算在里面。
 MAX_ASKS_PER_LEAD_CHAIN = 30
 FOLLOWUPS_MAX = 5
-MAX_PENDING_PER_PERSON = 5
 PLAN_MAX = 8
 QUESTION_MAX = 60
 OPTION_MAX = 20
@@ -210,8 +209,7 @@ DESCRIPTIONS = {
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
         f"每个任务同时进行中的子任务和问题最多 {MAX_OPEN_CHILDREN} 个；"
-        "不能派给自己或链上已有的 AI 员工；"
-        f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
+        "不能派给自己或链上已有的 AI 员工。"
     ),
     "record_stage": (
         "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
@@ -243,8 +241,7 @@ DESCRIPTIONS = {
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
         "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
-        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）；"
-        f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
+        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
     ),
     "update_task": (
         "写进展：detail 是给 Agent 看的细节；human_text ≤80 字，只在人需要知道时写"
@@ -807,7 +804,6 @@ async def create_task(
         person = await session.get(User, _uuid(target.get("id"), "assignee.id"))
         if person is None or person.status != "active":
             raise Invalid("assignee.id 对应的同事不存在或未启用")
-        await _check_pending(session, person)
         child.assignee_user_id, child.start_mode = person.id, "manual"
         session.add(child)
         await session.flush()
@@ -838,18 +834,6 @@ async def create_task(
         detail={"child": child.code, "brief": brief, **({"phase": phase} if phase else {})},
     )
     return {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
-
-
-async def _check_pending(session: AsyncSession, person: User) -> None:
-    pending = await session.scalar(
-        select(func.count())
-        .select_from(WorkTask)
-        .where(WorkTask.ask["to_user_id"].astext == str(person.id))
-    )
-    if int(pending or 0) >= MAX_PENDING_PER_PERSON:
-        raise WorkTaskError(
-            409, f"{name_of(person)}手上已经有 {MAX_PENDING_PER_PERSON} 件待回答的事，先别再打扰"
-        )
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
@@ -935,7 +919,6 @@ async def ask_human(
         )
     ):
         raise Invalid(gap)
-    await _check_pending(session, person)
     await _check_room(session, row)
     child = _child(
         row, me, title=clip(f"问：{question}", TITLE_MAX), summary="", brief=f"[问题]\n{context}"
