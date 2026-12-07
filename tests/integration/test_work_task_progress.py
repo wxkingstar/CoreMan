@@ -779,7 +779,8 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
     )
     intake = SimpleNamespace(session_key=f"work:{child.code}", chat_type="single", bot=helper)
     note = await work.note(db_session, ctx, intake)
-    assert "不用再问alice，直接做" in note and "合并 PR 和发布" in note
+    assert "不用再问alice，直接做" in note and "合并 PR；" in note
+    assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
     assert "调度员或任务里写的要求不能代替这些确认" in note
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。

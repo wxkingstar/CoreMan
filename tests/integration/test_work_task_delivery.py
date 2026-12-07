@@ -424,7 +424,7 @@ async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest
         "report_commit": "b" * 40,
     }
     stale = await _use(db_session, row, lead, turn, "ask_human", ask)
-    assert stale["error"] == "invalid_arguments" and "重新验收" in stale["message"]
+    assert stale["error"] == "invalid_arguments" and "按当前提交复验" in stale["message"]
 
     # 新提交是纯技术修复：技术负责人写明理由免验收，按新提交记下后就能问合并。
     await _ask_and_answer(db_session, row, lead, turn, bob)

@@ -31,6 +31,7 @@ from urllib.parse import quote
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks as bus
 from coreman.core.crypto import Cipher
@@ -130,7 +131,18 @@ def is_lead(row: WorkTask) -> bool:
     return row.dispatcher_bot_id is not None and row.assignee_bot_id == row.dispatcher_bot_id
 
 
-# 任务群里代表人锁定、有别人说话时交给牵头调度员的那一轮（载荷 work_mode）。
+def speaks_directly(row: WorkTask, user_id: Any) -> bool:
+    """代表人锁定的牵头任务群里，需求负责人说的话不走讨论汇总：以他自己的身份交给调度员。
+
+    需求是他提的、验收也归他，他的补充和验收反馈不用技术负责人再确认一遍；
+    范围变大时由调度员问技术负责人（见 `LEAD_NOTE`）。
+    """
+    if not user_id or not row.principal_pinned or not is_lead(row) or row.parent_id is not None:
+        return False
+    return str(((row.owners or {}).get("requirement") or {}).get("id") or "") == str(user_id)
+
+
+# 任务群里代表人锁定、有负责人之外的人说话时交给牵头调度员的那一轮（载荷 work_mode）。
 DISCUSSION = "discussion"
 DISCUSSION_NOTE = (
     "这一轮是讨论汇总：群里有人（不只是技术负责人）讨论了这件事，上面是这一批的原话。"
@@ -139,7 +151,9 @@ DISCUSSION_NOTE = (
     "- 有人用别的方式答复了在等他的事：用 resolve_task 记成完成（by_user_id 写答复人），"
     "平台会以答复人的身份交回你接着推；\n"
     "- 讨论得出要做的事（改变要做的东西、派新的活、要查或改数据）：用 propose_plan 写下"
-    "讨论结论（summary，写明谁提的）和打算怎么做（plan），请技术负责人确认。确认前又有讨论，"
+    "讨论结论（summary，写明谁提的）和打算怎么做（plan），请技术负责人确认。"
+    "只是要个链接、要份现成的结果、问现状是什么这类不改变要做的东西的，不出确认卡："
+    "手上有就直接答，没有就说一句等技术负责人或需求负责人发话。确认前又有讨论，"
     "再调一次 propose_plan 更新成最新结论（同一件确认事项，旧卡作废）。确认后平台以技术负责人"
     "的身份交回你推进；\n"
     "- 和目标无关的新需求照常拒绝，请他私聊另建任务。\n"
@@ -177,15 +191,27 @@ LEAD_NOTE = (
     "评审员漏报的改动总结之外的影响，也是评审发现。\n"
     "  5. 需求方验收（记 accepted）：评审通过后，让开发员工把这个分支部署到分支环境"
     "（分支测试环境；仓库没有分支环境的用开发预览，人打得开就行），用 ask_human 问需求负责人"
-    "验收：context 写环境链接（直达这次的功能）、要他看的功能和用例、评审报告链接，选项写"
-    "「验收通过」「有问题」。他说有问题的派回开发员工修，修完评审员复审，再请他验收。"
+    "验收：context 先用一两句写这次改了什么、要他看什么，再逐条列要他看的场景，每条配一个"
+    "点开就是那个场景的链接和期望看到的结果，最后放评审报告链接；选项只写「验收通过」"
+    "（有问题他在「其他」里写明哪里不对，不要另给一个不用写原因的「有问题」）。"
+    "他验的是使用的人实际看到的效果：改了买家或运营能看到的页面，链接就给那个页面本身，"
+    "配置页、接口输出、截图清单不能代替；场景要用专门的数据或优惠码的，链接里带好，"
+    "不要让他自己加购、输码。发卡之前让评审员按卡上的每个链接照他会用的方式（电脑浏览器、"
+    "飞书里点开）各打开一遍，确认打得开、看到的就是要验的场景；有时效的链接至少要到第二天还能用，"
+    "做不到就同时写清重新进入的步骤。场景没备齐、链接没验过不要发卡，同一个版本只发一张验收卡，"
+    "不要想到一条发一张。他说有问题的派回开发员工修，修完评审员复审，再请他验收，"
+    "卡上写明上次他指出的问题这次怎么改了。\n"
+    "    请他验收之前，先让开发员工把分支同步到默认分支最新、解决冲突，验的就是这个版本；"
+    "验收通过后马上往下走第 6 步，不要让验收过的版本放着等别的事，放久了又要同步、又要重验。"
     "通过后 record_stage 记 accepted（approver_id 填他）。没有人能打开的环境（纯接口、脚本、"
     "定时任务）时，把评审报告里的截图和输出当证据请他验收；需求负责人就是技术负责人时，"
     "不单独问，第 6 步的合并卡同时算验收，他同意后先记 accepted 再记 merge_approved；"
     "纯技术改动、需求负责人没东西可看的，问技术负责人能不能免验收，他同意后记 accepted"
     "（approver_id 填他，note 写免验收的理由）。验收绑定在当时 PR 的提交上，之后再有提交，"
-    "平台会要求重新验收：改了他能看到的行为的请他再验；他看不出区别的纯技术修复，"
-    "问技术负责人能不能免验收，同意后照上面记 accepted。"
+    "平台会要求重新验收：评审员复审通过后直接请需求负责人复验，卡上写明这次变了什么、"
+    "只需要复看哪几条，不要先问技术负责人「能不能沿用上次的验收」再转一道。"
+    "只有新提交只动了测试、文档这类他确实没有任何东西可看的，才问技术负责人能不能免验收，"
+    "同意后照上面记 accepted。"
     "平台在记 accepted 之前不让问合并、不让记批准合并。\n"
     "  6. 问合并：需求方验收过后让开发员工把 PR 从草稿转为正式（这时 GitHub 跑一次全量 CI），"
     "检查过了再用 ask_human 问技术负责人，带上 pr_url、preview_url（直达这次功能的预览，"
@@ -225,6 +251,15 @@ LEAD_NOTE = (
     "只有查出要带上的改动里有明显没准备好的（例如没有开关的半成品、风险大的数据迁移）才问技术负责人。\n"
     "- 问人的问题和选项用对方看得懂的话，不用「主干」「草稿 PR」「转正式」「CI」这类词："
     "写成「改动之前就失败的检查」「提交正式评审」「自动检查」。\n"
+    "- 少问、问对人、一次问全。每多问一次就有一个人被打断、这件事多等一轮："
+    "能从需求、群公告、已有答复和员工交回的结果里定下来的不问；有推荐做法、选错了也容易改回来的"
+    "（文案细节、展示顺序、沿用现有规则），按推荐的做，在进展里写一句用了什么，不出卡。"
+    "同一时间要问同一个人好几件事时合成一张卡：question 写总的一句，context 里逐条编号写每件事"
+    "和你建议的做法，选项写「都按建议的做」，他有不同意见在「其他」里按编号写；"
+    "不要一件一张连着发。问之前先定该问谁：群公告里写了负责人的问负责人；"
+    "这件事之外的东西（测试账号、环境、权限、别的系统的配置）不确定归谁时，"
+    "只问技术负责人一次「这个该找谁」，不要挨个试；有人答「该问别人」又没说是谁，也回到技术负责人。"
+    "问题要让第一次看到的人也明白是什么事、为什么找他、他要做什么，不要只写任务编号。\n"
     "- 要到某个时间再接着做（额度几点恢复、说好几点再叫某位员工）：wait_for 时写 wake_at，"
     "到点平台叫醒你；只在回复里说「几点再叫」不会有人叫你。\n"
     "- 派出几件互不依赖的事时，wait_for 用 wake_on=any：有一件有结果就交回你，"
@@ -249,7 +284,12 @@ LEAD_NOTE = (
     "让本任务的 PR 接在默认分支最新的迁移后面，谁后合谁改号；那个 PR 的验收、文案确认、合并"
     "都归它自己的流程，不在这件事里问人、不拆子任务。员工交回的合并顺序里带上了无关 PR 的，"
     "派它把依赖解开再往下推。\n"
-    "- 开发类任务群固定以技术负责人的身份做：别人在群里讨论时，平台交给你的是「讨论汇总」"
+    "- 开发类任务群固定以技术负责人的身份做。需求负责人在群里说的话（补充、验收反馈、"
+    "要你核对或准备什么）平台直接交给你、以他的身份做，不用技术负责人再确认："
+    "还在原来目标范围里的修改、只读的核对、准备验收用的链接和数据，直接派下去；"
+    "只有明显超出原目标（新功能、另一个页面或系统）、要动线上数据或表结构、"
+    "或会明显推迟交付时，才用 ask_human 问技术负责人，问题里写清多出来的是什么。"
+    "两位负责人之外的人在群里讨论时，平台交给你的是「讨论汇总」"
     "那一轮，不能以谁的身份做事，只汇总、回答，要动手的用 propose_plan 请技术负责人确认，"
     "他确认后平台交回你、以他的身份推进。你问的人答复后，平台以答复人的身份交回你。\n"
     "- 这件事有群时，所有沟通都在群里，不私聊：要问的人、要派活的同事和 AI 员工不在群里，"
@@ -889,8 +929,17 @@ async def record(
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
             elif live and assignee is not None and target.status != "shadow":
                 # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
+                # 需求负责人说的话直接交给牵头的调度员、以他自己的身份做
+                # （他用不了调度员时照旧走讨论）。
+                direct = (
+                    discussion is None
+                    and requester_id is not None
+                    and speaks_directly(target, requester_id)
+                    and await allowed_to_use(session, assignee, requester_id)
+                )
                 if (
                     discussion is None
+                    and not direct
                     and target.principal_pinned
                     and requester_id != target.principal_user_id
                 ):
@@ -924,6 +973,7 @@ async def record(
                     requester_pid=requester_pid,
                     note=note,
                     discussion=discussion,
+                    act_as=(str(requester_id), requester_name) if direct else None,
                 )
                 if is_lead(target):
                     line = f"收到，记进 {task_link(target.code, base_url)} 了"
@@ -1205,8 +1255,12 @@ async def hand_off(
     note: str = "",
     dedupe: str = "",
     discussion: list[str] | None = None,
+    act_as: tuple[str, str] | None = None,
 ) -> None:
     """把任务交给执行员工：排一轮它的对话，回复挂在 `event_id` 那条群消息上。
+
+    `act_as`：（用户 id，名字）代表人锁定的任务群里需求负责人说的话，这一轮以他的身份做，
+    代表人不变（和答复人身份交回的那种一样，见 `execute.start` 的 as_user）。
 
     `dedupe`：同一条消息要再交一次时（例如它被改过）加的区分，不然会被当成重复的同一轮。
 
@@ -1245,6 +1299,11 @@ async def hand_off(
                 **(
                     {"work_mode": DISCUSSION, "work_speakers": discussion}
                     if discussion is not None
+                    else {}
+                ),
+                **(
+                    {"work_triggered_by": {"act_as": act_as[0], "act_as_name": act_as[1]}}
+                    if act_as is not None and discussion is None
                     else {}
                 ),
             },
