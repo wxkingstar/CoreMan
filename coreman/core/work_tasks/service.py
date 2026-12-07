@@ -501,7 +501,41 @@ async def mark_followup(
     return made
 
 
-# ---- 回答待选择事项 ------------------------------------------------------------------------
+async def note_followup(
+    session: AsyncSession, row: WorkTask, bot: Bot, user: User, index: int, *, text: str = ""
+) -> None:
+    """调度员按 `user` 在对话里说的话记一件「还要人处理的事」：办了（或不用办了）就勾掉；
+
+    只办了一部分时 `text` 写剩下还要办的，这件事改成这句话、仍算没办。
+    """
+    from coreman.core.work_tasks import progress
+
+    items = await progress.followup_items(session, row)
+    if not 0 <= index < len(items):
+        raise WorkTaskError(404, "没有这件要处理的事")
+    before = clip(str(items[index]["text"]), 50)
+    add_event(
+        session,
+        row,
+        kind="followup",
+        actor_type="bot",
+        actor_id=str(bot.id),
+        human_text=(
+            f"{bot.name}按{name_of(user)}说的改成：{clip(text, 50)}"
+            if text
+            else f"{bot.name}按{name_of(user)}说的记为办了：{before}"
+        ),
+        detail={
+            "index": index,
+            "done": not text,
+            "by_name": name_of(user),
+            "task": "",
+            "text": text,
+        },
+    )
+
+
+# ---- 回答待选择事项------------------------------------------------------------------------
 
 
 @dataclass
