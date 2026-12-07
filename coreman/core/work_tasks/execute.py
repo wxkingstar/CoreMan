@@ -55,9 +55,21 @@ TRIGGERS = (
     "runtime",
     "credential",
     "child_comment",
+    "approval",
 )
 # 不需要「待领取」状态就能开工的触发方式。
-_RESTART = ("rerun", "remark", "resume", "patrol", "ci", "github", "quota", "retry", "runtime")
+_RESTART = (
+    "rerun",
+    "remark",
+    "resume",
+    "patrol",
+    "ci",
+    "github",
+    "quota",
+    "retry",
+    "runtime",
+    "approval",
+)
 
 
 async def start(
@@ -194,6 +206,7 @@ async def start(
         "retry": f"上一轮中断，{bot.name}自动接着做",
         "runtime": f"运行节点可用了，{bot.name}自动接着做",
         "credential": f"{who}存好了凭证，{bot.name}接着做",
+        "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None:
@@ -306,6 +319,12 @@ async def waiting_note(session: AsyncSession, row: WorkTask, head: str) -> str:
     wake_at = (row.waiting_on or {}).get("wake_at")
     if wake_at:
         lines.append(f"你定过到 {wake_at} 叫醒你。")
+    # wakeups 引用本模块。
+    from coreman.core.work_tasks import wakeups
+
+    asked = await wakeups.asked_note(session, row.root_id or row.id, now())
+    if asked:
+        lines.append(asked)
     lines.append(
         "看完补充的话自己定：还要等就 wait_for；不用再等的用 cancel_task 取消（reason 写原因），"
         "或 resolve_task 记成完成，再接着推。"

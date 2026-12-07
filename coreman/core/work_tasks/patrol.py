@@ -29,7 +29,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, progress, view
+from coreman.core.work_tasks import execute, progress, service, view
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -217,7 +217,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             f"这一轮是平台巡检：{row.code} 在等的子任务都已经有结果，却没有交回你。"
             "看一下结果、接着往下推。"
         )
-    ai = [c for c in pending if c.assignee_bot_id is not None]
+    # 在等审批的：平台定时叫执行员工复查（见 wakeups），有结果再交回调度员，中间不为它复盘。
+    ai = [c for c in pending if c.assignee_bot_id is not None and not service.waiting_approval(c)]
     if not ai or now - max(progressed, patrolled or progressed) < gap:
         # 全在人手里：问的时候已经 @ 过，等人回复再交回你，中间不催。
         return None
@@ -230,6 +231,9 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
     human = [c for c in pending if c.assignee_bot_id is None]
     if human:
         lines.append(f"另有 {len(human)} 件在人手里，等人回复，不用催。")
+    approving = [c for c in pending if service.waiting_approval(c)]
+    if approving:
+        lines.append(f"另有 {len(approving)} 件在等审批，平台定时叫执行员工复查，不用催。")
     lines.append(
         "复盘一下：在正常推进就 wait_for 接着等（平台会再隔一段来看）；"
         "这一轮已结束却没交付的用 restart_task 叫它接着做；心跳断了、排队太久或方向不对的用 "

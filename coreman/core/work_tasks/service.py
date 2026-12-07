@@ -862,13 +862,21 @@ def restartable(row: WorkTask) -> bool:
     """AI 员工这一轮停下来等人（卡住、等确认、没交出去）：人补了话或叫它，就再做一次。
 
     人派的、调度员派的都一样：人回复了就该唤起它，看补的信息能不能让事情接着往下走。
-    在等平台自动接着做的（额度、中断重试，见 wakeups）人也能先叫它。
+    在等平台自动接着做的（额度、中断重试、等审批到点复查，见 wakeups）人也能先叫它。
     """
     return (
         row.assignee_bot_id is not None
         and row.status == "waiting"
-        and (row.waiting_on or {}).get("kind") in ("human", "retry")
+        and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL)
     )
+
+
+# 在等别人在审批系统里审批：平台定时叫执行员工复查（见 wakeups）。
+APPROVAL = "approval"
+
+
+def waiting_approval(row: WorkTask) -> bool:
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == APPROVAL
 
 
 def waiting_for_children(row: WorkTask) -> bool:

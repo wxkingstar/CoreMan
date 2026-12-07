@@ -12,9 +12,11 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
+from coreman.core.work_tasks import service
 from coreman.core.work_tasks.service import clip, name_of
 
 OPEN_LINES = 8
+CHILD_LINES = 2
 DONE_LINES = 3
 RECENT_DONE = timedelta(days=1)
 
@@ -49,7 +51,7 @@ async def _state(session: AsyncSession, row: WorkTask) -> str:
         text = str(waiting.get("human_text") or "等人处理")
         return f"🟡 {name_of(user)}：{text}" if user else f"🟡 {text}"
     if row.status == "waiting" and waiting.get("kind") == "task":
-        return "⏳ 在等拆出去的几件事"
+        return "⏳ " + (await _children(session, row) or "在等拆出去的几件事")
     if row.status == "review":
         return "🟡 等验收"
     if row.status == "todo":
@@ -59,13 +61,47 @@ async def _state(session: AsyncSession, row: WorkTask) -> str:
     return "⏳ 进行中"
 
 
+async def _children(session: AsyncSession, row: WorkTask) -> str:
+    """在等的子任务各在谁手里、卡在哪：最多写两件，其余只给件数。"""
+    from coreman.core.work_tasks import wakeups
+    from coreman.core.work_tasks.flow import settled
+
+    codes = list((row.waiting_on or {}).get("codes") or [])
+    children = [
+        c
+        for c in await session.scalars(
+            select(WorkTask)
+            .where(WorkTask.parent_id == row.id, WorkTask.code.in_(codes))
+            .order_by(WorkTask.id)
+        )
+        if not settled(c)
+    ]
+    parts: list[str] = []
+    for child in children[:CHILD_LINES]:
+        who = await _doer(session, child)
+        if service.waiting_approval(child):
+            what = f"{(child.waiting_on or {}).get('human_text') or '等审批'}"
+            again = "，正在复查" if wakeups.rechecking(child, datetime.now(UTC)) else ""
+            what += f"（{wakeups.checked(child)} 查过{again}）"
+        else:
+            what = clip(child.title, 20)
+        parts.append(f"在等{who}：{what}" if who else what)
+    if len(children) > CHILD_LINES:
+        parts.append(f"另有 {len(children) - CHILD_LINES} 件")
+    return "；".join(parts)
+
+
 def _link(row: WorkTask, base_url: str) -> str:
     url = f"{base_url.rstrip('/')}/work-tasks/{row.code}" if base_url else ""
     return f"[{row.code}]({url})" if url else row.code
 
 
-async def text(session: AsyncSession, chat_id: str, base_url: str) -> str:
-    """这个群现在在办的事，一段 Markdown。"""
+async def text(session: AsyncSession, chat_id: str, base_url: str, *, recheck: bool = False) -> str:
+    """这个群现在在办的事，一段 Markdown。
+
+    `recheck`：有人在群里问进展时，各件事下面在等审批的立刻复查一次（见 wakeups.check_now），
+    批了的话执行员工接着做、结果照常回到群里。
+    """
     now = datetime.now(UTC)
     last = (
         select(WorkTaskEvent.work_task_id, func.max(WorkTaskEvent.created_at).label("at"))
@@ -98,6 +134,11 @@ async def text(session: AsyncSession, chat_id: str, base_url: str) -> str:
             .limit(DONE_LINES)
         )
     )
+    if recheck:
+        from coreman.core.work_tasks import wakeups
+
+        for row, _ in rows:
+            await wakeups.check_now(session, row.id, now)
     lines: list[str] = []
     if rows:
         lines.append(f"**这个群在办的事（{len(rows[:OPEN_LINES])}）**")
