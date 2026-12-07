@@ -158,6 +158,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "relay_switch_detail": "模型：{model}",
         "relay_error": "抱歉，AI 连接出现错误（运行时 {relay}），请稍后再试。",
         "runtime_busy": "抱歉，运行时 {relay} 正忙，排队等待超时仍未开始处理，请稍后再试。",
+        "workspace_prepare_failed": (
+            "抱歉，运行时 {relay} 没能准备好这个会话的工作目录，这次没有开始处理"
+            "（{reason}）。重发一次多半还是这样，请联系管理员到节点上看一下，"
+            "或发送 /new 开启新会话。"
+        ),
         "runtime_control_lost": (
             "原因：本机运行时已放弃本轮请求（control_lost）。"
             "请检查节点的控制轮询超时、控制租约失效或运行时停止日志。"
@@ -591,6 +596,12 @@ MESSAGES: dict[str, dict[str, str]] = {
         "runtime_busy": (
             "申し訳ありません。インスタンス {relay} が混み合っており、待機時間内に処理を"
             "開始できませんでした。しばらくしてから再試行してください。"
+        ),
+        "workspace_prepare_failed": (
+            "申し訳ありません。インスタンス {relay} がこのセッションの作業ディレクトリを"
+            "準備できず、処理を開始できませんでした（{reason}）。再送しても同じ結果になる"
+            "可能性が高いため、管理者にノードの確認を依頼するか、/new で新しいセッションを"
+            "開始してください。"
         ),
         "runtime_control_lost": (
             "原因：実行ノードが今回のリクエストを放棄しました（control_lost）。"

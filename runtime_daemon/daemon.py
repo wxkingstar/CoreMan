@@ -610,6 +610,10 @@ class AssistantOnlyRefused(Exception):
         self.code = code
 
 
+class WorkspacePrepareFailed(Exception):
+    """开轮前在本机准备工作目录失败（请求没有到驱动）；固定提示回给平台。"""
+
+
 class RuntimeAgent(Agent):
     def __init__(self, daemon, provider: str, relay_id: str) -> None:
         token = hmac.new(
@@ -1716,11 +1720,14 @@ class Daemon:
                 await asyncio.shield(prepare)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
-                data["working_dir"] = str(
-                    await asyncio.to_thread(
-                        worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
+                try:
+                    data["working_dir"] = str(
+                        await asyncio.to_thread(
+                            worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
+                        )
                     )
-                )
+                except OperationError as exc:
+                    raise WorkspacePrepareFailed(operation_message(exc)) from exc
                 if data.get("session_id"):
                     # 多仓库工作区：会话留在工作目录，改哪个仓库再用 coreman-worktree 建 worktree。
                     data["env_vars"] = {
@@ -1822,6 +1829,18 @@ class Daemon:
                 await frames.add(
                     json.dumps(body, ensure_ascii=False).encode(),
                     status_code=403,
+                    content_type="application/json",
+                )
+                await frames.finish()
+        except WorkspacePrepareFailed as exc:
+            # The turn never started: answer with the reason instead of a broken call, so the
+            # platform does not report a lost connection and retry the same failure.
+            LOG.warning("Session worktree could not be prepared: %s", exc)
+            body = {"error": {"code": "workspace_prepare_failed", "message": str(exc)}}
+            with contextlib.suppress(Exception):
+                await frames.add(
+                    json.dumps(body, ensure_ascii=False).encode(),
+                    status_code=500,
                     content_type="application/json",
                 )
                 await frames.finish()
