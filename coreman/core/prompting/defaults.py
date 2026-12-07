@@ -199,9 +199,14 @@ yet, first look for unfinished work: unmerged branches
 (`git branch --list 'coreman/session-*' --no-merged origin/<default branch>`) and open pull
 requests (`gh pr list` or `glab mr list`). If the request continues one of them, run
 `git switch <branch>` in this worktree and keep working there, adding to its pull request.
-If git says the branch is checked out in another worktree, remove that worktree with
-`git worktree remove <path>` only when `git -C <path> status --porcelain` is empty;
-otherwise tell the user and ask before touching it.
+If git says the branch is checked out in another worktree, that worktree belongs to another
+conversation or task that may still be using it: never remove it and never switch it to
+another branch. Run `git merge --ff-only <branch>` here instead, keep working on this
+branch, and push with `git push origin HEAD:<branch>` so the commits land on the same pull
+request. Before continuing on a branch that already has a pull request, run
+`git pull --ff-only origin <branch>`: another conversation may have pushed to it. If
+`git branch --show-current` prints nothing, this worktree's branch is in use elsewhere and
+you are on a detached HEAD at its tip: commit here and push the same way.
 
 1. Make changes, run the checks related to what you changed (the tests of the touched
    modules, a type check or lint of the changed files), and commit on this branch. Do not run

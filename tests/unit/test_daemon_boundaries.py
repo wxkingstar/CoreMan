@@ -17,6 +17,7 @@ from coreman.core.relay.client import (
     RelayClient,
     RelayError,
     RelayInterruptedError,
+    WorkspacePrepareError,
 )
 from coreman.core.runtime_nodes.transport import TOTAL_TIMEOUT_EXTENSION, RuntimeQueueTimeout
 from coreman.runtime.gateway_wecom.ws_client import (
@@ -151,6 +152,39 @@ def test_control_loss_keeps_diagnostics_in_the_record_only(locale: str) -> None:
     assert msg("runtime_control_lost", locale) not in verdict.final_text
     assert "control_lost" not in verdict.final_text
     assert msg("runtime_control_lost", locale) in (verdict.error_message or "")
+
+
+async def test_node_that_cannot_prepare_the_workspace_is_not_a_lost_connection() -> None:
+    body = {"error": {"code": "workspace_prepare_failed", "message": "操作失败（退出码 128）"}}
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500, json=body)),
+        base_url="http://fake",
+    ) as http:
+        client = RelayClient("http://fake", http=http)
+        with pytest.raises(WorkspacePrepareError, match="退出码 128") as caught:
+            [
+                e
+                async for e in client.chat_stream(
+                    ChatRequest("m", "s", "u", "/tmp", "s", "claude"), total_timeout=5
+                )
+            ]
+    assert not isinstance(caught.value, RelayInterruptedError)
+
+
+@pytest.mark.parametrize("locale", ["zh", "ja"])
+def test_workspace_prepare_failure_names_the_reason_and_is_not_retried(locale: str) -> None:
+    from coreman.core.work_tasks import wakeups
+
+    verdict = _classify(
+        "", Outcome(error=WorkspacePrepareError("操作失败（退出码 128）")), locale=locale
+    )
+    assert verdict.error_code == "workspace_prepare_failed" and verdict.task_status == "failed"
+    assert verdict.final_text == msg(
+        "workspace_prepare_failed", locale, relay="test", reason="操作失败（退出码 128）"
+    )
+    # 不是节点不可用，也不是偶发失败：自动接着做只会重复同样的失败。
+    assert verdict.error_code not in (*wakeups.RUNTIME_CODES, *wakeups.TRANSIENT_CODES)
 
 
 def test_interrupted_run_tells_the_user_how_to_continue() -> None:

@@ -150,7 +150,15 @@ def create(repo: Path, tree: Path, branch: str) -> bool:
     if tree.exists() and any(tree.iterdir()):
         raise OperationError("会话 worktree 目录已存在且不是 worktree")
     if succeeds(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
-        git(repo, "worktree", "add", "--", str(tree), branch)
+        if f"branch refs/heads/{branch}" in git(repo, "worktree", "list", "--porcelain").split(
+            "\n"
+        ):
+            # 分支被别的 worktree 检出着（另一个会话接着这条分支在做）：同一分支不能检出两处，
+            # 停在分支当前提交上建，这一轮照常能跑，提交后推回这条分支。
+            LOG.warning("worktree branch is checked out elsewhere: detached at its tip")
+            git(repo, "worktree", "add", "--detach", "--", str(tree), branch)
+        else:
+            git(repo, "worktree", "add", "--", str(tree), branch)
         return True
     base = fetch(repo)
     if base:

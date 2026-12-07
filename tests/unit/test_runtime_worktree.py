@@ -113,6 +113,24 @@ def test_removed_worktree_is_rebuilt_from_its_branch(repo):
     assert (worktree.ensure(repo, "s1") / "work.txt").read_text() == "kept"
 
 
+def test_worktree_whose_branch_is_held_elsewhere_is_rebuilt_detached(repo):
+    """别的会话删了本会话的 worktree、又把分支检出到自己那里：本会话下一轮照常能开始。"""
+    tree = worktree.ensure(repo, "s1")
+    (tree / "work.txt").write_text("kept")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "work")
+    other = worktree.ensure(repo, "s2")
+    git(repo, "worktree", "remove", str(tree))
+    git(other, "switch", "-q", "coreman/session-s1")
+
+    rebuilt = worktree.ensure(repo, "s1")
+    assert rebuilt == tree and (rebuilt / "work.txt").read_text() == "kept"
+    assert git(rebuilt, "branch", "--show-current") == ""
+    assert git(rebuilt, "rev-parse", "HEAD") == git(repo, "rev-parse", "coreman/session-s1")
+    # 占着分支的那个 worktree 原样不动。
+    assert git(other, "branch", "--show-current") == "coreman/session-s1"
+
+
 def test_refresh_fast_forwards_clean_main_checkout(repo, remote):
     worktree.ensure(repo, "s1")
     push_upstream(remote, "two\n")
@@ -195,6 +213,53 @@ async def test_daemon_rewrites_working_dir_only_for_dev_mode(tmp_path, repo, mon
     assert forwarded[0]["working_dir"] == str(repo / ".coreman-worktrees" / "s1")
     assert forwarded[1]["working_dir"] == str(repo)
     assert "worktree" not in forwarded[0] and "worktree" not in forwarded[1]
+
+
+async def test_daemon_reports_a_worktree_it_cannot_prepare(tmp_path, repo, monkeypatch, caplog):
+    """建不出会话 worktree：回带原因的 500，不按调用中断上报（平台会当成连接中断反复重试）。"""
+    import runtime_daemon.daemon as module
+
+    config = tmp_path / "config.json"
+    root = repo.parent
+    config.write_text(json.dumps({"workspace_root": str(root), "api_url": "http://localhost"}))
+    node = Daemon(config)
+    node.agents["claude"] = Agent(
+        root=root, api_url="http://localhost", token="x" * 32, relay_id="test", home=tmp_path
+    )
+
+    def unreachable(**_):
+        raise AssertionError("请求不该到驱动")
+
+    monkeypatch.setattr(module.httpx, "AsyncHTTPTransport", unreachable)
+    sent = []
+
+    async def send_frames(identity, frames):
+        sent.extend(frames)
+
+    node.send_frames = send_frames
+    node.socket_dir = tmp_path
+    # 目录已被占用且不是 worktree：建不出来。
+    blocked = repo / ".coreman-worktrees" / "s1"
+    blocked.mkdir(parents=True)
+    (blocked / "stray.txt").write_text("x")
+    body = {"working_dir": str(repo), "session_id": "s1", "worktree": True}
+    await node.execute(
+        {
+            "id": "t",
+            "provider": "claude",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "body": base64.b64encode(json.dumps(body).encode()).decode(),
+        }
+    )
+    assert sent[-1]["done"] is True and not any(frame.get("error") for frame in sent)
+    assert sent[0]["status_code"] == 500
+    assert json.loads(b"".join(base64.b64decode(frame["data"]) for frame in sent)) == {
+        "error": {
+            "code": "workspace_prepare_failed",
+            "message": "会话 worktree 目录已存在且不是 worktree",
+        }
+    }
 
 
 @pytest.fixture

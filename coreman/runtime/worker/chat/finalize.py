@@ -39,6 +39,7 @@ from coreman.core.relay.client import (
     RelayError,
     RelayInterruptedError,
     UnsandboxedPoolRequest,
+    WorkspacePrepareError,
 )
 from coreman.core.relay.labels import load_nodes, relay_label, signed_in
 from coreman.core.relay.observations import HealthObservation, provider_failure, save_health
@@ -438,7 +439,13 @@ class FinalizeStage(ChatStageBase):
                 owned
                 and not out.cancelled
                 and not isinstance(
-                    out.error, (RelayBusyError, RelayInterruptedError, UnsandboxedPoolRequest)
+                    out.error,
+                    (
+                        RelayBusyError,
+                        RelayInterruptedError,
+                        UnsandboxedPoolRequest,
+                        WorkspacePrepareError,
+                    ),
                 )
                 and (
                     out.relay_error
