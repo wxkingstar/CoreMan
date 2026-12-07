@@ -20,7 +20,6 @@ async def test_merge_cards_and_release_approvals_do_not_count_toward_the_lead_as
     parent.source, parent.dispatcher_bot_id = "dispatch", lead.id
     await db_session.flush()
     monkeypatch.setattr(agent_tools, "MAX_ASKS_PER_LEAD_CHAIN", 2)
-    monkeypatch.setattr(agent_tools, "MAX_PENDING_PER_PERSON", 50)
     monkeypatch.setattr(agent_tools, "MAX_OPEN_CHILDREN", 50)
 
     async def opened(url, *, http=None):
@@ -52,6 +51,32 @@ async def test_merge_cards_and_release_approvals_do_not_count_toward_the_lead_as
     # 用完了也照样能问合并、批准发布。
     assert "code" in await ask(merge)
     assert "code" in await ask(RELEASE)
+
+
+async def test_asks_are_not_refused_for_how_many_a_person_already_has_pending(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """一个人手上待回答的事再多也照样能问到他：防刷屏靠每条任务链的问人次数。"""
+    lead, _, _, parent, turn = await _setup(db_session)
+    parent.source, parent.dispatcher_bot_id = "dispatch", lead.id
+    await db_session.flush()
+    monkeypatch.setattr(agent_tools, "MAX_OPEN_CHILDREN", 50)
+    for _ in range(7):
+        asked = await agent_tools.invoke(
+            db_session,
+            parent,
+            lead,
+            "ask_human",
+            {"question": "怎么定？", "context": "背景"},
+            chat_task_id=turn.id,
+            base_url=BASE,
+        )
+        assert "code" in asked, asked
+    pending = (
+        await db_session.scalars(select(WorkTask).where(WorkTask.parent_id == parent.id))
+    ).all()
+    assert len({str((row.ask or {}).get("to_user_id")) for row in pending}) == 1
+    assert len(pending) == 7
 
 
 async def _texts(db_session, row: WorkTask) -> list[str]:
