@@ -933,6 +933,7 @@ async def record(
                 # （他用不了调度员时照旧走讨论）。
                 direct = (
                     discussion is None
+                    and requester_id is not None
                     and speaks_directly(target, requester_id)
                     and await allowed_to_use(session, assignee, requester_id)
                 )
