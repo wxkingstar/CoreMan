@@ -359,6 +359,9 @@ async def followup_items(session: AsyncSession, root: WorkTask) -> list[dict[str
             "at": mark.created_at,
             "task": str(detail.get("task") or ""),
         }
+        if detail.get("text"):
+            # 只办了一部分：调度员改写成剩下还要办的（见 service.note_followup）。
+            items[index]["text"] = str(detail["text"])
     return items
 
 

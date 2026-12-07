@@ -86,6 +86,13 @@ def render(d: dict[str, Any]) -> str:
     if d.get("artifacts"):
         out += ["", "## 产出物", ""]
         out += [f"- [{a['title']}]({a['url']})" for a in d["artifacts"]]
+    followups = (d.get("overview") or {}).get("followups") or []
+    if followups:
+        out += ["", "## 还要人处理", ""]
+        out += [
+            f"{i['index'] + 1}. [{'办了' if i['done'] else '没办'}] {_one_line(i['text'])}"
+            for i in followups
+        ]
 
     children = d.get("children") or []
     if children:
