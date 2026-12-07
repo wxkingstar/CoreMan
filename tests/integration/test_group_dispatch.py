@@ -172,8 +172,9 @@ async def test_dispatcher_records_who_it_would_assign_and_stays_silent(
             }
         ],
     )
+    # 单人群：旁听档里没人 @ 它、却仍由它回应的一轮，只记「会这样分派」。
     bot, body, stream, decision, configured, staff = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, answer
+        db_engine, db_session, monkeypatch, answer, humans=1
     )
     turn = body["messages"][-1]["content"]
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
@@ -835,7 +836,11 @@ def test_parse_accepts_and_checks_lead():
 
 async def test_dispatcher_in_trial_records_that_it_would_lead(db_engine, db_session, monkeypatch):
     bot, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, plan(action="lead", reason="要分几步", lead=LEAD)
+        db_engine,
+        db_session,
+        monkeypatch,
+        plan(action="lead", reason="要分几步", lead=LEAD),
+        humans=1,
     )
     assert stream.final_text == group_observe.NO_REPLY and decision.outcome == "dispatch_lead"
     (task,) = list(await db_session.scalars(select(WorkTask)))
@@ -844,6 +849,30 @@ async def test_dispatcher_in_trial_records_that_it_would_lead(db_engine, db_sess
     from coreman.core.db.models import Task
 
     assert list(await db_session.scalars(select(Task).where(Task.status == "queued"))) == []
+
+
+async def test_mentioned_shadow_dispatcher_really_hands_the_task_over(
+    db_engine, db_session, monkeypatch
+):
+    """旁听档的调度员：没人 @ 时只记「会这样分派」，有人 @ 了它就真的交给执行员工。"""
+    answer = plan(
+        action="create",
+        reason="数据问题",
+        tasks=[
+            {
+                "title": "查上周退货率",
+                "assignee": "data_bot",
+                "summary": "算出上周退货率",
+                "brief": "口径按退货单数除以签收单数",
+                "track": True,
+            }
+        ],
+    )
+    _, _, stream, _, _, _ = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="shadow", addressed=True
+    )
+    (task,) = list(await db_session.scalars(select(WorkTask)))
+    assert task.status != "shadow" and stream.final_text != group_observe.NO_REPLY
 
 
 async def test_live_dispatcher_leads_a_goal_in_its_own_task_session(
@@ -933,7 +962,7 @@ async def test_live_dispatcher_says_so_when_its_runtime_is_out_of_quota(
 
 async def test_shadow_dispatcher_stays_silent_when_out_of_quota(db_engine, db_session, monkeypatch):
     _, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, LIMIT_NOTICE
+        db_engine, db_session, monkeypatch, LIMIT_NOTICE, humans=1
     )
     assert stream.final_text == group_observe.NO_REPLY
     assert decision.outcome == "dispatch_failed" and decision.dispatch["error"] == "rate_limited"
@@ -963,16 +992,18 @@ async def test_the_quota_notice_is_not_repeated_within_the_hour(db_engine, db_se
     assert latest.dispatch["error"] == "rate_limited" and "said" not in latest.dispatch
 
 
+@pytest.mark.parametrize("mode", ["on", "shadow"])
 async def test_mentioning_a_live_dispatcher_goes_to_a_dispatch_turn(
-    db_engine, db_session, monkeypatch
+    db_engine, db_session, monkeypatch, mode
 ):
-    """人 @ 开启中的调度员交代事情：不走普通对话，攒进这一批、不问判断模型，直接排调度回合。"""
+    """人 @ 调度员交代事情：不走普通对话，攒进这一批、不问判断模型，直接排调度回合。
+    旁听档也一样——平时只看只记，被 @ 了照常安排。"""
 
     async def human_count(bot, chat_id, cipher):
         return 5
 
     monkeypatch.setattr(dispatch, "human_count", human_count)
-    bot = await dispatcher_bot(db_session, "on")
+    bot = await dispatcher_bot(db_session, mode)
     turn = await say(
         db_session, bot, "om1", "@调度员 把订单和仓储的对接跟进起来", mentions_bot=True
     )
@@ -993,9 +1024,9 @@ async def test_mentioning_a_live_dispatcher_goes_to_a_dispatch_turn(
     assert "有人 @ 了你" in note and "- reply：" in note and "- none" not in note
 
 
-@pytest.mark.parametrize(("mode", "text"), [("shadow", "@调度员 跟进一下对接"), ("on", "/new")])
+@pytest.mark.parametrize(("mode", "text"), [("shadow", "/new"), ("on", "/new")])
 async def test_trial_dispatchers_and_commands_keep_the_normal_turn(db_session, mode, text):
-    """试运行的调度员不在群里说话，@ 它照常对话；命令也不交给调度。"""
+    """命令不交给调度，照常走对话。"""
     bot = await dispatcher_bot(db_session, mode)
     turn = await say(db_session, bot, "om1", text, mentions_bot=True)
     assert turn is not None and turn.payload.get("origin") is None

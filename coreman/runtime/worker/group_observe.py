@@ -118,12 +118,10 @@ class GroupObserveHandler:
                 state.pending_since = None
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "dispatcher"})
                 return
-            # 这一批里有人 @ 了开启中的调度员：他在直接对它说话，不问判断模型，也不因静音或
-            # 机器人连发跳过，等群安静的时长按单人群算。
-            mentioned = (
-                dispatcher
-                and mode == "on"
-                and await self._mentioned(session, bot.id, chat_id, state.pending_since)
+            # 这一批里有人 @ 了调度员（开启或旁听）：他在直接对它说话，不问判断模型，也不因静音或
+            # 机器人连发跳过，等群安静的时长按单人群算。旁听档只有这种时候才真的安排。
+            mentioned = dispatcher and await self._mentioned(
+                session, bot.id, chat_id, state.pending_since
             )
             # 这一批里有它牵头的事正在等的人说话（被问的人、代表人）：多半是在回答，
             # 同样不问判断模型——那句「同意」在判断模型看来不像在请人办事，会被当成闲聊漏掉。
@@ -180,7 +178,7 @@ class GroupObserveHandler:
             async with ctx.session_factory() as session:
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "nothing_new"})
             return
-        if dispatcher and mode == "on":
+        if dispatcher and group_observe.dispatch_live(mode, mentioned=mentioned):
             # 调度员自己建的任务群：一个群一件事，人说的话直接补充给它牵头的那件事，
             # 不再先跑一轮分诊（省一次模型调用，也不再回一句「收到，记进 T-x 了」）。
             async with ctx.session_factory() as session:

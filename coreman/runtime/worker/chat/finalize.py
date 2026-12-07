@@ -688,7 +688,9 @@ class FinalizeStage(ChatStageBase):
         from coreman.core.db.models import GroupObserveDecision
 
         intake = pre.intake
-        live = intake.bot.group_observe == "on"
+        live = group_observe.dispatch_live(
+            intake.bot.group_observe, mentioned=bool(ctx.task.payload.get("mentioned"))
+        )
         line: str | None = None
         result: dict[str, Any] = {"raw": (verdict.final_text or "")[:8000]}
         outcome = "dispatch_failed"
