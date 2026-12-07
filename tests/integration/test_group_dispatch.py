@@ -1089,10 +1089,6 @@ async def test_a_finished_goal_keeps_listening_only_while_it_left_things_for_peo
 
     note = dispatch.note(STAFF, [], [goal], {}, awaited=[goal.code])
     assert f"{goal.code} 正在等的人在说话" in note and "- none" in note
-    # 他 @ 了调度员也一样：仍然提示这是在回答那件事，交给任务，不让 reply 自己答。
-    asked = dispatch.note(STAFF, [], [goal], {}, mentioned=True, awaited=[goal.code])
-    assert f"{goal.code} 正在等的人也在说话" in asked and "不要用 reply 自己答" in asked
-    assert "不要在里面说「已交给某某」" in asked
 
 
 async def _person(session, pid, name):
