@@ -23,6 +23,7 @@ from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     Bot,
     InteractionState,
     Setting,
@@ -91,6 +92,29 @@ async def own_group(session: AsyncSession, row: WorkTask, bot: Bot) -> bool:
         .limit(1)
     )
     return found is not None
+
+
+async def group_lead(session: AsyncSession, bot: Bot, chat_id: str) -> WorkTask | None:
+    """这个群是这位调度员自己建的任务群时，它在群里牵头、还没结束的那件事；不是就没有。
+
+    一个群一件事：同时开着两件牵头的事就分不清话是对哪件说的，不算。
+    """
+    leads = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(
+                WorkTask.chat_id == chat_id,
+                WorkTask.parent_id.is_(None),
+                WorkTask.dispatcher_bot_id == bot.id,
+                WorkTask.assignee_bot_id == bot.id,
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+            .limit(2)
+        )
+    )
+    if len(leads) != 1 or not await own_group(session, leads[0], bot):
+        return None
+    return leads[0]
 
 
 def _client(bot: Bot, cipher: Cipher) -> FeishuClient:
