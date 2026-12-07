@@ -312,3 +312,45 @@ async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
     monkeypatch.setattr(group_create, "make_client", Board())
     text = await group_manage.read_announcement(lead, cipher, "oc_task_group")
     assert text == "目标\n需求负责人：alice"
+
+
+async def test_lead_tells_someone_in_the_group(db_session, monkeypatch: pytest.MonkeyPatch):
+    """安静回合的回复不进群：他点名要的报告由调度员用 tell_human 发到群里并 @ 他。"""
+    from coreman.core.db.models import OutboxItem, WorkTaskEvent
+
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert "tell_human" in {t["name"] for t in agent_tools.definitions(group_lead=True)}
+    assert "tell_human" not in {t["name"] for t in agent_tools.definitions()}
+
+    text = "三方对照报告出来了：https://files.example.com/r1"
+    told = await _use(
+        db_session, row, lead, cipher, turn, "tell_human", {"text": text, "to_user_id": str(bob.id)}
+    )
+    assert told["ok"]
+    item = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:tell:%"))
+    )
+    assert item.target == {"chat_id": row.chat_id} and item.bot_id == lead.id
+    assert item.payload["markdown"] == text and item.payload["_mention_user_id"]
+    event = await db_session.scalar(
+        select(WorkTaskEvent)
+        .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "progress")
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    assert event.human_text.startswith("在群里发给")
+
+    # 同一轮对同一个人只发一条；空话、超长都退回让它改。
+    again = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "tell_human",
+        {"text": "再说一次", "to_user_id": str(bob.id)},
+    )
+    assert again["error"] == "invalid_arguments" and "已经给他发过" in again["message"]
+    empty = await _use(db_session, row, lead, cipher, turn, "tell_human", {"text": " "})
+    assert empty["error"] == "invalid_arguments"
+    long = await _use(db_session, row, lead, cipher, turn, "tell_human", {"text": "长" * 401})
+    assert long["error"] == "invalid_arguments"

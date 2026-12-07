@@ -535,6 +535,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "先用 update_task 的 human_text 写一句现在到哪了（显示在卡上「最新」那一行），"
             "plan 写剩下还没开始的步骤；"
             "要人定的事用 ask_human（卡片会挪到群里最新的位置并 @ 他）；"
+            "有人点名要的东西出来了（他要的报告、文件、链接，或他问的问题有了答案），"
+            "用 tell_human 发到群里并 @ 他，不要只写在卡上；"
             "还有没结果的事就调用 wait_for。"
             "目标全部达成时用 submit_result 交付：result 写一句结论，"
             "followups 写交付后还要人处理的事（每条一句，写明要谁做什么），"

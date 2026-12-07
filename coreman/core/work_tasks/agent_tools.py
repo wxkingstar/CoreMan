@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
+from coreman.core.bus import outbox
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
@@ -76,6 +77,7 @@ WHY_MAX = 40
 # 提问卡上显示的背景：太长的截断，全文在任务页。
 CONTEXT_SHOWN = 300
 LINE_MAX = 80
+TELL_MAX = 400
 LONG_MAX = 20000
 ARTIFACTS_MAX = 20
 ADD_MAX = 20
@@ -291,6 +293,13 @@ DESCRIPTIONS = {
         "还有没结果的子任务时一起等，哪个先有结果先交回你；子任务先交回时 CI 的等待随之结束，"
         "要接着等就再调一次。"
     ),
+    "tell_human": (
+        f"在群里发一条消息并 @ 一位同事（text ≤{TELL_MAX} 字，to_user_id 不填时发给代表人）："
+        "只用于把他点名要的东西交到他手上——他要的报告、文件、链接出来了，或者他问的问题有了答案。"
+        "text 写结论加链接，要他能直接看懂。不等他回复，发完接着做。"
+        "不要用来报流水进展（那写 update_task），也不要用来问他拿主意（那用 ask_human）；"
+        "同一轮对同一个人只能发一条。"
+    ),
     "wait_for_approval": (
         f"等别人在审批系统里审批（权限申请、发布门禁、变更单这类）：what ≤{LINE_MAX} 字写在等谁"
         "在哪里批什么（如「等张三在审批系统批发布权限申请」）；ref 填审批系统给的申请编号"
@@ -476,6 +485,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         },
         "additionalProperties": False,
     },
+    "tell_human": {
+        "type": "object",
+        "properties": {"text": _STR, "to_user_id": _STR},
+        "required": ["text"],
+        "additionalProperties": False,
+    },
     "wait_for_approval": {
         "type": "object",
         "properties": {"what": _STR, "ref": _STR},
@@ -608,7 +623,7 @@ def definitions(
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
         if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
-        and (group_lead or name not in GROUP_TOOLS)
+        and (group_lead or (name not in GROUP_TOOLS and name != "tell_human"))
         and (ci or name != "wait_for_ci")
     ]
 
@@ -1290,6 +1305,47 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     return at.astimezone(UTC)
 
 
+async def tell_human(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int | None
+) -> dict[str, Any]:
+    """牵头的调度员把同事点名要的产出发到群里并 @ 他：安静回合的回复不进群，只靠进展卡上
+    一行字，他要的报告容易没人看见。"""
+    value = args.get("text")
+    text = str(value).strip() if isinstance(value, str) else ""
+    if not text or len(text) > TELL_MAX:
+        raise Invalid(f"text 要 1～{TELL_MAX} 字")
+    if row.parent_id is not None or not is_lead(row) or not progress.group_root(row):
+        raise Invalid("只有在群里牵头的那件任务上才能用 tell_human")
+    to_raw = args.get("to_user_id") or row.principal_user_id
+    person = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
+    if person is None or person.status != "active":
+        raise Invalid("to_user_id 对应的同事不存在或未启用")
+    pid = await feishu_user_id(session, person.id)
+    if not pid:
+        raise Invalid("这位同事没有绑定飞书账号，群里 @ 不到他")
+    item = await outbox.add(
+        session,
+        bot_id=me.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:tell:{chat_task_id or 0}:{person.id}",
+        target={"chat_id": row.chat_id},
+        payload={"markdown": text, "_mention_user_id": pid},
+    )
+    if item is None:
+        raise Invalid("这一轮已经给他发过一条了：要补充的写进 update_task，下一轮再发")
+    add_event(
+        session,
+        row,
+        kind="progress",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(f"在群里发给{name_of(person)}：{' '.join(text.split())}", LINE_MAX),
+        detail={"tell": {"to_user_id": str(person.id), "text": text}},
+    )
+    return {"ok": True, "next": "已发到群里并 @ 他；接着做这一轮剩下的事"}
+
+
 async def wait_for_approval(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1791,6 +1847,10 @@ async def invoke(
                 waited = await wait_for(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
+            if name == "tell_human":
+                told = await tell_human(session, row, me, args, chat_task_id)
+                await progress.refresh(session, row, base_url=base_url)
+                return told
             if name == "wait_for_approval":
                 waited = await wait_for_approval(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
