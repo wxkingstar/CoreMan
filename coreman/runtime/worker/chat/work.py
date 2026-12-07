@@ -21,6 +21,7 @@ from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import (
     DISCUSSION,
     DISCUSSION_NOTE,
+    DISCUSSION_SPOKEN,
     LEAD_NOTE,
     is_lead,
     task_link,
@@ -527,13 +528,23 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         else:
             lines.append(f"这一轮是补充：{extra}")
     if discussing(ctx):
-        lines.append(DISCUSSION_NOTE if is_lead(row) else SIDE_NOTE)
+        spoken = "" if ctx.task.payload.get("work_silent") else DISCUSSION_SPOKEN
+        lines.append(DISCUSSION_NOTE + spoken if is_lead(row) else SIDE_NOTE)
     if ctx.task.payload.get("work_silent") and row.parent_id is None and progress.group_root(row):
+        heard = ctx.task.payload.get("work_trigger") == "dispatch"
         reply = (
-            "怎么回复：这一轮是你等的事有了结果、接着往下安排，回复不会发到群里——"
-            "群里的人看的是这件事的那张进展卡。"
+            (
+                "怎么回复：这一轮是群里有人说了话、没有 @ 你。只听不说：回复不会发到群里，"
+                "但他说的照样算数——该派的活照常派，该记的记下；只是闲聊就什么都不用做。"
+                if heard
+                else "怎么回复：这一轮是你等的事有了结果、接着往下安排，回复不会发到群里——"
+            )
+            + "群里的人看的是这件事的那张进展卡。"
             "先用 update_task 的 human_text 写一句现在到哪了（显示在卡上「最新」那一行），"
             "plan 写剩下还没开始的步骤；"
+            "更新卡片不会提醒任何人：有人在等的东西出来了（他点名要的报告、文件、答复，"
+            "或你答应过「出来后发你」的），update_task 时填 notify_user_id，平台会在群里新发一条"
+            " @ 他，内容就是 human_text，把结论和链接写进去；"
             "要人定的事用 ask_human（卡片会挪到群里最新的位置并 @ 他）；"
             "还有没结果的事就调用 wait_for。"
             "目标全部达成时用 submit_result 交付：result 写一句结论，"

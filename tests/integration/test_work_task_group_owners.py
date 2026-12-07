@@ -464,3 +464,78 @@ async def test_discussion_resolves_only_what_its_speakers_owed(
         {"code": made["code"], "result": "给了"},
     )
     assert done["ok"], done
+
+
+async def test_progress_someone_is_waiting_for_is_sent_to_them_in_the_group(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """有人在等的进展（他要的报告出来了）：除了写在卡上，另在群里发一条 @ 他。"""
+    from coreman.core.db.models import OutboxItem, UserIdentity, WorkTaskEvent
+
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    if (
+        await db_session.scalar(
+            select(UserIdentity.id).where(
+                UserIdentity.user_id == alice.id, UserIdentity.platform == "feishu"
+            )
+        )
+        is None
+    ):
+        db_session.add(
+            UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="alice_pid")
+        )
+        await db_session.flush()
+    text = "来源对照报告出来了：https://example.com/report"
+    # 没有给人看的那一句：没有东西可发。
+    bad = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "update_task",
+        {"detail": "x", "notify_user_id": str(alice.id)},
+    )
+    assert not bad.get("ok"), bad
+    done = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "update_task",
+        {"detail": "报告已交回", "human_text": text, "notify_user_id": str(alice.id)},
+    )
+    assert done["ok"], done
+    event = await db_session.scalar(
+        select(WorkTaskEvent)
+        .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "progress")
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    assert event.agent_detail["notified"] == str(alice.id)
+    sent = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"work-task:{row.id}:notify:{event.id}")
+    )
+    assert sent is not None and sent.bot_id == lead.id
+    assert sent.target["chat_id"] == row.chat_id
+    assert sent.payload["markdown"] == text and sent.payload["_mention_user_id"]
+    # 例行进展不填：只更新卡片，不另发消息。
+    await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "update_task",
+        {"detail": "y", "human_text": "在等评审"},
+    )
+    count = len(
+        list(
+            await db_session.scalars(
+                select(OutboxItem.id).where(
+                    OutboxItem.dedupe_key.like(f"work-task:{row.id}:notify:%")
+                )
+            )
+        )
+    )
+    assert count == 1

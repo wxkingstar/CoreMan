@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
+from coreman.core.bus import outbox
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
@@ -255,6 +256,9 @@ DESCRIPTIONS = {
         "显示在群里清单的最后；每次给出的是完整的剩余步骤，会替换上一次的。"
         "tech_owner_id 可选（牵头任务群时）：核实技术负责人确实换了人（例如有人指出群公告写错）"
         "时填新的同事 id，并重写群公告；开发类任务之后以他的身份做。"
+        "notify_user_id 可选（牵头群里发起的事时）：有人在等这条进展（他点名要的报告、文件、"
+        "答复出来了）时填他的同事 id，平台在群里新发一条 @ 他的消息，内容就是 human_text"
+        "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
     ),
     "submit_result": (
         "交付当前任务：result ≤60 字给人看，一句人话说清现在怎样了，"
@@ -436,6 +440,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
             "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
+            "notify_user_id": {
+                "type": "string",
+                "description": "要在群里 @ 到的同事 id（human_text 会作为一条新消息发给他），可选",
+            },
         },
         "required": ["detail"],
         "additionalProperties": False,
@@ -1004,6 +1012,23 @@ async def ask_human(
     return {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
 
 
+async def _notify_target(
+    session: AsyncSession, row: WorkTask, raw: Any, human: str
+) -> tuple[User, str] | None:
+    """update_task 的 notify_user_id：要在群里 @ 到的人和他的飞书 id；没填就没有。"""
+    if raw is None:
+        return None
+    if not is_lead(row) or row.parent_id is not None or not progress.group_root(row):
+        raise Invalid("notify_user_id 只有牵头的调度员在群里发起的顶层任务上能用")
+    if not human:
+        raise Invalid("notify_user_id 要和 human_text 一起给：发给他的就是那一句")
+    person = await _person(session, raw, "notify_user_id")
+    pid = await feishu_user_id(session, person.id)
+    if not pid:
+        raise Invalid(f"{name_of(person)}没有飞书身份，@ 不到他")
+    return person, pid
+
+
 async def update_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1020,7 +1045,8 @@ async def update_task(
             if not step or len(step) > TITLE_MAX:
                 raise Invalid(f"plan 第 {i + 1} 步要 1～{TITLE_MAX} 字")
             steps.append(step)
-    add_event(
+    notify = await _notify_target(session, row, args.get("notify_user_id"), human)
+    event = add_event(
         session,
         row,
         kind="progress",
@@ -1029,6 +1055,22 @@ async def update_task(
         human_text=human,
         detail={"detail": detail},
     )
+    if notify is not None:
+        # 卡片原地更新飞书不提醒人：有人在等的进展另发一条 @ 他，回复在最新那张进展卡下面。
+        whom, pid = notify
+        await session.flush()
+        card = await progress.current_card(session, row)
+        message_id = (card.payload or {}).get("_feishu_message_id") if card is not None else None
+        await outbox.add(
+            session,
+            bot_id=me.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=f"work-task:{row.id}:notify:{event.id}",
+            target={"chat_id": row.chat_id, **({"message_id": message_id} if message_id else {})},
+            payload={"markdown": human, "_mention_user_id": pid},
+        )
+        event.agent_detail = {**event.agent_detail, "notified": str(whom.id)}
     kind = args.get("goal_kind")
     if kind is not None:
         if not is_lead(row) or row.parent_id is not None:
