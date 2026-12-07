@@ -45,18 +45,20 @@ export const MENU: readonly MenuItem[] = [
 <script setup lang="ts">
 import AdminNav from './AdminNav.vue'
 import { computed, onMounted, ref, watch } from 'vue'
-import { Menu as MenuIcon, SwitchButton, Moon } from '@element-plus/icons-vue'
+import { Menu as MenuIcon, SwitchButton, Moon, Search } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { auth as authApi } from '@/api/admin'
 import { getLocale, setLocale, type Locale } from '@/i18n'
 import { DISPLAY_ZONES, displayZone, setDisplayZone } from '@/utils/displayZone'
+import { taskJumpOpen } from '@/utils/taskJump'
 import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
 const auth = useAuthStore(), router = useRouter(), route = useRoute()
 const locale = ref<Locale>(getLocale())
 const dark = ref(document.documentElement.classList.contains('dark'))
 const mobileOpen = ref(false)
+const shortcut = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘K' : 'Ctrl K'
 const deployment = ref<'standard' | 'quickstart'>('standard')
 onMounted(async () => {
   try {
@@ -103,6 +105,17 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
             @click="mobileOpen = true"
           /><span>{{ title }}</span>
         </div>
+        <button
+          type="button"
+          class="task-search"
+          data-test="task-search"
+          :aria-label="t('taskJump.title')"
+          @click="taskJumpOpen = true"
+        >
+          <el-icon><Search /></el-icon>
+          <span class="task-search-text">{{ t('taskJump.open') }}</span>
+          <kbd>{{ shortcut }}</kbd>
+        </button>
         <div class="controls">
           <el-select
             v-model="locale"
@@ -189,10 +202,15 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
 .controls, .breadcrumb { display: flex; gap: 12px; align-items: center; min-width: 0; }
 .controls .el-button { margin: 0; } .user-name { color: var(--cm-muted); font-size: 13px; }
 .breadcrumb { font-weight: 600; }
+.breadcrumb { flex-shrink: 0; }
+.task-search { display: flex; align-items: center; gap: 8px; flex: 0 1 320px; min-width: 0; height: 36px; margin: 0 auto; padding: 0 10px; border: 1px solid var(--cm-border); border-radius: 8px; background: var(--el-fill-color-light); color: var(--cm-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.task-search:hover, .task-search:focus-visible { border-color: var(--el-color-primary); }
+.task-search-text { flex: 1; min-width: 0; overflow: hidden; text-align: left; white-space: nowrap; text-overflow: ellipsis; }
+.task-search kbd { padding: 1px 6px; border: 1px solid var(--cm-border); border-radius: 4px; background: var(--cm-surface); font: inherit; font-size: 11px; white-space: nowrap; }
 .mobile-toggle { display: none; }
 .skip-link { position: fixed; top: -100px; left: 16px; z-index: 3000; padding: 10px 18px; background: var(--cm-surface); }.skip-link:focus { top: 10px; }
 @media(max-width:1023px) { .desktop-nav { display: none; } .mobile-toggle { display: inline-flex; } .header { padding: 0 20px; } }
-@media(max-width:600px) { .header { padding: 0 12px; height: 64px; } .controls { gap: 6px; } .user-name, .breadcrumb > span { display: none; } }
+@media(max-width:600px) { .header { padding: 0 12px; height: 64px; } .controls { gap: 6px; } .user-name, .breadcrumb > span, .task-search-text, .task-search kbd { display: none; } .task-search { flex: 0 0 auto; margin: 0 0 0 auto; } }
 </style>
 <style>
 /* 抽屉挂在 body 下，宽度、留白跟电脑端侧栏一致（窄屏下通用抽屉会撑到 640px，导航不跟着变）。 */
