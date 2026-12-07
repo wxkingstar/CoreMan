@@ -126,6 +126,7 @@ PHASES = (
     ("cleanup", "清"),
     ("extract", "抽"),
     ("compile", "编"),
+    ("recheck", "核"),
     ("tidy", "整"),
 )
 
