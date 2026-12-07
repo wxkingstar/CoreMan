@@ -979,3 +979,108 @@ async def test_a_step_a_person_took_over_waits_on_that_person(db_session):
     text, kind = await progress._line(db_session, child, [], datetime.now(UTC))
     assert kind == "waiting_human"
     assert text.startswith("🟡 **alice** 处理中：开通测试权限 · ")
+
+
+async def test_the_dispatcher_ticks_or_rewrites_what_is_left_when_someone_says_so(db_session):
+    """办完后留给人的事：有人在群里说办了或只免掉一部分，调度员按他的话勾掉或改写，卡跟着变。"""
+    from coreman.core.chat import dispatch
+    from coreman.core.work_tasks import markdown, tools
+
+    lead, helper, alice, root = await _setup(db_session)
+    lead.group_role = "dispatcher"
+    bob = await _person(db_session, "bob")
+    left = ["alice 看一眼线上配色", "bob 给正式库开读取授权，并等 PR #12 合并"]
+    made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "改配色"))
+    await _tool(db_session, root, lead, "wait_for", {})
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    await _finish(db_session, child, "配色已改")
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "submit_result",
+        {
+            "result": "已上线",
+            "output": "全文",
+            "digest": "记要",
+            "report": "完整汇报",
+            "followups": left,
+        },
+    )
+    root.status, root.waiting_on, root.summary = "done", None, "已上线"
+    await progress.refresh(db_session, root, base_url=BASE)
+    await db_session.commit()
+
+    listed = {t["name"] for t in tools.definitions(dispatcher=True, chat=True)}
+    assert tools.FOLLOWUP_TOOL in listed
+    assert tools.FOLLOWUP_TOOL not in {t["name"] for t in tools.definitions(dispatcher=True)}
+    assert tools.FOLLOWUP_TOOL not in {t["name"] for t in tools.definitions(chat=True)}
+
+    def cap(kind: str = "chat") -> tools.Capability:
+        return tools.Capability(task_id=1, bot_id=lead.id, actor_id=bob.id, kind=kind)
+
+    async def call(args: dict, *, bot: Bot = lead, kind: str = "chat") -> dict:
+        out = await tools.invoke(
+            db_session, cap(kind), bot, tools.FOLLOWUP_TOOL, args, base_url=BASE
+        )
+        await db_session.commit()
+        return out
+
+    # 这一轮的任务列表里带着序号，调度员不用另查；有人直接对它说话时才提醒它记。
+    todo = {root.code: [(1, left[0]), (2, left[1])]}
+    told = dispatch.note([], [], [root], {}, mentioned=True, followups=todo)
+    assert f"  - 还要人处理 2：{left[1]}" in told and "update_followup" in told
+    assert "update_followup" not in dispatch.note([], [], [root], {}, followups=todo)
+
+    # 只免掉了一部分：改成剩下要办的，仍算没办。
+    rewritten = await call(
+        {"code": root.code, "number": 2, "action": "rewrite", "text": "等 PR #12 合并"}
+    )
+    assert rewritten.get("ok"), rewritten
+    assert rewritten["followups"][1] == {
+        "number": 2,
+        "text": "等 PR #12 合并",
+        "done": False,
+    }
+    assert await progress.followups(db_session, root) == [left[0], "等 PR #12 合并"]
+    # 整条办了：勾掉，记下是按谁的话记的。
+    assert (await call({"code": root.code, "number": 1, "action": "done"}))["ok"]
+    seen = (await view.detail(db_session, root, alice))["overview"]["followups"]
+    assert [(f["text"], f["done"], f["by"]) for f in seen] == [
+        (left[0], True, "bob"),
+        ("等 PR #12 合并", False, "bob"),
+    ]
+    events = await db_session.scalars(
+        select(WorkTaskEvent)
+        .where(WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "followup")
+        .order_by(WorkTaskEvent.id)
+    )
+    assert [e.human_text for e in events] == [
+        "调度员按bob说的改成：等 PR #12 合并",
+        f"调度员按bob说的记为办了：{left[0]}",
+    ]
+    final = next(
+        i for i in reversed(await _progress_items(db_session, root)) if "card" in i.payload
+    )
+    assert "**还要人处理**\n- 等 PR #12 合并" in _blocks(final)
+    assert _subtitle(final).startswith("已完成，还有 1 件事要人处理")
+    text = markdown.render(await view.detail(db_session, root, None))
+    assert f"1. [办了] {left[0]}\n2. [没办] 等 PR #12 合并" in text
+
+    # 序号不对、已经勾掉的：带回现在的清单让它改；别人的事、不是对话回合、不是调度员都不行。
+    missing = await call({"code": root.code, "number": 3, "action": "done"})
+    assert missing["error"] == "invalid_arguments" and len(missing["followups"]) == 2
+    again = await call({"code": root.code, "number": 1, "action": "done"})
+    assert again["error"] == "invalid_arguments"
+    empty = await call({"code": root.code, "number": 2, "action": "rewrite"})
+    assert empty["error"] == "invalid_arguments"
+    assert (await call({"code": root.code, "number": 2, "action": "done"}, kind="cron"))[
+        "error"
+    ] == "not_chat"
+    helper.group_role = "dispatcher"
+    other = await call({"code": root.code, "number": 2, "action": "done"}, bot=helper)
+    assert other["error"] == "invalid_arguments" and "不是你" in other["message"]
+    lead.group_role = "member"
+    refused = await call({"code": root.code, "number": 2, "action": "done"})
+    assert refused["error"] == "not_dispatcher"
+    assert await progress.followups(db_session, root) == ["等 PR #12 合并"]

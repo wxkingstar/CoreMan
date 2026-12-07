@@ -1435,6 +1435,64 @@ async def test_messages_in_a_task_group_go_straight_to_its_lead(db_engine, db_se
     # 没有分诊回合，只有它牵头那件事的一轮，补充的原话带进去。
     assert [c.session_key for c in chats] == [f"work:{goal.code}"]
     assert "先把人拉进群" in chats[0].payload["work_note"]
+    # 没人 @ 它：只听不说，这一轮照样交给它安排，但回复不发到群里。
+    assert chats[0].payload["work_silent"] is True and decision.dispatch["silent"] is True
+
+
+async def _own_task_group(db_session, bot):
+    """调度员自己建的任务群，里面有它牵头、还没结束的一件事。"""
+    from coreman.core.db.models import WorkTaskEvent
+
+    bot.platform = "feishu"
+    goal = await _led_goal(db_session, bot, status="waiting", waiting_on={"kind": "queue"})
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=goal.id,
+            kind="comment",
+            actor_type="human",
+            human_text="建了任务群",
+            agent_detail={"chat_id": CHAT},
+        )
+    )
+    await db_session.commit()
+    return goal
+
+
+@pytest.mark.parametrize("mode", ["on", "shadow"])
+async def test_mentioning_the_dispatcher_in_its_task_group_reaches_the_task_and_gets_a_reply(
+    db_engine, db_session, monkeypatch, mode
+):
+    """任务群里 @ 调度员：话进它牵头的那件事、它在群里回；试运行时也一样，不走普通对话。"""
+
+    async def human_count(bot, chat_id, cipher):
+        return 5
+
+    monkeypatch.setattr(dispatch, "human_count", human_count)
+    bot = await dispatcher_bot(db_session, mode)
+    goal = await _own_task_group(db_session, bot)
+    # 交给了调度：不排普通对话的那一轮。
+    assert await say(db_session, bot, "om1", "这五个问题帮我查一下", mentions_bot=True) is None
+    (observe,) = await tasks_of(db_session, bot, "group_observe")
+    assert observe.payload["mentioned"] is True
+    await quiet_down(db_session, bot)
+    await run_observe(db_engine, db_session, observe, FakeDecider(0.0))
+    decision = await db_session.scalar(select(GroupObserveDecision))
+    assert decision.outcome == "task_group", (decision.outcome, decision.dispatch)
+    (chat,) = await tasks_of(db_session, bot, "chat")
+    assert chat.session_key == f"work:{goal.code}"
+    assert "这五个问题帮我查一下" in chat.payload["work_note"]
+    assert "work_silent" not in chat.payload
+
+
+async def test_a_shadow_dispatcher_outside_its_task_groups_dispatches_mentions_too(
+    db_session,
+):
+    """旁听的调度员在别的群被 @：同样交给调度，不走普通对话（那里它派不了活）。"""
+    bot = await dispatcher_bot(db_session, "shadow")
+    turn = await say(db_session, bot, "om1", "帮我看下这个", mentions_bot=True)
+    assert turn is None and await tasks_of(db_session, bot, "chat") == []
+    (observe,) = await tasks_of(db_session, bot, "group_observe")
+    assert observe.payload["mentioned"] is True
 
 
 async def test_others_talking_in_a_pinned_task_group_make_a_discussion_turn(

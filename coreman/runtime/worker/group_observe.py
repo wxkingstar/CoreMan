@@ -29,7 +29,6 @@ from coreman.core.chat import decider as decider_mod
 from coreman.core.chat import dispatch, group_observe
 from coreman.core.config import get_settings
 from coreman.core.db.models import (
-    WORK_TASK_OPEN,
     Bot,
     GroupObserveDecision,
     GroupObserveState,
@@ -178,11 +177,14 @@ class GroupObserveHandler:
             async with ctx.session_factory() as session:
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "nothing_new"})
             return
-        if dispatcher and group_observe.dispatch_live(mode, mentioned=mentioned):
+        if dispatcher and (mode == "on" or mentioned):
             # 调度员自己建的任务群：一个群一件事，人说的话直接补充给它牵头的那件事，
             # 不再先跑一轮分诊（省一次模型调用，也不再回一句「收到，记进 T-x 了」）。
+            # 没人 @ 它的话只听不说：照样记进任务、交给它安排，但不在群里回话（单人群除外）。
             async with ctx.session_factory() as session:
-                if await self._to_task_group(session, ctx, bot, chat_id, event_id, mode, lines):
+                if await self._to_task_group(
+                    session, ctx, bot, chat_id, event_id, mode, lines, speak=mentioned or solo
+                ):
                     return
         payload: dict[str, Any] = {
             "bot": {"name": bot.name, "role": _role(bot)},
@@ -494,6 +496,8 @@ class GroupObserveHandler:
         event_id: int,
         mode: str,
         lines: list[group_observe.Line],
+        *,
+        speak: bool,
     ) -> bool:
         heard = [
             line
@@ -502,22 +506,10 @@ class GroupObserveHandler:
         ]
         if not heard:
             return False
-        leads = list(
-            await session.scalars(
-                select(WorkTask)
-                .where(
-                    WorkTask.chat_id == chat_id,
-                    WorkTask.parent_id.is_(None),
-                    WorkTask.dispatcher_bot_id == bot.id,
-                    WorkTask.assignee_bot_id == bot.id,
-                    WorkTask.status.in_(WORK_TASK_OPEN),
-                )
-                .limit(2)
-            )
-        )
-        if len(leads) != 1 or not await group_manage.own_group(session, leads[0], bot):
+        lead = await group_manage.group_lead(session, bot, chat_id)
+        if lead is None:
             return False
-        lead, anchor = leads[0], heard[-1]
+        anchor = heard[-1]
         inbound = await session.get(InboundEvent, anchor.event_id)
         pid = str(inbound.sender_platform_user_id or "") if inbound is not None else ""
         speaker = (
@@ -558,11 +550,13 @@ class GroupObserveHandler:
             requester_pid=pid,
             base_url=ctx.public_base_url,
             discussion=discussion,
+            silent=not speak,
         )
         row.dispatch = {
             "plan": {"action": "append", "task_code": lead.code, "note": note},
             "codes": codes,
             "shortcut": "task_group",
+            **({} if speak else {"silent": True}),
         }
         await self._finish(session, ctx, "succeeded", None, {"task_group": lead.code})
         return True
