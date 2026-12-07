@@ -203,7 +203,7 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
 .controls .el-button { margin: 0; } .user-name { color: var(--cm-muted); font-size: 13px; }
 .breadcrumb { font-weight: 600; }
 .breadcrumb { flex-shrink: 0; }
-.task-search { display: flex; align-items: center; gap: 8px; flex: 0 1 320px; min-width: 0; height: 36px; margin: 0 auto; padding: 0 10px; border: 1px solid var(--cm-border); border-radius: 8px; background: var(--el-fill-color-light); color: var(--cm-muted); font: inherit; font-size: 13px; cursor: pointer; }
+.task-search { display: flex; align-items: center; gap: 8px; flex: 0 1 320px; min-width: 0; height: var(--cm-control-height); margin: 0 0 0 auto; padding: 0 10px; border: 1px solid var(--cm-border); border-radius: 8px; background: var(--el-fill-color-light); color: var(--cm-muted); font: inherit; font-size: 13px; cursor: pointer; }
 .task-search:hover, .task-search:focus-visible { border-color: var(--el-color-primary); }
 .task-search-text { flex: 1; min-width: 0; overflow: hidden; text-align: left; white-space: nowrap; text-overflow: ellipsis; }
 .task-search kbd { padding: 1px 6px; border: 1px solid var(--cm-border); border-radius: 4px; background: var(--cm-surface); font: inherit; font-size: 11px; white-space: nowrap; }
