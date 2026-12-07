@@ -216,9 +216,10 @@ async def _discussion(db_session, row, speaker, speakers):
 async def test_someone_else_speaking_makes_a_discussion_turn(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """技术负责人 bob 固定：alice 在群里说话不换代表人，交给调度员的是一轮讨论汇总。"""
+    """技术负责人 bob 固定：两位负责人之外的 alice 说话不换代表人，交给调度员的是一轮讨论汇总。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     row.status, row.waiting_on = "in_progress", None
+    row.owners = {**row.owners, "requirement": {"id": str(uuid.uuid4()), "name": "carol"}}
     await db_session.commit()
     await dispatch.record(
         db_session,
@@ -253,6 +254,54 @@ async def test_someone_else_speaking_makes_a_discussion_turn(
 
     resolved = await work.resolve(db_session, SimpleNamespace(task=queued, turn_notes=[]))
     assert resolved is not None and resolved[0].speaker.user_id == alice.id
+
+
+async def test_the_requirement_owner_speaking_goes_straight_to_the_lead(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人 alice 在群里说话：不走讨论汇总、不出确认卡，这一轮以她的身份做，代表人不变。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+    assert row.owners["requirement"]["id"] == str(alice.id)
+    assert dispatch.speaks_directly(row, alice.id) and not dispatch.speaks_directly(row, bob.id)
+    await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="append", task_code=row.code, note="alice：图标改成选填"),
+        dispatcher=lead,
+        chat_id=row.chat_id,
+        event_id=turn.inbound_event_id,
+        requester_id=alice.id,
+        requester_name="alice",
+        staff=[],
+        decision_id=None,
+        chat_task_id=turn.id,
+        live=True,
+        requester_pid="ou_alice",
+    )
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert row.principal_user_id == bob.id and row.principal_pinned
+    queued = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}",
+            Task.payload["work_trigger"].astext == "dispatch",
+        )
+    )
+    assert "work_mode" not in queued.payload
+    assert queued.payload["work_triggered_by"] == {"act_as": str(alice.id), "act_as_name": "alice"}
+
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat import work
+
+    ctx = SimpleNamespace(task=queued, turn_notes=[])
+    resolved = await work.resolve(db_session, ctx)
+    assert resolved is not None and resolved[0].speaker.user_id == alice.id
+    # 没有被改成讨论汇总：这一轮能照常派活、问人。
+    assert not work.discussing(ctx)
+    row = await _fresh(db_session, row)
+    assert "没交出去" not in str((row.waiting_on or {}).get("human_text") or "")
 
 
 async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(

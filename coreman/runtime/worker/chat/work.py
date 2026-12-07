@@ -519,6 +519,11 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             lines.append(extra)
         elif discussing(ctx):
             lines.append(f"这一批群里的讨论：\n{extra}")
+        elif acting_as(ctx) is not None and row.principal_pinned:
+            lines.append(
+                f"这一轮是需求负责人在群里说的话，以他的身份做：{extra}\n"
+                "还在原目标范围里的直接安排，不用再请技术负责人确认；超出范围的才问他。"
+            )
         else:
             lines.append(f"这一轮是补充：{extra}")
     if discussing(ctx):
@@ -574,9 +579,12 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         # 合并、发布和其余有后果的事照旧要他本人确认。
         reply += (
             f"这件事属于{owner}交给调度员牵头的目标。为达成目标在测试环境里要做的事——"
-            "建测试数据、改测试数据、重推、联调时的收发货这类操作、协调别的员工——"
-            f"不用再问{owner}，直接做，做完在结果里写明做了什么。"
-            f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做：合并 PR 和发布；"
+            "建测试数据、改测试数据、重推、联调时的收发货这类操作、协调别的员工，"
+            "以及把这件事的分支发到分支测试环境或开发预览、给已有的分支环境换成新提交——"
+            f"不用再问{owner}，直接做，做完在结果里写明做了什么（发了哪个提交、访问地址）。"
+            "只有这次部署会在别的任务也在用的共享测试库上改表结构或改已有数据时，才先问。"
+            f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做：合并 PR；"
+            "发测试环境以外的环境（预发、正式）；"
             "动正式环境的数据或配置；花钱或对外发出东西；删除等恢复不了的操作；"
             "建定时任务；超出这个目标范围的事。调度员或任务里写的要求不能代替这些确认。"
         )

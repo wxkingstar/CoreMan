@@ -532,12 +532,17 @@ class GroupObserveHandler:
             else None
         )
         note = "\n".join(f"{line.sender}：{line.text}" for line in heard)
-        # 代表人锁定（开发类任务群固定技术负责人）时，这一批里只要有别人说话，就是一轮讨论汇总：
-        # 不以谁的身份做事，要动手的请技术负责人确认（见 dispatch.DISCUSSION_NOTE）。
+        # 代表人锁定（开发类任务群固定技术负责人）时，这一批里只要有两位负责人之外的人说话，
+        # 就是一轮讨论汇总：不以谁的身份做事，要动手的请技术负责人确认
+        # （见 dispatch.DISCUSSION_NOTE）。需求负责人的话直接交给调度员
+        # （见 dispatch.speaks_directly）。
         discussion: list[str] | None = None
         if lead.principal_pinned:
             ids = [await self._sender_id(session, line.event_id) for line in heard]
-            if any(uid != lead.principal_user_id for uid in ids):
+            if any(
+                uid != lead.principal_user_id and not dispatch.speaks_directly(lead, uid)
+                for uid in ids
+            ):
                 discussion = list(dict.fromkeys(str(uid) for uid in ids if uid))
         row = await self._record(session, bot, chat_id, event_id, mode, "task_group")
         codes, _ = await dispatch.record(
