@@ -16,6 +16,7 @@ from coreman.api.errors import install_error_handlers
 from coreman.api.routers import (
     alert_settings,
     announcements,
+    approval_callback,
     audit_logs,
     auth,
     auth_feishu,
@@ -161,6 +162,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(systems_catalog.router)
     app.include_router(cloud_proxy.router)
     app.include_router(tower_callback.router)
+    app.include_router(approval_callback.router)
     app.include_router(github_webhook.router)
     app.include_router(feishu_link_preview.router)
     app.include_router(feishu_open.router)

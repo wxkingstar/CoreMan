@@ -515,7 +515,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             )
         elif trigger == "comment":
             lines.append(f"这一轮是代表人看过后补充的话，按它接着做：{extra}")
-        elif trigger in ("patrol", "quota", "retry", "runtime", "credential"):
+        elif trigger in ("patrol", "quota", "retry", "runtime", "credential", "approval"):
             lines.append(extra)
         elif discussing(ctx):
             lines.append(f"这一批群里的讨论：\n{extra}")
@@ -738,6 +738,8 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         return f"⏳ 进行中 · 在等{'、'.join(names)}{count}，有结果我接着安排"
     if row.status == "waiting" and waiting.get("kind") == "ci":
         return "⏳ 进行中 · 在等 CI 结果，跑完我接着做"
+    if service.waiting_approval(row):
+        return f"⏳ 进行中 · {waiting.get('human_text') or '在等审批'}，批了我接着做"
     return "⏳ 进行中"
 
 
@@ -992,8 +994,13 @@ async def settle_turn(
     # 编号按要求写成了任务页链接：判断开头和记成一句话时都只看编号。
     first = _LINKED.sub(r"\1", first)
     now = datetime.now(UTC)
-    if flow.waiting_for_children(row) or (row.waiting_on or {}).get("kind") in ("queue", "ci"):
+    if flow.waiting_for_children(row) or (row.waiting_on or {}).get("kind") in (
+        "queue",
+        "ci",
+        service.APPROVAL,
+    ):
         # 这一轮派出了子任务或问了人：任务在等结果，有结果时平台交回它接着做。
+        # 在等审批的也一样：平台到点叫它复查。
         # 或者这一轮还没结束，平台已经排了下一轮（子任务都有结果了、被退回、有人补充）：
         # 以下一轮为准，这一轮不改任务。
         if run is not None:

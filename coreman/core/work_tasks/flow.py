@@ -99,7 +99,10 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         .where(
             WorkTaskEvent.work_task_id == child.id,
             # ship：合并卡、发布卡点了同意后平台合并、发布的结果（见 ship）。
-            WorkTaskEvent.kind.in_(("answer", "done", "delivered", "submitted", "failed", "ship")),
+            # need_confirm：停下等确认的那一轮也带回复，不然交回的是更早一轮的旧细节。
+            WorkTaskEvent.kind.in_(
+                ("answer", "done", "delivered", "submitted", "failed", "need_confirm", "ship")
+            ),
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)

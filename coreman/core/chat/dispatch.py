@@ -294,8 +294,13 @@ LEAD_NOTE = (
     "他确认后平台交回你、以他的身份推进。你问的人答复后，平台以答复人的身份交回你。\n"
     "- 这件事有群时，所有沟通都在群里，不私聊：要问的人、要派活的同事和 AI 员工不在群里，"
     "先用 add_to_group 拉进群再问、再派。只差某人在 Tower 等审批系统里点确认、而审批系统已经"
-    "通知了他（如发布门禁推了确认卡）时，不拉他进群、也不用 ask_human 再问：让执行员工等审批结果，"
-    "批了接着做，用 update_task 写明在等谁确认；被拒了再按理由处理。\n"
+    "通知了他（如发布门禁推了确认卡）时，不拉他进群、也不用 ask_human 再问：让执行员工等审批结果"
+    "（它用 wait_for_approval 登记，审批有结果时平台叫它实时复查，批了接着做），你 wait_for 等它，"
+    "用 update_task 写明在等谁确认；被拒了再按理由处理。等审批不要自己写 wake_at 定到几小时"
+    "以后再看。\n"
+    "- 审批、发布、检查这类会变的状态，只说这一轮查到的，并写明是几点查的；有人问进展、"
+    "手里的状态不是刚查的，先让执行员工实时查（它停了就 restart_task），不要把上次的结果当成"
+    "现状回复，也不要同一个旧状态连着回几遍。\n"
     "- 群是你建的，你就是这个群的管家：开工时用 set_announcement 写好群公告并置顶，"
     "公告至少写明：目标、类型（操作类/开发类）、需求负责人、技术负责人、分工、验收标准；"
     "计划或分工变了就重写。做决策（找谁拍板、问谁）以群公告为准；有人说公告写得不对，就核实后改。"
@@ -966,6 +971,12 @@ async def record(
                         if requester_id
                         else [],
                     )
+                    # wakeups 经 execute 引用本模块。
+                    from coreman.core.work_tasks import wakeups
+
+                    asked = await wakeups.asked_note(session, target.id, datetime.now(UTC))
+                    if asked:
+                        note += "\n\n" + asked
                 await hand_off(
                     session,
                     target,
@@ -1019,7 +1030,7 @@ async def record(
                     base_url=base_url,
                 )
     elif plan.action == "status" and live:
-        line = await board.text(session, chat_id, base_url)
+        line = await board.text(session, chat_id, base_url, recheck=True)
     elif plan.action == "clarify" and live:
         line = plan.question
     elif plan.action == "reply" and live:

@@ -159,6 +159,11 @@ Ending a turn: do exactly one of these.
   "<code> 待确认：" plus exactly what you will do. This turn's context may say which actions
   need no confirmation (for example work inside a test environment that belongs to a goal a
   dispatcher is leading) and which always do; follow it exactly.
+- Waiting for someone to approve in an approval system (an access request, a release gate, a
+  change order) and the result has not come within this turn: call wait_for_approval and end the
+  turn, passing the request's id as ref when the approval system gave one. The platform gives
+  you another turn when the result arrives, and periodically, to check the live result. Do not
+  report stuck for this, and never report an approval state without checking it in that turn.
 - Stuck: call report_stuck, then make the first line "<code> 卡住了：" plus where it is stuck
   and who must do what. Do not submit. The task goes into a person's hands: if you know exactly
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
@@ -286,6 +291,14 @@ DESCRIPTIONS = {
         "还有没结果的子任务时一起等，哪个先有结果先交回你；子任务先交回时 CI 的等待随之结束，"
         "要接着等就再调一次。"
     ),
+    "wait_for_approval": (
+        f"等别人在审批系统里审批（权限申请、发布门禁、变更单这类）：what ≤{LINE_MAX} 字写在等谁"
+        "在哪里批什么（如「等张三在审批系统批发布权限申请」）；ref 填审批系统给的申请编号"
+        "（有就一定填：审批有结果时平台靠它立刻叫你）。这一轮里等不到结果时调用，"
+        "然后结束这一轮，不要在这一轮里 sleep 或反复查：审批有结果、有人问进展时平台叫你实时"
+        "复查，另外每隔一段也会叫一次；批了你接着做，没批再调一次接着等。"
+        "这不算卡住，上级不会被打扰；被拒了、申请失效了或审批人不对，才用 report_stuck。"
+    ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
         "只用于这一轮已经结束、却没交付的子任务；正在跑的不能重启。"
@@ -355,8 +368,8 @@ DESCRIPTIONS = {
         "人的 id 用 find_assignees 带 query 查，不要猜。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
-        "不算卡住：照仓库约定在后台等审批结果，批了接着做，用 update_task 写明在等谁确认；"
-        "被拒了，或等了很久没人处理，再用它。"
+        "不算卡住：这一轮里等得到就等，等不到用 wait_for_approval 登记后结束这一轮，"
+        "平台定时叫你复查，批了接着做；被拒了、申请失效了或审批人不对，再用它。"
     ),
 }
 _STR = {"type": "string"}
@@ -461,6 +474,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
             "wake_at": _STR,
         },
+        "additionalProperties": False,
+    },
+    "wait_for_approval": {
+        "type": "object",
+        "properties": {"what": _STR, "ref": _STR},
+        "required": ["what"],
         "additionalProperties": False,
     },
     "record_stage": {
@@ -1271,6 +1290,32 @@ def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
     return at.astimezone(UTC)
 
 
+async def wait_for_approval(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    what = _text(args, "what", LINE_MAX, "在等谁批什么")
+    from coreman.core.work_tasks import wakeups
+
+    ref = _text(args, "ref", wakeups.REF_MAX, "申请编号", required=False)
+    from coreman.core.work_tasks.flow import settled
+
+    children = await session.scalars(
+        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+    )
+    if any(not settled(c) for c in children):
+        raise Invalid("还有子任务或问题没结果：用 wait_for 等它们，等审批的事写在 update_task 里")
+    next_at = await wakeups.wait_approval(
+        session, row, what=what, bot_id=me.id, now=task_now(), ref=ref
+    )
+    return {
+        "ok": True,
+        "next": (
+            "结束这一轮，回复一句在等谁批什么；审批有结果或有人问进展时平台叫你复查，"
+            f"最晚 {next_at.astimezone(WAKE_ZONE):%H:%M}（北京时间）"
+        ),
+    }
+
+
 async def wait_for_ci(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1744,6 +1789,10 @@ async def invoke(
                 return await _manage(session, row, me, name, args, cipher)
             if name == "wait_for":
                 waited = await wait_for(session, row, me, args)
+                await progress.refresh(session, row, base_url=base_url)
+                return waited
+            if name == "wait_for_approval":
+                waited = await wait_for_approval(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
             if name == "wait_for_ci":

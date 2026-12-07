@@ -243,3 +243,89 @@ async def test_resume_that_cannot_start_falls_back_to_waiting_for_a_person(db_se
         )
     )
     assert failed is not None
+
+
+async def _await_approval(db_session, bot, row, what="等张三在审批系统批发布权限申请", ref=""):
+    """员工这一轮用 wait_for_approval 登记后结束。"""
+    from coreman.core.work_tasks import agent_tools
+
+    turn = await _turn(db_session, row)
+    args = {"what": what, **({"ref": ref} if ref else {})}
+    result = await agent_tools.wait_for_approval(db_session, row, bot, args)
+    assert result["ok"]
+    await _settle(db_session, row, bot, turn, "在等张三审批", status="success")
+    return await _fresh(db_session, row)
+
+
+async def test_waiting_for_approval_is_rechecked_on_a_schedule(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row, ref="#321")
+    approval = row.waiting_on["approval"]
+    assert row.status == "waiting" and row.waiting_on["kind"] == "approval"
+    assert "张三" in row.waiting_on["human_text"]
+    # 不算有了结果：上级不会被叫醒；人补了话照样能叫它。
+    assert not flow.settled(row)
+    since = datetime.fromisoformat(approval["since"])
+    at = datetime.fromisoformat(approval["next_at"])
+    assert at - since == wakeups.APPROVAL_EVERY
+
+    assert await wakeups.tick(db_session, at - timedelta(seconds=30)) == 0
+    assert await wakeups.tick(db_session, at + timedelta(seconds=30)) == 1
+    await db_session.commit()
+    (queued,) = await _queued(db_session, row)
+    assert queued.payload["work_trigger"] == "approval"
+    assert "实时查" in queued.payload["work_note"]
+
+    # 复查那一轮还没批、接着等：等了多久接着上一次算，没再给编号的沿用上一次的。
+    row = await _await_approval(db_session, bot, await _fresh(db_session, row))
+    assert datetime.fromisoformat(row.waiting_on["approval"]["since"]) == since
+    assert row.waiting_on["approval"]["ref"] == "#321"
+
+
+async def test_asking_about_progress_rechecks_the_approval_right_away(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row)
+    checked = datetime.fromisoformat(row.waiting_on["approval"]["checked_at"])
+    # 刚查过：连着问不会连着叫。
+    soon = checked + timedelta(minutes=1)
+    assert await wakeups.asked_note(db_session, row.id, soon)
+    assert await wakeups.tick(db_session, soon) == 0
+    later = checked + timedelta(minutes=3)
+    note = await wakeups.asked_note(db_session, row.id, later)
+    assert row.code in note and "上次查看" in note and "不要把它说成现状" in note
+    assert await wakeups.tick(db_session, later) == 1
+
+
+async def test_approval_wait_stops_for_a_person_after_a_day(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row)
+    now = datetime.now(UTC)
+    approval = {
+        **row.waiting_on["approval"],
+        "since": (now - timedelta(hours=25)).isoformat(),
+        "next_at": now.isoformat(),
+    }
+    row.waiting_on = {**row.waiting_on, "approval": approval}
+    await db_session.commit()
+    assert await wakeups.tick(db_session, now + timedelta(seconds=1)) == 0
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["kind"] == "human" and "满一天" in row.waiting_on["human_text"]
+
+
+async def test_result_handed_to_the_lead_carries_the_latest_turn(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    for kind, reply in (("failed", "还在等审批"), ("need_confirm", "发布成功")):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=row.id,
+                kind=kind,
+                actor_type="bot",
+                actor_id=str(bot.id),
+                human_text=reply,
+                agent_detail={"status": "success", "reply": reply},
+            )
+        )
+        await db_session.flush()
+    text = await flow._child_result(db_session, row)
+    assert "发布成功" in text and "还在等审批" not in text

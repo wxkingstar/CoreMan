@@ -192,6 +192,11 @@ class Settings(BaseSettings):
     # GitHub webhook（POST /api/github/webhook）的签名密钥：配了才收事件（CI 结果叫醒等它的任务、
     # PR 合并立即记阶段、批准合并、发布结果）；没配时接口关闭，照旧靠上面的令牌轮询。
     github_webhook_secret: SecretStr | None = Field(default=None, alias="GITHUB_WEBHOOK_SECRET")
+    # 审批结果回调（POST /api/integrations/approvals/callback）的签名密钥：配了才收；审批系统在
+    # 申请有结果时调用，等这张申请的任务立刻复查。没配时接口关闭，只靠定时复查。
+    approval_callback_secret: SecretStr | None = Field(
+        default=None, alias="APPROVAL_CALLBACK_SECRET"
+    )
     # 哪些 workflow 是发布：仓库（owner/name，"*" 为所有仓库）→ {环境名: workflow 名的通配}，
     # JSON 对象，如 {"*": {"test": "deploy-test*", "prod": "release*"}}；仓库自己的优先于 "*"。
     github_deploy_workflows: dict[str, dict[str, str]] = Field(
