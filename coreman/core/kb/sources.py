@@ -96,6 +96,8 @@ class Collected:
     notes: dict[str, int] = field(default_factory=dict)
     # 这类来源还有没收进来的材料（到了这次的上限）。
     more: bool = False
+    # 有架构现状文档的员工：标识 →（名字，全文）。不论这次有没有变化都给，复核按内容哈希判断。
+    arch_docs: dict[str, tuple[str, str]] = field(default_factory=dict)
 
     def note(self, name: str, count: int = 1) -> None:
         if count:
@@ -203,6 +205,8 @@ async def rules(
             log.warning("kb_rules_unreadable", bot_key=bot.bot_key, reason=str(exc) or "timeout")
             continue
         files = dict(found.files)
+        if rules_backup.ARCH_DOC in files:
+            out.arch_docs[bot.bot_key] = (bot.name, files[rules_backup.ARCH_DOC])
         if "AGENTS.md" in files:
             # 两份都是文件时内容通常相同，只读正本。
             files.pop("CLAUDE.md", None)
