@@ -28,9 +28,10 @@ export function providerIcon(provider: string): string {
 }
 
 /**
- * 节点明确报告没装或没登录这种 AI 的实例不出现在可选列表里；员工当前所在的那台照常列出。
- * 与后端 `coreman/core/relay/labels.py::signed_in` 同一条规则，改动要同步。
+ * 用不了的实例不出现在可选列表里，免得干扰选择：未启用、未安装、未登录、状态未知、主目录修改未生效、节点离线、
+ * 登录失效（本地凭据还在但推理检查被拒）。员工当前所在的那台照常列出。
+ * 比后端 `coreman/core/relay/labels.py::signed_in`（只排除没装、没登录）更严，两边各管各的列表。
  */
-export function selectableRelays<T extends { id: string; unavailable_reason?: string | null }>(rows: T[], currentId?: string | null): T[] {
-  return rows.filter(r => r.id === currentId || !['not_installed', 'login_required'].includes(r.unavailable_reason ?? ''))
+export function selectableRelays<T extends { id: string; unavailable_reason?: string | null; runtime_online?: boolean; health_status?: string }>(rows: T[], currentId?: string | null): T[] {
+  return rows.filter(r => r.id === currentId || (r.unavailable_reason === null && r.runtime_online !== false && r.health_status !== 'auth_fail'))
 }

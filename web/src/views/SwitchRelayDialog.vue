@@ -9,7 +9,7 @@ import { bots, relays } from '@/api/admin'
 import type { BotOut, RelayOut, SwitchJobOut, SwitchRelayOut } from '@/api/types'
 import QuotaBar from '@/components/QuotaBar.vue'
 import { pctNum } from '@/utils/format'
-import { backendOf, providerIcon, providerLabel } from '@/utils/models'
+import { backendOf, providerIcon, providerLabel, selectableRelays } from '@/utils/models'
 
 const props = defineProps<{ bot: BotOut; visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean]; switched: [SwitchRelayOut] }>()
@@ -89,9 +89,6 @@ const unchanged = computed(() => targetId.value === props.bot.relay_server_id &&
 const backendChanged = computed(() => !!target.value && !!model.value && backendOf(model.value) !== props.bot.backend)
 // 未安装或未登录的后端采不到额度，库里留着的是旧值，不展示。
 const hasQuota = (row: RelayOut) => !['not_installed', 'login_required'].includes(row.unavailable_reason ?? '')
-/** 切过去用不了的不列出来，免得干扰选择：未启用、未安装、未登录、状态未知、主目录修改未生效、节点离线、
- * 登录失效（本地凭据还在但推理检查被拒）。员工当前所在的那台照常列出。 */
-const usable = (row: RelayOut) => row.unavailable_reason === null && row.runtime_online !== false && row.health_status !== 'auth_fail'
 /** 快捷筛选：只看 5 小时与 7 天用量都低于 70% 的（没采到的窗口不算超）。当前和已选中的那台始终列出。 */
 const onlyAmple = ref(false)
 const AMPLE_PCT = 70
@@ -214,7 +211,7 @@ async function confirm(): Promise<void> {
 onMounted(async () => {
   loading.value = true
   try {
-    relayList.value = (await relays.list({ is_active: true, per_page: 200 })).items.filter(r => r.id === props.bot.relay_server_id || usable(r))
+    relayList.value = selectableRelays((await relays.list({ is_active: true, per_page: 200 })).items, props.bot.relay_server_id)
   } catch (e) {
     fail(e)
   } finally {

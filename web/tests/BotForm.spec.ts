@@ -61,6 +61,9 @@ describe('BotForm', () => {
       { id: 'offline-ai', name: 'demo-node / codex', runtime_node_id: 'demo-node', runtime_name: 'demo-node', model_provider: 'codex', unavailable_reason: 'login_required', effective_models: ['codex/gpt-5.5'] },
       { id: 'ready-ai', name: 'runtime-02 / claude', runtime_node_id: 'runtime-02', runtime_name: 'runtime-02', model_provider: 'claude', unavailable_reason: null, effective_models: ['vllm/claude-sonnet-4-6'] },
       { id: 'missing-ai', name: 'runtime-02 / codex', runtime_node_id: 'runtime-02', runtime_name: 'runtime-02', model_provider: 'codex', unavailable_reason: 'not_installed', effective_models: [] },
+      { id: 'expired-ai', name: 'runtime-03 / codex', runtime_node_id: 'runtime-03', runtime_name: 'runtime-03', model_provider: 'codex', unavailable_reason: null, health_status: 'auth_fail', effective_models: ['codex/gpt-5.5'] },
+      { id: 'unknown-ai', name: 'runtime-04 / codex', runtime_node_id: 'runtime-04', runtime_name: 'runtime-04', model_provider: 'codex', unavailable_reason: 'unknown', effective_models: ['codex/gpt-5.5'] },
+      { id: 'down-node-ai', name: 'runtime-05 / codex', runtime_node_id: 'runtime-05', runtime_name: 'runtime-05', model_provider: 'codex', unavailable_reason: null, runtime_online: false, effective_models: ['codex/gpt-5.5'] },
     ] } as never)
     const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
