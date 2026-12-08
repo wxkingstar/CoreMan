@@ -10,6 +10,8 @@ export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
   context?: string
+  /** 背景全文，保留原来的分行；任务页上展示这一份。 */
+  context_full?: string
   /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
   merge?: {
     pr_url: string

@@ -96,6 +96,17 @@ def actor_out(
     return None
 
 
+_ASK_BRIEF_PREFIX = "[问题]\n"
+
+
+def _ask_context_full(row: WorkTask) -> str:
+    """问的员工写的背景全文，保留原来的分行；卡片上那份（`context`）是压成一行并截断的。"""
+    brief = row.brief or ""
+    return (
+        brief.removeprefix(_ASK_BRIEF_PREFIX).strip() if brief.startswith(_ASK_BRIEF_PREFIX) else ""
+    )
+
+
 def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[str, Any] | None:
     """任务上待回答的问题（给人看）；没有时是 None。"""
     ask = row.ask
@@ -108,6 +119,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "question": ask["question"],
         "why": ask.get("why") or "",
         "context": ask.get("context") or "",
+        "context_full": _ask_context_full(row) if ask.get("context") else "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "options": ask["options"],
