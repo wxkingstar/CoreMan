@@ -22,6 +22,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -534,7 +535,19 @@ def _message_text(payload: dict[str, Any]) -> str:
     return "\n".join(str(p.get("text") or "") for p in parts if p.get("type") == "text").strip()
 
 
-def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
+def _stamp(at: datetime, now: datetime) -> str:
+    """一条消息什么时候发的：当天只写时刻，更早的带上日期（agent 看时间用的那个时区）。"""
+    from coreman.core.prompting.system_prompt import CLOCK_TIMEZONE
+
+    zone = ZoneInfo(CLOCK_TIMEZONE)
+    local = at.astimezone(zone)
+    same_day = local.date() == now.astimezone(zone).date()
+    return local.strftime("%H:%M" if same_day else "%m-%d %H:%M")
+
+
+def transcript_note(
+    lines: list[Line], *, interject: bool = False, now: datetime | None = None
+) -> str:
     """交给 agent 的本轮块：最近群聊记录。只有开了旁听的机器人才有（以前只看得到 @ 它的话）。
 
     记录只是背景：本轮要处理的是本轮块之后那条消息（调用方要先把它从 `lines` 里去掉）。
@@ -542,8 +555,9 @@ def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
     """
     if not lines:
         return ""
+    now = now or datetime.now(UTC)
     body = "\n".join(
-        f"- {'【新】' if line.new else ''}{line.sender}"
+        f"- {'【新】' if line.new else ''}[{_stamp(line.at, now)}] {line.sender}"
         f"{'（你）' if line.sender_kind == 'self' else ''}"
         f"{'（机器人）' if line.sender_kind == 'bot' else ''}: {line.text}"
         for line in lines
@@ -551,19 +565,19 @@ def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
     if any(line.new for line in lines):
         # 插话或调度回合，判断的是好几条新消息（例如它忙着回复上一条时群里陆续发的）。
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚）。标【新】的和本轮块之后那条消息，"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间）。标【新】的和本轮块之后那条消息，"
             "是你上次看群之后新来的一批（可能是你忙着回复别的消息时陆续发的，你那时的回复"
             "没看到它们）：这一批里需要你回应的，在这一轮里一并处理，几件事就分别说清对应哪条；"
             "记录里其他内容用来理解上下文，不要回应："
         )
     elif interject:
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚）。本轮要回应的是本轮块之后那条消息"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间）。本轮要回应的是本轮块之后那条消息"
             "所在的话题；记录用来理解这个话题，其他话题不要回应："
         )
     else:
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚，只作背景参考）。本轮只处理本轮块之后"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间，只作背景参考）。本轮只处理本轮块之后"
             "当前发言人发来的这条消息；记录里更早的问题和请求不是本轮任务，不要去处理或回答，"
             "除非这条消息是在接着记录里的内容说（例如「上面那个」「刚才说的」「你看下」，"
             "这时指的通常是记录里最近的相关消息）："
