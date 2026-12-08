@@ -124,6 +124,17 @@ def test_invalid_block_is_shown_as_code_not_dropped() -> None:
     assert "not a list of objects" in content
 
 
+def test_overlong_timeline_step_is_listed_not_shown_as_json() -> None:
+    long = "见到客户时右滑。" + "字" * 200
+    block = json.dumps({"steps": [{"text": long}, {"text": "拍照"}]}, ensure_ascii=False)
+    text = f"```card:timeline\n{block}\n```"
+    content = json.dumps(compile_reply(text).cards[0], ensure_ascii=False)
+    assert "```json" not in content
+    assert "steps" not in content
+    assert long in content
+    assert streaming_text(text) == f"1. {long}\n2. 拍照"
+
+
 def test_streaming_text_degrades_finished_blocks_and_keeps_plain_text() -> None:
     assert streaming_text("普通回答，没有块。") == "普通回答，没有块。"
     text = SAMPLES["logistics"]

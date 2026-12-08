@@ -250,6 +250,19 @@ def test_invalid_block_kept_as_json_code() -> None:
     assert to_markdown(unknown) == '````json\n{"a": "```x"}\n````'
 
 
+def test_overlong_timeline_becomes_numbered_list() -> None:
+    long = "见到客户时右滑。" + "字" * 200
+    block = json.dumps(
+        {"steps": [{"text": long}, {"time": "次日", "text": "第一段\n第二段", "status": "done"}]},
+        ensure_ascii=False,
+    )
+    text = f"前\n```card:timeline\n{block}\n```\n后"
+    assert to_markdown(text) == f"前\n\n1. {long}\n2. 次日  第一段\n   第二段\n\n后"
+    # 认不出步骤的时间线仍贴原文。
+    broken = '```card:timeline\n{"steps": [{"time": "次日"}]}\n```'
+    assert to_markdown(broken) == '```json\n{"steps": [{"time": "次日"}]}\n```'
+
+
 def test_pending_hidden_while_streaming() -> None:
     text = '先说结论。\n\n```card:kpi\n{"items":[{"label":"浏'
     assert to_markdown(text, final=False) == "先说结论。"
