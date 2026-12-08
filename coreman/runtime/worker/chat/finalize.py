@@ -689,7 +689,9 @@ class FinalizeStage(ChatStageBase):
 
         intake = pre.intake
         live = group_observe.dispatch_live(
-            intake.bot.group_observe, mentioned=bool(ctx.task.payload.get("mentioned"))
+            intake.bot.group_observe,
+            mentioned=bool(ctx.task.payload.get("mentioned")),
+            solo=bool(ctx.task.payload.get("solo")),
         )
         line: str | None = None
         result: dict[str, Any] = {"raw": (verdict.final_text or "")[:8000]}

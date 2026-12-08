@@ -168,8 +168,8 @@ class GroupObserveHandler:
                 await self._record(session, bot, chat_id, event_id, mode, outcome)
                 await self._finish(session, ctx, "succeeded", None, {"skipped": outcome})
                 return
-            if dispatcher and (mode == "on" or mentioned):
-                # 旁听的调度员平时只听不处理：被 @ 时这一批从它上次处理之后算起，
+            if dispatcher and (mode == "on" or mentioned or solo):
+                # 旁听的调度员平时只听不处理：被 @ 时（单人群不用 @）这一批从它上次处理之后算起，
                 # 中间没人 @ 它时说的话一并交给这一轮。开启档每一批都判断过，起点不变。
                 if mode == "shadow" and state.handled_at and state.handled_at < since:
                     since = state.handled_at
@@ -183,7 +183,7 @@ class GroupObserveHandler:
             async with ctx.session_factory() as session:
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "nothing_new"})
             return
-        if dispatcher and (mode == "on" or mentioned):
+        if dispatcher and (mode == "on" or mentioned or solo):
             # 调度员自己建的任务群：一个群一件事，人说的话直接补充给它牵头的那件事，
             # 不再先跑一轮分诊（省一次模型调用，也不再回一句「收到，记进 T-x 了」）。
             # 没人 @ 它的话只听不说：照样记进任务、交给它安排，但不在群里回话（单人群除外）。

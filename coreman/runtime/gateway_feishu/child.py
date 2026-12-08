@@ -39,7 +39,7 @@ class BotInfo:
     welcome_message: str | None
     # 群聊旁听开着（shadow / on）：网关放行没 @ 机器人的群消息。
     observe: bool = False
-    # 开着旁听（on）的调度员：单人群里收到消息就打「处理中」表情。
+    # 开着旁听（shadow / on）的调度员：单人群里收到消息就打「处理中」表情。
     dispatch_live: bool = False
 
 
@@ -134,7 +134,7 @@ async def _sleep_unless_stopped(stop: asyncio.Event, seconds: float) -> None:
 
 
 def _dispatch_live(bot: Bot) -> bool:
-    return bot.group_role == "dispatcher" and bot.group_observe == "on"
+    return bot.group_role == "dispatcher" and bot.group_observe != "off"
 
 
 async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> None:
