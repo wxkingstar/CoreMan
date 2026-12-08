@@ -513,7 +513,7 @@ const en = {
   groupObserve: {
     role: 'Group role', roles: { member: 'Employee', dispatcher: 'Dispatcher' },
     memberHint: 'Employee: with observing on, it decides on its own whether to speak up.',
-    dispatcherHint: 'Dispatcher: only routes requests in the group to the right AI employee and does no work itself. While observing it only watches and stays silent unless someone {\'@\'}-mentions it, in which case it assigns as usual; when on, it also judges messages that do not mention it, posts a one-line assignment in the group and the assignee works on the task as the requester, replying to the original message when done.',
+    dispatcherHint: 'Dispatcher: only routes requests in the group to the right AI employee and does no work itself. While observing it only watches and stays silent unless someone {\'@\'}-mentions it, in which case it assigns as usual and takes everything said since it last handled the group; when on, it also judges messages that do not mention it, posts a one-line assignment in the group and the assignee works on the task as the requester, replying to the original message when done.',
     teamScope: 'Team overview', teamScopePlaceholder: 'For example: the operations team group; usual requests are data lookups, admin console operations and reports, plus some server and permission issues.',
     teamScopeHint: 'Background for the decision model: what this group usually discusses and what kinds of requests come up. Who does the work is decided by the dispatcher from each employee\'s observing scope.',
     tab: 'Group observing', title: 'Observing decisions', mode: 'Group observing',

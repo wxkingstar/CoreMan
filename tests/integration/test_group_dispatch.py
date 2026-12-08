@@ -1024,6 +1024,56 @@ async def test_mentioning_a_live_dispatcher_goes_to_a_dispatch_turn(
     assert "有人 @ 了你" in note and "- reply：" in note and "- none" not in note
 
 
+@pytest.mark.parametrize("mode", ["shadow", "on"])
+async def test_mentioning_a_trial_dispatcher_hands_it_everything_since_it_last_handled(
+    db_engine, db_session, monkeypatch, mode
+):
+    """旁听档平时只听：被 @ 时，上次处理之后没人 @ 它说的话（早过了平时看的半小时）一并算这一批。
+    开启档每一批都判断过，起点还是这一批。两档处理完都记下处理到了哪。"""
+    from sqlalchemy import update
+
+    from coreman.core.db.models import GroupObserveState, InboundEvent
+
+    async def human_count(bot, chat_id, cipher):
+        return 5
+
+    monkeypatch.setattr(dispatch, "human_count", human_count)
+    bot = await dispatcher_bot(db_session, mode)
+    await say(db_session, bot, "om1", "上周退货率又涨了，得有人看看")
+    (first,) = await tasks_of(db_session, bot, "group_observe")
+    await quiet_down(db_session, bot)
+    await run_observe(db_engine, db_session, first, FakeDecider(0.0))
+    assert await tasks_of(db_session, bot, "chat") == []
+    now = datetime.now(UTC)
+    handled = now - timedelta(hours=3)
+    await db_session.execute(
+        update(InboundEvent)
+        .where(InboundEvent.bot_id == bot.id)
+        .values(received_at=now - timedelta(hours=2))
+    )
+    await db_session.execute(
+        update(GroupObserveState)
+        .where(GroupObserveState.bot_id == bot.id)
+        .values(handled_at=handled)
+    )
+    await db_session.commit()
+
+    await say(db_session, bot, "om2", "@调度员 安排一下", mentions_bot=True)
+    second = (await tasks_of(db_session, bot, "group_observe"))[-1]
+    await quiet_down(db_session, bot)
+    await run_observe(db_engine, db_session, second, FakeDecider(0.0))
+    (chat,) = await tasks_of(db_session, bot, "chat")
+    since = datetime.fromisoformat(chat.payload["observe_since"])
+    lines = await group_observe.transcript(db_session, bot, CHAT, new_since=since)
+    earlier = [line for line in lines if "退货率" in line.text]
+    if mode == "shadow":
+        assert since == handled and len(earlier) == 1 and earlier[0].new
+    else:
+        assert since > handled and earlier == []
+    state = await db_session.get(GroupObserveState, (bot.id, CHAT), populate_existing=True)
+    assert state.handled_at > handled
+
+
 @pytest.mark.parametrize(("mode", "text"), [("shadow", "/new"), ("on", "/new")])
 async def test_trial_dispatchers_and_commands_keep_the_normal_turn(db_session, mode, text):
     """命令不交给调度，照常走对话。"""

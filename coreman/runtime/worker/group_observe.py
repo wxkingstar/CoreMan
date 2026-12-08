@@ -168,6 +168,12 @@ class GroupObserveHandler:
                 await self._record(session, bot, chat_id, event_id, mode, outcome)
                 await self._finish(session, ctx, "succeeded", None, {"skipped": outcome})
                 return
+            if dispatcher and (mode == "on" or mentioned):
+                # 旁听的调度员平时只听不处理：被 @ 时这一批从它上次处理之后算起，
+                # 中间没人 @ 它时说的话一并交给这一轮。开启档每一批都判断过，起点不变。
+                if mode == "shadow" and state.handled_at and state.handled_at < since:
+                    since = state.handled_at
+                state.handled_at = datetime.now(UTC)
             lines = await group_observe.transcript(session, bot, chat_id, now=now, new_since=since)
             await session.commit()
         # 别的机器人发的卡片事件里没有正文：放开状态行的锁之后再去飞书读。
