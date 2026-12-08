@@ -48,6 +48,9 @@ FIRST_DELAY_SECONDS = 3
 # 判断与插话带的最近群消息：最多这么多条，且只取这段时间内的。
 CONTEXT_LIMIT = 20
 CONTEXT_WINDOW = timedelta(minutes=30)
+# 旁听的调度员被 @ 时，要处理的是它上次处理之后的全部消息：往回最多看这么久、这么多条。
+BACKLOG_LIMIT = 100
+BACKLOG_WINDOW = timedelta(days=3)
 TEXT_LIMIT = 1000
 MUTE = timedelta(hours=2)
 # 插话回合跑了这么久还没说完，先在群里回一句「我看一下」，免得大家以为没人管、各自去做。
@@ -268,11 +271,18 @@ async def transcript(
     """最近的群消息（别人发的入站消息 + 本机器人自己发的），按时间排好。
 
     发言人用通讯录名字，认不出的按出场顺序叫「同事 N」，其他机器人叫「机器人 N」。
-    给了 `new_since`（这一批的 `pending_since`）时，此后别人发的消息标为 `new`。
+    给了 `new_since`（这一批的起点）时，此后别人发的消息标为 `new`。起点比平时看的范围更早
+    （旁听的调度员上次处理之后隔了很久才被 @）时，往回看到起点，最多 `BACKLOG_WINDOW`、
+    `BACKLOG_LIMIT` 条。
     别的机器人发的卡片事件里没有正文：存档里有的直接换成正文，没有的标上 `unread_card`，
     由调用方用 `read_cards`（不持锁时）或 `known_cards` 补上。
     """
-    since = (now or datetime.now(UTC)) - CONTEXT_WINDOW
+    now = now or datetime.now(UTC)
+    since = now - CONTEXT_WINDOW
+    limit = CONTEXT_LIMIT
+    if new_since is not None and new_since < since:
+        since = max(new_since, now - BACKLOG_WINDOW)
+        limit = BACKLOG_LIMIT
     inbound = (
         await session.execute(
             select(InboundEvent.id, InboundEvent.received_at, InboundEvent.payload)
@@ -283,7 +293,7 @@ async def transcript(
                 InboundEvent.received_at >= since,
             )
             .order_by(InboundEvent.id.desc())
-            .limit(CONTEXT_LIMIT)
+            .limit(limit)
         )
     ).all()
     sent = (
@@ -295,7 +305,7 @@ async def transcript(
                 FeishuSentMessage.created_at >= since,
             )
             .order_by(FeishuSentMessage.created_at.desc())
-            .limit(CONTEXT_LIMIT)
+            .limit(limit)
         )
     ).all()
     # open_id 按应用区分，通讯录里存的是同步应用的 open_id，对不上机器人自己的应用；
@@ -347,7 +357,7 @@ async def transcript(
         if text:
             lines.append(Line(created_at, bot.name, "self", str(text)[:TEXT_LIMIT]))
     lines.sort(key=lambda line: line.at)
-    return lines[-CONTEXT_LIMIT:]
+    return lines[-limit:]
 
 
 def _event_message(payload: dict[str, Any]) -> dict[str, Any]:
