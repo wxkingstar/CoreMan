@@ -21,6 +21,26 @@ const options = computed(() => [
 ])
 const needsText = computed(() => props.ask.needs_text.includes(picked.value))
 
+// 任务页上展示背景全文：一行一段，行首的短标题（「这次变了什么：」）加粗，网址可点。
+// 列表里的紧凑卡仍用截断的那一行。
+type Piece = { text: string } | { url: string }
+const URL = /(https?:\/\/[^\s，。；、）)》」｜|]+)/
+const LABEL = /^([^：:\s/][^：:/]{0,13})[：:](?!\/)/
+function pieces(text: string): Piece[] {
+  return text.split(URL).flatMap((s, i) => (!s ? [] : [i % 2 === 1 ? { url: s } : { text: s }]))
+}
+const contextLines = computed(() => {
+  if (props.compact || !props.ask.context_full) return []
+  return props.ask.context_full
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => {
+      const label = LABEL.exec(line)?.[0] ?? ''
+      return { label, pieces: pieces(line.slice(label.length)) }
+    })
+})
+
 async function submit(option: string): Promise<void> {
   if (props.ask.needs_text.includes(option) && picked.value !== option) {
     picked.value = option
@@ -119,6 +139,32 @@ async function submit(option: string): Promise<void> {
       >{{ t('workTasks.releaseReport') }}</a>
     </div>
     <div
+      v-else-if="contextLines.length"
+      class="task-ask-context"
+      data-test="ask-context-full"
+    >
+      <p
+        v-for="(line, i) in contextLines"
+        :key="i"
+      >
+        <strong v-if="line.label">{{ line.label }}</strong>
+        <template
+          v-for="(piece, j) in line.pieces"
+          :key="j"
+        >
+          <a
+            v-if="'url' in piece"
+            :href="piece.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >{{ piece.url }}</a>
+          <template v-else>
+            {{ piece.text }}
+          </template>
+        </template>
+      </p>
+    </div>
+    <div
       v-else-if="ask.context"
       class="muted"
     >
@@ -179,6 +225,9 @@ async function submit(option: string): Promise<void> {
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
+.task-ask-context { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; }
+.task-ask-context p { margin: 0; overflow-wrap: anywhere; }
+.task-ask-context strong { font-weight: 600; }
 .task-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-ask-options .el-button + .el-button { margin-left: 0; }
 .task-ask-text { display: flex; flex-direction: column; gap: 6px; }
