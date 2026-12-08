@@ -1456,7 +1456,11 @@ class OpenStage(ChatStageBase):
         if ctx.task.payload.get("origin") == "dispatch":
             # 调度回合同样只发终稿（安排的那一行）。开启时一开始就在原消息上打「处理中」表情，
             # 让发消息的人马上知道有人接了，终稿发出或决定不说话时撤掉；试运行群里不留痕迹。
-            live = intake.bot.group_observe == "on"
+            from coreman.core.chat import group_observe
+
+            live = group_observe.dispatch_live(
+                intake.bot.group_observe, mentioned=bool(ctx.task.payload.get("mentioned"))
+            )
             return {
                 "reply_context": {
                     **intake.inbound.reply_context,

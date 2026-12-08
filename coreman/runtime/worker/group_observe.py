@@ -117,9 +117,8 @@ class GroupObserveHandler:
                 state.pending_since = None
                 await self._finish(session, ctx, "succeeded", None, {"skipped": "dispatcher"})
                 return
-            # 这一批里有人 @ 了调度员、入站时交给了调度（开启中的；试运行时只有它自己建的
-            # 任务群，见 `group_observe.note`）：他在直接对它说话，不问判断模型，也不因静音或
-            # 机器人连发跳过，等群安静的时长按单人群算。
+            # 这一批里有人 @ 了调度员（开启或旁听）：他在直接对它说话，不问判断模型，也不因静音或
+            # 机器人连发跳过，等群安静的时长按单人群算。旁听档只有这种时候才真的安排。
             mentioned = dispatcher and await self._mentioned(
                 session, bot.id, chat_id, state.pending_since
             )

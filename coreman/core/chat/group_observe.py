@@ -75,6 +75,12 @@ def observing(bot: Bot) -> bool:
     return bot.platform == "feishu" and bot.group_observe != "off"
 
 
+def dispatch_live(mode: str, *, mentioned: bool) -> bool:
+    """调度员这一轮是不是真的安排（分派、追加、回话）：开启档都安排；旁听档平时只看只记，
+    有人 @ 了它才安排。"""
+    return mode == "on" or (mode == "shadow" and mentioned)
+
+
 def task_session_key(chat_id: str) -> str:
     """判断任务的会话键：不能和群聊对话共用 chat_id，否则对话的替代会把判断任务取消。"""
     return f"observe:{chat_id}"
@@ -106,15 +112,6 @@ async def _addressed_to_colleague(
     return found is not None
 
 
-async def _leads_group(session: AsyncSession, bot_id: uuid.UUID, chat_id: str) -> bool:
-    """这个群是不是这位调度员自己建的任务群，它牵头的那件事还没结束。"""
-    # group_manage 经 dispatch 间接引用本模块。
-    from coreman.core.work_tasks import group_manage
-
-    bot = await session.get(Bot, bot_id)
-    return bot is not None and await group_manage.group_lead(session, bot, chat_id) is not None
-
-
 async def note(
     session: AsyncSession,
     bot_id: uuid.UUID,
@@ -125,11 +122,11 @@ async def note(
 ) -> bool:
     """一条群消息落库后记账：人说话清零机器人连发计数；人没 @ 它的消息排一个判断任务。
 
-    @ 机器人的消息照常走对话，清掉待判断：回答完不再主动补一句。例外是开启中的调度员：
+    @ 机器人的消息照常走对话，清掉待判断：回答完不再主动补一句。例外是调度员（开启或旁听）：
     人 @ 它说的话（`request`：不是命令、不是在回答它的求助）同样是要它安排的事，和没 @ 的
     消息一样攒进这一批、交给调度回合（能分派、牵头、追加，也能直接回一句），不走普通对话。
-    试运行（shadow）的调度员在它自己建的任务群里被 @ 也一样：那件事是它在牵头，走普通对话
-    的话它派不了活、记不进任务，却可能答一句「已交给谁」。
+    旁听（shadow）的调度员平时只看只记，被 @ 时也这样交给调度：走普通对话的话它派不了活、
+    记不进任务，却可能答一句「已交给谁」。
     返回这条消息是不是这样交给了调度；是的话调用方不再排对话任务。
     """
     now = datetime.now(UTC)
@@ -139,11 +136,11 @@ async def note(
         found = (
             await session.execute(select(Bot.group_role, Bot.group_observe).where(Bot.id == bot_id))
         ).first()
-        if found is not None and found.group_role == "dispatcher":
-            to_dispatch = found.group_observe == "on" or (
-                found.group_observe == "shadow"
-                and await _leads_group(session, bot_id, message.chat_id)
-            )
+        to_dispatch = (
+            found is not None
+            and found[0] == "dispatcher"
+            and dispatch_live(found[1], mentioned=True)
+        )
     # 别的机器人发的消息（插话、答复、AI 员工之间求助）只记上下文，不排判断：
     # 该不该接话只看人说了什么；人那条还没判断的照旧等着。
     # 调度员收到 @ 了 AI 员工的消息也一样只记上下文：人已经点名了，不用它安排。
