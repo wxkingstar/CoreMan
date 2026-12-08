@@ -25,7 +25,7 @@ from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import clock, escape_markdown
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
-from coreman.core.work_tasks import cards, view
+from coreman.core.work_tasks import cards, gate, view
 from coreman.core.work_tasks.service import add_event, ask_to, clip, current_line, parent_open
 
 SOON = timedelta(hours=24)
@@ -286,7 +286,8 @@ async def remind_asks(session: AsyncSession, now: datetime) -> int:
         # 只提醒发在群里的卡：私聊的卡对方自己看得到，不再追一条。
         if card is None or not message_id or not chat_id:
             continue
-        to = ask.get("to_user_id")
+        # 按仓库放行登记问的卡：名单里任何一位都能点，提醒被问的人的下一位。
+        to = gate.next_approver(ask) or ask.get("to_user_id")
         pid = await feishu_user_id(session, uuid.UUID(to)) if to else None
         if not pid:
             continue

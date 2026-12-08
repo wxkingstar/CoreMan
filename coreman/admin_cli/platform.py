@@ -1,4 +1,4 @@
-"""平台管理：平台设置、模型目录与价格、平台应用、接口调用方、审计日志、统计、对话记录、任务平台与个人助理。"""
+"""平台管理：平台设置、模型目录与价格、平台应用、接口调用方、审计日志、统计、对话记录、任务平台、仓库放行与个人助理。"""
 
 from __future__ import annotations
 
@@ -13,9 +13,15 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
 from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one
-from coreman.core.db.models import CAPABILITIES, WORK_TASK_PRIORITIES, WORK_TASK_STATUSES
+from coreman.core.db.models import (
+    CAPABILITIES,
+    REPO_GATE_KINDS,
+    WORK_TASK_PRIORITIES,
+    WORK_TASK_STATUSES,
+)
 from coreman.core.relay.models import backend_of
 from coreman.core.settings_schema import SettingsPatch
+from coreman.core.work_tasks import gate
 
 SETTINGS = "/api/admin/settings"
 ALERTS = "/api/admin/alert-settings"
@@ -28,6 +34,7 @@ JWT_KEYS = "/api/admin/jwt-keys"
 AUDIT = "/api/admin/audit-logs"
 CHATS = "/api/admin/chat-logs"
 TASKS = "/api/admin/work-tasks"
+REPO_GATES = "/api/admin/repo-gates"
 ASSISTANTS = "/api/admin/assistants"
 ONBOARDING = "/api/admin/onboarding"
 # 设置页里篇幅很长的提示词段落：show 只显示字数，全文用 get 看。
@@ -43,6 +50,7 @@ def register(sub: Any) -> None:
     register_stats(sub)
     register_chats(sub)
     register_tasks(sub)
+    register_repo_gates(sub)
     register_assistants(sub)
     register_onboarding(sub)
 
@@ -1824,6 +1832,77 @@ async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
             ("平均处理小时", "avg_hours"),
         ],
     )
+    return 0
+
+
+# ---- 仓库放行 ----
+
+
+def register_repo_gates(sub: Any) -> None:
+    ops = group(sub, "repo-gates", "仓库放行：这个仓库的合并、上线由谁点同意")
+    leaf(ops, "list", "列出登记的仓库", repo_gates_list)
+    p = leaf(ops, "set", "登记或修改一个仓库（整条覆盖）", repo_gates_set)
+    p.add_argument("repo", help="<组织>/<仓库>，也可以写仓库链接")
+    p.add_argument(
+        "--kind",
+        required=True,
+        choices=REPO_GATE_KINDS,
+        help="external 面向外部用户，internal 内部系统",
+    )
+    p.add_argument(
+        "--approver",
+        action="append",
+        required=True,
+        metavar="成员",
+        help="放行人（登录名、邮箱、姓名或 id），可重复；先后就是询问的顺序",
+    )
+    p.add_argument("--note", default="", help="备注")
+    leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
+
+
+def repo_gate_path(raw: str) -> str:
+    """接口按路径收仓库名；链接先在这边化成 <组织>/<仓库>，认不出的原样交给接口报错。"""
+    return f"{REPO_GATES}/{gate.normalize(raw) or raw}"
+
+
+def repo_gate_approvers(row: dict[str, Any]) -> str:
+    return "、".join(
+        u["name"] + ("" if u["active"] else "（已停用）") for u in row.get("approvers") or []
+    )
+
+
+async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = await c.get(REPO_GATES)
+    if args.json:
+        output.dump(rows)
+    else:
+        output.table(
+            rows,
+            [
+                ("仓库", "repo"),
+                ("类型", "kind"),
+                ("放行人", repo_gate_approvers),
+                ("备注", "note"),
+                ("更新时间", "updated_at"),
+            ],
+        )
+    return 0
+
+
+async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
+    approvers = [(await c.user(ref))["id"] for ref in args.approver]
+    body = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    data = await c.request("PUT", repo_gate_path(args.repo), body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
+    return 0
+
+
+async def repo_gates_remove(c: AdminClient, args: argparse.Namespace) -> int:
+    await c.request("DELETE", repo_gate_path(args.repo))
+    print(f"已删除 {gate.normalize(args.repo) or args.repo} 的登记")
     return 0
 
 

@@ -62,6 +62,7 @@ from coreman.api.routers import (
     platform_apps,
     relay_agent,
     relay_servers,
+    repo_gates,
     runtime,
     runtime_evacuate,
     runtime_nodes,
@@ -208,6 +209,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(bot_alert_sources.router)
     app.include_router(work_tasks.router)
     app.include_router(work_task_tools.router)
+    app.include_router(repo_gates.router)
     app.include_router(skill_catalog.router)
     app.include_router(skill_local.router)
     app.include_router(skill_local.public_router)

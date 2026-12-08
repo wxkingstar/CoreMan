@@ -328,10 +328,12 @@ from coreman.core.db.models.personal_credentials import (
     PersonalCredential,
 )
 from coreman.core.db.models.work_tasks import (
+    REPO_GATE_KINDS,
     WORK_TASK_OPEN,
     WORK_TASK_PRIORITIES,
     WORK_TASK_STATUSES,
     GithubWebhookEvent,
+    RepoGate,
     WorkTask,
     WorkTaskAttachment,
     WorkTaskEvent,
@@ -359,6 +361,8 @@ __all__ += [
     "WorkTaskAttachment",
     "WorkTaskMessage",
     "GithubWebhookEvent",
+    "REPO_GATE_KINDS",
+    "RepoGate",
 ]
 
 __all__ += [

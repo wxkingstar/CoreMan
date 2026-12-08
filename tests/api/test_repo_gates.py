@@ -1,0 +1,125 @@
+"""仓库放行登记（repo_gates）的管理接口：权限、仓库名归一、校验、放行人顺序、删除。"""
+
+from __future__ import annotations
+
+import uuid
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import AuditLog, RepoGate, User
+from tests.api.conftest import login_as
+
+GATES = "/api/admin/repo-gates"
+
+
+async def add_user(session: AsyncSession, name: str, status: str = "active") -> User:
+    user = User(login_name=name, display_name=name, email=f"{name}@example.test", status=status)
+    session.add(user)
+    await session.commit()
+    return user
+
+
+async def test_only_committee_and_admins_may_read_and_write(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    for role in ("member", "team_lead"):
+        await login_as(client, db_session, role=role)
+        assert (await client.get(GATES)).status_code == 403
+        assert (await client.put(f"{GATES}/example-org/web-app", json=body)).status_code == 403
+        assert (await client.delete(f"{GATES}/example-org/web-app")).status_code == 403
+    for role in ("ai_committee", "platform_admin"):
+        await login_as(client, db_session, role=role)
+        saved = await client.put(f"{GATES}/example-org/web-app", json=body)
+        assert saved.status_code == 200, saved.text
+        assert (await client.get(GATES)).status_code == 200
+    assert len(list(await db_session.scalars(select(RepoGate)))) == 1
+
+
+async def test_upsert_normalises_repo_and_keeps_approver_order(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    bob = await add_user(db_session, "bob")
+    gone = await add_user(db_session, "carol", status="disabled")
+    actor = await login_as(client, db_session, role="ai_committee")
+
+    # 链接、大小写、.git 都归到同一个 <组织>/<仓库>；重复的放行人去掉，保留先后。
+    created = await client.put(
+        f"{GATES}/https://github.com/Example-Org/Web-App.git",
+        json={
+            "kind": "external",
+            "approvers": [str(bob.id), str(gone.id), str(bob.id), str(alice.id)],
+            "note": "主站",
+        },
+    )
+    assert created.status_code == 200, created.text
+    data = created.json()["data"]
+    assert data["repo"] == "example-org/web-app"
+    assert data["kind"] == "external" and data["note"] == "主站"
+    assert data["approvers"] == [
+        {"id": str(bob.id), "name": "bob", "active": True},
+        {"id": str(gone.id), "name": "carol", "active": False},
+        {"id": str(alice.id), "name": "alice", "active": True},
+    ]
+    assert data["updated_by"] == str(actor.id) and data["updated_at"]
+
+    # 同一个仓库再存一次是修改：PR 链接也认，顺序按新的来。
+    updated = await client.put(
+        f"{GATES}/Example-Org/web-app/pull/12",
+        json={"kind": "internal", "approvers": [str(alice.id), str(bob.id)]},
+    )
+    assert updated.status_code == 200, updated.text
+    listed = (await client.get(GATES)).json()["data"]
+    assert [row["repo"] for row in listed] == ["example-org/web-app"]
+    assert listed[0]["kind"] == "internal" and listed[0]["note"] == ""
+    assert [u["name"] for u in listed[0]["approvers"]] == ["alice", "bob"]
+
+    row = (await db_session.scalars(select(RepoGate))).one()
+    await db_session.refresh(row)
+    assert row.approvers == [alice.id, bob.id] and row.updated_by == actor.id
+    actions = [
+        log.action
+        for log in await db_session.scalars(
+            select(AuditLog).where(AuditLog.target_type == "repo_gate").order_by(AuditLog.id)
+        )
+    ]
+    assert actions == ["repo_gate.create", "repo_gate.update"]
+
+
+async def test_upsert_validation(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    ok = {"kind": "external", "approvers": [str(alice.id)], "note": ""}
+    path = f"{GATES}/example-org/web-app"
+
+    assert (await client.put(f"{GATES}/not-a-repo", json=ok)).status_code == 422
+    assert (await client.put(path, json={**ok, "kind": "public"})).status_code == 422
+    assert (await client.put(path, json={**ok, "approvers": []})).status_code == 422
+    assert (await client.put(path, json={**ok, "approvers": ["nobody"]})).status_code == 422
+    missing = await client.put(path, json={**ok, "approvers": [str(alice.id), str(uuid.uuid4())]})
+    assert missing.status_code == 422 and "不存在" in missing.json()["message"]
+    assert (await client.put(path, json={**ok, "note": "备" * 201})).status_code == 422
+    assert (await client.put(path, json={**ok, "note": "备" * 200})).status_code == 200
+    assert len(list(await db_session.scalars(select(RepoGate)))) == 1
+
+
+async def test_delete(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="ai_committee")
+    body = {"kind": "internal", "approvers": [str(alice.id)], "note": ""}
+    assert (await client.put(f"{GATES}/example-org/admin-console", json=body)).status_code == 200
+
+    assert (await client.delete(f"{GATES}/not-a-repo")).status_code == 422
+    assert (await client.delete(f"{GATES}/example-org/other")).status_code == 404
+    # 删除时仓库名同样归一。
+    assert (await client.delete(f"{GATES}/Example-Org/Admin-Console")).status_code == 200
+    assert (await client.get(GATES)).json()["data"] == []
+    assert (await client.delete(f"{GATES}/example-org/admin-console")).status_code == 404
+    log = (
+        await db_session.scalars(select(AuditLog).where(AuditLog.action == "repo_gate.delete"))
+    ).one()
+    assert log.target_id == "example-org/admin-console"

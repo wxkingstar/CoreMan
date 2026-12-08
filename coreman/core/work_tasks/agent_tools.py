@@ -36,6 +36,7 @@ from coreman.core.work_tasks import (
     cascade,
     delivery,
     execute,
+    gate,
     github_hooks,
     group_create,
     group_manage,
@@ -320,8 +321,9 @@ DESCRIPTIONS = {
         "（如「他发了 11 月的收款明细」）。没解决就不要用，那件事继续等他。"
     ),
     "propose_plan": (
-        "讨论汇总那一轮用：群里讨论得出要做的事时，请技术负责人确认。summary 写讨论结论"
-        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给技术负责人；"
+        "讨论汇总那一轮用：群里讨论得出要做的事时，请需求负责人确认。summary 写讨论结论"
+        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给需求负责人"
+        "（没有时发给技术负责人）；"
         "确认前又有讨论，再调一次更新成最新结论（同一件确认事项，旧卡作废，他只看得到最新的）。"
         "他确认后平台以他的身份交回你推进。"
     ),
@@ -909,12 +911,20 @@ async def ask_human(
         if not label or len(label) > OPTION_MAX:
             raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
         options.append({"key": f"o{i + 1}", "label": label})
-    to_raw = args.get("to_user_id") or row.principal_user_id
-    person = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
-    if person is None or person.status != "active":
-        raise Invalid("to_user_id 对应的同事不存在或未启用")
     root = row.root_id or row.id
     top = row if root == row.id else await session.get(WorkTask, root)
+    # 合并卡、发布卡：仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id（见 gate）。
+    repo_url = (release or {}).get("repo_url") or (merge or {}).get("pr_url") or ""
+    found = await gate.lookup(session, repo_url) if repo_url else None
+    gated = await gate.resolve(session, top, found) if found is not None else None
+    if gated is not None:
+        person = gated[0]
+    else:
+        to_raw = args.get("to_user_id") or row.principal_user_id
+        named = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
+        if named is None or named.status != "active":
+            raise Invalid("to_user_id 对应的同事不存在或未启用")
+        person = named
     lead = top is not None and is_lead(top)
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
     if not (lead and (merge or release)) and await _asked(session, root, lead=lead) >= limit:
@@ -933,7 +943,7 @@ async def ask_human(
                 else ""
             )
         )
-    if merge and merge.get("light") and top is not None:
+    if merge and merge.get("light") and top is not None and gated is None:
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
         if tech and tech != str(person.id):
             raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
@@ -980,6 +990,8 @@ async def ask_human(
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
+    if gated is not None:
+        child.ask["gate"] = gated[1]
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
     add_event(
@@ -1010,7 +1022,13 @@ async def ask_human(
     await cards.sync(
         session, child, before_ask=None, before_status="", actor_id=None, base_url=base_url
     )
-    return {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
+    out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
+    if gated is not None:
+        out["asked"] = (
+            f"按仓库 {gated[1]['repo']} 的放行登记问了{name_of(person)}"
+            "（名单里任何一位点同意都算数），不用再问别人"
+        )
+    return out
 
 
 async def _notify_target(
@@ -1548,12 +1566,18 @@ async def resolve_task(
 async def propose_plan(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
-    """讨论有了要做的事：请技术负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。"""
+    """讨论有了要做的事：请需求负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。
+
+    合并之前归驱动这件事的人：确认人是需求负责人，没有或已停用时是技术负责人。
+    """
     if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
         raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
-    tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
+    tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
     if tech is None or tech.status != "active":
-        raise WorkTaskError(409, "技术负责人不存在或已停用：先在群里核实技术负责人")
+        tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    if tech is None or tech.status != "active":
+        raise WorkTaskError(409, "需求负责人和技术负责人都不存在或已停用：先在群里核实负责人")
     summary = _long(args, "summary", "讨论结论")
     plan = _long(args, "plan", "打算怎么做")
     context = f"讨论结论：{summary}\n打算怎么做：{plan}"
@@ -1764,7 +1788,7 @@ async def invoke(
             "error": "refused",
             "stop": False,
             "message": "讨论汇总这一轮不以谁的身份做事，只能汇总、回答：要动手就用 propose_plan "
-            "请技术负责人确认",
+            "请需求负责人确认",
         }
     if name == "propose_plan" and not discussion:
         return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}

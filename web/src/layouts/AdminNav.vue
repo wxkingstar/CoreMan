@@ -1,7 +1,7 @@
 <script setup lang="ts">
 // 侧边导航：电脑端固定在左侧，手机 / 窄屏在抽屉里用同一份，样式保持一致。
 import BrandLogo from '@/components/BrandLogo.vue'
-import { Close, Grid, User, Collection, Timer, AlarmClock, ChatDotRound, ChatLineRound, DataLine, DocumentChecked, Bell, Monitor, Reading, Setting, Connection, Document, Key, Lock, OfficeBuilding, Tickets, Service, Avatar, Operation, MagicStick, Switch } from '@element-plus/icons-vue'
+import { CircleCheck, Close, Grid, User, Collection, Timer, AlarmClock, ChatDotRound, ChatLineRound, DataLine, DocumentChecked, Bell, Monitor, Reading, Setting, Connection, Document, Key, Lock, OfficeBuilding, Tickets, Service, Avatar, Operation, MagicStick, Switch } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import type { MenuItem } from './AdminLayout.vue'
@@ -10,7 +10,7 @@ defineProps<{ groups: { key: string, items: MenuItem[] }[], activePath: string, 
 defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const auth = useAuthStore()
-const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, releaseNotes: MagicStick, relays: Connection, autoSwitch: Switch, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
+const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, repoGates: CircleCheck, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, releaseNotes: MagicStick, relays: Connection, autoSwitch: Switch, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
 const organizationKeys = ['users', 'apps', 'systems', 'credentials']
 </script>
 <template>
