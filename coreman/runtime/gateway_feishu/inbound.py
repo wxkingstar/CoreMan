@@ -324,10 +324,15 @@ def _normalize_event(
                         filename=str(filename) if filename else None,
                     )
                 )
-    elif kind in {"image", "file"}:
+    elif kind in {"image", "file", "media"}:
+        # 视频（media）按文件收：资源接口同样用 type=file 下载。
         key = content.get("image_key" if kind == "image" else "file_key")
         if key:
-            ref = {"message_id": mid, "file_key": str(key), "type": kind}
+            ref = {
+                "message_id": mid,
+                "file_key": str(key),
+                "type": "image" if kind == "image" else "file",
+            }
             parts.append(
                 ImagePart(ref=ref)
                 if kind == "image"
@@ -341,8 +346,9 @@ def _normalize_event(
         parts.append(
             AudioPart(ref={"message_id": mid, "file_key": str(key), "type": "file"} if key else {})
         )
-    # 其余类型（合并转发、用户发的卡片、表情包、视频、名片、位置、日程、任务、投票等）：这里
-    # 不解析，worker 用「获取指定消息的内容」接口把它渲染成文字交给模型（与引用同一套渲染）。
+    # 其余类型（合并转发、用户发的卡片、表情包、名片、位置、日程、任务、投票等，以及缺资源 key 的
+    # 视频）：这里不解析，worker 用「获取指定消息的内容」接口把它渲染成文字交给模型（与引用同一套
+    # 渲染）。
     self_render = not parts and kind not in {"text", "post", "image", "file", "audio"}
     return InboundMessage(
         platform="feishu",

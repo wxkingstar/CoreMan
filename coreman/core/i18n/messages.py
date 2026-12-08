@@ -376,6 +376,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_prompt_image": "请描述这张图片的内容。",
         "media_prompt_images": "请描述这些图片的内容。",
         "media_prompt_file": "[用户发送了文件: {name}] 请分析这个文件的内容。",
+        "media_video_hint": (
+            "这是视频，模型不能直接看：先用 ffmpeg 抽几张关键帧成图片再看图"
+            "（如 ffmpeg -i 视频 -vf fps=1 frame-%03d.jpg）；"
+            "没有 ffmpeg 就如实说明，请对方发截图或用文字描述。"
+        ),
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",
@@ -896,6 +901,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_prompt_image": "请描述这张图片的内容。",
         "media_prompt_images": "请描述这些图片的内容。",
         "media_prompt_file": "[用户发送了文件: {name}] 请分析这个文件的内容。",
+        "media_video_hint": (
+            "这是视频，模型不能直接看：先用 ffmpeg 抽几张关键帧成图片再看图"
+            "（如 ffmpeg -i 视频 -vf fps=1 frame-%03d.jpg）；"
+            "没有 ffmpeg 就如实说明，请对方发截图或用文字描述。"
+        ),
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",

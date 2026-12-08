@@ -62,6 +62,10 @@ def _file_part(media: Media) -> dict[str, Any]:
     return {"type": "file_url", "file_url": {"url": data_uri(media), "filename": media.filename}}
 
 
+def _is_video(media: Media) -> bool:
+    return media.mime.startswith("video/")
+
+
 def _file_info(media: Media) -> dict[str, Any]:
     return {"filename": media.filename, "size": len(media.data), "mime": media.mime}
 
@@ -137,6 +141,12 @@ class ContentBuilder:
     def _reason(self, exc: MediaError) -> str:
         """`MediaError.reason` 与 `media_reason_*` 文案键同名，缺键由 test_messages 兜住。"""
         return msg(f"media_reason_{exc.reason}", self.locale)
+
+    def _file_prompt(self, media: Media) -> str:
+        prompt = msg("media_prompt_file", self.locale, name=media.filename or "")
+        if _is_video(media):
+            prompt = f"{prompt} {msg('media_video_hint', self.locale)}"
+        return prompt
 
     async def build(self, parts: list[dict[str, Any]], *, text: str) -> BuiltContent:
         """组装一条消息；`parts` 是 `InboundMessage.parts` 的 dict 形式，`text` 已去 @。"""
@@ -216,7 +226,7 @@ class ContentBuilder:
         except MediaError as exc:
             failed = msg("media_file_failed", self.locale, error=self._reason(exc))
             return BuiltContent([], "", "file", None, None, failed, "media_failed")
-        prompt = msg("media_prompt_file", self.locale, name=media.filename or "")
+        prompt = self._file_prompt(media)
         return BuiltContent(
             [_text_part(prompt), _file_part(media)], prompt, "file", None, _file_info(media), None
         )
@@ -255,9 +265,7 @@ class ContentBuilder:
                     # 附件是用户这轮的主诉求，下不下来就别硬着头皮问模型。
                     failed = msg("media_file_failed", self.locale, error=self._reason(exc))
                     return BuiltContent([], "", "mixed", None, None, failed, "media_failed")
-                out.append(
-                    _text_part(msg("media_prompt_file", self.locale, name=media.filename or ""))
-                )
+                out.append(_text_part(self._file_prompt(media)))
                 out.append(_file_part(media))
                 files.append(_file_info(media))
         if not out:
@@ -317,6 +325,8 @@ class ContentBuilder:
                 return BuiltContent([_text_part(body)], body, "quote_file", None, None, None)
             name = fetched.filename or unknown
             body = msg("quote_file_prefix", self.locale, name=name, text=text)
+            if _is_video(fetched):
+                body = f"{body}\n\n{msg('media_video_hint', self.locale)}"
             return BuiltContent(
                 [_text_part(body), _file_part(fetched)],
                 body,

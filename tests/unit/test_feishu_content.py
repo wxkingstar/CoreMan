@@ -202,3 +202,10 @@ def test_table_cells_read_back_in_rendered_form() -> None:
         },
     }
     assert card_text(card) == "| 阶段 | 人数 |\n| 首页(A) | 100 |\n| 下单 | 3 |"
+
+
+def test_video_carries_its_file_so_a_quote_can_download_it():
+    rendered = render("media", {"file_key": "f", "file_name": "v.mp4"})
+    assert rendered is not None
+    assert (rendered.file_key, rendered.file_name, rendered.segments) == ("f", "v.mp4", [])
+    assert render("media", {"file_name": "v.mp4"}).text() == "[视频: v.mp4]"

@@ -70,7 +70,7 @@ class Probe:
 
 
 # 只比文字：@ 谁（含没换成名字的 @_user_N、@所有人）、图片和文件占位、空白都不算内容。
-_NOISE = re.compile(r"@_user_\d+|@_all|\[图片\]|\[文件: [^\]]*\]|\s+")
+_NOISE = re.compile(r"@_user_\d+|@_all|\[图片\]|\[(?:文件|视频): [^\]]*\]|\s+")
 
 
 def _substance(text: str, mentions: tuple[str, ...]) -> str:
