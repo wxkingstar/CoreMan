@@ -1459,7 +1459,9 @@ class OpenStage(ChatStageBase):
             from coreman.core.chat import group_observe
 
             live = group_observe.dispatch_live(
-                intake.bot.group_observe, mentioned=bool(ctx.task.payload.get("mentioned"))
+                intake.bot.group_observe,
+                mentioned=bool(ctx.task.payload.get("mentioned")),
+                solo=bool(ctx.task.payload.get("solo")),
             )
             return {
                 "reply_context": {

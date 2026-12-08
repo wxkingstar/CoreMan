@@ -79,10 +79,10 @@ def observing(bot: Bot) -> bool:
     return bot.platform == "feishu" and bot.group_observe != "off"
 
 
-def dispatch_live(mode: str, *, mentioned: bool) -> bool:
+def dispatch_live(mode: str, *, mentioned: bool, solo: bool = False) -> bool:
     """调度员这一轮是不是真的安排（分派、追加、回话）：开启档都安排；旁听档平时只看只记，
-    有人 @ 了它才安排。"""
-    return mode == "on" or (mode == "shadow" and mentioned)
+    有人 @ 了它才安排。单人群里那位真人的话只可能是对它说的，不用 @ 也算。"""
+    return mode == "on" or (mode == "shadow" and (mentioned or solo))
 
 
 def task_session_key(chat_id: str) -> str:

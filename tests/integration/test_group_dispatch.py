@@ -156,7 +156,7 @@ async def another_bot(session, first, key, name):
     return bot
 
 
-async def test_dispatcher_records_who_it_would_assign_and_stays_silent(
+async def test_unaddressed_shadow_dispatcher_creates_nothing_and_stays_silent(
     db_engine, db_session, monkeypatch
 ):
     answer = plan(
@@ -172,25 +172,18 @@ async def test_dispatcher_records_who_it_would_assign_and_stays_silent(
             }
         ],
     )
-    # 单人群：旁听档里没人 @ 它、却仍由它回应的一轮，只记「会这样分派」。
+    # 旁听档里没人 @ 它、判断模型筛出来的一轮，只记「会这样分派」。
     bot, body, stream, decision, configured, staff = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, answer, humans=1
+        db_engine, db_session, monkeypatch, answer, addressed=False
     )
     turn = body["messages"][-1]["content"]
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "`data_bot`（数据助手）" in turn and "只输出一个 JSON 代码块" in turn
     assert configured == []  # 调度员只安排：不挂定时任务这些能力
     assert stream.final_text == group_observe.NO_REPLY  # 群里什么也不发
-    assert decision.outcome == "dispatched"
-    assert decision.dispatch["plan"]["action"] == "create"
-    (task,) = list(await db_session.scalars(select(WorkTask)))
-    assert task.status == "shadow" and task.title == "查上周退货率"
-    assert task.assignee_bot_id == staff[0].bot_id and task.dispatcher_bot_id == bot.id
-    assert task.related_codes == []  # 不认识的编号丢掉
-    assert task.brief == "口径按退货单数除以签收单数" and task.decision_id == decision.id
-    (event,) = list(await db_session.scalars(select(WorkTaskEvent)))
-    assert event.kind == "created" and "数据助手" in event.human_text
-    assert decision.dispatch["codes"] == [task.code]
+    # 没人找它：建任务的决定不算数，什么也不建。
+    assert decision.outcome == "dispatch_none"
+    assert list(await db_session.scalars(select(WorkTask))) == []
 
 
 async def test_invalid_dispatch_output_creates_nothing(db_engine, db_session, monkeypatch):
@@ -834,18 +827,16 @@ def test_parse_accepts_and_checks_lead():
     assert "- lead：" in dispatch.note(STAFF, [], [], {})
 
 
-async def test_dispatcher_in_trial_records_that_it_would_lead(db_engine, db_session, monkeypatch):
+async def test_unaddressed_shadow_dispatcher_does_not_lead(db_engine, db_session, monkeypatch):
     bot, _, stream, decision, _, _ = await _dispatch_turn(
         db_engine,
         db_session,
         monkeypatch,
         plan(action="lead", reason="要分几步", lead=LEAD),
-        humans=1,
+        addressed=False,
     )
-    assert stream.final_text == group_observe.NO_REPLY and decision.outcome == "dispatch_lead"
-    (task,) = list(await db_session.scalars(select(WorkTask)))
-    assert task.status == "shadow" and dispatch.is_lead(task)
-    assert task.assignee_bot_id == bot.id
+    assert stream.final_text == group_observe.NO_REPLY and decision.outcome == "dispatch_none"
+    assert list(await db_session.scalars(select(WorkTask))) == []
     from coreman.core.db.models import Task
 
     assert list(await db_session.scalars(select(Task).where(Task.status == "queued"))) == []
@@ -870,6 +861,30 @@ async def test_mentioned_shadow_dispatcher_really_hands_the_task_over(
     )
     _, _, stream, _, _, _ = await _dispatch_turn(
         db_engine, db_session, monkeypatch, answer, mode="shadow", addressed=True
+    )
+    (task,) = list(await db_session.scalars(select(WorkTask)))
+    assert task.status != "shadow" and stream.final_text != group_observe.NO_REPLY
+
+
+async def test_a_shadow_dispatcher_in_a_one_person_group_hands_over_without_a_mention(
+    db_engine, db_session, monkeypatch
+):
+    """旁听档的单人群：那位真人的话只可能是对它说的，不用 @ 也真的安排、照常回话。"""
+    answer = plan(
+        action="create",
+        reason="数据问题",
+        tasks=[
+            {
+                "title": "查上周退货率",
+                "assignee": "data_bot",
+                "summary": "算出上周退货率",
+                "brief": "口径按退货单数除以签收单数",
+                "track": True,
+            }
+        ],
+    )
+    _, _, stream, _, _, _ = await _dispatch_turn(
+        db_engine, db_session, monkeypatch, answer, mode="shadow", humans=1
     )
     (task,) = list(await db_session.scalars(select(WorkTask)))
     assert task.status != "shadow" and stream.final_text != group_observe.NO_REPLY
@@ -962,7 +977,7 @@ async def test_live_dispatcher_says_so_when_its_runtime_is_out_of_quota(
 
 async def test_shadow_dispatcher_stays_silent_when_out_of_quota(db_engine, db_session, monkeypatch):
     _, _, stream, decision, _, _ = await _dispatch_turn(
-        db_engine, db_session, monkeypatch, LIMIT_NOTICE, humans=1
+        db_engine, db_session, monkeypatch, LIMIT_NOTICE, addressed=False
     )
     assert stream.final_text == group_observe.NO_REPLY
     assert decision.outcome == "dispatch_failed" and decision.dispatch["error"] == "rate_limited"
