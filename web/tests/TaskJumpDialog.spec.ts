@@ -1,8 +1,13 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import TaskJumpDialog from '@/components/TaskJumpDialog.vue'
+
+vi.mock('@/api/workTasks', () => ({ workTasks: { get: vi.fn() } }))
+
+import { ApiError } from '@/api/client'
+import { workTasks } from '@/api/workTasks'
+import TaskJumpDialog, { TASK_JUMP_HOLD_MS } from '@/components/TaskJumpDialog.vue'
 import { i18n } from '@/i18n'
 import { parseTaskCode, taskJumpOpen } from '@/utils/taskJump'
 
@@ -55,16 +60,53 @@ describe('TaskJumpDialog', () => {
     expect(mask()).not.toBeNull()
   })
 
-  it('jumps to the task on Enter', async () => {
-    const router = setup()
+  const get = vi.mocked(workTasks.get)
+  const hint = () => document.querySelector('[data-test="task-jump-hint"]')!.textContent
+  async function enter(value: string) {
     taskJumpOpen.value = true
     await flushPromises()
-    field().value = '1599'
+    field().value = value
     field().dispatchEvent(new Event('input'))
     field().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
     await flushPromises()
+  }
+  const hold = () => new Promise((resolve) => setTimeout(resolve, TASK_JUMP_HOLD_MS + 50))
+
+  it('turns the input into the task code and title, then jumps', async () => {
+    const router = setup()
+    get.mockResolvedValue({ code: 'T-1599', title: 'Fix the login page' } as never)
+    await enter('1599')
+    expect(get).toHaveBeenCalledWith('T-1599', undefined, 1)
+    const found = document.querySelector('[data-test="task-jump-found"]')!
+    expect(found.textContent).toContain('T-1599')
+    expect(found.textContent).toContain('Fix the login page')
+    expect(document.querySelector('[data-test="task-jump-input"]')).toBeNull()
+    expect(router.currentRoute.value.path).toBe('/')
+    await hold()
+    await flushPromises()
     expect(router.currentRoute.value.path).toBe('/work-tasks/T-1599')
     expect(mask()).toBeNull()
+  })
+
+  it('does not jump when closed before the title has been shown long enough', async () => {
+    const router = setup()
+    get.mockResolvedValue({ code: 'T-7', title: 'x' } as never)
+    await enter('T-7')
+    press({ key: 'Escape' })
+    await hold()
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/')
+  })
+
+  it('stays open and says so when the task does not exist', async () => {
+    const router = setup()
+    get.mockRejectedValue(new ApiError(404, 404, 'not found'))
+    await enter('99999')
+    expect(hint()).toContain(i18n.global.t('taskJump.notFound', { code: 'T-99999' }))
+    expect(document.querySelector('[data-test="task-jump-found"]')).toBeNull()
+    await hold()
+    expect(router.currentRoute.value.path).toBe('/')
+    expect(mask()).not.toBeNull()
   })
 
   it('stays open and says so when no task number is found', async () => {
