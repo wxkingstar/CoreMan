@@ -304,7 +304,7 @@ async def test_the_requirement_owner_speaking_goes_straight_to_the_lead(
     assert "没交出去" not in str((row.waiting_on or {}).get("human_text") or "")
 
 
-async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
+async def test_discussion_turn_only_summarizes_and_asks_the_requirement_owner(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
@@ -335,7 +335,8 @@ async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
     )
     assert first["version"] == 1, first
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == first["code"]))
-    assert child.assignee_user_id == bob.id and child.ask["to_user_id"] == str(bob.id)
+    # 合并之前归驱动这件事的人：确认卡发给需求负责人 alice，不找技术负责人 bob。
+    assert child.assignee_user_id == alice.id and child.ask["to_user_id"] == str(alice.id)
     old_ask = child.ask["id"]
 
     # 确认前又讨论了：同一件确认事项换成最新结论，旧卡作废。
@@ -354,7 +355,7 @@ async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
     assert child.ask["id"] != old_ask and "Incoming Funds" in child.ask["context"]
     with pytest.raises(service.WorkTaskError):
         await execute.answer(
-            db_session, child, bob, ask_id=old_ask, option="o1", text="", channel="feishu"
+            db_session, child, alice, ask_id=old_ask, option="o1", text="", channel="feishu"
         )
 
     # 普通轮次没有 propose_plan。
@@ -362,16 +363,16 @@ async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
         "refused"
     )
 
-    # bob 点了最新一版：交回调度员，以 bob（代表人）的身份推进，带上讨论结论。
+    # alice 点了最新一版：交回调度员，以 alice（确认人）的身份推进，带上讨论结论。
     row = await _fresh(db_session, row)
     row.status = "waiting"
     row.waiting_on = {"kind": "task", "codes": [child.code], "wake_on": "any"}
     child = await _fresh(db_session, child)
     await execute.answer(
-        db_session, child, bob, ask_id=child.ask["id"], option="o1", text="", channel="feishu"
+        db_session, child, alice, ask_id=child.ask["id"], option="o1", text="", channel="feishu"
     )
     await flow.settle(
-        db_session, child, before_ask=None, before_status="todo", actor_id=bob.id, base_url=BASE
+        db_session, child, before_ask=None, before_status="todo", actor_id=alice.id, base_url=BASE
     )
     await db_session.commit()
     resumed = await db_session.scalar(
@@ -379,8 +380,29 @@ async def test_discussion_turn_only_summarizes_and_asks_the_tech_owner(
             Task.session_key == f"work:{row.code}", Task.payload["work_trigger"].astext == "resume"
         )
     )
-    assert resumed.user_id == bob.id and "act_as" not in resumed.payload["work_triggered_by"]
+    assert resumed.user_id == alice.id
+    assert resumed.payload["work_triggered_by"]["act_as"] == str(alice.id)
     assert "Incoming Funds" in resumed.payload["work_note"]
+
+
+async def test_discussion_without_a_requirement_owner_asks_the_tech_owner(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.owners = {"tech": row.owners["tech"]}
+    await db_session.flush()
+    talk = await _discussion(db_session, row, alice, [alice])
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "alice 提议改页面名", "plan": "派开发员工改页面名"},
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert child.ask["to_user_id"] == str(bob.id)
 
 
 async def test_an_answer_resumes_as_the_person_who_answered(

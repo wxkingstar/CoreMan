@@ -759,6 +759,21 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 - `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
 
+## 仓库放行
+
+与管理台「仓库放行」页一致：登记一个仓库的合并、上线由谁点同意，平台管理员和 AI 委员会可用。
+
+```bash
+coreman repo-gates list
+coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注]
+coreman repo-gates remove example-org/web-app
+```
+
+- 仓库写 `<组织>/<仓库>`，也可以贴仓库链接；保存时统一成小写。
+- `--kind`：`external` 面向外部用户，`internal` 内部系统。
+- `--approver` 可重复，至少一位（登录名、邮箱、姓名或 id）。名单里任何一位点同意都算数；先后决定默认先问谁、没人答时提醒谁。`set` 整条覆盖，调整顺序就按新的顺序重写一遍。
+- 没登记的仓库照旧由调度员决定问谁。
+
 ## 调度员知识库
 
 AI 委员会与平台管理员能用，与管理台「知识库」页一致，见 [调度员知识库](features/dispatcher-knowledge-base.md)：

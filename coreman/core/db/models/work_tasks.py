@@ -343,3 +343,29 @@ class GithubWebhookEvent(Base):
     )
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))
+
+
+REPO_GATE_KINDS = ("external", "internal")
+
+
+class RepoGate(Base):
+    """仓库放行登记：这个仓库的合并、上线由谁点同意。
+
+    `kind`：external 面向外部用户（研发放行），internal 内部系统（系统负责人放行）。
+    `approvers` 是有序名单，任何一位点同意都算数；顺序只决定默认先问谁、没人答时提醒谁。
+    没登记的仓库照旧由调度员填问谁。
+    """
+
+    __tablename__ = "repo_gates"
+    __table_args__ = (
+        CheckConstraint("kind IN ('external', 'internal')", name="ck_repo_gates_kind"),
+    )
+    # owner/name，小写。
+    repo: Mapped[str] = mapped_column(Text, primary_key=True)
+    kind: Mapped[str] = mapped_column(Text)
+    approvers: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(Uuid()), server_default=text("'{}'"))
+    note: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )

@@ -28,6 +28,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
+from coreman.core.work_tasks import gate
 
 TITLE_MAX = 30
 SUMMARY_MAX = 60
@@ -243,9 +244,12 @@ PLAN_BRIEF_PREFIX = "[问题]\n讨论结论："
 
 
 def can_answer(row: WorkTask, user: User) -> bool:
-    """被问的人自己，或代表人、管理员代答。"""
+    """被问的人自己、仓库放行名单里的人，或代表人、管理员代答。"""
     return bool(row.ask) and (
-        user.id == ask_to(row) or user.id == row.principal_user_id or user.role in MANAGER_ROLES
+        user.id == ask_to(row)
+        or gate.may_approve(row.ask, user.id)
+        or user.id == row.principal_user_id
+        or user.role in MANAGER_ROLES
     )
 
 
@@ -562,7 +566,9 @@ async def answer(
     ask = row.ask
     if not ask or ask.get("id") != ask_id:
         raise WorkTaskError(409, "这个问题已经回答过了或已经变了，请刷新")
-    on_behalf = user.id != ask_to(row)
+    # 仓库放行名单里的人答的是自己的份，不算代答：这张卡的承接人改成他。
+    listed = user.id != ask_to(row) and gate.may_approve(ask, user.id)
+    on_behalf = user.id != ask_to(row) and not listed
     if not can_answer(row, user):
         raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
     keys = {o["key"] for o in ask.get("options", [])} | ({OTHER} if ask.get("other") else set())
@@ -603,6 +609,8 @@ async def answer(
             if manual:
                 # 只交回调度员看（答复的细节），群里的进展卡上不写。
                 detail["platform"] = manual
+        if listed:
+            row.assignee_user_id = user.id
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
         row.summary = clip(
             (f"{who}：" if on_behalf else "") + label + (f"：{text}" if text else ""),

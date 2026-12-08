@@ -26,6 +26,7 @@ export const MENU: readonly MenuItem[] = [
   { key: 'cron', path: '/cron' },
   { key: 'chatLogs', path: '/chat-logs' },
   { key: 'workTasks', path: '/work-tasks' },
+  { key: 'repoGates', path: '/repo-gates', roles: ['ai_committee', 'platform_admin'] },
   { key: 'batches', path: '/batches' },
   { key: 'announcements', path: '/announcements', roles: ['ai_committee', 'platform_admin'] },
   { key: 'releaseNotes', path: '/release-notes' },
@@ -66,7 +67,7 @@ onMounted(async () => {
   } catch { /* 取不到就当标准部署，不显示快速体验版提示 */ }
 })
 const groups = [
-  { key: 'collaboration', keys: ['bots', 'workTasks', 'batches', 'skills', 'cron', 'chatLogs'] },
+  { key: 'collaboration', keys: ['bots', 'workTasks', 'repoGates', 'batches', 'skills', 'cron', 'chatLogs'] },
   { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
   { key: 'governance', keys: ['statistics', 'releaseNotes', 'skillApprovals', 'announcements', 'audit'] },
   { key: 'platform', keys: ['relays', 'autoSwitch', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },

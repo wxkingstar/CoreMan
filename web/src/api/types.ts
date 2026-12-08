@@ -361,6 +361,18 @@ export interface RuntimeOutboxItem {
 /** 排空目标：实例与机器人严格二选一，两个都给或都不给后端返回 422。 */
 export interface DrainIn { instance_id?: string; bot_key?: string }
 
+// ---- 仓库放行 ----
+
+/** 仓库类型（`coreman/api/routers/repo_gates.py`）：面向外部用户 / 内部系统。 */
+export type RepoGateKind = 'external' | 'internal'
+/** 放行人按登记的顺序给出；已停用的照样列出，`active` 为 false。 */
+export interface RepoGateApprover { id: string; name: string; active: boolean }
+export interface RepoGateOut {
+  repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string
+  updated_by: string | null; updated_at: string | null
+}
+export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string }
+
 // ---- 公告 ----
 
 /** 公告范围（`coreman/api/routers/announcements.py::Scope`）。 */

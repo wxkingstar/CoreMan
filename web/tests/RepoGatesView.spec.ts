@@ -1,0 +1,95 @@
+import { flushPromises, mount } from '@vue/test-utils'
+import ElementPlus from 'element-plus'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+// vi.mock 的工厂会被提升到文件顶部，fixture 跟着 vi.hoisted 一起提上去（同 AnnouncementsView.spec）。
+const { ROW } = vi.hoisted(() => ({
+  ROW: {
+    repo: 'example-org/web-app', kind: 'external', note: '主站',
+    approvers: [{ id: 'u2', name: '乙', active: true }, { id: 'u1', name: '甲', active: false }],
+    updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
+  },
+}))
+
+vi.mock('@/api/admin', () => ({
+  repoGates: {
+    list: vi.fn().mockResolvedValue([ROW]),
+    save: vi.fn().mockResolvedValue(ROW),
+    remove: vi.fn().mockResolvedValue(null),
+  },
+  users: { list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, per_page: 20 }) },
+}))
+
+import { repoGates } from '@/api/admin'
+import { i18n } from '@/i18n'
+import RepoGatesView from '@/views/RepoGatesView.vue'
+
+type Form = { repo: string; kind: string; approvers: string[]; note: string }
+
+/** 弹窗 teleport 到 body；点最新挂上去的那一个保存按钮。 */
+async function clickSave() {
+  const buttons = document.querySelectorAll<HTMLButtonElement>('[data-test="save-repo-gate"]')
+  buttons[buttons.length - 1]!.click()
+  await flushPromises()
+}
+
+describe('RepoGatesView', () => {
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(repoGates.save).mockClear()
+  })
+
+  it('lists gates with kind and approvers in stored order', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    expect(wrapper.text()).toContain(i18n.global.t('repoGates.intro'))
+    expect(wrapper.get('[data-test="row-example-org/web-app"]').text()).toBe('example-org/web-app')
+    const text = wrapper.text()
+    expect(text).toContain(i18n.global.t('repoGates.kinds.external'))
+    expect(text.indexOf('1. 乙')).toBeGreaterThanOrEqual(0)
+    expect(text.indexOf('2. 甲')).toBeGreaterThan(text.indexOf('1. 乙'))
+    expect(text).toContain(i18n.global.t('repoGates.inactive'))
+    wrapper.unmount()
+  })
+
+  it('registers a repository with approvers in the chosen order', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="create-repo-gate"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form }
+    Object.assign(vm.form, { repo: ' example-org/admin-console ', kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/admin-console', { kind: 'internal', approvers: ['u3', 'u1'], note: '后台' })
+    wrapper.unmount()
+  })
+
+  it('refuses to save without an approver', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="create-repo-gate"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form }
+    vm.form.repo = 'example-org/web-app'
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('edits an existing gate keeping its repository and order', async () => {
+    const wrapper = mount(RepoGatesView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="edit-example-org/web-app"]').trigger('click')
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: Form }
+    expect(vm.form.approvers).toEqual(['u2', 'u1'])
+    vm.form.kind = 'internal'
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', { kind: 'internal', approvers: ['u2', 'u1'], note: '主站' })
+    wrapper.unmount()
+  })
+})

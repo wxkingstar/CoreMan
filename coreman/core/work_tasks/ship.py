@@ -36,7 +36,7 @@ from coreman.core.db.models import BusinessSystem, User, WorkTask
 from coreman.core.logging import get_logger
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance, Operator, issue_short_token
-from coreman.core.work_tasks import delivery, merge_review
+from coreman.core.work_tasks import delivery, gate, merge_review
 from coreman.core.work_tasks.service import (
     SUMMARY_MAX,
     WorkTaskError,
@@ -143,7 +143,8 @@ def approved_action(ask: dict[str, Any], option: str) -> str | None:
 async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) -> str | None:
     """在合并卡、发布卡上点了同意：核对是谁点的，返回要平台做的事（没配平台做时 None）。
 
-    只认被问的人或这件事的技术负责人；代表人、管理员不能替他们点同意（抛 403）。
+    仓库登记了放行人的只认名单里的人；没登记的只认被问的人或这件事的技术负责人。
+    代表人、管理员不能替他们点同意（抛 403）。
     配了平台做时，开发类任务由平台记批准这一步（拍板人就是点的人）。
     """
     ask = row.ask or {}
@@ -152,7 +153,12 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         return None
     root = await delivery.root_of(session, row)
     tech = str(((root.owners or {}).get("tech") or {}).get("id") or "")
-    if user.id != ask_to(row) and str(user.id) != tech:
+    if gate.approvers(ask):
+        if not gate.may_approve(ask, user.id):
+            raise WorkTaskError(
+                403, f"{WORDS[action]}要这个仓库放行名单里的人自己看过点同意，别人不能代点"
+            )
+    elif user.id != ask_to(row) and str(user.id) != tech:
         raise WorkTaskError(
             403, f"{WORDS[action]}要被问的人或技术负责人自己看过点同意，别人不能代点"
         )
