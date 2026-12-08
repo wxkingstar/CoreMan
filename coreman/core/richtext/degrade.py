@@ -14,7 +14,14 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from coreman.core.richtext.blocks import _LINE, _closes, _opening, has_blocks, split
+from coreman.core.richtext.blocks import (
+    _LINE,
+    _closes,
+    _opening,
+    has_blocks,
+    parse_json,
+    split,
+)
 from coreman.core.richtext.schema import (
     CARTESIAN,
     ITEMIZED,
@@ -52,7 +59,7 @@ def to_markdown(text: str, *, final: bool = True) -> str:
     """整条回复降级：块换成 Markdown，飞书行内标记去掉标签留文字。
 
     流式中途（final=False）没写完的块不输出，免得露出半截 JSON；
-    解析失败的块原样放进 json 代码块，信息不丢。
+    解析失败的块按 invalid_to_markdown 处理，信息不丢。
     """
     parts: list[str] = []
     for seg in split(text, final=final):
@@ -61,8 +68,46 @@ def to_markdown(text: str, *, final: bool = True) -> str:
         elif seg.kind == "block" and seg.model is not None:
             parts.append(block_to_markdown(seg.block or "", seg.model))
         elif seg.kind == "invalid" and seg.text:
-            parts.append(_code_block(seg.text, "json"))
+            parts.append(invalid_to_markdown(seg.block, seg.text))
     return strip_feishu_inline("\n\n".join(p for p in parts if p.strip()))
+
+
+def invalid_to_markdown(kind: str | None, raw: str) -> str:
+    """校验没过的块：时间线认得出步骤时按有序列表输出，其余原样放进 json 代码块。
+
+    时间线作废多半是某一步写成了一整段、超过字数上限；截断会丢内容，贴 JSON 又没法读。
+    """
+    if kind == "timeline":
+        listed = _loose_timeline(raw)
+        if listed:
+            return listed
+    return _code_block(raw.strip(), "json")
+
+
+def _loose_timeline(raw: str) -> str | None:
+    """不按 schema，只要每一步都有文字就列出来；认不出来返回 None。"""
+    try:
+        data = parse_json(raw)
+    except ValueError:
+        return None
+    steps = data.get("steps") if isinstance(data, dict) else data
+    if not isinstance(steps, list) or not steps:
+        return None
+    lines = []
+    for number, step in enumerate(steps, 1):
+        if isinstance(step, str):
+            step = {"text": step}
+        if not isinstance(step, dict):
+            return None
+        text = step.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return None
+        time = step.get("time")
+        prefix = f"{time.strip()}  " if isinstance(time, str) and time.strip() else ""
+        # 续行缩进三格，多段文字仍属于同一个列表项。
+        body = "\n   ".join(line.strip() for line in text.strip().splitlines() if line.strip())
+        lines.append(f"{number}. {prefix}{body}")
+    return "\n".join(lines)
 
 
 def block_to_markdown(kind: str, model: BaseModel) -> str:

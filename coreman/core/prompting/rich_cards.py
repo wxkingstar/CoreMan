@@ -54,7 +54,9 @@ converted automatically. `person` cells hold an email or login name (or a list).
 - callout: {"level": info|success|warning|danger, "title"?, "text"}.
 - item: {"title", "image"?: https URL, "eyebrow"?, "meta"?: [strings], "code"?, \
 "highlight"?: {"text", "level"}, "tags"?, "link"?} — one product, order or person.
-- timeline: {"steps": [{"time"?, "text", "status": done|current|warning|error|pending}]}.
+- timeline: {"steps": [{"time"?, "text", "status": done|current|warning|error|pending}]} — \
+up to 20 steps; each `text` is one short sentence, at most 200 characters. Longer \
+explanation of a step goes in the prose outside the block.
 - columns: {"columns": [[child blocks], [child blocks]]} — 2–3 side-by-side columns; a child \
 is {"type": "markdown", "text"} or any of kpi/chart/callout/item/timeline/people/note with a \
 "type" field.
