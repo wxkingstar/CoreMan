@@ -39,12 +39,14 @@ class Rendered:
     segments: list[str | Image] = field(default_factory=list)
     file_key: str | None = None
     file_name: str | None = None
+    # 视频消息同样带一个可下载的文件，只是文字说明写「视频」。
+    file_label: str = "文件"
 
     def text(self, image: str = "[图片]") -> str:
         """纯文字形态：图片换成占位，文件写成一行说明。"""
         pieces = [s if isinstance(s, str) else image for s in self.segments]
         if self.file_key:
-            pieces.append(f"[文件: {self.file_name or '未知文件名'}]")
+            pieces.append(f"[{self.file_label}: {self.file_name or '未知文件名'}]")
         return bounded("\n".join(p for p in pieces if p.strip()))
 
     @property
@@ -399,7 +401,11 @@ def render(
     elif msg_type == "audio":
         add("[语音消息，飞书不提供文字内容]")
     elif msg_type == "media":
-        add(f"[视频: {_str(content.get('file_name')) or '未命名'}]")
+        out.file_key = _str(content.get("file_key")) or None
+        out.file_name = _str(content.get("file_name")) or None
+        out.file_label = "视频"
+        if not out.file_key:
+            add(f"[视频: {out.file_name or '未命名'}]")
     elif msg_type == "sticker":
         add("[表情包]")
     elif msg_type == "interactive":

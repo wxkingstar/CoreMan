@@ -331,6 +331,25 @@ def test_forwarded_chats_stickers_and_videos_are_rendered_by_the_worker():
     assert plain is not None and "self_render" not in plain.reply_context
 
 
+def test_video_is_received_as_a_downloadable_file():
+    raw = copy.deepcopy(RAW)
+    raw["event"]["message"].update(
+        message_type="media",
+        content=json.dumps(
+            {"file_key": "file_v3_video", "image_key": "img_cover", "file_name": "a.mp4"}
+        ),
+    )
+    message = normalize_event(raw, **KW)
+    assert message is not None and "self_render" not in message.reply_context
+    assert [part.model_dump() for part in message.parts] == [
+        {
+            "type": "file",
+            "ref": {"message_id": "om1", "file_key": "file_v3_video", "type": "file"},
+            "filename": "a.mp4",
+        }
+    ]
+
+
 def test_topic_messages_carry_their_thread():
     raw = copy.deepcopy(RAW)
     raw["event"]["message"]["thread_id"] = "omt_topic"

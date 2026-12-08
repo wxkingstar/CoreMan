@@ -287,3 +287,21 @@ async def test_feishu_voice_is_transcribed_before_it_reaches_the_model() -> None
     # 没配转写服务：照旧「暂不支持」。
     plain = await ContentBuilder(_VoiceFetcher(), platform="feishu").build([part], text="")  # type: ignore[arg-type]
     assert plain.failed == msg("voice_unsupported")
+
+
+async def test_video_file_tells_the_model_to_extract_frames(
+    builder: ContentBuilder, fake: FakeMedia
+) -> None:
+    url = fake.add("/v", b"video", aeskey=KEY)
+    hint = msg("media_video_hint")
+    built = await builder.build([_file(url, "bug.mp4")], text="")
+    assert built.parts[0] == _text(f"{msg('media_prompt_file', name='bug.mp4')} {hint}")
+    assert built.file_info == {"filename": "bug.mp4", "size": 5, "mime": "video/mp4"}
+
+    mixed = await builder.build([_text("看下这个"), _file(url, "bug.mp4")], text="看下这个")
+    assert _text(f"{msg('media_prompt_file', name='bug.mp4')} {hint}") in mixed.parts
+
+    ref = {"url": url, "aeskey": KEY, "filename": "bug.mp4"}
+    quoted = await builder.build([_quote("file", refs=[ref])], text="修一下")
+    prefix = msg("quote_file_prefix", name="bug.mp4", text="修一下")
+    assert quoted.parts[0] == _text(f"{prefix}\n\n{hint}")
