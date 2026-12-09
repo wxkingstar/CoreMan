@@ -17,7 +17,6 @@ from coreman.core.db.models import (
     Task,
     User,
     UserIdentity,
-    UserReached,
     WorkTask,
     WorkTaskFeishuGrant,
 )
@@ -44,9 +43,8 @@ PURPOSE = "新建 11 月待改归属表，请你填写后交回"
 
 
 async def scene(db_session, app):
-    """员工在做一件以 Reader 的身份交出去的事：没有群，卡发到他和员工的私聊。"""
+    """员工在做一件以 Reader 的身份交出去的事：没有群，卡按 user_id 私信给他。"""
     bot, user, _ = await setup(db_session, app)
-    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="oc_private"))
     row = await task_service.create(
         db_session, user, title="出一张填写表", assignee=task_service.Assignee("bot", bot.id)
     )
@@ -107,7 +105,8 @@ async def press(db_session, bot, grant_row, verb, *, user_id="human", open_id="o
         "event_key": fa.CARD_EVENT,
         "level": f"{verb}:{grant_row.id}",
     }
-    chat_id = grant_row.chat_id
+    # 私信发的卡：点击来自他和员工的私聊。
+    chat_id = grant_row.chat_id or "oc_private"
     event = InboundEvent(
         bot_id=bot.id,
         platform="feishu",
@@ -219,15 +218,11 @@ async def test_asking_sends_one_card_and_parks_the_task_without_waking_the_paren
     assert out["ok"] and "结束这一轮" in out["next"]
 
     grant_row = await only_grant(db_session)
-    assert (grant_row.status, grant_row.user_id, grant_row.chat_id) == (
-        "asked",
-        user.id,
-        "oc_private",
-    )
+    assert (grant_row.status, grant_row.user_id, grant_row.chat_id) == ("asked", user.id, "")
     card = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"work-feishu-grant:{grant_row.id}")
     )
-    assert card.target == {"chat_id": "oc_private"} and card.bot_id == bot.id
+    assert card.target == {"user_id": "human"} and card.bot_id == bot.id
     assert PURPOSE in str(card.payload["card"]) and "同意" in str(card.payload["card"])
 
     row = await fresh(db_session, WorkTask, row.id)
@@ -531,3 +526,58 @@ async def test_the_turn_mounts_the_tools_only_with_an_active_grant(app, db_sessi
         grant_row.id
     )
     assert "Reader" in prompt and "coreman_feishu_docs" in prompt
+
+
+async def test_the_card_goes_to_the_group_only_when_the_employee_is_in_it(
+    app, db_session, db_engine, monkeypatch
+):
+    from coreman.core.chat import collaboration_setup
+    from coreman.core.work_tasks import patrol
+
+    bot, user, row, turn = await scene(db_session, app)
+    row.platform, row.chat_id, row.dispatcher_bot_id = "feishu", "oc_task_group", bot.id
+    await db_session.commit()
+    seen = []
+
+    async def not_in_group(bot_row, chat_id, cipher, *, cached=False):
+        seen.append(chat_id)
+        return False
+
+    monkeypatch.setattr(collaboration_setup, "in_chat", not_in_group)
+    await ask(db_session, app, row, bot, turn)
+    grant_row = await only_grant(db_session)
+    assert seen == ["oc_task_group"] and grant_row.chat_id == ""
+    card = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"work-feishu-grant:{grant_row.id}")
+    )
+    assert card.target == {"user_id": "human"}
+    # 等本人点卡：算在人手里，巡检不叫调度员。
+    assert await patrol._with_human(db_session, await fresh(db_session, WorkTask, row.id))
+
+    # 他在私聊里点同意：记下这个会话。
+    await connected(db_session, app, bot, user)
+    assert await click(
+        db_session, db_engine, await press(db_session, bot, grant_row, "approve")
+    ) == ("work_feishu_grant_active")
+    assert (await only_grant(db_session)).chat_id == "oc_private"
+
+
+async def test_the_card_goes_to_the_task_group_when_the_employee_is_in_it(
+    app, db_session, monkeypatch
+):
+    from coreman.core.chat import collaboration_setup
+
+    bot, user, row, turn = await scene(db_session, app)
+    row.platform, row.chat_id, row.dispatcher_bot_id = "feishu", "oc_task_group", bot.id
+    await db_session.commit()
+
+    async def in_group(bot_row, chat_id, cipher, *, cached=False):
+        return True
+
+    monkeypatch.setattr(collaboration_setup, "in_chat", in_group)
+    await ask(db_session, app, row, bot, turn)
+    grant_row = await only_grant(db_session)
+    card = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"work-feishu-grant:{grant_row.id}")
+    )
+    assert grant_row.chat_id == "oc_task_group" and card.target == {"chat_id": "oc_task_group"}
