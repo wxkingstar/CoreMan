@@ -251,6 +251,13 @@ class SchedulerService(Service):
                 async with self._factory() as session:
                     counts["feishu_doc_resumes"] = await docs_tick(session, now, self._cipher)
                     await session.commit()
+                from coreman.core.work_tasks.feishu_access import tick as work_feishu_tick
+
+                async with self._factory() as session:
+                    counts["work_feishu_grants"] = await work_feishu_tick(
+                        session, self._cipher, now
+                    )
+                    await session.commit()
                 from coreman.core.cloud_proxy.resume import tick as approval_tick
 
                 async with self._factory() as session:

@@ -912,7 +912,8 @@ def restartable(row: WorkTask) -> bool:
     return (
         row.assignee_bot_id is not None
         and row.status == "waiting"
-        and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL)
+        # feishu_grant：在等人点「以你的身份操作飞书文档」的卡（见 feishu_access）。
+        and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL, "feishu_grant")
     )
 
 

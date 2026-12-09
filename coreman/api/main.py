@@ -81,6 +81,7 @@ from coreman.api.routers import (
     wecom_app_callback,
     wecom_bots,
     wecom_personal,
+    work_feishu,
     work_task_tools,
     work_tasks,
 )
@@ -236,6 +237,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(runtime_evacuate.router)
     app.include_router(feishu_personal.router)
     app.include_router(feishu_docs.router)
+    app.include_router(work_feishu.router)
     app.include_router(feishu_apps.router)
     app.include_router(wecom_bots.router)
     app.include_router(wecom_personal.router)
