@@ -992,6 +992,7 @@ export default {
       title: '切换运行时',
       current: '当前',
       runtime: '运行时',
+      allTypes: '全部',
       onlyAmple: '只看容量充足',
       onlyAmpleHint: '5 小时与 7 天用量都低于 70%',
       noAmple: '没有容量充足的运行时，取消勾选可查看全部',

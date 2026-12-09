@@ -994,6 +994,7 @@ export default {
       title: 'ランタイムを切り替え',
       current: '現在',
       runtime: 'ランタイム',
+      allTypes: 'すべて',
       onlyAmple: '余裕のあるものだけ',
       onlyAmpleHint: '5 時間・7 日の使用量がどちらも 70% 未満',
       noAmple: '余裕のあるランタイムがありません。チェックを外すとすべて表示されます',
