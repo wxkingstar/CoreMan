@@ -62,7 +62,13 @@ from runtime_daemon.logs import (
 )
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
 from runtime_daemon.sandbox import remove_tree
-from runtime_daemon.seats import SeatLogins, Seats, cli_env, opencode_auth_file
+from runtime_daemon.seats import (
+    SeatLogins,
+    Seats,
+    cli_env,
+    opencode_auth_file,
+    opencode_generation,
+)
 from runtime_daemon.state_mirror import PROVIDERS as MIRROR_PROVIDERS
 from runtime_daemon.state_mirror import MirrorQueue
 from runtime_daemon.tls import build_trust_bundle, client_context
@@ -356,7 +362,7 @@ def opencode_stored(env: dict) -> dict:
         return {}
     try:
         proc = subprocess.run(
-            [path, "auth", "list"],
+            [path, "auth", "list", *(["--standalone"] if opencode_generation() >= 2 else [])],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -884,6 +890,8 @@ class RuntimeAgent(Agent):
                 return self.codex_limits(env=self.daemon.seats.env(self.provider, seat_id))
             if self.provider == "antigravity":
                 return self.antigravity_limits()
+            if self.provider == "opencode":
+                return self.opencode_limits(env=self.daemon.seats.env(self.provider, seat_id))
             return self.claude_limits(socket_path)
 
         cap = self.daemon.capabilities.get(self.provider) or {}
@@ -928,10 +936,13 @@ class RuntimeAgent(Agent):
                 continue
 
     def seat_limits(self, seat_id: str) -> dict:
-        """按席位读一次额度：Codex 问 app-server（不消耗模型用量），Claude 发一次最小请求。"""
+        """按席位读一次额度：Codex 问 app-server、OpenCode 问 Go 的用量接口（都不消耗模型用量），
+        Claude 发一次最小请求。"""
         env = self.daemon.seats.env(self.provider, seat_id)
         if self.provider == "codex":
             return self.codex_limits(env=env)
+        if self.provider == "opencode":
+            return self.opencode_limits(env=env)
         if self.provider == "claude":
             return claude_seat_limits(env, self.root / ".coreman-health")
         raise OperationError("这种 AI 没有额度数据")
