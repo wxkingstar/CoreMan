@@ -37,7 +37,6 @@ from coreman.core.db.models import (
     FeishuPersonalGrant,
     Task,
     User,
-    UserReached,
     WorkTask,
     WorkTaskFeishuGrant,
 )
@@ -202,17 +201,19 @@ def reaches(row: FeishuPersonalGrant, keys: tuple[str, ...]) -> bool:
 # ---- 员工请求 ------------------------------------------------------------------------------
 
 
-async def _chat_for(session: AsyncSession, root: WorkTask, bot: Bot, user: User) -> str | None:
-    """卡发到哪：调度员建的任务群（员工被派活时已拉进群），否则他和这位员工的私聊。"""
-    if (
-        root.dispatcher_bot_id is not None
-        and root.platform == "feishu"
-        and root.chat_id
-        and root.chat_id.startswith("oc_")
-    ):
-        return root.chat_id
-    reached = await session.get(UserReached, (bot.id, user.id))
-    return reached.platform_chat_id if reached is not None and reached.platform_chat_id else None
+async def _chat_for(cipher: Cipher, root: WorkTask, bot: Bot) -> str:
+    """卡发到哪：这件事的群，且这位员工的机器人确实在群里；否则返回空串，按 user_id 私信本人。
+
+    任务群里的消息多由调度员发，派活的员工不一定被拉进了群：不在群里时发群会失败，卡就没人看见。
+    """
+    from coreman.core.chat.collaboration_setup import in_chat
+
+    if not (root.platform == "feishu" and root.chat_id and root.chat_id.startswith("oc_")):
+        return ""
+    try:
+        return root.chat_id if await in_chat(bot, root.chat_id, cipher, cached=True) else ""
+    except ValueError:
+        return ""
 
 
 def park(row: WorkTask, grant: WorkTaskFeishuGrant, user: User) -> str:
@@ -246,7 +247,8 @@ async def request(
     if chat_task.user_id is None:
         raise Refused("这一轮不以任何人的身份做，没法请人授权")
     user = await session.get(User, chat_task.user_id)
-    if user is None or user.status != "active" or not await feishu_user_id(session, user.id):
+    pid = await feishu_user_id(session, user.id) if user is not None else None
+    if user is None or user.status != "active" or not pid:
         raise Refused("这一轮以谁的身份做的那个人没有飞书身份，没法请他授权")
     root = await delivery.root_of(session, row)
     if root.status in CLOSED:
@@ -263,12 +265,8 @@ async def request(
         grant.status, grant.reason = "failed", "飞书授权已失效"
         grant = None
     if grant is None:
-        chat_id = await _chat_for(session, root, bot, user)
-        if chat_id is None:
-            raise Refused(
-                f"没有能发卡片给{name_of(user)}的会话：这件事没有群，他也没私聊过你。"
-                "用 report_stuck 请他先私聊你一句"
-            )
+        # 空串＝私信本人，点卡片时记下是哪个会话。
+        chat_id = await _chat_for(cipher, root, bot)
         grant = WorkTaskFeishuGrant(
             root_id=root.id,
             work_task_id=row.id,
@@ -281,7 +279,7 @@ async def request(
         )
         session.add(grant)
         await session.flush()
-        await _send_card(session, root, bot, user, grant)
+        await _send_card(session, root, bot, user, pid, grant)
     else:
         # 卡已经发了、或在等他授权：这件事接着等同一张卡，不重复打扰。
         grant.work_task_id = row.id
@@ -303,12 +301,17 @@ async def request(
 
 
 async def _send_card(
-    session: AsyncSession, root: WorkTask, bot: Bot, user: User, grant: WorkTaskFeishuGrant
+    session: AsyncSession,
+    root: WorkTask,
+    bot: Bot,
+    user: User,
+    pid: str,
+    grant: WorkTaskFeishuGrant,
 ) -> None:
     from coreman.core.work_tasks import cards
 
     mention = None
-    if grant.chat_id == root.chat_id:
+    if grant.chat_id:
         found = await cards.group_mention(session, root, bot.id, user.id)
         mention = found[0] if found else None
     await outbox.add(
@@ -317,7 +320,7 @@ async def _send_card(
         platform="feishu",
         kind="send",
         dedupe_key=f"work-feishu-grant:{grant.id}",
-        target={"chat_id": grant.chat_id},
+        target={"chat_id": grant.chat_id} if grant.chat_id else {"user_id": pid},
         payload={"card": card(grant, bot.name, root.code or "", user, mention)},
     )
 

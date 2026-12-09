@@ -80,7 +80,8 @@ async def handle(
         .where(WorkTaskFeishuGrant.id == grant_id, WorkTaskFeishuGrant.bot_id == bot.id)
         .with_for_update()
     )
-    if grant is None or grant.chat_id != inbound.chat_id:
+    # 私信发的卡（chat_id 为空）：card_actions 已核对这张卡是按点击人的 user_id 直接发给他的。
+    if grant is None or (grant.chat_id and grant.chat_id != inbound.chat_id):
         return "ignored"
     user = await clicker(session, inbound)
     identity = click_identity(inbound)
@@ -112,6 +113,7 @@ async def handle(
         await _update(session, bot, inbound, f"{name_of(user)}没有同意，不会以你的身份操作飞书。")
         return "work_feishu_grant_declined"
     grant.open_id, grant.platform_user_id, grant.tenant_key = identity
+    grant.chat_id = grant.chat_id or inbound.chat_id
     grant.click_task_id = ctx.task.id
     if await fa.personal(session, ctx.cipher, grant, ctx.task) is not None:
         await fa.activate(session, grant, user)
