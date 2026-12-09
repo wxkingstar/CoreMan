@@ -18,6 +18,7 @@ import io
 import json
 import math
 import random
+import re
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -1040,6 +1041,65 @@ def _brief(result: dict[str, Any]) -> str:
     return text[:BRIEF_MAX] + ("…" if len(text) > BRIEF_MAX else "")
 
 
+# 服务端出错、超时、限流才值得原样再发；其余 4xx 是业务系统按规则拒绝（状态不允许、参数不对、
+# 没有权限……），再发多少次结果都一样。
+_TRANSIENT = (408, 425, 429)
+
+
+def retryable(status: str, code: int | None) -> bool:
+    if status == "unreachable":
+        return True
+    return status == "http_error" and (code is None or code >= 500 or code in _TRANSIENT)
+
+
+def _retryable_rows() -> Any:
+    return or_(
+        SystemBatchItem.status == "unreachable",
+        (SystemBatchItem.status == "http_error")
+        & or_(
+            SystemBatchItem.status_code.is_(None),
+            SystemBatchItem.status_code >= 500,
+            SystemBatchItem.status_code.in_(_TRANSIENT),
+        ),
+    )
+
+
+_SAID = ("message", "msg", "errorMessage", "error_message", "error_description", "detail")
+_CODES = ("errorCode", "error_code", "code")
+_SAID_IN_TEXT = re.compile(r'"(?:message|msg)": "((?:[^"\\]|\\.)*)"')
+
+
+def said(brief: str, limit: int = 200) -> str:
+    """What the business system said about an item, for people: its own message (and error code)
+    rather than the whole raw reply, whose middle a cut would drop."""
+    try:
+        data = json.loads(brief)
+    except ValueError:
+        found = _SAID_IN_TEXT.search(brief)
+        return confirm._plain(found.group(1) if found else brief, limit)
+    messages: list[tuple[int, str]] = []
+    codes: list[tuple[int, str]] = []
+
+    def walk(value: Any, depth: int) -> None:
+        if isinstance(value, dict):
+            for key, inner in value.items():
+                if isinstance(inner, str) and inner.strip() and key in (*_SAID, *_CODES):
+                    (messages if key in _SAID else codes).append((depth, inner.strip()))
+                else:
+                    walk(inner, depth + 1)
+        elif isinstance(value, list):
+            for inner in value:
+                walk(inner, depth + 1)
+
+    walk(data, 0)
+    # 最里层的是业务系统自己的说法，外层多半是平台或网关的转述。
+    message = max(messages, key=lambda m: m[0])[1] if messages else ""
+    code = max(codes, key=lambda c: c[0])[1] if codes else ""
+    if code and code not in message:
+        message = f"{message}（{code}）" if message else code
+    return confirm._plain(message or brief, limit)
+
+
 class ItemCrashed(Exception):
     """Sending one item raised something unexpected. Whether the request left is not known; the
     caller rolls back, records the item as unknown (`mark_unknown`) and carries on with a fresh
@@ -1337,7 +1397,7 @@ async def _streak(session: AsyncSession, state: InteractionState) -> bool:
 def _item_line(item: SystemBatchItem, request: dict[str, Any], brief: str) -> str:
     code = f"（{item.status_code}）" if item.status_code else ""
     text = f"第 {item.seq} 项{_named(request)}：{LABELS[item.status]}{code}"
-    return text + (" " + confirm._plain(brief, 120) if brief and item.status != "ok" else "")
+    return text + (" " + said(brief) if brief and item.status != "ok" else "")
 
 
 def _decide(origin: int, state_id: uuid.UUID, left: int) -> dict[str, Any]:
@@ -1462,6 +1522,7 @@ async def _restart(session: AsyncSession, state: InteractionState, meta: dict[st
         "revived",
         "revived_at",
         "revived_done",
+        "quiet",
     ):
         meta.pop(key, None)
     meta.update(
@@ -1485,13 +1546,14 @@ async def go(session: AsyncSession, state: InteractionState) -> bool:
 
 
 async def requeue(session: AsyncSession, state: InteractionState, verb: str, now: datetime) -> int:
-    """After a batch ended: run the items not run yet (`CONTINUE`) or the failed ones (`RETRY`)
-    again, while the batch is kept. Items whose outcome is unknown are never sent again. Returns
-    how many were queued. `state` is locked by the caller."""
+    """After a batch ended: run the items not run yet (`CONTINUE`) or the failed ones worth
+    retrying (`RETRY`) again, while the batch is kept. Items whose outcome is unknown are never
+    sent again, nor ones the business system refused by its rules. Returns how many were queued.
+    `state` is locked by the caller."""
     kept = state.expires_at is not None and aware_utc(state.expires_at) > now
     if state.status != "submitted" or not state.state.get("finished_at") or not kept:
         return 0
-    again = ("skipped",) if verb == CONTINUE else FAILED
+    again = SystemBatchItem.status == "skipped" if verb == CONTINUE else _retryable_rows()
     values: dict[str, Any] = {
         "status": "pending",
         "status_code": None,
@@ -1500,9 +1562,7 @@ async def requeue(session: AsyncSession, state: InteractionState, verb: str, now
         "finished_at": None,
     }
     result = await session.execute(
-        update(SystemBatchItem)
-        .where(SystemBatchItem.batch_id == state.id, SystemBatchItem.status.in_(again))
-        .values(**values)
+        update(SystemBatchItem).where(SystemBatchItem.batch_id == state.id, again).values(**values)
     )
     count = int(getattr(result, "rowcount", 0) or 0)
     if not count:
@@ -1519,8 +1579,34 @@ async def requeue(session: AsyncSession, state: InteractionState, verb: str, now
             item.idempotency_key = str(uuid.uuid4())
     meta = dict(state.state)
     meta["round"] = int(meta.get("round") or 0) + 1
+    meta["again"] = verb
+    if verb == RETRY:
+        meta["retries"] = int(meta.get("retries") or 0) + 1
     await _restart(session, state, meta)
     return count
+
+
+async def refused(session: AsyncSession, state: InteractionState) -> int:
+    """How many failed items of an ended batch the business system refused by its rules, so
+    retrying them as they are cannot help."""
+    if not state.state.get("finished_at"):
+        return 0
+    count = await session.scalar(
+        select(func.count())
+        .select_from(SystemBatchItem)
+        .where(
+            SystemBatchItem.batch_id == state.id,
+            SystemBatchItem.status == "http_error",
+            ~_retryable_rows(),
+        )
+    )
+    return int(count or 0)
+
+
+REFUSED_HINT = (
+    "业务系统按规则拒绝了（如状态不允许、参数不对、没有权限），原样重试结果不会变："
+    "请先在业务系统里处理，或直接回复我换个做法。"
+)
 
 
 async def mark_unknown(
@@ -1545,7 +1631,10 @@ async def mark_unknown(
 
 
 async def resume(session: AsyncSession, origin: Task, state: InteractionState, note: str) -> None:
-    """Continue the conversation that staged the batch with its outcome (once per batch)."""
+    """Continue the conversation that staged the batch with its outcome (once per batch, and once
+    more per later round unless a retry changed nothing: the card already says so)."""
+    if state.state.get("quiet"):
+        return
     await tasks.enqueue(
         session,
         tasks.NewTask(
@@ -1659,7 +1748,24 @@ async def finish(
     total = int(meta["count"])
     all_ok = found["ok"] == total
     stopped = bool(meta.get(STOP))
-    lines = [f"共 {total} 项：{tally(found)}。"]
+    retries = int(meta.get("retries") or 0) if meta.get("again") == RETRY else 0
+    lines = []
+    quiet = False
+    if retries:
+        # 这一轮重发的：重试开跑之后才有结果的那些（没轮到的记为未执行，不算在内）。
+        since = aware_utc(datetime.fromisoformat(str(meta["started_at"])))
+        this_round = Counter(
+            item.status
+            for item, _ in rows
+            if item.status != "skipped"
+            and item.finished_at is not None
+            and aware_utc(item.finished_at) >= since
+        )
+        sent = sum(this_round.values())
+        lines.append(f"第 {retries} 次重试：重发 {sent} 项，{tally(this_round)}。")
+        # 重试什么都没改变：卡片已经说清楚，不再续接一轮对话。
+        quiet = not this_round["ok"] and not halted and not stopped
+    lines.append(f"共 {total} 项：{tally(found)}。")
     if halted:
         lines.append(f"中途停下：{halted}。剩下的没有执行。")
     elif stopped:
@@ -1670,18 +1776,21 @@ async def finish(
         code = f"（{item.status_code}）" if item.status_code else ""
         lines.append(
             f"第 {item.seq} 项{_named(request)}：{LABELS[item.status]}{code} "
-            + confirm._plain(briefs[item.seq], 120)
+            + said(briefs[item.seq])
         )
     if len(failed) > FAILURES_ON_CARD:
         lines.append(f"…另有 {len(failed) - FAILURES_ON_CARD} 项没有成功，见结果下载")
     origin_id = int(meta["origin_task_id"])
     again: list[dict[str, Any]] = []
-    retryable = found["http_error"] + found["unreachable"]
+    worth = sum(retryable(item.status, item.status_code) for item, _ in rows)
+    rules = found["http_error"] + found["unreachable"] - worth
+    if rules:
+        lines.append(f"失败的项里有 {rules} 项是{REFUSED_HINT}")
     if found["skipped"]:
         label = f"继续执行剩余 {found['skipped']} 项"
         again.append(_button(origin_id, locked.id, label, CONTINUE, "primary"))
-    if retryable:
-        label = f"重试失败的 {retryable} 项"
+    if worth:
+        label = f"重试失败的 {worth} 项"
         again.append(_button(origin_id, locked.id, label, RETRY, "default"))
     if again:
         lines.append("")
@@ -1694,7 +1803,12 @@ async def finish(
         "schema": "2.0",
         "header": {
             "template": "green" if all_ok else "red",
-            "title": {"tag": "plain_text", "content": "已完成" if all_ok else "没有全部完成"},
+            "title": {
+                "tag": "plain_text",
+                "content": "已完成"
+                if all_ok
+                else (f"第 {retries} 次重试后仍没有全部完成" if retries else "没有全部完成"),
+            },
             "subtitle": {
                 "tag": "plain_text",
                 "content": confirm._plain(f"{meta['system_name']} · {_title(meta)}"),
@@ -1723,7 +1837,7 @@ async def finish(
     await confirm.update_card(
         session, locked, body, dedupe_key=f"{meta.get('card_key')}:result:{round_}"
     )
-    meta = {**meta, "finished_at": now.isoformat()}
+    meta = {**meta, "finished_at": now.isoformat(), "quiet": quiet}
     meta.pop("paused", None)
     meta.pop("trial", None)
     locked.state = meta
@@ -1746,6 +1860,11 @@ async def finish(
         note.append(f"{_stopper(meta)}，剩下的没有执行。")
     for item, request in failed[:FAILURES_TO_MODEL]:
         note.append(f"第 {item.seq} 项{_named(request)}：{LABELS[item.status]} " + briefs[item.seq])
+    if rules:
+        note.append(
+            f"其中 {rules} 项是业务系统按规则拒绝的，卡片上没有给重试按钮：用用户能懂的话说明"
+            "拒绝原因（如当前状态不允许这样改），并给出可行的下一步，不要原样再提交一遍。"
+        )
     if url:
         note.append("完整结果已在卡片上给用户提供 CSV 下载。")
     if found["unknown"]:

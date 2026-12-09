@@ -45,6 +45,8 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeBusinessSystem:
         sent.append({**body, "key": request.headers.get("idempotency-key")})
         if body["sku"].startswith("BAD"):
             return httpx.Response(422, json={"code": 422, "message": "sku rejected"})
+        if body["sku"].startswith("DOWN"):
+            return httpx.Response(503, json={"message": "stock service down"})
         return httpx.Response(200, json={"code": 0, "data": {"sku": body["sku"]}})
 
     system.routes[("POST", "/api/stock/documents")] = create
@@ -1033,7 +1035,7 @@ async def test_a_pause_nobody_answers_ends_the_batch(
 async def test_ten_failures_in_a_row_pause_the_batch_and_failed_items_can_be_retried(
     client, app, db_session, db_engine, fake, small_trial
 ) -> None:
-    skus = [f"S{i}" for i in range(5)] + [f"BAD{i}" for i in range(10)] + ["T1", "T2"]
+    skus = [f"S{i}" for i in range(5)] + [f"DOWN{i}" for i in range(10)] + ["T1", "T2"]
     bot, task, state = await confirmed(client, app, db_session, db_engine, *skus)
     await run_all(db_session, db_engine)
     await click(db_session, db_engine, bot, task, state.id, batch.GO)
@@ -1041,7 +1043,7 @@ async def test_ten_failures_in_a_row_pause_the_batch_and_failed_items_can_be_ret
     assert await statuses(db_session) == ["ok"] * 5 + ["http_error"] * 10 + ["pending"] * 2
     paused = (await updates(db_session))[-1]
     assert paused["header"]["title"]["content"] == "连续 10 项没有成功，已暂停"
-    assert "sku rejected" in text_of(paused)
+    assert "stock service down" in text_of(paused)
     assert "连续 10 项没有成功" in (await notices(db_session))[-1]
 
     await click(db_session, db_engine, bot, task, state.id, batch.GO)
@@ -1071,6 +1073,65 @@ async def test_ten_failures_in_a_row_pause_the_batch_and_failed_items_can_be_ret
     assert all((after[seq] != before[seq]) == (6 <= seq <= 15) for seq in before)
     assert (await updates(db_session))[-1]["header"]["title"]["content"] == "已完成"
     assert len(await resumed(db_session)) == 2
+
+
+async def test_items_refused_by_the_rules_get_no_retry_and_their_reason_in_full(
+    client, app, db_session, db_engine, fake
+) -> None:
+    reply = {
+        "code": 40905,
+        "data": {"errorCode": "INVALID_STATUS_TRANSITION"},
+        "message": "Invalid status transition from DRAFT_STEP_2 to PUBLISHED " + "x" * 80,
+    }
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(409, json=reply)
+    bot, task, state = await confirmed(client, app, db_session, db_engine, "A")
+    await run_all(db_session, db_engine)
+    final = (await updates(db_session))[-1]
+    text = text_of(final)
+    assert buttons(final) == {}
+    assert "失败（409） Invalid status transition from DRAFT_STEP_2" in text
+    assert "（INVALID_STATUS_TRANSITION）" in text and "原样重试结果不会变" in text
+    (follow,) = await resumed(db_session)
+    assert "不要原样再提交一遍" in follow.payload[confirm.RESULT_KEY]
+
+    # 旧卡片上的重试按钮：不重发，说明原因。
+    assert await click(db_session, db_engine, bot, task, state.id, batch.RETRY) == (
+        "systems_batch_not_retryable"
+    )
+    assert await run_all(db_session, db_engine) == 0
+    assert "失败的 1 项是业务系统按规则拒绝了" in (await notices(db_session))[-1]
+
+
+async def test_a_retry_that_changes_nothing_says_so_without_another_turn(
+    client, app, db_session, db_engine, fake
+) -> None:
+    bot, task, state = await confirmed(client, app, db_session, db_engine, "A", "DOWN-2")
+    await run_all(db_session, db_engine)
+    assert buttons((await updates(db_session))[-1]) == {"重试失败的 1 项": batch.RETRY}
+    for times in (1, 2):
+        await click(db_session, db_engine, bot, task, state.id, batch.RETRY)
+        await run_all(db_session, db_engine)
+        final = (await updates(db_session))[-1]
+        assert final["header"]["title"]["content"] == f"第 {times} 次重试后仍没有全部完成"
+        assert text_of(final).startswith(f"第 {times} 次重试：重发 1 项，成功 0，失败 1。")
+        assert "stock service down" in text_of(final)
+        assert len(await resumed(db_session)) == 1
+
+    # 这次重试有项成功了：续接一轮对话。
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        200, json={"code": 0}
+    )
+    await click(db_session, db_engine, bot, task, state.id, batch.RETRY)
+    await run_all(db_session, db_engine)
+    assert (await updates(db_session))[-1]["header"]["title"]["content"] == "已完成"
+    assert len(await resumed(db_session)) == 2
+
+
+def test_said_picks_the_business_systems_own_words() -> None:
+    assert batch.said('{"ok": false, "status": 500}') == '{"ok": false, "status": 500}'
+    assert batch.said('{"message": "outer", "data": {"msg": "inner"}}') == "inner"
+    cut = '{"data": {"message": "库存不足", "rest": "' + "y" * 300 + "…"
+    assert batch.said(cut) == "库存不足"
 
 
 async def test_a_group_asker_is_mentioned(client, app, db_session, fake) -> None:

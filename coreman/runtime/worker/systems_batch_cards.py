@@ -114,6 +114,11 @@ async def handle(
         else:
             queued = bool(await batch.requeue(session, state, verb, now))
         if not queued:
+            if verb == batch.RETRY and (count := await batch.refused(session, state)):
+                # 旧卡片上的重试按钮：剩下的都是按规则拒绝的，说一声，免得点了没反应。
+                text = f"失败的 {count} 项是{batch.REFUSED_HINT}"
+                await batch.notify(session, state, f"refused:{inbound.id}", text)
+                return "systems_batch_not_retryable"
             return "ignored"
         await confirm.update_card(
             session,

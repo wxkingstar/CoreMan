@@ -105,6 +105,8 @@ Outcome = Literal[
     # 任务提问卡：已收下；这张卡已经认不出来（换成了新卡、记录对不上），点了不会生效。
     "work_task_answer",
     "card_stale",
+    # 批量写操作结果卡上的「重试失败的 N 项」。
+    "batch_retry",
 ]
 _BUSY_KEYS = frozenset(
     {
@@ -177,6 +179,7 @@ WRITE_CARD_EVENTS = frozenset(
         "work_task_create",
     }
 )
+BATCH_RETRY = "retry"
 SCHEDULE_EVENT = "personal_schedule"
 # 任务平台的提问：私聊的提问卡，和画在群里进展卡上的问题（core/work_tasks/cards）。
 WORK_TASK_ASK_EVENTS = frozenset({"work_task_ask", "work_task_progress_ask"})
@@ -222,6 +225,8 @@ def _card_click(message: InboundMessage) -> Outcome | None:
     picked = {v for values in (action.get("selected") or {}).values() for v in values}
     if verb == "resend":
         return "write_resend"
+    if key == "systems_batch" and verb == BATCH_RETRY:
+        return "batch_retry"
     if key in WRITE_CARD_EVENTS:
         return _WRITE_VERBS.get(verb)
     if key == SCHEDULE_EVENT:
