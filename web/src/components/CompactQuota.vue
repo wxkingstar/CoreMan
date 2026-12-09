@@ -103,12 +103,13 @@ function lines(w: Window) {
 </template>
 
 <style scoped>
-.compact-quota { display: flex; gap: 8px; font-size: 12px; line-height: 1.6; white-space: nowrap; }
-.window { display: inline-flex; align-items: center; gap: 4px; padding: 1px 3px; margin: -1px -3px; border-radius: 4px; cursor: default; }
+/* 进度条随列宽伸缩：窄时 28px，屏幕宽时最多 120px。 */
+.compact-quota { display: flex; gap: 10px; max-width: 360px; font-size: 12px; line-height: 1.6; white-space: nowrap; }
+.window { flex: 1 1 0; min-width: 0; display: inline-flex; align-items: center; gap: 4px; padding: 1px 3px; margin: -1px -3px; border-radius: 4px; cursor: default; }
 .window:hover { background: var(--el-fill-color); }
 .window.stale { opacity: .55; }
 .label { color: var(--el-text-color-secondary); }
-.track { width: 28px; height: 5px; border-radius: 3px; background: var(--el-fill-color-dark); overflow: hidden; }
+.track { flex: 1 1 auto; min-width: 28px; max-width: 120px; height: 5px; border-radius: 3px; background: var(--el-fill-color-dark); overflow: hidden; }
 .fill { display: block; height: 100%; border-radius: 3px; }
 .tip { width: 210px; display: flex; flex-direction: column; font-size: 12px; line-height: 1.4; }
 .tip-label { color: var(--el-text-color-secondary); }
