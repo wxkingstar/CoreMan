@@ -105,6 +105,60 @@ async def test_human_held_work_is_not_chased(db_session, monkeypatch: pytest.Mon
     assert await patrol.judge(db_session, row, utcnow()) is None
 
 
+async def test_ai_child_waiting_on_a_person_is_not_chased(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    helper = staff[0]
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "create_task",
+        {"title": "合并并发版", "brief": "发版", "assignee": {"type": "bot", "id": str(helper.id)}},
+    )
+    assert made.get("code"), made
+    assert (await _use(db_session, row, lead, turn, "wait_for", {}))["ok"]
+    await _finish_runs(db_session, row)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == row.id))
+    # AI 员工问了人、停下等回答：球在人手里。
+    asked = await _use(
+        db_session,
+        child,
+        helper,
+        turn,
+        "ask_human",
+        {
+            "question": "现在发正式吗？",
+            "options": ["同意", "先不"],
+            "context": "改动已通过检查，只改一行配置",
+            "to_user_id": str(bob.id),
+        },
+    )
+    assert asked.get("code"), asked
+    assert (await _use(db_session, child, helper, turn, "wait_for", {}))["ok"]
+    await _finish_runs(db_session, child)
+    await db_session.commit()
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    for item in (row, child, question):
+        await _age(db_session, item, 600)
+    assert await patrol.judge(db_session, row, utcnow()) is None
+    # 额度用完停下等自动接着做：不算新进展，复盘间隔不会回到 10 分钟。
+    assert await patrol._progress_at(db_session, row) < utcnow() - timedelta(minutes=590)
+    patrol.add_event(
+        db_session, child, kind="auto_wait", actor_type="system", actor_id=None, human_text="额度"
+    )
+    await db_session.flush()
+    assert await patrol._progress_at(db_session, row) < utcnow() - timedelta(minutes=590)
+
+    # 人答了、回答还没交回 AI 员工：球回到 AI 员工手里，照常复盘。
+    question.status, question.ask = "done", None
+    await db_session.flush()
+    verdict = await patrol.judge(db_session, row, utcnow())
+    assert verdict is not None and child.code in verdict.note
+
+
 async def test_idle_lead_is_woken(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     await _finish_runs(db_session, row)
