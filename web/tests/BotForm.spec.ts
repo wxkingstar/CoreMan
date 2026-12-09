@@ -53,6 +53,12 @@ const editBot: BotOut = {
   env_vars: { FOO: '••••••••' },
 }
 
+// 名称转标识要异步加载拼音字典。
+async function settle(): Promise<void> {
+  await vi.dynamicImportSettled()
+  await flushPromises()
+}
+
 describe('BotForm', () => {
   beforeEach(() => setActivePinia(createPinia()))
 
@@ -80,6 +86,9 @@ describe('BotForm', () => {
   it('offers only the effort levels the model supports and steps down to the highest one', async () => {
     // 平台默认 max 高于默认模型（xhigh / max 都不支持）能用的档位：载入时降到 high。
     vi.mocked(settings.defaults).mockResolvedValueOnce({ default_model: 'vllm/claude-sonnet-4-6', default_verbosity_level: 2, default_effort_level: 'max' })
+    // Claude 健康检查通过、Codex 状态未知：自动挑中 Claude，默认模型不变。
+    const [claude, codex] = (await relays.list({})).items
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [{ ...claude, health_status: 'healthy' }, codex], total: 2, page: 1, per_page: 200 } as never)
     const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
     const vm = wrapper.vm as unknown as { selectRelay: (id: string) => Promise<void>; form: { effort_level: string | null } }
@@ -108,6 +117,8 @@ describe('BotForm', () => {
     expect(wrapper.find('[data-test="agent_timeout"]').exists()).toBe(false)
     await wrapper.get('[data-test="bot_key"] input').setValue('sales_bot')
     expect((wrapper.get('[data-test="working_dir"] input').element as HTMLInputElement).value).toBe('/home/ai/sales_bot')
+    ;(wrapper.vm as unknown as { selectRelay: (id: string) => Promise<void> }).selectRelay('r1')
+    await flushPromises()
     expect((wrapper.vm as unknown as { form: { model: string; verbosity_level: number } }).form.model).toBe('vllm/claude-sonnet-4-6')
     ;(wrapper.vm as unknown as { selectRelay: (id: string) => Promise<void> }).selectRelay('r2')
     await flushPromises()
@@ -334,29 +345,95 @@ describe('BotForm', () => {
     wrapper.unmount()
   })
 
-  it('defaults new employees to Feishu with essentials visible and the rest collapsed', async () => {
+  it('defaults new employees to Feishu, asks only for the name, and fills the rest', async () => {
     useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
-    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    vi.mocked(bots.validate).mockClear()
     const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
-    const vm = wrapper.vm as unknown as { form: { platform: string }; moreOpen: string[] }
+    const vm = wrapper.vm as unknown as { form: { platform: string; bot_key: string; relay_server_id: string | null; model: string; working_dir: string }; moreOpen: string[] }
     expect(vm.form.platform).toBe('feishu')
     expect(vm.moreOpen).toEqual([])
     expect(wrapper.find('.el-collapse-item.is-active').exists()).toBe(false)
-    // 平台决定凭证与扫码方式，放在最上面，不收进「更多设置」。
-    expect(wrapper.find('.employee-form-fields > [data-test="platform"]').exists()).toBe(true)
-    expect(wrapper.find('.more-settings [data-test="platform"]').exists()).toBe(false)
+    // 平台在最上面、名称紧随其后；运行时收进「更多设置」并已自动选好（Codex 排在 Claude 前面）。
+    const essentials = wrapper.findAll('.employee-form-fields > .el-form-item').map(w => w.attributes('data-test'))
+    expect(essentials.slice(0, 3)).toEqual(['platform', 'name', 'bot_key'])
+    expect(wrapper.find('.employee-form-fields > [data-test="relay"]').exists()).toBe(false)
+    expect(wrapper.find('.more-settings [data-test="relay"]').exists()).toBe(true)
+    expect(vm.form.relay_server_id).toBe('r2')
+    expect(vm.form.model).toBe('codex/gpt-5.5')
     expect(wrapper.find('[data-test="feishu-one-click"]').exists()).toBe(true)
     expect(wrapper.find('[data-test="cred-app_id"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="submit"]').text()).toBe(i18n.global.t('feishuApp.scanAndCreate'))
-    // 运行时是必填项：没选时不发起校验、不弹扫码。
-    await wrapper.get('[data-test="bot_key"] input').setValue('sales_bot')
+    // 只填名称：标识按拼音生成，工作目录跟着标识走，直接就能提交。
+    await wrapper.get('[data-test="name"] input').setValue('销售小王')
+    await settle()
+    expect(vm.form.bot_key).toBe('xiaoshouxiaowang')
+    expect(vm.form.working_dir).toBe('/home/ai/xiaoshouxiaowang')
+    await wrapper.get('[data-test="submit"]').trigger('click')
+    await flushPromises()
+    expect(bots.validate).toHaveBeenCalledWith(expect.objectContaining({ name: '销售小王', bot_key: 'xiaoshouxiaowang', relay_server_id: 'r2' }))
+    wrapper.unmount()
+  })
+
+  it('stops following the name once the identifier is edited by hand', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: { bot_key: string } }
+    await wrapper.get('[data-test="name"] input').setValue('AI 助手')
+    await settle()
+    expect(vm.form.bot_key).toBe('ai-zhushou')
+    await wrapper.get('[data-test="bot_key"] input').setValue('helper')
     await wrapper.get('[data-test="name"] input').setValue('销售')
+    await settle()
+    expect(vm.form.bot_key).toBe('helper')
+    wrapper.unmount()
+  })
+
+  it('adds a suffix when the generated identifier is taken, but not to one typed by hand', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    vi.mocked(bots.validate).mockReset().mockRejectedValueOnce(new ApiError(409, 409, '机器人标识已存在')).mockResolvedValue({ valid: true })
+    const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { form: { bot_key: string; working_dir: string } }
+    await wrapper.get('[data-test="name"] input').setValue('销售')
+    await settle()
+    await wrapper.get('[data-test="submit"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(bots.validate).mock.calls.map(c => c[0].bot_key)).toEqual(['xiaoshou', 'xiaoshou-2'])
+    expect(vm.form.working_dir).toBe('/home/ai/xiaoshou-2')
+    expect(error).not.toHaveBeenCalled()
+    wrapper.unmount()
+
+    vi.mocked(bots.validate).mockReset().mockRejectedValueOnce(new ApiError(409, 409, '机器人标识已存在')).mockResolvedValue({ valid: true })
+    const manual = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await manual.get('[data-test="bot_key"] input').setValue('sales_bot')
+    await manual.get('[data-test="name"] input').setValue('销售')
+    await manual.get('[data-test="submit"]').trigger('click')
+    await flushPromises()
+    expect(bots.validate).toHaveBeenCalledTimes(1)
+    expect(error).toHaveBeenCalled()
+    error.mockRestore()
+    manual.unmount()
+  })
+
+  it('opens more settings when no runtime is available to pick', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const error = vi.spyOn(ElMessage, 'error').mockReturnValue({ close: () => {} })
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [], total: 0, page: 1, per_page: 200 } as never)
+    vi.mocked(bots.validate).mockClear()
+    const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { moreOpen: string[] }
+    await wrapper.get('[data-test="name"] input').setValue('销售')
+    await settle()
     await wrapper.get('[data-test="submit"]').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-test="relay"]').classes()).toContain('is-error')
     expect(bots.validate).not.toHaveBeenCalled()
-    expect(vm.moreOpen).toEqual([])
+    expect(vm.moreOpen).toEqual(['more'])
     error.mockRestore()
     wrapper.unmount()
   })
@@ -442,6 +519,7 @@ describe('BotForm', () => {
   it('keeps the model empty when there is no default model', async () => {
     useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
     vi.mocked(settings.defaults).mockResolvedValueOnce({ default_model: null, default_verbosity_level: 3, default_effort_level: null })
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [], total: 0, page: 1, per_page: 200 } as never)
     const wrapper = mount(BotForm, { props: { mode: 'create' }, global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
     const vm = wrapper.vm as unknown as { form: { model: string; verbosity_level: number } }

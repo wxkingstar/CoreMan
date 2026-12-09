@@ -893,7 +893,7 @@ export default {
     delete: '削除',
     deleteConfirm: 'このAI スタッフを削除してもよろしいですか？',
     botKey: 'AI スタッフ識別子',
-    botKeyHint: '小文字・数字・アンダースコア・ハイフンで 2〜50 文字。作成後は変更できません',
+    botKeyHint: '既定では名前のピンインから生成（変更可）。小文字・数字・アンダースコア・ハイフンで 2〜50 文字。作成後は変更できません',
     name: '名称',
     description: '説明',
     workingDir: '作業ディレクトリ',
@@ -942,7 +942,7 @@ export default {
     saved: '保存しました',
     created: 'AI スタッフを作成しました',
     noChanges: '保存が必要な変更はありません',
-    moreSettings: 'その他の設定（プラットフォーム、モデル、作業ディレクトリ、プロンプト、認証情報など。既定値あり）',
+    moreSettings: 'その他の設定（ランタイム、モデル、作業ディレクトリ、プロンプト、認証情報など。自動で選択済み）',
     detail: {
       view: '詳細を見る',
       title: 'AI スタッフ詳細',

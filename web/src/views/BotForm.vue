@@ -19,7 +19,7 @@ import { botFormKey } from '@/components/botForm/context'
 import FeishuRegistrationDialog from '@/components/feishuApp/FeishuRegistrationDialog.vue'
 import WecomProvisionDialog from '@/components/wecomBot/WecomProvisionDialog.vue'
 import { useAuthStore } from '@/stores/auth'
-import { CRED_KEYS, credDefaults, emptyBotForm } from '@/utils/botDefaults'
+import { CRED_KEYS, botKeyFromName, credDefaults, emptyBotForm, pickDefaultRelay } from '@/utils/botDefaults'
 
 const props = defineProps<{ mode: 'create' | 'edit'; bot?: BotOut }>()
 const emit = defineEmits<{ saved: [BotOut]; cancel: [] }>()
@@ -30,8 +30,8 @@ const isManager = computed(() => ['ai_committee', 'platform_admin'].includes(aut
 
 const BOT_KEY_RE = /^[a-z0-9][a-z0-9_-]{1,49}$/
 
-/** 新建时直接展示的必填项；其余字段收在「更多设置」里，出错时自动展开。 */
-const ESSENTIAL_FIELDS = new Set(['platform', 'bot_key', 'name', 'relay_server_id'])
+/** 新建时直接展示的必填项；其余字段（含自动挑好的运行时）收在「更多设置」里，出错时自动展开。 */
+const ESSENTIAL_FIELDS = new Set(['platform', 'bot_key', 'name'])
 
 const emptyForm = (): BotIn => emptyBotForm(auth.user)
 
@@ -72,6 +72,10 @@ const teamList = ref<TeamOut[]>([])
 const relayModels = ref<string[] | null>(null)
 /** 上一次由 bot_key 自动填进 working_dir 的值：用户手改过就不再联动。 */
 const autoWorkingDir = ref('')
+/** 上一次由名称自动生成的标识，以及去重前的原值：用户手改过标识就不再联动。 */
+const autoBotKey = ref('')
+let autoBotKeyBase = ''
+let nameSeq = 0
 
 const credKeys = computed(() => CRED_KEYS[form.platform])
 // 敏感字段（提示词/凭证/环境变量）只有 can_view_sensitive 时后端才下发；没下发就别渲染，
@@ -132,6 +136,36 @@ function onBotKeyInput(): void {
   const root = relayList.value.find(r => r.id === form.relay_server_id)?.workspace_root ?? '/home/ai'
   autoWorkingDir.value = form.bot_key ? `${root}/${form.bot_key}` : ''
   form.working_dir = autoWorkingDir.value
+}
+
+async function onNameInput(): Promise<void> {
+  if (props.mode !== 'create') return
+  if (form.bot_key && form.bot_key !== autoBotKey.value) return
+  const seq = ++nameSeq
+  const key = await botKeyFromName(form.name)
+  // 拼音字典是异步加载的：只认最后一次输入的结果，期间用户手改了标识也不覆盖。
+  if (seq !== nameSeq || (form.bot_key && form.bot_key !== autoBotKey.value)) return
+  form.bot_key = key
+  autoBotKey.value = key
+  autoBotKeyBase = key
+  onBotKeyInput()
+}
+
+/** 自动生成的标识撞了已有员工时依次加 -2、-3…；用户自己填的标识原样报错。 */
+async function validateCreate(): Promise<void> {
+  for (let n = 2; ; n++) {
+    try {
+      await bots.validate(payload())
+      return
+    } catch (e) {
+      const duplicate = e instanceof ApiError && e.status === 409 && e.message.includes('标识已存在')
+      if (!duplicate || n > 20 || !autoBotKeyBase || form.bot_key !== autoBotKey.value) throw e
+      const suffix = `-${n}`
+      form.bot_key = `${autoBotKeyBase.slice(0, 50 - suffix.length)}${suffix}`
+      autoBotKey.value = form.bot_key
+      onBotKeyInput()
+    }
+  }
 }
 
 function onPlatformChange(): void {
@@ -298,15 +332,14 @@ async function submit(): Promise<void> {
   if (saving.value || !validate()) return
   saving.value = true
   try {
+    // 先确认标识、工作目录等都可用（自动生成的标识重名时顺带换一个），再让用户扫码，
+    // 避免飞书或企业微信侧留下建好却用不上的应用。
+    if (props.mode === 'create') await validateCreate()
     if (oneClickFeishu.value) {
-      // 先确认标识、工作目录等都可用，再让用户扫码，避免飞书侧留下建好却用不上的应用。
-      await bots.validate(payload())
       registrationVisible.value = true
       return
     }
     if (oneClickWecom.value) {
-      // 同飞书：先校验员工配置，再建企业微信机器人。
-      await bots.validate(payload())
       provisionVisible.value = true
       return
     }
@@ -383,13 +416,17 @@ onMounted(async () => {
   } catch (e) {
     fail(e)
   }
+  // 运行时默认挑一台正常服务、额度充足的（在默认模型之后挑：默认模型它不支持时换成它的默认模型）。
+  const picked = pickDefaultRelay(relayList.value)
+  if (picked) await selectRelay(picked.id)
   originalForm = JSON.stringify(form)
 })
 
 // 身份、运行配置、凭据与环境三个分区是子组件，共享这里维护的同一份表单状态与联动逻辑。
 provide(botFormKey, {
   mode: props.mode, botId: props.bot?.id, savedBot: props.bot, form, fieldErrors, isManager, teamList, relayList, runtimeGroups, selectedRuntime, runtimeBackends,
-  modelOptions, supportedEfforts: supportedEffortList, sensitiveVisible, credKeys, manualCredentials, wecomQrEnabled, onBotKeyInput, onPlatformChange, onEnvInvalid, selectRuntime, selectRelay,
+  modelOptions, supportedEfforts: supportedEffortList, sensitiveVisible, credKeys, manualCredentials, wecomQrEnabled, onBotKeyInput,
+  onNameInput: () => void onNameInput(), onPlatformChange, onEnvInvalid, selectRuntime, selectRelay,
   observeReady: computed(() => props.bot?.group_observe_ready ?? false),
 })
 
@@ -409,7 +446,6 @@ defineExpose({ form, selectRelay, modelOptions, confirmDiscard, moreOpen })
       class="employee-form-fields"
     >
       <BotFormIdentity part="essential" />
-      <BotFormRuntime part="essential" />
       <el-form-item
         v-if="oneClickFeishu"
         :label="t('feishuApp.bot')"
