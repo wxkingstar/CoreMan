@@ -242,8 +242,8 @@ async def record(
         if who is None:
             raise WorkTaskError(
                 422,
-                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；先问技术负责人，"
-                "他同意后再记",
+                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；"
+                "先用合并卡、发布卡问，有人同意后再记",
             )
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data[f"{stage}_by"] = str(who.id)
