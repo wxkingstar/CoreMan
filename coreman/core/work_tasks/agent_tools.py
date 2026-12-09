@@ -40,6 +40,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     group_create,
     group_manage,
+    live_check,
     merge_review,
     progress,
     ship,
@@ -249,6 +250,8 @@ DESCRIPTIONS = {
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
         "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
+        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段，"
+        "返回 skipped 和下一步（照 next 做）。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
     ),
@@ -898,9 +901,16 @@ async def ask_human(
     question = _text(args, "question", QUESTION_MAX, "问题")
     why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
     context = _long(args, "context", "背景")
+    root = row.root_id or row.id
+    top = row if root == row.id else await session.get(WorkTask, root)
     try:
         release = ship.release_links(args)
         merge_links = None if release else merge_review.links(args)
+        # 发卡前核对：PR 已经合并、要发的环境已包含这次的改动，平台记下阶段，不再问人。
+        if merge_links and (done := await live_check.merged(session, top, merge_links.pr_url)):
+            return done
+        if release and (done := await live_check.released(session, top, release)):
+            return done
         merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
@@ -913,8 +923,6 @@ async def ask_human(
         if not label or len(label) > OPTION_MAX:
             raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
         options.append({"key": f"o{i + 1}", "label": label})
-    root = row.root_id or row.id
-    top = row if root == row.id else await session.get(WorkTask, root)
     # 合并卡、发布卡：仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id（见 gate）。
     repo_url = (release or {}).get("repo_url") or (merge or {}).get("pr_url") or ""
     found = await gate.lookup(session, repo_url) if repo_url else None

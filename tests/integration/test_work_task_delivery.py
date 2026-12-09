@@ -301,7 +301,8 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "ask_human",
         {**base, "pr_url": PR, "preview_url": PREVIEW, **REVIEW},
     )
-    assert done["error"] == "invalid_arguments" and "已经合并" in done["message"]
+    # 已经合并的不再发卡：平台记「已合并」，告诉调度员接着推进。
+    assert done["skipped"] == "merged" and "已经合并" in done["next"]
 
 
 async def test_new_commits_after_the_approval_need_a_new_review(
