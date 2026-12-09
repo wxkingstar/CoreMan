@@ -230,6 +230,18 @@ it('shows node concurrency only when the daemon reports it', async () => {
   expect(cells[0].text()).toBe('并发 3 / 10')
   wrapper.unmount()
 })
+it('lists nodes by name in natural order', async () => {
+  const base = { hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false, visibility: 'all', can_manage: true, capabilities: {}, backends: [] }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([
+    { ...base, id: 'n1', name: 'runtime-10' },
+    { ...base, id: 'n2', name: 'Mac mini' },
+    { ...base, id: 'n3', name: 'runtime-2' },
+  ] as never)
+  const wrapper = mountPage('member'); await flushPromises()
+  const names = wrapper.findAll('.el-table__body tr.el-table__row').map(row => row.text())
+  expect(names.map(text => ['Mac mini', 'runtime-2', 'runtime-10'].find(name => text.includes(name)))).toEqual(['Mac mini', 'runtime-2', 'runtime-10'])
+  wrapper.unmount()
+})
 // 内网自签 / 私有 CA 的 HTTPS 地址需要随安装链接下发 CA 证书；留空不传，填了要即时校验格式与大小。
 it('validates the optional private CA certificate and only sends it when filled', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()
@@ -256,9 +268,9 @@ it('validates the optional private CA certificate and only sends it when filled'
 it('shows the reported Git host allowlist and flags entries that are not host names', async () => {
   const base = { hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false, visibility: 'all', can_manage: true, capabilities: {}, backends: [] }
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([
-    { ...base, id: 'n1', name: 'reported', git_hosts: ['github.com', 'https://git.corp.example/'] },
-    { ...base, id: 'n2', name: 'legacy', git_hosts: null },
-    { ...base, id: 'n3', name: 'empty', git_hosts: [] },
+    { ...base, id: 'n1', name: 'a-reported', git_hosts: ['github.com', 'https://git.corp.example/'] },
+    { ...base, id: 'n2', name: 'b-legacy', git_hosts: null },
+    { ...base, id: 'n3', name: 'c-empty', git_hosts: [] },
   ] as never)
   const wrapper = mountPage('member'); await flushPromises()
   for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
@@ -279,10 +291,10 @@ it('shows the reported Git host allowlist and flags entries that are not host na
 it('shows which proxy the CLIs inherit and warns when none is in effect', async () => {
   const base = { hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false, visibility: 'all', can_manage: true, capabilities: {}, backends: [] }
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([
-    { ...base, id: 'n1', name: 'configured', proxy: { source: 'coreman', url: 'http://127.0.0.1:18080', pending: true } },
-    { ...base, id: 'n2', name: 'inherited', proxy: { source: 'environment', url: 'http://192.0.2.9:3128', pending: false } },
-    { ...base, id: 'n3', name: 'direct', proxy: { source: 'none', url: '', pending: false } },
-    { ...base, id: 'n4', name: 'legacy', proxy: null },
+    { ...base, id: 'n1', name: 'a-configured', proxy: { source: 'coreman', url: 'http://127.0.0.1:18080', pending: true } },
+    { ...base, id: 'n2', name: 'b-inherited', proxy: { source: 'environment', url: 'http://192.0.2.9:3128', pending: false } },
+    { ...base, id: 'n3', name: 'c-direct', proxy: { source: 'none', url: '', pending: false } },
+    { ...base, id: 'n4', name: 'd-legacy', proxy: null },
   ] as never)
   const wrapper = mountPage('member'); await flushPromises()
   for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
