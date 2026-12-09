@@ -636,9 +636,10 @@ async def _recheck(
     """
     seen = await store.get(RECHECK_KEY)
     seen = dict(seen) if isinstance(seen, dict) else {}
-    for key in sorted(docs):
+    # 从没复核过的员工排在前面，规则改版后要重做的排在后面。
+    for key in sorted(docs, key=lambda k: (k in seen, k)):
         name, doc = docs[key]
-        mark = sources.digest(doc)
+        mark = sources.digest(f"{wiki.RECHECK_RULES}\n{doc}")
         if seen.get(key) == mark:
             continue
         if len(state.rechecked) >= wiki.RECHECK_PER_RUN or state.out_of_time():
