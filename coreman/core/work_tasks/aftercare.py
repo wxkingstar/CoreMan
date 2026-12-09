@@ -55,13 +55,15 @@ class Invalid(ValueError):
     """交付时写的安排不对：原因给员工看，改了再交。"""
 
 
-async def parse(session: AsyncSession, raw: Any, principal_id: uuid.UUID | None) -> list[dict]:
+async def parse(
+    session: AsyncSession, raw: Any, principal_id: uuid.UUID | None
+) -> list[dict[str, Any]]:
     """核对交付时写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。"""
     if raw in (None, ""):
         return []
     if not isinstance(raw, list) or len(raw) > ITEMS_MAX:
         raise Invalid(f"aftercare 最多 {ITEMS_MAX} 条")
-    items: list[dict] = []
+    items: list[dict[str, Any]] = []
     for i, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
             raise Invalid(f"aftercare 第 {i} 条要是对象：{{kind, to_id, text}}")
@@ -112,11 +114,11 @@ async def parse(session: AsyncSession, raw: Any, principal_id: uuid.UUID | None)
     return items
 
 
-def check_of(items: list[dict]) -> dict | None:
+def check_of(items: list[dict[str, Any]]) -> dict[str, Any] | None:
     return next((x for x in items if x["kind"] == "check"), None)
 
 
-def to_check(row: WorkTask, item: dict, result: str) -> None:
+def to_check(row: WorkTask, item: dict[str, Any], result: str) -> None:
     """交给写明的人验收：不直接完成，「通过 / 退回」，`AUTO_PASS_AFTER` 没回就自动通过。"""
     reviewer = uuid.UUID(item["to_id"])
     row.reviewer_user_id = reviewer
@@ -132,13 +134,13 @@ def to_check(row: WorkTask, item: dict, result: str) -> None:
     row.ask["auto_pass_at"] = (now() + AUTO_PASS_AFTER).isoformat()
 
 
-def _key(item: dict) -> tuple[str, str, str]:
+def _key(item: dict[str, Any]) -> tuple[str, str, str]:
     return item["kind"], item["to_id"], item["text"]
 
 
-async def routed(session: AsyncSession, row: WorkTask) -> list[dict]:
+async def routed(session: AsyncSession, row: WorkTask) -> list[dict[str, Any]]:
     """这件事交付后已经安排下去的（按先后），每条带上建成的任务编号。"""
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     for event in await session.scalars(
         select(WorkTaskEvent)
         .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == EVENT_KIND)
@@ -149,7 +151,13 @@ async def routed(session: AsyncSession, row: WorkTask) -> list[dict]:
 
 
 async def route(
-    session: AsyncSession, row: WorkTask, items: list[dict], *, bot: Bot, result: str, base_url: str
+    session: AsyncSession,
+    row: WorkTask,
+    items: list[dict[str, Any]],
+    *,
+    bot: Bot,
+    result: str,
+    base_url: str,
 ) -> None:
     """交付那一刻把安排分流出去（验收已在 `to_check` 处理，这里只记一笔）。"""
     done = {_key(x) for x in await routed(session, row)}
@@ -180,12 +188,12 @@ async def route(
             row.related_codes = [*(row.related_codes or []), code]
 
 
-def _due(item: dict) -> datetime:
+def _due(item: dict[str, Any]) -> datetime:
     raw = item.get("due_at")
     return datetime.fromisoformat(raw) if raw else now() + DEFAULT_DUE
 
 
-def _new(row: WorkTask, item: dict, *, brief: str) -> WorkTask:
+def _new(row: WorkTask, item: dict[str, Any], *, brief: str) -> WorkTask:
     """另起的一件事：顶层任务，代表人、发起人沿用原来那件事的代表人，互相记为相关任务。"""
     principal = row.principal_user_id
     return WorkTask(
@@ -209,7 +217,7 @@ def _background(row: WorkTask, result: str) -> str:
 
 
 async def _todo(
-    session: AsyncSession, row: WorkTask, item: dict, bot: Bot, result: str, base_url: str
+    session: AsyncSession, row: WorkTask, item: dict[str, Any], bot: Bot, result: str, base_url: str
 ) -> WorkTask:
     person = uuid.UUID(item["to_id"])
     task = _new(row, item, brief=f"{item['text']}\n\n{_background(row, result)}")
@@ -233,7 +241,7 @@ async def _todo(
     return task
 
 
-async def _ai(session: AsyncSession, row: WorkTask, item: dict, result: str) -> WorkTask:
+async def _ai(session: AsyncSession, row: WorkTask, item: dict[str, Any], result: str) -> WorkTask:
     """派给那位员工、等代表人叫它开工：进代表人的「待我处理」，到期提醒他。"""
     task = _new(row, item, brief=f"{item['text']}\n\n{_background(row, result)}")
     task.assignee_bot_id, task.start_mode = uuid.UUID(item["to_id"]), "manual"
@@ -253,7 +261,7 @@ async def _ai(session: AsyncSession, row: WorkTask, item: dict, result: str) -> 
 
 
 async def _decide(
-    session: AsyncSession, row: WorkTask, item: dict, bot: Bot, result: str
+    session: AsyncSession, row: WorkTask, item: dict[str, Any], bot: Bot, result: str
 ) -> WorkTask:
     """交回交付的员工另起一件事：它问这个人、按答复办。群里发起的照样回到那个群。"""
     brief = (
@@ -291,7 +299,7 @@ async def _decide(
     return task
 
 
-async def _notice(session: AsyncSession, row: WorkTask, item: dict, bot: Bot) -> None:
+async def _notice(session: AsyncSession, row: WorkTask, item: dict[str, Any], bot: Bot) -> None:
     """群里发起的事：在完成卡下面 @ 他说一声。别的事只记在任务上（完成通知会发给代表人）。"""
     if not progress.group_root(row):
         return
@@ -332,7 +340,9 @@ async def view(session: AsyncSession, row: WorkTask) -> list[dict[str, Any]]:
             "text": x.get("text") or "",
             "code": x.get("code") or "",
             # 验收就是这件事本身：跟着它走；其余看建成的那件事。
-            "status": row.status if x.get("kind") == "check" else states.get(x.get("code"), ""),
+            "status": row.status
+            if x.get("kind") == "check"
+            else states.get(x.get("code") or "", ""),
         }
         for x in items
     ]
