@@ -37,7 +37,8 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # patrol：平台巡检发现停了（或到了检查的时候），叫牵头的调度员复盘，或调度员叫停了的子任务接着做。
 # ci：等的 CI 有结果了；github：PR 合并、冲突、发布结果这些 GitHub 事件（见 github_hooks）。
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
-# 恢复或升级、人存好了凭证），见 wakeups。
+# 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
+# 不同意或过期），见 feishu_access。
 TRIGGERS = (
     "chat",
     "web",
@@ -56,6 +57,7 @@ TRIGGERS = (
     "credential",
     "child_comment",
     "approval",
+    "feishu",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -206,6 +208,7 @@ async def start(
         "retry": f"上一轮中断，{bot.name}自动接着做",
         "runtime": f"运行节点可用了，{bot.name}自动接着做",
         "credential": f"{who}存好了凭证，{bot.name}接着做",
+        "feishu": f"{who}答复了飞书授权，{bot.name}接着做",
         "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")

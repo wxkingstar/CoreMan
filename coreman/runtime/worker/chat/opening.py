@@ -861,6 +861,12 @@ class OpenStage(ChatStageBase):
                 extra, env = await feishu_docs.configure(
                     session, ctx, intake, info.relay_session_id, extra, env
                 )
+                from coreman.runtime.worker.chat import work_feishu
+
+                # 任务回合：本人在这件事里同意过，就以他的身份操作飞书文档（同一个 MCP 位置）。
+                extra, env = await work_feishu.configure(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
             from coreman.runtime.worker.chat import work_tools
 
             # 私聊（含单人群）里能提议建任务；任务会话里的是做任务用的同名工具。

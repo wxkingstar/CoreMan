@@ -72,6 +72,10 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
 - If start_task fails, relay the reason as given; do not start the work here instead.
 - You cannot assign or cancel tasks from a conversation; people do that on the task page.
 - Every member can see every task.
+- An AI employee working on a task can create Feishu documents and sheets as the person it acts
+  for: it asks with request_feishu_access and that person clicks a card once. When someone wants
+  a task's output as a Feishu doc or sheet, have the employee doing the task do it that way;
+  never say AI employees cannot create Feishu documents or ask people to import files instead.
 """
 # 个人助理：它不接任务，只能替所有者提议建任务（接在 PRIVATE_POLICY 前面）。
 ASSISTANT_POLICY = """

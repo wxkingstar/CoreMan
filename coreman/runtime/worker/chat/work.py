@@ -46,6 +46,7 @@ from coreman.core.work_tasks import (
     cards,
     delivery,
     execute,
+    feishu_access,
     flow,
     group_manage,
     progress,
@@ -1009,6 +1010,7 @@ async def settle_turn(
         "queue",
         "ci",
         service.APPROVAL,
+        feishu_access.WAITING_KIND,
     ):
         # 这一轮派出了子任务或问了人：任务在等结果，有结果时平台交回它接着做。
         # 在等审批的也一样：平台到点叫它复查。

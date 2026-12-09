@@ -36,6 +36,7 @@ from coreman.core.work_tasks import (
     cascade,
     delivery,
     execute,
+    feishu_access,
     gate,
     github_hooks,
     group_create,
@@ -175,6 +176,19 @@ Ending a turn: do exactly one of these.
   that person replies or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
+
+Feishu documents as a person (request_feishu_access):
+- When the work needs a Feishu doc or sheet created as the person this turn acts for (someone
+  asks to have a table or document in Feishu, or to fill one in and hand it back), call
+  request_feishu_access with what you will create, then end the turn. The platform posts a card
+  naming them; one click lets you, until this task ends, create docs and sheets as them and read
+  or write the ones created in this task. If they never authorized your Feishu app, the platform
+  walks them through it after the click. You get another turn when they answer.
+- Never answer that AI employees cannot create Feishu documents, and never tell people to
+  import files themselves before asking this way. Never cancel, re-assign or work around a
+  subtask that is waiting for such a card.
+- Once granted, this turn has coreman_feishu_docs: create the doc or sheet, fill it, put its link
+  in artifacts. Later turns can read what they filled in with the same tools.
 
 Other rules:
 - Use update_task for milestones in long work or when your plan changes; write human_text only
@@ -372,6 +386,16 @@ DESCRIPTIONS = {
         "解散后群聊记录不保留。只在有人明确要求解散时用；任务做完平台会自动给群名加「已完成」，"
         "不用解散。"
     ),
+    "request_feishu_access": (
+        f"要以这一轮代表的那个人的身份新建飞书文档、表格时用："
+        f"purpose ≤{feishu_access.PURPOSE_MAX} 字，"
+        "写要建什么、做什么用（如「新建 11 月待改归属表，请你填写后交回」），会原样显示在卡片上。"
+        "平台以你的机器人发卡点名他（这件事有群就发在群里，否则私聊），他点「同意」后，"
+        "在这件事结束前你能以他的身份新建文档、表格，读写这件事里以他身份建的文档；"
+        "第一次还要他在私聊里完成一次飞书授权，平台会引导。调用后结束这一轮，"
+        "不要改用别的办法，也不要交付；他答复（同意、不同意或卡片过期）后平台交回你接着做。"
+        "已经同意过的直接返回 already_granted，用 coreman_feishu_docs 的工具做。"
+    ),
     "report_stuck": (
         f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
@@ -385,6 +409,12 @@ DESCRIPTIONS = {
 }
 _STR = {"type": "string"}
 SCHEMAS: dict[str, dict[str, Any]] = {
+    "request_feishu_access": {
+        "type": "object",
+        "properties": {"purpose": _STR},
+        "required": ["purpose"],
+        "additionalProperties": False,
+    },
     "list_attachments": {"type": "object", "properties": {}, "additionalProperties": False},
     "read_attachment": {
         "type": "object",
@@ -1852,6 +1882,17 @@ async def invoke(
                 return await handoff_task(session, row, me, args)
             if name == "report_stuck":
                 return await report_stuck(session, row, me, args, chat_task_id)
+            if name == "request_feishu_access":
+                if turn is None or cipher is None:
+                    return {"error": "refused", "stop": True, "message": "这一轮不能请人授权"}
+                try:
+                    requested = await feishu_access.request(
+                        session, cipher, row, me, turn, str(args.get("purpose") or "")
+                    )
+                except feishu_access.Refused as exc:
+                    raise Invalid(str(exc)) from None
+                await progress.refresh(session, row, base_url=base_url)
+                return requested
             if name == "add_to_group":
                 return await add_to_group(session, row, me, args, cipher)
             if name == "record_stage":
