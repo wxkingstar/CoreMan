@@ -62,6 +62,9 @@ STATE_DIR = ".coreman-state"
 # 开发模式的 worktree（worktree.py 的 DIRECTORY；那边会反向导入本模块，这里不 import）。
 # 平时换机复制不带，增量同步（delta）时带上，目标节点再用 git worktree repair 改成新路径。
 WORKTREES_DIR = ".coreman-worktrees"
+# 增量同步时干净的 worktree 只带 `.git`，在它的元数据目录（<主仓库>/.git/worktrees/<名字>）里
+# 留这个文件记下 HEAD；目标节点下次用到它时按 HEAD 检出回来（worktree.restore_skipped）。
+REBUILD_MARK = "coreman-rebuild"
 # 多仓库工作区里仓库所在的最深层级（worktree.NESTED_DEPTH 用的也是它）。
 WORKTREES_DEPTH = 2
 EXCLUDED = {
@@ -1512,6 +1515,7 @@ class Workspace:
         tolerant = self.delta_mode and self.data.get("tolerant") is True
         # 增量同步的严格一遍：列不了的目录不能悄悄漏掉（最后一遍会把它当成源上没有、在目标删掉）。
         onerror = raise_walk_error if self.delta_mode and not tolerant else None
+        skips = self.worktree_skips() if self.delta_mode else set()
         for parent, dirs, files in os.walk(self.root, followlinks=False, onerror=onerror):
             self.deadline.check()
             here = Path(parent)
@@ -1531,6 +1535,11 @@ class Workspace:
                     self.shareable(rel)
                 ):
                     excluded.append(rel)
+                    if name in dirs:
+                        dirs.remove(name)
+                    continue
+                if rel in skips:
+                    # worktree 里可以重新生成的（见 worktree_skips）：不算、不带。
                     if name in dirs:
                         dirs.remove(name)
                     continue
@@ -1689,6 +1698,73 @@ class Workspace:
                 for root in self.carry
             )
         )
+
+    def worktree_skips(self):
+        """增量同步时开发模式 worktree 里不带的条目（相对工作目录的路径）：
+
+        - 干净的（没有改动、没有未跟踪文件）：只带 `.git`，元数据目录里写 REBUILD_MARK 记下 HEAD，
+          目标节点按 HEAD 检出回来（提交都在随迁的主仓库 .git 里）；
+        - 其余的：被忽略的文件与目录（构建产物等）不带。
+
+        平台要原样带走的依赖目录照带（它在里面的 worktree 也不按干净处理）。看不了的 worktree
+        照旧整个带。"""
+        from . import worktree
+
+        skips = set()
+        try:
+            repos = [self.root] if self.is_repo() else worktree.nested_repos(self.root)
+        except OSError:
+            # 看不了的目录由下面的列举照常处理（严格的一遍报错、预同步跳过）。
+            return skips
+        for repo in repos:
+            try:
+                folder = repo / WORKTREES_DIR
+                if folder.is_symlink() or not folder.is_dir():
+                    continue
+                trees = sorted(folder.iterdir())
+            except OSError:
+                continue
+            for tree in trees:
+                try:
+                    if tree.is_symlink() or not tree.is_dir() or not (tree / ".git").is_file():
+                        continue
+                    skips |= self.worktree_skip(repo, tree)
+                except (self.error, OSError, ValueError) as exc:
+                    LOG.warning("worktree transfer scan skipped: %s", str(exc)[:200])
+        return skips
+
+    def worktree_skip(self, repo, tree):
+        main, gitdir = self.linked_worktree(tree)
+        if main is None or main.resolve() != repo.resolve():
+            return set()
+        rel = tree.relative_to(self.root).as_posix()
+        parts = PurePosixPath(rel).parts
+        args = ["--git-dir", str(gitdir), "--work-tree", str(tree)]
+        mark = gitdir / REBUILD_MARK
+        status = self.git([*args, "status", "--porcelain", "-z", "--untracked-files=normal"], main)
+        holds_carry = any(root[: len(parts)] == parts for root in self.carry)
+        if not status.strip("\0") and not holds_carry:
+            head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
+            if not SHA.fullmatch(head):
+                raise self.error("worktree HEAD 无效")
+            if mark.is_symlink():
+                mark.unlink()
+            replace_file(mark, (head + "\n").encode())
+            return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
+        if mark.is_file() or mark.is_symlink():
+            mark.unlink()
+        listing = self.git_paths(
+            [*args, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+            main,
+        )
+        skips = set()
+        for name in listing:
+            path = f"{rel}/{name.rstrip('/')}"
+            inner = PurePosixPath(path).parts
+            if self.carried(path) or any(root[: len(inner)] == inner for root in self.carry):
+                continue
+            skips.add(path)
+        return skips
 
     def tracked(self, rel):
         """rel 是否被它所在的 Git 仓库（含 git worktree 建的工作树）跟踪。"""
