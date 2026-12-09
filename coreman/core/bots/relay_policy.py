@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import RelayServer, RuntimeNode, User
 from coreman.core.errors import ApiError
+from coreman.core.relay import accounts
 from coreman.core.relay.models import effective_models, load_catalog, supports_effort
 
 MANAGER_ROLES = ("ai_committee", "platform_admin")
@@ -78,6 +79,8 @@ def backend_unavailable_reason(relay: RelayServer, node: RuntimeNode | None) -> 
         return "login_required"
     if cap.get("login") != "ready":
         return "unknown"
+    if accounts.seat_paused(relay, node):
+        return "seat_paused"
     return None
 
 
@@ -91,6 +94,7 @@ async def validate_backend_ready(session: AsyncSession, relay: RelayServer) -> N
             "not_installed": "AI 未安装",
             "login_required": "AI 未登录",
             "unknown": "AI 状态未知，请升级 Runtime 并确认登录状态",
+            "seat_paused": "这个运行时的当前席位已暂停服务",
         }[reason]
         raise ApiError(422, 422, message)
 

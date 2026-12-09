@@ -76,6 +76,10 @@ TURN_BUDGET_SECONDS = 60.0
 FLAP_WINDOW = timedelta(minutes=10)
 # 同一次事件里别的员工刚被换去、或正要换去的实例往后排：看这么久之内的。
 HERD_WINDOW = timedelta(minutes=10)
+# 暂停席位时没被换走的员工，记录里的原因。
+NOWHERE = "没有可换去的运行时"
+NOT_MOVED = "候选都没有换成"
+STAYS = "，先留在暂停的席位上照常工作"
 # 平台替员工挑目标的切换作业：额度用完时自动排的、管理员迁出节点时排的，和调度员替人排的。
 PLACED_ORIGINS = ("auto", auto_switch.EVACUATE_ORIGIN, auto_switch.DISPATCHER_ORIGIN)
 
@@ -120,6 +124,14 @@ async def _current(
         else None
     )
     return relay, origin, of_account(row, relay.model_provider, now, relay=relay)
+
+
+async def _paused(session: AsyncSession, relay: RelayServer | None) -> bool:
+    """这个实例的当前席位被管理员暂停了服务。"""
+    if relay is None or relay.runtime_node_id is None:
+        return False
+    node = await session.get(RuntimeNode, relay.runtime_node_id)
+    return accounts.seat_paused(relay, node)
 
 
 async def _switch_in_flight(session: AsyncSession, bot: Bot) -> bool:
@@ -668,8 +680,8 @@ async def recheck(
 
     - 全平台档位已经不是 on，或这位员工不再允许换实例；
     - 员工已经不在排作业时的那个实例上（有人手动换过）；
-    - 当前席位的账号已经有余量（额度恢复了，或席位被换过）——除非当初凭的是撞限本身、
-      席位也没变；
+    - 当前席位的账号已经有余量（额度恢复了，或席位被换过）——除非当前席位暂停了服务，或当初
+      凭的是撞限本身、席位也没变；
     - 目标实例所在节点离线、在下线，或目标实例状态异常（与排方案时同一条规则）；
     - 目标实例当前席位的账号此刻已经用完。
     """
@@ -682,11 +694,13 @@ async def recheck(
         raise Superseded("自动换运行时已关闭")
     if bot.relay_server_id is None or str(bot.relay_server_id) != str(source.get("relay_id")):
         raise Superseded("员工已不在原来的运行时上")
-    _, current, room = await _current(session, bot.relay_server_id, now)
+    relay, current, room = await _current(session, bot.relay_server_id, now)
     if current is None:
         raise Superseded("员工已不在原来的运行时上")
-    if room.state != "exhausted" and not (
-        info.get("hit") and current.seat_id == source.get("seat_id")
+    if (
+        room.state != "exhausted"
+        and not await _paused(session, relay)
+        and not (info.get("hit") and current.seat_id == source.get("seat_id"))
     ):
         raise Superseded("当前账号已有余量，不用换了")
     await recheck_target(session, payload, now)
@@ -694,7 +708,8 @@ async def recheck(
 
 async def recheck_target(session: AsyncSession, payload: dict[str, Any], now: datetime) -> None:
     """切换作业开始执行时看目标还能不能去：目标实例所在节点离线、在下线，目标实例状态异常，
-    或它当前席位的账号此刻已经用完，都抛 `Superseded`。自动切换与迁出节点的作业共用。"""
+    它的当前席位暂停了服务，或当前席位的账号此刻已经用完，都抛 `Superseded`。自动切换与迁出
+    节点的作业共用。"""
     try:
         target_id = uuid.UUID(str(payload.get("target_relay_server_id")))
     except ValueError:
@@ -708,6 +723,8 @@ async def recheck_target(session: AsyncSession, payload: dict[str, Any], now: da
         raise Superseded("目标运行时已离线或正在下线")
     if target.health_status in _UNHEALTHY:
         raise Superseded("目标运行时状态异常")
+    if accounts.seat_paused(target, node):
+        raise Superseded("目标运行时的当前席位已暂停服务")
     if there.state == "exhausted":
         raise Superseded("目标账号的额度已用完")
 
@@ -761,13 +778,18 @@ async def relay_done(
                     **({"rebind": True} if rebind else {}),
                 },
             )
-            # 迁出节点、调度员代切换了模型的不记这句：那句话说的是「额度原因」，这两种都不是。
+            # 迁出节点、调度员代切换、暂停席位换走的不记这句：那句话说的是「额度原因」，
+            # 这几种都不是。
             if (
                 error is None
                 and new_model
                 and new_model != old_model
                 and info.get("trigger")
-                not in (auto_switch.EVACUATE_TRIGGER, auto_switch.DISPATCHER_TRIGGER)
+                not in (
+                    auto_switch.EVACUATE_TRIGGER,
+                    auto_switch.DISPATCHER_TRIGGER,
+                    auto_switch.SEAT_PAUSED_TRIGGER,
+                )
             ):
                 await sessions.mark_switch_notice(session, bot.id, new_model)
     except Exception:  # noqa: BLE001 记录出错不能让已经做完的切换回滚
@@ -878,6 +900,9 @@ async def ensure_capacity(
     - 旧驱动不报席位（`hit_seat` 为空），而这台节点的席位刚被自动换过：说不清是哪个席位撞的，
       这条消息第一次撞限时先当作旧席位的，让它在新席位上再试一次。
 
+    当前席位被管理员暂停了服务时也按用完处理；但账号其实还能用，换不走时不等，返回 `healthy`
+    留在原席位照常跑。
+
     试候选的工夫员工被同一位员工的另一轮换走了（几轮同时撞上同一个用完的账号）：不再试剩下的
     候选，按员工此刻所在的实例从头再看一次（`again`，撞限不再算依据）——那边有余量就是
     `healthy`，也用完了就按用完照常处理；只再看这一次，又被换走就等。
@@ -885,8 +910,8 @@ async def ensure_capacity(
     if await auto_switch.mode(store) != "on":
         return Act("off")
 
-    def spent(room: Capacity, origin: Origin, start_seat: str, doubtful: bool) -> bool:
-        if room.state == "exhausted":
+    def spent(room: Capacity, origin: Origin, start_seat: str, doubtful: bool, held: bool) -> bool:
+        if room.state == "exhausted" or held:
             return True
         if not hit or (hit_relay_id is not None and hit_relay_id != origin.relay_id):
             return False
@@ -902,13 +927,14 @@ async def ensure_capacity(
         if relay is None or origin is None or relay.runtime_node_id is None:
             return Act("off")
         start_seat = origin.seat_id
+        held = await _paused(session, relay)
         doubtful = (
             hit
             and hit_seat is None
             and switches == 0
             and await _seat_just_switched(session, relay.id, now)
         )
-        if not spent(room, origin, start_seat, doubtful):
+        if not spent(room, origin, start_seat, doubtful, held):
             return Act("healthy")
         if await _switch_in_flight(session, bot):
             return Act("relay")
@@ -930,10 +956,11 @@ async def ensure_capacity(
             ):
                 # 等锁的工夫别人可能已经换好了：重新看一眼，再按此刻的方案动手。
                 async with factory() as session:
-                    _, latest, room = await _current(session, relay_id, now)
+                    latest_relay, latest, room = await _current(session, relay_id, now)
                     if latest is None:
                         return Act("off")
-                    if not spent(room, latest, start_seat, doubtful):
+                    held = await _paused(session, latest_relay)
+                    if not spent(room, latest, start_seat, doubtful, held):
                         return Act("healthy")
                     origin = latest
                     bot = await session.get(Bot, bot_id)
@@ -1000,7 +1027,8 @@ async def ensure_capacity(
             origin=origin,
             candidate=candidate,
             plan=plan,
-            hit=room.state != "exhausted",
+            # 因为暂停换走的不是撞限：作业开始时按席位还暂停着复查。
+            hit=room.state != "exhausted" and not held,
             now=now,
             # 只改绑定的现场确认之前已经读过这个候选的额度（`unavailable` 都在读完之后）。
             probed=done == "unavailable",
@@ -1026,6 +1054,20 @@ async def ensure_capacity(
                 switches=switches,
                 again=True,
             )
+    if held and room.state != "exhausted":
+        # 当前席位暂停了服务、账号其实还能用，只是没地方可换（或都没换成）：先留在原席位照常
+        # 干活，不让员工停摆；之后每一轮开始前还会再找一次。暂停时那一次留一条记录。
+        if trigger == auto_switch.SEAT_PAUSED_TRIGGER:
+            await _stay(
+                factory,
+                bot_id=bot_id,
+                relay_id=origin.relay_id,
+                outcome="failed" if attempted else "skipped",
+                error=(NOT_MOVED if attempted else NOWHERE) + STAYS,
+                plan=plan,
+                now=now,
+            )
+        return Act("healthy")
     return await _wait(
         factory,
         bot_id=bot_id,
@@ -1036,6 +1078,107 @@ async def ensure_capacity(
         all_failed=attempted > 0,
         now=now,
     )
+
+
+async def _stay(
+    factory: async_sessionmaker[AsyncSession],
+    *,
+    bot_id: uuid.UUID,
+    relay_id: uuid.UUID,
+    outcome: str,
+    error: str,
+    plan: list[Candidate] | None = None,
+    now: datetime,
+) -> None:
+    """暂停席位时这位员工没被换走：记一条原因（`trigger=seat_paused`）。"""
+    async with factory() as session:
+        relay = await session.get(RelayServer, relay_id)
+        origin = await auto_switch.origin_of(session, relay, None) if relay else None
+        await auto_switch.record(
+            session,
+            bot_id=bot_id,
+            trigger=auto_switch.SEAT_PAUSED_TRIGGER,
+            mode="on",
+            origin=origin,
+            outcome=outcome,
+            now=now,
+            plan=plan or [],
+            error=error,
+        )
+        await session.commit()
+
+
+async def move_off_paused(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    cipher: Cipher | None,
+    *,
+    relay_id: uuid.UUID,
+) -> None:
+    """管理员暂停了这个实例的当前席位：给上面的每位员工走一次自动切换（`trigger=seat_paused`）。
+
+    与额度用完时同一套：本机另一个可用席位优先（整台节点一起换），其次按员工的自动切换范围换到
+    别的实例；换实例是排切换作业，员工手上这一轮做完才搬。全平台档位不是 on 时什么都不做。
+    没被换走的员工各记一条原因：设为不自动换、现在不能切换（停用、工作目录不是就绪状态）、
+    哪儿都去不了的，都先留在原席位照常工作。一位员工出错不影响别人。
+    """
+    async with factory() as session:
+        bot_ids = list(
+            await session.scalars(
+                select(Bot.id).where(Bot.relay_server_id == relay_id).order_by(Bot.name, Bot.id)
+            )
+        )
+    for bot_id in bot_ids:
+        if await auto_switch.mode(store) != "on":
+            return
+        now = utcnow()
+        try:
+            act = await ensure_capacity(
+                factory,
+                store,
+                cipher,
+                bot_id=bot_id,
+                trigger=auto_switch.SEAT_PAUSED_TRIGGER,
+                now=now,
+            )
+            if act.kind != "off":
+                continue
+            async with factory() as session:
+                bot = await session.get(Bot, bot_id)
+                if bot is None or bot.relay_server_id != relay_id:
+                    continue
+                reason = (
+                    "这位员工设为不自动换运行时"
+                    if auto_switch.setting_of(bot) == "off"
+                    else "员工现在不能切换（已停用或工作目录不是就绪状态）"
+                )
+            await _stay(
+                factory,
+                bot_id=bot_id,
+                relay_id=relay_id,
+                outcome="skipped",
+                error=reason + STAYS,
+                now=now,
+            )
+        except Exception:  # noqa: BLE001 一位员工出错不影响别人
+            log.warning("seat_paused_move_failed", bot_id=str(bot_id), exc_info=True)
+
+
+# 暂停席位时在后台换走员工的任务：留着引用，不让它被回收。
+_PAUSE_MOVES: set[asyncio.Task[None]] = set()
+
+
+def start_move_off_paused(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    cipher: Cipher | None,
+    *,
+    relay_id: uuid.UUID,
+) -> None:
+    """在后台做 `move_off_paused`，不让管理台的请求等着。"""
+    task = asyncio.create_task(move_off_paused(factory, store, cipher, relay_id=relay_id))
+    _PAUSE_MOVES.add(task)
+    task.add_done_callback(_PAUSE_MOVES.discard)
 
 
 # 进行中的调用：留着引用，超时或调用方被取消之后它还要在后台做完。

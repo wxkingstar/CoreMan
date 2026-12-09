@@ -24,6 +24,7 @@ from coreman.api.errors import ApiError, not_found
 from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
+from coreman.core.bots import auto_switch, auto_switch_act
 from coreman.core.db.models import RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
@@ -232,8 +233,10 @@ async def activate_seat(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """切换当前席位：新对话用新席位，节点上进行中的对话在原席位上跑完。"""
-    _, relay = await target(session, node_id, provider)
+    node, relay = await target(session, node_id, provider)
     seat = seat_path(seat_id)
+    if accounts.seat_paused(relay, node, seat):
+        raise ApiError(409, 409, "这个席位已暂停服务，请先恢复服务再切换")
 
     async def call(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
         return await seat_call(relay, request, operation, payload)
@@ -306,6 +309,94 @@ async def remove_seat(
     await audit(session, request, actor, "runtime.seat_remove", node_id, {"seat": [seat_id, None]})
     await session.commit()
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
+
+
+@router.post("/{node_id}/{provider}/seats/{seat_id}/pause")
+async def pause_seat(
+    node_id: uuid.UUID,
+    provider: Provider,
+    seat_id: str,
+    request: Request,
+    actor: User = Depends(MANAGERS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """暂停这个席位的服务。它是当前席位时，这个实例不再接新员工，上面的员工马上各走一次自动切换
+    （本机别的可用席位优先，其次换到别的运行时；手上有对话的等这一轮做完再换），结果记进自动切换
+    记录。只改平台的记录，不连节点，节点离线也能暂停。"""
+    return await set_paused(node_id, provider, seat_id, True, request, actor, session)
+
+
+@router.post("/{node_id}/{provider}/seats/{seat_id}/resume")
+async def resume_seat(
+    node_id: uuid.UUID,
+    provider: Provider,
+    seat_id: str,
+    request: Request,
+    actor: User = Depends(MANAGERS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """恢复这个席位的服务。已经换走的员工不会自动换回来。"""
+    return await set_paused(node_id, provider, seat_id, False, request, actor, session)
+
+
+async def set_paused(
+    node_id: uuid.UUID,
+    provider: str,
+    seat_id: str,
+    paused: bool,
+    request: Request,
+    actor: User,
+    session: AsyncSession,
+) -> dict[str, Any]:
+    seat = seat_path(seat_id)
+    # 与心跳同一个加锁顺序：先节点（KEY SHARE），再实例。
+    node = await session.get(RuntimeNode, node_id, with_for_update={"key_share": True})
+    relay = await session.scalar(
+        select(RelayServer)
+        .where(RelayServer.runtime_node_id == node_id, RelayServer.model_provider == provider)
+        .with_for_update()
+    )
+    if node is None or relay is None:
+        raise not_found("运行时实例不存在")
+    known = {
+        str(s.get("id"))
+        for s in ((node.capabilities or {}).get(provider) or {}).get("seats") or []
+        if isinstance(s, dict)
+    }
+    if seat not in known:
+        raise not_found("席位不存在")
+    before = list(relay.paused_seats or [])
+    if paused == (seat in before):
+        await session.commit()
+        return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
+    relay.paused_seats = sorted({*before, seat}) if paused else [s for s in before if s != seat]
+    active = accounts.active_seat(node, provider) == seat
+    await audit(
+        session,
+        request,
+        actor,
+        "runtime.seat_pause" if paused else "runtime.seat_resume",
+        node_id,
+        {"provider": [None, provider], "seat": [None, seat]},
+    )
+    await session.commit()
+    mode = await auto_switch.mode(request.app.state.settings_store)
+    if paused and active:
+        auto_switch_act.start_move_off_paused(
+            request.app.state.session_factory,
+            request.app.state.settings_store,
+            request.app.state.cipher,
+            relay_id=relay.id,
+        )
+    return {
+        "code": 0,
+        "data": {
+            "seats": await seats_out(session, node_id, provider),
+            # 当前席位暂停、自动切换开着时，上面的员工正在被换走。
+            "moving": paused and active and mode == "on",
+            "auto_switch_mode": mode,
+        },
+    }
 
 
 def seat_path(seat_id: str) -> str:

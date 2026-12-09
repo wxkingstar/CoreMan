@@ -97,6 +97,15 @@ def active_seat(node: RuntimeNode | None, provider: str) -> str:
     return next((str(s.get("id")) for s in seats if s.get("active")), "default")
 
 
+def seat_paused(
+    relay: RelayServer | None, node: RuntimeNode | None, seat_id: str | None = None
+) -> bool:
+    """这个席位（不给就是节点上的当前席位）被管理员暂停了服务。"""
+    if relay is None or not relay.paused_seats:
+        return False
+    return (seat_id or active_seat(node, relay.model_provider)) in relay.paused_seats
+
+
 async def lock_node(session: AsyncSession, relay_id: uuid.UUID) -> None:
     """改实例行之前先给它所在的节点行加 KEY SHARE 锁，和心跳「先锁节点、再改实例」同一顺序。
 
@@ -355,7 +364,7 @@ def seats_with_quota(
     now: datetime,
 ) -> list[dict[str, Any]]:
     """节点上报的席位清单，每项加上 `quota`：这个席位的账号此刻的额度（与实例额度列同名的几项，
-    外加 `exhausted_until`），没有任何数据时为 None。
+    外加 `exhausted_until`），没有任何数据时为 None；以及 `paused`：是不是暂停了服务。
 
     账号行还没有观测时（刚升级）：当前席位用实例上的额度，其它席位用旧版切走时存的快照。
     """
@@ -377,5 +386,11 @@ def seats_with_quota(
         exhausted = account.exhausted_until if account is not None else None
         if exhausted is not None and exhausted <= now:
             exhausted = None
-        out.append({**seat, "quota": _quota_view(state, exhausted)})
+        out.append(
+            {
+                **seat,
+                "quota": _quota_view(state, exhausted),
+                "paused": seat_paused(relay, node, seat_id),
+            }
+        )
     return out

@@ -78,6 +78,8 @@ class RelayServer(TimestampMixin, Base):
     quota_observation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # 节点上没在用的席位最后一次采集到的额度：{席位 id: {上面五列}}。当前席位的额度在上面五列。
     seat_quotas: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 管理员暂停服务的席位 id：当前席位暂停时这个实例不再接新员工，上面的员工经自动切换换走。
+    paused_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text()))
     health_status: Mapped[str] = mapped_column(Text, server_default=text("'unknown'"))
     health_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     health_detail: Mapped[str | None] = mapped_column(Text)
@@ -173,7 +175,13 @@ class RuntimeNodeLink(Base):
     )
 
 
-AUTO_SWITCH_TRIGGERS = ("pre_turn", "limit_hit", "manual_evacuate", "dispatcher_request")
+AUTO_SWITCH_TRIGGERS = (
+    "pre_turn",
+    "limit_hit",
+    "manual_evacuate",
+    "dispatcher_request",
+    "seat_paused",
+)
 AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
 
 
@@ -188,7 +196,8 @@ class AutoSwitchEvent(Base):
     __tablename__ = "auto_switch_events"
     __table_args__ = (
         CheckConstraint(
-            "trigger IN ('pre_turn','limit_hit','manual_evacuate','dispatcher_request')",
+            "trigger IN ('pre_turn','limit_hit','manual_evacuate','dispatcher_request',"
+            "'seat_paused')",
             name="trigger",
         ),
         CheckConstraint("mode IN ('observe','on')", name="mode"),

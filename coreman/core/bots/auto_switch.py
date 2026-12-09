@@ -60,6 +60,9 @@ EVACUATE_TRIGGER = "manual_evacuate"
 # trigger。
 DISPATCHER_ORIGIN = "dispatcher"
 DISPATCHER_TRIGGER = "dispatcher_request"
+# 管理员暂停了员工所在实例的当前席位（见 api/routers/runtime_seats.py）：当场给上面的员工各走一次
+# 自动切换，记录里的 trigger。
+SEAT_PAUSED_TRIGGER = "seat_paused"
 
 
 async def mode(store: SettingsStore) -> str:
@@ -83,7 +86,8 @@ class Candidate:
     另一份存储；4 另一种底座、同一份工作目录（含本机的另一种 AI）；5 另一种底座、另一份存储。
     `kind` 为 `seat` 时 `relay_id` 是员工当前的实例、`seat_id` 是要换上的席位；为 `relay` 时
     `relay_id` 是目标实例。`account` 是给人看的账号。`capacity` 通常只会是 ok / tight / unknown：
-    用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；
+    用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；暂停了服务
+    的席位、当前席位暂停了服务的实例都不进候选；
     unknown 的 `needs_probe` 为真，动手前要先读一次额度。`rebind` 为真表示排方案时看，换过去
     只用改绑定（见 core/bots/rebind.py）：只是提示，不影响排序，动手前还要现场确认。
     """
@@ -221,6 +225,8 @@ async def plan_switch(
             if not isinstance(seat, dict) or seat.get("active") or seat.get("login") != "ready":
                 continue
             seat_id = str(seat.get("id") or "")
+            if accounts.seat_paused(current, here, seat_id):
+                continue
             ref = accounts.seat_ref(here, provider, seat_id)
             room = of_account(rows.get((provider, ref.account)), provider, now)
             if current_account and ref.account == current_account:

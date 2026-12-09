@@ -9,6 +9,8 @@ export interface SeatState {
   auth?: 'oauth' | 'token'; token_expires_at?: number | null
   /** 额度按账号记；没有任何数据时为 null。升级前的服务端不返回这一项。 */
   quota?: SeatQuota | null
+  /** 管理员暂停了这个席位的服务；升级前的服务端不返回这一项。 */
+  paused?: boolean
 }
 export interface Capability {
   /** CLI 登录的账号邮箱；旧版 Daemon 未上报或读不到时缺省或为空。 */
@@ -102,6 +104,10 @@ export const runtimeSeats = {
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body)),
   activate: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),
+  pause: (node: string, provider: string, seat: string) =>
+    call<{ seats: SeatState[]; moving: boolean; auto_switch_mode: string }>(http.post(`${seatBase(node, provider)}/${seat}/pause`)),
+  resume: (node: string, provider: string, seat: string) =>
+    call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/resume`)),
   remove: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.delete(`${seatBase(node, provider)}/${seat}`)),
   /** 用这个席位读一次额度；observed 为 false 表示没有读到用量。 */

@@ -87,6 +87,29 @@ async function activate(provider: string, seat: SeatState) {
   await run(`activate-${seat.id}`, () => runtimeSeats.activate(props.node.id, provider, seat.id), provider, t('runtimeSeats.activated'))
 }
 
+async function pause(provider: string, seat: SeatState) {
+  try {
+    await ElMessageBox.confirm(t('runtimeSeats.pauseConfirm', { provider: t(`bots.backend.${provider}`), name: seatName(seat) }), t('runtimeSeats.pause'), { type: 'warning' })
+  } catch { return }
+  busy.value = `pause-${seat.id}`
+  try {
+    const result = await runtimeSeats.pause(props.node.id, provider, seat.id)
+    seats[provider] = result.seats
+    if (result.moving) ElMessage.success(t('runtimeSeats.pausedMoving'))
+    else if (seat.active && result.auto_switch_mode !== 'on') ElMessage.warning(t('runtimeSeats.pausedNoSwitch'))
+    else ElMessage.success(t('runtimeSeats.pausedDone'))
+    emit('changed')
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+  } finally {
+    busy.value = ''
+  }
+}
+
+async function resume(provider: string, seat: SeatState) {
+  await run(`resume-${seat.id}`, () => runtimeSeats.resume(props.node.id, provider, seat.id), provider, t('runtimeSeats.resumed'))
+}
+
 async function remove(provider: string, seat: SeatState) {
   try {
     await ElMessageBox.confirm(t('runtimeSeats.removeConfirm', { name: seatName(seat) }), t('runtimeSeats.remove'), { type: 'warning' })
@@ -178,6 +201,15 @@ async function finishLogin() {
               >
                 {{ t('runtimeSeats.current') }}
               </el-tag>
+              <el-tag
+                v-if="row.paused"
+                size="small"
+                type="danger"
+                class="seat-current"
+                :data-test="`paused-${row.id}`"
+              >
+                {{ t('runtimeSeats.paused') }}
+              </el-tag>
             </template>
           </el-table-column>
           <el-table-column
@@ -253,12 +285,33 @@ async function finishLogin() {
               </el-button>
               <el-button
                 text
-                :disabled="row.active || row.login !== 'ready'"
+                :disabled="row.active || row.login !== 'ready' || row.paused"
+                :title="row.paused ? t('runtimeSeats.pausedActivate') : undefined"
                 :loading="busy === `activate-${row.id}`"
                 :data-test="`activate-${row.id}`"
                 @click="activate(provider, row)"
               >
                 {{ t('runtimeSeats.activate') }}
+              </el-button>
+              <el-button
+                v-if="row.paused"
+                text
+                type="primary"
+                :loading="busy === `resume-${row.id}`"
+                :data-test="`resume-${row.id}`"
+                @click="resume(provider, row)"
+              >
+                {{ t('runtimeSeats.resume') }}
+              </el-button>
+              <el-button
+                v-else
+                text
+                type="warning"
+                :loading="busy === `pause-${row.id}`"
+                :data-test="`pause-${row.id}`"
+                @click="pause(provider, row)"
+              >
+                {{ t('runtimeSeats.pause') }}
               </el-button>
               <el-button
                 v-if="canProbe(provider, row)"

@@ -2,7 +2,7 @@ import { call, http } from './client'
 import type { AutoSwitchMode, Page } from './types'
 
 export type AutoSwitchOutcome = 'observed' | 'switched' | 'waiting' | 'failed' | 'skipped'
-export type AutoSwitchTrigger = 'pre_turn' | 'limit_hit' | 'manual_evacuate' | 'dispatcher_request'
+export type AutoSwitchTrigger = 'pre_turn' | 'limit_hit' | 'manual_evacuate' | 'dispatcher_request' | 'seat_paused'
 /** 方案里的一个候选：记录的 detail.plan 里按先后排着，第一个就是当时选中的。 */
 export interface AutoSwitchCandidate {
   tier: number; kind: 'seat' | 'relay'; node_name: string; provider: string; seat_id: string | null
