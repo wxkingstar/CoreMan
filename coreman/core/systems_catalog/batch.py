@@ -41,7 +41,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.object_store import object_store
-from coreman.core.systems_catalog import confirm, policy, proxy, uploads
+from coreman.core.systems_catalog import card_view, confirm, policy, proxy, uploads
 from coreman.core.systems_catalog.context import Context, carried
 from coreman.core.timeutils import aware_utc, utcnow
 
@@ -112,6 +112,11 @@ LABELS = {
     "pending": "未执行",
     "sending": "结果未知",
 }
+NOTE_REQUIRED = (
+    "批量写操作必须带 note.title：一句话写这一批做什么（动作 + 对象范围 + 关键数值，例如「把 120 个"
+    "挂牌的价格改为 199」），可以再写 impact、rollback。每一行的 target 写用户认得出的对象名称，"
+    "改已有的值时 before 写读出的原值（字段路径与请求一致）。补上后重新提交。"
+)
 HINT = (
     "已整批暂存，没有执行。本轮结束时平台给提问人发一张确认卡（总数、字段统计、抽样预览和完整"
     "明细下载），点确认后平台逐项执行；超过 50 项时先执行前 5 项并暂停，等提问人核对后继续。"
@@ -222,11 +227,17 @@ def _fields(item: dict[str, Any]) -> dict[str, Any]:
     return query if isinstance(query, dict) and body is None else {}
 
 
+def _leaves(item: dict[str, Any]) -> list[tuple[str, Any]]:
+    """The counted values, nested objects opened to their last level (`a.b.c`)."""
+    fields = _fields(item)
+    return card_view.flatten(fields) if fields else []
+
+
 def summarize(items: list[dict[str, Any]]) -> dict[str, Any]:
     """Per field: the most frequent values and how many items carry them; objects repeated."""
     counts: dict[str, Counter[str]] = {}
     for item in items:
-        for key, value in _fields(item).items():
+        for key, value in _leaves(item):
             counts.setdefault(key, Counter())[_canon(value)] += 1
     fields = []
     for key, counter in counts.items():
@@ -261,7 +272,7 @@ def pick(items: list[dict[str, Any]], seed: int) -> list[int]:
     first_with: dict[str, dict[str, int]] = {}
     counts: dict[str, Counter[str]] = {}
     for index, item in enumerate(items):
-        for key, value in _fields(item).items():
+        for key, value in _leaves(item):
             value_key = _canon(value)
             counts.setdefault(key, Counter())[value_key] += 1
             first_with.setdefault(key, {}).setdefault(value_key, index)
@@ -337,6 +348,9 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
     if origin is None:
         await session.commit()
         return unavailable
+    if missing := confirm.note_missing(args.note, ("title",)):
+        await session.commit()
+        return _error("note_required", NOTE_REQUIRED, missing=missing)
     if await confirm._batch(session, member.bot_id, member.task_id, kind=KIND) is not None:
         await session.commit()
         return _error(
@@ -397,10 +411,15 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
     chat_id, chat_type = origin
     now = utcnow()
     note = (
-        args.note.model_dump(exclude_none=True, include={"impact", "rollback"}) if args.note else {}
+        args.note.model_dump(exclude_none=True, include={"title", "impact", "rollback"})
+        if args.note
+        else {}
     )
     sealed = {
         "note": note,
+        "labels": card_view.labels(
+            op, {path for item in items for path, _ in card_view.fields(item)}
+        ),
         "summary": summarize(items),
         "preview": [[index + 1, items[index]] for index in pick(items, member.task_id)],
     }
@@ -484,12 +503,13 @@ def instructions(public_base_url: str, system: BusinessSystem, risk: str) -> dic
         "file": "JSON Lines，UTF-8，每行一项："
         '{"path_params": {...}, "query": {...}, "body": {...}, "target": "对象的业务名称", '
         '"before": {"字段": "修改前的值"}}；path_params、query、body 与单次调用相同，'
-        "target、before 选填，只用于确认卡展示。"
+        "target、before 选填，只用于确认卡展示：target 写用户认得出的对象名称，"
+        "before 写读出的原值，嵌套字段按请求里的层级写。"
         f"文件不超过 {MAX_FILE_BYTES // (1024 * 1024)} MB，不能有 NaN、Infinity。",
         "upload": f'curl -sS -X PUT -H "Authorization: Bearer ${policy.TOKEN_ENV}" '
         f"--data-binary @<本地文件路径> '{url}'",
         "call": 'systems_call(system, operation_id, batch={"upload_id": "..."}, '
-        'note={"impact": "...", "rollback": "..."})',
+        'note={"title": "这一批做什么", "impact": "...", "rollback": "..."})',
         "notes": "同一个写操作要做多项时，用脚本把数据写成文件、上传后整批提交一次，不要逐项调用。"
         "有任何一行不合格整批不暂存，按返回的行号修正后重新提交。",
     }
@@ -538,20 +558,21 @@ def _named(item: dict[str, Any]) -> str:
     return f"（{name}）" if name else ""
 
 
-def _changes(item: dict[str, Any]) -> str:
-    before = item.get("before") or {}
+def _changes(item: dict[str, Any], names: dict[str, str]) -> str:
+    before = card_view.befores(item)
+    leaves = _leaves(item)
     parts = []
-    for key, after in list(_fields(item).items())[:CHANGES_SHOWN]:
-        field = confirm._plain(key, 30)
+    for key, after in leaves[:CHANGES_SHOWN]:
+        field = confirm._plain(card_view.name(key, names), 30)
         if key in before:
             parts.append(f"{field}：{_value(before[key])} → {_value(after)}")
         else:
             parts.append(f"{field}：{_value(after)}")
-    more = len(_fields(item)) - CHANGES_SHOWN
+    more = len(leaves) - CHANGES_SHOWN
     return "；".join(parts) + (f"；另有 {more} 个字段" if more > 0 else "")
 
 
-def stats_lines(summary: dict[str, Any]) -> list[str]:
+def stats_lines(summary: dict[str, Any], names: dict[str, str] | None = None) -> list[str]:
     lines = []
     for field in summary["fields"][:STATS_FIELDS_MAX]:
         values = [
@@ -561,7 +582,8 @@ def stats_lines(summary: dict[str, Any]) -> list[str]:
             values.append(f"其他 {field['other_values']} 种取值（{field['other_items']} 项）")
         if field["missing"]:
             values.append(f"未填（{field['missing']} 项）")
-        lines.append(f"{confirm._plain(field['field'], 30)}：" + "、".join(values))
+        label = card_view.name(field["field"], names or {})
+        lines.append(f"{confirm._plain(label, 30)}：" + "、".join(values))
     hidden = len(summary["fields"]) - STATS_FIELDS_MAX
     if hidden > 0:
         lines.append(f"…另有 {hidden} 个字段没有列出，见明细")
@@ -616,26 +638,67 @@ def _card_body(
     origin = int(meta["origin_task_id"])
     count = int(meta["count"])
     destructive = meta["risk"] == "destructive"
-    intro = f"共 {count} 项。以下按字段统计"
-    intro += f"，并抽样预览 {len(preview)} 项" if len(preview) < count else "，并列出全部各项"
-    intro += "，完整明细见下载。" if url else "。"
-    if count > TRIAL_OVER:
-        intro += f"\n确认后先执行前 {TRIAL_ITEMS} 项并暂停，你核对无误后再继续其余各项。"
-    if destructive:
-        intro += "\n⚠️ 删除后无法恢复。"
-    lines = [
-        intro,
-        "",
-        "【字段统计】",
-        *(stats_lines(sealed["summary"]) or ["（没有可统计的字段）"]),
-    ]
-    lines += ["", f"【预览 {len(preview)} / {count}】"]
-    for seq, item in preview:
-        changes = _changes(item)
-        named = _preview_object(item)
-        lines.append(f"{seq}. " + "  ".join(part for part in (named, changes) if part))
-    detail = [f"{meta['system_name']} · {meta['method']} {meta['path']}"]
     note = sealed.get("note") or {}
+    names = sealed.get("labels") or {}
+    impact = (
+        [f"影响（AI 说明）：{confirm._plain(note['impact'], confirm.IMPACT_MAX)}"]
+        if note.get("impact")
+        else []
+    )
+    lone = count == 1 and len(preview) == 1
+    table: dict[str, Any] | None = None
+    if lone:
+        # One item: what it does, its object and each value it sets, like a single write's card;
+        # field counts, a sample and a download would only repeat it.
+        item = preview[0][1]
+        head = ["⚠️ 删除后无法恢复。"] if destructive else []
+        if obj := _preview_object(item):
+            head.append(f"对象：{obj}")
+        rows = card_view.rows(item, names)
+        if 0 < len(rows) <= confirm.TABLE_ROWS_MAX:
+            table = card_view.table(rows)
+        else:
+            head += [card_view.line(row) for row in rows[: confirm.TABLE_ROWS_MAX]]
+            if len(rows) > confirm.TABLE_ROWS_MAX:
+                head.append(f"…另有 {len(rows) - confirm.TABLE_ROWS_MAX} 个字段，见下方详情")
+        parts = [head, impact]
+        url = None
+    else:
+        intro = f"共 {count} 项。以下按字段统计"
+        intro += f"，并抽样预览 {len(preview)} 项" if len(preview) < count else "，并列出全部各项"
+        intro += "，完整明细见下载。" if url else "。"
+        if count > TRIAL_OVER:
+            intro += f"\n确认后先执行前 {TRIAL_ITEMS} 项并暂停，你核对无误后再继续其余各项。"
+        if destructive:
+            intro += "\n⚠️ 删除后无法恢复。"
+        # The AI's sentence for the whole batch goes above its counts.
+        lines = [confirm._plain(note["title"], 40)] if note.get("title") else []
+        lines += [intro, *impact]
+        lines += [
+            "",
+            "【字段统计】",
+            *(stats_lines(sealed["summary"], names) or ["（没有可统计的字段）"]),
+        ]
+        lines += ["", f"【预览 {len(preview)} / {count}】"]
+        for seq, item in preview:
+            changes = _changes(item, names)
+            named = _preview_object(item)
+            lines.append(f"{seq}. " + "  ".join(part for part in (named, changes) if part))
+        parts = [lines, []]
+    summary: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(part)}}
+        for part in parts
+        if part
+    ]
+    if table is not None:
+        summary.insert(1 if parts[0] else 0, table)
+    heading = (
+        f"请确认：{confirm._plain(note['title'], 40)}"
+        if lone and note.get("title")
+        else f"请确认 {count} 项操作"
+    )
+    subtitle = f"{meta['system_name']} · {_title(meta)}"
+    detail = [f"{meta['system_name']} · {meta['method']} {meta['path']}"]
     if note.get("impact"):
         detail.append(f"影响（AI 说明）：{confirm._value(note['impact'])}")
     if note.get("rollback"):
@@ -645,15 +708,12 @@ def _card_body(
         "task_id": f"personal:{origin}",
         "header": {
             "template": "red" if destructive else "orange",
-            "title": {"tag": "plain_text", "content": f"请确认 {count} 项操作"},
-            "subtitle": {
-                "tag": "plain_text",
-                "content": confirm._plain(f"{meta['system_name']} · {_title(meta)}"),
-            },
+            "title": {"tag": "plain_text", "content": heading},
+            "subtitle": {"tag": "plain_text", "content": confirm._plain(subtitle)},
         },
         "body": {
             "elements": [
-                {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
+                *summary,
                 *_link(url, "下载全部明细（CSV）"),
                 {
                     "tag": "collapsible_panel",
@@ -683,7 +743,7 @@ def _card_body(
                                 _button(
                                     origin,
                                     state_id,
-                                    f"确认执行 {count} 项",
+                                    "确认执行" if lone else f"确认执行 {count} 项",
                                     "confirm",
                                     "danger" if destructive else "primary",
                                 )

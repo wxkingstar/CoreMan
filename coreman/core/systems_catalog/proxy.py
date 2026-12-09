@@ -95,6 +95,13 @@ class Change(BaseModel):
         max_length=100,
         description="Business name the member knows (e.g. 价格), not the API field name",
     )
+    key: str | None = Field(
+        default=None,
+        max_length=200,
+        description="The request field this is about: a query parameter or a body field, dotted "
+        "for nested ones (e.g. filter_config.visual_filter.enabled). The card puts before next "
+        "to the value the request really sends",
+    )
     before: Scalar | None = Field(default=None, description="Current value, read it first")
     after: Scalar | None = None
 
@@ -146,8 +153,9 @@ class Call(BaseModel):
     )
     note: Note | None = Field(
         default=None,
-        description="Writes only: the object, before/after values, impact and how to undo it, "
-        "shown to the member on the confirmation card",
+        description="Writes only, required for them: title and target, plus the changes (with "
+        "key and the value read before), impact and how to undo it, shown to the member on the "
+        "confirmation card. For a batch, title and impact describe the whole batch",
     )
     batch: BatchRef | None = Field(
         default=None,

@@ -14,6 +14,7 @@ from tests.api.test_systems_catalog import bearer, call
 from tests.api.test_systems_proxy import proxied_turn
 from tests.api.test_systems_write_confirm import (
     batch,
+    card_parts,
     outcomes,
     press,
     release,
@@ -222,6 +223,7 @@ async def test_file_write_is_confirmed_on_the_card_then_sent(
             "body": {
                 "files": [{"upload_id": first["upload_id"]}, {"upload_id": second["upload_id"]}]
             },
+            "note": {"title": "上传两张图片", "target": "图片库"},
         },
     )
     assert staged["status"] == "pending_confirmation"
@@ -229,10 +231,10 @@ async def test_file_write_is_confirmed_on_the_card_then_sent(
 
     assert await release(app, task)
     card = (await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))).one()
-    elements = card.payload["card"]["body"]["elements"]
-    summary = elements[0]["text"]["content"]
+    summary, panel = card_parts(card.payload["card"])
     assert "文件：banner.png（2.0 KB）" in summary and "文件：logo.png（100 B）" in summary
-    text = elements[1]["elements"][0]["text"]["content"]
+    assert "upload_id" not in summary
+    text = panel["elements"][0]["text"]["content"]
     assert '文件 files = "banner.png"（2.0 KB，sha256 ' in text
     assert '文件 files = "logo.png"（100 B' in text
     assert first["upload_id"] not in text and "请求体" not in text
@@ -291,7 +293,12 @@ async def test_a_whole_file_body_is_confirmed_then_sent_as_is(
     jpeg = b"\xff\xd8\xff" + b"j" * 3000
     photo = (await upload(client, auth, jpeg, "front.jpg", "image/jpeg")).json()
     sheet = (await upload(client, auth, CSV)).json()
-    args = {"system": "stock", "operation_id": "uploadPhoto", "path_params": {"id": "D1"}}
+    args = {
+        "system": "stock",
+        "operation_id": "uploadPhoto",
+        "path_params": {"id": "D1"},
+        "note": {"title": "给单据 D1 传照片", "target": "单据 D1"},
+    }
     wrong_type = await call(
         client, auth, "systems_call", {**args, "body": {"upload_id": sheet["upload_id"]}}
     )
@@ -305,9 +312,9 @@ async def test_a_whole_file_body_is_confirmed_then_sent_as_is(
 
     assert await release(app, task)
     card = (await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))).one()
-    elements = card.payload["card"]["body"]["elements"]
-    assert "文件：front.jpg（2.9 KB）" in elements[0]["text"]["content"]
-    text = elements[1]["elements"][0]["text"]["content"]
+    summary, panel = card_parts(card.payload["card"])
+    assert "文件：front.jpg（2.9 KB）" in summary and "upload_id" not in summary
+    text = panel["elements"][0]["text"]["content"]
     assert '文件 body = "front.jpg"' in text and "请求体" not in text
     state = await batch(db_session)
     result = await run_click(db_session, db_engine, await press(db_session, bot, task, state.id))

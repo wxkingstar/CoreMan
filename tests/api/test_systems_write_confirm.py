@@ -112,8 +112,24 @@ async def turn(
     return bot, user, task
 
 
+NOTE = {"title": "建一张草稿单", "target": "草稿单"}
+
+
+def card_parts(card: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """The card's text above its request details, and the folded details panel."""
+    elements = card["body"]["elements"]
+    panel = next(e for e in elements if e["tag"] == "collapsible_panel")
+    above = elements[: elements.index(panel)]
+    return "\n".join(e["text"]["content"] for e in above if e["tag"] == "div"), panel
+
+
 def draft(sku: str) -> dict[str, Any]:
-    return {"system": "stock", "operation_id": "createDraft", "body": {"sku": sku, "quantity": 1}}
+    return {
+        "system": "stock",
+        "operation_id": "createDraft",
+        "body": {"sku": sku, "quantity": 1},
+        "note": NOTE,
+    }
 
 
 async def stage(client: Any, app: Any, task: Task, user: Any, *calls: dict[str, Any]) -> list[Any]:
@@ -291,7 +307,7 @@ async def test_idempotency_key_is_fixed_when_staged(
 ) -> None:
     bot, user, task = await turn(db_session, app)
     (staged,) = await stage(
-        client, app, task, user, {"system": "stock", "operation_id": "adjustStock"}
+        client, app, task, user, {"system": "stock", "operation_id": "adjustStock", "note": NOTE}
     )
     assert staged["status"] == "pending_confirmation"
     await release(app, task)
@@ -311,19 +327,22 @@ async def test_destructive_runs_after_confirmation_with_a_red_card(
         "operation_id": "cancelDocument",
         "path_params": {"id": "D1"},
         "body": {"reason": "录入错误"},
-        "note": {"target": "单据 D1", "changes": [{"field": "status", "before": "confirmed"}]},
+        "note": {
+            "title": "作废单据 D1",
+            "target": "单据 D1",
+            "changes": [{"field": "status", "before": "confirmed"}],
+        },
     }
     (staged,) = await stage(client, app, task, user, args)
     assert staged["status"] == "pending_confirmation", staged
     await release(app, task)
     card = (await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))).one()
     assert card.payload["card"]["header"]["template"] == "red"
-    elements = card.payload["card"]["body"]["elements"]
-    summary = elements[0]["text"]["content"]
-    detail = elements[1]["elements"][0]["text"]["content"]
-    assert "无法恢复" in summary and "对象：单据 D1" in summary
-    assert "status：原为 confirmed" in summary
-    assert elements[1]["tag"] == "collapsible_panel" and elements[1]["expanded"] is False
+    summary, panel = card_parts(card.payload["card"])
+    detail = panel["elements"][0]["text"]["content"]
+    assert "无法恢复" in summary and "对象：单据 D1［id=D1］" in summary
+    assert "改动（AI 说明）：status：原为 confirmed" in summary
+    assert panel["expanded"] is False
     assert "/documents/" in detail and "录入错误" in detail and "/documents/" not in summary
     assert card.target["chat_id"] == "oc_group"
     state = await batch(db_session)
@@ -599,7 +618,7 @@ async def test_no_response_is_an_unknown_outcome_not_a_failure(
     assert (await batch(db_session)).state[confirm.RUN]["finished"] is True
 
 
-REFUND = {"system": "stock", "operation_id": "refundSupplier"}
+REFUND = {"system": "stock", "operation_id": "refundSupplier", "note": NOTE}
 
 
 async def test_financial_runs_alone_after_confirmation_with_a_red_card(
@@ -625,6 +644,22 @@ async def test_financial_runs_alone_after_confirmation_with_a_red_card(
     ]
 
 
+async def test_a_write_without_its_sentence_and_object_is_not_staged(
+    client, app, db_session, fake
+) -> None:
+    _, user, task = await turn(db_session, app)
+    bare = {k: v for k, v in draft("SKU-1").items() if k != "note"}
+    (out,) = await stage(client, app, task, user, {**bare, "note": {"impact": "新建"}})
+    assert out["error"] == "note_required"
+    assert out["missing"] == ["note.title", "note.target"]
+    assert (
+        await db_session.scalar(
+            select(InteractionState).where(InteractionState.kind == confirm.KIND)
+        )
+        is None
+    )
+
+
 async def test_financial_is_not_added_to_other_writes(client, app, db_session, fake) -> None:
     _, user, task = await turn(db_session, app)
     first, refund = await stage(client, app, task, user, draft("SKU-1"), REFUND)
@@ -637,7 +672,7 @@ async def test_declared_headers_are_staged_and_sent_as_confirmed(
     client, app, db_session, db_engine, fake
 ) -> None:
     bot, user, task = await turn(db_session, app)
-    price = {"system": "stock", "operation_id": "setPrice", "body": {"price": 10}}
+    price = {"system": "stock", "operation_id": "setPrice", "body": {"price": 10}, "note": NOTE}
     missing, unknown, staged = await stage(
         client,
         app,
@@ -652,7 +687,7 @@ async def test_declared_headers_are_staged_and_sent_as_confirmed(
     assert staged["status"] == "pending_confirmation", staged
     await release(app, task)
     card = (await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))).one()
-    detail = card.payload["card"]["body"]["elements"][1]["elements"][0]["text"]["content"]
+    detail = card_parts(card.payload["card"])[1]["elements"][0]["text"]["content"]
     assert 'If-Match = "12"' in detail
     state = await batch(db_session)
     pressed = await press(db_session, bot, task, state.id)

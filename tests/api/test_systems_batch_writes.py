@@ -86,6 +86,7 @@ async def submit(
         "system": "stock",
         "operation_id": "createDraft",
         "batch": {"upload_id": uploaded.json()["upload_id"]},
+        "note": {"title": "批量建草稿单"},
         **extra,
     }
     return await call(client, auth, "systems_call", args)
@@ -221,6 +222,12 @@ async def resumed(db_session: AsyncSession) -> list[Task]:
     return list(rows)
 
 
+async def test_a_batch_without_its_sentence_is_not_staged(client, app, db_session, fake) -> None:
+    _, user, task = await turn(db_session, app)
+    out = await submit(client, app, task, user, lines(row("SKU-1")), note={"impact": "新建"})
+    assert out["error"] == "note_required" and out["missing"] == ["note.title"]
+
+
 async def test_a_batch_is_confirmed_once_and_runs_past_a_failed_item(
     client, app, db_session, db_engine, fake
 ) -> None:
@@ -230,7 +237,9 @@ async def test_a_batch_is_confirmed_once_and_runs_past_a_failed_item(
         row("BAD-2", 2),
         row("SKU-3", 3),
     )
-    out = await submit(client, app, task, user, data, note={"impact": "新建草稿"})
+    out = await submit(
+        client, app, task, user, data, note={"title": "批量建草稿单", "impact": "新建草稿"}
+    )
     assert out["status"] == "pending_confirmation" and out["count"] == 3
     assert fake.sent == []  # type: ignore[attr-defined]
     state = await state_of(db_session)
@@ -244,8 +253,8 @@ async def test_a_batch_is_confirmed_once_and_runs_past_a_failed_item(
     body = card.payload["card"]
     assert body["header"]["title"]["content"] == "请确认 3 项操作"
     text = text_of(body)
-    assert "共 3 项" in text and "【字段统计】" in text and "quantity：" in text
-    assert "1. 商品 SKU-1  sku：SKU-1；quantity：9 → 1" in text
+    assert "共 3 项" in text and "【字段统计】" in text and "数量：" in text
+    assert "1. 商品 SKU-1  商品编码：SKU-1；数量：9 → 1" in text
     assert body["body"]["elements"][1]["content"].startswith("[下载全部明细（CSV）](")
 
     result = await click(db_session, db_engine, bot, task, state.id, "confirm")
