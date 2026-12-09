@@ -42,15 +42,19 @@ it('shows one runtime with separate Claude/Codex login states', async () => {
   const heads = wrapper.findAll('th').map(th => th.text())
   expect(heads.filter(h => ['Claude Code', 'Antigravity', 'Codex / GPT', 'OpenCode'].includes(h))).toEqual(['Claude Code', 'Antigravity', 'Codex / GPT', 'OpenCode'])
   expect(heads.some(h => h.includes('额度'))).toBe(false)
+  // 已登录直接显示账号，没登录的显示状态。
   expect(wrapper.text()).toContain('opencode-go')
-  expect(wrapper.text()).toContain('已登录')
   expect(wrapper.text()).toContain('待登录')
   expect(wrapper.text()).toContain('ops@example.com')
-  // 列头已写明 CLI，版本号只留数字。
-  expect(wrapper.text()).toContain('2.1.310')
-  expect(wrapper.text()).toContain('0.164.0')
-  expect(wrapper.text()).not.toContain('(Claude Code)')
-  expect(wrapper.text()).not.toContain('codex-cli')
+  // 版本号收进展开行，只留数字。
+  expect(wrapper.text()).not.toContain('2.1.310')
+  for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
+  await flushPromises()
+  const versions = wrapper.get('[data-test="runtime-cli-versions"]').text()
+  expect(versions).toContain('Claude Code 2.1.310')
+  expect(versions).toContain('Codex / GPT 0.164.0')
+  expect(versions).not.toContain('(Claude Code)')
+  expect(versions).not.toContain('codex-cli')
   // 人人都能把自己的电脑注册为运行时；别人的节点不能编辑、删除。
   expect(wrapper.find('[data-test="install-runtime"]').exists()).toBe(true)
   expect(wrapper.find('[data-test="edit-runtime"]').exists()).toBe(false)
@@ -316,14 +320,13 @@ it('shows quota bars with reset countdowns only for logged-in backends', async (
     capabilities: { claude: { installed: true, version: 'v1', login: 'ready' }, codex: { installed: true, version: 'v2', login: 'required' } },
     backends: [backend('relay1', 'claude', 81, null), backend('relay2', 'codex', 40, 50)] }] as never)
   const wrapper = mountPage('member'); await flushPromises()
-  const bars = wrapper.findAll('[data-test="quota-bar"]')
-  expect(bars).toHaveLength(2)
-  expect(bars[0].text()).toContain('5h')
-  expect(bars[0].text()).toContain('81%')
-  expect(bars[0].text()).toContain('历史')
-  expect(bars[1].text()).toContain('7d')
-  expect(bars[1].text()).toContain('未提供')
-  expect(bars[0].text()).toContain('2 小时 13 分钟后重置')
+  // 一行放下：只显示采到的窗口，读数状态和重置时间在悬停提示里。
+  const lines = wrapper.findAll('[data-test="compact-quota"]')
+  expect(lines).toHaveLength(1)
+  const windows = lines[0].findAll('.window')
+  expect(windows.map(w => w.text())).toEqual(['5h81%'])
+  expect(windows[0].attributes('aria-label')).toContain('历史')
+  expect(windows[0].attributes('aria-label')).toContain('2 小时 13 分钟后重置')
   wrapper.unmount()
 })
 // 账号被停用时本地凭据还在、auth status 仍报已登录：以推理检查的认证失败为准，旧额度不再展示。
@@ -365,6 +368,8 @@ it('marks private runtimes and lets the owner switch visibility', async () => {
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...node, visibility: 'private', owner_name: '小王' }] as never)
   const wrapper = mountPage('member'); await flushPromises()
   expect(wrapper.get('[data-test="runtime-visibility"]').text()).toBe('私有')
+  for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
+  await flushPromises()
   expect(wrapper.text()).toContain('所有者: 小王')
   await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
   const vm = wrapper.vm as unknown as { editForm: { visibility: string }; saveEdit: () => Promise<void> }
@@ -391,7 +396,7 @@ it('marks Claude runtimes that cannot keep background tasks as needing an upgrad
   const wrapper = mountPage('member'); await flushPromises()
   const tags = wrapper.findAll('[data-test="background-upgrade"]')
   expect(tags).toHaveLength(1)
-  expect(tags[0].text()).toContain('待升级：后台任务')
+  expect(tags[0].attributes('title')).toBe('待升级：后台任务')
   wrapper.unmount()
 })
 // 迁出员工与席位管理同一组角色；节点上没有员工时按钮是灰的。
