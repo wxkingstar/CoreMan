@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import pytest
+from sqlalchemy import select
 
-from coreman.core.db.models import RepoGate
+from coreman.core.db.models import RepoGate, WorkTaskEvent
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import gate, service, ship
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.integration.test_work_task_group_create import BASE, _person
+from tests.integration.test_work_task_patrol import _use
 from tests.integration.test_work_task_ship import (
     ISSUANCE,
     MERGE_CARD,
@@ -134,3 +136,67 @@ async def test_gate_with_nobody_active_falls_back_to_the_person_named(
     question = await _ask(db_session, row, lead, turn, people["bob"], MERGE_CARD)
     assert question.ask["to_user_id"] == str(people["bob"].id)
     assert "gate" not in question.ask
+
+
+async def test_unregistered_repo_uses_the_default_entry(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    carol = await _person(db_session, "carol")
+    db_session.add(RepoGate(repo=gate.DEFAULT, kind="external", approvers=[carol.id]))
+    await db_session.commit()
+    assert gate.normalize(" * ") == gate.DEFAULT
+    question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
+    assert question.ask["to_user_id"] == str(carol.id)
+    assert question.ask["gate"]["default"] is True
+
+
+async def test_either_owner_answers_a_question_before_merging(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    # 问的是需求负责人 alice，技术负责人 bob 答也算数，算他自己的份（不是代答）。
+    question = await _ask(db_session, row, lead, turn, alice, {"options": ["按 A 做", "按 B 做"]})
+    assert set(question.ask["deciders"]) == {str(alice.id), str(bob.id)}
+    await _click(db_session, question, bob, "o1")
+    assert question.assignee_user_id == bob.id
+    event = await db_session.scalar(
+        select(WorkTaskEvent)
+        .where(WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "answer")
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    assert event.agent_detail["on_behalf"] is False
+    # 合并卡不带 deciders：谁能点同意看放行规则。
+    merge_card = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
+    assert "deciders" not in merge_card.ask
+
+
+async def test_the_lead_can_waive_acceptance_itself_with_a_reason(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    row.delivery = {
+        **row.delivery,
+        "history": [h for h in row.delivery["history"] if h.get("stage") != "accepted"],
+    }
+    await db_session.commit()
+    bad = await _use(
+        db_session, row, lead, turn, "record_stage", {"stage": "accepted", "waived": True}
+    )
+    assert bad.get("error"), bad
+    ok = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "accepted", "waived": True, "note": "只改了接口重试，没有页面可看"},
+    )
+    assert ok.get("ok"), ok
+    assert row.delivery["history"][-1]["waived"] is True

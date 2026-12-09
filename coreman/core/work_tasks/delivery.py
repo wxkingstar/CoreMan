@@ -167,23 +167,26 @@ async def record(
         if not url:
             raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
         data["pr_url"] = url
-    if stage == "accepted":
+    if stage == "accepted" and not args.get("approver_id") and args.get("waived") is True:
+        # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
+        if not note:
+            raise WorkTaskError(422, "自己定免验收要在 note 写明理由（为什么没有东西可看）")
+        entry["waived"] = True
+    elif stage == "accepted":
         who = await approver(session, root, args.get("approver_id"))
         if who is None:
             raise WorkTaskError(
                 422,
                 "approver_id 要是在这件事里用 ask_human 问过验收、而且回答了的同事："
-                "先带分支环境链接和用例问需求负责人，他验收通过后再记",
+                "先带分支环境链接和用例问需求负责人，他验收通过后再记；纯技术改动没有东西可看的，"
+                "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
             )
         need, tech = _owner(root, "requirement"), _owner(root, "tech")
-        if need and str(who.id) != need and not (str(who.id) == tech and note):
-            raise WorkTaskError(
-                422,
-                "验收要由需求负责人来点；他验不了（如纯技术改动、没有能看的东西）时，"
-                "技术负责人可以拍板免验收，note 写明理由",
-            )
+        if need and str(who.id) not in (need, tech):
+            raise WorkTaskError(422, "验收要由需求负责人或技术负责人来点")
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data["accepted_by"] = str(who.id)
+    if stage == "accepted":
         # 记下验收时 PR 的提交：之后再有提交要重新验收（读不到 PR 时不绑定）。
         pr_now = await merge_review.read(str(data.get("pr_url") or ""))
         if pr_now is not None and pr_now.head:
@@ -206,7 +209,8 @@ async def record(
             raise WorkTaskError(
                 422,
                 "批准合并要有人在合并卡上点过「同意合并」：用 ask_human 带 pr_url、preview_url"
-                "（分支测试环境）、report_url 和 report_commit（评审报告）问技术负责人，"
+                "（分支测试环境）、report_url 和 report_commit（评审报告）问合并"
+                "（问谁平台按仓库定），"
                 "他看过点了同意再记；卡上的 PR 要是这件事的 PR",
             )
         moved = await merge_review.check_head(seen)

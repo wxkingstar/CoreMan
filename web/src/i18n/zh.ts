@@ -1057,11 +1057,11 @@ export default {
   },
   repoGates: {
     title: '仓库放行',
-    intro: '名单里任何一位点同意都算数；顺序决定默认先问谁、没人答时提醒谁；没登记的仓库照旧由调度员决定问谁。',
+    intro: '名单里任何一位点同意都算数；顺序决定默认先问谁、没人答时提醒谁；没登记的仓库按「*」那一条（默认放行人）放行。',
     create: '登记仓库',
     edit: '修改登记',
     repo: '仓库',
-    repoPlaceholder: 'example-org/web-app，也可以贴仓库链接',
+    repoPlaceholder: 'example-org/web-app，也可以贴仓库链接；填 * 表示没登记的仓库',
     repoRequired: '请填写仓库',
     kind: '类型',
     kinds: { external: '面向外部用户', internal: '内部系统' },
@@ -1071,7 +1071,7 @@ export default {
     inactive: '已停用',
     note: '备注',
     updatedAt: '更新时间',
-    deleteConfirm: '删除 {repo} 的登记后，这个仓库的合并、上线由调度员决定问谁。确定删除吗？',
+    deleteConfirm: '删除 {repo} 的登记后，这个仓库的合并、上线按默认放行人（*），没有默认时由调度员决定问谁。确定删除吗？',
   },
   announcements: {
     invalidWindow: '结束时间不能早于开始时间',
