@@ -452,12 +452,6 @@ class WatchIn(BaseModel):
     on: bool = True
 
 
-class FollowupIn(BaseModel):
-    done: bool = True
-    # 把这件事建成一件新任务（建的人是发起人），原处勾掉并互相写上编号。
-    as_task: bool = False
-
-
 async def _done(
     session: AsyncSession, row: WorkTask, user: User, *, start_error: str = ""
 ) -> dict[str, Any]:
@@ -555,27 +549,6 @@ async def assign_work_task(
         return await execute.start_now(session, row, user) if body.start else ""
 
     return await _act(request, session, user, code, op)
-
-
-@router.post("/{code}/followups/{index}")
-async def mark_work_task_followup(
-    code: str,
-    index: int,
-    body: FollowupIn,
-    request: Request,
-    user: User = Depends(current_user),
-    session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
-    """交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。登录成员都能勾。"""
-    return await _act(
-        request,
-        session,
-        user,
-        code,
-        lambda row: service.mark_followup(
-            session, row, user, index, done=body.done, as_task=body.as_task
-        ),
-    )
 
 
 @router.post("/{code}/start")

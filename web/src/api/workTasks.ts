@@ -99,7 +99,7 @@ export interface WorkTaskOverview {
   asks: (WorkTaskAsk & { code: string; title: string })[]
   doing: WorkTaskStep[]; plan: string[]; done: WorkTaskStep[]
   /** 办完后还要人处理的事：每件带上办没办、谁勾的，或者建成了哪个任务。 */
-  followups: { index: number; text: string; done: boolean; by: string; at: string | null; task: string }[]
+  aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string }[]
   /** 这件事上上下下人定过的事：谁、什么时候、答了什么。 */
   decisions: { code: string; question: string; by: string; at: string | null; answer: string }[]
   latest: { text: string; at: string; actor_name: string } | null
@@ -194,8 +194,6 @@ export const workTasks = {
   assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean }) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/assign`, body)),
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
-  followup: (code: string, index: number, body: { done?: boolean; as_task?: boolean }) =>
-    call<WorkTaskDetail>(http.post(`${one(code)}/followups/${index}`, body)),
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
   start: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start`)),
   answer: (code: string, body: { ask_id: string; option: string; text?: string }) =>

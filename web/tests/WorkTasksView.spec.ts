@@ -55,7 +55,7 @@ vi.mock('@/api/workTasks', () => ({
           assignee: { type: 'bot', id: 'b1', name: '数据助手' }, since: '2026-11-02T00:00:00Z', closed_at: '2026-11-02T00:04:00Z',
           note: '口径按退货单数除以签收单数', note_at: null,
         }],
-        followups: [], decisions: [], stalled: null,
+        aftercare: [], decisions: [], stalled: null,
         latest: { text: '口径已定，正在拉明细', at: '2026-11-02T00:06:00Z', actor_name: '数据助手' },
       },
       events: [
@@ -70,7 +70,6 @@ vi.mock('@/api/workTasks', () => ({
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
     comment: vi.fn(),
-    followup: vi.fn(),
     create: vi.fn(),
     stats: vi.fn().mockResolvedValue({
       days: 30, handoffs_per_task: 1.5, agent_first_pass_rate: 0.8, agent_reviewed: 5,
@@ -247,7 +246,7 @@ describe('WorkTasksView', () => {
     vi.mocked(workTasks.get).mockResolvedValueOnce({
       ...full,
       children: [],
-      overview: { state: 'need_human', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], followups: [], decisions: [], stalled: null, latest: null },
+      overview: { state: 'need_human', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], aftercare: [], decisions: [], stalled: null, latest: null },
     })
     const router = makeRouter()
     await router.push('/work-tasks/T-7')
@@ -259,7 +258,7 @@ describe('WorkTasksView', () => {
     expect(wrapper.find('[data-test="overview-progress"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="overview-doing"]').exists()).toBe(false)
     // 页面上直接点「开工」，不用去飞书里说一句。
-    const started = { ...full, children: [], needs_drive: false, status: 'waiting', now: '排队等数据助手开始', overview: { state: 'running', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], followups: [], decisions: [], stalled: null, latest: null } }
+    const started = { ...full, children: [], needs_drive: false, status: 'waiting', now: '排队等数据助手开始', overview: { state: 'running', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], aftercare: [], decisions: [], stalled: null, latest: null } }
     vi.mocked(workTasks.start).mockResolvedValueOnce(started as never)
     const button = wrapper.find('[data-test="start-task"]')
     expect(button.text()).toBe(i18n.global.t('workTasks.start'))
@@ -309,36 +308,32 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
-  it('lets people tick off what is left after delivery and lists what was decided', async () => {
+  it('lists where the after-delivery items went and what was decided', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const done = {
       ...full, status: 'done', needs_drive: false, summary: '上周退货率 4.2%', now: '已完成：上周退货率 4.2%',
       overview: {
         ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null,
-        followups: [
-          { index: 0, text: '把结论发给财务', done: false, by: '', at: null, task: '' },
-          { index: 1, text: '更新周报模板', done: true, by: '韩梅梅', at: '2026-11-02T01:00:00Z', task: '' },
+        aftercare: [
+          { kind: 'todo', to_name: '韩梅梅', text: '把结论发给财务', code: 'T-20', status: 'todo' },
+          { kind: 'notice', to_name: '李雷', text: '口径改成按单数', code: '', status: '' },
         ],
         decisions: [{ code: 'T-7-Q1', question: '退货率按单数还是按金额算？', by: '李雷', at: '2026-11-02T00:03:00Z', answer: '按单数' }],
       },
     }
     vi.mocked(workTasks.get).mockResolvedValueOnce(done as never)
-    vi.mocked(workTasks.followup).mockResolvedValue(done as never)
     const router = makeRouter()
     await router.push('/work-tasks/T-7')
     const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
     await flushPromises()
-    // 状态里只算还没办的那一件。
-    expect(wrapper.find('[data-test="overview-state"]').text()).toBe(i18n.global.t('workTasks.overview.doneWithFollowups', { n: 1 }))
-    const rows = wrapper.findAll('[data-test="overview-followup"]')
-    expect(rows[1].classes()).toContain('ticked')
-    expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.doneBy', { name: '韩梅梅' }))
-    await rows[0].find('[data-test="followup-tick"]').trigger('click')
-    await flushPromises()
-    expect(workTasks.followup).toHaveBeenCalledWith('T-7', 0, { done: true })
-    await rows[0].find('[data-test="followup-task"]').trigger('click')
-    await flushPromises()
-    expect(workTasks.followup).toHaveBeenCalledWith('T-7', 0, { as_task: true })
+    // 办完就是已完成：交付后的安排都已分流出去，不再是一张要人勾的清单。
+    expect(wrapper.find('[data-test="overview-state"]').text()).toBe(i18n.global.t('workTasks.overview.states.done'))
+    const rows = wrapper.findAll('[data-test="overview-aftercare-item"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('T-20')
+    expect(rows[0].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.todo'))
+    expect(rows[0].text()).toContain('韩梅梅：把结论发给财务')
+    expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.notice'))
     // 定过的事集中一栏：问题、谁定的、答了什么。
     const decided = wrapper.find('[data-test="overview-decisions"]')
     expect(decided.text()).toContain('退货率按单数还是按金额算？')

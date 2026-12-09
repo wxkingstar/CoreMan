@@ -1163,15 +1163,12 @@ async def test_a_reply_from_the_person_a_led_goal_waits_for_reaches_the_dispatch
         assert len(decider.instructions) == 1 and chats == []
 
 
-async def test_a_finished_goal_keeps_listening_only_while_it_left_things_for_people(
-    db_engine, db_session, monkeypatch
-):
-    """办完的事：留了要人处理的事，代表人一天内的回话还算在交代它；什么都没留就不再等谁。"""
+async def test_a_finished_goal_no_longer_waits_for_anyone(db_engine, db_session, monkeypatch):
+    """办完的事不再等谁开口：交付后的安排都已分流成别的任务、验收或知会，各自有人跟。"""
     from coreman.core.work_tasks import progress
 
     bot = await dispatcher_bot(db_session, "on")
     goal = await _led_goal(db_session, bot, status="done", closed_at=datetime.now(UTC))
-    assert await progress.awaited_users(db_session, goal) == set()
     db_session.add(
         WorkTaskEvent(
             work_task_id=goal.id,
@@ -1181,10 +1178,8 @@ async def test_a_finished_goal_keeps_listening_only_while_it_left_things_for_peo
         )
     )
     await db_session.commit()
-    assert await progress.awaited_users(db_session, goal) == {goal.principal_user_id}
-
-    note = dispatch.note(STAFF, [], [goal], {}, awaited=[goal.code])
-    assert f"{goal.code} 正在等的人在说话" in note and "- none" in note
+    # 以前交付时留下的「还要人处理」清单不再读：存量一并关掉。
+    assert await progress.awaited_users(db_session, goal) == set()
 
 
 async def _person(session, pid, name):

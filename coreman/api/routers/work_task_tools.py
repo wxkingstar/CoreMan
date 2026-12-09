@@ -134,7 +134,6 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 name,
                 arguments,
                 cipher=request.app.state.cipher,
-                base_url=request.app.state.settings.public_base_url,
             )
         await session.commit()
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)

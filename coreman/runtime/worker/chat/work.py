@@ -42,6 +42,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.work_tasks import (
+    aftercare,
     attachments,
     cards,
     delivery,
@@ -549,8 +550,9 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "要人定的事用 ask_human（卡片会挪到群里最新的位置并 @ 他）；"
             "还有没结果的事就调用 wait_for。"
             "目标全部达成时用 submit_result 交付：result 写一句结论，"
-            "followups 写交付后还要人处理的事（每条一句，写明要谁做什么），"
-            "这两样会显示在卡上并 @ 发起人；report 写完整汇报，留在任务页。"
+            "aftercare 写交付后还要别人接着做的事（请谁验收、请谁拍板、谁去办、哪位员工接着做、"
+            "知会谁，平台会逐条安排下去），结论和这些安排会显示在卡上并 @ 发起人；"
+            "report 写完整汇报，留在任务页。"
         )
     elif ctx.task.payload.get("work_silent"):
         reply = (
@@ -1134,12 +1136,21 @@ async def settle_turn(
             )
             return await state_line(session, row)
     if outcome == "done":
-        if row.review_required:
+        # 交付后的安排：写明请谁验收的交给他验收，其余交付这一刻分流出去（见 aftercare）。
+        after = list((submitted.agent_detail or {}).get("aftercare") or []) if submitted else []
+        check = aftercare.check_of(after)
+        if check is not None:
+            aftercare.to_check(row, check, result)
+            kind = "delivered"
+        elif row.review_required:
             to_review(row, result)
             kind = "delivered"
         else:
             row.status, row.closed_at, row.ask, row.waiting_on = "done", now, None, None
             row.summary = result
+        me = await session.get(Bot, bot_id) if after else None
+        if me is not None:
+            await aftercare.route(session, row, after, bot=me, result=result, base_url=base_url)
     elif outcome == "confirm":
         _wait_on_principal(row, f"等确认：{result}")
     elif outcome == "input":

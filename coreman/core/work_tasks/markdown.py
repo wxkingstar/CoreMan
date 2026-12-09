@@ -9,6 +9,14 @@ import json
 from datetime import datetime
 from typing import Any
 
+# 与 aftercare.LABELS 一致：这里不引数据库相关的模块。
+AFTERCARE_LABELS = {
+    "check": "验收",
+    "decide": "拍板",
+    "todo": "待办",
+    "ai": "AI 接着做",
+    "notice": "知会",
+}
 STATUS_LABELS = {
     "shadow": "旁听",
     "todo": "待开始",
@@ -86,13 +94,15 @@ def render(d: dict[str, Any]) -> str:
     if d.get("artifacts"):
         out += ["", "## 产出物", ""]
         out += [f"- [{a['title']}]({a['url']})" for a in d["artifacts"]]
-    followups = (d.get("overview") or {}).get("followups") or []
-    if followups:
-        out += ["", "## 还要人处理", ""]
-        out += [
-            f"{i['index'] + 1}. [{'办了' if i['done'] else '没办'}] {_one_line(i['text'])}"
-            for i in followups
-        ]
+    after = (d.get("overview") or {}).get("aftercare") or []
+    if after:
+        out += ["", "## 交付后的安排", ""]
+        for i in after:
+            line = f"- {AFTERCARE_LABELS.get(i['kind'], i['kind'])}：{i['to_name']} "
+            line += _one_line(i["text"])
+            if i["code"]:
+                line += f"（{i['code']} {STATUS_LABELS.get(i['status'], i['status'])}）"
+            out.append(line)
 
     children = d.get("children") or []
     if children:

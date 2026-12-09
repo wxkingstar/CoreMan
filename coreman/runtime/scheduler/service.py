@@ -400,6 +400,9 @@ class SchedulerService(Service):
                     async with self._factory() as session:
                         reminded = await due.tick(session, now, get_settings().public_base_url)
                         reminded += await due.remind_asks(session, now)
+                        reminded += await due.auto_pass(
+                            session, now, get_settings().public_base_url
+                        )
                         await session.commit()
                     # 巡检另起事务：调度员牵头的事停了就叫醒它；复盘前先问判断模型。
                     async with self._factory() as session:

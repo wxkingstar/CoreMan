@@ -1399,13 +1399,6 @@ class OpenStage(ChatStageBase):
         ctx.dispatch_staff = staff
         ctx.dispatch_codes = {t.code for t in recent}
         ctx.dispatch_referenced = {t.code for t in referenced}
-        from coreman.core.work_tasks import progress
-
-        followups = {
-            t.code: [(i["index"] + 1, str(i["text"])) for i in items if not i["done"]]
-            for t in recent
-            if t.status == "done" and (items := await progress.followup_items(session, t))
-        }
         return dispatch.note(
             staff,
             unverified,
@@ -1418,7 +1411,6 @@ class OpenStage(ChatStageBase):
             hidden=hidden,
             me=intake.bot.id,
             chat_id=intake.chat_id,
-            followups={code: left for code, left in followups.items() if left},
         )
 
     def _structured_reply(self, ctx: TaskContext) -> bool:

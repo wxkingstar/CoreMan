@@ -534,7 +534,6 @@ function commentKey(e: KeyboardEvent): void {
           :detail="detail"
           @answered="answered"
           @start="startTask"
-          @followup="(index, body) => act(() => workTasks.followup(detail!.code, index, body))"
         />
       </section>
       <div

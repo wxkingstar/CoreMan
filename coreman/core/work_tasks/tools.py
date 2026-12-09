@@ -29,7 +29,6 @@ from coreman.core.work_tasks import (
     execute,
     group_create,
     markdown,
-    progress,
     runtime_switch,
     view,
 )
@@ -38,7 +37,6 @@ from coreman.core.work_tasks.service import (
     add_event,
     drive,
     name_of,
-    note_followup,
     restartable,
     start_refusal,
 )
@@ -204,27 +202,6 @@ GROUP_TOOL = "create_task_group"
 SCHEMAS[GROUP_TOOL] = group_create.SCHEMA
 # 调度员的私聊另有：提议建任务群。
 PRIVATE_NAMES = frozenset({*PRIVATE_DESCRIPTIONS, GROUP_TOOL})
-# 调度员的对话回合另有：按成员说的话，勾掉或改写办完的事留下的「还要人处理的事」。
-FOLLOWUP_TOOL = "update_followup"
-FOLLOWUP_TEXT_MAX = 80
-FOLLOWUP_DESCRIPTION = (
-    "你交接或牵头的事办完后留下的「还要人处理的事」，有成员在对话里说其中一条办了、不用办了，"
-    "或只办了一部分时用：code 是任务编号，number 是那一条的序号（从 1 开始，见本轮的任务列表"
-    "或 get_task）。整条办了或不用办了：action 填 done，勾掉。只办了、免掉了一部分：action 填 "
-    f"rewrite，text 写剩下还要谁做什么（≤{FOLLOWUP_TEXT_MAX} 字），这一条改成这句话、仍算没办。"
-    "只按说话人明确说的记，不要猜；任务页和群里那张卡会跟着更新。先调用它，再回话。"
-)
-SCHEMAS[FOLLOWUP_TOOL] = {
-    "type": "object",
-    "properties": {
-        "code": {"type": "string", "pattern": "^T-[0-9]+$"},
-        "number": {"type": "integer", "minimum": 1},
-        "action": {"type": "string", "enum": ["done", "rewrite"]},
-        "text": {"type": "string", "description": "rewrite 时写：剩下还要谁做什么"},
-    },
-    "required": ["code", "number", "action"],
-    "additionalProperties": False,
-}
 
 
 @dataclass(frozen=True)
@@ -296,13 +273,6 @@ def definitions(
         for name, text in described.items()
     ]
     if chat and dispatcher and not assistant:
-        listed.append(
-            {
-                "name": FOLLOWUP_TOOL,
-                "description": FOLLOWUP_DESCRIPTION,
-                "inputSchema": SCHEMAS[FOLLOWUP_TOOL],
-            }
-        )
         listed += [
             {"name": name, "description": text, "inputSchema": runtime_switch.SCHEMAS[name]}
             for name, text in runtime_switch.DESCRIPTIONS.items()
@@ -486,7 +456,6 @@ async def invoke(
     args: dict[str, Any],
     *,
     cipher: Cipher | None = None,
-    base_url: str = "",
 ) -> dict[str, Any] | str:
     """工具结果：多数是 JSON 对象；get_task 直接回纯文本，省得 Markdown 被转义成一行。"""
     if is_assistant(bot) and name not in PRIVATE_NAMES:
@@ -508,53 +477,7 @@ async def invoke(
         return await _private_tool(session, capability, bot, name, args, cipher)
     if name in runtime_switch.NAMES:
         return await _switch_tool(session, capability, bot, name, args)
-    if name == FOLLOWUP_TOOL:
-        return await update_followup(session, capability, bot, args, base_url)
     return {"error": "unknown_tool"}
-
-
-async def update_followup(
-    session: AsyncSession, capability: Capability, bot: Bot, args: dict[str, Any], base_url: str
-) -> dict[str, Any]:
-    """调度员按这一轮发话人说的话，勾掉或改写办完的事留下的一件「还要人处理的事」。"""
-    if not group_create.is_dispatcher(bot) or is_assistant(bot):
-        return {"error": "not_dispatcher", "stop": True, "message": "只有调度员能记这些事"}
-    if capability.kind != "chat":
-        return {"error": "not_chat", "stop": True, "message": "只在有人对话时能记"}
-    actor = await session.get(User, capability.actor_id) if capability.actor_id else None
-    if actor is None or actor.status != "active":
-        return {"error": "actor_unknown", "stop": True, "message": "认不出是哪位成员说的"}
-
-    def invalid(message: str) -> dict[str, Any]:
-        return {"error": "invalid_arguments", "stop": False, "message": message}
-
-    code, number, action = args.get("code"), args.get("number"), args.get("action")
-    text = " ".join(str(args.get("text") or "").split())
-    if not isinstance(code, str) or not isinstance(number, int) or isinstance(number, bool):
-        return invalid("code 要是任务编号，number 要是序号（整数）")
-    if action not in ("done", "rewrite"):
-        return invalid("action 填 done 或 rewrite")
-    if action == "rewrite" and not 0 < len(text) <= FOLLOWUP_TEXT_MAX:
-        return invalid(f"rewrite 要在 text 里写剩下还要谁做什么（≤{FOLLOWUP_TEXT_MAX} 字）")
-    row = await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
-    if row is None or bot.id not in (row.dispatcher_bot_id, row.assignee_bot_id):
-        return invalid(f"{code} 不是你交接或牵头的事")
-    items = await progress.followup_items(session, row) if row.status == "done" else []
-    listed = [{"number": i["index"] + 1, "text": i["text"], "done": bool(i["done"])} for i in items]
-    if not items:
-        return invalid(f"{code} 没有留下还要人处理的事")
-    if not 1 <= number <= len(items):
-        return {**invalid(f"{code} 没有第 {number} 条"), "followups": listed}
-    item = items[number - 1]
-    if item["done"]:
-        return {**invalid(f"第 {number} 条已经勾掉了"), "followups": listed}
-    await note_followup(
-        session, row, bot, actor, number - 1, text=text if action == "rewrite" else ""
-    )
-    # 群里那张卡上「还要人处理」的条数、内容跟着变。
-    await progress.refresh(session, row, base_url=base_url)
-    listed[number - 1] |= {"text": text} if action == "rewrite" else {"done": True}
-    return {"ok": True, "followups": listed, "next": "回一句记了哪一条、还剩什么要办"}
 
 
 async def _switch_tool(

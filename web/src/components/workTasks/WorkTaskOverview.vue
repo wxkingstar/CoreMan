@@ -20,7 +20,6 @@ import { formatClock } from '@/utils/format'
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
   answered: [code: string, detail: WorkTaskDetail]; start: []
-  followup: [index: number, body: { done?: boolean; as_task?: boolean }]
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -39,11 +38,7 @@ const stateType = computed(() => {
   if (state === 'cancelled' || state === 'shadow' || state === 'todo') return 'info'
   return 'primary'
 })
-const stateText = computed(() => {
-  const left = view.value.followups.filter(item => !item.done).length
-  if (view.value.state === 'done' && left) return t('workTasks.overview.doneWithFollowups', { n: left })
-  return t(`workTasks.overview.states.${view.value.state}`)
-})
+const stateText = computed(() => t(`workTasks.overview.states.${view.value.state}`))
 /**
  * 「现在」那句话什么时候还要：办完的看结果，有问题的看下面的问题，在等子任务的看「正在做」，
  * 这些时候它只是重复；其余（谁在处理、等谁验收、还没开工怎么叫）照旧写出来。
@@ -321,64 +316,36 @@ async function copyDrive(): Promise<void> {
       </div>
     </div>
 
-    <!-- 一张清单：三列对齐（编号、内容、时间），还要人处理的、正在做的、接下来的、已完成的依次往下排。 -->
+    <!-- 一张清单：三列对齐（编号、内容、时间），交付后的安排、正在做的、接下来的、已完成的依次往下排。 -->
     <div
-      v-if="view.followups.length || view.doing.length || view.plan.length || view.decisions.length || view.done.length"
+      v-if="view.aftercare.length || view.doing.length || view.plan.length || view.decisions.length || view.done.length"
       class="ledger"
     >
       <section
-        v-if="view.followups.length"
+        v-if="view.aftercare.length"
         class="group"
-        data-test="overview-followups"
+        data-test="overview-aftercare"
       >
-        <h4
-          class="label"
-          :class="{ attention: view.followups.some(item => !item.done) }"
-        >
-          {{ t('workTasks.overview.followups') }}<span class="n">{{ view.followups.filter(item => !item.done).length }} / {{ view.followups.length }}</span>
+        <h4 class="label">
+          {{ t('workTasks.overview.aftercare') }}<span class="n">{{ view.aftercare.length }}</span>
         </h4>
         <ul>
           <li
-            v-for="item in view.followups"
-            :key="item.index"
+            v-for="(item, i) in view.aftercare"
+            :key="i"
             class="row plain"
-            :class="{ ticked: item.done }"
-            data-test="overview-followup"
+            data-test="overview-aftercare-item"
           >
-            <span class="c-code"><button
-              type="button"
-              class="box tick"
-              :class="{ attention: !item.done, on: item.done }"
-              :aria-pressed="item.done"
-              :aria-label="item.text"
-              data-test="followup-tick"
-              @click="emit('followup', item.index, { done: !item.done })"
+            <span class="c-code"><WorkTaskCode
+              v-if="item.code"
+              :code="item.code"
+              :status="detail.linked[item.code]?.status || item.status"
+              :title="detail.linked[item.code]?.title"
             /></span>
             <div class="c-main">
-              <span class="followup-text">{{ item.text }}</span>
-              <div
-                v-if="item.done"
-                class="note"
-              >
-                <span v-if="item.task">{{ t('workTasks.overview.turnedInto') }} <WorkTaskCode
-                  :code="item.task"
-                  :status="detail.linked[item.task]?.status"
-                  :title="detail.linked[item.task]?.title"
-                /></span>
-                <span v-else>{{ t('workTasks.overview.doneBy', { name: item.by }) }}</span>
-                <span v-if="item.at">{{ formatClock(item.at, now) }}</span>
-              </div>
+              <span class="aftercare-kind">{{ t(`workTasks.overview.aftercareKinds.${item.kind}`) }}</span>
+              <span>{{ item.to_name }}：{{ item.text }}</span>
             </div>
-            <el-button
-              v-if="!item.done"
-              class="c-side"
-              link
-              size="small"
-              data-test="followup-task"
-              @click="emit('followup', item.index, { as_task: true })"
-            >
-              {{ t('workTasks.overview.asTask') }}
-            </el-button>
           </li>
         </ul>
       </section>
@@ -673,7 +640,7 @@ async function copyDrive(): Promise<void> {
   content: ''; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px;
   border: solid var(--el-bg-color); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
-.row.ticked .followup-text { color: var(--el-text-color-secondary); text-decoration: line-through; }
+.aftercare-kind { margin-right: 6px; color: var(--el-text-color-secondary); }
 .narrow-only { display: none; }
 
 @media (max-width: 640px) {
