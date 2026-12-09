@@ -144,6 +144,9 @@ ENTITY_SELECTS = {
     # 依据消息撤回后找重发：读同一人在群里的入站事件 parts（调度员与执行员工不是个人助理，
     # 载荷不封存）
     "coreman/core/work_tasks/sources.py": 1,
+    # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
+    # 员工（Bot.kind == standard），个人助理的载荷不在其中
+    "coreman/api/routers/auto_switch.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
@@ -152,6 +155,8 @@ COLUMN_REFERENCES = {
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
     # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
     "coreman/core/bots/auto_switch_act.py": 2,
+    # 自动切换记录页的排队中切换：按明文载荷键 auto 筛 relay_switch 作业；只列普通员工
+    "coreman/api/routers/auto_switch.py": 1,
     # 同一台节点迁出的作业排队、某位员工有没有排着的迁出作业：只按明文载荷键 evacuate_node 筛
     # relay_switch 作业；个人助理不迁出
     "coreman/core/bots/evacuate.py": 2,
