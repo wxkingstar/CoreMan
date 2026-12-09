@@ -69,13 +69,15 @@ func remote(name, url, token string) mcpServer {
 
 // turnMCPServers lists the servers this turn mounts: CoreMan's own, the
 // speaker's business systems, and the working directory's MCP skills. A server
-// without its credentials is simply not mounted.
+// without its credentials is simply not mounted. The platform's servers go
+// through the gateway (gateway.go) so agy's tool budget cannot drop their
+// larger tools.
 func turnMCPServers(req *openai.ChatCompletionRequest) []mcpServer {
 	env := req.EnvVars
 	servers := []mcpServer{}
 	mount := func(name, urlKey, tokenKey string, on bool) {
 		if on {
-			servers = append(servers, remote(name, strings.TrimSpace(env[urlKey]), strings.TrimSpace(env[tokenKey])))
+			servers = append(servers, gatewayServer(name, strings.TrimSpace(env[urlKey]), strings.TrimSpace(env[tokenKey])))
 		}
 	}
 	mount("coreman_collaboration", "COREMAN_COLLABORATION_URL", "COREMAN_COLLABORATION_TOKEN",
@@ -86,7 +88,7 @@ func turnMCPServers(req *openai.ChatCompletionRequest) []mcpServer {
 	mount("coreman_systems", "COREMAN_SYSTEMS_MCP_URL", "COREMAN_SYSTEMS_MCP_TOKEN", openai.SystemsCatalogEnabled(env))
 	for _, m := range openai.SystemMCPs(env) {
 		if m.URL != "" {
-			servers = append(servers, remote(openai.SystemMCPName(m.Key), m.URL, strings.TrimSpace(env[openai.SystemMCPTokenEnv(m.Key)])))
+			servers = append(servers, gatewayServer(openai.SystemMCPName(m.Key), m.URL, strings.TrimSpace(env[openai.SystemMCPTokenEnv(m.Key)])))
 		}
 	}
 	return append(servers, projectMCP(req.WorkingDir, env)...)

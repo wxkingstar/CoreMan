@@ -582,6 +582,9 @@ func statsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == gatewayCommand {
+		os.Exit(runGateway(os.Args[2:]))
+	}
 	parentPID := flag.Int("parent-pid", 0, "exit when the supervising daemon exits")
 	socketPath := flag.String("socket", "", "private Unix socket (Daemon transport)")
 	port := flag.String("port", "50012", "port to listen on")

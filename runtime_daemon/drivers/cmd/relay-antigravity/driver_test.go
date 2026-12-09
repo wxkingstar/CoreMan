@@ -276,10 +276,16 @@ func TestStreamTranslatesTurn(t *testing.T) {
 	if len(servers) != 1 {
 		t.Fatalf("mcpServers=%v", servers)
 	}
+	// Platform servers go through the gateway; the token rides in its env.
 	server := servers[0].(map[string]any)
-	header := server["headers"].([]any)[0].(map[string]any)
-	if server["name"] != "coreman_collaboration" || server["type"] != "http" || server["url"] != "https://c.example.com/mcp" || header["value"] != "Bearer tok-1" {
+	args := server["args"].([]any)
+	env := server["env"].([]any)[0].(map[string]any)
+	if server["name"] != "coreman_collaboration" || server["type"] != nil || args[0] != gatewayCommand ||
+		args[4] != "https://c.example.com/mcp" || env["name"] != gatewayTokenEnv || env["value"] != "Bearer tok-1" {
 		t.Fatalf("server=%v", server)
+	}
+	if raw, _ := json.Marshal(args); strings.Contains(string(raw), "tok-1") {
+		t.Fatalf("token on the command line: %v", args)
 	}
 	options := map[string]any{}
 	for _, o := range f.params("session/set_config_option") {
