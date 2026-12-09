@@ -891,7 +891,7 @@ export default {
     delete: '删除',
     deleteConfirm: '确定要删除该AI 员工吗？',
     botKey: 'AI 员工标识',
-    botKeyHint: '小写字母、数字、下划线或连字符，2–50 位，创建后不可修改',
+    botKeyHint: '默认按名称拼音生成，可修改；小写字母、数字、下划线或连字符，2–50 位，创建后不可修改',
     name: '名称',
     description: '描述',
     workingDir: '工作目录',
@@ -940,7 +940,7 @@ export default {
     saved: '已保存',
     created: 'AI 员工已创建',
     noChanges: '没有需要保存的改动',
-    moreSettings: '更多设置（平台、模型、工作目录、提示词、凭证等，均有默认值）',
+    moreSettings: '更多设置（运行时、模型、工作目录、提示词、凭证等，均已自动选好）',
     detail: {
       view: '查看详情',
       title: 'AI 员工详情',

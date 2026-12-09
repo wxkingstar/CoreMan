@@ -7,7 +7,7 @@ import { useBotFormContext } from '@/components/botForm/context'
 defineProps<{ part?: 'essential' | 'extra' }>()
 const PLATFORMS: Platform[] = ['feishu', 'wecom']
 const { t } = useI18n()
-const { mode, form, fieldErrors, isManager, teamList, onBotKeyInput, onPlatformChange } = useBotFormContext()
+const { mode, form, fieldErrors, isManager, teamList, onBotKeyInput, onNameInput, onPlatformChange } = useBotFormContext()
 </script>
 
 <template>
@@ -41,6 +41,19 @@ const { mode, form, fieldErrors, isManager, teamList, onBotKeyInput, onPlatformC
 
   <el-form-item
     v-if="part !== 'extra'"
+    :label="t('bots.name')"
+    data-test="name"
+    :error="fieldErrors.name"
+    :required="mode === 'create'"
+  >
+    <el-input
+      v-model="form.name"
+      @input="onNameInput"
+    />
+  </el-form-item>
+
+  <el-form-item
+    v-if="part !== 'extra'"
     :label="t('bots.botKey')"
     data-test="bot_key"
     :error="fieldErrors.bot_key"
@@ -54,16 +67,6 @@ const { mode, form, fieldErrors, isManager, teamList, onBotKeyInput, onPlatformC
     <div class="muted">
       {{ t('bots.botKeyHint') }}
     </div>
-  </el-form-item>
-
-  <el-form-item
-    v-if="part !== 'extra'"
-    :label="t('bots.name')"
-    data-test="name"
-    :error="fieldErrors.name"
-    :required="mode === 'create'"
-  >
-    <el-input v-model="form.name" />
   </el-form-item>
 
   <template v-if="part !== 'essential'">
