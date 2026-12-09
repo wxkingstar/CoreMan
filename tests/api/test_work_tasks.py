@@ -177,14 +177,16 @@ async def test_the_home_list_tells_me_what_is_coming_my_way(
     assert home["upcoming"] == []
 
 
-async def test_follow_ups_left_after_delivery_can_be_ticked_off(
+async def test_detail_lists_where_the_after_delivery_items_went(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
     alice = await login_as(client, db_session, display_name="alice")
     made = (await client.post("/api/admin/work-tasks", json={"title": "对接仓储系统"})).json()
     code = made["data"]["code"]
+    other = (await client.post("/api/admin/work-tasks", json={"title": "配好告警群"})).json()
     row = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
     row.status, row.summary = "done", "测试环境联调通过"
+    # 以前交付时留的「还要人处理」清单不再显示，也没有地方勾了：存量一并关掉。
     db_session.add(
         WorkTaskEvent(
             work_task_id=row.id,
@@ -192,23 +194,39 @@ async def test_follow_ups_left_after_delivery_can_be_ticked_off(
             actor_type="human",
             actor_id=str(alice.id),
             human_text="交付",
-            agent_detail={"followups": ["合并 PR #12", "发到正式环境"]},
+            agent_detail={"followups": ["合并 PR #12"]},
+        )
+    )
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="aftercare",
+            actor_type="bot",
+            human_text="待办：alice 配好告警群",
+            agent_detail={
+                "kind": "todo",
+                "to_id": str(alice.id),
+                "to_name": "alice",
+                "text": "配好告警群",
+                "code": other["data"]["code"],
+            },
         )
     )
     await db_session.commit()
 
-    ticked = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
-    left = ticked.json()["data"]["overview"]["followups"]
-    assert [(f["text"], f["done"], f["by"]) for f in left] == [
-        ("合并 PR #12", True, "alice"),
-        ("发到正式环境", False, ""),
+    seen = (await client.get(f"/api/admin/work-tasks/{code}")).json()["data"]["overview"]
+    assert "followups" not in seen
+    assert seen["aftercare"] == [
+        {
+            "kind": "todo",
+            "to_name": "alice",
+            "text": "配好告警群",
+            "code": other["data"]["code"],
+            "status": "todo",
+        }
     ]
-    assert "alice办了：合并 PR #12" in [e["human_text"] for e in ticked.json()["data"]["events"]]
-    turned = await client.post(f"/api/admin/work-tasks/{code}/followups/1", json={"as_task": True})
-    task_code = turned.json()["data"]["overview"]["followups"][1]["task"]
-    assert task_code and task_code in turned.json()["data"]["related_codes"]
-    missing = await client.post(f"/api/admin/work-tasks/{code}/followups/9", json={"done": True})
-    assert missing.status_code == 404
+    gone = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
+    assert gone.status_code in (404, 405)
 
 
 async def test_the_list_leaves_out_automatic_records_unless_asked(

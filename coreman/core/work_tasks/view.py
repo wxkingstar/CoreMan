@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import progress, service
+from coreman.core.work_tasks import aftercare, progress, service
 
 
 async def names_of(
@@ -446,8 +446,8 @@ async def overview(
         "doing": doing,
         "plan": plan,
         "done": finished,
-        # 交付后还要人处理的事，每件带上办没办；人定过的事整棵子树都算。
-        "followups": await progress.followup_items(session, row) if row.status == "done" else [],
+        # 交付后的安排：请谁验收、拍板、去办、哪位员工接着做、知会谁，建成的任务带上现状。
+        "aftercare": await aftercare.view(session, row),
         "decisions": decisions_of(tree, names),
         "latest": (
             {

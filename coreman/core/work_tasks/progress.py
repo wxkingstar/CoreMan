@@ -296,15 +296,12 @@ async def shows_ask(session: AsyncSession, row: WorkTask, to: uuid.UUID) -> bool
 
 
 async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]:
-    """这件事现在在等哪些人开口：被问的人、能代答的代表人；办完后留了要人处理的事时是代表人。
+    """这件事现在在等哪些人开口：被问的人、能代答的代表人。
 
     他们在群里说的话多半是在回答这件事，调度员不该靠判断模型猜要不要理（见旁听的判断任务）。
     """
-    if not group_root(root) or root.status == "cancelled":
+    if not group_root(root) or root.status in ("done", "cancelled"):
         return set()
-    if root.status == "done":
-        left = await followups(session, root)
-        return {root.principal_user_id} if left and root.principal_user_id else set()
     users = {
         uuid.UUID(str((row.ask or {})["to_user_id"])) for row in await pending_asks(session, root)
     }
@@ -316,58 +313,6 @@ async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]
             # 卡住了交到谁手上，他在群里说的话也是在回这件事。
             users.add(uuid.UUID(str(waiting["user_id"])))
     return users
-
-
-FOLLOWUP_KIND = "followup"
-
-
-async def followup_items(session: AsyncSession, root: WorkTask) -> list[dict[str, Any]]:
-    """交付时写下的、还要人处理的事，每件带上办没办（谁、什么时候勾的，或者建成了哪个任务）。
-
-    以最近一次交付为准；之后记下的「办了 / 又没办」按先后重放，最后一次算数。
-    """
-    submitted = await session.scalar(
-        select(WorkTaskEvent)
-        .where(WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "submitted")
-        .order_by(WorkTaskEvent.id.desc())
-        .limit(1)
-    )
-    left = (submitted.agent_detail or {}).get("followups") if submitted is not None else None
-    if submitted is None or not isinstance(left, list):
-        return []
-    items: list[dict[str, Any]] = [
-        {"index": i, "text": str(x), "done": False, "by": "", "at": None, "task": ""}
-        for i, x in enumerate(left)
-    ]
-    marks = await session.scalars(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id == root.id,
-            WorkTaskEvent.kind == FOLLOWUP_KIND,
-            WorkTaskEvent.id > submitted.id,
-        )
-        .order_by(WorkTaskEvent.id)
-    )
-    for mark in marks:
-        detail = mark.agent_detail or {}
-        index = detail.get("index")
-        if not isinstance(index, int) or not 0 <= index < len(items):
-            continue
-        items[index] |= {
-            "done": bool(detail.get("done")),
-            "by": str(detail.get("by_name") or ""),
-            "at": mark.created_at,
-            "task": str(detail.get("task") or ""),
-        }
-        if detail.get("text"):
-            # 只办了一部分：调度员改写成剩下还要办的（见 service.note_followup）。
-            items[index]["text"] = str(detail["text"])
-    return items
-
-
-async def followups(session: AsyncSession, root: WorkTask) -> list[str]:
-    """交付时写下的、还没办的要人处理的事。"""
-    return [str(i["text"]) for i in await followup_items(session, root) if not i["done"]]
 
 
 def _bar(done: int, total: int) -> str:
@@ -475,10 +420,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         attn.append("done")
 
     # ---- 状态与进度 ----
-    left = await followups(session, root) if root.status == "done" else []
     if root.status == "done":
-        # 办完了但还留着要人处理的事：写在状态里，不让人以为没有他的事了。
-        state, template = (f"已完成，还有 {len(left)} 件事要人处理" if left else "已完成"), "green"
+        state, template = "已完成", "green"
     elif root.status == "cancelled":
         state, template = "已取消", "grey"
     elif (
@@ -503,10 +446,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         elements.append(
             {"tag": "markdown", "content": f"{lead}**结果**：{root.summary or '已完成'}"}
         )
-        # 交付时写下的、还要人处理的事。完整汇报是给 Agent 看的那条线，留在任务页，不贴到群里。
-        if left:
-            todo = [f"- {clip(x, LINE_MAX)}" for x in left]
-            elements.append({"tag": "markdown", "content": "\n".join(["**还要人处理**", *todo])})
+        # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
+        from coreman.core.work_tasks import aftercare
+
+        if lines := aftercare.lines(await aftercare.view(session, root), base_url):
+            elements.append({"tag": "markdown", "content": "\n".join(["**交付后的安排**", *lines])})
     elif root.summary:
         elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
     stage = delivery.line(root)

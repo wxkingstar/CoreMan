@@ -31,6 +31,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.work_tasks import (
+    aftercare,
     attachments,
     cards,
     cascade,
@@ -71,7 +72,6 @@ MAX_ASKS_PER_CHAIN = 3
 # 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。合并卡（带 PR 和测试环境）
 # 与批准发布（release）是开发类任务必经的流程，不算在里面。
 MAX_ASKS_PER_LEAD_CHAIN = 30
-FOLLOWUPS_MAX = 5
 PLAN_MAX = 8
 QUESTION_MAX = 60
 OPTION_MAX = 20
@@ -285,9 +285,20 @@ DESCRIPTIONS = {
         "不写运行编号、单号、分支、字段名、状态码这些细节（放进 output）；output 完整输出；"
         "digest 记要（背景、结论、关键数据或产出位置、决定、遗留问题）；"
         "artifacts=[{title,url}]；有子任务时 report（完整汇报）必填。"
-        f"followups 可选：交付后交给人自己去办的事，每条一句人话、写明要谁做什么（≤{LINE_MAX} 字，"
-        f"最多 {FOLLOWUPS_MAX} 条），会显示在群里这件事的卡上。要人点头后你还得接着做的事"
-        "（例如同意合并）不写在这里：先用 ask_human 问，等答复、办完再交付。"
+        "aftercare 可选：交付后还要别人接着做的事，每条 {kind, to_id, text, due_at?}，"
+        f"最多 {aftercare.ITEMS_MAX} 条，平台按 kind 安排下去，不会只是写在卡上："
+        "check=请这位同事验收（这件事先停在待验收，他点通过才完成，"
+        f"{aftercare.AUTO_PASS_AFTER.days} 天没回自动通过；只能一位）；"
+        "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
+        "按答复办；todo=只有这位同事能亲手做的事（配置、审批、联系外部），建成派给他的任务；"
+        "ai=这位 AI 员工接着做的事，建成派给它的任务、等人叫开工；"
+        "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
+        "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
+        f"text 写要他做什么（≤{aftercare.TEXT_MAX} 字，不用写他的名字）；"
+        f"due_at 可选（带时区），不写默认 {aftercare.DEFAULT_DUE.days} 天后。"
+        "没有明确对象的不写（如「运营」「有空的同事」）；你自己现在就能做完的先做完再交付；"
+        "要人点头后你还得接着做的事（例如同意合并）不写在这里："
+        "先用 ask_human 问，等答复、办完再交付。"
         "只在做完时用；卡住或等确认时不要交付。"
         "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
         "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
@@ -492,7 +503,20 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "output": _STR,
             "digest": _STR,
             "report": _STR,
-            "followups": {"type": "array", "items": _STR},
+            "aftercare": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(aftercare.KINDS)},
+                        "to_id": _STR,
+                        "text": _STR,
+                        "due_at": _STR,
+                    },
+                    "required": ["kind", "to_id", "text"],
+                },
+                "maxItems": aftercare.ITEMS_MAX,
+            },
             "missing": _STR,
             "artifacts": {
                 "type": "array",
@@ -1256,15 +1280,12 @@ async def submit_result(
                 "不再需要的用 cancel_task 取消（reason 写原因），还要的 wait_for 等它有结果，"
                 "都结束了再交付"
             )
-    raw = args.get("followups") or []
-    if not isinstance(raw, list) or len(raw) > FOLLOWUPS_MAX:
-        raise Invalid(f"followups 是交付后还要人处理的事，最多 {FOLLOWUPS_MAX} 条")
-    followups = []
-    for i, item in enumerate(raw):
-        line = " ".join(str(item).split())
-        if not line or len(line) > LINE_MAX:
-            raise Invalid(f"followups 第 {i + 1} 条要 1～{LINE_MAX} 字")
-        followups.append(line)
+    if args.get("aftercare") and row.parent_id is not None:
+        raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
+    try:
+        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id)
+    except aftercare.Invalid as exc:
+        raise Invalid(str(exc)) from None
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
@@ -1278,7 +1299,7 @@ async def submit_result(
             "output": output,
             "digest": digest,
             "report": report,
-            "followups": followups,
+            "aftercare": after,
             "missing": missing,
         },
         chat_task_id=chat_task_id,

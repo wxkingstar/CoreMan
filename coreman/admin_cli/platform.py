@@ -1354,18 +1354,6 @@ def register_tasks(sub: Any) -> None:
     p.add_argument("code", help="任务编号")
     p.add_argument("file", help="本机文件路径")
 
-    p = leaf(
-        ops,
-        "followup",
-        "交付后还要人处理的事：勾成办了、改回没办，或建成一件新任务（序号见 show）",
-        tasks_followup,
-    )
-    p.add_argument("code", help="任务编号")
-    p.add_argument("number", type=int, metavar="序号", help="show 里「还要人处理的事」的序号")
-    how = p.add_mutually_exclusive_group()
-    how.add_argument("--undo", action="store_true", help="改回没办")
-    how.add_argument("--as-task", action="store_true", help="建成一件新任务（建的人是你）再勾掉")
-
     p = leaf(ops, "stats", "运营统计：积压、各来源处理时长、交接次数、一次验收通过率", tasks_stats)
     p.add_argument("--days", type=int, default=30, help="统计最近几天（1-365）")
 
@@ -1537,11 +1525,11 @@ def print_task(data: dict[str, Any]) -> None:
             keys.append("other=其他")
         print(f"选项：{'，'.join(keys)}（{'、'.join(ask['needs_text'])} 要写说明）")
         print(f"问题 id：{ask['id']}；能回答：{output.text(ask['can_answer'])}")
-    followups = (data.get("overview") or {}).get("followups")
-    if followups:
-        print("\n还要人处理的事（coreman tasks followup 编号 序号 勾掉）：")
-        for item in followups:
-            print(followup_line(item))
+    after = (data.get("overview") or {}).get("aftercare")
+    if after:
+        print("\n交付后的安排：")
+        for item in after:
+            print(aftercare_line(item))
     if data.get("children"):
         print("\n子任务：")
         output.table(
@@ -1773,30 +1761,20 @@ async def tasks_watch(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
-def followup_line(item: dict[str, Any]) -> str:
-    number = item["index"] + 1
-    if item["task"]:
-        state = f"已建成 {item['task']}"
-    elif item["done"]:
-        state = f"{item['by'] or '有人'}办了"
-    else:
-        state = "没办"
-    return f"{number}. [{state}] {item['text']}"
+AFTERCARE_KINDS = {
+    "check": "验收",
+    "decide": "拍板",
+    "todo": "待办",
+    "ai": "AI 接着做",
+    "notice": "知会",
+}
 
 
-async def tasks_followup(c: AdminClient, args: argparse.Namespace) -> int:
-    if args.number < 1:
-        raise CliError("序号从 1 开始，见 coreman tasks show 里「还要人处理的事」")
-    body = {"done": not args.undo, "as_task": args.as_task}
-    path = f"{TASKS}/{args.code}/followups/{args.number - 1}"
-    data = await c.request("POST", path, body=body)
-    if args.json:
-        output.dump(data)
-        return 0
-    items = (data.get("overview") or {}).get("followups") or []
-    item = next((i for i in items if i["index"] == args.number - 1), None)
-    print(f"{data['code']}  {followup_line(item) if item else '已更新'}")
-    return 0
+def aftercare_line(item: dict[str, Any]) -> str:
+    line = f"- {AFTERCARE_KINDS.get(item['kind'], item['kind'])}：{item['to_name']} {item['text']}"
+    if item["code"]:
+        line += f"（{item['code']} {item['status'] or '-'}）"
+    return line
 
 
 async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
