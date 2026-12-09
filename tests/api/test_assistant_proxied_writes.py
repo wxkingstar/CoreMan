@@ -835,7 +835,11 @@ async def test_an_attended_write_still_goes_to_the_confirmation_card(
 
     _, user, task = await attended_turn(db_session, app)
     for op in ("createDraft", "cancelDocument"):
-        args: dict[str, Any] = {"system": "stock", "operation_id": op}
+        args: dict[str, Any] = {
+            "system": "stock",
+            "operation_id": op,
+            "note": {"title": "测试写操作", "target": "测试对象"},
+        }
         if op == "createDraft":
             args["body"] = {"sku": "SKU-9", "quantity": 1}
         else:
