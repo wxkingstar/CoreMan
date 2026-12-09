@@ -223,6 +223,10 @@ function loginReady(node: RuntimeNode, provider: string) {
   const cap = node.capabilities[provider]
   return !!cap?.installed && node.online && cap.login === 'ready' && !authFailed(node, provider)
 }
+/** 当前席位被管理员暂停了服务：账号前的小绿点变红。 */
+function activeSeatPaused(node: RuntimeNode, provider: string) {
+  return !!node.capabilities[provider]?.seats?.some(s => s.active && s.paused)
+}
 /** 展开行里的各 CLI 版本：「Claude Code 2.1.310 · Codex / GPT 0.164.0」。 */
 function cliVersions(node: RuntimeNode) {
   return BACKENDS.filter(p => node.capabilities[p]?.installed && node.capabilities[p]?.version)
@@ -493,8 +497,9 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                     </div>
                   </el-popover></span><span
                     v-else-if="loginReady(row, provider)"
-                    class="state-ok ellipsis"
-                    :title="row.capabilities[provider]?.account || capabilityState(row, provider)"
+                    :class="['state-ok', 'ellipsis', { 'state-paused': activeSeatPaused(row, provider) }]"
+                    :title="activeSeatPaused(row, provider) ? t('runtimeSeats.statePaused') : row.capabilities[provider]?.account || capabilityState(row, provider)"
+                    :data-test="activeSeatPaused(row, provider) ? 'seat-paused-dot' : undefined"
                   >{{ row.capabilities[provider]?.account || capabilityState(row, provider) }}</span><span
                     v-else
                     class="muted"
@@ -987,6 +992,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .one-line .el-tag { flex-shrink: 0; }
 .ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .state-ok::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--el-color-success); vertical-align: middle; }
+.state-paused::before { background: var(--el-color-danger); }
 .upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }

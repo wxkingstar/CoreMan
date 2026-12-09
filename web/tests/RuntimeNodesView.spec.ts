@@ -444,3 +444,16 @@ it('lets managers evacuate a runtime that has employees and opens the preview fi
   expect(runtimeNodes.evacuate).toHaveBeenLastCalledWith('node1', { provider: null, cross_backend: false }, true)
   wrapper.unmount()
 })
+// 当前席位被暂停服务：账号前的小绿点变红。
+it('turns the account dot red when the current seat is paused', async () => {
+  const seats = [{ id: 'default', label: '', account: 'ops@example.com', login: 'ready', active: true, paused: true }]
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'AI Server', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false,
+    capabilities: { claude: { installed: true, version: 'v1', login: 'ready', account: 'ops@example.com', seat_switch_v1: true, seats } },
+    backends: [] }] as never)
+  const wrapper = mountPage('member'); await flushPromises()
+  const dot = wrapper.get('[data-test="seat-paused-dot"]')
+  expect(dot.classes()).toContain('state-paused')
+  expect(dot.text()).toBe('ops@example.com')
+  expect(dot.attributes('title')).toBe('当前席位已暂停服务')
+  wrapper.unmount()
+})
