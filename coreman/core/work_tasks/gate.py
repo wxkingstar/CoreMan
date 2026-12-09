@@ -2,7 +2,8 @@
 
 合并之前归驱动这件事的人；合并和上线按仓库登记（`repo_gates`）放行：面向外部用户的仓库
 由研发放行，内部系统的仓库由系统负责人放行。名单里任何一位点同意都算数，顺序只决定默认
-先问谁、没人答时提醒谁。没登记的仓库照旧由调度员填问谁。
+先问谁、没人答时提醒谁。没登记的仓库按 `*` 那一条（默认放行人）放行；没有 `*` 时照旧由
+调度员填问谁。
 
 见 docs/superpowers/specs/2026-12-09-merge-gate-by-repo-design.md。
 """
@@ -20,10 +21,14 @@ from coreman.core.db.models import RepoGate, User, WorkTask
 
 _REPO = re.compile(r"^(?:https://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:/.*)?$")
 REPO_NAME = re.compile(r"^[\w.-]+/[\w.-]+$")
+# 没登记的仓库用这一条的放行人。
+DEFAULT = "*"
 
 
 def normalize(raw: str) -> str:
-    """`<组织>/<仓库>`（小写、去 .git）；也认仓库链接和 PR 链接。认不出返回空。"""
+    """`<组织>/<仓库>`（小写、去 .git）；也认仓库链接、PR 链接和默认那一条 `*`。认不出返回空。"""
+    if str(raw or "").strip() == DEFAULT:
+        return DEFAULT
     match = _REPO.match(str(raw or "").strip())
     if match is None:
         return ""
@@ -31,8 +36,11 @@ def normalize(raw: str) -> str:
 
 
 async def lookup(session: AsyncSession, raw: str) -> RepoGate | None:
+    """这个仓库的登记；没登记时用默认那一条（`*`），也没有就 None。"""
     repo = normalize(raw)
-    return await session.get(RepoGate, repo) if repo else None
+    if not repo or repo == DEFAULT:
+        return None
+    return await session.get(RepoGate, repo) or await session.get(RepoGate, DEFAULT)
 
 
 def _owner(root: WorkTask | None, role: str) -> str:
@@ -70,6 +78,7 @@ async def resolve(
     first = next((uid for uid in active if str(uid) == preferred), active[0])
     return users[first], {
         "repo": gate.repo,
+        **({"default": True} if gate.repo == DEFAULT else {}),
         "kind": gate.kind,
         "approvers": [str(uid) for uid in active],
     }
@@ -83,6 +92,18 @@ def approvers(ask: dict[str, Any] | None) -> list[str]:
 
 def may_approve(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:
     return str(user_id) in approvers(ask)
+
+
+def deciders(root: WorkTask | None) -> list[str]:
+    """合并之前能拍板的人：需求负责人和技术负责人，谁答都算数。"""
+    return [
+        uid for uid in dict.fromkeys((_owner(root, "requirement"), _owner(root, "tech"))) if uid
+    ]
+
+
+def may_decide(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:
+    """这张卡是合并之前的问题、他是能拍板的人之一（答的算他自己的份，不算代答）。"""
+    return str(user_id) in [str(uid) for uid in (ask or {}).get("deciders") or []]
 
 
 def next_approver(ask: dict[str, Any] | None) -> str | None:

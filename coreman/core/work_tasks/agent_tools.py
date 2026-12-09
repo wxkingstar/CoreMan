@@ -227,7 +227,8 @@ DESCRIPTIONS = {
         "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
-        "（验收是需求负责人；技术负责人拍板免验收的，note 写明理由）；"
+        "（验收是需求负责人或技术负责人）。纯技术改动、需求负责人没有东西可看的，你可以自己定"
+        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
     "ask_human": (
@@ -501,6 +502,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "version": _STR,
             "approver_id": _STR,
             "note": _STR,
+            "waived": {"type": "boolean"},
         },
         "required": ["stage"],
         "additionalProperties": False,
@@ -992,6 +994,9 @@ async def ask_human(
         child.ask["options"] = []
     if gated is not None:
         child.ask["gate"] = gated[1]
+    elif not (merge or release) and (decide := gate.deciders(top)):
+        # 合并之前的事：需求负责人、技术负责人谁答都算数。
+        child.ask["deciders"] = decide
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
     add_event(
@@ -1024,10 +1029,12 @@ async def ask_human(
     )
     out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
     if gated is not None:
-        out["asked"] = (
-            f"按仓库 {gated[1]['repo']} 的放行登记问了{name_of(person)}"
-            "（名单里任何一位点同意都算数），不用再问别人"
+        where = (
+            "没登记的仓库按默认放行人"
+            if gated[1].get("default")
+            else f"按仓库 {gated[1]['repo']} 的放行登记"
         )
+        out["asked"] = f"{where}问了{name_of(person)}（名单里任何一位点同意都算数），不用再问别人"
     return out
 
 
@@ -1614,7 +1621,13 @@ async def propose_plan(
         why="群里的讨论有了结论，要你确认再推进",
     )
     # 只有最新一版的卡能点：卡片上的 ask id 变了，点旧卡会被拒绝（见 service.answer）。
-    child.ask = {**ask, "context": clip(context, CONTEXT_SHOWN), "plan": True, "version": version}
+    child.ask = {
+        **ask,
+        "context": clip(context, CONTEXT_SHOWN),
+        "plan": True,
+        "version": version,
+        "deciders": gate.deciders(row),
+    }
     add_event(
         session,
         child,

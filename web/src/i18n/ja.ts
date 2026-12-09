@@ -1059,11 +1059,11 @@ export default {
   },
   repoGates: {
     title: 'リポジトリ承認',
-    intro: 'リストの誰か一人が同意すれば有効です。順番は、最初に誰へ確認するか、返答がないときに誰へ通知するかを決めます。未登録のリポジトリは、これまでどおりディスパッチャーが確認先を決めます。',
+    intro: 'リストの誰か一人が同意すれば有効です。順番は、最初に誰へ確認するか、返答がないときに誰へ通知するかを決めます。未登録のリポジトリは「*」の承認者が承認します。',
     create: 'リポジトリを登録',
     edit: '登録を編集',
     repo: 'リポジトリ',
-    repoPlaceholder: 'example-org/web-app、またはリポジトリのリンク',
+    repoPlaceholder: 'example-org/web-app、またはリポジトリのリンク。* は未登録のリポジトリ',
     repoRequired: 'リポジトリを入力してください',
     kind: '種別',
     kinds: { external: '外部ユーザー向け', internal: '社内システム' },
@@ -1073,7 +1073,7 @@ export default {
     inactive: '無効',
     note: 'メモ',
     updatedAt: '更新日時',
-    deleteConfirm: '{repo} の登録を削除すると、このリポジトリのマージとリリースの確認先はディスパッチャーが決めます。削除しますか？',
+    deleteConfirm: '{repo} の登録を削除すると、このリポジトリのマージとリリースは既定の承認者（*）に、既定がなければディスパッチャーが決めた相手に確認します。削除しますか？',
   },
   announcements: {
     invalidWindow: '終了日時は開始日時以降にしてください',

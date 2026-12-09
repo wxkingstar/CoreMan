@@ -378,11 +378,9 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
         await _use(db_session, row, lead, turn, "ask_human", {**ask, "to_user_id": str(alice.id)})
     ).get("code")
 
-    # 技术负责人不写理由不能替需求负责人验收；写明理由算免验收。
+    # 合并之前两位负责人谁答都算数：技术负责人点的验收照样算。
     await _ask_and_answer(db_session, row, lead, turn, bob)
     stage = {"stage": "accepted", "approver_id": str(bob.id)}
-    bare = await _use(db_session, row, lead, turn, "record_stage", stage)
-    assert bare["error"] == "invalid_arguments" and "需求负责人" in bare["message"]
     nope = await _use(
         db_session,
         row,
@@ -392,10 +390,8 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
         {"stage": "merge_approved", "approver_id": str(bob.id)},
     )
     assert nope["error"] == "invalid_arguments" and "accepted" in nope["message"]
-    waived = await _use(
-        db_session, row, lead, turn, "record_stage", {**stage, "note": "只改了定时任务，没有页面"}
-    )
-    assert waived["ok"] and row.delivery["accepted_by"] == str(bob.id)
+    accepted = await _use(db_session, row, lead, turn, "record_stage", stage)
+    assert accepted["ok"] and row.delivery["accepted_by"] == str(bob.id)
     assert "**需求方验收**" in delivery.line(row)
     assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
 

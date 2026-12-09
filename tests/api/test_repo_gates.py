@@ -123,3 +123,15 @@ async def test_delete(client: httpx.AsyncClient, db_session: AsyncSession) -> No
         await db_session.scalars(select(AuditLog).where(AuditLog.action == "repo_gate.delete"))
     ).one()
     assert log.target_id == "example-org/admin-console"
+
+
+async def test_default_entry_is_registered_as_a_star(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await add_user(db_session, "alice")
+    await login_as(client, db_session, role="platform_admin")
+    body = {"kind": "external", "approvers": [str(alice.id)], "note": "没登记的仓库"}
+    saved = await client.put(f"{GATES}/*", json=body)
+    assert saved.status_code == 200, saved.text
+    assert saved.json()["data"]["repo"] == "*"
+    assert (await client.delete(f"{GATES}/*")).status_code == 200
