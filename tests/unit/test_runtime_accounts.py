@@ -170,6 +170,51 @@ def test_clear_if_recovered(five, seven, observed_after, clears):
     assert (row.exhausted_until is None) is clears
 
 
+@pytest.mark.parametrize(
+    "until_after_hit,seven,observed_after,clears",
+    [
+        # 恢复时间取自 7 天窗口的重置时间（撞的是它），它撞限后降到 90% 以下：清。
+        (timedelta(hours=20), "0", 1, True),
+        # 还在 90% 以上、或观测不比撞限晚：不清。
+        (timedelta(hours=20), "95", 1, False),
+        (timedelta(hours=20), "0", 0, False),
+        # 恢复时间是半小时兜底（撞的是看不见的限额）：没数的窗口照旧拦着。
+        (timedelta(minutes=30), "0", 1, False),
+    ],
+)
+def test_clear_if_recovered_without_a_five_hour_window(
+    until_after_hit, seven, observed_after, clears
+):
+    """Codex 不报 5 小时窗口：7 天窗口恢复（如用了重置券）后不该一直等到原来的恢复时间。"""
+    hit = NOW - timedelta(minutes=10)
+    row = SimpleNamespace(
+        exhausted_until=hit + until_after_hit,
+        last_limit_hit_at=hit,
+        observation={},
+        five_hour_used_pct=None,
+        five_hour_observed_at=None,
+        seven_day_used_pct=Decimal(seven),
+        seven_day_observed_at=hit + timedelta(seconds=observed_after),
+    )
+    clear_if_recovered(row)
+    assert (row.exhausted_until is None) is clears
+
+
+def test_clear_if_recovered_needs_at_least_one_window_with_data():
+    hit = NOW - timedelta(minutes=10)
+    row = SimpleNamespace(
+        exhausted_until=hit + timedelta(hours=20),
+        last_limit_hit_at=hit,
+        observation={},
+        five_hour_used_pct=None,
+        five_hour_observed_at=None,
+        seven_day_used_pct=None,
+        seven_day_observed_at=None,
+    )
+    clear_if_recovered(row)
+    assert row.exhausted_until is not None
+
+
 def test_active_seat_is_the_one_marked_active_or_default() -> None:
     from coreman.core.relay.accounts import active_seat
 
