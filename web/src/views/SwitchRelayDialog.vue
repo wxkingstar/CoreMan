@@ -9,7 +9,7 @@ import { bots, relays } from '@/api/admin'
 import type { BotOut, RelayOut, SwitchJobOut, SwitchRelayOut } from '@/api/types'
 import QuotaBar from '@/components/QuotaBar.vue'
 import { pctNum } from '@/utils/format'
-import { backendOf, providerIcon, providerLabel, selectableRelays } from '@/utils/models'
+import { BACKENDS, backendOf, providerIcon, providerLabel, selectableRelays } from '@/utils/models'
 
 const props = defineProps<{ bot: BotOut; visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean]; switched: [SwitchRelayOut] }>()
@@ -93,9 +93,17 @@ const hasQuota = (row: RelayOut) => !['not_installed', 'login_required'].include
 const onlyAmple = ref(false)
 const AMPLE_PCT = 70
 const ample = (row: RelayOut) => [row.rate_limit_5h_used_pct, row.rate_limit_7d_used_pct].every(p => (pctNum(p) ?? 0) < AMPLE_PCT)
-const shownRelays = computed(() => onlyAmple.value
-  ? relayList.value.filter(r => r.id === props.bot.relay_server_id || r.id === targetId.value || (r.unavailable_reason === null && ample(r)))
-  : relayList.value)
+/** 按类型（后端）筛选；空串为全部。只列出现有运行时里出现过的类型。 */
+const typeFilter = ref('')
+const typeOptions = computed(() => {
+  const counts = new Map<string, number>()
+  for (const r of relayList.value) counts.set(r.model_provider, (counts.get(r.model_provider) ?? 0) + 1)
+  const order = (p: string) => { const i = (BACKENDS as readonly string[]).indexOf(p); return i < 0 ? BACKENDS.length : i }
+  return [...counts].sort(([a], [b]) => order(a) - order(b)).map(([value, count]) => ({ value, count }))
+})
+const shownRelays = computed(() => relayList.value
+  .filter(r => !typeFilter.value || r.model_provider === typeFilter.value)
+  .filter(r => !onlyAmple.value || r.id === props.bot.relay_server_id || r.id === targetId.value || (r.unavailable_reason === null && ample(r))))
 /** 状态列与运行时页同源（节点心跳里的在线与 CLI 登录状态），不用推理检查的结果。 */
 function runtimeState(row: RelayOut): { type: 'success' | 'danger' | 'warning'; label: string } {
   if (!row.runtime_online) return { type: 'danger', label: t('runtimeNodes.offline') }
@@ -237,6 +245,30 @@ defineExpose({ pick, confirm, checkTarget })
     @update:model-value="emit('update:visible', $event)"
   >
     <div class="switch-filter">
+      <el-radio-group
+        v-model="typeFilter"
+        size="small"
+        data-test="type-filter"
+      >
+        <el-radio-button value="">
+          {{ t('bots.switch.allTypes') }} {{ relayList.length }}
+        </el-radio-button>
+        <el-radio-button
+          v-for="o in typeOptions"
+          :key="o.value"
+          :value="o.value"
+          :data-test="'type-' + o.value"
+        >
+          <span class="type-option">
+            <img
+              :src="providerIcon(o.value)"
+              alt=""
+              width="14"
+              height="14"
+            >{{ providerLabel(o.value) }} {{ o.count }}
+          </span>
+        </el-radio-button>
+      </el-radio-group>
       <el-checkbox
         v-model="onlyAmple"
         data-test="only-ample"
@@ -250,9 +282,10 @@ defineExpose({ pick, confirm, checkTarget })
       :data="shownRelays"
       row-key="id"
       :empty-text="onlyAmple ? t('bots.switch.noAmple') : undefined"
-      max-height="360"
+      class="relay-table"
+      max-height="420"
     >
-      <el-table-column width="56">
+      <el-table-column width="52">
         <template #default="{ row }: { row: RelayOut }">
           <el-radio
             :model-value="targetId"
@@ -276,55 +309,51 @@ defineExpose({ pick, confirm, checkTarget })
               :src="providerIcon(row.model_provider)"
               :alt="providerLabel(row.model_provider)"
               :title="providerLabel(row.model_provider)"
-              width="28"
-              height="28"
+              width="20"
+              height="20"
             >
-            <div>
-              <div class="relay-title">
-                <span>{{ row.runtime_name ?? row.name }}</span>
-                <el-tag
-                  v-if="row.id === bot.relay_server_id"
-                  size="small"
-                  type="primary"
-                >
-                  {{ t('bots.switch.current') }}
-                </el-tag>
-              </div>
-              <div class="muted">
-                {{ providerLabel(row.model_provider) }}
-              </div>
-              <div
-                v-if="row.unavailable_reason !== null"
-                class="muted"
-              >
-                {{ t('runtimeNodes.unavailable.' + (row.unavailable_reason ?? 'unknown')) }}
-              </div>
-            </div>
+            <span class="relay-title">{{ row.runtime_name ?? row.name }}</span>
+            <span class="muted relay-provider">{{ providerLabel(row.model_provider) }}</span>
+            <el-tag
+              v-if="row.id === bot.relay_server_id"
+              size="small"
+              type="primary"
+            >
+              {{ t('bots.switch.current') }}
+            </el-tag>
+            <span
+              v-if="row.unavailable_reason !== null"
+              class="muted"
+            >
+              {{ t('runtimeNodes.unavailable.' + (row.unavailable_reason ?? 'unknown')) }}
+            </span>
           </div>
         </template>
       </el-table-column>
       <el-table-column
         :label="t('relays.rate5h')"
-        width="170"
+        width="250"
       >
         <template #default="{ row }: { row: RelayOut }">
           <QuotaBar
             v-if="hasQuota(row) && pctNum(row.rate_limit_5h_used_pct) !== null"
             :pct="row.rate_limit_5h_used_pct"
             :resets-at="row.rate_limit_5h_resets_at"
+            inline
           />
           <span v-else>—</span>
         </template>
       </el-table-column>
       <el-table-column
         :label="t('relays.rate7d')"
-        width="170"
+        width="250"
       >
         <template #default="{ row }: { row: RelayOut }">
           <QuotaBar
             v-if="hasQuota(row) && pctNum(row.rate_limit_7d_used_pct) !== null"
             :pct="row.rate_limit_7d_used_pct"
             :resets-at="row.rate_limit_7d_resets_at"
+            inline
           />
           <span v-else>—</span>
         </template>
@@ -354,42 +383,36 @@ defineExpose({ pick, confirm, checkTarget })
 
     <el-form
       class="switch-form"
-      label-width="120px"
+      label-width="96px"
       @submit.prevent
     >
-      <el-form-item :label="t('bots.switch.target')">
-        <span data-test="switch-target">{{ target ? target.name : '—' }}</span>
-      </el-form-item>
-      <el-form-item
-        :label="t('bots.switch.model')"
-        data-test="switch-model"
-      >
-        <el-select
-          v-model="model"
-          filterable
-          :disabled="!target || saving"
-          style="width: 320px"
-        >
-          <el-option
-            v-for="m in models"
-            :key="m"
-            :label="m"
-            :value="m"
-          />
-        </el-select>
-      </el-form-item>
-      <template v-if="target">
-        <el-form-item :label="t('workspaceFiles.source')">
-          <code>{{ bot.working_dir }}</code>
-        </el-form-item>
-        <el-form-item :label="t('workspaceFiles.target')">
-          <el-input
-            v-model="targetDirectory"
-            :disabled="saving"
-          />
+      <!-- 两行共用一套三列网格、标签同宽，上下对齐：目标、模型、处理方式一行，两个目录一行（目标目录占两列）。 -->
+      <div class="form-row">
+        <el-form-item :label="t('bots.switch.target')">
+          <span
+            class="ellipsis"
+            data-test="switch-target"
+          >{{ target ? target.name : '—' }}</span>
         </el-form-item>
         <el-form-item
-          v-if="!preview?.shared"
+          :label="t('bots.switch.model')"
+          data-test="switch-model"
+        >
+          <el-select
+            v-model="model"
+            filterable
+            :disabled="!target || saving"
+          >
+            <el-option
+              v-for="m in models"
+              :key="m"
+              :label="m"
+              :value="m"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item
+          v-if="target && !preview?.shared"
           :label="t('workspaceFiles.mode')"
         >
           <el-select
@@ -405,6 +428,25 @@ defineExpose({ pick, confirm, checkTarget })
             />
           </el-select>
         </el-form-item>
+      </div>
+      <template v-if="target">
+        <div class="form-row">
+          <el-form-item :label="t('workspaceFiles.source')">
+            <span
+              class="ellipsis"
+              :title="bot.working_dir"
+            >{{ bot.working_dir }}</span>
+          </el-form-item>
+          <el-form-item
+            class="span-2"
+            :label="t('workspaceFiles.target')"
+          >
+            <el-input
+              v-model="targetDirectory"
+              :disabled="saving"
+            />
+          </el-form-item>
+        </div>
         <p
           v-if="moving && checking"
           class="muted"
@@ -566,10 +608,23 @@ defineExpose({ pick, confirm, checkTarget })
 
 <style scoped>
 .switch-form { margin-top: 12px; }
+.form-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); column-gap: 24px; }
+.form-row .span-2 { grid-column: span 2; }
+.form-row :deep(.el-form-item) { margin-bottom: 12px; min-width: 0; }
+.form-row :deep(.el-form-item__content) { min-width: 0; flex-wrap: nowrap; }
+.ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .switch-filter { display: flex; align-items: center; gap: 12px; margin-bottom: 8px; }
-.relay-cell { display: flex; align-items: center; gap: 10px; }
+.switch-filter { flex-wrap: wrap; }
+.type-option { display: inline-flex; align-items: center; gap: 4px; }
+.relay-cell { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
 .relay-cell img { flex-shrink: 0; }
-.relay-title { display: flex; align-items: center; gap: 6px; font-weight: 600; }
+.relay-title { font-weight: 600; }
+.relay-provider { font-size: 12px; }
+/* 行高压到一行文字：全局表格内边距 14px 太松，弹框里要一屏多看几台。 */
+.relay-table :deep(td.el-table__cell) { padding: 6px 0; }
+.relay-table :deep(th.el-table__cell) { padding: 8px 0; }
+.relay-table :deep(.el-radio) { height: 20px; }
+.relay-table :deep(.quota-bar) { flex-wrap: nowrap; white-space: nowrap; }
 .backend-change { margin-top: 8px; }
 .switch-steps { margin: 8px 0; }
 .switch-steps ol { list-style: none; padding: 0; margin: 4px 0 0; }
