@@ -48,6 +48,7 @@ from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import (
     PROTOCOL_VERSION,
     absolute_root,
+    ipv4_only,
     root_matches,
     token_digest,
 )
@@ -445,7 +446,7 @@ async def enroll(
             capabilities={},
             heartbeat_at=now(),
             protocol_version=body.protocol,
-            ip=client_ip(request),
+            ip=ipv4_only(client_ip(request)),
         )
         session.add(node)
         await session.flush()
@@ -542,7 +543,8 @@ async def heartbeat(
         .where(RuntimeNode.id == node.id)
         .values(
             heartbeat_at=now(),
-            ip=client_ip(request),
+            # 经 IPv6 连上来时保留上次的 IPv4
+            ip=ipv4_only(client_ip(request)) or RuntimeNode.ip,
             version=body.version,
             service_status=body.service_status,
             protocol_version=body.protocol,

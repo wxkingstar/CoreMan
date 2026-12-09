@@ -1,6 +1,21 @@
 import pytest
 
-from coreman.core.runtime_nodes.common import install_root, root_matches
+from coreman.core.runtime_nodes.common import install_root, ipv4_only, root_matches
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("192.0.2.10", "192.0.2.10"),
+        ("192.0.2.10/32", "192.0.2.10"),
+        ("::ffff:198.51.100.7", "198.51.100.7"),
+        ("2001:db8::1", None),
+        ("not-an-ip", None),
+        (None, None),
+    ],
+)
+def test_ipv4_only(value, expected):
+    assert ipv4_only(value) == expected
 
 
 @pytest.mark.parametrize("value", ["~/CoreMan", "~/work/ai", "/home/ai"])
