@@ -242,6 +242,25 @@ it('lists nodes by name in natural order', async () => {
   expect(names.map(text => ['Mac mini', 'runtime-2', 'runtime-10'].find(name => text.includes(name)))).toEqual(['Mac mini', 'runtime-2', 'runtime-10'])
   wrapper.unmount()
 })
+it('moves assistant-pool runtimes to their own tab before the model catalog', async () => {
+  const base = { hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false, visibility: 'all', can_manage: true, capabilities: {} }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([
+    { ...base, id: 'n1', name: 'runtime-1', backends: [{ id: 'r1', model_provider: 'claude', assistant_pool: false, bot_count: 0 }] },
+    { ...base, id: 'n2', name: 'helper-1', backends: [{ id: 'r2', model_provider: 'codex', assistant_pool: false, bot_count: 0 }, { id: 'r3', model_provider: 'claude', assistant_pool: true, bot_count: 0 }] },
+  ] as never)
+  const wrapper = mountPage('member'); await flushPromises()
+  const tabs = wrapper.findAll('.el-tabs__item').map(item => item.text())
+  expect(tabs.indexOf('个人助理运行时')).toBe(tabs.indexOf('模型目录') - 1)
+  const rows = () => wrapper.findAll('.el-table__body tr.el-table__row').map(row => row.text())
+  expect(rows().some(text => text.includes('runtime-1'))).toBe(true)
+  expect(rows().some(text => text.includes('helper-1'))).toBe(false)
+  expect(wrapper.find('[data-test="assistant-runtime-intro"]').exists()).toBe(false)
+  ;(wrapper.vm as unknown as { tab: string }).tab = 'assistants'; await flushPromises()
+  expect(rows().some(text => text.includes('helper-1'))).toBe(true)
+  expect(rows().some(text => text.includes('runtime-1'))).toBe(false)
+  expect(wrapper.find('[data-test="assistant-runtime-intro"]').exists()).toBe(true)
+  wrapper.unmount()
+})
 // 内网自签 / 私有 CA 的 HTTPS 地址需要随安装链接下发 CA 证书；留空不传，填了要即时校验格式与大小。
 it('validates the optional private CA certificate and only sends it when filled', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()

@@ -59,6 +59,8 @@ export interface RelayOut {
   effective_models: string[]; default_model: string | null
   team_id: string | null; team_name: string | null; visibility: Visibility
   description: string | null; is_active: boolean
+  /** 在个人助理池里：只给个人助理用。 */
+  assistant_pool?: boolean
   rate_limit_5h_used_pct: Pct; rate_limit_5h_resets_at: string | null
   rate_limit_7d_used_pct: Pct; rate_limit_7d_resets_at: string | null
   rate_limit_probed_at: string | null
