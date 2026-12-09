@@ -28,9 +28,22 @@ export interface AutoSwitchGates {
   /** 部署是否配了跨底座接续摘要用的模型。 */
   handoff_summary: boolean
 }
+/** 排了作业、还没有结论的切换：作业结束后才写成一条 AutoSwitchEvent。 */
+export interface AutoSwitchPending {
+  task_id: number; bot_id: string; bot_key: string | null; bot_name: string | null
+  trigger: AutoSwitchTrigger
+  /** queued：还在队列里；running：已开始（员工已隔离，等这一轮结束或正在迁移）。 */
+  state: 'queued' | 'running'
+  queued_at: string | null; started_at: string | null
+  from_runtime: string | null; from_seat_id: string | null; from_account: string | null
+  tier: number | null; kind: 'seat' | 'relay' | null
+  target_runtime: string | null; target_seat_id: string | null; target_account: string | null
+  lossy: boolean
+}
 type Query = Record<string, string | number | boolean | undefined | null>
 const base = '/api/admin/auto-switch-events'
 export const autoSwitch = {
   list: (params: Query) => call<Page<AutoSwitchEvent>>(http.get(base, { params })),
+  pending: () => call<{ items: AutoSwitchPending[] }>(http.get(`${base}/pending`)),
   gates: () => call<AutoSwitchGates>(http.get(`${base}/gates`)),
 }

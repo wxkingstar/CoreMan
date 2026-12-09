@@ -13,7 +13,7 @@ const rows = [
 ]
 const gates = { auto_switch_mode: 'observe', session_state_mirror: 'on', workspace_delta_sync: 'off', workspace_env_carry: 'off', handoff_summary: false }
 
-vi.mock('@/api/autoSwitch', () => ({ autoSwitch: { list: vi.fn(), gates: vi.fn() } }))
+vi.mock('@/api/autoSwitch', () => ({ autoSwitch: { list: vi.fn(), gates: vi.fn(), pending: vi.fn() } }))
 vi.mock('@/api/admin', () => ({ bots: { list: vi.fn().mockResolvedValue({ items: [{ id: 'b1', name: '演示员工' }], total: 1, page: 1, per_page: 200 }) } }))
 
 import { autoSwitch } from '@/api/autoSwitch'
@@ -33,6 +33,35 @@ describe('AutoSwitchEventsView', () => {
     setActivePinia(createPinia())
     vi.mocked(autoSwitch.list).mockReset().mockResolvedValue({ items: rows, total: 3, page: 1, per_page: 50 } as never)
     vi.mocked(autoSwitch.gates).mockReset().mockResolvedValue(gates as never)
+    vi.mocked(autoSwitch.pending).mockReset().mockResolvedValue({ items: [] } as never)
+  })
+
+  it('lists queued switches that have no record yet', async () => {
+    vi.mocked(autoSwitch.pending).mockResolvedValue({ items: [
+      { task_id: 7, bot_id: 'b1', bot_key: 'demo-bot', bot_name: '排队员工', trigger: 'limit_hit', state: 'queued', queued_at: '2026-09-10T04:00:00Z', started_at: null, from_runtime: 'node-1 / claude', from_seat_id: 'default', from_account: 'a@example.com', tier: 2, kind: 'relay', target_runtime: 'node-2 / claude', target_seat_id: null, target_account: 'd@example.com', lossy: false },
+      { task_id: 8, bot_id: 'b2', bot_key: 'demo-bot-2', bot_name: '切换员工', trigger: 'manual_evacuate', state: 'running', queued_at: '2026-09-10T04:30:00Z', started_at: '2026-09-10T04:31:00Z', from_runtime: 'node-1 / claude', from_seat_id: null, from_account: null, tier: 4, kind: 'relay', target_runtime: 'node-2 / codex', target_seat_id: null, target_account: null, lossy: true },
+    ] } as never)
+    const wrapper = mountPage()
+    await flushPromises()
+    const section = wrapper.get('[data-test="auto-switch-pending"]')
+    expect(section.text()).toContain('排队员工')
+    expect(section.text()).toContain('2026-09-10 12:00:00')
+    expect(section.text()).toContain('→ node-2 / claude · d@example.com')
+    expect(section.findAll('[data-test="pending-state"]').map(w => w.text())).toEqual([
+      i18n.global.t('autoSwitch.pending.state.queued'),
+      i18n.global.t('autoSwitch.pending.state.running'),
+    ])
+    // 刷新记录时排队的也跟着刷新。
+    await wrapper.get('[data-test="search"]').trigger('click')
+    expect(autoSwitch.pending).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('says so when nothing is queued', async () => {
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.get('[data-test="auto-switch-pending-empty"]').text()).toBe(i18n.global.t('autoSwitch.pending.empty'))
+    wrapper.unmount()
   })
 
   it('lists records in words and shows the mode with the other switches', async () => {
