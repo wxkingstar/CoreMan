@@ -10,14 +10,16 @@ import type { TeamOut, RelayOut, Visibility } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import ProviderBadge from '@/components/ProviderBadge.vue'
 import RelayLiveStatus from '@/components/RelayLiveStatus.vue'
-import QuotaBar from '@/components/QuotaBar.vue'
+import CompactQuota from '@/components/CompactQuota.vue'
+import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
 import RuntimeTelemetry from '@/components/RuntimeTelemetry.vue'
 import { quotaWindows as observedQuotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import CatalogPanel from '@/views/CatalogPanel.vue'
 import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
+import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import { formatDateTime } from '@/utils/format'
-import { BACKENDS } from '@/utils/models'
+import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
 const auth = useAuthStore()
 const canManage = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
@@ -205,6 +207,16 @@ function authFailed(node: RuntimeNode, provider: string) {
 function shortVersion(version?: string | null) {
   return version?.match(/\d+(?:\.\d+)+\S*/)?.[0] ?? version
 }
+/** 在线、已登录且推理检查没被拒：第一行直接显示账号。 */
+function loginReady(node: RuntimeNode, provider: string) {
+  const cap = node.capabilities[provider]
+  return !!cap?.installed && node.online && cap.login === 'ready' && !authFailed(node, provider)
+}
+/** 展开行里的各 CLI 版本：「Claude Code 2.1.310 · Codex / GPT 0.164.0」。 */
+function cliVersions(node: RuntimeNode) {
+  return BACKENDS.filter(p => node.capabilities[p]?.installed && node.capabilities[p]?.version)
+    .map(p => `${providerLabel(p)} ${shortVersion(node.capabilities[p].version)}`).join(' · ')
+}
 /** 列表里直接展示的额度窗口：未安装、未登录、认证失败或没采到用量的窗口不展示（认证失败时库里是失效前的旧值）。 */
 function quotaWindows(node: RuntimeNode, provider: string) {
   const cap = node.capabilities[provider]
@@ -275,6 +287,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             v-loading="loading"
             :data="filtered"
             row-key="id"
+            size="small"
+            class="node-table"
           >
             <el-table-column type="expand">
               <template #default="{ row }: { row: RuntimeNode }">
@@ -293,6 +307,17 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                     {{ t('runtimeNodes.rootFailed') }}: <code>{{ row.root_change.path }}</code>
                   </p>
                   <p>{{ t('runtimeNodes.version') }}: {{ row.version }} · {{ t('runtimeNodes.service') }}: {{ row.service_status }} · {{ t('runtimeNodes.heartbeat') }}: {{ formatDateTime(row.heartbeat_at) }}</p>
+                  <p>
+                    {{ t('runtimeNodes.platformLabel') }}: {{ row.platform }} / {{ row.architecture }} / {{ row.environment }}<template v-if="row.owner_name">
+                      · {{ t('runtimeNodes.owner') }}: {{ row.owner_name }}
+                    </template>
+                  </p>
+                  <p
+                    v-if="cliVersions(row)"
+                    data-test="runtime-cli-versions"
+                  >
+                    {{ t('runtimeNodes.cliVersions') }}: {{ cliVersions(row) }}
+                  </p>
                   <div
                     class="git-hosts"
                     data-test="runtime-git-hosts"
@@ -384,45 +409,40 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </el-table-column>
             <el-table-column
               :label="t('runtimeNodes.nodes')"
-              min-width="210"
+              min-width="190"
             >
               <template #default="{ row }: { row: RuntimeNode }">
-                <strong>{{ row.name }}</strong><el-tag
-                  v-if="row.visibility !== 'all'"
-                  size="small"
-                  type="warning"
-                  class="visibility-tag"
-                  data-test="runtime-visibility"
+                <div class="one-line">
+                  <RuntimeDeviceIcon :name="row.name" /><strong class="ellipsis">{{ row.name }}</strong><el-tag
+                    v-if="row.visibility !== 'all'"
+                    size="small"
+                    type="warning"
+                    data-test="runtime-visibility"
+                  >
+                    {{ t(row.visibility === 'private' ? 'runtimeNodes.visibilityPrivate' : 'runtimeNodes.visibilityAdmins') }}
+                  </el-tag>
+                </div>
+                <div
+                  class="muted ellipsis"
+                  :title="`${row.username}@${row.hostname}${row.ip ? ` · ${row.ip}` : ''}`"
                 >
-                  {{ t(row.visibility === 'private' ? 'runtimeNodes.visibilityPrivate' : 'runtimeNodes.visibilityAdmins') }}
-                </el-tag><div
-                  v-if="row.owner_name"
-                  class="muted"
-                >
-                  {{ t('runtimeNodes.owner') }}: {{ row.owner_name }}
-                </div><div class="muted">
-                  {{ row.username }}@{{ row.hostname }}
-                </div><div
-                  v-if="row.ip"
-                  class="muted"
-                >
-                  IP {{ row.ip }}
-                </div><div class="muted">
-                  {{ row.platform }} / {{ row.architecture }} / {{ row.environment }}
+                  {{ row.username }}@{{ row.hostname }}<template v-if="row.ip">
+                    · {{ row.ip }}
+                  </template>
                 </div>
               </template>
             </el-table-column>
-            <!-- 每个运行时一列：状态、版本、登录账号、额度自上而下排；没采到额度的（如 OpenCode）不占位置。 -->
+            <!-- 每个运行时一列，最多两行：第一行账号或状态，第二行额度；版本等细节在展开行里。 -->
             <el-table-column
               v-for="provider in BACKENDS"
               :key="provider"
-              min-width="168"
+              min-width="185"
             >
               <template #header>
                 <ProviderBadge :provider="provider" />
               </template>
               <template #default="{ row }: { row: RuntimeNode }">
-                <div class="provider-cell">
+                <div class="one-line">
                   <span
                     v-if="row.online && authFailed(row, provider)"
                     class="auth-failed"
@@ -460,43 +480,28 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                         {{ t('runtimeNodes.login.failedCheckedAt', { time: formatDateTime(backendOf(row, provider)?.health_checked_at) }) }}
                       </div>
                     </div>
-                  </el-popover></span><span v-else>{{ capabilityState(row, provider) }}</span><div
-                    v-if="row.capabilities[provider]?.version"
+                  </el-popover></span><span
+                    v-else-if="loginReady(row, provider)"
+                    class="state-ok ellipsis"
+                    :title="row.capabilities[provider]?.account || capabilityState(row, provider)"
+                  >{{ row.capabilities[provider]?.account || capabilityState(row, provider) }}</span><span
+                    v-else
                     class="muted"
-                  >
-                    {{ shortVersion(row.capabilities[provider]?.version) }}
-                  </div><div
-                    v-if="row.capabilities[provider]?.account"
-                    class="muted provider-account"
-                  >
-                    {{ row.capabilities[provider]?.account }}
-                  </div><el-tag
+                  >{{ capabilityState(row, provider) }}</span><el-icon
                     v-if="needsBackgroundUpgrade(row, provider)"
-                    size="small"
-                    type="warning"
+                    class="upgrade-mark"
+                    :title="t('runtimeNodes.backgroundUpgrade')"
                     data-test="background-upgrade"
                   >
-                    {{ t('runtimeNodes.backgroundUpgrade') }}
-                  </el-tag><div
-                    v-if="quotaWindows(row, provider).length"
-                    class="provider-quota"
-                  >
-                    <QuotaBar
-                      v-for="w in quotaWindows(row, provider)"
-                      :key="w.label"
-                      :label="w.label"
-                      :pct="w.pct"
-                      :resets-at="w.resetsAt"
-                      :state="w.state"
-                      :observed-at="w.observedAt"
-                    />
-                  </div>
+                    <WarningFilled />
+                  </el-icon>
                 </div>
+                <CompactQuota :windows="quotaWindows(row, provider)" />
               </template>
             </el-table-column>
             <el-table-column
               :label="t('runtimeNodes.team')"
-              min-width="110"
+              min-width="100"
             >
               <template #default="{ row }: { row: RuntimeNode }">
                 {{ row.team_name ?? t('bots.publicPool') }}
@@ -507,14 +512,21 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
               width="130"
             >
               <template #default="{ row }: { row: RuntimeNode }">
-                <el-tag :type="!row.is_active ? 'info' : row.online ? 'success' : 'danger'">
-                  {{ !row.is_active ? t('common.disabled') : row.online ? t('runtimeNodes.online') : t('runtimeNodes.offline') }}
-                </el-tag><div
-                  v-if="row.draining"
-                  class="muted"
-                >
-                  {{ t('runtimeNodes.draining') }}
-                </div><div
+                <div class="one-line">
+                  <el-tag
+                    size="small"
+                    :type="!row.is_active ? 'info' : row.online ? 'success' : 'danger'"
+                  >
+                    {{ !row.is_active ? t('common.disabled') : row.online ? t('runtimeNodes.online') : t('runtimeNodes.offline') }}
+                  </el-tag><el-tag
+                    v-if="row.draining"
+                    size="small"
+                    type="warning"
+                  >
+                    {{ t('runtimeNodes.draining') }}
+                  </el-tag>
+                </div>
+                <div
                   v-if="row.max_concurrent != null && row.active_calls != null"
                   class="muted"
                   data-test="runtime-concurrency"
@@ -589,6 +601,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </el-table-column>
           </el-table>
         </div>
+      </el-tab-pane>
+      <el-tab-pane
+        :label="t('runtimeProviders.tab')"
+        name="providers"
+        lazy
+      >
+        <RuntimeProviderPanel :nodes="nodes" />
       </el-tab-pane>
       <el-tab-pane
         :label="t('relays.tabCatalog')"
@@ -931,11 +950,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
-.visibility-tag { margin-left: 6px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
-.auth-failed { color: var(--el-color-danger); display: inline-flex; align-items: center; gap: 4px; }
-.auth-fail-mark { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--el-color-danger); font-size: 15px; line-height: 1; cursor: help; border-radius: 50%; }
-.auth-fail-mark:hover, .auth-fail-mark:focus-visible { color: var(--el-color-danger-light-3); outline: none; box-shadow: 0 0 0 3px var(--el-color-danger-light-8); }
+/* 登录失效只做弱提示：灰字加小图标，悬停图标看原因；页面主角是额度。 */
+.auth-failed { color: var(--el-text-color-secondary); display: inline-flex; align-items: center; gap: 4px; }
+.auth-fail-mark { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--el-text-color-placeholder); font-size: 13px; line-height: 1; cursor: help; border-radius: 50%; }
+.auth-fail-mark:hover, .auth-fail-mark:focus-visible { color: var(--el-color-warning); outline: none; }
 .auth-fail-panel { display: flex; flex-direction: column; gap: 8px; margin: -12px; padding: 12px 14px; border-top: 3px solid var(--el-color-danger); border-radius: 4px; }
 .auth-fail-head { display: flex; align-items: center; gap: 6px; }
 .auth-fail-icon { color: var(--el-color-danger); font-size: 16px; }
@@ -943,9 +962,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .auth-fail-label { color: var(--el-text-color-secondary); font-size: 12px; }
 .auth-fail-reason { margin: 0; max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: 4px; background: var(--el-color-danger-light-9); color: var(--el-text-color-primary); font-family: var(--el-font-family); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .auth-fail-time { color: var(--el-text-color-placeholder); font-size: 12px; }
-.provider-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.provider-account { max-width: 100%; overflow-wrap: anywhere; }
-.provider-quota { width: 100%; margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--el-border-color-lighter); }
+/* 每行最多两行：长内容单行截断，悬停看全。 */
+.node-table :deep(.el-table__cell) { padding: 6px 0; vertical-align: middle; }
+.one-line { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; min-width: 0; line-height: 1.6; }
+.one-line .el-tag { flex-shrink: 0; }
+.ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.state-ok::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--el-color-success); vertical-align: middle; }
+.upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
 .row-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; white-space: nowrap; }
