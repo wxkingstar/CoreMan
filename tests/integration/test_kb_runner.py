@@ -474,6 +474,12 @@ async def test_changed_architecture_doc_gets_the_wiki_rechecked_once(
     await runner.run(factory, store, NOW + timedelta(days=3))
     assert len(model.of(wiki.RECHECK_PROMPT)) == 1
 
+    # 复核规则改版：文档没变也按新规则再做一次。
+    monkeypatch.setattr(wiki, "RECHECK_RULES", wiki.RECHECK_RULES + "-next")
+    model.calls.clear()
+    await runner.run(factory, store, NOW + timedelta(days=4))
+    assert len(model.of(wiki.RECHECK_PROMPT)) == 1
+
 
 async def test_recheck_that_loses_a_citation_needs_review(db_engine: AsyncEngine, model) -> None:
     store = await seed(db_engine)
