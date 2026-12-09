@@ -252,23 +252,34 @@ def exhausted_until(account: RuntimeAccount, now: datetime) -> datetime:
 
 
 def clear_if_recovered(account: RuntimeAccount) -> None:
-    """撞限之后的观测显示两个窗口都低于 90%：不再算用完。只有一个窗口有数、或数值是撞限之前
-    观测到的，都不清，等 `exhausted_until` 自己过期。上游明确不适用的窗口不拦着。"""
+    """撞限之后的观测显示两个窗口都低于 90%：不再算用完。数值是撞限之前观测到的不清，等
+    `exhausted_until` 自己过期。上游明确不适用的窗口不拦着。
+
+    从来没有数的窗口（如 Codex 不报 5 小时窗口）：撞限时的恢复时间取自某个有数窗口的重置时间，
+    说明是它用完的，它撞限后降回 90% 以下就清；恢复时间是半小时兜底的（撞的是看不见的限额），
+    照旧不清。"""
     if account.exhausted_until is None:
         return
     hit = account.last_limit_hit_at
+    explained = hit is not None and account.exhausted_until > hit + RETRY_AFTER
     windows = (account.observation or {}).get("windows") or {}
+    recovered = False
     for name, used, observed in (
         ("five_hour", account.five_hour_used_pct, account.five_hour_observed_at),
         ("seven_day", account.seven_day_used_pct, account.seven_day_observed_at),
     ):
         if (windows.get(name) or {}).get("applicability") == "not_applicable":
+            recovered = True
+            continue
+        if explained and used is None and observed is None:
             continue
         if used is None or used >= EXHAUSTED_PCT or observed is None:
             return
         if hit is not None and observed <= hit:
             return
-    account.exhausted_until = None
+        recovered = True
+    if recovered:
+        account.exhausted_until = None
 
 
 async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: str | None) -> None:
