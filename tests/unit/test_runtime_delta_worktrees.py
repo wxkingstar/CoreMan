@@ -77,6 +77,61 @@ def test_worktree_under_the_dev_mode_directory_travels_too(agent):
     assert worktree.ensure(agent.root / "two", "s1") == moved
 
 
+def dev_repo(agent):
+    one = agent.root / "one"
+    git(agent.root, "init", "-q", "-b", "main", str(one))
+    (one / ".gitignore").write_text("dist/\n")
+    (one / "app.py").write_text("print(1)\n")
+    git(one, "add", ".")
+    git(one, "commit", "-q", "-m", "init")
+    call(agent, "init", "one")
+    return one
+
+
+def test_clean_worktree_travels_as_git_only_and_is_checked_out_on_first_use(agent):
+    one = dev_repo(agent)
+    tree = worktree.ensure(one, "s1")
+    (tree / "lib.py").write_text("x = 1\n")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "work")
+    (tree / "dist").mkdir()
+    (tree / "dist" / "bundle.js").write_text("built")
+    call(agent, "init", "two")
+    sync(agent, "one", "two", final=False, tolerant=True)
+    sync(agent, "one", "two")
+    two = agent.root / "two"
+    moved = two / WORKTREES_DIR / "s1"
+    # 只带了 .git：已跟踪文件和构建产物都没传。
+    assert sorted(p.name for p in moved.iterdir()) == [".git"]
+    # 下一轮用到时按 HEAD 检出回来，未推送的提交也在（随主仓库 .git 过来）。
+    assert worktree.ensure(two, "s1") == moved
+    assert (moved / "lib.py").read_text() == "x = 1\n"
+    assert git(moved, "status", "--porcelain") == ""
+    assert not (two / ".git" / "worktrees" / "s1" / "coreman-rebuild").exists()
+    # 源上文件都在，标记在下一轮被删掉，工作树不动。
+    (tree / "lib.py").write_text("x = 2\n")
+    assert worktree.ensure(one, "s1") == tree
+    assert (tree / "lib.py").read_text() == "x = 2\n"
+    assert (tree / "dist" / "bundle.js").exists()
+    assert not (one / ".git" / "worktrees" / "s1" / "coreman-rebuild").exists()
+
+
+def test_changed_worktree_travels_without_its_ignored_build_output(agent):
+    one = dev_repo(agent)
+    tree = worktree.ensure(one, "s1")
+    (tree / "app.py").write_text("print('session')\n")
+    (tree / "dist").mkdir()
+    (tree / "dist" / "bundle.js").write_text("built")
+    call(agent, "init", "two")
+    sync(agent, "one", "two")
+    moved = agent.root / "two" / WORKTREES_DIR / "s1"
+    assert (moved / "app.py").read_text() == "print('session')\n"
+    assert not (moved / "dist").exists()
+    assert not (agent.root / "two" / ".git" / "worktrees" / "s1" / "coreman-rebuild").exists()
+    assert worktree.ensure(agent.root / "two", "s1") == moved
+    assert git(moved, "status", "--porcelain") == "M app.py"
+
+
 def test_worktree_of_a_repository_in_a_multi_repo_workspace_travels_too(agent):
     """多仓库工作区：仓库在 repos/<名字>，会话的 worktree 在 <仓库>/.coreman-worktrees/<会话>。"""
     call(agent, "init", "one")

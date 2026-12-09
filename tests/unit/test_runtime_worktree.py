@@ -174,6 +174,98 @@ def test_refresh_prunes_only_idle_merged_worktrees(repo):
     assert pushed.exists() and unpushed.exists() and fresh.exists()
 
 
+def commit_in(tree, name, text="x"):
+    (tree / name).write_text(text)
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", name)
+
+
+def make_idle(*trees):
+    old = time.time() - max(worktree.IDLE_SECONDS, worktree.CLEAN_SECONDS) - 60
+    for tree in trees:
+        os.utime(tree, (old, old))
+    return old
+
+
+def test_refresh_prunes_squash_merged_and_remotely_deleted_branches(repo, remote):
+    squashed = worktree.ensure(repo, "squashed")
+    commit_in(squashed, "a.txt", "a")
+    commit_in(squashed, "b.txt", "b")
+    # 主干上 squash 成一个提交（内容一样，提交不同）。
+    seed, bare = remote
+    git(seed, "pull", "-q", str(bare), "main")
+    (seed / "a.txt").write_text("a")
+    (seed / "b.txt").write_text("b")
+    git(seed, "add", ".")
+    git(seed, "commit", "-q", "-m", "squash")
+    git(seed, "push", "-q", str(bare), "main")
+    gone = worktree.ensure(repo, "gone")
+    commit_in(gone, "c.txt")
+    git(gone, "push", "-q", "-u", "origin", "coreman/session-gone")
+    git(repo, "push", "-q", "origin", "--delete", "coreman/session-gone")
+    open_ = worktree.ensure(repo, "open")
+    commit_in(open_, "d.txt")
+    git(open_, "push", "-q", "-u", "origin", "coreman/session-open")
+    make_idle(squashed, gone, open_)
+    worktree.refresh(repo)
+    assert not squashed.exists() and not gone.exists()
+    branches = git(repo, "branch")
+    assert "session-squashed" not in branches and "session-gone" not in branches
+    # 推送了、远端分支还在、没合并的照旧留着。
+    assert open_.exists()
+
+
+def test_refresh_moves_untracked_leftovers_to_trash_but_keeps_tracked_changes(repo):
+    leftover = worktree.ensure(repo, "leftover")
+    commit_in(leftover, "done.txt")
+    git(leftover, "push", "-q", "origin", "coreman/session-leftover:main")
+    (leftover / "shot.png").write_text("png")
+    (leftover / "notes").mkdir()
+    (leftover / "notes" / "a.md").write_text("note")
+    edited = worktree.ensure(repo, "edited")
+    (edited / "README.md").write_text("edited\n")
+    make_idle(leftover, edited)
+    worktree.refresh(repo)
+    assert not leftover.exists()
+    trash = repo / worktree.DIRECTORY / worktree.TRASH
+    [kept] = list(trash.iterdir())
+    assert kept.name.startswith("leftover-")
+    assert (kept / "shot.png").read_text() == "png"
+    assert (kept / "notes" / "a.md").read_text() == "note"
+    # 已跟踪文件有改动：不删。
+    assert (edited / "README.md").read_text() == "edited\n"
+    # 回收站里的过期了就清掉。
+    worktree.refresh(repo, now=time.time() + worktree.TRASH_SECONDS + 60)
+    assert not kept.exists()
+
+
+def test_refresh_removes_ignored_directories_from_idle_worktrees(repo):
+    (repo / ".gitignore").write_text("dist/\nnode_modules/\n*.log\n.claude/settings.local.json\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "ignore")
+    git(repo, "push", "-q", "origin", "main")
+    tree = worktree.ensure(repo, "busy")
+    commit_in(tree, "work.txt")  # 没合并：worktree 本身留着
+    for name in ("dist", "node_modules/pkg"):
+        (tree / name).mkdir(parents=True)
+        (tree / name / "file.js").write_text("x")
+    (tree / "debug.log").write_text("log")
+    (tree / ".claude").mkdir()
+    (tree / ".claude" / "settings.local.json").write_text("{}")
+    fresh = worktree.ensure(repo, "fresh-busy")
+    commit_in(fresh, "work.txt")
+    (fresh / "dist").mkdir()
+    old = make_idle(tree)
+    worktree.refresh(repo)
+    assert tree.exists() and (tree / "work.txt").exists()
+    assert not (tree / "dist").exists() and not (tree / "node_modules").exists()
+    # 被忽略的单个文件与 Agent 配置不动；闲置计时不因清理清零。
+    assert (tree / "debug.log").exists() and (tree / ".claude" / "settings.local.json").exists()
+    assert abs(tree.stat().st_mtime - old) < 1
+    # 没闲置够的不动。
+    assert (fresh / "dist").exists()
+
+
 async def test_daemon_rewrites_working_dir_only_for_dev_mode(tmp_path, repo, monkeypatch):
     import runtime_daemon.daemon as module
 
