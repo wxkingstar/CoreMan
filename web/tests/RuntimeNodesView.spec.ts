@@ -1,4 +1,4 @@
-import { flushPromises, mount } from '@vue/test-utils'
+import { DOMWrapper, flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, expect, it, vi } from 'vitest'
@@ -9,7 +9,7 @@ import { runtimeNodes } from '@/api/runtimeNodes'
 
 it('submits a changed project root and explains acknowledgement', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   expect(wrapper.find('[data-test="runtime-root"]').exists()).toBe(true)
   const vm = wrapper.vm as unknown as { editForm: { workspace_root: string }; saveEdit: () => Promise<void> }
   vm.editForm.workspace_root = '/home/ai/new'
@@ -27,6 +27,17 @@ vi.mock('@/api/runtimeNodes', () => ({ runtimeNodes: {
 vi.mock('@/api/admin', () => ({ relays: { probe: vi.fn() }, teams: { list: vi.fn().mockResolvedValue([{ id: 'team1', slug: 'dev', name_zh: '研发', name_ja: null, name_en: null }]) }, catalog: { list: vi.fn().mockResolvedValue([]) } }))
 type EditVm = { editForm: { name: string; team_id: string | null }; editDialog: boolean; saveEdit: () => Promise<void> }
 beforeEach(() => { setActivePinia(createPinia()); vi.clearAllMocks() })
+/** 操作都在「更多」菜单里，菜单挂在 body 上：点开第一行的菜单，再到 body 里找菜单项；没有该项时返回 null。 */
+async function menuItem(wrapper: VueWrapper, test: string) {
+  await wrapper.get('[data-test="runtime-more"]').trigger('click'); await flushPromises()
+  const el = document.body.querySelector(`[data-test="${test}"]`)
+  return el ? new DOMWrapper(el) : null
+}
+async function clickMenu(wrapper: VueWrapper, test: string) {
+  const item = await menuItem(wrapper, test)
+  if (!item) throw new Error(`menu item ${test} not found`)
+  await item.trigger('click'); await flushPromises()
+}
 function mountPage(role: string) {
   useAuthStore().user = { id: 'me', login_name: 'test', display_name: 'Test', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
   return mount(RuntimeNodesView, { global: { plugins: [ElementPlus, i18n] } })
@@ -57,13 +68,12 @@ it('shows one runtime with separate Claude/Codex login states', async () => {
   expect(versions).not.toContain('codex-cli')
   // 人人都能把自己的电脑注册为运行时；别人的节点不能编辑、删除。
   expect(wrapper.find('[data-test="install-runtime"]').exists()).toBe(true)
-  expect(wrapper.find('[data-test="edit-runtime"]').exists()).toBe(false)
-  expect(wrapper.find('[data-test="delete-runtime"]').exists()).toBe(false)
+  expect(wrapper.find('[data-test="runtime-more"]').exists()).toBe(false)
   wrapper.unmount()
 })
 it('edits a runtime name and rejects a blank name', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   const vm = wrapper.vm as unknown as EditVm
   expect(vm.editForm.name).toBe('AI Server')
   vm.editForm.name = '   '
@@ -78,7 +88,7 @@ it('edits a runtime name and rejects a blank name', async () => {
 // 团队决定谁能把 AI 员工建到这台机器上：只提交真正改动的字段，清空即改回公共池。
 it('moves a runtime between a team and the shared pool', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   const vm = wrapper.vm as unknown as EditVm
   expect(vm.editForm.team_id).toBe(null)
   await vm.saveEdit()  // 什么都没改：不发请求，直接关闭。
@@ -89,7 +99,7 @@ it('moves a runtime between a team and the shared pool', async () => {
   expect(runtimeNodes.patch).toHaveBeenCalledWith('node1', { team_id: 'team1' })
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'AI Server', team_id: 'team1', team_name: '研发', visibility: 'all', can_manage: true, capabilities: {}, backends: [] }] as never)
   await (wrapper.vm as unknown as { refresh: (silent?: boolean) => Promise<void> }).refresh(); await flushPromises()
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   expect(vm.editForm.team_id).toBe('team1')
   vm.editForm.team_id = ''  // el-select 清空
   await vm.saveEdit()
@@ -99,7 +109,7 @@ it('moves a runtime between a team and the shared pool', async () => {
 it('keeps the entered name when saving fails', async () => {
   vi.mocked(runtimeNodes.patch).mockRejectedValueOnce(new Error('保存失败'))
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   const vm = wrapper.vm as unknown as EditVm
   vm.editForm.name = '研发 Mac'
   await vm.saveEdit()
@@ -114,16 +124,16 @@ it('blocks deleting a runtime that still has bots and confirms otherwise', async
   const busy = { id: 'node1', name: 'AI Server', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false, capabilities: {}, backends: [backend] }
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([busy] as never)
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="delete-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'delete-runtime')
   expect(confirm).not.toHaveBeenCalled()
   expect(runtimeNodes.remove).not.toHaveBeenCalled()
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...busy, backends: [{ ...backend, bot_count: 0 }] }] as never)
   await (wrapper.vm as unknown as { refresh: (silent?: boolean) => Promise<void> }).refresh(); await flushPromises()
-  await wrapper.get('[data-test="delete-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'delete-runtime')
   expect(String(confirm.mock.calls[0][0])).toContain('「AI Server」')
   expect(runtimeNodes.remove).not.toHaveBeenCalled()
   confirm.mockResolvedValueOnce('confirm' as never)
-  await wrapper.get('[data-test="delete-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'delete-runtime')
   expect(runtimeNodes.remove).toHaveBeenCalledWith('node1')
   confirm.mockRestore()
   wrapper.unmount()
@@ -175,20 +185,20 @@ it('keeps literal pipes out of every translation message', () => {
 it('asks before disabling or draining a runtime and explains the impact', async () => {
   const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="toggle-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'toggle-runtime')
   expect(confirm).toHaveBeenCalledTimes(1)
   const name = (wrapper.vm as unknown as { nodes: { name: string }[] }).nodes[0].name
   expect(String(confirm.mock.calls[0][0])).toContain(`「${name}」`)
   expect(String(confirm.mock.calls[0][0])).toContain('取消')
   expect(runtimeNodes.patch).not.toHaveBeenCalled()
   confirm.mockResolvedValueOnce('confirm' as never)
-  await wrapper.get('[data-test="toggle-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'toggle-runtime')
   expect(runtimeNodes.patch).toHaveBeenCalledWith('node1', { is_active: false })
   confirm.mockRejectedValueOnce('cancel')
-  await wrapper.get('[data-test="drain-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'drain-runtime')
   expect(runtimeNodes.patch).toHaveBeenCalledTimes(1)
   confirm.mockResolvedValueOnce('confirm' as never)
-  await wrapper.get('[data-test="drain-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'drain-runtime')
   expect(runtimeNodes.patch).toHaveBeenLastCalledWith('node1', { draining: true })
   expect(confirm).toHaveBeenCalledTimes(4)
   confirm.mockRestore()
@@ -200,9 +210,9 @@ it('re-enables and resumes a runtime without asking', async () => {
     capabilities: { claude: { installed: true, version: 'v1', login: 'ready' }, codex: { installed: true, version: 'v2', login: 'required' } }, backends: [] }
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([stopped] as never).mockResolvedValueOnce([stopped] as never)
   const wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="toggle-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'toggle-runtime')
   expect(runtimeNodes.patch).toHaveBeenCalledWith('node1', { is_active: true })
-  await wrapper.get('[data-test="drain-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'drain-runtime')
   expect(runtimeNodes.patch).toHaveBeenLastCalledWith('node1', { draining: false })
   expect(confirm).not.toHaveBeenCalled()
   confirm.mockRestore()
@@ -371,7 +381,7 @@ it('marks private runtimes and lets the owner switch visibility', async () => {
   for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
   await flushPromises()
   expect(wrapper.text()).toContain('所有者: 小王')
-  await wrapper.get('[data-test="edit-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'edit-runtime')
   const vm = wrapper.vm as unknown as { editForm: { visibility: string }; saveEdit: () => Promise<void> }
   expect(vm.editForm.visibility).toBe('private')
   vm.editForm.visibility = 'all'
@@ -382,8 +392,8 @@ it('marks private runtimes and lets the owner switch visibility', async () => {
 it('shows seats to platform admins and AI committee, not to leads or members who own a runtime', async () => {
   for (const [role, visible] of [['platform_admin', true], ['ai_committee', true], ['team_lead', false], ['member', false]] as const) {
     const wrapper = mountPage(role); await flushPromises()
-    expect(wrapper.find('[data-test="edit-runtime"]').exists()).toBe(true)
-    expect(wrapper.find('[data-test="runtime-seats"]').exists()).toBe(visible)
+    expect(await menuItem(wrapper, 'edit-runtime')).not.toBeNull()
+    expect(await menuItem(wrapper, 'runtime-seats') !== null).toBe(visible)
     wrapper.unmount()
   }
 })
@@ -406,17 +416,17 @@ it('lets managers evacuate a runtime that has employees and opens the preview fi
   for (const [role, visible] of [['platform_admin', true], ['ai_committee', true], ['team_lead', false], ['member', false]] as const) {
     vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...busy }] as never)
     const wrapper = mountPage(role); await flushPromises()
-    expect(wrapper.find('[data-test="evacuate-runtime"]').exists()).toBe(visible)
+    expect(await menuItem(wrapper, 'evacuate-runtime') !== null).toBe(visible)
     wrapper.unmount()
   }
   // 没有员工绑在上面：不用迁。
   let wrapper = mountPage('platform_admin'); await flushPromises()
-  expect(wrapper.get('[data-test="evacuate-runtime"]').attributes('disabled')).toBeDefined()
+  expect((await menuItem(wrapper, 'evacuate-runtime'))?.attributes('aria-disabled')).toBe('true')
   wrapper.unmount()
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...busy }] as never)
   vi.mocked(runtimeNodes.evacuate).mockClear()
   wrapper = mountPage('platform_admin'); await flushPromises()
-  await wrapper.get('[data-test="evacuate-runtime"]').trigger('click'); await flushPromises()
+  await clickMenu(wrapper, 'evacuate-runtime')
   // 点开只是预览（dry_run），不排任何作业。
   expect(runtimeNodes.evacuate).toHaveBeenCalledTimes(1)
   expect(runtimeNodes.evacuate).toHaveBeenLastCalledWith('node1', { provider: null, cross_backend: false }, true)

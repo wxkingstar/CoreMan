@@ -2,7 +2,7 @@
 import { errorMessage } from '@/utils/errors'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { WarningFilled } from '@element-plus/icons-vue'
+import { MoreFilled, WarningFilled } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { runtimeNodes, type RuntimeNode, type InstallInput, type InstallLink } from '@/api/runtimeNodes'
 import { relays, teams } from '@/api/admin'
@@ -164,6 +164,15 @@ async function remove(node: RuntimeNode) {
     await refresh()
   } catch (error) { ElMessage.error(errorMessage(error)) }
   finally { pendingId.value = '' }
+}
+/** 「更多」菜单的各项。 */
+function onCommand(node: RuntimeNode, cmd: string) {
+  if (cmd === 'edit') openEdit(node)
+  else if (cmd === 'seats') seatNodeId.value = node.id
+  else if (cmd === 'evacuate') evacuateNodeId.value = node.id
+  else if (cmd === 'drain') void toggleDrain(node)
+  else if (cmd === 'toggle') void toggleActive(node)
+  else if (cmd === 'delete') void remove(node)
 }
 async function create() {
   if (!form.workspace_root.startsWith('/') || form.workspace_root === '/') {
@@ -535,68 +544,73 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                 </div>
               </template>
             </el-table-column>
+            <!-- 操作都收进「更多」，表格不用横向滚动。 -->
             <el-table-column
               v-if="anyManaged"
-              :label="t('common.actions')"
-              min-width="350"
+              width="64"
+              align="center"
             >
               <template #default="{ row }: { row: RuntimeNode }">
-                <div
+                <el-dropdown
                   v-if="row.can_manage"
-                  class="row-actions"
+                  trigger="click"
+                  placement="bottom-end"
+                  :disabled="pendingId === row.id"
+                  @command="(cmd: string) => onCommand(row, cmd)"
                 >
                   <el-button
                     text
-                    type="primary"
-                    data-test="edit-runtime"
-                    @click="openEdit(row)"
-                  >
-                    {{ t('common.edit') }}
-                  </el-button>
-                  <el-button
-                    v-if="canManage"
-                    text
-                    type="primary"
-                    data-test="runtime-seats"
-                    @click="seatNodeId = row.id"
-                  >
-                    {{ t('runtimeSeats.manage') }}
-                  </el-button>
-                  <el-button
-                    v-if="canManage"
-                    text
-                    type="primary"
-                    :disabled="!boundBots(row)"
-                    data-test="evacuate-runtime"
-                    @click="evacuateNodeId = row.id"
-                  >
-                    {{ t('autoSwitch.evacuate.action') }}
-                  </el-button>
-                  <el-switch
-                    :model-value="row.is_active"
-                    :aria-label="t('runtimeNodes.enable')"
+                    :icon="MoreFilled"
+                    :aria-label="t('runtimeNodes.more')"
                     :loading="pendingId === row.id"
-                    data-test="toggle-runtime"
-                    @change="toggleActive(row)"
+                    data-test="runtime-more"
                   />
-                  <el-button
-                    text
-                    :disabled="pendingId === row.id"
-                    data-test="drain-runtime"
-                    @click="toggleDrain(row)"
-                  >
-                    {{ row.draining ? t('runtimeNodes.resume') : t('runtimeNodes.drain') }}
-                  </el-button>
-                  <el-button
-                    text
-                    type="danger"
-                    :disabled="pendingId === row.id"
-                    data-test="delete-runtime"
-                    @click="remove(row)"
-                  >
-                    {{ t('common.delete') }}
-                  </el-button>
-                </div>
+                  <template #dropdown>
+                    <el-dropdown-menu>
+                      <el-dropdown-item
+                        command="edit"
+                        data-test="edit-runtime"
+                      >
+                        {{ t('common.edit') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="canManage"
+                        command="seats"
+                        data-test="runtime-seats"
+                      >
+                        {{ t('runtimeSeats.manage') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        v-if="canManage"
+                        command="evacuate"
+                        :disabled="!boundBots(row)"
+                        data-test="evacuate-runtime"
+                      >
+                        {{ t('autoSwitch.evacuate.action') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        command="drain"
+                        divided
+                        data-test="drain-runtime"
+                      >
+                        {{ row.draining ? t('runtimeNodes.resume') : t('runtimeNodes.drain') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        command="toggle"
+                        data-test="toggle-runtime"
+                      >
+                        {{ row.is_active ? t('runtimeNodes.disableTitle') : t('runtimeNodes.enable') }}
+                      </el-dropdown-item>
+                      <el-dropdown-item
+                        command="delete"
+                        class="danger-item"
+                        data-test="delete-runtime"
+                      >
+                        {{ t('common.delete') }}
+                      </el-dropdown-item>
+                    </el-dropdown-menu>
+                  </template>
+                </el-dropdown>
               </template>
             </el-table-column>
           </el-table>
@@ -946,6 +960,9 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
     </el-dialog>
   </div>
 </template>
+<style>
+.el-dropdown-menu__item.danger-item:not(.is-disabled) { color: var(--el-color-danger); }
+</style>
 <style scoped>
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
@@ -971,8 +988,6 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
-.row-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; white-space: nowrap; }
-.row-actions .el-button + .el-button { margin-left: 0; }
 .node-detail { padding: 10px 28px 24px; }
 .git-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 1em 0; }
 .git-hosts .el-tag { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
