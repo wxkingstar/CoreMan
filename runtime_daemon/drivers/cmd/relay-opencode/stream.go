@@ -144,9 +144,10 @@ func toolSummary(part *opencodePart) string {
 }
 
 // canRebuildStaleSession reports whether a zero-output resume failed because
-// the bound session is gone. Verified: `opencode run --session <unknown>`
-// exits 1 with empty stdout and "Error: Session not found" on stderr. Any
-// other failure keeps the binding.
+// the bound session is gone. Verified on 1.x: `opencode run --session
+// <unknown>` exits 1 with empty stdout and "Error: Session not found" on
+// stderr (2.x is checked before the run instead, see sessionGone). Any other
+// failure keeps the binding.
 func canRebuildStaleSession(input opencodeInput, rebuildFresh func() opencodeInput, stderr string) bool {
 	if !input.IsResume || rebuildFresh == nil {
 		return false
@@ -261,6 +262,11 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 		}
 	}
 
+	rebuilt := false
+	if input.Gone && rebuildFresh != nil {
+		rebuilt = true
+		input = rebuildFresh()
+	}
 	run, err := launchOpencode(input, workingDir, envVars)
 	if err != nil {
 		if sseOpen {
@@ -284,7 +290,7 @@ func handleStreamResponse(w http.ResponseWriter, r *http.Request, input opencode
 	var apiErr string
 	var apiTimer <-chan time.Time
 	var firstLine string
-	haveFirst, rebuilt := false, false
+	haveFirst := false
 probe:
 	for {
 		select {
@@ -306,6 +312,17 @@ probe:
 			return
 		case l, ok := <-run.lines:
 			if ok {
+				if ev, parsed := parseLine(l, envVars); parsed && variantRejected(input, ev) {
+					log.Printf("[OPENCODE] %s; running on the model's default variant session_id=%s", ev.Error.message(), sessionID)
+					for range run.lines {
+					}
+					input = input.withoutVariant()
+					if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+						emitFailure(w, flusher, chatID, created, model, err.Error())
+						return
+					}
+					continue
+				}
 				// The fork has copied its source by its first event.
 				if gate != nil {
 					gate.done()
@@ -492,6 +509,11 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 			return
 		}
 	}
+	rebuilt := false
+	if input.Gone && rebuildFresh != nil {
+		rebuilt = true
+		input = rebuildFresh()
+	}
 	run, err := launchOpencode(input, workingDir, envVars)
 	if err != nil {
 		openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
@@ -503,9 +525,8 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 
 	t := &turn{sessionID: sessionID}
 	var text strings.Builder
-	rebuilt := false
 	for {
-		sawEvent := false
+		sawEvent, retry := false, false
 		var apiErr string
 		var apiTimer <-chan time.Time
 	read:
@@ -527,6 +548,13 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 				if !ok {
 					continue
 				}
+				if !sawEvent && variantRejected(input, ev) {
+					log.Printf("[OPENCODE] %s; running on the model's default variant session_id=%s", ev.Error.message(), sessionID)
+					for range run.lines {
+					}
+					retry = true
+					break read
+				}
 				sawEvent = true
 				apiErr, apiTimer = "", nil
 				t.observe(ev)
@@ -534,6 +562,15 @@ func handleNonStreamResponse(w http.ResponseWriter, r *http.Request, input openc
 					text.WriteString(ev.Part.Text)
 				}
 			}
+		}
+		if retry {
+			input = input.withoutVariant()
+			if run, err = launchOpencode(input, workingDir, envVars); err != nil {
+				openai.WriteError(w, http.StatusInternalServerError, "server_error", err.Error())
+				return
+			}
+			current.Store(run.cmd)
+			continue
 		}
 		if sawEvent || t.failed {
 			break

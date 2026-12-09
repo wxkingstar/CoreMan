@@ -95,7 +95,9 @@ class MCPLogins:
         if self.provider == "opencode":
             # 服务经 OPENCODE_CONFIG_CONTENT 登记（见 cli_env），与驱动挂载时同名同地址。
             verb = {"login": "auth", "logout": "logout"}[action]
-            return ["opencode", "mcp", verb, cli_name("opencode", name)]
+            from .seats import opencode_command
+
+            return opencode_command("mcp", verb, cli_name("opencode", name))
         if self.provider == "codex":
             server = cli_name("codex", name)
             return [

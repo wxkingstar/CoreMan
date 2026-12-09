@@ -12,7 +12,7 @@ import (
 // A Feishu topic that continues the group's main session starts as a fork of
 // it: `run --session <src> --fork` continues a copy, and its events carry the
 // new opencode session, which the turn binds to this session (verified on
-// opencode 1.19.5). The copy is taken when the run starts and cannot stop at an
+// opencode 1.19.5 and 2.4.0). The copy is taken when the run starts and cannot stop at an
 // earlier message, and a fork taken while the source is mid-turn carries that
 // turn half done (the model reads it as interrupted). So the fork waits until
 // the source is idle and holds it until the copy has been taken.
@@ -69,7 +69,9 @@ func forkedInput(req *openai.ChatCompletionRequest, model, uploadDir, systemFile
 		return opencodeInput{}, false
 	}
 	src := bindings.Get(req.ForkSessionID)
-	if src == "" {
+	if src == "" || sessionGone(src) {
+		// 2.x would fork an empty session created under the missing ID; the
+		// turn starts fresh with the platform's continuation instead.
 		return opencodeInput{}, false
 	}
 	gate := &forkGate{src: req.ForkSessionID}

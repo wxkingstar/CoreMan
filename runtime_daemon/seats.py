@@ -4,9 +4,10 @@
 一个配置目录，经 `CLAUDE_CONFIG_DIR` / `CODEX_HOME` 交给 CLI。凭据与账号状态各席位分开，会话、
 插件、技能、设置等用软链指回默认席位，换席位后员工的会话照常续上。
 
-OpenCode 的凭据在数据目录（`$XDG_DATA_HOME/opencode/auth.json`），整台节点改 XDG_DATA_HOME 会连带
-别的程序，所以席位目录放在 `OPENCODE_SEAT_HOME`，只在运行 opencode 时换成它的 XDG_DATA_HOME
-（`cli_env`，驱动里同样处理）；会话库用 OPENCODE_DB 固定在默认位置，各席位共用。
+OpenCode 席位的 Key 存在席位目录的 `opencode/auth.json`，席位目录放在 `OPENCODE_SEAT_HOME`。1.x 从
+数据目录（`$XDG_DATA_HOME/opencode/auth.json`）读凭据，整台节点改 XDG_DATA_HOME 会连带别的程序，
+所以只在运行 opencode 时换成席位目录（`cli_env`，驱动里同样处理），会话库用 OPENCODE_DB 固定在默认
+位置，各席位共用。2.x 把凭据存进会话库，由驱动把当前席位的 Key 导入库里并设为当前凭据。
 
 Antigravity 的 CLI 没有换配置目录的办法，登录令牌是 HOME 下的一个文件
 （`~/.gemini/antigravity-cli/antigravity-oauth-token`，实测 1.5.19）。当前席位的令牌放在这个
@@ -95,20 +96,66 @@ def opencode_data_home(env: dict) -> Path:
     return Path(base) if base else Path(env.get("HOME") or Path.home()) / ".local/share"
 
 
+# OpenCode 2.x 仍叫 `opencode`，但命令与数据布局变了（实测 2.4.0）：凭据存进 opencode.db，
+# 数据目录里的旧 auth.json 会被复制进库；不加 --standalone 时命令会连到（必要时拉起）常驻的
+# 后台服务；会话的导出导入挪到 `session export/import`。节点在升级 CLI 之前仍可能是 1.x，两代都认。
+OPENCODE_GENERATION_TTL = 300.0
+_opencode_generation = {"value": 0, "at": 0.0}
+_opencode_generation_lock = threading.Lock()
+
+
+def opencode_generation() -> int:
+    """装着的 OpenCode CLI 的大版本：1 或 2（更新的也算 2）。
+
+    读不到时沿用上次的结果，从没读到过算 2（按新版写的命令跑，CLI 不在时命令自己会失败）；
+    结果缓存 5 分钟，节点升级 CLI 后自动跟上。"""
+    with _opencode_generation_lock:
+        cached = _opencode_generation["value"]
+        if cached and time.monotonic() - _opencode_generation["at"] < OPENCODE_GENERATION_TTL:
+            return cached
+        try:
+            out = subprocess.run(
+                ["opencode", "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            out = ""
+        match = re.search(r"(\d+)\.\d+", out)
+        if not match:
+            return cached or 2
+        value = 1 if match.group(1) == "1" else 2
+        _opencode_generation.update(value=value, at=time.monotonic())
+        return value
+
+
+def opencode_command(*args: str) -> list[str]:
+    """守护进程自己跑的 opencode 维护命令：2.x 起一个私有服务（--standalone），不去碰常驻服务。"""
+    return ["opencode", *args, *(["--standalone"] if opencode_generation() >= 2 else [])]
+
+
 def cli_env(env: dict[str, str]) -> dict[str, str]:
-    """运行 opencode 的环境：席位目录换成它的 XDG_DATA_HOME，会话库仍用默认位置。"""
+    """运行 opencode 的环境。
+
+    1.x：席位目录换成它的 XDG_DATA_HOME，会话库仍用默认位置。2.x：数据目录不动（换成席位目录
+    会把席位的 auth.json 复制进共用的库），席位的 Key 由驱动导入库里并设为当前凭据。"""
     seat = env.get(SEAT_HOME_ENV)
     if not seat:
         return env
     out = {k: v for k, v in env.items() if k != SEAT_HOME_ENV}
+    if opencode_generation() >= 2:
+        return out
     out["OPENCODE_DB"] = str(opencode_data_home(env) / "opencode/opencode.db")
     out["XDG_DATA_HOME"] = seat
     return out
 
 
 def opencode_auth_file(env: dict) -> Path:
-    """该环境（席位）下 OpenCode 的 auth.json。"""
-    return Path(cli_env(env).get("XDG_DATA_HOME") or opencode_data_home(env)) / "opencode/auth.json"
+    """该环境（席位）下 OpenCode Go 的 Key 所在的 auth.json：席位目录，默认席位是默认数据目录。"""
+    seat = env.get(SEAT_HOME_ENV)
+    return Path(seat or opencode_data_home(env)) / "opencode/auth.json"
 
 
 def save_opencode_key(env: dict, key: str) -> None:

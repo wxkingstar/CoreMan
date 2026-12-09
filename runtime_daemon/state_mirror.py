@@ -1226,28 +1226,32 @@ OPENCODE_MISSING_EXIT = 1
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
-def missing_session(returncode: int, out: bytes, err: bytes) -> bool:
+def missing_session(returncode: int, out: bytes, err: bytes, session: str = "") -> bool:
     """`opencode export` 的结果是不是确切的「没有这个会话」：退出码 1、stdout 为空、stderr
-    （去掉颜色后）只有那一行。"""
+    （去掉颜色后）只有那一行——1.x 是「Error: Session not found」，2.x 的 `session export` 是
+    「Session not found: <会话 ID>」（实测 2.4.0）。"""
     if returncode != OPENCODE_MISSING_EXIT or out.strip():
         return False
     text = ANSI.sub("", err.decode(errors="replace"))
     lines = [line.strip() for line in text.splitlines() if line.strip()]
-    return lines == [OPENCODE_MISSING]
+    return lines == [OPENCODE_MISSING] or (
+        bool(session) and lines == [f"Session not found: {session}"]
+    )
 
 
 def opencode_known(agent, session: str) -> bool | None:
     """本机 OpenCode 的数据库里有没有这个会话：跑一次 `opencode export`（输出落到守护进程的私有
     临时目录，只读开头几 KB）。有为 True，确切报找不到（见 missing_session）为 False，
     其余（超时、别的错误、措辞不同）为 None。"""
-    from .seats import cli_env
+    from .seats import cli_env, opencode_command, opencode_generation
 
+    command = ["session", "export"] if opencode_generation() >= 2 else ["export"]
     folder = tempfile.mkdtemp(prefix="coreman-probe-", dir=export_base(agent))
     try:
         out_path, err_path = Path(folder) / "out", Path(folder) / "err"
         with out_path.open("wb") as out, err_path.open("wb") as err:
             result = subprocess.run(
-                ["opencode", "export", session],
+                opencode_command(*command, session),
                 cwd=agent.home,
                 env=cli_env(dict(os.environ)),
                 stdin=subprocess.DEVNULL,
@@ -1260,7 +1264,7 @@ def opencode_known(agent, session: str) -> bool | None:
             said = err.read(4097)
         if result.returncode == 0 and head.lstrip().startswith(b"{"):
             return True
-        if len(said) <= 4096 and missing_session(result.returncode, head, said):
+        if len(said) <= 4096 and missing_session(result.returncode, head, said, session):
             return False
         return None
     except (OSError, subprocess.SubprocessError):

@@ -336,6 +336,18 @@ def _isolate_network_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _opencode_cli_generation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """节点守护进程按 `opencode --version` 选命令：测试默认当作 1.x，不去跑（或往假 CLI 里记）这次
+    探测；测 2.x 的用例自己改 `seats._opencode_generation`。"""
+    import math
+
+    from runtime_daemon import seats
+
+    monkeypatch.setitem(seats._opencode_generation, "value", 1)
+    monkeypatch.setitem(seats._opencode_generation, "at", math.inf)
+
+
+@pytest.fixture(autouse=True)
 def _no_feishu_scope_check(monkeypatch: pytest.MonkeyPatch) -> None:
     """管理员私聊时会顺带问飞书应用缺不缺权限：默认当作查不到，不打真实网络。"""
     from coreman.core.feishu_apps import scope_prompt

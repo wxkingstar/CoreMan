@@ -129,8 +129,8 @@ func TestCarriedSessionImportedOnceBeforeResume(t *testing.T) {
 	if err := os.WriteFile(carried, []byte(`{"info":{}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	importCarried(session, "")
-	importCarried(session, "")
+	importCarried(session, "", "")
+	importCarried(session, "", "")
 	calls, _ := os.ReadFile(filepath.Join(dir, "calls.txt"))
 	if strings.TrimSpace(string(calls)) != "import "+carried {
 		t.Fatalf("calls=%q", calls)

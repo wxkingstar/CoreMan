@@ -497,18 +497,20 @@ class Agent:
 
     def opencode_export(self, sid: str, dest: Path | None = None, timeout: float = 120) -> bool:
         """把 relay 会话绑定的 OpenCode 会话导出到 <会话>/opencode_import.json；目标节点的驱动
-        下一轮续聊前导入（实测 opencode import 保留会话 ID，已有同 ID 会话时合并不丢消息）。
+        下一轮续聊前导入（实测 opencode import 保留会话 ID；1.x 已有同 ID 会话时合并不丢消息，
+        2.x 跳过，驱动先删本机旧副本再导入）。
 
         给了 dest 就导出到那里：会话状态镜像用，不落在驱动的会话目录里，免得驱动下一轮白导入一次。
         """
         session = self.opencode_session(sid)
         if session is None or self.sessions_dir is None:
             return False
-        from .seats import cli_env
+        from .seats import cli_env, opencode_command, opencode_generation
 
+        command = ["session", "export"] if opencode_generation() >= 2 else ["export"]
         try:
             result = subprocess.run(
-                ["opencode", "export", session],
+                opencode_command(*command, session),
                 cwd=self.home,
                 env=cli_env(dict(os.environ)),
                 stdin=subprocess.DEVNULL,
@@ -1177,9 +1179,11 @@ class Agent:
         raise OperationError("当前环境不支持 Claude 额度采集")
 
     def probe_rate_limits(self) -> None:
-        read_limits = {"codex": self.codex_limits, "antigravity": self.antigravity_limits}.get(
-            self.provider, self.claude_limits
-        )
+        read_limits = {
+            "codex": self.codex_limits,
+            "antigravity": self.antigravity_limits,
+            "opencode": self.opencode_limits,
+        }.get(self.provider, self.claude_limits)
         self._probe_rate_limits({}, read_limits)
 
     def _probe_rate_limits(
@@ -1196,15 +1200,6 @@ class Agent:
             self.report("relay/rate-limits", {"rate_limits": {**context, **limits}})
             return True
 
-        if self.provider == "opencode":
-            publish(
-                {
-                    "source": "probe",
-                    "read_status": "unsupported",
-                    "error_code": "provider_quota_not_integrated",
-                }
-            )
-            return
         try:
             limits = read_limits()
         except OperationError:
@@ -1215,7 +1210,7 @@ class Agent:
             return
         if not isinstance(limits, dict):
             raise OperationError("额度数据格式不正确")
-        if self.provider in ("codex", "antigravity"):
+        if self.provider in ("codex", "antigravity", "opencode"):
             publish({**limits, "source": "probe"})
             return
         cursor = (generation, limits.get("observed_at"))
@@ -1237,6 +1232,12 @@ class Agent:
         """空闲兜底检查顺带读取额度；调度器用真实会话观测时间决定是否跳过。"""
         self.health_check()
         self.probe_rate_limits()
+
+    def opencode_limits(self, env: dict[str, str] | None = None) -> dict:
+        """OpenCode Go 的额度：用席位的 API Key 问官方用量接口（见 opencode_usage）。"""
+        from .opencode_usage import opencode_go_limits
+
+        return opencode_go_limits(dict(os.environ if env is None else env))
 
     def antigravity_limits(self) -> dict:
         login, data = antigravity_usage(max_age=60)
@@ -1474,7 +1475,10 @@ class Agent:
             while not self.stop.is_set():
                 now = time.monotonic()
                 # Claude 的额度由 check_claude 随健康检查上报。
-                if self.provider in ("codex", "antigravity") and now - last_quota >= 3600:
+                if (
+                    self.provider in ("codex", "antigravity", "opencode")
+                    and now - last_quota >= 3600
+                ):
                     self.start_background("probe-rate-limits", self.probe_rate_limits)
                     last_quota = now
                 if (
