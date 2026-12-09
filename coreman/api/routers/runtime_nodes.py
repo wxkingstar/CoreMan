@@ -48,6 +48,7 @@ from coreman.core.runtime_nodes.common import (
     MAX_CA_PEM_BYTES,
     absolute_root,
     install_root,
+    ipv4_only,
     token_digest,
     validate_ca_pem,
 )
@@ -346,7 +347,7 @@ async def list_nodes(
                 "name": n.name,
                 "hostname": n.hostname,
                 "username": n.username,
-                "ip": str(n.ip) if n.ip else None,
+                "ip": ipv4_only(n.ip),
                 "platform": n.platform,
                 "architecture": n.architecture,
                 "environment": n.environment,
