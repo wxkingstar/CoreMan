@@ -281,3 +281,73 @@ async def test_cli_filters_by_until_and_trigger_and_shows_the_gates(
         "依赖目录跟着走": "关",
         "跨底座接续摘要": "未配置",
     }
+
+
+async def test_pending_lists_switch_jobs_without_a_conclusion_yet(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import Task
+
+    bot, relay, _ = await seed_bot(db_session)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    target = Candidate(
+        tier=2,
+        kind="relay",
+        node_id=node.id,
+        node_name=node.name,
+        provider="claude",
+        relay_id=relay.id,
+        seat_id=None,
+        account="b@example.com",
+        capacity="ok",
+        used=10.0,
+        lossy=True,
+        needs_probe=False,
+    )
+    queued_at = datetime.now(UTC) - timedelta(minutes=5)
+
+    def job(status: str, *, auto: bool = True) -> Task:
+        payload: dict[str, object] = {
+            "origin": "auto" if auto else "admin",
+            "target_relay_server_id": str(relay.id),
+        }
+        if auto:
+            payload["auto"] = {
+                "trigger": "limit_hit",
+                "origin": {"relay_id": str(relay.id), "seat_id": "default", "account": "a@x.com"},
+                "hit": True,
+                "candidate": target.as_json(),
+                "candidates": 3,
+                "at": queued_at.isoformat(),
+            }
+        return Task(bot_id=bot.id, kind="relay_switch", payload=payload, status=status)
+
+    db_session.add_all([job("queued"), job("running"), job("succeeded"), job("queued", auto=False)])
+    await db_session.commit()
+
+    await login_as(client, db_session, role="member", login_name="bob")
+    assert (await client.get(f"{URL}/pending")).status_code == 403
+    await login_as(client, db_session, role="ai_committee", login_name="amy")
+    r = await client.get(f"{URL}/pending")
+    assert r.status_code == 200, r.text
+    items = r.json()["data"]["items"]
+    # 已结束的、管理台手动切换的（不进记录）都不列。
+    assert [i["state"] for i in items] == ["queued", "running"]
+    first = items[0]
+    assert (first["bot_name"], first["trigger"], first["queued_at"]) == (
+        "销售",
+        "limit_hit",
+        queued_at.isoformat(),
+    )
+    assert (first["from_runtime"], first["from_seat_id"], first["from_account"]) == (
+        "node-1 / claude",
+        "default",
+        "a@x.com",
+    )
+    assert (first["tier"], first["kind"], first["target_runtime"], first["lossy"]) == (
+        2,
+        "relay",
+        "node-1 / claude",
+        True,
+    )

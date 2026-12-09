@@ -3,7 +3,7 @@ import LoadState from '@/components/LoadState.vue'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { bots as botsApi } from '@/api/admin'
-import { autoSwitch, type AutoSwitchCandidate, type AutoSwitchEvent, type AutoSwitchGates } from '@/api/autoSwitch'
+import { autoSwitch, type AutoSwitchCandidate, type AutoSwitchEvent, type AutoSwitchGates, type AutoSwitchPending } from '@/api/autoSwitch'
 import type { BotOut } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { formatDateTime } from '@/utils/format'
@@ -34,6 +34,8 @@ const paged = usePaged<AutoSwitchEvent, Filters>((q) => autoSwitch.list(clean(q)
   until: null,
 })
 const gates = ref<AutoSwitchGates | null>(null)
+/** 排队中的切换：作业还没结束，下面的记录里还没有它。null 表示没取到（不显示这一栏）。 */
+const pending = ref<AutoSwitchPending[] | null>(null)
 const botList = ref<BotOut[]>([])
 const modeType = computed(() => ({ on: 'success', observe: 'warning', off: 'info' } as const)[gates.value?.auto_switch_mode ?? 'observe'])
 const filtered = computed(() => Object.values(paged.filters).some(v => v !== '' && v !== null))
@@ -72,10 +74,11 @@ function outcomeType(outcome: string | undefined) {
 function side(runtime: string | null | undefined, seat: string | null | undefined, account: string | null | undefined): string {
   return [runtime, seat ? t('autoSwitch.seat', { id: seat }) : '', account].filter(Boolean).join(' · ') || '—'
 }
-function sourceOf(row: AutoSwitchEvent): string {
+type Sides = Pick<AutoSwitchEvent, 'from_runtime' | 'from_seat_id' | 'from_account' | 'tier' | 'kind' | 'target_runtime' | 'target_seat_id' | 'target_account'>
+function sourceOf(row: Sides): string {
   return side(row.from_runtime, row.from_seat_id, row.from_account)
 }
-function targetOf(row: AutoSwitchEvent): string {
+function targetOf(row: Sides): string {
   if (row.tier == null) return t('autoSwitch.noTarget')
   return side(row.target_runtime, row.kind === 'seat' ? row.target_seat_id : null, row.target_account)
 }
@@ -104,14 +107,19 @@ function capacityLabel(c: AutoSwitchCandidate): string {
   return c.used == null ? label : `${label} · ${Math.round(c.used)}%`
 }
 
+async function loadPending() {
+  try { pending.value = (await autoSwitch.pending()).items } catch { /* 这一栏不显示，不影响记录 */ }
+}
 function search() {
   paged.page.value = 1
   paged.load()
+  loadPending()
 }
 function resetFilters() {
   paged.reset()
   range.value = null
   paged.load()
+  loadPending()
 }
 function onPageChange(p: number) {
   paged.page.value = p
@@ -125,6 +133,7 @@ function onSizeChange(size: number) {
 
 onMounted(async () => {
   paged.load()
+  loadPending()
   // 开关与员工下拉各自加载：哪个失败都不影响列表。
   try { gates.value = await autoSwitch.gates() } catch { /* 顶上那一栏不显示 */ }
   try { botList.value = (await botsApi.list({ scope: 'all', per_page: 200 })).items } catch { /* 仍可不按员工筛选 */ }
@@ -183,6 +192,98 @@ defineExpose({ paged, range })
       </div>
       <p class="muted">
         {{ t('autoSwitch.gatesHint') }}
+      </p>
+    </section>
+
+    <section
+      v-if="pending"
+      class="pending"
+      data-test="auto-switch-pending"
+    >
+      <h3>{{ t('autoSwitch.pending.title') }}<span class="count">{{ pending.length }}</span></h3>
+      <p class="muted">
+        {{ t('autoSwitch.pending.hint') }}
+      </p>
+      <el-table
+        v-if="pending.length"
+        :data="pending"
+        row-key="task_id"
+        size="small"
+      >
+        <el-table-column
+          :label="t('autoSwitch.pending.queuedAt')"
+          width="170"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            {{ row.queued_at ? formatDateTime(row.queued_at) : '—' }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('autoSwitch.bot')"
+          min-width="120"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            {{ row.bot_name || row.bot_id }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('autoSwitch.trigger')"
+          width="110"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            {{ triggerLabel(row.trigger) }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('autoSwitch.tier')"
+          width="130"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            {{ tierLabel(row.tier) }}
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('autoSwitch.fromTo')"
+          min-width="280"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            <div>{{ sourceOf(row) }}</div>
+            <div>→ {{ targetOf(row) }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column
+          :label="t('autoSwitch.outcome')"
+          min-width="200"
+        >
+          <template #default="{ row }: { row: AutoSwitchPending }">
+            <template v-if="row.state">
+              <el-tag
+                :type="row.state === 'running' ? 'primary' : 'warning'"
+                size="small"
+                data-test="pending-state"
+              >
+                {{ t(`autoSwitch.pending.state.${row.state}`) }}
+              </el-tag>
+              <el-tag
+                v-if="row.lossy"
+                size="small"
+                type="warning"
+              >
+                {{ t('autoSwitch.lossy') }}
+              </el-tag>
+              <div class="muted">
+                {{ t(`autoSwitch.pending.stateHint.${row.state}`) }}
+              </div>
+            </template>
+          </template>
+        </el-table-column>
+      </el-table>
+      <p
+        v-else
+        class="muted"
+        data-test="auto-switch-pending-empty"
+      >
+        {{ t('autoSwitch.pending.empty') }}
       </p>
     </section>
 
@@ -446,6 +547,10 @@ defineExpose({ paged, range })
 .gate-mode { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
 .gate-others { display: flex; flex-wrap: wrap; gap: 8px; margin: 10px 0 6px; }
 .gates p { margin: 0; }
+.pending { margin-bottom: 16px; }
+.pending h3 { margin: 0 0 4px; font-size: 15px; }
+.pending .count { margin-left: 6px; color: var(--el-text-color-secondary); font-weight: normal; }
+.pending > p { margin: 0 0 8px; }
 .plan { padding: 4px 12px 8px; }
 .plan table { border-collapse: collapse; font-size: 12px; }
 .plan th, .plan td { padding: 4px 12px 4px 0; text-align: left; vertical-align: top; }

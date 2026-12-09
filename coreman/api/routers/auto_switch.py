@@ -20,7 +20,7 @@ from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
 from coreman.core.bots import auto_switch
 from coreman.core.chat import handoff
-from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, User
+from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, Task, User
 from coreman.core.relay.labels import load_nodes, relay_label
 from coreman.core.settings_store import SettingsStore
 from coreman.core.timeutils import aware_utc
@@ -36,6 +36,8 @@ Trigger = Literal["pre_turn", "limit_hit", "manual_evacuate", "dispatcher_reques
 # 页面上一并显示的另外三个开关（都是 off / on，默认 off）：会话状态镜像、跨存储增量同步、
 # 依赖目录跟着走。它们各自的含义见 docs/features/runtime-auto-switch.md。
 GATE_KEYS = ("session_state_mirror", "workspace_delta_sync", "workspace_env_carry")
+# 排队中的切换最多列这么多条：正常只有几条，迁出整台节点时也就几十条。
+PENDING_LIMIT = 200
 
 
 def event_out(
@@ -109,6 +111,80 @@ async def list_events(
         "code": 0,
         "data": {**page, "items": [event_out(r, bots.get(r.bot_id), labels) for r in rows]},
     }
+
+
+def pending_out(task: Task, bot: Bot | None, labels: dict[uuid.UUID, str]) -> dict[str, Any] | None:
+    """一个还没结束的切换作业：载荷里的 `auto` 与结束时写进记录的是同一份（见 `relay_done`）。"""
+    info: dict[str, Any] = (task.payload or {}).get("auto") or {}
+    source: dict[str, Any] = info.get("origin") or {}
+    candidate: dict[str, Any] = info.get("candidate") or {}
+    try:
+        from_id = uuid.UUID(str(source["relay_id"])) if source.get("relay_id") else None
+        target_id = uuid.UUID(str(task.payload["target_relay_server_id"]))
+    except (KeyError, ValueError):
+        return None
+    return {
+        "task_id": task.id,
+        "bot_id": str(task.bot_id),
+        "bot_key": bot.bot_key if bot else None,
+        "bot_name": bot.name if bot else None,
+        "trigger": info.get("trigger") or "limit_hit",
+        # queued：还在队列里；running：已开始，员工已隔离，在等手上这一轮结束或正在迁移。
+        "state": "queued" if task.status == "queued" else "running",
+        "queued_at": info.get("at"),
+        "started_at": task.started_at.isoformat() if task.started_at else None,
+        "from_runtime": labels.get(from_id) if from_id else None,
+        "from_seat_id": source.get("seat_id"),
+        "from_account": source.get("account"),
+        "tier": candidate.get("tier"),
+        "kind": candidate.get("kind"),
+        "target_runtime": labels.get(target_id),
+        "target_seat_id": candidate.get("seat_id"),
+        "target_account": candidate.get("account"),
+        "lossy": bool(candidate.get("lossy")),
+    }
+
+
+@router.get("/pending")
+async def list_pending(
+    _: User = Depends(_READERS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """排了作业、还没有结论的切换（自动切换、迁出节点、调度员替人换的）。作业结束才写进记录，
+    在那之前只在这里看得到。"""
+    tasks = list(
+        await session.scalars(
+            select(Task)
+            .join(Bot, Bot.id == Task.bot_id)
+            .where(
+                Bot.kind == "standard",
+                Task.kind == "relay_switch",
+                Task.status.in_(("queued", "claimed", "running")),
+                Task.payload.has_key("auto"),
+            )
+            .order_by(Task.id)
+            .limit(PENDING_LIMIT)
+        )
+    )
+    bots = {
+        b.id: b
+        for b in await session.scalars(select(Bot).where(Bot.id.in_({t.bot_id for t in tasks})))
+    }
+    relay_ids: set[uuid.UUID] = set()
+    for t in tasks:
+        for raw in (
+            ((t.payload.get("auto") or {}).get("origin") or {}).get("relay_id"),
+            t.payload.get("target_relay_server_id"),
+        ):
+            try:
+                relay_ids.add(uuid.UUID(str(raw)))
+            except ValueError:
+                pass
+    relays = list(await session.scalars(select(RelayServer).where(RelayServer.id.in_(relay_ids))))
+    nodes = await load_nodes(session, relays)
+    labels = {r.id: relay_label(r, nodes.get(r.runtime_node_id)) for r in relays}
+    items = [pending_out(t, bots.get(t.bot_id), labels) for t in tasks]
+    return {"code": 0, "data": {"items": [i for i in items if i is not None]}}
 
 
 @router.get("/gates")
