@@ -6,6 +6,11 @@ export interface WorkTaskBot { id: string; name: string }
 export interface WorkTaskActor { type: 'human' | 'bot'; id: string; name: string }
 export interface WorkTaskOption { key: string; label: string }
 /** 待选择事项：网页和飞书卡片上是同一份，任一处先回答即生效。 */
+export interface WorkTaskAskItem {
+  key: string; question: string; options: WorkTaskOption[]
+  /** 推荐的选项 key；没有推荐时是空字符串。 */
+  recommended: string
+}
 export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
@@ -39,6 +44,8 @@ export interface WorkTaskAsk {
     report_url?: string
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
+  /** 一次问好几条：每条点一个选项、可写备注，用选项 `items` 一起提交；没有时是空数组。 */
+  items?: WorkTaskAskItem[]
   /** 被问的人自己，或代表人、平台管理员代答。 */
   can_answer: boolean
 }
@@ -196,7 +203,13 @@ export const workTasks = {
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
   start: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start`)),
-  answer: (code: string, body: { ask_id: string; option: string; text?: string }) =>
+  answer: (
+    code: string,
+    body: {
+      ask_id: string; option: string; text?: string
+      picks?: Record<string, string>; notes?: Record<string, string>
+    },
+  ) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/answer`, body)),
   comment: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/comment`, { text })),
   complete: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/complete`, { text })),

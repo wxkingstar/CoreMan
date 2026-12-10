@@ -199,6 +199,48 @@ REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label":
 FORWARD = {"key": "forward", "label": "该问别人"}
 # 这些选项要写一句理由。
 NEEDS_TEXT = {"decline", "reject", OTHER}
+# 一次问好几条待定问题（ask 里有 items）：每条点一个选项、可写备注，一起提交。
+ITEMS = "items"
+ITEMS_OPTION = {"key": ITEMS, "label": "提交逐条答复"}
+ITEMS_MAX = 15
+ITEM_OPTIONS_MAX = 4
+ITEM_NOTE_MAX = 300
+
+
+def items_answer(
+    ask: dict[str, Any], picks: dict[str, str] | None, notes: dict[str, str] | None
+) -> tuple[str, list[dict[str, Any]], int]:
+    """逐条答复：没选的按推荐。返回交回 AI 员工的那段话、每条的结果、没按推荐的条数。"""
+    picks, notes = picks or {}, notes or {}
+    lines: list[str] = []
+    out: list[dict[str, Any]] = []
+    changed = 0
+    for n, item in enumerate(ask.get("items") or [], start=1):
+        labels = {o["key"]: o["label"] for o in item["options"]}
+        chosen = str(picks.get(item["key"]) or item.get("recommended") or "")
+        if chosen not in labels:
+            raise WorkTaskError(422, f"第 {n} 条还没选")
+        note = " ".join(str(notes.get(item["key"]) or "").split())
+        if len(note) > ITEM_NOTE_MAX:
+            raise WorkTaskError(422, f"第 {n} 条的备注最多 {ITEM_NOTE_MAX} 字")
+        recommended = item.get("recommended") or ""
+        if recommended and chosen != recommended:
+            changed += 1
+            mark = f"（没按推荐，推荐是「{labels[recommended]}」）"
+        else:
+            mark = "（推荐）" if recommended else ""
+        lines.append(
+            f"{n}. {item['question']}：{labels[chosen]}{mark}" + (f"；备注：{note}" if note else "")
+        )
+        out.append(
+            {
+                "question": item["question"],
+                "chosen": labels[chosen],
+                "recommended": bool(recommended and chosen == recommended),
+                "note": note,
+            }
+        )
+    return "\n".join(lines), out, changed
 
 
 def make_ask(
@@ -472,8 +514,13 @@ async def answer(
     option: str,
     text: str = "",
     channel: Literal["web", "feishu", "github"] = "web",
+    picks: dict[str, str] | None = None,
+    notes: dict[str, str] | None = None,
 ) -> Answered:
-    """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。"""
+    """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。
+
+    `picks`、`notes`：逐条答复（选项 `ITEMS`）时每条选了哪个、写了什么备注，按条目的 key。
+    """
     ask = row.ask
     if not ask or ask.get("id") != ask_id:
         raise WorkTaskError(409, "这个问题已经回答过了或已经变了，请刷新")
@@ -501,6 +548,11 @@ async def answer(
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
         **({"release": ask["release"]} if ask.get("release") else {}),
     }
+    if option == ITEMS and ask.get("items"):
+        items_text, items, changed = items_answer(ask, picks, notes)
+        detail["items"] = items
+        detail["items_text"] = items_text
+        label = f"逐条答复，{changed} 条没按推荐" if changed else "逐条答复，都按推荐"
     who = name_of(user)
     if on_behalf:
         # 写明替谁答：只写「代答」时，交回 AI 员工和群里的结果都只看得到被问的人，会当成他本人定的。

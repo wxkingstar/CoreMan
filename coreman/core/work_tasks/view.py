@@ -123,6 +123,7 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "options": ask["options"],
+        "items": ask.get("items") or [],
         "other": bool(ask.get("other")),
         "needs_text": sorted(service.NEEDS_TEXT),
         "mine": viewer is not None and str(viewer.id) == ask.get("to_user_id"),
