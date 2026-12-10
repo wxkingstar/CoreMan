@@ -15,7 +15,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends python3 python3
 WORKDIR /build
 COPY LICENSE THIRD_PARTY_NOTICES.md ./
 COPY runtime_daemon/ runtime_daemon/
-RUN python3 runtime_daemon/build.py --output /bundles
+# Go 的模块下载与编译缓存放在构建缓存里：改到 runtime_daemon 时不再每次重新下载依赖、
+# 从头交叉编译四个平台。缓存不进镜像层，-trimpath 下产物与不用缓存时一致。
+RUN --mount=type=cache,target=/root/.cache/go-build --mount=type=cache,target=/go/pkg/mod \
+    python3 runtime_daemon/build.py --output /bundles
 
 FROM python:3.12-slim@sha256:78387bc3881b8273120a12ebe6c1ab22b018ccc2c9adf565ae1ac9b536e184ea AS api
 RUN apt-get update && apt-get install -y --no-install-recommends git openssh-client ca-certificates \
