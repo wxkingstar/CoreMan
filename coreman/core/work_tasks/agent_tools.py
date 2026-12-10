@@ -51,6 +51,9 @@ from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
     FORWARD,
+    ITEM_OPTIONS_MAX,
+    ITEMS_MAX,
+    ITEMS_OPTION,
     PLAN_BRIEF_PREFIX,
     SUMMARY_MAX,
     TITLE_MAX,
@@ -77,6 +80,9 @@ QUESTION_MAX = 60
 OPTION_MAX = 20
 OPTIONS_MAX = 4
 WHY_MAX = 40
+# 逐条作答（ask_human 的 items）每条问题、每个选项的字数。
+ITEM_QUESTION_MAX = 80
+ITEM_OPTION_MAX = 40
 # 提问卡上显示的背景：太长的截断，全文在任务页。
 CONTEXT_SHOWN = 300
 LINE_MAX = 80
@@ -250,6 +256,10 @@ DESCRIPTIONS = {
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
         "答复交回你。之后调用 wait_for。"
+        f"一次要定好几件事时用 items（2～{ITEMS_MAX} 条，每条 question ≤{ITEM_QUESTION_MAX} 字、"
+        f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
+        "选项原文），不填 options：他在卡片或网页上逐条点选、写备注，一起提交，没改的按推荐；"
+        "交回你的是逐条结果。不要把编号的问题塞进 context 让他按编号写。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
@@ -475,6 +485,24 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
+            "items": {
+                "type": "array",
+                "maxItems": ITEMS_MAX,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": _STR,
+                        "options": {
+                            "type": "array",
+                            "items": _STR,
+                            "maxItems": ITEM_OPTIONS_MAX,
+                        },
+                        "recommended": _STR,
+                    },
+                    "required": ["question", "options"],
+                    "additionalProperties": False,
+                },
+            },
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -949,6 +977,40 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
     return int(await session.scalar(query) or 0)
 
 
+def _items(raw: Any) -> list[dict[str, Any]]:
+    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选）。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not 2 <= len(raw) <= ITEMS_MAX:
+        raise Invalid(f"items 要 2～{ITEMS_MAX} 条（只有一条就用 question 和 options）")
+    out: list[dict[str, Any]] = []
+    for n, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise Invalid(f"items 第 {n} 条要是对象")
+        question = " ".join(str(item.get("question") or "").split())
+        if not question or len(question) > ITEM_QUESTION_MAX:
+            raise Invalid(f"items 第 {n} 条的 question 要 1～{ITEM_QUESTION_MAX} 字")
+        labels = item.get("options")
+        if not isinstance(labels, list) or not 1 <= len(labels) <= ITEM_OPTIONS_MAX:
+            raise Invalid(f"items 第 {n} 条的 options 要 1～{ITEM_OPTIONS_MAX} 个")
+        options = []
+        for i, label in enumerate(labels):
+            text = " ".join(str(label).split())
+            if not text or len(text) > ITEM_OPTION_MAX:
+                raise Invalid(f"items 第 {n} 条第 {i + 1} 个选项要 1～{ITEM_OPTION_MAX} 字")
+            options.append({"key": chr(ord("a") + i), "label": text})
+        if len({o["label"] for o in options}) != len(options):
+            raise Invalid(f"items 第 {n} 条的选项有重复")
+        wanted = " ".join(str(item.get("recommended") or "").split())
+        recommended = next((o["key"] for o in options if o["label"] == wanted), "")
+        if wanted and not recommended:
+            raise Invalid(f"items 第 {n} 条的 recommended 要和某个选项原文一致")
+        out.append(
+            {"key": f"q{n}", "question": question, "options": options, "recommended": recommended}
+        )
+    return out
+
+
 async def ask_human(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
@@ -968,6 +1030,9 @@ async def ask_human(
         merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
+    items = _items(args.get("items"))
+    if items and (merge or release or args.get("options")):
+        raise Invalid("items 不能和 options、合并卡、发布卡一起用：有 items 时按条给选项")
     raw_options = [] if merge or release else args.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
         raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
@@ -1051,6 +1116,10 @@ async def ask_human(
         # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。
         child.ask["options"] = [dict(ship.RELEASE_APPROVE)]
         child.ask["release"] = release
+    elif items:
+        # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
+        child.ask["items"] = items
+        child.ask["options"] = [dict(ITEMS_OPTION)]
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
@@ -1073,6 +1142,7 @@ async def ask_human(
             "options": options,
             "why": why,
             "context": context,
+            **({"items": items} if items else {}),
             **({"merge": merge} if merge else {}),
             **({"release": release} if release else {}),
         },

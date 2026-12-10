@@ -107,6 +107,9 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
+    if last is not None and last.kind == "answer" and (last.agent_detail or {}).get("items_text"):
+        # 逐条答复：每条选了什么、备注，排成一条一行，不用从 JSON 里拆。
+        lines.append("逐条答复：\n" + str(last.agent_detail["items_text"]))
     if last is not None and last.agent_detail:
         detail = json.dumps(last.agent_detail, ensure_ascii=False)[:DETAIL_LIMIT]
         lines.append(f"细节（{last.kind}）：{detail}")

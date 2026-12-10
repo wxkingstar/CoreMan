@@ -432,6 +432,9 @@ class AnswerIn(BaseModel):
     ask_id: str = Field(max_length=64)
     option: str = Field(max_length=64)
     text: str = Field(default="", max_length=service.ANSWER_MAX)
+    # 逐条答复：条目 key → 选项 key、备注。
+    picks: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
+    notes: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
 
 
 class TextIn(BaseModel):
@@ -587,6 +590,8 @@ async def answer_work_task(
             option=body.option,
             text=body.text,
             channel="web",
+            picks=body.picks,
+            notes=body.notes,
         ),
     )
 

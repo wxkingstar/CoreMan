@@ -36,7 +36,13 @@ from coreman.core.db.models import (
     WorkTaskWatcher,
 )
 from coreman.core.work_tasks import progress
-from coreman.core.work_tasks.service import NEEDS_TEXT, OTHER, clip, name_of
+from coreman.core.work_tasks.service import (
+    ITEM_NOTE_MAX,
+    NEEDS_TEXT,
+    OTHER,
+    clip,
+    name_of,
+)
 
 EVENT_KEY = "work_task_ask"
 # 画在群里进展卡上的问题：按钮的任务 id 是根任务的，按问题编号找到被问的那一件。
@@ -61,6 +67,68 @@ def typed_text(selected: Any) -> str:
         ):
             return str(values[0]) if values else ""
     return ""
+
+
+def _pick_field(row: WorkTask, key: str) -> str:
+    return f"pick_{row.id}_{key}"
+
+
+def _note_field(row: WorkTask, key: str) -> str:
+    return f"note_{row.id}_{key}"
+
+
+def item_values(row: WorkTask, selected: Any) -> tuple[dict[str, str], dict[str, str]]:
+    """逐条作答的表单值：每条选了哪个选项、写了什么备注（按条目 key）。"""
+    picks: dict[str, str] = {}
+    notes: dict[str, str] = {}
+    if not isinstance(selected, dict):
+        return picks, notes
+    for item in (row.ask or {}).get("items") or []:
+        for field, into in (
+            (_pick_field(row, item["key"]), picks),
+            (_note_field(row, item["key"]), notes),
+        ):
+            values = selected.get(field)
+            if isinstance(values, list) and values and str(values[0]).strip():
+                into[item["key"]] = str(values[0])
+    return picks, notes
+
+
+def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。"""
+    elements: list[dict[str, Any]] = []
+    for n, item in enumerate(ask.get("items") or [], start=1):
+        recommended = item.get("recommended") or ""
+        elements.append(
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"{n}. {item['question']}"}}
+        )
+        select: dict[str, Any] = {
+            "tag": "select_static",
+            "name": _pick_field(row, item["key"]),
+            "width": "fill",
+            "placeholder": {"tag": "plain_text", "content": "请选择"},
+            "options": [
+                {
+                    "text": {
+                        "tag": "plain_text",
+                        "content": o["label"] + ("（推荐）" if o["key"] == recommended else ""),
+                    },
+                    "value": o["key"],
+                }
+                for o in item["options"]
+            ],
+        }
+        if recommended:
+            select["initial_option"] = recommended
+        note = {
+            "tag": "input",
+            "name": _note_field(row, item["key"]),
+            "max_length": ITEM_NOTE_MAX,
+            "width": "fill",
+            "placeholder": {"tag": "plain_text", "content": "备注（可选）"},
+        }
+        elements.append(_side_by_side([select, note], weights=[1, 1], narrow="stretch"))
+    return elements
 
 
 def task_url(base_url: str, code: str) -> str:
@@ -198,6 +266,14 @@ def ask_elements(
         },
     }
     body = _option_rows(choices) if choices else []
+    if ask.get("items"):
+        # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
+        entry["placeholder"]["content"] = "补充（可选）"
+        body = [*item_elements(row, ask), entry, *body]
+        if ask.get("other"):
+            body += _option_rows([submit(OTHER, "只回一句话", False)])
+        elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
+        return elements
     if ask.get("other"):
         body.append(_side_by_side([entry, submit(OTHER, "提交", False)], weights=[3, 1]))
     else:

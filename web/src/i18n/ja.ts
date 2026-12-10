@@ -516,7 +516,7 @@ export default {
     source: '発生元', sources: { dispatch: 'ディスパッチャー', web: 'Web', agent: 'AI 社員', api: 'API タスク', collaboration: '協力依頼', chat: '個別チャット' },
     statHandoffs: '平均引き継ぎ回数', statFirstPass: 'AI 社員の一発検収率（{n} 件）', statBySource: '直近 {days} 日・発生元別', statRecords: '自動記録（API タスク・相談。滞留には含めません）', statCreated: '作成', statDone: '完了', statAvgHours: '平均時間（時間）', statBacklog: '滞留（未完了タスク）', statOpen: '未完了', statOverdue: '期限切れ',
     create: '新規タスク', person: '同僚', aiEmployee: 'AI 社員', pickBot: 'AI 社員を選択', pickPerson: '同僚を選択',
-    other: 'その他', onBehalf: '{name} の代わりに回答', reasonRequired: '理由を一言書いてください', addNote: '一言（任意）', submitAnswer: '送信',
+    other: 'その他', onBehalf: '{name} の代わりに回答', reasonRequired: '理由を一言書いてください', addNote: '一言（任意）', submitAnswer: '送信', itemsRecommended: 'おすすめ', itemNote: 'メモ（任意）', itemsExtra: '補足（任意）', itemsSubmit: '回答をまとめて送信', itemsCompact: '全 {n} 件、タスクを開いて一件ずつ回答',
     titlePlaceholder: '動詞から始め、求める結果を書く', oneLine: 'ひとこと説明', oneLinePlaceholder: '人向けの一文、要点だけ',
     manualStartHint: 'あとで始める場合、自動では始まりません。タスクページで「開始」を押すか、Feishu で「做 番号」と伝えるか、定期タスクで受け取らせてください。既定ではあなたが検収します。',
     startNow: 'いま開始', startNowHint: '作成するとすぐ始まります。あなたの立場で作業し、結果はあなたとの Feishu 個別チャットに届きます。まだ個別チャットがない場合、結果はタスクページに残り、検収や回答が必要なときにカードが届きます。既定ではあなたが検収します。',

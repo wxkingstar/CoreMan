@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 待选择事项：一个问题、几个选项按钮，最后固定「其他」。要写理由的选项和「其他」点了先出输入框。
- * 飞书卡片上同时有一份，哪边先回答哪边生效。
+ * 飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
+ * 默认选中推荐的，一起提交。
  */
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -15,8 +16,14 @@ const { t } = useI18n()
 const picked = ref('')
 const text = ref('')
 const busy = ref(false)
+const items = computed(() => props.ask.items ?? [])
+const picks = ref<Record<string, string>>(
+  Object.fromEntries(items.value.map(item => [item.key, item.recommended])),
+)
+const notes = ref<Record<string, string>>({})
 const options = computed(() => [
-  ...props.ask.options,
+  // 逐条作答的提交按钮单独放在条目下面。
+  ...props.ask.options.filter(o => o.key !== 'items'),
   ...(props.ask.other ? [{ key: 'other', label: t('workTasks.other') }] : []),
 ])
 const needsText = computed(() => props.ask.needs_text.includes(picked.value))
@@ -40,6 +47,25 @@ const contextLines = computed(() => {
       return { label, pieces: pieces(line.slice(label.length)) }
     })
 })
+
+async function submitItems(): Promise<void> {
+  busy.value = true
+  try {
+    const detail = await workTasks.answer(props.code, {
+      ask_id: props.ask.id,
+      option: 'items',
+      text: text.value.trim(),
+      picks: picks.value,
+      notes: Object.fromEntries(Object.entries(notes.value).filter(([, v]) => v.trim())),
+    })
+    text.value = ''
+    emit('answered', detail)
+  } catch (e) {
+    ElMessage.error(errorMessage(e))
+  } finally {
+    busy.value = false
+  }
+}
 
 async function submit(option: string): Promise<void> {
   if (props.ask.needs_text.includes(option) && picked.value !== option) {
@@ -170,12 +196,75 @@ async function submit(option: string): Promise<void> {
     >
       {{ t('workTasks.askContext') }}{{ ask.context }}
     </div>
+    <div
+      v-if="items.length && compact"
+      class="muted"
+      data-test="ask-items-compact"
+    >
+      {{ t('workTasks.itemsCompact', { n: items.length }) }}
+    </div>
+    <div
+      v-else-if="items.length"
+      class="task-ask-items"
+      data-test="ask-items"
+    >
+      <div
+        v-for="(item, n) in items"
+        :key="item.key"
+        class="task-ask-item"
+        :data-test="`ask-item-${item.key}`"
+      >
+        <div class="task-ask-item-question">
+          {{ n + 1 }}. {{ item.question }}
+        </div>
+        <el-radio-group
+          v-model="picks[item.key]"
+          size="small"
+        >
+          <el-radio-button
+            v-for="option in item.options"
+            :key="option.key"
+            :value="option.key"
+            :data-test="`ask-item-${item.key}-${option.key}`"
+          >
+            {{ option.key === item.recommended ? `${option.label}（${t('workTasks.itemsRecommended')}）` : option.label }}
+          </el-radio-button>
+        </el-radio-group>
+        <el-input
+          v-model="notes[item.key]"
+          size="small"
+          maxlength="300"
+          :placeholder="t('workTasks.itemNote')"
+          :data-test="`ask-item-${item.key}-note`"
+        />
+      </div>
+      <el-input
+        v-model="text"
+        type="textarea"
+        :autosize="{ minRows: 2, maxRows: 6 }"
+        maxlength="2000"
+        :placeholder="t('workTasks.itemsExtra')"
+        data-test="ask-items-extra"
+      />
+      <div class="task-ask-actions">
+        <el-button
+          size="small"
+          type="primary"
+          :disabled="items.some(item => !picks[item.key])"
+          :loading="busy"
+          data-test="ask-items-submit"
+          @click="submitItems"
+        >
+          {{ t('workTasks.itemsSubmit') }}
+        </el-button>
+      </div>
+    </div>
     <div class="task-ask-options">
       <el-button
         v-for="(option, index) in options"
         :key="option.key"
         size="small"
-        :type="picked === option.key || (!picked && index === 0) ? 'primary' : 'default'"
+        :type="picked === option.key || (!picked && index === 0 && !items.length) ? 'primary' : 'default'"
         :plain="picked !== option.key"
         :loading="busy && picked === option.key"
         :data-test="`ask-option-${option.key}`"
@@ -230,6 +319,9 @@ async function submit(option: string): Promise<void> {
 .task-ask-context strong { font-weight: 600; }
 .task-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-ask-options .el-button + .el-button { margin-left: 0; }
+.task-ask-items { display: flex; flex-direction: column; gap: 10px; }
+.task-ask-item { display: flex; flex-direction: column; gap: 4px; }
+.task-ask-item-question { font-size: 13px; }
 .task-ask-text { display: flex; flex-direction: column; gap: 6px; }
 .task-ask-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .muted { color: var(--el-text-color-secondary); font-size: 12px; font-weight: normal; }

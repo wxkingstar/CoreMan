@@ -514,7 +514,7 @@ export default {
     source: '来源', sources: { dispatch: '群调度', web: '网页', agent: 'AI 员工', api: 'API 任务', collaboration: '求助', chat: '私聊' },
     statHandoffs: '平均交接次数', statFirstPass: 'AI 员工一次验收通过率（共 {n} 件）', statBySource: '近 {days} 天按来源', statRecords: '自动记录（接口任务、求助，不算进积压）', statCreated: '新建', statDone: '完成', statAvgHours: '平均用时（小时）', statBacklog: '积压（进行中的任务）', statOpen: '未结', statOverdue: '已超期',
     create: '新建任务', person: '同事', aiEmployee: 'AI 员工', pickBot: '选择 AI 员工', pickPerson: '选择同事',
-    other: '其他', onBehalf: '代 {name} 回答', reasonRequired: '请写一句理由', addNote: '写一句话（可选）', submitAnswer: '提交',
+    other: '其他', onBehalf: '代 {name} 回答', reasonRequired: '请写一句理由', addNote: '写一句话（可选）', submitAnswer: '提交', itemsRecommended: '推荐', itemNote: '备注（可选）', itemsExtra: '补充（可选）', itemsSubmit: '提交逐条答复', itemsCompact: '共 {n} 条，打开任务逐条作答',
     titlePlaceholder: '动词开头，说清要什么结果', oneLine: '一句话说明', oneLinePlaceholder: '给人看的一句话，直击要害',
     manualStartHint: '先放着，不会自己开始：之后在任务页点「开工」，或在飞书里对它说「做 编号」，也可以给它配定时任务领取。默认由你验收。',
     startNow: '现在开工', startNowHint: '建好就开工：以你的身份做，结果发到你和它的飞书私聊；还没私聊过它的，结果看任务页，要你验收或回答时会发卡片给你。默认由你验收。',

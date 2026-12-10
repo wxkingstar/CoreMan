@@ -1167,3 +1167,97 @@ async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_
     db_session.add(other)
     await db_session.commit()
     assert await due.auto_pass(db_session, now + timedelta(days=30), BASE) == 0
+
+
+async def test_several_open_questions_are_answered_item_by_item(db_session):
+    """一次问好几条：卡上每条一个下拉（默认推荐）和备注框，一起提交；交回的是逐条结果。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {
+            "question": "方案还剩 3 件事请一次定",
+            "context": "背景",
+            "items": [
+                {"question": "提醒天数", "options": ["2 天", "3 天"], "recommended": "2 天"},
+                {
+                    "question": "放在哪个菜单",
+                    "options": ["Sales", "Buyouts"],
+                    "recommended": "Sales",
+                },
+                {"question": "要不要发飞书汇总", "options": ["要", "不要"]},
+            ],
+        },
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    assert [o["key"] for o in child.ask["options"]] == ["items", "forward"]
+    (card,) = await _progress_items(db_session, root)
+    nodes = _walk(card.payload["card"]["body"]["elements"])
+    selects = [n for n in nodes if n.get("tag") == "select_static"]
+    assert [s.get("initial_option") for s in selects] == ["a", "a", None]
+    assert "2 天（推荐）" in json.dumps(selects[0], ensure_ascii=False)
+    await _mark_sent(db_session, card, "om_card")
+    clicked = InboundEvent(
+        bot_id=lead.id,
+        platform="feishu",
+        platform_msg_id="action:evt-items",
+        kind="card_action",
+        chat_type="group",
+        chat_id=GROUP,
+        sender_platform_user_id="ou_alice",
+        payload={},
+        reply_context={"chat_id": GROUP, "message_id": "om_card"},
+    )
+    db_session.add(clicked)
+    await db_session.flush()
+    action = {
+        "task_id": cards.card_task_id(root),
+        "event_key": cards.PROGRESS_EVENT,
+        "level": f"{child.ask['id']}:items",
+        "selected": {
+            # 第 1 条没动（按推荐），第 2 条改了并写了备注，第 3 条没推荐、必须选。
+            f"pick_{child.id}_q1": ["a"],
+            f"pick_{child.id}_q2": ["b"],
+            f"note_{child.id}_q2": ["报价师常用 Buyouts"],
+            f"text_{child.id}": ["其余照做"],
+        },
+    }
+    ctx = SimpleNamespace(public_base_url=BASE)
+    # 第 3 条没选：不算答复，问题还在。
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "needs_text"
+    action["selected"][f"pick_{child.id}_q3"] = ["b"]
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "answered"
+    await db_session.commit()
+    await db_session.refresh(child)
+    assert child.status == "done" and child.ask is None
+    assert child.summary == "逐条答复，1 条没按推荐：其余照做"
+    result = await flow._child_result(db_session, child)
+    assert "1. 提醒天数：2 天（推荐）" in result
+    assert (
+        "2. 放在哪个菜单：Buyouts（没按推荐，推荐是「Sales」）；备注：报价师常用 Buyouts" in result
+    )
+    assert "3. 要不要发飞书汇总：不要" in result
+
+
+async def test_items_are_checked_when_asked(db_session):
+    lead, _, _, root = await _setup(db_session)
+    bad = [
+        {"items": [{"question": "只有一条", "options": ["是"]}]},
+        {
+            "items": [
+                {"question": "一", "options": ["是", "否"], "recommended": "也许"},
+                {"question": "二", "options": ["是"]},
+            ]
+        },
+        {
+            "options": ["都按建议的做"],
+            "items": [{"question": "一", "options": ["是"]}, {"question": "二", "options": ["是"]}],
+        },
+    ]
+    for extra in bad:
+        made = await _tool(
+            db_session, root, lead, "ask_human", {"question": "定", "context": "背景", **extra}
+        )
+        assert made.get("error"), extra

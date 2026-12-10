@@ -95,10 +95,19 @@ async def handle(
     if row is None or user is None or not ask_id or not option:
         return "ignored"
     text = cards.typed_text(action.get("selected"))
+    picks, notes = cards.item_values(row, action.get("selected"))
     before_ask, before_status = row.ask, row.status
     try:
         await execute.answer(
-            session, row, user, ask_id=ask_id, option=option, text=text, channel="feishu"
+            session,
+            row,
+            user,
+            ask_id=ask_id,
+            option=option,
+            text=text,
+            channel="feishu",
+            picks=picks,
+            notes=notes,
         )
     except WorkTaskError as exc:
         if exc.status == 422:
