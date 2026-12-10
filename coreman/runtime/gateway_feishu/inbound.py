@@ -28,6 +28,10 @@ from coreman.core.wecom.messages import (
 _RESOURCE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 # 选择卡片的题目 key 与选项 id（choice_answer、opt_0 这类），都是我们自己生成的短标识。
 _CHOICE_KEY = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+# 任务里「以你的身份操作飞书文档」授权卡：`feishu_access.CARD_PREFIX` + 授权记录的 uuid。
+_WORK_FEISHU_CARD = re.compile(
+    r"personal:work_feishu:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 
 
 _CARD_TEXT_TAGS = {"text", "a", "md", "markdown", "plain_text", "lark_md", "code_block"}
@@ -175,6 +179,7 @@ def _normalize_event(
             and stream_stop.parse_card_task_id(task_id) is None
             and background_runs.parse_card_task_id(task_id) is None
             and parse_member_write(task_id) is None
+            and not _WORK_FEISHU_CARD.fullmatch(task_id)
         ) or not header.get("event_id"):
             return None
         user_id = str(operator.get("user_id") or "")
