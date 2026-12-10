@@ -261,6 +261,28 @@ def test_member_write_confirm_clicks_are_admitted():
         assert normalize_event(_click_event({**value, "task_id": bad}), **KW) is None
 
 
+def test_work_task_feishu_grant_clicks_are_admitted():
+    # 任务里「以你的身份操作飞书文档」授权卡：点「同意」要能到 worker，不能在网关被丢掉。
+    from coreman.core.work_tasks import feishu_access
+
+    grant_id = uuid.uuid4()
+    value = {
+        "task_id": f"{feishu_access.CARD_PREFIX}{grant_id}",
+        "event_key": feishu_access.CARD_EVENT,
+        "level": f"approve:{grant_id}",
+    }
+    message = normalize_event(_click_event(value), **KW)
+    assert message is not None and message.kind == "card_action"
+    assert message.card_action["task_id"] == value["task_id"]
+    assert message.card_action["event_key"] == feishu_access.CARD_EVENT
+    assert message.card_action["level"] == value["level"]
+    for bad in (
+        f"{feishu_access.CARD_PREFIX}not-a-uuid",
+        f"{feishu_access.CARD_PREFIX}{grant_id.hex}",
+    ):
+        assert normalize_event(_click_event({**value, "task_id": bad}), **KW) is None
+
+
 def test_group_observe_admits_unmentioned_group_messages():
     other = copy.deepcopy(RAW)
     other["event"]["message"]["mentions"] = []

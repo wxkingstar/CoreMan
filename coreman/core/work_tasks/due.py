@@ -24,7 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import clock, escape_markdown
-from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
+from coreman.core.db.models import WORK_TASK_OPEN, WorkTask, WorkTaskEvent, WorkTaskRun
 from coreman.core.work_tasks import aftercare, cards, gate, view
 from coreman.core.work_tasks.service import (
     add_event,
@@ -248,6 +248,34 @@ def postpone(row: WorkTask, days: int, now: datetime) -> None:
     row.due_reminded_at = row.overdue_notified_at = None
 
 
+async def _being_answered(
+    session: AsyncSession, row: WorkTask, root: WorkTask | None, now: datetime
+) -> bool:
+    """人在群里接着说了话（调度员把话补充给这件事），或者 AI 员工正在处理：不催。
+
+    人在群里回答，问题要等 AI 员工读完那句话才记为已答；这段时间里催一句，等于刚答完又被问。
+    人说的话没把问题答完的，从他最后说话起再等 `ASK_REMIND_AFTER`。
+    """
+    ids = [row.id] if root is None or root.id == row.id else [row.id, root.id]
+    running = await session.scalar(
+        select(WorkTaskRun.id)
+        .where(WorkTaskRun.work_task_id.in_(ids), WorkTaskRun.status == "running")
+        .limit(1)
+    )
+    if running is not None:
+        return True
+    said = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(
+            WorkTaskEvent.work_task_id.in_(ids),
+            WorkTaskEvent.agent_detail.has_key("note"),
+            WorkTaskEvent.created_at > now - ASK_REMIND_AFTER,
+        )
+        .limit(1)
+    )
+    return said is not None
+
+
 async def remind_asks(session: AsyncSession, now: datetime) -> int:
     """群里的提问卡没人答：在卡片下面 @ 被问的人提醒一次。返回这一轮提醒了几个。"""
     from coreman.core.db.models import OutboxItem
@@ -277,6 +305,8 @@ async def remind_asks(session: AsyncSession, now: datetime) -> int:
         root = await session.get(WorkTask, row.root_id) if row.root_id else None
         if root is not None and (root.status not in WORK_TASK_OPEN or progress.is_paused(root)):
             continue  # 整件事暂停或已结束：问题不用再答，不催
+        if await _being_answered(session, row, root, now):
+            continue
         key = f"work-task:{row.id}:ask:{ask.get('id')}"
         card = await session.scalar(
             select(OutboxItem).where(OutboxItem.dedupe_key == key, OutboxItem.status == "sent")
