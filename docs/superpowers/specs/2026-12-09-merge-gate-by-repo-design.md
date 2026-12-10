@@ -83,8 +83,9 @@ CLI 同步加 `repo-gates list/set/remove`。
 同意（不是代答），平台以他的身份合并、发布；任务的技术负责人不在 `approvers` 里时不能点。
 没登记的仓库照旧。
 
-**没人答时**：现有 10 分钟提醒（`due.py`）对登记了的仓库改成提醒 `approvers` 里的下一位
-（卡片不重发，被提醒的人直接点原卡）。提醒只发一次。
+**没人答时**：现有 10 分钟提醒（`due.py`）@ 卡上问的那位（进展卡写的「请谁确认」就是他），
+不在群里的先由调度员拉进群（卡片不重发，被提醒的人直接点原卡）。提醒只发一次。最初设计成
+提醒 `approvers` 里的下一位，实际用下来催的人和卡上写的人对不上、下一位常常不在群里，已改掉。
 
 **验收门槛**（`delivery.acceptance_gap`）不变：问的人不是需求负责人时，仍然要先有需求方
 验收才能问合并。所以 `external` 仓库的流程是「驱动人验收 → 研发放行」，`internal` 仓库
@@ -105,11 +106,11 @@ ask_human(pr_url | release_repo)
        └─ 登记了 → gate.resolve(root, gate) → 对象
             └─ 建问题、出卡（返回里写明问了谁）
 点同意 → ship.hold：点的人 ∈ {被问的人} ∪ approvers → 现有合并/发布执行
-超时提醒 → 提醒 approvers 里下一位
+超时提醒 → 拉进群（不在群里时）并 @ 卡上问的那位
 ```
 
 新模块 `coreman/core/work_tasks/gate.py`：`lookup(session, repo)`、`resolve(root, gate)`、
-`may_approve(gate, user_id)`、`next_approver(gate, asked)`，纯函数为主，其余模块只调它。
+`may_approve(gate, user_id)`，纯函数为主，其余模块只调它。
 
 ## 异常情况
 
@@ -126,7 +127,7 @@ ask_human(pr_url | release_repo)
 - `ship.hold`：名单里的备份人能点；不在名单的技术负责人被拒；没登记不变。
 - 讨论汇总：确认卡发给需求负责人；需求负责人缺失或等于技术负责人时回落；确认后以需求
   负责人身份推进。
-- 超时提醒轮到下一位。
+- 超时提醒 @ 卡上问的那位，不在群里的先拉进群。
 - 迁移：建表，无存量数据要迁。
 
 ## 上线步骤

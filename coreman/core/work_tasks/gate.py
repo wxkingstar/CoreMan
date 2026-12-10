@@ -2,8 +2,8 @@
 
 合并之前归驱动这件事的人；合并和上线按仓库登记（`repo_gates`）放行：面向外部用户的仓库
 由研发放行，内部系统的仓库由系统负责人放行。名单里任何一位点同意都算数，顺序只决定默认
-先问谁、没人答时提醒谁。没登记的仓库按 `*` 那一条（默认放行人）放行；没有 `*` 时照旧由
-调度员填问谁。
+先问谁；没人答时提醒的也是卡上问的那位。没登记的仓库按 `*` 那一条（默认放行人）放行；
+没有 `*` 时照旧由调度员填问谁。
 
 见 docs/superpowers/specs/2026-12-09-merge-gate-by-repo-design.md。
 """
@@ -104,12 +104,3 @@ def deciders(root: WorkTask | None) -> list[str]:
 def may_decide(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:
     """这张卡是合并之前的问题、他是能拍板的人之一（答的算他自己的份，不算代答）。"""
     return str(user_id) in [str(uid) for uid in (ask or {}).get("deciders") or []]
-
-
-def next_approver(ask: dict[str, Any] | None) -> str | None:
-    """没人答时提醒名单里被问的人的下一位；只有一位、或不是按登记问的卡返回 None。"""
-    names = approvers(ask)
-    asked = str((ask or {}).get("to_user_id") or "")
-    if len(names) < 2 or asked not in names:
-        return None
-    return names[(names.index(asked) + 1) % len(names)]

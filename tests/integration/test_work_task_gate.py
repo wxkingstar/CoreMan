@@ -42,15 +42,6 @@ def test_repo_names_are_normalized():
     assert gate.normalize("not a repo") == ""
 
 
-def test_the_reminder_goes_to_the_next_person_on_the_list():
-    ask = {"to_user_id": "b", "gate": {"approvers": ["a", "b", "c"]}}
-    assert gate.next_approver(ask) == "c"
-    assert gate.next_approver({"to_user_id": "c", "gate": {"approvers": ["a", "b", "c"]}}) == "a"
-    # 只有一位，或不是按登记问的卡：照旧提醒被问的人。
-    assert gate.next_approver({"to_user_id": "a", "gate": {"approvers": ["a"]}}) is None
-    assert gate.next_approver({"to_user_id": "a"}) is None
-
-
 async def test_external_repo_asks_the_tech_owner_and_anyone_listed_can_approve(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
