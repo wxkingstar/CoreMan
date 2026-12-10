@@ -18,6 +18,7 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskRun,
     WorkTaskWatcher,
 )
 from coreman.core.db.session import make_session_factory
@@ -733,6 +734,50 @@ async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
     root.status, root.waiting_on = "cancelled", None
     await db_session.flush()
     assert await due.remind_asks(db_session, later) == 0
+
+
+async def test_a_question_answered_in_the_group_is_not_nudged(db_session):
+    """被问的人在群里 @ 调度员回答了：调度员读完那句话前不催；话没答完的从最后说话起再等。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+    )
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    now = datetime.now(UTC)
+    later = now + due.ASK_REMIND_AFTER + timedelta(seconds=5)
+    # 问完 9 分钟她在群里回了一句，调度员把话补充给这件事。
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=root.id,
+            kind="comment",
+            actor_type="bot",
+            actor_id=str(lead.id),
+            human_text="调度员补充给原执行员工：alice：作废",
+            agent_detail={"note": "alice：作废"},
+            created_at=now + timedelta(minutes=9),
+        )
+    )
+    # 调度员正在处理这句话。
+    run = WorkTaskRun(
+        work_task_id=root.id,
+        bot_id=lead.id,
+        chat_task_id=1,
+        session_key=f"work:{root.code}",
+        trigger="dispatch",
+    )
+    db_session.add(run)
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+    # 处理完了、问题还挂着（她的话没答完）：从她说话起满 10 分钟才提醒。
+    run.status = "waiting"
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+    assert await due.remind_asks(db_session, later + timedelta(minutes=10)) == 1
 
 
 async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
