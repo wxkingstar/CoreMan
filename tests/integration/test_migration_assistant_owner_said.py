@@ -51,7 +51,9 @@ def test_0111_adds_the_kind_and_the_column_and_takes_them_back(migrated_database
     finally:
         command.upgrade(cfg, "head")
         asyncio.run(
-            _execute(migrated_database, ("TRUNCATE bots, users, platform_apps CASCADE", {}))
+            _execute(
+                migrated_database, ("TRUNCATE bots, users, platform_apps, settings CASCADE", {})
+            )
         )
 
 
@@ -65,5 +67,7 @@ def test_0111_downgrade_drops_owner_said_rows_instead_of_failing(migrated_databa
     finally:
         command.upgrade(cfg, "head")
         asyncio.run(
-            _execute(migrated_database, ("TRUNCATE bots, users, platform_apps CASCADE", {}))
+            _execute(
+                migrated_database, ("TRUNCATE bots, users, platform_apps, settings CASCADE", {})
+            )
         )
