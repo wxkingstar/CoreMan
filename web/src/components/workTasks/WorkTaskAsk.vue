@@ -36,6 +36,21 @@ const LABEL = /^([^：:\s/][^：:/]{0,13})[：:](?!\/)/
 function pieces(text: string): Piece[] {
   return text.split(URL).flatMap((s, i) => (!s ? [] : [i % 2 === 1 ? { url: s } : { text: s }]))
 }
+// 发布卡：平台查的这次会一起上线哪些 PR（回滚时是会撤下的）。
+const plan = computed(() => props.compact ? undefined : props.ask.release?.plan)
+const planPrs = computed(() => {
+  const p = plan.value
+  if (!p) return []
+  return (p.rolled_back_count ? p.rolled_back : p.prs) ?? []
+})
+const planHead = computed(() => {
+  const p = plan.value
+  if (!p) return ''
+  if (p.rolled_back_count) return t('workTasks.releasePlanRollback', { n: p.rolled_back_count })
+  if (p.same || !p.count) return t('workTasks.releasePlanNone')
+  return t('workTasks.releasePlanPrs', { n: p.count })
+})
+
 const contextLines = computed(() => {
   if (props.compact || !props.ask.context_full) return []
   return props.ask.context_full
@@ -163,6 +178,45 @@ async function submit(option: string): Promise<void> {
         target="_blank"
         rel="noopener noreferrer"
       >{{ t('workTasks.releaseReport') }}</a>
+      <div
+        v-if="plan"
+        class="task-ask-plan"
+        data-test="ask-release-plan"
+      >
+        <span
+          v-if="plan.error || plan.unknown"
+          class="muted"
+        >{{ t('workTasks.releasePlanUnknown', { reason: plan.error || plan.unknown }) }}</span>
+        <template v-else>
+          <strong>{{ planHead }}</strong>
+          <span
+            v-if="plan.online && plan.target"
+            class="muted"
+          >{{ plan.online }} → {{ plan.target }}</span>
+          <ul v-if="planPrs.length">
+            <li
+              v-for="pr in planPrs"
+              :key="pr.number"
+            >
+              <a
+                v-if="pr.url"
+                :href="pr.url"
+                target="_blank"
+                rel="noopener noreferrer"
+              >#{{ pr.number }}</a>
+              <span v-else>#{{ pr.number }}</span>
+              {{ pr.title }}<span
+                v-if="pr.by"
+                class="muted"
+              >（{{ pr.by }}）</span>
+            </li>
+          </ul>
+          <span
+            v-if="plan.unrecorded"
+            class="muted"
+          >{{ t('workTasks.releasePlanUnrecorded') }}</span>
+        </template>
+      </div>
     </div>
     <div
       v-else-if="contextLines.length"
@@ -313,6 +367,8 @@ async function submit(option: string): Promise<void> {
 .task-ask-question { font-weight: 600; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.task-ask-plan ul { margin: 0; padding-left: 18px; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
 .task-ask-context { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; }
 .task-ask-context p { margin: 0; overflow-wrap: anywhere; }

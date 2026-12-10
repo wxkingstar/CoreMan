@@ -355,9 +355,55 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
         f" → `{release['env']}`{tag}"
     )
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": line}]
+    if release.get("plan"):
+        elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
     return elements
+
+
+# 别人写的文字放进 markdown：去掉会被当成链接、加粗、标签的记号。
+_MARKUP = str.maketrans({"[": "【", "]": "】", "<": "‹", ">": "›", "*": "＊", "`": "ˋ", "_": "＿"})
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.split()).translate(_MARKUP)
+
+
+def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
+    lines = []
+    for pr in prs:
+        # PR 标题是别人写的：去掉 markdown 记号，只当文字显示。
+        title = _plain(str(pr.get("title") or ""))
+        number = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
+        by = f"（{_plain(str(pr['by']))}）" if pr.get("by") else ""
+        lines.append(f"- {number} {title}{by}")
+    if total > len(prs):
+        lines.append(f"- 还有 {total - len(prs)} 个没列出")
+    return lines
+
+
+def plan_text(plan: dict[str, Any]) -> str:
+    """发布卡上「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。"""
+    if plan.get("error"):
+        return f"<font color='grey'>没查到这次会一起上线哪些 PR：{_plain(plan['error'])}</font>"
+    if plan.get("unknown"):
+        return f"<font color='grey'>列不出这次会一起上线哪些 PR：{_plain(plan['unknown'])}</font>"
+    span = ""
+    if plan.get("online") and plan.get("target"):
+        span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
+    lines: list[str] = []
+    if plan.get("rolled_back_count"):
+        lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
+        lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
+    elif plan.get("same") or not plan.get("count"):
+        lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
+    else:
+        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{span}：")
+        lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
+    if plan.get("unrecorded"):
+        lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")
+    return "\n".join(lines)
 
 
 def _option_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:

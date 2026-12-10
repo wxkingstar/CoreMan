@@ -11,6 +11,22 @@ export interface WorkTaskAskItem {
   /** 推荐的选项 key；没有推荐时是空字符串。 */
   recommended: string
 }
+export interface WorkTaskPlanPr { number: number; title: string; url: string; by: string }
+
+export interface WorkTaskReleasePlan {
+  prs?: WorkTaskPlanPr[]
+  count?: number
+  rolled_back?: WorkTaskPlanPr[]
+  rolled_back_count?: number
+  online?: string
+  target?: string
+  /** 拿不到线上版本、或没查成：原因。 */
+  unknown?: string
+  error?: string
+  same?: boolean
+  unrecorded?: boolean
+}
+
 export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
@@ -42,6 +58,8 @@ export interface WorkTaskAsk {
     env: string
     tag?: string
     report_url?: string
+    /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
+    plan?: WorkTaskReleasePlan
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 一次问好几条：每条点一个选项、可写备注，用选项 `items` 一起提交；没有时是空数组。 */

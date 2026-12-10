@@ -69,6 +69,8 @@ class Config:
     merge_args: str = ""
     release_tool: str = ""
     release_args: str = ""
+    plan_tool: str = ""
+    plan_args: str = ""
 
     def tool(self, action: str) -> str:
         if not self.system:
@@ -92,6 +94,8 @@ def config() -> Config:
         merge_args=s.work_task_merge_args,
         release_tool=s.work_task_release_tool.strip(),
         release_args=s.work_task_release_args,
+        plan_tool=s.work_task_release_plan_tool.strip(),
+        plan_args=s.work_task_release_plan_args,
     )
 
 
@@ -127,6 +131,109 @@ def release_links(args: dict[str, Any]) -> dict[str, Any] | None:
         **({"tag": tag} if tag else {}),
         **({"report_url": report[: merge_review.URL_MAX]} if report else {}),
     }
+
+
+# 发布卡上最多列这么多个一起上线的 PR（多出的写总数）。
+PLAN_PRS_MAX = 30
+PLAN_TITLE_MAX = 80
+PLAN_TIMEOUT = 20.0
+
+
+def _plan_prs(raw: Any) -> list[dict[str, Any]]:
+    out = []
+    for pr in raw if isinstance(raw, list) else []:
+        if not isinstance(pr, dict) or not str(pr.get("number") or "").isdigit():
+            continue
+        url = str(pr.get("url") or "")
+        out.append(
+            {
+                "number": int(pr["number"]),
+                "title": clip(" ".join(str(pr.get("title") or "").split()), PLAN_TITLE_MAX),
+                "url": url if url.startswith("https://") else "",
+                "by": clip(str(pr.get("merged_by") or ""), 40),
+            }
+        )
+    return out
+
+
+def _version(raw: Any) -> str:
+    if not isinstance(raw, dict):
+        return ""
+    return clip(str(raw.get("tag") or "") or str(raw.get("sha") or "")[:12], 100)
+
+
+def plan_of(data: dict[str, Any]) -> dict[str, Any]:
+    """发布工具答复的「这次会一起上线哪些 PR」，整理成发布卡上画的样子。"""
+    prs = _plan_prs(data.get("prs"))
+    back = _plan_prs(data.get("rolled_back_prs"))
+    plan: dict[str, Any] = {"prs": prs[:PLAN_PRS_MAX], "count": len(prs)}
+    if back:
+        plan["rolled_back"] = back[:PLAN_PRS_MAX]
+        plan["rolled_back_count"] = len(back)
+    if online := _version(data.get("online")):
+        plan["online"] = online
+    if target := _version(data.get("target")):
+        plan["target"] = target
+    if data.get("online_unknown"):
+        plan["unknown"] = clip(str(data["online_unknown"]), 200)
+    if data.get("same_as_online"):
+        plan["same"] = True
+    if data.get("unrecorded_runs"):
+        plan["unrecorded"] = True
+    return plan
+
+
+async def release_plan(
+    session: AsyncSession,
+    release: dict[str, Any],
+    user: User,
+    bot_id: uuid.UUID | None,
+    issuance: Issuance | None,
+    *,
+    http: httpx.AsyncClient | None = None,
+) -> dict[str, Any] | None:
+    """发布卡发出前查这次会一起上线哪些 PR（以被问的人的身份调只读工具）。
+
+    没配工具返回 None（卡上不列）；查不到返回 {"error": 原因}，卡上照实写列不出来。
+    """
+    cfg = config()
+    if issuance is None or not cfg.system or not cfg.plan_tool:
+        return None
+    got = await _token(
+        session, cfg, cfg.plan_tool, user, name_of(user), "查发布范围", bot_id, issuance
+    )
+    if isinstance(got, str):
+        return {"error": clip(got, 200)}
+    values = {
+        "owner": str(release.get("owner") or ""),
+        "repo": str(release.get("repo") or ""),
+        "env": str(release.get("env") or ""),
+        "tag": str(release.get("tag") or ""),
+    }
+    try:
+        # 问人的这一步在等它：查不动就不等了，卡上写列不出来。
+        client = http or mcp_client.make_http(got[0], timeout=PLAN_TIMEOUT)
+        try:
+            result = await mcp_client.call_tool(
+                got[0], got[1], cfg.plan_tool, render(cfg.plan_args, values), http=client
+            )
+        finally:
+            if http is None:
+                await client.aclose()
+    except mcp_client.McpError as exc:
+        return {"error": clip(exc.reason, 200)}
+    if not result.ok:
+        return {"error": clip(result.text or "工具没说原因", 200)}
+    data = result.data
+    if not data:
+        try:
+            parsed = json.loads(result.text)
+        except ValueError:
+            parsed = None
+        data = parsed if isinstance(parsed, dict) else {}
+    if not data:
+        return {"error": "发布工具没有答复发布范围"}
+    return plan_of(data)
 
 
 # ---- 点了同意 ------------------------------------------------------------------------------
@@ -345,6 +452,41 @@ class _Prepared:
     failed: Outcome | None = None
 
 
+async def _token(
+    session: AsyncSession,
+    cfg: Config,
+    tool: str,
+    user: User | None,
+    who: str,
+    word: str,
+    bot_id: uuid.UUID | None,
+    issuance: Issuance,
+) -> tuple[str, str] | str:
+    """按这个人签发平台合并、发布用的系统的令牌：返回 (MCP 地址, 令牌)，做不了时返回原因。"""
+    system = await session.get(BusinessSystem, cfg.system) if cfg.system else None
+    if not tool or system is None or not system.enabled:
+        return f"平台没配好{word}（系统不存在或已停用），请找管理员"
+    if system.token_delivery != "mcp" or not system.mcp_url:
+        return f"平台{word}用的系统不是 MCP 系统，请找管理员"
+    if user is None or user.status != "active":
+        return f"{who}已停用，平台没法以他的身份{word}"
+    try:
+        subject = await token_subject(session, user)
+        token = await issue_short_token(
+            session,
+            issuance,
+            system,
+            Operator(user=user, subject=subject, bot_id=bot_id),
+            ttl_seconds=TOKEN_TTL,
+            purpose="proxy",
+        )
+    except SubjectUnavailable:
+        return f"{who}没有登记唯一的企业邮箱，平台算不出他的身份，没法替他{word}"
+    except TokenProviderError as exc:
+        return f"没能以{who}的身份签发令牌（{exc.code}），请找管理员"
+    return system.mcp_url, token.value
+
+
 async def _prepare(
     session: AsyncSession, row: WorkTask, cfg: Config, issuance: Issuance
 ) -> _Prepared:
@@ -354,36 +496,13 @@ async def _prepare(
     user = await session.get(User, uuid.UUID(str(waiting.get("user_id"))))
     who = name_of(user) if user else "点同意的人"
     prepared = _Prepared(action, who)
-    word = WORDS[action]
-    system = await session.get(BusinessSystem, cfg.system) if cfg.system else None
-    if not cfg.tool(action) or system is None or not system.enabled:
-        prepared.failed = Outcome(False, f"平台没配好{word}（系统不存在或已停用），请找管理员")
+    got = await _token(
+        session, cfg, cfg.tool(action), user, who, WORDS[action], row.requester_bot_id, issuance
+    )
+    if isinstance(got, str):
+        prepared.failed = Outcome(False, got)
         return prepared
-    if system.token_delivery != "mcp" or not system.mcp_url:
-        prepared.failed = Outcome(False, f"平台{word}用的系统不是 MCP 系统，请找管理员")
-        return prepared
-    if user is None or user.status != "active":
-        prepared.failed = Outcome(False, f"{who}已停用，平台没法以他的身份{word}")
-        return prepared
-    try:
-        subject = await token_subject(session, user)
-        token = await issue_short_token(
-            session,
-            issuance,
-            system,
-            Operator(user=user, subject=subject, bot_id=row.requester_bot_id),
-            ttl_seconds=TOKEN_TTL,
-            purpose="proxy",
-        )
-    except SubjectUnavailable:
-        prepared.failed = Outcome(
-            False, f"{who}没有登记唯一的企业邮箱，平台算不出他的身份，没法替他{word}"
-        )
-        return prepared
-    except TokenProviderError as exc:
-        prepared.failed = Outcome(False, f"没能以{who}的身份签发令牌（{exc.code}），请找管理员")
-        return prepared
-    prepared.url, prepared.token = system.mcp_url, token.value
+    prepared.url, prepared.token = got
     return prepared
 
 

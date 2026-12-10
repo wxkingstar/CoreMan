@@ -189,6 +189,12 @@ class Settings(BaseSettings):
         default='{"repo": "{repo}", "env": "{env}", "tag": "{tag}"}',
         alias="WORK_TASK_RELEASE_ARGS",
     )
+    # 发布卡发出前，经同一个系统的这个只读工具查这次会一起上线哪些 PR，列在卡上（没配不查）。
+    work_task_release_plan_tool: str = Field(default="", alias="WORK_TASK_RELEASE_PLAN_TOOL")
+    work_task_release_plan_args: str = Field(
+        default='{"repo": "{repo}", "env": "{env}", "tag": "{tag}"}',
+        alias="WORK_TASK_RELEASE_PLAN_ARGS",
+    )
     # GitHub webhook（POST /api/github/webhook）的签名密钥：配了才收事件（CI 结果叫醒等它的任务、
     # PR 合并立即记阶段、批准合并、发布结果）；没配时接口关闭，照旧靠上面的令牌轮询。
     github_webhook_secret: SecretStr | None = Field(default=None, alias="GITHUB_WEBHOOK_SECRET")
