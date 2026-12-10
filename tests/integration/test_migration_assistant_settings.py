@@ -78,7 +78,9 @@ def test_0094_backfills_identity_from_the_latest_finished_provisioning(
     finally:
         command.upgrade(cfg, "head")
         asyncio.run(
-            _execute(migrated_database, ("TRUNCATE bots, users, platform_apps CASCADE", {}))
+            _execute(
+                migrated_database, ("TRUNCATE bots, users, platform_apps, settings CASCADE", {})
+            )
         )
     assert rows == [
         (

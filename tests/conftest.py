@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import functools
+import graphlib
+import json
 import os
+import statistics
 from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
 
@@ -16,11 +19,14 @@ from alembic import command
 from alembic.config import Config
 from alembic.script import ScriptDirectory
 from sqlalchemy import create_engine, make_url, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, AsyncSession
 
 from coreman.core.db.session import make_engine, make_session_factory
 
 ROOT = Path(__file__).resolve().parents[1]
+# 每个测试文件在 CI 上的总耗时（秒，各用例 setup+call+teardown 之和），`--shard` 按它分份；
+# 更新方法见 scripts/update-shard-durations.py。
+SHARD_DURATIONS = Path(__file__).with_name("shard_durations.json")
 BUSINESS_TABLES = [
     "work_task_feishu_grants",
     "repo_gates",
@@ -121,6 +127,66 @@ BUSINESS_TABLES = [
     "users",
     "teams",
 ]
+
+
+TRUNCATE_BUSINESS_TABLES = f"TRUNCATE {', '.join(BUSINESS_TABLES)} RESTART IDENTITY CASCADE"
+
+# 清库范围：BUSINESS_TABLES 加上经外键 CASCADE 会被连带截断的表。
+CLEANUP_SCOPE = text(
+    "WITH RECURSIVE scope(oid) AS ("
+    " SELECT c.oid FROM pg_class c"
+    " WHERE c.relnamespace = 'public'::regnamespace AND c.relname = ANY (:tables)"
+    " UNION"
+    " SELECT k.conrelid FROM pg_constraint k JOIN scope ON k.confrelid = scope.oid"
+    " WHERE k.contype = 'f'"
+    ")"
+    " SELECT c.relname, p.relname AS parent, s.relname AS sequence"
+    " FROM scope JOIN pg_class c ON c.oid = scope.oid"
+    " LEFT JOIN pg_constraint k ON k.conrelid = scope.oid AND k.contype = 'f'"
+    "  AND k.confrelid <> scope.oid"
+    " LEFT JOIN pg_class p ON p.oid = k.confrelid"
+    " LEFT JOIN pg_depend d ON d.refobjid = scope.oid AND d.deptype IN ('a', 'i')"
+    "  AND d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass"
+    " LEFT JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'"
+)
+
+_cleanup_sql: dict[str, str] = {}
+
+
+async def cleanup_sql(conn: AsyncConnection, url: str) -> str:
+    """用例结束时清库的语句，结果等同 TRUNCATE_BUSINESS_TABLES。
+
+    `teams`、`users` 被近百张表引用，只要它们有一行，TRUNCATE ... CASCADE 就得给这近百张表
+    全部换新数据文件（每个用例几十毫秒）。这里改成按外键「子表先」逐表 DELETE：空表几乎不花时间；
+    再把这些表自有的、用过的序列拨回起始值，等同 RESTART IDENTITY。表之间有外键环时退回 TRUNCATE。
+    每个库只算一次：用例都在迁移到最新之后的库上结束，表名固定。
+    """
+    if url in _cleanup_sql:
+        return _cleanup_sql[url]
+    rows = (await conn.execute(CLEANUP_SCOPE, {"tables": BUSINESS_TABLES})).all()
+    order = graphlib.TopologicalSorter[str]()
+    sequences: set[str] = set()
+    for table, parent, sequence in rows:
+        order.add(table)
+        if parent is not None:
+            order.add(parent, table)
+        if sequence is not None:
+            sequences.add(sequence)
+    try:
+        tables = list(order.static_order())
+    except graphlib.CycleError:
+        _cleanup_sql[url] = TRUNCATE_BUSINESS_TABLES
+        return TRUNCATE_BUSINESS_TABLES
+    deletes = "".join(f' DELETE FROM "{table}";' for table in tables)
+    names = ", ".join(f"'{name}'" for name in sorted(sequences))
+    _cleanup_sql[url] = (
+        f"DO $cleanup$ BEGIN{deletes}"
+        " PERFORM setval(format('%I', sequencename)::regclass, start_value, false)"
+        " FROM pg_sequences WHERE schemaname = 'public' AND last_value IS NOT NULL"
+        f" AND sequencename = ANY (ARRAY[{names}]::text[]);"
+        " END $cleanup$"
+    )
+    return _cleanup_sql[url]
 
 
 SEED_MODEL_CATALOG = text(
@@ -313,9 +379,7 @@ async def db_engine(migrated_database: str) -> AsyncIterator[AsyncEngine]:
         yield engine
     finally:
         async with engine.begin() as conn:
-            await conn.execute(
-                text(f"TRUNCATE {', '.join(BUSINESS_TABLES)} RESTART IDENTITY CASCADE")
-            )
+            await conn.exec_driver_sql(await cleanup_sql(conn, migrated_database))
             await conn.execute(SEED_MODEL_CATALOG, model_catalog_seed())
         await engine.dispose()
 
@@ -364,25 +428,64 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         "--shard",
         default=None,
         metavar="K/N",
-        help="只跑 N 份里的第 K 份（按收集顺序轮流分配），CI 拆成并行 job 用",
+        help="只跑 N 份里的第 K 份（按 tests/shard_durations.json 的历史耗时整文件分配），"
+        "CI 拆成并行 job 用",
     )
 
 
-def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """`--shard K/N`：按收集顺序轮流分，同一文件的用例摊到各份，慢文件不会扎堆。
-
-    xdist 的每个 worker 各自收集、各自筛，收集顺序一致所以筛出来的也一致。
-    """
+def shard_spec(config: pytest.Config) -> tuple[int, int] | None:
     spec = config.getoption("--shard")
     if not spec:
-        return
+        return None
     try:
         k, n = (int(part) for part in spec.split("/"))
     except ValueError:
         raise pytest.UsageError(f"--shard 要写成 K/N，收到 {spec!r}") from None
     if not 1 <= k <= n:
         raise pytest.UsageError(f"--shard 的 K 要在 1..N 之间，收到 {spec!r}")
-    keep = [item for i, item in enumerate(items) if i % n == k - 1]
-    dropped = [item for i, item in enumerate(items) if i % n != k - 1]
-    config.hook.pytest_deselected(items=dropped)
-    items[:] = keep
+    return k, n
+
+
+@functools.cache
+def shard_plan(n: int) -> dict[str, int]:
+    """把 tests/ 下每个测试文件整个分给 N 份之一：按历史耗时从大到小，每次给当前最轻的一份。
+
+    按文件分，别的份的文件根本不导入：收集（主要是 pytest 改写断言）原来每份都要把全部测试
+    文件过一遍。耗时表里没有的新文件按中位数估；耗时表只影响各份是否均衡，不影响每个文件
+    恰好进一份。
+    """
+    known: dict[str, float] = (
+        json.loads(SHARD_DURATIONS.read_text()) if SHARD_DURATIONS.exists() else {}
+    )
+    files = sorted(
+        path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("test_*.py")
+    )
+    default = statistics.median(known.values()) if known else 1.0
+    loads = [0.0] * n
+    plan: dict[str, int] = {}
+    for name in sorted(files, key=lambda f: (-known.get(f, default), f)):
+        lightest = min(range(n), key=lambda i: (loads[i], i))
+        plan[name] = lightest + 1
+        loads[lightest] += known.get(name, default)
+    return plan
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    shard_spec(config)
+
+
+def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
+    """`--shard K/N`：不属于第 K 份的测试文件不收集。
+
+    xdist 的每个 worker 各自收集，分配只看文件列表和耗时表，所以各 worker 一致。
+    """
+    spec = shard_spec(config)
+    if spec is None or collection_path.suffix != ".py":
+        return None
+    k, n = spec
+    try:
+        name = collection_path.relative_to(ROOT).as_posix()
+    except ValueError:
+        return None
+    shard = shard_plan(n).get(name)
+    return True if shard is not None and shard != k else None

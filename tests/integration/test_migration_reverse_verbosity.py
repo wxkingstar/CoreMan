@@ -81,7 +81,9 @@ def test_0053_reverses_levels_and_moves_prompt_overrides(migrated_database: str)
         settings_down = asyncio.run(_rows(migrated_database, SETTINGS))
     finally:
         command.upgrade(cfg, "head")
-        asyncio.run(_execute(migrated_database, ("TRUNCATE bots, users CASCADE", {}), CLEANUP))
+        asyncio.run(
+            _execute(migrated_database, ("TRUNCATE bots, users, settings CASCADE", {}), CLEANUP)
+        )
 
     # 每个机器人行为不变：n → 5 − n；没写档位的新机器人落在 4 档（模型默认）。
     assert bots == [("fresh", 4, 1), ("old1", 4, 2), ("old2", 3, 2), ("old3", 2, 2), ("old4", 1, 2)]
