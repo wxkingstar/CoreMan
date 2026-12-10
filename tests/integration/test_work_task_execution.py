@@ -85,6 +85,6 @@ async def test_claimed_task_runs_in_the_principals_dm_and_goes_to_review(
     run = await db_session.scalar(select(WorkTaskRun).where(WorkTaskRun.work_task_id == row.id))
     assert run.status == "done" and run.trigger == "chat" and run.ended_at is not None
     trigger = await db_session.scalar(
-        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:%"))
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{row.id}:%:trigger"))
     )
     assert trigger.target["chat_id"] == "oc_dm"

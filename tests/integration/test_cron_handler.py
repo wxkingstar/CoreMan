@@ -151,7 +151,7 @@ async def test_disabled_actor_and_lost_worker_recovery(
         recover_runs(factory, now, ctx.cipher), recover_runs(factory, now, ctx.cipher)
     )
     assert sum(counts) == 1
-    runs = (await db_session.scalars(select(CronRun))).all()
+    runs = (await db_session.scalars(select(CronRun).order_by(CronRun.id))).all()
     await db_session.refresh(runs[-1])
     assert runs[-1].status == "failed" and runs[-1].delivery["outbox_ids"]
     from coreman.core.i18n.messages import msg
