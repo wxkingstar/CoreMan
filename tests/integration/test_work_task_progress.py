@@ -715,6 +715,45 @@ async def test_an_unanswered_group_question_is_nudged_once(db_session):
     assert await due.remind_asks(db_session, later + timedelta(minutes=30)) == 0
 
 
+async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the_group(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """按仓库放行登记问的卡也 @ 卡上问的那位（不是名单里的下一位）；他可能不在群里，先拉进群。"""
+    from coreman.core.work_tasks import group_create
+
+    lead, _, alice, root = await _setup(db_session)
+    lead.group_role = "dispatcher"
+    bob = await _person(db_session, "bob")
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "确认合并 #91？", "options": ["合并", "先不合"], "context": "背景"},
+    )
+    asked = await db_session.scalar(
+        select(WorkTask).where(WorkTask.root_id == root.id, WorkTask.id != root.id)
+    )
+    asked.ask = {**asked.ask, "gate": {"approvers": [str(alice.id), str(bob.id)]}}
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    added: list[tuple] = []
+
+    async def fake_add(dispatcher, cipher, chat_id, *, people, bots):
+        added.append((dispatcher.id, chat_id, people, bots))
+        return []
+
+    monkeypatch.setattr(group_create, "add_members", fake_add)
+    later = datetime.now(UTC) + due.ASK_REMIND_AFTER + timedelta(seconds=5)
+    assert await due.remind_asks(db_session, later, cipher=object()) == 1
+    await db_session.commit()
+    nudge = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like("work-task:%:remind"))
+    )
+    assert nudge.payload["_mention_user_id"] == "ou_alice"
+    assert added == [(lead.id, GROUP, [("ou_alice", "alice")], [])]
+
+
 async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
     """整件事暂停或取消了：还挂着的问题不再在群里催。"""
     lead, _, _, root = await _setup(db_session)

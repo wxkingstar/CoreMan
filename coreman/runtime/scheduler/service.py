@@ -399,7 +399,7 @@ class SchedulerService(Service):
                         await session.commit()
                     async with self._factory() as session:
                         reminded = await due.tick(session, now, get_settings().public_base_url)
-                        reminded += await due.remind_asks(session, now)
+                        reminded += await due.remind_asks(session, now, self._cipher)
                         reminded += await due.auto_pass(
                             session, now, get_settings().public_base_url
                         )

@@ -24,16 +24,28 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.chat.liveness import clock, escape_markdown
-from coreman.core.db.models import WORK_TASK_OPEN, WorkTask, WorkTaskEvent, WorkTaskRun
-from coreman.core.work_tasks import aftercare, cards, gate, view
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+    WorkTaskRun,
+)
+from coreman.core.logging import get_logger
+from coreman.core.work_tasks import aftercare, cards, view
 from coreman.core.work_tasks.service import (
     add_event,
     ask_to,
     clip,
     current_line,
     finish,
+    name_of,
     parent_open,
 )
+
+log = get_logger(__name__)
 
 SOON = timedelta(hours=24)
 # 群里的提问卡发出后多久没人答就提醒一次；太久以前的不再补提醒。
@@ -276,8 +288,39 @@ async def _being_answered(
     return said is not None
 
 
-async def remind_asks(session: AsyncSession, now: datetime) -> int:
-    """群里的提问卡没人答：在卡片下面 @ 被问的人提醒一次。返回这一轮提醒了几个。"""
+async def _ensure_in_group(
+    session: AsyncSession,
+    root: WorkTask | None,
+    bot_id: uuid.UUID | None,
+    chat_id: str,
+    user_id: uuid.UUID,
+    pid: str,
+    cipher: Cipher | None,
+) -> None:
+    """被问的人不在群里时 @ 他收不到：发提醒前由牵头的调度员把他拉进群（已在群里的拉了也没事）。
+    拉不进来只记日志，提醒照发。"""
+    from coreman.core.work_tasks import group_create
+
+    if cipher is None or bot_id is None or root is None or root.chat_id != chat_id:
+        return
+    dispatcher = await session.get(Bot, bot_id)
+    person = await session.get(User, user_id)
+    if dispatcher is None or person is None or not group_create.can_add(root, dispatcher):
+        return
+    try:
+        missed = await group_create.add_members(
+            dispatcher, cipher, chat_id, people=[(pid, name_of(person))], bots=[]
+        )
+    except Exception as exc:  # 拉人失败不能拖累这一轮其他提醒
+        log.warning("work_task_ask_remind_add_failed", task=root.code, error=str(exc))
+        return
+    if missed:
+        log.warning("work_task_ask_remind_add_missed", task=root.code, missed=missed)
+
+
+async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | None = None) -> int:
+    """群里的提问卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
+    返回这一轮提醒了几个。"""
     from coreman.core.db.models import OutboxItem
     from coreman.core.work_tasks import progress
 
@@ -323,11 +366,12 @@ async def remind_asks(session: AsyncSession, now: datetime) -> int:
         # 只提醒发在群里的卡：私聊的卡对方自己看得到，不再追一条。
         if card is None or not message_id or not chat_id:
             continue
-        # 按仓库放行登记问的卡：名单里任何一位都能点，提醒被问的人的下一位。
-        to = gate.next_approver(ask) or ask.get("to_user_id")
+        # @ 卡上问的那个人：进展卡上写的「请谁确认」就是他，催别人会对不上。
+        to = ask.get("to_user_id")
         pid = await feishu_user_id(session, uuid.UUID(to)) if to else None
         if not pid:
             continue
+        await _ensure_in_group(session, root, card.bot_id, chat_id, uuid.UUID(to), pid, cipher)
         item = await outbox.add(
             session,
             bot_id=card.bot_id,
