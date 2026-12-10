@@ -1314,6 +1314,15 @@ def register_tasks(sub: Any) -> None:
     )
     p.add_argument("text", nargs="?", default="", help="补充说明（decline、reject、other 必填）")
     p.add_argument("--ask-id", help="问题 id（默认取任务当前的问题）")
+    p.add_argument(
+        "--pick",
+        action="append",
+        metavar="条目=选项",
+        help="逐条答复（选项 items）时每条选哪个，如 q1=a；可写多次，没写的按推荐",
+    )
+    p.add_argument(
+        "--note", action="append", metavar="条目=备注", help="逐条答复时某条的备注，可写多次"
+    )
 
     for name, help_text in (
         ("comment", "评论；AI 员工停下来等人时，能管这件事的人评论会交回它接着做"),
@@ -1652,7 +1661,17 @@ async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:
         if args.option in ask["needs_text"] and not args.text.strip():
             raise CliError(f"选 {args.option} 要写一句说明")
         ask_id = ask["id"]
-    body = {"ask_id": ask_id, "option": args.option, "text": args.text}
+    body: dict[str, Any] = {"ask_id": ask_id, "option": args.option, "text": args.text}
+    # 逐条答复（选项 items）：--pick q1=a、--note q1=备注，按条目 key。
+    for flag, key in (("pick", "picks"), ("note", "notes")):
+        pairs = {}
+        for raw in getattr(args, flag) or []:
+            name, sep, value = raw.partition("=")
+            if not sep or not name.strip():
+                raise CliError(f"--{flag} 要写成 条目=值，例如 q1=a")
+            pairs[name.strip()] = value
+        if pairs:
+            body[key] = pairs
     return echo(args, await c.request("POST", f"{TASKS}/{args.code}/answer", body=body))
 
 

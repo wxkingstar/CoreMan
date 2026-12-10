@@ -737,6 +737,7 @@ coreman tasks start T-12                            # 叫任务上的 AI 员工�
 # 处理
 coreman tasks answer T-12 accept                    # 接受；拒绝要写理由：answer T-12 decline "这周排不开"
 coreman tasks answer T-12 reject "要按渠道拆开"      # 验收退回；通过是 pass；其他是 other "说明"
+coreman tasks answer T-12-Q1 items --pick q2=b --note q2="先放这里"   # 逐条答复：没写的按推荐
 coreman tasks comment T-12 "推荐 A 场地"
 coreman tasks complete T-12 ["交付说明"] [--yes]      # 下面有子任务正在执行时要加 --yes
 coreman tasks reopen T-12 ["原因"]
