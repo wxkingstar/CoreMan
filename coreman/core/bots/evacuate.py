@@ -162,7 +162,7 @@ async def _targets(
     plan = [
         c
         for c in await auto_switch.plan_switch(
-            session, bot, now, setting="on", actor=actor, same_account=True
+            session, bot, now, setting=auto_switch.broad(bot), actor=actor, same_account=True
         )
         if c.kind == "relay"
         and c.node_id != node_id
