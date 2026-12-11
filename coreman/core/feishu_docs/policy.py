@@ -67,9 +67,11 @@ def read_capability(cipher: Cipher, token: str) -> Capability:
     return Capability(int(data["task"]), str(data["chat"]), uuid.UUID(data["session"]))
 
 
-def runtime_supported(capabilities: dict[str, Any] | None, provider: str) -> bool:
+def runtime_supported(
+    capabilities: dict[str, Any] | None, provider: str, name: str = RUNTIME_CAPABILITY
+) -> bool:
     capability = (capabilities or {}).get(provider) or {}
-    return isinstance(capability, dict) and capability.get(RUNTIME_CAPABILITY) is True
+    return isinstance(capability, dict) and capability.get(name) is True
 
 
 def _verified_raw(event: InboundEvent) -> None:

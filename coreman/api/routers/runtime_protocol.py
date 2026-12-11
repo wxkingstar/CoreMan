@@ -121,6 +121,9 @@ class Capability(BaseModel):
     feishu_personal_tools_v1: StrictBool = False
     # 驱动能在飞书群聊里挂载群文档工具（MCP，coreman_feishu_docs）。旧节点没有，群里读不了文档。
     feishu_group_docs_v1: StrictBool = False
+    # 驱动在群外的任务回合（子任务、静默执行）也挂 coreman_feishu_docs，
+    # 看 COREMAN_FEISHU_DOCS_SCOPE=work。旧节点只在群聊里挂，任务里以本人身份建飞书文档要等升级。
+    feishu_work_docs_v1: StrictBool = False
     # 驱动能在原有能力之上附加挂载本人企业微信工具（MCP）。
     wecom_personal_tools_v1: StrictBool = False
     # 驱动的会话记录可以给本人看：不含环境变量（机器人密钥、访问令牌）。

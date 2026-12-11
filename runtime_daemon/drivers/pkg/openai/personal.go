@@ -37,11 +37,17 @@ func personalEnabled(env map[string]string, platform, prefix string) bool {
 	return env["COREMAN_PLATFORM"] == platform && strings.TrimSpace(env[prefix+"_URL"]) != "" && strings.TrimSpace(env[prefix+"_TOKEN"]) != ""
 }
 
-// FeishuDocsEnabled reports whether this turn mounts the Feishu group docs
-// MCP server. Only Feishu group chats qualify; the server authenticates the
-// task capability and revalidates the turn's origin itself.
+// FeishuDocsEnabled reports whether this turn mounts the coreman_feishu_docs
+// MCP server. Feishu group chats qualify, and so do work task turns that CoreMan
+// marks with COREMAN_FEISHU_DOCS_SCOPE=work: a task run outside any group (a
+// subtask, a silent run) is a "single" turn yet acts on the documents the
+// person consented to in that task. The server authenticates the capability
+// and revalidates the turn itself.
 func FeishuDocsEnabled(env map[string]string) bool {
-	return env["COREMAN_PLATFORM"] == "feishu" && env["COREMAN_CHAT_TYPE"] == "group" && strings.TrimSpace(env["COREMAN_FEISHU_DOCS_URL"]) != "" && strings.TrimSpace(env["COREMAN_FEISHU_DOCS_TOKEN"]) != ""
+	if env["COREMAN_CHAT_TYPE"] != "group" && env["COREMAN_FEISHU_DOCS_SCOPE"] != "work" {
+		return false
+	}
+	return env["COREMAN_PLATFORM"] == "feishu" && strings.TrimSpace(env["COREMAN_FEISHU_DOCS_URL"]) != "" && strings.TrimSpace(env["COREMAN_FEISHU_DOCS_TOKEN"]) != ""
 }
 
 // SystemsCatalogEnabled reports whether this turn mounts the business system
