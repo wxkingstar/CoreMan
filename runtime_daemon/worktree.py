@@ -10,6 +10,7 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 提交还在 PR 的引用里）。有已跟踪文件改动的不删；只多了未跟踪文件的，文件先挪进
 `.coreman-worktrees/.trash/`（留 TRASH_SECONDS）再删。没合并的一律留着，由人定期审查要不要保留。
 闲置超过 CLEAN_SECONDS 还留着的 worktree 删掉被忽略的目录（依赖、构建产物），下次用时重新生成。
+员工换走后留在本节点的旧目录只做这最后一步（clean_idle）。
 
 换机增量同步时干净的 worktree 只带 `.git`（见 Workspace.worktree_skips），元数据目录里留
 REBUILD_MARK；到了这边下次用到时按 HEAD 检出回来（restore_skipped）。
@@ -246,6 +247,24 @@ def refresh(repo: Path, now: float | None = None) -> None:
                 LOG.warning("worktree cleanup failed: %s", str(exc)[:200])
         git(repo, "worktree", "prune")
         purge_trash(repo / DIRECTORY / TRASH, now)
+
+
+def clean_idle(root: Path, now: float | None = None) -> None:
+    """换走的员工留在本节点的旧目录：再换回来时整个目录是增量同步的基准，所以不拉取、不删
+    worktree，只删闲置超过 CLEAN_SECONDS 的 worktree 里被忽略的目录（依赖、构建产物）。"""
+    now = time.time() if now is None else now
+    for repo in [root] if is_repo(root) else nested_repos(root):
+        folder = repo / DIRECTORY
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        for tree in sorted(folder.iterdir()):
+            if tree.is_symlink() or not (tree / ".git").is_file():
+                continue
+            try:
+                if now - tree.stat().st_mtime > CLEAN_SECONDS:
+                    clean_ignored(tree)
+            except (OperationError, OSError) as exc:
+                LOG.warning("stale worktree cleanup failed: %s", str(exc)[:200])
 
 
 def admin_dir(tree: Path) -> Path | None:

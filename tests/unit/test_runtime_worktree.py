@@ -409,3 +409,73 @@ def test_refresh_handles_repositories_inside_a_multi_repo_workspace(workspace, r
 def test_daemon_writes_the_worktree_command(tmp_path):
     script = worktree.command_script(tmp_path / "release")
     assert "runtime_daemon.worktree import main" in script and script.startswith("#!/bin/sh")
+
+
+def ignored_tree(repo, session):
+    """一个已合并（空分支）、装了被忽略依赖的 worktree。"""
+    with open(repo / ".git" / "info" / "exclude", "a") as handle:
+        handle.write("node_modules/\n")
+    tree = worktree.ensure(repo, session)
+    (tree / "node_modules" / "pkg").mkdir(parents=True)
+    (tree / "node_modules" / "pkg" / "index.js").write_text("x")
+    return tree
+
+
+def test_clean_idle_only_drops_ignored_directories_and_keeps_worktrees(repo, workspace):
+    idle, fresh = ignored_tree(repo, "idle"), ignored_tree(repo, "fresh")
+    nested = ignored_tree(workspace / "repos" / "api", "idle")
+    old = make_idle(idle, nested)
+    worktree.clean_idle(repo)
+    worktree.clean_idle(workspace)
+    # 已合并的空分支也不删：旧目录是换回来时的同步基准。
+    for tree in (idle, nested):
+        assert (tree / ".git").is_file() and not (tree / "node_modules").exists()
+        assert abs(tree.stat().st_mtime - old) < 1
+    assert (fresh / "node_modules" / "pkg" / "index.js").exists()
+
+
+def make_agent(root, tmp_path):
+    return Agent(
+        root=root,
+        home=tmp_path / "home",
+        api_url="https://coreman.example",
+        token="synthetic-test-token-123456789",
+        relay_id="test-relay",
+    )
+
+
+def mark(directory, **extra):
+    (directory / ".coreman-workspace.json").write_text(json.dumps({"bot_id": "b1", **extra}))
+
+
+def test_agent_cleans_stale_workspaces_it_no_longer_serves(tmp_path, repo, remote):
+    root = repo.parent
+    mine = root / "mine"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(mine))
+    syncing = root / "syncing"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(syncing))
+    unmarked = root / "other-system"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(unmarked))
+    trees = {d.name: ignored_tree(d, "s1") for d in (repo, mine, syncing, unmarked)}
+    make_idle(*trees.values())
+    mark(repo)
+    mark(mine)
+    mark(syncing, syncing=True)
+    agent = make_agent(root, tmp_path)
+    agent.clean_stale_worktrees([str(mine)])
+    # 换走的员工：删依赖；本实例在用的交给 refresh；同步到一半的、不是员工目录的都不动。
+    assert not (trees["bot"] / "node_modules").exists()
+    for name in ("mine", "syncing", "other-system"):
+        assert (trees[name] / "node_modules" / "pkg" / "index.js").exists()
+
+
+def test_agent_skips_stale_cleanup_while_a_workspace_operation_runs(tmp_path, repo):
+    mark(repo)
+    tree = ignored_tree(repo, "s1")
+    make_idle(tree)
+    agent = make_agent(repo.parent, tmp_path)
+    with agent.lock:
+        agent.clean_stale_worktrees([])
+    assert (tree / "node_modules").exists()
+    agent.clean_stale_worktrees([])
+    assert not (tree / "node_modules").exists()
