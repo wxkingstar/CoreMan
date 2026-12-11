@@ -434,6 +434,33 @@ def test_clean_idle_only_drops_ignored_directories_and_keeps_worktrees(repo, wor
     assert (fresh / "node_modules" / "pkg" / "index.js").exists()
 
 
+def orphan(repo, name):
+    """换机增量同步删掉 .git 和源码后剩下的残留：只有被忽略的依赖目录和 .env。"""
+    left = repo / worktree.DIRECTORY / name
+    (left / "web" / "node_modules" / "pkg").mkdir(parents=True)
+    (left / "web" / "node_modules" / "pkg" / "index.js").write_text("x")
+    (left / ".env").write_text("A=1\n")
+    return left
+
+
+def test_refresh_and_clean_idle_drop_idle_orphaned_worktree_directories(repo, workspace):
+    live = ignored_tree(repo, "live")
+    old, fresh = orphan(repo, "old"), orphan(repo, "fresh")
+    trash = repo / worktree.DIRECTORY / worktree.TRASH / "kept"
+    trash.mkdir(parents=True)
+    nested = orphan(workspace / "repos" / "api", "old")
+    worktree.ensure(workspace / "repos" / "api", "live")
+    make_idle(old, nested, trash)
+    worktree.refresh(repo)
+    worktree.clean_idle(workspace)
+    assert not old.exists() and not nested.exists()
+    # 刚留下的（可能正在建）、回收站、真正的 worktree 都不动。
+    assert (fresh / ".env").exists() and trash.exists()
+    assert (live / ".git").is_file()
+    # 残留没了，同名会话可以重新建 worktree。
+    assert (worktree.ensure(repo, "old") / ".git").is_file()
+
+
 def make_agent(root, tmp_path):
     return Agent(
         root=root,
