@@ -89,6 +89,16 @@ def register_runtimes(sub: Any) -> None:
     )
     p.add_argument("--dry-run", action="store_true", help="只看每位员工会换到哪，不执行")
     add_yes(p)
+    p = leaf(
+        ops,
+        "rebalance",
+        "按各账号剩余额度与员工用量重新分配运行时（默认只看方案）",
+        rebalance,
+    )
+    p.add_argument("--apply", action="store_true", help="按方案给要换的员工各排一个切换作业")
+    p.add_argument("--skip", nargs="+", default=[], metavar="AI员工", help="这些员工不动")
+    p.add_argument("--all", action="store_true", help="列出全部员工（默认只列要换的）")
+    add_yes(p)
 
     leaf(ops, "links", "列出安装链接", list_links)
     p = leaf(ops, "link-create", "生成安装链接（24 小时有效，只能用一次）", create_link)
@@ -434,6 +444,111 @@ async def evacuate(c: AdminClient, args: argparse.Namespace) -> int:
             "作业一个一个做。进度：coreman bots auto-switch-log，"
             "或 coreman bots switch-job <AI员工> <作业>"
         )
+    return 0
+
+
+REBALANCE = "/api/admin/runtime-rebalance"
+REBALANCE_REASON_TEXT = {
+    "priority": "更优先的 AI 有余量",
+    "over": "现在的账号撑不到重置",
+    "exhausted": "现在的账号已用完",
+    "unavailable": "现在的运行时不可用",
+    "hot_5h": "现在的账号 5 小时用量到预警线",
+    "fits": "原处够用",
+    "idle": "7 天没用过",
+    "no_better": "别处也装不下",
+    "nowhere": "没有能去的地方",
+    "not_ready": "停用或工作目录不是就绪状态",
+    "in_flight": "已有切换在进行",
+    "no_permission": "没有权限切换",
+}
+
+
+def _side(side: dict[str, Any]) -> str:
+    return f"{side['runtime']} · {side['model'] or '-'}"
+
+
+def _projected(value: float | None) -> str:
+    return "-" if value is None else f"{value:.0f}%"
+
+
+async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(REBALANCE)
+    skip = {s.casefold() for s in args.skip}
+    moves = [
+        row
+        for row in data["items"]
+        if row["changed"]
+        and row["bot_key"].casefold() not in skip
+        and row["name"].casefold() not in skip
+    ]
+    if args.json and not args.apply:
+        output.dump(data)
+        return 0
+    output.table(
+        data["pools"],
+        [
+            ("AI", "provider"),
+            ("账号", "account"),
+            ("运行时", lambda p: "、".join(r["name"] for r in p["runtimes"])),
+            ("7 天已用", lambda p: _projected(p["used_7d"])),
+            ("5 小时已用", lambda p: _projected(p["used_5h"])),
+            ("预计（前）", lambda p: _projected(p["projected_before"])),
+            ("预计（后）", lambda p: _projected(p["projected_after"])),
+            ("员工（前→后）", lambda p: f"{p['bots_before']}→{p['bots_after']}"),
+        ],
+        empty="（没有可用的账号）",
+    )
+    rows = data["items"] if args.all else [r for r in data["items"] if r["changed"]]
+    output.table(
+        rows,
+        [
+            ("AI 员工", "name"),
+            ("近 7 天 Token", "weekly_tokens"),
+            ("从", lambda r: _side(r["from"])),
+            ("到", lambda r: _side(r["to"]) if r["changed"] else "（不动）"),
+            ("原因", lambda r: REBALANCE_REASON_TEXT.get(r["reason"], r["reason"])),
+            ("固定模型", lambda r: "是" if r["model_pinned"] else ""),
+        ],
+        empty="（方案里没有要换的员工）",
+    )
+    if not args.apply:
+        if moves:
+            print("这是预览，什么都没改；要执行加 --apply --yes（--skip 排除不想动的员工）")
+        return 0
+    if not moves:
+        print("没有要换的员工")
+        return 0
+    require_yes(args, f"给 {len(moves)} 位员工各排一个切换作业")
+    result = await c.request(
+        "POST",
+        f"{REBALANCE}/apply",
+        body={
+            "moves": [
+                {
+                    "bot_id": r["bot_id"],
+                    "from_relay_id": r["from"]["relay_id"],
+                    "to_relay_id": r["to"]["relay_id"],
+                    "model": r["to"]["model"],
+                }
+                for r in moves
+            ]
+        },
+    )
+    if args.json:
+        output.dump(result)
+        return 0
+    names = {r["bot_id"]: r["name"] for r in moves}
+    output.table(
+        result["items"],
+        [
+            ("AI 员工", lambda r: names.get(r["bot_id"], r["bot_id"])),
+            ("结果", lambda r: EVACUATE_STATUS_TEXT.get(r["status"], r["status"])),
+            ("说明", "reason"),
+            ("作业", "task_id"),
+        ],
+    )
+    print("进度：coreman bots switch-job <AI员工> <作业>")
     return 0
 
 

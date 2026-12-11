@@ -29,8 +29,8 @@ describe('RuntimeBotsDialog', () => {
     const dialog = document.querySelector('[data-test="runtime-bots-dialog"]')!
     const names = Array.from(dialog.querySelectorAll('.el-table__body .bot-cell a')).map(a => a.textContent?.trim())
     expect(names).toEqual(['busy', 'idle'])
-    expect(dialog.textContent).toContain('$1')
-    expect(dialog.textContent).not.toContain('$1.25')
+    // 不显示费用列。
+    expect(dialog.textContent).not.toContain('$')
     const bars = Array.from(dialog.querySelectorAll<HTMLElement>('.el-table__body [data-test="runtime-bots-bar"]')).map(b => b.style.width)
     expect(bars).toEqual(['100%', '0%'])
     ;(dialog.querySelectorAll('.el-radio-button__original-radio')[2] as HTMLInputElement).click()

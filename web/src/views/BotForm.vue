@@ -201,6 +201,7 @@ function fillFromBot(b: BotOut): void {
     group_role: b.group_role,
     unprompted_system_tokens: b.unprompted_system_tokens,
     auto_switch: b.auto_switch,
+    model_pinned: b.model_pinned ?? false,
     // 后端只在 can_view_sensitive 时下发（且是脱敏值）；没下发就按空处理。
     enabled: b.enabled,
   } satisfies BotIn)
@@ -252,6 +253,7 @@ function changedFields(b: BotOut): BotPatch {
     out.unprompted_system_tokens = p.unprompted_system_tokens
   }
   if (!b.auto_switch_locked && p.auto_switch !== undefined && p.auto_switch !== b.auto_switch) out.auto_switch = p.auto_switch
+  if (!b.auto_switch_locked && p.model_pinned !== undefined && p.model_pinned !== (b.model_pinned ?? false)) out.model_pinned = p.model_pinned
   if (p.group_observe_scope !== undefined && p.group_observe_scope !== b.group_observe_scope) {
     out.group_observe_scope = p.group_observe_scope
   }

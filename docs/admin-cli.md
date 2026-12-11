@@ -64,7 +64,7 @@ coreman bots enable|disable sales_bot
 coreman bots delete sales_bot --yes
 ```
 
-`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`、`--auto-switch`（额度用完时自动换运行时的范围：`on` 都可以换、`same_model` 只换到还能用当前模型的席位或同一种 AI 的实例、`seat_only` 只换席位、`off` 不换；个人助理固定为 `seat_only`）。切换运行时见下文 `switch-relay`。
+`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`、`--auto-switch`（额度用完时自动换运行时的范围：`on` 都可以换、`same_model` 只换到还能用当前模型的席位或同一种 AI 的实例、`seat_only` 只换席位、`off` 不换；个人助理固定为 `seat_only`）、`--pin-model on|off`（固定模型：平台替它换运行时——自动切换、调度员代换、迁出节点、重新分配——只换到提供当前模型的同一种 AI，没有余量也不换到另一种 AI；人手动切换不受限）。切换运行时见下文 `switch-relay`。
 
 自动切换记录（AI 委员会与平台管理员；全平台档位用 `coreman settings set auto_switch_mode=off|observe|on` 设置，默认 `observe` 只记录、什么都不动）：
 
@@ -419,6 +419,8 @@ coreman runtimes set node-1 --workspace-root /data/ai   # 节点在线且没有 
 coreman runtimes delete node-1 --yes               # 仍有 AI 员工使用（含迁移目标）时拒绝
 coreman runtimes evacuate node-1 --dry-run         # 只看每位 AI 员工会换到哪个节点，什么都不改
 coreman runtimes evacuate node-1 --yes             # 给每位员工排一个切换作业；--provider claude 只迁一种 AI
+coreman runtimes rebalance                        # 按各账号剩余额度与员工用量算出重新分配的方案，什么都不改
+coreman runtimes rebalance --apply --skip sales_bot --yes   # 按方案给要换的员工各排一个切换作业，sales_bot 不动
 
 coreman runtimes link-create --name laptop --visibility private
 coreman runtimes link-create --proxy http://proxy.example.com:3128 --git-host git.example.com --ca-file ca.pem
@@ -429,6 +431,8 @@ coreman runtimes link-revoke 3f2a
 `link-create` 打印一行安装命令，在要注册的主机上执行即可；链接 24 小时内有效，只能用一次。
 
 `evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
+
+`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止，5 小时用量到预警线的账号不再接新员工；尽量不动现有绑定。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
 ### 席位
 

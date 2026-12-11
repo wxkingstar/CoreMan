@@ -80,6 +80,12 @@ def register(sub: Any) -> None:
             "same_model 只换到还能用当前模型的地方，seat_only 只换席位，off 不换"
         ),
     )
+    p.add_argument(
+        "--pin-model",
+        type=on_off,
+        metavar="on|off",
+        help="固定模型：平台替它换运行时时不换到另一种 AI，没有余量也不换",
+    )
     p = leaf(ops, "delete", "删除 AI 员工", delete)
     p.add_argument("bot")
     add_yes(p)
@@ -219,6 +225,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("工作目录状态", "workspace_state"),
             ("富卡片回复", "rich_cards"),
             ("自动切换", lambda b: AUTO_SWITCH_TEXT.get(b.get("auto_switch") or "", "-")),
+            ("固定模型", lambda b: "是" if b.get("model_pinned") else "否"),
             ("任务超时（秒）", "sse_timeout_seconds"),
             ("协作者", "member_count"),
             (
@@ -287,6 +294,7 @@ async def set_bot(c: AdminClient, args: argparse.Namespace) -> int:
             "rich_cards": "rich_cards",
             "timeout": "sse_timeout_seconds",
             "auto_switch": "auto_switch",
+            "pin_model": "model_pinned",
         },
     )
     if args.effort is not None:

@@ -18,6 +18,7 @@ import CatalogPanel from '@/views/CatalogPanel.vue'
 import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
 import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
+import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
@@ -33,6 +34,8 @@ const seatNode = computed(() => nodes.value.find(n => n.id === seatNodeId.value)
 /** 正在迁出员工的节点（打开迁出对话框）。 */
 const evacuateNodeId = ref('')
 const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeId.value))
+/** 按剩余额度重新分配运行时的对话框（平台管理员与 AI 委员会）。 */
+const rebalanceOpen = ref(false)
 const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
 /** 点「员工数」打开的绑定员工与用量弹框。 */
 const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
@@ -267,13 +270,22 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('runtimeNodes.intro') }}
         </p>
       </div>
-      <el-button
-        type="primary"
-        data-test="install-runtime"
-        @click="dialog = true; generated = null"
-      >
-        {{ t('runtimeNodes.install') }}
-      </el-button>
+      <div class="header-actions">
+        <el-button
+          v-if="canManage"
+          data-test="rebalance-runtimes"
+          @click="rebalanceOpen = true"
+        >
+          {{ t('runtimeRebalance.action') }}
+        </el-button>
+        <el-button
+          type="primary"
+          data-test="install-runtime"
+          @click="dialog = true; generated = null"
+        >
+          {{ t('runtimeNodes.install') }}
+        </el-button>
+      </div>
     </header>
     <el-tabs v-model="tab">
       <el-tab-pane
@@ -676,6 +688,11 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
       @update:visible="seatNodeId = $event ? seatNodeId : ''"
       @changed="refresh(true)"
     />
+    <RuntimeRebalanceDialog
+      v-if="rebalanceOpen"
+      v-model:visible="rebalanceOpen"
+      @changed="refresh(true)"
+    />
     <RuntimeEvacuateDialog
       v-if="evacuateNode"
       :node="evacuateNode"
@@ -1005,6 +1022,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 <style scoped>
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
+.header-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
 /* 登录失效只做弱提示：灰字加小图标，悬停图标看原因；页面主角是额度。 */
