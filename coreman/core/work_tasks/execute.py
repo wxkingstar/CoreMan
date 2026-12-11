@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.wecom.messages import InboundMessage, Sender, TextPart
-from coreman.core.work_tasks import progress, service
+from coreman.core.work_tasks import cards, progress, service
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now, usable_bot
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
@@ -39,6 +39,8 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。
+# 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
+QUIET_KEY = "work_quiet"
 TRIGGERS = (
     "chat",
     "web",
@@ -83,10 +85,15 @@ async def start(
     triggered_by: dict[str, Any],
     note: str = "",
     silent: bool = False,
+    quiet: bool = False,
     as_user: User | None = None,
     wake: bool = False,
 ) -> None:
     """排一轮执行员工的对话。`silent`：子任务这样没人在看的一轮，回复不发到任何会话。
+
+    `quiet`：平台叫来复查审批这样多半没有进展的一轮：和 `silent` 一样不说开工、不回复（回复是
+    边写边推的，跑完再撤就晚了）；收尾时事情往下走了，由 `speak_after_recheck` 在代表人私聊里
+    补一句。
 
     `wake`：它在等子任务时，人补了话或叫它看一下（调用方已核对过这个人能管这件事）：
     排一轮，任务仍在等那些子任务，有结果照常交回；等不等由它这一轮决定。
@@ -125,6 +132,7 @@ async def start(
         triggered_by = {**triggered_by, "act_as": str(as_user.id), "act_as_name": name_of(as_user)}
     chat_type = "single"
     unreached = False
+    silent = silent or quiet
     if silent:
         chat_id = f"work:{row.code}"
     elif row.dispatcher_bot_id and row.platform == "feishu" and row.chat_id:
@@ -245,6 +253,7 @@ async def start(
                 "work_note": note,
                 "work_trigger": trigger,
                 "work_silent": silent,
+                **({QUIET_KEY: True} if quiet else {}),
                 "work_triggered_by": triggered_by,
                 "bot_key": bot.bot_key,
                 "platform_user_id": pid,
@@ -381,6 +390,51 @@ async def _announce(
             "recipient_platform_user_id": pid,
         },
         payload={"markdown": clip(f"**{row.code}** {line}：{row.title}", 200)},
+    )
+
+
+async def speak_after_recheck(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    bot_id: uuid.UUID,
+    chat_task_id: int,
+    state: str | None,
+    base_url: str,
+) -> None:
+    """不出声的复查收尾了：还在等审批（或中断了等平台接着做）就什么都不发；事情往下走了
+    （批了接着做完、在等验收、卡住了、在等别的），在代表人私聊里说一句现在怎样，详情看任务页。
+
+    只发状态和链接，不转述这一轮的回复：回复没经过本轮的凭据打码。
+    """
+    waiting = (row.waiting_on or {}).get("kind")
+    if row.status in ("shadow", "cancelled") or (
+        row.status == "waiting" and waiting in (service.APPROVAL, "retry", "queue")
+    ):
+        return
+    bot = await session.get(Bot, bot_id)
+    principal = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    if bot is None or principal is None:
+        return
+    reached = await session.get(UserReached, (bot.id, principal.id))
+    pid = await feishu_user_id(session, principal.id)
+    if reached is None or not reached.platform_chat_id or not pid:
+        return
+    link = cards.task_url(base_url, row.code) if base_url else ""
+    text = clip(f"**{row.code}** {bot.name}复查审批后有了进展：{row.title}", 200)
+    text += f"\n{state or '⏳ 进行中'}" + (f"\n[查看任务]({link})" if link else "")
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"work-task:{row.id}:{chat_task_id}:recheck",
+        target={
+            "chat_id": reached.platform_chat_id,
+            "recipient_user_id": str(principal.id),
+            "recipient_platform_user_id": pid,
+        },
+        payload={"markdown": text},
     )
 
 
