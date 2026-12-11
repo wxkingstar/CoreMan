@@ -28,6 +28,7 @@ from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bots.relay_policy import relay_visible
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bus import outbox, tasks
+from coreman.core.chat.rate_limit import allowed_providers
 from coreman.core.db.models import (
     AutoSwitchEvent,
     Bot,
@@ -71,6 +72,7 @@ ASSISTANT = "个人助理只有所有者本人能换运行时"
 IN_FLIGHT = "已有切换或工作目录操作在进行"
 NOT_READY = "员工已停用或工作目录不是就绪状态"
 NO_TARGET = "目标上没有这位员工能用、且有余量的运行时"
+PINNED = "这位员工固定了模型，不换到另一种 AI"
 MOVED = "员工已不在原来的运行时上，或现在不能切换"
 PENDING = {
     "status": "pending_confirmation",
@@ -407,9 +409,17 @@ async def _row(
         return denied(IN_FLIGHT)
     if not auto_switch.plannable(bot):
         return denied(NOT_READY)
+    if (
+        kind == "provider"
+        and bot.model_pinned
+        and value not in allowed_providers(current.model_provider)
+    ):
+        return denied(PINNED)
     plan = [
         c
-        for c in await auto_switch.plan_switch(session, bot, now, setting="on", actor=user)
+        for c in await auto_switch.plan_switch(
+            session, bot, now, setting=auto_switch.broad(bot), actor=user
+        )
         if _matches(c, wanted)
     ]
     plan = auto_switch.spread(plan, incoming)

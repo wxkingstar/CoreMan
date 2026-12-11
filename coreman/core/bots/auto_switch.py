@@ -72,10 +72,20 @@ async def mode(store: SettingsStore) -> str:
 
 
 def setting_of(bot: Bot) -> Setting:
-    """这位员工自动切换的范围。个人助理换机不带目录内容，只跟着整机换席位。"""
+    """这位员工自动切换的范围。个人助理换机不带目录内容，只跟着整机换席位。固定了模型的员工
+    （`model_pinned`）设成 `on` 时按 `same_model` 算：不换到另一种 AI。"""
     if is_assistant(bot):
         return "seat_only"
-    return bot.auto_switch if bot.auto_switch in ("on", "same_model", "seat_only", "off") else "on"  # type: ignore[return-value]
+    value = bot.auto_switch if bot.auto_switch in ("on", "same_model", "seat_only", "off") else "on"
+    if value == "on" and bot.model_pinned:
+        return "same_model"
+    return value  # type: ignore[return-value]
+
+
+def broad(bot: Bot) -> Setting:
+    """人发起的切换（调度员代换、迁出节点、限流卡片、重新分配）排候选用的范围：不看员工自己的
+    自动切换设置，但固定了模型的员工只换到提供当前模型的同一种 AI。"""
+    return "same_model" if bot.model_pinned else "on"
 
 
 @dataclass(frozen=True)
@@ -371,7 +381,7 @@ async def card_target(
     """
     eligible = [
         c
-        for c in await plan_switch(session, bot, now, setting="on", actor=user)
+        for c in await plan_switch(session, bot, now, setting=broad(bot), actor=user)
         if c.kind == "relay" and not c.lossy and not c.needs_probe
     ]
     # 文案说的是「换到余量更多的运行时」：有余量的排在前面，只剩紧张的才推荐紧张的。

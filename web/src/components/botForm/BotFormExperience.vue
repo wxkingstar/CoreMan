@@ -242,6 +242,16 @@ onMounted(() => {
 
   <el-form-item
     v-if="mode === 'edit' && !savedBot?.auto_switch_locked"
+    :label="t('bots.modelPinned')"
+    data-test="model-pinned"
+  >
+    <el-switch v-model="form.model_pinned" />
+    <div class="muted">
+      {{ t('bots.modelPinnedHint') }}
+    </div>
+  </el-form-item>
+  <el-form-item
+    v-if="mode === 'edit' && !savedBot?.auto_switch_locked"
     :label="t('bots.autoSwitch')"
     data-test="auto-switch"
   >
