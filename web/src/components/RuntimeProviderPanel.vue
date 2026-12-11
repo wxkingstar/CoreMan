@@ -7,6 +7,7 @@ import { quotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
 import { formatDateTime, pctColor } from '@/utils/format'
 import QuotaBar from '@/components/QuotaBar.vue'
+import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 
 /** 按底座（Claude、Codex/GPT…）看：同一个账号登录在几台节点上只算一行，只列登录正常的账号。 */
 const props = defineProps<{ nodes: RuntimeNode[] }>()
@@ -15,6 +16,8 @@ const { t } = useI18n()
 interface AccountRow {
   key: string; account: string; inUse: boolean; nodes: { name: string; active: boolean }[]
   bots: number; quota: QuotaSource | null; exhaustedUntil: string | null; auth?: 'oauth' | 'token'
+  /** 这个账号正在用、有员工绑定的实例，点员工数时按它们查。 */
+  relayIds: string[]
   /** [5h, 7d]；没采到额度时为空。 */
   windows: ReturnType<typeof quotaWindows>
 }
@@ -37,11 +40,12 @@ function newer(a: QuotaSource | null, b: QuotaSource | null) {
 function summarize(provider: string): ProviderSummary {
   const rows = new Map<string, AccountRow>()
   let hidden = 0
-  const add = (key: string, account: string, node: RuntimeNode, active: boolean, bots: number, quota: QuotaSource | null, exhaustedUntil: string | null, auth?: 'oauth' | 'token') => {
-    const row = rows.get(key) ?? { key, account, inUse: false, nodes: [], bots: 0, quota: null, exhaustedUntil: null, auth, windows: [] }
+  const add = (key: string, account: string, node: RuntimeNode, active: boolean, bots: number, quota: QuotaSource | null, exhaustedUntil: string | null, auth?: 'oauth' | 'token', relayId?: string) => {
+    const row = rows.get(key) ?? { key, account, inUse: false, nodes: [], bots: 0, quota: null, exhaustedUntil: null, auth, windows: [], relayIds: [] }
     row.inUse ||= active
     row.nodes.push({ name: node.name, active })
     row.bots += bots
+    if (bots && relayId) row.relayIds.push(relayId)
     row.quota = newer(row.quota, quota)
     if (exhaustedUntil && (!row.exhaustedUntil || exhaustedUntil > row.exhaustedUntil)) row.exhaustedUntil = exhaustedUntil
     rows.set(key, row)
@@ -58,12 +62,12 @@ function summarize(provider: string): ProviderSummary {
         const ok = nodeOk && seat.login === 'ready' && !(seat.active && authFailed(node, provider))
         if (!ok) { hidden++; continue }
         const account = seat.account || seat.label
-        add(account.toLowerCase(), account, node, seat.active, seat.active ? bots : 0, seat.quota ?? (seat.active ? backend ?? null : null), seat.quota?.exhausted_until ?? null, seat.auth)
+        add(account.toLowerCase(), account, node, seat.active, seat.active ? bots : 0, seat.quota ?? (seat.active ? backend ?? null : null), seat.quota?.exhausted_until ?? null, seat.auth, backend?.id)
       }
     } else {
       if (!nodeOk || cap.login !== 'ready' || authFailed(node, provider)) { hidden++; continue }
       const account = cap.account || t('runtimeProviders.unknownAccount', { node: node.name })
-      add(cap.account ? cap.account.toLowerCase() : `node:${node.id}`, account, node, true, bots, backend ?? null, null)
+      add(cap.account ? cap.account.toLowerCase() : `node:${node.id}`, account, node, true, bots, backend ?? null, null, undefined, backend?.id)
     }
   }
   const accounts = [...rows.values()].sort((a, b) => Number(b.inUse) - Number(a.inUse) || b.bots - a.bots || a.account.localeCompare(b.account))
@@ -90,6 +94,11 @@ watch(summaries, (list) => {
   if (!list.find(s => s.provider === selected.value)?.accounts.length) selected.value = list.find(s => s.accounts.length)?.provider ?? selected.value
 }, { immediate: true })
 const current = computed(() => summaries.value.find(s => s.provider === selected.value)!)
+/** 点「绑定员工」打开的员工与用量弹框。 */
+const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
+function openBots(relayIds: string[], title: string) {
+  if (relayIds.length) botsTarget.value = { relayIds, title }
+}
 </script>
 
 <template>
@@ -148,7 +157,15 @@ const current = computed(() => summaries.value.find(s => s.provider === selected
           <span>{{ t('runtimeProviders.nodes') }}</span><strong>{{ current.nodeCount }}</strong>
         </div>
         <div class="stat">
-          <span>{{ t('runtimeProviders.bots') }}</span><strong>{{ current.bots }}</strong>
+          <span>{{ t('runtimeProviders.bots') }}</span><strong><el-button
+            link
+            type="primary"
+            class="stat-link"
+            :disabled="!current.bots"
+            :title="t('runtimeBots.open')"
+            data-test="provider-bots-total"
+            @click="openBots(current.accounts.flatMap(a => a.relayIds), providerLabel(current.provider))"
+          >{{ current.bots }}</el-button></strong>
         </div>
         <div class="stat">
           <span>{{ t('runtimeProviders.avg5h') }}</span>
@@ -268,7 +285,17 @@ const current = computed(() => summaries.value.find(s => s.provider === selected
             align="center"
           >
             <template #default="{ row }: { row: AccountRow }">
-              {{ row.bots }}
+              <el-button
+                v-if="row.bots"
+                link
+                type="primary"
+                :title="t('runtimeBots.open')"
+                data-test="provider-account-bots"
+                @click="openBots(row.relayIds, row.account)"
+              >
+                {{ row.bots }}
+              </el-button>
+              <span v-else>0</span>
             </template>
           </el-table-column>
         </el-table>
@@ -280,6 +307,13 @@ const current = computed(() => summaries.value.find(s => s.provider === selected
         {{ t('runtimeProviders.hidden', { n: current.hidden }) }}
       </p>
     </section>
+    <RuntimeBotsDialog
+      v-if="botsTarget"
+      :visible="!!botsTarget"
+      :relay-ids="botsTarget.relayIds"
+      :title="botsTarget.title"
+      @update:visible="botsTarget = $event ? botsTarget : null"
+    />
   </div>
 </template>
 
@@ -301,6 +335,7 @@ const current = computed(() => summaries.value.find(s => s.provider === selected
 .stat { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border-radius: 6px; background: var(--el-fill-color-light); }
 .stat span { color: var(--el-text-color-secondary); font-size: 12px; }
 .stat strong { font-size: 22px; }
+.stat .stat-link { font-size: 22px; font-weight: 700; height: auto; padding: 0; }
 .stat strong.warn { color: var(--el-color-danger); }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
 /* 每行最多两行：账号一行、标签一行；节点标签只占一行，放不下的用悬停提示看全。 */

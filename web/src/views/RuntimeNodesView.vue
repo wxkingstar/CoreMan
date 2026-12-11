@@ -16,6 +16,7 @@ import RuntimeTelemetry from '@/components/RuntimeTelemetry.vue'
 import { quotaWindows as observedQuotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import CatalogPanel from '@/views/CatalogPanel.vue'
 import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
+import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import { formatDateTime } from '@/utils/format'
@@ -33,6 +34,8 @@ const seatNode = computed(() => nodes.value.find(n => n.id === seatNodeId.value)
 const evacuateNodeId = ref('')
 const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeId.value))
 const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
+/** 点「员工数」打开的绑定员工与用量弹框。 */
+const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
 const nodes = ref<RuntimeNode[]>([])
 const teamList = ref<TeamOut[]>([])
 const query = ref('')
@@ -430,7 +433,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                   class="backend-detail"
                 >
                   <ProviderBadge :provider="backend.model_provider" /><RuntimeTelemetry :backend="backend" />
-                  <span>{{ t('runtimeNodes.bots') }}: {{ backend.bot_count }}</span>
+                  <span>{{ t('runtimeNodes.bots') }}: <el-button
+                    link
+                    type="primary"
+                    :title="t('runtimeBots.open')"
+                    data-test="runtime-bot-count"
+                    @click="botsTarget = { relayIds: [backend.id], title: `${row.name} · ${providerLabel(backend.model_provider)}` }"
+                  >{{ backend.bot_count }}</el-button></span>
                   <RelayLiveStatus
                     v-if="canManage && row.online && row.is_active"
                     :relay-id="backend.id"
@@ -653,6 +662,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
         </el-table>
       </div>
     </template>
+    <RuntimeBotsDialog
+      v-if="botsTarget"
+      :visible="!!botsTarget"
+      :relay-ids="botsTarget.relayIds"
+      :title="botsTarget.title"
+      @update:visible="botsTarget = $event ? botsTarget : null"
+    />
     <RuntimeSeatsDialog
       v-if="seatNode"
       :node="seatNode"

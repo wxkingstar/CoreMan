@@ -145,6 +145,9 @@ def register_runtimes(sub: Any) -> None:
         help="rate-limits 采集额度，health-check 健康检查",
     )
     backend_args(leaf(ops, "usage", "AI 实例今天（UTC）的用量", usage))
+    p = leaf(ops, "bot-usage", "AI 实例上绑定的 AI 员工及各自的 Token 用量", bot_usage)
+    backend_args(p)
+    p.add_argument("--days", type=int, default=7, help="最近几天（1–90），默认 7")
     backend_args(leaf(ops, "status", "AI 实例的实时状态与进行中的任务", live_status))
     p = leaf(ops, "session", "跟看一次会话的事件流（Ctrl-C 结束）", session_events)
     backend_args(p)
@@ -709,6 +712,31 @@ async def usage(c: AdminClient, args: argparse.Namespace) -> int:
             ("上报 token 的对话", "token_reported"),
             ("上报费用的对话", "cost_reported"),
         ],
+    )
+    return 0
+
+
+async def bot_usage(c: AdminClient, args: argparse.Namespace) -> int:
+    _, relay_id = await find_relay(c, args)
+    data = await c.get(f"{RELAYS}/bot-usage", relay_id=relay_id, days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    print(f"最近 {data['days']} 天（自 {data['since']} 起），只算在这个实例上的对话")
+    output.table(
+        data["items"],
+        [
+            ("AI 员工", "name"),
+            ("标识", "bot_key"),
+            ("模型", "model"),
+            ("对话数", "messages"),
+            ("输入 token", "input_tokens"),
+            ("输出 token", "output_tokens"),
+            ("缓存读 token", "cache_read_tokens"),
+            ("缓存写 token", "cache_creation_tokens"),
+            ("费用 USD", "cost_usd"),
+        ],
+        empty="（没有绑定的 AI 员工）",
     )
     return 0
 
