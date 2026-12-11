@@ -1,6 +1,8 @@
 """增量同步之后：git worktree 记的绝对路径改成目标这边的；查技能文件在不在目标目录里。"""
 
 import json
+import logging
+import shutil
 
 import pytest
 
@@ -196,3 +198,130 @@ def test_skills_reports_nothing_for_a_directory_that_is_not_this_employees(agent
     agent.assistant_only = True
     with pytest.raises(OperationError, match="不支持的工作区操作"):
         call(agent, "skills", "foreign", skills=asked)
+
+
+def changed_session(agent):
+    """有各种未提交改动的会话 worktree：改了、删了、新加的文件，凭据名的未跟踪文件与构建产物。"""
+    one = dev_repo(agent)
+    tree = worktree.ensure(one, "s1")
+    (tree / "old.py").write_text("gone = True\n")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "work")
+    (tree / "app.py").write_text("print('session')\n")
+    (tree / "old.py").unlink()
+    (tree / "notes.md").write_text("draft\n")
+    (tree / ".env.local").write_text("TOKEN=synthetic\n")
+    (tree / "dist").mkdir()
+    (tree / "dist" / "bundle.js").write_text("built")
+    return one, tree
+
+
+def assert_restored(moved):
+    assert (moved / "app.py").read_text() == "print('session')\n"
+    assert (moved / "notes.md").read_text() == "draft\n"
+    assert not (moved / "old.py").exists()
+    # 凭据名的未跟踪文件与被忽略的构建产物不随换机走。
+    assert not (moved / ".env.local").exists() and not (moved / "dist").exists()
+    status = git(moved, "status", "--porcelain", "--untracked-files=normal").splitlines()
+    assert sorted(line.strip() for line in status) == ["?? notes.md", "D old.py", "M app.py"]
+    # 放回的是工作树，暂存区还是 HEAD。
+    assert git(moved, "diff", "--cached", "--name-only") == ""
+
+
+def test_ping_reports_that_uncommitted_worktree_changes_can_be_restored(agent):
+    assert agent.dispatch({"type": "ping"})["worktree_uncommitted"] == 1
+
+
+def test_changed_worktree_travels_as_git_only_and_its_changes_are_restored_on_first_use(agent):
+    one, tree = changed_session(agent)
+    call(agent, "init", "two")
+    sync(agent, "one", "two", final=False, tolerant=True, worktree_uncommitted=True)
+    sync(agent, "one", "two", worktree_uncommitted=True)
+    two = agent.root / "two"
+    moved = two / WORKTREES_DIR / "s1"
+    # 改动随主仓库的 .git 走（存成提交），worktree 本身和干净的一样只带 .git。
+    assert sorted(p.name for p in moved.iterdir()) == [".git"]
+    ref = f"{worktree.UNCOMMITTED_REF}/s1"
+    saved = git(two, "rev-parse", ref)
+    mark = (two / ".git" / "worktrees" / "s1" / "coreman-rebuild").read_text().split()
+    assert mark == [git(one, "rev-parse", f"{worktree.BRANCH_PREFIX}s1"), saved]
+    assert worktree.ensure(two, "s1") == moved
+    assert_restored(moved)
+    assert git(two, "for-each-ref", worktree.UNCOMMITTED_REF) == ""
+    # 源节点上文件都在：下一轮不检出、不动工作树（只有删除的改动也一样），引用随之清掉。
+    assert worktree.ensure(one, "s1") == tree
+    assert not (tree / "old.py").exists() and (tree / ".env.local").exists()
+    assert git(one, "for-each-ref", worktree.UNCOMMITTED_REF) == ""
+
+
+def test_source_keeps_a_deletion_only_change_after_the_switch(agent):
+    one = dev_repo(agent)
+    tree = worktree.ensure(one, "s1")
+    (tree / "app.py").unlink()
+    call(agent, "init", "two")
+    sync(agent, "one", "two", worktree_uncommitted=True)
+    assert worktree.ensure(one, "s1") == tree
+    assert not (tree / "app.py").exists()
+    moved = agent.root / "two" / WORKTREES_DIR / "s1"
+    assert worktree.ensure(agent.root / "two", "s1") == moved
+    assert not (moved / "app.py").exists() and (moved / ".gitignore").exists()
+
+
+def test_changed_worktree_without_the_flag_still_travels_whole(agent):
+    one, _ = changed_session(agent)
+    call(agent, "init", "two")
+    sync(agent, "one", "two")
+    two = agent.root / "two"
+    moved = two / WORKTREES_DIR / "s1"
+    assert (moved / "app.py").read_text() == "print('session')\n"
+    # 内容已经和存下的一样：第一次用到时只删引用。
+    assert worktree.ensure(two, "s1") == moved
+    assert_restored(moved)
+    assert git(two, "for-each-ref", worktree.UNCOMMITTED_REF) == ""
+
+
+def test_full_copy_carries_uncommitted_worktree_changes_through_git(agent):
+    """整包复制不带 worktree 目录：改动存成提交随 .git 过去，目标重建 worktree 时放回。"""
+    one, _ = changed_session(agent)
+    manifest = call(agent, "export", "one")["manifest"]
+    paths = [entry["path"] for entry in manifest]
+    assert not any(path.startswith(WORKTREES_DIR) for path in paths)
+    two = agent.root / "two"
+    for entry in manifest:
+        source, target = one / entry["path"], two / entry["path"]
+        if source.is_dir() and not source.is_symlink():
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target, follow_symlinks=False)
+    # 源节点在另一台机器上：这里看不到它的 worktree。
+    shutil.rmtree(one)
+    moved = worktree.ensure(two, "s1")
+    assert moved == two / WORKTREES_DIR / "s1"
+    assert git(moved, "branch", "--show-current") == worktree.BRANCH_PREFIX + "s1"
+    assert_restored(moved)
+    assert git(two, "for-each-ref", worktree.UNCOMMITTED_REF) == ""
+
+
+def test_export_fails_when_uncommitted_changes_cannot_be_saved(agent, monkeypatch, caplog):
+    changed_session(agent)
+    monkeypatch.setattr(worktree, "UNCOMMITTED_LIMIT", 1)
+    caplog.set_level(logging.WARNING, logger="coreman-runtime")
+    with pytest.raises(OperationError, match="有 1 个会话的 worktree 里没提交的改动存不下来"):
+        call(agent, "export", "one")
+    with pytest.raises(OperationError, match="有 1 个会话的 worktree"):
+        call(agent, "export", "one", delta=True, worktree_uncommitted=True)
+    assert "worktree s1 not saved: 未跟踪文件合计超过上限" in caplog.text
+
+
+def test_saved_changes_stay_when_the_worktree_moved_on(agent):
+    one, tree = changed_session(agent)
+    assert worktree.save_uncommitted(one, tree)
+    ref = f"{worktree.UNCOMMITTED_REF}/s1"
+    saved = git(one, "rev-parse", ref)
+    git(tree, "add", "-A")
+    git(tree, "commit", "-q", "-m", "moved on")
+    worktree.restore_uncommitted(one, tree)
+    # HEAD 已经不是存下时的父提交：不动工作树，引用留着可手动找回。
+    assert git(one, "rev-parse", ref) == saved
+    assert git(tree, "status", "--porcelain") == ""
