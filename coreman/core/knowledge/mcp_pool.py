@@ -289,7 +289,8 @@ def seal(cipher: Cipher, credentials: dict[str, Any]) -> str:
 
 
 def unseal(cipher: Cipher, account: SkillMcpAccount) -> dict[str, Any]:
-    return json.loads(cipher.decrypt(account.credentials_enc, CREDENTIALS_AAD))
+    data: dict[str, Any] = json.loads(cipher.decrypt(account.credentials_enc, CREDENTIALS_AAD))
+    return data
 
 
 # ---- 续期 ----

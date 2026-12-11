@@ -57,7 +57,7 @@ class AccountIn(BaseModel):
     enabled: bool | None = None
 
 
-def account_out(row: SkillMcpAccount, names: dict[uuid.UUID, str]) -> dict[str, Any]:
+def account_out(row: SkillMcpAccount, names: dict[uuid.UUID, str | None]) -> dict[str, Any]:
     now = utcnow()
     today = now.date()
     cooling = row.cooldown_until is not None and row.cooldown_until > now

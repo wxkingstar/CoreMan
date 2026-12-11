@@ -299,6 +299,16 @@ coreman skills local-install report   # 打印一条在本机安装技能的命�
 
 `create` 默认新建为停用，加 `--enable` 直接启用；与已删除的技能同名时等于恢复并按本次内容重新配置。新建来源和技能、修改来源需要 AI 委员会或平台管理员角色。访问令牌只从文件或标准输入（`-`）读，不出现在命令行和输出里；`source-set` 不给 `--token-file` 时保留原令牌，改了仓库地址则须重新给令牌或 `--remove-token`。`--category` 会替换来源的全部分类。
 
+需要 OAuth 的 MCP 技能可以打开账号池，由平台统一授权（见 [技能管理](skills-management.md) 的「账号池」）：
+
+```bash
+coreman skills mcp-pool figma [on|off]          # 查看账号池；on/off 打开或关闭
+coreman skills mcp-pool-login figma             # 打印授权链接和下一步命令
+coreman skills mcp-pool-login-complete figma <会话> '回调地址' [--label 设计1]
+coreman skills mcp-pool-account figma 设计1 [--label 新名称] [--enabled on|off]
+coreman skills mcp-pool-remove figma 设计1 --yes
+```
+
 `env-exports` 把技能的固定环境组和所选数据库合并成 `export` 语句，输出的是明文，只有平台管理员能用，每次导出都记审计。`local-install` 所有成员都能用，命令里的令牌绑定本人和技能，30 分钟内有效，只支持 Git 安装的已启用技能。
 
 <!-- 以下各章接在「## 团队与用户」之后、「## 其余操作」之前 -->
