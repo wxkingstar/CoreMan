@@ -187,6 +187,13 @@ async def run_pass(
         src["state_mirror"] = dst["state_mirror"] = True
     if not final:
         src["tolerant"] = dst["tolerant"] = True
+    # 源节点把会话 worktree 没提交的改动存成提交随 .git 走、目标用到时放回：两端都能做时有改动的
+    # worktree 也只带 .git，不再整棵带（几百个 worktree 时整棵带会超出迁移上限）。只影响出清单。
+    listing = (
+        {"worktree_uncommitted": True}
+        if source_ping.get("worktree_uncommitted") and target_ping.get("worktree_uncommitted")
+        else {}
+    )
     if carry:
         # 这一遍原样带走的依赖目录（见 workspace_env）：两端节点的每一步都要带着同一份名单，两边的
         # 排除规则才对得上。为空时什么都不加。
@@ -199,7 +206,9 @@ async def run_pass(
     if not source_ping.get("workspace_read_raw"):
         # 与整包复制同一条规则（copy_files_once）：旧源节点读块时还附原文，块大了会超出响应上限。
         chunk_size = min(chunk_size, transfer.LEGACY_READ_CHUNK)
-    export = await transfer.node_call(source, cipher, "workspace-export", {**src, **remaining()})
+    export = await transfer.node_call(
+        source, cipher, "workspace-export", {**src, **listing, **remaining()}
+    )
     manifest = export.get("manifest")
     limit = transfer.DIRECT_MAX_FILES if route else transfer.MAX_FILES
     if not isinstance(manifest, list) or len(manifest) > limit:

@@ -1515,7 +1515,9 @@ class Workspace:
         tolerant = self.delta_mode and self.data.get("tolerant") is True
         # 增量同步的严格一遍：列不了的目录不能悄悄漏掉（最后一遍会把它当成源上没有、在目标删掉）。
         onerror = raise_walk_error if self.delta_mode and not tolerant else None
-        skips = self.worktree_skips() if self.delta_mode else set()
+        # 先把各会话 worktree 没提交的内容存进主仓库（整包复制、增量同步都做），再列 .git。
+        saved = self.save_worktrees()
+        skips = self.worktree_skips(saved) if self.delta_mode else set()
         for parent, dirs, files in os.walk(self.root, followlinks=False, onerror=onerror):
             self.deadline.check()
             here = Path(parent)
@@ -1699,11 +1701,65 @@ class Workspace:
             )
         )
 
-    def worktree_skips(self):
+    def dev_trees(self):
+        """开发模式的会话 worktree：(主仓库, worktree)。工作目录本身是仓库时看它，否则看多仓库工作区
+        里的各个仓库。"""
+        from . import worktree
+
+        repos = [self.root] if self.is_repo() else worktree.nested_repos(self.root)
+        for repo in repos:
+            folder = repo / WORKTREES_DIR
+            if folder.is_symlink() or not folder.is_dir():
+                continue
+            for tree in sorted(folder.iterdir()):
+                if tree.is_symlink() or not tree.is_dir() or not (tree / ".git").is_file():
+                    continue
+                yield repo, tree
+
+    def save_worktrees(self):
+        """换机导出前：各会话 worktree 没提交的内容存进主仓库（worktree.save_uncommitted），随 .git
+        去目标节点，那边用到这个会话时放回。整包复制不带 worktree 目录、增量同步也可能退回整包复制，
+        改动只能这样跟着走。存不下就报错让这次换机失败，不能把改动悄悄留在这台节点上。
+
+        返回存了内容的 worktree。"""
+        from . import worktree
+
+        saved = set()
+        try:
+            trees = list(self.dev_trees())
+        except OSError:
+            # 看不了的目录下面的列举也带不走：严格的一遍照常报错，预同步跳过。
+            return saved
+        count = 0
+        for repo, tree in trees:
+            self.deadline.check()
+            main, _ = self.linked_worktree(tree)
+            if main is None or main.resolve() != repo.resolve():
+                continue
+            try:
+                # 先按只读查看的规矩核对仓库配置：不在带执行类配置的仓库里跑 git add。
+                self.git(["rev-parse", "--git-dir"], repo)
+                with worktree.locked(repo):
+                    if worktree.save_uncommitted(repo, tree):
+                        saved.add(tree)
+            except (self.error, OSError) as exc:
+                count += 1
+                reason = str(exc)[:200] if isinstance(exc, self.error) else type(exc).__name__
+                LOG.warning("uncommitted changes of worktree %s not saved: %s", tree.name, reason)
+        if count:
+            raise self.error(
+                f"有 {count} 个会话的 worktree 里没提交的改动存不下来（如未跟踪文件过大），"
+                "为免丢失已停止换机；会话标识见运行时日志，请先提交或清理再换"
+            )
+        return saved
+
+    def worktree_skips(self, saved=frozenset()):
         """增量同步时开发模式 worktree 里不带的条目（相对工作目录的路径）：
 
         - 干净的（没有改动、没有未跟踪文件）：只带 `.git`，元数据目录里写 REBUILD_MARK 记下 HEAD，
           目标节点按 HEAD 检出回来（提交都在随迁的主仓库 .git 里）；
+        - 平台带 worktree_uncommitted（目标节点能放回 save_worktrees 存下的内容）时，`saved` 里
+          有改动的也按干净的处理：改动随主仓库的 .git 走，目标检出 HEAD 后再放回来；
         - 其余的：被忽略的文件与目录（构建产物等）不带。
 
         平台要原样带走的依赖目录照带（它在里面的 worktree 也不按干净处理）。看不了的 worktree
@@ -1728,12 +1784,12 @@ class Workspace:
                 try:
                     if tree.is_symlink() or not tree.is_dir() or not (tree / ".git").is_file():
                         continue
-                    skips |= self.worktree_skip(repo, tree)
+                    skips |= self.worktree_skip(repo, tree, tree in saved)
                 except (self.error, OSError, ValueError) as exc:
                     LOG.warning("worktree transfer scan skipped: %s", str(exc)[:200])
         return skips
 
-    def worktree_skip(self, repo, tree):
+    def worktree_skip(self, repo, tree, saved=False):
         main, gitdir = self.linked_worktree(tree)
         if main is None or main.resolve() != repo.resolve():
             return set()
@@ -1743,13 +1799,25 @@ class Workspace:
         mark = gitdir / REBUILD_MARK
         status = self.git([*args, "status", "--porcelain", "-z", "--untracked-files=normal"], main)
         holds_carry = any(root[: len(parts)] == parts for root in self.carry)
-        if not status.strip("\0") and not holds_carry:
+        clean = not status.strip("\0") or (saved and self.data.get("worktree_uncommitted") is True)
+        if clean and not holds_carry:
             head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
             if not SHA.fullmatch(head):
                 raise self.error("worktree HEAD 无效")
+            record = head
+            if status.strip("\0"):
+                # 改动存成的提交记在第二行：源节点上的 restore_skipped 据此认出文件都在、不检出。
+                from .worktree import UNCOMMITTED_REF
+
+                commit = self.git(
+                    ["rev-parse", "--verify", f"{UNCOMMITTED_REF}/{tree.name}^{{commit}}"], main
+                ).strip()
+                if not SHA.fullmatch(commit):
+                    raise self.error("worktree 改动的提交无效")
+                record = f"{head}\n{commit}"
             if mark.is_symlink():
                 mark.unlink()
-            replace_file(mark, (head + "\n").encode())
+            replace_file(mark, (record + "\n").encode())
             return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
         if mark.is_file() or mark.is_symlink():
             mark.unlink()
@@ -1947,9 +2015,11 @@ class Workspace:
             # 带凭证、非 HTTPS/SSH 的远端不往外传，整仓复制。
             self.agent.git_source(url, any_host=True)
             head = self.git(["rev-parse", "--verify", "HEAD"], repo).strip()
-            # 储藏也克隆不回来。
-            if not SHA.fullmatch(head) or self.optional(
-                ["rev-parse", "--verify", "--quiet", "refs/stash"], repo
+            # 储藏、会话 worktree 存下的未提交改动（worktree.UNCOMMITTED_REF）也克隆不回来。
+            if (
+                not SHA.fullmatch(head)
+                or self.optional(["rev-parse", "--verify", "--quiet", "refs/stash"], repo)
+                or self.optional(["for-each-ref", "--count=1", "refs/coreman/uncommitted"], repo)
             ):
                 return None
             branch = self.optional(["symbolic-ref", "--quiet", "--short", "HEAD"], repo)

@@ -1608,6 +1608,9 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 换机时会话 worktree 没提交的改动存成提交随 .git 走，目标用到时放回：增量同步可以
+                # 把有改动的 worktree 也只带 .git（平台传 worktree_uncommitted）。
+                "worktree_uncommitted": 1,
                 # 换机可只传有变化的文件（workspace-delta、workspace-skills）：目标留着上次的副本
                 # 当基准。
                 "workspace_delta": 1 if delta.SUPPORTED and self.delta_sync is True else 0,

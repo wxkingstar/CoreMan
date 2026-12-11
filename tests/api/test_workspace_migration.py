@@ -3443,6 +3443,8 @@ async def test_delta_sync_ships_only_what_changed_and_keeps_the_baseline(
     ]
     export = next(p for op, p in seen if op == "workspace-export")
     assert export["delta"] is True and "git" not in export and "state_mirror" not in export
+    # 两端都能把会话 worktree 的改动存成提交、放回来：有改动的 worktree 也只带 .git。
+    assert export["worktree_uncommitted"] is True
     packed = next(p for op, p in seen if op == "workspace-pack" and p["action"] == "create")
     assert sorted(e["path"] for e in packed["manifest"]) == ["added.txt", "changed.txt"]
     planned = next(p for op, p in seen if op == "workspace-delta" and p["action"] == "plan")
@@ -3463,6 +3465,32 @@ async def test_delta_sync_ships_only_what_changed_and_keeps_the_baseline(
         {"type": "workspace-info", "working_dir": str(moved), "bot_id": str(bot.id)}
     )
     assert info["owned"] is True and info["partial"] is False
+
+
+@pytest.mark.parametrize("stale", ["source", "target"])
+async def test_changed_worktrees_travel_whole_when_a_node_cannot_restore_saved_changes(
+    client, db_session, monkeypatch, tmp_path, stale
+):
+    """任一端节点不报 worktree_uncommitted：增量同步照旧把有改动的 worktree 整棵带上。"""
+    from coreman.core.bots import workspace_transfer
+
+    bot, old, target, agents, seen = await _delta_agents(db_session, tmp_path, monkeypatch)
+    old_id = target.id if stale == "target" else old.id
+    real = workspace_transfer.call_agent
+
+    async def call(relay, cipher, operation, payload=None):
+        result = await real(relay, cipher, operation, payload)
+        if operation == "ping" and relay.id == old_id:
+            result = {k: v for k, v in result.items() if k != "worktree_uncommitted"}
+        return result
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", call)
+    monkeypatch.setattr(memory_transfer, "call_agent", call)
+    response = await _copy_switch(client, db_session, bot, target)
+    assert response.status_code == 200, response.text
+    exports = [p for op, p in seen if op == "workspace-export"]
+    assert exports and all(p["delta"] is True for p in exports)
+    assert not any("worktree_uncommitted" in p for p in exports)
 
 
 @pytest.mark.parametrize("why", ["setting-off", "no-setting", "old-target", "old-source"])
@@ -5438,7 +5466,7 @@ ENV_OFF_DELTA_CALLS = [
     ("ping", (), {}),
     (
         "workspace-export",
-        ("bot_id", "deadline", "delta", "working_dir"),
+        ("bot_id", "deadline", "delta", "working_dir", "worktree_uncommitted"),
         {"delta": True, "working_dir": "source"},
     ),
     (
@@ -5504,7 +5532,7 @@ ENV_OFF_PRESYNC_CALLS = [
     ("workspace-probe", _PROBE, {"action": "remove", "working_dir": "source"}),
     (
         "workspace-export",
-        ("bot_id", "deadline", "delta", "tolerant", "working_dir"),
+        ("bot_id", "deadline", "delta", "tolerant", "working_dir", "worktree_uncommitted"),
         {"delta": True, "tolerant": True, "working_dir": "source"},
     ),
     (
