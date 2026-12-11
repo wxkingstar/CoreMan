@@ -36,6 +36,7 @@ from coreman.core.db.models import (
     FeishuSentMessage,
     InboundEvent,
     RelayServer,
+    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -984,7 +985,48 @@ async def settle_turn(
     base_url: str,
     error_code: str | None = None,
 ) -> str | None:
-    """`final_transition` 的本体：按一轮的回复（body，已去掉末尾提示）定任务的结果。"""
+    """`final_transition` 的本体：按一轮的回复（body，已去掉末尾提示）定任务的结果。
+
+    不出声的复查（`execute.QUIET_KEY`）定完结果后，事情往下走了就在代表人私聊里补一句。
+    """
+    state = await _settle_turn(
+        session,
+        code=code,
+        bot_id=bot_id,
+        chat_task_id=chat_task_id,
+        body=body,
+        log_status=log_status,
+        error_message=error_message,
+        base_url=base_url,
+        error_code=error_code,
+    )
+    turn = await session.get(Task, chat_task_id)
+    if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
+        row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
+        if row is not None and row.assignee_bot_id == bot_id:
+            await execute.speak_after_recheck(
+                session,
+                row,
+                bot_id=bot_id,
+                chat_task_id=chat_task_id,
+                state=state,
+                base_url=base_url,
+            )
+    return state
+
+
+async def _settle_turn(
+    session: AsyncSession,
+    *,
+    code: str | None,
+    bot_id: uuid.UUID,
+    chat_task_id: int,
+    body: str,
+    log_status: str,
+    error_message: str | None,
+    base_url: str,
+    error_code: str | None = None,
+) -> str | None:
     row = (
         await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
         if code

@@ -69,6 +69,21 @@ async def test_decision_wakes_the_task_waiting_on_that_request(client, secured, 
     assert (await _fresh(db_session, row)).waiting_on["kind"] == "queue"
 
 
+async def test_decision_on_another_request_leaves_a_task_waiting_on_its_own(
+    client, secured, db_session
+):
+    bot, row, _, alice, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row, ref="#356")
+    alice.login_name = "alice-login"
+    await db_session.commit()
+    # 同一个代表人名下的另一张申请批了：这件登记的是 356，不叫。
+    other = await post(client, ref="363", status="approved", requester="alice-login")
+    assert other.json() == {"ok": True, "woke": 0}
+    row = await _fresh(db_session, row)
+    assert "notice" not in row.waiting_on["approval"]
+    assert await wakeups.tick(db_session, datetime.now(UTC)) == 0
+
+
 async def test_decision_falls_back_to_the_requester_then_to_everything_waiting(
     client, secured, db_session
 ):

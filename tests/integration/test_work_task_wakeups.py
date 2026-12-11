@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import select, update
@@ -10,6 +11,7 @@ from sqlalchemy import select, update
 from coreman.core.db.models import (
     Bot,
     CredentialRequest,
+    OutboxItem,
     RelayServer,
     RuntimeNode,
     Task,
@@ -17,7 +19,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
-from coreman.core.work_tasks import flow, wakeups
+from coreman.core.work_tasks import execute, flow, wakeups
 from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_execution import _run
 from tests.integration.test_work_task_stuck import _fresh, _queued, _started
@@ -311,6 +313,94 @@ async def test_approval_wait_stops_for_a_person_after_a_day(db_session):
     await db_session.commit()
     row = await _fresh(db_session, row)
     assert row.waiting_on["kind"] == "human" and "满一天" in row.waiting_on["human_text"]
+
+
+async def _sent(db_session, row: WorkTask) -> list[OutboxItem]:
+    """平台在私聊里为这件事发的话（开工那句、复查后补的那句）。"""
+    return list(
+        await db_session.scalars(
+            select(OutboxItem)
+            .where(
+                OutboxItem.kind == "send",
+                OutboxItem.dedupe_key.like(f"work-task:{row.id}:%"),
+            )
+            .order_by(OutboxItem.id)
+        )
+    )
+
+
+async def _recheck(db_session, row: WorkTask) -> Task:
+    """到点兜底复查：返回排出来的那一轮。"""
+    at = datetime.fromisoformat(row.waiting_on["approval"]["next_at"])
+    assert await wakeups.tick(db_session, at + timedelta(seconds=30)) == 1
+    await db_session.commit()
+    (queued,) = await _queued(db_session, row)
+    return queued
+
+
+async def test_approval_recheck_stays_quiet_until_something_happens(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row, ref="#321")
+    before = len(await _sent(db_session, row))
+
+    # 还没批、接着等：不说开工，回复不进私聊，收尾也不补话。
+    queued = await _recheck(db_session, row)
+    assert queued.payload["work_silent"] and queued.payload[execute.QUIET_KEY]
+    row = await _await_approval(db_session, bot, await _fresh(db_session, row))
+    assert len(await _sent(db_session, row)) == before
+
+    # 批了、接着做完：在代表人私聊里补一句现在怎样。
+    await _recheck(db_session, await _fresh(db_session, row))
+    turn = await _turn(db_session, row)
+    await _settle(db_session, row, bot, turn, f"{row.code} 完成：已上线", status="success")
+    (said,) = (await _sent(db_session, row))[before:]
+    assert said.dedupe_key.endswith(":recheck")
+    assert said.target["chat_id"] == "oc_alice"
+    assert row.code in said.payload["markdown"] and "复查审批后有了进展" in said.payload["markdown"]
+
+
+async def test_approval_recheck_someone_asked_about_is_heard(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row)
+    later = datetime.fromisoformat(row.waiting_on["approval"]["checked_at"]) + timedelta(minutes=3)
+    assert await wakeups.asked_note(db_session, row.id, later)
+    assert await wakeups.tick(db_session, later) == 1
+    await db_session.commit()
+    (queued,) = await _queued(db_session, row)
+    assert not queued.payload["work_silent"] and execute.QUIET_KEY not in queued.payload
+    # 接着等时 asked 清掉：下一次兜底复查又不出声。
+    row = await _await_approval(db_session, bot, await _fresh(db_session, row))
+    assert "asked" not in row.waiting_on["approval"]
+
+
+async def test_approval_wait_keeps_its_start_across_a_quota_resume(db_session):
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row, ref="356")
+    since = row.waiting_on["approval"]["since"]
+    await _recheck(db_session, row)
+    # 复查那一轮撞上额度：停下等额度，到点接着做的这一轮同样不出声。
+    turn = await _turn(db_session, row)
+    await _settle(db_session, row, bot, turn, LIMIT, code="rate_limited")
+    row = await _fresh(db_session, row)
+    at = datetime.fromisoformat(row.waiting_on["resume_at"])
+    assert await wakeups.tick(db_session, at + timedelta(seconds=30)) == 1
+    await db_session.commit()
+    (queued,) = await _queued(db_session, row)
+    assert queued.payload["work_trigger"] == "quota" and queued.payload[execute.QUIET_KEY]
+    # 接着做的这一轮还是接着等：等了多久从最初算，24 小时的上限不被重置。
+    row = await _await_approval(db_session, bot, await _fresh(db_session, row))
+    assert row.waiting_on["approval"]["since"] == since
+
+
+async def test_approval_fallback_is_longer_when_the_callback_is_wired(db_session, monkeypatch):
+    monkeypatch.setattr(
+        wakeups, "get_settings", lambda: SimpleNamespace(approval_callback_secret="set")
+    )
+    bot, row, _, _, _, _ = await _started(db_session)
+    row = await _await_approval(db_session, bot, row)
+    approval = row.waiting_on["approval"]
+    gap = datetime.fromisoformat(approval["next_at"]) - datetime.fromisoformat(approval["since"])
+    assert gap == wakeups.APPROVAL_EVERY_WITH_CALLBACK
 
 
 async def test_result_handed_to_the_lead_carries_the_latest_turn(db_session):

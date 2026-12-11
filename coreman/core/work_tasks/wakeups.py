@@ -12,7 +12,9 @@
 - 等别人在审批系统里审批（`wait_for_approval`，`waiting_on.kind == "approval"`）：审批系统有了
   结果回调平台（`decided`，见 api/routers/approval_callback.py），等这张申请的事立刻复查、接着做；
   有人问进展时也立刻复查一次（`check_now`）。回调可能没接、可能丢，所以另有定时复查兜底
-  （`APPROVAL_EVERY`）。等满 24 小时转成停下等人。
+  （`approval_every`）。等满 24 小时转成停下等人。复查那一轮不出声：还没批、接着等的不发任何
+  消息；审批有了结果、事情往下走了，平台在代表人私聊里补一句（`execute.speak_after_recheck`）。
+  有人问了进展的那一次照常出声。
 
 「等额度」和等审批这两类不算子任务有了结果（`flow.settled`），上级不会被叫醒；放弃自动接着做时才
 转成停下等人。每次自动动作都在经过里记一笔。
@@ -32,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import tasks
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
+from coreman.core.config import get_settings
 from coreman.core.db.models import (
     Bot,
     CredentialRequest,
@@ -75,8 +78,10 @@ MISSING_COMMAND = re.compile(
     re.IGNORECASE,
 )
 # 等审批：结果靠审批系统回调；这是兜底的定时复查间隔（回调没接或丢了时用），等满
-# APPROVAL_MAX 停下等人。每次复查是执行员工的一轮，间隔不宜短。
+# APPROVAL_MAX 停下等人。每次复查是执行员工的一轮，间隔不宜短；接了回调时兜底只防回调丢，
+# 再拉长一些。
 APPROVAL_EVERY = timedelta(minutes=30)
+APPROVAL_EVERY_WITH_CALLBACK = timedelta(hours=2)
 APPROVAL_MAX = timedelta(hours=24)
 # 审批系统回调里认的结果。
 APPROVAL_DECISIONS = ("approved", "rejected", "expired", "cancelled")
@@ -175,6 +180,15 @@ def shown(at: datetime) -> str:
     return f"{at.astimezone(ZONE):%m-%d %H:%M}（北京时间）"
 
 
+def approval_every() -> timedelta:
+    """兜底复查的间隔：接了审批结果回调（配了密钥）时拉长，没接时（读不到配置也算）30 分钟。"""
+    try:
+        secret = get_settings().approval_callback_secret
+    except Exception:  # noqa: BLE001 拿不到配置就当没接
+        return APPROVAL_EVERY
+    return APPROVAL_EVERY_WITH_CALLBACK if secret else APPROVAL_EVERY
+
+
 def waiting_retry(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == RETRY
 
@@ -182,6 +196,24 @@ def waiting_retry(row: WorkTask) -> bool:
 def _ref(raw: Any) -> str:
     """申请编号比对用的写法：去掉空白、开头的 #，不分大小写。"""
     return str(raw or "").strip().lstrip("#").strip().lower()
+
+
+# 中断后平台自动接着做的触发方式：接着的是被中断的那一轮。
+RESUMED = ("quota", "retry", "runtime")
+
+
+async def _rechecking_turn(session: AsyncSession, row: WorkTask) -> bool:
+    """这一轮是不是平台叫来复查审批的：最近一轮是复查，或是复查中断后自动接着做的。"""
+    triggers = await session.scalars(
+        select(WorkTaskRun.trigger)
+        .where(WorkTaskRun.work_task_id == row.id)
+        .order_by(WorkTaskRun.id.desc())
+        .limit(MAX_QUOTA_RETRIES + MAX_RETRIES + 2)
+    )
+    for trigger in triggers:
+        if trigger not in RESUMED:
+            return trigger == service.APPROVAL
+    return False
 
 
 async def wait_approval(
@@ -196,17 +228,11 @@ async def wait_approval(
     """`wait_for_approval`：这件事改成等审批，这一轮结束；返回下一次兜底复查的时间。
 
     `ref` 是审批系统里那张申请的编号：审批系统回调时靠它认出是哪件事在等。
-    这一轮本身就是平台叫来复查的：接着上一次算等了多久，没再给编号的沿用上一次的；
-    否则从现在起算。
+    这一轮本身就是平台叫来复查的（复查那一轮中断后平台自动接着做的也算）：接着上一次算等了
+    多久，没再给编号的沿用上一次的；否则从现在起算。
     """
     since = now
-    run = await session.scalar(
-        select(WorkTaskRun)
-        .where(WorkTaskRun.work_task_id == row.id)
-        .order_by(WorkTaskRun.id.desc())
-        .limit(1)
-    )
-    if run is not None and run.trigger == service.APPROVAL:
+    if await _rechecking_turn(session, row):
         last = await session.scalar(
             select(WorkTaskEvent)
             .where(
@@ -223,7 +249,7 @@ async def wait_approval(
         except ValueError:
             since = now
         ref = ref or str((approval or {}).get("ref") or "")
-    next_at = now + APPROVAL_EVERY
+    next_at = now + approval_every()
     state = {
         "what": what,
         "ref": ref,
@@ -252,7 +278,8 @@ async def wait_approval(
 async def check_now(session: AsyncSession, root_id: int, now: datetime) -> list[WorkTask]:
     """有人问这件事的进展：下面在等审批的立刻复查一次（下一次巡检就叫），返回这几件。
 
-    刚查过的（`APPROVAL_FRESH` 以内）不动：连着问几句不会连着叫。
+    刚查过的（`APPROVAL_FRESH` 以内）不动：连着问几句不会连着叫。有人问过的这一次复查照常出声
+    （`asked`），他等着听结果。
     """
     rows = list(
         await session.scalars(
@@ -274,7 +301,10 @@ async def check_now(session: AsyncSession, root_id: int, now: datetime) -> list[
             checked = None
         if checked is not None and now - checked < APPROVAL_FRESH:
             continue
-        row.waiting_on = {**waiting, "approval": {**approval, "next_at": now.isoformat()}}
+        row.waiting_on = {
+            **waiting,
+            "approval": {**approval, "next_at": now.isoformat(), "asked": now.isoformat()},
+        }
     return rows
 
 
@@ -286,6 +316,8 @@ async def decided(
     先按申请编号认（`wait_for_approval` 的 ref）；没有对上的，按申请人认（登录名或邮箱，
     他是哪些等审批的事的代表人）；还对不上，在等审批的都复查一次：多查一轮没坏处，
     漏掉了就要等到兜底的定时复查。
+    回调带了编号、又没对上时，登记了别的编号的事不是在等这张，不叫：后两步只在没登记编号的
+    事里找（同一个代表人名下常有好几张申请，按申请人认会把等别的申请的事也叫起来）。
     """
     rows = list(
         await session.scalars(
@@ -301,12 +333,12 @@ async def decided(
     if not rows:
         return 0
     key = _ref(ref)
-    hit = [
-        r
-        for r in rows
-        if key and _ref(((r.waiting_on or {}).get("approval") or {}).get("ref")) == key
-    ]
+    hit = [r for r in rows if key and _waited_ref(r) == key]
     matched = bool(hit)
+    if not hit and key:
+        rows = [r for r in rows if not _waited_ref(r)]
+        if not rows:
+            return 0
     who = requester.strip().lower()
     if not hit and who:
         ids = set(
@@ -325,6 +357,11 @@ async def decided(
         approval["notice"] = {"ref": ref, "status": status, "matched": matched}
         row.waiting_on = {**waiting, "approval": approval}
     return len((hit or rows)[:BATCH])
+
+
+def _waited_ref(row: WorkTask) -> str:
+    """这件事登记的申请编号（比对用的写法），没登记是空串。"""
+    return _ref(((row.waiting_on or {}).get("approval") or {}).get("ref"))
 
 
 def _notice(approval: dict[str, Any]) -> str:
@@ -679,7 +716,9 @@ async def _restart(
     note: str,
     user: User | None = None,
     detail: dict[str, Any] | None = None,
+    quiet: bool = False,
 ) -> bool:
+    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声（见 execute.start）。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
         return False
@@ -692,6 +731,8 @@ async def _restart(
         as_user = user if row.principal_user_id != user.id else None
     else:
         as_user = await _last_actor(session, row)
+    # 调度员交来的、群里发起的：本来就不出声，结果由平台交回上级或进展卡。
+    unheard = row.requester_bot_id is not None or progress.group_root(row)
     try:
         async with session.begin_nested():
             await execute.start(
@@ -705,7 +746,8 @@ async def _restart(
                     **({"user_id": str(user.id), "name": name_of(user)} if user else {}),
                 },
                 note=note,
-                silent=row.requester_bot_id is not None or progress.group_root(row),
+                silent=unheard,
+                quiet=quiet and not unheard,
                 as_user=as_user,
             )
     except WorkTaskError as exc:
@@ -715,6 +757,18 @@ async def _restart(
         log.warning("work_task_auto_resume_failed", code=code, reason=exc.message)
         return False
     return True
+
+
+async def _interrupted_quietly(session: AsyncSession, row: WorkTask) -> bool:
+    """被中断的那一轮是不出声的复查：接着做的这一轮也不出声。"""
+    chat_task_id = await session.scalar(
+        select(WorkTaskRun.chat_task_id)
+        .where(WorkTaskRun.work_task_id == row.id)
+        .order_by(WorkTaskRun.id.desc())
+        .limit(1)
+    )
+    turn = await session.get(Task, chat_task_id) if chat_task_id is not None else None
+    return turn is not None and bool((turn.payload or {}).get(execute.QUIET_KEY))
 
 
 async def _give_up(session: AsyncSession, row: WorkTask, reason: str, base_url: str) -> None:
@@ -792,6 +846,7 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
             trigger=trigger,
             note=head + NOTE_CONTINUE,
             detail={"reason": waiting.get("reason")},
+            quiet=await _interrupted_quietly(session, row),
         ):
             woke += 1
         else:
@@ -834,6 +889,8 @@ async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
                 "被拒了、申请失效了或审批人不对，用 report_stuck 写明要谁做什么。"
             ),
             detail={"reason": service.APPROVAL},
+            # 有人问了进展的那一次照常出声；到点兜底、审批系统通知的复查不出声。
+            quiet=not approval.get("asked"),
         ):
             woke += 1
         else:
