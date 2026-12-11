@@ -1195,6 +1195,33 @@ class Agent:
                 event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
         self.clean_stale_worktrees(assigned)
+        self.tidy_workspaces(assigned)
+
+    def tidy_workspaces(self, assigned: list[str]) -> None:
+        """本实例在用的员工目录做定期清理（见 housekeeping）。会删整个临时克隆、挪走 tmp/ 里的
+        旧文件，所以拿不到工作目录操作锁（换机导出、导入正在进行）或增量同步写到一半时跳过。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import housekeeping
+        from .workspace import marker_data
+
+        for directory in assigned:
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            if path.is_symlink() or not path.is_dir():
+                continue
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                if not marker_data(path).get("syncing"):
+                    housekeeping.tidy(path)
+            except (OperationError, OSError) as exc:
+                event = {"event": "workspace_cleanup_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+            finally:
+                self.lock.release()
 
     def clean_stale_worktrees(self, assigned: list[str]) -> None:
         """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，

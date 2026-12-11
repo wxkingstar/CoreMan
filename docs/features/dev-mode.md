@@ -49,6 +49,8 @@ AI 员工编辑页 →「更多设置」→ 体验 →「开发模式」，默�
 - 闲置超过 24 小时、还留着的 worktree（多半是没合并的），删掉其中被 Git 忽略的整个目录：`node_modules`、`.next`、`dist`、`.venv` 这类依赖和构建产物，下次用时重新安装、构建。被忽略的单个文件（如 `.env`）和 `.claude`、`.agents`、`.codex` 等 Agent 配置目录不动。
 - 没合并的 worktree 本身不清理，推没推送都一样，由人定期审查要不要保留。在节点上执行 `git -C <工作目录> worktree list` 可以看到全部 worktree；确认不要了，用 `git worktree remove` 删掉。
 
+worktree 之外 AI 自己克隆的仓库、虚拟环境和 `tmp/` 的清理见 [workspace-cleanup.md](workspace-cleanup.md)。
+
 换运行时，源节点先把每个 worktree 里没提交的内容（改动、删除、没被 Git 忽略的未跟踪文件）存成主仓库里 `refs/coreman/uncommitted/<会话>` 这个提交，随仓库的 `.git` 一起过去。凭据名的未跟踪文件（`.env*` 等）和被忽略的文件不存，和换机复制的规矩一样。到了新节点，这个会话下一轮开始时先按 HEAD 检出 worktree，再把这些内容放回工作树（暂存区仍是 HEAD），然后删掉这个引用。HEAD 已经不是存下时的那个提交、或工作树另有改动时不放回，引用留着，可以手动找回。存不下来（例如一个 worktree 的未跟踪文件合计超过 2G）时这次换机失败，并说明是哪个会话，不会把改动留在原节点上。
 
 整包复制不带 worktree 目录，worktree 靠上面这一步和分支在新节点重建。增量同步时 worktree 里被忽略的文件和目录不带（平台要原样带走的依赖目录除外）；两端节点都能放回存下的内容时，worktree 无论有没有改动都只带 `.git`，否则有改动的 worktree 照旧整个带过去。这样几百个 worktree 也不会让增量同步超出迁移上限。
