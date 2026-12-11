@@ -38,9 +38,9 @@ watch(() => [props.visible, props.relayIds.join(','), days.value] as const, () =
 const total = (row: RuntimeBotUsage) => totalTokens(row)
 /** 默认按 Token 合计倒序，用量最大的员工排在最前。 */
 const rows = computed(() => [...items.value].sort((a, b) => total(b) - total(a) || b.messages - a.messages || a.name.localeCompare(b.name)))
-const compact = (value: number) => new Intl.NumberFormat(locale.value, { notation: 'compact', maximumFractionDigits: 1 }).format(value)
+const compact = (value: number) => new Intl.NumberFormat(locale.value, { notation: 'compact', maximumFractionDigits: 0 }).format(value)
 const tokens = (value: number | null) => value == null ? '—' : compact(value)
-const money = (value: number | null) => value == null ? '—' : `$${value.toFixed(2)}`
+const money = (value: number | null) => value == null ? '—' : `$${Math.round(value).toLocaleString()}`
 const full = (value: number | null) => value == null ? t('runtimeBots.unmeasured') : value.toLocaleString()
 
 const sum = computed(() => {
@@ -58,6 +58,9 @@ function summary() {
   cells.push(...tokenKeys.map(k => compact(sum.value.tokens[k])), compact(sum.value.total), money(sum.value.cost))
   return cells
 }
+/** 柱状条长度：相对于这批员工里 Token 合计最大的一位。 */
+const maxTotal = computed(() => Math.max(0, ...items.value.map(total)))
+const barPct = (row: RuntimeBotUsage) => maxTotal.value ? Math.max(total(row) ? 1 : 0, Math.round(total(row) / maxTotal.value * 100)) : 0
 const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUsage, b: RuntimeBotUsage) => (pick(a) ?? -1) - (pick(b) ?? -1)
 </script>
 
@@ -65,7 +68,7 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
   <el-dialog
     :model-value="visible"
     :title="t('runtimeBots.title', { name: title })"
-    width="1100px"
+    width="min(1440px, 96vw)"
     data-test="runtime-bots-dialog"
     @update:model-value="emit('update:visible', $event)"
   >
@@ -103,7 +106,7 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
     >
       <el-table-column
         :label="t('runtimeBots.bot')"
-        min-width="180"
+        min-width="200"
         fixed
       >
         <template #default="{ row }: { row: RuntimeBotUsage }">
@@ -154,7 +157,7 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
       <el-table-column
         prop="messages"
         :label="t('runtimeBots.messages')"
-        width="90"
+        width="100"
         align="right"
         sortable
       />
@@ -162,7 +165,7 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
         v-for="key in tokenKeys"
         :key="key"
         :label="t(`statistics.${key}`)"
-        width="118"
+        width="140"
         align="right"
         sortable
         :sort-method="sortBy(r => r[key])"
@@ -173,18 +176,29 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
       </el-table-column>
       <el-table-column
         :label="t('statistics.tokens')"
-        width="110"
-        align="right"
+        min-width="240"
         sortable
         :sort-method="sortBy(total)"
       >
         <template #default="{ row }: { row: RuntimeBotUsage }">
-          <strong :title="full(total(row))">{{ compact(total(row)) }}</strong>
+          <div
+            class="total-cell"
+            :title="full(total(row))"
+          >
+            <div class="bar-track">
+              <div
+                class="bar"
+                data-test="runtime-bots-bar"
+                :style="{ width: `${barPct(row)}%` }"
+              />
+            </div>
+            <strong>{{ compact(total(row)) }}</strong>
+          </div>
         </template>
       </el-table-column>
       <el-table-column
         :label="t('runtimeBots.cost')"
-        width="110"
+        width="120"
         align="right"
         sortable
         :sort-method="sortBy(r => r.cost_usd)"
@@ -201,5 +215,11 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
 .head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .muted { color: var(--el-text-color-secondary); }
 .bot-cell { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.total-cell { display: flex; align-items: center; gap: 8px; }
+.bar-track { flex: 1; height: 10px; border-radius: 5px; background: var(--el-fill-color); overflow: hidden; }
+.bar { height: 100%; border-radius: 5px; background: var(--el-color-primary); }
+.total-cell strong { min-width: 56px; text-align: right; }
+/* 表头、单元格都不折行，放不下时表格横向滚动。 */
+:deep(.el-table .cell) { white-space: nowrap; }
 .ellipsis { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
