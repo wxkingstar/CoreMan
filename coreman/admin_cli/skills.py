@@ -72,6 +72,135 @@ def register(ops: Any) -> None:
     p.add_argument("--unset", action="append", metavar="KEY", help="删除变量，可重复")
     p.add_argument("--tag", action="append", metavar="标签", help="替换全部标签，可重复")
     register_more(ops)
+    register_pool(ops)
+
+
+# ---- OAuth MCP 技能的账号池 ----------------------------------------------------------------
+
+
+def register_pool(ops: Any) -> None:
+    p = leaf(ops, "mcp-pool", "查看或开关 OAuth MCP 技能的账号池（平台统一授权）", mcp_pool)
+    p.add_argument("skill")
+    p.add_argument("state", type=on_off, metavar="on|off", nargs="?", help="不给则只查看")
+    p = leaf(ops, "mcp-pool-login", "给账号池添加账号：打印授权链接", mcp_pool_login)
+    p.add_argument("skill")
+    p = leaf(
+        ops,
+        "mcp-pool-login-complete",
+        "提交授权后浏览器跳转到的回调地址，把账号加进账号池",
+        mcp_pool_login_complete,
+    )
+    p.add_argument("skill")
+    p.add_argument("login_id", metavar="会话", help="mcp-pool-login 打印的会话")
+    p.add_argument("callback_url", metavar="回调地址", help="授权后浏览器地址栏里的完整地址")
+    p.add_argument("--label", default="", help="账号名称，不给则自动编号")
+    p = leaf(ops, "mcp-pool-account", "修改账号池里的账号（名称、暂停或恢复）", mcp_pool_account)
+    p.add_argument("skill")
+    p.add_argument("account", help="账号名称或 id")
+    p.add_argument("--label", help="新名称")
+    p.add_argument("--enabled", type=on_off, metavar="on|off", help="off 暂停，on 恢复并清除冷却")
+    p = leaf(ops, "mcp-pool-remove", "从账号池删除账号", mcp_pool_remove)
+    p.add_argument("skill")
+    p.add_argument("account", help="账号名称或 id")
+    add_yes(p)
+
+
+def pool_url(skill: dict[str, Any]) -> str:
+    return f"{SKILLS}/{skill['id']}/mcp-pool"
+
+
+def print_pool(skill: dict[str, Any], data: dict[str, Any]) -> None:
+    print(f"{skill['name']} 账号池：{'已打开' if data['enabled'] else '未打开'}")
+    if data["enabled"]:
+        output.table(
+            data["accounts"],
+            [
+                ("名称", "label"),
+                ("id", "id"),
+                ("状态", pool_state),
+                ("今日调用", "usage_today"),
+                ("授权人", "authorized_by"),
+                ("最近错误", "last_error"),
+            ],
+            empty="还没有账号，用 mcp-pool-login 添加",
+        )
+
+
+def pool_state(row: dict[str, Any]) -> str:
+    if row["status"] == "invalid":
+        return "授权失效"
+    if not row["enabled"]:
+        return "已暂停"
+    if row["cooling_until"]:
+        return f"冷却到 {row['cooling_until']}"
+    return "可用"
+
+
+async def pool_account_id(c: AdminClient, skill: dict[str, Any], name: str) -> str:
+    accounts = (await c.get(pool_url(skill)))["accounts"]
+    hits = [a for a in accounts if name in (str(a["id"]), a["label"])]
+    if len(hits) != 1:
+        raise CliError(f"账号池里{'没有' if not hits else '有多个'}账号「{name}」，请用 id")
+    return str(hits[0]["id"])
+
+
+def pool_reply(args: argparse.Namespace, skill: dict[str, Any], data: dict[str, Any]) -> int:
+    if args.json:
+        output.dump(data)
+    else:
+        print_pool(skill, data)
+    return 0
+
+
+async def mcp_pool(c: AdminClient, args: argparse.Namespace) -> int:
+    skill = await c.skill(args.skill)
+    if args.state is None:
+        data = await c.get(pool_url(skill))
+    else:
+        data = await c.request("PUT", pool_url(skill), body={"enabled": args.state})
+    return pool_reply(args, skill, data)
+
+
+async def mcp_pool_login(c: AdminClient, args: argparse.Namespace) -> int:
+    skill = await c.skill(args.skill)
+    data = await c.request("POST", f"{pool_url(skill)}/login")
+    if args.json:
+        output.dump(data)
+        return 0
+    print(
+        f"请在 {data['expires_in']} 秒内在浏览器打开下面的链接，登录要加进账号池的账号并授权：\n"
+        f"{data['authorization_url']}"
+    )
+    print(
+        "\n授权后浏览器会跳到一个打不开的回调地址，复制地址栏里的完整地址，执行：\n"
+        f"coreman skills mcp-pool-login-complete {skill['name']} {data['login_id']} '回调地址'"
+    )
+    return 0
+
+
+async def mcp_pool_login_complete(c: AdminClient, args: argparse.Namespace) -> int:
+    skill = await c.skill(args.skill)
+    body = {"login_id": args.login_id, "callback_url": args.callback_url, "label": args.label}
+    data = await c.request("POST", f"{pool_url(skill)}/login/complete", body=body)
+    return pool_reply(args, skill, data)
+
+
+async def mcp_pool_account(c: AdminClient, args: argparse.Namespace) -> int:
+    skill = await c.skill(args.skill)
+    body = changed(args, {"label": "label", "enabled": "enabled"})
+    if not body:
+        raise CliError("至少给出 --label 或 --enabled")
+    account = await pool_account_id(c, skill, args.account)
+    data = await c.request("PATCH", f"{pool_url(skill)}/accounts/{account}", body=body)
+    return pool_reply(args, skill, data)
+
+
+async def mcp_pool_remove(c: AdminClient, args: argparse.Namespace) -> int:
+    skill = await c.skill(args.skill)
+    account = await pool_account_id(c, skill, args.account)
+    require_yes(args, f"从 {skill['name']} 的账号池删除账号 {args.account}")
+    data = await c.request("DELETE", f"{pool_url(skill)}/accounts/{account}")
+    return pool_reply(args, skill, data)
 
 
 async def source_keys(c: AdminClient) -> dict[str, str]:

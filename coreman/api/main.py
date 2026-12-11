@@ -71,6 +71,7 @@ from coreman.api.routers import (
     self_reminders,
     skill_catalog,
     skill_local,
+    skill_mcp_pool,
     statistics,
     system_access_admin,
     system_batches,
@@ -212,6 +213,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(work_task_tools.router)
     app.include_router(repo_gates.router)
     app.include_router(skill_catalog.router)
+    app.include_router(skill_mcp_pool.admin_router)
+    app.include_router(skill_mcp_pool.router)
     app.include_router(skill_local.router)
     app.include_router(skill_local.public_router)
     app.include_router(statistics.router)
