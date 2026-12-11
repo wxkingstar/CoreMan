@@ -50,7 +50,7 @@ from coreman.core.db.models.cloud_proxy import CloudPendingApproval
 from coreman.core.errors import ApiError
 from coreman.core.feishu_personal import policy
 from coreman.core.i18n.messages import msg
-from coreman.core.knowledge import memory
+from coreman.core.knowledge import mcp_pool, memory
 from coreman.core.knowledge.installation import effective_env
 from coreman.core.personal_schedules import require_personal
 from coreman.core.pricing import estimate
@@ -415,6 +415,17 @@ class CronRunHandler:
                     bot_env=await effective_env(session, ctx.cipher, bot),
                 )
                 env.update(access.env)
+                # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。
+                await mcp_pool.mount(
+                    session,
+                    env,
+                    cipher=ctx.cipher,
+                    bot=bot,
+                    public_base_url=ctx.public_base_url,
+                    mcp_supported=await mcp_runtime_supported(
+                        session, relay=relay, model=bot.model
+                    ),
+                )
                 # 会变的本轮状态进本轮块（与对话同一口径），规则进 system prompt。
                 ctx.turn_notes = [access.note]
                 # 求助入口只由平台逐次签发，机器人或技能自带的同名变量一律丢弃。

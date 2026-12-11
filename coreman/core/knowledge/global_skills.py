@@ -16,6 +16,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, GlobalSkill, Skill, User
 from coreman.core.errors import ApiError
 from coreman.core.knowledge import installation as installs
+from coreman.core.knowledge import mcp_pool
 from coreman.core.knowledge.skill_policy import selected_groups, user_inputs
 from coreman.core.timeutils import utcnow
 
@@ -27,16 +28,19 @@ SWEEP_BATCH = 50
 ACTIVE = ("installed", "installing", "pending_approval")
 
 
-def problem(skill: Skill | None) -> str | None:
-    """能否设为全局技能：要能不经审批、不填参数、不逐个授权就给每个员工装上。"""
+def problem(skill: Skill | None, *, pooled: bool = False) -> str | None:
+    """能否设为全局技能：要能不经审批、不填参数、不逐个授权就给每个员工装上。
+
+    需要 OAuth 的 MCP 技能打开账号池（`pooled`）后由平台统一授权，可以设为全局。
+    """
     if skill is None or skill.deleted_at is not None:
         return "技能不存在"
     if not skill.enabled:
         return "技能已停用，请先启用"
     if skill.security_level == "internal":
         return "内部技能需要按员工审批，不能设为全局技能"
-    if skill.install_type == "mcp" and skill.mcp_oauth:
-        return "需要逐个员工 OAuth 授权的 MCP 技能不能设为全局技能"
+    if skill.install_type == "mcp" and skill.mcp_oauth and not pooled:
+        return "需要逐个员工 OAuth 授权的 MCP 技能不能设为全局技能；请先打开账号池统一授权"
     try:
         user_inputs(skill, {})
         selected_groups(skill, [], None)
@@ -216,8 +220,9 @@ async def sweep(session: AsyncSession, cipher: Cipher) -> int:
             .order_by(Skill.name)
         )
     ).all()
+    pools = await mcp_pool.pooled_ids(session)
     for entry, skill in pairs:
-        if problem(skill):
+        if problem(skill, pooled=skill.id in pools):
             continue
         actor = await session.get(User, entry.set_by)
         if actor is None or actor.status != "active" or actor.role not in MANAGER_ROLES:

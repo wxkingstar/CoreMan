@@ -6,6 +6,9 @@ Figma 等服务只接受登记过的 MCP 客户端，CoreMan 不能自己当 OAu
 管理台把用户浏览器停在的回调地址交回来后，原样送到那个回环端口，CLI 自己换取并保存令牌。
 OpenCode 的 `mcp auth` 没有 --no-browser，BROWSER 设成 true 时同样只打印链接（实测 1.19）。
 令牌按服务名区分，安装时每个 AI 员工用自己的服务名，授权互不共用。
+
+平台统一授权（账号池）的技能另走 `MCPExports`：借本机 Claude Code 在临时配置目录里登录一次，
+把令牌和客户端登记交回平台，由平台保存、续期并代理调用。
 """
 
 from __future__ import annotations
@@ -16,9 +19,12 @@ import os
 import re
 import secrets
 import select
+import shutil
 import signal
 import struct
 import subprocess
+import sys
+import tempfile
 import termios
 import threading
 import time
@@ -196,10 +202,11 @@ class MCPLogins:
                 break
         return ESCAPES.sub("", session.output.decode(errors="replace"))
 
-    def start(self, project: Path, name: str) -> dict:
+    def start(self, project: Path, name: str, config: dict | None = None) -> dict:
         if not NAME.fullmatch(name):
             raise OperationError("MCP 服务名不合法")
-        config = server_config(project, name)
+        if config is None:
+            config = server_config(project, name)
         if self.provider == "claude":
             self.register_claude(project, name, config)
         with self.lock:
@@ -330,3 +337,138 @@ class MCPLogins:
         if failed:
             raise OperationError("CLI 未能撤销授权")
         return {"success": True, "message": "已撤销授权"}
+
+
+EXPORT_SERVER = "coreman-pool"
+
+
+def export_supported() -> bool:
+    """能否替平台的账号池授权：要有 Claude Code，且它把令牌写进文件（Linux）。
+
+    macOS 上 Claude Code 把令牌放在钥匙串里，读不出来交给平台。
+    """
+    return sys.platform.startswith("linux") and shutil.which("claude") is not None
+
+
+def remote_config(url: str) -> dict:
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+        raise OperationError("只有 HTTPS 远程 MCP 服务需要授权")
+    return {"type": "http", "url": url}
+
+
+def exported_credentials(config_dir: Path) -> dict:
+    """从临时配置目录读出这次登录的令牌与客户端登记（Claude Code 的 mcpOAuth 条目）。"""
+    try:
+        entries = json.loads((config_dir / ".credentials.json").read_text()).get("mcpOAuth")
+    except (OSError, ValueError, AttributeError):
+        raise OperationError("CLI 没有留下授权结果") from None
+    entry = next(
+        (
+            value
+            for key, value in (entries or {}).items()
+            if isinstance(value, dict)
+            and (value.get("serverName") == EXPORT_SERVER or key.startswith(EXPORT_SERVER + "|"))
+        ),
+        None,
+    )
+    if entry is None:
+        raise OperationError("CLI 没有留下授权结果")
+    fields = {
+        "client_id": entry.get("clientId"),
+        "client_secret": entry.get("clientSecret"),
+        "access_token": entry.get("accessToken"),
+        "refresh_token": entry.get("refreshToken"),
+    }
+    if not all(isinstance(value, str) and value for value in fields.values()):
+        raise OperationError("授权结果不完整，平台无法自行续期")
+    issuer = entry.get("issuer") or (entry.get("discoveryState") or {}).get(
+        "authorizationServerUrl"
+    )
+    expires = entry.get("expiresAt")
+    return {
+        **fields,
+        "issuer": issuer if isinstance(issuer, str) else "",
+        "expires_at": expires / 1000 if isinstance(expires, (int, float)) else None,
+        "scope": entry.get("scope") if isinstance(entry.get("scope"), str) else "",
+    }
+
+
+class MCPExports:
+    """替平台的账号池登录一个远程 MCP 账号，令牌交回平台，本机不留。
+
+    每次授权用一个临时的 Claude Code 配置目录（CLAUDE_CONFIG_DIR）：本机 CLI 自己的配置和令牌
+    不受影响，完成、失败或过期都删掉整个目录。
+    """
+
+    def __init__(self, env: dict[str, str]) -> None:
+        self.env = env
+        self.sessions: dict[str, tuple[MCPLogins, str, Path, float]] = {}
+        self.lock = threading.Lock()
+
+    def discard(self, key: str) -> None:
+        item = self.sessions.pop(key, None)
+        if item is None:
+            return
+        logins, inner, root, _ = item
+        with logins.lock:
+            logins.close(inner)
+        shutil.rmtree(root, ignore_errors=True)
+
+    def reap(self) -> None:
+        now = time.monotonic()
+        for key, (_, _, _, created) in list(self.sessions.items()):
+            if now - created > SESSION_TTL:
+                self.discard(key)
+
+    def start(self, url: str) -> dict:
+        if not export_supported():
+            raise OperationError("这台节点不能替账号池授权（需要 Linux 上的 Claude Code）")
+        config = remote_config(url)
+        with self.lock:
+            self.reap()
+            if len(self.sessions) >= MAX_SESSIONS:
+                raise OperationError("进行中的授权过多，请稍后再试")
+        root = Path(tempfile.mkdtemp(prefix="coreman-mcp-pool-"))
+        project, config_dir = root / "project", root / "config"
+        project.mkdir()
+        config_dir.mkdir(mode=0o700)
+        logins = MCPLogins("claude", {**self.env, "CLAUDE_CONFIG_DIR": str(config_dir)})
+        try:
+            result = logins.start(project, EXPORT_SERVER, config)
+        except Exception:
+            shutil.rmtree(root, ignore_errors=True)
+            raise
+        key = secrets.token_urlsafe(24)
+        with self.lock:
+            self.sessions[key] = (logins, result["session_id"], root, time.monotonic())
+        timer = threading.Timer(SESSION_TTL, self.expire, args=(key,))
+        timer.daemon = True
+        timer.start()
+        return {**result, "session_id": key}
+
+    def expire(self, key: str) -> None:
+        with self.lock:
+            self.discard(key)
+
+    def complete(self, key: str, callback_url: str) -> dict:
+        with self.lock:
+            self.reap()
+            item = self.sessions.get(key)
+        if item is None:
+            raise OperationError("授权已过期，请重新开始")
+        logins, inner, root, _ = item
+        try:
+            logins.complete(inner, root / "project", EXPORT_SERVER, callback_url)
+            credentials = exported_credentials(root / "config")
+        except OperationError as exc:
+            # 回调地址贴错可以再贴一次；CLI 已经退出的就只能重新开始。
+            with logins.lock:
+                alive = inner in logins.sessions
+            if not alive:
+                with self.lock:
+                    self.discard(key)
+            raise exc
+        with self.lock:
+            self.discard(key)
+        return {"success": True, "credentials": credentials}

@@ -143,6 +143,8 @@ from coreman.core.db.models.knowledge import (
     Memory,
     Skill,
     SkillApproval,
+    SkillMcpAccount,
+    SkillMcpPool,
     SkillSource,
 )
 from coreman.core.db.models.logs import CHAT_LOG_RUNNING, CHAT_LOG_STATUSES, CHAT_TYPES, ChatLog
@@ -212,6 +214,8 @@ __all__ = [
     "BotSkill",
     "GlobalSkill",
     "SkillApproval",
+    "SkillMcpPool",
+    "SkillMcpAccount",
     "Memory",
     "StoredObject",
     "CronJob",

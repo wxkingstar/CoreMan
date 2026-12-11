@@ -28,6 +28,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.knowledge import installation as installs
+from coreman.core.knowledge import mcp_pool
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD, https_repository
 from coreman.core.knowledge.skill_policy import (
     env_vars,
@@ -294,11 +295,15 @@ class SkillInstallHandler:
             if skill.install_type == "mcp":
                 if not skill.mcp_config_enc:
                     raise ValueError("installation_mcp_missing")
-                payload["mcp_config"] = json.loads(
-                    ctx.cipher.decrypt(skill.mcp_config_enc, installs.MCP_AAD)
-                )
                 if skill.mcp_oauth:
                     payload["server_name"] = mcp_server_name(skill, bot.id)
+                if await mcp_pool.pooled(session, skill.id):
+                    # 账号池：平台每轮挂载代理，工作目录里去掉直连的那一项（含之前逐员工授权的）。
+                    payload["mcp_remove"] = True
+                else:
+                    payload["mcp_config"] = json.loads(
+                        ctx.cipher.decrypt(skill.mcp_config_enc, installs.MCP_AAD)
+                    )
             else:
                 url = skill.external_repo_url or source.git_url
                 if not url:

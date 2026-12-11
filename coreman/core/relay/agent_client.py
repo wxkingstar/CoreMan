@@ -44,6 +44,8 @@ OPERATIONS = {
     "mcp-login-start",
     "mcp-login-complete",
     "mcp-logout",
+    "mcp-pool-login-start",
+    "mcp-pool-login-complete",
     "collect-memory",
     "read-memory",
     "deploy-memory",

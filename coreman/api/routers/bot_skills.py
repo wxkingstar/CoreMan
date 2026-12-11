@@ -31,7 +31,7 @@ from coreman.core.db.models import (
     Task,
     User,
 )
-from coreman.core.knowledge import global_skills
+from coreman.core.knowledge import global_skills, mcp_pool
 from coreman.core.knowledge import installation as installs
 from coreman.core.knowledge import skill_policy as policy
 from coreman.core.relay.agent_client import AgentError, call_agent
@@ -124,6 +124,7 @@ async def bot_skills(
     )
     authorizers = {row.mcp_authorized_by for row, _ in rows if row.mcp_authorized_by}
     global_ids = await global_skills.global_ids(session)
+    pool_ids = await mcp_pool.pooled_ids(session)
     names: dict[uuid.UUID, str] = {}
     if authorizers:
         for user_id, display_name in await session.execute(
@@ -153,7 +154,11 @@ async def bot_skills(
                     "approved_databases": row.approved_databases,
                     "install_task_id": row.install_task_id,
                     "error_message": row.error_message,
-                    "mcp_oauth": skill.install_type == "mcp" and skill.mcp_oauth,
+                    # 打开账号池的由平台统一授权，员工不用各自授权。
+                    "mcp_oauth": skill.install_type == "mcp"
+                    and skill.mcp_oauth
+                    and row.skill_id not in pool_ids,
+                    "mcp_pooled": row.skill_id in pool_ids,
                     # 令牌在实例的 CLI 里；换了实例（换节点或 AI 类型）就要重新授权。
                     "mcp_authorized": row.mcp_authorized_at is not None
                     and row.mcp_authorized_relay_id == bot.relay_server_id,
@@ -423,6 +428,8 @@ async def mcp_target(
         raise not_found("机器人技能不存在")
     if skill.install_type != "mcp" or not skill.mcp_oauth:
         raise ApiError(422, 422, "这个技能不需要 OAuth 授权")
+    if await mcp_pool.pooled(session, skill_id):
+        raise ApiError(422, 422, "这个技能由平台账号池统一授权，员工不用单独授权")
     if row.status != "installed":
         raise ApiError(409, 409, "技能安装完成后才能授权")
     relay = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None

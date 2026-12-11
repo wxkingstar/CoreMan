@@ -51,6 +51,7 @@ from coreman.core.db.models import (
     BotSkill,
     RelayServer,
     Skill,
+    SkillMcpPool,
     Task,
     User,
 )
@@ -640,6 +641,8 @@ async def _mcp_reauthorize(
             Skill.install_type == "mcp",
             Skill.mcp_oauth.is_(True),
             Skill.deleted_at.is_(None),
+            # 账号池的令牌在平台，换运行时不用重新授权。
+            Skill.id.not_in(select(SkillMcpPool.skill_id)),
         )
         .order_by(Skill.name)
     )

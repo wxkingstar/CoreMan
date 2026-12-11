@@ -249,6 +249,7 @@ class Agent:
         self.background: set[str] = set()
         self.background_lock = threading.Lock()
         self.mcp_logins = None
+        self.mcp_exports = None
         self._claude_quota_cursor: tuple[int | None, str | None] | None = None
         self.http = requests.Session()
         self.http.trust_env = False
@@ -997,6 +998,8 @@ class Agent:
             name, config = data.get("skill_name"), data.get("mcp_config")
             # 需要 OAuth 的服务按 AI 员工取名：CLI 的令牌按服务名存放，同节点的员工各用各的授权。
             server = data.get("server_name", name)
+            # 平台统一授权（账号池）的技能由平台每轮挂载代理，工作目录里不留直连的这一项。
+            remove = data.get("mcp_remove") is True
             if (
                 not isinstance(name, str)
                 or not isinstance(server, str)
@@ -1004,7 +1007,7 @@ class Agent:
                     re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", value)
                     for value in (name, server)
                 )
-                or not isinstance(config, dict)
+                or not (remove or isinstance(config, dict))
             ):
                 raise OperationError("MCP 配置不合法")
             target = path / ".mcp.json"
@@ -1020,9 +1023,12 @@ class Agent:
                     raise OperationError("MCP 配置无法读取")
                 current = json.loads(as_text(raw))
             servers = current.setdefault("mcpServers", {})
-            if server != name:
+            if server != name or remove:
                 servers.pop(name, None)
-            servers[server] = config
+            if remove:
+                servers.pop(server, None)
+            else:
+                servers[server] = config
             atomic_write(target, json.dumps(current, ensure_ascii=False, indent=2))
         else:
             # 技能来源由技能管理员在 CoreMan 目录登记，不再受节点 Git 主机白名单限制；
@@ -1123,6 +1129,24 @@ class Agent:
                 str(data.get("session_id", "")), path, name, str(data.get("callback_url", ""))
             )
         return logins.logout(path, name)
+
+    def mcp_pool_supported(self) -> bool:
+        from .mcp_oauth import export_supported
+
+        return export_supported()
+
+    def mcp_pool_login(self, kind: str, data: dict) -> dict:
+        """替平台的 MCP 账号池登录一个账号（见 mcp_oauth.MCPExports），不占实例锁。"""
+        from .mcp_oauth import MCPExports
+
+        with self.background_lock:
+            if self.mcp_exports is None:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+                self.mcp_exports = MCPExports(env)
+            exports = self.mcp_exports
+        if kind == "mcp-pool-login-start":
+            return exports.start(str(data.get("url", "")))
+        return exports.complete(str(data.get("session_id", "")), str(data.get("callback_url", "")))
 
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位管理；由运行时守护进程实现。"""
@@ -1574,6 +1598,8 @@ class Agent:
                 ),
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
+                # 能替平台的 MCP 账号池授权（Linux 上的 Claude Code，令牌交回平台）。
+                "mcp_pool_login": 1 if self.mcp_pool_supported() else 0,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
                 "memory_layout": 2,
                 # 能按会话删掉一次性回合留下的对话记录（知识库的抽取回合用）。
@@ -1611,6 +1637,8 @@ class Agent:
             return self.report_memory(data.get("working_dir"))
         if kind in {"mcp-login-start", "mcp-login-complete", "mcp-logout"}:
             return self.mcp_login(kind, data)
+        if kind in {"mcp-pool-login-start", "mcp-pool-login-complete"}:
+            return self.mcp_pool_login(kind, data)
         if kind == SEAT_QUOTA_PROBE:
             return self.seat_quota_probe(data)
         if kind in SEAT_OPERATIONS:
