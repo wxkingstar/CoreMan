@@ -4,7 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import ElementPlus from 'element-plus'
 import { i18n } from '@/i18n'
 import { ApiError } from '@/api/client'
-vi.mock('@/api/workspace', () => ({ workspace: { get: vi.fn().mockResolvedValue({ directory: '/home/ai/a', state: 'ready', branch: 'main' }), list: vi.fn().mockResolvedValue({ entries: [] }), read: vi.fn().mockResolvedValue({ content: 'original', data: 'b3JpZ2luYWw=', hash: 'h1', editable: true, size: 8, eof: true }), write: vi.fn(), gitStatus: vi.fn().mockResolvedValue({ files: [] }), gitDiff: vi.fn().mockResolvedValue({ path: 'notes.md', diff: '+hello', truncated: false }) } }))
+vi.mock('@/api/workspace', () => ({ workspace: { get: vi.fn().mockResolvedValue({ directory: '/home/ai/a', state: 'ready', branch: 'main' }), list: vi.fn().mockResolvedValue({ entries: [] }), read: vi.fn().mockResolvedValue({ content: 'original', data: 'b3JpZ2luYWw=', hash: 'h1', editable: true, size: 8, eof: true }), write: vi.fn(), gitStatus: vi.fn().mockResolvedValue({ files: [] }), gitDiff: vi.fn().mockResolvedValue({ path: 'notes.md', diff: '+hello', truncated: false }), archives: vi.fn().mockResolvedValue({ items: [{ id: 'a1', path: 'outputs/poster', kind: 'tar', size: 2048, archived_at: '2026-12-01T00:00:00Z', expires_at: '2026-12-31T00:00:00Z', url: 'https://platform.example.com/api/workspace-archives/a1?expires=1&signature=s' }] }) } }))
 import { workspace } from '@/api/workspace'
 import WorkspaceDrawer from '@/components/WorkspaceDrawer.vue'
 describe('WorkspaceDrawer', () => {
@@ -43,6 +43,16 @@ describe('WorkspaceDrawer', () => {
     const vm = wrapper.vm as unknown as { openDiff: (p: string) => Promise<void> }
     await vm.openDiff('notes.md')
     expect(workspace.gitDiff).toHaveBeenCalledWith('b1', 'notes.md')
+    wrapper.unmount()
+  })
+  it('lists archived deliverables with their download links', async () => {
+    const wrapper = mount(WorkspaceDrawer, { props: { botId: 'b1', visible: true }, global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await (wrapper.vm as unknown as { loadArchives: () => Promise<void> }).loadArchives()
+    await flushPromises()
+    expect(workspace.archives).toHaveBeenCalledWith('b1')
+    const link = wrapper.find('a[href^="https://platform.example.com/api/workspace-archives/a1"]')
+    expect(link.text()).toBe('outputs/poster/')
     wrapper.unmount()
   })
 })

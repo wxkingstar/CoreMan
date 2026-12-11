@@ -1223,6 +1223,38 @@ class Agent:
             finally:
                 self.lock.release()
 
+    def archive_deliverables(self) -> None:
+        """把员工目录里旧的交付物转存到平台对象存储（见 archive）。平台没启用时一天后再问。"""
+        if getattr(self, "assistant_only", False):
+            return
+        if time.time() < getattr(self, "archive_disabled_until", 0):
+            return
+        from . import archive
+        from .workspace import marker_data
+
+        try:
+            assigned = self.assigned_workspaces()
+        except (OperationError, OSError, ValueError):
+            return
+        budget = archive.Round()
+        for directory in assigned:
+            if budget.over():
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            if path.is_symlink() or not path.is_dir() or marker_data(path).get("syncing"):
+                continue
+            try:
+                archive.run(self, path, directory, budget)
+            except archive.Disabled:
+                self.archive_disabled_until = time.time() + archive.DISABLED_SECONDS
+                return
+            except (OperationError, OSError) as exc:
+                event = {"event": "deliverable_archive_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+
     def clean_stale_worktrees(self, assigned: list[str]) -> None:
         """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，
         worktree 里装的依赖会一直占着盘。工作目录根下带员工标记、又不在本实例分配里的目录，删闲置
@@ -1558,6 +1590,7 @@ class Agent:
             last_quota, last_memory, last_claude = -math.inf, -math.inf, -math.inf
             last_health = ""
             last_worktrees = -math.inf
+            last_archive = -math.inf
             while not self.stop.is_set():
                 now = time.monotonic()
                 # Claude 的额度由 check_claude 随健康检查上报。
@@ -1579,6 +1612,9 @@ class Agent:
                 if self.workspace_jobs and now - last_worktrees >= 1800:
                     self.start_background("refresh-worktrees", self.refresh_worktrees)
                     last_worktrees = now
+                if self.workspace_jobs and now - last_archive >= 3600:
+                    self.start_background("archive-deliverables", self.archive_deliverables)
+                    last_archive = now
                 recent_model = getattr(self, "last_model_check", 0)
                 if self.provider == "claude" and (
                     now - last_claude >= CLAUDE_CHECK_INTERVAL

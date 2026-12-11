@@ -2,14 +2,15 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { workspace, type WorkspaceInfo, type WorkspaceEntry, type WorkspaceFile, type GitStatus, type GitDiff } from '@/api/workspace'
+import { workspace, type WorkspaceInfo, type WorkspaceEntry, type WorkspaceFile, type GitStatus, type GitDiff, type WorkspaceArchive } from '@/api/workspace'
+import { formatBytes, formatDateTime } from '@/utils/format'
 import { ApiError } from '@/api/client'
 import { errorMessage } from '@/utils/errors'
 const props = defineProps<{ botId: string; visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean] }>()
 const { t } = useI18n()
 const info = ref<WorkspaceInfo>(); const entries = ref<WorkspaceEntry[]>([]); const folder = ref(''); const path = ref(''); const file = ref<WorkspaceFile>(); const draft = ref(''); const original = ref(''); const busy = ref(false); const error = ref(''); const conflict = ref(false); const truncated = ref(false)
-const tab = ref('files'); const git = ref<GitStatus>(); const diff = ref<GitDiff>(); const imageUrl = ref('')
+const tab = ref('files'); const archives = ref<WorkspaceArchive[]>(); const git = ref<GitStatus>(); const diff = ref<GitDiff>(); const imageUrl = ref('')
 const dirty = computed(() => draft.value !== original.value)
 let timer: ReturnType<typeof setInterval> | undefined
 async function perform(action: () => Promise<void>) { busy.value = true; error.value = ''; try { await action() } catch (e) { error.value = errorMessage(e) } finally { busy.value = false } }
@@ -56,10 +57,11 @@ function statusKind(code: string) { const c = code.trim(); return c === '??' ? '
 const statusText: Record<string, string> = { untracked: 'workspaceFiles.gitUntracked', deleted: 'workspaceFiles.gitDeleted', renamed: 'workspaceFiles.gitRenamed', added: 'workspaceFiles.gitAdded', modified: 'workspaceFiles.gitModified' }
 function lineClass(line: string) { return line.startsWith('+++') || line.startsWith('---') ? 'diff-meta' : line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : line.startsWith('@@') ? 'diff-hunk' : '' }
 async function initialize() { await perform(async () => { await workspace.initialize(props.botId); await status(); await browse('') }) }
-watch(tab, value => { if (value === 'git') void gitStatus() })
+async function loadArchives() { await perform(async () => { archives.value = (await workspace.archives(props.botId)).items }) }
+watch(tab, value => { if (value === 'git') void gitStatus(); if (value === 'archives') void loadArchives() })
 watch(() => props.visible, value => { clearInterval(timer); if (value) { void load(); timer = setInterval(() => { void status().catch(() => {}) }, 3000) } }, { immediate: true })
 onBeforeUnmount(() => { clearInterval(timer); revoke() })
-defineExpose({ openFile, draft, save, openDiff })
+defineExpose({ openFile, draft, save, openDiff, loadArchives })
 </script>
 <template>
   <el-drawer
@@ -255,6 +257,64 @@ defineExpose({ openFile, draft, save, openDiff })
             </p>
           </template>
         </el-tab-pane>
+        <el-tab-pane
+          :label="t('workspaceFiles.archives')"
+          name="archives"
+        >
+          <div class="file-toolbar">
+            <el-button
+              :disabled="busy"
+              @click="loadArchives"
+            >
+              {{ t('workspaceFiles.refresh') }}
+            </el-button>
+          </div>
+          <p class="archive-hint">
+            {{ t('workspaceFiles.archivesHint') }}
+          </p>
+          <el-table
+            v-if="archives?.length"
+            :data="archives"
+            size="small"
+          >
+            <el-table-column :label="t('workspaceFiles.archivePath')">
+              <template #default="{ row }">
+                <a
+                  :href="row.url"
+                  rel="noopener"
+                ><code>{{ row.path }}{{ row.kind === 'tar' ? '/' : '' }}</code></a>
+              </template>
+            </el-table-column>
+            <el-table-column
+              :label="t('workspaceFiles.archiveSize')"
+              width="110"
+            >
+              <template #default="{ row }">
+                {{ formatBytes(row.size) }}
+              </template>
+            </el-table-column>
+            <el-table-column
+              :label="t('workspaceFiles.archivedAt')"
+              width="170"
+            >
+              <template #default="{ row }">
+                {{ formatDateTime(row.archived_at) }}
+              </template>
+            </el-table-column>
+            <el-table-column
+              :label="t('workspaceFiles.archiveExpires')"
+              width="170"
+            >
+              <template #default="{ row }">
+                {{ formatDateTime(row.expires_at) }}
+              </template>
+            </el-table-column>
+          </el-table>
+          <el-empty
+            v-else-if="archives"
+            :description="t('workspaceFiles.archivesEmpty')"
+          />
+        </el-tab-pane>
       </el-tabs>
     </div>
     <template #footer>
@@ -294,6 +354,7 @@ defineExpose({ openFile, draft, save, openDiff })
 .workspace-content > :not(.workspace-tabs) { flex-shrink: 0; }
 .workspace-tabs { flex: 1; min-height: 280px; display: flex; flex-direction: column; }
 .workspace-tabs :deep(.el-tabs__content) { flex: 1; overflow: auto; }
+.archive-hint { color: var(--el-text-color-secondary); font-size: 13px; margin: 0 0 8px; }
 .workspace-files-pane { min-height: 100%; display: flex; flex-direction: column; }
 .workspace-files-pane > .file-toolbar { flex-shrink: 0; }
 .file-layout { flex: 1; min-height: 260px; }
