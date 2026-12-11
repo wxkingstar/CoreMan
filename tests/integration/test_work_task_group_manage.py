@@ -47,7 +47,7 @@ class GroupFeishu(FakeFeishu):
             return {"code": 0, "data": {"message_id": "om_notice"}}
         if path == GROUP and method == "GET":
             self.calls.append({"method": method, "path": path, **kwargs})
-            return {"code": 0, "data": {"name": "改过的群名（T-1）"}}
+            return {"code": 0, "data": {"name": "改过的群名（T-0）"}}
         if path == f"{GROUP}/moderation" and method == "GET":
             self.calls.append({"method": method, "path": path, **kwargs})
             return {"code": 0, "data": {"items": [{"user_id": u} for u in self.moderators]}}
@@ -226,7 +226,7 @@ async def test_finished_task_marks_the_group_name(db_session, monkeypatch: pytes
         db_session, row, before_ask=None, before_status=before, actor_id=alice.id, base_url=BASE
     )
     renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
-    assert renamed[-1]["json"] == {"name": f"【已完成】{row.code} 改过的群名（T-1）"}
+    assert renamed[-1]["json"] == {"name": f"【已完成】{row.code} 改过的群名（T-0）"}
     assert fake.calls[-1]["path"] == f"{GROUP}/top_notice/delete_top_notice"
 
 
@@ -293,7 +293,7 @@ async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
     )
     assert staged["ok"], staged
     renamed = [c for c in fake.calls if c["method"] == "PUT" and c["path"] == GROUP]
-    assert renamed[-1]["json"] == {"name": f"🔍 待评审｜{row.code} 改过的群名（T-1）"}
+    assert renamed[-1]["json"] == {"name": f"🔍 待评审｜{row.code} 改过的群名（T-0）"}
 
     class Board(GroupFeishu):
         async def call(self, method, path, **kwargs):
