@@ -1163,12 +1163,47 @@ class Agent:
         """开发模式的仓库：拉取主干、快进主检出、清理闲置 worktree；一个目录失败不影响其它。"""
         from . import worktree
 
-        for directory in self.assigned_workspaces():
+        assigned = self.assigned_workspaces()
+        for directory in assigned:
             try:
                 worktree.refresh(self.workspace(directory))
             except OperationError as exc:
                 event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
+        self.clean_stale_worktrees(assigned)
+
+    def clean_stale_worktrees(self, assigned: list[str]) -> None:
+        """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，
+        worktree 里装的依赖会一直占着盘。工作目录根下带员工标记、又不在本实例分配里的目录，删闲置
+        worktree 里被忽略的目录；目录本身和 worktree 都不动。增量同步写到一半的、正在做工作目录
+        操作的（拿不到操作锁）都跳过，下一轮再说。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import worktree
+        from .workspace import marker_data
+
+        current = set()
+        for directory in assigned:
+            try:
+                current.add(self.workspace(directory))
+            except OperationError:
+                pass
+        try:
+            entries = sorted(self.root.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path in current or path.is_symlink() or not path.is_dir():
+                continue
+            if not marker_data(path).get("bot_id"):
+                continue
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                if not marker_data(path).get("syncing"):
+                    worktree.clean_idle(path)
+            finally:
+                self.lock.release()
 
     def health_check(self) -> None:
         """探测 AI 接口并上报；由运行时守护进程经本机 socket 实现。"""
