@@ -136,6 +136,9 @@ async def add_account(client, skill, label=""):
 
 async def pooled_setup(client, session, db_engine, monkeypatch, tokens=("A", "B")):
     bot, skill, relay = await prepare(client, session)
+    # 公开实例也会记着节点所有者；只有可见范围决定能不能用来授权。
+    relay.owner_id = await session.scalar(select(User.id).limit(1))
+    await session.commit()
     await login_as(client, session, role="ai_committee")
     installs = []
 

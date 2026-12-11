@@ -170,7 +170,7 @@ async def login_relays(session: AsyncSession) -> list[RelayServer]:
             .join(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
             .where(
                 RelayServer.is_active.is_(True),
-                RelayServer.owner_id.is_(None),
+                RelayServer.visibility == "all",
                 RelayServer.assistant_pool.is_(False),
                 RuntimeNode.is_active.is_(True),
             )
