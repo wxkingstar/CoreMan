@@ -498,7 +498,9 @@ async def test_a_lost_authorization_asks_again_instead_of_pretending(
 # ---- 挂工具 --------------------------------------------------------------------------------
 
 
-DOCS_NODE = {"claude": {"feishu_group_docs_v1": True}}
+DOCS_NODE = {"claude": {"feishu_group_docs_v1": True, "feishu_work_docs_v1": True}}
+# 旧节点只在群聊里挂 coreman_feishu_docs：群外的任务回合会被驱动丢掉，不该签发。
+GROUP_ONLY_NODE = {"claude": {"feishu_group_docs_v1": True}}
 
 
 async def test_the_turn_mounts_the_tools_only_with_an_active_grant(app, db_session, db_engine):
@@ -522,10 +524,16 @@ async def test_the_turn_mounts_the_tools_only_with_an_active_grant(app, db_sessi
     intake = await intake_for(db_session, bot, next_turn, "出表", DOCS_NODE)
     prompt, env = await work_feishu.configure(db_session, ctx, intake, uuid.uuid4(), "", {})
     assert env[fa.ENV_PREFIX + "URL"].endswith("/api/runtime/work-feishu/mcp")
+    # 群外的任务回合是 single：驱动靠这个标记才挂。
+    assert env[fa.SCOPE_ENV] == "work"
     assert fa.read_capability(app.state.cipher, env[fa.ENV_PREFIX + "TOKEN"]).grant_id == (
         grant_row.id
     )
     assert "Reader" in prompt and "coreman_feishu_docs" in prompt
+
+    old = await intake_for(db_session, bot, next_turn, "出表", GROUP_ONLY_NODE)
+    prompt, env = await work_feishu.configure(db_session, ctx, old, uuid.uuid4(), "", {})
+    assert env == {} and prompt == ""
 
 
 async def test_the_card_goes_to_the_group_only_when_the_employee_is_in_it(

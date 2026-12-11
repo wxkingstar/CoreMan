@@ -1,7 +1,8 @@
 """任务回合挂「以本人身份操作飞书文档」的工具（沿用 coreman_feishu_docs 这个 MCP 位置）。
 
 只在任务会话（work:<编号>）里、这一轮以某人身份做、他在这件事里同意过、他的飞书授权还够用时挂。
-运行节点不用升级：环境变量名与群文档相同，地址换成任务授权的 MCP。
+环境变量名与群文档相同，地址换成任务授权的 MCP；另带 COREMAN_FEISHU_DOCS_SCOPE=work，
+群外的任务回合（single）驱动才挂。节点要声明 feishu_work_docs_v1。
 见 core/work_tasks/feishu_access.py。
 """
 
@@ -35,11 +36,12 @@ async def configure(
     scope = await fa.usable(session, ctx.task)
     if scope is None or await fa.personal(session, ctx.cipher, scope.grant, ctx.task) is None:
         return system_prompt, env
-    if not await _runtime_supported(session, intake):
+    if not await _runtime_supported(session, intake, fa.RUNTIME_CAPABILITY):
         return system_prompt, env
     user = await session.get(User, scope.grant.user_id)
     base_url = ctx.public_base_url.rstrip("/")
     env = dict(env)
+    env[fa.SCOPE_ENV] = "work"
     env[fa.ENV_PREFIX + "URL"] = base_url + "/api/runtime/work-feishu/mcp"
     env[fa.ENV_PREFIX + "TOKEN"] = fa.issue_capability(
         ctx.cipher,

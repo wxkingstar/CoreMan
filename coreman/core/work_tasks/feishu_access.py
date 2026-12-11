@@ -65,6 +65,10 @@ MARKER = "work-grant:"
 AAD = "work_tasks.feishu_grant.v1"
 CAPABILITY_GRACE = 300
 ENV_PREFIX = "COREMAN_FEISHU_DOCS_"
+# 群外的任务回合（子任务、静默执行）是 single：驱动看到这个标记才挂 coreman_feishu_docs。
+SCOPE_ENV = ENV_PREFIX + "SCOPE"
+# 节点驱动认得 SCOPE_ENV。旧节点只在群聊里挂，任务里的工具会被它丢掉。
+RUNTIME_CAPABILITY = "feishu_work_docs_v1"
 # 同意后至少要够得着这些，才算授权可用：建文档、建表格、读写表格、读文档。
 NEEDED = ("docx.create", "docx.raw", "sheets.create", "sheets.read", "sheets.write")
 CREATE_TOOLS = ("feishu_create_document", "feishu_create_sheet")
