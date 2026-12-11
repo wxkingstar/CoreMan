@@ -457,6 +457,7 @@ coreman runtimes models node-1 claude
 coreman runtimes probe node-1 claude               # 健康探测并预填模型目录，不健康时退出码为 1
 coreman runtimes agent-probe node-1 claude rate-limits    # 或 health-check，节点在后台执行
 coreman runtimes usage node-1 claude               # 今天（UTC）的对话数、token 与费用
+coreman runtimes bot-usage node-1 claude --days 7  # 绑定的 AI 员工及各自最近 7 天在这个实例上的 token 与费用
 coreman runtimes status node-1 claude              # 实时状态与进行中的任务
 coreman runtimes session node-1 claude <会话 id>    # 跟看一次会话的事件流，Ctrl-C 结束
 coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off 移出
@@ -464,7 +465,7 @@ coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off
 
 `assistant-pool` 需要 AI 委员会或平台管理员角色。只有能隔离运行、节点上没有普通员工、且与普通员工的节点不是同一个系统用户的实例才能加入，不满足时原样报原因。移出不改绑：已在上面的助理留在原处，非所有者的助理下一轮暂停并私聊通知所有者，直到管理员改绑。
 
-`backends` 与 `models` 任何成员可用（只列可见的实例）；`probe`、`agent-probe`、`usage`、`status` 需要 AI 委员会或平台管理员角色。`session` 的查看权限与管理后台的会话查看页一致：自己的私聊自己可看；管理员可看群聊与企微私聊，飞书私聊和以本人身份运行的定时任务谁都不能代看。
+`backends`、`models` 与 `bot-usage` 任何成员可用（只列可见的实例）；`probe`、`agent-probe`、`usage`、`status` 需要 AI 委员会或平台管理员角色。`session` 的查看权限与管理后台的会话查看页一致：自己的私聊自己可看；管理员可看群聊与企微私聊，飞书私聊和以本人身份运行的定时任务谁都不能代看。
 
 ## 任务总线
 

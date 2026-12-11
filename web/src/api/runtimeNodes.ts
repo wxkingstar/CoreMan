@@ -83,6 +83,20 @@ export interface EvacuateReport {
   /** 节点此刻是否在排空；旧版本的接口不报。 */
   draining?: boolean
 }
+/** 绑定在实例上的一位 AI 员工，及最近几天经这个实例产生的用量；未上报的 Token、费用为 null。 */
+export interface RuntimeBotUsage {
+  bot_id: string; bot_key: string; name: string; avatar_url: string | null
+  kind: 'standard' | 'assistant'; enabled: boolean; model: string
+  relay_id: string; runtime_name: string | null; model_provider: string
+  messages: number; input_tokens: number | null; output_tokens: number | null
+  cache_read_tokens: number | null; cache_creation_tokens: number | null; cost_usd: number | null
+  tokens_measured: number; cost_measured: number
+}
+export const runtimeBotUsage = (relayIds: string[], days: number) => {
+  const params = new URLSearchParams(relayIds.map(id => ['relay_id', id]))
+  params.set('days', String(days))
+  return call<{ days: number; since: string; items: RuntimeBotUsage[] }>(http.get('/api/admin/relay-servers/bot-usage', { params }))
+}
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {
   list: () => call<RuntimeNode[]>(http.get(base)),
