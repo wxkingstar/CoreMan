@@ -10,7 +10,9 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 提交还在 PR 的引用里）。有已跟踪文件改动的不删；只多了未跟踪文件的，文件先挪进
 `.coreman-worktrees/.trash/`（留 TRASH_SECONDS）再删。没合并的一律留着，由人定期审查要不要保留。
 闲置超过 CLEAN_SECONDS 还留着的 worktree 删掉被忽略的目录（依赖、构建产物），下次用时重新生成。
-员工换走后留在本节点的旧目录只做这最后一步（clean_idle）。
+换机增量同步会删掉源节点上已删的 worktree 的 `.git` 和源码，但不碰依赖目录和 `.env`，
+剩下没有 `.git` 的残留目录闲置超过 CLEAN_SECONDS 就整个删掉（drop_orphans）。
+员工换走后留在本节点的旧目录只做后两步（clean_idle）。
 
 换机增量同步时干净的 worktree 只带 `.git`（见 Workspace.worktree_skips），元数据目录里留
 REBUILD_MARK；到了这边下次用到时按 HEAD 检出回来（restore_skipped）。
@@ -245,18 +247,21 @@ def refresh(repo: Path, now: float | None = None) -> None:
             except (OperationError, OSError) as exc:
                 # 一个 worktree 处理失败不影响别的。
                 LOG.warning("worktree cleanup failed: %s", str(exc)[:200])
+        drop_orphans(repo / DIRECTORY, now)
         git(repo, "worktree", "prune")
         purge_trash(repo / DIRECTORY / TRASH, now)
 
 
 def clean_idle(root: Path, now: float | None = None) -> None:
     """换走的员工留在本节点的旧目录：再换回来时整个目录是增量同步的基准，所以不拉取、不删
-    worktree，只删闲置超过 CLEAN_SECONDS 的 worktree 里被忽略的目录（依赖、构建产物）。"""
+    worktree，只删闲置超过 CLEAN_SECONDS 的 worktree 里被忽略的目录（依赖、构建产物），和同样闲置的
+    残留目录（drop_orphans）。"""
     now = time.time() if now is None else now
     for repo in [root] if is_repo(root) else nested_repos(root):
         folder = repo / DIRECTORY
         if folder.is_symlink() or not folder.is_dir():
             continue
+        drop_orphans(folder, now)
         for tree in sorted(folder.iterdir()):
             if tree.is_symlink() or not (tree / ".git").is_file():
                 continue
@@ -265,6 +270,29 @@ def clean_idle(root: Path, now: float | None = None) -> None:
                     clean_ignored(tree)
             except (OperationError, OSError) as exc:
                 LOG.warning("stale worktree cleanup failed: %s", str(exc)[:200])
+
+
+def drop_orphans(folder: Path, now: float) -> None:
+    """worktree 目录下没有 `.git` 的残留目录：源节点上合并删掉的 worktree，换机增量同步删了它的
+    `.git` 和源码，却按设计不碰依赖目录和 `.env`，剩下的再没人认领（刷新、清理都只看有 `.git` 的）。
+    闲置超过 CLEAN_SECONDS 的整个删掉；`.` 开头的（回收站）和链接不动，刚建的按闲置时间躲开。"""
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        return
+    removed = 0
+    for entry in entries:
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            if os.path.lexists(entry / ".git") or now - entry.stat().st_mtime <= CLEAN_SECONDS:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    if removed:
+        LOG.info("removed %d orphaned worktree directories", removed)
 
 
 def admin_dir(tree: Path) -> Path | None:
