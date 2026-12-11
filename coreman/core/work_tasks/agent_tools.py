@@ -30,6 +30,7 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskEvent,
 )
+from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import (
     aftercare,
     attachments,
@@ -1012,7 +1013,12 @@ def _items(raw: Any) -> list[dict[str, Any]]:
 
 
 async def ask_human(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str,
+    issuance: Issuance | None = None,
 ) -> dict[str, Any]:
     question = _text(args, "question", QUESTION_MAX, "问题")
     why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
@@ -1087,6 +1093,9 @@ async def ask_human(
     ):
         raise Invalid(gap)
     await _check_room(session, row)
+    if release and (plan := await ship.release_plan(session, release, person, me.id, issuance)):
+        # 发布卡上列出这次会一起上线哪些 PR：人点同意前看得到带上了别人的哪些改动。
+        release["plan"] = plan
     child = _child(
         row, me, title=clip(f"问：{question}", TITLE_MAX), summary="", brief=f"[问题]\n{context}"
     )
@@ -1167,7 +1176,21 @@ async def ask_human(
             else f"按仓库 {gated[1]['repo']} 的放行登记"
         )
         out["asked"] = f"{where}问了{name_of(person)}（名单里任何一位点同意都算数），不用再问别人"
+    if release and (plan := release.get("plan")):
+        out["release_plan"] = _plan_note(plan)
     return out
+
+
+def _plan_note(plan: dict[str, Any]) -> str:
+    """发布卡上列的发布范围，告诉调度员一句（卡上已列，不用再在背景里重复）。"""
+    if plan.get("error"):
+        return f"平台没查到这次一起上线的 PR（{plan['error']}），卡上写了列不出来"
+    if plan.get("unknown"):
+        return f"拿不到线上当前版本（{plan['unknown']}），卡上写了列不出来"
+    note = f"卡上已列出这次一起上线的 {plan.get('count', 0)} 个 PR"
+    if plan.get("rolled_back_count"):
+        note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
+    return note
 
 
 async def _notify_target(
@@ -1921,6 +1944,7 @@ async def invoke(
     chat_task_id: int,
     base_url: str,
     cipher: Cipher | None = None,
+    issuance: Issuance | None = None,
 ) -> dict[str, Any]:
     turn = await session.get(Task, chat_task_id)
     payload = (turn.payload if turn is not None else None) or {}
@@ -1954,8 +1978,10 @@ async def invoke(
             if name == "find_assignees":
                 return await find_assignees(session, row, me, args)
             if name in ("create_task", "ask_human"):
-                made = await (create_task if name == "create_task" else ask_human)(
-                    session, row, me, args, base_url
+                made = await (
+                    create_task(session, row, me, args, base_url)
+                    if name == "create_task"
+                    else ask_human(session, row, me, args, base_url, issuance)
                 )
                 # 群里发起的事：多了一件子任务或一个问题，进展卡跟着变。
                 await progress.refresh(session, row, base_url=base_url)

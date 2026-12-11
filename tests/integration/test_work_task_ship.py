@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
@@ -13,7 +14,7 @@ from coreman.core.db.models import BusinessSystem, Task, WorkTask, WorkTaskEvent
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, merge_review, service, ship
+from coreman.core.work_tasks import agent_tools, cards, merge_review, service, ship
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.integration.test_work_task_delivery import PR, PREVIEW, REPORT, REVIEW
 from tests.integration.test_work_task_group_create import BASE
@@ -572,3 +573,113 @@ async def test_light_lane_new_commits_only_count_if_the_diff_is_the_same(
     )
     moved = await merge_review.check_head(card)
     assert moved is not None and "diff 变了" in moved
+
+
+PLAN = {
+    "repo": "r",
+    "env": "production",
+    "target": {"tag": "abc123def456-9", "sha": "abc123def456" + "0" * 28, "source": "tag"},
+    "online": {"tag": "0123456789ab-8", "sha": "0123456789ab" + "0" * 28},
+    "new_commits": 3,
+    "prs": [
+        {
+            "number": 7,
+            "title": "改退货页面",
+            "merged_by": "alice",
+            "url": "https://github.com/o/r/pull/7",
+        },
+        {
+            "number": 9,
+            "title": "[急] <b>修</b> *价格*",
+            "merged_by": "bob",
+            "url": "https://github.com/o/r/pull/9",
+        },
+    ],
+}
+
+
+async def test_release_card_lists_the_prs_going_live(db_session, monkeypatch: pytest.MonkeyPatch):
+    """发布卡发出前平台以被问的人的身份查这次一起上线哪些 PR，列在卡上。"""
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "{}", PLAN)
+    )
+    monkeypatch.setattr(
+        ship,
+        "config",
+        lambda: replace(CONFIG, plan_tool="release_plan", plan_args=CONFIG.release_args),
+    )
+    asked = await agent_tools.invoke(
+        db_session,
+        row,
+        lead,
+        "ask_human",
+        {
+            "question": "发吗？",
+            "context": "看过再定",
+            "to_user_id": str(bob.id),
+            "release_repo": "https://github.com/o/r",
+            "release_env": "production",
+            "release_tag": "abc123def456-9",
+        },
+        chat_task_id=turn.id,
+        base_url=BASE,
+        issuance=ISSUANCE,
+    )
+    assert asked["release_plan"] == "卡上已列出这次一起上线的 2 个 PR"
+    assert gateway.calls[-1]["name"] == "release_plan"
+    assert gateway.calls[-1]["args"] == {"repo": "r", "env": "production", "tag": "abc123def456-9"}
+    assert gateway.subjects[-1] == bob.login_name
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    plan = question.ask["release"]["plan"]
+    assert plan["count"] == 2 and plan["online"] == "0123456789ab-8"
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "这次会一起上线 2 个 PR" in shown
+    assert "[#7](https://github.com/o/r/pull/7) 改退货页面（alice）" in shown
+    # 别人写的标题不当 markdown：链接、标签、加粗的记号都换掉。
+    assert "【急】 ‹b›修‹/b› ＊价格＊" in shown
+
+
+async def test_release_card_says_when_the_plan_is_unavailable(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(False, "无权限：没有 deploy_prod 授权")
+    )
+    monkeypatch.setattr(
+        ship,
+        "config",
+        lambda: replace(CONFIG, plan_tool="release_plan", plan_args=CONFIG.release_args),
+    )
+    asked = await agent_tools.invoke(
+        db_session,
+        row,
+        lead,
+        "ask_human",
+        {
+            "question": "发吗？",
+            "context": "看过再定",
+            "to_user_id": str(bob.id),
+            "release_repo": "https://github.com/o/r",
+            "release_env": "production",
+        },
+        chat_task_id=turn.id,
+        base_url=BASE,
+        issuance=ISSUANCE,
+    )
+    assert asked.get("code"), asked
+    assert "没查到" in asked["release_plan"]
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "没查到这次会一起上线哪些 PR：无权限" in shown
+
+
+def test_plan_shows_rollbacks_and_same_version():
+    back = ship.plan_of({"rolled_back_prs": [{"number": 3, "title": "x", "url": ""}]})
+    assert "**注意：这是回滚**，会撤下 1 个 PR" in cards.plan_text(back)
+    assert "- #3 x" in cards.plan_text(back)
+    same = ship.plan_of({"same_as_online": True})
+    assert "没有，要发的版本和线上一样" in cards.plan_text(same)
+    unknown = ship.plan_of({"online_unknown": "还没有发布记录"})
+    assert cards.plan_text(unknown).endswith("列不出这次会一起上线哪些 PR：还没有发布记录</font>")
+    many = ship.plan_of({"prs": [{"number": n, "title": "t"} for n in range(1, 40)]})
+    assert "还有 9 个没列出" in cards.plan_text(many)

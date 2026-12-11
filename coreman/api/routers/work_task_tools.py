@@ -25,6 +25,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskAttachment,
 )
+from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import agent_tools, attachments, group_create, group_manage, tools
 
 router = APIRouter(tags=["work-tasks"])
@@ -45,6 +46,16 @@ async def _current(session: AsyncSession, task: Task, bot: Bot, *, lock: bool) -
 def _webhook_on(request: Request) -> bool:
     secret = request.app.state.settings.github_webhook_secret
     return bool(secret and secret.get_secret_value())
+
+
+async def _issuance(request: Request) -> Issuance:
+    state = request.app.state
+    return Issuance(
+        cipher=state.cipher,
+        issuer=str(await state.settings_store.get("jwt_issuer", default="coreman")),
+        external_key=state.settings.external_jwt_key,
+        providers=state.settings.business_token_providers,
+    )
 
 
 @router.post(tools.API_PATH)
@@ -122,6 +133,8 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                     chat_task_id=task.id,
                     base_url=request.app.state.settings.public_base_url,
                     cipher=request.app.state.cipher,
+                    # 发布卡发出前以被问的人的身份查发布范围，要签发业务系统令牌。
+                    issuance=await _issuance(request) if name == "ask_human" else None,
                 )
                 if current is not None
                 else {"error": "not_in_task", "stop": True, "message": "这一轮不在做任务"}
