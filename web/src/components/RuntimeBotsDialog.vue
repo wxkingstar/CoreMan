@@ -40,7 +40,6 @@ const total = (row: RuntimeBotUsage) => totalTokens(row)
 const rows = computed(() => [...items.value].sort((a, b) => total(b) - total(a) || b.messages - a.messages || a.name.localeCompare(b.name)))
 const compact = (value: number) => new Intl.NumberFormat(locale.value, { notation: 'compact', maximumFractionDigits: 0 }).format(value)
 const tokens = (value: number | null) => value == null ? '—' : compact(value)
-const money = (value: number | null) => value == null ? '—' : `$${Math.round(value).toLocaleString()}`
 const full = (value: number | null) => value == null ? t('runtimeBots.unmeasured') : value.toLocaleString()
 
 const sum = computed(() => {
@@ -50,12 +49,11 @@ const sum = computed(() => {
     messages: add(r => r.messages),
     tokens: Object.fromEntries(tokenKeys.map(k => [k, add(r => r[k])])) as Record<typeof tokenKeys[number], number>,
     total: add(total),
-    cost: list.some(r => r.cost_usd != null) ? add(r => r.cost_usd) : null,
   }
 })
 function summary() {
   const cells = [t('runtimeBots.sum'), ...(multi.value ? [''] : []), '', String(sum.value.messages)]
-  cells.push(...tokenKeys.map(k => compact(sum.value.tokens[k])), compact(sum.value.total), money(sum.value.cost))
+  cells.push(...tokenKeys.map(k => compact(sum.value.tokens[k])), compact(sum.value.total))
   return cells
 }
 /** 柱状条长度：相对于这批员工里 Token 合计最大的一位。 */
@@ -69,6 +67,8 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
     :model-value="visible"
     :title="t('runtimeBots.title', { name: title })"
     width="min(1440px, 96vw)"
+    align-center
+    class="runtime-bots-dialog"
     data-test="runtime-bots-dialog"
     @update:model-value="emit('update:visible', $event)"
   >
@@ -99,7 +99,7 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
       :data="rows"
       row-key="bot_id"
       size="small"
-      max-height="560"
+      max-height="calc(100vh - 220px)"
       show-summary
       :summary-method="summary"
       :empty-text="t('runtimeBots.empty')"
@@ -194,17 +194,6 @@ const sortBy = (pick: (r: RuntimeBotUsage) => number | null) => (a: RuntimeBotUs
             </div>
             <strong>{{ compact(total(row)) }}</strong>
           </div>
-        </template>
-      </el-table-column>
-      <el-table-column
-        :label="t('runtimeBots.cost')"
-        width="120"
-        align="right"
-        sortable
-        :sort-method="sortBy(r => r.cost_usd)"
-      >
-        <template #default="{ row }: { row: RuntimeBotUsage }">
-          <span :title="t('statistics.coverage', { n: row.cost_measured, total: row.messages })">{{ money(row.cost_usd) }}</span>
         </template>
       </el-table-column>
     </el-table>

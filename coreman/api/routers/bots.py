@@ -110,6 +110,7 @@ NON_NULLABLE = (
     "group_role",
     "unprompted_system_tokens",
     "auto_switch",
+    "model_pinned",
 )
 
 
@@ -220,6 +221,8 @@ class BotPatch(BaseModel):
     # 额度用完时自动换运行时的范围：on 席位、节点、另一种 AI 都可换；same_model 只换到还能用当前模型
     # 的地方；seat_only 只换席位；off 不换。
     auto_switch: Literal["on", "same_model", "seat_only", "off"] | None = None
+    # 固定模型：平台替它换运行时时不换到另一种 AI（见 Bot.model_pinned）。
+    model_pinned: bool | None = None
 
     @field_validator("env_vars")
     @classmethod
@@ -272,6 +275,7 @@ def _public(bot: Bot) -> dict[str, Any]:
         "group_role": bot.group_role,
         "unprompted_system_tokens": bot.unprompted_system_tokens,
         "auto_switch": bot.auto_switch,
+        "model_pinned": bot.model_pinned,
     }
 
 
@@ -415,6 +419,7 @@ async def build_out(
         # 个人助理固定只换席位：读出来给有效值，编辑页据此不再给这项设置。
         "auto_switch": "seat_only" if is_assistant(bot) else bot.auto_switch,
         "auto_switch_locked": is_assistant(bot),
+        "model_pinned": bot.model_pinned,
         # 部署配了判断服务才能开旁听；管理台据此提示。
         "group_observe_ready": get_settings().decision_ready,
         "member_count": len(member_ids),

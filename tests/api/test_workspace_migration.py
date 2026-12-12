@@ -1124,6 +1124,54 @@ async def test_existing_mode_on_shared_storage_behaves_like_copy(
     assert row.status == "installed" and reinstalled == []
 
 
+async def test_existing_mode_switches_when_source_cannot_be_probed(
+    client, db_session, monkeypatch, tmp_path
+):
+    """原运行时离线时「使用已有目录」照样能换：不复制文件，按不共享重装技能，也不记节点关系。"""
+    from coreman.core.bots import switch_relay as switch_module
+    from coreman.core.bots import workspace_transfer
+    from coreman.core.db.models import BotSkill, Skill, SkillSource
+    from coreman.core.relay import node_links
+
+    bot, old, target, agents, seen = await _real_agents(
+        db_session, tmp_path, monkeypatch, shared=True
+    )
+    source_row = SkillSource(key="tools", label="Tools", git_url="https://github.com/example/s.git")
+    db_session.add(source_row)
+    await db_session.flush()
+    skill = Skill(name="query", source_id=source_row.id, enabled=True)
+    db_session.add(skill)
+    await db_session.flush()
+    db_session.add(BotSkill(bot_id=bot.id, skill_id=skill.id, status="installed"))
+    await db_session.commit()
+    reinstalled = []
+
+    async def reinstall(session, cipher, *, bot, rows, actor):
+        reinstalled.append(rows)
+
+    monkeypatch.setattr(switch_module, "reinstall_after_switch", reinstall)
+    real = workspace_transfer.call_agent
+
+    async def offline_source(relay, cipher, operation, payload=None):
+        if relay.id == old.id and operation in {"ping", "workspace-probe"}:
+            raise workspace_transfer.AgentError("Agent 连接失败（ConnectTimeout）")
+        return await real(relay, cipher, operation, payload)
+
+    monkeypatch.setattr(workspace_transfer, "call_agent", offline_source)
+    await login_existing(client, db_session, await db_session.get(User, bot.created_by))
+    response = await client.post(
+        f"/api/admin/bots/{bot.id}/switch-relay",
+        json={"relay_server_id": str(target.id), "workspace_mode": "existing"},
+        headers={"If-Match": str(bot.version)},
+    )
+    assert response.status_code == 200, response.text
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == target.id
+    assert "workspace-export" not in [op for op, _ in seen]
+    assert reinstalled
+    assert await node_links.shared_with(db_session, old.runtime_node_id) == set()
+
+
 async def test_rate_limit_switch_default_mode_skips_copy_on_shared_storage(
     db_session, monkeypatch, tmp_path
 ):

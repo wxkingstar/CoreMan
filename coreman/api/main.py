@@ -67,6 +67,7 @@ from coreman.api.routers import (
     runtime_evacuate,
     runtime_nodes,
     runtime_protocol,
+    runtime_rebalance,
     runtime_seats,
     self_reminders,
     skill_catalog,
@@ -240,6 +241,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(runtime_protocol.router)
     app.include_router(runtime_seats.router)
     app.include_router(runtime_evacuate.router)
+    app.include_router(runtime_rebalance.router)
     app.include_router(feishu_personal.router)
     app.include_router(feishu_docs.router)
     app.include_router(work_feishu.router)

@@ -156,6 +156,8 @@ export interface BotOut {
   auto_switch: BotAutoSwitch
   /** 个人助理固定只换席位，auto_switch 是有效值、不可改；旧服务端不带这个键，按 false 处理。 */
   auto_switch_locked?: boolean
+  /** 固定模型：平台替它换运行时时不换到另一种 AI；旧服务端不带这个键，按 false 处理。 */
+  model_pinned?: boolean
   /** 部署配了判断服务（OPENAI_API_KEY）才能开启群聊旁听。 */
   group_observe_ready: boolean
   member_count: number; allowed_user_count: number
@@ -196,6 +198,8 @@ export interface BotIn {
   unprompted_system_tokens?: boolean
   /** 额度用完时自动换运行时的范围（只能在编辑时修改）；默认 on。 */
   auto_switch?: BotAutoSwitch
+  /** 固定模型（只能在编辑时修改）：平台替它换运行时时不换到另一种 AI；默认不固定。 */
+  model_pinned?: boolean
   enabled: boolean
   /** 扫码创建的飞书应用：凭证由服务端扫码会话交付，credentials 必须为空。 */
   feishu_registration_id?: string | null
