@@ -392,6 +392,19 @@ load only when needed:
 If your working directory has its own `.git` with a remote, follow that repository's
 conventions instead; this section does not apply."""
 
+# 固定段，给所有员工：节点定期清理工作目录（runtime_daemon/housekeeping），先说清哪些会被删。
+WORKSPACE_CLEANUP_RULE = """# Scratch Files
+
+The runtime cleans your working directory on a schedule:
+
+- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
+  intermediate files and throwaway scripts there, and nothing you still need.
+- In repositories you cloned yourself, dependency and build directories ignored by Git
+  (`node_modules`, `.venv`, `.next`, `dist` and the like) are deleted after 3 idle days.
+  A clone under a hidden or scratch directory (`tmp/`, `review/`, `reports/`, `outputs/`) is
+  deleted after 14 idle days once everything in it is pushed. Python virtual environments
+  under such directories are deleted after 7 idle days. Reinstall or clone again when needed."""
+
 # 固定段，只给 Codex：Claude Code 自带记忆说明，守护进程已把它的记忆目录指到同一处。
 MEMORY_RULE = """# Persistent Memory
 
