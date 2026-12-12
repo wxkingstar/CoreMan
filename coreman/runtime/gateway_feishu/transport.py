@@ -12,6 +12,7 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from time import monotonic as heading_clock
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from sqlalchemy import func, select, text
@@ -1361,6 +1362,7 @@ class FeishuTransport:
             item.payload = {**item.payload, "_feishu_message_id": mid}
             if isinstance(card, dict):
                 await self.confirm_feed(item, card, mid)
+            await self.top_notice(item, chat, mid)
             return
         if isinstance(card, dict):
             fallback = item.payload.get("_fallback_markdown")
@@ -1376,6 +1378,7 @@ class FeishuTransport:
                 return
             item.payload = {**item.payload, "_feishu_message_id": mid}
             await self.confirm_feed(item, card, mid)
+            await self.top_notice(item, chat, mid)
         elif isinstance(item.payload.get("markdown"), str) and not item.payload.get("_plain"):
             # Markdown 消息（定时任务结果等）也优先用卡片；某张被拒只把那一张改发成 post。
             # 这些不是提问人自己的对话回复，回复按钮只显示成文字。
@@ -1383,6 +1386,20 @@ class FeishuTransport:
         else:
             text = str(item.payload.get("markdown") or item.payload.get("text") or "…")
             await self.send_posts(chat, text, f"outbox:{item.id}")
+
+    async def top_notice(self, item: OutboxItem, chat: str, mid: str) -> None:
+        """发出后要置顶的（任务群的进展卡）：设成群置顶。消息已经发出去了，置顶失败只记日志，
+        不让这条重发。"""
+        if not item.payload.get("_top_notice") or not chat or not mid:
+            return
+        try:
+            await self.call(
+                "POST",
+                f"/open-apis/im/v1/chats/{quote(chat, safe='')}/top_notice/put_top_notice",
+                json={"chat_top_notice": [{"action_type": "1", "message_id": mid}]},
+            )
+        except FeishuError as exc:
+            log.warning("feishu_top_notice_failed", code=exc.code, item_id=item.id)
 
     async def update_background(self, ref: dict[str, Any]) -> None:
         """刷新开工那一轮卡片上的后台区块与标题。按库里此刻的状态画，重试或乱序也不会退回旧状态。

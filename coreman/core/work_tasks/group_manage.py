@@ -430,7 +430,7 @@ async def tab(client: FeishuClient, chat_id: str, name: str, url: str) -> None:
 async def request_dissolve(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
-    """在群里发确认卡：群主或代表人点「确认解散」平台才解散。"""
+    """在群里发确认卡：提出人或代表人点「确认解散」平台才解散。"""
     reason = _text(args.get("reason"), 80, "解散原因")
     now = utcnow()
     state = InteractionState(
@@ -450,15 +450,33 @@ async def request_dissolve(
         kind="send",
         dedupe_key=f"work-task-dissolve:{state.id}",
         target={"chat_id": row.chat_id},
-        payload={"card": dissolve_card(row, state.id, reason)},
+        payload={"card": dissolve_card(row, state.id, reason, await deciders(session, row))},
     )
     return {
         "ok": True,
-        "next": "已在群里发了解散确认卡，群主或代表人点「确认解散」才会解散；结束这一轮",
+        "next": "已在群里发了解散确认卡，提出人或代表人点「确认解散」才会解散；结束这一轮",
     }
 
 
-def dissolve_card(row: WorkTask, state_id: uuid.UUID, reason: str) -> dict[str, Any]:
+async def deciders(session: AsyncSession, row: WorkTask) -> str:
+    """能点「确认解散」的人，写在卡片上：提出人和代表人（同一人只写一次）。"""
+    names: list[str] = []
+    for user_id, role in ((row.requester_user_id, "提出人"), (row.principal_user_id, "代表人")):
+        user = await session.get(User, user_id) if user_id else None
+        if user is None:
+            continue
+        name = name_of(user)
+        if names and names[-1].startswith(f"{name}（"):
+            names[-1] = f"{name}（提出人、代表人）"
+        else:
+            names.append(f"{name}（{role}）")
+    return "、".join(names) or "提出人或代表人"
+
+
+def dissolve_card(
+    row: WorkTask, state_id: uuid.UUID, reason: str, who: str, note: str = ""
+) -> dict[str, Any]:
+    """解散确认卡；`note` 是有人点了却不算时原地补的一行（按钮留着，等能确认的人点）。"""
     card_task = f"personal:dissolve:{state_id}"
 
     def button(text: str, verb: str, kind: str) -> dict[str, Any]:
@@ -491,8 +509,13 @@ def dissolve_card(row: WorkTask, state_id: uuid.UUID, reason: str) -> dict[str, 
                 {
                     "tag": "markdown",
                     "content": "<font color='grey'>解散后群聊记录不保留，任务页还在。"
-                    "只有群主或这件事的代表人能确认，24 小时内有效。</font>",
+                    f"只有{who}能确认，24 小时内有效。</font>",
                 },
+                *(
+                    [{"tag": "markdown", "content": f"<font color='red'>{note}</font>"}]
+                    if note
+                    else []
+                ),
                 button("确认解散", "confirm", "danger"),
                 button("先不解散", "cancel", "default"),
             ]

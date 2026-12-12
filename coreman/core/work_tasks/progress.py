@@ -571,6 +571,14 @@ async def _buried(session: AsyncSession, root: WorkTask, current: OutboxItem) ->
     return int(count or 0) >= BURIED_AFTER
 
 
+async def _own_group(session: AsyncSession, root: WorkTask) -> bool:
+    """这件事的群是不是调度员自己建的任务群（别人的群不替人置顶）。"""
+    from coreman.core.work_tasks import group_manage
+
+    bot = await session.get(Bot, root.dispatcher_bot_id) if root.dispatcher_bot_id else None
+    return bot is not None and await group_manage.own_group(session, root, bot)
+
+
 async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | None:
     """这件事在群里最新的那张卡（已经发出去的）。"""
     items = await session.scalars(
@@ -621,6 +629,10 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         message_id = reply_to(origin.platform_msg_id) if origin is not None else None
         target: dict[str, Any] = {"chat_id": root.chat_id}
         payload: dict[str, Any] = {"card": rendered.card, **meta}
+        if await _own_group(session, root):
+            # 调度员自己建的任务群：发出后置顶这张卡。卡挪到最新位置时新卡接着置顶，
+            # 原地更新不换消息号，置顶一直指着最新的那张。
+            payload["_top_notice"] = True
         if message_id and not message_id.startswith("action:"):
             # 回复在发起人的那条消息下面：一眼看出是哪件事的进展。
             target["message_id"] = message_id

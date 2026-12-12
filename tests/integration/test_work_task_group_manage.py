@@ -203,9 +203,21 @@ async def test_dissolve_needs_the_owner_to_confirm(db_session, monkeypatch: pyte
         await db_session.commit()
         return out
 
-    # 不是群主也不是代表人（开发类的代表人是技术负责人 bob）：点了不算。
+    # 不是提出人也不是代表人（开发类的代表人是技术负责人 bob）：点了不算，但卡片上原地写明。
     await _person(db_session, "carol")
-    assert await click("carol") == "ignored"
+    assert await click("carol") == "work_task_group_dissolve_denied"
+    denied = await db_session.scalar(
+        select(OutboxItem)
+        .where(OutboxItem.kind == "card_update")
+        .order_by(OutboxItem.id.desc())
+        .limit(1)
+    )
+    assert denied.target["message_id"] == "om_dissolve"
+    text = json.dumps(denied.payload["card"], ensure_ascii=False)
+    assert "没有生效" in text and "能确认" in text
+    # 按钮还在，能确认的人照样能点。
+    assert any(e["tag"] == "button" for e in denied.payload["card"]["body"]["elements"])
+    assert not any(c["method"] == "DELETE" for c in fake.calls)
     assert await click("alice") == "work_task_group_dissolved"
     assert fake.calls[-1] == {"method": "DELETE", "path": GROUP}
     await db_session.refresh(row)
@@ -312,3 +324,18 @@ async def test_stage_change_renames_the_group_and_the_lead_reads_the_board(
     monkeypatch.setattr(group_create, "make_client", Board())
     text = await group_manage.read_announcement(lead, cipher, "oc_task_group")
     assert text == "目标\n需求负责人：alice"
+
+
+async def test_progress_card_in_own_group_is_pinned(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    sub = {
+        "title": "对齐接口",
+        "brief": "要求写全",
+        "assignee": {"type": "bot", "id": str(staff[0].id)},
+    }
+    assert (await _use(db_session, row, lead, cipher, turn, "create_task", sub))["code"]
+    card = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"work-task:{row.id}:progress")
+    )
+    # 调度员自己建的任务群：网关发出后把这张卡设成群置顶。
+    assert card is not None and card.payload["_top_notice"] is True

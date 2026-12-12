@@ -314,8 +314,9 @@ request is marked ready for review, not on each round here.
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
    prints the URL.
-   After that, code changes go live by themselves through hot reload, usually within a few
-   seconds: edit, wait for the reload, check the page. Run `coreman-dev up` again only when
+   After that, code changes go live by themselves through the backend's reload and the
+   frontend's watch build, usually within seconds: edit, wait for the rebuild, refresh
+   and check the page. Run `coreman-dev up` again only when
    dependencies, Dockerfiles, `dev/` or the services' environment change; it keeps the
    same URL.
 2. If the repository has no `dev/` directory, create it and commit it with your change.
@@ -323,21 +324,26 @@ request is marked ready for review, not on each round here.
    listening on `127.0.0.1:${DEV_PORT}` that routes paths the way the test environment
    does. Every service reads settings from `env_file: ${DEV_ENV_FILE}` and has a
    healthcheck. Never write credentials into the repository. Turn off automatic schema
-   migration, message queue consumers and scheduled jobs. Run services in development
-   mode, not as production images:
+   migration, message queue consumers and scheduled jobs. Run services from the mounted
+   source so changes go live without rebuilding images:
    - Bind-mount the source (`.`: compose runs with the repository root as its project
      directory, so every relative path in `dev/compose.yaml`, build contexts included, is
-     relative to the repository root, not to `dev/`) into the containers and start each
-     service with its hot reload: the backend's reload mode (for example
-     `uvicorn --reload`, `air` for Go, `nodemon`) and the frontend's dev server (for
-     example Vite) instead of a built bundle. Keep dependencies inside the image or a
-     named volume (for example `node_modules`) so the mount does not hide them.
+     relative to the repository root, not to `dev/`) into the containers. Start the
+     backend in its reload mode (for example `uvicorn --reload`, `air` for Go,
+     `nodemon`). Keep dependencies inside the image or a named volume (for example
+     `node_modules`) so the mount does not hide them.
+   - Serve the frontend as a production build, never from a dev server such as
+     `vite dev`: users open the URL from far away and over slow links, and a dev server
+     sends every source module as a separate request (often hundreds), which leaves the
+     page blank for minutes. Run the build in watch mode (for example
+     `vite build --watch`, with the same build settings as the test environment) and
+     serve its output directory from a static server or the entry, so each saved change
+     is rebuilt within seconds; the user refreshes the page to see it. If an existing
+     `dev/` still runs a frontend dev server, switch it to the watch build.
    - File change events may not reach containers on this node, so turn on polling in
-     every watcher (for example `WATCHFILES_FORCE_POLLING=true`, Vite
-     `server.watch.usePolling`), set only from `dev/` or development-only settings.
-   - The page is served at `${DEV_URL}` over HTTPS through the entry: allow that host in
-     the dev server (Vite `server.allowedHosts`) and make hot module replacement connect
-     back through it (Vite `server.hmr.clientPort: 443`).
+     every watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build,
+     the watcher's polling option of the bundler version in the repository), set only
+     from `dev/` or development-only settings.
    - A small dev Dockerfile under `dev/` is fine when the repository's Dockerfiles only
      build production images. When `dev/` no longer matches the code, fix it.
 3. When the URL is up, or after each later edit once it has reloaded, confirm what your

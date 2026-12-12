@@ -223,6 +223,8 @@ async def test_one_card_shows_the_whole_picture_and_is_updated_in_place(db_sessi
     # 由这个群的调度员发在来源群里，回复在发起人的那条消息下面。
     assert card.bot_id == lead.id and card.kind == "send"
     assert card.target == {"chat_id": GROUP, "message_id": "om1"} and card.payload["_reply"]
+    # 不是调度员自己建的任务群：不替人置顶。
+    assert "_top_notice" not in card.payload
     assert _blocks(card) == [
         "**目标**：两个系统对齐接口并联调",
         "**正在做**\n⏳ 对齐接口文档 — 数据助手 · 时:分 开始",
