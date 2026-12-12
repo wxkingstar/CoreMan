@@ -20,6 +20,7 @@ import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
+import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
@@ -270,21 +271,24 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('runtimeNodes.intro') }}
         </p>
       </div>
-      <div class="header-actions">
-        <el-button
-          v-if="canManage"
-          data-test="rebalance-runtimes"
-          @click="rebalanceOpen = true"
-        >
-          {{ t('runtimeRebalance.action') }}
-        </el-button>
-        <el-button
-          type="primary"
-          data-test="install-runtime"
-          @click="dialog = true; generated = null"
-        >
-          {{ t('runtimeNodes.install') }}
-        </el-button>
+      <div class="header-side">
+        <RuntimeAccountStats :nodes="nodes" />
+        <div class="header-actions">
+          <el-button
+            v-if="canManage"
+            data-test="rebalance-runtimes"
+            @click="rebalanceOpen = true"
+          >
+            {{ t('runtimeRebalance.action') }}
+          </el-button>
+          <el-button
+            type="primary"
+            data-test="install-runtime"
+            @click="dialog = true; generated = null"
+          >
+            {{ t('runtimeNodes.install') }}
+          </el-button>
+        </div>
       </div>
     </header>
     <el-tabs v-model="tab">
@@ -1020,8 +1024,10 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .el-dropdown-menu__item.danger-item:not(.is-disabled) { color: var(--el-color-danger); }
 </style>
 <style scoped>
-.page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
+.page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+.page-header > div:first-child { flex: 1 1 320px; min-width: 0; }
 .page-header h2 { margin: 0 0 8px; }
+.header-side { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; justify-content: flex-end; }
 .header-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }

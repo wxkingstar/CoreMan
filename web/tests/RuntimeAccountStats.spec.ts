@@ -1,0 +1,32 @@
+import { mount } from '@vue/test-utils'
+import { expect, it } from 'vitest'
+import { i18n } from '@/i18n'
+import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
+import type { RuntimeNode } from '@/api/runtimeNodes'
+
+const seat = (id: string, account: string, login: 'ready' | 'required' = 'ready') => ({ id, label: id, account, login, active: false })
+const node = (id: string, capabilities: Record<string, unknown>) => ({ id, name: id, capabilities, backends: [] }) as unknown as RuntimeNode
+
+it('counts each account once per provider and estimates the monthly cost', () => {
+  const nodes = [
+    node('n1', {
+      claude: { installed: true, login: 'ready', seats: [seat('s1', 'A@example.com'), seat('s2', 'b@example.com'), seat('s3', '', 'required')] },
+      codex: { installed: true, login: 'ready', account: 'gpt@example.com' },
+      opencode: { installed: true, login: 'ready', account: 'opencode-go' },
+    }),
+    node('n2', {
+      claude: { installed: true, login: 'ready', seats: [seat('s1', 'a@example.com'), seat('token', '')] },
+      antigravity: { installed: false, login: 'ready', account: 'x@example.com' },
+      codex: { installed: true, login: 'required' },
+    }),
+  ]
+  const wrapper = mount(RuntimeAccountStats, { props: { nodes }, global: { plugins: [i18n] } })
+  const count = (p: string) => wrapper.get(`[data-test="account-count-${p}"] .value`).text()
+  // a@ 在两台节点上只算一次；没登录也读不到账号的席位不算，读不到账号但已登录的长期令牌席位算一个。
+  expect(count('claude')).toBe('3')
+  expect(count('antigravity')).toBe('0')
+  expect(count('codex')).toBe('1')
+  expect(count('opencode')).toBe('1')
+  expect(wrapper.get('[data-test="account-monthly-cost"]').text()).toBe('$810')
+  expect(wrapper.find('.total .value').text()).toBe('5')
+})
