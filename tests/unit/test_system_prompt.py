@@ -351,6 +351,7 @@ def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
     assert "reload mode" in out and "polling" in out
     # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
     assert "Serve the frontend as a production build" in out and "vite build --watch" in out
+    assert "build.emptyOutDir" in out and "check the build log" in out
     assert "do\n   not run checks first" in out
     assert "relative to the repository root, not to `dev/`" in out
     assert "before any\n   other checks" in out

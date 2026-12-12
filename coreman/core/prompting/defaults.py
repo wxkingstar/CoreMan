@@ -338,8 +338,12 @@ request is marked ready for review, not on each round here.
      page blank for minutes. Run the build in watch mode (for example
      `vite build --watch`, with the same build settings as the test environment) and
      serve its output directory from a static server or the entry, so each saved change
-     is rebuilt within seconds; the user refreshes the page to see it. If an existing
-     `dev/` still runs a frontend dev server, switch it to the watch build.
+     is rebuilt within seconds; the user refreshes the page to see it. Empty the output
+     directory before each rebuild (Vite `build.emptyOutDir`) so old bundles do not pile
+     up. A failed rebuild leaves the previous bundle in place and the page shows no
+     error, so after each frontend edit check the build log (`coreman-dev logs <service>`)
+     before saying the change is live. If an existing `dev/` still runs a frontend dev
+     server, switch it to the watch build.
    - File change events may not reach containers on this node, so turn on polling in
      every watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build,
      the watcher's polling option of the bundler version in the repository), set only
