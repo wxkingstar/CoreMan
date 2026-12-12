@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import subprocess
 import time
 from datetime import timedelta
@@ -10,7 +11,7 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.bots import stale_copies, workspace_transfer
-from coreman.core.db.models import Bot, RuntimeNode, Setting, User, WorkspaceCopy
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting, User, WorkspaceCopy
 from coreman.core.db.session import make_session_factory
 from coreman.core.knowledge import memory_transfer
 from coreman.core.relay import agent_client
@@ -329,6 +330,54 @@ async def test_found_copies_disappear_when_the_node_stops_reporting_them(db_sess
     await stale_copies.report_found(db_session, stage.old, [])
     await db_session.commit()
     assert await copies(db_session) == []
+
+
+async def test_instances_of_one_node_reporting_together_register_a_directory_once(
+    db_session, db_engine, stage
+):
+    """同一节点的几个实例同时报同一份目录，只登记一条。"""
+    node = await db_session.get(RuntimeNode, stage.old.runtime_node_id)
+    sibling = await add_node_relay(db_session, provider="codex", node=node)
+    await db_session.commit()
+    stray = str(stage.src_root / "left-behind")
+    factory = make_session_factory(db_engine)
+
+    async def report(relay_id):
+        async with factory() as session:
+            relay = await session.get(RelayServer, relay_id)
+            await stale_copies.report_found(
+                session, relay, [{"working_dir": stray, "bot_id": stage.bot.id, "bytes": 7}]
+            )
+            await asyncio.sleep(0.2)
+            await session.commit()
+
+    await asyncio.gather(report(stage.old.id), report(sibling.id))
+    (row,) = await copies(db_session)
+    assert row.working_dir == stray and row.stage == "found"
+
+
+async def test_duplicates_registered_earlier_are_merged_on_the_next_report(db_session, stage):
+    node = await db_session.get(RuntimeNode, stage.old.runtime_node_id)
+    sibling = await add_node_relay(db_session, provider="codex", node=node)
+    third = await add_node_relay(db_session, provider="opencode", node=node)
+    stray = str(stage.src_root / "left-behind")
+    for relay in (stage.old, sibling, third):
+        db_session.add(
+            WorkspaceCopy(
+                bot_id=stage.bot.id,
+                relay_server_id=relay.id,
+                working_dir=stray,
+                stage="found",
+                source="node",
+            )
+        )
+    await db_session.commit()
+    await stale_copies.report_found(
+        db_session, sibling, [{"working_dir": stray, "bot_id": stage.bot.id, "bytes": 9}]
+    )
+    await db_session.commit()
+    (row,) = await copies(db_session)
+    assert (row.stage, row.size_bytes) == ("found", 9)
 
 
 async def test_a_directory_overlapping_an_employee_directory_is_never_touched(

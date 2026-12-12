@@ -346,14 +346,29 @@ async def report_found(
 
     已经登记的更新占用；没登记、现在也没有员工在用的记成 `found` 等管理员确认。上次报过、这次
     不在了的 `found` 删掉（目录没了，或又有员工用上了）。调用方提交。
+
+    同一节点的几个实例各报各的，报的是同一批目录：按节点排队，后来的看得到先来的登记；排队之前
+    已经重复登记的 `found` 在这里并成一条。
     """
     peers = await node_relays(session, relay)
-    rows = {
-        row.working_dir: row
-        for row in await session.scalars(
-            select(WorkspaceCopy).where(WorkspaceCopy.relay_server_id.in_(peers))
-        )
-    }
+    await session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"workspace-copies:{relay.runtime_node_id or relay.id}"},
+    )
+    rows: dict[str, WorkspaceCopy] = {}
+    for row in await session.scalars(
+        select(WorkspaceCopy)
+        .where(WorkspaceCopy.relay_server_id.in_(peers))
+        .order_by(WorkspaceCopy.created_at, WorkspaceCopy.id)
+    ):
+        kept = rows.get(row.working_dir)
+        if kept is None:
+            rows[row.working_dir] = row
+        elif row.stage == "found":
+            await session.delete(row)
+        elif kept.stage == "found":
+            await session.delete(kept)
+            rows[row.working_dir] = row
     seen: set[str] = set()
     for item in items:
         directory, size = item["working_dir"], item.get("bytes")
