@@ -34,6 +34,8 @@ from .workspace import as_text, cached_digest, digest, read_small, repair_skills
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMORY = 256 * 1024
+# 工作目录占用的测量间隔（见 usage.py）。
+USAGE_INTERVAL = 6 * 3600
 # Claude 健康检查间隔；对话在这段时间内已带回额度时跳过本次检查。
 CLAUDE_CHECK_INTERVAL = 15 * 60
 # 换机带走的会话文件：单个会话的对话记录、子代理与附件，总量与个数都有上限。超限的那个会话
@@ -1255,6 +1257,48 @@ class Agent:
                 event = {"event": "deliverable_archive_failed", "error": type(exc).__name__}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
 
+    def clean_node(self) -> None:
+        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录。同一台节点上
+        几个实例里只有一个会真的做。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import nodecache
+
+        nodecache.run(
+            self.home, self.root, self.home / ".claude" / "projects", self.codex_sessions_dir()
+        )
+
+    def report_usage(self) -> None:
+        """量本实例各员工工作目录的占用、找出换走之后留下的旧副本，报给平台（见 usage）。平台版本
+        较旧没有这个接口时上报失败，下一轮再试。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import usage
+
+        try:
+            assigned = self.assigned_workspaces()
+        except (OperationError, OSError, ValueError):
+            return
+        items, current = [], set()
+        for directory in assigned:
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            current.add(path)
+            if path.is_symlink() or not path.is_dir():
+                continue
+            items.append({"working_dir": directory, **usage.measure(path)})
+        try:
+            for start in range(0, len(items), usage.REPORT_BATCH):
+                self.report(
+                    "workspaces/usage", {"workspaces": items[start : start + usage.REPORT_BATCH]}
+                )
+            self.report("workspaces/usage", {"strays": usage.strays(self.root, current)})
+        except (OperationError, OSError, ValueError) as exc:
+            event = {"event": "workspace_usage_report_failed", "error": type(exc).__name__}
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
     def clean_stale_worktrees(self, assigned: list[str]) -> None:
         """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，
         worktree 里装的依赖会一直占着盘。工作目录根下带员工标记、又不在本实例分配里的目录，删闲置
@@ -1591,6 +1635,9 @@ class Agent:
             last_health = ""
             last_worktrees = -math.inf
             last_archive = -math.inf
+            last_node = -math.inf
+            # 占用测量要把每个工作目录走一遍：启动 10 分钟后才做第一次，之后每 6 小时一次。
+            last_usage = time.monotonic() - USAGE_INTERVAL + 600
             while not self.stop.is_set():
                 now = time.monotonic()
                 # Claude 的额度由 check_claude 随健康检查上报。
@@ -1615,6 +1662,12 @@ class Agent:
                 if self.workspace_jobs and now - last_archive >= 3600:
                     self.start_background("archive-deliverables", self.archive_deliverables)
                     last_archive = now
+                if self.workspace_jobs and now - last_node >= 3600:
+                    self.start_background("node-cleanup", self.clean_node)
+                    last_node = now
+                if self.workspace_jobs and now - last_usage >= USAGE_INTERVAL:
+                    self.start_background("workspace-usage", self.report_usage)
+                    last_usage = now
                 recent_model = getattr(self, "last_model_check", 0)
                 if self.provider == "claude" and (
                     now - last_claude >= CLAUDE_CHECK_INTERVAL
@@ -1671,6 +1724,8 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 员工换走之后留下的旧副本可按平台的登记瘦身、删除（workspace-retire）。
+                "workspace_retire": 0 if getattr(self, "assistant_only", False) else 1,
                 # 换机时会话 worktree 没提交的改动存成提交随 .git 走，目标用到时放回：增量同步可以
                 # 把有改动的 worktree 也只带 .git（平台传 worktree_uncommitted）。
                 "worktree_uncommitted": 1,

@@ -65,6 +65,8 @@ WORKTREES_DIR = ".coreman-worktrees"
 # 增量同步时干净的 worktree 只带 `.git`，在它的元数据目录（<主仓库>/.git/worktrees/<名字>）里
 # 留这个文件记下 HEAD；目标节点下次用到它时按 HEAD 检出回来（worktree.restore_skipped）。
 REBUILD_MARK = "coreman-rebuild"
+# 会话 worktree 最近一次使用的时间（worktree.mark_used），同样放在它的元数据目录里随 `.git` 走。
+USED_MARK = "coreman-used"
 # 多仓库工作区里仓库所在的最深层级（worktree.NESTED_DEPTH 用的也是它）。
 WORKTREES_DEPTH = 2
 EXCLUDED = {
@@ -143,7 +145,9 @@ TRASH_DIR = ".coreman-trash"
 # TOMBSTONE_SECONDS。
 OWNERS_DIR = ".coreman-owners"
 TOMBSTONE_SECONDS = 30 * 24 * 3600
-RESERVED_DIRS = (HEALTH_DIR, TRASH_DIR, OWNERS_DIR)
+# 旧副本瘦身、删除时移走的内容先放这里再在后台删（见 retire.py）：同样不能当工作目录。
+RETIRED_DIR = ".coreman-retired"
+RESERVED_DIRS = (HEALTH_DIR, TRASH_DIR, OWNERS_DIR, RETIRED_DIR)
 # 平台自己放在工作目录里的名字（及临时文件的前缀）：文件管理看不到、换机不带。别的 `.coreman-`
 # 开头的名字是员工自己起的（如 `.coreman-notes/`），和普通文件一样对待。新加平台名字要登记在这里。
 PLATFORM_NAMES = frozenset(
@@ -155,6 +159,7 @@ PLATFORM_NAMES = frozenset(
         HEALTH_DIR,
         TRASH_DIR,
         OWNERS_DIR,
+        RETIRED_DIR,
         ".coreman-kb",
         ".coreman-expired",
         ".coreman-archive.json",
@@ -228,6 +233,15 @@ def read_small_at(parent, name, limit=MARKER_LIMIT):
 def marker_data(root):
     """工作目录里所有权标记的内容；没有、读不了、不是 JSON 对象都返回空字典。"""
     return parse_object(read_small(Path(root) / MARKER))
+
+
+def touch_marker(directory):
+    """记下这份工作目录刚被一轮对话用过（刷新所有权标记的修改时间）。旧副本清理据此认出登记
+    之后又被用过的目录（见 Workspace.retire）；标记不在、改不了都不管。"""
+    try:
+        os.utime(Path(directory) / MARKER, follow_symlinks=False)
+    except (OSError, NotImplementedError, TypeError, ValueError):
+        pass
 
 
 def parse_object(raw):
@@ -1245,7 +1259,7 @@ class Workspace:
             raise self.error("缺少员工标识")
         marker = self.root / MARKER
         if (
-            data.get("type") not in ("workspace-info", "workspace-remove")
+            data.get("type") not in ("workspace-info", "workspace-remove", "workspace-retire")
             and (marker.exists() or marker.is_symlink())
             and not self.owned()
         ):
@@ -1332,10 +1346,18 @@ class Workspace:
         directory = os.open(root, NOFOLLOW_DIR)
         try:
             previous = {}
+            # 目录的来历（旧副本清理只自动处理平台自己建的，见 retire）：暂存目录里的内容是平台
+            # 导入的；正式目录上已有标记的沿用原来的（升级前建的没有这一项）；没有标记的，空目录
+            # 是平台新建的，有内容的是接管来的（里面的东西平台不知道还有谁在用）。
+            origin = "platform"
             if entry_at(directory, MARKER) is not None:
                 previous = parse_object(read_small_at(directory, MARKER))
                 if previous.get("bot_id") != self.bot:
                     raise self.error("工作目录属于其他员工或所有权标记无效")
+                if root == self.root:
+                    origin = previous.get("origin")
+            elif root == self.root and os.listdir(directory):
+                origin = "adopted"
             self.instructions(directory)
             link_skills_at(directory)
             write_gitignore_at(directory)
@@ -1346,6 +1368,8 @@ class Workspace:
                 "workspace_protocol": 1,
                 "transfer_id": self.data.get("transfer_id"),
             }
+            if origin in ("platform", "adopted"):
+                marker["origin"] = origin
             # 只在正式目录上沿用：暂存目录里（整包复制带来的）标记说什么都不算。
             if previous.get("syncing") and not clear_syncing and root == self.root:
                 marker["syncing"] = True
@@ -1510,6 +1534,84 @@ class Workspace:
             write_record(owners_dir(self.agent.root) / name, {"bot_id": self.bot, "removed": True})
         threading.Thread(target=remove_tree, args=(target,), daemon=True).start()
         return {"removed": True, "existed": True}
+
+    def retire(self):
+        """员工换走之后留在本节点的旧副本：瘦身（`stage` 为 `slim`）或删除（`remove`），
+        见 retire.py。
+
+        平台按它的登记下发，下发前核对过这个目录现在没有员工在用。这里再核对目录本身，任何一条
+        不满足都不动：
+
+        - 所有权标记不是本员工的、没有标记（`not_owned`）；增量同步写到一半（`syncing`）。
+        - 不是平台自己建的目录（`unverified`）：接管来的现成目录、升级前建的目录，里面可能有
+          平台不知道的人或程序在用。管理员确认过的（`confirmed`）不看这一条。
+        - 登记的离开时间（`left_at`）之后又有对话用过（`used_since`，按标记的修改时间，
+          见 touch_marker）：员工回来过，后来写的内容没有随换机复制走。
+        - 在别的工作目录里面，或里面还有别的工作目录（`nested_workspace`）；里面挂着别的
+          文件系统（`mount_inside`）。
+
+        助理专用实例不接（助理的目录走 `workspace-remove`，按目录之外的登记认归属）。
+        """
+        if self.assistant_only:
+            raise self.error("不支持的工作区操作")
+        from . import retire
+
+        stage, left_at = self.data.get("stage"), self.data.get("left_at")
+        if (
+            stage not in ("slim", "remove")
+            or isinstance(left_at, bool)
+            or not isinstance(left_at, (int, float))
+        ):
+            raise self.error("不支持的旧副本操作")
+        try:
+            info = os.lstat(self.root)
+        except FileNotFoundError:
+            return {"done": True, "existed": False}
+        marker = marker_data(self.root)
+        if not stat.S_ISDIR(info.st_mode) or marker.get("bot_id") != self.bot:
+            return {"done": False, "reason": "not_owned"}
+        if marker.get("syncing"):
+            return {"done": False, "reason": "syncing"}
+        if self.data.get("confirmed") is not True and marker.get("origin") != "platform":
+            return {"done": False, "reason": "unverified"}
+        try:
+            used = os.lstat(self.root / MARKER).st_mtime
+        except OSError:
+            return {"done": False, "reason": "not_owned"}
+        if used > left_at + retire.USED_SLACK:
+            return {"done": False, "reason": "used_since"}
+        for parent in self.root.parents:
+            if not parent.is_relative_to(self.agent.root):
+                break
+            if os.path.lexists(parent / MARKER):
+                return {"done": False, "reason": "nested_workspace"}
+        try:
+            kept = retire.scan(self.root)
+        except retire.TooLarge:
+            return {"done": False, "reason": "too_large"}
+        except retire.Nested:
+            return {"done": False, "reason": "nested_workspace"}
+        except retire.Mounted:
+            return {"done": False, "reason": "mount_inside"}
+        if stage == "remove":
+            os.rename(self.root, retire.new_entry(self.agent.root))
+            retire.sweep(self.agent.root)
+            return {"done": True, "existed": True}
+
+        def list_tracked(repo):
+            # 先按只读查看的规矩核对仓库配置：不在带执行类配置的仓库里跑 Git。
+            self.git(["rev-parse", "--git-dir"], repo)
+            return retire.tracked(repo)
+
+        try:
+            keep = retire.keep_paths(self.root, list_tracked, kept)
+        except (self.error, subprocess.SubprocessError):
+            return {"done": False, "reason": "git_unreadable"}
+        garbage = retire.new_entry(self.agent.root)
+        os.mkdir(garbage, 0o700)
+        moved = retire.strip(self.root, keep, garbage)
+        retire.sweep(self.agent.root)
+        return {"done": True, "existed": True, "moved": moved}
 
     def list(self):
         parent = self.path(self.data.get("path", ""))
@@ -2944,6 +3046,7 @@ class Workspace:
             "git_diff",
             "probe",
             "remove",
+            "retire",
             "delta",
             "skills",
             "env",

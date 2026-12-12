@@ -46,6 +46,7 @@ MAX_HEARTBEAT_SECONDS = 10.0
 RECONCILE_SECONDS = 300.0
 CONTACT_SYNC_CHECK_SECONDS = 300.0
 RULES_BACKUP_CHECK_SECONDS = 600.0
+WORKSPACE_COPIES_CHECK_SECONDS = 600.0
 KNOWLEDGE_CHECK_SECONDS = 600.0
 # 任务平台的账本镜像与截止提醒。
 WORK_TASKS_SECONDS = 30
@@ -133,6 +134,7 @@ class SchedulerService(Service):
                 ("scheduler-cron", self._cron_loop()),
                 ("scheduler-escalations", self._escalations_loop()),
                 ("scheduler-objects", self._objects_loop()),
+                ("scheduler-workspace-copies", self._workspace_copies_loop()),
                 ("scheduler-alerts", self._alerts_loop()),
                 ("scheduler-relay-health", self._relay_health_loop()),
                 ("scheduler-wecom-provisions", self._wecom_provisions_loop()),
@@ -745,6 +747,21 @@ class SchedulerService(Service):
             except Exception:
                 self._log.exception("wecom_personal_sweep_failed")
             await self._sleep(binding.POLL_SECONDS)
+
+    async def _workspace_copies_loop(self) -> None:
+        """员工换走之后留在原节点上的旧副本：到期瘦身、删除（见 stale_copies）。"""
+        from coreman.core.bots import stale_copies
+
+        while not self._stop.is_set():
+            try:
+                if self.is_leader:
+                    counts = await stale_copies.tick(self._factory, self._cipher, datetime.now(UTC))
+                    hits = {key: value for key, value in counts.items() if value}
+                    if hits:
+                        self._log.info("workspace_copies_tick", **hits)
+            except Exception:
+                self._log.exception("workspace_copies_tick_failed")
+            await self._sleep(WORKSPACE_COPIES_CHECK_SECONDS)
 
     async def _objects_loop(self) -> None:
         from coreman.core.object_store import object_store

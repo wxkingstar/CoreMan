@@ -174,6 +174,7 @@ coreman bots workspace-git-status demo-bot
 coreman bots workspace-git-diff demo-bot src/app.py
 coreman bots workspace-init demo-bot              # 初始化或重试初始化
 coreman bots workspace-archives demo-bot          # 转存到对象存储的旧交付物与下载链接
+coreman bots workspace-usage demo-bot             # 占用构成、换机提醒、久置 worktree、留在别的节点上的旧副本
 ```
 
 `workspace-write` 只能写 UTF-8 文本（不超过 1 MiB），会带上读到的文件哈希，读写之间文件被改过会拒绝；`--new` 只新建，目标已存在时失败。员工正在执行任务或工作目录正在迁移时不能写。
@@ -423,6 +424,10 @@ coreman runtimes evacuate node-1 --yes             # 给每位员工排一个切
 coreman runtimes rebalance                        # 按各账号剩余额度与员工用量算出重新分配的方案，什么都不改
 coreman runtimes rebalance --apply --skip sales_bot --yes   # 按方案给要换的员工各排一个切换作业，sales_bot 不动
 coreman runtimes rebalance --apply --with-priority --yes    # 连「更优先的 AI 有余量」的员工一起换（会换 AI，默认不动）
+coreman runtimes workspace-usage                  # 全部员工工作目录的占用，从大到小（平台管理员）
+coreman runtimes workspace-copies                 # 员工换走之后留在节点上的旧副本
+coreman runtimes workspace-copy-confirm 3f2a --yes   # 确认节点报上来的旧副本，之后按期限瘦身、删除；--left-at 写实际换走的时间
+coreman runtimes workspace-copy-drop 3f2a         # 撤销一条登记，平台不再碰那个目录
 
 coreman runtimes link-create --name laptop --visibility private
 coreman runtimes link-create --proxy http://proxy.example.com:3128 --git-host git.example.com --ca-file ca.pem
@@ -433,6 +438,8 @@ coreman runtimes link-revoke 3f2a
 `link-create` 打印一行安装命令，在要注册的主机上执行即可；链接 24 小时内有效，只能用一次。
 
 `evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
+
+`workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的（阶段「待确认」）要先 `workspace-copy-confirm` 才开始计时。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
 
 `rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 

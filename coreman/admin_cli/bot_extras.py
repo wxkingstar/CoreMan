@@ -448,6 +448,12 @@ def _register_workspace(ops: Any) -> None:
     leaf(
         ops, "workspace-archives", "列出转存到对象存储的旧交付物", workspace_archives
     ).add_argument("bot")
+    leaf(
+        ops,
+        "workspace-usage",
+        "工作目录占了多少盘、换机会不会超限、留在各节点的旧副本",
+        workspace_usage,
+    ).add_argument("bot")
 
 
 def _workspace_url(bot: dict[str, Any]) -> str:
@@ -512,6 +518,96 @@ async def workspace_archives(c: AdminClient, args: argparse.Namespace) -> int:
         ],
         empty="（没有转存的条目）",
     )
+    return 0
+
+
+USAGE_PARTS = {
+    "git": "Git 历史",
+    "worktrees": "会话 worktree",
+    "deps": "依赖目录",
+    "caches": "构建与工具缓存",
+    "tmp": "临时文件",
+    "other": "其余（源码、交付物、数据）",
+}
+USAGE_WARNINGS = {
+    "over_direct": "超过同一网络区直连的换机上限：整包换不动，先清理或只能靠增量同步",
+    "over_relay": "超过经平台中转的换机上限：只有同一网络区的节点之间换得动",
+    "near_relay": "快到经平台中转的换机上限",
+    "stale_worktrees": "有闲置两周以上、仍留着改动的会话 worktree，需要人看一眼",
+    "partial": "目录太大没量完，数字偏小",
+}
+COPY_STAGES = {"found": "待确认", "full": "原样留着", "slim": "已瘦身"}
+COPY_STEPS = {"slim": "瘦身", "remove": "删除"}
+
+
+def copy_next(row: dict[str, Any]) -> str:
+    if row.get("next_step") is None:
+        return "等管理员确认"
+    return f"{COPY_STEPS[row['next_step']]}（{output.text(row.get('next_at'))}）"
+
+
+async def workspace_usage(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{_workspace_url(await c.bot(args.bot))}/usage")
+    if args.json:
+        output.dump(data)
+        return 0
+    found = data["usage"]
+    if found is None:
+        print("（节点还没有报过这个目录的占用：节点版本较旧，或换机之后还没量）")
+    else:
+        usage, limits = found["usage"], data["limits"]["relay"]
+        output.fields(
+            {
+                "working_dir": found["working_dir"],
+                "measured_at": found["measured_at"],
+                "bytes": output.size(usage.get("bytes")),
+                "files": usage.get("files"),
+                "transfer": (
+                    f"{usage.get('transfer_files')} 个文件、"
+                    f"{output.size(usage.get('transfer_bytes'))}"
+                    f"（经平台中转的上限 {limits['files']} 个、{output.size(limits['bytes'])}）"
+                ),
+                "free": output.size((usage.get("disk") or {}).get("free")),
+            },
+            [
+                ("工作目录", "working_dir"),
+                ("测量时间", "measured_at"),
+                ("占用", "bytes"),
+                ("文件数", "files"),
+                ("整包换机要带", "transfer"),
+                ("所在磁盘剩余", "free"),
+            ],
+        )
+        print()
+        output.table(
+            [
+                {"part": label, "size": output.size((usage.get("parts") or {}).get(key))}
+                for key, label in USAGE_PARTS.items()
+            ],
+            [("类别", "part"), ("占用", "size")],
+        )
+        trees = usage.get("worktrees") or {}
+        if trees.get("items"):
+            print(f"\n闲置两周以上的会话 worktree（共 {trees.get('stale')} 个）：")
+            output.table(
+                [{**item, "size": output.size(item.get("bytes"))} for item in trees["items"]],
+                [("会话", "name"), ("闲置天数", "idle_days"), ("占用", "size")],
+            )
+        for code in found["warnings"]:
+            print(f"提醒：{USAGE_WARNINGS.get(code, code)}")
+    if data["copies"]:
+        print("\n留在各节点上的旧副本：")
+        output.table(
+            [{**row, "size": output.size(row.get("size_bytes"))} for row in data["copies"]],
+            [
+                ("运行时", "relay_name"),
+                ("目录", "working_dir"),
+                ("状态", lambda r: COPY_STAGES.get(r["stage"], r["stage"])),
+                ("占用", "size"),
+                ("离开时间", "left_at"),
+                ("下一步", copy_next),
+            ],
+        )
     return 0
 
 

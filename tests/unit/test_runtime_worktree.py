@@ -166,7 +166,7 @@ def test_refresh_prunes_only_idle_merged_worktrees(repo):
     fresh = worktree.ensure(repo, "fresh")
     old = time.time() - worktree.IDLE_SECONDS - 60
     for tree in (merged, pushed, unpushed):
-        os.utime(tree, (old, old))
+        worktree.mark_used(tree, old)
     worktree.refresh(repo)
     assert not merged.exists()
     assert "coreman/session-merged" not in git(repo, "branch")
@@ -183,8 +183,55 @@ def commit_in(tree, name, text="x"):
 def make_idle(*trees):
     old = time.time() - max(worktree.IDLE_SECONDS, worktree.CLEAN_SECONDS) - 60
     for tree in trees:
-        os.utime(tree, (old, old))
+        worktree.mark_used(tree, old)
     return old
+
+
+def test_idle_time_survives_a_switch_that_refreshes_directory_times(repo):
+    """换机同步把 worktree 目录的修改时间刷新成落位的时刻：闲置按使用记号算，照样清理。"""
+    tree = worktree.ensure(repo, "moved")
+    commit_in(tree, "done.txt")
+    git(tree, "push", "-q", "origin", "coreman/session-moved:main")
+    make_idle(tree)
+    os.utime(tree)
+    worktree.refresh(repo)
+    assert not tree.exists()
+
+
+def test_worktree_without_a_use_mark_starts_counting_from_its_directory_time(repo):
+    """升级前建的 worktree 没有记号：第一次刷新按目录时间补上，之后目录时间再变也不重新计时。"""
+    tree = worktree.ensure(repo, "legacy")
+    commit_in(tree, "work.txt")  # 没合并：留着，只看计时
+    mark = worktree.admin_dir(tree) / worktree.USED_MARK
+    mark.unlink()
+    old = time.time() - 3600
+    os.utime(tree, (old, old))
+    worktree.refresh(repo)
+    assert int(mark.read_text()) == int(old)
+    os.utime(tree)
+    assert int(worktree.last_used(tree)) == int(old)
+    # 用一次就更新。
+    worktree.ensure(repo, "legacy")
+    assert worktree.last_used(tree) > old + 3000
+
+
+def test_tracked_secret_named_file_dropped_by_an_old_switch_is_put_back_before_pruning(repo):
+    (repo / ".env.example").write_text("KEY=\n")
+    git(repo, "add", "-f", ".env.example")
+    git(repo, "commit", "-q", "-m", "example")
+    git(repo, "push", "-q", "origin", "main")
+    merged_tree = worktree.ensure(repo, "scarred")
+    open_tree = worktree.ensure(repo, "scarred-open")
+    commit_in(open_tree, "work.txt")
+    (open_tree / "work.txt").write_text("changed")
+    for tree in (merged_tree, open_tree):
+        (tree / ".env.example").unlink()
+    make_idle(merged_tree, open_tree)
+    worktree.refresh(repo)
+    # 只差这一个文件的已合并 worktree 照常删掉；没合并的把文件放回来，别的改动不动。
+    assert not merged_tree.exists()
+    assert (open_tree / ".env.example").read_text() == "KEY=\n"
+    assert (open_tree / "work.txt").read_text() == "changed"
 
 
 def test_refresh_prunes_squash_merged_and_remotely_deleted_branches(repo, remote):

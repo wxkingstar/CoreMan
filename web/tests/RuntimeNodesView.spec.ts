@@ -476,3 +476,11 @@ it('turns the account dot red when the current seat is paused', async () => {
   expect(dot.attributes('title')).toBe('当前席位已暂停服务')
   wrapper.unmount()
 })
+it('offers the working directory usage dialog to platform administrators only', async () => {
+  const committee = mountPage('ai_committee'); await flushPromises()
+  expect(committee.find('[data-test="workspace-usage"]').exists()).toBe(false)
+  committee.unmount()
+  const admin = mountPage('platform_admin'); await flushPromises()
+  expect(admin.find('[data-test="workspace-usage"]').exists()).toBe(true)
+  admin.unmount()
+})

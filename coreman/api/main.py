@@ -87,6 +87,7 @@ from coreman.api.routers import (
     work_task_tools,
     work_tasks,
     workspace_archives,
+    workspace_usage,
 )
 from coreman.api.routers import settings as settings_router
 from coreman.api.spa import mount_spa
@@ -152,6 +153,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(infra_org.router)
     app.include_router(infra_memories.router)
     app.include_router(workspace_archives.router)
+    app.include_router(workspace_usage.router)
     from coreman.api.routers import bot_collaboration, bot_collaboration_admin
 
     app.include_router(bot_collaboration.router)

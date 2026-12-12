@@ -178,6 +178,7 @@ from coreman.core.db.models.wecom_personal import (
     WecomPersonalBinding,
     WecomPersonalGrant,
 )
+from coreman.core.db.models.workspaces import WorkspaceCopy, WorkspaceUsage
 
 from .feishu import FeishuDelivery, FeishuSentMessage
 from .pricing import ModelPrice
@@ -219,6 +220,8 @@ __all__ = [
     "Memory",
     "StoredObject",
     "WorkspaceArchive",
+    "WorkspaceCopy",
+    "WorkspaceUsage",
     "CronJob",
     "CronRun",
     "Escalation",
