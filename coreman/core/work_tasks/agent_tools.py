@@ -387,7 +387,8 @@ DESCRIPTIONS = {
     "set_top_notice": (
         "群置顶：what=message 时以你的身份在群里发 text（"
         f"≤{group_manage.NOTICE_MAX} 字）并置顶，用于关键决定、截止时间、当前最要紧的事；"
-        "what=announcement 置顶群公告；what=clear 取消置顶。群里同时只有一条置顶。"
+        "what=announcement 置顶群公告；what=clear 取消置顶。群里同时只有一条置顶；"
+        "平台默认把最新的进展卡置顶，换成别的会顶掉它，只在有人明确要求时用。"
     ),
     "set_speaking": (
         "群发言权限：mode=all_members 所有人可发言；only_owner 只有群主和管理员（含你）可发言；"
@@ -404,7 +405,7 @@ DESCRIPTIONS = {
         "放这件事常用的文档、需求、看板、PR 列表等链接；任务页平台建群时已经加好。"
     ),
     "dissolve_group": (
-        "申请解散这件事的群：reason ≤80 字。平台在群里发确认卡，群主或代表人点确认才解散，"
+        "申请解散这件事的群：reason ≤80 字。平台在群里发确认卡，提出人或代表人点确认才解散，"
         "解散后群聊记录不保留。只在有人明确要求解散时用；任务做完平台会自动给群名加「已完成」，"
         "不用解散。"
     ),

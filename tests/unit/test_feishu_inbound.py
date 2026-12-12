@@ -402,3 +402,20 @@ def test_user_agent_is_kept_only_as_a_client_kind():
     assert "user_agent" not in message.raw["event"]["sender"]
     plain = normalize_event(copy.deepcopy(RAW), **KW)
     assert plain is not None and "client" not in plain.reply_context
+
+
+def test_dissolve_card_click_reaches_the_worker():
+    from types import SimpleNamespace
+
+    from coreman.core.work_tasks import group_manage
+
+    # 用真实发出去的确认卡取按钮值：卡片编号的形状网关得认，不然点了在网关就被丢掉。
+    state_id = uuid.uuid4()
+    row = SimpleNamespace(code="T-1", title="示例")
+    card = group_manage.dissolve_card(row, state_id, "做完了", "示例用户（代表人）")
+    button = next(e for e in card["body"]["elements"] if e["tag"] == "button")
+    value = button["behaviors"][0]["value"]
+    message = normalize_event(_click_event(value), **KW)
+    assert message is not None and message.kind == "card_action"
+    assert message.card_action["task_id"] == f"personal:dissolve:{state_id}"
+    assert message.card_action["level"] == f"confirm:{state_id}"
