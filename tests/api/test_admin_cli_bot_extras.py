@@ -224,6 +224,10 @@ async def test_workspace_commands(cli, db_session, monkeypatch, tmp_path):
     assert "main" in out and "a.py" in out
     code, out, _ = await cli("bots", "workspace-git-diff", "sales_bot", "a.py", "--as", "creator")
     assert "+new line" in out
+    code, out, _ = await cli("bots", "workspace-archives", "sales_bot", "--as", "creator")
+    assert code == 0 and "没有转存的条目" in out
+    code, _, err = await cli("bots", "workspace-archives", "sales_bot", "--as", "ops")
+    assert code == 1 and "管理员" in err
 
 
 async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkeypatch):

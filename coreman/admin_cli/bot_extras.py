@@ -445,6 +445,9 @@ def _register_workspace(ops: Any) -> None:
     _bot_arg(p)
     p.add_argument("path")
     leaf(ops, "workspace-init", "初始化或重试初始化工作目录", workspace_init).add_argument("bot")
+    leaf(
+        ops, "workspace-archives", "列出转存到对象存储的旧交付物", workspace_archives
+    ).add_argument("bot")
 
 
 def _workspace_url(bot: dict[str, Any]) -> str:
@@ -490,6 +493,25 @@ async def workspace_files(c: AdminClient, args: argparse.Namespace) -> int:
     )
     if data.get("truncated"):
         print("（条目过多，只列出前一部分）")
+    return 0
+
+
+async def workspace_archives(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(f"{_workspace_url(await c.bot(args.bot))}/archives")
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        data["items"],
+        [
+            ("原位置", "path"),
+            ("大小", "size"),
+            ("转存时间", "archived_at"),
+            ("保留到", "expires_at"),
+            ("下载链接", "url"),
+        ],
+        empty="（没有转存的条目）",
+    )
     return 0
 
 
