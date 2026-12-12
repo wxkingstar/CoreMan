@@ -653,3 +653,39 @@ def test_serve_token_requires_direct_config(agent):
     assert packed["served"] is False
     with pytest.raises(OperationError):
         call(agent, "pack", action="create", transfer_id=tid, manifest=manifest, serve_token="x")
+
+
+def test_only_platform_names_are_hidden_and_left_behind(agent):
+    call(agent, "init")
+    root = agent.root / "one"
+    (root / ".coreman-notes").mkdir()
+    (root / ".coreman-notes/plan.md").write_text("mine")
+    (root / ".coreman-memory").mkdir(exist_ok=True)
+    (root / ".coreman-memory/fact.md").write_text("platform")
+    (root / ".coreman-tmp-abc").write_text("platform")
+    names = [entry["name"] for entry in call(agent, "list")["entries"]]
+    assert ".coreman-notes" in names
+    assert ".coreman-memory" not in names and ".coreman-tmp-abc" not in names
+    paths = [entry["path"] for entry in call(agent, "export")["manifest"]]
+    assert ".coreman-notes/plan.md" in paths
+    assert not [path for path in paths if path.startswith((".coreman-memory", ".coreman-tmp-"))]
+
+
+def test_every_platform_name_in_the_source_is_registered():
+    """源码里写到的 `.coreman-` 名字都要登记成平台名字，不然换机会把它当员工文件带走。"""
+    import re
+    from pathlib import Path
+
+    from runtime_daemon.workspace import platform_name
+
+    top = Path(__file__).resolve().parents[2]
+    found = set()
+    for folder in ("runtime_daemon", "coreman"):
+        for source in (top / folder).rglob("*.py"):
+            found.update(re.findall(r'"(\.coreman-[A-Za-z0-9._-]*)', source.read_text()))
+    found.discard(".coreman-")
+    assert found
+    missing = sorted(
+        name for name in found if not platform_name(name + ("x" if name[-1] == "-" else ""))
+    )
+    assert not missing
