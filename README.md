@@ -14,6 +14,13 @@
 
 在群里 @ 它，或者私聊它，它就在你们自己的机器上调用 Claude Code、Codex、OpenCode 或 Antigravity 干活，再把结果发回聊天。管理员在一个后台里管理所有 AI 员工：用什么模型、跑在哪台机器、装了哪些技能、能调哪些业务系统、谁可以使用。
 
+**视频了解 CoreMan**
+
+| [![平台篇 · 别再让人当接口](web/public/films/platform.jpg)](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/platform.mp4) | [![开发篇 · 刚好一百元，为什么没减？](web/public/films/checkout.jpg)](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/checkout.mp4) |
+| :---: | :---: |
+| [▶ 平台篇 · 别再让人当接口](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/platform.mp4) | [▶ 开发篇 · 刚好一百元，为什么没减？](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/checkout.mp4) |
+| 02:08 · [下载 MP4](web/public/films/platform.mp4?raw=true) | 01:04 · [下载 MP4](web/public/films/checkout.mp4?raw=true) |
+
 - **扫码就有机器人**：新建 AI 员工时用飞书或企业微信扫一下，机器人自动创建好，不用去开放平台手动配应用。聊天走平台长连接，不需要公网 IP 或回调域名。
 - **在你自己的环境里执行**：CoreMan 自托管；AI 在你指定的机器上、以指定的系统用户运行，工作文件留在那台机器上。额度用完时可以自动换席位或换机器接着干。
 - **像同事一样融入团队**：群里不 @ 也能在该说话时接话，有调度员分派任务、跟进到完成；以提问人本人的身份读写飞书和业务系统，写操作先请人确认。

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import HomeFilms from '@/components/HomeFilms.vue'
 import WorkbenchInsights from '@/components/WorkbenchInsights.vue'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -162,6 +163,7 @@ onMounted(load)
         </router-link>
       </div>
     </section>
+    <HomeFilms />
     <p class="period">
       {{ t('workspace.scopeHint') }} <span v-if="updatedAt">{{ t('workspace.refreshTime', { time: updatedAt }) }}</span>
     </p>

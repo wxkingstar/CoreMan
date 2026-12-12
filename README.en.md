@@ -14,6 +14,13 @@
 
 Mention one in a group chat or message it directly, and it runs Claude Code, Codex, OpenCode or Antigravity on your own machines and posts the result back to the chat. Administrators manage every AI employee from one console: which model it uses, which machine it runs on, which skills it has, which business systems it may call and who may use it.
 
+**Watch CoreMan in action · Mandarin audio**
+
+| [![Platform overview](web/public/films/platform.jpg)](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/platform.mp4) | [![A checkout bug, from report to release](web/public/films/checkout.jpg)](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/checkout.mp4) |
+| :---: | :---: |
+| [▶ Platform overview](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/platform.mp4) | [▶ A checkout bug, from report to release](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/checkout.mp4) |
+| 02:08 · [Download MP4](web/public/films/platform.mp4?raw=true) | 01:04 · [Download MP4](web/public/films/checkout.mp4?raw=true) |
+
 - **Scan a QR code, get a bot**: when you create an AI employee, scan with Feishu or WeCom and the bot is created for you, with no app setup in the developer console. Chat runs over the platforms' long connections, so you need no public IP or callback domain.
 - **Runs in your environment**: CoreMan is self-hosted. The AI runs on machines you choose, as the system user you choose, and its working files stay there. When an account runs out of quota, it can switch seats or machines on its own and carry on.
 - **Fits in like a colleague**: in groups it can speak up without being mentioned, and a dispatcher hands requests to the right AI employee and follows them through. It reads and writes Feishu and business systems as the person who asked, and asks before anything with consequences.
