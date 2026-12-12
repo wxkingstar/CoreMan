@@ -30,15 +30,14 @@ function reason(code: string) {
     </el-table-column>
     <el-table-column
       :label="t('workspaceFiles.copyRelay')"
-      prop="relay_name"
-      min-width="140"
-    />
-    <el-table-column
-      :label="t('workspaceFiles.copyDir')"
-      min-width="220"
+      min-width="200"
     >
       <template #default="{ row }">
-        <code>{{ row.working_dir }}</code>
+        <div>{{ row.relay_name }}</div>
+        <code
+          class="dir"
+          :title="row.working_dir"
+        >{{ row.working_dir }}</code>
       </template>
     </el-table-column>
     <el-table-column
@@ -122,3 +121,6 @@ function reason(code: string) {
     </el-table-column>
   </el-table>
 </template>
+<style scoped>
+.dir { display: block; color: var(--el-text-color-secondary); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+</style>

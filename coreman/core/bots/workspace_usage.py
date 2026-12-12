@@ -17,7 +17,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bots.workspace_env import DIRECT_MAX_TOTAL
 from coreman.core.bots.workspace_transfer import DIRECT_MAX_FILES, MAX_FILES, MAX_TOTAL
-from coreman.core.db.models import Bot, RelayServer, WorkspaceUsage
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode, WorkspaceUsage
+from coreman.core.relay.labels import relay_label
 
 # 目录所在的盘剩余低于这个比例就告警。
 DISK_FREE_RATIO = 0.1
@@ -139,9 +140,10 @@ async def of_bot(session: AsyncSession, bot: Bot) -> dict[str, Any] | None:
 async def fleet(session: AsyncSession) -> list[dict[str, Any]]:
     """全部员工当前目录的占用，从大到小。"""
     rows = await session.execute(
-        select(WorkspaceUsage, Bot.id, Bot.bot_key, Bot.name, RelayServer.name)
+        select(WorkspaceUsage, Bot.id, Bot.bot_key, Bot.name, RelayServer, RuntimeNode)
         .join(Bot, Bot.id == WorkspaceUsage.bot_id)
         .join(RelayServer, RelayServer.id == WorkspaceUsage.relay_server_id)
+        .outerjoin(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
         .where(
             Bot.working_dir == WorkspaceUsage.working_dir,
             Bot.relay_server_id == WorkspaceUsage.relay_server_id,
@@ -152,10 +154,10 @@ async def fleet(session: AsyncSession) -> list[dict[str, Any]]:
             "bot_id": str(bot_id),
             "bot_key": key,
             "bot_name": name,
-            "relay_name": relay_name,
+            "relay_name": relay_label(relay, node),
             **view(row),
         }
-        for row, bot_id, key, name, relay_name in rows
+        for row, bot_id, key, name, relay, node in rows
     ]
     items.sort(key=lambda item: item["usage"].get("bytes") or 0, reverse=True)
     return items

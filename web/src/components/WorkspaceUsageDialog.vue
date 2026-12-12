@@ -59,7 +59,8 @@ defineExpose({ confirm, drop })
   <el-dialog
     :model-value="visible"
     :title="t('workspaceFiles.fleetTitle')"
-    width="min(96vw, 1180px)"
+    width="96vw"
+    align-center
     @update:model-value="emit('update:visible', $event)"
   >
     <el-alert
@@ -81,7 +82,7 @@ defineExpose({ confirm, drop })
           v-loading="busy"
           :data="items"
           size="small"
-          max-height="60vh"
+          max-height="calc(100vh - 260px)"
           data-test="fleet-usage"
         >
           <el-table-column
@@ -95,11 +96,12 @@ defineExpose({ confirm, drop })
           <el-table-column
             :label="t('workspaceFiles.fleetRelay')"
             prop="relay_name"
-            min-width="140"
+            min-width="150"
+            show-overflow-tooltip
           />
           <el-table-column
             :label="t('workspaceFiles.usageTotal')"
-            width="100"
+            min-width="80"
           >
             <template #default="{ row }">
               {{ formatBytes(row.usage.bytes) }}
@@ -109,7 +111,7 @@ defineExpose({ confirm, drop })
             v-for="name in ['worktrees', 'deps', 'caches', 'git', 'other']"
             :key="name"
             :label="t('workspaceFiles.usageParts.' + name)"
-            min-width="100"
+            min-width="90"
           >
             <template #default="{ row }">
               {{ part(row, name) }}
@@ -117,7 +119,7 @@ defineExpose({ confirm, drop })
           </el-table-column>
           <el-table-column
             :label="t('workspaceFiles.usageTransfer')"
-            min-width="150"
+            min-width="130"
           >
             <template #default="{ row }">
               {{ formatBytes(row.usage.transfer_bytes) }} · {{ row.usage.transfer_files }}
@@ -125,7 +127,7 @@ defineExpose({ confirm, drop })
           </el-table-column>
           <el-table-column
             :label="t('workspaceFiles.fleetWarnings')"
-            min-width="170"
+            min-width="120"
           >
             <template #default="{ row }">
               <el-tag

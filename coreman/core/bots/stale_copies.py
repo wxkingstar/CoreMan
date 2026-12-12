@@ -39,10 +39,11 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, RelayServer, Setting, WorkspaceCopy
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting, WorkspaceCopy
 from coreman.core.errors import ApiError
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError, call_agent
+from coreman.core.relay.labels import relay_label
 
 log = get_logger(__name__)
 SETTING_KEY = "workspace_copy_cleanup"
@@ -404,9 +405,10 @@ async def report_found(
 async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> list[dict[str, Any]]:
     """登记着的旧副本（给管理接口）；`bot_id` 给了就只列这位员工的。"""
     stmt = (
-        select(WorkspaceCopy, Bot.bot_key, Bot.name, RelayServer.name)
+        select(WorkspaceCopy, Bot.bot_key, Bot.name, RelayServer, RuntimeNode)
         .join(Bot, Bot.id == WorkspaceCopy.bot_id)
         .join(RelayServer, RelayServer.id == WorkspaceCopy.relay_server_id)
+        .outerjoin(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
         .order_by(WorkspaceCopy.size_bytes.desc().nulls_last(), WorkspaceCopy.created_at)
     )
     if bot_id is not None:
@@ -418,7 +420,7 @@ async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> lis
             "bot_key": key,
             "bot_name": name,
             "relay_server_id": str(row.relay_server_id),
-            "relay_name": relay_name,
+            "relay_name": relay_label(relay, node),
             "working_dir": row.working_dir,
             "stage": row.stage,
             "source": row.source,
@@ -431,7 +433,7 @@ async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> lis
             "next_at": row.next_attempt_at,
             "error_code": row.error_code,
         }
-        for row, key, name, relay_name in await session.execute(stmt)
+        for row, key, name, relay, node in await session.execute(stmt)
     ]
 
 
