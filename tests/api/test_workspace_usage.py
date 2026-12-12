@@ -129,6 +129,8 @@ async def test_bot_admin_sees_usage_warnings_and_old_copies(client, db_session):
         "full",
         "slim",
     )
+    # 运行时给人看的名字是「节点名 / 类型」，不是实例行里的节点 id。
+    assert copy["relay_name"] == "other / claude"
 
     # 换走之后旧的测量不再算数。
     bot.working_dir = "/data/skills/moved"
@@ -194,7 +196,8 @@ async def test_a_directory_in_use_cannot_be_confirmed(client, db_session):
 
 async def test_commands(cli, client, db_session):
     bot, relay, headers = await prepare(db_session)
-    await attach_node(db_session, relay)
+    node = await attach_node(db_session, relay)
+    node.name = "office-mac"
     await add_user(db_session, "ops", "platform_admin")
     body = {
         "server_id": str(relay.id),
@@ -213,6 +216,9 @@ async def test_commands(cli, client, db_session):
         "strays": [{"working_dir": "/data/skills/left", "bot_id": str(bot.id), "bytes": 2 * GB}],
     }
     assert (await client.post(REPORT, json=body, headers=headers)).status_code == 200
+    await login_as(client, db_session, role="platform_admin")
+    (item,) = (await client.get("/api/admin/workspace-usage")).json()["data"]["items"]
+    assert item["relay_name"] == f"office-mac / {relay.model_provider}"
 
     code, out, err = await cli("bots", "workspace-usage", "sales_bot", "--as", "creator")
     assert code == 0, err
