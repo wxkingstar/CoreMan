@@ -34,6 +34,7 @@ from .workspace import (
     RETIRED_DIR,
     TRASH_ENTRY_BYTES,
     TRASH_ENTRY_NAME,
+    platform_name,
     private_dir,
     secret_name,
 )
@@ -42,7 +43,7 @@ LOG = logging.getLogger("coreman-runtime")
 
 # 不随换机走的凭据目录（workspace.EXCLUDED 里的）：整个留下，不往里看。
 CREDENTIAL_DIRS = frozenset({".ssh", ".aws", ".config", ".codex"})
-# 找凭据文件时不进的目录：依赖与缓存（能重装）、Git 元数据。`.coreman-` 开头的平台目录也不进
+# 找凭据文件时不进的目录：依赖与缓存（能重装）、Git 元数据。平台自己的目录（platform_name）也不进
 # （会话 worktree 里的凭据文件是各会话自己复制的一份，闲置的 worktree 平时也是连它一起清）。
 PRUNED = frozenset({*DEPENDENCY_NAMES, "__pycache__", ".cache", ".git"})
 WALK_LIMIT = 500_000
@@ -97,7 +98,7 @@ def tracked(repo: Path) -> set[tuple[str, ...]]:
 
 
 def scan(root: Path, clock=time.monotonic) -> set[tuple[str, ...]]:
-    """走一遍目录（不进依赖、缓存、`.git`、`.coreman-` 开头的平台目录），返回按名字就要留的条目：
+    """走一遍目录（不进依赖、缓存、`.git`、平台自己的目录），返回按名字就要留的条目：
     凭据目录、名字像凭据的文件和目录、不在临时位置的 `.git`。里面有别的工作目录抛 Nested，
     挂着别的文件系统抛 Mounted，限额内走不完抛 TooLarge：这些情况整个目录都不动。"""
     device = os.lstat(root).st_dev
@@ -122,7 +123,7 @@ def scan(root: Path, clock=time.monotonic) -> set[tuple[str, ...]]:
                             keep.add(path)
                     elif entry.name in CREDENTIAL_DIRS or secret_name(entry.name):
                         keep.add(path)
-                    elif entry.name not in PRUNED and not entry.name.startswith(".coreman-"):
+                    elif entry.name not in PRUNED and not platform_name(entry.name):
                         stack.append(path)
                 elif entry.name == MARKER:
                     if rel:

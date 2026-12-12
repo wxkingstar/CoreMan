@@ -26,7 +26,14 @@ import time
 from pathlib import Path
 
 from . import housekeeping, worktree
-from .workspace import DEPENDENCY_NAMES, EXCLUDED, MARKER, WORKTREES_DIR, marker_data
+from .workspace import (
+    DEPENDENCY_NAMES,
+    EXCLUDED,
+    MARKER,
+    WORKTREES_DIR,
+    marker_data,
+    platform_name,
+)
 
 # 一次上报里最多带这么多个目录。
 REPORT_BATCH = 50
@@ -112,8 +119,7 @@ def measure(root: Path, budget: Budget | None = None) -> dict:
                     if owner is not None:
                         trees[owner] = trees.get(owner, 0) + size
                     keep = carried and (
-                        name == ".git"
-                        or (name not in EXCLUDED and not name.startswith(".coreman-"))
+                        name == ".git" or (name not in EXCLUDED and not platform_name(name))
                     )
                     stack.append((entry.path, depth + 1, inner, keep, owner))
                     continue

@@ -21,6 +21,7 @@ import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
 import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
+import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
@@ -297,29 +298,35 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
         </el-button>
       </div>
     </header>
-    <el-tabs v-model="tab">
-      <el-tab-pane
-        :label="t('runtimeNodes.nodes')"
-        name="nodes"
+    <div class="tabs-bar">
+      <RuntimeAccountStats
+        class="tabs-stats"
+        :nodes="nodes"
       />
-      <el-tab-pane
-        :label="t('runtimeProviders.tab')"
-        name="providers"
-        lazy
-      >
-        <RuntimeProviderPanel :nodes="nodes" />
-      </el-tab-pane>
-      <el-tab-pane
-        :label="t('runtimeNodes.assistantTab')"
-        name="assistants"
-      />
-      <el-tab-pane
-        :label="t('relays.tabCatalog')"
-        name="catalog"
-      >
-        <CatalogPanel />
-      </el-tab-pane>
-    </el-tabs>
+      <el-tabs v-model="tab">
+        <el-tab-pane
+          :label="t('runtimeNodes.nodes')"
+          name="nodes"
+        />
+        <el-tab-pane
+          :label="t('runtimeProviders.tab')"
+          name="providers"
+          lazy
+        >
+          <RuntimeProviderPanel :nodes="nodes" />
+        </el-tab-pane>
+        <el-tab-pane
+          :label="t('runtimeNodes.assistantTab')"
+          name="assistants"
+        />
+        <el-tab-pane
+          :label="t('relays.tabCatalog')"
+          name="catalog"
+        >
+          <CatalogPanel />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
     <!-- 运行时与个人助理运行时两个标签页共用这一张表，按标签页筛节点。 -->
     <template v-if="tab === 'nodes' || tab === 'assistants'">
       <p
@@ -1036,6 +1043,10 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 <style scoped>
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
+/* 账号摘要放在标签栏右侧、与标签同一行；窄屏时挪到标签上方。 */
+.tabs-bar { position: relative; }
+.tabs-stats { position: absolute; top: 0; right: 0; height: 40px; z-index: 2; }
+@media (max-width: 1100px) { .tabs-stats { position: static; height: auto; margin-bottom: 8px; } }
 .header-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }

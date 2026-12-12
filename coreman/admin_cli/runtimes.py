@@ -96,6 +96,11 @@ def register_runtimes(sub: Any) -> None:
         rebalance,
     )
     p.add_argument("--apply", action="store_true", help="按方案给要换的员工各排一个切换作业")
+    p.add_argument(
+        "--with-priority",
+        action="store_true",
+        help="连「更优先的 AI 有余量」的员工一起换（会换 AI，默认不动它们）",
+    )
     p.add_argument("--skip", nargs="+", default=[], metavar="AI员工", help="这些员工不动")
     p.add_argument("--all", action="store_true", help="列出全部员工（默认只列要换的）")
     add_yes(p)
@@ -475,6 +480,7 @@ REBALANCE = "/api/admin/runtime-rebalance"
 REBALANCE_REASON_TEXT = {
     "priority": "更优先的 AI 有余量",
     "over": "现在的账号撑不到重置",
+    "over_week": "现在的账号按整周用量会超",
     "exhausted": "现在的账号已用完",
     "unavailable": "现在的运行时不可用",
     "fits": "原处够用",
@@ -498,10 +504,13 @@ def _projected(value: float | None) -> str:
 async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
     data = await c.get(REBALANCE)
     skip = {s.casefold() for s in args.skip}
+    # 为了换到更优先的 AI 而挪的不是非挪不可，又要换 AI：要加 --with-priority 才一起换。
+    optional = [row for row in data["items"] if row["changed"] and row["reason"] == "priority"]
     moves = [
         row
         for row in data["items"]
         if row["changed"]
+        and (args.with_priority or row["reason"] != "priority")
         and row["bot_key"].casefold() not in skip
         and row["name"].casefold() not in skip
     ]
@@ -518,6 +527,8 @@ async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
             ("5 小时已用", lambda p: _projected(p["used_5h"])),
             ("预计（前）", lambda p: _projected(p["projected_before"])),
             ("预计（后）", lambda p: _projected(p["projected_after"])),
+            ("整周（前）", lambda p: _projected(p.get("week_before"))),
+            ("整周（后）", lambda p: _projected(p.get("week_after"))),
             ("员工（前→后）", lambda p: f"{p['bots_before']}→{p['bots_after']}"),
         ],
         empty="（没有可用的账号）",
@@ -535,6 +546,11 @@ async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
         ],
         empty="（方案里没有要换的员工）",
     )
+    if optional and not args.with_priority:
+        print(
+            f"其中 {len(optional)} 位是「更优先的 AI 有余量」，会换 AI，默认不动；"
+            "要一起换加 --with-priority"
+        )
     if not args.apply:
         if moves:
             print("这是预览，什么都没改；要执行加 --apply --yes（--skip 排除不想动的员工）")

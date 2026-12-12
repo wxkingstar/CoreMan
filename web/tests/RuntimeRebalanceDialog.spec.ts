@@ -13,13 +13,16 @@ const { item, plan } = vi.hoisted(() => {
     ...extra,
   })
   const plan = {
-    computed_at: '2026-12-12T00:00:00Z', target_pct: 90, priority: ['claude', 'antigravity', 'codex', 'minimax', 'opencode'], assistants: 1,
+    computed_at: '2026-12-12T00:00:00Z', target_pct: 90, fill_pct: 70, priority: ['claude', 'antigravity', 'codex', 'minimax', 'opencode'], assistants: 1,
     pools: [{
       provider: 'claude', account: 'a@example.com', runtimes: [{ relay_id: 'r1', name: 'node-1 / claude' }], state: 'ok',
       used_7d: 60, resets_7d: '2026-12-15T00:00:00Z', used_5h: 10, resets_5h: null, capacity_tokens: 1500, capacity_source: 'measured',
-      window_tokens: 900, projected_before: 94.3, projected_after: 71.4, bots_before: 3, bots_after: 2,
+      window_tokens: 900, projected_before: 94.3, projected_after: 71.4, week_before: 100, week_after: 60, bots_before: 3, bots_after: 2,
     }],
-    items: [item('moved', true), item('pinned', true, { model_pinned: true, lossy: false }), item('kept', false)],
+    items: [
+      item('moved', true), item('pinned', true, { model_pinned: true, lossy: false }),
+      item('upgrade', true, { reason: 'priority' }), item('kept', false),
+    ],
   }
   return { item, plan }
 })
@@ -44,15 +47,17 @@ describe('RuntimeRebalanceDialog', () => {
     await flushPromises()
     expect(runtimeRebalance.plan).toHaveBeenCalledTimes(1)
     const dialog = document.querySelector('[data-test="runtime-rebalance-dialog"]')!
-    // 默认只列要换的，并且都勾上。
+    // 默认只列要换的；都勾上，只是为了换到更优先的 AI 的那位除外。
     const body = dialog.querySelector('[data-test="rebalance-items"] .el-table__body')!
     const names = Array.from(body.querySelectorAll('a')).map(a => a.textContent?.trim())
-    expect(names).toEqual(['moved', 'pinned'])
+    expect(names).toEqual(['moved', 'pinned', 'upgrade'])
     expect(body.querySelectorAll('[data-test="rebalance-target"] img')[0].getAttribute('src')).toBe('/providers/openai.svg')
     const save = dialog.querySelector<HTMLButtonElement>('[data-test="rebalance-save"]')!
     expect(save.textContent).toContain('2')
     // 账号的预计用量条：方案后 71%。
     expect(dialog.querySelector<HTMLElement>('[data-test="rebalance-after-bar"]')!.style.width).toBe('71.4%')
+    // 整周负载：方案前 100%，方案后 60%。
+    expect(dialog.querySelector('[data-test="rebalance-week"]')!.textContent?.replace(/\s+/g, '')).toBe('100%60%')
 
     // 去掉第二位再保存：只排第一位。
     const boxes = body.querySelectorAll<HTMLInputElement>('.el-checkbox__original')

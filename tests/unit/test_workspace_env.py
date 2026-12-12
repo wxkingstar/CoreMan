@@ -610,3 +610,35 @@ def test_note_text_never_repeats_odd_names_from_the_directory():
     assert note_text({"left": "x", "more": "y"}) is None
     # 只知道没看全，也要说。
     assert "没有看全" in note_text({"left": [], "more": 0, "truncated": True})
+
+
+async def test_virtualenvs_under_other_names_are_noted_but_never_carried_or_probed(monkeypatch):
+    from coreman.core.bots.workspace_env import Entry, Outcome, clean_entries, note_text
+
+    renamed = raw(
+        "tools/.venv-report",
+        kind="python",
+        manager="pip",
+        lock="requirements.txt",
+        interpreter=PY,
+        real=REAL,
+    )
+    # 节点说它是虚拟环境才收；大小与解释器即使报了也不认（它不能点名带走）。
+    assert clean_entries([renamed, raw("web/src")]) == [
+        Entry("tools/.venv-report", "python", "pip", "requirements.txt", None, None)
+    ]
+    scan = SCAN | {"entries": [*SCAN["entries"], renamed]}
+    seen = _nodes(monkeypatch, {("source", "scan"): scan, ("target", "probe"): PROBE})
+    plan = await _ask()
+    assert plan.eligible == ("web/node_modules", "api/.venv")
+    assert seen[1][2]["paths"] == ["web/node_modules", "api/.venv"]
+    outcome = Outcome(plan, carried=plan.eligible, attempted=())
+    item = {"path": "tools/.venv-report", "manager": "pip", "lock": "requirements.txt"}
+    # 增量同步不碰目标上的那一份，有没有不知道；整包复制之后一定没有。
+    assert outcome.left(replaced=False)["left"] == [item | {"state": "unknown"}]
+    assert outcome.left(replaced=True)["left"] == [item | {"state": "missing"}]
+    assert (
+        "`tools/.venv-report`（这台机器上要是有，是以前留下的，可能与现在的锁文件对不上；"
+        "旁边有 requirements.txt，可重建虚拟环境后用 `pip install -r requirements.txt` 重装）"
+        in note_text(outcome.left(replaced=False))
+    )

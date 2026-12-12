@@ -170,6 +170,31 @@ def spread(plan: Sequence[Candidate], incoming: Mapping[uuid.UUID, int]) -> list
     )
 
 
+# 没有额度数据的账号（OpenCode）按用了这么多算：排在用得少的后面、用得多的前面。
+UNKNOWN_USED = 50.0
+
+
+def spread_by_load(
+    plan: Sequence[Candidate], reserved: Mapping[uuid.UUID, float]
+) -> list[Candidate]:
+    """额度用完时动手前重排：同一层、同一档余量里，按「账号已用 + 已经预留给别的员工的」从低到高。
+
+    `reserved` 是各实例所在的账号上，别的员工刚被换去或正要换去而预留的额度（百分点，见
+    core/bots/switch_weight.py）。与 `spread` 的区别：`spread` 只数人数，人数不同时就不再看
+    账号已经用了多少，会把人分到快用完的账号上；用得多的员工和用得少的员工也算一样。其余顺序
+    不变（排序是稳定的）；换席位的候选整台节点一起换，不加预留。
+    """
+    return sorted(
+        plan,
+        key=lambda c: (
+            c.tier,
+            _RANK[c.capacity],
+            (c.used if c.used is not None else UNKNOWN_USED)
+            + (reserved.get(c.relay_id, 0.0) if c.kind == "relay" else 0.0),
+        ),
+    )
+
+
 def usable(node: RuntimeNode | None) -> bool:
     """这台节点能不能换去：启用、没在下线、在线。自动切换作业开始时也按它复查目标。"""
     return bool(node is not None and node.is_active and not node.draining and online(node))

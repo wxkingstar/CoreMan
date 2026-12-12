@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from .agent import OperationError
+from .workspace import BUILD_CACHE_NAMES
 from .worktree import CLEAN_KEEP, DIRECTORY, admin_dir, git, nested_repos
 
 LOG = logging.getLogger("coreman-runtime")
@@ -41,30 +42,7 @@ VENV_SECONDS = 7 * 24 * 3600
 TMP_SECONDS = 7 * 24 * 3600
 EXPIRED_SECONDS = 30 * 24 * 3600
 # 被 Git 忽略、又叫这些名字的目录当作能重新生成的依赖与构建缓存。
-CACHE_DIRS = frozenset(
-    {
-        "node_modules",
-        ".venv",
-        "venv",
-        ".pnpm-store",
-        ".next",
-        ".nuxt",
-        ".turbo",
-        ".svelte-kit",
-        ".parcel-cache",
-        ".vite",
-        ".gradle",
-        "__pycache__",
-        ".pytest_cache",
-        ".mypy_cache",
-        ".ruff_cache",
-        "build",
-        "dist",
-        "out",
-        "target",
-        "coverage",
-    }
-)
+CACHE_DIRS = BUILD_CACHE_NAMES | {"node_modules", ".venv", "venv", "__pycache__"}
 # 这些名字的目录下面算临时位置；`.` 开头的目录也算。
 SCRATCH_DIRS = frozenset(
     {"tmp", "temp", "scratch", "review", "reviews", "reports", "output", "outputs", "downloads"}

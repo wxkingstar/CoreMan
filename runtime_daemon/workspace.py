@@ -85,6 +85,51 @@ EXCLUDED = {
 # 依赖目录的名字（与 envsync.DEPENDENCY_DIRS 一致）。平时都不随换机走；增量同步时平台点名的
 # 那几个原样带走（请求里的 carry）。
 DEPENDENCY_NAMES = ("node_modules", ".venv", "venv")
+# 能重新生成的构建缓存目录的名字：整个被所在的 Git 仓库忽略时不随换机走（见
+# Workspace.build_cache）。清理闲置检出时删的也是这些（housekeeping.CACHE_DIRS）。
+BUILD_CACHE_NAMES = frozenset(
+    {
+        ".pnpm-store",
+        ".next",
+        ".nuxt",
+        ".turbo",
+        ".svelte-kit",
+        ".parcel-cache",
+        ".vite",
+        ".gradle",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "build",
+        "dist",
+        "out",
+        "target",
+        "coverage",
+    }
+)
+# 一个 Python 虚拟环境的目录顶层只有这些名字（venv、virtualenv、uv 建的；装过 Jupyter 的多出
+# share、etc）。
+VENV_NAMES = frozenset(
+    {
+        "pyvenv.cfg",
+        "bin",
+        "lib",
+        "lib64",
+        "include",
+        "share",
+        "etc",
+        ".gitignore",
+        ".lock",
+        "CACHEDIR.TAG",
+    }
+)
+
+
+def virtualenv(names):
+    """names（一个目录里的全部名字）像不像一个 Python 虚拟环境：有 pyvenv.cfg，别的也都是虚拟
+    环境自己的东西。名字不叫 .venv、venv 的虚拟环境靠它认出来，和依赖目录一样不随换机走（里面
+    写死了本机的路径）。里面还放着别的文件的不算：那是把项目目录本身建成了虚拟环境。"""
+    return "pyvenv.cfg" in names and VENV_NAMES.issuperset(names)
 
 
 MAX_DIFF = 256 * 1024
@@ -103,6 +148,38 @@ TOMBSTONE_SECONDS = 30 * 24 * 3600
 # 旧副本瘦身、删除时移走的内容先放这里再在后台删（见 retire.py）：同样不能当工作目录。
 RETIRED_DIR = ".coreman-retired"
 RESERVED_DIRS = (HEALTH_DIR, TRASH_DIR, OWNERS_DIR, RETIRED_DIR)
+# 平台自己放在工作目录里的名字（及临时文件的前缀）：文件管理看不到、换机不带。别的 `.coreman-`
+# 开头的名字是员工自己起的（如 `.coreman-notes/`），和普通文件一样对待。新加平台名字要登记在这里。
+PLATFORM_NAMES = frozenset(
+    {
+        MARKER,
+        MEMORY_DIR,
+        STATE_DIR,
+        WORKTREES_DIR,
+        HEALTH_DIR,
+        TRASH_DIR,
+        OWNERS_DIR,
+        RETIRED_DIR,
+        ".coreman-kb",
+        ".coreman-expired",
+        ".coreman-archive.json",
+        ".coreman-restore.json",
+    }
+)
+PLATFORM_PREFIXES = (
+    ".coreman-tmp-",
+    ".coreman-transfer-",
+    ".coreman-stub-",
+    ".coreman-probe-",
+    ".coreman-case-",
+)
+
+
+def platform_name(name):
+    """name（路径里的一级）是不是平台自己的文件或目录。"""
+    return name in PLATFORM_NAMES or name.startswith(PLATFORM_PREFIXES)
+
+
 # Workspace.remove 把目录改名放进回收站时用的名字（secrets.token_hex(16)）：32 位小写十六进制。
 TRASH_ENTRY_BYTES = 16
 TRASH_ENTRY_NAME = re.compile(f"[0-9a-f]{{{2 * TRASH_ENTRY_BYTES}}}")
@@ -345,6 +422,14 @@ def purge_tombstones(root, now=None):
             continue
 
 
+def same_dir(first, second):
+    """两个路径是不是同一个目录（按文件系统认，不按字符串：不分大小写的盘上写法可以不同）。"""
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
 def redact(url):
     """远端地址里可能带着令牌（https://user:token@host/...），只展示主机与路径。"""
     parts = urlsplit(url)
@@ -401,7 +486,10 @@ def forbidden(name, transfer=False, state=False, delta=False, carry=()):
     再加 state=True（平台要求带上会话状态镜像）时，放行工作目录顶层的 .coreman-state/。
     再加 delta=True（增量同步）时，放行工作目录顶层的 .coreman-worktrees/。
     carry 是随增量同步原样带走的依赖目录（各自的路径分段，见 Workspace.carry_roots）：它们
-    里面嵌套的依赖目录不再排除，别的照常——缓存、凭据目录、`.coreman-` 开头的名字仍然不带。
+    里面嵌套的依赖目录不再排除，别的照常——缓存、凭据目录、平台自己的名字仍然不带。
+
+    `.coreman-` 开头的名字只拦平台自己的（platform_name）；员工自己起的照常能看、能带走。镜像
+    目录里面从严，这个开头的一律不带（state_mirror.daemon_private 也是这条规矩）。
 
     换机复制不在这里按凭据名拦：源节点上由 Workspace.shareable 判断，被 Git 跟踪的照常带走
     （内容本来就在随迁的 .git 里，如多语言包 messages/en/auth.json、.env.example）。
@@ -413,22 +501,26 @@ def forbidden(name, transfer=False, state=False, delta=False, carry=()):
     for root in carry:
         if transfer and parts[: len(root)] == root:
             return any(
-                (p in EXCLUDED and p not in DEPENDENCY_NAMES and p != ".git")
-                or p.startswith(".coreman-")
+                (p in EXCLUDED and p not in DEPENDENCY_NAMES and p != ".git") or platform_name(p)
                 for p in parts[len(root) :]
             )
+    reserved = platform_name
     if transfer and state and parts[:1] == (STATE_DIR,):
         # 只放行顶层这一个目录名：它里面的路径照常检查。
         parts = parts[1:]
+        reserved = _coreman_prefixed
     if transfer and delta and WORKTREES_DIR in parts[: WORKTREES_DEPTH + 1]:
         # 开发模式的 worktree：工作目录下的，和多仓库工作区里两级以内各仓库下的
         # （如 `repos/<名字>/`）。只放行第一个这样的目录名：它里面的路径照常检查。
         at = parts.index(WORKTREES_DIR)
         parts = parts[:at] + parts[at + 1 :]
     return any(
-        (p in EXCLUDED and not (transfer and p == ".git")) or p.startswith(".coreman-")
-        for p in parts
+        (p in EXCLUDED and not (transfer and p == ".git")) or reserved(p) for p in parts
     ) or (not transfer and secret_name(name))
+
+
+def _coreman_prefixed(name):
+    return name.startswith(".coreman-")
 
 
 def open_regular(path):
@@ -1150,6 +1242,10 @@ class Workspace:
                 inside = True
         self.root = agent.workspace(str(data.get("working_dir") or ""))
         self.checked_repos = set()
+        # 工作目录根的别的写法（见 within），认出一个记一个。
+        self.root_aliases = []
+        # 各个 Git 检出里整个被忽略的目录（见 build_cache），一次命令里只问一遍。
+        self.ignored_folders = {}
         # 平台要求换机复制带上会话状态镜像（.coreman-state/）；两端都报 workspace_state 时才会传。
         self.state = data.get("state_mirror") is True
         # 增量同步（两端都报 workspace_delta 时平台才会传）：带上开发模式的 worktree。
@@ -1630,6 +1726,11 @@ class Workspace:
                     descriptors.append(described[0])
                     repos[rel_dir] = described[1]
                     dirs.remove(".git")
+            if rel_dir and virtualenv(dirs + files) and not self.carried(rel_dir):
+                # 名字不叫 .venv、venv 的虚拟环境：整个不带，员工在目标节点上重建。
+                excluded.append(rel_dir)
+                dirs[:] = []
+                continue
             for name in list(dirs) + files:
                 self.deadline.check()
                 path = here / name
@@ -1650,6 +1751,17 @@ class Workspace:
                     if name in dirs:
                         dirs.remove(name)
                     continue
+                if (
+                    name in dirs
+                    and name in BUILD_CACHE_NAMES
+                    and not path.is_symlink()
+                    and not self.carried(rel)
+                    and self.build_cache(rel)
+                ):
+                    # 构建缓存：在目标节点上重新生成，不带。
+                    excluded.append(rel)
+                    dirs.remove(name)
+                    continue
                 if path.is_symlink():
                     if name in dirs:
                         dirs.remove(name)
@@ -1658,17 +1770,20 @@ class Workspace:
                         # 带走的虚拟环境里指向解释器的链接：照原样记下，目标节点核对后重建。
                         manifest.append({"path": rel, "link": link})
                         continue
+                    if os.path.isabs(link):
+                        link = self.relative_link(here, link)
+                    target = None if link is None else (here / link).resolve()
                     if (
-                        os.path.isabs(link)
-                        or not path.resolve().is_relative_to(self.root)
+                        target is None
+                        or not target.is_relative_to(self.root)
                         or forbidden(
-                            path.resolve().relative_to(self.root).as_posix(),
+                            target.relative_to(self.root).as_posix(),
                             True,
                             False,
                             self.delta_mode,
                             self.carry,
                         )
-                        or not self.shareable(path.resolve().relative_to(self.root).as_posix())
+                        or not self.shareable(target.relative_to(self.root).as_posix())
                     ):
                         excluded.append(rel)
                         continue
@@ -1835,7 +1950,17 @@ class Workspace:
         for repo, tree in trees:
             self.deadline.check()
             main, _ = self.linked_worktree(tree)
-            if main is None or main.resolve() != repo.resolve():
+            if main is None:
+                pointer = self.worktree_pointer(tree)
+                if pointer is not None and pointer.is_dir():
+                    # 元数据目录还在、却认不出它属于工作目录里的哪个仓库：里面没提交的改动存不了，
+                    # 整包复制又不带 worktree 目录，不能当作没有这个会话。
+                    count += 1
+                    LOG.warning(
+                        "uncommitted changes of worktree %s not saved: unknown repo", tree.name
+                    )
+                continue
+            if not same_dir(main, repo):
                 continue
             try:
                 # 先按只读查看的规矩核对仓库配置：不在带执行类配置的仓库里跑 git add。
@@ -1892,7 +2017,7 @@ class Workspace:
 
     def worktree_skip(self, repo, tree, saved=False):
         main, gitdir = self.linked_worktree(tree)
-        if main is None or main.resolve() != repo.resolve():
+        if main is None or not same_dir(main, repo):
             return set()
         rel = tree.relative_to(self.root).as_posix()
         parts = PurePosixPath(rel).parts
@@ -1955,26 +2080,89 @@ class Workspace:
                 return False
         return False
 
+    def build_cache(self, rel):
+        """rel（名字在 BUILD_CACHE_NAMES 里的目录）是不是能重新生成的构建缓存：整个被它所在的
+        Git 检出忽略（里面没有被跟踪的文件）。不在检出里的、Git 看不了的不算，照常带走；Agent 的
+        本地配置目录里的也不算。"""
+        from .worktree import CLEAN_KEEP
+
+        parts = PurePosixPath(rel).parts
+        for i in range(len(parts) - 1, -1, -1):
+            repo = self.root.joinpath(*parts[:i])
+            dotgit = repo / ".git"
+            if dotgit.is_symlink() or not (dotgit.is_dir() or dotgit.is_file()):
+                continue
+            if repo not in self.ignored_folders:
+                self.ignored_folders[repo] = self.ignored_in(repo)
+            return (
+                parts[i] not in CLEAN_KEEP
+                and "/".join(parts[i:]) + "/" in self.ignored_folders[repo]
+            )
+        return False
+
+    def ignored_in(self, repo):
+        """repo（工作目录里的一个 Git 检出，含 git worktree 建的工作树）里被忽略的文件与目录
+        （相对检出；整个被忽略的目录只列它自己，带结尾的 /）。看不了返回空集合。"""
+        listing = ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"]
+        try:
+            if (repo / ".git").is_dir():
+                return self.git_paths(listing, repo)
+            main, gitdir = self.linked_worktree(repo)
+            if main is None:
+                return set()
+            return self.git_paths(
+                ["--git-dir", str(gitdir), "--work-tree", str(repo), *listing], main
+            )
+        except (self.error, OSError):
+            return set()
+
+    def within(self, path):
+        """path（绝对路径）在工作目录里时，返回它按工作目录根的写法拼出来的路径；不在返回 None。
+
+        不分大小写的盘上（macOS 默认）同一个目录有几种写法：工作目录根照节点配置的写，Git 记在
+        worktree 里的、链接里写的是系统给的写法（只差大小写）。按字符串对不上时，
+        逐级往上找与工作目录根是同一个目录的那一级。"""
+        root = self.root.resolve()
+        for alias in (root, *self.root_aliases):
+            if path.is_relative_to(alias):
+                return root / path.relative_to(alias)
+        for parent in (path, *path.parents):
+            if same_dir(parent, root):
+                self.root_aliases.append(parent)
+                return root / path.relative_to(parent)
+        return None
+
+    def relative_link(self, here, link):
+        """here 目录里一个绝对路径的链接改成相对的写法：换了节点绝对路径就不一样了，相对的照样
+        指得到。不指向工作目录里返回 None。"""
+        inside = self.within(Path(link))
+        return None if inside is None else os.path.relpath(inside, here)
+
+    def worktree_pointer(self, repo):
+        """repo/.git 是 git worktree 写的指向文件时，返回它指的元数据目录（解析过的路径）；
+        不是返回 None。"""
+        # 员工可以把 .git 换成管道或超大文件：只读有上限的普通文件，读不了当作不是工作树。
+        raw = read_small(repo / ".git", WORKTREE_RECORD_LIMIT)
+        if raw is None:
+            return None
+        text = io.TextIOWrapper(io.BytesIO(raw), encoding="locale", errors="replace").read()
+        text = text[:4096].strip()
+        if not text.startswith("gitdir:"):
+            return None
+        gitdir = Path(text[len("gitdir:") :].strip())
+        if not gitdir.is_absolute():
+            gitdir = repo / gitdir
+        return gitdir.resolve()
+
     def linked_worktree(self, repo):
         """repo 是 git worktree 建的工作树、主仓库也在工作目录里时，返回 (主仓库, 它的元数据目录)。
 
         元数据目录必须形如 <主仓库>/.git/worktrees/<名字>；否则返回 (None, None)。
         """
-        root = self.root.resolve()
-        # 员工可以把 .git 换成管道或超大文件：只读有上限的普通文件，读不了当作不是工作树。
-        raw = read_small(repo / ".git", WORKTREE_RECORD_LIMIT)
-        if raw is None:
-            return None, None
-        text = io.TextIOWrapper(io.BytesIO(raw), encoding="locale", errors="replace").read()
-        text = text[:4096].strip()
-        if not text.startswith("gitdir:"):
-            return None, None
-        gitdir = Path(text[len("gitdir:") :].strip())
-        if not gitdir.is_absolute():
-            gitdir = repo / gitdir
-        gitdir = gitdir.resolve()
+        pointer = self.worktree_pointer(repo)
+        gitdir = None if pointer is None else self.within(pointer)
         if (
-            not gitdir.is_relative_to(root)
+            gitdir is None
             or gitdir.parent.name != "worktrees"
             or gitdir.parent.parent.name != ".git"
             or not gitdir.is_dir()

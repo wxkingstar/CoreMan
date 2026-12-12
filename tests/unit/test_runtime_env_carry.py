@@ -44,7 +44,7 @@ def pair(agent):
     (modules / ".cache/babel/x.json").write_text("{}")
     (modules / "pkg/.ssh").mkdir(parents=True)
     (modules / "pkg/.ssh/id_rsa").write_text("not a dependency\n")
-    (modules / "pkg/.coreman-private").write_text("{}")
+    (modules / "pkg/.coreman-tmp-private").write_text("{}")
     (one / "web/package.json").write_text("{}")
     venv = one / "api/.venv"
     (venv / "bin").mkdir(parents=True)
@@ -357,11 +357,11 @@ def test_target_only_private_names_inside_a_carried_root_are_left_alone(agent, p
     one, two = pair
     sync(agent, "one", "two", carry=CARRY)
     root = two / "web/node_modules"
-    (root / ".coreman-x").write_text("平台自己的\n")
+    (root / ".coreman-tmp-x").write_text("平台自己的\n")
     (root / ".ssh").mkdir()
     (root / ".ssh/id").write_text("目标自己的\n")
     sync(agent, "one", "two", carry=CARRY)
-    assert (root / ".coreman-x").exists() and (root / ".ssh/id").exists()
+    assert (root / ".coreman-tmp-x").exists() and (root / ".ssh/id").exists()
 
 
 def test_a_named_root_missing_on_the_source(agent, pair):
