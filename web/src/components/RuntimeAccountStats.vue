@@ -3,6 +3,7 @@ import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { RuntimeNode } from '@/api/runtimeNodes'
 import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
+import { modelHealth } from '@/utils/runtimeTelemetry'
 
 /** 运行时页标签栏右侧的账号摘要：各底座有几个账号、单价，以及按月估算的总费用。 */
 const props = defineProps<{ nodes: RuntimeNode[] }>()
@@ -11,9 +12,16 @@ const { t } = useI18n()
 /** 每个账号的月费（美元）。 */
 const MONTHLY_USD: Record<string, number> = { claude: 200, antigravity: 200, codex: 200, opencode: 10 }
 
+/** 登录失效：本地凭据还在，但推理检查被拒（与运行时列表的「登录失效」同一判断）。 */
+function authFailed(node: RuntimeNode, provider: string) {
+  const backend = node.backends.find(b => b.model_provider === provider)
+  return modelHealth(backend?.model_health) === 'auth_fail' || backend?.health_status === 'auth_fail'
+}
+
 /**
- * 按账号统计在线节点上的账号：同一账号登录在几台节点、几个席位上只算一个。
- * 读不到账号的席位（长期令牌、旧版节点）认不出是哪个号，可能与已有账号重复，不计入，只记个数提示。
+ * 按账号统计在线节点上能用的账号：同一账号登录在几台节点、几个席位上只算一个。
+ * 未登录、登录失效的席位不计入；读不到账号的席位（长期令牌、旧版节点）认不出是哪个号，
+ * 可能与已有账号重复，也不计入，只记个数提示。
  */
 function accounts(provider: string) {
   const keys = new Set<string>()
@@ -23,10 +31,12 @@ function accounts(provider: string) {
     if (!node.online) continue
     const cap = node.capabilities[provider]
     if (!cap?.installed) continue
-    const seats = cap.seats?.length ? cap.seats : [{ account: cap.account ?? '', login: cap.login }]
+    const failed = authFailed(node, provider)
+    const seats = cap.seats?.length ? cap.seats : [{ account: cap.account ?? '', login: cap.login, active: true }]
     for (const seat of seats) {
+      if (seat.login !== 'ready' || (seat.active && failed)) continue
       if (seat.account) keys.add(seat.account.trim().toLowerCase())
-      else if (seat.login === 'ready') unknown++
+      else unknown++
     }
   }
   return { count: keys.size, unknown }

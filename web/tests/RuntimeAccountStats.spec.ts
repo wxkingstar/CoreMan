@@ -19,6 +19,8 @@ it('counts each account once per provider and estimates the monthly cost', () =>
       antigravity: { installed: false, login: 'ready', account: 'x@example.com' },
       codex: { installed: true, login: 'required' },
     }),
+    // 登录失效（推理检查被拒）的当前席位不计入。
+    { ...node('n4', { opencode: { installed: true, login: 'ready', account: 'expired@example.com' } }), backends: [{ model_provider: 'opencode', health_status: 'auth_fail' }] } as unknown as RuntimeNode,
     // 离线节点上的账号不计入。
     node('n3', { codex: { installed: true, login: 'ready', account: 'offline@example.com' } }, false),
   ]
