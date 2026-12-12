@@ -43,10 +43,10 @@ async def test_plan_then_apply_the_checked_moves(
     assert resp.status_code == 200 and data["target_pct"] == 90
     assert data["priority"][:3] == ["claude", "antigravity", "codex"]
     changed = [i for i in data["items"] if i["changed"]]
-    assert [i["name"] for i in changed] == ["演示00"]
+    assert [i["name"] for i in changed] == ["演示01"]
     item = changed[0]
     assert item["reason"] == "over" and item["to"]["relay_id"] == str(codex.id)
-    assert item["from"]["runtime"] == "node-1 / claude" and item["weekly_tokens"] == 600
+    assert item["from"]["runtime"] == "node-1 / claude" and item["weekly_tokens"] == 300
     assert {p["provider"] for p in data["pools"]} == {"claude", "codex"}
     # 只看方案什么都不改。
     assert await switch_tasks(db_session) == []

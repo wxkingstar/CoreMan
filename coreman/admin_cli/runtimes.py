@@ -453,7 +453,6 @@ REBALANCE_REASON_TEXT = {
     "over": "现在的账号撑不到重置",
     "exhausted": "现在的账号已用完",
     "unavailable": "现在的运行时不可用",
-    "hot_5h": "现在的账号 5 小时用量到预警线",
     "fits": "原处够用",
     "idle": "7 天没用过",
     "no_better": "别处也装不下",

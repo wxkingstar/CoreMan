@@ -46,7 +46,7 @@ async def _setup(session: AsyncSession) -> tuple[list[Bot], RelayServer, RelaySe
     return bots, claude, codex
 
 
-async def test_over_full_account_moves_the_biggest_user_and_keeps_the_rest(
+async def test_over_full_account_sheds_the_smallest_employee_that_is_enough(
     db_session: AsyncSession,
 ) -> None:
     await _setup(db_session)
@@ -54,18 +54,18 @@ async def test_over_full_account_moves_the_biggest_user_and_keeps_the_rest(
 
     plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
 
-    # 三位都留下会用到约 94%（超过 90%）：用量最大的换到有余量的 Codex，其余不动。
+    # 三位都留下会用到约 94%（超过 90%）：挪走一位就够，挑够的里面用量最小的；用量最大的不动。
     assert brief(plan) == {
-        "演示00": ("node-1 / claude", "node-2 / codex", "over"),
-        "演示01": ("node-1 / claude", "node-1 / claude", "fits"),
+        "演示00": ("node-1 / claude", "node-1 / claude", "fits"),
+        "演示01": ("node-1 / claude", "node-2 / codex", "over"),
         "演示02": ("node-1 / claude", "node-1 / claude", "idle"),
     }
     data = plan.as_json()
-    moved = next(i for i in data["items"] if i["name"] == "演示00")
+    moved = next(i for i in data["items"] if i["name"] == "演示01")
     assert moved["changed"] and moved["lossy"] and moved["to"]["provider"] == "codex"
     assert moved["to"]["model"] and moved["to"]["model"] != moved["from"]["model"]
     # 要换的排在前面。
-    assert data["items"][0]["name"] == "演示00"
+    assert data["items"][0]["name"] == "演示01"
     claude_pool = next(p for p in data["pools"] if p["provider"] == "claude")
     assert claude_pool["capacity_source"] == "measured" and claude_pool["capacity_tokens"] == 1500
     assert claude_pool["projected_before"] > 90 > claude_pool["projected_after"]
@@ -76,21 +76,77 @@ async def test_over_full_account_moves_the_biggest_user_and_keeps_the_rest(
 
 async def test_pinned_model_never_crosses_to_another_ai(db_session: AsyncSession) -> None:
     bots, _, _ = await _setup(db_session)
-    bots[0].model_pinned = True
+    bots[1].model_pinned = True
     await db_session.commit()
     actor = await manager(db_session)
 
     plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
 
-    # 固定了模型的先排：别处没有它的模型，留在原处；挤不下的换成了下一位。
+    # 固定了模型的别处没有它的模型，留在原处；只好挪下一位。
     assert brief(plan) == {
-        "演示00": ("node-1 / claude", "node-1 / claude", "no_better"),
-        "演示01": ("node-1 / claude", "node-2 / codex", "over"),
+        "演示00": ("node-1 / claude", "node-2 / codex", "over"),
+        "演示01": ("node-1 / claude", "node-1 / claude", "fits"),
         "演示02": ("node-1 / claude", "node-1 / claude", "idle"),
     }
     # 自动切换也按「只换同模型」算。
-    assert auto_switch.setting_of(bots[0]) == "same_model"
-    assert auto_switch.broad(bots[0]) == "same_model" and auto_switch.broad(bots[1]) == "on"
+    assert auto_switch.setting_of(bots[1]) == "same_model"
+    assert auto_switch.broad(bots[1]) == "same_model" and auto_switch.broad(bots[0]) == "on"
+
+    # 都固定了：谁也挪不出去，账号会超也只能留在原处。
+    bots[0].model_pinned = True
+    await db_session.commit()
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "no_better"),
+        "演示01": ("node-1 / claude", "node-1 / claude", "no_better"),
+        "演示02": ("node-1 / claude", "node-1 / claude", "idle"),
+    }
+
+
+async def test_shed_employee_stays_on_the_same_ai_when_it_has_room(
+    db_session: AsyncSession,
+) -> None:
+    """node-2 / codex 上两位员工会超；Claude 和另一个 Codex 账号都装得下挪出来的那位。"""
+    bots, _, _ = await crew(db_session, 2)
+    full = await other_relay(db_session, "node-2", "codex", used=(5, 60))
+    await other_relay(db_session, "node-4", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 75))
+    for bot in bots:
+        bot.relay_server_id = full.id
+    db_session.add_all([_log(bots[0], full, 600), _log(bots[1], full, 300)])
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert brief(plan) == {
+        "演示00": ("node-2 / codex", "node-2 / codex", "fits"),
+        "演示01": ("node-2 / codex", "node-4 / codex", "over"),
+    }
+
+
+async def test_shed_employee_returns_home_once_others_leave(db_session: AsyncSession) -> None:
+    """node-2 / codex 会超：挪走一位就够的只有用量最大的演示00，先挪到另一个 Codex 账号。之后
+    两位小的被 Claude 接走（Claude 装得下它们俩，装不下演示00），原处又装得下了：演示00 不动。"""
+    bots, _, _ = await crew(db_session, 3)
+    full = await other_relay(db_session, "node-2", "codex", used=(5, 65))
+    await other_relay(db_session, "node-4", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 72))
+    for bot in bots:
+        bot.relay_server_id = full.id
+    db_session.add_all(
+        [_log(bots[0], full, 2200), _log(bots[1], full, 900), _log(bots[2], full, 900)]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert brief(plan) == {
+        "演示00": ("node-2 / codex", "node-2 / codex", "fits"),
+        "演示01": ("node-2 / codex", "node-1 / claude", "priority"),
+        "演示02": ("node-2 / codex", "node-1 / claude", "priority"),
+    }
 
 
 async def test_busy_employee_on_a_lower_priority_ai_moves_to_claude(

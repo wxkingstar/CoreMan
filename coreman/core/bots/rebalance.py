@@ -12,10 +12,17 @@
   OpenCode 没有额度数据，当作不限量。
 - 员工的需求是最近 7 天的 Token 用量，按账号离 7 天重置还剩的时间折算：到重置前大概还要用多少。
 - 一个账号计划用到 `TARGET_PCT`（7 天）为止；5 小时用量到了预警线的账号不再接新员工。
-- 按 AI 的先后（`PRIORITY`：Claude → Gemini → GPT → OpenCode）往里装，同一种 AI 里装到预计用量
-  最低的账号。尽量不动：员工现在的位置装得下、又没有更优先的 AI 装得下，就留在原处；最近 7 天
-  没用过的员工只在现在的位置不能用时才挪。固定了模型的员工先排，只在提供它当前模型的同一种 AI
-  里挑（`auto_switch.broad`）。
+- 能不动就不动，分四步：
+  1. 现在的实例不能用、或账号已经用完的员工必须挪。
+  2. 预计会超过 `TARGET_PCT` 的账号往外挪人，只挪到不超为止：先挑一个人就够的里面用量最小的，
+     没有一个人就够的，再从不够的里面挑用量最大的，一个一个挪。挪的时候先看同一种 AI 里有没有
+     地方，都没有才换 AI。用量大的员工尽量不动。
+  3. 留在原处、最近 7 天用过的员工，更优先的 AI（`PRIORITY`：Claude → Gemini → GPT → OpenCode）
+     装得下就挪过去。
+  4. 回看一遍挪走的员工：原处现在装得下就留在原处；换了 AI 的，原来那种 AI 或更优先的 AI
+     现在有地方了就换过去。
+- 同一种 AI 里装到预计用量最低的账号。固定了模型的员工只在提供它当前模型的同一种 AI 里挑
+  （`auto_switch.broad`）。
 
 候选去处与自动切换同一套排法（`auto_switch.plan_switch`），可见性、团队策略、助理池的限制都按
 发起的管理员的身份过；个人助理不参与（只有所有者能给它换），但它们的用量算在所在账号上。
@@ -64,11 +71,10 @@ Reason = Literal[
     "over",  # 现在的账号按预计用量撑不到重置
     "exhausted",  # 现在的账号已经用完
     "unavailable",  # 现在的实例不能用（不健康、节点下线、暂停了席位……）
-    "hot_5h",  # 现在的账号 5 小时用量到了预警线
     # 留下的
-    "fits",  # 现在的位置装得下，也没有更优先的
+    "fits",  # 现在的位置装得下，也没有更优先的 AI 装得下
     "idle",  # 最近 7 天没用过
-    "no_better",  # 别处也装不下，留在原处
+    "no_better",  # 现在的账号会超，但别处也装不下，留在原处
     "nowhere",  # 现在的位置不能用，但也没有能去的地方
     # 不参与的
     "not_ready",
@@ -160,12 +166,51 @@ class Pool:
 
 @dataclass(frozen=True)
 class Option:
+    """员工可以去的一个实例（不含它现在的实例）。"""
+
     relay: RelayServer
     pool: Pool
     node_name: str
-    current: bool
     tier: int
     bound: int
+
+
+@dataclass
+class _Seat:
+    """一位参与分配的员工：现在在哪、能去哪、算到要去哪。`at` 为 None 表示留在原处。"""
+
+    bot: Bot
+    tokens: int
+    messages: int
+    current: RelayServer
+    here: Pool
+    current_ok: bool
+    options: list[Option]
+    at: Option | None = None
+    reason: Reason | None = None
+
+    @property
+    def pool(self) -> Pool:
+        return self.at.pool if self.at is not None else self.here
+
+    @property
+    def provider(self) -> str:
+        return (self.at.relay if self.at is not None else self.current).model_provider
+
+    def need(self, pool: Pool) -> float:
+        """放在 `pool` 上时，到它 7 天重置前大概还要用的 Token。"""
+        return self.tokens * pool.left
+
+    def place(self, to: Option | None, reason: Reason) -> None:
+        """改去 `to`（None 是回原处），账号上的预计用量跟着挪。"""
+        self.pool.load -= self.need(self.pool)
+        self.at = to
+        self.pool.load += self.need(self.pool)
+        self.reason = reason
+
+    def away(self) -> list[Option]:
+        """别的账号上的去处：同一账号的别的实例共用这份额度，挪过去不减轻负担。"""
+        return [o for o in self.options if o.pool is not self.here]
 
 
 @dataclass
@@ -335,17 +380,6 @@ async def _calibrate(session: AsyncSession, pools: Iterable[Pool], now: datetime
             pool.capacity, pool.capacity_source = overall, "global"
 
 
-def _least_bad(options: Sequence[Option], tokens: int) -> Option | None:
-    """都装不下时：没用完的里面，预计用量最低的（AI 先后其次）。"""
-    left = [o for o in options if o.pool.state != "exhausted"]
-
-    def key(o: Option) -> tuple[Any, ...]:
-        projected = o.pool.projected(o.pool.load + tokens * o.pool.left)
-        return (projected if projected is not None else 0.0, _rank(o.relay.model_provider), o.tier)
-
-    return min(left, key=key, default=None)
-
-
 async def _weekly(
     session: AsyncSession, bot_ids: Sequence[uuid.UUID], now: datetime
 ) -> dict[uuid.UUID, tuple[int, int]]:
@@ -412,56 +446,36 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         )
     ):
         members.setdefault(bot_id, set()).add(user_id)
-    # 固定了模型的先排（去处少），然后用量大的先排。
-    movable.sort(key=lambda b: (not b.model_pinned, -weekly.get(b.id, (0, 0))[0], b.name))
+    seats: list[_Seat] = []
     for bot in movable:
         assert bot.relay_server_id is not None
         current = by_id[bot.relay_server_id]
         here = of_relay[current.id]
         tokens, messages = weekly.get(bot.id, (0, 0))
-
-        def row(
-            reason: Reason,
-            *,
-            to: Option | None = None,
-            ok: bool = True,
-            bot: Bot = bot,
-            current: RelayServer = current,
-            here: Pool = here,
-            tokens: int = tokens,
-            messages: int = messages,
-        ) -> Row:
-            return Row(
-                bot=bot,
-                weekly_tokens=tokens,
-                messages=messages,
-                from_relay=current,
-                from_pool=here,
-                to_relay=to.relay if to else current,
-                to_pool=to.pool if to else here,
-                reason=reason,
-                movable=ok,
-                tier=to.tier if to else None,
-            )
-
+        blocked: Reason | None = None
         if not can_switch_relay(actor, bot, members.get(bot.id, set())):
-            out.rows.append(row("no_permission", ok=False))
-            continue
-        if not auto_switch.plannable(bot):
-            out.rows.append(row("not_ready", ok=False))
-            continue
-        if await auto_switch_act._switch_in_flight(session, bot):
-            out.rows.append(row("in_flight", ok=False))
-            continue
-        here_node = nodes.get(current.runtime_node_id) if current.runtime_node_id else None
-        current_ok = usable_relay(current, here_node)
-        options: list[Option] = []
-        if current_ok:
-            options.append(
-                Option(
-                    current, here, here_node.name if here_node else "", True, 0, bound[current.id]
+            blocked = "no_permission"
+        elif not auto_switch.plannable(bot):
+            blocked = "not_ready"
+        elif await auto_switch_act._switch_in_flight(session, bot):
+            blocked = "in_flight"
+        if blocked is not None:
+            out.rows.append(
+                Row(
+                    bot=bot,
+                    weekly_tokens=tokens,
+                    messages=messages,
+                    from_relay=current,
+                    from_pool=here,
+                    to_relay=current,
+                    to_pool=here,
+                    reason=blocked,
+                    movable=False,
                 )
             )
+            continue
+        here_node = nodes.get(current.runtime_node_id) if current.runtime_node_id else None
+        options: list[Option] = []
         for c in await auto_switch.plan_switch(
             session, bot, now, setting=auto_switch.broad(bot), actor=actor, same_account=True
         ):
@@ -469,62 +483,39 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
             if c.kind != "relay" or relay is None or relay.id == current.id:
                 continue
             options.append(
-                Option(
-                    relay, of_relay[relay.id], c.node_name, False, c.tier, bound.get(relay.id, 0)
-                )
+                Option(relay, of_relay[relay.id], c.node_name, c.tier, bound.get(relay.id, 0))
             )
-        # 先把它自己从现在的账号上拿下来，再看放哪。
-        here.load -= tokens * here.left
-        best = _choose(options, tokens)
-        stay = options[0] if current_ok else None
-        stay_fits = (
-            stay is not None
-            and here.state != "exhausted"
-            and here.fits(tokens * here.left)
-            and not (here.hot_5h and best is not None and not best.current)
+        seats.append(
+            _Seat(
+                bot=bot,
+                tokens=tokens,
+                messages=messages,
+                current=current,
+                here=here,
+                current_ok=usable_relay(current, here_node),
+                options=options,
+            )
         )
-        chosen: Option | None
-        reason: Reason
-        if (
-            stay is not None
-            and stay_fits
-            and (
-                tokens == 0
-                or best is None
-                or _rank(best.relay.model_provider) >= _rank(current.model_provider)
-            )
-        ):
-            chosen, reason = stay, ("idle" if tokens == 0 else "fits")
-        elif best is not None and not best.current:
-            chosen = best
-            if not current_ok:
-                reason = "unavailable"
-            elif here.state == "exhausted":
-                reason = "exhausted"
-            elif stay_fits:
-                reason = "priority"
-            elif here.hot_5h and here.fits(tokens * here.left):
-                reason = "hot_5h"
-            else:
-                reason = "over"
-        elif stay is not None and here.state != "exhausted":
-            chosen, reason = stay, "no_better"
-        else:
-            fallback = _least_bad([o for o in options if not o.current], tokens)
-            if fallback is None:
-                chosen, reason = stay, "nowhere"
-            else:
-                chosen = fallback
-                reason = "unavailable" if not current_ok else "exhausted"
-        target = chosen.pool if chosen else here
-        target.load += tokens * target.left
-        result = row(reason, to=chosen if chosen and not chosen.current else None)
+    _allocate(seats, pools.values())
+    for seat in seats:
+        result = Row(
+            bot=seat.bot,
+            weekly_tokens=seat.tokens,
+            messages=seat.messages,
+            from_relay=seat.current,
+            from_pool=seat.here,
+            to_relay=seat.at.relay if seat.at else seat.current,
+            to_pool=seat.pool,
+            reason=seat.reason or "fits",
+            movable=True,
+            tier=seat.at.tier if seat.at else None,
+        )
         if result.changed:
-            restored = await _restore_model(session, bot, result.to_relay, catalog)
+            restored = await _restore_model(session, seat.bot, result.to_relay, catalog)
             models = effective_models(result.to_relay, catalog)
             result.model_to = restored or (
-                bot.model
-                if bot.model in models
+                seat.bot.model
+                if seat.bot.model in models
                 else default_model(result.to_relay.model_provider, catalog)
             )
         out.rows.append(result)
@@ -548,31 +539,160 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
     return out
 
 
-def _choose(options: Sequence[Option], tokens: int) -> Option | None:
-    """装得下的最好去处。需求按各去处账号离 7 天重置还剩的时间折算。AI 越优先越好；同一种 AI
-    里优先留在原处，再挑容量知道的、预计用量最低的、离得近的（同一份目录）、人少的。5 小时用量
-    到了预警线的账号不接新员工。"""
-    fitting = [
-        o
-        for o in options
-        if o.pool.state != "exhausted"
-        and (o.current or not o.pool.hot_5h)
-        and o.pool.fits(tokens * o.pool.left)
-    ]
+def _choose(seat: _Seat, options: Sequence[Option], *, fallback: bool = False) -> Option | None:
+    """`options` 里装得下的最好去处（不算这位员工自己现在压在哪个账号上的那份）。
 
-    def key(o: Option) -> tuple[Any, ...]:
-        projected = o.pool.projected(o.pool.load + tokens * o.pool.left)
-        return (
-            _rank(o.relay.model_provider),
-            not o.current,
-            o.pool.capacity is None,
-            projected if projected is not None else 0.0,
-            o.tier,
-            o.bound,
-            o.node_name,
+    需求按各去处账号离 7 天重置还剩的时间折算。AI 越优先越好；同一种 AI 里挑容量知道的、预计
+    用量最低的、离得近的（同一份目录）、人少的。5 小时用量到了预警线的账号不接新员工。
+    `fallback` 时都装不下就挑没用完的里面预计用量最低的。
+    """
+    mine = seat.pool
+    taken = seat.need(mine)
+    mine.load -= taken
+    try:
+
+        def projected(o: Option) -> float:
+            value = o.pool.projected(o.pool.load + seat.need(o.pool))
+            return value if value is not None else 0.0
+
+        fitting = [
+            o
+            for o in options
+            if o.pool.state != "exhausted" and not o.pool.hot_5h and o.pool.fits(seat.need(o.pool))
+        ]
+        found = min(
+            fitting,
+            key=lambda o: (
+                _rank(o.relay.model_provider),
+                o.pool.capacity is None,
+                projected(o),
+                o.tier,
+                o.bound,
+                o.node_name,
+            ),
+            default=None,
         )
+        if found is None and fallback:
+            found = min(
+                (o for o in options if o.pool.state != "exhausted"),
+                key=lambda o: (projected(o), _rank(o.relay.model_provider), o.tier),
+                default=None,
+            )
+        return found
+    finally:
+        mine.load += taken
 
-    return min(fitting, key=key, default=None)
+
+def _same_ai_first(seat: _Seat, options: Sequence[Option], **kw: Any) -> Option | None:
+    """先在同一种 AI 里找，找不到才换 AI。"""
+    same = [o for o in options if o.relay.model_provider == seat.current.model_provider]
+    return _choose(seat, same) or _choose(seat, options, **kw)
+
+
+def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
+    """定下每位员工的去处和原因（见模块说明的四步）。"""
+    # 1. 必须挪的：现在的实例不能用、账号已经用完。
+    for seat in sorted(seats, key=lambda s: (not s.bot.model_pinned, -s.tokens, s.bot.name)):
+        if not seat.current_ok:
+            found = _same_ai_first(seat, seat.options, fallback=True)
+            if found is not None:
+                seat.place(found, "unavailable")
+            else:
+                seat.reason = "nowhere"
+        elif seat.here.state == "exhausted":
+            found = _same_ai_first(seat, seat.away(), fallback=True)
+            if found is not None:
+                seat.place(found, "exhausted")
+            else:
+                seat.reason = "nowhere"
+
+    # 2. 会超的账号往外挪人，只挪到不超为止。
+    for pool in sorted(pools, key=lambda p: -(p.projected() or 0.0)):
+        while (projected := pool.projected()) is not None and projected > TARGET_PCT:
+            assert pool.capacity is not None
+            excess = (projected - TARGET_PCT) / 100 * pool.capacity
+            residents = [
+                s
+                for s in seats
+                if s.here is pool and s.at is None and s.reason is None and s.tokens > 0
+            ]
+            enough = sorted(
+                (s for s in residents if s.need(pool) >= excess),
+                key=lambda s: (s.need(pool), s.bot.name),
+            )
+            short = sorted(
+                (s for s in residents if s.need(pool) < excess),
+                key=lambda s: (-s.need(pool), s.bot.name),
+            )
+            order = [*enough, *short]
+            moved = False
+            for same_ai in (True, False):
+                for seat in order:
+                    options = [
+                        o
+                        for o in seat.away()
+                        if not same_ai or o.relay.model_provider == seat.current.model_provider
+                    ]
+                    found = _choose(seat, options)
+                    if found is not None:
+                        seat.place(found, "over")
+                        moved = True
+                        break
+                if moved:
+                    break
+            if not moved:
+                break
+
+    # 3. 留在原处、用过的：更优先的 AI 装得下就挪过去。
+    for seat in sorted(seats, key=lambda s: (-s.tokens, s.bot.name)):
+        if seat.reason is not None or seat.tokens == 0:
+            continue
+        better = [
+            o
+            for o in seat.away()
+            if _rank(o.relay.model_provider) < _rank(seat.current.model_provider)
+        ]
+        found = _choose(seat, better)
+        if found is not None:
+            seat.place(found, "priority")
+
+    # 4. 回看挪走的：原处又装得下就留在原处；换了 AI 的，原来那种 AI 或更优先的 AI 有地方了
+    #    就换过去。
+    for seat in sorted(seats, key=lambda s: (-s.tokens, s.bot.name)):
+        if seat.at is None or seat.reason == "priority":
+            continue
+        home_ai = seat.current.model_provider
+        if (
+            seat.reason == "over"
+            and seat.here.state != "exhausted"
+            and seat.here.fits(seat.need(seat.here))
+        ):
+            seat.place(None, "fits")
+            continue
+        if seat.provider == home_ai:
+            continue
+        better = [
+            o
+            for o in seat.away()
+            if o.pool is not seat.pool
+            and (
+                o.relay.model_provider == home_ai
+                or _rank(o.relay.model_provider) < _rank(seat.provider)
+            )
+        ]
+        found = _same_ai_first(seat, better)
+        if found is not None:
+            assert seat.reason is not None
+            seat.place(found, seat.reason)
+
+    for seat in seats:
+        if seat.reason is None:
+            if seat.tokens == 0:
+                seat.reason = "idle"
+            elif seat.here.fits(0):
+                seat.reason = "fits"
+            else:
+                seat.reason = "no_better"
 
 
 def _has_room(

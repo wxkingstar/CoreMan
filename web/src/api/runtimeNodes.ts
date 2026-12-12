@@ -113,7 +113,7 @@ export interface RebalancePool {
 }
 export interface RebalanceSide { relay_id: string; runtime: string; provider: string; model: string | null }
 export type RebalanceReason =
-  | 'priority' | 'over' | 'exhausted' | 'unavailable' | 'hot_5h'
+  | 'priority' | 'over' | 'exhausted' | 'unavailable'
   | 'fits' | 'idle' | 'no_better' | 'nowhere'
   | 'not_ready' | 'in_flight' | 'no_permission'
 export interface RebalanceItem {
