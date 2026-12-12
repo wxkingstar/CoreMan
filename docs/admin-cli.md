@@ -422,6 +422,7 @@ coreman runtimes evacuate node-1 --dry-run         # 只看每位 AI 员工会�
 coreman runtimes evacuate node-1 --yes             # 给每位员工排一个切换作业；--provider claude 只迁一种 AI
 coreman runtimes rebalance                        # 按各账号剩余额度与员工用量算出重新分配的方案，什么都不改
 coreman runtimes rebalance --apply --skip sales_bot --yes   # 按方案给要换的员工各排一个切换作业，sales_bot 不动
+coreman runtimes rebalance --apply --with-priority --yes    # 连「更优先的 AI 有余量」的员工一起换（会换 AI，默认不动）
 
 coreman runtimes link-create --name laptop --visibility private
 coreman runtimes link-create --proxy http://proxy.example.com:3128 --git-host git.example.com --ca-file ca.pem
@@ -433,7 +434,7 @@ coreman runtimes link-revoke 3f2a
 
 `evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
 
-`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止，5 小时用量到预警线的账号不再接新员工；尽量不动现有绑定。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
+`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
 ### 席位
 

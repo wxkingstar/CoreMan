@@ -11,14 +11,18 @@
   百分比估出来；用量太少估不准的，借同一种 AI 别的账号估出的中位数，再没有就借全部账号的中位数。
   OpenCode 没有额度数据，当作不限量。
 - 员工的需求是最近 7 天的 Token 用量，按账号离 7 天重置还剩的时间折算：到重置前大概还要用多少。
-- 一个账号计划用到 `TARGET_PCT`（7 天）为止；5 小时用量到了预警线的账号不再接新员工。
+- 一个账号计划用到 `TARGET_PCT`（7 天）为止，两头都要过：到这次重置前不超；排在它上面的员工
+  按整周的用量加起来（重置之后的一个完整周期）也不超。只看到重置前的话，离重置近的账号看着
+  都装得下，重置一过就超。5 小时用量到了预警线的账号不再接新员工。
 - 能不动就不动，分四步：
   1. 现在的实例不能用、或账号已经用完的员工必须挪。
-  2. 预计会超过 `TARGET_PCT` 的账号往外挪人，只挪到不超为止：先挑一个人就够的里面用量最小的，
-     没有一个人就够的，再从不够的里面挑用量最大的，一个一个挪。挪的时候先看同一种 AI 里有没有
-     地方，都没有才换 AI。用量大的员工尽量不动。
+  2. 预计会超过 `TARGET_PCT` 的账号（到重置前会超，或按整周会超）往外挪人，只挪到不超为止：
+     先挑一个人就够的里面用量最小的，没有一个人就够的，再从不够的里面挑用量最大的，一个一个挪。
+     挪的时候先看同一种 AI 里有没有地方，都没有才换 AI。用量大的员工尽量不动。
   3. 留在原处、最近 7 天用过的员工，更优先的 AI（`PRIORITY`：Claude → Gemini → GPT → OpenCode）
-     装得下就挪过去。
+     装得下就挪过去。这一步换的是 AI（会话接不上），不是为了腾地方，所以门槛更高：去处装完
+     不超过 `FILL_PCT`（比 `TARGET_PCT` 低，留出的余量给估不准的用量，也免得刚装满下次又往外
+     挪）；用量不到全部员工合计 `MIN_PRIORITY_SHARE` 的员工不为这个挪。
   4. 回看一遍挪走的员工：原处现在装得下就留在原处；换了 AI 的，原来那种 AI 或更优先的 AI
      现在有地方了就换过去。
 - 同一种 AI 里装到预计用量最低的账号。固定了模型的员工只在提供它当前模型的同一种 AI 里挑
@@ -45,6 +49,7 @@ from coreman.core.bots import auto_switch, auto_switch_act
 from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bots.relay_policy import backend_unavailable_reason
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
+from coreman.core.bots.switch_weight import token_sum as _tokens
 from coreman.core.bus import tasks
 from coreman.core.chat.rate_limit import _UNHEALTHY, WARN_5H_PCT, allowed_providers
 from coreman.core.db.models import Bot, BotMember, ChatLog, RelayServer, RuntimeNode, Task, User
@@ -61,6 +66,11 @@ log = get_logger(__name__)
 PRIORITY = ("claude", "antigravity", "codex", "minimax", "opencode")
 # 一个账号的 7 天窗口计划用到这里为止（留出余量，低于聊天里 95% 的预警线）。
 TARGET_PCT = 90.0
+# 为了换到更优先的 AI 而挪（不是非挪不可）时，去处装完不超过这里。
+FILL_PCT = 70.0
+# 用量不到全部员工 7 天合计这个比例的员工，不为换到更优先的 AI 而挪：换一次要丢会话、搬目录，
+# 它用得少，换过去得到的也少。
+MIN_PRIORITY_SHARE = 0.01
 # 7 天用量低于这个百分比时不拿它估容量：分母太小，估出来的数不可信。
 MIN_CALIBRATION_PCT = 5.0
 WEEK = timedelta(days=7)
@@ -69,6 +79,7 @@ Reason = Literal[
     # 挪了的
     "priority",  # 更优先的 AI 有余量
     "over",  # 现在的账号按预计用量撑不到重置
+    "over_week",  # 现在的账号撑得到这次重置，但按整周的用量下个周期会超
     "exhausted",  # 现在的账号已经用完
     "unavailable",  # 现在的实例不能用（不健康、节点下线、暂停了席位……）
     # 留下的
@@ -87,16 +98,6 @@ def _rank(provider: str) -> int:
     return PRIORITY.index(provider) if provider in PRIORITY else len(PRIORITY)
 
 
-def _tokens() -> Any:
-    """一条对话记录的 Token 合计（四类相加，没上报的按 0）。"""
-    return (
-        func.coalesce(ChatLog.input_tokens, 0)
-        + func.coalesce(ChatLog.output_tokens, 0)
-        + func.coalesce(ChatLog.cache_read_tokens, 0)
-        + func.coalesce(ChatLog.cache_creation_tokens, 0)
-    )
-
-
 @dataclass
 class Pool:
     """一个账号（同一种 AI、当前席位是同一个账号的实例共用一份额度）。
@@ -104,7 +105,7 @@ class Pool:
     `used_7d` / `used_5h` 是此刻的用量百分比（重置时间已过的窗口按 0），`left` 是离 7 天重置还剩
     的时间占一周的比例（不知道重置时间时按 1）。`capacity` 是估出来的 7 天容量（Token），None 表示
     不限量或估不出；`capacity_source` 说明它是怎么来的。`load` 是此刻排在这里的员工到重置前还要
-    用的 Token。
+    用的 Token，`weekly` 是这些员工最近 7 天的 Token 合计（一个完整周期的用量）。
     """
 
     key: tuple[str, str]
@@ -122,6 +123,8 @@ class Pool:
     capacity_source: Literal["measured", "provider", "global", "unmetered", "unknown"] = "unknown"
     load: float = 0.0
     load_before: float = 0.0
+    weekly: float = 0.0
+    weekly_before: float = 0.0
     bots_before: int = 0
     bots_after: int = 0
 
@@ -131,9 +134,24 @@ class Pool:
             return None
         return (self.used_7d or 0.0) + (self.load if load is None else load) / self.capacity * 100
 
-    def fits(self, need: float) -> bool:
+    def steady(self, weekly: float | None = None) -> float | None:
+        """按 `weekly`（不给就是现在的）算一个完整的 7 天周期会用到百分之多少；容量未知为 None。"""
+        if self.capacity is None or self.capacity <= 0:
+            return None
+        return (self.weekly if weekly is None else weekly) / self.capacity * 100
+
+    def worst(self, need: float = 0.0, weekly: float = 0.0) -> float | None:
+        """再放进到重置前要用 `need`、整周要用 `weekly` 的员工后，「到这次重置」和「整周」两个
+        百分比里较高的那个；容量未知为 None。"""
         projected = self.projected(self.load + need)
-        return projected is None or projected <= TARGET_PCT
+        steady = self.steady(self.weekly + weekly)
+        if projected is None or steady is None:
+            return None
+        return max(projected, steady)
+
+    def fits(self, need: float, weekly: float, limit: float = TARGET_PCT) -> bool:
+        worst = self.worst(need, weekly)
+        return worst is None or worst <= limit
 
     @property
     def hot_5h(self) -> bool:
@@ -142,6 +160,8 @@ class Pool:
     def as_json(self, names: Mapping[uuid.UUID, str]) -> dict[str, Any]:
         before = self.projected(self.load_before)
         after = self.projected()
+        week_before = self.steady(self.weekly_before)
+        week_after = self.steady()
         return {
             "provider": self.provider,
             "account": self.account,
@@ -159,6 +179,8 @@ class Pool:
             "window_tokens": self.window_tokens,
             "projected_before": round(before, 1) if before is not None else None,
             "projected_after": round(after, 1) if after is not None else None,
+            "week_before": round(week_before, 1) if week_before is not None else None,
+            "week_after": round(week_after, 1) if week_after is not None else None,
             "bots_before": self.bots_before,
             "bots_after": self.bots_after,
         }
@@ -204,8 +226,10 @@ class _Seat:
     def place(self, to: Option | None, reason: Reason) -> None:
         """改去 `to`（None 是回原处），账号上的预计用量跟着挪。"""
         self.pool.load -= self.need(self.pool)
+        self.pool.weekly -= self.tokens
         self.at = to
         self.pool.load += self.need(self.pool)
+        self.pool.weekly += self.tokens
         self.reason = reason
 
     def away(self) -> list[Option]:
@@ -252,6 +276,7 @@ class Plan:
         return {
             "computed_at": self.computed_at.isoformat() if self.computed_at else None,
             "target_pct": TARGET_PCT,
+            "fill_pct": FILL_PCT,
             "priority": list(PRIORITY),
             "pools": [pool.as_json(self.names) for pool in self.pools],
             "assistants": self.assistants,
@@ -426,11 +451,12 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         assert bot.relay_server_id is not None
         bound[bot.relay_server_id] = bound.get(bot.relay_server_id, 0) + 1
         pool = of_relay[bot.relay_server_id]
-        need = weekly.get(bot.id, (0, 0))[0] * pool.left
-        pool.load += need
+        used = weekly.get(bot.id, (0, 0))[0]
+        pool.load += used * pool.left
+        pool.weekly += used
         pool.bots_before += 1
     for pool in pools.values():
-        pool.load_before = pool.load
+        pool.load_before, pool.weekly_before = pool.load, pool.weekly
     out = Plan(names=names, computed_at=now)
     catalog = await load_catalog(session)
     movable: list[Bot] = []
@@ -539,26 +565,32 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
     return out
 
 
-def _choose(seat: _Seat, options: Sequence[Option], *, fallback: bool = False) -> Option | None:
+def _choose(
+    seat: _Seat, options: Sequence[Option], *, fallback: bool = False, limit: float = TARGET_PCT
+) -> Option | None:
     """`options` 里装得下的最好去处（不算这位员工自己现在压在哪个账号上的那份）。
 
-    需求按各去处账号离 7 天重置还剩的时间折算。AI 越优先越好；同一种 AI 里挑容量知道的、预计
-    用量最低的、离得近的（同一份目录）、人少的。5 小时用量到了预警线的账号不接新员工。
+    装得下：放进去之后，到那个账号 7 天重置前（需求按离重置还剩的时间折算）和按整周算都不超过
+    `limit`。AI 越优先越好；同一种 AI 里挑容量知道的、预计用量最低的（两种算法取高的）、离得近
+    的（同一份目录）、人少的。5 小时用量到了预警线的账号不接新员工。
     `fallback` 时都装不下就挑没用完的里面预计用量最低的。
     """
     mine = seat.pool
     taken = seat.need(mine)
     mine.load -= taken
+    mine.weekly -= seat.tokens
     try:
 
         def projected(o: Option) -> float:
-            value = o.pool.projected(o.pool.load + seat.need(o.pool))
+            value = o.pool.worst(seat.need(o.pool), seat.tokens)
             return value if value is not None else 0.0
 
         fitting = [
             o
             for o in options
-            if o.pool.state != "exhausted" and not o.pool.hot_5h and o.pool.fits(seat.need(o.pool))
+            if o.pool.state != "exhausted"
+            and not o.pool.hot_5h
+            and o.pool.fits(seat.need(o.pool), seat.tokens, limit)
         ]
         found = min(
             fitting,
@@ -581,6 +613,7 @@ def _choose(seat: _Seat, options: Sequence[Option], *, fallback: bool = False) -
         return found
     finally:
         mine.load += taken
+        mine.weekly += seat.tokens
 
 
 def _same_ai_first(seat: _Seat, options: Sequence[Option], **kw: Any) -> Option | None:
@@ -591,6 +624,7 @@ def _same_ai_first(seat: _Seat, options: Sequence[Option], **kw: Any) -> Option 
 
 def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
     """定下每位员工的去处和原因（见模块说明的四步）。"""
+    pools = list(pools)
     # 1. 必须挪的：现在的实例不能用、账号已经用完。
     for seat in sorted(seats, key=lambda s: (not s.bot.model_pinned, -s.tokens, s.bot.name)):
         if not seat.current_ok:
@@ -606,25 +640,27 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
             else:
                 seat.reason = "nowhere"
 
-    # 2. 会超的账号往外挪人，只挪到不超为止。
-    for pool in sorted(pools, key=lambda p: -(p.projected() or 0.0)):
-        while (projected := pool.projected()) is not None and projected > TARGET_PCT:
+    # 2. 会超的账号（到重置前会超，或按整周会超）往外挪人，只挪到不超为止。
+    for pool in sorted(pools, key=lambda p: -(p.worst() or 0.0)):
+        while (worst := pool.worst()) is not None and worst > TARGET_PCT:
             assert pool.capacity is not None
+            projected = pool.projected() or 0.0
+            # 两头各要腾出多少 Token（不超的那一头是负数）。
             excess = (projected - TARGET_PCT) / 100 * pool.capacity
+            excess_week = ((pool.steady() or 0.0) - TARGET_PCT) / 100 * pool.capacity
+            why: Reason = "over" if projected > TARGET_PCT else "over_week"
             residents = [
                 s
                 for s in seats
                 if s.here is pool and s.at is None and s.reason is None and s.tokens > 0
             ]
-            enough = sorted(
-                (s for s in residents if s.need(pool) >= excess),
-                key=lambda s: (s.need(pool), s.bot.name),
-            )
-            short = sorted(
-                (s for s in residents if s.need(pool) < excess),
-                key=lambda s: (-s.need(pool), s.bot.name),
-            )
-            order = [*enough, *short]
+            alone = [s for s in residents if s.need(pool) >= excess and s.tokens >= excess_week]
+            order = [
+                *sorted(alone, key=lambda s: (s.tokens, s.bot.name)),
+                *sorted(
+                    (s for s in residents if s not in alone), key=lambda s: (-s.tokens, s.bot.name)
+                ),
+            ]
             moved = False
             for same_ai in (True, False):
                 for seat in order:
@@ -635,7 +671,7 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
                     ]
                     found = _choose(seat, options)
                     if found is not None:
-                        seat.place(found, "over")
+                        seat.place(found, why)
                         moved = True
                         break
                 if moved:
@@ -643,16 +679,17 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
             if not moved:
                 break
 
-    # 3. 留在原处、用过的：更优先的 AI 装得下就挪过去。
+    # 3. 留在原处、用过的：更优先的 AI 装得下（装完不超过 FILL_PCT）就挪过去；用得太少的不挪。
+    floor = sum(p.weekly for p in pools) * MIN_PRIORITY_SHARE
     for seat in sorted(seats, key=lambda s: (-s.tokens, s.bot.name)):
-        if seat.reason is not None or seat.tokens == 0:
+        if seat.reason is not None or seat.tokens == 0 or seat.tokens < floor:
             continue
         better = [
             o
             for o in seat.away()
             if _rank(o.relay.model_provider) < _rank(seat.current.model_provider)
         ]
-        found = _choose(seat, better)
+        found = _choose(seat, better, limit=FILL_PCT)
         if found is not None:
             seat.place(found, "priority")
 
@@ -663,9 +700,9 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
             continue
         home_ai = seat.current.model_provider
         if (
-            seat.reason == "over"
+            seat.reason in ("over", "over_week")
             and seat.here.state != "exhausted"
-            and seat.here.fits(seat.need(seat.here))
+            and seat.here.fits(seat.need(seat.here), seat.tokens)
         ):
             seat.place(None, "fits")
             continue
@@ -689,7 +726,7 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
         if seat.reason is None:
             if seat.tokens == 0:
                 seat.reason = "idle"
-            elif seat.here.fits(0):
+            elif seat.here.fits(0, 0):
                 seat.reason = "fits"
             else:
                 seat.reason = "no_better"

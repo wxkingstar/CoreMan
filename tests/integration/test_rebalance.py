@@ -69,6 +69,8 @@ async def test_over_full_account_sheds_the_smallest_employee_that_is_enough(
     claude_pool = next(p for p in data["pools"] if p["provider"] == "claude")
     assert claude_pool["capacity_source"] == "measured" and claude_pool["capacity_tokens"] == 1500
     assert claude_pool["projected_before"] > 90 > claude_pool["projected_after"]
+    # 整周负载：三位最近 7 天共 900，占容量 60%；挪走 300 的那位后 40%。
+    assert (claude_pool["week_before"], claude_pool["week_after"]) == (60.0, 40.0)
     assert (claude_pool["bots_before"], claude_pool["bots_after"]) == (3, 2)
     codex_pool = next(p for p in data["pools"] if p["provider"] == "codex")
     assert codex_pool["capacity_source"] == "global"
@@ -131,7 +133,7 @@ async def test_shed_employee_returns_home_once_others_leave(db_session: AsyncSes
     bots, _, _ = await crew(db_session, 3)
     full = await other_relay(db_session, "node-2", "codex", used=(5, 65))
     await other_relay(db_session, "node-4", "codex", used=(5, 5))
-    await account_quota(db_session, "claude", "a@example.com", used=(10, 72))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 50))
     for bot in bots:
         bot.relay_server_id = full.id
     db_session.add_all(
@@ -164,6 +166,64 @@ async def test_busy_employee_on_a_lower_priority_ai_moves_to_claude(
 
     assert brief(plan)["演示01"] == ("node-2 / codex", "node-1 / claude", "priority")
     assert brief(plan)["演示00"] == ("node-1 / claude", "node-1 / claude", "fits")
+
+
+async def test_preferred_ai_fills_only_to_the_lower_line_and_skips_light_users(
+    db_session: AsyncSession,
+) -> None:
+    """Claude（容量 1000，已用 20%）对两位 Codex 上的员工都还没到 90%，但换过去只是换 AI、不是
+    腾地方：用量大的那位装进去会到 71%（整周 90%），过了 70% 的线；用量小的那位不到全部员工合计
+    的 1%。两位都不动。"""
+    bots, claude, _ = await crew(db_session, 3)
+    codex = await other_relay(db_session, "node-2", "codex", used=(5, 40))
+    await account_quota(db_session, "claude", "a@example.com", used=(5, 20))
+    bots[1].relay_server_id = bots[2].relay_server_id = codex.id
+    db_session.add_all(
+        [_log(bots[0], claude, 200), _log(bots[1], codex, 700), _log(bots[2], codex, 5)]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert plan.as_json()["fill_pct"] == rebalance.FILL_PCT == 70
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "fits"),
+        "演示01": ("node-2 / codex", "node-2 / codex", "fits"),
+        "演示02": ("node-2 / codex", "node-2 / codex", "fits"),
+    }
+
+
+async def test_account_that_lasts_until_reset_still_sheds_on_a_full_week_of_usage(
+    db_session: AsyncSession,
+) -> None:
+    """Claude 账号 3 天前重置，这个窗口里用了 300 Token、30%（容量估成 1000）。两位员工最近 7 天
+    共用了 1000（大半在重置之前）：到这次重置前只会到 87%，但重置之后一个完整周期要用满 100%。"""
+    bots, claude, _ = await crew(db_session, 2)
+    await other_relay(db_session, "node-2", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 30))
+    db_session.add_all(
+        [
+            _log(bots[0], claude, 200),
+            _log(bots[0], claude, 400, hours_ago=120),
+            _log(bots[1], claude, 100),
+            _log(bots[1], claude, 300, hours_ago=120),
+        ]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 挪走一位就够，挑够的里面用量小的；留下的那位整周 60%。
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "fits"),
+        "演示01": ("node-1 / claude", "node-2 / codex", "over_week"),
+    }
+    claude_pool = next(p for p in plan.as_json()["pools"] if p["provider"] == "claude")
+    assert claude_pool["capacity_tokens"] == 1000
+    assert claude_pool["projected_before"] < 90
+    assert (claude_pool["week_before"], claude_pool["week_after"]) == (100.0, 60.0)
 
 
 async def test_queue_creates_admin_switch_jobs_and_skips_moved_employees(
