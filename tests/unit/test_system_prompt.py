@@ -311,6 +311,24 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
     assert "Never push to or rebase the default branch" in out
 
 
+def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
+    for backend in ("claude", "codex", "opencode", "antigravity"):
+        for dev_mode in (False, True):
+            out = build_system_prompt(
+                segments=SEG,
+                backend=backend,
+                verbosity_level=4,
+                bot_prompt="你是开发",
+                tag=TAG,
+                dev_mode=dev_mode,
+            )
+            section = out.index("# Preinstalled Tools")
+            assert out.index("# Scratch Files") < section < out.index("你是开发")
+            # 缺包时建的环境要继承节点已装的包，不是从零装一遍
+            assert "python3 -m venv --system-site-packages tmp/venv" in out
+            assert "command -v <tool>" in out
+
+
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
     def build(dev_mode: bool, dev_preview: bool) -> str:
         return build_system_prompt(

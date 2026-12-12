@@ -411,6 +411,29 @@ The runtime cleans your working directory on a schedule:
   link and the command that restores it. Before reworking an old deliverable, restore it with
   that command; send the link when someone asks for an old file."""
 
+# 固定段，给所有员工：节点上已经装好的东西先用，不够再补。员工各自从零建虚拟环境、各自下载
+# 命令行工具，同样的东西会在每个员工、每台节点上各存一份，换运行时后还得重装。
+NODE_TOOLBOX_RULE = """# Preinstalled Tools
+
+The machine you run on has a shared set of packages and tools. Use it before installing your
+own copy: a private copy costs time and disk and has to be rebuilt on every machine you are
+moved to.
+
+- Python: `python3` comes with common packages for data, spreadsheets, documents, images, HTTP
+  and cloud storage. Check with `python3 -c "import <module>"` and, when the import works, run
+  your script with that `python3` directly.
+- When a package is missing, create a virtual environment that inherits the installed ones,
+  `python3 -m venv --system-site-packages tmp/venv` (or `uv venv --system-site-packages`), and
+  install only the missing package into it. Do not build an environment from scratch for
+  packages `python3` already has. A plain `pip install` may be refused because the Python is
+  externally managed; that is expected, use such a virtual environment instead of forcing it.
+- Command-line tools: check with `command -v <tool>` before downloading one. Do not keep
+  private copies of compilers, package managers, linters or their caches in your working
+  directory.
+
+A project's own environment, created from its lock file by its own tooling (`uv sync`,
+`pnpm install` and the like), is not covered by this section: follow the project."""
+
 # 固定段，只给 Codex：Claude Code 自带记忆说明，守护进程已把它的记忆目录指到同一处。
 MEMORY_RULE = """# Persistent Memory
 
