@@ -29,9 +29,9 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from coreman.api.errors import ApiError
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, RelayServer, Setting, WorkspaceCopy
+from coreman.core.errors import ApiError
 from coreman.core.logging import get_logger
 from coreman.core.relay.agent_client import AgentError, call_agent
 
