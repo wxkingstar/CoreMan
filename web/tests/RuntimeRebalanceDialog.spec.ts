@@ -17,7 +17,7 @@ const { item, plan } = vi.hoisted(() => {
     pools: [{
       provider: 'claude', account: 'a@example.com', runtimes: [{ relay_id: 'r1', name: 'node-1 / claude' }], state: 'ok',
       used_7d: 60, resets_7d: '2026-12-15T00:00:00Z', used_5h: 10, resets_5h: null, capacity_tokens: 1500, capacity_source: 'measured',
-      window_tokens: 900, projected_before: 94.3, projected_after: 71.4, week_before: 100, week_after: 60, bots_before: 3, bots_after: 2,
+      window_tokens: 900, projected_before: 94.3, projected_after: 71.4, week_before: 100, week_after: 60, peak_before: 120, peak_after: 60, share_5h: 0.1, share_5h_source: 'history', bots_before: 3, bots_after: 2,
     }],
     items: [
       item('moved', true), item('pinned', true, { model_pinned: true, lossy: false }),
@@ -58,6 +58,7 @@ describe('RuntimeRebalanceDialog', () => {
     expect(dialog.querySelector<HTMLElement>('[data-test="rebalance-after-bar"]')!.style.width).toBe('71.4%')
     // 整周负载：方案前 100%，方案后 60%。
     expect(dialog.querySelector('[data-test="rebalance-week"]')!.textContent?.replace(/\s+/g, '')).toBe('100%60%')
+    expect(dialog.querySelector('[data-test="rebalance-peak"]')!.textContent?.replace(/\s+/g, '')).toBe('120%60%')
 
     // 去掉第二位再保存：只排第一位。
     const boxes = body.querySelectorAll<HTMLInputElement>('.el-checkbox__original')

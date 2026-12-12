@@ -239,6 +239,23 @@ const pickedCount = computed(() => selected.value.filter(r => r.changed).length)
             </template>
           </el-table-column>
           <el-table-column
+            :label="t('runtimeRebalance.peak')"
+            width="170"
+            align="right"
+          >
+            <template #default="{ row }: { row: RebalancePool }">
+              <span
+                class="nums"
+                :title="t('runtimeRebalance.peakHint')"
+                data-test="rebalance-peak"
+              >
+                {{ pct(row.peak_before) }}
+                <el-icon><Right /></el-icon>
+                <strong :class="level(row.peak_after)">{{ pct(row.peak_after) }}</strong>
+              </span>
+            </template>
+          </el-table-column>
+          <el-table-column
             :label="t('runtimeRebalance.bots')"
             width="160"
             align="center"

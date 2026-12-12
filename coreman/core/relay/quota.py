@@ -160,6 +160,7 @@ async def _write_account(
     accounts.store(account, {**state, **merged}, now)
     accounts.clear_if_recovered(account)
     await session.flush()
+    await accounts.record_reading(session, account, now)
     for peer_id in await accounts.instances_on(
         session, account.provider, account.account, among=peers
     ):

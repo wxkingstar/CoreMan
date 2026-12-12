@@ -111,6 +111,7 @@ BUSINESS_TABLES = [
     "bot_members",
     "bots",
     "relay_servers",
+    "runtime_account_readings",
     "runtime_accounts",
     "runtime_node_links",
     "auto_switch_events",
