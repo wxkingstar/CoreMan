@@ -356,19 +356,19 @@ async def report_found(
         {"key": f"workspace-copies:{relay.runtime_node_id or relay.id}"},
     )
     rows: dict[str, WorkspaceCopy] = {}
-    for row in await session.scalars(
+    for entry in await session.scalars(
         select(WorkspaceCopy)
         .where(WorkspaceCopy.relay_server_id.in_(peers))
         .order_by(WorkspaceCopy.created_at, WorkspaceCopy.id)
     ):
-        kept = rows.get(row.working_dir)
+        kept = rows.get(entry.working_dir)
         if kept is None:
-            rows[row.working_dir] = row
-        elif row.stage == "found":
-            await session.delete(row)
+            rows[entry.working_dir] = entry
+        elif entry.stage == "found":
+            await session.delete(entry)
         elif kept.stage == "found":
             await session.delete(kept)
-            rows[row.working_dir] = row
+            rows[entry.working_dir] = entry
     seen: set[str] = set()
     for item in items:
         directory, size = item["working_dir"], item.get("bytes")
