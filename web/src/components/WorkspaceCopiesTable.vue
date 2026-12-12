@@ -6,7 +6,12 @@ import { formatBytes, formatDateTime } from '@/utils/format'
 /** 员工换走之后留在节点上的旧副本。`manage` 为真时带确认与撤销（平台管理员）。 */
 defineProps<{ copies: WorkspaceCopy[]; showBot?: boolean; manage?: boolean; busy?: boolean }>()
 defineEmits<{ confirm: [WorkspaceCopy]; drop: [WorkspaceCopy] }>()
-const { t } = useI18n()
+const { t, te } = useI18n()
+/** 节点没动手的原因：有说明的给说明，没有的给原因代码。 */
+function reason(code: string) {
+  const key = 'workspaceFiles.copyReasons.' + code
+  return te(key) ? t(key) : t('workspaceFiles.copyError') + ': ' + code
+}
 </script>
 <template>
   <el-table
@@ -79,7 +84,7 @@ const { t } = useI18n()
         </template>
         <el-tooltip
           v-if="row.error_code"
-          :content="t('workspaceFiles.copyError') + ': ' + row.error_code"
+          :content="reason(row.error_code)"
         >
           <el-tag
             type="danger"

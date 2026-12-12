@@ -11,22 +11,31 @@
 - 节点自己报上来的（`found`，平台没有它的换走记录，如功能上线之前留下的）只列出来，管理员确认
   之后才按上面的期限处理。
 
-动手之前每次都现查：这份目录现在没有员工在用（同一节点同一路径）、员工不在迁移中、与员工当前
-目录不是同一份（在员工当前目录里放一个随机名文件、到旧副本里找，共享盘或路径写法不同的同一个
-目录都认得出；探测不了就不动）。节点那边再核对目录里的所有权标记。
+动手之前每次都现查：这份目录与同一节点上任何员工的目录（当前的、正在换过去的）都不重叠
+（相同、一个在另一个里面都算）、员工不在迁移中、与员工当前目录不是同一份（在员工当前目录里放
+一个随机名文件、到旧副本里找，共享盘或路径写法不同的同一个目录都认得出；探测不了就不动）。
+节点那边再核对目录本身（见 runtime_daemon/workspace.py 的 Workspace.retire）：所有权标记、是不是
+平台自己建的目录、登记之后有没有再被用过、里面有没有别的工作目录。节点答「来历不明」「之后又
+用过」的改成 `found`，等管理员确认。
+
+与换机并发：处理一条登记时一直锁着这一行；任何员工要用一份目录都先经 `reserve_workspace`，那里
+把与它重叠的登记删掉（`void`），删之前要等这把行锁。所以要么清理先做完、换机看到的是清理之后的
+目录，要么登记先没了、清理不再发生。
 全平台开关 `workspace_copy_cleanup` 设为 `off` 时只登记、不动手。
 """
 
 from __future__ import annotations
 
 import asyncio
+import posixpath
 import time
 import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.crypto import Cipher
@@ -49,6 +58,18 @@ _clock = time.monotonic
 BUSY_DELAY = timedelta(hours=1)
 BACKOFF_MAX = timedelta(hours=24)
 MOVING = frozenset({"migrating", "initializing", "busy"})
+# 节点答这些原因时不再自动处理，改成 `found` 等管理员确认。
+HELD = frozenset({"unverified", "used_since"})
+# 换机要用的目录上正有一条登记在清理：等这么久，等不到就让换机稍后再试。
+VOID_WAIT = "15s"
+LOCK_NOT_AVAILABLE = "55P03"
+
+
+def overlaps(one: str, other: str) -> bool:
+    """两个路径是同一个目录，或一个在另一个里面。不分大小写（节点的文件系统可能不区分），
+    宁可多认。"""
+    a, b = (posixpath.normpath(item).casefold().rstrip("/") for item in (one, other))
+    return a == b or a.startswith(b + "/") or b.startswith(a + "/")
 
 
 async def enabled(session: AsyncSession) -> bool:
@@ -102,44 +123,58 @@ async def register(
     )
 
 
-async def arrived(session: AsyncSession, *, relay: RelayServer, working_dir: str) -> None:
-    """员工换到了这份目录：它不再是旧副本，登记作废。调用方提交。"""
-    await session.execute(
-        delete(WorkspaceCopy).where(
-            WorkspaceCopy.relay_server_id.in_(await node_relays(session, relay)),
-            WorkspaceCopy.working_dir == working_dir,
+async def void(session: AsyncSession, relay_ids: list[uuid.UUID], working_dir: str) -> None:
+    """有员工要用这份目录（或与它重叠的目录）：这台节点上与它重叠的登记作废。调用方提交。
+
+    正在清理的那一条锁着行：等它做完；等不到（`VOID_WAIT`）报 409，让调用方稍后再试。"""
+    rows = await session.execute(
+        select(WorkspaceCopy.id, WorkspaceCopy.working_dir).where(
+            WorkspaceCopy.relay_server_id.in_(relay_ids)
         )
     )
+    found = [row_id for row_id, path in rows if overlaps(path, working_dir)]
+    if not found:
+        return
+    try:
+        async with session.begin_nested():
+            await session.execute(text(f"SET LOCAL lock_timeout = '{VOID_WAIT}'"))
+            await session.execute(delete(WorkspaceCopy).where(WorkspaceCopy.id.in_(found)))
+            await session.execute(text("SET LOCAL lock_timeout TO DEFAULT"))
+    except DBAPIError as exc:
+        if getattr(exc.orig, "sqlstate", None) != LOCK_NOT_AVAILABLE:
+            raise
+        raise ApiError(409, 409, "这个目录里的旧副本正在清理，请稍后再试") from exc
+
+
+async def arrived(session: AsyncSession, *, relay: RelayServer, working_dir: str) -> None:
+    """员工换到了这份目录：它不再是旧副本，登记作废。调用方提交。"""
+    await void(session, await node_relays(session, relay), working_dir)
 
 
 async def occupied(session: AsyncSession, relay: RelayServer, working_dir: str) -> bool:
-    """这份目录现在是某个员工的工作目录（同一节点同一路径）。"""
-    found = await session.scalar(
-        select(Bot.id)
-        .where(
-            Bot.working_dir == working_dir,
-            Bot.relay_server_id.in_(await node_relays(session, relay)),
-        )
-        .limit(1)
+    """这份目录与同一节点上某个员工的目录重叠：当前的工作目录，或正在换过去的目标目录。"""
+    peers = await node_relays(session, relay)
+    rows = await session.execute(
+        select(
+            Bot.relay_server_id,
+            Bot.working_dir,
+            Bot.workspace_target_relay_id,
+            Bot.workspace_target_dir,
+        ).where(or_(Bot.relay_server_id.in_(peers), Bot.workspace_target_relay_id.in_(peers)))
     )
-    return found is not None
+    for current, directory, target, target_dir in rows:
+        if current in peers and directory and overlaps(directory, working_dir):
+            return True
+        if target in peers and target_dir and overlaps(target_dir, working_dir):
+            return True
+    return False
 
 
-async def _moving(session: AsyncSession, bot: Bot, relay: RelayServer, working_dir: str) -> bool:
-    """员工正在迁移或预同步，或者有员工正往这份目录里换：等它做完再说。"""
+def _moving(bot: Bot) -> bool:
+    """员工正在迁移或预同步：等它做完再说。"""
     from coreman.core.bots import workspace_delta
 
-    if bot.workspace_state in MOVING or workspace_delta.presync_in_flight(bot):
-        return True
-    found = await session.scalar(
-        select(Bot.id)
-        .where(
-            Bot.workspace_target_dir == working_dir,
-            Bot.workspace_target_relay_id.in_(await node_relays(session, relay)),
-        )
-        .limit(1)
-    )
-    return found is not None
+    return bot.workspace_state in MOVING or workspace_delta.presync_in_flight(bot)
 
 
 def _backoff(attempts: int) -> timedelta:
@@ -171,7 +206,7 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
     if await occupied(session, relay, row.working_dir):
         await session.delete(row)
         return "dropped"
-    if await _moving(session, bot, relay, row.working_dir):
+    if _moving(bot):
         row.next_attempt_at = now + BUSY_DELAY
         return "waiting"
     stage = "remove" if row.left_at + REMOVE_AFTER <= now else "slim"
@@ -200,7 +235,18 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
                 # （链接、大小写）的同一个目录。
                 await session.delete(row)
                 return "dropped"
-            result = await call_agent(relay, cipher, "workspace-retire", {**where, "stage": stage})
+            result = await call_agent(
+                relay,
+                cipher,
+                "workspace-retire",
+                {
+                    **where,
+                    "stage": stage,
+                    "left_at": row.left_at.timestamp(),
+                    # 管理员确认过的：节点不再要求目录是平台自己建的。
+                    "confirmed": row.source == "manual",
+                },
+            )
     except (AgentError, ApiError, TimeoutError) as exc:
         return _retry(row, getattr(exc, "code", None) or type(exc).__name__, now)
     if not isinstance(result, dict) or not isinstance(result.get("done"), bool):
@@ -219,6 +265,14 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
         log.warning("workspace_copy_not_owned", copy=str(row.id))
         await session.delete(row)
         return "dropped"
+    if reason in HELD:
+        # 不是平台自己建的目录（接管来的、升级前建的），或登记之后又被用过：留给管理员确认。
+        log.info("workspace_copy_held", copy=str(row.id), reason=reason)
+        row.stage, row.attempts, row.error_code = "found", 0, reason
+        if reason == "used_since":
+            # 登记的离开时间不作数了；确认时从确认那一刻算。
+            row.left_at = None
+        return "held"
     return _retry(row, reason if isinstance(reason, str) and reason else "bad_node_answer", now)
 
 
@@ -367,8 +421,11 @@ async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> lis
 
 
 def confirm(row: WorkspaceCopy, *, left_at: datetime, now: datetime) -> None:
-    """管理员确认一条 `found`（或改已登记的离开时间）：从 `left_at` 起按期限处理。调用方提交。"""
+    """管理员确认一条 `found`（或改已登记的离开时间）：从 `left_at` 起按期限处理。调用方提交。
+
+    确认过的记成 `manual`：节点不再要求目录是平台自己建的（见 Workspace.retire）。"""
     row.stage = "full" if row.stage == "found" else row.stage
+    row.source = "manual"
     row.left_at = left_at
     row.attempts, row.error_code = 0, None
     after = REMOVE_AFTER if row.stage == "slim" else SLIM_AFTER

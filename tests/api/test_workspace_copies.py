@@ -10,14 +10,14 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.bots import stale_copies, workspace_transfer
-from coreman.core.db.models import RuntimeNode, Setting, User, WorkspaceCopy
+from coreman.core.db.models import Bot, RuntimeNode, Setting, User, WorkspaceCopy
 from coreman.core.db.session import make_session_factory
 from coreman.core.knowledge import memory_transfer
 from coreman.core.relay import agent_client
 from coreman.core.timeutils import utcnow
 from runtime_daemon import retire
 from runtime_daemon.agent import Agent, OperationError
-from tests.api.conftest import login_existing
+from tests.api.conftest import login_as, login_existing
 from tests.fakes.runtime_node import add_node_relay
 from tests.integration.worker_helpers import seed_bot
 
@@ -329,3 +329,112 @@ async def test_found_copies_disappear_when_the_node_stops_reporting_them(db_sess
     await stale_copies.report_found(db_session, stage.old, [])
     await db_session.commit()
     assert await copies(db_session) == []
+
+
+async def test_a_directory_overlapping_an_employee_directory_is_never_touched(
+    client, db_session, db_engine, stage
+):
+    """别的员工的工作目录建在旧副本里面（或旧副本在它里面）：登记作废，什么都不动。"""
+    await switch(client, db_session, stage, stage.target)
+    other = Bot(
+        bot_key="other",
+        platform="wecom",
+        name="other",
+        created_by=stage.bot.created_by,
+        relay_server_id=stage.old.id,
+        working_dir=str(stage.source_dir / "sub"),
+        credentials_enc="",
+        model=stage.bot.model,
+    )
+    db_session.add(other)
+    await db_session.commit()
+    (stage.source_dir / "sub").mkdir()
+    (stage.source_dir / "sub" / "work.txt").write_text("in use")
+    stage.calls.clear()
+    await tick(db_engine, stage, timedelta(days=40))
+    assert (stage.old.id, "workspace-retire") not in stage.calls
+    assert (stage.source_dir / "sub" / "work.txt").exists()
+    assert await copies(db_session) == []
+
+
+async def test_reserving_a_directory_voids_the_copies_it_overlaps(client, db_session, stage):
+    from coreman.core.bots.workspace import reserve_workspace
+
+    await switch(client, db_session, stage, stage.target)
+    assert len(await copies(db_session)) == 1
+    await reserve_workspace(db_session, stage.old.id, str(stage.source_dir / "inside"))
+    await db_session.commit()
+    assert await copies(db_session) == []
+
+
+async def test_reserving_waits_for_a_cleanup_in_flight(
+    client, db_session, db_engine, stage, monkeypatch
+):
+    """正在清理的登记锁着行：这时要用这份目录的换机等不到就报 409，不会和清理交错。"""
+    from coreman.core.bots.workspace import reserve_workspace
+    from coreman.core.errors import ApiError
+
+    await switch(client, db_session, stage, stage.target)
+    (row,) = await copies(db_session)
+    monkeypatch.setattr(stale_copies, "VOID_WAIT", "200ms")
+    async with make_session_factory(db_engine)() as holder:
+        await holder.scalar(
+            select(WorkspaceCopy).where(WorkspaceCopy.id == row.id).with_for_update()
+        )
+        with pytest.raises(ApiError) as raised:
+            await reserve_workspace(db_session, stage.old.id, str(stage.source_dir))
+        assert raised.value.status_code == 409
+        await holder.rollback()
+    await db_session.rollback()
+    assert len(await copies(db_session)) == 1
+
+
+@pytest.mark.parametrize("origin", [None, "adopted"])
+async def test_directories_the_platform_did_not_create_wait_for_a_confirmation(
+    client, db_session, db_engine, stage, origin
+):
+    """接管来的现成目录、升级前建的目录：节点不动，登记改成待确认；管理员确认之后才清。"""
+    import json
+
+    marker = stage.source_dir / ".coreman-workspace.json"
+    data = {k: v for k, v in json.loads(marker.read_text()).items() if k != "origin"}
+    marker.write_text(json.dumps({**data, **({"origin": origin} if origin else {})}))
+    await switch(client, db_session, stage, stage.target)
+
+    await tick(db_engine, stage, timedelta(days=8))
+
+    (row,) = await copies(db_session)
+    assert (row.stage, row.error_code) == ("found", "unverified")
+    assert (stage.source_dir / "notes.txt").exists()
+    # 待确认的不再自动处理。
+    stage.calls.clear()
+    await tick(db_engine, stage, timedelta(days=40))
+    assert stage.calls == []
+
+    await login_as(client, db_session, role="platform_admin")
+    confirmed = await client.post(f"/api/admin/workspace-copies/{row.id}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    counts = await tick(db_engine, stage, timedelta(days=8))
+    assert counts["slimmed"] == 1
+    assert not (stage.source_dir / "notes.txt").exists()
+    assert (stage.source_dir / ".env").exists()
+
+
+async def test_a_copy_used_after_the_recorded_leave_waits_for_a_confirmation(
+    client, db_session, db_engine, stage
+):
+    """登记之后目录又被对话用过（员工经别的路径写法回来过）：不动，改成待确认、离开时间作废。"""
+    from runtime_daemon import workspace as node_workspace
+
+    await switch(client, db_session, stage, stage.target)
+    (row,) = await copies(db_session)
+    row.left_at = utcnow() - timedelta(days=9)
+    row.next_attempt_at = utcnow()
+    await db_session.commit()
+    node_workspace.touch_marker(stage.source_dir)
+
+    await tick(db_engine, stage, timedelta(seconds=1))
+
+    (row,) = await copies(db_session)
+    assert (row.stage, row.error_code, row.left_at) == ("found", "used_since", None)
+    assert (stage.source_dir / "notes.txt").exists()

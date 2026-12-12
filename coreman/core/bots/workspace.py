@@ -6,6 +6,7 @@ from pathlib import PurePosixPath
 from sqlalchemy import or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.bots import stale_copies
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
 
@@ -62,3 +63,5 @@ async def reserve_workspace(
             other_path = PurePosixPath(occupied)
             if path.is_relative_to(other_path) or other_path.is_relative_to(path):
                 raise ApiError(409, 409, "工作目录与另一位 AI 员工的目录重叠")
+    # 这份目录要有人用了：与它重叠的旧副本登记作废，正在清理的等它做完（见 stale_copies）。
+    await stale_copies.void(session, peers, directory)

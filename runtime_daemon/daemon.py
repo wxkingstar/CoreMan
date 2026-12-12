@@ -72,7 +72,7 @@ from runtime_daemon.seats import (
 from runtime_daemon.state_mirror import PROVIDERS as MIRROR_PROVIDERS
 from runtime_daemon.state_mirror import MirrorQueue
 from runtime_daemon.tls import build_trust_bundle, client_context
-from runtime_daemon.workspace import MARKER, TRASH_DIR, TRASH_ENTRY_NAME, reserved
+from runtime_daemon.workspace import MARKER, TRASH_DIR, TRASH_ENTRY_NAME, reserved, touch_marker
 
 LOG = logging.getLogger("coreman-runtime")
 CHUNK_SIZE = 48 * 1024
@@ -1733,6 +1733,8 @@ class Daemon:
                     ),
                 )
                 await asyncio.shield(prepare)
+            if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
+                touch_marker(data["working_dir"])
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 try:

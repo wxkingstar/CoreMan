@@ -26,10 +26,9 @@ def agent(tmp_path):
     )
 
 
-def call(agent, stage, **kw):
-    return agent.dispatch(
-        {"type": "workspace-retire", "working_dir": "one", "bot_id": "b1", "stage": stage, **kw}
-    )
+def call(agent, stage, working_dir="one", **kw):
+    payload = {"working_dir": working_dir, "bot_id": "b1", "stage": stage, "left_at": time.time()}
+    return agent.dispatch({"type": "workspace-retire", **payload, **kw})
 
 
 def git(repo, *args):
@@ -57,8 +56,9 @@ def make_repo(repo):
     git(repo, "commit", "-q", "-m", "init")
 
 
-def mark(directory, bot="b1", **extra):
-    (directory / workspace.MARKER).write_text(json.dumps({"bot_id": bot, **extra}))
+def mark(directory, bot="b1", origin="platform", **extra):
+    data = {"bot_id": bot, "origin": origin, **extra}
+    (directory / workspace.MARKER).write_text(json.dumps({k: v for k, v in data.items() if v}))
 
 
 def settle(agent, seconds=5.0):
@@ -235,3 +235,133 @@ def test_assistant_only_instances_refuse(agent):
 
 def test_ping_reports_the_capability(agent):
     assert agent.dispatch({"type": "ping"})["workspace_retire"] == 1
+
+
+def init(agent, working_dir="one"):
+    agent.dispatch({"type": "workspace-init", "working_dir": working_dir, "bot_id": "b1"})
+    return json.loads((agent.root / working_dir / workspace.MARKER).read_text())
+
+
+def test_the_marker_records_where_the_directory_came_from(agent):
+    # 平台在空位置上新建的。
+    assert init(agent)["origin"] == "platform"
+    # 再初始化一次沿用原来的。
+    assert init(agent)["origin"] == "platform"
+    # 接管一个已有内容、没有标记的目录。
+    write(agent.root / "theirs" / "data.db")
+    assert init(agent, "theirs")["origin"] == "adopted"
+    assert init(agent, "theirs")["origin"] == "adopted"
+    # 升级前建的目录（标记里没有这一项）不补。
+    legacy = agent.root / "legacy"
+    legacy.mkdir()
+    mark(legacy, origin=None)
+    assert "origin" not in init(agent, "legacy")
+
+
+@pytest.mark.parametrize("stage", ["slim", "remove"])
+@pytest.mark.parametrize("origin", [None, "adopted"])
+def test_directories_the_platform_did_not_create_need_a_confirmation(agent, stage, origin):
+    """接管来的、升级前建的目录：里面可能有平台不知道的人或程序在用，管理员确认过才动。"""
+    one = agent.root / "one"
+    write(one / "data.db")
+    mark(one, origin=origin)
+    assert call(agent, stage) == {"success": True, "done": False, "reason": "unverified"}
+    assert (one / "data.db").exists()
+    assert call(agent, stage, confirmed=True)["done"] is True
+    assert not (one / "data.db").exists()
+
+
+@pytest.mark.parametrize("stage", ["slim", "remove"])
+def test_a_directory_used_after_the_recorded_leave_is_left_alone(agent, stage):
+    """员工回来过（每轮对话刷新标记的修改时间）：之后写的内容没有随换机复制走。"""
+    one = agent.root / "one"
+    write(one / "later.txt")
+    mark(one)
+    old = time.time() - 30 * 86400
+    os.utime(one / workspace.MARKER, (old, old))
+    assert call(agent, stage, left_at=old - 60)["done"] is True or stage == "slim"
+    if stage == "remove":
+        return
+    write(one / "later.txt")
+    workspace.touch_marker(one)
+    answer = call(agent, stage, left_at=old, confirmed=True)
+    assert answer == {"success": True, "done": False, "reason": "used_since"}
+    assert (one / "later.txt").exists()
+
+
+def test_remove_refuses_a_directory_used_after_the_recorded_leave(agent):
+    one = agent.root / "one"
+    write(one / "later.txt")
+    mark(one)
+    answer = call(agent, "remove", left_at=time.time() - 2 * retire.USED_SLACK, confirmed=True)
+    assert answer == {"success": True, "done": False, "reason": "used_since"}
+    assert (one / "later.txt").exists()
+
+
+@pytest.mark.parametrize("stage", ["slim", "remove"])
+def test_a_directory_holding_another_workspace_is_left_alone(agent, stage):
+    one = agent.root / "one"
+    write(one / "notes.txt")
+    mark(one)
+    write(one / "sub" / "deep" / "work.txt")
+    mark(one / "sub" / "deep", bot="b2")
+    assert call(agent, stage) == {"success": True, "done": False, "reason": "nested_workspace"}
+    assert (one / "sub" / "deep" / "work.txt").exists() and (one / "notes.txt").exists()
+
+
+@pytest.mark.parametrize("stage", ["slim", "remove"])
+def test_a_directory_inside_another_workspace_is_left_alone(agent, stage):
+    outer = agent.root / "outer"
+    write(outer / "inner" / "notes.txt")
+    mark(outer, bot="b2")
+    mark(outer / "inner")
+    answer = call(agent, stage, working_dir="outer/inner")
+    assert answer == {"success": True, "done": False, "reason": "nested_workspace"}
+    assert (outer / "inner" / "notes.txt").exists()
+
+
+def test_slim_keeps_credential_named_directories_and_nested_repositories(agent):
+    """名字像凭据的目录换机不带（整个被排除），嵌得深的仓库不随主仓库的 `.git` 走：都留下。"""
+    one = agent.root / "one"
+    make_repo(one)
+    mark(one)
+    write(one / ".envs" / ".production" / ".django", "SECRET=1\n")
+    write(one / "certs.key" / "server", "key\n")
+    write(one / "vendor" / "a" / "b" / "tool" / ".git" / "HEAD", "ref: refs/heads/main\n")
+    write(one / "vendor" / "a" / "b" / "tool" / "main.go")
+
+    assert call(agent, "slim")["done"] is True
+
+    assert (one / ".envs" / ".production" / ".django").is_file()
+    assert (one / "certs.key" / "server").is_file()
+    assert (one / "vendor" / "a" / "b" / "tool" / ".git" / "HEAD").is_file()
+    assert not (one / "vendor" / "a" / "b" / "tool" / "main.go").exists()
+
+
+def test_tracked_paths_are_matched_whatever_their_spelling_on_disk(agent, tmp_path):
+    """不区分大小写的盘上，索引里的写法和盘上的可以不一样：照样认作被跟踪的。"""
+    one = agent.root / "one"
+    git_dir = one / ".git"
+    write(git_dir / "HEAD", "ref: refs/heads/main\n")
+    write(one / "docs" / "Guide.md")
+    write(one / "docs" / "scratch.txt")
+    keep = retire.keep_paths(one, lambda repo: {("Docs", "guide.md")})
+    garbage = tmp_path / "garbage"
+    garbage.mkdir()
+    assert retire.strip(one, keep, garbage) == 1
+    assert (one / "docs" / "Guide.md").exists() and not (one / "docs" / "scratch.txt").exists()
+
+
+def test_a_mounted_file_system_inside_stops_everything(agent, monkeypatch):
+    one = agent.root / "one"
+    write(one / "mnt" / "share.txt")
+    real = os.lstat(one)
+    monkeypatch.setattr(
+        retire.os, "lstat", lambda _path: os.stat_result((*real[:2], -1, *real[3:]))
+    )
+    with pytest.raises(retire.Mounted):
+        retire.scan(one)
+
+
+def test_the_retired_directory_cannot_be_a_working_directory(agent):
+    assert workspace.reserved(agent.root, f"{retire.RETIRED_DIR}/{'0' * 32}")

@@ -5,8 +5,9 @@
 按名字像凭据的文件（`.env` 等）和凭据目录。
 
 - 瘦身（`slim`）：只留所有权标记、工作目录（或多仓库工作区里各仓库）的 `.git` 与被 Git 跟踪的
-  文件、按名字像凭据的文件、凭据目录；其余——会话 worktree、依赖目录、缓存、临时文件、交付物、
-  任务临时克隆——全部移走。留下的是一份干净的检出，员工换回来时照样能当增量同步的基准。
+  文件、别处嵌着的仓库（临时位置的除外）的 `.git`、按名字像凭据的文件和目录、凭据目录；其余——
+  会话 worktree、依赖目录、缓存、临时文件、交付物、任务临时克隆——全部移走。留下的是一份干净的
+  检出，员工换回来时照样能当增量同步的基准。
 - 删除（`remove`）：整个目录移走。
 
 移走 = 改名进工作目录根下的 `.coreman-retired/<随机名>`（同一文件系统，一步完成），再在后台线程里
@@ -23,12 +24,14 @@ import secrets
 import subprocess
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
-from . import worktree
+from . import housekeeping, worktree
 from .workspace import (
     DEPENDENCY_NAMES,
     MARKER,
+    RETIRED_DIR,
     TRASH_ENTRY_BYTES,
     TRASH_ENTRY_NAME,
     private_dir,
@@ -37,7 +40,6 @@ from .workspace import (
 
 LOG = logging.getLogger("coreman-runtime")
 
-RETIRED_DIR = ".coreman-retired"
 # 不随换机走的凭据目录（workspace.EXCLUDED 里的）：整个留下，不往里看。
 CREDENTIAL_DIRS = frozenset({".ssh", ".aws", ".config", ".codex"})
 # 找凭据文件时不进的目录：依赖与缓存（能重装）、Git 元数据。`.coreman-` 开头的平台目录也不进
@@ -47,8 +49,27 @@ WALK_LIMIT = 500_000
 WALK_SECONDS = 120.0
 
 
+# 标记的修改时间比登记的离开时间晚出这么多，才算「离开之后又用过」：留给两边时钟的偏差和
+# 换走那一刻前后的收尾操作。
+USED_SLACK = 3600
+
+
 class TooLarge(Exception):
     """要留的内容在限额内列不全。"""
+
+
+class Nested(Exception):
+    """目录里面还有别的工作目录（带所有权标记）。"""
+
+
+class Mounted(Exception):
+    """目录里面挂着别的文件系统。"""
+
+
+def key(path: tuple[str, ...]) -> tuple[str, ...]:
+    """比对路径用的写法：不分大小写、统一 Unicode 组合形式。Git 索引里的写法和盘上的可以不一样
+    （不区分大小写的文件系统、macOS 的文件名规范化）；宁可多留，不按字面比。"""
+    return tuple(unicodedata.normalize("NFC", part).casefold() for part in path)
 
 
 def tracked(repo: Path) -> set[tuple[str, ...]]:
@@ -75,14 +96,12 @@ def tracked(repo: Path) -> set[tuple[str, ...]]:
     return {tuple(os.fsdecode(name).split("/")) for name in out.split(b"\0") if name}
 
 
-def keep_paths(root: Path, list_tracked, clock=time.monotonic) -> set[tuple[str, ...]]:
-    """瘦身时要留下的路径（相对工作目录的分段）。`list_tracked(仓库)` 给出被跟踪的路径。"""
-    keep: set[tuple[str, ...]] = {(MARKER,)}
-    repos = [root] if worktree.is_repo(root) else worktree.nested_repos(root)
-    for repo in repos:
-        base = repo.relative_to(root).parts
-        keep.add((*base, ".git"))
-        keep.update((*base, *name) for name in list_tracked(repo))
+def scan(root: Path, clock=time.monotonic) -> set[tuple[str, ...]]:
+    """走一遍目录（不进依赖、缓存、`.git`、`.coreman-` 开头的平台目录），返回按名字就要留的条目：
+    凭据目录、名字像凭据的文件和目录、不在临时位置的 `.git`。里面有别的工作目录抛 Nested，
+    挂着别的文件系统抛 Mounted，限额内走不完抛 TooLarge：这些情况整个目录都不动。"""
+    device = os.lstat(root).st_dev
+    keep: set[tuple[str, ...]] = set()
     started, seen = clock(), 0
     stack: list[tuple[str, ...]] = [()]
     while stack:
@@ -94,17 +113,42 @@ def keep_paths(root: Path, list_tracked, clock=time.monotonic) -> set[tuple[str,
                     raise TooLarge
                 path = (*rel, entry.name)
                 if entry.is_dir(follow_symlinks=False):
-                    if entry.name in CREDENTIAL_DIRS:
+                    if entry.stat(follow_symlinks=False).st_dev != device:
+                        raise Mounted
+                    if entry.name == ".git":
+                        # 临时位置里的克隆（一个任务一份）不留：内容都随换机走了，能重新克隆的
+                        # 平时闲置几天也是整个删。
+                        if not housekeeping.scratch(rel):
+                            keep.add(path)
+                    elif entry.name in CREDENTIAL_DIRS or secret_name(entry.name):
                         keep.add(path)
                     elif entry.name not in PRUNED and not entry.name.startswith(".coreman-"):
                         stack.append(path)
-                elif secret_name(entry.name):
+                elif entry.name == MARKER:
+                    if rel:
+                        raise Nested
+                elif entry.name == ".git" or secret_name(entry.name):
                     keep.add(path)
     return keep
 
 
+def keep_paths(
+    root: Path, list_tracked, kept: set[tuple[str, ...]] | None = None
+) -> set[tuple[str, ...]]:
+    """瘦身时要留下的路径（相对工作目录的分段，按 key 的写法）。`list_tracked(仓库)` 给出被跟踪的
+    路径，`kept` 是 scan 的结果（没给就现走一遍）。"""
+    keep: set[tuple[str, ...]] = {(MARKER,), *(scan(root) if kept is None else kept)}
+    repos = [root] if worktree.is_repo(root) else worktree.nested_repos(root)
+    for repo in repos:
+        base = repo.relative_to(root).parts
+        keep.add((*base, ".git"))
+        keep.update((*base, *name) for name in list_tracked(repo))
+    return {key(path) for path in keep}
+
+
 def strip(root: Path, keep: set[tuple[str, ...]], garbage: Path) -> int:
-    """把不在 `keep` 里的条目改名进 `garbage`，返回移走的条目数。只进含有要留内容的目录。"""
+    """把不在 `keep`（keep_paths 的结果）里的条目改名进 `garbage`，返回移走的条目数。只进含有要留
+    内容的目录。"""
     parents = {path[:i] for path in keep for i in range(1, len(path))}
     moved, failed = 0, 0
     stack: list[tuple[str, ...]] = [()]
@@ -114,9 +158,10 @@ def strip(root: Path, keep: set[tuple[str, ...]], garbage: Path) -> int:
             found = list(entries)
         for entry in found:
             path = (*rel, entry.name)
-            if path in keep:
+            name = key(path)
+            if name in keep:
                 continue
-            if path in parents and entry.is_dir(follow_symlinks=False):
+            if name in parents and entry.is_dir(follow_symlinks=False):
                 stack.append(path)
                 continue
             try:
