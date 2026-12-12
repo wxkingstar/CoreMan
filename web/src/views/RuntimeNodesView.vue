@@ -19,6 +19,7 @@ import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
 import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
 import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
+import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
@@ -36,6 +37,8 @@ const evacuateNodeId = ref('')
 const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeId.value))
 /** 按剩余额度重新分配运行时的对话框（平台管理员与 AI 委员会）。 */
 const rebalanceOpen = ref(false)
+const usageOpen = ref(false)
+const isPlatformAdmin = computed(() => auth.user?.role === 'platform_admin')
 const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
 /** 点「员工数」打开的绑定员工与用量弹框。 */
 const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
@@ -277,6 +280,13 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           @click="rebalanceOpen = true"
         >
           {{ t('runtimeRebalance.action') }}
+        </el-button>
+        <el-button
+          v-if="isPlatformAdmin"
+          data-test="workspace-usage"
+          @click="usageOpen = true"
+        >
+          {{ t('workspaceFiles.fleetAction') }}
         </el-button>
         <el-button
           type="primary"
@@ -687,6 +697,10 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
       :visible="!!seatNode"
       @update:visible="seatNodeId = $event ? seatNodeId : ''"
       @changed="refresh(true)"
+    />
+    <WorkspaceUsageDialog
+      v-if="usageOpen"
+      v-model:visible="usageOpen"
     />
     <RuntimeRebalanceDialog
       v-if="rebalanceOpen"

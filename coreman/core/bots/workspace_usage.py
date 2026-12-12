@@ -19,6 +19,8 @@ from coreman.core.bots.workspace_env import DIRECT_MAX_TOTAL
 from coreman.core.bots.workspace_transfer import DIRECT_MAX_FILES, MAX_FILES, MAX_TOTAL
 from coreman.core.db.models import Bot, RelayServer, WorkspaceUsage
 
+# 目录所在的盘剩余低于这个比例就告警。
+DISK_FREE_RATIO = 0.1
 # 离上限还有这么多就先提醒。
 NEAR = 0.8
 LIMITS = {
@@ -89,6 +91,28 @@ def warnings(usage: dict[str, Any]) -> list[str]:
     if usage.get("partial"):
         found.append("partial")
     return found
+
+
+async def alarms(session: AsyncSession) -> dict[str, bool]:
+    """给平台告警用：有没有员工的当前目录超过了换机上限、有没有节点的盘快满了。"""
+    oversize = low_disk = False
+    rows = await session.scalars(
+        select(WorkspaceUsage.usage)
+        .join(Bot, Bot.id == WorkspaceUsage.bot_id)
+        .where(
+            Bot.enabled,
+            Bot.working_dir == WorkspaceUsage.working_dir,
+            Bot.relay_server_id == WorkspaceUsage.relay_server_id,
+        )
+    )
+    for usage in rows:
+        found = warnings(usage)
+        oversize = oversize or "over_relay" in found or "over_direct" in found
+        disk = usage.get("disk") or {}
+        total, free = disk.get("total"), disk.get("free")
+        if total and free is not None and free / total < DISK_FREE_RATIO:
+            low_disk = True
+    return {"oversize": oversize, "low_disk": low_disk}
 
 
 def view(row: WorkspaceUsage) -> dict[str, Any]:

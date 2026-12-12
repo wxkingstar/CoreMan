@@ -431,6 +431,14 @@ MESSAGES: dict[str, dict[str, str]] = {
             "自动换运行时没有成功：候选都没换成，消息在排队等待。"
             "用 coreman bots auto-switch-log --outcome failed 查看原因。"
         ),
+        "alert_workspace_oversize": (
+            "有 AI 员工的工作目录超过了换运行时的上限，额度用完时可能换不动。"
+            "用 coreman runtimes workspace-usage 查看是哪几位、大在哪里。"
+        ),
+        "alert_workspace_disk": (
+            "有运行时节点的磁盘剩余不足 10%。用 coreman runtimes workspace-usage 和 "
+            "coreman runtimes workspace-copies 查看占用与可清理的旧副本。"
+        ),
         "alert_wecom_provision": (
             "扫码创建企业微信机器人的接口返回了无法识别的结构，可能已经改版。"
             "可在平台设置中关闭扫码创建，改为手动填写 Bot ID 与 Secret。"
@@ -976,6 +984,16 @@ MESSAGES: dict[str, dict[str, str]] = {
             "ランタイムの自動切り替えに失敗しました。候補はいずれも切り替えられず、"
             "メッセージが待機しています。"
             "coreman bots auto-switch-log --outcome failed で原因を確認してください。"
+        ),
+        "alert_workspace_oversize": (
+            "作業ディレクトリがランタイム切り替えの上限を超えている AI 社員がいます。"
+            "利用枠が尽きたときに切り替えられない可能性があります。"
+            "coreman runtimes workspace-usage で対象と内訳を確認してください。"
+        ),
+        "alert_workspace_disk": (
+            "ディスクの空きが 10% を下回っているランタイムノードがあります。"
+            "coreman runtimes workspace-usage と coreman runtimes workspace-copies で"
+            "使用量と整理できる古いコピーを確認してください。"
         ),
         "alert_wecom_provision": (
             "WeCom ボットの QR 作成 API が想定外の応答を返しました。"

@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { workspace, type WorkspaceInfo, type WorkspaceEntry, type WorkspaceFile, type GitStatus, type GitDiff, type WorkspaceArchive } from '@/api/workspace'
+import { workspace, type WorkspaceInfo, type WorkspaceEntry, type WorkspaceFile, type GitStatus, type GitDiff, type WorkspaceArchive, type BotWorkspaceUsage } from '@/api/workspace'
+import WorkspaceCopiesTable from '@/components/WorkspaceCopiesTable.vue'
 import { formatBytes, formatDateTime } from '@/utils/format'
 import { ApiError } from '@/api/client'
 import { errorMessage } from '@/utils/errors'
@@ -11,6 +12,8 @@ const emit = defineEmits<{ 'update:visible': [boolean] }>()
 const { t } = useI18n()
 const info = ref<WorkspaceInfo>(); const entries = ref<WorkspaceEntry[]>([]); const folder = ref(''); const path = ref(''); const file = ref<WorkspaceFile>(); const draft = ref(''); const original = ref(''); const busy = ref(false); const error = ref(''); const conflict = ref(false); const truncated = ref(false)
 const tab = ref('files'); const archives = ref<WorkspaceArchive[]>(); const git = ref<GitStatus>(); const diff = ref<GitDiff>(); const imageUrl = ref('')
+const usage = ref<BotWorkspaceUsage>()
+const usageParts = ['git', 'worktrees', 'deps', 'caches', 'tmp', 'other']
 const dirty = computed(() => draft.value !== original.value)
 let timer: ReturnType<typeof setInterval> | undefined
 async function perform(action: () => Promise<void>) { busy.value = true; error.value = ''; try { await action() } catch (e) { error.value = errorMessage(e) } finally { busy.value = false } }
@@ -58,10 +61,11 @@ const statusText: Record<string, string> = { untracked: 'workspaceFiles.gitUntra
 function lineClass(line: string) { return line.startsWith('+++') || line.startsWith('---') ? 'diff-meta' : line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : line.startsWith('@@') ? 'diff-hunk' : '' }
 async function initialize() { await perform(async () => { await workspace.initialize(props.botId); await status(); await browse('') }) }
 async function loadArchives() { await perform(async () => { archives.value = (await workspace.archives(props.botId)).items }) }
-watch(tab, value => { if (value === 'git') void gitStatus(); if (value === 'archives') void loadArchives() })
+async function loadUsage() { await perform(async () => { usage.value = await workspace.usage(props.botId) }) }
+watch(tab, value => { if (value === 'git') void gitStatus(); if (value === 'archives') void loadArchives(); if (value === 'usage') void loadUsage() })
 watch(() => props.visible, value => { clearInterval(timer); if (value) { void load(); timer = setInterval(() => { void status().catch(() => {}) }, 3000) } }, { immediate: true })
 onBeforeUnmount(() => { clearInterval(timer); revoke() })
-defineExpose({ openFile, draft, save, openDiff, loadArchives })
+defineExpose({ openFile, draft, save, openDiff, loadArchives, loadUsage })
 </script>
 <template>
   <el-drawer
@@ -315,6 +319,98 @@ defineExpose({ openFile, draft, save, openDiff, loadArchives })
             :description="t('workspaceFiles.archivesEmpty')"
           />
         </el-tab-pane>
+        <el-tab-pane
+          :label="t('workspaceFiles.usage')"
+          name="usage"
+        >
+          <div class="file-toolbar">
+            <el-button
+              :disabled="busy"
+              @click="loadUsage"
+            >
+              {{ t('workspaceFiles.refresh') }}
+            </el-button>
+          </div>
+          <p class="archive-hint">
+            {{ t('workspaceFiles.usageHint') }}
+          </p>
+          <template v-if="usage?.usage">
+            <el-alert
+              v-for="code in usage.usage.warnings"
+              :key="code"
+              :title="t('workspaceFiles.usageWarnings.' + code)"
+              :type="code.startsWith('over') ? 'error' : 'warning'"
+              :closable="false"
+              class="usage-warning"
+              data-test="usage-warning"
+            />
+            <dl class="git-summary">
+              <dt>{{ t('workspaceFiles.usageMeasuredAt') }}</dt><dd>{{ formatDateTime(usage.usage.measured_at) }}</dd>
+              <dt>{{ t('workspaceFiles.usageTotal') }}</dt><dd>{{ formatBytes(usage.usage.usage.bytes) }} · {{ usage.usage.usage.files }}</dd>
+              <dt>{{ t('workspaceFiles.usageTransfer') }}</dt><dd>
+                {{ t('workspaceFiles.usageTransferValue', { files: usage.usage.usage.transfer_files, size: formatBytes(usage.usage.usage.transfer_bytes), maxFiles: usage.limits.relay.files, maxSize: formatBytes(usage.limits.relay.bytes) }) }}
+              </dd>
+              <dt>{{ t('workspaceFiles.usageDiskFree') }}</dt><dd>{{ usage.usage.usage.disk?.free == null ? '—' : formatBytes(usage.usage.usage.disk.free) }}</dd>
+            </dl>
+            <el-table
+              :data="usageParts.map(name => ({ name, bytes: usage!.usage!.usage.parts?.[name] ?? 0 }))"
+              size="small"
+              data-test="usage-parts"
+            >
+              <el-table-column :label="t('workspaceFiles.usagePart')">
+                <template #default="{ row }">
+                  {{ t('workspaceFiles.usageParts.' + row.name) }}
+                </template>
+              </el-table-column>
+              <el-table-column
+                :label="t('workspaceFiles.usageSize')"
+                width="140"
+              >
+                <template #default="{ row }">
+                  {{ formatBytes(row.bytes) }}
+                </template>
+              </el-table-column>
+            </el-table>
+            <template v-if="usage.usage.usage.worktrees?.items?.length">
+              <h4 class="usage-heading">
+                {{ t('workspaceFiles.staleTitle', { n: usage.usage.usage.worktrees.stale }) }}
+              </h4>
+              <el-table
+                :data="usage.usage.usage.worktrees.items"
+                size="small"
+              >
+                <el-table-column :label="t('workspaceFiles.staleSession')">
+                  <template #default="{ row }">
+                    <code>{{ row.name }}</code>
+                  </template>
+                </el-table-column>
+                <el-table-column
+                  :label="t('workspaceFiles.staleIdle')"
+                  prop="idle_days"
+                  width="110"
+                />
+                <el-table-column
+                  :label="t('workspaceFiles.usageSize')"
+                  width="140"
+                >
+                  <template #default="{ row }">
+                    {{ formatBytes(row.bytes) }}
+                  </template>
+                </el-table-column>
+              </el-table>
+            </template>
+          </template>
+          <el-empty
+            v-else-if="usage"
+            :description="t('workspaceFiles.usageEmpty')"
+          />
+          <template v-if="usage?.copies.length">
+            <h4 class="usage-heading">
+              {{ t('workspaceFiles.copiesTitle') }}
+            </h4>
+            <WorkspaceCopiesTable :copies="usage.copies" />
+          </template>
+        </el-tab-pane>
       </el-tabs>
     </div>
     <template #footer>
@@ -355,6 +451,8 @@ defineExpose({ openFile, draft, save, openDiff, loadArchives })
 .workspace-tabs { flex: 1; min-height: 280px; display: flex; flex-direction: column; }
 .workspace-tabs :deep(.el-tabs__content) { flex: 1; overflow: auto; }
 .archive-hint { color: var(--el-text-color-secondary); font-size: 13px; margin: 0 0 8px; }
+.usage-warning { margin-bottom: 8px; }
+.usage-heading { margin: 18px 0 8px; font-size: 14px; }
 .workspace-files-pane { min-height: 100%; display: flex; flex-direction: column; }
 .workspace-files-pane > .file-toolbar { flex-shrink: 0; }
 .file-layout { flex: 1; min-height: 260px; }

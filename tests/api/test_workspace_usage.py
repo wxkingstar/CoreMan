@@ -248,3 +248,32 @@ async def test_commands(cli, client, db_session):
     code, out, err = await cli("runtimes", "workspace-copy-drop", short, "--as", "ops")
     assert code == 0 and "已撤掉登记" in out, err
     assert list(await db_session.scalars(select(WorkspaceCopy))) == []
+
+
+async def test_alerts_follow_the_latest_measurement(client, db_session):
+    from coreman.core.db.models import AlertState
+    from coreman.core.observability.alerts import tick
+
+    bot, relay, headers = await prepare(db_session)
+
+    async def firing() -> set[str]:
+        await tick(db_session, utcnow())
+        await db_session.commit()
+        rows = await db_session.scalars(
+            select(AlertState.key)
+            .where(AlertState.firing, AlertState.key.like("workspace:%"))
+            .execution_options(populate_existing=True)
+        )
+        return set(rows)
+
+    async def report(**over) -> None:
+        body = {"server_id": str(relay.id), "workspaces": [measured(bot.working_dir, **over)]}
+        assert (await client.post(REPORT, json=body, headers=headers)).status_code == 200
+
+    await report()
+    assert await firing() == set()
+    await report(transfer_files=60000, disk={"total": 100 * GB, "free": 5 * GB})
+    assert await firing() == {"workspace:oversize", "workspace:disk"}
+    # 清理之后的下一次上报自动恢复。
+    await report()
+    assert await firing() == set()
