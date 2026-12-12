@@ -1686,6 +1686,8 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 员工换走之后留下的旧副本可按平台的登记瘦身、删除（workspace-retire）。
+                "workspace_retire": 0 if getattr(self, "assistant_only", False) else 1,
                 # 换机时会话 worktree 没提交的改动存成提交随 .git 走，目标用到时放回：增量同步可以
                 # 把有改动的 worktree 也只带 .git（平台传 worktree_uncommitted）。
                 "worktree_uncommitted": 1,

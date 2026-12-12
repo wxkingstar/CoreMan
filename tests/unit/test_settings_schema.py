@@ -43,6 +43,7 @@ def test_patch_partial_and_bounds() -> None:
         "session_state_mirror",
         "workspace_delta_sync",
         "workspace_env_carry",
+        "workspace_copy_cleanup",
         "prompt_org_context",
         "prompt_security_policy",
         "prompt_codex_contract",

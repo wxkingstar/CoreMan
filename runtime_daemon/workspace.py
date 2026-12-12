@@ -1152,7 +1152,7 @@ class Workspace:
             raise self.error("缺少员工标识")
         marker = self.root / MARKER
         if (
-            data.get("type") not in ("workspace-info", "workspace-remove")
+            data.get("type") not in ("workspace-info", "workspace-remove", "workspace-retire")
             and (marker.exists() or marker.is_symlink())
             and not self.owned()
         ):
@@ -1417,6 +1417,52 @@ class Workspace:
             write_record(owners_dir(self.agent.root) / name, {"bot_id": self.bot, "removed": True})
         threading.Thread(target=remove_tree, args=(target,), daemon=True).start()
         return {"removed": True, "existed": True}
+
+    def retire(self):
+        """员工换走之后留在本节点的旧副本：瘦身（`stage` 为 `slim`）或删除（`remove`），
+        见 retire.py。
+
+        平台按它的登记下发，下发前核对过这个目录现在没有员工在用。这里只认目录里的所有权标记：
+        不是本员工的、没有标记的都不动（`not_owned`）；增量同步写到一半的不动（`syncing`）。
+        助理专用实例不接（助理的目录走 `workspace-remove`，按目录之外的登记认归属）。
+        """
+        if self.assistant_only:
+            raise self.error("不支持的工作区操作")
+        from . import retire
+
+        stage = self.data.get("stage")
+        if stage not in ("slim", "remove"):
+            raise self.error("不支持的旧副本操作")
+        try:
+            info = os.lstat(self.root)
+        except FileNotFoundError:
+            return {"done": True, "existed": False}
+        marker = marker_data(self.root)
+        if not stat.S_ISDIR(info.st_mode) or marker.get("bot_id") != self.bot:
+            return {"done": False, "reason": "not_owned"}
+        if marker.get("syncing"):
+            return {"done": False, "reason": "syncing"}
+        if stage == "remove":
+            os.rename(self.root, retire.new_entry(self.agent.root))
+            retire.sweep(self.agent.root)
+            return {"done": True, "existed": True}
+
+        def list_tracked(repo):
+            # 先按只读查看的规矩核对仓库配置：不在带执行类配置的仓库里跑 Git。
+            self.git(["rev-parse", "--git-dir"], repo)
+            return retire.tracked(repo)
+
+        try:
+            keep = retire.keep_paths(self.root, list_tracked)
+        except retire.TooLarge:
+            return {"done": False, "reason": "too_large"}
+        except (self.error, subprocess.SubprocessError):
+            return {"done": False, "reason": "git_unreadable"}
+        garbage = retire.new_entry(self.agent.root)
+        os.mkdir(garbage, 0o700)
+        moved = retire.strip(self.root, keep, garbage)
+        retire.sweep(self.agent.root)
+        return {"done": True, "existed": True, "moved": moved}
 
     def list(self):
         parent = self.path(self.data.get("path", ""))
@@ -2759,6 +2805,7 @@ class Workspace:
             "git_diff",
             "probe",
             "remove",
+            "retire",
             "delta",
             "skills",
             "env",

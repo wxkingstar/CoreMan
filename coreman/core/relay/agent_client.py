@@ -33,6 +33,8 @@ OPERATIONS = {
     "workspace-env",
     # 个人助理停用或换走之后删它的工作目录（只有助理专用实例接）。
     "workspace-remove",
+    # 员工换走之后留下的旧副本到期瘦身、删除（节点 ping 报 workspace_retire 才发）。
+    "workspace-retire",
     "ping",
     "status",
     "probe-rate-limits",
@@ -75,6 +77,8 @@ SLOW_OPERATIONS = {
     "workspace-unpack",
     # 增量同步：比对要给目标目录里没缓存过的文件算哈希，落位要逐个核对收到的文件。
     "workspace-delta",
+    # 旧副本瘦身：先列出要留的内容（被跟踪的文件、凭据文件），大目录要一两分钟。
+    "workspace-retire",
 }
 
 # 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
