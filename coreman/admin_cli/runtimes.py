@@ -100,6 +100,30 @@ def register_runtimes(sub: Any) -> None:
     p.add_argument("--all", action="store_true", help="列出全部员工（默认只列要换的）")
     add_yes(p)
 
+    leaf(ops, "workspace-usage", "各 AI 员工工作目录的占用，从大到小", workspace_usage)
+    leaf(ops, "workspace-copies", "员工换走之后留在节点上的旧副本", workspace_copies)
+    p = leaf(
+        ops,
+        "workspace-copy-confirm",
+        "确认节点报上来的一份旧副本可以清理（或改已登记的离开时间）",
+        workspace_copy_confirm,
+    )
+    p.add_argument("copy", metavar="旧副本", help="旧副本 id（可只写开头几位）")
+    p.add_argument(
+        "--left-at",
+        metavar="时间",
+        help="员工离开这份目录的时刻（ISO 8601，如 2026-01-31T00:00:00Z）；"
+        "不给按现在算：7 天后瘦身、30 天后删除",
+    )
+    add_yes(p)
+    p = leaf(
+        ops,
+        "workspace-copy-drop",
+        "撤掉一条旧副本登记（目录原样留在节点上，平台不再清理它）",
+        workspace_copy_drop,
+    )
+    p.add_argument("copy", metavar="旧副本", help="旧副本 id（可只写开头几位）")
+
     leaf(ops, "links", "列出安装链接", list_links)
     p = leaf(ops, "link-create", "生成安装链接（24 小时有效，只能用一次）", create_link)
     p.add_argument("--name", default="", help="节点名称，默认取主机名")
@@ -615,6 +639,107 @@ async def revoke_link(c: AdminClient, args: argparse.Namespace) -> int:
     link = one(found, args.link, "安装链接", lambda r: r["id"][:12])
     await c.request("DELETE", f"{NODES}/install-links/{link['id']}")
     print(f"已作废安装链接 {link['id'][:8]}")
+    return 0
+
+
+# ---- 工作目录占用与旧副本 ----
+
+USAGE = "/api/admin/workspace-usage"
+COPIES = "/api/admin/workspace-copies"
+USAGE_WARNINGS = {
+    "over_direct": "超直连上限",
+    "over_relay": "超中转上限",
+    "near_relay": "近中转上限",
+    "stale_worktrees": "有久置 worktree",
+    "partial": "没量完",
+}
+COPY_STAGES = {"found": "待确认", "full": "原样留着", "slim": "已瘦身"}
+COPY_STEPS = {"slim": "瘦身", "remove": "删除"}
+
+
+async def workspace_usage(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(USAGE)
+    if args.json:
+        output.dump(data)
+        return 0
+
+    def part(name: str) -> Any:
+        return lambda r: output.size((r["usage"].get("parts") or {}).get(name))
+
+    output.table(
+        data["items"],
+        [
+            ("AI 员工", "bot_key"),
+            ("运行时", "relay_name"),
+            ("占用", lambda r: output.size(r["usage"].get("bytes"))),
+            ("worktree", part("worktrees")),
+            ("依赖", part("deps")),
+            ("缓存", part("caches")),
+            ("Git", part("git")),
+            ("其余", part("other")),
+            ("换机要带", lambda r: output.size(r["usage"].get("transfer_bytes"))),
+            ("文件数", lambda r: r["usage"].get("transfer_files")),
+            ("提醒", lambda r: [USAGE_WARNINGS.get(w, w) for w in r["warnings"]]),
+        ],
+        empty="（节点还没有报过占用）",
+    )
+    return 0
+
+
+def copy_next(row: dict[str, Any]) -> str:
+    if row.get("next_step") is None:
+        return "等确认"
+    return f"{COPY_STEPS[row['next_step']]}（{output.text(row.get('next_at'))}）"
+
+
+async def workspace_copies(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(COPIES)
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        data["items"],
+        [
+            ("id", lambda r: r["id"][:8]),
+            ("AI 员工", "bot_key"),
+            ("运行时", "relay_name"),
+            ("目录", "working_dir"),
+            ("状态", lambda r: COPY_STAGES.get(r["stage"], r["stage"])),
+            ("占用", lambda r: output.size(r.get("size_bytes"))),
+            ("离开时间", "left_at"),
+            ("下一步", copy_next),
+            ("上次没做成", "error_code"),
+        ],
+        empty="（没有旧副本）",
+    )
+    if not data["enabled"]:
+        print("旧副本清理已关闭（workspace_copy_cleanup=off）：只登记，不瘦身、不删除。")
+    return 0
+
+
+async def find_copy(c: AdminClient, ref: str) -> dict[str, Any]:
+    rows = (await c.get(COPIES))["items"]
+    found = [r for r in rows if r["id"] == ref] or [r for r in rows if r["id"].startswith(ref)]
+    return one(found, ref, "旧副本", lambda r: r["id"][:12])
+
+
+async def workspace_copy_confirm(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_copy(c, args.copy)
+    require_yes(
+        args,
+        f"把 {row['bot_key']} 留在 {row['relay_name']} 的 {row['working_dir']} 确认为旧副本"
+        "（到期后瘦身、删除）",
+    )
+    body = {"left_at": args.left_at} if args.left_at else {}
+    data = await c.request("POST", f"{COPIES}/{row['id']}/confirm", body=body)
+    print(f"已确认，离开时间按 {output.text(data['left_at'])} 算")
+    return 0
+
+
+async def workspace_copy_drop(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_copy(c, args.copy)
+    await c.request("DELETE", f"{COPIES}/{row['id']}")
+    print(f"已撤掉登记：{row['working_dir']}（目录原样留在节点上）")
     return 0
 
 

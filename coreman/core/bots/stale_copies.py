@@ -12,7 +12,8 @@
   之后才按上面的期限处理。
 
 动手之前每次都现查：这份目录现在没有员工在用（同一节点同一路径）、员工不在迁移中、与员工当前
-目录不是共享盘上的同一份（两端节点现场探测，探测不了就不动）。节点那边再核对目录里的所有权标记。
+目录不是同一份（在员工当前目录里放一个随机名文件、到旧副本里找，共享盘或路径写法不同的同一个
+目录都认得出；探测不了就不动）。节点那边再核对目录里的所有权标记。
 全平台开关 `workspace_copy_cleanup` 设为 `off` 时只登记、不动手。
 """
 
@@ -178,9 +179,9 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
         row.next_attempt_at = row.left_at + REMOVE_AFTER
         return "waiting"
     current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
-    elsewhere = current is not None and (
-        current.runtime_node_id is None or current.runtime_node_id != relay.runtime_node_id
-    )
+    if current is None:
+        # 员工现在没绑在任何实例上：说不清它的内容在哪一份里，不动。
+        return _retry(row, "bot_unbound", now)
     try:
         async with asyncio.timeout(NODE_SECONDS):
             if (await call_agent(relay, cipher, "ping")).get(PING_CAPABILITY) != 1:
@@ -192,13 +193,11 @@ async def _one(session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: d
                 log.warning("workspace_copy_not_owned", copy=str(row.id))
                 await session.delete(row)
                 return "dropped"
-            if (
-                info.get("exists") is True
-                and elsewhere
-                and current is not None
-                and await _same_directory(bot, current, relay, row.working_dir, cipher)
+            if info.get("exists") is True and await _same_directory(
+                bot, current, relay, row.working_dir, cipher
             ):
-                # 共享盘上的同一份目录：员工正用着它。
+                # 就是员工正用着的那份：共享盘上的同一份目录，或同一台节点上路径写法不同
+                # （链接、大小写）的同一个目录。
                 await session.delete(row)
                 return "dropped"
             result = await call_agent(relay, cipher, "workspace-retire", {**where, "stage": stage})
@@ -306,12 +305,15 @@ async def report_found(
         directory, size = item["working_dir"], item.get("bytes")
         seen.add(directory)
         row = rows.get(directory)
+        in_use = await occupied(session, relay, directory)
         if row is not None:
-            if size is not None:
+            if in_use and row.stage == "found":
+                await session.delete(row)
+            elif size is not None:
                 row.size_bytes = size
             continue
         bot_id = item.get("bot_id")
-        if bot_id is None or await occupied(session, relay, directory):
+        if bot_id is None or in_use:
             continue
         if await session.scalar(select(Bot.id).where(Bot.id == bot_id)) is None:
             continue
@@ -328,6 +330,40 @@ async def report_found(
     for directory, row in rows.items():
         if row.stage == "found" and row.relay_server_id == relay.id and directory not in seen:
             await session.delete(row)
+
+
+async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> list[dict[str, Any]]:
+    """登记着的旧副本（给管理接口）；`bot_id` 给了就只列这位员工的。"""
+    stmt = (
+        select(WorkspaceCopy, Bot.bot_key, Bot.name, RelayServer.name)
+        .join(Bot, Bot.id == WorkspaceCopy.bot_id)
+        .join(RelayServer, RelayServer.id == WorkspaceCopy.relay_server_id)
+        .order_by(WorkspaceCopy.size_bytes.desc().nulls_last(), WorkspaceCopy.created_at)
+    )
+    if bot_id is not None:
+        stmt = stmt.where(WorkspaceCopy.bot_id == bot_id)
+    return [
+        {
+            "id": str(row.id),
+            "bot_id": str(row.bot_id),
+            "bot_key": key,
+            "bot_name": name,
+            "relay_server_id": str(row.relay_server_id),
+            "relay_name": relay_name,
+            "working_dir": row.working_dir,
+            "stage": row.stage,
+            "source": row.source,
+            "left_at": row.left_at,
+            "size_bytes": row.size_bytes,
+            # 下一步是什么、最早什么时候做；found 的要先确认。
+            "next_step": None
+            if row.stage == "found"
+            else ("remove" if row.stage == "slim" else "slim"),
+            "next_at": row.next_attempt_at,
+            "error_code": row.error_code,
+        }
+        for row, key, name, relay_name in await session.execute(stmt)
+    ]
 
 
 def confirm(row: WorkspaceCopy, *, left_at: datetime, now: datetime) -> None:
