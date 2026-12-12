@@ -156,6 +156,26 @@ class RuntimeAccount(Base):
     )
 
 
+class RuntimeAccountReading(Base):
+    """运行时账号额度的历史读数。账号行只留最新一次，这里把每次变化按时间留下来（写入规则见
+    core/relay/accounts.py 的 record_reading），重新分配运行时用它估一个 5 小时窗口相当于
+    7 天额度的多少。四个数值与账号行同名的列同一口径；过了保留期由调度器清理。"""
+
+    __tablename__ = "runtime_account_readings"
+    __table_args__ = (
+        Index("runtime_account_readings_account_idx", "provider", "account", "observed_at"),
+        Index("runtime_account_readings_observed_idx", "observed_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    provider: Mapped[str] = mapped_column(Text)
+    account: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    five_hour_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    five_hour_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seven_day_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    seven_day_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class RuntimeNodeLink(Base):
     """两台节点上同一位员工的工作目录是不是同一份（共享盘）。换运行时探测过一次就记一行，
     自动切换据此判断换过去要不要搬文件；没有记录的一对按不共享算。`node_a` 是两个 id 里

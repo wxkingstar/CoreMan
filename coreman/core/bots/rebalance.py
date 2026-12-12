@@ -14,11 +14,20 @@
 - 一个账号计划用到 `TARGET_PCT`（7 天）为止，两头都要过：到这次重置前不超；排在它上面的员工
   按整周的用量加起来（重置之后的一个完整周期）也不超。只看到重置前的话，离重置近的账号看着
   都装得下，重置一过就超。5 小时用量到了预警线的账号不再接新员工。
+- 5 小时窗口也算进去：排在一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（`busiest`，
+  去掉最忙的一天）不超过这个账号一个 5 小时窗口的 `TARGET_PCT`。同一时段忙的员工挤在一个账号
+  上，7 天额度够用也会在高峰把 5 小时额度用完。一个 5 小时窗口有多大，按它相当于 7 天额度的
+  多少来估（`_shares`）：先看额度历史读数里两个窗口一起涨了多少，历史不够用当前窗口实测的，
+  再没有借同一种 AI 别的账号的中位数；没有 5 小时窗口的账号（或都估不出）不加这一条。
 - 能不动就不动，分四步：
   1. 现在的实例不能用、或账号已经用完的员工必须挪。
-  2. 预计会超过 `TARGET_PCT` 的账号（到重置前会超，或按整周会超）往外挪人，只挪到不超为止：
-     先挑一个人就够的里面用量最小的，没有一个人就够的，再从不够的里面挑用量最大的，一个一个挪。
-     挪的时候先看同一种 AI 里有没有地方，都没有才换 AI。用量大的员工尽量不动。
+  2. 预计会超过 `TARGET_PCT` 的账号往外挪人，只挪到不超为止，分两遍：
+     - 先管 7 天额度（到重置前会超、按整周会超）：先挑一个人就够的里面用量最小的，没有一个人
+       就够的，再从不够的里面挑挪走后降得最多的，一个一个挪；用量大的员工尽量不动。去处先看
+       同一种 AI 里三样都装得下的账号，没有就看同一种 AI 里 7 天额度装得下的（那边最忙的 5 小时
+       超一点，好过换 AI 丢会话），都没有才换 AI。挑谁、够不够只看 7 天额度这一头。
+     - 再管最忙的 5 小时：只在同一种 AI 里挪，不为它换 AI（5 小时额度几个小时就恢复，换 AI 丢的
+       是会话）；挪完这个账号还是超，就一个都不挪（白搭一次切换），留在原处。
   3. 留在原处、最近 7 天用过的员工，更优先的 AI（`PRIORITY`：Claude → Gemini → GPT → OpenCode）
      装得下就挪过去。这一步换的是 AI（会话接不上），不是为了腾地方，所以门槛更高：去处装完
      不超过 `FILL_PCT`（比 `TARGET_PCT` 低，留出的余量给估不准的用量，也免得刚装满下次又往外
@@ -52,7 +61,16 @@ from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bots.switch_weight import token_sum as _tokens
 from coreman.core.bus import tasks
 from coreman.core.chat.rate_limit import _UNHEALTHY, WARN_5H_PCT, allowed_providers
-from coreman.core.db.models import Bot, BotMember, ChatLog, RelayServer, RuntimeNode, Task, User
+from coreman.core.db.models import (
+    Bot,
+    BotMember,
+    ChatLog,
+    RelayServer,
+    RuntimeAccountReading,
+    RuntimeNode,
+    Task,
+    User,
+)
 from coreman.core.logging import get_logger
 from coreman.core.relay import accounts
 from coreman.core.relay.capacity import UNMETERED, of_account
@@ -74,18 +92,28 @@ MIN_PRIORITY_SHARE = 0.01
 # 7 天用量低于这个百分比时不拿它估容量：分母太小，估出来的数不可信。
 MIN_CALIBRATION_PCT = 5.0
 WEEK = timedelta(days=7)
+# 员工最近 7 天的用量按小时分格。
+HOURS = 7 * 24
+# 5 小时窗口占几格。
+SPAN = 5
+# 额度历史里两个窗口一起涨的那些读数，5 小时那边累计涨了这么多个百分点才拿来估：太少估不准。
+MIN_SHARE_POINTS = 50.0
+# 5 小时已用低于这个百分比时不拿当前窗口实测。
+MIN_WINDOW_PCT = 20.0
 
 Reason = Literal[
     # 挪了的
     "priority",  # 更优先的 AI 有余量
     "over",  # 现在的账号按预计用量撑不到重置
     "over_week",  # 现在的账号撑得到这次重置，但按整周的用量下个周期会超
+    "over_5h",  # 7 天额度够用，但排在这个账号上的员工最忙的 5 小时会把 5 小时额度用完
     "exhausted",  # 现在的账号已经用完
     "unavailable",  # 现在的实例不能用（不健康、节点下线、暂停了席位……）
     # 留下的
     "fits",  # 现在的位置装得下，也没有更优先的 AI 装得下
     "idle",  # 最近 7 天没用过
     "no_better",  # 现在的账号会超，但别处也装不下，留在原处
+    "busy_5h",  # 现在的账号只是最忙的 5 小时会超，同一种 AI 里没有地方，不为这个换 AI
     "nowhere",  # 现在的位置不能用，但也没有能去的地方
     # 不参与的
     "not_ready",
@@ -98,6 +126,24 @@ def _rank(provider: str) -> int:
     return PRIORITY.index(provider) if provider in PRIORITY else len(PRIORITY)
 
 
+def busiest(hours: Sequence[float]) -> float:
+    """逐小时的用量里最忙的 5 小时用了多少。
+
+    从头起每 24 格算一天，每天取连续 `SPAN` 格合计的最大值，去掉最高的那一天再取最高：偶尔一次
+    的大批量不代表平时的高峰，按它排会为了一周一次的事把人挪来挪去。
+    """
+    if len(hours) < SPAN:
+        return float(sum(hours))
+    days = [0.0] * ((len(hours) - SPAN) // 24 + 1)
+    run = float(sum(hours[:SPAN]))
+    for start in range(len(hours) - SPAN + 1):
+        if start:
+            run += hours[start + SPAN - 1] - hours[start - 1]
+        days[start // 24] = max(days[start // 24], run)
+    days.sort(reverse=True)
+    return days[1] if len(days) > 1 else days[0]
+
+
 @dataclass
 class Pool:
     """一个账号（同一种 AI、当前席位是同一个账号的实例共用一份额度）。
@@ -105,7 +151,9 @@ class Pool:
     `used_7d` / `used_5h` 是此刻的用量百分比（重置时间已过的窗口按 0），`left` 是离 7 天重置还剩
     的时间占一周的比例（不知道重置时间时按 1）。`capacity` 是估出来的 7 天容量（Token），None 表示
     不限量或估不出；`capacity_source` 说明它是怎么来的。`load` 是此刻排在这里的员工到重置前还要
-    用的 Token，`weekly` 是这些员工最近 7 天的 Token 合计（一个完整周期的用量）。
+    用的 Token，`weekly` 是这些员工最近 7 天的 Token 合计（一个完整周期的用量），`hours` 是他们
+    最近 7 天逐小时的 Token 叠在一起。`share` 是一个 5 小时窗口相当于 7 天额度的多少（None 表示
+    这个账号没有 5 小时窗口或估不出），`share_source` 说明它是怎么来的。
     """
 
     key: tuple[str, str]
@@ -125,6 +173,10 @@ class Pool:
     load_before: float = 0.0
     weekly: float = 0.0
     weekly_before: float = 0.0
+    hours: list[float] = field(default_factory=lambda: [0.0] * HOURS)
+    hours_before: list[float] = field(default_factory=list)
+    share: float | None = None
+    share_source: Literal["history", "window", "provider", "unknown"] = "unknown"
     bots_before: int = 0
     bots_after: int = 0
 
@@ -140,18 +192,58 @@ class Pool:
             return None
         return (self.weekly if weekly is None else weekly) / self.capacity * 100
 
-    def worst(self, need: float = 0.0, weekly: float = 0.0) -> float | None:
-        """再放进到重置前要用 `need`、整周要用 `weekly` 的员工后，「到这次重置」和「整周」两个
-        百分比里较高的那个；容量未知为 None。"""
+    def peak(self, hours: Sequence[float] | None = None) -> float | None:
+        """按 `hours`（不给就是现在的）算最忙的 5 小时会用到 5 小时额度的百分之多少；这个账号
+        没有 5 小时窗口、或估不出一个窗口有多大为 None。"""
+        if self.capacity is None or self.capacity <= 0 or not self.share:
+            return None
+        return busiest(self.hours if hours is None else hours) / (self.capacity * self.share) * 100
+
+    def week(self, need: float = 0.0, weekly: float = 0.0) -> float | None:
+        """再放进到重置前要用 `need`、整周要用 `weekly` 的员工后，7 天额度这一头「到这次重置」
+        和「整周」两个百分比里较高的那个；容量未知为 None。"""
         projected = self.projected(self.load + need)
         steady = self.steady(self.weekly + weekly)
         if projected is None or steady is None:
             return None
         return max(projected, steady)
 
-    def fits(self, need: float, weekly: float, limit: float = TARGET_PCT) -> bool:
-        worst = self.worst(need, weekly)
+    def worst(
+        self,
+        need: float = 0.0,
+        weekly: float = 0.0,
+        hours: Sequence[float] | None = None,
+        *,
+        with_peak: bool = True,
+    ) -> float | None:
+        """再放进一位员工（逐小时用量是 `hours`）后，「到这次重置」「整周」「最忙的 5 小时」三个
+        百分比里最高的那个；`with_peak` 为假时不看最忙的 5 小时。容量未知为 None。"""
+        week = self.week(need, weekly)
+        if week is None or not with_peak:
+            return week
+        peak = self.peak(
+            None if hours is None else [a + b for a, b in zip(self.hours, hours, strict=True)]
+        )
+        return max(week, peak or 0.0)
+
+    def fits(
+        self,
+        need: float = 0.0,
+        weekly: float = 0.0,
+        hours: Sequence[float] | None = None,
+        limit: float = TARGET_PCT,
+        *,
+        with_peak: bool = True,
+    ) -> bool:
+        worst = self.worst(need, weekly, hours, with_peak=with_peak)
         return worst is None or worst <= limit
+
+    def take(self, need: float, weekly: float, hours: Sequence[float], sign: int = 1) -> None:
+        """放进（`sign` 为 -1 是拿走）一位员工的用量。"""
+        self.load += sign * need
+        self.weekly += sign * weekly
+        for index, value in enumerate(hours):
+            self.hours[index] += sign * value
 
     @property
     def hot_5h(self) -> bool:
@@ -162,6 +254,8 @@ class Pool:
         after = self.projected()
         week_before = self.steady(self.weekly_before)
         week_after = self.steady()
+        peak_before = self.peak(self.hours_before)
+        peak_after = self.peak()
         return {
             "provider": self.provider,
             "account": self.account,
@@ -181,6 +275,10 @@ class Pool:
             "projected_after": round(after, 1) if after is not None else None,
             "week_before": round(week_before, 1) if week_before is not None else None,
             "week_after": round(week_after, 1) if week_after is not None else None,
+            "peak_before": round(peak_before, 1) if peak_before is not None else None,
+            "peak_after": round(peak_after, 1) if peak_after is not None else None,
+            "share_5h": round(self.share, 4) if self.share is not None else None,
+            "share_5h_source": self.share_source,
             "bots_before": self.bots_before,
             "bots_after": self.bots_after,
         }
@@ -208,6 +306,7 @@ class _Seat:
     here: Pool
     current_ok: bool
     options: list[Option]
+    hours: list[float] = field(default_factory=lambda: [0.0] * HOURS)
     at: Option | None = None
     reason: Reason | None = None
 
@@ -225,11 +324,9 @@ class _Seat:
 
     def place(self, to: Option | None, reason: Reason) -> None:
         """改去 `to`（None 是回原处），账号上的预计用量跟着挪。"""
-        self.pool.load -= self.need(self.pool)
-        self.pool.weekly -= self.tokens
+        self.pool.take(self.need(self.pool), self.tokens, self.hours, -1)
         self.at = to
-        self.pool.load += self.need(self.pool)
-        self.pool.weekly += self.tokens
+        self.pool.take(self.need(self.pool), self.tokens, self.hours)
         self.reason = reason
 
     def away(self) -> list[Option]:
@@ -405,18 +502,120 @@ async def _calibrate(session: AsyncSession, pools: Iterable[Pool], now: datetime
             pool.capacity, pool.capacity_source = overall, "global"
 
 
-async def _weekly(
+async def _history(
+    session: AsyncSession, now: datetime
+) -> dict[tuple[str, str], tuple[float, float]]:
+    """最近 7 天的额度历史里，各账号 5 小时、7 天两个百分比一起涨了多少个百分点：只算相邻两条
+    读数在同一个 5 小时窗口、同一个 7 天窗口里的那些步。按（AI，账号）。"""
+    reading = RuntimeAccountReading
+    span: dict[str, Any] = {
+        "partition_by": (reading.provider, reading.account),
+        "order_by": (reading.observed_at, reading.id),
+    }
+
+    def gap(column: Any) -> Any:
+        return func.abs(func.extract("epoch", column - func.lag(column).over(**span)))
+
+    steps = (
+        select(
+            reading.provider,
+            reading.account,
+            (reading.five_hour_used_pct - func.lag(reading.five_hour_used_pct).over(**span)).label(
+                "up_5h"
+            ),
+            (reading.seven_day_used_pct - func.lag(reading.seven_day_used_pct).over(**span)).label(
+                "up_7d"
+            ),
+            gap(reading.five_hour_resets_at).label("gap_5h"),
+            gap(reading.seven_day_resets_at).label("gap_7d"),
+        ).where(reading.observed_at >= now - WEEK)
+    ).subquery()
+    same = accounts.SAME_WINDOW.total_seconds()
+    return {
+        (provider, account): (float(up_5h), float(up_7d))
+        for provider, account, up_5h, up_7d in await session.execute(
+            select(
+                steps.c.provider,
+                steps.c.account,
+                func.sum(steps.c.up_5h),
+                func.sum(steps.c.up_7d),
+            )
+            .where(
+                steps.c.up_5h >= 0,
+                steps.c.up_7d >= 0,
+                steps.c.gap_5h <= same,
+                steps.c.gap_7d <= same,
+            )
+            .group_by(steps.c.provider, steps.c.account)
+        )
+    }
+
+
+async def _shares(session: AsyncSession, pools: Iterable[Pool], now: datetime) -> None:
+    """估各账号一个 5 小时窗口相当于 7 天额度的多少（`Pool.share`）；只管有 5 小时窗口、7 天
+    容量估得出的账号。
+
+    - 先看最近 7 天的额度历史：相邻两条读数在同一个 5 小时窗口、同一个 7 天窗口里时，两边各涨了
+      多少个百分点，加起来相除。两个百分比是上游按同一批用量算的，这样估不受 Token 种类的影响。
+    - 历史不够（5 小时那边累计没涨到 `MIN_SHARE_POINTS`）：用当前 5 小时窗口里实际产生的 Token
+      ÷ 已用百分比，再除以 7 天容量。
+    - 还估不出：借同一种 AI 别的账号估出来的中位数。
+    """
+    pools = [p for p in pools if p.used_5h is not None and p.capacity]
+    if not pools:
+        return
+    history = await _history(session, now)
+    for pool in pools:
+        assert pool.capacity is not None and pool.used_5h is not None
+        up_5h, up_7d = history.get(pool.key, (0.0, 0.0))
+        if up_5h >= MIN_SHARE_POINTS and 0 < up_7d <= up_5h:
+            pool.share, pool.share_source = up_7d / up_5h, "history"
+            continue
+        if pool.used_5h < MIN_WINDOW_PCT or pool.resets_5h is None:
+            continue
+        tokens = int(
+            await session.scalar(
+                select(func.coalesce(func.sum(_tokens()), 0)).where(
+                    ChatLog.relay_server_id.in_(pool.relays),
+                    ChatLog.request_at >= pool.resets_5h - SPAN * timedelta(hours=1),
+                )
+            )
+            or 0
+        )
+        share = tokens / (pool.used_5h / 100) / pool.capacity
+        if 0 < share <= 1:
+            pool.share, pool.share_source = share, "window"
+    for pool in pools:
+        if pool.share is not None:
+            continue
+        same_ai = [p.share for p in pools if p.provider == pool.provider and p.share is not None]
+        if same_ai:
+            pool.share, pool.share_source = statistics.median(same_ai), "provider"
+
+
+async def _usage(
     session: AsyncSession, bot_ids: Sequence[uuid.UUID], now: datetime
-) -> dict[uuid.UUID, tuple[int, int]]:
-    """每位员工最近 7 天的 Token 合计与对话数（不论在哪个实例上）。"""
+) -> dict[uuid.UUID, tuple[int, int, list[float]]]:
+    """每位员工最近 7 天的 Token 合计、对话数，和逐小时的 Token（不论在哪个实例上）。逐小时那
+    一份从 7 天前起每小时一格，共 `HOURS` 格。"""
     if not bot_ids:
         return {}
+    start = now - WEEK
+    hour = func.date_trunc("hour", ChatLog.request_at).label("hour")
     result = await session.execute(
-        select(ChatLog.bot_id, func.coalesce(func.sum(_tokens()), 0), func.count())
-        .where(ChatLog.bot_id.in_(bot_ids), ChatLog.request_at >= now - WEEK)
-        .group_by(ChatLog.bot_id)
+        select(ChatLog.bot_id, hour, func.coalesce(func.sum(_tokens()), 0), func.count())
+        .where(ChatLog.bot_id.in_(bot_ids), ChatLog.request_at >= start)
+        .group_by(ChatLog.bot_id, hour)
     )
-    return {bot_id: (int(tokens), int(count)) for bot_id, tokens, count in result}
+    totals: dict[uuid.UUID, list[int]] = {}
+    hours: dict[uuid.UUID, list[float]] = {}
+    for bot_id, at, tokens, count in result:
+        total = totals.setdefault(bot_id, [0, 0])
+        total[0] += int(tokens)
+        total[1] += int(count)
+        slot = min(HOURS - 1, max(0, int((at - start) // timedelta(hours=1))))
+        hours.setdefault(bot_id, [0.0] * HOURS)[slot] += float(tokens)
+    return {bot_id: (total[0], total[1], hours[bot_id]) for bot_id, total in totals.items()}
 
 
 async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
@@ -438,6 +637,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
     by_id = {r.id: r for r in relays}
     pools, of_relay = await _pools(session, relays, nodes, now)
     await _calibrate(session, pools.values(), now)
+    await _shares(session, pools.values(), now)
     bots = list(
         await session.scalars(
             select(Bot)
@@ -445,18 +645,19 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
             .order_by(Bot.name, Bot.id)
         )
     )
-    weekly = await _weekly(session, [b.id for b in bots], now)
+    idle: tuple[int, int, list[float]] = (0, 0, [0.0] * HOURS)
+    usage = await _usage(session, [b.id for b in bots], now)
     bound: dict[uuid.UUID, int] = {}
     for bot in bots:
         assert bot.relay_server_id is not None
         bound[bot.relay_server_id] = bound.get(bot.relay_server_id, 0) + 1
         pool = of_relay[bot.relay_server_id]
-        used = weekly.get(bot.id, (0, 0))[0]
-        pool.load += used * pool.left
-        pool.weekly += used
+        used, _, hourly = usage.get(bot.id, idle)
+        pool.take(used * pool.left, used, hourly)
         pool.bots_before += 1
     for pool in pools.values():
         pool.load_before, pool.weekly_before = pool.load, pool.weekly
+        pool.hours_before = list(pool.hours)
     out = Plan(names=names, computed_at=now)
     catalog = await load_catalog(session)
     movable: list[Bot] = []
@@ -477,7 +678,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         assert bot.relay_server_id is not None
         current = by_id[bot.relay_server_id]
         here = of_relay[current.id]
-        tokens, messages = weekly.get(bot.id, (0, 0))
+        tokens, messages, hourly = usage.get(bot.id, idle)
         blocked: Reason | None = None
         if not can_switch_relay(actor, bot, members.get(bot.id, set())):
             blocked = "no_permission"
@@ -520,6 +721,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
                 here=here,
                 current_ok=usable_relay(current, here_node),
                 options=options,
+                hours=hourly,
             )
         )
     _allocate(seats, pools.values())
@@ -566,23 +768,27 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
 
 
 def _choose(
-    seat: _Seat, options: Sequence[Option], *, fallback: bool = False, limit: float = TARGET_PCT
+    seat: _Seat,
+    options: Sequence[Option],
+    *,
+    fallback: bool = False,
+    limit: float = TARGET_PCT,
+    with_peak: bool = True,
 ) -> Option | None:
     """`options` 里装得下的最好去处（不算这位员工自己现在压在哪个账号上的那份）。
 
-    装得下：放进去之后，到那个账号 7 天重置前（需求按离重置还剩的时间折算）和按整周算都不超过
-    `limit`。AI 越优先越好；同一种 AI 里挑容量知道的、预计用量最低的（两种算法取高的）、离得近
-    的（同一份目录）、人少的。5 小时用量到了预警线的账号不接新员工。
-    `fallback` 时都装不下就挑没用完的里面预计用量最低的。
+    装得下：放进去之后，到那个账号 7 天重置前（需求按离重置还剩的时间折算）、按整周算、按最忙的
+    5 小时算都不超过 `limit`。AI 越优先越好；同一种 AI 里挑容量知道的、预计用量最低的（三种算法
+    取最高的）、离得近的（同一份目录）、人少的。5 小时用量到了预警线的账号不接新员工。
+    `with_peak` 为假时不看最忙的 5 小时。`fallback` 时都装不下就挑没用完的里面预计用量最低的。
     """
     mine = seat.pool
     taken = seat.need(mine)
-    mine.load -= taken
-    mine.weekly -= seat.tokens
+    mine.take(taken, seat.tokens, seat.hours, -1)
     try:
 
         def projected(o: Option) -> float:
-            value = o.pool.worst(seat.need(o.pool), seat.tokens)
+            value = o.pool.worst(seat.need(o.pool), seat.tokens, seat.hours, with_peak=with_peak)
             return value if value is not None else 0.0
 
         fitting = [
@@ -590,7 +796,7 @@ def _choose(
             for o in options
             if o.pool.state != "exhausted"
             and not o.pool.hot_5h
-            and o.pool.fits(seat.need(o.pool), seat.tokens, limit)
+            and o.pool.fits(seat.need(o.pool), seat.tokens, seat.hours, limit, with_peak=with_peak)
         ]
         found = min(
             fitting,
@@ -612,14 +818,50 @@ def _choose(
             )
         return found
     finally:
-        mine.load += taken
-        mine.weekly += seat.tokens
+        mine.take(taken, seat.tokens, seat.hours)
+
+
+def _same_ai(seat: _Seat, options: Sequence[Option]) -> list[Option]:
+    return [o for o in options if o.relay.model_provider == seat.current.model_provider]
 
 
 def _same_ai_first(seat: _Seat, options: Sequence[Option], **kw: Any) -> Option | None:
-    """先在同一种 AI 里找，找不到才换 AI。"""
-    same = [o for o in options if o.relay.model_provider == seat.current.model_provider]
-    return _choose(seat, same) or _choose(seat, options, **kw)
+    """先在同一种 AI 里找三样都装得下的；没有，同一种 AI 里 7 天额度装得下的也行（那边最忙的
+    5 小时超一点，好过换 AI 丢会话）；还没有才换 AI。"""
+    same = _same_ai(seat, options)
+    return (
+        _choose(seat, same) or _choose(seat, same, with_peak=False) or _choose(seat, options, **kw)
+    )
+
+
+def _shed_order(seats: Sequence[_Seat], pool: Pool, *, with_peak: bool) -> list[_Seat]:
+    """从 `pool` 往外挪人的先后：一个人就够的排前面（用量小的先），不够的按挪走后降得多的先。
+    `with_peak` 为假时够不够、降多少只看 7 天额度这一头。"""
+
+    def after(seat: _Seat) -> float:
+        need = seat.need(pool)
+        pool.take(need, seat.tokens, seat.hours, -1)
+        try:
+            return pool.worst(with_peak=with_peak) or 0.0
+        finally:
+            pool.take(need, seat.tokens, seat.hours)
+
+    left = {
+        id(s): after(s)
+        for s in seats
+        if s.here is pool and s.at is None and s.reason is None and s.tokens > 0
+    }
+    residents = [s for s in seats if id(s) in left]
+    return [
+        *sorted(
+            (s for s in residents if left[id(s)] <= TARGET_PCT),
+            key=lambda s: (s.tokens, s.bot.name),
+        ),
+        *sorted(
+            (s for s in residents if left[id(s)] > TARGET_PCT),
+            key=lambda s: (left[id(s)], -s.tokens, s.bot.name),
+        ),
+    ]
 
 
 def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
@@ -640,36 +882,17 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
             else:
                 seat.reason = "nowhere"
 
-    # 2. 会超的账号（到重置前会超，或按整周会超）往外挪人，只挪到不超为止。
-    for pool in sorted(pools, key=lambda p: -(p.worst() or 0.0)):
-        while (worst := pool.worst()) is not None and worst > TARGET_PCT:
-            assert pool.capacity is not None
-            projected = pool.projected() or 0.0
-            # 两头各要腾出多少 Token（不超的那一头是负数）。
-            excess = (projected - TARGET_PCT) / 100 * pool.capacity
-            excess_week = ((pool.steady() or 0.0) - TARGET_PCT) / 100 * pool.capacity
-            why: Reason = "over" if projected > TARGET_PCT else "over_week"
-            residents = [
-                s
-                for s in seats
-                if s.here is pool and s.at is None and s.reason is None and s.tokens > 0
-            ]
-            alone = [s for s in residents if s.need(pool) >= excess and s.tokens >= excess_week]
-            order = [
-                *sorted(alone, key=lambda s: (s.tokens, s.bot.name)),
-                *sorted(
-                    (s for s in residents if s not in alone), key=lambda s: (-s.tokens, s.bot.name)
-                ),
-            ]
+    # 2. 会超的账号往外挪人，只挪到不超为止。先管 7 天额度：到重置前会超、按整周会超。
+    for pool in sorted(pools, key=lambda p: -(p.week() or 0.0)):
+        while (pool.week() or 0.0) > TARGET_PCT:
+            why: Reason = "over" if (pool.projected() or 0.0) > TARGET_PCT else "over_week"
+            order = _shed_order(seats, pool, with_peak=False)
             moved = False
-            for same_ai in (True, False):
+            # 去处：同一种 AI 里三样都装得下的 → 同一种 AI 里 7 天额度装得下的 → 换 AI。
+            for same_ai, with_peak in ((True, True), (True, False), (False, True)):
                 for seat in order:
-                    options = [
-                        o
-                        for o in seat.away()
-                        if not same_ai or o.relay.model_provider == seat.current.model_provider
-                    ]
-                    found = _choose(seat, options)
+                    options = _same_ai(seat, seat.away()) if same_ai else seat.away()
+                    found = _choose(seat, options, with_peak=with_peak)
                     if found is not None:
                         seat.place(found, why)
                         moved = True
@@ -678,6 +901,23 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
                     break
             if not moved:
                 break
+
+    #    再管最忙的 5 小时：只在同一种 AI 里挪；挪完这个账号还是超，就一个都不挪。
+    for pool in sorted(pools, key=lambda p: -(p.peak() or 0.0)):
+        shed: list[_Seat] = []
+        while (pool.peak() or 0.0) > TARGET_PCT:
+            for seat in _shed_order(seats, pool, with_peak=True):
+                found = _choose(seat, _same_ai(seat, seat.away()))
+                if found is not None:
+                    seat.place(found, "over_5h")
+                    shed.append(seat)
+                    break
+            else:
+                break
+        if (pool.peak() or 0.0) > TARGET_PCT:
+            for seat in shed:
+                seat.place(None, "over_5h")
+                seat.reason = None
 
     # 3. 留在原处、用过的：更优先的 AI 装得下（装完不超过 FILL_PCT）就挪过去；用得太少的不挪。
     floor = sum(p.weekly for p in pools) * MIN_PRIORITY_SHARE
@@ -700,9 +940,15 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
             continue
         home_ai = seat.current.model_provider
         if (
-            seat.reason in ("over", "over_week")
+            seat.reason in ("over", "over_week", "over_5h")
             and seat.here.state != "exhausted"
-            and seat.here.fits(seat.need(seat.here), seat.tokens)
+            # 为 7 天额度挪走的，原处 7 天额度又装得下就回去：那里最忙的 5 小时本来就是这样。
+            and seat.here.fits(
+                seat.need(seat.here),
+                seat.tokens,
+                seat.hours,
+                with_peak=seat.reason == "over_5h",
+            )
         ):
             seat.place(None, "fits")
             continue
@@ -726,8 +972,10 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
         if seat.reason is None:
             if seat.tokens == 0:
                 seat.reason = "idle"
-            elif seat.here.fits(0, 0):
+            elif seat.here.fits():
                 seat.reason = "fits"
+            elif (seat.here.week() or 0.0) <= TARGET_PCT:
+                seat.reason = "busy_5h"
             else:
                 seat.reason = "no_better"
 

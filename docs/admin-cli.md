@@ -441,7 +441,7 @@ coreman runtimes link-revoke 3f2a
 
 `workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的（阶段「待确认」）要先 `workspace-copy-confirm` 才开始计时。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
 
-`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
+`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；同一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（去掉最忙的一天）也不超过它一个 5 小时窗口的 90%，只是这一条会超的员工只在同一种 AI 里换、不换 AI，挪了也降不到线内就一个都不挪；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
 ### 席位
 

@@ -20,7 +20,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.db.models import (
+    RelayServer,
+    RuntimeAccount,
+    RuntimeAccountReading,
+    RuntimeNode,
+)
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -41,6 +46,11 @@ EMPTY_STATE: dict[str, Any] = dict.fromkeys(QUOTA_FIELDS)
 EXHAUSTED_PCT = Decimal("90")
 # 撞了限但看不出是哪个窗口：过这么久再试。
 RETRY_AFTER = timedelta(minutes=30)
+# 额度历史：数值动了不到这么多个百分点、离上一条又不到这么久的读数不另记一条。
+READING_STEP = Decimal("1")
+READING_INTERVAL = timedelta(minutes=10)
+# 两次读数的重置时间差在这以内算同一个窗口（有的 AI 报的是「还剩多少秒」，换算出来差几秒）。
+SAME_WINDOW = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -204,6 +214,65 @@ def store(account: RuntimeAccount, state: Mapping[str, Any], now: datetime) -> N
     account.observation = observation
     account.plan_type = observation.get("plan_type")
     account.updated_at = now
+
+
+def _same_window(a: datetime | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(a - b) <= SAME_WINDOW
+
+
+def _moved(old: Decimal | None, new: Decimal | None) -> Decimal:
+    """两次读数差了多少个百分点；一边有数一边没有按差了一整步算。"""
+    if old is None or new is None:
+        return Decimal("0") if old is new else READING_STEP
+    return abs(new - old)
+
+
+async def record_reading(session: AsyncSession, account: RuntimeAccount, now: datetime) -> bool:
+    """账号行刚写进一次新读数：和上一条历史比有变化就记一条，返回记没记。
+
+    记的是变化：换了窗口（重置时间变了）一定记；数值动了 `READING_STEP` 个百分点以上，或者动了
+    一点但离上一条已经过了 `READING_INTERVAL` 才记。每轮对话收尾都会上报，不这样一个账号一天
+    能记几千条。两个窗口都没有数的不记。
+    """
+    if account.five_hour_used_pct is None and account.seven_day_used_pct is None:
+        return False
+    last = await session.scalar(
+        select(RuntimeAccountReading)
+        .where(
+            RuntimeAccountReading.provider == account.provider,
+            RuntimeAccountReading.account == account.account,
+        )
+        .order_by(RuntimeAccountReading.observed_at.desc(), RuntimeAccountReading.id.desc())
+        .limit(1)
+    )
+    if last is not None:
+        rolled = not (
+            _same_window(last.five_hour_resets_at, account.five_hour_resets_at)
+            and _same_window(last.seven_day_resets_at, account.seven_day_resets_at)
+        )
+        moved = max(
+            _moved(last.five_hour_used_pct, account.five_hour_used_pct),
+            _moved(last.seven_day_used_pct, account.seven_day_used_pct),
+        )
+        if not rolled and (
+            moved == 0 or (moved < READING_STEP and now - last.observed_at < READING_INTERVAL)
+        ):
+            return False
+    session.add(
+        RuntimeAccountReading(
+            provider=account.provider,
+            account=account.account,
+            observed_at=now,
+            five_hour_used_pct=account.five_hour_used_pct,
+            five_hour_resets_at=account.five_hour_resets_at,
+            seven_day_used_pct=account.seven_day_used_pct,
+            seven_day_resets_at=account.seven_day_resets_at,
+        )
+    )
+    await session.flush()
+    return True
 
 
 def projection(account: RuntimeAccount, *, shared_from: uuid.UUID | None) -> dict[str, Any]:

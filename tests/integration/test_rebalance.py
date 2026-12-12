@@ -7,9 +7,9 @@ from datetime import UTC, datetime, timedelta
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import auto_switch, rebalance
-from coreman.core.db.models import Bot, ChatLog, RelayServer
+from coreman.core.db.models import Bot, ChatLog, RelayServer, RuntimeAccountReading
 from coreman.core.db.session import make_session_factory
-from tests.integration.auto_switch_helpers import account_quota, other_relay
+from tests.integration.auto_switch_helpers import RESET_5H, RESET_7D, account_quota, other_relay
 from tests.integration.evacuate_helpers import crew, manager, switch_tasks
 
 
@@ -279,3 +279,255 @@ async def test_queue_refuses_to_cross_ai_for_a_pinned_employee(
 
     assert result.status == "denied" and "固定了模型" in (result.reason or "")
     assert await switch_tasks(db_session) == []
+
+
+def _reading(
+    five: float, seven: float, minutes_ago: int, *, resets_5h=RESET_5H
+) -> RuntimeAccountReading:
+    return RuntimeAccountReading(
+        provider="claude",
+        account="a@example.com",
+        observed_at=datetime.now(UTC) - timedelta(minutes=minutes_ago),
+        five_hour_used_pct=five,
+        five_hour_resets_at=resets_5h,
+        seven_day_used_pct=seven,
+        seven_day_resets_at=RESET_7D,
+    )
+
+
+def test_busiest_five_hours_skips_the_single_busiest_day() -> None:
+    hours = [0.0] * rebalance.HOURS
+    hours[10] = 500  # 第 1 天一次大批量
+    hours[40], hours[42] = 60, 30  # 第 2 天：5 小时里合计 90
+    hours[70], hours[76] = 50, 50  # 第 3 天：隔了 6 小时，凑不到一个窗口里
+    assert rebalance.busiest(hours) == 90
+    # 窗口可以跨过两天的分界。
+    hours[95], hours[96] = 80, 80
+    assert rebalance.busiest(hours) == 160
+    assert rebalance.busiest([0.0] * rebalance.HOURS) == 0
+
+
+async def _busy_together(
+    session: AsyncSession, third: tuple[int, int] = (38, 62)
+) -> tuple[list[Bot], RelayServer]:
+    """node-1 / claude 上三位员工，账号 7 天已用 36%、窗口里共 3600 Token（7 天容量估成 10000）；
+    历史读数里 5 小时涨 60 个点时 7 天涨 6 个点：一个 5 小时窗口是 7 天额度的 10%（1000 Token）。
+    演示00、演示01 两天都在同一个小时各用 600，演示02 默认在别的时段用 600（`third` 是它那两次
+    各在几小时前）。"""
+    bots, claude, _ = await crew(session, 3)
+    await account_quota(session, "claude", "a@example.com", used=(10, 36))
+    session.add_all([_reading(10, 30, 90), _reading(70, 36, 30)])
+    for bot, hours in ((bots[0], (26, 50)), (bots[1], (26, 50)), (bots[2], third)):
+        session.add_all([_log(bot, claude, 600, hours_ago=h) for h in hours])
+    await session.commit()
+    return bots, claude
+
+
+async def test_employees_busy_in_the_same_hours_are_split_across_accounts_of_one_ai(
+    db_session: AsyncSession,
+) -> None:
+    await _busy_together(db_session)
+    await other_relay(db_session, "node-3", "claude", used=(10, 20))
+    await other_relay(db_session, "node-2", "codex", used=(5, 5))
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 7 天额度够用（到重置约 57%、整周 36%），但演示00 和演示01 同一个小时共用 1200，是一个
+    # 5 小时窗口的 120%。挪走其中一位就够；去的是另一个 Claude 账号，不是 Codex。
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-3 / claude", "over_5h"),
+        "演示01": ("node-1 / claude", "node-1 / claude", "fits"),
+        "演示02": ("node-1 / claude", "node-1 / claude", "fits"),
+    }
+    pools = {p["runtimes"][0]["name"]: p for p in plan.as_json()["pools"]}
+    here = pools["node-1 / claude"]
+    assert (here["share_5h"], here["share_5h_source"]) == (0.1, "history")
+    assert (here["peak_before"], here["peak_after"]) == (120.0, 60.0)
+    assert here["projected_before"] < 90 and here["week_before"] == 36.0
+    # 另一个 Claude 账号没有历史：一个窗口有多大借同一种 AI 的。
+    there = pools["node-3 / claude"]
+    assert (there["share_5h"], there["share_5h_source"]) == (0.1, "provider")
+    assert (there["peak_before"], there["peak_after"]) == (0.0, 60.0)
+    # Codex 这个账号估不出一个 5 小时窗口有多大：不加这一条。
+    codex = pools["node-2 / codex"]
+    assert codex["share_5h"] is None and codex["peak_after"] is None
+
+
+async def test_busy_hours_alone_never_move_an_employee_to_another_ai(
+    db_session: AsyncSession,
+) -> None:
+    await _busy_together(db_session)
+    await other_relay(db_session, "node-2", "codex", used=(5, 5))
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 同一种 AI 里没有别的账号：只是最忙的 5 小时会超，不为它换 AI，都留在原处。
+    assert {name: row[2] for name, row in brief(plan).items()} == {
+        "演示00": "busy_5h",
+        "演示01": "busy_5h",
+        "演示02": "busy_5h",
+    }
+    assert not any(item["changed"] for item in plan.as_json()["items"])
+
+
+async def test_size_of_a_five_hour_window_comes_from_history_then_the_current_window(
+    db_session: AsyncSession,
+) -> None:
+    """账号 5 小时已用 50%、7 天已用 40%；7 天窗口里共 4000 Token（容量 10000），其中当前
+    5 小时窗口里 500。"""
+    bots, claude, _ = await crew(db_session, 1)
+    await account_quota(db_session, "claude", "a@example.com", used=(50, 40))
+    db_session.add_all([_log(bots[0], claude, 500), _log(bots[0], claude, 3500, hours_ago=30)])
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    async def pool() -> dict:
+        plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+        return plan.as_json()["pools"][0]
+
+    # 没有历史：当前窗口 500 Token 用了 50%，一个窗口 1000 Token，是 7 天容量的 10%。
+    first = await pool()
+    assert (first["share_5h"], first["share_5h_source"]) == (0.1, "window")
+
+    # 历史里同一个窗口 5 小时涨了 60 个点、7 天涨了 12 个点：20%。换了窗口的那一步不算。
+    db_session.add_all(
+        [
+            _reading(10, 28, 120),
+            _reading(70, 40, 60),
+            _reading(90, 41, 10, resets_5h=RESET_5H + timedelta(hours=5)),
+        ]
+    )
+    await db_session.commit()
+    second = await pool()
+    assert (second["share_5h"], second["share_5h_source"]) == (0.2, "history")
+
+
+async def test_busy_hours_move_nobody_when_moving_cannot_bring_the_peak_down(
+    db_session: AsyncSession,
+) -> None:
+    """三位员工两天都在同一个小时各用 600：一个 5 小时窗口的 180%。另一个 Claude 账号只装得下
+    一位（60%，两位就是 120%），挪走一位这边还有 120%：白挪，一位都不动。"""
+    await _busy_together(db_session, third=(26, 50))
+    await other_relay(db_session, "node-3", "claude", used=(10, 20))
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert {name: row[2] for name, row in brief(plan).items()} == {
+        "演示00": "busy_5h",
+        "演示01": "busy_5h",
+        "演示02": "busy_5h",
+    }
+    pools = {p["runtimes"][0]["name"]: p for p in plan.as_json()["pools"]}
+    assert (pools["node-1 / claude"]["peak_before"], pools["node-1 / claude"]["peak_after"]) == (
+        180.0,
+        180.0,
+    )
+    assert pools["node-3 / claude"]["peak_after"] == 0.0
+
+
+async def test_seven_day_overflow_picks_by_seven_day_usage_not_by_busy_hours(
+    db_session: AsyncSession,
+) -> None:
+    """Claude 账号 7 天已用 60%、容量 1500，到重置前会用到约 94%。演示00 用了 600（两天同一个
+    小时各 300，是一个 5 小时窗口 150 的 200%），演示01 用了 300。"""
+    bots, claude, _ = await crew(db_session, 2)
+    await other_relay(db_session, "node-2", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 60))
+    db_session.add_all([_reading(10, 30, 90), _reading(70, 36, 30)])
+    db_session.add_all(
+        [
+            _log(bots[0], claude, 300, hours_ago=26),
+            _log(bots[0], claude, 300, hours_ago=50),
+            _log(bots[1], claude, 300),
+        ]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 7 天额度超了：挪走用量小的演示01 就够，按 7 天的用量挑。只有挪走演示00 才能把最忙的
+    # 5 小时降下来，但不为这个把用量大的换到另一种 AI 上；它留在原处，原因是最忙的 5 小时会超。
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "busy_5h"),
+        "演示01": ("node-1 / claude", "node-2 / codex", "over"),
+    }
+    here = next(p for p in plan.as_json()["pools"] if p["provider"] == "claude")
+    assert here["peak_before"] == here["peak_after"] == 200.0
+
+
+async def test_seven_day_overflow_stays_on_the_same_ai_even_if_busy_hours_run_over_there(
+    db_session: AsyncSession,
+) -> None:
+    """node-1 / claude（7 天已用 60%、容量 1500）会超，挪走演示01 就够。三位员工两天都在同一个
+    小时忙：演示00 各 300、演示01 各 150（都在 node-1），演示02 各 200（在 node-3 / claude）。
+    node-3 的 7 天额度装得下演示01，但两位合起来是一个 5 小时窗口 300 的约 117%。Codex 空着。"""
+    bots, claude, _ = await crew(db_session, 3)
+    other = await other_relay(db_session, "node-3", "claude", used=(10, 4))
+    await other_relay(db_session, "node-2", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 60))
+    db_session.add_all([_reading(10, 30, 90), _reading(70, 42, 30)])
+    bots[2].relay_server_id = other.id
+    for hours_ago in (26, 50):
+        db_session.add_all(
+            [
+                _log(bots[0], claude, 300, hours_ago=hours_ago),
+                _log(bots[1], claude, 150, hours_ago=hours_ago),
+                _log(bots[2], other, 200, hours_ago=hours_ago),
+            ]
+        )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 去的是另一个 Claude 账号，不是 Codex：那边最忙的 5 小时超一点，好过换 AI 丢会话。
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "busy_5h"),
+        "演示01": ("node-1 / claude", "node-3 / claude", "over"),
+        "演示02": ("node-3 / claude", "node-3 / claude", "busy_5h"),
+    }
+    there = next(
+        p for p in plan.as_json()["pools"] if p["runtimes"][0]["name"] == "node-3 / claude"
+    )
+    assert there["share_5h_source"] == "provider" and there["peak_after"] > 90
+
+
+async def test_employee_shed_for_the_seven_day_limit_returns_home_despite_busy_hours_there(
+    db_session: AsyncSession,
+) -> None:
+    """node-2 / codex（7 天已用 65%、5 小时已用 25%）到重置前会超，挪走一位就够的只有演示00。三位
+    员工两天都在相邻的小时忙，谁的最忙 5 小时都比一个 5 小时窗口（当前窗口里 100 Token 用了 25%，
+    即 400）大，同一种 AI 的 node-4 只在 7 天额度上装得下：演示00 先挪过去。之后两位小的被 Claude
+    接走，原处的 7 天额度又装得下演示00。"""
+    bots, _, _ = await crew(db_session, 3)
+    full = await other_relay(db_session, "node-2", "codex", used=(25, 65))
+    await other_relay(db_session, "node-4", "codex", used=(5, 5))
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 50))
+    for bot in bots:
+        bot.relay_server_id = full.id
+    db_session.add(_log(bots[0], full, 100))
+    for day in (24, 48):
+        db_session.add_all(
+            [
+                _log(bots[0], full, 1050, hours_ago=day + 2),
+                _log(bots[1], full, 450, hours_ago=day + 3),
+                _log(bots[2], full, 450, hours_ago=day + 4),
+            ]
+        )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    # 演示00 回原处只看 7 天额度：那里最忙的 5 小时本来就超，不因为这个把它留在别的账号上。
+    assert brief(plan) == {
+        "演示00": ("node-2 / codex", "node-2 / codex", "fits"),
+        "演示01": ("node-2 / codex", "node-1 / claude", "priority"),
+        "演示02": ("node-2 / codex", "node-1 / claude", "priority"),
+    }
+    home = next(p for p in plan.as_json()["pools"] if p["runtimes"][0]["name"] == "node-2 / codex")
+    assert home["share_5h_source"] == "window" and home["peak_after"] > 90

@@ -159,6 +159,7 @@ from coreman.core.db.models.relay import (
     ModelCatalog,
     RelayServer,
     RuntimeAccount,
+    RuntimeAccountReading,
     RuntimeNodeLink,
 )
 from coreman.core.db.models.runtime_nodes import (
@@ -290,6 +291,7 @@ __all__ = [
     "ProcessInstance",
     "RelayServer",
     "RuntimeAccount",
+    "RuntimeAccountReading",
     "RuntimeNodeLink",
     "AutoSwitchEvent",
     "AUTO_SWITCH_OUTCOMES",

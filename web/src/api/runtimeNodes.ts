@@ -111,12 +111,17 @@ export interface RebalancePool {
   projected_before: number | null; projected_after: number | null
   /** 按方案前 / 后排在这里的员工最近 7 天的用量，一个完整的 7 天周期会用到的百分比；容量未知为 null。 */
   week_before: number | null; week_after: number | null
+  /** 按方案前 / 后排在这里的员工逐小时的用量叠在一起，最忙的 5 小时占一个 5 小时窗口的百分比；没有 5 小时窗口或估不出为 null。 */
+  peak_before: number | null; peak_after: number | null
+  /** 一个 5 小时窗口相当于 7 天额度的多少（0–1），以及它是怎么估出来的。 */
+  share_5h: number | null
+  share_5h_source: 'history' | 'window' | 'provider' | 'unknown'
   bots_before: number; bots_after: number
 }
 export interface RebalanceSide { relay_id: string; runtime: string; provider: string; model: string | null }
 export type RebalanceReason =
-  | 'priority' | 'over' | 'over_week' | 'exhausted' | 'unavailable'
-  | 'fits' | 'idle' | 'no_better' | 'nowhere'
+  | 'priority' | 'over' | 'over_week' | 'over_5h' | 'exhausted' | 'unavailable'
+  | 'fits' | 'idle' | 'no_better' | 'busy_5h' | 'nowhere'
   | 'not_ready' | 'in_flight' | 'no_permission'
 export interface RebalanceItem {
   bot_id: string; bot_key: string; name: string; avatar_url: string | null
