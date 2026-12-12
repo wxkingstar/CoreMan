@@ -4,7 +4,7 @@ import { useI18n } from 'vue-i18n'
 import type { RuntimeNode } from '@/api/runtimeNodes'
 import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
 
-/** 运行时页抬头右侧的账号统计：各底座有几个账号、按月费估算总费用。 */
+/** 运行时页标签栏右侧的账号摘要：各底座有几个账号、单价，以及按月估算的总费用。 */
 const props = defineProps<{ nodes: RuntimeNode[] }>()
 const { t } = useI18n()
 
@@ -41,45 +41,36 @@ const usd = (n: number) => `$${n.toLocaleString('en-US')}`
     class="account-stats"
     data-test="runtime-account-stats"
   >
-    <div class="stat total">
-      <span class="label">{{ t('runtimeAccountStats.accounts') }}</span>
-      <span class="value">{{ total }}</span>
-    </div>
-    <div
+    <span class="total">{{ t('runtimeAccountStats.accounts', { n: total }) }}</span>
+    <span
       v-for="row in rows"
       :key="row.provider"
-      class="stat"
-      :title="t('runtimeAccountStats.priceHint', { name: providerLabel(row.provider), price: usd(row.price) })"
+      class="item"
+      :title="t('runtimeAccountStats.priceHint', { name: providerLabel(row.provider), price: usd(row.price), n: row.count, subtotal: usd(row.count * row.price) })"
       :data-test="`account-count-${row.provider}`"
     >
-      <span class="label">
-        <img
-          :src="providerIcon(row.provider)"
-          alt=""
-          width="16"
-          height="16"
-        >{{ providerLabel(row.provider) }}
-      </span>
-      <span class="value">{{ row.count }}</span>
-    </div>
-    <div
-      class="stat cost"
+      <img
+        :src="providerIcon(row.provider)"
+        :alt="providerLabel(row.provider)"
+        width="16"
+        height="16"
+      ><b class="count">{{ row.count }}</b><span class="price">×{{ usd(row.price) }}</span>
+    </span>
+    <span
+      class="cost"
       :title="t('runtimeAccountStats.costHint')"
     >
-      <span class="label">{{ t('runtimeAccountStats.monthlyCost') }}</span>
-      <span
-        class="value"
-        data-test="account-monthly-cost"
-      >{{ usd(cost) }}</span>
-    </div>
+      {{ t('runtimeAccountStats.monthlyCost') }}<b data-test="account-monthly-cost">{{ usd(cost) }}</b>
+    </span>
   </div>
 </template>
 <style scoped>
-.account-stats { display: flex; flex-wrap: wrap; align-items: stretch; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; background: var(--el-bg-color); }
-.stat { display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 6px 14px; min-width: 0; }
-.stat + .stat { border-left: 1px solid var(--el-border-color-lighter); }
-.label { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--el-text-color-secondary); white-space: nowrap; }
-.value { font-size: 18px; font-weight: 600; line-height: 1.3; font-variant-numeric: tabular-nums; }
-.cost .value { color: var(--el-color-primary); }
-@media (max-width: 640px) { .stat + .stat { border-left: 0; } }
+.account-stats { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--el-text-color-secondary); white-space: nowrap; }
+.item { display: inline-flex; align-items: center; gap: 5px; cursor: default; }
+.item img { display: block; }
+.count { color: var(--el-text-color-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
+.price { font-size: 12px; color: var(--el-text-color-placeholder); }
+.total, .cost { cursor: default; }
+.cost { padding-left: 14px; border-left: 1px solid var(--el-border-color); }
+.cost b { margin-left: 6px; color: var(--el-text-color-primary); font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
 </style>
