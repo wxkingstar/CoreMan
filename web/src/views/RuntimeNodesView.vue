@@ -271,49 +271,52 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('runtimeNodes.intro') }}
         </p>
       </div>
-      <div class="header-side">
-        <RuntimeAccountStats :nodes="nodes" />
-        <div class="header-actions">
-          <el-button
-            v-if="canManage"
-            data-test="rebalance-runtimes"
-            @click="rebalanceOpen = true"
-          >
-            {{ t('runtimeRebalance.action') }}
-          </el-button>
-          <el-button
-            type="primary"
-            data-test="install-runtime"
-            @click="dialog = true; generated = null"
-          >
-            {{ t('runtimeNodes.install') }}
-          </el-button>
-        </div>
+      <div class="header-actions">
+        <el-button
+          v-if="canManage"
+          data-test="rebalance-runtimes"
+          @click="rebalanceOpen = true"
+        >
+          {{ t('runtimeRebalance.action') }}
+        </el-button>
+        <el-button
+          type="primary"
+          data-test="install-runtime"
+          @click="dialog = true; generated = null"
+        >
+          {{ t('runtimeNodes.install') }}
+        </el-button>
       </div>
     </header>
-    <el-tabs v-model="tab">
-      <el-tab-pane
-        :label="t('runtimeNodes.nodes')"
-        name="nodes"
+    <div class="tabs-bar">
+      <RuntimeAccountStats
+        class="tabs-stats"
+        :nodes="nodes"
       />
-      <el-tab-pane
-        :label="t('runtimeProviders.tab')"
-        name="providers"
-        lazy
-      >
-        <RuntimeProviderPanel :nodes="nodes" />
-      </el-tab-pane>
-      <el-tab-pane
-        :label="t('runtimeNodes.assistantTab')"
-        name="assistants"
-      />
-      <el-tab-pane
-        :label="t('relays.tabCatalog')"
-        name="catalog"
-      >
-        <CatalogPanel />
-      </el-tab-pane>
-    </el-tabs>
+      <el-tabs v-model="tab">
+        <el-tab-pane
+          :label="t('runtimeNodes.nodes')"
+          name="nodes"
+        />
+        <el-tab-pane
+          :label="t('runtimeProviders.tab')"
+          name="providers"
+          lazy
+        >
+          <RuntimeProviderPanel :nodes="nodes" />
+        </el-tab-pane>
+        <el-tab-pane
+          :label="t('runtimeNodes.assistantTab')"
+          name="assistants"
+        />
+        <el-tab-pane
+          :label="t('relays.tabCatalog')"
+          name="catalog"
+        >
+          <CatalogPanel />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
     <!-- 运行时与个人助理运行时两个标签页共用这一张表，按标签页筛节点。 -->
     <template v-if="tab === 'nodes' || tab === 'assistants'">
       <p
@@ -1024,10 +1027,12 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .el-dropdown-menu__item.danger-item:not(.is-disabled) { color: var(--el-color-danger); }
 </style>
 <style scoped>
-.page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
-.page-header > div:first-child { flex: 1 1 320px; min-width: 0; }
+.page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
-.header-side { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; justify-content: flex-end; }
+/* 账号摘要放在标签栏右侧、与标签同一行；窄屏时挪到标签上方。 */
+.tabs-bar { position: relative; }
+.tabs-stats { position: absolute; top: 0; right: 0; height: 40px; z-index: 2; }
+@media (max-width: 1100px) { .tabs-stats { position: static; height: auto; margin-bottom: 8px; } }
 .header-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
