@@ -257,3 +257,30 @@ def test_agent_tidies_assigned_workspaces_unless_busy_or_syncing(tmp_path, bare)
     agent.tidy_workspaces(["mine", "syncing"])
     assert not (checkouts["mine"] / "node_modules").exists()
     assert (checkouts["syncing"] / "node_modules").exists()
+
+
+def agent_tree(repo, name):
+    tree = repo / ".claude" / "worktrees" / name
+    git(repo, "worktree", "add", "-q", "-b", f"worktree-{name}", str(tree))
+    (tree / "node_modules" / "pkg").mkdir(parents=True)
+    (tree / "node_modules" / "pkg" / "index.js").write_text("x")
+    return tree
+
+
+def test_idle_subagent_worktrees_lose_caches_then_go_while_their_branches_stay(root, bare):
+    repo = clone(bare, root / "repos" / "api", deps=False)
+    done, dirty, recent = (agent_tree(repo, name) for name in ("done", "dirty", "recent"))
+    (done / "fix.txt").write_text("x")
+    git(done, "add", ".")
+    git(done, "commit", "-q", "-m", "fix")
+    (dirty / "draft.txt").write_text("x")
+    for tree in (done, dirty):
+        age(tree, 4 * DAY)
+        age(repo / ".git" / "worktrees" / tree.name, 4 * DAY)
+    counts = housekeeping.tidy(root, NOW)
+    assert counts["clone"] == 1 and counts["cache"] == 1
+    # 干净的拿掉，提交还在分支上；有没提交内容的只删缓存；刚用过的不动。
+    assert not done.exists()
+    assert git(repo, "log", "-1", "--format=%s", "worktree-done") == "fix"
+    assert (dirty / "draft.txt").exists() and not (dirty / "node_modules").exists()
+    assert (recent / "node_modules").exists()

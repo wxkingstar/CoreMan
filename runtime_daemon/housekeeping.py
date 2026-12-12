@@ -10,6 +10,10 @@
 4. 工作目录根下的 `tmp/` 约定为临时区：顶层条目里最新的修改也超过 TMP_SECONDS 的挪进
    `.coreman-expired/`，再过 EXPIRED_SECONDS 彻底删掉。
 
+5. Claude Code 给子代理建的 worktree（`<检出>/.claude/worktrees/<名字>`）用完没人收：闲置
+   CACHE_SECONDS 删依赖与构建缓存；闲置 CLONE_SECONDS 且工作区干净（没有改动、未跟踪或被忽略的文件）
+   的用 `git worktree remove` 拿掉，分支留在主仓库里，提交丢不了。
+
 不碰：工作目录本身（员工的主检出）、用过开发模式的仓库（有 `.coreman-worktrees`，由 worktree 管）、
 `.coreman-` 开头的平台目录、Agent 配置目录（技能可能带虚拟环境）、依赖目录内部。
 闲置时间看修改时间：检出取目录本身与 Git 元数据（index、HEAD、FETCH_HEAD）里最新的。
@@ -30,7 +34,9 @@ from .worktree import CLEAN_KEEP, DIRECTORY, admin_dir, git, nested_repos
 LOG = logging.getLogger("coreman-runtime")
 
 CACHE_SECONDS = 3 * 24 * 3600
-CLONE_SECONDS = 14 * 24 * 3600
+# 临时克隆一个任务一份，每天几十个任务的员工两周能攒下几十万个文件，换机都搬不动：闲置三天就删
+# （能删的前提见 disposable：内容全在远端）。
+CLONE_SECONDS = 3 * 24 * 3600
 VENV_SECONDS = 7 * 24 * 3600
 TMP_SECONDS = 7 * 24 * 3600
 EXPIRED_SECONDS = 30 * 24 * 3600
@@ -65,6 +71,8 @@ SCRATCH_DIRS = frozenset(
 )
 TMP = "tmp"
 EXPIRED = ".coreman-expired"
+# Claude Code 子代理的 worktree 相对检出的位置。
+AGENT_TREES = (".claude", "worktrees")
 WALK_DEPTH = 4
 WALK_LIMIT = 20000
 WALK_SECONDS = 60.0
@@ -215,11 +223,77 @@ def tidy(root: Path, now: float | None = None) -> dict[str, int]:
         return True
 
     walk(root, ())
+    for tree in agent_trees(root):
+        try:
+            done = tidy_agent_tree(root, tree, now)
+        except (OperationError, OSError) as exc:
+            LOG.warning("agent worktree cleanup failed: %s", str(exc)[:200])
+            continue
+        if done:
+            counts[done] += 1
     counts["tmp"] = expire_tmp(root, now)
     purge_expired(root / EXPIRED, now)
     if any(counts.values()):
         LOG.info("workspace cleanup: %s", ", ".join(f"{k}={v}" for k, v in counts.items()))
     return counts
+
+
+def agent_trees(root: Path) -> list[Path]:
+    """Claude Code 子代理的 worktree：工作目录、多仓库工作区里的仓库、它们的会话 worktree 下面的
+    `.claude/worktrees/<名字>`（`.git` 是文件的才算）。"""
+    bases = [root, *nested_repos(root)]
+    for repo in list(bases):
+        folder = repo / DIRECTORY
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            bases += [
+                t
+                for t in sorted(folder.iterdir())
+                if not t.name.startswith(".") and not t.is_symlink() and t.is_dir()
+            ]
+        except OSError:
+            continue
+    found = []
+    for base in bases:
+        folder = base.joinpath(*AGENT_TREES)
+        if folder.is_symlink() or folder.parent.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        found += [e for e in entries if not e.is_symlink() and (e / ".git").is_file()]
+    return found
+
+
+def tidy_agent_tree(root: Path, tree: Path, now: float) -> str | None:
+    idle = now - last_used(tree)
+    if idle <= CACHE_SECONDS:
+        return None
+    removed = clean_caches(tree)
+    admin = admin_dir(tree)
+    if idle <= CLONE_SECONDS or admin is None:
+        return "cache" if removed else None
+    # 元数据目录形如 <主仓库>/.git/worktrees/<名字>，主仓库要在这个工作目录里。
+    main = admin.resolve().parent.parent.parent
+    if (
+        admin.resolve().parent.name != "worktrees"
+        or not (main / ".git").is_dir()
+        or not main.is_relative_to(root.resolve())
+    ):
+        return "cache" if removed else None
+    status = (
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--ignored",
+        "--untracked-files=normal",
+    )
+    if git(tree, *status):
+        return "cache" if removed else None
+    git(main, "worktree", "remove", "--", str(tree))
+    return "clone"
 
 
 def newest(path: Path, budget: Budget) -> float | None:

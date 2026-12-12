@@ -65,6 +65,8 @@ WORKTREES_DIR = ".coreman-worktrees"
 # 增量同步时干净的 worktree 只带 `.git`，在它的元数据目录（<主仓库>/.git/worktrees/<名字>）里
 # 留这个文件记下 HEAD；目标节点下次用到它时按 HEAD 检出回来（worktree.restore_skipped）。
 REBUILD_MARK = "coreman-rebuild"
+# 会话 worktree 最近一次使用的时间（worktree.mark_used），同样放在它的元数据目录里随 `.git` 走。
+USED_MARK = "coreman-used"
 # 多仓库工作区里仓库所在的最深层级（worktree.NESTED_DEPTH 用的也是它）。
 WORKTREES_DEPTH = 2
 EXCLUDED = {
