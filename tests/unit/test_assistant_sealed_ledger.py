@@ -153,8 +153,9 @@ COLUMN_REFERENCES = {
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
     "coreman/core/work_tasks/nudges.py": 1,
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
-    # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
-    "coreman/core/bots/auto_switch_act.py": 2,
+    # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业。按人数（`_incoming`）和按预留的
+    # 额度（`_reserved`，另取明文载荷键 auto.weight）各算一遍
+    "coreman/core/bots/auto_switch_act.py": 5,
     # 自动切换记录页的排队中切换：按明文载荷键 auto 筛 relay_switch 作业；只列普通员工
     "coreman/api/routers/auto_switch.py": 1,
     # 同一台节点迁出的作业排队、某位员工有没有排着的迁出作业：只按明文载荷键 evacuate_node 筛

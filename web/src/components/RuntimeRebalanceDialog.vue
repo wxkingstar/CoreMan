@@ -9,8 +9,9 @@ import { formatDateTime } from '@/utils/format'
 import { providerIcon, providerLabel } from '@/utils/models'
 
 /**
- * 按各账号剩余额度与员工用量重新分配运行时：打开就算一次方案（只读），要换的员工默认勾上，
- * 人可以去掉不想动的，点保存给勾选的员工各排一个切换作业。只给平台管理员与 AI 委员会。
+ * 按各账号剩余额度与员工用量重新分配运行时：打开就算一次方案（只读），要换的员工默认勾上
+ * （只是为了换到更优先的 AI 的不勾：那不是非挪不可，又要换 AI），人可以去掉不想动的、勾上
+ * 想换的，点保存给勾选的员工各排一个切换作业。只给平台管理员与 AI 委员会。
  */
 const props = defineProps<{ visible: boolean }>()
 const emit = defineEmits<{ 'update:visible': [boolean]; changed: [] }>()
@@ -44,12 +45,12 @@ async function compute() {
     if (mine === seq) loading.value = false
   }
 }
-/** 要换的员工默认全选；切换「只看要换的」后表格重建，按之前的勾选恢复。 */
+/** 要换的员工默认选上，只是为了换到更优先的 AI 的除外；切换「只看要换的」后表格重建，按之前的勾选恢复。 */
 function selectAllChanges(keep?: Set<string>) {
   const tbl = table.value
   if (!tbl) return
   for (const row of rows.value) {
-    if (row.changed) tbl.toggleRowSelection(row, keep ? keep.has(row.bot_id) : true)
+    if (row.changed) tbl.toggleRowSelection(row, keep ? keep.has(row.bot_id) : row.reason !== 'priority')
   }
 }
 watch(() => props.visible, v => { if (v) { changedOnly.value = true; void compute() } }, { immediate: true })
@@ -126,7 +127,7 @@ const pickedCount = computed(() => selected.value.filter(r => r.changed).length)
     @update:model-value="emit('update:visible', $event)"
   >
     <p class="muted intro">
-      {{ t('runtimeRebalance.intro', { pct: plan?.target_pct ?? 90 }) }}
+      {{ t('runtimeRebalance.intro', { pct: plan?.target_pct ?? 90, fill: plan?.fill_pct ?? 70 }) }}
     </p>
     <el-alert
       v-if="error"
@@ -218,6 +219,23 @@ const pickedCount = computed(() => selected.value.filter(r => r.changed).length)
                   <strong :class="level(row.projected_after)">{{ pct(row.projected_after) }}</strong>
                 </span>
               </div>
+            </template>
+          </el-table-column>
+          <el-table-column
+            :label="t('runtimeRebalance.week')"
+            width="170"
+            align="right"
+          >
+            <template #default="{ row }: { row: RebalancePool }">
+              <span
+                class="nums"
+                :title="t('runtimeRebalance.weekHint')"
+                data-test="rebalance-week"
+              >
+                {{ pct(row.week_before) }}
+                <el-icon><Right /></el-icon>
+                <strong :class="level(row.week_after)">{{ pct(row.week_after) }}</strong>
+              </span>
             </template>
           </el-table-column>
           <el-table-column

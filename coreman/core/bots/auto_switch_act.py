@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import time
 import uuid
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Literal
@@ -25,7 +25,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.audit import record_audit
-from coreman.core.bots import auto_switch, rebind
+from coreman.core.bots import auto_switch, rebind, switch_weight
 from coreman.core.bots.auto_switch import Candidate, Origin
 from coreman.core.bots.switch_relay import SwitchError, rebind_bound, validate_switch
 from coreman.core.bus import tasks
@@ -47,6 +47,7 @@ from coreman.core.logging import get_logger
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.capacity import Capacity, of_account
+from coreman.core.relay.labels import load_nodes
 from coreman.core.settings_store import SettingsStore
 from coreman.core.timeutils import utcnow
 
@@ -199,6 +200,91 @@ async def _incoming(session: AsyncSession, now: datetime) -> Counter[uuid.UUID]:
     return counts
 
 
+def _points(value: object) -> float:
+    """作业或记录上记的预留量；没记的（旧作业、迁出节点和调度员代换排的）按默认值。"""
+    try:
+        points = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return switch_weight.DEFAULT_WEIGHT
+    return points if points > 0 else switch_weight.DEFAULT_WEIGHT
+
+
+async def _reserved(
+    session: AsyncSession, plan: list[Candidate], now: datetime
+) -> dict[uuid.UUID, float]:
+    """方案里各实例所在的账号上，已经预留给别的员工的额度（百分点）。
+
+    算的是与 `_incoming` 同一批员工（平台正要换来的、`HERD_WINDOW` 之内刚换来的），但按各自
+    换走时记下的用量加起来，而不是数人数；并且按账号合计：同一个账号的几个实例共用一份额度，
+    别人换去其中一个，另一个的余量也少了。
+    """
+    by_relay: defaultdict[uuid.UUID, float] = defaultdict(float)
+    queued = await session.execute(
+        select(
+            Task.payload["target_relay_server_id"].astext, Task.payload[("auto", "weight")].astext
+        ).where(
+            Task.kind == "relay_switch",
+            Task.status.in_(tasks.OPEN),
+            Task.payload["origin"].astext.in_(PLACED_ORIGINS),
+        )
+    )
+    for value, points in queued:
+        try:
+            by_relay[uuid.UUID(str(value))] += _points(points)
+        except ValueError:
+            continue
+    landed = await session.execute(
+        select(AutoSwitchEvent.target_relay_id, AutoSwitchEvent.detail["weight"].astext).where(
+            AutoSwitchEvent.outcome == "switched",
+            AutoSwitchEvent.kind == "relay",
+            AutoSwitchEvent.target_relay_id.is_not(None),
+            AutoSwitchEvent.created_at > now - HERD_WINDOW,
+        )
+    )
+    for relay_id, points in landed:
+        by_relay[relay_id] += _points(points)
+    if not by_relay:
+        return {}
+    wanted = {c.relay_id for c in plan if c.kind == "relay"}
+    relays = list(
+        await session.scalars(select(RelayServer).where(RelayServer.id.in_(wanted | set(by_relay))))
+    )
+    nodes = await load_nodes(session, relays)
+    account = {
+        r.id: (
+            r.model_provider,
+            accounts.seat_ref(nodes.get(r.runtime_node_id), r.model_provider, None).account
+            or f"relay:{r.id}",
+        )
+        for r in relays
+    }
+    by_account: defaultdict[tuple[str, str], float] = defaultdict(float)
+    for relay_id, points in by_relay.items():
+        if relay_id in account:
+            by_account[account[relay_id]] += points
+    return {
+        relay_id: by_account[account[relay_id]]
+        for relay_id in wanted
+        if relay_id in account and account[relay_id] in by_account
+    }
+
+
+async def _weight(
+    session: AsyncSession, bot_id: uuid.UUID, relay_id: uuid.UUID, now: datetime
+) -> float | None:
+    """这位员工在原账号上占了多少额度（百分点），记在切换上给别的员工挑去处时用。算不出来、
+    出了错都为 None（按默认值预留），不影响切换本身。"""
+    try:
+        async with session.begin_nested():
+            relay = await session.get(RelayServer, relay_id)
+            if relay is None:
+                return None
+            return await switch_weight.weight(session, bot_id, relay, now)
+    except Exception:  # noqa: BLE001 只是排序用的参考数，出任何错都不该拦住切换
+        log.warning("auto_switch_weight_failed", bot_id=str(bot_id), exc_info=True)
+        return None
+
+
 def _target(kind: str | None, relay_id: uuid.UUID | None, seat_id: str | None) -> tuple[Any, ...]:
     return (kind, relay_id, seat_id)
 
@@ -221,15 +307,16 @@ async def tried_targets(
 
 
 async def _fresh_plan(session: AsyncSession, bot: Bot, now: datetime) -> list[Candidate]:
-    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），并把同一次事件里
-    别的员工已经选了的实例往后排（不让一个账号上的员工都挤到同一台）。"""
+    """此刻的方案：去掉刚失败过或刚被跳过的候选（不在同一个坏目标上打转），再按「账号已用 +
+    同一次事件里已经预留给别的员工的」重排（不让一个账号上的员工都挤到同一个账号上，也不把人
+    分到快用完的账号上）。"""
     tried = await tried_targets(session, bot.id, now)
     plan = [
         c
         for c in await auto_switch.plan_switch(session, bot, now)
         if _target(c.kind, c.relay_id, c.seat_id) not in tried
     ]
-    return auto_switch.spread(plan, await _incoming(session, now))
+    return auto_switch.spread_by_load(plan, await _reserved(session, plan, now))
 
 
 async def _probe(
@@ -439,6 +526,8 @@ async def _try_relay(
                 return "moved"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
+            # 在取任何锁之前算：只是几条只读查询。
+            weight = await _weight(session, bot_id, origin.relay_id, now)
             creator = await session.get(User, bot.created_by, populate_existing=True)
             if creator is None or creator.status != "active":
                 raise _Skip("员工的创建人账号已停用或不存在")
@@ -490,6 +579,8 @@ async def _try_relay(
                                 "account": origin.account,
                             },
                             "hit": hit,
+                            # 它在原账号上占的额度（百分点）：别的员工挑去处时算作目标上的预留。
+                            "weight": weight,
                             "candidate": candidate.as_json(),
                             "candidates": len(plan),
                             "at": now.isoformat(),
@@ -562,6 +653,7 @@ async def _try_rebind(
                 return "moved"
             if not auto_switch.plannable(bot) or bot.relay_server_id != origin.relay_id:
                 raise _Skip("员工已不在原来的运行时上，或现在不能切换")
+            weight = await _weight(session, bot_id, origin.relay_id, now)
             try:
                 ready = await rebind.ready(
                     session, bot=bot, target=target, requested=None, cipher=cipher
@@ -630,7 +722,11 @@ async def _try_rebind(
                         chosen=candidate,
                         plan=plan,
                         duration_ms=int((time.monotonic() - started) * 1000),
-                        detail={"rebind": True, "model": [old_model, new_model]},
+                        detail={
+                            "rebind": True,
+                            "model": [old_model, new_model],
+                            "weight": weight,
+                        },
                     )
                     if new_model != old_model:
                         await sessions.mark_switch_notice(session, bot.id, new_model)
@@ -774,6 +870,8 @@ async def relay_done(
                 detail={
                     "candidates_at_decision": info.get("candidates"),
                     "model": [old_model, new_model],
+                    # 换成之后 `HERD_WINDOW` 之内还算作目标账号上的预留（见 `_reserved`）。
+                    "weight": info.get("weight"),
                     # 作业里只改了绑定（两台节点第一次互相切换时还会排作业）。
                     **({"rebind": True} if rebind else {}),
                 },

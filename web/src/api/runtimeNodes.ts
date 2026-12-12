@@ -109,11 +109,13 @@ export interface RebalancePool {
   window_tokens: number
   /** 按方案前 / 后排在这里的员工，算到 7 天重置时预计用到的百分比；容量未知为 null。 */
   projected_before: number | null; projected_after: number | null
+  /** 按方案前 / 后排在这里的员工最近 7 天的用量，一个完整的 7 天周期会用到的百分比；容量未知为 null。 */
+  week_before: number | null; week_after: number | null
   bots_before: number; bots_after: number
 }
 export interface RebalanceSide { relay_id: string; runtime: string; provider: string; model: string | null }
 export type RebalanceReason =
-  | 'priority' | 'over' | 'exhausted' | 'unavailable'
+  | 'priority' | 'over' | 'over_week' | 'exhausted' | 'unavailable'
   | 'fits' | 'idle' | 'no_better' | 'nowhere'
   | 'not_ready' | 'in_flight' | 'no_permission'
 export interface RebalanceItem {
@@ -126,7 +128,8 @@ export interface RebalanceItem {
   from: RebalanceSide; to: RebalanceSide
 }
 export interface RebalancePlan {
-  computed_at: string; target_pct: number; priority: string[]
+  /** `fill_pct`：为了换到更优先的 AI 而挪时，去处装完不超过的百分比。 */
+  computed_at: string; target_pct: number; fill_pct: number; priority: string[]
   pools: RebalancePool[]; items: RebalanceItem[]; assistants: number
 }
 export interface RebalanceApplied { bot_id: string; status: 'queued' | 'skipped' | 'denied' | 'failed'; reason: string | null; task_id: number | null }

@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     AuditLog,
     AutoSwitchEvent,
     Bot,
+    ChatLog,
     ChatSession,
     OutboxItem,
     RuntimeNode,
@@ -860,6 +861,95 @@ async def test_employees_on_one_exhausted_account_are_spread_over_the_candidates
     assert await act(db_engine, third) == Act("relay", started=True)
     chosen = [t.payload["target_relay_server_id"] for t in await switch_tasks(db_session)]
     assert chosen == [str(near.id), str(far.id), str(near.id)]
+
+
+def _used(bot: Bot, relay_id: uuid.UUID | None, tokens: int) -> ChatLog:
+    """半小时前在这个实例上用了这么多 Token 的一条对话记录。"""
+    return ChatLog(
+        bot_id=bot.id,
+        bot_key=bot.bot_key,
+        platform="wecom",
+        relay_server_id=relay_id,
+        chat_type="single",
+        message_type="text",
+        status="success",
+        request_at=datetime.now(UTC) - timedelta(minutes=30),
+        input_tokens=tokens,
+    )
+
+
+async def test_runtime_close_to_full_is_not_picked_just_because_nobody_is_heading_there(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    second = await colleague(db_session, bot, "second_bot")
+    near = await other_relay(db_session, "node-2", used=(10, 5))
+    await other_relay(db_session, "node-3", used=(85, 30))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    # 另一台没人要去，但它已经用了 85%：第一位预留之后这一台还是宽裕得多，第二位也来这一台。
+    assert await act(db_engine, second) == Act("relay", started=True)
+    chosen = [t.payload["target_relay_server_id"] for t in await switch_tasks(db_session)]
+    assert chosen == [str(near.id), str(near.id)]
+
+
+async def test_heavy_employee_reserves_more_of_the_target_than_light_ones(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """原账号这个窗口用到了 100%，其中八成是第一位员工用的：它换走时在目标上预留 80 个百分点，
+    另外两位各 10 个。"""
+    bot, relay, _, _ = await scene(db_session, monkeypatch)
+    second = await colleague(db_session, bot, "second_bot")
+    third = await colleague(db_session, bot, "third_bot")
+    row = await db_session.get(accounts.RuntimeAccount, ("claude", "a@example.com"))
+    assert row is not None
+    row.five_hour_used_pct = 100
+    db_session.add_all([_used(bot, relay.id, 800), _used(second, relay.id, 100)])
+    db_session.add(_used(third, relay.id, 100))
+    near = await other_relay(db_session, "node-2", used=(10, 5))
+    far = await other_relay(db_session, "node-3", used=(30, 30))
+    await db_session.commit()
+    for one in (bot, second, third):
+        assert await act(db_engine, one) == Act("relay", started=True)
+    queued = await switch_tasks(db_session)
+    assert [t.payload["auto"]["weight"] for t in queued] == [80.0, 10.0, 10.0]
+    # 只数人数的话第三位会回到第一台（各有一位要来）；按用量，第一台已经预留了 80 个百分点。
+    assert [t.payload["target_relay_server_id"] for t in queued] == [
+        str(near.id),
+        str(far.id),
+        str(far.id),
+    ]
+    # 作业做完后，记录上带着预留量：换成后的一段时间里别的员工挑去处时仍然算数。
+    await db_session.delete(queued[1])
+    await db_session.delete(queued[2])
+    await db_session.commit()
+    await run_switch(db_engine, db_session)
+    (event,) = [e for e in await events(db_session) if e.outcome == "switched"]
+    assert event.detail["weight"] == 80.0
+    reserved = await auto_switch_act._reserved(
+        db_session,
+        await auto_switch.plan_switch(db_session, second, datetime.now(UTC)),
+        datetime.now(UTC),
+    )
+    assert reserved == {near.id: 80.0}
+
+
+async def test_runtimes_on_one_account_share_what_is_reserved_there(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, _, _, _ = await scene(db_session, monkeypatch)
+    second = await colleague(db_session, bot, "second_bot")
+    shared = {"claude": backend(seat("default", "c@example.com", active=True))}
+    first = await other_relay(db_session, "node-2", used=None, capabilities=shared)
+    await other_relay(db_session, "node-3", used=None, capabilities=shared)
+    await account_quota(db_session, "claude", "c@example.com", used=(10, 5))
+    alone = await other_relay(db_session, "node-4", used=(30, 30))
+    await db_session.commit()
+    assert await act(db_engine, bot) == Act("relay", started=True)
+    # node-3 没人要去，但它和 node-2 是同一个账号、共用一份额度：第二位去另一个账号。
+    assert await act(db_engine, second) == Act("relay", started=True)
+    chosen = [t.payload["target_relay_server_id"] for t in await switch_tasks(db_session)]
+    assert chosen == [str(first.id), str(alone.id)]
 
 
 async def test_manager_created_employee_does_not_spill_onto_restricted_runtimes(
