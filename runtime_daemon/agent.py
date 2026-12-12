@@ -1255,6 +1255,17 @@ class Agent:
                 event = {"event": "deliverable_archive_failed", "error": type(exc).__name__}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
 
+    def clean_node(self) -> None:
+        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录。同一台节点上
+        几个实例里只有一个会真的做。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import nodecache
+
+        nodecache.run(
+            self.home, self.root, self.home / ".claude" / "projects", self.codex_sessions_dir()
+        )
+
     def clean_stale_worktrees(self, assigned: list[str]) -> None:
         """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，
         worktree 里装的依赖会一直占着盘。工作目录根下带员工标记、又不在本实例分配里的目录，删闲置
@@ -1591,6 +1602,7 @@ class Agent:
             last_health = ""
             last_worktrees = -math.inf
             last_archive = -math.inf
+            last_node = -math.inf
             while not self.stop.is_set():
                 now = time.monotonic()
                 # Claude 的额度由 check_claude 随健康检查上报。
@@ -1615,6 +1627,9 @@ class Agent:
                 if self.workspace_jobs and now - last_archive >= 3600:
                     self.start_background("archive-deliverables", self.archive_deliverables)
                     last_archive = now
+                if self.workspace_jobs and now - last_node >= 3600:
+                    self.start_background("node-cleanup", self.clean_node)
+                    last_node = now
                 recent_model = getattr(self, "last_model_check", 0)
                 if self.provider == "claude" and (
                     now - last_claude >= CLAUDE_CHECK_INTERVAL
