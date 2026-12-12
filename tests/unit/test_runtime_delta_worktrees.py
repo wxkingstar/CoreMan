@@ -325,3 +325,50 @@ def test_saved_changes_stay_when_the_worktree_moved_on(agent):
     # HEAD 已经不是存下时的父提交：不动工作树，引用留着可手动找回。
     assert git(one, "rev-parse", ref) == saved
     assert git(tree, "status", "--porcelain") == ""
+
+
+def respelled_agent(tmp_path):
+    """节点配置里的工作目录根与磁盘上的写法只差大小写。只有不分大小写的盘上才有这种事：区分
+    大小写的盘上跳过。"""
+    agent = make_agent(tmp_path)
+    respelled = agent.root.with_name(agent.root.name.upper())
+    if not respelled.is_dir():
+        pytest.skip("文件系统区分大小写")
+    agent.root = respelled.resolve()
+    return agent
+
+
+def test_worktree_changes_are_saved_when_the_root_is_spelled_differently(tmp_path):
+    """Git 记在 worktree 里的是系统给的写法，和节点配置的工作目录根按字符串对不上：照样认它是
+    这个仓库的会话，改动存进主仓库随整包复制走。"""
+    agent = respelled_agent(tmp_path)
+    one, tree = changed_session(agent)
+    if str(agent.root) in (tree / ".git").read_text():
+        pytest.skip("这里的 Git 照传给它的写法记路径")
+    manifest = call(agent, "export", "one")["manifest"]
+    assert not any(entry["path"].startswith(WORKTREES_DIR) for entry in manifest)
+    assert git(one, "for-each-ref", "--format=%(refname)", worktree.UNCOMMITTED_REF) == (
+        f"{worktree.UNCOMMITTED_REF}/s1"
+    )
+    # 增量同步时照样按干净的处理：只带 .git，改动随主仓库走。
+    paths = [
+        entry["path"]
+        for entry in call(agent, "export", "one", delta=True, worktree_uncommitted=True)["manifest"]
+    ]
+    assert f"{WORKTREES_DIR}/s1/.git" in paths
+    assert f"{WORKTREES_DIR}/s1/app.py" not in paths
+
+
+def test_export_fails_for_a_session_worktree_of_an_unknown_repository(agent, tmp_path, caplog):
+    """会话 worktree 的元数据目录还在、却不在工作目录里的哪个仓库下：改动存不了，不能当作没有。"""
+    one, tree = changed_session(agent)
+    outside = tmp_path / "elsewhere" / ".git" / "worktrees" / "s1"
+    outside.mkdir(parents=True)
+    (tree / ".git").write_text(f"gitdir: {outside}\n")
+    caplog.set_level(logging.WARNING, logger="coreman-runtime")
+    with pytest.raises(OperationError, match="有 1 个会话的 worktree 里没提交的改动存不下来"):
+        call(agent, "export", "one")
+    assert "worktree s1 not saved: unknown repo" in caplog.text
+    # 元数据目录已经不在的（残留目录）照旧跳过，不拦换机。
+    shutil.rmtree(outside)
+    call(agent, "export", "one")

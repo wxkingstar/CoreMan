@@ -6,7 +6,8 @@ carry，见 workspace.forbidden 与 delta.py）；带不走的由平台告诉员
 这里是平台做判断要用的两个只读命令（workspace-env）：
 
 - scan（源节点）：工作目录里有哪些依赖目录、各有多大、旁边是哪种锁文件、虚拟环境用的是哪个
-  解释器。
+  解释器。名字不叫 .venv、venv 的虚拟环境也报（不量大小、不看解释器）：它们从不带走，报出来
+  只为告诉员工要重建。
 - probe（目标节点）：本目录的路径、这些依赖目录在不在、这些解释器在不在。
 
 守护进程不执行任何包管理器：清单与锁文件是员工写的，以守护进程的身份、在没有哪一轮对话的时候
@@ -333,23 +334,24 @@ def scan(ws):
                     result["truncated"] = True
                 continue
             try:
-                if not dependency:
+                if not dependency and not delta.virtualenv_at(child):
                     visit(child, rel + "/", depth + 1)
                     continue
-                kind = DEPENDENCY_DIRS[name]
-                if kind == "python" and not plain(child, "pyvenv.cfg"):
+                kind = DEPENDENCY_DIRS.get(name, "python")
+                if dependency and kind == "python" and not plain(child, "pyvenv.cfg"):
                     continue
                 if len(entries) >= MAX_ENTRIES:
                     raise _Stop
                 manager, lock = lockfile(fd, name, names)
                 item = {"path": rel, "kind": kind, "manager": manager, "lock": lock}
-                size = measure(child, expired)
-                if size is None:
-                    item["capped"] = True
-                else:
-                    item["files"], item["bytes"] = size
-                if kind == "python":
-                    item.update(interpreter(child))
+                if dependency:
+                    size = measure(child, expired)
+                    if size is None:
+                        item["capped"] = True
+                    else:
+                        item["files"], item["bytes"] = size
+                    if kind == "python":
+                        item.update(interpreter(child))
                 entries.append(item)
             finally:
                 os.close(child)

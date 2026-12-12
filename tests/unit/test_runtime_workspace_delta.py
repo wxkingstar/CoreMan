@@ -377,7 +377,7 @@ def test_apply_refuses_names_outside_what_travels(agent, pair, tmp_path):
         "node_modules/x.js",
         MARKER,
         ".coreman-memory",
-        "docs/.coreman-x/file",
+        "docs/.coreman-tmp-x/file",
         "docs/../../sibling/file.txt",
         "docs//a.md",
         "",
@@ -577,3 +577,29 @@ def test_presync_never_touches_the_mirror_and_the_final_pass_never_keeps_a_stale
     # 最后一遍没带镜像（开关关着、源带不下）：目标上过期的也不留，和整目录替换一样。
     sync(agent, "one", "two")
     assert not (two / ".coreman-state").exists()
+
+
+def test_absolute_link_into_the_workspace_lands_as_a_working_relative_link(agent, pair):
+    source, target = pair
+    (source / "docs/abs").symlink_to(source / "keep.txt")
+    sync(agent, "one", "two")
+    assert os.readlink(target / "docs/abs") == "../keep.txt"
+    assert (target / "docs/abs").read_text() == "same\n"
+    # 源上还是绝对的、目标已是相对的：再同步一遍没有要传的。
+    planned, _ = sync(agent, "one", "two")
+    assert planned["need"] == []
+
+
+def test_a_virtualenv_under_another_name_is_neither_sent_nor_removed(agent, pair):
+    """源上的不带；目标上员工自己建的那份留着（和 .venv 一样）。"""
+    source, target = pair
+    for folder, text in ((source, "source\n"), (target, "target\n")):
+        (folder / ".venv-report/lib").mkdir(parents=True)
+        (folder / ".venv-report/pyvenv.cfg").write_text("home = /usr/bin\n")
+        (folder / ".venv-report/lib/site.py").write_text(text)
+    (target / ".venv-report/lib/only-here.py").write_text("kept\n")
+    (source / "gone.txt").unlink()
+    sync(agent, "one", "two")
+    assert (target / ".venv-report/lib/site.py").read_text() == "target\n"
+    assert (target / ".venv-report/lib/only-here.py").read_text() == "kept\n"
+    assert not (target / "gone.txt").exists()
