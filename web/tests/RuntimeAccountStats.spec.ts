@@ -5,7 +5,7 @@ import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import type { RuntimeNode } from '@/api/runtimeNodes'
 
 const seat = (id: string, account: string, login: 'ready' | 'required' = 'ready') => ({ id, label: id, account, login, active: false })
-const node = (id: string, capabilities: Record<string, unknown>) => ({ id, name: id, capabilities, backends: [] }) as unknown as RuntimeNode
+const node = (id: string, capabilities: Record<string, unknown>, online = true) => ({ id, name: id, online, capabilities, backends: [] }) as unknown as RuntimeNode
 
 it('counts each account once per provider and estimates the monthly cost', () => {
   const nodes = [
@@ -19,6 +19,8 @@ it('counts each account once per provider and estimates the monthly cost', () =>
       antigravity: { installed: false, login: 'ready', account: 'x@example.com' },
       codex: { installed: true, login: 'required' },
     }),
+    // 离线节点上的账号不计入。
+    node('n3', { codex: { installed: true, login: 'ready', account: 'offline@example.com' } }, false),
   ]
   const wrapper = mount(RuntimeAccountStats, { props: { nodes }, global: { plugins: [i18n] } })
   const count = (p: string) => wrapper.get(`[data-test="account-count-${p}"] .count`).text()

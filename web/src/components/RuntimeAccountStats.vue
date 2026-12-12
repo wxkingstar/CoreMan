@@ -12,13 +12,15 @@ const { t } = useI18n()
 const MONTHLY_USD: Record<string, number> = { claude: 200, antigravity: 200, codex: 200, opencode: 10 }
 
 /**
- * 按账号统计：同一账号登录在几台节点、几个席位上只算一个。
+ * 按账号统计在线节点上的账号：同一账号登录在几台节点、几个席位上只算一个。
  * 读不到账号的席位（长期令牌、旧版节点）认不出是哪个号，可能与已有账号重复，不计入，只记个数提示。
  */
 function accounts(provider: string) {
   const keys = new Set<string>()
   let unknown = 0
   for (const node of props.nodes) {
+    // 离线节点不计入：停用、到期停机的机器上残留的登录信息不代表在用的号。
+    if (!node.online) continue
     const cap = node.capabilities[provider]
     if (!cap?.installed) continue
     const seats = cap.seats?.length ? cap.seats : [{ account: cap.account ?? '', login: cap.login }]
