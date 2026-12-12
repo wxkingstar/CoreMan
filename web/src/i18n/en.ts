@@ -418,6 +418,14 @@ const en = {
     createLink: 'Generate installation command', copyCommand: 'Copy installation command', rootRequired: 'Enter a valid absolute project root path', copyManually: 'Could not copy. Select and copy the command manually.',
     login: { ready: 'Signed in', required: 'Sign-in required', unknown: 'Sign-in status unknown', failed: 'Sign-in invalid', failedReason: 'Reason', failedCheckedAt: 'Checked {time}', failedNoDetail: 'The node did not report a reason', failedShowReason: 'Show why sign-in is invalid' }, linkState: { ready: 'Ready to install', used: 'Used', expired: 'Expired', revoked: 'Revoked' },
   },
+  films: {
+    heading: 'Discover CoreMan · Mandarin audio',
+    platform: 'Platform · Who connects your systems?',
+    checkout: 'Development · Where did the discount go?',
+    play: 'Play {name} ({duration})',
+    failed: 'Playback failed. Download the video to watch it.',
+    download: 'Download video (MP4)',
+  },
   workspace: {
     attention: 'Needs attention', approvalSample: 'Pending requests among the latest 50 applications. See Skill approvals for all records.', revision: 'Catalog revision for this request',
     staleApproval: 'The skill catalog has changed. Ask the requester to submit again; this request cannot be approved.',
