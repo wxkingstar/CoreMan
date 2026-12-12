@@ -173,6 +173,7 @@ coreman bots workspace-write demo-bot notes/new.md 文件 --new
 coreman bots workspace-git-status demo-bot
 coreman bots workspace-git-diff demo-bot src/app.py
 coreman bots workspace-init demo-bot              # 初始化或重试初始化
+coreman bots workspace-archives demo-bot          # 转存到对象存储的旧交付物与下载链接
 ```
 
 `workspace-write` 只能写 UTF-8 文本（不超过 1 MiB），会带上读到的文件哈希，读写之间文件被改过会拒绝；`--new` 只新建，目标已存在时失败。员工正在执行任务或工作目录正在迁移时不能写。
