@@ -50,7 +50,6 @@ const normalize = text => (text ?? '').replace(/\r\n/g, '\n').trim()
  */
 export function plan(days, existing, today) {
   const finished = days.filter(day => day.date < today).sort((a, b) => a.date.localeCompare(b.date))
-  const newest = finished.at(-1)?.date
   const actions = []
   for (const day of finished) {
     if (day.version) continue
@@ -58,7 +57,7 @@ export function plan(days, existing, today) {
     const title = titleFor(day)
     const body = renderBody(day)
     const current = existing.get(tag)
-    if (!current) actions.push({ kind: 'create', date: day.date, tag, title, body, latest: day.date === newest })
+    if (!current) actions.push({ kind: 'create', date: day.date, tag, title, body })
     else if (current.name !== title || normalize(current.body) !== normalize(body)) actions.push({ kind: 'update', date: day.date, tag, title, body })
   }
   return actions
@@ -89,9 +88,10 @@ async function main() {
   for (const action of actions) {
     if (action.kind === 'create') {
       const target = lastCommitOf(action.date)
-      console.log(`新建 ${action.tag} → ${target.slice(0, 8)}${action.latest ? '（Latest）' : ''}：${action.title}`)
+      console.log(`新建 ${action.tag} → ${target.slice(0, 8)}：${action.title}`)
       if (dryRun) continue
-      run('gh', ['release', 'create', action.tag, '--target', target, '--title', action.title, '--notes-file', '-', `--latest=${action.latest}`], action.body)
+      // 每日更新不发镜像也不带 compose.yaml，不能抢占 Latest，让 releases/latest 始终指向正式 vX.Y.Z 版本
+      run('gh', ['release', 'create', action.tag, '--target', target, '--title', action.title, '--notes-file', '-', '--latest=false'], action.body)
     } else {
       console.log(`更新 ${action.tag}：${action.title}`)
       if (dryRun) continue
