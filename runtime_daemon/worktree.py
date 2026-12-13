@@ -5,7 +5,8 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 `.coreman-` 前缀的目录文件管理看不到、换机复制也不带（worktree 元数据里是绝对路径）。
 
 定期刷新：拉取远端、主检出干净且停在默认分支时快进；清理闲置超过 IDLE_SECONDS 的已合并 worktree，
-连分支一起删。闲置按最近一次使用算（mark_used，每轮对话记一次，记在 worktree 的元数据目录里随
+连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
+闲置按最近一次使用算（mark_used，每轮对话记一次，记在 worktree 的元数据目录里随
 `.git` 走）：目录的修改时间每换一次机就被刷新，频繁换机的员工永远到不了闲置时间。
 「已合并」认三种：分支提交都在主干里（普通合并、快进）；把分支合进主干什么都不变
 （squash / rebase 合并后内容已在主干）；推送过、远端分支已被删（PR 合并或关闭后 GitHub 删的，
@@ -534,12 +535,16 @@ def merged(repo: Path, branch: str, base: str) -> bool:
 
 
 def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
-    """已合并就删（返回 True）；没合并、有已跟踪文件改动、或未跟踪文件太多时留着。"""
+    """已合并就删（返回 True）；没合并、有已跟踪文件改动、或未跟踪文件太多时留着。
+
+    认位置不认分支名：这个目录下的 worktree 都是平台按会话建的，Agent 把分支改了名或另起了分支
+    （`fix/…`、`feat/…`）的一样清。停在默认分支上的、没有分支（游离 HEAD）的不动。平台起的会话
+    分支随 worktree 删；别的分支名只在提交都在主干里时删（丢不了东西），否则留在主仓库里。"""
     restore_skipped(tree)
     restore_uncommitted(repo, tree)
     restore_dropped(tree)
     branch = git(tree, "branch", "--show-current")
-    if not base or not branch.startswith(BRANCH_PREFIX) or not merged(repo, branch, base):
+    if not base or not branch or branch == base or not merged(repo, branch, base):
         return False
     status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
     entries = [e for e in status.split("\0") if e]
@@ -549,7 +554,13 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     if untracked and not stash_untracked(repo, tree, untracked, now):
         return False
     git(repo, "worktree", "remove", "--", str(tree))
-    git(repo, "branch", "-D", branch)
+    if branch.startswith(BRANCH_PREFIX):
+        git(repo, "branch", "-D", branch)
+        return True
+    # 另起分支后剩下的会话分支同样处理：下次这个会话再来，从最新主干重建，不停在旧提交上。
+    for name in (branch, BRANCH_PREFIX + tree.name):
+        if succeeds(repo, "merge-base", "--is-ancestor", f"refs/heads/{name}", f"origin/{base}"):
+            succeeds(repo, "branch", "-D", name)
     return True
 
 

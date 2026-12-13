@@ -23,6 +23,12 @@
    - 隐藏目录里（路径上有一段 `.` 开头）不含仓库的大块头（一个条目合计 BULK_BYTES 或 BULK_FILES
      个文件以上，构建出的二进制、预览运行目录、包管理器的仓库）：挪进 `.coreman-expired/`。
    小的证据、日志、报告留在原地；看得见的目录（`reports/` 等）里克隆之外的文件多大都不动。
+   Agent 建在工作目录 `.git/` 里的任务目录（`.git/t123-source`）同样算。
+7. 失效的子代理 worktree（`.git` 文件指的元数据目录已经不在：换机带过来的残留，Git 认不出它了）
+   闲置 CLONE_SECONDS：里面的文件逐个核对，内容在主仓库的历史里（任何引用够得着）的不留；不在的
+   合计不超过 TRASH_LIMIT 就挪进 `.coreman-expired/`，然后整个删掉。超过的、里面还有仓库的留着。
+8. 工作目录（或多仓库工作区里各仓库）的 `.git/objects/pack` 里对象完全相同的包只留一个，多出来的
+   挪进 `.coreman-expired/`（见 dedupe_packs）。
 
 不碰：工作目录本身（员工的主检出）、用过开发模式的仓库（有 `.coreman-worktrees`，由 worktree 管）、
 `.coreman-` 开头的平台目录、Agent 配置目录（技能可能带虚拟环境）、依赖目录内部。
@@ -32,17 +38,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Callable
 from pathlib import Path
 
 from .agent import OperationError
 from .workspace import BUILD_CACHE_NAMES
-from .worktree import CLEAN_KEEP, DIRECTORY, TRASH_LIMIT, admin_dir, git, nested_repos
+from .worktree import (
+    CLEAN_KEEP,
+    DIRECTORY,
+    TRASH_LIMIT,
+    admin_dir,
+    git,
+    is_repo,
+    nested_repos,
+)
 
 LOG = logging.getLogger("coreman-runtime")
 
@@ -69,6 +85,11 @@ BULK_BYTES = 50 * 1024 * 1024
 BULK_FILES = 2000
 # 量一个条目最多看这么多个文件和目录，看不完当作还在用。
 SCAN_LIMIT = 200_000
+# 包的附属文件：有这些的包 Git 另有用途（保留、部分克隆、待回收对象），去重时不碰。
+PACK_PINS = (".keep", ".promisor", ".mtimes")
+PACK_PARTS = (".pack", ".idx", ".rev", ".bitmap")
+# 包的索引文件（版本 2）开头：魔数、版本号，后面是 256 项的扇出表。
+IDX_HEADER = b"\xfftOc\x00\x00\x00\x02"
 TMP = "tmp"
 EXPIRED = ".coreman-expired"
 # Claude Code 子代理的 worktree 相对检出的位置。
@@ -182,7 +203,7 @@ def tidy_checkout(
 
 def task_dirs(root: Path) -> list[tuple[Path, int]]:
     """任务目录和它的任务号：工作目录根下的临时目录（不是检出、平台目录、Agent 配置目录）里，名字以
-    `t<任务号>` 开头的目录。"""
+    `t<任务号>` 开头的目录。工作目录自己的 `.git/` 里也看：有 Agent 把任务克隆建在那里。"""
 
     def folders(directory: Path) -> list[Path]:
         try:
@@ -193,9 +214,9 @@ def task_dirs(root: Path) -> list[tuple[Path, int]]:
     found = []
     for top in folders(root):
         name = top.name
-        if name == ".git" or name.startswith(".coreman-") or name in CLEAN_KEEP:
+        if name.startswith(".coreman-") or name in CLEAN_KEEP:
             continue
-        if not scratch((name,)) or os.path.lexists(top / ".git"):
+        if name != ".git" and (not scratch((name,)) or os.path.lexists(top / ".git")):
             continue
         for entry in folders(top):
             match = TASK_NAME.match(entry.name)
@@ -278,7 +299,7 @@ def tidy(
     """清理一个员工工作目录，返回各类处理了几个。closed 是平台查到的已关闭任务（任务号 → 关闭
     时间）：关闭满 TASK_SECONDS 的任务目录按已结束的收；没给、没查到的按普通临时位置处理。"""
     now = time.time() if now is None else now
-    counts = {"cache": 0, "clone": 0, "venv": 0, "tmp": 0, "bulk": 0}
+    counts = {"cache": 0, "clone": 0, "venv": 0, "tmp": 0, "bulk": 0, "pack": 0}
     keep = {root}
     for repo in nested_repos(root):
         if (repo / DIRECTORY).is_dir():
@@ -307,10 +328,15 @@ def tidy(
         counts["bulk"] += 1
         return True
 
-    def walk(directory: Path, relative: tuple[str, ...], over: bool = False) -> bool:
-        """over：directory 在已结束任务的任务目录里。"""
+    def walk(
+        directory: Path,
+        relative: tuple[str, ...],
+        over: bool = False,
+        only: list[Path] | None = None,
+    ) -> bool:
+        """over：directory 在已结束任务的任务目录里。only：只看 directory 下的这几项。"""
         try:
-            entries = sorted(directory.iterdir())
+            entries = sorted(directory.iterdir()) if only is None else only
         except OSError:
             return True
         for entry in entries:
@@ -357,15 +383,22 @@ def tidy(
                 return False
         return True
 
-    walk(root, ())
+    if walk(root, ()):
+        # 遍历不进 `.git`；里面已结束任务的任务目录单独看。
+        walk(root / ".git", (".git",), only=sorted(p for p in ended if p.parent == root / ".git"))
     for tree in agent_trees(root):
         try:
-            done = tidy_agent_tree(root, tree, now)
+            done = tidy_agent_tree(root, tree, now, budget.deadline)
         except (OperationError, OSError) as exc:
             LOG.warning("agent worktree cleanup failed: %s", str(exc)[:200])
             continue
         if done:
             counts[done] += 1
+    for repo in [root] if is_repo(root) else nested_repos(root):
+        try:
+            counts["pack"] += dedupe_packs(root, repo, now)
+        except OSError as exc:
+            LOG.warning("duplicate pack cleanup failed: %s", type(exc).__name__)
     counts["tmp"] = expire_tmp(root, now)
     purge_expired(root / EXPIRED, now)
     if any(counts.values()):
@@ -402,7 +435,113 @@ def agent_trees(root: Path) -> list[Path]:
     return found
 
 
-def tidy_agent_tree(root: Path, tree: Path, now: float) -> str | None:
+def plain_files(tree: Path, deadline: float) -> tuple[list[Path], float] | None:
+    """失效 worktree 里的普通文件（工具生成的目录不进去，链接和顶层的 `.git` 文件不算）和里面最新的
+    修改时间。里面还有仓库、到点了还没看完、读不了时返回 None。"""
+
+    def fail(error: OSError) -> None:
+        raise error
+
+    files, latest, seen = [], mtime(tree), 0
+    try:
+        for parent, dirs, names in os.walk(tree, onerror=fail):
+            here = Path(parent)
+            if ".git" in dirs or (".git" in names and here != tree):
+                return None
+            dirs[:] = [d for d in dirs if d not in GENERATED]
+            seen += len(dirs) + len(names)
+            if seen > SCAN_LIMIT or time.monotonic() > deadline:
+                return None
+            for name in dirs + names:
+                info = os.lstat(here / name)
+                latest = max(latest, info.st_mtime)
+                if name in names and os.path.isfile(here / name) and not (here / name).is_symlink():
+                    if here != tree or name != ".git":
+                        files.append(here / name)
+    except OSError:
+        return None
+    return files, latest
+
+
+def unreachable(repo: Path, files: list[Path], deadline: float) -> list[Path] | None:
+    """files 里内容不在 repo 的历史里（任何引用都够不着）的那些；算不出来返回 None。
+
+    文件内容按原样算 blob 编号，不过换行、LFS 这类过滤器：仓库用了过滤器的文件对不上，当作不在。
+    只在对象库里、没有引用够得着的（暂存过没提交）也当作不在：Git 迟早会回收它。"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # --stdin-paths 一行一个路径：名字里带换行的没法给，直接当作不在。
+    plain = [f for f in files if "\n" not in str(f)]
+    pending: dict[bytes, list[Path]] = {}
+    if plain:
+        try:
+            hashed = subprocess.run(
+                ["git", "hash-object", "--no-filters", "--stdin-paths"],
+                cwd=repo,
+                env=env,
+                input=b"".join(os.fsencode(f) + b"\n" for f in plain),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=max(1.0, deadline - time.monotonic()),
+                check=True,
+            ).stdout.split()
+        except (OSError, subprocess.SubprocessError):
+            return None
+        if len(hashed) != len(plain):
+            return None
+        for blob, path in zip(hashed, plain, strict=True):
+            pending.setdefault(blob, []).append(path)
+        try:
+            proc = subprocess.Popen(
+                ["git", "rev-list", "--objects", "--all"],
+                cwd=repo,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError:
+            return None
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                pending.pop(line.split(None, 1)[0], None)
+                if not pending:
+                    break
+                if time.monotonic() > deadline:
+                    return None
+            else:
+                if proc.wait() != 0:
+                    return None
+        finally:
+            proc.kill()
+            proc.wait()
+            if proc.stdout is not None:
+                proc.stdout.close()
+    return [f for f in files if "\n" in str(f)] + [f for group in pending.values() for f in group]
+
+
+def drop_broken_tree(root: Path, tree: Path, now: float, deadline: float) -> str | None:
+    """失效的子代理 worktree：内容不在所在仓库历史里的文件挪进过期区，然后整个删掉。所在的不是仓库、
+    还没闲置够、要留的超过 TRASH_LIMIT、核对不了时不动。"""
+    base = tree.parent.parent.parent
+    scan = plain_files(tree, deadline) if os.path.lexists(base / ".git") else None
+    if scan is None or now - scan[1] <= CLONE_SECONDS:
+        return None
+    extra = unreachable(base, scan[0], deadline)
+    if extra is None or sum(f.lstat().st_size for f in extra) > TRASH_LIMIT:
+        return None
+    for path in extra:
+        expire(root, path, now)
+    shutil.rmtree(tree, ignore_errors=True)
+    return "clone"
+
+
+def tidy_agent_tree(root: Path, tree: Path, now: float, deadline: float) -> str | None:
+    broken = admin_dir(tree)
+    if broken is None or not broken.is_dir():
+        # 元数据目录不在了：git 在这里什么都做不了，下面的检查全会报错。
+        return drop_broken_tree(root, tree, now, deadline)
     idle = now - last_used(tree)
     if idle <= CACHE_SECONDS:
         return None
@@ -429,6 +568,58 @@ def tidy_agent_tree(root: Path, tree: Path, now: float) -> str | None:
         return "cache" if removed else None
     git(main, "worktree", "remove", "--", str(tree))
     return "clone"
+
+
+def pack_objects(idx: Path) -> bytes | None:
+    """包里有哪些对象：索引文件里排好序的对象名表，原样返回。不是版本 2 的索引、读不了、长度对不上
+    时返回 None。"""
+    try:
+        with open(idx, "rb") as handle:
+            head = handle.read(len(IDX_HEADER) + 1024)
+            if len(head) != len(IDX_HEADER) + 1024 or not head.startswith(IDX_HEADER):
+                return None
+            count, total = int.from_bytes(head[-4:], "big"), idx.stat().st_size
+            # 对象名之后还有每个对象 4 字节校验、4 字节偏移，末尾两个与对象名等长的校验和：
+            # 据此分出对象名是 32 字节（SHA-256 仓库）还是 20 字节。
+            width = next((w for w in (32, 20) if total >= len(head) + count * (w + 8) + 2 * w), 0)
+            names = handle.read(count * width)
+            return names if names and len(names) == count * width else None
+    except OSError:
+        return None
+
+
+def dedupe_packs(root: Path, repo: Path, now: float) -> int:
+    """repo 的对象库里，对象完全相同的包只留最新的一个，多出来的挪进过期区；返回挪走几个。
+
+    一模一样的对象存了两遍，少一份什么都不丢。只在两个包都闲置 CACHE_SECONDS 之后动：`git repack`
+    写完新包、还没删旧包的那一刻，新旧两个包也会一样，这时插手可能和它各删一个。有 Git 另作他用的
+    包（PACK_PINS）、多包索引、正在跑的 gc 时不碰。"""
+    folder = repo / ".git" / "objects" / "pack"
+    if folder.is_symlink() or not folder.is_dir():
+        return 0
+    if (folder / "multi-pack-index").exists() or (repo / ".git" / "gc.pid").exists():
+        return 0
+    seen: dict[bytes, Path] = {}
+    moved = 0
+    packs = sorted(folder.glob("pack-*.pack"), key=lambda p: (-mtime(p), p.name))
+    for pack in packs:
+        idx = pack.with_suffix(".idx")
+        if pack.is_symlink() or any(pack.with_suffix(s).exists() for s in PACK_PINS):
+            continue
+        if now - max(mtime(pack), mtime(idx)) <= CACHE_SECONDS:
+            continue
+        names = pack_objects(idx)
+        if names is None:
+            continue
+        key = hashlib.sha256(names).digest()
+        if key not in seen:
+            seen[key] = pack
+            continue
+        for suffix in PACK_PARTS:
+            if os.path.lexists(pack.with_suffix(suffix)):
+                expire(root, pack.with_suffix(suffix), now)
+        moved += 1
+    return moved
 
 
 def newest(path: Path, budget: Budget) -> float | None:

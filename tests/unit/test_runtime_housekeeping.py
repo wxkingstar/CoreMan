@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 import subprocess
 import time
 
@@ -483,3 +484,161 @@ def test_agent_asks_the_platform_which_tasks_are_closed(tmp_path, bare, monkeypa
     monkeypatch.setattr(agent, "report", lambda endpoint, body: answer)
     agent.tidy_workspaces(["mine"])
     assert not checkout.exists()
+
+
+def broken_tree(repo, name):
+    """换机带过来的子代理 worktree：目录还在，主仓库里它的元数据目录没了。"""
+    tree = agent_tree(repo, name)
+    shutil.rmtree(repo / ".git" / "worktrees" / name)
+    return tree
+
+
+def test_broken_subagent_worktree_goes_and_content_outside_history_is_set_aside(root, bare):
+    repo = clone(bare, root / "repos" / "api", deps=False)
+    tree = agent_tree(repo, "moved")
+    (tree / "fix.txt").write_text("committed\n")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "fix")
+    shutil.rmtree(repo / ".git" / "worktrees" / "moved")
+    (tree / "README.md").write_text("edited\n")
+    (tree / "notes.md").write_text("draft\n")
+    (tree / "data").mkdir()
+    (tree / "data" / "result.csv").write_text("x")
+    recent = broken_tree(repo, "recent")
+    (recent / "notes.md").write_text("draft\n")
+    age(tree, 4 * DAY)
+
+    assert housekeeping.tidy(root, NOW)["clone"] == 1
+
+    assert not tree.exists()
+    kept = expired(root) / "repos" / "api" / ".claude" / "worktrees" / "moved"
+    # 历史里没有的才留：改了没提交的、没被跟踪的、被忽略的；提交过的在分支上，依赖能重装。
+    assert sorted(str(p.relative_to(kept)) for p in kept.rglob("*") if p.is_file()) == [
+        "README.md",
+        "data/result.csv",
+        "notes.md",
+    ]
+    assert (kept / "README.md").read_text() == "edited\n"
+    assert git(repo, "show", "worktree-moved:fix.txt") == "committed"
+    # 刚落位的不动。
+    assert (recent / "notes.md").exists() and (recent / "node_modules").exists()
+
+
+@pytest.mark.parametrize("case", ["large", "nested-repo", "no-repository", "unreadable-history"])
+def test_broken_subagent_worktree_that_cannot_be_checked_is_kept(root, bare, case, monkeypatch):
+    repo = clone(bare, root / "repos" / "api", deps=False)
+    tree = broken_tree(repo, "moved")
+    (tree / "notes.md").write_text("x" * 100)
+    if case == "large":
+        monkeypatch.setattr(housekeeping, "TRASH_LIMIT", 10)
+    elif case == "nested-repo":
+        nested = tree / "vendor"
+        nested.mkdir()
+        git(nested, "init", "-q", "-b", "main")
+    elif case == "no-repository":
+        # 所在目录不是仓库：没有历史可以核对。
+        shutil.move(tree, root / ".claude" / "worktrees" / "moved")
+        tree = root / ".claude" / "worktrees" / "moved"
+    else:
+        (repo / ".git" / "HEAD").write_text("broken\n")
+    age(tree, 30 * DAY)
+    counts = housekeeping.tidy(root, NOW)
+    assert counts["clone"] == 0
+    assert (tree / "notes.md").exists() and (tree / "README.md").exists()
+    assert expired(root) is None
+
+
+def test_task_clone_inside_the_workspace_git_directory_follows_the_closed_task_rule(root, bare):
+    root.rmdir()
+    git(root.parent, "clone", "-q", str(bare), str(root))
+    done = littered(bare, root / ".git" / "t12-source.ab12")
+    running = littered(bare, root / ".git" / "t13-source.cd34")
+    unpushed = clone(bare, root / ".git" / "t12-fix", deps=False)
+    (unpushed / "a.txt").write_text("a")
+    git(unpushed, "add", ".")
+    git(unpushed, "commit", "-q", "-m", "local")
+    for path in (done, running, unpushed):
+        age(path, 5 * DAY)
+    found = {(p.name, n) for p, n in housekeeping.task_dirs(root)}
+    assert found == {("t12-source.ab12", 12), ("t13-source.cd34", 13), ("t12-fix", 12)}
+
+    # 平台没说任务关了：`.git` 里的照旧不看。
+    assert housekeeping.tidy(root, NOW)["clone"] == 0
+    assert (done / ".git").is_dir()
+
+    assert housekeeping.tidy(root, NOW, {12: NOW - 5 * DAY})["clone"] == 1
+    assert not done.exists()
+    assert (expired(root) / ".git" / "t12-source.ab12" / "probe_test.py").exists()
+    # 任务还开着的、有没推送提交的留着；主仓库自己没受影响。
+    assert (running / ".git").is_dir() and (running / "probe_test.py").exists()
+    assert (unpushed / ".git").is_dir() and (unpushed / "a.txt").exists()
+    git(root, "fsck", "--full")
+    assert git(root, "status", "--porcelain") == ""
+
+
+def packed_twice(path, object_format="sha1"):
+    """对象库里有两个对象完全相同、内容不同（压缩级别不一样）的包；返回 (旧包, 新包)。"""
+    path.mkdir(parents=True, exist_ok=True)
+    git(path, "init", "-q", "-b", "main", f"--object-format={object_format}")
+    (path / "README.md").write_text("one\n" * 200)
+    git(path, "add", ".")
+    git(path, "commit", "-q", "-m", "init")
+    git(path, "repack", "-a", "-d", "-q")
+    folder = path / ".git" / "objects" / "pack"
+    [old] = list(folder.glob("*.pack"))
+    git(path, "-c", "core.compression=0", "-c", "pack.compression=0", "repack", "-a", "-F", "-q")
+    [new] = [p for p in folder.glob("*.pack") if p != old]
+    return old, new
+
+
+def age_pack(pack, seconds):
+    for path in pack.parent.glob(pack.stem + ".*"):
+        os.utime(path, (NOW - seconds, NOW - seconds))
+
+
+@pytest.mark.parametrize("object_format", ["sha1", "sha256"])
+def test_duplicate_pack_is_set_aside_and_every_object_stays(root, object_format):
+    # 多仓库工作区里的一个仓库。
+    repo = root / "repos" / "api"
+    old, new = packed_twice(repo, object_format)
+    age_pack(old, 9 * DAY)
+    age_pack(new, 5 * DAY)
+    objects = git(repo, "rev-list", "--objects", "--all")
+
+    assert housekeeping.tidy(root, NOW)["pack"] == 1
+
+    assert new.exists() and new.with_suffix(".idx").exists()
+    assert not old.exists() and not old.with_suffix(".idx").exists()
+    moved = expired(root) / "repos" / "api" / ".git" / "objects" / "pack"
+    assert (moved / old.name).exists() and (moved / old.with_suffix(".idx").name).exists()
+    git(repo, "fsck", "--full")
+    assert git(repo, "rev-list", "--objects", "--all") == objects
+    assert git(repo, "show", "HEAD:README.md") == ("one\n" * 200).strip()
+    assert housekeeping.tidy(root, NOW)["pack"] == 0
+
+
+@pytest.mark.parametrize("case", ["fresh", "kept", "different", "multi-pack-index", "gc-running"])
+def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
+    root.rmdir()
+    old, new = packed_twice(root)
+    if case == "different":
+        # 第二个包只有后来的对象：不是重复。
+        new.unlink()
+        new.with_suffix(".idx").unlink()
+        (root / "more.txt").write_text("more\n")
+        git(root, "add", ".")
+        git(root, "commit", "-q", "-m", "more")
+        git(root, "repack", "-q")
+        [new] = [p for p in old.parent.glob("*.pack") if p != old]
+    elif case == "kept":
+        old.with_suffix(".keep").write_text("")
+    elif case == "multi-pack-index":
+        git(root, "multi-pack-index", "write")
+    elif case == "gc-running":
+        (root / ".git" / "gc.pid").write_text("1 host\n")
+    age_pack(old, 9 * DAY)
+    if case != "fresh":
+        age_pack(new, 5 * DAY)
+    assert housekeeping.tidy(root, NOW)["pack"] == 0
+    assert old.exists() and new.exists()
+    assert expired(root) is None
