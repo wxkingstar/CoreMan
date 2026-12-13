@@ -633,17 +633,21 @@ def midx_use(folder: Path) -> dict[str, int] | None:
 def rewrite_midx(repo: Path, names: list[str]) -> bool:
     """让 repo 的多包索引只管 names 这些包（`.idx` 文件名）；写成了返回 True。"""
     try:
-        subprocess.run(
+        done = subprocess.run(
             ["git", "multi-pack-index", "write", "--stdin-packs"],
             cwd=repo,
             env=git_env(),
             input="".join(f"{n}\n" for n in names).encode(),
             stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=120,
-            check=True,
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as exc:
+        LOG.warning("multi-pack index rewrite failed: %s", type(exc).__name__)
+        return False
+    if done.returncode:
+        reason = done.stderr.decode(errors="replace").strip()[-200:]
+        LOG.warning("multi-pack index rewrite failed: %s", reason)
         return False
     return True
 
