@@ -1214,16 +1214,32 @@ class Agent:
                 continue
             if path.is_symlink() or not path.is_dir():
                 continue
+            closed = self.closed_tasks(sorted({n for _, n in housekeeping.task_dirs(path)}))
             if not self.lock.acquire(blocking=False):
                 return
             try:
                 if not marker_data(path).get("syncing"):
-                    housekeeping.tidy(path)
+                    housekeeping.tidy(path, closed=closed)
             except (OperationError, OSError) as exc:
                 event = {"event": "workspace_cleanup_failed", "error": type(exc).__name__}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
             finally:
                 self.lock.release()
+
+    def closed_tasks(self, numbers: list[int]) -> dict[int, float]:
+        """这些任务号里已经关闭（完成或取消）的任务和关闭时间。问不到（平台版本较旧没有这个接口、
+        网络不通、回答不对）时当作都没关闭：任务目录照普通临时位置的规矩清。"""
+        closed: dict[int, float] = {}
+        try:
+            for start in range(0, len(numbers), 500):
+                data = self.report(
+                    "workspaces/closed-tasks", {"numbers": numbers[start : start + 500]}
+                )
+                for number, stamp in data["data"]["closed"].items():
+                    closed[int(number)] = float(stamp)
+        except (OperationError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
+        return closed
 
     def archive_deliverables(self) -> None:
         """把员工目录里旧的交付物转存到平台对象存储（见 archive）。平台没启用时一天后再问。"""

@@ -284,3 +284,202 @@ def test_idle_subagent_worktrees_lose_caches_then_go_while_their_branches_stay(r
     assert git(repo, "log", "-1", "--format=%s", "worktree-done") == "fix"
     assert (dirty / "draft.txt").exists() and not (dirty / "node_modules").exists()
     assert (recent / "node_modules").exists()
+
+
+def expired(root):
+    """过期区里这一轮挪进去的那一批（没有就是 None）。"""
+    folder = root / housekeeping.EXPIRED
+    if not folder.is_dir():
+        return None
+    [batch] = list(folder.iterdir())
+    return batch
+
+
+def test_task_directories_are_named_after_a_task_under_top_level_scratch_places(root, bare):
+    for name in (
+        ".coreman/t12",
+        ".coreman/t12x",
+        ".coreman/tools",
+        "reports/T7-login-fix",
+        "notes/t9",
+        ".claude/t3",
+        ".coreman-state/t4",
+    ):
+        (root / name).mkdir(parents=True)
+    clone(bare, root / ".review" / "t5", deps=False)
+    clone(bare, root / ".scratch-clone", deps=False)
+    (root / ".scratch-clone" / "t6").mkdir()
+    found = {(str(p.relative_to(root)), n) for p, n in housekeeping.task_dirs(root)}
+    assert found == {(".coreman/t12", 12), ("reports/T7-login-fix", 7), (".review/t5", 5)}
+
+
+def littered(bare, target):
+    """一份推送干净、但留着没被跟踪的东西的克隆：依赖、探测脚本、被忽略的数据、装进来的技能。"""
+    checkout = clone(bare, target)
+    (checkout / "__pycache__").mkdir()
+    (checkout / "__pycache__" / "probe.pyc").write_text("x")
+    (checkout / "probe_test.py").write_text("assert True\n")
+    (checkout / "data").mkdir()
+    (checkout / "data" / "result.csv").write_text("x")
+    (checkout / ".agents" / "skills" / "demo").mkdir(parents=True)
+    (checkout / ".agents" / "skills" / "demo" / "SKILL.md").write_text("x")
+    return checkout
+
+
+def test_clone_of_a_closed_task_goes_and_its_untracked_files_are_set_aside(root, bare):
+    done = littered(bare, root / ".coreman" / "t12" / "demo-api")
+    report = littered(bare, root / "reports" / "t12-review" / "demo-web")
+    running = littered(bare, root / ".coreman" / "t13" / "demo-api")
+    just_closed = littered(bare, root / ".coreman" / "t14" / "demo-api")
+    unknown = littered(bare, root / ".coreman" / "t15" / "demo-api")
+    elsewhere = littered(bare, root / "review" / "demo-api")
+    for path in (done, report, running, just_closed, unknown, elsewhere):
+        age(path, 5 * DAY)
+    closed = {12: NOW - 5 * DAY, 14: NOW - DAY}
+
+    # 平台没说任务关了：没被跟踪的文件照旧拦着，一个都不删。
+    assert housekeeping.tidy(root, NOW)["clone"] == 0
+    assert (done / ".git").is_dir() and (done / "probe_test.py").exists()
+
+    assert housekeeping.tidy(root, NOW, closed)["clone"] == 2
+    assert not done.exists() and not report.exists()
+    batch = expired(root)
+    kept = batch / ".coreman" / "t12" / "demo-api"
+    assert (kept / "probe_test.py").read_text() == "assert True\n"
+    assert (kept / "data" / "result.csv").exists()
+    assert (kept / ".agents" / "skills" / "demo" / "SKILL.md").exists()
+    assert (batch / "reports" / "t12-review" / "demo-web" / "probe_test.py").exists()
+    # 能重新生成的不留；克隆本身（.git 与被跟踪的文件）在远端，也不留。
+    assert sorted(p.name for p in kept.iterdir()) == [".agents", "data", "probe_test.py"]
+    # 任务还开着、刚关闭、平台查不到的，以及不在任务目录里的克隆：照旧。
+    for path in (running, just_closed, unknown, elsewhere):
+        assert (path / ".git").is_dir() and (path / "probe_test.py").exists()
+
+
+@pytest.mark.parametrize(
+    "change", ["unpushed", "stash", "modified", "no-remote", "large", "nested-repo"]
+)
+def test_clone_of_a_closed_task_with_work_not_on_the_remote_is_kept(
+    root, bare, change, monkeypatch
+):
+    checkout = clone(bare, root / ".coreman" / "t12" / "demo-api", deps=False)
+    if change == "unpushed":
+        (checkout / "a.txt").write_text("a")
+        git(checkout, "add", ".")
+        git(checkout, "commit", "-q", "-m", "local")
+    elif change == "stash":
+        (checkout / "README.md").write_text("changed\n")
+        git(checkout, "stash", "-q")
+    elif change == "modified":
+        (checkout / "README.md").write_text("changed\n")
+    elif change == "no-remote":
+        git(checkout, "remote", "remove", "origin")
+    elif change == "large":
+        monkeypatch.setattr(housekeeping, "TRASH_LIMIT", 10)
+        (checkout / "export.bin").write_text("x" * 100)
+    else:
+        nested = checkout / "vendor"
+        nested.mkdir()
+        git(nested, "init", "-q", "-b", "main")
+        (nested / "a.txt").write_text("a")
+        git(nested, "add", ".")
+        git(nested, "commit", "-q", "-m", "local")
+    (checkout / "probe_test.py").write_text("assert True\n")
+    age(checkout, 15 * DAY)
+    counts = housekeeping.tidy(root, NOW, {12: NOW - 10 * DAY})
+    assert counts["clone"] == 0
+    # 克隆留着，里面没被跟踪的文件也没被挪走。
+    assert (checkout / ".git").is_dir() and (checkout / "probe_test.py").exists()
+    assert expired(root) is None
+
+
+def test_bulky_leftovers_of_a_closed_task_expire_and_small_evidence_stays(root, bare, monkeypatch):
+    monkeypatch.setattr(housekeeping, "BULK_BYTES", 1000)
+    monkeypatch.setattr(housekeeping, "BULK_FILES", 5)
+    big = "x" * 2000
+    task = root / ".coreman" / "t12"
+    for name in ("runtime/node_modules/pkg", "evidence", "pkg-store", "scripts/node_modules/pkg"):
+        (task / name).mkdir(parents=True)
+    (task / "demo-api-linux").write_text(big)
+    (task / "runtime" / "server").write_text(big)
+    (task / "runtime" / "node_modules" / "pkg" / "index.js").write_text("x")
+    (task / "evidence" / "shot.png").write_text("x")
+    (task / "evidence" / "run.log").write_text("x")
+    (task / "notes.md").write_text("x")
+    for n in range(6):
+        (task / "pkg-store" / f"{n}.tgz").write_text("x")
+    (task / "scripts" / "check.js").write_text("x")
+    (task / "scripts" / "node_modules" / "pkg" / "index.js").write_text("x")
+    # 目录里有克隆（还带着没推送的提交）：不整个挪，克隆留着，旁边的大文件照挪。
+    work = clone(bare, task / "work" / "demo-api", deps=False)
+    (work / "a.txt").write_text("a")
+    git(work, "add", ".")
+    git(work, "commit", "-q", "-m", "local")
+    (task / "work" / "dump.bin").write_text(big)
+    # 看得见的任务目录：克隆之外的文件多大都不动，工具生成的目录照删。
+    report = root / "reports" / "t12-summary"
+    (report / "node_modules" / "pkg").mkdir(parents=True)
+    (report / "report.md").write_text("x")
+    (report / "appendix.bin").write_text(big)
+    # 任务还开着的任务目录。
+    running = root / ".coreman" / "t13"
+    (running / "node_modules").mkdir(parents=True)
+    (running / "demo-api-linux").write_text(big)
+    for path in (task, report, running):
+        age(path, 5 * DAY)
+    (task / "fresh.bin").write_text(big)
+
+    counts = housekeeping.tidy(root, NOW, {12: NOW - 5 * DAY})
+
+    assert counts["bulk"] == 4 and counts["cache"] == 2 and counts["clone"] == 0
+    left = sorted(str(p.relative_to(task)) for p in task.rglob("*") if ".git" not in p.parts)
+    assert left == [
+        "evidence",
+        "evidence/run.log",
+        "evidence/shot.png",
+        "fresh.bin",
+        "notes.md",
+        "scripts",
+        "scripts/check.js",
+        "work",
+        "work/demo-api",
+        "work/demo-api/.gitignore",
+        "work/demo-api/README.md",
+        "work/demo-api/a.txt",
+    ]
+    moved = expired(root) / ".coreman" / "t12"
+    assert sorted(p.name for p in moved.iterdir()) == [
+        "demo-api-linux",
+        "pkg-store",
+        "runtime",
+        "work",
+    ]
+    assert (moved / "runtime" / "server").exists() and (moved / "work" / "dump.bin").exists()
+    assert sorted(p.name for p in report.iterdir()) == ["appendix.bin", "report.md"]
+    assert (running / "demo-api-linux").exists() and (running / "node_modules").exists()
+
+
+def test_agent_asks_the_platform_which_tasks_are_closed(tmp_path, bare, monkeypatch):
+    from runtime_daemon.agent import OperationError
+
+    base = tmp_path / "nodes"
+    checkout = littered(bare, base / "mine" / ".coreman" / "t12" / "demo-api")
+    (base / "mine" / "reports" / "t30").mkdir(parents=True)
+    age(checkout, 5 * DAY)
+    agent = make_agent(base, tmp_path)
+    asked = []
+
+    def refuse(endpoint, body):
+        asked.append((endpoint, body))
+        raise OperationError("上报失败（HTTP 404）")
+
+    # 平台没有这个接口：照旧规矩清，克隆留着。
+    monkeypatch.setattr(agent, "report", refuse)
+    agent.tidy_workspaces(["mine"])
+    assert asked == [("workspaces/closed-tasks", {"numbers": [12, 30]})]
+    assert (checkout / ".git").is_dir()
+
+    answer = {"code": 0, "data": {"closed": {"12": time.time() - 5 * DAY}}}
+    monkeypatch.setattr(agent, "report", lambda endpoint, body: answer)
+    agent.tidy_workspaces(["mine"])
+    assert not checkout.exists()

@@ -10,7 +10,7 @@ from sqlalchemy import select
 
 from coreman.cli import main
 from coreman.core.bots import stale_copies, workspace_usage
-from coreman.core.db.models import AuditLog, User, WorkspaceCopy, WorkspaceUsage
+from coreman.core.db.models import AuditLog, User, WorkspaceCopy, WorkspaceUsage, WorkTask
 from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_as, login_existing
 from tests.api.test_admin_cli import add_user
@@ -86,6 +86,33 @@ async def test_report_rejects_malformed_numbers(client, db_session):
     assert (await client.post(REPORT, json=body, headers=headers)).status_code == 422
     body = {"server_id": str(relay.id), "workspaces": [measured("relative/path")]}
     assert (await client.post(REPORT, json=body, headers=headers)).status_code == 422
+
+
+async def test_node_asks_which_tasks_are_closed(client, db_session):
+    _, relay, headers = await prepare(db_session)
+    closed_at = utcnow() - timedelta(days=5)
+    tasks = [
+        WorkTask(title="done", status="done", closed_at=closed_at),
+        WorkTask(title="cancelled", status="cancelled", closed_at=closed_at),
+        WorkTask(title="running", status="in_progress"),
+    ]
+    db_session.add_all(tasks)
+    await db_session.commit()
+    done, cancelled, running = (int(task.code.removeprefix("T-")) for task in tasks)
+    url = "/api/infra/workspaces/closed-tasks"
+    body = {"server_id": str(relay.id), "numbers": [done, cancelled, running, 10**9]}
+    # 只认实例令牌。
+    assert (await client.post(url, json=body)).status_code in (401, 403)
+
+    response = await client.post(url, json=body, headers=headers)
+    assert response.status_code == 200, response.text
+    # 还开着的、没有这个号的不在里面。
+    assert response.json()["data"]["closed"] == {
+        str(done): closed_at.timestamp(),
+        str(cancelled): closed_at.timestamp(),
+    }
+    too_many = {"server_id": str(relay.id), "numbers": list(range(501))}
+    assert (await client.post(url, json=too_many, headers=headers)).status_code == 422
 
 
 def test_warnings_follow_the_switch_limits():
