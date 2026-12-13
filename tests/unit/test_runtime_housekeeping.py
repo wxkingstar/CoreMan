@@ -24,6 +24,11 @@ def git(cwd, *args):
 def identity(monkeypatch, tmp_path):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    # 新版 Git 提交、拉取之后会在后台自动整理仓库（建锁文件、重新打包），和用例抢着改同一个目录。
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "2")
+    for at, (key, value) in enumerate({"maintenance.auto": "false", "gc.auto": "0"}.items()):
+        monkeypatch.setenv(f"GIT_CONFIG_KEY_{at}", key)
+        monkeypatch.setenv(f"GIT_CONFIG_VALUE_{at}", value)
     for key in ("AUTHOR", "COMMITTER"):
         monkeypatch.setenv(f"GIT_{key}_NAME", "Test")
         monkeypatch.setenv(f"GIT_{key}_EMAIL", "test@example.com")
@@ -581,9 +586,6 @@ def packed_twice(path, object_format="sha1", midx=None, cruft=False):
     midx："old" 多包索引只管旧包，"both" 两个都管。cruft：另有一个装无主对象的包。"""
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-q", "-b", "main", f"--object-format={object_format}")
-    # 新版 Git 提交之后会在后台自动整理包：这里的包要原样留着。
-    git(path, "config", "maintenance.auto", "false")
-    git(path, "config", "gc.auto", "0")
     (path / "README.md").write_text("one\n" * 200)
     git(path, "add", ".")
     git(path, "commit", "-q", "-m", "init")
