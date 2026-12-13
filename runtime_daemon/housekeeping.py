@@ -28,7 +28,7 @@
    闲置 CLONE_SECONDS：里面的文件逐个核对，内容在主仓库的历史里（任何引用够得着）的不留；不在的
    合计不超过 TRASH_LIMIT 就挪进 `.coreman-expired/`，然后整个删掉。超过的、里面还有仓库的留着。
 8. 工作目录（或多仓库工作区里各仓库）的 `.git/objects/pack` 里对象完全相同的包只留一个，多出来的
-   挪进 `.coreman-expired/`（见 dedupe_packs）。
+   挪进 `.coreman-expired/`；有多包索引的先让索引不再管要挪走的包（见 dedupe_packs）。
 
 不碰：工作目录本身（员工的主检出）、用过开发模式的仓库（有 `.coreman-worktrees`，由 worktree 管）、
 `.coreman-` 开头的平台目录、Agent 配置目录（技能可能带虚拟环境）、依赖目录内部。
@@ -90,6 +90,7 @@ PACK_PINS = (".keep", ".promisor", ".mtimes")
 PACK_PARTS = (".pack", ".idx", ".rev", ".bitmap")
 # 包的索引文件（版本 2）开头：魔数、版本号，后面是 256 项的扇出表。
 IDX_HEADER = b"\xfftOc\x00\x00\x00\x02"
+MIDX = "multi-pack-index"
 TMP = "tmp"
 EXPIRED = ".coreman-expired"
 # Claude Code 子代理的 worktree 相对检出的位置。
@@ -435,6 +436,12 @@ def agent_trees(root: Path) -> list[Path]:
     return found
 
 
+def git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
 def plain_files(tree: Path, deadline: float) -> tuple[list[Path], float] | None:
     """失效 worktree 里的普通文件（工具生成的目录不进去，链接和顶层的 `.git` 文件不算）和里面最新的
     修改时间。里面还有仓库、到点了还没看完、读不了时返回 None。"""
@@ -468,8 +475,7 @@ def unreachable(repo: Path, files: list[Path], deadline: float) -> list[Path] | 
 
     文件内容按原样算 blob 编号，不过换行、LFS 这类过滤器：仓库用了过滤器的文件对不上，当作不在。
     只在对象库里、没有引用够得着的（暂存过没提交）也当作不在：Git 迟早会回收它。"""
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
-    env["GIT_TERMINAL_PROMPT"] = "0"
+    env = git_env()
     # --stdin-paths 一行一个路径：名字里带换行的没法给，直接当作不在。
     plain = [f for f in files if "\n" not in str(f)]
     pending: dict[bytes, list[Path]] = {}
@@ -588,38 +594,106 @@ def pack_objects(idx: Path) -> bytes | None:
         return None
 
 
-def dedupe_packs(root: Path, repo: Path, now: float) -> int:
-    """repo 的对象库里，对象完全相同的包只留最新的一个，多出来的挪进过期区；返回挪走几个。
+def midx_use(folder: Path) -> dict[str, int] | None:
+    """多包索引管着哪些包、每个包有几个对象是从它那里取的（键是包的 `.idx` 文件名）。格式认不出、
+    是增量的（接在别的多包索引后面）、数字对不上时返回 None。"""
+    try:
+        with open(folder / MIDX, "rb") as handle:
+            # 签名、版本 1、对象名版本、块数、接在后面的多包索引数、包数；后面是块目录。
+            head = handle.read(12)
+            if len(head) != 12 or not head.startswith(b"MIDX\x01") or head[7]:
+                return None
+            table = handle.read((head[6] + 1) * 12)
+            marks = [
+                (table[i : i + 4], int.from_bytes(table[i + 4 : i + 12], "big"))
+                for i in range(0, len(table), 12)
+            ]
+            spans = {
+                name: (at, till) for (name, at), (_, till) in zip(marks, marks[1:], strict=False)
+            }
 
-    一模一样的对象存了两遍，少一份什么都不丢。只在两个包都闲置 CACHE_SECONDS 之后动：`git repack`
+            def chunk(name: bytes) -> bytes:
+                handle.seek(spans[name][0])
+                return handle.read(spans[name][1] - spans[name][0])
+
+            names = [n.decode() for n in chunk(b"PNAM").split(b"\0") if n]
+            total = int.from_bytes(chunk(b"OIDF")[-4:], "big")
+            picks = chunk(b"OOFF")
+    except (OSError, KeyError, ValueError):
+        return None
+    if len(names) != int.from_bytes(head[8:], "big") or len(names) > 256:
+        return None
+    # 每个对象 8 字节：4 字节包的序号、4 字节偏移。包不超过 256 个，序号只占第 4 个字节。
+    if len(picks) != total * 8 or any(picks[i::8].count(0) != total for i in range(3)):
+        return None
+    which = picks[3::8]
+    return {Path(n).with_suffix(".idx").name: which.count(i) for i, n in enumerate(names)}
+
+
+def rewrite_midx(repo: Path, names: list[str]) -> bool:
+    """让 repo 的多包索引只管 names 这些包（`.idx` 文件名）；写成了返回 True。"""
+    try:
+        subprocess.run(
+            ["git", "multi-pack-index", "write", "--stdin-packs"],
+            cwd=repo,
+            env=git_env(),
+            input="".join(f"{n}\n" for n in names).encode(),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return True
+
+
+def dedupe_packs(root: Path, repo: Path, now: float) -> int:
+    """repo 的对象库里，对象完全相同的包只留一个，多出来的挪进过期区；返回挪走几个。
+
+    一模一样的对象存了两遍，少一份什么都不丢。只在包都闲置 CACHE_SECONDS 之后动：`git repack`
     写完新包、还没删旧包的那一刻，新旧两个包也会一样，这时插手可能和它各删一个。有 Git 另作他用的
-    包（PACK_PINS）、多包索引、正在跑的 gc 时不碰。"""
+    包（PACK_PINS）、正在跑的 gc 时不碰。
+
+    没有多包索引时留最新的一个。有多包索引时，索引把每个对象指到一个包上，正在跑的 Git 进程照着它
+    取对象：只挪索引一个对象都没指过去的包（和索引没管的包），留下被指着的那个；挪之前先把索引重写
+    成不管这个包，重写不成就不挪。索引刚写过、带位图、是增量的、看不懂时整个仓库不碰。"""
     folder = repo / ".git" / "objects" / "pack"
-    if folder.is_symlink() or not folder.is_dir():
+    if folder.is_symlink() or not folder.is_dir() or (repo / ".git" / "gc.pid").exists():
         return 0
-    if (folder / "multi-pack-index").exists() or (repo / ".git" / "gc.pid").exists():
-        return 0
-    seen: dict[bytes, Path] = {}
-    moved = 0
-    packs = sorted(folder.glob("pack-*.pack"), key=lambda p: (-mtime(p), p.name))
-    for pack in packs:
+    use: dict[str, int] | None = None
+    chained = os.path.lexists(folder / (MIDX + ".d"))
+    if chained or os.path.lexists(folder / MIDX):
+        busy = os.path.lexists(folder / (MIDX + ".lock")) or any(folder.glob(MIDX + "-*.bitmap"))
+        if chained or busy or now - mtime(folder / MIDX) <= CACHE_SECONDS:
+            return 0
+        use = midx_use(folder)
+        if use is None:
+            return 0
+    groups: dict[bytes, list[Path]] = {}
+    for pack in sorted(folder.glob("pack-*.pack"), key=lambda p: (-mtime(p), p.name)):
         idx = pack.with_suffix(".idx")
         if pack.is_symlink() or any(pack.with_suffix(s).exists() for s in PACK_PINS):
             continue
         if now - max(mtime(pack), mtime(idx)) <= CACHE_SECONDS:
             continue
         names = pack_objects(idx)
-        if names is None:
-            continue
-        key = hashlib.sha256(names).digest()
-        if key not in seen:
-            seen[key] = pack
-            continue
+        if names is not None:
+            groups.setdefault(hashlib.sha256(names).digest(), []).append(pack)
+    drop: list[Path] = []
+    for members in groups.values():
+        keep = members[:1]
+        if use is not None:
+            keep = [p for p in members if use.get(p.with_suffix(".idx").name)] or keep
+        drop += [p for p in members if p not in keep]
+    listed = {p.with_suffix(".idx").name for p in drop} & set(use or {})
+    if listed and not rewrite_midx(repo, [n for n in use or {} if n not in listed]):
+        drop = [p for p in drop if p.with_suffix(".idx").name not in listed]
+    for pack in drop:
         for suffix in PACK_PARTS:
             if os.path.lexists(pack.with_suffix(suffix)):
                 expire(root, pack.with_suffix(suffix), now)
-        moved += 1
-    return moved
+    return len(drop)
 
 
 def newest(path: Path, budget: Budget) -> float | None:

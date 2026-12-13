@@ -576,24 +576,37 @@ def test_task_clone_inside_the_workspace_git_directory_follows_the_closed_task_r
     assert git(root, "status", "--porcelain") == ""
 
 
-def packed_twice(path, object_format="sha1"):
-    """对象库里有两个对象完全相同、内容不同（压缩级别不一样）的包；返回 (旧包, 新包)。"""
+def packed_twice(path, object_format="sha1", midx=None, cruft=False):
+    """对象库里有两个对象完全相同、内容不同（压缩级别不一样）的包；返回 (旧包, 新包)。
+    midx："old" 多包索引只管旧包，"both" 两个都管。cruft：另有一个装无主对象的包。"""
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-q", "-b", "main", f"--object-format={object_format}")
     (path / "README.md").write_text("one\n" * 200)
     git(path, "add", ".")
     git(path, "commit", "-q", "-m", "init")
-    git(path, "repack", "-a", "-d", "-q")
+    if cruft:
+        (path / "stray.txt").write_text("stray\n")
+        git(path, "hash-object", "-w", "stray.txt")
+        (path / "stray.txt").unlink()
+    git(path, "repack", "-a", "-d", "-q", *(["--cruft"] if cruft else []))
     folder = path / ".git" / "objects" / "pack"
-    [old] = list(folder.glob("*.pack"))
+    [old] = [p for p in folder.glob("*.pack") if not p.with_suffix(".mtimes").exists()]
+    if midx == "old":
+        git(path, "multi-pack-index", "write")
     git(path, "-c", "core.compression=0", "-c", "pack.compression=0", "repack", "-a", "-F", "-q")
-    [new] = [p for p in folder.glob("*.pack") if p != old]
+    [new] = [p for p in folder.glob("*.pack") if p != old and not p.with_suffix(".mtimes").exists()]
+    if midx == "both":
+        git(path, "multi-pack-index", "write")
     return old, new
 
 
 def age_pack(pack, seconds):
     for path in pack.parent.glob(pack.stem + ".*"):
         os.utime(path, (NOW - seconds, NOW - seconds))
+
+
+def age_midx(repo, seconds):
+    os.utime(repo / ".git" / "objects" / "pack" / "multi-pack-index", (NOW - seconds,) * 2)
 
 
 @pytest.mark.parametrize("object_format", ["sha1", "sha256"])
@@ -617,7 +630,9 @@ def test_duplicate_pack_is_set_aside_and_every_object_stays(root, object_format)
     assert housekeeping.tidy(root, NOW)["pack"] == 0
 
 
-@pytest.mark.parametrize("case", ["fresh", "kept", "different", "multi-pack-index", "gc-running"])
+@pytest.mark.parametrize(
+    "case", ["fresh", "kept", "different", "fresh-multi-pack-index", "gc-running"]
+)
 def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
     root.rmdir()
     old, new = packed_twice(root)
@@ -632,7 +647,7 @@ def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
         [new] = [p for p in old.parent.glob("*.pack") if p != old]
     elif case == "kept":
         old.with_suffix(".keep").write_text("")
-    elif case == "multi-pack-index":
+    elif case == "fresh-multi-pack-index":
         git(root, "multi-pack-index", "write")
     elif case == "gc-running":
         (root / ".git" / "gc.pid").write_text("1 host\n")
@@ -641,4 +656,101 @@ def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
         age_pack(new, 5 * DAY)
     assert housekeeping.tidy(root, NOW)["pack"] == 0
     assert old.exists() and new.exists()
+    assert expired(root) is None
+
+
+def test_duplicate_pack_under_a_multi_pack_index_goes_after_the_index_lets_go_of_it(root):
+    repo = root / "repos" / "api"
+    old, new = packed_twice(repo, cruft=True)
+    [cruft] = [p.with_suffix(".pack") for p in old.parent.glob("*.mtimes")]
+    (root / "stray.txt").write_text("stray\n")
+    stray = git(repo, "hash-object", str(root / "stray.txt"))
+    (root / "stray.txt").unlink()
+    # 再来一个只有后来对象的小包，四个包都归多包索引管。
+    (repo / "more.txt").write_text("more\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "more")
+    git(repo, "repack", "-q")
+    [small] = [p for p in old.parent.glob("*.pack") if p not in (old, new, cruft)]
+    git(repo, "multi-pack-index", "write")
+    use = housekeeping.midx_use(old.parent)
+    # 索引把重复的对象全指到其中一个包上，另一个一个都没被指到。
+    unused, used = sorted((old, new), key=lambda p: use[p.with_suffix(".idx").name])
+    assert use[unused.with_suffix(".idx").name] == 0 and use[used.with_suffix(".idx").name] > 0
+    for pack in (old, new, small, cruft):
+        age_pack(pack, 5 * DAY)
+    age_midx(repo, 5 * DAY)
+    objects = git(repo, "rev-list", "--objects", "--all")
+
+    assert housekeeping.tidy(root, NOW)["pack"] == 1
+
+    assert used.exists() and small.exists() and cruft.exists() and not unused.exists()
+    moved = expired(root) / "repos" / "api" / ".git" / "objects" / "pack"
+    assert (moved / unused.name).exists() and (moved / unused.with_suffix(".idx").name).exists()
+    # 索引只是不再管挪走的那个包，别的照旧；对象一个不少。
+    assert set(housekeeping.midx_use(old.parent)) == {
+        p.with_suffix(".idx").name for p in (used, small, cruft)
+    }
+    git(repo, "cat-file", "-e", stray)
+    git(repo, "multi-pack-index", "verify")
+    git(repo, "fsck", "--full")
+    assert git(repo, "rev-list", "--objects", "--all") == objects
+
+
+def test_duplicate_pack_outside_the_multi_pack_index_goes_and_the_index_is_untouched(root):
+    root.rmdir()
+    old, new = packed_twice(root, midx="old")
+    index = old.parent / "multi-pack-index"
+    assert set(housekeeping.midx_use(old.parent)) == {old.with_suffix(".idx").name}
+    age_pack(old, 9 * DAY)
+    age_pack(new, 5 * DAY)
+    age_midx(root, 9 * DAY)
+    before = index.read_bytes()
+
+    assert housekeeping.tidy(root, NOW)["pack"] == 1
+
+    # 留下的是索引指着的旧包，不是最新的那个。
+    assert old.exists() and not new.exists()
+    assert index.read_bytes() == before
+    assert index.stat().st_mtime == pytest.approx(NOW - 9 * DAY, abs=1)
+    git(root, "multi-pack-index", "verify")
+    git(root, "fsck", "--full")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["kept", "promisor", "bitmap", "incremental", "locked", "unreadable", "split", "write-fails"],
+)
+def test_duplicate_packs_under_a_multi_pack_index_stay_when_it_is_not_safe(root, case, monkeypatch):
+    root.rmdir()
+    old, new = packed_twice(root, midx="both")
+    folder = old.parent
+    index = folder / "multi-pack-index"
+    use = housekeeping.midx_use(folder)
+    unused = min((old, new), key=lambda p: use[p.with_suffix(".idx").name])
+    if case == "kept":
+        unused.with_suffix(".keep").write_text("")
+    elif case == "promisor":
+        unused.with_suffix(".promisor").write_text("")
+    elif case == "bitmap":
+        (folder / "multi-pack-index-0123.bitmap").write_text("x")
+    elif case == "incremental":
+        (folder / "multi-pack-index.d").mkdir()
+    elif case == "locked":
+        (folder / "multi-pack-index.lock").write_text("")
+    elif case == "unreadable":
+        index.chmod(0o644)
+        index.write_bytes(b"MIDX\x02" + index.read_bytes()[5:])
+    elif case == "split":
+        # 两个包都有对象被索引指着：哪个都不能挪。
+        monkeypatch.setattr(housekeeping, "midx_use", lambda _: dict.fromkeys(use, 1))
+    else:
+        monkeypatch.setattr(housekeeping, "rewrite_midx", lambda repo, names: False)
+    age_pack(old, 9 * DAY)
+    age_pack(new, 5 * DAY)
+    age_midx(root, 5 * DAY)
+    before = index.read_bytes()
+    assert housekeeping.tidy(root, NOW)["pack"] == 0
+    assert old.exists() and new.exists()
+    assert index.read_bytes() == before
     assert expired(root) is None
