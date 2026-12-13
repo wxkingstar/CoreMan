@@ -327,6 +327,8 @@ def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
             # 缺包时建的环境要继承节点已装的包，不是从零装一遍
             assert "python3 -m venv --system-site-packages tmp/venv" in out
             assert "command -v <tool>" in out
+            # 节点的 Docker 是共用的：另起 dockerd 曾删掉共用网桥，让整台机的构建坏了几天
+            assert "Never start another Docker daemon" in out[section:]
 
 
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
