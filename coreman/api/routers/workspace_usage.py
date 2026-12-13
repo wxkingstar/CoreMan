@@ -2,6 +2,8 @@
 
 - `POST /api/infra/workspaces/usage`：节点用实例令牌上报各员工目录的占用（`workspaces`）和带
   员工标记却不在本实例分配里的目录（`strays`，不带这个字段表示这次没查）。
+- `POST /api/infra/workspaces/closed-tasks`：节点问一批任务号里哪些任务已经关闭、什么时候关的，
+  清理任务目录时用（`runtime_daemon/housekeeping.py`）。
 - `GET /api/admin/bots/{bot_id}/workspace/usage`：员工管理员看当前目录的占用、换机提醒和这位员工
   留在各节点上的旧副本。
 - `GET /api/admin/workspace-usage`、`/api/admin/workspace-copies`：平台管理员看全部员工的占用、
@@ -12,7 +14,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
@@ -27,7 +29,7 @@ from coreman.api.routers.infra_relay import ReportTarget, target
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.bots import stale_copies, workspace_usage
-from coreman.core.db.models import RelayServer, User, WorkspaceCopy
+from coreman.core.db.models import RelayServer, User, WorkspaceCopy, WorkTask
 from coreman.core.knowledge.memory import working_dir
 from coreman.core.timeutils import utcnow
 
@@ -85,6 +87,11 @@ class ReportIn(ReportTarget):
     strays: list[StrayIn] | None = Field(default=None, max_length=2000)
 
 
+class ClosedTasksIn(ReportTarget):
+    model_config = ConfigDict(extra="forbid")
+    numbers: list[Annotated[int, Field(ge=0, le=10**12)]] = Field(max_length=500)
+
+
 class ConfirmIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # 员工离开这份目录的时刻；不给按现在算（7 天后瘦身、30 天后删除）。
@@ -122,6 +129,24 @@ async def report(
         )
     await session.commit()
     return {"code": 0, "data": {"stored": stored}}
+
+
+@router.post("/api/infra/workspaces/closed-tasks")
+async def closed_tasks(
+    body: ClosedTasksIn, request: Request, session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    if not request.headers.get("Authorization", "").startswith("Bearer "):
+        raise ApiError(401, 401, "需要实例令牌")
+    await target(request, body, session)
+    rows = await session.execute(
+        select(WorkTask.code, WorkTask.closed_at).where(
+            WorkTask.code.in_([f"T-{number}" for number in body.numbers]),
+            WorkTask.status.in_(("done", "cancelled")),
+            WorkTask.closed_at.is_not(None),
+        )
+    )
+    closed = {code.removeprefix("T-"): closed_at.timestamp() for code, closed_at in rows}
+    return {"code": 0, "data": {"closed": closed}}
 
 
 @router.get("/api/admin/bots/{bot_id}/workspace/usage")
