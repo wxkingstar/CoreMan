@@ -581,6 +581,9 @@ def packed_twice(path, object_format="sha1", midx=None, cruft=False):
     midx："old" 多包索引只管旧包，"both" 两个都管。cruft：另有一个装无主对象的包。"""
     path.mkdir(parents=True, exist_ok=True)
     git(path, "init", "-q", "-b", "main", f"--object-format={object_format}")
+    # 新版 Git 提交之后会在后台自动整理包：这里的包要原样留着。
+    git(path, "config", "maintenance.auto", "false")
+    git(path, "config", "gc.auto", "0")
     (path / "README.md").write_text("one\n" * 200)
     git(path, "add", ".")
     git(path, "commit", "-q", "-m", "init")
@@ -631,7 +634,8 @@ def test_duplicate_pack_is_set_aside_and_every_object_stays(root, object_format)
 
 
 @pytest.mark.parametrize(
-    "case", ["fresh", "kept", "different", "fresh-multi-pack-index", "gc-running"]
+    "case",
+    ["fresh", "kept", "different", "fresh-multi-pack-index", "gc-running", "maintenance-running"],
 )
 def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
     root.rmdir()
@@ -651,6 +655,8 @@ def test_packs_that_are_not_plain_idle_duplicates_stay(root, case):
         git(root, "multi-pack-index", "write")
     elif case == "gc-running":
         (root / ".git" / "gc.pid").write_text("1 host\n")
+    elif case == "maintenance-running":
+        (root / ".git" / "objects" / "maintenance.lock").write_text("")
     age_pack(old, 9 * DAY)
     if case != "fresh":
         age_pack(new, 5 * DAY)

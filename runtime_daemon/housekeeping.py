@@ -657,13 +657,16 @@ def dedupe_packs(root: Path, repo: Path, now: float) -> int:
 
     一模一样的对象存了两遍，少一份什么都不丢。只在包都闲置 CACHE_SECONDS 之后动：`git repack`
     写完新包、还没删旧包的那一刻，新旧两个包也会一样，这时插手可能和它各删一个。有 Git 另作他用的
-    包（PACK_PINS）、正在跑的 gc 时不碰。
+    包（PACK_PINS）、正在跑的 gc 或 `git maintenance`（新版 Git 提交、拉取之后会在后台自动整理）时
+    不碰。
 
     没有多包索引时留最新的一个。有多包索引时，索引把每个对象指到一个包上，正在跑的 Git 进程照着它
     取对象：只挪索引一个对象都没指过去的包（和索引没管的包），留下被指着的那个；挪之前先把索引重写
     成不管这个包，重写不成就不挪。索引刚写过、带位图、是增量的、看不懂时整个仓库不碰。"""
     folder = repo / ".git" / "objects" / "pack"
-    if folder.is_symlink() or not folder.is_dir() or (repo / ".git" / "gc.pid").exists():
+    if folder.is_symlink() or not folder.is_dir():
+        return 0
+    if any(os.path.lexists(repo / ".git" / n) for n in ("gc.pid", "objects/maintenance.lock")):
         return 0
     use: dict[str, int] | None = None
     chained = os.path.lexists(folder / (MIDX + ".d"))
