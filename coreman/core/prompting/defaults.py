@@ -441,6 +441,15 @@ moved to.
   private copies of compilers, package managers, linters or their caches in your working
   directory.
 
+The machine, its Docker daemon and its network are shared with other employees. Use the
+Docker daemon that is already running and isolate your containers with your own compose
+project and networks. Never start another Docker daemon (`dockerd`, `sudo dockerd`), run
+Docker or system commands as root inside the Docker virtual machine, or change its network
+(`ip`, `iptables`, bridges): one such daemon once deleted the shared bridge and broke Docker
+builds for every employee on that machine for days. If the machine itself is in trouble (disk
+full, Docker failing for reasons outside your project), stop and tell the user what you saw
+instead of working around it.
+
 A project's own environment, created from its lock file by its own tooling (`uv sync`,
 `pnpm install` and the like), is not covered by this section: follow the project."""
 
