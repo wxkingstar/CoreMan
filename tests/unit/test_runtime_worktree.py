@@ -286,6 +286,52 @@ def test_refresh_moves_untracked_leftovers_to_trash_but_keeps_tracked_changes(re
     assert not kept.exists()
 
 
+def test_refresh_prunes_merged_worktrees_whose_branch_was_renamed(repo, remote):
+    """Agent 把会话分支改了名或另起了分支：按位置认，已合并的照样清。"""
+    renamed = worktree.ensure(repo, "renamed")
+    git(renamed, "branch", "-m", "fix/login")
+    commit_in(renamed, "done.txt")
+    git(renamed, "push", "-q", "origin", "fix/login:main")
+    # 另起分支，主干上 squash 合并：提交不在主干里，内容在。
+    forked = worktree.ensure(repo, "forked")
+    git(forked, "switch", "-q", "-c", "feat/report")
+    commit_in(forked, "a.txt", "a")
+    seed, bare = remote
+    git(seed, "pull", "-q", str(bare), "main")
+    (seed / "a.txt").write_text("a")
+    git(seed, "add", ".")
+    git(seed, "commit", "-q", "-m", "squash")
+    git(seed, "push", "-q", str(bare), "main")
+    open_ = worktree.ensure(repo, "open")
+    git(open_, "branch", "-m", "fix/open")
+    commit_in(open_, "b.txt")
+    git(open_, "push", "-q", "-u", "origin", "fix/open")
+    unpushed = worktree.ensure(repo, "unpushed")
+    git(unpushed, "branch", "-m", "fix/local")
+    commit_in(unpushed, "c.txt")
+    edited = worktree.ensure(repo, "edited")
+    git(edited, "branch", "-m", "fix/edited")
+    (edited / "README.md").write_text("edited\n")
+    detached = worktree.ensure(repo, "detached")
+    git(detached, "checkout", "-q", "--detach")
+    make_idle(renamed, forked, open_, unpushed, edited, detached)
+
+    worktree.refresh(repo)
+
+    assert not renamed.exists() and not forked.exists()
+    branches = git(repo, "branch", "--format=%(refname:short)").split()
+    # 提交都在主干里的分支随 worktree 删；squash 合并的分支不是平台起的，留在主仓库里。
+    assert "fix/login" not in branches and "feat/report" in branches
+    # 另起分支后剩下的会话分支也删掉，下次这个会话从最新主干重建。
+    assert "coreman/session-forked" not in branches
+    again = worktree.ensure(repo, "forked")
+    assert (again / "done.txt").exists() and (again / "a.txt").exists()
+    # 没合并的（推没推送都一样）、已跟踪文件有改动的、没有分支的：不动。
+    assert open_.exists() and unpushed.exists() and detached.exists()
+    assert (edited / "README.md").read_text() == "edited\n"
+    assert {"fix/open", "fix/local", "fix/edited"} <= set(branches)
+
+
 def test_refresh_removes_ignored_directories_from_idle_worktrees(repo):
     (repo / ".gitignore").write_text("dist/\nnode_modules/\n*.log\n.claude/settings.local.json\n")
     git(repo, "add", ".")
