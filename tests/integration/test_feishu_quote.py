@@ -523,14 +523,101 @@ async def test_merge_forward_lists_each_message_with_its_speaker(
             deleted=True,
         ),
     )
+    fetched = _serve_resources(monkeypatch)
     relay = FakeRelay("normal")
     await run(db_engine, task, relay)
     quoted = "\n".join(
         ["[合并转发的聊天记录]", "张三: @李四 周报发了吗", f"{bot.name}: 发了", "用户 1: [图片]"]
     )
-    assert user_input(relay.requests[0]) == msg(
-        "quote_text_prefix", quoted=quoted, text="总结这段聊天"
+    sent = user_input(relay.requests[0])
+    assert sent[0] == {
+        "type": "text",
+        "text": msg(
+            "quote_text_prefix",
+            quoted=f"{quoted} {msg('media_image_placeholder')}",
+            text="总结这段聊天",
+        ),
+    }
+    # 子消息里的图片只能挂在最外层合并转发的消息 ID 上下载（子消息 ID 飞书报 234003）。
+    assert fetched == [("om_fw", "img_x", "image")]
+    assert sent[1]["image_url"]["url"].startswith("data:image/png;")
+    assert len(sent) == 2
+
+
+def _forwarded_attachments() -> list[dict[str, Any]]:
+    return [
+        _api_message("om_fw", "merge_forward", {"content": "Merged and Forwarded Message"}),
+        _api_message("om_c1", "image", {"image_key": "img_a"}, upper_message_id="om_fw"),
+        _api_message(
+            "om_c2",
+            "file",
+            {"file_key": "file_a", "file_name": "产品文档.pdf"},
+            upper_message_id="om_fw",
+        ),
+        _api_message(
+            "om_c3",
+            "file",
+            {"file_key": "file_b", "file_name": "任务中心.pdf"},
+            upper_message_id="om_fw",
+        ),
+        _api_message("om_c4", "text", {"text": "这是第一版"}, upper_message_id="om_fw"),
+    ]
+
+
+async def test_merge_forward_attachments_are_downloaded_from_the_forwarded_message(
+    db_engine, db_session, monkeypatch
+):
+    """合并转发里的 PDF 和图片：文字照旧逐条展开，附件挂在合并转发那条消息上一并交给模型。"""
+    bot = await _feishu_bot(db_session)
+    task = await chat_task(db_session, bot, "对比一下", chat_id="oc_same")
+    await _set_parent(db_session, task, "om_fw", "oc_same")
+    _serve(monkeypatch, *_forwarded_attachments())
+    fetched = _serve_resources(monkeypatch)
+    relay = FakeRelay("normal")
+    await run(db_engine, task, relay)
+    assert fetched == [
+        ("om_fw", "img_a", "image"),
+        ("om_fw", "file_a", "file"),
+        ("om_fw", "file_b", "file"),
+    ]
+    sent = user_input(relay.requests[0])
+    quoted = "\n".join(
+        [
+            "[合并转发的聊天记录]",
+            "用户 1: [图片]",
+            "用户 1: [文件: 产品文档.pdf]",
+            "用户 1: [文件: 任务中心.pdf]",
+            "用户 1: 这是第一版",
+        ]
     )
+    assert sent[0]["text"] == msg(
+        "quote_text_prefix", quoted=f"{quoted} {msg('media_image_placeholder')}", text="对比一下"
+    )
+    assert sent[1]["image_url"]["url"].startswith("data:image/png;")
+    names = [p["file_url"]["filename"] for p in sent if p.get("type") == "file_url"]
+    assert names == ["产品文档.pdf", "任务中心.pdf"]
+
+
+async def test_merge_forward_attachment_failure_keeps_the_transcript(
+    db_engine, db_session, monkeypatch
+):
+    """附件下不下来只少挂这一份，文字记录照常交给模型，这一轮不失败。"""
+    bot = await _feishu_bot(db_session)
+    task = await chat_task(db_session, bot, "对比一下", chat_id="oc_same")
+    await _set_parent(db_session, task, "om_fw", "oc_same")
+    _serve(monkeypatch, *_forwarded_attachments())
+
+    async def refused(self, ref, kind, budget):  # type: ignore[no-untyped-def]
+        raise MediaError("resource_unavailable")
+
+    monkeypatch.setattr(FeishuMediaFetcher, "_resource", refused)
+    relay = FakeRelay("normal")
+    await run(db_engine, task, relay)
+    sent = user_input(relay.requests[0])
+    # 只剩文字时按纯文本请求体发出。
+    assert isinstance(sent, str)
+    assert "[文件: 产品文档.pdf]" in sent
+    assert msg("media_image_failed_item") in sent
 
 
 async def test_recalled_parent_is_named_as_recalled(db_engine, db_session, monkeypatch):
@@ -617,3 +704,28 @@ async def test_archived_reply_is_quoted_without_http(db_engine, db_session, monk
     assert user_input(relay.requests[0]) == msg(
         "quote_text_prefix", quoted="存档里的回复", text="展开讲讲"
     )
+
+
+async def test_merge_forward_sent_directly_keeps_its_prefix_and_attachments(
+    db_engine, db_session, monkeypatch
+):
+    """直接发给机器人的合并转发（self_render）：前缀仍是「发来的消息」，附件同样挂上。"""
+    bot = await _feishu_bot(db_session)
+    task = await chat_task(db_session, bot, "", chat_id="oc_same")
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    assert event is not None
+    event.reply_context = {
+        **event.reply_context,
+        "chat_id": "oc_same",
+        "message_id": event.platform_msg_id,
+        "self_render": "om_fw",
+    }
+    await db_session.commit()
+    _serve(monkeypatch, *_forwarded_attachments())
+    fetched = _serve_resources(monkeypatch)
+    relay = FakeRelay("normal")
+    await run(db_engine, task, relay)
+    sent = user_input(relay.requests[0])
+    assert sent[0]["text"].startswith("[用户发来的消息: [合并转发的聊天记录]")
+    assert [f[1] for f in fetched] == ["img_a", "file_a", "file_b"]
+    assert {f[0] for f in fetched} == {"om_fw"}

@@ -45,6 +45,7 @@ from coreman.core.platforms.feishu_content import (
 )
 
 MAX_QUOTE_IMAGES = 9
+MAX_QUOTE_FILES = 5
 MAX_FORWARDED = 50
 UNAVAILABLE = "[引用消息内容不可用]"
 RECALLED = "[引用的消息已撤回]"
@@ -177,10 +178,25 @@ async def _speakers(
     return names
 
 
-def _merged(items: list[dict[str, Any]], parent_id: str, names: dict[str, str]) -> Rendered:
-    """合并转发的子消息逐条写成「发言人: 内容」；认不出的人按出场顺序叫「用户 N」。"""
+@dataclass(frozen=True)
+class Forwarded:
+    """合并转发展开后的文字，以及子消息里的图片、文件（key 都属于最外层这条合并转发）。"""
+
+    text: str
+    images: list[str]
+    files: list[tuple[str, str | None]]
+
+
+def _merged(items: list[dict[str, Any]], parent_id: str, names: dict[str, str]) -> Forwarded:
+    """合并转发的子消息逐条写成「发言人: 内容」；认不出的人按出场顺序叫「用户 N」。
+
+    子消息里的图片、文件一并收下：飞书只认最外层合并转发的消息 ID 去下载（拿子消息 ID
+    会报 234003），所以只记 key，下载时挂在 `parent_id` 上。
+    """
     lines = ["[合并转发的聊天记录]"]
     unknown: dict[str, str] = {}
+    images: list[str] = []
+    files: list[tuple[str, str | None]] = []
 
     def speaker(item: dict[str, Any]) -> str:
         sender = item.get("sender")
@@ -211,9 +227,33 @@ def _merged(items: list[dict[str, Any]], parent_id: str, names: dict[str, str]) 
             )
             text = rendered.text() if rendered else "[暂不支持显示的消息]"
             lines.append(f"{indent}{speaker(child)}: {text}")
+            if rendered is not None:
+                images.extend(rendered.images)
+                if rendered.file_key:
+                    files.append((rendered.file_key, rendered.file_name))
 
     add(parent_id, 0)
-    return Rendered(segments=["\n".join(lines)])
+    return Forwarded("\n".join(lines), images, files)
+
+
+def _forwarded_part(forwarded: Forwarded, message_id: str) -> tuple[dict[str, Any], str | None]:
+    """合并转发 → quote part：只有文字时照旧是文字引用；带图片、文件时用图文混排挂上附件。"""
+    text = bounded(forwarded.text)
+    images = forwarded.images[:MAX_QUOTE_IMAGES]
+    files = forwarded.files[:MAX_QUOTE_FILES]
+    if not images and not files:
+        return _text_quote(text), None
+    items: list[dict[str, Any]] = [{"msgtype": "text", "text": {"content": text}}]
+    for key in images:
+        ref = {"message_id": message_id, "file_key": key, "type": "image"}
+        items.append({"msgtype": "image", "image": ref})
+    for key, name in files:
+        ref = {"message_id": message_id, "file_key": key, "type": "file"}
+        if name:
+            ref["filename"] = name
+        items.append({"msgtype": "file", "file": ref})
+    part = {"type": "quote", "kind": "mixed", "text": None, "refs": [{"msg_item": items}]}
+    return part, message_id
 
 
 def _quote_part(rendered: Rendered, message_id: str) -> tuple[dict[str, Any], str | None]:
@@ -308,7 +348,9 @@ async def enrich(
     elif parent is not None and parent.get("msg_type") == "merge_forward":
         children = [i for i in items or [] if isinstance(i, dict)]
         app_id = str(credentials.get("app_id") or "")
-        rendered = _merged(children, parent_id, await _speakers(session, bot, app_id, children))
+        names = await _speakers(session, bot, app_id, children)
+        part, media_message_id = _forwarded_part(_merged(children, parent_id, names), parent_id)
+        return Enriched([*parts, part], text, media_message_id)
     elif parent is not None:
         body = parent.get("body")
         rendered = render(
