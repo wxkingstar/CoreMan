@@ -12,6 +12,7 @@ from coreman.core.chat import background_runs, busy_choice, stream_stop, topics
 from coreman.core.chat.card_replies import REPLY_BUTTON
 from coreman.core.crypto import Cipher
 from coreman.core.feishu_cards.reply_buttons import ReplyClick, parse_form, parse_reply
+from coreman.core.logging import get_logger
 from coreman.core.personal_credentials.policy import parse_card_task_id, sealed_aad
 from coreman.core.systems_catalog.member_writes import parse_card_ref as parse_member_write
 from coreman.core.wecom.cards import parse_task_id
@@ -24,6 +25,8 @@ from coreman.core.wecom.messages import (
     Sender,
     TextPart,
 )
+
+log = get_logger(__name__)
 
 _RESOURCE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 # 选择卡片的题目 key 与选项 id（choice_answer、opt_0 这类），都是我们自己生成的短标识。
@@ -270,14 +273,18 @@ def _normalize_event(
     # 没 @ 的群消息只有开了群聊旁听的机器人才收：落库后只更新旁听状态，不建对话任务。
     if chat_type == "group" and not mentioned and not observe:
         return None
+    kind = str(message.get("message_type") or "")
     try:
         content = json.loads(message.get("content") or "{}")
     except (ValueError, TypeError):
-        return None
+        content = None
     if not isinstance(content, dict):
-        return None
+        # 这几类要从事件内容里取文字或资源 key，内容坏了没法处理；其余类型（合并转发等）
+        # 本来就由 worker 按消息 ID 重新读取，事件里的内容只是占位，不能因为它丢掉整条消息。
+        if kind in _PARSED_KINDS:
+            return None
+        content = {}
     parts: list[Part] = []
-    kind = str(message.get("message_type") or "")
     if kind == "text":
         text = str(content.get("text") or "")
         for mention in mentions:
@@ -359,7 +366,7 @@ def _normalize_event(
     # 其余类型（合并转发、用户发的卡片、表情包、名片、位置、日程、任务、投票等，以及缺资源 key 的
     # 视频）：这里不解析，worker 用「获取指定消息的内容」接口把它渲染成文字交给模型（与引用同一套
     # 渲染）。
-    self_render = not parts and kind not in {"text", "post", "image", "file", "audio"}
+    self_render = not parts and kind not in _PARSED_KINDS - {"media"}
     return InboundMessage(
         platform="feishu",
         bot_id=bot_id,
@@ -393,6 +400,9 @@ def _normalize_event(
     )
 
 
+# 网关自己从事件内容里解析的消息类型；其余类型交给 worker 按消息 ID 重读（self_render）。
+_PARSED_KINDS = frozenset({"text", "post", "image", "file", "media", "audio"})
+
 _MOBILE_UA = re.compile(r"Android|iPhone|iPad|iOS|HarmonyOS|OpenHarmony|Mobile", re.IGNORECASE)
 
 
@@ -403,12 +413,35 @@ def client_kind(user_agent: Any) -> str | None:
     return "mobile" if _MOBILE_UA.search(user_agent) else "desktop"
 
 
+def _log_dropped(raw: dict[str, Any], reason: str) -> None:
+    """私聊消息被丢弃时留一行（只记类型，不记内容）：用户发了没反应时能查到是网关丢的。
+
+    群里没 @ 的消息天天大量丢弃，属于正常，不记。
+    """
+    header = raw.get("header") if isinstance(raw, dict) else None
+    event = raw.get("event") if isinstance(raw, dict) else None
+    message = event.get("message") if isinstance(event, dict) else None
+    if not isinstance(header, dict) or header.get("event_type") != "im.message.receive_v1":
+        return
+    if not isinstance(message, dict) or message.get("chat_type") != "p2p":
+        return
+    log.info(
+        "feishu_inbound_dropped",
+        reason=reason,
+        message_type=str(message.get("message_type") or "")[:40],
+        message_id=str(message.get("message_id") or "")[:80],
+    )
+
+
 def normalize_event(raw: dict[str, Any], **kwargs: Any) -> InboundMessage | None:
     """无效平台载荷不进入任务；这里只捕捉解析错误，不捕捉持久化错误。"""
     try:
         if len(json.dumps(raw, ensure_ascii=False).encode()) > 1024 * 1024:
+            _log_dropped(raw, "too_large")
             return None
         message = _normalize_event(raw, **kwargs)
+        if message is None:
+            _log_dropped(raw, "ignored")
         if message is not None:
             # 回调 token 只属于传输认证，持久审计不保留可复用凭据。
             safe_header = {k: v for k, v in (raw.get("header") or {}).items() if k != "token"}
@@ -421,5 +454,6 @@ def normalize_event(raw: dict[str, Any], **kwargs: Any) -> InboundMessage | None
                 safe_event["action"] = {**(safe_event.get("action") or {}), "form_value": {}}
             message.raw = {**raw, "header": safe_header, "event": safe_event}
         return message
-    except (ValueError, TypeError, AttributeError, KeyError):
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        _log_dropped(raw, type(exc).__name__)
         return None
