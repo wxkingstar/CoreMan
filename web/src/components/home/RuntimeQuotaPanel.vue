@@ -4,10 +4,10 @@ import QuotaBar from '@/components/QuotaBar.vue'
 import { providerIcon, providerLabel } from '@/utils/models'
 import type { RuntimeRow } from './runtimeLevels'
 
-/** 首页的运行时额度表：每个运行时一行，紧张的排在前面。 */
+/** 首页的运行时额度表：每个可用的运行时一行，紧张的排在前面。 */
 defineProps<{ rows: RuntimeRow[] }>()
 const { t } = useI18n()
-const tagType = { exhausted: 'danger', tight: 'warning', down: 'danger', unknown: 'info', ok: 'success' } as const
+const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 'success' } as const
 </script>
 <template>
   <section
@@ -81,7 +81,7 @@ const tagType = { exhausted: 'danger', tight: 'warning', down: 'danger', unknown
 .quota-table { overflow-x: auto; }
 .quota-row { display: grid; grid-template-columns: minmax(130px, 1.4fr) minmax(90px, 1fr) 36px minmax(120px, 1.3fr) minmax(120px, 1.3fr) 64px; gap: 10px; align-items: center; padding: 9px 0; border-top: 1px solid var(--cm-border); min-width: 640px; font-size: 13px; }
 .quota-row.head { color: var(--cm-muted); font-size: 12px; border-top: 0; padding-top: 0; }
-.quota-row.level-exhausted, .quota-row.level-down { background: color-mix(in srgb, var(--el-color-danger) 5%, transparent); }
+.quota-row.level-exhausted { background: color-mix(in srgb, var(--el-color-danger) 5%, transparent); }
 .quota-row.level-tight { background: color-mix(in srgb, var(--el-color-warning) 6%, transparent); }
 .runtime { display: flex; align-items: center; gap: 8px; min-width: 0; } .runtime img { width: 18px; height: 18px; flex-shrink: 0; }
 .runtime strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

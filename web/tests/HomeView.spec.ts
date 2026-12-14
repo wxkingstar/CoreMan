@@ -41,7 +41,8 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('2')
   expect(wrapper.text()).toContain(i18n.global.t('statistics.unknown'))
   const accounts = wrapper.findAll('[data-test="home-runtime-quota"] .account').map(el => el.text())
-  expect(accounts).toEqual(['full@example.com', 'hot@example.com', 'gone@example.com', 'ok@example.com'])
+  // 离线节点上的运行时用不了，不列出来。
+  expect(accounts).toEqual(['full@example.com', 'hot@example.com', 'ok@example.com'])
   expect(wrapper.get('[data-test="home-usage-trend"] .col').attributes('title')).toBe('2026-09-01: 1,000')
   // 普通成员不请求运行状态和工作目录占用。
   expect(runtime.queue).not.toHaveBeenCalled()
