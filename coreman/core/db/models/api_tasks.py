@@ -100,6 +100,8 @@ class ApiTask(Base):
     # 要求了静默、但 `allowed_writes` 里有没登记进调用方静默清单的项：按普通模式跑（发私聊、写操作
     # 发确认卡），这里记下没登记的项。NULL 表示没有回退（没要求静默，或静默生效）。
     silent_unregistered: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # 群承接模式：回复引用群里的这条飞书消息（如触发任务的告警）；NULL 表示直接发在群里。
+    reply_to_message_id: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _ts(server_default=text("now()"))
 
 

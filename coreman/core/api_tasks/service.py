@@ -280,7 +280,12 @@ async def start_turn(
                 for i in images or []
             ),
         ],
-        reply_context={"chat_id": chat_id, "chat_type": chat_type},
+        # 业务系统指定了引用的群消息：AI 员工的回复挂在那条消息下面（网关按 message_id 回复）。
+        reply_context={
+            "chat_id": chat_id,
+            "chat_type": chat_type,
+            **({"message_id": row.reply_to_message_id} if row.reply_to_message_id else {}),
+        },
     )
     event = await sealed.seal_values(
         session,
@@ -305,6 +310,8 @@ async def start_turn(
         .returning(InboundEvent.id)
     )
     target_info: dict[str, Any] = {"chat_id": chat_id}
+    if row.reply_to_message_id:
+        target_info["message_id"] = row.reply_to_message_id
     if target == "p2p":
         # 私聊带上收件人：网关发送前复核这个私聊还是本人的。
         target_info |= {"recipient_user_id": str(user.id), "recipient_platform_user_id": pid}
@@ -443,6 +450,7 @@ def fingerprint_of(row: ApiTask) -> tuple[Any, ...]:
         list(row.image_ids or []),
         bool(row.silent) or row.silent_unregistered is not None,
         writes_key(row.allowed_writes),
+        row.reply_to_message_id,
     )
 
 
@@ -497,6 +505,8 @@ async def create_for_client(
     chat_id: str | None = None,
     silent: bool = False,
     allowed_writes: list[str] | None = None,
+    reply_to_message_id: str | None = None,
+    cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """业务系统发起一轮。调用方负责提交。
 
@@ -526,7 +536,11 @@ async def create_for_client(
             chat_id=chat_id,
             images=images,
             allowed_writes=allowed,
+            reply_to_message_id=reply_to_message_id,
+            cipher=cipher,
         )
+    if reply_to_message_id is not None:
+        raise TokenError(422, "调用方没有为这个 AI 员工配置群承接，不能指定 reply_to_message_id")
     if chat_id is not None:
         raise TokenError(422, "调用方没有为这个 AI 员工配置群承接，不能指定 chat_id")
     if subject is None:
@@ -535,7 +549,7 @@ async def create_for_client(
     bot = await check_bot(session, client.bot_ids, target_bot, user, "调用方没有授权驱动该 AI 员工")
     unregistered = check_silent(client, silent, allowed)
     wanted = list(dict.fromkeys(images or []))
-    fingerprint = (user.id, bot.id, prompt, wanted, silent, writes_key(allowed))
+    fingerprint = (user.id, bot.id, prompt, wanted, silent, writes_key(allowed), None)
     if request_id is not None:
         replay = await client_replay(session, client, request_id, fingerprint)
         if replay is not None:
@@ -709,7 +723,17 @@ async def view(session: AsyncSession, row: ApiTask) -> dict[str, Any]:
 
         identity: dict[str, Any] = (
             # 群承接模式：没有员工，回报在哪个群里承接。
-            {"conversation": {"target": "chat", "chat_id": row.chat_id}}
+            {
+                "conversation": {
+                    "target": "chat",
+                    "chat_id": row.chat_id,
+                    **(
+                        {"reply_to_message_id": row.reply_to_message_id}
+                        if row.reply_to_message_id
+                        else {}
+                    ),
+                }
+            }
             if groups.is_group_row(row)
             else {"user": (user.email or "").split("@", 1)[0].lower() if user else None}
         )

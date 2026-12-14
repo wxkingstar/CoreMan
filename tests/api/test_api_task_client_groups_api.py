@@ -352,3 +352,37 @@ async def test_group_mode_rejects_silent_but_keeps_allowed_writes(client, db_ses
     assert loud.status_code == 202, loud.text
     assert loud.json()["data"]["allowed_writes"] == ["ops.restart"]
     assert loud.json()["data"]["silent"] is False
+
+
+async def test_reply_to_message_id_is_checked_and_reported(client, db_session, monkeypatch):
+    from coreman.core.db.models import AuditLog
+
+    await _routed(client, db_session)
+
+    async def message_chat(bot, cipher, message_id):  # type: ignore[no-untyped-def]
+        assert cipher is not None
+        return "oc_alerts" if message_id == "om_alert" else None
+
+    monkeypatch.setattr(groups, "message_chat", message_chat)
+    base = {"bot_key": "sales_bot", "prompt": "订单服务 5xx 升高"}
+    for bad in ("not-a-message", "om_a/../b", ""):
+        refused = await client.post(
+            "/api/infra/tasks/run", json={**base, "reply_to_message_id": bad}
+        )
+        assert refused.status_code == 422, bad
+    elsewhere = await client.post(
+        "/api/infra/tasks/run", json={**base, "reply_to_message_id": "om_missing"}
+    )
+    assert elsewhere.status_code == 422
+    assert elsewhere.json()["errors"] == [{"type": groups.REPLY_TARGET_INVALID}]
+    created = await client.post(
+        "/api/infra/tasks/run", json={**base, "reply_to_message_id": "om_alert"}
+    )
+    assert created.status_code == 202, created.text
+    assert created.json()["data"]["conversation"] == {
+        "target": "chat",
+        "chat_id": "oc_alerts",
+        "reply_to_message_id": "om_alert",
+    }
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "api_task.create"))
+    assert audit.diff["reply_to_message_id"] == "om_alert"
