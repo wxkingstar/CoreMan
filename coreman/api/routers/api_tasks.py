@@ -237,6 +237,8 @@ class ClientTaskIn(BaseModel):
     silent: bool = False
     # 这次允许的写操作 `<业务系统标识>.<operationId>`；不带表示不限，名单外的写操作直接拒绝。
     allowed_writes: list[str] | None = Field(default=None, max_length=service.ALLOWED_WRITES_MAX)
+    # 群承接模式：回复引用群里的这条飞书消息（om_ 开头，如触发任务的告警）。
+    reply_to_message_id: str | None = Field(default=None, pattern=r"^om_[A-Za-z0-9_-]{1,125}$")
 
 
 class ClientUserIn(BaseModel):
@@ -345,6 +347,8 @@ async def create_client_task(
             chat_id=body.chat_id,
             silent=body.silent,
             allowed_writes=body.allowed_writes,
+            reply_to_message_id=body.reply_to_message_id,
+            cipher=request.app.state.cipher,
         )
     except TokenError as exc:
         await session.rollback()
@@ -366,6 +370,11 @@ async def create_client_task(
                 "api_client": client.app_key,
                 "images": len(row.image_ids),
                 **({"chat_id": row.chat_id} if group else {}),
+                **(
+                    {"reply_to_message_id": row.reply_to_message_id}
+                    if row.reply_to_message_id
+                    else {}
+                ),
                 **({"silent": True} if row.silent else {}),
                 **(
                     {"silent_unregistered": row.silent_unregistered}

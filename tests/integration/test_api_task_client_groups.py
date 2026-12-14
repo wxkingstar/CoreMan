@@ -272,3 +272,55 @@ async def test_route_removed_before_run_is_refused_in_the_group(db_engine, db_se
         select(OutboxItem).where(OutboxItem.dedupe_key == f"api-task:{row.id}:refused")
     )
     assert refused.target == {"chat_id": GROUP} and "群承接" in refused.payload["markdown"]
+
+
+async def test_reply_to_message_quotes_the_alert_in_the_group(db_engine, db_session, monkeypatch):
+    _, _, client = await _setup(db_session)
+    chats = {"om_alert": GROUP, "om_alert2": GROUP, "om_other": "oc_elsewhere"}
+
+    async def message_chat(bot, cipher, message_id):  # type: ignore[no-untyped-def]
+        return chats.get(message_id)
+
+    monkeypatch.setattr(groups, "message_chat", message_chat)
+    cipher = object()
+    row, created = await _create(db_session, client, reply_to_message_id="om_alert", cipher=cipher)
+    assert created and row.reply_to_message_id == "om_alert"
+    trigger = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"api-task:{row.id}:trigger")
+    )
+    assert trigger.target == {"chat_id": GROUP, "message_id": "om_alert"}
+    view = await service.view(db_session, row)
+    assert view["conversation"]["reply_to_message_id"] == "om_alert"
+    # 同样的告警文案、引用不同的告警消息：是两件事，不去重。
+    other, fresh = await _create(db_session, client, reply_to_message_id="om_alert2", cipher=cipher)
+    assert fresh and other.id != row.id
+    same, fresh = await _create(db_session, client, reply_to_message_id="om_alert", cipher=cipher)
+    assert not fresh and same.id == row.id
+    # 别的群里的消息、读不到的消息：拒绝，不借它把回复发进别的群。
+    for mid in ("om_other", "om_missing"):
+        with pytest.raises(TokenError) as bad:
+            await _create(db_session, client, reply_to_message_id=mid, cipher=cipher)
+        assert bad.value.status == 422 and bad.value.error == groups.REPLY_TARGET_INVALID
+
+    await _trigger_sent(db_session, row)
+    task = await _claim(db_session)
+    await _run(db_engine, task)
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    assert stream.reply_context["chat_id"] == GROUP
+    assert stream.reply_context["message_id"] == "om_alert"
+
+
+async def test_reply_to_message_needs_group_delivery(db_session):
+    bot, _, monitor = await _setup(db_session)
+    intake = ApiClient(
+        app_key="intake",
+        name="资料录入",
+        scopes=["tasks"],
+        bot_ids=[bot.id],
+        secret_enc=monitor.secret_enc,
+    )
+    db_session.add(intake)
+    await db_session.commit()
+    with pytest.raises(TokenError) as private:
+        await _create(db_session, intake, subject="alice", reply_to_message_id="om_alert")
+    assert private.value.status == 422 and "reply_to_message_id" in private.value.message

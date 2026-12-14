@@ -30,6 +30,7 @@ PAYLOAD_KEY = "api_group"
 # 每个（AI 员工, 群）里群模式发起、还在排队的任务最多这么多条；真人提问不计。
 QUEUE_MAX = 5
 QUEUE_FULL = "queue_full"
+REPLY_TARGET_INVALID = "reply_target_invalid"
 SPEAKER_PREFIX = "api-group:"
 PREVIEW = 500
 
@@ -132,10 +133,14 @@ async def create(
     chat_id: str | None,
     images: list[uuid.UUID] | None,
     allowed_writes: list[str] | None = None,
+    reply_to_message_id: str | None = None,
+    cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """群模式发起一轮；返回 (任务, 是否新建)。调用方负责提交。
 
-    `allowed_writes` 照样限定能做的写操作（名单外的直接拒绝），名单里的照常发确认卡到群里。"""
+    `allowed_writes` 照样限定能做的写操作（名单外的直接拒绝），名单里的照常发确认卡到群里。
+    `reply_to_message_id` 必须是承接群里的消息：飞书的回复接口按原消息所在的会话发，不核对
+    就能借它把回复发进 AI 员工所在的别的群。"""
     from coreman.core.api_tasks import service
 
     if subject is not None:
@@ -148,6 +153,14 @@ async def create(
     if user is None or not service_usable(user):
         raise TokenError(409, "群承接配置的服务账号不存在、已停用或不是服务账号")
     await service.check_bot(session, client.bot_ids, bot, None, "调用方没有授权驱动该 AI 员工")
+    if reply_to_message_id is not None:
+        assert cipher is not None
+        if await message_chat(bot, cipher, reply_to_message_id) != route.chat_id:
+            raise TokenError(
+                422,
+                "reply_to_message_id 不是承接群里的消息，或 AI 员工读不到这条消息",
+                REPLY_TARGET_INVALID,
+            )
     # 和私聊模式同一口径：图片按顺序去重后算进幂等指纹和同内容去重。
     wanted = list(dict.fromkeys(images or []))
     fingerprint: tuple[Any, ...] = (
@@ -157,6 +170,7 @@ async def create(
         wanted,
         False,
         service.writes_key(allowed_writes),
+        reply_to_message_id,
     )
     if request_id is not None:
         replay = await service.client_replay(session, client, request_id, fingerprint)
@@ -198,6 +212,7 @@ async def create(
         target="chat",
         chat_id=route.chat_id,
         allowed_writes=allowed_writes,
+        reply_to_message_id=reply_to_message_id,
     )
     session.add(row)
     await session.flush()
@@ -213,6 +228,34 @@ async def create(
         extra={"api_client": client.app_key, PAYLOAD_KEY: True, "serialize_session": True},
         images=image_ids,
     ), True
+
+
+async def message_chat(bot: Bot, cipher: Cipher, message_id: str) -> str | None:
+    """用 AI 员工的身份读一条飞书消息，返回它所在的群；读不到（不存在、已撤回、不在群里、
+    凭证或网络问题）返回 None。"""
+    from coreman.core.chat.collaboration_setup import credentials
+    from coreman.core.platforms.feishu import FeishuClient
+
+    try:
+        config = credentials(bot, cipher)
+    except ValueError:
+        return None
+    client = FeishuClient(config["app_id"], config["app_secret"])
+    try:
+        body = await client.call("GET", f"/open-apis/im/v1/messages/{message_id}")
+    except (FeishuError, httpx.HTTPError) as exc:
+        log.info("api_group_reply_target_unreadable", error=type(exc).__name__)
+        return None
+    finally:
+        await client.aclose()
+    items = ((body or {}).get("data") or {}).get("items") or []
+    item = next(
+        (i for i in items if isinstance(i, dict) and i.get("message_id") == message_id), None
+    )
+    if item is None or item.get("deleted"):
+        return None
+    chat = item.get("chat_id")
+    return chat if isinstance(chat, str) and chat else None
 
 
 async def upload_owner(
