@@ -975,7 +975,7 @@ async def test_the_app_reads_a_dashboard_shared_with_this_group(client, app, db_
     # 取不到算好数据的图表：给出配置并提示按原始记录算，不让它猜。
     (chart,) = rest["blocks"]
     assert chart["data_error"]["error"] == "app_read_failed" and "data" not in chart
-    assert "feishu_doc_base_records" in chart["data_hint"] and "next_offset" not in rest
+    assert "原始记录" in chart["data_hint"] and "next_offset" not in rest
     # 只读这个仪表盘上的块，不借它取别处的块。
     assert outside["error"] == "block_not_in_dashboard" and outside["block_ids"] == ["chtOther9"]
 

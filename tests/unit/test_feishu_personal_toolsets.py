@@ -102,6 +102,7 @@ SAMPLES = {
     "feishu_create_sheet": {"title": "Budget"},
     "feishu_base_tables": {"app_token": "app1"},
     "feishu_base_fields": {"app_token": "app1", "table_id": "tbl1"},
+    "feishu_base_dashboard": {"app_token": "app1", "dashboard_id": "blk1"},
     "feishu_base_search": {"app_token": "app1", "table_id": "tbl1"},
     "feishu_base_create_record": {"app_token": "app1", "table_id": "tbl1", "fields": {"A": 1}},
     "feishu_base_update_record": {
@@ -1046,6 +1047,44 @@ async def test_sheet_and_base_structure_requests(upstream):
     }
     bad = {"spreadsheet_token": "sht1", "action": "rename", "title": "x"}
     assert (await invoke("feishu_sheet_manage", bad))["error"] == "invalid_tool_or_arguments"
+
+
+async def test_dashboards_are_read_block_by_block_and_blk_tables_redirect(monkeypatch):
+    board = "/base/v3/bases/app1/dashboards/blkD"
+    blocks = [
+        {"block_id": "chtB", "name": "Orders", "type": "statistics", "position": {"y": 0, "x": 6}},
+        {"block_id": "txtA", "name": "Intro", "type": "text", "position": {"y": 0, "x": 0}},
+    ]
+    seen = []
+
+    async def call(session, cipher, scope, method, path, **kwargs):
+        seen.append(path)
+        if path == board + "/blocks":
+            return {"items": blocks, "has_more": False}
+        if path == board + "/blocks/txtA":
+            return {"data_config": {"text": "Weekly view"}}
+        if path == board + "/blocks/chtB":
+            return {"data_config": {"table_name": "Orders", "viewModel": {"size": 1}}}
+        if path == "/base/v3/bases/app1/dashboards/blocks/chtB/data":
+            return {"main_data": [{"value": 121}]}
+        raise AssertionError(path)
+
+    monkeypatch.setattr(service, "api_request", AsyncMock(side_effect=call))
+    out = await invoke("feishu_base_dashboard", {"app_token": "app1", "dashboard_id": "blkD"})
+    assert [item["block_id"] for item in out["outline"]] == ["txtA", "chtB"]
+    text, chart = out["blocks"]
+    assert text["text"] == "Weekly view"
+    assert chart["config"] == {"table_name": "Orders"}
+    assert chart["data"] == {"main_data": [{"value": 121}]}
+    assert all(endpoints.match("GET", path) is not None for path in seen)
+    # A dashboard ID passed as a table is read as the dashboard.
+    for name in ("feishu_base_search", "feishu_base_fields"):
+        moved = await invoke(name, {"app_token": "app1", "table_id": "blkD"})
+        assert moved["total_blocks"] == 2 and "blkD" in moved["note"]
+    picked = {"app_token": "app1", "dashboard_id": "blkD", "block_ids": ["chtOther"]}
+    assert (await invoke("feishu_base_dashboard", picked))["error"] == "block_not_in_dashboard"
+    assert "feishu_base_dashboard" in _names("all", {"base:dashboard:read"})
+    assert "feishu_base_dashboard" not in _names("all", {"bitable:app"})
 
 
 def test_editing_a_sent_message_is_top_tier_like_sending():
