@@ -180,6 +180,9 @@ async def test_strays_become_found_copies_and_need_confirmation(client, db_sessi
     await login_as(client, db_session, role="team_lead")
     assert (await client.get("/api/admin/workspace-copies")).status_code == 403
     assert (await client.get("/api/admin/workspace-usage")).status_code == 403
+    await login_as(client, db_session, role="ai_committee")
+    assert (await client.get("/api/admin/workspace-copies")).status_code == 200
+    assert (await client.get("/api/admin/workspace-usage")).status_code == 200
     admin = await login_as(client, db_session, role="platform_admin")
     data = (await client.get("/api/admin/workspace-copies")).json()["data"]
     (item,) = data["items"]

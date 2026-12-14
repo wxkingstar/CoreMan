@@ -39,7 +39,6 @@ const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeI
 /** 按剩余额度重新分配运行时的对话框（平台管理员与 AI 委员会）。 */
 const rebalanceOpen = ref(false)
 const usageOpen = ref(false)
-const isPlatformAdmin = computed(() => auth.user?.role === 'platform_admin')
 const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
 /** 点「员工数」打开的绑定员工与用量弹框。 */
 const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
@@ -283,7 +282,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('runtimeRebalance.action') }}
         </el-button>
         <el-button
-          v-if="isPlatformAdmin"
+          v-if="canManage"
           data-test="workspace-usage"
           @click="usageOpen = true"
         >
