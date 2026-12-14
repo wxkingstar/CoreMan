@@ -336,15 +336,20 @@ class ContentBuilder:
                 None,
             )
         if kind == "mixed":
-            return await self._quote_mixed(refs, text)
+            key = "self_render_prefix" if quote.get("self") else "quote_text_prefix"
+            return await self._quote_mixed(refs, text, key)
         # 未知引用类型：降级为普通文本，总比整条消息丢掉强。
         return BuiltContent([_text_part(text)], text, "text", None, None, None)
 
-    async def _quote_mixed(self, refs: list[dict[str, Any]], text: str) -> BuiltContent:
-        """被引用的是图文混排：文字按顺序拼成一句，图片挂在后面。"""
+    async def _quote_mixed(
+        self, refs: list[dict[str, Any]], text: str, key: str = "quote_text_prefix"
+    ) -> BuiltContent:
+        """被引用的是图文混排（或带附件的合并转发）：文字按顺序拼成一句，图片、文件挂在后面。"""
         items = (refs[0].get("msg_item") if refs else None) or []
         pieces: list[str] = []
         images: list[dict[str, Any]] = []
+        files: list[dict[str, Any]] = []
+        infos: list[dict[str, Any]] = []
         for item in items:
             if not isinstance(item, dict):
                 continue
@@ -358,8 +363,26 @@ class ContentBuilder:
                         images.append(_image_part(await self.fetcher.fetch_image(ref)))
                     except MediaError:
                         pieces[-1] = msg("media_image_failed_item", self.locale)
+            elif item.get("msgtype") == "file":
+                ref = dict(item.get("file") or {})
+                if not _has_ref(ref):
+                    continue
+                given = ref.get("filename") if isinstance(ref.get("filename"), str) else None
+                await self._hint("downloading_quote_file")
+                try:
+                    fetched = await self.fetcher.fetch_file(ref, filename=given)
+                except MediaError:
+                    # 和单个引用文件一样只是上下文：文字里已经写了文件名，拿不到就不挂。
+                    continue
+                name = fetched.filename or given or msg("unknown_filename", self.locale)
+                files.append(
+                    _text_part(msg("quote_file_prefix", self.locale, name=name, text="").strip())
+                )
+                files.append(_file_part(fetched))
+                infos.append(_file_info(fetched))
         quoted_text = " ".join(p for p in pieces if p)
-        body = msg("quote_text_prefix", self.locale, quoted=quoted_text, text=text)
+        body = msg(key, self.locale, quoted=quoted_text, text=text)
+        file_info = infos[0] if len(infos) == 1 else ({"files": infos} if infos else None)
         return BuiltContent(
-            [_text_part(body), *images], body, "quote_mixed", quoted_text, None, None
+            [_text_part(body), *images, *files], body, "quote_mixed", quoted_text, file_info, None
         )
