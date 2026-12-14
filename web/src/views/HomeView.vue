@@ -18,7 +18,6 @@ import { useAuthStore } from '@/stores/auth'
 const { t } = useI18n()
 const auth = useAuthStore()
 const role = computed(() => auth.user?.role ?? '')
-const manager = computed(() => ['ai_committee', 'platform_admin'].includes(role.value))
 // 运行状态接口（队列、进行中的任务）给组长以上；工作目录占用只给平台管理员。
 const operator = computed(() => ['team_lead', 'ai_committee', 'platform_admin'].includes(role.value))
 const admin = computed(() => role.value === 'platform_admin')
@@ -164,22 +163,6 @@ onMounted(load)
         :items="space"
       />
     </div>
-    <section class="cm-panel">
-      <h3>{{ t('workspace.shortcuts') }}</h3><div class="shortcuts">
-        <router-link to="/skills">
-          {{ t('menu.skills') }} →
-        </router-link><router-link to="/chat-logs">
-          {{ t('menu.chatLogs') }} →
-        </router-link><router-link to="/statistics">
-          {{ t('menu.statistics') }} →
-        </router-link><router-link
-          v-if="manager"
-          to="/skill-approvals"
-        >
-          {{ t('menu.skillApprovals') }} →
-        </router-link>
-      </div>
-    </section>
     <HomeFilms />
     <p class="period">
       {{ t('workspace.scopeHint') }} <span v-if="updatedAt">{{ t('workspace.refreshTime', { time: updatedAt }) }}</span>
@@ -197,7 +180,6 @@ onMounted(load)
 .home-grid.even { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0; }
 .home-grid > .cm-panel { margin-bottom: 0; } .home-grid + .home-grid, .home-grid + .cm-panel { margin-top: 20px; }
 .home-grid > :only-child { grid-column: 1 / -1; }
-.shortcuts { display: flex; gap: 16px; flex-wrap: wrap; } .shortcuts a { background: var(--cm-brand-soft); padding: 10px 16px; border-radius: 7px; }
 @media(max-width:1100px) { .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .home-grid { grid-template-columns: 1fr; } }
 @media(max-width:767px) { .home-grid, .home-grid.even { grid-template-columns: 1fr; } .summary-grid { gap: 10px; }.summary-grid strong { font-size: 25px; } }
 </style>
