@@ -130,6 +130,10 @@ onMounted(load)
     >
       {{ t('workspace.period', usage) }} · {{ t('workspace.costHint') }}
     </p>
+    <UsageTrend
+      v-if="usage"
+      :usage="usage"
+    />
     <div
       v-if="nodes"
       class="home-grid"
@@ -160,10 +164,6 @@ onMounted(load)
         :items="space"
       />
     </div>
-    <UsageTrend
-      v-if="usage"
-      :usage="usage"
-    />
     <section class="cm-panel">
       <h3>{{ t('workspace.shortcuts') }}</h3><div class="shortcuts">
         <router-link to="/skills">
