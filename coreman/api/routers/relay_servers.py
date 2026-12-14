@@ -11,11 +11,12 @@ from __future__ import annotations
 import dataclasses
 import uuid
 from collections.abc import Sequence
-from typing import Any
+from datetime import UTC, datetime, timedelta
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.deps import client_ip, current_user, get_session
@@ -31,7 +32,15 @@ from coreman.core.bots.relay_policy import (
     relay_visible,
     relay_visible_clause,
 )
-from coreman.core.db.models import Bot, ModelCatalog, RelayServer, RuntimeNode, Team, User
+from coreman.core.db.models import (
+    Bot,
+    ChatLog,
+    ModelCatalog,
+    RelayServer,
+    RuntimeNode,
+    Team,
+    User,
+)
 from coreman.core.relay import accounts, probe
 from coreman.core.relay.client import RelayClient
 from coreman.core.relay.labels import relay_label
@@ -197,6 +206,86 @@ async def list_relays(
     counts = await bot_counts(session, {r.id for r in relays})
     items = [await relay_out(session, r, catalog, names, counts) for r in relays]
     return {"code": 0, "data": {**page, "items": items}}
+
+
+USAGE_TOKENS = ("input_tokens", "output_tokens", "cache_read_tokens", "cache_creation_tokens")
+
+
+@router.get("/bot-usage")
+async def bot_usage(
+    relay_id: Annotated[list[uuid.UUID], Query(min_length=1, max_length=200)],
+    days: Annotated[int, Query(ge=1, le=90)] = 7,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """绑定在这些实例上的 AI 员工，以及每位员工最近 `days` 天经这个实例产生的用量。
+
+    用量只算在这个实例上的对话（chat_logs.relay_server_id），员工换过运行时，之前在别处的用量
+    不计入。与统计页一样只给聚合数字，登录成员都能看；看不到的实例按不存在处理、直接略过。
+    未上报的 Token 或费用保持 null，不用 0 冒充。
+    """
+    since = datetime.now(UTC) - timedelta(days=days)
+    rows = (
+        await session.execute(
+            select(RelayServer, RuntimeNode.name)
+            .outerjoin(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
+            .where(RelayServer.id.in_(set(relay_id)))
+        )
+    ).all()
+    relays = {r.id: (r, name) for r, name in rows if relay_visible(user, r)}
+    bots: list[Bot] = []
+    if relays:
+        bots = list(
+            await session.scalars(
+                select(Bot).where(Bot.relay_server_id.in_(relays)).order_by(Bot.name, Bot.id)
+            )
+        )
+    usage: dict[tuple[uuid.UUID, uuid.UUID], Any] = {}
+    if bots:
+        # 聚合查询有上限，不挤占实时对话的数据库资源（同统计页）。
+        await session.execute(text("SELECT set_config('statement_timeout', '5000', true)"))
+        fields: list[Any] = [func.count().label("messages")]
+        for key in (*USAGE_TOKENS, "cost_usd"):
+            fields.append(func.sum(getattr(ChatLog, key)).label(key))
+        fields += [
+            func.count(ChatLog.input_tokens).label("tokens_measured"),
+            func.count(ChatLog.cost_usd).label("cost_measured"),
+        ]
+        result = await session.execute(
+            select(ChatLog.bot_id, ChatLog.relay_server_id, *fields)
+            .where(
+                ChatLog.bot_id.in_({b.id for b in bots}),
+                ChatLog.relay_server_id.in_(relays),
+                ChatLog.request_at >= since,
+            )
+            .group_by(ChatLog.bot_id, ChatLog.relay_server_id)
+        )
+        usage = {(row.bot_id, row.relay_server_id): row for row in result}
+    items = []
+    for bot in bots:
+        relay, runtime_name = relays[bot.relay_server_id]
+        row = usage.get((bot.id, relay.id))
+        cost = row.cost_usd if row else None
+        items.append(
+            {
+                "bot_id": bot.id,
+                "bot_key": bot.bot_key,
+                "name": bot.name,
+                "avatar_url": bot.avatar_url,
+                "kind": bot.kind,
+                "enabled": bot.enabled,
+                "model": bot.model,
+                "relay_id": relay.id,
+                "runtime_name": runtime_name,
+                "model_provider": relay.model_provider,
+                "messages": row.messages if row else 0,
+                **{key: getattr(row, key) if row else None for key in USAGE_TOKENS},
+                "cost_usd": float(cost) if cost is not None else None,
+                "tokens_measured": row.tokens_measured if row else 0,
+                "cost_measured": row.cost_measured if row else 0,
+            }
+        )
+    return {"code": 0, "data": {"days": days, "since": since.isoformat(), "items": items}}
 
 
 @router.post("/{relay_id}/probe")

@@ -2,7 +2,7 @@ import { call, http } from '@/api/client'
 import type {
   AllowedUserOut, AnnouncementIn, AnnouncementOut, AuditLogOut, BotActiveTaskOut, BotIn, BotMemberOut, BotOut, BotPatch, CatalogIn, CatalogOut, CatalogPatch, CatalogReplaceIn, CatalogReplacePlan,
   ChatLogOut, ChatLogStats, DeptNode, DrainIn, FeishuQr, Page, PlatformAppIn, PlatformAppOut, ProbeResult, Providers,
-  RelayModels, RelayOut, RuleIn, RuntimeInstance, RuntimeLease, RuntimeOutboxItem, RuntimeQueue,
+  RelayModels, RelayOut, RepoGateIn, RepoGateOut, RuleIn, RuntimeInstance, RuntimeLease, RuntimeOutboxItem, RuntimeQueue,
   RuntimeTask, SettingsDefaults, SettingsOut, SettingsPatch, SwitchJobOut, SwitchRelayIn, SwitchRelayOut, SyncRun, TeamIn,
   TeamOut, UserOut, UserPatch, WecomQr,
 } from '@/api/types'
@@ -81,6 +81,12 @@ export const bots = {
   approvers: (id: string) => call<AllowedUserOut[]>(http.get(`/api/admin/bots/${id}/approvers`)),
   setApprovers: (id: string, userIds: string[]) =>
     call<AllowedUserOut[]>(http.put(`/api/admin/bots/${id}/approvers`, { user_ids: userIds })),
+}
+// 仓库放行登记：仓库名里有斜杠，后端按整段路径收，这里不转义。
+export const repoGates = {
+  list: () => call<RepoGateOut[]>(http.get('/api/admin/repo-gates')),
+  save: (repo: string, body: RepoGateIn) => call<RepoGateOut>(http.put(`/api/admin/repo-gates/${repo}`, body)),
+  remove: (repo: string) => call<null>(http.delete(`/api/admin/repo-gates/${repo}`)),
 }
 // 公告是运维数据（几十条封顶），后端不分页，直接给数组。
 export const announcements = {

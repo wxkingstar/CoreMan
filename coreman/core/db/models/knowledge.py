@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     ForeignKey,
     Index,
@@ -134,6 +135,42 @@ class GlobalSkill(Base):
     # 自动安装以设置人的名义排队；设置人停用或失去委员会身份后需有人重新勾选。
     set_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"))
     set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class SkillMcpPool(Base):
+    """平台统一授权的 MCP 技能：员工不再各自授权，平台用账号池里的账号代理调用。"""
+
+    __tablename__ = "skill_mcp_pools"
+    skill_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("skills.id", ondelete="CASCADE"), primary_key=True
+    )
+    set_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"))
+    set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class SkillMcpAccount(TimestampMixin, Base):
+    """账号池里的一个账号：令牌与客户端登记加密存放，平台自行续期。"""
+
+    __tablename__ = "skill_mcp_accounts"
+    __table_args__ = (
+        CheckConstraint("status IN ('active','invalid')", name="status"),
+        Index("skill_mcp_accounts_skill_idx", "skill_id"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("skills.id", ondelete="CASCADE"))
+    label: Mapped[str] = mapped_column(Text)
+    credentials_enc: Mapped[str] = mapped_column(Text)
+    enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
+    # invalid：续期被拒（授权被撤销或过期），要重新授权。
+    status: Mapped[str] = mapped_column(Text, server_default=text("'active'"))
+    # 被限流或额度用完后暂停到这个时间，期间调用换别的账号。
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    usage_day: Mapped[date | None] = mapped_column(Date)
+    usage_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(Text)
+    authorized_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"))
+    authorized_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class SkillApproval(Base):

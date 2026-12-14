@@ -6,20 +6,64 @@ export interface WorkTaskBot { id: string; name: string }
 export interface WorkTaskActor { type: 'human' | 'bot'; id: string; name: string }
 export interface WorkTaskOption { key: string; label: string }
 /** 待选择事项：网页和飞书卡片上是同一份，任一处先回答即生效。 */
+export interface WorkTaskAskItem {
+  key: string; question: string; options: WorkTaskOption[]
+  /** 推荐的选项 key；没有推荐时是空字符串。 */
+  recommended: string
+}
+export interface WorkTaskPlanPr { number: number; title: string; url: string; by: string }
+
+export interface WorkTaskReleasePlan {
+  prs?: WorkTaskPlanPr[]
+  count?: number
+  rolled_back?: WorkTaskPlanPr[]
+  rolled_back_count?: number
+  online?: string
+  target?: string
+  /** 拿不到线上版本、或没查成：原因。 */
+  unknown?: string
+  error?: string
+  same?: boolean
+  unrecorded?: boolean
+}
+
 export interface WorkTaskAsk {
   id: string; kind: string; to: WorkTaskActor | null; question: string; why: string
   /** 问的员工写的背景（太长的截断）。 */
   context?: string
+  /** 背景全文，保留原来的分行；任务页上展示这一份。 */
+  context_full?: string
   /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
   merge?: {
     pr_url: string
-    preview_url: string
+    /** 轻量通道可以不给。 */
+    preview_url?: string
     report_url?: string
     report_commit?: string
     title: string
     head: string
+    /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
+    report_note?: string
+    /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
+    light?: boolean
+    lines?: number
+    files?: string[]
+    patch?: string
+  } | null
+  /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
+  release?: {
+    repo_url: string
+    owner: string
+    repo: string
+    env: string
+    tag?: string
+    report_url?: string
+    /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
+    plan?: WorkTaskReleasePlan
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
+  /** 一次问好几条：每条点一个选项、可写备注，用选项 `items` 一起提交；没有时是空数组。 */
+  items?: WorkTaskAskItem[]
   /** 被问的人自己，或代表人、平台管理员代答。 */
   can_answer: boolean
 }
@@ -36,6 +80,8 @@ export interface WorkTask {
   /** 现在在谁手上、等什么：一句话。 */
   now: string
   ask: WorkTaskAsk | null; can_manage: boolean; related_codes: string[]
+  /** 在等子任务：能管这件事的人可以叫 AI 员工看一下。 */
+  can_wake?: boolean
   /** 产出物（给人看）。 */
   artifacts: { title: string; url: string }[]
   created_at: string; updated_at: string; closed_at: string | null
@@ -78,7 +124,7 @@ export interface WorkTaskOverview {
   asks: (WorkTaskAsk & { code: string; title: string })[]
   doing: WorkTaskStep[]; plan: string[]; done: WorkTaskStep[]
   /** 办完后还要人处理的事：每件带上办没办、谁勾的，或者建成了哪个任务。 */
-  followups: { index: number; text: string; done: boolean; by: string; at: string | null; task: string }[]
+  aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string }[]
   /** 这件事上上下下人定过的事：谁、什么时候、答了什么。 */
   decisions: { code: string; question: string; by: string; at: string | null; answer: string }[]
   latest: { text: string; at: string; actor_name: string } | null
@@ -88,12 +134,18 @@ export interface WorkTaskDetail extends WorkTask {
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
   avatars?: Record<string, string>
   parent: { code: string; title: string } | null; children: WorkTask[]
+  /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
+  running_descendants?: { code: string; title: string }[]
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string
   /** 页面上出现的别的任务编号 → 标题和状态（编号可点、旁边标状态）。 */
   linked: Record<string, { title: string; status: WorkTaskStatus }>
   events: WorkTaskEvent[]
+  /** 按 after_event 只取了之后的经过时回带那个编号：events 是增量，要接在已有的后面。 */
+  events_after?: number
+  /** 按 events_limit 只给了最近一段经过时为 true：更早的用 events() 往前翻。 */
+  events_more?: boolean
   /** 给 Agent 看的那一层：页面上默认折叠。 */
   agent: {
     brief: string; digest: string; report: string
@@ -145,7 +197,20 @@ export const workTasks = {
       /** 「待我处理」才有：还在进行的事里，后续步骤点到我名字的。 */
       upcoming?: { code: string; title: string; step: string }[]
     }>(http.get(base, { params })),
-  get: (code: string) => call<WorkTaskDetail>(http.get(one(code))),
+  /**
+   * afterEvent：只要这条之后的经过（events_after 会回带它），其余字段照旧全量；定时刷新用。
+   * eventsLimit：经过只给最近这么多条（更早的还有时 events_more 为 true）；首屏用。
+   */
+  get: (code: string, afterEvent?: number, eventsLimit?: number) =>
+    call<WorkTaskDetail>(http.get(
+      one(code),
+      afterEvent === undefined && eventsLimit === undefined
+        ? undefined
+        : { params: { after_event: afterEvent, events_limit: eventsLimit } },
+    )),
+  /** 编号在 before 之前的最近 limit 条经过（正序）；events_more 表示再往前还有。 */
+  events: (code: string, before: number, limit: number) =>
+    call<{ events: WorkTaskEvent[]; events_more: boolean }>(http.get(`${one(code)}/events`, { params: { before, limit } })),
   /** 给 AI 读的纯文本（Markdown）版。 */
   markdown: async (code: string): Promise<string> =>
     (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
@@ -154,11 +219,15 @@ export const workTasks = {
   assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean }) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/assign`, body)),
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
-  followup: (code: string, index: number, body: { done?: boolean; as_task?: boolean }) =>
-    call<WorkTaskDetail>(http.post(`${one(code)}/followups/${index}`, body)),
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
   start: (code: string) => call<WorkTaskDetail>(http.post(`${one(code)}/start`)),
-  answer: (code: string, body: { ask_id: string; option: string; text?: string }) =>
+  answer: (
+    code: string,
+    body: {
+      ask_id: string; option: string; text?: string
+      picks?: Record<string, string>; notes?: Record<string, string>
+    },
+  ) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/answer`, body)),
   comment: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/comment`, { text })),
   complete: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/complete`, { text })),
@@ -168,6 +237,7 @@ export const workTasks = {
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
   attachments: (code: string) => call<WorkTaskAttachment[]>(http.get(`${one(code)}/attachments`)),
   attachmentUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/download`,
+  attachmentThumbUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/thumbnail`,
   uploadAttachment: (code: string, file: File) => {
     const form = new FormData()
     form.append('file', file)

@@ -95,12 +95,71 @@ def test_the_preview_shows_the_real_parameters_beside_the_ai_name() -> None:
         "body": {"price": "1.00"},
         "target": "挂牌 L1001",
     }
-    staged = state(1)
-    sealed = {"note": {}, "summary": batch.summarize([row]), "preview": [[1, row]]}
+    other = {"path_params": {"listingId": "L2"}, "body": {"price": "2.00"}}
+    staged = state(2)
+    sealed = {"note": {}, "summary": batch.summarize([row, other]), "preview": [[1, row]]}
     text = batch.render(staged.state, staged.id, sealed, None)["body"]["elements"][0]["text"][
         "content"
     ]
     assert "1. 挂牌 L1001［listingId=REAL-999，dryRun=false］  price：1.00" in text
+
+
+def test_a_batch_of_one_reads_like_a_single_write() -> None:
+    """The case a business user found unreadable: one item, a nested body, raw field names."""
+    row = {
+        "path_params": {"collectionId": 318},
+        "body": {
+            "collection_version": 1,
+            "filter_config": {
+                "version": 1,
+                "visual_filter": {"enabled": False, "items": []},
+                "common_filter": {"enabled": True},
+            },
+        },
+        "target": "夏季新品 Collection",
+        "before": {"filter_config": {"visual_filter": {"enabled": True}}},
+    }
+    staged = state(1)
+    sealed = {
+        "note": {"title": "发布 Collection 318，关闭可视化筛选", "impact": "前台不再显示筛选栏"},
+        "labels": {
+            "filter_config": "筛选配置",
+            "filter_config.visual_filter": "可视化筛选",
+            "filter_config.visual_filter.enabled": "启用",
+        },
+        "summary": batch.summarize([row]),
+        "preview": [[1, row]],
+    }
+    card = batch.render(staged.state, staged.id, sealed, "https://example.com/csv")
+    assert card["header"]["title"]["content"] == "请确认：发布 Collection 318，关闭可视化筛选"
+    assert card["header"]["subtitle"]["content"] == "商品后台 · 修改挂牌"
+    elements = card["body"]["elements"]
+    assert elements[0]["text"]["content"] == "对象：夏季新品 Collection［collectionId=318］"
+    table = elements[1]
+    assert table["tag"] == "table" and table["page_size"] == len(table["rows"])
+    assert {"field": "筛选配置 · 可视化筛选 · 启用", "before": "true", "after": "false"} in table[
+        "rows"
+    ]
+    assert {"field": "筛选配置 · 可视化筛选 · items", "before": "—", "after": "（空列表）"} in (
+        table["rows"]
+    )
+    assert {"field": "collection_version", "before": "—", "after": "1"} in table["rows"]
+    assert elements[2]["text"]["content"] == "影响（AI 说明）：前台不再显示筛选栏"
+    text = json.dumps(card, ensure_ascii=False)
+    assert "【字段统计】" not in text and "下载全部明细" not in text and "【预览" not in text
+    assert '"确认执行"' in text
+
+
+def test_nested_fields_are_counted_by_their_last_level() -> None:
+    rows = [
+        {"body": {"config": {"enabled": n % 2 == 0, "name": "x"}}, "before": {"config": {}}}
+        for n in range(4)
+    ]
+    summary = batch.summarize(rows)
+    assert [f["field"] for f in summary["fields"]] == ["config.enabled", "config.name"]
+    lines = batch.stats_lines(summary, {"config": "配置", "config.enabled": "启用"})
+    assert lines[0] == "配置 · 启用：true（2 项）、false（2 项）"
+    assert lines[1] == "配置 · name：x（4 项）"
 
 
 def test_a_wide_batch_lists_some_fields_and_one_too_wide_does_not_fit() -> None:

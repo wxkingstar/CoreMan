@@ -120,6 +120,15 @@ async function remove(row: Installed) {
             {{ mcpState(row) }}
           </el-tag>
           <el-tag
+            v-if="row.mcp_pooled && row.status === 'installed'"
+            class="mcp-state"
+            size="small"
+            type="success"
+            data-test="mcp-pooled"
+          >
+            {{ t('skillEditor.mcpPoolTag') }}
+          </el-tag>
+          <el-tag
             v-if="row.is_global"
             class="mcp-state"
             size="small"

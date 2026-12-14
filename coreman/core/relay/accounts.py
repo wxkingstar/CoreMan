@@ -20,7 +20,12 @@ from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RelayServer, RuntimeAccount, RuntimeNode
+from coreman.core.db.models import (
+    RelayServer,
+    RuntimeAccount,
+    RuntimeAccountReading,
+    RuntimeNode,
+)
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -41,6 +46,11 @@ EMPTY_STATE: dict[str, Any] = dict.fromkeys(QUOTA_FIELDS)
 EXHAUSTED_PCT = Decimal("90")
 # 撞了限但看不出是哪个窗口：过这么久再试。
 RETRY_AFTER = timedelta(minutes=30)
+# 额度历史：数值动了不到这么多个百分点、离上一条又不到这么久的读数不另记一条。
+READING_STEP = Decimal("1")
+READING_INTERVAL = timedelta(minutes=10)
+# 两次读数的重置时间差在这以内算同一个窗口（有的 AI 报的是「还剩多少秒」，换算出来差几秒）。
+SAME_WINDOW = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -95,6 +105,15 @@ def active_seat(node: RuntimeNode | None, provider: str) -> str:
     cap = ((node.capabilities or {}).get(provider) or {}) if node is not None else {}
     seats = [s for s in (cap.get("seats") or []) if isinstance(s, dict)]
     return next((str(s.get("id")) for s in seats if s.get("active")), "default")
+
+
+def seat_paused(
+    relay: RelayServer | None, node: RuntimeNode | None, seat_id: str | None = None
+) -> bool:
+    """这个席位（不给就是节点上的当前席位）被管理员暂停了服务。"""
+    if relay is None or not relay.paused_seats:
+        return False
+    return (seat_id or active_seat(node, relay.model_provider)) in relay.paused_seats
 
 
 async def lock_node(session: AsyncSession, relay_id: uuid.UUID) -> None:
@@ -197,6 +216,65 @@ def store(account: RuntimeAccount, state: Mapping[str, Any], now: datetime) -> N
     account.updated_at = now
 
 
+def _same_window(a: datetime | None, b: datetime | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return abs(a - b) <= SAME_WINDOW
+
+
+def _moved(old: Decimal | None, new: Decimal | None) -> Decimal:
+    """两次读数差了多少个百分点；一边有数一边没有按差了一整步算。"""
+    if old is None or new is None:
+        return Decimal("0") if old is new else READING_STEP
+    return abs(new - old)
+
+
+async def record_reading(session: AsyncSession, account: RuntimeAccount, now: datetime) -> bool:
+    """账号行刚写进一次新读数：和上一条历史比有变化就记一条，返回记没记。
+
+    记的是变化：换了窗口（重置时间变了）一定记；数值动了 `READING_STEP` 个百分点以上，或者动了
+    一点但离上一条已经过了 `READING_INTERVAL` 才记。每轮对话收尾都会上报，不这样一个账号一天
+    能记几千条。两个窗口都没有数的不记。
+    """
+    if account.five_hour_used_pct is None and account.seven_day_used_pct is None:
+        return False
+    last = await session.scalar(
+        select(RuntimeAccountReading)
+        .where(
+            RuntimeAccountReading.provider == account.provider,
+            RuntimeAccountReading.account == account.account,
+        )
+        .order_by(RuntimeAccountReading.observed_at.desc(), RuntimeAccountReading.id.desc())
+        .limit(1)
+    )
+    if last is not None:
+        rolled = not (
+            _same_window(last.five_hour_resets_at, account.five_hour_resets_at)
+            and _same_window(last.seven_day_resets_at, account.seven_day_resets_at)
+        )
+        moved = max(
+            _moved(last.five_hour_used_pct, account.five_hour_used_pct),
+            _moved(last.seven_day_used_pct, account.seven_day_used_pct),
+        )
+        if not rolled and (
+            moved == 0 or (moved < READING_STEP and now - last.observed_at < READING_INTERVAL)
+        ):
+            return False
+    session.add(
+        RuntimeAccountReading(
+            provider=account.provider,
+            account=account.account,
+            observed_at=now,
+            five_hour_used_pct=account.five_hour_used_pct,
+            five_hour_resets_at=account.five_hour_resets_at,
+            seven_day_used_pct=account.seven_day_used_pct,
+            seven_day_resets_at=account.seven_day_resets_at,
+        )
+    )
+    await session.flush()
+    return True
+
+
 def projection(account: RuntimeAccount, *, shared_from: uuid.UUID | None) -> dict[str, Any]:
     """账号行投到实例额度列上的值。`shared_from` 是带来这次数值的实例（自己上报的为空）。"""
     state = account_state(account)
@@ -243,23 +321,34 @@ def exhausted_until(account: RuntimeAccount, now: datetime) -> datetime:
 
 
 def clear_if_recovered(account: RuntimeAccount) -> None:
-    """撞限之后的观测显示两个窗口都低于 90%：不再算用完。只有一个窗口有数、或数值是撞限之前
-    观测到的，都不清，等 `exhausted_until` 自己过期。上游明确不适用的窗口不拦着。"""
+    """撞限之后的观测显示两个窗口都低于 90%：不再算用完。数值是撞限之前观测到的不清，等
+    `exhausted_until` 自己过期。上游明确不适用的窗口不拦着。
+
+    从来没有数的窗口（如 Codex 不报 5 小时窗口）：撞限时的恢复时间取自某个有数窗口的重置时间，
+    说明是它用完的，它撞限后降回 90% 以下就清；恢复时间是半小时兜底的（撞的是看不见的限额），
+    照旧不清。"""
     if account.exhausted_until is None:
         return
     hit = account.last_limit_hit_at
+    explained = hit is not None and account.exhausted_until > hit + RETRY_AFTER
     windows = (account.observation or {}).get("windows") or {}
+    recovered = False
     for name, used, observed in (
         ("five_hour", account.five_hour_used_pct, account.five_hour_observed_at),
         ("seven_day", account.seven_day_used_pct, account.seven_day_observed_at),
     ):
         if (windows.get(name) or {}).get("applicability") == "not_applicable":
+            recovered = True
+            continue
+        if explained and used is None and observed is None:
             continue
         if used is None or used >= EXHAUSTED_PCT or observed is None:
             return
         if hit is not None and observed <= hit:
             return
-    account.exhausted_until = None
+        recovered = True
+    if recovered:
+        account.exhausted_until = None
 
 
 async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: str | None) -> None:
@@ -355,7 +444,7 @@ def seats_with_quota(
     now: datetime,
 ) -> list[dict[str, Any]]:
     """节点上报的席位清单，每项加上 `quota`：这个席位的账号此刻的额度（与实例额度列同名的几项，
-    外加 `exhausted_until`），没有任何数据时为 None。
+    外加 `exhausted_until`），没有任何数据时为 None；以及 `paused`：是不是暂停了服务。
 
     账号行还没有观测时（刚升级）：当前席位用实例上的额度，其它席位用旧版切走时存的快照。
     """
@@ -377,5 +466,11 @@ def seats_with_quota(
         exhausted = account.exhausted_until if account is not None else None
         if exhausted is not None and exhausted <= now:
             exhausted = None
-        out.append({**seat, "quota": _quota_view(state, exhausted)})
+        out.append(
+            {
+                **seat,
+                "quota": _quota_view(state, exhausted),
+                "paused": seat_paused(relay, node, seat_id),
+            }
+        )
     return out

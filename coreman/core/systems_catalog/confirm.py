@@ -32,7 +32,7 @@ from coreman.core.db.models import (
     Task,
     UserReached,
 )
-from coreman.core.systems_catalog import uploads
+from coreman.core.systems_catalog import card_view, uploads
 from coreman.core.systems_catalog.context import Context
 from coreman.core.systems_catalog.proxy import SINGLE_RISKS, Call, Prepared, record
 from coreman.core.timeutils import aware_utc, utcnow
@@ -65,6 +65,11 @@ CARD_BYTES_MAX = 28_000
 # The summary at the top of the card: short values, the first few changes of each item.
 SHOW_MAX = 80
 SHOW_CHANGES = 3
+# The values each item of a longer card lists; a lone item shows up to `TABLE_ROWS_MAX` in a
+# field | before | after table (all on one page), more as lines.
+SHOW_ROWS = 5
+TABLE_ROWS_MAX = 10
+IMPACT_MAX = 200
 _HIDDEN = ("Cc", "Cf", "Zl", "Zp")
 # Shown after the operation's name; such cards are red with a red confirm button.
 WARNINGS = {"destructive": "（删除后无法恢复）", "financial": "（涉及资金）"}
@@ -94,6 +99,19 @@ FINANCIAL_ALONE = (
     "涉及资金的操作（financial）只能单独一张确认卡、一次一个，这一个没有加入。先结束本轮让提问人"
     "确认已暂存的部分，这项请提问人另发一条消息再做。"
 )
+NOTE_REQUIRED = (
+    "写操作必须带 note，没有加入待确认列表。note.title 用一句话写这一次做什么（动作 + 对象 + 关键"
+    "数值，例如「发布 Collection 318，关闭可视化筛选」），note.target 写用户认得出的对象名称；"
+    "改已有的值时先读出原值，在 note.changes 里每项写 key（请求里的字段路径）和 before。"
+    "补上后重新提交同一个请求。"
+)
+
+
+def note_missing(note: Any, fields: tuple[str, ...]) -> list[str]:
+    """The note fields a write must carry and does not (`note.<field>`)."""
+    return [f"note.{name}" for name in fields if not getattr(note, name, None)]
+
+
 BATCH_TOO_LONG = (
     "这批写操作的内容已经放不进一张确认卡，这一个没有加入。先结束本轮让用户确认已暂存的部分，"
     "剩下的请用户另发一条消息再做。"
@@ -231,6 +249,9 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     if origin is None:
         await session.commit()
         return {"error": "confirmation_unavailable", "message": UNAVAILABLE}
+    if missing := note_missing(args.note, ("title", "target")):
+        await session.commit()
+        return {"error": "note_required", "missing": missing, "message": NOTE_REQUIRED}
     chat_id, chat_type = origin
     state = await _batch(session, member.bot_id, member.task_id)
     if state is not None and (state.status != "open" or state.state.get("sent")):
@@ -268,6 +289,11 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
             "headers": p.headers or None,
             "body": args.body,
             "note": args.note.model_dump(exclude_none=True) if args.note else None,
+            # The API description's names of the fields this request sets, for the card.
+            "labels": card_view.labels(
+                p.op,
+                {path for path, _ in card_view.fields({"query": args.query, "body": args.body})},
+            ),
             # What the card shows for each file; the request itself keeps the upload IDs.
             "files": [{"field": name, **uploads.describe(row)} for name, row in p.files],
             # Fixed now, so running the item twice reaches the system with the same key.
@@ -331,9 +357,31 @@ def title(item: dict[str, Any]) -> str:
     return _plain(short or name, 40)
 
 
+def lead(item: dict[str, Any]) -> str:
+    """What this request does: the AI's one sentence, else the operation's name."""
+    given = (item.get("note") or {}).get("title")
+    return _plain(given, 40) if given else title(item)
+
+
+def params(item: dict[str, Any]) -> str:
+    return "，".join(
+        f"{_plain(k, 30)}={_plain(v)}" for k, v in (item.get("path_params") or {}).items()
+    )
+
+
+def target(item: dict[str, Any]) -> str:
+    """The object: the AI's name for it, never without the real path parameters beside it, so a
+    name matched to the wrong object can be seen on the card."""
+    name = (item.get("note") or {}).get("target")
+    real = params(item)
+    if name:
+        return _plain(name) + (f"［{real}］" if real else "")
+    return real
+
+
 def headline(index: int, item: dict[str, Any], *, numbered: bool = True) -> str:
     mark = WARNINGS.get(item["risk"], "")
-    return (f"{index}. " if numbered else "") + title(item) + mark
+    return (f"{index}. " if numbered else "") + lead(item) + mark
 
 
 def _change(change: dict[str, Any]) -> str | None:
@@ -348,32 +396,46 @@ def _change(change: dict[str, Any]) -> str | None:
     return f"{field}：{_plain(before)} → {_plain(after)}"
 
 
-def _summary_lines(
-    index: int, item: dict[str, Any], *, numbered: bool, brief: bool = False
-) -> list[str]:
-    """What the member decides on: the operation, the object and the values that change.
-    `brief` keeps the operation and its object only, for batches too long for one card."""
-    # A single item's name is the card title already; only its warning is repeated.
+def table_rows(item: dict[str, Any]) -> list[tuple[str, str, str]] | None:
+    """The rows of a lone item's field table; None when it has none or too many for one."""
+    rows = card_view.rows(item, item.get("labels") or {})
+    return rows if 0 < len(rows) <= TABLE_ROWS_MAX else None
+
+
+def _parts(
+    index: int, item: dict[str, Any], *, numbered: bool, brief: bool, tabled: bool
+) -> tuple[list[str], list[str]]:
+    """What the member decides on, as (lines above the field table, lines below it): the
+    operation, the object, each value the request sets, the AI's other notes and the impact.
+    `brief` keeps the operation and its object only, for batches too long for one card;
+    `tabled` leaves the values to the table."""
+    # A single item's sentence is the card title already; only its warning is repeated.
     if numbered:
-        lines = [headline(index, item)]
+        head = [headline(index, item)]
     else:
-        lines = [f"⚠️ {WARNINGS[item['risk']].strip('（）')}"] if item["risk"] in WARNINGS else []
+        head = [f"⚠️ {WARNINGS[item['risk']].strip('（）')}"] if item["risk"] in WARNINGS else []
     indent = "   " if numbered else ""
-    note = item.get("note") or {}
-    if note.get("target"):
-        lines.append(f"{indent}对象：{_plain(note['target'])}")
+    if obj := target(item):
+        head.append(f"{indent}对象：{obj}")
     if brief:
-        return lines
-    changes = [line for change in note.get("changes") or [] if (line := _change(change))]
-    lines += [indent + line for line in changes[:SHOW_CHANGES]]
-    if len(changes) > SHOW_CHANGES:
-        lines.append(f"{indent}…另有 {len(changes) - SHOW_CHANGES} 项改动，见详情")
+        return head, []
+    if not tabled:
+        shown = SHOW_ROWS if numbered else TABLE_ROWS_MAX
+        rows = card_view.rows(item, item.get("labels") or {})
+        head += [indent + card_view.line(row) for row in rows[:shown]]
+        if len(rows) > shown:
+            head.append(f"{indent}…另有 {len(rows) - shown} 个字段，见详情")
+    tail: list[str] = []
+    others = [line for change in card_view.unmatched(item) if (line := _change(change))]
+    tail += [f"{indent}改动（AI 说明）：{line}" for line in others[:SHOW_CHANGES]]
+    if len(others) > SHOW_CHANGES:
+        tail.append(f"{indent}…另有 {len(others) - SHOW_CHANGES} 项改动说明，见详情")
     for file in item.get("files") or []:
-        lines.append(f"{indent}文件：{_plain(file['filename'])}（{_size(file['bytes'])}）")
-    if not note:
-        params = item.get("path_params") or {}
-        lines += [f"{indent}{_plain(k, 30)}：{_plain(v)}" for k, v in params.items()]
-    return lines
+        tail.append(f"{indent}文件：{_plain(file['filename'])}（{_size(file['bytes'])}）")
+    impact = (item.get("note") or {}).get("impact")
+    if impact:
+        tail.append(f"{indent}影响（AI 说明）：{_plain(impact, IMPACT_MAX)}")
+    return head, tail
 
 
 def summary_text(items: list[dict[str, Any]], *, brief: bool = False) -> str:
@@ -381,7 +443,8 @@ def summary_text(items: list[dict[str, Any]], *, brief: bool = False) -> str:
     return "\n".join(
         line
         for index, item in enumerate(items, 1)
-        for line in _summary_lines(index, item, numbered=numbered, brief=brief)
+        for part in _parts(index, item, numbered=numbered, brief=brief, tabled=False)
+        for line in part
     )
 
 
@@ -444,7 +507,10 @@ def _bytes(body: dict[str, Any]) -> int:
     return len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
 
 
-FOOTER = "改动说明由 AI 整理，以详情里的请求为准。只有发起人能确认，60 分钟内有效。"
+FOOTER = (
+    "一句话说明、对象名称、原值和影响由 AI 整理，新值取自实际发出的请求，以详情为准。"
+    "只有发起人能确认，60 分钟内有效。"
+)
 
 
 def card(
@@ -513,11 +579,27 @@ def _card(
         }
 
     destructive = any(item["risk"] in WARNINGS for item in items)
-    heading = f"请确认：{title(items[0])}" if len(items) == 1 else f"请确认 {len(items)} 项操作"
+    lone = len(items) == 1
+    heading = f"请确认：{lead(items[0])}" if lone else f"请确认 {len(items)} 项操作"
     systems = "、".join(dict.fromkeys(str(item["system_name"]) for item in items))
-    summary = summary_text(items, brief=brief)
+    if lone and (items[0].get("note") or {}).get("title"):
+        # The title is the AI's sentence: the operation it really calls stays in sight.
+        systems += f" · {title(items[0])}"
+    rows = table_rows(items[0]) if lone and not brief else None
+    if lone:
+        head, tail = _parts(1, items[0], numbered=False, brief=brief, tabled=rows is not None)
+    else:
+        head, tail = summary_text(items, brief=brief).split("\n"), []
     if preface:
-        summary = f"{preface}\n{summary}" if summary else preface
+        head = [preface, *head]
+    # Values come from the conversation: plain text, so no @mention or link fires.
+    summary: list[dict[str, Any]] = [
+        {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(part)}}
+        for part in (head, tail)
+        if part
+    ]
+    if rows is not None:
+        summary.insert(1 if head else 0, card_view.table(rows))
     return {
         "schema": "2.0",
         "task_id": ref,
@@ -528,11 +610,7 @@ def _card(
         },
         "body": {
             "elements": [
-                # Values come from the conversation: plain text, so no @mention or link fires.
-                {
-                    "tag": "div",
-                    "text": {"tag": "plain_text", "content": summary},
-                },
+                *summary,
                 {
                     "tag": "collapsible_panel",
                     "expanded": False,

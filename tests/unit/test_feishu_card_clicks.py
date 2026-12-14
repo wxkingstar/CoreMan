@@ -45,6 +45,7 @@ def test_event_keys_match_the_cards_that_send_them() -> None:
         chat_create.CARD_EVENT,
     } == rb.WRITE_CARD_EVENTS
     assert systems.RESEND == "resend"
+    assert systems_batch.RETRY == rb.BATCH_RETRY
     assert set(rb.TOPIC_EVENTS) == {topics.NEW, topics.FORK}
     assert cold_start.EVENT_KEY == rb.COLD_START_EVENT
     assert assistant_stop.EVENT_KEY == rb.STOP_EVENT

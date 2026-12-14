@@ -45,6 +45,7 @@ from coreman.core.prompting.defaults import (
     IDENTITY_TAG_RULE,
     IDENTITY_UNKNOWN_NOTE,
     MEMORY_RULE,
+    NODE_TOOLBOX_RULE,
     PLATFORM_RULES,
     PROMPT_DEFAULTS_BY_KEY,
     RULES_LAYOUT_RULE,
@@ -52,6 +53,7 @@ from coreman.core.prompting.defaults import (
     SPEAKER_KNOWN_LINE,
     SPEAKER_UNKNOWN_LINE,
     TIME_RULE,
+    WORKSPACE_CLEANUP_RULE,
 )
 from coreman.core.settings_store import SettingsStore
 
@@ -230,6 +232,8 @@ def build_system_prompt(
         # 开发模式的根目录本身就是仓库，规则随仓库维护；其余员工按 docs/ 分篇存规则。
         DEV_MODE_RULE if dev_mode else RULES_LAYOUT_RULE,
         DEV_PREVIEW_RULE if dev_mode and dev_preview else "",
+        WORKSPACE_CLEANUP_RULE,
+        NODE_TOOLBOX_RULE,
         BACKGROUND_TASKS_RULE if background_tasks and not codex else "",
         CODEX_COMMANDS_RULE if backend == "codex" else "",
         MEMORY_RULE.format(memory_dir=memory_dir) if codex and memory_dir else "",

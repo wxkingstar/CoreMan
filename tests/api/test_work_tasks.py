@@ -177,14 +177,16 @@ async def test_the_home_list_tells_me_what_is_coming_my_way(
     assert home["upcoming"] == []
 
 
-async def test_follow_ups_left_after_delivery_can_be_ticked_off(
+async def test_detail_lists_where_the_after_delivery_items_went(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
     alice = await login_as(client, db_session, display_name="alice")
     made = (await client.post("/api/admin/work-tasks", json={"title": "对接仓储系统"})).json()
     code = made["data"]["code"]
+    other = (await client.post("/api/admin/work-tasks", json={"title": "配好告警群"})).json()
     row = await db_session.scalar(select(WorkTask).where(WorkTask.code == code))
     row.status, row.summary = "done", "测试环境联调通过"
+    # 以前交付时留的「还要人处理」清单不再显示，也没有地方勾了：存量一并关掉。
     db_session.add(
         WorkTaskEvent(
             work_task_id=row.id,
@@ -192,23 +194,39 @@ async def test_follow_ups_left_after_delivery_can_be_ticked_off(
             actor_type="human",
             actor_id=str(alice.id),
             human_text="交付",
-            agent_detail={"followups": ["合并 PR #12", "发到正式环境"]},
+            agent_detail={"followups": ["合并 PR #12"]},
+        )
+    )
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="aftercare",
+            actor_type="bot",
+            human_text="待办：alice 配好告警群",
+            agent_detail={
+                "kind": "todo",
+                "to_id": str(alice.id),
+                "to_name": "alice",
+                "text": "配好告警群",
+                "code": other["data"]["code"],
+            },
         )
     )
     await db_session.commit()
 
-    ticked = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
-    left = ticked.json()["data"]["overview"]["followups"]
-    assert [(f["text"], f["done"], f["by"]) for f in left] == [
-        ("合并 PR #12", True, "alice"),
-        ("发到正式环境", False, ""),
+    seen = (await client.get(f"/api/admin/work-tasks/{code}")).json()["data"]["overview"]
+    assert "followups" not in seen
+    assert seen["aftercare"] == [
+        {
+            "kind": "todo",
+            "to_name": "alice",
+            "text": "配好告警群",
+            "code": other["data"]["code"],
+            "status": "todo",
+        }
     ]
-    assert "alice办了：合并 PR #12" in [e["human_text"] for e in ticked.json()["data"]["events"]]
-    turned = await client.post(f"/api/admin/work-tasks/{code}/followups/1", json={"as_task": True})
-    task_code = turned.json()["data"]["overview"]["followups"][1]["task"]
-    assert task_code and task_code in turned.json()["data"]["related_codes"]
-    missing = await client.post(f"/api/admin/work-tasks/{code}/followups/9", json={"done": True})
-    assert missing.status_code == 404
+    gone = await client.post(f"/api/admin/work-tasks/{code}/followups/0", json={"done": True})
+    assert gone.status_code in (404, 405)
 
 
 async def test_the_list_leaves_out_automatic_records_unless_asked(
@@ -577,6 +595,76 @@ async def test_detail_lists_status_of_every_task_code_on_the_page(
     }
 
 
+async def test_detail_returns_only_events_after_the_given_one(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    task = await _seed(db_session)
+    for text in ("拉明细", "算比率"):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=task.id, kind="progress", actor_type="system", human_text=text
+            )
+        )
+    await db_session.commit()
+    await login_as(client, db_session, role="member")
+    full = (await client.get(f"/api/admin/work-tasks/{task.code}")).json()["data"]
+    ids = [e["id"] for e in full["events"]]
+    assert len(ids) == 3
+    assert "events_after" not in full
+
+    part = (
+        await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": ids[0]})
+    ).json()["data"]
+    assert [e["id"] for e in part["events"]] == ids[1:]
+    assert part["events_after"] == ids[0]
+    # 其余字段照旧全量。
+    assert part["overview"] == full["overview"]
+    assert part["agent"] == full["agent"]
+
+    latest = (
+        await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": ids[-1]})
+    ).json()["data"]
+    assert latest["events"] == []
+    bad = await client.get(f"/api/admin/work-tasks/{task.code}", params={"after_event": -1})
+    assert bad.status_code in (400, 422)
+
+
+async def test_detail_limits_events_and_pages_older_ones(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    task = await _seed(db_session)
+    for i in range(5):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=task.id, kind="progress", actor_type="system", human_text=f"第{i}步"
+            )
+        )
+    await db_session.commit()
+    await login_as(client, db_session, role="member")
+    url = f"/api/admin/work-tasks/{task.code}"
+    full = (await client.get(url)).json()["data"]
+    ids = [e["id"] for e in full["events"]]
+    assert len(ids) == 6
+    assert "events_more" not in full
+
+    head = (await client.get(url, params={"events_limit": 2})).json()["data"]
+    assert [e["id"] for e in head["events"]] == ids[-2:]
+    assert head["events_more"] is True
+    assert head["overview"] == full["overview"]
+    # 条数不超过上限时不截，也不带 events_more。
+    assert "events_more" not in (await client.get(url, params={"events_limit": 6})).json()["data"]
+
+    older = (await client.get(f"{url}/events", params={"before": ids[-2], "limit": 3})).json()
+    assert [e["id"] for e in older["data"]["events"]] == ids[1:4]
+    assert older["data"]["events"][0] == full["events"][1]
+    assert older["data"]["events_more"] is True
+    oldest = (await client.get(f"{url}/events", params={"before": ids[1], "limit": 3})).json()
+    assert [e["id"] for e in oldest["data"]["events"]] == ids[:1]
+    assert oldest["data"]["events_more"] is False
+    missing = await client.get(f"{url}/events")
+    assert missing.status_code in (400, 422)
+
+
 async def test_detail_as_markdown_for_ai(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -590,7 +678,7 @@ async def test_detail_as_markdown_for_ai(
     assert resp.headers["content-type"].startswith("text/markdown")
     text = resp.text
     assert text.startswith(f"# {task.code} 查上周退货率\n")
-    assert "- 状态：试运行" in text
+    assert "- 状态：旁听" in text
     assert "- 执行人：销售（AI）" in text
     assert "## 子任务" in text
     assert f"| {child.code} | 拉退货\\|明细 | 已完成 |" in text

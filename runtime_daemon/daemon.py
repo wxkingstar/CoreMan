@@ -62,11 +62,17 @@ from runtime_daemon.logs import (
 )
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
 from runtime_daemon.sandbox import remove_tree
-from runtime_daemon.seats import SeatLogins, Seats, cli_env, opencode_auth_file
+from runtime_daemon.seats import (
+    SeatLogins,
+    Seats,
+    cli_env,
+    opencode_auth_file,
+    opencode_generation,
+)
 from runtime_daemon.state_mirror import PROVIDERS as MIRROR_PROVIDERS
 from runtime_daemon.state_mirror import MirrorQueue
 from runtime_daemon.tls import build_trust_bundle, client_context
-from runtime_daemon.workspace import MARKER, TRASH_DIR, TRASH_ENTRY_NAME, reserved
+from runtime_daemon.workspace import MARKER, TRASH_DIR, TRASH_ENTRY_NAME, reserved, touch_marker
 
 LOG = logging.getLogger("coreman-runtime")
 CHUNK_SIZE = 48 * 1024
@@ -78,6 +84,7 @@ DRIVER_CAPABILITIES = {
     "claude": (
         "feishu_personal_tools_v1",
         "feishu_group_docs_v1",
+        "feishu_work_docs_v1",
         "wecom_personal_tools_v1",
         "owner_session_view_v1",
         "systems_catalog_v1",
@@ -89,6 +96,7 @@ DRIVER_CAPABILITIES = {
     "codex": (
         "feishu_personal_tools_v1",
         "feishu_group_docs_v1",
+        "feishu_work_docs_v1",
         "wecom_personal_tools_v1",
         "owner_session_view_v1",
         "systems_catalog_v1",
@@ -99,6 +107,7 @@ DRIVER_CAPABILITIES = {
     "opencode": (
         "feishu_personal_tools_v1",
         "feishu_group_docs_v1",
+        "feishu_work_docs_v1",
         "wecom_personal_tools_v1",
         "owner_session_view_v1",
         "systems_catalog_v1",
@@ -109,6 +118,7 @@ DRIVER_CAPABILITIES = {
     "antigravity": (
         "feishu_personal_tools_v1",
         "feishu_group_docs_v1",
+        "feishu_work_docs_v1",
         "wecom_personal_tools_v1",
         "owner_session_view_v1",
         "systems_catalog_v1",
@@ -356,7 +366,7 @@ def opencode_stored(env: dict) -> dict:
         return {}
     try:
         proc = subprocess.run(
-            [path, "auth", "list"],
+            [path, "auth", "list", *(["--standalone"] if opencode_generation() >= 2 else [])],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -608,6 +618,10 @@ class AssistantOnlyRefused(Exception):
     def __init__(self, code: str) -> None:
         super().__init__(code)
         self.code = code
+
+
+class WorkspacePrepareFailed(Exception):
+    """开轮前在本机准备工作目录失败（请求没有到驱动）；固定提示回给平台。"""
 
 
 class RuntimeAgent(Agent):
@@ -880,6 +894,8 @@ class RuntimeAgent(Agent):
                 return self.codex_limits(env=self.daemon.seats.env(self.provider, seat_id))
             if self.provider == "antigravity":
                 return self.antigravity_limits()
+            if self.provider == "opencode":
+                return self.opencode_limits(env=self.daemon.seats.env(self.provider, seat_id))
             return self.claude_limits(socket_path)
 
         cap = self.daemon.capabilities.get(self.provider) or {}
@@ -924,10 +940,13 @@ class RuntimeAgent(Agent):
                 continue
 
     def seat_limits(self, seat_id: str) -> dict:
-        """按席位读一次额度：Codex 问 app-server（不消耗模型用量），Claude 发一次最小请求。"""
+        """按席位读一次额度：Codex 问 app-server、OpenCode 问 Go 的用量接口（都不消耗模型用量），
+        Claude 发一次最小请求。"""
         env = self.daemon.seats.env(self.provider, seat_id)
         if self.provider == "codex":
             return self.codex_limits(env=env)
+        if self.provider == "opencode":
+            return self.opencode_limits(env=env)
         if self.provider == "claude":
             return claude_seat_limits(env, self.root / ".coreman-health")
         raise OperationError("这种 AI 没有额度数据")
@@ -1714,13 +1733,18 @@ class Daemon:
                     ),
                 )
                 await asyncio.shield(prepare)
+            if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
+                touch_marker(data["working_dir"])
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
-                data["working_dir"] = str(
-                    await asyncio.to_thread(
-                        worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
+                try:
+                    data["working_dir"] = str(
+                        await asyncio.to_thread(
+                            worktree.ensure, Path(data["working_dir"]), data.get("session_id", "")
+                        )
                     )
-                )
+                except OperationError as exc:
+                    raise WorkspacePrepareFailed(operation_message(exc)) from exc
                 if data.get("session_id"):
                     # 多仓库工作区：会话留在工作目录，改哪个仓库再用 coreman-worktree 建 worktree。
                     data["env_vars"] = {
@@ -1822,6 +1846,18 @@ class Daemon:
                 await frames.add(
                     json.dumps(body, ensure_ascii=False).encode(),
                     status_code=403,
+                    content_type="application/json",
+                )
+                await frames.finish()
+        except WorkspacePrepareFailed as exc:
+            # The turn never started: answer with the reason instead of a broken call, so the
+            # platform does not report a lost connection and retry the same failure.
+            LOG.warning("Session worktree could not be prepared: %s", exc)
+            body = {"error": {"code": "workspace_prepare_failed", "message": str(exc)}}
+            with contextlib.suppress(Exception):
+                await frames.add(
+                    json.dumps(body, ensure_ascii=False).encode(),
+                    status_code=500,
                     content_type="application/json",
                 )
                 await frames.finish()

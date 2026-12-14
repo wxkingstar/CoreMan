@@ -46,6 +46,9 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/due.py": 1,
     # 业务系统发起的任务里的写操作批次：显式还原后只读状态与业务系统、操作名
     "coreman/core/api_tasks/writes.py": 1,
+    # 调度员代切运行时：作业结束时 session.scalar 取确认卡状态整行（自动还原）回写那一行；
+    # 只有调度员有这个工具，不属于个人助理
+    "coreman/core/work_tasks/runtime_switch.py": 1,
     # 引用回复载入原任务：原任务会话第一轮和最后一轮的回复，session.scalar（自动还原）
     "coreman/core/api_tasks/recall.py": 1,
     # 调度单：同一份内容有没有在途的单，session.scalar（自动还原）
@@ -141,14 +144,20 @@ ENTITY_SELECTS = {
     # 依据消息撤回后找重发：读同一人在群里的入站事件 parts（调度员与执行员工不是个人助理，
     # 载荷不封存）
     "coreman/core/work_tasks/sources.py": 1,
+    # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
+    # 员工（Bot.kind == standard），个人助理的载荷不在其中
+    "coreman/api/routers/auto_switch.py": 1,
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
     "coreman/core/work_tasks/nudges.py": 1,
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
-    # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业
-    "coreman/core/bots/auto_switch_act.py": 2,
+    # 筛 relay_switch 作业；个人助理只换席位，不会有这种作业。按人数（`_incoming`）和按预留的
+    # 额度（`_reserved`，另取明文载荷键 auto.weight）各算一遍
+    "coreman/core/bots/auto_switch_act.py": 5,
+    # 自动切换记录页的排队中切换：按明文载荷键 auto 筛 relay_switch 作业；只列普通员工
+    "coreman/api/routers/auto_switch.py": 1,
     # 同一台节点迁出的作业排队、某位员工有没有排着的迁出作业：只按明文载荷键 evacuate_node 筛
     # relay_switch 作业；个人助理不迁出
     "coreman/core/bots/evacuate.py": 2,
@@ -200,6 +209,8 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/chat_create.py": 1,
     # 调度员建任务群待确认数：同上，按明文键 user_id 计数（只有调度员有这个工具）
     "coreman/core/work_tasks/group_create.py": 1,
+    # 调度员代切运行时待确认数：同上，按明文键 user_id 计数（只有调度员有这个工具）
+    "coreman/core/work_tasks/runtime_switch.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
     # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
@@ -292,6 +303,8 @@ WRITE_STATEMENTS = {
     "coreman/core/work_tasks/group_create.py": 1,
     # 任务群解散确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/group_manage.py": 1,
+    # 调度员代切运行时确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
+    "coreman/core/work_tasks/runtime_switch.py": 1,
     # 业务系统写操作确认：经 ORM 新建与修改，flush 钩子封存（暂存的请求另以任务为 AAD 加密）
     "coreman/core/systems_catalog/confirm.py": 1,
     # 成员本机写操作确认：经 ORM 新建，flush 钩子封存（暂存的请求另以确认单与成员为 AAD 加密）

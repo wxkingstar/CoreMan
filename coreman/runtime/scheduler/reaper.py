@@ -27,7 +27,7 @@ from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
 from coreman.core.assistants import access_log, platform_turns, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
 from coreman.core.bots import evacuate
-from coreman.core.bots.auto_switch import EVACUATE_ORIGIN
+from coreman.core.bots.auto_switch import DISPATCHER_ORIGIN, EVACUATE_ORIGIN
 from coreman.core.bots.workspace_transfer import release_fence
 from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
@@ -50,6 +50,7 @@ from coreman.core.db.models import (
     InteractionState,
     OutboxItem,
     ProcessInstance,
+    RuntimeAccountReading,
     Task,
     TaskStream,
 )
@@ -79,6 +80,8 @@ OUTBOX_FAILED_RETENTION_DAYS = 30
 # 群聊旁听的判断记录带群消息摘录，只为复核留一个月。
 OBSERVE_DECISION_RETENTION_DAYS = 30
 AUTO_SWITCH_EVENT_RETENTION_DAYS = 90
+# 运行时账号额度的历史读数：估容量只看最近 7 天，多留几周给回头核对用。
+ACCOUNT_READING_RETENTION_DAYS = 35
 # 保留期清理分批删：每批一个短事务，一轮最多这么多批——积压几十万行时也不会长时间持锁。
 RETENTION_BATCH = 1000
 RETENTION_MAX_BATCHES = 20
@@ -154,9 +157,10 @@ async def reap_lost_tasks(
             "systems_batch_run",
         } and not (
             task.kind == "relay_switch"
-            # 平台自己排的切换、迁出节点排的同样不是对话轮次：不补对话记录，也不往聊天里发
-            # 「进程没了」。
-            and (task.payload or {}).get("origin") in ("admin", "auto", EVACUATE_ORIGIN)
+            # 平台自己排的切换、迁出节点排的、调度员替人排的同样不是对话轮次：不补对话记录，
+            # 也不往聊天里发「进程没了」。
+            and (task.payload or {}).get("origin")
+            in ("admin", "auto", EVACUATE_ORIGIN, DISPATCHER_ORIGIN)
         )
         entry = _lost_entry(task, stream, bot, now) if turn else None
         task_id = task.id
@@ -176,11 +180,14 @@ async def reap_lost_tasks(
                 session,
                 task.bot_id,
                 "切换中断，原绑定已保留，请重试",
-                # 断掉的是会做预同步的作业（管理台发起的、迁出节点的）才换掉预同步的进度。
-                presync=(task.payload or {}).get("origin") in ("admin", EVACUATE_ORIGIN),
+                # 断掉的是会做预同步的作业（管理台发起的、迁出节点的、调度员代切的）才换掉
+                # 预同步的进度。
+                presync=(task.payload or {}).get("origin")
+                in ("admin", EVACUATE_ORIGIN, DISPATCHER_ORIGIN),
             )
             if bot is not None:
-                # 迁出节点排的作业也记一条结论：一次迁出的记录条数等于排上的作业数。
+                # 迁出节点、调度员代切排的作业也记一条结论：一次迁出的记录条数等于排上的作业数；
+                # 调度员的确认卡上那一行也据此更新。
                 await evacuate.closed_early(
                     session,
                     bot,
@@ -665,6 +672,25 @@ async def cleanup_auto_switch_events(
     return await _affected(session, stmt)
 
 
+async def cleanup_account_readings(
+    session: AsyncSession, now: datetime, *, limit: int = RETENTION_BATCH
+) -> int:
+    cutoff = now - timedelta(days=ACCOUNT_READING_RETENTION_DAYS)
+    doomed = (
+        select(RuntimeAccountReading.id)
+        .where(RuntimeAccountReading.observed_at < cutoff)
+        .order_by(RuntimeAccountReading.id)
+        .limit(limit)
+        .correlate(None)
+    )
+    stmt = (
+        delete(RuntimeAccountReading)
+        .where(RuntimeAccountReading.id.in_(doomed))
+        .returning(RuntimeAccountReading.id)
+    )
+    return await _affected(session, stmt)
+
+
 async def run_retention(
     factory: async_sessionmaker[AsyncSession],
     now: datetime,
@@ -683,6 +709,7 @@ async def run_retention(
         "old_feishu_sent": cleanup_feishu_sent,
         "old_observe_decisions": cleanup_observe_decisions,
         "old_auto_switch_events": cleanup_auto_switch_events,
+        "old_account_readings": cleanup_account_readings,
         "old_credential_requests": credential_requests.cleanup,
         "old_doc_consents": doc_consents.cleanup,
         # 个人助理的访问记录留 180 天。

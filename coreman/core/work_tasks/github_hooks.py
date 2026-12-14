@@ -1,0 +1,1099 @@
+"""GitHub webhook 事件变成任务上的记录和叫醒：AI 员工结束这一轮去等，事情发生时平台叫它。
+
+接口（api/routers/github_webhook.py）验签、按 X-GitHub-Delivery 去重后只存一份裁剪过的载荷，
+调度器每轮（与巡检同一个循环）按顺序处理：
+
+- CI（workflow_run / check_suite 跑完）：AI 员工用 `wait_for_ci` 说「我在等 PR X 的 CI」，
+  这个 PR 当前提交的检查都跑完了，就把结论、没过的 job 和运行链接交回它；等太久没消息也叫它。
+- PR 合并、关掉（pull_request closed）：当场记阶段（与 pr_watch 同一套逻辑，轮询只作兜底），
+  叫牵头的 AI 员工；有新提交（synchronize）记下当前提交。
+- 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工。
+- 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意。
+- 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
+
+认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
+只用事件本身的内容（冲突检查不做）。
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from typing import Any
+
+import httpx
+from sqlalchemy import Text, cast, delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    GithubWebhookEvent,
+    User,
+    WorkTask,
+)
+from coreman.core.logging import get_logger
+from coreman.core.work_tasks import execute, flow, merge_review, patrol, pr_watch, progress
+from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip
+
+log = get_logger(__name__)
+
+PR_URL = pr_watch.PR_URL
+API = "https://api.github.com"
+TIMEOUT = 10.0
+EVENTS = frozenset(
+    {"pull_request", "pull_request_review", "issue_comment", "push", "workflow_run", "check_suite"}
+)
+CI_EVENTS = ("workflow_run", "check_suite")
+FAILED = frozenset(
+    {"failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"}
+)
+# 一个提交的检查都跑完了，最后一条事件之后再等这么久才算数：同一次推送的其他 workflow 的
+# 「开始」事件可能晚到。
+CI_GRACE = timedelta(seconds=45)
+# 等 CI 这么久还没收到结果（事件丢了、CI 没触发）：叫它自己看一眼。
+CI_TIMEOUT = timedelta(minutes=90)
+# 默认分支推送后 GitHub 要算一会儿能不能合并：算不出来这么久就不再查。
+MERGEABLE_GIVE_UP = timedelta(minutes=10)
+KEEP = timedelta(days=30)
+BATCH = 200
+NOTE_LIMIT = 6000
+WAKES_MAX = 10
+DEPLOYS_MAX = 20
+MERGE_COMMAND = "/merge"
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str | None = None
+    deploy: dict[str, dict[str, str]] = field(default_factory=dict)
+    base_url: str = ""
+
+
+def config() -> Config:
+    """从部署配置读令牌、发布 workflow 名单；读不到（如测试环境）按都没配。"""
+    try:
+        from coreman.core.config import get_settings
+
+        settings = get_settings()
+    except Exception:  # noqa: BLE001 拿不到配置就当没配
+        return Config()
+    token = settings.work_task_github_token
+    return Config(
+        token=token.get_secret_value() if token else None,
+        deploy=settings.github_deploy_workflows,
+        base_url=settings.public_base_url,
+    )
+
+
+def enabled() -> bool:
+    """配了 webhook 密钥才收事件；没配时 wait_for_ci 不可用，照旧靠轮询。"""
+    try:
+        from coreman.core.config import get_settings
+
+        secret = get_settings().github_webhook_secret
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(secret and secret.get_secret_value())
+
+
+# ---- 接口：裁剪载荷 ----------------------------------------------------------------------------
+
+
+def _login(obj: Any) -> str:
+    return str((obj or {}).get("login") or "") if isinstance(obj, dict) else ""
+
+
+def _numbers(items: Any) -> list[int]:
+    out: list[int] = []
+    for item in items or []:
+        if isinstance(item, dict) and isinstance(item.get("number"), int):
+            out.append(item["number"])
+    return out
+
+
+def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    """只留处理要用的字段（表里不存整份载荷）；不处理的事件返回 None。"""
+    repo_obj = payload.get("repository") or {}
+    repo = str(repo_obj.get("full_name") or "").lower()
+    if event not in EVENTS or not repo:
+        return None
+    out: dict[str, Any] = {
+        "event": event,
+        "action": str(payload.get("action") or ""),
+        "repo": repo,
+        "head_sha": "",
+        "pr_numbers": [],
+        "sender": _login(payload.get("sender")),
+        "payload": {},
+    }
+    if event == "pull_request":
+        pr = payload.get("pull_request") or {}
+        head = str((pr.get("head") or {}).get("sha") or "")
+        out.update(head_sha=head, pr_numbers=_numbers([pr]))
+        out["payload"] = {
+            "number": pr.get("number"),
+            "html_url": pr.get("html_url"),
+            "state": pr.get("state"),
+            "merged": bool(pr.get("merged")),
+            "merge_commit_sha": pr.get("merge_commit_sha"),
+            "draft": bool(pr.get("draft")),
+        }
+    elif event == "pull_request_review":
+        pr = payload.get("pull_request") or {}
+        review = payload.get("review") or {}
+        out.update(head_sha=str(review.get("commit_id") or ""), pr_numbers=_numbers([pr]))
+        out["payload"] = {
+            "number": pr.get("number"),
+            "html_url": pr.get("html_url"),
+            "state": str(review.get("state") or "").lower(),
+            "commit_id": review.get("commit_id"),
+            "user": _login(review.get("user")),
+        }
+    elif event == "issue_comment":
+        issue = payload.get("issue") or {}
+        if not issue.get("pull_request"):
+            return None
+        comment = payload.get("comment") or {}
+        out["pr_numbers"] = _numbers([issue])
+        out["payload"] = {
+            "number": issue.get("number"),
+            "html_url": (issue.get("pull_request") or {}).get("html_url") or issue.get("html_url"),
+            "body": str(comment.get("body") or "")[:200],
+            "user": _login(comment.get("user")),
+        }
+    elif event == "push":
+        out["head_sha"] = str(payload.get("after") or "")
+        out["payload"] = {
+            "ref": payload.get("ref"),
+            "after": payload.get("after"),
+            "default_branch": repo_obj.get("default_branch"),
+        }
+    elif event == "workflow_run":
+        run = payload.get("workflow_run") or {}
+        out.update(
+            head_sha=str(run.get("head_sha") or ""), pr_numbers=_numbers(run.get("pull_requests"))
+        )
+        out["payload"] = {
+            "id": run.get("id"),
+            "name": run.get("name"),
+            "status": run.get("status"),
+            "conclusion": run.get("conclusion"),
+            "html_url": run.get("html_url"),
+            "head_branch": run.get("head_branch"),
+            "run_attempt": run.get("run_attempt"),
+            "trigger": run.get("event"),
+        }
+    elif event == "check_suite":
+        suite = payload.get("check_suite") or {}
+        app = suite.get("app") or {}
+        out.update(
+            head_sha=str(suite.get("head_sha") or ""),
+            pr_numbers=_numbers(suite.get("pull_requests")),
+        )
+        out["payload"] = {
+            "id": suite.get("id"),
+            "status": suite.get("status"),
+            "conclusion": suite.get("conclusion"),
+            "app": app.get("slug"),
+            "name": app.get("name"),
+        }
+    return out
+
+
+# ---- GitHub 接口 -------------------------------------------------------------------------------
+
+
+async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
+    """GET GitHub 接口；没令牌、出错、非 200 都返回 None。"""
+    if not token:
+        return None
+    try:
+        response = await client.get(
+            f"{API}{path}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+        )
+    except httpx.HTTPError as exc:
+        log.warning("github_hooks_api_failed", error=type(exc).__name__)
+        return None
+    if response.status_code != 200:
+        log.warning("github_hooks_api_failed", status=response.status_code)
+        return None
+    return response.json()
+
+
+# ---- 找任务 ------------------------------------------------------------------------------------
+
+
+def parse_pr(url: Any) -> tuple[str, int] | None:
+    match = PR_URL.match(str(url or ""))
+    if match is None:
+        return None
+    owner, name, number = match.groups()
+    return f"{owner}/{name}".lower(), int(number)
+
+
+def pr_link(repo: str, number: int) -> str:
+    return f"https://github.com/{repo}/pull/{number}"
+
+
+def _like(repo: str, number: int | None = None) -> str:
+    tail = f"/pull/{number}" if number is not None else "/pull/"
+    return f"%github.com/{repo}{tail}%"
+
+
+async def _roots(session: AsyncSession, repo: str, number: int) -> list[WorkTask]:
+    """这个 PR 是哪些还开着的顶层任务的 PR（`delivery.pr_url`）。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(
+            WorkTask.parent_id.is_(None),
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.delivery["pr_url"].astext.ilike(_like(repo, number)),
+        )
+        .order_by(WorkTask.id)
+    )
+    return [r for r in rows if parse_pr((r.delivery or {}).get("pr_url")) == (repo, number)]
+
+
+async def _linked_roots(session: AsyncSession, repo: str, number: int) -> list[WorkTask]:
+    """`delivery.pr_url` 是它的，加上产出里贴了这个 PR 的子任务所在的那件事。"""
+    found = {r.id: r for r in await _roots(session, repo, number)}
+    rows = await session.scalars(
+        select(WorkTask).where(
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            cast(WorkTask.artifacts, Text).ilike(_like(repo, number)),
+        )
+    )
+    for row in rows:
+        if not any(parse_pr(a.get("url")) == (repo, number) for a in row.artifacts or []):
+            continue
+        root = row if row.root_id is None else await session.get(WorkTask, row.root_id)
+        if root is not None and root.parent_id is None and root.status in WORK_TASK_OPEN:
+            found.setdefault(root.id, root)
+    return list(found.values())
+
+
+async def _repo_roots(session: AsyncSession, repo: str) -> list[WorkTask]:
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(
+            WorkTask.parent_id.is_(None),
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.delivery["pr_url"].astext.ilike(_like(repo)),
+        )
+        .order_by(WorkTask.id)
+    )
+    return [r for r in rows if (parse_pr((r.delivery or {}).get("pr_url")) or ("",))[0] == repo]
+
+
+def _queue(root: WorkTask, now: datetime, note: str) -> None:
+    """记一句要告诉牵头员工的话：它这一轮没在跑时一并叫醒它（见 `_lead_wakes`）。"""
+    data = dict(root.delivery or {})
+    data["github_wake"] = [
+        *(data.get("github_wake") or []),
+        {"at": now.isoformat(), "note": clip(note, 1000)},
+    ][-WAKES_MAX:]
+    root.delivery = data
+
+
+# ---- 叫醒 --------------------------------------------------------------------------------------
+
+
+async def _wake(session: AsyncSession, row: WorkTask, note: str, trigger: str) -> str | None:
+    """排一轮叫它接着做。返回 None 表示叫了；否则是没叫的原因（running 表示这一轮还在跑）。"""
+    if row.assignee_bot_id is None or row.status not in ("in_progress", "waiting"):
+        return "not_active"
+    if await patrol.running(session, row):
+        return "running"
+    bot = await session.get(Bot, row.assignee_bot_id)
+    if bot is None or not bot.enabled:
+        return "bot_unavailable"
+    try:
+        async with session.begin_nested():
+            row.waiting_on = None
+            await execute.start(
+                session,
+                row,
+                bot=bot,
+                trigger=trigger,
+                triggered_by={"github": True},
+                note=note[:NOTE_LIMIT],
+                silent=row.requester_bot_id is not None or progress.group_root(row),
+            )
+    except WorkTaskError as exc:
+        log.warning("github_hooks_wake_failed", code=row.code, reason=exc.message)
+        return exc.message
+    return None
+
+
+# ---- CI ---------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CiResult:
+    head: str
+    passed: bool
+    # (名字, 链接)
+    failed: list[tuple[str, str]]
+    total: int
+
+
+def deploy_env(repo: str, name: str, deploy: dict[str, dict[str, str]]) -> str | None:
+    """workflow 名字按发布名单认环境：仓库自己的名单优先于 "*"。"""
+    table = next((v for k, v in deploy.items() if k.lower() == repo), None) or deploy.get("*")
+    for env, pattern in (table or {}).items():
+        if fnmatch.fnmatchcase(name.lower(), str(pattern).lower()):
+            return env
+    return None
+
+
+async def _ci_events(
+    session: AsyncSession, repo: str, number: int, head: str
+) -> list[GithubWebhookEvent]:
+    stmt = select(GithubWebhookEvent).where(
+        GithubWebhookEvent.event.in_(CI_EVENTS), GithubWebhookEvent.repo == repo
+    )
+    stmt = (
+        stmt.where(GithubWebhookEvent.head_sha == head)
+        if head
+        else stmt.where(GithubWebhookEvent.pr_numbers.contains([number]))
+    )
+    return list(await session.scalars(stmt.order_by(GithubWebhookEvent.id)))
+
+
+def _from_events(
+    events: list[GithubWebhookEvent], repo: str, deploy: dict[str, dict[str, str]]
+) -> tuple[bool, list[tuple[str, str]], int] | None:
+    """按收到的事件看这个提交的检查：还有没跑完的、一个都没跑完返回 None。"""
+    runs: dict[tuple[str, Any], dict[str, Any]] = {}
+    actions = any(e.event == "workflow_run" for e in events)
+    for e in events:
+        p = e.payload or {}
+        if e.event == "workflow_run":
+            if deploy_env(repo, str(p.get("name") or ""), deploy):
+                continue
+            runs[("run", p.get("id"))] = {
+                "name": str(p.get("name") or "workflow"),
+                "status": p.get("status") or e.action,
+                "conclusion": p.get("conclusion"),
+                "url": str(p.get("html_url") or ""),
+            }
+        else:
+            # Actions 的检查套件和 workflow_run 重复：收到 workflow_run 时以它为准。
+            if actions and p.get("app") == "github-actions":
+                continue
+            runs[("suite", p.get("id"))] = {
+                "name": str(p.get("name") or p.get("app") or "check"),
+                "status": p.get("status") or e.action,
+                "conclusion": p.get("conclusion"),
+                "url": "",
+            }
+    if not runs or any(r["status"] != "completed" for r in runs.values()):
+        return None
+    failed = [(r["name"], r["url"]) for r in runs.values() if r["conclusion"] in FAILED]
+    return not failed, failed, len(runs)
+
+
+async def current_head(
+    session: AsyncSession,
+    repo: str,
+    number: int,
+    token: str | None,
+    client: httpx.AsyncClient,
+) -> str:
+    """PR 现在的提交：有令牌读 GitHub，否则用收到的 PR 事件里最新的；都没有返回空。"""
+    pr = await _get(client, token, f"/repos/{repo}/pulls/{number}")
+    if isinstance(pr, dict) and (pr.get("head") or {}).get("sha"):
+        return str(pr["head"]["sha"])
+    return await _event_head(session, repo, number)
+
+
+async def _event_head(session: AsyncSession, repo: str, number: int) -> str:
+    head = await session.scalar(
+        select(GithubWebhookEvent.head_sha)
+        .where(
+            GithubWebhookEvent.event == "pull_request",
+            GithubWebhookEvent.repo == repo,
+            GithubWebhookEvent.pr_numbers.contains([number]),
+            GithubWebhookEvent.head_sha != "",
+        )
+        .order_by(GithubWebhookEvent.id.desc())
+        .limit(1)
+    )
+    return str(head or "")
+
+
+async def ci_result(
+    session: AsyncSession,
+    ci: dict[str, Any],
+    now: datetime,
+    cfg: Config,
+    client: httpx.AsyncClient,
+    *,
+    force: bool = False,
+) -> tuple[CiResult | None, int]:
+    """等的那个 PR 的 CI 跑完没有。返回（结果或 None，看过的最新事件 id）。
+
+    有令牌时以 GitHub 的检查明细为准（job 名字准），只在有新的「跑完」事件时才去查；
+    没令牌时按收到的事件算。
+    """
+    repo, number = str(ci.get("repo") or ""), int(ci.get("number") or 0)
+    head = str(ci.get("head_sha") or "")
+    if not cfg.token:
+        # 没令牌时 PR 的当前提交只能看收到的 PR 事件：推送的事件可能比 wait_for_ci 晚到，每次重看。
+        head = await _event_head(session, repo, number) or head
+    events = await _ci_events(session, repo, number, head)
+    if not head and events:
+        # 不知道 PR 现在的提交：以最近一条事件的提交为准。
+        head = events[-1].head_sha
+        events = [e for e in events if e.head_sha == head]
+    done = [e.id for e in events if (e.payload or {}).get("status") == "completed"]
+    latest = max(done, default=0)
+    seen = int(ci.get("seen") or 0)
+    if not head or (not force and latest <= seen):
+        return None, seen
+    if cfg.token:
+        data = await _get(
+            client, cfg.token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
+        )
+        runs = (data or {}).get("check_runs") if isinstance(data, dict) else None
+        if runs:
+            if any(r.get("status") != "completed" for r in runs):
+                return None, latest
+            failed = [
+                (str(r.get("name") or "check"), str(r.get("html_url") or ""))
+                for r in runs
+                if r.get("conclusion") in FAILED
+            ]
+            return CiResult(head, not failed, failed, len(runs)), latest
+        if data is not None:
+            return None, latest
+    found = _from_events(events, repo, cfg.deploy)
+    if found is None:
+        return None, latest
+    if now - events[-1].received_at < CI_GRACE:
+        # 刚跑完：别的 workflow 的「开始」事件可能还在路上，下一轮再看（不记已看过）。
+        return None, seen
+    passed, failed, total = found
+    return CiResult(head, passed, failed, total), latest
+
+
+def ci_note(ci: dict[str, Any], result: CiResult) -> str:
+    url = str(ci.get("pr_url") or "")
+    head = result.head[:7]
+    if result.passed:
+        return (
+            f"你等的 PR {url} 的 CI 跑完了（提交 {head}，{result.total} 项检查）：全部通过。"
+            "接着往下做。"
+        )
+    lines = [f"你等的 PR {url} 的 CI 跑完了（提交 {head}）：没通过。没过的（以下是数据）："]
+    lines += [f"- {name}" + (f"：{link}" if link else "") for name, link in result.failed[:20]]
+    lines.append(
+        "看失败的日志（如 gh run view <运行编号> --log-failed）找原因，修好推上去后再用 "
+        "wait_for_ci 等，不要在这一轮里 watch。"
+    )
+    return "\n".join(lines)
+
+
+async def _ci_waits(
+    session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
+) -> int:
+    rows = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(WorkTask.status == "waiting", WorkTask.waiting_on.has_key("ci"))
+            .order_by(WorkTask.id)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    woke = 0
+    for row in rows:
+        waiting = dict(row.waiting_on or {})
+        ci = dict(waiting.get("ci") or {})
+        result, seen = await ci_result(session, ci, now, cfg, client)
+        note = ci_note(ci, result) if result is not None else ""
+        if result is None:
+            try:
+                since = datetime.fromisoformat(str(ci.get("since")))
+            except ValueError:
+                since = now
+            if now - since >= CI_TIMEOUT:
+                minutes = int((now - since).total_seconds() // 60)
+                note = (
+                    f"你在等 PR {ci.get('pr_url')} 的 CI，{minutes} 分钟没收到结果"
+                    "（GitHub 事件可能没送到，或 CI 没触发）：用 gh pr checks 看一眼现在的状态"
+                    "（不要 --watch），还在跑就再调 wait_for_ci，没触发就查原因。"
+                )
+        if not note:
+            if seen != int(ci.get("seen") or 0):
+                row.waiting_on = {**waiting, "ci": {**ci, "seen": seen}}
+            continue
+        reason = await _wake(session, row, note, "ci")
+        if reason == "running":
+            continue
+        if reason is not None:
+            # 交不回去：不再等，记一笔，牵头的巡检会看到它停着。
+            waiting.pop("ci", None)
+            if waiting.get("kind") == "ci":
+                row.status, row.waiting_on = "in_progress", None
+            else:
+                row.waiting_on = waiting
+            add_event(
+                session,
+                row,
+                kind="github",
+                actor_type="system",
+                actor_id=None,
+                human_text=clip(f"CI 有结果了，没能交回：{reason}", 200),
+                detail={"note": note, "reason": reason},
+            )
+            continue
+        add_event(
+            session,
+            row,
+            kind="github",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(
+                "CI 跑完了：" + ("通过" if result and result.passed else "没通过或没结果"), 200
+            ),
+            detail={"pr_url": ci.get("pr_url"), "note": note},
+        )
+        woke += 1
+    return woke
+
+
+# ---- 单条事件 ----------------------------------------------------------------------------------
+
+
+async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: datetime) -> str:
+    p = ev.payload or {}
+    if not isinstance(p.get("number"), int):
+        return "ignored: no number"
+    roots = await _roots(session, ev.repo, p["number"])
+    if not roots:
+        return "ignored: no task"
+    url = str(p.get("html_url") or pr_link(ev.repo, p["number"]))
+    if ev.action == "closed":
+        done = 0
+        for root in roots:
+            if not await pr_watch.apply(session, root, p):
+                continue
+            done += 1
+            if p.get("merged"):
+                sha = str(p.get("merge_commit_sha") or "")[:7]
+                _queue(
+                    root,
+                    now,
+                    f"PR {url} 已经合并（合并提交 {sha}，平台收到 GitHub 通知后记了「已合并」）："
+                    "按流程接着推进合并后的验证和上线。",
+                )
+            else:
+                _queue(root, now, f"PR {url} 被关掉了，没有合并：看一下原因，决定接下来怎么做。")
+        return f"closed: {done} task(s)"
+    if ev.action in ("opened", "reopened", "synchronize", "ready_for_review") and ev.head_sha:
+        for root in roots:
+            data = dict(root.delivery or {})
+            if data.get("head_sha") == ev.head_sha:
+                continue
+            data["head_sha"], data["head_at"] = ev.head_sha, now.isoformat()
+            root.delivery = data
+            if ev.action == "synchronize":
+                add_event(
+                    session,
+                    root,
+                    kind="github",
+                    actor_type="system",
+                    actor_id=None,
+                    human_text=f"PR 有新提交 {ev.head_sha[:7]}",
+                    detail={"pr_url": url, "head_sha": ev.head_sha, "event": "synchronize"},
+                )
+        return f"head: {len(roots)} task(s)"
+    return "ignored: action"
+
+
+async def _user_for(session: AsyncSession, login: str) -> User | None:
+    if not login:
+        return None
+    user = await session.scalar(select(User).where(func.lower(User.github_login) == login.lower()))
+    return user if user is not None and user.status == "active" else None
+
+
+def _same_commit(a: str, b: str) -> bool:
+    """两个提交号（可能一个是缩写）是不是同一个。"""
+    n = min(len(a), len(b))
+    return n >= 7 and a[:n] == b[:n]
+
+
+async def _merge_questions(session: AsyncSession, repo: str, number: int) -> list[WorkTask]:
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.ask.is_not(None),
+            WorkTask.ask["merge"]["pr_url"].astext.ilike(_like(repo, number)),
+        )
+        .order_by(WorkTask.id)
+        .with_for_update()
+    )
+    return [r for r in rows if parse_pr(_merge_of(r).get("pr_url")) == (repo, number)]
+
+
+def _merge_of(row: WorkTask) -> dict[str, Any]:
+    merge = (row.ask or {}).get("merge")
+    return merge if isinstance(merge, dict) else {}
+
+
+async def _approve(
+    session: AsyncSession,
+    ev: GithubWebhookEvent,
+    *,
+    login: str,
+    commit: str,
+    how: str,
+    cfg: Config,
+    client: httpx.AsyncClient,
+) -> str:
+    """GitHub 上的批准当作在合并卡上点了同意：只认这件事的技术负责人或被问的人，
+    提交要是合并卡上那个。"""
+    number = (ev.pr_numbers or [0])[0]
+    user = await _user_for(session, login)
+    if user is None:
+        return "ignored: unknown login"
+    questions = await _merge_questions(session, ev.repo, number)
+    if not questions:
+        return "ignored: no open merge card"
+    answered = 0
+    for question in questions:
+        root = (
+            await session.get(WorkTask, question.root_id) if question.root_id else None
+        ) or question
+        tech = (((root.owners or {}).get("tech")) or {}).get("id")
+        if str(user.id) not in {str(tech or ""), str(ask_to(question) or "")}:
+            continue
+        merge = (question.ask or {}).get("merge") or {}
+        expected = str(merge.get("head") or merge.get("report_commit") or "").lower()
+        current = commit or await current_head(session, ev.repo, number, cfg.token, client)
+        current = current.lower()
+        if expected and current and not _same_commit(expected, current):
+            add_event(
+                session,
+                question,
+                kind="github",
+                actor_type="system",
+                actor_id=None,
+                human_text=clip(
+                    f"GitHub 上{how}，但 PR 已经是提交 {current[:7]}，合并卡是 {expected[:7]} 的，"
+                    "没算数",
+                    200,
+                ),
+                detail={"login": login, "commit": current, "card_commit": expected},
+            )
+            continue
+        before_ask, before_status = question.ask, question.status
+        try:
+            async with session.begin_nested():
+                await execute.answer(
+                    session,
+                    question,
+                    user,
+                    ask_id=str((question.ask or {}).get("id") or ""),
+                    option=merge_review.APPROVE["key"],
+                    text=f"在 GitHub 上{how}",
+                    channel="github",
+                )
+        except WorkTaskError as exc:
+            log.warning("github_hooks_approve_failed", code=question.code, reason=exc.message)
+            continue
+        await flow.settle(
+            session,
+            question,
+            before_ask=before_ask,
+            before_status=before_status,
+            actor_id=user.id,
+            base_url=cfg.base_url,
+        )
+        answered += 1
+    return f"approved: {answered} card(s)"
+
+
+async def _on_review(
+    session: AsyncSession, ev: GithubWebhookEvent, cfg: Config, client: httpx.AsyncClient
+) -> str:
+    p = ev.payload or {}
+    if ev.action != "submitted" or p.get("state") != "approved":
+        return "ignored: not an approval"
+    return await _approve(
+        session,
+        ev,
+        login=str(p.get("user") or ev.sender),
+        commit=str(p.get("commit_id") or ""),
+        how="批准了 PR",
+        cfg=cfg,
+        client=client,
+    )
+
+
+async def _on_comment(
+    session: AsyncSession, ev: GithubWebhookEvent, cfg: Config, client: httpx.AsyncClient
+) -> str:
+    p = ev.payload or {}
+    if ev.action != "created" or str(p.get("body") or "").strip().lower() != MERGE_COMMAND:
+        return "ignored: not /merge"
+    return await _approve(
+        session,
+        ev,
+        login=str(p.get("user") or ev.sender),
+        commit="",
+        how=f"评论了 {MERGE_COMMAND}",
+        cfg=cfg,
+        client=client,
+    )
+
+
+async def _on_push(
+    session: AsyncSession, ev: GithubWebhookEvent, now: datetime, cfg: Config
+) -> str:
+    p = ev.payload or {}
+    if not p.get("default_branch") or p.get("ref") != f"refs/heads/{p['default_branch']}":
+        return "ignored: not the default branch"
+    if not cfg.token:
+        return "ignored: no token to check mergeability"
+    roots = [r for r in await _repo_roots(session, ev.repo) if pr_watch.watched(r)]
+    for root in roots:
+        data = dict(root.delivery or {})
+        data["mergeable_check"] = {"since": now.isoformat(), "base": ev.head_sha}
+        root.delivery = data
+    return f"mergeable check: {len(roots)} task(s)"
+
+
+async def _failure(
+    client: httpx.AsyncClient, token: str | None, repo: str, run_id: Any
+) -> list[str]:
+    """失败的 job 和步骤（要令牌）。"""
+    data = await _get(client, token, f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")
+    jobs = data.get("jobs") if isinstance(data, dict) else None
+    out: list[str] = []
+    for job in jobs or []:
+        if job.get("conclusion") not in FAILED:
+            continue
+        steps = [s.get("name") for s in job.get("steps") or [] if s.get("conclusion") in FAILED]
+        line = str(job.get("name") or "job")
+        if steps:
+            line += f"（失败的步骤：{'、'.join(str(s) for s in steps)}）"
+        out.append(line)
+    return out[:10]
+
+
+async def _contains(
+    client: httpx.AsyncClient, token: str | None, repo: str, base: str, head: str
+) -> bool:
+    if base == head:
+        return True
+    data = await _get(client, token, f"/repos/{repo}/compare/{base}...{head}")
+    return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
+
+
+async def _on_workflow_run(
+    session: AsyncSession,
+    ev: GithubWebhookEvent,
+    now: datetime,
+    cfg: Config,
+    client: httpx.AsyncClient,
+) -> str:
+    p = ev.payload or {}
+    env = deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy)
+    if ev.action != "completed" or env is None:
+        return "ci" if ev.action else "ignored"
+    roots = [
+        r
+        for r in await _repo_roots(session, ev.repo)
+        if (merged := str((r.delivery or {}).get("merge_sha") or ""))
+        and await _contains(client, cfg.token, ev.repo, merged, ev.head_sha)
+    ]
+    if not roots:
+        return f"deploy {env}: no task"
+    conclusion = str(p.get("conclusion") or "")
+    ok = conclusion == "success"
+    reasons = [] if ok else await _failure(client, cfg.token, ev.repo, p.get("id"))
+    url = str(p.get("html_url") or "")
+    for root in roots:
+        data = dict(root.delivery or {})
+        entry = {
+            "env": env,
+            "conclusion": conclusion,
+            "url": url,
+            "sha": ev.head_sha,
+            "workflow": p.get("name"),
+            "at": now.isoformat(),
+            **({"failed": reasons} if reasons else {}),
+        }
+        data["deployments"] = [*(data.get("deployments") or []), entry][-DEPLOYS_MAX:]
+        root.delivery = data
+        text = f"{env} 环境发布{'成功' if ok else '没成功（' + (conclusion or '未知') + '）'}"
+        add_event(
+            session,
+            root,
+            kind="deploy",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(text, 200),
+            detail=entry,
+        )
+        note = f"平台收到 GitHub 通知：{text}（提交 {ev.head_sha[:7]}，运行记录 {url}）。"
+        if reasons:
+            note += "没过的：" + "；".join(reasons) + "。"
+        note += (
+            "接着按流程推进（验证或上线）。"
+            if ok
+            else "看失败原因，派人修好或重跑，不用再派人去查发没发上去。"
+        )
+        _queue(root, now, note)
+    return f"deploy {env}: {len(roots)} task(s)"
+
+
+async def _process(
+    session: AsyncSession,
+    ev: GithubWebhookEvent,
+    now: datetime,
+    cfg: Config,
+    client: httpx.AsyncClient,
+) -> str:
+    if ev.event == "pull_request":
+        return await _on_pull_request(session, ev, now)
+    if ev.event == "pull_request_review":
+        return await _on_review(session, ev, cfg, client)
+    if ev.event == "issue_comment":
+        return await _on_comment(session, ev, cfg, client)
+    if ev.event == "push":
+        return await _on_push(session, ev, now, cfg)
+    if ev.event == "workflow_run":
+        return await _on_workflow_run(session, ev, now, cfg, client)
+    # check_suite：只在等 CI 时用到（见 `_ci_waits`）。
+    return "ci"
+
+
+async def _events(
+    session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
+) -> int:
+    rows = list(
+        await session.scalars(
+            select(GithubWebhookEvent)
+            .where(GithubWebhookEvent.processed_at.is_(None))
+            .order_by(GithubWebhookEvent.id)
+            .limit(BATCH)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    for ev in rows:
+        try:
+            async with session.begin_nested():
+                outcome = await _process(session, ev, now, cfg, client)
+        except Exception as exc:  # noqa: BLE001 一条出错不拖累后面的
+            log.warning(
+                "github_hooks_event_failed", github_event=ev.event, error=type(exc).__name__
+            )
+            outcome = f"error: {type(exc).__name__}"
+        ev.processed_at, ev.outcome = now, outcome[:200]
+    return len(rows)
+
+
+# ---- 冲突检查与叫醒牵头员工 ----------------------------------------------------------------------
+
+
+async def _mergeable(
+    session: AsyncSession, now: datetime, cfg: Config, client: httpx.AsyncClient
+) -> int:
+    if not cfg.token:
+        return 0
+    rows = list(
+        await session.scalars(
+            select(WorkTask).where(
+                WorkTask.parent_id.is_(None),
+                WorkTask.status.in_(WORK_TASK_OPEN),
+                WorkTask.delivery.has_key("mergeable_check"),
+            )
+        )
+    )
+    found = 0
+    for row in rows:
+        data = dict(row.delivery or {})
+        check = dict(data.get("mergeable_check") or {})
+        parsed = parse_pr(data.get("pr_url"))
+        pr = (
+            await _get(client, cfg.token, f"/repos/{parsed[0]}/pulls/{parsed[1]}")
+            if parsed
+            else None
+        )
+        try:
+            since = datetime.fromisoformat(str(check.get("since")))
+        except ValueError:
+            since = now
+        if not isinstance(pr, dict):
+            pr = {}
+        state = str(pr.get("mergeable_state") or "")
+        if not pr or (pr.get("mergeable") is None and state != "dirty"):
+            # 还没算出来（或读不到）：过一会儿再查，太久就算了。
+            if now - since >= MERGEABLE_GIVE_UP:
+                data.pop("mergeable_check", None)
+                row.delivery = data
+            continue
+        data.pop("mergeable_check", None)
+        base = str(check.get("base") or "")
+        if state == "dirty" and pr.get("state") == "open" and data.get("conflict_base") != base:
+            data["conflict_base"] = base
+            url = str(data.get("pr_url"))
+            add_event(
+                session,
+                row,
+                kind="github",
+                actor_type="system",
+                actor_id=None,
+                human_text="PR 和默认分支冲突了，要先解决冲突",
+                detail={"pr_url": url, "base": base, "mergeable_state": state},
+            )
+            row.delivery = data
+            _queue(
+                row,
+                now,
+                f"PR {url} 现在和默认分支冲突了（默认分支新提交 {base[:7]}）：先派做这个 PR 的员工"
+                "把默认分支合进来、解决冲突并重新验证，再问合并。",
+            )
+            found += 1
+            continue
+        row.delivery = data
+    return found
+
+
+async def _lead_wakes(session: AsyncSession) -> int:
+    rows = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(WorkTask.parent_id.is_(None), WorkTask.delivery.has_key("github_wake"))
+            .order_by(WorkTask.id)
+            .with_for_update(skip_locked=True)
+        )
+    )
+    woke = 0
+    for row in rows:
+        data = dict(row.delivery or {})
+        notes = [str(n.get("note") or "") for n in data.get("github_wake") or []]
+        reason = await _wake(session, row, "\n\n".join(notes), "github") if notes else "empty"
+        if reason == "running":
+            continue
+        data = dict(row.delivery or {})
+        data.pop("github_wake", None)
+        row.delivery = data
+        if reason is None:
+            woke += 1
+    return woke
+
+
+async def tick(
+    session: AsyncSession,
+    now: datetime,
+    cfg: Config,
+    http: httpx.AsyncClient | None = None,
+) -> int:
+    """处理新收到的事件、检查等 CI 的任务、冲突检查、叫醒牵头员工。返回叫醒和记下的件数。"""
+    client = http or httpx.AsyncClient(timeout=TIMEOUT)
+    try:
+        await _events(session, now, cfg, client)
+        count = await _ci_waits(session, now, cfg, client)
+        count += await _mergeable(session, now, cfg, client)
+        count += await _lead_wakes(session)
+    finally:
+        if http is None:
+            await client.aclose()
+    await session.execute(
+        delete(GithubWebhookEvent).where(
+            GithubWebhookEvent.processed_at.is_not(None),
+            GithubWebhookEvent.received_at < now - KEEP,
+        )
+    )
+    return count
+
+
+# ---- 给 AI 员工的工具 ----------------------------------------------------------------------------
+
+
+async def wait_ci(
+    session: AsyncSession,
+    row: WorkTask,
+    me_id: uuid.UUID,
+    pr_url: str,
+    pending_codes: list[str],
+    now: datetime,
+    http: httpx.AsyncClient | None = None,
+) -> dict[str, Any]:
+    """`wait_for_ci`：CI 已经跑完就直接给结果；否则这件事改成等 CI，这一轮结束。
+
+    还有没结果的子任务时一起等：子任务的结果和 CI 的结果，哪个先到就先交回。
+    """
+    parsed = parse_pr(pr_url)
+    if parsed is None:
+        raise ValueError(
+            "pr_url 要是 GitHub PR 链接，如 https://github.com/<组织>/<仓库>/pull/<编号>"
+        )
+    repo, number = parsed
+    cfg = config()
+    client = http or httpx.AsyncClient(timeout=TIMEOUT)
+    try:
+        head = await current_head(session, repo, number, cfg.token, client)
+        ci: dict[str, Any] = {
+            "pr_url": pr_link(repo, number),
+            "repo": repo,
+            "number": number,
+            "head_sha": head,
+            "since": now.isoformat(),
+        }
+        # 已经跑完的直接给结果：只在有令牌（当前提交读得准）时，免得把上一个提交的结果当成这次的。
+        result, seen = (
+            await ci_result(session, ci, now, cfg, client, force=True)
+            if head and cfg.token
+            else (None, 0)
+        )
+    finally:
+        if http is None:
+            await client.aclose()
+    if result is not None:
+        return {
+            "ok": True,
+            "done": True,
+            "passed": result.passed,
+            "result": ci_note(ci, result),
+            "next": "CI 已经跑完了，照结果接着做，不用等",
+        }
+    ci["seen"] = seen
+    text = clip(f"等 PR #{number} 的 CI 结果", 60)
+    prior = row.waiting_on or {}
+    if pending_codes:
+        waiting: dict[str, Any] = {
+            "kind": "task",
+            "codes": pending_codes,
+            "wake_on": prior.get("wake_on") if prior.get("kind") == "task" else "any",
+            "human_text": clip(f"等 {'、'.join(pending_codes)} 的结果和 CI", 60),
+            "ci": ci,
+        }
+    else:
+        waiting = {"kind": "ci", "human_text": text, "ci": ci}
+    row.status, row.ask, row.waiting_on = "waiting", None, waiting
+    add_event(
+        session,
+        row,
+        kind="waiting",
+        actor_type="bot",
+        actor_id=str(me_id),
+        detail={"ci": ci["pr_url"], "head_sha": head},
+    )
+    return {
+        "ok": True,
+        "next": "结束这一轮；CI 跑完平台把结论、没过的 job 和运行链接交回你",
+    }

@@ -2,7 +2,7 @@
 import { errorMessage } from '@/utils/errors'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { WarningFilled } from '@element-plus/icons-vue'
+import { MoreFilled, WarningFilled } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { runtimeNodes, type RuntimeNode, type InstallInput, type InstallLink } from '@/api/runtimeNodes'
 import { relays, teams } from '@/api/admin'
@@ -10,14 +10,20 @@ import type { TeamOut, RelayOut, Visibility } from '@/api/types'
 import { useAuthStore } from '@/stores/auth'
 import ProviderBadge from '@/components/ProviderBadge.vue'
 import RelayLiveStatus from '@/components/RelayLiveStatus.vue'
-import QuotaBar from '@/components/QuotaBar.vue'
+import CompactQuota from '@/components/CompactQuota.vue'
+import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
 import RuntimeTelemetry from '@/components/RuntimeTelemetry.vue'
 import { quotaWindows as observedQuotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import CatalogPanel from '@/views/CatalogPanel.vue'
 import RuntimeSeatsDialog from '@/components/RuntimeSeatsDialog.vue'
+import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 import RuntimeEvacuateDialog from '@/components/RuntimeEvacuateDialog.vue'
+import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
+import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
+import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
+import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import { formatDateTime } from '@/utils/format'
-import { BACKENDS } from '@/utils/models'
+import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
 const auth = useAuthStore()
 const canManage = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
@@ -30,7 +36,13 @@ const seatNode = computed(() => nodes.value.find(n => n.id === seatNodeId.value)
 /** 正在迁出员工的节点（打开迁出对话框）。 */
 const evacuateNodeId = ref('')
 const evacuateNode = computed(() => nodes.value.find(n => n.id === evacuateNodeId.value))
+/** 按剩余额度重新分配运行时的对话框（平台管理员与 AI 委员会）。 */
+const rebalanceOpen = ref(false)
+const usageOpen = ref(false)
+const isPlatformAdmin = computed(() => auth.user?.role === 'platform_admin')
 const boundBots = (node: RuntimeNode) => node.backends.reduce((sum, backend) => sum + backend.bot_count, 0)
+/** 点「员工数」打开的绑定员工与用量弹框。 */
+const botsTarget = ref<{ relayIds: string[]; title: string } | null>(null)
 const nodes = ref<RuntimeNode[]>([])
 const teamList = ref<TeamOut[]>([])
 const query = ref('')
@@ -97,7 +109,12 @@ function installPayload(): InstallInput {
   const pem = ca_pem.trim()
   return { ...form, options: pem ? { ...options, ca_pem: pem } : options }
 }
-const filtered = computed(() => nodes.value.filter(n => `${n.name} ${n.hostname} ${n.username} ${n.ip ?? ''} ${n.workspace_root}`.toLowerCase().includes(query.value.toLowerCase())))
+/** 有实例在个人助理池里的节点单独放一个标签页：只给个人助理用，AI 员工选不到，混在运行时列表里会被误认为可用。 */
+const isAssistantNode = (node: RuntimeNode) => node.backends.some(b => b.assistant_pool)
+const filtered = computed(() => nodes.value
+  .filter(n => isAssistantNode(n) === (tab.value === 'assistants'))
+  .filter(n => `${n.name} ${n.hostname} ${n.username} ${n.ip ?? ''} ${n.workspace_root}`.toLowerCase().includes(query.value.toLowerCase()))
+  .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })))
 let timer: ReturnType<typeof setInterval> | undefined
 let fetching = false
 /** 按 id 把新数据写进已有行对象：行不重建，展开的详情和其中的组件保持原状，只有变化的字段重绘。 */
@@ -163,6 +180,15 @@ async function remove(node: RuntimeNode) {
   } catch (error) { ElMessage.error(errorMessage(error)) }
   finally { pendingId.value = '' }
 }
+/** 「更多」菜单的各项。 */
+function onCommand(node: RuntimeNode, cmd: string) {
+  if (cmd === 'edit') openEdit(node)
+  else if (cmd === 'seats') seatNodeId.value = node.id
+  else if (cmd === 'evacuate') evacuateNodeId.value = node.id
+  else if (cmd === 'drain') void toggleDrain(node)
+  else if (cmd === 'toggle') void toggleActive(node)
+  else if (cmd === 'delete') void remove(node)
+}
 async function create() {
   if (!form.workspace_root.startsWith('/') || form.workspace_root === '/') {
     ElMessage.warning(t('runtimeNodes.rootRequired')); return
@@ -205,6 +231,20 @@ function authFailed(node: RuntimeNode, provider: string) {
 function shortVersion(version?: string | null) {
   return version?.match(/\d+(?:\.\d+)+\S*/)?.[0] ?? version
 }
+/** 在线、已登录且推理检查没被拒：第一行直接显示账号。 */
+function loginReady(node: RuntimeNode, provider: string) {
+  const cap = node.capabilities[provider]
+  return !!cap?.installed && node.online && cap.login === 'ready' && !authFailed(node, provider)
+}
+/** 当前席位被管理员暂停了服务：账号前的小绿点变红。 */
+function activeSeatPaused(node: RuntimeNode, provider: string) {
+  return !!node.capabilities[provider]?.seats?.some(s => s.active && s.paused)
+}
+/** 展开行里的各 CLI 版本：「Claude Code 2.1.310 · Codex / GPT 0.164.0」。 */
+function cliVersions(node: RuntimeNode) {
+  return BACKENDS.filter(p => node.capabilities[p]?.installed && node.capabilities[p]?.version)
+    .map(p => `${providerLabel(p)} ${shortVersion(node.capabilities[p].version)}`).join(' · ')
+}
 /** 列表里直接展示的额度窗口：未安装、未登录、认证失败或没采到用量的窗口不展示（认证失败时库里是失效前的旧值）。 */
 function quotaWindows(node: RuntimeNode, provider: string) {
   const cap = node.capabilities[provider]
@@ -234,374 +274,444 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('runtimeNodes.intro') }}
         </p>
       </div>
-      <el-button
-        type="primary"
-        data-test="install-runtime"
-        @click="dialog = true; generated = null"
-      >
-        {{ t('runtimeNodes.install') }}
-      </el-button>
+      <div class="header-actions">
+        <el-button
+          v-if="canManage"
+          data-test="rebalance-runtimes"
+          @click="rebalanceOpen = true"
+        >
+          {{ t('runtimeRebalance.action') }}
+        </el-button>
+        <el-button
+          v-if="isPlatformAdmin"
+          data-test="workspace-usage"
+          @click="usageOpen = true"
+        >
+          {{ t('workspaceFiles.fleetAction') }}
+        </el-button>
+        <el-button
+          type="primary"
+          data-test="install-runtime"
+          @click="dialog = true; generated = null"
+        >
+          {{ t('runtimeNodes.install') }}
+        </el-button>
+      </div>
     </header>
-    <el-tabs v-model="tab">
-      <el-tab-pane
-        :label="t('runtimeNodes.nodes')"
-        name="nodes"
+    <div class="tabs-bar">
+      <RuntimeAccountStats
+        class="tabs-stats"
+        :nodes="nodes"
+      />
+      <el-tabs v-model="tab">
+        <el-tab-pane
+          :label="t('runtimeNodes.nodes')"
+          name="nodes"
+        />
+        <el-tab-pane
+          :label="t('runtimeProviders.tab')"
+          name="providers"
+          lazy
+        >
+          <RuntimeProviderPanel :nodes="nodes" />
+        </el-tab-pane>
+        <el-tab-pane
+          :label="t('runtimeNodes.assistantTab')"
+          name="assistants"
+        />
+        <el-tab-pane
+          :label="t('relays.tabCatalog')"
+          name="catalog"
+        >
+          <CatalogPanel />
+        </el-tab-pane>
+      </el-tabs>
+    </div>
+    <!-- 运行时与个人助理运行时两个标签页共用这一张表，按标签页筛节点。 -->
+    <template v-if="tab === 'nodes' || tab === 'assistants'">
+      <p
+        v-if="tab === 'assistants'"
+        class="cm-page-intro"
+        data-test="assistant-runtime-intro"
       >
-        <div class="toolbar">
-          <el-input
-            v-model="query"
-            clearable
-            :placeholder="t('runtimeNodes.search')"
-          /><el-button @click="refresh()">
-            {{ t('common.refresh') }}
-          </el-button>
-        </div>
-        <el-empty
-          v-if="!nodes.length && !loading"
-          :description="t('runtimeNodes.empty')"
+        {{ t('runtimeNodes.assistantIntro') }}
+      </p>
+      <div class="toolbar">
+        <el-input
+          v-model="query"
+          clearable
+          :placeholder="t('runtimeNodes.search')"
+        /><el-button @click="refresh()">
+          {{ t('common.refresh') }}
+        </el-button>
+      </div>
+      <el-empty
+        v-if="!nodes.length && !loading"
+        :description="t('runtimeNodes.empty')"
+      >
+        <el-button
+          type="primary"
+          @click="dialog = true; generated = null"
         >
-          <el-button
-            type="primary"
-            @click="dialog = true; generated = null"
-          >
-            {{ t('runtimeNodes.install') }}
-          </el-button>
-        </el-empty>
-        <div
-          v-else
-          class="table-scroll"
+          {{ t('runtimeNodes.install') }}
+        </el-button>
+      </el-empty>
+      <div
+        v-else
+        class="table-scroll"
+      >
+        <el-table
+          v-loading="loading"
+          :data="filtered"
+          row-key="id"
+          size="small"
+          class="node-table"
         >
-          <el-table
-            v-loading="loading"
-            :data="filtered"
-            row-key="id"
-          >
-            <el-table-column type="expand">
-              <template #default="{ row }: { row: RuntimeNode }">
-                <div class="node-detail">
-                  <p>{{ t('runtimeNodes.workspace') }}: <code>{{ row.workspace_root }}</code></p>
-                  <p
-                    v-if="row.root_change?.status === 'pending'"
-                    role="status"
-                  >
-                    {{ t('runtimeNodes.rootPending') }}: <code>{{ row.root_change.path }}</code>
-                  </p>
-                  <p
-                    v-if="row.root_change?.status === 'failed'"
-                    role="alert"
-                  >
-                    {{ t('runtimeNodes.rootFailed') }}: <code>{{ row.root_change.path }}</code>
-                  </p>
-                  <p>{{ t('runtimeNodes.version') }}: {{ row.version }} · {{ t('runtimeNodes.service') }}: {{ row.service_status }} · {{ t('runtimeNodes.heartbeat') }}: {{ formatDateTime(row.heartbeat_at) }}</p>
-                  <div
-                    class="git-hosts"
-                    data-test="runtime-git-hosts"
-                  >
-                    <span>{{ t('runtimeNodes.gitHosts') }}:</span>
-                    <span v-if="row.git_hosts == null">{{ t('runtimeNodes.nodeGitHostsUnknown') }}</span>
-                    <span v-else-if="!row.git_hosts.length">{{ t('runtimeNodes.nodeGitHostsEmpty') }}</span>
-                    <template v-else>
-                      <el-tag
-                        v-for="host in row.git_hosts"
-                        :key="host"
-                        size="small"
-                        :type="invalidGitHosts(row).includes(host) ? 'danger' : 'info'"
-                      >
-                        {{ host }}
-                      </el-tag>
-                    </template>
-                    <small
-                      v-if="invalidGitHosts(row).length"
-                      class="git-hosts-invalid"
-                    >{{ t('runtimeNodes.nodeGitHostsInvalid', { hosts: invalidGitHosts(row).join(', ') }) }}</small>
-                    <small class="git-hosts-hint">{{ t('runtimeNodes.nodeGitHostsHint') }}</small>
-                  </div>
-                  <div
-                    class="node-proxy"
-                    data-test="runtime-proxy"
-                  >
-                    <span>{{ t('runtimeNodes.nodeProxy') }}:</span>
-                    <span v-if="row.proxy == null">{{ t('runtimeNodes.nodeProxyUnknown') }}</span>
-                    <template v-else-if="row.proxy.source === 'none'">
-                      <el-tag
-                        size="small"
-                        type="warning"
-                      >
-                        {{ t('runtimeNodes.nodeProxyNone') }}
-                      </el-tag>
-                      <small class="node-proxy-risk">{{ t('runtimeNodes.nodeProxyNoneHint') }}</small>
-                    </template>
-                    <template v-else>
-                      <el-tag size="small">
-                        {{ t(row.proxy.source === 'coreman' ? 'runtimeNodes.nodeProxyCoreman' : 'runtimeNodes.nodeProxyEnv') }}
-                      </el-tag>
-                      <el-tag
-                        size="small"
-                        type="info"
-                      >
-                        {{ row.proxy.url }}
-                      </el-tag>
-                    </template>
-                    <small
-                      v-if="row.proxy?.pending"
-                      class="node-proxy-risk"
-                    >{{ t('runtimeNodes.nodeProxyPending') }}</small>
-                    <small class="git-hosts-hint">{{ t('runtimeNodes.nodeProxyHint') }}</small>
-                  </div>
-                  <el-alert
-                    v-if="['supervised', 'systemd-user-session'].includes(row.service_status)"
-                    type="warning"
-                    :closable="false"
-                    :title="t(row.service_status === 'supervised' ? 'runtimeNodes.supervised' : 'runtimeNodes.sessionService')"
-                  />
-                  <div
-                    v-for="backend in row.backends"
-                    :key="backend.id"
-                    class="backend-detail"
-                  >
-                    <ProviderBadge :provider="backend.model_provider" /><RuntimeTelemetry :backend="backend" />
-                    <span>{{ t('runtimeNodes.bots') }}: {{ backend.bot_count }}</span>
-                    <RelayLiveStatus
-                      v-if="canManage && row.online && row.is_active"
-                      :relay-id="backend.id"
-                      :name="backend.name"
-                    />
-                    <el-button
-                      v-if="canManage"
+          <el-table-column type="expand">
+            <template #default="{ row }: { row: RuntimeNode }">
+              <div class="node-detail">
+                <p>{{ t('runtimeNodes.workspace') }}: <code>{{ row.workspace_root }}</code></p>
+                <p
+                  v-if="row.root_change?.status === 'pending'"
+                  role="status"
+                >
+                  {{ t('runtimeNodes.rootPending') }}: <code>{{ row.root_change.path }}</code>
+                </p>
+                <p
+                  v-if="row.root_change?.status === 'failed'"
+                  role="alert"
+                >
+                  {{ t('runtimeNodes.rootFailed') }}: <code>{{ row.root_change.path }}</code>
+                </p>
+                <p>{{ t('runtimeNodes.version') }}: {{ row.version }} · {{ t('runtimeNodes.service') }}: {{ row.service_status }} · {{ t('runtimeNodes.heartbeat') }}: {{ formatDateTime(row.heartbeat_at) }}</p>
+                <p>
+                  {{ t('runtimeNodes.platformLabel') }}: {{ row.platform }} / {{ row.architecture }} / {{ row.environment }}<template v-if="row.owner_name">
+                    · {{ t('runtimeNodes.owner') }}: {{ row.owner_name }}
+                  </template>
+                </p>
+                <p
+                  v-if="cliVersions(row)"
+                  data-test="runtime-cli-versions"
+                >
+                  {{ t('runtimeNodes.cliVersions') }}: {{ cliVersions(row) }}
+                </p>
+                <div
+                  class="git-hosts"
+                  data-test="runtime-git-hosts"
+                >
+                  <span>{{ t('runtimeNodes.gitHosts') }}:</span>
+                  <span v-if="row.git_hosts == null">{{ t('runtimeNodes.nodeGitHostsUnknown') }}</span>
+                  <span v-else-if="!row.git_hosts.length">{{ t('runtimeNodes.nodeGitHostsEmpty') }}</span>
+                  <template v-else>
+                    <el-tag
+                      v-for="host in row.git_hosts"
+                      :key="host"
                       size="small"
-                      :disabled="!row.online || !row.is_active"
-                      @click="probe(backend)"
+                      :type="invalidGitHosts(row).includes(host) ? 'danger' : 'info'"
                     >
-                      {{ t('relays.probe') }}
-                    </el-button>
-                    <div class="backend-models">
-                      {{ backend.effective_models.join(', ') || t('runtimeNodes.noModels') }}
-                    </div>
-                    <small>{{ row.capabilities[backend.model_provider]?.detail || backend.health_detail }}</small>
-                  </div>
+                      {{ host }}
+                    </el-tag>
+                  </template>
+                  <small
+                    v-if="invalidGitHosts(row).length"
+                    class="git-hosts-invalid"
+                  >{{ t('runtimeNodes.nodeGitHostsInvalid', { hosts: invalidGitHosts(row).join(', ') }) }}</small>
+                  <small class="git-hosts-hint">{{ t('runtimeNodes.nodeGitHostsHint') }}</small>
                 </div>
-              </template>
-            </el-table-column>
-            <el-table-column
-              :label="t('runtimeNodes.nodes')"
-              min-width="210"
-            >
-              <template #default="{ row }: { row: RuntimeNode }">
-                <strong>{{ row.name }}</strong><el-tag
+                <div
+                  class="node-proxy"
+                  data-test="runtime-proxy"
+                >
+                  <span>{{ t('runtimeNodes.nodeProxy') }}:</span>
+                  <span v-if="row.proxy == null">{{ t('runtimeNodes.nodeProxyUnknown') }}</span>
+                  <template v-else-if="row.proxy.source === 'none'">
+                    <el-tag
+                      size="small"
+                      type="warning"
+                    >
+                      {{ t('runtimeNodes.nodeProxyNone') }}
+                    </el-tag>
+                    <small class="node-proxy-risk">{{ t('runtimeNodes.nodeProxyNoneHint') }}</small>
+                  </template>
+                  <template v-else>
+                    <el-tag size="small">
+                      {{ t(row.proxy.source === 'coreman' ? 'runtimeNodes.nodeProxyCoreman' : 'runtimeNodes.nodeProxyEnv') }}
+                    </el-tag>
+                    <el-tag
+                      size="small"
+                      type="info"
+                    >
+                      {{ row.proxy.url }}
+                    </el-tag>
+                  </template>
+                  <small
+                    v-if="row.proxy?.pending"
+                    class="node-proxy-risk"
+                  >{{ t('runtimeNodes.nodeProxyPending') }}</small>
+                  <small class="git-hosts-hint">{{ t('runtimeNodes.nodeProxyHint') }}</small>
+                </div>
+                <el-alert
+                  v-if="['supervised', 'systemd-user-session'].includes(row.service_status)"
+                  type="warning"
+                  :closable="false"
+                  :title="t(row.service_status === 'supervised' ? 'runtimeNodes.supervised' : 'runtimeNodes.sessionService')"
+                />
+                <div
+                  v-for="backend in row.backends"
+                  :key="backend.id"
+                  class="backend-detail"
+                >
+                  <ProviderBadge :provider="backend.model_provider" /><RuntimeTelemetry :backend="backend" />
+                  <span>{{ t('runtimeNodes.bots') }}: <el-button
+                    link
+                    type="primary"
+                    :title="t('runtimeBots.open')"
+                    data-test="runtime-bot-count"
+                    @click="botsTarget = { relayIds: [backend.id], title: `${row.name} · ${providerLabel(backend.model_provider)}` }"
+                  >{{ backend.bot_count }}</el-button></span>
+                  <RelayLiveStatus
+                    v-if="canManage && row.online && row.is_active"
+                    :relay-id="backend.id"
+                    :name="backend.name"
+                  />
+                  <el-button
+                    v-if="canManage"
+                    size="small"
+                    :disabled="!row.online || !row.is_active"
+                    @click="probe(backend)"
+                  >
+                    {{ t('relays.probe') }}
+                  </el-button>
+                  <div class="backend-models">
+                    {{ backend.effective_models.join(', ') || t('runtimeNodes.noModels') }}
+                  </div>
+                  <small>{{ row.capabilities[backend.model_provider]?.detail || backend.health_detail }}</small>
+                </div>
+              </div>
+            </template>
+          </el-table-column>
+          <el-table-column
+            :label="t('runtimeNodes.nodes')"
+            min-width="190"
+          >
+            <template #default="{ row }: { row: RuntimeNode }">
+              <div class="one-line">
+                <RuntimeDeviceIcon :name="row.name" /><strong class="ellipsis">{{ row.name }}</strong><el-tag
                   v-if="row.visibility !== 'all'"
                   size="small"
                   type="warning"
-                  class="visibility-tag"
                   data-test="runtime-visibility"
                 >
                   {{ t(row.visibility === 'private' ? 'runtimeNodes.visibilityPrivate' : 'runtimeNodes.visibilityAdmins') }}
-                </el-tag><div
-                  v-if="row.owner_name"
-                  class="muted"
+                </el-tag>
+              </div>
+              <div
+                class="muted ellipsis"
+                :title="`${row.username}@${row.hostname}${row.ip ? ` · ${row.ip}` : ''}`"
+              >
+                {{ row.username }}@{{ row.hostname }}<template v-if="row.ip">
+                  · {{ row.ip }}
+                </template>
+              </div>
+            </template>
+          </el-table-column>
+          <!-- 每个运行时一列，最多两行：第一行账号或状态，第二行额度；版本等细节在展开行里。 -->
+          <el-table-column
+            v-for="provider in BACKENDS"
+            :key="provider"
+            min-width="185"
+          >
+            <template #header>
+              <ProviderBadge :provider="provider" />
+            </template>
+            <template #default="{ row }: { row: RuntimeNode }">
+              <div class="one-line">
+                <span
+                  v-if="row.online && authFailed(row, provider)"
+                  class="auth-failed"
+                >{{ capabilityState(row, provider) }}<el-popover
+                  trigger="hover"
+                  placement="bottom-start"
+                  :width="340"
+                  :show-after="80"
                 >
-                  {{ t('runtimeNodes.owner') }}: {{ row.owner_name }}
-                </div><div class="muted">
-                  {{ row.username }}@{{ row.hostname }}
-                </div><div
-                  v-if="row.ip"
-                  class="muted"
-                >
-                  IP {{ row.ip }}
-                </div><div class="muted">
-                  {{ row.platform }} / {{ row.architecture }} / {{ row.environment }}
-                </div>
-              </template>
-            </el-table-column>
-            <!-- 每个运行时一列：状态、版本、登录账号、额度自上而下排；没采到额度的（如 OpenCode）不占位置。 -->
-            <el-table-column
-              v-for="provider in BACKENDS"
-              :key="provider"
-              min-width="168"
-            >
-              <template #header>
-                <ProviderBadge :provider="provider" />
-              </template>
-              <template #default="{ row }: { row: RuntimeNode }">
-                <div class="provider-cell">
-                  <span
-                    v-if="row.online && authFailed(row, provider)"
-                    class="auth-failed"
-                  >{{ capabilityState(row, provider) }}<el-popover
-                    trigger="hover"
-                    placement="bottom-start"
-                    :width="340"
-                    :show-after="80"
-                  >
-                    <template #reference>
-                      <button
-                        type="button"
-                        class="auth-fail-mark"
-                        :aria-label="t('runtimeNodes.login.failedShowReason')"
-                        data-test="auth-fail-mark"
-                      >
-                        <el-icon><WarningFilled /></el-icon>
-                      </button>
-                    </template>
-                    <div
-                      class="auth-fail-panel"
-                      data-test="auth-detail"
+                  <template #reference>
+                    <button
+                      type="button"
+                      class="auth-fail-mark"
+                      :aria-label="t('runtimeNodes.login.failedShowReason')"
+                      data-test="auth-fail-mark"
                     >
-                      <div class="auth-fail-head">
-                        <el-icon class="auth-fail-icon"><WarningFilled /></el-icon>
-                        <ProviderBadge :provider="provider" />
-                        <span class="auth-fail-title">{{ t('runtimeNodes.login.failed') }}</span>
-                      </div>
-                      <div class="auth-fail-label">{{ t('runtimeNodes.login.failedReason') }}</div>
-                      <pre class="auth-fail-reason">{{ backendOf(row, provider)?.health_detail || t('runtimeNodes.login.failedNoDetail') }}</pre>
-                      <div
-                        v-if="backendOf(row, provider)?.health_checked_at"
-                        class="auth-fail-time"
-                      >
-                        {{ t('runtimeNodes.login.failedCheckedAt', { time: formatDateTime(backendOf(row, provider)?.health_checked_at) }) }}
-                      </div>
+                      <el-icon><WarningFilled /></el-icon>
+                    </button>
+                  </template>
+                  <div
+                    class="auth-fail-panel"
+                    data-test="auth-detail"
+                  >
+                    <div class="auth-fail-head">
+                      <el-icon class="auth-fail-icon"><WarningFilled /></el-icon>
+                      <ProviderBadge :provider="provider" />
+                      <span class="auth-fail-title">{{ t('runtimeNodes.login.failed') }}</span>
                     </div>
-                  </el-popover></span><span v-else>{{ capabilityState(row, provider) }}</span><div
-                    v-if="row.capabilities[provider]?.version"
-                    class="muted"
-                  >
-                    {{ shortVersion(row.capabilities[provider]?.version) }}
-                  </div><div
-                    v-if="row.capabilities[provider]?.account"
-                    class="muted provider-account"
-                  >
-                    {{ row.capabilities[provider]?.account }}
-                  </div><el-tag
-                    v-if="needsBackgroundUpgrade(row, provider)"
-                    size="small"
-                    type="warning"
-                    data-test="background-upgrade"
-                  >
-                    {{ t('runtimeNodes.backgroundUpgrade') }}
-                  </el-tag><div
-                    v-if="quotaWindows(row, provider).length"
-                    class="provider-quota"
-                  >
-                    <QuotaBar
-                      v-for="w in quotaWindows(row, provider)"
-                      :key="w.label"
-                      :label="w.label"
-                      :pct="w.pct"
-                      :resets-at="w.resetsAt"
-                      :state="w.state"
-                      :observed-at="w.observedAt"
-                    />
+                    <div class="auth-fail-label">{{ t('runtimeNodes.login.failedReason') }}</div>
+                    <pre class="auth-fail-reason">{{ backendOf(row, provider)?.health_detail || t('runtimeNodes.login.failedNoDetail') }}</pre>
+                    <div
+                      v-if="backendOf(row, provider)?.health_checked_at"
+                      class="auth-fail-time"
+                    >
+                      {{ t('runtimeNodes.login.failedCheckedAt', { time: formatDateTime(backendOf(row, provider)?.health_checked_at) }) }}
+                    </div>
                   </div>
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column
-              :label="t('runtimeNodes.team')"
-              min-width="110"
-            >
-              <template #default="{ row }: { row: RuntimeNode }">
-                {{ row.team_name ?? t('bots.publicPool') }}
-              </template>
-            </el-table-column>
-            <el-table-column
-              :label="t('runtimeNodes.state')"
-              width="130"
-            >
-              <template #default="{ row }: { row: RuntimeNode }">
-                <el-tag :type="!row.is_active ? 'info' : row.online ? 'success' : 'danger'">
-                  {{ !row.is_active ? t('common.disabled') : row.online ? t('runtimeNodes.online') : t('runtimeNodes.offline') }}
-                </el-tag><div
-                  v-if="row.draining"
+                </el-popover></span><span
+                  v-else-if="loginReady(row, provider)"
+                  :class="['state-ok', 'ellipsis', { 'state-paused': activeSeatPaused(row, provider) }]"
+                  :title="activeSeatPaused(row, provider) ? t('runtimeSeats.statePaused') : row.capabilities[provider]?.account || capabilityState(row, provider)"
+                  :data-test="activeSeatPaused(row, provider) ? 'seat-paused-dot' : undefined"
+                >{{ row.capabilities[provider]?.account || capabilityState(row, provider) }}</span><span
+                  v-else
                   class="muted"
+                >{{ capabilityState(row, provider) }}</span><el-icon
+                  v-if="needsBackgroundUpgrade(row, provider)"
+                  class="upgrade-mark"
+                  :title="t('runtimeNodes.backgroundUpgrade')"
+                  data-test="background-upgrade"
+                >
+                  <WarningFilled />
+                </el-icon>
+              </div>
+              <CompactQuota :windows="quotaWindows(row, provider)" />
+            </template>
+          </el-table-column>
+          <el-table-column
+            :label="t('runtimeNodes.team')"
+            min-width="100"
+          >
+            <template #default="{ row }: { row: RuntimeNode }">
+              {{ row.team_name ?? t('bots.publicPool') }}
+            </template>
+          </el-table-column>
+          <el-table-column
+            :label="t('runtimeNodes.state')"
+            width="130"
+          >
+            <template #default="{ row }: { row: RuntimeNode }">
+              <div class="one-line">
+                <el-tag
+                  size="small"
+                  :type="!row.is_active ? 'info' : row.online ? 'success' : 'danger'"
+                >
+                  {{ !row.is_active ? t('common.disabled') : row.online ? t('runtimeNodes.online') : t('runtimeNodes.offline') }}
+                </el-tag><el-tag
+                  v-if="row.draining"
+                  size="small"
+                  type="warning"
                 >
                   {{ t('runtimeNodes.draining') }}
-                </div><div
-                  v-if="row.max_concurrent != null && row.active_calls != null"
-                  class="muted"
-                  data-test="runtime-concurrency"
-                >
-                  {{ t('runtimeNodes.concurrencyUsage', { n: row.active_calls, total: row.max_concurrent }) }}
-                </div>
-              </template>
-            </el-table-column>
-            <el-table-column
-              v-if="anyManaged"
-              :label="t('common.actions')"
-              min-width="350"
-            >
-              <template #default="{ row }: { row: RuntimeNode }">
-                <div
-                  v-if="row.can_manage"
-                  class="row-actions"
-                >
-                  <el-button
-                    text
-                    type="primary"
-                    data-test="edit-runtime"
-                    @click="openEdit(row)"
-                  >
-                    {{ t('common.edit') }}
-                  </el-button>
-                  <el-button
-                    v-if="canManage"
-                    text
-                    type="primary"
-                    data-test="runtime-seats"
-                    @click="seatNodeId = row.id"
-                  >
-                    {{ t('runtimeSeats.manage') }}
-                  </el-button>
-                  <el-button
-                    v-if="canManage"
-                    text
-                    type="primary"
-                    :disabled="!boundBots(row)"
-                    data-test="evacuate-runtime"
-                    @click="evacuateNodeId = row.id"
-                  >
-                    {{ t('autoSwitch.evacuate.action') }}
-                  </el-button>
-                  <el-switch
-                    :model-value="row.is_active"
-                    :aria-label="t('runtimeNodes.enable')"
-                    :loading="pendingId === row.id"
-                    data-test="toggle-runtime"
-                    @change="toggleActive(row)"
-                  />
-                  <el-button
-                    text
-                    :disabled="pendingId === row.id"
-                    data-test="drain-runtime"
-                    @click="toggleDrain(row)"
-                  >
-                    {{ row.draining ? t('runtimeNodes.resume') : t('runtimeNodes.drain') }}
-                  </el-button>
-                  <el-button
-                    text
-                    type="danger"
-                    :disabled="pendingId === row.id"
-                    data-test="delete-runtime"
-                    @click="remove(row)"
-                  >
-                    {{ t('common.delete') }}
-                  </el-button>
-                </div>
-              </template>
-            </el-table-column>
-          </el-table>
-        </div>
-      </el-tab-pane>
-      <el-tab-pane
-        :label="t('relays.tabCatalog')"
-        name="catalog"
-      >
-        <CatalogPanel />
-      </el-tab-pane>
-    </el-tabs>
+                </el-tag>
+              </div>
+              <div
+                v-if="row.max_concurrent != null && row.active_calls != null"
+                class="muted"
+                data-test="runtime-concurrency"
+              >
+                {{ t('runtimeNodes.concurrencyUsage', { n: row.active_calls, total: row.max_concurrent }) }}
+              </div>
+            </template>
+          </el-table-column>
+          <!-- 操作都收进「更多」，表格不用横向滚动。 -->
+          <el-table-column
+            v-if="anyManaged"
+            width="64"
+            align="center"
+          >
+            <template #default="{ row }: { row: RuntimeNode }">
+              <el-dropdown
+                v-if="row.can_manage"
+                trigger="click"
+                placement="bottom-end"
+                :disabled="pendingId === row.id"
+                @command="(cmd: string) => onCommand(row, cmd)"
+              >
+                <el-button
+                  text
+                  :icon="MoreFilled"
+                  :aria-label="t('runtimeNodes.more')"
+                  :loading="pendingId === row.id"
+                  data-test="runtime-more"
+                />
+                <template #dropdown>
+                  <el-dropdown-menu>
+                    <el-dropdown-item
+                      command="edit"
+                      data-test="edit-runtime"
+                    >
+                      {{ t('common.edit') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="canManage"
+                      command="seats"
+                      data-test="runtime-seats"
+                    >
+                      {{ t('runtimeSeats.manage') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      v-if="canManage"
+                      command="evacuate"
+                      :disabled="!boundBots(row)"
+                      data-test="evacuate-runtime"
+                    >
+                      {{ t('autoSwitch.evacuate.action') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      command="drain"
+                      divided
+                      data-test="drain-runtime"
+                    >
+                      {{ row.draining ? t('runtimeNodes.resume') : t('runtimeNodes.drain') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      command="toggle"
+                      data-test="toggle-runtime"
+                    >
+                      {{ row.is_active ? t('runtimeNodes.disableTitle') : t('runtimeNodes.enable') }}
+                    </el-dropdown-item>
+                    <el-dropdown-item
+                      command="delete"
+                      class="danger-item"
+                      data-test="delete-runtime"
+                    >
+                      {{ t('common.delete') }}
+                    </el-dropdown-item>
+                  </el-dropdown-menu>
+                </template>
+              </el-dropdown>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+    </template>
+    <RuntimeBotsDialog
+      v-if="botsTarget"
+      :visible="!!botsTarget"
+      :relay-ids="botsTarget.relayIds"
+      :title="botsTarget.title"
+      @update:visible="botsTarget = $event ? botsTarget : null"
+    />
     <RuntimeSeatsDialog
       v-if="seatNode"
       :node="seatNode"
       :visible="!!seatNode"
       @update:visible="seatNodeId = $event ? seatNodeId : ''"
+      @changed="refresh(true)"
+    />
+    <WorkspaceUsageDialog
+      v-if="usageOpen"
+      v-model:visible="usageOpen"
+    />
+    <RuntimeRebalanceDialog
+      v-if="rebalanceOpen"
+      v-model:visible="rebalanceOpen"
       @changed="refresh(true)"
     />
     <RuntimeEvacuateDialog
@@ -927,15 +1037,23 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
     </el-dialog>
   </div>
 </template>
+<style>
+.el-dropdown-menu__item.danger-item:not(.is-disabled) { color: var(--el-color-danger); }
+</style>
 <style scoped>
 .page-header { display: flex; align-items: center; justify-content: space-between; gap: 16px; margin-bottom: 20px; }
 .page-header h2 { margin: 0 0 8px; }
+/* 账号摘要放在标签栏右侧、与标签同一行；窄屏时挪到标签上方。 */
+.tabs-bar { position: relative; }
+.tabs-stats { position: absolute; top: 0; right: 0; height: 40px; z-index: 2; }
+@media (max-width: 1100px) { .tabs-stats { position: static; height: auto; margin-bottom: 8px; } }
+.header-actions { display: flex; gap: 8px; flex-shrink: 0; }
 .toolbar { display: flex; gap: 12px; margin: 12px 0 20px; max-width: 520px; }
-.visibility-tag { margin-left: 6px; }
 .muted, small { color: var(--el-text-color-secondary); font-size: 12px; }
-.auth-failed { color: var(--el-color-danger); display: inline-flex; align-items: center; gap: 4px; }
-.auth-fail-mark { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--el-color-danger); font-size: 15px; line-height: 1; cursor: help; border-radius: 50%; }
-.auth-fail-mark:hover, .auth-fail-mark:focus-visible { color: var(--el-color-danger-light-3); outline: none; box-shadow: 0 0 0 3px var(--el-color-danger-light-8); }
+/* 登录失效只做弱提示：灰字加小图标，悬停图标看原因；页面主角是额度。 */
+.auth-failed { color: var(--el-text-color-secondary); display: inline-flex; align-items: center; gap: 4px; }
+.auth-fail-mark { display: inline-flex; align-items: center; justify-content: center; padding: 0; border: 0; background: none; color: var(--el-text-color-placeholder); font-size: 13px; line-height: 1; cursor: help; border-radius: 50%; }
+.auth-fail-mark:hover, .auth-fail-mark:focus-visible { color: var(--el-color-warning); outline: none; }
 .auth-fail-panel { display: flex; flex-direction: column; gap: 8px; margin: -12px; padding: 12px 14px; border-top: 3px solid var(--el-color-danger); border-radius: 4px; }
 .auth-fail-head { display: flex; align-items: center; gap: 6px; }
 .auth-fail-icon { color: var(--el-color-danger); font-size: 16px; }
@@ -943,13 +1061,16 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .auth-fail-label { color: var(--el-text-color-secondary); font-size: 12px; }
 .auth-fail-reason { margin: 0; max-height: 220px; overflow: auto; padding: 8px 10px; border-radius: 4px; background: var(--el-color-danger-light-9); color: var(--el-text-color-primary); font-family: var(--el-font-family); font-size: 12px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .auth-fail-time { color: var(--el-text-color-placeholder); font-size: 12px; }
-.provider-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
-.provider-account { max-width: 100%; overflow-wrap: anywhere; }
-.provider-quota { width: 100%; margin-top: 4px; padding-top: 4px; border-top: 1px dashed var(--el-border-color-lighter); }
+/* 每行最多两行：长内容单行截断，悬停看全。 */
+.node-table :deep(.el-table__cell) { padding: 6px 0; vertical-align: middle; }
+.one-line { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; min-width: 0; line-height: 1.6; }
+.one-line .el-tag { flex-shrink: 0; }
+.ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.state-ok::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 6px; border-radius: 50%; background: var(--el-color-success); vertical-align: middle; }
+.state-paused::before { background: var(--el-color-danger); }
+.upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
-.row-actions { display: flex; flex-wrap: nowrap; align-items: center; gap: 4px; white-space: nowrap; }
-.row-actions .el-button + .el-button { margin-left: 0; }
 .node-detail { padding: 10px 28px 24px; }
 .git-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 1em 0; }
 .git-hosts .el-tag { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }

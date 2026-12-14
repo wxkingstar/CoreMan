@@ -96,6 +96,7 @@ class Model:
         self.fix_works = True
         self.tidy_works = True
         self.tidy_drops = ""
+        self.recheck_drops = ""
         self.purge_works = True
         self.skip_ids: set[int] = set()
         self.fail_with: Exception | None = None
@@ -145,6 +146,14 @@ class Model:
                     f"- [{page}]({page.removeprefix('docs/')})" for page in pages
                 )
             return "完成"
+        if system_prompt == wiki.RECHECK_PROMPT:
+            if self.recheck_drops:
+                files["docs/roles.md"] = "\n".join(
+                    line
+                    for line in files["docs/roles.md"].splitlines()
+                    if self.recheck_drops not in line
+                )
+            return "<摘要>给 docs/roles.md 标了待确认</摘要>"
         if system_prompt == wiki.PURGE_PROMPT:
             gone = set(re.findall(r"K-\d+", content))
             if self.purge_works:
@@ -154,6 +163,9 @@ class Model:
                         for line in text.splitlines()
                         if not gone & set(re.findall(r"K-\d+", line))
                     )
+                # 旧日志里留着清除记录（以前的提示要求写），核对不能把它当残留。
+                log = files.get("docs/log.md", "# 编译日志")
+                files["docs/log.md"] = f"{log}\n- 清除 {'、'.join(sorted(gone))}"
             return "完成"
         if system_prompt == wiki.FIX_PROMPT:
             if self.fix_works:
@@ -381,6 +393,9 @@ async def test_run_extracts_filters_compiles_and_records(db_engine: AsyncEngine,
         run = (await session.execute(select(KnowledgeRun))).scalar_one()
     assert run.status == "ok" and run.batches == 4 and run.compiled == 6
     assert run.summary == "改了 docs/roles.md" and run.finished_at is not None
+    # 各阶段耗时记进运行详情；编译跑了两段，合成一项。
+    assert set(run.detail["timings"]) == {"collect", "cleanup", "extract", "compile", "tidy"}
+    assert all(seconds >= 0 for seconds in run.detail["timings"].values())
     assert (await store.get(runner.STATE_KEY))["status"] == "ok"
 
     # 什么都没变：第二次不再调用模型。
@@ -403,6 +418,79 @@ async def test_changed_document_only_sends_the_new_section(db_engine: AsyncEngin
     (call,) = model.of(extract.SYSTEM_PROMPT)
     assert "发布走发布流程" in call["content"] and "负责订单查询和退款" not in call["content"]
     assert report["compiled"] == 1
+
+
+async def test_architecture_doc_is_read_right_after_agents_md(
+    db_engine: AsyncEngine, model
+) -> None:
+    store = await seed(db_engine)
+    model.node.files[ALPHA_DIR][rules_backup.ARCH_DRAFT] = "# 架构现状\n订单同步走推送加拉取。\n"
+
+    await runner.run(make_session_factory(db_engine), store, NOW)
+
+    (rules_call,) = [
+        call
+        for call in model.of(extract.SYSTEM_PROMPT)
+        if "规则文档" in call["content"].split("\n")[0]
+    ]
+    text = rules_call["content"]
+    assert "推送加拉取" in text
+    assert text.index("【文件 AGENTS.md】") < text.index(f"【文件 {rules_backup.ARCH_DOC}】")
+    assert text.index(f"【文件 {rules_backup.ARCH_DOC}】") < text.index("【文件 docs/refund.md】")
+
+
+async def test_changed_architecture_doc_gets_the_wiki_rechecked_once(
+    db_engine: AsyncEngine, model, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    doc = "# 架构现状\n最后核对：2026-11-27\n订单同步走推送加拉取。\n"
+    model.node.files[ALPHA_DIR][rules_backup.ARCH_DRAFT] = doc
+
+    # 到了一次的上限：留到下次。
+    limit = wiki.RECHECK_PER_RUN
+    monkeypatch.setattr(wiki, "RECHECK_PER_RUN", 0)
+    first = await runner.run(factory, store, NOW)
+    assert model.of(wiki.RECHECK_PROMPT) == [] and first["rechecked"] == []
+    monkeypatch.setattr(wiki, "RECHECK_PER_RUN", limit)
+
+    model.calls.clear()
+    report = await runner.run(factory, store, NOW + timedelta(days=1))
+    (call,) = model.of(wiki.RECHECK_PROMPT)
+    assert call["dir"] == LEAD_DIR
+    assert "AI 员工「订单助手」" in call["content"] and "推送加拉取" in call["content"]
+    assert report["rechecked"] == ["alpha"] and report["status"] == "ok"
+    assert "按「订单助手」的架构现状复核" in report["summary"]
+    assert report["timings"].get("recheck") is not None
+
+    # 文档没变：不再复核。
+    model.calls.clear()
+    await runner.run(factory, store, NOW + timedelta(days=2))
+    assert model.of(wiki.RECHECK_PROMPT) == []
+
+    # 文档变了：再复核一次。
+    model.node.files[ALPHA_DIR][rules_backup.ARCH_DRAFT] = doc + "退款走原路退回。\n"
+    model.calls.clear()
+    await runner.run(factory, store, NOW + timedelta(days=3))
+    assert len(model.of(wiki.RECHECK_PROMPT)) == 1
+
+    # 复核规则改版：文档没变也按新规则再做一次。
+    monkeypatch.setattr(wiki, "RECHECK_RULES", wiki.RECHECK_RULES + "-next")
+    model.calls.clear()
+    await runner.run(factory, store, NOW + timedelta(days=4))
+    assert len(model.of(wiki.RECHECK_PROMPT)) == 1
+
+
+async def test_recheck_that_loses_a_citation_needs_review(db_engine: AsyncEngine, model) -> None:
+    store = await seed(db_engine)
+    factory = make_session_factory(db_engine)
+    model.node.files[ALPHA_DIR][rules_backup.ARCH_DRAFT] = "# 架构现状\n订单同步走推送加拉取。\n"
+    model.recheck_drops = "（名录，K-"
+
+    report = await runner.run(factory, store, NOW)
+
+    (lost,) = [item for item in await items(db_engine) if item.source_ref == "roster"]
+    assert report["status"] == "needs_review" and report["lost"] == [lost.id]
 
 
 async def test_preview_reads_sources_but_calls_no_model(db_engine: AsyncEngine, model) -> None:

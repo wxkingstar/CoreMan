@@ -20,7 +20,6 @@ import { formatClock } from '@/utils/format'
 const props = defineProps<{ detail: WorkTaskDetail }>()
 const emit = defineEmits<{
   answered: [code: string, detail: WorkTaskDetail]; start: []
-  followup: [index: number, body: { done?: boolean; as_task?: boolean }]
 }>()
 const { t } = useI18n()
 const router = useRouter()
@@ -39,11 +38,7 @@ const stateType = computed(() => {
   if (state === 'cancelled' || state === 'shadow' || state === 'todo') return 'info'
   return 'primary'
 })
-const stateText = computed(() => {
-  const left = view.value.followups.filter(item => !item.done).length
-  if (view.value.state === 'done' && left) return t('workTasks.overview.doneWithFollowups', { n: left })
-  return t(`workTasks.overview.states.${view.value.state}`)
-})
+const stateText = computed(() => t(`workTasks.overview.states.${view.value.state}`))
 /**
  * 「现在」那句话什么时候还要：办完的看结果，有问题的看下面的问题，在等子任务的看「正在做」，
  * 这些时候它只是重复；其余（谁在处理、等谁验收、还没开工怎么叫）照旧写出来。
@@ -65,6 +60,19 @@ const segments = computed(() => [
   ...view.value.doing.map(step => (step.kind === 'waiting_human' ? 'waiting' : 'doing')),
   ...view.value.plan.map(() => 'todo'),
 ])
+/** 步数多时一步一格挤不下（格子加间隔会撑出去压住右边的计数），同类相邻的合成一段、按步数占宽。 */
+const DENSE_STEPS = 24
+const bars = computed(() => {
+  const list = segments.value
+  if (list.length <= DENSE_STEPS) return list.map(kind => ({ kind, n: 1 }))
+  const runs: { kind: string; n: number }[] = []
+  for (const kind of list) {
+    const last = runs[runs.length - 1]
+    if (last && last.kind === kind) last.n += 1
+    else runs.push({ kind, n: 1 })
+  }
+  return runs
+})
 const segmentsLabel = computed(() => t('workTasks.overview.segments', {
   done: view.value.steps_done, doing: view.value.doing.length, todo: view.value.plan.length,
 }))
@@ -156,10 +164,11 @@ async function copyDrive(): Promise<void> {
           :aria-label="segmentsLabel"
           :title="segmentsLabel"
         ><span
-          v-for="(kind, index) in segments"
+          v-for="(bar, index) in bars"
           :key="index"
           class="segment"
-          :class="kind"
+          :class="bar.kind"
+          :style="bar.n > 1 ? { flexGrow: bar.n } : undefined"
         /></span>
         <span
           class="count"
@@ -206,6 +215,18 @@ async function copyDrive(): Promise<void> {
           @click="copyDrive"
         >
           {{ t('workTasks.copyDrive') }}
+        </el-button>
+      </span>
+      <span
+        v-else-if="detail.can_wake"
+        class="drive-actions"
+      >
+        <el-button
+          size="small"
+          data-test="wake-task"
+          @click="emit('start')"
+        >
+          {{ t('workTasks.wake') }}
         </el-button>
       </span>
     </div>
@@ -295,64 +316,36 @@ async function copyDrive(): Promise<void> {
       </div>
     </div>
 
-    <!-- 一张清单：三列对齐（编号、内容、时间），还要人处理的、正在做的、接下来的、已完成的依次往下排。 -->
+    <!-- 一张清单：三列对齐（编号、内容、时间），交付后的安排、正在做的、接下来的、已完成的依次往下排。 -->
     <div
-      v-if="view.followups.length || view.doing.length || view.plan.length || view.decisions.length || view.done.length"
+      v-if="view.aftercare.length || view.doing.length || view.plan.length || view.decisions.length || view.done.length"
       class="ledger"
     >
       <section
-        v-if="view.followups.length"
+        v-if="view.aftercare.length"
         class="group"
-        data-test="overview-followups"
+        data-test="overview-aftercare"
       >
-        <h4
-          class="label"
-          :class="{ attention: view.followups.some(item => !item.done) }"
-        >
-          {{ t('workTasks.overview.followups') }}<span class="n">{{ view.followups.filter(item => !item.done).length }} / {{ view.followups.length }}</span>
+        <h4 class="label">
+          {{ t('workTasks.overview.aftercare') }}<span class="n">{{ view.aftercare.length }}</span>
         </h4>
         <ul>
           <li
-            v-for="item in view.followups"
-            :key="item.index"
+            v-for="(item, i) in view.aftercare"
+            :key="i"
             class="row plain"
-            :class="{ ticked: item.done }"
-            data-test="overview-followup"
+            data-test="overview-aftercare-item"
           >
-            <span class="c-code"><button
-              type="button"
-              class="box tick"
-              :class="{ attention: !item.done, on: item.done }"
-              :aria-pressed="item.done"
-              :aria-label="item.text"
-              data-test="followup-tick"
-              @click="emit('followup', item.index, { done: !item.done })"
+            <span class="c-code"><WorkTaskCode
+              v-if="item.code"
+              :code="item.code"
+              :status="detail.linked[item.code]?.status || item.status"
+              :title="detail.linked[item.code]?.title"
             /></span>
             <div class="c-main">
-              <span class="followup-text">{{ item.text }}</span>
-              <div
-                v-if="item.done"
-                class="note"
-              >
-                <span v-if="item.task">{{ t('workTasks.overview.turnedInto') }} <WorkTaskCode
-                  :code="item.task"
-                  :status="detail.linked[item.task]?.status"
-                  :title="detail.linked[item.task]?.title"
-                /></span>
-                <span v-else>{{ t('workTasks.overview.doneBy', { name: item.by }) }}</span>
-                <span v-if="item.at">{{ formatClock(item.at, now) }}</span>
-              </div>
+              <span class="aftercare-kind">{{ t(`workTasks.overview.aftercareKinds.${item.kind}`) }}</span>
+              <span>{{ item.to_name }}：{{ item.text }}</span>
             </div>
-            <el-button
-              v-if="!item.done"
-              class="c-side"
-              link
-              size="small"
-              data-test="followup-task"
-              @click="emit('followup', item.index, { as_task: true })"
-            >
-              {{ t('workTasks.overview.asTask') }}
-            </el-button>
           </li>
         </ul>
       </section>
@@ -573,7 +566,7 @@ async function copyDrive(): Promise<void> {
 .sub, .count, .note, .c-side, .who { color: var(--el-text-color-secondary); font-size: 13px; }
 
 .headline { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 12px; }
-.segments { display: flex; gap: 3px; flex: 1 1 120px; max-width: 260px; }
+.segments { display: flex; gap: 3px; flex: 1 1 120px; min-width: 0; max-width: 260px; overflow: hidden; }
 .segment { flex: 1 1 0; min-width: 2px; height: 8px; border-radius: 2px; background: var(--el-border-color); }
 .segment.done { background: var(--el-color-primary); }
 .segment.doing { background: var(--el-color-primary-light-5); }
@@ -647,7 +640,7 @@ async function copyDrive(): Promise<void> {
   content: ''; position: absolute; left: 4px; top: 1px; width: 4px; height: 8px;
   border: solid var(--el-bg-color); border-width: 0 2px 2px 0; transform: rotate(45deg);
 }
-.row.ticked .followup-text { color: var(--el-text-color-secondary); text-decoration: line-through; }
+.aftercare-kind { margin-right: 6px; color: var(--el-text-color-secondary); }
 .narrow-only { display: none; }
 
 @media (max-width: 640px) {

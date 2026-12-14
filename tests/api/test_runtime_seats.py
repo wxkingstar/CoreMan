@@ -678,3 +678,61 @@ async def test_token_seat_state_is_stored(client, db_session, monkeypatch):
     assert done.status_code == 200, done.text
     seat = done.json()["data"]["seats"][0]
     assert seat["auth"] == "token" and seat["token_expires_at"] == 1830000000
+
+
+async def test_pausing_the_current_seat_moves_bots_and_blocks_new_ones(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    node.capabilities = {
+        **node.capabilities,
+        "claude": {**node.capabilities["claude"], "seats": seats()},
+    }
+    await db_session.commit()
+    moves = []
+    monkeypatch.setattr(
+        runtime_seats.auto_switch_act,
+        "start_move_off_paused",
+        lambda *args, relay_id: moves.append(relay_id),
+    )
+
+    # 备用席位暂停：只记下，不换人。
+    paused = await client.post(f"{base(node)}/{SEAT}/pause")
+    assert paused.status_code == 200, paused.text
+    assert [s["paused"] for s in paused.json()["data"]["seats"]] == [False, True]
+    assert paused.json()["data"]["moving"] is False and moves == []
+    # 暂停的席位不能切成当前席位。
+    refused = await client.post(f"{base(node)}/{SEAT}/activate")
+    assert refused.status_code == 409
+
+    current = await client.post(f"{base(node)}/default/pause")
+    assert current.status_code == 200, current.text
+    assert moves == [relay.id]
+    await db_session.refresh(relay)
+    assert relay.paused_seats == [SEAT, "default"]
+    listed = await client.get("/api/admin/runtime-nodes")
+    (row,) = [n for n in listed.json()["data"] if n["id"] == str(node.id)]
+    assert [s["paused"] for s in row["capabilities"]["claude"]["seats"]] == [True, True]
+    (backend,) = [b for b in row["backends"] if b["model_provider"] == "claude"]
+    assert backend["unavailable_reason"] == "seat_paused"
+
+    resumed = await client.post(f"{base(node)}/default/resume")
+    assert resumed.status_code == 200, resumed.text
+    await db_session.refresh(relay)
+    assert relay.paused_seats == [SEAT]
+    missing = await client.post(f"{base(node)}/ffffffffffff/pause")
+    assert missing.status_code == 404
+    actions = (
+        await db_session.scalars(
+            select(AuditLog.action)
+            .where(AuditLog.action.like("runtime.seat_%"))
+            .order_by(AuditLog.id)
+        )
+    ).all()
+    assert actions == ["runtime.seat_pause", "runtime.seat_pause", "runtime.seat_resume"]
+
+
+async def test_members_cannot_pause_seats(client, db_session):
+    node, _ = await prepare(client, db_session, role="member")
+    denied = await client.post(f"{base(node)}/default/pause")
+    assert denied.status_code == 403

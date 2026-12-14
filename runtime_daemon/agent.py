@@ -34,6 +34,8 @@ from .workspace import as_text, cached_digest, digest, read_small, repair_skills
 
 MAX_BODY = 4 * 1024 * 1024
 MAX_MEMORY = 256 * 1024
+# 工作目录占用的测量间隔（见 usage.py）。
+USAGE_INTERVAL = 6 * 3600
 # Claude 健康检查间隔；对话在这段时间内已带回额度时跳过本次检查。
 CLAUDE_CHECK_INTERVAL = 15 * 60
 # 换机带走的会话文件：单个会话的对话记录、子代理与附件，总量与个数都有上限。超限的那个会话
@@ -249,6 +251,7 @@ class Agent:
         self.background: set[str] = set()
         self.background_lock = threading.Lock()
         self.mcp_logins = None
+        self.mcp_exports = None
         self._claude_quota_cursor: tuple[int | None, str | None] | None = None
         self.http = requests.Session()
         self.http.trust_env = False
@@ -497,18 +500,20 @@ class Agent:
 
     def opencode_export(self, sid: str, dest: Path | None = None, timeout: float = 120) -> bool:
         """把 relay 会话绑定的 OpenCode 会话导出到 <会话>/opencode_import.json；目标节点的驱动
-        下一轮续聊前导入（实测 opencode import 保留会话 ID，已有同 ID 会话时合并不丢消息）。
+        下一轮续聊前导入（实测 opencode import 保留会话 ID；1.x 已有同 ID 会话时合并不丢消息，
+        2.x 跳过，驱动先删本机旧副本再导入）。
 
         给了 dest 就导出到那里：会话状态镜像用，不落在驱动的会话目录里，免得驱动下一轮白导入一次。
         """
         session = self.opencode_session(sid)
         if session is None or self.sessions_dir is None:
             return False
-        from .seats import cli_env
+        from .seats import cli_env, opencode_command, opencode_generation
 
+        command = ["session", "export"] if opencode_generation() >= 2 else ["export"]
         try:
             result = subprocess.run(
-                ["opencode", "export", session],
+                opencode_command(*command, session),
                 cwd=self.home,
                 env=cli_env(dict(os.environ)),
                 stdin=subprocess.DEVNULL,
@@ -995,6 +1000,8 @@ class Agent:
             name, config = data.get("skill_name"), data.get("mcp_config")
             # 需要 OAuth 的服务按 AI 员工取名：CLI 的令牌按服务名存放，同节点的员工各用各的授权。
             server = data.get("server_name", name)
+            # 平台统一授权（账号池）的技能由平台每轮挂载代理，工作目录里不留直连的这一项。
+            remove = data.get("mcp_remove") is True
             if (
                 not isinstance(name, str)
                 or not isinstance(server, str)
@@ -1002,7 +1009,7 @@ class Agent:
                     re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,99}", value)
                     for value in (name, server)
                 )
-                or not isinstance(config, dict)
+                or not (remove or isinstance(config, dict))
             ):
                 raise OperationError("MCP 配置不合法")
             target = path / ".mcp.json"
@@ -1018,9 +1025,12 @@ class Agent:
                     raise OperationError("MCP 配置无法读取")
                 current = json.loads(as_text(raw))
             servers = current.setdefault("mcpServers", {})
-            if server != name:
+            if server != name or remove:
                 servers.pop(name, None)
-            servers[server] = config
+            if remove:
+                servers.pop(server, None)
+            else:
+                servers[server] = config
             atomic_write(target, json.dumps(current, ensure_ascii=False, indent=2))
         else:
             # 技能来源由技能管理员在 CoreMan 目录登记，不再受节点 Git 主机白名单限制；
@@ -1122,6 +1132,24 @@ class Agent:
             )
         return logins.logout(path, name)
 
+    def mcp_pool_supported(self) -> bool:
+        from .mcp_oauth import export_supported
+
+        return export_supported()
+
+    def mcp_pool_login(self, kind: str, data: dict) -> dict:
+        """替平台的 MCP 账号池登录一个账号（见 mcp_oauth.MCPExports），不占实例锁。"""
+        from .mcp_oauth import MCPExports
+
+        with self.background_lock:
+            if self.mcp_exports is None:
+                env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+                self.mcp_exports = MCPExports(env)
+            exports = self.mcp_exports
+        if kind == "mcp-pool-login-start":
+            return exports.start(str(data.get("url", "")))
+        return exports.complete(str(data.get("session_id", "")), str(data.get("callback_url", "")))
+
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位管理；由运行时守护进程实现。"""
         raise OperationError("当前环境不支持席位管理")
@@ -1161,12 +1189,164 @@ class Agent:
         """开发模式的仓库：拉取主干、快进主检出、清理闲置 worktree；一个目录失败不影响其它。"""
         from . import worktree
 
-        for directory in self.assigned_workspaces():
+        assigned = self.assigned_workspaces()
+        for directory in assigned:
             try:
                 worktree.refresh(self.workspace(directory))
             except OperationError as exc:
                 event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
+        self.clean_stale_worktrees(assigned)
+        self.tidy_workspaces(assigned)
+
+    def tidy_workspaces(self, assigned: list[str]) -> None:
+        """本实例在用的员工目录做定期清理（见 housekeeping）。会删整个临时克隆、挪走 tmp/ 里的
+        旧文件，所以拿不到工作目录操作锁（换机导出、导入正在进行）或增量同步写到一半时跳过。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import housekeeping
+        from .workspace import marker_data
+
+        for directory in assigned:
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            if path.is_symlink() or not path.is_dir():
+                continue
+            closed = self.closed_tasks(sorted({n for _, n in housekeeping.task_dirs(path)}))
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                if not marker_data(path).get("syncing"):
+                    housekeeping.tidy(path, closed=closed)
+            except (OperationError, OSError) as exc:
+                event = {"event": "workspace_cleanup_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+            finally:
+                self.lock.release()
+
+    def closed_tasks(self, numbers: list[int]) -> dict[int, float]:
+        """这些任务号里已经关闭（完成或取消）的任务和关闭时间。问不到（平台版本较旧没有这个接口、
+        网络不通、回答不对）时当作都没关闭：任务目录照普通临时位置的规矩清。"""
+        closed: dict[int, float] = {}
+        try:
+            for start in range(0, len(numbers), 500):
+                data = self.report(
+                    "workspaces/closed-tasks", {"numbers": numbers[start : start + 500]}
+                )
+                for number, stamp in data["data"]["closed"].items():
+                    closed[int(number)] = float(stamp)
+        except (OperationError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return {}
+        return closed
+
+    def archive_deliverables(self) -> None:
+        """把员工目录里旧的交付物转存到平台对象存储（见 archive）。平台没启用时一天后再问。"""
+        if getattr(self, "assistant_only", False):
+            return
+        if time.time() < getattr(self, "archive_disabled_until", 0):
+            return
+        from . import archive
+        from .workspace import marker_data
+
+        try:
+            assigned = self.assigned_workspaces()
+        except (OperationError, OSError, ValueError):
+            return
+        budget = archive.Round()
+        for directory in assigned:
+            if budget.over():
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            if path.is_symlink() or not path.is_dir() or marker_data(path).get("syncing"):
+                continue
+            try:
+                archive.run(self, path, directory, budget)
+            except archive.Disabled:
+                self.archive_disabled_until = time.time() + archive.DISABLED_SECONDS
+                return
+            except (OperationError, OSError) as exc:
+                event = {"event": "deliverable_archive_failed", "error": type(exc).__name__}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    def clean_node(self) -> None:
+        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录。同一台节点上
+        几个实例里只有一个会真的做。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import nodecache
+
+        nodecache.run(
+            self.home, self.root, self.home / ".claude" / "projects", self.codex_sessions_dir()
+        )
+
+    def report_usage(self) -> None:
+        """量本实例各员工工作目录的占用、找出换走之后留下的旧副本，报给平台（见 usage）。平台版本
+        较旧没有这个接口时上报失败，下一轮再试。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import usage
+
+        try:
+            assigned = self.assigned_workspaces()
+        except (OperationError, OSError, ValueError):
+            return
+        items, current = [], set()
+        for directory in assigned:
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            current.add(path)
+            if path.is_symlink() or not path.is_dir():
+                continue
+            items.append({"working_dir": directory, **usage.measure(path)})
+        try:
+            for start in range(0, len(items), usage.REPORT_BATCH):
+                self.report(
+                    "workspaces/usage", {"workspaces": items[start : start + usage.REPORT_BATCH]}
+                )
+            self.report("workspaces/usage", {"strays": usage.strays(self.root, current)})
+        except (OperationError, OSError, ValueError) as exc:
+            event = {"event": "workspace_usage_report_failed", "error": type(exc).__name__}
+            print(json.dumps(event, ensure_ascii=False), flush=True)
+
+    def clean_stale_worktrees(self, assigned: list[str]) -> None:
+        """员工换走后旧目录原样留在本节点（换回来时当增量同步的基准），不再分配给本实例就没人清理，
+        worktree 里装的依赖会一直占着盘。工作目录根下带员工标记、又不在本实例分配里的目录，删闲置
+        worktree 里被忽略的目录；目录本身和 worktree 都不动。增量同步写到一半的、正在做工作目录
+        操作的（拿不到操作锁）都跳过，下一轮再说。"""
+        if getattr(self, "assistant_only", False):
+            return
+        from . import worktree
+        from .workspace import marker_data
+
+        current = set()
+        for directory in assigned:
+            try:
+                current.add(self.workspace(directory))
+            except OperationError:
+                pass
+        try:
+            entries = sorted(self.root.iterdir())
+        except OSError:
+            return
+        for path in entries:
+            if path in current or path.is_symlink() or not path.is_dir():
+                continue
+            if not marker_data(path).get("bot_id"):
+                continue
+            if not self.lock.acquire(blocking=False):
+                return
+            try:
+                if not marker_data(path).get("syncing"):
+                    worktree.clean_idle(path)
+            finally:
+                self.lock.release()
 
     def health_check(self) -> None:
         """探测 AI 接口并上报；由运行时守护进程经本机 socket 实现。"""
@@ -1177,9 +1357,11 @@ class Agent:
         raise OperationError("当前环境不支持 Claude 额度采集")
 
     def probe_rate_limits(self) -> None:
-        read_limits = {"codex": self.codex_limits, "antigravity": self.antigravity_limits}.get(
-            self.provider, self.claude_limits
-        )
+        read_limits = {
+            "codex": self.codex_limits,
+            "antigravity": self.antigravity_limits,
+            "opencode": self.opencode_limits,
+        }.get(self.provider, self.claude_limits)
         self._probe_rate_limits({}, read_limits)
 
     def _probe_rate_limits(
@@ -1196,15 +1378,6 @@ class Agent:
             self.report("relay/rate-limits", {"rate_limits": {**context, **limits}})
             return True
 
-        if self.provider == "opencode":
-            publish(
-                {
-                    "source": "probe",
-                    "read_status": "unsupported",
-                    "error_code": "provider_quota_not_integrated",
-                }
-            )
-            return
         try:
             limits = read_limits()
         except OperationError:
@@ -1215,7 +1388,7 @@ class Agent:
             return
         if not isinstance(limits, dict):
             raise OperationError("额度数据格式不正确")
-        if self.provider in ("codex", "antigravity"):
+        if self.provider in ("codex", "antigravity", "opencode"):
             publish({**limits, "source": "probe"})
             return
         cursor = (generation, limits.get("observed_at"))
@@ -1237,6 +1410,12 @@ class Agent:
         """空闲兜底检查顺带读取额度；调度器用真实会话观测时间决定是否跳过。"""
         self.health_check()
         self.probe_rate_limits()
+
+    def opencode_limits(self, env: dict[str, str] | None = None) -> dict:
+        """OpenCode Go 的额度：用席位的 API Key 问官方用量接口（见 opencode_usage）。"""
+        from .opencode_usage import opencode_go_limits
+
+        return opencode_go_limits(dict(os.environ if env is None else env))
 
     def antigravity_limits(self) -> dict:
         login, data = antigravity_usage(max_age=60)
@@ -1471,10 +1650,17 @@ class Agent:
             last_quota, last_memory, last_claude = -math.inf, -math.inf, -math.inf
             last_health = ""
             last_worktrees = -math.inf
+            last_archive = -math.inf
+            last_node = -math.inf
+            # 占用测量要把每个工作目录走一遍：启动 10 分钟后才做第一次，之后每 6 小时一次。
+            last_usage = time.monotonic() - USAGE_INTERVAL + 600
             while not self.stop.is_set():
                 now = time.monotonic()
                 # Claude 的额度由 check_claude 随健康检查上报。
-                if self.provider in ("codex", "antigravity") and now - last_quota >= 3600:
+                if (
+                    self.provider in ("codex", "antigravity", "opencode")
+                    and now - last_quota >= 3600
+                ):
                     self.start_background("probe-rate-limits", self.probe_rate_limits)
                     last_quota = now
                 if (
@@ -1489,6 +1675,15 @@ class Agent:
                 if self.workspace_jobs and now - last_worktrees >= 1800:
                     self.start_background("refresh-worktrees", self.refresh_worktrees)
                     last_worktrees = now
+                if self.workspace_jobs and now - last_archive >= 3600:
+                    self.start_background("archive-deliverables", self.archive_deliverables)
+                    last_archive = now
+                if self.workspace_jobs and now - last_node >= 3600:
+                    self.start_background("node-cleanup", self.clean_node)
+                    last_node = now
+                if self.workspace_jobs and now - last_usage >= USAGE_INTERVAL:
+                    self.start_background("workspace-usage", self.report_usage)
+                    last_usage = now
                 recent_model = getattr(self, "last_model_check", 0)
                 if self.provider == "claude" and (
                     now - last_claude >= CLAUDE_CHECK_INTERVAL
@@ -1545,6 +1740,11 @@ class Agent:
                 "session_transfer_opencode": 1 if self.provider == "opencode" else 0,
                 # 换机前可探测两台节点是否共用同一个工作目录（共享盘），是就不复制文件。
                 "workspace_probe": 1,
+                # 员工换走之后留下的旧副本可按平台的登记瘦身、删除（workspace-retire）。
+                "workspace_retire": 0 if getattr(self, "assistant_only", False) else 1,
+                # 换机时会话 worktree 没提交的改动存成提交随 .git 走，目标用到时放回：增量同步可以
+                # 把有改动的 worktree 也只带 .git（平台传 worktree_uncommitted）。
+                "worktree_uncommitted": 1,
                 # 换机可只传有变化的文件（workspace-delta、workspace-skills）：目标留着上次的副本
                 # 当基准。
                 "workspace_delta": 1 if delta.SUPPORTED and self.delta_sync is True else 0,
@@ -1570,6 +1770,8 @@ class Agent:
                 ),
                 # Antigravity 的 MCP 授权只能在 CLI 的交互面板里做，管理台发起不了。
                 "mcp_oauth": 0 if self.provider == "antigravity" else 1,
+                # 能替平台的 MCP 账号池授权（Linux 上的 Claude Code，令牌交回平台）。
+                "mcp_pool_login": 1 if self.mcp_pool_supported() else 0,
                 # 记忆放在工作目录的 .coreman-memory/，Claude 与 Codex 共用。
                 "memory_layout": 2,
                 # 能按会话删掉一次性回合留下的对话记录（知识库的抽取回合用）。
@@ -1607,6 +1809,8 @@ class Agent:
             return self.report_memory(data.get("working_dir"))
         if kind in {"mcp-login-start", "mcp-login-complete", "mcp-logout"}:
             return self.mcp_login(kind, data)
+        if kind in {"mcp-pool-login-start", "mcp-pool-login-complete"}:
+            return self.mcp_pool_login(kind, data)
         if kind == SEAT_QUOTA_PROBE:
             return self.seat_quota_probe(data)
         if kind in SEAT_OPERATIONS:

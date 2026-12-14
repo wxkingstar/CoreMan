@@ -15,7 +15,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, execute, progress
+from coreman.core.work_tasks import cards, cascade, execute, progress
 from coreman.core.work_tasks.service import PLAN_BRIEF_PREFIX, WorkTaskError, add_event, name_of
 
 DETAIL_LIMIT = 6000
@@ -42,6 +42,12 @@ async def settle(
     actor_id: uuid.UUID | None,
     base_url: str,
 ) -> None:
+    if row.status in cascade.CLOSED and before_status not in cascade.CLOSED:
+        # 这件刚结束：下面还开着的子任务一并取消，不再挂在人的待办里、不再催。
+        actor_type, actor = cascade.actor(actor_id)
+        await cascade.close_descendants(
+            session, row, actor_type=actor_type, actor_id=actor, base_url=base_url
+        )
     await cards.sync(
         session,
         row,
@@ -92,11 +98,18 @@ async def _child_result(session: AsyncSession, child: WorkTask) -> str:
         select(WorkTaskEvent)
         .where(
             WorkTaskEvent.work_task_id == child.id,
-            WorkTaskEvent.kind.in_(("answer", "done", "delivered", "submitted", "failed")),
+            # ship：合并卡、发布卡点了同意后平台合并、发布的结果（见 ship）。
+            # need_confirm：停下等确认的那一轮也带回复，不然交回的是更早一轮的旧细节。
+            WorkTaskEvent.kind.in_(
+                ("answer", "done", "delivered", "submitted", "failed", "need_confirm", "ship")
+            ),
         )
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
+    if last is not None and last.kind == "answer" and (last.agent_detail or {}).get("items_text"):
+        # 逐条答复：每条选了什么、备注，排成一条一行，不用从 JSON 里拆。
+        lines.append("逐条答复：\n" + str(last.agent_detail["items_text"]))
     if last is not None and last.agent_detail:
         detail = json.dumps(last.agent_detail, ensure_ascii=False)[:DETAIL_LIMIT]
         lines.append(f"细节（{last.kind}）：{detail}")

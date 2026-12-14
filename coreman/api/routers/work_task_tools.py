@@ -25,6 +25,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskAttachment,
 )
+from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import agent_tools, attachments, group_create, group_manage, tools
 
 router = APIRouter(tags=["work-tasks"])
@@ -40,6 +41,21 @@ async def _current(session: AsyncSession, task: Task, bot: Bot, *, lock: bool) -
     if row is None or row.assignee_bot_id != bot.id or row.status not in WORK_TASK_OPEN:
         return None
     return row
+
+
+def _webhook_on(request: Request) -> bool:
+    secret = request.app.state.settings.github_webhook_secret
+    return bool(secret and secret.get_secret_value())
+
+
+async def _issuance(request: Request) -> Issuance:
+    state = request.app.state
+    return Issuance(
+        cipher=state.cipher,
+        issuer=str(await state.settings_store.get("jwt_issuer", default="coreman")),
+        external_key=state.settings.external_jwt_key,
+        providers=state.settings.business_token_providers,
+    )
 
 
 @router.post(tools.API_PATH)
@@ -85,11 +101,13 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
             private=private,
             assistant=is_assistant(bot),
             dispatcher=group_create.is_dispatcher(bot),
+            chat=capability.kind == "chat",
         ) + (
             agent_tools.definitions(
                 group_lead=await group_manage.own_group(session, current, bot),
                 # 讨论汇总那一轮：只列能用的几个（调用时 agent_tools.invoke 也会拦）。
                 discussion=(task.payload or {}).get("work_mode") == DISCUSSION,
+                ci=_webhook_on(request),
             )
             if current
             else []
@@ -115,13 +133,20 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                     chat_task_id=task.id,
                     base_url=request.app.state.settings.public_base_url,
                     cipher=request.app.state.cipher,
+                    # 发布卡发出前以被问的人的身份查发布范围，要签发业务系统令牌。
+                    issuance=await _issuance(request) if name == "ask_human" else None,
                 )
                 if current is not None
                 else {"error": "not_in_task", "stop": True, "message": "这一轮不在做任务"}
             )
         else:
             value = await tools.invoke(
-                session, capability, bot, name, arguments, cipher=request.app.state.cipher
+                session,
+                capability,
+                bot,
+                name,
+                arguments,
+                cipher=request.app.state.cipher,
             )
         await session.commit()
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)

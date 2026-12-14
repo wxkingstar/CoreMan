@@ -19,6 +19,7 @@ DETAIL_FIELDS = {
     "position",
     "skills",
     "bot_accessible",
+    "github_login",
 }
 
 

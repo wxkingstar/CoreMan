@@ -3,7 +3,9 @@
 阶段：开发 → 开 PR → 测试环境验证 → 需求方验收 → 批准合并 → 已合并 → 批准发布 → 已上线。
 做这件事的 AI 员工（牵头的调度员和接子任务的员工）用 `record_stage` 记；验收和批准两步要写明
 拍板人，平台核对他在这件事里确实回答过问题（`ask_human`）。需求方验收在分支环境上做，过了才能
-问合并：任务群定了需求负责人的，要由他验收；他验不了时技术负责人可以写明理由免验收。开发类没到「已上线」，牵头的调度员不能交付。
+问合并：任务群定了需求负责人的，要由他验收；他验不了时技术负责人可以写明理由免验收。小改动走轻量通道
+（见 `merge_review.light_diff`）时，技术负责人在 diff 卡上点同意同时算验收。
+开发类没到「已上线」，牵头的调度员不能交付。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
 
@@ -70,21 +72,72 @@ def _owner(root: WorkTask, role: str) -> str:
     return str(((root.owners or {}).get(role) or {}).get("id") or "")
 
 
-def acceptance_gap(root: WorkTask, person_id: uuid.UUID) -> str:
+def accepted(root: WorkTask) -> bool:
+    return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
+
+
+def _accepted(root: WorkTask) -> dict[str, Any] | None:
+    """最近一次需求方验收（或免验收）的记录。"""
+    history = (root.delivery or {}).get("history") or []
+    return next((h for h in reversed(history) if h.get("stage") == "accepted"), None)
+
+
+def _stale(accepted: dict[str, Any], head: str) -> str:
+    """验收绑定在当时 PR 的提交上：之后有新提交，返回给员工看的原因；读不到提交时不拦。"""
+    before = str(accepted.get("head") or "")
+    if not before or not head or head.startswith(before) or before.startswith(head):
+        return ""
+    return (
+        f"需求方验收的是提交 {before[:7]}，PR 现在是 {head[:7]}：验收之后有新提交，"
+        "直接请需求负责人按当前提交复验后再记 accepted（卡上写明这次变了什么、只需复看哪几条，"
+        "不用先问技术负责人能不能沿用）；新提交只动了测试、文档，他确实没东西可看的，"
+        "技术负责人可以拍板免验收，note 写明理由"
+    )
+
+
+def needs_acceptance(root: WorkTask, head: str = "") -> bool:
+    """还没有验收，或最近一次验收不是 head 这个提交的。"""
+    last = _accepted(root)
+    return last is None or bool(_stale(last, head))
+
+
+def acceptance_gap(
+    root: WorkTask, person_id: uuid.UUID, head: str = "", light: bool = False
+) -> str:
     """问合并前要先过需求方验收：返回给员工看的缺什么，空 = 可以问。
 
     问的正是需求负责人时，一张合并卡同时算他验收过（他点同意前会自己在分支环境看）。
+    head 是合并卡上 PR 的当前提交，验收之后又有提交要重新验收。
+    轻量通道（`light`）由技术负责人看 diff 一人拍板，不另外验收。
     """
-    if root.goal_kind != "development":
-        return ""
-    if any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or []):
+    if root.goal_kind != "development" or light:
         return ""
     if _owner(root, "requirement") == str(person_id):
         return ""
+    last = _accepted(root)
+    if last is not None:
+        return _stale(last, head)
     return (
         "问合并前要先请需求负责人在分支环境验收：用 ask_human 问他（context 写分支环境链接、"
         "要看的功能和用例），他验收通过后 record_stage 记 accepted（approver_id 填他），再问合并"
     )
+
+
+LIGHT_NOTE = "轻量通道：技术负责人看过 diff 同意，代替需求方验收"
+
+
+def _light_accepted(user: User, head: str) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "stage": "accepted",
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        "note": LIGHT_NOTE,
+    }
+    if head:
+        entry["head"] = head
+    return entry
 
 
 def _url(value: Any) -> str:
@@ -114,28 +167,30 @@ async def record(
         if not url:
             raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
         data["pr_url"] = url
-    if stage == "accepted":
+    if stage == "accepted" and not args.get("approver_id") and args.get("waived") is True:
+        # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
+        if not note:
+            raise WorkTaskError(422, "自己定免验收要在 note 写明理由（为什么没有东西可看）")
+        entry["waived"] = True
+    elif stage == "accepted":
         who = await approver(session, root, args.get("approver_id"))
         if who is None:
             raise WorkTaskError(
                 422,
                 "approver_id 要是在这件事里用 ask_human 问过验收、而且回答了的同事："
-                "先带分支环境链接和用例问需求负责人，他验收通过后再记",
+                "先带分支环境链接和用例问需求负责人，他验收通过后再记；纯技术改动没有东西可看的，"
+                "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
             )
         need, tech = _owner(root, "requirement"), _owner(root, "tech")
-        if need and str(who.id) != need and not (str(who.id) == tech and note):
-            raise WorkTaskError(
-                422,
-                "验收要由需求负责人来点；他验不了（如纯技术改动、没有能看的东西）时，"
-                "技术负责人可以拍板免验收，note 写明理由",
-            )
+        if need and str(who.id) not in (need, tech):
+            raise WorkTaskError(422, "验收要由需求负责人或技术负责人来点")
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data["accepted_by"] = str(who.id)
-    if stage == "merge_approved" and "accepted" not in done:
-        raise WorkTaskError(
-            422,
-            "批准合并前要先有需求方验收（accepted）：请需求负责人在分支环境验收，通过后记 accepted",
-        )
+    if stage == "accepted":
+        # 记下验收时 PR 的提交：之后再有提交要重新验收（读不到 PR 时不绑定）。
+        pr_now = await merge_review.read(str(data.get("pr_url") or ""))
+        if pr_now is not None and pr_now.head:
+            entry["head"] = pr_now.head
     if stage == "merge_approved":
         pr = url or str(data.get("pr_url") or "")
         seen = (
@@ -143,27 +198,52 @@ async def record(
             if pr
             else None
         )
+        light = bool(seen and seen.get("light"))
+        if "accepted" not in done and not light:
+            raise WorkTaskError(
+                422,
+                "批准合并前要先有需求方验收（accepted）：请需求负责人在分支环境验收，"
+                "通过后记 accepted",
+            )
         if seen is None:
             raise WorkTaskError(
                 422,
                 "批准合并要有人在合并卡上点过「同意合并」：用 ask_human 带 pr_url、preview_url"
-                "（分支测试环境）、report_url 和 report_commit（评审报告）问技术负责人，"
+                "（分支测试环境）、report_url 和 report_commit（评审报告）问合并"
+                "（问谁平台按仓库定），"
                 "他看过点了同意再记；卡上的 PR 要是这件事的 PR",
             )
         moved = await merge_review.check_head(seen)
         if moved:
             raise WorkTaskError(422, moved)
-        entry["preview_url"] = seen.get("preview_url")
+        last = _accepted(root)
+        stale = _stale(last, str(seen.get("head") or "")) if last else ""
+        if (
+            not light
+            and stale
+            and _owner(root, "requirement") != str(args.get("approver_id") or "")
+        ):
+            raise WorkTaskError(422, stale)
+        if seen.get("preview_url"):
+            entry["preview_url"] = seen.get("preview_url")
         if seen.get("report_url"):
             entry["report_url"] = seen.get("report_url")
         entry["head"] = seen.get("head")
+        if light:
+            entry["lane"] = "light"
+            if last is None or stale:
+                # 轻量通道：技术负责人看过 diff 点的同意同时算验收，先补记一条验收。
+                who = await approver(session, root, args.get("approver_id"))
+                if who is not None:
+                    history.append(_light_accepted(who, str(seen.get("head") or "")))
+                    data["accepted_by"] = str(who.id)
     if stage in APPROVALS:
         who = await approver(session, root, args.get("approver_id"))
         if who is None:
             raise WorkTaskError(
                 422,
-                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；先问技术负责人，"
-                "他同意后再记",
+                "approver_id 要是在这件事里用 ask_human 问过、而且回答了的同事；"
+                "先用合并卡、发布卡问，有人同意后再记",
             )
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data[f"{stage}_by"] = str(who.id)
@@ -223,6 +303,33 @@ def record_system(
         actor_type="system",
         actor_id=None,
         human_text=text,
+        detail=entry,
+    )
+
+
+def record_approval(
+    session: AsyncSession, root: WorkTask, stage: str, user: User, extra: dict[str, Any]
+) -> None:
+    """拍板人在合并卡、发布卡上点了同意，平台接着去合并、发布时由平台记批准这一步。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    entry: dict[str, Any] = {
+        "stage": stage,
+        "at": now().isoformat(),
+        "by": "平台",
+        "approver_id": str(user.id),
+        "approver": name_of(user),
+        **extra,
+    }
+    data[f"{stage}_by"] = str(user.id)
+    data["stage"], data["history"] = stage, [*(data.get("history") or []), entry]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="stage",
+        actor_type="system",
+        actor_id=None,
+        human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
         detail=entry,
     )
 

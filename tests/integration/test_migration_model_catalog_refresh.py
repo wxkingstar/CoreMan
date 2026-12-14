@@ -22,7 +22,9 @@ INSERT_RELAY = (
     "INSERT INTO relay_servers (name, model_provider, supported_models_mode, supported_models)"
     " VALUES (:name, :provider, :mode, :models)"
 )
-CLEANUP = ("TRUNCATE bots, users, relay_servers CASCADE", {})
+# 升回 head 时迁移 0179 见到这里插的员工会写 onboarding_completed_at，settings 也要一起清掉，
+# 否则同一 worker 上后面的用例会以为首次引导已经完成。
+CLEANUP = ("TRUNCATE bots, users, relay_servers, settings CASCADE", {})
 
 
 def _model(

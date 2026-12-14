@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import ipaddress
 import re
 from pathlib import PurePosixPath
 from typing import Literal
@@ -21,6 +22,20 @@ _PEM_BLOCK = re.compile(r"-----BEGIN ([A-Z0-9 ]+)-----(.*?)-----END \1-----", re
 # 节点协议版本。2：领取命令支持长轮询、响应帧可批量回传、心跳上报节点并发。
 # 节点在注册与心跳里上报自己的版本，管理端在响应里返回自己的版本，双方都按低者行事。
 PROTOCOL_VERSION = 2
+
+
+def ipv4_only(value: object) -> str | None:
+    """节点地址只记、只显示 IPv4：节点经 IPv6 连上来时地址没有参考意义，返回 None。
+    IPv4 映射的 IPv6（::ffff:a.b.c.d）还原成 IPv4。"""
+    if not value:
+        return None
+    try:
+        ip = ipaddress.ip_address(str(value).split("/", 1)[0])
+    except ValueError:
+        return None
+    if isinstance(ip, ipaddress.IPv6Address):
+        return str(ip.ipv4_mapped) if ip.ipv4_mapped else None
+    return str(ip)
 
 
 def token_digest(token: str) -> str:

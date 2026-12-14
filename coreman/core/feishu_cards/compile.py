@@ -44,7 +44,12 @@ from coreman.core.feishu_cards.markdown import render_markdown
 from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.logging import get_logger
 from coreman.core.richtext.blocks import Segment, split
-from coreman.core.richtext.degrade import block_to_markdown, strip_feishu_inline, to_markdown
+from coreman.core.richtext.degrade import (
+    block_to_markdown,
+    invalid_to_markdown,
+    strip_feishu_inline,
+    to_markdown,
+)
 from coreman.core.richtext.schema import (
     CalloutBlock,
     ChartBlock,
@@ -436,7 +441,7 @@ class _Builder:
                 label = PENDING_LABELS.get(seg.block or "", "⏳ 正在生成…")
                 self.add_markdown(f"<font color='grey'>{label}</font>")
         elif seg.kind == "invalid":
-            self.add_markdown(f"```json\n{seg.text.strip()}\n```")
+            self.add_markdown(invalid_to_markdown(seg.block, seg.text))
         elif seg.model is not None and seg.block:
             try:
                 self.block(seg.block, seg.model, seg.text)
@@ -759,7 +764,7 @@ def streaming_text(text: str) -> str:
                 label = PENDING_LABELS.get(seg.block or "", "⏳ 正在生成…")
                 parts.append(f"<font color='grey'>{label}</font>")
             elif seg.kind == "invalid":
-                parts.append(f"```json\n{seg.text.strip()}\n```")
+                parts.append(invalid_to_markdown(seg.block, seg.text))
             elif seg.model is not None and seg.block:
                 parts.append(_degraded(seg.block, seg.model, seg.text))
         return "\n\n".join(p for p in parts if p.strip())

@@ -107,6 +107,7 @@ TOASTS: dict[str, dict[str, str]] = {
     "background_stop_late": {"type": "info", "content": "后台任务已经结束了"},
     "reply_expired": {"type": "info", "content": "这条建议已过期，直接发消息问我就好"},
     "work_task_answer": {"type": "success", "content": "已提交，正在记下…"},
+    "batch_retry": {"type": "info", "content": "正在重试，结果会更新在这张卡片上"},
     "card_stale": {
         "type": "warning",
         "content": "这张卡片已失效，没有记下，请到任务页或群里最新的卡片上操作",

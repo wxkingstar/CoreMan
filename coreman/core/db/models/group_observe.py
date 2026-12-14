@@ -33,7 +33,8 @@ class GroupObserveState(Base):
     """一个机器人在一个群里的旁听状态。
 
     `pending_since` 非空表示有没判断过的新消息；`bot_streak` 是最近一条人类消息之后的
-    机器人消息数（含本机器人自己说的），人一说话就清零。
+    机器人消息数（含本机器人自己说的），人一说话就清零。`handled_at` 只有调度员才记：
+    它上次真的处理这个群的消息是什么时候（旁听档只听不处理，被 @ 时从这里接着处理）。
     """
 
     __tablename__ = "group_observe_states"
@@ -46,6 +47,7 @@ class GroupObserveState(Base):
     bot_streak: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     muted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     last_interjected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    handled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class GroupObserveDecision(Base):

@@ -147,6 +147,9 @@ class Bot(TimestampMixin, Base):
     # 当前模型的席位或同一种 AI 的实例；seat_only 只跟着本机换
     # 席位；off 不自动换。个人助理不论这一列是什么都按 seat_only 处理。
     auto_switch: Mapped[str] = mapped_column(Text, server_default=text("'on'"))
+    # 固定模型：平台替它换运行时（自动切换、调度员代换、迁出节点、重新分配）时只换到还提供当前
+    # 模型的同一种 AI，不换到另一种 AI，没有余量也不换。人在管理台手动切换不受限。
+    model_pinned: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     # 已不再读写，下个版本删除：不通过 API 配置或展示，列暂留只为兼容现有数据库。
     custom_command_modules: Mapped[list[str]] = mapped_column(
         ARRAY(Text()), server_default=text("'{}'::text[]")

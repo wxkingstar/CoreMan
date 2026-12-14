@@ -12,13 +12,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import and_, delete, or_, select
+from sqlalchemy import and_, delete, exists, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import (
+    WORK_TASK_OPEN,
     WORK_TASK_PRIORITIES,
     Bot,
     User,
@@ -26,6 +28,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
+from coreman.core.work_tasks import gate
 
 TITLE_MAX = 30
 SUMMARY_MAX = 60
@@ -196,6 +199,48 @@ REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label":
 FORWARD = {"key": "forward", "label": "该问别人"}
 # 这些选项要写一句理由。
 NEEDS_TEXT = {"decline", "reject", OTHER}
+# 一次问好几条待定问题（ask 里有 items）：每条点一个选项、可写备注，一起提交。
+ITEMS = "items"
+ITEMS_OPTION = {"key": ITEMS, "label": "提交逐条答复"}
+ITEMS_MAX = 15
+ITEM_OPTIONS_MAX = 4
+ITEM_NOTE_MAX = 300
+
+
+def items_answer(
+    ask: dict[str, Any], picks: dict[str, str] | None, notes: dict[str, str] | None
+) -> tuple[str, list[dict[str, Any]], int]:
+    """逐条答复：没选的按推荐。返回交回 AI 员工的那段话、每条的结果、没按推荐的条数。"""
+    picks, notes = picks or {}, notes or {}
+    lines: list[str] = []
+    out: list[dict[str, Any]] = []
+    changed = 0
+    for n, item in enumerate(ask.get("items") or [], start=1):
+        labels = {o["key"]: o["label"] for o in item["options"]}
+        chosen = str(picks.get(item["key"]) or item.get("recommended") or "")
+        if chosen not in labels:
+            raise WorkTaskError(422, f"第 {n} 条还没选")
+        note = " ".join(str(notes.get(item["key"]) or "").split())
+        if len(note) > ITEM_NOTE_MAX:
+            raise WorkTaskError(422, f"第 {n} 条的备注最多 {ITEM_NOTE_MAX} 字")
+        recommended = item.get("recommended") or ""
+        if recommended and chosen != recommended:
+            changed += 1
+            mark = f"（没按推荐，推荐是「{labels[recommended]}」）"
+        else:
+            mark = "（推荐）" if recommended else ""
+        lines.append(
+            f"{n}. {item['question']}：{labels[chosen]}{mark}" + (f"；备注：{note}" if note else "")
+        )
+        out.append(
+            {
+                "question": item["question"],
+                "chosen": labels[chosen],
+                "recommended": bool(recommended and chosen == recommended),
+                "note": note,
+            }
+        )
+    return "\n".join(lines), out, changed
 
 
 def make_ask(
@@ -241,9 +286,13 @@ PLAN_BRIEF_PREFIX = "[问题]\n讨论结论："
 
 
 def can_answer(row: WorkTask, user: User) -> bool:
-    """被问的人自己，或代表人、管理员代答。"""
+    """被问的人自己、仓库放行名单里的人、合并前能拍板的负责人，或代表人、管理员代答。"""
     return bool(row.ask) and (
-        user.id == ask_to(row) or user.id == row.principal_user_id or user.role in MANAGER_ROLES
+        user.id == ask_to(row)
+        or gate.may_approve(row.ask, user.id)
+        or gate.may_decide(row.ask, user.id)
+        or user.id == row.principal_user_id
+        or user.role in MANAGER_ROLES
     )
 
 
@@ -443,63 +492,7 @@ async def assign(
     return row
 
 
-# ---- 交付后还要人处理的事 --------------------------------------------------------------------
-
-
-async def mark_followup(
-    session: AsyncSession,
-    row: WorkTask,
-    user: User,
-    index: int,
-    *,
-    done: bool,
-    as_task: bool = False,
-) -> WorkTask | None:
-    """把一件「还要人处理的事」勾成办了（或改回没办）；`as_task` 时把它建成一件新任务再勾掉。
-
-    谁都能勾：这些事常常写明要某位同事去办，办的人不一定是任务的参与者。返回新建的任务。
-    """
-    from coreman.core.work_tasks import progress
-
-    items = await progress.followup_items(session, row)
-    if not 0 <= index < len(items):
-        raise WorkTaskError(404, "没有这件要处理的事，请刷新")
-    item = items[index]
-    if bool(item["done"]) == done and not as_task:
-        return None
-    made: WorkTask | None = None
-    if as_task:
-        if item["done"]:
-            raise WorkTaskError(409, "这件事已经办了")
-        text = str(item["text"])
-        made = await create(
-            session, user, title=clip(text, TITLE_MAX), summary=clip(text, SUMMARY_MAX)
-        )
-        made.related_codes = [row.code]
-        row.related_codes = [*(row.related_codes or []), made.code]
-        done = True
-    line = (
-        f"{name_of(user)}把「{clip(str(item['text']), 40)}」建成了 {made.code}"
-        if made is not None
-        else f"{name_of(user)}{'办了' if done else '改回没办'}：{clip(str(item['text']), 50)}"
-    )
-    human_event(
-        session,
-        row,
-        user,
-        "followup",
-        line,
-        {
-            "index": index,
-            "done": done,
-            "by_name": name_of(user),
-            "task": made.code if made is not None else "",
-        },
-    )
-    return made
-
-
-# ---- 回答待选择事项 ------------------------------------------------------------------------
+# ---- 回答待选择事项------------------------------------------------------------------------
 
 
 @dataclass
@@ -520,13 +513,22 @@ async def answer(
     ask_id: str,
     option: str,
     text: str = "",
-    channel: Literal["web", "feishu"] = "web",
+    channel: Literal["web", "feishu", "github"] = "web",
+    picks: dict[str, str] | None = None,
+    notes: dict[str, str] | None = None,
 ) -> Answered:
-    """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。"""
+    """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。
+
+    `picks`、`notes`：逐条答复（选项 `ITEMS`）时每条选了哪个、写了什么备注，按条目的 key。
+    """
     ask = row.ask
     if not ask or ask.get("id") != ask_id:
         raise WorkTaskError(409, "这个问题已经回答过了或已经变了，请刷新")
-    on_behalf = user.id != ask_to(row)
+    # 仓库放行名单里的人、合并前能拍板的负责人答的是自己的份，不算代答：这张卡的承接人改成他。
+    listed = user.id != ask_to(row) and (
+        gate.may_approve(ask, user.id) or gate.may_decide(ask, user.id)
+    )
+    on_behalf = user.id != ask_to(row) and not listed
     if not can_answer(row, user):
         raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
     keys = {o["key"] for o in ask.get("options", [])} | ({OTHER} if ask.get("other") else set())
@@ -544,7 +546,13 @@ async def answer(
         "channel": channel,
         # 合并卡：拍板人在哪个 PR、哪个提交上点的同意（批准合并只认这个，见 merge_review）。
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
+        **({"release": ask["release"]} if ask.get("release") else {}),
     }
+    if option == ITEMS and ask.get("items"):
+        items_text, items, changed = items_answer(ask, picks, notes)
+        detail["items"] = items
+        detail["items_text"] = items_text
+        label = f"逐条答复，{changed} 条没按推荐" if changed else "逐条答复，都按推荐"
     who = name_of(user)
     if on_behalf:
         # 写明替谁答：只写「代答」时，交回 AI 员工和群里的结果都只看得到被问的人，会当成他本人定的。
@@ -556,12 +564,29 @@ async def answer(
     if kind == "question":
         # AI 员工问的问题：选项和「其他」都是答复，这件小事就此完成，答复原文交回问的员工。
         # 代答时结果里带上实际回答的人（子任务的承接人仍是被问的人）。
+        # 合并卡、发布卡上点了同意：配了平台去做时先不交回，平台做完带上结果再交回（见 ship）。
+        action, manual = None, ""
+        if ask.get("merge") or ask.get("release"):
+            from coreman.core.work_tasks import ship
+
+            action = await ship.hold(session, row, user, option)
+            manual = ship.manual_note(ask, option) if action is None else ""
+            if manual:
+                # 只交回调度员看（答复的细节），群里的进展卡上不写。
+                detail["platform"] = manual
+        if listed:
+            row.assignee_user_id = user.id
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
         row.summary = clip(
             (f"{who}：" if on_behalf else "") + label + (f"：{text}" if text else ""),
             SUMMARY_MAX,
         )
         human_event(session, row, user, "answer", line, detail)
+        if action is not None:
+            queued = ship.queue(row, user, action, ask)
+            add_event(
+                session, row, kind="ship", actor_type="system", actor_id=None, human_text=queued
+            )
         return result
     if kind == "handle" or (kind == "pick" and option == OTHER):
         # 卡住的事：处理好了或补了一句话，都交回 AI 员工接着做。
@@ -752,25 +777,37 @@ async def watch(session: AsyncSession, row: WorkTask, user: User, on: bool) -> N
 # ---- 查询 ----------------------------------------------------------------------------------
 
 
+def parent_open() -> Any:
+    """顶层的事，或上级还没结束的子任务。上级关了还开着的子任务（级联之前留下的）不再找人、不再催。"""
+    parent = aliased(WorkTask)
+    return or_(
+        WorkTask.parent_id.is_(None),
+        exists().where(parent.id == WorkTask.parent_id, parent.status.in_(WORK_TASK_OPEN)),
+    )
+
+
 def needs_me(user_id: uuid.UUID) -> Any:
     """「待我处理」：我手上的、问我的、在等我的，以及我派给 AI 员工还没被领取的。"""
     me = str(user_id)
-    return or_(
-        and_(WorkTask.assignee_user_id == user_id, WorkTask.status.in_(HELD)),
-        WorkTask.ask["to_user_id"].astext == me,
-        and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
-        and_(
-            WorkTask.principal_user_id == user_id,
-            WorkTask.assignee_bot_id.is_not(None),
-            WorkTask.start_mode == "manual",
-            WorkTask.claimed_at.is_(None),
-            WorkTask.status == "todo",
-        ),
-        and_(
-            WorkTask.requester_user_id == user_id,
-            WorkTask.assignee_bot_id.is_(None),
-            WorkTask.assignee_user_id.is_(None),
-            WorkTask.status == "todo",
+    return and_(
+        parent_open(),
+        or_(
+            and_(WorkTask.assignee_user_id == user_id, WorkTask.status.in_(HELD)),
+            WorkTask.ask["to_user_id"].astext == me,
+            and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
+            and_(
+                WorkTask.principal_user_id == user_id,
+                WorkTask.assignee_bot_id.is_not(None),
+                WorkTask.start_mode == "manual",
+                WorkTask.claimed_at.is_(None),
+                WorkTask.status == "todo",
+            ),
+            and_(
+                WorkTask.requester_user_id == user_id,
+                WorkTask.assignee_bot_id.is_(None),
+                WorkTask.assignee_user_id.is_(None),
+                WorkTask.status == "todo",
+            ),
         ),
     )
 
@@ -832,12 +869,37 @@ def restartable(row: WorkTask) -> bool:
     """AI 员工这一轮停下来等人（卡住、等确认、没交出去）：人补了话或叫它，就再做一次。
 
     人派的、调度员派的都一样：人回复了就该唤起它，看补的信息能不能让事情接着往下走。
+    在等平台自动接着做的（额度、中断重试、等审批到点复查，见 wakeups）人也能先叫它。
     """
     return (
         row.assignee_bot_id is not None
         and row.status == "waiting"
-        and (row.waiting_on or {}).get("kind") == "human"
+        # feishu_grant：在等人点「以你的身份操作飞书文档」的卡（见 feishu_access）。
+        and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL, "feishu_grant")
     )
+
+
+# 在等别人在审批系统里审批：平台定时叫执行员工复查（见 wakeups）。
+APPROVAL = "approval"
+
+
+def waiting_approval(row: WorkTask) -> bool:
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == APPROVAL
+
+
+def waiting_for_children(row: WorkTask) -> bool:
+    """AI 员工这一轮派了子任务、问了人，停下等结果（`wait_for`）。"""
+    return (
+        row.assignee_bot_id is not None
+        and row.status == "waiting"
+        and (row.waiting_on or {}).get("kind") == "task"
+    )
+
+
+def wakeable(row: WorkTask, user: User) -> bool:
+    """人补了话或叫开工时能不能交回 AI 员工：停下等人的谁都能叫；在等子任务的，
+    只有能管这件事的人能叫（交回后等不等由它决定）。"""
+    return restartable(row) or (waiting_for_children(row) and can_manage(row, user))
 
 
 def needs_drive(row: WorkTask) -> bool:
@@ -863,7 +925,7 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
     """详情页顶部「现在」那一行：这件事现在在谁手上、等什么。`names` 是 id → 名字。"""
     who = names.get(str(row.assignee_bot_id or row.assignee_user_id or ""), "")
     if row.status == "shadow":
-        return "调度试运行的记录，没有真的交出去"
+        return "调度员旁听时的记录，没有真的交出去"
     if row.status == "done":
         return f"已完成：{row.summary}" if row.summary else "已完成"
     if row.status == "cancelled":

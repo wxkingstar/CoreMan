@@ -4,8 +4,12 @@
 就不提交。仓库令牌只在平台进程里：节点只经已有的工作区只读操作（Git 状态、列目录、读文件）交出内容，
 不需要升级节点，节点也碰不到 GitHub。
 
-不备份的员工：根目录自己就是带远端的 Git 仓库，或节点拒绝在其中执行 git 的仓库（规则随那个仓库
-维护），以及停用、未分配运行时、工作目录不在就绪状态的员工。读取失败（节点离线等）的员工保留仓库里上一次的内容，下一轮再试；
+每个员工还可以在工作目录的 `.coreman/架构现状.md` 写一份「架构现状」（同目录放内容为 `*` 的
+`.gitignore`，不进自己仓库的 Git 状态），备份成 `bots/<bot_key>/架构现状.md`；开头一行
+「最后核对：YYYY-MM-DD」超过 ARCH_STALE_DAYS 天或缺失时，本轮结果里记为过期。
+
+根目录自己就是带远端的 Git 仓库，或节点拒绝在其中执行 git 的仓库：规则随那个仓库维护，只备份
+架构现状这一个文件（员工删掉草稿时保留仓库里上一次的内容）。不备份的员工：停用、未分配运行时、工作目录不在就绪状态的员工。读取失败（节点离线等）的员工保留仓库里上一次的内容，下一轮再试；
 已删除员工的目录也原样保留。提交前把常见格式的令牌、私钥与 `password: ...` 一类赋值
 替换成 [REDACTED]。
 
@@ -18,7 +22,7 @@ import asyncio
 import hashlib
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -34,6 +38,11 @@ from coreman.core.settings_store import SettingsStore
 log = get_logger(__name__)
 
 RULE_FILES = ("AGENTS.md", "CLAUDE.md")
+ARCH_DIR = ".coreman"
+ARCH_DOC = "架构现状.md"
+ARCH_DRAFT = f"{ARCH_DIR}/{ARCH_DOC}"
+ARCH_STALE_DAYS = 14
+_CHECKED = re.compile(r"最后核对[:：]\s*(\d{4}-\d{2}-\d{2})")
 DOCS_DIR = "docs"
 TEXT_SUFFIXES = frozenset(
     {".md", ".markdown", ".mdx", ".txt", ".rst", ".yaml", ".yml", ".json", ".toml"}
@@ -79,6 +88,23 @@ def redact(text: str) -> tuple[str, int]:
     return text, tokens + assignments
 
 
+def checked_on(text: str) -> date | None:
+    """架构现状里「最后核对：YYYY-MM-DD」的日期；没有或写错返回 None。"""
+    match = _CHECKED.search(text)
+    if match is None:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
+def arch_status(text: str, today: date) -> dict[str, Any]:
+    checked = checked_on(text)
+    stale = checked is None or (today - checked).days > ARCH_STALE_DAYS
+    return {"checked": checked.isoformat() if checked else None, "stale": stale}
+
+
 def blob_sha(text: str) -> str:
     """与 Git 一致的 blob 哈希：和仓库里的现有文件比对，内容没变就不进提交。"""
     data = text.encode()
@@ -91,15 +117,18 @@ class Collected:
     # 超过大小、数量上限或不是 UTF-8 文本而没有备份的文件
     skipped: list[str] = field(default_factory=list)
     redacted: int = 0
+    # 根目录自己是仓库：除架构现状外不读，规则随那个仓库维护
+    own_repo: bool = False
 
 
 async def collect(
     relay: RelayServer, bot: Bot, *, own_repo: bool = False, redact_secrets: bool = True
-) -> Collected | None:
-    """从员工所在节点读出规则文档；根目录自己是带远端的 Git 仓库时返回 None。
+) -> Collected:
+    """从员工所在节点读出规则文档与架构现状（键为 ARCH_DOC）。
 
-    知识库（core/kb）也用它读：`own_repo` 为真时自带仓库的员工照读，`redact_secrets` 为假时
-    原样返回（编译后检查要按原文定位）。
+    根目录自己是带远端的 Git 仓库时只读架构现状，结果的 `own_repo` 为真。知识库（core/kb）
+    也用它读：`own_repo` 为真时自带仓库的员工照读全部，`redact_secrets` 为假时原样返回
+    （编译后检查要按原文定位）。
     """
     base = {"working_dir": bot.working_dir, "bot_id": str(bot.id)}
 
@@ -110,19 +139,16 @@ async def collect(
         raise BackupError("运行时版本过旧，不支持读取工作目录")
     try:
         status = await call("workspace-git-status")
+        is_repo = bool(status.get("initialized") and status.get("remote"))
     except AgentError as exc:
         # 节点只在根目录确有 .git 时才执行 git；拒绝执行（仓库配置了凭证助手、url 改写等）
         # 或执行失败，说明它自己是个仓库，规则随那个仓库维护。
         if not (exc.detail and "Git" in exc.detail):
             raise
-        if not own_repo:
-            return None
-        status = {}
-    if not own_repo and status.get("initialized") and status.get("remote"):
-        return None
-    out, total = Collected(), 0
+        is_repo = True
+    out, total = Collected(own_repo=is_repo and not own_repo), 0
 
-    async def read(path: str, size: int) -> None:
+    async def read(path: str, size: int, key: str | None = None) -> None:
         nonlocal total
         if size > MAX_FILE_BYTES or total + size > MAX_BOT_BYTES or len(out.files) >= MAX_BOT_FILES:
             out.skipped.append(path)
@@ -133,9 +159,15 @@ async def collect(
             out.skipped.append(path)
             return
         text, hits = redact(content) if redact_secrets else (content, 0)
-        out.files[path], out.redacted, total = text, out.redacted + hits, total + size
+        out.files[key or path], out.redacted, total = text, out.redacted + hits, total + size
 
     entries = (await call("workspace-list", path="")).get("entries", [])
+    if any(e.get("name") == ARCH_DIR and e.get("type") == "directory" for e in entries):
+        for entry in (await call("workspace-list", path=ARCH_DIR)).get("entries", []):
+            if entry.get("name") == ARCH_DOC and entry.get("type") == "file":
+                await read(ARCH_DRAFT, int(entry.get("size") or 0), ARCH_DOC)
+    if out.own_repo:
+        return out
     # AGENTS.md 与 CLAUDE.md 是一份正本加一个链接：链接不备份，只备份正本（两份都是文件就都备份）。
     for entry in entries:
         if entry.get("name") in RULE_FILES and entry.get("type") == "file":
@@ -289,6 +321,8 @@ async def run(
     names = {bot.bot_key: bot.name for bot, _ in rows}
     bots: dict[str, dict[str, Any]] = {}
     desired: dict[str, dict[str, str]] = {}
+    # 自带仓库的员工只备份架构现状：bot_key → 文本
+    arch_only: dict[str, str] = {}
     inactive = 0
     for bot, relay in rows:
         if not (
@@ -311,16 +345,21 @@ async def run(
             bots[bot.bot_key] = {"status": "failed", "reason": reason}
             log.warning("rules_backup_bot_failed", bot_key=bot.bot_key, reason=reason)
             continue
-        if collected is None:
+        arch = collected.files.get(ARCH_DOC)
+        if collected.own_repo:
             bots[bot.bot_key] = {"status": "own_repo"}
-            continue
-        desired[bot.bot_key] = collected.files
-        bots[bot.bot_key] = {
-            "status": "unchanged",
-            "files": len(collected.files),
-            "skipped": collected.skipped[:20],
-            "redacted": collected.redacted,
-        }
+            if arch is not None:
+                arch_only[bot.bot_key] = arch
+        else:
+            desired[bot.bot_key] = collected.files
+            bots[bot.bot_key] = {
+                "status": "unchanged",
+                "files": len(collected.files),
+                "skipped": collected.skipped[:20],
+                "redacted": collected.redacted,
+            }
+        if arch is not None:
+            bots[bot.bot_key]["arch_doc"] = arch_status(arch, now.date())
     own_http = http is None
     client = http or httpx.AsyncClient()
     try:
@@ -328,6 +367,10 @@ async def run(
         branch, parent, base_tree = await github.head()
         existing = await github.blobs(base_tree)
         entries = plan(existing, desired)
+        for key, text in sorted(arch_only.items()):
+            path = f"{ROOT}/{key}/{ARCH_DOC}"
+            if existing.get(path) != blob_sha(text):
+                entries.append(upsert(path, text))
         final = set(existing)
         for entry in entries:
             if "content" in entry:

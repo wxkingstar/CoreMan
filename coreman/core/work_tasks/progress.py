@@ -151,6 +151,8 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
     """
     if child.status in ("done", "cancelled"):
         return child.status
+    if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
+        return "running"
     if is_question(child) or asked or child.status == "review":
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
@@ -183,6 +185,10 @@ async def _line_text(
             return clip(f"✅ {who} 定了：{question}{answer}", LINE_MAX)
         if child.status == "cancelled":
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
+        if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
+            # 合并卡、发布卡点了同意，平台正在以他的身份合并、发布。
+            shipping = str((child.waiting_on or {}).get("human_text") or "平台正在处理")
+            return clip(f"⏳ {who} 同意了：{question} → {shipping}", LINE_MAX)
         text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
@@ -290,15 +296,12 @@ async def shows_ask(session: AsyncSession, row: WorkTask, to: uuid.UUID) -> bool
 
 
 async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]:
-    """这件事现在在等哪些人开口：被问的人、能代答的代表人；办完后留了要人处理的事时是代表人。
+    """这件事现在在等哪些人开口：被问的人、能代答的代表人。
 
     他们在群里说的话多半是在回答这件事，调度员不该靠判断模型猜要不要理（见旁听的判断任务）。
     """
-    if not group_root(root) or root.status == "cancelled":
+    if not group_root(root) or root.status in ("done", "cancelled"):
         return set()
-    if root.status == "done":
-        left = await followups(session, root)
-        return {root.principal_user_id} if left and root.principal_user_id else set()
     users = {
         uuid.UUID(str((row.ask or {})["to_user_id"])) for row in await pending_asks(session, root)
     }
@@ -310,55 +313,6 @@ async def awaited_users(session: AsyncSession, root: WorkTask) -> set[uuid.UUID]
             # 卡住了交到谁手上，他在群里说的话也是在回这件事。
             users.add(uuid.UUID(str(waiting["user_id"])))
     return users
-
-
-FOLLOWUP_KIND = "followup"
-
-
-async def followup_items(session: AsyncSession, root: WorkTask) -> list[dict[str, Any]]:
-    """交付时写下的、还要人处理的事，每件带上办没办（谁、什么时候勾的，或者建成了哪个任务）。
-
-    以最近一次交付为准；之后记下的「办了 / 又没办」按先后重放，最后一次算数。
-    """
-    submitted = await session.scalar(
-        select(WorkTaskEvent)
-        .where(WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "submitted")
-        .order_by(WorkTaskEvent.id.desc())
-        .limit(1)
-    )
-    left = (submitted.agent_detail or {}).get("followups") if submitted is not None else None
-    if submitted is None or not isinstance(left, list):
-        return []
-    items: list[dict[str, Any]] = [
-        {"index": i, "text": str(x), "done": False, "by": "", "at": None, "task": ""}
-        for i, x in enumerate(left)
-    ]
-    marks = await session.scalars(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id == root.id,
-            WorkTaskEvent.kind == FOLLOWUP_KIND,
-            WorkTaskEvent.id > submitted.id,
-        )
-        .order_by(WorkTaskEvent.id)
-    )
-    for mark in marks:
-        detail = mark.agent_detail or {}
-        index = detail.get("index")
-        if not isinstance(index, int) or not 0 <= index < len(items):
-            continue
-        items[index] |= {
-            "done": bool(detail.get("done")),
-            "by": str(detail.get("by_name") or ""),
-            "at": mark.created_at,
-            "task": str(detail.get("task") or ""),
-        }
-    return items
-
-
-async def followups(session: AsyncSession, root: WorkTask) -> list[str]:
-    """交付时写下的、还没办的要人处理的事。"""
-    return [str(i["text"]) for i in await followup_items(session, root) if not i["done"]]
 
 
 def _bar(done: int, total: int) -> str:
@@ -466,10 +420,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         attn.append("done")
 
     # ---- 状态与进度 ----
-    left = await followups(session, root) if root.status == "done" else []
     if root.status == "done":
-        # 办完了但还留着要人处理的事：写在状态里，不让人以为没有他的事了。
-        state, template = (f"已完成，还有 {len(left)} 件事要人处理" if left else "已完成"), "green"
+        state, template = "已完成", "green"
     elif root.status == "cancelled":
         state, template = "已取消", "grey"
     elif (
@@ -494,10 +446,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         elements.append(
             {"tag": "markdown", "content": f"{lead}**结果**：{root.summary or '已完成'}"}
         )
-        # 交付时写下的、还要人处理的事。完整汇报是给 Agent 看的那条线，留在任务页，不贴到群里。
-        if left:
-            todo = [f"- {clip(x, LINE_MAX)}" for x in left]
-            elements.append({"tag": "markdown", "content": "\n".join(["**还要人处理**", *todo])})
+        # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
+        from coreman.core.work_tasks import aftercare
+
+        if lines := aftercare.lines(await aftercare.view(session, root), base_url):
+            elements.append({"tag": "markdown", "content": "\n".join(["**交付后的安排**", *lines])})
     elif root.summary:
         elements.append({"tag": "markdown", "content": f"**目标**：{root.summary}"})
     stage = delivery.line(root)
@@ -618,6 +571,14 @@ async def _buried(session: AsyncSession, root: WorkTask, current: OutboxItem) ->
     return int(count or 0) >= BURIED_AFTER
 
 
+async def _own_group(session: AsyncSession, root: WorkTask) -> bool:
+    """这件事的群是不是调度员自己建的任务群（别人的群不替人置顶）。"""
+    from coreman.core.work_tasks import group_manage
+
+    bot = await session.get(Bot, root.dispatcher_bot_id) if root.dispatcher_bot_id else None
+    return bot is not None and await group_manage.own_group(session, root, bot)
+
+
 async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | None:
     """这件事在群里最新的那张卡（已经发出去的）。"""
     items = await session.scalars(
@@ -668,6 +629,10 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         message_id = reply_to(origin.platform_msg_id) if origin is not None else None
         target: dict[str, Any] = {"chat_id": root.chat_id}
         payload: dict[str, Any] = {"card": rendered.card, **meta}
+        if await _own_group(session, root):
+            # 调度员自己建的任务群：发出后置顶这张卡。卡挪到最新位置时新卡接着置顶，
+            # 原地更新不换消息号，置顶一直指着最新的那张。
+            payload["_top_notice"] = True
         if message_id and not message_id.startswith("action:"):
             # 回复在发起人的那条消息下面：一眼看出是哪件事的进展。
             target["message_id"] = message_id

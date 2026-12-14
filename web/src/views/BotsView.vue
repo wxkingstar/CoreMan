@@ -653,5 +653,14 @@ onMounted(async () => {
   background: var(--el-fill-color-light); color: var(--el-text-color-regular);
 }
 .backend-claude { background: rgb(217 119 87 / 12%); color: #b5573a; }
-.backend-codex { background: var(--el-fill-color); }
+/* 各类型取自己 logo 的主色：Antigravity 蓝、OpenAI 绿、OpenCode 黑底白字（图标反色）。 */
+.backend-antigravity { background: rgb(63 125 246 / 12%); color: #2a62d0; }
+.backend-codex { background: rgb(16 163 127 / 12%); color: #0b7a5f; }
+.backend-opencode { background: #27272a; color: #fafafa; }
+.backend-opencode img { filter: invert(1); }
+:global(html.dark) .backend-antigravity { color: #7ea6ff; }
+:global(html.dark) .backend-codex { color: #3fcf9f; }
+:global(html.dark) .backend-codex img { filter: invert(1); }
+:global(html.dark) .backend-opencode { background: #e4e4e7; color: #18181b; }
+:global(html.dark) .backend-opencode img { filter: none; }
 </style>

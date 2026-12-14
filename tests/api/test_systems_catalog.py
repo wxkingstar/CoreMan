@@ -404,8 +404,14 @@ async def turn_again(db_session: AsyncSession) -> tuple[Any, User, Task]:
 
 
 async def test_budget_and_repeats(
-    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # The real budget is 2000 calls; walking up to it took 40 seconds of the suite.
+    monkeypatch.setattr(tools, "MAX_CALLS", 20)
     _, member, task = await turn(db_session)
     auth = bearer(app, task, member)
     args = {"system": "stock"}

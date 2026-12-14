@@ -127,14 +127,21 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ensureSeatCredential()
 	bound := bindings.Get(req.SessionID)
 	if bound != "" {
-		importCarried(filepath.Join(sessionStore.AbsDir(), req.SessionID), req.WorkingDir)
+		importCarried(filepath.Join(sessionStore.AbsDir(), req.SessionID), req.WorkingDir, bound)
 	}
 	if bound != "" {
 		log.Printf("Resuming opencode session=%s for session_id=%s", bound, req.SessionID)
 	}
 	input, forked := turnInput(&req, model, bound, uploadDir, systemFile)
+	if input.IsResume && !forked && sessionGone(input.Session) {
+		// 2.x would quietly start an empty session under this ID; the
+		// handlers rebuild the turn as for a resume that found nothing.
+		log.Printf("Bound opencode session=%s is gone; the turn starts a new session", input.Session)
+		input.Gone = true
+	}
 	if forked {
 		// The handler takes the gate; one it never took must not keep the
 		// source held.
@@ -186,7 +193,11 @@ func listModels() []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "opencode", "models", "opencode-go")
+	args := []string{"models", "opencode-go"}
+	if v2() {
+		args = []string{"models", "--standalone"} // 2.x lists every provider and takes no filter
+	}
+	cmd := exec.CommandContext(ctx, "opencode", args...)
 	cmd.Env = cleanEnv(nil)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -238,7 +249,9 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 		"capabilities": map[string]bool{
 			"feishu_personal_tools_v1": true,
 			// Feishu group chats can mount the group docs MCP (coreman_feishu_docs).
-			"feishu_group_docs_v1":    true,
+			"feishu_group_docs_v1": true,
+			// Work task turns outside a group mount it too (COREMAN_FEISHU_DOCS_SCOPE=work).
+			"feishu_work_docs_v1":     true,
 			"wecom_personal_tools_v1": true,
 			"owner_session_view_v1":   true,
 			"systems_catalog_v1":      true,

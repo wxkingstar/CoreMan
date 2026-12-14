@@ -53,6 +53,10 @@ class RelayInterruptedError(RelayError):
         self.code = code
 
 
+class WorkspacePrepareError(RelayError):
+    """节点开轮前没能准备好这个会话的工作目录（请求没有到驱动，没有任何副作用）。"""
+
+
 class RelayBusyError(RelayError):
     """运行时节点满载：对话排队超过上限仍未开始执行（没有任何副作用）。"""
 
@@ -345,6 +349,8 @@ class RelayClient:
                     body = (await resp.aread())[:500].decode(errors="replace")
                     if resp.status_code == 409 and (code := _error_code(body)):
                         raise LiveConflictError(code)
+                    if resp.status_code == 500 and (reason := _prepare_failure(body)) is not None:
+                        raise WorkspacePrepareError(reason)
                     raise RelayError(f"HTTP {resp.status_code}: {body}")
                 lines = resp.aiter_lines()
                 while not parser.done:
@@ -476,3 +482,17 @@ def _ms(started: float) -> int:
 
 def _str(value: Any) -> str | None:
     return str(value) if value is not None else None
+
+
+def _prepare_failure(body: str) -> str | None:
+    """节点回的 `workspace_prepare_failed` 错误体里的原因；不是这种错误时返回 None。"""
+    import json
+
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    error = parsed.get("error") if isinstance(parsed, dict) else None
+    if not isinstance(error, dict) or error.get("code") != "workspace_prepare_failed":
+        return None
+    return str(error.get("message") or "")

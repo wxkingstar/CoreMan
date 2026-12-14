@@ -30,7 +30,7 @@ from coreman.core.db.models import (
     SkillSource,
     User,
 )
-from coreman.core.knowledge import global_skills
+from coreman.core.knowledge import global_skills, mcp_pool
 from coreman.core.knowledge import skill_policy as policy
 from coreman.core.knowledge.catalog_sync import CatalogAccessError, fetch_catalog, sync_catalog
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD, git_username, https_repository
@@ -445,7 +445,11 @@ async def update_skill(
     await apply_skill(session, row, body, request)
     is_global = await global_skills.is_global(session, row.id)
     # 停用照常允许（紧急止损）；其余会让员工没法自动装上的改动，须先取消全局。
-    if is_global and row.enabled and (reason := global_skills.problem(row)):
+    if (
+        is_global
+        and row.enabled
+        and (reason := global_skills.problem(row, pooled=await mcp_pool.pooled(session, row.id)))
+    ):
         raise ApiError(409, 409, f"这是全局技能，{reason}；请先取消全局再修改")
     await audited(session, request, actor, "skill.update", str(row.id))
     return {"code": 0, "data": skill_out(row, is_global=is_global)}
@@ -612,7 +616,7 @@ async def set_global(
     cipher = request.app.state.cipher
     data: dict[str, Any]
     if body.is_global:
-        if reason := global_skills.problem(row):
+        if reason := global_skills.problem(row, pooled=await mcp_pool.pooled(session, identity)):
             raise ApiError(422, 422, reason)
         if entry is None:
             session.add(GlobalSkill(skill_id=identity, set_by=actor.id))

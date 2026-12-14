@@ -61,14 +61,16 @@ def test_delta_export_lists_everything_that_travels(agent, source):
     (source / ".env").write_text("TOKEN=1\n")
     (source / ".coreman-memory").mkdir(exist_ok=True)
     (source / ".coreman-memory/MEMORY.md").write_text("memory goes through the platform\n")
-    (source / "docs/.coreman-x").write_text("daemon-private names never travel\n")
+    (source / "docs/.coreman-tmp-x").write_text("daemon-private names never travel\n")
+    (source / "docs/.coreman-x").write_text("a name the employee made up travels\n")
     export = call(agent, "export", "one", delta=True, git=True)
     paths = {entry["path"] for entry in export["manifest"]}
     assert {"keep.txt", "docs/a.md", "latest", f"{WORKTREES}/s1/file.txt"} <= paths
     assert not any(
         p.startswith(("node_modules", ".env", ".coreman-memory", ".coreman-state")) for p in paths
     )
-    assert "docs/.coreman-x" not in paths
+    assert "docs/.coreman-tmp-x" not in paths
+    assert "docs/.coreman-x" in paths
     files = [entry for entry in export["manifest"] if "link" not in entry]
     assert all(isinstance(entry["mtime"], int) and len(entry["hash"]) == 64 for entry in files)
     # 增量同步按文件比对，不走「目标重新克隆」那条路。
@@ -190,3 +192,95 @@ def test_files_changed_just_now_are_hashed_but_not_cached(agent, source, monkeyp
     monkeypatch.setattr(workspace_module, "wall_ns", lambda: newest + margin + 10**10)
     call(agent, "export", "one", delta=True)
     assert any(key[0].endswith("/keep.txt") for key in agent.delta_digests)
+
+
+@pytest.mark.parametrize("delta", [False, True])
+def test_absolute_links_into_the_workspace_travel_as_relative_ones(agent, source, tmp_path, delta):
+    """绝对路径的链接换了节点就指不到了：指向目录里的改写成相对的带走，指向外面的照旧不带。"""
+    (source / "docs/deep").mkdir()
+    (source / "docs/deep/abs").symlink_to(source / "keep.txt")
+    (source / "docs/dir").symlink_to(source / "docs/deep")
+    (source / "self").symlink_to(source)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("x\n")
+    (source / "out").symlink_to(outside)
+    (source / ".env").write_text("TOKEN=1\n")
+    (source / "secret").symlink_to(source / ".env")
+    export = call(agent, "export", "one", **({"delta": True} if delta else {}))
+    links = {entry["path"]: entry["link"] for entry in export["manifest"] if "link" in entry}
+    assert links["docs/deep/abs"] == "../../keep.txt"
+    assert links["docs/dir"] == "deep"
+    assert links["self"] == "."
+    assert "out" not in links and "secret" not in links
+    assert {"out", "secret"} <= set(export["excluded"])
+
+
+def _venv(folder):
+    (folder / "bin").mkdir(parents=True)
+    (folder / "pyvenv.cfg").write_text("home = /usr/bin\n")
+    (folder / "bin/activate").write_text("# activate\n")
+    (folder / "lib/site-packages").mkdir(parents=True)
+    (folder / "lib/site-packages/pkg.py").write_text("x = 1\n")
+    (folder / ".gitignore").write_text("*\n")
+
+
+@pytest.mark.parametrize("delta", [False, True])
+def test_virtualenvs_under_other_names_stay_behind(agent, source, delta):
+    """里面写死了本机路径，带过去也用不了：和 .venv 一样不带。"""
+    _venv(source / "tools/.venv-report")
+    # 把项目目录本身建成了虚拟环境：里面的文件是员工的，照常带走。
+    _venv(source / "svc")
+    (source / "svc/main.py").write_text("print(1)\n")
+    export = call(agent, "export", "one", **({"delta": True} if delta else {}))
+    paths = {entry["path"] for entry in export["manifest"]}
+    assert not any(path.startswith("tools/.venv-report") for path in paths)
+    assert "tools/.venv-report" in export["excluded"]
+    assert {"svc/main.py", "svc/pyvenv.cfg", "svc/lib/site-packages/pkg.py"} <= paths
+
+
+@pytest.mark.parametrize("delta", [False, True])
+def test_ignored_build_caches_of_a_checkout_stay_behind(agent, source, delta):
+    """被 Git 忽略的构建缓存能重新生成，不带；没被忽略的、不在检出里的同名目录是员工的东西。"""
+    repo = source / "web"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src/app.js").write_text("x\n")
+    (repo / ".gitignore").write_text("/dist/\n/.next/\n/out/\n/notes/\n/.claude/dist/\n")
+    (repo / "out").mkdir()
+    (repo / "out/tracked.txt").write_text("kept in git\n")
+    (repo / "build").mkdir()
+    (repo / "build/release.md").write_text("not ignored\n")
+    (repo / ".claude").mkdir()
+    (repo / ".claude/settings.json").write_text("{}\n")
+    git(repo, "init", "-q", "-b", "main")
+    git(repo, "add", "-f", ".gitignore", "src", "out/tracked.txt", "build", ".claude")
+    git(repo, "commit", "-qm", "init")
+    # 员工自己建的 worktree 也按它那个检出的忽略规则看。
+    git(repo, "worktree", "add", "-q", "-b", "feature", str(source / "wt"))
+    (source / "wt/dist").mkdir()
+    (source / "wt/dist/made.txt").write_text("x\n")
+    for name in ("dist", ".next", "notes", "out", ".claude/dist"):
+        (repo / name).mkdir(parents=True, exist_ok=True)
+        (repo / name / "made.txt").write_text("x\n")
+    # 缓存自己带着 .gitignore（内容是 *）也算被忽略。
+    (repo / ".pytest_cache").mkdir()
+    (repo / ".pytest_cache/.gitignore").write_text("*\n")
+    (repo / ".pytest_cache/lastfailed").write_text("{}\n")
+    (source / "dist").mkdir()
+    (source / "dist/report.pdf").write_text("deliverable\n")
+    export = call(agent, "export", "one", **({"delta": True} if delta else {}))
+    paths = {entry["path"] for entry in export["manifest"]}
+    assert not any(
+        path.startswith(("web/dist/", "web/.next/", "web/.pytest_cache/", "wt/dist/"))
+        for path in paths
+    )
+    assert {"web/dist", "web/.next", "web/.pytest_cache", "wt/dist"} <= set(export["excluded"])
+    assert {
+        "web/src/app.js",
+        "web/notes/made.txt",
+        "web/out/tracked.txt",
+        "web/out/made.txt",
+        "web/build/release.md",
+        "web/.claude/dist/made.txt",
+        "wt/src/app.js",
+        "dist/report.pdf",
+    } <= paths

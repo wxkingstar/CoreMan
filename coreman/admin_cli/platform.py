@@ -1,4 +1,4 @@
-"""平台管理：平台设置、模型目录与价格、平台应用、接口调用方、审计日志、统计、对话记录、任务平台与个人助理。"""
+"""平台管理：平台设置、模型目录与价格、平台应用、接口调用方、审计日志、统计、对话记录、任务平台、仓库放行与个人助理。"""
 
 from __future__ import annotations
 
@@ -13,9 +13,15 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
 from coreman.admin_cli.client import PAGE_SIZE, AdminClient, CliError, one
-from coreman.core.db.models import CAPABILITIES, WORK_TASK_PRIORITIES, WORK_TASK_STATUSES
+from coreman.core.db.models import (
+    CAPABILITIES,
+    REPO_GATE_KINDS,
+    WORK_TASK_PRIORITIES,
+    WORK_TASK_STATUSES,
+)
 from coreman.core.relay.models import backend_of
 from coreman.core.settings_schema import SettingsPatch
+from coreman.core.work_tasks import gate
 
 SETTINGS = "/api/admin/settings"
 ALERTS = "/api/admin/alert-settings"
@@ -28,6 +34,7 @@ JWT_KEYS = "/api/admin/jwt-keys"
 AUDIT = "/api/admin/audit-logs"
 CHATS = "/api/admin/chat-logs"
 TASKS = "/api/admin/work-tasks"
+REPO_GATES = "/api/admin/repo-gates"
 ASSISTANTS = "/api/admin/assistants"
 ONBOARDING = "/api/admin/onboarding"
 # 设置页里篇幅很长的提示词段落：show 只显示字数，全文用 get 看。
@@ -43,6 +50,7 @@ def register(sub: Any) -> None:
     register_stats(sub)
     register_chats(sub)
     register_tasks(sub)
+    register_repo_gates(sub)
     register_assistants(sub)
     register_onboarding(sub)
 
@@ -1257,7 +1265,7 @@ def register_tasks(sub: Any) -> None:
     p.add_argument("--bot", metavar="AI员工", help="承接任务的 AI 员工（同 --assignee bot:…）")
     p.add_argument("--chat-id", help="群聊 id")
     p.add_argument("--keyword", help="在编号、标题与摘要里搜索")
-    p.add_argument("--include-shadow", action="store_true", help="包含调度试运行（shadow）的记录")
+    p.add_argument("--include-shadow", action="store_true", help="包含调度员旁听（shadow）时的记录")
     p.add_argument(
         "--all",
         action="store_true",
@@ -1306,6 +1314,15 @@ def register_tasks(sub: Any) -> None:
     )
     p.add_argument("text", nargs="?", default="", help="补充说明（decline、reject、other 必填）")
     p.add_argument("--ask-id", help="问题 id（默认取任务当前的问题）")
+    p.add_argument(
+        "--pick",
+        action="append",
+        metavar="条目=选项",
+        help="逐条答复（选项 items）时每条选哪个，如 q1=a；可写多次，没写的按推荐",
+    )
+    p.add_argument(
+        "--note", action="append", metavar="条目=备注", help="逐条答复时某条的备注，可写多次"
+    )
 
     for name, help_text in (
         ("comment", "评论；AI 员工停下来等人时，能管这件事的人评论会交回它接着做"),
@@ -1316,7 +1333,7 @@ def register_tasks(sub: Any) -> None:
         p = leaf(ops, name, help_text, tasks_text)
         p.add_argument("code", help="任务编号")
         p.add_argument("text", nargs="?" if name != "comment" else None, default="", help="内容")
-        if name == "cancel":
+        if name in ("cancel", "complete"):
             add_yes(p)
 
     p = leaf(ops, "update", "修改任务（只改给出的字段）", tasks_update)
@@ -1345,18 +1362,6 @@ def register_tasks(sub: Any) -> None:
     p = leaf(ops, "attachments-upload", "给任务上传一个附件", tasks_attachments_upload)
     p.add_argument("code", help="任务编号")
     p.add_argument("file", help="本机文件路径")
-
-    p = leaf(
-        ops,
-        "followup",
-        "交付后还要人处理的事：勾成办了、改回没办，或建成一件新任务（序号见 show）",
-        tasks_followup,
-    )
-    p.add_argument("code", help="任务编号")
-    p.add_argument("number", type=int, metavar="序号", help="show 里「还要人处理的事」的序号")
-    how = p.add_mutually_exclusive_group()
-    how.add_argument("--undo", action="store_true", help="改回没办")
-    how.add_argument("--as-task", action="store_true", help="建成一件新任务（建的人是你）再勾掉")
 
     p = leaf(ops, "stats", "运营统计：积压、各来源处理时长、交接次数、一次验收通过率", tasks_stats)
     p.add_argument("--days", type=int, default=30, help="统计最近几天（1-365）")
@@ -1529,11 +1534,11 @@ def print_task(data: dict[str, Any]) -> None:
             keys.append("other=其他")
         print(f"选项：{'，'.join(keys)}（{'、'.join(ask['needs_text'])} 要写说明）")
         print(f"问题 id：{ask['id']}；能回答：{output.text(ask['can_answer'])}")
-    followups = (data.get("overview") or {}).get("followups")
-    if followups:
-        print("\n还要人处理的事（coreman tasks followup 编号 序号 勾掉）：")
-        for item in followups:
-            print(followup_line(item))
+    after = (data.get("overview") or {}).get("aftercare")
+    if after:
+        print("\n交付后的安排：")
+        for item in after:
+            print(aftercare_line(item))
     if data.get("children"):
         print("\n子任务：")
         output.table(
@@ -1656,13 +1661,32 @@ async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:
         if args.option in ask["needs_text"] and not args.text.strip():
             raise CliError(f"选 {args.option} 要写一句说明")
         ask_id = ask["id"]
-    body = {"ask_id": ask_id, "option": args.option, "text": args.text}
+    body: dict[str, Any] = {"ask_id": ask_id, "option": args.option, "text": args.text}
+    # 逐条答复（选项 items）：--pick q1=a、--note q1=备注，按条目 key。
+    for flag, key in (("pick", "picks"), ("note", "notes")):
+        pairs = {}
+        for raw in getattr(args, flag) or []:
+            name, sep, value = raw.partition("=")
+            if not sep or not name.strip():
+                raise CliError(f"--{flag} 要写成 条目=值，例如 q1=a")
+            pairs[name.strip()] = value
+        if pairs:
+            body[key] = pairs
     return echo(args, await c.request("POST", f"{TASKS}/{args.code}/answer", body=body))
 
 
 async def tasks_text(c: AdminClient, args: argparse.Namespace) -> int:
     if args.operation == "cancel" and not args.yes:
         raise CliError(f"取消 {args.code} 会通知相关的人，确认无误后加 --yes 再执行")
+    if args.operation == "complete" and not args.yes:
+        # 关这件会把下面没结束的子任务一并取消：还在执行的先提示，确认后加 --yes。
+        running = (await c.get(f"{TASKS}/{args.code}")).get("running_descendants") or []
+        if running:
+            codes = "、".join(f"{r['code']} {r['title']}" for r in running[:5])
+            raise CliError(
+                f"{args.code} 下面有 {len(running)} 件子任务正在执行（{codes}），"
+                "完成这件会一并叫停并取消它们；确认后加 --yes 再执行"
+            )
     path = f"{TASKS}/{args.code}/{args.operation}"
     return echo(args, await c.request("POST", path, body={"text": args.text}))
 
@@ -1756,30 +1780,20 @@ async def tasks_watch(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
-def followup_line(item: dict[str, Any]) -> str:
-    number = item["index"] + 1
-    if item["task"]:
-        state = f"已建成 {item['task']}"
-    elif item["done"]:
-        state = f"{item['by'] or '有人'}办了"
-    else:
-        state = "没办"
-    return f"{number}. [{state}] {item['text']}"
+AFTERCARE_KINDS = {
+    "check": "验收",
+    "decide": "拍板",
+    "todo": "待办",
+    "ai": "AI 接着做",
+    "notice": "知会",
+}
 
 
-async def tasks_followup(c: AdminClient, args: argparse.Namespace) -> int:
-    if args.number < 1:
-        raise CliError("序号从 1 开始，见 coreman tasks show 里「还要人处理的事」")
-    body = {"done": not args.undo, "as_task": args.as_task}
-    path = f"{TASKS}/{args.code}/followups/{args.number - 1}"
-    data = await c.request("POST", path, body=body)
-    if args.json:
-        output.dump(data)
-        return 0
-    items = (data.get("overview") or {}).get("followups") or []
-    item = next((i for i in items if i["index"] == args.number - 1), None)
-    print(f"{data['code']}  {followup_line(item) if item else '已更新'}")
-    return 0
+def aftercare_line(item: dict[str, Any]) -> str:
+    line = f"- {AFTERCARE_KINDS.get(item['kind'], item['kind'])}：{item['to_name']} {item['text']}"
+    if item["code"]:
+        line += f"（{item['code']} {item['status'] or '-'}）"
+    return line
 
 
 async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
@@ -1815,6 +1829,77 @@ async def tasks_stats(c: AdminClient, args: argparse.Namespace) -> int:
             ("平均处理小时", "avg_hours"),
         ],
     )
+    return 0
+
+
+# ---- 仓库放行 ----
+
+
+def register_repo_gates(sub: Any) -> None:
+    ops = group(sub, "repo-gates", "仓库放行：这个仓库的合并、上线由谁点同意")
+    leaf(ops, "list", "列出登记的仓库", repo_gates_list)
+    p = leaf(ops, "set", "登记或修改一个仓库（整条覆盖）", repo_gates_set)
+    p.add_argument("repo", help="<组织>/<仓库>，也可以写仓库链接")
+    p.add_argument(
+        "--kind",
+        required=True,
+        choices=REPO_GATE_KINDS,
+        help="external 面向外部用户，internal 内部系统",
+    )
+    p.add_argument(
+        "--approver",
+        action="append",
+        required=True,
+        metavar="成员",
+        help="放行人（登录名、邮箱、姓名或 id），可重复；先后就是询问的顺序",
+    )
+    p.add_argument("--note", default="", help="备注")
+    leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
+
+
+def repo_gate_path(raw: str) -> str:
+    """接口按路径收仓库名；链接先在这边化成 <组织>/<仓库>，认不出的原样交给接口报错。"""
+    return f"{REPO_GATES}/{gate.normalize(raw) or raw}"
+
+
+def repo_gate_approvers(row: dict[str, Any]) -> str:
+    return "、".join(
+        u["name"] + ("" if u["active"] else "（已停用）") for u in row.get("approvers") or []
+    )
+
+
+async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = await c.get(REPO_GATES)
+    if args.json:
+        output.dump(rows)
+    else:
+        output.table(
+            rows,
+            [
+                ("仓库", "repo"),
+                ("类型", "kind"),
+                ("放行人", repo_gate_approvers),
+                ("备注", "note"),
+                ("更新时间", "updated_at"),
+            ],
+        )
+    return 0
+
+
+async def repo_gates_set(c: AdminClient, args: argparse.Namespace) -> int:
+    approvers = [(await c.user(ref))["id"] for ref in args.approver]
+    body = {"kind": args.kind, "approvers": approvers, "note": args.note}
+    data = await c.request("PUT", repo_gate_path(args.repo), body=body)
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已登记 {data['repo']}（{data['kind']}），放行人：{repo_gate_approvers(data)}")
+    return 0
+
+
+async def repo_gates_remove(c: AdminClient, args: argparse.Namespace) -> int:
+    await c.request("DELETE", repo_gate_path(args.repo))
+    print(f"已删除 {gate.normalize(args.repo) or args.repo} 的登记")
     return 0
 
 

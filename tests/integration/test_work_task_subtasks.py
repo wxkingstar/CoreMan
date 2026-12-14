@@ -342,7 +342,9 @@ async def test_a_dispatcher_led_task_may_ask_people_more_often(db_session):
     for n in range(agent_tools.MAX_ASKS_PER_CHAIN):
         assert "code" in await ask(n)
     refused = await ask(9)
-    assert refused["stop"] is True and "3 次" in refused["message"]
+    # 次数用完不停下这一轮：告诉它改怎么办。
+    assert refused["error"] == "ask_limit_reached" and refused["stop"] is False
+    assert "3 次" in refused["message"] and "report_stuck" in refused["message"]
 
     parent.source, parent.dispatcher_bot_id = "dispatch", lead.id
     await db_session.flush()

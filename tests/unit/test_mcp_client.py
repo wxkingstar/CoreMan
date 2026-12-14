@@ -1,0 +1,76 @@
+"""平台调 MCP 系统的工具：握手、带会话号、JSON 和 SSE 回应、工具报错、身份没通过。"""
+
+from __future__ import annotations
+
+import json
+
+import httpx
+import pytest
+
+from coreman.core.systems_catalog import mcp_client
+from coreman.core.work_tasks import ship
+
+URL = "https://mcp.example.com/mcp"
+
+
+def _server(result: dict, *, sse: bool = False, status: int = 200):
+    seen: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        seen.append({"body": body, "headers": dict(request.headers)})
+        if status != 200:
+            return httpx.Response(status)
+        if body["method"] == "initialize":
+            return httpx.Response(
+                200,
+                json={"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}},
+                headers={"mcp-session-id": "s-1"},
+            )
+        if body["method"] == "notifications/initialized":
+            return httpx.Response(202)
+        reply = {"jsonrpc": "2.0", "id": body["id"], "result": result}
+        if sse:
+            text = f"event: message\ndata: {json.dumps(reply)}\n\n"
+            return httpx.Response(200, text=text, headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json=reply)
+
+    return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
+
+
+async def test_calls_the_tool_with_the_session_and_token():
+    seen, http = _server({"content": [{"type": "text", "text": "merged abc"}]})
+    result = await mcp_client.call_tool(URL, "tok", "pr_merge", {"repo": "r"}, http=http)
+    assert result == mcp_client.ToolResult(True, "merged abc", {})
+    call = seen[-1]
+    assert call["body"]["params"] == {"name": "pr_merge", "arguments": {"repo": "r"}}
+    assert call["headers"]["authorization"] == "Bearer tok"
+    assert call["headers"]["mcp-session-id"] == "s-1"
+    assert call["headers"]["mcp-protocol-version"] == "2025-06-18"
+
+
+async def test_reads_event_stream_and_tool_errors():
+    seen, http = _server(
+        {"isError": True, "content": [{"type": "text", "text": "no permission"}]}, sse=True
+    )
+    result = await mcp_client.call_tool(URL, "tok", "pr_merge", {}, http=http)
+    assert not result.ok and result.text == "no permission"
+
+
+async def test_refused_identity_raises():
+    seen, http = _server({}, status=401)
+    with pytest.raises(mcp_client.McpError) as refused:
+        await mcp_client.call_tool(URL, "tok", "pr_merge", {}, http=http)
+    assert "401" in refused.value.reason
+
+
+def test_argument_template():
+    values = {"owner": "o", "repo": "r", "number": "7", "tag": ""}
+    assert ship.render(
+        '{"repo": "{owner}/{repo}", "number": "{number}", "tag": "{tag}"}', values
+    ) == {
+        "repo": "o/r",
+        "number": 7,
+    }
+    with pytest.raises(mcp_client.McpError):
+        ship.render("[]", values)

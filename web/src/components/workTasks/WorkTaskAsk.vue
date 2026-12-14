@@ -1,7 +1,8 @@
 <script setup lang="ts">
 /**
  * 待选择事项：一个问题、几个选项按钮，最后固定「其他」。要写理由的选项和「其他」点了先出输入框。
- * 飞书卡片上同时有一份，哪边先回答哪边生效。
+ * 飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
+ * 默认选中推荐的，一起提交。
  */
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -15,11 +16,71 @@ const { t } = useI18n()
 const picked = ref('')
 const text = ref('')
 const busy = ref(false)
+const items = computed(() => props.ask.items ?? [])
+const picks = ref<Record<string, string>>(
+  Object.fromEntries(items.value.map(item => [item.key, item.recommended])),
+)
+const notes = ref<Record<string, string>>({})
 const options = computed(() => [
-  ...props.ask.options,
+  // 逐条作答的提交按钮单独放在条目下面。
+  ...props.ask.options.filter(o => o.key !== 'items'),
   ...(props.ask.other ? [{ key: 'other', label: t('workTasks.other') }] : []),
 ])
 const needsText = computed(() => props.ask.needs_text.includes(picked.value))
+
+// 任务页上展示背景全文：一行一段，行首的短标题（「这次变了什么：」）加粗，网址可点。
+// 列表里的紧凑卡仍用截断的那一行。
+type Piece = { text: string } | { url: string }
+const URL = /(https?:\/\/[^\s，。；、）)》」｜|]+)/
+const LABEL = /^([^：:\s/][^：:/]{0,13})[：:](?!\/)/
+function pieces(text: string): Piece[] {
+  return text.split(URL).flatMap((s, i) => (!s ? [] : [i % 2 === 1 ? { url: s } : { text: s }]))
+}
+// 发布卡：平台查的这次会一起上线哪些 PR（回滚时是会撤下的）。
+const plan = computed(() => props.compact ? undefined : props.ask.release?.plan)
+const planPrs = computed(() => {
+  const p = plan.value
+  if (!p) return []
+  return (p.rolled_back_count ? p.rolled_back : p.prs) ?? []
+})
+const planHead = computed(() => {
+  const p = plan.value
+  if (!p) return ''
+  if (p.rolled_back_count) return t('workTasks.releasePlanRollback', { n: p.rolled_back_count })
+  if (p.same || !p.count) return t('workTasks.releasePlanNone')
+  return t('workTasks.releasePlanPrs', { n: p.count })
+})
+
+const contextLines = computed(() => {
+  if (props.compact || !props.ask.context_full) return []
+  return props.ask.context_full
+    .split('\n')
+    .map(line => line.trim())
+    .filter(Boolean)
+    .map(line => {
+      const label = LABEL.exec(line)?.[0] ?? ''
+      return { label, pieces: pieces(line.slice(label.length)) }
+    })
+})
+
+async function submitItems(): Promise<void> {
+  busy.value = true
+  try {
+    const detail = await workTasks.answer(props.code, {
+      ask_id: props.ask.id,
+      option: 'items',
+      text: text.value.trim(),
+      picks: picks.value,
+      notes: Object.fromEntries(Object.entries(notes.value).filter(([, v]) => v.trim())),
+    })
+    text.value = ''
+    emit('answered', detail)
+  } catch (e) {
+    ElMessage.error(errorMessage(e))
+  } finally {
+    busy.value = false
+  }
+}
 
 async function submit(option: string): Promise<void> {
   if (props.ask.needs_text.includes(option) && picked.value !== option) {
@@ -73,6 +134,7 @@ async function submit(option: string): Promise<void> {
       >{{ ask.merge.title || t('workTasks.mergePr') }}</a>
       <code v-if="ask.merge.head">{{ ask.merge.head.slice(0, 7) }}</code>
       <a
+        v-if="ask.merge.preview_url"
         :href="ask.merge.preview_url"
         target="_blank"
         rel="noopener noreferrer"
@@ -84,6 +146,103 @@ async function submit(option: string): Promise<void> {
         rel="noopener noreferrer"
         data-test="ask-merge-report"
       >{{ t('workTasks.mergeReport') }}</a>
+      <span
+        v-if="ask.merge.report_note"
+        class="muted"
+        data-test="ask-merge-note"
+      >{{ ask.merge.report_note }}</span>
+      <template v-if="ask.merge.light">
+        <span
+          class="muted"
+          data-test="ask-merge-light"
+        >{{ t('workTasks.mergeLight', { lines: ask.merge.lines ?? 0, files: ask.merge.files?.length ?? 0 }) }}</span>
+        <pre class="task-ask-diff">{{ ask.merge.patch }}</pre>
+      </template>
+    </div>
+    <div
+      v-else-if="ask.release"
+      class="task-ask-merge"
+      data-test="ask-release"
+    >
+      <span>{{ t('workTasks.releaseFirst') }}</span>
+      <a
+        :href="ask.release.repo_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ ask.release.owner }}/{{ ask.release.repo }}</a>
+      <code>{{ ask.release.env }}</code>
+      <code v-if="ask.release.tag">{{ ask.release.tag }}</code>
+      <a
+        v-if="ask.release.report_url"
+        :href="ask.release.report_url"
+        target="_blank"
+        rel="noopener noreferrer"
+      >{{ t('workTasks.releaseReport') }}</a>
+      <div
+        v-if="plan"
+        class="task-ask-plan"
+        data-test="ask-release-plan"
+      >
+        <span
+          v-if="plan.error || plan.unknown"
+          class="muted"
+        >{{ t('workTasks.releasePlanUnknown', { reason: plan.error || plan.unknown }) }}</span>
+        <template v-else>
+          <strong>{{ planHead }}</strong>
+          <span
+            v-if="plan.online && plan.target"
+            class="muted"
+          >{{ plan.online }} → {{ plan.target }}</span>
+          <ul v-if="planPrs.length">
+            <li
+              v-for="pr in planPrs"
+              :key="pr.number"
+            >
+              <a
+                v-if="pr.url"
+                :href="pr.url"
+                target="_blank"
+                rel="noopener noreferrer"
+              >#{{ pr.number }}</a>
+              <span v-else>#{{ pr.number }}</span>
+              {{ pr.title }}<span
+                v-if="pr.by"
+                class="muted"
+              >（{{ pr.by }}）</span>
+            </li>
+          </ul>
+          <span
+            v-if="plan.unrecorded"
+            class="muted"
+          >{{ t('workTasks.releasePlanUnrecorded') }}</span>
+        </template>
+      </div>
+    </div>
+    <div
+      v-else-if="contextLines.length"
+      class="task-ask-context"
+      data-test="ask-context-full"
+    >
+      <p
+        v-for="(line, i) in contextLines"
+        :key="i"
+      >
+        <strong v-if="line.label">{{ line.label }}</strong>
+        <template
+          v-for="(piece, j) in line.pieces"
+          :key="j"
+        >
+          <a
+            v-if="'url' in piece"
+            :href="piece.url"
+            target="_blank"
+            rel="noopener noreferrer"
+          >{{ piece.url }}</a>
+          <template v-else>
+            {{ piece.text }}
+          </template>
+        </template>
+      </p>
     </div>
     <div
       v-else-if="ask.context"
@@ -91,12 +250,75 @@ async function submit(option: string): Promise<void> {
     >
       {{ t('workTasks.askContext') }}{{ ask.context }}
     </div>
+    <div
+      v-if="items.length && compact"
+      class="muted"
+      data-test="ask-items-compact"
+    >
+      {{ t('workTasks.itemsCompact', { n: items.length }) }}
+    </div>
+    <div
+      v-else-if="items.length"
+      class="task-ask-items"
+      data-test="ask-items"
+    >
+      <div
+        v-for="(item, n) in items"
+        :key="item.key"
+        class="task-ask-item"
+        :data-test="`ask-item-${item.key}`"
+      >
+        <div class="task-ask-item-question">
+          {{ n + 1 }}. {{ item.question }}
+        </div>
+        <el-radio-group
+          v-model="picks[item.key]"
+          size="small"
+        >
+          <el-radio-button
+            v-for="option in item.options"
+            :key="option.key"
+            :value="option.key"
+            :data-test="`ask-item-${item.key}-${option.key}`"
+          >
+            {{ option.key === item.recommended ? `${option.label}（${t('workTasks.itemsRecommended')}）` : option.label }}
+          </el-radio-button>
+        </el-radio-group>
+        <el-input
+          v-model="notes[item.key]"
+          size="small"
+          maxlength="300"
+          :placeholder="t('workTasks.itemNote')"
+          :data-test="`ask-item-${item.key}-note`"
+        />
+      </div>
+      <el-input
+        v-model="text"
+        type="textarea"
+        :autosize="{ minRows: 2, maxRows: 6 }"
+        maxlength="2000"
+        :placeholder="t('workTasks.itemsExtra')"
+        data-test="ask-items-extra"
+      />
+      <div class="task-ask-actions">
+        <el-button
+          size="small"
+          type="primary"
+          :disabled="items.some(item => !picks[item.key])"
+          :loading="busy"
+          data-test="ask-items-submit"
+          @click="submitItems"
+        >
+          {{ t('workTasks.itemsSubmit') }}
+        </el-button>
+      </div>
+    </div>
     <div class="task-ask-options">
       <el-button
         v-for="(option, index) in options"
         :key="option.key"
         size="small"
-        :type="picked === option.key || (!picked && index === 0) ? 'primary' : 'default'"
+        :type="picked === option.key || (!picked && index === 0 && !items.length) ? 'primary' : 'default'"
         :plain="picked !== option.key"
         :loading="busy && picked === option.key"
         :data-test="`ask-option-${option.key}`"
@@ -145,8 +367,17 @@ async function submit(option: string): Promise<void> {
 .task-ask-question { font-weight: 600; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
+.task-ask-plan ul { margin: 0; padding-left: 18px; }
+.task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
+.task-ask-context { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; }
+.task-ask-context p { margin: 0; overflow-wrap: anywhere; }
+.task-ask-context strong { font-weight: 600; }
 .task-ask-options { display: flex; flex-wrap: wrap; gap: 6px; }
 .task-ask-options .el-button + .el-button { margin-left: 0; }
+.task-ask-items { display: flex; flex-direction: column; gap: 10px; }
+.task-ask-item { display: flex; flex-direction: column; gap: 4px; }
+.task-ask-item-question { font-size: 13px; }
 .task-ask-text { display: flex; flex-direction: column; gap: 6px; }
 .task-ask-actions { display: flex; justify-content: flex-end; gap: 6px; }
 .muted { color: var(--el-text-color-secondary); font-size: 12px; font-weight: normal; }

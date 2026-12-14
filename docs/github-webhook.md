@@ -1,0 +1,61 @@
+# GitHub webhook：事件叫醒任务
+
+开发类任务里，AI 员工等 CI、等合并、等发布结果原本要在一轮里守着（`gh run watch`、`gh pr checks`），
+或者等平台定时轮询。接上 GitHub webhook 后，员工推完代码就结束这一轮，事情发生时平台把结果交回它：
+
+| GitHub 事件 | 平台做什么 |
+|---|---|
+| `workflow_run`、`check_suite` 跑完 | 有任务用 `wait_for_ci` 在等这个 PR 的 CI：这个 PR 当前提交的检查都跑完后，把结论、没过的 job 和运行链接交回它。90 分钟没收到结果也叫它自己看一眼。 |
+| `pull_request` 合并 / 关掉 | 当场给这件事记「已合并」（或记一笔「被关掉了」），叫醒牵头的员工。定时轮询（`WORK_TASK_GITHUB_TOKEN`）退为 30 分钟一次的兜底。 |
+| `pull_request` 有新提交（synchronize） | 在任务上记下 PR 当前的提交（`delivery.head_sha`）和一条经过。 |
+| `push` 到默认分支 | 查这个仓库里还开着的任务 PR 能不能合并；变成冲突（`mergeable_state = dirty`）就叫醒牵头的员工，让它先派人解决冲突再问合并。需要令牌。 |
+| `pull_request_review` 批准、`issue_comment` 评论 `/merge` | 评论人是这件事的技术负责人（或合并卡问的那个人），而且提交和合并卡上的一致：当作他在合并卡上点了「同意合并」。GitHub 用户名要先对应到成员（见下）。 |
+| 发布 workflow 跑完（`workflow_run`） | 按 `GITHUB_DEPLOY_WORKFLOWS` 认出是哪个环境的发布：在包含这次合并的任务上记发布结果（环境、结论、运行链接，失败时带失败的 job 和步骤），叫醒牵头的员工。 |
+
+认不出的仓库、PR（没有开着的任务用到它）一律忽略。
+
+## 配置
+
+写进部署的环境变量：
+
+| 设置项 | 说明 |
+|---|---|
+| `GITHUB_WEBHOOK_SECRET` | webhook 的签名密钥（GitHub 上填的 Secret）。配了才开接口；不配时接口回 503，平台照旧只靠轮询。 |
+| `WORK_TASK_GITHUB_TOKEN` | 可选，但建议配。只读令牌（Pull requests、Checks、Actions、Contents 读）：查 PR 当前提交与能否合并、CI 每个 job 的结果、发布失败的步骤、某次发布是否包含这次合并。没配时 CI 结果按收到的事件算（只到 workflow 一级），冲突检查不做，发布只认合并提交本身。 |
+| `GITHUB_DEPLOY_WORKFLOWS` | 可选，JSON。哪些 workflow 是发布：仓库（`owner/name`，`"*"` 为所有仓库）→ {环境名: workflow 名的通配}。仓库自己的优先于 `"*"`。例：`{"*": {"test": "deploy-test*", "prod": "release*"}, "acme/web": {"staging": "Deploy staging"}}`。发布 workflow 不算进 CI 结果。 |
+
+处理在 scheduler 里，与任务巡检同一个循环（30 秒一轮）；接口只验签、去重、存下就回。
+
+## 在 GitHub 上配置
+
+在仓库或组织的 Settings → Webhooks 加一个（也可以用 GitHub App 的 webhook）：
+
+- **Payload URL**：`<PUBLIC_BASE_URL>/api/github/webhook`。这个地址要能从 GitHub 访问；管理台前面有 IP 白名单的，要为这个路径放行 GitHub 的 hook 地址段（见 GitHub 的 `/meta` 接口里的 `hooks`）。
+- **Content type**：`application/json`（`application/x-www-form-urlencoded` 也认）。
+- **Secret**：与 `GITHUB_WEBHOOK_SECRET` 相同。
+- **事件**：选 *Let me select individual events*，勾上：
+  - Pull requests
+  - Pull request reviews
+  - Issue comments
+  - Pushes
+  - Workflow runs
+  - Check suites（用 GitHub Actions 以外的 CI 时需要；只用 Actions 可以不勾）
+
+签名不对回 401，同一个 `X-GitHub-Delivery` 重投只记一次，不处理的事件回 202。GitHub 页面上的 Recent Deliveries 可以看每次的响应。
+
+## GitHub 用户名对应成员
+
+GitHub 上的批准、`/merge` 评论要认到成员，才算他的确认：
+
+```bash
+coreman users set alice --github-login alice-gh
+coreman users show alice        # 「GitHub 用户名」一行
+coreman users set alice --github-login ""   # 清除
+```
+
+只认这件事的技术负责人（任务群公告里的那位）或合并卡问的那个人；提交要和合并卡上的一致，之后有新提交的批准不算。
+
+## 员工怎么用
+
+任务的那一轮里多一个工具 `wait_for_ci(pr_url)`（只在配了 `GITHUB_WEBHOOK_SECRET` 时出现）：推完提交后调用它、结束这一轮。
+CI 已经跑完时直接返回结果；还有没结果的子任务时一起等，哪个先有结果先交回。

@@ -31,7 +31,7 @@ from coreman.core.auth.system_access import catalog_systems, token_subject
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BusinessSystem, InteractionState, Setting, SystemCall, User
 from coreman.core.db.models.oauth import OAuthClient, OAuthGrant
-from coreman.core.systems_catalog import confirm, member_tower, proxy, service
+from coreman.core.systems_catalog import card_view, confirm, member_tower, proxy, service
 from coreman.core.systems_catalog import member_tower_text as tower_text
 from coreman.core.systems_catalog.context import OWN_AGENT_TOKEN_TTL, Context
 from coreman.core.timeutils import aware_utc, utcnow
@@ -85,7 +85,10 @@ UNAVAILABLE = (
     "或你没有飞书身份）。写操作请到业务系统里自己操作，或在飞书里让 AI 员工去做。"
 )
 UNSUPPORTED = "成员本机调用不支持上传文件和批量提交。请到业务系统里操作，或在飞书里让 AI 员工去做。"
-FOOTER = "改动说明由 AI 整理，以详情里的请求为准。只有你本人能确认，60 分钟内有效。"
+FOOTER = (
+    "一句话说明、对象名称、原值和影响由 AI 整理，新值取自实际发出的请求，以详情为准。"
+    "只有你本人能确认，60 分钟内有效。"
+)
 
 
 class Result(BaseModel):
@@ -259,6 +262,9 @@ async def propose(ctx: Context, p: proxy.Prepared, args: proxy.Call) -> dict[str
         "headers": p.headers or None,
         "body": args.body,
         "note": args.note.model_dump(exclude_none=True) if args.note else None,
+        "labels": card_view.labels(
+            p.op, {path for path, _ in card_view.fields({"query": args.query, "body": args.body})}
+        ),
         "files": [],
         # Fixed now, so the business system sees one key however often it is run.
         "key": str(uuid.uuid4()),

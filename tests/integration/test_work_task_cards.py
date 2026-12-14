@@ -116,3 +116,36 @@ async def test_finishing_notifies_the_requester(db_session):
     notes = list(await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send")))
     assert [n.target for n in notes] == [{"user_id": "ou_alice"}]
     assert "已完成：订好了 A 场地" in str(notes[0].payload["card"])
+
+
+async def test_postponing_from_the_due_card_shows_the_new_time_in_the_viewers_zone(db_session):
+    from datetime import UTC, datetime, timedelta
+
+    from coreman.core.work_tasks import due
+
+    bot, _, _ = await seed_bot(db_session)
+    bot.platform = "feishu"
+    alice = await _person(db_session, "alice")
+    row = await service.create(
+        db_session, alice, title="交季度预算", due_at=datetime.now(UTC) + timedelta(hours=3)
+    )
+    inbound = InboundEvent(
+        bot_id=bot.id,
+        platform="feishu",
+        platform_msg_id="action:postpone",
+        kind="card_action",
+        chat_type="single",
+        chat_id="oc_dm_alice",
+        sender_platform_user_id="ou_alice",
+        payload={},
+        reply_context={"chat_id": "oc_dm_alice", "message_id": "om_due"},
+    )
+    db_session.add(inbound)
+    await db_session.flush()
+    action = {"task_id": cards.card_task_id(row), "event_key": due.EVENT_KEY, "level": "postpone:1"}
+    ctx = SimpleNamespace(public_base_url=BASE)
+    assert await work_task_cards.handle(db_session, ctx, bot, inbound, action) == "postponed"
+    await db_session.commit()
+    update = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "card_update"))
+    flat = str(update.payload["card"])
+    assert "已延期 1 天，截止改为" in flat and "<local_datetime" in flat and "UTC" not in flat

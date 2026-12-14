@@ -309,3 +309,124 @@ class WorkTaskMessage(Base):
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=text("now()")
     )
+
+
+class GithubWebhookEvent(Base):
+    """收到的 GitHub webhook 事件：接口验签后只存一份裁剪过的载荷，调度器按顺序处理。
+
+    `delivery_id` 是 GitHub 的 X-GitHub-Delivery，重投同一条只存一次。处理完记 `processed_at`
+    和 `outcome`（做了什么、为什么忽略），保留 30 天。
+    """
+
+    __tablename__ = "github_webhook_events"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", name="uq_github_webhook_events_delivery"),
+        Index(
+            "github_webhook_events_pending_idx",
+            "id",
+            postgresql_where=text("processed_at IS NULL"),
+        ),
+        Index("github_webhook_events_head_idx", "repo", "head_sha"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    delivery_id: Mapped[str] = mapped_column(Text)
+    event: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    # owner/name，小写。
+    repo: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    head_sha: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    pr_numbers: Mapped[list[int]] = mapped_column(ARRAY(Integer()), server_default=text("'{}'"))
+    sender: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, server_default=text("'{}'::jsonb"))
+    received_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+    processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    outcome: Mapped[str] = mapped_column(Text, server_default=text("''"))
+
+
+REPO_GATE_KINDS = ("external", "internal")
+
+
+class RepoGate(Base):
+    """仓库放行登记：这个仓库的合并、上线由谁点同意。
+
+    `kind`：external 面向外部用户（研发放行），internal 内部系统（系统负责人放行）。
+    `approvers` 是有序名单，任何一位点同意都算数；顺序只决定默认先问谁、没人答时提醒谁。
+    没登记的仓库照旧由调度员填问谁。
+    """
+
+    __tablename__ = "repo_gates"
+    __table_args__ = (
+        CheckConstraint("kind IN ('external', 'internal')", name="ck_repo_gates_kind"),
+    )
+    # owner/name，小写。
+    repo: Mapped[str] = mapped_column(Text, primary_key=True)
+    kind: Mapped[str] = mapped_column(Text)
+    approvers: Mapped[list[uuid.UUID]] = mapped_column(ARRAY(Uuid()), server_default=text("'{}'"))
+    note: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    updated_by: Mapped[uuid.UUID | None] = mapped_column(Uuid())
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )
+
+
+WORK_FEISHU_GRANT_STATUSES = ("asked", "authorizing", "active", "declined", "expired", "failed")
+WORK_FEISHU_GRANT_LIVE = ("asked", "authorizing", "active")
+
+
+class WorkTaskFeishuGrant(Base):
+    """一个人同意 AI 员工在一件事里以他的身份操作飞书文档（见 work_tasks.feishu_access）。
+
+    `root_id` 是顶层任务：整件事里这位员工以他的身份做的每一轮都能用，事情结束就失效。
+    `open_id`、`platform_user_id`、`tenant_key` 取自他点「同意」那次核验过的点击事件，
+    是这个员工的飞书应用下他的身份。`work_task_id` 是发起请求、在等的那件（可能是子任务）。
+    """
+
+    __tablename__ = "work_task_feishu_grants"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('asked', 'authorizing', 'active', 'declined', 'expired', 'failed')",
+            name="ck_work_task_feishu_grants_status",
+        ),
+        Index(
+            "work_task_feishu_grants_live_idx",
+            "root_id",
+            "bot_id",
+            "user_id",
+            postgresql_where=text("status IN ('asked', 'authorizing', 'active')"),
+        ),
+        Index(
+            "work_task_feishu_grants_pending_idx",
+            "status",
+            "expires_at",
+            postgresql_where=text("status IN ('asked', 'authorizing')"),
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, default=uuid.uuid4, server_default=text("gen_random_uuid()")
+    )
+    root_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("work_tasks.id", ondelete="CASCADE")
+    )
+    work_task_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("work_tasks.id", ondelete="CASCADE")
+    )
+    bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
+    user_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"))
+    chat_id: Mapped[str] = mapped_column(Text)
+    purpose: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    status: Mapped[str] = mapped_column(Text, server_default=text("'asked'"))
+    reason: Mapped[str] = mapped_column(Text, server_default=text("''"))
+    open_id: Mapped[str | None] = mapped_column(Text)
+    platform_user_id: Mapped[str | None] = mapped_column(Text)
+    tenant_key: Mapped[str | None] = mapped_column(Text)
+    # 点「同意」的那次卡片回调（队列里的 card_action）：发起飞书授权、查授权结果时用它当来源。
+    click_task_id: Mapped[int | None] = mapped_column(
+        BigInteger, ForeignKey("tasks.id", ondelete="SET NULL")
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=text("now()")
+    )

@@ -23,9 +23,10 @@ _ACQUIRE_SQL = text(
 UPDATE bot_leases SET holder_instance=:me, generation=generation+1,
                       acquired_at=now(), heartbeat_at=now(),
                       drain_requested_by=NULL, drain_requested_at=NULL, released_at=NULL,
-                      connection_state='connecting'
+                      handoff_requested_at=NULL, connection_state='connecting'
 WHERE bot_id=:bot_id AND platform=:platform
-  AND (holder_instance IS NULL OR heartbeat_at < now() - make_interval(secs => :stale))
+  AND (holder_instance IS NULL OR heartbeat_at < now() - make_interval(secs => :stale)
+       OR (handoff_requested_at IS NOT NULL AND holder_instance <> :me))
 RETURNING bot_id
 """
 )
@@ -54,8 +55,11 @@ async def acquirable(session: AsyncSession, platform: str) -> list[uuid.UUID]:
             Bot.enabled.is_(True),
             Bot.kind == "standard",
             BotLease.platform == platform,
-            # 与 _ACQUIRE_SQL 同源：排空标记不参与筛选，只看有没有活着的持有者。
-            (BotLease.holder_instance.is_(None)) | (BotLease.heartbeat_at < stale),
+            # 与 _ACQUIRE_SQL 同源：排空标记不参与筛选，只看有没有活着的持有者；持有者在交接时
+            # 心跳没过期也算可认领（交接请求方自己在排空，不会来认领）。
+            (BotLease.holder_instance.is_(None))
+            | (BotLease.heartbeat_at < stale)
+            | BotLease.handoff_requested_at.is_not(None),
         )
         .order_by(BotLease.bot_id)
     )
@@ -132,6 +136,7 @@ async def release(
                 connection_state=state,
                 drain_requested_by=None,
                 drain_requested_at=None,
+                handoff_requested_at=None,
             )
             .returning(BotLease.bot_id)
         )
@@ -149,6 +154,31 @@ async def set_state(
         .where(BotLease.bot_id == bot_id, BotLease.holder_instance == instance_id)
         .values(connection_state=state)
     )
+
+
+async def request_handoff(session: AsyncSession, instance_id: str) -> int:
+    """本实例要停机：把手上的租约都标成「请别的网关先连上再接手」；返回标了几条。
+
+    标记由接手方认领时清掉；没人接手时本实例照常排空释放，`release` 也会清掉它。
+    """
+    rows = (
+        await session.execute(
+            update(BotLease)
+            .where(BotLease.holder_instance == instance_id)
+            .values(handoff_requested_at=func.now())
+            .returning(BotLease.bot_id)
+        )
+    ).all()
+    return len(rows)
+
+
+async def standing(session: AsyncSession, keys: Sequence[uuid.UUID]) -> dict[uuid.UUID, BotLease]:
+    """这些 bot 的租约行此刻的样子（持有者、连接状态）；交出去的连接据此决定什么时候断。"""
+    if not keys:
+        return {}
+    stmt = select(BotLease).where(BotLease.bot_id.in_(list(keys)))
+    rows = (await session.execute(stmt, execution_options={"populate_existing": True})).scalars()
+    return {row.bot_id: row for row in rows}
 
 
 async def request_drain(session: AsyncSession, bot_id: uuid.UUID, by: str) -> None:

@@ -50,7 +50,7 @@ export interface RelayOut {
   model_health?: RuntimeHealthObservation | null
   last_model_failure?: RuntimeHealthObservation | null
   quota_observation?: QuotaObservation | null
-  unavailable_reason?: 'disabled' | 'root_pending' | 'not_installed' | 'login_required' | 'unknown' | null
+  unavailable_reason?: 'disabled' | 'root_pending' | 'not_installed' | 'login_required' | 'unknown' | 'seat_paused' | null
   runtime_node_id?: string | null; runtime_name?: string | null; workspace_root?: string | null
   /** 节点心跳是否新鲜（与运行时页的「在线」同源）。 */
   runtime_online?: boolean
@@ -59,6 +59,8 @@ export interface RelayOut {
   effective_models: string[]; default_model: string | null
   team_id: string | null; team_name: string | null; visibility: Visibility
   description: string | null; is_active: boolean
+  /** 在个人助理池里：只给个人助理用。 */
+  assistant_pool?: boolean
   rate_limit_5h_used_pct: Pct; rate_limit_5h_resets_at: string | null
   rate_limit_7d_used_pct: Pct; rate_limit_7d_resets_at: string | null
   rate_limit_probed_at: string | null
@@ -154,6 +156,8 @@ export interface BotOut {
   auto_switch: BotAutoSwitch
   /** 个人助理固定只换席位，auto_switch 是有效值、不可改；旧服务端不带这个键，按 false 处理。 */
   auto_switch_locked?: boolean
+  /** 固定模型：平台替它换运行时时不换到另一种 AI；旧服务端不带这个键，按 false 处理。 */
+  model_pinned?: boolean
   /** 部署配了判断服务（OPENAI_API_KEY）才能开启群聊旁听。 */
   group_observe_ready: boolean
   member_count: number; allowed_user_count: number
@@ -194,6 +198,8 @@ export interface BotIn {
   unprompted_system_tokens?: boolean
   /** 额度用完时自动换运行时的范围（只能在编辑时修改）；默认 on。 */
   auto_switch?: BotAutoSwitch
+  /** 固定模型（只能在编辑时修改）：平台替它换运行时时不换到另一种 AI；默认不固定。 */
+  model_pinned?: boolean
   enabled: boolean
   /** 扫码创建的飞书应用：凭证由服务端扫码会话交付，credentials 必须为空。 */
   feishu_registration_id?: string | null
@@ -360,6 +366,18 @@ export interface RuntimeOutboxItem {
 }
 /** 排空目标：实例与机器人严格二选一，两个都给或都不给后端返回 422。 */
 export interface DrainIn { instance_id?: string; bot_key?: string }
+
+// ---- 仓库放行 ----
+
+/** 仓库类型（`coreman/api/routers/repo_gates.py`）：面向外部用户 / 内部系统。 */
+export type RepoGateKind = 'external' | 'internal'
+/** 放行人按登记的顺序给出；已停用的照样列出，`active` 为 false。 */
+export interface RepoGateApprover { id: string; name: string; active: boolean }
+export interface RepoGateOut {
+  repo: string; kind: RepoGateKind; approvers: RepoGateApprover[]; note: string
+  updated_by: string | null; updated_at: string | null
+}
+export interface RepoGateIn { kind: RepoGateKind; approvers: string[]; note: string }
 
 // ---- 公告 ----
 

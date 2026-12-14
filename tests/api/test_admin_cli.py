@@ -370,6 +370,10 @@ async def test_teams_and_users(cli, db_session):
 
     code, _, err = await cli("users", "set", "dave", "--team", "sales", "--as", "ops")
     assert code == 0, err
+    code, _, err = await cli("users", "set", "dave", "--github-login", "dave-gh", "--as", "ops")
+    assert code == 0, err
+    code, out, _ = await cli("users", "show", "dave", "--as", "ops")
+    assert "dave-gh" in out
     code, out, _ = await cli("teams", "members", "sales", "--as", "ops")
     assert "dave" in out
     assert (await cli("users", "disable", "dave@example.test", "--as", "ops"))[0] == 0

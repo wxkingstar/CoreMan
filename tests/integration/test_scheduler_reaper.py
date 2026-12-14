@@ -507,6 +507,7 @@ async def test_retention_deletes_old_rows_in_batches_and_keeps_referenced_ones(
         "old_feishu_sent": 0,
         "old_observe_decisions": 0,
         "old_auto_switch_events": 0,
+        "old_account_readings": 0,
         "old_credential_requests": 0,
         "old_doc_consents": 0,
         "old_assistant_access_log": 0,
@@ -586,6 +587,29 @@ async def test_retention_drops_auto_switch_events_after_90_days(
     async with make_session_factory(db_engine)() as s:
         left = list((await s.execute(select(AutoSwitchEvent.created_at))).scalars())
     assert len(left) == 1 and left[0] > now - timedelta(days=90)
+
+
+async def test_retention_drops_account_quota_readings_after_35_days(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    from coreman.core.db.models import RuntimeAccountReading
+
+    now = datetime.now(UTC)
+    for age in (36, 34):
+        db_session.add(
+            RuntimeAccountReading(
+                provider="claude",
+                account="a@example.com",
+                observed_at=now - timedelta(days=age),
+                seven_day_used_pct=10,
+            )
+        )
+    await db_session.commit()
+    counts = await reaper.run_retention(make_session_factory(db_engine), now, batch=1)
+    assert counts["old_account_readings"] == 1
+    async with make_session_factory(db_engine)() as s:
+        left = list((await s.execute(select(RuntimeAccountReading.observed_at))).scalars())
+    assert len(left) == 1 and left[0] > now - timedelta(days=35)
 
 
 async def test_retention_drops_access_log_rows_after_180_days(

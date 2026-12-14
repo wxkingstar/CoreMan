@@ -22,7 +22,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import progress, service
+from coreman.core.work_tasks import aftercare, progress, service
 
 
 async def names_of(
@@ -96,6 +96,17 @@ def actor_out(
     return None
 
 
+_ASK_BRIEF_PREFIX = "[问题]\n"
+
+
+def _ask_context_full(row: WorkTask) -> str:
+    """问的员工写的背景全文，保留原来的分行；卡片上那份（`context`）是压成一行并截断的。"""
+    brief = row.brief or ""
+    return (
+        brief.removeprefix(_ASK_BRIEF_PREFIX).strip() if brief.startswith(_ASK_BRIEF_PREFIX) else ""
+    )
+
+
 def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[str, Any] | None:
     """任务上待回答的问题（给人看）；没有时是 None。"""
     ask = row.ask
@@ -108,8 +119,11 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "question": ask["question"],
         "why": ask.get("why") or "",
         "context": ask.get("context") or "",
+        "context_full": _ask_context_full(row) if ask.get("context") else "",
         "merge": ask.get("merge"),
+        "release": ask.get("release"),
         "options": ask["options"],
+        "items": ask.get("items") or [],
         "other": bool(ask.get("other")),
         "needs_text": sorted(service.NEEDS_TEXT),
         "mine": viewer is not None and str(viewer.id) == ask.get("to_user_id"),
@@ -146,6 +160,10 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "now": service.current_line(row, names),
         "ask": ask_out(row, names, viewer),
         "can_manage": viewer is not None and service.can_manage(row, viewer),
+        # 在等子任务：能管这件事的人可以叫 AI 员工看一下（交回它，等不等由它定）。
+        "can_wake": viewer is not None
+        and service.waiting_for_children(row)
+        and service.can_manage(row, viewer),
         "related_codes": list(row.related_codes or []),
         "artifacts": list(row.artifacts or []),
         "created_at": row.created_at,
@@ -429,8 +447,8 @@ async def overview(
         "doing": doing,
         "plan": plan,
         "done": finished,
-        # 交付后还要人处理的事，每件带上办没办；人定过的事整棵子树都算。
-        "followups": await progress.followup_items(session, row) if row.status == "done" else [],
+        # 交付后的安排：请谁验收、拍板、去办、哪位员工接着做、知会谁，建成的任务带上现状。
+        "aftercare": await aftercare.view(session, row),
         "decisions": decisions_of(tree, names),
         "latest": (
             {
@@ -442,6 +460,39 @@ async def overview(
             else None
         ),
     }
+
+
+def event_out(e: WorkTaskEvent, names: dict[str, str]) -> dict[str, Any]:
+    return {
+        "id": e.id,
+        "kind": e.kind,
+        "actor_type": e.actor_type,
+        "actor_name": names.get(e.actor_id or "", ""),
+        "human_text": e.human_text,
+        "agent_detail": e.agent_detail,
+        "created_at": e.created_at,
+        "milestone": milestone(e),
+    }
+
+
+async def events_before(
+    session: AsyncSession, row: WorkTask, before: int, limit: int
+) -> dict[str, Any]:
+    """详情页往下翻时取更早的经过：编号在 before 之前的最近 limit 条，按时间正序。"""
+    rows = list(
+        await session.scalars(
+            select(WorkTaskEvent)
+            .where(WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.id < before)
+            .order_by(WorkTaskEvent.id.desc())
+            .limit(limit + 1)
+        )
+    )
+    more = len(rows) > limit
+    rows = rows[:limit][::-1]
+    bots = {uuid.UUID(e.actor_id) for e in rows if e.actor_type == "bot" and e.actor_id}
+    users = {uuid.UUID(e.actor_id) for e in rows if e.actor_type == "human" and e.actor_id}
+    names = await names_of(session, bots, users)
+    return {"events": [event_out(e, names) for e in rows], "events_more": more}
 
 
 async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dict[str, Any]:
@@ -497,20 +548,14 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
         ),
         "parent": {"code": parent.code, "title": parent.title} if parent else None,
         "children": children_out,
-        "overview": await overview(session, row, children, tree, events, names, user),
-        "events": [
-            {
-                "id": e.id,
-                "kind": e.kind,
-                "actor_type": e.actor_type,
-                "actor_name": names.get(e.actor_id or "", ""),
-                "human_text": e.human_text,
-                "agent_detail": e.agent_detail,
-                "created_at": e.created_at,
-                "milestone": milestone(e),
-            }
-            for e in events
+        # 关这件之前提示：下面还在执行的会被一并叫停、取消（见 cascade）。
+        "running_descendants": [
+            {"code": t.code, "title": t.title}
+            for t in tree[1:]
+            if row.status in WORK_TASK_OPEN and t.status == "in_progress"
         ],
+        "overview": await overview(session, row, children, tree, events, names, user),
+        "events": [event_out(e, names) for e in events],
         # 给 Agent 看的那一层：页面上默认折叠，所有人都能展开。
         "agent": {
             "brief": row.brief,

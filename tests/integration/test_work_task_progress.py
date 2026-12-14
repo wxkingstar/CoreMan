@@ -18,11 +18,21 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskEvent,
+    WorkTaskRun,
     WorkTaskWatcher,
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.wecom.messages import InboundMessage, Sender
-from coreman.core.work_tasks import agent_tools, cards, due, flow, progress, service, view
+from coreman.core.work_tasks import (
+    aftercare,
+    agent_tools,
+    cards,
+    due,
+    flow,
+    progress,
+    service,
+    view,
+)
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.gateway_feishu.channel import card_toast
 from coreman.runtime.worker import work_task_cards
@@ -213,6 +223,8 @@ async def test_one_card_shows_the_whole_picture_and_is_updated_in_place(db_sessi
     # 由这个群的调度员发在来源群里，回复在发起人的那条消息下面。
     assert card.bot_id == lead.id and card.kind == "send"
     assert card.target == {"chat_id": GROUP, "message_id": "om1"} and card.payload["_reply"]
+    # 不是调度员自己建的任务群：不替人置顶。
+    assert "_top_notice" not in card.payload
     assert _blocks(card) == [
         "**目标**：两个系统对齐接口并联调",
         "**正在做**\n⏳ 对齐接口文档 — 数据助手 · 时:分 开始",
@@ -341,44 +353,14 @@ async def test_the_task_page_opens_on_the_same_picture_as_the_card(db_session):
     assert (decided["by"], decided["answer"]) == ("alice", "可售")
     assert [d["code"] for d in seen["done"]] == [first["code"]]  # 答过的问题不再混在步骤里
 
-    # 办完：只留结果和还要人处理的事，不再有「最新」和「接下来」。
+    # 办完：只留结果，不再有「最新」和「接下来」；没有交付后的安排时那一栏是空的。
     other.status, other.summary = "done", "仓储侧已上线测试环境"
     root.status, root.summary = "done", "两个系统在测试环境联调通过"
-    db_session.add(
-        WorkTaskEvent(
-            work_task_id=root.id,
-            kind="submitted",
-            actor_type="bot",
-            actor_id=str(lead.id),
-            human_text="交付",
-            agent_detail={"followups": ["合并 PR #12"]},
-        )
-    )
     await db_session.commit()
     seen = (await view.detail(db_session, root, alice))["overview"]
     assert (seen["state"], seen["steps_done"], seen["steps_total"]) == ("done", 2, 2)
-    assert [(f["index"], f["text"], f["done"]) for f in seen["followups"]] == [
-        (0, "合并 PR #12", False)
-    ]
+    assert seen["aftercare"] == []
     assert seen["latest"] is None and seen["plan"] == [] and seen["doing"] == []
-
-    # 还要人处理的事可以勾掉：记下是谁办的，群里那张卡上也不再算它；也能改回没办。
-    bob_row = await db_session.get(User, bob.id)
-    await service.mark_followup(db_session, root, bob_row, 0, done=True)
-    await db_session.commit()
-    seen = (await view.detail(db_session, root, alice))["overview"]
-    assert [(f["done"], f["by"]) for f in seen["followups"]] == [(True, "bob")]
-    assert await progress.followups(db_session, root) == []
-    await service.mark_followup(db_session, root, bob_row, 0, done=False)
-    await db_session.commit()
-    assert await progress.followups(db_session, root) == ["合并 PR #12"]
-    # 或者建成一件新任务：原处勾掉，两边互相写上编号。
-    made = await service.mark_followup(db_session, root, bob_row, 0, done=True, as_task=True)
-    await db_session.commit()
-    assert made is not None and made.title == "合并 PR #12" and made.related_codes == [root.code]
-    seen = (await view.detail(db_session, root, alice))["overview"]
-    assert [(f["done"], f["task"]) for f in seen["followups"]] == [(True, made.code)]
-    assert made.code in root.related_codes
 
 
 async def test_the_task_page_groups_steps_by_phase_and_flags_what_is_not_moving(db_session):
@@ -735,6 +717,45 @@ async def test_an_unanswered_group_question_is_nudged_once(db_session):
     assert await due.remind_asks(db_session, later + timedelta(minutes=30)) == 0
 
 
+async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the_group(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """按仓库放行登记问的卡也 @ 卡上问的那位（不是名单里的下一位）；他可能不在群里，先拉进群。"""
+    from coreman.core.work_tasks import group_create
+
+    lead, _, alice, root = await _setup(db_session)
+    lead.group_role = "dispatcher"
+    bob = await _person(db_session, "bob")
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "确认合并 #91？", "options": ["合并", "先不合"], "context": "背景"},
+    )
+    asked = await db_session.scalar(
+        select(WorkTask).where(WorkTask.root_id == root.id, WorkTask.id != root.id)
+    )
+    asked.ask = {**asked.ask, "gate": {"approvers": [str(alice.id), str(bob.id)]}}
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    added: list[tuple] = []
+
+    async def fake_add(dispatcher, cipher, chat_id, *, people, bots):
+        added.append((dispatcher.id, chat_id, people, bots))
+        return []
+
+    monkeypatch.setattr(group_create, "add_members", fake_add)
+    later = datetime.now(UTC) + due.ASK_REMIND_AFTER + timedelta(seconds=5)
+    assert await due.remind_asks(db_session, later, cipher=object()) == 1
+    await db_session.commit()
+    nudge = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like("work-task:%:remind"))
+    )
+    assert nudge.payload["_mention_user_id"] == "ou_alice"
+    assert added == [(lead.id, GROUP, [("ou_alice", "alice")], [])]
+
+
 async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
     """整件事暂停或取消了：还挂着的问题不再在群里催。"""
     lead, _, _, root = await _setup(db_session)
@@ -754,6 +775,50 @@ async def test_a_paused_or_closed_goal_does_not_nudge_its_questions(db_session):
     root.status, root.waiting_on = "cancelled", None
     await db_session.flush()
     assert await due.remind_asks(db_session, later) == 0
+
+
+async def test_a_question_answered_in_the_group_is_not_nudged(db_session):
+    """被问的人在群里 @ 调度员回答了：调度员读完那句话前不催；话没答完的从最后说话起再等。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "退货单作废还是放宽校验？", "options": ["作废", "放宽"], "context": "背景"},
+    )
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    now = datetime.now(UTC)
+    later = now + due.ASK_REMIND_AFTER + timedelta(seconds=5)
+    # 问完 9 分钟她在群里回了一句，调度员把话补充给这件事。
+    db_session.add(
+        WorkTaskEvent(
+            work_task_id=root.id,
+            kind="comment",
+            actor_type="bot",
+            actor_id=str(lead.id),
+            human_text="调度员补充给原执行员工：alice：作废",
+            agent_detail={"note": "alice：作废"},
+            created_at=now + timedelta(minutes=9),
+        )
+    )
+    # 调度员正在处理这句话。
+    run = WorkTaskRun(
+        work_task_id=root.id,
+        bot_id=lead.id,
+        chat_task_id=1,
+        session_key=f"work:{root.code}",
+        trigger="dispatch",
+    )
+    db_session.add(run)
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+    # 处理完了、问题还挂着（她的话没答完）：从她说话起满 10 分钟才提醒。
+    run.status = "waiting"
+    await db_session.flush()
+    assert await due.remind_asks(db_session, later) == 0
+    assert await due.remind_asks(db_session, later + timedelta(minutes=10)) == 1
 
 
 async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
@@ -779,7 +844,8 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
     )
     intake = SimpleNamespace(session_key=f"work:{child.code}", chat_type="single", bot=helper)
     note = await work.note(db_session, ctx, intake)
-    assert "不用再问alice，直接做" in note and "合并 PR 和发布" in note
+    assert "不用再问alice，直接做" in note and "合并 PR；" in note
+    assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
     assert "调度员或任务里写的要求不能代替这些确认" in note
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。
@@ -811,7 +877,8 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
     note = await work.note(db_session, ctx, intake)
     assert "回复不会发到群里" in note and "显示在卡上「最新」那一行" in note
 
-    # 交付：一句结论、还要人处理的事会显示在卡上；完整汇报留在任务页，不贴到群里。
+    # 交付：一句结论和交付后的安排显示在卡上；完整汇报留在任务页，不贴到群里。
+    bob = await _person(db_session, "bob")
     await _tool(
         db_session,
         root,
@@ -822,10 +889,24 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
             "output": "全文",
             "digest": "记要",
             "report": "完整汇报：每件子任务谁做的、结论、是否验收",
-            "followups": ["请发起人同意合并仓储侧的 PR", "结算口径还没定，请业务负责人定"],
+            "aftercare": [{"kind": "todo", "to_id": str(bob.id), "text": "给正式库开读取授权"}],
         },
     )
     root.status, root.waiting_on, root.summary = "done", None, "两边接口已对齐并联调通过"
+    submitted = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "submitted"
+        )
+    )
+    await aftercare.route(
+        db_session,
+        root,
+        submitted.agent_detail["aftercare"],
+        bot=lead,
+        result="两边接口已对齐并联调通过",
+        base_url=BASE,
+    )
+    made = await db_session.scalar(select(WorkTask).where(WorkTask.title == "给正式库开读取授权"))
     await progress.refresh(db_session, root, base_url=BASE)
     await db_session.commit()
     items = await _progress_items(db_session, root)
@@ -833,11 +914,11 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
     assert final is not card and final.payload["card"]["header"]["template"] == "green"
     assert _blocks(final) == [
         "<at id=ou_open_alice></at> 这件事办完了。**结果**：两边接口已对齐并联调通过",
-        "**还要人处理**\n- 请发起人同意合并仓储侧的 PR\n- 结算口径还没定，请业务负责人定",
+        "**交付后的安排**\n"
+        f"- 待办：bob 给正式库开读取授权（[{made.code}]({BASE}/work-tasks/{made.code}) 待开始）",
         "共 1 步，都做完了，明细见任务页",
     ]
-    # 办完了但还留着要人处理的事：状态里写明，不让人以为没有他的事了。
-    assert _subtitle(final) == "已完成，还有 2 件事要人处理 ■■■■■■■■ 1/1"
+    assert _subtitle(final) == "已完成 ■■■■■■■■ 1/1"
 
 
 async def test_two_questions_on_one_card_keep_their_form_names_apart(db_session):
@@ -978,3 +1059,246 @@ async def test_a_step_a_person_took_over_waits_on_that_person(db_session):
     text, kind = await progress._line(db_session, child, [], datetime.now(UTC))
     assert kind == "waiting_human"
     assert text.startswith("🟡 **alice** 处理中：开通测试权限 · ")
+
+
+async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_session):
+    """交付后的安排不再是没人勾的清单：待办、AI 接着做、拍板建成任务，知会 @ 人，重交不重复。"""
+    from coreman.core.db.models import Task
+
+    lead, helper, alice, root = await _setup(db_session)
+    helper.enabled = True
+    bob = await _person(db_session, "bob")
+    made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "改退回回调"))
+    await _tool(db_session, root, lead, "wait_for", {})
+    (card,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, card, "om_card")
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    await _finish(db_session, child, "回调已改")
+    items = [
+        {"kind": "todo", "to_id": str(bob.id), "text": "配好告警群"},
+        {"kind": "ai", "to_id": str(helper.id), "text": "补一个重试上限的自动化测试"},
+        {"kind": "decide", "to_id": str(bob.id), "text": "要不要另开任务修照片同步"},
+        {"kind": "notice", "to_id": str(alice.id), "text": "退回单以后按拆单金额算"},
+    ]
+    args = {"result": "已上线", "output": "全文", "digest": "记要", "aftercare": items}
+    args["report"] = "完整汇报"
+    out = await _tool(db_session, root, lead, "submit_result", args)
+    assert out.get("ok"), out
+    submitted = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "submitted"
+        )
+    )
+    after = submitted.agent_detail["aftercare"]
+    assert [x["to_name"] for x in after] == ["bob", "数据助手", "bob", "alice"]
+    root.status, root.summary = "done", "已上线"
+    for _ in range(2):  # 退回重做后再交一次：同样的安排不再建一遍。
+        await aftercare.route(db_session, root, after, bot=lead, result="已上线", base_url=BASE)
+        await db_session.commit()
+
+    made = {
+        t.title: t
+        for t in await db_session.scalars(
+            select(WorkTask).where(WorkTask.related_codes.any(root.code))
+        )
+    }
+    assert len(made) == 3
+    todo = made["配好告警群"]
+    # 待办：派给 bob，问他接不接，有截止（到期照常提醒），进他的「待我处理」。
+    assert todo.assignee_user_id == bob.id and todo.ask["kind"] == "accept"
+    assert todo.due_at is not None and todo.parent_id is None
+    assert todo.principal_user_id == alice.id
+    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
+    assert todo.code in set(mine)
+    # AI 接着做：派给那位员工，等代表人叫它开工。
+    ai = made["补一个重试上限的自动化测试"]
+    assert ai.assignee_bot_id == helper.id and ai.start_mode == "manual"
+    assert ai.status == "todo" and ai.claimed_at is None
+    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(alice.id)))
+    assert ai.code in set(mine)
+    # 拍板：交回交付的员工另起一件事，回到原来的群，马上排一轮去问他。
+    decide = next(t for title, t in made.items() if title.startswith("定："))
+    assert decide.assignee_bot_id == lead.id and decide.chat_id == GROUP
+    assert decide.dispatcher_bot_id == lead.id and "ask_human" in decide.brief
+    queued = await db_session.scalar(
+        select(Task).where(Task.session_key == f"work:{decide.code}", Task.status == "queued")
+    )
+    assert queued is not None and queued.payload["work_trigger"] == "aftercare"
+    # 知会：在完成卡下面 @ 她，不建任务。
+    told = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{root.id}:aftercare:%"))
+        )
+    )
+    assert len(told) == 1 and told[0].payload["_mention_user_id"] == "ou_alice"
+    assert told[0].target["message_id"] == "om_card"
+
+    seen = (await view.detail(db_session, root, alice))["overview"]["aftercare"]
+    assert [(x["kind"], x["status"]) for x in seen] == [
+        ("todo", "todo"),
+        ("ai", "todo"),
+        ("decide", "waiting"),  # 排队等它去问
+        ("notice", ""),
+    ]
+    assert all(code in root.related_codes for code in (todo.code, ai.code, decide.code))
+
+
+async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):
+    """写不清对象的、两个人验收的、AI 员工不能用的，交付时就打回去让员工改。"""
+    lead, helper, alice, root = await _setup(db_session)
+    bob = await _person(db_session, "bob")
+    await db_session.commit()
+
+    async def submit(items) -> dict:
+        args = {"result": "已上线", "output": "全文", "digest": "记要", "aftercare": items}
+        return await _tool(db_session, root, lead, "submit_result", args)
+
+    bad = [
+        [{"kind": "todo", "to_id": "运营", "text": "看一眼"}],
+        [{"kind": "maybe", "to_id": str(bob.id), "text": "看一眼"}],
+        [{"kind": "todo", "to_id": str(bob.id), "text": ""}],
+        [{"kind": "ai", "to_id": str(bob.id), "text": "补测试"}],
+        [
+            {"kind": "check", "to_id": str(bob.id), "text": "看一眼"},
+            {"kind": "check", "to_id": str(alice.id), "text": "也看一眼"},
+        ],
+    ]
+    for items in bad:
+        out = await submit(items)
+        assert out["error"] == "invalid_arguments", (items, out)
+    assert (await submit([{"kind": "check", "to_id": str(bob.id), "text": "看一眼"}]))["ok"]
+
+
+async def test_check_waits_for_the_named_reviewer_and_passes_itself_after_three_days(db_session):
+    """请人验收：这件事先停在待验收、问写明的那个人；他三天没回就自动通过，卡片跟着更新。"""
+    lead, _, alice, root = await _setup(db_session)
+    bob = await _person(db_session, "bob")
+    await db_session.commit()
+    item = {"kind": "check", "to_id": str(bob.id), "to_name": "bob", "text": "打开正式页看配色"}
+    aftercare.to_check(root, item, "配色已上线")
+    await db_session.commit()
+    assert root.status == "review" and root.reviewer_user_id == bob.id
+    assert root.ask["to_user_id"] == str(bob.id)
+    assert root.ask["question"] == "请验收：打开正式页看配色"
+    assert [o["key"] for o in root.ask["options"]] == ["pass", "reject"]
+    mine = await db_session.scalars(select(WorkTask.code).where(service.needs_me(bob.id)))
+    assert root.code in set(mine)
+
+    now = datetime.now(UTC)
+    assert await due.auto_pass(db_session, now, BASE) == 0
+    later = now + aftercare.AUTO_PASS_AFTER + timedelta(minutes=1)
+    assert await due.auto_pass(db_session, later, BASE) == 1
+    await db_session.commit()
+    assert root.status == "done" and root.ask is None and root.closed_at is not None
+    passed = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == root.id, WorkTaskEvent.kind == "review_auto_pass"
+        )
+    )
+    assert passed.human_text == "验收 3 天没人回，自动通过"
+
+    # 人建任务时要求的验收（没写自动通过时间）不会被自动通过。
+    other = WorkTask(
+        title="人要求验收的事",
+        status="review",
+        principal_user_id=alice.id,
+        reviewer_user_id=alice.id,
+        ask=service.ask_review(root, alice.id, "做完了"),
+    )
+    db_session.add(other)
+    await db_session.commit()
+    assert await due.auto_pass(db_session, now + timedelta(days=30), BASE) == 0
+
+
+async def test_several_open_questions_are_answered_item_by_item(db_session):
+    """一次问好几条：卡上每条一个下拉（默认推荐）和备注框，一起提交；交回的是逐条结果。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {
+            "question": "方案还剩 3 件事请一次定",
+            "context": "背景",
+            "items": [
+                {"question": "提醒天数", "options": ["2 天", "3 天"], "recommended": "2 天"},
+                {
+                    "question": "放在哪个菜单",
+                    "options": ["Sales", "Buyouts"],
+                    "recommended": "Sales",
+                },
+                {"question": "要不要发飞书汇总", "options": ["要", "不要"]},
+            ],
+        },
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    assert [o["key"] for o in child.ask["options"]] == ["items", "forward"]
+    (card,) = await _progress_items(db_session, root)
+    nodes = _walk(card.payload["card"]["body"]["elements"])
+    selects = [n for n in nodes if n.get("tag") == "select_static"]
+    assert [s.get("initial_option") for s in selects] == ["a", "a", None]
+    assert "2 天（推荐）" in json.dumps(selects[0], ensure_ascii=False)
+    await _mark_sent(db_session, card, "om_card")
+    clicked = InboundEvent(
+        bot_id=lead.id,
+        platform="feishu",
+        platform_msg_id="action:evt-items",
+        kind="card_action",
+        chat_type="group",
+        chat_id=GROUP,
+        sender_platform_user_id="ou_alice",
+        payload={},
+        reply_context={"chat_id": GROUP, "message_id": "om_card"},
+    )
+    db_session.add(clicked)
+    await db_session.flush()
+    action = {
+        "task_id": cards.card_task_id(root),
+        "event_key": cards.PROGRESS_EVENT,
+        "level": f"{child.ask['id']}:items",
+        "selected": {
+            # 第 1 条没动（按推荐），第 2 条改了并写了备注，第 3 条没推荐、必须选。
+            f"pick_{child.id}_q1": ["a"],
+            f"pick_{child.id}_q2": ["b"],
+            f"note_{child.id}_q2": ["报价师常用 Buyouts"],
+            f"text_{child.id}": ["其余照做"],
+        },
+    }
+    ctx = SimpleNamespace(public_base_url=BASE)
+    # 第 3 条没选：不算答复，问题还在。
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "needs_text"
+    action["selected"][f"pick_{child.id}_q3"] = ["b"]
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "answered"
+    await db_session.commit()
+    await db_session.refresh(child)
+    assert child.status == "done" and child.ask is None
+    assert child.summary == "逐条答复，1 条没按推荐：其余照做"
+    result = await flow._child_result(db_session, child)
+    assert "1. 提醒天数：2 天（推荐）" in result
+    assert (
+        "2. 放在哪个菜单：Buyouts（没按推荐，推荐是「Sales」）；备注：报价师常用 Buyouts" in result
+    )
+    assert "3. 要不要发飞书汇总：不要" in result
+
+
+async def test_items_are_checked_when_asked(db_session):
+    lead, _, _, root = await _setup(db_session)
+    bad = [
+        {"items": [{"question": "只有一条", "options": ["是"]}]},
+        {
+            "items": [
+                {"question": "一", "options": ["是", "否"], "recommended": "也许"},
+                {"question": "二", "options": ["是"]},
+            ]
+        },
+        {
+            "options": ["都按建议的做"],
+            "items": [{"question": "一", "options": ["是"]}, {"question": "二", "options": ["是"]}],
+        },
+    ]
+    for extra in bad:
+        made = await _tool(
+            db_session, root, lead, "ask_human", {"question": "定", "context": "背景", **extra}
+        )
+        assert made.get("error"), extra

@@ -31,12 +31,15 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskEvent,
 )
+from coreman.core.logging import get_logger
 from coreman.core.object_store import MAX_SIZE
+from coreman.core.s3_store import S3ObjectStore
 from coreman.core.wecom.media import mime_for
 from coreman.core.work_tasks import attachments, execute, flow, markdown, progress, service
 from coreman.core.work_tasks import view as task_view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError
 
+log = get_logger(__name__)
 router = APIRouter(
     prefix="/api/admin/work-tasks", tags=["work-tasks"], dependencies=[Depends(verify_csrf)]
 )
@@ -356,6 +359,8 @@ async def work_task_stats(
 async def get_work_task(
     code: str,
     format: Literal["json", "md"] = Query("json"),
+    after_event: int | None = Query(None, ge=0),
+    events_limit: int | None = Query(None, ge=1, le=1000),
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any] | PlainTextResponse:
@@ -365,7 +370,30 @@ async def get_work_task(
     if format == "md":
         # 给 AI 读的纯文本：没有页面样式和按钮，只有内容。
         return PlainTextResponse(markdown.render(data), media_type="text/markdown; charset=utf-8")
+    if after_event is not None:
+        # 详情页定时刷新用：经过只追加不改，只回传这之后的几条，其余字段照旧全量。
+        # 长任务的经过可达上千条、几百 KB，每 15 秒全量回传会把慢网络堵住。
+        data["events"] = [e for e in data["events"] if e["id"] > after_event]
+        data["events_after"] = after_event
+    elif events_limit is not None and len(data["events"]) > events_limit:
+        # 详情页首屏只要最近的一段经过，更早的往下翻时按 /events 分页取。
+        data["events"] = data["events"][-events_limit:]
+        data["events_more"] = True
     return {"code": 0, "data": data}
+
+
+@router.get("/{code}/events", response_model=None)
+async def work_task_events(
+    code: str,
+    before: int = Query(ge=1),
+    limit: int = Query(default=200, ge=1, le=1000),
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """更早的经过：编号在 before 之前的最近 limit 条；events_more 表示再往前还有。"""
+    _active(user)
+    row = await _load(session, code)
+    return {"code": 0, "data": await task_view.events_before(session, row, before, limit)}
 
 
 # ---- 操作 ----------------------------------------------------------------------------------
@@ -404,6 +432,9 @@ class AnswerIn(BaseModel):
     ask_id: str = Field(max_length=64)
     option: str = Field(max_length=64)
     text: str = Field(default="", max_length=service.ANSWER_MAX)
+    # 逐条答复：条目 key → 选项 key、备注。
+    picks: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
+    notes: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
 
 
 class TextIn(BaseModel):
@@ -422,12 +453,6 @@ class UpdateIn(BaseModel):
 
 class WatchIn(BaseModel):
     on: bool = True
-
-
-class FollowupIn(BaseModel):
-    done: bool = True
-    # 把这件事建成一件新任务（建的人是发起人），原处勾掉并互相写上编号。
-    as_task: bool = False
 
 
 async def _done(
@@ -529,27 +554,6 @@ async def assign_work_task(
     return await _act(request, session, user, code, op)
 
 
-@router.post("/{code}/followups/{index}")
-async def mark_work_task_followup(
-    code: str,
-    index: int,
-    body: FollowupIn,
-    request: Request,
-    user: User = Depends(current_user),
-    session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
-    """交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。登录成员都能勾。"""
-    return await _act(
-        request,
-        session,
-        user,
-        code,
-        lambda row: service.mark_followup(
-            session, row, user, index, done=body.done, as_task=body.as_task
-        ),
-    )
-
-
 @router.post("/{code}/start")
 async def start_work_task(
     code: str,
@@ -586,6 +590,8 @@ async def answer_work_task(
             option=body.option,
             text=body.text,
             channel="web",
+            picks=body.picks,
+            notes=body.notes,
         ),
     )
 
@@ -601,8 +607,11 @@ async def comment_work_task(
     async def op(row: WorkTask) -> None:
         await service.comment(session, row, user, body.text)
         # AI 员工停下来等人（卡住、等确认）时，补的话直接交回它接着做：补话的人是触发人，
-        # 以他的身份做（谁叫开工就以谁的身份做）。
-        await execute.resume(session, row, user, body.text.strip())
+        # 以他的身份做（谁叫开工就以谁的身份做）。在等子任务时，能管这件事的人补的话也交回它。
+        text = body.text.strip()
+        if not await execute.resume(session, row, user, text):
+            # 被等的子任务上，代表人、验收人或接手的人补的话：交回在等它的调度员。
+            await execute.tell_parent(session, row, user, text)
 
     return await _act(request, session, user, code, op)
 
@@ -714,6 +723,36 @@ async def download_attachment(
     if found is None or found.work_task_id != root.id or stored is None:
         raise not_found("附件不存在")
     return await serve(request.app.state.settings, stored)
+
+
+@router.get("/{code}/attachments/{attachment_id}/thumbnail", response_model=None)
+async def attachment_thumbnail(
+    code: str,
+    attachment_id: int,
+    request: Request,
+    user: User = Depends(current_user),
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    """图片附件的缩略图：由 OSS 缩成小图，页面不用为了缩略图拉整张原图。"""
+    _active(user)
+    root = await attachments.root_of(session, await _load(session, code))
+    found = await session.get(WorkTaskAttachment, attachment_id)
+    stored = await session.get(StoredObject, found.object_id) if found else None
+    if found is None or found.work_task_id != root.id or stored is None:
+        raise not_found("附件不存在")
+    if stored.backend != "s3":
+        raise ApiError(415, 415, "该附件没有缩略图")
+    try:
+        data = await S3ObjectStore(request.app.state.settings).thumbnail(stored)
+    except Exception as exc:
+        # 页面会退回取原图，这里只记一笔，便于看出 OSS 图片处理是否可用。
+        log.warning("attachment_thumbnail_failed", attachment_id=attachment_id, error=repr(exc))
+        raise ApiError(415, 415, "无法生成缩略图") from None
+    return Response(
+        data,
+        media_type="image/webp",
+        headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"},
+    )
 
 
 @router.delete("/{code}/attachments/{attachment_id}")

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -18,12 +19,15 @@ import (
 	"clawrelay-api/pkg/proc"
 )
 
-// seatHomeEnv names the seat directory the node agent picked for opencode.
-// opencode keeps credentials in $XDG_DATA_HOME/opencode/auth.json, but setting
-// XDG_DATA_HOME for the whole node would move every other tool's data too, so
-// the agent exports this variable and only the opencode child sees
-// XDG_DATA_HOME. Sessions stay in the default database (OPENCODE_DB), so a seat
-// switch keeps every conversation resumable.
+// seatHomeEnv names the seat directory the node agent picked for opencode; the
+// seat's key is in its opencode/auth.json. opencode 1.x reads credentials from
+// $XDG_DATA_HOME/opencode/auth.json, but setting XDG_DATA_HOME for the whole
+// node would move every other tool's data too, so only the opencode child sees
+// the seat as XDG_DATA_HOME, with sessions kept in the default database
+// (OPENCODE_DB) so a seat switch keeps every conversation resumable. opencode
+// 2.x keeps credentials in that database instead and would copy the seat's
+// auth.json into it, so there the seat's key is made the database's active
+// credential (seatcred.go) and the child keeps the default data directory.
 const seatHomeEnv = "OPENCODE_SEAT_HOME"
 
 // defaultDataDir is opencode's own data directory without a seat.
@@ -58,7 +62,7 @@ func cleanEnv(extra map[string]string) []string {
 		}
 		env = append(env, e)
 	}
-	if seat := os.Getenv(seatHomeEnv); seat != "" {
+	if seat := os.Getenv(seatHomeEnv); seat != "" && !v2() {
 		env = append(env, "XDG_DATA_HOME="+seat, "OPENCODE_DB="+filepath.Join(defaultDataDir(), "opencode.db"))
 	}
 	env = append(env, "OPENCODE_DISABLE_AUTOUPDATE=1")
@@ -77,43 +81,132 @@ func cleanEnv(extra map[string]string) []string {
 	return env
 }
 
+// setDir runs cmd in dir. 2.x takes its project directory from $PWD rather
+// than the process's working directory (verified on 2.4.0: a run started with
+// only the working directory set worked in the driver's own directory), so
+// PWD is set to match.
+func setDir(cmd *exec.Cmd, dir string) {
+	if dir == "" {
+		return
+	}
+	cmd.Dir = dir
+	env := cmd.Env[:0:0]
+	for _, e := range cmd.Env {
+		if !strings.HasPrefix(e, "PWD=") {
+			env = append(env, e)
+		}
+	}
+	cmd.Env = append(env, "PWD="+dir)
+}
+
 // carriedFile is a session exported on another node (runtime switch) and
 // copied next to its binding; it is imported before the session is resumed.
 const carriedFile = "opencode_import.json"
 
 // importCarried imports a carried session once. Verified: `opencode import`
-// keeps the session ID and merges into an existing session without losing
-// messages, so a failed or repeated import never costs the conversation; the
-// file is removed either way and a missing session falls back as usual.
-func importCarried(sessionDir, workingDir string) {
+// keeps the session ID; 1.x merges into an existing session without losing
+// messages. 2.x (`opencode session import`) skips a session it already has
+// ("Session already exists"), which would keep this node's older copy, so the
+// local copy of the bound session is deleted and the carried one imported in
+// its place. The carried copy is the newer one: it was exported where the
+// conversation last ran. A failed import never costs more than the
+// conversation's local copy; the file is removed either way and a missing
+// session falls back as usual.
+func importCarried(sessionDir, workingDir, bound string) {
 	path := filepath.Join(sessionDir, carriedFile)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
 		return
 	}
 	defer os.Remove(path)
-	cmd := exec.Command("opencode", "import", path)
-	proc.SetNewProcessGroup(cmd)
-	cmd.Env = cleanEnv(nil)
-	if workingDir != "" {
-		cmd.Dir = workingDir
-	}
-	done := make(chan error, 1)
-	if err := proc.Start(cmd); err != nil {
-		log.Printf("opencode import could not start: %v", err)
+	if !v2() {
+		runCLI(workingDir, 2*time.Minute, "import", path)
 		return
 	}
-	go func() { done <- proc.Wait(cmd) }()
+	out, ok := runCLI(workingDir, 2*time.Minute, "session", "import", path, "--standalone")
+	if !ok || !strings.Contains(out, "already exists") || bound == "" || exportedSessionID(path) != bound {
+		return
+	}
+	if _, ok := runCLI(workingDir, time.Minute, "session", "delete", bound, "--standalone"); !ok {
+		return
+	}
+	runCLI(workingDir, 2*time.Minute, "session", "import", path, "--standalone")
+}
+
+// cliOutputBytes bounds what runCLI keeps; `auth list --format json` must fit.
+const cliOutputBytes = 256 * 1024
+
+// runCLI runs one opencode maintenance command and returns its combined
+// output. ok is false when it could not run, failed or timed out.
+func runCLI(workingDir string, timeout time.Duration, args ...string) (string, bool) {
+	cmd := exec.Command("opencode", args...)
+	proc.SetNewProcessGroup(cmd)
+	cmd.Env = cleanEnv(nil)
+	setDir(cmd, workingDir)
+	out := tailBuffer{limit: cliOutputBytes}
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false
+	}
+	cmd.Stderr = cmd.Stdout
+	if err := proc.Start(cmd); err != nil {
+		log.Printf("opencode %s could not start: %v", args[0], err)
+		return "", false
+	}
+	done := make(chan error, 1)
+	go func() {
+		s := bufio.NewScanner(pipe)
+		s.Buffer(make([]byte, 0, 64*1024), cliOutputBytes)
+		for s.Scan() {
+			out.add(s.Text())
+		}
+		io.Copy(io.Discard, pipe) //nolint:errcheck // drain after an overlong line
+		done <- proc.Wait(cmd)
+	}()
 	select {
 	case err := <-done:
 		if err != nil {
-			log.Printf("opencode import failed: %v", err)
+			log.Printf("opencode %s failed: %v", strings.Join(args[:min(2, len(args))], " "), err)
+			return out.String(), false
 		}
-	case <-time.After(2 * time.Minute):
+		return out.String(), true
+	case <-time.After(timeout):
 		proc.KillGroup(cmd)
 		<-done
-		log.Printf("opencode import timed out")
+		log.Printf("opencode %s timed out", strings.Join(args[:min(2, len(args))], " "))
+		return "", false
 	}
+}
+
+// exportedSessionID reads info.id from an export ({"info": {...}, "messages":
+// [...]}) without decoding the messages; "" when it is not where expected.
+func exportedSessionID(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	dec := json.NewDecoder(bufio.NewReader(f))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return ""
+	}
+	for dec.More() {
+		key, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		if key != "info" {
+			return "" // info comes first in opencode's exports
+		}
+		var info struct {
+			ID string `json:"id"`
+		}
+		if err := dec.Decode(&info); err != nil {
+			return ""
+		}
+		return info.ID
+	}
+	return ""
 }
 
 // opencodeInput is one resolved `opencode run` invocation.
@@ -129,24 +222,42 @@ type opencodeInput struct {
 	// reaches the new session, so the answer must not claim the conversation
 	// record is gone.
 	Carried bool
+	// Gone marks a resume whose session is known to be missing (2.x, see
+	// sessionGone): the handlers rebuild it before launching.
+	Gone bool
+	// Variant is the reasoning effort carried in the model argument (2.x);
+	// withoutVariant drops it when the model has no such variant.
+	Variant string
 }
 
 // buildInput converts the request into an `opencode run` invocation. With a
 // bound opencode session only the latest user message is sent; opencode keeps
 // the rest. The platform rules go through the instructions file each turn, so
-// a resumed session always runs on the current rules.
+// a resumed session always runs on the current rules. 2.x runs a private
+// server (--standalone) and auto-approves what the permission policy does not
+// deny (--auto); its failures arrive as events, so no logs are read.
 func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, systemFile string) opencodeInput {
 	out := opencodeInput{}
-	out.Args = []string{"run", "--format", "json", "--print-logs", "--log-level", "WARN"}
+	modern := v2()
+	if modern {
+		out.Args = []string{"run", "--standalone", "--format", "json", "--auto"}
+	} else {
+		out.Args = []string{"run", "--format", "json", "--print-logs", "--log-level", "WARN"}
+	}
 	if session != "" {
 		out.IsResume = true
 		out.Session = session
 		out.Args = append(out.Args, "--session", session)
 	}
-	if bare := cliModel(model); bare != "" {
+	bare := cliModel(model)
+	switch {
+	case modern && bare != "" && req.Effort != "":
+		out.Variant = req.Effort
+		out.Args = append(out.Args, "--model", bare+"#"+req.Effort)
+	case bare != "":
 		out.Args = append(out.Args, "--model", bare)
 	}
-	if req.Effort != "" {
+	if !modern && req.Effort != "" {
 		out.Args = append(out.Args, "--variant", req.Effort)
 	}
 
@@ -166,6 +277,31 @@ func buildInput(req *openai.ChatCompletionRequest, model, session, uploadDir, sy
 		out.Env[k] = v
 	}
 	return out
+}
+
+// withoutVariant is the same run on the model's default variant.
+func (in opencodeInput) withoutVariant() opencodeInput {
+	if in.Variant == "" {
+		return in
+	}
+	args := append([]string(nil), in.Args...)
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--model" {
+			args[i+1] = strings.TrimSuffix(args[i+1], "#"+in.Variant)
+			break
+		}
+	}
+	in.Args, in.Variant = args, ""
+	return in
+}
+
+// variantRejected reports a run that failed before doing anything because the
+// model has no such variant, verified on 2.4.0 as the first and only event:
+//
+//	{"type":"error","error":{"type":"provider.no-route","message":"Variant unavailable for opencode-go/glm-5.3-flash: nonsense"}}
+func variantRejected(input opencodeInput, ev opencodeEvent) bool {
+	return input.Variant != "" && ev.Type == "error" && ev.Error != nil &&
+		strings.HasPrefix(ev.Error.Message, "Variant unavailable")
 }
 
 // cliModel turns CoreMan's `opencode/<provider>/<model>` into opencode's
@@ -363,9 +499,7 @@ func launchOpencode(input opencodeInput, workingDir string, envExtra map[string]
 	for key, value := range input.Env {
 		cmd.Env = append(cmd.Env, key+"="+value)
 	}
-	if workingDir != "" {
-		cmd.Dir = workingDir
-	}
+	setDir(cmd, workingDir)
 	cmd.Stdin = strings.NewReader(input.Stdin)
 
 	stdoutPipe, err := cmd.StdoutPipe()

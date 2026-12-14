@@ -55,7 +55,7 @@ vi.mock('@/api/workTasks', () => ({
           assignee: { type: 'bot', id: 'b1', name: '数据助手' }, since: '2026-11-02T00:00:00Z', closed_at: '2026-11-02T00:04:00Z',
           note: '口径按退货单数除以签收单数', note_at: null,
         }],
-        followups: [], decisions: [], stalled: null,
+        aftercare: [], decisions: [], stalled: null,
         latest: { text: '口径已定，正在拉明细', at: '2026-11-02T00:06:00Z', actor_name: '数据助手' },
       },
       events: [
@@ -65,11 +65,11 @@ vi.mock('@/api/workTasks', () => ({
       ],
       agent: { brief: '统计上周退货率，口径按退货单数除以签收单数', digest: '', report: '总结论：退货率 4.2%', waiting_on: null, runs: [], decision: null },
     }),
+    events: vi.fn(),
     markdown: vi.fn().mockResolvedValue('# T-7 查上周退货率\n\n- 状态：待开始\n'),
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
     comment: vi.fn(),
-    followup: vi.fn(),
     create: vi.fn(),
     stats: vi.fn().mockResolvedValue({
       days: 30, handoffs_per_task: 1.5, agent_first_pass_rate: 0.8, agent_reviewed: 5,
@@ -182,7 +182,7 @@ describe('WorkTasksView', () => {
     await router.push('/work-tasks/T-7')
     const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
     await flushPromises()
-    expect(workTasks.get).toHaveBeenCalledWith('T-7')
+    expect(workTasks.get).toHaveBeenCalledWith('T-7', undefined, 100)
     const drawer = wrapper.element
     expect(drawer.querySelector('[data-test="back-to-list"]')).not.toBeNull()
     // 首屏是全貌：状态与进度、最新一句、目标、要你定的、正在做、接下来、已完成。
@@ -204,7 +204,7 @@ describe('WorkTasksView', () => {
     await overview.find('[data-test="ask-option-o1"]').trigger('click')
     await flushPromises()
     expect(workTasks.answer).toHaveBeenCalledWith('T-7-Q1', { ask_id: 'a1', option: 'o1', text: '' })
-    expect(workTasks.get).toHaveBeenCalledWith('T-7')
+    expect(workTasks.get).toHaveBeenCalledWith('T-7', undefined, 100)
     // 属性表收在「任务信息」里，默认折叠。
     expect(drawer.querySelector('[data-test="task-info"] .el-collapse-item.is-active')).toBeNull()
     // 执行人、发起人、代表人、验收人这些名词都能指上去看解释，三种语言都写了。
@@ -246,7 +246,7 @@ describe('WorkTasksView', () => {
     vi.mocked(workTasks.get).mockResolvedValueOnce({
       ...full,
       children: [],
-      overview: { state: 'need_human', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], followups: [], decisions: [], stalled: null, latest: null },
+      overview: { state: 'need_human', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], aftercare: [], decisions: [], stalled: null, latest: null },
     })
     const router = makeRouter()
     await router.push('/work-tasks/T-7')
@@ -258,7 +258,7 @@ describe('WorkTasksView', () => {
     expect(wrapper.find('[data-test="overview-progress"]').exists()).toBe(false)
     expect(wrapper.find('[data-test="overview-doing"]').exists()).toBe(false)
     // 页面上直接点「开工」，不用去飞书里说一句。
-    const started = { ...full, children: [], needs_drive: false, status: 'waiting', now: '排队等数据助手开始', overview: { state: 'running', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], followups: [], decisions: [], stalled: null, latest: null } }
+    const started = { ...full, children: [], needs_drive: false, status: 'waiting', now: '排队等数据助手开始', overview: { state: 'running', steps_done: 0, steps_total: 0, asks: [], doing: [], plan: [], done: [], aftercare: [], decisions: [], stalled: null, latest: null } }
     vi.mocked(workTasks.start).mockResolvedValueOnce(started as never)
     const button = wrapper.find('[data-test="start-task"]')
     expect(button.text()).toBe(i18n.global.t('workTasks.start'))
@@ -308,36 +308,32 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
-  it('lets people tick off what is left after delivery and lists what was decided', async () => {
+  it('lists where the after-delivery items went and what was decided', async () => {
     const full = await vi.mocked(workTasks.get)('T-7')
     const done = {
       ...full, status: 'done', needs_drive: false, summary: '上周退货率 4.2%', now: '已完成：上周退货率 4.2%',
       overview: {
         ...full.overview, state: 'done', asks: [], doing: [], plan: [], latest: null,
-        followups: [
-          { index: 0, text: '把结论发给财务', done: false, by: '', at: null, task: '' },
-          { index: 1, text: '更新周报模板', done: true, by: '韩梅梅', at: '2026-11-02T01:00:00Z', task: '' },
+        aftercare: [
+          { kind: 'todo', to_name: '韩梅梅', text: '把结论发给财务', code: 'T-20', status: 'todo' },
+          { kind: 'notice', to_name: '李雷', text: '口径改成按单数', code: '', status: '' },
         ],
         decisions: [{ code: 'T-7-Q1', question: '退货率按单数还是按金额算？', by: '李雷', at: '2026-11-02T00:03:00Z', answer: '按单数' }],
       },
     }
     vi.mocked(workTasks.get).mockResolvedValueOnce(done as never)
-    vi.mocked(workTasks.followup).mockResolvedValue(done as never)
     const router = makeRouter()
     await router.push('/work-tasks/T-7')
     const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
     await flushPromises()
-    // 状态里只算还没办的那一件。
-    expect(wrapper.find('[data-test="overview-state"]').text()).toBe(i18n.global.t('workTasks.overview.doneWithFollowups', { n: 1 }))
-    const rows = wrapper.findAll('[data-test="overview-followup"]')
-    expect(rows[1].classes()).toContain('ticked')
-    expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.doneBy', { name: '韩梅梅' }))
-    await rows[0].find('[data-test="followup-tick"]').trigger('click')
-    await flushPromises()
-    expect(workTasks.followup).toHaveBeenCalledWith('T-7', 0, { done: true })
-    await rows[0].find('[data-test="followup-task"]').trigger('click')
-    await flushPromises()
-    expect(workTasks.followup).toHaveBeenCalledWith('T-7', 0, { as_task: true })
+    // 办完就是已完成：交付后的安排都已分流出去，不再是一张要人勾的清单。
+    expect(wrapper.find('[data-test="overview-state"]').text()).toBe(i18n.global.t('workTasks.overview.states.done'))
+    const rows = wrapper.findAll('[data-test="overview-aftercare-item"]')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].text()).toContain('T-20')
+    expect(rows[0].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.todo'))
+    expect(rows[0].text()).toContain('韩梅梅：把结论发给财务')
+    expect(rows[1].text()).toContain(i18n.global.t('workTasks.overview.aftercareKinds.notice'))
     // 定过的事集中一栏：问题、谁定的、答了什么。
     const decided = wrapper.find('[data-test="overview-decisions"]')
     expect(decided.text()).toContain('退货率按单数还是按金额算？')
@@ -361,6 +357,28 @@ describe('WorkTasksView', () => {
     // 结果是这时最要紧的一句；交付前的那句进展不再摆在上面。
     expect(goal.find('p.lead').text()).toContain('上周退货率 4.2%')
     expect(wrapper.find('[data-test="overview-latest"]').exists()).toBe(false)
+  })
+
+  // 步数多时一步一格会撑出去压住右边的「做完 x / 共 y 步」：同类相邻的合成一段，按步数占宽。
+  it('merges progress segments into proportional runs when there are many steps', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...full,
+      overview: {
+        ...full.overview, steps_done: 72, steps_total: 80,
+        doing: [{ ...full.overview.doing[0], kind: 'waiting_human' }],
+        plan: Array.from({ length: 7 }, (_, i) => `第 ${i + 1} 步`),
+      },
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const bars = wrapper.findAll('[data-test="work-task-overview"] .segment')
+    expect(bars.map(el => el.classes().filter(c => c !== 'segment')[0])).toEqual(['done', 'waiting', 'todo'])
+    expect((bars[0].element as HTMLElement).style.flexGrow).toBe('72')
+    expect((bars[2].element as HTMLElement).style.flexGrow).toBe('7')
+    wrapper.unmount()
   })
 
   it('starts a new task for an AI employee right away unless told to leave it', async () => {
@@ -403,7 +421,7 @@ describe('WorkTasksView', () => {
       // 每 15 秒悄悄取一次：页面上换成最新的进展，不闪加载圈。
       vi.advanceTimersByTime(15_000)
       await flushPromises()
-      expect(workTasks.get).toHaveBeenCalledWith('T-7')
+      expect(workTasks.get).toHaveBeenCalledWith('T-7', expect.any(Number))
       expect(wrapper.find('[data-test="overview-latest"]').text()).toContain('明细拉完了')
       // 已经结束的任务不再取。
       vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, status: 'done' })
@@ -413,6 +431,93 @@ describe('WorkTasksView', () => {
       vi.advanceTimersByTime(30_000)
       await flushPromises()
       expect(workTasks.get).not.toHaveBeenCalled()
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refreshes only the events after the last one shown', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const full = await vi.mocked(workTasks.get)('T-7')
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+      await flushPromises()
+      const last = full.events[full.events.length - 1]
+      const added = { ...last, id: last.id + 1, kind: 'comment' as const, human_text: '退货率算好了：3.2%', milestone: true }
+      vi.mocked(workTasks.get).mockClear()
+      const partial = { ...full, events_after: last.id, events: [added] }
+      vi.mocked(workTasks.get).mockResolvedValueOnce(partial).mockResolvedValueOnce(partial)
+      // 带上最后一条的编号，只取回新增的那条并接在后面。
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenLastCalledWith('T-7', last.id)
+      const shown = wrapper.text().split(added.human_text).length
+      expect(shown).toBeGreaterThan(1)
+      // 下一轮从新的最后一条接着取；同一条又回来也不会重复显示。
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenLastCalledWith('T-7', added.id)
+      expect(wrapper.text().split(added.human_text).length).toBe(shown)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('loads earlier events on demand and keeps that offer across refreshes', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const full = await vi.mocked(workTasks.get)('T-7')
+      const recent = full.events.filter(e => e.id >= 2)
+      vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, events: recent, events_more: true })
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+      await flushPromises()
+      expect(wrapper.text()).not.toContain('李雷建了任务')
+      // 定时增量刷新回来不带 events_more，更早的经过照样能往前翻。
+      vi.mocked(workTasks.get).mockResolvedValueOnce({ ...full, events_after: 3, events: [] })
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      const older = wrapper.find('[data-test="older-events"]')
+      expect(older.exists()).toBe(true)
+      vi.mocked(workTasks.events).mockResolvedValueOnce({ events: full.events.filter(e => e.id === 1), events_more: false })
+      await older.trigger('click')
+      await flushPromises()
+      expect(workTasks.events).toHaveBeenCalledWith('T-7', recent[0].id, 200)
+      expect(wrapper.text()).toContain('李雷建了任务')
+      expect(wrapper.find('[data-test="older-events"]').exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not stack refreshes while a slow one is still in flight', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const full = await vi.mocked(workTasks.get)('T-7')
+      const router = makeRouter()
+      await router.push('/work-tasks/T-7')
+      const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+      await flushPromises()
+      vi.mocked(workTasks.get).mockClear()
+      let release: (v: typeof full) => void = () => {}
+      vi.mocked(workTasks.get).mockReturnValueOnce(new Promise(resolve => { release = resolve }))
+      // 慢网络：上一次还没回来，后面两个 15 秒都不再叠发。
+      vi.advanceTimersByTime(15_000)
+      vi.advanceTimersByTime(15_000)
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenCalledTimes(1)
+      release(full)
+      await flushPromises()
+      vi.advanceTimersByTime(15_000)
+      await flushPromises()
+      expect(workTasks.get).toHaveBeenCalledTimes(2)
       wrapper.unmount()
     } finally {
       vi.useRealTimers()

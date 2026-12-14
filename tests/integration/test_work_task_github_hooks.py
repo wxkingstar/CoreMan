@@ -1,0 +1,412 @@
+"""GitHub webhook 事件：CI 结果交回等它的任务、合并当场记阶段、GitHub 上批准合并、冲突、发布。"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy import select
+
+from coreman.core.db.models import GithubWebhookEvent, Task, WorkTask, WorkTaskEvent
+from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import agent_tools, github_hooks, merge_review
+from tests.integration.test_work_task_group_manage import _group
+from tests.integration.test_work_task_patrol import _finish_runs, _use
+
+REPO = "acme/shop"
+PR = f"https://github.com/{REPO}/pull/7"
+HEAD = "a" * 40
+NEW_HEAD = "b" * 40
+MERGE_SHA = "c" * 40
+_seq = iter(range(1, 10_000))
+
+
+@pytest.fixture(autouse=True)
+def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(github_hooks, "enabled", lambda: True)
+    monkeypatch.setattr(github_hooks, "config", lambda: github_hooks.Config())
+
+
+async def _event(db_session, event: str, payload: dict[str, Any]) -> GithubWebhookEvent:
+    trimmed = github_hooks.trim(event, {"repository": {"full_name": "Acme/Shop"}, **payload})
+    assert trimmed is not None
+    row = GithubWebhookEvent(delivery_id=f"d-{next(_seq)}", **trimmed)
+    db_session.add(row)
+    await db_session.flush()
+    return row
+
+
+def _run(run_id: int, name: str, status: str, conclusion: str | None, head: str = HEAD) -> dict:
+    return {
+        "action": "completed" if status == "completed" else "requested",
+        "workflow_run": {
+            "id": run_id,
+            "name": name,
+            "status": status,
+            "conclusion": conclusion,
+            "html_url": f"https://github.com/{REPO}/actions/runs/{run_id}",
+            "head_sha": head,
+            "pull_requests": [{"number": 7}],
+        },
+    }
+
+
+async def _latest_turn(db_session, row: WorkTask) -> Task:
+    return await db_session.scalar(
+        select(Task).where(Task.session_key == f"work:{row.code}").order_by(Task.id.desc())
+    )
+
+
+async def _pr_open(db_session, row, lead, turn) -> None:
+    assert (
+        await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    )["ok"]
+    # 需求方已在分支环境验收过：之后才能问合并。
+    data = dict(row.delivery)
+    data["history"] = [*data["history"], {"stage": "accepted"}]
+    row.delivery = data
+    await db_session.flush()
+
+
+async def test_wait_for_ci_hands_back_failed_runs(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    listed = {t["name"] for t in agent_tools.definitions()}
+    assert "wait_for_ci" not in listed
+    assert "wait_for_ci" in {t["name"] for t in agent_tools.definitions(ci=True)}
+    await _pr_open(db_session, row, lead, turn)
+    # 先收到 PR 的新提交：等的就是这个提交的 CI。
+    await _event(
+        db_session,
+        "pull_request",
+        {"action": "synchronize", "pull_request": {"number": 7, "head": {"sha": HEAD}}},
+    )
+    await _event(db_session, "workflow_run", _run(1, "tests", "queued", None))
+    await _event(db_session, "workflow_run", _run(2, "lint", "queued", None))
+    bad = await _use(db_session, row, lead, turn, "wait_for_ci", {"pr_url": "nope"})
+    assert bad["error"] == "invalid_arguments"
+    waited = await _use(db_session, row, lead, turn, "wait_for_ci", {"pr_url": PR})
+    assert waited["ok"] and not waited.get("done"), waited
+    assert row.status == "waiting" and row.waiting_on["kind"] == "ci"
+    assert row.waiting_on["ci"]["head_sha"] == HEAD
+    await _finish_runs(db_session, row)
+    await db_session.commit()
+
+    later = utcnow() + timedelta(minutes=2)
+    # 只跑完一个：接着等。
+    await _event(db_session, "workflow_run", _run(1, "tests", "completed", "failure"))
+    assert await github_hooks.tick(db_session, later, github_hooks.Config()) == 0
+    assert row.waiting_on["kind"] == "ci"
+    # 旧提交的结果不算。
+    await _event(db_session, "workflow_run", _run(9, "tests", "completed", "success", NEW_HEAD))
+    await _event(db_session, "workflow_run", _run(2, "lint", "completed", "success"))
+    assert await github_hooks.tick(db_session, later, github_hooks.Config()) == 1
+    await db_session.commit()
+    woke = await _latest_turn(db_session, row)
+    assert woke.payload["work_trigger"] == "ci"
+    note = woke.payload["work_note"]
+    assert "没通过" in note and "tests" in note and "actions/runs/1" in note
+    assert "lint" not in note
+
+
+async def test_ci_from_check_runs_when_a_token_is_set(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    seen: list[str] = []
+    finished = {"e2e": False}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        if request.url.path.endswith("/pulls/7"):
+            return httpx.Response(200, json={"head": {"sha": HEAD}, "state": "open"})
+        assert request.url.path == f"/repos/{REPO}/commits/{HEAD}/check-runs"
+        e2e = {"name": "e2e", "status": "in_progress", "conclusion": None}
+        if finished["e2e"]:
+            e2e = {
+                "name": "e2e",
+                "status": "completed",
+                "conclusion": "timed_out",
+                "html_url": "https://github.com/acme/shop/runs/5",
+            }
+        return httpx.Response(
+            200,
+            json={
+                "check_runs": [
+                    {"name": "unit (3.12)", "status": "completed", "conclusion": "success"},
+                    e2e,
+                ]
+            },
+        )
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg = github_hooks.Config(token="t0ken")
+    monkeypatch.setattr(github_hooks, "config", lambda: cfg)
+    waited = await github_hooks.wait_ci(db_session, row, lead.id, PR, [], utcnow(), http)
+    assert waited["ok"] and not waited.get("done")
+    assert row.waiting_on["ci"]["head_sha"] == HEAD
+    await _finish_runs(db_session, row)
+    checked = sum("check-runs" in p for p in seen)
+    # 没有新的「跑完」事件不去查。
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
+    assert sum("check-runs" in p for p in seen) == checked
+    finished["e2e"] = True
+    await _event(
+        db_session,
+        "check_suite",
+        {
+            "action": "completed",
+            "check_suite": {
+                "id": 3,
+                "status": "completed",
+                "conclusion": "failure",
+                "head_sha": HEAD,
+                "app": {"slug": "ci-app", "name": "CI"},
+                "pull_requests": [{"number": 7}],
+            },
+        },
+    )
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 1
+    note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert "e2e" in note and "runs/5" in note and "unit" not in note
+
+
+async def test_ci_wait_times_out(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert (await _use(db_session, row, lead, turn, "wait_for_ci", {"pr_url": PR}))["ok"]
+    await _finish_runs(db_session, row)
+    assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 0
+    later = utcnow() + github_hooks.CI_TIMEOUT + timedelta(minutes=1)
+    assert await github_hooks.tick(db_session, later, github_hooks.Config()) == 1
+    note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert "gh pr checks" in note
+
+
+async def test_merge_event_records_the_stage_and_wakes_the_lead(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    # 认不出的 PR 忽略。
+    other = await _event(
+        db_session,
+        "pull_request",
+        {"action": "closed", "pull_request": {"number": 8, "merged": True, "state": "closed"}},
+    )
+    merged = await _event(
+        db_session,
+        "pull_request",
+        {
+            "action": "closed",
+            "pull_request": {
+                "number": 7,
+                "merged": True,
+                "state": "closed",
+                "html_url": PR,
+                "merge_commit_sha": MERGE_SHA,
+                "head": {"sha": HEAD},
+            },
+        },
+    )
+    assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 1
+    await db_session.commit()
+    assert other.outcome == "ignored: no task" and merged.outcome.startswith("closed: 1")
+    assert row.delivery["stage"] == "merged" and row.delivery["merge_sha"] == MERGE_SHA
+    assert "github_wake" not in row.delivery
+    woke = await _latest_turn(db_session, row)
+    assert woke.payload["work_trigger"] == "github" and "已经合并" in woke.payload["work_note"]
+
+
+async def test_lead_wake_waits_for_the_running_turn(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _event(
+        db_session,
+        "pull_request",
+        {"action": "closed", "pull_request": {"number": 7, "merged": False, "state": "closed"}},
+    )
+    # 这件事还有一轮在排队：先不叫，记着。
+    assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 0
+    assert row.delivery["pr_closed"] is True and row.delivery["github_wake"]
+    await _finish_runs(db_session, row)
+    assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 1
+    assert "github_wake" not in row.delivery
+
+
+async def test_head_sha_is_stored_on_synchronize(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _event(
+        db_session,
+        "pull_request",
+        {"action": "synchronize", "pull_request": {"number": 7, "head": {"sha": NEW_HEAD}}},
+    )
+    await github_hooks.tick(db_session, utcnow(), github_hooks.Config())
+    assert row.delivery["head_sha"] == NEW_HEAD
+    events = list(
+        await db_session.scalars(
+            select(WorkTaskEvent).where(
+                WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == "github"
+            )
+        )
+    )
+    assert events and NEW_HEAD[:7] in events[-1].human_text
+
+
+async def _ask_merge(db_session, row, lead, turn, bob) -> WorkTask:
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意合并这个 PR 吗？",
+            "context": "看 PR 和分支测试环境",
+            "to_user_id": str(bob.id),
+            "pr_url": PR,
+            "preview_url": "https://r-1.dev.example.com",
+            "report_url": "https://files.example.com/review-7.html",
+            "report_commit": HEAD,
+        },
+    )
+    assert asked.get("code"), asked
+    assert (await _use(db_session, row, lead, turn, "wait_for", {}))["ok"]
+    await _finish_runs(db_session, row)
+    return await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+
+
+@pytest.mark.parametrize("via", ["review", "comment"])
+async def test_tech_owner_approves_on_github(db_session, monkeypatch: pytest.MonkeyPatch, via: str):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    question = await _ask_merge(db_session, row, lead, turn, bob)
+    alice.github_login, bob.github_login = "alice-gh", "Bob-GH"
+    await db_session.flush()
+
+    async def send(login: str, commit: str = HEAD) -> GithubWebhookEvent:
+        if via == "review":
+            return await _event(
+                db_session,
+                "pull_request_review",
+                {
+                    "action": "submitted",
+                    "pull_request": {"number": 7, "html_url": PR},
+                    "review": {"state": "APPROVED", "commit_id": commit, "user": {"login": login}},
+                },
+            )
+        return await _event(
+            db_session,
+            "issue_comment",
+            {
+                "action": "created",
+                "issue": {"number": 7, "pull_request": {"html_url": PR}},
+                "comment": {"body": " /merge ", "user": {"login": login}},
+            },
+        )
+
+    # 不是技术负责人、也不是被问的人：不算。
+    first = await send("alice-gh")
+    await github_hooks.tick(db_session, utcnow(), github_hooks.Config())
+    assert first.outcome == "approved: 0 card(s)" and question.status != "done"
+    if via == "review":
+        # 批准的不是合并卡上的提交：不算。
+        stale = await send("bob-gh", NEW_HEAD)
+        await github_hooks.tick(db_session, utcnow(), github_hooks.Config())
+        assert stale.outcome == "approved: 0 card(s)" and question.status != "done"
+    ok = await send("bob-gh")
+    await github_hooks.tick(db_session, utcnow(), github_hooks.Config())
+    await db_session.commit()
+    assert ok.outcome == "approved: 1 card(s)"
+    assert question.status == "done"
+    assert await merge_review.approval(db_session, row, str(bob.id), PR) is not None
+    answer = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "answer"
+        )
+    )
+    assert answer.agent_detail["channel"] == "github"
+    # 问题有了答复，平台照常交回牵头的调度员。
+    assert (await _latest_turn(db_session, row)).payload["work_trigger"] == "resume"
+
+
+async def test_default_branch_push_flags_conflicts(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    states = iter([{"mergeable": None}, {"mergeable": False, "mergeable_state": "dirty"}])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == f"/repos/{REPO}/pulls/7"
+        return httpx.Response(200, json={"state": "open", **next(states)})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    push = {
+        "ref": "refs/heads/main",
+        "after": MERGE_SHA,
+        "repository": {"full_name": REPO, "default_branch": "main"},
+    }
+    # 没有令牌查不了能否合并。
+    await _event(db_session, "push", push)
+    await github_hooks.tick(db_session, utcnow(), github_hooks.Config(), http)
+    assert "mergeable_check" not in row.delivery
+    cfg = github_hooks.Config(token="t0ken")
+    await _event(db_session, "push", push)
+    # GitHub 还没算出来：下一轮再查。
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
+    assert row.delivery["mergeable_check"]["base"] == MERGE_SHA
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 2
+    assert row.delivery["conflict_base"] == MERGE_SHA
+    note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert "冲突" in note and PR in note
+
+
+async def test_deploy_workflow_records_the_result(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    row.delivery = {**row.delivery, "stage": "merged", "merge_sha": MERGE_SHA}
+    await _finish_runs(db_session, row)
+    cfg = github_hooks.Config(deploy={"*": {"test": "Deploy test*"}, "acme/shop": {"prod": "ship"}})
+    assert github_hooks.deploy_env(REPO, "ship", cfg.deploy) == "prod"
+    assert github_hooks.deploy_env(REPO, "deploy test", cfg.deploy) is None
+    assert github_hooks.deploy_env("acme/other", "deploy test env", cfg.deploy) == "test"
+    run = _run(41, "ship", "completed", "failure", MERGE_SHA)
+    run["workflow_run"]["pull_requests"] = []
+    await _event(db_session, "workflow_run", run)
+    assert await github_hooks.tick(db_session, utcnow(), cfg) == 1
+    deployed = row.delivery["deployments"][-1]
+    assert deployed["env"] == "prod" and deployed["conclusion"] == "failure"
+    assert deployed["url"].endswith("/actions/runs/41")
+    note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert "prod 环境发布没成功" in note
+
+
+async def test_old_events_are_swept(db_session, monkeypatch: pytest.MonkeyPatch):
+    old = await _event(db_session, "push", {"ref": "refs/heads/x", "after": HEAD})
+    fresh = await _event(db_session, "push", {"ref": "refs/heads/y", "after": HEAD})
+    old.received_at = utcnow() - github_hooks.KEEP - timedelta(days=1)
+    await db_session.commit()
+    await github_hooks.tick(db_session, utcnow(), github_hooks.Config())
+    await db_session.commit()
+    left = list(await db_session.scalars(select(GithubWebhookEvent.id)))
+    assert left == [fresh.id]
+
+
+async def test_turn_end_keeps_the_ci_wait(db_session, monkeypatch: pytest.MonkeyPatch):
+    from coreman.runtime.worker.chat import work
+
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    assert (await _use(db_session, row, lead, turn, "wait_for_ci", {"pr_url": PR}))["ok"]
+    await db_session.commit()
+    line = await work.settle_turn(
+        db_session,
+        code=row.code,
+        bot_id=lead.id,
+        chat_task_id=turn.id,
+        body="推上去了，等 CI",
+        log_status="succeeded",
+        error_message=None,
+        base_url="http://localhost",
+    )
+    assert line == "⏳ 进行中 · 在等 CI 结果，跑完我接着做"
+    assert row.status == "waiting" and row.waiting_on["kind"] == "ci"

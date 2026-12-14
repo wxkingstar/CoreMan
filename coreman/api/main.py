@@ -9,12 +9,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from starlette.middleware.gzip import GZipMiddleware
 
 from coreman import __version__
 from coreman.api.errors import install_error_handlers
 from coreman.api.routers import (
     alert_settings,
     announcements,
+    approval_callback,
     audit_logs,
     auth,
     auth_feishu,
@@ -39,6 +41,7 @@ from coreman.api.routers import (
     feishu_link_preview,
     feishu_open,
     feishu_personal,
+    github_webhook,
     health,
     health_report,
     infra_memories,
@@ -59,14 +62,17 @@ from coreman.api.routers import (
     platform_apps,
     relay_agent,
     relay_servers,
+    repo_gates,
     runtime,
     runtime_evacuate,
     runtime_nodes,
     runtime_protocol,
+    runtime_rebalance,
     runtime_seats,
     self_reminders,
     skill_catalog,
     skill_local,
+    skill_mcp_pool,
     statistics,
     system_access_admin,
     system_batches,
@@ -77,8 +83,11 @@ from coreman.api.routers import (
     wecom_app_callback,
     wecom_bots,
     wecom_personal,
+    work_feishu,
     work_task_tools,
     work_tasks,
+    workspace_archives,
+    workspace_usage,
 )
 from coreman.api.routers import settings as settings_router
 from coreman.api.spa import mount_spa
@@ -129,6 +138,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         openapi_url="/api/openapi.json",
     )
     install_error_handlers(app)
+    # 工作任务详情等接口的 JSON 可达 1MB 以上且前端会轮询，不压缩时传输时间远大于处理时间。
+    # Starlette 只在请求声明支持 gzip 时压缩，并跳过 SSE、zip/gzip、图片、206 分段与已压缩的响应；
+    # 流式响应逐块 Z_SYNC_FLUSH，不会被攒着不发。
+    app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=6)
     app.include_router(alert_settings.router)
     app.include_router(health.router)
     app.include_router(docs_site.router)
@@ -139,6 +152,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(system_access_admin.router)
     app.include_router(infra_org.router)
     app.include_router(infra_memories.router)
+    app.include_router(workspace_archives.router)
+    app.include_router(workspace_usage.router)
     from coreman.api.routers import bot_collaboration, bot_collaboration_admin
 
     app.include_router(bot_collaboration.router)
@@ -155,6 +170,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(systems_catalog.router)
     app.include_router(cloud_proxy.router)
     app.include_router(tower_callback.router)
+    app.include_router(approval_callback.router)
+    app.include_router(github_webhook.router)
     app.include_router(feishu_link_preview.router)
     app.include_router(feishu_open.router)
     app.include_router(systems_catalog.admin_router)
@@ -199,7 +216,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(bot_alert_sources.router)
     app.include_router(work_tasks.router)
     app.include_router(work_task_tools.router)
+    app.include_router(repo_gates.router)
     app.include_router(skill_catalog.router)
+    app.include_router(skill_mcp_pool.admin_router)
+    app.include_router(skill_mcp_pool.router)
     app.include_router(skill_local.router)
     app.include_router(skill_local.public_router)
     app.include_router(statistics.router)
@@ -223,8 +243,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(runtime_protocol.router)
     app.include_router(runtime_seats.router)
     app.include_router(runtime_evacuate.router)
+    app.include_router(runtime_rebalance.router)
     app.include_router(feishu_personal.router)
     app.include_router(feishu_docs.router)
+    app.include_router(work_feishu.router)
     app.include_router(feishu_apps.router)
     app.include_router(wecom_bots.router)
     app.include_router(wecom_personal.router)

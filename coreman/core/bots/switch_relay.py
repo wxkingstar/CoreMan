@@ -453,6 +453,21 @@ async def switch_relay(
         await retired_dirs.retire(
             session, bot_id=bot.id, relay_id=old_relay_id, working_dir=old_directory
         )
+    if not is_assistant(bot) and not reused:
+        from coreman.core.bots import stale_copies
+
+        # 换到的目录不再是旧副本；「复制当前文件」换走的，原目录里的内容都已经带到了新目录，
+        # 登记成旧副本到期瘦身、删除。「使用已有目录」没有复制，原目录原样留着、不登记。
+        await stale_copies.arrived(session, relay=target, working_dir=target_directory)
+        old_relay = await session.get(RelayServer, old_relay_id) if old_relay_id else None
+        if old_relay is not None and workspace_mode == "copy":
+            await stale_copies.register(
+                session,
+                bot_id=bot.id,
+                relay=old_relay,
+                working_dir=old_directory,
+                now=utcnow(),
+            )
     if bot.effort_level:
         # 自动换来的模型不支持 xhigh / max 时降到它支持的最高档，否则下发给 relay 的就是非法档位。
         bot.effort_level = fit_effort(new_model, bot.effort_level, catalog)

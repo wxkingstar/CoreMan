@@ -69,6 +69,9 @@ class ChatStageBase:
         ) -> Verdict:
             raise NotImplementedError
 
+        async def _work_after_limit(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
+            raise NotImplementedError
+
         async def _interrupted_note(self, ctx: TaskContext) -> str:
             raise NotImplementedError
 

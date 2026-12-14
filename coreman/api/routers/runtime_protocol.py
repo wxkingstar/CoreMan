@@ -48,6 +48,7 @@ from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import (
     PROTOCOL_VERSION,
     absolute_root,
+    ipv4_only,
     root_matches,
     token_digest,
 )
@@ -120,6 +121,9 @@ class Capability(BaseModel):
     feishu_personal_tools_v1: StrictBool = False
     # 驱动能在飞书群聊里挂载群文档工具（MCP，coreman_feishu_docs）。旧节点没有，群里读不了文档。
     feishu_group_docs_v1: StrictBool = False
+    # 驱动在群外的任务回合（子任务、静默执行）也挂 coreman_feishu_docs，
+    # 看 COREMAN_FEISHU_DOCS_SCOPE=work。旧节点只在群聊里挂，任务里以本人身份建飞书文档要等升级。
+    feishu_work_docs_v1: StrictBool = False
     # 驱动能在原有能力之上附加挂载本人企业微信工具（MCP）。
     wecom_personal_tools_v1: StrictBool = False
     # 驱动的会话记录可以给本人看：不含环境变量（机器人密钥、访问令牌）。
@@ -445,7 +449,7 @@ async def enroll(
             capabilities={},
             heartbeat_at=now(),
             protocol_version=body.protocol,
-            ip=client_ip(request),
+            ip=ipv4_only(client_ip(request)),
         )
         session.add(node)
         await session.flush()
@@ -542,7 +546,8 @@ async def heartbeat(
         .where(RuntimeNode.id == node.id)
         .values(
             heartbeat_at=now(),
-            ip=client_ip(request),
+            # 经 IPv6 连上来时保留上次的 IPv4
+            ip=ipv4_only(client_ip(request)) or RuntimeNode.ip,
             version=body.version,
             service_status=body.service_status,
             protocol_version=body.protocol,

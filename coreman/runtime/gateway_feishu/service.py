@@ -3,6 +3,10 @@
 租约规则（认领、排空、孤儿回收）在 `gateway_common.lease_loop.LeaseCoordinator`；这里只管
 子进程：认领到租约就拉起，凭证或代次变了就重启，崩溃了按 5→60 秒退避重启，释放租约前先停掉。
 
+停机时先交接（先连后断）：有活着的别的飞书网关时，把租约标成交接、等它认领并连上，再停自己的
+子进程；没交接完的照原来的办法排空。交出租约的子进程不再发送、交出应用独占锁，长连接留着继续
+收事件，直到接手方连上（见 `LeaseCoordinator.await_successor` 与 `child.run_child`）。
+
 个人助理应用另走一个租约扫描器（`app_leases`）：一个应用一个子进程，键是 platform_apps.id；
 助理记录自己没有租约，也不各自起子进程。
 """
@@ -37,6 +41,11 @@ from coreman.runtime.gateway_common.lease_loop import LeaseCoordinator
 SHUTDOWN_HARD_SECONDS = 100.0
 # 排空计划按这个时限分批（比硬时限早一点：批里的子进程最多要等 10 秒才退出）。
 SHUTDOWN_DRAIN_SECONDS = 88.0
+# 交接最多等这么久（从收到停机信号算），剩下的时间留给排空没交接完的。接手方每 5 秒扫一次租约，
+# 子进程连上要几秒；应用独占锁要等上一任的子进程下一轮（最多 3 秒）才交出来。
+HANDOFF_SECONDS = 40.0
+# 交接期间多久扫一次：接手方连上之后尽快断开自己这一条。
+HANDOFF_POLL_SECONDS = 1.0
 
 
 # 子进程从预加载过的 forkserver fork 出来，共享飞书 SDK 等模块的内存（见 preload）。
@@ -181,6 +190,7 @@ class GatewayFeishuService(Service):
             factory=self.factory,
             hooks=self,
             heartbeat=False,
+            await_successor=True,
         )
         # 只用来算助理应用的连接指纹（比较解密后的密钥）。
         self.cipher = get_settings().build_cipher()
@@ -192,6 +202,7 @@ class GatewayFeishuService(Service):
             hooks=_AppLeaseHooks(self),
             heartbeat=False,
             store=app_leases,
+            await_successor=True,
         )
         self.ready = False
         self._jobs: list[asyncio.Task[None]] = []
@@ -352,6 +363,29 @@ class GatewayFeishuService(Service):
                 child.delay = min(60, child.delay * 2)
                 self._log.error("feishu_child_spawn_failed", bot_id=str(bot_id))
 
+    async def hand_off(self, *, deadline: float) -> None:
+        """先连后断：有活着的别的飞书网关时请它接手，等到子进程都交出去或到点为止。
+
+        扫描照常跑（实例在排空，不会再认领）：接手方连上的那条，由孤儿规则停掉本实例的子进程。
+        没有别的网关（单实例、先停后起的部署）就什么都不做，直接走排空。
+        """
+        if not self.children:
+            return
+        async with self.factory() as session:
+            peers = await instances.live_peers(session, self.name, self.instance_id)
+        if not peers:
+            return
+        handed = await self.lease_loop.request_handoff()
+        handed += await self.app_lease_loop.request_handoff()
+        self._log.info("feishu_handoff_requested", leases=handed, peers=peers)
+        while self.children and time.monotonic() < deadline:
+            await asyncio.sleep(HANDOFF_POLL_SECONDS)
+            try:
+                await self.reconcile()
+            except Exception:  # noqa: BLE001 库抖动：下一次再看，到点了照常排空
+                self._log.error("feishu_handoff_round_failed")
+        self._log.info("feishu_handoff_finished", left=len(self.children))
+
     async def stop_child(self, bot_id: uuid.UUID, *, release: bool = True) -> None:
         child = self.children.get(bot_id)
         if child is None:
@@ -372,16 +406,18 @@ class GatewayFeishuService(Service):
             await loop.release(bot_id, child.generation)
 
     async def on_shutdown(self) -> None:
+        started = time.monotonic()
         self.ready, self.draining = False, True
         self._jobs[0].cancel()
         await asyncio.gather(self._jobs[0], return_exceptions=True)
         try:
             async with asyncio.timeout(SHUTDOWN_HARD_SECONDS):
+                await self.hand_off(deadline=started + HANDOFF_SECONDS)
                 # 与企微网关同一套节奏：批间隔 3 秒、批内并发，bot 多时也在宽限内停完。
                 left = await drain_pacing.drain_in_batches(
                     list(self.children),
                     self.stop_child,
-                    deadline=time.monotonic() + SHUTDOWN_DRAIN_SECONDS,
+                    deadline=started + SHUTDOWN_DRAIN_SECONDS,
                 )
                 if left:
                     raise TimeoutError  # 没排上的直接杀掉，租约交给过期接管

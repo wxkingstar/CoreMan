@@ -27,6 +27,8 @@ export interface BotFormContext {
   /** 部署配了群聊旁听的判断服务（编辑已有机器人时由后端告知）。 */
   observeReady: ComputedRef<boolean>
   onBotKeyInput: () => void
+  /** 新建时按名称自动生成标识（用户手改过标识就不再联动）。 */
+  onNameInput: () => void
   onPlatformChange: () => void
   onEnvInvalid: (message: string) => void
   selectRuntime: (id: string | null) => Promise<void>

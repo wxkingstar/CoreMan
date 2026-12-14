@@ -39,6 +39,7 @@ from coreman.core.relay.client import (
     RelayError,
     RelayInterruptedError,
     UnsandboxedPoolRequest,
+    WorkspacePrepareError,
 )
 from coreman.core.relay.labels import load_nodes, relay_label, signed_in
 from coreman.core.relay.observations import HealthObservation, provider_failure, save_health
@@ -438,7 +439,13 @@ class FinalizeStage(ChatStageBase):
                 owned
                 and not out.cancelled
                 and not isinstance(
-                    out.error, (RelayBusyError, RelayInterruptedError, UnsandboxedPoolRequest)
+                    out.error,
+                    (
+                        RelayBusyError,
+                        RelayInterruptedError,
+                        UnsandboxedPoolRequest,
+                        WorkspacePrepareError,
+                    ),
                 )
                 and (
                     out.relay_error
@@ -515,6 +522,8 @@ class FinalizeStage(ChatStageBase):
             return
         if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
             await self._observe_auto_switch(ctx, pre, out)
+            # 任务会话的一轮：任务已停在等额度，先试自动切换，换成了就提前接着做。
+            await self._work_after_limit(ctx, pre, out)
         if run is not None:
             from coreman.core.chat import background_runs
 
@@ -679,7 +688,11 @@ class FinalizeStage(ChatStageBase):
         from coreman.core.db.models import GroupObserveDecision
 
         intake = pre.intake
-        live = intake.bot.group_observe == "on"
+        live = group_observe.dispatch_live(
+            intake.bot.group_observe,
+            mentioned=bool(ctx.task.payload.get("mentioned")),
+            solo=bool(ctx.task.payload.get("solo")),
+        )
         line: str | None = None
         result: dict[str, Any] = {"raw": (verdict.final_text or "")[:8000]}
         outcome = "dispatch_failed"

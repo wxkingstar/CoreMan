@@ -48,9 +48,14 @@ type turnConfig struct {
 	MCP          map[string]mcpServer `json:"mcp"`
 	Autoupdate   bool                 `json:"autoupdate"`
 	Share        string               `json:"share"`
+	// Automations is 2.x's own scheduler, which keeps running jobs a bot
+	// created after the turn ends (verified on 2.4.0: an "allow" policy lets
+	// the model schedule a shell command). Bots schedule through CoreMan, so
+	// 2.x gets it switched off; 1.x has no such key.
+	Automations *bool `json:"automations,omitempty"`
 }
 
-var noOAuth = false
+var noOAuth, noAutomations = false, false
 
 // remote mounts a CoreMan server whose bearer token is in the env var tokenEnv.
 func remote(url, tokenEnv string) mcpServer {
@@ -88,6 +93,9 @@ func buildTurnConfig(req *openai.ChatCompletionRequest, systemFile string) (stri
 		Permission: permissionPolicy(req.PermissionMode, req.AddDirs),
 		MCP:        map[string]mcpServer{},
 		Share:      "disabled",
+	}
+	if v2() {
+		cfg.Automations = &noAutomations
 	}
 	if systemFile != "" {
 		cfg.Instructions = []string{systemFile}

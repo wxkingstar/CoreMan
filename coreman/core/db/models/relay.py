@@ -78,6 +78,8 @@ class RelayServer(TimestampMixin, Base):
     quota_observation: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     # 节点上没在用的席位最后一次采集到的额度：{席位 id: {上面五列}}。当前席位的额度在上面五列。
     seat_quotas: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # 管理员暂停服务的席位 id：当前席位暂停时这个实例不再接新员工，上面的员工经自动切换换走。
+    paused_seats: Mapped[list[str] | None] = mapped_column(ARRAY(Text()))
     health_status: Mapped[str] = mapped_column(Text, server_default=text("'unknown'"))
     health_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     health_detail: Mapped[str | None] = mapped_column(Text)
@@ -154,6 +156,26 @@ class RuntimeAccount(Base):
     )
 
 
+class RuntimeAccountReading(Base):
+    """运行时账号额度的历史读数。账号行只留最新一次，这里把每次变化按时间留下来（写入规则见
+    core/relay/accounts.py 的 record_reading），重新分配运行时用它估一个 5 小时窗口相当于
+    7 天额度的多少。四个数值与账号行同名的列同一口径；过了保留期由调度器清理。"""
+
+    __tablename__ = "runtime_account_readings"
+    __table_args__ = (
+        Index("runtime_account_readings_account_idx", "provider", "account", "observed_at"),
+        Index("runtime_account_readings_observed_idx", "observed_at"),
+    )
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
+    provider: Mapped[str] = mapped_column(Text)
+    account: Mapped[str] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    five_hour_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    five_hour_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    seven_day_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
+    seven_day_resets_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
 class RuntimeNodeLink(Base):
     """两台节点上同一位员工的工作目录是不是同一份（共享盘）。换运行时探测过一次就记一行，
     自动切换据此判断换过去要不要搬文件；没有记录的一对按不共享算。`node_a` 是两个 id 里
@@ -173,7 +195,13 @@ class RuntimeNodeLink(Base):
     )
 
 
-AUTO_SWITCH_TRIGGERS = ("pre_turn", "limit_hit", "manual_evacuate")
+AUTO_SWITCH_TRIGGERS = (
+    "pre_turn",
+    "limit_hit",
+    "manual_evacuate",
+    "dispatcher_request",
+    "seat_paused",
+)
 AUTO_SWITCH_OUTCOMES = ("observed", "switched", "waiting", "failed", "skipped")
 
 
@@ -187,7 +215,11 @@ class AutoSwitchEvent(Base):
 
     __tablename__ = "auto_switch_events"
     __table_args__ = (
-        CheckConstraint("trigger IN ('pre_turn','limit_hit','manual_evacuate')", name="trigger"),
+        CheckConstraint(
+            "trigger IN ('pre_turn','limit_hit','manual_evacuate','dispatcher_request',"
+            "'seat_paused')",
+            name="trigger",
+        ),
         CheckConstraint("mode IN ('observe','on')", name="mode"),
         CheckConstraint(
             "outcome IN ('observed','switched','waiting','failed','skipped')", name="outcome"

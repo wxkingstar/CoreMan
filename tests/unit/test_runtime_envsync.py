@@ -523,3 +523,27 @@ def test_a_dependency_directory_nested_deeper_than_the_walk_allows_is_marked(
 def test_a_name_that_is_not_valid_text_is_skipped(agent, project):
     os.makedirs(os.fsencode(str(project)) + b"/bad\xffname/node_modules")
     assert sorted(e["path"] for e in _scan(agent)["entries"]) == ["api/.venv", "web/node_modules"]
+
+
+def test_scan_reports_virtualenvs_under_other_names_without_measuring_them(agent, project):
+    _venv(project / "tools/.venv-report")
+    (project / "tools/.venv-report/.gitignore").write_text("*\n")
+    (project / "tools/requirements.txt").write_text("requests\n")
+    # 把项目目录本身建成了虚拟环境：里面还有别的东西，不算，照常往里找。
+    _venv(project / "svc")
+    (project / "svc/src/node_modules").mkdir(parents=True)
+    (project / "svc/src/node_modules/x.js").write_text("x\n")
+    found = _scan(agent)
+    entries = {entry["path"]: entry for entry in found["entries"]}
+    assert set(entries) == {
+        "web/node_modules",
+        "api/.venv",
+        "tools/.venv-report",
+        "svc/src/node_modules",
+    }
+    assert entries["tools/.venv-report"] == {
+        "path": "tools/.venv-report",
+        "kind": "python",
+        "manager": "pip",
+        "lock": "requirements.txt",
+    }

@@ -59,6 +59,12 @@ export const router = createRouter({
         { path: 'cron', name: 'cron', component: () => import('@/views/CronView.vue') },
         { path: 'chat-logs', name: 'chat-logs', component: () => import('@/views/ChatLogsView.vue') },
         { path: 'work-tasks', name: 'work-tasks', component: () => import('@/views/WorkTasksView.vue') },
+        {
+          path: 'repo-gates',
+          name: 'repo-gates',
+          component: () => import('@/views/RepoGatesView.vue'),
+          meta: { roles: ['ai_committee', 'platform_admin'] },
+        },
         { path: 'release-notes', name: 'release-notes', component: () => import('@/views/ReleaseNotesView.vue') },
         {
           path: 'announcements',

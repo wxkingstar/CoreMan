@@ -26,6 +26,7 @@ MEDIA_KEYS = {
     "media_prompt_image",
     "media_prompt_images",
     "media_prompt_file",
+    "media_video_hint",
     "media_image_missing",
     "media_file_missing",
     "media_mixed_empty",
@@ -84,7 +85,12 @@ def test_media_wording_is_verbatim() -> None:
 
 def test_model_facing_media_keys_keep_chinese_in_ja() -> None:
     # 这些文案是塞进 content parts 发给模型的，不是给用户看的，ja 必须与 zh 同文。
-    for key in ("media_prompt_image", "media_prompt_file", "media_image_missing"):
+    for key in (
+        "media_prompt_image",
+        "media_prompt_file",
+        "media_video_hint",
+        "media_image_missing",
+    ):
         assert MESSAGES["ja"][key] == MESSAGES["zh"][key]
     for key in ("quote_text_prefix", "quote_image_prefix", "quote_file_prefix"):
         assert MESSAGES["ja"][key] == MESSAGES["zh"][key]

@@ -29,6 +29,7 @@ from coreman.core.work_tasks import (
     execute,
     group_create,
     markdown,
+    runtime_switch,
     view,
 )
 from coreman.core.work_tasks.service import (
@@ -69,6 +70,10 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
 - If start_task fails, relay the reason as given; do not start the work here instead.
 - You cannot assign or cancel tasks from a conversation; people do that on the task page.
 - Every member can see every task.
+- An AI employee working on a task can create Feishu documents and sheets as the person it acts
+  for: it asks with request_feishu_access and that person clicks a card once. When someone wants
+  a task's output as a Feishu doc or sheet, have the employee doing the task do it that way;
+  never say AI employees cannot create Feishu documents or ask people to import files instead.
 """
 # 个人助理：它不接任务，只能替所有者提议建任务（接在 PRIVATE_POLICY 前面）。
 ASSISTANT_POLICY = """
@@ -251,17 +256,28 @@ def read_capability(cipher: Cipher, token: str, *, now: float | None = None) -> 
 
 
 def definitions(
-    *, private: bool = False, assistant: bool = False, dispatcher: bool = False
+    *,
+    private: bool = False,
+    assistant: bool = False,
+    dispatcher: bool = False,
+    chat: bool = False,
 ) -> list[dict[str, Any]]:
-    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。调度员的私聊另有建任务群。"""
+    """个人助理不接任务：只列建任务的那两个（也只在私聊里）。调度员的私聊另有建任务群；调度员
+    的对话回合（`chat`，群聊私聊都算）另有替人切换运行时的两个。"""
     base = {} if assistant else DESCRIPTIONS
     described = {**base, **(PRIVATE_DESCRIPTIONS if private else {})}
     if private and dispatcher and not assistant:
         described[GROUP_TOOL] = group_create.DESCRIPTION
-    return [
+    listed = [
         {"name": name, "description": text, "inputSchema": SCHEMAS[name]}
         for name, text in described.items()
     ]
+    if chat and dispatcher and not assistant:
+        listed += [
+            {"name": name, "description": text, "inputSchema": runtime_switch.SCHEMAS[name]}
+            for name, text in runtime_switch.DESCRIPTIONS.items()
+        ]
+    return listed
 
 
 _PRIORITY = case((WorkTask.priority == "urgent", 0), (WorkTask.priority == "high", 1), else_=2)
@@ -459,7 +475,29 @@ async def invoke(
         return await get_task(session, bot, capability, args)
     if name in PRIVATE_NAMES:
         return await _private_tool(session, capability, bot, name, args, cipher)
+    if name in runtime_switch.NAMES:
+        return await _switch_tool(session, capability, bot, name, args)
     return {"error": "unknown_tool"}
+
+
+async def _switch_tool(
+    session: AsyncSession, capability: Capability, bot: Bot, name: str, args: dict[str, Any]
+) -> dict[str, Any]:
+    """调度员替人切换运行时：只在对话回合里、按这一轮发话人的身份。"""
+    if not group_create.is_dispatcher(bot) or is_assistant(bot):
+        return {"error": "not_dispatcher", "stop": True, "message": "只有调度员能替人切换运行时"}
+    if capability.kind != "chat":
+        return {"error": "not_chat", "stop": True, "message": "只在有人对话时能切换运行时"}
+    actor = await session.get(User, capability.actor_id) if capability.actor_id else None
+    if actor is None or actor.status != "active":
+        return {"error": "actor_unknown", "stop": True, "message": "认不出是哪位成员要求的"}
+    if name == runtime_switch.OVERVIEW_TOOL:
+        return await runtime_switch.overview(session, actor, args)
+    chat_task = await session.get(Task, capability.task_id)
+    assert chat_task is not None  # 端点已核对这一轮还在跑
+    return await runtime_switch.propose(
+        session, bot=bot, chat_task=chat_task, user=actor, args=args
+    )
 
 
 async def _private_tool(

@@ -327,8 +327,15 @@ def test_a_batch_of_new_messages_is_handled_together_in_the_turn():
         group_observe.Line(now, "销售", "self", "昨天 120 单"),
         group_observe.Line(now, "李雷", "human", "上周退货率呢", 2, new=True),
     ]
-    note = group_observe.transcript_note(lines, interject=True)
-    assert "【新】李雷: 上周退货率呢" in note and "- 李雷: 昨天订单多少" in note
+    lines[0] = group_observe.Line(
+        datetime(2026, 3, 1, 1, 5, tzinfo=UTC), "李雷", "human", "昨天订单多少", 1
+    )
+    at = datetime(2026, 3, 2, 6, 30, tzinfo=UTC)
+    lines[2] = group_observe.Line(at, "李雷", "human", "上周退货率呢", 2, new=True)
+    note = group_observe.transcript_note(lines, interject=True, now=at)
+    # 每行带发出的时间：当天只写时刻，更早的带日期。
+    assert "【新】[14:30] 李雷: 上周退货率呢" in note
+    assert "- [03-01 09:05] 李雷: 昨天订单多少" in note
     assert "一并处理" in note
     # 只有一条新消息（就是本轮那条）时照旧回应它所在的话题。
     assert "所在的话题" in group_observe.transcript_note(lines[:2], interject=True)

@@ -28,6 +28,9 @@ ROUTE_EXEMPT = {
     "/api/me/credential-bots": "管理台凭证页的候选员工列表，只对本人登录开放",
     "/api/me/api-token-bots": "管理台建令牌时的候选员工列表；命令行直接写员工名",
     "/api/admin/auth/logout": "管理台网页登录的退出；命令行用 coreman logout 吊销本机令牌",
+    "/api/admin/work-tasks/{code}/attachments/{attachment_id}/thumbnail": (
+        "任务页显示图片附件用的小图；命令行取附件用 download"
+    ),
 }
 # 「方法 路径」→ {字段: 原因}；"*" 表示整个请求体都不逐项对应参数。
 FIELD_EXEMPT = {

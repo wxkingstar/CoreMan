@@ -301,7 +301,8 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "ask_human",
         {**base, "pr_url": PR, "preview_url": PREVIEW, **REVIEW},
     )
-    assert done["error"] == "invalid_arguments" and "已经合并" in done["message"]
+    # 已经合并的不再发卡：平台记「已合并」，告诉调度员接着推进。
+    assert done["skipped"] == "merged" and "已经合并" in done["next"]
 
 
 async def test_new_commits_after_the_approval_need_a_new_review(
@@ -378,11 +379,9 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
         await _use(db_session, row, lead, turn, "ask_human", {**ask, "to_user_id": str(alice.id)})
     ).get("code")
 
-    # 技术负责人不写理由不能替需求负责人验收；写明理由算免验收。
+    # 合并之前两位负责人谁答都算数：技术负责人点的验收照样算。
     await _ask_and_answer(db_session, row, lead, turn, bob)
     stage = {"stage": "accepted", "approver_id": str(bob.id)}
-    bare = await _use(db_session, row, lead, turn, "record_stage", stage)
-    assert bare["error"] == "invalid_arguments" and "需求负责人" in bare["message"]
     nope = await _use(
         db_session,
         row,
@@ -392,9 +391,105 @@ async def test_merge_waits_for_the_requirement_owner_to_accept(
         {"stage": "merge_approved", "approver_id": str(bob.id)},
     )
     assert nope["error"] == "invalid_arguments" and "accepted" in nope["message"]
-    waived = await _use(
-        db_session, row, lead, turn, "record_stage", {**stage, "note": "只改了定时任务，没有页面"}
-    )
-    assert waived["ok"] and row.delivery["accepted_by"] == str(bob.id)
+    accepted = await _use(db_session, row, lead, turn, "record_stage", stage)
+    assert accepted["ok"] and row.delivery["accepted_by"] == str(bob.id)
     assert "**需求方验收**" in delivery.line(row)
     assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
+
+
+async def test_acceptance_is_bound_to_the_commit(db_session, monkeypatch: pytest.MonkeyPatch):
+    """验收绑定在当时 PR 的提交上：之后有新提交，问合并前要重新验收或技术负责人写理由免验收。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    head = {"sha": "a" * 40}
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head=head["sha"], state="open", merged=False)
+
+    monkeypatch.setattr(merge_review, "read", current)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    await _accept(db_session, row, lead, turn, alice)
+    assert row.delivery["history"][-1]["head"] == "a" * 40
+
+    head["sha"] = "b" * 40
+    ask = {
+        "question": "同意合并吗？",
+        "context": "背景",
+        "to_user_id": str(bob.id),
+        "pr_url": PR,
+        "preview_url": PREVIEW,
+        "report_url": REPORT,
+        "report_commit": "b" * 40,
+    }
+    stale = await _use(db_session, row, lead, turn, "ask_human", ask)
+    assert stale["error"] == "invalid_arguments" and "按当前提交复验" in stale["message"]
+
+    # 新提交是纯技术修复：技术负责人写明理由免验收，按新提交记下后就能问合并。
+    await _ask_and_answer(db_session, row, lead, turn, bob)
+    waived = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "accepted", "approver_id": str(bob.id), "note": "只改了日志，页面没变"},
+    )
+    assert waived["ok"] and row.delivery["history"][-1]["head"] == "b" * 40
+    assert (await _use(db_session, row, lead, turn, "ask_human", ask)).get("code")
+
+
+async def test_light_lane_merge_approved_without_separate_acceptance(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """平台没配合并时：diff 卡上技术负责人点了同意，调度员记批准合并不用先记验收，平台补记一条。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+
+    async def current(url, *, http=None):
+        return merge_review.PullRequest(title="t", head="a" * 40, state="open", merged=False)
+
+    async def get(path, *, http=None):
+        if path.endswith("files?per_page=4"):
+            return [
+                {
+                    "filename": "web/src/i18n/zh.ts",
+                    "status": "modified",
+                    "additions": 1,
+                    "deletions": 1,
+                    "patch": "@@ -1 +1 @@\n-旧\n+新",
+                }
+            ]
+        return None
+
+    monkeypatch.setattr(merge_review, "read", current)
+    monkeypatch.setattr(merge_review, "_get", get)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意合并吗？",
+            "context": "改文案",
+            "to_user_id": str(bob.id),
+            "pr_url": PR,
+            "light": True,
+        },
+    )
+    assert asked.get("code"), asked
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await service.answer(db_session, question, bob, ask_id=question.ask["id"], option="merge_ok")
+    await db_session.flush()
+    done = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "record_stage",
+        {"stage": "merge_approved", "approver_id": str(bob.id)},
+    )
+    assert done["ok"], done
+    stages = [h["stage"] for h in row.delivery["history"]]
+    assert stages[-2:] == ["accepted", "merge_approved"]
+    assert row.delivery["accepted_by"] == str(bob.id)
+    assert row.delivery["history"][-1]["lane"] == "light"

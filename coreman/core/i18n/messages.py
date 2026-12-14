@@ -158,6 +158,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "relay_switch_detail": "模型：{model}",
         "relay_error": "抱歉，AI 连接出现错误（运行时 {relay}），请稍后再试。",
         "runtime_busy": "抱歉，运行时 {relay} 正忙，排队等待超时仍未开始处理，请稍后再试。",
+        "workspace_prepare_failed": (
+            "抱歉，运行时 {relay} 没能准备好这个会话的工作目录，这次没有开始处理"
+            "（{reason}）。重发一次多半还是这样，请联系管理员到节点上看一下，"
+            "或发送 /new 开启新会话。"
+        ),
         "runtime_control_lost": (
             "原因：本机运行时已放弃本轮请求（control_lost）。"
             "请检查节点的控制轮询超时、控制租约失效或运行时停止日志。"
@@ -371,6 +376,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_prompt_image": "请描述这张图片的内容。",
         "media_prompt_images": "请描述这些图片的内容。",
         "media_prompt_file": "[用户发送了文件: {name}] 请分析这个文件的内容。",
+        "media_video_hint": (
+            "这是视频，模型不能直接看：先用 ffmpeg 抽几张关键帧成图片再看图"
+            "（如 ffmpeg -i 视频 -vf fps=1 frame-%03d.jpg）；"
+            "没有 ffmpeg 就如实说明，请对方发截图或用文字描述。"
+        ),
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",
@@ -420,6 +430,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_auto_switch_failed": (
             "自动换运行时没有成功：候选都没换成，消息在排队等待。"
             "用 coreman bots auto-switch-log --outcome failed 查看原因。"
+        ),
+        "alert_workspace_oversize": (
+            "有 AI 员工的工作目录超过了换运行时的上限，额度用完时可能换不动。"
+            "用 coreman runtimes workspace-usage 查看是哪几位、大在哪里。"
+        ),
+        "alert_workspace_disk": (
+            "有运行时节点的磁盘剩余不足 10%。用 coreman runtimes workspace-usage 和 "
+            "coreman runtimes workspace-copies 查看占用与可清理的旧副本。"
         ),
         "alert_wecom_provision": (
             "扫码创建企业微信机器人的接口返回了无法识别的结构，可能已经改版。"
@@ -591,6 +609,12 @@ MESSAGES: dict[str, dict[str, str]] = {
         "runtime_busy": (
             "申し訳ありません。インスタンス {relay} が混み合っており、待機時間内に処理を"
             "開始できませんでした。しばらくしてから再試行してください。"
+        ),
+        "workspace_prepare_failed": (
+            "申し訳ありません。インスタンス {relay} がこのセッションの作業ディレクトリを"
+            "準備できず、処理を開始できませんでした（{reason}）。再送しても同じ結果になる"
+            "可能性が高いため、管理者にノードの確認を依頼するか、/new で新しいセッションを"
+            "開始してください。"
         ),
         "runtime_control_lost": (
             "原因：実行ノードが今回のリクエストを放棄しました（control_lost）。"
@@ -885,6 +909,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_prompt_image": "请描述这张图片的内容。",
         "media_prompt_images": "请描述这些图片的内容。",
         "media_prompt_file": "[用户发送了文件: {name}] 请分析这个文件的内容。",
+        "media_video_hint": (
+            "这是视频，模型不能直接看：先用 ffmpeg 抽几张关键帧成图片再看图"
+            "（如 ffmpeg -i 视频 -vf fps=1 frame-%03d.jpg）；"
+            "没有 ffmpeg 就如实说明，请对方发截图或用文字描述。"
+        ),
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",
@@ -955,6 +984,16 @@ MESSAGES: dict[str, dict[str, str]] = {
             "ランタイムの自動切り替えに失敗しました。候補はいずれも切り替えられず、"
             "メッセージが待機しています。"
             "coreman bots auto-switch-log --outcome failed で原因を確認してください。"
+        ),
+        "alert_workspace_oversize": (
+            "作業ディレクトリがランタイム切り替えの上限を超えている AI 社員がいます。"
+            "利用枠が尽きたときに切り替えられない可能性があります。"
+            "coreman runtimes workspace-usage で対象と内訳を確認してください。"
+        ),
+        "alert_workspace_disk": (
+            "ディスクの空きが 10% を下回っているランタイムノードがあります。"
+            "coreman runtimes workspace-usage と coreman runtimes workspace-copies で"
+            "使用量と整理できる古いコピーを確認してください。"
         ),
         "alert_wecom_provision": (
             "WeCom ボットの QR 作成 API が想定外の応答を返しました。"

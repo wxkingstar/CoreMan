@@ -110,6 +110,7 @@ NON_NULLABLE = (
     "group_role",
     "unprompted_system_tokens",
     "auto_switch",
+    "model_pinned",
 )
 
 
@@ -220,6 +221,8 @@ class BotPatch(BaseModel):
     # 额度用完时自动换运行时的范围：on 席位、节点、另一种 AI 都可换；same_model 只换到还能用当前模型
     # 的地方；seat_only 只换席位；off 不换。
     auto_switch: Literal["on", "same_model", "seat_only", "off"] | None = None
+    # 固定模型：平台替它换运行时时不换到另一种 AI（见 Bot.model_pinned）。
+    model_pinned: bool | None = None
 
     @field_validator("env_vars")
     @classmethod
@@ -272,6 +275,7 @@ def _public(bot: Bot) -> dict[str, Any]:
         "group_role": bot.group_role,
         "unprompted_system_tokens": bot.unprompted_system_tokens,
         "auto_switch": bot.auto_switch,
+        "model_pinned": bot.model_pinned,
     }
 
 
@@ -283,8 +287,6 @@ def _check_group_observe(bot: Bot, mode: str, scope: str, role: str) -> None:
         return
     if bot.platform != "feishu":
         raise ApiError(422, 422, "群聊旁听只支持飞书机器人")
-    if not scope.strip():
-        raise ApiError(422, 422, "开启群聊旁听前请先填写旁听职责说明")
     if not get_settings().decision_ready:
         raise ApiError(409, 409, "部署未配置判断服务（OPENAI_API_KEY），不能开启群聊旁听")
 
@@ -417,6 +419,7 @@ async def build_out(
         # 个人助理固定只换席位：读出来给有效值，编辑页据此不再给这项设置。
         "auto_switch": "seat_only" if is_assistant(bot) else bot.auto_switch,
         "auto_switch_locked": is_assistant(bot),
+        "model_pinned": bot.model_pinned,
         # 部署配了判断服务才能开旁听；管理台据此提示。
         "group_observe_ready": get_settings().decision_ready,
         "member_count": len(member_ids),
@@ -690,6 +693,10 @@ async def create_bot(
         notify_webhook_url=body.notify_webhook_url,
         rich_cards=body.rich_cards,
         dev_mode=body.dev_mode,
+        # 飞书员工默认旁听（只判断记录、不发言）；部署没配判断服务时旁听不了，保持关闭。
+        group_observe=(
+            "shadow" if body.platform == "feishu" and get_settings().decision_ready else "off"
+        ),
     )
     session.add(bot)
     await session.flush()

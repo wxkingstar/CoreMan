@@ -9,8 +9,11 @@ export interface SkillInput {
 }
 export interface Skill extends SkillInput { id: string; revision: number; has_mcp_config: boolean; is_global?: boolean }
 export interface Preset { group_key: string; label: string; vars: Record<string, string>; tags: string[]; version: number }
-export interface Installed { skill_id: string; name: string; status: string; revision: number; version: string | null; selected_env_groups: string[]; user_env_vars: Record<string, string>; security_prompt: string | null; error_message: string | null; mcp_oauth: boolean; mcp_authorized: boolean; mcp_authorized_at: string | null; mcp_authorized_by: string | null; installed_by_system?: string | null; is_global?: boolean; installed_globally?: boolean }
+export interface Installed { skill_id: string; name: string; status: string; revision: number; version: string | null; selected_env_groups: string[]; user_env_vars: Record<string, string>; security_prompt: string | null; error_message: string | null; mcp_oauth: boolean; mcp_authorized: boolean; mcp_authorized_at: string | null; mcp_authorized_by: string | null; mcp_pooled?: boolean; installed_by_system?: string | null; is_global?: boolean; installed_globally?: boolean }
 export interface McpLogin { session_id: string; authorization_url: string; expires_in: number }
+export interface McpPoolAccount { id: string; label: string; enabled: boolean; status: 'active' | 'invalid'; cooling_until: string | null; usage_today: number; last_used_at: string | null; last_error: string | null; authorized_by: string | null; authorized_at: string }
+export interface McpPool { enabled: boolean; poolable: boolean; accounts: McpPoolAccount[] }
+export interface McpPoolLogin { login_id: string; authorization_url: string; expires_in: number }
 export interface Approval { bot_name?: string | null; skill_name?: string | null; skill_revision?: number; id: string; bot_id: string; skill_id: string; requested_databases: string[]; requested_security_prompt: string; approved_databases: string[] | null; status: string; version: number; requested_at: string; requested_by: string; reviewed_by: string | null; review_comment: string | null }
 export interface InstallInput { selected_env_groups: string[]; data_source: string | null; user_env_vars: Record<string, string>; requested_security_prompt: string | null; reinstall_code: boolean }
 export interface UpgradeItem { bot_id: string; bot_name: string | null }
@@ -37,6 +40,12 @@ export const skills = {
   // 节点要启动 CLI 并等它给出授权链接、或等它换取令牌，比普通请求慢。
   mcpLoginStart: (bot: string, skill: string) => call<McpLogin>(http.post(`${root}/bots/${bot}/skills/${skill}/mcp-login`, {}, { timeout: 150000 })),
   mcpLoginComplete: (bot: string, skill: string, body: { session_id: string; callback_url: string }) => call(http.post(`${root}/bots/${bot}/skills/${skill}/mcp-login/complete`, body, { timeout: 150000 })),
+  mcpPool: (skill: string) => call<McpPool>(http.get(`${root}/skills/${skill}/mcp-pool`)),
+  mcpPoolSet: (skill: string, enabled: boolean) => call<McpPool>(http.put(`${root}/skills/${skill}/mcp-pool`, { enabled })),
+  mcpPoolLoginStart: (skill: string) => call<McpPoolLogin>(http.post(`${root}/skills/${skill}/mcp-pool/login`, {}, { timeout: 150000 })),
+  mcpPoolLoginComplete: (skill: string, body: { login_id: string; callback_url: string; label: string }) => call<McpPool>(http.post(`${root}/skills/${skill}/mcp-pool/login/complete`, body, { timeout: 150000 })),
+  mcpPoolAccount: (skill: string, account: string, body: { label?: string; enabled?: boolean }) => call<McpPool>(http.patch(`${root}/skills/${skill}/mcp-pool/accounts/${account}`, body)),
+  mcpPoolRemove: (skill: string, account: string) => call<McpPool>(http.delete(`${root}/skills/${skill}/mcp-pool/accounts/${account}`)),
   mcpLogout: (bot: string, skill: string) => call(http.delete(`${root}/bots/${bot}/skills/${skill}/mcp-login`, { timeout: 150000 })),
   approvals: (page = 1) => call<Page<Approval>>(http.get(`${root}/skill-approvals`, { params: { page, per_page: 50 } })),
   review: (row: Approval, body: { decision: 'approve' | 'reject'; approved_databases: string[]; approved_security_prompt: string; comment: string }) => call(http.post(`${root}/skill-approvals/${row.id}/review`, body, match(row.version))),

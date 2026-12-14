@@ -4,6 +4,8 @@
   这一轮照常开；换实例或哪儿都没余量时把这一轮放回队列，换好或额度恢复后再认领。
 - 轮中撞限（`_continue_after_limit`）：这一轮的回复位置只写一行状态，换完后在同一个会话里
   另排一轮把原消息接着做完（载荷 `continue_after_limit` 记第几次）。
+- 任务会话的一轮撞限（`_work_after_limit`）：任务已停在等额度（见 core/work_tasks/wakeups.py），
+  这里试一次自动切换，换成了（或知道更早恢复）就把接着做的时间提前，由巡检排下一轮。
 
 决定换不换、换到哪、等到什么时候都在 `core/bots/auto_switch_act.py`；这里只处理这一轮任务。
 """
@@ -369,6 +371,47 @@ class CapacityStage(ChatStageBase):
             return None
         ctx.log.info("auto_switch_after_limit", outcome=act.kind, times=times + 1)
         return replace(verdict, final_text=text)
+
+    async def _work_after_limit(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
+        """任务会话的一轮撞了限：任务已按额度停下、等到重置时间由巡检接着做。先试自动切换，
+        换了席位或实例（或别处更早恢复）就把时间提前。出错、超时只记日志：任务照样到点接着做。"""
+        from coreman.core.work_tasks import wakeups
+        from coreman.runtime.worker.chat.work import code_of
+
+        code = code_of(pre.intake.session_key)
+        if code is None or pre.request.sandbox:
+            return
+        now = datetime.now(UTC)
+        act = await auto_switch_act.ensure_within(
+            auto_switch_act.TURN_BUDGET_SECONDS,
+            ctx.session_factory,
+            ctx.settings_store,
+            ctx.cipher,
+            bot_id=pre.intake.bot.id,
+            trigger="limit_hit",
+            now=now,
+            session_key=pre.intake.session_key,
+            switches=0,
+            hit=True,
+            hit_seat=out.runtime_seat_id,
+            hit_relay_id=pre.relay.id,
+        )
+        if act.kind == "off" or (act.kind == "wait" and act.resume_at is None):
+            return
+        at = (
+            act.resume_at
+            if act.kind == "wait" and act.resume_at is not None
+            else now + timedelta(seconds=auto_switch_act.RELAY_WAIT_SECONDS)
+            if act.kind == "relay"
+            else now
+        )
+        try:
+            async with ctx.session_factory() as session:
+                await wakeups.quota_switched(session, code, act.kind, at, now)
+                await session.commit()
+        except Exception:  # noqa: BLE001 提前不了也没关系：任务照样到重置时间接着做
+            ctx.log.warning("work_quota_switch_failed", exc_info=True)
+        ctx.log.info("work_after_limit", outcome=act.kind)
 
     async def _switch_notice(self, ctx: TaskContext, pre: Prepared, verdict: Verdict) -> Verdict:
         """被自动换了模型之后的第一条成功回复：末尾加一句换成了哪个模型，每个会话只说一次。

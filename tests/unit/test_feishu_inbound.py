@@ -261,6 +261,28 @@ def test_member_write_confirm_clicks_are_admitted():
         assert normalize_event(_click_event({**value, "task_id": bad}), **KW) is None
 
 
+def test_work_task_feishu_grant_clicks_are_admitted():
+    # 任务里「以你的身份操作飞书文档」授权卡：点「同意」要能到 worker，不能在网关被丢掉。
+    from coreman.core.work_tasks import feishu_access
+
+    grant_id = uuid.uuid4()
+    value = {
+        "task_id": f"{feishu_access.CARD_PREFIX}{grant_id}",
+        "event_key": feishu_access.CARD_EVENT,
+        "level": f"approve:{grant_id}",
+    }
+    message = normalize_event(_click_event(value), **KW)
+    assert message is not None and message.kind == "card_action"
+    assert message.card_action["task_id"] == value["task_id"]
+    assert message.card_action["event_key"] == feishu_access.CARD_EVENT
+    assert message.card_action["level"] == value["level"]
+    for bad in (
+        f"{feishu_access.CARD_PREFIX}not-a-uuid",
+        f"{feishu_access.CARD_PREFIX}{grant_id.hex}",
+    ):
+        assert normalize_event(_click_event({**value, "task_id": bad}), **KW) is None
+
+
 def test_group_observe_admits_unmentioned_group_messages():
     other = copy.deepcopy(RAW)
     other["event"]["message"]["mentions"] = []
@@ -331,6 +353,25 @@ def test_forwarded_chats_stickers_and_videos_are_rendered_by_the_worker():
     assert plain is not None and "self_render" not in plain.reply_context
 
 
+def test_video_is_received_as_a_downloadable_file():
+    raw = copy.deepcopy(RAW)
+    raw["event"]["message"].update(
+        message_type="media",
+        content=json.dumps(
+            {"file_key": "file_v3_video", "image_key": "img_cover", "file_name": "a.mp4"}
+        ),
+    )
+    message = normalize_event(raw, **KW)
+    assert message is not None and "self_render" not in message.reply_context
+    assert [part.model_dump() for part in message.parts] == [
+        {
+            "type": "file",
+            "ref": {"message_id": "om1", "file_key": "file_v3_video", "type": "file"},
+            "filename": "a.mp4",
+        }
+    ]
+
+
 def test_topic_messages_carry_their_thread():
     raw = copy.deepcopy(RAW)
     raw["event"]["message"]["thread_id"] = "omt_topic"
@@ -361,3 +402,20 @@ def test_user_agent_is_kept_only_as_a_client_kind():
     assert "user_agent" not in message.raw["event"]["sender"]
     plain = normalize_event(copy.deepcopy(RAW), **KW)
     assert plain is not None and "client" not in plain.reply_context
+
+
+def test_dissolve_card_click_reaches_the_worker():
+    from types import SimpleNamespace
+
+    from coreman.core.work_tasks import group_manage
+
+    # 用真实发出去的确认卡取按钮值：卡片编号的形状网关得认，不然点了在网关就被丢掉。
+    state_id = uuid.uuid4()
+    row = SimpleNamespace(code="T-1", title="示例")
+    card = group_manage.dissolve_card(row, state_id, "做完了", "示例用户（代表人）")
+    button = next(e for e in card["body"]["elements"] if e["tag"] == "button")
+    value = button["behaviors"][0]["value"]
+    message = normalize_event(_click_event(value), **KW)
+    assert message is not None and message.kind == "card_action"
+    assert message.card_action["task_id"] == f"personal:dissolve:{state_id}"
+    assert message.card_action["level"] == f"confirm:{state_id}"

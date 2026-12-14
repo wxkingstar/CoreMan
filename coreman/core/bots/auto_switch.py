@@ -56,6 +56,13 @@ NO_AUTO_SEAT_PROVIDERS = frozenset({"antigravity"})
 # 以及记录里的 trigger。
 EVACUATE_ORIGIN = "evacuate"
 EVACUATE_TRIGGER = "manual_evacuate"
+# 调度员替人排的切换（见 core/work_tasks/runtime_switch.py）：作业载荷里的 origin，以及记录里的
+# trigger。
+DISPATCHER_ORIGIN = "dispatcher"
+DISPATCHER_TRIGGER = "dispatcher_request"
+# 管理员暂停了员工所在实例的当前席位（见 api/routers/runtime_seats.py）：当场给上面的员工各走一次
+# 自动切换，记录里的 trigger。
+SEAT_PAUSED_TRIGGER = "seat_paused"
 
 
 async def mode(store: SettingsStore) -> str:
@@ -65,10 +72,20 @@ async def mode(store: SettingsStore) -> str:
 
 
 def setting_of(bot: Bot) -> Setting:
-    """这位员工自动切换的范围。个人助理换机不带目录内容，只跟着整机换席位。"""
+    """这位员工自动切换的范围。个人助理换机不带目录内容，只跟着整机换席位。固定了模型的员工
+    （`model_pinned`）设成 `on` 时按 `same_model` 算：不换到另一种 AI。"""
     if is_assistant(bot):
         return "seat_only"
-    return bot.auto_switch if bot.auto_switch in ("on", "same_model", "seat_only", "off") else "on"  # type: ignore[return-value]
+    value = bot.auto_switch if bot.auto_switch in ("on", "same_model", "seat_only", "off") else "on"
+    if value == "on" and bot.model_pinned:
+        return "same_model"
+    return value  # type: ignore[return-value]
+
+
+def broad(bot: Bot) -> Setting:
+    """人发起的切换（调度员代换、迁出节点、限流卡片、重新分配）排候选用的范围：不看员工自己的
+    自动切换设置，但固定了模型的员工只换到提供当前模型的同一种 AI。"""
+    return "same_model" if bot.model_pinned else "on"
 
 
 @dataclass(frozen=True)
@@ -79,7 +96,8 @@ class Candidate:
     另一份存储；4 另一种底座、同一份工作目录（含本机的另一种 AI）；5 另一种底座、另一份存储。
     `kind` 为 `seat` 时 `relay_id` 是员工当前的实例、`seat_id` 是要换上的席位；为 `relay` 时
     `relay_id` 是目标实例。`account` 是给人看的账号。`capacity` 通常只会是 ok / tight / unknown：
-    用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；
+    用完的不进候选（`plan_switch(exhausted=True)` 时才列出，`until` 是它预计恢复的时间）；暂停了服务
+    的席位、当前席位暂停了服务的实例都不进候选；
     unknown 的 `needs_probe` 为真，动手前要先读一次额度。`rebind` 为真表示排方案时看，换过去
     只用改绑定（见 core/bots/rebind.py）：只是提示，不影响排序，动手前还要现场确认。
     """
@@ -152,6 +170,31 @@ def spread(plan: Sequence[Candidate], incoming: Mapping[uuid.UUID, int]) -> list
     )
 
 
+# 没有额度数据的账号（OpenCode）按用了这么多算：排在用得少的后面、用得多的前面。
+UNKNOWN_USED = 50.0
+
+
+def spread_by_load(
+    plan: Sequence[Candidate], reserved: Mapping[uuid.UUID, float]
+) -> list[Candidate]:
+    """额度用完时动手前重排：同一层、同一档余量里，按「账号已用 + 已经预留给别的员工的」从低到高。
+
+    `reserved` 是各实例所在的账号上，别的员工刚被换去或正要换去而预留的额度（百分点，见
+    core/bots/switch_weight.py）。与 `spread` 的区别：`spread` 只数人数，人数不同时就不再看
+    账号已经用了多少，会把人分到快用完的账号上；用得多的员工和用得少的员工也算一样。其余顺序
+    不变（排序是稳定的）；换席位的候选整台节点一起换，不加预留。
+    """
+    return sorted(
+        plan,
+        key=lambda c: (
+            c.tier,
+            _RANK[c.capacity],
+            (c.used if c.used is not None else UNKNOWN_USED)
+            + (reserved.get(c.relay_id, 0.0) if c.kind == "relay" else 0.0),
+        ),
+    )
+
+
 def usable(node: RuntimeNode | None) -> bool:
     """这台节点能不能换去：启用、没在下线、在线。自动切换作业开始时也按它复查目标。"""
     return bool(node is not None and node.is_active and not node.draining and online(node))
@@ -217,6 +260,8 @@ async def plan_switch(
             if not isinstance(seat, dict) or seat.get("active") or seat.get("login") != "ready":
                 continue
             seat_id = str(seat.get("id") or "")
+            if accounts.seat_paused(current, here, seat_id):
+                continue
             ref = accounts.seat_ref(here, provider, seat_id)
             room = of_account(rows.get((provider, ref.account)), provider, now)
             if current_account and ref.account == current_account:
@@ -361,7 +406,7 @@ async def card_target(
     """
     eligible = [
         c
-        for c in await plan_switch(session, bot, now, setting="on", actor=user)
+        for c in await plan_switch(session, bot, now, setting=broad(bot), actor=user)
         if c.kind == "relay" and not c.lossy and not c.needs_probe
     ]
     # 文案说的是「换到余量更多的运行时」：有余量的排在前面，只剩紧张的才推荐紧张的。

@@ -26,6 +26,18 @@ def text(value: Any) -> str:
     return str(value)
 
 
+def size(value: Any) -> str:
+    """字节数写成 1.5 GB 这样；没有就是 -。"""
+    if not isinstance(value, (int, float)):
+        return "-"
+    amount = float(value)
+    for unit in ("B", "KB", "MB", "GB"):
+        if amount < 1024:
+            return f"{amount:.0f} {unit}" if unit == "B" else f"{amount:.1f} {unit}"
+        amount /= 1024
+    return f"{amount:.1f} TB"
+
+
 def width(value: str) -> int:
     return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in value)
 

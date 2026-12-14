@@ -36,7 +36,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.i18n.messages import msg
-from coreman.core.knowledge import memory
+from coreman.core.knowledge import mcp_pool, memory
 from coreman.core.knowledge.installation import effective_env
 from coreman.core.prompting import (
     Speaker,
@@ -627,6 +627,15 @@ class OpenStage(ChatStageBase):
         if ctx.task.payload.get("origin") != "dispatch":
             # 调度员只安排不干活：调度回合不挂业务系统令牌。
             env.update(access.env)
+            # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。
+            await mcp_pool.mount(
+                session,
+                env,
+                cipher=ctx.cipher,
+                bot=bot,
+                public_base_url=ctx.public_base_url,
+                mcp_supported=mcp_ok,
+            )
         # 各处把会变的本轮状态写进 ctx.turn_notes，组成本轮块；重新开流时从头攒。
         ctx.turn_notes = [LIVE_JOINED_NOTE if joined else access.note]
         if alert_turn:
@@ -861,6 +870,12 @@ class OpenStage(ChatStageBase):
                 extra, env = await feishu_docs.configure(
                     session, ctx, intake, info.relay_session_id, extra, env
                 )
+                from coreman.runtime.worker.chat import work_feishu
+
+                # 任务回合：本人在这件事里同意过，就以他的身份操作飞书文档（同一个 MCP 位置）。
+                extra, env = await work_feishu.configure(
+                    session, ctx, intake, info.relay_session_id, extra, env
+                )
             from coreman.runtime.worker.chat import work_tools
 
             # 私聊（含单人群）里能提议建任务；任务会话里的是做任务用的同名工具。
@@ -889,12 +904,16 @@ class OpenStage(ChatStageBase):
                     extra += work_task_tools.ASSISTANT_POLICY
                 else:
                     extra += work_task_tools.POLICY
+                from coreman.core.work_tasks import group_create
+
                 if private_tasks:
                     extra += work_task_tools.PRIVATE_POLICY
-                    from coreman.core.work_tasks import group_create
-
                     if group_create.is_dispatcher(bot) and not is_assistant(bot):
                         extra += group_create.POLICY
+                if group_create.is_dispatcher(bot) and not is_assistant(bot):
+                    from coreman.core.work_tasks import runtime_switch
+
+                    extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
             from coreman.runtime.worker.chat import credentials
@@ -1444,7 +1463,13 @@ class OpenStage(ChatStageBase):
         if ctx.task.payload.get("origin") == "dispatch":
             # 调度回合同样只发终稿（安排的那一行）。开启时一开始就在原消息上打「处理中」表情，
             # 让发消息的人马上知道有人接了，终稿发出或决定不说话时撤掉；试运行群里不留痕迹。
-            live = intake.bot.group_observe == "on"
+            from coreman.core.chat import group_observe
+
+            live = group_observe.dispatch_live(
+                intake.bot.group_observe,
+                mentioned=bool(ctx.task.payload.get("mentioned")),
+                solo=bool(ctx.task.payload.get("solo")),
+            )
             return {
                 "reply_context": {
                     **intake.inbound.reply_context,

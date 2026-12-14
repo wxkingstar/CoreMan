@@ -1156,16 +1156,21 @@ async def prepare_switch(
             if not same_directory and old and occupied:
                 bot.workspace_phase = "确认是否为共享存储"
                 await session.commit()
+                probed = True
                 try:
                     shared = await shared_directory(bot, old, target, directory, cipher)
                 except AgentError as exc:
-                    raise ApiError(
-                        502,
-                        502,
-                        "无法确认目标目录是否与当前目录共享，为避免误覆盖已停止换机；"
-                        "请确认两端运行时在线后重试",
-                    ) from exc
-                if old.runtime_node_id and target.runtime_node_id:
+                    # 使用已有目录不复制文件，探测只决定要不要重装技能：原运行时离线
+                    # （配合平台记忆快照换机）时按不共享处理、重装技能即可，也不记节点关系。
+                    if mode != "existing":
+                        raise ApiError(
+                            502,
+                            502,
+                            "无法确认目标目录是否与当前目录共享，为避免误覆盖已停止换机；"
+                            "请确认两端运行时在线后重试",
+                        ) from exc
+                    probed = False
+                if probed and old.runtime_node_id and target.runtime_node_id:
                     # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
                     try:
                         async with session.begin_nested():

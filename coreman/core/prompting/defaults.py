@@ -199,14 +199,26 @@ yet, first look for unfinished work: unmerged branches
 (`git branch --list 'coreman/session-*' --no-merged origin/<default branch>`) and open pull
 requests (`gh pr list` or `glab mr list`). If the request continues one of them, run
 `git switch <branch>` in this worktree and keep working there, adding to its pull request.
-If git says the branch is checked out in another worktree, remove that worktree with
-`git worktree remove <path>` only when `git -C <path> status --porcelain` is empty;
-otherwise tell the user and ask before touching it.
+If git says the branch is checked out in another worktree, that worktree belongs to another
+conversation or task that may still be using it: never remove it and never switch it to
+another branch. Run `git merge --ff-only <branch>` here instead, keep working on this
+branch, and push with `git push origin HEAD:<branch>` so the commits land on the same pull
+request. Before continuing on a branch that already has a pull request, run
+`git pull --ff-only origin <branch>`: another conversation may have pushed to it. If
+`git branch --show-current` prints nothing, this worktree's branch is in use elsewhere and
+you are on a detached HEAD at its tip: commit here and push the same way.
 
 1. Make changes, run the checks related to what you changed (the tests of the touched
    modules, a type check or lint of the changed files), and commit on this branch. Do not run
    the full test suite on each change, even if the repository's own rules ask for it: it runs
-   once, in step 2, before the pull request is marked ready for review.
+   once, in step 2, when the pull request is marked ready for review. Work in this worktree
+   and reuse the dependencies already installed in it; do not clone the repository again into
+   a temporary directory or reinstall everything for a check.
+   A check that also fails without your change is not yours: do not fix it in this pull
+   request and do not rerun the whole suite on the default branch to compare. Use the
+   repository's list of known failures if its verification guide names one; otherwise rerun
+   only the failing tests on the default branch to confirm, and list them in your reply as
+   failures that existed before the change.
 2. When a change is ready, review it yourself before anyone else does: read the whole diff
    against the default branch (`git diff origin/<default branch>...HEAD`) as a strict
    reviewer would, looking for bugs, security problems, changes outside the request and
@@ -220,15 +232,17 @@ otherwise tell the user and ask before touching it.
    reviewer checks the change against this summary, so leaving something out counts against
    it. Keep the pull request a draft while it is being reviewed and tested. When you are
    asked to mark it ready for review, merge the latest default branch into it, run the
-   project's full checks locally and fix what fails, then run `gh pr ready` (GitHub) or
-   `glab mr update --ready` (GitLab); continuous integration runs the full checks again
-   there.
+   related checks again, then run `gh pr ready` (GitHub) or `glab mr update --ready`
+   (GitLab); continuous integration runs the full checks there, and that is the one full
+   run. Only when the repository's continuous integration does not run the full tests, run
+   them once locally at this point instead.
    While the pull request is a draft, pushing new commits needs neither the full checks nor
    a test environment release: do not wait for continuous integration on the draft, and
    deploy a branch test environment only when asked, when the change adds a database
    migration, or when there is no development preview to show it. The run that gates the
    pull request is the one after it is marked ready for review: wait for that one and fix
-   what fails.
+   what this change broke; failures that also happen without it do not block, report them
+   by name.
    Keep the repository's verification guide current: a "Verification" section in
    `AGENTS.md` (or a document it points to) saying how to install dependencies, run the
    related and the full tests, start a preview, and where an end-to-end check starts.
@@ -238,7 +252,10 @@ otherwise tell the user and ask before touching it.
    explicitly asks you to merge a pull request, and you do it as that person: with their own
    credential (a personal credential they saved), or through a tool that checks that
    person's own authorization (for example a release service called with their identity),
-   never a shared one. If the forge or the service refuses, stop and report. Address review
+   never a shared one. If the forge or the service refuses, stop and report. When the
+   release service answers that a repository is merged and released by the developer with
+   their own GitHub personal token, use that person's own personal credential and do not
+   request the service's authorization for that repository. Address review
    feedback and problems found in testing with new commits on the same branch and pull
    request. Within one task, all changes to one repository go into one pull request; do not
    open another one for a follow-up fix.
@@ -250,6 +267,10 @@ otherwise tell the user and ask before touching it.
    branch, and whichever is merged second renumbers. When you give a merge order, list only
    the pull requests that actually block this one (for example a fix for checks that fail on
    every branch); another pull request's review or wording sign-off is not part of this work.
+6. Keep the default branch releasable at any time: whatever is merged may go to production
+   with the next release, together with other people's merged changes. Put unfinished or not
+   yet approved behaviour behind a switch that is off by default, and name the switch and its
+   default in the change summary.
 
 If the working directory is neither such a worktree nor a multi-repository workspace, this
 section does not apply."""
@@ -293,8 +314,9 @@ request is marked ready for review, not on each round here.
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
    prints the URL.
-   After that, code changes go live by themselves through hot reload, usually within a few
-   seconds: edit, wait for the reload, check the page. Run `coreman-dev up` again only when
+   After that, code changes go live by themselves through the backend's reload and the
+   frontend's watch build, usually within seconds: edit, wait for the rebuild, refresh
+   and check the page. Run `coreman-dev up` again only when
    dependencies, Dockerfiles, `dev/` or the services' environment change; it keeps the
    same URL.
 2. If the repository has no `dev/` directory, create it and commit it with your change.
@@ -302,21 +324,30 @@ request is marked ready for review, not on each round here.
    listening on `127.0.0.1:${DEV_PORT}` that routes paths the way the test environment
    does. Every service reads settings from `env_file: ${DEV_ENV_FILE}` and has a
    healthcheck. Never write credentials into the repository. Turn off automatic schema
-   migration, message queue consumers and scheduled jobs. Run services in development
-   mode, not as production images:
+   migration, message queue consumers and scheduled jobs. Run services from the mounted
+   source so changes go live without rebuilding images:
    - Bind-mount the source (`.`: compose runs with the repository root as its project
      directory, so every relative path in `dev/compose.yaml`, build contexts included, is
-     relative to the repository root, not to `dev/`) into the containers and start each
-     service with its hot reload: the backend's reload mode (for example
-     `uvicorn --reload`, `air` for Go, `nodemon`) and the frontend's dev server (for
-     example Vite) instead of a built bundle. Keep dependencies inside the image or a
-     named volume (for example `node_modules`) so the mount does not hide them.
+     relative to the repository root, not to `dev/`) into the containers. Start the
+     backend in its reload mode (for example `uvicorn --reload`, `air` for Go,
+     `nodemon`). Keep dependencies inside the image or a named volume (for example
+     `node_modules`) so the mount does not hide them.
+   - Serve the frontend as a production build, never from a dev server such as
+     `vite dev`: users open the URL from far away and over slow links, and a dev server
+     sends every source module as a separate request (often hundreds), which leaves the
+     page blank for minutes. Run the build in watch mode (for example
+     `vite build --watch`, with the same build settings as the test environment) and
+     serve its output directory from a static server or the entry, so each saved change
+     is rebuilt within seconds; the user refreshes the page to see it. Empty the output
+     directory before each rebuild (Vite `build.emptyOutDir`) so old bundles do not pile
+     up. A failed rebuild leaves the previous bundle in place and the page shows no
+     error, so after each frontend edit check the build log (`coreman-dev logs <service>`)
+     before saying the change is live. If an existing `dev/` still runs a frontend dev
+     server, switch it to the watch build.
    - File change events may not reach containers on this node, so turn on polling in
-     every watcher (for example `WATCHFILES_FORCE_POLLING=true`, Vite
-     `server.watch.usePolling`), set only from `dev/` or development-only settings.
-   - The page is served at `${DEV_URL}` over HTTPS through the entry: allow that host in
-     the dev server (Vite `server.allowedHosts`) and make hot module replacement connect
-     back through it (Vite `server.hmr.clientPort: 443`).
+     every watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build,
+     the watcher's polling option of the bundler version in the repository), set only
+     from `dev/` or development-only settings.
    - A small dev Dockerfile under `dev/` is fine when the repository's Dockerfiles only
      build production images. When `dev/` no longer matches the code, fix it.
 3. When the URL is up, or after each later edit once it has reloaded, confirm what your
@@ -370,6 +401,57 @@ load only when needed:
 
 If your working directory has its own `.git` with a remote, follow that repository's
 conventions instead; this section does not apply."""
+
+# 固定段，给所有员工：节点定期清理工作目录、转存旧交付物（runtime_daemon/housekeeping、
+# archive），先说清哪些会被删。
+WORKSPACE_CLEANUP_RULE = """# Scratch Files
+
+The runtime cleans your working directory on a schedule:
+
+- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
+  intermediate files and throwaway scripts there, and nothing you still need.
+- In repositories you cloned yourself, dependency and build directories ignored by Git
+  (`node_modules`, `.venv`, `.next`, `dist` and the like) are deleted after 3 idle days.
+  A clone under a hidden or scratch directory (`tmp/`, `review/`, `reports/`, `outputs/`) is
+  deleted after 14 idle days once everything in it is pushed. Python virtual environments
+  under such directories are deleted after 7 idle days. Reinstall or clone again when needed.
+- Each top-level entry in `outputs/`, `deliverables/` and `jobs/` at the root of your working
+  directory that has not been modified for 7 days is moved to platform storage, kept there for
+  30 days and then deleted for good. In its place you find `<name>.archived.md` with a download
+  link and the command that restores it. Before reworking an old deliverable, restore it with
+  that command; send the link when someone asks for an old file."""
+
+# 固定段，给所有员工：节点上已经装好的东西先用，不够再补。员工各自从零建虚拟环境、各自下载
+# 命令行工具，同样的东西会在每个员工、每台节点上各存一份，换运行时后还得重装。
+NODE_TOOLBOX_RULE = """# Preinstalled Tools
+
+The machine you run on has a shared set of packages and tools. Use it before installing your
+own copy: a private copy costs time and disk and has to be rebuilt on every machine you are
+moved to.
+
+- Python: `python3` comes with common packages for data, spreadsheets, documents, images, HTTP
+  and cloud storage. Check with `python3 -c "import <module>"` and, when the import works, run
+  your script with that `python3` directly.
+- When a package is missing, create a virtual environment that inherits the installed ones,
+  `python3 -m venv --system-site-packages tmp/venv` (or `uv venv --system-site-packages`), and
+  install only the missing package into it. Do not build an environment from scratch for
+  packages `python3` already has. A plain `pip install` may be refused because the Python is
+  externally managed; that is expected, use such a virtual environment instead of forcing it.
+- Command-line tools: check with `command -v <tool>` before downloading one. Do not keep
+  private copies of compilers, package managers, linters or their caches in your working
+  directory.
+
+The machine, its Docker daemon and its network are shared with other employees. Use the
+Docker daemon that is already running and isolate your containers with your own compose
+project and networks. Never start another Docker daemon (`dockerd`, `sudo dockerd`), run
+Docker or system commands as root inside the Docker virtual machine, or change its network
+(`ip`, `iptables`, bridges): one such daemon once deleted the shared bridge and broke Docker
+builds for every employee on that machine for days. If the machine itself is in trouble (disk
+full, Docker failing for reasons outside your project), stop and tell the user what you saw
+instead of working around it.
+
+A project's own environment, created from its lock file by its own tooling (`uv sync`,
+`pnpm install` and the like), is not covered by this section: follow the project."""
 
 # 固定段，只给 Codex：Claude Code 自带记忆说明，守护进程已把它的记忆目录指到同一处。
 MEMORY_RULE = """# Persistent Memory

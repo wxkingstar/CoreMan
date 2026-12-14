@@ -36,7 +36,13 @@ from coreman.core.db.models import (
     WorkTaskWatcher,
 )
 from coreman.core.work_tasks import progress
-from coreman.core.work_tasks.service import NEEDS_TEXT, OTHER, clip, name_of
+from coreman.core.work_tasks.service import (
+    ITEM_NOTE_MAX,
+    NEEDS_TEXT,
+    OTHER,
+    clip,
+    name_of,
+)
 
 EVENT_KEY = "work_task_ask"
 # 画在群里进展卡上的问题：按钮的任务 id 是根任务的，按问题编号找到被问的那一件。
@@ -61,6 +67,68 @@ def typed_text(selected: Any) -> str:
         ):
             return str(values[0]) if values else ""
     return ""
+
+
+def _pick_field(row: WorkTask, key: str) -> str:
+    return f"pick_{row.id}_{key}"
+
+
+def _note_field(row: WorkTask, key: str) -> str:
+    return f"note_{row.id}_{key}"
+
+
+def item_values(row: WorkTask, selected: Any) -> tuple[dict[str, str], dict[str, str]]:
+    """逐条作答的表单值：每条选了哪个选项、写了什么备注（按条目 key）。"""
+    picks: dict[str, str] = {}
+    notes: dict[str, str] = {}
+    if not isinstance(selected, dict):
+        return picks, notes
+    for item in (row.ask or {}).get("items") or []:
+        for field, into in (
+            (_pick_field(row, item["key"]), picks),
+            (_note_field(row, item["key"]), notes),
+        ):
+            values = selected.get(field)
+            if isinstance(values, list) and values and str(values[0]).strip():
+                into[item["key"]] = str(values[0])
+    return picks, notes
+
+
+def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
+    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。"""
+    elements: list[dict[str, Any]] = []
+    for n, item in enumerate(ask.get("items") or [], start=1):
+        recommended = item.get("recommended") or ""
+        elements.append(
+            {"tag": "div", "text": {"tag": "plain_text", "content": f"{n}. {item['question']}"}}
+        )
+        select: dict[str, Any] = {
+            "tag": "select_static",
+            "name": _pick_field(row, item["key"]),
+            "width": "fill",
+            "placeholder": {"tag": "plain_text", "content": "请选择"},
+            "options": [
+                {
+                    "text": {
+                        "tag": "plain_text",
+                        "content": o["label"] + ("（推荐）" if o["key"] == recommended else ""),
+                    },
+                    "value": o["key"],
+                }
+                for o in item["options"]
+            ],
+        }
+        if recommended:
+            select["initial_option"] = recommended
+        note = {
+            "tag": "input",
+            "name": _note_field(row, item["key"]),
+            "max_length": ITEM_NOTE_MAX,
+            "width": "fill",
+            "placeholder": {"tag": "plain_text", "content": "备注（可选）"},
+        }
+        elements.append(_side_by_side([select, note], weights=[1, 1], narrow="stretch"))
+    return elements
 
 
 def task_url(base_url: str, code: str) -> str:
@@ -143,6 +211,8 @@ def ask_elements(
     merge = ask.get("merge") or {}
     if merge:
         elements += merge_elements(merge)
+    elif ask.get("release"):
+        elements += release_elements(ask["release"])
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements.append(
@@ -196,6 +266,14 @@ def ask_elements(
         },
     }
     body = _option_rows(choices) if choices else []
+    if ask.get("items"):
+        # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
+        entry["placeholder"]["content"] = "补充（可选）"
+        body = [*item_elements(row, ask), entry, *body]
+        if ask.get("other"):
+            body += _option_rows([submit(OTHER, "只回一句话", False)])
+        elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
+        return elements
     if ask.get("other"):
         body.append(_side_by_side([entry, submit(OTHER, "提交", False)], weights=[3, 1]))
     else:
@@ -229,6 +307,8 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
     line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
+    if merge.get("light"):
+        return _light_elements(merge, line)
     buttons = [
         _open_button("看 PR", merge["pr_url"], False),
         _open_button("打开分支测试环境", merge["preview_url"], True),
@@ -238,7 +318,92 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         buttons.append(_open_button("看评审报告", merge["report_url"], False))
     # 三个按钮在手机上挤一行会截字，窄屏改成一个一行。
     narrow = "stretch" if len(buttons) > 2 else "none"
-    return [{"tag": "markdown", "content": line}, _side_by_side(buttons, narrow=narrow)]
+    elements = [{"tag": "markdown", "content": line}, _side_by_side(buttons, narrow=narrow)]
+    if merge.get("report_note"):
+        # 报告不是当前提交的，但之后只同步了主干或只改了测试：写明报告基于哪个提交。
+        elements.append(
+            {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
+        )
+    return elements
+
+
+def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
+    """轻量通道的 diff 卡：平台从 GitHub 读的 diff 直接放在卡上，看完就能拍板。"""
+    files = len(merge.get("files") or [])
+    summary = (
+        f"<font color='grey'>轻量通道：改了 {merge.get('lines', 0)} 行、{files} 个文件，"
+        "diff 由平台从 GitHub 读取；同意即算验收并合并</font>"
+    )
+    # diff 里的 ``` 会提前结束代码块，换成形近字符。
+    patch = str(merge.get("patch") or "").replace("```", "ˋˋˋ")
+    buttons = [_open_button("看 PR", merge["pr_url"], False)]
+    if merge.get("preview_url"):
+        buttons.append(_open_button("打开预览", merge["preview_url"], False))
+    return [
+        {"tag": "markdown", "content": line},
+        {"tag": "markdown", "content": summary},
+        {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
+        _side_by_side(buttons),
+    ]
+
+
+def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
+    """发布卡上要人先看的：发哪个仓库、发到哪个环境（哪个版本），和测试报告。"""
+    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
+    line = (
+        f"**发布**：[{release['owner']}/{release['repo']}]({release['repo_url']})"
+        f" → `{release['env']}`{tag}"
+    )
+    elements: list[dict[str, Any]] = [{"tag": "markdown", "content": line}]
+    if release.get("plan"):
+        elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
+    if release.get("report_url"):
+        elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
+    return elements
+
+
+# 别人写的文字放进 markdown：去掉会被当成链接、加粗、标签的记号。
+_MARKUP = str.maketrans({"[": "【", "]": "】", "<": "‹", ">": "›", "*": "＊", "`": "ˋ", "_": "＿"})
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.split()).translate(_MARKUP)
+
+
+def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
+    lines = []
+    for pr in prs:
+        # PR 标题是别人写的：去掉 markdown 记号，只当文字显示。
+        title = _plain(str(pr.get("title") or ""))
+        number = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
+        by = f"（{_plain(str(pr['by']))}）" if pr.get("by") else ""
+        lines.append(f"- {number} {title}{by}")
+    if total > len(prs):
+        lines.append(f"- 还有 {total - len(prs)} 个没列出")
+    return lines
+
+
+def plan_text(plan: dict[str, Any]) -> str:
+    """发布卡上「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。"""
+    if plan.get("error"):
+        return f"<font color='grey'>没查到这次会一起上线哪些 PR：{_plain(plan['error'])}</font>"
+    if plan.get("unknown"):
+        return f"<font color='grey'>列不出这次会一起上线哪些 PR：{_plain(plan['unknown'])}</font>"
+    span = ""
+    if plan.get("online") and plan.get("target"):
+        span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
+    lines: list[str] = []
+    if plan.get("rolled_back_count"):
+        lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
+        lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
+    elif plan.get("same") or not plan.get("count"):
+        lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
+    else:
+        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{span}：")
+        lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
+    if plan.get("unrecorded"):
+        lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")
+    return "\n".join(lines)
 
 
 def _option_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -305,7 +470,13 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     }
 
 
-def result_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
+def result_card(row: WorkTask, line: str, base_url: str, *, rich: bool = False) -> dict[str, Any]:
+    """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。"""
+    text = (
+        {"tag": "markdown", "content": line}
+        if rich
+        else {"tag": "div", "text": {"tag": "plain_text", "content": line}}
+    )
     return {
         "schema": "2.0",
         "header": {
@@ -314,7 +485,7 @@ def result_card(row: WorkTask, line: str, base_url: str) -> dict[str, Any]:
         },
         "body": {
             "elements": [
-                {"tag": "div", "text": {"tag": "plain_text", "content": line}},
+                text,
                 {
                     "tag": "markdown",
                     "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})",
@@ -393,13 +564,22 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
     )
 
 
-async def _close_ask(
-    session: AsyncSession, row: WorkTask, ask: dict[str, Any], line: str, base_url: str
+async def close_ask(
+    session: AsyncSession,
+    row: WorkTask,
+    ask_id: str,
+    line: str,
+    base_url: str,
+    *,
+    step: str = "closed",
 ) -> None:
-    """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。"""
+    """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。
+
+    `step`：同一张卡改第几回（例如点了同意合并后先写「平台正在合并」，合并完再写结果）。
+    """
     sent = await session.scalar(
         select(OutboxItem).where(
-            OutboxItem.dedupe_key == _ask_key(row, ask["id"]), OutboxItem.status == "sent"
+            OutboxItem.dedupe_key == _ask_key(row, ask_id), OutboxItem.status == "sent"
         )
     )
     message_id = (sent.payload or {}).get("_feishu_message_id") if sent else None
@@ -410,7 +590,7 @@ async def _close_ask(
         bot_id=sent.bot_id,
         platform="feishu",
         kind="card_update",
-        dedupe_key=f"{_ask_key(row, ask['id'])}:closed",
+        dedupe_key=f"{_ask_key(row, ask_id)}:{step}",
         target={"chat_id": "", "message_id": message_id},
         payload={"card": result_card(row, line, base_url)},
     )
@@ -465,7 +645,7 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        await _close_ask(session, row, before_ask, await outcome_line(session, row), base_url)
+        await close_ask(session, row, before_ask["id"], await outcome_line(session, row), base_url)
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
     if row.status != before_status and row.status in ("done", "cancelled"):

@@ -28,6 +28,14 @@ from coreman.core.wecom.messages import (
 _RESOURCE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
 # 选择卡片的题目 key 与选项 id（choice_answer、opt_0 这类），都是我们自己生成的短标识。
 _CHOICE_KEY = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+# 任务里「以你的身份操作飞书文档」授权卡：`feishu_access.CARD_PREFIX` + 授权记录的 uuid。
+_WORK_FEISHU_CARD = re.compile(
+    r"personal:work_feishu:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
+# 任务群解散确认卡：`personal:dissolve:` + 确认记录的 uuid，见 core/work_tasks/group_manage。
+_DISSOLVE_CARD = re.compile(
+    r"personal:dissolve:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+)
 
 
 _CARD_TEXT_TAGS = {"text", "a", "md", "markdown", "plain_text", "lark_md", "code_block"}
@@ -175,6 +183,8 @@ def _normalize_event(
             and stream_stop.parse_card_task_id(task_id) is None
             and background_runs.parse_card_task_id(task_id) is None
             and parse_member_write(task_id) is None
+            and not _WORK_FEISHU_CARD.fullmatch(task_id)
+            and not _DISSOLVE_CARD.fullmatch(task_id)
         ) or not header.get("event_id"):
             return None
         user_id = str(operator.get("user_id") or "")
@@ -324,10 +334,15 @@ def _normalize_event(
                         filename=str(filename) if filename else None,
                     )
                 )
-    elif kind in {"image", "file"}:
+    elif kind in {"image", "file", "media"}:
+        # 视频（media）按文件收：资源接口同样用 type=file 下载。
         key = content.get("image_key" if kind == "image" else "file_key")
         if key:
-            ref = {"message_id": mid, "file_key": str(key), "type": kind}
+            ref = {
+                "message_id": mid,
+                "file_key": str(key),
+                "type": "image" if kind == "image" else "file",
+            }
             parts.append(
                 ImagePart(ref=ref)
                 if kind == "image"
@@ -341,8 +356,9 @@ def _normalize_event(
         parts.append(
             AudioPart(ref={"message_id": mid, "file_key": str(key), "type": "file"} if key else {})
         )
-    # 其余类型（合并转发、用户发的卡片、表情包、视频、名片、位置、日程、任务、投票等）：这里
-    # 不解析，worker 用「获取指定消息的内容」接口把它渲染成文字交给模型（与引用同一套渲染）。
+    # 其余类型（合并转发、用户发的卡片、表情包、名片、位置、日程、任务、投票等，以及缺资源 key 的
+    # 视频）：这里不解析，worker 用「获取指定消息的内容」接口把它渲染成文字交给模型（与引用同一套
+    # 渲染）。
     self_render = not parts and kind not in {"text", "post", "image", "file", "audio"}
     return InboundMessage(
         platform="feishu",

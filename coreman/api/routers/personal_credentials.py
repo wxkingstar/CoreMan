@@ -275,6 +275,24 @@ async def _audit(
     )
 
 
+async def _wake_tasks(session: AsyncSession, actor: User, credential_id: uuid.UUID) -> None:
+    """换了凭证的值：停下等他这些凭证的任务（绑定了这条凭证的 AI 员工）以他的身份接着做。"""
+    from coreman.core.work_tasks import wakeups
+
+    bound = list(
+        await session.execute(
+            select(CredentialBinding.bot_id, CredentialBinding.env_key).where(
+                CredentialBinding.credential_id == credential_id,
+                CredentialBinding.user_id == actor.id,
+            )
+        )
+    )
+    if bound:
+        await wakeups.credential_saved(
+            session, actor, sorted({b for b, _ in bound}), sorted({k for _, k in bound})
+        )
+
+
 @router.put("/api/me/credentials/{bot_id}/{env_key}", dependencies=[Depends(verify_csrf)])
 async def update_credential(
     bot_id: uuid.UUID,
@@ -300,6 +318,7 @@ async def update_credential(
     if row is None:
         raise not_found("凭证不存在")
     await _audit(session, actor, "personal_credential.updated", bot_id, env_key)
+    await _wake_tasks(session, actor, row.id)
     await session.commit()
     rows = await store.list_own(session, actor.id)
     binding, _, bot = next(
@@ -390,6 +409,7 @@ async def update_item(
         session, request.app.state.cipher, credential_id=row.id, user_id=actor.id, value=value
     )
     await _audit(session, actor, "personal_credential.updated", None, row.env_key)
+    await _wake_tasks(session, actor, row.id)
     await session.commit()
     return {"code": 0, "data": await _owned_item(request, session, actor, credential_id)}
 

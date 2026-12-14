@@ -621,7 +621,7 @@ def test_claude_seat_quota_probe_without_quota_events(daemon, monkeypatch, tmp_p
     with pytest.raises(OperationError, match="已登录"):
         agent.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
     opencode = module.RuntimeAgent(daemon, "opencode", "relay-opencode")
-    with pytest.raises(OperationError, match="没有额度数据"):
+    with pytest.raises(OperationError, match="没有 OpenCode Go 的 API Key"):
         opencode.dispatch({"type": "seat-quota-probe", "seat_id": DEFAULT})
     agent.stop.set()
     opencode.stop.set()
@@ -645,6 +645,32 @@ def test_codex_seat_quota_probe_reads_limits_with_the_seat_environment(daemon, m
         "seat_id": seat,
         "source": "probe",
     }
+    agent.stop.set()
+
+
+def test_opencode_quota_is_read_with_the_seat_environment(daemon, monkeypatch):
+    agent = module.RuntimeAgent(daemon, "opencode", "relay-opencode")
+    seat = daemon.seats.create("opencode", "B")
+    homes, reported = [], []
+
+    def limits(env):
+        homes.append(env.get("OPENCODE_SEAT_HOME"))
+        return {"five_hour": {"used_percentage": 3}}
+
+    monkeypatch.setattr("runtime_daemon.opencode_usage.opencode_go_limits", limits)
+    monkeypatch.setattr(agent, "report", lambda path, body: reported.append((path, body)))
+    result = agent.dispatch({"type": "seat-quota-probe", "seat_id": seat})
+    assert homes == [str(daemon.seats.directory("opencode", seat))]
+    assert result["rate_limits"] == {
+        "five_hour": {"used_percentage": 3},
+        "seat_id": seat,
+        "source": "probe",
+    }
+    # 定时兜底读当前席位，同样按「probe」上报，不再报「未接入」。
+    agent.probe_rate_limits()
+    assert reported[-1][0] == "relay/rate-limits"
+    assert reported[-1][1]["rate_limits"]["source"] == "probe"
+    assert reported[-1][1]["rate_limits"]["five_hour"] == {"used_percentage": 3}
     agent.stop.set()
 
 

@@ -8,7 +8,7 @@ import { useBotFormContext } from '@/components/botForm/context'
 import { EFFORT_LEVELS } from '@/utils/effort'
 import { providerLabel } from '@/utils/models'
 
-/** part：新建时拆成「必填」（运行时）与「更多设置」两块；编辑时不传，整块展示。 */
+/** part：新建时整块收在「更多设置」里（运行时已自动挑好）；编辑时不传，整块展示。 */
 defineProps<{ part?: 'essential' | 'extra' }>()
 const workspaceVisible = ref(false)
 const SSE_OPTIONS = [1800, 3600, 7200, 14400, 21600, 43200]
@@ -29,11 +29,10 @@ const {
     <span>02</span>{{ t('workspace.configuration') }}
   </h3>
   <el-form-item
-    v-if="part !== 'extra'"
+    v-if="part !== 'essential'"
     :label="t('bots.relay')"
     data-test="relay"
     :error="fieldErrors.relay_server_id"
-    :required="mode === 'create'"
   >
     <div
       v-if="mode === 'create' && runtimeGroups.length"

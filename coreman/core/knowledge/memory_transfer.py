@@ -80,6 +80,7 @@ async def active_counts(session: AsyncSession, bot_id: Any) -> dict[str, int]:
         select(Task.kind, func.count())
         .where(Task.bot_id == bot_id, Task.status.in_(ACTIVE), Task.kind != "relay_switch")
         .group_by(Task.kind)
+        .order_by(Task.kind)
     )
     counts: dict[str, int] = {}
     for kind, n in rows:

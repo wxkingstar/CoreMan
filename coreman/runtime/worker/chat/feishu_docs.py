@@ -58,7 +58,9 @@ RESUMED_NOTE = (
 )
 
 
-async def _runtime_supported(session: AsyncSession, intake: Intake) -> bool:
+async def _runtime_supported(
+    session: AsyncSession, intake: Intake, capability: str = policy.RUNTIME_CAPABILITY
+) -> bool:
     relay = intake.relay
     if relay is None or relay.runtime_node_id is None:
         return False
@@ -67,7 +69,7 @@ async def _runtime_supported(session: AsyncSession, intake: Intake) -> bool:
         node
         and node.is_active
         and policy.runtime_supported(
-            node.capabilities, backend_of(intake.bot.model, relay.model_provider)
+            node.capabilities, backend_of(intake.bot.model, relay.model_provider), capability
         )
     )
 

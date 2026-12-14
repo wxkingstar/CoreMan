@@ -14,6 +14,8 @@ vi.mock('@/api/runtimeNodes', () => ({
     activate: vi.fn().mockResolvedValue({ seats: [seat('default', '', false), seat('aaaaaaaaaaaa', '张三', true)] }),
     remove: vi.fn().mockResolvedValue({ seats: [seat('default', '', true)] }),
     probeQuota: vi.fn().mockResolvedValue({ observed: true, seats: [] }),
+    pause: vi.fn().mockResolvedValue({ seats: [{ ...seat('default', '', true), paused: true }], moving: true, auto_switch_mode: 'on' }),
+    resume: vi.fn().mockResolvedValue({ seats: [seat('default', '', true)] }),
   },
 }))
 import { runtimeSeats } from '@/api/runtimeNodes'
@@ -154,6 +156,29 @@ describe('RuntimeSeatsDialog', () => {
     await type('[data-test="seat-login-code"]', 'abc#state')
     await click('[data-test="seat-login-finish"]')
     expect(runtimeSeats.completeLogin).toHaveBeenLastCalledWith('n1', 'claude', 'default', { session_id: 's1', code: 'abc#state' })
+    wrapper.unmount()
+  })
+
+  it('pauses the current seat and resumes it', async () => {
+    const wrapper = mountDialog({ seat_switch_v1: true, seats: [seat('default', '', true)] })
+    await flushPromises()
+    expect(q('[data-test="paused-default"]')).toBeNull()
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
+    await click('[data-test="pause-default"]')
+    expect(runtimeSeats.pause).toHaveBeenCalledWith('n1', 'claude', 'default')
+    expect(q('[data-test="paused-default"]')!.textContent).toContain('已暂停')
+    expect(document.body.textContent).toContain('正在把员工换走')
+    await click('[data-test="resume-default"]')
+    expect(runtimeSeats.resume).toHaveBeenCalledWith('n1', 'claude', 'default')
+    expect(q('[data-test="paused-default"]')).toBeNull()
+    wrapper.unmount()
+  })
+
+  it('does not let a paused seat become current', async () => {
+    const wrapper = mountDialog({ seat_switch_v1: true, seats: [seat('default', '', true), { ...seat('aaaaaaaaaaaa', '张三', false), paused: true }] })
+    await flushPromises()
+    expect(q('[data-test="activate-aaaaaaaaaaaa"]')!.hasAttribute('disabled')).toBe(true)
+    expect(q('[data-test="resume-aaaaaaaaaaaa"]')).not.toBeNull()
     wrapper.unmount()
   })
 })

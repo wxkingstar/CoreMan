@@ -89,6 +89,45 @@ def register_runtimes(sub: Any) -> None:
     )
     p.add_argument("--dry-run", action="store_true", help="只看每位员工会换到哪，不执行")
     add_yes(p)
+    p = leaf(
+        ops,
+        "rebalance",
+        "按各账号剩余额度与员工用量重新分配运行时（默认只看方案）",
+        rebalance,
+    )
+    p.add_argument("--apply", action="store_true", help="按方案给要换的员工各排一个切换作业")
+    p.add_argument(
+        "--with-priority",
+        action="store_true",
+        help="连「更优先的 AI 有余量」的员工一起换（会换 AI，默认不动它们）",
+    )
+    p.add_argument("--skip", nargs="+", default=[], metavar="AI员工", help="这些员工不动")
+    p.add_argument("--all", action="store_true", help="列出全部员工（默认只列要换的）")
+    add_yes(p)
+
+    leaf(ops, "workspace-usage", "各 AI 员工工作目录的占用，从大到小", workspace_usage)
+    leaf(ops, "workspace-copies", "员工换走之后留在节点上的旧副本", workspace_copies)
+    p = leaf(
+        ops,
+        "workspace-copy-confirm",
+        "确认节点报上来的一份旧副本可以清理（或改已登记的离开时间）",
+        workspace_copy_confirm,
+    )
+    p.add_argument("copy", metavar="旧副本", help="旧副本 id（可只写开头几位）")
+    p.add_argument(
+        "--left-at",
+        metavar="时间",
+        help="员工离开这份目录的时刻（ISO 8601，如 2026-01-31T00:00:00Z）；"
+        "不给按现在算：7 天后瘦身、30 天后删除",
+    )
+    add_yes(p)
+    p = leaf(
+        ops,
+        "workspace-copy-drop",
+        "撤掉一条旧副本登记（目录原样留在节点上，平台不再清理它）",
+        workspace_copy_drop,
+    )
+    p.add_argument("copy", metavar="旧副本", help="旧副本 id（可只写开头几位）")
 
     leaf(ops, "links", "列出安装链接", list_links)
     p = leaf(ops, "link-create", "生成安装链接（24 小时有效，只能用一次）", create_link)
@@ -145,6 +184,9 @@ def register_runtimes(sub: Any) -> None:
         help="rate-limits 采集额度，health-check 健康检查",
     )
     backend_args(leaf(ops, "usage", "AI 实例今天（UTC）的用量", usage))
+    p = leaf(ops, "bot-usage", "AI 实例上绑定的 AI 员工及各自的 Token 用量", bot_usage)
+    backend_args(p)
+    p.add_argument("--days", type=int, default=7, help="最近几天（1–90），默认 7")
     backend_args(leaf(ops, "status", "AI 实例的实时状态与进行中的任务", live_status))
     p = leaf(ops, "session", "跟看一次会话的事件流（Ctrl-C 结束）", session_events)
     backend_args(p)
@@ -434,6 +476,125 @@ async def evacuate(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
+REBALANCE = "/api/admin/runtime-rebalance"
+REBALANCE_REASON_TEXT = {
+    "priority": "更优先的 AI 有余量",
+    "over": "现在的账号撑不到重置",
+    "over_week": "现在的账号按整周用量会超",
+    "over_5h": "最忙的 5 小时会超",
+    "exhausted": "现在的账号已用完",
+    "unavailable": "现在的运行时不可用",
+    "fits": "原处够用",
+    "idle": "7 天没用过",
+    "no_better": "别处也装不下",
+    "busy_5h": "最忙的 5 小时会超，同种 AI 里没有地方",
+    "nowhere": "没有能去的地方",
+    "not_ready": "停用或工作目录不是就绪状态",
+    "in_flight": "已有切换在进行",
+    "no_permission": "没有权限切换",
+}
+
+
+def _side(side: dict[str, Any]) -> str:
+    return f"{side['runtime']} · {side['model'] or '-'}"
+
+
+def _projected(value: float | None) -> str:
+    return "-" if value is None else f"{value:.0f}%"
+
+
+async def rebalance(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(REBALANCE)
+    skip = {s.casefold() for s in args.skip}
+    # 为了换到更优先的 AI 而挪的不是非挪不可，又要换 AI：要加 --with-priority 才一起换。
+    optional = [row for row in data["items"] if row["changed"] and row["reason"] == "priority"]
+    moves = [
+        row
+        for row in data["items"]
+        if row["changed"]
+        and (args.with_priority or row["reason"] != "priority")
+        and row["bot_key"].casefold() not in skip
+        and row["name"].casefold() not in skip
+    ]
+    if args.json and not args.apply:
+        output.dump(data)
+        return 0
+    output.table(
+        data["pools"],
+        [
+            ("AI", "provider"),
+            ("账号", "account"),
+            ("运行时", lambda p: "、".join(r["name"] for r in p["runtimes"])),
+            ("7 天已用", lambda p: _projected(p["used_7d"])),
+            ("5 小时已用", lambda p: _projected(p["used_5h"])),
+            ("预计（前）", lambda p: _projected(p["projected_before"])),
+            ("预计（后）", lambda p: _projected(p["projected_after"])),
+            ("整周（前）", lambda p: _projected(p.get("week_before"))),
+            ("整周（后）", lambda p: _projected(p.get("week_after"))),
+            ("高峰 5 小时（前）", lambda p: _projected(p.get("peak_before"))),
+            ("高峰 5 小时（后）", lambda p: _projected(p.get("peak_after"))),
+            ("员工（前→后）", lambda p: f"{p['bots_before']}→{p['bots_after']}"),
+        ],
+        empty="（没有可用的账号）",
+    )
+    rows = data["items"] if args.all else [r for r in data["items"] if r["changed"]]
+    output.table(
+        rows,
+        [
+            ("AI 员工", "name"),
+            ("近 7 天 Token", "weekly_tokens"),
+            ("从", lambda r: _side(r["from"])),
+            ("到", lambda r: _side(r["to"]) if r["changed"] else "（不动）"),
+            ("原因", lambda r: REBALANCE_REASON_TEXT.get(r["reason"], r["reason"])),
+            ("固定模型", lambda r: "是" if r["model_pinned"] else ""),
+        ],
+        empty="（方案里没有要换的员工）",
+    )
+    if optional and not args.with_priority:
+        print(
+            f"其中 {len(optional)} 位是「更优先的 AI 有余量」，会换 AI，默认不动；"
+            "要一起换加 --with-priority"
+        )
+    if not args.apply:
+        if moves:
+            print("这是预览，什么都没改；要执行加 --apply --yes（--skip 排除不想动的员工）")
+        return 0
+    if not moves:
+        print("没有要换的员工")
+        return 0
+    require_yes(args, f"给 {len(moves)} 位员工各排一个切换作业")
+    result = await c.request(
+        "POST",
+        f"{REBALANCE}/apply",
+        body={
+            "moves": [
+                {
+                    "bot_id": r["bot_id"],
+                    "from_relay_id": r["from"]["relay_id"],
+                    "to_relay_id": r["to"]["relay_id"],
+                    "model": r["to"]["model"],
+                }
+                for r in moves
+            ]
+        },
+    )
+    if args.json:
+        output.dump(result)
+        return 0
+    names = {r["bot_id"]: r["name"] for r in moves}
+    output.table(
+        result["items"],
+        [
+            ("AI 员工", lambda r: names.get(r["bot_id"], r["bot_id"])),
+            ("结果", lambda r: EVACUATE_STATUS_TEXT.get(r["status"], r["status"])),
+            ("说明", "reason"),
+            ("作业", "task_id"),
+        ],
+    )
+    print("进度：coreman bots switch-job <AI员工> <作业>")
+    return 0
+
+
 async def list_links(c: AdminClient, args: argparse.Namespace) -> int:
     rows = await c.get(f"{NODES}/install-links")
     if args.json:
@@ -498,6 +659,107 @@ async def revoke_link(c: AdminClient, args: argparse.Namespace) -> int:
     link = one(found, args.link, "安装链接", lambda r: r["id"][:12])
     await c.request("DELETE", f"{NODES}/install-links/{link['id']}")
     print(f"已作废安装链接 {link['id'][:8]}")
+    return 0
+
+
+# ---- 工作目录占用与旧副本 ----
+
+USAGE = "/api/admin/workspace-usage"
+COPIES = "/api/admin/workspace-copies"
+USAGE_WARNINGS = {
+    "over_direct": "超直连上限",
+    "over_relay": "超中转上限",
+    "near_relay": "近中转上限",
+    "stale_worktrees": "有久置 worktree",
+    "partial": "没量完",
+}
+COPY_STAGES = {"found": "待确认", "full": "原样留着", "slim": "已瘦身"}
+COPY_STEPS = {"slim": "瘦身", "remove": "删除"}
+
+
+async def workspace_usage(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(USAGE)
+    if args.json:
+        output.dump(data)
+        return 0
+
+    def part(name: str) -> Any:
+        return lambda r: output.size((r["usage"].get("parts") or {}).get(name))
+
+    output.table(
+        data["items"],
+        [
+            ("AI 员工", "bot_key"),
+            ("运行时", "relay_name"),
+            ("占用", lambda r: output.size(r["usage"].get("bytes"))),
+            ("worktree", part("worktrees")),
+            ("依赖", part("deps")),
+            ("缓存", part("caches")),
+            ("Git", part("git")),
+            ("其余", part("other")),
+            ("换机要带", lambda r: output.size(r["usage"].get("transfer_bytes"))),
+            ("文件数", lambda r: r["usage"].get("transfer_files")),
+            ("提醒", lambda r: [USAGE_WARNINGS.get(w, w) for w in r["warnings"]]),
+        ],
+        empty="（节点还没有报过占用）",
+    )
+    return 0
+
+
+def copy_next(row: dict[str, Any]) -> str:
+    if row.get("next_step") is None:
+        return "等确认"
+    return f"{COPY_STEPS[row['next_step']]}（{output.text(row.get('next_at'))}）"
+
+
+async def workspace_copies(c: AdminClient, args: argparse.Namespace) -> int:
+    data = await c.get(COPIES)
+    if args.json:
+        output.dump(data)
+        return 0
+    output.table(
+        data["items"],
+        [
+            ("id", lambda r: r["id"][:8]),
+            ("AI 员工", "bot_key"),
+            ("运行时", "relay_name"),
+            ("目录", "working_dir"),
+            ("状态", lambda r: COPY_STAGES.get(r["stage"], r["stage"])),
+            ("占用", lambda r: output.size(r.get("size_bytes"))),
+            ("离开时间", "left_at"),
+            ("下一步", copy_next),
+            ("上次没做成", "error_code"),
+        ],
+        empty="（没有旧副本）",
+    )
+    if not data["enabled"]:
+        print("旧副本清理已关闭（workspace_copy_cleanup=off）：只登记，不瘦身、不删除。")
+    return 0
+
+
+async def find_copy(c: AdminClient, ref: str) -> dict[str, Any]:
+    rows = (await c.get(COPIES))["items"]
+    found = [r for r in rows if r["id"] == ref] or [r for r in rows if r["id"].startswith(ref)]
+    return one(found, ref, "旧副本", lambda r: r["id"][:12])
+
+
+async def workspace_copy_confirm(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_copy(c, args.copy)
+    require_yes(
+        args,
+        f"把 {row['bot_key']} 留在 {row['relay_name']} 的 {row['working_dir']} 确认为旧副本"
+        "（到期后瘦身、删除）",
+    )
+    body = {"left_at": args.left_at} if args.left_at else {}
+    data = await c.request("POST", f"{COPIES}/{row['id']}/confirm", body=body)
+    print(f"已确认，离开时间按 {output.text(data['left_at'])} 算")
+    return 0
+
+
+async def workspace_copy_drop(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await find_copy(c, args.copy)
+    await c.request("DELETE", f"{COPIES}/{row['id']}")
+    print(f"已撤掉登记：{row['working_dir']}（目录原样留在节点上）")
     return 0
 
 
@@ -709,6 +971,31 @@ async def usage(c: AdminClient, args: argparse.Namespace) -> int:
             ("上报 token 的对话", "token_reported"),
             ("上报费用的对话", "cost_reported"),
         ],
+    )
+    return 0
+
+
+async def bot_usage(c: AdminClient, args: argparse.Namespace) -> int:
+    _, relay_id = await find_relay(c, args)
+    data = await c.get(f"{RELAYS}/bot-usage", relay_id=relay_id, days=args.days)
+    if args.json:
+        output.dump(data)
+        return 0
+    print(f"最近 {data['days']} 天（自 {data['since']} 起），只算在这个实例上的对话")
+    output.table(
+        data["items"],
+        [
+            ("AI 员工", "name"),
+            ("标识", "bot_key"),
+            ("模型", "model"),
+            ("对话数", "messages"),
+            ("输入 token", "input_tokens"),
+            ("输出 token", "output_tokens"),
+            ("缓存读 token", "cache_read_tokens"),
+            ("缓存写 token", "cache_creation_tokens"),
+            ("费用 USD", "cost_usd"),
+        ],
+        empty="（没有绑定的 AI 员工）",
     )
     return 0
 

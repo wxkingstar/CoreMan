@@ -8,13 +8,13 @@ import json
 import re
 import tempfile
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import closing
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import boto3
 from botocore.config import Config
@@ -31,6 +31,22 @@ def _content_md5(request: Any, **kwargs: Any) -> None:
     # 阿里云 OSS 的批量删除只认 Content-MD5；新版 boto 只带 CRC32 校验头，OSS 会拒绝。
     body = request.body if isinstance(request.body, bytes) else str(request.body or "").encode()
     request.headers["Content-MD5"] = base64.b64encode(hashlib.md5(body).digest()).decode()
+
+
+# 阿里云 OSS 图片处理：在 OSS 侧缩成小图再取回，附件缩略图不用拉整张原图。
+THUMBNAIL_PROCESS = "image/auto-orient,1/resize,m_lfit,w_320,h_320/format,webp/quality,Q_75"
+# OSS 图片处理的原图上限 20MB；缩出来的小图正常几十 KB，超过 2MB 视为异常。
+THUMBNAIL_SOURCE_MAX = 20 * 1024 * 1024
+THUMBNAIL_MAX = 2 * 1024 * 1024
+
+
+def _oss_process(value: str) -> Callable[..., None]:
+    def add(request: Any, **kwargs: Any) -> None:
+        # 要在签名前加进地址，和其他参数一起签；签完再拼上会签名不符。
+        separator = "&" if urlsplit(request.url).query else "?"
+        request.url += separator + "x-oss-process=" + quote(value, safe="")
+
+    return add
 
 
 class S3ObjectStore(LocalObjectStore):
@@ -158,6 +174,29 @@ class S3ObjectStore(LocalObjectStore):
         session.add(row)
         await session.flush()
         return row
+
+    async def thumbnail(self, row: StoredObject) -> bytes:
+        """由 OSS 缩成 320px 以内的 WebP 取回；原图不是 OSS 能处理的图片时抛错。"""
+        key = self.object_key(row)
+        if row.size > THUMBNAIL_SOURCE_MAX:
+            raise ValueError("image too large for thumbnail")
+        client = self.client()
+        client.meta.events.register("before-sign.s3.GetObject", _oss_process(THUMBNAIL_PROCESS))
+        body = None
+        try:
+            args = {"Bucket": self.bucket, "Key": key}
+            if row.storage_metadata.get("version_id"):
+                args["VersionId"] = row.storage_metadata["version_id"]
+            result = await disk_io(partial(client.get_object, **args))
+            body = result["Body"]
+            data: bytes = await disk_io(partial(body.read, THUMBNAIL_MAX + 1))
+            if len(data) > THUMBNAIL_MAX:
+                raise ValueError("thumbnail too large")
+            return data
+        finally:
+            if body is not None:
+                await disk_io(body.close)
+            await disk_io(client.close)
 
     async def read(self, row: StoredObject) -> AsyncGenerator[bytes, None]:
         key = self.object_key(row)

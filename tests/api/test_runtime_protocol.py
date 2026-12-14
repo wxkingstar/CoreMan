@@ -259,6 +259,9 @@ async def test_node_source_ip_is_recorded_on_enroll_and_heartbeat(client, db_ses
     # 测试客户端经 ASGITransport 连入，来源地址固定为 127.0.0.1。
     assert await listed() == "127.0.0.1"
     node = await db_session.get(RuntimeNode, uuid.UUID(body["node_id"]))
+    node.ip = "2001:db8::1"
+    await db_session.commit()
+    assert await listed() is None  # 只显示 IPv4
     node.ip = None
     await db_session.commit()
     assert await listed() is None

@@ -36,7 +36,7 @@ _SESSION = re.compile(
 )
 _TASK = re.compile(r"/work-tasks/([A-Za-z0-9_-]{1,40})/?\Z")
 _STATUS = {
-    "shadow": "试运行",
+    "shadow": "旁听",
     "todo": "待开始",
     "in_progress": "进行中",
     "waiting": "等待中",

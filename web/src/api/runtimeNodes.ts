@@ -9,6 +9,8 @@ export interface SeatState {
   auth?: 'oauth' | 'token'; token_expires_at?: number | null
   /** 额度按账号记；没有任何数据时为 null。升级前的服务端不返回这一项。 */
   quota?: SeatQuota | null
+  /** 管理员暂停了这个席位的服务；升级前的服务端不返回这一项。 */
+  paused?: boolean
 }
 export interface Capability {
   /** CLI 登录的账号邮箱；旧版 Daemon 未上报或读不到时缺省或为空。 */
@@ -81,6 +83,68 @@ export interface EvacuateReport {
   /** 节点此刻是否在排空；旧版本的接口不报。 */
   draining?: boolean
 }
+/** 绑定在实例上的一位 AI 员工，及最近几天经这个实例产生的用量；未上报的 Token、费用为 null。 */
+export interface RuntimeBotUsage {
+  bot_id: string; bot_key: string; name: string; avatar_url: string | null
+  kind: 'standard' | 'assistant'; enabled: boolean; model: string
+  relay_id: string; runtime_name: string | null; model_provider: string
+  messages: number; input_tokens: number | null; output_tokens: number | null
+  cache_read_tokens: number | null; cache_creation_tokens: number | null; cost_usd: number | null
+  tokens_measured: number; cost_measured: number
+}
+export const runtimeBotUsage = (relayIds: string[], days: number) => {
+  const params = new URLSearchParams(relayIds.map(id => ['relay_id', id]))
+  params.set('days', String(days))
+  return call<{ days: number; since: string; items: RuntimeBotUsage[] }>(http.get('/api/admin/relay-servers/bot-usage', { params }))
+}
+/** 重新分配方案里的一个账号（同一种 AI、当前席位同一账号的实例共用一份额度）。百分比没有数据为 null。 */
+export interface RebalancePool {
+  provider: string; account: string
+  runtimes: { relay_id: string; name: string }[]
+  state: 'ok' | 'tight' | 'exhausted' | 'unknown'
+  used_7d: number | null; resets_7d: string | null
+  used_5h: number | null; resets_5h: string | null
+  capacity_tokens: number | null
+  capacity_source: 'measured' | 'provider' | 'global' | 'unmetered' | 'unknown'
+  window_tokens: number
+  /** 按方案前 / 后排在这里的员工，算到 7 天重置时预计用到的百分比；容量未知为 null。 */
+  projected_before: number | null; projected_after: number | null
+  /** 按方案前 / 后排在这里的员工最近 7 天的用量，一个完整的 7 天周期会用到的百分比；容量未知为 null。 */
+  week_before: number | null; week_after: number | null
+  /** 按方案前 / 后排在这里的员工逐小时的用量叠在一起，最忙的 5 小时占一个 5 小时窗口的百分比；没有 5 小时窗口或估不出为 null。 */
+  peak_before: number | null; peak_after: number | null
+  /** 一个 5 小时窗口相当于 7 天额度的多少（0–1），以及它是怎么估出来的。 */
+  share_5h: number | null
+  share_5h_source: 'history' | 'window' | 'provider' | 'unknown'
+  bots_before: number; bots_after: number
+}
+export interface RebalanceSide { relay_id: string; runtime: string; provider: string; model: string | null }
+export type RebalanceReason =
+  | 'priority' | 'over' | 'over_week' | 'over_5h' | 'exhausted' | 'unavailable'
+  | 'fits' | 'idle' | 'no_better' | 'busy_5h' | 'nowhere'
+  | 'not_ready' | 'in_flight' | 'no_permission'
+export interface RebalanceItem {
+  bot_id: string; bot_key: string; name: string; avatar_url: string | null
+  model_pinned: boolean; weekly_tokens: number; messages: number
+  /** 方案要把它换到别处；`movable` 为假的员工不参与（原因在 reason）。 */
+  changed: boolean; movable: boolean; reason: RebalanceReason
+  /** 换到另一种 AI（模型会变）。 */
+  lossy: boolean
+  from: RebalanceSide; to: RebalanceSide
+}
+export interface RebalancePlan {
+  /** `fill_pct`：为了换到更优先的 AI 而挪时，去处装完不超过的百分比。 */
+  computed_at: string; target_pct: number; fill_pct: number; priority: string[]
+  pools: RebalancePool[]; items: RebalanceItem[]; assistants: number
+}
+export interface RebalanceApplied { bot_id: string; status: 'queued' | 'skipped' | 'denied' | 'failed'; reason: string | null; task_id: number | null }
+export const runtimeRebalance = {
+  plan: () => call<RebalancePlan>(http.get('/api/admin/runtime-rebalance', { timeout: 120000 })),
+  apply: (moves: { bot_id: string; from_relay_id: string; to_relay_id: string; model: string | null }[]) =>
+    call<{ items: RebalanceApplied[]; counts: Record<string, number> }>(
+      http.post('/api/admin/runtime-rebalance/apply', { moves }, { timeout: 300000 }),
+    ),
+}
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {
   list: () => call<RuntimeNode[]>(http.get(base)),
@@ -102,6 +166,10 @@ export const runtimeSeats = {
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body)),
   activate: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),
+  pause: (node: string, provider: string, seat: string) =>
+    call<{ seats: SeatState[]; moving: boolean; auto_switch_mode: string }>(http.post(`${seatBase(node, provider)}/${seat}/pause`)),
+  resume: (node: string, provider: string, seat: string) =>
+    call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/resume`)),
   remove: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.delete(`${seatBase(node, provider)}/${seat}`)),
   /** 用这个席位读一次额度；observed 为 false 表示没有读到用量。 */

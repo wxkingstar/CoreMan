@@ -73,6 +73,9 @@ SETTING_DEFAULTS: dict[str, Any] = {
     # 里，要一起打开 workspace_delta_sync；要先在一对节点上人工验证过（见
     # docs/features/runtime-auto-switch.md）再开。
     "workspace_env_carry": "off",
+    # 员工换走之后留在原节点上的旧副本：on 按期限瘦身（7 天）、删除（30 天），off 只登记不动手
+    # （见 docs/features/workspace-cleanup.md）。
+    "workspace_copy_cleanup": "on",
     # 提示词段落：默认值由 CoreMan 提供，管理台可逐段覆盖。
     **PROMPT_DEFAULTS_BY_KEY,
 }
@@ -152,6 +155,7 @@ class SettingsPatch(BaseModel):
     session_state_mirror: Literal["off", "on"] | None = None
     workspace_delta_sync: Literal["off", "on"] | None = None
     workspace_env_carry: Literal["off", "on"] | None = None
+    workspace_copy_cleanup: Literal["off", "on"] | None = None
     # 提示词段落：min_length=1 挡住「存成空串」——空串不会被 _check_not_null 当成置空，
     # 却会让安全策略/运行模式整段消失。20000 字符够放最长的 codex 输出契约还有余量。
     # 组织背景出厂就是空的，存成空串即「不加这一段」，所以不设 min_length。

@@ -6,7 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import RuntimeAccount
+from coreman.core.db.models import RuntimeAccount, RuntimeAccountReading
 from coreman.core.relay import accounts
 from coreman.core.relay.quota import Quota, QuotaWindow, save_quota
 from tests.fakes.runtime_node import add_node, add_node_relay
@@ -316,3 +316,57 @@ async def test_failing_sql_in_the_account_write_rolls_back_only_that_step(db_ses
     assert peer.rate_limit_7d_used_pct is None
     row = await account(db_session, "a@example.com")
     assert row is None or (row.observation is None and row.seven_day_used_pct is None)
+
+
+async def readings(session: AsyncSession) -> list[tuple[Decimal | None, Decimal | None]]:
+    rows = await session.scalars(select(RuntimeAccountReading).order_by(RuntimeAccountReading.id))
+    return [(r.five_hour_used_pct, r.seven_day_used_pct) for r in rows]
+
+
+async def test_report_keeps_a_reading_in_the_account_history(db_session):
+    relay = await relay_on(db_session, "a", caps("solo@example.com"))
+    now = datetime.now(UTC)
+    quota = Quota(
+        observed_at=now,
+        five_hour=QuotaWindow(used_percentage=41, resets_at=now + timedelta(hours=3)),
+        seven_day=QuotaWindow(used_percentage=12),
+    )
+    await save_quota(db_session, relay.id, quota)
+    # 同样的数再报一次不另记。
+    await save_quota(
+        db_session, relay.id, quota.model_copy(update={"observed_at": now + timedelta(seconds=5)})
+    )
+    row = (await db_session.scalars(select(RuntimeAccountReading))).one()
+    assert (row.provider, row.account) == ("codex", "solo@example.com")
+    assert (row.five_hour_used_pct, row.seven_day_used_pct) == (41, 12)
+    assert row.five_hour_resets_at == now + timedelta(hours=3)
+
+
+async def test_history_keeps_changes_not_every_report(db_session):
+    """动了不到一个百分点、离上一条又不到 10 分钟的不记；换了窗口一定记。"""
+    now = datetime.now(UTC)
+    reset = now + timedelta(hours=3)
+    row = RuntimeAccount(provider="codex", account="a@example.com")
+    db_session.add(row)
+
+    async def report(five: str | None, seven: str | None, at: datetime, resets: datetime) -> bool:
+        row.five_hour_used_pct = Decimal(five) if five is not None else None
+        row.seven_day_used_pct = Decimal(seven) if seven is not None else None
+        row.five_hour_resets_at = resets
+        return await accounts.record_reading(db_session, row, at)
+
+    assert not await report(None, None, now, reset)  # 两个窗口都没有数
+    assert await report("10", "5", now, reset)
+    assert not await report("10", "5", now + timedelta(hours=1), reset)  # 没变
+    assert not await report("10.5", "5", now + timedelta(minutes=5), reset)  # 动得少、离得近
+    assert await report("10.5", "5", now + timedelta(minutes=11), reset)  # 动得少，但过了 10 分钟
+    assert await report("12", "5", now + timedelta(minutes=12), reset)  # 动了一个百分点以上
+    # 重置时间差几秒是同一个窗口；差出一个窗口是新窗口，数没变也记。
+    assert not await report("12", "5", now + timedelta(minutes=13), reset + timedelta(seconds=4))
+    assert await report("12", "5", now + timedelta(minutes=14), reset + timedelta(hours=5))
+    assert await readings(db_session) == [
+        (Decimal("10"), Decimal("5")),
+        (Decimal("10.5"), Decimal("5")),
+        (Decimal("12"), Decimal("5")),
+        (Decimal("12"), Decimal("5")),
+    ]

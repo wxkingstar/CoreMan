@@ -10,6 +10,8 @@
   只带合计不超过 `FENCED_MAX_*` 的（预同步带过的先挑）——不让依赖目录把隔离时间拖长；预同步
   带过、这一遍放不下的记成可能不全。带着依赖目录的一遍没做成，就不带再做一遍（`sync_fenced`）。
 - 没带过去的记下来（`Outcome.left`），由调用方随绑定一起存到员工身上，员工在自己的轮次里重装。
+- 名字不叫 `.venv`、`venv` 的虚拟环境节点也会报上来：它们从不带走（节点只认这几个名字），
+  只记进没带过去的那一份里。
 
 平台和节点都不执行包管理器：清单与锁文件是员工写的，替它在没有人看着的时候安装，等于让工作
 目录里的文件借守护进程的权限执行。个人助理不走这条路。节点一侧见 runtime_daemon/envsync.py。
@@ -80,7 +82,7 @@ class Entry:
     kind: str  # node / python
     manager: str | None  # 旁边的锁文件是哪种包管理器的：npm / pnpm / uv / pip
     lock: str | None
-    files: int | None  # 里面有多少项；太大没数完的为 None
+    files: int | None  # 里面有多少项；太大没数完的、换了名字的虚拟环境为 None
     size: int | None
     interpreter: str | None = None  # 虚拟环境的 bin/python 指向的解释器路径
     real: str | None = None  # 那个路径在源节点上的真实路径
@@ -108,7 +110,8 @@ class Outcome:
         """没带过去的依赖目录；都带到了返回 None。`replaced`：这次最后走的是整包复制（目标
         目录整个换掉了，原来的依赖目录一个都不在了）。
 
-        每项的 `state`：`missing` 目标上没有；`stale` 目标上有一份以前留下的、或这次没带完的。
+        每项的 `state`：`missing` 目标上没有；`stale` 目标上有一份以前留下的、或这次没带完的；
+        `unknown` 没问过目标（换了名字的虚拟环境：增量同步不碰目标上的那一份，有没有不知道）。
         """
         items = []
         for entry in self.plan.entries:
@@ -117,12 +120,13 @@ class Outcome:
             there = not replaced and (
                 entry.path in self.plan.present or entry.path in self.attempted
             )
+            asked = replaced or standard_name(entry.path)
             items.append(
                 {
                     "path": entry.path,
                     "manager": entry.manager,
                     "lock": entry.lock,
-                    "state": "stale" if there else "missing",
+                    "state": ("stale" if there else "missing") if asked else "unknown",
                 }
             )
         if not items and not self.plan.truncated:
@@ -178,9 +182,15 @@ def same_platform(source: dict[str, Any], target: dict[str, Any]) -> bool:
     )
 
 
+def standard_name(path: str) -> bool:
+    """这个依赖目录叫的是节点认得的名字（`node_modules`、`.venv`、`venv`）：只有它们能点名带走、
+    能问目标节点在不在。"""
+    return path.rsplit("/", 1)[-1] in KINDS
+
+
 def clean_entries(raw: object) -> list[Entry]:
     """节点回传的清单只留认得的字段与类型，别的丢掉：里面的名字出自员工写得到的目录，节点本身
-    也可能出错。"""
+    也可能出错。换了名字的虚拟环境（节点报 `kind` 为 `python`）只留路径与锁文件。"""
     result: dict[str, Entry] = {}
     for item in raw if isinstance(raw, list) else []:
         if not isinstance(item, dict):
@@ -189,7 +199,10 @@ def clean_entries(raw: object) -> list[Entry]:
         if not isinstance(path, str) or not 0 < len(path) <= MAX_PATH or path in result:
             continue
         parts = path.split("/")
-        if any(part in ("", ".", "..") for part in parts) or parts[-1] not in KINDS:
+        named = parts[-1] in KINDS
+        if any(part in ("", ".", "..") for part in parts) or not (
+            named or item.get("kind") == "python"
+        ):
             continue
         manager, lock = item.get("manager"), item.get("lock")
         known = isinstance(lock, str) and (
@@ -197,17 +210,19 @@ def clean_entries(raw: object) -> list[Entry]:
             or (isinstance(manager, str) and LOCKS.get(manager) == lock)
         )
         files, size = item.get("files"), item.get("bytes")
-        counted = item.get("capped") is not True and all(
-            type(value) is int and value >= 0 for value in (files, size)
+        counted = (
+            named
+            and item.get("capped") is not True
+            and all(type(value) is int and value >= 0 for value in (files, size))
         )
         interpreter, real = item.get("interpreter"), item.get("real")
-        linked = all(
+        linked = named and all(
             isinstance(value, str) and value.startswith("/") and len(value) <= MAX_PATH
             for value in (interpreter, real)
         )
         result[path] = Entry(
             path=path,
-            kind=KINDS[parts[-1]],
+            kind=KINDS[parts[-1]] if named else "python",
             manager=manager if known else None,
             lock=lock if known else None,
             files=files if counted else None,
@@ -230,8 +245,8 @@ def decide(
     """哪些依赖目录可以原样带走。
 
     系统、架构、C 库相同（`same_platform`）并且两端工作目录的绝对路径相同（`same_root`）才考虑；
-    太大没数完的不带；虚拟环境还要求目标节点上那个解释器路径存在、指向的是同一个可执行文件
-    （`interpreters` 是目标节点对各解释器路径的回答：真实路径）。
+    太大没数完的、换了名字的虚拟环境不带；虚拟环境还要求目标节点上那个解释器路径存在、指向的
+    是同一个可执行文件（`interpreters` 是目标节点对各解释器路径的回答：真实路径）。
     """
     if not (same_platform and same_root):
         return ()
@@ -312,7 +327,7 @@ async def ask(
                 "working_dir": directory,
                 **base,
                 "action": "probe",
-                "paths": [entry.path for entry in entries],
+                "paths": [entry.path for entry in entries if standard_name(entry.path)],
             }
             try:
                 probed = await transfer.node_call(
@@ -517,11 +532,10 @@ def note_text(note: dict[str, Any]) -> str | None:
         if not isinstance(path, str) or len(path) > MAX_NOTE_PATH or not NOTE_PATH.fullmatch(path):
             hidden += 1
             continue
-        state = (
-            "这台机器上有一份以前留下的或没带完的，可能与现在的锁文件对不上"
-            if item.get("state") == "stale"
-            else "这台机器上没有"
-        )
+        state = {
+            "stale": "这台机器上有一份以前留下的或没带完的，可能与现在的锁文件对不上",
+            "unknown": "这台机器上要是有，是以前留下的，可能与现在的锁文件对不上",
+        }.get(item.get("state"), "这台机器上没有")
         manager, lock = item.get("manager"), item.get("lock")
         if manager in REINSTALL and LOCKS[manager] == lock:
             how = f"旁边有 {lock}，可用 `{REINSTALL[manager]}` 重装"

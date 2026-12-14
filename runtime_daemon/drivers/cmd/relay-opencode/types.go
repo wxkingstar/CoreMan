@@ -13,7 +13,10 @@ import "encoding/json"
 //	{"type":"error","error":{"name":"UnknownError","data":{"message":"…"}}}
 //
 // Every text/reasoning/tool part arrives once, complete; tool parts arrive only
-// after the call finished (status completed or error).
+// after the call finished (status completed or error). 2.x (verified on 2.4.0)
+// keeps these shapes; a tool part carries the call ID in "id" (its own ID moves
+// to "partID"), tools in Code Mode run as one "execute" call, and errors are
+// flat (see opencodeError).
 type opencodeEvent struct {
 	Type      string          `json:"type"`
 	SessionID string          `json:"sessionID"`
@@ -57,21 +60,28 @@ type opencodeTokens struct {
 	} `json:"cache"`
 }
 
+// opencodeError is 1.x's {"name","data":{"message"}} or 2.x's flat
+// {"type","message"} (verified on 2.4.0, e.g. {"type":"provider.auth",
+// "message":"Invalid credential","status":401}).
 type opencodeError struct {
 	Name string `json:"name"`
 	Data struct {
 		Message string `json:"message"`
 	} `json:"data"`
+	Type    string `json:"type"`
+	Message string `json:"message"`
 }
 
 func (e *opencodeError) message() string {
 	if e == nil {
 		return ""
 	}
-	if e.Data.Message != "" {
-		return e.Data.Message
+	for _, s := range []string{e.Data.Message, e.Message, e.Name, e.Type} {
+		if s != "" {
+			return s
+		}
 	}
-	return e.Name
+	return ""
 }
 
 // turnTokens sums every step of one turn.

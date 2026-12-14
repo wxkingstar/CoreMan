@@ -311,6 +311,26 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
     assert "Never push to or rebase the default branch" in out
 
 
+def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
+    for backend in ("claude", "codex", "opencode", "antigravity"):
+        for dev_mode in (False, True):
+            out = build_system_prompt(
+                segments=SEG,
+                backend=backend,
+                verbosity_level=4,
+                bot_prompt="你是开发",
+                tag=TAG,
+                dev_mode=dev_mode,
+            )
+            section = out.index("# Preinstalled Tools")
+            assert out.index("# Scratch Files") < section < out.index("你是开发")
+            # 缺包时建的环境要继承节点已装的包，不是从零装一遍
+            assert "python3 -m venv --system-site-packages tmp/venv" in out
+            assert "command -v <tool>" in out
+            # 节点的 Docker 是共用的：另起 dockerd 曾删掉共用网桥，让整台机的构建坏了几天
+            assert "Never start another Docker daemon" in out[section:]
+
+
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
     def build(dev_mode: bool, dev_preview: bool) -> str:
         return build_system_prompt(
@@ -330,7 +350,10 @@ def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
         out.index("# Development Mode") < out.index("# Development Preview") < out.index("你是开发")
     )
     assert "coreman-dev up" in out
-    assert "hot reload" in out and "polling" in out
+    assert "reload mode" in out and "polling" in out
+    # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
+    assert "Serve the frontend as a production build" in out and "vite build --watch" in out
+    assert "build.emptyOutDir" in out and "check the build log" in out
     assert "do\n   not run checks first" in out
     assert "relative to the repository root, not to `dev/`" in out
     assert "before any\n   other checks" in out

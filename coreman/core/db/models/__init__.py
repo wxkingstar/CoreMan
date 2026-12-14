@@ -143,6 +143,8 @@ from coreman.core.db.models.knowledge import (
     Memory,
     Skill,
     SkillApproval,
+    SkillMcpAccount,
+    SkillMcpPool,
     SkillSource,
 )
 from coreman.core.db.models.logs import CHAT_LOG_RUNNING, CHAT_LOG_STATUSES, CHAT_TYPES, ChatLog
@@ -157,6 +159,7 @@ from coreman.core.db.models.relay import (
     ModelCatalog,
     RelayServer,
     RuntimeAccount,
+    RuntimeAccountReading,
     RuntimeNodeLink,
 )
 from coreman.core.db.models.runtime_nodes import (
@@ -166,7 +169,7 @@ from coreman.core.db.models.runtime_nodes import (
     RuntimeNode,
 )
 from coreman.core.db.models.scheduling import CronJob, CronRun, Escalation
-from coreman.core.db.models.storage import StoredObject
+from coreman.core.db.models.storage import StoredObject, WorkspaceArchive
 from coreman.core.db.models.wecom_bots import WECOM_PROVISION_STATUSES, WecomBotProvision
 from coreman.core.db.models.wecom_personal import (
     WECOM_BINDING_STATUSES,
@@ -176,6 +179,7 @@ from coreman.core.db.models.wecom_personal import (
     WecomPersonalBinding,
     WecomPersonalGrant,
 )
+from coreman.core.db.models.workspaces import WorkspaceCopy, WorkspaceUsage
 
 from .feishu import FeishuDelivery, FeishuSentMessage
 from .pricing import ModelPrice
@@ -212,8 +216,13 @@ __all__ = [
     "BotSkill",
     "GlobalSkill",
     "SkillApproval",
+    "SkillMcpPool",
+    "SkillMcpAccount",
     "Memory",
     "StoredObject",
+    "WorkspaceArchive",
+    "WorkspaceCopy",
+    "WorkspaceUsage",
     "CronJob",
     "CronRun",
     "Escalation",
@@ -282,6 +291,7 @@ __all__ = [
     "ProcessInstance",
     "RelayServer",
     "RuntimeAccount",
+    "RuntimeAccountReading",
     "RuntimeNodeLink",
     "AutoSwitchEvent",
     "AUTO_SWITCH_OUTCOMES",
@@ -328,12 +338,16 @@ from coreman.core.db.models.personal_credentials import (
     PersonalCredential,
 )
 from coreman.core.db.models.work_tasks import (
+    REPO_GATE_KINDS,
     WORK_TASK_OPEN,
     WORK_TASK_PRIORITIES,
     WORK_TASK_STATUSES,
+    GithubWebhookEvent,
+    RepoGate,
     WorkTask,
     WorkTaskAttachment,
     WorkTaskEvent,
+    WorkTaskFeishuGrant,
     WorkTaskMessage,
     WorkTaskRun,
     WorkTaskWatcher,
@@ -357,6 +371,10 @@ __all__ += [
     "WorkTaskWatcher",
     "WorkTaskAttachment",
     "WorkTaskMessage",
+    "GithubWebhookEvent",
+    "REPO_GATE_KINDS",
+    "RepoGate",
+    "WorkTaskFeishuGrant",
 ]
 
 __all__ += [

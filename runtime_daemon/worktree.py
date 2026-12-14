@@ -4,8 +4,24 @@ worktree 放在工作目录下的 `.coreman-worktrees/<会话 id>`，分支 `cor
 路径由会话 id 定死：Claude 的续聊记录按目录存，同一会话换了目录就续不上。
 `.coreman-` 前缀的目录文件管理看不到、换机复制也不带（worktree 元数据里是绝对路径）。
 
-定期刷新：拉取远端、主检出干净且停在默认分支时快进；只清理分支已合进主干、没有未提交改动、
-闲置超过 IDLE_SECONDS 的 worktree，连分支一起删。没合并的一律留着，由人定期审查要不要保留。
+定期刷新：拉取远端、主检出干净且停在默认分支时快进；清理闲置超过 IDLE_SECONDS 的已合并 worktree，
+连分支一起删（认位置不认分支名：Agent 把分支改成 `fix/…` 的也清，见 prune）。
+闲置按最近一次使用算（mark_used，每轮对话记一次，记在 worktree 的元数据目录里随
+`.git` 走）：目录的修改时间每换一次机就被刷新，频繁换机的员工永远到不了闲置时间。
+「已合并」认三种：分支提交都在主干里（普通合并、快进）；把分支合进主干什么都不变
+（squash / rebase 合并后内容已在主干）；推送过、远端分支已被删（PR 合并或关闭后 GitHub 删的，
+提交还在 PR 的引用里）。有已跟踪文件改动的不删；只多了未跟踪文件的，文件先挪进
+`.coreman-worktrees/.trash/`（留 TRASH_SECONDS）再删。没合并的一律留着，由人定期审查要不要保留。
+闲置超过 CLEAN_SECONDS 还留着的 worktree 删掉被忽略的目录（依赖、构建产物），下次用时重新生成。
+换机增量同步会删掉源节点上已删的 worktree 的 `.git` 和源码，但不碰依赖目录和 `.env`，
+剩下没有 `.git` 的残留目录闲置超过 CLEAN_SECONDS 就整个删掉（drop_orphans）。
+员工换走后留在本节点的旧目录只做后两步（clean_idle）。
+
+换机导出前，每个 worktree 里没提交的内容存成主仓库里 UNCOMMITTED_REF/<会话> 这个提交
+（save_uncommitted），随 .git 走：整包复制不带 worktree 目录，增量同步也可能退回整包复制。到了这边
+下次用到时放回工作树（restore_uncommitted）。增量同步时干净的 worktree 只带 `.git`（见
+Workspace.worktree_skips），两端都能放回存下的内容时有改动的也一样；元数据目录里留 REBUILD_MARK，
+到了这边下次用到时按 HEAD 检出回来（restore_skipped）。
 
 多仓库工作区：工作目录本身不是仓库，几个仓库放在子目录里（例如 `repos/<名字>`）。会话仍在工作
 目录里跑（续聊按目录），改哪个仓库就先用 `coreman-worktree <仓库目录>` 给本会话在那个仓库下建
@@ -20,22 +36,50 @@ import fcntl
 import logging
 import os
 import re
+import shutil
 import sys
+import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 
 from .agent import OperationError, run_command
-from .workspace import WORKTREES_DEPTH, git_exclude_file, replace_file
+from .workspace import (
+    REBUILD_MARK,
+    USED_MARK,
+    WORKTREES_DEPTH,
+    git_exclude_file,
+    replace_file,
+    secret_name,
+)
 
 LOG = logging.getLogger("coreman-runtime")
 
 DIRECTORY = ".coreman-worktrees"
 BRANCH_PREFIX = "coreman/session-"
-# 还没有提交的新分支也算「已合并」：闲置一周才删，免得删掉正在用的会话。
-IDLE_SECONDS = 7 * 24 * 3600
+# 已合并的闲置这么久就删。还没有提交的新分支也算「已合并」：删了下一轮按同一路径从主干重建，
+# 续聊不受影响。
+IDLE_SECONDS = 24 * 3600
+# 闲置这么久删掉被忽略的目录（node_modules、.next、dist 等），worktree 本身留着。
+CLEAN_SECONDS = 24 * 3600
+# 被忽略的目录里这些不删：Agent 的本地配置，不是构建产物。
+CLEAN_KEEP = (".claude", ".agents", ".codex", ".cursor", ".idea", ".vscode")
+# 删已合并 worktree 前挪走的未跟踪文件放在这里，留 30 天；超过 TRASH_LIMIT 的不挪，worktree 留着。
+TRASH = ".trash"
+TRASH_SECONDS = 30 * 24 * 3600
+TRASH_LIMIT = 100 * 1024 * 1024
 # 没有提交进仓库的技能与项目 MCP 配置只在主检出里：链接进 worktree，并列入本地排除免得误提交。
 SHARED = (".mcp.json", ".agents/skills", ".claude/skills")
+# 换机时会话 worktree 里没提交的内容存成这个前缀下的提交（save_uncommitted），随主仓库 .git 走。
+UNCOMMITTED_REF = "refs/coreman/uncommitted"
+# 一个 worktree 的未跟踪文件合计超过这么多就不存：换机失败，请员工先提交或清理。
+UNCOMMITTED_LIMIT = 2 * 1024**3
+UNCOMMITTED_IDENTITY = {
+    "GIT_AUTHOR_NAME": "CoreMan",
+    "GIT_AUTHOR_EMAIL": "coreman@localhost",
+    "GIT_COMMITTER_NAME": "CoreMan",
+    "GIT_COMMITTER_EMAIL": "coreman@localhost",
+}
 SESSION = re.compile(r"[A-Za-z0-9_-]{1,200}")
 # 开发模式这一轮的会话 id：守护进程放进对话进程的环境变量，coreman-worktree 靠它找 worktree。
 SESSION_ENV = "COREMAN_WORKTREE_SESSION"
@@ -48,10 +92,11 @@ def is_repo(directory: Path) -> bool:
     return gitdir.is_dir() and not gitdir.is_symlink()
 
 
-def git(directory: Path, *args: str, timeout: int = 120) -> str:
-    env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    return run_command(["git", *args], directory, timeout, env_override=env).strip()
+def git(directory: Path, *args: str, timeout: int = 120, env: dict[str, str] | None = None) -> str:
+    environment = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+    environment["GIT_TERMINAL_PROMPT"] = "0"
+    environment.update(env or {})
+    return run_command(["git", *args], directory, timeout, env_override=environment).strip()
 
 
 def succeeds(directory: Path, *args: str) -> bool:
@@ -136,11 +181,60 @@ def ensure(repo: Path, session_id: str) -> Path:
                 # 这一轮直接在工作目录里跑，等有了提交再按会话分开。
                 LOG.warning("worktree skipped: repository has no commits yet")
                 return repo
+            restore_uncommitted(repo, tree)
+    else:
+        with locked(repo):
+            restore_skipped(tree)
+            restore_uncommitted(repo, tree)
     # 每轮都补：worktree 建好之后才在主检出装的技能也要看得到。
     link_shared(repo, tree)
     # 记下最近一次使用，定期清理按它判断闲置。
-    os.utime(tree)
+    mark_used(tree)
     return tree
+
+
+def mark_used(tree: Path, when: float | None = None) -> None:
+    """记下 worktree 最近一次使用：目录的修改时间之外，在元数据目录里留 USED_MARK（内容是时间戳）。
+
+    换机同步会把目录的修改时间刷新成落位的时刻（文件重新写、`.git` 改写成新路径），记号随主仓库的
+    `.git` 原样带走，闲置时间不因换机清零。记号写不了（元数据目录不在）时只改目录时间。"""
+    when = time.time() if when is None else when
+    os.utime(tree, (when, when))
+    admin = admin_dir(tree)
+    if admin is None or admin.is_symlink() or not admin.is_dir():
+        return
+    try:
+        mark = admin / USED_MARK
+        if mark.is_symlink():
+            mark.unlink()
+        replace_file(mark, f"{int(when)}\n".encode())
+    except OSError:
+        pass
+
+
+def last_used(tree: Path) -> float:
+    """worktree 最近一次使用的时间：有记号按记号，没有（升级前建的）按目录的修改时间。"""
+    admin = admin_dir(tree)
+    if admin is not None:
+        mark = admin / USED_MARK
+        try:
+            if mark.is_file() and not mark.is_symlink():
+                return float(int(mark.read_text(errors="replace")[:32].strip()))
+        except (OSError, ValueError):
+            pass
+    return tree.stat().st_mtime
+
+
+def adopt(tree: Path) -> None:
+    """升级前建的 worktree 没有记号：第一次见到时按目录当前的修改时间补上，此后换机不再把它的
+    闲置时间清零。"""
+    admin = admin_dir(tree)
+    if admin is None or admin.is_symlink() or not admin.is_dir():
+        return
+    mark = admin / USED_MARK
+    if not mark.is_file() and not mark.is_symlink():
+        stamp = tree.stat()
+        mark_used(tree, stamp.st_mtime)
 
 
 def create(repo: Path, tree: Path, branch: str) -> bool:
@@ -150,7 +244,15 @@ def create(repo: Path, tree: Path, branch: str) -> bool:
     if tree.exists() and any(tree.iterdir()):
         raise OperationError("会话 worktree 目录已存在且不是 worktree")
     if succeeds(repo, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"):
-        git(repo, "worktree", "add", "--", str(tree), branch)
+        if f"branch refs/heads/{branch}" in git(repo, "worktree", "list", "--porcelain").split(
+            "\n"
+        ):
+            # 分支被别的 worktree 检出着（另一个会话接着这条分支在做）：同一分支不能检出两处，
+            # 停在分支当前提交上建，这一轮照常能跑，提交后推回这条分支。
+            LOG.warning("worktree branch is checked out elsewhere: detached at its tip")
+            git(repo, "worktree", "add", "--detach", "--", str(tree), branch)
+        else:
+            git(repo, "worktree", "add", "--", str(tree), branch)
         return True
     base = fetch(repo)
     if base:
@@ -205,20 +307,329 @@ def refresh(repo: Path, now: float | None = None) -> None:
             if not git(repo, "status", "--porcelain"):
                 git(repo, "merge", "--ff-only", f"origin/{base}")
         for tree in sorted((repo / DIRECTORY).iterdir()):
-            if (tree / ".git").is_file() and now - tree.stat().st_mtime > IDLE_SECONDS:
-                prune(repo, tree, base)
+            if tree.is_symlink() or not (tree / ".git").is_file():
+                continue
+            try:
+                adopt(tree)
+                idle = now - last_used(tree)
+                if idle > IDLE_SECONDS and prune(repo, tree, base, now):
+                    continue
+                if idle > CLEAN_SECONDS:
+                    clean_ignored(tree)
+            except (OperationError, OSError) as exc:
+                # 一个 worktree 处理失败不影响别的。
+                LOG.warning("worktree cleanup failed: %s", str(exc)[:200])
+        drop_orphans(repo / DIRECTORY, now)
         git(repo, "worktree", "prune")
+        purge_trash(repo / DIRECTORY / TRASH, now)
 
 
-def prune(repo: Path, tree: Path, base: str | None) -> None:
+def clean_idle(root: Path, now: float | None = None) -> None:
+    """换走的员工留在本节点的旧目录：再换回来时整个目录是增量同步的基准，所以不拉取、不删
+    worktree，只删闲置超过 CLEAN_SECONDS 的 worktree 里被忽略的目录（依赖、构建产物），和同样闲置的
+    残留目录（drop_orphans）。"""
+    now = time.time() if now is None else now
+    for repo in [root] if is_repo(root) else nested_repos(root):
+        folder = repo / DIRECTORY
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        drop_orphans(folder, now)
+        for tree in sorted(folder.iterdir()):
+            if tree.is_symlink() or not (tree / ".git").is_file():
+                continue
+            try:
+                if now - last_used(tree) > CLEAN_SECONDS:
+                    clean_ignored(tree)
+            except (OperationError, OSError) as exc:
+                LOG.warning("stale worktree cleanup failed: %s", str(exc)[:200])
+
+
+def drop_orphans(folder: Path, now: float) -> None:
+    """worktree 目录下没有 `.git` 的残留目录：源节点上合并删掉的 worktree，换机增量同步删了它的
+    `.git` 和源码，却按设计不碰依赖目录和 `.env`，剩下的再没人认领（刷新、清理都只看有 `.git` 的）。
+    闲置超过 CLEAN_SECONDS 的整个删掉；`.` 开头的（回收站）和链接不动，刚建的按闲置时间躲开。"""
+    try:
+        entries = sorted(folder.iterdir())
+    except OSError:
+        return
+    removed = 0
+    for entry in entries:
+        if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            if os.path.lexists(entry / ".git") or now - entry.stat().st_mtime <= CLEAN_SECONDS:
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry, ignore_errors=True)
+        removed += 1
+    if removed:
+        LOG.info("removed %d orphaned worktree directories", removed)
+
+
+def admin_dir(tree: Path) -> Path | None:
+    """worktree 的元数据目录（`.git` 文件里 gitdir: 指的那个）；读不出来返回 None。"""
+    try:
+        text = (tree / ".git").read_text(errors="replace")[:4096].strip()
+    except OSError:
+        return None
+    if not text.startswith("gitdir:"):
+        return None
+    path = Path(text[len("gitdir:") :].strip())
+    return path if path.is_absolute() else tree / path
+
+
+def restore_skipped(tree: Path) -> None:
+    """换机时这个 worktree 是干净的、只带了 `.git`：已跟踪文件按 HEAD 检出回来，标记删掉。
+
+    只在标记记的提交就是 HEAD、而且相对 HEAD 只有删除（文件没带过来）时检出；源节点上留下的
+    标记（文件都在）直接删掉，不碰工作树。有改动、改动存成了提交的 worktree（save_uncommitted），
+    标记第二行记着那个提交：工作树内容就是它（源节点上，改动里只有删除也一样）时也不碰。"""
+    admin = admin_dir(tree)
+    mark = admin / REBUILD_MARK if admin else None
+    if mark is None or not mark.is_file() or mark.is_symlink():
+        return
+    try:
+        recorded = mark.read_text(errors="replace")[:100].split()
+        if (
+            recorded
+            and recorded[0] == git(tree, "rev-parse", "HEAD")
+            and not succeeds(tree, "diff", "--quiet", "HEAD")
+            and succeeds(tree, "diff", "--quiet", "--diff-filter=d", "HEAD")
+            and not (
+                len(recorded) > 1
+                and state_tree(tree) == git(tree, "rev-parse", f"{recorded[1]}^{{tree}}")
+            )
+        ):
+            git(tree, "reset", "--hard", "--quiet", "HEAD", timeout=600)
+    finally:
+        mark.unlink(missing_ok=True)
+
+
+def state_tree(tree: Path) -> str:
+    """worktree 当前内容对应的 Git 目录树：HEAD 加上已跟踪文件的改动与删除、没被忽略的未跟踪文件
+    （凭据名的不算，它们本来就不随换机走）。用临时暂存区算，不碰这个 worktree 自己的暂存区。"""
+    untracked = [
+        name
+        for name in git(tree, "ls-files", "-z", "--others", "--exclude-standard").split("\0")
+        if name and not secret_name(name)
+    ]
+    size = 0
+    for name in untracked:
+        path = tree / name
+        if path.is_file() and not path.is_symlink():
+            size += path.stat().st_size
+    if size > UNCOMMITTED_LIMIT:
+        raise OperationError("未跟踪文件合计超过上限")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": str(Path(tmp) / "index")}
+        git(tree, "read-tree", "HEAD", env=env)
+        git(tree, "add", "--update", "--", ".", env=env, timeout=600)
+        if untracked:
+            listing = Path(tmp) / "untracked"
+            listing.write_bytes(b"\0".join(name.encode() for name in untracked))
+            git(
+                tree,
+                "add",
+                f"--pathspec-from-file={listing}",
+                "--pathspec-file-nul",
+                env=env,
+                timeout=600,
+            )
+        return git(tree, "write-tree", env=env)
+
+
+def save_uncommitted(repo: Path, tree: Path) -> bool:
+    """换机导出前：把 worktree 里没提交的内容存成 `UNCOMMITTED_REF/<会话>` 这个提交（父提交是
+    HEAD），随主仓库的 .git 去目标节点，那边 restore_uncommitted 放回来。干净的什么都不做：
+    以前存下、还没放回去的引用照样留着随迁。
+    返回存了没有；存不下抛 OperationError（调用方让这次换机失败，不能悄悄丢掉改动）。"""
+    ref = f"{UNCOMMITTED_REF}/{tree.name}"
+    status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+    if not status.strip("\0"):
+        return False
+    head = git(tree, "rev-parse", "--verify", "HEAD^{commit}")
+    state = state_tree(tree)
+    if succeeds(repo, "rev-parse", "--verify", "--quiet", ref) and (
+        git(repo, "rev-parse", f"{ref}^{{tree}}"),
+        git(repo, "rev-parse", f"{ref}^"),
+    ) == (state, head):
+        # 和上一遍存的一样（增量同步的两遍、重试）：不再造一个新提交。
+        return True
+    commit = git(
+        repo,
+        "commit-tree",
+        "--no-gpg-sign",
+        state,
+        "-p",
+        head,
+        "-m",
+        f"coreman: uncommitted changes of worktree {tree.name}",
+        env=UNCOMMITTED_IDENTITY,
+    )
+    git(repo, "update-ref", ref, commit)
+    return True
+
+
+def restore_uncommitted(repo: Path, tree: Path) -> None:
+    """换机过来的会话 worktree：把源节点存下的未提交内容（save_uncommitted）放回工作树，暂存区
+    仍是 HEAD，然后删掉引用。
+
+    工作树已经和存下的一样（增量同步整个带过来了、或就是存下它的那台节点）只删引用；HEAD 不是
+    存下时的父提交、或工作树另有改动时不动，引用留着，内容还能手动找回。"""
+    ref = f"{UNCOMMITTED_REF}/{tree.name}"
+    try:
+        if not succeeds(repo, "rev-parse", "--verify", "--quiet", ref):
+            return
+        saved = git(repo, "rev-parse", "--verify", f"{ref}^{{commit}}")
+        if state_tree(tree) == git(repo, "rev-parse", f"{saved}^{{tree}}"):
+            git(repo, "update-ref", "-d", ref, saved)
+            return
+        parent = git(repo, "rev-parse", f"{saved}^")
+        status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+        if parent != git(tree, "rev-parse", "HEAD") or status.strip("\0"):
+            LOG.warning("uncommitted changes from the previous node left at %s", ref)
+            return
+        git(tree, "checkout", saved, "--", ".", timeout=600)
+        removed = git(
+            tree, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=D", parent, saved
+        )
+        for name in removed.split("\0"):
+            if name:
+                (tree / name).unlink(missing_ok=True)
+        git(tree, "reset", "--quiet")
+        git(repo, "update-ref", "-d", ref, saved)
+        LOG.info("restored uncommitted changes carried from the previous node")
+    except (OperationError, OSError) as exc:
+        LOG.warning("uncommitted changes not restored, kept at %s: %s", ref, str(exc)[:200])
+
+
+def restore_dropped(tree: Path) -> None:
+    """早先的换机不带凭据名的文件，连被 Git 跟踪的（`.env.example` 等）也落下了：worktree 里从此
+    一直有一条「已删除」的改动，合并了也删不掉，每次换机还因为不干净而整个带走。工作树里缺的、
+    凭据名的已跟踪文件按暂存区放回来；别的改动不碰。"""
+    deleted = git(tree, "ls-files", "-z", "--deleted")
+    names = [name for name in deleted.split("\0") if name and secret_name(name)]
+    for start in range(0, len(names), 100):
+        git(tree, "checkout", "--", *names[start : start + 100])
+    if names:
+        LOG.info("restored %d tracked files dropped by an earlier switch", len(names))
+
+
+def merged(repo: Path, branch: str, base: str) -> bool:
+    main = f"origin/{base}"
+    if succeeds(repo, "merge-base", "--is-ancestor", branch, main):
+        return True
+    # squash / rebase 合并：把分支合进主干，结果和主干一样（改动都已在主干里）。
+    # merge-tree --write-tree 要 Git 2.38+，旧版本这一条不成立，退到下一条。
+    try:
+        if git(repo, "merge-tree", "--write-tree", main, branch).splitlines()[0] == git(
+            repo, "rev-parse", f"{main}^{{tree}}"
+        ):
+            return True
+    except (OperationError, IndexError):
+        pass
+    # 推送过、远端分支已经没了（fetch --prune 之后跟踪状态是 [gone]）。
+    track = git(repo, "for-each-ref", "--format=%(upstream:track)", f"refs/heads/{branch}")
+    return track == "[gone]"
+
+
+def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
+    """已合并就删（返回 True）；没合并、有已跟踪文件改动、或未跟踪文件太多时留着。
+
+    认位置不认分支名：这个目录下的 worktree 都是平台按会话建的，Agent 把分支改了名或另起了分支
+    （`fix/…`、`feat/…`）的一样清。停在默认分支上的、没有分支（游离 HEAD）的不动。平台起的会话
+    分支随 worktree 删；别的分支名只在提交都在主干里时删（丢不了东西），否则留在主仓库里。"""
+    restore_skipped(tree)
+    restore_uncommitted(repo, tree)
+    restore_dropped(tree)
     branch = git(tree, "branch", "--show-current")
-    if not base or not branch.startswith(BRANCH_PREFIX) or git(tree, "status", "--porcelain"):
-        return
-    # 只认分支提交都已在远端主干里（普通合并或快进）；squash / rebase 合并认不出来，留给人处理。
-    if not succeeds(repo, "merge-base", "--is-ancestor", branch, f"origin/{base}"):
-        return
+    if not base or not branch or branch == base or not merged(repo, branch, base):
+        return False
+    status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
+    entries = [e for e in status.split("\0") if e]
+    if any(not e.startswith("?? ") for e in entries):
+        return False
+    untracked = [e[3:] for e in entries]
+    if untracked and not stash_untracked(repo, tree, untracked, now):
+        return False
     git(repo, "worktree", "remove", "--", str(tree))
-    git(repo, "branch", "-D", branch)
+    if branch.startswith(BRANCH_PREFIX):
+        git(repo, "branch", "-D", branch)
+        return True
+    # 另起分支后剩下的会话分支同样处理：下次这个会话再来，从最新主干重建，不停在旧提交上。
+    for name in (branch, BRANCH_PREFIX + tree.name):
+        if succeeds(repo, "merge-base", "--is-ancestor", f"refs/heads/{name}", f"origin/{base}"):
+            succeeds(repo, "branch", "-D", name)
+    return True
+
+
+def size_of(path: Path, limit: int) -> int:
+    """path 占多少字节（不跟随链接）；超过 limit 就提前返回。"""
+    if path.is_symlink() or not path.is_dir():
+        return path.lstat().st_size
+    total = 0
+    for parent, _, files in os.walk(path):
+        for name in files:
+            total += os.lstat(os.path.join(parent, name)).st_size
+            if total > limit:
+                return total
+    return total
+
+
+def stash_untracked(repo: Path, tree: Path, names: list[str], now: float) -> bool:
+    """已合并的 worktree 里剩下的未跟踪文件挪进回收站；太大时不挪，返回 False。"""
+    total = 0
+    for name in names:
+        total += size_of(tree / name.rstrip("/"), TRASH_LIMIT)
+        if total > TRASH_LIMIT:
+            return False
+    stamp = time.strftime("%Y%m%d%H%M%S", time.gmtime(now))
+    target = repo / DIRECTORY / TRASH / f"{tree.name}-{stamp}"
+    for name in names:
+        source = tree / name.rstrip("/")
+        dest = target / name.rstrip("/")
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(source, dest)
+    LOG.info("moved %d untracked entries of a merged worktree to trash", len(names))
+    return True
+
+
+def purge_trash(trash: Path, now: float) -> None:
+    if trash.is_symlink() or not trash.is_dir():
+        return
+    for entry in trash.iterdir():
+        if not entry.is_symlink() and entry.is_dir():
+            if now - entry.stat().st_mtime > TRASH_SECONDS:
+                shutil.rmtree(entry, ignore_errors=True)
+
+
+def clean_ignored(tree: Path) -> None:
+    """删掉闲置 worktree 里被忽略的目录（依赖、构建产物）；被忽略的单个文件和 Agent 配置目录不动。
+    删完还原 worktree 目录的修改时间：没有使用记号的按它算闲置，免得清理本身把计时清零。"""
+    listing = git(
+        tree, "ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"
+    )
+    targets = []
+    for name in listing.split("\0"):
+        if not name.endswith("/"):
+            continue
+        relative = name.rstrip("/")
+        parts = Path(relative).parts
+        if not parts or parts[0] in CLEAN_KEEP or any(p.startswith(".env") for p in parts):
+            continue
+        if relative in SHARED:
+            continue
+        path = tree / relative
+        if path.is_dir() and not path.is_symlink():
+            targets.append(path)
+    if not targets:
+        return
+    stamp = tree.stat()
+    for path in targets:
+        shutil.rmtree(path, ignore_errors=True)
+    os.utime(tree, (stamp.st_atime, stamp.st_mtime))
+    LOG.info("removed %d ignored directories from an idle worktree", len(targets))
 
 
 def main(argv: list[str] | None = None) -> int:

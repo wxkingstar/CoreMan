@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
-from collections.abc import Awaitable, Callable, Coroutine
+from collections.abc import Coroutine
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -118,18 +118,16 @@ class AssistantInbound:
         instance_id: str,
         generation: int,
         cipher: Cipher,
-        fence: Callable[[], Awaitable[None]],
     ) -> None:
         self.factory, self.client = factory, client
         # app 是 platform_apps.id；feishu_app_id 是飞书的 App ID（事件头里的 app_id）。
         self.app, self.feishu_app_id = app, feishu_app_id
         self.instance_id, self.generation = instance_id, generation
         self.cipher = cipher
-        self._fence = fence
         self._tasks: set[asyncio.Task[None]] = set()
 
     async def accept(self, raw: dict[str, Any]) -> Outcome | None:
-        await self._fence()
+        # 不查应用租约围栏：落库按消息 id 去重，交接时新旧两条连接谁收到都一样（见 child.accept）。
         found = triage(raw, app_id=self.feishu_app_id)
         if found.kind == "ignore":
             if found.reason:

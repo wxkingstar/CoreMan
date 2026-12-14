@@ -205,6 +205,17 @@ async def tick(session: AsyncSession, now: datetime) -> None:
         found = await session.scalar(select(AutoSwitchEvent.id).where(condition).limit(1))
         seen.add(key)
         await observe(session, key, found is not None, message_key, now)
+    # 工作目录：有员工的目录超过了换机上限（额度用完时换不动）、有节点的盘快满了。按节点最近
+    # 一次上报的占用判断，清理之后的下一次上报自动恢复。
+    from coreman.core.bots import workspace_usage
+
+    alarms = await workspace_usage.alarms(session)
+    for key, message_key, active in (
+        ("workspace:oversize", "alert_workspace_oversize", alarms["oversize"]),
+        ("workspace:disk", "alert_workspace_disk", alarms["low_disk"]),
+    ):
+        seen.add(key)
+        await observe(session, key, active, message_key, now)
     for identity, state in await session.execute(
         select(RelayServer.id, RelayServer.health_status).where(RelayServer.is_active)
     ):

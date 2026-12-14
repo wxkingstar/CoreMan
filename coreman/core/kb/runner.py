@@ -18,7 +18,7 @@ import contextlib
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -72,6 +72,8 @@ PURGE_RETRY = "retry"
 # 上一次整理回合处理的是哪些问题、试过几次：同一批问题修不好就不再每晚重试。
 TIDY_KEY = "knowledge.tidy"
 TIDY_TRIES = 2
+# 各员工上次复核时架构现状文档的哈希：文档变了才复核。
+RECHECK_KEY = "knowledge.arch_recheck"
 LINT_KEPT = 50
 # 整理回合修得了的问题；长期没更新的页只报告。
 TIDY_KINDS = frozenset({"routes_too_long", "page_too_long", "broken_link", "orphan"})
@@ -248,6 +250,7 @@ async def collect(
     for part in parts:
         out.units.extend(part.units)
         out.more = out.more or part.more
+        out.arch_docs.update(part.arch_docs)
         for name, count in part.notes.items():
             out.note(name, count)
     return out
@@ -330,6 +333,19 @@ class _Run:
         self.more = False
         self.stopped: str | None = None
         self.started = time.monotonic()
+        # 各阶段累计耗时（秒）：读材料、清除、抽取、编译、整理；编译一次运行里可能跑两段。
+        self.timings: dict[str, float] = {}
+        # 这次按架构现状文档复核过 Wiki 的员工标识。
+        self.rechecked: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def timed(self, phase: str) -> AsyncIterator[None]:
+        start = time.monotonic()
+        try:
+            yield
+        finally:
+            spent = self.timings.get(phase, 0.0) + time.monotonic() - start
+            self.timings[phase] = round(spent, 1)
 
     def out_of_time(self) -> bool:
         return time.monotonic() - self.started > MAX_RUN_SECONDS
@@ -521,7 +537,7 @@ async def _cleanup(
             ).scalars()
         )
     tree = await wiki.read_tree(backend.relay, bot)
-    left = sorted(wiki.cited(tree) & purged)
+    left = sorted(wiki.still_cited(tree) & purged)
     for _ in range(1 + wiki.MAX_FIXES):
         if not left:
             break
@@ -547,7 +563,7 @@ async def _cleanup(
         state.hits.extend(
             {"path": h.path, "line": h.line, "rule": h.rule} for h in wiki.check(tree, after)
         )
-        remaining = sorted(wiki.cited(after) & purged)
+        remaining = sorted(wiki.still_cited(after) & purged)
         state.purged += len(left) - len(remaining)
         tree, left = after, remaining
     if left:
@@ -568,7 +584,7 @@ async def _cleanup(
                 )
             ).scalars()
         )
-    if not late & wiki.cited(tree):
+    if not late & wiki.still_cited(tree):
         await store.set(PURGE_KEY, False)
     return backend
 
@@ -601,6 +617,60 @@ async def _stale(
                 wiki.Problem("stale", path, f"引用的条目最近一次编入是 {max(times):%Y-%m-%d}")
             )
     return out
+
+
+async def _recheck(
+    factory: async_sessionmaker[AsyncSession],
+    store: SettingsStore,
+    bot: Bot,
+    backend: rounds.Backend,
+    quota: dict[str, Any],
+    docs: Mapping[str, tuple[str, str]],
+    today: str,
+    state: _Run,
+) -> rounds.Backend:
+    """架构现状文档变了的员工，按文档复核 Wiki 里它负责的系统页。
+
+    抽取只把文档里新增、改动的段并进 Wiki；文档没写到的旧说法（比如群聊里「要做」被写成了现状）
+    不会因此改正，所以文档一变就整体对照一次。一次最多复核几个员工，其余的下次接着做。
+    """
+    seen = await store.get(RECHECK_KEY)
+    seen = dict(seen) if isinstance(seen, dict) else {}
+    # 从没复核过的员工排在前面，规则改版后要重做的排在后面。
+    for key in sorted(docs, key=lambda k: (k in seen, k)):
+        name, doc = docs[key]
+        mark = sources.digest(f"{wiki.RECHECK_RULES}\n{doc}")
+        if seen.get(key) == mark:
+            continue
+        if len(state.rechecked) >= wiki.RECHECK_PER_RUN or state.out_of_time():
+            break
+        picked, reason = await _repick(factory, bot, quota, state.now())
+        if picked is None:
+            state.more, state.stopped = True, reason
+            break
+        backend = picked
+        before = await wiki.read_tree(backend.relay, bot)
+        output = await _round(
+            backend,
+            system_prompt=wiki.RECHECK_PROMPT,
+            content=wiki.recheck_content(name, doc, today),
+            working_dir=bot.working_dir,
+            max_turns=wiki.RECHECK_MAX_TURNS,
+            limit_seconds=wiki.RECHECK_TIMEOUT_SECONDS,
+            factory=factory,
+        )
+        if text := wiki.summary(output):
+            state.summaries.append(f"按「{name}」的架构现状复核：{text}")
+        after = await wiki.read_tree(backend.relay, bot)
+        # 复核只该改写和加标记：有条目编号不见了，或带进了不该有的内容，都要人看。
+        state.lost.extend(sorted(wiki.cited(before) - wiki.cited(after)))
+        state.hits.extend(
+            {"path": h.path, "line": h.line, "rule": h.rule} for h in wiki.check(before, after)
+        )
+        state.rechecked.append(key)
+        seen[key] = mark
+        await store.set(RECHECK_KEY, seen)
+    return backend
 
 
 async def _tidy(
@@ -641,7 +711,7 @@ async def _tidy(
             )
             after = await wiki.read_tree(backend.relay, bot)
             # 整理只该动结构：有条目编号不见了，或带进了不该有的内容，都要人看。
-            state.lost = sorted(wiki.cited(tree) - wiki.cited(after))
+            state.lost.extend(sorted(wiki.cited(tree) - wiki.cited(after)))
             state.hits.extend(
                 {"path": h.path, "line": h.line, "rule": h.rule} for h in wiki.check(tree, after)
             )
@@ -763,8 +833,12 @@ async def _finish(
         lost=state.lost[:50],
         lint=[{"kind": p.kind, "path": p.path, "detail": p.detail} for p in state.lint[:LINT_KEPT]],
         summary="\n\n".join(state.summaries)[: wiki.SUMMARY_CHARS],
+        timings=dict(state.timings),
+        rechecked=state.rechecked,
     )
     kept = (
+        "timings",
+        "rechecked",
         "sources",
         "notes",
         "dropped_reasons",
@@ -877,6 +951,7 @@ async def run(
             return report
     purge_sessions = backend is not None and await rounds.can_purge(backend.relay)
     cursor = {source: {} for source in sources.SOURCES} if cold_start else await cursors(store)
+    collect_started = time.monotonic()
     found = await collect(
         factory,
         bot,
@@ -902,32 +977,43 @@ async def run(
     run_id = await _start(factory, bot, report["mode"], backend, why)
     state = _Run(now)
     state.purge_sessions = purge_sessions
+    state.timings["collect"] = round(time.monotonic() - collect_started, 1)
     status: str = "ok"
     error: str | None = None
     crash: Exception | None = None
     day = today.isoformat()
     try:
         async with _alive(factory, run_id):
-            backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
+            async with state.timed("cleanup"):
+                backend = await _cleanup(factory, store, bot, backend, config.quota, day, state)
             if state.stopped is None:
-                backend = await _compile(factory, bot, backend, config.quota, day, state)
-            if state.stopped is None and not state.more:
-                backend = await _extract(
-                    factory,
-                    store,
-                    bot,
-                    backend,
-                    found.units,
-                    cursor,
-                    config.quota,
-                    run_id,
-                    cap,
-                    state,
-                )
-                if state.stopped is None:
+                async with state.timed("compile"):
                     backend = await _compile(factory, bot, backend, config.quota, day, state)
+            if state.stopped is None and not state.more:
+                async with state.timed("extract"):
+                    backend = await _extract(
+                        factory,
+                        store,
+                        bot,
+                        backend,
+                        found.units,
+                        cursor,
+                        config.quota,
+                        run_id,
+                        cap,
+                        state,
+                    )
+                if state.stopped is None:
+                    async with state.timed("compile"):
+                        backend = await _compile(factory, bot, backend, config.quota, day, state)
+            if found.arch_docs and state.stopped is None and not state.out_of_time():
+                async with state.timed("recheck"):
+                    backend = await _recheck(
+                        factory, store, bot, backend, config.quota, found.arch_docs, day, state
+                    )
             if state.stopped is None and not state.out_of_time():
-                backend = await _tidy(factory, store, bot, backend, config.quota, state)
+                async with state.timed("tidy"):
+                    backend = await _tidy(factory, store, bot, backend, config.quota, state)
     except (rounds.RoundError, AgentError, rules_backup.BackupError) as exc:
         status, error = "failed", _failure(exc)
         state.more = True

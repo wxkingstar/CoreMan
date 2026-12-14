@@ -3,9 +3,14 @@
 人在哪个提交上点的「同意合并」就只认哪个提交。
 
 - 问（`ask_human` 带 `pr_url`、`preview_url`、`report_url`、`report_commit`）：PR 已合并或
-  已关闭的不能问；报告不是 PR 当前提交的也不能问（要评审员按当前提交重出）；选项由平台定。
-- 记「批准合并」（`record_stage merge_approved`）：拍板人必须在这样一张卡上点了同意，
-  卡上的 PR 就是这件事的 PR；平台读得到 PR 时，当前提交要和他确认时一样，有新提交要重新问。
+  已关闭的不能问；报告之后 PR 有实质改动的也不能问（要评审员只评审之后的改动、重出报告），
+  之后只同步了主干或只改了测试的照样能问，卡上写明报告基于哪个提交（见 `delta`）；选项由平台定。
+- 记「批准合并」（`record_stage merge_approved`，配了平台合并时由平台在点同意时记，见 `ship`）：
+  拍板人必须在这样一张卡上点了同意，卡上的 PR 就是这件事的 PR；平台读得到 PR 时，确认之后
+  有实质改动的新提交要重新问。
+- 轻量通道（`ask_human` 带 `pr_url` 和 `light=true`）：改文案、改几个字这类小改，平台从 GitHub
+  读 PR 的 diff 判定（见 `light_diff`），合格的不要分支测试环境和评审报告，卡上直接展示 diff，
+  技术负责人一人点同意就算验收和批准合并；确认之后 diff 变了要按新 diff 重新问。
 
 读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要这些链接。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
@@ -13,6 +18,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +33,7 @@ from coreman.core.logging import get_logger
 log = get_logger(__name__)
 
 APPROVE = {"key": "merge_ok", "label": "看过了，同意合并"}
+FULL_FLOW = {"key": "full_flow", "label": "改走完整流程"}
 # 与 pr_watch 同一个口径（不从那里导入：它依赖 delivery，会循环导入）。
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
@@ -40,6 +47,9 @@ class PullRequest:
     head: str
     state: str
     merged: bool
+    # 目标分支（默认分支）和合并后的提交：判断新提交有没有实质改动、合并结果交回时用。
+    base: str = ""
+    merge_commit: str = ""
 
 
 def token() -> str | None:
@@ -52,17 +62,15 @@ def token() -> str | None:
     return secret.get_secret_value() if secret else None
 
 
-async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullRequest | None:
-    """读 PR 的标题、当前提交和状态；没配令牌、读不到都返回 None。"""
-    match = PR_URL.match(url)
+async def _get(path: str, *, http: httpx.AsyncClient | None = None) -> Any:
+    """读 GitHub API；没配令牌、读不到都返回 None。"""
     secret = token()
-    if match is None or not secret:
+    if not secret:
         return None
-    owner, repo, number = match.groups()
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
     try:
         response = await client.get(
-            f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
+            f"https://api.github.com/repos/{path}",
             headers={
                 "Authorization": f"Bearer {secret}",
                 "Accept": "application/vnd.github+json",
@@ -78,13 +86,193 @@ async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullReques
     if response.status_code != 200:
         log.warning("merge_review_read_failed", status=response.status_code)
         return None
-    pr = response.json()
+    return response.json()
+
+
+async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullRequest | None:
+    """读 PR 的标题、当前提交和状态；没配令牌、读不到都返回 None。"""
+    match = PR_URL.match(url)
+    if match is None:
+        return None
+    owner, repo, number = match.groups()
+    pr = await _get(f"{owner}/{repo}/pulls/{number}", http=http)
+    if not isinstance(pr, dict):
+        return None
     return PullRequest(
         title=str(pr.get("title") or "")[:200],
         head=str((pr.get("head") or {}).get("sha") or ""),
         state=str(pr.get("state") or ""),
         merged=bool(pr.get("merged")),
+        base=str((pr.get("base") or {}).get("ref") or ""),
+        merge_commit=str(pr.get("merge_commit_sha") or "") if pr.get("merged") else "",
     )
+
+
+# ---- 报告之后的新提交要不要重新评审 ----------------------------------------------------------
+
+# 测试文件：测试目录、test_*.py、*_test.*、*.test.*、*.spec.*、conftest.py。
+TEST_PATH = re.compile(
+    r"(^|/)(tests?|__tests__|e2e|specs?|testdata|fixtures)/"
+    r"|(^|/)test_[^/]+$|_test\.[^/]+$|\.(test|spec)\.[^/]+$|(^|/)conftest\.py$"
+)
+# compare 接口一次最多列 300 个文件：列满了就看不全，按有实质改动算。
+FILES_MAX = 300
+HUNK = re.compile(r"^@@[^@]*@@.*$", re.MULTILINE)
+
+
+def is_test(path: str) -> bool:
+    return bool(TEST_PATH.search(path))
+
+
+@dataclass(frozen=True)
+class Delta:
+    """评审报告的提交到 PR 当前提交之间：`ok` 是报告还算不算数，`note` 写之后改了什么。"""
+
+    ok: bool
+    note: str
+    compare_url: str
+
+
+def compare_url(pr_url: str, base: str, head: str) -> str:
+    match = PR_URL.match(pr_url)
+    if match is None:
+        return ""
+    owner, repo, _ = match.groups()
+    return f"https://github.com/{owner}/{repo}/compare/{base}...{head}"
+
+
+async def _compare(
+    owner: str, repo: str, base: str, head: str, http: httpx.AsyncClient | None
+) -> dict[str, Any] | None:
+    data = await _get(f"{owner}/{repo}/compare/{base}...{head}", http=http)
+    return data if isinstance(data, dict) else None
+
+
+def _own(data: dict[str, Any]) -> dict[str, str] | None:
+    """PR 自己对非测试文件的改动（文件 → 去掉行号的补丁）；列不全时返回 None。"""
+    files = list(data.get("files") or [])
+    if len(files) >= FILES_MAX:
+        return None
+    own: dict[str, str] = {}
+    for item in files:
+        name = str(item.get("filename") or "")
+        if not name or is_test(name):
+            continue
+        patch = item.get("patch")
+        # 大文件、二进制没有补丁：只能比文件内容。
+        own[name] = (
+            f"{item.get('status')}:" + HUNK.sub("@@", patch)
+            if isinstance(patch, str)
+            else f"{item.get('status')}:sha:{item.get('sha')}"
+        )
+    return own
+
+
+async def delta(
+    pr_url: str,
+    reviewed: str,
+    head: str,
+    *,
+    base: str,
+    http: httpx.AsyncClient | None = None,
+) -> Delta:
+    """报告之后的新提交要不要重新评审。
+
+    只改了测试文件，或只是把默认分支同步进来（解决冲突没有改到非测试文件）时报告照样算数：
+    比较报告时和现在 PR 自己（相对默认分支）对非测试文件的改动，一样就是没有实质改动。
+    其余情况（读不到、PR 被改写、改了非测试文件）都要评审员只评审这之间的改动。
+    """
+    url = compare_url(pr_url, reviewed[:12], head[:12])
+    match = PR_URL.match(pr_url)
+    if match is None:
+        return Delta(False, "读不到之后的改动", url)
+    owner, repo, _ = match.groups()
+    step = await _compare(owner, repo, reviewed, head, http)
+    if step is None:
+        return Delta(False, "读不到之后改了什么", url)
+    status = str(step.get("status") or "")
+    if status == "identical":
+        return Delta(True, "没有改动", url)
+    if status != "ahead":
+        return Delta(False, "PR 被改写过（不是在报告的提交上追加的）", url)
+    files = [str(f.get("filename") or "") for f in step.get("files") or []]
+    if files and len(files) < FILES_MAX and all(is_test(f) for f in files):
+        return Delta(True, "只改了测试", url)
+    if not base:
+        return Delta(False, "改了非测试文件", url)
+    before = await _compare(owner, repo, base, reviewed, http)
+    after = await _compare(owner, repo, base, head, http)
+    mine = _own(before) if before is not None else None
+    now_ = _own(after) if after is not None else None
+    if mine is None or now_ is None:
+        return Delta(False, "改动太多或读不到，看不出有没有改到非测试文件", url)
+    if mine == now_:
+        tests = any(is_test(f) for f in files)
+        return Delta(True, "只同步了主干" + ("、改了测试" if tests else ""), url)
+    changed = sorted(n for n in set(mine) | set(now_) if mine.get(n) != now_.get(n))
+    shown = "、".join(changed[:5]) + ("等" if len(changed) > 5 else "")
+    return Delta(False, f"改了非测试文件（{shown}）", url)
+
+
+# ---- 轻量通道：小改动看 diff 就能合并 ------------------------------------------------------
+
+LIGHT_LINES_MAX = 20
+LIGHT_FILES_MAX = 3
+# 碰了这些就不算小改：迁移、依赖、CI 与部署、鉴权和权限、环境配置。
+LIGHT_BLOCKED = re.compile(
+    r"(^|/)(migrations?|alembic|\.github|deploy|k8s|helm|charts?)/"
+    r"|(^|/)(Dockerfile[^/]*|docker-compose[^/]*|requirements[^/]*\.txt|pyproject\.toml"
+    r"|setup\.(py|cfg)|package(-lock)?\.json|pnpm-lock\.yaml|[^/]*\.lock|go\.(mod|sum)"
+    r"|\.env[^/]*)$"
+    r"|(^|[/_.-])(auth|permissions?|secrets?|credentials?)([/_.-]|$)",
+    re.IGNORECASE,
+)
+# 卡片上最多展示这么长的 diff（不到 20 行的改动一般放得下）。
+PATCH_SHOWN = 3000
+
+
+@dataclass(frozen=True)
+class Diff:
+    lines: int
+    files: list[str]
+    patch: str
+    # 去掉行号的补丁摘要：之后只同步了主干时不变，改了代码就变。
+    digest: str
+
+
+async def light_diff(pr_url: str, *, http: httpx.AsyncClient | None = None) -> Diff:
+    """读 PR 相对默认分支的改动，判定能不能走轻量通道；不能就抛 ValueError（原因写给员工看）。"""
+    match = PR_URL.match(pr_url)
+    if match is None:
+        raise ValueError("pr_url 要是 GitHub PR 链接")
+    owner, repo, number = match.groups()
+    files = await _get(
+        f"{owner}/{repo}/pulls/{number}/files?per_page={LIGHT_FILES_MAX + 1}", http=http
+    )
+    full = "，按完整流程走（写用例、评审、需求方验收）"
+    if not isinstance(files, list):
+        raise ValueError("平台读不到这个 PR 的改动，不能走轻量通道" + full)
+    if len(files) > LIGHT_FILES_MAX:
+        raise ValueError(f"改了超过 {LIGHT_FILES_MAX} 个文件，不能走轻量通道" + full)
+    lines = sum(int(f.get("additions") or 0) + int(f.get("deletions") or 0) for f in files)
+    if lines > LIGHT_LINES_MAX:
+        raise ValueError(f"改了 {lines} 行，超过 {LIGHT_LINES_MAX} 行，不能走轻量通道" + full)
+    names = [str(f.get("filename") or "") for f in files]
+    blocked = [n for n in names if LIGHT_BLOCKED.search(n)]
+    if blocked:
+        raise ValueError(
+            f"改到了 {'、'.join(blocked)}（迁移、依赖、CI 与部署、鉴权或配置），"
+            "不能走轻量通道" + full
+        )
+    if any(not isinstance(f.get("patch"), str) for f in files):
+        raise ValueError("有文件看不到 diff（二进制或太大），不能走轻量通道" + full)
+    patch = "\n".join(f"--- {f['filename']}\n{f['patch']}" for f in files)
+    digest = hashlib.sha256(
+        "\n".join(
+            f"{f['filename']}:{f.get('status')}:{HUNK.sub('@@', f['patch'])}" for f in files
+        ).encode()
+    ).hexdigest()
+    return Diff(lines, names, patch, digest)
 
 
 @dataclass(frozen=True)
@@ -93,23 +281,30 @@ class Links:
     preview_url: str
     report_url: str
     report_commit: str
+    light: bool = False
 
 
 def links(args: dict[str, Any]) -> Links | None:
     """`ask_human` 是不是在问合并：给了 pr_url、preview_url、report_url 任一个就是，都要合格。
 
+    `light=true` 是轻量通道：只要 PR 链接，diff 合不合格由 `facts` 读 GitHub 判定。
     不合格抛 ValueError（原因写给员工看）。
     """
     pr_url = str(args.get("pr_url") or "").strip()
     preview_url = str(args.get("preview_url") or "").strip()
     report_url = str(args.get("report_url") or "").strip()
     report_commit = str(args.get("report_commit") or "").strip().lower()
-    if not pr_url and not preview_url and not report_url:
+    light = args.get("light") is True
+    if not pr_url and not preview_url and not report_url and not light:
         return None
     if not PR_URL.match(pr_url):
         raise ValueError(
             "pr_url 要是 GitHub PR 链接，如 https://github.com/<组织>/<仓库>/pull/<编号>"
         )
+    if light:
+        if preview_url and not preview_url.startswith(("https://", "http://")):
+            raise ValueError("preview_url 要以 https:// 开头")
+        return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], "", "", light=True)
     if not preview_url.startswith(("https://", "http://")):
         raise ValueError(
             "合并前要给分支测试环境的 URL（preview_url，人点开就能验证这个分支）；"
@@ -124,15 +319,36 @@ def links(args: dict[str, Any]) -> Links | None:
 
 
 async def facts(found: Links) -> dict[str, Any]:
-    """卡片上的合并信息；PR 已合并、已关闭，或报告不是 PR 当前提交的，抛 ValueError。"""
+    """卡片上的合并信息；PR 已合并、已关闭，或报告之后有要重新评审的改动，抛 ValueError。
+
+    报告不是 PR 当前提交的、但之后只有同步主干或只改测试时照样能问，卡上写明报告基于哪个提交。
+    """
     pr = await read(found.pr_url)
     if pr is not None and (pr.merged or pr.state == "closed"):
         raise ValueError("这个 PR 已经合并或关闭了，不用再问合并")
+    if found.light:
+        diff = await light_diff(found.pr_url)
+        return {
+            "pr_url": found.pr_url,
+            **({"preview_url": found.preview_url} if found.preview_url else {}),
+            "title": pr.title if pr else "",
+            "head": pr.head if pr else "",
+            "light": True,
+            "lines": diff.lines,
+            "files": diff.files,
+            "patch": diff.patch[:PATCH_SHOWN],
+            "digest": diff.digest,
+        }
+    note = ""
     if pr is not None and pr.head and not pr.head.startswith(found.report_commit):
-        raise ValueError(
-            f"评审报告是提交 {found.report_commit[:7]} 的，PR 现在是 {pr.head[:7]}："
-            "先派评审员按当前提交补评审、重出报告，再问合并"
-        )
+        moved = await delta(found.pr_url, found.report_commit, pr.head, base=pr.base)
+        if not moved.ok:
+            raise ValueError(
+                f"评审报告是提交 {found.report_commit[:7]} 的，PR 现在是 {pr.head[:7]}，"
+                f"之后{moved.note}：先派评审员只评审这之间的改动（{moved.compare_url}）、"
+                "重出报告，再问合并"
+            )
+        note = f"报告基于 {found.report_commit[:7]}，之后{moved.note}"
     return {
         "pr_url": found.pr_url,
         "preview_url": found.preview_url,
@@ -140,6 +356,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "report_commit": found.report_commit,
         "title": pr.title if pr else "",
         "head": pr.head if pr else "",
+        **({"report_note": note} if note else {}),
     }
 
 
@@ -168,13 +385,35 @@ async def approval(
 
 
 async def check_head(merge: dict[str, Any]) -> str | None:
-    """确认之后 PR 有没有新提交：有就返回一句原因，没有或读不到返回 None。"""
+    """确认之后 PR 有没有要重新评审的新提交：有就返回一句原因，没有或读不到返回 None。
+
+    之后只同步了主干、只改了测试的，确认照样算数（见 `delta`）。
+    """
     pr = await read(str(merge.get("pr_url") or ""))
     seen = str(merge.get("head") or "")
     if pr is None or not seen:
         return None
     if pr.merged:
         return None
-    if pr.head != seen:
-        return f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}），要重新给人看过再确认"
-    return None
+    if pr.head == seen:
+        return None
+    if merge.get("light"):
+        # 轻量通道确认的是 diff 本身：之后只同步了主干 diff 不变，照样算数。
+        change = f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}）"
+        try:
+            diff = await light_diff(str(merge["pr_url"]))
+        except ValueError as exc:
+            return f"{change}，{exc}"
+        if diff.digest == merge.get("digest"):
+            return None
+        return f"{change}，diff 变了：要按新的 diff 重新问技术负责人"
+    # 报告的提交：卡上的提交就是报告的那个时用完整的，否则用报告给的（可能是短的）。
+    report = str(merge.get("report_commit") or "")
+    reviewed = seen if not report or seen.startswith(report) else report
+    moved = await delta(str(merge["pr_url"]), reviewed, pr.head, base=pr.base)
+    if moved.ok:
+        return None
+    return (
+        f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}），{moved.note}：要评审员只评审"
+        f"这之间的改动（{moved.compare_url}）、重出报告，重新给人看过再确认"
+    )

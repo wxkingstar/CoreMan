@@ -34,6 +34,7 @@ const TAGS: Record<string, [label: string, type: EventTagType]> = {
   overdue: ['overdue', 'danger'],
   reopened: ['reopened', 'warning'],
   cancelled: ['cancelled', 'info'],
+  cascade: ['cancelled', 'info'],
 }
 
 // 拆出来问人的子任务（「问王五（T-9）：……」）也是提问；别的拆子任务是「拆分」。

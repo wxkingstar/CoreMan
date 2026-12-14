@@ -44,6 +44,7 @@ from .workspace import (
     MARKER_LIMIT,
     MEMORY_DIR,
     STATE_DIR,
+    VENV_NAMES,
     delta_digest,
     digest,
     forbidden,
@@ -255,6 +256,16 @@ def names_in(fd):
             yield entry.name
 
 
+def virtualenv_at(fd):
+    """这个目录（描述符）是不是一个 Python 虚拟环境（见 workspace.virtualenv）。不跟随链接。"""
+    try:
+        if not stat.S_ISREG(os.stat("pyvenv.cfg", dir_fd=fd, follow_symlinks=False).st_mode):
+            return False
+        return all(name in VENV_NAMES for name in names_in(fd))
+    except OSError:
+        return False
+
+
 class Walk:
     """一次遍历的总量与时限：见到的每一项（文件、目录、不归这里管而跳过的名字）都算数，
     过了上限或平台给的时限就以固定提示停下。"""
@@ -298,8 +309,12 @@ def tree(ws, root, wanted, state):
                     # 刚才还是目录、现在打不开（被换掉了）：不往里走，当成挡路的东西。
                     found[rel] = ("other",)
                     continue
-                folders.add(rel)
                 try:
+                    if virtualenv_at(child) and not ws.carried(rel):
+                        # 名字不叫 .venv、venv 的虚拟环境：源节点不带它，这里留着的那份（员工在
+                        # 这台机器上建的）也不看、不删。
+                        continue
+                    folders.add(rel)
                     visit(child, rel + "/", depth + 1)
                 finally:
                     os.close(child)

@@ -389,6 +389,10 @@ async def submit(
     # 别的对话或定时任务也在等这些键：值已经保存，它们的表单不必再填，各自续接。
     for waiting in await _waiting(session, row, keys, now):
         await _settle(session, bot, user, waiting, keys, now, resumed)
+    # 停下等他这些凭证的任务（上面没在原会话续接上的）：以他的身份接着做。
+    from coreman.core.work_tasks import wakeups
+
+    await wakeups.credential_saved(session, user, [bot.id], keys)
     return Submitted("saved", tail, tuple(keys))
 
 

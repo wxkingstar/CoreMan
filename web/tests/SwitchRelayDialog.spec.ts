@@ -77,11 +77,27 @@ describe('SwitchRelayDialog', () => {
     ] } as never)
     const wrapper = mount(SwitchRelayDialog, { props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6' } as never, visible: true }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
     await flushPromises()
-    expect(document.querySelectorAll('img[src="/providers/openai.svg"]').length).toBe(2)
+    expect(document.querySelectorAll('.el-table img[src="/providers/openai.svg"]').length).toBe(2)
     ;(document.querySelector('[data-test="only-ample"] input') as HTMLInputElement).click()
     await flushPromises()
     const shown = ['r1', 'r2', 'r3', 'r4'].filter(id => document.querySelector(`[data-test="pick-${id}"]`))
     expect(shown).toEqual(['r1', 'r4'])
+    wrapper.unmount()
+  })
+  it('type filter lists only the backends present and narrows the table to one', async () => {
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [
+      relayRow('r1', 'claude', 'vllm/claude-sonnet-4-6'),
+      relayRow('r2', 'codex', 'codex/gpt-5.5'),
+      relayRow('r3', 'codex', 'codex/gpt-5.5'),
+    ] } as never)
+    const wrapper = mount(SwitchRelayDialog, { props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6' } as never, visible: true }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(document.querySelector('[data-test="type-opencode"]')).toBeNull()
+    expect(document.querySelector('[data-test="type-codex"]')?.textContent).toContain('2')
+    ;(document.querySelector('[data-test="type-codex"] input') as HTMLInputElement).click()
+    await flushPromises()
+    const shown = ['r1', 'r2', 'r3'].filter(id => document.querySelector(`[data-test="pick-${id}"]`))
+    expect(shown).toEqual(['r2', 'r3'])
     wrapper.unmount()
   })
   it('hides a logged-out backend but keeps the current one listed', async () => {
@@ -95,6 +111,22 @@ describe('SwitchRelayDialog', () => {
     expect(document.querySelector('[data-test="pick-r1"]')).not.toBeNull()
     expect(document.querySelector('[data-test="pick-r2"]')).toBeNull()
     expect(document.querySelector('[data-test="pick-r3"]')).not.toBeNull()
+    wrapper.unmount()
+  })
+  it('lists only runtimes that can take the employee, plus the current one', async () => {
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [
+      { ...relayRow('r1', 'claude', 'vllm/claude-sonnet-4-6'), health_status: 'auth_fail' },
+      { ...relayRow('r2', 'codex', 'codex/gpt-5.5'), unavailable_reason: 'not_installed' },
+      { ...relayRow('r3', 'codex', 'codex/gpt-5.5'), unavailable_reason: 'unknown' },
+      { ...relayRow('r4', 'codex', 'codex/gpt-5.5'), unavailable_reason: 'disabled' },
+      { ...relayRow('r5', 'codex', 'codex/gpt-5.5'), health_status: 'auth_fail' },
+      { ...relayRow('r6', 'codex', 'codex/gpt-5.5'), runtime_online: false },
+      { ...relayRow('r7', 'codex', 'codex/gpt-5.5'), runtime_online: true, health_status: 'down' },
+    ] } as never)
+    const wrapper = mount(SwitchRelayDialog, { props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6' } as never, visible: true }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    const shown = ['r1', 'r2', 'r3', 'r4', 'r5', 'r6', 'r7'].filter(id => document.querySelector(`[data-test="pick-${id}"]`))
+    expect(shown).toEqual(['r1', 'r7'])
     wrapper.unmount()
   })
   // 挂载时会预选当前 relay（「同一台只换模型」的入口），此时直接确认就是空操作：

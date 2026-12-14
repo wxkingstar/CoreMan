@@ -8,32 +8,53 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
+from coreman.core.bus import outbox
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask, WorkTaskAttachment
+from coreman.core.db.models import (
+    WORK_TASK_OPEN,
+    Bot,
+    Task,
+    User,
+    WorkTask,
+    WorkTaskAttachment,
+    WorkTaskEvent,
+)
+from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import (
+    aftercare,
     attachments,
     cards,
+    cascade,
     delivery,
     execute,
+    feishu_access,
+    gate,
+    github_hooks,
     group_create,
     group_manage,
+    live_check,
     merge_review,
     progress,
+    ship,
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
     FORWARD,
+    ITEM_OPTIONS_MAX,
+    ITEMS_MAX,
+    ITEMS_OPTION,
     PLAN_BRIEF_PREFIX,
     SUMMARY_MAX,
     TITLE_MAX,
@@ -48,16 +69,21 @@ from coreman.core.work_tasks.service import now as task_now
 
 MAX_DEPTH = 3
 MAX_OPEN_CHILDREN = 5
+# wait_for 的 wake_at：到点由巡检叫醒牵头的调度员；时间按北京时间写给人看。
+WAKE_MAX = timedelta(days=7)
+WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_ASKS_PER_CHAIN = 3
-# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。
+# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。合并卡（带 PR 和测试环境）
+# 与批准发布（release）是开发类任务必经的流程，不算在里面。
 MAX_ASKS_PER_LEAD_CHAIN = 30
-FOLLOWUPS_MAX = 5
-MAX_PENDING_PER_PERSON = 5
 PLAN_MAX = 8
 QUESTION_MAX = 60
 OPTION_MAX = 20
 OPTIONS_MAX = 4
 WHY_MAX = 40
+# 逐条作答（ask_human 的 items）每条问题、每个选项的字数。
+ITEM_QUESTION_MAX = 80
+ITEM_OPTION_MAX = 40
 # 提问卡上显示的背景：太长的截断，全文在任务页。
 CONTEXT_SHOWN = 300
 LINE_MAX = 80
@@ -125,6 +151,9 @@ Waiting (wait_for):
   or keep working on parts that depend on the answers.
 - A subtask that stopped to wait for a person counts as a result: continue without it if you can,
   otherwise report stuck and say what is missing.
+- Waiting for CI on a pull request: if you have the wait_for_ci tool, push, call it with the PR
+  link and end the turn instead of `gh run watch` or `gh pr checks --watch`; the platform gives
+  you another turn with the result. This replaces waiting for CI within the turn.
 
 Ending a turn: do exactly one of these.
 - Done: submit_result with result, output, digest, and artifacts for anything people should open.
@@ -141,6 +170,11 @@ Ending a turn: do exactly one of these.
   "<code> 待确认：" plus exactly what you will do. This turn's context may say which actions
   need no confirmation (for example work inside a test environment that belongs to a goal a
   dispatcher is leading) and which always do; follow it exactly.
+- Waiting for someone to approve in an approval system (an access request, a release gate, a
+  change order) and the result has not come within this turn: call wait_for_approval and end the
+  turn, passing the request's id as ref when the approval system gave one. The platform gives
+  you another turn when the result arrives, and periodically, to check the live result. Do not
+  report stuck for this, and never report an approval state without checking it in that turn.
 - Stuck: call report_stuck, then make the first line "<code> 卡住了：" plus where it is stuck
   and who must do what. Do not submit. The task goes into a person's hands: if you know exactly
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
@@ -149,6 +183,19 @@ Ending a turn: do exactly one of these.
   that person replies or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
+
+Feishu documents as a person (request_feishu_access):
+- When the work needs a Feishu doc or sheet created as the person this turn acts for (someone
+  asks to have a table or document in Feishu, or to fill one in and hand it back), call
+  request_feishu_access with what you will create, then end the turn. The platform posts a card
+  naming them; one click lets you, until this task ends, create docs and sheets as them and read
+  or write the ones created in this task. If they never authorized your Feishu app, the platform
+  walks them through it after the click. You get another turn when they answer.
+- Never answer that AI employees cannot create Feishu documents, and never tell people to
+  import files themselves before asking this way. Never cancel, re-assign or work around a
+  subtask that is waiting for such a card.
+- Once granted, this turn has coreman_feishu_docs: create the doc or sheet, fill it, put its link
+  in artifacts. Later turns can read what they filled in with the same tools.
 
 Other rules:
 - Use update_task for milestones in long work or when your plan changes; write human_text only
@@ -175,6 +222,7 @@ DESCRIPTIONS = {
     "read_attachment": (
         "取一个附件的限时下载链接（30 分钟）：返回 download_url 和下载命令。"
         "下载到临时目录里看，用完删掉；不要把链接发给别人。"
+        "视频不能直接看：下载后用 ffmpeg 抽几张关键帧成图片再看图。"
     ),
     "find_assignees": (
         "按名字或能力关键词找能接子任务的 AI 员工和同事，返回 type、id、名字与职责。"
@@ -191,33 +239,46 @@ DESCRIPTIONS = {
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
         f"每个任务同时进行中的子任务和问题最多 {MAX_OPEN_CHILDREN} 个；"
-        "不能派给自己或链上已有的 AI 员工；"
-        f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
+        "不能派给自己或链上已有的 AI 员工。"
     ),
     "record_stage": (
         "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
         "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接；只认改代码的 PR，"
         "只放文档、方案的草稿 PR 不算，不要记）、"
         "testing（测试环境验证）、accepted（需求方验收：需求负责人在分支环境验收通过）、"
-        "merge_approved（批准合并，要先记过 accepted）、"
+        "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
-        "（验收是需求负责人；技术负责人拍板免验收的，note 写明理由）；"
+        "（验收是需求负责人或技术负责人）。纯技术改动、需求负责人没有东西可看的，你可以自己定"
+        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
     "ask_human": (
         "问人一个问题：question ≤60 字，options 最多 4 个（每个 ≤20 字，平台自动加「其他」），"
         "why ≤40 字，context 写全背景。to_user_id 不填时问代表人。对方在飞书卡片或网页上回答，"
         "答复交回你。之后调用 wait_for。"
+        f"一次要定好几件事时用 items（2～{ITEMS_MAX} 条，每条 question ≤{ITEM_QUESTION_MAX} 字、"
+        f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
+        "选项原文），不填 options：他在卡片或网页上逐条点选、写备注，一起提交，没改的按推荐；"
+        "交回你的是逐条结果。不要把编号的问题塞进 context 让他按编号写。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
-        "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；PR 之后再有提交要重新问。"
+        "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
+        "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
+        "轻量通道：小改动问合并时填 pr_url 和 light=true（preview_url 可选，不要报告），"
+        f"问技术负责人；平台读 PR 的 diff，改动超过 {merge_review.LIGHT_LINES_MAX} 行、"
+        f"{merge_review.LIGHT_FILES_MAX} 个文件或碰了迁移、依赖、CI 与部署、鉴权、配置就拒绝，"
+        "合格的卡上直接展示 diff，他点同意同时算需求方验收；他选「改走完整流程」就按完整流程走。"
+        "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
+        "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
+        "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
+        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段，"
+        "返回 skipped 和下一步（照 next 做）。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
-        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次）；"
-        f"每人同时最多 {MAX_PENDING_PER_PERSON} 件待回答的事。"
+        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
     ),
     "update_task": (
         "写进展：detail 是给 Agent 看的细节；human_text ≤80 字，只在人需要知道时写"
@@ -226,15 +287,29 @@ DESCRIPTIONS = {
         "显示在群里清单的最后；每次给出的是完整的剩余步骤，会替换上一次的。"
         "tech_owner_id 可选（牵头任务群时）：核实技术负责人确实换了人（例如有人指出群公告写错）"
         "时填新的同事 id，并重写群公告；开发类任务之后以他的身份做。"
+        "notify_user_id 可选（牵头群里发起的事时）：有人在等这条进展（他点名要的报告、文件、"
+        "答复出来了）时填他的同事 id，平台在群里新发一条 @ 他的消息，内容就是 human_text"
+        "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
     ),
     "submit_result": (
         "交付当前任务：result ≤60 字给人看，一句人话说清现在怎样了，"
         "不写运行编号、单号、分支、字段名、状态码这些细节（放进 output）；output 完整输出；"
         "digest 记要（背景、结论、关键数据或产出位置、决定、遗留问题）；"
         "artifacts=[{title,url}]；有子任务时 report（完整汇报）必填。"
-        f"followups 可选：交付后交给人自己去办的事，每条一句人话、写明要谁做什么（≤{LINE_MAX} 字，"
-        f"最多 {FOLLOWUPS_MAX} 条），会显示在群里这件事的卡上。要人点头后你还得接着做的事"
-        "（例如同意合并）不写在这里：先用 ask_human 问，等答复、办完再交付。"
+        "aftercare 可选：交付后还要别人接着做的事，每条 {kind, to_id, text, due_at?}，"
+        f"最多 {aftercare.ITEMS_MAX} 条，平台按 kind 安排下去，不会只是写在卡上："
+        "check=请这位同事验收（这件事先停在待验收，他点通过才完成，"
+        f"{aftercare.AUTO_PASS_AFTER.days} 天没回自动通过；只能一位）；"
+        "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
+        "按答复办；todo=只有这位同事能亲手做的事（配置、审批、联系外部），建成派给他的任务；"
+        "ai=这位 AI 员工接着做的事，建成派给它的任务、等人叫开工；"
+        "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
+        "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
+        f"text 写要他做什么（≤{aftercare.TEXT_MAX} 字，不用写他的名字）；"
+        f"due_at 可选（带时区），不写默认 {aftercare.DEFAULT_DUE.days} 天后。"
+        "没有明确对象的不写（如「运营」「有空的同事」）；你自己现在就能做完的先做完再交付；"
+        "要人点头后你还得接着做的事（例如同意合并）不写在这里："
+        "先用 ask_human 问，等答复、办完再交付。"
         "只在做完时用；卡住或等确认时不要交付。"
         "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
         "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
@@ -248,9 +323,27 @@ DESCRIPTIONS = {
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
         "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
-        "没有在等的子任务或问题时会失败，这时直接交付。"
+        "没有在等的子任务或问题、也没写 wake_at 时会失败，这时直接交付。"
         "牵头的事：还在 AI 员工手里时平台每隔一段会叫你复盘（从 10 分钟起，没有新进展"
-        "就一次比一次长）。"
+        "就一次比一次长）；要到某个时间再接着做（例如额度几点恢复、说好几点再叫某位员工），"
+        "写 wake_at（带时区，如 2026-12-04T18:30:00+08:00，7 天以内），到点平台叫醒你，"
+        "没有在等的子任务时也可以只写它。等的时候能管这件事的人补的话、在子任务上补的话"
+        "也会交回你，等不等由你定。"
+    ),
+    "wait_for_ci": (
+        "等 GitHub 上一个 PR 的 CI：pr_url 填 PR 链接。推完提交后调用，然后结束这一轮，"
+        "不要在这一轮里 gh run watch 或 gh pr checks --watch；这个 PR 当前提交的检查都跑完时，"
+        "平台把结论、没过的 job 和运行链接交回你（已经跑完的直接返回结果）。"
+        "还有没结果的子任务时一起等，哪个先有结果先交回你；子任务先交回时 CI 的等待随之结束，"
+        "要接着等就再调一次。"
+    ),
+    "wait_for_approval": (
+        f"等别人在审批系统里审批（权限申请、发布门禁、变更单这类）：what ≤{LINE_MAX} 字写在等谁"
+        "在哪里批什么（如「等张三在审批系统批发布权限申请」）；ref 填审批系统给的申请编号"
+        "（有就一定填：审批有结果时平台靠它立刻叫你）。这一轮里等不到结果时调用，"
+        "然后结束这一轮，不要在这一轮里 sleep 或反复查：审批有结果、有人问进展时平台叫你实时"
+        "复查，另外每隔一段也会叫一次；批了你接着做，没批再调一次接着等。"
+        "这不算卡住，上级不会被打扰；被拒了、申请失效了或审批人不对，才用 report_stuck。"
     ),
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
@@ -259,6 +352,7 @@ DESCRIPTIONS = {
     "cancel_task": (
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
+        "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
     ),
     "resolve_task": (
         "牵头时用：派给同事的子任务或问同事的问题，他没点卡片、用别的方式给了答复"
@@ -267,8 +361,9 @@ DESCRIPTIONS = {
         "（如「他发了 11 月的收款明细」）。没解决就不要用，那件事继续等他。"
     ),
     "propose_plan": (
-        "讨论汇总那一轮用：群里讨论得出要做的事时，请技术负责人确认。summary 写讨论结论"
-        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给技术负责人；"
+        "讨论汇总那一轮用：群里讨论得出要做的事时，请需求负责人确认。summary 写讨论结论"
+        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给需求负责人"
+        "（没有时发给技术负责人）；"
         "确认前又有讨论，再调一次更新成最新结论（同一件确认事项，旧卡作废，他只看得到最新的）。"
         "他确认后平台以他的身份交回你推进。"
     ),
@@ -292,7 +387,8 @@ DESCRIPTIONS = {
     "set_top_notice": (
         "群置顶：what=message 时以你的身份在群里发 text（"
         f"≤{group_manage.NOTICE_MAX} 字）并置顶，用于关键决定、截止时间、当前最要紧的事；"
-        "what=announcement 置顶群公告；what=clear 取消置顶。群里同时只有一条置顶。"
+        "what=announcement 置顶群公告；what=clear 取消置顶。群里同时只有一条置顶；"
+        "平台默认把最新的进展卡置顶，换成别的会顶掉它，只在有人明确要求时用。"
     ),
     "set_speaking": (
         "群发言权限：mode=all_members 所有人可发言；only_owner 只有群主和管理员（含你）可发言；"
@@ -309,9 +405,19 @@ DESCRIPTIONS = {
         "放这件事常用的文档、需求、看板、PR 列表等链接；任务页平台建群时已经加好。"
     ),
     "dissolve_group": (
-        "申请解散这件事的群：reason ≤80 字。平台在群里发确认卡，群主或代表人点确认才解散，"
+        "申请解散这件事的群：reason ≤80 字。平台在群里发确认卡，提出人或代表人点确认才解散，"
         "解散后群聊记录不保留。只在有人明确要求解散时用；任务做完平台会自动给群名加「已完成」，"
         "不用解散。"
+    ),
+    "request_feishu_access": (
+        f"要以这一轮代表的那个人的身份新建飞书文档、表格时用："
+        f"purpose ≤{feishu_access.PURPOSE_MAX} 字，"
+        "写要建什么、做什么用（如「新建 11 月待改归属表，请你填写后交回」），会原样显示在卡片上。"
+        "平台以你的机器人发卡点名他（这件事有群就发在群里，否则私聊），他点「同意」后，"
+        "在这件事结束前你能以他的身份新建文档、表格，读写这件事里以他身份建的文档；"
+        "第一次还要他在私聊里完成一次飞书授权，平台会引导。调用后结束这一轮，"
+        "不要改用别的办法，也不要交付；他答复（同意、不同意或卡片过期）后平台交回你接着做。"
+        "已经同意过的直接返回 already_granted，用 coreman_feishu_docs 的工具做。"
     ),
     "report_stuck": (
         f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
@@ -320,12 +426,18 @@ DESCRIPTIONS = {
         "人的 id 用 find_assignees 带 query 查，不要猜。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
-        "不算卡住：照仓库约定在后台等审批结果，批了接着做，用 update_task 写明在等谁确认；"
-        "被拒了，或等了很久没人处理，再用它。"
+        "不算卡住：这一轮里等得到就等，等不到用 wait_for_approval 登记后结束这一轮，"
+        "平台定时叫你复查，批了接着做；被拒了、申请失效了或审批人不对，再用它。"
     ),
 }
 _STR = {"type": "string"}
 SCHEMAS: dict[str, dict[str, Any]] = {
+    "request_feishu_access": {
+        "type": "object",
+        "properties": {"purpose": _STR},
+        "required": ["purpose"],
+        "additionalProperties": False,
+    },
     "list_attachments": {"type": "object", "properties": {}, "additionalProperties": False},
     "read_attachment": {
         "type": "object",
@@ -371,6 +483,28 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "preview_url": _STR,
             "report_url": _STR,
             "report_commit": _STR,
+            "light": {"type": "boolean"},
+            "release_repo": _STR,
+            "release_env": _STR,
+            "release_tag": _STR,
+            "items": {
+                "type": "array",
+                "maxItems": ITEMS_MAX,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "question": _STR,
+                        "options": {
+                            "type": "array",
+                            "items": _STR,
+                            "maxItems": ITEM_OPTIONS_MAX,
+                        },
+                        "recommended": _STR,
+                    },
+                    "required": ["question", "options"],
+                    "additionalProperties": False,
+                },
+            },
         },
         "required": ["question", "context"],
         "additionalProperties": False,
@@ -384,6 +518,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
             "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
+            "notify_user_id": {
+                "type": "string",
+                "description": "要在群里 @ 到的同事 id（human_text 会作为一条新消息发给他），可选",
+            },
         },
         "required": ["detail"],
         "additionalProperties": False,
@@ -395,7 +533,20 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "output": _STR,
             "digest": _STR,
             "report": _STR,
-            "followups": {"type": "array", "items": _STR},
+            "aftercare": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": list(aftercare.KINDS)},
+                        "to_id": _STR,
+                        "text": _STR,
+                        "due_at": _STR,
+                    },
+                    "required": ["kind", "to_id", "text"],
+                },
+                "maxItems": aftercare.ITEMS_MAX,
+            },
             "missing": _STR,
             "artifacts": {
                 "type": "array",
@@ -420,7 +571,14 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "object",
         "properties": {
             "wake_on": {"type": "string", "enum": ["all", "any"]},
+            "wake_at": _STR,
         },
+        "additionalProperties": False,
+    },
+    "wait_for_approval": {
+        "type": "object",
+        "properties": {"what": _STR, "ref": _STR},
+        "required": ["what"],
         "additionalProperties": False,
     },
     "record_stage": {
@@ -431,8 +589,15 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "version": _STR,
             "approver_id": _STR,
             "note": _STR,
+            "waived": {"type": "boolean"},
         },
         "required": ["stage"],
+        "additionalProperties": False,
+    },
+    "wait_for_ci": {
+        "type": "object",
+        "properties": {"pr_url": _STR},
+        "required": ["pr_url"],
         "additionalProperties": False,
     },
     "restart_task": {
@@ -530,13 +695,21 @@ class Invalid(Exception):
     """参数不合规：员工改了能重交（stop=false）。"""
 
 
-def definitions(*, group_lead: bool = False, discussion: bool = False) -> list[dict[str, Any]]:
-    """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan。"""
+class AskLimit(Exception):
+    """问人的次数用完：不能再问，但这一轮接着推（stop=false），错误里写明改怎么办。"""
+
+
+def definitions(
+    *, group_lead: bool = False, discussion: bool = False, ci: bool = False
+) -> list[dict[str, Any]]:
+    """列给这一轮的工具：讨论汇总那一轮只有 `DISCUSSION_TOOLS`，其余轮次没有 propose_plan；
+    `ci`：平台收 GitHub webhook 时才有 wait_for_ci。"""
     return [
         {"name": name, "description": DESCRIPTIONS[name], "inputSchema": SCHEMAS[name]}
         for name in DESCRIPTIONS
         if (name in DISCUSSION_TOOLS if discussion else name != "propose_plan")
         and (group_lead or name not in GROUP_TOOLS)
+        and (ci or name != "wait_for_ci")
     ]
 
 
@@ -750,7 +923,6 @@ async def create_task(
         person = await session.get(User, _uuid(target.get("id"), "assignee.id"))
         if person is None or person.status != "active":
             raise Invalid("assignee.id 对应的同事不存在或未启用")
-        await _check_pending(session, person)
         child.assignee_user_id, child.start_mode = person.id, "manual"
         session.add(child)
         await session.flush()
@@ -783,44 +955,9 @@ async def create_task(
     return {"code": child.code, "assignee": who, "next": "派完要等的，调用 wait_for 后结束这一轮"}
 
 
-async def _check_pending(session: AsyncSession, person: User) -> None:
-    pending = await session.scalar(
-        select(func.count())
-        .select_from(WorkTask)
-        .where(WorkTask.ask["to_user_id"].astext == str(person.id))
-    )
-    if int(pending or 0) >= MAX_PENDING_PER_PERSON:
-        raise WorkTaskError(
-            409, f"{name_of(person)}手上已经有 {MAX_PENDING_PER_PERSON} 件待回答的事，先别再打扰"
-        )
-
-
-async def ask_human(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
-) -> dict[str, Any]:
-    question = _text(args, "question", QUESTION_MAX, "问题")
-    why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
-    context = _long(args, "context", "背景")
-    try:
-        merge_links = merge_review.links(args)
-        merge = await merge_review.facts(merge_links) if merge_links else None
-    except ValueError as exc:
-        raise Invalid(str(exc)) from None
-    raw_options = [] if merge else args.get("options") or []
-    if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
-        raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
-    options = []
-    for i, item in enumerate(raw_options):
-        label = " ".join(str(item).split())
-        if not label or len(label) > OPTION_MAX:
-            raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
-        options.append({"key": f"o{i + 1}", "label": label})
-    to_raw = args.get("to_user_id") or row.principal_user_id
-    person = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
-    if person is None or person.status != "active":
-        raise Invalid("to_user_id 对应的同事不存在或未启用")
-    root = row.root_id or row.id
-    asked = await session.scalar(
+async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
+    """这条任务链问过人几次。牵头的事里合并卡与批准发布是必经流程，不算。"""
+    query = (
         select(func.count())
         .select_from(WorkTask)
         .where(
@@ -830,14 +967,136 @@ async def ask_human(
             WorkTask.brief.like("[问题]%"),
         )
     )
+    if lead:
+        flow_asks = select(WorkTaskEvent.work_task_id).where(
+            WorkTaskEvent.kind == "asked",
+            or_(
+                WorkTaskEvent.agent_detail.has_key("merge"),
+                WorkTaskEvent.agent_detail.has_key("release"),
+            ),
+        )
+        query = query.where(WorkTask.id.not_in(flow_asks))
+    return int(await session.scalar(query) or 0)
+
+
+def _items(raw: Any) -> list[dict[str, Any]]:
+    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选）。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not 2 <= len(raw) <= ITEMS_MAX:
+        raise Invalid(f"items 要 2～{ITEMS_MAX} 条（只有一条就用 question 和 options）")
+    out: list[dict[str, Any]] = []
+    for n, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise Invalid(f"items 第 {n} 条要是对象")
+        question = " ".join(str(item.get("question") or "").split())
+        if not question or len(question) > ITEM_QUESTION_MAX:
+            raise Invalid(f"items 第 {n} 条的 question 要 1～{ITEM_QUESTION_MAX} 字")
+        labels = item.get("options")
+        if not isinstance(labels, list) or not 1 <= len(labels) <= ITEM_OPTIONS_MAX:
+            raise Invalid(f"items 第 {n} 条的 options 要 1～{ITEM_OPTIONS_MAX} 个")
+        options = []
+        for i, label in enumerate(labels):
+            text = " ".join(str(label).split())
+            if not text or len(text) > ITEM_OPTION_MAX:
+                raise Invalid(f"items 第 {n} 条第 {i + 1} 个选项要 1～{ITEM_OPTION_MAX} 字")
+            options.append({"key": chr(ord("a") + i), "label": text})
+        if len({o["label"] for o in options}) != len(options):
+            raise Invalid(f"items 第 {n} 条的选项有重复")
+        wanted = " ".join(str(item.get("recommended") or "").split())
+        recommended = next((o["key"] for o in options if o["label"] == wanted), "")
+        if wanted and not recommended:
+            raise Invalid(f"items 第 {n} 条的 recommended 要和某个选项原文一致")
+        out.append(
+            {"key": f"q{n}", "question": question, "options": options, "recommended": recommended}
+        )
+    return out
+
+
+async def ask_human(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str,
+    issuance: Issuance | None = None,
+) -> dict[str, Any]:
+    question = _text(args, "question", QUESTION_MAX, "问题")
+    why = _text(args, "why", WHY_MAX, "为什么问他", required=False)
+    context = _long(args, "context", "背景")
+    root = row.root_id or row.id
     top = row if root == row.id else await session.get(WorkTask, root)
-    limit = MAX_ASKS_PER_LEAD_CHAIN if top is not None and is_lead(top) else MAX_ASKS_PER_CHAIN
-    if int(asked or 0) >= limit:
-        raise WorkTaskError(409, f"这件事已经问过人 {limit} 次，先自己判断或交付说明")
-    if merge and top is not None and (gap := delivery.acceptance_gap(top, person.id)):
+    try:
+        release = ship.release_links(args)
+        merge_links = None if release else merge_review.links(args)
+        # 发卡前核对：PR 已经合并、要发的环境已包含这次的改动，平台记下阶段，不再问人。
+        if merge_links and (done := await live_check.merged(session, top, merge_links.pr_url)):
+            return done
+        if release and (done := await live_check.released(session, top, release)):
+            return done
+        merge = await merge_review.facts(merge_links) if merge_links else None
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    items = _items(args.get("items"))
+    if items and (merge or release or args.get("options")):
+        raise Invalid("items 不能和 options、合并卡、发布卡一起用：有 items 时按条给选项")
+    raw_options = [] if merge or release else args.get("options") or []
+    if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
+        raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
+    options = []
+    for i, item in enumerate(raw_options):
+        label = " ".join(str(item).split())
+        if not label or len(label) > OPTION_MAX:
+            raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
+        options.append({"key": f"o{i + 1}", "label": label})
+    # 合并卡、发布卡：仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id（见 gate）。
+    repo_url = (release or {}).get("repo_url") or (merge or {}).get("pr_url") or ""
+    found = await gate.lookup(session, repo_url) if repo_url else None
+    gated = await gate.resolve(session, top, found) if found is not None else None
+    if gated is not None:
+        person = gated[0]
+    else:
+        to_raw = args.get("to_user_id") or row.principal_user_id
+        named = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
+        if named is None or named.status != "active":
+            raise Invalid("to_user_id 对应的同事不存在或未启用")
+        person = named
+    lead = top is not None and is_lead(top)
+    limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
+    if not (lead and (merge or release)) and await _asked(session, root, lead=lead) >= limit:
+        raise AskLimit(
+            f"这件事已经问过人 {limit} 次"
+            + ("（合并卡和批准发布不算）" if lead else "")
+            + "，不能再问了。不要停下："
+            "能自己判断的按你的判断推进，用 update_task 的 human_text 写清你定了什么、为什么；"
+            "确实只能人定的，用 report_stuck 写明要谁定什么，会交到他手上，他回复后交回你；"
+            "已经做完的照常交付，没定的事写进交付说明。"
+            + (
+                "合并 PR 用带 pr_url、preview_url 的合并卡问，"
+                "批准发布用带 release_repo、release_env 的发布卡问，"
+                "这两种不受次数限制。"
+                if lead
+                else ""
+            )
+        )
+    if merge and merge.get("light") and top is not None and gated is None:
+        tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
+        if tech and tech != str(person.id):
+            raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
+    if (
+        merge
+        and top is not None
+        and (
+            gap := delivery.acceptance_gap(
+                top, person.id, str(merge.get("head") or ""), bool(merge.get("light"))
+            )
+        )
+    ):
         raise Invalid(gap)
-    await _check_pending(session, person)
     await _check_room(session, row)
+    if release and (plan := await ship.release_plan(session, release, person, me.id, issuance)):
+        # 发布卡上列出这次会一起上线哪些 PR：人点同意前看得到带上了别人的哪些改动。
+        release["plan"] = plan
     child = _child(
         row, me, title=clip(f"问：{question}", TITLE_MAX), summary="", brief=f"[问题]\n{context}"
     )
@@ -859,10 +1118,26 @@ async def ask_human(
         # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点「同意合并」，
         # 有意见写在「其他」。
         child.ask["options"] = [dict(merge_review.APPROVE)]
+        if merge.get("light"):
+            # 轻量通道：技术负责人看了 diff 觉得不该走快速通道，一键退回完整流程。
+            child.ask["options"].append(dict(merge_review.FULL_FLOW))
         child.ask["merge"] = merge
+    elif release:
+        # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。
+        child.ask["options"] = [dict(ship.RELEASE_APPROVE)]
+        child.ask["release"] = release
+    elif items:
+        # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
+        child.ask["items"] = items
+        child.ask["options"] = [dict(ITEMS_OPTION)]
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
+    if gated is not None:
+        child.ask["gate"] = gated[1]
+    elif not (merge or release) and (decide := gate.deciders(top)):
+        # 合并之前的事：需求负责人、技术负责人谁答都算数。
+        child.ask["deciders"] = decide
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
     add_event(
@@ -877,7 +1152,9 @@ async def ask_human(
             "options": options,
             "why": why,
             "context": context,
+            **({"items": items} if items else {}),
             **({"merge": merge} if merge else {}),
+            **({"release": release} if release else {}),
         },
     )
     add_event(
@@ -892,7 +1169,46 @@ async def ask_human(
     await cards.sync(
         session, child, before_ask=None, before_status="", actor_id=None, base_url=base_url
     )
-    return {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
+    out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
+    if gated is not None:
+        where = (
+            "没登记的仓库按默认放行人"
+            if gated[1].get("default")
+            else f"按仓库 {gated[1]['repo']} 的放行登记"
+        )
+        out["asked"] = f"{where}问了{name_of(person)}（名单里任何一位点同意都算数），不用再问别人"
+    if release and (plan := release.get("plan")):
+        out["release_plan"] = _plan_note(plan)
+    return out
+
+
+def _plan_note(plan: dict[str, Any]) -> str:
+    """发布卡上列的发布范围，告诉调度员一句（卡上已列，不用再在背景里重复）。"""
+    if plan.get("error"):
+        return f"平台没查到这次一起上线的 PR（{plan['error']}），卡上写了列不出来"
+    if plan.get("unknown"):
+        return f"拿不到线上当前版本（{plan['unknown']}），卡上写了列不出来"
+    note = f"卡上已列出这次一起上线的 {plan.get('count', 0)} 个 PR"
+    if plan.get("rolled_back_count"):
+        note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
+    return note
+
+
+async def _notify_target(
+    session: AsyncSession, row: WorkTask, raw: Any, human: str
+) -> tuple[User, str] | None:
+    """update_task 的 notify_user_id：要在群里 @ 到的人和他的飞书 id；没填就没有。"""
+    if raw is None:
+        return None
+    if not is_lead(row) or row.parent_id is not None or not progress.group_root(row):
+        raise Invalid("notify_user_id 只有牵头的调度员在群里发起的顶层任务上能用")
+    if not human:
+        raise Invalid("notify_user_id 要和 human_text 一起给：发给他的就是那一句")
+    person = await _person(session, raw, "notify_user_id")
+    pid = await feishu_user_id(session, person.id)
+    if not pid:
+        raise Invalid(f"{name_of(person)}没有飞书身份，@ 不到他")
+    return person, pid
 
 
 async def update_task(
@@ -911,7 +1227,8 @@ async def update_task(
             if not step or len(step) > TITLE_MAX:
                 raise Invalid(f"plan 第 {i + 1} 步要 1～{TITLE_MAX} 字")
             steps.append(step)
-    add_event(
+    notify = await _notify_target(session, row, args.get("notify_user_id"), human)
+    event = add_event(
         session,
         row,
         kind="progress",
@@ -920,6 +1237,22 @@ async def update_task(
         human_text=human,
         detail={"detail": detail},
     )
+    if notify is not None:
+        # 卡片原地更新飞书不提醒人：有人在等的进展另发一条 @ 他，回复在最新那张进展卡下面。
+        whom, pid = notify
+        await session.flush()
+        card = await progress.current_card(session, row)
+        message_id = (card.payload or {}).get("_feishu_message_id") if card is not None else None
+        await outbox.add(
+            session,
+            bot_id=me.id,
+            platform="feishu",
+            kind="send",
+            dedupe_key=f"work-task:{row.id}:notify:{event.id}",
+            target={"chat_id": row.chat_id, **({"message_id": message_id} if message_id else {})},
+            payload={"markdown": human, "_mention_user_id": pid},
+        )
+        event.agent_detail = {**event.agent_detail, "notified": str(whom.id)}
     kind = args.get("goal_kind")
     if kind is not None:
         if not is_lead(row) or row.parent_id is not None:
@@ -1009,8 +1342,9 @@ async def submit_result(
         and not delivery.released(row)
     ):
         raise Invalid(
-            "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人，拍板后让做 PR 的 AI 员工"
-            "以拍板人身份合并、发布，拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
+            "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人（合并卡、发布卡），"
+            "他点同意后平台以他的身份合并、发布并把结果交回你（平台没配时派做 PR 的 AI 员工以他的"
+            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
         )
     if progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
@@ -1040,15 +1374,12 @@ async def submit_result(
                 "不再需要的用 cancel_task 取消（reason 写原因），还要的 wait_for 等它有结果，"
                 "都结束了再交付"
             )
-    raw = args.get("followups") or []
-    if not isinstance(raw, list) or len(raw) > FOLLOWUPS_MAX:
-        raise Invalid(f"followups 是交付后还要人处理的事，最多 {FOLLOWUPS_MAX} 条")
-    followups = []
-    for i, item in enumerate(raw):
-        line = " ".join(str(item).split())
-        if not line or len(line) > LINE_MAX:
-            raise Invalid(f"followups 第 {i + 1} 条要 1～{LINE_MAX} 字")
-        followups.append(line)
+    if args.get("aftercare") and row.parent_id is not None:
+        raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
+    try:
+        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id)
+    except aftercare.Invalid as exc:
+        raise Invalid(str(exc)) from None
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
@@ -1062,7 +1393,7 @@ async def submit_result(
             "output": output,
             "digest": digest,
             "report": report,
-            "followups": followups,
+            "aftercare": after,
             "missing": missing,
         },
         chat_task_id=chat_task_id,
@@ -1125,14 +1456,22 @@ async def wait_for(
     from coreman.core.work_tasks.flow import settled
 
     pending = [c for c in children if not settled(c)]
-    if not pending:
+    wake_at = _wake_at(row, (args or {}).get("wake_at"))
+    if not pending and wake_at is None:
         return {"error": "nothing_to_wait", "stop": False, "message": "没有在等结果的子任务或问题"}
     row.status, row.ask = "waiting", None
+    when = f"{wake_at.astimezone(WAKE_ZONE):%m-%d %H:%M}（北京时间）" if wake_at else ""
+    if pending:
+        text = f"等 {'、'.join(c.code for c in pending)} 的结果" + (f"，{when}再看" if when else "")
+    else:
+        text = f"{when}再接着做"
     row.waiting_on = {
         "kind": "task",
         "codes": [c.code for c in pending],
-        "human_text": clip(f"等 {'、'.join(c.code for c in pending)} 的结果", SUMMARY_MAX),
+        "human_text": clip(text, SUMMARY_MAX),
     }
+    if wake_at is not None:
+        row.waiting_on["wake_at"] = wake_at.isoformat()
     wake_on = (args or {}).get("wake_on")
     if wake_on is not None:
         if wake_on not in ("all", "any"):
@@ -1144,9 +1483,77 @@ async def wait_for(
         kind="waiting",
         actor_type="bot",
         actor_id=str(me.id),
-        detail={"codes": [c.code for c in pending]},
+        detail={
+            "codes": [c.code for c in pending],
+            **({"wake_at": wake_at.isoformat()} if wake_at else {}),
+        },
     )
-    return {"ok": True, "next": "结束这一轮；都有结果时平台把结果交回你"}
+    return {"ok": True, "next": "结束这一轮；有结果或到点时平台交回你"}
+
+
+def _wake_at(row: WorkTask, raw: Any) -> datetime | None:
+    """到点叫醒：只给牵头的事（平台巡检到点叫醒它），要带时区、在将来、不超过 7 天。"""
+    if raw in (None, ""):
+        return None
+    if not is_lead(row) or row.parent_id is not None:
+        raise Invalid("wake_at 只能用在你牵头的事上")
+    try:
+        at = datetime.fromisoformat(str(raw))
+    except ValueError as exc:
+        raise Invalid("wake_at 要写成带时区的时间，如 2026-12-04T18:30:00+08:00") from exc
+    if at.tzinfo is None:
+        raise Invalid("wake_at 要带时区，如 2026-12-04T18:30:00+08:00")
+    now = task_now()
+    if at <= now:
+        raise Invalid("wake_at 要在将来")
+    if at - now > WAKE_MAX:
+        raise Invalid("wake_at 最多 7 天以后")
+    return at.astimezone(UTC)
+
+
+async def wait_for_approval(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    what = _text(args, "what", LINE_MAX, "在等谁批什么")
+    from coreman.core.work_tasks import wakeups
+
+    ref = _text(args, "ref", wakeups.REF_MAX, "申请编号", required=False)
+    from coreman.core.work_tasks.flow import settled
+
+    children = await session.scalars(
+        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+    )
+    if any(not settled(c) for c in children):
+        raise Invalid("还有子任务或问题没结果：用 wait_for 等它们，等审批的事写在 update_task 里")
+    next_at = await wakeups.wait_approval(
+        session, row, what=what, bot_id=me.id, now=task_now(), ref=ref
+    )
+    return {
+        "ok": True,
+        "next": (
+            "结束这一轮，回复一句在等谁批什么；审批有结果或有人问进展时平台叫你复查，"
+            f"最晚 {next_at.astimezone(WAKE_ZONE):%H:%M}（北京时间）"
+        ),
+    }
+
+
+async def wait_for_ci(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+) -> dict[str, Any]:
+    if not github_hooks.enabled():
+        raise WorkTaskError(409, "平台没有接收 GitHub 事件，wait_for_ci 用不了：照旧自己看 CI")
+    from coreman.core.work_tasks.flow import settled
+
+    children = await session.scalars(
+        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+    )
+    pending = [c.code for c in children if not settled(c)]
+    try:
+        return await github_hooks.wait_ci(
+            session, row, me.id, str(args.get("pr_url") or "").strip(), pending, task_now()
+        )
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
 
 
 async def _person(session: AsyncSession, raw: Any, label: str) -> User:
@@ -1241,7 +1648,7 @@ async def restart_task(
 
 
 async def cancel_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
@@ -1276,11 +1683,20 @@ async def cancel_task(
         human_text=clip(f"{me.name}取消：{reason}", 200),
         detail={"reason": reason},
     )
-    return {"ok": True, "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果"}
+    done = await cascade.close_descendants(
+        session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
+    )
+    result: dict[str, Any] = {
+        "ok": True,
+        "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果",
+    }
+    if done.closed:
+        result["cascaded"] = done.line(f"{child.code} 已取消")
+    return result
 
 
 async def resolve_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
     """同事用别的方式答复了（群里回话、发文件、选「其他」）：牵头的调度员判断解决了，记成完成。"""
     child = await _own_child(session, row, me, args)
@@ -1298,18 +1714,30 @@ async def resolve_task(
         human_text=clip(f"{me.name}按答复记为完成：{result}", 200),
         detail={"result": result},
     )
-    return {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
+    done = await cascade.close_descendants(
+        session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
+    )
+    out: dict[str, Any] = {"ok": True, "next": "按他给的接着推；还有在等的就 wait_for"}
+    if done.closed:
+        out["cascaded"] = done.line(f"{child.code} 已完成")
+    return out
 
 
 async def propose_plan(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
-    """讨论有了要做的事：请技术负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。"""
+    """讨论有了要做的事：请需求负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。
+
+    合并之前归驱动这件事的人：确认人是需求负责人，没有或已停用时是技术负责人。
+    """
     if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
         raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
-    tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
+    tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
     if tech is None or tech.status != "active":
-        raise WorkTaskError(409, "技术负责人不存在或已停用：先在群里核实技术负责人")
+        tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    if tech is None or tech.status != "active":
+        raise WorkTaskError(409, "需求负责人和技术负责人都不存在或已停用：先在群里核实负责人")
     summary = _long(args, "summary", "讨论结论")
     plan = _long(args, "plan", "打算怎么做")
     context = f"讨论结论：{summary}\n打算怎么做：{plan}"
@@ -1346,7 +1774,13 @@ async def propose_plan(
         why="群里的讨论有了结论，要你确认再推进",
     )
     # 只有最新一版的卡能点：卡片上的 ask id 变了，点旧卡会被拒绝（见 service.answer）。
-    child.ask = {**ask, "context": clip(context, CONTEXT_SHOWN), "plan": True, "version": version}
+    child.ask = {
+        **ask,
+        "context": clip(context, CONTEXT_SHOWN),
+        "plan": True,
+        "version": version,
+        "deciders": gate.deciders(row),
+    }
     add_event(
         session,
         child,
@@ -1511,6 +1945,7 @@ async def invoke(
     chat_task_id: int,
     base_url: str,
     cipher: Cipher | None = None,
+    issuance: Issuance | None = None,
 ) -> dict[str, Any]:
     turn = await session.get(Task, chat_task_id)
     payload = (turn.payload if turn is not None else None) or {}
@@ -1520,7 +1955,7 @@ async def invoke(
             "error": "refused",
             "stop": False,
             "message": "讨论汇总这一轮不以谁的身份做事，只能汇总、回答：要动手就用 propose_plan "
-            "请技术负责人确认",
+            "请需求负责人确认",
         }
     if name == "propose_plan" and not discussion:
         return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}
@@ -1544,8 +1979,10 @@ async def invoke(
             if name == "find_assignees":
                 return await find_assignees(session, row, me, args)
             if name in ("create_task", "ask_human"):
-                made = await (create_task if name == "create_task" else ask_human)(
-                    session, row, me, args, base_url
+                made = await (
+                    create_task(session, row, me, args, base_url)
+                    if name == "create_task"
+                    else ask_human(session, row, me, args, base_url, issuance)
                 )
                 # 群里发起的事：多了一件子任务或一个问题，进展卡跟着变。
                 await progress.refresh(session, row, base_url=base_url)
@@ -1563,6 +2000,17 @@ async def invoke(
                 return await handoff_task(session, row, me, args)
             if name == "report_stuck":
                 return await report_stuck(session, row, me, args, chat_task_id)
+            if name == "request_feishu_access":
+                if turn is None or cipher is None:
+                    return {"error": "refused", "stop": True, "message": "这一轮不能请人授权"}
+                try:
+                    requested = await feishu_access.request(
+                        session, cipher, row, me, turn, str(args.get("purpose") or "")
+                    )
+                except feishu_access.Refused as exc:
+                    raise Invalid(str(exc)) from None
+                await progress.refresh(session, row, base_url=base_url)
+                return requested
             if name == "add_to_group":
                 return await add_to_group(session, row, me, args, cipher)
             if name == "record_stage":
@@ -1576,12 +2024,12 @@ async def invoke(
                 await group_manage.sync_name(session, await delivery.root_of(session, row), cipher)
                 return staged
             if name in ("restart_task", "cancel_task", "resolve_task"):
-                handler = {
-                    "restart_task": restart_task,
-                    "cancel_task": cancel_task,
-                    "resolve_task": resolve_task,
-                }[name]
-                fixed = await handler(session, row, me, args)
+                if name == "restart_task":
+                    fixed = await restart_task(session, row, me, args)
+                elif name == "cancel_task":
+                    fixed = await cancel_task(session, row, me, args, base_url)
+                else:
+                    fixed = await resolve_task(session, row, me, args, base_url)
                 await progress.refresh(session, row, base_url=base_url)
                 return fixed
             if name in GROUP_TOOLS:
@@ -1590,8 +2038,18 @@ async def invoke(
                 waited = await wait_for(session, row, me, args)
                 await progress.refresh(session, row, base_url=base_url)
                 return waited
+            if name == "wait_for_approval":
+                waited = await wait_for_approval(session, row, me, args)
+                await progress.refresh(session, row, base_url=base_url)
+                return waited
+            if name == "wait_for_ci":
+                waited = await wait_for_ci(session, row, me, args)
+                await progress.refresh(session, row, base_url=base_url)
+                return waited
     except Invalid as exc:
         return {"error": "invalid_arguments", "stop": False, "message": str(exc)}
+    except AskLimit as exc:
+        return {"error": "ask_limit_reached", "stop": False, "message": str(exc)}
     except WorkTaskError as exc:
         return {"error": "refused", "stop": True, "message": exc.message}
     return {"error": "unknown_tool"}

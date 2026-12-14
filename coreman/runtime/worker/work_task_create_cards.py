@@ -1,6 +1,7 @@
 """私聊里建任务的确认卡点击：只有提议时私聊里的那个人点才算，点确认后按暂存的草稿建任务。
 
 调度员私聊里的建任务群（`state.mode = "group"`）也走这里：确认后建任务、建群、开工。
+调度员替人切换运行时（`state.mode = "runtime_switch"`）也是：确认后给勾着的员工排切换作业。
 
 调用方（`card_actions`）已核对卡片确实是我们发到这个会话的。
 """
@@ -16,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import outbox, tasks
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, chat_create, flow, group_create
+from coreman.core.work_tasks import cards, chat_create, flow, group_create, runtime_switch
 from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -67,6 +68,8 @@ async def handle(
         or draft.get("origin_task_id") != origin.id
     ):
         return "ignored"
+    if draft.get("mode") == runtime_switch.MODE:
+        return await _runtime_switch(session, bot, inbound, state, user, verb, action)
     if state.status != "open":
         return "expired"
     if state.expires_at is not None and state.expires_at <= utcnow():
@@ -132,10 +135,43 @@ async def _create_group(
     return "work_task_group_created"
 
 
-def _note_card(text: str) -> dict[str, Any]:
+async def _runtime_switch(
+    session: AsyncSession,
+    bot: Bot,
+    inbound: InboundEvent,
+    state: InteractionState,
+    user: User,
+    verb: str,
+    action: dict[str, Any],
+) -> str:
+    title = "切换运行时"
+    if state.status != "open":
+        return "expired"
+    if state.expires_at is not None and state.expires_at <= utcnow():
+        state.status = "expired"
+        await _update(session, bot, inbound, _note_card("这张确认卡已过期，没有切换。", title))
+        return "expired"
+    if verb == "cancel":
+        state.status = "cancelled"
+        await _update(session, bot, inbound, _note_card("已取消，没有切换。", title))
+        return "runtime_switch_cancelled"
+    selected = action.get("selected")
+    rows = await runtime_switch.confirm(
+        session, state, user, selected if isinstance(selected, dict) else {}
+    )
+    state.status = "submitted"
+    # 记下卡片的消息：各个作业有了结论时按它原地更新。
+    message_id = inbound.reply_context.get("message_id")
+    state.state = {**state.state, "rows": rows, "message_id": message_id}
+    card = runtime_switch.card(state.state["origin_task_id"], state.id, rows, phase="progress")
+    await _update(session, bot, inbound, card)
+    return "runtime_switch_queued"
+
+
+def _note_card(text: str, title: str = "建任务") -> dict[str, Any]:
     return {
         "schema": "2.0",
-        "header": {"template": "grey", "title": {"tag": "plain_text", "content": "建任务"}},
+        "header": {"template": "grey", "title": {"tag": "plain_text", "content": title}},
         "body": {"elements": [{"tag": "div", "text": {"tag": "plain_text", "content": text}}]},
     }
 

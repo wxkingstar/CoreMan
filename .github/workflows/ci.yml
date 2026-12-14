@@ -85,7 +85,7 @@ jobs:
           fi
 
   python:
-    name: Python tests (shard ${{ matrix.shard }}/4)
+    name: Python tests (shard ${{ matrix.shard }}/8)
     # With the repository variable CI_SELF_HOSTED=true, branches of this repository run on the
     # maintainer's ephemeral runners (scripts/ci-runner/runner-pool.sh). Fork PRs and Dependabot
     # always stay on GitHub-hosted runners: their code must never reach a self-hosted machine.
@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     services:
       postgres:
         image: postgres:16
@@ -144,13 +144,24 @@ jobs:
           -c "SELECT pg_reload_conf()"
       - name: Pytest
         # One database per xdist worker, created next to TEST_DATABASE_URL (tests/conftest.py).
-        # --shard deals the collected tests round-robin across the matrix jobs.
+        # --shard hands whole test files to the matrix jobs, balanced by tests/shard_durations.json;
+        # a job never imports another job's files.
         env:
           TEST_DATABASE_URL: postgresql+asyncpg://coreman:coreman@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/coreman_test
-        run: uv run pytest -q -n auto --dist worksteal --durations=15 --shard ${{ matrix.shard }}/4
+        run: >-
+          uv run pytest -q -n auto --dist worksteal --durations=15 --shard ${{ matrix.shard }}/8
+          --junitxml="$RUNNER_TEMP/junit.xml"
+      - name: Upload test timings
+        # Feeds scripts/update-shard-durations.py when the shards drift out of balance.
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pytest-junit-${{ matrix.shard }}
+          path: ${{ runner.temp }}/junit.xml
+          retention-days: 14
 
   web:
-    name: Web (lint, type check, vitest, build)
+    name: Web (lint, type check, build)
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     defaults:
@@ -161,16 +172,51 @@ jobs:
         with:
           persist-credentials: false
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        id: node
         with:
           # package.json engines: >=22.12.0; "22" resolves to the newest 22.x release.
           node-version: "22"
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-      - run: npm ci
+      # The whole node_modules, keyed by the lock file: a hit skips `npm ci` (about 35 seconds).
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: node-modules-${{ runner.os }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('web/package-lock.json') }}
+      - if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci
       - run: npm run lint
-      - run: npx vue-tsc --noEmit
-      - run: npx vitest run
+      # `npm run build` runs `vue-tsc --noEmit` first, so the type check needs no step of its own.
       - run: npm run build
+
+  web-tests:
+    name: Web tests (vitest ${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        id: node
+        with:
+          node-version: "22"
+      - name: Restore node_modules
+        id: node-modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: web/node_modules
+          key: node-modules-${{ runner.os }}-${{ steps.node.outputs.node-version }}-${{ hashFiles('web/package-lock.json') }}
+      - if: steps.node-modules.outputs.cache-hit != 'true'
+        run: npm ci
+      - run: npx vitest run --shard=${{ matrix.shard }}/2
 
   go:
     name: Go drivers (vet, race tests)

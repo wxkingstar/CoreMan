@@ -113,6 +113,24 @@ def test_removed_worktree_is_rebuilt_from_its_branch(repo):
     assert (worktree.ensure(repo, "s1") / "work.txt").read_text() == "kept"
 
 
+def test_worktree_whose_branch_is_held_elsewhere_is_rebuilt_detached(repo):
+    """别的会话删了本会话的 worktree、又把分支检出到自己那里：本会话下一轮照常能开始。"""
+    tree = worktree.ensure(repo, "s1")
+    (tree / "work.txt").write_text("kept")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "work")
+    other = worktree.ensure(repo, "s2")
+    git(repo, "worktree", "remove", str(tree))
+    git(other, "switch", "-q", "coreman/session-s1")
+
+    rebuilt = worktree.ensure(repo, "s1")
+    assert rebuilt == tree and (rebuilt / "work.txt").read_text() == "kept"
+    assert git(rebuilt, "branch", "--show-current") == ""
+    assert git(rebuilt, "rev-parse", "HEAD") == git(repo, "rev-parse", "coreman/session-s1")
+    # 占着分支的那个 worktree 原样不动。
+    assert git(other, "branch", "--show-current") == "coreman/session-s1"
+
+
 def test_refresh_fast_forwards_clean_main_checkout(repo, remote):
     worktree.ensure(repo, "s1")
     push_upstream(remote, "two\n")
@@ -148,12 +166,197 @@ def test_refresh_prunes_only_idle_merged_worktrees(repo):
     fresh = worktree.ensure(repo, "fresh")
     old = time.time() - worktree.IDLE_SECONDS - 60
     for tree in (merged, pushed, unpushed):
-        os.utime(tree, (old, old))
+        worktree.mark_used(tree, old)
     worktree.refresh(repo)
     assert not merged.exists()
     assert "coreman/session-merged" not in git(repo, "branch")
     # 没合并的（推没推送都一样）不清理，由人审查；没闲置够的也不动。
     assert pushed.exists() and unpushed.exists() and fresh.exists()
+
+
+def commit_in(tree, name, text="x"):
+    (tree / name).write_text(text)
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", name)
+
+
+def make_idle(*trees):
+    old = time.time() - max(worktree.IDLE_SECONDS, worktree.CLEAN_SECONDS) - 60
+    for tree in trees:
+        worktree.mark_used(tree, old)
+    return old
+
+
+def test_idle_time_survives_a_switch_that_refreshes_directory_times(repo):
+    """换机同步把 worktree 目录的修改时间刷新成落位的时刻：闲置按使用记号算，照样清理。"""
+    tree = worktree.ensure(repo, "moved")
+    commit_in(tree, "done.txt")
+    git(tree, "push", "-q", "origin", "coreman/session-moved:main")
+    make_idle(tree)
+    os.utime(tree)
+    worktree.refresh(repo)
+    assert not tree.exists()
+
+
+def test_worktree_without_a_use_mark_starts_counting_from_its_directory_time(repo):
+    """升级前建的 worktree 没有记号：第一次刷新按目录时间补上，之后目录时间再变也不重新计时。"""
+    tree = worktree.ensure(repo, "legacy")
+    commit_in(tree, "work.txt")  # 没合并：留着，只看计时
+    mark = worktree.admin_dir(tree) / worktree.USED_MARK
+    mark.unlink()
+    old = time.time() - 3600
+    os.utime(tree, (old, old))
+    worktree.refresh(repo)
+    assert int(mark.read_text()) == int(old)
+    os.utime(tree)
+    assert int(worktree.last_used(tree)) == int(old)
+    # 用一次就更新。
+    worktree.ensure(repo, "legacy")
+    assert worktree.last_used(tree) > old + 3000
+
+
+def test_tracked_secret_named_file_dropped_by_an_old_switch_is_put_back_before_pruning(repo):
+    (repo / ".env.example").write_text("KEY=\n")
+    git(repo, "add", "-f", ".env.example")
+    git(repo, "commit", "-q", "-m", "example")
+    git(repo, "push", "-q", "origin", "main")
+    merged_tree = worktree.ensure(repo, "scarred")
+    open_tree = worktree.ensure(repo, "scarred-open")
+    commit_in(open_tree, "work.txt")
+    (open_tree / "work.txt").write_text("changed")
+    for tree in (merged_tree, open_tree):
+        (tree / ".env.example").unlink()
+    make_idle(merged_tree, open_tree)
+    worktree.refresh(repo)
+    # 只差这一个文件的已合并 worktree 照常删掉；没合并的把文件放回来，别的改动不动。
+    assert not merged_tree.exists()
+    assert (open_tree / ".env.example").read_text() == "KEY=\n"
+    assert (open_tree / "work.txt").read_text() == "changed"
+
+
+def test_refresh_prunes_squash_merged_and_remotely_deleted_branches(repo, remote):
+    squashed = worktree.ensure(repo, "squashed")
+    commit_in(squashed, "a.txt", "a")
+    commit_in(squashed, "b.txt", "b")
+    # 主干上 squash 成一个提交（内容一样，提交不同）。
+    seed, bare = remote
+    git(seed, "pull", "-q", str(bare), "main")
+    (seed / "a.txt").write_text("a")
+    (seed / "b.txt").write_text("b")
+    git(seed, "add", ".")
+    git(seed, "commit", "-q", "-m", "squash")
+    git(seed, "push", "-q", str(bare), "main")
+    gone = worktree.ensure(repo, "gone")
+    commit_in(gone, "c.txt")
+    git(gone, "push", "-q", "-u", "origin", "coreman/session-gone")
+    git(repo, "push", "-q", "origin", "--delete", "coreman/session-gone")
+    open_ = worktree.ensure(repo, "open")
+    commit_in(open_, "d.txt")
+    git(open_, "push", "-q", "-u", "origin", "coreman/session-open")
+    make_idle(squashed, gone, open_)
+    worktree.refresh(repo)
+    assert not squashed.exists() and not gone.exists()
+    branches = git(repo, "branch")
+    assert "session-squashed" not in branches and "session-gone" not in branches
+    # 推送了、远端分支还在、没合并的照旧留着。
+    assert open_.exists()
+
+
+def test_refresh_moves_untracked_leftovers_to_trash_but_keeps_tracked_changes(repo):
+    leftover = worktree.ensure(repo, "leftover")
+    commit_in(leftover, "done.txt")
+    git(leftover, "push", "-q", "origin", "coreman/session-leftover:main")
+    (leftover / "shot.png").write_text("png")
+    (leftover / "notes").mkdir()
+    (leftover / "notes" / "a.md").write_text("note")
+    edited = worktree.ensure(repo, "edited")
+    (edited / "README.md").write_text("edited\n")
+    make_idle(leftover, edited)
+    worktree.refresh(repo)
+    assert not leftover.exists()
+    trash = repo / worktree.DIRECTORY / worktree.TRASH
+    [kept] = list(trash.iterdir())
+    assert kept.name.startswith("leftover-")
+    assert (kept / "shot.png").read_text() == "png"
+    assert (kept / "notes" / "a.md").read_text() == "note"
+    # 已跟踪文件有改动：不删。
+    assert (edited / "README.md").read_text() == "edited\n"
+    # 回收站里的过期了就清掉。
+    worktree.refresh(repo, now=time.time() + worktree.TRASH_SECONDS + 60)
+    assert not kept.exists()
+
+
+def test_refresh_prunes_merged_worktrees_whose_branch_was_renamed(repo, remote):
+    """Agent 把会话分支改了名或另起了分支：按位置认，已合并的照样清。"""
+    renamed = worktree.ensure(repo, "renamed")
+    git(renamed, "branch", "-m", "fix/login")
+    commit_in(renamed, "done.txt")
+    git(renamed, "push", "-q", "origin", "fix/login:main")
+    # 另起分支，主干上 squash 合并：提交不在主干里，内容在。
+    forked = worktree.ensure(repo, "forked")
+    git(forked, "switch", "-q", "-c", "feat/report")
+    commit_in(forked, "a.txt", "a")
+    seed, bare = remote
+    git(seed, "pull", "-q", str(bare), "main")
+    (seed / "a.txt").write_text("a")
+    git(seed, "add", ".")
+    git(seed, "commit", "-q", "-m", "squash")
+    git(seed, "push", "-q", str(bare), "main")
+    open_ = worktree.ensure(repo, "open")
+    git(open_, "branch", "-m", "fix/open")
+    commit_in(open_, "b.txt")
+    git(open_, "push", "-q", "-u", "origin", "fix/open")
+    unpushed = worktree.ensure(repo, "unpushed")
+    git(unpushed, "branch", "-m", "fix/local")
+    commit_in(unpushed, "c.txt")
+    edited = worktree.ensure(repo, "edited")
+    git(edited, "branch", "-m", "fix/edited")
+    (edited / "README.md").write_text("edited\n")
+    detached = worktree.ensure(repo, "detached")
+    git(detached, "checkout", "-q", "--detach")
+    make_idle(renamed, forked, open_, unpushed, edited, detached)
+
+    worktree.refresh(repo)
+
+    assert not renamed.exists() and not forked.exists()
+    branches = git(repo, "branch", "--format=%(refname:short)").split()
+    # 提交都在主干里的分支随 worktree 删；squash 合并的分支不是平台起的，留在主仓库里。
+    assert "fix/login" not in branches and "feat/report" in branches
+    # 另起分支后剩下的会话分支也删掉，下次这个会话从最新主干重建。
+    assert "coreman/session-forked" not in branches
+    again = worktree.ensure(repo, "forked")
+    assert (again / "done.txt").exists() and (again / "a.txt").exists()
+    # 没合并的（推没推送都一样）、已跟踪文件有改动的、没有分支的：不动。
+    assert open_.exists() and unpushed.exists() and detached.exists()
+    assert (edited / "README.md").read_text() == "edited\n"
+    assert {"fix/open", "fix/local", "fix/edited"} <= set(branches)
+
+
+def test_refresh_removes_ignored_directories_from_idle_worktrees(repo):
+    (repo / ".gitignore").write_text("dist/\nnode_modules/\n*.log\n.claude/settings.local.json\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-q", "-m", "ignore")
+    git(repo, "push", "-q", "origin", "main")
+    tree = worktree.ensure(repo, "busy")
+    commit_in(tree, "work.txt")  # 没合并：worktree 本身留着
+    for name in ("dist", "node_modules/pkg"):
+        (tree / name).mkdir(parents=True)
+        (tree / name / "file.js").write_text("x")
+    (tree / "debug.log").write_text("log")
+    (tree / ".claude").mkdir()
+    (tree / ".claude" / "settings.local.json").write_text("{}")
+    fresh = worktree.ensure(repo, "fresh-busy")
+    commit_in(fresh, "work.txt")
+    (fresh / "dist").mkdir()
+    old = make_idle(tree)
+    worktree.refresh(repo)
+    assert tree.exists() and (tree / "work.txt").exists()
+    assert not (tree / "dist").exists() and not (tree / "node_modules").exists()
+    # 被忽略的单个文件与 Agent 配置不动；闲置计时不因清理清零。
+    assert (tree / "debug.log").exists() and (tree / ".claude" / "settings.local.json").exists()
+    assert abs(tree.stat().st_mtime - old) < 1
+    # 没闲置够的不动。
+    assert (fresh / "dist").exists()
 
 
 async def test_daemon_rewrites_working_dir_only_for_dev_mode(tmp_path, repo, monkeypatch):
@@ -195,6 +398,53 @@ async def test_daemon_rewrites_working_dir_only_for_dev_mode(tmp_path, repo, mon
     assert forwarded[0]["working_dir"] == str(repo / ".coreman-worktrees" / "s1")
     assert forwarded[1]["working_dir"] == str(repo)
     assert "worktree" not in forwarded[0] and "worktree" not in forwarded[1]
+
+
+async def test_daemon_reports_a_worktree_it_cannot_prepare(tmp_path, repo, monkeypatch, caplog):
+    """建不出会话 worktree：回带原因的 500，不按调用中断上报（平台会当成连接中断反复重试）。"""
+    import runtime_daemon.daemon as module
+
+    config = tmp_path / "config.json"
+    root = repo.parent
+    config.write_text(json.dumps({"workspace_root": str(root), "api_url": "http://localhost"}))
+    node = Daemon(config)
+    node.agents["claude"] = Agent(
+        root=root, api_url="http://localhost", token="x" * 32, relay_id="test", home=tmp_path
+    )
+
+    def unreachable(**_):
+        raise AssertionError("请求不该到驱动")
+
+    monkeypatch.setattr(module.httpx, "AsyncHTTPTransport", unreachable)
+    sent = []
+
+    async def send_frames(identity, frames):
+        sent.extend(frames)
+
+    node.send_frames = send_frames
+    node.socket_dir = tmp_path
+    # 目录已被占用且不是 worktree：建不出来。
+    blocked = repo / ".coreman-worktrees" / "s1"
+    blocked.mkdir(parents=True)
+    (blocked / "stray.txt").write_text("x")
+    body = {"working_dir": str(repo), "session_id": "s1", "worktree": True}
+    await node.execute(
+        {
+            "id": "t",
+            "provider": "claude",
+            "method": "POST",
+            "path": "/v1/chat/completions",
+            "body": base64.b64encode(json.dumps(body).encode()).decode(),
+        }
+    )
+    assert sent[-1]["done"] is True and not any(frame.get("error") for frame in sent)
+    assert sent[0]["status_code"] == 500
+    assert json.loads(b"".join(base64.b64decode(frame["data"]) for frame in sent)) == {
+        "error": {
+            "code": "workspace_prepare_failed",
+            "message": "会话 worktree 目录已存在且不是 worktree",
+        }
+    }
 
 
 @pytest.fixture
@@ -252,3 +502,100 @@ def test_refresh_handles_repositories_inside_a_multi_repo_workspace(workspace, r
 def test_daemon_writes_the_worktree_command(tmp_path):
     script = worktree.command_script(tmp_path / "release")
     assert "runtime_daemon.worktree import main" in script and script.startswith("#!/bin/sh")
+
+
+def ignored_tree(repo, session):
+    """一个已合并（空分支）、装了被忽略依赖的 worktree。"""
+    with open(repo / ".git" / "info" / "exclude", "a") as handle:
+        handle.write("node_modules/\n")
+    tree = worktree.ensure(repo, session)
+    (tree / "node_modules" / "pkg").mkdir(parents=True)
+    (tree / "node_modules" / "pkg" / "index.js").write_text("x")
+    return tree
+
+
+def test_clean_idle_only_drops_ignored_directories_and_keeps_worktrees(repo, workspace):
+    idle, fresh = ignored_tree(repo, "idle"), ignored_tree(repo, "fresh")
+    nested = ignored_tree(workspace / "repos" / "api", "idle")
+    old = make_idle(idle, nested)
+    worktree.clean_idle(repo)
+    worktree.clean_idle(workspace)
+    # 已合并的空分支也不删：旧目录是换回来时的同步基准。
+    for tree in (idle, nested):
+        assert (tree / ".git").is_file() and not (tree / "node_modules").exists()
+        assert abs(tree.stat().st_mtime - old) < 1
+    assert (fresh / "node_modules" / "pkg" / "index.js").exists()
+
+
+def orphan(repo, name):
+    """换机增量同步删掉 .git 和源码后剩下的残留：只有被忽略的依赖目录和 .env。"""
+    left = repo / worktree.DIRECTORY / name
+    (left / "web" / "node_modules" / "pkg").mkdir(parents=True)
+    (left / "web" / "node_modules" / "pkg" / "index.js").write_text("x")
+    (left / ".env").write_text("A=1\n")
+    return left
+
+
+def test_refresh_and_clean_idle_drop_idle_orphaned_worktree_directories(repo, workspace):
+    live = ignored_tree(repo, "live")
+    old, fresh = orphan(repo, "old"), orphan(repo, "fresh")
+    trash = repo / worktree.DIRECTORY / worktree.TRASH / "kept"
+    trash.mkdir(parents=True)
+    nested = orphan(workspace / "repos" / "api", "old")
+    worktree.ensure(workspace / "repos" / "api", "live")
+    make_idle(old, nested, trash)
+    worktree.refresh(repo)
+    worktree.clean_idle(workspace)
+    assert not old.exists() and not nested.exists()
+    # 刚留下的（可能正在建）、回收站、真正的 worktree 都不动。
+    assert (fresh / ".env").exists() and trash.exists()
+    assert (live / ".git").is_file()
+    # 残留没了，同名会话可以重新建 worktree。
+    assert (worktree.ensure(repo, "old") / ".git").is_file()
+
+
+def make_agent(root, tmp_path):
+    return Agent(
+        root=root,
+        home=tmp_path / "home",
+        api_url="https://coreman.example",
+        token="synthetic-test-token-123456789",
+        relay_id="test-relay",
+    )
+
+
+def mark(directory, **extra):
+    (directory / ".coreman-workspace.json").write_text(json.dumps({"bot_id": "b1", **extra}))
+
+
+def test_agent_cleans_stale_workspaces_it_no_longer_serves(tmp_path, repo, remote):
+    root = repo.parent
+    mine = root / "mine"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(mine))
+    syncing = root / "syncing"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(syncing))
+    unmarked = root / "other-system"
+    git(tmp_path, "clone", "-q", str(remote[1]), str(unmarked))
+    trees = {d.name: ignored_tree(d, "s1") for d in (repo, mine, syncing, unmarked)}
+    make_idle(*trees.values())
+    mark(repo)
+    mark(mine)
+    mark(syncing, syncing=True)
+    agent = make_agent(root, tmp_path)
+    agent.clean_stale_worktrees([str(mine)])
+    # 换走的员工：删依赖；本实例在用的交给 refresh；同步到一半的、不是员工目录的都不动。
+    assert not (trees["bot"] / "node_modules").exists()
+    for name in ("mine", "syncing", "other-system"):
+        assert (trees[name] / "node_modules" / "pkg" / "index.js").exists()
+
+
+def test_agent_skips_stale_cleanup_while_a_workspace_operation_runs(tmp_path, repo):
+    mark(repo)
+    tree = ignored_tree(repo, "s1")
+    make_idle(tree)
+    agent = make_agent(repo.parent, tmp_path)
+    with agent.lock:
+        agent.clean_stale_worktrees([])
+    assert (tree / "node_modules").exists()
+    agent.clean_stale_worktrees([])
+    assert not (tree / "node_modules").exists()

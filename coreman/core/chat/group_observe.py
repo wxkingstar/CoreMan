@@ -22,6 +22,7 @@ from collections import OrderedDict
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
@@ -48,6 +49,9 @@ FIRST_DELAY_SECONDS = 3
 # 判断与插话带的最近群消息：最多这么多条，且只取这段时间内的。
 CONTEXT_LIMIT = 20
 CONTEXT_WINDOW = timedelta(minutes=30)
+# 旁听的调度员被 @ 时，要处理的是它上次处理之后的全部消息：往回最多看这么久、这么多条。
+BACKLOG_LIMIT = 100
+BACKLOG_WINDOW = timedelta(days=3)
 TEXT_LIMIT = 1000
 MUTE = timedelta(hours=2)
 # 插话回合跑了这么久还没说完，先在群里回一句「我看一下」，免得大家以为没人管、各自去做。
@@ -73,6 +77,12 @@ log = get_logger(__name__)
 
 def observing(bot: Bot) -> bool:
     return bot.platform == "feishu" and bot.group_observe != "off"
+
+
+def dispatch_live(mode: str, *, mentioned: bool, solo: bool = False) -> bool:
+    """调度员这一轮是不是真的安排（分派、追加、回话）：开启档都安排；旁听档平时只看只记，
+    有人 @ 了它才安排。单人群里那位真人的话只可能是对它说的，不用 @ 也算。"""
+    return mode == "on" or (mode == "shadow" and (mentioned or solo))
 
 
 def task_session_key(chat_id: str) -> str:
@@ -116,9 +126,11 @@ async def note(
 ) -> bool:
     """一条群消息落库后记账：人说话清零机器人连发计数；人没 @ 它的消息排一个判断任务。
 
-    @ 机器人的消息照常走对话，清掉待判断：回答完不再主动补一句。例外是开启中的调度员：
+    @ 机器人的消息照常走对话，清掉待判断：回答完不再主动补一句。例外是调度员（开启或旁听）：
     人 @ 它说的话（`request`：不是命令、不是在回答它的求助）同样是要它安排的事，和没 @ 的
     消息一样攒进这一批、交给调度回合（能分派、牵头、追加，也能直接回一句），不走普通对话。
+    旁听（shadow）的调度员平时只看只记，被 @ 时也这样交给调度：走普通对话的话它派不了活、
+    记不进任务，却可能答一句「已交给谁」。
     返回这条消息是不是这样交给了调度；是的话调用方不再排对话任务。
     """
     now = datetime.now(UTC)
@@ -128,7 +140,11 @@ async def note(
         found = (
             await session.execute(select(Bot.group_role, Bot.group_observe).where(Bot.id == bot_id))
         ).first()
-        to_dispatch = found is not None and tuple(found) == ("dispatcher", "on")
+        to_dispatch = (
+            found is not None
+            and found[0] == "dispatcher"
+            and dispatch_live(found[1], mentioned=True)
+        )
     # 别的机器人发的消息（插话、答复、AI 员工之间求助）只记上下文，不排判断：
     # 该不该接话只看人说了什么；人那条还没判断的照旧等着。
     # 调度员收到 @ 了 AI 员工的消息也一样只记上下文：人已经点名了，不用它安排。
@@ -256,11 +272,18 @@ async def transcript(
     """最近的群消息（别人发的入站消息 + 本机器人自己发的），按时间排好。
 
     发言人用通讯录名字，认不出的按出场顺序叫「同事 N」，其他机器人叫「机器人 N」。
-    给了 `new_since`（这一批的 `pending_since`）时，此后别人发的消息标为 `new`。
+    给了 `new_since`（这一批的起点）时，此后别人发的消息标为 `new`。起点比平时看的范围更早
+    （旁听的调度员上次处理之后隔了很久才被 @）时，往回看到起点，最多 `BACKLOG_WINDOW`、
+    `BACKLOG_LIMIT` 条。
     别的机器人发的卡片事件里没有正文：存档里有的直接换成正文，没有的标上 `unread_card`，
     由调用方用 `read_cards`（不持锁时）或 `known_cards` 补上。
     """
-    since = (now or datetime.now(UTC)) - CONTEXT_WINDOW
+    now = now or datetime.now(UTC)
+    since = now - CONTEXT_WINDOW
+    limit = CONTEXT_LIMIT
+    if new_since is not None and new_since < since:
+        since = max(new_since, now - BACKLOG_WINDOW)
+        limit = BACKLOG_LIMIT
     inbound = (
         await session.execute(
             select(InboundEvent.id, InboundEvent.received_at, InboundEvent.payload)
@@ -271,7 +294,7 @@ async def transcript(
                 InboundEvent.received_at >= since,
             )
             .order_by(InboundEvent.id.desc())
-            .limit(CONTEXT_LIMIT)
+            .limit(limit)
         )
     ).all()
     sent = (
@@ -283,7 +306,7 @@ async def transcript(
                 FeishuSentMessage.created_at >= since,
             )
             .order_by(FeishuSentMessage.created_at.desc())
-            .limit(CONTEXT_LIMIT)
+            .limit(limit)
         )
     ).all()
     # open_id 按应用区分，通讯录里存的是同步应用的 open_id，对不上机器人自己的应用；
@@ -335,7 +358,7 @@ async def transcript(
         if text:
             lines.append(Line(created_at, bot.name, "self", str(text)[:TEXT_LIMIT]))
     lines.sort(key=lambda line: line.at)
-    return lines[-CONTEXT_LIMIT:]
+    return lines[-limit:]
 
 
 def _event_message(payload: dict[str, Any]) -> dict[str, Any]:
@@ -512,7 +535,19 @@ def _message_text(payload: dict[str, Any]) -> str:
     return "\n".join(str(p.get("text") or "") for p in parts if p.get("type") == "text").strip()
 
 
-def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
+def _stamp(at: datetime, now: datetime) -> str:
+    """一条消息什么时候发的：当天只写时刻，更早的带上日期（agent 看时间用的那个时区）。"""
+    from coreman.core.prompting.system_prompt import CLOCK_TIMEZONE
+
+    zone = ZoneInfo(CLOCK_TIMEZONE)
+    local = at.astimezone(zone)
+    same_day = local.date() == now.astimezone(zone).date()
+    return local.strftime("%H:%M" if same_day else "%m-%d %H:%M")
+
+
+def transcript_note(
+    lines: list[Line], *, interject: bool = False, now: datetime | None = None
+) -> str:
     """交给 agent 的本轮块：最近群聊记录。只有开了旁听的机器人才有（以前只看得到 @ 它的话）。
 
     记录只是背景：本轮要处理的是本轮块之后那条消息（调用方要先把它从 `lines` 里去掉）。
@@ -520,8 +555,9 @@ def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
     """
     if not lines:
         return ""
+    now = now or datetime.now(UTC)
     body = "\n".join(
-        f"- {'【新】' if line.new else ''}{line.sender}"
+        f"- {'【新】' if line.new else ''}[{_stamp(line.at, now)}] {line.sender}"
         f"{'（你）' if line.sender_kind == 'self' else ''}"
         f"{'（机器人）' if line.sender_kind == 'bot' else ''}: {line.text}"
         for line in lines
@@ -529,19 +565,19 @@ def transcript_note(lines: list[Line], *, interject: bool = False) -> str:
     if any(line.new for line in lines):
         # 插话或调度回合，判断的是好几条新消息（例如它忙着回复上一条时群里陆续发的）。
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚）。标【新】的和本轮块之后那条消息，"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间）。标【新】的和本轮块之后那条消息，"
             "是你上次看群之后新来的一批（可能是你忙着回复别的消息时陆续发的，你那时的回复"
             "没看到它们）：这一批里需要你回应的，在这一轮里一并处理，几件事就分别说清对应哪条；"
             "记录里其他内容用来理解上下文，不要回应："
         )
     elif interject:
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚）。本轮要回应的是本轮块之后那条消息"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间）。本轮要回应的是本轮块之后那条消息"
             "所在的话题；记录用来理解这个话题，其他话题不要回应："
         )
     else:
         head = (
-            "这个群在本轮消息之前的聊天记录（从早到晚，只作背景参考）。本轮只处理本轮块之后"
+            "这个群在本轮消息之前的聊天记录（从早到晚，方括号里是发出的时间，只作背景参考）。本轮只处理本轮块之后"
             "当前发言人发来的这条消息；记录里更早的问题和请求不是本轮任务，不要去处理或回答，"
             "除非这条消息是在接着记录里的内容说（例如「上面那个」「刚才说的」「你看下」，"
             "这时指的通常是记录里最近的相关消息）："

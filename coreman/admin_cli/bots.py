@@ -35,6 +35,7 @@ AUTO_SWITCH_TRIGGER_TEXT = {
     "pre_turn": "开轮前",
     "limit_hit": "轮中撞限",
     "manual_evacuate": "手动迁出",
+    "dispatcher_request": "调度员代切",
 }
 AUTO_SWITCH_MODE_TEXT = {"off": "关", "observe": "只记录", "on": "开"}
 # 记录接口 /gates 返回的各项：（键，名称）。
@@ -78,6 +79,12 @@ def register(sub: Any) -> None:
             "额度用完时自动换：on 席位、节点、另一种 AI 都可换，"
             "same_model 只换到还能用当前模型的地方，seat_only 只换席位，off 不换"
         ),
+    )
+    p.add_argument(
+        "--pin-model",
+        type=on_off,
+        metavar="on|off",
+        help="固定模型：平台替它换运行时时不换到另一种 AI，没有余量也不换",
     )
     p = leaf(ops, "delete", "删除 AI 员工", delete)
     p.add_argument("bot")
@@ -218,6 +225,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("工作目录状态", "workspace_state"),
             ("富卡片回复", "rich_cards"),
             ("自动切换", lambda b: AUTO_SWITCH_TEXT.get(b.get("auto_switch") or "", "-")),
+            ("固定模型", lambda b: "是" if b.get("model_pinned") else "否"),
             ("任务超时（秒）", "sse_timeout_seconds"),
             ("协作者", "member_count"),
             (
@@ -286,6 +294,7 @@ async def set_bot(c: AdminClient, args: argparse.Namespace) -> int:
             "rich_cards": "rich_cards",
             "timeout": "sse_timeout_seconds",
             "auto_switch": "auto_switch",
+            "pin_model": "model_pinned",
         },
     )
     if args.effort is not None:

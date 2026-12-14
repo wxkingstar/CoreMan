@@ -4,6 +4,7 @@ import LoadState from '@/components/LoadState.vue'
 import TruncatedText from '@/components/TruncatedText.vue'
 import SkillEditorDialog from '@/components/skills/SkillEditorDialog.vue'
 import SkillLocalInstallDialog from '@/components/skills/SkillLocalInstallDialog.vue'
+import SkillMcpPoolDialog from '@/components/skills/SkillMcpPoolDialog.vue'
 import SkillPresetDialog from '@/components/skills/SkillPresetDialog.vue'
 import SkillSourceDialog from '@/components/skills/SkillSourceDialog.vue'
 import { useListQuery } from '@/composables/useListQuery'
@@ -23,6 +24,7 @@ const skillDialog = ref<InstanceType<typeof SkillEditorDialog>>()
 const sourceDialog = ref<InstanceType<typeof SkillSourceDialog>>()
 const presetDialog = ref<InstanceType<typeof SkillPresetDialog>>()
 const localDialog = ref<InstanceType<typeof SkillLocalInstallDialog>>()
+const poolDialog = ref<InstanceType<typeof SkillMcpPoolDialog>>()
 const filtered = computed(() => rows.value.filter(row => (!sourceFilter.value || row.source_id === sourceFilter.value) && `${row.name} ${row.description}`.toLowerCase().includes(query.value.toLowerCase())))
 const sourceName = (id: string) => sources.value.find(source => source.id === id)?.label ?? '—'
 const sourceCount = (id: string) => rows.value.filter(row => row.source_id === id).length
@@ -268,7 +270,7 @@ onMounted(load)
           </el-table-column>
           <el-table-column
             :label="t('common.actions')"
-            :width="manager ? 300 : 110"
+            :width="manager ? 360 : 110"
             fixed="right"
           >
             <template #default="{ row }">
@@ -289,6 +291,15 @@ onMounted(load)
                     @click="edit(row)"
                   >
                     {{ t('common.edit') }}
+                  </el-button>
+                  <el-button
+                    v-if="row.install_type === 'mcp' && row.mcp_oauth"
+                    link
+                    type="primary"
+                    :data-test="'mcp-pool-' + row.name"
+                    @click="poolDialog?.open(row)"
+                  >
+                    {{ t('skillEditor.mcpPool') }}
                   </el-button>
                   <el-button
                     link
@@ -483,6 +494,7 @@ onMounted(load)
       @saved="load"
     />
     <SkillLocalInstallDialog ref="localDialog" />
+    <SkillMcpPoolDialog ref="poolDialog" />
   </section>
 </template>
 <style scoped>

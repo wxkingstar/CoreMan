@@ -199,6 +199,31 @@ def test_cited_and_summary() -> None:
     assert wiki.summary("没按格式写") == "没按格式写"
 
 
+def test_still_cited_skips_logs_and_batch_ranges() -> None:
+    tree = {
+        "docs/a.md": "一（K-7）",
+        "docs/index-决策与日志.md": "四批（K-20 至 K-29）的编译记录，另见 K-8",
+        "docs/log.md": "清除 K-7、K-9",
+        "docs/log-归档-3.md": "（K-30 至 K-39），K-40",
+        "docs/logbook.md": "K-50",
+    }
+    assert wiki.still_cited(tree) == {7, 8, 50}
+
+
+def test_old_compile_logs_are_frozen() -> None:
+    # 编译和清除回合都不再往日志里追加，日志超长也不再起整理回合。
+    for prompt in (wiki.SYSTEM_PROMPT, wiki.PURGE_PROMPT):
+        assert "末尾追加" not in prompt
+    long = "x" * (wiki.PAGE_CHARS + 1)
+    tree = {
+        "docs/index.md": "[日志](log.md) [归档](log-归档-1.md) [甲](a.md)",
+        "docs/log.md": long,
+        "docs/log-归档-1.md": long,
+        "docs/a.md": long,
+    }
+    assert [(p.kind, p.path) for p in wiki.lint(tree)] == [("page_too_long", "docs/a.md")]
+
+
 def test_source_label_uses_names_and_falls_back_to_keys() -> None:
     def item(kind: str, ref: str) -> SimpleNamespace:
         return SimpleNamespace(source_kind=kind, source_ref=ref)
@@ -356,3 +381,18 @@ def test_chat_state_names_why_a_group_is_not_read() -> None:
     assert runner.chat_state(SimpleNamespace(manual=True, skip_reason="external")) == "manual"  # type: ignore[arg-type]
     assert runner.chat_state(SimpleNamespace(manual=False, skip_reason="solo")) == "solo"  # type: ignore[arg-type]
     assert runner.chat_state(SimpleNamespace(manual=False, skip_reason=None)) == "scanning"  # type: ignore[arg-type]
+
+
+def test_runs_table_shows_total_and_phase_durations() -> None:
+    from coreman.admin_cli.knowledge import durations
+
+    row = durations(
+        {
+            "started_at": "2026-12-05T18:04:40+00:00",
+            "finished_at": "2026-12-05T18:30:30Z",
+            "detail": {"timings": {"collect": 12.4, "extract": 1110.0, "compile": 330.0}},
+        }
+    )
+    assert row["duration"] == "25.8m"
+    assert row["phases"] == "读12s 抽18.5m 编5.5m"
+    assert durations({"started_at": None})["duration"] == ""

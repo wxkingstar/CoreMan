@@ -42,6 +42,9 @@ from coreman.runtime.gateway_feishu.child import (
     POOL_SIZE,
     WAKE_CHANNELS,
     _sleep_unless_stopped,
+    give_up_app_lock,
+    linger,
+    take_app_lock,
     wait_for_notice,
 )
 from coreman.runtime.gateway_feishu.transport import LeaseLost
@@ -101,7 +104,7 @@ def wire(
     generation: int,
     guard: AsyncConnection | None,
 ) -> tuple[AppOutbound, AssistantInbound]:
-    """出站与入站两半：共用会话工厂、客户端与应用租约的围栏。"""
+    """出站与入站两半：共用会话工厂与客户端；应用租约的围栏只管出站。"""
     outbound = AppOutbound(
         factory,
         client,
@@ -118,7 +121,6 @@ def wire(
         instance_id=instance_id,
         generation=generation,
         cipher=cipher,
-        fence=outbound.fence,
     )
     return outbound, inbound
 
@@ -150,11 +152,7 @@ async def run_app(app_id: uuid.UUID, instance_id: str, generation: int) -> None:
             initial = connection_fingerprint(cipher, app)
         feishu_app_id, secret = credentials["app_id"], credentials["app_secret"]
         app_guard = await guard_engine.connect()
-        exclusive = await app_guard.scalar(
-            text("SELECT pg_try_advisory_lock(hashtextextended(:key,0))"),
-            {"key": f"feishu-app-connection:{feishu_app_id}"},
-        )
-        if not exclusive:
+        if not await take_app_lock(app_guard, feishu_app_id):
             raise RuntimeError("application already connected")
         client = FeishuClient(feishu_app_id, secret)
         outbound, inbound = wire(
@@ -188,7 +186,12 @@ async def run_app(app_id: uuid.UUID, instance_id: str, generation: int) -> None:
                 await outbound.retain(owned)  # 停用的记录：transport 与出站锁一并放掉
                 more = await outbound.round()  # 应用租约的围栏在这一轮开头查一次
             except LeaseLost:
-                raise
+                # 交接或被接管：各记录的出站锁与应用独占锁交给接手方，连接留到它连上。
+                log.info("feishu_app_child_lease_lost")
+                await outbound.retain(set())
+                await give_up_app_lock(app_guard, feishu_app_id)
+                await linger(stop, supervisor)
+                break
             except FeishuError as exc:
                 log.warning("feishu_delivery_failed", code=exc.code)
                 await _sleep_unless_stopped(stop, ERROR_BACKOFF_SECONDS)

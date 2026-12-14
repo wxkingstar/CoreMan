@@ -64,7 +64,7 @@ coreman bots enable|disable sales_bot
 coreman bots delete sales_bot --yes
 ```
 
-`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`、`--auto-switch`（额度用完时自动换运行时的范围：`on` 都可以换、`same_model` 只换到还能用当前模型的席位或同一种 AI 的实例、`seat_only` 只换席位、`off` 不换；个人助理固定为 `seat_only`）。切换运行时见下文 `switch-relay`。
+`set` 支持 `--name`、`--description`、`--model`、`--effort`（`default` 为模型默认）、`--verbosity`、`--team`（`none` 为不属于任何团队）、`--prompt-file`（`-` 为标准输入）、`--welcome`（空字符串清除）、`--rich-cards`、`--timeout`、`--auto-switch`（额度用完时自动换运行时的范围：`on` 都可以换、`same_model` 只换到还能用当前模型的席位或同一种 AI 的实例、`seat_only` 只换席位、`off` 不换；个人助理固定为 `seat_only`）、`--pin-model on|off`（固定模型：平台替它换运行时——自动切换、调度员代换、迁出节点、重新分配——只换到提供当前模型的同一种 AI，没有余量也不换到另一种 AI；人手动切换不受限）。切换运行时见下文 `switch-relay`。
 
 自动切换记录（AI 委员会与平台管理员；全平台档位用 `coreman settings set auto_switch_mode=off|observe|on` 设置，默认 `observe` 只记录、什么都不动）：
 
@@ -173,6 +173,8 @@ coreman bots workspace-write demo-bot notes/new.md 文件 --new
 coreman bots workspace-git-status demo-bot
 coreman bots workspace-git-diff demo-bot src/app.py
 coreman bots workspace-init demo-bot              # 初始化或重试初始化
+coreman bots workspace-archives demo-bot          # 转存到对象存储的旧交付物与下载链接
+coreman bots workspace-usage demo-bot             # 占用构成、换机提醒、久置 worktree、留在别的节点上的旧副本
 ```
 
 `workspace-write` 只能写 UTF-8 文本（不超过 1 MiB），会带上读到的文件哈希，读写之间文件被改过会拒绝；`--new` 只新建，目标已存在时失败。员工正在执行任务或工作目录正在迁移时不能写。
@@ -299,6 +301,16 @@ coreman skills local-install report   # 打印一条在本机安装技能的命�
 
 `create` 默认新建为停用，加 `--enable` 直接启用；与已删除的技能同名时等于恢复并按本次内容重新配置。新建来源和技能、修改来源需要 AI 委员会或平台管理员角色。访问令牌只从文件或标准输入（`-`）读，不出现在命令行和输出里；`source-set` 不给 `--token-file` 时保留原令牌，改了仓库地址则须重新给令牌或 `--remove-token`。`--category` 会替换来源的全部分类。
 
+需要 OAuth 的 MCP 技能可以打开账号池，由平台统一授权（见 [技能管理](skills-management.md) 的「账号池」）：
+
+```bash
+coreman skills mcp-pool figma [on|off]          # 查看账号池；on/off 打开或关闭
+coreman skills mcp-pool-login figma             # 打印授权链接和下一步命令
+coreman skills mcp-pool-login-complete figma <会话> '回调地址' [--label 设计1]
+coreman skills mcp-pool-account figma 设计1 [--label 新名称] [--enabled on|off]
+coreman skills mcp-pool-remove figma 设计1 --yes
+```
+
 `env-exports` 把技能的固定环境组和所选数据库合并成 `export` 语句，输出的是明文，只有平台管理员能用，每次导出都记审计。`local-install` 所有成员都能用，命令里的令牌绑定本人和技能，30 分钟内有效，只支持 Git 安装的已启用技能。
 
 <!-- 以下各章接在「## 团队与用户」之后、「## 其余操作」之前 -->
@@ -386,6 +398,7 @@ coreman users list [--keyword 词] [--team 团队] [--unassigned] [--role 角色
 coreman users show alice
 coreman users service-create svc-demo --name 演示服务账号 --email svc-demo@example.com  # 平台管理角色；邮箱前缀要等于登录名
 coreman users set alice --team sales --role team_lead --bot-accessible on
+coreman users set alice --github-login alice-gh   # GitHub 上的批准、/merge 评论认到她（见 github-webhook.md）；空字符串为清除
 coreman users enable|disable alice
 ```
 
@@ -408,6 +421,13 @@ coreman runtimes set node-1 --workspace-root /data/ai   # 节点在线且没有 
 coreman runtimes delete node-1 --yes               # 仍有 AI 员工使用（含迁移目标）时拒绝
 coreman runtimes evacuate node-1 --dry-run         # 只看每位 AI 员工会换到哪个节点，什么都不改
 coreman runtimes evacuate node-1 --yes             # 给每位员工排一个切换作业；--provider claude 只迁一种 AI
+coreman runtimes rebalance                        # 按各账号剩余额度与员工用量算出重新分配的方案，什么都不改
+coreman runtimes rebalance --apply --skip sales_bot --yes   # 按方案给要换的员工各排一个切换作业，sales_bot 不动
+coreman runtimes rebalance --apply --with-priority --yes    # 连「更优先的 AI 有余量」的员工一起换（会换 AI，默认不动）
+coreman runtimes workspace-usage                  # 全部员工工作目录的占用，从大到小（平台管理员）
+coreman runtimes workspace-copies                 # 员工换走之后留在节点上的旧副本
+coreman runtimes workspace-copy-confirm 3f2a --yes   # 确认节点报上来的旧副本，之后按期限瘦身、删除；--left-at 写实际换走的时间
+coreman runtimes workspace-copy-drop 3f2a         # 撤销一条登记，平台不再碰那个目录
 
 coreman runtimes link-create --name laptop --visibility private
 coreman runtimes link-create --proxy http://proxy.example.com:3128 --git-host git.example.com --ca-file ca.pem
@@ -418,6 +438,10 @@ coreman runtimes link-revoke 3f2a
 `link-create` 打印一行安装命令，在要注册的主机上执行即可；链接 24 小时内有效，只能用一次。
 
 `evacuate` 把节点上的 AI 员工全部换到别的节点（AI 委员会与平台管理员；节点须在线）：每位员工排一个切换作业，同一台节点的作业一个一个做，进度与结果用 `coreman bots auto-switch-log` 或 `coreman bots switch-job` 查看。默认只换到同一种 AI 的运行时，`--cross-backend` 才允许换到另一种 AI（模型会变）。个人助理不迁，只报个数。迁出不会替你排空节点：节点没在排空时多打一行提醒（别的切换仍可能把员工换到它上面），要让它保持空着先 `coreman runtimes set <节点> --draining on`。怎么挑目标、哪些员工迁不了、停掉节点之前要看什么，见 `docs/features/runtime-auto-switch.md`。
+
+`workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的（阶段「待确认」）要先 `workspace-copy-confirm` 才开始计时。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
+
+`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；同一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（去掉最忙的一天）也不超过它一个 5 小时窗口的 90%，只是这一条会超的员工只在同一种 AI 里换、不换 AI，挪了也降不到线内就一个都不挪；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
 ### 席位
 
@@ -446,6 +470,7 @@ coreman runtimes models node-1 claude
 coreman runtimes probe node-1 claude               # 健康探测并预填模型目录，不健康时退出码为 1
 coreman runtimes agent-probe node-1 claude rate-limits    # 或 health-check，节点在后台执行
 coreman runtimes usage node-1 claude               # 今天（UTC）的对话数、token 与费用
+coreman runtimes bot-usage node-1 claude --days 7  # 绑定的 AI 员工及各自最近 7 天在这个实例上的 token 与费用
 coreman runtimes status node-1 claude              # 实时状态与进行中的任务
 coreman runtimes session node-1 claude <会话 id>    # 跟看一次会话的事件流，Ctrl-C 结束
 coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off 移出
@@ -453,7 +478,7 @@ coreman runtimes assistant-pool node-1 claude on   # 加入个人助理池；off
 
 `assistant-pool` 需要 AI 委员会或平台管理员角色。只有能隔离运行、节点上没有普通员工、且与普通员工的节点不是同一个系统用户的实例才能加入，不满足时原样报原因。移出不改绑：已在上面的助理留在原处，非所有者的助理下一轮暂停并私聊通知所有者，直到管理员改绑。
 
-`backends` 与 `models` 任何成员可用（只列可见的实例）；`probe`、`agent-probe`、`usage`、`status` 需要 AI 委员会或平台管理员角色。`session` 的查看权限与管理后台的会话查看页一致：自己的私聊自己可看；管理员可看群聊与企微私聊，飞书私聊和以本人身份运行的定时任务谁都不能代看。
+`backends`、`models` 与 `bot-usage` 任何成员可用（只列可见的实例）；`probe`、`agent-probe`、`usage`、`status` 需要 AI 委员会或平台管理员角色。`session` 的查看权限与管理后台的会话查看页一致：自己的私聊自己可看；管理员可看群聊与企微私聊，飞书私聊和以本人身份运行的定时任务谁都不能代看。
 
 ## 任务总线
 
@@ -736,8 +761,9 @@ coreman tasks start T-12                            # 叫任务上的 AI 员工�
 # 处理
 coreman tasks answer T-12 accept                    # 接受；拒绝要写理由：answer T-12 decline "这周排不开"
 coreman tasks answer T-12 reject "要按渠道拆开"      # 验收退回；通过是 pass；其他是 other "说明"
+coreman tasks answer T-12-Q1 items --pick q2=b --note q2="先放这里"   # 逐条答复：没写的按推荐
 coreman tasks comment T-12 "推荐 A 场地"
-coreman tasks complete T-12 ["交付说明"]
+coreman tasks complete T-12 ["交付说明"] [--yes]      # 下面有子任务正在执行时要加 --yes
 coreman tasks reopen T-12 ["原因"]
 coreman tasks cancel T-12 ["原因"] --yes
 coreman tasks update T-12 [--title …] [--summary …] [--brief-file …] [--priority …] [--due … | --no-due] \
@@ -750,12 +776,28 @@ coreman tasks followup T-12 1 [--undo | --as-task]  # 交付后还要人处理�
 ```
 
 - 执行人可以是 AI 员工（标识、名称或 id）或成员（登录名、邮箱或姓名）；同一个名字两边都有时写 `bot:sales_bot` 或 `user:bob`。
-- `list` 默认不含调度试运行（shadow）的记录，加 `--include-shadow` 或 `--status shadow` 查看；`--view needs_me` 是待我处理（要我回答、我手上的、等我验收的）。
+- `list` 默认不含调度员旁听（shadow）时的记录，加 `--include-shadow` 或 `--status shadow` 查看；`--view needs_me` 是待我处理（要我回答、我手上的、等我验收的）。
 - `answer` 默认回答任务当前的问题，选项 key 见 `show` 的「选项」行；问题已经变了会报错，重新 `show` 一下再答。
 - 截止时间不带时区时按本机时区。
+- 完成或取消一件任务时，它下面还没结束的子任务（含孙任务）一并取消；正在执行的先叫停。`complete` 遇到正在执行的子任务会先列出来，确认后加 `--yes`；`cancel` 本来就要 `--yes`。取消的子任务可以 `reopen`。
 - 指派给 AI 员工的任务不会自动开工：在飞书里对它说「做 T-12」叫它开工（`show` 的「现在」一行会提示），命令行不提供开工操作。
 - `followup` 的序号见 `show` 里「还要人处理的事」，从 1 开始；所有登录成员都能勾，`--as-task` 建出的新任务发起人是你，两边互相写上编号。
 - 所有成员都能看、评论、关注；改任务（指派、完成、取消、重开、修改）限发起人、代表人、执行人、验收人和管理员（AI 委员会、平台管理员）。写操作成功后打印编号、状态和现在在等什么，`--json` 输出完整详情。
+
+## 仓库放行
+
+与管理台「仓库放行」页一致：登记一个仓库的合并、上线由谁点同意，平台管理员和 AI 委员会可用。
+
+```bash
+coreman repo-gates list
+coreman repo-gates set example-org/web-app --kind external --approver alice --approver bob [--note 备注]
+coreman repo-gates remove example-org/web-app
+```
+
+- 仓库写 `<组织>/<仓库>`，也可以贴仓库链接；保存时统一成小写。
+- `--kind`：`external` 面向外部用户，`internal` 内部系统。
+- `--approver` 可重复，至少一位（登录名、邮箱、姓名或 id）。名单里任何一位点同意都算数；先后决定默认先问谁、没人答时提醒谁。`set` 整条覆盖，调整顺序就按新的顺序重写一遍。
+- 没登记的仓库照旧由调度员决定问谁。
 
 ## 调度员知识库
 

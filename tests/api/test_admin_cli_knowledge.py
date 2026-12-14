@@ -107,7 +107,7 @@ async def test_knowledge_run_stays_a_server_command(cli, db_session):
     assert "登录" not in err and "--as" not in err
 
 
-async def test_tasks_followup(cli, db_session):
+async def test_tasks_show_lists_after_delivery_items(cli, db_session):
     alice = await add_user(db_session, "alice", display_name="爱丽丝")
     code, out, err = await cli("tasks", "create", "对接仓储系统", "--json", "--as", "alice")
     assert code == 0, err
@@ -117,27 +117,21 @@ async def test_tasks_followup(cli, db_session):
     db_session.add(
         WorkTaskEvent(
             work_task_id=row.id,
-            kind="submitted",
-            actor_type="human",
-            actor_id=str(alice.id),
-            human_text="交付",
-            agent_detail={"followups": ["合并 PR #12", "发到正式环境"]},
+            kind="aftercare",
+            actor_type="bot",
+            agent_detail={
+                "kind": "notice",
+                "to_id": str(alice.id),
+                "to_name": "爱丽丝",
+                "text": "以后按拆单金额算",
+                "code": "",
+            },
         )
     )
     await db_session.commit()
 
     code, out, _ = await cli("tasks", "show", task, "--as", "alice")
-    assert "还要人处理的事" in out and "1. [没办] 合并 PR #12" in out
-    code, out, err = await cli("tasks", "followup", task, "1", "--as", "alice")
-    assert code == 0 and "1. [爱丽丝办了] 合并 PR #12" in out, err
-    code, out, err = await cli("tasks", "followup", task, "1", "--undo", "--as", "alice")
-    assert code == 0 and "1. [没办]" in out, err
-    code, out, err = await cli("tasks", "followup", task, "2", "--as-task", "--as", "alice")
-    assert code == 0 and "2. [已建成 T-" in out, err
-    code, _, err = await cli("tasks", "followup", task, "0", "--as", "alice")
-    assert code == 1 and "从 1 开始" in err
-    code, _, err = await cli("tasks", "followup", task, "9", "--as", "alice")
-    assert code == 1 and err.strip()
+    assert code == 0 and "交付后的安排" in out and "- 知会：爱丽丝 以后按拆单金额算" in out
 
 
 class Recorder:

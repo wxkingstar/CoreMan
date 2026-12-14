@@ -421,7 +421,8 @@ def test_init_tree_is_what_it_always_was(agent):
         again = tree_of(agent.root / "fresh")
     finally:
         os.umask(previous)
-    marker = {"bot_id": "b1", "workspace_protocol": 1, "transfer_id": None}
+    # 平台在空位置上新建的目录记着来历（旧副本清理只自动处理这一类，见 Workspace.retire）。
+    marker = {"bot_id": "b1", "workspace_protocol": 1, "transfer_id": None, "origin": "platform"}
     assert first == {
         ".agents": ("dir", 0o755),
         ".agents/skills": ("dir", 0o755),

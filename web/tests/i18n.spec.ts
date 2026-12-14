@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { ElConfigProvider } from 'element-plus'
+import { createPinia } from 'pinia'
 import App from '@/App.vue'
 import { getLocale, i18n, setLocale } from '@/i18n'
 
@@ -55,7 +56,7 @@ describe('English locale', () => {
   })
 
   it('switches Element Plus components between all three languages', async () => {
-    const wrapper = mount(App, { global: { plugins: [i18n], components: { ElConfigProvider }, stubs: { RouterView: true } } })
+    const wrapper = mount(App, { global: { plugins: [i18n, createPinia()], components: { ElConfigProvider }, stubs: { RouterView: true } } })
     for (const [locale, name, lang] of [['en', 'en', 'en'], ['ja', 'ja', 'ja'], ['zh', 'zh-cn', 'zh-CN']] as const) {
       setLocale(locale)
       await nextTick()

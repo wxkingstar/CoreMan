@@ -37,6 +37,46 @@ func TestFeishuPersonalEnabled(t *testing.T) {
 	}
 }
 
+func TestFeishuDocsEnabled(t *testing.T) {
+	base := func(chat, scope string) map[string]string {
+		env := map[string]string{"COREMAN_PLATFORM": "feishu", "COREMAN_CHAT_TYPE": chat, "COREMAN_FEISHU_DOCS_URL": "https://example.test", "COREMAN_FEISHU_DOCS_TOKEN": "secret"}
+		if scope != "" {
+			env["COREMAN_FEISHU_DOCS_SCOPE"] = scope
+		}
+		return env
+	}
+	cases := []struct {
+		chat, scope string
+		want        bool
+	}{
+		{"group", "", true},
+		{"group", "work", true},
+		{"single", "work", true},
+		{"cron", "work", true},
+		{"single", "", false},
+		{"single", "Work", false},
+		{"cron", "", false},
+		{"", "", false},
+	}
+	for _, c := range cases {
+		if got := FeishuDocsEnabled(base(c.chat, c.scope)); got != c.want {
+			t.Errorf("chat %q scope %q: enabled = %v, want %v", c.chat, c.scope, got, c.want)
+		}
+	}
+	for _, key := range []string{"COREMAN_FEISHU_DOCS_URL", "COREMAN_FEISHU_DOCS_TOKEN"} {
+		env := base("single", "work")
+		env[key] = "  "
+		if FeishuDocsEnabled(env) {
+			t.Errorf("blank %s enabled", key)
+		}
+	}
+	env := base("single", "work")
+	env["COREMAN_PLATFORM"] = "wecom"
+	if FeishuDocsEnabled(env) {
+		t.Error("non-Feishu platform enabled")
+	}
+}
+
 func TestWecomPersonalEnabled(t *testing.T) {
 	base := func(chat string) map[string]string {
 		return map[string]string{"COREMAN_PLATFORM": "wecom", "COREMAN_CHAT_TYPE": chat, "COREMAN_WECOM_PERSONAL_URL": "https://example.test", "COREMAN_WECOM_PERSONAL_TOKEN": "secret"}
