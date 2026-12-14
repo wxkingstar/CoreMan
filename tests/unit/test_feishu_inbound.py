@@ -419,3 +419,42 @@ def test_dissolve_card_click_reaches_the_worker():
     assert message is not None and message.kind == "card_action"
     assert message.card_action["task_id"] == f"personal:dissolve:{state_id}"
     assert message.card_action["level"] == f"confirm:{state_id}"
+
+
+def _p2p(kind: str, content: object) -> dict:
+    raw = copy.deepcopy(RAW)
+    raw["event"]["message"].update(chat_type="p2p", message_type=kind, content=content, mentions=[])
+    return raw
+
+
+def test_forwarded_chat_sent_privately_is_kept_whatever_its_placeholder_content():
+    """私聊里单独转来一条合并转发：事件内容只是占位，长什么样都不能把整条消息丢掉。"""
+    for content in (
+        json.dumps({"content": "Merged and Forwarded Message"}),
+        json.dumps("Merged and Forwarded Message"),
+        "Merged and Forwarded Message",
+        None,
+    ):
+        message = normalize_event(_p2p("merge_forward", content), **KW)
+        assert message is not None, content
+        assert message.chat_type == "single" and message.parts == []
+        assert message.reply_context["self_render"] == "om1"
+
+
+def test_broken_content_of_parsed_kinds_is_still_dropped_and_logged(monkeypatch):
+    from coreman.runtime.gateway_feishu import inbound
+
+    seen: list[dict] = []
+    monkeypatch.setattr(
+        inbound.log, "info", lambda event, **kw: seen.append({"event": event, **kw})
+    )
+    for kind in ("text", "post", "image", "file", "audio"):
+        assert normalize_event(_p2p(kind, "not json"), **KW) is None, kind
+    assert [s["message_type"] for s in seen] == ["text", "post", "image", "file", "audio"]
+    assert {s["event"] for s in seen} == {"feishu_inbound_dropped"}
+    # 群里没 @ 的消息天天大量丢弃，属于正常，不记。
+    seen.clear()
+    unmentioned = copy.deepcopy(RAW)
+    unmentioned["event"]["message"]["mentions"] = []
+    assert normalize_event(unmentioned, **KW) is None
+    assert seen == []
