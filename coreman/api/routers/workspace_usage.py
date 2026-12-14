@@ -34,7 +34,8 @@ from coreman.core.knowledge.memory import working_dir
 from coreman.core.timeutils import utcnow
 
 router = APIRouter(tags=["workspace-usage"])
-_platform_admin = require_roles("platform_admin")
+# 工作目录占用与旧副本清理：AI 委员会与平台管理员都能看、能确认。
+MANAGERS = require_roles("ai_committee", "platform_admin")
 # 一个数不会超过它（EB 级），挡住乱填的。
 HUGE = 2**60
 Count = Field(default=0, ge=0, le=HUGE)
@@ -166,7 +167,7 @@ async def bot_usage(
     }
 
 
-@router.get("/api/admin/workspace-usage", dependencies=[Depends(_platform_admin)])
+@router.get("/api/admin/workspace-usage", dependencies=[Depends(MANAGERS)])
 async def fleet_usage(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     return {
         "code": 0,
@@ -177,7 +178,7 @@ async def fleet_usage(session: AsyncSession = Depends(get_session)) -> dict[str,
     }
 
 
-@router.get("/api/admin/workspace-copies", dependencies=[Depends(_platform_admin)])
+@router.get("/api/admin/workspace-copies", dependencies=[Depends(MANAGERS)])
 async def copies(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     return {
         "code": 0,
@@ -204,7 +205,7 @@ async def confirm_copy(
     identity: uuid.UUID,
     body: ConfirmIn,
     request: Request,
-    user: User = Depends(_platform_admin),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """确认节点报上来的一份旧副本可以清理（或改已登记的离开时间）。"""
@@ -235,7 +236,7 @@ async def confirm_copy(
 async def drop_copy(
     identity: uuid.UUID,
     request: Request,
-    user: User = Depends(_platform_admin),
+    user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     """撤掉一条登记：目录原样留在节点上，平台不再清理它（节点下次上报时会重新列为待确认）。"""
