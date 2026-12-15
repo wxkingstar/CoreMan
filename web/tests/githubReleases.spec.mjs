@@ -22,7 +22,7 @@ describe('GitHub Release 每日更新记录', () => {
     expect(body).toContain('- **飞书**：修了一个问题（#3）。')
   })
 
-  it('只发已经过完的日期，打过版本标签的那天跳过，最新的一天标为 Latest', () => {
+  it('只发已经过完的日期，打过版本标签的那天跳过，且不标为 Latest', () => {
     const days = [
       { ...day, date: '2026-11-03' },
       { ...day, date: '2026-11-01', version: 'v0.3.0' },
@@ -30,10 +30,13 @@ describe('GitHub Release 每日更新记录', () => {
       { ...day, date: '2026-11-04' },
     ]
     const actions = plan(days, new Map(), '2026-11-04')
-    expect(actions.map(action => [action.kind, action.tag, action.latest])).toEqual([
-      ['create', 'daily-2026-11-02', false],
-      ['create', 'daily-2026-11-03', true],
+    expect(actions.map(action => [action.kind, action.tag])).toEqual([
+      ['create', 'daily-2026-11-02'],
+      ['create', 'daily-2026-11-03'],
     ])
+    for (const action of actions) {
+      expect(action).not.toHaveProperty('latest')
+    }
   })
 
   it('已发布且内容一致时不动，标题或内容变了就更新', () => {
