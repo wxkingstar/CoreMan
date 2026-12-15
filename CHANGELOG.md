@@ -6,6 +6,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with the changes merged into `main` that day (Beijing time), each with images, runtime bundles and the quick start `compose.yaml`. The day-by-day notes are in the console's 版本更新 page and on GitHub Releases; this file collects them here and is dated at the next minor or major release.
+
+## [1.0.0] - 2026-12-16
+
+The first stable release, three months of daily iteration on 0.2.0: a company-wide task platform where people and AI employees hand work to each other, with a dispatcher that drives tasks to done; personal assistants that work with a member's own Feishu data; business system access through a platform proxy with write confirmations; automatic and planned runtime switching across Claude Code, Codex, OpenCode and Antigravity with seats and quota tracking; workspace lifecycle on runtime nodes; and a quick start that brings the whole stack up from one Compose file.
+
+Upgrading from 0.2.0: pull or build the v1.0.0 images and run `./deploy/coreman upgrade all v1.0.0`, which applies database migrations `0042` to `0203`. Upgrade runtime nodes as well (see the runtime README): many features below need capabilities that only current nodes report, and nodes now report a version with the source revision of their bundle, so a node left behind shows up in the node list.
+
 ### Added
 
 - Log identifiers that link a message from gateway to worker, and API request ids. Finding out why a message got no reply meant matching timestamps across gateway, worker and API logs: the worker attached the task id to its log context only once the reply stream opened, the gateways did not record which platform message became which inbound event and task (WeCom logged the task id alone, Feishu logged nothing), and API requests had no identifier. Every log line written while a worker handles a task now carries `task_id` and `bot_id` from the first line (plus `stream_id` once the stream opens), cleared when the task ends. A successful enqueue writes one `inbound_enqueued` line on both platforms with `bot_id`, `platform`, `platform_msg_id`, `inbound_event_id` and `task_id` — ids only, no message content or sender. The API keeps a caller's `X-Request-ID` (values longer than 64 characters or containing anything but letters, digits, `.`, `_`, `-` are replaced with a generated one), adds it to that request's log lines as `http_request_id` and returns it in the response header, including on 500 responses, without buffering streamed responses (`coreman/runtime/worker/service.py`, `coreman/runtime/worker/context.py`, `coreman/runtime/gateway_common/inbound.py`, `coreman/api/request_id.py`, `coreman/api/errors.py`).
@@ -625,6 +633,7 @@ The Changed, Fixed, Security and Removed sections describe differences from the 
 - The `RELAY_NETWORK_MODE` and `TIMEZONE` settings.
 - `system_grant_audit` is no longer written (grant changes are recorded in `audit_logs`) and `bots.custom_command_modules` is no longer read. Both will be dropped in the next release.
 
-[Unreleased]: https://github.com/wxkingstar/CoreMan/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/wxkingstar/CoreMan/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/wxkingstar/CoreMan/compare/v0.2.0...v1.0.0
 [0.2.0]: https://github.com/wxkingstar/CoreMan/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wxkingstar/CoreMan/releases/tag/v0.1.0

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { RELEASE_NOTES } from '../src/content/releaseNotes.ts'
+import { RELEASE_NOTES, VERSIONED_FROM, versionsOf } from '../src/content/releaseNotes.ts'
 import { beijingToday, plan, renderBody, tagFor, titleFor } from '../scripts/github-releases.mjs'
 
 const day = {
@@ -44,6 +44,44 @@ describe('GitHub Release 每日更新记录', () => {
     expect(plan([day], same, '2026-11-03')).toEqual([])
     const stale = new Map([[tagFor(day), { name: titleFor(day), body: '旧内容' }]])
     expect(plan([day], stale, '2026-11-03').map(action => action.kind)).toEqual(['update'])
+  })
+
+  it('从 VERSIONED_FROM 起每天一个补丁版本，没写 version 的接着前一天加第三位，只新建过完的日子', () => {
+    const days = [
+      { ...day, date: '2026-12-15' },
+      { ...day, date: VERSIONED_FROM, version: 'v1.0.0' },
+      { ...day, date: '2026-12-17' },
+      { ...day, date: '2026-12-19' },
+      { ...day, date: '2026-12-20' },
+    ]
+    expect([...versionsOf(days)]).toEqual([[VERSIONED_FROM, 'v1.0.0'], ['2026-12-17', 'v1.0.1'], ['2026-12-19', 'v1.0.2'], ['2026-12-20', 'v1.0.3']])
+    const existing = new Map([['daily-2026-12-15', { name: titleFor(days[0]), body: renderBody(days[0]) }]])
+    const actions = plan(days, existing, '2026-12-20')
+    expect(actions.map(action => [action.kind, action.tag, action.versioned])).toEqual([
+      ['create', 'v1.0.0', true],
+      ['create', 'v1.0.1', true],
+      ['create', 'v1.0.2', true],
+    ])
+    expect(actions[1].title).toBe('v1.0.1 · 2026-12-17 · 示例')
+    expect(actions[1].body).toContain('upgrade all')
+  })
+
+  it('当天还没过完但已手动打了版本标签时，只更新说明', () => {
+    const days = [{ ...day, date: VERSIONED_FROM, version: 'v1.0.0' }]
+    const generated = new Map([['v1.0.0', { name: 'v1.0.0', body: '自动生成的说明' }]])
+    expect(plan(days, generated, VERSIONED_FROM).map(action => [action.kind, action.tag])).toEqual([['update', 'v1.0.0']])
+    expect(plan(days, new Map(), VERSIONED_FROM)).toEqual([])
+  })
+
+  it('跳版本要比前一天大，第一天要写明版本', () => {
+    expect([...versionsOf([{ ...day, date: VERSIONED_FROM, version: 'v1.0.0' }, { ...day, date: '2026-12-18', version: 'v1.1.0' }, { ...day, date: '2026-12-19' }]).values()])
+      .toEqual(['v1.0.0', 'v1.1.0', 'v1.1.1'])
+    expect(() => versionsOf([{ ...day, date: VERSIONED_FROM, version: 'v1.0.0' }, { ...day, date: '2026-12-18', version: 'v0.9.0' }])).toThrow('没有比前一天')
+    expect(() => versionsOf([{ ...day, date: VERSIONED_FROM }])).toThrow('写明 version')
+  })
+
+  it('现有记录能推出版本号', () => {
+    expect(versionsOf(RELEASE_NOTES).get(VERSIONED_FROM)).toBe('v1.0.0')
   })
 
   it('北京时间换日按东八区算', () => {

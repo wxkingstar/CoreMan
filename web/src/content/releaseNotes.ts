@@ -1,6 +1,7 @@
 // 版本功能介绍：按天记录合进 main 的、使用者看得到的变化（北京时间）。
 // 新增一天时在数组最前面加一项；只写使用者能感知的变化，测试、CI 与纯重构不写。
-// GitHub Release 也从这里生成（web/scripts/github-releases.mjs，每天一条 daily-YYYY-MM-DD），改了这里会同步更新。
+// GitHub Release 也从这里生成（web/scripts/github-releases.mjs），改了这里会同步更新。2026-12-16（v1.0.0）起每天是一个补丁版本：
+// 不写 version 时自动接着前一天加第三位（v1.0.1、v1.0.2…），过完这一天由每日工作流打标签、发镜像；要跳到 v1.1.0 等就在那天写明 version。
 
 export type ChangeType = 'new' | 'improved' | 'fixed'
 export type ChangeArea = 'feishu' | 'wecom' | 'runtime' | 'skills' | 'systems' | 'assistant' | 'tasks' | 'console' | 'platform'
@@ -21,7 +22,46 @@ export interface ReleaseDay {
   items: ChangeItem[]
 }
 
+/** 从这一天起每天是一个补丁版本 */
+export const VERSIONED_FROM = '2026-12-16'
+
+const SEMVER = /^v(\d+)\.(\d+)\.(\d+)$/
+
+function compareVersions(a: string, b: string): number {
+  const x = SEMVER.exec(a)!.slice(1).map(Number)
+  const y = SEMVER.exec(b)!.slice(1).map(Number)
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i]! - y[i]!
+  return 0
+}
+
+/** VERSIONED_FROM 起每一天的版本号（date → vX.Y.Z）：写了 version 的用它，没写的接着前一天加第三位 */
+export function versionsOf(days: ReleaseDay[]): Map<string, string> {
+  const versions = new Map<string, string>()
+  let last: string | null = null
+  for (const day of days.filter(day => day.date >= VERSIONED_FROM).sort((a, b) => a.date.localeCompare(b.date))) {
+    let version = day.version
+    if (!version) {
+      if (!last) throw new Error(`${day.date}：${VERSIONED_FROM} 起的第一天要写明 version`)
+      const parts: string[] = SEMVER.exec(last)!.slice(1)
+      version = `v${parts[0]}.${parts[1]}.${Number(parts[2]) + 1}`
+    }
+    if (!SEMVER.test(version)) throw new Error(`${day.date}：版本号 ${version} 不是 vX.Y.Z`)
+    if (last && compareVersions(version, last) <= 0) throw new Error(`${day.date}：版本号 ${version} 没有比前一天的 ${last} 大`)
+    versions.set(day.date, version)
+    last = version
+  }
+  return versions
+}
+
 export const RELEASE_NOTES: ReleaseDay[] = [
+  {
+    date: '2026-12-16',
+    version: 'v1.0.0',
+    title: '正式版 1.0.0，之后每天发一个补丁版本',
+    items: [
+      { type: 'new', area: 'platform', text: '发布 1.0.0：0.2.0 以来的全部功能和修复见 CHANGELOG。从这一天起每天发一个补丁版本（1.0.1、1.0.2…），每个版本都有镜像、运行时安装包和快速体验用的 compose.yaml，GitHub Releases 的 Latest 始终是最新版本，README 快速体验的下载链接恢复可用。' },
+    ],
+  },
   {
     date: '2026-12-15',
     title: '出错时说清楚怎么办，个人助理可以先不授权消息',

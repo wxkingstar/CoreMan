@@ -2,7 +2,7 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { Search } from '@element-plus/icons-vue'
-import { RELEASE_NOTES, type ChangeArea, type ChangeType, type ReleaseDay } from '@/content/releaseNotes'
+import { RELEASE_NOTES, versionsOf, type ChangeArea, type ChangeType, type ReleaseDay } from '@/content/releaseNotes'
 
 const { t, locale } = useI18n()
 const REPO = 'https://github.com/wxkingstar/CoreMan'
@@ -23,6 +23,9 @@ const totals = computed(() => {
     since: RELEASE_NOTES[RELEASE_NOTES.length - 1]?.date ?? '',
   }
 })
+
+// 每天的补丁版本号是推算的，不写在记录里；写明 version 的那天（版本发布）另有样式
+const versions = versionsOf(RELEASE_NOTES)
 
 const filtered = computed<ReleaseDay[]>(() => {
   const word = keyword.value.trim().toLowerCase()
@@ -171,11 +174,11 @@ function reset() { type.value = ''; area.value = ''; keyword.value = '' }
           <div class="day-card">
             <header>
               <el-tag
-                v-if="day.version"
-                effect="dark"
+                v-if="day.version || versions.get(day.date)"
+                :effect="day.version ? 'dark' : 'plain'"
                 size="small"
               >
-                {{ day.version }}
+                {{ day.version || versions.get(day.date) }}
               </el-tag>
               <h4>{{ day.title }}</h4>
             </header>

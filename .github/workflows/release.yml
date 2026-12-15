@@ -3,16 +3,27 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # The daily release workflow tags each day's patch version (v1.0.1, ...) with GITHUB_TOKEN,
+  # which does not trigger other workflows, so it calls this one with the tag instead.
+  workflow_call:
+    inputs:
+      tag:
+        description: Version tag to publish, e.g. v1.0.1
+        required: true
+        type: string
 
 permissions: {}
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 defaults:
   run:
     shell: bash
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   images:
@@ -29,6 +40,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.TAG }}
           # The runtime bundle revision below is read from the history of runtime_daemon/.
           fetch-depth: 0
           persist-credentials: false
@@ -36,7 +48,13 @@ jobs:
         id: bundle
         # Nodes report it in their version. It is the last commit that changed the daemon,
         # the same value deploy/coreman passes, so a source build of this tag reports the same.
-        run: echo "revision=$(git log -1 --format=%H -- runtime_daemon)" >> "$GITHUB_OUTPUT"
+        # The server reports the tag's version (v1.0.3 → 1.0.3) and the tagged commit.
+        run: |
+          {
+            echo "revision=$(git log -1 --format=%H -- runtime_daemon)"
+            echo "commit=$(git rev-parse HEAD)"
+            echo "version=${TAG#v}"
+          } >> "$GITHUB_OUTPUT"
       - name: Resolve image name
         id: name
         env:
@@ -57,10 +75,10 @@ jobs:
           # The raw git tag (v1.2.3) matches what `deploy/coreman upgrade all <tag>` expects locally.
           # Pre-release tags (v1.2.3-rc.1) never move `latest`.
           tags: |
-            type=ref,event=tag
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+            type=raw,value=${{ env.TAG }}
+            type=semver,pattern={{version}},value=${{ env.TAG }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ env.TAG }}
+            type=raw,value=latest,enable=${{ !contains(env.TAG, '-') }}
           flavor: |
             latest=false
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -72,7 +90,8 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
-            BUILD_REVISION=${{ github.sha }}
+            BUILD_REVISION=${{ steps.bundle.outputs.commit }}
+            BUILD_VERSION=${{ steps.bundle.outputs.version }}
             RUNTIME_BUNDLE_REVISION=${{ steps.bundle.outputs.revision }}
           cache-from: type=gha,scope=coreman-${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=coreman-${{ matrix.image }}
@@ -88,6 +107,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
       - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
         with:
@@ -95,8 +115,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract bundles from the published API image
-        env:
-          TAG: ${{ github.ref_name }}
         # The API image serves these bundles to runtime nodes, so the release assets are
         # copied out of that exact image instead of being rebuilt separately.
         run: |
@@ -125,8 +143,6 @@ jobs:
           sha256sum "${bundles[@]}" > SHA256SUMS
           ls -l
       - name: Render quickstart compose
-        env:
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           deploy/quickstart/render.sh "ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/" "$TAG" > dist/compose.yaml
@@ -134,15 +150,20 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            # The daily release workflow created it with the day's notes and without Latest.
             gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+            if [[ "$TAG" != *-* ]]; then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
+            fi
           else
             flags=(--verify-tag --generate-notes --title "$TAG")
             if [[ "$TAG" == *-* ]]; then
               flags+=(--prerelease)
+            else
+              flags+=(--latest)
             fi
             gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"
           fi

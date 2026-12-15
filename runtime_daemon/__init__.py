@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-__version__ = "0.2.0"
+__version__ = "1.0.0"
 # A release bundle records the commit its sources were built from (see build.py); appending it
 # lets the node list tell builds apart. Running from source, or from a bundle built outside a
 # Git checkout, reports the plain version.
