@@ -150,7 +150,11 @@ async def test_signed_client_runs_queries_and_cancels_without_a_member(client, d
     created = await client.post("/api/infra/tasks/run", json=body)
     assert created.status_code == 202, created.text
     task = created.json()["data"]
-    assert task["conversation"] == {"target": "chat", "chat_id": "oc_alerts"}
+    assert task["conversation"] == {
+        "target": "chat",
+        "chat_id": "oc_alerts",
+        "new_session": False,
+    }
     replay = await client.post("/api/infra/tasks/run", json=body)
     assert replay.status_code == 200 and replay.json()["data"]["id"] == task["id"]
     got = await client.get(f"/api/infra/tasks/run/{task['id']}")
@@ -333,25 +337,131 @@ async def test_a_client_cannot_see_or_cancel_another_clients_tasks(client, db_se
     assert still is None
 
 
-async def test_group_mode_rejects_silent_but_keeps_allowed_writes(client, db_session):
-    bot, svc, _ = await _setup(client, db_session)
-    db_session.add(
-        ApiClientGroupRoute(
-            client_key="monitor", bot_id=bot.id, chat_id="oc_alerts", service_user_id=svc.id
-        )
-    )
+async def _silent_routed(client, db_session):  # type: ignore[no-untyped-def]
+    bot = await _routed(client, db_session)
     monitor = await db_session.get(ApiClient, "monitor")
     monitor.silent_writes = ["ops.restart"]
     await db_session.commit()
-    client.auth = Signed("monitor", "client-secret")
+    return bot
+
+
+async def test_group_mode_runs_silently_in_the_main_session(client, db_session):
+    from coreman.core.api_tasks.service import SILENT_KEY
+    from coreman.core.db.models import ApiTask, OutboxItem, Task
+
+    await _silent_routed(client, db_session)
     body = {"bot_key": "sales_bot", "prompt": "查一下", "allowed_writes": ["ops.restart"]}
-    silent = await client.post("/api/infra/tasks/run", json={**body, "silent": True})
-    assert silent.status_code == 422, silent.text
-    assert silent.json()["errors"] == [{"type": "silent_group"}]
-    loud = await client.post("/api/infra/tasks/run", json=body)
-    assert loud.status_code == 202, loud.text
-    assert loud.json()["data"]["allowed_writes"] == ["ops.restart"]
-    assert loud.json()["data"]["silent"] is False
+    created = await client.post("/api/infra/tasks/run", json={**body, "silent": True})
+    assert created.status_code == 202, created.text
+    data = created.json()["data"]
+    assert data["silent"] is True and data["silent_fallback"] is None
+    assert data["conversation"] == {"target": "chat", "chat_id": "oc_alerts", "new_session": False}
+    row = await db_session.get(ApiTask, uuid.UUID(data["id"]))
+    task = await db_session.get(Task, row.task_id)
+    assert task.session_key == "oc_alerts"
+    assert task.payload[SILENT_KEY] is True and task.payload["serialize_session"] is True
+    # 群里连「在某系统里发起」也不发。
+    assert await db_session.scalar(select(OutboxItem)) is None
+    # 静默不往群里发，引用群消息没有意义。
+    quoted = await client.post(
+        "/api/infra/tasks/run",
+        json={**body, "prompt": "再查一下", "silent": True, "reply_to_message_id": "om_alert"},
+    )
+    assert quoted.status_code == 422 and "reply_to_message_id" in quoted.json()["message"]
+
+
+async def test_group_mode_silent_falls_back_when_writes_are_not_registered(client, db_session):
+    from coreman.core.db.models import OutboxItem
+
+    await _silent_routed(client, db_session)
+    body = {"bot_key": "sales_bot", "prompt": "查一下", "allowed_writes": ["ops.scale"]}
+    missing = await client.post(
+        "/api/infra/tasks/run", json={"bot_key": "sales_bot", "prompt": "x", "silent": True}
+    )
+    assert missing.status_code == 422 and "allowed_writes" in missing.json()["message"]
+    fallback = await client.post("/api/infra/tasks/run", json={**body, "silent": True})
+    assert fallback.status_code == 202, fallback.text
+    data = fallback.json()["data"]
+    assert data["silent"] is False
+    assert data["silent_fallback"] == {"reason": "not_registered", "unregistered": ["ops.scale"]}
+    trigger = await db_session.scalar(select(OutboxItem))
+    assert trigger is not None and trigger.target["chat_id"] == "oc_alerts"
+
+
+async def test_group_mode_new_session_leaves_the_main_session_alone(client, db_session):
+    from coreman.core.api_tasks import writes
+    from coreman.core.db.models import ApiTask, OutboxItem, Task
+
+    await _silent_routed(client, db_session)
+    body = {
+        "bot_key": "sales_bot",
+        "prompt": "查一下",
+        "allowed_writes": ["ops.restart"],
+        "silent": True,
+        "new_session": True,
+    }
+    created = await client.post("/api/infra/tasks/run", json=body)
+    assert created.status_code == 202, created.text
+    data = created.json()["data"]
+    assert data["silent"] is True and data["conversation"]["new_session"] is True
+    row = await db_session.get(ApiTask, uuid.UUID(data["id"]))
+    task = await db_session.get(Task, row.task_id)
+    assert task.session_key == f"api:{row.id}" == writes.session_key_of(row)
+    assert task.payload[groups.NEW_SESSION_KEY] is True
+    # 不排在群主会话后面。
+    assert "serialize_session" not in task.payload
+    assert await db_session.scalar(select(OutboxItem)) is None
+    # 同一个 request_id 换了会话要求算不同的任务。
+    again = {**body, "prompt": "再查一下", "request_id": "r-1"}
+    first = await client.post("/api/infra/tasks/run", json=again)
+    assert first.status_code == 202, first.text
+    changed = await client.post("/api/infra/tasks/run", json={**again, "new_session": False})
+    assert changed.status_code == 409
+
+
+async def test_new_session_also_works_without_silent(client, db_session):
+    from coreman.core.db.models import ApiTask, OutboxItem, Task
+
+    await _routed(client, db_session)
+    created = await client.post(
+        "/api/infra/tasks/run",
+        json={"bot_key": "sales_bot", "prompt": "查一下", "new_session": True},
+    )
+    assert created.status_code == 202, created.text
+    row = await db_session.get(ApiTask, uuid.UUID(created.json()["data"]["id"]))
+    task = await db_session.get(Task, row.task_id)
+    assert task.session_key == f"api:{row.id}"
+    trigger = await db_session.scalar(select(OutboxItem))
+    assert trigger is not None and trigger.target["chat_id"] == "oc_alerts"
+
+
+async def test_new_session_needs_group_delivery(client, db_session):
+    await _setup(client, db_session)
+    client.auth = Signed("monitor", "client-secret")
+    refused = await client.post(
+        "/api/infra/tasks/run",
+        json={"bot_key": "sales_bot", "prompt": "查一下", "user": "alice", "new_session": True},
+    )
+    assert refused.status_code == 422 and "new_session" in refused.json()["message"]
+
+
+async def test_cancelling_a_silent_group_task_says_nothing_in_the_group(client, db_session):
+    from coreman.core.db.models import OutboxItem
+
+    await _silent_routed(client, db_session)
+    created = await client.post(
+        "/api/infra/tasks/run",
+        json={
+            "bot_key": "sales_bot",
+            "prompt": "查一下",
+            "allowed_writes": ["ops.restart"],
+            "silent": True,
+        },
+    )
+    task_id = created.json()["data"]["id"]
+    cancelled = await client.post("/api/infra/tasks/run/cancel", json={"ids": [task_id]})
+    assert cancelled.json()["data"]["cancelled"] == [task_id]
+    assert await db_session.scalar(select(OutboxItem)) is None
 
 
 async def test_reply_to_message_id_is_checked_and_reported(client, db_session, monkeypatch):
@@ -382,6 +492,7 @@ async def test_reply_to_message_id_is_checked_and_reported(client, db_session, m
     assert created.json()["data"]["conversation"] == {
         "target": "chat",
         "chat_id": "oc_alerts",
+        "new_session": False,
         "reply_to_message_id": "om_alert",
     }
     audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "api_task.create"))

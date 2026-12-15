@@ -31,11 +31,14 @@ from coreman.core.timeutils import utcnow
 
 
 def session_key_of(row: ApiTask) -> str:
-    """API 任务各轮所在的会话：私聊模式是它自己的独立会话，群承接模式是群的主会话。"""
+    """API 任务各轮所在的会话：私聊模式和要求了新会话的群承接模式是它自己的独立会话，其余
+    群承接模式是群的主会话。"""
     from coreman.core.api_tasks import groups
     from coreman.core.api_tasks.service import client_session_key
 
-    return row.chat_id if groups.is_group_row(row) else client_session_key(row.id)
+    if groups.is_group_row(row) and not row.new_session:
+        return row.chat_id
+    return client_session_key(row.id)
 
 
 async def client_task(session: AsyncSession, task: Task) -> ApiTask | None:

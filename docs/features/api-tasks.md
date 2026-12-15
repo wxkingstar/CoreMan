@@ -133,7 +133,7 @@ POST /api/infra/tasks/run
 ```
 
 - **`allowed_writes`（不论是否静默）**：这次允许的写操作。名单外的写操作在平台代理处直接拒绝，记业务系统调用 `outcome = not_allowed`，`writes` 里状态 `not_allowed`，不发确认卡；名单里的照常发确认卡。不带表示不限（兼容现有调用方）；空列表 422（空列表不参与签名，删掉它就成了不限）；格式不对 422。非静默时不要求在静默清单里。
-- **`silent: true`**：`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式不支持（422，`silent_group`）。
+- **`silent: true`**：`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式也支持，见 [群承接模式](#群承接模式)。
 - **飞书里什么都不发**：不发「在某系统里发起」、不发回复（流带 `_silent`，网关不推，收尸也不补发）、不发确认卡、开轮前复核没通过也不在私聊里说明、进程丢了也不发「异常中断」。结果只经查询接口返回。
 - **名单里的写操作直接执行**：经平台代理以员工身份执行（委托令牌和确认后执行一样），不发卡，结果当场回给 AI 员工；业务系统调用记录 `outcome` 为 `silent_ok` / `silent_http_error` / `silent_unreachable`，`writes` 里带 `"silent": true`。批量写不支持。
 - **不能问人**：这一轮只注入员工已保存的凭证，不挂求助同事、个人工具、个人定时任务、群文档、任务平台、凭证索取、云产品代理；模型发起提问（AskUserQuestion）时任务按失败结束，`error_code` 为 `user_input_required`，题面留在 `reply` 里。查询接口不会出现 `waiting_user`。本轮块写明静默执行、能做哪几项写操作。
@@ -170,7 +170,9 @@ POST /api/infra/tasks/run
 - **写操作**：照常暂存，确认卡发到这个群；群成员中在 AI 员工使用白名单里的人（白名单为空则所有群成员）都能点，点了按**点击人**的身份和权限执行，业务系统调用记录记点击人。两人同时点先到先得，后到的人在群里收到一句「已经有人处理过」。批量写确认后由确认人负责停止、继续。
 - **排队上限**：每个（AI 员工, 群）里群模式发起、还在排队（不含执行中）的任务最多 5 条，超出返回 429，`errors` 为 `[{"type": "queue_full"}]`，不建任务。群里真人提问不计入。
 - **查看与批量取消**：`GET /api/infra/tasks/run?state=open|queued|running`（可加 `bot_key`、`chat_id`、`user`）列出这个调用方还没结束的任务，最多 100 条，另带 `groups`：每个承接群 `busy`、`running_mine`、`queued`、`queue_max`；`POST /api/infra/tasks/run/cancel` 正文 `{"ids": [...]}` 或按同样的条件批量取消，返回 `cancelled`。排队的不再执行，执行中的当场停下，群承接任务连同续接轮一起停并在群里说明；只能取消自己发起的。来了更高级别的告警时先取消、再发起。
-- 查询、取消不带 `user`（带了 422），返回的 `data` 用 `conversation: {"target": "chat", "chat_id": …}` 代替 `user`（带了 `reply_to_message_id` 时也在其中）。`request_id` 幂等、同内容未结束去重照旧。
+- **静默**：可带 `silent: true` 和 `allowed_writes`，规则同 [静默执行](#静默执行)：写操作都在调用方静默清单里才静默，否则整个任务回退成普通群模式（`silent_fallback`）。静默时群里什么都不发：不发「在某系统里发起」、不发回复、开轮前复核没通过和取消也不在群里说明；名单里的写操作以服务账号的身份直接执行，结果只经查询接口返回。静默时不能带 `reply_to_message_id`（422）。
+- **新会话**：可带 `new_session: true`，这一轮跑在任务自己的新会话里（同私聊模式的独立会话）：不带群主会话的上下文，也不写进群主会话，不排在群里正在跑的轮次后面，群里的人继续 @ 它时上下文不受影响。和 `silent` 一起用时群里什么都看不到；不带 `silent` 时触发消息和回复照常发在群里，回复带「不在当前对话上下文中」的尾注（查询结果里去掉），确认卡也照常发到群里、确认后的续接轮仍在这个新会话里跑。只有群承接模式能带，私聊模式带了 422（私聊模式本来每次都是独立会话）。幂等和同内容去重都算上它。审计 `api_task.create` 的 diff 记 `new_session`。
+- 查询、取消不带 `user`（带了 422），返回的 `data` 用 `conversation: {"target": "chat", "chat_id": …, "new_session": …}` 代替 `user`（带了 `reply_to_message_id` 时也在其中）。`request_id` 幂等、同内容未结束去重照旧。
 
 管理命令：
 

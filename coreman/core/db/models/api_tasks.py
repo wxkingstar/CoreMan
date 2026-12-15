@@ -102,6 +102,8 @@ class ApiTask(Base):
     silent_unregistered: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     # 群承接模式：回复引用群里的这条飞书消息（如触发任务的告警）；NULL 表示直接发在群里。
     reply_to_message_id: Mapped[str | None] = mapped_column(Text)
+    # 群承接模式：在这个任务自己的新会话里跑，不进、也不排在群主会话后面。
+    new_session: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     created_at: Mapped[datetime] = _ts(server_default=text("now()"))
 
 

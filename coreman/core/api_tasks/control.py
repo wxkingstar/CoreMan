@@ -147,7 +147,7 @@ async def cancel(session: AsyncSession, client: ApiClient, row: ApiTask) -> bool
         )
         for task_id in follow_ups:
             cancelled = await tasks.request_cancel(session, task_id, "api_cancel") or cancelled
-        if cancelled:
+        if cancelled and not row.silent:
             # 群里已经有「在某系统里发起」那句：说一声这条不做了，免得群里的人一直等。
             await outbox.add(
                 session,
