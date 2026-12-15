@@ -124,6 +124,20 @@ describe('LoginView', () => {
     expect(wrapper.find('[data-test="back-to-scan"]').exists()).toBe(false)
   })
 
+  // 读不到登录方式时仍退回账号密码表单，但要说明这是没读到，不能让人以为只配了密码登录。
+  it('says so when the sign-in options cannot be loaded', async () => {
+    vi.mocked(authApi.providers).mockRejectedValueOnce(new Error('boom'))
+    const failed = mount(LoginView, { global: { plugins: [ElementPlus, i18n, makeRouter()] } })
+    await flushPromises()
+    expect(failed.get('[data-test="providers-failed"]').text()).toContain(i18n.global.t('login.providersFailed'))
+    expect(failed.find('[data-test="username"]').exists()).toBe(true)
+    failed.unmount()
+    const loaded = mount(LoginView, { global: { plugins: [ElementPlus, i18n, makeRouter()] } })
+    await flushPromises()
+    expect(loaded.find('[data-test="providers-failed"]').exists()).toBe(false)
+    loaded.unmount()
+  })
+
   it('offers single sign-on when the deployment configures OIDC', async () => {
     const assign = vi.fn()
     vi.stubGlobal('location', { ...window.location, assign })

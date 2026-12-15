@@ -487,3 +487,31 @@ it('offers the working directory usage dialog to the AI committee and platform a
   expect(admin.find('[data-test="workspace-usage"]').exists()).toBe(true)
   admin.unmount()
 })
+// 列表接口失败不等于「还没有节点」：不能引导人去重复安装，要说明出错并给重试入口。
+it('shows the load error with a retry instead of the empty state when the list fails', async () => {
+  vi.mocked(runtimeNodes.list).mockRejectedValueOnce(new Error('服务暂时不可用'))
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  expect(wrapper.find('.el-empty').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain(i18n.global.t('runtimeNodes.empty'))
+  expect(wrapper.find('.el-table').exists()).toBe(false)
+  const alert = wrapper.get('.cm-state .el-alert')
+  expect(alert.text()).toContain(i18n.global.t('common.loadFailed'))
+  expect(alert.text()).toContain('服务暂时不可用')
+  await alert.get('button').trigger('click'); await flushPromises()
+  expect(runtimeNodes.list).toHaveBeenCalledTimes(2)
+  expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
+  expect(wrapper.text()).toContain('AI Server')
+  wrapper.unmount()
+})
+// 定时刷新失败时旧数据留着，但要标出来；下一次刷新成功后标记消失。
+it('keeps the rows and flags the failure when a timed refresh fails, until one succeeds', async () => {
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  const vm = wrapper.vm as unknown as { refresh: (silent?: boolean) => Promise<void> }
+  vi.mocked(runtimeNodes.list).mockRejectedValueOnce(new Error('Network Error'))
+  await vm.refresh(true); await flushPromises()
+  expect(wrapper.text()).toContain('AI Server')
+  expect(wrapper.get('.cm-state .el-alert').text()).toContain('Network Error')
+  await vm.refresh(true); await flushPromises()
+  expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
+  wrapper.unmount()
+})

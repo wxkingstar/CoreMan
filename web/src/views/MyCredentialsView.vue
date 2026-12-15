@@ -96,11 +96,11 @@ onMounted(load)
       :closable="false"
     />
     <el-empty
-      v-if="!busy && !rows.length"
+      v-if="!error && !busy && !rows.length"
       :description="t('myCredentials.empty')"
     />
     <el-table
-      v-else
+      v-else-if="!error || rows.length"
       class="table"
       :data="rows"
       row-key="id"
