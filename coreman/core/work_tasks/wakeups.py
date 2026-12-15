@@ -117,12 +117,13 @@ _IN = re.compile(r"try again in\s+(?P<span>[\dA-Za-z ,]+)", re.IGNORECASE)
 _UNIT = re.compile(r"(\d+)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b", re.IGNORECASE)
 
 
-def parse_reset(text: str, now: datetime) -> datetime | None:
+def parse_reset(text: str, now: datetime, *, strict: bool = False) -> datetime | None:
     """从额度告示里认出重置时间。
 
     Claude：`You've hit your 5-hour limit · resets 2:30am (America/Los_Angeles)`（可能带日期）；
     Codex：`… try again in 2 hours 13 minutes.` 或 `… try again at Dec 5th, 2026 3:05 PM.`
-    认不出、或算出来不在将来 8 天以内时返回 None。没写时区按 UTC。
+    认不出、或算出来不在将来 8 天以内时返回 None。没写时区按 UTC；`strict`（要拿去给人看的
+    时间）时不这样猜，没写时区、时区名认不出的时刻都返回 None。
     """
     found = _IN.search(text)
     if found:
@@ -152,8 +153,12 @@ def parse_reset(text: str, now: datetime) -> datetime | None:
     if hour > 23 or minute > 59:
         return None
     try:
-        zone = ZoneInfo(found.group("tz")) if found.group("tz") else ZoneInfo("UTC")
+        zone = ZoneInfo(found.group("tz")) if found.group("tz") else None
     except (ZoneInfoNotFoundError, ValueError):
+        zone = None
+    if zone is None:
+        if strict:
+            return None
         zone = ZoneInfo("UTC")
     local_now = now.astimezone(zone)
     mon = (found.group("mon") or "").lower()[:3]

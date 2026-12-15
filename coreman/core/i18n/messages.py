@@ -324,6 +324,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         "auto_switch_wait_expired": (
             "运行时额度等了 7 天仍未恢复，这条消息没有处理，需要的话请重新发送"
         ),
+        # 额度用完、没有自动切换接手的一轮，运行时的告示换成这两句（quota_exhausted_text）。
+        # 前一句说发生了什么、何时恢复（告示里认不出时间就不写），后一句说现在可以怎么办。
+        "quota_exhausted": "这位 AI 员工的额度用完了，这次没有处理完。",
+        "quota_exhausted_at": "这位 AI 员工的额度用完了，这次没有处理完，预计 {time} 恢复。",
+        "quota_exhausted_in": (
+            "这位 AI 员工的额度用完了，这次没有处理完，预计 {duration} 后恢复。"
+        ),
+        "quota_exhausted_next": "可以等恢复后重新发送，或联系这位 AI 员工的管理员切换运行时。",
+        "quota_exhausted_next_admin": "可以等恢复后重新发送，或现在切换到别的运行时。",
+        # 任务会话的一轮、任务已停在等额度自动接着做的：后一句换成这句，不叫人重发。
+        "quota_exhausted_next_task": "任务会在额度恢复后自动接着做，不用重新发送。",
         "assistant_private_only": (
             "这个应用是个人助理，只支持私聊，我已经退出刚才的群。有事请直接私聊我。"
         ),
@@ -885,6 +896,25 @@ MESSAGES: dict[str, dict[str, str]] = {
         "auto_switch_wait_expired": (
             "ランタイムの利用枠が 7 日待っても回復しなかったため、"
             "このメッセージは処理していません。必要であれば再送してください"
+        ),
+        "quota_exhausted": ("この AI 社員の利用枠を使い切ったため、今回の処理は完了していません。"),
+        "quota_exhausted_at": (
+            "この AI 社員の利用枠を使い切ったため、今回の処理は完了していません。"
+            "{time} ごろ回復する見込みです。"
+        ),
+        "quota_exhausted_in": (
+            "この AI 社員の利用枠を使い切ったため、今回の処理は完了していません。"
+            "約 {duration} 後に回復する見込みです。"
+        ),
+        "quota_exhausted_next": (
+            "回復後にもう一度送信するか、この AI 社員の管理者にランタイムの切り替えを"
+            "依頼してください。"
+        ),
+        "quota_exhausted_next_admin": (
+            "回復後にもう一度送信するか、今すぐ別のランタイムに切り替えてください。"
+        ),
+        "quota_exhausted_next_task": (
+            "タスクは利用枠の回復後に自動で続行されます。再送信は不要です。"
         ),
         "assistant_private_only": (
             "このアプリは個人アシスタントで、個別チャットのみ対応しています。"

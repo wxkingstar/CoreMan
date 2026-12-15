@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import auto_switch
 from coreman.core.db.models import AutoSwitchEvent, Setting, Task
+from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.chat import finalize
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.auto_switch_helpers import other_relay
@@ -122,7 +123,7 @@ async def test_mode_off_records_nothing(
     monkeypatch.setattr(auto_switch, "observe", spy)
     stream = await limit_hit(db_engine, db_session, bot)
     assert calls == []
-    assert "**📊 服务器额度总览**" in stream.final_text
+    assert msg("quota_exhausted") in stream.final_text
     assert await events(db_session) == []
 
 
@@ -152,7 +153,7 @@ async def test_failing_record_does_not_fail_the_turn(
     row = await db_session.get(Task, task.id, populate_existing=True)
     assert row is not None and row.status == "failed" and row.error_code == "rate_limited"
     stream = await stream_of(db_session, task.id)
-    assert "**📊 服务器额度总览**" in stream.final_text
+    assert msg("quota_exhausted") in stream.final_text
     assert await events(db_session) == []
 
 
@@ -172,7 +173,7 @@ async def test_slow_record_times_out_and_does_not_delay_the_turn(
     await asyncio.wait_for(run(db_engine, task, FakeRelay("rate_limit")), timeout=10)
     assert calls
     stream = await stream_of(db_session, task.id)
-    assert "**📊 服务器额度总览**" in stream.final_text
+    assert msg("quota_exhausted") in stream.final_text
     assert await events(db_session) == []
 
 

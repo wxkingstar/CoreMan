@@ -26,6 +26,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.i18n.messages import msg
+from coreman.runtime.worker.chat.finalize import quota_exhausted_text
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from coreman.runtime.worker.relay_switch import RelaySwitchHandler
 from tests.fakes import fake_relay
@@ -105,11 +106,14 @@ async def test_rate_limited_reply_gets_table_and_offer_for_admin(
         and card["task_id"] == f"{st.task_id_prefix}@0"
     )
     assert card["main_title"]["desc"].endswith("（7天使用率 5%）？")
-    # 非管理员：只有额度表，没有卡片与状态。
+    # 正文那一句是给人看的说明（有权限的人写的是「可以切换」），运行时的英文原文不出现。
+    assert msg("quota_exhausted") + msg("quota_exhausted_next_admin") in s.final_text
+    assert "hit your limit" not in s.final_text
+    # 没有切换权限的人：额度表、卡片、状态都没有。
     t2 = await chat_task(db_session, bot, "再跑", sender="nobody")
     await run(db_engine, t2, fake)
     s2 = await stream_of(db_session, t2.id)
-    assert "**📊 服务器额度总览**" in s2.final_text and s2.pending_card is None
+    assert "服务器额度总览" not in s2.final_text and s2.pending_card is None
     assert len((await db_session.execute(select(InteractionState))).scalars().all()) == 1
 
 
@@ -463,9 +467,8 @@ async def test_rate_limited_turn_is_recorded_as_failed_not_as_an_answer(
     log = await db_session.scalar(select(ChatLog).where(ChatLog.bot_id == bot.id))
     assert log is not None and log.status == "error" and log.error_code == "rate_limited"
     s = await stream_of(db_session, t.id)
-    # 不配「✅ 回复已生成」；额度表照旧附在后面。
+    # 不配「✅ 回复已生成」。
     assert msg("done_suffix") not in s.final_text
-    assert "**📊 服务器额度总览**" in s.final_text
 
 
 async def test_answer_quoting_the_limit_phrase_stays_successful(
@@ -679,3 +682,214 @@ async def test_offer_names_a_target_visible_to_the_speaker_but_not_the_creator(
     t = await chat_task(db_session, bot, "跑一下")
     await run(db_engine, t, FakeRelay("rate_limit"))
     assert await _offered_target(db_session, bot) == str(only_admins.id)
+
+
+NOW = datetime(2026, 12, 4, 6, 0, tzinfo=UTC)
+# 洛杉矶 02:30 = UTC 10:30，离 NOW 还有 4 小时 30 分。
+ZONED_NOTICE = "You've hit your 5-hour limit · resets 2:30am (America/Los_Angeles)"
+RELATIVE_NOTICE = "[codex error] You’ve hit your usage limit. Try again in 2 hours 13 minutes."
+
+
+def test_quota_exhausted_text_says_what_happened_when_it_recovers_and_what_to_do() -> None:
+    from coreman.core.chat import liveness
+
+    at = datetime(2026, 12, 4, 10, 30, tzinfo=UTC)
+    # 飞书按看的人的时区显示时刻；告示之前已经写出的正文照留，告示本身不留。
+    text = quota_exhausted_text(
+        f"已写入 3 条记录\n{ZONED_NOTICE}", NOW, locale="zh", platform="feishu", can_switch=False
+    )
+    assert text == (
+        "已写入 3 条记录\n\n"
+        + msg("quota_exhausted_at", time=liveness.clock(at, NOW))
+        + msg("quota_exhausted_next")
+    )
+    assert "hit your" not in text
+    # 其余平台写还有多久。
+    text = quota_exhausted_text(ZONED_NOTICE, NOW, locale="zh", platform="wecom", can_switch=False)
+    assert text == msg("quota_exhausted_in", duration="4h30m") + msg("quota_exhausted_next")
+    text = quota_exhausted_text(
+        RELATIVE_NOTICE, NOW, locale="ja", platform="wecom", can_switch=False
+    )
+    assert text == msg("quota_exhausted_in", "ja", duration="2h13m") + msg(
+        "quota_exhausted_next", "ja"
+    )
+    # 有切换权限的人：同一句说明，后半句写的是可以切换。
+    text = quota_exhausted_text(ZONED_NOTICE, NOW, locale="zh", platform="wecom", can_switch=True)
+    assert text == msg("quota_exhausted_in", duration="4h30m") + msg("quota_exhausted_next_admin")
+
+
+@pytest.mark.parametrize(
+    "notice",
+    [
+        # 没写时区：节点本地时间是哪个时区平台不知道。
+        "You've hit your limit · resets 3pm",
+        "[codex error] You’ve hit your usage limit. Try again at 3:00 PM.",
+        # 没写时间。
+        "You've hit your weekly limit · resets Monday",
+        "[opencode error] Free usage limit reached.",
+    ],
+)
+def test_quota_exhausted_text_leaves_the_time_out_when_the_notice_does_not_pin_it_down(
+    notice: str,
+) -> None:
+    for platform in ("feishu", "wecom"):
+        text = quota_exhausted_text(notice, NOW, locale="zh", platform=platform, can_switch=False)
+        assert text == msg("quota_exhausted") + msg("quota_exhausted_next")
+
+
+def test_quota_exhausted_text_drops_the_error_line_that_follows_the_notice() -> None:
+    # 没拿到确认终态的一轮：告示后面还接着一句「连接出现错误」，一并换掉。
+    trailer = msg("relay_error", relay="node-1 / claude")
+    text = quota_exhausted_text(
+        f"半截\n{ZONED_NOTICE}\n\n{trailer}",
+        NOW,
+        locale="zh",
+        platform="wecom",
+        can_switch=False,
+    )
+    assert text == "半截\n\n" + msg("quota_exhausted_in", duration="4h30m") + msg(
+        "quota_exhausted_next"
+    )
+
+
+async def test_member_who_cannot_switch_gets_plain_words_and_every_judgement_stays(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """没有切换权限的人收到的是一句自己语言的说明：没有运行时的英文原文、额度表和切换卡。
+    读终稿做的判断（限流识别与错误码、席位记为用完、自动切换的观测、对话记录）和以前一样。"""
+    from coreman.core.db.models import AutoSwitchEvent, ChatLog, RuntimeAccount
+
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS,
+        "partial_then_limit",
+        lambda: [
+            fake_relay._text("已写入 3 条记录"),
+            fake_relay._text(f"\n\n{RELATIVE_NOTICE}"),
+            fake_relay.FINISH,
+            fake_relay.DONE,
+        ],
+    )
+    bot, relay, _ = await seed_bot(db_session)
+    relay.rate_limit_5h_used_pct, relay.rate_limit_7d_used_pct = Decimal("100"), Decimal("80")
+    relay.rate_limit_probed_at = datetime.now(UTC)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        "claude": {"installed": True, "login": "ready", "account": "seat@example.com"}
+    }
+    # 有可以切过去的实例，也不给没权限的人看表、发卡。
+    await _second_relay(db_session)
+    before = datetime.now(UTC)
+    t = await chat_task(db_session, bot, "跑一下", sender="nobody")
+    await run(db_engine, t, FakeRelay("partial_then_limit"))
+
+    s = await stream_of(db_session, t.id)
+    said = msg("quota_exhausted_in", duration="2h13m") + msg("quota_exhausted_next")
+    assert s.final_text is not None and s.final_text.endswith(f"已写入 3 条记录\n\n{said}")
+    assert "hit your usage limit" not in s.final_text and "codex error" not in s.final_text
+    assert "服务器额度总览" not in s.final_text and "| node-1" not in s.final_text
+    assert s.pending_card is None
+    assert (await db_session.execute(select(InteractionState))).scalars().all() == []
+
+    # 限流照样认得出：任务与对话记录按失败收尾，错误码、错误说明不变。
+    task = await db_session.get(Task, t.id, populate_existing=True)
+    assert task is not None
+    assert (task.status, task.error_code, task.error_message) == (
+        "failed",
+        "rate_limited",
+        "运行时额度用完",
+    )
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == t.id))
+    assert log is not None
+    assert (log.status, log.error_code, log.error_message) == (
+        "error",
+        "rate_limited",
+        "运行时额度用完",
+    )
+    # 运行时的原话留在对话记录里，供排查。
+    assert log.response_content is not None
+    assert "已写入 3 条记录" in log.response_content and RELATIVE_NOTICE in log.response_content
+    assert "服务器额度总览" not in log.response_content
+    # 这一轮所用席位的账号记为用完。
+    account = await db_session.get(RuntimeAccount, ("claude", "seat@example.com"))
+    assert account is not None and account.last_limit_hit_at is not None
+    assert account.last_limit_hit_at >= before
+    # 自动切换（默认「只记录」）照样记下这一次撞限。
+    (event,) = (await db_session.execute(select(AutoSwitchEvent))).scalars().all()
+    assert (event.bot_id, event.trigger, event.mode, event.outcome) == (
+        bot.id,
+        "limit_hit",
+        "observe",
+        "observed",
+    )
+
+
+async def test_error_reply_carrying_the_notice_is_reworded_and_still_counts_as_limited(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 驱动按出错回传的额度告示（不是按正文）：同样认作限流，同样换成给人看的说明。
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS,
+        "limit_as_error",
+        lambda: [
+            fake_relay._chunk(
+                {"role": "assistant", "content": f"\n\n{RELATIVE_NOTICE}"}, error=True
+            ),
+            fake_relay._chunk({"role": "", "content": ""}, finish="stop", error=True),
+            fake_relay.DONE,
+        ],
+    )
+    bot, _, _ = await seed_bot(db_session)
+    t = await chat_task(db_session, bot, "跑一下", sender="nobody")
+    await run(db_engine, t, FakeRelay("limit_as_error"))
+    task = await db_session.get(Task, t.id, populate_existing=True)
+    assert task is not None and task.status == "failed" and task.error_code == "rate_limited"
+    s = await stream_of(db_session, t.id)
+    assert s.final_text is not None and s.final_text.endswith(
+        msg("quota_exhausted_in", duration="2h13m") + msg("quota_exhausted_next")
+    )
+    assert "hit your usage limit" not in s.final_text and "服务器额度总览" not in s.final_text
+
+
+async def test_time_is_left_out_of_the_reply_when_the_notice_has_no_timezone(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _, _ = await seed_bot(db_session)
+    t = await chat_task(db_session, bot, "跑一下", sender="nobody")
+    await run(db_engine, t, FakeRelay("rate_limit"))  # resets 3pm，没写时区
+    s = await stream_of(db_session, t.id)
+    assert s.final_text is not None and s.final_text.endswith(
+        msg("quota_exhausted") + msg("quota_exhausted_next")
+    )
+    assert "hit your limit" not in s.final_text and "3pm" not in s.final_text
+
+
+async def test_admin_reply_keeps_the_table_and_card_and_the_record_keeps_the_notice(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from coreman.core.db.models import ChatLog
+
+    monkeypatch.setitem(
+        fake_relay.SCENARIOS,
+        "limit_in",
+        lambda: [fake_relay._text(RELATIVE_NOTICE), fake_relay.FINISH, fake_relay.DONE],
+    )
+    bot, relay, _ = await seed_bot(db_session)
+    relay.rate_limit_5h_used_pct, relay.rate_limit_7d_used_pct = Decimal("100"), Decimal("80")
+    relay.rate_limit_probed_at = datetime.now(UTC)
+    idle = await _second_relay(db_session)
+    await _creator_identity(db_session, bot)
+    t = await chat_task(db_session, bot, "跑一下")
+    await run(db_engine, t, FakeRelay("limit_in"))
+    s = await stream_of(db_session, t.id)
+    said = msg("quota_exhausted_in", duration="2h13m") + msg("quota_exhausted_next_admin")
+    assert s.final_text is not None
+    # 说明在前，额度表接在后面；切换卡照发。
+    assert said + msg("rl_quota_title") in s.final_text
+    assert "| node-1 / claude ⭐ |" in s.final_text and "| r-idle / claude |" in s.final_text
+    assert "hit your usage limit" not in s.final_text
+    assert s.pending_card is not None
+    assert await _offered_target(db_session, bot) == str(idle.id)
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == t.id))
+    assert log is not None and log.response_content is not None
+    assert RELATIVE_NOTICE in log.response_content

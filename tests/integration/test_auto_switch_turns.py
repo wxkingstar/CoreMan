@@ -47,6 +47,10 @@ from tests.integration.worker_helpers import build_ctx, seed_bot, turn_block
 
 S1 = "aaaaaaaaaaaa"
 TABLE = "**📊 服务器额度总览**"
+# 撞限、没有自动切换接手时正文里的说明（假运行时的告示没写时区，不带恢复时间）：
+# 没有切换权限的人一句，有权限的人一句。
+LIMITED = msg("quota_exhausted") + msg("quota_exhausted_next")
+LIMITED_ADMIN = msg("quota_exhausted") + msg("quota_exhausted_next_admin")
 
 
 @pytest.fixture(autouse=True)
@@ -735,10 +739,11 @@ async def test_message_continued_three_times_gets_the_usual_limit_output(
     await db_session.commit()
     t.payload = dict(row.payload)
     await run(db_engine, t, FakeRelay("rate_limit"))
-    # 已经自动续跑了三次：即使还有空席位也不再换、不再续跑，照旧给告示和额度表。
+    # 已经自动续跑了三次：即使还有空席位也不再换、不再续跑，照旧给额度用完的说明
+    # （发消息的人没有切换权限，不附额度表）。
     assert agent.calls == [] and await outcomes(db_session) == []
     s = await stream_of(db_session, t.id)
-    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    assert s.final_text.endswith(LIMITED) and TABLE not in s.final_text
     queued = await db_session.execute(select(Task.id).where(Task.id != t.id))
     assert queued.scalars().all() == []
 
@@ -796,8 +801,8 @@ async def test_limit_hit_keeps_the_table_and_card_when_not_on(
     t = await chat_task(db_session, bot, "跑一下报表")
     await run(db_engine, t, FakeRelay("rate_limit"))
     s = await stream_of(db_session, t.id)
-    # 与没有自动切换时一样：英文告示、额度表，管理员收到切换卡；不换、不续跑。
-    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    # 与没有自动切换时一样：额度用完的说明、额度表，管理员收到切换卡；不换、不续跑。
+    assert LIMITED_ADMIN in s.final_text and TABLE in s.final_text
     assert s.pending_card is not None
     st = await interactions.get_open(
         db_session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")
@@ -933,9 +938,9 @@ async def test_switch_that_fails_or_is_too_slow_falls_back_to_the_table_and_card
     monkeypatch.setattr(auto_switch_act, "TURN_BUDGET_SECONDS", 0.05)
     t = await chat_task(db_session, bot, "跑一下报表")
     await asyncio.wait_for(run(db_engine, t, FakeRelay("rate_limit")), timeout=10)
-    # 自动切换没给出结论：和没开时一样，英文告示、额度表、切换卡，一样不少。
+    # 自动切换没给出结论：和没开时一样，额度用完的说明、额度表、切换卡，一样不少。
     s = await stream_of(db_session, t.id)
-    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    assert LIMITED_ADMIN in s.final_text and TABLE in s.final_text
     assert s.pending_card is not None
     st = await interactions.get_open(
         db_session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")
@@ -946,7 +951,7 @@ async def test_switch_that_fails_or_is_too_slow_falls_back_to_the_table_and_card
     await asyncio.sleep(0.5)
 
 
-async def test_continuation_that_cannot_be_queued_falls_back_to_the_table(
+async def test_continuation_that_cannot_be_queued_falls_back_to_the_usual_limit_output(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     bot, _, _, agent = await scene(
@@ -961,10 +966,11 @@ async def test_continuation_that_cannot_be_queued_falls_back_to_the_table(
 
     monkeypatch.setattr(tasks, "enqueue", boom)
     await run(db_engine, t, FakeRelay("rate_limit"))
-    # 席位换了，但续跑没排上：不能告诉使用者「接着做」，照旧给告示和额度表。
+    # 席位换了，但续跑没排上：不能告诉使用者「接着做」，照旧给额度用完的说明
+    # （发消息的人没有切换权限，不附额度表）。
     assert agent.calls == [("seat-activate", {"seat_id": S1})]
     s = await stream_of(db_session, t.id)
-    assert s.final_text != msg("auto_switch_continuing") and TABLE in s.final_text
+    assert s.final_text.endswith(LIMITED) and TABLE not in s.final_text
 
 
 async def test_reply_is_delivered_even_when_the_model_notice_cannot_be_read(
@@ -1019,9 +1025,9 @@ async def test_healthy_outcome_reruns_the_message_at_most_once(
     second = await _hit_then_claim_continuation(db_engine, db_session, t)
     assert second.payload["continue_after_limit"] == 1
     await run(db_engine, second, FakeRelay("rate_limit"))
-    # 第二次撞限：今天的输出（英文告示、额度表、切换卡），不再另排。
+    # 第二次撞限：今天的输出（额度用完的说明、额度表、切换卡），不再另排。
     s = await stream_of(db_session, second.id)
-    assert "You've hit your limit" in s.final_text and TABLE in s.final_text
+    assert LIMITED_ADMIN in s.final_text and TABLE in s.final_text
     assert s.pending_card is not None
     st = await interactions.get_open(
         db_session, kind="relay_switch", scope_key=interactions.choice_scope(bot.id, "zs")

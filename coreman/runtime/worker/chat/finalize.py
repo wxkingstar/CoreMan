@@ -20,9 +20,11 @@ from coreman.core.bus import outbox, streams, tasks
 from coreman.core.chat import chat_logs, interactions, liveness, sessions
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
+    countdown,
     is_rate_limited,
     quota_table,
     quota_warning,
+    strip_rate_limit_notice,
 )
 from coreman.core.db.models import (
     BackgroundRun,
@@ -31,6 +33,7 @@ from coreman.core.db.models import (
     RelayServer,
     Task,
     User,
+    WorkTask,
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.accounts import note_limit_hit
@@ -63,6 +66,39 @@ def never_reached_node(error: BaseException | None) -> bool:
     """这一轮的请求确定没有到过节点：排队超时，且撤销时调用仍在排队（节点从没领到）。"""
     cause = error.__cause__ if isinstance(error, RelayBusyError) else None
     return isinstance(cause, RuntimeQueueTimeout) and cause.unclaimed
+
+
+def quota_exhausted_text(
+    text: str,
+    now: datetime,
+    *,
+    locale: str,
+    platform: str,
+    can_switch: bool,
+    auto_resume: bool = False,
+) -> str:
+    """额度用完的终稿：末尾那句运行时的告示（英文原文）换成给人看的说明——发生了什么、预计何时
+    恢复、现在可以怎么办。告示之前已经写出的正文照留。
+
+    恢复时间只在告示里写明了的时候写（带时区的时刻，或「多久之后」），认不出就不写。显示方式同
+    自动切换的等待说明（`capacity.waiting_text`）：飞书按看的人的时区显示时刻，其余写还有多久。
+    `auto_resume`：这一轮所属的任务已停在等额度、到点平台自动接着做，后一句不叫人重发。
+    """
+    from coreman.core.work_tasks.wakeups import parse_reset
+
+    kept = strip_rate_limit_notice(text)
+    at = parse_reset(text[len(kept) :], now, strict=True)
+    if at is None:
+        said = msg("quota_exhausted", locale)
+    elif platform == "feishu":
+        said = msg("quota_exhausted_at", locale, time=liveness.clock(at, now))
+    else:
+        said = msg("quota_exhausted_in", locale, duration=countdown(at, now, locale))
+    if auto_resume:
+        said += msg("quota_exhausted_next_task", locale)
+    else:
+        said += msg("quota_exhausted_next_admin" if can_switch else "quota_exhausted_next", locale)
+    return f"{kept}\n\n{said}" if kept else said
 
 
 # 撞限记录发生在送达回复之前，最多等这么久（秒）。
@@ -102,10 +138,25 @@ class FinalizeStage(ChatStageBase):
         note = quota.notice(at, now) if at is not None else "\n\n" + quota.EXPIRED_MESSAGE
         return replace(verdict, final_text=verdict.final_text + note)
 
+    async def _parked_for_quota(self, session: AsyncSession, pre: Prepared) -> bool:
+        """这一轮所属的任务此刻停在等额度、到点由平台自动接着做（`wakeups.park_failed` 停的）。
+        只读任务行；不是任务会话的一轮、次数用完没停成的都是 False。"""
+        from coreman.core.work_tasks import wakeups
+        from coreman.runtime.worker.chat.work import code_of
+
+        code = code_of(pre.intake.session_key)
+        row = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
+        return (
+            row is not None
+            and wakeups.waiting_retry(row)
+            and (row.waiting_on or {}).get("reason") == "quota"
+        )
+
     async def _postprocess_rate_limit(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict
     ) -> tuple[Verdict, dict[str, Any] | None]:
-        """额度后处理：触限附额度表、未触限附预警、管理员再推一张切换卡。只在有终稿的收尾做。
+        """额度后处理：触限时把运行时的告示换成给人看的说明，有权切换的人再附额度表、推一张
+        切换卡；未触限附预警。只在有终稿的收尾做。
 
         取消 / 超时那几路不进来：用户根本没拿到模型的回答，一张额度表帮不上任何忙。
         """
@@ -118,6 +169,38 @@ class FinalizeStage(ChatStageBase):
         now = datetime.now(UTC)
         limited = is_rate_limited(verdict.final_text)
         async with ctx.session_factory() as session:
+            # 切换是写操作：认不出人、或者这个人本来就没权限，额度表和切换卡都不给。
+            user = (
+                await session.get(User, pre.intake.speaker.user_id)
+                if limited and pre.intake.speaker.user_id is not None
+                else None
+            )
+            if user is not None:
+                member_ids = set(
+                    (
+                        await session.execute(
+                            select(BotMember.user_id).where(BotMember.bot_id == pre.intake.bot.id)
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                if not can_switch_relay(user, pre.intake.bot, member_ids):
+                    user = None
+            if limited and verdict.error_code == RATE_LIMITED_CODE:
+                # 读终稿的判断到这里都做完了（限流识别、任务等额度、席位记用完、对话记录、
+                # 上面的 `limited`），才把告示换掉：它们读到的一直是运行时的原话。
+                verdict = replace(
+                    verdict,
+                    final_text=quota_exhausted_text(
+                        verdict.final_text,
+                        now,
+                        locale=ctx.locale,
+                        platform=pre.intake.bot.platform,
+                        can_switch=user is not None,
+                        auto_resume=await self._parked_for_quota(session, pre),
+                    ),
+                )
             relays = list(
                 (
                     await session.execute(
@@ -138,33 +221,22 @@ class FinalizeStage(ChatStageBase):
             )
             current = next((r for r in relays if r.id == pre.relay.id), None)
             if current is None:
-                # 这一轮跑完的工夫实例被下线了：额度数据已经无从谈起，终稿原样交付。
+                # 这一轮跑完的工夫实例被下线了：额度数据已经无从谈起，不附表、不发卡。
                 return verdict, None
-            note = (
-                quota_table(
+            if not limited:
+                note = quota_warning(current, now, ctx.locale)
+            elif user is not None:
+                note = quota_table(
                     relays, current_id=current.id, now=now, locale=ctx.locale, labels=labels
                 )
-                if limited
-                else quota_warning(current, now, ctx.locale)
-            )
+            else:
+                # 各运行时的额度是给能切换的人做决定用的，其他人不附。
+                note = ""
             if note:
                 verdict = replace(
                     verdict, final_text=self._with_note(ctx, verdict.final_text, note)
                 )
-            if not limited or pre.intake.speaker.user_id is None:
-                return verdict, None
-            user = await session.get(User, pre.intake.speaker.user_id)
-            member_ids = set(
-                (
-                    await session.execute(
-                        select(BotMember.user_id).where(BotMember.bot_id == pre.intake.bot.id)
-                    )
-                )
-                .scalars()
-                .all()
-            )
-            # 切换是写操作：认不出人、或者这个人本来就没权限，就只给表不给卡。
-            if user is None or not can_switch_relay(user, pre.intake.bot, member_ids):
+            if user is None:
                 return verdict, None
             # 推荐目标取自动切换方案里第一个同底座的实例：两个窗口都看，同一个已用完账号的
             # 实例、离线或排空中的节点都不会被推荐。
@@ -607,14 +679,16 @@ class FinalizeStage(ChatStageBase):
         # 额度表 / 预警是抢到终态之后才接上的，记录里的回复要补成用户实际收到的这一份。
         # 续跑排上了的除外：记录留着被打断那一轮真的回过的话，续跑那一轮要据此告诉模型做到了哪
         # （用户看到的那行状态不是模型说的）。
+        # 额度告示换成了给人看的说明的也除外：运行时的原话留在记录里，供排查。
+        kept = continued is not None or (
+            is_rate_limited(logged_text) and not is_rate_limited(verdict.final_text)
+        )
         if not logged:
             # 同事务里没写成（已记告警）：交给写入端事后补写；中途出错没走到这里的，由巡检结掉。
             ctx.chat_logs.submit_finish(
-                entry
-                if continued is not None
-                else replace(entry, response_content=ctx.redact(verdict.final_text))
+                entry if kept else replace(entry, response_content=ctx.redact(verdict.final_text))
             )
-        elif continued is None and verdict.final_text != logged_text:
+        elif not kept and verdict.final_text != logged_text:
             ctx.chat_logs.submit_amend(
                 ctx.task.id, ctx.redact(verdict.final_text), bot_id=ctx.task.bot_id
             )
