@@ -451,6 +451,7 @@ def fingerprint_of(row: ApiTask) -> tuple[Any, ...]:
         bool(row.silent) or row.silent_unregistered is not None,
         writes_key(row.allowed_writes),
         row.reply_to_message_id,
+        bool(row.new_session),
     )
 
 
@@ -506,6 +507,7 @@ async def create_for_client(
     silent: bool = False,
     allowed_writes: list[str] | None = None,
     reply_to_message_id: str | None = None,
+    new_session: bool = False,
     cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """业务系统发起一轮。调用方负责提交。
@@ -521,10 +523,6 @@ async def create_for_client(
     target_bot = await bot_by_key(session, bot_key)
     routes = await groups.routes_for(session, client.app_key, target_bot.id)
     if routes:
-        if silent:
-            raise TokenError(
-                422, "这个 AI 员工走群承接模式：结果本来就发在群里，不支持 silent", "silent_group"
-            )
         return await groups.create(
             session,
             client=client,
@@ -537,7 +535,15 @@ async def create_for_client(
             images=images,
             allowed_writes=allowed,
             reply_to_message_id=reply_to_message_id,
+            silent=silent,
+            new_session=new_session,
             cipher=cipher,
+        )
+    if new_session:
+        raise TokenError(
+            422,
+            "调用方没有为这个 AI 员工配置群承接，不能指定 new_session"
+            "（私聊模式本来每次都是独立会话）",
         )
     if reply_to_message_id is not None:
         raise TokenError(422, "调用方没有为这个 AI 员工配置群承接，不能指定 reply_to_message_id")
@@ -549,7 +555,7 @@ async def create_for_client(
     bot = await check_bot(session, client.bot_ids, target_bot, user, "调用方没有授权驱动该 AI 员工")
     unregistered = check_silent(client, silent, allowed)
     wanted = list(dict.fromkeys(images or []))
-    fingerprint = (user.id, bot.id, prompt, wanted, silent, writes_key(allowed), None)
+    fingerprint = (user.id, bot.id, prompt, wanted, silent, writes_key(allowed), None, False)
     if request_id is not None:
         replay = await client_replay(session, client, request_id, fingerprint)
         if replay is not None:
@@ -727,6 +733,8 @@ async def view(session: AsyncSession, row: ApiTask) -> dict[str, Any]:
                 "conversation": {
                     "target": "chat",
                     "chat_id": row.chat_id,
+                    # 在这个任务自己的新会话里跑（不在群主会话里）。
+                    "new_session": bool(row.new_session),
                     **(
                         {"reply_to_message_id": row.reply_to_message_id}
                         if row.reply_to_message_id

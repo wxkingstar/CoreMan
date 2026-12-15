@@ -78,7 +78,8 @@ async def test_runs_as_the_service_account_in_the_group_main_session(db_engine, 
     assert trigger.target == {"chat_id": GROUP}
     assert trigger.payload["markdown"].startswith("在「监控系统」里发起")
     view = await service.view(db_session, row)
-    assert view["conversation"] == {"target": "chat", "chat_id": GROUP} and "user" not in view
+    assert view["conversation"] == {"target": "chat", "chat_id": GROUP, "new_session": False}
+    assert "user" not in view
     again, replayed = await _create(db_session, client, request_id="alert-1")
     assert not replayed and again.id == row.id
 
@@ -98,6 +99,52 @@ async def test_runs_as_the_service_account_in_the_group_main_session(db_engine, 
     assert "不在当前对话上下文中" not in log.response_content
     view = await service.view(db_session, row)
     assert view["status"] == "succeeded" and "你好，世界" in view["reply"]
+
+
+@pytest.mark.parametrize("new_session", [False, True])
+async def test_silent_group_turn_sends_nothing_to_the_group(db_engine, db_session, new_session):
+    _, svc, client = await _setup(db_session)
+    client.silent_writes = ["ops.restart"]
+    await db_session.commit()
+    row, created = await _create(
+        db_session,
+        client,
+        silent=True,
+        allowed_writes=["ops.restart"],
+        new_session=new_session,
+    )
+    assert created and row.silent and row.new_session is new_session
+    task = await _claim(db_session)
+    assert task.session_key == (f"api:{row.id}" if new_session else GROUP)
+    fake = await _run(db_engine, task)
+    block = turn_block(fake.requests[0])
+    assert "静默执行" in block and "ops.restart" in block and "服务账号" in block
+    assert ("独立的新会话" in block) is new_session
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    # 流不推到飞书，群里也没有「在某系统里发起」那句。
+    assert stream.reply_context.get("_silent") is True
+    assert await db_session.scalar(select(OutboxItem)) is None
+    view = await service.view(db_session, row)
+    assert view["status"] == "succeeded" and "你好，世界" in view["reply"]
+    assert view["silent"] is True and view["conversation"]["new_session"] is new_session
+
+
+async def test_new_session_reply_in_the_group_says_it_is_outside_the_main_session(
+    db_engine, db_session
+):
+    _, svc, client = await _setup(db_session)
+    row, _ = await _create(db_session, client, new_session=True)
+    await _trigger_sent(db_session, row)
+    task = await _claim(db_session)
+    assert task.session_key == f"api:{row.id}" and "serialize_session" not in task.payload
+    fake = await _run(db_engine, task)
+    assert "独立的新会话" in turn_block(fake.requests[0])
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    assert stream.reply_context["chat_id"] == GROUP and not stream.reply_context.get("_silent")
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert "不在当前对话上下文中" in log.response_content
+    view = await service.view(db_session, row)
+    assert "不在当前对话上下文中" not in view["reply"]
 
 
 async def test_subject_is_refused_in_group_mode(db_session):

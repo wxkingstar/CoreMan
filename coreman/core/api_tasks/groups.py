@@ -4,6 +4,9 @@
 不能指定员工，执行身份锁死为配置里的服务账号；不要求飞书身份、私聊过和使用白名单。结果直接
 发在群里、进群主会话的上下文。写操作的确认卡也发到群里，由群里有权限的人点，按点卡人身份
 执行（见 `writes.card_clicker`）。
+
+调用方可以要求静默（群里什么都不发，结果只经查询接口返回，口径同私聊模式的静默），也可以要求
+在这个任务自己的新会话里跑（`new_session`：不进群主会话的上下文，也不排在群里的轮次后面）。
 见 docs/superpowers/specs/2026-11-25-api-client-group-delivery.md。
 """
 
@@ -27,6 +30,8 @@ log = get_logger(__name__)
 
 # 任务载荷里的标记：这一轮（及其续接轮）是群承接模式发起的。
 PAYLOAD_KEY = "api_group"
+# 任务载荷里的标记：群承接模式的这一轮跑在任务自己的新会话里，不在群主会话里。
+NEW_SESSION_KEY = "api_new_session"
 # 每个（AI 员工, 群）里群模式发起、还在排队的任务最多这么多条；真人提问不计。
 QUEUE_MAX = 5
 QUEUE_FULL = "queue_full"
@@ -134,11 +139,15 @@ async def create(
     images: list[uuid.UUID] | None,
     allowed_writes: list[str] | None = None,
     reply_to_message_id: str | None = None,
+    silent: bool = False,
+    new_session: bool = False,
     cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """群模式发起一轮；返回 (任务, 是否新建)。调用方负责提交。
 
     `allowed_writes` 照样限定能做的写操作（名单外的直接拒绝），名单里的照常发确认卡到群里。
+    `silent` 同私聊模式：写操作都登记在调用方静默清单里才静默，否则整个任务回退成普通群模式。
+    `new_session` 时会话键是这个任务自己的（同私聊模式的独立会话），群主会话不受影响。
     `reply_to_message_id` 必须是承接群里的消息：飞书的回复接口按原消息所在的会话发，不核对
     就能借它把回复发进 AI 员工所在的别的群。"""
     from coreman.core.api_tasks import service
@@ -148,11 +157,14 @@ async def create(
             422,
             "这个调用方驱动该 AI 员工走群承接模式，执行身份固定为配置的服务账号，请求里不能带 user",
         )
+    if silent and reply_to_message_id is not None:
+        raise TokenError(422, "静默执行不往群里发消息，不能带 reply_to_message_id")
     route = _pick(routes, chat_id)
     user = await session.get(User, route.service_user_id, populate_existing=True)
     if user is None or not service_usable(user):
         raise TokenError(409, "群承接配置的服务账号不存在、已停用或不是服务账号")
     await service.check_bot(session, client.bot_ids, bot, None, "调用方没有授权驱动该 AI 员工")
+    unregistered = service.check_silent(client, silent, allowed_writes)
     if reply_to_message_id is not None:
         assert cipher is not None
         if await message_chat(bot, cipher, reply_to_message_id) != route.chat_id:
@@ -168,9 +180,10 @@ async def create(
         bot.id,
         prompt,
         wanted,
-        False,
+        silent,
         service.writes_key(allowed_writes),
         reply_to_message_id,
+        new_session,
     )
     if request_id is not None:
         replay = await service.client_replay(session, client, request_id, fingerprint)
@@ -213,19 +226,30 @@ async def create(
         chat_id=route.chat_id,
         allowed_writes=allowed_writes,
         reply_to_message_id=reply_to_message_id,
+        silent=silent and unregistered is None,
+        silent_unregistered=unregistered,
+        new_session=new_session,
     )
     session.add(row)
     await session.flush()
+    extra: dict[str, Any] = {"api_client": client.app_key, PAYLOAD_KEY: True}
+    if row.silent:
+        extra[service.SILENT_KEY] = True
+    if new_session:
+        extra[NEW_SESSION_KEY] = True
+    else:
+        # 群主会话里有人的轮次在跑就排在后面，不打断人；新会话不用等。
+        extra["serialize_session"] = True
     return await service.start_turn(
         session,
         row,
         bot=bot,
         user=user,
         pid="",
-        trigger=trigger_text(client.name, prompt, len(image_ids)),
-        session_key=route.chat_id,
-        # 群里有人的轮次在跑就排在后面，不打断人。
-        extra={"api_client": client.app_key, PAYLOAD_KEY: True, "serialize_session": True},
+        # 静默：群里连「在某系统里发起」这句也不发。
+        trigger=None if row.silent else trigger_text(client.name, prompt, len(image_ids)),
+        session_key=service.client_session_key(row.id) if new_session else route.chat_id,
+        extra=extra,
         images=image_ids,
     ), True
 

@@ -233,12 +233,15 @@ class ClientTaskIn(BaseModel):
     request_id: str | None = Field(default=None, min_length=1, max_length=service.REQUEST_ID_MAX)
     # 先用 /api/infra/tasks/uploads 逐张上传拿到的 upload_id，按顺序；张数不限。
     images: list[uuid.UUID] = Field(default_factory=list)
-    # 静默执行：不往员工私聊发任何消息，`allowed_writes` 里的写操作不发确认卡直接执行。
+    # 静默执行：不往员工私聊（群承接模式是群）发任何消息，`allowed_writes` 里的写操作不发确认卡
+    # 直接执行。
     silent: bool = False
     # 这次允许的写操作 `<业务系统标识>.<operationId>`；不带表示不限，名单外的写操作直接拒绝。
     allowed_writes: list[str] | None = Field(default=None, max_length=service.ALLOWED_WRITES_MAX)
     # 群承接模式：回复引用群里的这条飞书消息（om_ 开头，如触发任务的告警）。
     reply_to_message_id: str | None = Field(default=None, pattern=r"^om_[A-Za-z0-9_-]{1,125}$")
+    # 群承接模式：在这个任务自己的新会话里跑，不进群主会话的上下文，也不排在群里的轮次后面。
+    new_session: bool = False
 
 
 class ClientUserIn(BaseModel):
@@ -348,6 +351,7 @@ async def create_client_task(
             silent=body.silent,
             allowed_writes=body.allowed_writes,
             reply_to_message_id=body.reply_to_message_id,
+            new_session=body.new_session,
             cipher=request.app.state.cipher,
         )
     except TokenError as exc:
@@ -376,6 +380,7 @@ async def create_client_task(
                     else {}
                 ),
                 **({"silent": True} if row.silent else {}),
+                **({"new_session": True} if row.new_session else {}),
                 **(
                     {"silent_unregistered": row.silent_unregistered}
                     if row.silent_unregistered is not None
