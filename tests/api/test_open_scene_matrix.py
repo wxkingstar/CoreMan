@@ -126,6 +126,8 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 #   wecom_private    企业微信私聊
 #   wecom_group      企业微信群聊
 # 列：一项能力，表头分两行错开写（含义与观察点见 `PROBES`）。Y 挂上，- 不挂。
+# pool 跟着 env 走：账号池里的账号是技能的凭据，告警回合与讨论汇总不下发员工和技能的
+# 环境变量，也不挂它（平台的代理只认员工和技能，不分读写，挂上就能写）。
 EXPECTED = """
                 env     mcp     pool     feishu  cron    taskdoc saved    task    work    switch
                     tok     catalog cloud    wecom   grpdoc  ask     help     new     grp      file
@@ -136,13 +138,13 @@ group_unknown   Y   -   -   -   Y   -    -   -   -   Y   -   -   -   -    Y   - 
 observe         Y   -   -   Y   Y   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
 observe_tokens  Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
 dispatch        Y   -   -   -   -   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
-alert           -   Y   Y   -   Y   -    -   -   -   -   -   -   -   -    -   -   -   -   -    Y
+alert           -   Y   Y   -   -   -    -   -   -   -   -   -   -   -    -   -   -   -   -    Y
 dispatcher_dm   Y   Y   Y   Y   Y   Y    Y   -   Y   -   -   Y   Y   Y    Y   Y   -   Y   Y    Y
 dispatcher_at   Y   Y   Y   Y   Y   Y    -   -   Y   Y   -   Y   Y   Y    Y   -   -   -   Y    Y
 task_private    Y   Y   Y   Y   Y   Y    -   -   -   -   Y   Y   Y   Y    Y   -   Y   -   -    Y
 task_group      Y   Y   Y   Y   Y   Y    -   -   -   Y   -   Y   Y   Y    Y   -   Y   -   -    Y
 task_silent     Y   Y   Y   Y   Y   Y    -   -   -   -   Y   Y   Y   Y    Y   -   Y   -   -    -
-discussion      -   -   -   -   Y   -    -   -   -   -   -   -   -   -    Y   -   Y   -   -    Y
+discussion      -   -   -   -   -   -    -   -   -   -   -   -   -   -    Y   -   Y   -   -    Y
 live_join       Y   -   -   -   Y   -    -   -   -   -   -   -   -   -    -   -   -   -   -    Y
 api_task        Y   Y   Y   Y   Y   Y    -   -   -   -   -   Y   Y   Y    Y   Y   -   -   -    Y
 api_silent      Y   Y   Y   Y   Y   -    -   -   -   -   -   -   Y   -    -   -   -   -   -    -

@@ -693,15 +693,18 @@ class OpenStage(ChatStageBase):
         if ctx.task.payload.get("origin") != "dispatch":
             # 调度员只安排不干活：调度回合不挂业务系统令牌。
             env.update(access.env)
-            # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。
-            await mcp_pool.mount(
-                session,
-                env,
-                cipher=ctx.cipher,
-                bot=bot,
-                public_base_url=ctx.public_base_url,
-                mcp_supported=mcp_ok,
-            )
+            # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。池里的账号是技能的
+            # 凭据，代理只认员工和技能、不分读写：告警回合与讨论汇总不下发技能的环境变量
+            # （上面的 bot_env），这份凭据同样不下发。
+            if not (alert_turn or discussion):
+                await mcp_pool.mount(
+                    session,
+                    env,
+                    cipher=ctx.cipher,
+                    bot=bot,
+                    public_base_url=ctx.public_base_url,
+                    mcp_supported=mcp_ok,
+                )
         # 各处把会变的本轮状态写进 ctx.turn_notes，组成本轮块；重新开流时从头攒。
         ctx.turn_notes = [LIVE_JOINED_NOTE if joined else access.note]
         if alert_turn:

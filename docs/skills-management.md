@@ -92,7 +92,7 @@ Agent 执行安装器与探针时移除全部 COREMAN_ 环境变量，避免子�
 
 - **开关**：`GET/PUT /api/admin/skills/{id}/mcp-pool`。开关后平台替每个已安装的员工重装一次：打开后节点从 `.mcp.json` 删掉按员工命名的条目（安装载荷带 `mcp_remove`），关闭后恢复。全局技能不能关闭账号池（409），要先取消全局。审计记为 `skill.mcp_pool_*`。
 - **添加账号**：`POST …/mcp-pool/login` 由平台挑一台在线、公开、装有 Claude Code 的 Linux 节点（`ping` 报 `mcp_pool_login: 1`），节点用一个临时的 `CLAUDE_CONFIG_DIR` 执行 `claude mcp login`，流程和上面的逐个员工授权相同（链接 10 分钟有效，粘贴回调地址）。`POST …/mcp-pool/login/complete` 完成后，节点从临时目录读出令牌和客户端登记（含 `client_secret`）交回平台，随即删除整个目录，本机不留令牌。平台用令牌握手并 `tools/list` 验证通过才入池，凭据加密存在 `skill_mcp_accounts`。macOS 上 Claude Code 把令牌放在钥匙串里，读不出来，所以只用 Linux 节点。Codex 只保存 `client_id`，平台无法自行续期，所以也不用。
-- **挂载**：对话和定时任务每轮给员工签一个 12 小时有效、绑定员工和技能的调用凭证，经 `COREMAN_SYSTEM_MCPS` 挂成 `system_skill_<技能名>`，地址是平台的 `POST /api/runtime/skill-mcp/{skill_id}`。平台转发 `tools/list`（缓存 10 分钟）和 `tools/call` 到上游，令牌只在平台。节点要支持 `system_mcp_v1`。
+- **挂载**：对话和定时任务每轮给员工签一个 12 小时有效、绑定员工和技能的调用凭证，经 `COREMAN_SYSTEM_MCPS` 挂成 `system_skill_<技能名>`，地址是平台的 `POST /api/runtime/skill-mcp/{skill_id}`。平台转发 `tools/list`（缓存 10 分钟）和 `tools/call` 到上游，令牌只在平台。节点要支持 `system_mcp_v1`。不下发员工和技能环境变量的回合（告警来源触发的排查、任务群里的讨论汇总）不挂；调度回合也不挂。
 - **轮换**：每次调用挑当天调用次数最少的可用账号。上游返回 429 或限流类错误时，该账号冷却（有 `Retry-After` 按它，否则 1 分钟；15 分钟内再次被限流则冷却 1 小时），换下一个账号重试；全部不可用时返回一条说明（工具结果带 `isError`），请管理员查看账号池。适合同一组织内能看到同一批文件的多个账号。
 - **续期**：令牌临近过期（7 天内）或上游返回 401 时，平台用 refresh token 在行锁内续期；续期被拒的账号标为「失效」，要重新授权。
 - **账号管理**：`PATCH …/mcp-pool/accounts/{id}` 改名称、暂停或恢复（恢复时清除冷却），`DELETE` 删除。列表显示授权人、状态、最近错误和今日调用次数。
