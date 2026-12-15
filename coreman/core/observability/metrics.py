@@ -92,9 +92,12 @@ async def render(factory: async_sessionmaker[AsyncSession] | None = None) -> byt
         Gauge("coreman_tasks_running", "Claimed and running tasks", registry=registry).set(
             running or 0
         )
+        # 飞书「收到即打」的条目不是等着发出去的东西：表情打上之后它留在队列里，跟到这条消息
+        # 有下文为止，消息排队多久它就待多久。算进来的话，一条消息排队超过阈值就会误报投递延迟。
         oldest = await session.scalar(
             select(func.min(OutboxItem.created_at)).where(
-                OutboxItem.status.in_(("pending", "sending"))
+                OutboxItem.status.in_(("pending", "sending")),
+                OutboxItem.dedupe_key.not_like("received:%"),
             )
         )
         lag = max(0, (datetime.now(UTC) - oldest).total_seconds()) if oldest else 0

@@ -111,6 +111,8 @@ ENTITY_SELECTS = {
     # 成员本机写操作 Tower 批准后执行：session.scalar（自动还原）
     "coreman/runtime/worker/member_write_tower.py": 1,
     "coreman/runtime/gateway_common/inbound.py": 1,  # session.scalar
+    # 入队时打的「处理中」表情由回复接手：session.scalar（自动还原），只读平台自己写的表情 id
+    "coreman/runtime/gateway_feishu/reactions.py": 1,
     # 都是 session.scalar（置灰回复按钮、建议追问到期置灰）
     "coreman/runtime/gateway_feishu/reply_buttons.py": 5,
     # 显式还原，跳过不可读的行；确认卡的消息流卡片标记是 session.scalar（自动还原）
