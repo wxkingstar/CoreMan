@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.auth.external_key import ExternalKey
 from coreman.core.auth.provider_config import HTTPTokenProviderConfig
+from coreman.core.auth.token_providers import Prefetched
 from coreman.core.bus import tasks as bus_tasks
 from coreman.core.chat import redaction
 from coreman.core.chat.chat_logs import ChatLogWriter
@@ -89,6 +90,14 @@ class TaskContext:
     # `rebound_tried` 为真表示这一轮已经过了「先接过来再重开一次」的机会，之后不再重开。
     rebound_result: tuple[uuid.UUID, uuid.UUID, uuid.UUID, bool] | None = None
     rebound_tried: bool = False
+    # 开轮之前（还没拿 bot 行锁）先向外面要好的，开轮时对得上就取用（见 `OpenStage._open`）：
+    # 外部签发方的业务系统令牌；牵头任务的群公告，键是（员工，群）；调度回合里在群的员工与
+    # 查不清的原因，键是（群，发起人）。
+    issued_ahead: Prefetched | None = None
+    work_board: dict[tuple[uuid.UUID, str], str] = field(default_factory=dict)
+    dispatch_present: dict[tuple[str, uuid.UUID | None], tuple[list[Any], list[str]]] = field(
+        default_factory=dict
+    )
     # init=False：由 __post_init__ 绑好任务字段再交出去，调用方不该也不能自己传。
     log: structlog.stdlib.BoundLogger = field(init=False, repr=False, compare=False)
 

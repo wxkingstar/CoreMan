@@ -206,6 +206,68 @@ class OpenStage(ChatStageBase):
         except Exception as exc:  # noqa: BLE001 见上
             ctx.log.warning("group_cards_read_failed", error_type=type(exc).__name__)
 
+    async def _issue_ahead(self, ctx: TaskContext, intake: Intake, relay: RelayServer) -> None:
+        """开轮之前把外部签发方的业务系统令牌签好：开轮时持有 bot 行锁，不能等签发方。
+
+        签哪些与开轮时走同一个 `build_system_access`，只是员工、发言人、实例是拿锁之前读到的；
+        开轮时请求对得上的直接取用，对不上的（这一会儿配置变了）在那里现签。这一轮用不到业务
+        系统的不签：冷启动、讨论汇总，以及会写进后台阶段进程的。
+        """
+        from coreman.core.auth.token_providers import Prefetched
+        from coreman.core.chat import background_runs
+        from coreman.core.chat.dispatch import DISCUSSION
+
+        ctx.issued_ahead = None
+        payload = ctx.task.payload
+        if (
+            not ctx.business_token_providers
+            or ctx.task.kind == COLD_START_KIND
+            or payload.get("work_mode") == DISCUSSION
+        ):
+            return
+        ahead = Prefetched()
+        async with ctx.session_factory() as session:
+            if self._writes_into_live(ctx, intake):
+                run = await background_runs.running_for(session, intake.bot.id, intake.session_key)
+                me = intake.speaker.platform_user_id
+                if run and run.close_requested_at is None and run.owner_platform_user_id == me:
+                    return
+            await build_system_access(
+                session,
+                ctx.cipher,
+                bot=intake.bot,
+                speaker=intake.speaker,
+                # 内置签发方这一遍不签，用不到 issuer 和签名密钥。
+                issuer="",
+                external_key=None,
+                providers=ctx.business_token_providers,
+                mcp_supported=await mcp_runtime_supported(
+                    session, relay=relay, model=intake.bot.model
+                ),
+                unprompted=payload.get("origin") in ("observe", "dispatch")
+                and not intake.bot.unprompted_system_tokens,
+                prefetched=ahead,
+            )
+        ahead.filling = False
+        ctx.issued_ahead = ahead
+
+    async def _read_dispatch_staff(self, ctx: TaskContext, intake: Intake) -> None:
+        """调度回合开轮之前问好哪些员工在这个群：开轮时持有 bot 行锁，不能去问飞书。"""
+        from coreman.core.chat import dispatch, group_observe
+
+        ctx.dispatch_present = {}
+        if (
+            ctx.task.payload.get("origin") != "dispatch"
+            or intake.chat_type != "group"
+            or not group_observe.observing(intake.bot)
+        ):
+            return
+        async with ctx.session_factory() as session:
+            found = await dispatch.employees(
+                session, intake.bot, intake.chat_id, intake.speaker.user_id, ctx.cipher
+            )
+        ctx.dispatch_present = {(intake.chat_id, intake.speaker.user_id): found}
+
     async def _collect_attachments(self, ctx: TaskContext, intake: Intake) -> None:
         """任务回合开轮之前，把群里发给这件事的文件存成任务附件（开轮时持有 bot 行锁，不能下载）。
 
@@ -423,6 +485,8 @@ class OpenStage(ChatStageBase):
         （照常签发凭据），沿用已经开好的流与对话记录。`allow_join=False` 时不再尝试接进去。
         """
         # 换机事务持有 bot 行锁；等待提交后从当前实例构造请求，避免派发到旧实例。
+        # 这把锁一直持有到开流提交，期间这个员工的其它任务都认领不了：要等外面回话的（签发方、
+        # 飞书）在拿锁之前问好（见 `_prepare`），这里取用；只有这一会儿配置变了、对不上的才现问。
         bot = await session.scalar(select(Bot).where(Bot.id == intake.bot.id).with_for_update())
         current_relay = (
             await session.get(RelayServer, bot.relay_server_id)
@@ -600,6 +664,8 @@ class OpenStage(ChatStageBase):
             unprompted=unprompted,
             # 调度员只安排不干活，本来就不用这些系统：不必告诉它「本轮不可用」。
             unprompted_note=origin != "dispatch",
+            # 这里持有 bot 行锁：外部签发方的令牌用开轮前签好的（见 `_issue_ahead`），对不上才现签。
+            prefetched=ctx.issued_ahead,
         )
         # 和本轮对话记录同一事务提交：业务系统日志里的 token_id 按它查回这一轮。
         await record_issues(
@@ -1391,7 +1457,10 @@ class OpenStage(ChatStageBase):
         员工名录与任务编号也存进上下文，收尾校验决定时用同一份。"""
         from coreman.core.chat import dispatch
 
-        staff, unverified = await dispatch.employees(
+        # 这里持有 bot 行锁：在群的员工用开轮前问好的（见 `_read_dispatch_staff`），对不上才现问。
+        staff, unverified = ctx.dispatch_present.get(
+            (intake.chat_id, intake.speaker.user_id)
+        ) or await dispatch.employees(
             session, intake.bot, intake.chat_id, intake.speaker.user_id, ctx.cipher
         )
         recent = await dispatch.recent_tasks(session, intake.chat_id)

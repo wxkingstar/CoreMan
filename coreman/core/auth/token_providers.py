@@ -68,6 +68,20 @@ class TokenProviderError(Exception):
         super().__init__(code)
 
 
+@dataclass
+class Prefetched:
+    """外部签发方的令牌在拿数据库行锁之前先签好，持锁时按同样的请求取用（见 `issue_system_token`）。
+
+    `filling` 为真是持锁之前的那一遍：只找外部签发方，结果（令牌或失败）按请求记进 `tokens`；
+    内置签发方不在这一遍签，它要拿签名密钥的事务级锁，不能留在等网络的事务里。
+    """
+
+    filling: bool = True
+    tokens: dict[tuple[str, str, TokenRequest], IssuedToken | TokenProviderError] = field(
+        default_factory=dict
+    )
+
+
 class TokenProvider(Protocol):
     async def issue(self, request: TokenRequest) -> IssuedToken: ...
 
@@ -183,19 +197,39 @@ async def issue_system_token(
     issuer: str,
     external_key: ExternalKey | None,
     providers: Mapping[str, HTTPTokenProviderConfig] | None = None,
+    prefetched: Prefetched | None = None,
 ) -> IssuedToken:
-    """Select the explicitly configured issuer; missing configuration fails closed."""
+    """Select the explicitly configured issuer; missing configuration fails closed.
+
+    `prefetched`：外部签发方的令牌先签后用（见 `Prefetched`）。取用时请求对得上的直接用签好的
+    结果（失败也照原样抛），每个只用一次；对不上的照常现签。
+    """
     audience = system.token_audience or system.key
     if system.key in RESERVED_SYSTEM_KEYS or audience in RESERVED_SYSTEM_KEYS:
         raise TokenProviderError("reserved_audience")
-    provider: TokenProvider
+    request = TokenRequest(subject, audience, ttl_seconds)
+    filling = prefetched.tokens if prefetched is not None and prefetched.filling else None
     if system.token_provider == "builtin":
-        provider = BuiltinTokenProvider(
+        if filling is not None:
+            raise TokenProviderError("not_prefetched")
+        return await BuiltinTokenProvider(
             session, cipher, issuer=issuer, name=name, external_key=external_key
-        )
-    else:
-        config = (providers or {}).get(system.token_provider)
-        if config is None:
-            raise TokenProviderError("provider_not_configured")
-        provider = HTTPTokenProvider(config)
-    return await provider.issue(TokenRequest(subject, audience, ttl_seconds))
+        ).issue(request)
+    config = (providers or {}).get(system.token_provider)
+    if config is None:
+        raise TokenProviderError("provider_not_configured")
+    key = (system.key, system.token_provider, request)
+    if prefetched is not None and filling is None and key in prefetched.tokens:
+        ready = prefetched.tokens.pop(key)
+        if isinstance(ready, TokenProviderError):
+            raise ready
+        return ready
+    try:
+        token = await HTTPTokenProvider(config).issue(request)
+    except TokenProviderError as exc:
+        if filling is not None:
+            filling[key] = exc
+        raise
+    if filling is not None:
+        filling[key] = token
+    return token

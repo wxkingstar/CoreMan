@@ -304,6 +304,12 @@ class ChatTaskHandler(
         await self._collect_attachments(ctx, intake)
         # 换到另一种底座之后的第一轮：开轮前先把接续摘要写好（没配摘要模型时什么都不做）。
         await self._prepare_handoff(ctx, intake)
+        # 开轮时持有 bot 行锁：要等外面回话的（签发方、飞书）都在拿锁之前问好。
+        from coreman.runtime.worker.chat import work
+
+        await self._issue_ahead(ctx, intake, relay)
+        await self._read_dispatch_staff(ctx, intake)
+        await work.read_board(ctx, intake)
         if ctx.cancel_event.is_set():
             await self._cancelled_before_open(ctx)
             return None
