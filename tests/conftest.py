@@ -337,6 +337,20 @@ def _ignore_dotenv() -> Iterator[None]:
     Settings.model_config["env_file"] = original
 
 
+def require_test_database(url: str) -> None:
+    """TEST_DATABASE_URL 的库名不像测试库就拒绝：测试会清空这个库（并行时还会在旁边删库建库）。
+
+    库名按 `_` 或 `-` 分段，有一段是 test 或 dev 才放行。报错只写库名，连接串里有账号密码。
+    """
+    name = make_url(url).database or ""
+    if {"test", "dev"}.isdisjoint(name.replace("-", "_").split("_")):
+        raise pytest.UsageError(
+            f"TEST_DATABASE_URL 指向的库是 {name!r}，看名字不是测试库；测试会清空它指向的库，"
+            "所以没有执行。请换成名字里带 test 或 dev 的库（按 _ 或 - 分段，其中一段是 "
+            "test 或 dev），例如 coreman_test"
+        )
+
+
 def worker_database(url: str, worker: str) -> str:
     """在 url 所在服务器上重建 xdist worker 专用的库，返回它的 URL。
 
@@ -475,6 +489,10 @@ def shard_plan(n: int) -> dict[str, int]:
 
 def pytest_configure(config: pytest.Config) -> None:
     shard_spec(config)
+    # 在会话一开始就查，不放进夹具：这时还没有任何夹具连库，`-n` 并行的 worker 也还没启动。
+    url = os.environ.get("TEST_DATABASE_URL")
+    if url:
+        require_test_database(url)
 
 
 def pytest_ignore_collect(collection_path: Path, config: pytest.Config) -> bool | None:
