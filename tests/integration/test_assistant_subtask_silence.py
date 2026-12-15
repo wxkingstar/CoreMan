@@ -91,7 +91,7 @@ async def test_a_silent_supervisor_pushes_nothing(
     )
     supervisor.silent = True
     await supervisor.push("还在处理中")
-    await supervisor.on_expired()
+    await supervisor.on_expired(resumable=True)
     assert await outbox_rows(db_session, bot) == 0
     # 普通轮次不受影响。
     supervisor.silent = False

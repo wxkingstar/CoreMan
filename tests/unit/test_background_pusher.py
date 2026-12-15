@@ -85,7 +85,7 @@ def test_terse_levels_never_stream_progress() -> None:
     p.start(now=0.0, pending_len=0)
     assert p.decide(500.0, "x" * 100, [10, 50]) == [] and p.pushed_count == 0
     assert p.finish("全文") == ["全文"]
-    assert "http://r/session/1" in p.expired_message()
+    assert "http://r/session/1" in p.expired_message(120, resumable=True)
 
 
 def test_finish_failed_never_claims_success() -> None:

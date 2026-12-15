@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+from coreman.core.i18n.messages import msg
+
 # 这么久没有新动作，状态行改成 ⚠️（已知长等待在预计结束前不算）。
 QUIET_SECONDS = 5 * 60
 # 命令行这么久一个事件都没有、又不在已知长等待里：状态行标「疑似卡住」，只提示不中断。
@@ -335,5 +337,27 @@ def interrupted_activity(activity: dict[str, Any] | None, reason: str) -> dict[s
     return {**kept, "interrupted": reason}
 
 
+def interrupt_closing(
+    what: str,
+    locale: str = "zh",
+    *,
+    resumable: bool,
+    kept: str | None = None,
+    **params: object,
+) -> str:
+    """一轮被打断时给用户的收尾说明，各处同一个句式：发生了什么 + 已完成的内容在哪 + 下一步。
+
+    `what`、`kept` 是文案键。`resumable`：运行时这一轮有过输出，会话里记着做到了哪，回复
+    「继续」接得上；一点输出都没有的，会话里可能连这条消息都没有，只能请对方重新发送。
+    """
+    text = msg(what, locale, **params)
+    if not resumable:
+        return text + msg("interrupt_resend", locale)
+    if kept:
+        text += msg(kept, locale)
+    return text + msg("interrupt_continue", locale)
+
+
 def interrupt_notice(reason: str) -> str:
-    return f"刚才这条处理中断了（{reason}）。已经写出的内容留在卡片里，可以再发一次让我接着做。"
+    """群里 @ 提问人的那一句：只提醒，内容在哪、下一步怎么做以卡片上的收尾说明为准。"""
+    return msg("interrupt_group_notice", reason=reason)

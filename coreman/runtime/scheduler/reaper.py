@@ -342,7 +342,6 @@ async def _tell_user(
     session: AsyncSession, task: Task, stream: TaskStream | None, bot: Bot | None
 ) -> None:
     """把「进程没了」告诉用户：能补流就补流，补不了就主动发一条。"""
-    lost = msg(LOST_ERROR_CODE)
     # 只有还在推的流式回复才能靠 finish 送达；proactive 与 finish 已推的流，网关不会再碰它。
     pushable = (
         stream is not None
@@ -350,9 +349,22 @@ async def _tell_user(
         and stream.delivery_mode == "stream"
         and stream.finish_pushed_at is None
     )
+    # 推得出去就把已经写了一半的正文带上，用户至少看得到中断前的内容。
+    body = stream.pending_text if stream is not None and pushable else ""
+    if task.kind == "chat":
+        # 对话轮次：流上写过正文或记过动作，说明运行时这一轮开始过，会话里记着做到了哪，回复
+        # 「继续」接得上；认领了还没开始的没有产出，请对方重发。
+        lost = liveness.interrupt_closing(
+            "interrupt_worker_lost",
+            resumable=stream is not None
+            and bool(stream.pending_text or (stream.activity or {}).get("at")),
+            kept="interrupt_kept_above" if body else None,
+        )
+    else:
+        # 命令、点卡片这些不是对话轮次，没有「继续」可言：重试就是再发一次、再点一次。
+        lost = msg(LOST_ERROR_CODE)
     if stream is not None and not stream.is_complete:
-        # 推得出去就把已经写了一半的正文带上，用户至少看得到中断前的内容。
-        prefix = f"{stream.pending_text}\n\n" if pushable and stream.pending_text else ""
+        prefix = f"{body}\n\n" if body else ""
         await streams.complete(
             session,
             task.id,

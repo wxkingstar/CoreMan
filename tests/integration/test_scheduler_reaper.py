@@ -100,7 +100,9 @@ async def test_reap_lost_task_completes_stream_and_logs(
     row = await tasks.get(db_session, t.id)
     assert row and row.status == "failed" and row.error_code == "worker_lost"
     s = await streams.get(db_session, t.id)
-    assert s and s.is_complete and s.final_text == "做到一半\n\n" + msg("worker_lost")
+    # 流上有半截正文：运行时这一轮开始过，会话里记着做到了哪，下一步是回复「继续」。
+    lost = msg("interrupt_worker_lost") + msg("interrupt_kept_above") + msg("interrupt_continue")
+    assert s and s.is_complete and s.final_text == "做到一半\n\n" + lost
     assert s.activity["interrupted"] == liveness.REASON_WORKER_LOST
     log = (await db_session.execute(select(ChatLog))).scalar_one()
     assert log.status == "timeout" and log.error_code == "worker_lost" and log.task_id == t.id
@@ -211,12 +213,13 @@ async def test_reap_lost_task_falls_back_to_outbox_when_stream_unpushable(
     assert await reaper.reap_lost_tasks(db_session, now) == 1
     await db_session.commit()
     s = await streams.get(db_session, t.id)
-    # 推不出去的流不带半截正文：用户只会从出站箱那条消息里看到结果。
-    assert s and s.is_complete and s.final_text == msg("worker_lost")
+    # 推不出去的流不带半截正文：用户只会从出站箱那条消息里看到结果，所以不说「保留在上面」。
+    lost = msg("interrupt_worker_lost") + msg("interrupt_continue")
+    assert s and s.is_complete and s.final_text == lost
     item = (await db_session.execute(select(OutboxItem))).scalar_one()
     assert item.kind == "send" and item.platform == "wecom"
     assert item.dedupe_key == f"{t.id}:send:lost"
-    assert item.target == {"chat_id": "群1"} and item.payload["markdown"] == msg("worker_lost")
+    assert item.target == {"chat_id": "群1"} and item.payload["markdown"] == lost
     # 幂等：任务已经不是 running 了，再收一次不会多发一条。
     assert await reaper.reap_lost_tasks(db_session, now) == 0
 
@@ -252,6 +255,39 @@ async def test_reap_also_collects_claimed_tasks(db_session: AsyncSession) -> Non
     assert done and done.status == "failed" and done.error_code == reaper.LOST_ERROR_CODE
     item = (await db_session.execute(select(OutboxItem))).scalar_one()
     assert item.dedupe_key == f"{t.id}:send:lost" and item.target == {"chat_id": "zs"}
+    # 还没开始就没了：没有产出，会话里也没有这条消息，不能说回复「继续」。
+    assert item.payload["markdown"] == msg("interrupt_worker_lost") + msg("interrupt_resend")
+
+
+async def test_lost_task_that_is_not_a_chat_turn_is_not_told_to_reply_continue(
+    db_session: AsyncSession,
+) -> None:
+    """命令、点卡片这些不是对话轮次，没有「继续」可言：照旧说重试。"""
+    bot = await _bot(db_session)
+    inst = await instances.register(
+        db_session, instance_id="w1", service="worker", version="dev", capacity=1
+    )
+    t = await tasks.enqueue(
+        db_session,
+        NewTask(
+            bot_id=bot.id,
+            kind="command",
+            payload={"message": {"chat_id": "zs", "chat_type": "single"}},
+            session_key="zs",
+        ),
+    )
+    assert t
+    await db_session.commit()
+    assert await tasks.claim(db_session, lane="normal", instance_id=inst.id)
+    now = datetime.now(UTC)
+    row = await tasks.get(db_session, t.id)
+    assert row
+    row.heartbeat_at, row.claimed_at = None, now - timedelta(seconds=61)
+    await db_session.commit()
+    assert await reaper.reap_lost_tasks(db_session, now) == 1
+    await db_session.commit()
+    item = (await db_session.execute(select(OutboxItem))).scalar_one()
+    assert item.payload["markdown"] == msg("worker_lost")
 
 
 async def test_cleanups(db_engine: AsyncEngine, db_session: AsyncSession) -> None:

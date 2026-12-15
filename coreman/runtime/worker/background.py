@@ -229,13 +229,17 @@ class BackgroundPusher:
         )
         return [self.cap(text + link)]
 
-    def expired_message(self) -> str:
+    def expired_message(self, minutes: int, *, resumable: bool) -> str:
+        """硬超时的通知：和卡片上的收尾说明同一句（运行了多久、下一步），再带会话链接。"""
         link = (
             msg("session_link_suffix", self.locale, url=self.session_url)
             if self.session_url
             else ""
         )
-        return msg("bg_ttl_expired", self.locale, link=link)
+        notice = liveness.interrupt_closing(
+            "interrupt_hard_ttl", self.locale, resumable=resumable, minutes=minutes
+        )
+        return msg("bg_ttl_expired", self.locale, notice=notice, link=link)
 
 
 class TimeoutSupervisor:
@@ -401,8 +405,9 @@ class TimeoutSupervisor:
         for text in produce(final_text):
             await self.push(text, dedupe_key=f"{self.ctx.task.id}:send:final")
 
-    async def on_expired(self) -> None:
-        await self.push(self.pusher.expired_message())
+    async def on_expired(self, *, resumable: bool) -> None:
+        minutes = int(self.ctx.clock() - self.started_at) // 60
+        await self.push(self.pusher.expired_message(minutes, resumable=resumable))
 
     async def push(self, markdown: str, dedupe_key: str | None = None) -> None:
         """一条推送一个短事务；dedupe_key 冲突说明已经排过队，静默忽略。"""

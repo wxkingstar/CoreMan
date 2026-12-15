@@ -148,7 +148,7 @@ def test_control_loss_keeps_diagnostics_in_the_record_only(locale: str) -> None:
     )
     assert verdict.error_code == "run_interrupted" and verdict.task_status == "failed"
     assert "control_lost" in (verdict.error_message or "")
-    assert verdict.final_text == msg("run_interrupted", locale, relay="test")
+    assert verdict.final_text.startswith(msg("interrupt_run", locale, relay="test"))
     assert msg("runtime_control_lost", locale) not in verdict.final_text
     assert "control_lost" not in verdict.final_text
     assert msg("runtime_control_lost", locale) in (verdict.error_message or "")
@@ -190,7 +190,7 @@ def test_workspace_prepare_failure_names_the_reason_and_is_not_retried(locale: s
 def test_interrupted_run_tells_the_user_how_to_continue() -> None:
     verdict = _classify("", Outcome(error=RelayInterruptedError("运行时中断: execution_failed")))
     assert verdict.error_code == "run_interrupted" and verdict.task_status == "failed"
-    assert verdict.final_text == msg("run_interrupted", "zh", relay="test")
+    assert verdict.final_text.startswith(msg("interrupt_run", "zh", relay="test"))
     assert "execution_failed" in (verdict.error_message or "")
 
 
