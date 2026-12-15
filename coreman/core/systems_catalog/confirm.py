@@ -85,6 +85,11 @@ SCHEDULED_HINT = (
     "私聊发给任务执行人，有效期到下一次执行前（最长 24 小时），点确认后才执行，执行结果显示在"
     "卡片上。在结果里写明哪些修改在等确认，不要说已经完成。"
 )
+WORK_HINT = (
+    "已加入本轮的待确认列表，没有执行。本轮还要做的写操作继续提交；本轮结束时平台把确认卡发到"
+    "任务群（没有任务群时发到私聊），只有这一轮以其身份做事的人能点，点确认后才执行，执行结果"
+    "交回你接着做。任务会停在等确认：这一轮不要提交结果，也不要说已经完成。"
+)
 # 定时执行的确认卡有效期：到下一次执行前，但不短于 `TTL`、不长于暂存内容的保留期 `KEEP`。
 SCHEDULED_TTL_MAX = timedelta(hours=24)
 UNAVAILABLE = (
@@ -157,6 +162,7 @@ async def confirmable_origin(
     *,
     api_tasks: bool = False,
     scheduled: bool = False,
+    work_tasks: bool = False,
 ) -> tuple[str, str] | None:
     """(chat_id, chat_type) when the member typed this turn's message in a Feishu chat and can
     click a card there; None for turns nobody can confirm on the spot. Locks the task row so a
@@ -166,7 +172,11 @@ async def confirmable_origin(
     too: its card goes to the member's private chat with the AI employee, where its reply is.
 
     With `scheduled`, a scheduled run counts too: nobody is there during the run, so its card goes
-    to the private chat of the person it runs as once the run ends (`scheduled_origin`)."""
+    to the private chat of the person it runs as once the run ends (`scheduled_origin`).
+
+    With `work_tasks`, a work task's turn counts too (someone answered its question card, added a
+    note or started it on the task page): its card goes to the task's group, or the private chat of
+    the person the turn runs as (`work_origin`)."""
     from coreman.core.feishu_personal.policy import verified_origin_scope
     from coreman.core.personal_schedules import verified_group_origin
 
@@ -176,6 +186,8 @@ async def confirmable_origin(
     if task is None or task.kind != "chat" or task.inbound_event_id is None:
         return None
     payload = task.payload or {}
+    if work_tasks and payload.get("work_task_id"):
+        return await work_origin(session, task, user_id)
     if api_tasks and payload.get("api_client"):
         from coreman.core.api_tasks import writes
 
@@ -216,6 +228,50 @@ async def scheduled_origin(
     return reached.platform_chat_id, "single"
 
 
+async def work_origin(
+    session: AsyncSession, task: Task, user_id: uuid.UUID
+) -> tuple[str, str] | None:
+    """A work task's turn: its card goes where the person it runs as can click it.
+
+    The turn's own message is the platform's, not typed by anyone; only the person the turn runs
+    as (`Task.user_id`: whoever answered, added a note or started it, else the task's principal)
+    counts. A turn that replies in the task's group sends the card there; any other goes to that
+    person's real private chat with the bot (`UserReached`). Discussion turns act as nobody."""
+    payload = task.payload or {}
+    if payload.get("work_mode") == "discussion" or str(task.user_id) != str(user_id):
+        return None
+    bot = await session.get(Bot, task.bot_id)
+    event = await session.get(InboundEvent, task.inbound_event_id)
+    if bot is None or bot.platform != "feishu" or event is None or event.platform != "feishu":
+        return None
+    if event.chat_type == "group" and event.chat_id and not event.chat_id.startswith("work:"):
+        return event.chat_id, "group"
+    reached = await session.get(UserReached, (bot.id, task.user_id), populate_existing=True)
+    if reached is None or not reached.platform_chat_id:
+        return None
+    return reached.platform_chat_id, "single"
+
+
+async def awaiting(session: AsyncSession, task_id: int) -> uuid.UUID | None:
+    """Who must confirm the writes this turn staged and has not sent yet (single writes or a
+    batch), or None when it staged none."""
+    state = await session.scalar(
+        select(InteractionState)
+        .where(
+            InteractionState.kind.in_((KIND, "systems_batch")),
+            InteractionState.scope_key == str(task_id),
+            InteractionState.status == "open",
+        )
+        .limit(1)
+    )
+    if state is None or state.state.get("sent"):
+        return None
+    try:
+        return uuid.UUID(str(state.state.get("user_id")))
+    except ValueError:
+        return None
+
+
 def scheduled_ttl(next_run_at: datetime | None, now: datetime) -> timedelta:
     """Until the next run, within [`TTL`, `SCHEDULED_TTL_MAX`]."""
     if next_run_at is None:
@@ -244,7 +300,7 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     session, member = ctx.session, ctx.member
     assert member.task_id is not None
     origin = await confirmable_origin(
-        session, member.task_id, member.user.id, api_tasks=True, scheduled=True
+        session, member.task_id, member.user.id, api_tasks=True, scheduled=True, work_tasks=True
     )
     if origin is None:
         await session.commit()
@@ -328,7 +384,12 @@ async def propose(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
         state.state = sealed
     await record(ctx, p.system, p.operation_id, p.op, "proposed")
     task = await session.get(Task, member.task_id)
-    hint = SCHEDULED_HINT if task is not None and task.kind == "cron_run" else PENDING_HINT
+    if task is not None and task.kind == "cron_run":
+        hint = SCHEDULED_HINT
+    elif task is not None and (task.payload or {}).get("work_task_id"):
+        hint = WORK_HINT
+    else:
+        hint = PENDING_HINT
     return {"status": "pending_confirmation", "pending": len(items), "hint": hint}
 
 

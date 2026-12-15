@@ -42,6 +42,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskRun,
 )
+from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.core.work_tasks import (
     aftercare,
     attachments,
@@ -1063,6 +1064,16 @@ async def _settle_turn(
         if run is not None:
             run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
         return await state_line(session, row)
+    confirmer = (
+        await systems_confirm.awaiting(session, chat_task_id)
+        if log_status in ("success", "ask_user")
+        else None
+    )
+    if confirmer is not None:
+        # 这一轮暂存了业务系统写操作：收尾时确认卡发给以其身份做事的人，点了才执行，结果交回它
+        # 接着做。在那之前不算交付，即使它交了结果（交出的结果当时还没生效）。
+        said = await _wait_for_write_card(session, row, confirmer, bot_id, body, chat_task_id)
+        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
     # 这一轮用 submit_result 交付过：以它写的一句话为准，不从回复里猜。
     submitted = await session.scalar(
         select(WorkTaskEvent)
@@ -1255,6 +1266,38 @@ async def _settle_turn(
         base_url=base_url,
     )
     return await state_line(session, row)
+
+
+async def _wait_for_write_card(
+    session: AsyncSession,
+    row: WorkTask,
+    confirmer: uuid.UUID,
+    bot_id: uuid.UUID,
+    body: str,
+    chat_task_id: int,
+) -> str:
+    """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。"""
+    user = await session.get(User, confirmer)
+    said = f"等{name_of(user)}在确认卡上确认这一轮的写操作，点了才执行"
+    row.status, row.ask, row.closed_at = "waiting", None, None
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": str(confirmer),
+        "human_text": said[: service.STUCK_TEXT_MAX],
+        "write_card": True,
+    }
+    session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="need_confirm",
+            actor_type="bot",
+            actor_id=str(bot_id),
+            human_text=said,
+            agent_detail={"reply": body[:4000]},
+            chat_task_id=chat_task_id,
+        )
+    )
+    return said
 
 
 async def _parked(

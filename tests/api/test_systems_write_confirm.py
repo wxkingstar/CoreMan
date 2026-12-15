@@ -811,3 +811,77 @@ def test_scheduled_card_lasts_until_the_next_run_within_bounds() -> None:
     assert confirm.scheduled_ttl(now + timedelta(minutes=5), now) == confirm.TTL
     assert confirm.scheduled_ttl(now + timedelta(days=7), now) == confirm.SCHEDULED_TTL_MAX
     assert confirm.scheduled_ttl(None, now) == confirm.SCHEDULED_TTL_MAX
+
+
+async def _work_turn(db_session: AsyncSession, task: Task, user: Any) -> Task:
+    """把这一轮改成平台交接的任务回合：消息是平台合成的，以 `user` 的身份做。"""
+    task.payload = {**(task.payload or {}), "work_task_id": 1, "work_trigger": "comment"}
+    task.user_id = user.id
+    event = await db_session.get(InboundEvent, task.inbound_event_id)
+    assert event is not None
+    event.payload = {k: v for k, v in event.payload.items() if k != "raw"}
+    await db_session.commit()
+    return task
+
+
+async def test_work_turn_in_a_task_group_sends_the_card_there_for_its_person(
+    client, app, db_session, db_engine, fake
+) -> None:
+    bot, user, task = await turn(db_session, app, "group")
+    task = await _work_turn(db_session, task, user)
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation" and out["hint"] == confirm.WORK_HINT
+    async with app.state.session_factory() as session:
+        assert await confirm.awaiting(session, task.id) == user.id
+    assert await release(app, task)
+    card = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert card is not None and card.target == {"chat_id": "oc_group"}
+    async with app.state.session_factory() as session:
+        assert await confirm.awaiting(session, task.id) is None
+    state = await batch(db_session)
+    stranger = await press(
+        db_session, bot, task, state.id, chat_type="group", user_id="other", open_id="ou_other"
+    )
+    assert await run_click(db_session, db_engine, stranger) == "ignored"
+    assert posts(fake) == []
+    mine = await press(db_session, bot, task, state.id, chat_type="group")
+    assert await run_click(db_session, db_engine, mine) == "systems_write_done"
+    assert posts(fake) == ["/api/stock/documents"]
+    (follow,) = await resumed(db_session)
+    assert follow.payload["work_task_id"] == 1 and follow.user_id == user.id
+
+
+async def test_work_turn_without_a_group_sends_the_card_to_its_persons_private_chat(
+    client, app, db_session, db_engine, fake
+) -> None:
+    bot, user, task = await turn(db_session, app)
+    task = await _work_turn(db_session, task, user)
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    # 没和这位员工私聊过：卡片没处可发，不暂存。
+    assert out["error"] == "confirmation_unavailable"
+    db_session.add(UserReached(bot_id=bot.id, user_id=user.id, platform_chat_id="oc_private"))
+    await db_session.commit()
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out["status"] == "pending_confirmation"
+    assert await release(app, task)
+    card = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert card is not None and card.target == {"chat_id": "oc_private"}
+    state = await batch(db_session)
+    pressed = await press(db_session, bot, task, state.id)
+    assert await run_click(db_session, db_engine, pressed) == "systems_write_done"
+
+
+async def test_work_turn_run_as_someone_else_or_discussing_stages_nothing(
+    client, app, db_session, fake
+) -> None:
+    _, user, task = await turn(db_session, app, "group")
+    task = await _work_turn(db_session, task, user)
+    task.payload = {**task.payload, "work_mode": "discussion"}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert out["error"] == "confirmation_unavailable"
+    async with app.state.session_factory() as session:
+        origin = await session.get(Task, task.id)
+        assert origin is not None
+        origin.payload = {k: v for k, v in origin.payload.items() if k != "work_mode"}
+        assert await confirm.work_origin(session, origin, uuid.uuid4()) is None
