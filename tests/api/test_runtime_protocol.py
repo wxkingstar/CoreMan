@@ -249,6 +249,17 @@ async def test_heartbeat_concurrency_is_listed_and_legacy_nodes_stay_unknown(cli
     assert (await client.post(endpoint, headers=headers, json=invalid)).status_code == 422
 
 
+async def test_heartbeat_version_with_build_revision_is_listed_as_reported(client, db_session):
+    """节点版本是不透明的字符串：带构建提交号（含 -dirty）的原样存下、原样列出。"""
+    _, body, headers = await enrollment(client, db_session)
+    version = "0.2.0+0123456789ab-dirty"
+    beat = {"claude": {}, "codex": {}, "version": version, "service_status": "foreground"}
+    response = await client.post("/api/runtime/heartbeat", headers=headers, json=beat)
+    assert response.status_code == 200, response.text
+    nodes = (await client.get("/api/admin/runtime-nodes")).json()["data"]
+    assert next(n for n in nodes if n["id"] == body["node_id"])["version"] == version
+
+
 async def test_node_source_ip_is_recorded_on_enroll_and_heartbeat(client, db_session):
     _, body, headers = await enrollment(client, db_session)
 

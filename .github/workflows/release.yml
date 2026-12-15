@@ -29,7 +29,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The runtime bundle revision below is read from the history of runtime_daemon/.
+          fetch-depth: 0
           persist-credentials: false
+      - name: Resolve runtime bundle revision
+        id: bundle
+        # Nodes report it in their version. It is the last commit that changed the daemon,
+        # the same value deploy/coreman passes, so a source build of this tag reports the same.
+        run: echo "revision=$(git log -1 --format=%H -- runtime_daemon)" >> "$GITHUB_OUTPUT"
       - name: Resolve image name
         id: name
         env:
@@ -66,6 +73,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           build-args: |
             BUILD_REVISION=${{ github.sha }}
+            RUNTIME_BUNDLE_REVISION=${{ steps.bundle.outputs.revision }}
           cache-from: type=gha,scope=coreman-${{ matrix.image }}
           cache-to: type=gha,mode=max,scope=coreman-${{ matrix.image }}
 

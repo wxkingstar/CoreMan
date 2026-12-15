@@ -172,6 +172,14 @@ def test_recent_activity_only_suppresses_matching_seat(daemon):
     assert daemon.agents["claude"].last_model_check == pytest.approx(current, abs=1e-6, rel=0)
 
 
+def test_heartbeat_reports_the_package_version(daemon, monkeypatch):
+    """心跳带的是包的版本（发布包里含构建的提交号），节点列表的版本列由它更新。"""
+    import runtime_daemon.daemon as module
+
+    monkeypatch.setattr(module, "__version__", "0.2.0+0123456789ab")
+    assert daemon.heartbeat_body()["version"] == "0.2.0+0123456789ab"
+
+
 def test_root_change_is_durable_and_updates_agents(daemon, tmp_path):
     target = str(tmp_path / "new-projects")
     daemon.apply_root_change({"id": "change-1", "path": target, "status": "pending"})

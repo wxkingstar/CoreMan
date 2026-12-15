@@ -61,6 +61,27 @@ def test_api_trusts_forwarded_headers_only_from_caddy_edge_network() -> None:
     assert "--forwarded-allow-ips" not in dockerfile and '"*"' not in dockerfile
 
 
+def test_runtime_bundle_revision_reaches_the_bundle_build() -> None:
+    """安装包在镜像构建阶段生成，那里没有 .git：提交号要从构建参数一路传到 build.py。"""
+    args = _compose()["services"]["migrate"]["build"]["args"]
+    assert args["RUNTIME_BUNDLE_REVISION"] == "${COREMAN_RUNTIME_BUNDLE_REVISION:-}"
+    dockerfile = (ROOT / "deploy" / "Dockerfile.api").read_text(encoding="utf-8")
+    stage = dockerfile.split(" AS runtime-bundles\n")[1].split("\nFROM ")[0]
+    assert "\nARG RUNTIME_BUNDLE_REVISION=\n" in stage
+    assert '--revision "$RUNTIME_BUNDLE_REVISION"' in stage.split("ARG RUNTIME_BUNDLE_REVISION")[1]
+    # 发布工作流不经 compose：自己算出提交号（需要完整历史）再传给镜像构建。
+    workflow = yaml.safe_load((ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    steps = workflow["jobs"]["images"]["steps"]
+    assert steps[0]["with"]["fetch-depth"] == 0
+    resolve = next(s for s in steps if s.get("id") == "bundle")
+    assert "git log -1 --format=%H -- runtime_daemon" in resolve["run"]
+    build = next(s for s in steps if s.get("uses", "").startswith("docker/build-push-action@"))
+    assert (
+        "RUNTIME_BUNDLE_REVISION=${{ steps.bundle.outputs.revision }}"
+        in build["with"]["build-args"].splitlines()
+    )
+
+
 async def test_edge_subnet_default_controls_client_ip() -> None:
     """uvicorn 按 CIDR 判断来源：edge 网段内的 Caddy 转发生效，其他容器伪造的头被忽略，
     client_ip 读到的就是改写后的 client.host。"""

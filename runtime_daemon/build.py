@@ -5,6 +5,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST_NAME = "SOURCE-MANIFEST.json"
+# A commit hash as Git prints it; "-dirty" marks uncommitted changes on top of it.
+REVISION = re.compile(r"([0-9a-f]{7,40})(-dirty)?")
 
 
 def source_files(root: Path) -> list[Path]:
@@ -51,6 +54,28 @@ def source_digest(files: dict[str, str]) -> str:
     return digest.hexdigest()
 
 
+def source_revision(root: Path) -> str:
+    """Last commit that changed runtime_daemon/, "-dirty" appended for uncommitted changes there.
+
+    Commits elsewhere in the repository leave it alone, so bundles built from the same daemon
+    sources report the same version. Empty outside a Git checkout or without git.
+    """
+
+    def git(*args: str) -> str:
+        return subprocess.run(
+            ["git", "-C", str(root), *args, "--", "runtime_daemon"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    try:
+        commit = git("log", "-1", "--format=%H")
+        return commit + "-dirty" if commit and git("status", "--porcelain") else commit
+    except (OSError, subprocess.CalledProcessError):
+        return ""
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=ROOT / "runtime_daemon/dist")
@@ -59,10 +84,26 @@ def main():
         action="append",
         choices=["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"],
     )
+    parser.add_argument(
+        "--revision",
+        default="",
+        help="commit the daemon sources come from; needed where the build has no Git "
+        "checkout to read it from (image build stages)",
+    )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
     files = source_manifest(ROOT)
-    manifest = json.dumps({"source_digest": source_digest(files), "files": files}, indent=2)
+    # The node appends it to the version it reports (runtime_daemon/__init__.py). Anything
+    # that is not a commit hash, such as an unset build argument, leaves the plain version.
+    revision = REVISION.fullmatch(args.revision or source_revision(ROOT))
+    manifest = json.dumps(
+        {
+            "source_digest": source_digest(files),
+            "revision": revision and revision[1][:12] + (revision[2] or ""),
+            "files": files,
+        },
+        indent=2,
+    )
     with tempfile.TemporaryDirectory(prefix="runtime-build-") as tmp:
         stage = Path(tmp)
         wheels = stage / "wheels"

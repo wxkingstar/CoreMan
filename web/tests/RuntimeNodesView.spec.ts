@@ -71,6 +71,16 @@ it('shows one runtime with separate Claude/Codex login states', async () => {
   expect(wrapper.find('[data-test="runtime-more"]').exists()).toBe(false)
   wrapper.unmount()
 })
+it('shows the daemon version with its build revision in full', async () => {
+  const [node] = await vi.mocked(runtimeNodes.list)()
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...node, version: '0.2.0+0123456789ab-dirty' }] as never)
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  for (const icon of wrapper.findAll('.el-table__expand-icon')) await icon.trigger('click')
+  await flushPromises()
+  // 提交号是版本的一部分：不像 CLI 版本那样只留数字。
+  expect(wrapper.text()).toContain('Daemon 版本: 0.2.0+0123456789ab-dirty')
+  wrapper.unmount()
+})
 it('edits a runtime name and rejects a blank name', async () => {
   const wrapper = mountPage('platform_admin'); await flushPromises()
   await clickMenu(wrapper, 'edit-runtime')

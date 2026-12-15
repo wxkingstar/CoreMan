@@ -64,7 +64,7 @@ services:
 
   migrate:
     image: coreman-api:${COREMAN_IMAGE_TAG:-dev}
-    build: { context: ., dockerfile: deploy/Dockerfile.api, args: {BUILD_REVISION: "${COREMAN_BUILD_REVISION:-unknown}"} }
+    build: { context: ., dockerfile: deploy/Dockerfile.api, args: {BUILD_REVISION: "${COREMAN_BUILD_REVISION:-unknown}", RUNTIME_BUNDLE_REVISION: "${COREMAN_RUNTIME_BUNDLE_REVISION:-}"} }
     env_file: ${COREMAN_ENV_FILE:-.env}
     command: ["/app/.venv/bin/alembic", "upgrade", "head"]
     depends_on:

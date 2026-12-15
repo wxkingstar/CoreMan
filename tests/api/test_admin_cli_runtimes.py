@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 
 from sqlalchemy import select
 
+from coreman.admin_cli import output
 from coreman.api.routers import relay_agent, runtime_seats
 from coreman.core.db.models import (
     AuditLog,
@@ -105,6 +106,22 @@ async def test_node_list_show_set_and_delete(cli, db_session):  # noqa: F811
     assert await db_session.get(RuntimeNode, spare.id, populate_existing=True) is None
     actions = set(await db_session.scalars(select(AuditLog.action)))
     assert {"runtime.update", "runtime.delete"} <= actions
+
+
+async def test_node_version_with_build_revision_is_shown_in_full(cli, db_session):  # noqa: F811
+    node, _ = await online_node(db_session)
+    node.version = "0.2.0+0123456789ab-dirty"
+    await db_session.commit()
+    await add_user(db_session, "alice")
+    code, out, err = await cli("runtimes", "list", "--as", "alice")
+    assert code == 0, err
+    head, row = out.splitlines()[:2]
+    assert "0.2.0+0123456789ab-dirty" in row
+    # 列宽跟着内容走：版本变长后，后面的列仍与表头对齐。
+    assert output.width(head.split("可见范围")[0]) == output.width(row.split("所有人")[0])
+    code, out, err = await cli("runtimes", "show", "node-1", "--as", "alice")
+    assert code == 0, err
+    assert "0.2.0+0123456789ab-dirty" in out
 
 
 async def test_install_links(cli, db_session, tmp_path):  # noqa: F811
