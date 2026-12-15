@@ -79,12 +79,30 @@ class FieldSpec(BaseModel):
     placeholder: str = Field(default="", max_length=100)
 
 
+DeliverScalar = str | int | float | bool
+
+
+class DeliverSpec(BaseModel):
+    """直接投递：用户提交的值不进环境变量，由平台填进 `body[field]`，以本人身份调用业务系统的
+    这个操作。`field` 必须是该操作在目录里声明的 `x-agent.secret_fields` 之一。"""
+
+    model_config = ConfigDict(extra="forbid")
+    system: str = Field(min_length=1, max_length=50)
+    operation_id: str = Field(min_length=1, max_length=100)
+    path_params: dict[str, DeliverScalar] | None = None
+    query: dict[str, DeliverScalar | list[DeliverScalar]] | None = None
+    # 其余非密字段；不得包含 `field`。
+    body: dict[str, Any] | None = None
+    field: str = Field(min_length=1, max_length=100)
+
+
 class RequestBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     fields: list[FieldSpec] = Field(min_length=1, max_length=MAX_FIELDS)
     purpose: str = Field(min_length=1, max_length=300)
     # 不填按一次性：判断漏了最多让用户再填一次，不会把服务器密钥当个人凭证长期留着。
     save: bool = False
+    deliver: DeliverSpec | None = None
 
 
 def parse_request(body: Any) -> RequestBody:
@@ -97,9 +115,25 @@ def parse_request(body: Any) -> RequestBody:
     keys = [f.key for f in parsed.fields]
     if len(set(keys)) != len(keys):
         problems.append("同一请求里的变量名不能重复")
+    if parsed.deliver is not None:
+        problems += deliver_problems(parsed)
     if problems:
         raise CredentialError("invalid_fields", "；".join(problems))
     return parsed
+
+
+def deliver_problems(parsed: RequestBody) -> list[str]:
+    """直接投递的形状约束：只收一个密文字段、不保存、密钥不能已经写在 body 里。"""
+    spec = parsed.deliver
+    assert spec is not None
+    problems: list[str] = []
+    if len(parsed.fields) != 1 or not parsed.fields[0].secret:
+        problems.append("deliver 只能收一个 secret 为 true 的字段")
+    if parsed.save:
+        problems.append("deliver 的值直接交给业务系统，不保存：save 必须为 false")
+    if spec.body is not None and spec.field in spec.body:
+        problems.append(f"deliver.body 不能包含 {spec.field}：密钥由用户在表单里填写")
+    return problems
 
 
 def clean_values(

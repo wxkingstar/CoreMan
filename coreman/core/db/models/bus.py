@@ -35,6 +35,7 @@ TASK_KINDS = (
     "card_action",
     "choice_submit",
     "credential_resume",
+    "credential_deliver",
     "approval_resume",
     "cron_run",
     "relay_switch",

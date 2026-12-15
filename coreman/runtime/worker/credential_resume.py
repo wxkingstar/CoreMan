@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
 )
-from coreman.core.personal_credentials import cards
+from coreman.core.personal_credentials import cards, deliver
 from coreman.core.personal_credentials.service import (
     RESUME_KIND,
     drop_finished_handoff,
@@ -54,6 +54,15 @@ DISCARDED_NOTICES = {
     RESET_NOTICE: "对话已重置，刚才提交的一次性密钥已丢弃，请重新发起刚才的请求。",
     SUPERSEDED_NOTICE: "对话里已有新的请求，刚才提交的一次性密钥已丢弃，请重新发起刚才的请求。",
     ANNOUNCED_NOTICE: "刚才提交的一次性密钥已丢弃，维护结束后请重新发起刚才的请求。",
+}
+
+
+# 直接投递之后续不上：值已经交出去了，只补一句为什么没能继续。
+DELIVERED_NOTICES = {
+    SAVED_NOTICE: "没能继续之前的任务，需要时请重新发起。",
+    RESET_NOTICE: "对话已重置，请重新发起刚才的请求。",
+    SUPERSEDED_NOTICE: "对话里已有新的请求，请重新发起刚才的请求。",
+    ANNOUNCED_NOTICE: "维护结束后请重新发起刚才的请求。",
 }
 
 
@@ -220,8 +229,12 @@ class CredentialResumeHandler(ChatTaskHandler):
         parts = [p for p in (inbound.payload.get("parts") or []) if isinstance(p, dict)]
         original = strip_mention(joined_text(parts), bot.name)
         # 与 store.save 返回的键名同序（已排序），保存通知和续接消息列出的顺序一致。
-        text = cards.resume_text(
-            sorted(str(field["key"]) for field in row.fields), original, save=row.save
+        text = (
+            cards.delivered_resume_text(row.deliver, original)
+            if row.deliver is not None
+            else cards.resume_text(
+                sorted(str(field["key"]) for field in row.fields), original, save=row.save
+            )
         )
         intake = Intake(
             bot,
@@ -266,7 +279,11 @@ class CredentialResumeHandler(ChatTaskHandler):
 
         一次性交付没有「下次生效」：值在这里当场擦掉，通知改说已丢弃。
         """
-        if not row.save:
+        if row.deliver is not None:
+            # 值早已交给业务系统：告诉用户结果，再说为什么没能继续。
+            outcome = row.deliver.get("outcome") or {}
+            text = cards.result_line(deliver.label(row.deliver), outcome) + DELIVERED_NOTICES[text]
+        elif not row.save:
             row.handoff_enc = None
             text = DISCARDED_NOTICES[text]
         if not row.delivery_chat_id:

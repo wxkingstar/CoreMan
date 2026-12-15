@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import uuid
 from dataclasses import dataclass
+from dataclasses import field as dc_field
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
@@ -19,7 +20,7 @@ from coreman.core.assistants import sealed
 from coreman.core.audit import record_audit
 from coreman.core.bus import outbox, tasks
 from coreman.core.bus.tasks import NewTask
-from coreman.core.crypto import Cipher
+from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import (
     Bot,
     ChatSession,
@@ -33,13 +34,15 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
-from coreman.core.personal_credentials import cards, policy, store
+from coreman.core.personal_credentials import cards, deliver, policy, store
 from coreman.core.personal_credentials.policy import Capability, CredentialError
 from coreman.core.timeutils import utcnow
 
 PLATFORMS = ("feishu", "wecom")
 PAGE_PATH = "/my-credentials/requests/"
 RESUME_KIND = "credential_resume"
+# 直接投递：在 worker 里调用业务系统（不在提交的事务里做外部请求），再按需续接。
+DELIVER_KIND = "credential_deliver"
 RETENTION = timedelta(days=90)
 AGENT_NOTE = (
     "已向用户发送安全表单。请简短告诉用户去填写，然后结束本轮；"
@@ -53,13 +56,19 @@ AGENT_NOTE_ONCE = (
     "已向用户发送一次性密钥表单。请简短告诉用户去填写，然后结束本轮；用户提交后会自动续接，"
     "值只在续接的那一轮环境变量里，那一轮结束即删除，不会保存。"
 )
+AGENT_NOTE_DELIVER = (
+    "已向用户发送安全表单。请简短告诉用户去填写，然后结束本轮；用户提交后平台直接把值交给"
+    "这个业务系统操作，值不会进入你的环境，然后自动让你继续，续接消息里有调用结果。"
+)
 # 一次性交付续不上时，提交的值当场丢弃。
 DISCARDED = "对话已经变化，提交的内容已丢弃，请让 AI 员工重新发起。"
 
 
-def agent_note(cap: Capability, save: bool) -> str:
+def agent_note(cap: Capability, save: bool, *, deliver: bool = False) -> str:
     if cap.origin_kind == "cron":
         return AGENT_NOTE_CRON
+    if deliver:
+        return AGENT_NOTE_DELIVER
     return AGENT_NOTE if save else AGENT_NOTE_ONCE
 
 
@@ -136,6 +145,7 @@ class Opened:
     status: Literal["form_sent", "already_pending"]
     request_id: uuid.UUID
     save: bool
+    deliver: bool = False
 
 
 def _delivery(
@@ -185,15 +195,25 @@ async def open_request(
     body: Any,
     *,
     base_url: str,
+    issuance: Any = None,
     now: datetime | None = None,
 ) -> Opened:
+    """`issuance`（业务系统令牌签发配置）只在直接投递时用：发起时就按本人身份核对目标操作。"""
     bot, user = await capability_scope(session, cap)
     parsed = policy.parse_request(body)
+    if cap.origin_kind == "cron" and parsed.deliver is not None:
+        raise CredentialError("invalid_fields", "定时任务里不能直接投递：请在对话里发起")
     if cap.origin_kind == "cron" and not parsed.save:
         raise CredentialError(
             "invalid_fields",
             "定时任务不会续接，一次性密钥用不上：以后每次运行都要用的凭证请把 save 设为 true",
         )
+    # 先核对投递目标再取锁：核对会签发令牌、拉权限码，中途要提交事务。
+    to_deliver = (
+        await _deliver_target(session, issuance, bot, user, cap, parsed.deliver)
+        if parsed.deliver is not None
+        else None
+    )
     now = now or utcnow()
     keys = sorted(f.key for f in parsed.fields)
     # 同一人同一员工的并发请求在这里排队：后到的等前一个提交，再看见它发出的表单并复用。
@@ -210,9 +230,12 @@ async def open_request(
         if (
             sorted(str(f["key"]) for f in existing.fields) == keys
             and existing.save == parsed.save
+            and deliver.same_target(existing.deliver, parsed.deliver)
             and _same_origin(existing, cap)
         ):
-            return Opened("already_pending", existing.id, existing.save)
+            return Opened(
+                "already_pending", existing.id, existing.save, existing.deliver is not None
+            )
     reached = await session.get(UserReached, (bot.id, user.id), populate_existing=True)
     identity = await _identity(session, user.id, bot.platform)
     delivery, recipient = _delivery(cap, reached, identity)
@@ -239,9 +262,11 @@ async def open_request(
         fields=[f.model_dump() for f in parsed.fields],
         purpose=parsed.purpose,
         save=parsed.save,
+        deliver=to_deliver,
         status="open",
         expires_at=now + policy.REQUEST_TTL,
     )
+    shown = deliver.label(to_deliver) if to_deliver is not None else None
     session.add(row)
     await session.flush()
     target = _target(delivery, user.id, recipient)
@@ -270,6 +295,7 @@ async def open_request(
                 save=parsed.save,
                 choices=options,
                 defaults=defaults,
+                target=shown,
             )
         }
     else:
@@ -280,6 +306,7 @@ async def open_request(
                 fields=row.fields,
                 url=url,
                 save=parsed.save,
+                target=shown,
             )
         }
     item = await outbox.add(
@@ -302,7 +329,39 @@ async def open_request(
             target={"chat_id": cap.chat_id},
             payload={"markdown": cards.GROUP_NOTICE},
         )
-    return Opened("form_sent", row.id, row.save)
+    return Opened("form_sent", row.id, row.save, to_deliver is not None)
+
+
+async def _deliver_target(
+    session: AsyncSession,
+    issuance: Any,
+    bot: Bot,
+    user: User,
+    cap: Capability,
+    spec: policy.DeliverSpec,
+) -> dict[str, Any]:
+    """发起时按本人身份核对投递目标：系统已授权、平台代理、本人有权限码、操作声明了这个字段、
+    其余参数合规。返回存进请求行的投递目标；不行就抛出说明原因的 CredentialError。"""
+    if issuance is None:
+        raise CredentialError("deliver_refused", "这个部署不支持直接投递")
+    ctx = await deliver.member_context(session, issuance, bot=bot, user=user, task_id=cap.task_id)
+    if ctx is None:
+        raise CredentialError(
+            "deliver_refused", "当前用户在业务系统里没有可用的身份，无法以他的身份直接投递"
+        )
+    found = await deliver.target(ctx, spec)
+    if isinstance(found, dict):
+        raise CredentialError(
+            "deliver_refused",
+            f"不能直接投递（{found.get('error')}）：{found.get('message') or ''}",
+        )
+    problems = deliver.argument_problems(found, spec)
+    if problems:
+        raise CredentialError(
+            "deliver_refused",
+            "deliver 的参数不符合该操作的定义：" + "；".join(problems[:10]),
+        )
+    return deliver.stored(spec, found.system, found.op)
 
 
 @dataclass(frozen=True)
@@ -346,6 +405,8 @@ async def submit(
         cleaned = policy.clean_values(rest, values, limit=limit)
     except CredentialError as exc:
         return Submitted("invalid", exc.message)
+    if row.deliver is not None:
+        return await _submit_delivery(session, cipher, bot, user, row, cleaned, now)
     if row.save:
         keys = await store.save(
             session,
@@ -394,6 +455,137 @@ async def submit(
 
     await wakeups.credential_saved(session, user, [bot.id], keys)
     return Submitted("saved", tail, tuple(keys))
+
+
+async def _submit_delivery(
+    session: AsyncSession,
+    cipher: Cipher,
+    bot: Bot,
+    user: User,
+    row: CredentialRequest,
+    cleaned: dict[str, str],
+    now: datetime,
+) -> Submitted:
+    """直接投递的提交：值加密暂存，排投递任务（外部请求不在这个事务里做），续接等投递完再排。
+
+    投递不依赖续接：对话变了也照样投递，结果另行告诉用户。不结算别的表单。
+    """
+    keys = sorted(cleaned)
+    target = deliver.label(row.deliver or {})
+    row.status, row.submitted_at, row.updated_at = "submitted", now, now
+    task = await tasks.enqueue(
+        session,
+        NewTask(
+            bot_id=bot.id,
+            kind=DELIVER_KIND,
+            user_id=user.id,
+            dedupe_key=f"credential-request:{row.id}:deliver",
+            payload={"credential_request_id": str(row.id)},
+        ),
+    )
+    await record_audit(
+        session,
+        action="personal_credential.handed_off",
+        actor_id=user.id,
+        actor_login=user.login_name,
+        target_type="bot",
+        target_id=str(bot.id),
+        diff={"keys": keys, "deliver": _call_name(row.deliver or {})},
+    )
+    if task is None:
+        await _update_card(session, bot, row, cards.failed_card(row.id, "提交没有排上，请重试。"))
+        return Submitted("saved", "提交没有排上，请让 AI 员工重新发起。", tuple(keys))
+    row.resume_task_id = task.id
+    row.handoff_enc = cipher.encrypt(json.dumps(cleaned), policy.handoff_aad(row.id))
+    await _update_card(
+        session, bot, row, cards.delivering_card(row.id, keys, target), tag="delivering"
+    )
+    return Submitted("saved", f"正在直接提交给{target}，完成后会告诉你结果。", tuple(keys))
+
+
+def _call_name(stored: dict[str, Any]) -> str:
+    return f"{stored.get('system')}.{stored.get('operation_id')}"
+
+
+@dataclass(frozen=True)
+class Taken:
+    """投递任务取到的值：`spec` 投递目标，`key` 表单里的字段名，`value` 明文（不进 repr）。"""
+
+    spec: policy.DeliverSpec
+    key: str
+    value: str = dc_field(repr=False)
+
+
+async def take_for_delivery(
+    session: AsyncSession, cipher: Cipher, row: CredentialRequest, *, task_id: int
+) -> Taken | None:
+    """投递任务取走值：同一事务里擦掉密文并记下「已开始投递」，之后无论成败都不会再投第二次。
+
+    值已不在（被清理任务按超时擦掉、或上次投递中断）时返回 None。
+    """
+    if row.deliver is None or row.status != "submitted" or row.resume_task_id != task_id:
+        return None
+    if not row.handoff_enc:
+        return None
+    try:
+        values = json.loads(cipher.decrypt(row.handoff_enc, policy.handoff_aad(row.id)))
+    except (DecryptError, ValueError):
+        values = None
+    row.handoff_enc = None
+    row.deliver = {**row.deliver, "sending_at": utcnow().isoformat()}
+    if not isinstance(values, dict) or len(values) != 1:
+        return None
+    [(key, value)] = values.items()
+    if not isinstance(value, str):
+        return None
+    return Taken(deliver.spec_of(row.deliver), str(key), value)
+
+
+async def delivered(
+    session: AsyncSession,
+    row: CredentialRequest,
+    bot: Bot,
+    user: User,
+    outcome: dict[str, Any],
+) -> bool:
+    """记下投递结果（不含值）、更新卡片，再续接来源对话；续不上就单独告诉用户结果。
+
+    返回是否排上了续接。
+    """
+    assert row.deliver is not None
+    row.deliver = {**row.deliver, "outcome": outcome}
+    row.updated_at = utcnow()
+    keys = sorted(str(f["key"]) for f in row.fields)
+    target = deliver.label(row.deliver)
+    await record_audit(
+        session,
+        action="personal_credential.delivered",
+        actor_id=user.id,
+        actor_login=user.login_name,
+        target_type="bot",
+        target_id=str(bot.id),
+        diff={
+            "keys": keys,
+            "system": row.deliver.get("system"),
+            "operation_id": row.deliver.get("operation_id"),
+            "status": outcome.get("status"),
+            "ok": bool(outcome.get("ok")),
+            **({"error": outcome["error"]} if outcome.get("error") else {}),
+        },
+    )
+    continuing = bot.enabled and await _resume(session, row, bot, user)
+    tail = (
+        "AI 员工会继续之前的任务。"
+        if continuing
+        else "没能继续之前的对话，需要的话请重新发起刚才的请求。"
+    )
+    await _update_card(
+        session, bot, row, cards.delivered_card(row.id, keys, target, outcome, tail), tag="done"
+    )
+    if not continuing or bot.platform == "wecom":
+        line = cards.result_line(target, outcome)
+        await _say(session, bot, row, "delivered", line + ("" if continuing else tail))
+    return continuing
 
 
 async def _picked(
@@ -555,7 +747,12 @@ async def _resume(session: AsyncSession, row: CredentialRequest, bot: Bot, user:
 
 
 async def _update_card(
-    session: AsyncSession, bot: Bot, row: CredentialRequest, card: dict[str, Any]
+    session: AsyncSession,
+    bot: Bot,
+    row: CredentialRequest,
+    card: dict[str, Any],
+    *,
+    tag: str | None = None,
 ) -> None:
     """飞书表单卡换成结果卡；没发出去（没有消息 ID）就不动。"""
     if bot.platform != "feishu" or row.request_outbox_id is None:
@@ -569,7 +766,7 @@ async def _update_card(
         bot_id=bot.id,
         platform="feishu",
         kind="card_update",
-        dedupe_key=f"credential-request:{row.id}:card:{row.status}",
+        dedupe_key=f"credential-request:{row.id}:card:{tag or row.status}",
         target={
             "message_id": mid,
             "chat_id": item.target.get("chat_id"),

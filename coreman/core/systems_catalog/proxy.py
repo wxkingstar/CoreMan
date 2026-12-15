@@ -588,11 +588,35 @@ DENIALS = {
 }
 
 
+SECRET_OPERATION = "secret_operation"
+SECRET_MESSAGE = (
+    "这个操作接收密码或密钥（{fields}），不能经 systems_call 调用，也不要让用户在对话里发送密码。"
+    "用个人凭证表单的直接投递：向 $COREMAN_CREDENTIAL_URL 发起索取时带上 deliver"
+    "（system、operation_id、其余参数和接收密钥的 field），用户在安全表单里填写后，"
+    "平台直接把值提交给这个操作，结果在续接的那一轮告诉你。"
+)
+
+
+def secret_refusal(system: BusinessSystem, operation_id: str, op: dict[str, Any]) -> dict[str, Any]:
+    fields = "、".join(op.get("secret_fields") or [])
+    return {
+        "error": SECRET_OPERATION,
+        "system": system.key,
+        "operation_id": operation_id,
+        "secret_fields": list(op.get("secret_fields") or []),
+        "message": SECRET_MESSAGE.format(fields=fields),
+    }
+
+
 async def operation(
-    ctx: Context, system_key: str, operation_id: str
+    ctx: Context, system_key: str, operation_id: str, *, secret_ok: bool = False
 ) -> tuple[BusinessSystem, Any, dict[str, Any]] | dict[str, Any]:
     """(system, loaded catalog, operation) the member may call through the proxy; an error
-    otherwise. Policy (risk, writes) is checked by the caller."""
+    otherwise. Policy (risk, writes) is checked by the caller.
+
+    An operation declaring `secret_fields` is refused unless `secret_ok`: only a personal
+    credential form's direct delivery fills those fields, never arguments from the model.
+    """
     system = ctx.system(system_key)
     if system is None:
         return context.no_system(system_key)
@@ -609,6 +633,8 @@ async def operation(
     op = loaded.compiled["operations"].get(operation_id)
     if op is None:
         return context.operation_not_found(system, operation_id)
+    if op.get("secret_fields") and not secret_ok:
+        return secret_refusal(system, operation_id, op)
     _, denied = await context.access(ctx, system, loaded, operation_id)
     if denied is not None:
         return denied

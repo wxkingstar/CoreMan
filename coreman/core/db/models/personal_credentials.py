@@ -139,10 +139,14 @@ class CredentialRequest(TimestampMixin, Base):
     save: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     # 一次性交付的值（JSON 密文，AAD 绑定本请求）；续接轮结束、或续接不成立时擦掉。
     handoff_enc: Mapped[str | None] = mapped_column(Text)
+    # 直接投递（迁移 0204）：{system, operation_id, path_params, query, body, field}，提交的值由平台
+    # 填进 body[field] 直接调用业务系统，不进环境变量；投递后加上 outcome（不含值）。其余请求为空。
+    deliver: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     status: Mapped[str] = mapped_column(Text, server_default=text("'open'"))
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     request_outbox_id: Mapped[int | None] = mapped_column(
         BigInteger, ForeignKey("outbox.id", ondelete="SET NULL")
     )
+    # 用这份一次性值的任务：通常是续接任务；直接投递时先是投递任务，投递完排上续接后改指续接任务。
     resume_task_id: Mapped[int | None] = mapped_column(BigInteger)
     submitted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

@@ -88,6 +88,22 @@ def guidance(origin_kind: str) -> str:
         after = (
             "调用成功后简短告诉用户「已发送安全表单，请填写」，"
             "然后结束本轮；用户提交后系统会自动让你继续，届时变量已经在环境里。\n"
+            "要把密码或密钥交给业务系统的某个操作（systems_describe 里带 `secret_fields`，"
+            "systems_call 会拒绝它）时，索取请求加上 `deliver`，值不会进你的环境，"
+            "由平台以用户本人的身份直接提交给那个操作：\n"
+            "```bash\n"
+            'curl -sS -X POST "$COREMAN_CREDENTIAL_URL" '
+            '-H "Authorization: Bearer $COREMAN_CREDENTIAL_TOKEN" '
+            "-H 'Content-Type: application/json' "
+            """-d '{"fields":[{"key":"DEMO_SECRET","label":"Demo 系统密码","secret":true}],"""
+            """"purpose":"把你的 Demo 系统密码设置好","save":false,"""
+            """"deliver":{"system":"demo","operation_id":"setDemoSecret","""
+            """"path_params":{"id":"42"},"field":"secret"}}'\n"""
+            "```\n"
+            "`deliver` 里写操作的其余参数（path_params、query、body），`field` 是接收密钥的那个"
+            "body 字段，必须在 `secret_fields` 里；"
+            "`fields` 只能有一个 secret 字段，`save` 为 false。"
+            "用户提交后续接消息会告诉你调用结果，照结果如实回复。\n"
         )
     return (
         "\n\n# 个人凭证\n"
@@ -124,6 +140,8 @@ async def _handoff(
     if (
         row is None
         or row.save
+        # 直接投递的值已交给业务系统，续接轮什么都不注入。
+        or row.deliver is not None
         or row.resume_task_id != ctx.task.id
         or row.bot_id != intake.bot.id
         or row.user_id != intake.speaker.user_id

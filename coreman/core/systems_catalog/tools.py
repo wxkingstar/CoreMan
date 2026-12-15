@@ -714,6 +714,16 @@ def _denied_item(
 def call_template(
     ctx: Context, system: BusinessSystem, op: dict[str, Any], url: str
 ) -> dict[str, Any]:
+    if op.get("secret_fields"):
+        # 收密钥的操作：值只能由用户在个人凭证表单里填写、平台直接投递，模型不经手。
+        fields = "、".join(op["secret_fields"])
+        return {
+            "mode": "credential_deliver",
+            "tool": None,
+            "allowed": False,
+            "secret_fields": list(op["secret_fields"]),
+            "message": proxy.SECRET_MESSAGE.format(fields=fields),
+        }
     if ctx.own_agent and not ctx.direct(system):
         denied = proxy.policy_error(ctx, system, op)
         multipart = proxy.takes_files(op) if "validate" in op else False
@@ -920,6 +930,7 @@ async def describe(
         "summary": op.get("summary") or "",
         "description": op.get("description") or "",
         "extra_permissions": op.get("extra_permissions") or [],
+        **({"secret_fields": op["secret_fields"]} if op.get("secret_fields") else {}),
         "hint": op.get("hint") or "",
         "deprecated": bool(op.get("deprecated")),
         "parameters": [dict(p) for p in detail.get("parameters") or []],

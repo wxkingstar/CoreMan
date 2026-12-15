@@ -21,6 +21,7 @@ from coreman.runtime.worker.card_actions import CardActionHandler
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from coreman.runtime.worker.choice_submit import ChoiceSubmitHandler
 from coreman.runtime.worker.commands import CommandHandler
+from coreman.runtime.worker.credential_deliver import CredentialDeliverHandler
 from coreman.runtime.worker.credential_resume import CredentialResumeHandler
 from coreman.runtime.worker.cron_handler import CronRunHandler
 from coreman.runtime.worker.escalation_media import EscalationMediaHandler
@@ -42,6 +43,7 @@ asyncio.run(
             "card_action": CardActionHandler(),
             "choice_submit": ChoiceSubmitHandler(),
             "credential_resume": CredentialResumeHandler(),
+            "credential_deliver": CredentialDeliverHandler(),
             "approval_resume": ApprovalResumeHandler(),
             "assistant_approval_execute": AssistantApprovalExecuteHandler(),
             "assistant_approval_result": AssistantApprovalResultHandler(),

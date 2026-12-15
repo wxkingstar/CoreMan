@@ -19,6 +19,7 @@ from coreman.api import mcp_rpc
 from coreman.api.deps import get_session
 from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.feishu_personal import interactive_user
+from coreman.api.routers.systems_catalog import issuance
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.crypto import Cipher
@@ -29,7 +30,7 @@ from coreman.core.db.models import (
     PersonalCredential,
     User,
 )
-from coreman.core.personal_credentials import cards, policy, service, store
+from coreman.core.personal_credentials import cards, deliver, policy, service, store
 from coreman.core.personal_credentials.policy import CredentialError
 from coreman.core.timeutils import utcnow
 
@@ -38,6 +39,7 @@ MAX_BODY = 65_536
 _STATUS = {
     "invalid_fields": 422,
     "invalid_values": 422,
+    "deliver_refused": 422,
     "unreachable": 409,
     "login_unavailable": 409,
     "inactive": 403,
@@ -76,6 +78,7 @@ async def create_request(
             cap,
             body,
             base_url=request.app.state.settings.public_base_url,
+            issuance=await issuance(request),
         )
     except CredentialError as exc:
         await session.rollback()
@@ -88,7 +91,8 @@ async def create_request(
             "status": opened.status,
             "request_id": str(opened.request_id),
             "save": opened.save,
-            "message": service.agent_note(cap, opened.save),
+            "deliver": opened.deliver,
+            "message": service.agent_note(cap, opened.save, deliver=opened.deliver),
         },
     }
 
@@ -147,7 +151,11 @@ async def get_request(
             "save": row.save,
             "status": status,
             "expires_at": row.expires_at.isoformat(),
-            "security_note": cards.security_note(name, save=row.save),
+            "security_note": cards.security_note(
+                name,
+                save=row.save,
+                target=deliver.label(row.deliver) if row.deliver is not None else None,
+            ),
             "choices": {
                 key: [
                     {
