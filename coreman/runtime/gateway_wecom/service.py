@@ -144,7 +144,7 @@ class GatewayWecomService(Service):
             )
             await session.commit()
         self._bg = [
-            asyncio.create_task(coro, name=name)
+            self._spawn_background(name, coro)
             for name, coro in (
                 ("gateway-lease", self._lease_loop()),
                 ("gateway-instance", self._instance_loop()),

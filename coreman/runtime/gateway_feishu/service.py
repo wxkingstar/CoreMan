@@ -234,8 +234,8 @@ class GatewayFeishuService(Service):
             )
             await session.commit()
         self._jobs = [
-            asyncio.create_task(self._reconcile_loop()),
-            asyncio.create_task(self._heartbeat_loop()),
+            self._spawn_background("gateway-reconcile", self._reconcile_loop()),
+            self._spawn_background("gateway-heartbeat", self._heartbeat_loop()),
         ]
         self.ready = True
 

@@ -1,4 +1,4 @@
-"""运行时进程基类：健康服务器、心跳日志、SIGTERM 优雅退出。"""
+"""运行时进程基类：健康服务器、心跳日志、后台协程看护、SIGTERM 优雅退出。"""
 
 from __future__ import annotations
 
@@ -8,6 +8,8 @@ import os
 import signal
 import socket
 import time
+from collections.abc import Coroutine
+from typing import Any
 
 from coreman import __version__
 from coreman.core.config import get_settings
@@ -39,6 +41,8 @@ class Service:
         self.instance_id = f"{base}:{socket.gethostname()}:{os.getpid()}:{int(time.time())}"
         self._stop = asyncio.Event()
         self._stop_reason = ""
+        # 没被要求停止就结束了的后台协程名（见 `_spawn_background`）；非空时 `/health` 返回 503。
+        self._background_exited: list[str] = []
         self._log = get_logger(f"coreman.runtime.{name}")
         self._level = settings.log_level
 
@@ -52,14 +56,41 @@ class Service:
         self._stop_reason = reason
         self._stop.set()
 
+    def _spawn_background(self, name: str, coro: Coroutine[Any, Any, None]) -> asyncio.Task[None]:
+        """起一条要一直跑到服务停止的后台协程，并盯着它。
+
+        服务没被要求停止它就结束了（抛异常，或自己返回了），它负责的那部分功能就此停摆而进程
+        照常活着：记一条 error 日志并登记，`/health` 据此返回 503。不自动重启。
+        """
+        task = asyncio.create_task(coro, name=name)
+        task.add_done_callback(self._on_background_done)
+        return task
+
+    def _on_background_done(self, task: asyncio.Task[None]) -> None:
+        # 收到停止信号之后结束的是正常收尾；取消只会来自服务自己的 on_shutdown。
+        if self._stop.is_set() or task.cancelled():
+            return
+        name = task.get_name()
+        self._background_exited.append(name)
+        exc = task.exception()
+        if exc is None:
+            self._log.error("background_coroutine_exited", coroutine=name, reason="returned")
+        else:
+            self._log.error(
+                "background_coroutine_exited", coroutine=name, reason="raised", exc_info=exc
+            )
+
     def _health_payload(self) -> bytes:
-        body = {
+        body: dict[str, Any] = {
             "status": "ok",
             "service": self.name,
             "instance": self.instance_id,
             "uptime_s": round(time.monotonic() - self.started_at, 1),
             "version": __version__,
         }
+        if self._background_exited:
+            body["status"] = "degraded"
+            body["background_exited"] = list(self._background_exited)
         return json.dumps(body, ensure_ascii=False).encode()
 
     async def _handle_http(
@@ -76,9 +107,11 @@ class Service:
             parts = request_line.decode(errors="replace").split()
             metrics = len(parts) >= 2 and parts[0] == "GET" and parts[1] == "/metrics"
             ok = len(parts) >= 2 and parts[0] == "GET" and parts[1].split("?")[0] == "/health"
-            status, body = (
-                ("200 OK", self._health_payload()) if ok else ("404 Not Found", b'{"code":404}')
-            )
+            if ok:
+                status = "503 Service Unavailable" if self._background_exited else "200 OK"
+                body = self._health_payload()
+            else:
+                status, body = "404 Not Found", b'{"code":404}'
             content_type = "application/json"
             if metrics:
                 from coreman.core.observability.metrics import render
