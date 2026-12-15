@@ -8,6 +8,7 @@ import { useRouter } from 'vue-router'
 import { bots, catalog, relays } from '@/api/admin'
 import type { BotActiveTaskOut, BotOut, CatalogOut, Platform, RelayOut, SwitchRelayOut } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
 import { formatDateTime } from '@/utils/format'
@@ -20,6 +21,8 @@ import SwitchRelayDialog from '@/views/SwitchRelayDialog.vue'
 const botFormRef = ref<InstanceType<typeof BotForm>>()
 async function closeForm(done: () => void) { if (!botFormRef.value || await botFormRef.value.confirmDiscard()) done() }
 const { t, te } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 const auth = useAuthStore()
 const router = useRouter()
 
@@ -512,6 +515,7 @@ onMounted(async () => {
       <el-table-column
         :label="t('common.actions')"
         width="240"
+        :fixed="compact ? false : 'right'"
       >
         <template #default="{ row }: { row: BotOut }">
           <el-button

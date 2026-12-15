@@ -127,4 +127,14 @@ describe('ChatLogsView', () => {
     expect(text).not.toContain(i18n.global.t('chatLogs.response'))
     wrapper.unmount()
   })
+
+  // 列宽合计超过常见笔记本的内容区，表格会横向滚动；操作列固定在右侧，才不用先滚到头再操作。jsdom 不排版，只能守住列属性。
+  it('pins the actions column to the right so it stays reachable when the table scrolls sideways', async () => {
+    useAuthStore().user = { id: 'u1', login_name: 'zhangsan', display_name: '张三', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const actions = wrapper.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions'))
+    expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
 })

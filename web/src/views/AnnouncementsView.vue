@@ -6,9 +6,12 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { announcements as api, bots as botsApi, relays as relaysApi } from '@/api/admin'
 import type { AnnouncementIn, AnnouncementOut, AnnouncementScope } from '@/api/types'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 
 const rows = ref<AnnouncementOut[]>([])
 const loading = ref(false)
@@ -323,6 +326,7 @@ defineExpose({ form, load, onScopeChange })
       <el-table-column
         :label="t('common.actions')"
         width="200"
+        :fixed="compact ? false : 'right'"
       >
         <template #default="{ row }: { row: AnnouncementOut }">
           <el-button

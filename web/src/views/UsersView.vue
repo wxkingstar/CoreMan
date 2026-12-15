@@ -8,11 +8,14 @@ import { departments, teams as teamsApi, users as usersApi } from '@/api/admin'
 import type { DeptNode, Role, TeamOut, UserOut, UserPatch } from '@/api/types'
 import DeptTree from '@/components/DeptTree.vue'
 import { usePaged } from '@/composables/usePaged'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { useAuthStore } from '@/stores/auth'
 import { formatDateTime } from '@/utils/format'
 import TeamsPanel from '@/views/TeamsPanel.vue'
 
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 const auth = useAuthStore()
 const me = computed(() => auth.user)
 const tab = ref<'users' | 'teams'>('users')
@@ -410,6 +413,7 @@ onMounted(async () => {
           <el-table-column
             min-width="140"
             :label="t('common.actions')"
+            :fixed="compact ? false : 'right'"
           >
             <template #default="{ row }: { row: UserOut }">
               <el-button
