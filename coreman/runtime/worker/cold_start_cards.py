@@ -27,7 +27,12 @@ STALE = "这一题已经处理过了。"
 
 
 async def _update(
-    session: AsyncSession, bot: Bot, inbound: InboundEvent, step: str, text: str
+    session: AsyncSession,
+    bot: Bot,
+    inbound: InboundEvent,
+    step: str,
+    text: str,
+    questions: tuple[str, ...],
 ) -> None:
     """把卡片换成没有按钮的样子。"""
     await outbox.add(
@@ -37,7 +42,7 @@ async def _update(
         kind="card_update",
         dedupe_key=f"{inbound.id}:card_update",
         target={"chat_id": inbound.chat_id, "message_id": inbound.reply_context.get("message_id")},
-        payload={"card": cold_start.answered_card(step, text)},
+        payload={"card": cold_start.answered_card(step, text, questions)},
     )
 
 
@@ -59,14 +64,16 @@ async def handle(
     if parsed is None:
         return "ignored"
     step, verb = parsed
+    # 这一次要问哪几题，在前进之前算好：答完最后一题冷启动就结束了，之后算出来的不是这一次的。
+    questions = await cold_start.questions_of(session, bot, row)
     if row.cold_start_done_at is not None or row.cold_start_step != step:
-        await _update(session, bot, inbound, step, STALE)
+        await _update(session, bot, inbound, step, STALE, questions)
         return "cold_start_stale"
     now = utcnow()
     if verb == "skip":
         await cold_start.skip(session, bot, row, step, now)
-        await _update(session, bot, inbound, step, SKIPPED)
+        await _update(session, bot, inbound, step, SKIPPED, questions)
         return "cold_start_skipped"
     said = await cold_start.answer(session, bot, row, step, action.get("selected"), now)
-    await _update(session, bot, inbound, step, said)
+    await _update(session, bot, inbound, step, said, questions)
     return "cold_start_answered"

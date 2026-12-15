@@ -22,8 +22,10 @@ MESSAGE_SCOPES = frozenset(
 # 少申请一项，那一类会话的消息飞书自己就不给读：这是飞书侧唯一能按会话细分的地方。
 P2P_READ = "im:message.p2p_msg:get_as_user"
 GROUP_READ = "im:message.group_msg:get_as_user"
-# 消息范围：all 单聊与群聊都读，group 只读群聊，p2p 只读单聊。
-MESSAGE_RANGES = ("all", "group", "p2p")
+# 消息范围：all 单聊与群聊都读，group 只读群聊，p2p 只读单聊，none 不授权消息（消息与群的权限
+# 一项都不申请，读、发都不行；其余权限照档位申请）。
+MESSAGE_RANGES = ("all", "group", "p2p", "none")
+NO_MESSAGES = "none"
 _RANGE_DROPS = {"all": frozenset(), "group": frozenset({P2P_READ}), "p2p": frozenset({GROUP_READ})}
 BASE = "https://open.feishu.cn/open-apis"
 _SCOPE = re.compile(r"[a-z0-9_.]+(?::[a-z0-9_.]+)+\Z")
@@ -75,9 +77,11 @@ def select_scopes(level: str, available: list[str]) -> list[str]:
 
 
 def narrow(scopes: list[str], message_range: str) -> list[str]:
-    """按消息范围去掉另一类会话的补充读权限。"""
-    if message_range not in _RANGE_DROPS:
+    """按消息范围去掉另一类会话的补充读权限；不授权消息时去掉全部消息与群的权限。"""
+    if message_range not in MESSAGE_RANGES:
         raise ValueError("invalid_message_range")
+    if message_range == NO_MESSAGES:
+        return [scope for scope in scopes if not is_message_scope(scope)]
     return [scope for scope in scopes if scope not in _RANGE_DROPS[message_range]]
 
 
@@ -85,8 +89,11 @@ def range_enforced(message_range: str, granted: list[str]) -> bool:
     """飞书实际发下来的权限里没有被去掉的那一项：另一类会话飞书自己就不给读。
 
     飞书会把本人以前同意过的权限一并发下来；以前授过「全部会话」的人改成只群聊，令牌里可能
-    仍有单聊那一项，这时只靠平台拦，要本人先在飞书里撤掉对应用的授权再重新授权。
+    仍有单聊那一项，这时只靠平台拦，要本人先在飞书里撤掉对应用的授权再重新授权。不授权消息时
+    同理：发下来的权限里不能有任何消息与群的权限。
     """
+    if message_range == NO_MESSAGES:
+        return not any(is_message_scope(scope) for scope in granted)
     return not (_RANGE_DROPS.get(message_range, frozenset()) & set(granted))
 
 

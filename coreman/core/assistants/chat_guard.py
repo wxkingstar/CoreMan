@@ -59,7 +59,13 @@ _KEYS = {id(endpoint): key for key, endpoint in endpoints.ENDPOINTS.items()}
 
 KINDS = frozenset({"p2p", "group"})
 # 消息范围 → 托管的会话类型。
-RANGE_KINDS = {"all": KINDS, "group": frozenset({"group"}), "p2p": frozenset({"p2p"})}
+RANGE_KINDS = {
+    "all": KINDS,
+    "group": frozenset({"group"}),
+    "p2p": frozenset({"p2p"}),
+    # 不授权消息：哪一类会话都不托管（个人令牌的入口先一步拒绝全部消息接口）。
+    "none": frozenset(),
+}
 
 
 @dataclass(frozen=True)

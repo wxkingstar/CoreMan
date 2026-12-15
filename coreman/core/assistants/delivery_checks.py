@@ -35,6 +35,7 @@ from coreman.core.db.models import (
     Bot,
     FeishuPersonalGrant,
 )
+from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
 from coreman.core.logging import get_logger
@@ -256,7 +257,14 @@ async def stale_marks(session: AsyncSession, bot_id: uuid.UUID, today: date, now
 async def reader(
     session: AsyncSession, cipher: Cipher, bot: Bot, prefs: AssistantSettings
 ) -> feed.Reader | None:
-    """以所有者身份读飞书的入口；身份或授权对不上时返回 None（这一次不做要读飞书的检查）。"""
+    """以所有者身份读飞书的入口；身份或授权对不上时返回 None（这一次不做要读飞书的检查）。
+
+    要读飞书的检查读的都是消息（撤回、会话有没有新消息、「处理中」表情）：所有者没授权消息
+    时同样返回 None。
+    """
+    grant = await session.get(FeishuPersonalGrant, (bot.id, bot.owner_id)) if bot.owner_id else None
+    if grant is not None and grant.message_range == NO_MESSAGES:
+        return None
     scope, code = await watch.owner_scope(session, bot, prefs)
     if scope is None:
         log.info("assistant_delivery_checks_no_scope", bot_id=str(bot.id), code=code)

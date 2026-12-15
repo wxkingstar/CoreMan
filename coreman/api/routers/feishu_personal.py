@@ -18,6 +18,7 @@ from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.objects import serve
 from coreman.api.security import verify_csrf
 from coreman.core import personal_schedules as schedules
+from coreman.core.assistants import compiling
 from coreman.core.assistants import tools as assistant_tools
 from coreman.core.assistants.approvals import tower
 from coreman.core.assistants.records import is_assistant
@@ -77,6 +78,8 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
     assistant = is_assistant(scope.bot)
     # 个人助理这一轮能用哪几组自有工具，由任务类型决定（子任务只有 knowledge 与 subtask）。
     groups = assistant_tools.groups_for(scope.task.kind) if assistant else ()
+    # 所有者没授权消息时，平台自己派的每日整理不带任何飞书工具。
+    personal = not (assistant and await compiling.offline(session, scope.bot, scope.task, grant))
     parsed = mcp_rpc.parse(await mcp_rpc.read_body(request, MAX_BODY), request.headers)
     if isinstance(parsed, Response):
         return parsed
@@ -107,7 +110,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
         )
         if assistant:
             # 个人助理：写类工具改为提交审批（没有 approval 组的轮次不列出），另加助理自有的工具。
-            definitions = assistant_tools.definitions(definitions, groups=groups)
+            definitions = assistant_tools.definitions(definitions, groups=groups, personal=personal)
         # 本人定时任务只在所有者亲自发起的轮次里有：无人在场的轮次（交回、审批结果、下班整理、
         # 冷启动的口吻样本）输入可能来自别人，不能替所有者建定时任务，所以不列出。
         if not scope.scheduled and not scope.unattended:
@@ -133,7 +136,11 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 # 同一轮里照常可用，所以排在授权代数判断之前。这一轮有没有这个组仍由 dispatch 按
                 # groups 把关。
                 value = await assistant_tools.dispatch(
-                    assistant_tools.Context(session, cipher, scope), name, arguments, groups=groups
+                    assistant_tools.Context(session, cipher, scope),
+                    name,
+                    arguments,
+                    groups=groups,
+                    personal=personal,
                 )
             elif not current:
                 value = {"error": "authorization_changed"}
@@ -147,6 +154,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                         name,
                         arguments,
                         groups=groups,
+                        personal=personal,
                     )
                 else:
                     value = await tools.dispatch(session, cipher, scope, name, arguments, relay)

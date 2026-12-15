@@ -26,7 +26,7 @@ from coreman.core.db.base import Base, TimestampMixin, enum_check
 
 SEND_STATUSES = ("drafted", "sent")
 # 与 feishu_personal.permissions.MESSAGE_RANGES 一致。
-MESSAGE_RANGES = ("all", "group", "p2p")
+MESSAGE_RANGES = ("all", "group", "p2p", "none")
 
 
 class FeishuPersonalGrant(TimestampMixin, Base):

@@ -135,17 +135,21 @@ def bare(groups: Iterable[str]) -> bool:
     return VOICE_GROUP in frozenset(groups)
 
 
-def definitions(base: list[dict[str, Any]], *, groups: Iterable[str]) -> list[dict[str, Any]]:
+def definitions(
+    base: list[dict[str, Any]], *, groups: Iterable[str], personal: bool = True
+) -> list[dict[str, Any]]:
     """把个人工具的清单改成助理这一轮的。
 
     Args:
         base: `feishu_personal.tools.definitions(...)` 的结果
         groups: 这一轮能用的组（`groups_for`）
+        personal: 这一轮带不带个人工具与授权工具；为假时只有登记在各组里的工具
+            （所有者没授权消息时的每日整理，见 `compiling.offline`）
     """
     allowed = frozenset(groups)
     out: list[dict[str, Any]] = []
     # 只带本组工具的轮次：个人工具一个都不列。
-    for item in [] if bare(allowed) else base:
+    for item in [] if bare(allowed) or not personal else base:
         if not catalog.is_write(str(item["name"])):
             out.append(item)
         elif "approval" in allowed:
@@ -158,9 +162,12 @@ def definitions(base: list[dict[str, Any]], *, groups: Iterable[str]) -> list[di
 
 
 async def dispatch(
-    ctx: Context, name: str, arguments: Any, *, groups: Iterable[str]
+    ctx: Context, name: str, arguments: Any, *, groups: Iterable[str], personal: bool = True
 ) -> dict[str, Any]:
-    """分派助理的一次工具调用：组内工具、写类个人工具（提交审批）、其余个人工具。"""
+    """分派助理的一次工具调用：组内工具、写类个人工具（提交审批）、其余个人工具。
+
+    `personal` 为假的轮次不受理任何个人工具与授权工具（同 `definitions`）。
+    """
     if not isinstance(arguments, dict):
         return {"error": _INVALID}
     allowed = frozenset(groups)
@@ -168,7 +175,7 @@ async def dispatch(
     if found is not None:
         group, run = found
         return await run(ctx, name, arguments) if group in allowed else {"error": _INVALID}
-    if bare(allowed):
+    if bare(allowed) or not personal:
         return {"error": _INVALID}
     if catalog.is_write(name):
         if "approval" not in allowed:

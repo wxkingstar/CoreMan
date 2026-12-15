@@ -28,6 +28,7 @@ from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from coreman.core.db.base import Base, enum_check
+from coreman.core.db.models.feishu_personal import MESSAGE_RANGES
 
 APPROVAL_STATUSES = (
     "pending",
@@ -225,6 +226,7 @@ class AssistantLifecycle(Base):
         CheckConstraint(
             f"outcome IS NULL OR {enum_check('outcome', LIFECYCLE_OUTCOMES)}", name="outcome"
         ),
+        CheckConstraint(enum_check("message_range", MESSAGE_RANGES), name="message_range"),
         Index(
             "assistant_lifecycles_live_uq",
             "owner_id",
@@ -265,6 +267,8 @@ class AssistantLifecycle(Base):
     # 点开通的人在飞书里的身份（来自卡片回调里飞书给的操作人，不来自卡片内容），授权要核对它。
     open_id: Mapped[str | None] = mapped_column(Text)
     tenant_key: Mapped[str | None] = mapped_column(Text)
+    # 开通卡片上本人选的消息范围（`none` 是不授权消息）：发起飞书授权时按它申请权限。
+    message_range: Mapped[str] = mapped_column(Text, server_default=text("'all'"))
     # 这一步的期限（卡片过期、等授权、等轮次停下、成员离开的宽限）。
     deadline: Mapped[datetime | None] = _ts()
     # 本步骤连续失败的次数（进入下一步时清零）；发过几次授权链接。
@@ -336,6 +340,8 @@ class AssistantSettings(Base):
     冷启动：`cold_start_started_at` 是开始时刻（24 小时兜底从它算起），`cold_start_step` 是
     走到哪一步，`cold_start_next_at` 非空表示该平台出手（拉样本、发卡片）、空表示在等所有者，
     `cold_start_outcome` 是怎么结束的；做完、跳过、超时都写 `cold_start_done_at`。
+    `cold_start_messages_at` 是与读消息有关的几步（口吻、重点群、工作时段）做完的时刻：开通时没
+    授权消息的助理只问另外两题，这一列留空；之后所有者授权了消息，冷启动重开一次只补这几步。
     编译：`worked_on` 是最近一次被看到在班的那天，`compiled_on` 是已经处理过编译的那天，
     `compiled_at` 是上一次编译成功时的入队时刻（下一次的活动窗口从它算起）。日期都按所有者时区。
     """
@@ -410,6 +416,7 @@ class AssistantSettings(Base):
     cold_start_step: Mapped[str | None] = mapped_column(Text)
     cold_start_next_at: Mapped[datetime | None] = _ts()
     cold_start_outcome: Mapped[str | None] = mapped_column(Text)
+    cold_start_messages_at: Mapped[datetime | None] = _ts()
     worked_on: Mapped[date | None] = mapped_column(Date)
     compiled_on: Mapped[date | None] = mapped_column(Date)
     compiled_at: Mapped[datetime | None] = _ts()
@@ -642,7 +649,8 @@ class AssistantInbox(Base):
 
     `summary_enc` 登记在 `sealed.COLUMNS`。`level` 是入箱时的分级；`hold_until` 为空表示可以
     立刻交回，否则攒批或压着到那个时刻。`status`：`pending` 待交回，`delivered` 已交回，`void`
-    作废（`void_code`：`recalled` 对方撤回、`stopped` 助理停用、`unmanaged` 会话设为不托管）。
+    作废（`void_code`：`recalled` 对方撤回、`stopped` 助理停用、`unmanaged` 会话设为不托管、
+    `messages_off` 所有者改成不授权消息）。
     `delivered_task_id` 由投递层（2E）写入：交回它的那一轮；`pending` 且非空表示正在交回，
     盯消息不再改这一行。
     """

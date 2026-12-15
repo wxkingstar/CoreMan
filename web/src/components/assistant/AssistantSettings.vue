@@ -18,7 +18,7 @@ const prefs = ref<AssistantPrefs | null>(null)
 const form = reactive<PrefsForm>({ timezone: '', always_on: true, work_start: '', work_end: '', workdays: [], focus_chats: [], chat_scope: 'all', ignored_chats: [], managed_chats: [], digest_times: '', quiet_enabled: true, quiet_start: '', quiet_end: '', follow_platform: true, daily_turn_budget: 0 })
 const errors = ref<Partial<Record<PrefsField, string>>>({})
 const error = ref(''), loading = ref(false), saving = ref(false)
-const RANGES: MessageRange[] = ['all', 'group', 'p2p']
+const RANGES: MessageRange[] = ['all', 'group', 'p2p', 'none']
 const range = ref<MessageRange>('all'), rangeSaving = ref(false), rangeLink = ref('')
 
 /** 时区下拉：三个常用的，加上已存而不在其中的（保持原样，可以继续用）。 */

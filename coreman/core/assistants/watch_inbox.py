@@ -149,6 +149,16 @@ async def void_message(session: AsyncSession, bot_id: uuid.UUID, message_id: str
     return _count(result)
 
 
+async def void_messages(session: AsyncSession, bot_id: uuid.UUID, code: str) -> int:
+    """还没交回的消息条目（别人发来的、所有者自己说的）全部作废；提醒类条目留着。"""
+    result = await session.execute(
+        update(AssistantInbox)
+        .where(*_open(bot_id), AssistantInbox.kind.in_(("message", "owner_said")))
+        .values(status="void", void_code=code, updated_at=func.now())
+    )
+    return _count(result)
+
+
 async def void_all(session: AsyncSession, bot_id: uuid.UUID, code: str) -> int:
     """这位助理还没交回的条目全部作废（停用）。"""
     result = await session.execute(

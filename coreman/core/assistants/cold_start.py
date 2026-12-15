@@ -8,6 +8,11 @@
 四道题由平台直接发表单卡片、直接把答案写进确定的页面与设置列，不经模型：要每一步幂等、
 可跳过。卡片回调走现有的 `CardActionHandler`（它已核对卡片由这条记录发到这个会话），这里
 另用平台签的令牌绑定记录、这一次冷启动、哪一题、哪个按钮。
+
+所有者没授权消息时（`feishu_personal_grants.message_range` 为 `none`）只问 `people`、`duties`
+两题：口吻样本、重点群、工作时段都与读消息有关（`MESSAGE_STEPS`），不做。之后他授权了消息，
+冷启动重开一次只补这几步（`resume`）；做没做过记在 `cold_start_messages_at`。重开时
+`cold_start_outcome` 留着上一次的值，「没做完而已有结局」就表示这一次是补问。
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import notes, sealed, sent, voice, watch
@@ -35,6 +40,7 @@ from coreman.core.db.models import (
     Task,
 )
 from coreman.core.feishu_personal import ratelimit
+from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
 from coreman.core.logging import get_logger
@@ -45,6 +51,8 @@ log = get_logger(__name__)
 STEPS = COLD_START_STEPS
 # 第一步（voice）是平台自己拉样本，其余四步各是一道题。
 QUESTIONS = STEPS[1:]
+# 与读消息有关的几步：所有者没授权消息时不做，之后授权了再补（见模块说明）。
+MESSAGE_STEPS = ("voice", "focus", "hours")
 # 卡片回调的分流键。不与任务类型 `assistant_cold_start` 同名：那个字面量只许出现在登记处。
 EVENT_KEY = "assistant_cold_start_card"
 DEADLINE = timedelta(hours=24)
@@ -88,6 +96,12 @@ HEADS = {
     "skipped": "好的，先跳过。",
     "timeout": "开通满 24 小时，我先按默认设置开始工作。",
 }
+# 补问（所有者后来授权了消息）结束时的开头。
+HEADS_AGAIN = {
+    "completed": "好了。",
+    "skipped": "好的，先跳过。",
+    "timeout": "没答的几题我先按默认设置。",
+}
 _WEEKDAYS = "一二三四五六日"
 # （会话 id, 群名）
 Group = tuple[str, str]
@@ -98,6 +112,35 @@ def pending(row: AssistantSettings | None) -> bool:
     return (
         row is not None and row.cold_start_started_at is not None and row.cold_start_done_at is None
     )
+
+
+async def _grant(session: AsyncSession, bot: Bot) -> FeishuPersonalGrant | None:
+    if bot.owner_id is None:
+        return None
+    return await session.get(FeishuPersonalGrant, (bot.id, bot.owner_id))
+
+
+async def _messages(session: AsyncSession, bot: Bot) -> bool:
+    """所有者授权了消息没有。没有授权行（撤销了、还没写）照原来的走法，当作授权了。"""
+    grant = await _grant(session, bot)
+    return grant is None or grant.message_range != NO_MESSAGES
+
+
+def steps_of(row: AssistantSettings, messages: bool) -> tuple[str, ...]:
+    """这一次冷启动要走哪几步（顺序同 `STEPS`）。
+
+    没授权消息：只有不涉及读消息的两题。授权了消息：第一次全做；之前已经认识过一次
+    （`cold_start_outcome` 有值）的是补问，只做与读消息有关的几步。
+    """
+    if not messages:
+        return tuple(step for step in STEPS if step not in MESSAGE_STEPS)
+    return MESSAGE_STEPS if row.cold_start_outcome is not None else STEPS
+
+
+async def questions_of(session: AsyncSession, bot: Bot, row: AssistantSettings) -> tuple[str, ...]:
+    """这一次要问的题（卡片标题上的「第几题 / 共几题」按它算）。"""
+    steps = steps_of(row, await _messages(session, bot))
+    return tuple(step for step in steps if step in QUESTIONS)
 
 
 async def begin(session: AsyncSession, bot_id: uuid.UUID, now: datetime) -> bool:
@@ -198,8 +241,11 @@ def _fields(step: str, groups: Sequence[Group]) -> list[dict[str, Any]]:
     ]
 
 
-def _title(step: str) -> str:
-    return f"认识一下（{QUESTIONS.index(step) + 1}/{len(QUESTIONS)}）"
+def _title(step: str, questions: Sequence[str] = QUESTIONS) -> str:
+    if step not in questions:
+        # 过期的卡片（这一题已经不在这一次要问的题里）：不标序号。
+        return "认识一下"
+    return f"认识一下（{questions.index(step) + 1}/{len(questions)}）"
 
 
 def card(
@@ -209,6 +255,7 @@ def card(
     step: str,
     *,
     groups: Sequence[Group] = (),
+    questions: Sequence[str] = QUESTIONS,
 ) -> dict[str, Any]:
     """这一题的表单卡片：填写项、提交、跳过这一题。"""
     task_id = f"personal:{nonce(row)}"
@@ -223,7 +270,7 @@ def card(
     return {
         "schema": "2.0",
         "task_id": task_id,
-        "header": {"template": "turquoise", "title": _plain(_title(step))},
+        "header": {"template": "turquoise", "title": _plain(_title(step, questions))},
         "body": {
             "elements": [
                 {"tag": "markdown", "content": PROMPTS[step]},
@@ -254,11 +301,11 @@ def card(
     }
 
 
-def answered_card(step: str, text: str) -> dict[str, Any]:
+def answered_card(step: str, text: str, questions: Sequence[str] = QUESTIONS) -> dict[str, Any]:
     """处理过的一题：没有按钮。`text` 是平台写的一句话，不回显答案。"""
     return {
         "schema": "2.0",
-        "header": {"title": _plain(_title(step))},
+        "header": {"title": _plain(_title(step, questions))},
         "body": {
             "elements": [
                 {"tag": "markdown", "content": PROMPTS[step]},
@@ -279,6 +326,7 @@ async def send(
     groups: Sequence[Group] = (),
 ) -> None:
     """把这一题的卡片发到所有者的私聊（同一题只发一张），之后等所有者。"""
+    questions = await questions_of(session, bot, row)
     await outbox.add(
         session,
         bot_id=bot.id,
@@ -286,7 +334,7 @@ async def send(
         kind="send",
         dedupe_key=f"assistant-cold-start:{bot.id}:{nonce(row)}:{step}",
         target={"chat_id": row.chat_id},
-        payload={"card": card(cipher, bot.id, row, step, groups=groups)},
+        payload={"card": card(cipher, bot.id, row, step, groups=groups, questions=questions)},
     )
     row.cold_start_next_at, row.updated_at = None, now
 
@@ -367,9 +415,10 @@ async def _hours(
 async def _next(
     session: AsyncSession, bot: Bot, row: AssistantSettings, step: str, now: datetime
 ) -> None:
-    index = STEPS.index(step)
-    if index + 1 < len(STEPS):
-        row.cold_start_step, row.cold_start_next_at = STEPS[index + 1], now
+    steps = steps_of(row, await _messages(session, bot))
+    later = [one for one in STEPS[STEPS.index(step) + 1 :] if one in steps]
+    if later:
+        row.cold_start_step, row.cold_start_next_at = later[0], now
         row.updated_at = now
     else:
         await complete(session, bot, row, "completed", now)
@@ -402,7 +451,22 @@ async def skip(
     await _next(session, bot, row, step, now)
 
 
-def done_text(row: AssistantSettings, outcome: str) -> str:
+def done_text(
+    row: AssistantSettings, outcome: str, *, messages: bool = True, again: bool = False
+) -> str:
+    """冷启动结束时私信所有者的话。
+
+    Args:
+        messages: 所有者授权了消息没有；没授权的不说「看消息」
+        again: 这一次是不是补问（所有者后来授权了消息）
+    """
+    head = (HEADS_AGAIN if again else HEADS)[outcome]
+    if not messages:
+        return (
+            f"{head}你没有授权消息，我不会看你的飞书消息；日程、邮件、文档、审批这些，"
+            "你在这里交代了我才去办，对外的操作仍然先提交审批。\n"
+            "想让我也帮你看消息时，发「授权范围」开启。"
+        )
     if row.always_on:
         watching = "从现在起我全天看你的飞书消息"
         change = "要改成只在工作时段里看、改时区、重点群或不想看的会话"
@@ -412,7 +476,7 @@ def done_text(row: AssistantSettings, outcome: str) -> str:
         watching = f"从现在起我在你的工作时段（{hours}）里看你的飞书消息"
         change = "要改工作时段、时区、重点群或不想看的会话"
     return (
-        f"{HEADS[outcome]}{watching}，有要你处理的会在这里告诉你；对外的操作仍然先提交审批。\n"
+        f"{head}{watching}，有要你处理的会在这里告诉你；对外的操作仍然先提交审批。\n"
         f"随时发「上班」「下班」临时切换；{change}，直接在这里告诉我。"
     )
 
@@ -423,8 +487,13 @@ async def complete(
     """冷启动到此为止（做完、跳过或超时）：写 `cold_start_done_at` 并私信告知；已结束的返回假。"""
     if row.cold_start_done_at is not None or row.cold_start_started_at is None:
         return False
+    messages = await _messages(session, bot)
+    again = row.cold_start_outcome is not None
     row.cold_start_done_at, row.cold_start_outcome = now, outcome
     row.cold_start_step, row.cold_start_next_at, row.updated_at = None, None, now
+    if messages and row.cold_start_messages_at is None:
+        # 与读消息有关的几步到此算做过了（答了、跳过或超时都算），以后不再补问。
+        row.cold_start_messages_at = now
     await outbox.add(
         session,
         bot_id=bot.id,
@@ -432,8 +501,33 @@ async def complete(
         kind="send",
         dedupe_key=f"assistant-cold-start:{bot.id}:{nonce(row)}:done",
         target={"chat_id": row.chat_id},
-        payload={"markdown": done_text(row, outcome)},
+        payload={"markdown": done_text(row, outcome, messages=messages, again=again)},
     )
+    return True
+
+
+async def resume(session: AsyncSession, bot: Bot, row: AssistantSettings, now: datetime) -> bool:
+    """所有者后来授权了消息：冷启动重开一次，只补与读消息有关的几步。返回有没有重开。
+
+    只看状态、不看事件：之前做完过一次、那几步还没做过、现在的授权已连接且范围不是「不读
+    消息」。重新授权完成之前不重开（样本拉不到），完成之后的下一次循环才开始；中途放弃授权、
+    过几天再来也一样。重开用新的开始时刻：24 小时兜底与卡片令牌都重新算。
+    """
+    if row.cold_start_done_at is None or row.cold_start_messages_at is not None:
+        return False
+    if not assistant_settings.identified(row):
+        return False
+    grant = await _grant(session, bot)
+    if (
+        grant is None
+        or grant.status != "connected"
+        or not grant.token_enc
+        or grant.message_range == NO_MESSAGES
+    ):
+        return False
+    row.cold_start_done_at = None
+    row.cold_start_started_at, row.cold_start_step = now, MESSAGE_STEPS[0]
+    row.cold_start_next_at, row.updated_at = now, now
     return True
 
 
@@ -751,6 +845,10 @@ async def advance(
     due = row.cold_start_next_at
     if due is None or aware_utc(due) > aware_utc(now) or row.cold_start_step is None:
         return None
+    if row.cold_start_step not in steps_of(row, await _messages(session, bot)):
+        # 这一步这一次不用做（没授权消息，或补问时已经问过的题）：直接往下。
+        await skip(session, bot, row, row.cold_start_step, now)
+        return "not_applicable"
     if row.cold_start_step == "voice":
         return await _voice_step(session, cipher, bot, row, now)
     return await _question_step(session, cipher, bot, row, row.cold_start_step, now)
@@ -794,7 +892,10 @@ async def _visit(
             and bot.assistant_state == "active"
         ):
             try:
-                code = await advance(session, cipher, bot, row, now)
+                resumed = await resume(session, bot, row, now)
+                code = await advance(session, cipher, bot, row, now) or (
+                    "resumed" if resumed else None
+                )
             except Exception as exc:  # noqa: BLE001 只记类型
                 # 意外出错也先试着提交：这一次里可能已经刷新过令牌（旧的刷新令牌已经用掉），
                 # 回滚会让授权就此作废。会话本身坏了时提交会再抛，由 `tick` 另开事务往后推。
@@ -826,8 +927,35 @@ async def _push_back(
 async def tick(
     factory: async_sessionmaker[AsyncSession], cipher: Cipher, now: datetime
 ) -> dict[str, int]:
-    """循环入口：冷启动开始了、没做完、且到点或超时的助理逐个推进，每位一个事务。"""
+    """循环入口：冷启动开始了、没做完、且到点或超时的助理逐个推进，每位一个事务。
+
+    另外带上该补问的：做完过一次、与读消息有关的几步还没做、现在已经授权了消息（`resume`）。
+    """
     async with factory() as session:
+        owed = list(
+            await session.scalars(
+                select(AssistantSettings.bot_id)
+                .join(Bot, Bot.id == AssistantSettings.bot_id)
+                .join(
+                    FeishuPersonalGrant,
+                    and_(
+                        FeishuPersonalGrant.bot_id == Bot.id,
+                        FeishuPersonalGrant.user_id == Bot.owner_id,
+                    ),
+                )
+                .where(
+                    Bot.kind == "assistant",
+                    Bot.enabled.is_(True),
+                    Bot.assistant_state == "active",
+                    AssistantSettings.cold_start_done_at.is_not(None),
+                    AssistantSettings.cold_start_messages_at.is_(None),
+                    FeishuPersonalGrant.status == "connected",
+                    FeishuPersonalGrant.message_range != NO_MESSAGES,
+                )
+                .order_by(AssistantSettings.cold_start_done_at)
+                .limit(BATCH)
+            )
+        )
         ids = list(
             await session.scalars(
                 select(AssistantSettings.bot_id)
@@ -848,7 +976,7 @@ async def tick(
             )
         )
     counts: dict[str, int] = {}
-    for bot_id in ids:
+    for bot_id in dict.fromkeys([*ids, *owed]):
         code: str | None
         try:
             # 被叫停时等这一位提交完再退：这一次里可能刚刷新过令牌（见 `watch.finish_round`）。

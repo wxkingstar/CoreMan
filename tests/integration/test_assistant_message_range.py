@@ -171,7 +171,7 @@ async def test_the_card_changes_the_range_only_for_the_owner(
     monkeypatch.setattr(message_range, "change", change)
     card = assistant_range.card(CIPHER, who.bot.id, 7, time.time(), "all")
     buttons = [item for item in card["body"]["elements"] if item["tag"] == "button"]
-    assert [button["text"]["content"] for button in buttons] == ["只群聊", "只单聊"]
+    assert [button["text"]["content"] for button in buttons] == ["只群聊", "只单聊", "不读消息"]
     value = buttons[0]["behaviors"][0]["value"]
     ctx = SimpleNamespace(cipher=CIPHER, log=SimpleNamespace(warning=lambda *a, **k: None))
 

@@ -1,8 +1,11 @@
-"""个人助理授权的消息范围：全部会话、只群聊、只单聊，由所有者自己选。
+"""个人助理授权的消息范围：全部会话、只群聊、只单聊、不读消息，由所有者自己选。
 
 飞书以本人身份读消息时，除了基础的读消息权限，还要按会话类型各开一项补充权限；只群聊就不
 申请单聊那一项，只单聊反之，另一类会话飞书自己就不给读（见 `feishu_personal.permissions`）。
 平台再按会话类型拦一道（`chat_guard`）。
+
+不读消息（`none`）：消息与群的权限一项都不申请，助理读不了也发不了飞书消息，平台不盯消息；
+日程、邮件、文档、审批等不受影响。开通时可以直接选它，之后再改成别的范围就是开启消息。
 
 改范围要重新授权：旧令牌当场作废，新的授权链接发到所有者与助理的私聊（「我的助理」页上也
 给出），盯消息替他查授权结果，完成之前助理读不了飞书。
@@ -15,6 +18,7 @@ from typing import Any, cast
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import settings as assistant_settings
+from coreman.core.assistants import watch
 from coreman.core.bus import outbox
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, FeishuPersonalGrant, Task
@@ -24,11 +28,13 @@ from coreman.core.feishu_personal.errors import PersonalError
 from coreman.core.feishu_personal.policy import Scope
 
 RANGES = permissions.MESSAGE_RANGES
-TITLES = {"all": "全部会话", "group": "只群聊", "p2p": "只单聊"}
+TITLES = {"all": "全部会话", "group": "只群聊", "p2p": "只单聊", "none": "不读消息"}
 HINTS = {
     "all": "单聊和群聊的消息都能读。",
     "group": "只读群聊；单聊的消息飞书不会给助理读，平台也不碰单聊（含给人发单聊消息）。",
     "p2p": "只读单聊；群聊的消息飞书不会给助理读，平台也不碰群聊。",
+    "none": "不申请任何消息权限：助理读不了、也发不了你的飞书消息，平台不盯消息；"
+    "日程、邮件、文档、审批等照常可用。",
 }
 
 
@@ -85,6 +91,9 @@ async def change(
         None,
     )
     begun = await personal.change_message_range(session, cipher, scope, message_range)
+    if message_range == permissions.NO_MESSAGES:
+        # 攒下还没交回的消息不再交回；之后再授权消息时从那一刻起盯，不补这段时间的历史。
+        await watch.forget(session, bot.id)
     url = str(begun["authorization_url"])
     if not send:
         return url

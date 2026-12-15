@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import (
+    compiling,
     dispatch_prompt,
     followup_prompt,
     handover_prompt,
@@ -30,6 +31,7 @@ from coreman.core.chat.commands import command_text, normalize
 from coreman.core.db.models import FeishuPersonalGrant, RuntimeNode
 from coreman.core.feishu_docs import resume
 from coreman.core.feishu_personal import policy, service
+from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.relay.models import backend_of
 from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
@@ -57,6 +59,19 @@ def owner_data_rules(source: str) -> tuple[str, str]:
         "过程文件放临时目录，用完即删。没有本人的明确要求时，不要写入共享记忆、共享文件或技能目录，"
         "也不要转交给其他人或机器人。",
     )
+
+
+# 个人助理的所有者没授权消息时写进本轮块的话（规则段每轮逐字不变，状态只能写在这里）。
+NO_MESSAGES_NOTE = (
+    "- 本人飞书：{who}已授权（授权范围：全部权限，不含消息）。所有者没有授权消息：你读不了、"
+    "也发不了他的飞书消息，工具清单里没有消息与群的工具，平台也不盯消息、不会交回别人发来的消息；"
+    "日程、邮件（含发邮件）、文档、审批等照常可用。他想让你看消息或代发消息时，请他发"
+    "「授权范围」开启，不要换别的办法去读。"
+)
+# 所有者没授权消息时，平台派的每日整理那一轮不带飞书工具（`compiling.offline`）。
+OFFLINE_NOTE = (
+    "- 本人飞书：这一轮是平台派的每日整理，没有飞书工具；只用知识库与待跟进的工具，不要尝试读飞书。"
+)
 
 
 DATA_RULES = "\n".join(
@@ -224,6 +239,8 @@ def feishu_guidance(
         assert row is not None
         level = LEVEL_TITLES.get(row.authorization_level, row.authorization_level)
         who = "本次定时任务以创建者本人的身份运行，" if scheduled else ""
+        if row.message_range == NO_MESSAGES:
+            return rules, NO_MESSAGES_NOTE.format(who=who)
         return rules, f"- 本人飞书：{who}已授权（授权范围：{level}）。"
     if (
         row is not None
@@ -268,6 +285,8 @@ async def configure(
         # 子任务轮次：没有审批、交回、设置与派子任务的规则，换成「你现在是子任务」。
         rules += workspace_prompt.WORKSPACE_RULES + notes_prompt.RULES
         rules += followup_prompt.FOLLOWUP_RULES + jobs_prompt.SUBTASK_RULES
+        if await compiling.offline(session, scope.bot, ctx.task, row):
+            note = OFFLINE_NOTE
     elif is_assistant(scope.bot):
         # 个人助理：写类工具改为提交审批，工作目录不放个人信息，个人内容进知识库，跨天的事记待跟进，
         # 交回事项怎么处理，工作时段与关注的会话怎么改，怎么用子任务、怎么调度公共员工；规则都写进

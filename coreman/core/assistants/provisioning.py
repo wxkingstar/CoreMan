@@ -1,5 +1,5 @@
-"""开通个人助理：私聊助理应用 → 开通卡片 → 本人点「开通」→ 建记录与密钥、选节点、建目录 → 飞书授权
-→ 授权完成才可用。
+"""开通个人助理：私聊助理应用 → 开通卡片 → 本人选一种开通（不授权消息 / 含消息）→ 建记录与密钥、
+选节点、建目录 → 飞书授权 → 授权完成才可用。
 
 入口两处，都在网关的应答窗口里、只写库：
 - `request_offer`：没有助理的人私聊（或打开与应用的私聊）时，登记一条「要发开通卡片」的流程；
@@ -62,6 +62,9 @@ QUIET = {"ineligible": timedelta(hours=24), "failed": timedelta(minutes=10)}
 # 授权链接最多发这么多次（每次十来分钟有效）还没完成，就放弃这次开通。
 GRANT_ROUNDS = 3
 GRANT_LEVEL = "all"
+# 开通卡片上两个按钮的动作名 → 授权的消息范围。「不授权消息」用另一个动作名：滚动升级期间还在跑
+# 的旧进程只认 `provision`，点到它那里会被当成卡片过期，而不是被当成含消息开通。
+OFFER_ACTIONS = {"provision_no_messages": "none", "provision": "all"}
 # 数据密钥销毁之后多久才能再开通：各进程的密钥缓存都过期，再留一点余量。
 KEY_COOLING = timedelta(seconds=keys.KEY_TTL_SECONDS + 15)
 GRANT_POLL = timedelta(seconds=5)
@@ -90,18 +93,37 @@ def approval_system(*, markdown: bool = False, link: bool = True) -> str:
     return f"[{name}]({url})" if markdown else f"{name}（{url}）"
 
 
+def _offer_button(token: str, action: str, title: str, kind: str) -> dict[str, Any]:
+    return {
+        "tag": "button",
+        "type": kind,
+        "width": "fill",
+        "text": {"tag": "plain_text", "content": title},
+        "behaviors": [{"type": "callback", "value": {"assistant": action, "token": token}}],
+    }
+
+
 def offer_card(token: str) -> dict[str, Any]:
-    """开通卡片：说清楚它是什么、数据放在哪、要先做什么；按钮的值只有一个随机令牌。"""
+    """开通卡片：说清楚它是什么、数据放在哪、要先做什么，由本人选要不要授权消息。
+
+    两个按钮的值都只有动作名与同一个随机令牌；选了哪一种由动作名决定（`OFFER_ACTIONS`）。
+    """
     name = approval_system(link=False)
     text = (
-        "这是你的个人助理：以你的飞书身份帮你看消息、起草回复、处理文档与审批。\n"
+        "这是你的个人助理：以你的飞书身份帮你处理日程、邮件、文档与审批；"
+        "你愿意的话，还可以让它看你的飞书消息、起草回复。\n"
         "- 只在这个私聊里工作，对话与个人数据加密保存，只有你本人看得到。\n"
-        "- 对外有影响的操作（发消息、改文档、处理审批……）都先提交审批，"
+        "- 对外有影响的操作（发邮件、发消息、改文档、处理审批……）都先提交审批，"
         f"由你本人在{approval_system(markdown=True)}里批准后才执行；审批单正文保存在{name}里。\n"
         "- 助理可能把完成任务必需的问题交给其他 AI 员工；"
         "那部分内容按与该员工私聊同样的方式保存，不在上面说的加密保存之列。\n"
         f"- 开通前请先登录一次{name}，否则第一次提交审批时会提示没有账号。\n"
-        "- 开通后还要授权一次飞书；随时发「停用助理」可以停用，停用后个人数据不可恢复。"
+        "- 开通后还要授权一次飞书；随时发「停用助理」可以停用，停用后个人数据不可恢复。\n\n"
+        "**要不要让它看你的飞书消息，选一种开通：**\n"
+        "- **不授权消息**：不申请任何消息权限，助理读不了、也发不了你的飞书消息；"
+        "你在这里交代了事情，它才会去读你的日程、邮件、文档。\n"
+        "- **含消息**：助理还会持续看别人发给你的消息，把要你处理的交回这里，并替你起草回复。\n"
+        "选了之后随时可以改：在这里发「授权范围」。"
     )
     return {
         "schema": "2.0",
@@ -112,14 +134,8 @@ def offer_card(token: str) -> dict[str, Any]:
         "body": {
             "elements": [
                 {"tag": "markdown", "content": text},
-                {
-                    "tag": "button",
-                    "type": "primary",
-                    "text": {"tag": "plain_text", "content": "开通"},
-                    "behaviors": [
-                        {"type": "callback", "value": {"assistant": "provision", "token": token}}
-                    ],
-                },
+                _offer_button(token, "provision_no_messages", "开通（不授权消息）", "primary"),
+                _offer_button(token, "provision", "开通（含消息）", "default"),
             ]
         },
     }
@@ -144,7 +160,12 @@ def accepted_card() -> dict[str, Any]:
     }
 
 
-def grant_card(url: str) -> dict[str, Any]:
+def grant_card(url: str, message_range: str = "all") -> dict[str, Any]:
+    uses = (
+        "日程、邮件、文档、审批等；这次不申请任何消息权限。对外的操作执行之前都要你批准"
+        if message_range == "none"
+        else "读消息与文档、起草；发出去之前都要你批准"
+    )
     return {
         "schema": "2.0",
         "header": {"template": "turquoise", "title": {"tag": "plain_text", "content": "飞书授权"}},
@@ -153,8 +174,8 @@ def grant_card(url: str) -> dict[str, Any]:
                 {
                     "tag": "markdown",
                     "content": (
-                        "最后一步：授权助理以你的身份使用飞书（读消息与文档、起草；"
-                        "发出去之前都要你批准）。授权完成后我会在这里告诉你。\n"
+                        f"最后一步：授权助理以你的身份使用飞书（{uses}）。"
+                        "授权完成后我会在这里告诉你。\n"
                         f"{personal.RETENTION_NOTICE}"
                     ),
                 },
@@ -178,13 +199,19 @@ def granted_card() -> dict[str, Any]:
     }
 
 
-def welcome_text() -> str:
+def welcome_text(message_range: str = "all") -> str:
     name = approval_system(link=False)
+    questions = (
+        "接下来我会问你两个小问题（都可以跳过）。你没有授权消息，我不会看你的飞书消息；"
+        "想让我也帮你看消息时，发「授权范围」开启。\n"
+        if message_range == "none"
+        else "接下来我会问你几个小问题（都可以跳过），问完才开始看你的飞书消息。\n"
+    )
     return (
         "个人助理开通好了，直接在这里说要做的事就行。\n"
         f"对外有影响的操作会先提交审批，在{approval_system()}里批准后才执行。"
         f"要是提示你在{name}里还没有账号，先登录一次{name}再让我重试。\n"
-        "接下来我会问你几个小问题（都可以跳过），问完才开始看你的飞书消息。\n"
+        f"{questions}"
         "发「停用助理」可以随时停用。"
     )
 
@@ -272,8 +299,9 @@ async def accept_offer(
         return "provision_expired"
     if row.step != "offered":
         return "provision_started"
+    message_range = OFFER_ACTIONS.get(str(value.get("assistant") or ""))
     if not (
-        value.get("assistant") == "provision"
+        message_range is not None
         and isinstance(token, str)
         and row.offer_hash is not None
         and hmac.compare_digest(row.offer_hash, token_hash(token))
@@ -288,6 +316,7 @@ async def accept_offer(
     ):
         return "provision_expired"
     row.offer_hash, row.open_id, row.tenant_key = None, open_id, tenant_key
+    row.message_range = message_range
     advance(row, "create")
     return "provision_started"
 
@@ -498,11 +527,14 @@ async def _app_id(session: AsyncSession, row: AssistantLifecycle) -> str:
 async def step_start_grant(
     session: AsyncSession, cipher: Cipher, row: AssistantLifecycle, messenger: lifecycle.Messenger
 ) -> list[str]:
-    """发起飞书个人授权（全部权限、带离线访问），把授权卡片私信给本人。"""
+    """发起飞书个人授权（全部权限、带离线访问，消息范围按本人在开通卡片上选的），把授权卡片
+    私信给本人。"""
     bot = await _bot(session, row)
     scope = _grant_scope(bot, row, await _app_id(session, row))
     try:
-        begun = await personal.begin_in_flow(session, cipher, scope, GRANT_LEVEL)
+        begun = await personal.begin_in_flow(
+            session, cipher, scope, GRANT_LEVEL, message_range=row.message_range
+        )
     except personal.PersonalError as exc:
         if exc.code in _TRANSIENT:
             raise StepRetry(exc.code) from None
@@ -513,7 +545,7 @@ async def step_start_grant(
         session,
         row.platform_app_id,
         row.platform_user_id,
-        grant_card(begun["authorization_url"]),
+        grant_card(begun["authorization_url"], row.message_range),
         key=f"assistant-grant:{row.id}:{row.issued}",
     )
     grant = await session.get(FeishuPersonalGrant, (bot.id, row.owner_id))
@@ -567,7 +599,7 @@ async def step_await_grant(
             chat_id=row.offer_chat_id or "",
         )
         # 冷启动不挡开通：这里只登记（同一个事务），之后由看护进程的另一条循环推进；记录现在
-        # 就是 active，所有者可以照常在私聊里让它办事。盯消息要等冷启动做完。
+        # 就是 active，所有者可以照常在私聊里让它办事。盯消息要等冷启动做完（没授权消息的不盯）。
         await cold_start.begin(session, bot.id, now)
         if row.offer_message_id:
             await messenger.update_card(
@@ -575,7 +607,7 @@ async def step_await_grant(
             )
         bot.assistant_state = "active"
         finish(row, "done")
-        return [welcome_text()]
+        return [welcome_text(row.message_range)]
     if (
         grant is not None
         and grant.status == "pending"

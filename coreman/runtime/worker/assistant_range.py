@@ -1,4 +1,4 @@
-"""所有者在私聊里改授权的消息范围：发「授权范围」→ 三选一的卡片 → 点一个 → 原地换成授权链接。
+"""所有者在私聊里改授权的消息范围：发「授权范围」→ 选范围的卡片 → 点一个 → 原地换成授权链接。
 
 文字命令在入站阶段认出发言人后截下（不经模型）。回调先过 `CardActionHandler` 的核对（卡片确实
 由这条记录发到这个会话），这里再核对：记录是启用中的个人助理、点的人就是所有者、令牌是平台签的
@@ -32,7 +32,8 @@ EXPIRED = "这张卡片已过期；要改的话再发一次「授权范围」。
 FAILED = "没能发起重新授权，请稍后再试，或到「我的助理」页修改。"
 INTRO = (
     "选择助理能读哪些会话。飞书只能按「单聊 / 群聊」细分：选了只群聊，单聊的消息飞书本身就不给"
-    "助理读，反之亦然。具体某个群、某个人不托管，请发「托管设置」。\n"
+    "助理读，反之亦然。选「不读消息」就不申请任何消息权限，助理读不了也发不了消息、平台不盯"
+    "消息。具体某个群、某个人不托管，请发「托管设置」。\n"
     "**改了要重新授权**：原来的授权当场作废，授权完成之前助理读不了你的飞书。"
 )
 
@@ -105,7 +106,7 @@ async def intercept(
     chat_id: str,
     text: str,
 ) -> bool:
-    """个人助理私聊里发了「授权范围」：所有者收到三选一的卡片，别人的就此结束；返回真。"""
+    """个人助理私聊里发了「授权范围」：所有者收到选范围的卡片，别人的就此结束；返回真。"""
     if text.strip() not in COMMANDS:
         return False
     owner = speaker.user_id is not None and speaker.user_id == bot.owner_id
@@ -148,7 +149,7 @@ async def _update(
 async def handle(
     session: AsyncSession, ctx: TaskContext, bot: Bot, inbound: InboundEvent, action: dict[str, Any]
 ) -> str:
-    """三选一卡片的回调；调用方（`CardActionHandler`）已核对卡片由这条记录发到这个会话。"""
+    """选范围卡片的回调；调用方（`CardActionHandler`）已核对卡片由这条记录发到这个会话。"""
     if not is_assistant(bot) or bot.assistant_state != "active":
         return "ignored"
     try:
