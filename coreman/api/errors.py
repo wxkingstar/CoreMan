@@ -13,6 +13,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from coreman.api import request_id
 from coreman.core.errors import VERSION_CONFLICT as VERSION_CONFLICT
 from coreman.core.errors import ApiError as ApiError
 from coreman.core.errors import forbidden as forbidden
@@ -80,4 +81,10 @@ def install_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(Exception)
     async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
         log.exception("unhandled_error", error=f"{type(exc).__name__}: {exc}")
-        return JSONResponse(status_code=500, content=_payload(500, "服务内部错误"))
+        # 这个应答由最外层的错误中间件发出，不经过请求标识中间件，标识头在这里补上。
+        current = request_id.current()
+        return JSONResponse(
+            status_code=500,
+            content=_payload(500, "服务内部错误"),
+            headers={request_id.HEADER: current} if current else None,
+        )

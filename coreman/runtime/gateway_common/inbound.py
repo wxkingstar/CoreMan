@@ -51,6 +51,28 @@ async def enqueue_inbound(
 
     调用方负责提交；提交之后 `tasks_queued` / `outbox_added` 通知才会发出。
     """
+    task = await _ingest(session, bot, message, lease_generation=lease_generation)
+    if task is not None:
+        # 排障时从平台消息 id 找到入站事件和任务号靠这一行：各平台网关都走这里，只打这一次。
+        # 只记 id，不记消息内容和发送人。打在调用方提交之前。
+        log.info(
+            "inbound_enqueued",
+            bot_id=str(bot.id),
+            bot_key=bot.bot_key,
+            platform=message.platform,
+            platform_msg_id=message.message_id,
+            inbound_event_id=task.inbound_event_id,
+            task_id=task.id,
+            kind=task.kind,
+            chat_type=message.chat_type,
+        )
+    return task
+
+
+async def _ingest(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, *, lease_generation: int
+) -> Task | None:
+    """`enqueue_inbound` 的落库与分流；建了任务就返回它。"""
     payload = message.model_dump(mode="json")
     stored = await sealed.seal_values(
         session,

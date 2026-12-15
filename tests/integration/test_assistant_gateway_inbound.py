@@ -9,6 +9,7 @@ from datetime import UTC, datetime
 import httpx
 import pytest
 from sqlalchemy import select
+from structlog.testing import capture_logs
 
 from coreman.core.assistants import keys, sealed
 from coreman.core.assistants.records import new_assistant_bot
@@ -181,6 +182,37 @@ async def test_inbound_content_is_sealed_in_the_database(db_session, db_engine):
     # 经会话取整行读到的是明文：worker 照常拿到消息正文。
     task = await db_session.scalar(select(Task).where(Task.bot_id == bots[zhang.id].id))
     assert TEXT in json.dumps(task.payload, ensure_ascii=False)
+
+
+async def test_enqueue_log_links_message_event_and_task_by_id_only(db_session, db_engine):
+    """入队成功记一条日志，把平台消息 id、入站事件 id、任务号对上（排障时从消息找到任务）；
+    重推不再记。字段只有这些 id：不带消息内容，也不带发送人。"""
+    app, zhang, _, _, bots = await _seed(db_session)
+    inbound, http, _ = _inbound(db_engine, app, [])
+    try:
+        with capture_logs() as logs:
+            assert await inbound.accept(message("u_zhang", "om1")) is None
+            assert await inbound.accept(message("u_zhang", "om1")) is None  # 平台重推
+    finally:
+        await inbound.aclose()
+        await http.aclose()
+    bot = bots[zhang.id]
+    task = await db_session.scalar(select(Task).where(Task.bot_id == bot.id))
+    assert [e for e in logs if e["event"] == "inbound_enqueued"] == [
+        {
+            "event": "inbound_enqueued",
+            "log_level": "info",
+            "bot_id": str(bot.id),
+            "bot_key": bot.bot_key,
+            "platform": "feishu",
+            "platform_msg_id": "om1",
+            "inbound_event_id": task.inbound_event_id,
+            "task_id": task.id,
+            "kind": "chat",
+            "chat_type": "single",
+        }
+    ]
+    assert TEXT not in str(logs)
 
 
 async def test_senders_without_an_assistant_only_reach_the_hook(db_session, db_engine):
