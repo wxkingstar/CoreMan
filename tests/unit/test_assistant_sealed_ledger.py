@@ -227,6 +227,8 @@ COLUMN_REFERENCES = {
     "coreman/runtime/worker/stream_stop.py": 2,
     "coreman/runtime/worker/card_actions.py": 2,  # 明文键与 card.task_id 的明文镜像
     "coreman/runtime/worker/chat/feishu_quote.py": 4,  # 两处取值后 open_value，两处明文键过滤
+    # 等确认的消息到期收卡：只取下划线开头的明文键（消息编号），按 card.task_id 的明文镜像筛
+    "coreman/runtime/worker/chat/queued_batch.py": 2,
     "coreman/runtime/worker/choice_flow.py": 1,  # card.task_id 的明文镜像
 }
 # 文件 → 提到内容列的裸 SQL 条数。

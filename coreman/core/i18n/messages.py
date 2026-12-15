@@ -357,6 +357,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_late_desc": "不用再选了。",
         "busy_gone_title": "这条已经取消了",
         "busy_gone_desc": "需要的话请重新发送。",
+        "busy_stale_expired": "排队的消息等了太久没有处理，已经取消；还需要的话请重新发送。",
         "worker_lost": "任务执行进程异常中断，请重试。",
         "task_crashed": (
             "抱歉，平台处理这次请求时出了错，没有完成。"
@@ -894,6 +895,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "busy_late_desc": "選び直す必要はありません。",
         "busy_gone_title": "このメッセージは取り消されました",
         "busy_gone_desc": "必要な場合はもう一度送ってください。",
+        "busy_stale_expired": (
+            "順番待ちのメッセージは長時間処理されなかったため、取り消しました。"
+            "必要な場合はもう一度送ってください。"
+        ),
         "worker_lost": "タスクの実行プロセスが異常終了しました。再試行してください。",
         "task_crashed": (
             "申し訳ありません。プラットフォーム側でこのリクエストの処理中にエラーが発生し、"

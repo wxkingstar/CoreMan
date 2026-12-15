@@ -5,13 +5,14 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
 from coreman.core.chat import busy_choice
 from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.feishu_docs import resume
+from coreman.core.i18n.messages import msg
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import enqueue_inbound
 from coreman.runtime.worker.card_actions import CardActionHandler
@@ -269,6 +270,122 @@ async def test_unanswered_hold_expires(db_engine: AsyncEngine, db_session: Async
     row = await _row(db_session, head)
     assert (row.status, row.error_code) == ("cancelled", "stale_expired")
     assert relay.requests == []
+
+
+async def _expire(
+    engine: AsyncEngine, session: AsyncSession, head: Task, relay: FakeRelay, *, times: int = 1
+) -> list[OutboxItem]:
+    """等确认的那条到期又被认领，收尾跑 `times` 遍；返回收尾新排的出站项。"""
+    before = await session.scalar(select(func.max(OutboxItem.id))) or 0
+    await session.execute(
+        update(Task).where(Task.id == head.id).values(run_after=datetime.now(UTC))
+    )
+    await session.commit()
+    claimed = await _claim(session)
+    assert claimed and claimed.id == head.id
+    for _ in range(times):
+        await run(engine, claimed, relay)
+    row = await _row(session, head)
+    assert (row.status, row.error_code) == ("cancelled", "stale_expired")
+    return list(
+        await session.scalars(
+            select(OutboxItem).where(OutboxItem.id > before).order_by(OutboxItem.id)
+        )
+    )
+
+
+async def test_an_expired_hold_tells_the_sender_in_the_chat(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """到期作废不能悄悄取消：往原会话回一句已经取消、还要的话重新发。"""
+    bot, _r, _c = await seed_bot(db_session)
+    head, _third, relay = await _held(db_engine, db_session, bot)
+
+    added = await _expire(db_engine, db_session, head, relay)
+
+    # 企微的卡只能在点击的回调里改：到期时只发这一句，不排改卡。
+    assert [(i.kind, i.dedupe_key, i.target, i.payload) for i in added] == [
+        (
+            "send",
+            f"{head.id}:send:stale_expired",
+            {"chat_id": "group"},
+            {"markdown": msg("busy_stale_expired")},
+        )
+    ]
+
+
+async def test_an_expired_hold_on_feishu_quotes_the_message_and_closes_its_cards(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """飞书上引用原消息回这一句；问过这条消息的卡换成「已经取消」，不留能点的按钮。"""
+    bot, _r, _c = await seed_bot(db_session)
+    bot.platform = "feishu"
+    await db_session.commit()
+    head, _third, relay = await _held(db_engine, db_session, bot)
+    # 飞书只能改已经发出去的卡：模拟网关发送成功，回填平台消息 id。
+    cards = list(
+        await db_session.scalars(
+            select(OutboxItem).where(OutboxItem.kind == "send").order_by(OutboxItem.id)
+        )
+    )
+    # 两张都指着这条消息：刚排队时的「上一条还在处理」和等太久之后的「还要处理吗」。
+    assert [c.dedupe_key for c in cards] == [
+        f"inbound:{head.inbound_event_id}:busy",
+        f"task:{head.id}:stale_hold:1",
+    ]
+    for card, mid in zip(cards, ("om-offer", "om-stale"), strict=True):
+        card.status = "sent"
+        card.payload = {**card.payload, "_feishu_message_id": mid}
+    await db_session.commit()
+
+    notice, *closed = await _expire(db_engine, db_session, head, relay)
+
+    asked = head.payload["message"]["message_id"]
+    assert (notice.kind, notice.target) == ("send", {"chat_id": "group", "message_id": asked})
+    assert notice.payload == {"text": msg("busy_stale_expired"), "_reply": True}
+    card_id = busy_choice.card_task_id(head.id)
+    assert [(i.kind, i.target) for i in closed] == [
+        ("card_update", {"message_id": mid, "chat_id": "group", "task_id": card_id})
+        for mid in ("om-offer", "om-stale")
+    ]
+    # 和到期之后再去点这张卡换上的是同一张。
+    gone = busy_choice.result_card(
+        "feishu", card_id, title=msg("busy_gone_title"), desc=msg("busy_gone_desc")
+    )
+    assert [i.payload for i in closed] == [{"card": gone}, {"card": gone}]
+
+
+async def test_an_expired_hold_is_told_only_once(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """同一条的到期收尾重复执行，告知和改卡都不发第二遍。"""
+    bot, _r, _c = await seed_bot(db_session)
+    bot.platform = "feishu"
+    await db_session.commit()
+    head, _third, relay = await _held(db_engine, db_session, bot)
+    card = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"task:{head.id}:stale_hold:%"))
+    )
+    card.status = "sent"
+    card.payload = {**card.payload, "_feishu_message_id": "om-stale"}
+    await db_session.commit()
+
+    added = await _expire(db_engine, db_session, head, relay, times=2)
+
+    assert [i.kind for i in added] == ["send", "card_update"]
+
+
+async def test_an_expired_platform_turn_stays_silent(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """平台安排的一轮（载荷带 origin）没有人在等这一句。"""
+    bot, _r, _c = await seed_bot(db_session)
+    head, _third, relay = await _held(db_engine, db_session, bot)
+    row = await _row(db_session, head)
+    row.payload = {**row.payload, "origin": "observe"}
+    await db_session.commit()
+
+    assert await _expire(db_engine, db_session, head, relay) == []
 
 
 async def test_a_hold_does_not_block_other_people(

@@ -231,11 +231,12 @@ class ChatTaskHandler(
             # 话题选择卡片到期没人选：按独立开启新会话处理，照常做这条。
             await self._expire_topic_hold(ctx)
         if ctx.task.payload.get("stale_hold"):
-            # 等确认的消息又被认领，只可能是到期了还没人回：不做了。
+            # 等确认的消息又被认领，只可能是到期了还没人回：不做了，告诉发消息的人一句。
             async with ctx.session_factory() as session:
                 await tasks.finish(
                     session, ctx.task.id, status="cancelled", error_code="stale_expired"
                 )
+                await queued_batch.tell_expired(session, ctx)
                 await session.commit()
             return None
         async with ctx.session_factory() as session:
