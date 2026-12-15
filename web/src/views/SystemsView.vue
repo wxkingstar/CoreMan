@@ -141,7 +141,7 @@ async function save() {
   finally { busy.value = false }
 }
 async function remove(row: BusinessSystem) {
-  try { await ElMessageBox.confirm(t('common.confirmDelete')); await systems.remove(row); await load() }
+  try { await ElMessageBox.confirm(t('infra.systemDeleteConfirm', { name: row.name }), t('common.delete'), { type: 'warning' }); await systems.remove(row); await load() }
   catch (e) { if (e !== 'cancel' && e !== 'close') fail(e) }
 }
 onMounted(load)

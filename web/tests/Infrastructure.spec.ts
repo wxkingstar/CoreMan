@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
@@ -89,6 +89,20 @@ describe('Infrastructure management', () => {
     vm.form.name = 'Renamed'
     await vm.save(); await flushPromises()
     expect(systems.update).toHaveBeenCalledWith(external, expect.objectContaining({ name: 'Renamed', token_provider: 'removed', token_audience: 'erp-api', access_test_url: 'https://erp.example/api/me' }))
+    wrapper.unmount()
+  })
+  it('names the system in the delete confirmation and deletes only after it is confirmed', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = mount(SystemsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    const remove = () => wrapper.findAll('button').find(button => button.text() === i18n.global.t('common.delete'))!.trigger('click')
+    await remove(); await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「ERP」')
+    expect(systems.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await remove(); await flushPromises()
+    expect(systems.remove).toHaveBeenCalledWith(erp)
+    confirm.mockRestore()
     wrapper.unmount()
   })
   it('shows the integration spec next to the OpenAPI URL and copies its public link', async () => {

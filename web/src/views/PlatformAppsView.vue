@@ -120,7 +120,7 @@ async function runSync(a: PlatformAppOut) {
 
 async function deleteApp(a: PlatformAppOut) {
   try {
-    await ElMessageBox.confirm(t('apps.deleteConfirm'), t('common.delete'), {
+    await ElMessageBox.confirm(t('apps.deleteConfirm', { name: a.name }), t('common.delete'), {
       type: 'warning',
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),

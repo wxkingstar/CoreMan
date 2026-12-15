@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus, { ElMessage } from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -98,6 +98,22 @@ describe('PlatformAppsView', () => {
     await flushPromises()
     expect(platformApps.create).toHaveBeenCalledTimes(1)
     expect(vm.saving).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('names the app in the delete confirmation and deletes only after it is confirmed', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = mount(PlatformAppsView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="delete-p1"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「通讯录」')
+    expect(platformApps.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="delete-p1"]').trigger('click')
+    await flushPromises()
+    expect(platformApps.remove).toHaveBeenCalledWith('p1')
+    confirm.mockRestore()
     wrapper.unmount()
   })
 })

@@ -72,7 +72,7 @@ function onDefault(row: CatalogOut) {
 
 async function remove(row: CatalogOut) {
   try {
-    await ElMessageBox.confirm(t('catalog.deleteConfirm'), t('common.delete'), {
+    await ElMessageBox.confirm(t('catalog.deleteConfirm', { name: row.model }), t('common.delete'), {
       type: 'warning',
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),

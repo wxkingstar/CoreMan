@@ -108,7 +108,7 @@ async function saveTeam() {
 
 async function askDelete(team: TeamOut) {
   try {
-    await ElMessageBox.confirm(t('teams.deleteConfirm'), t('common.delete'), {
+    await ElMessageBox.confirm(t('teams.deleteConfirm', { name: team.name_zh }), t('common.delete'), {
       type: 'warning',
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),
