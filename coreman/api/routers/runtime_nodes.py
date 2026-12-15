@@ -42,6 +42,7 @@ from coreman.core.db.models import (
     Team,
     User,
 )
+from coreman.core.i18n.messages import msg
 from coreman.core.relay import accounts
 from coreman.core.relay.models import Backend
 from coreman.core.runtime_nodes.common import (
@@ -543,6 +544,19 @@ async def _owner_viewable(session: AsyncSession, node_id: uuid.UUID, provider: s
     return isinstance(capability, dict) and capability.get("owner_session_view_v1") is True
 
 
+class _SessionDenied(ApiError):
+    """已登录，但这份会话记录不归他看：不是本人的私聊，他也不是管理角色。
+
+    状态码、业务码、文案都与 `forbidden()` 相同，接口照旧回那条统一的 403；单独一个类型只为
+    让查看页认出它，换成一页说明（见 `_error_page`）。会话是群聊、是别人的私聊、根本不存在
+    都走这里，对外不能看出是哪一种。
+    """
+
+    def __init__(self) -> None:
+        plain = forbidden()
+        super().__init__(plain.status_code, plain.code, plain.message)
+
+
 async def _authorize_session_content(
     session: AsyncSession,
     request: Request,
@@ -618,7 +632,7 @@ async def _authorize_session_content(
             raise ApiError(
                 403, 403, "链接已失效或不属于当前登录账号，请打开聊天里最新一条回复的链接"
             )
-        raise forbidden()
+        raise _SessionDenied()
     if not rows or any(
         (platform == "feishu" and chat_type == "single") or private
         for platform, chat_type, _, private, _, _ in rows
@@ -635,15 +649,19 @@ def _renewed(result: Response, renewal: Response) -> Response:
 
 
 def _error_page(exc: ApiError) -> HTMLResponse:
-    """查看页是浏览器直接打开的，错误也回一页能读的文字，而不是 JSON。"""
+    """查看页是浏览器直接打开的，错误也回一页能读的文字，而不是 JSON。
+
+    群聊回复里的链接全群可见，普通成员（含提问人）点开时不只回一句「没有权限」，而是说明谁能看。
+    """
     from html import escape
 
+    message = msg("session_view_denied") if isinstance(exc, _SessionDenied) else exc.message
     body = (
         '<!doctype html><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         "<title>CoreMan</title>"
         '<p style="font:16px/1.6 system-ui,sans-serif;margin:32px 16px">'
-        f"{escape(exc.message)}</p>"
+        f"{escape(message)}</p>"
     )
     return HTMLResponse(body, status_code=exc.status_code, headers=NO_STORE)
 
