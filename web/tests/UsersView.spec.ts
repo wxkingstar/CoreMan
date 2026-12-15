@@ -58,6 +58,40 @@ describe('UsersView', () => {
     wrapper.unmount()
   })
 
+  it('keeps the edit drawer open with what was typed when saving fails', async () => {
+    const auth = useAuthStore()
+    auth.user = { id: 'me', login_name: 'admin', display_name: 'A', role: 'platform_admin', locale: 'zh' } as never
+    // 和真实接口一样，每次取列表拿到的都是新对象：第一次是打开页面，第二次是保存失败后的重新取。
+    const page = () => ({ items: [{ ...mockUser, position: null }], total: 1, page: 1, per_page: 50 }) as never
+    vi.mocked(users.list).mockResolvedValueOnce(page()).mockResolvedValueOnce(page())
+    vi.mocked(users.patch).mockRejectedValueOnce(new Error('network down'))
+    const wrapper = mount(UsersView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.get('[data-test="edit-u1"]').trigger('click')
+    await flushPromises()
+    const input = document.querySelector<HTMLInputElement>('[data-test="edit-position"] input')!
+    input.value = '测试负责人'
+    input.dispatchEvent(new Event('input'))
+    await flushPromises()
+    const save = document.querySelector<HTMLButtonElement>('[data-test="save-edit"]')!
+    const drawerOpen = () => save.closest('.el-drawer')!.classList.contains('open')
+    save.click()
+    await flushPromises()
+    // 失败：抽屉还开着，填的职位还在。
+    expect(drawerOpen()).toBe(true)
+    expect(input.value).toBe('测试负责人')
+    // 直接再点保存：这次成功才关。
+    save.click()
+    await flushPromises()
+    expect(vi.mocked(users.patch).mock.lastCall).toEqual(['u1', { position: '测试负责人' }])
+    expect(drawerOpen()).toBe(false)
+    // 再存的那一次改到的是列表里现在这一行：重新打开能看到刚存的职位。
+    await wrapper.get('[data-test="edit-u1"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector<HTMLInputElement>('[data-test="edit-position"] input')!.value).toBe('测试负责人')
+    wrapper.unmount()
+  })
+
   it('hides the status control from team_lead', async () => {
     const auth = useAuthStore()
     auth.user = { id: 'me', login_name: 'lead', display_name: 'L', role: 'team_lead', team_id: 't1', locale: 'zh' } as never
