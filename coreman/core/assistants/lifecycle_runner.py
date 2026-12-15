@@ -28,7 +28,7 @@ from coreman.core.assistants.lifecycle import (
 )
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AssistantLifecycle, Bot, User
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 
 log = get_logger(__name__)
 STEP_SECONDS = 150
@@ -81,7 +81,7 @@ async def _departures(factory: async_sessionmaker[AsyncSession]) -> int:
                     await session.commit()
                     started += 1
         except Exception as exc:  # noqa: BLE001 一位出错不挡别人
-            log.warning("assistant_departure_failed", error=type(exc).__name__)
+            log.warning("assistant_departure_failed", **failure_fields(exc))
     return started
 
 
@@ -141,7 +141,7 @@ async def _push_back(
                 row.next_attempt_at = now + backoff(row.attempts)
                 await session.commit()
     except Exception as exc:  # noqa: BLE001 兜底本身出错也不能让循环停下
-        log.warning("assistant_lifecycle_push_back_failed", error=type(exc).__name__)
+        log.warning("assistant_lifecycle_push_back_failed", **failure_fields(exc))
 
 
 async def _run_one(
@@ -198,7 +198,7 @@ async def _notify(
                     session, app_id, user_id, text, key=f"assistant-notice:{row_id}:{index}"
                 )
         except Exception as exc:  # noqa: BLE001 通知发不出去不影响流程
-            log.warning("assistant_lifecycle_notice_failed", error=type(exc).__name__)
+            log.warning("assistant_lifecycle_notice_failed", **failure_fields(exc))
 
 
 async def tick(
@@ -235,7 +235,7 @@ async def tick(
                     _run_one(factory, cipher, messenger, row_id, now)
                 )
             except Exception as exc:  # noqa: BLE001 一条流程出错不挡别的
-                log.warning("assistant_lifecycle_failed", error=type(exc).__name__)
+                log.warning("assistant_lifecycle_failed", **failure_fields(exc))
                 await _push_back(factory, row_id, type(exc).__name__, now)
                 continue
             counts["assistant_lifecycle_steps"] += 1

@@ -23,7 +23,7 @@ from coreman.core.chat.reachability import private_chat_of
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import FeishuDelivery, OutboxItem
 from coreman.core.i18n.messages import msg
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.runtime.gateway_feishu.child import BotInfo
 from coreman.runtime.gateway_feishu.inbound import normalize_event
@@ -221,7 +221,7 @@ class AssistantInbound:
                     platform_user_id=platform_user_id,
                 )
         except Exception as exc:  # noqa: BLE001 开通登记失败不能挡住应答
-            log.warning("assistant_provision_request_failed", error=type(exc).__name__)
+            log.warning("assistant_provision_request_failed", **failure_fields(exc))
             if event_type == "card.action.trigger":
                 # 不能让默认的「✓」让人以为开通了：提示他再发条消息拿一张新卡片。
                 return "provision_expired"

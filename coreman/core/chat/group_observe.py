@@ -39,7 +39,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import UPGRADE_PLACEHOLDER, mention_names, render
 from coreman.core.wecom.messages import InboundMessage
@@ -485,7 +485,7 @@ async def _fetch_cards(
             # 群里读别人的消息需要应用开通 im:message.group_msg；缺了是 230027，见 docs/feishu.md。
             log.info("group_observe_card_read_failed", code=exc.code)
         except Exception as exc:  # noqa: BLE001 网络、超时和畸形响应统一降级
-            log.info("group_observe_card_read_failed", error=type(exc).__name__)
+            log.info("group_observe_card_read_failed", **failure_fields(exc))
 
     client = FeishuClient(app_id, secret)
     try:

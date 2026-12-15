@@ -57,7 +57,7 @@ from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc, utcnow
 
 __all__ = [
@@ -139,9 +139,9 @@ async def finish_round[T](work: Coroutine[Any, Any, T]) -> T:
         if not job.done():
             job.cancel()
             log.warning("assistant_round_abandoned_on_stop")
-        elif not job.cancelled() and job.exception() is not None:
+        elif not job.cancelled() and (failure := job.exception()) is not None:
             # 取走异常，免得解释器抱怨没人看；这一轮的结局已经由它自己记在库里。
-            log.warning("assistant_round_failed_on_stop", error=type(job.exception()).__name__)
+            log.warning("assistant_round_failed_on_stop", **failure_fields(failure))
         raise
 
 
@@ -771,7 +771,7 @@ async def _visit(
             # 意外出错也先试着提交：这一轮里可能已经刷新过令牌（旧的刷新令牌已经用掉），回滚
             # 会让授权就此作废。会话本身坏了（数据库错误）时提交会再抛，由 `tick` 另开事务
             # 把这一行往后推。
-            log.warning("assistant_watch_failed", bot_id=str(bot_id), error=type(exc).__name__)
+            log.warning("assistant_watch_failed", bot_id=str(bot_id), **failure_fields(exc))
             _failed(row, now, type(exc).__name__, wait=ERROR_BACKOFF_MAX)
             outcome = Outcome("failed")
         row.updated_at = now
@@ -798,7 +798,7 @@ async def _push_back(
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 兜底本身出错也不能让循环停下
-        log.warning("assistant_watch_push_back_failed", error=type(exc).__name__)
+        log.warning("assistant_watch_push_back_failed", **failure_fields(exc))
 
 
 async def _enroll(session: AsyncSession, now: datetime) -> int:
@@ -859,7 +859,7 @@ async def tick(
             try:
                 return await finish_round(_visit(factory, cipher, bot_id, now))
             except Exception as exc:  # noqa: BLE001 一位出错不挡别人；只记类型
-                log.warning("assistant_watch_failed", bot_id=str(bot_id), error=type(exc).__name__)
+                log.warning("assistant_watch_failed", bot_id=str(bot_id), **failure_fields(exc))
                 await _push_back(factory, bot_id, type(exc).__name__, now)
                 return Outcome("failed")
 

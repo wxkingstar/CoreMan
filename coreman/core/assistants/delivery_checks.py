@@ -38,7 +38,7 @@ from coreman.core.db.models import (
 from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc
 
 log = get_logger(__name__)
@@ -641,7 +641,7 @@ async def tick(
             counts = await watch.finish_round(_visit(factory, cipher, bot_id, now))
         except Exception as exc:  # noqa: BLE001 一位助理出错不挡别的
             log.warning(
-                "assistant_delivery_sweep_failed", bot_id=str(bot_id), error=type(exc).__name__
+                "assistant_delivery_sweep_failed", bot_id=str(bot_id), **failure_fields(exc)
             )
             await _push_back(factory, bot_id, now)
             continue

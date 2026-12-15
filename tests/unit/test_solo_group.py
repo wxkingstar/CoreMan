@@ -1,8 +1,10 @@
 """群里真人只有发话人自己：查不到、外部群、多一个人都按普通群；结果按群缓存一小时。"""
 
+import json
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from coreman.core.chat import solo_group
 from coreman.core.platforms.feishu import FeishuError
@@ -70,6 +72,19 @@ async def test_only_the_speaker_and_bots_is_solo():
 )
 async def test_anything_else_counts_as_an_ordinary_group(fake):
     assert await solo_group.solo_with(fake, "oc_1", "u_speaker") is False
+
+
+async def test_an_unexpected_lookup_error_is_logged_with_its_location_not_its_text():
+    """查不到照旧按普通群；日志留异常类型与出错位置（够定位），消息文本可能带平台响应，不留。"""
+    text = "response body 7c1e"
+    fake = FakeClient(chat(), RuntimeError(f"network down: {text}"))
+    with capture_logs() as logs:
+        assert await solo_group.solo_with(fake, "oc_1", "u_speaker") is False
+    (entry,) = [e for e in logs if e["event"] == "solo_group_check_failed"]
+    assert (entry["log_level"], entry["error"]) == ("warning", "RuntimeError")
+    assert entry["exception"].startswith("RuntimeError\n")
+    assert 'solo_group.py", line' in entry["exception"] and "in sole_human" in entry["exception"]
+    assert text not in json.dumps(entry)
 
 
 async def test_no_speaker_id_is_never_solo():

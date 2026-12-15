@@ -46,7 +46,7 @@ from coreman.core.feishu_cards.people import resolve_people
 from coreman.core.feishu_cards.plan import PLAN_BOX_ID, plan_box
 from coreman.core.feishu_cards.stream import StreamUnit, plan, stream_units
 from coreman.core.feishu_cards.thinking import thinking_panel, thinking_preview
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import bounded, sent_text
 from coreman.core.richtext.blocks import has_blocks
@@ -277,7 +277,7 @@ class FeishuTransport:
                 )
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 存档只为日后引用，不能让已发出的消息被当成失败重发
-            log.warning("feishu_sent_record_failed", error=type(exc).__name__)
+            log.warning("feishu_sent_record_failed", **failure_fields(exc))
 
     async def round(self) -> bool:
         """推一轮流卡片、发一批出站；返回 True 表示出站还没发完（调用方别等兜底，接着来）。
@@ -352,7 +352,7 @@ class FeishuTransport:
                     code = exc.code if isinstance(exc, FeishuError) else None
                     if code is None:
                         log.warning(
-                            "feishu_push_failed", task_id=row.task_id, error=type(exc).__name__
+                            "feishu_push_failed", task_id=row.task_id, **failure_fields(exc)
                         )
                     async with self.factory() as session:
                         delivery = await session.get(FeishuDelivery, row.task_id)
@@ -1218,7 +1218,7 @@ class FeishuTransport:
             except LeaseLost:
                 raise
             except Exception as exc:  # noqa: BLE001 一条出站出问题不能卡住后面的出站
-                log.warning("feishu_outbox_failed", item_id=item.id, error=type(exc).__name__)
+                log.warning("feishu_outbox_failed", item_id=item.id, **failure_fields(exc))
                 status = await outbox.mark_failed(session, item.id, type(exc).__name__)
                 if status == "failed" and item.payload.get("_typing_task_id"):
                     await typing(self, int(item.payload["_typing_task_id"]), done=True)

@@ -29,6 +29,7 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import tasks
 from coreman.core.db.models import RelayServer, Task
 from coreman.core.i18n.messages import msg
+from coreman.core.logging import failure_fields
 from coreman.runtime.worker.background import DEFAULT_TIMING, Timing
 from coreman.runtime.worker.chat import queued_batch
 from coreman.runtime.worker.chat.capacity import DEFERRALS_KEY, CapacityStage
@@ -107,7 +108,7 @@ class ChatTaskHandler(
                     await session.commit()
                     ctx.log.info("feishu_app_scopes_offered")
         except Exception as exc:  # noqa: BLE001 只是顺带提醒，失败记一笔就算了
-            ctx.log.warning("feishu_app_scopes_offer_failed", error=type(exc).__name__)
+            ctx.log.warning("feishu_app_scopes_offer_failed", **failure_fields(exc))
 
     async def _resend_live(self, ctx: TaskContext, pre: Prepared, code: str) -> Prepared:
         """驱动拒收后重建请求再发：流与对话记录沿用，还没有任何内容写出去。

@@ -19,7 +19,7 @@ from coreman.core.contacts.sync import ContactSyncService, SyncAborted
 from coreman.core.contacts.types import DirectoryUser
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, FeishuAppRegistration, InboundEvent, User, UserIdentity
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.onboarding import is_completed
 from coreman.core.platforms.feishu import FeishuClient
 from coreman.core.settings_store import SettingsStore
@@ -104,7 +104,7 @@ async def claim_owner(
         log.warning("onboarding_claim_sync_aborted", bot_id=str(bot.id), reason=str(exc))
         return False
     except Exception as exc:  # noqa: BLE001 - 认领失败不能拦住这轮对话
-        log.warning("onboarding_claim_lookup_failed", bot_id=str(bot.id), error=type(exc).__name__)
+        log.warning("onboarding_claim_lookup_failed", bot_id=str(bot.id), **failure_fields(exc))
         return False
     ident = await _identity(session, user_id)
     if ident is None:

@@ -36,7 +36,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc
 
 log = get_logger(__name__)
@@ -524,7 +524,7 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
                 task = await dispatch(session, bot, now) if bot is not None else None
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 一位助理出错不挡别的
-            log.warning("assistant_delivery_failed", bot_id=str(bot_id), error=type(exc).__name__)
+            log.warning("assistant_delivery_failed", bot_id=str(bot_id), **failure_fields(exc))
             continue
         counts["assistant_handovers"] += int(task is not None)
     return counts

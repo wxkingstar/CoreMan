@@ -26,7 +26,7 @@ from urllib.parse import quote
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, Task
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient
 
 log = get_logger(__name__)
@@ -75,7 +75,7 @@ async def solo(cipher: Cipher, bot: Bot, chat_id: str, platform_user_id: str) ->
         config = decrypt_json(cipher, bot.credentials_enc, CREDENTIALS_AAD)
         client = FeishuClient(config["app_id"], config["app_secret"])
     except Exception as exc:  # noqa: BLE001 查不到一律按普通群
-        log.warning("solo_group_check_failed", error=type(exc).__name__)
+        log.warning("solo_group_check_failed", **failure_fields(exc))
         _remember(key, "", now + FAILURE_CACHE_SECONDS)
         return False
     try:
@@ -132,7 +132,7 @@ async def sole_human(client: _Client, chat_id: str) -> str:
     except LookupFailed:
         raise
     except Exception as exc:  # noqa: BLE001 查不到一律按普通群
-        log.warning("solo_group_check_failed", error=type(exc).__name__)
+        log.warning("solo_group_check_failed", **failure_fields(exc))
         raise LookupFailed from exc
     items = [item for item in members.get("items") or [] if isinstance(item, dict)]
     human = items[0].get("member_id") if len(items) == 1 else None

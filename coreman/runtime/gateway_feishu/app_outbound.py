@@ -14,7 +14,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncSession, async_sessionmaker
 
 from coreman.core.db.models import AppLease, Bot, FeishuDelivery, OutboxItem, TaskStream
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.runtime.gateway_feishu.transport import FeishuTransport, LeaseLost
 
@@ -141,5 +141,5 @@ class AppOutbound:
                 log.warning("feishu_delivery_failed", bot_id=str(bot_id), code=exc.code)
             except Exception as exc:  # noqa: BLE001 一个人的回复出问题不能卡住其他人
                 # 只记异常类型：消息里可能带 SQL 参数或平台响应。
-                log.error("feishu_app_round_failed", bot_id=str(bot_id), error=type(exc).__name__)
+                log.error("feishu_app_round_failed", bot_id=str(bot_id), **failure_fields(exc))
         return more

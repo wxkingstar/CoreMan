@@ -33,7 +33,7 @@ from coreman.core.db.models import (
     User,
     UserIdentity,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import (
     MAX_TEXT,
@@ -138,7 +138,7 @@ async def _fetch(credentials: dict[str, Any], parent_id: str) -> tuple[list[Any]
         log.info("feishu_quote_fetch_failed", code=exc.code)
         return None, exc.code in _DELETED_CODES
     except Exception as exc:  # noqa: BLE001 凭证、网络、超时和畸形响应统一降级
-        log.info("feishu_quote_fetch_failed", error=type(exc).__name__)
+        log.info("feishu_quote_fetch_failed", **failure_fields(exc))
         return None, False
     finally:
         await client.aclose()

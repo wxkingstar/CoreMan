@@ -43,7 +43,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, BotSkill, RelayServer, Setting, Skill
 from coreman.core.errors import ApiError
 from coreman.core.knowledge.skill_policy import mcp_server_name
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay.agent_client import MAX_DEADLINE, AgentError
 from coreman.core.timeutils import utcnow
 
@@ -392,7 +392,7 @@ async def presync(
                     "workspace_env_carry_dropped",
                     bot_id=str(bot.id),
                     stage="presync",
-                    error=type(exc).__name__,
+                    **failure_fields(exc),
                     detail=getattr(exc, "detail", None),
                 )
                 await discard_stage(bot, target, directory, cipher, transfer_id)
@@ -554,7 +554,7 @@ async def sync_fenced(
                         "workspace_env_carry_dropped",
                         bot_id=str(bot.id),
                         stage="fenced",
-                        error=type(exc).__name__,
+                        **failure_fields(exc),
                         detail=getattr(exc, "detail", None),
                     )
                     for commit in commits:
@@ -629,7 +629,7 @@ async def sync_fenced(
         log.warning(
             "workspace_delta_fallback",
             bot_id=str(bot.id),
-            error=type(exc).__name__,
+            **failure_fields(exc),
             detail=getattr(exc, "detail", None),
         )
         for commit in commits:

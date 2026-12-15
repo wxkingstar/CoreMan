@@ -31,6 +31,7 @@ from coreman.core.config import get_settings
 from coreman.core.db.models import RelayServer, Task, TaskStream
 from coreman.core.db.session import MAX_OVERFLOW, POOL_SIZE, make_engine, make_session_factory
 from coreman.core.i18n.messages import msg
+from coreman.core.logging import failure_fields
 from coreman.core.relay.client import RelayClient
 from coreman.core.runtime_nodes import transport as runtime_transport
 from coreman.core.settings_schema import SETTING_DEFAULTS
@@ -328,8 +329,8 @@ class WorkerService(Service):
 
     def _on_task_done(self, task_id: int, run: asyncio.Task[None]) -> None:
         self._running.pop(task_id, None)
-        if not run.cancelled() and run.exception() is not None:
-            self._log.error("task_runner_crashed", task_id=task_id)
+        if not run.cancelled() and (crash := run.exception()) is not None:
+            self._log.error("task_runner_crashed", task_id=task_id, **failure_fields(crash))
         # 槽位腾出来了，两条车道都叫醒：normal 的上限是「总额 - fast」，fast 任务结束也放宽它。
         for event in self._wake.values():
             event.set()

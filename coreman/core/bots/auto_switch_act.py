@@ -43,7 +43,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.errors import ApiError
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.capacity import Capacity, of_account
@@ -660,7 +660,7 @@ async def _try_rebind(
                 )
             except Exception as exc:  # noqa: BLE001 现场确认出任何错都按条件不成立：照旧排作业
                 log.warning(
-                    "auto_switch_rebind_check_failed", bot_id=str(bot_id), error=type(exc).__name__
+                    "auto_switch_rebind_check_failed", bot_id=str(bot_id), **failure_fields(exc)
                 )
                 return "unavailable"
             # 探测的结论（两台节点是不是同一份目录）先落库，下次排方案用得上。

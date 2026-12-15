@@ -36,7 +36,7 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskEvent,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.object_store import MAX_SIZE, object_store
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks.service import WorkTaskError, add_event, can_manage, clip
@@ -328,7 +328,7 @@ async def collect(
             data, mime, name = await _download(bot, cipher, item)
         except Exception as exc:  # noqa: BLE001 拿不到就跳过，下一轮再试
             log.warning(
-                "work_task_attachment_download_failed", code_task=code, error=type(exc).__name__
+                "work_task_attachment_download_failed", code_task=code, **failure_fields(exc)
             )
             continue
         filename = name or (

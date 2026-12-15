@@ -40,7 +40,7 @@ from coreman.core.db.models import (
     WorkTaskAttachment,
     WorkTaskMessage,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import mention_names, render
 from coreman.core.work_tasks.service import add_event, clip, name_of
@@ -149,7 +149,7 @@ async def probe(bot: Bot, cipher: Cipher, message_id: str) -> Probe | None:
         log.info("work_task_source_probe_failed", code=exc.code)
         return None
     except Exception as exc:  # noqa: BLE001 网络、超时、畸形响应都当没读到
-        log.info("work_task_source_probe_failed", error=type(exc).__name__)
+        log.info("work_task_source_probe_failed", **failure_fields(exc))
         return None
     finally:
         await client.aclose()
