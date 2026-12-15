@@ -22,6 +22,60 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); setLocale('zh'); vi.unstubAllGlobals() })
 
+describe('default locale', () => {
+  // 重新加载模块，取它在「浏览器语言是 languages、localStorage 里存着 saved」时选的初始语言。
+  async function initialLocale(languages: string[], saved?: string) {
+    if (saved) localStorage.setItem('coreman.locale', saved)
+    vi.spyOn(navigator, 'languages', 'get').mockReturnValue(languages)
+    vi.resetModules()
+    return (await import('@/i18n')).getLocale()
+  }
+
+  it('keeps a saved choice ahead of the browser language', async () => {
+    expect(await initialLocale(['en-US', 'en'], 'ja')).toBe('ja')
+    expect(await initialLocale(['en-US', 'en'], 'zh')).toBe('zh')
+    expect(await initialLocale(['zh-CN', 'zh'], 'en')).toBe('en')
+  })
+
+  it.each([
+    ['a Chinese browser gets Chinese', ['zh-CN', 'zh'], 'zh'],
+    ['a Traditional Chinese browser gets Chinese', ['zh-TW'], 'zh'],
+    ['a Japanese browser gets Japanese', ['ja-JP', 'ja'], 'ja'],
+    ['an English browser gets English', ['en-GB', 'en'], 'en'],
+    ['any other language gets English', ['fr-FR', 'de'], 'en'],
+    ['the first supported entry wins when the top preference is unsupported', ['ko-KR', 'ja', 'en-US'], 'ja'],
+  ])('follows the browser when nothing is saved: %s', async (_case, languages, expected) => {
+    expect(await initialLocale(languages)).toBe(expected)
+  })
+})
+
+describe('all three locales', () => {
+  const messages = i18n.global.messages.value as Record<'zh' | 'en' | 'ja', Record<string, object>>
+
+  it('have exactly the same keys in every namespace', () => {
+    const zh = flatten(messages.zh)
+    for (const locale of ['en', 'ja'] as const) {
+      const other = flatten(messages[locale])
+      const missing = Object.keys(zh).filter((key) => !(key in other))
+      const extra = Object.keys(other).filter((key) => !(key in zh))
+      expect({ missing, extra }, locale).toEqual({ missing: [], extra: [] })
+    }
+  })
+
+  it('keep the Chinese interpolation parameters in Japanese', () => {
+    const ja = flatten(messages.ja)
+    for (const [key, source] of Object.entries(flatten(messages.zh))) {
+      expect(ja[key]?.match(/\{\w+\}/g)?.sort() ?? [], key).toEqual(source.match(/\{\w+\}/g)?.sort() ?? [])
+    }
+  })
+
+  it('translate every namespace into Japanese instead of reusing the English text', () => {
+    for (const [namespace, texts] of Object.entries(messages.ja)) {
+      expect(texts, namespace).not.toEqual(messages.en[namespace])
+    }
+  })
+})
+
 describe('English locale', () => {
   it('covers every Chinese message and preserves interpolation parameters', () => {
     const zh = flatten(i18n.global.messages.value.zh)

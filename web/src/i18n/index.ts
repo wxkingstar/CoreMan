@@ -1,4 +1,4 @@
-import { workspaceFilesZh, workspaceFilesEn } from './workspaceFiles'
+import { workspaceFilesZh, workspaceFilesEn, workspaceFilesJa } from './workspaceFiles'
 import { createI18n } from 'vue-i18n'
 import { collaborationZh, collaborationEn, collaborationJa } from './collaboration'
 import { apiAccessZh, apiAccessEn, apiAccessJa } from './apiAccess'
@@ -17,16 +17,28 @@ import { homeZh, homeEn, homeJa } from './home'
 export type Locale = 'zh' | 'ja' | 'en'
 const STORAGE_KEY = 'coreman.locale'
 
-function saved(): Locale {
-  try {
-    const v = localStorage.getItem(STORAGE_KEY)
-    return v === 'ja' || v === 'en' ? v : 'zh'
-  } catch {
-    return 'zh'
+const isLocale = (v: string | null): v is Locale => v === 'zh' || v === 'ja' || v === 'en'
+
+// 没选过语言时跟随浏览器：按浏览器的语言偏好顺序取第一个支持的（zh-TW、ja-JP 这类只看主语言），都不支持用英文。
+function fromBrowser(): Locale {
+  for (const tag of navigator.languages) {
+    const language = tag.toLowerCase().split('-')[0]
+    if (isLocale(language)) return language
   }
+  return 'en'
 }
 
-export const i18n = createI18n({ legacy: false, locale: saved(), fallbackLocale: 'zh', messages: { zh: { ...zh, workspaceFiles: workspaceFilesZh, collaboration: collaborationZh, apiAccess: apiAccessZh, apiTasksGuide: apiTasksGuideZh, skillEditor: skillEditorZh, assistant: assistantZh, knowledge: knowledgeZh, autoSwitch: autoSwitchZh, onboarding: onboardingZh, home: homeZh }, ja: { ...ja, workspaceFiles: workspaceFilesEn, collaboration: collaborationJa, apiAccess: apiAccessJa, apiTasksGuide: apiTasksGuideJa, skillEditor: skillEditorJa, assistant: assistantJa, knowledge: knowledgeJa, autoSwitch: autoSwitchJa, onboarding: onboardingJa, home: homeJa }, en: { ...en, workspaceFiles: workspaceFilesEn, collaboration: collaborationEn, apiAccess: apiAccessEn, apiTasksGuide: apiTasksGuideEn, skillEditor: skillEditorEn, assistant: assistantEn, knowledge: knowledgeEn, autoSwitch: autoSwitchEn, onboarding: onboardingEn, home: homeEn } } })
+function initial(): Locale {
+  try {
+    const v = localStorage.getItem(STORAGE_KEY)
+    if (isLocale(v)) return v
+  } catch {
+    /* 私密模式等无 localStorage 时按浏览器语言 */
+  }
+  return fromBrowser()
+}
+
+export const i18n = createI18n({ legacy: false, locale: initial(), fallbackLocale: 'zh', messages: { zh: { ...zh, workspaceFiles: workspaceFilesZh, collaboration: collaborationZh, apiAccess: apiAccessZh, apiTasksGuide: apiTasksGuideZh, skillEditor: skillEditorZh, assistant: assistantZh, knowledge: knowledgeZh, autoSwitch: autoSwitchZh, onboarding: onboardingZh, home: homeZh }, ja: { ...ja, workspaceFiles: workspaceFilesJa, collaboration: collaborationJa, apiAccess: apiAccessJa, apiTasksGuide: apiTasksGuideJa, skillEditor: skillEditorJa, assistant: assistantJa, knowledge: knowledgeJa, autoSwitch: autoSwitchJa, onboarding: onboardingJa, home: homeJa }, en: { ...en, workspaceFiles: workspaceFilesEn, collaboration: collaborationEn, apiAccess: apiAccessEn, apiTasksGuide: apiTasksGuideEn, skillEditor: skillEditorEn, assistant: assistantEn, knowledge: knowledgeEn, autoSwitch: autoSwitchEn, onboarding: onboardingEn, home: homeEn } } })
 
 export function getLocale(): Locale {
   return i18n.global.locale.value as Locale
