@@ -18,6 +18,7 @@ from coreman.core.db.models import (
     AppLease,
     Bot,
     InboundEvent,
+    InteractionState,
     PlatformApp,
     Task,
     User,
@@ -281,6 +282,54 @@ async def test_card_clicks_count_only_in_the_owners_own_private_chat(db_session,
     assert [(t.bot_id, t.kind, t.lane) for t in tasks] == [
         (bots[zhang.id].id, "card_action", "fast")
     ]
+
+
+async def test_owner_clicking_own_question_card_keeps_the_usual_toast(db_session, db_engine):
+    app, zhang, _, _, bots = await _seed(db_session)
+    bot = bots[zhang.id]
+    prefix = "choice@demo-bot@u_zhang@1700000000abcd1234"
+    question = {"header": "h", "question": "q", "options": [{"label": "a"}, {"label": "b"}]}
+    db_session.add_all(
+        [
+            UserReached(bot_id=bot.id, user_id=zhang.id, platform_chat_id="oc_zhang"),
+            # 两道题，第一题已经答过。助理的待答状态加密入库，提问人记在密文里。
+            InteractionState(
+                bot_id=bot.id,
+                kind="choice",
+                scope_key=f"{bot.id}:u_zhang",
+                task_id_prefix=prefix,
+                state={
+                    "questions": [question, question],
+                    "answers": ["a"],
+                    "current_index": 1,
+                    "context": {"platform_user_id": "u_zhang"},
+                },
+            ),
+        ]
+    )
+    await db_session.commit()
+    stored = await raw_sql(
+        db_session, "SELECT state::text FROM interaction_states WHERE bot_id = :b", b=bot.id
+    )
+    assert "u_zhang" not in stored and "_sealed" in stored
+    inbound, http, _ = _inbound(db_engine, app, [])
+
+    def pick(index, event_id):
+        value = {
+            "task_id": f"{prefix}@{index}",
+            "event_key": "submit_choice",
+            "question": "choice_answer",
+            "option": "opt_0",
+        }
+        return click("u_zhang", "oc_zhang", value=value, event_id=event_id)
+
+    try:
+        # 网关核对点击人时读得出密文里的提问人：本人点照常提交，旧题目提示答过了。
+        assert await inbound.accept(pick(1, "ev_now")) == "choice_submit"
+        assert await inbound.accept(pick(0, "ev_old")) == "choice_answered"
+    finally:
+        await inbound.aclose()
+        await http.aclose()
 
 
 async def _sent_card(session, bot, message_id):

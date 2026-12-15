@@ -63,6 +63,8 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "choice_config_changed": "机器人配置已变更，之前的提问已失效，请重新发送消息。",
         "choice_submit_done": "已收到您的选择，处理完成。",
+        # 飞书上点了往上翻出来的旧题目卡片时的点击提示。
+        "choice_answered_toast": "这一题已经答过了，不用再选",
         # 限流切换卡片点完之后回给用户的告知卡：标题进 main_title.title，
         # 正文进 sub_title_text。卡面其余字样（选项、按钮）在 cards.py 里。
         "rl_expired_title": "⏰ 已过期",
@@ -510,6 +512,7 @@ MESSAGES: dict[str, dict[str, str]] = {
             "メッセージを送り直してください。"
         ),
         "choice_submit_done": "選択を受け付けました。処理が完了しました。",
+        "choice_answered_toast": "この質問は回答済みです。選び直す必要はありません",
         "rl_expired_title": "⏰ 期限切れ",
         "rl_expired_desc": "カードの有効期限（30 分）が切れました。もう一度実行してください",
         "rl_replaced_title": "ℹ️ 新しいカードに置き換わりました",
