@@ -8,8 +8,11 @@ vi.mock('@/api/client', () => ({ api: { me: vi.fn(), bootstrapLogin: vi.fn(), lo
 
 vi.mock('@/api/admin', () => ({ auth: { providers: vi.fn().mockResolvedValue({ wecom: false, feishu: false, deployment: 'standard' }) } }))
 
+vi.mock('@/api/workTasks', () => ({ workTasks: { list: vi.fn().mockResolvedValue({ items: [], counts: {}, needs_me: 0 }) } }))
+
 import { flushPromises } from '@vue/test-utils'
 import { auth as authApi } from '@/api/admin'
+import { workTasks } from '@/api/workTasks'
 import { i18n } from '@/i18n'
 import AdminLayout, { MENU } from '@/layouts/AdminLayout.vue'
 import { useAuthStore } from '@/stores/auth'
@@ -108,5 +111,80 @@ describe('AdminLayout menu', () => {
     const wrapper = mountAs('platform_admin')
     await flushPromises()
     expect(wrapper.find('[data-test="quickstart-notice"]').exists()).toBe(false)
+  })
+})
+
+// 侧栏「任务」上的数字：和任务列表页「待我处理」是同一个数。
+describe('AdminLayout needs-me badge', () => {
+  const answer = (needsMe: number) => ({ items: [], counts: {}, needs_me: needsMe })
+  const BADGE = '[data-test="menu-needs-me"]'
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.mocked(workTasks.list).mockReset().mockResolvedValue(answer(0))
+  })
+
+  async function mountAt(path: string) {
+    const page = { template: '<div />' }
+    const router = createRouter({
+      history: createMemoryHistory(),
+      routes: [{ path: '/', component: page }, { path: '/bots', component: page }, { path: '/bots/:id', component: page }],
+    })
+    useAuthStore().user = { id: 'me', login_name: 'x', display_name: 'X', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    await router.push(path)
+    await router.isReady()
+    const wrapper = mount(AdminLayout, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    return { wrapper, router }
+  }
+
+  it('shows how many tasks wait for me on the Tasks entry', async () => {
+    vi.mocked(workTasks.list).mockResolvedValue(answer(3))
+    const { wrapper } = await mountAt('/')
+    expect(wrapper.get(BADGE).text()).toBe('3')
+    // 挂在「任务」这一项上，不是别的菜单。
+    const entry = wrapper.findAll('.el-menu-item').find((el) => el.find(BADGE).exists())
+    expect(entry?.text()).toBe(i18n.global.t('menu.workTasks') + '3')
+    // 只要这个数：取一行，不拉整页列表。
+    expect(workTasks.list).toHaveBeenCalledWith({ limit: 1 })
+  })
+
+  it('shows no badge when nothing waits for me', async () => {
+    const { wrapper } = await mountAt('/')
+    expect(workTasks.list).toHaveBeenCalledTimes(1)
+    expect(wrapper.find(BADGE).exists()).toBe(false)
+  })
+
+  it('shows neither a badge nor an error when the count cannot be fetched', async () => {
+    vi.mocked(workTasks.list).mockRejectedValue(new Error('down'))
+    const { wrapper } = await mountAt('/')
+    expect(workTasks.list).toHaveBeenCalledTimes(1)
+    expect(wrapper.find(BADGE).exists()).toBe(false)
+    expect(document.querySelector('.el-message')).toBeNull()
+  })
+
+  it('refreshes the count after moving to another page', async () => {
+    vi.mocked(workTasks.list).mockResolvedValueOnce(answer(3)).mockResolvedValueOnce(answer(5))
+    const { wrapper, router } = await mountAt('/')
+    expect(wrapper.get(BADGE).text()).toBe('3')
+    await router.push('/bots')
+    await flushPromises()
+    expect(workTasks.list).toHaveBeenCalledTimes(2)
+    expect(wrapper.get(BADGE).text()).toBe('5')
+    // 换页后取不到：收起角标，不留着上一次的数。
+    vi.mocked(workTasks.list).mockRejectedValueOnce(new Error('down'))
+    await router.push('/bots/b1')
+    await flushPromises()
+    expect(workTasks.list).toHaveBeenCalledTimes(3)
+    expect(wrapper.find(BADGE).exists()).toBe(false)
+    expect(document.querySelector('.el-message')).toBeNull()
+  })
+
+  // 页面里切页签、换筛选只改地址里的参数，不算换页：不为这个再取一次。
+  it('does not refetch when only the query changes', async () => {
+    const { router } = await mountAt('/bots/b1')
+    await router.replace('/bots/b1?tab=access')
+    await flushPromises()
+    expect(workTasks.list).toHaveBeenCalledTimes(1)
   })
 })

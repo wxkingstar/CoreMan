@@ -157,6 +157,57 @@ describe('BotDetailView', () => {
     wrapper.unmount()
   })
 
+  // 页签记在地址的 ?tab= 里：刷新、把链接发给同事，都落在同一个页签。
+  it('opens the tab named in ?tab=', async () => {
+    const wrapper = await mountDetail(bot(), '/bots/b1?tab=collaboration')
+    expect(wrapper.find('.el-tabs__item.is-active').attributes('id')).toBe('tab-collaboration')
+    // 这个页签是懒加载的：真的落在它上面，里面的内容才会渲染出来。
+    expect(wrapper.text()).toContain(i18n.global.t('collaboration.platform'))
+    wrapper.unmount()
+  })
+
+  it('writes the open tab into the address without adding history entries', async () => {
+    const wrapper = await mountDetail(bot())
+    // 先攒出「上一页」：从列表点进详情。
+    await router.push('/bots')
+    await router.push('/bots/b1')
+    await wrapper.get('#tab-configuration').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/bots/b1?tab=configuration')
+    expect(wrapper.find('.el-tabs__item.is-active').attributes('id')).toBe('tab-configuration')
+    await wrapper.get('#tab-collaboration').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/bots/b1?tab=collaboration')
+    // 默认页签不写进地址。
+    await wrapper.get('#tab-overview').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/bots/b1')
+    // 切了三次页签，后退一步就回到列表，而不是回到上一个页签。
+    router.back()
+    await flushPromises()
+    expect(router.currentRoute.value.fullPath).toBe('/bots')
+    wrapper.unmount()
+  })
+
+  it('falls back to the first tab when ?tab= is unknown or not shown for this bot', async () => {
+    let wrapper = await mountDetail(bot(), '/bots/b1?tab=nope')
+    expect(wrapper.find('.el-tabs__item.is-active').attributes('id')).toBe('tab-overview')
+    wrapper.unmount()
+    // 企微员工没有「飞书应用」页签。
+    wrapper = await mountDetail(bot(), '/bots/b1?tab=feishu-app')
+    expect(wrapper.find('#tab-feishu-app').exists()).toBe(false)
+    expect(wrapper.find('.el-tabs__item.is-active').attributes('id')).toBe('tab-overview')
+    wrapper.unmount()
+  })
+
+  it('keeps ?tab= when ?action=switch is dropped', async () => {
+    const wrapper = await mountDetail(bot(), '/bots/b1?tab=configuration&action=switch')
+    expect(wrapper.findComponent(SwitchRelayDialog).exists()).toBe(true)
+    expect(router.currentRoute.value.fullPath).toBe('/bots/b1?tab=configuration')
+    expect(wrapper.find('.el-tabs__item.is-active').attributes('id')).toBe('tab-configuration')
+    wrapper.unmount()
+  })
+
   it('replaces the allowed-user set from the picker', async () => {
     vi.mocked(bots.setAllowedUsers).mockResolvedValue([{ user_id: 'u9', login_name: 'wang', display_name: '王九' }])
     const wrapper = await mountDetail(bot())
