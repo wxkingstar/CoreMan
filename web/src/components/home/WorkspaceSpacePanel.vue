@@ -60,4 +60,5 @@ const warnType = (w: string) => w === 'over_direct' || w === 'over_relay' ? 'dan
 .who { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; } .who small { color: var(--cm-muted); font-size: 12px; }
 .bar { height: 6px; border-radius: 3px; background: var(--cm-border); overflow: hidden; } .bar i { display: block; height: 100%; background: var(--el-color-primary); border-radius: 3px; }
 b { text-align: right; font-weight: 500; font-variant-numeric: tabular-nums; }
+@media (max-width: 767px) { .space-row { grid-template-columns: minmax(0, 1fr) 76px; row-gap: 6px; } .who { grid-column: 1 / -1; } }
 </style>

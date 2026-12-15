@@ -99,9 +99,10 @@ const color = (pct: number) => pct >= 90 ? 'var(--el-color-danger)' : pct >= 70 
 .panel-heading { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; } .panel-heading h3 { margin: 0; }
 .muted { color: var(--cm-muted); font-size: 12px; }
 .node-row { padding: 10px 0; border-top: 1px solid var(--cm-border); font-size: 13px; } .node-row.offline { opacity: .7; }
-.node-name { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; } .node-name img { width: 14px; height: 14px; }
-.node-name strong { margin-right: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.node-name { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; min-width: 0; } .node-name img { width: 14px; height: 14px; flex-shrink: 0; }
+.node-name strong { margin-right: 4px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } .node-name .el-tag { flex-shrink: 0; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--el-color-danger); flex-shrink: 0; } .dot.on { background: var(--el-color-success); }
 .metric { display: grid; grid-template-columns: 64px minmax(0, 1fr) 120px; gap: 10px; align-items: center; color: var(--cm-muted); font-size: 12px; margin-top: 4px; }
 .metric b { color: var(--cm-text); font-weight: 500; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+@media (max-width: 767px) { .metric { grid-template-columns: 48px minmax(0, 1fr) auto; } }
 </style>

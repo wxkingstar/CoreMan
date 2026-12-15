@@ -180,6 +180,11 @@ onMounted(load)
 .home-grid.even { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 0; }
 .home-grid > .cm-panel { margin-bottom: 0; } .home-grid + .home-grid, .home-grid + .cm-panel { margin-top: 20px; }
 .home-grid > :only-child { grid-column: 1 / -1; }
-@media(max-width:1100px) { .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .home-grid { grid-template-columns: 1fr; } }
-@media(max-width:767px) { .home-grid, .home-grid.even { grid-template-columns: 1fr; } .summary-grid { gap: 10px; }.summary-grid strong { font-size: 25px; } }
+/* 单列时也要写 minmax(0, 1fr)：裸 1fr 的最小宽度是内容宽度，宽表格会把整列和整页撑出横向滚动。 */
+@media(max-width:1100px) { .summary-grid { grid-template-columns: repeat(2,minmax(0,1fr)); } .home-grid { grid-template-columns: minmax(0, 1fr); } }
+@media(max-width:767px) {
+  .page-header { gap: 12px; } .page-header h2 { overflow-wrap: anywhere; }
+  .home-grid, .home-grid.even { grid-template-columns: minmax(0, 1fr); gap: 12px; } .home-grid { margin-top: 12px; } .home-grid + .home-grid, .home-grid + .cm-panel { margin-top: 12px; }
+  .summary-grid { gap: 10px; margin: 16px 0 10px; } .summary-grid strong { font-size: 25px; margin: 8px 0; }
+}
 </style>

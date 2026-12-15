@@ -51,11 +51,14 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
           class="account"
           :title="row.backend.account ?? ''"
         >{{ row.backend.account || '—' }}</span>
-        <span class="num">{{ row.backend.bot_count }}</span>
-        <template
-          v-for="w in row.windows"
+        <span class="num bots">{{ row.backend.bot_count }}<small class="cell-label">{{ t('home.quota.bots') }}</small></span>
+        <span
+          v-for="(w, i) in row.windows"
           :key="w.label"
+          class="window"
+          :class="`window-${i}`"
         >
+          <small class="cell-label">{{ w.label }}</small>
           <QuotaBar
             v-if="w.pct !== null && !['not_applicable', 'unsupported'].includes(w.state)"
             :pct="w.pct"
@@ -66,8 +69,8 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
             v-else
             class="muted"
           >—</span>
-        </template>
-        <span><el-tag
+        </span>
+        <span class="state"><el-tag
           size="small"
           :type="tagType[row.level]"
         >{{ t(`home.level.${row.level}`) }}</el-tag></span>
@@ -87,4 +90,16 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
 .runtime strong { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .account { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--cm-muted); }
 .num { text-align: right; font-variant-numeric: tabular-nums; }
+.window { min-width: 0; } .window > .muted { margin: 0; }
+.cell-label { display: none; }
+/* 手机上每个运行时一张小卡：名字和状态、账号和员工数、两个额度窗口各占一行，不再横向滚动。 */
+@media (max-width: 767px) {
+  .quota-table { overflow-x: visible; } .quota-row.head { display: none; }
+  .quota-row { min-width: 0; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-areas: "runtime state" "account bots" "w0 w1"; gap: 6px 12px; padding: 10px 8px; margin: 0 -8px; }
+  .runtime { grid-area: runtime; } .account { grid-area: account; font-size: 12px; }
+  .bots { grid-area: bots; color: var(--cm-muted); font-size: 12px; } .state { grid-area: state; justify-self: end; }
+  .window-0 { grid-area: w0; } .window-1 { grid-area: w1; }
+  .cell-label { display: inline; color: var(--cm-muted); font-size: 12px; margin-left: 4px; }
+  .window .cell-label { display: block; margin: 0 0 2px; }
+}
 </style>
