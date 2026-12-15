@@ -14,7 +14,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.cloud_proxy import decisions, resume
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.settings_store import SettingsStore
 from coreman.core.timeutils import parse_ts
 
@@ -117,7 +117,7 @@ async def run(
                         log.error(
                             "tower_reconcile_item_failed",
                             external_id=ext,
-                            error=type(exc).__name__,
+                            **failure_fields(exc),
                         )
                         stats["failed"] += 1
                     await session.commit()

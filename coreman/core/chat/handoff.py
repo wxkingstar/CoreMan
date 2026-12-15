@@ -32,7 +32,7 @@ from coreman.core.chat import redaction, sessions, tool_trace
 from coreman.core.chat.session_carry import clip
 from coreman.core.config import Settings
 from coreman.core.db.models import CHAT_LOG_RUNNING, Bot, ChatLog, ChatSession
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.prompting.sanitize import sanitize_user_input
 
 log = get_logger(__name__)
@@ -345,7 +345,7 @@ async def ensure(
         try:
             raw = await asyncio.wait_for(summarizer.summarize(text), TIMEOUT_SECONDS)
         except Exception as exc:  # noqa: BLE001 摘要只是锦上添花，出什么错都按没写成算
-            log.info("handoff_summary_error", error=type(exc).__name__)
+            log.info("handoff_summary_error", **failure_fields(exc))
             raw = None
         if raw is None:
             outcome = "failed"

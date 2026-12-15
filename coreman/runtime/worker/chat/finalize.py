@@ -36,6 +36,7 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.i18n.messages import msg
+from coreman.core.logging import failure_fields
 from coreman.core.relay.accounts import note_limit_hit
 from coreman.core.relay.client import (
     RelayBusyError,
@@ -1009,10 +1010,10 @@ class FinalizeStage(ChatStageBase):
                             session, Call(session, ctx.cipher, scope), bot.id
                         )
                     except Exception as exc:  # noqa: BLE001 只记类型，留给顺带检查再试
-                        ctx.log.warning("assistant_marks_release_failed", error=type(exc).__name__)
+                        ctx.log.warning("assistant_marks_release_failed", **failure_fields(exc))
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 收尾之后的兜底，不影响这一轮
-            ctx.log.warning("assistant_marks_release_failed", error=type(exc).__name__)
+            ctx.log.warning("assistant_marks_release_failed", **failure_fields(exc))
         if released:
             ctx.log.info("assistant_marks_released", count=released)
 
@@ -1037,7 +1038,7 @@ class FinalizeStage(ChatStageBase):
                 )
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 只记类型
-            ctx.log.warning("systems_write_release_failed", error=type(exc).__name__)
+            ctx.log.warning("systems_write_release_failed", **failure_fields(exc))
         batch_sent = False
         try:
             async with ctx.session_factory() as session:
@@ -1050,7 +1051,7 @@ class FinalizeStage(ChatStageBase):
                 )
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 只记类型
-            ctx.log.warning("systems_batch_release_failed", error=type(exc).__name__)
+            ctx.log.warning("systems_batch_release_failed", **failure_fields(exc))
         try:
             async with ctx.session_factory() as session:
                 cloud_sent = await cloud_confirm.release(
@@ -1058,7 +1059,7 @@ class FinalizeStage(ChatStageBase):
                 )
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 只记类型
-            ctx.log.warning("cloud_write_release_failed", error=type(exc).__name__)
+            ctx.log.warning("cloud_write_release_failed", **failure_fields(exc))
         if sent:
             ctx.log.info("systems_write_card_queued")
         if batch_sent:
@@ -1080,7 +1081,7 @@ class FinalizeStage(ChatStageBase):
                 )
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 只记类型
-            ctx.log.warning("assistant_writes_release_failed", error=type(exc).__name__)
+            ctx.log.warning("assistant_writes_release_failed", **failure_fields(exc))
             return
         if released:
             ctx.log.info("assistant_writes_released", mode=released)

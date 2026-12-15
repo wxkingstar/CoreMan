@@ -24,7 +24,7 @@ from coreman.core.bus.notify import Listener, asyncpg_dsn
 from coreman.core.config import get_settings
 from coreman.core.db.models import Bot
 from coreman.core.db.session import make_session_factory
-from coreman.core.logging import configure_logging, get_logger
+from coreman.core.logging import configure_logging, failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.runtime.gateway_feishu.channel import DurableChannel
 from coreman.runtime.gateway_feishu.inbound import normalize_event
@@ -283,7 +283,7 @@ async def run_child(bot_id: uuid.UUID, instance_id: str, generation: int) -> Non
                 continue
             except Exception as exc:  # noqa: BLE001 库抖动、SDK 之外的异常：记一笔下一轮再来
                 # 只记异常类型：消息里可能带 SQL 参数或平台响应。
-                log.error("feishu_child_round_failed", error=type(exc).__name__)
+                log.error("feishu_child_round_failed", **failure_fields(exc))
                 await _sleep_unless_stopped(stop, ERROR_BACKOFF_SECONDS)
                 continue
             if not more:

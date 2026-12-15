@@ -34,6 +34,7 @@ from coreman.core.bus import instances
 from coreman.core.bus.notify import asyncpg_dsn
 from coreman.core.config import get_settings
 from coreman.core.db.session import make_engine, make_session_factory
+from coreman.core.logging import failure_fields
 from coreman.core.runtime_nodes import transport as runtime_transport
 from coreman.core.settings_store import SettingsStore
 from coreman.runtime.base import HEALTH_PORTS, Service
@@ -298,7 +299,7 @@ class SchedulerService(Service):
                         counts.update(await assistant_tick(session, now))
                         await session.commit()
                 except Exception as exc:  # noqa: BLE001 审批闸门一直出错，也不能挡住后面的清理
-                    self._log.warning("assistant_approval_tick_failed", error=type(exc).__name__)
+                    self._log.warning("assistant_approval_tick_failed", **failure_fields(exc))
                 from coreman.core.systems_catalog import member_tower
 
                 try:
@@ -308,7 +309,7 @@ class SchedulerService(Service):
                         )
                         await session.commit()
                 except Exception as exc:  # noqa: BLE001 Tower 一直出错，也不能挡住后面的清理
-                    self._log.warning("member_write_fallback_failed", error=type(exc).__name__)
+                    self._log.warning("member_write_fallback_failed", **failure_fields(exc))
                 from coreman.core.chat import background_runs
 
                 try:
@@ -316,7 +317,7 @@ class SchedulerService(Service):
                         counts.update(await background_runs.tick(session, now))
                         await session.commit()
                 except Exception as exc:  # noqa: BLE001 后台阶段看护出错不能挡住后面的清理
-                    self._log.warning("background_runs_tick_failed", error=type(exc).__name__)
+                    self._log.warning("background_runs_tick_failed", **failure_fields(exc))
                 from coreman.core.assistants import transcripts as assistant_transcripts
 
                 try:
@@ -327,7 +328,7 @@ class SchedulerService(Service):
                         )
                         await session.commit()
                 except Exception as exc:  # noqa: BLE001 转录清理出错不能挡住后面的清理
-                    self._log.warning("assistant_transcript_purge_failed", error=type(exc).__name__)
+                    self._log.warning("assistant_transcript_purge_failed", **failure_fields(exc))
                 if time.monotonic() >= next_cleanup:
                     counts.update(await reaper.run_cleanup(self._factory, self._store, now))
                     from coreman.core.knowledge import global_skills
@@ -339,7 +340,7 @@ class SchedulerService(Service):
                             )
                             await session.commit()
                     except Exception as exc:  # noqa: BLE001 补装出错不能挡住后面的清理
-                        self._log.warning("global_skill_sweep_failed", error=type(exc).__name__)
+                        self._log.warning("global_skill_sweep_failed", **failure_fields(exc))
                     next_cleanup = time.monotonic() + self._cleanup_seconds
                 if time.monotonic() >= next_retention:
                     counts.update(await reaper.run_retention(self._factory, now))
@@ -470,7 +471,7 @@ class SchedulerService(Service):
                                 )
                                 await session.commit()
                         except Exception as exc:  # noqa: BLE001
-                            self._log.warning("github_hooks_tick_failed", error=type(exc).__name__)
+                            self._log.warning("github_hooks_tick_failed", **failure_fields(exc))
                     async with self._factory() as session:
                         await attachments.sweep(session, now)
                         await session.commit()
@@ -489,7 +490,7 @@ class SchedulerService(Service):
                             nudged=nudged,
                         )
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("work_tasks_tick_failed", error=type(exc).__name__)
+                self._log.warning("work_tasks_tick_failed", **failure_fields(exc))
             await self._sleep(WORK_TASKS_SECONDS)
 
     async def _work_task_ship_loop(self) -> None:
@@ -516,7 +517,7 @@ class SchedulerService(Service):
                     if done:
                         self._log.info("work_task_ship", done=done)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("work_task_ship_failed", error=type(exc).__name__)
+                self._log.warning("work_task_ship_failed", **failure_fields(exc))
             await self._sleep(WORK_TASK_SHIP_SECONDS)
 
     async def _relay_health_loop(self) -> None:
@@ -559,7 +560,7 @@ class SchedulerService(Service):
                     if stats["matched"]:
                         self._log.info("tower_reconciled", **stats)
             except Exception as exc:  # noqa: BLE001 Tower 不可达是常态，下一轮再试；不记异常体以免带出地址
-                self._log.warning("tower_reconcile_failed", error=type(exc).__name__)
+                self._log.warning("tower_reconcile_failed", **failure_fields(exc))
             await self._sleep(RECONCILE_SECONDS)
 
     async def _contact_sync_loop(self) -> None:
@@ -661,7 +662,7 @@ class SchedulerService(Service):
                     if hits:
                         self._log.info("assistant_lifecycle", **hits)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("assistant_lifecycle_failed", error=type(exc).__name__)
+                self._log.warning("assistant_lifecycle_failed", **failure_fields(exc))
             await self._sleep(ASSISTANT_LIFECYCLE_SECONDS)
 
     async def _assistant_watch_loop(self) -> None:
@@ -676,7 +677,7 @@ class SchedulerService(Service):
                     if hits:
                         self._log.info("assistant_watch", **hits)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("assistant_watch_failed", error=type(exc).__name__)
+                self._log.warning("assistant_watch_failed", **failure_fields(exc))
             await self._sleep(ASSISTANT_WATCH_SECONDS)
 
     async def _assistant_delivery_loop(self) -> None:
@@ -700,7 +701,7 @@ class SchedulerService(Service):
                     if hits:
                         self._log.info("assistant_delivery", **hits)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("assistant_delivery_failed", error=type(exc).__name__)
+                self._log.warning("assistant_delivery_failed", **failure_fields(exc))
             await self._sleep(ASSISTANT_DELIVERY_SECONDS)
 
     async def _assistant_shift_loop(self) -> None:
@@ -728,7 +729,7 @@ class SchedulerService(Service):
                     if hits:
                         self._log.info("assistant_shift", **hits)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("assistant_shift_failed", error=type(exc).__name__)
+                self._log.warning("assistant_shift_failed", **failure_fields(exc))
             await self._sleep(ASSISTANT_SHIFT_SECONDS)
 
     async def _wecom_provisions_loop(self) -> None:

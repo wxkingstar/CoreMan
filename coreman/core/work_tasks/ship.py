@@ -33,7 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
 from coreman.core.db.models import BusinessSystem, User, WorkTask
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance, Operator, issue_short_token
 from coreman.core.work_tasks import delivery, gate, merge_review
@@ -432,7 +432,7 @@ async def tick(
         try:
             await _run(factory, row_id, issuance, base_url=base_url, http=http)
         except Exception as exc:  # noqa: BLE001 一件出错不拖累别的；留在「正在做」，超时后写明结果不明
-            log.warning("work_task_ship_failed", work_task_id=row_id, error=type(exc).__name__)
+            log.warning("work_task_ship_failed", work_task_id=row_id, **failure_fields(exc))
     return len(claimed)
 
 

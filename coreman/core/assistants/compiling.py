@@ -51,7 +51,7 @@ from coreman.core.db.models import (
     Task,
 )
 from coreman.core.feishu_personal.permissions import NO_MESSAGES
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc
 
 log = get_logger(__name__)
@@ -476,7 +476,7 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
             except Exception as exc:  # noqa: BLE001 一位助理出错不挡别人；只记类型
                 await session.rollback()
                 log.warning(
-                    "assistant_compile_failed", bot_id=str(bot_id), error=type(exc).__name__
+                    "assistant_compile_failed", bot_id=str(bot_id), **failure_fields(exc)
                 )
                 code = "failed"
         if code is not None:

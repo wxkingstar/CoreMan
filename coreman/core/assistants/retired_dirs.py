@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AssistantRetiredDir, Bot, RelayServer
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay.agent_client import AgentError, call_agent
 
 log = get_logger(__name__)
@@ -123,7 +123,7 @@ async def _postpone(
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 推迟不了就下一轮再说
-        log.warning("assistant_dir_postpone_failed", error=type(exc).__name__)
+        log.warning("assistant_dir_postpone_failed", **failure_fields(exc))
 
 
 async def tick(
@@ -161,7 +161,7 @@ async def tick(
                 outcome = await _one(session, cipher, row)
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 一条出错不挡后面的
-            log.warning("assistant_dir_remove_failed", error=type(exc).__name__)
+            log.warning("assistant_dir_remove_failed", **failure_fields(exc))
             await _postpone(factory, row_id, now)
             continue
         if outcome == "removed":

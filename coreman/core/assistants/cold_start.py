@@ -43,7 +43,7 @@ from coreman.core.feishu_personal import ratelimit
 from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.feishu_personal.service import PersonalError
 from coreman.core.feishu_personal.toolbase import Call
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc
 
 log = get_logger(__name__)
@@ -718,7 +718,7 @@ async def _read_samples(
             code = "feishu_unavailable"
         except Exception as exc:  # noqa: BLE001 只记类型
             log.warning(
-                "assistant_voice_regenerate_failed", bot_id=str(bot_id), error=type(exc).__name__
+                "assistant_voice_regenerate_failed", bot_id=str(bot_id), **failure_fields(exc)
             )
             code = "feishu_unavailable"
         await session.commit()
@@ -800,7 +800,7 @@ async def regenerate_voice(
             try:
                 await _release_regenerate(factory, bot_id, now)
             except Exception as exc:  # noqa: BLE001 清不掉就等它过期；只记类型
-                log.warning("assistant_voice_release_failed", error=type(exc).__name__)
+                log.warning("assistant_voice_release_failed", **failure_fields(exc))
 
 
 async def _question_step(
@@ -819,7 +819,7 @@ async def _question_step(
                 groups = await _groups(call, row)
             except Exception as exc:  # noqa: BLE001 列不出来（含字段形状不符）就当没有群；只记类型
                 # 不往外抛：这一次里可能刚刷新过令牌，事务要照常提交。
-                log.warning("assistant_cold_start_groups_failed", error=type(exc).__name__)
+                log.warning("assistant_cold_start_groups_failed", **failure_fields(exc))
                 groups = []
         if not groups:
             # 列不出群就没有可选的：这一题自动跳过，所有者之后在私聊里说。
@@ -900,7 +900,7 @@ async def _visit(
                 # 意外出错也先试着提交：这一次里可能已经刷新过令牌（旧的刷新令牌已经用掉），
                 # 回滚会让授权就此作废。会话本身坏了时提交会再抛，由 `tick` 另开事务往后推。
                 log.warning(
-                    "assistant_cold_start_failed", bot_id=str(bot_id), error=type(exc).__name__
+                    "assistant_cold_start_failed", bot_id=str(bot_id), **failure_fields(exc)
                 )
                 _recover(row, now)
                 code = "failed"
@@ -921,7 +921,7 @@ async def _push_back(
                 _recover(row, now)
             await session.commit()
     except Exception as exc:  # noqa: BLE001 兜底本身出错也不能让循环停下
-        log.warning("assistant_cold_start_push_back_failed", error=type(exc).__name__)
+        log.warning("assistant_cold_start_push_back_failed", **failure_fields(exc))
 
 
 async def tick(
@@ -982,7 +982,7 @@ async def tick(
             # 被叫停时等这一位提交完再退：这一次里可能刚刷新过令牌（见 `watch.finish_round`）。
             code = await watch.finish_round(_visit(factory, cipher, bot_id, now))
         except Exception as exc:  # noqa: BLE001 一位助理出错不挡别人；只记类型
-            log.warning("assistant_cold_start_failed", bot_id=str(bot_id), error=type(exc).__name__)
+            log.warning("assistant_cold_start_failed", bot_id=str(bot_id), **failure_fields(exc))
             await _push_back(factory, bot_id, now)
             code = "failed"
         if code is not None:

@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     User,
     WorkTask,
 )
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.work_tasks import execute, flow, merge_review, patrol, pr_watch, progress
 from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip
 
@@ -898,7 +898,7 @@ async def _events(
                 outcome = await _process(session, ev, now, cfg, client)
         except Exception as exc:  # noqa: BLE001 一条出错不拖累后面的
             log.warning(
-                "github_hooks_event_failed", github_event=ev.event, error=type(exc).__name__
+                "github_hooks_event_failed", github_event=ev.event, **failure_fields(exc)
             )
             outcome = f"error: {type(exc).__name__}"
         ev.processed_at, ev.outcome = now, outcome[:200]

@@ -51,7 +51,7 @@ from coreman.core.db.models import (
 from coreman.core.feishu_cards.compile import MAX_CARD_BYTES
 from coreman.core.feishu_cards.reply_buttons import UsedRow, reply_value
 from coreman.core.feishu_personal.policy import Scope
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc, utcnow
 
 log = get_logger(__name__)
@@ -768,12 +768,12 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
         try:
             counts["assistant_digests_sent"] += int(await _digest_one(factory, bot_id, now))
         except Exception as exc:  # noqa: BLE001 一位助理出错不挡别的
-            log.warning("assistant_digest_failed", bot_id=str(bot_id), error=type(exc).__name__)
+            log.warning("assistant_digest_failed", bot_id=str(bot_id), **failure_fields(exc))
     for bot_id in urgent:
         try:
             counts["assistant_urgent_sent"] += int(await _urgent_one(factory, bot_id, now))
         except Exception as exc:  # noqa: BLE001 一位助理出错不挡别的
-            log.warning("assistant_urgent_failed", bot_id=str(bot_id), error=type(exc).__name__)
+            log.warning("assistant_urgent_failed", bot_id=str(bot_id), **failure_fields(exc))
     return counts
 
 

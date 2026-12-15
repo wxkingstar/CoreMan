@@ -201,6 +201,31 @@ async def test_an_unexpected_error_keeps_the_token_refreshed_in_that_round(
     assert SECRET not in json.dumps(logs, ensure_ascii=False, default=str)
 
 
+async def test_an_unexpected_error_is_logged_with_its_location_not_its_text(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """意外出错时日志要能定位到出错的那一行；异常消息可能夹带对话内容，一个字都不进日志。"""
+    api = install(monkeypatch)
+    who = await assistant(db_session)
+    base = base_time()
+    await primed(db_session, who, base)
+    api.chats = [LI]
+
+    async def before(hit: Hit) -> None:
+        if hit.path == "/im/v1/messages":
+            raise RuntimeError(f"synthetic {SECRET}")
+
+    api.before = before
+    with capture_logs() as logs:
+        counts = await tick(make_session_factory(db_engine), after(base, 30))
+    assert counts["assistant_watch_failed"] == 1
+    (entry,) = [e for e in logs if e["event"] == "assistant_watch_failed"]
+    assert (entry["log_level"], entry["error"]) == ("warning", "RuntimeError")
+    assert entry["exception"].startswith("RuntimeError\n")
+    assert 'assistants/watch.py", line' in entry["exception"] and "in before" in entry["exception"]
+    assert SECRET not in json.dumps(logs, ensure_ascii=False, default=str)
+
+
 async def test_a_round_cancelled_midway_finishes_and_keeps_the_refreshed_token(
     db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

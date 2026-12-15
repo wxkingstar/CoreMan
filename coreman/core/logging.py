@@ -81,6 +81,28 @@ def private_content() -> bool:
     return _private_content.get()
 
 
+def _outline(exc: BaseException) -> str:
+    """「类型 + 调用栈帧」，不带异常消息，也不带局部变量的值。
+
+    `raise ... from ...` 的原因、处理中又抛出时的前一个异常，照标准 traceback 的取舍逐层列在
+    后面，同样只有类型与栈帧。
+    """
+    parts: list[str] = []
+    seen: set[int] = set()
+    link, current = "", exc
+    while id(current) not in seen:  # `raise exc from exc` 会让链指回自己
+        seen.add(id(current))
+        frames = "".join(traceback.format_tb(current.__traceback__))
+        parts.append(f"{link}{type(current).__name__}\n{frames}".rstrip())
+        if current.__cause__ is not None:
+            link, current = "caused by ", current.__cause__
+        elif current.__context__ is not None and not current.__suppress_context__:
+            link, current = "while handling ", current.__context__
+        else:
+            break
+    return "\n".join(parts)
+
+
 def strip_exception_text(_: Any, __: str, event_dict: EventDict) -> EventDict:
     """处理个人助理的内容时，`exc_info` 换成「类型 + 调用栈」，不带异常消息。"""
     exc_info = event_dict.get("exc_info")
@@ -94,9 +116,19 @@ def strip_exception_text(_: Any, __: str, event_dict: EventDict) -> EventDict:
         exc = sys.exc_info()[1]
     del event_dict["exc_info"]
     if exc is not None:
-        frames = "".join(traceback.format_tb(exc.__traceback__))
-        event_dict["exception"] = f"{type(exc).__name__}\n{frames}".rstrip()
+        event_dict["exception"] = _outline(exc)
     return event_dict
+
+
+def failure_fields(exc: BaseException) -> dict[str, str]:
+    """没预料到的异常要记的两个字段：`error`（类型名）与 `exception`（类型 + 调用栈帧）。
+
+    用法：`log.warning("sweep_failed", bot_id=..., **failure_fields(exc))`。任何情况下都不带异常的
+    消息文本（可能夹带对话片段、SQL 参数、平台响应），所以不看是否标记了个人助理的内容。
+    预期内的失败（超时、连接错误、平台返回的错误码）类型名已经说明原因、又可能很频繁，照旧只记
+    `error=type(exc).__name__`。
+    """
+    return {"error": type(exc).__name__, "exception": _outline(exc)}
 
 
 def _static_fields(service: str, instance: str) -> Processor:

@@ -39,7 +39,7 @@ from coreman.core.chat import chat_logs, sessions
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import BackgroundRun, Bot, ChatSession, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay import node_links
 from coreman.core.relay.agent_client import AgentError
 from coreman.core.runtime_nodes import state_mirror
@@ -328,6 +328,6 @@ async def catch_up(
             "rebind_catch_up_failed",
             bot_id=str(bot_id),
             session=str(relay_session_id),
-            error=type(exc).__name__,
+            **failure_fields(exc),
         )
         return False

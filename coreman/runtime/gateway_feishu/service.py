@@ -33,6 +33,7 @@ from coreman.core.bus import app_leases, instances, leases
 from coreman.core.config import get_settings
 from coreman.core.db.models import Bot, BotLease, PlatformApp
 from coreman.core.db.session import make_engine, make_session_factory
+from coreman.core.logging import failure_fields
 from coreman.runtime.base import HEALTH_PORTS, Service
 from coreman.runtime.gateway_common import drain as drain_pacing
 from coreman.runtime.gateway_common.lease_loop import LeaseCoordinator
@@ -255,7 +256,7 @@ class GatewayFeishuService(Service):
                         await app_leases.heartbeat(session, self.instance_id)
                         await session.commit()
                 except Exception as exc:
-                    self._log.error("app_lease_heartbeat_failed", error=type(exc).__name__)
+                    self._log.error("app_lease_heartbeat_failed", **failure_fields(exc))
                 if drain and not self.draining:
                     self.draining = True
                     self.request_stop("drained")

@@ -30,7 +30,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from coreman.core.assistants import sealed
 from coreman.core.db.models import CHAT_LOG_RUNNING, ChatLog, UserReached
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.pricing import estimate
 
 log = get_logger(__name__)
@@ -204,7 +204,7 @@ async def open_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
             )
             await _reach(session, entry)
     except Exception as exc:  # noqa: BLE001 写日志失败绝不能反过来弄挂对话
-        log.warning("chat_log_open_failed", task_id=entry.task_id, error=type(exc).__name__)
+        log.warning("chat_log_open_failed", task_id=entry.task_id, **failure_fields(exc))
         return False
     return True
 
@@ -260,7 +260,7 @@ async def finish_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
         async with session.begin_nested():
             await _finish(session, entry)
     except Exception as exc:  # noqa: BLE001 写日志失败绝不能反过来弄挂对话
-        log.warning("chat_log_finish_failed", task_id=entry.task_id, error=type(exc).__name__)
+        log.warning("chat_log_finish_failed", task_id=entry.task_id, **failure_fields(exc))
         return False
     return True
 
@@ -278,7 +278,7 @@ async def insert_turn(session: AsyncSession, entry: ChatLogEntry) -> bool:
             await _with_cost(session, entry, values)
             await _insert_once(session, entry, values)
     except Exception as exc:  # noqa: BLE001 写日志失败绝不能反过来弄挂收尾
-        log.warning("chat_log_insert_failed", task_id=entry.task_id, error=type(exc).__name__)
+        log.warning("chat_log_insert_failed", task_id=entry.task_id, **failure_fields(exc))
         return False
     return True
 
@@ -328,7 +328,7 @@ async def close_running(
                 .returning(ChatLog.id)
             )
     except Exception as exc:  # noqa: BLE001 写日志失败绝不能反过来弄挂收尾
-        log.warning("chat_log_close_failed", task_id=task_id, error=type(exc).__name__)
+        log.warning("chat_log_close_failed", task_id=task_id, **failure_fields(exc))
         return False
     return closed is not None
 
@@ -409,7 +409,7 @@ class ChatLogWriter:
                 return True
             except Exception as exc:  # noqa: BLE001 写日志失败绝不能反过来弄挂对话
                 # 只记异常类型：values 里是用户消息与模型回复，一个字都不能进日志流。
-                log.warning("chat_log_write_failed", attempt=attempt, error=type(exc).__name__)
+                log.warning("chat_log_write_failed", attempt=attempt, **failure_fields(exc))
                 # committed 在 commit() 之前置位：commit 抛错时这条到底进没进库是二义的，
                 # 重试就可能写出两条一模一样的日志，宁可丢。
                 if committed or attempt >= len(_RETRY_DELAYS):

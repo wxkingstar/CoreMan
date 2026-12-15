@@ -35,7 +35,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.kb.sources import BATCH_CHARS, Batch, Collected, Unit, clip, pack
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.platforms.feishu import FeishuClient
 from coreman.core.platforms.feishu_content import mention_names, render
 
@@ -134,7 +134,7 @@ async def lookup(cipher: Cipher | None, bot: Bot, chat_id: str) -> Info | None:
         config = decrypt_json(cipher, bot.credentials_enc, CREDENTIALS_AAD)
         client = FeishuClient(config["app_id"], config["app_secret"])
     except Exception as exc:  # noqa: BLE001 查不到一律不读这个群
-        log.warning("kb_chat_lookup_failed", error=type(exc).__name__)
+        log.warning("kb_chat_lookup_failed", **failure_fields(exc))
         return None
     try:
         async with asyncio.timeout(LOOKUP_SECONDS):
@@ -146,7 +146,7 @@ async def lookup(cipher: Cipher | None, bot: Bot, chat_id: str) -> Info | None:
             return None
         return Info(name=str(data.get("name") or ""), external=external, humans=int(count))
     except Exception as exc:  # noqa: BLE001 查不到一律不读这个群
-        log.warning("kb_chat_lookup_failed", error=type(exc).__name__)
+        log.warning("kb_chat_lookup_failed", **failure_fields(exc))
         return None
     finally:
         await client.aclose()

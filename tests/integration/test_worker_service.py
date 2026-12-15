@@ -11,6 +11,7 @@ import structlog
 from sqlalchemy import delete, func, select, update
 from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from structlog.testing import capture_logs
 
 from coreman.core.bus import instances, tasks
 from coreman.core.bus.tasks import NewTask
@@ -684,6 +685,26 @@ async def test_pool_is_sized_from_stored_concurrency_and_reported_at_start(
     (line,) = [line for line in _log_lines(capsys) if line["event"] == "db_pool_sized"]
     assert (line["pool_size"], line["max_overflow"]) == expected
     assert line["max_concurrent_tasks"] == (stored or 30)
+
+
+async def test_a_crashed_task_runner_is_logged_with_its_type_and_location(
+    runtime_settings,
+) -> None:  # type: ignore[no-untyped-def]
+    """`_run` 自己崩了（兜底里再出错）：日志要有异常类型与调用栈，消息文本不进日志。"""
+    text = "message body 3a9f"
+
+    async def runner() -> None:
+        raise RuntimeError(f"fail while failing: {text}")
+
+    service = WorkerService(port=0, handlers={})
+    run = asyncio.create_task(runner())
+    await asyncio.wait({run})
+    with capture_logs() as logs:
+        service._on_task_done(7, run)
+    (entry,) = [e for e in logs if e["event"] == "task_runner_crashed"]
+    assert (entry["log_level"], entry["task_id"], entry["error"]) == ("error", 7, "RuntimeError")
+    assert entry["exception"].startswith("RuntimeError\n") and "in runner" in entry["exception"]
+    assert text not in json.dumps(entry)
 
 
 class _Boom:

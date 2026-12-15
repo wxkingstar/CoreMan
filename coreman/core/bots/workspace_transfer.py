@@ -30,7 +30,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, ChatSession, RelayServer, RuntimeNode
 from coreman.core.errors import ApiError
 from coreman.core.knowledge import memory_transfer
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay import node_links
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.runtime_nodes import state_mirror
@@ -813,7 +813,7 @@ async def copy_sessions(
                         log.warning(
                             "session_copy_failed",
                             bot_id=str(bot.id),
-                            error=type(exc).__name__,
+                            **failure_fields(exc),
                             detail=getattr(exc, "detail", None),
                         )
                         return None
@@ -832,7 +832,7 @@ async def copy_sessions(
                 for job in jobs:
                     job.cancel()
     except (AgentError, ApiError, TimeoutError, ValueError, KeyError) as exc:
-        log.warning("session_copy_skipped", bot_id=str(bot.id), error=type(exc).__name__)
+        log.warning("session_copy_skipped", bot_id=str(bot.id), **failure_fields(exc))
     return copied
 
 
@@ -1340,7 +1340,7 @@ async def prepare_switch(
             "workspace_migration_failed",
             bot_id=str(bot.id),
             phase=bot.workspace_phase,
-            error=type(exc).__name__,
+            **failure_fields(exc),
             code=getattr(exc, "code", None),
             detail=getattr(exc, "detail", None),
         )

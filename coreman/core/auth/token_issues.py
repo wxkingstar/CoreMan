@@ -12,6 +12,7 @@ from sqlalchemy import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import BusinessTokenIssue
+from coreman.core.logging import failure_fields
 
 log = structlog.get_logger(__name__)
 
@@ -61,7 +62,7 @@ async def record_issues(
         async with session.begin_nested():
             await session.execute(insert(BusinessTokenIssue), rows)
     except Exception as exc:  # noqa: BLE001
-        log.warning("business_token_issue_record_failed", task_id=task_id, error=type(exc).__name__)
+        log.warning("business_token_issue_record_failed", task_id=task_id, **failure_fields(exc))
         return
     # token_id 不是凭据，可以进日志；令牌本身绝不记录。
     log.info(

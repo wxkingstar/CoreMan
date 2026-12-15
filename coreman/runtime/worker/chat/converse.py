@@ -9,6 +9,7 @@ from coreman.core.bus import outbox
 from coreman.core.chat import dispatch, group_observe, tool_trace
 from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
+from coreman.core.logging import failure_fields
 from coreman.core.relay.client import LiveConflictError
 from coreman.core.relay.sse import (
     ActualModelEvent,
@@ -155,7 +156,7 @@ class ConverseStage(ChatStageBase):
             out.error = exc
             return out
         except Exception as exc:  # noqa: BLE001 任何异常都只算这一轮失败，统一进 _classify
-            ctx.log.warning("task_failed", error=type(exc).__name__)
+            ctx.log.warning("task_failed", **failure_fields(exc))
             out.error = exc
             return out
         finally:

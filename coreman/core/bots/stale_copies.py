@@ -41,7 +41,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting, WorkspaceCopy
 from coreman.core.errors import ApiError
-from coreman.core.logging import get_logger
+from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.labels import relay_label
 
@@ -293,7 +293,7 @@ async def _postpone(
             )
             await session.commit()
     except Exception as exc:  # noqa: BLE001 推迟不了就下一轮再说
-        log.warning("workspace_copy_postpone_failed", error=type(exc).__name__)
+        log.warning("workspace_copy_postpone_failed", **failure_fields(exc))
 
 
 async def tick(
@@ -332,7 +332,7 @@ async def tick(
                 outcome = await _one(session, cipher, row, now)
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 一条出错不挡后面的
-            log.warning("workspace_copy_failed", error=type(exc).__name__)
+            log.warning("workspace_copy_failed", **failure_fields(exc))
             await _postpone(factory, row_id, now)
             continue
         if outcome in counts:
