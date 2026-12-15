@@ -103,8 +103,8 @@ ENTITY_SELECTS = {
     "coreman/core/escalations/service.py": 2,  # session.scalar；只读状态
     "coreman/core/knowledge/installation.py": 1,  # session.scalar
     "coreman/core/reminders.py": 1,  # 交互状态，session.scalar
-    # 写操作确认批次，session.scalar；过期与保留期满的清理取整行后显式还原
-    "coreman/core/systems_catalog/confirm.py": 2,
+    # 写操作确认批次与任务回合收尾查待确认，session.scalar；过期与保留期满的清理取整行后显式还原
+    "coreman/core/systems_catalog/confirm.py": 3,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
     # 没有封存的行）
     "coreman/core/systems_catalog/member_tower.py": 2,

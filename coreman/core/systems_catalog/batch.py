@@ -123,6 +123,11 @@ HINT = (
     "明细下载），点确认后平台逐项执行；超过 50 项时先执行前 5 项并暂停，等提问人核对后继续。"
     "告诉用户需要在卡片上确认，不要说已经完成。"
 )
+# 任务回合：卡片发到任务群或私聊，只有这一轮以其身份做事的人能点（见 `confirm.work_origin`）。
+WORK_NOTE = (
+    "这是任务回合：确认卡发到任务群（没有任务群时发到私聊），只有这一轮以其身份做事的人能点，"
+    "结果交回你接着做。任务会停在等确认，这一轮不要提交结果。"
+)
 
 Scalar = proxy.Scalar
 
@@ -344,7 +349,7 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         return unavailable
     assert member.task_id is not None
     origin = await confirm.confirmable_origin(
-        session, member.task_id, member.user.id, api_tasks=True
+        session, member.task_id, member.user.id, api_tasks=True, work_tasks=True
     )
     if origin is None:
         await session.commit()
@@ -477,7 +482,13 @@ async def submit(ctx: Context, args: proxy.Call) -> dict[str, Any]:
         )
     state.state = {**meta, "enc": cipher.encrypt(_dump(sealed), _aad(state.id))}
     await proxy.record(ctx, system, args.operation_id, op, "batch_proposed")
-    return {"status": "pending_confirmation", "count": len(items), "hint": HINT}
+    task = await session.get(Task, member.task_id)
+    work = task is not None and bool((task.payload or {}).get("work_task_id"))
+    return {
+        "status": "pending_confirmation",
+        "count": len(items),
+        "hint": HINT + WORK_NOTE if work else HINT,
+    }
 
 
 async def _asker_open_id(session: AsyncSession, task_id: int) -> str:

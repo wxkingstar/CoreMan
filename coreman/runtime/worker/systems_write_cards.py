@@ -46,6 +46,8 @@ async def _clicker(
     system's group delivery: by any group member allowed to use the bot)."""
     if origin.kind == "cron_run":
         return await _scheduled_clicker(session, origin, inbound)
+    if (origin.payload or {}).get("work_task_id"):
+        return await _work_clicker(session, origin, inbound)
     if (origin.payload or {}).get("api_client"):
         # A business system started the turn: the card is in the member's private chat, or in
         # the group of a group delivery.
@@ -75,6 +77,27 @@ async def _scheduled_clicker(
         "single",
     ):
         return None
+    return _verified_click(inbound, speaker.user_id)
+
+
+async def _work_clicker(
+    session: AsyncSession, origin: Task, inbound: InboundEvent
+) -> tuple[uuid.UUID, str] | None:
+    """A work task turn's card is in the task's group or a private chat: only the person the turn
+    ran as counts, clicking where the card was sent (`confirm.work_origin`)."""
+    speaker = await resolve_speaker(
+        session, platform="feishu", platform_user_id=inbound.sender_platform_user_id or ""
+    )
+    if not speaker.known or speaker.user_id is None or speaker.user_id != origin.user_id:
+        return None
+    where = await confirm.work_origin(session, origin, speaker.user_id)
+    if where is None or where[0] != inbound.chat_id:
+        return None
+    return _verified_click(inbound, speaker.user_id)
+
+
+def _verified_click(inbound: InboundEvent, user_id: uuid.UUID) -> tuple[uuid.UUID, str] | None:
+    """The click came from Feishu's card callback, by the sender, on the card in this chat."""
     raw = inbound.payload.get("raw") or {}
     header, event = raw.get("header") or {}, raw.get("event") or {}
     operator, context = event.get("operator") or {}, event.get("context") or {}
@@ -86,7 +109,7 @@ async def _scheduled_clicker(
         or operator.get("open_id") != inbound.sender_open_id
     ):
         return None
-    return speaker.user_id, inbound.chat_id
+    return user_id, inbound.chat_id
 
 
 def _answerer(
