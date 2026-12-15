@@ -37,6 +37,15 @@ npm run lint
 npm run build
 ```
 
+没有设置 `TEST_DATABASE_URL` 时，数据库测试会自己用 Docker 起一个临时 PostgreSQL。想让多次运行共用一个临时库，可以先起一个，再让 `TEST_DATABASE_URL` 指向它。三个 `-c` 参数与 CI 的设置相同，CI 关掉它们是因为每个数据库测试结束时都要清空全部业务表：
+
+```bash
+docker run -d --name coreman-test-db -p 127.0.0.1:55432:5432 -e POSTGRES_USER=coreman -e POSTGRES_PASSWORD=coreman -e POSTGRES_DB=coreman_test postgres:16 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+export TEST_DATABASE_URL=postgresql+asyncpg://coreman:coreman@127.0.0.1:55432/coreman_test
+```
+
+测试会清空 `TEST_DATABASE_URL` 指向的库。所以库名按 `_` 或 `-` 分段后，必须有一段是 `test` 或 `dev`（`coreman_test`、`coreman_dev` 可以，`coreman`、`coreman_prod` 不行），否则测试一启动就拒绝执行，不会碰任何库。
+
 改动 Runtime 驱动时，还需在 `runtime_daemon/drivers` 下执行 `go test ./...`。
 
 请勿让测试连接生产数据库。真实平台的权限、回调、网络及 AI CLI 登录状态需要在自己的部署环境中验证；模拟测试通过不代表外部平台接入已完成。

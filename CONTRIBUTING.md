@@ -45,6 +45,15 @@ npm run build
 
 `uv run pytest -n auto` runs the suite in parallel. With `TEST_DATABASE_URL` set, each worker recreates its own database `<name>_gw<N>` on that server, so the role needs `CREATEDB`.
 
+Without `TEST_DATABASE_URL`, the database tests start a temporary PostgreSQL container themselves. To use one throwaway server across runs instead, start it and point `TEST_DATABASE_URL` at it. The three `-c` settings are the ones CI turns off, because every database test ends by truncating all business tables:
+
+```sh
+docker run -d --name coreman-test-db -p 127.0.0.1:55432:5432 -e POSTGRES_USER=coreman -e POSTGRES_PASSWORD=coreman -e POSTGRES_DB=coreman_test postgres:16 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
+export TEST_DATABASE_URL=postgresql+asyncpg://coreman:coreman@127.0.0.1:55432/coreman_test
+```
+
+The tests wipe the database `TEST_DATABASE_URL` names. The run is therefore refused at startup, before anything is touched, unless the database name, split on `_` or `-`, has a part that is exactly `test` or `dev`: `coreman_test` and `coreman_dev` pass, `coreman` and `coreman_prod` do not.
+
 Runtime driver changes also require `go test ./...` from `runtime_daemon/drivers`.
 
 Everything the admin console can do must also be possible from the `coreman` CLI. When you add or change an `/api/admin/*`, `/api/me/*` or `/api/self-reminders/*` endpoint, add the matching command or option in `coreman/admin_cli`, document it in [docs/admin-cli.md](docs/admin-cli.md) and test it in the same pull request. `tests/unit/test_cli_coverage.py` fails when an endpoint path or request-body field has no CLI counterpart; endpoints that must not be exposed (for example those only open to the owner's own console login) go into its `ROUTE_EXEMPT` or `FIELD_EXEMPT` table with a reason.
