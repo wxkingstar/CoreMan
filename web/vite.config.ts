@@ -16,6 +16,7 @@ export default defineConfig({
   build: { outDir: 'dist', emptyOutDir: true },
   test: {
     environment: 'jsdom',
+    setupFiles: ['./tests/setup.ts'],
     server: { deps: { inline: ['element-plus'] } },
     testTimeout: 30000, // router.spec 动态加载 LoginView + Element Plus，空闲时约 2.6s，慢 CI 机上会超默认 5s
   },
