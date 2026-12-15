@@ -163,7 +163,7 @@ Linux 需要用户级 systemd，Debian / Ubuntu 还要先安装 `python3-venv`�
 - **域名与 HTTPS**：在 `.env` 中把 `CADDY_SITE_ADDRESS` 设为你的域名（例如 `coreman.example.com`），`PUBLIC_BASE_URL` 设为对应的 `https://` 地址，Caddy 会自动申请证书。浏览器和所有 Runtime 都需要能访问这个地址。
 - **平台登录与通讯录**：在「团队与用户」建立团队，在「平台应用」配置通讯录同步和登录。确认平台登录可用后，在「设置」中关闭引导管理员登录。
 - **执行边界**：AI CLI 以 Runtime 所属系统用户的权限运行。请为 Runtime 准备独立、最小权限的系统用户，按需隔离文件和网络；提示词约束不能代替操作系统隔离。信任模型见 [安全说明](SECURITY.md)。
-- **升级与备份**：用 `./deploy/coreman build` 构建新版本，再用 `./deploy/coreman upgrade all <标签>` 滚动升级，详见 [运行维护](docs/operations.md)。定期备份 `.env` 和数据库；`MASTER_KEY` 丢失后，库里加密保存的凭证无法解密。
+- **升级与备份**：用 `./deploy/coreman build` 构建新版本，再用 `./deploy/coreman upgrade all <标签>` 滚动升级，详见 [运行维护](docs/operations.md)。定期备份 `.env`、数据库和对象存储，步骤见 [备份与恢复](docs/operations.md#备份与恢复)；`MASTER_KEY` 丢失后，库里加密保存的凭证无法解密。
 
 项目仍处于早期阶段（当前发布版本 0.2.0），`main` 分支持续加入新功能，变更见 [CHANGELOG](CHANGELOG.md)。
 
