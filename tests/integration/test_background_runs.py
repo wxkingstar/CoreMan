@@ -747,6 +747,45 @@ async def test_card_stop_buttons_are_for_the_owner_and_bot_admins(
     assert run.close_reason == "user"
 
 
+@pytest.mark.parametrize(
+    ("sender", "group", "closes"),
+    [
+        ("ou_stranger", True, False),
+        (OWNER, True, True),
+        ("ou_admin", True, True),
+        ("ou_stranger", False, True),
+    ],
+)
+async def test_stop_command_in_a_group_closes_the_phase_only_for_those_the_card_lets_stop(
+    db_engine: AsyncEngine, db_session: AsyncSession, sender: str, group: bool, closes: bool
+) -> None:
+    """群里发「停止」：后台阶段只有卡片上点得动「停止」的人（提问人、员工管理员）关得掉，
+    别人发的不动它，回执也不说「已停止」；私聊照旧。"""
+    from coreman.core.db.models import BotMember
+    from coreman.runtime.worker.commands import do_stop
+
+    bot, relay_row = await feishu_bot(db_session)
+    run = await make_run(db_session, bot, relay_row)
+    admin = User(login_name="admin", display_name="管理员")
+    db_session.add(admin)
+    await db_session.flush()
+    db_session.add_all(
+        [
+            BotMember(bot_id=bot.id, user_id=admin.id),
+            UserIdentity(user_id=admin.id, platform="feishu", platform_user_id="ou_admin"),
+        ]
+    )
+    await db_session.commit()
+    t = await system_task(db_session, bot, "command", {"platform_user_id": sender})
+    ctx = build_ctx(db_engine, t)
+    async with ctx.session_factory() as session:
+        receipt = await do_stop(session, ctx, bot.id, "oc_chat", sender, group=group)
+        await session.commit()
+    await db_session.refresh(run)
+    assert (run.close_reason == "user") == closes
+    assert receipt == msg("stopped" if closes else "nothing_running_own")
+
+
 async def test_reset_closes_the_background_phase_first(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

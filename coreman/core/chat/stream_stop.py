@@ -10,6 +10,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from coreman.core.db.models import Task
+
 CARD_PREFIX = "stop@"
 EVENT_KEY = "stream_stop"
 # 写在后台阶段进程里的一轮：点「停止」先弹确认（会连带停掉后台任务），确认卡上按钮的 level。
@@ -24,6 +26,15 @@ def card_task_id(task_id: int) -> str:
 def parse_card_task_id(value: str) -> int | None:
     match = _TASK_ID.fullmatch(value)
     return int(match.group(1)) if match else None
+
+
+def asked_by(task: Task, platform_user_id: str) -> bool:
+    """这一轮是不是这个人问的。卡片上的「停止」按钮和群里发的「停止」命令都按它认人。
+
+    认任务载荷里记的提问人；没有提问人的任务（平台自己排的）谁来都不算。
+    """
+    asker = str(task.payload.get("platform_user_id") or "")
+    return bool(platform_user_id) and asker == platform_user_id
 
 
 def confirm_card(task_id: int, running: int, locale: str = "zh") -> dict[str, Any]:

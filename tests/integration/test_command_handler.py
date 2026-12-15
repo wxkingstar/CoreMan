@@ -1,5 +1,6 @@
 import uuid
 
+import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -14,15 +15,23 @@ from tests.fakes.fake_relay import FakeRelay
 from tests.integration.worker_helpers import build_ctx, seed_bot
 
 
-async def _command_task(db_session: AsyncSession, bot: Bot, command: str, session_key: str = "zs"):  # type: ignore[no-untyped-def]
+async def _command_task(  # type: ignore[no-untyped-def]
+    db_session: AsyncSession,
+    bot: Bot,
+    command: str,
+    session_key: str = "zs",
+    *,
+    sender: str | None = None,
+):
+    """快车道的命令任务。给了 `sender` 就是群里的：会话键是群，发话人另算。"""
     ev = InboundEvent(
         bot_id=bot.id,
-        platform="wecom",
+        platform=bot.platform,
         platform_msg_id=f"m-{uuid.uuid4()}",
         kind="message",
-        chat_type="single",
+        chat_type="group" if sender else "single",
         chat_id=session_key,
-        sender_platform_user_id=session_key,
+        sender_platform_user_id=sender or session_key,
         payload={"text": command},
         reply_context={"gateway_instance": "gw", "req_id": f"r-{command}"},
     )
@@ -37,7 +46,7 @@ async def _command_task(db_session: AsyncSession, bot: Bot, command: str, sessio
             payload={
                 "command": command,
                 "bot_key": bot.bot_key,
-                "platform_user_id": session_key,
+                "platform_user_id": sender or session_key,
             },
             session_key=session_key,
             inbound_event_id=ev.id,
@@ -46,6 +55,35 @@ async def _command_task(db_session: AsyncSession, bot: Bot, command: str, sessio
     await db_session.commit()
     assert t
     return t
+
+
+async def _running(db_session: AsyncSession, bot: Bot, session_key: str, asker: str | None):  # type: ignore[no-untyped-def]
+    """会话里一条正在执行的对话任务。`asker` 是网关记在载荷里的提问人；平台自己排的没有。"""
+    t = await tasks.enqueue(
+        db_session,
+        NewTask(
+            bot_id=bot.id,
+            kind="chat",
+            payload={"platform_user_id": asker} if asker else {},
+            session_key=session_key,
+        ),
+    )
+    assert t
+    await instances.register(
+        db_session, instance_id="w", service="worker", version="dev", capacity=8
+    )
+    claimed = await tasks.claim(db_session, lane="normal", instance_id="w")
+    assert claimed is not None and claimed.id == t.id
+    await tasks.start(db_session, t.id)
+    await db_session.commit()
+    return t
+
+
+async def _receipt(db_session: AsyncSession, task_id: int) -> str | None:
+    stream = (
+        await db_session.execute(select(TaskStream).where(TaskStream.task_id == task_id))
+    ).scalar_one()
+    return stream.final_text
 
 
 async def test_reset_and_stop(db_engine: AsyncEngine, db_session: AsyncSession) -> None:
@@ -247,6 +285,104 @@ async def test_stop_counts_a_queued_credential_resume_as_something_to_stop(
     assert stream.final_text == msg("stopped")
     resume = await tasks.get(db_session, resume.id)
     assert resume and resume.cancel_requested_at is not None
+
+
+@pytest.mark.parametrize("platform", ["wecom", "feishu"])
+async def test_group_stop_only_cancels_the_speakers_own_task(
+    db_engine: AsyncEngine, db_session: AsyncSession, platform: str
+) -> None:
+    """群里甲、乙各有一条在跑：甲发「停止」只停甲的，乙交代的照样做完，回执也这么说。"""
+    bot, _relay, _cipher = await seed_bot(db_session)
+    bot.platform = platform
+    mine = await _running(db_session, bot, "g1", "zs")
+    theirs = await _running(db_session, bot, "g1", "ls")
+    stop = await _command_task(db_session, bot, "stop", "g1", sender="zs")
+    await CommandHandler().run(build_ctx(db_engine, stop))
+    other = await tasks.get(db_session, theirs.id)
+    assert other and other.cancel_requested_at is None
+    own = await tasks.get(db_session, mine.id)
+    assert own and own.cancel_reason == "user_stop"
+    assert await _receipt(db_session, stop.id) == msg("stopped_own")
+    # 乙自己发「停止」才停得掉；甲那条已经在停，不再算「别人的还在继续」。
+    stop2 = await _command_task(db_session, bot, "stop", "g1", sender="ls")
+    await CommandHandler().run(build_ctx(db_engine, stop2))
+    other = await tasks.get(db_session, theirs.id)
+    assert other and other.cancel_reason == "user_stop"
+    assert await _receipt(db_session, stop2.id) == msg("stopped")
+
+
+@pytest.mark.parametrize("asker", ["ls", None])
+async def test_group_stop_with_nothing_of_ones_own_leaves_the_rest_running_and_says_so(
+    db_engine: AsyncEngine, db_session: AsyncSession, asker: str | None
+) -> None:
+    """发话人自己没有在跑的：别人交代的、平台自己排的（没有提问人）都不动，回执不说「已停止」。"""
+    bot, _relay, _cipher = await seed_bot(db_session)
+    running = await _running(db_session, bot, "g1", asker)
+    stop = await _command_task(db_session, bot, "stop", "g1", sender="zs")
+    await CommandHandler().run(build_ctx(db_engine, stop))
+    row = await tasks.get(db_session, running.id)
+    assert row and row.cancel_requested_at is None
+    assert await _receipt(db_session, stop.id) == msg("nothing_running_own")
+
+
+async def test_group_stop_typed_as_a_chat_message_follows_the_same_rule(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """网关没按命令分流、由对话流水线就地处理的「停止」是同一口径。"""
+    from tests.integration.test_chat_handler import chat_task, run
+
+    bot, _relay, _cipher = await seed_bot(db_session)
+    theirs = await _running(db_session, bot, "g1", "ls")
+    fake = FakeRelay("normal")
+    stop = await chat_task(db_session, bot, "停止", sender="zs", chat_type="group", chat_id="g1")
+    await run(db_engine, stop, fake)
+    other = await tasks.get(db_session, theirs.id)
+    assert other and other.cancel_requested_at is None
+    assert await _receipt(db_session, stop.id) == msg("nothing_running_own")
+    assert fake.requests == []
+
+
+async def test_group_stop_leaves_someone_elses_queued_resume(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """排在别人那一轮后面的续接任务也是别人的：甲发「停止」不取消，本人发才取消。"""
+    from coreman.core.personal_credentials.service import RESUME_KIND
+
+    bot, _relay, _cipher = await seed_bot(db_session)
+    resume = await tasks.enqueue(
+        db_session,
+        NewTask(
+            bot_id=bot.id,
+            kind=RESUME_KIND,
+            payload={"platform_user_id": "ls", "serialize_session": True},
+            session_key="g1",
+        ),
+    )
+    assert resume
+    stop = await _command_task(db_session, bot, "stop", "g1", sender="zs")
+    await CommandHandler().run(build_ctx(db_engine, stop))
+    row = await tasks.get(db_session, resume.id)
+    assert row and row.cancel_requested_at is None
+    assert await _receipt(db_session, stop.id) == msg("nothing_running")
+    stop2 = await _command_task(db_session, bot, "stop", "g1", sender="ls")
+    await CommandHandler().run(build_ctx(db_engine, stop2))
+    row = await tasks.get(db_session, resume.id)
+    assert row and row.cancel_reason == "user_stop"
+    assert await _receipt(db_session, stop2.id) == msg("stopped")
+
+
+async def test_private_stop_still_cancels_whatever_runs_in_the_session(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """私聊不分是谁问的：载荷里记着别的提问人、或根本没有提问人的任务，照旧一起停。"""
+    bot, _relay, _cipher = await seed_bot(db_session)
+    running = [await _running(db_session, bot, "zs", asker) for asker in ("ls", None)]
+    stop = await _command_task(db_session, bot, "stop")
+    await CommandHandler().run(build_ctx(db_engine, stop))
+    for t in running:
+        row = await tasks.get(db_session, t.id)
+        assert row and row.cancel_reason == "user_stop"
+    assert await _receipt(db_session, stop.id) == msg("stopped")
 
 
 async def test_feishu_reset_reply_is_a_new_session_divider(

@@ -384,7 +384,14 @@ class IntakeStage(ChatStageBase):
         elif command == "reset":
             text = await do_reset(session, ctx, intake.bot.id, intake.session_key, pid)
         elif command == "stop":
-            text = await do_stop(session, ctx, intake.bot.id, intake.session_key, pid)
+            text = await do_stop(
+                session,
+                ctx,
+                intake.bot.id,
+                intake.session_key,
+                pid,
+                group=intake.chat_type == "group",
+            )
         else:
             text = msg("help", ctx.locale)
         ctx.log.info("builtin_command", command=command)
