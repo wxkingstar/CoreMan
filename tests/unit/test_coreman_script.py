@@ -376,6 +376,9 @@ args = sys.argv[1:]
 line = " ".join(args)
 with open(os.environ["FAKE_DOCKER_LOG"], "a", encoding="utf-8") as log:
     log.write(f"{line} [tag={os.environ.get('COREMAN_IMAGE_TAG', '')}]\n")
+    if "build" in args:
+        revision = os.environ.get("COREMAN_RUNTIME_BUNDLE_REVISION", "")
+        log.write(f"bundle-revision={revision}\n")
 fail_on = os.environ.get("FAKE_DOCKER_FAIL_ON", "")
 if fail_on and fail_on in line:
     sys.exit(1)
@@ -462,6 +465,10 @@ if args == ["rev-parse", "HEAD"]:
     print("abc1234def5678abc1234def5678abc1234def56")
 elif args == ["rev-parse", "--short", "HEAD"]:
     print("abc1234")
+elif args == ["log", "-1", "--format=%H", "--", "runtime_daemon"]:
+    print("fedcba9876543210fedcba9876543210fedcba98")
+elif args == ["diff", "--quiet", "HEAD", "--", "runtime_daemon"]:
+    sys.exit(1 if os.environ.get("FAKE_GIT_DAEMON_DIRTY") == "1" else 0)
 elif args[:2] == ["diff", "--quiet"]:
     sys.exit(1 if os.environ.get("FAKE_GIT_DIRTY") == "1" else 0)
 sys.exit(0)
@@ -611,6 +618,27 @@ def test_build_tags_with_git_commit(stack: FakeStack) -> None:
     dirty = stack.run("build", FAKE_GIT_DIRTY="1")
     assert dirty.returncode == 0, dirty.stderr
     assert any(c.endswith("[tag=abc1234-dirty]") for c in stack.calls())
+
+
+def test_build_passes_the_daemon_revision_for_runtime_bundles(stack: FakeStack) -> None:
+    """安装包版本里的提交号取 runtime_daemon 最后一次改动的提交，不是这次构建的 HEAD。"""
+    daemon = "fedcba9876543210fedcba9876543210fedcba98"
+
+    def passed() -> str:
+        return [c for c in stack.calls() if c.startswith("bundle-revision=")][-1]
+
+    stack.seed("v1")
+    r = stack.run("build")
+    assert r.returncode == 0, r.stderr
+    assert passed() == f"bundle-revision={daemon}"
+    # 只有别处没提交：镜像标签带 -dirty，安装包的提交号不变（安装包那一层不用重建）。
+    r = stack.run("build", FAKE_GIT_DIRTY="1")
+    assert r.returncode == 0, r.stderr
+    assert passed() == f"bundle-revision={daemon}"
+    # 守护进程目录有没提交的改动：安装包的提交号也标 -dirty。
+    r = stack.run("build", FAKE_GIT_DIRTY="1", FAKE_GIT_DAEMON_DIRTY="1")
+    assert r.returncode == 0, r.stderr
+    assert passed() == f"bundle-revision={daemon}-dirty"
 
 
 def test_build_refuses_to_overwrite_deployed_or_running_tag(stack: FakeStack) -> None:

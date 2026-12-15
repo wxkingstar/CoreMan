@@ -252,6 +252,8 @@ cd "$RELEASE" && .venv/bin/python -m runtime_daemon.install_service --upgrade <�
 
 发布包与同名 `.sha256` 可以从 GitHub Release 附件下载，也可以从运行中的 API 容器复制，例如 `docker cp coreman-api-1-1:/app/runtime_daemon/dist/coreman-runtime-darwin-arm64.tar.gz .`。从源码运行 API 时，先执行 `python3 runtime_daemon/build.py`，发布包在 `runtime_daemon/dist/`。
 
+升级后在后台运行时列表的展开行（「Daemon 版本」）或 `coreman runtimes list` 的「版本」列核对。版本形如 `0.2.0+1a2b3c4d5e6f`：`+` 后面是发布包构建时 `runtime_daemon/` 最后一次改动的提交（前 12 位，构建时该目录有未提交的改动再带 `-dirty`）。只改了别处的提交不改变它，所以版本相同就是同一份守护进程源码，与其他节点不同的就是漏升的。只有纯版本号的节点，装的是引入提交号之前构建的包、不在 Git 仓库里构建的包，或是从源码直接运行的。
+
 ### 旧版本首次升级
 
 较早安装的节点，其安装工具还没有 `--upgrade` 参数，上面的命令会直接报参数错误。判断方法：当前版本目录下仍有 `relay_agent/`，或在版本目录下执行 `.venv/bin/python -m runtime_daemon.install_service --help`，输出里没有 `--upgrade`。
@@ -320,6 +322,8 @@ python3 runtime_daemon/build.py
 ```
 
 构建机需要 Go 1.24+、Python/pip 和依赖下载网络。输出为 `runtime_daemon/dist/coreman-runtime-{linux,darwin}-{amd64,arm64}.tar.gz` 及 SHA256；可通过 `RUNTIME_BUNDLE_DIR` 指向其他发布目录。产物不包含用户工作区、历史会话或 AI 凭据。
+
+`build.py` 把源码的提交号记进安装包，节点上报的版本带上它（见「升级」）。在 Git 仓库里构建时自己读取；镜像构建阶段没有 `.git`，由 `deploy/coreman build` 和发布工作流算好，经构建参数 `RUNTIME_BUNDLE_REVISION` 传给 `build.py --revision`。直接 `docker compose build`（没传这个参数）或从源码压缩包构建时，安装包照常生成，版本是不带提交号的纯版本号。
 
 本地调试可从解压后的安装包目录运行（终端下日志同时输出到 stderr）：
 

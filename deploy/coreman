@@ -475,6 +475,11 @@ worktree_dirty() {
     || [[ -n "$(git -C "$ROOT" ls-files --others --exclude-standard -- "${IMAGE_PATHS[@]}")" ]]
 }
 
+daemon_dirty() {
+  ! git -C "$ROOT" diff --quiet HEAD -- runtime_daemon \
+    || [[ -n "$(git -C "$ROOT" ls-files --others --exclude-standard -- runtime_daemon)" ]]
+}
+
 cmd_build() {
   local tag="" force=0 short="" reason
   while [[ $# -gt 0 ]]; do
@@ -493,6 +498,13 @@ cmd_build() {
       short="$short-dirty"
     fi
     export COREMAN_BUILD_REVISION
+    # 运行时安装包版本里的提交号：runtime_daemon 最后一次改动的提交（与 build.py 自己从 Git 取的一致）。
+    # 别处的提交不改变它，守护进程没变的发布不用重建安装包。
+    COREMAN_RUNTIME_BUNDLE_REVISION="$(git -C "$ROOT" log -1 --format=%H -- runtime_daemon)"
+    if [[ -n "$COREMAN_RUNTIME_BUNDLE_REVISION" ]] && daemon_dirty; then
+      COREMAN_RUNTIME_BUNDLE_REVISION="$COREMAN_RUNTIME_BUNDLE_REVISION-dirty"
+    fi
+    export COREMAN_RUNTIME_BUNDLE_REVISION
   fi
   [[ -n "$tag" ]] || tag="${short:-$EXPLICIT_IMAGE_TAG}"
   [[ -n "$tag" ]] || { echo "无法从 Git 推导镜像标签，请用 --tag 指定" >&2; return 2; }
