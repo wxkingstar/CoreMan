@@ -4,6 +4,7 @@ import re
 import uuid
 from typing import Literal
 
+import httpx
 import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
@@ -26,7 +27,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.observations import HealthObservation, save_health
-from coreman.core.runtime_nodes.transport import NODE_ERRORS
+from coreman.core.runtime_nodes.transport import NODE_DRAINING, NODE_ERRORS, NODE_OFFLINE
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.worker_helpers import build_ctx, seed_bot, turn_block, user_input
@@ -774,7 +775,38 @@ async def test_allowlist_and_commands_come_before_relay_check(
     assert (await stream_of(db_session, t2.id)).final_text == msg("help")  # 命令不需要 relay
     t3 = await chat_task(db_session, bot, "你好", sender="nobody")
     await run(db_engine, t3, fake)
-    assert (await stream_of(db_session, t3.id)).final_text == msg("relay_error", relay="未配置")
+    # 没有可用的运行时：说清要找这位员工的管理员，不是「连接出错，稍后再试」。
+    reply = (await stream_of(db_session, t3.id)).final_text or ""
+    assert reply == msg("runtime_unconfigured")
+    assert "请稍后再试" not in reply and "连接出现错误" not in reply and "未配置" not in reply
+    result = await tasks.get(db_session, t3.id)
+    assert result is not None and result.status == "failed"
+    assert result.error_code == "relay_unavailable"
+
+
+@pytest.mark.parametrize(
+    ("reason", "key"), [(NODE_OFFLINE, "runtime_offline"), (NODE_DRAINING, "runtime_draining")]
+)
+async def test_unavailable_node_tells_the_user_to_wait_for_it_or_find_an_admin(
+    db_engine: AsyncEngine, db_session: AsyncSession, reason: str, key: str
+) -> None:
+    """节点离线或在维护：回的是这件事本身，记录里的错误码与原因照旧。"""
+    bot, _, _ = await seed_bot(db_session)
+    fake = FakeRelay("normal")
+    fake.transport = httpx.MockTransport(lambda request: httpx.Response(503, text=reason))
+    task = await chat_task(db_session, bot, "你好")
+    await run(db_engine, task, fake)
+
+    reply = (await stream_of(db_session, task.id)).final_text or ""
+    assert reply == msg(key, relay="node-1 / claude")
+    assert "请稍后再试" not in reply and "连接出现错误" not in reply and "排空" not in reply
+    result = await tasks.get(db_session, task.id)
+    assert result is not None and result.status == "failed"
+    assert result.error_code == "RelayError"
+    assert result.error_message == f"RelayError: HTTP 503: {reason}"
+    log = (await db_session.execute(select(ChatLog).where(ChatLog.task_id == task.id))).scalar_one()
+    assert log.status == "error" and log.error_code == "RelayError"
+    assert log.error_message == f"RelayError: HTTP 503: {reason}"
 
 
 async def test_feishu_union_private_message_establishes_notification_target(db_engine, db_session):

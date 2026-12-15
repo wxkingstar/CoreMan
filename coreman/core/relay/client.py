@@ -20,6 +20,7 @@ from coreman.core.db.models import RelayServer
 from coreman.core.relay.sse import SseEvent, SseParser
 from coreman.core.runtime_nodes.transport import (
     NODE_ERRORS,
+    NODE_UNAVAILABLE,
     SANDBOX_EXTENSION,
     SLOTLESS_EXTENSION,
     TOTAL_TIMEOUT_EXTENSION,
@@ -31,7 +32,14 @@ _AUTH_MARKERS = ("not logged in", "/login", "401")
 
 
 class RelayError(Exception):
-    """访问 relay 接口失败。"""
+    """访问 relay 接口失败。
+
+    Attributes:
+        unavailable: 节点不会接这次调用时的原因（`NODE_OFFLINE` / `NODE_DRAINING`），其余为 None。
+            只多带这个标记、不另起异常类型：类型名和原因文本照旧，按它们做的重试与健康判断不受影响
+    """
+
+    unavailable: str | None = None
 
 
 class UnsandboxedPoolRequest(RelayError):
@@ -351,7 +359,11 @@ class RelayClient:
                         raise LiveConflictError(code)
                     if resp.status_code == 500 and (reason := _prepare_failure(body)) is not None:
                         raise WorkspacePrepareError(reason)
-                    raise RelayError(f"HTTP {resp.status_code}: {body}")
+                    refused = RelayError(f"HTTP {resp.status_code}: {body}")
+                    if resp.status_code == 503 and body in NODE_UNAVAILABLE:
+                        # 提交时节点就不接单（离线、停用、排空）。
+                        refused.unavailable = body
+                    raise refused
                 lines = resp.aiter_lines()
                 while not parser.done:
                     line = await _next_line(lines, deadline)
@@ -368,7 +380,11 @@ class RelayClient:
         except httpx.HTTPError as exc:
             if str(exc) in NODE_ERRORS:
                 raise RelayInterruptedError(f"运行时中断: {exc}", code=str(exc)) from exc
-            raise RelayError(f"连接失败: {type(exc).__name__}") from exc
+            failed = RelayError(f"连接失败: {type(exc).__name__}")
+            if str(exc) in NODE_UNAVAILABLE:
+                # 排队期间发现节点不会再接单。
+                failed.unavailable = str(exc)
+            raise failed from exc
         for event in parser.flush():
             yield event
         # relay 已经以 x_relay_error 交代了失败原因（有的驱动失败时不补 finish chunk）：原因已经
