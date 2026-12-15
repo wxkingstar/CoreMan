@@ -167,11 +167,24 @@ MESSAGES: dict[str, dict[str, str]] = {
             "原因：本机运行时已放弃本轮请求（control_lost）。"
             "请检查节点的控制轮询超时、控制租约失效或运行时停止日志。"
         ),
-        "run_interrupted": (
-            "抱歉，这次任务执行到一半中断了（运行时 {relay}），回复没有完成，"
-            "已经做的修改可能保留了一部分。可以回复「继续」接着做；"
-            "如果反复中断，请发送 /new 开启新会话，或把任务拆小一些。"
+        # 一轮做到一半被打断的收尾说明，各处同一个句式：发生了什么（interrupt_run / stuck /
+        # hard_ttl / worker_lost）+ 已完成的内容在哪（interrupt_kept_*）+ 下一步。下一步只有
+        # 两句：运行时有过输出、会话里记着做到哪的说 interrupt_continue，否则说 interrupt_resend。
+        "interrupt_run": "这一轮中断了（运行时 {relay}），没有做完。",
+        "interrupt_stuck": (
+            "这一轮已经 {minutes} 分钟没有任何动静（不是在等已知的长任务），"
+            "平台判断卡住了，已自动停止。"
         ),
+        "interrupt_hard_ttl": (
+            "这一轮已经运行了 {minutes} 分钟，超过单次最长运行时间，已自动停止。"
+        ),
+        "interrupt_worker_lost": "平台处理这条消息时意外中断了，这一轮没有做完。",
+        "interrupt_kept_above": "已经写出的内容保留在上面。",
+        "interrupt_kept_partial": "已经做的修改可能保留了一部分。",
+        "interrupt_continue": "回复「继续」（群聊里请 @ 我），我会从停下的地方接着做。",
+        "interrupt_resend": "这一轮还没有任何产出，请把刚才的消息重新发送一次。",
+        "interrupt_run_repeat": "如果反复中断，请发送 /new 开启新会话，或把任务拆小一些。",
+        "interrupt_group_notice": "刚才这条处理中断了（{reason}），详情见上面的卡片。",
         "relay_error_text": "⚠️ AI 服务返回了错误，请稍后重试。",
         "empty_stream": (
             "⚠️ AI 服务返回了空回复，可能是服务瞬时异常，请重试。"
@@ -195,20 +208,20 @@ MESSAGES: dict[str, dict[str, str]] = {
         "background_turn_prefix": "**后台任务有新进展**",
         "background_stopped_notice": (
             "⏹ 后台任务已停止（已跑 {elapsed}）。没做完的：\n{lines}\n\n"
-            "需要的话说「接着做」，我会看会话记录从停下的地方继续。"
+            "回复「继续」（群聊里请 @ 我），我会从停下的地方接着做。"
         ),
         "background_switched_notice": (
             "⏹ 这位 AI 员工的运行时或模型刚换过，后台任务随之停止（已跑 {elapsed}）。没做完的：\n"
             "{lines}\n\n"
-            "需要的话说「接着做」，我会看会话记录从停下的地方继续。"
+            "回复「继续」（群聊里请 @ 我），我会从停下的地方接着做。"
         ),
         "background_expired_notice": (
             "⏹ 后台任务到了任务时限，已停止（已跑 {elapsed}）。没做完的：\n{lines}\n\n"
-            "需要的话说「接着做」，我会看会话记录从停下的地方继续。"
+            "回复「继续」（群聊里请 @ 我），我会从停下的地方接着做。"
         ),
         "background_lost_notice": (
-            "❌ 后台任务因运行节点中断而停止（已跑 {elapsed}）。工作区里已经写下的改动还在，"
-            "需要的话说「接着做」。"
+            "❌ 后台任务因运行节点中断而停止（已跑 {elapsed}）。工作区里已经写下的改动还在。"
+            "回复「继续」（群聊里请 @ 我），我会从停下的地方接着做。"
         ),
         "busy_bg_title": "后台任务还在进行",
         "busy_bg_ask": "上一位提问人交代的 {n} 项后台任务还在跑，你的消息会等它们做完再处理。",
@@ -248,7 +261,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "bg_truncated": "...(本段过长已截断，完整见 [链接>>]({url}))",
         "bg_done_prefix": "✅ 回复已生成\n\n",
         "bg_done_plain": "✅ 回复已生成",
-        "bg_ttl_expired": "⏳ 任务运行超时，已终止后台等待{link}",
+        "bg_ttl_expired": "⏳ {notice}{link}",
         "long_task_done": "✅ 回复已生成（耗时 {seconds} 秒），请查看上方内容。",
         # 定时任务推送（cron_handler / scheduler.cron）：头尾让用户分清定时推送与对话回复。
         "cron_push_header": "**{name}**\n> 机器人：{bot} | 耗时：{seconds} 秒\n\n",
@@ -625,11 +638,33 @@ MESSAGES: dict[str, dict[str, str]] = {
             "ノードの制御ポーリングのタイムアウト、制御リースの失効、"
             "または実行ノードの停止ログを確認してください。"
         ),
-        "run_interrupted": (
-            "申し訳ありません。タスクが途中で中断され、回答は完了していません"
-            "（インスタンス {relay}）。すでに行った変更は一部残っている可能性があります。"
-            "「続けて」と返信すると再開できます。繰り返し中断する場合は /new で"
-            "新しいセッションを開始するか、タスクを小さく分けてください。"
+        "interrupt_run": "この回は中断され（インスタンス {relay}）、完了していません。",
+        "interrupt_stuck": (
+            "この回は {minutes} 分間まったく動きがなく（既知の長時間処理の待機ではありません）、"
+            "停止したとプラットフォームが判断したため、自動的に停止しました。"
+        ),
+        "interrupt_hard_ttl": (
+            "この回は {minutes} 分間実行され、1 回あたりの最長実行時間を超えたため、"
+            "自動的に停止しました。"
+        ),
+        "interrupt_worker_lost": (
+            "プラットフォーム側でこのメッセージの処理が予期せず中断され、この回は完了していません。"
+        ),
+        "interrupt_kept_above": "ここまでに書き出した内容は上に残っています。",
+        "interrupt_kept_partial": "すでに行った変更は一部残っている可能性があります。",
+        "interrupt_continue": (
+            "「続けて」と返信すると（グループでは @ を付けてください）、"
+            "止まったところから再開します。"
+        ),
+        "interrupt_resend": (
+            "この回はまだ何も出力していないため、先ほどのメッセージをもう一度送信してください。"
+        ),
+        "interrupt_run_repeat": (
+            "繰り返し中断する場合は /new で新しいセッションを開始するか、"
+            "タスクを小さく分けてください。"
+        ),
+        "interrupt_group_notice": (
+            "先ほどの処理は中断されました（{reason}）。詳細は上のカードをご覧ください。"
         ),
         "relay_error_text": (
             "⚠️ AI サービスがエラーを返しました。しばらくしてから再試行してください。"
@@ -671,22 +706,27 @@ MESSAGES: dict[str, dict[str, str]] = {
         "background_turn_prefix": "**バックグラウンドタスクに進展がありました**",
         "background_stopped_notice": (
             "⏹ バックグラウンドタスクを停止しました（実行時間 {elapsed}）。未完了：\n{lines}\n\n"
-            "「続けて」と送れば、会話記録から止まったところを続けます。"
+            "「続けて」と返信すると（グループでは @ を付けてください）、"
+            "止まったところから再開します。"
         ),
         "background_switched_notice": (
             "⏹ この AI 社員のランタイムまたはモデルが切り替わったため、バックグラウンドタスクを"
             "停止しました（実行時間 {elapsed}）。未完了：\n{lines}\n\n"
-            "必要であれば「続けて」と伝えてください。会話の記録を見て、止まったところから続けます。"
+            "「続けて」と返信すると（グループでは @ を付けてください）、"
+            "止まったところから再開します。"
         ),
         "background_expired_notice": (
             "⏹ タスクの制限時間に達したため停止しました（実行時間 {elapsed}）。"
             "未完了：\n{lines}\n\n"
-            "「続けて」と送れば、会話記録から止まったところを続けます。"
+            "「続けて」と返信すると（グループでは @ を付けてください）、"
+            "止まったところから再開します。"
         ),
         "background_lost_notice": (
             "❌ 実行ノードが中断したため、バックグラウンドタスクが停止しました"
             "（実行時間 {elapsed}）。"
-            "作業ディレクトリに書かれた変更は残っています。「続けて」と送れば続けます。"
+            "作業ディレクトリに書かれた変更は残っています。"
+            "「続けて」と返信すると（グループでは @ を付けてください）、"
+            "止まったところから再開します。"
         ),
         "busy_bg_title": "バックグラウンドタスク実行中",
         "busy_bg_ask": (
@@ -735,9 +775,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "bg_truncated": "...(この段落は長いため省略。全文は [リンク>>]({url}))",
         "bg_done_prefix": "✅ 返信を生成しました\n\n",
         "bg_done_plain": "✅ 返信を生成しました",
-        "bg_ttl_expired": (
-            "⏳ タスクの実行がタイムアウトしたため、バックグラウンド待機を終了しました{link}"
-        ),
+        "bg_ttl_expired": "⏳ {notice}{link}",
         "long_task_done": "✅ 返信を生成しました（所要 {seconds} 秒）。上の内容をご確認ください。",
         "observe_muted": (
             "承知しました。これから 2 時間、このグループでは @ されたときだけ発言します。"

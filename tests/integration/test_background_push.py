@@ -218,10 +218,45 @@ async def test_hard_ttl_cancels_and_notifies(
     row = await tasks.get(db_session, t.id)
     assert row and row.status == "timed_out"
     items = (await db_session.execute(select(OutboxItem))).scalars().all()
-    assert any(msg("bg_ttl_expired", link="").split("{")[0] in i.payload["markdown"] for i in items)
+    # 到点时运行时还一个事件都没回：说明运行了多久，下一步是重新发送（不是回复「继续」）。
+    notice = msg("interrupt_hard_ttl", minutes=0) + msg("interrupt_resend")
+    assert any(
+        msg("bg_ttl_expired", notice=notice, link="") in i.payload["markdown"] for i in items
+    )
+    assert ((await stream_of(db_session, t.id)).final_text or "").endswith(notice)
     log = (await db_session.execute(select(ChatLog).where(ChatLog.task_id == t.id))).scalar_one()
     assert log.status == "timeout" and fake.aborted == 1
     assert uuid.UUID(str(bot.id))
+
+
+async def test_hard_ttl_after_output_keeps_the_text_and_says_how_to_go_on(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """写了一半到了硬超时：正文留着，说明接在正文后面，写明运行了多久、回复「继续」接着做。"""
+    SCENARIOS["text_then_hang"] = lambda: [_text("写到一半"), _text("不会到这里"), FINISH, DONE]
+    bot, _, _ = await seed_bot(db_session)
+    await db_session.commit()
+    t = await chat_task(db_session, bot, "永远不结束")
+    fake = FakeRelay("text_then_hang", chunk_delay=30.0)
+    ctx = build_ctx(db_engine, t, relay_client_factory=lambda _r: fake.client())
+
+    class NearlyExpired(ChatTaskHandler):
+        def _after_supervisor(self, pre):
+            # 模拟已经运行到离硬超时（7200 秒）只差 2 秒。
+            pre.supervisor.started_at -= 7198
+
+    await asyncio.wait_for(NearlyExpired(timing=FAST).run(ctx), 20)
+    await ctx.chat_logs.drain(5)
+    row = await tasks.get(db_session, t.id)
+    assert row and row.status == "timed_out" and row.error_code == "hard_ttl"
+    what = msg("interrupt_hard_ttl", minutes=120)
+    s = await stream_of(db_session, t.id)
+    assert (s.final_text or "").endswith(
+        "写到一半\n\n" + what + msg("interrupt_kept_above") + msg("interrupt_continue")
+    )
+    items = (await db_session.execute(select(OutboxItem))).scalars().all()
+    pushed = msg("bg_ttl_expired", notice=what + msg("interrupt_continue"), link="")
+    assert any(pushed in i.payload["markdown"] for i in items)
 
 
 async def test_user_stop_after_switch_is_not_done(
@@ -495,4 +530,6 @@ async def test_a_turn_silent_far_past_suspected_stuck_is_stopped_with_a_reason(
     assert row and row.status == "timed_out" and row.error_code == "stuck_timeout"
     s = await stream_of(db_session, t.id)
     assert "平台判断卡住了，已自动停止" in (s.final_text or "")
+    # 运行时这一轮调过工具，会话里记着做到了哪：下一步和别的中断一样是回复「继续」。
+    assert (s.final_text or "").endswith(msg("interrupt_continue"))
     assert fake.aborted == 1

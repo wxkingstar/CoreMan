@@ -152,7 +152,9 @@ async def test_reap_lost_tasks_reaps_the_whole_batch(
     async with make_session_factory(db_engine)() as session:
         stream = await streams.get(session, healthy)
         assert stream is not None and stream.is_complete
-        assert stream.final_text == f"做到一半-{healthy}\n\n" + msg("worker_lost")
+        assert stream.final_text == f"做到一半-{healthy}\n\n" + (
+            msg("interrupt_worker_lost") + msg("interrupt_kept_above") + msg("interrupt_continue")
+        )
         # 解不开的那条流照样结掉，只是没有中断前的正文。
         assert await raw(
             session, "SELECT is_complete FROM task_streams WHERE task_id = :id", id=poisoned

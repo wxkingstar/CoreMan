@@ -113,7 +113,9 @@ async def test_reaping_a_lost_task_reads_the_payload_and_the_partial_text(
     async with factory() as other:
         row = await streams.get(other, task_id)
         assert row is not None and row.is_complete
-        assert row.final_text == f"半截：{SECRET}\n\n" + msg("worker_lost")
+        assert row.final_text == f"半截：{SECRET}\n\n" + (
+            msg("interrupt_worker_lost") + msg("interrupt_kept_above") + msg("interrupt_continue")
+        )
     # 对话记录里的会话取自任务载荷里的消息：读到的是明文才取得到。
     assert (
         await raw(db_session, "SELECT chat_id FROM chat_logs WHERE task_id = :id", id=task_id)

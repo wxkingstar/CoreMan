@@ -71,7 +71,7 @@ class ClassifyStage(ChatStageBase):
         """
         locale, text, url = ctx.locale, pre.writer.pending_text, pre.session_url
         if out.cancelled:
-            return self._cancelled(ctx, text, out.reason)
+            return self._cancelled(ctx, pre, out, text)
         if out.collaboration_handoff:
             return Verdict("success", "succeeded", None, None, "")
         if out.relay_error:
@@ -119,7 +119,14 @@ class ClassifyStage(ChatStageBase):
         if isinstance(out.error, RelayInterruptedError):
             detail = msg("runtime_control_lost", locale) if out.error.code == "control_lost" else ""
             error_message = f"RelayInterruptedError: {out.error}"
-            final_text = msg("run_interrupted", locale, relay=pre.relay_label or pre.relay.name)
+            # 终稿不带已经流出的正文，所以说的是「修改可能保留了一部分」，不是「保留在上面」。
+            final_text = self._interrupted(
+                ctx,
+                out,
+                "interrupt_run",
+                kept="interrupt_kept_partial",
+                relay=pre.relay_label or pre.relay.name,
+            ) + msg("interrupt_run_repeat", locale)
             if detail:
                 error_message += f"; {detail}"
             return Verdict(
@@ -235,7 +242,23 @@ class ClassifyStage(ChatStageBase):
         """一个字也没说、一个工具也没调，却是正常收尾时给用户的交代。"""
         return msg("no_text_no_tools", ctx.locale)
 
-    def _cancelled(self, ctx: TaskContext, text: str, reason: str | None) -> Verdict:
+    def _interrupted(
+        self,
+        ctx: TaskContext,
+        out: Outcome,
+        what: str,
+        *,
+        kept: str | None = None,
+        **params: object,
+    ) -> str:
+        """被打断的轮次的收尾说明：运行时这一轮有过输出才说回复「继续」，否则请对方重发。"""
+        from coreman.core.chat.liveness import interrupt_closing
+
+        return interrupt_closing(what, ctx.locale, resumable=out.saw_event, kept=kept, **params)
+
+    def _cancelled(self, ctx: TaskContext, pre: Prepared, out: Outcome, text: str) -> Verdict:
+        reason = out.reason
+        kept = "interrupt_kept_above" if text.strip() else None
         if reason == "collaboration_budget_exhausted":
             notice = "本轮调用已达到安全上限，为避免重复消耗已停止。尚未确认任务完成。"
             return Verdict(
@@ -249,15 +272,26 @@ class ClassifyStage(ChatStageBase):
         if reason == "stuck_timeout":
             from coreman.core.chat.liveness import STUCK_STOP_SECONDS
 
-            notice = (
-                f"这一轮已经 {STUCK_STOP_SECONDS // 60} 分钟没有任何动静（不是在等已知的长任务），"
-                "平台判断卡住了，已自动停止。已经写出的内容留在这里，可以再发一次让我接着做。"
+            notice = self._interrupted(
+                ctx, out, "interrupt_stuck", kept=kept, minutes=STUCK_STOP_SECONDS // 60
             )
             return Verdict(
                 "timeout",
                 "timed_out",
                 "stuck_timeout",
                 "长时间没有动静，已自动停止",
+                f"{text.rstrip()}\n\n{notice}" if text.strip() else notice,
+            )
+        if reason == "hard_ttl":
+            # 运行了多久从看护器计时的起点算，和它判到点用的是同一个起点。
+            minutes = int(ctx.clock() - pre.supervisor.started_at) // 60
+            notice = self._interrupted(ctx, out, "interrupt_hard_ttl", kept=kept, minutes=minutes)
+            return Verdict(
+                "timeout",
+                # 硬 TTL 是平台主动掐的超时，任务态要与「用户取消」分开，运营才看得出差别。
+                "timed_out",
+                "hard_ttl",
+                "任务被取消（超时）",
                 f"{text.rstrip()}\n\n{notice}" if text.strip() else notice,
             )
         if reason == "user_stop":
@@ -278,8 +312,7 @@ class ClassifyStage(ChatStageBase):
             )
         return Verdict(
             "timeout",
-            # 硬 TTL 是平台主动掐的超时，任务态要与「用户取消」分开，运营才看得出差别。
-            "timed_out" if reason == "hard_ttl" else "cancelled",
+            "cancelled",
             reason or "cancelled",
             "任务被取消（超时）",
             text or msg("worker_lost", ctx.locale),

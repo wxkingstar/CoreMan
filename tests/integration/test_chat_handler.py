@@ -401,7 +401,7 @@ async def test_runtime_interruption_does_not_change_model_health(
     if node_error == "control_lost":
         assert "本机运行时已放弃本轮请求" in (log.error_message or "")
         reply = (await stream_of(db_session, task.id)).final_text or ""
-        assert "执行到一半中断了" in reply
+        assert "这一轮中断了" in reply and msg("interrupt_continue") in reply
         assert "control_lost" not in reply
         assert "控制轮询" not in reply
         assert "控制租约" not in reply

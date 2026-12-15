@@ -584,7 +584,7 @@ class FinalizeStage(ChatStageBase):
         card = offer or card
         if out.reason == "hard_ttl":
             # 硬 TTL 是「被掐掉」，不是完成：只发终止通知，不发 ✅ 完成推送。
-            await supervisor.on_expired()
+            await supervisor.on_expired(resumable=out.saw_event)
             await pre.writer.complete(verdict.final_text, pending_card=card)
         elif supervisor.switched:
             # 只有真成功才配 ✅：出错 / 超时 / 被停都走不冠完成前缀的那条路。
