@@ -602,6 +602,49 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  it('keeps what was typed when sending the comment fails', async () => {
+    vi.mocked(workTasks.comment).mockRejectedValueOnce(new Error('network down'))
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    const input = wrapper.find('textarea[data-test="comment-input"], [data-test="comment-input"] textarea')
+    await input.setValue('写了很久的一段话')
+    await wrapper.find('[data-test="comment-submit"]').trigger('click')
+    await flushPromises()
+    expect((input.element as HTMLTextAreaElement).value).toBe('写了很久的一段话')
+    // 失败后还能再发：这次成功才清空。
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.comment).mockResolvedValueOnce(base)
+    await wrapper.find('[data-test="comment-submit"]').trigger('click')
+    await flushPromises()
+    expect((input.element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('sends a comment once when it is submitted again before the first one returns', async () => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    let finish: (value: typeof base) => void = () => {}
+    vi.mocked(workTasks.comment).mockClear()
+    vi.mocked(workTasks.comment).mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    const input = wrapper.find('textarea[data-test="comment-input"], [data-test="comment-input"] textarea')
+    await input.setValue('补一句')
+    await wrapper.find('[data-test="comment-submit"]').trigger('click')
+    // 第一条还没返回：再按一次 ⌘Enter、再点一次按钮，都不该再发。
+    await input.trigger('keydown.enter', { metaKey: true })
+    await wrapper.find('[data-test="comment-submit"]').trigger('click')
+    expect(workTasks.comment).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-test="comment-submit"]').attributes('disabled')).toBeDefined()
+    finish(base)
+    await flushPromises()
+    expect((input.element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
   it('marks people and AI employees in the history and tags each line by its kind', async () => {
     const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
     const ev = (id: number, kind: string, actor_type: 'human' | 'bot' | 'system', actor_name: string, human_text: string) =>
