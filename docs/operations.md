@@ -90,7 +90,7 @@ API 升级先重载 Caddy 的指标隔离规则，再迁移并逐台健康升级
 
 ### 管理命令
 
-管理后台的常用操作（AI 员工、技能、技能审批、业务系统、团队与用户）可以用 `./deploy/coreman bots|skills|approvals|systems|teams|users|api …` 在服务器上执行，见 [管理命令](admin-cli.md)。
+管理后台的操作（AI 员工、技能、业务系统、团队与用户、运行时、定时任务、任务等）可以用 `./deploy/coreman <命令组> …` 在服务器上执行，[管理命令](admin-cli.md) 里的命令组都能用，`./deploy/coreman help` 列出全部命令组。
 
 ### 运行状态
 
