@@ -379,9 +379,10 @@ async def test_a_request_too_large_for_the_card_is_not_staged(
 async def test_a_turn_the_owner_cannot_confirm_on_the_spot_sends_nothing(
     client: httpx.AsyncClient, app: Any, db_session: AsyncSession, aliyun_mock: respx.MockRouter
 ) -> None:
-    """在场的一轮但不是所有者本人在私聊里打字（如插话、协作等带 origin 的轮次）：不执行也不暂存。"""
+    """在场的一轮但不是所有者本人在私聊里打字（如协作回合）：不执行也不暂存。
+    插话与调度在风险判定之前就被拒（addressed_turn_required，见 test_cloud_proxy.py）。"""
     bot, owner, task = await owner_present(db_session)
-    task.payload = {**task.payload, "origin": "dispatch"}
+    task.payload = {**task.payload, "collaboration_id": "c1"}
     await db_session.commit()
     r = await post(client, app, bot, owner, task, LOW)
     assert r.status_code == 403 and r.json()["error"] == "confirmation_unavailable"

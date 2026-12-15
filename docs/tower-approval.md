@@ -16,6 +16,7 @@ CoreMan 可以替 Agent 给阿里云 OpenAPI 请求签名：Agent 机器上不�
    - 低风险：直接签名转发。个人助理例外：所有者在场的一轮里不转发，暂存后等所有者在飞书确认卡上确认（见下面「个人助理的审批闸门」里的「所有者在场时的云服务低风险写」），返回 `202`，正文 `{"status": "pending_confirmation", …}`。
    - 高风险：返回 `428 approval_required`，带 `target`、`caller`、`requester`、`external_id`、`url`、`risk_reasons`。Agent 用 Tower 审批 Skill 提交审批；批准后带 `X-Tower-Approval: <令牌>` 原样重发同一份请求体，代理在 Tower 核销成功后才签名转发。
    - 个人助理无人在场的一轮（平台发起的交回、子任务、结果回合等，见 [飞书](feishu.md)「平台自己发起的轮次」）：读动作照常。能提交审批的轮次（交回、结论投回、审批结果回合）里，写动作先照常做风险判定（只读），低风险的不转发，而是暂存成个人助理的审批单、以所有者为发起人提交 Tower（见下面「个人助理的审批闸门」里的「无人在场时的代理写操作」），返回 `202`，正文 `{"status": "pending_approval", "approval_id": …, "hint": …}`，审计记 `write_low` / `approval_required`；高风险的返回 `403 owner_turn_required`（带 `risk_reasons`，不建挂起单、不走 428），审计记 `write_high` / `denied`。不能提审批的轮次（子任务、冷启动）写动作不论风险高低一律 `403 owner_turn_required`，在风险判定之前就拒，不读阿里云，审计记 `write_high` / `denied`。按每次调用重新加载的任务类型判断。
+   - 没人点名的一轮（群聊旁听的插话回合；见 [飞书](feishu.md)「群聊旁听」）：读动作照常，写动作一律返回 `403 addressed_turn_required`，不做风险判定、不提审批。这一轮由没人确认过的群消息触发，令牌里的人是消息作者，他并没有叫这位员工做事；要做的等对方 @ 它，走正常回合。调度回合不下发代理令牌。
 5. Tower 的决定通过回调（`POST /api/integrations/tower/callback`）送回 CoreMan，CoreMan 唤醒发起审批的那轮对话，让 Agent 继续执行或转述拒绝理由。回调丢失时由定时对账补上。
 6. 每次调用写一行 `cloud_calls` 审计；高风险挂起单在 `cloud_pending_approvals`。
 
