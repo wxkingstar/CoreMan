@@ -63,6 +63,14 @@ flowchart LR
 
 **准备：** 一台装有 Docker（含 Compose v2）的电脑，并在这台电脑上装好、登录 Claude Code 或 Codex 等至少一个。
 
+**开始前确认：**
+
+- **系统与 Python**：这台电脑的系统是 macOS 或 Linux（运行时不支持 Windows），并装有 Python 3.10 或以上，Debian / Ubuntu 还要先装 `python3-venv`；不满足时，引导第二步接入运行时的安装命令会直接报错退出。
+- **Git**：从 Git 仓库装技能、拉取代码仓库、使用开发模式都要用到，没装时这些操作会失败。
+- **Linux 常驻**：运行时装成用户级 systemd 服务，先执行 `loginctl enable-linger`，否则退出登录后它就停了；没有用户级 systemd 时只起一个后台进程，开机不会自动启动。完整要求见 [Runtime 安装说明](runtime_daemon/README.md#系统要求)。
+- **扫码账号**：飞书账号要属于某个企业（没有可以在飞书里免费建一个），且不是国际版 Lark，否则引导第三步扫码后建不出 AI 员工；也可以改用企业微信扫码。详见 [飞书接入](docs/feishu.md#扫码创建与管理飞书应用)。
+- **`--wait` 报错**：`docker compose up -d --wait` 报错不一定是启动失败，个别 Compose 版本会因为 `init`、`migrate`、`storage-init` 这几个跑完就退出的一次性服务而报错；改用 `docker compose up -d`，再用 `docker compose ps` 确认其余服务都在运行，就可以接着执行 `setup-info`。详见 [运行维护](docs/operations.md#快速体验版)。
+
 ```bash
 mkdir coreman && cd coreman
 curl -fsSLO https://github.com/wxkingstar/CoreMan/releases/latest/download/compose.yaml

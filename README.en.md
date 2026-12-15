@@ -63,6 +63,14 @@ You can run everything below on a single computer. There are two paths: the quic
 
 **You need:** a computer with Docker (with Compose v2), and at least one of Claude Code or Codex installed and signed in on that same computer.
 
+**Before you start, check:**
+
+- **System and Python**: this computer must run macOS or Linux (the runtime does not support Windows) and have Python 3.10 or later; Debian and Ubuntu also need `python3-venv`. Otherwise the install command in step 2 of the guide, connecting a runtime, exits with an error.
+- **Git**: installing skills from Git repositories, cloning a repository and dev mode all use it, and they fail without it.
+- **Linux**: the runtime is installed as a user-level systemd service. Run `loginctl enable-linger` first, or it stops when you log out; without user-level systemd it runs as a background process that does not start at boot. See the [runtime installation guide](runtime_daemon/README.md#系统要求) (in Chinese) for the full requirements.
+- **Account for scanning**: the Feishu account must belong to an organization (you can create one in Feishu for free) and must not be on an international Lark tenant, or no AI employee is created after the scan in step 3. You can scan with WeCom instead. See [Feishu setup](docs/feishu.md#扫码创建与管理飞书应用) (in Chinese).
+- **If `--wait` reports an error**: a failing `docker compose up -d --wait` does not always mean startup failed. Some Compose versions report an error because the one-off services `init`, `migrate` and `storage-init` exit once they finish. Run `docker compose up -d` instead, check with `docker compose ps` that the other services are running, then continue with `setup-info`. See [operations](docs/operations.md#快速体验版) (in Chinese).
+
 ```bash
 mkdir coreman && cd coreman
 curl -fsSLO https://github.com/wxkingstar/CoreMan/releases/latest/download/compose.yaml
