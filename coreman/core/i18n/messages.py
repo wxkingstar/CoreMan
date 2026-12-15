@@ -388,6 +388,7 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",
+        "lead_in_attachments": "[@ 你之前，用户刚在群里单独发了下面这些附件，一并看]",
         "media_image_failed_item": "[图片加载失败]",
         "media_image_placeholder": "[图片]",
         "quote_image_prefix": "[引用了一张图片]\n\n{text}",
@@ -926,6 +927,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_image_missing": "[用户发送了一张图片] 请描述这张图片的内容。",
         "media_file_missing": "[用户发送了文件: {name}] 请分析这个文件。",
         "media_mixed_empty": "[用户发送了图文混合消息]",
+        "lead_in_attachments": (
+            "[あなたを @ する前に、ユーザーがグループに単独で送った添付ファイルです。"
+            "あわせて確認してください]"
+        ),
         "media_image_failed_item": "[图片加载失败]",
         "media_image_placeholder": "[图片]",
         "quote_image_prefix": "[引用了一张图片]\n\n{text}",
