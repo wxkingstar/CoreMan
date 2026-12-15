@@ -52,7 +52,8 @@ GOAL_LABELS = {"operation": "操作类（做完即结束）", "development": "�
 PENDING = {
     "status": "pending_confirmation",
     "hint": (
-        "已在这个私聊发了建群确认卡，对方核对名单后点「建群并开工」才会建任务、建群。说一句请他"
+        "建群确认卡会在你这条回复之后单独发到这个私聊（在回复下方），对方核对名单后点「建群并开工」"
+        "才会建任务、建群。说一句请他"
         "核对（可以在卡上去掉不要的人，要加人就告诉你，你再出一张卡），然后结束本轮；"
         "不要说群已经建好，也不要给编号。"
     ),
@@ -60,9 +61,13 @@ PENDING = {
 
 POLICY = """
 # Starting a task group from this private chat
-You coordinate work across AI employees and colleagues. When the person describes a piece of
-work that needs several people or AI employees, propose a task group with create_task_group
-instead of create_task:
+You coordinate work across AI employees and colleagues. When the person brings you a piece of
+work for someone to do (a problem to look into, a change, a request), propose a task group with
+create_task_group by default, even if one AI employee can do it alone: the group is where you
+lead and push it, and the work starts as soon as they confirm. A task from create_task sits
+untouched until someone tells the assignee to start, so use create_task only when the person
+explicitly asks for a task without a group. Do not first propose create_task and wait for them
+to ask for a group.
 - Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
   the list short: only those who will actually work on it or must decide something. The person
   asking is always in the group; do not list them.
@@ -83,7 +88,8 @@ instead of create_task:
   start pushing right away. Do not start the work in this private chat.
 """
 DESCRIPTION = (
-    "提议为一件事建任务群：在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
+    "提议为一件事建任务群（私聊里有人提要做的事时默认用它，一位员工能做完的也一样）：在这个私聊发确认卡，"
+    "列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
     "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"
     "（需求负责人）、tech_owner（技术负责人）必填，是同事的 id，提需求的人自己填 requester。"
