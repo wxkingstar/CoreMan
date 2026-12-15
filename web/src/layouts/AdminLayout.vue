@@ -50,6 +50,7 @@ import { Menu as MenuIcon, SwitchButton, Moon, Search } from '@element-plus/icon
 import { useI18n } from 'vue-i18n'
 import { useRoute, useRouter } from 'vue-router'
 import { auth as authApi } from '@/api/admin'
+import { workTasks } from '@/api/workTasks'
 import { getLocale, setLocale, type Locale } from '@/i18n'
 import { DISPLAY_ZONES, displayZone, setDisplayZone } from '@/utils/displayZone'
 import { taskJumpOpen } from '@/utils/taskJump'
@@ -66,6 +67,13 @@ onMounted(async () => {
     deployment.value = (await authApi.providers()).deployment ?? 'standard'
   } catch { /* 取不到就当标准部署，不显示快速体验版提示 */ }
 })
+// 侧栏「任务」上的数字，和任务列表页「待我处理」是同一个数：列表接口每次都带它，这里只取一行。
+// 进后台取一次，之后每换一个页面取一次；取不到就不显示，也不提示。
+const needsMe = ref(0)
+async function loadNeedsMe() {
+  try { needsMe.value = (await workTasks.list({ limit: 1 })).needs_me } catch { needsMe.value = 0 }
+}
+onMounted(loadNeedsMe)
 const groups = [
   { key: 'collaboration', keys: ['bots', 'workTasks', 'repoGates', 'batches', 'skills', 'cron', 'chatLogs'] },
   { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
@@ -76,7 +84,7 @@ function visible(item: MenuItem): boolean { return !item.roles || !!auth.user &&
 const visibleGroups = computed(() => groups.map(group => ({ ...group, items: group.keys.map(key => MENU.find(item => item.key === key)!).filter(visible) })).filter(group => group.items.length))
 const activePath = computed(() => route.path.startsWith('/bots/') ? '/bots' : route.path.startsWith('/my-credentials/') ? '/my-credentials' : route.path.startsWith('/work-tasks/') ? '/work-tasks' : route.path === '/api-tasks-guide' ? '/my-api-tokens' : route.path)
 const title = computed(() => t('menu.' + (MENU.find(item => item.path === activePath.value)?.key ?? 'home')))
-watch(() => route.path, () => { mobileOpen.value = false })
+watch(() => route.path, () => { mobileOpen.value = false; void loadNeedsMe() })
 function toggleDark() { dark.value = !dark.value; document.documentElement.classList.toggle('dark', dark.value); try { localStorage.setItem('coreman.dark', dark.value ? '1' : '0') } catch { /* unavailable storage */ } }
 // 带 logout 标记：只剩统一登录时登录页会自动跳 SSO，退出后不能被静默登录回去。
 async function logout() { await auth.logout(); await router.push({ name: 'login', query: { logout: '1' } }) }
@@ -94,6 +102,7 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
       <AdminNav
         :groups="visibleGroups"
         :active-path="activePath"
+        :needs-me="needsMe"
       />
     </el-aside>
     <el-container class="main-shell">
@@ -188,6 +197,7 @@ async function logout() { await auth.logout(); await router.push({ name: 'login'
         <AdminNav
           :groups="visibleGroups"
           :active-path="activePath"
+          :needs-me="needsMe"
           closable
           @close="mobileOpen = false"
         />

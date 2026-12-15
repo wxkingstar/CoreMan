@@ -29,7 +29,6 @@ import SwitchRelayDialog from '@/views/SwitchRelayDialog.vue'
 const botFormRef = ref<InstanceType<typeof BotForm>>()
 async function closeForm(done: () => void) { if (!botFormRef.value || await botFormRef.value.confirmDiscard()) done() }
 const { t } = useI18n()
-const detailTab = ref('overview')
 const detailError = ref('')
 const route = useRoute()
 const router = useRouter()
@@ -43,6 +42,31 @@ const switchVisible = ref(false)
 const workspaceVisible = ref(false)
 
 const perms = computed(() => bot.value?.permissions ?? null)
+/** 当前用户在这个员工上看得到的页签；模板里带条件的三个页签也按它显示。 */
+const tabs = computed(() => {
+  const feishuEditable = bot.value?.platform === 'feishu' && !!perms.value?.can_edit
+  return [
+    'overview', 'capabilities', 'access', 'configuration', 'collaboration',
+    ...(feishuEditable ? ['feishu-app', 'api-access'] : []),
+    ...(feishuEditable && bot.value?.group_observe !== 'off' ? ['group-observe'] : []),
+  ]
+})
+/**
+ * 打开哪个页签记在地址栏的 ?tab= 里：刷新、把链接发给同事，都落在同一个页签；默认页签不写。
+ * 地址里的值不认识、或这个页签当前用户看不到时，落回默认页签。
+ */
+const detailTab = computed({
+  get: () => {
+    const wanted = route.query.tab
+    return typeof wanted === 'string' && tabs.value.includes(wanted) ? wanted : 'overview'
+  },
+  set: (value) => {
+    const query = { ...route.query }
+    if (value === 'overview') delete query.tab; else query.tab = value
+    // replace：切页签不往浏览器历史里加记录，后退一步就离开这个员工。
+    void router.replace({ query, hash: route.hash })
+  },
+})
 // 工作目录 pending / failed 时任务认领会跳过这个员工：消息只会排队，不提示就没人知道。
 const workspaceBlocked = computed(() => ['pending', 'failed'].includes(bot.value?.workspace_state ?? 'ready'))
 // 敏感字段只有 can_view_sensitive 时后端才下发；没下发就整块不渲染（而不是渲染成空）。
@@ -530,7 +554,7 @@ onMounted(async () => {
           </template>
         </el-tab-pane>
         <el-tab-pane
-          v-if="bot.platform === 'feishu' && perms?.can_edit"
+          v-if="tabs.includes('feishu-app')"
           name="feishu-app"
           :label="t('feishuApp.tab')"
           lazy
@@ -541,7 +565,7 @@ onMounted(async () => {
           />
         </el-tab-pane>
         <el-tab-pane
-          v-if="bot.platform === 'feishu' && perms?.can_edit && bot.group_observe !== 'off'"
+          v-if="tabs.includes('group-observe')"
           name="group-observe"
           :label="t('groupObserve.tab')"
           lazy
@@ -575,7 +599,7 @@ onMounted(async () => {
           />
         </el-tab-pane>
         <el-tab-pane
-          v-if="bot.platform === 'feishu' && perms?.can_edit"
+          v-if="tabs.includes('api-access')"
           name="api-access"
           :label="t('apiAccess.bot.tab')"
           lazy

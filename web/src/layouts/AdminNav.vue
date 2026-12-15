@@ -6,7 +6,7 @@ import { useI18n } from 'vue-i18n'
 import { useAuthStore } from '@/stores/auth'
 import type { MenuItem } from './AdminLayout.vue'
 
-defineProps<{ groups: { key: string, items: MenuItem[] }[], activePath: string, closable?: boolean }>()
+defineProps<{ groups: { key: string, items: MenuItem[] }[], activePath: string, needsMe: number, closable?: boolean }>()
 defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const auth = useAuthStore()
@@ -89,6 +89,12 @@ const organizationKeys = ['users', 'apps', 'systems', 'credentials']
               v-else
             />
           </el-icon><span>{{ t('menu.' + item.key) }}</span>
+          <el-badge
+            v-if="item.key === 'workTasks' && needsMe"
+            :value="needsMe"
+            class="menu-badge"
+            data-test="menu-needs-me"
+          />
         </el-menu-item>
       </template>
     </el-menu-item-group>
@@ -111,5 +117,7 @@ const organizationKeys = ['users', 'apps', 'systems', 'credentials']
 :deep(.el-menu-item-group) { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--cm-border); }
 :deep(.el-menu-item-group__title) { padding: 2px 12px 6px; font-size: 12px; font-weight: 600; letter-spacing: .5px; line-height: 18px; color: var(--cm-text); opacity: .62; }
 :deep(.el-sub-menu .el-menu-item) { min-width: 0; height: 34px; line-height: 34px; padding-left: 42px !important; font-size: 13px; }
+/* 「任务」上待我处理的数字：靠右，在菜单项里上下居中。 */
+.menu-badge { display: flex; margin-left: auto; }
 .aside-footer { border-top: 1px solid var(--cm-border); padding: 16px 12px 4px; margin-top: 24px; color: var(--cm-muted); font-size: 12px; }
 </style>
