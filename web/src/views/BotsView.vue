@@ -160,7 +160,19 @@ async function onSwitched(result: SwitchRelayOut): Promise<void> {
   await paged.load()
 }
 
+/** 停用后它收不到消息也不再回复，到点的定时任务还会被一并停用，必须先确认；重新启用不需要。 */
 async function toggle(row: BotOut): Promise<void> {
+  if (row.enabled) {
+    try {
+      await ElMessageBox.confirm(t('bots.disableConfirm', { name: row.name }), t('bots.disableTitle'), {
+        type: 'warning',
+        confirmButtonText: t('common.confirm'),
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  }
   try {
     Object.assign(row, await bots.toggle(row.id))
   } catch (e) {
@@ -172,7 +184,7 @@ async function toggle(row: BotOut): Promise<void> {
 
 async function remove(row: BotOut): Promise<void> {
   try {
-    await ElMessageBox.confirm(t('bots.deleteConfirm'), t('common.delete'), {
+    await ElMessageBox.confirm(t('bots.deleteConfirm', { name: row.name }), t('common.delete'), {
       type: 'warning',
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),

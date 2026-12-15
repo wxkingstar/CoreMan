@@ -55,14 +55,17 @@ async function run(row: CronOut) {
   try { if (row.schedule_kind === 'once') await ElMessageBox.confirm(t('cronOnce.runWarning')); await cron.run(row); ElMessage.success(t('cron.queued')); await load() }
   catch (e) { if (e !== 'cancel' && e !== 'close') fail(e) } finally { saving.value = false }
 }
+/** 取消会中断已经开始的这次执行，这次也不再发送结果，必须先确认。 */
 async function cancelRun(row: CronOut) {
-  try { await cron.cancel(row); await load() } catch (e) { fail(e) }
+  try { await ElMessageBox.confirm(t('cron.cancelRunConfirm', { name: row.name }), t('cron.cancelRun'), { type: 'warning' }); await cron.cancel(row); ElMessage.success(t('cron.cancelRunDone', { name: row.name })); await load() }
+  catch (e) { if (e !== 'cancel' && e !== 'close') fail(e) }
 }
+/** 停用只是之后到点不再执行，已经开始的那次照常跑完，不需要确认；提示里带任务名，点错行能马上看出来。 */
 async function disable(row: CronOut) {
-  try { await cron.disable(row); await load() } catch (e) { fail(e) }
+  try { await cron.disable(row); ElMessage.success(t('cron.disabledDone', { name: row.name })); await load() } catch (e) { fail(e) }
 }
 async function remove(row: CronOut) {
-  try { await ElMessageBox.confirm(t('common.confirmDelete')); await cron.remove(row); await load() }
+  try { await ElMessageBox.confirm(t('cron.deleteConfirm', { name: row.name }), t('common.delete'), { type: 'warning' }); await cron.remove(row); await load() }
   catch (e) { if (e !== 'cancel' && e !== 'close') fail(e) }
 }
 function showHistory(row: CronOut) { historyDrawer.value?.open(row) }

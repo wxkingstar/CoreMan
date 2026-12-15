@@ -106,4 +106,20 @@ describe('TeamsPanel', () => {
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
     wrapper.unmount()
   })
+
+  it('names the team in the delete confirmation and deletes nothing when it is cancelled', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'c', display_name: 'C', role: 'ai_committee', locale: 'zh' } as never
+    const confirmSpy = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    vi.mocked(teams.remove).mockClear()
+
+    const wrapper = mount(TeamsPanel, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="delete-team-t1"]').trigger('click')
+    await flushPromises()
+
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('「甲」')
+    expect(teams.remove).not.toHaveBeenCalled()
+
+    confirmSpy.mockRestore()
+  })
 })

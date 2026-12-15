@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const { row } = vi.hoisted(() => ({ row: {
   id: 'j1', bot_id: 'b1', name: '日报', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', prompt: 'report',
@@ -9,7 +9,7 @@ const { row } = vi.hoisted(() => ({ row: {
 } }))
 vi.mock('@/api/cron', () => ({ cron: {
   list: vi.fn().mockResolvedValue({ items: [row], total: 1 }), create: vi.fn().mockResolvedValue(row),
-  update: vi.fn().mockResolvedValue(row), run: vi.fn().mockResolvedValue(row), disable: vi.fn(), remove: vi.fn(),
+  update: vi.fn().mockResolvedValue(row), run: vi.fn().mockResolvedValue(row), cancel: vi.fn(), disable: vi.fn(), remove: vi.fn(),
   notificationChats: vi.fn().mockResolvedValue(['chat-1']),
   testNotification: vi.fn().mockResolvedValue({ outbox_ids: [1], errors: {} }),
   notificationTests: vi.fn().mockResolvedValue([{ id: 1, platform: 'wecom', channel: 'webhook', status: 'pending', attempts: 0, error: null }]),
@@ -115,4 +115,49 @@ describe('CronView', () => {
     wrapper.unmount()
   })
 
+  it('names the task in the delete confirmation and deletes only after it is confirmed', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="delete-j1"]').trigger('click'); await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「日报」')
+    expect(cron.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="delete-j1"]').trigger('click'); await flushPromises()
+    expect(cron.remove).toHaveBeenCalledWith(expect.objectContaining({ id: 'j1', version: 3 }))
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+  it('disables without asking and says which task was disabled', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    const success = vi.spyOn(ElMessage, 'success')
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="disable-j1"]').trigger('click'); await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(cron.disable).toHaveBeenCalledWith(expect.objectContaining({ id: 'j1', version: 3 }))
+    expect(success).toHaveBeenCalledWith(expect.stringContaining('「日报」'))
+    confirm.mockRestore()
+    success.mockRestore()
+    wrapper.unmount()
+  })
+  it('asks before cancelling a run, naming the task, and reports success only after it is confirmed', async () => {
+    vi.mocked(cron.list).mockResolvedValueOnce({ items: [{ ...row, running_task_id: 9 }], total: 1 } as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const success = vi.spyOn(ElMessage, 'success')
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const cancelRun = () => wrapper.findAll('button').find(button => button.text() === i18n.global.t('cron.cancelRun'))!.trigger('click')
+    await cancelRun(); await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「日报」')
+    expect(cron.cancel).not.toHaveBeenCalled()
+    expect(success).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await cancelRun(); await flushPromises()
+    expect(cron.cancel).toHaveBeenCalledWith(expect.objectContaining({ id: 'j1', version: 3 }))
+    expect(success).toHaveBeenCalledWith(expect.stringContaining('「日报」'))
+    confirm.mockRestore()
+    success.mockRestore()
+    wrapper.unmount()
+  })
 })

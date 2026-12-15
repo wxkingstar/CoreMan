@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -62,6 +62,23 @@ describe('CatalogPanel', () => {
     apply.click()
     await flushPromises()
     expect(catalog.replace).toHaveBeenLastCalledWith(expect.objectContaining({ dry_run: false }))
+    wrapper.unmount()
+  })
+
+  it('names the model in the delete confirmation and deletes only after it is confirmed', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'a', display_name: 'A', role: 'platform_admin', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = mount(CatalogPanel, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    await wrapper.get('[data-test="delete-model-codex/gpt-5.5"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「codex/gpt-5.5」')
+    expect(catalog.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="delete-model-codex/gpt-5.5"]').trigger('click')
+    await flushPromises()
+    expect(catalog.remove).toHaveBeenCalledWith('codex', 'codex/gpt-5.5')
+    confirm.mockRestore()
     wrapper.unmount()
   })
 })

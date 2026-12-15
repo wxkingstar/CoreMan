@@ -109,7 +109,19 @@ async function reload(silent = false): Promise<void> {
   }
 }
 
+/** 停用后它收不到消息也不再回复，到点的定时任务还会被一并停用，必须先确认；重新启用不需要。 */
 async function toggle(): Promise<void> {
+  if (bot.value?.enabled) {
+    try {
+      await ElMessageBox.confirm(t('bots.disableConfirm', { name: bot.value.name }), t('bots.disableTitle'), {
+        type: 'warning',
+        confirmButtonText: t('common.confirm'),
+        cancelButtonText: t('common.cancel'),
+      })
+    } catch {
+      return
+    }
+  }
   try {
     bot.value = await bots.toggle(botId)
   } catch (e) {
@@ -120,7 +132,7 @@ async function toggle(): Promise<void> {
 
 async function remove(): Promise<void> {
   try {
-    await ElMessageBox.confirm(t('bots.detail.deleteConfirm'), t('common.delete'), {
+    await ElMessageBox.confirm(t('bots.deleteConfirm', { name: bot.value?.name }), t('common.delete'), {
       type: 'warning',
       confirmButtonText: t('common.confirm'),
       cancelButtonText: t('common.cancel'),

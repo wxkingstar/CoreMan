@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -217,6 +217,57 @@ describe('BotDetailView', () => {
     document.querySelector<HTMLButtonElement>('[data-test="save-allowed"]')!.click()
     await flushPromises()
     expect(bots.setAllowedUsers).toHaveBeenCalledWith('b1', ['u9'])
+    wrapper.unmount()
+  })
+
+  it('names the employee in the delete confirmation and deletes only after it is confirmed', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = await mountDetail(bot())
+    await wrapper.get('[data-test="delete-bot"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「销售助手」')
+    expect(bots.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="delete-bot"]').trigger('click')
+    await flushPromises()
+    expect(bots.remove).toHaveBeenCalledWith('b1')
+    expect(router.currentRoute.value.name).toBe('bots')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('asks before disabling the employee, naming it, and sends nothing when cancelled', async () => {
+    vi.mocked(bots.toggle).mockReset()
+    vi.mocked(bots.toggle).mockResolvedValue(bot({ enabled: false }) as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    const wrapper = await mountDetail(bot({ enabled: true }))
+    await wrapper.get('[data-test="toggle-bot"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(String(confirm.mock.calls[0][0])).toContain('「销售助手」')
+    expect(bots.toggle).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-test="toggle-bot"]').classes()).toContain('is-checked')
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="toggle-bot"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(bots.toggle).toHaveBeenCalledTimes(1)
+    expect(bots.toggle).toHaveBeenCalledWith('b1')
+    expect(wrapper.get('[data-test="toggle-bot"]').classes()).not.toContain('is-checked')
+    confirm.mockRestore()
+    wrapper.unmount()
+  })
+
+  it('enables a disabled employee right away without asking', async () => {
+    vi.mocked(bots.toggle).mockReset()
+    vi.mocked(bots.toggle).mockResolvedValue(bot({ enabled: true }) as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    const wrapper = await mountDetail(bot({ enabled: false }))
+    await wrapper.get('[data-test="toggle-bot"]').trigger('click')
+    await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(bots.toggle).toHaveBeenCalledWith('b1')
+    confirm.mockRestore()
     wrapper.unmount()
   })
 })

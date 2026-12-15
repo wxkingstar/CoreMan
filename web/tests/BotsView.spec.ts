@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import ElementPlus from 'element-plus'
+import ElementPlus, { ElMessageBox } from 'element-plus'
 import { createPinia, setActivePinia } from 'pinia'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createMemoryHistory, createRouter } from 'vue-router'
@@ -35,9 +35,68 @@ describe('BotsView', () => {
     expect(bots.list).toHaveBeenCalledWith(expect.objectContaining({ scope: 'mine', page: 1, per_page: 50 }))
     expect(wrapper.text()).toContain('销售助手')
     expect(wrapper.text()).toContain('claude01')
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     await wrapper.get('[data-test="toggle-b1"]').trigger('click')
     await flushPromises()
     expect(bots.toggle).toHaveBeenCalledWith('b1')
+    confirm.mockRestore()
+  })
+
+  it('asks before disabling an employee, naming it and the consequence, and sends nothing when cancelled', async () => {
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, enabled: true }] as never, total: 1, page: 1, per_page: 50 })
+    vi.mocked(bots.toggle).mockClear()
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    await wrapper.get('[data-test="toggle-b1"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    expect(String(confirm.mock.calls[0][0])).toContain('「销售助手」')
+    expect(String(confirm.mock.calls[0][0])).toContain('不再接收和回复消息')
+    expect(bots.toggle).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="toggle-b1"]').trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledTimes(2)
+    expect(bots.toggle).toHaveBeenCalledTimes(1)
+    expect(bots.toggle).toHaveBeenCalledWith('b1')
+    confirm.mockRestore()
+  })
+
+  it('enables a disabled employee right away without asking', async () => {
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, enabled: false }] as never, total: 1, page: 1, per_page: 50 })
+    vi.mocked(bots.toggle).mockClear()
+    vi.mocked(bots.toggle).mockResolvedValueOnce({ ...bot, enabled: true } as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValue('cancel')
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    await wrapper.get('[data-test="toggle-b1"]').trigger('click')
+    await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(bots.toggle).toHaveBeenCalledWith('b1')
+    confirm.mockRestore()
+  })
+
+  it('names the employee in the delete confirmation and deletes only after it is confirmed', async () => {
+    vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot }] as never, total: 1, page: 1, per_page: 50 })
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel')
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    await wrapper.get('[data-test="delete-b1"]').trigger('click')
+    await flushPromises()
+    expect(String(confirm.mock.calls[0][0])).toContain('「销售助手」')
+    expect(bots.remove).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce('confirm' as never)
+    await wrapper.get('[data-test="delete-b1"]').trigger('click')
+    await flushPromises()
+    expect(bots.remove).toHaveBeenCalledWith('b1')
+    confirm.mockRestore()
   })
 
   it('clicking the active-task count lists start time, elapsed time and who triggered it', async () => {
