@@ -61,13 +61,12 @@ PENDING = {
 
 POLICY = """
 # Starting a task group from this private chat
-You coordinate work across AI employees and colleagues. When the person brings you a piece of
-work for someone to do (a problem to look into, a change, a request), propose a task group with
-create_task_group by default, even if one AI employee can do it alone: the group is where you
-lead and push it, and the work starts as soon as they confirm. A task from create_task sits
-untouched until someone tells the assignee to start, so use create_task only when the person
-explicitly asks for a task without a group. Do not first propose create_task and wait for them
-to ask for a group.
+You coordinate work across AI employees and colleagues. When the person describes a piece of
+work that needs several people or AI employees, propose a task group with create_task_group
+instead of create_task. When one AI employee can do it alone, use create_task assigned to that
+employee and also pass tech_owner and goal_kind (decided as below): the card then lets the person
+choose between starting it right away in their private chat with the employee and starting it in
+a new task group led by you. Do not ask them in chat whether they want a group; the card asks.
 - Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
   the list short: only those who will actually work on it or must decide something. The person
   asking is always in the group; do not list them.
@@ -88,8 +87,8 @@ to ask for a group.
   start pushing right away. Do not start the work in this private chat.
 """
 DESCRIPTION = (
-    "提议为一件事建任务群（私聊里有人提要做的事时默认用它，一位员工能做完的也一样）：在这个私聊发确认卡，"
-    "列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
+    "提议为一件事建任务群（要几位 AI 员工或同事协作时用；一位员工能做完的用 create_task）："
+    "在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
     "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"
     "（需求负责人）、tech_owner（技术负责人）必填，是同事的 id，提需求的人自己填 requester。"
@@ -280,6 +279,48 @@ async def _role(
     if not await feishu_user_id(session, person.id):
         return f"{label}{name_of(person)}没有飞书身份，拉不进群；换一位"
     return {"id": str(person.id), "name": name_of(person)}
+
+
+async def single_option(
+    session: AsyncSession, *, dispatcher: Bot, user: User, draft: Draft, args: dict[str, Any]
+) -> dict[str, Any] | str:
+    """调度员私聊里派给一位 AI 员工的 create_task：备好「建群开工」要的名单，卡上让人选。
+
+    需求负责人是提需求的人，技术负责人和类型由调度员给出；接手的员工进群（调度员自己不重复列）。
+    返回暂存进确认卡的 `group`，或让调度员改了再交的说明。
+    """
+    if draft.assignee.kind != "bot":
+        return {}
+    tech = await _role(session, user, args.get("tech_owner"), "tech_owner", ROLE_LABELS["tech"])
+    if isinstance(tech, str):
+        return tech + "（卡上要能选「建群开工」）"
+    goal = args.get("goal_kind")
+    if goal not in GOAL_LABELS:
+        return "goal_kind 要是 operation（操作类）或 development（开发类）"
+    if not await feishu_user_id(session, user.id):
+        return "认不出提需求的人的飞书身份，建不了群；改用 create_task_group 前先问清楚"
+    bots: list[dict[str, str]] = []
+    if draft.assignee.id != dispatcher.id:
+        member = await service.usable_bot(session, draft.assignee.id, user.id)
+        bots.append({"id": str(member.id), "name": member.name})
+    return {
+        "roles": {"requirement": {"id": str(user.id), "name": name_of(user)}, "tech": tech},
+        "goal_kind": goal,
+        "bots": bots,
+    }
+
+
+def as_group_state(state: dict[str, Any]) -> dict[str, Any]:
+    """私聊建任务的卡上点了「建群开工」：换成建群流程认的暂存内容（接手的员工进群，同事只有负责人）。"""
+    option = state["group"]
+    return {
+        **state,
+        "mode": MODE,
+        "bots": option["bots"],
+        "people": [],
+        "roles": option["roles"],
+        "goal_kind": option["goal_kind"],
+    }
 
 
 def role_lines(roles: dict[str, dict[str, str]]) -> list[str]:

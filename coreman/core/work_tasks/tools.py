@@ -95,8 +95,9 @@ When the person asks you to create a task, or agrees when you suggest one, call 
 - create_task only proposes: the person reviews a confirmation card here and the task exists
   only after they confirm. Say one line asking them to check the card, then end the turn; do not
   claim it was created or give a task code.
-- A task assigned to an AI employee does not start on its own; it starts when someone tells that
-  employee to start it (or clicks start on the task page). Do not start it in this conversation.
+- A task assigned to an AI employee starts as soon as the person clicks "confirm and start" on
+  the card, and reports in their private chat with that employee. Do not start it or do the
+  work in this conversation.
 - Suggest a task when the conversation turns up follow-up work, but create it only after the
   person agrees.
 """
@@ -137,7 +138,7 @@ PRIVATE_DESCRIPTIONS = {
         "提议建一个任务：在这个私聊发确认卡，对方核对后点确认才建。必须指定接手人"
         "（find_assignees 返回的 type 和 id）。title 最多 30 字、summary 最多 60 字，"
         "给人看、先说结论；brief 给接手的人看：目标、背景、已知数据和在哪、要求、验收标准、截止。"
-        "派给 AI 员工的建好后不会自己开工。"
+        "派给 AI 员工的，对方点「确认并开工」后马上开工。"
     ),
 }
 SCHEMAS: dict[str, dict[str, Any]] = {
@@ -200,6 +201,20 @@ SCHEMAS: dict[str, dict[str, Any]] = {
 }
 GROUP_TOOL = "create_task_group"
 SCHEMAS[GROUP_TOOL] = group_create.SCHEMA
+# 调度员私聊里的 create_task：派给一位 AI 员工时另带技术负责人和类型，卡上能选「建群开工」。
+DISPATCHER_CREATE_DESCRIPTION = (
+    PRIVATE_DESCRIPTIONS["create_task"]
+    + "你是调度员：派给一位 AI 员工时必须另给 tech_owner（技术负责人，同事 id，提需求的人自己填"
+    "requester）和 goal_kind（operation / development），卡上会多一个「建群开工」让对方选。"
+)
+DISPATCHER_CREATE_SCHEMA: dict[str, Any] = {
+    **SCHEMAS["create_task"],
+    "properties": {
+        **SCHEMAS["create_task"]["properties"],
+        "tech_owner": {"type": "string"},
+        "goal_kind": {"type": "string", "enum": ["operation", "development"]},
+    },
+}
 # 调度员的私聊另有：提议建任务群。
 PRIVATE_NAMES = frozenset({*PRIVATE_DESCRIPTIONS, GROUP_TOOL})
 
@@ -266,10 +281,13 @@ def definitions(
     的对话回合（`chat`，群聊私聊都算）另有替人切换运行时的两个。"""
     base = {} if assistant else DESCRIPTIONS
     described = {**base, **(PRIVATE_DESCRIPTIONS if private else {})}
+    schemas = dict(SCHEMAS)
     if private and dispatcher and not assistant:
         described[GROUP_TOOL] = group_create.DESCRIPTION
+        described["create_task"] = DISPATCHER_CREATE_DESCRIPTION
+        schemas["create_task"] = DISPATCHER_CREATE_SCHEMA
     listed = [
-        {"name": name, "description": text, "inputSchema": SCHEMAS[name]}
+        {"name": name, "description": text, "inputSchema": schemas[name]}
         for name, text in described.items()
     ]
     if chat and dispatcher and not assistant:
@@ -531,4 +549,14 @@ async def _private_tool(
         return await group_create.propose(
             session, bot=bot, chat_task=chat_task, user=actor, args=args, cipher=cipher
         )
-    return await chat_create.propose(session, bot=bot, chat_task=chat_task, user=actor, args=args)
+    group_option = None
+    if group_create.is_dispatcher(bot) and not is_assistant(bot):
+
+        async def group_option(draft: chat_create.Draft) -> dict[str, Any] | str:
+            return await group_create.single_option(
+                session, dispatcher=bot, user=actor, draft=draft, args=args
+            )
+
+    return await chat_create.propose(
+        session, bot=bot, chat_task=chat_task, user=actor, args=args, group_option=group_option
+    )

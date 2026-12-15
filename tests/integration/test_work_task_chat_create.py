@@ -150,7 +150,7 @@ async def test_a_task_is_created_only_after_the_person_confirms(db_session):
     assert len(list(await db_session.scalars(select(WorkTask.id)))) == 1
 
 
-async def test_cancel_and_ai_assignee_waits_for_a_start(db_session):
+async def test_cancel_and_ai_assignee_starts_on_confirm(db_session):
     bot, alice, _, turn = await _setup(db_session)
     other = Bot(
         bot_key="ops-bot",
@@ -172,9 +172,10 @@ async def test_cancel_and_ai_assignee_waits_for_a_start(db_session):
     )
     await db_session.commit()
     state = await db_session.scalar(select(InteractionState))
-    assert "派给 AI 员工的任务建好后不会自己开工" in str(
-        (await db_session.scalar(select(OutboxItem))).payload["card"]
-    )
+    flat = str((await db_session.scalar(select(OutboxItem))).payload["card"])
+    assert "确认并开工" in flat and "马上开工，做完会告诉你" in flat
+    # 普通员工的私聊：没有「建群开工」。
+    assert "建群开工" not in flat
     assert await _click(db_session, bot, turn, state.id, user="alice", verb="cancel") == (
         "work_task_create_cancelled"
     )
@@ -191,12 +192,16 @@ async def test_cancel_and_ai_assignee_waits_for_a_start(db_session):
         "work_task_created"
     )
     row = await db_session.scalar(select(WorkTask))
-    assert row.assignee_bot_id == other.id and row.status == "todo" and row.claimed_at is None
-    assert row.start_mode == "manual" and row.reviewer_user_id == alice.id
+    # 点确认就开工：以点的人为代表人，结果卡说清已开工。
+    assert row.assignee_bot_id == other.id and row.claimed_at is not None
+    assert row.status == "waiting" and row.waiting_on["kind"] == "queue"
+    assert row.principal_user_id == alice.id
+    assert row.reviewer_user_id == alice.id
     updated = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id.desc())
     )
-    assert f"开工 {row.code}" in str(updated.payload["card"])
+    # alice 没私聊过「运营」：过程在任务页看。
+    assert "运营已开工。你还没私聊过它" in str(updated.payload["card"])
 
     # 完成的通知由建它的那个私聊的员工发，而不是做事的员工。
     row.status = "in_progress"
