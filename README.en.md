@@ -165,7 +165,7 @@ The console is available in Chinese, Japanese and English. Everything the consol
 - **Execution boundary**: the AI CLI acts with the permissions of the system user that runs the runtime. Give each runtime a dedicated, least-privilege system user and isolate files and network access as needed; prompt constraints are no substitute for operating-system isolation. See the [security policy](SECURITY.md) for the trust model.
 - **Upgrades and backups**: build a new version with `./deploy/coreman build` and roll it out with `./deploy/coreman upgrade all <tag>`, see [operations](docs/operations.md) (in Chinese). Back up `.env`, the database and object storage regularly, following [backup and restore](docs/operations.md#备份与恢复) (in Chinese); without `MASTER_KEY`, the credentials encrypted in the database cannot be decrypted.
 
-CoreMan is at an early stage (latest release 0.2.0) and `main` keeps gaining features; see the [CHANGELOG](CHANGELOG.md).
+The current release is 1.0.0. A patch release (1.0.1, 1.0.2, …) with images and the quick start `compose.yaml` follows every day; see [GitHub Releases](https://github.com/wxkingstar/CoreMan/releases) for each day and the [CHANGELOG](CHANGELOG.md) for the summary.
 
 ## Documentation
 

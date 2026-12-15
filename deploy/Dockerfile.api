@@ -47,7 +47,8 @@ COPY coreman/ coreman/
 # 项目是 editable 安装，UV_COMPILE_BYTECODE 不编译它；/app 只读、运行时写不了 __pycache__，在这里预编译。
 RUN --mount=type=cache,target=/root/.cache/uv uv sync --frozen --no-dev && /app/.venv/bin/python -m compileall -q coreman migrations
 ARG BUILD_REVISION=unknown
-ENV COREMAN_BUILD_REVISION=${BUILD_REVISION}
+ARG BUILD_VERSION=
+ENV COREMAN_BUILD_REVISION=${BUILD_REVISION} COREMAN_BUILD_VERSION=${BUILD_VERSION}
 LABEL org.opencontainers.image.revision=${BUILD_REVISION}
 USER coreman
 EXPOSE 8000

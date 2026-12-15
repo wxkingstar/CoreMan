@@ -1,7 +1,8 @@
 name: Daily release notes
 
 # 把管理台「版本更新」页的按天记录（web/src/content/releaseNotes.ts）同步成 GitHub Release：
-# 每个过完的北京时间日期一条 daily-YYYY-MM-DD，记录改了就更新对应的 Release。
+# 每个过完的北京时间日期一条，记录改了就更新对应的 Release。2026-12-16（v1.0.0）以前是 daily-YYYY-MM-DD，
+# 之后每天一个补丁版本 v1.0.N，新打的版本标签接着由 release.yml 发镜像、运行时安装包和 compose.yaml。
 on:
   push:
     branches: [main]
@@ -31,6 +32,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      tags: ${{ steps.sync.outputs.tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,7 +44,24 @@ jobs:
         with:
           node-version: "22"
       - name: Sync GitHub releases with the release notes
+        id: sync
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: node web/scripts/github-releases.mjs
+
+  build:
+    name: Build ${{ matrix.tag }}
+    needs: publish
+    if: needs.publish.outputs.tags != '' && needs.publish.outputs.tags != '[]'
+    strategy:
+      # 逐个按版本从小到大发，最后发的那个才是 Latest
+      max-parallel: 1
+      matrix:
+        tag: ${{ fromJSON(needs.publish.outputs.tags) }}
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ matrix.tag }}
