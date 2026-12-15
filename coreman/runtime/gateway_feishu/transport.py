@@ -68,7 +68,12 @@ from coreman.runtime.gateway_feishu.cards import (
     visible_parts,
 )
 from coreman.runtime.gateway_feishu.images import RemoteImages
-from coreman.runtime.gateway_feishu.reactions import clean_finished, typing
+from coreman.runtime.gateway_feishu.reactions import (
+    RECEIVED,
+    clean_finished,
+    follow_received,
+    typing,
+)
 from coreman.runtime.gateway_feishu.reply_buttons import expire_followups, mark_used
 
 _ID = re.compile(r"[A-Za-z0-9_-]{1,256}\Z")
@@ -1125,6 +1130,16 @@ class FeishuTransport:
                 await session.commit()
                 return True
             try:
+                if isinstance(item.payload.get(RECEIVED), dict):
+                    # 「收到即打」的表情：打上之后条目留在队列里，过一会儿再看，见 reactions.py。
+                    wait = await follow_received(self, session, item)
+                    await session.flush()
+                    if wait is None:
+                        await outbox.mark_sent(session, item.id)
+                    else:
+                        await outbox.defer(session, item.id, wait)
+                    await session.commit()
+                    return True
                 if item.payload.get("_collaboration_setup_id"):
                     from coreman.core.chat.collaboration_setup import guard_probe
 

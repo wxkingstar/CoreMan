@@ -48,6 +48,7 @@ from coreman.core.systems_catalog import member_writes
 from coreman.core.wecom.cards import parse_task_id
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import InboundBot, enqueue_inbound
+from coreman.runtime.gateway_feishu.reactions import received
 
 if TYPE_CHECKING:
     from coreman.runtime.gateway_feishu.transport import FeishuTransport
@@ -424,6 +425,9 @@ async def admit(
         # 认不出的任务提问卡：worker 也会丢掉，不入队，提示他去任务页或最新的卡片上点。
         return "card_stale"
     task = await enqueue_inbound(session, bot, message, lease_generation=lease_generation)
+    if task is not None:
+        # 入队成功：私聊、群里 @ 它的消息马上在原消息上打「处理中」表情，不等开流。
+        await received(session, bot.id, message, task)
     if not is_reply_click(message):
         outcome = (
             _busy_click(message)
