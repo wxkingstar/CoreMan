@@ -42,6 +42,10 @@ from coreman.runtime.scheduler import contacts, cron, notifications, reaper
 # hashtext 把锁名压成 int4，pg_try_advisory_lock 隐式提升成 bigint；同名即同锁，跨实例通用。
 LOCK_SQL = "SELECT pg_try_advisory_lock(hashtext('coreman-scheduler'))"
 LOCK_NAME = "coreman-scheduler"
+# 咨询锁连接断了、暂时连不上时会遇到的错，丢掉连接下一轮重连：网络层的 OSError、服务端报的
+# PostgresError，以及连接在一条语句的两次往返之间断开时 asyncpg 自己报的 InterfaceError
+# （connection is closed）。其余的是程序错误，不在这里重试：选主循环退出，由 `/health` 报出来。
+LOCK_CONNECTION_ERRORS = (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 MAX_HEARTBEAT_SECONDS = 10.0
 RECONCILE_SECONDS = 300.0
 CONTACT_SYNC_CHECK_SECONDS = 300.0
@@ -126,7 +130,7 @@ class SchedulerService(Service):
             )
             await session.commit()
         self._bg = [
-            asyncio.create_task(coro, name=name)
+            self._spawn_background(name, coro)
             for name, coro in (
                 ("scheduler-leader", self._leader_loop()),
                 ("scheduler-heartbeat", self._heartbeat_loop()),
@@ -200,7 +204,7 @@ class SchedulerService(Service):
             if self._lock_conn is None or self._lock_conn.is_closed():
                 self._lock_conn = await asyncpg.connect(self._dsn)
             return bool(await self._lock_conn.fetchval(LOCK_SQL))
-        except (OSError, asyncpg.PostgresError) as exc:
+        except LOCK_CONNECTION_ERRORS as exc:
             self._log.warning("scheduler_lock_failed", error=type(exc).__name__)
             await self._close_lock()
             return False
@@ -215,7 +219,7 @@ class SchedulerService(Service):
             return False
         try:
             await conn.fetchval("SELECT 1")
-        except (OSError, asyncpg.PostgresError) as exc:
+        except LOCK_CONNECTION_ERRORS as exc:
             self._log.warning("scheduler_lock_lost", error=type(exc).__name__)
             return False
         return True
@@ -540,6 +544,8 @@ class SchedulerService(Service):
         """通讯录定时全量同步：上次全量同步之后入职的员工不必等管理员手动点同步才进库。"""
         hours = get_settings().contact_sync_interval_hours
         if not hours:
+            # 没开：原地等到停止。后台协程提前返回会被基类当成意外退出。
+            await self._stop.wait()
             return
         interval = timedelta(hours=hours)
         while not self._stop.is_set():
@@ -565,6 +571,8 @@ class SchedulerService(Service):
             settings.rules_backup_token.get_secret_value() if settings.rules_backup_token else ""
         )
         if not repo or not token:
+            # 没配：同通讯录同步，原地等到停止。
+            await self._stop.wait()
             return
         while not self._stop.is_set():
             try:

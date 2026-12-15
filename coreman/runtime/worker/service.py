@@ -146,7 +146,7 @@ class WorkerService(Service):
             )
             await session.commit()
         self._bg = [
-            asyncio.create_task(coro, name=name)
+            self._spawn_background(name, coro)
             for name, coro in (
                 ("worker-claim-normal", self._claim_loop("normal")),
                 ("worker-claim-fast", self._claim_loop("fast")),

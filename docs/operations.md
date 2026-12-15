@@ -96,6 +96,8 @@ API 升级先重载 Caddy 的指标隔离规则，再迁移并逐台健康升级
 
 `status` 依次输出 `docker compose ps`、各容器（含已停止的备用网关）的镜像标签与状态、部署标签、未完成的升级、PostgreSQL 客户端连接数与 `max_connections`，最后检查 API `/health`。运行中的 CoreMan 容器使用多个标签时提示混合版本；客户端连接达到 `max_connections` 的 80% 时告警。
 
+worker、scheduler 和两个网关各有自己的 `/health`（容器内 9101～9104 端口，容器健康检查用的就是它）。进程里的后台循环都在跑时返回 200，`status` 为 `ok`。某条后台循环在进程没有被要求停止时退出了（抛出没接住的异常，或提前返回），进程本身还活着，但这条循环负责的功能已经停下，也不会自动重启：此时 `/health` 返回 503，`status` 为 `degraded`，`background_exited` 列出退出的循环名（例如 `scheduler-leader` 是调度器的选主与看护），日志里有一条带调用栈的 `background_coroutine_exited`。容器随之变成 unhealthy，在 `status` 的容器列表里看得到；Docker 不会因为 unhealthy 重启容器，需要按日志查明原因后手动重启该服务（worker 和网关先排空）。容器刚启动就出现这种情况时，`up` 与 `upgrade` 等不到它健康，会报失败。进程收到停止信号后各循环陆续结束属于正常收尾，不算在内。
+
 ## 快速体验版
 
 面向第一次试用：只需要 Docker，不需要克隆仓库。每个发布版本都会把渲染好的 `compose.yaml` 作为发布附件，镜像标签写死为该版本。仅供体验，没有从它迁移到正式部署的路径；要正式使用请按上面的方式部署。
