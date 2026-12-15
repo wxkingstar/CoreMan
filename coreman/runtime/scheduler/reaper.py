@@ -581,12 +581,24 @@ async def cleanup_sessions(session: AsyncSession, now: datetime, ttl_hours: int)
 # ---- 编排 -----------------------------------------------------------------
 
 
+def _job_name(job: Job) -> str:
+    target = job.func if isinstance(job, partial) else job
+    return f"{getattr(target, '__module__', '?')}.{getattr(target, '__qualname__', repr(target))}"
+
+
 async def _run(factory: async_sessionmaker[AsyncSession], job: Job, now: datetime) -> int:
-    """一个动作一个短事务：某一项卡住或报错，不能把同一轮里的其它项一起拖下水。"""
-    async with factory() as session:
-        affected = await job(session, now)
-        await session.commit()
-        return affected
+    """一个动作一个短事务：某一项卡住或报错，不能把同一轮里的其它项一起拖下水。
+
+    出错的那一项回滚、记一条日志、按处理 0 条算，下一轮照常再试；同一轮里后面的项不受影响。
+    """
+    try:
+        async with factory() as session:
+            affected = await job(session, now)
+            await session.commit()
+            return affected
+    except Exception:  # noqa: BLE001 一条处理不了的数据只能耽误它自己这一项
+        log.exception("scheduler_job_failed", job=_job_name(job))
+        return 0
 
 
 async def run_tick(
