@@ -118,8 +118,7 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 #   collab_helper    别的 AI 员工来求助：替原始提问人作答的一轮
 #   collab_resume    求助的反馈回来了：接着原来那一轮
 #   human_resume     问同事的答复回来了：接着原来那一轮
-#   asst_owner_dm    个人助理：所有者私聊
-#   asst_other_dm    个人助理：发言者不是所有者（网关按人分发，正常到不了，这里固定兜底）
+#   asst_owner_dm    个人助理：所有者私聊（不是所有者发来的不开轮，见文件末尾）
 #   asst_handover    个人助理：平台触发、所有者不在场的一轮（交回事项）
 #   asst_cold_start  个人助理：冷启动归纳口吻的一轮
 #   bot_help         个人助理调度来的一轮（跑在被调度的普通员工上）
@@ -155,7 +154,6 @@ collab_helper   Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   - 
 collab_resume   Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   -   -   -   -    Y
 human_resume    Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   -   -   -   -    Y
 asst_owner_dm   Y   Y   Y   Y   Y   Y    Y   -   -   -   -   Y   Y   -    Y   Y   -   -   -    -
-asst_other_dm   Y   Y   Y   Y   Y   Y    Y   -   -   -   -   Y   Y   -    -   -   -   -   -    -
 asst_handover   Y   Y   Y   Y   Y   Y    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
 asst_cold_start Y   -   -   -   Y   -    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
 bot_help        Y   Y   Y   Y   Y   -    -   -   -   -   -   -   Y   -    -   -   -   -   -    -
@@ -841,8 +839,8 @@ async def asst_owner_dm(w: World) -> tuple[ChatTaskHandler, Task]:
     return ChatTaskHandler(), await typed_privately(w, bot, "owner_pid", "ou_owner")
 
 
-@scene
-async def asst_other_dm(w: World) -> tuple[ChatTaskHandler, Task]:
+async def asst_visitor(w: World) -> tuple[ChatTaskHandler, Task]:
+    """个人助理：发言者是另一位认得出的员工，还在这位助理名下存了个人凭证。"""
     bot, _ = await personal_assistant(w)
     visitor = User(login_name="visitor", display_name="访客", source="sync")
     w.session.add(visitor)
@@ -855,6 +853,12 @@ async def asst_other_dm(w: World) -> tuple[ChatTaskHandler, Task]:
     await acts(w, bot, visitor)
     await w.session.commit()
     return ChatTaskHandler(), await typed_privately(w, bot, "visitor", "ou_visitor")
+
+
+async def asst_stranger(w: World) -> tuple[ChatTaskHandler, Task]:
+    """个人助理：发言者认不出是谁。"""
+    bot, _ = await personal_assistant(w)
+    return ChatTaskHandler(), await typed_privately(w, bot, "stranger", "ou_stranger")
 
 
 @scene
@@ -943,3 +947,18 @@ async def test_open_mounts_what_the_table_says(world, name):
     assert mounted == table[name], (
         f"{name}：多挂了 {sorted(mounted - table[name])}，少挂了 {sorted(table[name] - mounted)}"
     )
+
+
+@pytest.mark.parametrize("build", [asst_visitor, asst_stranger])
+async def test_an_assistant_opens_no_turn_for_anyone_but_its_owner(world, build):
+    """助理的一轮跑在所有者的沙箱里，带着他的知识页和授权：不是他发来的，开轮之前就了结，
+    所以表里没有这一行。网关按发言人分发，这里是 worker 自己的兜底。"""
+    handler, task = await build(world)
+    ctx = build_ctx(world.engine, task)
+    async with ctx.session_factory() as session:
+        assert await handler._resolve(session, ctx) is None
+        await session.commit()
+    done = await world.session.get(Task, task.id, populate_existing=True)
+    assert (done.status, done.result) == ("succeeded", {"assistant": "not_owner"})
+    sent = select(OutboxItem).where(OutboxItem.bot_id == task.bot_id)
+    assert (await world.session.execute(sent)).scalars().all() == []
