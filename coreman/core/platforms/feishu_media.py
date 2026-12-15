@@ -61,11 +61,17 @@ class FeishuMediaFetcher(MediaFetcher):
         *,
         message_id: str,
         quoted_message_id: str | None = None,
+        extra_message_ids: set[str] | frozenset[str] = frozenset(),
         max_bytes: int = MAX_BYTES,
     ):
         self.client = client
         self.message_id = message_id
-        self.allowed = {message_id, *([quoted_message_id] if quoted_message_id else [])}
+        # extra：群里 @ 之前同一个人刚发的附件消息（见 worker/chat/lead_in）。
+        self.allowed = {
+            message_id,
+            *([quoted_message_id] if quoted_message_id else []),
+            *extra_message_ids,
+        }
         self.max_bytes = max_bytes
 
     async def aclose(self) -> None:

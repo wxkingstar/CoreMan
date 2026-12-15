@@ -14,6 +14,7 @@ from coreman.core.prompting import (
     sanitize_user_input,
 )
 from coreman.core.wecom.media import MediaFetcher
+from coreman.runtime.worker.chat import lead_in
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
 from coreman.runtime.worker.chat.records import log_entry
@@ -103,6 +104,23 @@ class ContentStage(ChatStageBase):
             quoted_message_id = enriched.media_message_id
         else:
             enriched_text, quoted_message_id = pre.intake.text, None
+        lead_in_ids: set[str] = set()
+        if (
+            not media_message_id
+            and not ctx.task.payload.get("api_client")
+            and lead_in.wants_lead_in(pre.intake.inbound, parts)
+        ):
+            # 飞书里文件不能和 @ 发在同一条：先发的附件消息带进这一轮。
+            async with ctx.session_factory() as session:
+                found = await lead_in.find(session, pre.intake.inbound)
+            if found:
+                ctx.log.info("lead_in_attachments", count=len(found))
+                lead_in_ids = {str(p["ref"]["message_id"]) for p in found}
+                parts = [
+                    *parts,
+                    {"type": "text", "text": msg("lead_in_attachments", ctx.locale)},
+                    *found,
+                ]
         recalled = (
             await self._recall(ctx, pre, parent_id)
             if pre.intake.bot.platform == "feishu"
@@ -145,6 +163,7 @@ class ContentStage(ChatStageBase):
                 FeishuClient(credentials.get("app_id", ""), credentials.get("app_secret", "")),
                 message_id=media_message_id or pre.intake.inbound.platform_msg_id,
                 quoted_message_id=quoted_message_id,
+                extra_message_ids=lead_in_ids,
             )
         else:
             fetcher = ctx.media_fetcher or MediaFetcher()
