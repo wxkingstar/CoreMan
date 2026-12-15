@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -25,6 +26,7 @@ from coreman.core.db.models import (
     InteractionState,
     Task,
     User,
+    UserReached,
     WorkTask,
 )
 from coreman.core.timeutils import utcnow
@@ -40,6 +42,8 @@ from coreman.core.work_tasks.service import (
 )
 
 CARD_EVENT = "work_task_create"
+# 「建群开工」按钮：回调 level 是 confirm:<暂存 id>:group，网关照常按 confirm 应答。
+GROUP_SUFFIX = ":group"
 KIND = "work_task_create"
 TTL = timedelta(hours=24)
 # 每人同一时刻最多这么多张没处理的建任务确认卡。
@@ -49,7 +53,8 @@ PRIORITY_LABELS = {"normal": "普通", "high": "高", "urgent": "紧急"}
 PENDING = {
     "status": "pending_confirmation",
     "hint": (
-        "已在这个私聊发了确认卡，对方核对后点「确认建立」才会建。说一句请他核对，然后结束本轮；"
+        "确认卡会在你这条回复之后单独发到这个私聊（在回复下方），对方核对后点确认才会建。"
+        "说一句请他核对，然后结束本轮；"
         "不要说任务已经建好，也不要给编号。"
     ),
 }
@@ -123,13 +128,21 @@ async def assignee_name(session: AsyncSession, draft: Draft, principal: User) ->
     return name_of(await service.active_user(session, draft.assignee.id))
 
 
-def _digest(draft: Draft) -> str:
-    raw = json.dumps(draft.as_state(), ensure_ascii=False, sort_keys=True)
+def _digest(draft: Draft, extra: str = "") -> str:
+    raw = json.dumps(draft.as_state(), ensure_ascii=False, sort_keys=True) + extra
     return hashlib.sha256(raw.encode()).hexdigest()[:16]
 
 
-def card(origin_task_id: int, state_id: uuid.UUID, draft: Draft, who: str) -> dict[str, Any]:
-    def button(label: str, verb: str, kind: str) -> dict[str, Any]:
+def card(
+    origin_task_id: int,
+    state_id: uuid.UUID,
+    draft: Draft,
+    who: str,
+    group: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """确认卡。派给 AI 员工的点确认就开工；调度员备了 `group` 的，另有「建群开工」由它牵头。"""
+
+    def button(label: str, verb: str, kind: str, suffix: str = "") -> dict[str, Any]:
         return {
             "tag": "button",
             "text": {"tag": "plain_text", "content": label},
@@ -140,13 +153,14 @@ def card(origin_task_id: int, state_id: uuid.UUID, draft: Draft, who: str) -> di
                     "value": {
                         "task_id": f"personal:{origin_task_id}",
                         "event_key": CARD_EVENT,
-                        "level": f"{verb}:{state_id}",
+                        "level": f"{verb}:{state_id}{suffix}",
                     },
                 }
             ],
         }
 
-    role = "AI 员工" if draft.assignee.kind == "bot" else "同事"
+    to_bot = draft.assignee.kind == "bot"
+    role = "AI 员工" if to_bot else "同事"
     brief = draft.brief
     if len(brief) > CARD_BRIEF_MAX:
         brief = brief[:CARD_BRIEF_MAX] + f"…（共 {len(draft.brief)} 字，建好后在任务页看全文）"
@@ -155,14 +169,25 @@ def card(origin_task_id: int, state_id: uuid.UUID, draft: Draft, who: str) -> di
         f"一句话：{draft.summary or '—'}",
         f"接手人：{who}（{role}）",
         f"优先级：{PRIORITY_LABELS[draft.priority]}",
+        *([f"建群时的技术负责人：{group['roles']['tech']['name']}"] if group else []),
         "",
         "背景与要求：",
         brief,
     ]
     notes = ["所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"]
-    if draft.assignee.kind == "bot":
-        notes.append("派给 AI 员工的任务建好后不会自己开工，要开工时再叫它。")
+    if to_bot:
+        # 名字是别人起的：只放进上面的纯文本，这里不带。
+        notes.append("点「确认并开工」后接手的员工马上开工，做完会告诉你。")
+    if group:
+        notes.append(
+            "点「建群开工」则建一个飞书群（你是群主），拉上接手的员工和技术负责人，"
+            "由我在群里牵头开工。"
+        )
     notes.append("只有你能操作，24 小时内有效。")
+    buttons = [button("确认并开工" if to_bot else "确认建立", "confirm", "primary")]
+    if group:
+        buttons.append(button("建群开工", "confirm", "primary_text", GROUP_SUFFIX))
+    buttons.append(button("取消", "cancel", "default"))
     return {
         "schema": "2.0",
         "task_id": f"personal:{origin_task_id}",
@@ -174,8 +199,7 @@ def card(origin_task_id: int, state_id: uuid.UUID, draft: Draft, who: str) -> di
             "elements": [
                 # 参数来自模型、可能受对话内容影响：纯文本展示，不让其中的标记生效。
                 {"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(lines)}},
-                button("确认建立", "confirm", "primary"),
-                button("取消", "cancel", "default"),
+                *buttons,
                 {
                     "tag": "markdown",
                     "content": "<font color='grey'>" + "".join(notes) + "</font>",
@@ -186,9 +210,18 @@ def card(origin_task_id: int, state_id: uuid.UUID, draft: Draft, who: str) -> di
 
 
 async def propose(
-    session: AsyncSession, *, bot: Bot, chat_task: Task, user: User, args: dict[str, Any]
+    session: AsyncSession,
+    *,
+    bot: Bot,
+    chat_task: Task,
+    user: User,
+    args: dict[str, Any],
+    group_option: Callable[[Draft], Awaitable[dict[str, Any] | str]] | None = None,
 ) -> dict[str, Any]:
-    """校验、暂存，在这个私聊里发确认卡。同一轮同样的参数只出一张卡。"""
+    """校验、暂存，在这个私聊里发确认卡。同一轮同样的参数只出一张卡。
+
+    `group_option`（调度员私聊才有）备好卡上「建群开工」要的名单；返回字符串是要它改了再交。
+    """
     draft = parse(args)
     if isinstance(draft, dict):
         return draft
@@ -196,6 +229,9 @@ async def propose(
         who = await assignee_name(session, draft, user)
     except WorkTaskError as exc:
         return _retry(f"{exc.message}；换一位接手人")
+    group = await group_option(draft) if group_option else {}
+    if isinstance(group, str):
+        return _retry(group)
     event = (
         await session.get(InboundEvent, chat_task.inbound_event_id)
         if chat_task.inbound_event_id
@@ -211,7 +247,8 @@ async def propose(
         InteractionState.status == "open",
         InteractionState.expires_at > now,
     )
-    prefix = f"{chat_task.id}:{_digest(draft)}:"
+    extra = f"{group['roles']['tech']['id']}:{group['goal_kind']}" if group else ""
+    prefix = f"{chat_task.id}:{_digest(draft, extra)}:"
     if await session.scalar(
         select(InteractionState.id)
         .where(*live, InteractionState.scope_key.startswith(prefix, autoescape=True))
@@ -239,6 +276,7 @@ async def propose(
             "user_id": str(user.id),
             "chat_id": event.chat_id,
             "origin_task_id": chat_task.id,
+            **({"group": group} if group else {}),
         },
         status="open",
         expires_at=now + TTL,
@@ -252,7 +290,7 @@ async def propose(
         kind="send",
         dedupe_key=f"work-task-create:{state.id}",
         target={"chat_id": event.chat_id},
-        payload={"card": card(chat_task.id, state.id, draft, who)},
+        payload={"card": card(chat_task.id, state.id, draft, who, group or None)},
     )
     return dict(PENDING)
 
@@ -273,12 +311,21 @@ async def create(session: AsyncSession, state: InteractionState, user: User, bot
     )
 
 
-async def done_line(session: AsyncSession, row: WorkTask) -> str:
-    """建好后卡片上的一句：派给 AI 员工的说清怎么开工。"""
+async def done_line(session: AsyncSession, row: WorkTask, failed: str = "") -> str:
+    """建好后卡片上的一句：派给 AI 员工的说清开工没有，没开成的说怎么开。"""
     who = await service.assignee_name(session, row)
     if row.assignee_bot_id:
+        if not failed:
+            reached = await session.get(UserReached, (row.assignee_bot_id, row.principal_user_id))
+            if reached is not None and reached.platform_chat_id:
+                return clip(f"已建好，{who}已开工，过程会发在你和它的私聊里。", 200)
+            return clip(
+                f"已建好，{who}已开工。你还没私聊过它，过程在任务页看；"
+                "做完要你验收或要问你时会发卡片给你。",
+                200,
+            )
         return clip(
-            f"已建好，派给{who}。它不会自己开工：要开工时在任务页点开工，"
+            f"已建好，但{who}没能开工：{failed}。要开工时在任务页点开工，"
             f"或跟{who}说「开工 {row.code}」。",
             200,
         )

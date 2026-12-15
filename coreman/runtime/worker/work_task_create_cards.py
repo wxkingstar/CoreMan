@@ -17,7 +17,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bus import outbox, tasks
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, chat_create, flow, group_create, runtime_switch
+from coreman.core.work_tasks import (
+    cards,
+    chat_create,
+    execute,
+    flow,
+    group_create,
+    runtime_switch,
+)
 from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.work_task_cards import clicker
@@ -30,8 +37,9 @@ async def handle(
     inbound: InboundEvent,
     action: dict[str, Any],
 ) -> str:
-    verb, _, raw_id = str(action.get("level") or "").partition(":")
-    if verb not in ("confirm", "cancel"):
+    verb, _, rest = str(action.get("level") or "").partition(":")
+    raw_id, _, variant = rest.partition(":")
+    if verb not in ("confirm", "cancel") or variant not in ("", "group"):
         return "ignored"
     try:
         origin = await session.get(Task, int(str(action["task_id"]).split(":")[1]))
@@ -82,6 +90,15 @@ async def handle(
         return "work_task_create_cancelled"
     if draft.get("mode") == group_create.MODE:
         return await _create_group(session, ctx, bot, inbound, state, user, action)
+    if variant == "group":
+        # 私聊建任务的卡上选了「建群开工」：只认调度员出卡时备好的名单，按建群流程走。
+        if "group" not in draft or not group_create.is_dispatcher(bot):
+            return "ignored"
+        state.state = group_create.as_group_state(draft)
+        picked = {"bots": [b["id"] for b in state.state["bots"]], "people": []}
+        return await _create_group(
+            session, ctx, bot, inbound, state, user, {**action, "selected": picked}
+        )
     try:
         async with session.begin_nested():
             row = await chat_create.create(session, state, user, bot)
@@ -90,6 +107,8 @@ async def handle(
         await _update(session, bot, inbound, _note_card(f"没有建成：{exc.message}"))
         return "work_task_create_failed"
     state.status = "submitted"
+    # 私聊里点确认就是要开工：派给 AI 员工的马上开工（与任务页「现在开工」相同），开不了照样留着。
+    failed = await execute.start_now(session, row, user)
     await flow.settle(
         session,
         row,
@@ -98,7 +117,7 @@ async def handle(
         actor_id=user.id,
         base_url=ctx.public_base_url,
     )
-    line = await chat_create.done_line(session, row)
+    line = await chat_create.done_line(session, row, failed)
     await _update(session, bot, inbound, cards.result_card(row, line, ctx.public_base_url))
     return "work_task_created"
 
