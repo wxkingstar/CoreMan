@@ -658,3 +658,37 @@ async def test_failing_assistant_approval_tick_does_not_skip_the_cleanup(
     finally:
         svc.request_stop("test")
         await asyncio.wait_for(task, 10)
+
+
+async def test_one_failing_job_does_not_skip_the_rest_of_the_tick(
+    db_engine: AsyncEngine,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    """看护的一项出错只算它自己的：同一轮里后面的项照常跑，出错的那项下一轮再试。"""
+
+    async def broken(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("boom")
+
+    async def later(*args: object, **kwargs: object) -> int:
+        return 3
+
+    monkeypatch.setattr(reaper, "reap_lost_tasks", broken)
+    monkeypatch.setattr(reaper, "mark_dead_instances", later)
+    counts = await reaper.run_tick(make_session_factory(db_engine), datetime.now(UTC))
+    assert counts["lost_tasks"] == 0 and counts["dead_instances"] == 3
+
+
+async def test_one_failing_retention_job_does_not_skip_the_others(
+    db_engine: AsyncEngine,
+    monkeypatch,  # type: ignore[no-untyped-def]
+) -> None:
+    async def broken(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("boom")
+
+    async def later(*args: object, **kwargs: object) -> int:
+        return 0
+
+    monkeypatch.setattr(reaper, "cleanup_tasks", broken)
+    monkeypatch.setattr(reaper, "cleanup_outbox", later)
+    counts = await reaper.run_retention(make_session_factory(db_engine), datetime.now(UTC))
+    assert counts["old_tasks"] == 0 and "old_outbox" in counts
