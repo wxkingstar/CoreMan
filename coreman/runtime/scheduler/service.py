@@ -240,31 +240,53 @@ class SchedulerService(Service):
                 counts = await reaper.run_tick(self._factory, now, chat_logs_factory=self._factory)
                 from coreman.core.chat.bot_collaboration import tick as collaboration_tick
 
-                async with self._factory() as session:
-                    counts["bot_collaborations"] = await collaboration_tick(session, now)
-                    await session.commit()
+                try:
+                    async with self._factory() as session:
+                        counts["bot_collaborations"] = await collaboration_tick(session, now)
+                        await session.commit()
+                except Exception:  # noqa: BLE001 员工互助对账出错只算它自己的，不能挡住后面的项
+                    counts["bot_collaborations"] = 0
+                    self._log.exception("bot_collaboration_tick_failed")
                 from coreman.core.chat.human_collaboration import tick as human_tick
 
-                async with self._factory() as session:
-                    counts["human_collaborations"] = await human_tick(session, now, self._cipher)
-                    await session.commit()
+                try:
+                    async with self._factory() as session:
+                        counts["human_collaborations"] = await human_tick(
+                            session, now, self._cipher
+                        )
+                        await session.commit()
+                except Exception:  # noqa: BLE001 向同事求助的看护出错只算它自己的，不能挡住后面的项
+                    counts["human_collaborations"] = 0
+                    self._log.exception("human_collaboration_tick_failed")
                 from coreman.core.feishu_docs.resume import tick as docs_tick
 
-                async with self._factory() as session:
-                    counts["feishu_doc_resumes"] = await docs_tick(session, now, self._cipher)
-                    await session.commit()
+                try:
+                    async with self._factory() as session:
+                        counts["feishu_doc_resumes"] = await docs_tick(session, now, self._cipher)
+                        await session.commit()
+                except Exception:  # noqa: BLE001 文档授权续接出错只算它自己的，不能挡住后面的项
+                    counts["feishu_doc_resumes"] = 0
+                    self._log.exception("feishu_docs_resume_tick_failed")
                 from coreman.core.work_tasks.feishu_access import tick as work_feishu_tick
 
-                async with self._factory() as session:
-                    counts["work_feishu_grants"] = await work_feishu_tick(
-                        session, self._cipher, now
-                    )
-                    await session.commit()
+                try:
+                    async with self._factory() as session:
+                        counts["work_feishu_grants"] = await work_feishu_tick(
+                            session, self._cipher, now
+                        )
+                        await session.commit()
+                except Exception:  # noqa: BLE001 任务的飞书授权出错只算它自己的，不能挡住后面的项
+                    counts["work_feishu_grants"] = 0
+                    self._log.exception("work_feishu_access_tick_failed")
                 from coreman.core.cloud_proxy.resume import tick as approval_tick
 
-                async with self._factory() as session:
-                    counts["approval_resumes"] = await approval_tick(session, now)
-                    await session.commit()
+                try:
+                    async with self._factory() as session:
+                        counts["approval_resumes"] = await approval_tick(session, now)
+                        await session.commit()
+                except Exception:  # noqa: BLE001 审批续跑出错只算它自己的，不能挡住后面的项
+                    counts["approval_resumes"] = 0
+                    self._log.exception("cloud_proxy_resume_tick_failed")
                 from coreman.core.assistants.approvals.service import tick as assistant_tick
 
                 try:
