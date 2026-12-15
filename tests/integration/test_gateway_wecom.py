@@ -1,8 +1,10 @@
 import asyncio
+import io
 import json
 import time
 from datetime import UTC, datetime
 
+import structlog
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -22,6 +24,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.i18n.messages import msg
+from coreman.core.logging import configure_logging
 from coreman.runtime.gateway_wecom.service import GatewayWecomService
 from coreman.runtime.gateway_wecom.ws_client import WsConfig
 from tests.fakes.fake_wecom_ws import FakeWeComWs
@@ -1089,3 +1092,51 @@ async def test_concurrent_drain_of_the_same_bot_only_drains_once(
         service.request_stop("test")
         await asyncio.wait_for(runner, 15)
         await fake.stop()
+
+
+async def test_inbound_enqueue_is_logged_once_with_message_event_and_task_ids(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """入队成功记一条日志，把平台消息 id、入站事件 id、任务号对上（排障时从消息找到任务）；
+    重推不再记，日志里没有消息内容。"""
+    bot = await _bot(db_session)
+    fake = FakeWeComWs(accepted={"bot1": "sec"})
+    url = await fake.start()
+    service, runner = await _start(url)
+    out = io.StringIO()
+    # 服务启动时把日志配到了 stdout：改写到内存里，下面按行读真实格式的日志。
+    configure_logging(service="gateway-wecom", instance="gw", stream=out)
+    factory = make_session_factory(db_engine)
+
+    async def queued() -> list[Task]:
+        async with factory() as s:
+            return list((await s.execute(select(Task).order_by(Task.id))).scalars().all())
+
+    async def both_queued() -> bool:
+        return len(await queued()) == 2
+
+    try:
+        await _wait(lambda: "bot1" in fake.connections and bool(service.runners))
+        await fake.send_message("bot1", text="你好", msgid="m1")
+        await fake.send_message("bot1", text="你好", msgid="m1")  # 平台重推
+        await fake.send_message("bot1", text="stop", msgid="m2")
+        await _wait(both_queued)
+    finally:
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 15)
+        await fake.stop()
+        structlog.reset_defaults()
+    rows = await queued()
+    lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+    enqueued = [line for line in lines if line["event"] == "inbound_enqueued"]
+    assert [
+        (line.get("platform_msg_id"), line.get("inbound_event_id"), line["task_id"], line["kind"])
+        for line in enqueued
+    ] == [
+        ("m1", rows[0].inbound_event_id, rows[0].id, "chat"),
+        ("m2", rows[1].inbound_event_id, rows[1].id, "command"),
+    ]
+    assert all(
+        (line.get("bot_id"), line.get("platform")) == (str(bot.id), "wecom") for line in enqueued
+    )
+    assert "你好" not in json.dumps(enqueued, ensure_ascii=False)

@@ -127,6 +127,16 @@ class TaskContext:
             self.log.warning("task_row_lost", task_id=self.task.id)
             self.request_cancel("reaper")
 
+    def bind_task(self) -> None:
+        """任务一开始就绑进日志上下文：之后这个任务里打出的每一行日志都带任务号与员工 id，
+        开流之前的、不经 `self.log` 打的也一样。"""
+        structlog.contextvars.bind_contextvars(task_id=self.task.id, bot_id=str(self.task.bot_id))
+
     def bind_stream(self, stream_id: str) -> None:
         self.stream_id = stream_id
-        structlog.contextvars.bind_contextvars(stream_id=stream_id, task_id=self.task.id)
+        # task_id 已经由 `bind_task` 绑好，这里只补流 id。
+        structlog.contextvars.bind_contextvars(stream_id=stream_id)
+
+    def unbind_task(self) -> None:
+        """任务结束时清掉 `bind_task` 与 `bind_stream` 绑的字段，不带到别的任务的日志上。"""
+        structlog.contextvars.unbind_contextvars("task_id", "bot_id", "stream_id")

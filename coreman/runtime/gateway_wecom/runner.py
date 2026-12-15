@@ -216,14 +216,8 @@ class BotRunner:
         if message is None:
             return
         async with self.factory() as session:
-            task = await enqueue_inbound(
-                session, self.bot, message, lease_generation=self.generation
-            )
+            await enqueue_inbound(session, self.bot, message, lease_generation=self.generation)
             await session.commit()
-        if task is not None:
-            self._log.info(
-                "inbound_enqueued", task_id=task.id, kind=task.kind, chat_type=message.chat_type
-            )
 
     async def _on_state(self, state: str) -> None:
         async with self.factory() as session:

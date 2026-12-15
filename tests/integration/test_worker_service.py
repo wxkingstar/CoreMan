@@ -1,7 +1,10 @@
 import asyncio
+import io
+import json
 from collections.abc import Callable
 from datetime import UTC, datetime
 
+import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -9,8 +12,10 @@ from coreman.core.bus import instances, tasks
 from coreman.core.bus.tasks import NewTask
 from coreman.core.db.models import Bot, ProcessInstance, Task, User
 from coreman.core.db.session import make_session_factory
+from coreman.core.logging import configure_logging, get_logger
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.service import WorkerService
+from tests.integration.worker_helpers import build_ctx
 
 
 class RecordingHandler:
@@ -455,3 +460,110 @@ async def test_crash_stays_silent_without_an_inbound_message(
 ) -> None:  # type: ignore[no-untyped-def]
     _, items = await _crash_before_any_reply(db_engine, db_session, inbound=False)
     assert items == []
+
+
+async def test_task_logs_carry_its_ids_before_any_stream_and_concurrent_tasks_do_not_mix(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """开流之前、不经 `ctx.log` 打出的日志也带任务号与员工 id；同时在跑的两个任务各带各的。"""
+    bot = await _bot(db_session)
+    plain = get_logger("tests.worker.plain")  # 自己什么都没绑：这两个字段只能来自日志上下文
+    both_running = asyncio.Event()
+    running: list[int] = []
+
+    class LogsBeforeStream:
+        kind = "chat"
+
+        async def run(self, ctx: TaskContext) -> None:
+            plain.info("before_stream", own=ctx.task.id)
+            running.append(ctx.task.id)
+            if len(running) == 2:
+                both_running.set()
+            # 等到另一个任务也跑起来再打第二行：两个任务的上下文此时同时存在。
+            await asyncio.wait_for(both_running.wait(), 10)
+            plain.info("while_the_other_runs", own=ctx.task.id)
+            async with ctx.session_factory() as s:
+                await tasks.finish(s, ctx.task.id, status="succeeded", result={})
+                await s.commit()
+
+    service = WorkerService(
+        port=0,
+        handlers={"chat": LogsBeforeStream()},
+        max_concurrent_override=4,
+        fast_slots_override=0,
+    )
+    runner = await _run_service(service)
+    out = io.StringIO()
+    # 服务启动时把日志配到了 stdout：改写到内存里，下面按行读真实格式的日志。
+    configure_logging(service="worker", instance="w", stream=out)
+    factory = make_session_factory(db_engine)
+    try:
+        ids = []
+        for key in ("a", "b"):
+            queued = await tasks.enqueue(
+                db_session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key=key)
+            )
+            assert queued
+            ids.append(queued.id)
+        await db_session.commit()
+        for _ in range(200):
+            async with factory() as s:
+                rows = [await tasks.get(s, task_id) for task_id in ids]
+            if all(row and row.status not in tasks.OPEN for row in rows):
+                break
+            await asyncio.sleep(0.05)
+    finally:
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+        structlog.reset_defaults()
+    assert [row.status for row in rows if row] == ["succeeded", "succeeded"]
+    lines = [json.loads(x) for x in out.getvalue().splitlines() if x.startswith("{")]
+    for event in ("before_stream", "while_the_other_runs"):
+        seen = [line for line in lines if line["event"] == event]
+        assert sorted(line["own"] for line in seen) == ids
+        assert [(line.get("task_id"), line.get("bot_id")) for line in seen] == [
+            (line["own"], str(bot.id)) for line in seen
+        ]
+
+
+async def test_task_log_context_is_cleared_before_the_next_task_in_the_same_coroutine(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """任务结束（跑完或崩了）就清掉它的任务号、员工 id 和流 id：同一个协程里接着处理的下一个
+    任务不会带着上一个的字段，全部结束后也不残留。"""
+    bot = await _bot(db_session)
+    at_start: dict[int, dict[str, object]] = {}
+    after_open: dict[int, dict[str, object]] = {}
+
+    class OpensStream:
+        kind = "chat"
+
+        async def run(self, ctx: TaskContext) -> None:
+            at_start[ctx.task.id] = structlog.contextvars.get_contextvars()
+            ctx.bind_stream(f"stream-{ctx.task.id}")
+            after_open[ctx.task.id] = structlog.contextvars.get_contextvars()
+            if ctx.task.session_key == "crashes":
+                raise RuntimeError("boom")
+            async with ctx.session_factory() as s:
+                await tasks.finish(s, ctx.task.id, status="succeeded", result={})
+                await s.commit()
+
+    service = WorkerService(port=0, handlers={"chat": OpensStream()})
+    try:
+        ids = []
+        for key in ("finishes", "crashes", "finishes-too"):
+            queued = await tasks.enqueue(
+                db_session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key=key)
+            )
+            await db_session.commit()
+            assert queued
+            ids.append(queued.id)
+            await service._run(build_ctx(db_engine, queued))
+            assert structlog.contextvars.get_contextvars() == {}
+    finally:
+        await service._engine.dispose()
+    own = [{"task_id": task_id, "bot_id": str(bot.id)} for task_id in ids]
+    assert [at_start[task_id] for task_id in ids] == own
+    assert [after_open[task_id] for task_id in ids] == [
+        {**fields, "stream_id": f"stream-{fields['task_id']}"} for fields in own
+    ]

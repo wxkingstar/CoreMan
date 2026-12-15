@@ -299,6 +299,8 @@ class WorkerService(Service):
     # ---- 执行 -------------------------------------------------------------
 
     async def _run(self, ctx: TaskContext) -> None:
+        # 排障要能按任务号把这个任务的日志全捞出来：从第一行起就带，不等开流。
+        ctx.bind_task()
         try:
             async with self._factory() as session:
                 await tasks.start(session, ctx.task.id)
@@ -318,6 +320,8 @@ class WorkerService(Service):
             await self._fail(
                 ctx, type(exc).__name__, f"{type(exc).__name__}: {exc}", crashed=True
             )
+        finally:
+            ctx.unbind_task()
 
     async def _fail(
         self, ctx: TaskContext, code: str, message: str, *, crashed: bool = False
