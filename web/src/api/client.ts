@@ -1,4 +1,5 @@
-import axios, { type AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
+import axios, { AxiosError, type AxiosResponse, type InternalAxiosRequestConfig } from 'axios'
+import { i18n } from '@/i18n'
 
 export interface User {
   id: string
@@ -43,7 +44,8 @@ export function readCookie(name: string): string | null {
   return m ? decodeURIComponent(m[1]) : null
 }
 
-export const http = axios.create({ baseURL: '/', withCredentials: true, timeout: 15000 })
+// clarifyTimeoutError：超时单独报 ETIMEDOUT；不开的话它和浏览器中止请求（如页面跳转）共用 ECONNABORTED，分不出来。
+export const http = axios.create({ baseURL: '/', withCredentials: true, timeout: 15000, transitional: { clarifyTimeoutError: true } })
 
 export function attachCsrf(cfg: InternalAxiosRequestConfig): InternalAxiosRequestConfig {
   const method = (cfg.method ?? 'get').toUpperCase()
@@ -69,6 +71,18 @@ export function onResponseError(error: AxiosError): Promise<never> {
 
 http.interceptors.response.use((res) => res, onResponseError)
 
+/**
+ * 应答里没有后端 message 时给用户看的话：连不上、超时、5xx（网关的报错页或空应答）换成当前界面语言的一句，
+ * 不把 axios 的英文说明（Network Error 之类）直接显示出来；其余情况沿用 axios 的说明。
+ */
+function fallbackMessage(err: AxiosError, status: number): string {
+  const t = i18n.global.t
+  if (err.code === AxiosError.ERR_NETWORK) return t('requestError.network')
+  if (err.code === AxiosError.ETIMEDOUT) return t('requestError.timeout')
+  if (status >= 500) return t('requestError.server')
+  return err.message
+}
+
 export async function call<T>(promise: Promise<AxiosResponse<Envelope<T>>>): Promise<T> {
   try {
     const res = await promise
@@ -77,7 +91,7 @@ export async function call<T>(promise: Promise<AxiosResponse<Envelope<T>>>): Pro
     const err = e as AxiosError<{ code?: number; message?: string; errors?: unknown }>
     const status = err.response?.status ?? 0
     const data = err.response?.data
-    throw new ApiError(status, data?.code ?? status, data?.message ?? err.message, fieldErrorsOf(data?.errors))
+    throw new ApiError(status, data?.code ?? status, data?.message ?? fallbackMessage(err, status), fieldErrorsOf(data?.errors))
   }
 }
 
