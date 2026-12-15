@@ -155,7 +155,7 @@ The console is available in Chinese, Japanese and English. Everything the consol
 - **Domain and HTTPS**: set `CADDY_SITE_ADDRESS` in `.env` to your domain (for example `coreman.example.com`) and `PUBLIC_BASE_URL` to the matching `https://` address; Caddy obtains the certificate. Browsers and every runtime must be able to reach that address.
 - **Platform sign-in and directory**: create teams under "Teams and users" and configure directory sync and sign-in under "Platform apps". Once platform sign-in works, turn off bootstrap administrator sign-in under "Settings".
 - **Execution boundary**: the AI CLI acts with the permissions of the system user that runs the runtime. Give each runtime a dedicated, least-privilege system user and isolate files and network access as needed; prompt constraints are no substitute for operating-system isolation. See the [security policy](SECURITY.md) for the trust model.
-- **Upgrades and backups**: build a new version with `./deploy/coreman build` and roll it out with `./deploy/coreman upgrade all <tag>`, see [operations](docs/operations.md) (in Chinese). Back up `.env` and the database regularly; without `MASTER_KEY`, the credentials encrypted in the database cannot be decrypted.
+- **Upgrades and backups**: build a new version with `./deploy/coreman build` and roll it out with `./deploy/coreman upgrade all <tag>`, see [operations](docs/operations.md) (in Chinese). Back up `.env`, the database and object storage regularly, following [backup and restore](docs/operations.md#备份与恢复) (in Chinese); without `MASTER_KEY`, the credentials encrypted in the database cannot be decrypted.
 
 CoreMan is at an early stage (latest release 0.2.0) and `main` keeps gaining features; see the [CHANGELOG](CHANGELOG.md).
 

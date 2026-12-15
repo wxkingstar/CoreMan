@@ -2,7 +2,7 @@
 
 ## 部署和升级
 
-首次部署使用 `deploy/coreman up` 初始化配置。已有环境先备份 PostgreSQL、对象存储和加密主密钥，确认恢复方法，再执行增量迁移与滚动升级。数据库测试会重置测试库；业务库不能作为 TEST_DATABASE_URL。
+首次部署使用 `deploy/coreman up` 初始化配置。已有环境先备份 PostgreSQL、对象存储和加密主密钥，确认恢复方法（步骤见「[备份与恢复](#备份与恢复)」），再执行增量迁移与滚动升级。数据库测试会重置测试库；业务库不能作为 TEST_DATABASE_URL。
 
 ```bash
 COREMAN_ENV_FILE=/absolute/path/.env ./deploy/coreman build              # 输出镜像标签，例如 3f2c1ab
@@ -157,6 +157,151 @@ docker compose run --rm setup-info      # 打印管理台地址、用户名、�
 - 只回退节点隔离那一个迁移的数据库降级，会删掉 `assistant_transcripts`（所有助理的下一轮都从新会话开始，已有对话内容在别的表里，不受影响），以及助理池标记、调用的沙箱标记、节点的本机指纹与 uid 两列。节点回滚到旧版本不需要数据库配合。
 
 升级只支持已有 a/b worker 与本机 Compose 网关对；跨主机调度、共享存储和外部负载均衡需按实际部署配置。部署工具持有数据库运行权限，应仅允许受信任运维使用。
+
+## 备份与恢复
+
+一套部署的数据分在三处：PostgreSQL、对象存储、`.env`。三样要一起备份：只有数据库没有 `.env` 里的主密钥，库里加密保存的内容解不开。本节的命令针对用 `deploy/coreman` 启动的正式部署，都在仓库根目录执行；快速体验版的差别见本节最后。
+
+### 要备份的内容
+
+| 内容 | 在哪里 | 丢失的后果 |
+|---|---|---|
+| 数据库 | `postgres` 服务里的库 `coreman`（用户 `coreman`），数据卷 `coreman_pgdata` | AI 员工、成员与团队、对话记录、任务、定时任务、技能、设置、审计日志都在这里，丢了等于重新部署 |
+| `.env` | 仓库根目录，或 `COREMAN_ENV_FILE` 指向的文件 | 丢了主密钥，库里加密保存的内容无法解密，没有补救办法，明细见下 |
+| 对象存储 | `OBJECT_STORAGE=local`（默认）时是数据卷 `coreman_storage`，容器内路径 `/data/storage/objects`；`OBJECT_STORAGE=s3` 时是桶 `S3_BUCKET` 里 `S3_PREFIX` 前缀下的对象 | 任务附件（任务结束后还保留 90 天）和有效期内的文件链接打不开；数据库只存文件名、大小和校验值，不存文件内容 |
+| 部署标签 | `.coreman-image-tag`（仓库根目录，或 `COREMAN_STATE_DIR`） | 不影响数据；恢复时靠它知道备份对应哪个版本 |
+
+数据卷名前面的 `coreman` 是 Compose 项目名，设了 `COMPOSE_PROJECT_NAME` 时以它为准。
+
+`.env` 整份备份，里面的值分两类：
+
+- **不能重新生成**：`MASTER_KEY`，以及配过的 `MASTER_KEY_ID`、`MASTER_KEYS_PREVIOUS`。库里用它加密的内容包括：AI 员工的机器人凭证与环境变量、平台应用的密钥、技能来源的访问令牌、MCP 配置与账号、环境预设和安装技能时填的变量、通知渠道的地址与密码、业务系统令牌的签名私钥、API 调用方的密钥、成员的个人凭证、成员的飞书与企业微信个人授权、个人助理的数据密钥。丢了主密钥，这些都要逐项重新填写或重新授权；个人助理替所有者加密保存的内容不可恢复。对话记录、任务等没有加密的数据不受影响。
+- **可以重新生成或重填**：`SESSION_SECRET`（换了以后所有人要重新登录管理台）、`BOOTSTRAP_ADMIN_PASSWORD`、`POSTGRES_PASSWORD`（只在数据卷第一次初始化时生效；恢复到新数据卷时可以换，`DATABASE_URL` 要一起改），以及第三方签发的密钥（到签发方重新获取）。
+
+不用备份的：`caddy_data`、`caddy_config`（证书与 Caddy 的运行状态，配了域名时 Caddy 会重新申请证书）、`prometheus_data`（最多 7 天的监控指标）、`.coreman-gateway-active` 与 `.coreman-image-tag.pending`。AI 员工的工作目录、会话和各个 CLI 的登录在 Runtime 所在的机器上，不在这份备份里；规则文档另有[每日备份](features/rules-backup.md)。
+
+### 备份步骤
+
+不用停服务。先导出数据库，再打包对象存储：数据库里记着的文件，除了这期间到期被清理的，包里都有。
+
+```bash
+export COREMAN_ENV_FILE="${COREMAN_ENV_FILE:-$PWD/.env}"
+compose() { docker compose --project-directory . --env-file "$COREMAN_ENV_FILE" -f deploy/docker-compose.yml "$@"; }
+
+BACKUP_DIR="$HOME/coreman-backup/$(date +%Y%m%d-%H%M%S)"    # 换成自己的备份位置
+mkdir -p "$BACKUP_DIR" && chmod 700 "$BACKUP_DIR"
+
+# 1. 数据库：自定义格式，自带压缩，导出的是同一时刻的快照
+compose exec -T postgres pg_dump -U coreman -d coreman -Fc > "$BACKUP_DIR/coreman.dump"
+
+# 2. 对象存储（OBJECT_STORAGE=local）
+compose exec -T api-1 tar -C /data/storage -czf - objects > "$BACKUP_DIR/objects.tar.gz"
+
+# 3. 配置与部署标签
+cp -p "$COREMAN_ENV_FILE" "$BACKUP_DIR/coreman.env"
+cp -p "${COREMAN_STATE_DIR:-.}/.coreman-image-tag" "$BACKUP_DIR/"
+```
+
+- `compose` 用的项目目录、配置文件和 Compose 文件与 `deploy/coreman` 相同。`-T` 不能省：带终端时输出会被改写，导出的文件是坏的。
+- 第 1、2 步和复制 `.env` 的命令，任何一条的退出码不是 0，这份备份就不能用，查明原因后重做。只有一种情况例外：打包对象存储期间恰好有附件到期被清理时，tar 可能提示个别文件已经不存在（退出码可能是 1）；这些文件本来就过期了，确认只有这类提示即可。
+- 没有 `.coreman-image-tag` 时最后一条 `cp` 会报文件不存在，可以忽略：这种部署的标签写在 `.env` 的 `COREMAN_IMAGE_TAG` 里，已经随 `.env` 备份。
+- 导出期间数据库迁移拿不到表锁（一直等，或者超时报错），不要和升级同时进行。
+- `OBJECT_STORAGE=s3` 时文件在外部存储上，第 2 步只在以前用过本地存储、卷里还有旧附件时才需要。数据库给每个对象记了存储位置（`S3_ENDPOINT`、`S3_REGION`、`S3_BUCKET`、`S3_PREFIX`），桶开了版本管理时还记了对象版本号；恢复后这四项必须保持原值，对象也要留在原来的桶和前缀下，复制到别的桶再指过去是读不出来的。防误删、防丢失用存储服务自己的能力（版本管理、跨区域复制等），按服务商的文档配置。个人助理的临时桶（`ASSISTANT_TMP_S3_*`）里的文件最多保留 7 天，不用备份。
+- 把整个备份目录传到别的机器或存储上，留在同一台机器上等于没有备份。目录里同时有数据库和主密钥，等同于全部凭证的明文，按 [安全说明](../SECURITY.md) 放在受限位置。
+- 轮换过 `MASTER_KEY` 之后，旧备份要配它那个时候的 `.env` 才解得开，所以每次都把 `.env` 和数据库一起存。
+
+多久备份一次、保留几份，按能接受丢多少数据自己定；每次升级之前至少做一次。
+
+### 恢复到新机器
+
+新机器装好 Git、Python 3 和 Docker（含 Compose v2），克隆仓库，把备份目录传过来，`BACKUP_DIR` 指向它。原环境如果还在运行，先用 `./deploy/coreman down` 停掉：恢复出来的库里带着备份那一刻的机器人、排队的任务和定时任务，两套环境同时运行会抢同一批机器人的连接，任务也会各执行一遍。
+
+```bash
+# 1. 先放回配置。没有 .env 时 up 会生成一套新的主密钥和数据库密码，与备份对不上
+cp -p "$BACKUP_DIR/coreman.env" .env && chmod 600 .env
+export COREMAN_ENV_FILE="$PWD/.env"
+compose() { docker compose --project-directory . --env-file "$COREMAN_ENV_FILE" -f deploy/docker-compose.yml "$@"; }
+
+# 2. 准备镜像：自己构建的执行这一条，使用发布镜像的见下面的说明
+./deploy/coreman build
+
+# 3. 只启动数据库（新数据卷按 .env 里的密码初始化出一个空库），恢复数据
+compose up -d --wait postgres
+compose exec -T postgres pg_restore -U coreman -d coreman --single-transaction < "$BACKUP_DIR/coreman.dump"
+
+# 4. 启动全部服务，再放回对象存储（OBJECT_STORAGE=local）
+./deploy/coreman up
+compose exec -T api-1 tar -C /data/storage -xzf - < "$BACKUP_DIR/objects.tar.gz"
+```
+
+- **第 1 步要最先做**。没有 `.env` 就执行过 `up` 的，那一次生成的数据卷用的是另一个数据库密码，放回 `.env` 也连不上：`./deploy/coreman down` 之后删掉这台新机器上刚生成的数据卷（`docker volume rm coreman_pgdata`，删之前确认里面没有要保留的数据），再从第 1 步重来。
+- **镜像版本不能比备份时旧**：`up` 会把数据库迁移到当前代码的版本，不会往回退。备份里的 `.coreman-image-tag` 是当时的标签，自己构建的默认是 Git 短提交号：切到那个提交（或更新的提交）再 `build`，没有部署记录时它会把新标签记为部署标签。使用发布镜像的，按「构建与镜像标签」拉取并改名，再把 `.coreman-image-tag` 复制回仓库根目录，不用执行 `build`。
+- **目标库必须是空的**。`--single-transaction` 让恢复要么全部成功，要么什么都不改，失败后可以直接重试。库里已经有表时（比如放回 `.env` 之后先执行了 `up`，或者要在原机器上退回到某份备份），先停掉其余服务，删库重建，再从第 3 步的 `pg_restore` 继续：
+
+  ```bash
+  ./deploy/coreman down
+  compose up -d --wait postgres
+  compose exec -T postgres dropdb -U coreman coreman
+  compose exec -T postgres createdb -U coreman coreman
+  ```
+
+- 第 4 步放回对象存储之前，附件暂时打不开。
+- 访问地址（域名解析、`PUBLIC_BASE_URL`）保持不变时，Runtime 节点会凭各自保存的身份连回来，不用重装。
+
+### 验证备份可用
+
+每次备份之后，把两个文件各完整读一遍，退出码都是 0 才算数。只列目录的 `pg_restore -l` 发现不了数据被截断，不能代替：
+
+```bash
+compose exec -T postgres pg_restore -f /dev/null < "$BACKUP_DIR/coreman.dump"
+tar -tzf "$BACKUP_DIR/objects.tar.gz" > /dev/null
+```
+
+定期演练一次恢复。不想动用第二台机器时，把备份恢复进同一个 PostgreSQL 里的临时库，查到迁移版本号，`bots`（AI 员工与个人助理）、`users`（成员）的行数与备份时的实际情况相符，然后删掉临时库（需要与数据库同样大小的空闲磁盘）：
+
+```bash
+compose exec -T postgres createdb -U coreman coreman_restore_check
+compose exec -T postgres pg_restore -U coreman -d coreman_restore_check --single-transaction < "$BACKUP_DIR/coreman.dump"
+compose exec -T postgres psql -U coreman -d coreman_restore_check -At \
+  -c 'select version_num from alembic_version' -c 'select count(*) from bots' -c 'select count(*) from users'
+compose exec -T postgres dropdb -U coreman coreman_restore_check
+```
+
+临时库只能证明数据库导得出来、恢复得回去，证明不了主密钥对得上。完整的验证是按「恢复到新机器」走一遍，恢复后看这几项：
+
+- `./deploy/coreman status`：各容器健康，最后的 `/health` 检查通过。
+- 用原来的账号登录管理台，AI 员工、成员、对话记录都在。
+- 「平台运行状态」里各个机器人的连接回到「已订阅」。连接之前要先解密机器人凭证，连上了就说明 `MASTER_KEY` 与数据库对得上；主密钥不对时，解密的报错是「密钥或 AAD 不匹配」或「未配置密钥标识 … 对应的密钥」。
+- 打开一个带附件的任务，附件能下载，说明对象存储也恢复了。
+- 「运行时管理」里的节点重新在线。
+
+原环境还在运行时不要做这种完整验证，原因同上；先停掉原环境，或者只做到临时库那一步。
+
+### 快速体验版的备份与恢复
+
+快速体验版没有 `deploy/coreman`，也没有宿主机上的密钥文件，备份出来只能恢复成另一套快速体验版。与上面不同的地方：
+
+- 命令直接用 `docker compose`，在 `compose.yaml` 所在的目录执行；`BACKUP_DIR` 照「备份步骤」里的写法建好。
+- 项目名是 `coreman-quickstart`，数据卷是 `coreman-quickstart_pgdata`、`coreman-quickstart_storage`、`coreman-quickstart_secrets`；API 服务叫 `api`；对象存储固定是本地卷。
+- 主密钥和数据库密码在 `secrets` 卷里（容器内 `/run/coreman/coreman.env` 与 `/run/coreman/postgres_password`），两个文件要成对备份、成对放回。
+- 镜像版本写在 `compose.yaml` 里，把它（和旁边的 `.env`，如果有）一起备份。
+
+```bash
+# 备份
+docker compose exec -T postgres pg_dump -U coreman -d coreman -Fc > "$BACKUP_DIR/coreman.dump"
+docker compose exec -T api tar -C /data/storage -czf - objects > "$BACKUP_DIR/objects.tar.gz"
+docker compose exec -T api tar -C /run/coreman -cf - coreman.env postgres_password > "$BACKUP_DIR/secrets.tar"
+cp -p compose.yaml "$BACKUP_DIR/"
+
+# 恢复到新机器：先把 compose.yaml 放进一个新目录，在里面执行
+docker compose run --rm --no-deps -T init tar -C /run/coreman -xf - < "$BACKUP_DIR/secrets.tar"
+docker compose up -d --wait postgres
+docker compose exec -T postgres pg_restore -U coreman -d coreman --single-transaction < "$BACKUP_DIR/coreman.dump"
+docker compose up -d --wait
+docker compose exec -T api tar -C /data/storage -xzf - < "$BACKUP_DIR/objects.tar.gz"
+```
+
+恢复时放回 `secrets` 的那一条必须最先执行：`init` 发现 `secrets` 卷是空的就会生成一套新的密钥和数据库密码，之后只能 `docker compose down -v` 重来。`--wait` 报错时按「快速体验版」一节的说明改用 `docker compose up -d`。验证方法同上：命令里的 `compose` 换成 `docker compose`，`./deploy/coreman status` 换成 `docker compose ps`，登录信息用 `docker compose run --rm setup-info` 查看。
 
 ## 数据库连接预算
 
