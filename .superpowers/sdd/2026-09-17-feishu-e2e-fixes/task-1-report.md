@@ -58,6 +58,6 @@ Result: all 9 unit tests completed successfully; 21 integration tests failed dur
 ## Self-review and remaining concerns
 
 - Reviewed the exact six-file diff and ran `git diff --check`; no whitespace errors or unrelated source changes were found.
-- The pre-existing untracked `docs/superpowers/plans/2026-09-17-feishu-e2e-fixes.md` was not edited or staged.
+- The pre-existing untracked plan file `2026-09-17-feishu-e2e-fixes.md` was not edited or staged.
 - No Feishu permission, application configuration, external message, deployment, or live resource was changed. Consequently, the original synthetic resource cannot be re-verified until the application permission is configured and published by the owning workflow.
 - HTTP 404/410 classification is based only on transport status. It deliberately does not parse or expose upstream prose.

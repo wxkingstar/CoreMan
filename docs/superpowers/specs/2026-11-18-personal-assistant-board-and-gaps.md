@@ -168,7 +168,7 @@ D1 已由所有者确定，其余按我的默认写进了设计，确认或改�
    - 不对接业务系统自己的权限申请流程（SSO 侧拒签 `access_denied` 仍按现有本轮说明请用户找该系统管理员）；
    - 私聊里助理只暂存申请并发确认卡，由所有者点「提交申请」才建单（比原计划多一次点击）；管理员只能以人的登录身份决定。
 
-第 2、3 期的实施计划：`docs/superpowers/plans/2026-11-18-personal-assistant-gaps-phase2.md`（迁移 0116）、`docs/superpowers/plans/2026-11-18-personal-assistant-requests-phase3.md`（迁移 0117）。计划与本规格的不同：
+第 2、3 期的实施计划：`2026-11-18-personal-assistant-gaps-phase2.md`（迁移 0116）、`2026-11-18-personal-assistant-requests-phase3.md`（迁移 0117）；执行计划不随主干保留，可在 git 历史里查。计划与本规格的不同：
 
 - 第三节已被 D1 取代，不实现。
 - 能力清单只补本轮块里还没有的：业务系统的读写级别与被收起的情况、云签名代理放行的产品；个人凭证与本人飞书沿用已有的本轮说明，不重复。

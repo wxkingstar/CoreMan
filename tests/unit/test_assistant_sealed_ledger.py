@@ -4,8 +4,8 @@
 `session.scalars(select(<模型>))`、`session.execute(select(<模型>))`、只取内容列、裸 SQL 都不会，
 写入也只在点名的几个文件里封存。这里按语法树扫 `coreman/` 下的全部代码，新增一处时会失败：
 先决定这一处要不要 `sealed.open_rows` / `open_value`（读）或 `sealed.seal_values`（写），再更新
-台账。各处的处理方式见 docs/superpowers/plans/2026-11-11-personal-assistant-1c-encryption.md
-的「加解密所在的层」。
+台账。各处的处理方式当时写在执行计划 `2026-11-11-personal-assistant-1c-encryption.md`
+的「加解密所在的层」里；执行计划不随主干保留，可在 git 历史里查。
 """
 
 from __future__ import annotations
