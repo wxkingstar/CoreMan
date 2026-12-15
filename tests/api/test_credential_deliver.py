@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 from typing import Any
 
 import httpx
@@ -19,9 +20,14 @@ from coreman.core.db.models import (
     SystemCall,
     Task,
 )
-from coreman.core.personal_credentials import cards, service
+from coreman.core.db.session import make_session_factory
+from coreman.core.personal_credentials import cards, deliver, service
+from coreman.core.systems_catalog import proxy
+from coreman.core.timeutils import utcnow
+from coreman.runtime.scheduler import reaper
 from coreman.runtime.worker.chat import credentials as chat_credentials
 from coreman.runtime.worker.credential_deliver import CredentialDeliverHandler
+from tests.api.conftest import login_existing
 from tests.api.test_systems_catalog import bearer, call
 from tests.fakes.business_system import BASE_URL, SPEC_URL, FakeBusinessSystem, install
 from tests.integration.credential_helpers import cap_for, owner, seed_chat_session
@@ -170,6 +176,14 @@ async def test_systems_call_refuses_and_describe_points_to_delivery(
         ({"fields": [{**FIELD, "secret": False}]}, True, True, "一个"),
         ({"deliver": {**DELIVER, "body": {"secret": "x"}}}, True, True, "不能包含"),
         ({"deliver": {**DELIVER, "body": {"bogus": 1}}}, True, True, "bogus"),
+        # 接收密钥的字段名不能出现在任何其余参数里：值只能来自表单。
+        ({"deliver": {**DELIVER, "query": {"secret": "x"}}}, True, True, "secret_field_in"),
+        (
+            {"deliver": {**DELIVER, "path_params": {"id": "42", "secret": "x"}}},
+            True,
+            True,
+            "secret_field_in",
+        ),
         ({}, False, True, "system_not_available"),
         ({}, True, False, "write_not_allowed"),
     ],
@@ -226,6 +240,9 @@ async def delivered_request(
     assert result.status == "saved" and "正在直接提交" in result.message
     await db_session.refresh(row)
     assert row.handoff_enc and row.status == "submitted"
+    # 记下用户核对过的目标：操作定义的摘要、地址，以及发起那一轮的写限制。
+    assert row.deliver["op_digest"] and row.deliver["server"] == BASE_URL
+    assert row.deliver["caller_writes"] is None and row.deliver["owner_absent"] is False
     return bot, user, task, row
 
 
@@ -321,3 +338,198 @@ async def test_delivery_runs_at_most_once(
     assert fake.received == []  # type: ignore[attr-defined]
     await db_session.refresh(row)
     assert row.deliver["outcome"]["unknown"] is True
+
+
+async def notice_of(db_session: AsyncSession, row: CredentialRequest) -> str:
+    notice = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key == f"credential-request:{row.id}:delivered")
+    )
+    assert notice is not None
+    return str(notice.payload["markdown"])
+
+
+async def patch_target(db_session: AsyncSession, change: dict[str, Any]) -> None:
+    await db_session.execute(
+        text("UPDATE credential_requests SET deliver = deliver || CAST(:patch AS jsonb)"),
+        {"patch": json.dumps(change)},
+    )
+    await db_session.commit()
+
+
+async def delivered_count(db_session: AsyncSession) -> int:
+    return int(
+        await db_session.scalar(
+            text("SELECT count(*) FROM audit_logs WHERE action = 'personal_credential.delivered'")
+        )
+        or 0
+    )
+
+
+@pytest.mark.parametrize(
+    ("limits", "needle"),
+    [((frozenset(), False), proxy.CALLER_REFUSED), ((None, True), "owner_turn_required")],
+)
+async def test_open_applies_the_origin_turns_write_limits(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
+    limits: tuple[Any, bool],
+    needle: str,
+) -> None:
+    async def origin_limits(session: Any, origin: Any) -> tuple[Any, bool]:
+        return limits
+
+    # 业务系统发起的任务没列这个写操作、个人助理无人在场：都不能开投递表单。
+    monkeypatch.setattr(service, "origin_limits", origin_limits)
+    bot, user, task = await seed(db_session)
+    r = await client.post(URL, json=BODY, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 422 and needle in r.text
+    assert (await db_session.scalar(select(CredentialRequest))) is None
+
+
+async def test_the_form_and_web_view_show_the_other_parameters(
+    client: Any, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    bot, user, task = await seed(db_session)
+    r = await client.post(URL, json=BODY, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 202, r.text
+    form = await db_session.scalar(select(OutboxItem).where(OutboxItem.dedupe_key.like("%:form")))
+    assert form is not None
+    shown = json.dumps(form.payload, ensure_ascii=False)
+    assert "stock.setDemoSecret" in shown and "id=42" in shown and "note=家里的邮箱" in shown
+    row = await db_session.scalar(select(CredentialRequest))
+    assert row is not None
+    await login_existing(client, db_session, user)
+    got = (await client.get(f"/api/me/credential-requests/{row.id}")).json()["data"]
+    assert got["deliver_details"] == deliver.params_text(row.deliver)
+    assert "note=家里的邮箱" in got["deliver_details"]
+
+
+async def test_a_too_short_value_is_rejected(
+    client: Any, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    bot, user, task = await seed(db_session)
+    r = await client.post(URL, json=BODY, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 202, r.text
+    row = await db_session.scalar(select(CredentialRequest))
+    assert row is not None
+    async with app.state.session_factory() as s:
+        result = await service.submit(
+            s, app.state.cipher, row.id, actor_id=user.id, values={"DEMO_SECRET": "abc"}
+        )
+        await s.commit()
+    # 太短的值没法在响应里可靠地替换掉：不收。
+    assert result.status == "invalid"
+    await db_session.refresh(row)
+    assert row.status == "open" and row.handoff_enc is None
+
+
+@pytest.mark.parametrize(
+    ("change", "code"),
+    [
+        ({"op_digest": "changed"}, deliver.CHANGED),
+        ({"server": "https://other.example.com"}, deliver.CHANGED),
+        ({"query": {"secret": "x"}}, "secret_field_in_arguments"),
+        ({"caller_writes": []}, proxy.CALLER_REFUSED),
+        ({"owner_absent": True}, "owner_turn_required"),
+    ],
+)
+async def test_delivery_rechecks_what_the_user_approved(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: Any,
+    fake: FakeBusinessSystem,
+    change: dict[str, Any],
+    code: str,
+) -> None:
+    bot, user, task, row = await delivered_request(client, app, db_session, session=False)
+    await patch_target(db_session, change)
+    await run_delivery(db_session, db_engine, row)
+    assert fake.received == []  # type: ignore[attr-defined]
+    await db_session.refresh(row)
+    outcome = row.deliver["outcome"]
+    assert outcome["error"] == code and outcome["maybe_sent"] is False
+    assert (await notice_of(db_session, row)).startswith("没有提交")
+
+
+async def test_a_platform_error_before_sending_says_not_sent(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: Any,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot, user, task, row = await delivered_request(client, app, db_session, session=False)
+
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(proxy, "build", broken)
+    await run_delivery(db_session, db_engine, row)
+    assert fake.received == []  # type: ignore[attr-defined]
+    await db_session.refresh(row)
+    outcome = row.deliver["outcome"]
+    assert outcome["error"] == "platform_error" and outcome["maybe_sent"] is False
+    said = await notice_of(db_session, row)
+    assert said.startswith("没有提交") and "平台准备请求时出错" in said
+
+
+async def test_the_outcome_is_recorded_once(
+    client: Any, app: Any, db_session: AsyncSession, db_engine: Any, fake: FakeBusinessSystem
+) -> None:
+    bot, user, task, row = await delivered_request(client, app, db_session, session=False)
+    await run_delivery(db_session, db_engine, row)
+    await db_session.refresh(row)
+    first = row.deliver["outcome"]
+    async with app.state.session_factory() as s:
+        again = await s.get(CredentialRequest, row.id)
+        assert again is not None
+        assert not await service.delivered(
+            s, again, bot, user, service.interrupted_outcome(sending=True)
+        )
+        await s.commit()
+    await db_session.refresh(row)
+    assert row.deliver["outcome"] == first and await delivered_count(db_session) == 1
+
+
+@pytest.mark.parametrize("sending", [False, True])
+async def test_reaper_closes_a_lost_delivery(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: Any,
+    fake: FakeBusinessSystem,
+    sending: bool,
+) -> None:
+    bot, user, task, row = await delivered_request(client, app, db_session, session=False)
+    job = await db_session.scalar(select(Task).where(Task.kind == service.DELIVER_KIND))
+    assert job is not None
+    if sending:
+        # 值已取走、请求可能已发出时进程没了。
+        await db_session.execute(text("UPDATE credential_requests SET handoff_enc = NULL"))
+        await patch_target(db_session, {"sending_at": "2026-01-01T00:00:00"})
+    now = utcnow()
+    job.status = "running"
+    job.claimed_at = job.heartbeat_at = now - timedelta(hours=1)
+    await db_session.commit()
+    lost = await reaper.reap_lost_tasks(
+        db_session, now, chat_logs_factory=make_session_factory(db_engine)
+    )
+    await db_session.commit()
+    assert lost == 1
+    await db_session.refresh(row)
+    assert row.handoff_enc is None
+    outcome = row.deliver["outcome"]
+    assert outcome.get("unknown" if sending else "not_sent") is True
+    said = await notice_of(db_session, row)
+    assert ("结果未知" in said) if sending else said.startswith("没有提交")
+    # 投递任务不是对话轮次：不补对话记录。
+    logs = await db_session.scalar(
+        text("SELECT count(*) FROM chat_logs WHERE task_id = :id"), {"id": job.id}
+    )
+    assert logs == 0 and await delivered_count(db_session) == 1
+    assert fake.received == []  # type: ignore[attr-defined]

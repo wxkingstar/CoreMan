@@ -426,7 +426,15 @@ def fit_json(data: Any, limit: int) -> tuple[Any, int | None]:
     return text, -1
 
 
-def shape(response: httpx.Response, raw: bytes, cut_off: bool, secret: str) -> dict[str, Any]:
+def shape(
+    response: httpx.Response,
+    raw: bytes,
+    cut_off: bool,
+    secret: str,
+    redact: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """`redact`: more values to replace, e.g. a secret the platform just sent on the member's
+    behalf; replaced before anything is parsed or cut, longest first."""
     status = response.status_code
     out: dict[str, Any] = {"status": status, "ok": 200 <= status < 300}
     if 300 <= status < 400:
@@ -443,9 +451,9 @@ def shape(response: httpx.Response, raw: bytes, cut_off: bool, secret: str) -> d
             out["bytes_at_least"] = True
         return out
     text = raw.decode("utf-8", errors="replace")
-    if secret:
+    for value in sorted({secret, *redact} - {""}, key=len, reverse=True):
         # A system that echoes request headers must not hand the token to the model.
-        text = text.replace(secret, "[REDACTED]")
+        text = text.replace(value, "[REDACTED]")
     limit = RESULT_MAX if out["ok"] else ERROR_MAX
     data: Any = None
     if "json" in base and not cut_off:
@@ -727,12 +735,18 @@ async def build(
 
 
 async def send(
-    ctx: Context, p: Prepared, *, key: str | None = None, prefix: str = ""
+    ctx: Context,
+    p: Prepared,
+    *,
+    key: str | None = None,
+    prefix: str = "",
+    redact: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Call the business system as the member.
 
     `key` fills the idempotency headers (a fresh value when not given); `prefix` marks the
-    recorded outcome, e.g. `confirmed_` for a write run from its confirmation card.
+    recorded outcome, e.g. `confirmed_` for a write run from its confirmation card; `redact`
+    lists values the response must not hand back (see `shape`).
     """
     system, op = p.system, p.op
     try:
@@ -802,7 +816,13 @@ async def send(
         head = await disk_io(partial(spool.read, MAX_RESPONSE_BYTES))
         whole = not cut_off and size <= MAX_RESPONSE_BYTES
         stored = None
-        if ctx.settings is not None and not cut_off and _spills(response, head, whole):
+        # 有要替换的值时不转存：转存的文件不经过 `shape` 的替换。
+        if (
+            ctx.settings is not None
+            and not redact
+            and not cut_off
+            and _spills(response, head, whole)
+        ):
             stored = await spill.store(
                 ctx,
                 system_key=system.key,
@@ -816,7 +836,7 @@ async def send(
     if stored is not None:
         result, object_id = stored
     else:
-        result, object_id = shape(response, head, not whole, token.value), None
+        result, object_id = shape(response, head, not whole, token.value, redact), None
         if cut_off and ctx.settings is not None and result.get("ok"):
             result["hint"] = (
                 f"响应超过 {STORE_MAX // (1024 * 1024)} MB，没有保存。请用分页、筛选或时间范围参数"

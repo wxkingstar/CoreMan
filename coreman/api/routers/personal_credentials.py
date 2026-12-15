@@ -19,7 +19,6 @@ from coreman.api import mcp_rpc
 from coreman.api.deps import get_session
 from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.feishu_personal import interactive_user
-from coreman.api.routers.systems_catalog import issuance
 from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.crypto import Cipher
@@ -32,6 +31,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.personal_credentials import cards, deliver, policy, service, store
 from coreman.core.personal_credentials.policy import CredentialError
+from coreman.core.systems_catalog import member
 from coreman.core.timeutils import utcnow
 
 router = APIRouter(tags=["personal-credentials"])
@@ -78,7 +78,12 @@ async def create_request(
             cap,
             body,
             base_url=request.app.state.settings.public_base_url,
-            issuance=await issuance(request),
+            issuance=await member.issuance(
+                request.app.state.cipher,
+                request.app.state.settings_store,
+                external_key=request.app.state.settings.external_jwt_key,
+                providers=request.app.state.settings.business_token_providers,
+            ),
         )
     except CredentialError as exc:
         await session.rollback()
@@ -155,6 +160,10 @@ async def get_request(
                 name,
                 save=row.save,
                 target=deliver.label(row.deliver) if row.deliver is not None else None,
+            ),
+            # 直接投递时一并提交的其余参数（不含密钥），让用户知道填完会做什么。
+            "deliver_details": (
+                deliver.params_text(row.deliver) if row.deliver is not None else None
             ),
             "choices": {
                 key: [

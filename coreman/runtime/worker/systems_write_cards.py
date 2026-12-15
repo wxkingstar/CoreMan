@@ -21,12 +21,11 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import writes
-from coreman.core.auth.system_access import SubjectUnavailable, granted_systems, token_subject
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, BotSystemGrant, InboundEvent, InteractionState, Task, User
-from coreman.core.systems_catalog import confirm, proxy, service
+from coreman.core.db.models import Bot, InboundEvent, InteractionState, Task, User
+from coreman.core.systems_catalog import confirm, member, proxy
 from coreman.core.systems_catalog.context import Context
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker.context import TaskContext
@@ -173,28 +172,13 @@ async def _context(
     session: AsyncSession, ctx: TaskContext, bot: Bot, origin: Task, user: User
 ) -> Context | None:
     """The proxy context of the asker, rebuilt from today's grants."""
-    try:
-        subject = await token_subject(session, user)
-    except SubjectUnavailable:
-        return None
-    writable = await session.scalars(
-        select(BotSystemGrant.system_key).where(
-            BotSystemGrant.bot_id == bot.id, BotSystemGrant.allow_write
-        )
+    issued = await member.issuance(
+        ctx.cipher,
+        ctx.settings_store,
+        external_key=ctx.external_jwt_key,
+        providers=ctx.business_token_providers,
     )
-    return Context(
-        session=session,
-        issuance=service.Issuance(
-            cipher=ctx.cipher,
-            issuer=str(await ctx.settings_store.get("jwt_issuer", default="coreman")),
-            external_key=ctx.external_jwt_key,
-            providers=ctx.business_token_providers,
-        ),
-        operator=service.Operator(user=user, subject=subject, task_id=origin.id, bot_id=bot.id),
-        systems=await granted_systems(session, bot.id),
-        writable=frozenset(writable),
-        token_ttl=bot.sse_timeout_seconds,
-    )
+    return await member.member_context(session, issued, bot=bot, user=user, task_id=origin.id)
 
 
 async def _recheck(

@@ -99,6 +99,18 @@ it('shows a closed form without inputs', async () => {
   wrapper.unmount()
 })
 
+it('shows the operation and other parameters of a direct delivery', async () => {
+  const details = '操作 demo.setDemoSecret，其余参数：路径：id=42；请求体：note=备注'
+  vi.mocked(personalCredentials.request).mockResolvedValue({ ...open, save: false, deliver_details: details })
+  const wrapper = render(); await flushPromises()
+  expect(wrapper.get('[data-test="deliver-details"]').text()).toBe(details)
+  wrapper.unmount()
+  vi.mocked(personalCredentials.request).mockResolvedValue({ ...open, save: false })
+  const plain = render(); await flushPromises()
+  expect(plain.find('[data-test="deliver-details"]').exists()).toBe(false)
+  plain.unmount()
+})
+
 it('labels a one-time form as such and never says saved', async () => {
   vi.mocked(personalCredentials.request).mockResolvedValue({ ...open, save: false })
   const wrapper = render(); await flushPromises()

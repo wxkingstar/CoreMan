@@ -2,7 +2,8 @@
 
 分三步，各自一个事务：先取走值（同一事务擦掉密文、记下已开始投递，之后无论成败都不会再投第二次），
 再在事务外以本人身份调用业务系统，最后记下结果（不含值）、更新卡片并续接。值只在这个处理器的
-局部变量里，不进环境变量、日志、任务结果与续接消息；响应里出现的值在保存前替换掉。
+局部变量里，不进环境变量、日志、任务结果与续接消息；响应里出现的值在解析与截断之前就替换掉。
+任务失联时由巡检（`service.lost_delivery`）按同样的规则收尾。
 """
 
 from __future__ import annotations
@@ -13,22 +14,14 @@ from typing import Any
 from coreman.core.bus import tasks
 from coreman.core.db.models import Bot, CredentialRequest, User
 from coreman.core.personal_credentials import deliver, service
-from coreman.core.systems_catalog import service as catalog
+from coreman.core.systems_catalog import member
 from coreman.runtime.worker.context import TaskContext
 
 UNAVAILABLE = {
     "error": "member_unavailable",
+    "maybe_sent": False,
     "message": "AI 员工已停用、账号不可用或在业务系统里没有身份，没有提交。",
 }
-
-
-async def _issuance(ctx: TaskContext) -> catalog.Issuance:
-    return catalog.Issuance(
-        cipher=ctx.cipher,
-        issuer=str(await ctx.settings_store.get("jwt_issuer", default="coreman")),
-        external_key=ctx.external_jwt_key,
-        providers=ctx.business_token_providers,
-    )
 
 
 class CredentialDeliverHandler:
@@ -60,14 +53,7 @@ class CredentialDeliverHandler:
             await session.commit()
         if taken is None:
             # 上次投递中途断了（请求可能已发出），或值等太久已被清理任务删掉：都不再投递。
-            outcome: dict[str, Any] = {
-                "status": None,
-                "ok": False,
-                "error": "interrupted" if interrupted else "expired",
-                "maybe_sent": interrupted,
-                "brief": "",
-                **({"unknown": True} if interrupted else {"not_sent": True}),
-            }
+            outcome = service.interrupted_outcome(sending=interrupted)
         else:
             outcome = await self._deliver(ctx, request_id, taken)
         async with ctx.session_factory() as session:
@@ -76,7 +62,15 @@ class CredentialDeliverHandler:
             )
             bot = await session.get(Bot, ctx.task.bot_id)
             user = await session.get(User, row.user_id) if row is not None else None
-            if row is not None and row.deliver is not None and bot is not None and user is not None:
+            # 只在这个任务仍是这一份值的使用者、还没人记过结果时收尾（巡检可能已经收过）。
+            if (
+                row is not None
+                and row.deliver is not None
+                and row.resume_task_id == ctx.task.id
+                and "outcome" not in row.deliver
+                and bot is not None
+                and user is not None
+            ):
                 await service.delivered(session, row, bot, user, outcome)
             code = "ok" if outcome.get("ok") else outcome.get("error") or "failed"
             await tasks.finish(
@@ -93,6 +87,7 @@ class CredentialDeliverHandler:
         self, ctx: TaskContext, request_id: uuid.UUID, taken: service.Taken
     ) -> dict[str, Any]:
         value = taken.value
+        sending = False
         try:
             async with ctx.session_factory() as session:
                 row = await session.get(CredentialRequest, request_id)
@@ -106,20 +101,39 @@ class CredentialDeliverHandler:
                     or user.source == "bootstrap"
                 ):
                     return deliver.outcome(UNAVAILABLE, value)
-                pctx = await deliver.member_context(
-                    session, await _issuance(ctx), bot=bot, user=user, task_id=ctx.task.id
+                caller_writes, owner_absent = deliver.limits(taken.target)
+                issued = await member.issuance(
+                    ctx.cipher,
+                    ctx.settings_store,
+                    external_key=ctx.external_jwt_key,
+                    providers=ctx.business_token_providers,
+                )
+                pctx = await member.member_context(
+                    session,
+                    issued,
+                    bot=bot,
+                    user=user,
+                    task_id=ctx.task.id,
+                    caller_writes=caller_writes,
+                    owner_absent=owner_absent,
                 )
                 if pctx is None:
                     return deliver.outcome(UNAVAILABLE, value)
-                result = await deliver.run(pctx, taken.spec, value)
+                sending = True
+                result = await deliver.run(pctx, taken.target, value)
                 await session.commit()
-        except Exception as exc:  # noqa: BLE001 平台自己出错：请求可能已经发出
+        except Exception as exc:  # noqa: BLE001 平台自己出错
             # 只记异常类型：异常文本可能带着请求内容。
             ctx.log.warning("credential_deliver_failed", error=type(exc).__name__)
+            name = type(exc).__name__
             result = {
                 "error": "platform_error",
-                "maybe_sent": True,
-                "message": f"平台投递时出错（{type(exc).__name__}），不确定请求有没有发出。",
+                "maybe_sent": sending,
+                "message": (
+                    f"平台投递时出错（{name}），不确定请求有没有发出。"
+                    if sending
+                    else f"平台准备投递时出错（{name}），没有提交。"
+                ),
             }
         return deliver.outcome(result, value)
 

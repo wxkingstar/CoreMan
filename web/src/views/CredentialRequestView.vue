@@ -76,6 +76,13 @@ onMounted(load)
         {{ t('credentialRequest.from', { bot: form.bot_name }) }}
       </p>
       <p><strong>{{ t('credentialRequest.purpose') }}</strong> {{ form.purpose }}</p>
+      <p
+        v-if="form.deliver_details"
+        class="muted"
+        data-test="deliver-details"
+      >
+        {{ form.deliver_details }}
+      </p>
       <el-alert
         v-if="form.status !== 'open'"
         data-test="closed"

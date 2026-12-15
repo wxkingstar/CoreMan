@@ -249,8 +249,8 @@ L0 的操作数是未隐藏的操作总数，不按权限过滤：开场不为�
 
 迁移 `0204`，设计见 `docs/superpowers/specs/2026-12-16-credential-deliver.md`。
 
-- 操作在 `x-agent.secret_fields` 里声明接收密码或密钥的请求体顶层字段（编译器版本 6 起保留在目录里）。`systems_call`、批量、成员本机代理、审批执行等所有经 `proxy.operation` 的路径都拒绝这类操作（`secret_operation`），提示改用个人凭证表单的直接投递；`systems_describe` 标出 `secret_fields`，调用方式为 `credential_deliver`。
-- 直接投递：agent 发起个人凭证索取时带 `deliver`（`system`、`operation_id`、`path_params`、`query`、`body`、接收值的 `field`）。发起时就按本人身份核对：系统已授权给这位 AI 员工且由平台代理、本人有操作的权限码、`field` 在 `secret_fields` 里、写操作要求员工的授权允许写入、其余参数符合操作定义；`destructive`、`financial` 不行。用户提交表单即视为确认这一次调用，不再发确认卡；平台在后台任务里以本人身份调用，审计结局带前缀 `delivered_`。
+- 操作在 `x-agent.secret_fields` 里声明接收密码或密钥的请求体顶层字段（编译器版本 6 起保留在目录里）。`systems_call`、批量、成员本机代理、审批执行等所有经 `proxy.operation` 的路径都拒绝这类操作（`secret_operation`），提示改用个人凭证表单的直接投递；`systems_describe` 标出 `secret_fields`，平台代理的系统里调用方式为 `credential_deliver`（自己持令牌直连的调用方照常给调用模板）。
+- 直接投递：agent 发起个人凭证索取时带 `deliver`（`system`、`operation_id`、`path_params`、`query`、`body`、接收值的 `field`）。发起时就按本人身份核对：系统已授权给这位 AI 员工且由平台代理、本人有操作的权限码、`field` 在 `secret_fields` 里、写操作要求员工的授权允许写入、其余参数符合操作定义且不含任何 `secret_fields` 字段名、发起那一轮允许这个写操作（业务系统任务的 `allowed_writes`、个人助理无人在场）；`destructive`、`financial` 不行。表单列出操作和其余参数。用户提交表单即视为确认这一次调用，不再发确认卡；平台在后台任务里以本人身份调用，投递前核对操作定义与服务器地址仍是用户看到的那个，审计结局带前缀 `delivered_`。响应里值的各种写法在解析与截断之前替换掉，失败时只留状态码与错误码、错误信息；投递任务失联由巡检按结果未知或没有提交收尾。
 
 ### 批量写操作
 

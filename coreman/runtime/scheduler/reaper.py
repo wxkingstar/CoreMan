@@ -152,6 +152,7 @@ async def reap_lost_tasks(
         # 管理台发起的切换作业也不是对话轮次。
         turn = task.kind not in {
             "cron_run",
+            credential_requests.DELIVER_KIND,
             "escalation_media",
             "skill_install",
             "systems_batch_run",
@@ -213,6 +214,9 @@ async def reap_lost_tasks(
             await systems_confirm.lost_click(
                 session, get_settings().build_cipher(), (task.payload or {}).get("card_action")
             )
+        if task.kind == credential_requests.DELIVER_KIND:
+            # 直接投递密钥时没了：不再重投，按「结果未知」或「没有提交」更新卡片、告诉用户或续接。
+            await credential_requests.lost_delivery(session, task_id, payload)
         await _tell_user(session, task, stream, bot)
         if entry is None:
             continue

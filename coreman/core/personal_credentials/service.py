@@ -36,6 +36,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.personal_credentials import cards, deliver, policy, store
 from coreman.core.personal_credentials.policy import Capability, CredentialError
+from coreman.core.systems_catalog import member
 from coreman.core.timeutils import utcnow
 
 PLATFORMS = ("feishu", "wecom")
@@ -267,6 +268,7 @@ async def open_request(
         expires_at=now + policy.REQUEST_TTL,
     )
     shown = deliver.label(to_deliver) if to_deliver is not None else None
+    details = deliver.params_text(to_deliver) if to_deliver is not None else None
     session.add(row)
     await session.flush()
     target = _target(delivery, user.id, recipient)
@@ -296,6 +298,7 @@ async def open_request(
                 choices=options,
                 defaults=defaults,
                 target=shown,
+                details=details,
             )
         }
     else:
@@ -307,6 +310,7 @@ async def open_request(
                 url=url,
                 save=parsed.save,
                 target=shown,
+                details=details,
             )
         }
     item = await outbox.add(
@@ -344,7 +348,17 @@ async def _deliver_target(
     其余参数合规。返回存进请求行的投递目标；不行就抛出说明原因的 CredentialError。"""
     if issuance is None:
         raise CredentialError("deliver_refused", "这个部署不支持直接投递")
-    ctx = await deliver.member_context(session, issuance, bot=bot, user=user, task_id=cap.task_id)
+    origin = await session.get(Task, cap.task_id)
+    caller_writes, owner_absent = await origin_limits(session, origin)
+    ctx = await member.member_context(
+        session,
+        issuance,
+        bot=bot,
+        user=user,
+        task_id=cap.task_id,
+        caller_writes=caller_writes,
+        owner_absent=owner_absent,
+    )
     if ctx is None:
         raise CredentialError(
             "deliver_refused", "当前用户在业务系统里没有可用的身份，无法以他的身份直接投递"
@@ -361,7 +375,25 @@ async def _deliver_target(
             "deliver_refused",
             "deliver 的参数不符合该操作的定义：" + "；".join(problems[:10]),
         )
-    return deliver.stored(spec, found.system, found.op)
+    return deliver.stored(spec, found, caller_writes=caller_writes, owner_absent=owner_absent)
+
+
+async def origin_limits(
+    session: AsyncSession, origin: Task | None
+) -> tuple[frozenset[str] | None, bool]:
+    """发起那一轮的写限制：业务系统发起的任务只允许它列出的写；个人助理无人在场的轮次不写。"""
+    from coreman.core.api_tasks import writes as api_writes
+    from coreman.core.assistants import kinds
+
+    if origin is None:
+        return frozenset(), True
+    api_row = await api_writes.client_task(session, origin)
+    caller_writes = (
+        frozenset(api_row.allowed_writes)
+        if api_row is not None and api_row.allowed_writes is not None
+        else None
+    )
+    return caller_writes, kinds.unattended(origin.kind)
 
 
 @dataclass(frozen=True)
@@ -406,6 +438,9 @@ async def submit(
     except CredentialError as exc:
         return Submitted("invalid", exc.message)
     if row.deliver is not None:
+        short = [k for k, v in cleaned.items() if len(v) < deliver.MIN_VALUE]
+        if short:
+            return Submitted("invalid", f"内容至少 {deliver.MIN_VALUE} 个字符")
         return await _submit_delivery(session, cipher, bot, user, row, cleaned, now)
     if row.save:
         keys = await store.save(
@@ -509,9 +544,10 @@ def _call_name(stored: dict[str, Any]) -> str:
 
 @dataclass(frozen=True)
 class Taken:
-    """投递任务取到的值：`spec` 投递目标，`key` 表单里的字段名，`value` 明文（不进 repr）。"""
+    """投递任务取到的值：`target` 请求行上记的投递目标，`key` 表单里的字段名，`value` 明文
+    （不进 repr）。"""
 
-    spec: policy.DeliverSpec
+    target: dict[str, Any]
     key: str
     value: str = dc_field(repr=False)
 
@@ -538,7 +574,7 @@ async def take_for_delivery(
     [(key, value)] = values.items()
     if not isinstance(value, str):
         return None
-    return Taken(deliver.spec_of(row.deliver), str(key), value)
+    return Taken(dict(row.deliver), str(key), value)
 
 
 async def delivered(
@@ -550,9 +586,11 @@ async def delivered(
 ) -> bool:
     """记下投递结果（不含值）、更新卡片，再续接来源对话；续不上就单独告诉用户结果。
 
-    返回是否排上了续接。
+    返回是否排上了续接。只记一次：已经有结果就什么都不做（投递任务与巡检可能先后来收尾）。
     """
     assert row.deliver is not None
+    if "outcome" in row.deliver:
+        return False
     row.deliver = {**row.deliver, "outcome": outcome}
     row.updated_at = utcnow()
     keys = sorted(str(f["key"]) for f in row.fields)
@@ -586,6 +624,44 @@ async def delivered(
         line = cards.result_line(target, outcome)
         await _say(session, bot, row, "delivered", line + ("" if continuing else tail))
     return continuing
+
+
+async def lost_delivery(session: AsyncSession, task_id: int, payload: dict[str, Any]) -> None:
+    """投递任务失联（巡检收尸）：值已取走的按「结果未知」、还没取走的擦掉并按「没有提交」收尾，
+    更新卡片、告诉用户或续接，免得请求一直停在「正在提交」。"""
+    try:
+        request_id = uuid.UUID(str(payload.get("credential_request_id")))
+    except ValueError:
+        return
+    row = await session.get(
+        CredentialRequest, request_id, with_for_update=True, populate_existing=True
+    )
+    if (
+        row is None
+        or row.deliver is None
+        or row.resume_task_id != task_id
+        or "outcome" in row.deliver
+    ):
+        return
+    bot = await session.get(Bot, row.bot_id)
+    user = await session.get(User, row.user_id)
+    if bot is None or user is None:
+        return
+    sending = "sending_at" in row.deliver
+    row.handoff_enc = None
+    await delivered(session, row, bot, user, interrupted_outcome(sending=sending))
+
+
+def interrupted_outcome(*, sending: bool) -> dict[str, Any]:
+    """投递没有正常收尾时的结果：值取走后中断的结果未知，没取走的肯定没发。"""
+    return {
+        "status": None,
+        "ok": False,
+        "error": "interrupted" if sending else "not_sent",
+        "maybe_sent": sending,
+        "brief": "",
+        **({"unknown": True} if sending else {"not_sent": True}),
+    }
 
 
 async def _picked(
