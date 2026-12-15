@@ -3,7 +3,7 @@ import { errorMessage } from '@/utils/errors'
 import ChatLogDetailDrawer from '@/components/chatLogs/ChatLogDetailDrawer.vue'
 import LoadState from '@/components/LoadState.vue'
 import { ElMessage } from 'element-plus'
-import { onMounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { bots as botsApi, chatLogs } from '@/api/admin'
 import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
@@ -29,6 +29,8 @@ type ChatFilters = {
   token_id: string
   since: string | null
   until: string | null
+  /** 按关键词搜索时查全部时间：用户明确选的范围，和别的筛选项一样随地址栏保留。 */
+  all_time: boolean
 }
 
 /** 空筛选项不进 query（同 AuditLogsView）：`?status=` 发过去没有意义。 */
@@ -38,7 +40,23 @@ function clean(q: Record<string, unknown>): Record<string, string | number | boo
   ) as Record<string, string | number | boolean>
 }
 
-const paged = usePaged<ChatLogOut, ChatFilters>((q) => chatLogs.list(clean(q)), {
+// 按关键词搜索又没给时间范围时，接口只查最近若干天，并在应答里写明天数（keyword_window_days）。
+// 页面显示的范围一律取自应答，不在前端另算一遍：界面说的必须就是接口实际查的。
+const listWindowDays = ref<number | null>(null)
+let listRequest = 0
+
+const paged = usePaged<ChatLogOut, ChatFilters>(async (q) => {
+  const request = ++listRequest
+  let days: number | null = null
+  try {
+    const res = await chatLogs.list(clean(q))
+    days = res.keyword_window_days ?? null
+    return res
+  } finally {
+    // 只认最后一次请求的应答（同 usePaged 对列表的处理）；请求失败时没有结果可言，不留旧提示。
+    if (request === listRequest) listWindowDays.value = days
+  }
+}, {
   bot_id: null,
   user: '',
   status: '',
@@ -47,6 +65,7 @@ const paged = usePaged<ChatLogOut, ChatFilters>((q) => chatLogs.list(clean(q)), 
   token_id: '',
   since: null,
   until: null,
+  all_time: false,
 })
 
 const botList = ref<BotOut[]>([])
@@ -54,6 +73,11 @@ const tab = ref<'logs' | 'stats'>('logs')
 const stats = ref<ChatLogStats | null>(null)
 const statsLoading = ref(false)
 const detailDrawer = ref<InstanceType<typeof ChatLogDetailDrawer>>()
+
+/** 当前页签看到的结果被限在最近多少天内；没被限制时是 null。列表与统计各发各的请求，各看各的应答。 */
+const windowDays = computed(() => (tab.value === 'stats' ? stats.value?.keyword_window_days : listWindowDays.value) ?? null)
+/** 用户选了「全部时间」而且这个选择用得上：给了起止时间就按起止时间，不带关键词本来就不限时间。 */
+const searchingAllTime = computed(() => paged.filters.all_time && paged.filters.keyword !== '' && !paged.filters.since && !paged.filters.until)
 
 // el-date-picker 的 v-model 是 Date[]，后端要 ISO 字符串，中间过一层。
 const range = ref<[Date, Date] | null>(paged.filters.since && paged.filters.until ? [new Date(paged.filters.since), new Date(paged.filters.until)] : null)
@@ -110,6 +134,11 @@ function search() {
   paged.page.value = 1
   paged.load()
   if (tab.value === 'stats') loadStats()
+}
+
+function setAllTime(value: boolean) {
+  paged.filters.all_time = value
+  search()
 }
 
 function resetFilters() {
@@ -269,6 +298,47 @@ defineExpose({ paged, openDetail })
       </el-form-item>
     </el-form>
 
+    <el-alert
+      v-if="windowDays !== null"
+      class="keyword-window"
+      type="info"
+      :closable="false"
+      show-icon
+      data-test="keyword-window"
+    >
+      <template #title>
+        {{ t('chatLogs.keywordWindow', { days: windowDays }) }}
+        <el-button
+          link
+          type="primary"
+          data-test="search-all-time"
+          @click="setAllTime(true)"
+        >
+          {{ t('chatLogs.searchAllTime') }}
+        </el-button>
+      </template>
+    </el-alert>
+    <el-alert
+      v-else-if="searchingAllTime"
+      class="keyword-window"
+      type="info"
+      :closable="false"
+      show-icon
+      data-test="keyword-all-time"
+    >
+      <template #title>
+        {{ t('chatLogs.keywordAllTime') }}
+        <el-button
+          link
+          type="primary"
+          data-test="search-default-window"
+          @click="setAllTime(false)"
+        >
+          {{ t('chatLogs.searchDefaultWindow') }}
+        </el-button>
+      </template>
+    </el-alert>
+
     <el-tabs
       v-model="tab"
       @tab-change="onTabChange"
@@ -287,6 +357,25 @@ defineExpose({ paged, openDetail })
           row-key="id"
           @row-click="onRowClick"
         >
+          <template
+            v-if="listWindowDays !== null"
+            #empty
+          >
+            <div
+              class="keyword-window-empty"
+              data-test="keyword-window-empty"
+            >
+              {{ t('chatLogs.keywordWindowEmpty', { days: listWindowDays }) }}
+              <el-button
+                link
+                type="primary"
+                data-test="search-all-time"
+                @click="setAllTime(true)"
+              >
+                {{ t('chatLogs.searchAllTime') }}
+              </el-button>
+            </div>
+          </template>
           <el-table-column
             :label="t('chatLogs.time')"
             width="180"
@@ -458,4 +547,7 @@ defineExpose({ paged, openDetail })
 <style scoped>
 .preview { display: inline-block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chip { margin-right: 6px; }
+.keyword-window { margin-bottom: 12px; }
+/* el-table 的空状态文字行高 60px，是给一行短字用的；这里是一句话加一个按钮。 */
+.keyword-window-empty { padding: 16px 0; line-height: 1.6; }
 </style>

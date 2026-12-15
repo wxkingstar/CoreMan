@@ -137,4 +137,87 @@ describe('ChatLogsView', () => {
     expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
     wrapper.unmount()
   })
+
+  // 关键词搜索没给时间范围时接口只查最近若干天（应答里的 keyword_window_days）：
+  // 页面按应答如实写出来，并给出放宽到全部时间的入口；界面说的范围必须就是接口查的范围。
+  it('says a keyword search only covered recent days and lets the user widen it to all time', async () => {
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    // 不带关键词的浏览没有默认范围，也就没有提示。
+    expect(wrapper.find('[data-test="keyword-window"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="keyword-all-time"]').exists()).toBe(false)
+
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [DETAIL], total: 1, page: 1, per_page: 50, keyword_window_days: 30 })
+    await wrapper.get('[data-test="filter-keyword"] input').setValue('盘点')
+    await wrapper.get('[data-test="search"]').trigger('click')
+    await flushPromises()
+    expect(chatLogs.list).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '盘点' }))
+    expect(chatLogs.list).not.toHaveBeenLastCalledWith(expect.objectContaining({ all_time: true }))
+    const notice = wrapper.get('[data-test="keyword-window"]')
+    expect(i18n.global.t('chatLogs.keywordWindow', { days: 30 })).toContain('最近 30 天')
+    expect(notice.text()).toContain(i18n.global.t('chatLogs.keywordWindow', { days: 30 }))
+    // 搜到了结果：不出现「没找到」的提示。
+    expect(wrapper.find('[data-test="keyword-window-empty"]').exists()).toBe(false)
+
+    // 放宽到全部时间：请求明确带上 all_time，提示换成「正在搜索全部时间」。
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [DETAIL], total: 1, page: 1, per_page: 50, keyword_window_days: null })
+    await notice.get('[data-test="search-all-time"]').trigger('click')
+    await flushPromises()
+    expect(chatLogs.list).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '盘点', all_time: true }))
+    expect(wrapper.find('[data-test="keyword-window"]').exists()).toBe(false)
+    const widened = wrapper.get('[data-test="keyword-all-time"]')
+    expect(widened.text()).toContain(i18n.global.t('chatLogs.keywordAllTime'))
+
+    // 还能改回默认范围。
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [DETAIL], total: 1, page: 1, per_page: 50, keyword_window_days: 30 })
+    await widened.get('[data-test="search-default-window"]').trigger('click')
+    await flushPromises()
+    expect(chatLogs.list).not.toHaveBeenLastCalledWith(expect.objectContaining({ all_time: true }))
+    expect(wrapper.find('[data-test="keyword-window"]').exists()).toBe(true)
+    expect(wrapper.find('[data-test="keyword-all-time"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('suggests widening the time range when a keyword search finds nothing in the recent days', async () => {
+    // 普通浏览没有记录：只是没数据，不提时间范围。
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [], total: 0, page: 1, per_page: 50, keyword_window_days: null })
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="keyword-window-empty"]').exists()).toBe(false)
+
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [], total: 0, page: 1, per_page: 50, keyword_window_days: 30 })
+    await wrapper.get('[data-test="filter-keyword"] input').setValue('盘点')
+    await wrapper.get('[data-test="search"]').trigger('click')
+    await flushPromises()
+    const empty = wrapper.get('[data-test="keyword-window-empty"]')
+    expect(i18n.global.t('chatLogs.keywordWindowEmpty', { days: 30 })).toContain('放宽时间范围')
+    expect(empty.text()).toContain(i18n.global.t('chatLogs.keywordWindowEmpty', { days: 30 }))
+
+    vi.mocked(chatLogs.list).mockResolvedValueOnce({ items: [DETAIL], total: 1, page: 1, per_page: 50, keyword_window_days: null })
+    await empty.get('[data-test="search-all-time"]').trigger('click')
+    await flushPromises()
+    expect(chatLogs.list).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '盘点', all_time: true }))
+    expect(wrapper.find('[data-test="keyword-window-empty"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // 统计页签与列表共用筛选，各自请求：关键词填了还没点搜索就切到统计，受限的是统计这次请求，提示要跟着统计的应答走。
+  it('shows the recent-days notice for statistics from the statistics response', async () => {
+    const wrapper = mount(ChatLogsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    const stats = { total: 0, by_status: {}, avg_latency_ms: null, tokens: { input: 0, output: 0, cache_read: 0, cache_creation: 0 }, by_bot: [] }
+    vi.mocked(chatLogs.stats).mockResolvedValueOnce({ ...stats, keyword_window_days: 30 })
+    await wrapper.get('[data-test="filter-keyword"] input').setValue('盘点')
+    await wrapper.get('#tab-stats').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-test="keyword-window"]').text()).toContain(i18n.global.t('chatLogs.keywordWindow', { days: 30 }))
+
+    vi.mocked(chatLogs.stats).mockResolvedValueOnce({ ...stats, keyword_window_days: null })
+    await wrapper.get('[data-test="keyword-window"] [data-test="search-all-time"]').trigger('click')
+    await flushPromises()
+    expect(chatLogs.stats).toHaveBeenLastCalledWith(expect.objectContaining({ keyword: '盘点', all_time: true }))
+    expect(wrapper.find('[data-test="keyword-window"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="keyword-all-time"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
 })

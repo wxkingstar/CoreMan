@@ -240,3 +240,73 @@ async def test_trace_business_token_id_to_turn(
     ).one()
     d = (await client.get(f"/api/admin/chat-logs/{untraced.id}")).json()["data"]
     assert d["business_tokens"] == []
+
+
+async def _seed_aged(db_session: AsyncSession, bot: Bot, days: int, text: str) -> None:
+    db_session.add(
+        ChatLog(
+            bot_id=bot.id,
+            bot_key=bot.bot_key,
+            platform="wecom",
+            chat_type="group",
+            chat_id="g",
+            session_key="g",
+            message_type="text",
+            message_content=text,
+            response_content="好的",
+            status="success",
+            input_tokens=10,
+            output_tokens=5,
+            request_at=datetime.now(UTC) - timedelta(days=days),
+        )
+    )
+    await db_session.commit()
+
+
+async def test_keyword_search_covers_recent_days_unless_widened(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """按正文搜索没给时间范围时只查最近 30 天，并在应答里写明；给了范围或 all_time 才查更早的。"""
+    mine, _, _ = await _seed(db_session)
+    await _seed_aged(db_session, mine, 29, "季度盘点-近")
+    await _seed_aged(db_session, mine, 31, "季度盘点-远")
+    await login_as(client, db_session, role="ai_committee")
+
+    async def search(path: str = "", **params: str) -> dict:
+        r = await client.get(
+            f"/api/admin/chat-logs{path}", params={"keyword": "季度盘点", **params}
+        )
+        return r.json()["data"]
+
+    for path in ("", "/stats"):
+        data = await search(path)
+        assert data["total"] == 1 and data["keyword_window_days"] == 30
+        # 明确说了查全部时间：不再套默认范围。
+        data = await search(path, all_time="true")
+        assert data["total"] == 2 and data["keyword_window_days"] is None
+        # 明确给了起止时间：按给的来，哪怕只给了一头。
+        since = (datetime.now(UTC) - timedelta(days=60)).isoformat()
+        data = await search(path, since=since)
+        assert data["total"] == 2 and data["keyword_window_days"] is None
+        until = (datetime.now(UTC) - timedelta(days=30)).isoformat()
+        data = await search(path, until=until)
+        assert data["total"] == 1 and data["keyword_window_days"] is None
+    assert [d["message_preview"] for d in (await search())["items"]] == ["季度盘点-近"]
+    assert [d["message_preview"] for d in (await search(until=until))["items"]] == ["季度盘点-远"]
+
+
+async def test_browsing_without_keyword_is_not_limited_to_recent_days(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """不带关键词的列表与统计照旧查全部时间：默认范围只约束正文搜索。"""
+    mine, _, _ = await _seed(db_session)
+    await _seed_aged(db_session, mine, 400, "很久以前")
+    await login_as(client, db_session, role="ai_committee")
+    listing = (await client.get("/api/admin/chat-logs")).json()["data"]
+    assert listing["total"] == 5 and listing["keyword_window_days"] is None
+    assert listing["items"][-1]["message_preview"] == "很久以前"
+    stats = (await client.get("/api/admin/chat-logs/stats")).json()["data"]
+    assert stats["total"] == 5 and stats["keyword_window_days"] is None
+    # 别的筛选项不触发默认范围。
+    r = await client.get("/api/admin/chat-logs", params={"chat_type": "group"})
+    assert r.json()["data"]["total"] == 1 and r.json()["data"]["keyword_window_days"] is None

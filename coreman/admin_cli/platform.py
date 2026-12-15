@@ -1007,8 +1007,10 @@ async def token_providers(c: AdminClient, args: argparse.Namespace) -> int:
 # ---- 审计日志 ----
 
 
-async def take(c: AdminClient, path: str, limit: int, **params: Any) -> tuple[list[Any], int]:
-    """分页接口取前 limit 条，返回（记录，总数）。"""
+async def take_page(
+    c: AdminClient, path: str, limit: int, **params: Any
+) -> tuple[list[Any], dict[str, Any]]:
+    """分页接口取前 limit 条，返回（记录，最后一页的应答）：应答里除了总数还有别的说明时用。"""
     items: list[Any] = []
     page = 1
     while True:
@@ -1016,8 +1018,14 @@ async def take(c: AdminClient, path: str, limit: int, **params: Any) -> tuple[li
         data = await c.get(path, **params, page=page, per_page=size)
         items.extend(data["items"])
         if len(items) >= limit or len(data["items"]) < size:
-            return items[:limit], data["total"]
+            return items[:limit], data
         page += 1
+
+
+async def take(c: AdminClient, path: str, limit: int, **params: Any) -> tuple[list[Any], int]:
+    """分页接口取前 limit 条，返回（记录，总数）。"""
+    items, data = await take_page(c, path, limit, **params)
+    return items, data["total"]
 
 
 def footer(shown: int, total: int) -> None:
@@ -1118,10 +1126,13 @@ def chat_filters(p: argparse.ArgumentParser) -> None:
     p.add_argument("--user", help="发言人登录名（模糊匹配）或 id")
     p.add_argument("--status", help="状态，如 success、error、timeout")
     p.add_argument("--chat-type", help="会话类型，如 single、group、cron")
-    p.add_argument("--keyword", help="在消息与回复里搜索")
+    p.add_argument("--keyword", help="在消息与回复里搜索；没给 --since、--until 时只查最近 30 天")
     p.add_argument("--token-id", help="业务系统日志里的令牌 id（jti）")
     p.add_argument("--since", metavar="时间", help="起始时间（ISO 8601）")
     p.add_argument("--until", metavar="时间", help="截止时间")
+    p.add_argument(
+        "--all-time", action="store_true", help="按 --keyword 搜索时查全部时间（记录多时较慢）"
+    )
 
 
 def register_chats(sub: Any) -> None:
@@ -1145,13 +1156,27 @@ async def chat_params(c: AdminClient, args: argparse.Namespace) -> dict[str, Any
         "token_id": args.token_id,
         "since": args.since,
         "until": args.until,
+        "all_time": True if args.all_time else None,
     }
 
 
+def keyword_window_note(data: dict[str, Any], args: argparse.Namespace) -> None:
+    """接口把这次关键词搜索限在最近若干天时如实说出来；--json 时写到标准错误，不混进数据。"""
+    days = data.get("keyword_window_days")
+    if days is None:
+        return
+    print(
+        f"\n只搜索了最近 {days} 天的对话；要查更早的，用 --since、--until 指定时间范围，"
+        "或加 --all-time 搜索全部时间",
+        file=sys.stderr if args.json else sys.stdout,
+    )
+
+
 async def chats_list(c: AdminClient, args: argparse.Namespace) -> int:
-    rows, total = await take(c, CHATS, args.limit, **await chat_params(c, args))
+    rows, data = await take_page(c, CHATS, args.limit, **await chat_params(c, args))
     if args.json:
         output.dump(rows)
+        keyword_window_note(data, args)
         return 0
     output.table(
         rows,
@@ -1167,7 +1192,8 @@ async def chats_list(c: AdminClient, args: argparse.Namespace) -> int:
         ],
         empty="（没有符合条件的对话）",
     )
-    footer(len(rows), total)
+    footer(len(rows), data["total"])
+    keyword_window_note(data, args)
     return 0
 
 
@@ -1220,6 +1246,7 @@ async def chats_stats(c: AdminClient, args: argparse.Namespace) -> int:
     data = await c.get(f"{CHATS}/stats", **await chat_params(c, args))
     if args.json:
         output.dump(data)
+        keyword_window_note(data, args)
         return 0
     tokens = data["tokens"]
     output.fields(
@@ -1245,6 +1272,7 @@ async def chats_stats(c: AdminClient, args: argparse.Namespace) -> int:
             ("平均耗时 ms", "avg_latency_ms"),
         ],
     )
+    keyword_window_note(data, args)
     return 0
 
 

@@ -731,12 +731,12 @@ coreman audit list [--actor alice] [--action bot.] [--target-type bot] [--target
   [--since 2026-01-01T00:00:00Z] [--until 时间] [--limit 200]
 coreman stats [--start 2026-01-01] [--end 2026-01-31] [--timezone UTC|Asia/Shanghai|America/New_York]
 coreman chats list [--bot sales_bot] [--user alice] [--status error] [--chat-type group] [--keyword 词] \
-  [--token-id jti] [--since 时间] [--until 时间] [--limit 100]
+  [--token-id jti] [--since 时间] [--until 时间] [--all-time] [--limit 100]
 coreman chats show 12345
 coreman chats stats [与 list 相同的筛选]
 ```
 
-审计日志需要 AI 委员会或平台管理员角色，`--action` 按前缀匹配，`--actor` 按登录名模糊匹配。统计所有成员都能看，只有聚合数字，费用为估算。对话记录只列出自己有份的部分（自己管的 AI 员工或自己说过的话；私聊只有本人能看），列表只有摘要，全文用 `chats show`。列表默认显示最新 50 条，`--limit` 调整。
+审计日志需要 AI 委员会或平台管理员角色，`--action` 按前缀匹配，`--actor` 按登录名模糊匹配。统计所有成员都能看，只有聚合数字，费用为估算。对话记录只列出自己有份的部分（自己管的 AI 员工或自己说过的话；私聊只有本人能看），列表只有摘要，全文用 `chats show`。列表默认显示最新 50 条，`--limit` 调整。`--keyword` 在消息与回复的正文里搜索，没给 `--since`、`--until` 时只查最近 30 天（输出末尾会写明）；要查更早的，指定时间范围，或加 `--all-time` 搜索全部时间，记录多时较慢。不带 `--keyword` 的列表与统计不受这个范围限制。
 
 ## 任务平台
 
