@@ -17,13 +17,14 @@ from __future__ import annotations
 import copy
 import time
 import uuid
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Literal, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat import busy_choice, stream_stop
+from coreman.core.chat import busy_choice, interactions, stream_stop
 from coreman.core.chat.card_replies import REPLY_BUTTON, clicked
 from coreman.core.chat.reachability import private_chat_of
 from coreman.core.db.models import (
@@ -44,6 +45,7 @@ from coreman.core.feishu_cards.reply_buttons import (
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuError
 from coreman.core.systems_catalog import member_writes
+from coreman.core.wecom.cards import parse_task_id
 from coreman.core.wecom.messages import InboundMessage
 from coreman.runtime.gateway_common.inbound import InboundBot, enqueue_inbound
 
@@ -90,6 +92,8 @@ Outcome = Literal[
     "switch_wait",
     # 确认卡（写操作、定时任务）由发起人以外的人点了。
     "not_initiator",
+    # 提问卡上往上翻出来的旧题目：这一题已经答过，不会再记一次。
+    "choice_answered",
     # 流式卡片上的「停止」：已收下、不是提问人、这条已经结束。
     "stream_stop",
     "stream_stop_denied",
@@ -303,6 +307,49 @@ async def _initiator_clicked(
     return event.sender_platform_user_id == message.sender.platform_user_id
 
 
+# 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，提问卡和限流切换卡认那一轮的提问人。
+_REQUESTER_ONLY = _BUSY_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
+
+
+async def _requester_click(
+    session: AsyncSession, bot_id: uuid.UUID, message: InboundMessage
+) -> Outcome | None:
+    """只认本人点的卡被别人点了，或点的是答过的旧题目：返回要改报的结果，否则返回 None。
+
+    只为选 toast：条件照 worker 忽略这次点击的写法（`worker/busy_choice.py`、
+    `worker/card_actions.py`），真正的校验在 worker。认不出这张卡是谁的也返回 None。
+    """
+    task_id = str((message.card_action or {}).get("task_id") or "")
+    clicker = message.sender.platform_user_id
+    target_id = busy_choice.parse_card_task_id(task_id)
+    if target_id is not None:
+        target = await session.get(Task, target_id)
+        if target is None or target.bot_id != bot_id:
+            return None
+        owner = str(target.payload.get("platform_user_id") or "")
+    else:
+        parsed = parse_task_id(task_id)
+        if parsed is None:
+            return None
+        kind, prefix, index = parsed
+        st = await interactions.find_by_prefix(session, bot_id=bot_id, task_id_prefix=prefix)
+        if st is None:
+            return None
+        if kind == "choice":
+            if st.status != "open" or (
+                st.expires_at is not None and st.expires_at <= datetime.now(UTC)
+            ):
+                # 已经不等回答的提问：worker 不论谁点都把卡换成过期卡。
+                return None
+            owner = str((st.state.get("context") or {}).get("platform_user_id") or "")
+            if owner == clicker and index < int(st.state.get("current_index") or 0):
+                # 往上翻出来的旧题目：那一题早答过了，worker 不会再记一次。
+                return "choice_answered"
+        else:
+            owner = str(st.state.get("platform_user_id") or "")
+    return "not_requester" if owner and owner != clicker else None
+
+
 async def _stop_click(
     session: AsyncSession, bot_id: uuid.UUID, message: InboundMessage
 ) -> Outcome | None:
@@ -390,6 +437,8 @@ async def admit(
                 return None  # 认不出发起人：不说「已确认」，只回兜底的「已收到」
             if not initiator:
                 return "not_initiator"
+        if outcome in _REQUESTER_ONLY:
+            return await _requester_click(session, bot.id, message) or outcome
         return outcome
     return "queued" if task is not None else "duplicate"
 

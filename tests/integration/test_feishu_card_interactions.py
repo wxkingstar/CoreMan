@@ -600,6 +600,172 @@ async def test_stop_button_toast_knows_whether_the_requester_clicked(db_session,
     assert kinds.count("card_action") == 4
 
 
+# worker 对这三类卡只认本人点、别人点了不处理也不回卡：网关的 toast 不能对别人说成功了。
+ONLY_ASKER = "只有提问人可以选择"
+
+
+def toast_of(outcome):
+    from coreman.runtime.gateway_feishu.channel import card_toast
+
+    return card_toast(outcome)["content"]
+
+
+async def test_busy_card_toast_knows_whether_the_sender_clicked(db_session, db_engine):
+    bot, _cipher = await feishu_worker_bot(db_session)
+    await add_member(db_session, login="alice", feishu_id=ASKER)
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+    # 排着队、发了「上一条还在处理」卡的那条消息：发言人就是提问人。
+    await click(factory, bot, click_event(value_for(), "om_card", chat_id="oc_chat"))
+    queued = (await db_session.scalars(select(Task))).one()
+
+    async def tap(key, event_id, user_id=ASKER, task_id=f"busy@{queued.id}"):
+        value = {"task_id": task_id, "event_key": key}
+        raw = click_event(value, "om_busy", user_id=user_id, event_id=event_id)
+        return (await click(factory, bot, raw))[0]
+
+    outcomes = [
+        await tap("busy_wait", "b1"),
+        await tap("busy_stop", "b2"),
+        await tap("busy_wait", "b3", user_id="someone"),
+        await tap("busy_stop", "b4", user_id="someone"),
+        # 认不出这张卡是谁的（任务不存在）：没法核对，照原样报。
+        await tap("busy_wait", "b5", task_id="busy@999999"),
+    ]
+    assert outcomes == ["busy_wait", "busy_stop", "not_requester", "not_requester", "busy_wait"]
+    assert [toast_of(o) for o in outcomes[:4]] == [
+        "好的，排在后面",
+        "正在停下上一条…",
+        ONLY_ASKER,
+        ONLY_ASKER,
+    ]
+    # 每次点击都入队交给 worker 核对（toast 只是提示）。
+    kinds = [t.kind for t in (await db_session.scalars(select(Task))).all()]
+    assert kinds.count("card_action") == 5
+
+
+async def test_choice_card_toast_knows_whether_the_asker_clicked(db_session, db_engine):
+    from coreman.core.i18n.messages import msg
+
+    bot, _cipher = await feishu_worker_bot(db_session)
+    prefix = "choice@demo-bot@employee@1700000000abcd1234"
+    question = {"header": "h", "question": "q", "options": [{"label": "a"}, {"label": "b"}]}
+    state = InteractionState(
+        bot_id=bot.id,
+        kind="choice",
+        scope_key=f"{bot.id}:{ASKER}",
+        task_id_prefix=prefix,
+        # 两道题，第一题已经答过，现在等第二题。
+        state={
+            "questions": [question, question],
+            "answers": ["a"],
+            "current_index": 1,
+            "context": {"platform_user_id": ASKER},
+        },
+    )
+    db_session.add(state)
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def tap(option, event_id, user_id=ASKER, task_id=f"{prefix}@1"):
+        value = {
+            "task_id": task_id,
+            "event_key": "submit_choice",
+            "question": "choice_answer",
+            "option": option,
+        }
+        raw = click_event(value, "om_choice", user_id=user_id, event_id=event_id)
+        return (await click(factory, bot, raw))[0]
+
+    outcomes = [
+        await tap("opt_0", "c1"),
+        await tap("opt_other", "c2"),
+        await tap("opt_0", "c3", user_id="someone"),
+        await tap("opt_other", "c4", user_id="someone"),
+        # 往上翻出第一题的旧卡再点：worker 不会再记一次。
+        await tap("opt_0", "c5", task_id=f"{prefix}@0"),
+        await tap("opt_0", "c6", user_id="someone", task_id=f"{prefix}@0"),
+        # 认不出是哪一轮提问（状态不存在）：没法核对，照原样报。
+        await tap("opt_0", "c7", task_id="choice@demo-bot@x@1700000000@0"),
+    ]
+    assert outcomes == [
+        "choice_submit",
+        "choice_other",
+        "not_requester",
+        "not_requester",
+        "choice_answered",
+        "not_requester",
+        "choice_submit",
+    ]
+    assert [toast_of(o) for o in outcomes[:5]] == [
+        "已提交你的选择",
+        "好的，直接发消息告诉我",
+        ONLY_ASKER,
+        ONLY_ASKER,
+        msg("choice_answered_toast"),
+    ]
+    # 已经不等回答的提问：worker 不论谁点都把卡换成过期卡，这里不说「只有提问人」。
+    await db_session.execute(
+        update(InteractionState).where(InteractionState.id == state.id).values(status="expired")
+    )
+    await db_session.commit()
+    assert await tap("opt_0", "c8", user_id="someone") == "choice_submit"
+    # 每次点击都入队交给 worker 核对（toast 只是提示）。
+    kinds = [t.kind for t in (await db_session.scalars(select(Task))).all()]
+    assert kinds.count("card_action") == 8
+
+
+async def test_switch_card_toast_knows_whether_the_asker_clicked(db_session, db_engine):
+    bot, _cipher = await feishu_worker_bot(db_session)
+    prefix = "ratelimit_switch@demo-bot@employee@1700000000"
+    db_session.add(
+        InteractionState(
+            bot_id=bot.id,
+            kind="relay_switch",
+            scope_key=f"{bot.id}:{ASKER}",
+            task_id_prefix=prefix,
+            state={"platform_user_id": ASKER, "current_name": "a", "target_name": "b"},
+        )
+    )
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def tap(option, event_id, user_id=ASKER, task_id=f"{prefix}@0"):
+        value = {
+            "task_id": task_id,
+            "event_key": "ratelimit_switch_submit",
+            "question": "ratelimit_switch_choice",
+            "option": option,
+        }
+        raw = click_event(value, "om_switch", user_id=user_id, event_id=event_id)
+        return (await click(factory, bot, raw))[0]
+
+    outcomes = [
+        await tap("opt_switch", "r1"),
+        await tap("opt_wait", "r2"),
+        await tap("opt_switch", "r3", user_id="someone"),
+        await tap("opt_wait", "r4", user_id="someone"),
+        # 认不出是哪一张切换卡（状态不存在）：没法核对，照原样报。
+        await tap("opt_switch", "r5", task_id="ratelimit_switch@demo-bot@x@1700000001@0"),
+    ]
+    assert outcomes == [
+        "switch_runtime",
+        "switch_wait",
+        "not_requester",
+        "not_requester",
+        "switch_runtime",
+    ]
+    assert [toast_of(o) for o in outcomes[:4]] == [
+        "正在切换运行时…",
+        "好的，继续等额度恢复",
+        ONLY_ASKER,
+        ONLY_ASKER,
+    ]
+    # 每次点击都入队交给 worker 核对（toast 只是提示）。
+    kinds = [t.kind for t in (await db_session.scalars(select(Task))).all()]
+    assert kinds.count("card_action") == 5
+
+
 FOLLOWUP_ANSWER = (
     '退款主要集中在手袋。\n\n```card:followups\n{"questions": ["按品类拆开看", "和上周比呢"]}\n```'
 )

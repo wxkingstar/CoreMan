@@ -23,6 +23,7 @@ from lark_oapi.event.dispatcher_handler import EventDispatcherHandler
 from lark_oapi.ws import client as ws_client
 
 from coreman.core.assistants import provisioning
+from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
 
 # 长连接断了飞书不会重投卡片回调，断连到重连之间的点击直接报「目标回调服务当前未在线」，
@@ -95,6 +96,7 @@ TOASTS: dict[str, dict[str, str]] = {
     "authorize_link": {"type": "info", "content": "正在生成授权链接…"},
     "choice_submit": {"type": "success", "content": "已提交你的选择"},
     "choice_other": {"type": "info", "content": "好的，直接发消息告诉我"},
+    "choice_answered": {"type": "info", "content": msg("choice_answered_toast")},
     "switch_runtime": {"type": "info", "content": "正在切换运行时…"},
     "switch_wait": {"type": "info", "content": "好的，继续等额度恢复"},
     "not_initiator": {"type": "warning", "content": "只有发起人可以确认"},
