@@ -346,3 +346,112 @@ async def test_heartbeat_loop_is_per_task_and_isolates_failures(
         await asyncio.wait_for(runner, 10)
     # 服务心跳循环是任务心跳的唯一来源：任务 a 每次都写失败，任务 b 的心跳照样每轮都写。
     assert beats.count("a") >= 3 and beats.count("b") >= 3, beats
+
+
+class _Boom:
+    kind = "chat"
+
+    async def run(self, ctx: TaskContext) -> None:
+        raise RuntimeError("boom")
+
+
+async def _crash_before_any_reply(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    *,
+    platform: str = "wecom",
+    reply_context: dict[str, str] | None = None,
+    inbound: bool = True,
+    origin: str | None = None,
+):  # type: ignore[no-untyped-def]
+    """一条消息排出的任务，处理器在开流之前就崩了；返回任务和它留下的出站项。"""
+    from coreman.core.db.models import InboundEvent, OutboxItem
+
+    bot = await _bot(db_session)
+    bot.platform = platform
+    event_id = None
+    if inbound:
+        event = InboundEvent(
+            bot_id=bot.id,
+            platform=platform,
+            platform_msg_id="m1",
+            kind="message",
+            chat_type="group",
+            chat_id="chat-1",
+            payload={},
+            reply_context=reply_context or {},
+        )
+        db_session.add(event)
+        await db_session.flush()
+        event_id = event.id
+    await db_session.commit()
+    service = WorkerService(port=0, handlers={"chat": _Boom()})
+    runner = await _run_service(service)
+    factory = make_session_factory(db_engine)
+    try:
+        task = await tasks.enqueue(
+            db_session,
+            NewTask(
+                bot_id=bot.id,
+                kind="chat",
+                payload={"origin": origin} if origin else {},
+                session_key="chat-1",
+                inbound_event_id=event_id,
+            ),
+        )
+        await db_session.commit()
+        assert task
+        for _ in range(200):
+            async with factory() as s:
+                row = await tasks.get(s, task.id)
+                if row and row.status not in tasks.OPEN:
+                    break
+            await asyncio.sleep(0.05)
+    finally:
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    async with factory() as s:
+        row = await tasks.get(s, task.id)
+        items = (await s.scalars(select(OutboxItem).where(OutboxItem.bot_id == bot.id))).all()
+    assert row and row.status == "failed" and row.error_code == "RuntimeError"
+    return row, items
+
+
+async def test_handler_crash_before_any_reply_tells_the_asker(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    from coreman.core.i18n.messages import msg
+
+    task, items = await _crash_before_any_reply(db_engine, db_session)
+    assert [(i.kind, i.dedupe_key, i.target) for i in items] == [
+        ("send", f"{task.id}:send:crashed", {"chat_id": "chat-1"})
+    ]
+    assert items[0].payload == {"markdown": msg("task_crashed", task_id=task.id)}
+    assert str(task.id) in items[0].payload["markdown"]
+
+
+async def test_crash_notice_quotes_the_message_on_feishu(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    from coreman.core.i18n.messages import msg
+
+    task, items = await _crash_before_any_reply(
+        db_engine, db_session, platform="feishu", reply_context={"message_id": "om_1"}
+    )
+    assert [i.target for i in items] == [{"chat_id": "chat-1", "message_id": "om_1"}]
+    assert items[0].payload == {"text": msg("task_crashed", task_id=task.id), "_reply": True}
+
+
+async def test_crash_stays_silent_when_nobody_asked(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """平台安排的一轮（旁听、调度、告警等带 origin）没有人在等这一句。"""
+    _, items = await _crash_before_any_reply(db_engine, db_session, origin="observe")
+    assert items == []
+
+
+async def test_crash_stays_silent_without_an_inbound_message(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    _, items = await _crash_before_any_reply(db_engine, db_session, inbound=False)
+    assert items == []
