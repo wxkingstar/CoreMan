@@ -54,6 +54,10 @@ LEASE_REFRESH_SECONDS = 10
 TERMINAL = {"done", "failed", "cancelled"}
 # 反向通道把节点的错误帧当作连接错误抛出，异常文本就是帧里的错误码。
 NODE_ERRORS = {"execution_failed", "connection_lost", "control_lost", "response_too_large"}
+# 节点不会接这次调用的两种原因：提交时以 503 的正文回，排队期间以连接错误抛出，文本相同。
+NODE_OFFLINE = "运行时离线或未启用"
+NODE_DRAINING = "运行时正在排空任务"
+NODE_UNAVAILABLE = {NODE_OFFLINE, NODE_DRAINING}
 # 有 LISTEN 时通知是主路径，轮询只兜底丢通知；没有监听连接时只能靠轮询。
 FALLBACK_POLL_SECONDS = 1.0
 UNLISTENED_POLL_SECONDS = 0.25
@@ -327,10 +331,10 @@ class ReverseTransport(httpx.AsyncBaseTransport):
         async with self.factory() as session:
             node = await session.get(RuntimeNode, self.node_id)
             if not node or not node.is_active or not online(node):
-                return httpx.Response(503, text="运行时离线或未启用")
+                return httpx.Response(503, text=NODE_OFFLINE)
             # 排空中的节点照样接后台阶段的调用：等它清空的正是这些会话，停不掉就排不空。
             if node.draining and request.method == "POST" and not slotless:
-                return httpx.Response(503, text="运行时正在排空任务")
+                return httpx.Response(503, text=NODE_DRAINING)
             pending = await session.scalar(
                 select(func.count())
                 .select_from(RuntimeCall)
@@ -408,9 +412,9 @@ class ReverseTransport(httpx.AsyncBaseTransport):
         async with self.factory() as session:
             node = await session.get(RuntimeNode, self.node_id)
             if not node or not node.is_active or not online(node):
-                return "运行时离线或未启用"
+                return NODE_OFFLINE
             if node.draining and not slotless:
-                return "运行时正在排空任务"
+                return NODE_DRAINING
         return None
 
 

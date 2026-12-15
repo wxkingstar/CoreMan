@@ -164,6 +164,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "relay_switch_forbidden": "权限不足，您可能已被移出该机器人的管理员",
         "relay_switch_detail": "模型：{model}",
         "relay_error": "抱歉，AI 连接出现错误（运行时 {relay}），请稍后再试。",
+        "runtime_offline": (
+            "抱歉，这位 AI 员工所在的运行时节点（{relay}）现在离线，这条消息没有处理。"
+            "节点恢复之前重发也是一样，请等它恢复后再发，或联系管理员处理。"
+        ),
+        "runtime_draining": (
+            "抱歉，这位 AI 员工所在的运行时节点（{relay}）正在维护，暂时不接新消息，"
+            "这条消息没有处理。请等维护结束后再发，或联系管理员处理。"
+        ),
+        "runtime_unconfigured": (
+            "抱歉，这位 AI 员工还没有配置好可用的运行时，这条消息没有处理。"
+            "请联系这位 AI 员工的管理员处理。"
+        ),
         "runtime_busy": "抱歉，运行时 {relay} 正忙，排队等待超时仍未开始处理，请稍后再试。",
         "workspace_prepare_failed": (
             "抱歉，运行时 {relay} 没能准备好这个会话的工作目录，这次没有开始处理"
@@ -511,7 +523,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_reason_decrypt_failed": "解密失败",
         "media_reason_invalid_key": "密钥无效",
         "unknown_filename": "未知",
-        "relay_unconfigured": "未配置",
     },
     "ja": {
         "session_reset_ok": "✅ セッションをリセットしました。新しい会話を始めます。",
@@ -659,6 +670,20 @@ MESSAGES: dict[str, dict[str, str]] = {
         "relay_error": (
             "申し訳ありません。AI 接続でエラーが発生しました（インスタンス {relay}）。"
             "しばらくしてから再試行してください。"
+        ),
+        "runtime_offline": (
+            "申し訳ありません。この AI 社員が動作しているランタイムのノード（{relay}）が"
+            "現在オフラインのため、このメッセージは処理されていません。復旧するまでは"
+            "再送しても同じ結果になります。復旧後にもう一度送信するか、管理者にご連絡ください。"
+        ),
+        "runtime_draining": (
+            "申し訳ありません。この AI 社員が動作しているランタイムのノード（{relay}）は"
+            "現在メンテナンス中で、新しいメッセージを受け付けていないため、このメッセージは"
+            "処理されていません。メンテナンス終了後にもう一度送信するか、管理者にご連絡ください。"
+        ),
+        "runtime_unconfigured": (
+            "申し訳ありません。この AI 社員には利用できるランタイムがまだ設定されていないため、"
+            "このメッセージは処理されていません。この AI 社員の管理者にご連絡ください。"
         ),
         "runtime_busy": (
             "申し訳ありません。インスタンス {relay} が混み合っており、待機時間内に処理を"
@@ -1141,7 +1166,6 @@ MESSAGES: dict[str, dict[str, str]] = {
         "media_reason_decrypt_failed": "復号に失敗しました",
         "media_reason_invalid_key": "鍵が無効です",
         "unknown_filename": "不明",
-        "relay_unconfigured": "未設定",
     },
 }
 

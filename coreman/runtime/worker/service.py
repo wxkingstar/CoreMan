@@ -28,7 +28,7 @@ from coreman.core.chat import chat_logs
 from coreman.core.chat.chat_logs import ChatLogWriter
 from coreman.core.chat.openuserid import OpenUseridResolver
 from coreman.core.config import get_settings
-from coreman.core.db.models import RelayServer, Task
+from coreman.core.db.models import RelayServer, Task, TaskStream
 from coreman.core.db.session import MAX_OVERFLOW, POOL_SIZE, make_engine, make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import RelayClient
@@ -395,7 +395,7 @@ class WorkerService(Service):
                     await streams.complete(
                         session,
                         ctx.task.id,
-                        final_text=msg("relay_error", ctx.locale, relay="?"),
+                        final_text=self._crashed_text(ctx, stream),
                         bot_id=ctx.task.bot_id,
                     )
                 elif stream is None and row is not None and failed and crashed:
@@ -403,6 +403,16 @@ class WorkerService(Service):
                 await session.commit()
         except Exception:  # noqa: BLE001 记不下失败也不能再抛一层
             ctx.log.exception("task_failure_record_failed")
+
+    def _crashed_text(self, ctx: TaskContext, stream: TaskStream) -> str:
+        """开流之后崩了的终稿：说明是平台处理出错（带任务编号），不是运行时连接出错。
+
+        终稿会整个换掉已经推出去的正文，所以写到一半的内容照留、说明接在后面。只发终稿的轮次
+        （旁听、调度，`_observe`）没有给人看过半截内容，不带。
+        """
+        notice = msg("task_crashed", ctx.locale, task_id=ctx.task.id)
+        written = "" if stream.reply_context.get("_observe") else stream.pending_text.rstrip()
+        return f"{written}\n\n{notice}" if written else notice
 
     async def _tell_crashed(self, session: AsyncSession, ctx: TaskContext, task: Task) -> None:
         """处理器在开流之前就崩了：主动回一句，别让发消息的人一直等一条不会来的回复。

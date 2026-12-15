@@ -256,7 +256,7 @@ class IntakeStage(ChatStageBase):
                 session,
                 ctx,
                 reply_context=inbound.reply_context,
-                text=msg("relay_error", ctx.locale, relay=msg("relay_unconfigured", ctx.locale)),
+                text=msg("runtime_unconfigured", ctx.locale),
             )
             await tasks.finish(
                 session, ctx.task.id, status="failed", error_code="relay_unavailable"

@@ -321,6 +321,118 @@ async def test_handler_crash_after_open_closes_the_running_turn(
     assert log.message_content == "开流之后崩了" and log.latency_ms is not None
 
 
+async def _crash_after_writing(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    written: str,
+    *,
+    reply_context: dict[str, object] | None = None,
+    bot: Bot | None = None,
+):  # type: ignore[no-untyped-def]
+    """处理器开了流、写出 `written` 之后崩了；返回任务编号和补上终态的那条流。"""
+    from coreman.core.bus import streams
+    from coreman.core.db.models import TaskStream
+
+    bot = bot or await _bot(db_session)
+
+    class WritesThenCrashes:
+        kind = "chat"
+
+        async def run(self, ctx: TaskContext) -> None:
+            async with ctx.session_factory() as session:
+                await streams.create(
+                    session,
+                    task_id=ctx.task.id,
+                    bot_id=bot.id,
+                    platform="wecom",
+                    stream_id=f"s-{ctx.task.id}",
+                    reply_context=reply_context or {},
+                    lease_generation=1,
+                    running_since=datetime.now(UTC),
+                )
+                if written:
+                    await streams.update(session, ctx.task.id, pending_text=written)
+                await session.commit()
+            raise RuntimeError("boom")
+
+    service = WorkerService(port=0, handlers={"chat": WritesThenCrashes()})
+    runner = await _run_service(service)
+    factory = make_session_factory(db_engine)
+    try:
+        task = await tasks.enqueue(
+            db_session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key="a")
+        )
+        await db_session.commit()
+        assert task
+        for _ in range(200):
+            async with factory() as s:
+                row = await tasks.get(s, task.id)
+                if row and row.status not in tasks.OPEN:
+                    break
+            await asyncio.sleep(0.05)
+    finally:
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    async with factory() as s:
+        row = await tasks.get(s, task.id)
+        stream = await s.get(TaskStream, task.id)
+    assert row and row.status == "failed" and row.error_code == "RuntimeError"
+    assert stream is not None and stream.is_complete
+    return task.id, stream
+
+
+async def test_handler_crash_after_open_keeps_what_was_written_and_names_the_task(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """开流之后崩了：终稿会换掉卡片上的正文，所以已经写出的内容照留，说明接在后面。"""
+    from coreman.core.i18n.messages import msg
+
+    task_id, stream = await _crash_after_writing(db_engine, db_session, "已经写出的半截回复\n")
+    notice = msg("task_crashed", task_id=task_id)
+    assert stream.final_text == f"已经写出的半截回复\n\n{notice}"
+    # 是平台自己出的错：不套「AI 连接出现错误（运行时 ?），请稍后再试」。
+    assert "?" not in stream.final_text and "请稍后再试" not in stream.final_text
+    assert "连接出现错误" not in stream.final_text and str(task_id) in notice
+
+
+async def test_handler_crash_after_open_before_any_text_only_says_what_happened(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    from coreman.core.i18n.messages import msg
+
+    task_id, stream = await _crash_after_writing(db_engine, db_session, "")
+    assert stream.final_text == msg("task_crashed", task_id=task_id)
+    assert "?" not in stream.final_text and "请稍后再试" not in stream.final_text
+
+
+async def test_crash_does_not_post_the_half_written_text_of_a_final_only_round(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """旁听、调度这类只发终稿的轮次：半截内容没有给人看过（调度的还是内部决定），不带出去。"""
+    from coreman.core.i18n.messages import msg
+
+    task_id, stream = await _crash_after_writing(
+        db_engine, db_session, '{"action": "assign"', reply_context={"_observe": True}
+    )
+    assert stream.final_text == msg("task_crashed", task_id=task_id)
+
+
+async def test_crash_keeps_the_readable_text_of_a_personal_assistant(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings, assistant_master
+) -> None:  # type: ignore[no-untyped-def]
+    """个人助理写到一半的正文在库里是密文：留下来的是还原后的内容，不是密文串。"""
+    from coreman.core.i18n.messages import msg
+    from tests.integration.assistant_helpers import SECRET, raw, seed_assistant
+
+    bot, _ = await seed_assistant(db_session)
+    task_id, stream = await _crash_after_writing(db_engine, db_session, SECRET, bot=bot)
+    assert stream.final_text == f"{SECRET}\n\n{msg('task_crashed', task_id=task_id)}"
+    stored = await raw(
+        db_session, "SELECT final_text FROM task_streams WHERE task_id = :id", id=task_id
+    )
+    assert SECRET not in stored
+
+
 # 心跳循环每一轮先写一条实例心跳，再写任务心跳：用例按前者把语句切成一轮一轮。
 ROUND_SQL = "UPDATE process_instances SET"
 HEARTBEAT_SQL = "UPDATE tasks SET heartbeat_at=now() WHERE"

@@ -19,7 +19,12 @@ from coreman.core.relay.client import (
     RelayInterruptedError,
     WorkspacePrepareError,
 )
-from coreman.core.runtime_nodes.transport import TOTAL_TIMEOUT_EXTENSION, RuntimeQueueTimeout
+from coreman.core.runtime_nodes.transport import (
+    NODE_DRAINING,
+    NODE_OFFLINE,
+    TOTAL_TIMEOUT_EXTENSION,
+    RuntimeQueueTimeout,
+)
 from coreman.runtime.gateway_wecom.ws_client import (
     DeliveryRejected,
     DeliveryUncertain,
@@ -204,6 +209,74 @@ def test_busy_runtime_is_classified_apart_from_connection_errors() -> None:
 def test_transport_error_stays_generic() -> None:
     verdict = _classify("", Outcome(error=RelayError("连接失败: ConnectError")))
     assert verdict.error_code == "RelayError" and verdict.task_status == "failed"
+
+
+@pytest.mark.parametrize("reason", [NODE_OFFLINE, NODE_DRAINING])
+@pytest.mark.parametrize("queued", [False, True], ids=["refused_on_submit", "gave_up_in_queue"])
+async def test_node_that_will_not_take_the_call_keeps_its_reason(reason: str, queued: bool) -> None:
+    """节点离线或在排空：原因带到调用方，异常类型和原因文本照旧（重试、健康判断按它们算）。"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if queued:
+            raise httpx.ConnectError(reason, request=request)
+        return httpx.Response(503, text=reason)
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://fake"
+    ) as http:
+        client = RelayClient("http://fake", http=http)
+        with pytest.raises(RelayError) as caught:
+            [
+                e
+                async for e in client.chat_stream(
+                    ChatRequest("m", "s", "u", "/tmp", "s", "claude"), total_timeout=5
+                )
+            ]
+    assert type(caught.value) is RelayError
+    assert str(caught.value) == ("连接失败: ConnectError" if queued else f"HTTP 503: {reason}")
+    assert caught.value.unavailable == reason
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.Response(503, text="upstream down"), httpx.Response(500, text=NODE_OFFLINE)],
+    ids=["other_503", "other_status"],
+)
+async def test_other_http_failures_are_not_marked_unavailable(failure: httpx.Response) -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: failure), base_url="http://fake"
+    ) as http:
+        client = RelayClient("http://fake", http=http)
+        with pytest.raises(RelayError) as caught:
+            [
+                e
+                async for e in client.chat_stream(
+                    ChatRequest("m", "s", "u", "/tmp", "s", "claude"), total_timeout=5
+                )
+            ]
+    assert caught.value.unavailable is None
+
+
+@pytest.mark.parametrize("locale", ["zh", "ja"])
+@pytest.mark.parametrize(
+    ("reason", "key"), [(NODE_OFFLINE, "runtime_offline"), (NODE_DRAINING, "runtime_draining")]
+)
+def test_unavailable_node_is_named_instead_of_retry_later(
+    locale: str, reason: str, key: str
+) -> None:
+    from coreman.core.work_tasks import wakeups
+
+    error = RelayError("连接失败: ConnectError")
+    error.unavailable = reason
+    verdict = _classify("", Outcome(error=error), locale=locale)
+    assert verdict.final_text == msg(key, locale, relay="test")
+    # 「稍后再试」对离线、维护中的节点没有用：要等节点恢复，或找管理员。
+    assert verdict.final_text != msg("relay_error", locale, relay="test")
+    assert "请稍后再试" not in verdict.final_text and "排空" not in verdict.final_text
+    # 记录里的错误码和原因照旧：任务的自动接着做、健康观测都按它们判断。
+    assert verdict.error_code == "RelayError" and verdict.task_status == "failed"
+    assert verdict.error_message == "RelayError: 连接失败: ConnectError"
+    assert verdict.error_code in wakeups.TRANSIENT_CODES
 
 
 @pytest.mark.parametrize("offset", [0, 10, 500])

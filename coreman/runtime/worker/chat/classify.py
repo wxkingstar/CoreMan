@@ -15,9 +15,11 @@ from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import (
     IncompleteResultError,
     RelayBusyError,
+    RelayError,
     RelayInterruptedError,
     WorkspacePrepareError,
 )
+from coreman.core.runtime_nodes.transport import NODE_DRAINING
 from coreman.core.wecom.cards import question_brief
 from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared, Verdict
@@ -138,12 +140,18 @@ class ClassifyStage(ChatStageBase):
             )
         if out.error is not None:
             name = type(out.error).__name__
+            key = "relay_error"
+            if isinstance(out.error, RelayError) and out.error.unavailable:
+                # 节点离线、停用或在排空：恢复之前重发也是同样的结果，「稍后再试」帮不上忙。
+                # 只换给用户看的这一句；错误码和原因照旧记，按它们做的重试与健康判断不变。
+                draining = out.error.unavailable == NODE_DRAINING
+                key = "runtime_draining" if draining else "runtime_offline"
             return Verdict(
                 "error",
                 "failed",
                 name,
                 f"{name}: {out.error}",
-                msg("relay_error", locale, relay=pre.relay_label or pre.relay.name),
+                msg(key, locale, relay=pre.relay_label or pre.relay.name),
             )
         if out.ask_user:
             if not out.questions:
