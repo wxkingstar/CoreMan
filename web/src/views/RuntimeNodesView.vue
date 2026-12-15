@@ -22,6 +22,7 @@ import RuntimeRebalanceDialog from '@/components/RuntimeRebalanceDialog.vue'
 import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
+import LoadState from '@/components/LoadState.vue'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
@@ -47,6 +48,8 @@ const teamList = ref<TeamOut[]>([])
 const query = ref('')
 const tab = ref('nodes')
 const loading = ref(false)
+/** 最近一次拉列表失败的原因；下一次成功后清空。有值时不显示「还没有节点」的空态。 */
+const loadError = ref('')
 const creating = ref(false)
 const dialog = ref(false)
 const editDialog = ref(false)
@@ -126,15 +129,17 @@ function mergeNodes(next: RuntimeNode[]) {
     return Object.assign(old, n)
   })
 }
-/** 定时刷新是静默的：不盖加载遮罩、不弹错误，避免表格每 10 秒闪一下。 */
+/** 定时刷新是静默的：不盖加载遮罩、不弹错误，避免表格每 10 秒闪一下；失败原因留在列表上方，旧数据不清。 */
 async function refresh(silent = false) {
   if (fetching) return
   fetching = true
   if (!silent) loading.value = true
   try {
     mergeNodes(await runtimeNodes.list())
+    loadError.value = ''
   } catch (error) {
-    if (!silent) ElMessage.error(errorMessage(error))
+    loadError.value = errorMessage(error)
+    if (!silent) ElMessage.error(loadError.value)
   } finally { fetching = false; loading.value = false }
 }
 /** 正在提交启停/排空的节点：提交期间禁用该行开关，避免连点。 */
@@ -344,8 +349,12 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           {{ t('common.refresh') }}
         </el-button>
       </div>
+      <LoadState
+        :error="loadError"
+        @retry="refresh()"
+      />
       <el-empty
-        v-if="!nodes.length && !loading"
+        v-if="!nodes.length && !loading && !loadError"
         :description="t('runtimeNodes.empty')"
       >
         <el-button
@@ -356,7 +365,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
         </el-button>
       </el-empty>
       <div
-        v-else
+        v-else-if="nodes.length || loading"
         class="table-scroll"
       >
         <el-table

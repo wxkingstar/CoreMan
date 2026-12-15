@@ -675,6 +675,8 @@ export default {
     unauthorized: 'ログインしていないか、セッションが期限切れです',
     forbidden: 'この操作を行う権限がありません',
     noPermissionPage: 'このページにアクセスする権限がありません',
+    serviceUnavailable: 'サービスを一時的に利用できません',
+    serviceUnavailableHint: '現在サービスに接続できないため、ページを開けません。しばらくしてからもう一度お試しください。解決しない場合は管理者にお問い合わせください。',
     modify: '変更',
 
     conflict: 'データが他の操作により更新されています。再読み込みしてください',
@@ -706,6 +708,7 @@ export default {
     ssoNote: '会社の統合アカウントでログインします。認証後、自動でこのページに戻ります。',
     required: '{field}を入力してください',
     failed: 'ログインに失敗しました',
+    providersFailed: 'ログイン方法を読み込めなかったため、一部のログイン方法が表示されていない可能性があります。ページを再読み込みしてもう一度お試しください。',
     errors: {
       oidc_error: 'シングルサインオンに失敗しました。再試行してください', oidc_not_configured: 'シングルサインオンが設定されていません',
       feishu_error: 'Feishu ログインに失敗しました。再試行してください', feishu_not_configured: 'Feishu ログインが設定されていません',

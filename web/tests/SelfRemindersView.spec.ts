@@ -27,6 +27,21 @@ beforeEach(() => {
   vi.mocked(selfReminders.remove).mockReset().mockResolvedValue(null)
 })
 
+// 列表接口失败不等于「没有定时任务」：只显示出错说明，不显示空态；页面上的「刷新」就是重试入口。
+it('shows the load error without claiming there is nothing scheduled', async () => {
+  vi.mocked(selfReminders.list).mockRejectedValueOnce(new ApiError(503, 503, '服务暂时不可用'))
+  const wrapper = render()
+  await flushPromises()
+  expect(wrapper.get('.el-alert').text()).toContain('服务暂时不可用')
+  expect(wrapper.find('.el-empty').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain(i18n.global.t('selfReminders.empty'))
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.el-alert').exists()).toBe(false)
+  expect(wrapper.text()).toContain('检查接口')
+  wrapper.unmount()
+})
+
 it('ordinary owners can find, inspect and cancel a fixed reminder without AI editor controls', async () => {
   expect(MENU.find(item => item.path === '/self-reminders')?.roles).toBeUndefined()
   expect(MENU.some(item => item.path === '/self-reminders')).toBe(true)

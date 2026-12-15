@@ -11,8 +11,11 @@ vi.mock('@/api/client', () => ({
 }))
 vi.mock('@/api/onboarding', () => ({ onboarding: { status: vi.fn() } }))
 
+import { ElMessageBox } from 'element-plus'
+import { isNavigationFailure, NavigationFailureType } from 'vue-router'
 import { api, ApiError, setUnauthorizedHandler } from '@/api/client'
 import { onboarding } from '@/api/onboarding'
+import { i18n } from '@/i18n'
 import { resetOnboardingCheck, router } from '@/router'
 import { useAuthStore } from '@/stores/auth'
 
@@ -50,17 +53,58 @@ describe('router guard', () => {
     expect(router.currentRoute.value.query.error).toBe('user_not_found')
   })
 
-  it('redirects to login with redirect query when /me fails with a non-401 error', async () => {
-    vi.mocked(api.me).mockRejectedValueOnce(new Error('network down'))
-    await router.push('/')
-    await router.isReady()
+  it('redirects to login with redirect query when /me answers 401', async () => {
+    vi.mocked(api.me).mockRejectedValueOnce(new ApiError(401, 401, 'unauthorized'))
+    await router.push('/bots')
     expect(router.currentRoute.value.name).toBe('login')
-    expect(router.currentRoute.value.query.redirect).toBe('/')
+    expect(router.currentRoute.value.query.redirect).toBe('/bots')
     expect(useAuthStore().loaded).toBe(true)
   })
 
+  // 后端 5xx 或网络不通不等于未登录：不跳登录页，停在原地说明；登录态仍算未知，下次导航重新探测。
+  it('stays on the current page and explains instead of going to login when /me fails with 5xx or a network error', async () => {
+    const alert = vi.spyOn(ElMessageBox, 'alert').mockReturnValue(new Promise(() => {}) as never)
+    vi.mocked(api.me).mockResolvedValueOnce({ id: 'u1', role: 'member' } as never)
+    await router.push('/bots')
+    expect(router.currentRoute.value.name).toBe('bots')
+    const auth = useAuthStore()
+    for (const error of [new ApiError(503, 503, 'Service Unavailable'), new ApiError(0, 0, 'Network Error')]) {
+      // 相当于重新打开页面后的第一次探测：登录态未知。
+      auth.$reset()
+      alert.mockClear()
+      vi.mocked(api.me).mockRejectedValueOnce(error)
+      const failure = await router.push('/skills')
+      expect(isNavigationFailure(failure, NavigationFailureType.aborted)).toBe(true)
+      expect(router.currentRoute.value.fullPath).toBe('/bots')
+      expect(alert).toHaveBeenCalledTimes(1)
+      expect(alert.mock.calls[0].slice(0, 2)).toEqual([i18n.global.t('common.serviceUnavailableHint'), i18n.global.t('common.serviceUnavailable')])
+      expect(auth.loaded).toBe(false)
+    }
+    alert.mockRestore()
+  })
+
+  // 提示不能关掉（没有页面可回），唯一的按钮是重试：整页重新加载。
+  it('shows a notice whose only button reloads the page when /me fails with a server error', async () => {
+    const reload = vi.fn()
+    const location = vi.spyOn(window, 'location', 'get').mockReturnValue({ ...window.location, reload })
+    vi.mocked(api.me).mockRejectedValueOnce(new ApiError(502, 502, 'Bad Gateway'))
+    await router.push('/skills')
+    await flushPromises()
+    const box = document.body.querySelector('.el-message-box')!
+    expect(box.textContent).toContain(i18n.global.t('common.serviceUnavailable'))
+    expect(box.textContent).toContain(i18n.global.t('common.serviceUnavailableHint'))
+    expect(box.querySelector('.el-message-box__headerbtn')).toBeNull()
+    const buttons = [...box.querySelectorAll('button')].filter(button => button.style.display !== 'none')
+    expect(buttons.map(button => button.textContent?.trim())).toEqual([i18n.global.t('workspace.retry')])
+    expect(reload).not.toHaveBeenCalled()
+    buttons[0].click()
+    await flushPromises()
+    expect(reload).toHaveBeenCalledTimes(1)
+    location.mockRestore()
+  })
+
   it('unauthorized handler is a no-op when already on the login route', async () => {
-    vi.mocked(api.me).mockRejectedValueOnce(new Error('not logged in'))
+    vi.mocked(api.me).mockRejectedValueOnce(new ApiError(401, 401, 'unauthorized'))
     await router.push('/login')
     await router.isReady()
     expect(router.currentRoute.value.name).toBe('login')

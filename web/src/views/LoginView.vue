@@ -30,6 +30,7 @@ const loading = ref(false)
 const form = reactive({ username: '', password: '' })
 const locale = ref<Locale>(getLocale())
 const providers = ref<Providers | null>(null)
+const providersFailed = ref(false)
 // 配了扫码登录就以扫码为主，账号密码是次要入口；两个都配时可切换，记住上次选的。
 const PLATFORM_KEY = 'coreman.loginPlatform'
 const scanPlatforms = computed(() => (['feishu', 'wecom'] as const).filter((p) => providers.value?.[p]))
@@ -94,7 +95,10 @@ onMounted(async () => {
   let loaded: Providers = { wecom: false, feishu: false, password: true }
   try {
     loaded = await authApi.providers()
-  } catch { /* 取不到按都没配处理 */ }
+  } catch {
+    // 取不到按都没配处理（只剩账号密码），并在卡片上说明是没读到。
+    providersFailed.value = true
+  }
   // 在企微或飞书客户端里打开（常见于点聊天里的会话链接）时直接走对应的免扫码登录。
   // 跳转期间不渲染登录卡片：内嵌二维码会另领 state，和这次跳转抢同一个绑定 cookie。
   if (!errorKey.value) {
@@ -178,6 +182,14 @@ function changeLocale(l: Locale) {
           v-if="errorKey"
           type="error"
           :title="errorMessage"
+          :closable="false"
+          class="login-alert"
+        />
+        <el-alert
+          v-if="providersFailed"
+          data-test="providers-failed"
+          type="warning"
+          :title="t('login.providersFailed')"
           :closable="false"
           class="login-alert"
         />

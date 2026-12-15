@@ -15,6 +15,7 @@ import WecomProvisionDialog from '@/components/wecomBot/WecomProvisionDialog.vue
 import SetupAddressStep from '@/components/onboarding/SetupAddressStep.vue'
 import SetupMessageStep from '@/components/onboarding/SetupMessageStep.vue'
 import SetupRuntimeStep from '@/components/onboarding/SetupRuntimeStep.vue'
+import LoadState from '@/components/LoadState.vue'
 import { useAuthStore } from '@/stores/auth'
 import { emptyBotForm } from '@/utils/botDefaults'
 import { makeBotKey, suffixedBotKey } from '@/utils/botKey'
@@ -25,6 +26,10 @@ const { t } = useI18n()
 const router = useRouter()
 const auth = useAuthStore()
 const status = ref<OnboardingStatus | null>(null)
+/** 最近一次读引导进度失败的原因；下一次读到后清空。 */
+const loadError = ref('')
+/** 一次都没读到进度时不显示各步：没读到不等于没做，各步却都会被标成未完成。 */
+const showSteps = computed(() => !!status.value || !loadError.value)
 /** 每次轮询刷新的当前时间：各步「超过 N 分钟」类提示据此重新计算。 */
 const now = ref(Date.now())
 let timer: ReturnType<typeof setInterval> | undefined
@@ -37,10 +42,11 @@ async function refresh() {
   fetching = true
   try {
     status.value = await onboarding.status()
+    loadError.value = ''
     now.value = Date.now()
     if (allDone.value && timer) { clearInterval(timer); timer = undefined }
   } catch (e) {
-    console.error(e)
+    loadError.value = errorMessage(e)
   } finally {
     fetching = false
   }
@@ -200,15 +206,26 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
       </el-button>
     </header>
 
-    <SetupAddressStep :status="status" />
+    <LoadState
+      v-if="loadError"
+      :error="loadError"
+      @retry="refresh"
+    />
+
+    <SetupAddressStep
+      v-if="showSteps"
+      :status="status"
+    />
 
     <SetupRuntimeStep
+      v-if="showSteps"
       :done="runtimeDone"
       :nodes="status?.steps.runtime.nodes ?? []"
       :now="now"
     />
 
     <el-card
+      v-if="showSteps"
       class="step"
       shadow="never"
     >
@@ -293,6 +310,7 @@ onBeforeUnmount(() => { if (timer) clearInterval(timer) })
     </el-card>
 
     <SetupMessageStep
+      v-if="showSteps"
       :done="firstDone"
       :bot="statusBot"
       :bot-done="botDone"

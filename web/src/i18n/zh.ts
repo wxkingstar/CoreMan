@@ -673,6 +673,8 @@ export default {
     unauthorized: '未登录或会话已过期',
     forbidden: '没有权限执行此操作',
     noPermissionPage: '没有权限访问该页面',
+    serviceUnavailable: '服务暂时不可用',
+    serviceUnavailableHint: '暂时连不上服务，页面打不开。请稍后重试；一直不行请联系管理员。',
     modify: '修改',
 
     conflict: '数据已被他人修改，请刷新后重试',
@@ -704,6 +706,7 @@ export default {
     ssoNote: '使用公司统一账号登录，验证后自动回到这里。',
     required: '请输入{field}',
     failed: '登录失败',
+    providersFailed: '没能读取登录方式，其他登录入口可能没显示出来。请刷新页面重试。',
     errors: {
       oidc_error: '统一登录失败，请重试', oidc_not_configured: '尚未配置统一登录',
       feishu_error: '飞书登录失败，请重试', feishu_not_configured: '尚未配置飞书登录',

@@ -188,3 +188,34 @@ it('shows that a finished reply is still being sent', async () => {
   const wrapper = await mountSetup()
   expect(wrapper.find('[data-test="delivery-sending"]').exists()).toBe(true)
 })
+
+// 读不到引导进度不等于「一步都没做」：不把各步标成未完成，说明出错并给重试入口。
+it('shows the load error with a retry instead of unfinished steps when the status cannot be read', async () => {
+  vi.mocked(onboarding.status).mockRejectedValueOnce(new Error('服务暂时不可用'))
+  const wrapper = await mountSetup()
+  expect(wrapper.text()).not.toContain(i18n.global.t('onboarding.pending'))
+  const alert = wrapper.get('.cm-state .el-alert')
+  expect(alert.text()).toContain(i18n.global.t('common.loadFailed'))
+  expect(alert.text()).toContain('服务暂时不可用')
+  vi.mocked(onboarding.status).mockResolvedValue(status({ runtime: false }))
+  await alert.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
+  expect(wrapper.text()).toContain(i18n.global.t('onboarding.pending'))
+  wrapper.unmount()
+})
+
+// 已经读到过进度、后面某次轮询失败：各步照旧显示，同时标出这次没读到。
+it('keeps the steps and flags the failure when a later poll fails', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  try {
+    vi.mocked(onboarding.status).mockResolvedValueOnce(status({ runtime: true }))
+    const wrapper = await mountSetup()
+    vi.mocked(onboarding.status).mockRejectedValueOnce(new Error('Network Error'))
+    vi.advanceTimersByTime(3000)
+    await flushPromises()
+    expect(wrapper.get('.cm-state .el-alert').text()).toContain('Network Error')
+    expect(wrapper.find('[data-test="scan-create"]').exists()).toBe(true)
+    wrapper.unmount()
+  } finally { vi.useRealTimers() }
+})

@@ -1,4 +1,4 @@
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { createRouter, createWebHistory } from 'vue-router'
 import { setUnauthorizedHandler } from '@/api/client'
 import { onboarding } from '@/api/onboarding'
@@ -150,9 +150,15 @@ router.beforeEach(async (to) => {
     try {
       await auth.fetchMe()
     } catch (e) {
-      console.error('fetchMe failed, treating as logged out', e)
-      auth.user = null
-      auth.loaded = true
+      // 后端出错或网络不通不等于未登录（fetchMe 只把 401 当未登录）：不跳登录页，停在原地说明，
+      // 点「重新加载」整页重试。loaded 复位：登录态仍未知，下一次导航要重新探测，不能按未登录处理。
+      console.error('fetchMe failed, login state unknown', e)
+      auth.loaded = false
+      const t = i18n.global.t
+      void ElMessageBox.alert(t('common.serviceUnavailableHint'), t('common.serviceUnavailable'), {
+        type: 'error', confirmButtonText: t('workspace.retry'), showClose: false,
+      }).then(() => window.location.reload())
+      return false
     }
   }
   if (!to.meta.public && !auth.user) return { name: 'login', query: { redirect: to.fullPath } }

@@ -67,7 +67,7 @@ onMounted(load)
       :closable="false"
     />
     <el-empty
-      v-if="!busy && !rows.length"
+      v-if="!error && !busy && !rows.length"
       :description="t('selfReminders.empty')"
     />
     <template
