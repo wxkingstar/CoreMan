@@ -6,11 +6,14 @@ import { useI18n } from 'vue-i18n'
 import { teams as teamsApi } from '@/api/admin'
 import { ApiError } from '@/api/client'
 import type { RuleIn, TeamIn, TeamOut } from '@/api/types'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { useAuthStore } from '@/stores/auth'
 
 const props = defineProps<{ teams?: TeamOut[] }>()
 const emit = defineEmits<{ changed: [] }>()
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 const auth = useAuthStore()
 
 const canManage = computed(() => auth.user?.role === 'ai_committee' || auth.user?.role === 'platform_admin')
@@ -246,6 +249,7 @@ async function saveRules() {
         v-if="canManage"
         min-width="140"
         :label="t('common.actions')"
+        :fixed="compact ? false : 'right'"
       >
         <template #default="{ row }: { row: TeamOut }">
           <el-button

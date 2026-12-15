@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { systemBatches, type SystemBatch, type SystemBatchPhase } from '@/api/infrastructure'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { formatDateTime } from '@/utils/format'
 import DurationSeconds from '@/components/DurationSeconds.vue'
 import SystemBatchItemsDrawer from '@/views/SystemBatchItemsDrawer.vue'
@@ -12,6 +13,8 @@ import SystemBatchItemsDrawer from '@/views/SystemBatchItemsDrawer.vue'
 // active：所在的 tab 是否正在显示；切走后不再定时刷新，切回来立即刷新一次。
 const props = withDefaults(defineProps<{ active?: boolean }>(), { active: true })
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 const PER_PAGE = 20
 const REFRESH_MS = 5000
 // 这几种状态还会自己往前走，列表要跟着刷新；其余都是终态。
@@ -217,6 +220,7 @@ onBeforeUnmount(() => { alive = false; clearTimeout(timer) })
       <el-table-column
         width="140"
         :label="t('common.actions')"
+        :fixed="compact ? false : 'right'"
       >
         <template #default="{ row }: { row: SystemBatch }">
           <el-button

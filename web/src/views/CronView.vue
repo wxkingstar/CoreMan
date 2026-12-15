@@ -6,6 +6,7 @@ import CronEditorDialog from '@/components/cron/CronEditorDialog.vue'
 import CronHistoryDrawer from '@/components/cron/CronHistoryDrawer.vue'
 import CronNotificationTestDialog from '@/components/cron/CronNotificationTestDialog.vue'
 import { useListQuery } from '@/composables/useListQuery'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -15,6 +16,8 @@ import type { BotOut } from '@/api/types'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 const deliveryStatus = useDeliveryStatus()
 const rows = ref<CronOut[]>([]), total = ref(0), page = ref(1), filter = ref('')
 const botOptions = ref<BotOut[]>([])
@@ -174,6 +177,7 @@ function showHistory(row: CronOut) { historyDrawer.value?.open(row) }
       <el-table-column
         :label="t('common.actions')"
         min-width="350"
+        :fixed="compact ? false : 'right'"
       >
         <template #default="{ row }">
           <el-button

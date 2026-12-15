@@ -155,4 +155,17 @@ describe('UsersView', () => {
     expect(vi.mocked(users.patch).mock.calls).toEqual([['u1', { position: '研发' }]])
     wrapper.unmount()
   })
+
+  // 管理角色能看到全部九列，合计超过常见笔记本的内容区，表格会横向滚动；操作列固定在右侧，才不用先滚到头再操作。
+  // jsdom 不排版，只能守住列属性。「团队」页签里还有一张表，这里只看第一张（用户列表）。
+  it('pins the actions column to the right so it stays reachable when the table scrolls sideways', async () => {
+    const auth = useAuthStore()
+    auth.user = { id: 'me', login_name: 'admin', display_name: 'A', role: 'platform_admin', locale: 'zh' } as never
+    const wrapper = mount(UsersView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const usersTable = wrapper.findAllComponents({ name: 'ElTable' })[0]!
+    const actions = usersTable.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions'))
+    expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
 })

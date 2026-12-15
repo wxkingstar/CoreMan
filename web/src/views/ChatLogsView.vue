@@ -8,10 +8,13 @@ import { useI18n } from 'vue-i18n'
 import { bots as botsApi, chatLogs } from '@/api/admin'
 import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
+// 手机宽度下操作列不固定：固定列会盖住其余列。
+const compact = useCompactLayout()
 
 // 与 coreman/core/db/models/logs.py 的 CHAT_LOG_STATUSES / CHAT_TYPES 一一对应。
 const STATUSES = ['running', 'success', 'error', 'timeout', 'stopped', 'ask_user', 'failed'] as const
@@ -353,6 +356,7 @@ defineExpose({ paged, openDetail })
           <el-table-column
             :label="t('common.actions')"
             width="100"
+            :fixed="compact ? false : 'right'"
           >
             <template #default="{ row }: { row: ChatLogOut }">
               <el-button

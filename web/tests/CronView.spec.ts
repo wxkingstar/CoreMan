@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const { row } = vi.hoisted(() => ({ row: {
   id: 'j1', bot_id: 'b1', name: '日报', cron_expression: '0 9 * * *', timezone: 'Asia/Shanghai', prompt: 'report',
   system_prompt: null, precheck_script: null, precheck_timeout_seconds: 30, enabled: true, expires_at: null,
@@ -21,6 +21,7 @@ import { i18n } from '@/i18n'
 import CronView from '@/views/CronView.vue'
 describe('CronView', () => {
   beforeEach(() => vi.clearAllMocks())
+  afterEach(() => vi.unstubAllGlobals())
   it('manual run passes the current version and history loads on demand', async () => {
     const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
     await flushPromises()
@@ -84,6 +85,33 @@ describe('CronView', () => {
     expect(drawer.querySelectorAll('[data-test="private-run"]')).toHaveLength(1)
     expect(drawer.textContent).toContain(i18n.global.t('cron.privateRun'))
     expect(drawer.textContent).toContain('my own reply')
+    wrapper.unmount()
+  })
+  // 列宽合计超过常见笔记本的内容区，表格会横向滚动；操作列固定在右侧，才不用先滚到头再操作。jsdom 不排版，只能守住列属性。
+  it('pins the actions column to the right so it stays reachable when the table scrolls sideways', async () => {
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const actions = wrapper.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions'))
+    expect(actions.map((c) => c.props('fixed'))).toEqual(['right'])
+    wrapper.unmount()
+  })
+  // 手机宽度下固定列会盖住其余列（这张表的操作列有 350px，比手机的内容区还宽），所以窄屏不固定，屏幕变宽后恢复。
+  // jsdom 没有 matchMedia：装一个假的，用完由 afterEach 还原，其它用例仍按宽屏走。
+  it('leaves the actions column unpinned on phone-width screens and pins it again once the screen is wide', async () => {
+    const listeners = new Set<() => void>()
+    const phone = { matches: true, addEventListener: (_type: string, listener: () => void) => { listeners.add(listener) }, removeEventListener: (_type: string, listener: () => void) => { listeners.delete(listener) } }
+    // 只接管手机宽度这一条查询；别的查询（Element Plus 内部会查屏幕方向）一律不命中、不通知。
+    const other = { matches: false, addEventListener: () => {}, removeEventListener: () => {} }
+    vi.stubGlobal('matchMedia', vi.fn((query: string) => (query === '(max-width: 767px)' ? phone : other)))
+    const resize = async (narrow: boolean) => { phone.matches = narrow; listeners.forEach((listener) => listener()); await flushPromises() }
+    const wrapper = mount(CronView, { global: { plugins: [ElementPlus, i18n] } })
+    await flushPromises()
+    const pinned = () => wrapper.findAllComponents({ name: 'ElTableColumn' }).filter((c) => c.props('label') === i18n.global.t('common.actions')).map((c) => c.props('fixed'))
+    expect(pinned()).toEqual([false])
+    await resize(false)
+    expect(pinned()).toEqual(['right'])
+    await resize(true)
+    expect(pinned()).toEqual([false])
     wrapper.unmount()
   })
 
