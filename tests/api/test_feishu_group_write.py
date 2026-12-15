@@ -887,7 +887,9 @@ def test_group_rules_cover_writing():
 def test_guidance_never_tells_users_to_send_the_connect_phrase():
     for scheduled in (False, True):
         rules, _ = feishu_guidance(
-            SimpleNamespace(status="connected", token_enc=b"x", authorization_level="all"),
+            SimpleNamespace(
+                status="connected", token_enc=b"x", authorization_level="all", message_range="all"
+            ),
             "https://example.com",
             scheduled=scheduled,
         )

@@ -179,10 +179,10 @@ RANGE_ERRORS: dict[str, tuple[int, str]] = {
 
 
 class RangeIn(BaseModel):
-    """授权的消息范围：全部会话、只群聊、只单聊。"""
+    """授权的消息范围：全部会话、只群聊、只单聊、不读消息。"""
 
     model_config = ConfigDict(extra="forbid")
-    message_range: Literal["all", "group", "p2p"]
+    message_range: Literal["all", "group", "p2p", "none"]
 
 
 class PauseIn(BaseModel):

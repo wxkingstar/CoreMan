@@ -236,7 +236,7 @@ export type AssistantPrefsPatch = Partial<Pick<AssistantPrefs,
   'timezone' | 'always_on' | 'work_start' | 'work_end' | 'workdays' | 'focus_chats' | 'chat_scope' | 'ignored_chats' | 'managed_chats'
   | 'digest_times' | 'quiet_enabled' | 'quiet_start' | 'quiet_end' | 'daily_turn_budget'>>
 
-export type MessageRange = 'all' | 'group' | 'p2p'
+export type MessageRange = 'all' | 'group' | 'p2p' | 'none'
 
 /** 挑托管范围用的一个会话：编号、名字（单聊是对方的名字，可能为空）与类型。 */
 export interface ChatChoice { chat_id: string; name: string; kind: 'p2p' | 'group' }

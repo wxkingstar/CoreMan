@@ -71,7 +71,13 @@ async def _gap(cipher: Cipher, bot: Any, row: FeishuPersonalGrant) -> str | None
     """档位够的授权，按这一档还到不了哪些接口：user=应用开了本人没授予，app=应用没开，None=不差。"""
     _, secret = policy.app_credentials(cipher, bot)
     available = await permissions.app_user_scopes(row.app_id, secret, http=service._http)
-    allowed = set(permissions.select_scopes(row.authorization_level, available))
+    # 本人选的消息范围之外的权限不算缺口：没授权消息的人，消息类接口够不着是他自己选的。
+    allowed = set(
+        permissions.narrow(
+            permissions.select_scopes(row.authorization_level, available),
+            row.message_range or "all",
+        )
+    )
     granted = frozenset(row.requested_scopes or []) & frozenset(row.scopes or [])
     app_lacks = False
     for endpoint in endpoints.ENDPOINTS.values():
@@ -205,6 +211,12 @@ async def request(
     )
     assert row is not None
     connected = row.status == "connected" and bool(row.token_enc)
+    if need == "read_messages" and row.message_range == permissions.NO_MESSAGES:
+        # 个人助理的所有者选了不授权消息：这不是权限不够，不发授权卡片。
+        return {
+            "status": "messages_not_authorized",
+            "hint": "所有者没有授权消息。请他在私聊里发「授权范围」开启，不要重试。",
+        }
     if satisfied(row, need) and _reaches(row, keys):
         if keys:
             return {"status": "already_connected"}

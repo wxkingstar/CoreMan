@@ -410,7 +410,9 @@ async def test_authorize_arguments_are_validated(client, app, db_session):
 
 
 def test_guidance_names_the_tool_and_is_stable_across_states():
-    connected = SimpleNamespace(status="connected", token_enc=b"x", authorization_level="all")
+    connected = SimpleNamespace(
+        status="connected", token_enc=b"x", authorization_level="all", message_range="all"
+    )
     pending = SimpleNamespace(
         status="pending",
         token_enc=None,

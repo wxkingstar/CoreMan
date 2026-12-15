@@ -188,6 +188,22 @@ describe('settings section', () => {
     wrapper.unmount()
   })
 
+  it('offers a range without messages, and turning messages on from it', async () => {
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    vi.mocked(myAssistant.settings).mockResolvedValue({ ...prefs, authorization: { message_range: 'none', status: 'connected', enforced: true } })
+    vi.mocked(myAssistant.changeMessageRange).mockReset().mockResolvedValue({ authorization_url: 'https://accounts.feishu.cn/y', message_range: 'all' })
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.findAll('.el-radio').length).toBeGreaterThanOrEqual(4)
+    expect((wrapper.vm as unknown as { range: string }).range).toBe('none')
+    expect(wrapper.find('[data-test="change-range"]').exists()).toBe(false)
+    ;(wrapper.vm as unknown as { range: string }).range = 'all'
+    await flushPromises()
+    await wrapper.get('[data-test="change-range"]').trigger('click'); await flushPromises()
+    expect(myAssistant.changeMessageRange).toHaveBeenCalledWith('all')
+    vi.mocked(myAssistant.settings).mockResolvedValue(prefs)
+    wrapper.unmount()
+  })
+
   it('warns when Feishu still grants the other kind of chat', async () => {
     vi.mocked(myAssistant.settings).mockResolvedValue({ ...prefs, authorization: { message_range: 'group', status: 'connected', enforced: false } })
     const wrapper = render(); await flushPromises()

@@ -13,6 +13,9 @@
 
 平台写的行只有计数、编号、工具名与状态；内容由子任务用自己的工具读。子任务没有审批工具，所以
 窗口里被拒与已执行的审批单由平台把摘要与拒绝原因写进交代，放在引用行里。
+
+所有者没授权消息时，编译那一轮不带任何飞书工具（`offline`）：他对助理的预期是「交代了才去读
+我的飞书」，而编译是平台自己派的、没有人交代，只给它知识库与待跟进这些平台自己库里的工具。
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ from coreman.core.assistants import (
     sealed,
 )
 from coreman.core.assistants import settings as assistant_settings
+from coreman.core.assistants.kinds import SUBTASK_KIND
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import (
     AssistantApproval,
@@ -43,7 +47,10 @@ from coreman.core.db.models import (
     AssistantSettings,
     Bot,
     ChatLog,
+    FeishuPersonalGrant,
+    Task,
 )
+from coreman.core.feishu_personal.permissions import NO_MESSAGES
 from coreman.core.logging import get_logger
 from coreman.core.timeutils import aware_utc
 
@@ -387,6 +394,24 @@ async def _compile(
         log.info("assistant_compile_skipped", bot_id=str(bot.id), code=exc.code)
         return "budget" if exc.code == "daily_budget_exhausted" else "refused"
     return "queued"
+
+
+async def offline(
+    session: AsyncSession, bot: Bot, task: Task, grant: FeishuPersonalGrant | None
+) -> bool:
+    """这一轮是不是不带飞书工具的每日整理：所有者没授权消息，且这一轮是平台派的子任务。
+
+    目前平台派的子任务只有下班编译（见 `settle`）。助理自己派的子任务源自所有者交代的事，
+    照常带读类个人工具。
+    """
+    if grant is None or grant.message_range != NO_MESSAGES or task.kind != SUBTASK_KIND:
+        return False
+    origin = await session.scalar(
+        select(AssistantJob.origin).where(
+            AssistantJob.bot_id == bot.id, AssistantJob.session_key == task.session_key
+        )
+    )
+    return origin == "system"
 
 
 async def settle(session: AsyncSession, row: AssistantJob) -> bool:

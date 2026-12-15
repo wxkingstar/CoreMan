@@ -49,7 +49,9 @@ SYSTEMS: list[Any] = [
     )
     for delivery in ("env", "proxy")
 ]
-GRANT: Any = SimpleNamespace(status="connected", token_enc=b"x", authorization_level="all")
+GRANT: Any = SimpleNamespace(
+    status="connected", token_enc=b"x", authorization_level="all", message_range="all"
+)
 BINDING: Any = SimpleNamespace(authorization_level="readonly", capabilities={})
 
 

@@ -299,11 +299,23 @@ async def _scopes_for_level(row: FeishuPersonalGrant, secret: str, level: str) -
 
 
 async def begin_in_flow(
-    session: AsyncSession, cipher: Cipher, scope: Scope, level: str
+    session: AsyncSession,
+    cipher: Cipher,
+    scope: Scope,
+    level: str,
+    *,
+    message_range: str | None = None,
 ) -> dict[str, Any]:
-    """用到时发起授权：不选档位。已有未过期的授权流程就复用，旧令牌在这里才作废。"""
+    """用到时发起授权：不选档位。已有未过期的授权流程就复用，旧令牌在这里才作废。
+
+    `message_range` 只有个人助理开通时给（本人在开通卡片上选的）；不给就沿用这一行现有的。
+    """
+    if message_range is not None and message_range not in permissions.MESSAGE_RANGES:
+        raise PersonalError("invalid_message_range")
     row, secret = await _row(session, cipher, scope)
     await _require_live(session, scope)
+    if message_range is not None:
+        row.message_range = message_range
     if (
         row.status == "pending"
         and row.pending_enc
@@ -523,6 +535,9 @@ def _granted(row: FeishuPersonalGrant) -> set[str]:
 
 
 def _check(row: FeishuPersonalGrant, endpoint: endpoints.Endpoint) -> None:
+    if row.message_range == permissions.NO_MESSAGES and endpoint.path.startswith("/im/"):
+        # 没授权消息：消息与群的接口一律不调，不管飞书实际发下来了什么权限。
+        raise PersonalError("outside_selected_authorization")
     reason = endpoints.denied(endpoint, row.authorization_level, _granted(row))
     if reason is not None:
         raise PersonalError(reason)
