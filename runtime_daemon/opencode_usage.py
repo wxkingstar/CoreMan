@@ -10,7 +10,7 @@ Go 订阅。rolling 是 5 小时窗口，weekly 是每周（周一 00:00 UTC 重
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 
 import httpx
 
@@ -70,7 +70,7 @@ def usage_windows(usage: dict) -> dict:
         try:
             moment = datetime.fromisoformat(str(window.get("resetsAt")).replace("Z", "+00:00"))
             if moment.tzinfo is not None:
-                resets_at = moment.astimezone(UTC).isoformat()
+                resets_at = moment.astimezone(timezone.utc).isoformat()  # noqa: UP017 3.10
         except ValueError:
             pass
         out[name] = {
