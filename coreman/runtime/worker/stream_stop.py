@@ -43,7 +43,7 @@ async def handle(
     ):
         ctx.log.info("stream_stop_ignored", target_task_id=target_id)
         return "ignored"
-    if not clicker or str(target.payload.get("platform_user_id") or "") != clicker:
+    if not stream_stop.asked_by(target, clicker):
         return "not_requester"
     if target.status not in tasks.OPEN or target.cancel_requested_at is not None:
         return "late"

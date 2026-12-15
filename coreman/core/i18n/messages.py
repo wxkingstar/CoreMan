@@ -39,6 +39,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "new_session_hint": "之前的对话不再作为上下文",
         "stopped": "⏹ 已停止当前任务。",
         "nothing_running": "没有正在运行的任务。",
+        "stopped_own": "⏹ 已停止你交代的任务。群里其他人交代的任务不受影响，还在继续。",
+        "nothing_running_own": (
+            "你没有正在执行的任务，这次没有停下任何任务。"
+            "群里其他人交代的任务还在继续，要停下请交代的人自己发「停止」。"
+        ),
         "task_stopped_suffix": "\n\n⏹ 任务已被用户停止。",
         "superseded_suffix": "\n\n⏹ 已收到新消息，上一个任务自动停止。",
         "session_busy": "⚠️ 上一轮任务迟迟未能停止，这条消息暂时无法处理，请稍后重新发送。",
@@ -482,6 +487,15 @@ MESSAGES: dict[str, dict[str, str]] = {
         "new_session_divider": "新しい会話",
         "new_session_hint": "これまでの会話は文脈として使われません",
         "nothing_running": "実行中のタスクはありません。",
+        "stopped_own": (
+            "⏹ あなたが依頼したタスクを停止しました。"
+            "グループの他の人が依頼したタスクには影響せず、そのまま続行します。"
+        ),
+        "nothing_running_own": (
+            "あなたが依頼した実行中のタスクはないため、何も停止していません。"
+            "グループの他の人が依頼したタスクは続行中です。"
+            "止めるには、依頼した本人が「停止」と送信してください。"
+        ),
         "task_stopped_suffix": "\n\n⏹ タスクはユーザーによって停止されました。",
         "superseded_suffix": "\n\n⏹ 新しいメッセージを受信したため、前のタスクは自動停止しました。",
         "help": HELP_JA,
