@@ -323,8 +323,17 @@ export interface ChatLogByBot {
   /** 后端口径：`status IN (error, timeout, failed)` 的合计，不是只数 error。 */
   success: number; error: number; avg_latency_ms: number | null
 }
+export interface ChatLogPage extends Page<ChatLogOut> {
+  /**
+   * 按关键词搜索又没给时间范围时，接口只查最近这么多天；没套这个默认范围（没带关键词，或明确给了
+   * 起止时间、全部时间）时是 null。页面按它如实显示，不自己推算。升级前的接口没有这个字段。
+   */
+  keyword_window_days?: number | null
+}
 export interface ChatLogStats {
   total: number
+  /** 同 `ChatLogPage.keyword_window_days`：统计与列表套的是同一个默认时间范围。 */
+  keyword_window_days?: number | null
   /** 只含出现过的状态。 */
   by_status: Record<string, number>
   avg_latency_ms: number | null

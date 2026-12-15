@@ -1,7 +1,7 @@
 import { call, http } from '@/api/client'
 import type {
   AllowedUserOut, AnnouncementIn, AnnouncementOut, AuditLogOut, BotActiveTaskOut, BotIn, BotMemberOut, BotOut, BotPatch, CatalogIn, CatalogOut, CatalogPatch, CatalogReplaceIn, CatalogReplacePlan,
-  ChatLogOut, ChatLogStats, DeptNode, DrainIn, FeishuQr, Page, PlatformAppIn, PlatformAppOut, ProbeResult, Providers,
+  ChatLogOut, ChatLogPage, ChatLogStats, DeptNode, DrainIn, FeishuQr, Page, PlatformAppIn, PlatformAppOut, ProbeResult, Providers,
   RelayModels, RelayOut, RepoGateIn, RepoGateOut, RuleIn, RuntimeInstance, RuntimeLease, RuntimeOutboxItem, RuntimeQueue,
   RuntimeTask, SettingsDefaults, SettingsOut, SettingsPatch, SwitchJobOut, SwitchRelayIn, SwitchRelayOut, SyncRun, TeamIn,
   TeamOut, UserOut, UserPatch, WecomQr,
@@ -98,7 +98,7 @@ export const announcements = {
 }
 export const auditLogs = { list: (params: Query) => call<Page<AuditLogOut>>(http.get('/api/admin/audit-logs', { params })) }
 export const chatLogs = {
-  list: (params: Query) => call<Page<ChatLogOut>>(http.get('/api/admin/chat-logs', { params })),
+  list: (params: Query) => call<ChatLogPage>(http.get('/api/admin/chat-logs', { params })),
   get: (id: number) => call<ChatLogOut>(http.get(`/api/admin/chat-logs/${id}`)),
   stats: (params: Query) => call<ChatLogStats>(http.get('/api/admin/chat-logs/stats', { params })),
 }

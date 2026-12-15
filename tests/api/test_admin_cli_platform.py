@@ -6,7 +6,7 @@ import asyncio
 import base64
 import io
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from sqlalchemy import select
@@ -441,6 +441,55 @@ async def test_audit_stats_chats_and_tasks(cli, db_session):
     assert code == 0 and "已分派" in out and "按模板整理" in out
     code, _, err = await cli("tasks", "show", "T-0", "--as", "bob")
     assert code == 1 and "不存在" in err
+
+
+async def test_chats_keyword_search_says_when_it_only_covered_recent_days(cli, db_session):
+    """按关键词搜索被接口限在最近 30 天时，命令要说出来并给出放宽的办法，不能让人以为查过了全部。"""
+    bot, _, _ = await seed_bot(db_session)
+    await add_user(db_session, "ops", "platform_admin")
+    db_session.add(
+        ChatLog(
+            bot_id=bot.id,
+            bot_key=bot.bot_key,
+            platform="wecom",
+            user_login="alice",
+            chat_type="group",
+            chat_id="g1",
+            session_key="g1",
+            message_type="text",
+            message_content="去年的盘点表",
+            response_content="已整理",
+            status="success",
+            latency_ms=800,
+            request_at=datetime.now(UTC) - timedelta(days=45),
+        )
+    )
+    await db_session.commit()
+
+    code, out, err = await cli("chats", "list", "--keyword", "盘点表", "--as", "ops")
+    assert code == 0, err
+    assert "去年的盘点表" not in out and "没有符合条件" in out
+    assert "最近 30 天" in out and "--all-time" in out and "--since" in out
+    code, out, err = await cli("chats", "stats", "--keyword", "盘点表", "--as", "ops")
+    assert code == 0, err
+    assert "最近 30 天" in out and "--all-time" in out
+
+    # 明确放宽后查得到，也不再提示。
+    for widened in (["--all-time"], ["--since", "2000-01-01T00:00:00Z"]):
+        code, out, err = await cli("chats", "list", "--keyword", "盘点表", *widened, "--as", "ops")
+        assert code == 0 and "去年的盘点表" in out and "最近 30 天" not in out, err
+    code, out, err = await cli("chats", "stats", "--keyword", "盘点表", "--all-time", "--as", "ops")
+    assert code == 0 and "800" in out and "最近 30 天" not in out, err
+
+    # --json 的标准输出只有数据，说明走标准错误，脚本解析不受影响。
+    code, out, err = await cli("chats", "list", "--keyword", "盘点表", "--json", "--as", "ops")
+    assert code == 0 and json.loads(out) == [] and "最近 30 天" in err
+    code, out, err = await cli("chats", "stats", "--keyword", "盘点表", "--json", "--as", "ops")
+    assert code == 0 and json.loads(out)["total"] == 0 and "最近 30 天" in err
+
+    # 不带关键词的浏览不受默认范围约束，也没有提示。
+    code, out, err = await cli("chats", "list", "--as", "ops")
+    assert code == 0 and "去年的盘点表" in out and "最近 30 天" not in out + err
 
 
 async def test_skill_create_sources_exports_and_local_install(cli, db_session, tmp_path):

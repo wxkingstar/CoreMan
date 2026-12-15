@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request
@@ -25,7 +25,7 @@ from coreman.core.assistants import access_log, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND
 from coreman.core.db.models import Bot, BotMember, BusinessTokenIssue, ChatLog, CronRun, User
 from coreman.core.richtext.degrade import readable
-from coreman.core.timeutils import aware_utc
+from coreman.core.timeutils import aware_utc, utcnow
 
 router = APIRouter(
     prefix="/api/admin/chat-logs", tags=["chat-logs"], dependencies=[Depends(verify_csrf)]
@@ -34,6 +34,10 @@ PREVIEW_CHARS = 200
 TOP_BOTS = 50
 # 「出错了」这一列把三种失败态算在一起：只数 status='error' 会让全是超时的 bot 看着很健康。
 FAILURE_STATUSES = ("error", "timeout", "failed")
+# 按正文搜索是前后通配的模糊匹配，用不上索引，而对话记录永久保留：不限时间就是扫全表，
+# 记录越多越慢。没给时间范围的正文搜索只查最近这么多天；要查更早的，由调用方给出起止时间
+# 或 all_time。应答里的 keyword_window_days 写明这次有没有套上它，界面与命令行据此如实告知。
+KEYWORD_WINDOW_DAYS = 30
 # 内容对查看者收起时置空的键（列表的摘要与详情的全文）。
 WITHHELD_KEYS = (
     "message_preview",
@@ -124,6 +128,18 @@ def _window(
     if until is not None:
         conds.append(ChatLog.request_at <= aware_utc(until))
     return conds
+
+
+def _keyword_window(
+    keyword: str | None, since: datetime | None, until: datetime | None, all_time: bool
+) -> tuple[datetime | None, int | None]:
+    """正文搜索的默认时间范围：返回（实际起始时间，套上的天数）；没套默认范围时天数是 None。
+
+    起止时间给了任何一头、或明确要查全部时间，都算调用方自己选了范围，按它选的来。
+    """
+    if not keyword or since is not None or until is not None or all_time:
+        return since, None
+    return utcnow() - timedelta(days=KEYWORD_WINDOW_DAYS), KEYWORD_WINDOW_DAYS
 
 
 def _filters(
@@ -246,6 +262,7 @@ async def list_chat_logs(
     since: datetime | None = None,
     until: datetime | None = None,
     keyword: str | None = Query(default=None, max_length=200),
+    all_time: bool = False,
     token_id: str | None = Query(default=None, max_length=256),
     actor: User = Depends(current_user),
     params: PageParams = Depends(),
@@ -254,6 +271,7 @@ async def list_chat_logs(
     ids = await accessible_bot_ids(session, actor)
     token = via_bot_token(request)
     cli = via_cli(request)
+    since, window_days = _keyword_window(keyword, since, until, all_time)
     conds = _scope(ids, actor, bot_token=token) + _window(bot_id, since, until)
     conds += _filters(user, status, chat_type, keyword, token_id)
     conds += _searchable(keyword, actor, cli=cli)
@@ -267,6 +285,7 @@ async def list_chat_logs(
     names = await bot_names(session, (r.bot_id for r in rows))
     data = {
         **page,
+        "keyword_window_days": window_days,
         "items": [
             chat_log_out(
                 r,
@@ -298,6 +317,7 @@ async def chat_log_stats(
     status: str | None = None,
     chat_type: str | None = None,
     keyword: str | None = Query(default=None, max_length=200),
+    all_time: bool = False,
     token_id: str | None = Query(default=None, max_length=256),
     since: datetime | None = None,
     until: datetime | None = None,
@@ -306,6 +326,8 @@ async def chat_log_stats(
 ) -> dict[str, Any]:
     """概览：总量、按状态、平均时延、token 合计、按 bot 前 50（同样受可见性过滤）。"""
     ids = await accessible_bot_ids(session, actor)
+    # 与列表同一个默认时间范围：同样的筛选条件，两边数出来的必须是同一批记录。
+    since, window_days = _keyword_window(keyword, since, until, all_time)
     conds = _scope(ids, actor, bot_token=via_bot_token(request)) + _window(bot_id, since, until)
     # 与列表同一口径：按正文筛选的统计不含看不到内容的调度记录。
     conds += _filters(user, status, chat_type, keyword, token_id)
@@ -354,6 +376,7 @@ async def chat_log_stats(
         "code": 0,
         "data": {
             "total": int(totals[0]),
+            "keyword_window_days": window_days,
             "by_status": {str(s): int(n) for s, n in by_status},
             "avg_latency_ms": _avg_ms(totals[1]),
             "tokens": {
