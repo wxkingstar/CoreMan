@@ -16,19 +16,19 @@ import contextlib
 import functools
 import time
 from collections.abc import Callable, Mapping
-from typing import Any, Protocol
+from typing import Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman import __version__
 from coreman.core.assistants import sealed
-from coreman.core.bus import instances, outbox, streams, tasks
+from coreman.core.bus import instances, streams, tasks
 from coreman.core.bus.notify import RUNTIME_CALL_CHANNEL, Listener, asyncpg_dsn
 from coreman.core.chat import chat_logs
 from coreman.core.chat.chat_logs import ChatLogWriter
 from coreman.core.chat.openuserid import OpenUseridResolver
 from coreman.core.config import get_settings
-from coreman.core.db.models import Bot, InboundEvent, RelayServer, Task
+from coreman.core.db.models import RelayServer, Task
 from coreman.core.db.session import make_engine, make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import RelayClient
@@ -38,12 +38,11 @@ from coreman.core.settings_store import SettingsStore
 from coreman.core.wecom.media import MediaFetcher
 from coreman.runtime.base import HEALTH_PORTS, Service
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.replies import tell_asker
 
 LANES = ("normal", "fast")
 # 不占槽位的任务：后台阶段的观察任务只是挂着一条流，一挂就是几小时，算进槽位会把对话挤掉。
 UNSLOTTED = frozenset({"background_watch"})
-# 一个人发来消息或点了卡片直接排出的任务：这几种有人在等回应。
-ASKED_KINDS = frozenset({"chat", "command", "card_action", "choice_submit"})
 CHANNELS = ("tasks_queued", "task_cancel", "config_changed")
 
 
@@ -366,35 +365,10 @@ class WorkerService(Service):
     async def _tell_crashed(self, session: AsyncSession, ctx: TaskContext, task: Task) -> None:
         """处理器在开流之前就崩了：主动回一句，别让发消息的人一直等一条不会来的回复。
 
-        只告诉确实在等的人：本人发来的消息或点击直接排出的任务。平台安排的轮次（旁听、调度、
-        告警、业务系统发起，载荷里带 `origin`）和没有入站事件的任务没有人在等这一句，不出声。
+        只告诉确实在等的人（见 `tell_asker`）。
         """
-        if (
-            task.kind not in ASKED_KINDS
-            or task.inbound_event_id is None
-            or (task.payload or {}).get("origin")
-        ):
-            return
-        event = await session.get(InboundEvent, task.inbound_event_id)
-        bot = await session.get(Bot, task.bot_id)
-        if event is None or bot is None or not event.chat_id:
-            return
-        text = msg("task_crashed", ctx.locale, task_id=task.id)
-        target: dict[str, Any] = {"chat_id": event.chat_id}
-        payload: dict[str, Any] = {"markdown": text}
-        message_id = (event.reply_context or {}).get("message_id")
-        if bot.platform == "feishu" and message_id:
-            # 飞书引用回复读的是 text，不读 markdown。
-            target["message_id"] = message_id
-            payload = {"text": text, "_reply": True}
-        await outbox.add(
-            session,
-            bot_id=bot.id,
-            platform=bot.platform,
-            kind="send",
-            dedupe_key=f"{task.id}:send:crashed",
-            target=target,
-            payload=payload,
+        await tell_asker(
+            session, task, reason="crashed", text=msg("task_crashed", ctx.locale, task_id=task.id)
         )
 
     # ---- 心跳 / 取消 / 配置 ------------------------------------------------

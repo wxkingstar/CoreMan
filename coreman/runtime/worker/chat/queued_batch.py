@@ -20,13 +20,15 @@ from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat import busy_choice
 from coreman.core.cloud_proxy import confirm as cloud_confirm
-from coreman.core.db.models import InboundEvent, Task
+from coreman.core.db.models import Bot, InboundEvent, OutboxItem, Task
 from coreman.core.feishu_docs import resume
+from coreman.core.i18n.messages import msg
 from coreman.core.systems_catalog import confirm as systems_confirm
 from coreman.runtime.worker import assistant_board, assistant_shift, assistant_stop
 from coreman.runtime.worker.chat.inbound import joined_text, strip_mention
 from coreman.runtime.worker.chat.models import Intake
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.replies import tell_asker
 
 MERGED = "merged"
 # 额度中断后的续跑任务（`chat/capacity.py`）：载荷里记这是第几次续跑。续跑单独成一轮，
@@ -203,3 +205,53 @@ async def hold_if_stale(
     )
     ctx.log.info("stale_batch_held", messages=len(entries), waited_seconds=int(waited))
     return True
+
+
+async def tell_expired(session: AsyncSession, ctx: TaskContext) -> None:
+    """等确认的消息到期作废：告诉发消息的人一句，问过这条消息的卡换成「已经取消」。
+
+    换上的和到期之后再去点它时回的是同一张（没有按钮，只留结果）。企微的卡只能在点击的回调里
+    改，到期时不动。
+    """
+    task = ctx.task
+    await tell_asker(
+        session, task, reason="stale_expired", text=msg("busy_stale_expired", ctx.locale)
+    )
+    bot = await session.get(Bot, task.bot_id)
+    if bot is None or bot.platform != "feishu":
+        return
+    card_id = busy_choice.card_task_id(task.id)
+    sent = await session.execute(
+        select(
+            OutboxItem.id,
+            OutboxItem.target["chat_id"].astext,
+            OutboxItem.payload["_feishu_message_id"].astext,
+        )
+        .where(
+            OutboxItem.bot_id == bot.id,
+            OutboxItem.kind == "send",
+            OutboxItem.status == "sent",
+            OutboxItem.payload["card"]["task_id"].astext == card_id,
+        )
+        .order_by(OutboxItem.id)
+    )
+    for item_id, chat_id, message_id in sent.all():
+        if not message_id:
+            continue
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform=bot.platform,
+            kind="card_update",
+            dedupe_key=f"task:{task.id}:stale_expired:{item_id}",
+            target={"message_id": message_id, "chat_id": chat_id, "task_id": card_id},
+            payload={
+                "card": busy_choice.result_card(
+                    bot.platform,
+                    card_id,
+                    title=msg("busy_gone_title", ctx.locale),
+                    desc=msg("busy_gone_desc", ctx.locale),
+                    locale=ctx.locale,
+                )
+            },
+        )
