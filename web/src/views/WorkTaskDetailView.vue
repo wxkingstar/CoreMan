@@ -132,13 +132,16 @@ async function loadOlder(): Promise<void> {
   }
 }
 
-async function act(run: () => Promise<WorkTaskDetail>, done?: string): Promise<void> {
+/** 返回成没成：失败时调用方要留着已经填的内容，不能清空输入、关掉表单。 */
+async function act(run: () => Promise<WorkTaskDetail>, done?: string): Promise<boolean> {
   busy.value = true
   try {
     detail.value = await run()
     if (done) ElMessage.success(done)
+    return true
   } catch (e) {
     ElMessage.error(errorMessage(e))
+    return false
   } finally {
     busy.value = false
   }
@@ -168,7 +171,7 @@ async function submitAssign(): Promise<void> {
   if (!d || !assignee.value) return
   const target = assignee.value
   const start = target.type === 'bot' && assignStart.value
-  await act(() => workTasks.assign(d.code, { assignee: target, note: assignNote.value.trim(), start }))
+  if (!(await act(() => workTasks.assign(d.code, { assignee: target, note: assignNote.value.trim(), start })))) return
   if (detail.value?.start_error) {
     ElMessage.warning({ message: t('workTasks.startFailed', { reason: detail.value.start_error }), duration: 8000 })
   }
@@ -220,10 +223,9 @@ function answered(answeredCode: string, next: WorkTaskDetail): void {
 }
 async function comment(): Promise<void> {
   const d = detail.value
-  if (!d || !commentText.value.trim()) return
+  if (!d || busy.value || !commentText.value.trim()) return
   const value = commentText.value.trim()
-  await act(() => workTasks.comment(d.code, value))
-  commentText.value = ''
+  if (await act(() => workTasks.comment(d.code, value))) commentText.value = ''
 }
 
 const mine = computed(() => !!detail.value && detail.value.assignee?.type === 'human' && detail.value.assignee.id === auth.user?.id)
@@ -567,7 +569,7 @@ function commentKey(e: KeyboardEvent): void {
               @keydown.enter="commentKey"
             />
             <el-button
-              :disabled="!commentText.trim()"
+              :disabled="busy || !commentText.trim()"
               data-test="comment-submit"
               @click="comment"
             >
