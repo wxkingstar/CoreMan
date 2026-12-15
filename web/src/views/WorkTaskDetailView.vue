@@ -40,6 +40,16 @@ const assignee = ref<AssigneeIn | null>(null)
 const assignNote = ref('')
 // 交给 AI 员工时默认马上开工。
 const assignStart = ref(true)
+// 交付、取消、重开都要先写一句话：和指派一样在按钮下面出一个框，提交失败时框和写的内容都留着，可以直接再点。
+type NoteAction = 'complete' | 'cancel' | 'reopen'
+const NOTE_PROMPTS: Record<NoteAction, string> = {
+  complete: 'workTasks.deliverPrompt', cancel: 'workTasks.cancelPrompt', reopen: 'workTasks.reopenPrompt',
+}
+const noting = ref<NoteAction | null>(null)
+const noteText = ref('')
+const noteInput = ref<{ focus: () => void } | null>(null)
+/** 交付说明和取消理由必填，重开的理由可以不写。 */
+const noteMissing = computed(() => noting.value !== 'reopen' && !noteText.value.trim())
 const commentText = ref('')
 const allEvents = ref(false)
 const agentOpen = ref<string[]>([])
@@ -71,6 +81,7 @@ watch([code, plain], () => {
   detail.value = null
   text.value = ''
   assigning.value = null
+  noting.value = null
   const saved = memory.recall()
   allEvents.value = saved?.allEvents ?? false
   agentOpen.value = saved?.agentOpen ?? []
@@ -147,19 +158,8 @@ async function act(run: () => Promise<WorkTaskDetail>, done?: string): Promise<b
   }
 }
 
-async function prompt(title: string, required = true): Promise<string | null> {
-  try {
-    const { value } = await ElMessageBox.prompt(title, {
-      inputType: 'textarea',
-      inputValidator: (v: string) => !required || !!v?.trim() || t('workTasks.reasonRequired'),
-    })
-    return (value ?? '').trim()
-  } catch {
-    return null
-  }
-}
-
 function startAssign(kind: 'any' | 'bot'): void {
+  noting.value = null
   assignee.value = null
   assignNote.value = ''
   assignStart.value = true
@@ -198,23 +198,27 @@ async function confirmRunning(d: WorkTaskDetail): Promise<boolean> {
   }
 }
 
+function startNote(action: NoteAction): void {
+  // 框已经开着时再点同一个按钮，不清掉写了一半的内容。
+  if (noting.value === action) return
+  assigning.value = null
+  noteText.value = ''
+  noting.value = action
+  void nextTick(() => noteInput.value?.focus())
+}
 async function complete(): Promise<void> {
   const d = detail.value
-  if (!d || !(await confirmRunning(d))) return
-  const value = await prompt(t('workTasks.deliverPrompt'))
-  if (value !== null) await act(() => workTasks.complete(d.code, value))
+  if (d && (await confirmRunning(d))) startNote('complete')
 }
 async function cancelTask(): Promise<void> {
   const d = detail.value
-  if (!d || !(await confirmRunning(d))) return
-  const value = await prompt(t('workTasks.cancelPrompt'))
-  if (value !== null) await act(() => workTasks.cancel(d.code, value))
+  if (d && (await confirmRunning(d))) startNote('cancel')
 }
-async function reopen(): Promise<void> {
-  const d = detail.value
-  if (!d) return
-  const value = await prompt(t('workTasks.reopenPrompt'), false)
-  if (value !== null) await act(() => workTasks.reopen(d.code, value))
+async function submitNote(): Promise<void> {
+  const d = detail.value, action = noting.value
+  if (!d || !action || busy.value || noteMissing.value) return
+  const value = noteText.value.trim()
+  if (await act(() => workTasks[action](d.code, value))) noting.value = null
 }
 /** 答的是这件事自己的问题就直接换成返回的详情；答的是下面某一步的问题，重新取这一页。 */
 function answered(answeredCode: string, next: WorkTaskDetail): void {
@@ -450,6 +454,7 @@ function commentKey(e: KeyboardEvent): void {
               <el-button
                 v-if="!closed && detail.can_manage && !detail.mirror"
                 size="small"
+                data-test="cancel-task"
                 @click="cancelTask"
               >
                 {{ t('workTasks.cancel') }}
@@ -457,7 +462,8 @@ function commentKey(e: KeyboardEvent): void {
               <el-button
                 v-if="['done', 'cancelled'].includes(detail.status) && detail.can_manage"
                 size="small"
-                @click="reopen"
+                data-test="reopen"
+                @click="startNote('reopen')"
               >
                 {{ t('workTasks.reopen') }}
               </el-button>
@@ -507,6 +513,37 @@ function commentKey(e: KeyboardEvent): void {
                   :disabled="!assignee"
                   data-test="assign-submit"
                   @click="submitAssign"
+                >
+                  {{ t('workTasks.confirmAssign') }}
+                </el-button>
+              </div>
+            </div>
+            <div
+              v-if="noting"
+              class="assign-box"
+              data-test="note-box"
+            >
+              <div>{{ t(NOTE_PROMPTS[noting]) }}</div>
+              <el-input
+                ref="noteInput"
+                v-model="noteText"
+                type="textarea"
+                :autosize="{ minRows: 2, maxRows: 8 }"
+                :aria-label="t(NOTE_PROMPTS[noting])"
+              />
+              <div class="assign-actions">
+                <el-button
+                  size="small"
+                  @click="noting = null"
+                >
+                  {{ t('common.cancel') }}
+                </el-button>
+                <el-button
+                  size="small"
+                  type="primary"
+                  :disabled="busy || noteMissing"
+                  data-test="note-submit"
+                  @click="submitNote"
                 >
                   {{ t('workTasks.confirmAssign') }}
                 </el-button>

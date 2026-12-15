@@ -66,7 +66,8 @@ function teamOptionsFor(): TeamOut[] {
   return teamList.value
 }
 
-async function patch(u: UserOut, body: UserPatch) {
+/** 返回成没成：失败时编辑抽屉要留着已经填的内容，不能关。 */
+async function patch(u: UserOut, body: UserPatch): Promise<boolean> {
   try {
     const updated = await usersApi.patch(u.id, body)
     // 回显按操作者角色裁剪：没下发的字段保持原值，不能当成空值写回。
@@ -74,9 +75,11 @@ async function patch(u: UserOut, body: UserPatch) {
       if (value !== undefined) (u as unknown as Record<string, unknown>)[key] = value
     }
     ElMessage.success(t('common.saved'))
+    return true
   } catch (e) {
     ElMessage.error(errorMessage(e))
     await paged.load()
+    return false
   }
 }
 
@@ -113,8 +116,9 @@ async function saveEdit() {
   }
   savingEdit.value = true
   try {
-    await patch(u, body)
-    editing.visible = false
+    if (await patch(u, body)) editing.visible = false
+    // 失败时列表已经重新取过：抽屉改指向新取回的这一行，再点保存改到的才是列表里现在这一行。
+    else editing.user = paged.items.value.find((x) => x.id === u.id) ?? u
   } finally {
     savingEdit.value = false
   }

@@ -70,6 +70,10 @@ vi.mock('@/api/workTasks', () => ({
     answer: vi.fn().mockResolvedValue({ ...asked, ask: null, status: 'in_progress' }),
     start: vi.fn(),
     comment: vi.fn(),
+    assign: vi.fn(),
+    complete: vi.fn(),
+    cancel: vi.fn(),
+    reopen: vi.fn(),
     create: vi.fn(),
     stats: vi.fn().mockResolvedValue({
       days: 30, handoffs_per_task: 1.5, agent_first_pass_rate: 0.8, agent_reviewed: 5,
@@ -85,6 +89,7 @@ vi.mock('@/api/workTasks', () => ({
 import { workTasks } from '@/api/workTasks'
 import { installPageMemory } from '@/composables/usePageMemory'
 import { i18n } from '@/i18n'
+import { useAuthStore } from '@/stores/auth'
 import WorkTaskCreateDialog from '@/components/workTasks/WorkTaskCreateDialog.vue'
 import WorkTaskDetailView from '@/views/WorkTaskDetailView.vue'
 import WorkTasksView from '@/views/WorkTasksView.vue'
@@ -642,6 +647,91 @@ describe('WorkTasksView', () => {
     finish(base)
     await flushPromises()
     expect((input.element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('keeps the assign form and its handoff note when assigning fails', async () => {
+    vi.mocked(workTasks.assign).mockRejectedValueOnce(new Error('network down'))
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, {
+      global: { plugins: [ElementPlus, i18n, router], stubs: { AssigneePicker: { template: '<button data-test="pick-bot" @click="$emit(\'update:modelValue\', { type: \'bot\', id: \'b1\' })" />' } } },
+      attachTo: document.body,
+    })
+    await flushPromises()
+    await wrapper.find('[data-test="assign"]').trigger('click')
+    await wrapper.find('[data-test="pick-bot"]').trigger('click')
+    const note = wrapper.find('[data-test="assign-box"] textarea')
+    await note.setValue('做到一半，明细还没拉完')
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    // 失败：表单还开着，交接说明还在。
+    expect(wrapper.find('[data-test="assign-box"]').exists()).toBe(true)
+    expect((note.element as HTMLTextAreaElement).value).toBe('做到一半，明细还没拉完')
+    // 直接再点一次：这次成功才关。
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.assign).mockResolvedValueOnce(base)
+    await wrapper.find('[data-test="assign-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks.assign).toHaveBeenLastCalledWith('T-7', { assignee: { type: 'bot', id: 'b1' }, note: '做到一半，明细还没拉完', start: true })
+    expect(wrapper.find('[data-test="assign-box"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  // 交付、取消、重开都要先写一句话：框在页面里，接口失败时框和写的字都留着，成功了才关、才清空。
+  it.each([
+    { action: 'complete', button: 'deliver', required: true, patch: { assignee: { type: 'human', id: 'u1', name: '李雷' }, needs_drive: false } },
+    { action: 'cancel', button: 'cancel-task', required: true, patch: {} },
+    { action: 'reopen', button: 'reopen', required: false, patch: { status: 'done' } },
+  ] as const)('keeps the $action note and its box when the request fails, and closes it once it goes through', async ({ action, button, required, patch }) => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    const shown = { ...base, ...patch } as typeof base
+    vi.mocked(workTasks.get).mockResolvedValueOnce(shown)
+    useAuthStore().user = { id: 'u1', display_name: '李雷' } as never
+    vi.mocked(workTasks[action]).mockClear()
+    vi.mocked(workTasks[action]).mockRejectedValueOnce(new Error('network down'))
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.find(`[data-test="${button}"]`).trigger('click')
+    await flushPromises()
+    const input = wrapper.find('[data-test="note-box"] textarea')
+    // 框一出来光标就在里面，直接写。
+    expect(document.activeElement).toBe(input.element)
+    // 交付说明、取消理由必填，没写不能提交；重开的理由可以不写。
+    expect(wrapper.find('[data-test="note-submit"]').attributes('disabled') !== undefined).toBe(required)
+    await input.setValue(' 写了很久的一段话 ')
+    await wrapper.find('[data-test="note-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks[action]).toHaveBeenLastCalledWith('T-7', '写了很久的一段话')
+    // 失败：框还开着，写的字原样还在。
+    expect(wrapper.find('[data-test="note-box"]').exists()).toBe(true)
+    expect((input.element as HTMLTextAreaElement).value).toBe(' 写了很久的一段话 ')
+    // 直接再点一次：这次成功才关。
+    vi.mocked(workTasks[action]).mockResolvedValueOnce(shown)
+    await wrapper.find('[data-test="note-submit"]').trigger('click')
+    await flushPromises()
+    expect(workTasks[action]).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[data-test="note-box"]').exists()).toBe(false)
+    // 成功之后再打开是空的，不带着上一次写的。
+    await wrapper.find(`[data-test="${button}"]`).trigger('click')
+    await flushPromises()
+    expect((wrapper.find('[data-test="note-box"] textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  it('closes the note box when the page moves on to another task, so the note cannot land on the wrong one', async () => {
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    await wrapper.find('[data-test="cancel-task"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-test="note-box"] textarea').setValue('这件不做了')
+    await router.push('/work-tasks/T-9')
+    await flushPromises()
+    expect(wrapper.find('[data-test="note-box"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
