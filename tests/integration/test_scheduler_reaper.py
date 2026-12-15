@@ -1,8 +1,10 @@
 import asyncio
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
+from structlog.testing import capture_logs
 
 from coreman.core.bus import instances, leases, outbox, streams, tasks
 from coreman.core.bus.tasks import NewTask
@@ -658,6 +660,94 @@ async def test_failing_assistant_approval_tick_does_not_skip_the_cleanup(
     finally:
         svc.request_stop("test")
         await asyncio.wait_for(task, 10)
+
+
+# 主循环里紧跟收尸的五项轮询，按执行顺序：所在模块、计数的键、出错时记的日志事件。
+POLLS = (
+    ("coreman.core.chat.bot_collaboration", "bot_collaborations", "bot_collaboration_tick_failed"),
+    (
+        "coreman.core.chat.human_collaboration",
+        "human_collaborations",
+        "human_collaboration_tick_failed",
+    ),
+    ("coreman.core.feishu_docs.resume", "feishu_doc_resumes", "feishu_docs_resume_tick_failed"),
+    (
+        "coreman.core.work_tasks.feishu_access",
+        "work_feishu_grants",
+        "work_feishu_access_tick_failed",
+    ),
+    ("coreman.core.cloud_proxy.resume", "approval_resumes", "cloud_proxy_resume_tick_failed"),
+)
+
+
+async def _polled(*args: object, **kwargs: object) -> int:
+    return 1
+
+
+async def _one_round(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """持锁跑恰好一轮看护主循环，返回这一轮记下的日志。"""
+    svc = SchedulerService(port=0, tick_seconds=0.2, cleanup_seconds=0.5, leader_retry_seconds=0.2)
+
+    async def stop_after_this_round(seconds: float) -> None:
+        svc.request_stop("test")
+
+    monkeypatch.setattr(svc, "_sleep", stop_after_this_round)
+    try:
+        assert await svc._try_lock()
+        with capture_logs() as logs:
+            await svc._tick_loop()
+    finally:
+        await svc._close_lock()
+        await svc._engine.dispose()
+    return logs
+
+
+def _poll_counts(logs: list[dict[str, object]]) -> dict[str, object]:
+    """这一轮汇总日志里五项轮询各自的计数；0 条的项不进那条日志，按 0 读。"""
+    reaped = [entry for entry in logs if entry["event"] == "scheduler_reaped"]
+    assert len(reaped) == 1, "这一轮没有跑完：出错的那一项把后面的都跳过了"
+    return {key: reaped[0].get(key, 0) for _, key, _ in POLLS}
+
+
+@pytest.mark.parametrize("failing", range(len(POLLS)))
+async def test_one_failing_poll_does_not_skip_the_polls_after_it(
+    db_engine: AsyncEngine,
+    runtime_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
+    failing: int,
+) -> None:
+    """五项轮询互相隔离：出错的那项记一条带它名字的日志、按 0 条算，排在它后面的照常跑。"""
+
+    async def broken(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("boom")
+
+    for index, (module, _, _) in enumerate(POLLS):
+        monkeypatch.setattr(f"{module}.tick", broken if index == failing else _polled)
+    logs = await _one_round(monkeypatch)
+    assert _poll_counts(logs) == {
+        key: 0 if index == failing else 1 for index, (_, key, _) in enumerate(POLLS)
+    }
+    assert POLLS[failing][2] in [entry["event"] for entry in logs]
+
+
+async def test_poll_whose_commit_fails_counts_as_zero(
+    db_engine: AsyncEngine,
+    runtime_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """轮询报了处理条数、提交却失败：这一项已经回滚，不能还按它报的数记。"""
+
+    async def uncommittable(session: AsyncSession, *args: object, **kwargs: object) -> int:
+        async def refuse() -> None:
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(session, "commit", refuse)
+        return 7
+
+    for index, (module, _, _) in enumerate(POLLS):
+        monkeypatch.setattr(f"{module}.tick", uncommittable if index == 0 else _polled)
+    counts = _poll_counts(await _one_round(monkeypatch))
+    assert counts["bot_collaborations"] == 0 and counts["approval_resumes"] == 1
 
 
 async def test_one_failing_job_does_not_skip_the_rest_of_the_tick(
