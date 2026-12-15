@@ -1,11 +1,15 @@
+import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
+
+from coreman.cli import build_parser
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "deploy" / "coreman"
@@ -228,6 +232,125 @@ def test_admin_commands_run_cli_with_default_actor(env_file: Path) -> None:
     r = subprocess.run([str(SCRIPT), "approvals", "list"], env=env, capture_output=True, text=True)
     assert "run --rm -e COREMAN_CLI_USER=ops migrate" in r.stdout
     assert "-m coreman.cli approvals list" in r.stdout
+
+
+# ---- 管理命令行的命令组：脚本的转发范围要与 CLI 的顶层命令组一致 ----
+
+
+def cli_command_groups() -> set[str]:
+    """python -m coreman.cli 认识的全部顶层命令组。"""
+    actions = build_parser()._actions
+    return set(next(a for a in actions if isinstance(a, argparse._SubParsersAction)).choices)
+
+
+def script_admin_commands() -> list[str]:
+    """deploy/coreman 的 ADMIN_COMMANDS 数组：没有专门分支、原样转发给管理命令行的命令组。"""
+    found = re.search(r"^ADMIN_COMMANDS=\(([^)]*)\)", SCRIPT.read_text(encoding="utf-8"), re.M)
+    assert found, "deploy/coreman 里找不到 ADMIN_COMMANDS 数组"
+    return found.group(1).split()
+
+
+# 在自己电脑上用的命令组：登录回调到不了一次性容器，令牌和 MCP 配置也随容器删除，脚本不转发。
+LOCAL_ONLY = {"login", "logout", "mcp"}
+
+
+def test_every_cli_command_group_is_forwarded(env_file: Path) -> None:
+    """CLI 的每个顶层命令组都能经 deploy/coreman 进容器执行。
+
+    CLI 新增了命令组而脚本没跟上时这里失败并列出缺的名字：补进 deploy/coreman 的 ADMIN_COMMANDS；
+    只能在自己电脑上用的记进 LOCAL_ONLY。
+    名字与脚本自己的子命令（up、status 等）相同时也会失败，因为脚本自己的子命令优先。
+    """
+    not_forwarded = []
+    for name in sorted(cli_command_groups() - LOCAL_ONLY):
+        r = run(name, env_file=env_file)
+        if r.returncode != 0 or not r.stdout.rstrip().endswith(f"-m coreman.cli {name}"):
+            not_forwarded.append(name)
+    assert not_forwarded == [], f"deploy/coreman 没有转发这些命令组：{not_forwarded}"
+
+
+def test_admin_commands_only_lists_cli_command_groups() -> None:
+    """转发名单里不留 CLI 已经没有的名字，否则敲进去不报「未知命令」，而是进了容器才报错。"""
+    stale = sorted(set(script_admin_commands()) - cli_command_groups())
+    assert stale == [], f"deploy/coreman 的 ADMIN_COMMANDS 里这些名字 CLI 不认识：{stale}"
+
+
+@pytest.mark.parametrize("name", sorted(LOCAL_ONLY))
+def test_local_only_command_is_explained_and_not_forwarded(name: str, env_file: Path) -> None:
+    assert name in cli_command_groups()
+    assert name not in script_admin_commands()
+    r = run(name, env_file=env_file)
+    assert r.returncode == 1
+    assert f"{name} 要在自己的电脑上执行" in r.stderr
+    assert "docker compose" not in r.stdout
+
+
+def test_unknown_command_is_named_and_not_forwarded(env_file: Path) -> None:
+    r = run("runtimse", "list", env_file=env_file)
+    assert r.returncode == 1
+    assert "未知命令：runtimse" in r.stderr
+    assert "用法" in r.stdout
+    assert "docker compose" not in r.stdout
+
+
+def test_usage_lists_forwarded_command_groups(env_file: Path) -> None:
+    words = set(run("help", env_file=env_file).stdout.split())
+    assert set(script_admin_commands()) <= words
+
+
+FAKE_DOCKER_ECHO = r"""#!/usr/bin/env python3
+import json, os, sys
+
+with open(os.environ["FAKE_DOCKER_LOG"], "w", encoding="utf-8") as log:
+    json.dump(sys.argv[1:], log)
+sys.stdout.write(sys.stdin.read().upper())
+sys.stderr.write("from-container\n")
+sys.exit(7)
+"""
+
+
+def test_forwarded_command_passes_args_stdio_and_exit_code(tmp_path: Path, env_file: Path) -> None:
+    """不经 DRY_RUN 的真实路径：参数逐个原样进容器，标准输入输出、标准错误与退出码原样回来。"""
+    docker = tmp_path / "bin" / "docker"
+    docker.parent.mkdir()
+    docker.write_text(FAKE_DOCKER_ECHO)
+    docker.chmod(0o755)
+    log = tmp_path / "docker-args.json"
+    env = {
+        **os.environ,
+        "PATH": f"{docker.parent}{os.pathsep}{os.environ['PATH']}",
+        "COREMAN_ENV_FILE": str(env_file),
+        "COREMAN_CLI_USER": "ops",
+        "FAKE_DOCKER_LOG": str(log),
+        "LC_ALL": "C",
+    }
+    r = subprocess.run(
+        [str(SCRIPT), "cron", "create", "--name", "daily report", "--file", "-"],
+        env=env,
+        input='{"cron": "0 9 * * *"}',
+        capture_output=True,
+        text=True,
+    )
+    assert r.returncode == 7
+    assert r.stdout == '{"CRON": "0 9 * * *"}'
+    assert r.stderr == "from-container\n"
+    args = json.loads(log.read_text(encoding="utf-8"))
+    assert args[args.index("run") :] == [
+        "run",
+        "--rm",
+        "-e",
+        "COREMAN_CLI_USER=ops",
+        "migrate",
+        "/app/.venv/bin/python",
+        "-m",
+        "coreman.cli",
+        "cron",
+        "create",
+        "--name",
+        "daily report",
+        "--file",
+        "-",
+    ]
 
 
 def test_up_refuses_unfinished_upgrade_unless_forced(

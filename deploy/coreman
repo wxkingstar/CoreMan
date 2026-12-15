@@ -519,6 +519,24 @@ cmd_setup_info() { compose run --rm --no-deps migrate /app/.venv/bin/python -m c
 
 cmd_contact_sync() { compose run --rm migrate /app/.venv/bin/python -m coreman.cli contact-sync "$@"; }
 
+# 管理命令行（python -m coreman.cli）的顶层命令组，原样转发进容器；setup-info、contact-sync、feishu-cards、
+# rules-backup、knowledge 在 main 里另有分支，不列在这里。login、logout、mcp 是在自己电脑上用的，
+# 进一次性容器没有意义，也不转发。CLI 新增顶层命令组时在这里补上，
+# tests/unit/test_coreman_script.py 会核对两边一致。
+ADMIN_COMMANDS=(
+  skills bots approvals systems teams users cron announcements reminders me runtimes queue settings
+  models apps clients audit stats chats tasks repo-gates assistants onboarding whoami api
+  wecom-bots tower assistant-keys
+)
+
+is_admin_command() {
+  local name
+  for name in "${ADMIN_COMMANDS[@]}"; do
+    [[ "$name" == "$1" ]] && return 0
+  done
+  return 1
+}
+
 # 管理命令以 --as 或 COREMAN_CLI_USER 指定的成员身份执行；宿主机设置了 COREMAN_CLI_USER 就带进容器。
 cmd_admin() {
   compose run --rm ${COREMAN_CLI_USER:+-e "COREMAN_CLI_USER=$COREMAN_CLI_USER"} migrate \
@@ -667,8 +685,11 @@ usage() {
   rules-backup [--apply]      立即备份员工规则文档到 GitHub；不加 --apply 只列出改动
   knowledge status|set|run|chats|exclude|include|purge …
                               调度员知识库：状态、设置、立即运行、群黑名单、清除条目（加 --help 查看用法）
-  bots|skills|approvals|systems|teams|users|api <操作> … [--as 登录名]
-                              管理后台常用操作的命令行版本，各命令加 --help 查看用法
+  <命令组> <操作> … [--as 登录名]
+                              管理后台操作的命令行版本，原样转进容器执行，各命令加 --help 查看用法；可用的命令组：
+EOF
+  printf '                              %s %s %s %s %s %s\n' "${ADMIN_COMMANDS[@]}"
+  cat <<'EOF'
   help                        本说明
 环境变量: DRY_RUN=1 只打印 compose 命令；COREMAN_ENV_FILE 指定 .env 路径；COREMAN_IMAGE_TAG 覆盖部署标签；
   COREMAN_WAIT_TIMEOUT 为 up 等待健康的秒数（默认 300）；COREMAN_STATE_DIR 为状态文件目录（默认仓库根目录）；
@@ -687,14 +708,18 @@ main() {
     migrate) cmd_migrate "$@" ;;
     build) cmd_build "$@" ;;
     upgrade) cmd_upgrade "$@" ;;
-    skills|bots|approvals|systems|teams|users|api) cmd_admin "$cmd" "$@" ;;
     setup-info) cmd_setup_info "$@" ;;
     contact-sync) cmd_contact_sync "$@" ;;
     feishu-cards) compose run --rm migrate /app/.venv/bin/python -m coreman.cli feishu-cards "$@" ;;
     rules-backup) compose run --rm migrate /app/.venv/bin/python -m coreman.cli rules-backup "$@" ;;
     knowledge) compose run --rm migrate /app/.venv/bin/python -m coreman.cli knowledge "$@" ;;
     help|-h|--help) usage ;;
-    *) usage; return 1 ;;
+    login|logout|mcp)
+      echo "$cmd 要在自己的电脑上执行（装好 coreman 命令行后直接运行），不经部署脚本进容器。" >&2
+      return 1 ;;
+    *)
+      is_admin_command "$cmd" || { echo "未知命令：$cmd" >&2; usage; return 1; }
+      cmd_admin "$cmd" "$@" ;;
   esac
 }
 

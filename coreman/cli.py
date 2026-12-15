@@ -363,9 +363,9 @@ def _setup_info() -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """CLI 入口：运维命令（contact-sync、skills sync、wecom-bots audit、feishu-cards preview）
-    与管理命令（见 coreman.admin_cli）。"""
+def build_parser() -> argparse.ArgumentParser:
+    """全部顶层命令组的解析器。新增顶层命令组时，deploy/coreman 的转发名单要一起补，
+    tests/unit/test_coreman_script.py 会核对。"""
     parser = argparse.ArgumentParser(prog="coreman.cli", description="CoreMan 运维命令")
     sub = parser.add_subparsers(dest="command", required=True)
     cs = sub.add_parser("contact-sync", help="同步企业微信或飞书通讯录")
@@ -404,7 +404,13 @@ def main(argv: list[str] | None = None) -> int:
     pv.add_argument("--file", default=None, help="改用这个 Markdown 文件的内容")
     pv.add_argument("--stream", action="store_true", help="第一张卡按线上流程流式发送")
     pv.add_argument("--apply", action="store_true", help="真正发送；不加只做飞书校验")
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口：运维命令（contact-sync、skills sync、wecom-bots audit、feishu-cards preview）
+    与管理命令（见 coreman.admin_cli）。"""
+    args = build_parser().parse_args(argv)
     if getattr(args, "local", None):
         return int(args.local(args))
     if getattr(args, "admin", None):
