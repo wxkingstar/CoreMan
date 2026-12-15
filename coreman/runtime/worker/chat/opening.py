@@ -1002,8 +1002,16 @@ class OpenStage(ChatStageBase):
             # 个人助理调度来的一轮不挂云签名代理：它的写操作要所有者另行审批，结果回不到助理。
             # 助理无人在场的一轮挂上，写由代理按任务类型拒绝；冷启动那一轮不挂。
             # 静默执行的业务系统任务也不挂：云产品写操作要在私聊里点确认卡。
+            # 调度回合不挂：调度员只安排不干活。旁听插话照常挂，只能查——没人点名的一轮里
+            # 写由代理按任务来源拒绝（cloud_proxy.service.UNPROMPTED_ORIGINS）。
             user_id=None
-            if alert_turn or cold_start or bot_help or joined or api_silent or discussion
+            if alert_turn
+            or cold_start
+            or bot_help
+            or joined
+            or api_silent
+            or discussion
+            or origin == "dispatch"
             else intake.speaker.user_id,
             origin_kind="chat",
             env=env,

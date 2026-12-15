@@ -45,6 +45,13 @@ OWNER_TURN_MESSAGE = (
     "这一轮是个人助理在所有者不在场时跑的，云服务只能查询，不能做写操作；"
     "把要做的写操作写进给所有者的结论里，由所有者在私聊里亲自让助理去做"
 )
+# 没人点名的一轮（群聊旁听的插话、调度）：由没人确认过的群消息触发，令牌里的人是消息作者，
+# 他并没有叫这位员工做事。只能查询；写不按风险分级，也不提审批。
+UNPROMPTED_ORIGINS = ("observe", "dispatch")
+UNPROMPTED_MESSAGE = (
+    "这一轮没有人点名（群里的插话或调度），云服务只能查询，不能做写操作；"
+    "需要动手时一句话说明要做什么，等对方 @ 你再做"
+)
 # 批准后执行时带回结果回合的响应正文上限（字符）。
 APPROVED_RESULT_CHARS = 8000
 
@@ -379,6 +386,15 @@ async def handle(
     req_hash: str | None = None
     approval_id: str | None = None
     redeemed_id: int | None = None
+    if kind == "write" and (scope.task.payload or {}).get("origin") in UNPROMPTED_ORIGINS:
+        # 在风险判定之前拒，不为它读阿里云；没判定过的写按高风险记账。任务是 task_scope 每次
+        # 重新加载的，不看能力令牌里的声明。
+        return await done(
+            error(403, "addressed_turn_required", UNPROMPTED_MESSAGE),
+            action=action,
+            risk_level="write_high",
+            outcome="denied",
+        )
     if kind == "write" and kinds.unattended(scope.task.kind):
         # 个人助理无人在场的一轮：所有者不在场，输入可能来自别人发给他的消息，写操作不当场执行。
         # 能提交审批的轮次（交回、结论投回、审批结果回合）里，低风险写（所有者在场时会直接放行

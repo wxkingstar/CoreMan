@@ -128,6 +128,8 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 # 列：一项能力，表头分两行错开写（含义与观察点见 `PROBES`）。Y 挂上，- 不挂。
 # pool 跟着 env 走：账号池里的账号是技能的凭据，告警回合与讨论汇总不下发员工和技能的
 # 环境变量，也不挂它（平台的代理只认员工和技能，不分读写，挂上就能写）。
+# cloud 在调度回合不挂（调度员只安排不干活）；旁听插话挂着是为了查，没人点名的一轮里
+# 写由云签名代理按任务来源拒绝（见 tests/api/test_cloud_proxy.py）。
 EXPECTED = """
                 env     mcp     pool     feishu  cron    taskdoc saved    task    work    switch
                     tok     catalog cloud    wecom   grpdoc  ask     help     new     grp      file
@@ -137,7 +139,7 @@ solo_group      Y   Y   Y   Y   Y   Y    Y   -   Y   -   -   Y   Y   Y    Y   Y 
 group_unknown   Y   -   -   -   Y   -    -   -   -   Y   -   -   -   -    Y   -   -   -   -    Y
 observe         Y   -   -   Y   Y   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
 observe_tokens  Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
-dispatch        Y   -   -   -   -   Y    -   -   -   -   -   -   -   -    -   -   -   -   -    -
+dispatch        Y   -   -   -   -   -    -   -   -   -   -   -   -   -    -   -   -   -   -    -
 alert           -   Y   Y   -   -   -    -   -   -   -   -   -   -   -    -   -   -   -   -    Y
 dispatcher_dm   Y   Y   Y   Y   Y   Y    Y   -   Y   -   -   Y   Y   Y    Y   Y   -   Y   Y    Y
 dispatcher_at   Y   Y   Y   Y   Y   Y    -   -   Y   Y   -   Y   Y   Y    Y   -   -   -   Y    Y

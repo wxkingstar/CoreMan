@@ -489,6 +489,49 @@ async def test_an_unattended_assistant_turn_can_only_read(
     ]
 
 
+# 没人点名的一轮只能查询 ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("origin", service.UNPROMPTED_ORIGINS)
+async def test_a_turn_nobody_asked_for_can_only_read(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    ctx: Any,
+    aliyun_mock: respx.MockRouter,
+    tower: tuple[FakeTower, str],
+    origin: str,
+) -> None:
+    """旁听插话、调度回合：令牌里的人是消息作者，他没有叫这位员工做事。"""
+    _, _, task, auth = ctx
+    task.payload = {"origin": origin}
+    await db_session.commit()
+    slb = ok_route(aliyun_mock, "slb.us-east-1.aliyuncs.com", {"RequestId": "r1"})
+    # 低风险写（平时直接放行）、高风险写、带着审批令牌重发都拒：不读阿里云，不建审批单，不去 Tower。
+    for body, headers in ((LOW, auth), (HIGH, auth), (HIGH, {**auth, tower_gate.HEADER: "tok"})):
+        r = await client.post(SLB, content=body, headers=headers)
+        assert r.status_code == 403, r.text
+        assert r.json()["error"] == "addressed_turn_required" and "点名" in r.json()["message"]
+    assert not slb.calls and not aliyun_mock.calls and not tower[0].requests
+    db_session.expire_all()
+    assert (await db_session.scalars(select(CloudPendingApproval))).first() is None
+    # 读照常签名转发。
+    dns = ok_route(aliyun_mock, "alidns.aliyuncs.com", {"TotalCount": 1})
+    body = form({"Action": "DescribeDomainRecords", "DomainName": "example.com"})
+    r = await client.post("/api/runtime/cloud/aliyun/alidns", content=body, headers=auth)
+    assert r.status_code == 200, r.text
+    assert dns.call_count == 1
+    assert [(c.action, c.risk, c.outcome, c.status_code) for c in await calls(db_session)] == [
+        *[("AddAccessControlListEntry", "write_high", "denied", 403)] * 3,
+        ("DescribeDomainRecords", "read", "ok", 200),
+    ]
+    # 同一枚令牌：有人点名的一轮里低风险写照常放行。
+    task.payload = {}
+    await db_session.commit()
+    r = await client.post(SLB, content=LOW, headers=auth)
+    assert r.status_code == 200, r.text
+    assert slb.call_count == 1
+
+
 async def test_the_read_only_rule_follows_the_task_not_the_capability(
     client: httpx.AsyncClient,
     db_session: AsyncSession,
