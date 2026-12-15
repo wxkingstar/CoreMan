@@ -822,6 +822,64 @@ async def test_turn_in_progress_is_judged_by_its_running_row(app, client, db_ses
     assert admin.role == "platform_admin"
 
 
+async def test_member_opening_group_session_gets_explanation_page(
+    app, client, db_session, monkeypatch
+):
+    """群聊回复里的链接全群可见：普通成员（含提问人）点开是一页说明，不是一句「没有权限」。
+
+    放行范围不变：管理角色照常看群聊，本人照常看自己的私聊；事件流接口仍是统一的 403。
+    群聊、别人的私聊、不存在的会话对外是同一页，从页面看不出是哪一种。
+    """
+    from coreman.api.errors import forbidden
+    from coreman.core.db.models import ChatLog
+    from coreman.core.i18n.messages import msg
+    from tests.api.conftest import login_existing
+
+    notice = msg("session_view_denied")
+    assert "群聊的会话记录只有管理员可以查看" in notice
+    assert "自己私聊回复里的链接" in notice
+    node_id, _, owner, row, private_url = await _private_session(client, db_session)
+    _mock_events(monkeypatch)
+    group = ChatLog(
+        bot_id=row.bot_id,
+        bot_key=row.bot_key,
+        platform="feishu",
+        chat_type="group",
+        chat_id="oc_group",
+        user_id=owner.id,
+        relay_session_id=uuid.uuid4(),
+        message_type="text",
+        status="success",
+        request_at=row.request_at,
+    )
+    db_session.add(group)
+    await db_session.commit()
+    base = f"/api/admin/runtime-nodes/{node_id}/claude/session"
+    group_url = f"{base}/{group.relay_session_id}"
+    # 管理角色照常能看群聊。
+    for suffix in ("", "/events"):
+        assert (await client.get(group_url + suffix)).status_code == 200
+    # 提问人本人是普通成员：点开群聊的链接，得到的是说明页，状态码仍是 403。
+    await login_existing(client, db_session, owner)
+    assert owner.role == "member"
+    page = await client.get(group_url)
+    assert page.status_code == 403
+    assert page.headers["content-type"].startswith("text/html")
+    assert notice in page.text and forbidden().message not in page.text
+    # 事件流是接口不是页面：仍是原来那条统一的 403。
+    events = await client.get(f"{group_url}/events")
+    assert events.status_code == 403
+    assert events.json() == {"code": 403, "message": forbidden().message}
+    # 本人的私聊照常能看。
+    for suffix in ("", "/events"):
+        assert (await client.get(private_url + suffix)).status_code == 200
+    # 换一个普通成员：群聊、别人的私聊、不存在的会话，拿到的页面一字不差。
+    await login_as(client, db_session)
+    for url in (group_url, private_url, f"{base}/{uuid.uuid4()}"):
+        denied = await client.get(url)
+        assert (denied.status_code, denied.text) == (403, page.text)
+
+
 async def test_old_runtime_keeps_private_sessions_for_admins_only(app, client, db_session):
     from tests.api.conftest import login_existing
 
