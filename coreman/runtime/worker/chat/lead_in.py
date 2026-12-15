@@ -17,6 +17,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.assistants import sealed
 from coreman.core.db.models import InboundEvent
 
 # 发完附件到单独 @ 之间通常就几十秒；放宽到 10 分钟，再久就不像是同一件事了。
@@ -59,6 +60,8 @@ async def find(session: AsyncSession, event: InboundEvent) -> list[dict[str, Any
             .limit(_SCAN)
         )
     ).all()
+    # 个人助理的入站内容在库里是密文：scalars 取整行不会自动还原。
+    await sealed.open_rows(session, rows)
     thread = (event.reply_context or {}).get("thread_id")
     picked: list[list[dict[str, Any]]] = []
     images = files = 0

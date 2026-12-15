@@ -121,6 +121,7 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/chat/api.py": 1,  # session.scalar
     "coreman/runtime/worker/chat/feishu_quote.py": 2,  # session.scalar
     "coreman/runtime/worker/chat/queued_batch.py": 1,  # 显式还原
+    "coreman/runtime/worker/chat/lead_in.py": 1,  # 显式还原；@ 之前刚发的附件消息
     "coreman/runtime/worker/chat/wecom_personal.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/choice_flow.py": 1,  # session.scalar
     "coreman/runtime/worker/cron_handler.py": 1,  # session.scalar
