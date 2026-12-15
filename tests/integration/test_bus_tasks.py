@@ -1,13 +1,17 @@
 import asyncio
 import uuid
+from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
 from coreman.core.bus.tasks import NewTask
-from coreman.core.db.models import Bot, ProcessInstance, User
+from coreman.core.db.models import Bot, ProcessInstance, Task, User
 from coreman.core.db.session import make_session_factory
+
+# 一个明显早于「现在」的心跳时间：用例把它写进任务行，再看这次心跳有没有把它刷新。
+STALE = datetime(2020, 1, 1, tzinfo=UTC)
 
 
 async def _bot(session: AsyncSession, key: str = "b1") -> Bot:
@@ -178,3 +182,83 @@ async def test_list_active_and_unknown_task(db_session: AsyncSession) -> None:
     assert await tasks.get(db_session, 999999) is None
     assert await tasks.heartbeat(db_session, 999999) == (tasks.Heartbeat.LOST, None)
     assert uuid.UUID(str(bot.id))
+
+
+async def _running(session: AsyncSession, count: int) -> list[int]:
+    """`count` 个已认领并开始执行的任务，心跳时间做旧，方便看这次有没有写。"""
+    bot = await _bot(session)
+    inst = await _instance(session)
+    ids = []
+    for i in range(count):
+        task = await tasks.enqueue(
+            session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key=f"u{i}")
+        )
+        assert task
+        ids.append(task.id)
+    await session.commit()
+    for _ in ids:
+        claimed = await tasks.claim(session, lane="normal", instance_id=inst.id)
+        assert claimed
+        await tasks.start(session, claimed.id)
+    await session.execute(update(Task).values(heartbeat_at=STALE))
+    await session.commit()
+    return ids
+
+
+async def _beats(session: AsyncSession, ids: list[int]) -> list[datetime | None]:
+    rows = await session.execute(select(Task.id, Task.heartbeat_at).where(Task.id.in_(ids)))
+    found = {row[0]: row[1] for row in rows}
+    return [found.get(i) for i in ids]
+
+
+async def test_heartbeat_many_tells_each_task_what_heartbeat_would(
+    db_session: AsyncSession,
+) -> None:
+    """整批心跳对每个任务的结论与逐个心跳相同：正常、被请求取消、行已被别人结掉、行不存在。"""
+    ok, stopped, reaped, deleted = await _running(db_session, 4)
+    assert await tasks.request_cancel(db_session, stopped, "user_stop")
+    await tasks.finish(db_session, reaped, status="failed", error_code=tasks.LOST_ERROR_CODE)
+    await db_session.execute(delete(Task).where(Task.id == deleted))
+    await db_session.commit()
+    ids = [ok, stopped, reaped, deleted]
+
+    states = await tasks.heartbeat_many(db_session, ids)
+    await db_session.commit()
+
+    assert states == {
+        ok: (tasks.Heartbeat.OK, None),
+        stopped: (tasks.Heartbeat.CANCELLED, "user_stop"),
+        reaped: (tasks.Heartbeat.LOST, None),
+        deleted: (tasks.Heartbeat.LOST, None),
+    }
+    # 只有还在 ACTIVE 的行写了心跳；已经结掉的那一行不能被碰。
+    fresh_ok, fresh_stopped, untouched, gone = await _beats(db_session, ids)
+    assert fresh_ok and fresh_ok > STALE and fresh_stopped and fresh_stopped > STALE
+    assert untouched == STALE and gone is None
+    for task_id in ids:
+        assert await tasks.heartbeat(db_session, task_id) == states[task_id]
+
+
+async def test_heartbeat_many_does_not_wait_for_a_row_locked_elsewhere(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """别的事务锁着一行时整批心跳不等它：其余任务照写，被锁的那一行这一轮不给结论。
+
+    等下去的话，这条语句会攥着已经写过的那些行的锁，把别的任务对自己任务行的写入一起堵住。
+    """
+    held, free = await _running(db_session, 2)
+    async with make_session_factory(db_engine)() as other:
+        await other.execute(select(Task.id).where(Task.id == held).with_for_update())
+        states = await asyncio.wait_for(tasks.heartbeat_many(db_session, [held, free]), 5)
+        await db_session.commit()
+        assert states == {free: (tasks.Heartbeat.OK, None)}
+        stale, fresh = await _beats(db_session, [held, free])
+        assert stale == STALE and fresh and fresh > STALE
+        await other.rollback()
+        # 开轮事务对自己的任务行一直持有 FOR KEY SHARE（挡收尸用）：它不妨碍心跳，不能被当成锁着。
+        await other.execute(
+            select(Task.id).where(Task.id == held).with_for_update(read=True, key_share=True)
+        )
+        states = await asyncio.wait_for(tasks.heartbeat_many(db_session, [held, free]), 5)
+        await db_session.commit()
+        assert states == {held: (tasks.Heartbeat.OK, None), free: (tasks.Heartbeat.OK, None)}

@@ -288,8 +288,8 @@ WRITE_STATEMENTS = {
     "coreman/core/assistants/watch_inbox.py": 6,
     "coreman/core/bus/outbox.py": 8,  # add 封存载荷；其余只写状态与 last_error
     "coreman/core/bus/streams.py": 6,  # update_state / complete 封存；其余只写元数据
-    # enqueue / finish 封存；其余只写状态，或把等额度的任务的 run_after 提前
-    "coreman/core/bus/tasks.py": 7,
+    # enqueue / finish 封存；其余只写状态（含逐个与整批两条心跳），或把等额度的任务的 run_after 提前
+    "coreman/core/bus/tasks.py": 8,
     # 交互状态：open_state 经 ORM 新建（flush 钩子封存）、patch_state 两条（助理的封存后写回）；
     # 其余只写状态
     "coreman/core/chat/interactions.py": 5,

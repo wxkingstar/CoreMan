@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select, text, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import BigInteger, and_, any_, func, literal, or_, select, text, update
+from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
@@ -185,6 +186,48 @@ async def heartbeat(session: AsyncSession, task_id: int) -> tuple[Heartbeat, str
     if row is None:
         return Heartbeat.LOST, None
     return (Heartbeat.CANCELLED if row[0] is not None else Heartbeat.OK), row[1]
+
+
+async def heartbeat_many(
+    session: AsyncSession, task_ids: Sequence[int]
+) -> dict[int, tuple[Heartbeat, str | None]]:
+    """一条语句给一批任务写 heartbeat_at；返回 {任务号: (三态, 取消原因)}，含义同 `heartbeat`。
+
+    不等行锁：此刻被别的事务锁着的行跳过，不在返回里（这一轮没写它，也不下结论，下一轮再来）。
+    一条语句更新多行时，等其中一行的锁会攥着前面已经写过的行不放，把别的任务对自己任务行的
+    写入堵住，还可能和先后锁两行任务的事务死锁。FOR NO KEY UPDATE 与心跳本身要的锁同级，
+    开轮事务的 FOR KEY SHARE、子表插入的外键检查都不算锁着。
+
+    没写上的行另查一次分开：仍在 ACTIVE 的是被锁着，其余按 LOST（行已被结掉或不存在）。
+    """
+    wanted = literal(list(task_ids), ARRAY(BigInteger))
+    free = (
+        select(Task.id)
+        .where(Task.id == any_(wanted), Task.status.in_(ACTIVE))
+        .with_for_update(key_share=True, skip_locked=True)
+    )
+    rows = await session.execute(
+        update(Task)
+        .where(Task.id.in_(free))
+        .values(heartbeat_at=func.now())
+        .returning(Task.id, Task.cancel_requested_at, Task.cancel_reason),
+        execution_options={"synchronize_session": False},
+    )
+    out: dict[int, tuple[Heartbeat, str | None]] = {
+        row[0]: ((Heartbeat.CANCELLED if row[1] is not None else Heartbeat.OK), row[2])
+        for row in rows
+    }
+    missed = [task_id for task_id in task_ids if task_id not in out]
+    if missed:
+        locked = set(
+            await session.scalars(
+                select(Task.id).where(
+                    Task.id == any_(literal(missed, ARRAY(BigInteger))), Task.status.in_(ACTIVE)
+                )
+            )
+        )
+        out.update({task_id: (Heartbeat.LOST, None) for task_id in missed if task_id not in locked})
+    return out
 
 
 async def finish(

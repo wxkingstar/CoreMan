@@ -26,12 +26,13 @@ services:
   postgres:
     image: postgres:16
     # 连接预算：默认 max_connections=100 会先于业务 QPS 用尽，这里显式放宽到 300。
-    #   - api×2、worker×2、scheduler、企微网关、飞书网关各一个进程池，上限各 10（pool_size 5 + max_overflow 5），约 70 条；
+    #   - api×2、scheduler、企微网关、飞书网关各一个进程池，上限各 10（pool_size 5 + max_overflow 5），约 50 条；
+    #   - worker×2 的进程池按全局并发上限定（每两个并发一条再加 5，最少 10、最多 30），默认并发 30 时各 20，约 40 条；
     #   - worker、网关各 1 条 LISTEN 连接，scheduler 1 条咨询锁连接，约 5 条；
     #   - 网关 a/b 接管期间新旧两侧同时在线，再加约 11 条；
     #   - 飞书网关每个应用一个子进程，各最多 5 条（20 个应用约 100 条）；
     #   - 走 runtime 节点的在跑对话各占 1 条瞬时连接，migrate/operations 临时进程与管理员排查也需要余量。
-    #   合计约 200～250 条；`coreman status` 显示当前客户端连接数与上限，超过 80% 时告警。
+    #   合计约 220～270 条；`coreman status` 显示当前客户端连接数与上限，超过 80% 时告警。
     # 内存：shared_buffers=256MB、work_mem=4MB 面向 2～4 GB 内存的单机，空闲连接每条另占数 MB。
     #   内存更大时可把 shared_buffers 调到物理内存约 25%、effective_cache_size 调到 50%～75%。
     # shm_size：并行查询使用 /dev/shm，Docker 默认 64MB 在连接数放宽后偏小。

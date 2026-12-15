@@ -1,11 +1,15 @@
 import asyncio
+import contextlib
 import io
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
+import pytest
 import structlog
-from sqlalchemy import select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy import event as sa_event
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
@@ -13,8 +17,9 @@ from coreman.core.bus.tasks import NewTask
 from coreman.core.db.models import Bot, ProcessInstance, Task, User
 from coreman.core.db.session import make_session_factory
 from coreman.core.logging import configure_logging, get_logger
+from coreman.core.settings_store import SettingsStore
 from coreman.runtime.worker.context import TaskContext
-from coreman.runtime.worker.service import WorkerService
+from coreman.runtime.worker.service import POOL_TOTAL_MAX, WorkerService, pool_limits
 from tests.integration.worker_helpers import build_ctx
 
 
@@ -316,21 +321,114 @@ async def test_handler_crash_after_open_closes_the_running_turn(
     assert log.message_content == "开流之后崩了" and log.latency_ms is not None
 
 
-async def test_heartbeat_loop_is_per_task_and_isolates_failures(
-    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings, monkeypatch
+# 心跳循环每一轮先写一条实例心跳，再写任务心跳：用例按前者把语句切成一轮一轮。
+ROUND_SQL = "UPDATE process_instances SET"
+HEARTBEAT_SQL = "UPDATE tasks SET heartbeat_at=now() WHERE"
+
+
+def _watch_sql(service: WorkerService) -> list[str]:
+    """记下服务自己的连接池上发出的每条语句。服务就绪后再挂：池是启动时按并发数定的。"""
+    seen: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        seen.append(statement)
+
+    sa_event.listen(service._engine.sync_engine, "before_cursor_execute", record)
+    return seen
+
+
+def _beats_per_round(statements: list[str]) -> list[int]:
+    """每一轮心跳里发了几条任务心跳语句。"""
+    rounds: list[int] = []
+    for statement in statements:
+        if statement.startswith(ROUND_SQL):
+            rounds.append(0)
+        elif rounds and statement.startswith(HEARTBEAT_SQL):
+            rounds[-1] += 1
+    return rounds
+
+
+async def _enqueue(session: AsyncSession, bot: Bot, count: int) -> list[int]:
+    ids = []
+    for i in range(count):
+        task = await tasks.enqueue(
+            session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key=f"k{i}")
+        )
+        assert task
+        ids.append(task.id)
+    await session.commit()
+    return ids
+
+
+async def _heartbeats(engine: AsyncEngine, ids: list[int]) -> list[datetime]:
+    async with make_session_factory(engine)() as s:
+        rows = await s.execute(select(Task.id, Task.heartbeat_at).where(Task.id.in_(ids)))
+        found = {row[0]: row[1] for row in rows}
+    return [found[i] for i in ids]
+
+
+async def _until_beaten(engine: AsyncEngine, task_id: int, after: datetime) -> None:
+    """等这个任务的心跳被再写一次。"""
+    for _ in range(200):
+        if (await _heartbeats(engine, [task_id]))[0] > after:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("任务心跳没有再被写入")
+
+
+def _log_lines(capsys: pytest.CaptureFixture[str]) -> list[dict[str, Any]]:
+    """服务写到标准输出的结构化日志。"""
+    lines = []
+    for raw in capsys.readouterr().out.splitlines():
+        with contextlib.suppress(ValueError):
+            lines.append(json.loads(raw))
+    return [line for line in lines if isinstance(line, dict)]
+
+
+async def test_heartbeat_round_is_one_statement_for_all_running_tasks(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
 ) -> None:  # type: ignore[no-untyped-def]
+    """一轮心跳只发一条任务心跳语句，不随在跑任务数增加；这一条把每个任务的心跳都写了。
+
+    逐个任务各开会话、各提交一次的话，库慢或连接池吃紧时一轮就可能拖过失联判定的 60 秒。
+    """
     bot = await _bot(db_session)
-    beats: list[str] = []
-    original = TaskContext.heartbeat
+    release = asyncio.Event()
+    handler = RecordingHandler(release=release)
+    service = WorkerService(
+        port=0,
+        handlers={"chat": handler},
+        heartbeat_seconds=0.2,
+        max_concurrent_override=5,
+        fast_slots_override=0,
+    )
+    runner = await _run_service(service)
+    statements = _watch_sql(service)
+    try:
+        ids = await _enqueue(db_session, bot, 5)
+        await _until(lambda: len(handler.started) == 5, "5 个任务没有都跑起来")
+        mark = len(statements)
+        before = await _heartbeats(db_engine, ids)
+        # 多等一轮：最后一轮可能才发了开头那条实例心跳，不算数。
+        await _until(lambda: len(_beats_per_round(statements[mark:])) >= 4, "心跳循环没有转")
+        rounds = _beats_per_round(statements[mark:])[:-1]
+        after = await _heartbeats(db_engine, ids)
+    finally:
+        release.set()
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    assert rounds == [1] * len(rounds), rounds
+    assert all(later > earlier for earlier, later in zip(before, after, strict=True))
 
-    async def flaky(self: TaskContext) -> None:
-        beats.append(str(self.task.session_key))
-        if self.task.session_key == "a":
-            raise RuntimeError("db blip")
-        await original(self)
 
-    monkeypatch.setattr(TaskContext, "heartbeat", flaky)
-    handler = RecordingHandler(hold=1.2)
+async def test_heartbeat_round_gives_each_task_its_own_verdict(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """没有取消通知可依靠时，每个任务仍从心跳里得到自己的结论：被请求取消的按原因取消，
+    行被别人结掉或已不存在的按失联停手；其余任务不受牵连，心跳照写。"""
+    bot = await _bot(db_session)
+    release = asyncio.Event()
+    handler = RecordingHandler(release=release)
     service = WorkerService(
         port=0,
         handlers={"chat": handler},
@@ -340,17 +438,140 @@ async def test_heartbeat_loop_is_per_task_and_isolates_failures(
     )
     runner = await _run_service(service)
     try:
-        for key in ("a", "b"):
-            assert await tasks.enqueue(
-                db_session, NewTask(bot_id=bot.id, kind="chat", payload={}, session_key=key)
-            )
+        healthy, stopped, reaped, deleted = await _enqueue(db_session, bot, 4)
+        await _until(lambda: len(handler.started) == 4, "4 个任务没有都跑起来")
+        # 直接改行、不发 task_cancel 通知：只有心跳能把它带给任务。
+        await db_session.execute(
+            update(Task)
+            .where(Task.id == stopped)
+            .values(cancel_requested_at=func.now(), cancel_reason="user_stop")
+        )
+        await tasks.finish(db_session, reaped, status="failed", error_code=tasks.LOST_ERROR_CODE)
+        await db_session.execute(delete(Task).where(Task.id == deleted))
         await db_session.commit()
-        await asyncio.sleep(1.0)
+        await _until(lambda: len(handler.cancelled) == 3, "心跳没有把取消和失联带给任务")
+        (seen,) = await _heartbeats(db_engine, [healthy])
+        await _until_beaten(db_engine, healthy, seen)
+    finally:
+        release.set()
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    assert sorted(handler.cancelled) == sorted(
+        [(stopped, "user_stop"), (reaped, "reaper"), (deleted, "reaper")]
+    )
+    async with make_session_factory(db_engine)() as s:
+        row = await tasks.get(s, healthy)
+    assert row and row.status == "succeeded"
+
+
+async def test_row_locked_elsewhere_does_not_hold_up_other_heartbeats(
+    db_engine: AsyncEngine, db_session: AsyncSession, runtime_settings
+) -> None:  # type: ignore[no-untyped-def]
+    """别的事务锁着一个任务的行时，这一轮只是不写它：别的任务心跳照常，它也不会被当成失联；
+    锁放开后它的心跳接着写。"""
+    bot = await _bot(db_session)
+    release = asyncio.Event()
+    handler = RecordingHandler(release=release)
+    service = WorkerService(
+        port=0,
+        handlers={"chat": handler},
+        heartbeat_seconds=0.2,
+        max_concurrent_override=2,
+        fast_slots_override=0,
+    )
+    runner = await _run_service(service)
+    try:
+        held, free = await _enqueue(db_session, bot, 2)
+        await _until(lambda: len(handler.started) == 2, "2 个任务没有都跑起来")
+        await db_session.execute(select(Task.id).where(Task.id == held).with_for_update())
+        frozen, seen = await _heartbeats(db_engine, [held, free])
+        # 等两次：不论两个任务在一轮里谁先谁后，另一个任务的心跳都没有被锁着的那一行卡住。
+        await _until_beaten(db_engine, free, seen)
+        (seen,) = await _heartbeats(db_engine, [free])
+        await _until_beaten(db_engine, free, seen)
+        assert await _heartbeats(db_engine, [held]) == [frozen]
+        await db_session.rollback()
+        await _until_beaten(db_engine, held, frozen)
+    finally:
+        await db_session.rollback()
+        release.set()
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    assert handler.cancelled == []
+
+
+async def test_failed_heartbeat_round_logs_the_error_type_and_is_retried(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    runtime_settings,
+    capsys: pytest.CaptureFixture[str],
+) -> None:  # type: ignore[no-untyped-def]
+    """任务心跳写不进去：日志里要有异常类型，任务不因此被取消，下一轮照常再写。"""
+    bot = await _bot(db_session)
+    release = asyncio.Event()
+    handler = RecordingHandler(release=release)
+    service = WorkerService(port=0, handlers={"chat": handler}, heartbeat_seconds=0.2)
+    runner = await _run_service(service)
+    blips: list[str] = []
+    failing = True
+
+    def blip(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if failing and statement.startswith(HEARTBEAT_SQL):
+            blips.append(statement)
+            raise RuntimeError("db blip")
+
+    sa_event.listen(service._engine.sync_engine, "before_cursor_execute", blip)
+    try:
+        (task_id,) = await _enqueue(db_session, bot, 1)
+        await _until(lambda: handler.started == [task_id], "任务没有跑起来")
+        (before,) = await _heartbeats(db_engine, [task_id])
+        await _until(lambda: len(blips) >= 2, "心跳循环没有转")
+        assert await _heartbeats(db_engine, [task_id]) == [before]
+        failing = False
+        await _until_beaten(db_engine, task_id, before)
+    finally:
+        release.set()
+        service.request_stop("test")
+        await asyncio.wait_for(runner, 10)
+    failures = [line for line in _log_lines(capsys) if line["event"] == "task_heartbeat_failed"]
+    assert failures and all(line.get("error") == "RuntimeError" for line in failures), failures
+    assert handler.cancelled == []
+
+
+def test_pool_grows_with_concurrency_within_bounds() -> None:
+    """连接池随并发数变大；不小于其它进程用的 5 + 5，并发调到最高也不超过封顶。"""
+    totals = [sum(pool_limits(n)) for n in (1, 10, 20, 30, 50, 100, 500)]
+    assert totals == sorted(totals) and totals[0] < totals[-1]
+    assert pool_limits(1) == pool_limits(10) == (5, 5)
+    assert pool_limits(30) == (10, 10)
+    assert pool_limits(50) == pool_limits(500) == (15, 15)
+    assert totals[-1] == POOL_TOTAL_MAX
+
+
+@pytest.mark.parametrize(("stored", "expected"), [(None, (10, 10)), (50, (15, 15))])
+async def test_pool_is_sized_from_stored_concurrency_and_reported_at_start(
+    db_engine: AsyncEngine,
+    runtime_settings,
+    capsys: pytest.CaptureFixture[str],
+    stored: int | None,
+    expected: tuple[int, int],
+) -> None:  # type: ignore[no-untyped-def]
+    """并发数存在库里：进程启动时读出来定连接池，会话走的就是这只池，启动日志写明实际大小。"""
+    if stored is not None:
+        await SettingsStore(make_session_factory(db_engine)).set("max_concurrent_tasks", stored)
+    service = WorkerService(port=0, handlers={})
+    runner = await _run_service(service)
+    try:
+        pool = service._engine.pool
+        assert (pool.size(), pool._max_overflow) == expected  # type: ignore[attr-defined]
+        async with service._factory() as s:
+            assert s.bind is service._engine
     finally:
         service.request_stop("test")
         await asyncio.wait_for(runner, 10)
-    # 服务心跳循环是任务心跳的唯一来源：任务 a 每次都写失败，任务 b 的心跳照样每轮都写。
-    assert beats.count("a") >= 3 and beats.count("b") >= 3, beats
+    (line,) = [line for line in _log_lines(capsys) if line["event"] == "db_pool_sized"]
+    assert (line["pool_size"], line["max_overflow"]) == expected
+    assert line["max_concurrent_tasks"] == (stored or 30)
 
 
 class _Boom:

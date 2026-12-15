@@ -311,13 +311,14 @@ Compose 为 PostgreSQL 显式设置 `max_connections=300`、`shared_buffers=256M
 
 | 来源 | 连接数 |
 |---|---|
-| api×2、worker×2、scheduler、企微网关、飞书网关的进程池（各 pool_size 5 + max_overflow 5） | 70 |
+| api×2、scheduler、企微网关、飞书网关的进程池（各 pool_size 5 + max_overflow 5） | 50 |
+| worker×2 的进程池（启动时按全局并发上限定：每两个并发一条再加 5，最少 10、最多 30；默认并发 30 时各 20） | 40 |
 | worker、网关的 LISTEN 连接与 scheduler 咨询锁连接 | 约 5 |
 | 网关 a/b 接管期间另一侧同时在线 | 约 11 |
 | 飞书网关每个应用一个子进程，各最多 5 条 | 5 × 应用数 |
 | runtime 节点在跑对话的瞬时连接、migrate/operations 临时进程、管理员排查 | 按实际预留 |
 
-20 个飞书应用加 30 个 runtime 并发对话约 230 条。部署和扩容前按实例数与机器人数量重新计算，并用 `coreman status` 查看当前客户端连接数。需要超过 300 条时同时调整 `max_connections` 与内存参数（每条连接另占数 MB），参数说明见 `deploy/docker-compose.yml` 中 postgres 服务的注释。
+20 个飞书应用加 30 个 runtime 并发对话约 250 条。worker 实际用的池大小见它启动日志里的 `db_pool_sized`；在设置页改了全局并发上限，池要等 worker 下次启动才跟着变。部署和扩容前按实例数与机器人数量重新计算，并用 `coreman status` 查看当前客户端连接数。需要超过 300 条时同时调整 `max_connections` 与内存参数（每条连接另占数 MB），参数说明见 `deploy/docker-compose.yml` 中 postgres 服务的注释。
 
 ## 持续集成与发布
 
