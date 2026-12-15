@@ -7,7 +7,7 @@ import os
 import subprocess
 import tempfile
 import time
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 # CLI 的可执行文件名与后端名不同的：Antigravity 的命令是 agy。
@@ -151,7 +151,7 @@ def antigravity_limits(data: dict) -> dict:
                     str(bucket.get("reset_time")).replace("Z", "+00:00")
                 )
                 if moment.year > 2000:
-                    resets_at = moment.astimezone(UTC).isoformat()
+                    resets_at = moment.astimezone(timezone.utc).isoformat()  # noqa: UP017 3.10
             except ValueError:
                 pass
             out[name] = {"used_percentage": used, "resets_at": resets_at}
