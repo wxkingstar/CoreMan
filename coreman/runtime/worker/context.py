@@ -127,6 +127,10 @@ class TaskContext:
         async with self.session_factory() as session:
             state, reason = await bus_tasks.heartbeat(session, self.task.id)
             await session.commit()
+        self.on_heartbeat(state, reason)
+
+    def on_heartbeat(self, state: bus_tasks.Heartbeat, reason: str | None) -> None:
+        """按一次心跳读回的结论决定要不要停手；自己写的心跳和服务整批写的心跳都走这里。"""
         if state is bus_tasks.Heartbeat.CANCELLED:
             self.request_cancel(reason or "cancelled")
         elif state is bus_tasks.Heartbeat.LOST:

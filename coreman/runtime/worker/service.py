@@ -29,7 +29,7 @@ from coreman.core.chat.chat_logs import ChatLogWriter
 from coreman.core.chat.openuserid import OpenUseridResolver
 from coreman.core.config import get_settings
 from coreman.core.db.models import RelayServer, Task
-from coreman.core.db.session import make_engine, make_session_factory
+from coreman.core.db.session import MAX_OVERFLOW, POOL_SIZE, make_engine, make_session_factory
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import RelayClient
 from coreman.core.runtime_nodes import transport as runtime_transport
@@ -44,6 +44,13 @@ LANES = ("normal", "fast")
 # 不占槽位的任务：后台阶段的观察任务只是挂着一条流，一挂就是几小时，算进槽位会把对话挤掉。
 UNSLOTTED = frozenset({"background_watch"})
 CHANNELS = ("tasks_queued", "task_cancel", "config_changed")
+# 本进程连接池的总数（常驻 + 临时）按并发数定：任务大部分时间在等模型输出，只在落库的一瞬间占
+# 连接，按每两个并发槽位一条算，另留几条给进程自己的循环（两条认领、心跳、取消、读设置和写对话
+# 记录）。不小于其它进程用的默认大小；封顶是给同一个库上的 api、scheduler、网关和别的 worker
+# 留余地：PostgreSQL 默认一共只有 100 条连接，并发调到几百也不能让 worker 把它占满。
+POOL_RESERVED = 5
+POOL_TOTAL_MIN = POOL_SIZE + MAX_OVERFLOW
+POOL_TOTAL_MAX = 30
 
 
 class TaskHandler(Protocol):
@@ -56,6 +63,12 @@ class TaskHandler(Protocol):
 
 def default_relay_client(relay: RelayServer) -> RelayClient:
     return RelayClient.for_relay(relay)
+
+
+def pool_limits(max_concurrent: int) -> tuple[int, int]:
+    """按并发数算本进程连接池的 (pool_size, max_overflow)，常驻与临时各一半。"""
+    total = min(max(max_concurrent // 2 + POOL_RESERVED, POOL_TOTAL_MIN), POOL_TOTAL_MAX)
+    return total // 2, total - total // 2
 
 
 class WorkerService(Service):
@@ -134,6 +147,9 @@ class WorkerService(Service):
         if self._media_fetcher is None:
             self._media_fetcher = MediaFetcher()
         await self._listener.start()
+        # 先定池再把会话工厂交出去：换引擎时不能有别人正拿着旧引擎的连接。
+        capacity = await self._max_concurrent()
+        await self._size_pool(capacity)
         runtime_transport.configure(self._factory, self._listener)
         async with self._factory() as session:
             await instances.register(
@@ -141,7 +157,7 @@ class WorkerService(Service):
                 instance_id=self.instance_id,
                 service="worker",
                 version=__version__,
-                capacity=await self._max_concurrent(),
+                capacity=capacity,
             )
             await session.commit()
         self._bg = [
@@ -156,6 +172,28 @@ class WorkerService(Service):
             )
         ]
         self.ready = True
+
+    async def _size_pool(self, max_concurrent: int) -> None:
+        """按并发数给连接池定大小，把实际用的大小写进启动日志。
+
+        并发数存在库里，`__init__` 建引擎时还读不到，那里先按默认大小建；读到之后大小不一样就
+        换一只。换的是会话工厂绑定的引擎：已经拿着工厂的依赖（设置、对话记录、解析器、运行时
+        通道）跟着走，不用重建。只在启动时定一次：运行中改并发数，池要到下次启动才跟着变。
+        """
+        pool_size, max_overflow = pool_limits(max_concurrent)
+        if (pool_size, max_overflow) != (POOL_SIZE, MAX_OVERFLOW):
+            default = self._engine
+            self._engine = make_engine(
+                get_settings().database_url, pool_size=pool_size, max_overflow=max_overflow
+            )
+            self._factory.configure(bind=self._engine)
+            await default.dispose()
+        self._log.info(
+            "db_pool_sized",
+            pool_size=pool_size,
+            max_overflow=max_overflow,
+            max_concurrent_tasks=max_concurrent,
+        )
 
     def _hand_over(self) -> None:
         """排空时让观察任务就地交接（建下一个、自己结束），不拖住退出。"""
@@ -380,7 +418,8 @@ class WorkerService(Service):
     async def _heartbeat_loop(self) -> None:
         # 不看 self._stop：优雅退出期间在途任务还在跑，心跳断了会被巡检当成失联进程。
         # 这里是任务行 heartbeat_at 的唯一写入方：处理器不再各起一条心跳协程，同一任务每轮只写
-        # 一次。取消的兜底传导与失联（LOST）判定都在 ctx.heartbeat 里，语义不变。
+        # 一次。所有在跑任务一轮合成一条语句：逐个写的话库一慢一轮就可能拖过失联判定的时限。
+        # 取消的兜底传导与失联（LOST）判定都在 ctx.on_heartbeat 里，语义不变。
         while True:
             try:
                 async with self._factory() as session:
@@ -394,11 +433,23 @@ class WorkerService(Service):
                     self._log.info("drain_requested")
             except Exception:  # noqa: BLE001 心跳失败下一轮再来
                 self._log.exception("heartbeat_failed")
-            for _run, ctx in list(self._running.values()):
+            contexts = [ctx for _run, ctx in self._running.values()]
+            if contexts:
                 try:
-                    await ctx.heartbeat()
-                except Exception:  # noqa: BLE001 一个任务的心跳写不进去，不能拖住其它任务
-                    ctx.log.warning("task_heartbeat_failed")
+                    async with self._factory() as session:
+                        states = await tasks.heartbeat_many(
+                            session, [ctx.task.id for ctx in contexts]
+                        )
+                        await session.commit()
+                except Exception as exc:  # noqa: BLE001 这一轮整批没写上，下一轮再来
+                    self._log.warning(
+                        "task_heartbeat_failed", error=type(exc).__name__, tasks=len(contexts)
+                    )
+                else:
+                    for ctx in contexts:
+                        # 不在结果里的：行此刻被别的事务锁着，这一轮没写它，下一轮再来。
+                        if ctx.task.id in states:
+                            ctx.on_heartbeat(*states[ctx.task.id])
             if self.draining and not self._running:
                 self.request_stop("drained")
                 return

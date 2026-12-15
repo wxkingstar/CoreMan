@@ -26,6 +26,23 @@ def test_defaults_bound_connect_and_statement_time(monkeypatch: pytest.MonkeyPat
     assert seen["connect_args"]["command_timeout"] is None
 
 
+def test_pool_stays_five_plus_five_unless_the_caller_sizes_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只有 worker 按并发数给池定大小；别的进程不传，照旧 5 + 5。"""
+    seen: dict[str, Any] = {}
+
+    def fake_create(url: str, **kwargs: Any) -> object:
+        seen.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(db_session_module, "create_async_engine", fake_create)
+    make_engine("postgresql+asyncpg://u:p@127.0.0.1:1/x")
+    assert (seen["pool_size"], seen["max_overflow"]) == (5, 5)
+    make_engine("postgresql+asyncpg://u:p@127.0.0.1:1/x", pool_size=10, max_overflow=12)
+    assert (seen["pool_size"], seen["max_overflow"]) == (10, 12)
+
+
 async def test_statement_over_command_timeout_is_cancelled(database_url: str) -> None:
     engine = make_engine(database_url, command_timeout=0.5)
     try:
