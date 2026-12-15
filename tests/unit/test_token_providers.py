@@ -286,3 +286,64 @@ async def test_provider_never_accepts_a_token_that_bypasses_runtime_redaction():
     assert "opaque-token" not in redact(
         "Bearer opaque-token", collect_secrets({"BOT_TOKEN_ERP": issued.value})
     )
+
+
+@respx.mock
+async def test_prefetched_tokens_are_used_once_and_only_for_the_same_request():
+    """拿锁之前签好的令牌：同样的请求取用一次，换了主体不给，失败照原样重放，内置签发方不先签。"""
+    from unittest.mock import AsyncMock
+
+    from coreman.core.auth.token_providers import Prefetched, TokenProviderError, issue_system_token
+    from coreman.core.db.models import BusinessSystem
+
+    def ok(value: str) -> httpx.Response:
+        return httpx.Response(
+            200, json={"access_token": value, "token_type": "Bearer", "expires_in": 600}
+        )
+
+    providers = settings({"company": config()}).business_token_providers
+    route = respx.post(providers["company"].token_url).mock(
+        side_effect=[
+            ok("token-alice-1"),
+            httpx.Response(503),
+            ok("token-bob-1"),
+            ok("token-alice-2"),
+        ]
+    )
+    session = AsyncMock()
+    ahead = Prefetched()
+
+    async def issue(key: str, subject: str, provider: str = "company") -> str:
+        token = await issue_system_token(
+            session,
+            None,
+            system=BusinessSystem(key=key, name=key, token_provider=provider),
+            subject=subject,
+            name=subject,
+            ttl_seconds=1800,
+            issuer="coreman",
+            external_key=None,
+            providers=providers,
+            prefetched=ahead,
+        )
+        return token.value
+
+    # 拿锁之前的那一遍：外部签发方的结果（令牌或失败）记下来，内置签发方不碰数据库。
+    assert await issue("erp", "alice") == "token-alice-1"
+    with pytest.raises(TokenProviderError, match="issuer_unavailable"):
+        await issue("crm", "alice")
+    with pytest.raises(TokenProviderError, match="not_prefetched"):
+        await issue("oa", "alice", "builtin")
+    assert route.call_count == 2 and not session.mock_calls
+
+    ahead.filling = False
+    # 换了主体：不给别人签好的那个，现签。
+    assert await issue("erp", "bob") == "token-bob-1"
+    # 请求对得上：取用签好的，失败也照原样，不再找签发方。
+    assert await issue("erp", "alice") == "token-alice-1"
+    with pytest.raises(TokenProviderError, match="issuer_unavailable"):
+        await issue("crm", "alice")
+    assert route.call_count == 3
+    # 每个只用一次：再要就现签。
+    assert await issue("erp", "alice") == "token-alice-2"
+    assert route.call_count == 4

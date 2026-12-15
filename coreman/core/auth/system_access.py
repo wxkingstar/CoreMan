@@ -20,6 +20,7 @@ from coreman.core.auth.token_providers import (
     RESERVED_SYSTEM_KEYS as RESERVED_SYSTEM_KEYS,
 )
 from coreman.core.auth.token_providers import (
+    Prefetched,
     TokenProviderError,
     issue_system_token,
 )
@@ -386,6 +387,7 @@ async def build_system_access(
     withhold: bool = False,
     unprompted: bool = False,
     unprompted_note: bool = True,
+    prefetched: Prefetched | None = None,
 ) -> SystemAccess:
     """按系统选择签发方；external_key 仅供 builtin，任务预算可由体检等短任务缩小。
 
@@ -398,6 +400,8 @@ async def build_system_access(
     `unprompted`：没人点名的一轮：只停令牌会进运行环境的系统（env、mcp，后者让驱动显式禁用），
     不签发也就没有签发记录；平台代理的系统与目录凭据照常，本轮块列出停掉的系统
     （`UNPROMPTED_NOTE`）；`unprompted_note` 为假时不写这段说明（调度回合本来就不用这些系统）。
+    `prefetched`：调用方持有数据库行锁时，外部签发方的令牌要在拿锁之前签好：拿锁前带着它调
+    一遍（只取它记下的令牌，返回值不用），持锁时再带同一个调，签好的直接取用。
     """
     systems = await granted_systems(session, bot.id)
     # 目录工具只挂给能挂载它的运行时，而且至少一个系统配了 OpenAPI 地址：没配的系统挂上也查不到。
@@ -430,6 +434,7 @@ async def build_system_access(
         unattended=unattended,
         unprompted=unprompted,
         unprompted_note=unprompted_note,
+        prefetched=prefetched,
     )
     if unattended:
         # 不论签没签出来都写上：云签名代理不随业务系统授权，可能照样挂着。
@@ -454,6 +459,7 @@ async def _issue(
     unattended: bool,
     unprompted: bool,
     unprompted_note: bool,
+    prefetched: Prefetched | None,
 ) -> SystemAccess:
     """以发言者的身份签发本轮的令牌与目录凭据；`catalog` 只在能挂上目录时给。"""
     unavailable = SystemAccess(prompt=prompt, note=IDENTITY_UNAVAILABLE_NOTE if systems else "")
@@ -517,6 +523,7 @@ async def _issue(
                 issuer=issuer,
                 external_key=external_key,
                 providers=providers,
+                prefetched=prefetched,
             )
         except TokenProviderError as exc:
             failures.append(f"  - {system.name}：{ISSUE_FAILURE_HINTS.get(exc.code, ADMIN_HINT)}")
