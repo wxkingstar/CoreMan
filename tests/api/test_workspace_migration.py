@@ -3,7 +3,9 @@
 import base64
 import json
 import os
+import tempfile
 import uuid
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -18,6 +20,19 @@ from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_existing
 from tests.fakes.runtime_node import add_node_relay
 from tests.integration.worker_helpers import seed_bot
+
+
+@pytest.fixture
+def tmp_path() -> Iterator[Path]:
+    """本文件用路径短的临时目录，不用 pytest 自带的那个。
+
+    Claude Code 按工作目录的路径给会话目录起名，节点只在名字不超过 200 个字符时推算得出
+    （`Agent.project_dir_for`），再长会话就搬不过去。pytest 自带的临时目录在系统临时目录下还有
+    三四层（用户、第几次运行、并行时的 `popen-gwN`、用例名）：系统临时目录本身就长的机器上，
+    开发模式 worktree 这类路径并行跑时会超出这个长度。
+    """
+    with tempfile.TemporaryDirectory(prefix="cm-") as raw:
+        yield Path(raw).resolve()
 
 
 async def test_pending_workspace_is_not_claimed(db_session):

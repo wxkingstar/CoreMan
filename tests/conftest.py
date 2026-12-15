@@ -403,6 +403,20 @@ def _isolate_network_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _isolate_cli_login(
+    monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    """管理命令不带 `--as` 时走远程模式，用 `coreman login` 留在本机的登录去连它登录的地址。
+
+    开发机上有这份登录时，「没给 --as 应报错」的用例会失败，还会真的向那个地址发出请求：
+    测试里一律指到一个没有登录信息的目录。要用登录信息的用例自己再指到它的目录。
+    """
+    from coreman.admin_cli import remote
+
+    monkeypatch.setenv(remote.CONFIG_ENV, str(tmp_path_factory.getbasetemp() / "no-cli-login"))
+
+
+@pytest.fixture(autouse=True)
 def _opencode_cli_generation(monkeypatch: pytest.MonkeyPatch) -> None:
     """节点守护进程按 `opencode --version` 选命令：测试默认当作 1.x，不去跑（或往假 CLI 里记）这次
     探测；测 2.x 的用例自己改 `seats._opencode_generation`。"""
