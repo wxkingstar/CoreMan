@@ -162,6 +162,20 @@ class IntakeStage(ChatStageBase):
             # 「授权范围」：全部会话 / 只群聊 / 只单聊，改了要重新授权。
             if await assistant_range.intercept(session, ctx, bot, speaker, chat_id, text):
                 return None
+            # 助理只听所有者本人的：这一轮跑在他的沙箱里，带着他的知识页和各项授权，后面挂的
+            # 助理工具按助理取数、不再认人。网关按发言人分发，别人的消息正常到不了这里；到了
+            # 还对不上所有者的（含这里核验不过身份的），与上面几个命令一样就此结束、不回话。
+            if speaker.user_id is None or speaker.user_id != bot.owner_id:
+                ctx.log.warning("assistant_not_owner", identified=speaker.user_id is not None)
+                await tasks.finish(
+                    session,
+                    ctx.task.id,
+                    status="succeeded",
+                    result={"assistant": "not_owner"},
+                    only_active=True,
+                    bot_id=bot.id,
+                )
+                return None
         if bot.platform == "feishu" and not observe and not alert:
             from coreman.runtime.worker.feishu_escalations import consume_reply
 
