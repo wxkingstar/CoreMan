@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
+import pytest
 from sqlalchemy import select, update
 
 from coreman.core.db.models import (
@@ -15,10 +16,12 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
     Task,
+    TaskStream,
     WorkTask,
     WorkTaskEvent,
     WorkTaskRun,
 )
+from coreman.core.i18n.messages import msg
 from coreman.core.work_tasks import execute, flow, wakeups
 from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_execution import _run
@@ -43,6 +46,27 @@ def test_parse_reset_reads_claude_and_codex_notices():
     assert wakeups.parse_reset("You've hit your limit", now) is None
     # 认错的时间（超过 8 天）不用。
     assert wakeups.parse_reset("try again in 30 days", now) is None
+
+
+def test_parse_reset_strict_only_reads_times_that_need_no_guessing():
+    """给人看的恢复时间：只认告示里写明了的（带时区的时刻、「多久之后」），没写时区的不猜。"""
+    now = datetime(2026, 12, 4, 6, 0, tzinfo=UTC)
+    la = ZoneInfo("America/Los_Angeles")
+    assert wakeups.parse_reset(LIMIT, now, strict=True) == datetime(2026, 12, 4, 2, 30, tzinfo=la)
+    assert wakeups.parse_reset(
+        "You’ve hit your usage limit. Try again in 2 hours 13 minutes.", now, strict=True
+    ) == now + timedelta(hours=2, minutes=13)
+    # 没写时区、时区名认不出：节点本地时间是哪个时区平台不知道，不猜。
+    assert wakeups.parse_reset("You've hit your limit · resets 3pm", now, strict=True) is None
+    assert wakeups.parse_reset("try again at Dec 5th, 2026 3:05 PM.", now, strict=True) is None
+    assert wakeups.parse_reset("resets 3pm (Mars/Olympus)", now, strict=True) is None
+    # 不加 strict 时照旧按 UTC 算（任务等额度用的就是这个）。
+    assert wakeups.parse_reset("You've hit your limit · resets 3pm", now) == datetime(
+        2026, 12, 4, 15, 0, tzinfo=UTC
+    )
+    assert wakeups.parse_reset("resets 3pm (Mars/Olympus)", now) == datetime(
+        2026, 12, 4, 15, 0, tzinfo=UTC
+    )
 
 
 async def _turn(db_session, row: WorkTask) -> Task:
@@ -110,6 +134,59 @@ async def test_quota_limit_parks_the_task_and_resumes_at_reset_time(
     assert "额度" in queued.payload["work_note"]
     row = await _fresh(db_session, row)
     assert row.waiting_on["kind"] == "queue"
+
+
+async def _reply(db_session, turn: Task) -> str:
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == turn.id))
+    return stream.final_text
+
+
+@pytest.mark.parametrize("role", ["member", "platform_admin"])
+async def test_reply_of_a_turn_parked_for_quota_says_the_task_resumes_by_itself(
+    db_engine, db_session, monkeypatch, role
+):
+    """任务已停在等额度、到点自动接着做：回复不叫人重发；有权切换的人额度表照旧。"""
+    _, row, _, alice, _, _ = await _started(db_session)
+    alice.role = role
+    await db_session.commit()
+    done, _ = await _run(db_engine, db_session, monkeypatch, LIMIT)
+    row = await _fresh(db_session, row)
+    assert row.status == "waiting" and row.waiting_on["kind"] == "retry"
+    assert row.waiting_on["reason"] == "quota"
+
+    said = await _reply(db_session, done)
+    # 前一句照旧（发生了什么、预计何时恢复），运行时的英文原话不出现。
+    assert said.startswith("这位 AI 员工的额度用完了，这次没有处理完，预计 <local_datetime")
+    assert "hit your" not in said
+    assert msg("quota_exhausted_next_task") in said
+    assert msg("quota_exhausted_next") not in said
+    assert msg("quota_exhausted_next_admin") not in said
+    assert (msg("rl_quota_title") in said) == (role == "platform_admin")
+
+
+async def test_reply_still_asks_to_resend_once_quota_retries_are_used_up(
+    db_engine, db_session, monkeypatch
+):
+    """一天里等额度的次数用完：任务不再自动接着做（停下等人），回复照旧说等恢复后重发。"""
+    _, row, _, alice, _, _ = await _started(db_session)
+    for _ in range(wakeups.MAX_QUOTA_RETRIES):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=row.id,
+                kind=wakeups.PARKED,
+                actor_type="system",
+                agent_detail={"reason": "quota"},
+            )
+        )
+    await db_session.commit()
+    done, _ = await _run(db_engine, db_session, monkeypatch, LIMIT)
+    assert done.error_code == "rate_limited"
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["kind"] == "human" and row.waiting_on["user_id"] == str(alice.id)
+
+    said = await _reply(db_session, done)
+    assert msg("quota_exhausted_next") in said
+    assert msg("quota_exhausted_next_task") not in said
 
 
 async def test_quota_switch_moves_the_resume_time_earlier(db_session):
