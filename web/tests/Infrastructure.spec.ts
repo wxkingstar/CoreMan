@@ -450,6 +450,20 @@ describe('Infrastructure management', () => {
     wrapper.unmount()
   })
 
+  it('does not load or advertise companion skills when changing assistant grants', async () => {
+    const lookup = { ...erp, key: 'lookup', token_delivery: 'mcp' as const, companion_skill_id: 'sk1' }
+    vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [lookup, { ...lookup, key: 'other' }] })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: true, system_keys: ['other'], write_keys: [], version: 2 })
+    const wrapper = mount(SystemGrants, { props: { botId: 'assistant1' }, global: { plugins } })
+    await flushPromises()
+    expect(allSkills).not.toHaveBeenCalled()
+    await wrapper.get('input[value="lookup"]').setValue(true)
+    await wrapper.get('input[value="other"]').setValue(false)
+    expect(wrapper.find('[data-test="companion-lookup"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="companion-other"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('tells which companion skill a grant change installs or removes', async () => {
     const lookup = { ...erp, key: 'lookup', name: 'Lookup', token_delivery: 'mcp' as const, mcp_url: 'https://mcp.example.test/mcp', companion_skill_id: 'sk1' }
     const other = { ...lookup, key: 'other', name: 'Other' }

@@ -22,10 +22,10 @@ const envOf = (s: BusinessSystem): SystemEnvironment => s.environment === 'test'
 const shown = computed(() => options.value.filter(s => envOf(s) === env.value))
 const checkedIn = (e: SystemEnvironment) => options.value.filter(s => envOf(s) === e && keys.value.includes(s.key)).length
 function setWrite(key: string, on: boolean) { writes.value = on ? [...new Set([...writes.value, key])] : writes.value.filter(k => k !== key) }
-// 配套技能：保存后新授权的系统会自动安装，撤销的系统会卸掉随它装上的技能
+// 普通机器人的配套技能：保存后新授权的系统会自动安装，撤销的系统会卸掉随它装上的技能
 const skillNames = ref<Record<string, string>>({})
 function companionChange(system: BusinessSystem): 'install' | 'uninstall' | null {
-  if (!system.companion_skill_id) return null
+  if (isAssistant.value || !system.companion_skill_id) return null
   const now = keys.value.includes(system.key), before = saved.value.includes(system.key)
   return now && !before ? 'install' : !now && before ? 'uninstall' : null
 }
@@ -40,7 +40,7 @@ async function load() {
     for (let page = 1; ; page++) { const data = await systems.list(page); all.push(...data.items); if (all.length >= data.total || !data.items.length) break }
     options.value = all.filter(s => s.enabled && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
     // 技能名只用于提示，取不到时提示里不写名字
-    if (options.value.some(s => s.companion_skill_id)) {
+    if (!isAssistant.value && options.value.some(s => s.companion_skill_id)) {
       void allSkills().then(rows => { skillNames.value = Object.fromEntries(rows.map(s => [s.id, s.name])) }, () => {})
     }
   } catch (e) { loadError.value = errorMessage(e); ElMessage.error(loadError.value) } finally { loading.value = false }
