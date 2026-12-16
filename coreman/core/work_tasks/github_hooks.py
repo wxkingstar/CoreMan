@@ -223,7 +223,13 @@ async def _get(client: httpx.AsyncClient, token: str | None, path: str) -> Any:
         log.warning("github_hooks_api_failed", error=type(exc).__name__)
         return None
     if response.status_code != 200:
-        log.warning("github_hooks_api_failed", status=response.status_code)
+        log.warning(
+            "github_hooks_api_failed",
+            status=response.status_code,
+            path=path.partition("?")[0],
+            # 令牌缺权限时 GitHub 在这个响应头里写明要哪一项（如 checks=read）。
+            needs=response.headers.get("x-accepted-github-permissions"),
+        )
         return None
     return response.json()
 
