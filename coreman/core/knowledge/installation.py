@@ -411,6 +411,7 @@ async def recover_installations(session: AsyncSession, now: Any) -> int:
             if task is not None and task.status in tasks.OPEN:
                 continue
             row.status, row.install_task_id = "failed", None
+            row.install_failures += 1
             row.error_message = "安装任务已中断，请检查实例状态后重新提交；不会自动重试。"
             count += 1
     return count

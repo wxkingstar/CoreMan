@@ -432,6 +432,12 @@ async def switch_relay(
                 item.status = "failed"
                 item.error_message = "实例已切换，原授权仍保留，请重新安装以确认目标实例代码。"
                 moved_skills.append(item)
+            # 换了目录所在的节点，之前装不上的原因多半不在了：连续失败次数清零，全局技能的自动
+            # 重试从头算间隔，不用等满上一台节点攒下的退避。
+            for item in await session.scalars(
+                select(BotSkill).where(BotSkill.bot_id == bot.id, BotSkill.install_failures > 0)
+            ):
+                item.install_failures = 0
     old_relay_id, old_model, old_effort = bot.relay_server_id, bot.model, bot.effort_level
     old_directory = bot.working_dir
     if memory_status != "unchanged":
