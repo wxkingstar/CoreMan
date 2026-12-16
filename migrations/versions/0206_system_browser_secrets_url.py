@@ -11,8 +11,8 @@ The columns are nullable and additive: old processes neither read nor write them
 import sqlalchemy as sa
 from alembic import op
 
-revision = "0205"
-down_revision = "0204"
+revision = "0206"
+down_revision = "0205"
 branch_labels = None
 depends_on = None
 
