@@ -1299,9 +1299,20 @@ async def _wait_for_write_card(
     body: str,
     chat_task_id: int,
 ) -> str:
-    """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。"""
+    """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。
+
+    写明卡发在哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
+    不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到（T-5131）。"""
     user = await session.get(User, confirmer)
-    said = f"等{name_of(user)}在确认卡上确认这一轮的写操作，点了才执行"
+    where = await systems_confirm.awaiting_where(session, chat_task_id)
+    if where == "single":
+        me = await session.get(Bot, bot_id)
+        place = f"，卡私聊发给了他（在他和{me.name if me else '执行员工'}的私聊里，不在群里）"
+    elif where == "group":
+        place = "，卡发在群里"
+    else:
+        place = ""
+    said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"
     row.status, row.ask, row.closed_at = "waiting", None, None
     row.waiting_on = {
         "kind": "human",

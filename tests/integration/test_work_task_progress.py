@@ -1302,3 +1302,79 @@ async def test_items_are_checked_when_asked(db_session):
             db_session, root, lead, "ask_human", {"question": "定", "context": "背景", **extra}
         )
         assert made.get("error"), extra
+
+
+async def test_what_was_decided_for_him_shows_on_the_card_and_can_be_changed(db_session):
+    """替他定了的事（settled）在卡上逐条显示定成什么、依据什么，他能逐条改（T-4927）。"""
+    lead, _, _, root = await _setup(db_session)
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {
+            "question": "代班半额还剩几件事请定",
+            "context": "两份报告的待定问题都在下面",
+            "items": [
+                {
+                    "question": "[半额报告 Q1] 关键动作算哪些",
+                    "options": ["K1+K2+K3", "只算 K2"],
+                    "recommended": "K1+K2+K3",
+                }
+            ],
+            "settled": [
+                {
+                    "question": "[半额报告 Q4] 排行表怎么展示半额业绩",
+                    "decision": "主列显示调整后业绩",
+                    "basis": "报告推荐 A",
+                },
+                {
+                    "question": "[对齐报告 #2] 计数方式",
+                    "decision": "按日去重后相加",
+                    "basis": "你说口径和总览一致",
+                },
+            ],
+        },
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    items = child.ask["items"]
+    assert [i["key"] for i in items] == ["q1", "q2", "q3"]
+    assert items[1]["settled"] and items[1]["recommended"] == "a"
+    assert "已按「主列显示调整后业绩」定，依据：报告推荐 A" in items[1]["question"]
+    (card,) = await _progress_items(db_session, root)
+    shown = json.dumps(card.payload["card"], ensure_ascii=False)
+    assert "[半额报告 Q4]" in shown and "同意这样定（推荐）" in shown
+    text, _, changed = service.items_answer(child.ask, {"q3": "b"}, {"q3": "按提交日"})
+    assert changed == 1
+    assert "2. [半额报告 Q4] 排行表怎么展示半额业绩" in text and "同意这样定（推荐）" in text
+    assert "不同意，备注里写怎么定（没按推荐" in text and "备注：按提交日" in text
+
+
+async def test_saying_he_need_not_choose_is_refused(db_session):
+    """context 里写「不用你选」等于替他定了又不让他改：拒绝，要求改用 settled。"""
+    lead, _, _, root = await _setup(db_session)
+    items = [
+        {"question": "一", "options": ["是", "否"]},
+        {"question": "二", "options": ["是", "否"]},
+    ]
+    made = await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "定", "context": "以下几处按和总览一致处理，不用你选", "items": items},
+    )
+    assert made["error"] and "settled" in made["message"]
+    bad = [
+        {"settled": [{"question": "一", "decision": "A", "basis": ""}]},
+        {"settled": [{"question": "一", "decision": "A" * 41, "basis": "推荐"}]},
+        {
+            "items": [{"question": str(n), "options": ["是"]} for n in range(10)],
+            "settled": [{"question": str(n), "decision": "A", "basis": "推荐"} for n in range(6)],
+        },
+    ]
+    for extra in bad:
+        made = await _tool(
+            db_session, root, lead, "ask_human", {"question": "定", "context": "背景", **extra}
+        )
+        assert made.get("error"), extra
