@@ -407,6 +407,34 @@ def _from_events(
     return not failed, failed, len(runs)
 
 
+async def _action_jobs(
+    client: httpx.AsyncClient,
+    token: str,
+    repo: str,
+    head: str,
+    deploy: dict[str, dict[str, str]],
+) -> dict[str, Any] | None:
+    """用 Actions 接口凑出和 check-runs 同样的明细：这个提交上各 workflow（发布的除外）的 job。
+
+    有 workflow 没跑完时直接返回 workflow 本身（调用方见到没跑完就接着等）；某个 workflow
+    的 job 查不到时整个 workflow 算一项。接口被拒返回 None。
+    """
+    data = await _get(client, token, f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100")
+    runs = data.get("workflow_runs") if isinstance(data, dict) else None
+    if runs is None:
+        return None
+    runs = [r for r in runs if not deploy_env(repo, str(r.get("name") or ""), deploy)]
+    if any(r.get("status") != "completed" for r in runs):
+        return {"check_runs": runs}
+    checks: list[dict[str, Any]] = []
+    for run in runs:
+        path = f"/repos/{repo}/actions/runs/{run.get('id')}/jobs?per_page=100"
+        got = await _get(client, token, path)
+        jobs = got.get("jobs") if isinstance(got, dict) else None
+        checks += jobs or [run]
+    return {"check_runs": checks}
+
+
 async def current_head(
     session: AsyncSession,
     repo: str,
@@ -448,7 +476,8 @@ async def ci_result(
     """等的那个 PR 的 CI 跑完没有。返回（结果或 None，看过的最新事件 id）。
 
     有令牌时以 GitHub 的检查明细为准（job 名字准），只在有新的「跑完」事件时才去查；
-    没令牌时按收到的事件算。
+    check-runs 被拒（细粒度令牌没有 Checks 权限）时改用 Actions 接口查各 workflow 的 job；
+    没令牌或都查不到时按收到的事件算。
     """
     repo, number = str(ci.get("repo") or ""), int(ci.get("number") or 0)
     head = str(ci.get("head_sha") or "")
@@ -469,6 +498,8 @@ async def ci_result(
         data = await _get(
             client, cfg.token, f"/repos/{repo}/commits/{head}/check-runs?per_page=100"
         )
+        if data is None:
+            data = await _action_jobs(client, cfg.token, repo, head, cfg.deploy)
         runs = (data or {}).get("check_runs") if isinstance(data, dict) else None
         if runs:
             if any(r.get("status") != "completed" for r in runs):
