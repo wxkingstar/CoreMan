@@ -4111,7 +4111,11 @@ async def test_skills_whose_files_arrived_are_not_reinstalled(
             BotSkill(bot_id=bot.id, skill_id=skills["gone"].id, status="installed"),
             # 之前就装坏了的：文件在也照旧重装。
             BotSkill(
-                bot_id=bot.id, skill_id=skills["broken"].id, status="failed", installed_at=utcnow()
+                bot_id=bot.id,
+                skill_id=skills["broken"].id,
+                status="failed",
+                installed_at=utcnow(),
+                install_failures=5,
             ),
             BotSkill(bot_id=bot.id, skill_id=skills["docs"].id, status="installed"),
         ]
@@ -4177,6 +4181,9 @@ async def test_skills_whose_files_arrived_are_not_reinstalled(
         assert sorted(reinstalled) == sorted(skill.id for skill in skills.values())
         assert len(asked) == (0 if case in ("setting-off", "old-target") else 1)
     assert (await status("gone"))[0] == "failed"
+    # 换了节点：上一台攒下的连续失败次数清零，自动重试从头算间隔。
+    broken = await db_session.get(BotSkill, (bot.id, skills["broken"].id), populate_existing=True)
+    assert broken.install_failures == 0
 
 
 def _ticking_clock(monkeypatch):

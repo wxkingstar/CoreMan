@@ -18,11 +18,12 @@ from coreman.core.db.models import (
 )
 from coreman.core.knowledge import global_skills
 from coreman.core.knowledge import installation as installs
+from coreman.core.relay.agent_client import AgentError
 from coreman.core.timeutils import utcnow
 from coreman.runtime.worker import skill_install
 from tests.api.conftest import login_as, login_existing
 from tests.api.test_bot_skills import execute
-from tests.integration.worker_helpers import seed_bot
+from tests.integration.worker_helpers import build_ctx, seed_bot
 
 
 async def prepare(client, session, monkeypatch):
@@ -193,6 +194,133 @@ async def test_unglobal_keep_installed_and_failed_retry(client, db_session, db_e
     db_session.expire_all()
     row = await db_session.get(BotSkill, (bot_id, skill_id))
     assert row.status == "installed" and not row.installed_globally
+
+
+# （连续失败次数，距上次排队多久，自动重试是否到点）：等 1、2、4、8、16 小时，之后一直 24 小时。
+BACKOFF = [
+    (1, timedelta(minutes=59), False),
+    (1, timedelta(minutes=61), True),
+    (2, timedelta(minutes=119), False),
+    (2, timedelta(minutes=121), True),
+    (3, timedelta(hours=3), False),
+    (3, timedelta(hours=4, minutes=1), True),
+    (5, timedelta(hours=15, minutes=59), False),
+    (5, timedelta(hours=16, minutes=1), True),
+    (6, timedelta(hours=23, minutes=59), False),
+    (6, timedelta(hours=24, minutes=1), True),
+    # 封顶之后不再加长；次数再大，两边的算式都不能溢出。
+    (2000, timedelta(hours=23, minutes=59), False),
+    (2000, timedelta(hours=24, minutes=1), True),
+    # 加计数之前失败的行计数是 0，按第 1 次算。
+    (0, timedelta(minutes=59), False),
+    (0, timedelta(minutes=61), True),
+]
+
+
+async def test_failed_auto_install_backs_off_by_consecutive_failures(
+    client, db_session, monkeypatch
+):
+    bot, _, skill, cipher, _ = await prepare(client, db_session, monkeypatch)
+    actor = await login_as(client, db_session, role="ai_committee")
+    await toggle(client, skill.id, is_global=True)
+    row = await db_session.get(BotSkill, (bot.id, skill.id))
+    now = utcnow()
+
+    async def pending(retry_failed):
+        return await global_skills.pending_bots(
+            db_session, skill.id, now, retry_failed=retry_failed, limit=10
+        )
+
+    async def queue(retry_failed):
+        return await global_skills.install_one(
+            db_session,
+            cipher,
+            bot=bot,
+            skill=skill,
+            actor=actor,
+            retry_failed=retry_failed,
+            now=now,
+        )
+
+    for failures, waited, due in BACKOFF:
+        row.status, row.install_task_id = "failed", None
+        row.install_failures, row.updated_at = failures, now - waited
+        await db_session.commit()
+        case = f"failures={failures} waited={waited}"
+        # 调度器挑人的 SQL 与逐个排队前的 Python 复核是同一条规则。
+        assert await pending(False) == ([bot.id] if due else []), case
+        # 管理员重新勾选不看退避。
+        assert await pending(True) == [bot.id], case
+        assert await queue(False) is due, case
+        if not due:
+            assert await queue(True), case
+        assert row.status == "installing" and row.install_failures == failures, case
+
+
+async def test_install_failures_lengthen_the_retry_and_reset_on_success(
+    client, db_session, db_engine, monkeypatch
+):
+    bot, _, skill, cipher, _ = await prepare(client, db_session, monkeypatch)
+    succeed = skill_install.call_agent
+    await login_as(client, db_session, role="ai_committee")
+
+    async def refuse(relay, cipher, operation, payload):
+        raise AgentError("x", code="operation_failed", detail="操作失败（退出码 128）")
+
+    monkeypatch.setattr(skill_install, "call_agent", refuse)
+    await toggle(client, skill.id, is_global=True)
+    row = await db_session.get(BotSkill, (bot.id, skill.id))
+    # 节点一直装不上：每失败一次计数加一，调度器下一次重试等得更久。
+    for failures, hours in ((1, 1), (2, 2), (3, 4)):
+        task = await execute(db_session, db_engine, row.install_task_id)
+        assert task.status == "failed"
+        await db_session.refresh(row)
+        assert (row.status, row.install_failures) == ("failed", failures)
+        row.updated_at = utcnow() - timedelta(hours=hours) + timedelta(minutes=30)
+        await db_session.commit()
+        assert await global_skills.sweep(db_session, cipher) == 0
+        row.updated_at = utcnow() - timedelta(hours=hours, minutes=1)
+        await db_session.commit()
+        assert await global_skills.sweep(db_session, cipher) == 1
+        await db_session.commit()
+    # 装上后清零：以后再失败，从 1 小时重新算起。
+    monkeypatch.setattr(skill_install, "call_agent", succeed)
+    task = await execute(db_session, db_engine, row.install_task_id)
+    assert task.status == "succeeded", task.error_message
+    await db_session.refresh(row)
+    assert (row.status, row.install_failures) == ("installed", 0)
+
+
+async def test_interrupted_install_counts_as_a_failure(client, db_session, monkeypatch):
+    bot, _, skill, _, _ = await prepare(client, db_session, monkeypatch)
+    await login_as(client, db_session, role="ai_committee")
+    await toggle(client, skill.id, is_global=True)
+    row = await db_session.get(BotSkill, (bot.id, skill.id))
+    # 安装任务没收尾就终结了（如 worker 中断）：恢复时标记失败，同样计一次。
+    task = await db_session.get(Task, row.install_task_id)
+    task.status = "failed"
+    await db_session.commit()
+    assert await installs.recover_installations(db_session, utcnow()) == 1
+    await db_session.commit()
+    assert (row.status, row.install_failures) == ("failed", 1)
+
+
+async def test_cancelled_install_does_not_count_as_a_failure(
+    client, db_session, db_engine, monkeypatch
+):
+    bot, _, skill, _, _ = await prepare(client, db_session, monkeypatch)
+    await login_as(client, db_session, role="ai_committee")
+    await toggle(client, skill.id, is_global=True)
+    row = await db_session.get(BotSkill, (bot.id, skill.id))
+    task = await db_session.get(Task, row.install_task_id)
+    task.status, task.claimed_at, task.heartbeat_at = "running", utcnow(), utcnow()
+    await db_session.commit()
+    ctx = build_ctx(db_engine, task)
+    # 安装中途被取消（如进程排空）：行照样落到失败，但不是节点装不上，不计进连续失败次数。
+    ctx.request_cancel("worker_drain")
+    await skill_install.SkillInstallHandler().run(ctx)
+    await db_session.refresh(row)
+    assert (row.status, row.install_failures) == ("failed", 0)
 
 
 async def test_worker_refuses_global_install_after_unglobal(

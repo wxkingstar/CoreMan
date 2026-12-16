@@ -117,6 +117,8 @@ class BotSkill(TimestampMixin, Base):
     installed_by_system: Mapped[str | None] = mapped_column(Text)
     # 因全局技能自动安装；取消全局时只卸载这类行，手动装过的留给员工。
     installed_globally: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 连续安装失败次数，装上后清零；全局技能的自动重试据此加长间隔。
+    install_failures: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     revision: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     __mapper_args__ = {"version_id_col": revision}
 
