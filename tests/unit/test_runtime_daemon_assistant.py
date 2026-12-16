@@ -80,6 +80,13 @@ class Untouchable:
         raise AssertionError(f"standard turns must not touch the assistant path ({name})")
 
 
+async def test_extensions_cannot_be_forwarded_to_resident_driver(node):
+    frames = await run(
+        node, {"assistant_extensions": {"version": 1, "skills": []}, "working_dir": "bot-1"}
+    )
+    assert frames[-1]["error"] == "execution_failed"
+
+
 async def test_standard_turn_reaches_the_resident_driver_unchanged(node):
     node.assistant = Untouchable()
     received: list[dict] = []
@@ -161,6 +168,11 @@ async def test_capability_follows_the_self_test(node, monkeypatch):
     assert node.capabilities["claude"]["assistant_sandbox_v1"] is True
     assert node.capabilities["opencode"]["assistant_sandbox_v1"] is False
     assert node.heartbeat_body()["claude"]["assistant_sandbox_v1"] is True
+    assert node.heartbeat_body()["claude"]["assistant_extensions_v1"] is False
+    node.assistant.extensions.add("claude")
+    await node.discover()
+    assert node.heartbeat_body()["claude"]["assistant_extensions_v1"] is True
+    assert node.heartbeat_body()["codex"]["assistant_extensions_v1"] is False
 
 
 async def test_discovery_survives_a_broken_assistant(node, monkeypatch):

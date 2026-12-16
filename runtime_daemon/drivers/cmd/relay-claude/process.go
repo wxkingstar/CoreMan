@@ -99,6 +99,10 @@ func buildClaudeArgs(req *openai.ChatCompletionRequest, model string, prompt []p
 	// environment; the CLI expands ${..._TOKEN} in the header itself.
 	servers := map[string]any{}
 	var denied []string
+	if req.ManagedAssistant {
+		args = append(args, "--strict-mcp-config", "--setting-sources", "user")
+		denied = append(denied, "WebSearch", "WebFetch")
+	}
 	for _, cfg := range []struct {
 		name, prefix string
 		enabled      bool

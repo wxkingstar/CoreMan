@@ -202,6 +202,8 @@ def fake_runner(probe: dict[str, bool], *, start_rc: int = 0, version_rc: int = 
         command = argv[argv.index("--") + 1 :]
         if command == ["true"]:
             return subprocess.CompletedProcess(argv, start_rc, "", "")
+        if command == ["claude", "--help"]:
+            return subprocess.CompletedProcess(argv, 0, "--strict-mcp-config --setting-sources", "")
         if "--version" in command:
             return subprocess.CompletedProcess(argv, version_rc, "1.0.0\n", "")
         return subprocess.CompletedProcess(argv, 0, json.dumps(probe) + "\n", "")
@@ -219,6 +221,13 @@ def test_self_test_marks_providers_whose_cli_runs(tmp_path, monkeypatch):
         inputs(tmp_path), system_name="Linux", bwrap="/usr/bin/bwrap", runner=runner
     )
     assert result.providers == {"claude": True, "codex": False}
+    assert result.extensions == {"claude"}
+    managed = next(c for c in calls if "--help" in c)
+    assert "--tmpfs /work --bind" in " ".join(managed)
+    assert "/files" in managed
+    index = managed.index("/turn/config/skills")
+    assert managed[index - 2] == "--ro-bind"
+    assert managed[index - 1].endswith("/skills")
     assert result.code == ""
     probe = next(c for c in calls if "-c" in c)
     assert str(tmp_path / "projects") in probe[-1]

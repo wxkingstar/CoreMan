@@ -35,7 +35,14 @@ from typing import Any
 
 import httpx
 
-from runtime_daemon import egress, sandbox, transcripts, turn_credentials, workspace
+from runtime_daemon import (
+    assistant_extensions,
+    egress,
+    sandbox,
+    transcripts,
+    turn_credentials,
+    workspace,
+)
 
 LOG = logging.getLogger("coreman-runtime")
 DEFAULT_LIMIT = 8
@@ -65,6 +72,7 @@ MESSAGES = {
     "credential_unreadable": "节点上的登录文件读不懂",
     "credential_expiring": "节点上的登录令牌即将到期，等普通轮次刷新后再试",
     "transcript_unavailable": "取不到这个会话的转录",
+    "extensions_unavailable": "无法加载本轮获批的技能",
     "workdir_missing": "工作目录已不在原处",
     "workdir_busy": "工作目录正在删除或存储没有响应，稍后再试",
 }
@@ -104,6 +112,7 @@ class TurnPlan:
     transfer: str
     restore: bool
     session_id: str
+    skills: tuple[assistant_extensions.Skill, ...] | None
 
 
 class DoneGate:
@@ -188,13 +197,24 @@ def plan_turn(
     if data.get("worktree") or data.get("add_dirs"):
         raise ValueError("个人助理的轮次不支持 worktree 与 add_dirs")
     workdir = _workdir(data, workspace_root)
-    body = {k: v for k, v in data.items() if k not in ("sandbox", "transcript", "worktree")}
+    body = {
+        k: v
+        for k, v in data.items()
+        if k
+        not in ("sandbox", "transcript", "worktree", "assistant_extensions", "managed_assistant")
+    }
+    skills = None
+    if "assistant_extensions" in data:
+        skills = assistant_extensions.parse(data["assistant_extensions"])
+        body["managed_assistant"] = True
+
     body["working_dir"] = sandbox.INSIDE_WORK
     if body.get("system_prompt_file"):
         path = Path(body["system_prompt_file"]).resolve()
         if not path.is_relative_to(workdir):
             raise ValueError("system_prompt_file 必须在工作目录里")
-        body["system_prompt_file"] = f"{sandbox.INSIDE_WORK}/{path.relative_to(workdir).as_posix()}"
+        base = sandbox.INSIDE_FILES if skills is not None else sandbox.INSIDE_WORK
+        body["system_prompt_file"] = f"{base}/{path.relative_to(workdir).as_posix()}"
     if provider == "claude":
         # 查外部资料走平台的工具：CLI 自带的联网搜索与抓取一律关掉。
         settings = json.loads(body["settings"]) if body.get("settings") else {}
@@ -205,6 +225,12 @@ def plan_turn(
             raise ValueError("settings.permissions 必须是对象")
         deny = [*(permissions.get("deny") or []), "WebSearch", "WebFetch"]
         permissions["deny"] = list(dict.fromkeys(deny))
+        if skills is not None:
+            settings = {
+                "permissions": {"deny": permissions["deny"]},
+                "disableAllHooks": True,
+                "autoMemoryEnabled": False,
+            }
         body["settings"] = json.dumps(settings)
     return TurnPlan(
         provider,
@@ -213,6 +239,7 @@ def plan_turn(
         str(transcript["transfer"]),
         bool(transcript["restore"]),
         str(data.get("session_id") or ""),
+        skills,
     )
 
 
@@ -222,6 +249,7 @@ class AssistantTurns:
     def __init__(self, daemon: Any) -> None:
         self.daemon = daemon
         self.ready: dict[str, bool] = dict.fromkeys(sandbox.PROVIDERS, False)
+        self.extensions: set[str] = set()
         self.code = "not_tested"
         self.active: set[str] = set()
         # 在跑的轮次各自的工作目录（主机上的真实路径）：删目录前核对没有轮次正在用它。
@@ -338,6 +366,7 @@ class AssistantTurns:
                 result.code or "ok",
             )
         self.ready, self.code = result.providers, result.code
+        self.extensions = result.extensions
 
     async def sweep(self) -> None:
         """上一轮异常退出、或传不上去留下的本轮目录：再传一次转录，然后无论如何都删除。
@@ -510,6 +539,8 @@ class AssistantTurns:
         """跑一轮；回给平台的帧（含收尾帧）都在这里发。"""
         plan = plan_turn(provider, data, workspace_root=Path(self.daemon.config["workspace_root"]))
         refused = self._admission(provider)
+        if plan.skills is not None and provider not in self.extensions:
+            refused = "sandbox_unavailable"
         if refused is not None:
             await self.refuse(frames, refused, plan.transfer)
             return
@@ -553,6 +584,8 @@ class AssistantTurns:
             }
             try:
                 layout.create()
+                if plan.skills is not None:
+                    (layout.root / "skills").mkdir(mode=0o700)
                 layout.meta.write_text(json.dumps(meta))
                 layout.meta.chmod(0o600)
             except OSError as exc:
@@ -579,6 +612,17 @@ class AssistantTurns:
                         )
                     except transcripts.BadBundle:
                         LOG.warning("Assistant transcript bundle rejected")
+            if plan.skills is not None:
+                try:
+                    await asyncio.wait_for(
+                        assistant_extensions.prepare(
+                            self.daemon.http, plan.transfer, plan.skills, layout.root / "skills"
+                        ),
+                        TRANSFER_DEADLINE,
+                    )
+                except Exception as exc:  # noqa: BLE001 任一下载、解压或校验失败都拒绝本轮。
+                    LOG.warning("Assistant skills unavailable: %s", type(exc).__name__)
+                    raise Refused("extensions_unavailable") from None
             if not sandbox.link_cli(layout, provider):
                 raise Refused("sandbox_unavailable")
             policy = egress.turn_policy(
@@ -724,6 +768,7 @@ class AssistantTurns:
                 *self.extra_ro(),
             ],
             credential=credential_file,
+            managed=plan.skills is not None,
             workspace_root=Path(self.daemon.config["workspace_root"]),
         )
         command = sandbox.bridge_command(sys.executable, bridge, sandbox.driver_command(binary))

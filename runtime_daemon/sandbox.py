@@ -32,6 +32,8 @@ from typing import Any
 
 # 节点心跳里声明「这一种 AI 能在沙箱里跑助理轮次」的能力名。
 CAPABILITY = "assistant_sandbox_v1"
+EXTENSIONS = "assistant_extensions_v1"
+INSIDE_FILES = "/files"
 # 能进沙箱的 AI。OpenCode 暂不支持（凭据与出网地址另算，见计划「待所有者确认的取舍」）。
 PROVIDERS = ("claude", "codex")
 # 沙箱里的固定路径：转录里记的工作目录永远是 /work，换节点还原也续得上。
@@ -255,6 +257,7 @@ class Launch:
     system: Sequence[str] = field(default_factory=system_mounts)
     # 员工工作目录的根：只读挂载根不能包含它，也不能落在它里面（会把别的员工的目录带进沙箱）。
     workspace_root: Path | None = None
+    managed: bool = False
 
 
 def _ro_roots(launch: Launch) -> list[Path]:
@@ -301,7 +304,12 @@ def bwrap_argv(launch: Launch, command: Sequence[str]) -> list[str]:
         args += ["--ro-bind", path, path]
     for name, inside in INSIDE.items():
         args += ["--bind", str(layout.host(name)), inside]
-    args += ["--bind", str(launch.workdir), INSIDE_WORK]
+    if launch.managed:
+        # 项目配置、钩子和技能都不能从持久目录自动加载。
+        args += ["--tmpfs", INSIDE_WORK, "--bind", str(launch.workdir), INSIDE_FILES]
+        args += ["--ro-bind", str(layout.root / "skills"), f"{INSIDE['config']}/skills"]
+    else:
+        args += ["--bind", str(launch.workdir), INSIDE_WORK]
     if launch.credential is not None:
         target = f"{INSIDE['config']}/{CREDENTIAL_FILE[launch.provider]}"
         args += ["--ro-bind", str(launch.credential), target]
@@ -397,6 +405,7 @@ class SelfTestResult:
 
     providers: dict[str, bool]
     code: str = ""
+    extensions: set[str] = field(default_factory=set)
 
 
 Runner = Callable[..., subprocess.CompletedProcess]
@@ -492,7 +501,13 @@ def self_test(
         # 探测那一次也挂上所有 CLI 的只读根：「看不见的路径」要在真实一轮的挂载下证明。
         cli_roots = list(dict.fromkeys(p for mounts in inputs.clis.values() for p in mounts))
 
-        def run(provider: str, command: Sequence[str], extra: Sequence[Path] = ()) -> Any:
+        def run(
+            provider: str,
+            command: Sequence[str],
+            extra: Sequence[Path] = (),
+            *,
+            managed: bool = False,
+        ) -> Any:
             launch = Launch(
                 bwrap=bwrap,
                 layout=layout,
@@ -502,6 +517,7 @@ def self_test(
                 ro_paths=[*ro, *extra],
                 system=inputs.system,
                 workspace_root=inputs.workspace_root,
+                managed=managed,
             )
             return runner(
                 bwrap_argv(launch, command),
@@ -529,17 +545,43 @@ def self_test(
             for name in ("hidden", "readonly", "offline", "bridge", "umask"):
                 if checks.get(name) is not True:
                     return SelfTestResult(providers, f"{name}_check_failed")
+            extensions = set()
+            (layout.root / "skills").mkdir()
             for provider in PROVIDERS:
                 mounts = inputs.clis.get(provider) or ()
                 if mounts and link_cli(layout, provider):
                     result = run(provider, [provider, "--version"], mounts)
                     providers[provider] = result.returncode == 0
+                    if not providers[provider]:
+                        continue
+                    if provider == "claude":
+                        commands = [["claude", "--help"]]
+                        required = ("--strict-mcp-config", "--setting-sources")
+                    else:
+                        commands = [
+                            ["codex", "exec", "--help"],
+                            ["codex", "exec", "resume", "--help"],
+                        ]
+                        required = ("--ignore-user-config", "--ignore-rules")
+                    try:
+                        for command in commands:
+                            help_result = run(provider, command, mounts, managed=True)
+                            if help_result.returncode or not all(
+                                f in help_result.stdout for f in required
+                            ):
+                                break
+                        else:
+                            extensions.add(provider)
+                    except (OSError, subprocess.SubprocessError):
+                        continue
         except ValueError as exc:
             code = "unsafe_mount" if str(exc) == "unsafe_mount" else "probe_failed"
             return SelfTestResult(dict.fromkeys(PROVIDERS, False), code)
         except (OSError, subprocess.SubprocessError):
             return SelfTestResult(dict.fromkeys(PROVIDERS, False), "sandbox_start_failed")
-        return SelfTestResult(providers, "" if any(providers.values()) else "cli_unavailable")
+        return SelfTestResult(
+            providers, "" if any(providers.values()) else "cli_unavailable", extensions
+        )
     finally:
         if denier is not None:
             denier.close()

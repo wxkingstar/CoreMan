@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import tarfile
@@ -18,11 +19,80 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from runtime_daemon import assistant_turns, sandbox, transcripts, turn_credentials
+from runtime_daemon import (
+    assistant_extensions,
+    assistant_turns,
+    sandbox,
+    transcripts,
+    turn_credentials,
+)
 from runtime_daemon.assistant_turns import AssistantTurns, DoneGate, plan_turn
 
 TRANSFER = "0" * 31 + "1"
 SSE = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
+
+
+def package(path="SKILL.md", kind=tarfile.REGTYPE):
+    buf = io.BytesIO()
+    with tarfile.open(mode="w:gz", fileobj=buf) as archive:
+        data = b"---\nname: demo\n---\n"
+        entry = tarfile.TarInfo(path)
+        entry.type = kind
+        entry.size = len(data) if entry.isfile() else 0
+        archive.addfile(entry, io.BytesIO(data))
+    body = buf.getvalue()
+    item = dict(
+        release_id="00000000-0000-0000-0000-000000000001",
+        sha256=hashlib.sha256(body).hexdigest(),
+        size=len(body),
+        name="demo",
+    )
+    return item, body
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        {"size": True},
+        {"size": 10 * 1024**2 + 1},
+        {"release_id": "../id"},
+        {"name": "../demo"},
+        {"sha256": "invalid"},
+    ],
+)
+def test_invalid_skill_metadata(invalid):
+    item, _ = package()
+    with pytest.raises(ValueError):
+        assistant_extensions.parse({"version": 1, "skills": [item | invalid]})
+
+
+@pytest.mark.parametrize(
+    ("path", "kind"),
+    [
+        ("../escape", tarfile.REGTYPE),
+        ("/escape", tarfile.REGTYPE),
+        ("SKILL.md", tarfile.SYMTYPE),
+        ("SKILL.md", tarfile.LNKTYPE),
+        ("SKILL.md", tarfile.FIFOTYPE),
+        (".claude/hooks", tarfile.REGTYPE),
+    ],
+)
+def test_skill_archive_rejected(tmp_path, path, kind):
+    item, data = package(path, kind)
+    with pytest.raises(ValueError):
+        assistant_extensions.extract(tmp_path, assistant_extensions.Skill(**item), data, 100)
+    assert not (tmp_path / "escape").exists()
+
+
+def test_skill_limits_and_name(tmp_path):
+    item, data = package()
+    skill = assistant_extensions.Skill(**item)
+    with pytest.raises(ValueError):
+        assistant_extensions.extract(tmp_path, skill, data, 1)
+    with pytest.raises(ValueError):
+        assistant_extensions.extract(
+            tmp_path, assistant_extensions.Skill(**(item | {"name": "other"})), data, 100
+        )
 
 
 class Frames:
@@ -171,6 +241,48 @@ def fake_sandbox(
 def unpacked(data: bytes) -> dict[str, bytes]:
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
         return {m.name: tar.extractfile(m).read() for m in tar if m.isfile()}  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("mode", ["empty", "ready", "wrong_digest", "missing", "unsupported"])
+async def test_managed_turn(tmp_path, monkeypatch, mode):
+    platform = Platform()
+    turns = make(tmp_path, platform)
+    if mode != "unsupported":
+        turns.extensions.add("claude")
+    seen: list = []
+    fake_sandbox(turns, monkeypatch, seen=seen)
+    frames = Frames()
+    item, data = package()
+    if mode != "missing":
+        platform.download = (200, data if mode != "wrong_digest" else bytes(len(data)))
+    skills = [] if mode == "empty" else [item]
+    req = request(
+        tmp_path,
+        assistant_extensions={"version": 1, "skills": skills},
+        settings='{"hooks":{"test":1}}',
+    )
+    launch = turns._launch
+
+    def check_files(layout, *args):
+        skill_file = layout.root / "skills/demo/SKILL.md"
+        if skills:
+            assert "name: demo" in skill_file.read_text()
+        else:
+            assert not skill_file.exists()
+        return launch(layout, *args)
+
+    monkeypatch.setattr(turns, "_launch", check_files)
+    await turns.run("managed", "claude", req, frames)
+    if mode in ("wrong_digest", "missing", "unsupported"):
+        assert not seen and platform.uploads == [("unchanged", b"")]
+        assert frames.events[0][2]["status_code"] == 503
+    else:
+        body, _ = seen[0]
+        assert body["managed_assistant"] and "assistant_extensions" not in body
+        settings = json.loads(body["settings"])
+        assert settings["disableAllHooks"] and "hooks" not in settings
+        assert list(unpacked(platform.uploads[0][1])) == ["config/projects/-work/s1.jsonl"]
+        assert not any(turns.turns_dir.iterdir())
 
 
 async def test_turn_streams_and_releases_done_only_after_the_upload(tmp_path, monkeypatch):

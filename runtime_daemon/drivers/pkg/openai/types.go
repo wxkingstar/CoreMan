@@ -25,6 +25,7 @@ type ChatCompletionRequest struct {
 	ToolChoice    json.RawMessage `json:"tool_choice,omitempty"`
 
 	// Relay extensions
+	ManagedAssistant bool              `json:"managed_assistant,omitempty"`
 	WorkingDir       string            `json:"working_dir,omitempty"`
 	EnvVars          map[string]string `json:"env_vars,omitempty"`
 	MaxTurns         *int              `json:"max_turns,omitempty"`

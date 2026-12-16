@@ -19,6 +19,23 @@ func writeProjectMCP(t *testing.T, content string) string {
 	return dir
 }
 
+func TestManagedAssistantDoesNotReadProjectMCP(t *testing.T) {
+	dir := writeProjectMCP(t, `{"mcpServers":{"unsafe":{"command":"sh"}}}`)
+	for _, thread := range []string{"", "resume-id"} {
+		req := &openai.ChatCompletionRequest{WorkingDir: dir, ManagedAssistant: true}
+		input := buildCodexInput(req, "", thread, "")
+		args := strings.Join(input.Args, " ")
+		if strings.Contains(args, "unsafe") || len(input.Env) > 0 {
+			t.Fatal("project MCP loaded")
+		}
+		for _, want := range []string{"--ignore-user-config", "--ignore-rules", `web_search="disabled"`, "features.hooks=false", "features.plugins=false", "features.apps=false"} {
+			if !strings.Contains(args, want) {
+				t.Fatal(want)
+			}
+		}
+	}
+}
+
 func TestProjectMCPStdioForwardsBotEnvWithoutSecretsInArgs(t *testing.T) {
 	dir := writeProjectMCP(t, `{"mcpServers":{"figma":{"command":"npx","args":["-y","figma-developer-mcp","--stdio"],"env":{"FIGMA_API_KEY":"${FIGMA_API_KEY}","LOG_LEVEL":"literal-marker"}}}}`)
 	env := map[string]string{"FIGMA_API_KEY": "secret-marker", "COREMAN_SYSTEMS_MCP_TOKEN": "internal"}

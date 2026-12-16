@@ -193,6 +193,11 @@ class _Bounded:
         return chunk
 
 
+def _managed_file(parts: tuple[str, ...]) -> bool:
+    # 受管轮次只续聊，不把项目记忆、钩子或配置文件传到下一轮。
+    return parts[-1].endswith(".jsonl") or (parts[0] == "driver" and parts[-1] == THREAD_FILE)
+
+
 def pack(root: Path, provider: str, session_id: str) -> bytes | None:
     """本轮的转录包；没有任何转录文件时返回 None。
 
@@ -208,6 +213,9 @@ def pack(root: Path, provider: str, session_id: str) -> bytes | None:
         return None
     try:
         files = _collect(root_fd, provider, session_id)
+        # skills 是宿主在启动前创建的独占目录，沙箱不能替换，重启清扫也能识别。
+        if (root / "skills").is_dir():
+            files = [(parts, size) for parts, size in files if _managed_file(parts)]
         if not files:
             return None
         if sum(size for _, size in files) > MAX_EXPANDED:
@@ -334,6 +342,7 @@ def unpack(root: Path, provider: str, session_id: str, data: bytes) -> int:
     except OSError:
         raise BadBundle("io") from None
     restore = _Restore(root_fd)
+    managed = (root / "skills").is_dir()
     written = expanded = count = 0
     try:
         try:
@@ -354,6 +363,16 @@ def unpack(root: Path, provider: str, session_id: str, data: bytes) -> int:
                     expanded += member.size
                     if expanded > MAX_EXPANDED:
                         raise BadBundle("too_large")
+                    if managed and not _managed_file(parts):
+                        continue
+                    if managed and parts[0] == "driver":
+                        if member.size > 200:
+                            raise BadBundle("thread")
+                        thread = tar.extractfile(member)
+                        if thread is None or not re.fullmatch(
+                            rb"[A-Za-z0-9][A-Za-z0-9_-]*", thread.read().strip()
+                        ):
+                            raise BadBundle("thread")
                     source = tar.extractfile(member)
                     if source is None:
                         raise BadBundle("io")

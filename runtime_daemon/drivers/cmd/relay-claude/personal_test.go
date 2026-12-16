@@ -10,6 +10,17 @@ import (
 	"testing"
 )
 
+func TestManagedAssistantStrictMCP(t *testing.T) {
+	req := &openai.ChatCompletionRequest{ManagedAssistant: true, EnvVars: personalEnv("single")}
+	args, _ := buildClaudeArgs(req, "sonnet", nil, "")
+	if !hasArg(args, "--strict-mcp-config") || !strings.Contains(strings.Join(args, " "), "--setting-sources user") || !strings.Contains(strings.Join(args, " "), "WebSearch,WebFetch") {
+		t.Fatal("managed settings missing")
+	}
+	if mcpServers(t, args)["coreman_feishu_personal"] == nil {
+		t.Fatal("platform MCP missing")
+	}
+}
+
 func personalEnv(chat string) map[string]string {
 	return map[string]string{"COREMAN_PLATFORM": "feishu", "COREMAN_CHAT_TYPE": chat, "COREMAN_FEISHU_PERSONAL_URL": "https://example.test/personal", "COREMAN_FEISHU_PERSONAL_TOKEN": "secret-marker"}
 }

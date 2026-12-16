@@ -220,9 +220,15 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 	}
 
 	// MCP skills installed into the working directory's .mcp.json.
-	mcpArgs, mcpEnv := projectMCP(req.WorkingDir, req.EnvVars)
-	out.Args = append(out.Args, mcpArgs...)
-	out.Env = mcpEnv
+	if req.ManagedAssistant {
+		out.Args = append(out.Args, "--ignore-user-config", "--ignore-rules",
+			"-c", `web_search="disabled"`, "-c", "features.hooks=false",
+			"-c", "features.plugins=false", "-c", "features.apps=false")
+	} else {
+		mcpArgs, mcpEnv := projectMCP(req.WorkingDir, req.EnvVars)
+		out.Args = append(out.Args, mcpArgs...)
+		out.Env = mcpEnv
+	}
 
 	// Image attachments via codex's native `-i FILE` mechanism. This is
 	// strictly better than embedding `[Image: /path]` in prompt text because
