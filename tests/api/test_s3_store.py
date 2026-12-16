@@ -17,7 +17,6 @@ class FakeS3:
     def __init__(self):
         self.files = {}
         self.deleted = []
-        self.closed = 0
 
     def put_object(self, **args):
         # 阿里云 OSS 丢弃带下划线的请求头，元数据键带下划线会让签名校验失败。
@@ -41,9 +40,6 @@ class FakeS3:
                 {"Key": key, "LastModified": item["modified"]} for key, item in self.files.items()
             ]
         }
-
-    def close(self):
-        self.closed += 1
 
 
 async def source():
@@ -132,3 +128,46 @@ def test_batch_delete_carries_content_md5_for_oss() -> None:
         request.headers["Content-MD5"]
         == base64.b64encode(hashlib.md5(b"<Delete/>").digest()).decode()
     )
+
+
+async def test_operations_share_one_client_per_process_and_config(
+    api_settings, db_session, monkeypatch
+):
+    """每次操作都新建 SDK 客户端会让接口进程的常驻内存一路上涨：同一配置只建一次。"""
+    from botocore.awsrequest import AWSResponse
+
+    from coreman.core import s3_store
+
+    monkeypatch.setattr(s3_store, "_CLIENTS", {})
+    sent: list[str] = []
+    built: list[str | None] = []
+    build = S3ObjectStore._build
+
+    def answer(request, **_):
+        sent.append(request.method)
+        raw = SimpleNamespace(stream=lambda: iter([b""]))
+        return AWSResponse(request.url, 200, {"x-amz-version-id": "v1"}, raw)
+
+    def counted(self, process):
+        client = build(self, process)
+        client.meta.events.register("before-send.s3", answer)
+        built.append(process)
+        return client
+
+    monkeypatch.setattr(S3ObjectStore, "_build", counted)
+    cfg = config(api_settings)
+    for _ in range(20):
+        # 和线上一样每次请求新建 store（object_store(settings)）。
+        row = await S3ObjectStore(cfg).put(
+            db_session, source(), filename="a.png", content_type="image/png", now=utcnow()
+        )
+        assert row.storage_metadata["version_id"] == "v1"
+    assert sent == ["PUT"] * 20 and built == [None]
+    store = S3ObjectStore(cfg)
+    assert store.client() is S3ObjectStore(cfg).client()
+    thumbnails = store._shared(s3_store.THUMBNAIL_PROCESS)
+    assert thumbnails is store._shared(s3_store.THUMBNAIL_PROCESS)
+    assert thumbnails is not store.client()
+    other = S3ObjectStore(cfg.model_copy(update={"s3_endpoint": "https://oss.example.com"}))
+    assert other.client() is not store.client()
+    assert built == [None, s3_store.THUMBNAIL_PROCESS, None]

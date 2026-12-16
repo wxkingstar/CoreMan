@@ -9,8 +9,9 @@ from fastapi import FastAPI
 from pydantic import SecretStr
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import s3_store
 from coreman.core.db.models import StoredObject, WorkTaskAttachment
-from coreman.core.s3_store import THUMBNAIL_PROCESS, S3ObjectStore, _oss_process
+from coreman.core.s3_store import THUMBNAIL_PROCESS, S3ObjectStore
 from tests.api.conftest import login_as
 from tests.api.test_work_task_attachments import _task
 
@@ -20,7 +21,7 @@ def local_store(app: FastAPI, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(app.state.settings, "object_storage_root", str(tmp_path))
 
 
-def test_oss_process_is_added_before_signing(api_settings) -> None:  # type: ignore[no-untyped-def]
+def test_oss_process_is_added_before_signing(api_settings, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     cfg = api_settings.model_copy(
         update={
             "s3_endpoint": "https://oss.example.test",
@@ -29,14 +30,15 @@ def test_oss_process_is_added_before_signing(api_settings) -> None:  # type: ign
             "s3_secret_key": SecretStr("synthetic-secret-key"),
         }
     )
-    client = S3ObjectStore(cfg).client()
+    # 缩略图用的共用客户端建好时就带着图片处理参数；下面再注册的探针不能留到别的测试里。
+    monkeypatch.setattr(s3_store, "_CLIENTS", {})
+    client = S3ObjectStore(cfg)._shared(THUMBNAIL_PROCESS)
     sent: list[tuple[str, str]] = []
 
     def capture(request, **_):  # type: ignore[no-untyped-def]
         sent.append((request.url, request.headers["Authorization"].decode()))
         return AWSResponse(request.url, 200, {}, None)
 
-    client.meta.events.register("before-sign.s3.GetObject", _oss_process(THUMBNAIL_PROCESS))
     client.meta.events.register("before-send.s3.GetObject", capture)
     client.get_object(Bucket="test-bucket", Key="a.png", VersionId="v1")
     url, auth = sent[0]
@@ -45,6 +47,11 @@ def test_oss_process_is_added_before_signing(api_settings) -> None:  # type: ign
         "%2Fformat%2Cwebp%2Fquality%2CQ_75"
     )
     assert auth.startswith("AWS4-HMAC-SHA256")
+    # 普通读写用的客户端不带图片处理参数。
+    plain = S3ObjectStore(cfg).client()
+    plain.meta.events.register("before-send.s3.GetObject", capture)
+    plain.get_object(Bucket="test-bucket", Key="a.png")
+    assert "x-oss-process" not in sent[1][0]
 
 
 async def test_thumbnail_is_webp_from_oss_and_local_files_have_none(

@@ -19,7 +19,6 @@ import logging
 import re
 import uuid
 from collections.abc import Sequence
-from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
@@ -102,11 +101,11 @@ async def begin(
     key = object_name(store, identity)
 
     def start() -> str:
-        with closing(store.client()) as client:
-            result = client.create_multipart_upload(
-                Bucket=store.bucket, Key=key, ContentType="application/octet-stream"
-            )
-            return str(result["UploadId"])
+        client = store.client()
+        result = client.create_multipart_upload(
+            Bucket=store.bucket, Key=key, ContentType="application/octet-stream"
+        )
+        return str(result["UploadId"])
 
     upload_id = await disk_io(start)
     name = PurePosixPath(path).name
@@ -133,19 +132,19 @@ async def begin(
 
 def part_url(cfg: Settings, archive: WorkspaceArchive, number: int) -> str:
     store, public = stores(cfg)
-    with closing(public.client()) as client:
-        return str(
-            client.generate_presigned_url(
-                "upload_part",
-                Params={
-                    "Bucket": store.bucket,
-                    "Key": object_name(store, archive.id),
-                    "UploadId": archive.upload_id,
-                    "PartNumber": number,
-                },
-                ExpiresIn=PART_URL_SECONDS,
-            )
+    client = public.client()
+    return str(
+        client.generate_presigned_url(
+            "upload_part",
+            Params={
+                "Bucket": store.bucket,
+                "Key": object_name(store, archive.id),
+                "UploadId": archive.upload_id,
+                "PartNumber": number,
+            },
+            ExpiresIn=PART_URL_SECONDS,
         )
+    )
 
 
 async def complete(
@@ -171,18 +170,18 @@ async def complete(
     key = object_name(store, archive.id)
 
     def finish() -> dict[str, Any]:
-        with closing(store.client()) as client:
-            result: dict[str, Any] = client.complete_multipart_upload(
-                Bucket=store.bucket,
-                Key=key,
-                UploadId=archive.upload_id,
-                MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in parts]},
-            )
-            head = client.head_object(Bucket=store.bucket, Key=key)
-            if head.get("ContentLength") != size:
-                client.delete_object(Bucket=store.bucket, Key=key)
-                raise Rejected("size mismatch")
-            return result
+        client = store.client()
+        result: dict[str, Any] = client.complete_multipart_upload(
+            Bucket=store.bucket,
+            Key=key,
+            UploadId=archive.upload_id,
+            MultipartUpload={"Parts": [{"PartNumber": n, "ETag": e} for n, e in parts]},
+        )
+        head = client.head_object(Bucket=store.bucket, Key=key)
+        if head.get("ContentLength") != size:
+            client.delete_object(Bucket=store.bucket, Key=key)
+            raise Rejected("size mismatch")
+        return result
 
     result = await disk_io(finish)
     stored.size = size
@@ -205,17 +204,17 @@ async def abort(
     version = (stored.storage_metadata.get("version_id") if stored is not None else None) or None
 
     def remove() -> None:
-        with closing(store.client()) as client:
-            if upload_id:
-                try:
-                    client.abort_multipart_upload(Bucket=store.bucket, Key=key, UploadId=upload_id)
-                except ClientError as exc:
-                    if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
-                        raise
-            args = {"Bucket": store.bucket, "Key": key}
-            if version:
-                args["VersionId"] = version
-            client.delete_object(**args)
+        client = store.client()
+        if upload_id:
+            try:
+                client.abort_multipart_upload(Bucket=store.bucket, Key=key, UploadId=upload_id)
+            except ClientError as exc:
+                if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+                    raise
+        args = {"Bucket": store.bucket, "Key": key}
+        if version:
+            args["VersionId"] = version
+        client.delete_object(**args)
 
     await disk_io(remove)
     # 先删转存记录再删对象记录：ORM 不知道两者的级联，一起 flush 可能先删对象记录。
@@ -286,12 +285,10 @@ def download_url(cfg: Settings, archive: WorkspaceArchive, stored: StoredObject)
     }
     if stored.storage_metadata.get("version_id"):
         params["VersionId"] = stored.storage_metadata["version_id"]
-    with closing(public.client()) as client:
-        return str(
-            client.generate_presigned_url(
-                "get_object", Params=params, ExpiresIn=DOWNLOAD_URL_SECONDS
-            )
-        )
+    client = public.client()
+    return str(
+        client.generate_presigned_url("get_object", Params=params, ExpiresIn=DOWNLOAD_URL_SECONDS)
+    )
 
 
 async def listing(

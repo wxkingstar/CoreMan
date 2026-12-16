@@ -61,9 +61,6 @@ class FakeS3:
     def list_objects_v2(self, **args):
         return {"Contents": []}
 
-    def close(self):
-        pass
-
 
 def configure(app, monkeypatch, public=True):
     cfg = app.state.settings.model_copy(
