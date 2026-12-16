@@ -2028,8 +2028,12 @@ async def assistants_list(c: AdminClient, args: argparse.Namespace) -> int:
 async def resolve_assistant(c: AdminClient, ref: str) -> dict[str, Any]:
     rows = (await c.get(ASSISTANTS))["items"]
     return one(
-        [r for r in rows if r["bot_id"].startswith(ref)]
-        or [r for r in rows if ref in (r["owner"]["login_name"], r["owner"]["display_name"])],
+        [
+            r
+            for r in rows
+            if r["bot_id"].startswith(ref)
+            or ref in (r["owner"]["login_name"], r["owner"]["display_name"])
+        ],
         ref,
         "个人助理",
         lambda r: f"{r['bot_id'][:8]}（{assistant_owner(r)}）",

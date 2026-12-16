@@ -28,7 +28,7 @@ from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import (
     SubjectUnavailable,
     catalog_systems,
-    granted_systems,
+    runtime_systems,
     token_subject,
 )
 from coreman.core.db.models import (
@@ -201,7 +201,7 @@ async def call_tool(
         operator=service.Operator(
             user=scope.user, subject=subject, task_id=task.id, bot_id=scope.bot.id
         ),
-        systems=await granted_systems(session, scope.bot.id),
+        systems=await runtime_systems(session, scope.bot),
         writable=policy.writable_for(task, writable),
         writes_preapproved=policy.writes_preapproved(task),
         caller_writes=(
@@ -252,7 +252,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
         if method == "ping":
             result = {}
         else:
-            systems = await granted_systems(session, scope.bot.id)
+            systems = await runtime_systems(session, scope.bot)
             proxied = any(system.token_delivery == "proxy" for system in systems)
             result = {"tools": tools.tool_definitions(proxied=proxied)}
     elif method == "tools/call":

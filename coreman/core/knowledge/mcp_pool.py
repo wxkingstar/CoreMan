@@ -189,6 +189,11 @@ async def caller_scope(
     row = await session.get(BotSkill, (bot_id, skill_id))
     if bot is None or not bot.enabled or skill is None or not skill.enabled:
         raise ValueError("unavailable")
+    if bot.kind == "assistant":
+        from coreman.core.assistants.extensions import managed
+
+        if await managed(session, bot_id):
+            raise ValueError("unavailable")
     if skill.deleted_at is not None or row is None or row.status != "installed":
         raise ValueError("not_installed")
     if not await pooled(session, skill_id):
@@ -484,7 +489,13 @@ async def _handshake(http: httpx.AsyncClient, url: str, token: str) -> _Upstream
 
 
 async def _request(
-    http: httpx.AsyncClient, url: str, account_id: uuid.UUID, token: str, body: dict[str, Any]
+    http: httpx.AsyncClient,
+    url: str,
+    account_id: uuid.UUID,
+    token: str,
+    body: dict[str, Any],
+    *,
+    approved: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """用这个账号发一个请求；上游会话过期就重新握手一次。"""
     for attempt in range(2):
@@ -492,6 +503,22 @@ async def _request(
         if upstream is None or upstream.token != token or attempt:
             upstream = await _handshake(http, url, token)
             _sessions[account_id] = upstream
+        if approved is not None:
+            from coreman.core.systems_catalog import mcp_client
+
+            # 续期或限流换账号后也按这次真正使用的连接重新核验，不使用目录缓存。
+            check = await _post(
+                http,
+                url,
+                upstream,
+                {"jsonrpc": "2.0", "method": "tools/list", "id": -1, "params": {}},
+            )
+            if check.status_code in (400, 404) and upstream.session_id and not attempt:
+                _sessions.pop(account_id, None)
+                continue
+            if check.status_code >= 400 or approved["name"] != body["params"]["name"]:
+                raise PoolError("工具清单不可用")
+            mcp_client.verify_tool(_reply(check, -1).get("result") or {}, approved)
         response = await _post(http, url, upstream, body)
         if response.status_code in (400, 404) and upstream.session_id and not attempt:
             _sessions.pop(account_id, None)
@@ -591,10 +618,13 @@ async def call(
     rid: Any,
     method: str,
     params: dict[str, Any],
+    *,
+    approved: dict[str, Any] | None = None,
+    fresh: bool = False,
 ) -> dict[str, Any]:
     """经账号池转发一个请求（tools/list 或 tools/call），返回上游的 JSON-RPC 回应。"""
     url = upstream_url(cipher, skill)
-    if method == "tools/list":
+    if method == "tools/list" and not fresh:
         cached = _tools.get(skill.id)
         if cached and time.monotonic() - cached[0] < TOOLS_CACHE_SECONDS:
             return {"jsonrpc": "2.0", "id": rid, "result": cached[1]}
@@ -608,12 +638,12 @@ async def call(
                 continue
             try:
                 try:
-                    reply = await _request(http, url, account_id, token, body)
+                    reply = await _request(http, url, account_id, token, body, approved=approved)
                 except _Unauthorized:
                     token = await refreshed_token(session, cipher, account_id, stale=token)
                     if token is None:
                         continue
-                    reply = await _request(http, url, account_id, token, body)
+                    reply = await _request(http, url, account_id, token, body, approved=approved)
             except _Limited as exc:
                 await _note_limited(session, account_id, exc.retry_after)
                 continue

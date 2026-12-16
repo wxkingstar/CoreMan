@@ -190,6 +190,7 @@ async def _apply(
         else store.Injected({}, _NONE, ())
     )
     env.update(once.env)
+    ctx.personal_credentials_injected = bool(found.env or once.env)
     env[policy.ENV_PREFIX + "URL"] = ctx.public_base_url.rstrip("/") + API_PATH
     env[policy.ENV_PREFIX + "TOKEN"] = policy.issue_capability(
         ctx.cipher, cap, ttl_seconds=bot.sse_timeout_seconds + policy.CAPABILITY_GRACE
@@ -305,4 +306,5 @@ async def stored_only(
     found = await store.injected(session, ctx.cipher, bot_id=intake.bot.id, user_id=user_id)
     env.update(found.env)
     ctx.turn_notes.append(stored_status(found.names))
+    ctx.personal_credentials_injected = bool(found.env)
     return extra, env, found.secret_values

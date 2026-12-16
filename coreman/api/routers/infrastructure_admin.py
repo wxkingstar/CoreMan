@@ -795,6 +795,9 @@ async def sync_companions(
 
     仍被其他已授权系统用作配套的技能不卸载。
     """
+    if bot.kind == "assistant":
+        # 系统授权不附带安装权，个人助理的配套技能只由全局发布。
+        return [], []
     installed: list[str] = []
     for system in granted:
         if system.key in before or system.companion_skill_id is None:

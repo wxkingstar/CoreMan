@@ -180,6 +180,8 @@ class AssistantTranscript(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(Uuid)
     blob_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     size: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    managed: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    pending_extensions: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     pending_transfer: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     pending_node_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("runtime_nodes.id", ondelete="SET NULL")
@@ -347,6 +349,7 @@ class AssistantSettings(Base):
     """
 
     __tablename__ = "assistant_settings"
+    managed_extensions: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     __table_args__ = (
         CheckConstraint(
             f"work_start ~ {_HHMM} AND work_end ~ {_HHMM} AND work_start < work_end",

@@ -59,6 +59,12 @@ def node_sandboxed(node: RuntimeNode, provider: str | None = None) -> bool:
     )
 
 
+def supports_extensions(node: RuntimeNode | None, provider: str) -> bool:
+    if node is None or not node_sandboxed(node, provider):
+        return False
+    return bool(node.capabilities[provider].get("assistant_extensions_v1") is True)
+
+
 def unavailable_reason(relay: RelayServer, node: RuntimeNode | None) -> str | None:
     """这个实例现在能不能跑助理的一轮；能跑返回 None。"""
     if not relay_available(relay) or node is None or not node.is_active:
@@ -135,6 +141,8 @@ async def turn_blocker(session: AsyncSession, bot: Bot) -> str | None:
         return "runtime_not_allowed"
     node = await session.get(RuntimeNode, relay.runtime_node_id) if relay.runtime_node_id else None
     reason = unavailable_reason(relay, node)
+    if prefs and prefs.managed_extensions and not supports_extensions(node, relay.model_provider):
+        return "sandbox_unsupported"
     if reason is None and node is not None and not await node_isolated(session, node):
         return "runtime_shared"
     return reason
@@ -158,10 +166,24 @@ def assignment_error(
 
 
 async def switch_target_error(
-    session: AsyncSession, relay: RelayServer, node: RuntimeNode | None, owner_id: uuid.UUID | None
+    session: AsyncSession,
+    relay: RelayServer,
+    node: RuntimeNode | None,
+    owner_id: uuid.UUID | None,
+    *,
+    bot_id: uuid.UUID | None = None,
 ) -> str | None:
     """助理改绑到这个实例的校验：`assignment_error` 之外，目标节点还要与普通员工隔开。"""
     problem = assignment_error(relay, node, owner_id)
+    if (
+        problem is None
+        and bot_id is not None
+        and not supports_extensions(node, relay.model_provider)
+    ):
+        from coreman.core.assistants.extensions import managed
+
+        if await managed(session, bot_id):
+            return "目标运行节点还不支持个人助理受管扩展"
     if problem is None and node is not None and not await node_isolated(session, node):
         return PAUSE_MESSAGES["runtime_shared"].removeprefix("绑定的")
     return problem

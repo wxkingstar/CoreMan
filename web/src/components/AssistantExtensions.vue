@@ -98,6 +98,12 @@ async function revoke(target: ExtensionTarget) {
         <code>SHA-256 {{ preview.digest }} · {{ preview.size }} B</code>
         <p>{{ t(preview.background ? 'assistant.extensions.background' : 'assistant.extensions.attended') }}</p>
         <pre v-if="preview.tools.length">{{ formatTools(preview.tools) }}</pre>
+        <p v-if="preview.files.length">
+          <a
+            :href="'/api/admin/assistants/extensions/' + preview.id + '/archive'"
+            download
+          >{{ t('assistant.extensions.download') }}</a>
+        </p>
         <pre v-if="preview.files.length">{{ preview.files.join('\n') }}</pre>
       </template>
       <el-form
@@ -185,7 +191,7 @@ async function revoke(target: ExtensionTarget) {
       <el-button
         :disabled="busy"
         data-test="back"
-        @click="preview ? preview = null : selected = null"
+        @click="preview ? preview = null : load()"
       >
         {{ t('assistant.extensions.back') }}
       </el-button>

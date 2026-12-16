@@ -22,8 +22,11 @@ async function load() {
 const ownerLabel = (row: AssistantRow) => (row.owner.login_name ? `${row.owner.display_name} (${row.owner.login_name})` : row.owner.display_name)
 async function enableManaged(row: AssistantRow) {
   try {
-    await ElMessageBox.confirm(t('assistant.admin.enableManaged', { name: ownerLabel(row) }), t('assistant.admin.managed'), { type: 'warning' })
     managing.value = row.bot_id
+    const { direct } = await assistantsAdmin.impact(row.bot_id)
+    const message = t('assistant.admin.enableManaged', { name: ownerLabel(row) })
+    const impact = direct.length ? '\n' + t('assistant.extensions.impact') + ' · ' + direct.join(', ') : ''
+    await ElMessageBox.confirm(message + impact, t('assistant.admin.managed'), { type: 'warning' })
     row.managed_extensions = (await assistantsAdmin.enableManaged(row.bot_id)).enabled
     await load()
   } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(errorMessage(e)) }

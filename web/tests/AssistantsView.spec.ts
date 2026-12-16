@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), deprovision: vi.fn(), enableManaged: vi.fn(), extensions: vi.fn() } }))
+vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), impact: vi.fn(), deprovision: vi.fn(), enableManaged: vi.fn(), extensions: vi.fn() } }))
 
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
 import { i18n } from '@/i18n'
@@ -34,6 +34,7 @@ beforeEach(() => {
     ],
   })
   vi.mocked(assistantsAdmin.deprovision).mockReset().mockResolvedValue({ bot_id: 'b1', state: 'deprovisioning' })
+  vi.mocked(assistantsAdmin.impact).mockReset().mockResolvedValue({ direct: ['stock'] })
   vi.mocked(assistantsAdmin.enableManaged).mockReset().mockResolvedValue({ enabled: true })
   vi.spyOn(ElMessage, 'success').mockReturnValue({ close: () => {} })
 })
@@ -81,7 +82,8 @@ describe('personal assistants (admin)', () => {
     const wrapper = render(); await flushPromises()
     const button = wrapper.get('[data-test="managed-b1"]')
     await button.trigger('click'); await flushPromises()
-    expect(confirm.mock.calls[0][0]).toBe(t('assistant.admin.enableManaged', { name: '张三 (zhangsan)' }))
+    expect(confirm.mock.calls[0][0]).toContain('stock')
+    expect(confirm.mock.calls[0][0]).toContain(t('assistant.admin.enableManaged', { name: '张三 (zhangsan)' }))
     expect(assistantsAdmin.enableManaged).not.toHaveBeenCalled()
     await button.trigger('click'); await flushPromises()
     expect(assistantsAdmin.enableManaged).toHaveBeenCalledWith('b1')

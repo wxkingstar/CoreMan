@@ -107,7 +107,7 @@ class PublicTransport(httpx.AsyncBaseTransport):
         self.transport = transport or httpx.AsyncHTTPTransport(trust_env=False, retries=0)
 
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-        host = request.url.host
+        host = request.url.raw_host.decode("ascii")
         if request.url.scheme not in {"http", "https"} or not host:
             raise httpx.ConnectError("请求目标不允许", request=request)
         try:

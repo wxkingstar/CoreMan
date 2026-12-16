@@ -122,6 +122,17 @@ async def granted_systems(session: AsyncSession, bot_id: uuid.UUID) -> list[Busi
     )
 
 
+async def runtime_systems(session: AsyncSession, bot: Bot) -> list[BusinessSystem]:
+    """签发轮次和目录代理共用，受管 MCP 只经本人工具网关调用。"""
+    systems = await granted_systems(session, bot.id)
+    if bot.kind == "assistant":
+        from coreman.core.assistants.extensions import managed
+
+        if await managed(session, bot.id):
+            return [s for s in systems if s.token_delivery == "proxy"]
+    return systems
+
+
 async def catalog_systems(session: AsyncSession) -> list[BusinessSystem]:
     """匿名目录列出的系统：已启用且配了系统地址和 OpenAPI 地址，不看 AI 员工授权。"""
     return list(
@@ -403,7 +414,7 @@ async def build_system_access(
     `prefetched`：调用方持有数据库行锁时，外部签发方的令牌要在拿锁之前签好：拿锁前带着它调
     一遍（只取它记下的令牌，返回值不用），持锁时再带同一个调，签好的直接取用。
     """
-    systems = await granted_systems(session, bot.id)
+    systems = await runtime_systems(session, bot)
     # 目录工具只挂给能挂载它的运行时，而且至少一个系统配了 OpenAPI 地址：没配的系统挂上也查不到。
     mounted = catalog is not None and any(system.openapi_url for system in systems)
     prompt = systems_prompt(systems, mounted=mounted, mcp_supported=mcp_supported)

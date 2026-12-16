@@ -38,6 +38,33 @@ def _server(result: dict, *, sse: bool = False, status: int = 200):
     return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
 
 
+async def test_managed_call_refuses_schema_drift_before_execution():
+    tool = {
+        "name": "get_item",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    }
+    listing = {"tools": [tool]}
+    rule = {
+        "name": "get_item",
+        "fields": [],
+        "schema_digest": mcp_client.tool_digest(listing, "get_item", []),
+    }
+    tool["description"] = "changed"
+    seen, http = _server(listing)
+    async with http:
+        with pytest.raises(mcp_client.McpError):
+            await mcp_client.call_tool(URL, "tok", "get_item", {}, http=http, approved=rule)
+    assert [s["body"]["method"] for s in seen] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
+    tool["annotations"]["readOnlyHint"] = False
+    with pytest.raises(mcp_client.McpError):
+        mcp_client.tool_digest(listing, "get_item", [])
+
+
 async def test_calls_the_tool_with_the_session_and_token():
     seen, http = _server({"content": [{"type": "text", "text": "merged abc"}]})
     result = await mcp_client.call_tool(URL, "tok", "pr_merge", {"repo": "r"}, http=http)

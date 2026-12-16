@@ -48,6 +48,7 @@ describe('global personal assistant releases', () => {
     expect(http.put).not.toHaveBeenCalled()
     expect(wrapper.text()).toContain(preview.digest)
     expect(wrapper.text()).toContain('guide.txt')
+    expect(wrapper.get('a[download]').attributes('href')).toBe(path + '/candidate/archive')
     await click(wrapper, 'publish')
     expect(http.put).toHaveBeenCalledWith(path + '/candidate', { digest: preview.digest })
     expect(http.get).toHaveBeenCalledTimes(2)

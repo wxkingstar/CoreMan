@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, Request
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.api.deps import client_ip, current_user, get_session, get_store
+from coreman.api.deps import client_ip, current_user, get_session, get_store, via_bot_token
 from coreman.api.errors import ApiError
 from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
@@ -45,6 +45,7 @@ ADMIN_ONLY_KEYS = frozenset(
         "session_ttl_hours",
         "jwt_issuer",
         "prompt_security_policy",
+        "assistant_web_domains",
     }
 )
 
@@ -143,6 +144,8 @@ async def put_settings(
     changes = body.changes()
     if not changes:
         raise ApiError(422, 422, "至少修改一个设置")
+    if "assistant_web_domains" in changes and via_bot_token(request):
+        raise ApiError(403, 403, "机器人令牌不能修改域名白名单")
     if actor.role != "platform_admin":
         locked = sorted(ADMIN_ONLY_KEYS.intersection(changes))
         if locked:

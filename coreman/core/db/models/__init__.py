@@ -137,6 +137,7 @@ from coreman.core.db.models.interactions import (
     InteractionState,
 )
 from coreman.core.db.models.knowledge import (
+    AssistantRelease,
     BotSkill,
     EnvPreset,
     GlobalSkill,
@@ -213,6 +214,7 @@ __all__ = [
     "SkillSource",
     "Skill",
     "EnvPreset",
+    "AssistantRelease",
     "BotSkill",
     "GlobalSkill",
     "SkillApproval",

@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Field, StringConstraints, model_validator
+from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
 
 from coreman.core.db.models import ModelCatalog
 from coreman.core.prompting.defaults import PROMPT_DEFAULTS_BY_KEY
@@ -50,6 +50,7 @@ SETTING_DEFAULTS: dict[str, Any] = {
     "assistant_eligibility": {"mode": "all", "department_ids": [], "user_ids": []},
     # 开通个人助理时可选的 AI，按顺序挑第一个助理池里有可用节点的。
     "assistant_backends": ["claude", "codex"],
+    "assistant_web_domains": [],
     # 成员本机 Agent 的写操作发到 Tower 后，这么多分钟没被批准或拒绝就撤回 Tower 的单、改发飞书
     # 确认卡（卡片的有效期从改发时算起）。
     "member_write_tower_wait_minutes": 360,
@@ -144,6 +145,15 @@ class SettingsPatch(BaseModel):
     member_write_tower_wait_minutes: int | None = Field(default=None, ge=1, le=4320)
     assistant_node_concurrency: int | None = Field(default=None, ge=1, le=32)
     assistant_daily_turn_budget: int | None = Field(default=None, ge=10, le=20000)
+    assistant_web_domains: list[str] | None = Field(default=None, max_length=200)
+
+    @field_validator("assistant_web_domains")
+    @classmethod
+    def web_domains(cls, values: list[str] | None) -> list[str] | None:
+        from coreman.core.assistants.web_access import hostname
+
+        return None if values is None else list(dict.fromkeys(hostname(v) for v in values))
+
     assistant_eligibility: AssistantEligibility | None = None
     assistant_backends: list[Literal["claude", "codex"]] | None = Field(
         default=None, min_length=1, max_length=2

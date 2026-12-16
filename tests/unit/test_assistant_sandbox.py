@@ -202,6 +202,8 @@ def fake_runner(probe: dict[str, bool], *, start_rc: int = 0, version_rc: int = 
         command = argv[argv.index("--") + 1 :]
         if command == ["true"]:
             return subprocess.CompletedProcess(argv, start_rc, "", "")
+        if "managed-probe" in command[-1]:
+            return subprocess.CompletedProcess(argv, 0, "isolated", "")
         if command == ["claude", "--help"]:
             return subprocess.CompletedProcess(argv, 0, "--strict-mcp-config --setting-sources", "")
         if "--version" in command:

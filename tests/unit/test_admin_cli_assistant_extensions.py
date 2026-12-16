@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from coreman.admin_cli.client import AdminClient, CliError
-from coreman.admin_cli.platform import register_assistants, register_settings
+from coreman.admin_cli.platform import register_assistants, register_settings, resolve_assistant
 
 BASE = "/api/admin/assistants"
 EXT = f"{BASE}/extensions"
@@ -41,6 +41,27 @@ async def run(*argv: str, response: Any = None) -> list[tuple[str, str, Any]]:
     ) as http:
         assert await args.admin(AdminClient(http, None), args) == 0
     return calls
+
+
+async def test_ambiguous_owner_and_id_prefix() -> None:
+    def handle(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "data": {
+                    "items": [
+                        {"bot_id": ID, "owner": {"login_name": "alice", "display_name": "Alice"}},
+                        {"bot_id": "beef", "owner": {"login_name": "1234", "display_name": "Bob"}},
+                    ]
+                }
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handle), base_url="https://example.com"
+    ) as http:
+        with pytest.raises(CliError, match="匹配到多个"):
+            await resolve_assistant(AdminClient(http, None), "1234")
 
 
 async def test_opt_in(capsys: pytest.CaptureFixture[str]) -> None:

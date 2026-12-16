@@ -547,6 +547,17 @@ def self_test(
                     return SelfTestResult(providers, f"{name}_check_failed")
             extensions = set()
             (layout.root / "skills").mkdir()
+            (work / "managed-probe").touch()
+            managed_check = [
+                inputs.python,
+                "-I",
+                "-c",
+                "import os, pathlib; "
+                "assert os.getcwd() == '/work' and not os.listdir('.'); "
+                "assert pathlib.Path('/files/managed-probe').is_file(); "
+                "assert os.statvfs('/turn/config/skills').f_flag & os.ST_RDONLY; "
+                "print('isolated')",
+            ]
             for provider in PROVIDERS:
                 mounts = inputs.clis.get(provider) or ()
                 if mounts and link_cli(layout, provider):
@@ -564,6 +575,9 @@ def self_test(
                         ]
                         required = ("--ignore-user-config", "--ignore-rules")
                     try:
+                        isolation = run(provider, managed_check, mounts, managed=True)
+                        if isolation.returncode or isolation.stdout.strip() != "isolated":
+                            continue
                         for command in commands:
                             help_result = run(provider, command, mounts, managed=True)
                             if help_result.returncode or not all(

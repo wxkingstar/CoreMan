@@ -104,9 +104,13 @@ def grant_rank(system: BusinessSystem, allow_write: bool) -> int:
 
 async def _granted(session: AsyncSession, bot_id: uuid.UUID) -> list[tuple[BusinessSystem, bool]]:
     # 函数内引入：system_access 依赖提示词与目录模块，助理核心模块不在模块层引用它。
+    from coreman.core.assistants import extensions
     from coreman.core.auth.system_access import granted_systems
 
     found = await granted_systems(session, bot_id)
+    if await extensions.managed(session, bot_id):
+        # 受管 MCP 由本人代理单独列举，不走直连令牌或写入确认分支。
+        found = [system for system in found if system.token_delivery == "proxy"]
     writes = set(
         await session.scalars(
             select(BotSystemGrant.system_key).where(
@@ -144,9 +148,16 @@ async def systems(
 
 
 async def system_ranks(session: AsyncSession, bot_id: uuid.UUID) -> dict[str, int]:
-    return {
+    from coreman.core.assistants import extensions
+
+    ranks = {
         system.key: grant_rank(system, write) for system, write in await _granted(session, bot_id)
     }
+    if await extensions.managed(session, bot_id):
+        for release, _ in await extensions.active(session, bot_id, unattended=False):
+            if release.system_key:
+                ranks[release.system_key] = 1
+    return ranks
 
 
 def cloud_products(deployment: ProxyDeployment) -> list[str]:
@@ -188,15 +199,24 @@ async def current_rank(
     return 0
 
 
-def note(lines: list[SystemLine], products: list[str], *, mode: Mode, cloud_attached: bool) -> str:
+def note(
+    lines: list[SystemLine],
+    products: list[str],
+    *,
+    mode: Mode,
+    cloud_attached: bool,
+    managed: bool = False,
+) -> str:
     if mode == "withheld":
         return WITHHELD
+    label = "业务系统目录代理" if managed else "业务系统"
     parts = [
-        "业务系统 "
+        label
+        + " "
         + "；".join(f"{line.name}（{line.key}）{LEVEL_TEXT[line.level]}" for line in lines)
         + "。"
         if lines
-        else "业务系统：没有授权给你的。"
+        else f"{label}：没有授权给你的。"
     ]
     if cloud_attached and products:
         parts.append(f"云签名代理：{'、'.join(products)}，{CLOUD_RULES[mode]}。")
@@ -270,4 +290,12 @@ async def apply(
     await gaps.resolve(session, bot_id, "cloud_product", dict.fromkeys(products, 1))
     if mode == "attended":
         await _resolve_feishu(session, bot_id)
-    return note(lines, products, mode=mode, cloud_attached=cloud_attached)
+    from coreman.core.assistants import extensions
+
+    return note(
+        lines,
+        products,
+        mode=mode,
+        cloud_attached=cloud_attached,
+        managed=await extensions.managed(session, bot_id),
+    )

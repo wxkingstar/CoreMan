@@ -47,6 +47,7 @@ const root = '/api/admin/assistants'
 const extensions = `${root}/extensions`
 export const assistantsAdmin = {
   list: () => call<{ items: AssistantRow[] }>(http.get(root)),
+  impact: (botId: string) => call<{ direct: string[] }>(http.get(`${root}/${botId}/managed-extensions`)),
   enableManaged: (botId: string) => call<{ enabled: boolean }>(http.put(`${root}/${botId}/managed-extensions`, { enabled: true })),
   extensions: () => call<{ targets: ExtensionTarget[] }>(http.get(extensions)),
   // 预览 Git 技能需要等服务端拉取仓库，克隆本身最长可用 180 秒。

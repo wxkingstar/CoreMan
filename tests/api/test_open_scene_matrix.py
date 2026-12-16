@@ -833,6 +833,59 @@ async def typed_privately(w: World, bot: Bot, sender: str, open_id: str) -> Task
     return task
 
 
+@pytest.mark.parametrize("injected", ["stored", "once", "none"])
+async def test_managed_owner_uses_only_platform_tools(world, monkeypatch, injected):
+    from coreman.core.assistants import extensions
+    from coreman.core.db.models import AssistantSettings, AssistantTranscript
+    from coreman.runtime.worker.chat import credentials
+
+    bot, _ = await personal_assistant(world)
+    short = store.Injected({"PIN": "1234"}, frozenset(), ("PIN",))
+    empty = store.Injected({}, frozenset(), ())
+
+    async def injected_values(*args, **kwargs):
+        return short if injected == "stored" else empty
+
+    async def handoff(*args, **kwargs):
+        return object() if injected == "once" else None
+
+    monkeypatch.setattr(store, "injected", injected_values)
+    monkeypatch.setattr(credentials, "_handoff", handoff)
+    monkeypatch.setattr(store, "handed_off", lambda *_args: short)
+    original = extensions.prepare
+    flags = []
+
+    async def capture(*args, **kwargs):
+        flags.append((kwargs["personal"], kwargs["withheld"]))
+        return await original(*args, **kwargs)
+
+    monkeypatch.setattr(extensions, "prepare", capture)
+    prefs = await world.session.get(AssistantSettings, bot.id)
+    prefs.managed_extensions = True
+    relay = await world.session.get(RelayServer, bot.relay_server_id)
+    node = await world.session.get(RuntimeNode, relay.runtime_node_id)
+    key = relay.model_provider
+    node.capabilities = {
+        **node.capabilities,
+        key: {**node.capabilities[key], extensions.CAPABILITY: True},
+    }
+    await world.session.commit()
+    task = await typed_privately(world, bot, "owner_pid", "ou_owner")
+    turn = await open_turn(world, ChatTaskHandler(), task)
+    assert all(not PROBES[k](turn) for k in ("env", "tok", "mcp", "pool"))
+    assert PROBES["catalog"](turn) and PROBES["feishu"](turn)
+    assert "/files" in turn.system
+    assert flags == [(injected != "none", False)]
+    from sqlalchemy import select
+
+    data = await world.session.scalar(
+        select(AssistantTranscript.pending_extensions).where(
+            AssistantTranscript.bot_id == bot.id, AssistantTranscript.managed
+        )
+    )
+    assert data["task"] == task.id and data["skills"] == [] and data["mcp"] == []
+
+
 @scene
 async def asst_owner_dm(w: World) -> tuple[ChatTaskHandler, Task]:
     bot, _ = await personal_assistant(w)

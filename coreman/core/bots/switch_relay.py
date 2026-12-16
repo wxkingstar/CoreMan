@@ -146,7 +146,9 @@ async def validate_switch(
             if target.runtime_node_id
             else None
         )
-        problem = await assistant_runtime.switch_target_error(session, target, node, bot.owner_id)
+        problem = await assistant_runtime.switch_target_error(
+            session, target, node, bot.owner_id, bot_id=bot.id
+        )
         if problem is not None:
             raise SwitchError(422, problem)
     elif not same_relay:

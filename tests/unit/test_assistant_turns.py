@@ -35,7 +35,7 @@ SSE = b'data: {"choices":[{"delta":{"content":"hi"}}]}\n\ndata: [DONE]\n\n'
 def package(path="SKILL.md", kind=tarfile.REGTYPE):
     buf = io.BytesIO()
     with tarfile.open(mode="w:gz", fileobj=buf) as archive:
-        data = b"---\nname: demo\n---\n"
+        data = b"---\nname: demo\ndescription: Example skill\n---\n"
         entry = tarfile.TarInfo(path)
         entry.type = kind
         entry.size = len(data) if entry.isfile() else 0

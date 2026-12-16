@@ -571,8 +571,9 @@ class OpenStage(ChatStageBase):
                     session, ctx, intake, replace(info, rebound_from=origin)
                 )
         transcript = None
+        managed = False
         if is_assistant(bot):
-            from coreman.core.assistants import transcripts
+            from coreman.core.assistants import extensions, runtime, transcripts
             from coreman.runtime.worker.chat.assistant_runtime import AssistantDispatchError
 
             if relay.runtime_node_id is None:
@@ -580,10 +581,16 @@ class OpenStage(ChatStageBase):
             # 个人助理的一轮在节点的沙箱里跑：定下续不续上一轮的转录（续不上就换新会话）。
             # 之后用到会话的地方都用 prepare 返回的这一份；出意外就不派。
             try:
+                managed = await extensions.managed(session, bot.id)
+                if managed and not runtime.supports_extensions(
+                    await session.get(RuntimeNode, relay.runtime_node_id), relay.model_provider
+                ):
+                    raise AssistantDispatchError
                 info, transcript = await transcripts.prepare(
                     session,
                     bot=bot,
                     node_id=relay.runtime_node_id,
+                    managed=managed,
                     info=info,
                     session_key=intake.session_key,
                     backend=backend,
@@ -688,7 +695,7 @@ class OpenStage(ChatStageBase):
             session_id=str(info.relay_session_id),
             speaker=intake.speaker,
             bot_env={}
-            if alert_turn or discussion
+            if managed or alert_turn or discussion
             else await effective_env(session, ctx.cipher, bot),
         )
         if ctx.task.payload.get("origin") != "dispatch":
@@ -718,7 +725,7 @@ class OpenStage(ChatStageBase):
             # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。池里的账号是技能的
             # 凭据，代理只认员工和技能、不分读写：告警回合与讨论汇总不下发技能的环境变量
             # （上面的 bot_env），这份凭据同样不下发。
-            if not (alert_turn or discussion):
+            if not (managed or alert_turn or discussion):
                 await mcp_pool.mount(
                     session,
                     env,
@@ -901,6 +908,8 @@ class OpenStage(ChatStageBase):
 
         extra = ""
         personal_secrets: frozenset[str] = frozenset()
+        ctx.personal_credentials_injected = False
+        ctx.assistant_offline = False
         # 个人助理调度来的一轮：所有者不在场，凡是要他当场点卡片、或以他的飞书 / 企微身份行事的
         # 能力都不挂（个人工具、本人定时任务、群文档、向员工或同事求助、凭证索取）；只注入他在
         # 这位员工名下已保存的凭证，并在本轮块里写明这一轮怎么作答。
@@ -1041,6 +1050,27 @@ class OpenStage(ChatStageBase):
             relay_session_id=info.relay_session_id,
             event_id=intake.inbound.id,
         )
+        from coreman.runtime.worker.chat import personal
+
+        assistant_extensions = None
+        if managed and transcript is not None:
+            assistant_extensions, extension_note = await extensions.prepare(
+                session,
+                bot_id=bot.id,
+                transfer=transcript.transfer,
+                task_id=ctx.task.id,
+                unattended=unattended,
+                withheld=alert_turn
+                or cold_start
+                or joined
+                or discussion
+                or bot_help
+                or ctx.assistant_offline
+                or not personal.mounted(env)
+                or ctx.task.payload.get("origin") == "dispatch",
+                personal=ctx.personal_credentials_injected,
+            )
+            ctx.turn_notes.append(extension_note)
         if is_assistant(bot):
             # 个人助理：本轮挂了哪些业务系统（读写级别）与云产品写进本轮块，已可用的缺口记为解决。
             # 告警与冷启动不是替所有者办事的一轮，清单不列、也不比对缺口。级别按这一轮实际下发的
@@ -1097,7 +1127,6 @@ class OpenStage(ChatStageBase):
         ctx.private_turn = (
             wecom_personal.mounted(env) or ctx.task.kind == BOT_HELP_KIND or intake.solo
         )
-        from coreman.runtime.worker.chat import personal
 
         # 挂了本人的个人工具：对话记录上记下（见 records.log_entry），这个会话不写接续摘要。
         # 按这里实际下发的凭证认，不靠各驱动报上来的工具名。
@@ -1134,6 +1163,7 @@ class OpenStage(ChatStageBase):
             resume_fallback=resume_fallback,
             fork_session_id=fork_session_id,
             sandbox=transcript is not None,
+            assistant_extensions=assistant_extensions,
             transcript=transcript.body() if transcript is not None else None,
             live_owner=live.owner if live else "",
             live_deadline=live.deadline if live else None,

@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -94,15 +95,42 @@ def _text(result: dict[str, Any]) -> str:
     return text[:TEXT_MAX]
 
 
-async def call_tool(
+def tool_digest(listing: dict[str, Any], name: str, fields: list[str]) -> str:
+    """管理员核准精确名称及字段，校验工具的只读声明、必填项和完整定义。"""
+    found = [t for t in listing.get("tools", []) if isinstance(t, dict) and t.get("name") == name]
+    if len(found) != 1:
+        raise McpError("未找到唯一的工具定义")
+    tool = found[0]
+    flags = tool.get("annotations") or {}
+    schema = tool.get("inputSchema") or {}
+    if (
+        not isinstance(flags, dict)
+        or flags.get("readOnlyHint") is not True
+        or flags.get("destructiveHint")
+        or not isinstance(schema, dict)
+        or schema.get("type") != "object"
+        or not isinstance(schema.get("properties", {}), dict)
+        or not set(fields) <= set(schema.get("properties", {}))
+        or not set(schema.get("required", [])) <= set(fields)
+    ):
+        raise McpError("只允许声明只读且参数范围匹配的工具")
+    return hashlib.sha256(json.dumps(tool, sort_keys=True).encode()).hexdigest()
+
+
+def verify_tool(listing: dict[str, Any], rule: dict[str, Any]) -> None:
+    if tool_digest(listing, rule["name"], rule["fields"]) != rule["schema_digest"]:
+        raise McpError("工具定义已变更，需重新审核")
+
+
+async def _exchange(
     url: str,
     token: str,
-    name: str,
-    arguments: dict[str, Any],
     *,
+    name: str | None = None,
+    arguments: dict[str, Any] | None = None,
+    approved: dict[str, Any] | None = None,
     http: httpx.AsyncClient | None = None,
-) -> ToolResult:
-    """调一次工具。没调成抛 `McpError`；调成了（不论工具说成没成）返回 `ToolResult`。"""
+) -> dict[str, Any]:
     client = http or make_http(url)
     headers = {
         "Authorization": f"Bearer {token}",
@@ -137,6 +165,21 @@ async def call_tool(
             url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
         )
         _check(ready)
+        if name is None or approved is not None:
+            response = await client.post(
+                url,
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            )
+            _check(response)
+            listing = _message(response, 3).get("result")
+            if not isinstance(listing, dict):
+                raise McpError("读取工具清单失败")
+            if name is None:
+                return listing
+            if not approved or approved["name"] != name:
+                raise McpError("未审核的工具")
+            verify_tool(listing, approved)
         response = await client.post(
             url,
             headers=headers,
@@ -148,12 +191,33 @@ async def call_tool(
             },
         )
         _check(response)
-        reply = _message(response, 2)
+        return _message(response, 2)
     except httpx.HTTPError as exc:
         raise McpError(f"连不上 MCP 服务（{type(exc).__name__}）") from None
     finally:
         if http is None:
             await client.aclose()
+
+
+async def list_tools(
+    url: str, token: str, *, http: httpx.AsyncClient | None = None
+) -> dict[str, Any]:
+    return await _exchange(url, token, http=http)
+
+
+async def call_tool(
+    url: str,
+    token: str,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    http: httpx.AsyncClient | None = None,
+    approved: dict[str, Any] | None = None,
+) -> ToolResult:
+    """调一次工具。指定审核规则时，在同一上游会话中复查清单。"""
+    reply = await _exchange(
+        url, token, name=name, arguments=arguments, http=http, approved=approved
+    )
     if "error" in reply:
         error = reply["error"] or {}
         return ToolResult(False, str(error.get("message") or "工具调用出错")[:TEXT_MAX])
