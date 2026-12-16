@@ -396,3 +396,22 @@ def test_runs_table_shows_total_and_phase_durations() -> None:
     assert row["duration"] == "25.8m"
     assert row["phases"] == "读12s 抽18.5m 编5.5m"
     assert durations({"started_at": None})["duration"] == ""
+
+
+def test_recheck_goes_to_whoever_waited_longest() -> None:
+    # 旧格式只存了指纹：读出来时间为空，排在复核过的员工最前。
+    seen = runner.recheck_state(
+        {
+            "busy": {"mark": "m1", "at": "2026-12-15T18:10:00+00:00"},
+            "calm": {"mark": "m2", "at": "2026-12-11T18:10:00+00:00"},
+            "legacy": "m3",
+        }
+    )
+    assert seen["legacy"] == {"mark": "m3", "at": ""}
+    assert runner.recheck_order(["busy", "calm", "fresh", "legacy"], seen) == [
+        "fresh",
+        "legacy",
+        "calm",
+        "busy",
+    ]
+    assert runner.recheck_state(None) == {}

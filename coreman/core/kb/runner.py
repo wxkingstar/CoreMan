@@ -18,7 +18,7 @@ import contextlib
 import time
 import uuid
 from collections import Counter
-from collections.abc import AsyncIterator, Mapping
+from collections.abc import AsyncIterator, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -634,13 +634,11 @@ async def _recheck(
     抽取只把文档里新增、改动的段并进 Wiki；文档没写到的旧说法（比如群聊里「要做」被写成了现状）
     不会因此改正，所以文档一变就整体对照一次。一次最多复核几个员工，其余的下次接着做。
     """
-    seen = await store.get(RECHECK_KEY)
-    seen = dict(seen) if isinstance(seen, dict) else {}
-    # 从没复核过的员工排在前面，规则改版后要重做的排在后面。
-    for key in sorted(docs, key=lambda k: (k in seen, k)):
+    seen = recheck_state(await store.get(RECHECK_KEY))
+    for key in recheck_order(docs, seen):
         name, doc = docs[key]
         mark = sources.digest(f"{wiki.RECHECK_RULES}\n{doc}")
-        if seen.get(key) == mark:
+        if seen.get(key, {}).get("mark") == mark:
             continue
         if len(state.rechecked) >= wiki.RECHECK_PER_RUN or state.out_of_time():
             break
@@ -668,9 +666,28 @@ async def _recheck(
             {"path": h.path, "line": h.line, "rule": h.rule} for h in wiki.check(before, after)
         )
         state.rechecked.append(key)
-        seen[key] = mark
+        seen[key] = {"mark": mark, "at": state.now().isoformat()}
         await store.set(RECHECK_KEY, seen)
     return backend
+
+
+def recheck_state(stored: Any) -> dict[str, dict[str, str]]:
+    """读出每个员工上次复核的文档指纹和时间；旧格式只存了指纹，时间记为空（当作最早）。"""
+    out: dict[str, dict[str, str]] = {}
+    for key, value in (stored or {}).items() if isinstance(stored, dict) else ():
+        if isinstance(value, dict):
+            out[key] = {"mark": str(value.get("mark") or ""), "at": str(value.get("at") or "")}
+        else:
+            out[key] = {"mark": str(value), "at": ""}
+    return out
+
+
+def recheck_order(keys: Iterable[str], seen: Mapping[str, Mapping[str, str]]) -> list[str]:
+    """从没复核过的员工排最前，其余按上次复核时间从早到晚。
+
+    文档天天改的员工复核完就排到最后，不会一直插在前面，让别的员工长期轮不上。
+    """
+    return sorted(keys, key=lambda k: (k in seen, seen.get(k, {}).get("at", ""), k))
 
 
 async def _tidy(
