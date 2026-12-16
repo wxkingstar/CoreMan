@@ -16,6 +16,7 @@ interface Form {
   also_other: boolean
   concurrency: number
   budget: number
+  domains: string
 }
 // 与 coreman/core/settings_schema.py::SETTING_DEFAULTS 一致：后端没带这些键时用。
 const DEFAULTS: AssistantPlatformSettings = {
@@ -23,12 +24,14 @@ const DEFAULTS: AssistantPlatformSettings = {
   assistant_backends: ['claude', 'codex'],
   assistant_node_concurrency: 2,
   assistant_daily_turn_budget: 2000,
+  assistant_web_domains: [],
 }
 // 已选的人只查这么多个名字：名单再长，剩下的在选择框里显示编号。
 const NAME_LOOKUPS = 50
 
 const { t } = useI18n()
-const form = reactive<Form>({ mode: 'all', user_ids: [], department_ids: [], primary: 'claude', also_other: true, concurrency: 2, budget: 2000 })
+const props = defineProps<{ isPlatformAdmin: boolean }>()
+const form = reactive<Form>({ mode: 'all', user_ids: [], department_ids: [], primary: 'claude', also_other: true, concurrency: 2, budget: 2000, domains: '' })
 /** 上一次从后端拿到的值（按表单的形状重排过键序）：save() 靠它算出改了哪几项。 */
 let original: AssistantPlatformSettings = DEFAULTS
 const loaded = ref(false), saving = ref(false)
@@ -43,6 +46,7 @@ function current(): AssistantPlatformSettings {
     assistant_backends: form.also_other ? [form.primary, other.value] : [form.primary],
     assistant_node_concurrency: form.concurrency,
     assistant_daily_turn_budget: form.budget,
+    assistant_web_domains: form.domains.split('\n').map((line) => line.trim()).filter(Boolean),
   }
 }
 function apply(data: Partial<AssistantPlatformSettings>) {
@@ -56,6 +60,7 @@ function apply(data: Partial<AssistantPlatformSettings>) {
     also_other: backends.length > 1,
     concurrency: data.assistant_node_concurrency ?? DEFAULTS.assistant_node_concurrency,
     budget: data.assistant_daily_turn_budget ?? DEFAULTS.assistant_daily_turn_budget,
+    domains: (data.assistant_web_domains ?? DEFAULTS.assistant_web_domains).join('\n'),
   })
   // settings 表是 JSONB，读回来的键序不保证：按表单的形状重新拼一遍，之后才能逐项比较。
   original = current()
@@ -64,6 +69,7 @@ function changes(): SettingsPatch {
   const next = current()
   const out: Record<string, unknown> = {}
   for (const key of Object.keys(next) as (keyof AssistantPlatformSettings)[]) {
+    if (key === 'assistant_web_domains' && !props.isPlatformAdmin) continue
     if (JSON.stringify(next[key]) !== JSON.stringify(original[key])) out[key] = next[key]
   }
   return out as SettingsPatch
@@ -182,6 +188,19 @@ defineExpose({ form, save })
         />
         <div class="hint">
           {{ t('assistant.platform.budgetHint') }}
+        </div>
+      </el-form-item>
+      <el-form-item :label="t('assistant.platform.domains')">
+        <el-input
+          v-model="form.domains"
+          type="textarea"
+          :rows="3"
+          :disabled="!isPlatformAdmin"
+          placeholder="docs.example.com"
+          data-test="assistant-domains"
+        />
+        <div class="hint">
+          {{ t('assistant.platform.domainsHint') }}
         </div>
       </el-form-item>
       <el-button

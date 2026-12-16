@@ -21,12 +21,13 @@ const server = {
   assistant_backends: ['codex'],
   assistant_node_concurrency: 2,
   assistant_daily_turn_budget: 200,
+  assistant_web_domains: ['docs.example.com'],
 }
 interface Form {
   mode: 'all' | 'listed'; user_ids: string[]; department_ids: string[]
-  primary: AssistantBackend; also_other: boolean; concurrency: number; budget: number
+  primary: AssistantBackend; also_other: boolean; concurrency: number; budget: number; domains: string
 }
-const render = () => mount(AssistantPlatformSettings, { global: { plugins: [ElementPlus, i18n] } })
+const render = (isPlatformAdmin = true) => mount(AssistantPlatformSettings, { props: { isPlatformAdmin }, global: { plugins: [ElementPlus, i18n] } })
 const form = (wrapper: ReturnType<typeof render>) => (wrapper.vm as unknown as { form: Form }).form
 const save = async (wrapper: ReturnType<typeof render>) => { await wrapper.get('[data-test="save-assistant-platform"]').trigger('click'); await flushPromises() }
 
@@ -41,9 +42,9 @@ beforeEach(() => {
 })
 
 describe('assistant platform settings', () => {
-  it('loads the four settings and the names of listed people', async () => {
+  it('loads assistant settings and the names of listed people', async () => {
     const wrapper = render(); await flushPromises()
-    expect(form(wrapper)).toEqual({ mode: 'listed', user_ids: [U1], department_ids: [], primary: 'codex', also_other: false, concurrency: 2, budget: 200 })
+    expect(form(wrapper)).toEqual({ mode: 'listed', user_ids: [U1], department_ids: [], primary: 'codex', also_other: false, concurrency: 2, budget: 200, domains: 'docs.example.com' })
     expect(departments.tree).toHaveBeenCalledWith('feishu')
     expect(users.get).toHaveBeenCalledWith(U1)
     expect(wrapper.text()).toContain(t('assistant.platform.title'))
@@ -89,6 +90,28 @@ describe('assistant platform settings', () => {
     wrapper.unmount()
   })
 
+  it('allows platform admins to edit and clear the domain list', async () => {
+    const wrapper = render(); await flushPromises()
+    const input = wrapper.get('textarea[data-test="assistant-domains"]')
+    await input.setValue(' docs.example.com \n\nwiki.example.org ')
+    await save(wrapper)
+    expect(settings.update).toHaveBeenCalledWith({ assistant_web_domains: ['docs.example.com', 'wiki.example.org'] })
+    await input.setValue('')
+    await save(wrapper)
+    expect(settings.update).toHaveBeenLastCalledWith({ assistant_web_domains: [] })
+    wrapper.unmount()
+  })
+
+  it('never submits domain changes from the AI committee', async () => {
+    const wrapper = render(false); await flushPromises()
+    expect(wrapper.get('textarea[data-test="assistant-domains"]').attributes('disabled')).toBeDefined()
+    form(wrapper).domains = 'another.example.org'
+    form(wrapper).budget = 300
+    await save(wrapper)
+    expect(settings.update).toHaveBeenCalledWith({ assistant_daily_turn_budget: 300 })
+    wrapper.unmount()
+  })
+
   it('warns when the list is selected but empty', async () => {
     const wrapper = render(); await flushPromises()
     expect(wrapper.find('[data-test="listed-empty"]').exists()).toBe(false)
@@ -103,7 +126,7 @@ describe('assistant platform settings', () => {
     vi.mocked(settings.get).mockResolvedValue({} as never)
     vi.mocked(settings.update).mockRejectedValueOnce(new Error('设置项不能置空'))
     const wrapper = render(); await flushPromises()
-    expect(form(wrapper)).toEqual({ mode: 'all', user_ids: [], department_ids: [], primary: 'claude', also_other: true, concurrency: 2, budget: 2000 })
+    expect(form(wrapper)).toEqual({ mode: 'all', user_ids: [], department_ids: [], primary: 'claude', also_other: true, concurrency: 2, budget: 2000, domains: '' })
     form(wrapper).budget = 3000
     await save(wrapper)
     expect(error).toHaveBeenCalledWith('设置项不能置空')
