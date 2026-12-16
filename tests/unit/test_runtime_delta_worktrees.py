@@ -314,6 +314,23 @@ def test_export_fails_when_uncommitted_changes_cannot_be_saved(agent, monkeypatc
     assert "worktree s1 not saved: 未跟踪文件合计超过上限" in caplog.text
 
 
+def test_export_names_the_link_in_git_metadata_instead_of_blaming_sessions(agent, caplog):
+    """仓库的 .git 里有符号链接时整个仓库都看不了：报的是这个原因，日志写明是哪个链接。"""
+    one, _ = changed_session(agent)
+    backup = one / ".git" / "backup"
+    backup.mkdir()
+    (backup / "AGENTS.md").write_text("rules\n")
+    (backup / "CLAUDE.md").symlink_to("AGENTS.md")
+    caplog.set_level(logging.WARNING, logger="coreman-runtime")
+    with pytest.raises(OperationError, match="Git 元数据包含不安全链接") as raised:
+        call(agent, "export", "one")
+    assert "存不下来" not in str(raised.value)
+    assert "git metadata has a symlink: .git/backup/CLAUDE.md" in caplog.text
+    # 删掉链接就能换。
+    (backup / "CLAUDE.md").unlink()
+    call(agent, "export", "one")
+
+
 def test_saved_changes_stay_when_the_worktree_moved_on(agent):
     one, tree = changed_session(agent)
     assert worktree.save_uncommitted(one, tree)

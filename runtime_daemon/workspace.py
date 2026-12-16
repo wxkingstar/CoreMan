@@ -1969,6 +1969,9 @@ class Workspace:
                     if worktree.save_uncommitted(repo, tree):
                         saved.add(tree)
             except (self.error, OSError) as exc:
+                if isinstance(exc, self.error) and repo not in self.checked_repos:
+                    # 仓库没过核对（如 .git 里有链接）是整个仓库的事：原样报出去，不算成会话存不下。
+                    raise
                 count += 1
                 reason = str(exc)[:200] if isinstance(exc, self.error) else type(exc).__name__
                 LOG.warning("uncommitted changes of worktree %s not saved: %s", tree.name, reason)
@@ -2877,8 +2880,13 @@ class Workspace:
             if (gitdir / "commondir").exists():
                 raise self.error("不支持外部 Git 元数据目录")
             for parent, dirs, names in os.walk(gitdir):
-                if any((Path(parent) / n).is_symlink() for n in dirs + names):
-                    raise self.error("Git 元数据包含不安全链接")
+                for name in dirs + names:
+                    link = Path(parent) / name
+                    if link.is_symlink():
+                        LOG.warning(
+                            "git metadata has a symlink: %s", link.relative_to(repo).as_posix()
+                        )
+                        raise self.error("Git 元数据包含不安全链接（是哪个见运行时日志）")
             config_path = gitdir / "config"
             if config_path.is_symlink():
                 raise self.error("Git 配置路径不安全")
