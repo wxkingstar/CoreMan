@@ -116,6 +116,7 @@ async def sandbox_ready(session: AsyncSession, bot: Bot) -> None:
         "installed": True,
         "login": "ready",
         "assistant_sandbox_v1": True,
+        "assistant_extensions_v1": True,
     }
     node.capabilities = capabilities
     node.heartbeat_at = now()

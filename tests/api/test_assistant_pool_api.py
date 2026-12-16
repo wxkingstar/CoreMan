@@ -32,6 +32,7 @@ async def assistant_node(client, db_session, *, uid: int = ASSISTANT_UID, sandbo
         headers,
         identity={"machine": MACHINE, "uid": uid},
         assistant_sandbox_v1=sandbox,
+        assistant_extensions_v1=sandbox,
     )
     relay = await db_session.scalar(
         select(RelayServer).where(

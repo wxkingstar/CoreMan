@@ -149,8 +149,20 @@ async def test_fix_for_business_system_follows_the_allowlist(db_session: AsyncSe
     bot, _ = await ready(db_session)
     db_session.add_all(
         [
-            BusinessSystem(key="open_sys", name="开放的", allowed_bot_ids=None),
-            BusinessSystem(key="closed_sys", name="限定的", allowed_bot_ids=[]),
+            BusinessSystem(
+                key="open_sys",
+                name="开放的",
+                token_delivery="proxy",
+                openapi_url="https://orders.example.com/openapi.json",
+                allowed_bot_ids=None,
+            ),
+            BusinessSystem(
+                key="closed_sys",
+                name="限定的",
+                token_delivery="proxy",
+                openapi_url="https://orders.example.com/openapi.json",
+                allowed_bot_ids=[],
+            ),
         ]
     )
     await db_session.flush()

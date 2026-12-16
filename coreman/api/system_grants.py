@@ -119,10 +119,7 @@ async def apply_grants(
     # （没有缺口时是空查询）。只读授权不会解决报在「能读」级别的缺口。
     ranks = {s.key: capabilities.grant_rank(s, s.key in writes) for s in systems}
     if bot.kind == "assistant":
-        from coreman.core.assistants import extensions
-
-        if await extensions.managed(session, bot.id):
-            ranks = await capabilities.system_ranks(session, bot.id)
+        ranks = await capabilities.system_ranks(session, bot.id)
     await gaps.resolve_quietly(
         session,
         bot.id,

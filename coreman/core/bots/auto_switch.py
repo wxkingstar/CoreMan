@@ -362,9 +362,7 @@ async def plan_switch(
             continue
         # 助理只能去助理池或所有者本人的私有运行时；普通员工不能进助理的节点。
         problem = (
-            await assistant_runtime.switch_target_error(
-                session, relay, node, bot.owner_id, bot_id=bot.id
-            )
+            await assistant_runtime.switch_target_error(session, relay, node, bot.owner_id)
             if is_assistant(bot)
             else await assistant_runtime.standard_bind_error(session, relay, lock=False)
         )

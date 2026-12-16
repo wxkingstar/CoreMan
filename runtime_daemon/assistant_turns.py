@@ -112,7 +112,7 @@ class TurnPlan:
     transfer: str
     restore: bool
     session_id: str
-    skills: tuple[assistant_extensions.Skill, ...] | None
+    skills: tuple[assistant_extensions.Skill, ...]
 
 
 class DoneGate:
@@ -203,17 +203,15 @@ def plan_turn(
         if k
         not in ("sandbox", "transcript", "worktree", "assistant_extensions", "managed_assistant")
     }
-    skills = None
-    if "assistant_extensions" in data:
-        skills = assistant_extensions.parse(data["assistant_extensions"])
-        body["managed_assistant"] = True
+    skills = assistant_extensions.parse(data.get("assistant_extensions"))
+    body["managed_assistant"] = True
 
     body["working_dir"] = sandbox.INSIDE_WORK
     if body.get("system_prompt_file"):
         path = Path(body["system_prompt_file"]).resolve()
         if not path.is_relative_to(workdir):
             raise ValueError("system_prompt_file 必须在工作目录里")
-        base = sandbox.INSIDE_FILES if skills is not None else sandbox.INSIDE_WORK
+        base = sandbox.INSIDE_FILES
         body["system_prompt_file"] = f"{base}/{path.relative_to(workdir).as_posix()}"
     if provider == "claude":
         # 查外部资料走平台的工具：CLI 自带的联网搜索与抓取一律关掉。
@@ -225,12 +223,11 @@ def plan_turn(
             raise ValueError("settings.permissions 必须是对象")
         deny = [*(permissions.get("deny") or []), "WebSearch", "WebFetch"]
         permissions["deny"] = list(dict.fromkeys(deny))
-        if skills is not None:
-            settings = {
-                "permissions": {"deny": permissions["deny"]},
-                "disableAllHooks": True,
-                "autoMemoryEnabled": False,
-            }
+        settings = {
+            "permissions": {"deny": permissions["deny"]},
+            "disableAllHooks": True,
+            "autoMemoryEnabled": False,
+        }
         body["settings"] = json.dumps(settings)
     return TurnPlan(
         provider,
@@ -539,7 +536,7 @@ class AssistantTurns:
         """跑一轮；回给平台的帧（含收尾帧）都在这里发。"""
         plan = plan_turn(provider, data, workspace_root=Path(self.daemon.config["workspace_root"]))
         refused = self._admission(provider)
-        if plan.skills is not None and provider not in self.extensions:
+        if provider not in self.extensions:
             refused = "sandbox_unavailable"
         if refused is not None:
             await self.refuse(frames, refused, plan.transfer)
@@ -584,8 +581,7 @@ class AssistantTurns:
             }
             try:
                 layout.create()
-                if plan.skills is not None:
-                    (layout.root / "skills").mkdir(mode=0o700)
+                (layout.root / "skills").mkdir(mode=0o700)
                 layout.meta.write_text(json.dumps(meta))
                 layout.meta.chmod(0o600)
             except OSError as exc:
@@ -612,7 +608,7 @@ class AssistantTurns:
                         )
                     except transcripts.BadBundle:
                         LOG.warning("Assistant transcript bundle rejected")
-            if plan.skills is not None:
+            if plan.skills:
                 try:
                     await asyncio.wait_for(
                         assistant_extensions.prepare(
@@ -768,7 +764,7 @@ class AssistantTurns:
                 *self.extra_ro(),
             ],
             credential=credential_file,
-            managed=plan.skills is not None,
+            managed=True,
             workspace_root=Path(self.daemon.config["workspace_root"]),
         )
         command = sandbox.bridge_command(sys.executable, bridge, sandbox.driver_command(binary))

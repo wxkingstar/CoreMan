@@ -157,12 +157,14 @@ def make(tmp_path: Path, platform: Platform) -> AssistantTurns:
     daemon.data_dir.mkdir()
     turns = AssistantTurns(daemon)
     turns.ready["claude"] = True
+    turns.extensions.add("claude")
     return turns
 
 
 def request(tmp_path: Path, restore: bool = False, **extra) -> dict:
     return {
         "sandbox": True,
+        "assistant_extensions": {"version": 1, "skills": []},
         "transcript": {"transfer": TRANSFER, "restore": restore},
         "working_dir": str(tmp_path / "projects" / "assistant-1"),
         "session_id": "s1",
@@ -247,8 +249,8 @@ def unpacked(data: bytes) -> dict[str, bytes]:
 async def test_managed_turn(tmp_path, monkeypatch, mode):
     platform = Platform()
     turns = make(tmp_path, platform)
-    if mode != "unsupported":
-        turns.extensions.add("claude")
+    if mode == "unsupported":
+        turns.extensions.clear()
     seen: list = []
     fake_sandbox(turns, monkeypatch, seen=seen)
     frames = Frames()
@@ -452,10 +454,10 @@ def test_plan_turn_rewrites_paths_and_rejects_what_the_sandbox_cannot_run(tmp_pa
         settings=json.dumps({"permissions": {"deny": ["Bash(rm:*)"]}, "model": "m"}),
     )
     plan = plan_turn("claude", data)
-    assert plan.body["system_prompt_file"] == "/work/rules/p.md"
+    assert plan.body["system_prompt_file"] == "/files/rules/p.md"
     settings = json.loads(plan.body["settings"])
     assert settings["permissions"]["deny"] == ["Bash(rm:*)", "WebSearch", "WebFetch"]
-    assert settings["model"] == "m"
+    assert "model" not in settings
     assert (plan.transfer, plan.restore, plan.session_id) == (TRANSFER, False, "s1")
     assert "settings" not in plan_turn("codex", request(tmp_path)).body
     for bad in (

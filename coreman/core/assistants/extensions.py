@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     AssistantSettings,
     AssistantTranscript,
     Bot,
+    BotSystemGrant,
     BusinessSystem,
     Skill,
     SkillMcpPool,
@@ -31,7 +32,6 @@ from coreman.core.knowledge import global_skills, local_install, skill_policy
 from coreman.core.knowledge.catalog_sync import clone_repository
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD, https_repository
 
-CAPABILITY = "assistant_extensions_v1"
 MAX_SKILLS = 64
 MAX_TOTAL = 50 * 1024 * 1024
 MAX_PACKAGE = 10 * 1024 * 1024
@@ -50,15 +50,6 @@ def system_digest(system: BusinessSystem, tools: list[dict[str, Any]], backgroun
         background,
     ]
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
-
-
-async def managed(session: AsyncSession, bot_id: uuid.UUID) -> bool:
-    return (
-        await session.scalar(
-            select(AssistantSettings.managed_extensions).where(AssistantSettings.bot_id == bot_id)
-        )
-        is True
-    )
 
 
 def skill_problem(skill: Skill, pooled: bool) -> str | None:
@@ -156,7 +147,22 @@ def aad(release_id: uuid.UUID) -> str:
     return f"assistant_release:{release_id}"
 
 
-async def published_system(session: AsyncSession, system: BusinessSystem) -> bool:
+async def allowed_tools(
+    session: AsyncSession, bot_id: uuid.UUID, release: AssistantRelease
+) -> list[dict[str, Any]]:
+    write = not release.system_key or await session.scalar(
+        select(BotSystemGrant.allow_write).where(
+            BotSystemGrant.bot_id == bot_id, BotSystemGrant.system_key == release.system_key
+        )
+    )
+    return [
+        rule
+        for rule in release.tools
+        if rule["access"] == "read" or (write and rule["access"] == "write")
+    ]
+
+
+async def published_system(session: AsyncSession, system: BusinessSystem, *, write: bool) -> bool:
     """授权前判断目录是否已发布，实际调用还要再查这位助理的授权。"""
     row = await session.scalar(
         select(AssistantRelease)
@@ -173,6 +179,7 @@ async def published_system(session: AsyncSession, system: BusinessSystem) -> boo
         and system.token_delivery == "mcp"
         and system.enabled
         and system.mcp_url
+        and any(t["access"] == ("write" if write else "read") for t in row.tools)
         and row.digest == system_digest(system, row.tools, row.background)
     )
 
@@ -261,7 +268,6 @@ async def prepare(
         .where(
             AssistantTranscript.pending_transfer == transfer,
             AssistantTranscript.bot_id == bot_id,
-            AssistantTranscript.managed,
         )
         .values(pending_extensions=scope)
     )
@@ -297,12 +303,10 @@ async def download(
         .where(
             AssistantTranscript.pending_transfer == transfer,
             AssistantTranscript.pending_node_id == node_id,
-            AssistantTranscript.managed,
             AssistantTranscript.pending_extensions["skills"].contains([str(release_id)]),
             Bot.enabled,
             Bot.assistant_state == "active",
             Bot.kind == "assistant",
-            AssistantSettings.managed_extensions,
             AssistantSettings.paused_at.is_(None),
             AssistantRelease.published,
             Skill.enabled,

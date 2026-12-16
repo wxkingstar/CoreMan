@@ -65,7 +65,6 @@ async def prepare(
     session_key: str,
     backend: str,
     speaker_user_id: uuid.UUID | None,
-    managed: bool = False,
 ) -> tuple[sessions.SessionInfo, Plan]:
     """派出一轮之前：返回本轮实际用的会话（可能换了新的）与交接计划。调用方负责提交。
 
@@ -82,7 +81,6 @@ async def prepare(
                 select(
                     AssistantTranscript.pending_transfer,
                     AssistantTranscript.size,
-                    AssistantTranscript.managed,
                 )
                 .where(_key(bot.id, info.relay_session_id))
                 .with_for_update()
@@ -92,7 +90,6 @@ async def prepare(
             row is not None
             and row[0] is None
             and row[1] > 0
-            and row[2] == managed
             and await sealed.key_ready(session, bot.id)
         )
         carried = info.inherited_from is not None and (
@@ -113,7 +110,6 @@ async def prepare(
     stmt = insert(AssistantTranscript).values(
         bot_id=bot.id,
         session_id=info.relay_session_id,
-        managed=managed,
         pending_transfer=transfer,
         pending_node_id=node_id,
     )
@@ -121,7 +117,6 @@ async def prepare(
         stmt.on_conflict_do_update(
             index_elements=[AssistantTranscript.bot_id, AssistantTranscript.session_id],
             set_={
-                "managed": managed,
                 "pending_extensions": None,
                 "pending_transfer": transfer,
                 "pending_node_id": node_id,

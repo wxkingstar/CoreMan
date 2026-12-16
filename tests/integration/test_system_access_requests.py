@@ -29,7 +29,15 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 async def _setup(session: AsyncSession, allowed: list[uuid.UUID] | None):  # type: ignore[no-untyped-def]
     """`allowed` 原样写进系统的白名单：None 是对所有机器人开放，[] 是谁都不开放。"""
     bot, owner = await ready(session)
-    session.add(BusinessSystem(key="orders", name="订单系统", allowed_bot_ids=allowed))
+    session.add(
+        BusinessSystem(
+            key="orders",
+            name="订单系统",
+            token_delivery="proxy",
+            openapi_url="https://orders.example.com/openapi.json",
+            allowed_bot_ids=allowed,
+        )
+    )
     manager = User(login_name="admin1", display_name="王五", role="platform_admin")
     app = PlatformApp(
         platform="feishu", name="通知", capabilities=["notify"], app_id="cli_notify", secret_enc="x"

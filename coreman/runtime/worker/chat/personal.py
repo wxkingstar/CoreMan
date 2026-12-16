@@ -282,15 +282,6 @@ async def configure(
     # 本人定时任务的说明由 chat.schedules 统一追加（飞书与企业微信共用）。
     rules, note = feishu_guidance(row, base_url, scheduled=False)
     workspace_rules = workspace_prompt.WORKSPACE_RULES
-    if is_assistant(scope.bot):
-        from coreman.core.assistants import extensions
-
-        if await extensions.managed(session, scope.bot.id):
-            workspace_rules = (
-                "\n\n# 受管工作目录\n当前工作目录仅本轮有效。跨轮规则和经验总结放在 /files。"
-                "不得自行安装技能或 MCP。个人信息和聊天、审批内容只用 notes_write 保存，"
-                "不要写入长期文件或文件名。下载的文档和附件只放临时目录。"
-            )
     if is_assistant(scope.bot) and ctx.task.kind == SUBTASK_KIND:
         # 子任务轮次：没有审批、交回、设置与派子任务的规则，换成「你现在是子任务」。
         rules += workspace_rules + notes_prompt.RULES

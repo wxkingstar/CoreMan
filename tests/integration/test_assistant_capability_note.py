@@ -74,12 +74,12 @@ async def test_note_in_turn_block_and_gap_resolved(
     bot, _, _ = await active_assistant(db_session)
     await identified(db_session, bot)
     await _report(db_session, bot.id, "business_system", "orders")
-    await _grant(db_session, bot.id)
+    await _grant(db_session, bot.id, token_delivery="proxy", openapi_url=OPENAPI)
     await db_session.commit()
     done, relay = await say(db_engine, db_session, bot, "你好")
     assert done.status == "succeeded" and len(relay.requests) == 1
     block = turn_block(relay.requests[0])
-    assert capabilities.HEAD in block and "订单系统（orders）可读写" in block
+    assert capabilities.HEAD in block and "订单系统（orders）本轮不可用（运行环境不支持）" in block
     assert capabilities.HEAD not in relay.requests[0]["messages"][0]["content"]
     assert (await gaps.get(db_session, bot.id, 1)).status == "resolved"
 
@@ -110,7 +110,7 @@ async def test_read_gap_stays_open_until_write_is_granted(
 async def test_level_follows_what_this_turn_got(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
-    """所有者没有邮箱、令牌签不出来：清单说本轮没下发，不说可读写；授权还在，所以不登记成缺口。"""
+    """直连授权不会下发令牌，也不能把个人助理的能力缺口标成已解决。"""
     bot, owner, _ = await active_assistant(db_session)
     await identified(db_session, bot)
     await _grant(db_session, bot.id)
@@ -118,7 +118,8 @@ async def test_level_follows_what_this_turn_got(
     await db_session.commit()
     _, relay = await say(db_engine, db_session, bot, "你好")
     block = turn_block(relay.requests[0])
-    assert "订单系统（orders）本轮没下发" in block and "可读写" not in block
+    assert "订单系统（orders）" not in block
+    assert await capabilities.system_ranks(db_session, bot.id) == {}
 
 
 async def test_cloud_gap_reported_while_configured_stays_open(db_session: AsyncSession) -> None:
@@ -129,7 +130,6 @@ async def test_cloud_gap_reported_while_configured_stays_open(db_session: AsyncS
         db_session,
         bot.id,
         mode="attended",
-        mcp_supported=False,
         mounted=False,
         cloud_attached=True,
         deployment=CONFIGURED,
@@ -155,7 +155,6 @@ async def test_withheld_turn_resolves_nothing(db_session: AsyncSession) -> None:
         db_session,
         bot.id,
         mode="withheld",
-        mcp_supported=False,
         mounted=False,
         cloud_attached=False,
         deployment=CONFIGURED,
@@ -166,7 +165,6 @@ async def test_withheld_turn_resolves_nothing(db_session: AsyncSession) -> None:
         db_session,
         bot.id,
         mode="attended",
-        mcp_supported=False,
         mounted=False,
         cloud_attached=True,
         deployment=CONFIGURED,
@@ -196,7 +194,6 @@ async def _turn(session: AsyncSession, bot_id: uuid.UUID, mode: capabilities.Mod
         session,
         bot_id,
         mode=mode,
-        mcp_supported=False,
         mounted=False,
         cloud_attached=False,
         deployment=CONFIGURED,

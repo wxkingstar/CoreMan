@@ -1,7 +1,7 @@
-"""个人助理无人在场时经平台代理的写操作：暂存成审批单，所有者批准后由平台原样执行。
+"""个人助理经平台代理的写操作：暂存成审批单，所有者批准后由平台原样执行。
 
-两类：业务系统目录代理（`systems_call`）与云签名代理（阿里云）。所有者在场时这两个代理照旧直接
-执行（低风险）或走各自的流程；无人在场的轮次里输入可能来自别人，写调用不再直接拒绝，而是：
+官方 MCP 写工具在所有轮次都要审批。业务系统目录代理和云签名代理在所有者在场时沿用各自的流程。
+无人在场的轮次里输入可能来自别人，写调用按以下步骤处理。
 
 1. 代理先做完它平时的检查（目录可见、参数合规、授权允许写；云接口判为写且风险评估为低风险），
    再调这里的 `submit_system` / `submit_cloud`：完整请求进加密的 `args_enc`，向 Tower 提交一张
@@ -12,7 +12,7 @@
 
 复用审批闸门的表、回调、对账、过期、撤回与提醒（`service`）；目标系统与写类个人工具相同
 （`tower.TARGET`），线上不用另行登记。能提审批的只有本来就能提交飞书写审批的那几类轮次
-（`may_stage`）；子任务、冷启动、调度公共员工、告警、所有者在场的轮次都不经过这里。
+（后台轮次见 `may_stage`）。
 """
 
 from __future__ import annotations
@@ -241,7 +241,7 @@ async def _submit(
             "thread_id": None,
             # 执行前核对：所有者换了人就不执行。
             "owner_id": str(owner.id),
-            "unattended": True,
+            "unattended": kinds.unattended(task.kind),
         }
     ]
     try:
@@ -284,11 +284,11 @@ async def _submit(
         )
     )
     if (proxied or 0) >= MAX_PENDING:
-        # 只数这两类：各类共用的 10 张里给所有者在场时自己的审批留出位置。
+        # 代理写操作共用限额，为其他审批留出位置。
         return {
             "error": "too_many_pending",
             "limit": MAX_PENDING,
-            "hint": "所有者不在场时提交的业务系统与云服务写操作，同时待批已到上限：这次没有提交，"
+            "hint": "业务系统、官方 MCP 与云服务的写操作，同时待批已到上限：这次没有提交，"
             "也没有执行。把要做的事写进给所有者的结论里，或用 approval_withdraw 撤回不再需要的。",
         }
     row_id = uuid.uuid4()
@@ -333,6 +333,39 @@ async def _submit(
         return service._tower_failure(exc)
     log.info("assistant_proxied_submitted", approval=str(row_id), tool=draft.tool)
     return {"status": "pending_approval", "approval_id": str(row_id), "hint": HINT}
+
+
+async def submit_mcp(
+    session: AsyncSession,
+    *,
+    task: Task,
+    bot: Bot,
+    owner: User,
+    label: str,
+    arguments: dict[str, Any],
+    cfg: tower.Config | None,
+) -> dict[str, Any]:
+    """官方 MCP 的写操作即使所有者在场也须逐次审批。"""
+    lines = [
+        "个人助理申请执行官方 MCP 写操作",
+        *_section("服务", label),
+        *_section("发布编号", arguments["release_id"]),
+        *_section("工具名", arguments["tool"]),
+        *_section("完整参数", arguments["arguments"]),
+    ]
+    if arguments["unattended"]:
+        lines.extend(await _origin(session, task))
+    lines.append("批准后平台会复查发布、授权和工具定义，再按上面的参数执行一次。")
+    text = "\n".join(lines)
+    if len(text) > content.LIMIT:
+        return _too_large()
+    draft = _Draft(
+        catalog.MCP_CALL,
+        arguments,
+        _abstract(catalog.PROXIED[catalog.MCP_CALL], label, arguments["tool"]),
+        text,
+    )
+    return await _submit(session, task=task, bot=bot, owner=owner, draft=draft, cfg=cfg)
 
 
 async def submit_system(
@@ -493,6 +526,11 @@ async def _precheck(
         found = next((s for s in systems if s.key == key), None)
         if found is None or found.token_delivery != "proxy":
             return "system_unavailable"
+    elif row.tool == catalog.MCP_CALL:
+        from coreman.core.assistants import extension_tools
+
+        if not await extension_tools.approved_write(session, bot, call):
+            return "mcp_unavailable_or_changed"
     elif not settings.cloud_proxy_ready:
         return "cloud_proxy_disabled"
     return None
@@ -696,6 +734,30 @@ async def run(
             result = await _execute_system(
                 factory, bot_id, task, arguments, issuance, str(approval_id)
             )
+        elif tool == catalog.MCP_CALL:
+            from coreman.core.assistants import extension_tools
+
+            async def credentials() -> Issuance:
+                return issuance
+
+            async with factory() as session:
+                bot = await session.get(Bot, bot_id)
+                target = bot and await extension_tools.approved_write(session, bot, calls[0])
+                if bot is None or not bot.owner_id or not target:
+                    result = {"error": "mcp_unavailable_or_changed"}
+                else:
+                    release, rule = target
+                    result = await extension_tools.invoke(
+                        session,
+                        issuance.cipher,
+                        bot.owner_id,
+                        bot.id,
+                        task.id,
+                        release,
+                        rule,
+                        arguments["arguments"],
+                        credentials,
+                    )
         else:
             result = await _execute_cloud(factory, bot_id, task, arguments, settings, approval)
     except Exception as exc:  # noqa: BLE001 结果必须落到审批单上，不能悬着

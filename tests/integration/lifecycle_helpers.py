@@ -115,7 +115,12 @@ async def pool_relay(session: AsyncSession, *, provider: str = "claude") -> Rela
     node = await session.get(RuntimeNode, relay.runtime_node_id)
     assert node is not None
     node.capabilities = {
-        provider: {"installed": True, "login": "ready", "assistant_sandbox_v1": True}
+        provider: {
+            "installed": True,
+            "login": "ready",
+            "assistant_sandbox_v1": True,
+            "assistant_extensions_v1": True,
+        }
     }
     node.heartbeat_at = utcnow()
     node.machine_fingerprint, node.uid = f"fp-{node.id.hex}", 1001

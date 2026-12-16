@@ -6,7 +6,7 @@ import asyncio
 import hashlib
 import json
 import uuid
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field, StrictBool
@@ -41,19 +41,16 @@ router = APIRouter(
 )
 
 
-class ReadTool(BaseModel, extra="forbid"):
-    name: str = Field(
-        max_length=100,
-        pattern=r"^(get|list|search|read|describe|lookup|find|fetch|count)[_.-][A-Za-z0-9_.-]+$",
-    )
-    fields: list[str] = Field(max_length=32, default_factory=list)
+class ToolRule(BaseModel, extra="forbid"):
+    name: str = Field(min_length=1, max_length=128, pattern=r"^[^\s\p{Cc}\p{Cf}]+$")
+    access: Literal["read", "write"]
 
 
 class Prepare(BaseModel, extra="forbid"):
     skill_id: uuid.UUID | None = None
     system_key: str | None = None
     revision: int
-    tools: list[ReadTool] = Field(max_length=32, default_factory=list)
+    tools: list[ToolRule] = Field(max_length=32, default_factory=list)
     background: StrictBool = False
 
 
@@ -200,9 +197,17 @@ async def review_tools(
             await session.commit()
             listing = await mcp_client.list_tools(target.mcp_url, token.value)
         for rule in row.tools:
-            rule["schema_digest"] = mcp_client.tool_digest(listing, rule["name"], rule["fields"])
+            tool = mcp_client.tool_definition(listing, rule["name"])
+            schema = tool["inputSchema"]
+            mcp_client.check_schema(schema)
+            rule["inputSchema"] = schema
+            rule["schema_digest"] = mcp_client.tool_digest(listing, rule["name"])
+            hints = tool.get("annotations") or {}
+            for key in ("readOnlyHint", "destructiveHint"):
+                value = hints.get(key)
+                rule[key] = value if isinstance(value, bool) else None
     except Exception:
-        raise ApiError(422, 422, "请检查上游授权、工具名、只读声明和允许的参数") from None
+        raise ApiError(422, 422, "请检查上游授权、工具名、输入参数定义") from None
 
 
 @router.post("/prepare")
@@ -214,12 +219,8 @@ async def prepare(
 ) -> dict[str, Any]:
     if (body.skill_id is None) == (body.system_key is None):
         raise ApiError(422, 422, "请选择一个目录项")
-    if len({t.name for t in body.tools}) != len(body.tools) or any(
-        not f.isidentifier() or f.startswith("_") or len(f) > 64
-        for t in body.tools
-        for f in t.fields
-    ):
-        raise ApiError(422, 422, "请核对工具名与参数名")
+    if len({t.name for t in body.tools}) != len(body.tools):
+        raise ApiError(422, 422, "工具名不能重复")
     row = AssistantRelease(
         id=uuid.uuid4(),
         skill_id=body.skill_id,
@@ -240,7 +241,7 @@ async def prepare(
         if problem := ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id)):
             raise ApiError(422, 422, problem)
         if bool(body.tools) != (skill.install_type == "mcp"):
-            raise ApiError(422, 422, "只有 MCP 需要指定只读工具")
+            raise ApiError(422, 422, "只有 MCP 需要指定工具")
         source = await session.get(SkillSource, skill.source_id)
         if source is None:
             raise not_found("技能来源不存在")
@@ -273,7 +274,7 @@ async def prepare(
             or system_problem(system)
             or not body.tools
         ):
-            raise ApiError(422, 422, "请选择有效的 MCP 系统和只读工具")
+            raise ApiError(422, 422, "请选择有效的 MCP 系统和工具")
         await review_tools(session, request, actor, row, system)
         row.digest = ext.system_digest(system, row.tools, row.background)
     await lock_releases(session)

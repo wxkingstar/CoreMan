@@ -12,14 +12,6 @@ depends_on = None
 
 def upgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
-    op.add_column(
-        "assistant_settings",
-        sa.Column("managed_extensions", sa.Boolean(), nullable=False, server_default=sa.false()),
-    )
-    op.add_column(
-        "assistant_transcripts",
-        sa.Column("managed", sa.Boolean(), nullable=False, server_default=sa.false()),
-    )
     op.add_column("assistant_transcripts", sa.Column("pending_extensions", JSONB))
     op.create_table(
         "assistant_releases",
@@ -49,5 +41,3 @@ def downgrade() -> None:
     op.execute("SET LOCAL lock_timeout = '5s'")
     op.drop_table("assistant_releases")
     op.drop_column("assistant_transcripts", "pending_extensions")
-    op.drop_column("assistant_transcripts", "managed")
-    op.drop_column("assistant_settings", "managed_extensions")

@@ -24,7 +24,14 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 
 
 def ready_caps(provider: str = "claude") -> dict:
-    return {provider: {"installed": True, "login": "ready", runtime.SANDBOX_CAPABILITY: True}}
+    return {
+        provider: {
+            "installed": True,
+            "login": "ready",
+            runtime.SANDBOX_CAPABILITY: True,
+            "assistant_extensions_v1": True,
+        }
+    }
 
 
 async def pool_relay(session: AsyncSession, name: str, **node_values) -> RelayServer:
@@ -55,12 +62,24 @@ def test_reasons_cover_every_way_a_node_can_fail() -> None:
     assert runtime.unavailable_reason(relay, draining) == "runtime_draining"
     old = RuntimeNode(**base, heartbeat_at=now(), capabilities={"claude": {"login": "ready"}})
     assert runtime.unavailable_reason(relay, old) == "sandbox_unsupported"
+    legacy = RuntimeNode(
+        **base,
+        heartbeat_at=now(),
+        capabilities={"claude": {"login": "ready", "assistant_sandbox_v1": True}},
+    )
+    assert runtime.unavailable_reason(relay, legacy) == "sandbox_unsupported"
     other = RuntimeNode(**base, heartbeat_at=now(), capabilities=ready_caps("codex"))
     assert runtime.unavailable_reason(relay, other) == "sandbox_unsupported"
     logged_out = RuntimeNode(
         **base,
         heartbeat_at=now(),
-        capabilities={"claude": {"login": "required", runtime.SANDBOX_CAPABILITY: True}},
+        capabilities={
+            "claude": {
+                "login": "required",
+                runtime.SANDBOX_CAPABILITY: True,
+                "assistant_extensions_v1": True,
+            }
+        },
     )
     assert runtime.unavailable_reason(relay, logged_out) == "login_required"
     for reason in runtime.PAUSE_MESSAGES:

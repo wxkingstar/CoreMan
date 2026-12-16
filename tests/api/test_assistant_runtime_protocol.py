@@ -51,7 +51,9 @@ async def test_heartbeat_records_the_sandbox_capability_and_old_nodes_lack_it(cl
     assert (await beat(client, headers)).status_code == 200
     node = await db_session.get(RuntimeNode, node_id, populate_existing=True)
     assert node is not None and node.capabilities["claude"]["assistant_sandbox_v1"] is False
-    assert (await beat(client, headers, assistant_sandbox_v1=True)).status_code == 200
+    assert (
+        await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
+    ).status_code == 200
     node = await db_session.get(RuntimeNode, node_id, populate_existing=True)
     assert node is not None and node.capabilities["claude"]["assistant_sandbox_v1"] is True
     assert node.capabilities["codex"]["assistant_sandbox_v1"] is False
@@ -191,7 +193,7 @@ async def test_standard_calls_are_claimed_first_and_assistant_calls_are_capped(
 ):
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     older = [
         await queue(db_session, app, node_id, sandbox=True, minutes_ago=9 - i) for i in range(3)
     ]
@@ -221,7 +223,7 @@ async def test_assistant_calls_wait_on_nodes_without_the_capability(client, db_s
 async def test_concurrency_follows_the_setting(client, db_session, app):
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     patch = await client.put("/api/admin/settings", json={"assistant_node_concurrency": 1})
     assert patch.status_code == 200, patch.text
     first = await queue(db_session, app, node_id, sandbox=True, minutes_ago=3)
@@ -292,7 +294,7 @@ async def test_ordinary_only_poll_never_touches_the_assistant_path(
     monkeypatch.setattr(runtime_protocol, "_claim_sandboxed", boom)
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     calls = [
         await queue(db_session, app, node_id, sandbox=False, minutes_ago=9 - i) for i in range(6)
     ]
@@ -318,7 +320,7 @@ async def test_ordinary_only_poll_never_touches_the_assistant_path(
 async def test_garbage_concurrency_setting_does_not_break_the_poll(client, db_session, app):
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     await app.state.settings_store.set("assistant_node_concurrency", "lots")
     standard = await queue(db_session, app, node_id, sandbox=False, minutes_ago=1)
     await queue(db_session, app, node_id, sandbox=True, minutes_ago=5)
@@ -437,7 +439,9 @@ async def test_chunked_oversized_upload_is_cut_off_while_reading(client, db_sess
 async def test_assistant_claim_follows_the_calls_own_provider(client, db_session, app):
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)  # 只有 claude 能隔离
+    await beat(
+        client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True
+    )  # 只有 claude 能隔离
     codex = await queue(db_session, app, node_id, sandbox=True, minutes_ago=9, provider="codex")
     claude = await queue(db_session, app, node_id, sandbox=True, minutes_ago=1)
     assert await poll(client, headers, 4) == [str(claude)]
@@ -458,7 +462,7 @@ async def test_failing_assistant_query_does_not_take_the_ordinary_claim_with_it(
     monkeypatch.setattr(runtime_protocol, "_claim_sandboxed", broken)
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     standard = await queue(db_session, app, node_id, sandbox=False, minutes_ago=1)
     waiting = await queue(db_session, app, node_id, sandbox=True, minutes_ago=5)
     assert await poll(client, headers, 4) == [str(standard)]
@@ -475,7 +479,7 @@ async def test_settings_read_failing_falls_back_to_two(client, db_session, app, 
     monkeypatch.setattr(app.state.settings_store, "get", boom)
     _, body, headers = await enrollment(client, db_session)
     node_id = uuid.UUID(body["node_id"])
-    await beat(client, headers, assistant_sandbox_v1=True)
+    await beat(client, headers, assistant_sandbox_v1=True, assistant_extensions_v1=True)
     standard = await queue(db_session, app, node_id, sandbox=False, minutes_ago=1)
     for i in range(3):
         await queue(db_session, app, node_id, sandbox=True, minutes_ago=9 - i)

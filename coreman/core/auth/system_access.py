@@ -126,10 +126,7 @@ async def runtime_systems(session: AsyncSession, bot: Bot) -> list[BusinessSyste
     """签发轮次和目录代理共用，受管 MCP 只经本人工具网关调用。"""
     systems = await granted_systems(session, bot.id)
     if bot.kind == "assistant":
-        from coreman.core.assistants.extensions import managed
-
-        if await managed(session, bot.id):
-            return [s for s in systems if s.token_delivery == "proxy"]
+        return [s for s in systems if s.token_delivery == "proxy"]
     return systems
 
 

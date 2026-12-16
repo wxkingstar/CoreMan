@@ -13,15 +13,15 @@ from typing import Any, cast
 
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, StrictBool
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api import assistant_deprovision
-from coreman.api.deps import get_session, via_bot_token
+from coreman.api.deps import get_session
 from coreman.api.errors import ApiError, not_found
 from coreman.api.permissions import require_roles
 from coreman.api.security import verify_csrf
-from coreman.core.assistants import access_log, delivery, jobs, runtime
+from coreman.core.assistants import access_log, delivery, jobs
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.db.models import (
     AssistantInbox,
@@ -32,7 +32,6 @@ from coreman.core.db.models import (
     Bot,
     RelayServer,
     RuntimeNode,
-    Task,
     User,
 )
 from coreman.core.runtime_nodes.transport import online
@@ -66,7 +65,6 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
                 User.display_name,
                 RelayServer.id,
                 RelayServer.name,
-                RelayServer.model_provider,
                 RuntimeNode,
             )
             .join(User, User.id == Bot.owner_id)
@@ -118,7 +116,6 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
     prefs = await session.execute(
         select(
             AssistantSettings.bot_id,
-            AssistantSettings.managed_extensions,
             AssistantSettings.timezone,
             AssistantSettings.always_on,
             AssistantSettings.work_start,
@@ -137,10 +134,7 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
     foreign = await access_log.last_foreign(session)
     now = utcnow()
     shifts: dict[uuid.UUID, tuple[bool, dict[str, Any]]] = {}
-    managed = set()
     for found in prefs.all():
-        if found.managed_extensions:
-            managed.add(found.bot_id)
         # 查出来的这一行带着 settings 的时间判断要读的全部明文列：直接当设置行用，不另建模型
         # 对象（没取加密列，也不该在这里出现一个能落库的设置行）。
         probe = cast(AssistantSettings, found)
@@ -157,19 +151,7 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
         )
     running_jobs = await jobs.active_counts(session)
     items = []
-    for (
-        bot_id,
-        state,
-        enabled,
-        created,
-        owner_id,
-        login,
-        name,
-        relay_id,
-        relay,
-        provider,
-        node,
-    ) in rows:
+    for bot_id, state, enabled, created, owner_id, login, name, relay_id, relay, node in rows:
         flow = live.get(bot_id)
         working, cold = shifts.get(bot_id, (False, None))
         items.append(
@@ -177,10 +159,6 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
                 "bot_id": str(bot_id),
                 "state": state,
                 "enabled": enabled,
-                "managed_extensions": bot_id in managed,
-                "extensions_supported": runtime.supports_extensions(node, provider)
-                if provider
-                else False,
                 "created_at": created.isoformat() if created else None,
                 "owner": {"id": str(owner_id), "login_name": login, "display_name": name},
                 "relay": {"id": str(relay_id), "name": relay} if relay_id else None,
@@ -216,73 +194,6 @@ async def list_assistants(session: AsyncSession = Depends(get_session)) -> dict[
             }
         )
     return {"code": 0, "data": {"items": items}}
-
-
-class ManagedIn(BaseModel, extra="forbid"):
-    enabled: StrictBool
-
-
-@router.get("/{bot_id}/managed-extensions")
-async def migration_impact(
-    bot_id: uuid.UUID, session: AsyncSession = Depends(get_session)
-) -> dict[str, Any]:
-    from coreman.core.auth.system_access import granted_systems
-
-    bot = await session.get(Bot, bot_id)
-    if bot is None or bot.kind != "assistant":
-        raise not_found("个人助理不存在")
-    systems = await granted_systems(session, bot_id)
-    return {"code": 0, "data": {"direct": [s.key for s in systems if s.token_delivery != "proxy"]}}
-
-
-@router.put("/{bot_id}/managed-extensions")
-async def manage_extensions(
-    bot_id: uuid.UUID,
-    body: ManagedIn,
-    request: Request,
-    user: User = Depends(_require_managers),
-    session: AsyncSession = Depends(get_session),
-) -> dict[str, Any]:
-    from coreman.api.routers.skill_catalog import audited
-
-    if via_bot_token(request):
-        raise ApiError(403, 403, "机器人令牌不能切换受管模式")
-    bot = await session.get(Bot, bot_id, with_for_update=True)
-    if bot is None or bot.kind != "assistant":
-        raise not_found("个人助理不存在")
-    if not body.enabled:
-        raise ApiError(409, 409, "受管模式不回退到旧目录，请在全局管理中撤回发布")
-    relay = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
-    node = (
-        await session.get(RuntimeNode, relay.runtime_node_id)
-        if relay and relay.runtime_node_id
-        else None
-    )
-    if (
-        bot.assistant_state != "active"
-        or not bot.enabled
-        or relay is None
-        or not runtime.supports_extensions(node, relay.model_provider)
-    ):
-        raise ApiError(409, 409, "请先启用助理并升级到支持受管扩展的运行节点")
-    if await session.scalar(
-        select(Task.id)
-        .where(Task.bot_id == bot.id, Task.status.in_(("claimed", "running")))
-        .limit(1)
-    ):
-        raise ApiError(409, 409, "助理有正在执行的任务，请在本轮结束后启用")
-    changed = await session.scalar(
-        update(AssistantSettings)
-        .where(AssistantSettings.bot_id == bot_id)
-        .values(managed_extensions=body.enabled)
-        .returning(AssistantSettings.bot_id)
-    )
-    if changed is None:
-        raise ApiError(409, 409, "个人助理尚未完成开通")
-    await audited(
-        session, request, user, "assistant.extensions.mode", str(bot_id), {"enabled": body.enabled}
-    )
-    return {"code": 0, "data": {"enabled": body.enabled}}
 
 
 @router.post("/{bot_id}/deprovision")

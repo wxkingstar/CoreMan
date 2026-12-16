@@ -137,6 +137,7 @@ async def test_sandbox_requests_go_to_the_assistant_path_only(node, monkeypatch)
         node,
         {
             "sandbox": True,
+            "assistant_extensions": {"version": 1, "skills": []},
             "transcript": {"transfer": "0" * 32, "restore": False},
             "messages": [{"role": "user", "content": "hi"}],
             "working_dir": "bot-1",
@@ -302,6 +303,7 @@ async def test_a_sandbox_request_to_an_ordinary_daemon_is_refused(node, monkeypa
         node,
         {
             "sandbox": True,
+            "assistant_extensions": {"version": 1, "skills": []},
             "transcript": {"transfer": "0" * 32, "restore": False},
             "messages": [{"role": "user", "content": "hi"}],
             "working_dir": "bot-1",

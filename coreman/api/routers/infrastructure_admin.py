@@ -752,7 +752,15 @@ async def get_grants(
     if not is_bot_admin(user, bot, await member_ids_of(session, bot_id)):
         raise forbidden()
     keys, writes = await current_grants(session, bot_id)
-    return {"code": 0, "data": {"system_keys": keys, "write_keys": writes, "version": bot.version}}
+    return {
+        "code": 0,
+        "data": {
+            "system_keys": keys,
+            "write_keys": writes,
+            "version": bot.version,
+            "is_assistant": bot.kind == "assistant",
+        },
+    }
 
 
 @router.put("/bots/{bot_id}/system-grants")
@@ -779,7 +787,15 @@ async def put_grants(
         comment=body.comment,
     )
     await persist(session, commit=True)
-    return {"code": 0, "data": {"system_keys": keys, "write_keys": writes, "version": bot.version}}
+    return {
+        "code": 0,
+        "data": {
+            "system_keys": keys,
+            "write_keys": writes,
+            "version": bot.version,
+            "is_assistant": bot.kind == "assistant",
+        },
+    }
 
 
 async def sync_companions(

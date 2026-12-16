@@ -205,7 +205,8 @@ RETRY_KEYS = frozenset({"uuid", "idempotency_key", "client_token"})
 # 审批单的工具名 → 结果回合与页面上说的来源。
 SYSTEM_CALL = "systems_call"
 CLOUD_CALL = "cloud_call"
-PROXIED = {SYSTEM_CALL: "业务系统", CLOUD_CALL: "云服务"}
+MCP_CALL = "assistant_mcp_write"
+PROXIED = {SYSTEM_CALL: "业务系统", CLOUD_CALL: "云服务", MCP_CALL: "官方 MCP"}
 
 
 def is_write(name: str) -> bool:

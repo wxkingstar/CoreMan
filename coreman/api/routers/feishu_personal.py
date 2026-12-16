@@ -159,6 +159,7 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                     name,
                     arguments,
                     lambda: issuance(request),
+                    tower.config(request.app.state.settings),
                 )
             else:
                 relay = files.FileRelay(request.app.state.settings, cipher)

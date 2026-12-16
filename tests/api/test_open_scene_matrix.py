@@ -153,9 +153,9 @@ api_group       Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    -   - 
 collab_helper   Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   -   -   -   -    -
 collab_resume   Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   -   -   -   -    Y
 human_resume    Y   Y   Y   Y   Y   Y    -   -   -   -   -   -   -   -    Y   -   -   -   -    Y
-asst_owner_dm   Y   Y   Y   Y   Y   Y    Y   -   -   -   -   Y   Y   -    Y   Y   -   -   -    -
-asst_handover   Y   Y   Y   Y   Y   Y    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
-asst_cold_start Y   -   -   -   Y   -    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
+asst_owner_dm   -   -   -   Y   -   Y    Y   -   -   -   -   Y   Y   -    Y   Y   -   -   -    -
+asst_handover   -   -   -   Y   -   Y    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
+asst_cold_start -   -   -   -   -   -    Y   -   -   -   -   -   -   -    -   -   -   -   -    -
 bot_help        Y   Y   Y   Y   Y   -    -   -   -   -   -   -   Y   -    -   -   -   -   -    -
 wecom_private   Y   Y   Y   Y   Y   Y    -   Y   Y   -   -   Y   Y   -    -   -   -   -   -    -
 wecom_group     Y   Y   Y   Y   Y   Y    -   -   Y   -   -   Y   Y   -    -   -   -   -   -    -
@@ -836,7 +836,7 @@ async def typed_privately(w: World, bot: Bot, sender: str, open_id: str) -> Task
 @pytest.mark.parametrize("injected", ["stored", "once", "none"])
 async def test_managed_owner_uses_only_platform_tools(world, monkeypatch, injected):
     from coreman.core.assistants import extensions
-    from coreman.core.db.models import AssistantSettings, AssistantTranscript
+    from coreman.core.db.models import AssistantTranscript
     from coreman.runtime.worker.chat import credentials
 
     bot, _ = await personal_assistant(world)
@@ -860,16 +860,6 @@ async def test_managed_owner_uses_only_platform_tools(world, monkeypatch, inject
         return await original(*args, **kwargs)
 
     monkeypatch.setattr(extensions, "prepare", capture)
-    prefs = await world.session.get(AssistantSettings, bot.id)
-    prefs.managed_extensions = True
-    relay = await world.session.get(RelayServer, bot.relay_server_id)
-    node = await world.session.get(RuntimeNode, relay.runtime_node_id)
-    key = relay.model_provider
-    node.capabilities = {
-        **node.capabilities,
-        key: {**node.capabilities[key], extensions.CAPABILITY: True},
-    }
-    await world.session.commit()
     task = await typed_privately(world, bot, "owner_pid", "ou_owner")
     turn = await open_turn(world, ChatTaskHandler(), task)
     assert all(not PROBES[k](turn) for k in ("env", "tok", "mcp", "pool"))
@@ -879,9 +869,7 @@ async def test_managed_owner_uses_only_platform_tools(world, monkeypatch, inject
     from sqlalchemy import select
 
     data = await world.session.scalar(
-        select(AssistantTranscript.pending_extensions).where(
-            AssistantTranscript.bot_id == bot.id, AssistantTranscript.managed
-        )
+        select(AssistantTranscript.pending_extensions).where(AssistantTranscript.bot_id == bot.id)
     )
     assert data["task"] == task.id and data["skills"] == [] and data["mcp"] == []
 

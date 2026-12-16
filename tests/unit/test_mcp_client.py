@@ -47,8 +47,8 @@ async def test_managed_call_refuses_schema_drift_before_execution():
     listing = {"tools": [tool]}
     rule = {
         "name": "get_item",
-        "fields": [],
-        "schema_digest": mcp_client.tool_digest(listing, "get_item", []),
+        "access": "write",
+        "schema_digest": mcp_client.tool_digest(listing, "get_item"),
     }
     tool["description"] = "changed"
     seen, http = _server(listing)
@@ -60,9 +60,8 @@ async def test_managed_call_refuses_schema_drift_before_execution():
         "notifications/initialized",
         "tools/list",
     ]
-    tool["annotations"]["readOnlyHint"] = False
-    with pytest.raises(mcp_client.McpError):
-        mcp_client.tool_digest(listing, "get_item", [])
+    tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True}
+    assert mcp_client.tool_digest(listing, "get_item") != rule["schema_digest"]
 
 
 async def test_calls_the_tool_with_the_session_and_token():
@@ -101,3 +100,39 @@ def test_argument_template():
     }
     with pytest.raises(mcp_client.McpError):
         ship.render("[]", values)
+
+
+def test_schema_closes_composed_objects_and_local_refs():
+    schema = {
+        "type": "object",
+        "$defs": {"row": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+        "allOf": [
+            {
+                "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/row"}}},
+                "required": ["items"],
+            },
+            {"properties": {"note": {"type": ["object", "null"]}}, "required": ["note"]},
+        ],
+    }
+    mcp_client.check_schema(schema)
+    valid = {"items": [{"id": 1}], "note": None}
+    assert mcp_client.valid_arguments(schema, valid)
+    for bad in (
+        {"items": []},
+        {**valid, "items": [{"id": 1, "extra": 2}]},
+        {**valid, "note": {"extra": 1}},
+        {**valid, "extra": 2},
+    ):
+        assert not mcp_client.valid_arguments(schema, bad)
+    schema["$defs"]["row"] = {"$ref": "https://example.invalid/schema"}
+    assert not mcp_client.valid_arguments(schema, valid)
+
+
+@pytest.mark.parametrize("reply", [{}, {"id": 1, "result": {}}, {"id": 2}])
+async def test_unconfirmed_response_is_not_success(monkeypatch, reply):
+    async def exchange(*args, **kwargs):
+        return mcp_client._message(httpx.Response(200, json=reply), 2)
+
+    monkeypatch.setattr(mcp_client, "_exchange", exchange)
+    with pytest.raises(mcp_client.McpError):
+        await mcp_client.call_tool(URL, "test", "run", {})

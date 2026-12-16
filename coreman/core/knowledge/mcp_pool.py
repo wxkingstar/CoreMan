@@ -190,10 +190,7 @@ async def caller_scope(
     if bot is None or not bot.enabled or skill is None or not skill.enabled:
         raise ValueError("unavailable")
     if bot.kind == "assistant":
-        from coreman.core.assistants.extensions import managed
-
-        if await managed(session, bot_id):
-            raise ValueError("unavailable")
+        raise ValueError("unavailable")
     if skill.deleted_at is not None or row is None or row.status != "installed":
         raise ValueError("not_installed")
     if not await pooled(session, skill_id):
@@ -520,7 +517,12 @@ async def _request(
                 raise PoolError("工具清单不可用")
             mcp_client.verify_tool(_reply(check, -1).get("result") or {}, approved)
         response = await _post(http, url, upstream, body)
-        if response.status_code in (400, 404) and upstream.session_id and not attempt:
+        if (
+            response.status_code in (400, 404)
+            and upstream.session_id
+            and not attempt
+            and not (approved and approved["access"] == "write")
+        ):
             _sessions.pop(account_id, None)
             continue
         if response.status_code >= 400:
@@ -628,6 +630,7 @@ async def call(
         cached = _tools.get(skill.id)
         if cached and time.monotonic() - cached[0] < TOOLS_CACHE_SECONDS:
             return {"jsonrpc": "2.0", "id": rid, "result": cached[1]}
+    single_attempt = approved is not None and approved["access"] == "write"
     order = await candidates(session, skill.id)
     await session.commit()
     body = {"jsonrpc": "2.0", "id": rid, "method": method, "params": params}
@@ -640,15 +643,21 @@ async def call(
                 try:
                     reply = await _request(http, url, account_id, token, body, approved=approved)
                 except _Unauthorized:
+                    if single_attempt:
+                        raise
                     token = await refreshed_token(session, cipher, account_id, stale=token)
                     if token is None:
                         continue
                     reply = await _request(http, url, account_id, token, body, approved=approved)
             except _Limited as exc:
                 await _note_limited(session, account_id, exc.retry_after)
+                if single_attempt:
+                    return _error(rid, "写入结果未确认，不自动重试")
                 continue
             except _Unauthorized:
                 await _note_error(session, account_id, "令牌被拒绝")
+                if single_attempt:
+                    return _error(rid, "写入结果未确认，不自动重试")
                 continue
             except PoolError as exc:
                 await _note_error(session, account_id, exc.reason)
@@ -660,6 +669,8 @@ async def call(
             result = reply.get("result")
             if method == "tools/call" and isinstance(result, dict) and _limited_result(result):
                 await _note_limited(session, account_id, None)
+                if single_attempt:
+                    return _error(rid, "写入结果未确认，不自动重试")
                 continue
             if method == "tools/call":
                 await _note_used(session, account_id)

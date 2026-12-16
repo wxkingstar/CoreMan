@@ -327,7 +327,7 @@ async def test_proxied_writes_have_their_own_smaller_pending_cap(
         assert out["status"] == "pending_approval"
     full = await call(client, auth, "systems_call", WRITE)
     assert full["error"] == "too_many_pending" and full["limit"] == proxied.MAX_PENDING
-    assert "所有者不在场" in full["hint"]
+    assert "官方 MCP" in full["hint"]
     assert len(await approvals(db_session)) == proxied.MAX_PENDING
     assert len(fake_tower.submitted) == proxied.MAX_PENDING and posts(fake) == []
     assert proxied.MAX_PENDING < service.MAX_PENDING
