@@ -40,6 +40,10 @@ _STATUS = {
     "invalid_fields": 422,
     "invalid_values": 422,
     "deliver_refused": 422,
+    "browser_secret_gone": 422,
+    "browser_secret_config": 409,
+    "browser_secret_unavailable": 503,
+    "browser_secret_in_use": 409,
     "unreachable": 409,
     "login_unavailable": 409,
     "inactive": 403,
@@ -97,7 +101,9 @@ async def create_request(
             "request_id": str(opened.request_id),
             "save": opened.save,
             "deliver": opened.deliver,
-            "message": service.agent_note(cap, opened.save, deliver=opened.deliver),
+            "message": service.agent_note(
+                cap, opened.save, deliver=opened.deliver, browser=opened.browser
+            ),
         },
     }
 
@@ -145,6 +151,8 @@ async def get_request(
         if row.save and status == "open"
         else ({}, {})
     )
+    browser = service.is_browser(row)
+    target = deliver.label(row.deliver) if row.deliver is not None else None
     return {
         "code": 0,
         "data": {
@@ -156,10 +164,10 @@ async def get_request(
             "save": row.save,
             "status": status,
             "expires_at": row.expires_at.isoformat(),
-            "security_note": cards.security_note(
-                name,
-                save=row.save,
-                target=deliver.label(row.deliver) if row.deliver is not None else None,
+            "security_note": (
+                cards.BROWSER_NOTE.format(bot=name, target=target)
+                if browser
+                else cards.security_note(name, save=row.save, target=target)
             ),
             # 直接投递时一并提交的其余参数（不含密钥），让用户知道填完会做什么。
             "deliver_details": (
@@ -178,8 +186,92 @@ async def get_request(
                 for key, items in options.items()
             },
             "defaults": {key: str(value) for key, value in defaults.items()},
+            # 浏览器取到的密钥：没有输入框，本人看清来源与去向后点确认或取消。
+            "browser_secret": _browser_view(row, status) if browser else None,
         },
     }
+
+
+def _browser_view(row: CredentialRequest, status: str) -> dict[str, Any]:
+    source = (row.deliver or {}).get("source") or {}
+    return {
+        # 网页上只有企业微信请求能确认（还要带链接里的一次性口令）；飞书只认卡片按钮。
+        "confirm_on_web": status == "open" and service.confirm_on_web(row),
+        "label": source.get("label") or "",
+        "length": source.get("length"),
+        "origin": source.get("origin") or "",
+        "agent": source.get("agent") or "",
+        "device": source.get("device") or "",
+        "possibly_exposed": source.get("possibly_exposed") is True,
+        "lines": cards.source_lines(source),
+        "warning": cards.EXPOSED_WARNING if source.get("possibly_exposed") is True else None,
+    }
+
+
+async def _decide(
+    request: Request,
+    response: Response,
+    request_id: uuid.UUID,
+    actor: User,
+    session: AsyncSession,
+    *,
+    accept: bool,
+    nonce: str | None = None,
+) -> dict[str, Any]:
+    response.headers.update(mcp_rpc.NO_STORE)
+    try:
+        if accept:
+            result = await service.confirm(session, request_id, actor_id=actor.id, nonce=nonce)
+        else:
+            result = await service.decline(session, request_id, actor_id=actor.id)
+    except CredentialError as exc:
+        await session.rollback()
+        raise _error(exc) from None
+    # 过期也要提交：已把状态改成 expired 并排上作废。
+    await session.commit()
+    if result.status == "duplicate":
+        raise ApiError(409, 409, result.message)
+    if result.status == "expired":
+        raise ApiError(410, 410, result.message)
+    if result.status == "failed":
+        raise ApiError(503, 503, result.message)
+    return {"code": 0, "data": {"status": result.status, "message": result.message}}
+
+
+class ConfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # 企业微信私聊链接 #confirm= 后面的一次性口令。
+    nonce: str = Field(default="", max_length=128, repr=False)
+
+
+@router.post(
+    "/api/me/credential-requests/{request_id}/confirm", dependencies=[Depends(verify_csrf)]
+)
+async def confirm_request(
+    request_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    body: ConfirmIn | None = None,
+    actor: User = Depends(interactive_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """浏览器取到的密钥：本人确认提交。只对企业微信请求开放，且要带私聊链接里的一次性口令：
+    agent 操控着本人的浏览器，只凭请求 ID 和登录态不能确认。飞书请求只能在卡片上点确认。"""
+    nonce = body.nonce if body else None
+    return await _decide(request, response, request_id, actor, session, accept=True, nonce=nonce)
+
+
+@router.post("/api/me/credential-requests/{request_id}/cancel", dependencies=[Depends(verify_csrf)])
+async def cancel_request(
+    request_id: uuid.UUID,
+    request: Request,
+    response: Response,
+    actor: User = Depends(interactive_user),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """浏览器取到的密钥：本人取消，票据作废。"""
+    return await _decide(request, response, request_id, actor, session, accept=False)
 
 
 @router.post("/api/me/credential-requests/{request_id}/submit", dependencies=[Depends(verify_csrf)])

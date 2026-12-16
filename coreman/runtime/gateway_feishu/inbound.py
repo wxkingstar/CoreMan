@@ -240,6 +240,10 @@ def _normalize_event(
                     sealed_aad(request_id),
                 ),
             }
+            decision = value.get("decision")
+            if decision in ("confirm", "decline"):
+                # 浏览器取到的密钥的确认卡：没有表单，只把点的是哪个按钮带过去。
+                card_action["decision"] = decision
         return InboundMessage(
             platform="feishu",
             bot_id=bot_id,

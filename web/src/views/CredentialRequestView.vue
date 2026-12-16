@@ -21,6 +21,12 @@ const outcome = ref('')
 /** 一次性交付不保存：标题和结果都不能说「个人凭证」「已保存」。 */
 const once = computed(() => form.value?.save === false)
 const choices = (key: string) => form.value?.choices?.[key] ?? []
+/** 浏览器里取到的密钥：没有输入框，只有确认与取消。 */
+const browser = computed(() => form.value?.browser_secret ?? null)
+const declined = ref(false)
+/** 企业微信私聊链接 #confirm= 后面的一次性口令：没有它网页上不能确认（只凭登录态不够）。 */
+const nonce = new URLSearchParams(route.hash.replace(/^#/, '')).get('confirm') ?? ''
+const canConfirm = computed(() => !!browser.value?.confirm_on_web && !!nonce)
 
 async function load() {
   busy.value = true
@@ -52,11 +58,28 @@ async function submit() {
   } catch (e) { error.value = errorMessage(e) }
   finally { busy.value = false }
 }
+/** 浏览器取到的密钥：确认提交或取消（作废）。 */
+async function decide(accept: boolean) {
+  if (!form.value || busy.value) return
+  busy.value = true
+  try {
+    const result = accept
+      ? await personalCredentials.confirm(id.value, nonce)
+      : await personalCredentials.cancel(id.value)
+    outcome.value = result.message
+    declined.value = !accept
+    saved.value = true
+    error.value = ''
+  } catch (e) { error.value = errorMessage(e) }
+  finally { busy.value = false }
+}
 onMounted(load)
 </script>
 <template>
   <section class="credential-request">
-    <h1>{{ once ? t('credentialRequest.titleOnce') : t('credentialRequest.title') }}</h1>
+    <h1>
+      {{ browser ? t('credentialRequest.titleBrowser') : once ? t('credentialRequest.titleOnce') : t('credentialRequest.title') }}
+    </h1>
     <el-alert
       v-if="error"
       data-test="error"
@@ -67,8 +90,8 @@ onMounted(load)
     <el-result
       v-if="saved"
       data-test="saved"
-      icon="success"
-      :title="once ? t('credentialRequest.handedOff') : t('credentialRequest.saved')"
+      :icon="declined ? 'info' : 'success'"
+      :title="declined ? t('credentialRequest.declined') : browser ? t('credentialRequest.confirmed') : once ? t('credentialRequest.handedOff') : t('credentialRequest.saved')"
       :sub-title="outcome || t('credentialRequest.savedHint')"
     />
     <template v-else-if="form">
@@ -90,6 +113,50 @@ onMounted(load)
         type="warning"
         :closable="false"
       />
+      <div
+        v-else-if="browser"
+        data-test="browser-secret"
+      >
+        <p
+          v-for="line in browser.lines"
+          :key="line"
+        >
+          {{ line }}
+        </p>
+        <el-alert
+          v-if="browser.warning"
+          data-test="exposed"
+          :title="browser.warning"
+          type="warning"
+          :closable="false"
+        />
+        <p class="muted">
+          {{ t('credentialRequest.expiresAt', { time: formatDateTime(form.expires_at) }) }}
+        </p>
+        <el-button
+          v-if="canConfirm"
+          type="primary"
+          data-test="confirm"
+          :loading="busy"
+          @click="decide(true)"
+        >
+          {{ t('credentialRequest.confirm') }}
+        </el-button>
+        <p
+          v-else
+          class="muted"
+          data-test="confirm-elsewhere"
+        >
+          {{ browser.confirm_on_web ? t('credentialRequest.confirmFromLink') : t('credentialRequest.confirmOnCard') }}
+        </p>
+        <el-button
+          data-test="cancel"
+          :disabled="busy"
+          @click="decide(false)"
+        >
+          {{ t('credentialRequest.cancel') }}
+        </el-button>
+      </div>
       <el-form
         v-else
         label-position="top"

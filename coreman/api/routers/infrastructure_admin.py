@@ -46,6 +46,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.db.models.infrastructure import PROXY_LIMITS
 from coreman.core.knowledge import installation as installs
+from coreman.core.personal_credentials.browser_secret import internal_host, secrets_key_aad
 from coreman.core.relay.models import backend_of
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.systems_catalog import service as catalog_service
@@ -72,6 +73,10 @@ class SystemIn(BaseModel):
     # mcp：系统是一个 MCP 服务（mcp_url），运行时每轮带着发言者令牌挂载。
     token_delivery: Literal["env", "proxy", "mcp"] = "env"
     mcp_url: str | None = Field(default=None, max_length=2048)
+    # MCP 系统浏览器取密票据接口的地址（服务端调用，一般是集群内地址）；更新时不传沿用库里的值。
+    browser_secrets_url: str | None = Field(default=None, max_length=2048)
+    # 这些接口要求的服务密钥：只写不读（响应只说有没有设置）；不传沿用，传空串清除。
+    browser_secrets_key: str | None = Field(default=None, max_length=512, exclude=True, repr=False)
     # 授权给机器人时自动安装的技能；要能不经审批、不填参数直接装上。
     companion_skill_id: uuid.UUID | None = None
     token_audience: str | None = Field(default=None, max_length=2048)
@@ -100,7 +105,13 @@ class SystemIn(BaseModel):
         return value
 
     @field_validator(
-        "token_audience", "access_test_url", "openapi_url", "sitemap_url", "mcp_url", mode="before"
+        "token_audience",
+        "access_test_url",
+        "openapi_url",
+        "sitemap_url",
+        "mcp_url",
+        "browser_secrets_url",
+        mode="before",
     )
     @classmethod
     def normalize_optional(cls, value: Any) -> Any:
@@ -112,6 +123,13 @@ class SystemIn(BaseModel):
             self.openapi_url = self.sitemap_url
             self.model_fields_set.add("openapi_url")
         return self
+
+    @field_validator("browser_secrets_key")
+    @classmethod
+    def valid_secrets_key(cls, value: str | None) -> str | None:
+        if value and (value != value.strip() or any(c.isspace() or ord(c) < 32 for c in value)):
+            raise ValueError("取密接口密钥不能包含空白或控制字符")
+        return value
 
     def row_values(self) -> dict[str, Any]:
         """写库的字段：旧列 sitemap_url 与 openapi_url 同值，滚动升级中的旧进程读到的也一样。"""
@@ -147,6 +165,26 @@ class SystemIn(BaseModel):
                 or any(c.isspace() for c in value)
             ):
                 raise ValueError("MCP 地址须为不带凭证和片段的 HTTPS 地址")
+        return value
+
+    @field_validator("browser_secrets_url")
+    @classmethod
+    def valid_secrets_url(cls, value: str | None) -> str | None:
+        # 服务密钥与本人令牌都走这条连接：只有集群内 Service 名可以用 HTTP，其余必须 HTTPS。
+        if value:
+            url = urlsplit(value)
+            if (
+                url.scheme not in ("http", "https")
+                or not url.hostname
+                or url.username
+                or url.password
+                or url.query
+                or url.fragment
+                or any(c.isspace() for c in value)
+            ):
+                raise ValueError("取密接口地址须为不带凭证、查询串和片段的 HTTP(S) 地址")
+            if url.scheme == "http" and not internal_host(url.hostname):
+                raise ValueError("取密接口地址须为 HTTPS；只有集群内 Service 名（.svc）可以用 HTTP")
         return value
 
 
@@ -218,6 +256,7 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "openapi_url",
             "token_delivery",
             "mcp_url",
+            "browser_secrets_url",
             "companion_skill_id",
             "token_provider",
             "token_audience",
@@ -230,7 +269,38 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             *PROXY_LIMITS,
             "version",
         )
-    } | {"sitemap_url": row.openapi_url}
+    } | {
+        "sitemap_url": row.openapi_url,
+        # 取密接口密钥只写不读：只说有没有设置。
+        "browser_secrets_key_set": bool(row.browser_secrets_key_enc),
+    }
+
+
+def apply_secrets_key(
+    request: Request,
+    body: SystemIn,
+    key: str,
+    values: dict[str, Any],
+    current: str | None,
+    current_url: str | None = None,
+) -> str | None:
+    """写库的取密接口密钥（密文）：不传沿用，传空串清除，传值时重新加密。返回审计用的变化。
+
+    地址改了而没有同时给新密钥时清掉旧密钥：免得把密钥发给一个新地址。
+    """
+    if "browser_secrets_key" not in body.model_fields_set:
+        if current and values.get("browser_secrets_url") != current_url:
+            values["browser_secrets_key_enc"] = None
+            return "cleared_url_changed"
+        values["browser_secrets_key_enc"] = current
+        return None
+    if body.browser_secrets_key:
+        values["browser_secrets_key_enc"] = request.app.state.cipher.encrypt(
+            body.browser_secrets_key, secrets_key_aad(key)
+        )
+        return "set"
+    values["browser_secrets_key_enc"] = None
+    return "cleared" if current else None
 
 
 def client_out(row: ApiClient) -> dict[str, Any]:
@@ -330,6 +400,10 @@ async def validate_delivery(session: AsyncSession, values: dict[str, Any]) -> No
             raise ApiError(422, 422, "MCP 系统不使用 OpenAPI 操作目录")
     elif values.get("mcp_url"):
         raise ApiError(422, 422, "只有 MCP 交付的系统可以填写 MCP 地址")
+    if (values.get("browser_secrets_url") or values.get("browser_secrets_key_enc")) and values[
+        "token_delivery"
+    ] != "mcp":
+        raise ApiError(422, 422, "只有 MCP 交付的系统可以填写取密接口地址与密钥")
     skill_id = values.get("companion_skill_id")
     if skill_id:
         # 默认授权所有机器人的系统没有授权动作，配套技能无从自动安装。
@@ -459,6 +533,7 @@ def delivery_audit(values: dict[str, Any]) -> dict[str, Any]:
     skill_id = values.get("companion_skill_id")
     return {
         "mcp_url": values.get("mcp_url"),
+        "browser_secrets_url": values.get("browser_secrets_url"),
         "companion_skill_id": str(skill_id) if skill_id else None,
     }
 
@@ -503,6 +578,7 @@ async def create_system(
         raise ApiError(409, 409, "系统标识已存在")
     await check_bots(session, body.allowed_bot_ids)
     values = body.row_values()
+    key_change = apply_secrets_key(request, body, body.key, values, None)
     validate_provider_settings(request, values)
     await validate_delivery(session, values)
     await validate_proxy(session, values, None)
@@ -530,6 +606,7 @@ async def create_system(
                     )
                 }
                 | delivery_audit(values)
+                | ({"browser_secrets_key": key_change} if key_change else {})
             ).items()
             if value is not None
         },
@@ -573,15 +650,31 @@ async def update_system(
     catalog_source = (row.base_url, row.openapi_url)
     provider_fields = ("token_provider", "token_delivery", "token_audience", "access_test_url")
     # 旧管理台不认识 MCP 两项、环境和代理上限，不传时沿用库里的值。
-    for field in (*provider_fields, "mcp_url", "companion_skill_id", "environment", *PROXY_LIMITS):
+    for field in (
+        *provider_fields,
+        "mcp_url",
+        "browser_secrets_url",
+        "companion_skill_id",
+        "environment",
+        *PROXY_LIMITS,
+    ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
+    key_change = apply_secrets_key(
+        request, body, key, values, row.browser_secrets_key_enc, row.browser_secrets_url
+    )
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)
     provider_diff = diff_dict(
         {field: getattr(row, field) for field in (*provider_fields, "environment", *PROXY_LIMITS)}
-        | delivery_audit({"mcp_url": row.mcp_url, "companion_skill_id": row.companion_skill_id}),
+        | delivery_audit(
+            {
+                "mcp_url": row.mcp_url,
+                "browser_secrets_url": row.browser_secrets_url,
+                "companion_skill_id": row.companion_skill_id,
+            }
+        ),
         {field: values[field] for field in (*provider_fields, "environment", *PROXY_LIMITS)}
         | delivery_audit(values),
     )
@@ -604,7 +697,9 @@ async def update_system(
         )
     # 回收的授权记在审计日志里（原先写入的 system_grant_audit 表没有读者，已弃用）。
     diff = {"granted_bot_ids": [sorted(str(b) for b in removed), []]} if removed else None
-    diff = {**(diff or {}), **provider_diff} or None
+    # 取密接口密钥本身不进审计：只记设置或清除。
+    key_diff: dict[str, Any] = {"browser_secrets_key": [None, key_change]} if key_change else {}
+    diff = {**(diff or {}), **provider_diff, **key_diff} or None
     await audit(session, request, user, "system.update", "system", key, diff)
     await persist(session, commit=True)
     set_etag(response, row.version)

@@ -75,6 +75,9 @@ Outcome = Literal[
     # 其余卡片按钮：只按回调 value 认出点了什么，结果由 worker 处理后更新卡片告知。
     "write_confirm",
     "write_cancel",
+    # 浏览器取到的密钥的确认卡。
+    "credential_confirm",
+    "credential_decline",
     "write_resend",
     "schedule_confirm",
     "schedule_cancel",
@@ -224,6 +227,11 @@ def _card_click(message: InboundMessage) -> Outcome | None:
     if message.kind != "card_action":
         return None
     if action.get("card_type") == "credential":
+        decision = action.get("decision")
+        if decision == "confirm":
+            return "credential_confirm"
+        if decision == "decline":
+            return "credential_decline"
         return "credential_submit"
     key = str(action.get("event_key") or "")
     verb = str(action.get("level") or "").partition(":")[0]

@@ -177,6 +177,13 @@ const en = {
     savedHint: "You can go back to the chat. The AI employee will continue the task.",
     expiresAt: "Valid until {time}",
     loadError: "Cannot open this form",
+    titleBrowser: "Confirm the secret captured in your browser",
+    confirm: "Confirm and submit",
+    cancel: "Cancel",
+    confirmed: "Confirmed",
+    confirmOnCard: "Tap \"Confirm and submit\" on the confirmation card in your Feishu private chat. Here you can only review or cancel.",
+    confirmFromLink: "Open this page from the link in your WeCom private chat to confirm. Here you can only review or cancel.",
+    declined: "Cancelled",
     closed: {
       submitted: "This form has already been submitted.",
       expired: "This form has expired. Ask the AI employee to send a new one.",

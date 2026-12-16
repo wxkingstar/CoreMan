@@ -190,6 +190,13 @@ const ja = {
     savedHint: "チャットに戻ってください。AI 社員が作業を続けます。",
     expiresAt: "{time} まで有効",
     loadError: "このフォームを開けません",
+    titleBrowser: "ブラウザで取得したシークレットの送信確認",
+    confirm: "確認して送信",
+    cancel: "キャンセル",
+    confirmed: "確認しました",
+    confirmOnCard: "Feishu の個人チャットにある確認カードで「確認して送信」を押してください。ここでは確認内容の表示とキャンセルのみできます。",
+    confirmFromLink: "WeCom の個人チャットにあるリンクからこのページを開いて確認してください。ここでは確認内容の表示とキャンセルのみできます。",
+    declined: "キャンセルしました",
     closed: {
       submitted: "このフォームは送信済みです。",
       expired: "フォームの有効期限が切れました。AI 社員に再依頼してください。",

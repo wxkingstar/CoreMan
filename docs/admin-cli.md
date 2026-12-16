@@ -337,6 +337,7 @@ coreman systems list [--environment production|test]
 coreman systems show crm
 coreman systems create crm --name CRM --base-url https://crm.example.com --openapi-url https://crm.example.com/openapi.json
 coreman systems set crm --delivery proxy --test-url https://crm.example.com/api/me
+coreman systems set browser --secrets-url http://browser-bridge.demo.svc --secrets-key -   # 浏览器取密接口：服务端地址与服务密钥（从标准输入读，只写不读）
 coreman systems create crm_test --name 'CRM（测试环境）' --environment test --base-url https://crm.test.example.com
 coreman systems enable|disable crm
 coreman systems allow crm sales_bot support_bot
