@@ -175,7 +175,7 @@ PLATFORM_PREFIXES = (
 )
 
 
-def platform_name(name):
+def platform_name(name: str) -> bool:
     """name（路径里的一级）是不是平台自己的文件或目录。"""
     return name in PLATFORM_NAMES or name.startswith(PLATFORM_PREFIXES)
 

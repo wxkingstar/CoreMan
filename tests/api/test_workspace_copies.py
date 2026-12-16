@@ -8,7 +8,7 @@ import time
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 
 from coreman.core.bots import stale_copies, workspace_transfer
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Setting, User, WorkspaceCopy
@@ -151,12 +151,13 @@ async def test_copy_switch_registers_the_old_copy_then_slims_and_removes_it(
         "slimmed": 0,
         "removed": 0,
         "retry": 0,
+        "checked": 0,
     }
     assert stage.calls == [] and (stage.source_dir / "node_modules").exists()
 
     # 离开 7 天：瘦身，只留 Git 仓库本身、凭据文件和标记。
     counts = await tick(db_engine, stage, timedelta(days=7, minutes=1))
-    assert counts == {"slimmed": 1, "removed": 0, "retry": 0}
+    assert counts == {"slimmed": 1, "removed": 0, "retry": 0, "checked": 0}
     assert not (stage.source_dir / "node_modules").exists()
     assert not (stage.source_dir / "notes.txt").exists()
     assert (stage.source_dir / "app.py").read_text() == "print(1)\n"
@@ -170,7 +171,7 @@ async def test_copy_switch_registers_the_old_copy_then_slims_and_removes_it(
 
     # 离开 30 天：整个删掉，登记跟着删。
     counts = await tick(db_engine, stage, timedelta(days=30, minutes=1))
-    assert counts == {"slimmed": 0, "removed": 1, "retry": 0}
+    assert counts == {"slimmed": 0, "removed": 1, "retry": 0, "checked": 0}
     assert not stage.source_dir.exists()
     assert await copies(db_session) == []
     assert (stage.target_dir / "app.py").exists()
@@ -210,6 +211,7 @@ async def test_a_directory_in_use_again_is_never_touched(client, db_session, db_
         "slimmed": 0,
         "removed": 0,
         "retry": 0,
+        "checked": 0,
     }
     assert stage.calls == [] and (stage.source_dir / "notes.txt").exists()
     assert await copies(db_session) == []
@@ -240,7 +242,7 @@ async def test_nothing_happens_while_either_node_is_unreachable(
     await switch(client, db_session, stage, stage.target)
     stage.down.add(getattr(stage, offline).id)
     counts = await tick(db_engine, stage, timedelta(days=40))
-    assert counts == {"slimmed": 0, "removed": 0, "retry": 1}
+    assert counts == {"slimmed": 0, "removed": 0, "retry": 1, "checked": 0}
     assert (stage.source_dir / "notes.txt").exists()
     (row,) = await copies(db_session)
     assert row.attempts == 1 and row.error_code
@@ -319,6 +321,41 @@ async def test_nodes_report_copies_the_platform_has_no_record_of(db_session, sta
     await db_session.commit()
     (row,) = await copies(db_session)
     assert row.size_bytes == 5 and row.stage == "full"
+
+
+@pytest.mark.parametrize("shared", [True, False])
+async def test_found_copies_on_a_shared_disk_are_probed_and_hidden(
+    client, db_session, db_engine, stage, monkeypatch, shared
+):
+    """几个节点挂同一块共享盘：一台把员工在另一台上正用着的目录报上来。探测出是同一份的不列给管理员，
+    隔天再探；不是的照常等管理员确认。"""
+    await switch(client, db_session, stage, stage.target)
+    probes = []
+
+    async def same(bot, current, relay, working_dir, cipher):
+        probes.append((current.id, relay.id, working_dir))
+        return shared
+
+    monkeypatch.setattr(stale_copies, "_same_directory", same)
+    stray = str(stage.src_root / "on-shared-disk")
+    await stale_copies.report_found(
+        db_session, stage.old, [{"working_dir": stray, "bot_id": stage.bot.id, "bytes": 1}]
+    )
+    await db_session.execute(delete(WorkspaceCopy).where(WorkspaceCopy.working_dir != stray))
+    await db_session.commit()
+    counts = await tick(db_engine, stage, timedelta(0))
+    assert counts["checked"] == 1
+    assert probes == [(stage.target.id, stage.old.id, stray)]
+    (row,) = await copies(db_session)
+    assert row.stage == "found" and row.next_attempt_at is not None
+    assert (row.error_code == stale_copies.SHARED) is shared
+    listed = [item["working_dir"] for item in await stale_copies.listing(db_session)]
+    assert listed == ([] if shared else [stray])
+    # 没到再探的时间不探；到了再探一次。
+    await tick(db_engine, stage, timedelta(hours=1))
+    assert len(probes) == 1
+    await tick(db_engine, stage, stale_copies.FOUND_RECHECK + timedelta(hours=1))
+    assert len(probes) == 2
 
 
 async def test_found_copies_disappear_when_the_node_stops_reporting_them(db_session, stage):

@@ -9,7 +9,9 @@
   （见 runtime_daemon/retire.py），记成 `slim`；换回来时照样能当基准。
 - 删除：离开 `REMOVE_AFTER` 之后整个删掉，登记跟着删。
 - 节点自己报上来的（`found`，平台没有它的换走记录，如功能上线之前留下的）只列出来，管理员确认
-  之后才按上面的期限处理。
+  之后才按上面的期限处理。几个节点挂同一块共享盘时，一台会把员工在另一台上正用着的目录报上来：
+  员工现在在别的节点上的，先现场探测一次（同下面的随机名文件），是同一份的标成 `SHARED`、不列给
+  管理员，每 `FOUND_RECHECK` 再探一次（员工可能又换走了）。
 
 动手之前每次都现查：这份目录与同一节点上任何员工的目录（当前的、正在换过去的）都不重叠
 （相同、一个在另一个里面都算）、员工不在迁移中、与员工当前目录不是同一份（在员工当前目录里放
@@ -61,6 +63,9 @@ BACKOFF_MAX = timedelta(hours=24)
 MOVING = frozenset({"migrating", "initializing", "busy"})
 # 节点答这些原因时不再自动处理，改成 `found` 等管理员确认。
 HELD = frozenset({"unverified", "used_since"})
+# 节点报上来的 `found` 探测出是员工正用着的那份（共享盘）：记在 error_code 里，不列给管理员。
+SHARED = "shared_with_current"
+FOUND_RECHECK = timedelta(days=1)
 # 换机要用的目录上正有一条登记在清理：等这么久，等不到就让换机稍后再试。
 VOID_WAIT = "15s"
 LOCK_NOT_AVAILABLE = "55P03"
@@ -296,40 +301,82 @@ async def _postpone(
         log.warning("workspace_copy_postpone_failed", **failure_fields(exc))
 
 
+async def _check_found(
+    session: AsyncSession, cipher: Cipher, row: WorkspaceCopy, now: datetime
+) -> str:
+    """节点报上来的 `found`：员工现在在别的节点上时，探测这份是不是共享盘上员工正用着的那份。"""
+    relay = await session.get(RelayServer, row.relay_server_id)
+    bot = await session.get(Bot, row.bot_id)
+    current = (
+        await session.get(RelayServer, bot.relay_server_id) if bot and bot.relay_server_id else None
+    )
+    row.next_attempt_at = now + FOUND_RECHECK
+    if relay is None or bot is None or current is None or _moving(bot):
+        return "checked"
+    if current.id in await node_relays(session, relay):
+        # 同一节点上的重叠由 report_found 的 occupied 管，这里不用探。
+        row.error_code = None
+        return "checked"
+    try:
+        async with asyncio.timeout(NODE_SECONDS):
+            same = await _same_directory(bot, current, relay, row.working_dir, cipher)
+    except (AgentError, ApiError, TimeoutError):
+        row.attempts += 1
+        row.next_attempt_at = now + _backoff(row.attempts)
+        return "retry"
+    row.attempts, row.error_code = 0, SHARED if same else None
+    return "checked"
+
+
 async def tick(
     factory: async_sessionmaker[AsyncSession], cipher: Cipher, now: datetime
 ) -> dict[str, int]:
-    """处理到期的几条；每条一个事务、互不影响；一轮的总时长以 `TICK_SECONDS` 为限。"""
-    counts = {"slimmed": 0, "removed": 0, "retry": 0}
+    """处理到期的几条、探测几条节点报上来的 `found`；每条一个事务、互不影响；一轮的总时长以
+    `TICK_SECONDS` 为限。"""
+    counts = {"slimmed": 0, "removed": 0, "retry": 0, "checked": 0}
     started = _clock()
+    due_now = (WorkspaceCopy.stage != "found", WorkspaceCopy.next_attempt_at <= now)
+    check_now = (
+        WorkspaceCopy.stage == "found",
+        WorkspaceCopy.source == "node",
+        or_(WorkspaceCopy.next_attempt_at.is_(None), WorkspaceCopy.next_attempt_at <= now),
+    )
     async with factory() as session:
         if not await enabled(session):
             return counts
-        due = list(
-            await session.scalars(
+        due = [
+            (row_id, False)
+            for row_id in await session.scalars(
                 select(WorkspaceCopy.id)
-                .where(WorkspaceCopy.stage != "found", WorkspaceCopy.next_attempt_at <= now)
+                .where(*due_now)
                 .order_by(WorkspaceCopy.next_attempt_at)
                 .limit(BATCH)
             )
-        )
-    for row_id in due:
+        ] + [
+            (row_id, True)
+            for row_id in await session.scalars(
+                select(WorkspaceCopy.id)
+                .where(*check_now)
+                .order_by(WorkspaceCopy.next_attempt_at.nulls_first())
+                .limit(BATCH)
+            )
+        ]
+    for row_id, found in due:
         if _clock() - started >= TICK_SECONDS:
             break
         try:
             async with factory() as session:
                 row = await session.scalar(
                     select(WorkspaceCopy)
-                    .where(
-                        WorkspaceCopy.id == row_id,
-                        WorkspaceCopy.stage != "found",
-                        WorkspaceCopy.next_attempt_at <= now,
-                    )
+                    .where(WorkspaceCopy.id == row_id, *(check_now if found else due_now))
                     .with_for_update(skip_locked=True)
                 )
                 if row is None:
                     continue
-                outcome = await _one(session, cipher, row, now)
+                if found:
+                    outcome = await _check_found(session, cipher, row, now)
+                else:
+                    outcome = await _one(session, cipher, row, now)
                 await session.commit()
         except Exception as exc:  # noqa: BLE001 一条出错不挡后面的
             log.warning("workspace_copy_failed", **failure_fields(exc))
@@ -413,6 +460,10 @@ async def listing(session: AsyncSession, bot_id: uuid.UUID | None = None) -> lis
     )
     if bot_id is not None:
         stmt = stmt.where(WorkspaceCopy.bot_id == bot_id)
+    # 探测出就是员工正用着的那份（共享盘）的不列。
+    stmt = stmt.where(
+        or_(WorkspaceCopy.stage != "found", WorkspaceCopy.error_code.is_distinct_from(SHARED))
+    )
     return [
         {
             "id": str(row.id),

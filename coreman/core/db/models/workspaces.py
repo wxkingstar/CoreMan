@@ -56,7 +56,8 @@ class WorkspaceCopy(Base):
     # 节点最近一次量到的占用。
     size_bytes: Mapped[int | None] = mapped_column(BigInteger)
     attempts: Mapped[int] = mapped_column(Integer, server_default=text("0"))
-    # 下一步（瘦身或删除）最早什么时候做；`found` 的为空。
+    # 下一步（瘦身或删除）最早什么时候做；节点报上来的 `found` 是下次探测是不是共享盘上的同一份
+    # 的时间（为空：还没探过）。
     next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     error_code: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = mapped_column(
