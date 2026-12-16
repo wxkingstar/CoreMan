@@ -44,7 +44,9 @@ async function decline(gap: BoardGap) {
 const level = (gap: BoardGap) => t('assistant.board.gap.levels.' + (gap.need_write ? 'write' : 'read'))
 async function grant(gap: BoardGap) {
   try {
-    await ElMessageBox.confirm(t('assistant.board.gap.grantConfirm', { name: gap.key, value: level(gap) }), t('assistant.board.gap.grant'), { type: 'info' })
+    const prompt = t('assistant.board.gap.grantConfirm', { name: gap.key, value: level(gap) })
+    const approval = gap.need_write ? ' ' + t('assistant.extensions.writeApproval') : ''
+    await ElMessageBox.confirm(prompt + approval, t('assistant.board.gap.grant'), { type: 'info' })
   } catch { return }
   try {
     const done = await myAssistant.grantGap(gap.id)

@@ -288,7 +288,7 @@ describe('Infrastructure management', () => {
   })
   it('saves grants with the loaded version and excludes disallowed systems', async () => {
     vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [erp, { ...erp, key: 'blocked', name: 'Blocked', allowed_bot_ids: [] }] })
-    vi.mocked(systems.grants).mockResolvedValue({ system_keys: ['erp'], write_keys: [], version: 7 })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: false, system_keys: ['erp'], write_keys: [], version: 7 })
     vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: [], write_keys: [], version: 8 })
     const wrapper = mount(SystemGrants, { props: { botId: 'bot1' }, global: { plugins } })
     await flushPromises()
@@ -305,12 +305,13 @@ describe('Infrastructure management', () => {
   })
   it('offers allow-write only for granted proxied systems and saves it', async () => {
     const proxied = { ...erp, key: 'stock', name: 'Stock', token_delivery: 'proxy' as const }
-    vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [erp, proxied] })
-    vi.mocked(systems.grants).mockResolvedValue({ system_keys: ['erp', 'stock'], write_keys: [], version: 3 })
+    vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [{ ...erp, token_delivery: 'mcp' }, proxied] })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: false, system_keys: ['erp', 'stock'], write_keys: [], version: 3 })
     vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp', 'stock'], write_keys: ['stock'], version: 4 })
     const wrapper = mount(SystemGrants, { props: { botId: 'bot1' }, global: { plugins } })
     await flushPromises()
     expect(wrapper.find('[data-test="allow-write-erp"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('Tower')
     await wrapper.get('[data-test="allow-write-stock"]').trigger('click'); await flushPromises()
     expect(wrapper.get('[data-test="save-grants"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
@@ -321,6 +322,24 @@ describe('Infrastructure management', () => {
     expect(wrapper.find('[data-test="allow-write-stock"]').exists()).toBe(false)
     await vm.save(); await flushPromises()
     expect(systems.saveGrants).toHaveBeenLastCalledWith('bot1', ['erp'], 4, [])
+    wrapper.unmount()
+  })
+  it('lets an assistant owner allow MCP writes subject to Tower approval', async () => {
+    vi.mocked(systems.list).mockResolvedValue({ ...page, items: [{ ...erp, token_delivery: 'mcp' }] })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: true, system_keys: [], write_keys: [], version: 5 })
+    vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp'], write_keys: ['erp'], version: 6 })
+    const wrapper = mount(SystemGrants, { props: { botId: 'assistant1' }, global: { plugins } })
+    await flushPromises()
+    expect(wrapper.find('[data-test="allow-write-erp"]').exists()).toBe(false)
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    expect(wrapper.text()).toContain(i18n.global.t('infra.allowWrite'))
+    expect(wrapper.text()).toContain(i18n.global.t('assistant.extensions.writeApproval'))
+    await wrapper.get('[data-test="allow-write-erp"]').trigger('click')
+    await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
+    expect(systems.saveGrants).toHaveBeenCalledWith('assistant1', ['erp'], 5, ['erp'])
+    await wrapper.get('[data-test="allow-write-erp"]').trigger('click')
+    await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
+    expect(systems.saveGrants).toHaveBeenLastCalledWith('assistant1', ['erp'], 6, [])
     wrapper.unmount()
   })
   it('lists production systems by default and switches to the test tab', async () => {
@@ -343,7 +362,7 @@ describe('Infrastructure management', () => {
   it('shows only production systems in grants until the test tab is opened, keeping ticks across tabs', async () => {
     const test = { ...erp, key: 'erp_test', name: 'ERP test', environment: 'test' as const }
     vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [erp, test] })
-    vi.mocked(systems.grants).mockResolvedValue({ system_keys: ['erp', 'erp_test'], write_keys: [], version: 2 })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: false, system_keys: ['erp', 'erp_test'], write_keys: [], version: 2 })
     vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp_test'], write_keys: [], version: 3 })
     const wrapper = mount(SystemGrants, { props: { botId: 'bot1' }, global: { plugins } })
     await flushPromises()
@@ -436,7 +455,7 @@ describe('Infrastructure management', () => {
     const other = { ...lookup, key: 'other', name: 'Other' }
     vi.mocked(allSkills).mockResolvedValue([guide] as never)
     vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [lookup, other] })
-    vi.mocked(systems.grants).mockResolvedValue({ system_keys: ['other'], write_keys: [], version: 2 })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: false, system_keys: ['other'], write_keys: [], version: 2 })
     const wrapper = mount(SystemGrants, { props: { botId: 'bot1' }, global: { plugins } })
     await flushPromises()
     expect(wrapper.find('[data-test="companion-lookup"]').exists()).toBe(false)

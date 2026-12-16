@@ -56,7 +56,7 @@ export interface GroupRouteOptions {
 // external：部署配置的外部签发方密钥（BOT_JWT_*），没有创建时间，也不参与轮换。
 export interface JwtKey { kid: string; is_active: boolean; created_at: string | null; retired_at: string | null; external?: boolean }
 export interface TokenProvider { id: string; max_token_ttl_seconds: number | null }
-/** write_keys：允许平台代理执行写操作的系统，是 system_keys 的子集。 */
+/** write_keys：允许平台代理或个人助理 MCP 写入的系统，是 system_keys 的子集。 */
 export interface SystemGrantsOut { system_keys: string[]; write_keys: string[]; version: number }
 export const systems = {
   providers: () => call<TokenProvider[]>(http.get('/api/admin/token-providers')),
@@ -66,7 +66,7 @@ export const systems = {
   remove: (row: BusinessSystem) => call<null>(http.delete(`/api/admin/systems/${row.key}`, { headers: { 'If-Match': String(row.version) } })),
   catalog: (key: string) => call<SystemCatalog | null>(http.get(`/api/admin/systems/${key}/catalog`)),
   refreshCatalog: (key: string) => call<SystemCatalog | null>(http.post(`/api/admin/systems/${key}/catalog/refresh`)),
-  grants: (id: string) => call<SystemGrantsOut>(http.get(`/api/admin/bots/${id}/system-grants`)),
+  grants: (id: string) => call<SystemGrantsOut & { is_assistant: boolean }>(http.get(`/api/admin/bots/${id}/system-grants`)),
   saveGrants: (id: string, keys: string[], version: number, writeKeys: string[]) => call<SystemGrantsOut>(http.put(`/api/admin/bots/${id}/system-grants`, { system_keys: keys, write_keys: writeKeys }, { headers: { 'If-Match': String(version) } })),
 }
 export type SystemBatchPhase = 'awaiting' | 'running' | 'paused' | 'finished' | 'not_started' | 'cancelled' | 'expired'
