@@ -9,7 +9,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.crypto import Cipher
@@ -21,8 +21,11 @@ from coreman.core.knowledge.skill_policy import selected_groups, user_inputs
 from coreman.core.timeutils import utcnow
 
 MANAGER_ROLES = ("ai_committee", "platform_admin")
-# 自动安装失败后隔多久再试：新员工的工作目录可能还没建好，过一阵通常就能装上。
+# 自动安装失败后隔多久再试：新员工的工作目录可能还没建好，过一阵通常就能装上，第 1 次失败后等
+# RETRY_AFTER。之后每连续失败一次加倍（2、4、8、16 小时），到 RETRY_AFTER_MAX 封顶：节点长期
+# 装不上（如没有仓库访问权限）时，不再每小时排一条注定失败的安装任务。
 RETRY_AFTER = timedelta(hours=1)
+RETRY_AFTER_MAX = timedelta(hours=24)
 # 每个全局技能每轮最多排多少个员工，免得一轮里堆出成百上千个安装任务。
 SWEEP_BATCH = 50
 ACTIVE = ("installed", "installing", "pending_approval")
@@ -67,6 +70,15 @@ def eligible_bots() -> tuple[ColumnElement[bool], ...]:
     )
 
 
+def retry_delay(failures: int) -> timedelta:
+    """自动安装连续失败 failures 次后隔多久再试。pending_condition 里的 SQL 是同一条规则。
+
+    计数为 0 的失败行（如加计数之前失败的）按第 1 次算。指数封在 10：早已过了封顶，只为不溢出。
+    """
+    wait: timedelta = RETRY_AFTER * 2 ** min(max(failures, 1) - 1, 10)
+    return min(wait, RETRY_AFTER_MAX)
+
+
 async def install_one(
     session: AsyncSession,
     cipher: Cipher,
@@ -80,7 +92,8 @@ async def install_one(
     """给一个员工排全局技能的安装，返回是否排了。
 
     已装、正在装或待审的不动（手动装的保留员工自己的配置，也不改成全局来源）；
-    失败的行只在管理员重新勾选时、或自动安装失败满 RETRY_AFTER 后重试。
+    失败的行在管理员重新勾选时立即重试，否则只重试自动安装失败的，且要等满 retry_delay
+    （按连续失败次数加倍，封顶 RETRY_AFTER_MAX）。
     """
     row = await session.get(BotSkill, (bot.id, skill.id))
     if row is not None and row.status in ACTIVE:
@@ -89,7 +102,9 @@ async def install_one(
         row is not None
         and row.status == "failed"
         and not retry_failed
-        and not (row.installed_globally and row.updated_at < now - RETRY_AFTER)
+        and not (
+            row.installed_globally and row.updated_at < now - retry_delay(row.install_failures)
+        )
     ):
         return False
     inputs = await installs.input_snapshot(
@@ -110,8 +125,11 @@ def pending_condition(now: datetime, *, retry_failed: bool) -> ColumnElement[boo
     """还没装上的员工：没有安装行、已卸载，或（按需）安装失败。"""
     failed: ColumnElement[bool] = BotSkill.status == "failed"
     if not retry_failed:
+        # 与 retry_delay 同一条规则。
+        doublings = func.least(func.greatest(BotSkill.install_failures, 1) - 1, 10)
+        wait = func.least(RETRY_AFTER * func.power(2, doublings), RETRY_AFTER_MAX)
         failed = and_(
-            failed, BotSkill.installed_globally.is_(True), BotSkill.updated_at < now - RETRY_AFTER
+            failed, BotSkill.installed_globally.is_(True), BotSkill.updated_at + wait < now
         )
     return or_(BotSkill.bot_id.is_(None), BotSkill.status == "uninstalled", failed)
 
@@ -208,7 +226,7 @@ async def release(
 
 
 async def sweep(session: AsyncSession, cipher: Cipher) -> int:
-    """调度器定期补装：新建的员工、刚分到运行时或刚启用的员工、自动安装失败满一小时的员工。
+    """调度器定期补装：新建的员工、刚分到运行时或刚启用的员工、自动安装失败满 retry_delay 的员工。
 
     以设置人的名义排队；设置人停用或失去委员会身份时跳过，需有人重新勾选。
     """

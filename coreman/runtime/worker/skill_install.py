@@ -332,6 +332,7 @@ class SkillInstallHandler:
             if relay.version != relay_version or current_values != values:
                 raise ValueError("installation_configuration_changed_during_execution")
             row.status, row.install_task_id, row.error_message = "installed", None, None
+            row.install_failures = 0
             if needs_code:
                 row.version, row.installed_at = skill.version, utcnow()
             row.selected_env_groups = inputs["selected_env_groups"]
@@ -373,5 +374,8 @@ class SkillInstallHandler:
             )
             if row and row.install_task_id == ctx.task.id:
                 row.status, row.install_task_id = "failed", None
+                if not cancelled:
+                    # 被取消的（进程排空等）不是节点装不上，不算进连续失败次数。
+                    row.install_failures += 1
                 row.error_message = reason
             await session.commit()

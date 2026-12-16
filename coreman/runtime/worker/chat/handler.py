@@ -466,11 +466,14 @@ class ChatTaskHandler(
     async def _cancelled_before_open(self, ctx: TaskContext) -> None:
         """还没开流就被取消：没有气泡要收尾，stop 的回执由命令自己发，只写终态。"""
         async with ctx.session_factory() as session:
+            code, said = tasks.cancel_outcome(ctx.cancel_reason)
             await tasks.finish(
                 session,
                 ctx.task.id,
                 status="cancelled",
-                error_code=ctx.cancel_reason or "cancelled",
+                error_code=code,
+                error_message=said,
+                bot_id=ctx.task.bot_id,
                 only_active=True,
             )
             await session.commit()

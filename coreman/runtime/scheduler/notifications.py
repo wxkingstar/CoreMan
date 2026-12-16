@@ -10,9 +10,18 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.bus import outbox
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import OutboxItem
+from coreman.core.logging import get_logger
 from coreman.core.notifications import NotificationError, NotificationSkipped, send_notification
 from coreman.core.platforms.feishu import FeishuError
 from coreman.core.platforms.wecom import WeComError
+
+log = get_logger(__name__)
+
+
+def _given_up(item: OutboxItem, status: str, error: str) -> None:
+    """放弃一条通知时留一条日志：否则只有出站箱里的 last_error 知道它没发出去。"""
+    if status == "failed":
+        log.warning("notify_failed", outbox_id=item.id, platform=item.platform, error=error)
 
 
 async def deliver_one(factory: async_sessionmaker[AsyncSession], cipher: Cipher) -> bool:
@@ -39,8 +48,10 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], cipher: Cipher)
             except FeishuError as exc:
                 if exc.code in {230013, -2}:
                     await outbox.fail(session, item.id, str(exc))
+                    status = "failed"
                 else:
-                    await outbox.mark_failed(session, item.id, str(exc))
+                    status = await outbox.mark_failed(session, item.id, str(exc))
+                _given_up(item, status, str(exc))
             except NotificationSkipped as exc:
                 await outbox.mark_skipped(session, item.id, str(exc))
             except (
@@ -59,7 +70,7 @@ async def deliver_one(factory: async_sessionmaker[AsyncSession], cipher: Cipher)
                     error += f" (HTTP {exc.response.status_code})"
                 if isinstance(exc, WeComError):
                     error += f" ({exc.errcode})"
-                await outbox.mark_failed(session, item.id, error)
+                _given_up(item, await outbox.mark_failed(session, item.id, error), error)
             else:
                 await outbox.mark_sent(session, item.id)
             return True

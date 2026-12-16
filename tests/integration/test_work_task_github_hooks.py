@@ -170,6 +170,25 @@ async def test_ci_from_check_runs_when_a_token_is_set(db_session, monkeypatch: p
     assert "e2e" in note and "runs/5" in note and "unit" not in note
 
 
+async def test_api_refusal_log_names_the_missing_permission():
+    """令牌缺权限被拒时，日志里要看得出是哪个接口、缺哪一项权限。"""
+    from structlog.testing import capture_logs
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, headers={"X-Accepted-GitHub-Permissions": "checks=read"})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        with capture_logs() as logs:
+            path = "/repos/company/demo/commits/abc/check-runs?per_page=100"
+            assert await github_hooks._get(http, "token", path) is None
+    (line,) = [log for log in logs if log["event"] == "github_hooks_api_failed"]
+    assert (line["status"], line["path"], line["needs"]) == (
+        403,
+        "/repos/company/demo/commits/abc/check-runs",
+        "checks=read",
+    )
+
+
 async def test_ci_wait_times_out(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     assert (await _use(db_session, row, lead, turn, "wait_for_ci", {"pr_url": PR}))["ok"]

@@ -674,6 +674,30 @@ def _mock_events(monkeypatch):
     )
 
 
+async def test_session_events_end_quietly_when_runtime_call_expires(
+    client, db_session, monkeypatch
+):
+    from tests.api.conftest import login_existing
+
+    _, _, owner, _, url = await _private_session(client, db_session)
+
+    async def body():
+        yield b"data: {}\n\n"
+        raise httpx.ReadError("运行时请求已过期")
+
+    monkeypatch.setattr(
+        "coreman.core.runtime_nodes.transport.ReverseTransport",
+        lambda node_id, provider: httpx.MockTransport(
+            lambda request: httpx.Response(200, content=body())
+        ),
+    )
+    await login_existing(client, db_session, owner)
+    # 流读到一半运行时调用到期：已经送出的照送，流正常结束，不当成未处理的错误。
+    events = await client.get(f"{url}/events")
+    assert events.status_code == 200
+    assert events.content == b"data: {}\n\n"
+
+
 async def test_private_runtime_viewer_blocks_admin_and_bot_token(
     app, client, db_session, monkeypatch
 ):

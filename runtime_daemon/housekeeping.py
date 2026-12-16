@@ -6,6 +6,9 @@
    依赖与构建缓存目录（名字在 CACHE_DIRS 里的），下次用到时重新安装。
 2. 放在临时位置（`.` 开头的目录、SCRATCH_DIRS 里的目录下）的临时克隆闲置 CLONE_SECONDS：工作区
    干净、没有未跟踪或被忽略的文件、没有 stash、所有提交都已在远端时整个删掉，丢不了东西。
+   临时位置里 `git worktree add` 建的检出（`.git` 是文件，如评审员从节点评审镜像检出的 PR）闲置
+   CLONE_SECONDS、工作区同样干净、HEAD 在所属仓库某个引用里够得着时用 `git worktree remove` 拿掉：
+   分支、stash 都在所属仓库里，丢不了。所属仓库的元数据目录不在了（换机带过来的）的不动。
 3. 临时位置里的 Python 虚拟环境（有 pyvenv.cfg 的目录）闲置 VENV_SECONDS：整个删掉。
 4. 工作目录根下的 `tmp/` 约定为临时区：顶层条目里最新的修改也超过 TMP_SECONDS 的挪进
    `.coreman-expired/`，再过 EXPIRED_SECONDS 彻底删掉。
@@ -31,7 +34,8 @@
    挪进 `.coreman-expired/`；有多包索引的先让索引不再管要挪走的包（见 dedupe_packs）。
 
 不碰：工作目录本身（员工的主检出）、用过开发模式的仓库（有 `.coreman-worktrees`，由 worktree 管）、
-`.coreman-` 开头的平台目录、Agent 配置目录（技能可能带虚拟环境）、依赖目录内部。
+平台目录（workspace.platform_name；员工自己起的 `.coreman-` 开头的名字照常看）、Agent 配置目录
+（技能可能带虚拟环境）、依赖目录内部。
 闲置时间看修改时间：检出取目录本身与 Git 元数据（index、HEAD、FETCH_HEAD）里最新的。
 一次最多看 WALK_LIMIT 个目录、WALK_SECONDS 秒，到了就停，下一轮接着来。
 """
@@ -49,7 +53,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .agent import OperationError
-from .workspace import BUILD_CACHE_NAMES
+from .workspace import BUILD_CACHE_NAMES, platform_name
 from .worktree import (
     CLEAN_KEEP,
     DIRECTORY,
@@ -185,6 +189,36 @@ def disposable(checkout: Path, aside: Callable[[list[str]], bool] | None = None)
     return aside(extra) if extra and aside else True
 
 
+def linked_owner(checkout: Path) -> Path | None:
+    """`git worktree add` 建的检出（`.git` 是文件）所属仓库的 Git 目录（普通仓库的 `.git`、裸仓库
+    本身）；不是这种检出、元数据目录不在了时返回 None。"""
+    meta = checkout / ".git"
+    if meta.is_symlink() or not meta.is_file():
+        return None
+    admin = admin_dir(checkout)
+    if admin is None or not admin.is_dir() or admin.parent.name != "worktrees":
+        return None
+    return admin.parent.parent
+
+
+def drop_linked(checkout: Path, owner: Path) -> bool:
+    """临时位置里闲置够了的 linked worktree：没有改动、未跟踪或被忽略的文件，HEAD 在所属仓库的某个
+    引用里够得着时用 `git worktree remove` 拿掉，返回 True。"""
+    status = (
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--ignored",
+        "--untracked-files=normal",
+    )
+    if git(checkout, *status):
+        return False
+    if git(checkout, "rev-list", "-n", "1", "HEAD", "--not", "--glob=refs/*"):
+        return False
+    git(owner, "worktree", "remove", "--", str(checkout))
+    return True
+
+
 def tidy_checkout(
     checkout: Path,
     relative: tuple[str, ...],
@@ -192,13 +226,20 @@ def tidy_checkout(
     aside: Callable[[list[str]], bool] | None = None,
 ) -> str | None:
     """relative 含检出自己的名字（`.review-t1` 这样自己就以 `.` 开头的也算临时位置）。"""
+    owner = linked_owner(checkout)
+    if owner is None and (checkout / ".git").is_file():
+        # 元数据目录不在了（换机带过来的）：git 在这里什么都做不了，内容也没处核对。
+        return None
     idle = now - last_used(checkout)
     if idle <= CACHE_SECONDS:
         return None
     removed = clean_caches(checkout)
-    if idle > CLONE_SECONDS and scratch(relative) and disposable(checkout, aside):
-        shutil.rmtree(checkout, ignore_errors=True)
-        return "clone"
+    if idle > CLONE_SECONDS and scratch(relative):
+        if owner is not None and drop_linked(checkout, owner):
+            return "clone"
+        if owner is None and disposable(checkout, aside):
+            shutil.rmtree(checkout, ignore_errors=True)
+            return "clone"
     return "cache" if removed else None
 
 
@@ -215,7 +256,7 @@ def task_dirs(root: Path) -> list[tuple[Path, int]]:
     found = []
     for top in folders(root):
         name = top.name
-        if name.startswith(".coreman-") or name in CLEAN_KEEP:
+        if platform_name(name) or name in CLEAN_KEEP:
             continue
         if name != ".git" and (not scratch((name,)) or os.path.lexists(top / ".git")):
             continue
@@ -350,7 +391,7 @@ def tidy(
                 if over:
                     bulky(entry, relative)
                 continue
-            if name == ".git" or name.startswith(".coreman-") or name in CLEAN_KEEP:
+            if name == ".git" or platform_name(name) or name in CLEAN_KEEP:
                 continue
             if (entry / "pyvenv.cfg").is_file():
                 if scratch(relative) and now - venv_idle(entry) > VENV_SECONDS:
@@ -373,7 +414,8 @@ def tidy(
                 try:
                     done = tidy_checkout(entry, relative + (name,), now, aside if inside else None)
                 except (OperationError, OSError) as exc:
-                    LOG.warning("workspace checkout cleanup failed: %s", str(exc)[:200])
+                    where = "/".join(relative + (name,))
+                    LOG.warning("workspace checkout cleanup failed: %s: %s", where, str(exc)[:200])
                     continue
                 if done:
                     counts[done] += 1
@@ -391,7 +433,8 @@ def tidy(
         try:
             done = tidy_agent_tree(root, tree, now, budget.deadline)
         except (OperationError, OSError) as exc:
-            LOG.warning("agent worktree cleanup failed: %s", str(exc)[:200])
+            where = tree.relative_to(root)
+            LOG.warning("agent worktree cleanup failed: %s: %s", where, str(exc)[:200])
             continue
         if done:
             counts[done] += 1

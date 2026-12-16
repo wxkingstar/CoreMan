@@ -158,17 +158,61 @@ def test_workspace_repo_and_dev_mode_repos_are_left_to_worktree(root, bare):
     assert (dev / "node_modules").exists()
 
 
-def test_self_made_worktrees_lose_caches_but_stay(root, bare):
+def test_self_made_worktrees_lose_caches_then_go_when_clean(root, bare):
     # 工作目录本身是仓库时往里走，找得到 AI 自己建在 .worktrees 下的 worktree。
     root.rmdir()
     git(root.parent, "clone", "-q", str(bare), str(root))
-    tree = root / ".worktrees" / "feature"
-    git(root, "worktree", "add", "-q", "-b", "feature", str(tree))
-    (tree / "node_modules").mkdir()
+    done, dirty = root / ".worktrees" / "feature", root / ".worktrees" / "draft"
+    for tree in (done, dirty):
+        git(root, "worktree", "add", "-q", "-b", tree.name, str(tree))
+        (tree / "node_modules").mkdir()
+    (done / "fix.txt").write_text("x")
+    git(done, "add", ".")
+    git(done, "commit", "-q", "-m", "fix")
+    (dirty / "draft.txt").write_text("x")
     age(root, 30 * DAY)
-    housekeeping.tidy(root, NOW)
-    assert (tree / ".git").is_file()
-    assert not (tree / "node_modules").exists()
+    counts = housekeeping.tidy(root, NOW)
+    assert counts["clone"] == 1
+    # 干净的拿掉，提交还在分支上；有没提交内容的只删缓存。
+    assert not done.exists()
+    assert git(root, "log", "-1", "--format=%s", "feature") == "fix"
+    assert (dirty / "draft.txt").exists() and not (dirty / "node_modules").exists()
+
+
+def review_checkout(mirror, target, ref="refs/pull/1/head"):
+    """评审员从节点评审镜像（裸仓库，在工作目录外）检出的 PR。"""
+    if not git(mirror, "for-each-ref", ref):
+        git(mirror, "update-ref", ref, "main")
+    git(mirror, "worktree", "add", "-q", "--detach", str(target), ref)
+    (target / "node_modules").mkdir()
+    return target
+
+
+def test_idle_review_checkouts_from_a_node_mirror_go(root, bare):
+    done = review_checkout(bare, root / "review" / "web-pr1")
+    local = review_checkout(bare, root / "review" / "web-pr2")
+    (local / "fix.txt").write_text("x")
+    git(local, "add", ".")
+    git(local, "commit", "-q", "-m", "local only")
+    recent = review_checkout(bare, root / "review" / "web-pr3")
+    for tree in (done, local):
+        age(tree, 4 * DAY)
+        age(bare / "worktrees" / tree.name, 4 * DAY)
+    counts = housekeeping.tidy(root, NOW)
+    assert counts["clone"] == 1
+    assert not done.exists() and not (bare / "worktrees" / done.name).exists()
+    # HEAD 上有镜像里没有的提交：只删缓存；刚用过的不动。
+    assert (local / "fix.txt").exists() and not (local / "node_modules").exists()
+    assert (recent / "node_modules").exists()
+
+
+def test_review_checkout_whose_mirror_is_gone_is_left_alone(root, bare, caplog):
+    tree = review_checkout(bare, root / "review" / "web-pr1")
+    shutil.rmtree(bare / "worktrees")
+    age(tree, 30 * DAY)
+    assert not any(housekeeping.tidy(root, NOW).values())
+    assert (tree / "node_modules").exists()
+    assert "cleanup failed" not in caplog.text
 
 
 def make_venv(path):
@@ -225,6 +269,13 @@ def test_platform_and_agent_directories_are_not_walked(root, bare):
     housekeeping.tidy(root, NOW)
     for name in (".coreman-state", ".claude", ".coreman-worktrees"):
         assert (root / name / "x" / "review" / "api" / "node_modules").exists()
+
+
+def test_directories_employees_name_with_the_platform_prefix_are_walked(root, bare):
+    checkout = clone(bare, root / ".coreman-unit" / "review" / "api")
+    age(checkout, 30 * DAY)
+    housekeeping.tidy(root, NOW)
+    assert not checkout.exists()
 
 
 def test_walk_budget_stops_early(root, bare, monkeypatch):

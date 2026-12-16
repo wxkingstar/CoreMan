@@ -147,9 +147,9 @@ async def test_lifecycle_cancel_and_supersede(db_session: AsyncSession) -> None:
         and row.finished_at is not None
         and row.error_code == "superseded"
     )
-    # 行已不在 ACTIVE（这里是被 supersede 结掉的，线上多半是 reaper 收的尸）：持有者的心跳
-    # 必须听得出差别，收尾的 finish 也要被守卫挡住，绝不能把终态改回去。
-    assert await tasks.heartbeat(db_session, old.id) == (tasks.Heartbeat.LOST, None)
+    # 行已不在 ACTIVE（这里是持有者自己按被替代结掉的，不是 reaper 收的尸）：心跳读出来是
+    # ENDED 而不是失联，收尾的 finish 也要被守卫挡住，绝不能把终态改回去。
+    assert await tasks.heartbeat(db_session, old.id) == (tasks.Heartbeat.ENDED, None)
     assert await tasks.finish(db_session, old.id, status="succeeded", only_active=True) is False
     await db_session.commit()
     row = await tasks.get(db_session, old.id)
@@ -214,13 +214,16 @@ async def _beats(session: AsyncSession, ids: list[int]) -> list[datetime | None]
 async def test_heartbeat_many_tells_each_task_what_heartbeat_would(
     db_session: AsyncSession,
 ) -> None:
-    """整批心跳对每个任务的结论与逐个心跳相同：正常、被请求取消、行已被别人结掉、行不存在。"""
-    ok, stopped, reaped, deleted = await _running(db_session, 4)
+    """整批心跳对每个任务的结论与逐个心跳相同：正常、被请求取消、被按失联收走、行不存在、
+    持有者自己结掉、持有者放回队列。"""
+    ok, stopped, reaped, deleted, done, deferred = await _running(db_session, 6)
     assert await tasks.request_cancel(db_session, stopped, "user_stop")
     await tasks.finish(db_session, reaped, status="failed", error_code=tasks.LOST_ERROR_CODE)
     await db_session.execute(delete(Task).where(Task.id == deleted))
+    await tasks.finish(db_session, done, status="succeeded", only_active=True)
+    assert await tasks.defer(db_session, deferred, seconds=60)
     await db_session.commit()
-    ids = [ok, stopped, reaped, deleted]
+    ids = [ok, stopped, reaped, deleted, done, deferred]
 
     states = await tasks.heartbeat_many(db_session, ids)
     await db_session.commit()
@@ -230,9 +233,12 @@ async def test_heartbeat_many_tells_each_task_what_heartbeat_would(
         stopped: (tasks.Heartbeat.CANCELLED, "user_stop"),
         reaped: (tasks.Heartbeat.LOST, None),
         deleted: (tasks.Heartbeat.LOST, None),
+        # 自己结掉的、放回队列的不是失联：协程还在收尾时不该被当成被收了尸。
+        done: (tasks.Heartbeat.ENDED, None),
+        deferred: (tasks.Heartbeat.ENDED, None),
     }
     # 只有还在 ACTIVE 的行写了心跳；已经结掉的那一行不能被碰。
-    fresh_ok, fresh_stopped, untouched, gone = await _beats(db_session, ids)
+    fresh_ok, fresh_stopped, untouched, gone, *_ = await _beats(db_session, ids)
     assert fresh_ok and fresh_ok > STALE and fresh_stopped and fresh_stopped > STALE
     assert untouched == STALE and gone is None
     for task_id in ids:
