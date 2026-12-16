@@ -279,12 +279,12 @@ async def test_system_browser_secret_settings(cli, db_session, tmp_path):
     code, _, err = await cli(
         "systems", "create", "bridge", "--name", "Bridge", "--delivery", "mcp",
         "--mcp-url", "https://bridge.example.com/mcp",
-        "--secrets-url", "http://bridge.internal.example",
+        "--secrets-url", "http://browser-bridge.demo.svc",
         "--secrets-key", str(key_file), "--as", "ops",
     )  # fmt: skip
     assert code == 0, err
     system = await db_session.get(BusinessSystem, "bridge")
-    assert system.browser_secrets_url == "http://bridge.internal.example"
+    assert system.browser_secrets_url == "http://browser-bridge.demo.svc"
     assert system.browser_secrets_key_enc and "redeem-key" not in system.browser_secrets_key_enc
     code, out, err = await cli("systems", "show", "bridge", "--as", "ops")
     assert code == 0 and "已设置" in out and "redeem-key" not in out, err

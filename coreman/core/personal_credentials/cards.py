@@ -351,6 +351,9 @@ def confirm_card(
     }
 
 
+_ORIGIN_SLOT = "ORIGINSLOT"
+
+
 def wecom_confirm_link(
     *,
     bot_name: str,
@@ -361,7 +364,13 @@ def wecom_confirm_link(
     url: str,
     expires: str,
 ) -> str:
-    lines = [_flat(line) for line in source_lines(source)]
+    # 页面来源由取密服务给出（不是 AI 员工写的），要让本人看得清：放进行内代码原样显示，
+    # 只去掉反引号和空白；其余文字照常压平，去掉链接与 Markdown。
+    origin = "".join(str(source.get("origin") or "").replace("`", "").split())
+    lines = [
+        _flat(line).replace(_ORIGIN_SLOT, f"`{origin}`" if origin else "未知")
+        for line in source_lines({**source, "origin": _ORIGIN_SLOT})
+    ]
     return "\n".join(
         (
             f"**🔑 AI 员工「{_flat(bot_name)}」请你确认提交浏览器里取到的密钥**",

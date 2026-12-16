@@ -24,6 +24,9 @@ const choices = (key: string) => form.value?.choices?.[key] ?? []
 /** 浏览器里取到的密钥：没有输入框，只有确认与取消。 */
 const browser = computed(() => form.value?.browser_secret ?? null)
 const declined = ref(false)
+/** 企业微信私聊链接 #confirm= 后面的一次性口令：没有它网页上不能确认（只凭登录态不够）。 */
+const nonce = new URLSearchParams(route.hash.replace(/^#/, '')).get('confirm') ?? ''
+const canConfirm = computed(() => !!browser.value?.confirm_on_web && !!nonce)
 
 async function load() {
   busy.value = true
@@ -61,7 +64,7 @@ async function decide(accept: boolean) {
   busy.value = true
   try {
     const result = accept
-      ? await personalCredentials.confirm(id.value)
+      ? await personalCredentials.confirm(id.value, nonce)
       : await personalCredentials.cancel(id.value)
     outcome.value = result.message
     declined.value = !accept
@@ -131,6 +134,7 @@ onMounted(load)
           {{ t('credentialRequest.expiresAt', { time: formatDateTime(form.expires_at) }) }}
         </p>
         <el-button
+          v-if="canConfirm"
           type="primary"
           data-test="confirm"
           :loading="busy"
@@ -138,6 +142,13 @@ onMounted(load)
         >
           {{ t('credentialRequest.confirm') }}
         </el-button>
+        <p
+          v-else
+          class="muted"
+          data-test="confirm-elsewhere"
+        >
+          {{ browser.confirm_on_web ? t('credentialRequest.confirmFromLink') : t('credentialRequest.confirmOnCard') }}
+        </p>
         <el-button
           data-test="cancel"
           :disabled="busy"

@@ -12,7 +12,7 @@ from typing import Any
 import httpx
 import jwt
 
-BASE_URL = "http://bridge.internal.example"
+BASE_URL = "http://browser-bridge.demo.svc"
 MCP_URL = "https://bridge.example.com/mcp"
 KEY = "redeem-key-for-tests-0123456789"
 PREFIX = "/internal/browser/v1/secrets/"
@@ -75,13 +75,18 @@ class FakeBridge:
         return httpx.Response(405, json={"code": 405, "message": "method"})
 
 
-def install(monkeypatch: Any, bridge: FakeBridge) -> None:
+def install(
+    monkeypatch: Any, bridge: FakeBridge, others: dict[str, FakeBridge] | None = None
+) -> None:
+    """`others`：{主机名: 另一个取密服务}，模拟配了多个取密接口。"""
     from coreman.core.personal_credentials import browser_secret
 
+    hosts = {"browser-bridge.demo.svc": bridge, **(others or {})}
+
     def factory(url: httpx.URL) -> httpx.AsyncBaseTransport:
-        if url.host != "bridge.internal.example":
+        if url.host not in hosts:
             raise AssertionError(f"unexpected host {url.host}")
-        return httpx.MockTransport(bridge.handle)
+        return httpx.MockTransport(hosts[url.host].handle)
 
     monkeypatch.setattr(browser_secret, "transport_factory", factory)
     monkeypatch.setattr(browser_secret, "RETRY_DELAY", 0)

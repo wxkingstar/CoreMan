@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from datetime import timedelta
 from typing import Any
 
@@ -34,7 +35,7 @@ from tests.api.test_credential_deliver import (  # noqa: F401 pytest 夹具
 from tests.fakes import browser_bridge
 from tests.fakes.browser_bridge import FakeBridge
 from tests.fakes.business_system import BASE_URL, SPEC_URL, FakeBusinessSystem
-from tests.integration.credential_helpers import cap_for, owner, seed_chat_session
+from tests.integration.credential_helpers import cap_for, login_app, owner, seed_chat_session
 from tests.integration.worker_helpers import build_ctx
 
 SECRET = "app-code-778899xyz"
@@ -66,8 +67,11 @@ async def seed(
     key: bool = True,
     grant_bridge: bool = True,
     reached: bool = True,
+    platform: str = "feishu",
 ) -> Any:
-    bot, user, task, _ = await owner(db_session, reached=reached)
+    bot, user, task, _ = await owner(db_session, reached=reached, platform=platform)
+    if platform == "wecom":
+        await login_app(db_session, "wecom")
     db_session.add_all(
         [
             BusinessSystem(
@@ -260,9 +264,17 @@ async def jobs(db_session: AsyncSession, *, discard: bool) -> list[Task]:
     return [t for t in found if bool(t.payload.get("discard")) == discard]
 
 
+def link_nonce(markdown: str) -> str:
+    found = re.search(r"#confirm=([A-Za-z0-9_-]+)\)", markdown)
+    assert found is not None, markdown
+    return found.group(1)
+
+
 async def confirm_on_web(client: Any, db_session: AsyncSession, user: Any, row: Any) -> Any:
+    """企业微信请求在网页上确认：要带私聊链接里的一次性口令，只凭登录态和请求 ID 不行。"""
     await login_existing(client, db_session, user)
     got = (await client.get(f"/api/me/credential-requests/{row.id}")).json()["data"]
+    assert got["browser_secret"]["confirm_on_web"] is True
     assert got["browser_secret"]["label"] == "Demo 授权码"
     assert any("标签由 AI 员工填写" in line for line in got["browser_secret"]["lines"])
     assert (
@@ -273,7 +285,14 @@ async def confirm_on_web(client: Any, db_session: AsyncSession, user: Any, row: 
         f"/api/me/credential-requests/{row.id}/submit", json={"values": {"BROWSER_SECRET": "x"}}
     )
     assert refused.status_code == 422
-    return await client.post(f"/api/me/credential-requests/{row.id}/confirm", json={})
+    nonce = link_nonce((await session_form(db_session)).payload["markdown"])
+    url = f"/api/me/credential-requests/{row.id}/confirm"
+    for bad in ({}, {"nonce": ""}, {"nonce": nonce[:-1] + ("A" if nonce[-1] != "A" else "B")}):
+        denied = await client.post(url, json=bad)
+        assert denied.status_code == 403, bad
+    # 口令只存摘要，不进页面数据。
+    assert nonce not in json.dumps(row.deliver) and nonce not in json.dumps(got)
+    return await client.post(url, json={"nonce": nonce})
 
 
 async def test_confirm_redeems_and_delivers_without_keeping_the_value(
@@ -284,11 +303,13 @@ async def test_confirm_redeems_and_delivers_without_keeping_the_value(
     business: FakeBusinessSystem,
     bridge: FakeBridge,
 ) -> None:
-    bot, user, task, row, _ = await open_card(client, app, db_session)
+    bot, user, task, row, _ = await open_card(client, app, db_session, platform="wecom")
     r = await confirm_on_web(client, db_session, user, row)
     assert r.status_code == 200 and "正在直接提交" in r.json()["data"]["message"]
     again = await client.post(f"/api/me/credential-requests/{row.id}/confirm", json={})
     assert again.status_code == 409
+    await db_session.refresh(row)
+    assert "confirm_nonce" not in row.deliver  # 用过即失效
     [job] = await jobs(db_session, discard=False)
     await run_job(db_session, db_engine, job)
     assert business.received == [{"note": "家里的邮箱", "secret": SECRET}]  # type: ignore[attr-defined]
@@ -322,7 +343,7 @@ async def test_a_gone_ticket_is_not_sent_and_asks_to_capture_again(
 ) -> None:
     bot, user, task, row, _ = await open_card(client, app, db_session)
     async with app.state.session_factory() as s:
-        assert (await service.confirm(s, row.id, actor_id=user.id)).status == "saved"
+        assert (await service.confirm(s, row.id, actor_id=user.id, via_card=True)).status == "saved"
         await s.commit()
     bridge.tickets.clear()  # 已过期（超过 10 分钟）
     [job] = await jobs(db_session, discard=False)
@@ -346,7 +367,7 @@ async def test_a_config_error_is_reported_without_capture_hint(
 ) -> None:
     bot, user, task, row, _ = await open_card(client, app, db_session)
     async with app.state.session_factory() as s:
-        await service.confirm(s, row.id, actor_id=user.id)
+        await service.confirm(s, row.id, actor_id=user.id, via_card=True)
         await s.commit()
     bridge.statuses = [403]
     [job] = await jobs(db_session, discard=False)
@@ -372,7 +393,7 @@ async def test_a_failed_recheck_discards_without_redeeming(
 ) -> None:
     bot, user, task, row, _ = await open_card(client, app, db_session)
     async with app.state.session_factory() as s:
-        await service.confirm(s, row.id, actor_id=user.id)
+        await service.confirm(s, row.id, actor_id=user.id, via_card=True)
         await s.commit()
     await db_session.execute(
         text(
@@ -523,3 +544,180 @@ async def test_feishu_card_buttons_confirm_or_decline(
         select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id.desc())
     )
     assert updated is not None and SECRET not in json.dumps(updated.payload)
+
+
+async def test_feishu_requests_cannot_be_confirmed_on_the_web(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+) -> None:
+    # agent 操控着本人的浏览器，可能带着本人的网页登录态：飞书请求只认卡片按钮。
+    bot, user, task, row, _ = await open_card(client, app, db_session)
+    assert "confirm_nonce" not in row.deliver
+    await login_existing(client, db_session, user)
+    got = (await client.get(f"/api/me/credential-requests/{row.id}")).json()["data"]
+    assert got["browser_secret"]["confirm_on_web"] is False
+    for body in ({}, {"nonce": "anything"}):
+        r = await client.post(f"/api/me/credential-requests/{row.id}/confirm", json=body)
+        assert r.status_code == 403 and "确认卡" in r.text
+    await db_session.refresh(row)
+    assert row.status == "open" and await jobs(db_session, discard=False) == []
+
+
+async def test_wecom_link_shows_the_origin_and_carries_a_nonce(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+) -> None:
+    await open_card(client, app, db_session, platform="wecom")
+    markdown = (await session_form(db_session)).payload["markdown"]
+    assert "读取自页面：`https://mail.example.com/settings`" in markdown
+    assert link_nonce(markdown)
+
+
+@pytest.mark.parametrize("agent", [None, "", "someone"])
+async def test_open_refuses_tickets_not_captured_by_an_agent(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+    agent: str | None,
+) -> None:
+    if agent is None:
+        del bridge.tickets[TICKET]["agent"]
+    else:
+        bridge.tickets[TICKET]["agent"] = agent
+    bot, user, task = await seed(db_session, app)
+    r = await client.post(URL, json=BODY, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 422 and "不是 AI 员工取到的" in r.text
+    assert (await db_session.scalar(select(CredentialRequest))) is None
+
+
+async def test_a_pending_ticket_is_not_reused_by_another_conversation_or_target(
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+) -> None:
+    import uuid
+
+    bot, user, task, row, _ = await open_card(client, app, db_session)
+    other = cap_for(bot, user, task, relay_session_id=uuid.uuid4())
+    r = await client.post(URL, json=BODY, headers=headers(app, other))
+    assert r.status_code == 409 and "browser_secret_in_use" in r.text
+    moved = {**BODY, "deliver": {**DELIVER, "body": {"note": "另一个邮箱"}}}
+    r = await client.post(URL, json=moved, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 409 and "browser_secret_in_use" in r.text
+    assert len((await db_session.scalars(select(CredentialRequest))).all()) == 1
+
+
+async def test_open_finds_the_ticket_on_whichever_bridge_has_it(
+    monkeypatch: pytest.MonkeyPatch,
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+) -> None:
+    first, second = FakeBridge(), FakeBridge()
+    second.add(TICKET, SECRET)
+    browser_bridge.install(monkeypatch, first, {"second-bridge.demo.svc": second})
+    bot, user, task = await seed(db_session, app)
+    db_session.add(
+        BusinessSystem(
+            key="bridge2",
+            name="第二个浏览器",
+            token_delivery="mcp",
+            mcp_url="https://bridge2.example.com/mcp",
+            browser_secrets_url="http://second-bridge.demo.svc",
+            browser_secrets_key_enc=app.state.cipher.encrypt(
+                browser_bridge.KEY, browser_secret.secrets_key_aad("bridge2")
+            ),
+            allowed_bot_ids=None,
+        )
+    )
+    await db_session.flush()
+    db_session.add(BotSystemGrant(bot_id=bot.id, system_key="bridge2"))
+    await db_session.commit()
+    await seed_chat_session(db_session, bot, task)
+    r = await client.post(URL, json=BODY, headers=headers(app, cap_for(bot, user, task)))
+    assert r.status_code == 202, r.text
+    row = await db_session.scalar(select(CredentialRequest))
+    assert row is not None and row.deliver["source"]["system"] == "bridge2"
+    assert first.calls("GET") and second.calls("GET")
+
+
+async def test_confirm_that_cannot_be_queued_fails_and_discards(
+    monkeypatch: pytest.MonkeyPatch,
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+) -> None:
+    from coreman.core.bus import tasks
+
+    bot, user, task, row, _ = await open_card(client, app, db_session)
+    real = tasks.enqueue
+
+    async def no_deliver(session: Any, new: Any) -> Any:
+        if new.kind == service.DELIVER_KIND and not new.payload.get("discard"):
+            return None
+        return await real(session, new)
+
+    monkeypatch.setattr(tasks, "enqueue", no_deliver)
+    async with app.state.session_factory() as s:
+        result = await service.confirm(s, row.id, actor_id=user.id, via_card=True)
+        await s.commit()
+    assert result.status == "failed"
+    await db_session.refresh(row)
+    assert row.status == "cancelled"
+    assert len(await jobs(db_session, discard=True)) == 1
+    said = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like("%:confirm-failed"))
+    )
+    assert said is not None and "没有提交" in said.payload["markdown"]
+
+
+async def test_a_request_settled_during_redeem_is_not_sent(
+    monkeypatch: pytest.MonkeyPatch,
+    client: Any,
+    app: Any,
+    db_session: AsyncSession,
+    db_engine: Any,
+    business: FakeBusinessSystem,
+    bridge: FakeBridge,
+) -> None:
+    # 兑换期间巡检已记了结果：锁住重读后发现不是自己的，不投递、不再记第二次结果。
+    bot, user, task, row, _ = await open_card(client, app, db_session)
+    async with app.state.session_factory() as s:
+        await service.confirm(s, row.id, actor_id=user.id, via_card=True)
+        await s.commit()
+    real = browser_secret.redeem
+
+    async def redeem_then_settle(*args: Any, **kwargs: Any) -> Any:
+        found = await real(*args, **kwargs)
+        async with app.state.session_factory() as other:
+            await other.execute(
+                text(
+                    "UPDATE credential_requests SET deliver = deliver || "
+                    """'{"outcome": {"ok": false, "error": "lost_delivery"}}'::jsonb"""
+                )
+            )
+            await other.commit()
+        return found
+
+    monkeypatch.setattr(browser_secret, "redeem", redeem_then_settle)
+    [job] = await jobs(db_session, discard=False)
+    await run_job(db_session, db_engine, job)
+    assert business.received == []  # type: ignore[attr-defined]
+    await db_session.refresh(row)
+    assert row.deliver["outcome"]["error"] == "lost_delivery"
+    assert "sending_at" not in row.deliver
+    actions = [r[0] for r in await db_session.execute(text("SELECT action FROM audit_logs"))]
+    assert "personal_credential.delivered" not in actions

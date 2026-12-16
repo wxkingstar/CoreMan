@@ -46,7 +46,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.db.models.infrastructure import PROXY_LIMITS
 from coreman.core.knowledge import installation as installs
-from coreman.core.personal_credentials.browser_secret import secrets_key_aad
+from coreman.core.personal_credentials.browser_secret import internal_host, secrets_key_aad
 from coreman.core.relay.models import backend_of
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.systems_catalog import service as catalog_service
@@ -76,7 +76,7 @@ class SystemIn(BaseModel):
     # MCP 系统浏览器取密票据接口的地址（服务端调用，一般是集群内地址）；更新时不传沿用库里的值。
     browser_secrets_url: str | None = Field(default=None, max_length=2048)
     # 这些接口要求的服务密钥：只写不读（响应只说有没有设置）；不传沿用，传空串清除。
-    browser_secrets_key: str | None = Field(default=None, max_length=512, exclude=True)
+    browser_secrets_key: str | None = Field(default=None, max_length=512, exclude=True, repr=False)
     # 授权给机器人时自动安装的技能；要能不经审批、不填参数直接装上。
     companion_skill_id: uuid.UUID | None = None
     token_audience: str | None = Field(default=None, max_length=2048)
@@ -170,7 +170,7 @@ class SystemIn(BaseModel):
     @field_validator("browser_secrets_url")
     @classmethod
     def valid_secrets_url(cls, value: str | None) -> str | None:
-        # 集群内地址常是 HTTP：服务端到服务端，不经网关。
+        # 服务密钥与本人令牌都走这条连接：只有集群内 Service 名可以用 HTTP，其余必须 HTTPS。
         if value:
             url = urlsplit(value)
             if (
@@ -183,6 +183,8 @@ class SystemIn(BaseModel):
                 or any(c.isspace() for c in value)
             ):
                 raise ValueError("取密接口地址须为不带凭证、查询串和片段的 HTTP(S) 地址")
+            if url.scheme == "http" and not internal_host(url.hostname):
+                raise ValueError("取密接口地址须为 HTTPS；只有集群内 Service 名（.svc）可以用 HTTP")
         return value
 
 
@@ -275,10 +277,21 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
 
 
 def apply_secrets_key(
-    request: Request, body: SystemIn, key: str, values: dict[str, Any], current: str | None
+    request: Request,
+    body: SystemIn,
+    key: str,
+    values: dict[str, Any],
+    current: str | None,
+    current_url: str | None = None,
 ) -> str | None:
-    """写库的取密接口密钥（密文）：不传沿用，传空串清除，传值时重新加密。返回审计用的变化。"""
+    """写库的取密接口密钥（密文）：不传沿用，传空串清除，传值时重新加密。返回审计用的变化。
+
+    地址改了而没有同时给新密钥时清掉旧密钥：免得把密钥发给一个新地址。
+    """
     if "browser_secrets_key" not in body.model_fields_set:
+        if current and values.get("browser_secrets_url") != current_url:
+            values["browser_secrets_key_enc"] = None
+            return "cleared_url_changed"
         values["browser_secrets_key_enc"] = current
         return None
     if body.browser_secrets_key:
@@ -647,7 +660,9 @@ async def update_system(
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
-    key_change = apply_secrets_key(request, body, key, values, row.browser_secrets_key_enc)
+    key_change = apply_secrets_key(
+        request, body, key, values, row.browser_secrets_key_enc, row.browser_secrets_url
+    )
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)

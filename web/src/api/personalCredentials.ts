@@ -27,6 +27,8 @@ export interface BrowserSecretInfo {
   lines: string[]
   /** 只在可能已被读到过时有。 */
   warning: string | null
+  /** 网页上能否确认：只有企业微信请求可以（还要带私聊链接里的一次性口令）；飞书只在确认卡上点。 */
+  confirm_on_web: boolean
 }
 
 export interface CredentialBinding { bot_id: string; bot_name: string; env_key: string; last_used_at: string | null }
@@ -45,8 +47,8 @@ export const personalCredentials = {
   request: (id: string) => call<CredentialRequest>(http.get(`${requests}/${id}`)),
   submit: (id: string, values: Record<string, string>, use: Record<string, string> = {}) =>
     call<{ status: string; keys: string[]; message: string }>(http.post(`${requests}/${id}/submit`, { values, use })),
-  confirm: (id: string) =>
-    call<{ status: string; message: string }>(http.post(`${requests}/${id}/confirm`, {})),
+  confirm: (id: string, nonce: string) =>
+    call<{ status: string; message: string }>(http.post(`${requests}/${id}/confirm`, { nonce })),
   cancel: (id: string) =>
     call<{ status: string; message: string }>(http.post(`${requests}/${id}/cancel`, {})),
   items: () => call<CredentialItem[]>(http.get(items)),

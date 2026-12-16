@@ -181,6 +181,8 @@ const en = {
     confirm: "Confirm and submit",
     cancel: "Cancel",
     confirmed: "Confirmed",
+    confirmOnCard: "Tap \"Confirm and submit\" on the confirmation card in your Feishu private chat. Here you can only review or cancel.",
+    confirmFromLink: "Open this page from the link in your WeCom private chat to confirm. Here you can only review or cancel.",
     declined: "Cancelled",
     closed: {
       submitted: "This form has already been submitted.",

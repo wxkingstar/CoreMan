@@ -84,10 +84,24 @@ def _configured(row: BusinessSystem) -> bool:
     )
 
 
-async def endpoint(
+def internal_host(host: str) -> bool:
+    """集群内 Service 名（`<名>.<命名空间>.svc`，或其后再接集群域 `cluster.local`）：只有这类
+    地址允许用 HTTP，别的取密接口地址都要 HTTPS。"""
+    labels = host.lower().rstrip(".").split(".")
+    return len(labels) >= 3 and (labels[-1] == "svc" or labels[-3:] == ["svc", "cluster", "local"])
+
+
+async def endpoint(session: AsyncSession, cipher: Cipher, bot_id: Any, system_key: str) -> Endpoint:
+    """请求行上记下的那个系统的取密接口（发起之后再用）。"""
+    found = await endpoints(session, cipher, bot_id, system_key)
+    return found[0]
+
+
+async def endpoints(
     session: AsyncSession, cipher: Cipher, bot_id: Any, system_key: str | None = None
-) -> Endpoint:
-    """这位 AI 员工能用的取密接口：已授权给它、配好地址与密钥的 MCP 系统（指定了就只认那一个）。"""
+) -> list[Endpoint]:
+    """这位 AI 员工能用的取密接口：已授权给它、配好地址与密钥的 MCP 系统（指定了就只认那一个）。
+    票据属于哪个系统由调用方逐个查看后认定。"""
     usable = [
         row
         for row in await granted_systems(session, bot_id)
@@ -114,12 +128,14 @@ async def endpoint(
         raise BrowserSecretError(
             CONFIG, "这位 AI 员工没有被授权使用提供浏览器取密的系统，请联系管理员授权"
         )
-    row = usable[0]
-    try:
-        key = cipher.decrypt(str(row.browser_secrets_key_enc), secrets_key_aad(row.key))
-    except DecryptError:
-        raise BrowserSecretError(CONFIG, "取密接口的密钥解不开，请管理员重新设置") from None
-    return Endpoint(row, str(row.browser_secrets_url).rstrip("/"), key)
+    out: list[Endpoint] = []
+    for row in usable:
+        try:
+            key = cipher.decrypt(str(row.browser_secrets_key_enc), secrets_key_aad(row.key))
+        except DecryptError:
+            raise BrowserSecretError(CONFIG, "取密接口的密钥解不开，请管理员重新设置") from None
+        out.append(Endpoint(row, str(row.browser_secrets_url).rstrip("/"), key))
+    return out
 
 
 @dataclass(frozen=True)
@@ -134,6 +150,7 @@ class Caller:
 
 
 async def _issue(session: AsyncSession, ep: Endpoint, caller: Caller) -> str:
+    """现签本人令牌，签发记录当场提交：之后的请求被拒、调用方回滚也不丢这条记录。"""
     token = await catalog.issue_short_token(
         session,
         caller.issuance,
@@ -144,6 +161,7 @@ async def _issue(session: AsyncSession, ep: Endpoint, caller: Caller) -> str:
         ttl_seconds=TOKEN_TTL,
         purpose="browser_secret",
     )
+    await session.commit()
     return token.value
 
 

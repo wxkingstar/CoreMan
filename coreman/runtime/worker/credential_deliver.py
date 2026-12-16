@@ -88,6 +88,7 @@ class CredentialDeliverHandler:
             if (
                 row is not None
                 and row.deliver is not None
+                and row.status == "submitted"
                 and row.resume_task_id == ctx.task.id
                 and "outcome" not in row.deliver
                 and bot is not None
@@ -159,6 +160,27 @@ class CredentialDeliverHandler:
                                 "message": "取到的内容太短，不像是密钥，没有提交。",
                             },
                             value,
+                        )
+                    # 兑换期间请求可能已被巡检收尾或换了处理任务：锁住重读，不是自己的就不发。
+                    row = await session.get(
+                        CredentialRequest,
+                        request_id,
+                        with_for_update=True,
+                        populate_existing=True,
+                    )
+                    if (
+                        row is None
+                        or row.status != "submitted"
+                        or row.resume_task_id != ctx.task.id
+                        or "outcome" in (row.deliver or {})
+                    ):
+                        await session.rollback()
+                        return deliver.outcome(
+                            _refused(
+                                "browser_secret_superseded",
+                                "这次确认已经由别处收尾",
+                            ),
+                            "",
                         )
                     # 值已兑换出来：从这里起结果可能是「已发出」，被放回再跑时不再投递。
                     row.deliver = {**(row.deliver or {}), "sending_at": utcnow().isoformat()}
@@ -281,4 +303,3 @@ class CredentialDeliverHandler:
 
 def _refused(code: str, message: str) -> dict[str, Any]:
     return {"error": code, "maybe_sent": False, "message": message + "，没有提交。"}
-

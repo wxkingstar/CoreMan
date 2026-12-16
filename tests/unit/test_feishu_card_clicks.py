@@ -98,6 +98,8 @@ def test_choice_card_keys_match() -> None:
         ({"event_key": "assistant_gap_request", "level": "submit.1.x"}, "gap_request_submit"),
         ({"event_key": "assistant_gap_request", "level": "drop.1.x"}, "gap_request_drop"),
         ({"card_type": "credential"}, "credential_submit"),
+        ({"card_type": "credential", "decision": "confirm"}, "credential_confirm"),
+        ({"card_type": "credential", "decision": "decline"}, "credential_decline"),
         ({"event_key": "personal_authorize", "level": "all"}, "authorize_link"),
         ({"event_key": "personal_upgrade", "level": "w1"}, "authorize_link"),
         (

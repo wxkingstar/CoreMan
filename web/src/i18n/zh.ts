@@ -190,6 +190,8 @@ export default {
     confirm: "确认提交",
     cancel: "取消",
     confirmed: "已确认",
+    confirmOnCard: "请在飞书私聊里的确认卡上点「确认提交」；这里只能查看或取消。",
+    confirmFromLink: "请从企业微信私聊里的链接打开这个页面再确认；这里只能查看或取消。",
     declined: "已取消",
     closed: {
       submitted: "这张表单已经提交过了。",

@@ -193,13 +193,16 @@ async def test_browser_secret_endpoint_settings(client, db_session) -> None:
         "name": "Bridge",
         "token_delivery": "mcp",
         "mcp_url": MCP_URL,
-        "browser_secrets_url": "http://bridge.internal.example",
+        "browser_secrets_url": "http://browser-bridge.demo.svc",
         "browser_secrets_key": key,
         "allowed_bot_ids": [],
     }
     for bad in (
-        {"browser_secrets_url": "http://user:pw@bridge.internal.example"},
-        {"browser_secrets_url": "http://bridge.internal.example/?x=1"},
+        {"browser_secrets_url": "http://user:pw@browser-bridge.demo.svc"},
+        {"browser_secrets_url": "http://browser-bridge.demo.svc/?x=1"},
+        # 集群外地址必须 HTTPS：服务密钥和本人令牌都走这条连接。
+        {"browser_secrets_url": "http://bridge.example.com"},
+        {"browser_secrets_url": "http://svc"},
         {"browser_secrets_key": "has space"},
         {"token_delivery": "env", "mcp_url": None},
     ):
@@ -210,7 +213,7 @@ async def test_browser_secret_endpoint_settings(client, db_session) -> None:
     data = r.json()["data"]
     assert data["browser_secrets_key_set"] is True and key not in r.text
     row = await db_session.get(BusinessSystem, "bridge", populate_existing=True)
-    assert row.browser_secrets_url == "http://bridge.internal.example"
+    assert row.browser_secrets_url == "http://browser-bridge.demo.svc"
     import base64
 
     cipher = Cipher(base64.b64decode(MASTER_KEY))
@@ -228,6 +231,28 @@ async def test_browser_secret_endpoint_settings(client, db_session) -> None:
         headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
     )
     assert r.status_code == 200 and r.json()["data"]["browser_secrets_key_set"] is False
+    # 改了地址而没同时给新密钥：旧密钥清掉，免得发给新地址；同时给了新密钥就用新的。
+    r = await client.put(
+        "/api/admin/systems/bridge",
+        json=update | {"browser_secrets_key": key},
+        headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
+    )
+    assert r.json()["data"]["browser_secrets_key_set"] is True
+    moved = update | {"browser_secrets_url": "https://bridge.example.com"}
+    r = await client.put(
+        "/api/admin/systems/bridge",
+        json=moved,
+        headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["browser_secrets_key_set"] is False
+    r = await client.put(
+        "/api/admin/systems/bridge",
+        json=update | {"browser_secrets_key": key},
+        headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
+    )
+    assert r.json()["data"]["browser_secrets_key_set"] is True
     audits = (await db_session.scalars(select(AuditLog).order_by(AuditLog.id))).all()
     dumped = " ".join(str(a.diff) for a in audits)
     assert key not in dumped and "cleared" in dumped and "set" in dumped
+    assert "cleared_url_changed" in dumped

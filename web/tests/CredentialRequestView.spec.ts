@@ -1,7 +1,8 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { beforeEach, expect, it, vi } from 'vitest'
-vi.mock('vue-router', async (orig) => ({ ...(await orig<typeof import('vue-router')>()), useRoute: () => ({ params: { id: 'r1' } }) }))
+const route = vi.hoisted(() => ({ params: { id: 'r1' }, hash: '' }))
+vi.mock('vue-router', async (orig) => ({ ...(await orig<typeof import('vue-router')>()), useRoute: () => route }))
 vi.mock('@/api/personalCredentials', () => ({ personalCredentials: { request: vi.fn(), submit: vi.fn(), confirm: vi.fn(), cancel: vi.fn() } }))
 import { personalCredentials, type CredentialRequest } from '@/api/personalCredentials'
 import CredentialRequestView from '@/views/CredentialRequestView.vue'
@@ -165,20 +166,23 @@ const browserRequest: CredentialRequest = {
     possibly_exposed: false,
     lines: ['密钥：「Demo 授权码」（标签由 AI 员工填写），16 个字符，内容不显示。', '读取自页面：https://mail.example.com/settings（只说明是从这个页面读到的，不说明它属于谁、该用在哪）。'],
     warning: null,
+    confirm_on_web: true,
   },
 }
 
 it('shows a browser secret without any input and confirms it', async () => {
   vi.mocked(personalCredentials.request).mockResolvedValue(browserRequest)
   vi.mocked(personalCredentials.confirm).mockReset().mockResolvedValue({ status: 'saved', message: '正在直接提交给「Demo」的「设置授权码」，完成后会告诉你结果。' })
+  route.hash = '#confirm=n0nce'
   const wrapper = render(); await flushPromises()
+  route.hash = ''
   expect(wrapper.find('input').exists()).toBe(false)
   expect(wrapper.text()).toContain('标签由 AI 员工填写')
   expect(wrapper.text()).toContain('https://mail.example.com/settings')
   expect(wrapper.text()).toContain('demo.setDemoSecret')
   expect(wrapper.find('[data-test="exposed"]').exists()).toBe(false)
   await wrapper.get('[data-test="confirm"]').trigger('click'); await flushPromises()
-  expect(personalCredentials.confirm).toHaveBeenCalledWith('r1')
+  expect(personalCredentials.confirm).toHaveBeenCalledWith('r1', 'n0nce')
   expect(personalCredentials.submit).not.toHaveBeenCalled()
   expect(wrapper.get('[data-test="saved"]').text()).toContain('正在直接提交')
   wrapper.unmount()
@@ -196,4 +200,20 @@ it('warns only when the secret may have been read and lets the owner cancel', as
   expect(personalCredentials.cancel).toHaveBeenCalledWith('r1')
   expect(wrapper.get('[data-test="saved"]').text()).toContain('已作废')
   wrapper.unmount()
+})
+
+it('offers no confirm button without the link nonce or for card-only requests', async () => {
+  for (const [hash, onWeb, note] of [['', true, '企业微信'], ['#confirm=n0nce', false, '飞书']] as const) {
+    vi.mocked(personalCredentials.request).mockResolvedValue({
+      ...browserRequest,
+      browser_secret: { ...browserRequest.browser_secret!, confirm_on_web: onWeb },
+    })
+    route.hash = hash
+    const wrapper = render(); await flushPromises()
+    route.hash = ''
+    expect(wrapper.find('[data-test="confirm"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="confirm-elsewhere"]').text()).toContain(note)
+    expect(wrapper.find('[data-test="cancel"]').exists()).toBe(true)
+    wrapper.unmount()
+  }
 })

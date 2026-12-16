@@ -43,6 +43,7 @@ _STATUS = {
     "browser_secret_gone": 422,
     "browser_secret_config": 409,
     "browser_secret_unavailable": 503,
+    "browser_secret_in_use": 409,
     "unreachable": 409,
     "login_unavailable": 409,
     "inactive": 403,
@@ -186,14 +187,16 @@ async def get_request(
             },
             "defaults": {key: str(value) for key, value in defaults.items()},
             # 浏览器取到的密钥：没有输入框，本人看清来源与去向后点确认或取消。
-            "browser_secret": _browser_view(row) if browser else None,
+            "browser_secret": _browser_view(row, status) if browser else None,
         },
     }
 
 
-def _browser_view(row: CredentialRequest) -> dict[str, Any]:
+def _browser_view(row: CredentialRequest, status: str) -> dict[str, Any]:
     source = (row.deliver or {}).get("source") or {}
     return {
+        # 网页上只有企业微信请求能确认（还要带链接里的一次性口令）；飞书只认卡片按钮。
+        "confirm_on_web": status == "open" and service.confirm_on_web(row),
         "label": source.get("label") or "",
         "length": source.get("length"),
         "origin": source.get("origin") or "",
@@ -213,11 +216,14 @@ async def _decide(
     session: AsyncSession,
     *,
     accept: bool,
+    nonce: str | None = None,
 ) -> dict[str, Any]:
     response.headers.update(mcp_rpc.NO_STORE)
-    decide = service.confirm if accept else service.decline
     try:
-        result = await decide(session, request_id, actor_id=actor.id)
+        if accept:
+            result = await service.confirm(session, request_id, actor_id=actor.id, nonce=nonce)
+        else:
+            result = await service.decline(session, request_id, actor_id=actor.id)
     except CredentialError as exc:
         await session.rollback()
         raise _error(exc) from None
@@ -227,7 +233,16 @@ async def _decide(
         raise ApiError(409, 409, result.message)
     if result.status == "expired":
         raise ApiError(410, 410, result.message)
+    if result.status == "failed":
+        raise ApiError(503, 503, result.message)
     return {"code": 0, "data": {"status": result.status, "message": result.message}}
+
+
+class ConfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # 企业微信私聊链接 #confirm= 后面的一次性口令。
+    nonce: str = Field(default="", max_length=128, repr=False)
 
 
 @router.post(
@@ -237,11 +252,14 @@ async def confirm_request(
     request_id: uuid.UUID,
     request: Request,
     response: Response,
+    body: ConfirmIn | None = None,
     actor: User = Depends(interactive_user),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """浏览器取到的密钥：本人确认提交。"""
-    return await _decide(request, response, request_id, actor, session, accept=True)
+    """浏览器取到的密钥：本人确认提交。只对企业微信请求开放，且要带私聊链接里的一次性口令：
+    agent 操控着本人的浏览器，只凭请求 ID 和登录态不能确认。飞书请求只能在卡片上点确认。"""
+    nonce = body.nonce if body else None
+    return await _decide(request, response, request_id, actor, session, accept=True, nonce=nonce)
 
 
 @router.post("/api/me/credential-requests/{request_id}/cancel", dependencies=[Depends(verify_csrf)])

@@ -80,9 +80,14 @@ async def _submit(
     decision = action.get("decision")
     if decision in ("confirm", "decline"):
         # 浏览器取到的密钥的确认卡：点的是「确认提交」还是「取消」。
-        decide = service.confirm if decision == "confirm" else service.decline
         try:
-            decided = await decide(session, request_id, actor_id=speaker.user_id)
+            if decision == "confirm":
+                # 飞书回调里的点击人由平台给出：卡片按钮是确认的信任锚点。
+                decided = await service.confirm(
+                    session, request_id, actor_id=speaker.user_id, via_card=True
+                )
+            else:
+                decided = await service.decline(session, request_id, actor_id=speaker.user_id)
         except CredentialError as exc:
             return _ERRORS.get(exc.code, exc.code)
         return decided.status

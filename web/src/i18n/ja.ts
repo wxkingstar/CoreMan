@@ -194,6 +194,8 @@ const ja = {
     confirm: "確認して送信",
     cancel: "キャンセル",
     confirmed: "確認しました",
+    confirmOnCard: "Feishu の個人チャットにある確認カードで「確認して送信」を押してください。ここでは確認内容の表示とキャンセルのみできます。",
+    confirmFromLink: "WeCom の個人チャットにあるリンクからこのページを開いて確認してください。ここでは確認内容の表示とキャンセルのみできます。",
     declined: "キャンセルしました",
     closed: {
       submitted: "このフォームは送信済みです。",

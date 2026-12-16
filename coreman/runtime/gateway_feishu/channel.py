@@ -93,6 +93,8 @@ TOASTS: dict[str, dict[str, str]] = {
     "gap_request_submit": {"type": "info", "content": "正在提交申请…"},
     "gap_request_drop": {"type": "info", "content": "好的，不提交"},
     "credential_submit": {"type": "success", "content": "已加密提交"},
+    "credential_confirm": {"type": "success", "content": "已确认，正在提交…"},
+    "credential_decline": {"type": "info", "content": "已取消"},
     "authorize_link": {"type": "info", "content": "正在生成授权链接…"},
     "choice_submit": {"type": "success", "content": "已提交你的选择"},
     "choice_other": {"type": "info", "content": "好的，直接发消息告诉我"},

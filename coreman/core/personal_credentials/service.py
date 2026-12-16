@@ -6,7 +6,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
+import secrets
 import uuid
 from dataclasses import dataclass
 from dataclasses import field as dc_field
@@ -389,16 +392,7 @@ async def _open_browser(
     # 核对投递目标与查看票据都会签发令牌、访问外部服务，中途要提交事务：都放在取锁之前。
     to_deliver = await _deliver_target(session, issuance, bot, user, cap, parsed.deliver)
     try:
-        endpoint = await browser_secret.endpoint(session, cipher, bot.id)
-        subject = await token_subject(session, user)
-        meta = await browser_secret.metadata(
-            session,
-            endpoint,
-            browser_secret.Caller(
-                issuance=issuance, user=user, subject=subject, bot_id=bot.id, task_id=cap.task_id
-            ),
-            secret_id,
-        )
+        endpoint, meta = await _find_ticket(session, cipher, bot, user, issuance, cap, secret_id)
     except SubjectUnavailable:
         raise CredentialError(
             "deliver_refused", "当前用户在业务系统里没有可用的身份，无法以他的身份取出密钥"
@@ -413,9 +407,16 @@ async def _open_browser(
                 else ""
             ),
         ) from None
-    if meta.owner != subject:
+    if meta.owner != await token_subject(session, user):
         raise CredentialError(
             "browser_secret_gone", "这个密钥不是当前对话的本人取到的：只能交给取密的本人确认"
+        )
+    # 票据要是 AI 员工经平台签发的令牌取到的（agent 以 agent: 开头）；本人自己在浏览器里取的不收。
+    # 令牌里不带机器人 ID，取密服务分不出是哪个员工取的，只能核对到「是平台上的 AI 员工」这一层。
+    if not (meta.agent or "").startswith("agent:"):
+        raise CredentialError(
+            "browser_secret_gone",
+            "这张票据不是 AI 员工取到的：只能用你自己在本轮对话里经 secret.capture 取到的票据",
         )
     now = now or utcnow()
     expires_at = min(meta.expires_at, now + policy.REQUEST_TTL)
@@ -435,8 +436,17 @@ async def _open_browser(
     for existing in pending:
         source = (existing.deliver or {}).get("source")
         if isinstance(source, dict) and source.get("browser_secret") == secret_id:
-            # 同一张票据只发一张确认卡；去向不同也不另发，免得一张票据有两个去处。
-            return Opened("already_pending", existing.id, False, True, True)
+            # 同一张票据只发一张确认卡：同一个对话、同一个去向才复用，否则拒绝，
+            # 免得一张票据有两个去处，或别的对话借用这张确认卡续接。
+            if _same_origin(existing, cap) and deliver.same_target(
+                existing.deliver, parsed.deliver
+            ):
+                return Opened("already_pending", existing.id, False, True, True)
+            raise CredentialError(
+                "browser_secret_in_use",
+                "这张票据已经在另一张确认卡上等本人确认（来自别的对话或投到别处），不能再用：\n"
+                "请重新用 secret.capture 取一次",
+            )
     reached = await session.get(UserReached, (bot.id, user.id), populate_existing=True)
     identity = await _identity(session, user.id, bot.platform)
     if reached is None or identity is None:
@@ -449,6 +459,10 @@ async def _open_browser(
             "login_unavailable", "企业微信网页登录未配置，无法发送确认页面，请联系管理员"
         )
     source = meta.stored() | {"system": endpoint.system.key}
+    # 企业微信没有卡片按钮：确认走网页，网页确认要带只在私聊链接里出现的一次性口令。
+    # 只凭请求 ID 不够——agent 操控着本人的浏览器，可能带着本人的网页登录态。
+    nonce = secrets.token_urlsafe(24) if bot.platform == "wecom" else None
+    confirm_gate = {"confirm_nonce": _nonce_hash(nonce)} if nonce else {}
     row = CredentialRequest(
         bot_id=bot.id,
         user_id=user.id,
@@ -471,7 +485,7 @@ async def _open_browser(
         ],
         purpose=parsed.purpose,
         save=False,
-        deliver={**to_deliver, "source": source},
+        deliver={**to_deliver, "source": source, **confirm_gate},
         status="open",
         expires_at=expires_at,
     )
@@ -501,7 +515,7 @@ async def _open_browser(
                 source=source,
                 target=shown,
                 details=details,
-                url=page_url(base_url, row.id),
+                url=page_url(base_url, row.id) + f"#confirm={nonce}",
                 expires=expires,
             )
         }
@@ -526,6 +540,41 @@ async def _open_browser(
             payload={"markdown": cards.BROWSER_GROUP_NOTICE},
         )
     return Opened("form_sent", row.id, False, True, True)
+
+
+async def _find_ticket(
+    session: AsyncSession,
+    cipher: Cipher,
+    bot: Bot,
+    user: User,
+    issuance: Any,
+    cap: Capability,
+    secret_id: str,
+) -> tuple[browser_secret.Endpoint, browser_secret.Metadata]:
+    """配了几个取密接口就逐个问，票据在哪个接口上就用哪个；都查不到按票据不存在处理。"""
+    subject = await token_subject(session, user)
+    caller = browser_secret.Caller(
+        issuance=issuance, user=user, subject=subject, bot_id=bot.id, task_id=cap.task_id
+    )
+    gone: browser_secret.BrowserSecretError | None = None
+    for endpoint in await browser_secret.endpoints(session, cipher, bot.id):
+        try:
+            return endpoint, await browser_secret.metadata(session, endpoint, caller, secret_id)
+        except browser_secret.BrowserSecretError as exc:
+            if exc.code != browser_secret.GONE:
+                raise
+            gone = exc
+    assert gone is not None  # endpoints() 一个都没有时已经抛出
+    raise gone
+
+
+def _nonce_hash(nonce: str) -> str:
+    return hashlib.sha256(nonce.encode()).hexdigest()
+
+
+def confirm_on_web(row: CredentialRequest) -> bool:
+    """网页上能不能点确认：只有带一次性口令发出的企业微信请求可以；飞书只认卡片按钮。"""
+    return bool((row.deliver or {}).get("confirm_nonce"))
 
 
 async def _deliver_target(
@@ -590,7 +639,7 @@ async def origin_limits(
 
 @dataclass(frozen=True)
 class Submitted:
-    status: Literal["saved", "duplicate", "expired", "invalid", "declined"]
+    status: Literal["saved", "duplicate", "expired", "invalid", "declined", "failed"]
     message: str = ""
     keys: tuple[str, ...] = ()
 
@@ -762,13 +811,28 @@ async def confirm(
     request_id: uuid.UUID,
     *,
     actor_id: uuid.UUID,
+    nonce: str | None = None,
+    via_card: bool = False,
     now: datetime | None = None,
 ) -> Submitted:
-    """本人点了「确认提交」：排投递任务，由它以本人身份兑换票据再投递（外部请求不在这个事务里）。"""
+    """本人点了「确认提交」：排投递任务，由它以本人身份兑换票据再投递（外部请求不在这个事务里）。
+
+    `via_card`：飞书卡片按钮的点击（平台回调里带着点击人，agent 伪造不了）。网页确认
+    （`via_card=False`）只对企业微信请求开放，且必须带上私聊链接里的一次性口令，用过即失效。
+    """
     now = now or utcnow()
     row, done = await _browser_row(session, request_id, actor_id, now)
     if done is not None:
         return done
+    if not via_card:
+        expected = (row.deliver or {}).get("confirm_nonce")
+        if not expected:
+            raise CredentialError("forbidden", "请在飞书私聊里的确认卡上点「确认提交」")
+        if not nonce or not hmac.compare_digest(_nonce_hash(nonce), expected):
+            raise CredentialError(
+                "forbidden", "确认口令不对：请从企业微信私聊里的链接打开这个页面再确认"
+            )
+        row.deliver = {k: v for k, v in (row.deliver or {}).items() if k != "confirm_nonce"}
     bot, user = await _owner(session, row.bot_id, row.user_id)
     stored = row.deliver or {}
     target = deliver.label(stored)
@@ -799,9 +863,10 @@ async def confirm(
         },
     )
     if task is None:
-        await _update_card(session, bot, row, cards.failed_card(row.id, "确认没有排上，请重试。"))
-        await _discard_later(session, row)
-        return Submitted("saved", "确认没有排上，请让 AI 员工重新取一次。", tuple(names))
+        message = "确认没有排上，没有提交，浏览器里取到的密钥已作废：请让 AI 员工重新取一次。"
+        await _close(session, row, "cancelled", cards.failed_card(row.id, message))
+        await _say(session, bot, row, "confirm-failed", message)
+        return Submitted("failed", message)
     row.resume_task_id = task.id
     await _update_card(
         session, bot, row, cards.delivering_card(row.id, names, target), tag="delivering"
