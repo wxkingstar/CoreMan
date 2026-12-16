@@ -20,7 +20,8 @@ from coreman.core.systems_catalog.refs import MAX_DEPTH, Refs, local
 # in full (no If-None-Match) and recompiled on the next check. 2: validation schemas for calls.
 # 3: module groups, display names, aliases and module limits. 4: multipart forms with file fields.
 # 5: request bodies that are a whole file (e.g. an image), sent from an upload.
-COMPILER_VERSION = 5
+# 6: `secret_fields`, body fields that only a personal credential form may fill (`x-agent`).
+COMPILER_VERSION = 6
 RISKS = ("read", "write", "destructive", "financial")
 DEFAULT_MODULE = "default"
 GUIDE_MAX = 2000
@@ -606,6 +607,7 @@ def compile_spec(doc: dict[str, Any], *, spec_url: str, base_url: str) -> Compil
         if risk not in RISKS:
             risk = "read" if method in ("get", "head") else "write"
         extra = agent.get("extra_permissions")
+        secret = agent.get("secret_fields")
         compiled_ops[op_id] = {
             "method": method.upper(),
             "path": path,
@@ -617,6 +619,11 @@ def compile_spec(doc: dict[str, Any], *, spec_url: str, base_url: str) -> Compil
             if isinstance(extra, list)
             else [],
             "risk": risk,
+            # Top-level JSON body fields that take a secret: the operation is never called with
+            # arguments from the model, only by a personal credential form's direct delivery.
+            "secret_fields": [f for f in secret if isinstance(f, str) and f]
+            if isinstance(secret, list)
+            else [],
             "hint": clip(agent.get("hint"), HINT_MAX),
             "aliases": aliases(agent.get("aliases")),
             "deprecated": op.get("deprecated") is True,

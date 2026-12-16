@@ -65,6 +65,7 @@ x-agent:
   hint: 金额单位为分；按创建时间倒序返回   # 可选，不超过 500 字
   extra_permissions: [stock:cost:read]       # 可选，见第 5 节
   aliases: [作废单据, void]                  # 可选，最多 10 个，每个不超过 40 字
+  secret_fields: [secret]                    # 可选，接收密码或密钥的请求体顶层字段
 ```
 
 - `risk` 以这里的声明为准，平台不按 HTTP 方法推断。缺省时 GET、HEAD 视为 `read`，其他方法视为 `write`。用 POST 传查询条件的只读操作必须写 `risk: read`。
@@ -74,6 +75,7 @@ x-agent:
 - `hidden: true`：登录与回调、只允许人工会话的操作、内部维护接口。**系统在服务端要求人工会话的操作，必须标记为 hidden。**
 - `hint`：调用时容易出错的地方。全系统通用的约定写在根级 `guide`（第 6 节），不要每个操作重复。
 - `aliases`：这个操作的其他叫法。搜索词与 `operationId` 或某个别名完全相同时，该操作排第一。
+- `secret_fields`：请求体（JSON）里接收密码、密钥、授权码的顶层字段，例如「设置某账号的应用专用密码」。声明后这个操作不能经 `systems_call` 用模型给的参数调用；平台只在用户通过 CoreMan 的个人凭证安全表单填写后，以用户本人身份把值直接填进这个字段提交（直接投递），值不经过对话、不进 AI 的运行环境。这类字段在 schema 里建议同时标 `writeOnly: true`，响应里不要回显它（平台会把回显的值替换掉，但不应依赖）。`destructive`、`financial` 的操作不能直接投递。
 - 只在网页端可用的能力：服务端要求人工会话的，按上面的规则标 `hidden`；仍向机器人开放但需要人确认的，如实标 `destructive` 或 `financial`。不要只在 `guide` 或模块说明里写"仅网页端可用"而让操作照常出现在目录中，平台判断能否调用只看 `hidden` 与 `risk`。
 
 ## 5. 权限 `x-permission`

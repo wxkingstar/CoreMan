@@ -29,8 +29,9 @@ from coreman.core.db.models import (
     PersonalCredential,
     User,
 )
-from coreman.core.personal_credentials import cards, policy, service, store
+from coreman.core.personal_credentials import cards, deliver, policy, service, store
 from coreman.core.personal_credentials.policy import CredentialError
+from coreman.core.systems_catalog import member
 from coreman.core.timeutils import utcnow
 
 router = APIRouter(tags=["personal-credentials"])
@@ -38,6 +39,7 @@ MAX_BODY = 65_536
 _STATUS = {
     "invalid_fields": 422,
     "invalid_values": 422,
+    "deliver_refused": 422,
     "unreachable": 409,
     "login_unavailable": 409,
     "inactive": 403,
@@ -76,6 +78,12 @@ async def create_request(
             cap,
             body,
             base_url=request.app.state.settings.public_base_url,
+            issuance=await member.issuance(
+                request.app.state.cipher,
+                request.app.state.settings_store,
+                external_key=request.app.state.settings.external_jwt_key,
+                providers=request.app.state.settings.business_token_providers,
+            ),
         )
     except CredentialError as exc:
         await session.rollback()
@@ -88,7 +96,8 @@ async def create_request(
             "status": opened.status,
             "request_id": str(opened.request_id),
             "save": opened.save,
-            "message": service.agent_note(cap, opened.save),
+            "deliver": opened.deliver,
+            "message": service.agent_note(cap, opened.save, deliver=opened.deliver),
         },
     }
 
@@ -147,7 +156,15 @@ async def get_request(
             "save": row.save,
             "status": status,
             "expires_at": row.expires_at.isoformat(),
-            "security_note": cards.security_note(name, save=row.save),
+            "security_note": cards.security_note(
+                name,
+                save=row.save,
+                target=deliver.label(row.deliver) if row.deliver is not None else None,
+            ),
+            # 直接投递时一并提交的其余参数（不含密钥），让用户知道填完会做什么。
+            "deliver_details": (
+                deliver.params_text(row.deliver) if row.deliver is not None else None
+            ),
             "choices": {
                 key: [
                     {

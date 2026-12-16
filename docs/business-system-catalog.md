@@ -245,6 +245,13 @@ L0 的操作数是未隐藏的操作总数，不按权限过滤：开场不为�
 - 个人助理无人在场的一轮没有人能点卡：能提交审批的轮次（交回、结论投回、审批结果回合）里，授权允许写的 `write` 不进确认卡，而是暂存完整请求、以所有者为发起人提交审批系统，返回 `pending_approval`，批准后由平台执行（见 `docs/tower-approval.md`「无人在场时的代理写操作」）；执行时用 `prepare` 重跑全部检查，拼出的方法、地址、请求体与批准的不一致或风险不再是 `write` 时不发出（`request_changed`），一致才 `send`，幂等请求头的值取审批单号，审计结局带前缀 `approved_`，结果与确认卡执行的写操作一样截断、不转存。`destructive`、`financial` 在无人在场时仍返回 `owner_turn_required`，不提审批；不能提审批的轮次（子任务、冷启动）写操作一律 `owner_turn_required`。
 - 个人助理所有者在场时经云签名代理的低风险写复用这套确认卡机制（另一批，`kind = cloud_write`，迁移 `0106`），见 `docs/tower-approval.md`「所有者在场时的云服务低风险写」。
 
+### 接收密钥的操作（直接投递）
+
+迁移 `0204`，设计见 `docs/superpowers/specs/2026-12-16-credential-deliver.md`。
+
+- 操作在 `x-agent.secret_fields` 里声明接收密码或密钥的请求体顶层字段（编译器版本 6 起保留在目录里）。`systems_call`、批量、成员本机代理、审批执行等所有经 `proxy.operation` 的路径都拒绝这类操作（`secret_operation`），提示改用个人凭证表单的直接投递；`systems_describe` 标出 `secret_fields`，平台代理的系统里调用方式为 `credential_deliver`（自己持令牌直连的调用方照常给调用模板）。
+- 直接投递：agent 发起个人凭证索取时带 `deliver`（`system`、`operation_id`、`path_params`、`query`、`body`、接收值的 `field`）。发起时就按本人身份核对：系统已授权给这位 AI 员工且由平台代理、本人有操作的权限码、`field` 在 `secret_fields` 里、写操作要求员工的授权允许写入、其余参数符合操作定义且不含任何 `secret_fields` 字段名、发起那一轮允许这个写操作（业务系统任务的 `allowed_writes`、个人助理无人在场）；`destructive`、`financial` 不行。表单列出操作和其余参数。用户提交表单即视为确认这一次调用，不再发确认卡；平台在后台任务里以本人身份调用，投递前核对操作定义与服务器地址仍是用户看到的那个，审计结局带前缀 `delivered_`。响应里值的各种写法在解析与截断之前替换掉，失败时只留状态码与错误码、错误信息；投递任务失联由巡检按结果未知或没有提交收尾。
+
 ### 批量写操作
 
 同一个写操作要做很多项时（例如按表格批量改价），模型用 `batch` 一次提交整批，平台拆开逐项执行（迁移 `0112`，设计见 `docs/superpowers/specs/2026-11-16-proxy-batch-writes.md`）。

@@ -9,6 +9,8 @@ export interface CredentialChoice { id: string; label: string; env_key: string; 
 export interface CredentialRequest {
   id: string; bot_name: string; platform: string; purpose: string; fields: CredentialField[]; save: boolean
   status: 'open' | 'submitted' | 'expired' | 'cancelled'; expires_at: string; security_note: string
+  /** 直接投递给业务系统时一并提交的操作与其余参数（不含密钥）；普通索取为 null。 */
+  deliver_details?: string | null
   /** 按变量名列出可选的已有凭证；一次性交付与已关闭的表单为空。 */
   choices?: Record<string, CredentialChoice[]>
   /** 默认选中的已有凭证（只有一条同名候选时）。 */

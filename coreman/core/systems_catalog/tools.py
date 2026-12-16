@@ -714,6 +714,18 @@ def _denied_item(
 def call_template(
     ctx: Context, system: BusinessSystem, op: dict[str, Any], url: str
 ) -> dict[str, Any]:
+    secret = bool(op.get("secret_fields"))
+    if secret and system.token_delivery == "proxy" and not ctx.direct(system) and not ctx.own_agent:
+        # 平台代理的系统里收密钥的操作：值只能由用户在个人凭证表单里填写、平台直接投递，
+        # 模型不经手。自己持令牌直连的调用方没有这条路，照常给调用模板。
+        fields = "、".join(op["secret_fields"])
+        return {
+            "mode": "credential_deliver",
+            "tool": None,
+            "allowed": False,
+            "secret_fields": list(op["secret_fields"]),
+            "message": proxy.SECRET_MESSAGE.format(fields=fields),
+        }
     if ctx.own_agent and not ctx.direct(system):
         denied = proxy.policy_error(ctx, system, op)
         multipart = proxy.takes_files(op) if "validate" in op else False
@@ -723,6 +735,8 @@ def call_template(
         )
         if denied is not None:
             message += proxy.DENIALS[denied]
+        elif secret:
+            message += "这个操作接收密码或密钥，成员本机调用不支持，请到业务系统里操作。"
         elif multipart:
             message += "这个操作要上传文件，成员本机调用不支持，请到业务系统里操作。"
         elif op["risk"] in proxy.CONFIRMED_RISKS:
@@ -733,7 +747,7 @@ def call_template(
         return {
             "mode": "proxy",
             "tool": "systems_call",
-            "allowed": denied is None and not multipart,
+            "allowed": denied is None and not multipart and not secret,
             "message": message,
         }
     if system.token_delivery == "proxy" and not ctx.direct(system):
@@ -920,6 +934,7 @@ async def describe(
         "summary": op.get("summary") or "",
         "description": op.get("description") or "",
         "extra_permissions": op.get("extra_permissions") or [],
+        **({"secret_fields": op["secret_fields"]} if op.get("secret_fields") else {}),
         "hint": op.get("hint") or "",
         "deprecated": bool(op.get("deprecated")),
         "parameters": [dict(p) for p in detail.get("parameters") or []],

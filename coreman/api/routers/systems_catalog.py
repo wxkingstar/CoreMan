@@ -44,6 +44,7 @@ from coreman.core.db.models.oauth import OAuthGrant
 from coreman.core.oauth import server as oauth
 from coreman.core.systems_catalog import (
     context,
+    member,
     member_writes,
     policy,
     service,
@@ -70,9 +71,9 @@ LINT_SHOWN = 20
 
 async def issuance(request: Request) -> service.Issuance:
     state = request.app.state
-    return service.Issuance(
-        cipher=state.cipher,
-        issuer=str(await state.settings_store.get("jwt_issuer", default="coreman")),
+    return await member.issuance(
+        state.cipher,
+        state.settings_store,
         external_key=state.settings.external_jwt_key,
         providers=state.settings.business_token_providers,
     )

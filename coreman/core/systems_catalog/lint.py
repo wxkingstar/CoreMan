@@ -418,6 +418,10 @@ class _Linter:
             "extra_permissions": lambda v: (
                 isinstance(v, list) and all(_non_empty_string(p) for p in v)
             ),
+            # Top-level JSON body fields that take a secret (filled only by a credential form).
+            "secret_fields": lambda v: (
+                isinstance(v, list) and bool(v) and all(_non_empty_string(p) for p in v)
+            ),
         }
         for key, value in agent.items():
             check = valid.get(key)
