@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -84,6 +85,14 @@ WHY_MAX = 40
 # 逐条作答（ask_human 的 items）每条问题、每个选项的字数。
 ITEM_QUESTION_MAX = 80
 ITEM_OPTION_MAX = 40
+# 替他定了的事（ask_human 的 settled）：每条定成什么、依据什么的字数。
+SETTLED_DECISION_MAX = 40
+SETTLED_BASIS_MAX = 80
+# settled 在卡上也是一条：默认点「同意」，不同意的在备注里写怎么定。
+SETTLED_AGREE = "同意这样定"
+SETTLED_DISAGREE = "不同意，备注里写怎么定"
+# context 里这样写，等于替他定了又不让他改（T-4927：报告里 7 题只在背景里写「不用你选」）。
+DECIDED_FOR_HIM = re.compile(r"(不用|无需|不需要)你再?(选|定|确认)|(不用|无需)再?选|不问你")
 # 提问卡上显示的背景：太长的截断，全文在任务页。
 CONTEXT_SHOWN = 300
 LINE_MAX = 80
@@ -261,6 +270,12 @@ DESCRIPTIONS = {
         f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
         "选项原文），不填 options：他在卡片或网页上逐条点选、写备注，一起提交，没改的按推荐；"
         "交回你的是逐条结果。不要把编号的问题塞进 context 让他按编号写。"
+        f"你替他定了、但他该知道并能改的事（报告里的待定问题、他说过要自己确认的）放进 settled"
+        f"（每条 question ≤{ITEM_QUESTION_MAX} 字、decision 定成什么 ≤{SETTLED_DECISION_MAX} 字、"
+        f"basis 依据 ≤{SETTLED_BASIS_MAX} 字），卡上逐条显示，默认「{SETTLED_AGREE}」，"
+        "他不同意就改选并写备注；items 加 settled 合计最多 "
+        f"{ITEMS_MAX} 条，有 settled 时 items 可以只有一条或不填。"
+        "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
@@ -502,6 +517,16 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "recommended": _STR,
                     },
                     "required": ["question", "options"],
+                    "additionalProperties": False,
+                },
+            },
+            "settled": {
+                "type": "array",
+                "maxItems": ITEMS_MAX,
+                "items": {
+                    "type": "object",
+                    "properties": {"question": _STR, "decision": _STR, "basis": _STR},
+                    "required": ["question", "decision", "basis"],
                     "additionalProperties": False,
                 },
             },
@@ -979,12 +1004,14 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
     return int(await session.scalar(query) or 0)
 
 
-def _items(raw: Any) -> list[dict[str, Any]]:
-    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选）。"""
+def _items(raw: Any, minimum: int = 2) -> list[dict[str, Any]]:
+    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选）。
+
+    同一张卡还有 settled 时，items 可以只有一条（`minimum` 为 1）。"""
     if raw is None:
         return []
-    if not isinstance(raw, list) or not 2 <= len(raw) <= ITEMS_MAX:
-        raise Invalid(f"items 要 2～{ITEMS_MAX} 条（只有一条就用 question 和 options）")
+    if not isinstance(raw, list) or not minimum <= len(raw) <= ITEMS_MAX:
+        raise Invalid(f"items 要 {minimum}～{ITEMS_MAX} 条（只有一条就用 question 和 options）")
     out: list[dict[str, Any]] = []
     for n, item in enumerate(raw, start=1):
         if not isinstance(item, dict):
@@ -1013,6 +1040,46 @@ def _items(raw: Any) -> list[dict[str, Any]]:
     return out
 
 
+def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
+    """ask_human 的 settled：替他定了的事，每条 question、decision（定成什么）、basis（依据）。
+
+    卡上和 items 一样逐条显示，问题后面写明定成什么、依据什么，默认点「同意这样定」，
+    不同意的改选并在备注里写怎么定；交回的逐条结果里看得出哪条他没同意。编号接在 items 后面。"""
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not 1 <= len(raw) <= ITEMS_MAX:
+        raise Invalid(f"settled 要 1～{ITEMS_MAX} 条")
+    out: list[dict[str, Any]] = []
+    for n, item in enumerate(raw, start=1):
+        if not isinstance(item, dict):
+            raise Invalid(f"settled 第 {n} 条要是对象")
+        fields = {}
+        for field, limit, label in (
+            ("question", ITEM_QUESTION_MAX, "question"),
+            ("decision", SETTLED_DECISION_MAX, "decision（定成什么）"),
+            ("basis", SETTLED_BASIS_MAX, "basis（依据）"),
+        ):
+            text = " ".join(str(item.get(field) or "").split())
+            if not text or len(text) > limit:
+                raise Invalid(f"settled 第 {n} 条的 {label} 要 1～{limit} 字")
+            fields[field] = text
+        out.append(
+            {
+                "key": f"q{start + n - 1}",
+                "question": (
+                    f"{fields['question']}——已按「{fields['decision']}」定，依据：{fields['basis']}"
+                ),
+                "options": [
+                    {"key": "a", "label": SETTLED_AGREE},
+                    {"key": "b", "label": SETTLED_DISAGREE},
+                ],
+                "recommended": "a",
+                "settled": True,
+            }
+        )
+    return out
+
+
 async def ask_human(
     session: AsyncSession,
     row: WorkTask,
@@ -1037,7 +1104,17 @@ async def ask_human(
         merge = await merge_review.facts(merge_links) if merge_links else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
-    items = _items(args.get("items"))
+    if not (merge or release) and (phrase := DECIDED_FOR_HIM.search(context)):
+        raise Invalid(
+            f"context 里写了「{phrase.group(0)}」：替他定了的事要让他看得到、改得了，"
+            "放进 settled 逐条写（问题、定成什么、依据），卡上他能逐条点同意或改；"
+            "他自己已经答过的，写「你已答复」并附他的原话，不要写成不用他选。"
+        )
+    settled_raw = args.get("settled")
+    items = _items(args.get("items"), minimum=1 if settled_raw else 2)
+    items += _settled(settled_raw, start=len(items) + 1)
+    if len(items) > ITEMS_MAX:
+        raise Invalid(f"items 加 settled 合计最多 {ITEMS_MAX} 条，多的分成两张卡问")
     if items and (merge or release or args.get("options")):
         raise Invalid("items 不能和 options、合并卡、发布卡一起用：有 items 时按条给选项")
     raw_options = [] if merge or release else args.get("options") or []

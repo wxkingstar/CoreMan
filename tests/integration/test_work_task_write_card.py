@@ -53,3 +53,24 @@ async def test_a_failed_turn_does_not_wait_on_its_dropped_writes(db_session):
     await _settle(db_session, row, bot, turn, "连接出错", status="error")
     row = await _fresh(db_session, row)
     assert not (row.waiting_on or {}).get("write_card")
+
+
+async def test_the_wait_says_where_the_card_went(db_session):
+    """子任务没有自己的群：卡私聊发给他。等待说明写明在私聊里，调度员照着告诉他去哪点（T-5131）。"""
+    bot, row, _, alice, _, _ = await _started(db_session)
+    turn = await _turn(db_session, row)
+    db_session.add(
+        InteractionState(
+            bot_id=bot.id,
+            kind=confirm.KIND,
+            scope_key=str(turn.id),
+            status="open",
+            state={"user_id": str(alice.id), "count": 1, "chat_type": "single"},
+        )
+    )
+    await db_session.flush()
+    assert await confirm.awaiting_where(db_session, turn.id) == "single"
+    await _settle(db_session, row, bot, turn, f"{row.code} 完成：已改好", status="success")
+    row = await _fresh(db_session, row)
+    assert "私聊里，不在群里" in row.waiting_on["human_text"]
+    assert bot.name in row.waiting_on["human_text"]

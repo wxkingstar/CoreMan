@@ -252,9 +252,8 @@ async def work_origin(
     return reached.platform_chat_id, "single"
 
 
-async def awaiting(session: AsyncSession, task_id: int) -> uuid.UUID | None:
-    """Who must confirm the writes this turn staged and has not sent yet (single writes or a
-    batch), or None when it staged none."""
+async def _unsent(session: AsyncSession, task_id: int) -> InteractionState | None:
+    """The writes this turn staged and has not sent yet (single writes or a batch)."""
     state = await session.scalar(
         select(InteractionState)
         .where(
@@ -264,7 +263,21 @@ async def awaiting(session: AsyncSession, task_id: int) -> uuid.UUID | None:
         )
         .limit(1)
     )
-    if state is None or state.state.get("sent"):
+    return None if state is None or state.state.get("sent") else state
+
+
+async def awaiting_where(session: AsyncSession, task_id: int) -> str:
+    """Where the card for this turn's unsent writes will go: `group` (the chat the turn replied
+    in) or `single` (the person's private chat with the bot); empty when it staged none."""
+    state = await _unsent(session, task_id)
+    return str(state.state.get("chat_type") or "") if state is not None else ""
+
+
+async def awaiting(session: AsyncSession, task_id: int) -> uuid.UUID | None:
+    """Who must confirm the writes this turn staged and has not sent yet (single writes or a
+    batch), or None when it staged none."""
+    state = await _unsent(session, task_id)
+    if state is None:
         return None
     try:
         return uuid.UUID(str(state.state.get("user_id")))
