@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import os
 import re
 import tempfile
+import threading
 import uuid
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
-from contextlib import closing
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -49,6 +50,17 @@ def _oss_process(value: str) -> Callable[..., None]:
     return add
 
 
+# 本进程共用的 SDK 客户端，按（进程，配置）各建一个。每次操作都新建 Session 和客户端的话，
+# 每次都要重新解析 S3 服务模型（几 MB 的字典），而且多在工作线程里分配：glibc 不把这些内存
+# 还给系统，接口进程的常驻内存随上传、下载、缩略图的次数一路上涨直到被 OOM 杀掉。客户端是
+# 线程安全的，但建好之后再注册事件不是，所以缩略图的图片处理参数用单独一个客户端。
+# 按进程区分：客户端的连接不能跨进程共用。
+_CLIENTS: dict[tuple[int, str], Any] = {}
+_CLIENTS_LOCK = threading.Lock()
+# 默认线程池最多 32 个线程，可能同时用同一个客户端；连接池小于它时多出来的连接用完即丢。
+MAX_POOL_CONNECTIONS = 32
+
+
 class S3ObjectStore(LocalObjectStore):
     def __init__(self, cfg: Settings):
         super().__init__(cfg.object_storage_root, cfg.master_key_bytes, cfg.public_base_url)
@@ -84,6 +96,30 @@ class S3ObjectStore(LocalObjectStore):
         self._cursor: str | None = None
 
     def client(self) -> Any:
+        """本进程共用的客户端：线程安全，调用方不要关闭它，也不要再往上注册事件。"""
+        return self._shared(None)
+
+    def _shared(self, process: str | None) -> Any:
+        assert self.cfg.s3_access_key and self.cfg.s3_secret_key
+        settings = [
+            self.cfg.s3_endpoint,
+            self.cfg.s3_region,
+            self.cfg.s3_addressing,
+            self.cfg.s3_access_key.get_secret_value(),
+            self.cfg.s3_secret_key.get_secret_value(),
+            self.cfg.s3_session_token.get_secret_value() if self.cfg.s3_session_token else None,
+            process,
+        ]
+        key = (os.getpid(), hashlib.sha256(json.dumps(settings).encode()).hexdigest())
+        client = _CLIENTS.get(key)
+        if client is None:
+            with _CLIENTS_LOCK:
+                client = _CLIENTS.get(key)
+                if client is None:
+                    client = _CLIENTS[key] = self._build(process)
+        return client
+
+    def _build(self, process: str | None) -> Any:
         # 使用独立 SDK session，显式凭据，不尝试机器元数据凭据链；不继承代理。
         assert self.cfg.s3_access_key and self.cfg.s3_secret_key
         client = boto3.session.Session().client(
@@ -104,10 +140,13 @@ class S3ObjectStore(LocalObjectStore):
                 read_timeout=30,
                 retries={"total_max_attempts": 2, "mode": "standard"},
                 proxies={},
+                max_pool_connections=MAX_POOL_CONNECTIONS,
                 s3={"addressing_style": self.cfg.s3_addressing},
             ),
         )
         client.meta.events.register("before-sign.s3.DeleteObjects", _content_md5)
+        if process is not None:
+            client.meta.events.register("before-sign.s3.GetObject", _oss_process(process))
         return client
 
     def object_key(self, row: StoredObject) -> str:
@@ -139,19 +178,19 @@ class S3ObjectStore(LocalObjectStore):
             await disk_io(partial(output.seek, 0))
 
             def upload() -> dict[str, Any]:
-                with closing(self.client()) as client:
-                    result: dict[str, Any] = client.put_object(
-                        Bucket=self.bucket,
-                        Key=self.prefix + identity.hex,
-                        Body=output,
-                        ContentLength=size,
-                        ContentMD5=base64.b64encode(md5.digest()).decode(),
-                        ContentType="application/octet-stream",
-                        # 元数据键会成为签名里的 x-amz-meta-* 请求头；阿里云 OSS 丢弃带下划线
-                        # 的请求头，签名对不上（SignatureDoesNotMatch），所以只用连字符。
-                        Metadata={"coreman-expires-at": str(int(now.timestamp()) + LINK_TTL)},
-                    )
-                    return result
+                client = self.client()
+                result: dict[str, Any] = client.put_object(
+                    Bucket=self.bucket,
+                    Key=self.prefix + identity.hex,
+                    Body=output,
+                    ContentLength=size,
+                    ContentMD5=base64.b64encode(md5.digest()).decode(),
+                    ContentType="application/octet-stream",
+                    # 元数据键会成为签名里的 x-amz-meta-* 请求头；阿里云 OSS 丢弃带下划线
+                    # 的请求头，签名对不上（SignatureDoesNotMatch），所以只用连字符。
+                    Metadata={"coreman-expires-at": str(int(now.timestamp()) + LINK_TTL)},
+                )
+                return result
 
             result = await disk_io(upload)
         safe_name = (
@@ -180,8 +219,7 @@ class S3ObjectStore(LocalObjectStore):
         key = self.object_key(row)
         if row.size > THUMBNAIL_SOURCE_MAX:
             raise ValueError("image too large for thumbnail")
-        client = self.client()
-        client.meta.events.register("before-sign.s3.GetObject", _oss_process(THUMBNAIL_PROCESS))
+        client = self._shared(THUMBNAIL_PROCESS)
         body = None
         try:
             args = {"Bucket": self.bucket, "Key": key}
@@ -196,7 +234,6 @@ class S3ObjectStore(LocalObjectStore):
         finally:
             if body is not None:
                 await disk_io(body.close)
-            await disk_io(client.close)
 
     async def read(self, row: StoredObject) -> AsyncGenerator[bytes, None]:
         key = self.object_key(row)
@@ -221,7 +258,6 @@ class S3ObjectStore(LocalObjectStore):
         finally:
             if body is not None:
                 await disk_io(body.close)
-            await disk_io(client.close)
 
     async def cleanup(self, session: AsyncSession, now: datetime) -> int:
         rows = list(
@@ -252,11 +288,11 @@ class S3ObjectStore(LocalObjectStore):
         if objects:
 
             def remove() -> dict[str, Any]:
-                with closing(self.client()) as client:
-                    result: dict[str, Any] = client.delete_objects(
-                        Bucket=self.bucket, Delete={"Objects": objects, "Quiet": False}
-                    )
-                    return result
+                client = self.client()
+                result: dict[str, Any] = client.delete_objects(
+                    Bucket=self.bucket, Delete={"Objects": objects, "Quiet": False}
+                )
+                return result
 
             result = await disk_io(remove)
             if result.get("Errors"):
@@ -270,14 +306,14 @@ class S3ObjectStore(LocalObjectStore):
 
         # 一轮仅扫一页；游标跨轮推进，避免长期只检查前 1000 个对象。
         def listing() -> dict[str, Any]:
-            with closing(self.client()) as client:
-                result: dict[str, Any] = client.list_objects_v2(
-                    Bucket=self.bucket,
-                    Prefix=self.prefix,
-                    MaxKeys=1000,
-                    **({"ContinuationToken": self._cursor} if self._cursor else {}),
-                )
-                return result
+            client = self.client()
+            result: dict[str, Any] = client.list_objects_v2(
+                Bucket=self.bucket,
+                Prefix=self.prefix,
+                MaxKeys=1000,
+                **({"ContinuationToken": self._cursor} if self._cursor else {}),
+            )
+            return result
 
         page = await disk_io(listing)
         self._cursor = page.get("NextContinuationToken")
@@ -308,11 +344,11 @@ class S3ObjectStore(LocalObjectStore):
         if orphan_keys:
 
             def remove_orphans() -> dict[str, Any]:
-                with closing(self.client()) as client:
-                    result: dict[str, Any] = client.delete_objects(
-                        Bucket=self.bucket, Delete={"Objects": orphan_keys, "Quiet": False}
-                    )
-                    return result
+                client = self.client()
+                result: dict[str, Any] = client.delete_objects(
+                    Bucket=self.bucket, Delete={"Objects": orphan_keys, "Quiet": False}
+                )
+                return result
 
             removed = await disk_io(remove_orphans)
             if removed.get("Errors"):
