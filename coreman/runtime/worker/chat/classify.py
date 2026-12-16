@@ -12,6 +12,7 @@ from coreman.core.chat.rate_limit import (
     ends_with_rate_limit,
     is_rate_limited,
 )
+from coreman.core.db import outage
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import (
     IncompleteResultError,
@@ -138,6 +139,15 @@ class ClassifyStage(ChatStageBase):
                 "run_interrupted",
                 error_message,
                 final_text,
+            )
+        if out.error is not None and outage.unavailable(out.error):
+            # 平台的库连不上超过了等待上限：不是运行时的问题，别让用户去查节点。
+            return Verdict(
+                "error",
+                "failed",
+                outage.ERROR_CODE,
+                f"{type(out.error).__name__}: {out.error}",
+                msg("task_db_unavailable", locale, task_id=ctx.task.id),
             )
         if out.error is not None:
             name = type(out.error).__name__

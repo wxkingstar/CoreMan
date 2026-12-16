@@ -786,6 +786,28 @@ async def test_poll_whose_commit_fails_counts_as_zero(
     assert counts["bot_collaborations"] == 0 and counts["approval_resumes"] == 1
 
 
+@pytest.mark.parametrize("held_for", [None, 0])
+async def test_lost_tasks_wait_a_full_timeout_after_taking_over(
+    db_engine: AsyncEngine,
+    runtime_settings: None,
+    monkeypatch: pytest.MonkeyPatch,
+    held_for: int | None,
+) -> None:
+    """刚拿到看护权（库重启后锁连接断过）先不判失联：worker 的心跳那段时间同样写不进库，
+    等满一个判定周期、给它们补上心跳的机会再收。"""
+    reaped: list[datetime] = []
+
+    async def reap(session: AsyncSession, now: datetime, **kwargs: object) -> int:
+        reaped.append(now)
+        return 0
+
+    monkeypatch.setattr(reaper, "reap_lost_tasks", reap)
+    if held_for is not None:
+        monkeypatch.setattr(reaper, "TASK_TIMEOUT_SECONDS", held_for)
+    await _one_round(monkeypatch)
+    assert bool(reaped) == (held_for is not None)
+
+
 async def test_one_failing_job_does_not_skip_the_rest_of_the_tick(
     db_engine: AsyncEngine,
     monkeypatch,  # type: ignore[no-untyped-def]

@@ -48,7 +48,7 @@ async def test_control_lease_loss_is_logged_once_with_last_poll_error(daemon, mo
     daemon.note_poll_failure("ConnectTimeout")
     clock.now = 12.0
     daemon.note_poll_failure("ReadTimeout")
-    daemon.control_deadline = 40
+    daemon.control_ok_at, daemon.control_deadline = 0.0, 40
     clock.now = 45.0
     daemon.tasks["one"] = asyncio.create_task(asyncio.sleep(60))
     watcher = asyncio.create_task(daemon.watch_control_lease())
@@ -65,6 +65,73 @@ async def test_control_lease_loss_is_logged_once_with_last_poll_error(daemon, mo
         "Control lease lost: no successful poll for 45s (last error: ReadTimeout); "
         "cancelling 1 running request(s)"
     ]
+
+
+@pytest.mark.parametrize(
+    "silence,database_outage,cancelled",
+    [(45, False, True), (45, True, False), (115, True, False), (125, True, True)],
+)
+async def test_database_outage_holds_the_control_lease_longer(
+    daemon, monkeypatch, silence, database_outage, cancelled
+):
+    """平台回「库暂时不可用」的 503：在跑的调用从上次轮询成功起保留到 CONTROL_DB_OUTAGE_SECONDS，
+    平台那边的消费者同样在等库恢复；别的失败照旧 CONTROL_LEASE_SECONDS 就取消。"""
+    import runtime_daemon.daemon as module
+
+    daemon.control_ok_at, daemon.control_deadline = 0.0, module.CONTROL_LEASE_SECONDS
+    if database_outage:
+        daemon.hold_control_lease()
+    monkeypatch.setattr(module, "time", SimpleNamespace(monotonic=lambda: silence))
+    active = asyncio.create_task(asyncio.sleep(60))
+    daemon.tasks["one"] = active
+    watcher = asyncio.create_task(daemon.watch_control_lease())
+    try:
+        await asyncio.sleep(0.03)
+        assert active.cancelled() == cancelled
+    finally:
+        daemon.stopping.set()
+        watcher.cancel()
+        active.cancel()
+        await asyncio.gather(watcher, active, return_exceptions=True)
+
+
+def test_only_the_marked_503_counts_as_a_database_outage():
+    import runtime_daemon.daemon as module
+    from coreman.core.db import outage
+
+    # 节点不依赖平台的包，标记头各写一份：两边必须一致。
+    assert (module.UNAVAILABLE_HEADER, "database") == (
+        outage.UNAVAILABLE_HEADER,
+        outage.UNAVAILABLE_VALUE,
+    )
+    marked = {outage.UNAVAILABLE_HEADER: outage.UNAVAILABLE_VALUE}
+    assert module.database_unavailable(httpx.Response(503, headers=marked))
+    assert not module.database_unavailable(httpx.Response(503))
+    assert not module.database_unavailable(httpx.Response(500, headers=marked))
+
+
+@pytest.mark.parametrize("marked,delay", [(True, 2.0), (False, 10.0)])
+async def test_heartbeat_is_retried_soon_during_a_database_outage(daemon, marked, delay):
+    """库恢复后心跳尽快补上：平台按心跳判节点在不在线。"""
+    import runtime_daemon.daemon as module
+
+    headers = {module.UNAVAILABLE_HEADER: "database"} if marked else {}
+    response = httpx.Response(503, headers=headers, request=httpx.Request("POST", "http://x"))
+    pauses = []
+
+    async def api(path, body, *, retry=False, budget=None):
+        raise httpx.HTTPStatusError("unavailable", request=response.request, response=response)
+
+    async def pause(seconds):
+        pauses.append(seconds)
+        daemon.stopping.set()
+
+    async def refresh_live(force=False):
+        return None
+
+    daemon.api, daemon.pause, daemon.refresh_live = api, pause, refresh_live
+    await daemon.heartbeat_loop()
+    assert pauses == [delay]
 
 
 async def test_frame_retry_deadline_includes_inflight_request(daemon, monkeypatch):

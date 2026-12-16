@@ -279,6 +279,20 @@ def test_unavailable_node_is_named_instead_of_retry_later(
     assert verdict.error_code in wakeups.TRANSIENT_CODES
 
 
+@pytest.mark.parametrize("locale", ["zh", "ja"])
+def test_database_outage_is_not_blamed_on_the_runtime(locale: str) -> None:
+    """读流时库连不上超过了等待上限：记成库不可用，给用户的说明不让人去查运行时。"""
+    from sqlalchemy.exc import DBAPIError
+
+    error = DBAPIError("SELECT 1", None, ConnectionResetError(), connection_invalidated=True)
+    pre = NS(writer=NS(pending_text="写了一半"), session_url="http://fake/s", relay_label="test")
+    ctx = NS(locale=locale, redact=lambda text: text, task=NS(id=42))
+    verdict = ChatTaskHandler()._classify(ctx, pre, Outcome(error=error, text_events=3))
+    assert verdict.error_code == "database_unavailable" and verdict.task_status == "failed"
+    assert verdict.final_text == msg("task_db_unavailable", locale, task_id=42)
+    assert verdict.final_text != msg("relay_error", locale, relay="test")
+
+
 @pytest.mark.parametrize("offset", [0, 10, 500])
 async def test_takeover_error_keeps_full_reason(offset):
     pusher = BackgroundPusher(

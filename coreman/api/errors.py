@@ -14,6 +14,7 @@ from sqlalchemy.orm.exc import StaleDataError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from coreman.api import request_id
+from coreman.core.db import outage
 from coreman.core.errors import VERSION_CONFLICT as VERSION_CONFLICT
 from coreman.core.errors import ApiError as ApiError
 from coreman.core.errors import forbidden as forbidden
@@ -80,11 +81,23 @@ def install_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def _unhandled(_: Request, exc: Exception) -> JSONResponse:
-        log.exception("unhandled_error", error=f"{type(exc).__name__}: {exc}")
         # 这个应答由最外层的错误中间件发出，不经过请求标识中间件，标识头在这里补上。
         current = request_id.current()
+        headers = {request_id.HEADER: current} if current else {}
+        if outage.unavailable(exc):
+            # 库短暂不可用（重启、切换）：回 503 让调用方稍后重试；运行时节点认标记头，
+            # 据此重发响应帧、不因为轮询失败取消在跑的调用。只记类型，不打调用栈。
+            log.warning("database_unavailable", error=type(exc).__name__)
+            headers[outage.UNAVAILABLE_HEADER] = outage.UNAVAILABLE_VALUE
+            headers["Retry-After"] = str(outage.RETRY_AFTER_SECONDS)
+            return JSONResponse(
+                status_code=503,
+                content=_payload(503, "数据库暂时不可用，请稍后重试"),
+                headers=headers,
+            )
+        log.exception("unhandled_error", error=f"{type(exc).__name__}: {exc}")
         return JSONResponse(
             status_code=500,
             content=_payload(500, "服务内部错误"),
-            headers={request_id.HEADER: current} if current else None,
+            headers=headers or None,
         )

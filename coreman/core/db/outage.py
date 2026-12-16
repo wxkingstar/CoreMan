@@ -1,0 +1,111 @@
+"""数据库短暂不可用（重启、主备切换、网络抖动）时的判别与等待。
+
+设计目标：库连续不可用不超过 `DESIGN_SECONDS`，已经在读流的对话回合照常做完。为此 worker 在
+读流与读流期间的写库处等库恢复，最多 `WAIT_SECONDS`；节点发帧重试、消费者租约、控制租约、
+看护的失联判定都按这个时限往后放（各自的常量旁有说明）。超过时限的照常失败，并记上
+`ERROR_CODE`。
+
+只有「整个事务可以重跑」的操作才能交给 `retry`：一个短事务、写的是全量快照或带去重键。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable
+from types import TracebackType
+
+import asyncpg
+from sqlalchemy import exc as sa_exc
+
+from coreman.core.logging import get_logger
+
+log = get_logger(__name__)
+
+# 库连续不可用这么久以内，在途的对话回合不受影响。
+DESIGN_SECONDS = 60
+# worker 每一处等库恢复的上限：设计目标加上心跳、续期、退避的间隔。
+WAIT_SECONDS = 90.0
+# 记一个任务失败（终态、对话记录、给用户的说明）最多等这么久；这期间任务仍在本进程里心跳，
+# 不会被看护当成失联收走。
+FAIL_RECORD_SECONDS = 300.0
+ERROR_CODE = "database_unavailable"
+# 接口因库不可用回 503 时带的标记头：节点据此知道平台在、只是库暂时不可用（见 runtime_daemon）。
+UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
+UNAVAILABLE_VALUE = "database"
+RETRY_AFTER_SECONDS = 1
+_FIRST_DELAY, _MAX_DELAY = 0.5, 2.0
+
+# 服务端报的连接类错误：08 类连接异常、57P01/57P02 管理员或崩溃关机、57P03 正在启停、
+# 53300 连接数满（重启后所有进程同时重连时常见）。
+_SERVER_ERRORS = (
+    asyncpg.PostgresConnectionError,
+    asyncpg.AdminShutdownError,
+    asyncpg.CrashShutdownError,
+    asyncpg.CannotConnectNowError,
+    asyncpg.TooManyConnectionsError,
+)
+_DRIVER_DIRS = ("/asyncpg/", "/sqlalchemy/")
+
+
+def unavailable(exc: BaseException) -> bool:
+    """这个异常（或它的成因链上的某一环）是不是「库暂时连不上」。
+
+    沿 `orig`（SQLAlchemy 包装的驱动异常）与 `__cause__`（`raise ... from`）往下找。`OSError` 与
+    `TimeoutError`（建连被拒、建连或语句超时）只认从驱动里抛出来的，别处的网络错误不算。
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if _connection_error(current):
+            return True
+        current = getattr(current, "orig", None) or current.__cause__
+    return False
+
+
+def _connection_error(exc: BaseException) -> bool:
+    if isinstance(exc, sa_exc.DBAPIError) and exc.connection_invalidated:
+        return True
+    if isinstance(exc, (sa_exc.DisconnectionError, sa_exc.TimeoutError, *_SERVER_ERRORS)):
+        # sa_exc.TimeoutError 是连接池借不到连接（都卡在建连上）。
+        return True
+    if isinstance(exc, asyncpg.InterfaceError) and "connection is closed" in str(exc):
+        return True
+    return isinstance(exc, OSError | TimeoutError) and _raised_in_driver(exc.__traceback__)
+
+
+def _raised_in_driver(tb: TracebackType | None) -> bool:
+    while tb is not None:
+        if any(part in tb.tb_frame.f_code.co_filename for part in _DRIVER_DIRS):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+async def retry[T](op: Callable[[], Awaitable[T]], *, what: str, wait: float = WAIT_SECONDS) -> T:
+    """跑 `op`；库暂时连不上时退避重跑，直到成功或从第一次失败起过了 `wait` 秒（再抛出）。
+
+    `op` 每次都要自己开会话、自己提交，失败时整个事务回滚，重跑才安全。别的异常原样抛出。
+    """
+    started: float | None = None
+    delay = _FIRST_DELAY
+    while True:
+        try:
+            result = await op()
+        except Exception as exc:
+            if not unavailable(exc):
+                raise
+            now = time.monotonic()
+            if started is None:
+                started = now
+                log.warning("db_unavailable_waiting", what=what, error=type(exc).__name__)
+            if now - started >= wait:
+                log.warning("db_unavailable_gave_up", what=what, waited=round(now - started, 1))
+                raise
+            await asyncio.sleep(min(delay, wait - (now - started)))
+            delay = min(delay * 2, _MAX_DELAY)
+            continue
+        if started is not None:
+            log.info("db_available_again", what=what, waited=round(time.monotonic() - started, 1))
+        return result

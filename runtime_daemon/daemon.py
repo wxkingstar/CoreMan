@@ -128,7 +128,16 @@ DRIVER_CAPABILITIES = {
     ),
 }
 CONTROL_LEASE_SECONDS = 40.0
-FRAME_RETRY_SECONDS = 25.0
+# Long enough to outlast a brief platform database outage: the platform waits up to 90 s for its
+# database before giving up on a call (coreman.core.db.outage.WAIT_SECONDS).
+FRAME_RETRY_SECONDS = 90.0
+# The platform answers 503 with this header while its database is briefly unavailable: it is
+# up, nobody can cancel anything, and frames are accepted again once the database is back.
+UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
+# While polls get that answer, running calls are kept up to this long after the last successful
+# poll (instead of CONTROL_LEASE_SECONDS); heartbeats are retried after DB_OUTAGE_RETRY_SECONDS.
+CONTROL_DB_OUTAGE_SECONDS = 120.0
+DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
 LEGACY_POLL_INTERVAL = 0.5
 HEARTBEAT_SECONDS = 10.0
@@ -967,6 +976,11 @@ class RuntimeAgent(Agent):
         }
 
 
+def database_unavailable(response: httpx.Response) -> bool:
+    """平台回的 503 是不是「库暂时不可用」（平台本身在）。"""
+    return response.status_code == 503 and response.headers.get(UNAVAILABLE_HEADER) == "database"
+
+
 class FrameBatcher:
     """Coalesces one call's response bytes: flush at 16 KiB or 50 ms after the first byte.
 
@@ -1080,6 +1094,9 @@ class Daemon:
         self.http = None
         self.lock_file = None
         self.control_deadline = float("inf")
+        # 上一次轮询成功的时刻：平台报库暂时不可用时，控制租约从它起最多放宽到
+        # CONTROL_DB_OUTAGE_SECONDS。
+        self.control_ok_at = time.monotonic()
         # 轮询连不上平台的起始时刻与最近一次原因（只记类型或状态码），控制租约过期时写进日志。
         self.poll_failing_since: float | None = None
         self.poll_error = ""
@@ -1293,7 +1310,7 @@ class Daemon:
                     LOG.warning(
                         "Control lease lost: no successful poll for %.0fs (last error: %s); "
                         "cancelling %d running request(s)",
-                        time.monotonic() - self.control_deadline + CONTROL_LEASE_SECONDS,
+                        time.monotonic() - self.control_ok_at,
                         self.poll_error or "poll pending",
                         len(self.tasks),
                     )
@@ -2122,6 +2139,9 @@ class Daemon:
             except httpx.HTTPStatusError as exc:
                 if exc.response.status_code in REJECTED_STATUSES:
                     delay = REJECTED_BACKOFF_MAX
+                elif database_unavailable(exc.response):
+                    # 库一恢复就补上心跳：平台按心跳判节点在不在线。
+                    delay = DB_OUTAGE_RETRY_SECONDS
             except (httpx.HTTPError, KeyError, ValueError):
                 pass
             else:
@@ -2193,8 +2213,8 @@ class Daemon:
     async def accept_poll(self, result: dict, abandoned: set[str]) -> dict:
         """处理一轮领取的结果：续上控制租约，取消平台已收尾的调用，启动领到的调用。"""
         self.server_protocol = int(result.get("protocol") or 1)
-        last_success = self.control_deadline - CONTROL_LEASE_SECONDS
-        self.control_deadline = time.monotonic() + CONTROL_LEASE_SECONDS
+        last_success, self.control_ok_at = self.control_ok_at, time.monotonic()
+        self.control_deadline = self.control_ok_at + CONTROL_LEASE_SECONDS
         if self.poll_failing_since is not None or self.lease_lost:
             LOG.warning(
                 "Control poll recovered: %.0fs since the previous successful poll (last error: %s)",
@@ -2229,6 +2249,13 @@ class Daemon:
             self.poll_failing_since = time.monotonic()
             LOG.warning("Control poll failed: %s", reason)
         self.poll_error = reason
+
+    def hold_control_lease(self) -> None:
+        """平台在、只是库暂时不可用：在跑的调用先不取消，从上次轮询成功起最多保留
+        CONTROL_DB_OUTAGE_SECONDS（平台那边的消费者同样在等库恢复）。"""
+        self.control_deadline = max(
+            self.control_deadline, self.control_ok_at + CONTROL_DB_OUTAGE_SECONDS
+        )
 
     def start_leftover_cleanup(self) -> None:
         """普通实例每次启动清一次助理的残留（prepare 拿到数据目录锁后立即调用），在后台线程里做。"""
@@ -2346,7 +2373,8 @@ class Daemon:
             if self.dev_preview is not None:
                 self.dev_preview.start()
             next_discovery = time.monotonic() + 60
-            self.control_deadline = time.monotonic() + CONTROL_LEASE_SECONDS
+            self.control_ok_at = time.monotonic()
+            self.control_deadline = self.control_ok_at + CONTROL_LEASE_SECONDS
             lease_watch = asyncio.create_task(self.watch_control_lease())
             beats = asyncio.create_task(self.heartbeat_loop())
             rejected_backoff = 0.0
@@ -2361,6 +2389,8 @@ class Daemon:
                         result = await self.poll_once()
                     except httpx.HTTPStatusError as exc:
                         self.note_poll_failure(f"HTTP {exc.response.status_code}")
+                        if database_unavailable(exc.response):
+                            self.hold_control_lease()
                         # The independent lease watchdog owns cancellation.
                         if exc.response.status_code in REJECTED_STATUSES:
                             rejected_backoff = min(

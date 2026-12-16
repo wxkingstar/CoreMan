@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 from collections.abc import AsyncIterator
 
 from coreman.core.bus import outbox
 from coreman.core.chat import dispatch, group_observe, tool_trace
+from coreman.core.db import outage
 from coreman.core.db.models import Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import failure_fields
@@ -34,6 +36,20 @@ from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared
 from coreman.runtime.worker.chat.reply_images import ReplyImages
 from coreman.runtime.worker.context import TaskContext
+
+
+async def _guard_state(ctx: TaskContext) -> tuple[bool, str | None, bool, bool] | None:
+    """协作轮次每秒核对一次任务行：（已请求取消, 取消原因, 已交接, 已封顶）；行没了返回 None。"""
+    async with ctx.session_factory() as session:
+        task = await session.get(Task, ctx.task.id)
+        if task is None:
+            return None
+        return (
+            task.cancel_requested_at is not None,
+            task.cancel_reason,
+            bool(task.payload.get("collaboration_handoff")),
+            bool(task.payload.get("collaboration_budget")),
+        )
 
 
 async def next_event(gen: AsyncIterator[SseEvent]) -> SseEvent | None:
@@ -92,18 +108,17 @@ class ConverseStage(ChatStageBase):
                 now = ctx.clock()
                 if guarded and now - guard_checked >= 1:
                     guard_checked = now
-                    async with ctx.session_factory() as session:
-                        task = await session.get(Task, ctx.task.id)
-                        if task is None or task.cancel_requested_at:
-                            out.cancelled, out.reason = (
-                                True,
-                                task.cancel_reason if task else "reaper",
-                            )
-                            return out
-                        if task.payload.get("collaboration_handoff"):
-                            out.collaboration_handoff = True
-                            return out
-                        capped = capped or bool(task.payload.get("collaboration_budget"))
+                    guard = await outage.retry(
+                        functools.partial(_guard_state, ctx), what="collaboration_guard"
+                    )
+                    cancelled, reason, handoff, budget = guard or (True, "reaper", False, False)
+                    if cancelled:
+                        out.cancelled, out.reason = True, reason
+                        return out
+                    if handoff:
+                        out.collaboration_handoff = True
+                        return out
+                    capped = capped or budget
                 if dispatching and now - (out.request_started or now) >= dispatch.LIMIT_SECONDS:
                     out.cancelled, out.reason = True, "dispatch_timeout"
                     return out
@@ -198,17 +213,22 @@ class ConverseStage(ChatStageBase):
         message_id = pre.intake.inbound.reply_context.get("message_id")
         if pre.intake.bot.platform != "feishu" or not message_id:
             return
-        async with ctx.session_factory() as session:
-            await outbox.add(
-                session,
-                bot_id=pre.intake.bot.id,
-                platform="feishu",
-                kind="send",
-                dedupe_key=f"{ctx.task.id}:observe_ack",
-                target={"chat_id": pre.intake.chat_id, "message_id": message_id},
-                payload={"text": msg("observe_ack", ctx.locale), "_reply": True},
-            )
-            await session.commit()
+
+        async def write() -> None:
+            async with ctx.session_factory() as session:
+                await outbox.add(
+                    session,
+                    bot_id=pre.intake.bot.id,
+                    platform="feishu",
+                    kind="send",
+                    dedupe_key=f"{ctx.task.id}:observe_ack",
+                    target={"chat_id": pre.intake.chat_id, "message_id": message_id},
+                    payload={"text": msg("observe_ack", ctx.locale), "_reply": True},
+                )
+                await session.commit()
+
+        # 带去重键：库短暂不可用时等它恢复再排，不会回两句。
+        await outage.retry(write, what="observe_ack")
 
     def _apply(self, ctx: TaskContext, pre: Prepared, out: Outcome, event: SseEvent) -> None:
         if isinstance(event, BackgroundTasksEvent | BackgroundEvent | LiveJoinedEvent):

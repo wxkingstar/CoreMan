@@ -622,11 +622,16 @@ async def run_tick(
     now: datetime,
     *,
     chat_logs_factory: async_sessionmaker[AsyncSession] | None = None,
+    reap_lost: bool = True,
 ) -> dict[str, int]:
-    """高频那一档：收尸、放掉死网关的租约、标记死实例——都是「有人在等」的事。"""
+    """高频那一档：收尸、放掉死网关的租约、标记死实例——都是「有人在等」的事。
+
+    Args:
+        reap_lost: 这一轮判不判 worker 失联（看护刚拿到看护权时先不判，见 scheduler 主循环）
+    """
     reap: Job = partial(reap_lost_tasks, chat_logs_factory=chat_logs_factory)
     return {
-        "lost_tasks": await _run(factory, reap, now),
+        "lost_tasks": await _run(factory, reap, now) if reap_lost else 0,
         "terminal_streams_recovered": await _run(factory, recover_terminal_streams, now),
         "skill_installations_recovered": await _run(factory, recover_installations, now),
         "stale_leases": await _run(factory, release_stale_leases, now),
