@@ -74,6 +74,40 @@ async def test_notification_dedupe_and_worker_retry_without_direct_api_send(
     assert item.status == "sent"
 
 
+async def test_giving_up_a_notification_leaves_a_log_line(
+    client, db_session, db_engine, monkeypatch
+):
+    from structlog.testing import capture_logs
+
+    from coreman.core.platforms.feishu import FeishuError
+
+    user, secret, cipher = await setup_recipient(client, db_session)
+    body = {"wework_user_id": "recipient", "content": "提醒", "request_id": "n2"}
+    path = "/api/infra/notify/user"
+    assert (
+        await client.post(path, json=body, headers=signed(path, body, secret))
+    ).status_code == 200
+    factory = make_session_factory(db_engine)
+
+    async def denied(*args):
+        raise FeishuError(99991672, "HTTP failure")
+
+    monkeypatch.setattr(notifications, "send_notification", denied)
+    with capture_logs() as logs:
+        # 重试用尽之前不出声，放弃的那一次才留日志。
+        while True:
+            await db_session.execute(update(OutboxItem).values(not_before=func.now()))
+            await db_session.commit()
+            assert await notifications.deliver_one(factory, cipher)
+            item = (await db_session.execute(select(OutboxItem))).scalar_one()
+            await db_session.refresh(item)
+            if item.status == "failed":
+                break
+            assert [log for log in logs if log["event"] == "notify_failed"] == []
+    (line,) = [log for log in logs if log["event"] == "notify_failed"]
+    assert line["outbox_id"] == item.id and line["error"] == "Feishu 99991672: HTTP failure"
+
+
 async def test_notification_rechecks_disabled_recipient_and_rejects_broadcast(
     client, db_session, db_engine
 ):
