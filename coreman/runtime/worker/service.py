@@ -28,6 +28,7 @@ from coreman.core.chat import chat_logs
 from coreman.core.chat.chat_logs import ChatLogWriter
 from coreman.core.chat.openuserid import OpenUseridResolver
 from coreman.core.config import get_settings
+from coreman.core.db import outage
 from coreman.core.db.models import RelayServer, Task, TaskStream
 from coreman.core.db.session import MAX_OVERFLOW, POOL_SIZE, make_engine, make_session_factory
 from coreman.core.i18n.messages import msg
@@ -60,6 +61,11 @@ class TaskHandler(Protocol):
     kind: str
 
     async def run(self, ctx: TaskContext) -> None: ...
+
+
+def _crash_notice(code: str) -> str:
+    """处理器崩了时给用户的说明：库连不上单独说，别的都是「平台处理出错」。"""
+    return "task_db_unavailable" if code == outage.ERROR_CODE else "task_crashed"
 
 
 def default_relay_client(relay: RelayServer) -> RelayClient:
@@ -355,10 +361,14 @@ class WorkerService(Service):
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 处理器出什么事都只算这一个任务失败
-            ctx.log.exception("task_handler_crashed", kind=ctx.task.kind)
-            await self._fail(
-                ctx, type(exc).__name__, f"{type(exc).__name__}: {exc}", crashed=True
-            )
+            if outage.unavailable(exc):
+                # 库连不上超过了等待上限：只记类型，原因写成库不可用，给用户的说明也按它写。
+                ctx.log.warning("task_handler_db_unavailable", error=type(exc).__name__)
+                code, message = outage.ERROR_CODE, f"数据库暂时不可用: {type(exc).__name__}"
+            else:
+                ctx.log.exception("task_handler_crashed", kind=ctx.task.kind)
+                code, message = type(exc).__name__, f"{type(exc).__name__}: {exc}"
+            await self._fail(ctx, code, message, crashed=True)
         finally:
             ctx.unbind_task()
 
@@ -369,8 +379,12 @@ class WorkerService(Service):
 
         开流之后崩的，对话记录停在进行中：同一事务里按出错结掉，保留开流时写下的内容。
         处理器在开流之前崩的（`crashed`）没有流可补，主动回一句（见 `_tell_crashed`）。
+
+        库暂时连不上时等它恢复再记（最多 `outage.FAIL_RECORD_SECONDS`）：整个记录是一个事务，
+        先读后写，重来一遍不会记两次；等的这段任务还在本进程里心跳，不会被看护收走。
         """
-        try:
+
+        async def record() -> None:
             async with self._factory() as session:
                 row = await tasks.get(session, ctx.task.id)
                 failed = row is not None and row.status in tasks.ACTIVE
@@ -396,33 +410,37 @@ class WorkerService(Service):
                     await streams.complete(
                         session,
                         ctx.task.id,
-                        final_text=self._crashed_text(ctx, stream),
+                        final_text=self._crashed_text(ctx, stream, code),
                         bot_id=ctx.task.bot_id,
                     )
                 elif stream is None and row is not None and failed and crashed:
-                    await self._tell_crashed(session, ctx, row)
+                    await self._tell_crashed(session, ctx, row, code)
                 await session.commit()
+
+        try:
+            await outage.retry(record, what="task_failure", wait=outage.FAIL_RECORD_SECONDS)
         except Exception:  # noqa: BLE001 记不下失败也不能再抛一层
             ctx.log.exception("task_failure_record_failed")
 
-    def _crashed_text(self, ctx: TaskContext, stream: TaskStream) -> str:
+    def _crashed_text(self, ctx: TaskContext, stream: TaskStream, code: str) -> str:
         """开流之后崩了的终稿：说明是平台处理出错（带任务编号），不是运行时连接出错。
 
         终稿会整个换掉已经推出去的正文，所以写到一半的内容照留、说明接在后面。只发终稿的轮次
         （旁听、调度，`_observe`）没有给人看过半截内容，不带。
         """
-        notice = msg("task_crashed", ctx.locale, task_id=ctx.task.id)
+        notice = msg(_crash_notice(code), ctx.locale, task_id=ctx.task.id)
         written = "" if stream.reply_context.get("_observe") else stream.pending_text.rstrip()
         return f"{written}\n\n{notice}" if written else notice
 
-    async def _tell_crashed(self, session: AsyncSession, ctx: TaskContext, task: Task) -> None:
+    async def _tell_crashed(
+        self, session: AsyncSession, ctx: TaskContext, task: Task, code: str
+    ) -> None:
         """处理器在开流之前就崩了：主动回一句，别让发消息的人一直等一条不会来的回复。
 
         只告诉确实在等的人（见 `tell_asker`）。
         """
-        await tell_asker(
-            session, task, reason="crashed", text=msg("task_crashed", ctx.locale, task_id=task.id)
-        )
+        text = msg(_crash_notice(code), ctx.locale, task_id=task.id)
+        await tell_asker(session, task, reason="crashed", text=text)
 
     # ---- 心跳 / 取消 / 配置 ------------------------------------------------
 

@@ -38,6 +38,7 @@ from coreman.core.bus.notify import (
 )
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
+from coreman.core.db import outage
 from coreman.core.db.models import RuntimeCall, RuntimeChunk, RuntimeNode
 from coreman.core.db.session import make_session_factory
 from coreman.core.runtime_nodes.common import BACKENDS
@@ -46,11 +47,16 @@ MAX_REQUEST = 64 * 1024 * 1024
 MAX_RESPONSE = 128 * 1024 * 1024
 CHUNK_SIZE = 48 * 1024
 ONLINE_SECONDS = 45
-LEASE_SECONDS = 40
+# 消费者租约：库短暂不可用时谁也续不上，恢复后节点的轮询可能先于消费者读到库；所以要长过
+# 消费者等库恢复的上限（outage.WAIT_SECONDS）加一个续期间隔，再留余量。
+LEASE_SECONDS = 120
 # 消费者租约隔这么久才续期一次，而不是每读一次库都写：续期会短暂锁住调用行，节点长轮询用
 # SKIP LOCKED 领取时就会跳过它（典型是调用刚落库、长轮询被通知唤醒的那一刻），只能等下一轮
 # 兜底轮询才领到。消费者读库间隔不超过 1 秒，租约最旧也远不到 LEASE_SECONDS。
 LEASE_REFRESH_SECONDS = 10
+# 读一次库用了这么久，就当这条流刚等过库恢复：节点心跳在这期间同样写不进库，之后
+# ONLINE_SECONDS 内不按心跳过期判它离线。
+DB_WAITED_SECONDS = 1.0
 TERMINAL = {"done", "failed", "cancelled"}
 # 反向通道把节点的错误帧当作连接错误抛出，异常文本就是帧里的错误码。
 NODE_ERRORS = {"execution_failed", "connection_lost", "control_lost", "response_too_large"}
@@ -370,25 +376,31 @@ class ReverseTransport(httpx.AsyncBaseTransport):
         next_check = loop.time() + NODE_CHECK_SECONDS
         try:
             while True:
+                stream.wake.clear()
+                # 读库在时限外：库短暂不可用时 read_batch 等它恢复（自己有等待上限），等的这段
+                # 不算排队或等响应头的时间。
+                row, _ = await stream.read_batch(include_chunks=False)
+                deadline += stream.db_waited
+                next_check += stream.db_waited
+                if row.status_code is not None:
+                    return httpx.Response(
+                        row.status_code,
+                        headers={"Content-Type": row.content_type or "application/json"},
+                        stream=stream,
+                    )
+                if row.status in TERMINAL:
+                    raise httpx.ConnectError(row.error or "运行时请求终止", request=request)
+                if row.status == "running" and not accepted:
+                    accepted = True
+                    deadline = loop.time() + stream.read_timeout
+                    continue
+                if not accepted and loop.time() >= next_check:
+                    next_check = loop.time() + NODE_CHECK_SECONDS
+                    if reason := await self._unavailable(
+                        slotless=slotless, stale_ok=stream.recently_waited_db()
+                    ):
+                        raise httpx.ConnectError(reason, request=request)
                 async with asyncio.timeout_at(deadline):
-                    stream.wake.clear()
-                    row, _ = await stream.read_batch(include_chunks=False)
-                    if row.status_code is not None:
-                        return httpx.Response(
-                            row.status_code,
-                            headers={"Content-Type": row.content_type or "application/json"},
-                            stream=stream,
-                        )
-                    if row.status in TERMINAL:
-                        raise httpx.ConnectError(row.error or "运行时请求终止", request=request)
-                    if row.status == "running" and not accepted:
-                        accepted = True
-                        deadline = loop.time() + stream.read_timeout
-                        continue
-                    if not accepted and loop.time() >= next_check:
-                        next_check = loop.time() + NODE_CHECK_SECONDS
-                        if reason := await self._unavailable(slotless=slotless):
-                            raise httpx.ConnectError(reason, request=request)
                     await wait_event(stream.wake, poll_seconds())
         except TimeoutError as exc:
             if accepted or not queued:
@@ -407,15 +419,22 @@ class ReverseTransport(httpx.AsyncBaseTransport):
             await stream.aclose()
             raise
 
-    async def _unavailable(self, *, slotless: bool = False) -> str | None:
-        """排队期间核对节点；返回不必再等的原因（离线、停用、排空中不会再接单）。"""
-        async with self.factory() as session:
-            node = await session.get(RuntimeNode, self.node_id)
-            if not node or not node.is_active or not online(node):
-                return NODE_OFFLINE
-            if node.draining and not slotless:
-                return NODE_DRAINING
-        return None
+    async def _unavailable(self, *, slotless: bool = False, stale_ok: bool = False) -> str | None:
+        """排队期间核对节点；返回不必再等的原因（离线、停用、排空中不会再接单）。
+
+        `stale_ok`：这条流刚等过库恢复，节点心跳同样没写进库，过期不算离线。
+        """
+
+        async def check() -> str | None:
+            async with self.factory() as session:
+                node = await session.get(RuntimeNode, self.node_id)
+                if not node or not node.is_active or not (stale_ok or online(node)):
+                    return NODE_OFFLINE
+                if node.draining and not slotless:
+                    return NODE_DRAINING
+            return None
+
+        return await outage.retry(check, what="runtime_node_check")
 
 
 class ReverseStream(httpx.AsyncByteStream):
@@ -430,8 +449,32 @@ class ReverseStream(httpx.AsyncByteStream):
         self.read_timeout, self.closed = read_timeout, False
         # 在读库之前订阅：节点在两次读取之间写入的帧一定能唤醒本流。
         self.wake = subscribe_call(call_id)
+        # 上一次 read_batch 用了多久（秒）：这段时间在读库、等库恢复，不算节点那边没有动静。
+        self.db_waited = 0.0
+        self._db_back_at: float | None = None
+
+    def recently_waited_db(self) -> bool:
+        """这条流在 ONLINE_SECONDS 内等过库恢复。"""
+        back = self._db_back_at
+        return back is not None and asyncio.get_running_loop().time() - back < ONLINE_SECONDS
 
     async def read_batch(self, *, include_chunks: bool = True) -> tuple[RuntimeCall, list[bytes]]:
+        """读调用行与一批响应分片（读到的分片同一事务删掉）。
+
+        库短暂不可用时等它恢复（`outage.retry`）：事务没提交就整个回滚，分片还在，重读安全。
+        """
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            return await outage.retry(
+                lambda: self._read_batch(include_chunks), what="runtime_stream_read"
+            )
+        finally:
+            self.db_waited = loop.time() - started
+            if self.db_waited >= DB_WAITED_SECONDS:
+                self._db_back_at = loop.time()
+
+    async def _read_batch(self, include_chunks: bool) -> tuple[RuntimeCall, list[bytes]]:
         async with self.transport.factory() as session:
             row = await session.get(RuntimeCall, self.call_id)
             moment = now()
@@ -468,6 +511,7 @@ class ReverseStream(httpx.AsyncByteStream):
         while not self.closed:
             self.wake.clear()
             row, chunks = await self.read_batch()
+            last_data += self.db_waited
             for chunk in chunks:
                 last_data = loop.time()
                 yield chunk

@@ -12,6 +12,7 @@ from typing import Any
 
 from coreman.core.bus import streams
 from coreman.core.chat import liveness
+from coreman.core.db import outage
 from coreman.core.relay.sse import paragraph_gap
 from coreman.core.wecom.thinking import ThinkingCollector
 from coreman.runtime.worker.context import TaskContext
@@ -171,18 +172,24 @@ class StreamWriter:
             state == self._last_written or now - self._last_flush < self.min_interval
         ):
             return False
-        async with self.ctx.session_factory() as session:
-            delivery = await streams.update_state(
-                session,
-                self.ctx.task.id,
-                bot_id=self.ctx.task.bot_id,
-                thinking_md=state[0],
-                pending_text=state[1],
-                segment_boundaries=list(state[2]),
-                plan=self.plan,
-                activity=self._activity(),
-            )
-            await session.commit()
+
+        async def write() -> streams.Completion:
+            async with self.ctx.session_factory() as session:
+                delivery = await streams.update_state(
+                    session,
+                    self.ctx.task.id,
+                    bot_id=self.ctx.task.bot_id,
+                    thinking_md=state[0],
+                    pending_text=state[1],
+                    segment_boundaries=list(state[2]),
+                    plan=self.plan,
+                    activity=self._activity(),
+                )
+                await session.commit()
+            return delivery
+
+        # 写的是整份快照，库短暂不可用时等它恢复再写同一份，重写无副作用。
+        delivery = await outage.retry(write, what="stream_flush")
         self.delivery = delivery
         self._last_written, self._last_flush = state, now
         return True

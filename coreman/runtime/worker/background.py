@@ -22,6 +22,7 @@ from typing import Any
 
 from coreman.core.bus import outbox, streams
 from coreman.core.chat import liveness
+from coreman.core.db import outage
 from coreman.core.db.models import TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.wecom.stream_render import truncate_utf8
@@ -358,26 +359,34 @@ class TimeoutSupervisor:
         # 先强制落一次增量：网关的 finish 渲染的是库里的 pending_text，而 offset 取的是内存
         # 里的长度；不对齐的话，节流窗口里那点正文就会两头都不发。
         await self.writer.flush(force=True)
-        async with self.ctx.session_factory() as session:
-            row = await session.get(
-                TaskStream, self.ctx.task.id, populate_existing=True, with_for_update=True
-            )
-            already = row is not None and row.delivery_mode == "proactive"
-            offset = (
-                streams.offset_of(row.background_state)
-                if already and row
-                else len(self.writer.pending_text)
-            )
-            state: dict[str, Any] = {
-                "mode": "incremental" if streams_progress(self.verbosity_level) else "final_only",
-                "offset": offset,
-                "finish_suffix": self.finish_suffix(),
-                "switched_at": datetime.now(UTC).isoformat(),
-            }
-            await streams.update(
-                session, self.ctx.task.id, delivery_mode="proactive", background_state=state
-            )
-            await session.commit()
+
+        async def write() -> tuple[bool, int, dict[str, Any]]:
+            async with self.ctx.session_factory() as session:
+                row = await session.get(
+                    TaskStream, self.ctx.task.id, populate_existing=True, with_for_update=True
+                )
+                already = row is not None and row.delivery_mode == "proactive"
+                offset = (
+                    streams.offset_of(row.background_state)
+                    if already and row
+                    else len(self.writer.pending_text)
+                )
+                state: dict[str, Any] = {
+                    "mode": (
+                        "incremental" if streams_progress(self.verbosity_level) else "final_only"
+                    ),
+                    "offset": offset,
+                    "finish_suffix": self.finish_suffix(),
+                    "switched_at": datetime.now(UTC).isoformat(),
+                }
+                await streams.update(
+                    session, self.ctx.task.id, delivery_mode="proactive", background_state=state
+                )
+                await session.commit()
+            return already, offset, state
+
+        # 读与写在同一个事务里：库短暂不可用时整个重来一遍，读到的仍是最新状态。
+        already, offset, state = await outage.retry(write, what="stream_switch")
         self.pusher.start(now, offset)
         self.ctx.log.info(
             "switched_to_background", mode=state["mode"], offset=offset, taken_over=already
@@ -413,14 +422,20 @@ class TimeoutSupervisor:
         """一条推送一个短事务；dedupe_key 冲突说明已经排过队，静默忽略。"""
         if self.silent:
             return
-        async with self.ctx.session_factory() as session:
-            await outbox.add(
-                session,
-                bot_id=self.ctx.task.bot_id,
-                platform=self.platform,
-                kind="send",
-                dedupe_key=dedupe_key or self.pusher.next_dedupe_key(),
-                target={"chat_id": self.chat_id},
-                payload={"markdown": markdown},
-            )
-            await session.commit()
+        key = dedupe_key or self.pusher.next_dedupe_key()
+
+        async def write() -> None:
+            async with self.ctx.session_factory() as session:
+                await outbox.add(
+                    session,
+                    bot_id=self.ctx.task.bot_id,
+                    platform=self.platform,
+                    kind="send",
+                    dedupe_key=key,
+                    target={"chat_id": self.chat_id},
+                    payload={"markdown": markdown},
+                )
+                await session.commit()
+
+        # 库短暂不可用时等它恢复再排：同一个去重键，重排不会发两条。
+        await outage.retry(write, what="background_push")

@@ -237,12 +237,23 @@ class SchedulerService(Service):
     # ---- 看护 -------------------------------------------------------------
 
     async def _tick_loop(self) -> None:
-        """持锁期间的主循环。第一轮就顺带跑一次清理：刚接手的实例先把摊子收干净。"""
+        """持锁期间的主循环。第一轮就顺带跑一次清理：刚接手的实例先把摊子收干净。
+
+        判 worker 失联要等拿到看护权满一个判定周期：库重启（或连不上）时锁连接断开、看护权丢了，
+        那段时间谁的心跳都写不进库；库恢复后重新拿到看护权，先给各 worker 补心跳的时间。
+        """
         next_cleanup = next_retention = 0.0
+        loop = asyncio.get_running_loop()
+        reap_after = loop.time() + reaper.TASK_TIMEOUT_SECONDS
         while not self._stop.is_set() and await self._lock_alive():
             now = datetime.now(UTC)
             try:
-                counts = await reaper.run_tick(self._factory, now, chat_logs_factory=self._factory)
+                counts = await reaper.run_tick(
+                    self._factory,
+                    now,
+                    chat_logs_factory=self._factory,
+                    reap_lost=loop.time() >= reap_after,
+                )
                 from coreman.core.chat.bot_collaboration import tick as collaboration_tick
 
                 try:

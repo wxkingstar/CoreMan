@@ -1,11 +1,12 @@
 import httpx
 from fastapi import FastAPI, Request
 from pydantic import BaseModel, field_validator
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.orm.exc import StaleDataError
 
 from coreman.api.errors import VERSION_CONFLICT, ApiError, forbidden, not_found
 from coreman.api.versioning import require_if_match
+from coreman.core.db import outage
 
 
 class Payload(BaseModel):
@@ -75,6 +76,27 @@ async def test_if_match_conflict_uses_dedicated_code_other_409_do_not(app: FastA
     assert fresh.status_code == 200
     assert occupied.status_code == 409 and occupied.json()["code"] == 409
     assert integrity.status_code == 409 and integrity.json()["code"] == 409
+
+
+async def test_database_outage_returns_503_with_the_marker_header(app: FastAPI) -> None:
+    """库暂时连不上回 503 带标记头（节点据此重发、不取消在跑的调用）；别的未接住异常照旧 500。"""
+
+    @app.post("/api/admin/_db_gone")
+    async def _db_gone() -> dict[str, object]:
+        raise DBAPIError("SELECT 1", None, ConnectionResetError(), connection_invalidated=True)
+
+    @app.post("/api/admin/_boom")
+    async def _boom() -> dict[str, object]:
+        raise RuntimeError("boom")
+
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://t") as c:
+        gone = await c.post("/api/admin/_db_gone")
+        boom = await c.post("/api/admin/_boom")
+    assert gone.status_code == 503
+    assert gone.headers[outage.UNAVAILABLE_HEADER] == outage.UNAVAILABLE_VALUE
+    assert gone.headers["retry-after"] == "1" and gone.json()["code"] == 503
+    assert boom.status_code == 500 and outage.UNAVAILABLE_HEADER not in boom.headers
 
 
 def test_switch_error_carries_version_conflict_code() -> None:
