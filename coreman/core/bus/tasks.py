@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Sequence
 from contextvars import ContextVar
@@ -289,6 +290,19 @@ async def finish(
         kind, elapsed = row[1], max(0, (row[3] - row[2]).total_seconds())
         after_commit(session, lambda: TASK_DURATION.labels(kind, status).observe(elapsed))
     return row is not None
+
+
+def cancel_outcome(reason: str | None) -> tuple[str, str | None]:
+    """取消原因拆成收尾用的 (错误码, 说明)。
+
+    原因有两种写法：代码（`user_stop`、`superseded` 等）和写给人看的一句话（谁在哪里叫停的）。
+    一句话不能当错误码用，归到 `cancelled`，句子放进说明。
+    """
+    if not reason:
+        return "cancelled", None
+    if re.fullmatch(r"[a-z0-9_]+", reason):
+        return reason, None
+    return "cancelled", reason
 
 
 async def request_cancel(session: AsyncSession, task_id: int, reason: str) -> bool:
