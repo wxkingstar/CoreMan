@@ -78,11 +78,14 @@ class RelaySwitchHandler:
                 # 同一台节点迁出的作业一个一个做：前面的还没结束，放回队列过一会儿再看。这期间
                 # 员工没有被隔离，照常工作。放不回去的是刚被请求取消的，按取消收尾。
                 if not await tasks.defer(session, ctx.task.id, seconds=evacuate.QUEUE_POLL_SECONDS):
+                    code, said = tasks.cancel_outcome(ctx.cancel_reason)
                     if await tasks.finish(
                         session,
                         ctx.task.id,
                         status="cancelled",
-                        error_code=ctx.cancel_reason or "cancelled",
+                        error_code=code,
+                        error_message=said,
+                        bot_id=ctx.task.bot_id,
                         only_active=True,
                     ):
                         await evacuate.closed_early(

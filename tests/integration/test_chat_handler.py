@@ -518,6 +518,39 @@ async def test_user_stop_and_superseded(db_engine: AsyncEngine, db_session: Asyn
     assert (await tasks.get(db_session, new.id)).status == "succeeded"  # type: ignore[union-attr]
 
 
+async def test_cancel_with_a_sentence_keeps_it_out_of_the_error_code(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """取消原因是写给人看的一句话（牵头方取消、上级任务结束）：错误码归到 cancelled，句子进说明，
+    对话记录记成停止而不是超时。"""
+    bot, _, _ = await seed_bot(db_session)
+    fake = FakeRelay("slow", chunk_delay=0.25)
+    t = await chat_task(db_session, bot, "long")
+    ctx = build_ctx(db_engine, t, relay_client_factory=lambda _r: fake.client())
+    runner = asyncio.create_task(ChatTaskHandler().run(ctx))
+    await _until_dispatched(fake)
+    said = "上级任务 T-1 已取消"
+    assert await tasks.request_cancel(db_session, t.id, said) is True
+    await db_session.commit()
+    await ctx.heartbeat()
+    await asyncio.wait_for(runner, 5)
+    await ctx.chat_logs.drain(5)
+    row = await tasks.get(db_session, t.id)
+    assert row and (row.status, row.error_code, row.error_message) == (
+        "cancelled",
+        "cancelled",
+        said,
+    )
+    log = (await db_session.execute(select(ChatLog).where(ChatLog.task_id == t.id))).scalar_one()
+    assert (log.status, log.error_code, log.error_message) == ("stopped", "cancelled", said)
+
+
+def test_cancel_outcome_splits_codes_from_sentences() -> None:
+    assert tasks.cancel_outcome(None) == ("cancelled", None)
+    assert tasks.cancel_outcome("user_stop") == ("user_stop", None)
+    assert tasks.cancel_outcome("有人在进展卡上点了暂停") == ("cancelled", "有人在进展卡上点了暂停")
+
+
 async def test_long_task_done_notice_only_for_streamed_success(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

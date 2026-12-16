@@ -218,11 +218,14 @@ class CapacityStage(ChatStageBase):
             if not deferred:
                 # 没放回去：这条刚被请求取消（stop / 被更新的消息替代），按取消收尾。
                 async with ctx.session_factory() as session:
+                    code, said = tasks.cancel_outcome(ctx.cancel_reason)
                     await tasks.finish(
                         session,
                         ctx.task.id,
                         status="cancelled",
-                        error_code=ctx.cancel_reason or "cancelled",
+                        error_code=code,
+                        error_message=said,
+                        bot_id=ctx.task.bot_id,
                         only_active=True,
                     )
                     await session.commit()

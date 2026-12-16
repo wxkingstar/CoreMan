@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 from coreman.core.api_tasks.service import SILENT_ASK_CODE, SILENT_ASK_MESSAGE, SILENT_KEY
+from coreman.core.bus import tasks
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
     RATE_LIMITED_MESSAGE,
@@ -318,10 +319,14 @@ class ClassifyStage(ChatStageBase):
                 "已被新消息替代",
                 text + msg("superseded_suffix", ctx.locale),
             )
+        code, said = tasks.cancel_outcome(reason)
+        if said:
+            # 原因是写给人看的一句话（牵头方取消、上级任务结束、有人叫停）：是有人停的，不是超时。
+            return Verdict("stopped", "cancelled", code, said, text or said)
         return Verdict(
             "timeout",
             "cancelled",
-            reason or "cancelled",
+            code,
             "任务被取消（超时）",
             text or msg("worker_lost", ctx.locale),
         )
