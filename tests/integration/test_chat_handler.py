@@ -692,6 +692,19 @@ async def test_reaped_task_is_not_finished_twice(
     assert (await db_session.execute(select(OutboxItem))).scalars().all() == []
 
 
+async def test_heartbeat_after_own_finish_is_not_taken_for_reaped(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """自己写完终态、协程还在收尾时赶上一次心跳：不是被收了尸，不该走取消。"""
+    bot, _, _ = await seed_bot(db_session)
+    t = await chat_task(db_session, bot, "hi")
+    ctx = build_ctx(db_engine, t)
+    assert await tasks.finish(db_session, t.id, status="succeeded", only_active=True)
+    await db_session.commit()
+    await ctx.heartbeat()
+    assert not ctx.cancel_event.is_set()
+
+
 async def test_long_task_reminder_is_queued_after_the_final_reply(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

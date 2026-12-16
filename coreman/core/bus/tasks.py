@@ -58,18 +58,21 @@ OPEN = ("queued", "claimed", "running")
 
 
 class Heartbeat(StrEnum):
-    """`heartbeat` 的三态（全库统一用它判「我还该不该继续跑」）。
+    """`heartbeat` 的四态（全库统一用它判「我还该不该继续跑」）。
 
     Attributes:
         OK: 行仍在 ACTIVE，没人要求取消
         CANCELLED: 行仍在 ACTIVE，但被请求取消（用户 stop / 被替代 / 管理台）
-        LOST: 行已不在 ACTIVE 或根本不存在——多半是 reaper 判这个 worker 失联、
-            替它写了终态；持有者必须就地停手，不能再改这一行
+        LOST: 行被 reaper 按失联收走（`failed` / `worker_lost`）或根本不存在；
+            持有者必须就地停手，不能再改这一行
+        ENDED: 行已不在 ACTIVE，但不是按失联收走的——持有者自己写了终态或把任务放回了
+            队列，协程还在收尾；没有人替它收尾，不用停手
     """
 
     OK = "ok"
     CANCELLED = "cancelled"
     LOST = "lost"
+    ENDED = "ended"
 
 
 @dataclass
@@ -170,10 +173,10 @@ async def start(session: AsyncSession, task_id: int) -> None:
 
 
 async def heartbeat(session: AsyncSession, task_id: int) -> tuple[Heartbeat, str | None]:
-    """写 heartbeat_at；返回 (三态, 取消原因)。
+    """写 heartbeat_at；返回 (四态, 取消原因)。
 
-    「行已不在 ACTIVE」必须与「没人要求取消」分开：前者意味着这一行已经被别人（reaper）
-    结掉了，继续跑下去就会出现两条终态、两条 chat_log。
+    「行已不在 ACTIVE」必须与「没人要求取消」分开：被 reaper 按失联收走的（LOST）继续跑下去
+    就会出现两条终态、两条 chat_log；持有者自己结掉的（ENDED）只是协程还没退出。
     """
     row = (
         await session.execute(
@@ -184,21 +187,42 @@ async def heartbeat(session: AsyncSession, task_id: int) -> tuple[Heartbeat, str
         )
     ).first()
     if row is None:
-        return Heartbeat.LOST, None
+        return (await _inactive(session, [task_id])).get(task_id, Heartbeat.ENDED), None
     return (Heartbeat.CANCELLED if row[0] is not None else Heartbeat.OK), row[1]
+
+
+async def _inactive(session: AsyncSession, task_ids: Sequence[int]) -> dict[int, Heartbeat]:
+    """没写上心跳的行各是哪一种；此刻仍在 ACTIVE 的（被别的事务锁着）不在返回里。"""
+    rows = await session.execute(
+        select(Task.id, Task.status, Task.error_code).where(
+            Task.id == any_(literal(list(task_ids), ARRAY(BigInteger)))
+        )
+    )
+    found = {row[0]: (row[1], row[2]) for row in rows}
+    out: dict[int, Heartbeat] = {}
+    for task_id in task_ids:
+        if task_id not in found:
+            out[task_id] = Heartbeat.LOST
+            continue
+        status, error_code = found[task_id]
+        if status in ACTIVE:
+            continue
+        reaped = status == "failed" and error_code == LOST_ERROR_CODE
+        out[task_id] = Heartbeat.LOST if reaped else Heartbeat.ENDED
+    return out
 
 
 async def heartbeat_many(
     session: AsyncSession, task_ids: Sequence[int]
 ) -> dict[int, tuple[Heartbeat, str | None]]:
-    """一条语句给一批任务写 heartbeat_at；返回 {任务号: (三态, 取消原因)}，含义同 `heartbeat`。
+    """一条语句给一批任务写 heartbeat_at；返回 {任务号: (四态, 取消原因)}，含义同 `heartbeat`。
 
     不等行锁：此刻被别的事务锁着的行跳过，不在返回里（这一轮没写它，也不下结论，下一轮再来）。
     一条语句更新多行时，等其中一行的锁会攥着前面已经写过的行不放，把别的任务对自己任务行的
     写入堵住，还可能和先后锁两行任务的事务死锁。FOR NO KEY UPDATE 与心跳本身要的锁同级，
     开轮事务的 FOR KEY SHARE、子表插入的外键检查都不算锁着。
 
-    没写上的行另查一次分开：仍在 ACTIVE 的是被锁着，其余按 LOST（行已被结掉或不存在）。
+    没写上的行另查一次分开：仍在 ACTIVE 的是被锁着，其余按 LOST 或 ENDED。
     """
     wanted = literal(list(task_ids), ARRAY(BigInteger))
     free = (
@@ -219,14 +243,8 @@ async def heartbeat_many(
     }
     missed = [task_id for task_id in task_ids if task_id not in out]
     if missed:
-        locked = set(
-            await session.scalars(
-                select(Task.id).where(
-                    Task.id == any_(literal(missed, ARRAY(BigInteger))), Task.status.in_(ACTIVE)
-                )
-            )
-        )
-        out.update({task_id: (Heartbeat.LOST, None) for task_id in missed if task_id not in locked})
+        states = await _inactive(session, missed)
+        out.update({task_id: (state, None) for task_id, state in states.items()})
     return out
 
 

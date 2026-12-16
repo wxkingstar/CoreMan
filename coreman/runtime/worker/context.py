@@ -134,9 +134,10 @@ class TaskContext:
         if state is bus_tasks.Heartbeat.CANCELLED:
             self.request_cancel(reason or "cancelled")
         elif state is bus_tasks.Heartbeat.LOST:
-            # 行已不在 ACTIVE：库抖动让两路心跳都超了 60 秒，reaper 已经判我失联、替我写了
+            # 行被按失联收走了：库抖动让两路心跳都超了 60 秒，reaper 已经判我失联、替我写了
             # 终态并通知了用户。继续跑就是白烧 relay，收尾还会把任务改回 succeeded、把终稿
             # 改写成永远送不出去的文本，所以就地走取消路径把这一轮断掉。
+            # 自己写了终态、协程还在收尾的是 ENDED，不走这里。
             self.log.warning("task_row_lost", task_id=self.task.id)
             self.request_cancel("reaper")
 
