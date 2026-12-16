@@ -172,6 +172,18 @@ def forms(value: str) -> tuple[str, ...]:
     return tuple(sorted((f for f in out if f), key=len, reverse=True))
 
 
+async def check(ctx: Context, row_deliver: dict[str, Any]) -> Target | dict[str, Any]:
+    """按当前授权再核对一遍目标，并要求操作定义与地址和用户看到的相同；不行返回不发的原因。"""
+    found = await target(ctx, spec_of(row_deliver))
+    if isinstance(found, dict):
+        return found
+    if confirm.op_digest(found.op) != row_deliver.get(
+        "op_digest"
+    ) or found.server != row_deliver.get("server"):
+        return _error(CHANGED, "业务系统的操作定义或地址在你确认之后变了，没有提交。请重新发起。")
+    return found
+
+
 async def run(ctx: Context, row_deliver: dict[str, Any], value: str) -> dict[str, Any]:
     """以本人身份把值提交给业务系统；返回 proxy.send 的结果或不发的原因（`maybe_sent` 为假）。
 
@@ -179,15 +191,9 @@ async def run(ctx: Context, row_deliver: dict[str, Any], value: str) -> dict[str
     """
     spec = spec_of(row_deliver)
     try:
-        found = await target(ctx, spec)
+        found = await check(ctx, row_deliver)
         if isinstance(found, dict):
             return found
-        if confirm.op_digest(found.op) != row_deliver.get(
-            "op_digest"
-        ) or found.server != row_deliver.get("server"):
-            return _error(
-                CHANGED, "业务系统的操作定义或地址在你填写表单之后变了，没有提交。请重新发起。"
-            )
         prepared = await proxy.build(ctx, found.system, found.loaded, found.op, _call(spec, value))
     except Exception as exc:  # noqa: BLE001 还没发请求：平台自己出错，明确告诉用户没提交
         return _error(

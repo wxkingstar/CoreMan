@@ -190,6 +190,11 @@ const ja = {
     savedHint: "チャットに戻ってください。AI 社員が作業を続けます。",
     expiresAt: "{time} まで有効",
     loadError: "このフォームを開けません",
+    titleBrowser: "ブラウザで取得したシークレットの送信確認",
+    confirm: "確認して送信",
+    cancel: "キャンセル",
+    confirmed: "確認しました",
+    declined: "キャンセルしました",
     closed: {
       submitted: "このフォームは送信済みです。",
       expired: "フォームの有効期限が切れました。AI 社員に再依頼してください。",

@@ -272,6 +272,36 @@ async def test_system_scope_and_grants(cli, db_session):
     assert code == 1 and "--yes" in err
 
 
+async def test_system_browser_secret_settings(cli, db_session, tmp_path):
+    await add_user(db_session, "ops", "platform_admin")
+    key_file = tmp_path / "redeem.key"
+    key_file.write_text("redeem-key-0123456789abcdef\n", encoding="utf-8")
+    code, _, err = await cli(
+        "systems", "create", "bridge", "--name", "Bridge", "--delivery", "mcp",
+        "--mcp-url", "https://bridge.example.com/mcp",
+        "--secrets-url", "http://bridge.internal.example",
+        "--secrets-key", str(key_file), "--as", "ops",
+    )  # fmt: skip
+    assert code == 0, err
+    system = await db_session.get(BusinessSystem, "bridge")
+    assert system.browser_secrets_url == "http://bridge.internal.example"
+    assert system.browser_secrets_key_enc and "redeem-key" not in system.browser_secrets_key_enc
+    code, out, err = await cli("systems", "show", "bridge", "--as", "ops")
+    assert code == 0 and "已设置" in out and "redeem-key" not in out, err
+    # 改别的字段不动密钥；空文件清除。
+    code, _, err = await cli("systems", "set", "bridge", "--description", "x", "--as", "ops")
+    assert code == 0, err
+    await db_session.refresh(system)
+    assert system.browser_secrets_key_enc
+    key_file.write_text("", encoding="utf-8")
+    code, _, err = await cli(
+        "systems", "set", "bridge", "--secrets-key", str(key_file), "--as", "ops"
+    )
+    assert code == 0, err
+    await db_session.refresh(system)
+    assert system.browser_secrets_key_enc is None
+
+
 async def test_system_batches_list_and_stop(cli, db_session):
     bot, _, _ = await seed_bot(db_session)
     await add_user(db_session, "ops", "platform_admin")

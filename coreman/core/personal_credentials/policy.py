@@ -122,6 +122,53 @@ def parse_request(body: Any) -> RequestBody:
     return parsed
 
 
+# 浏览器取密票据的编号：只当路径的一段用，形状收紧。
+BROWSER_SECRET_ID = r"^bsec_[A-Za-z0-9_-]{8,128}$"
+# 浏览器取到的密钥换成表单字段的样子存进请求行，沿用直接投递的键名、审计与卡片文案。
+BROWSER_SECRET_KEY = "BROWSER_SECRET"
+
+
+class BrowserSecretSource(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    browser_secret: str = Field(pattern=BROWSER_SECRET_ID)
+
+
+class BrowserRequestBody(BaseModel):
+    """值来自 agent 在本人浏览器里取到的密钥（票据），不用表单：本人在确认卡上点确认后，平台
+    以本人身份兑换票据并直接投递。只能投递（`deliver` 必填），不保存。"""
+
+    model_config = ConfigDict(extra="forbid")
+    source: BrowserSecretSource
+    purpose: str = Field(min_length=1, max_length=300)
+    deliver: DeliverSpec
+
+
+def is_browser_request(body: Any) -> bool:
+    return isinstance(body, dict) and "source" in body
+
+
+def parse_browser_request(body: Any) -> BrowserRequestBody:
+    assert isinstance(body, dict)
+    mixed = sorted(k for k in ("fields", "save") if k in body)
+    if mixed:
+        raise CredentialError(
+            "invalid_fields",
+            f"source 与 {'、'.join(mixed)} 不能同时使用：浏览器取到的密钥不经表单，"
+            "只能经 deliver 直接投递，不保存",
+        )
+    try:
+        parsed = BrowserRequestBody.model_validate(body)
+    except ValidationError as exc:
+        names = sorted({".".join(str(p) for p in err["loc"]) or "body" for err in exc.errors()})
+        raise CredentialError("invalid_fields", "参数无效：" + "、".join(names)) from None
+    spec = parsed.deliver
+    if spec.body is not None and spec.field in spec.body:
+        raise CredentialError(
+            "invalid_fields", f"deliver.body 不能包含 {spec.field}：密钥来自浏览器取到的内容"
+        )
+    return parsed
+
+
 def deliver_problems(parsed: RequestBody) -> list[str]:
     """直接投递的形状约束：只收一个密文字段、不保存、密钥不能已经写在 body 里。"""
     spec = parsed.deliver

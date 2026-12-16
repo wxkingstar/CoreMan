@@ -11,6 +11,7 @@ from typing import Any
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, require_yes
 from coreman.admin_cli.client import AdminClient, CliError, one
+from coreman.admin_cli.schedules import read_secret
 
 SYSTEMS = "/api/admin/systems"
 ENVIRONMENTS = ("production", "test")
@@ -39,6 +40,7 @@ SYSTEM_FIELDS = (
     "token_provider",
     "token_delivery",
     "mcp_url",
+    "browser_secrets_url",
     "companion_skill_id",
     "token_audience",
     "access_test_url",
@@ -55,6 +57,7 @@ OPTIONS = {
     "provider": "token_provider",
     "delivery": "token_delivery",
     "mcp_url": "mcp_url",
+    "secrets_url": "browser_secrets_url",
     "companion_skill": "companion_skill_id",
     "audience": "token_audience",
     "test_url": "access_test_url",
@@ -80,6 +83,16 @@ def system_options(p: argparse.ArgumentParser, *, create: bool) -> None:
         help="env 令牌进运行环境；proxy 只经平台代理；mcp 系统是一个 MCP 服务，每轮按发言者挂载",
     )
     p.add_argument("--mcp-url", help="MCP 地址（--delivery mcp 时必填，HTTPS；传空串清除）")
+    p.add_argument(
+        "--secrets-url",
+        help="浏览器取密票据接口的服务端地址（只用于 mcp 系统，一般是集群内地址；传空串清除）",
+    )
+    p.add_argument(
+        "--secrets-key",
+        metavar="FILE",
+        help="取密接口的服务密钥（请求头 X-Redeem-Key）从这个文件读，- 为标准输入（终端里不回显）；"
+        "内容为空则清除。只写不读",
+    )
     p.add_argument(
         "--companion-skill", help="配套技能 id：授权给员工时自动安装，撤销时一并卸载；传空串清除"
     )
@@ -223,6 +236,8 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("OpenAPI 地址", "openapi_url"),
             ("令牌下发", "token_delivery"),
             ("MCP 地址", "mcp_url"),
+            ("取密接口地址", "browser_secrets_url"),
+            ("取密接口密钥", lambda r: "已设置" if r.get("browser_secrets_key_set") else None),
             ("配套技能", "companion_skill_id"),
             ("签发方", "token_provider"),
             ("令牌受众", "token_audience"),
@@ -292,6 +307,8 @@ def system_changes(args: argparse.Namespace) -> dict[str, Any]:
     updates = changed(args, OPTIONS)
     if updates.get("companion_skill_id") == "":
         updates["companion_skill_id"] = None
+    if getattr(args, "secrets_key", None):
+        updates["browser_secrets_key"] = read_secret(args.secrets_key, "取密接口密钥：").strip()
     return updates
 
 

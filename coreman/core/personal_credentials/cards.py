@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from datetime import datetime
 from typing import Any
 
 from coreman.core.personal_credentials.policy import FEISHU_MAX_VALUE, PICK_PREFIX, card_task_id
@@ -25,6 +26,21 @@ DELIVER_NOTE = (
     "「{bot}」也拿不到；提交一次后即删除，不会保存，也不会出现在「我的凭证」里。"
 )
 GROUP_NOTICE = "已私信你一张安全表单，请在私聊里填写。"
+# 浏览器取到的密钥：没有表单，本人在确认卡上点一下才兑换并提交。
+BROWSER_NOTE = (
+    "🔑 点「确认提交」后，CoreMan 以你的身份取出这个密钥并直接提交给{target}，不经过聊天，"
+    "不发送给 AI 模型，「{bot}」也拿不到；只提交一次，不保存，也不会出现在「我的凭证」里。"
+    "点「取消」则作废这个密钥。"
+)
+BROWSER_GROUP_NOTICE = "已私信你一张确认卡，请在私聊里确认。"
+# 取密之前值可能已经被 AI 员工读到过（桥接服务的判断，尽力而为）。只在有这个标记时提醒，
+# 没有标记也不说「安全」：截图之类的暴露它看不出来。
+EXPOSED_WARNING = (
+    "⚠️ 取这个密钥之前，AI 员工可能已经读到过它（例如读过页面上的文字）。担心泄露的话请点「取消」，"
+    "到网站上重新生成一个，再让 AI 员工取一次。"
+)
+CONFIRM_ACTION = "confirm"
+DECLINE_ACTION = "decline"
 FENCE = "`" * 3
 # 续接消息里引用的原始请求最多保留的字数。
 ORIGINAL_MAX = 2000
@@ -232,7 +248,12 @@ def result_line(target: str, outcome: dict[str, Any]) -> str:
 
 # 没发出请求时给人看的原因，按投递结果里的错误码。
 NOT_SENT = {
-    "operation_changed": "业务系统的操作定义或地址在你填写表单之后变了，请重新发起",
+    "operation_changed": "业务系统的操作定义或地址在你填写或确认之后变了，请重新发起",
+    "browser_secret_gone": "浏览器取到的密钥已失效（超过有效期、已经用过或无法解密），"
+    "请让 AI 员工重新取一次",
+    "browser_secret_config": "平台的浏览器取密配置有误，请联系管理员",
+    "browser_secret_unavailable": "取密服务暂时不可用，请稍后让 AI 员工重新取一次",
+    "browser_secret_short": "取到的内容太短（少于 6 个字符），不像是密钥，请让 AI 员工重新取",
     "platform_error": "平台准备请求时出错",
     "member_unavailable": "AI 员工已停用、账号不可用或在业务系统里没有身份",
     "": "平台检查未通过",
@@ -252,6 +273,118 @@ def delivered_card(
         "✅ 已提交" if ok else "⚠️ 提交未成功",
         [f"{'、'.join(keys)}（内容不显示）：" + result_line(target, outcome), tail],
         "green" if ok else "orange",
+    )
+
+
+def source_lines(source: dict[str, Any]) -> list[str]:
+    """确认卡上说明这个密钥：标签（AI 员工写的，不可信）、长度、从哪个页面读到的、哪个会话取的。"""
+    label = str(source.get("label") or "未命名")
+    lines = [
+        f"密钥：「{label}」（标签由 AI 员工填写），{source.get('length')} 个字符，内容不显示。",
+        f"读取自页面：{source.get('origin') or '未知'}"
+        "（只说明是从这个页面读到的，不说明它属于谁、该用在哪）。",
+    ]
+    who = [
+        f"取密的是 {source['agent']}" if source.get("agent") else "",
+        f"浏览器会话 {source['session_id']}" if source.get("session_id") else "",
+        f"设备「{source['device']}」" if source.get("device") else "",
+    ]
+    if any(who):
+        lines.append("，".join(w for w in who if w) + "。")
+    return lines
+
+
+def expiry_text(expires_at: datetime, now: datetime) -> str:
+    minutes = max(1, int((expires_at - now).total_seconds() // 60))
+    return f"{minutes} 分钟内有效（到 {expires_at.strftime('%H:%M')} UTC）。"
+
+
+def confirm_card(
+    request_id: uuid.UUID,
+    *,
+    bot_name: str,
+    purpose: str,
+    source: dict[str, Any],
+    target: str,
+    details: str,
+    expires: str,
+) -> dict[str, Any]:
+    """浏览器取到的密钥的确认卡：没有输入框，只有「确认提交」和「取消」。
+
+    标签、页面地址、取密的 agent 与其余参数都来自 agent 或桥接服务，按纯文本渲染。
+    """
+    task_id = card_task_id(request_id)
+
+    def button(action: str, text: str, kind: str) -> dict[str, Any]:
+        return {
+            "tag": "button",
+            "name": action,
+            "text": {"tag": "plain_text", "content": text},
+            "type": kind,
+            "width": "fill",
+            "behaviors": [{"type": "callback", "value": {"task_id": task_id, "decision": action}}],
+        }
+
+    elements: list[dict[str, Any]] = [_plain("用途：" + purpose)]
+    elements += [_plain(line) for line in source_lines(source)]
+    elements.append(_plain("将提交给" + target + "。" + details))
+    if source.get("possibly_exposed"):
+        elements.append(_plain(EXPOSED_WARNING, text_color="red"))
+    elements += [
+        button(CONFIRM_ACTION, "确认提交", "primary"),
+        button(DECLINE_ACTION, "取消", "default"),
+        _plain(
+            BROWSER_NOTE.format(bot=bot_name, target=target) + expires,
+            text_size="notation",
+            text_color="grey",
+        ),
+    ]
+    return {
+        "schema": "2.0",
+        "task_id": task_id,
+        "header": {
+            "template": "indigo",
+            "title": {"tag": "plain_text", "content": "🔑 确认提交浏览器里取到的密钥"},
+            "subtitle": {"tag": "plain_text", "content": f"AI 员工「{bot_name}」"},
+        },
+        "body": {"elements": elements},
+    }
+
+
+def wecom_confirm_link(
+    *,
+    bot_name: str,
+    purpose: str,
+    source: dict[str, Any],
+    target: str,
+    details: str,
+    url: str,
+    expires: str,
+) -> str:
+    lines = [_flat(line) for line in source_lines(source)]
+    return "\n".join(
+        (
+            f"**🔑 AI 员工「{_flat(bot_name)}」请你确认提交浏览器里取到的密钥**",
+            f"用途：{_flat(purpose)}",
+            *lines,
+            f"将提交给{_flat(target)}。{_flat(details)}",
+            *([EXPOSED_WARNING] if source.get("possibly_exposed") else []),
+            f"👉 [点这里查看并确认]({url})（{expires}只有你本人能打开）",
+            BROWSER_NOTE.format(bot=_flat(bot_name), target=_flat(target)),
+        )
+    )
+
+
+def declined_card(request_id: uuid.UUID) -> dict[str, Any]:
+    return _result(request_id, "已取消", ["没有提交，浏览器里取到的密钥已作废。"], "grey")
+
+
+def browser_expired_card(request_id: uuid.UUID) -> dict[str, Any]:
+    return _result(
+        request_id,
+        "⌛ 确认卡已过期",
+        ["没有提交，浏览器里取到的密钥已作废。需要的话请让 AI 员工重新取一次。"],
+        "grey",
     )
 
 
@@ -320,14 +453,24 @@ def delivered_resume_text(stored: dict[str, Any], original: str = "") -> str:
     outcome = stored.get("outcome") or {}
     call = f"{stored.get('system')}.{stored.get('operation_id')}"
     status = outcome.get("status")
+    browser = isinstance(stored.get("source"), dict)
     head = (
-        "[CoreMan] 用户已通过安全表单提交，CoreMan 已直接调用 "
-        f"{call}（值没有经过你，也不在环境变量里），结果："
+        (
+            "[CoreMan] 用户已在确认卡上确认，CoreMan 已兑换你在浏览器里取到的密钥并直接调用 "
+            if browser
+            else "[CoreMan] 用户已通过安全表单提交，CoreMan 已直接调用 "
+        )
+        + f"{call}（值没有经过你，也不在环境变量里），结果："
         + (f"HTTP {status}，" if status else "")
         + ("成功。" if outcome.get("ok") else "未成功。")
     )
+    error = str(outcome.get("error") or "")
     if outcome.get("maybe_sent"):
         head += "没有等到业务系统的结果，可能已经生效：先用读操作核对，不要重做。"
+    elif browser and error in NOT_SENT and error.startswith("browser_secret_"):
+        head += NOT_SENT[error] + "。"
+        if error != "browser_secret_config":
+            head += "如果还需要，请重新用 secret.capture 取一次，再用新的票据发起。"
     elif not outcome.get("ok"):
         head += "需要重新提交时再发起一次直接投递，不要让用户在对话里发送密码。"
     text = head + _original(original)

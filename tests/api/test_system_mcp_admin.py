@@ -178,3 +178,56 @@ async def test_shared_companion_stays_while_another_grant_needs_it(client, db_se
     assert r.status_code == 200, r.text
     row = await db_session.get(BotSkill, (bot.id, guide.id), populate_existing=True)
     assert row is not None and row.status == "installing"
+
+
+async def test_browser_secret_endpoint_settings(client, db_session) -> None:
+    """取密接口：地址明文、密钥只写不读（加密存，响应与审计只说设置了没有），只用于 MCP 系统。"""
+    from coreman.core.crypto import Cipher
+    from coreman.core.personal_credentials.browser_secret import secrets_key_aad
+    from tests.api.conftest import MASTER_KEY
+
+    await login_as(client, db_session, role="platform_admin")
+    key = "redeem-key-0123456789abcdef"
+    body = {
+        "key": "bridge",
+        "name": "Bridge",
+        "token_delivery": "mcp",
+        "mcp_url": MCP_URL,
+        "browser_secrets_url": "http://bridge.internal.example",
+        "browser_secrets_key": key,
+        "allowed_bot_ids": [],
+    }
+    for bad in (
+        {"browser_secrets_url": "http://user:pw@bridge.internal.example"},
+        {"browser_secrets_url": "http://bridge.internal.example/?x=1"},
+        {"browser_secrets_key": "has space"},
+        {"token_delivery": "env", "mcp_url": None},
+    ):
+        r = await client.post("/api/admin/systems", json=body | bad)
+        assert r.status_code == 422, (bad, r.text)
+    r = await client.post("/api/admin/systems", json=body)
+    assert r.status_code == 201, r.text
+    data = r.json()["data"]
+    assert data["browser_secrets_key_set"] is True and key not in r.text
+    row = await db_session.get(BusinessSystem, "bridge", populate_existing=True)
+    assert row.browser_secrets_url == "http://bridge.internal.example"
+    import base64
+
+    cipher = Cipher(base64.b64decode(MASTER_KEY))
+    assert cipher.decrypt(row.browser_secrets_key_enc, secrets_key_aad("bridge")) == key
+    # 不传沿用，传空串清除；审计只记设置或清除。
+    update = {k: v for k, v in body.items() if k not in ("key", "browser_secrets_key")}
+    r = await client.put(
+        "/api/admin/systems/bridge", json=update, headers={"If-Match": f'"{data["version"]}"'}
+    )
+    assert r.status_code == 200, r.text
+    assert r.json()["data"]["browser_secrets_key_set"] is True
+    r = await client.put(
+        "/api/admin/systems/bridge",
+        json=update | {"browser_secrets_key": ""},
+        headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
+    )
+    assert r.status_code == 200 and r.json()["data"]["browser_secrets_key_set"] is False
+    audits = (await db_session.scalars(select(AuditLog).order_by(AuditLog.id))).all()
+    dumped = " ".join(str(a.diff) for a in audits)
+    assert key not in dumped and "cleared" in dumped and "set" in dumped

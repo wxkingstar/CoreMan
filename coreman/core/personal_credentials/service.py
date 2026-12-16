@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import sealed
 from coreman.core.audit import record_audit
+from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.bus import outbox, tasks
 from coreman.core.bus.tasks import NewTask
 from coreman.core.crypto import Cipher, DecryptError
@@ -34,7 +35,7 @@ from coreman.core.db.models import (
     UserIdentity,
     UserReached,
 )
-from coreman.core.personal_credentials import cards, deliver, policy, store
+from coreman.core.personal_credentials import browser_secret, cards, deliver, policy, store
 from coreman.core.personal_credentials.policy import Capability, CredentialError
 from coreman.core.systems_catalog import member
 from coreman.core.timeutils import utcnow
@@ -61,11 +62,18 @@ AGENT_NOTE_DELIVER = (
     "已向用户发送安全表单。请简短告诉用户去填写，然后结束本轮；用户提交后平台直接把值交给"
     "这个业务系统操作，值不会进入你的环境，然后自动让你继续，续接消息里有调用结果。"
 )
+AGENT_NOTE_BROWSER = (
+    "已在私聊里给用户发了一张确认卡（没有输入框）。请简短告诉用户去确认，然后结束本轮；"
+    "用户点确认后平台以他的身份取出这个密钥、直接交给这个业务系统操作，值不会进入你的环境，"
+    "然后自动让你继续，续接消息里有调用结果。用户取消或超时不点，这个密钥就作废了。"
+)
 # 一次性交付续不上时，提交的值当场丢弃。
 DISCARDED = "对话已经变化，提交的内容已丢弃，请让 AI 员工重新发起。"
 
 
-def agent_note(cap: Capability, save: bool, *, deliver: bool = False) -> str:
+def agent_note(cap: Capability, save: bool, *, deliver: bool = False, browser: bool = False) -> str:
+    if browser:
+        return AGENT_NOTE_BROWSER
     if cap.origin_kind == "cron":
         return AGENT_NOTE_CRON
     if deliver:
@@ -147,6 +155,19 @@ class Opened:
     request_id: uuid.UUID
     save: bool
     deliver: bool = False
+    browser: bool = False
+
+
+def is_browser(row: CredentialRequest) -> bool:
+    """值来自 agent 在本人浏览器里取到的密钥（票据）：没有表单，本人在确认卡上点确认。"""
+    return isinstance(row.deliver, dict) and isinstance(row.deliver.get("source"), dict)
+
+
+def shown_keys(row: CredentialRequest) -> list[str]:
+    """卡片与通知里怎么称呼这份值：表单用变量名，浏览器取到的密钥用它的标签。"""
+    if is_browser(row):
+        return [f"「{row.deliver['source'].get('label') or '密钥'}」"]  # type: ignore[index]
+    return sorted(str(f["key"]) for f in row.fields)
 
 
 def _delivery(
@@ -201,6 +222,10 @@ async def open_request(
 ) -> Opened:
     """`issuance`（业务系统令牌签发配置）只在直接投递时用：发起时就按本人身份核对目标操作。"""
     bot, user = await capability_scope(session, cap)
+    if policy.is_browser_request(body):
+        return await _open_browser(
+            session, cipher, cap, bot, user, body, base_url=base_url, issuance=issuance, now=now
+        )
     parsed = policy.parse_request(body)
     if cap.origin_kind == "cron" and parsed.deliver is not None:
         raise CredentialError("invalid_fields", "定时任务里不能直接投递：请在对话里发起")
@@ -336,6 +361,173 @@ async def open_request(
     return Opened("form_sent", row.id, row.save, to_deliver is not None)
 
 
+async def _open_browser(
+    session: AsyncSession,
+    cipher: Cipher,
+    cap: Capability,
+    bot: Bot,
+    user: User,
+    body: Any,
+    *,
+    base_url: str,
+    issuance: Any,
+    now: datetime | None,
+) -> Opened:
+    """agent 在本人浏览器里取到的密钥：核对票据属于当前对话的本人、核对投递目标，再在私聊里
+    发一张确认卡（没有输入框）。本人点确认后才兑换并投递，取消或过期就作废票据。"""
+    parsed = policy.parse_browser_request(body)
+    secret_id = parsed.source.browser_secret
+    if cap.origin_kind != "chat":
+        raise CredentialError(
+            "invalid_fields", "浏览器取到的密钥只能在对话里交给用户确认：定时任务里不能使用"
+        )
+    origin = await session.get(Task, cap.task_id)
+    if (await origin_limits(session, origin))[1]:
+        raise CredentialError(
+            "deliver_refused", "本轮所有者不在场，不能使用浏览器取到的密钥：要等他在私聊里让你做"
+        )
+    # 核对投递目标与查看票据都会签发令牌、访问外部服务，中途要提交事务：都放在取锁之前。
+    to_deliver = await _deliver_target(session, issuance, bot, user, cap, parsed.deliver)
+    try:
+        endpoint = await browser_secret.endpoint(session, cipher, bot.id)
+        subject = await token_subject(session, user)
+        meta = await browser_secret.metadata(
+            session,
+            endpoint,
+            browser_secret.Caller(
+                issuance=issuance, user=user, subject=subject, bot_id=bot.id, task_id=cap.task_id
+            ),
+            secret_id,
+        )
+    except SubjectUnavailable:
+        raise CredentialError(
+            "deliver_refused", "当前用户在业务系统里没有可用的身份，无法以他的身份取出密钥"
+        ) from None
+    except browser_secret.BrowserSecretError as exc:
+        raise CredentialError(
+            "browser_secret_" + exc.code,
+            exc.message
+            + (
+                "：请重新用 secret.capture 取一次，再用新的票据发起"
+                if exc.code == browser_secret.GONE
+                else ""
+            ),
+        ) from None
+    if meta.owner != subject:
+        raise CredentialError(
+            "browser_secret_gone", "这个密钥不是当前对话的本人取到的：只能交给取密的本人确认"
+        )
+    now = now or utcnow()
+    expires_at = min(meta.expires_at, now + policy.REQUEST_TTL)
+    if expires_at <= now:
+        raise CredentialError(
+            "browser_secret_gone", "浏览器取到的密钥已过期：请重新用 secret.capture 取一次"
+        )
+    await store.lock(session, bot.id, user.id)
+    pending = await session.scalars(
+        select(CredentialRequest).where(
+            CredentialRequest.bot_id == bot.id,
+            CredentialRequest.user_id == user.id,
+            CredentialRequest.status == "open",
+            CredentialRequest.expires_at > now,
+        )
+    )
+    for existing in pending:
+        source = (existing.deliver or {}).get("source")
+        if isinstance(source, dict) and source.get("browser_secret") == secret_id:
+            # 同一张票据只发一张确认卡；去向不同也不另发，免得一张票据有两个去处。
+            return Opened("already_pending", existing.id, False, True, True)
+    reached = await session.get(UserReached, (bot.id, user.id), populate_existing=True)
+    identity = await _identity(session, user.id, bot.platform)
+    if reached is None or identity is None:
+        raise CredentialError(
+            "unreachable",
+            "浏览器取到的密钥只在私聊里确认：请先让用户在私聊里和 AI 员工说一句话，再重新发起",
+        )
+    if bot.platform == "wecom" and not await login_available(session, "wecom"):
+        raise CredentialError(
+            "login_unavailable", "企业微信网页登录未配置，无法发送确认页面，请联系管理员"
+        )
+    source = meta.stored() | {"system": endpoint.system.key}
+    row = CredentialRequest(
+        bot_id=bot.id,
+        user_id=user.id,
+        origin_kind=cap.origin_kind,
+        origin_task_id=cap.task_id,
+        origin_event_id=cap.event_id,
+        origin_chat_id=cap.chat_id,
+        origin_chat_type=cap.chat_type,
+        origin_session_key=cap.session_key,
+        origin_relay_session_id=cap.relay_session_id,
+        cron_job_id=None,
+        delivery_chat_id=reached.platform_chat_id,
+        fields=[
+            {
+                "key": policy.BROWSER_SECRET_KEY,
+                "label": (meta.label or "浏览器取到的密钥")[:50],
+                "secret": True,
+                "placeholder": "",
+            }
+        ],
+        purpose=parsed.purpose,
+        save=False,
+        deliver={**to_deliver, "source": source},
+        status="open",
+        expires_at=expires_at,
+    )
+    session.add(row)
+    await session.flush()
+    shown = deliver.label(row.deliver or {})
+    details = deliver.params_text(row.deliver or {})
+    expires = cards.expiry_text(expires_at, now)
+    payload: dict[str, Any]
+    if bot.platform == "feishu":
+        payload = {
+            "card": cards.confirm_card(
+                row.id,
+                bot_name=bot.name,
+                purpose=parsed.purpose,
+                source=source,
+                target=shown,
+                details=details,
+                expires=expires,
+            )
+        }
+    else:
+        payload = {
+            "markdown": cards.wecom_confirm_link(
+                bot_name=bot.name,
+                purpose=parsed.purpose,
+                source=source,
+                target=shown,
+                details=details,
+                url=page_url(base_url, row.id),
+                expires=expires,
+            )
+        }
+    item = await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform=bot.platform,
+        kind="send",
+        dedupe_key=f"credential-request:{row.id}:form",
+        target=_target(reached.platform_chat_id, user.id, identity),
+        payload=payload,
+    )
+    row.request_outbox_id = item.id if item else None
+    if reached.platform_chat_id != cap.chat_id:
+        await outbox.add(
+            session,
+            bot_id=bot.id,
+            platform=bot.platform,
+            kind="send",
+            dedupe_key=f"credential-request:{row.id}:notice",
+            target={"chat_id": cap.chat_id},
+            payload={"markdown": cards.BROWSER_GROUP_NOTICE},
+        )
+    return Opened("form_sent", row.id, False, True, True)
+
+
 async def _deliver_target(
     session: AsyncSession,
     issuance: Any,
@@ -398,7 +590,7 @@ async def origin_limits(
 
 @dataclass(frozen=True)
 class Submitted:
-    status: Literal["saved", "duplicate", "expired", "invalid"]
+    status: Literal["saved", "duplicate", "expired", "invalid", "declined"]
     message: str = ""
     keys: tuple[str, ...] = ()
 
@@ -423,6 +615,8 @@ async def submit(
         raise CredentialError("not_found", "表单不存在")
     if row.user_id != actor_id:
         raise CredentialError("forbidden", "只有发起人本人可以提交")
+    if is_browser(row):
+        raise CredentialError("invalid_values", "这张卡片不用填写：请点「确认提交」或「取消」")
     if row.status == "submitted":
         return Submitted("duplicate", "已经提交过了，无需重复提交")
     if row.status != "open":
@@ -538,6 +732,130 @@ async def _submit_delivery(
     return Submitted("saved", f"正在直接提交给{target}，完成后会告诉你结果。", tuple(keys))
 
 
+async def _browser_row(
+    session: AsyncSession, request_id: uuid.UUID, actor_id: uuid.UUID, now: datetime
+) -> tuple[CredentialRequest, Submitted | None]:
+    """确认卡上点按钮：核对是本人、是浏览器取密的请求、还没处理过也没过期。"""
+    row = await session.get(
+        CredentialRequest, request_id, with_for_update=True, populate_existing=True
+    )
+    if row is None:
+        raise CredentialError("not_found", "确认卡不存在")
+    if row.user_id != actor_id:
+        raise CredentialError("forbidden", "只有取密的本人可以确认")
+    if not is_browser(row):
+        raise CredentialError("invalid_values", "这张表单需要填写后提交")
+    if row.status == "submitted":
+        return row, Submitted("duplicate", "已经确认过了，无需重复操作")
+    if row.status != "open":
+        return row, Submitted("expired", "确认卡已失效，需要的话请让 AI 员工重新取一次")
+    if row.expires_at <= now:
+        await _close(session, row, "expired")
+        return row, Submitted(
+            "expired", "确认卡已过期（浏览器取到的密钥有效期很短），请让 AI 员工重新取一次"
+        )
+    return row, None
+
+
+async def confirm(
+    session: AsyncSession,
+    request_id: uuid.UUID,
+    *,
+    actor_id: uuid.UUID,
+    now: datetime | None = None,
+) -> Submitted:
+    """本人点了「确认提交」：排投递任务，由它以本人身份兑换票据再投递（外部请求不在这个事务里）。"""
+    now = now or utcnow()
+    row, done = await _browser_row(session, request_id, actor_id, now)
+    if done is not None:
+        return done
+    bot, user = await _owner(session, row.bot_id, row.user_id)
+    stored = row.deliver or {}
+    target = deliver.label(stored)
+    names = shown_keys(row)
+    row.status, row.submitted_at, row.updated_at = "submitted", now, now
+    task = await tasks.enqueue(
+        session,
+        NewTask(
+            bot_id=bot.id,
+            kind=DELIVER_KIND,
+            user_id=user.id,
+            dedupe_key=f"credential-request:{row.id}:deliver",
+            payload={"credential_request_id": str(row.id)},
+        ),
+    )
+    await record_audit(
+        session,
+        action="personal_credential.confirmed",
+        actor_id=user.id,
+        actor_login=user.login_name,
+        target_type="bot",
+        target_id=str(bot.id),
+        diff={
+            "keys": [policy.BROWSER_SECRET_KEY],
+            "source": "browser_secret",
+            "secret_id": stored["source"].get("browser_secret"),
+            "deliver": _call_name(stored),
+        },
+    )
+    if task is None:
+        await _update_card(session, bot, row, cards.failed_card(row.id, "确认没有排上，请重试。"))
+        await _discard_later(session, row)
+        return Submitted("saved", "确认没有排上，请让 AI 员工重新取一次。", tuple(names))
+    row.resume_task_id = task.id
+    await _update_card(
+        session, bot, row, cards.delivering_card(row.id, names, target), tag="delivering"
+    )
+    return Submitted("saved", f"正在直接提交给{target}，完成后会告诉你结果。", tuple(names))
+
+
+async def decline(
+    session: AsyncSession,
+    request_id: uuid.UUID,
+    *,
+    actor_id: uuid.UUID,
+    now: datetime | None = None,
+) -> Submitted:
+    """本人点了「取消」：不提交，作废票据。"""
+    now = now or utcnow()
+    row, done = await _browser_row(session, request_id, actor_id, now)
+    if done is not None:
+        return done
+    user = await session.get(User, row.user_id)
+    await _close(session, row, "cancelled", cards.declined_card(row.id))
+    await record_audit(
+        session,
+        action="personal_credential.declined",
+        actor_id=row.user_id,
+        actor_login=user.login_name if user else None,
+        target_type="bot",
+        target_id=str(row.bot_id),
+        diff={
+            "keys": [policy.BROWSER_SECRET_KEY],
+            "source": "browser_secret",
+            "secret_id": (row.deliver or {}).get("source", {}).get("browser_secret"),
+            "deliver": _call_name(row.deliver or {}),
+        },
+    )
+    return Submitted("declined", "已取消，没有提交，浏览器里取到的密钥已作废。")
+
+
+async def _discard_later(session: AsyncSession, row: CredentialRequest) -> None:
+    """没用上的票据交给投递任务尽力作废（外部请求不在这个事务里做）。"""
+    if not is_browser(row):
+        return
+    await tasks.enqueue(
+        session,
+        NewTask(
+            bot_id=row.bot_id,
+            kind=DELIVER_KIND,
+            user_id=row.user_id,
+            dedupe_key=f"credential-request:{row.id}:discard",
+            payload={"credential_request_id": str(row.id), "discard": True},
+        ),
+    )
+
+
 def _call_name(stored: dict[str, Any]) -> str:
     return f"{stored.get('system')}.{stored.get('operation_id')}"
 
@@ -593,7 +911,11 @@ async def delivered(
         return False
     row.deliver = {**row.deliver, "outcome": outcome}
     row.updated_at = utcnow()
+    if "sending_at" not in row.deliver:
+        # 浏览器取到的密钥没走到投递（核对不通过、兑换失败、中途断了）：票据可能还在，作废它。
+        await _discard_later(session, row)
     keys = sorted(str(f["key"]) for f in row.fields)
+    names = shown_keys(row)
     target = deliver.label(row.deliver)
     await record_audit(
         session,
@@ -618,7 +940,7 @@ async def delivered(
         else "没能继续之前的对话，需要的话请重新发起刚才的请求。"
     )
     await _update_card(
-        session, bot, row, cards.delivered_card(row.id, keys, target, outcome, tail), tag="done"
+        session, bot, row, cards.delivered_card(row.id, names, target, outcome, tail), tag="done"
     )
     if not continuing or bot.platform == "wecom":
         line = cards.result_line(target, outcome)
@@ -882,7 +1204,10 @@ async def _close(
     row.status, row.updated_at = status, utcnow()
     bot = await session.get(Bot, row.bot_id)
     if bot is not None:
-        await _update_card(session, bot, row, card or cards.expired_card(row.id))
+        default = cards.browser_expired_card if is_browser(row) else cards.expired_card
+        await _update_card(session, bot, row, card or default(row.id))
+    # 浏览器取到的密钥没有用上（取消、过期）：作废票据。
+    await _discard_later(session, row)
 
 
 async def cancel(session: AsyncSession, request_id: uuid.UUID, message: str) -> None:

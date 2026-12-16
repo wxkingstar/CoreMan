@@ -186,6 +186,11 @@ export default {
     savedHint: "可以回到聊天里了，AI 员工会继续之前的任务。",
     expiresAt: "有效期至 {time}",
     loadError: "无法打开这张表单",
+    titleBrowser: "确认提交浏览器里取到的密钥",
+    confirm: "确认提交",
+    cancel: "取消",
+    confirmed: "已确认",
+    declined: "已取消",
     closed: {
       submitted: "这张表单已经提交过了。",
       expired: "表单已过期，请让 AI 员工重新发起。",

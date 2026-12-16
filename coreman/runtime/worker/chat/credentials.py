@@ -104,6 +104,20 @@ def guidance(origin_kind: str) -> str:
             "body 字段，必须在 `secret_fields` 里；"
             "`fields` 只能有一个 secret 字段，`save` 为 false。"
             "用户提交后续接消息会告诉你调用结果，照结果如实回复。\n"
+            "在用户本人的浏览器里用 `secret.capture` 取到的密钥（脚本结果里只有句柄 "
+            '`{"$secret":"bsec_…"}`）不要设法读出来，把句柄编号放进 `source` 交给平台，'
+            "不写 `fields` 和 `save`，`deliver` 同上：\n"
+            "```bash\n"
+            'curl -sS -X POST "$COREMAN_CREDENTIAL_URL" '
+            '-H "Authorization: Bearer $COREMAN_CREDENTIAL_TOKEN" '
+            "-H 'Content-Type: application/json' "
+            """-d '{"source":{"browser_secret":"bsec_…"},"purpose":"把你的 Demo 系统密码设置好","""
+            """"deliver":{"system":"demo","operation_id":"setDemoSecret","field":"secret"}}'\n"""
+            "```\n"
+            "平台会在私聊里发一张确认卡，用户每次都要点「确认提交」，平台才以他的身份取出密钥、"
+            "直接提交给那个操作；只能这样投递，不能存成个人凭证。只有取密的本人、只在对话里能用。"
+            "提示密钥已失效（`browser_secret_gone`，或续接消息这样说）时，重新用 `secret.capture` "
+            "取一次再发起。\n"
         )
     return (
         "\n\n# 个人凭证\n"

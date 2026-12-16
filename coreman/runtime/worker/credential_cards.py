@@ -77,6 +77,15 @@ async def _submit(
     )
     if speaker.user_id is None:
         return "not_owner"
+    decision = action.get("decision")
+    if decision in ("confirm", "decline"):
+        # 浏览器取到的密钥的确认卡：点的是「确认提交」还是「取消」。
+        decide = service.confirm if decision == "confirm" else service.decline
+        try:
+            decided = await decide(session, request_id, actor_id=speaker.user_id)
+        except CredentialError as exc:
+            return _ERRORS.get(exc.code, exc.code)
+        return decided.status
     try:
         values = json.loads(ctx.cipher.decrypt(sealed, policy.sealed_aad(request_id)))
     except (DecryptError, ValueError):

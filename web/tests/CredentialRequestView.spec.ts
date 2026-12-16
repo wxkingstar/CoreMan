@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
 import { beforeEach, expect, it, vi } from 'vitest'
 vi.mock('vue-router', async (orig) => ({ ...(await orig<typeof import('vue-router')>()), useRoute: () => ({ params: { id: 'r1' } }) }))
-vi.mock('@/api/personalCredentials', () => ({ personalCredentials: { request: vi.fn(), submit: vi.fn() } }))
+vi.mock('@/api/personalCredentials', () => ({ personalCredentials: { request: vi.fn(), submit: vi.fn(), confirm: vi.fn(), cancel: vi.fn() } }))
 import { personalCredentials, type CredentialRequest } from '@/api/personalCredentials'
 import CredentialRequestView from '@/views/CredentialRequestView.vue'
 import { i18n } from '@/i18n'
@@ -150,5 +150,50 @@ it('a typed value takes precedence over the pick', async () => {
   await wrapper.get('input[data-test="field-DEMO_PIN"]').setValue('pin-000111')
   await wrapper.get('form').trigger('submit'); await flushPromises()
   expect(personalCredentials.submit).toHaveBeenCalledWith('r1', { DEMO_USERNAME: 'alice', DEMO_PIN: 'pin-000111' }, {})
+  wrapper.unmount()
+})
+
+const browserRequest: CredentialRequest = {
+  ...open,
+  fields: [{ key: 'BROWSER_SECRET', label: 'Demo 授权码', secret: true, placeholder: '' }],
+  save: false,
+  purpose: '把授权码设置到 Demo 系统',
+  security_note: '🔑 点「确认提交」后，CoreMan 以你的身份取出这个密钥并直接提交',
+  deliver_details: '操作 demo.setDemoSecret，其余参数：路径：id=42',
+  browser_secret: {
+    label: 'Demo 授权码', length: 16, origin: 'https://mail.example.com/settings', agent: 'agent:demo', device: 'Laptop',
+    possibly_exposed: false,
+    lines: ['密钥：「Demo 授权码」（标签由 AI 员工填写），16 个字符，内容不显示。', '读取自页面：https://mail.example.com/settings（只说明是从这个页面读到的，不说明它属于谁、该用在哪）。'],
+    warning: null,
+  },
+}
+
+it('shows a browser secret without any input and confirms it', async () => {
+  vi.mocked(personalCredentials.request).mockResolvedValue(browserRequest)
+  vi.mocked(personalCredentials.confirm).mockReset().mockResolvedValue({ status: 'saved', message: '正在直接提交给「Demo」的「设置授权码」，完成后会告诉你结果。' })
+  const wrapper = render(); await flushPromises()
+  expect(wrapper.find('input').exists()).toBe(false)
+  expect(wrapper.text()).toContain('标签由 AI 员工填写')
+  expect(wrapper.text()).toContain('https://mail.example.com/settings')
+  expect(wrapper.text()).toContain('demo.setDemoSecret')
+  expect(wrapper.find('[data-test="exposed"]').exists()).toBe(false)
+  await wrapper.get('[data-test="confirm"]').trigger('click'); await flushPromises()
+  expect(personalCredentials.confirm).toHaveBeenCalledWith('r1')
+  expect(personalCredentials.submit).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-test="saved"]').text()).toContain('正在直接提交')
+  wrapper.unmount()
+})
+
+it('warns only when the secret may have been read and lets the owner cancel', async () => {
+  vi.mocked(personalCredentials.request).mockResolvedValue({
+    ...browserRequest,
+    browser_secret: { ...browserRequest.browser_secret!, possibly_exposed: true, warning: '⚠️ 取这个密钥之前，AI 员工可能已经读到过它' },
+  })
+  vi.mocked(personalCredentials.cancel).mockReset().mockResolvedValue({ status: 'declined', message: '已取消，没有提交，浏览器里取到的密钥已作废。' })
+  const wrapper = render(); await flushPromises()
+  expect(wrapper.get('[data-test="exposed"]').text()).toContain('可能已经读到过')
+  await wrapper.get('[data-test="cancel"]').trigger('click'); await flushPromises()
+  expect(personalCredentials.cancel).toHaveBeenCalledWith('r1')
+  expect(wrapper.get('[data-test="saved"]').text()).toContain('已作废')
   wrapper.unmount()
 })

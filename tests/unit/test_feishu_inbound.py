@@ -232,6 +232,21 @@ def test_credential_form_is_sealed_before_persistence():
     assert raw["event"]["action"]["form_value"] == {"DEMO_PIN": "pin-778899"}
 
 
+def test_browser_secret_confirm_click_carries_only_the_decision():
+    from coreman.core.crypto import Cipher
+
+    cipher = Cipher(b"\x07" * 32)
+    rid = uuid.uuid4()
+    for decision in ("confirm", "decline"):
+        value = {"task_id": f"credential@{rid}", "decision": decision}
+        message = normalize_event(_click_event(value), cipher=cipher, **KW)
+        assert message is not None and message.card_action["card_type"] == "credential"
+        assert message.card_action["decision"] == decision
+    forged = {"task_id": f"credential@{rid}", "decision": "approve_all"}
+    message = normalize_event(_click_event(forged), cipher=cipher, **KW)
+    assert message is not None and "decision" not in message.card_action
+
+
 def test_credential_form_without_cipher_is_dropped():
     raw = _form_submit(f"credential@{uuid.uuid4()}", {"DEMO_PIN": "pin-778899"})
     assert normalize_event(raw, **KW) is None

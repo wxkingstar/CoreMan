@@ -64,6 +64,11 @@ class BusinessSystem(TimestampMixin, Base):
     # mcp：系统本身是一个 MCP 服务（mcp_url），运行时每轮带着发言者令牌挂载它。
     token_delivery: Mapped[str] = mapped_column(Text, server_default=text("'env'"))
     mcp_url: Mapped[str | None] = mapped_column(Text)
+    # MCP 系统里浏览器取密票据接口的地址（一般是集群内地址，与公开的 mcp_url 不同）：平台以
+    # 本人身份在服务端查看、兑换、作废 agent 在本人浏览器里取到的密钥。只在 mcp 系统上填写。
+    browser_secrets_url: Mapped[str | None] = mapped_column(Text)
+    # 这些接口要求的服务密钥（请求头 X-Redeem-Key），用平台密钥加密；接口只写不读。
+    browser_secrets_key_enc: Mapped[str | None] = mapped_column(Text)
     # 授权给机器人时自动安装的技能，一般是这个系统的用法说明。
     companion_skill_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("skills.id", ondelete="SET NULL")
