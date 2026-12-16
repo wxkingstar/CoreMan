@@ -1,4 +1,4 @@
-"""受管模式和全局发布命令只通过管理 API 操作。"""
+"""个人助理全局发布命令只通过管理 API 操作。"""
 
 import argparse
 import hashlib
@@ -64,19 +64,9 @@ async def test_ambiguous_owner_and_id_prefix() -> None:
             await resolve_assistant(AdminClient(http, None), "1234")
 
 
-async def test_opt_in(capsys: pytest.CaptureFixture[str]) -> None:
-    path = f"{BASE}/{ID}/managed-extensions"
-    calls = await run("assistants", "extensions", "impact", "alice", response={"direct": ["erp"]})
-    assert calls == [("GET", BASE, None), ("GET", path, None)]
-    assert "erp" in capsys.readouterr().out
-    calls = await run("assistants", "extensions", "enable", ID[:8], "--yes")
-    assert calls[-1] == ("PUT", path, {"enabled": True})
-
-
 @pytest.mark.parametrize(
     "command",
     [
-        ["enable", "alice"],
         ["prepare", "--skill-id", ID, "--revision", "3"],
         ["publish", ID, "--digest", DIGEST],
         ["revoke", ID],
@@ -110,7 +100,8 @@ async def test_global_releases(capsys: pytest.CaptureFixture[str]) -> None:
     assert await run(*args, "revoke", ID, "--yes") == [("DELETE", f"{EXT}/{ID}", None)]
 
 
-async def test_mcp_policy() -> None:
+async def test_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
+    tools = [{"name": "区域:查询", "access": "read"}, {"name": "update_order", "access": "write"}]
     calls = await run(
         "assistants",
         "extensions",
@@ -120,12 +111,15 @@ async def test_mcp_policy() -> None:
         "--revision",
         "7",
         "--tool",
-        "get_order:id,region",
+        "区域:查询:read",
         "--tool",
-        "list_regions",
+        "update_order:write",
         "--background",
         "--yes",
-        "--json",
+        response={
+            "files": [],
+            "tools": [{**tools[0], "readOnlyHint": False, "destructiveHint": True}, tools[1]],
+        },
     )
     assert calls == [
         (
@@ -135,13 +129,32 @@ async def test_mcp_policy() -> None:
                 "system_key": "erp",
                 "revision": 7,
                 "background": True,
-                "tools": [
-                    {"name": "get_order", "fields": ["id", "region"]},
-                    {"name": "list_regions", "fields": []},
-                ],
+                "tools": tools,
             },
         )
     ]
+    out = capsys.readouterr().out
+    assert "区域:查询" in out and "update_order" in out and "Tower" in out
+    assert "readOnlyHint" in out and "destructiveHint" in out and "否" in out and "是" in out
+
+
+@pytest.mark.parametrize(
+    "tool", ["get_item", "get_item:id", ":read", "a b:read", "a\x7fb:write", "a" * 129 + ":read"]
+)
+async def test_invalid_mcp_policy(tool: str) -> None:
+    with pytest.raises(CliError, match="工具名"):
+        await run(
+            "assistants",
+            "extensions",
+            "prepare",
+            "--system-key",
+            "erp",
+            "--revision",
+            "7",
+            "--tool",
+            tool,
+            "--yes",
+        )
 
 
 async def test_review_archive(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

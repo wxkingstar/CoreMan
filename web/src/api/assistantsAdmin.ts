@@ -5,8 +5,6 @@ export interface AssistantRow {
   bot_id: string
   state: 'provisioning' | 'active' | 'deprovisioning' | 'deprovisioned' | null
   enabled: boolean
-  managed_extensions: boolean
-  extensions_supported: boolean
   created_at: string | null
   owner: { id: string; login_name: string | null; display_name: string }
   relay: { id: string; name: string } | null
@@ -31,10 +29,16 @@ export interface AssistantRow {
   last_non_owner_access_at: string | null
 }
 
-export interface ExtensionTool { name: string; fields: string[] }
+export interface ExtensionTool { name: string; access: 'read' | 'write' }
+export interface ReviewedTool extends ExtensionTool {
+  schema_digest?: string
+  inputSchema?: Record<string, unknown>
+  readOnlyHint?: boolean | null
+  destructiveHint?: boolean | null
+}
 interface ExtensionPolicy { background: boolean; tools: ExtensionTool[] }
 interface ExtensionSource { skill_id: string | null; system_key: string | null; revision: number }
-interface ExtensionRelease extends ExtensionPolicy { id: string; digest: string; size: number }
+interface ExtensionRelease extends ExtensionPolicy { id: string; digest: string; size: number; tools: ReviewedTool[] }
 export interface ExtensionPreview extends ExtensionRelease { files: string[] }
 export interface ExtensionTarget extends ExtensionSource {
   name: string
@@ -47,8 +51,6 @@ const root = '/api/admin/assistants'
 const extensions = `${root}/extensions`
 export const assistantsAdmin = {
   list: () => call<{ items: AssistantRow[] }>(http.get(root)),
-  impact: (botId: string) => call<{ direct: string[] }>(http.get(`${root}/${botId}/managed-extensions`)),
-  enableManaged: (botId: string) => call<{ enabled: boolean }>(http.put(`${root}/${botId}/managed-extensions`, { enabled: true })),
   extensions: () => call<{ targets: ExtensionTarget[] }>(http.get(extensions)),
   // 预览 Git 技能需要等服务端拉取仓库，克隆本身最长可用 180 秒。
   prepare: (body: ExtensionSource & ExtensionPolicy) => call<ExtensionPreview>(http.post(`${extensions}/prepare`, body, { timeout: 200000 })),

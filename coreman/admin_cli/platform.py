@@ -8,6 +8,7 @@ import json
 import mimetypes
 import os
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -1945,19 +1946,19 @@ def register_assistants(sub: Any) -> None:
     p = leaf(ops, "deprovision", "停用某人的个人助理（不可撤销）", assistants_deprovision)
     p.add_argument("assistant", metavar="助理", help=ref)
     add_yes(p)
-    ext = group(ops, "extensions", "全局发布技能与 MCP，按助理启用受管模式")
-    p = leaf(ext, "impact", "预览切换受管模式后不再直连的系统", extensions_impact)
-    p.add_argument("assistant", metavar="助理", help=ref)
-    p = leaf(ext, "enable", "切换受管模式（不可回退，先用 impact 预览）", extensions_enable)
-    p.add_argument("assistant", metavar="助理", help=ref)
-    add_yes(p)
+    ext = group(ops, "extensions", "为所有个人助理统一发布技能与 MCP")
     leaf(ext, "list", "列出全局目录、当前版本与发布状态", extensions_list)
     p = leaf(ext, "prepare", "生成候选，替换同一项的旧候选", extensions_prepare)
     target = p.add_mutually_exclusive_group(required=True)
     target.add_argument("--skill-id", type=UUID, help="目录里的 Git 或账号池 MCP 技能 id")
     target.add_argument("--system-key", help="业务系统 MCP 标识")
     p.add_argument("--revision", type=int, required=True, help="list 中的目录版本")
-    p.add_argument("--tool", action="append", help="只读 MCP 工具名[:参数名,参数名]，可重复")
+    p.add_argument(
+        "--tool",
+        action="append",
+        metavar="NAME:ACCESS",
+        help="MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批），可重复",
+    )
     p.add_argument("--background", action="store_true", help="允许后台任务使用")
     add_yes(p)
     p = leaf(ext, "archive", "下载本人生成的 Git 候选包并校验摘要", extensions_archive)
@@ -1997,8 +1998,6 @@ async def assistants_list(c: AdminClient, args: argparse.Namespace) -> int:
             ("所有者", assistant_owner),
             ("状态", "state"),
             ("启用", "enabled"),
-            ("受管", "managed_extensions"),
-            ("支持受管", "extensions_supported"),
             ("在班", "on_shift"),
             (
                 "节点",
@@ -2053,30 +2052,6 @@ async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> in
     return 0
 
 
-async def extensions_impact(c: AdminClient, args: argparse.Namespace) -> int:
-    row = await resolve_assistant(c, args.assistant)
-    data = await c.get(f"{ASSISTANTS}/{row['bot_id']}/managed-extensions")
-    if args.json:
-        output.dump(data)
-    else:
-        print(f"{assistant_owner(row)} 的助理切换后将开启新会话，不能回退。")
-        output.fields(data, [("不再直连的系统", "direct")])
-    return 0
-
-
-async def extensions_enable(c: AdminClient, args: argparse.Namespace) -> int:
-    row = await resolve_assistant(c, args.assistant)
-    require_yes(args, f"为 {assistant_owner(row)} 启用受管模式（开启新会话，停止直连）")
-    data = await c.request(
-        "PUT", f"{ASSISTANTS}/{row['bot_id']}/managed-extensions", body={"enabled": True}
-    )
-    if args.json:
-        output.dump(data)
-    else:
-        print(f"已为 {assistant_owner(row)} 的助理启用受管模式")
-    return 0
-
-
 async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
     rows = (await c.get(EXTENSIONS))["targets"]
     if args.json:
@@ -2103,8 +2078,12 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
     require_yes(args, f"为 {args.skill_id or args.system_key} 生成候选并替换旧候选")
     tools = []
     for item in args.tool or []:
-        name, _, fields = item.partition(":")
-        tools.append({"name": name, "fields": fields.split(",") if fields else []})
+        name, _, access = item.rpartition(":")
+        if not name or access not in ("read", "write"):
+            raise CliError("--tool 请指定工具名:read 或工具名:write")
+        if len(name) > 128 or any(c.isspace() or unicodedata.category(c) == "Cc" for c in name):
+            raise CliError("工具名最长 128 个字符，不能包含空白或控制字符")
+        tools.append({"name": name, "access": access})
     data = await c.request(
         "POST",
         f"{EXTENSIONS}/prepare",
@@ -2119,10 +2098,24 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
                 ("候选 id", "id"),
                 ("SHA-256", "digest"),
                 ("后台", "background"),
-                ("只读工具与参数", "tools"),
                 ("文件", lambda r: json.dumps(r["files"], ensure_ascii=False)),
             ],
         )
+        if data["tools"]:
+            print(
+                "上游提示仅供参考，以管理员选择为准。"
+                "read 直接调用，write 需所有者逐次在 Tower 审批。"
+            )
+            output.table(
+                data["tools"],
+                [
+                    ("工具", "name"),
+                    ("管理员选择", "access"),
+                    ("readOnlyHint", "readOnlyHint"),
+                    ("destructiveHint", "destructiveHint"),
+                    ("参数摘要", "schema_digest"),
+                ],
+            )
     return 0
 
 

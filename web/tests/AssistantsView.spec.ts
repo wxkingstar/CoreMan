@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), impact: vi.fn(), deprovision: vi.fn(), enableManaged: vi.fn(), extensions: vi.fn() } }))
+vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), deprovision: vi.fn(), extensions: vi.fn() } }))
 
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
 import { i18n } from '@/i18n'
@@ -14,7 +14,6 @@ import AssistantsView from '@/views/AssistantsView.vue'
 const t = i18n.global.t
 const row = (over: Partial<AssistantRow>): AssistantRow => ({
   bot_id: 'b1', state: 'active', enabled: true, created_at: '2026-11-10T00:00:00Z',
-  managed_extensions: false, extensions_supported: true,
   owner: { id: 'u1', login_name: 'zhangsan', display_name: '张三' },
   relay: { id: 'r1', name: 'n1/claude' }, node: { id: 'n1', name: 'pool-1', online: true },
   lifecycle: null, on_shift: true,
@@ -34,8 +33,6 @@ beforeEach(() => {
     ],
   })
   vi.mocked(assistantsAdmin.deprovision).mockReset().mockResolvedValue({ bot_id: 'b1', state: 'deprovisioning' })
-  vi.mocked(assistantsAdmin.impact).mockReset().mockResolvedValue({ direct: ['stock'] })
-  vi.mocked(assistantsAdmin.enableManaged).mockReset().mockResolvedValue({ enabled: true })
   vi.spyOn(ElMessage, 'success').mockReturnValue({ close: () => {} })
 })
 
@@ -74,31 +71,6 @@ describe('personal assistants (admin)', () => {
     vi.mocked(assistantsAdmin.list).mockResolvedValue({ items: [] })
     const wrapper = render(); await flushPromises()
     expect(wrapper.text()).toContain(t('assistant.admin.empty'))
-    wrapper.unmount()
-  })
-
-  it('requires explicit confirmation and never offers a way back to direct token access', async () => {
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValue('confirm' as never)
-    const wrapper = render(); await flushPromises()
-    const button = wrapper.get('[data-test="managed-b1"]')
-    await button.trigger('click'); await flushPromises()
-    expect(confirm.mock.calls[0][0]).toContain('stock')
-    expect(confirm.mock.calls[0][0]).toContain(t('assistant.admin.enableManaged', { name: '张三 (zhangsan)' }))
-    expect(assistantsAdmin.enableManaged).not.toHaveBeenCalled()
-    await button.trigger('click'); await flushPromises()
-    expect(assistantsAdmin.enableManaged).toHaveBeenCalledWith('b1')
-    expect(wrapper.find('[data-test="managed-b1"]').exists()).toBe(false)
-    expect(wrapper.text()).toContain(t('assistant.admin.enabled'))
-    wrapper.unmount()
-  })
-
-  it('disables opt-in on unsupported, disabled or inactive assistants', async () => {
-    vi.mocked(assistantsAdmin.list).mockResolvedValue({ items: [
-      row({ extensions_supported: false }), row({ bot_id: 'b2', state: 'provisioning' }), row({ bot_id: 'b3', enabled: false }),
-    ] })
-    const wrapper = render(); await flushPromises()
-    for (const id of ['b1', 'b2', 'b3']) expect(wrapper.get(`[data-test="managed-${id}"]`).attributes('disabled')).toBeDefined()
-    expect(wrapper.text()).toContain(t('assistant.admin.unsupported'))
     wrapper.unmount()
   })
 

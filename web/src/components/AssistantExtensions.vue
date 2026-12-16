@@ -2,7 +2,7 @@
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { assistantsAdmin, type ExtensionPreview, type ExtensionTarget, type ExtensionTool } from '@/api/assistantsAdmin'
+import { assistantsAdmin, type ExtensionPreview, type ExtensionTarget, type ExtensionTool, type ReviewedTool } from '@/api/assistantsAdmin'
 import LoadState from '@/components/LoadState.vue'
 import { errorMessage } from '@/utils/errors'
 
@@ -11,10 +11,14 @@ defineEmits<{ closed: [] }>()
 const visible = ref(true), loading = ref(false), busy = ref(false), error = ref('')
 const targets = ref<ExtensionTarget[]>([])
 const selected = ref<ExtensionTarget | null>(null), preview = ref<ExtensionPreview | null>(null)
-const background = ref(false), toolText = ref('')
-const readTool = /^(get|list|search|read|describe|lookup|find|fetch|count)[_.-][A-Za-z0-9_.-]+$/
-const fieldName = /^\p{ID_Start}\p{ID_Continue}{0,63}$/u
-const formatTools = (tools: ExtensionTool[]) => tools.map(({ name, fields }) => [name, ...fields].join(' ')).join('\n')
+const background = ref(false)
+const drafts = ref<{ name: string; access?: ExtensionTool['access'] }[]>([])
+const formatTools = (tools: ExtensionTool[]) => tools.map(({ name, access }) => `${name} · ${t('assistant.extensions.' + access)}`).join('\n')
+function conflicts(tool: ReviewedTool) {
+  return tool.access === 'read'
+    ? tool.readOnlyHint === false || tool.destructiveHint === true
+    : tool.readOnlyHint === true
+}
 const label = (target: ExtensionTarget) => target.system_key ? `${target.name} (${target.system_key})` : target.name
 
 async function load() {
@@ -31,28 +35,24 @@ onMounted(load)
 function select(target: ExtensionTarget) {
   selected.value = target
   background.value = false
-  toolText.value = formatTools(target.release?.tools ?? [])
+  drafts.value = target.release?.tools.length
+    ? target.release.tools.map(({ name, access }) => ({ name, access }))
+    : [{ name: '' }]
 }
 async function prepare(target: ExtensionTarget) {
   const { skill_id, system_key, revision } = target
   const tools: ExtensionTool[] = []
   if (target.kind !== 'git') {
-    for (const line of toolText.value.split('\n')) {
-      if (!line.trim()) continue
-      const [name, ...fields] = line.trim().split(/\s+/)
-      if (name.length > 100 || !readTool.test(name) || tools.some((tool) => tool.name === name)) {
+    for (const { name, access } of drafts.value) {
+      if (!name || [...name].length > 128 || /[\p{White_Space}\p{Cc}]/u.test(name) || tools.some((tool) => tool.name === name)) {
         ElMessage.error(t('assistant.extensions.invalidTool', { name }))
         return
       }
-      if (fields.length > 32 || fields.some((field) => !fieldName.test(field))) {
-        ElMessage.error(t('assistant.extensions.invalidFields', { name }))
+      if (!access) {
+        ElMessage.error(t('assistant.extensions.chooseAccess', { name }))
         return
       }
-      tools.push({ name, fields })
-    }
-    if (!tools.length || tools.length > 32) {
-      ElMessage.error(t('assistant.extensions.toolLimit'))
-      return
+      tools.push({ name, access })
     }
   }
   busy.value = true
@@ -97,7 +97,30 @@ async function revoke(target: ExtensionTarget) {
         <p>{{ t('assistant.extensions.review') }}</p>
         <code>SHA-256 {{ preview.digest }} · {{ preview.size }} B</code>
         <p>{{ t(preview.background ? 'assistant.extensions.background' : 'assistant.extensions.attended') }}</p>
-        <pre v-if="preview.tools.length">{{ formatTools(preview.tools) }}</pre>
+        <p v-if="preview.tools.length">
+          {{ t('assistant.extensions.hints') }}
+        </p>
+        <article
+          v-for="tool in preview.tools"
+          :key="tool.name"
+        >
+          <strong>{{ tool.name }}</strong> ·
+          <el-tag :type="tool.access === 'write' ? 'warning' : 'info'">
+            {{ t('assistant.extensions.' + tool.access) }}
+          </el-tag>
+          <div>readOnlyHint · {{ tool.readOnlyHint ?? '—' }}　destructiveHint · {{ tool.destructiveHint ?? '—' }}</div>
+          <div
+            v-if="conflicts(tool)"
+            class="problem"
+          >
+            {{ t('assistant.extensions.conflict') }}
+          </div>
+          <details v-if="tool.inputSchema || tool.schema_digest">
+            <summary>inputSchema</summary>
+            <code v-if="tool.schema_digest">{{ tool.schema_digest }}</code>
+            <pre v-if="tool.inputSchema">{{ JSON.stringify(tool.inputSchema, null, 2) }}</pre>
+          </details>
+        </article>
         <p v-if="preview.files.length">
           <a
             :href="'/api/admin/assistants/extensions/' + preview.id + '/archive'"
@@ -116,15 +139,45 @@ async function revoke(target: ExtensionTarget) {
           v-if="selected.kind !== 'git'"
           :label="t('assistant.extensions.tools')"
         >
-          <el-input
-            v-model="toolText"
-            type="textarea"
-            :rows="5"
-            placeholder="get_item id locale"
-          />
           <div class="hint">
             {{ t('assistant.extensions.toolsHint') }}
           </div>
+          <div
+            v-for="(tool, index) in drafts"
+            :key="index"
+            class="tool"
+          >
+            <el-input
+              v-model="tool.name"
+              :aria-label="t('assistant.extensions.toolName')"
+              :placeholder="t('assistant.extensions.toolName')"
+              @input="tool.access = undefined"
+            />
+            <el-radio-group v-model="tool.access">
+              <el-radio-button value="read">
+                {{ t('assistant.extensions.read') }}
+              </el-radio-button>
+              <el-radio-button value="write">
+                {{ t('assistant.extensions.write') }}
+              </el-radio-button>
+            </el-radio-group>
+            <el-button
+              v-if="drafts.length > 1"
+              link
+              type="danger"
+              data-test="remove"
+              @click="drafts.splice(index, 1)"
+            >
+              {{ t('assistant.extensions.remove') }}
+            </el-button>
+          </div>
+          <el-button
+            :disabled="drafts.length >= 32"
+            data-test="add"
+            @click="drafts.push({ name: '' })"
+          >
+            {{ t('assistant.extensions.add') }}
+          </el-button>
         </el-form-item>
         <el-checkbox v-model="background">
           {{ t('assistant.extensions.background') }}
@@ -220,6 +273,9 @@ async function revoke(target: ExtensionTarget) {
 .targets { max-height: 54vh; overflow-y: auto; }
 article { padding: 16px 0; border-top: 1px solid var(--el-border-color-lighter); }
 header { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.tool { width: 100%; display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.tool .el-input { flex: 1 1 180px; }
+.hint { line-height: 1.6; margin-bottom: 8px; }
 .hint, code { color: var(--el-text-color-secondary); font-size: 12px; }
 .problem { color: var(--el-color-danger); }
 code { display: block; margin-top: 6px; }
