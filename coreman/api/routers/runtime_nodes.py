@@ -785,7 +785,11 @@ async def session_events(
                 if response.status_code != 200:
                     yield b"event: unavailable\ndata: {}\n\n"
                     return
-                async for chunk in response.aiter_bytes():
-                    yield chunk
+                try:
+                    async for chunk in response.aiter_bytes():
+                        yield chunk
+                except httpx.TransportError:
+                    # 运行时调用到期或节点断开：按流结束处理，查看页的 EventSource 会自己重连。
+                    return
 
     return StreamingResponse(stream(), media_type="text/event-stream", headers=NO_STORE)
