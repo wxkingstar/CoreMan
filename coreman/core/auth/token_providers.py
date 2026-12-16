@@ -144,7 +144,7 @@ class HTTPTokenProvider:
                 or started + expires <= time.time()
             ):
                 raise TokenProviderError("invalid_response")
-        except (httpx.HTTPError, TimeoutError, ValueError, TypeError):
+        except (httpx.HTTPError, TimeoutError, ValueError, TypeError, RecursionError):
             # Never pass exception text/response bodies through task logs or model prompts.
             raise TokenProviderError("issuer_unavailable") from None
         return IssuedToken(value, expires, started + expires, "bearer", jwt_id(value))

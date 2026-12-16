@@ -19,6 +19,7 @@ from coreman.core.assistants import platform_turns
 from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.assistants.kinds import BOT_HELP_KIND, COLD_START_KIND
 from coreman.core.assistants.records import is_assistant
+from coreman.core.auth.private_mcp_turn import attest_private_turn, deletion_reply
 from coreman.core.auth.system_access import build_system_access, mcp_runtime_supported
 from coreman.core.auth.token_issues import record_issues
 from coreman.core.bus import tasks
@@ -692,7 +693,28 @@ class OpenStage(ChatStageBase):
         )
         if ctx.task.payload.get("origin") != "dispatch":
             # 调度员只安排不干活：调度回合不挂业务系统令牌。
-            env.update(access.env)
+            # 只给真人发起的私聊证明，单人群、后台轮次和其他员工没有。密钥留在 worker。
+            env.update(
+                attest_private_turn(
+                    access.env,
+                    bot_id=str(bot.id),
+                    confirmation_text=deletion_reply(intake.inbound.payload),
+                    single=(
+                        bot.platform == intake.inbound.platform == "feishu"
+                        and bot.id == intake.inbound.bot_id
+                        and intake.chat_id == intake.inbound.chat_id
+                        and intake.inbound.kind == "message"
+                        and intake.chat_type == intake.inbound.chat_type == "single"
+                        and not intake.solo
+                    ),
+                    direct=(
+                        not (origin or unattended or discussion or joined or cold_start)
+                        and ctx.task.inbound_event_id is not None
+                        and ctx.task.inbound_event_id == intake.inbound.id
+                        and intake.speaker.known
+                    ),
+                )
+            )
             # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。池里的账号是技能的
             # 凭据，代理只认员工和技能、不分读写：告警回合与讨论汇总不下发技能的环境变量
             # （上面的 bot_env），这份凭据同样不下发。
@@ -1084,7 +1106,10 @@ class OpenStage(ChatStageBase):
         # 出站闸门必须按最终的这一份建；个人凭证按值强制脱敏，不看键名。
         # 写进后台阶段的进程时，进程里还是开工那一轮的凭据：出站按那一份一起过滤。
         ctx.secrets = (
-            collect_secrets(env) | personal_secrets | (live.secrets if live else frozenset())
+            collect_secrets(env)
+            | collect_secrets(access.env)
+            | personal_secrets
+            | (live.secrets if live else frozenset())
         )
         session_url = await session_link(session, ctx, intake, relay, info.relay_session_id)
         # 只记键名：env 的值里混着机器人配的密钥，一个都不能进日志流。
