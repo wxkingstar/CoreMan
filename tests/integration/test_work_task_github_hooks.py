@@ -170,6 +170,57 @@ async def test_ci_from_check_runs_when_a_token_is_set(db_session, monkeypatch: p
     assert "e2e" in note and "runs/5" in note and "unit" not in note
 
 
+async def test_ci_from_actions_jobs_when_check_runs_are_refused(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """细粒度令牌没有 Checks 权限：check-runs 被拒时用 Actions 接口查 job，发布 workflow 不算。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    lint = {"status": "in_progress", "conclusion": None}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/pulls/7"):
+            return httpx.Response(200, json={"head": {"sha": HEAD}, "state": "open"})
+        if path.endswith("/check-runs") or path.endswith("/runs/12/jobs"):
+            return httpx.Response(403, headers={"X-Accepted-GitHub-Permissions": "checks=read"})
+        if path == f"/repos/{REPO}/actions/runs":
+            assert request.url.params["head_sha"] == HEAD
+            runs = [
+                {"id": 11, "name": "tests", "status": "completed", "conclusion": "failure"},
+                {"id": 12, "name": "lint", **lint, "html_url": "https://x/runs/12"},
+                {"id": 13, "name": "Deploy test", "status": "queued", "conclusion": None},
+            ]
+            return httpx.Response(200, json={"workflow_runs": runs})
+        assert path == f"/repos/{REPO}/actions/runs/11/jobs"
+        jobs = [
+            {"name": "unit", "status": "completed", "conclusion": "success"},
+            {
+                "name": "e2e",
+                "status": "completed",
+                "conclusion": "failure",
+                "html_url": "https://github.com/acme/shop/actions/runs/11/job/5",
+            },
+        ]
+        return httpx.Response(200, json={"jobs": jobs})
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    cfg = github_hooks.Config(token="t0ken", deploy={"*": {"test": "deploy test"}})
+    monkeypatch.setattr(github_hooks, "config", lambda: cfg)
+    waited = await github_hooks.wait_ci(db_session, row, lead.id, PR, [], utcnow(), http)
+    assert waited["ok"] and not waited.get("done")
+    await _finish_runs(db_session, row)
+    # lint 还没跑完：接着等。
+    await _event(db_session, "workflow_run", _run(11, "tests", "completed", "failure"))
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
+    assert row.waiting_on["kind"] == "ci"
+    lint.update(status="completed", conclusion="success")
+    await _event(db_session, "workflow_run", _run(12, "lint", "completed", "success"))
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 1
+    note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert "没通过" in note and "e2e" in note and "job/5" in note
+    assert "unit" not in note and "lint" not in note
+
+
 async def test_api_refusal_log_names_the_missing_permission():
     """令牌缺权限被拒时，日志里要看得出是哪个接口、缺哪一项权限。"""
     from structlog.testing import capture_logs
