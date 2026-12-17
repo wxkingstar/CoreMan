@@ -10,6 +10,7 @@ const { t } = useI18n()
 const groups = computed(() => ACCOUNT_TYPES.map(type => ({
   ...type, accounts: props.rows.filter(row => row.provider === type.provider),
 })))
+const windowLabel = (label: string) => t(label === '7d' ? 'home.quota.sevenDays' : 'home.quota.fiveHours')
 const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 'success' } as const
 </script>
 <template>
@@ -42,7 +43,11 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
           {{ group.name }}
         </h4>
         <template v-if="group.accounts.length">
-          <span>5h</span><span>7d</span><span class="state">{{ t('home.quota.state') }}</span>
+          <span
+            v-for="w in group.accounts[0].windows"
+            :key="w.label"
+          >{{ windowLabel(w.label) }}</span>
+          <span class="state">{{ t('home.quota.state') }}</span>
         </template>
       </div>
       <p
@@ -63,7 +68,7 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
           :key="w.label"
           class="window"
         >
-          <small class="cell-label">{{ w.label }}</small>
+          <small class="cell-label">{{ windowLabel(w.label) }}</small>
           <QuotaBar
             v-if="w.pct !== null"
             :pct="w.pct"
