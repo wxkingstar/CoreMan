@@ -18,7 +18,6 @@ from coreman.core.bus import tasks
 from coreman.core.db.models import (
     Bot,
     BotSkill,
-    EnvPreset,
     GlobalSkill,
     RelayServer,
     Skill,
@@ -31,7 +30,6 @@ from coreman.core.knowledge import installation as installs
 from coreman.core.knowledge import mcp_pool
 from coreman.core.knowledge.git_auth import SOURCE_TOKEN_AAD, https_repository
 from coreman.core.knowledge.skill_policy import (
-    env_vars,
     mcp_server_name,
     selected_groups,
     user_inputs,
@@ -214,17 +212,8 @@ async def checked(
     )
     if others:
         raise ValueError("installation_directory_shared")
-    values: dict[str, str] = {}
-    for key in selected_groups(skill, inputs["selected_env_groups"], inputs["data_source"]):
-        preset = await session.get(EnvPreset, key)
-        if preset is None:
-            raise ValueError("installation_preset_missing")
-        for name, value in env_vars(
-            decrypt_json(ctx.cipher, preset.vars_enc, installs.PRESET_AAD)
-        ).items():
-            if name in values and values[name] != value:
-                raise ValueError("installation_preset_conflict")
-            values[name] = value
+    groups = selected_groups(skill, inputs["selected_env_groups"], inputs["data_source"])
+    values = await installs.preset_values(session, ctx.cipher, groups)
     values.update(user_inputs(skill, inputs["user_env_vars"]))
     others_rows = await session.scalars(
         select(BotSkill).where(

@@ -163,6 +163,7 @@ class AssistantRelease(Base):
     source_version: Mapped[int | None] = mapped_column(Integer)
     background: Mapped[bool] = mapped_column(Boolean)
     tools: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    skill_config: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     digest: Mapped[str] = mapped_column(Text)
     size: Mapped[int] = mapped_column(Integer)
     expanded: Mapped[int] = mapped_column(Integer)

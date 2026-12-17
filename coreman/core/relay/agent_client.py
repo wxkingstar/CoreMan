@@ -43,6 +43,7 @@ OPERATIONS = {
     "pr",
     "init",
     "install-skill",
+    "assistant-skill-run",
     "mcp-login-start",
     "mcp-login-complete",
     "mcp-logout",

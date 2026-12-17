@@ -1,7 +1,7 @@
 """个人凭证的读写。
 
 一条凭证是本人的一份值，逐条加密，AAD 绑定（凭证, 用户）；绑定（CredentialBinding）决定它以
-哪个变量名注入哪个 AI 员工，一份值可以绑给多个 AI 员工。只有开轮注入会解密密文字段的明文。
+哪个变量名注入哪个 AI 员工，一份值可以绑给多个 AI 员工。助理托管技能只在获批执行时解密其专属绑定。
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import exists, select, text, update
+from sqlalchemy import exists, select, text, true, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.crypto import Cipher, DecryptError
@@ -169,7 +169,13 @@ async def save(
 
 
 async def injected(
-    session: AsyncSession, cipher: Cipher, *, bot_id: uuid.UUID, user_id: uuid.UUID
+    session: AsyncSession,
+    cipher: Cipher,
+    *,
+    bot_id: uuid.UUID,
+    user_id: uuid.UUID,
+    keys: list[str] | None = None,
+    assistant_turn: bool = False,
 ) -> Injected:
     rows = (
         await session.execute(
@@ -179,6 +185,12 @@ async def injected(
                 CredentialBinding.bot_id == bot_id,
                 CredentialBinding.user_id == user_id,
                 PersonalCredential.user_id == user_id,
+            )
+            .where(CredentialBinding.env_key.in_(keys) if keys is not None else true())
+            .where(
+                ~CredentialBinding.env_key.regexp_match("^SKILL_[0-9A-F]{12}_")
+                if assistant_turn
+                else true()
             )
             .order_by(CredentialBinding.env_key)
             # expire_on_commit=False：同一会话里 Core UPDATE 改过的 last_used_at 不会回填到

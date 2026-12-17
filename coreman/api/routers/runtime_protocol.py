@@ -149,6 +149,7 @@ class Capability(BaseModel):
     # 也就收不到助理的轮次。写坏的值（非布尔真值）按没有处理，不让心跳被拒。
     assistant_sandbox_v1: StrictBool = False
     assistant_extensions_v1: StrictBool = False
+    assistant_skill_run_v1: StrictBool = False
     # 节点能在多个席位之间切换（见 runtime_daemon/seats.py）。旧节点没有，管理台提示升级。
     seat_switch_v1: StrictBool = False
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
@@ -172,7 +173,9 @@ class Capability(BaseModel):
     workspace_env_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
-    @field_validator("assistant_sandbox_v1", "assistant_extensions_v1", mode="before")
+    @field_validator(
+        "assistant_sandbox_v1", "assistant_extensions_v1", "assistant_skill_run_v1", mode="before"
+    )
     @classmethod
     def sandbox_flag(cls, value: object) -> bool:
         return value is True

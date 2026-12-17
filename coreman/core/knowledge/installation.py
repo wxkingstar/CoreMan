@@ -19,6 +19,7 @@ from coreman.core.db.models import (
     Bot,
     BotMember,
     BotSkill,
+    EnvPreset,
     PlatformApp,
     Skill,
     SkillApproval,
@@ -28,7 +29,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from coreman.core.errors import ApiError
-from coreman.core.knowledge.skill_policy import selected_groups, user_inputs
+from coreman.core.knowledge.skill_policy import env_vars, selected_groups, user_inputs
 from coreman.core.timeutils import utcnow
 
 INPUTS_AAD = "skill_install.inputs"
@@ -37,6 +38,19 @@ PRESET_AAD = "env_presets.vars_enc"
 EFFECTIVE_AAD = "bot_skills.effective_env_enc"
 MCP_AAD = "skills.mcp_config_enc"
 ASSISTANT_FEATURE = "安装技能"
+
+
+async def preset_values(session: AsyncSession, cipher: Cipher, groups: list[str]) -> dict[str, str]:
+    values: dict[str, str] = {}
+    for key in groups:
+        preset = await session.get(EnvPreset, key)
+        if preset is None:
+            raise ValueError("installation_preset_missing")
+        for name, value in env_vars(decrypt_json(cipher, preset.vars_enc, PRESET_AAD)).items():
+            if name in values and values[name] != value:
+                raise ValueError("installation_preset_conflict")
+            values[name] = value
+    return values
 
 
 async def bot_admin(session: AsyncSession, bot: Bot, actor: User) -> bool:
