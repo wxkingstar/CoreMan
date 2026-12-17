@@ -385,9 +385,11 @@ def opencode_stored(env: dict) -> dict:
         )
     except (OSError, subprocess.TimeoutExpired):
         return {}
+    # 每行是「服务商  来源  类型」，类型只有 stored / environment。来源列按 28 字符补齐，
+    # 来源（如邮箱）超长时和类型之间没有空格（2.x 的 `<邮箱>stored`），只看行尾。
     stored: dict = {}
     for line in _ANSI.sub("", proc.stdout).splitlines():
-        if re.search(r"\sstored\s*$", line):
+        if line.rstrip().endswith("stored"):
             stored.setdefault(re.split(r"\s{2,}", line.strip())[0], {})
     return stored
 
