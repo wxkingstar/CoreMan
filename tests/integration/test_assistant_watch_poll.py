@@ -10,13 +10,14 @@ import json
 import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from structlog.testing import capture_logs
 
-from coreman.core.assistants import followups, sent, settings, watch
+from coreman.core.assistants import followups, handover, sent, settings, watch
 from coreman.core.assistants.watch_grade import Context, Item, Level
 from coreman.core.db.models import AssistantFollowup, Bot, FeishuPersonalGrant, RelayServer
 from coreman.core.db.session import make_session_factory
@@ -568,6 +569,49 @@ async def test_short_or_non_text_owner_messages_are_not_boxed(
     factory = make_session_factory(db_engine)
     await tick(factory, after(base, 30))
     assert await owner_said(db_session, who) == []
+
+
+async def test_short_owner_reply_prompts_review_but_does_not_close_by_itself(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    api = install(monkeypatch)
+    who = await assistant(db_session)
+    base = base_time()
+    await primed(db_session, who, base)
+    api.chats = [TEAM]
+    api.say("oc_team", "om_orig", after(base, 10))
+    factory = make_session_factory(db_engine)
+    await tick(factory, after(base, 30))
+    row = await followups.add(
+        db_session, who.bot.id, category="decide", title="确认登录", origin_message_id="om_orig"
+    )
+    await db_session.commit()
+    api.say("oc_team", "om_ack", after(base, 40), sender=who.open_id, text="收到")
+    api.say(
+        "oc_team",
+        "om_other",
+        after(base, 41),
+        sender=who.open_id,
+        text="好了",
+        parent_id="om_unrelated",
+    )
+    api.say(
+        "oc_team",
+        "om_done",
+        after(base, 42),
+        sender=who.open_id,
+        text="已处理",
+        parent_id="om_orig",
+    )
+    await tick(factory, after(base, 130))
+    ack, done = await owner_said(db_session, who)
+    assert ack.message_id == "om_ack" and done.message_id == "om_done"
+    assert done.hold_until is None and done.level == "batch"
+    report = handover.render([ack, done], ZoneInfo("Asia/Shanghai"))
+    assert "同一会话的待跟进候选（需核对）：F001" in report
+    assert "引用消息 om_orig 的待跟进候选（需核对）：F001" in report
+    await db_session.refresh(row)
+    assert row.status == "open"
 
 
 async def test_messages_the_platform_sent_for_the_owner_are_not_boxed(

@@ -25,6 +25,12 @@ class Report(Arguments):
     text: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=digest.MAX_REPORT)
     ] = Field(description="One or two sentences the owner needs to know, in his language")
+    followup: str | None = Field(
+        default=None,
+        description="For an action the owner must take, first find or add its open follow-up."
+        " Pass its id (F012) here so closing it updates the original card. One action per report."
+        " Omit for information only.",
+    )
     urgent: bool = Field(
         default=False,
         description="true only when it cannot wait for the next digest: it has a deadline"
@@ -64,4 +70,6 @@ async def dispatch(
         args = Report.model_validate(arguments)
     except ValidationError as exc:
         return {"error": "invalid_tool_or_arguments", "invalid": approvals_service._problems(exc)}
-    return await digest.record(session, scope, args.text, urgent=args.urgent, wake=args.wake)
+    return await digest.record(
+        session, scope, args.text, urgent=args.urgent, wake=args.wake, followup=args.followup
+    )

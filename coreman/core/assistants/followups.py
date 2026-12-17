@@ -479,12 +479,14 @@ async def close(
     dropped: bool = False,
     notes: str | None = None,
     code: str | None = None,
+    result: str | None = None,
 ) -> AssistantFollowup:
     """办完（或 `dropped`：不再需要）。已经关了的原样返回。
 
     Args:
         notes: 给了就替换备注（怎么了结的）
         code: 关闭原因（所有者在页面上选的），记进 `close_code`
+        result: 页面上的关闭说明，只用来更新提醒，不覆盖原备注
 
     Raises:
         FollowupError: followup_not_found / invalid_notes / content_locked
@@ -499,16 +501,22 @@ async def close(
     row.close_code = code
     row.closed_at = row.updated_at = utcnow()
     await session.flush()
-    await _retire(session, bot_id, [row.seq])
+    await _retire(session, bot_id, [row], result=result or notes)
     return row
 
 
-async def _retire(session: AsyncSession, bot_id: uuid.UUID, seqs: list[int]) -> None:
-    """关掉的条目：摘要与看板卡片上它的「现在处理」按钮置灰（卡片上没有它就什么都不做）。"""
+async def _retire(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    rows: list[AssistantFollowup],
+    *,
+    result: str | None = None,
+) -> None:
+    """关闭待跟进后更新对应的提醒卡片。"""
     # 函数内引入：digest 在模块层引用本模块。
     from coreman.core.assistants import digest
 
-    await digest.retire(session, bot_id, seqs)
+    await digest.retire(session, bot_id, rows, result=result)
 
 
 async def _wake(session: AsyncSession, bot_id: uuid.UUID, today: date) -> None:
@@ -602,5 +610,5 @@ async def close_for_message(
         row.status, row.close_code = "dropped", RECALLED
         row.closed_at = row.updated_at = now
     await session.flush()
-    await _retire(session, bot_id, [row.seq for row in rows])
+    await _retire(session, bot_id, rows)
     return rows

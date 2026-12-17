@@ -44,6 +44,8 @@ class Item:
     mentions: frozenset[str] = frozenset()
     deleted: bool = False
     chat_name: str = ""
+    parent_id: str = ""
+    root_id: str = ""
 
     @property
     def created_at(self) -> datetime:

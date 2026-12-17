@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -10,7 +11,7 @@ from sqlalchemy import select, text, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 from structlog.testing import capture_logs
 
-from coreman.core.assistants import digest, followups, report_tools
+from coreman.core.assistants import digest, followups, owner_feedback, report_tools
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.kinds import HANDOVER_KIND, JOB_RESULT_KIND
 from coreman.core.assistants.sealed import open_rows
@@ -25,12 +26,15 @@ from coreman.core.db.models import (
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.feishu_cards.reply_buttons import parse_reply
+from coreman.core.feishu_cards.sanitize import validate_card
 from coreman.core.feishu_personal import policy
 from coreman.core.feishu_personal.policy import Scope
+from coreman.runtime.gateway_feishu.transport import FeishuTransport
 from tests.integration.approval_helpers import assistant_turn, install, pending
 from tests.integration.assistant_helpers import SECRET, raw
 from tests.integration.delivery_helpers import boxed, ready
 from tests.integration.test_assistant_platform_turn_handler import queued as claimed_turn
+from tests.integration.test_feishu_transport import FakeAPI
 
 pytestmark = pytest.mark.usefixtures("assistant_master", "runtime_settings")
 
@@ -204,6 +208,126 @@ async def test_urgent_reports_go_out_when_the_turn_ends_and_wait_out_quiet_hours
     )
     # 发过的不再发。
     assert (await digest.tick(factory, AFTERNOON))["assistant_urgent_sent"] == 0
+
+
+async def test_urgent_cards_close_only_the_linked_item_and_show_the_result(
+    db_engine: AsyncEngine, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bot, owner = await ready(db_session)
+    api = FakeAPI()
+    gateway = FeishuTransport(
+        make_session_factory(db_engine), api, bot_id=bot.id, instance_id="gw", generation=1
+    )
+    monkeypatch.setattr(gateway, "call", api.call)
+    scope = await handover_scope(db_session, bot, owner)
+    prefs = await assistant_settings.get(db_session, bot.id)
+    for title in ("确认登录是否成功", "补齐系列编号"):
+        row = await followups.add(
+            db_session, bot.id, category="decide", title=title, due_on=AFTERNOON.date()
+        )
+        out = await report_tools.dispatch(
+            db_session,
+            None,
+            scope,
+            "assistant_report",
+            {"text": "同事正在等回复", "urgent": True, "followup": followups.label(row.seq)},
+        )
+        assert out["status"] == "recorded"
+    await finish(db_session, scope)
+    assert await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+    await db_session.commit()
+    assert await gateway.consume_one()
+    assert await gateway.consume_one()
+    first, second = await sent(db_session, bot)
+    for item in (first, second):
+        card = item.payload["card"]
+        assert not validate_card(card)
+        assert card["schema"] == "2.0" and card["config"]["update_multi"]
+        assert card["header"]["template"] == "orange"
+        assert "2099-11-16" in str(card)
+        assert item.status == "sent"
+    assert "确认登录是否成功" in first.payload["_fallback_markdown"]
+    assert "F001" in str(first.payload["card"])
+    await followups.close(db_session, bot.id, 1, notes=f"本人已确认登录成功 {SECRET}")
+    await followups.close(db_session, bot.id, 1)
+    await db_session.commit()
+    _, _, patch = await sent(db_session, bot)
+    assert patch.kind == "card_update" and patch.target["message_id"] == "om_1"
+    card = patch.payload["card"]
+    assert not validate_card(card)
+    assert card["header"]["template"] == "grey"
+    assert "已处理" in str(card) and "确认登录是否成功" in str(card)
+    assert "本人已确认登录成功" in texts(card) and "补齐系列编号" not in str(card)
+    assert SECRET not in await raw_payload(db_session, patch)
+    assert await gateway.consume_one()
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "/open-apis/im/v1/messages/om_1")
+    assert json.loads(body["content"]) == card
+    assert not await gateway.consume_one()
+    await owner_feedback.close(db_session, bot.id, 2, "others_done", None)
+    await db_session.commit()
+    assert await gateway.consume_one()
+    method, path, body = api.calls[-1]
+    assert (method, path) == ("PATCH", "/open-apis/im/v1/messages/om_2")
+    assert "别人已处理" in texts(json.loads(body["content"]))
+
+
+async def test_closed_followups_never_send_stale_urgent_cards(db_session: AsyncSession) -> None:
+    bot, owner = await ready(db_session)
+    scope = await handover_scope(db_session, bot, owner)
+    prefs = await assistant_settings.get(db_session, bot.id)
+    await followups.add(db_session, bot.id, category="decide", title="确认付款")
+    for label in ("F999", "invalid"):
+        result = await digest.record(db_session, scope, "等回复", urgent=True, followup=label)
+        assert result["error"] == "followup_not_found"
+    await digest.record(db_session, scope, "等回复", urgent=True, followup="F001")
+    assert await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+    await digest.record(db_session, scope, "又催了", urgent=True, followup="F001")
+    await digest.record(db_session, scope, "同一件事", urgent=False, followup="F001")
+    await owner_feedback.close(db_session, bot.id, 1, "resolved", None)
+    result = await digest.record(db_session, scope, "等回复", urgent=True, followup="F001")
+    assert result["error"] == "followup_closed"
+    await finish(db_session, scope)
+    assert not await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+    assert not await digest.send_digest(db_session, bot, prefs, MORNING)
+    (skipped,) = await sent(db_session, bot)
+    assert skipped.status == "skipped"
+
+
+async def test_multiple_urgent_cards_for_one_followup_retire_on_recall(
+    db_session: AsyncSession,
+) -> None:
+    bot, owner = await ready(db_session)
+    prefs = await assistant_settings.get(db_session, bot.id)
+    scope = await handover_scope(db_session, bot, owner)
+    await followups.add(
+        db_session,
+        bot.id,
+        category="decide",
+        title="确认报价",
+        origin_message_id="om_source",
+        notes=f"需要你：确定一个报价\n{SECRET}",
+    )
+    for index in range(2):
+        await digest.record(
+            db_session, scope, f"第 {index + 1} 次询价", urgent=True, followup="F001"
+        )
+        await digest.send_urgent(db_session, bot, prefs, AFTERNOON)
+        item = (await sent(db_session, bot))[-1]
+        card = item.payload["card"]
+        assert not validate_card(card)
+        assert "确定一个报价" in texts(card) and SECRET not in str(card)
+        item.status = "sent"
+        item.payload = {**item.payload, "_feishu_message_id": f"om_{index}"}
+        await db_session.commit()
+    await followups.close_for_message(db_session, bot.id, "om_source")
+    await db_session.commit()
+    patches = [item for item in await sent(db_session, bot) if item.kind == "card_update"]
+    assert {item.target["message_id"] for item in patches} == {"om_0", "om_1"}
+    for patch in patches:
+        card = patch.payload["card"]
+        assert card["header"]["template"] == "grey" and "已关闭" in str(card)
+        assert "原消息已撤回" in texts(card) and SECRET not in str(card)
 
 
 async def test_only_reports_the_assistant_marked_wake_go_out_during_quiet_hours(

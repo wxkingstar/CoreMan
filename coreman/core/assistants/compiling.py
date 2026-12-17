@@ -103,13 +103,6 @@ FEEDBACK_CUT = "另有 {count} 条反馈未列出，用 followup_list 查相关�
 # 反馈原话在交代里至多这么多字。
 FEEDBACK_NOTE_MAX = 500
 FEEDBACK_KINDS = {"supplement": "补充", "reschedule": "改期", "close": "关闭"}
-CLOSE_REASONS = {
-    "talked": "已当面沟通",
-    "resolved": "已经解决",
-    "others_done": "别人已处理",
-    "not_needed": "无需处理",
-    "other": "其他",
-}
 
 
 @dataclass(frozen=True)
@@ -264,7 +257,7 @@ def _feedback(item: owner_feedback.Entry) -> list[str]:
     """一条反馈：平台写的行只有编号、种类与原因（或改到的日期）；原话放在引用行里。"""
     head = f"- {_clean(item.label)} · {FEEDBACK_KINDS.get(item.kind, '反馈')}"
     if item.kind == "close":
-        head += f" · {CLOSE_REASONS.get(item.code, '其他')}"
+        head += f" · {owner_feedback.CLOSE_REASONS.get(item.code, '其他')}"
     elif item.kind == "reschedule" and item.code:
         head += f" · 改到 {_clean(item.code)}"
     lines = [head]
