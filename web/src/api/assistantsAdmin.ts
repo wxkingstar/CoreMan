@@ -38,11 +38,28 @@ export interface ReviewedTool extends ExtensionTool {
 }
 interface ExtensionPolicy { background: boolean; tools: ExtensionTool[] }
 interface ExtensionSource { skill_id: string | null; system_key: string | null; revision: number }
-interface ExtensionRelease extends ExtensionPolicy { id: string; digest: string; size: number; tools: ReviewedTool[] }
+interface SkillCredentials {
+  user_env_vars: string[]
+  bindings?: Record<string, string>
+}
+interface SkillOptions extends SkillCredentials {
+  env_groups: string[]
+  selectable_env_groups: string[]
+  required_vars: string[]
+  data_sources: string[]
+  default_data_source: string | null
+}
+interface SkillSelection { selected_env_groups: string[]; data_source: string | null }
+export interface ReleaseConfig extends SkillSelection, SkillCredentials {
+  env_groups: string[]
+  entrypoints: string[]
+}
+interface ExtensionRelease extends ExtensionPolicy { id: string; digest: string; size: number; tools: ReviewedTool[]; config?: ReleaseConfig }
 export interface ExtensionPreview extends ExtensionRelease { files: string[] }
 export interface ExtensionTarget extends ExtensionSource {
   name: string
   kind: 'git' | 'pool' | 'system'
+  config?: SkillOptions
   problem: string | null
   release: (ExtensionRelease & { valid: boolean }) | null
 }
@@ -53,8 +70,8 @@ export const assistantsAdmin = {
   list: () => call<{ items: AssistantRow[] }>(http.get(root)),
   extensions: () => call<{ targets: ExtensionTarget[] }>(http.get(extensions)),
   // 预览 Git 技能需要等服务端拉取仓库，克隆本身最长可用 180 秒。
-  prepare: (body: ExtensionSource & ExtensionPolicy) => call<ExtensionPreview>(http.post(`${extensions}/prepare`, body, { timeout: 200000 })),
-  publish: (id: string, digest: string) => call<unknown>(http.put(`${extensions}/${id}`, { digest })),
+  prepare: (body: ExtensionSource & ExtensionPolicy & Partial<SkillSelection>) => call<ExtensionPreview>(http.post(`${extensions}/prepare`, body, { timeout: 200000 })),
+  publish: (id: string, digest: string, approval?: { entrypoints: string[]; allow_shared: boolean }) => call<unknown>(http.put(`${extensions}/${id}`, { digest, ...approval })),
   revoke: (id: string) => call<unknown>(http.delete(`${extensions}/${id}`)),
   /** 停用不可撤销：调用前必须已经二次确认。 */
   deprovision: (botId: string) => call<{ bot_id: string; state: string }>(http.post(`${root}/${botId}/deprovision`, { confirm: true })),

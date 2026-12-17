@@ -100,6 +100,143 @@ async def test_global_releases(capsys: pytest.CaptureFixture[str]) -> None:
     assert await run(*args, "revoke", ID, "--yes") == [("DELETE", f"{EXT}/{ID}", None)]
 
 
+async def test_configured_git_release(capsys: pytest.CaptureFixture[str]) -> None:
+    args = ("assistants", "extensions")
+    entries = ["tools/report.py", "tools/query.py"]
+    config = {
+        "env_groups": ["shared", "sales_doris", "ops"],
+        "selected_env_groups": ["sales", "ops"],
+        "data_source": "doris",
+        "user_env_vars": ["PERSONAL_KEY"],
+        "bindings": {"PERSONAL_KEY": "ASSISTANT_REPORT_KEY"},
+        "entrypoints": [*entries, "tools/unreviewed.py"],
+    }
+    preview = {
+        "id": ID,
+        "digest": DIGEST,
+        "background": False,
+        "files": [*entries, "tools/unreviewed.py", "SKILL.md"],
+        "tools": [],
+        "config": config,
+    }
+    calls = await run(
+        *args,
+        "prepare",
+        "--skill-id",
+        ID,
+        "--revision",
+        "3",
+        "--env-group",
+        "sales",
+        "--env-group",
+        "ops",
+        "--data-source",
+        "doris",
+        "--yes",
+        response=preview,
+    )
+    assert calls == [
+        (
+            "POST",
+            f"{EXT}/prepare",
+            {
+                "skill_id": ID,
+                "revision": 3,
+                "background": False,
+                "tools": [],
+                "selected_env_groups": ["sales", "ops"],
+                "data_source": "doris",
+            },
+        )
+    ]
+    out = capsys.readouterr().out
+    for key in [
+        "PERSONAL_KEY → ASSISTANT_REPORT_KEY",
+        "候选入口",
+        "sales_doris",
+        "Tower",
+        "--allow-shared",
+        "--entrypoint",
+    ]:
+        assert key in out
+    published = {**preview, "valid": True, "config": {**config, "entrypoints": entries}}
+    calls = await run(
+        *args,
+        "publish",
+        ID,
+        "--digest",
+        DIGEST,
+        "--entrypoint",
+        entries[0],
+        "--entrypoint",
+        entries[1],
+        "--allow-shared",
+        "--yes",
+        response=published,
+    )
+    assert calls == [
+        (
+            "PUT",
+            f"{EXT}/{ID}",
+            {
+                "digest": DIGEST,
+                "entrypoints": entries,
+                "allow_shared": True,
+            },
+        )
+    ]
+    out = capsys.readouterr().out
+    assert "tools/report.py" in out and "已批准的入口" in out and "tools/unreviewed.py" not in out
+    target = {
+        "skill_id": ID,
+        "revision": 3,
+        "release": published,
+        "config": {
+            "env_groups": ["shared"],
+            "selectable_env_groups": ["sales", "ops", "inventory"],
+            "data_sources": ["mysql", "doris"],
+            "default_data_source": "mysql",
+            "user_env_vars": ["PERSONAL_KEY"],
+            "required_vars": ["PERSONAL_KEY"],
+            "bindings": config["bindings"],
+        },
+    }
+    await run(*args, "list", response={"targets": [target]})
+    out = capsys.readouterr().out
+    for key in [
+        "inventory",
+        "mysql",
+        "PERSONAL_KEY → ASSISTANT_REPORT_KEY",
+        "tools/query.py",
+        "sales_doris",
+    ]:
+        assert key in out
+
+
+async def test_shared_approval_requires_an_entrypoint() -> None:
+    with pytest.raises(CliError, match="--entrypoint"):
+        await run(
+            "assistants", "extensions", "publish", ID, "--digest", DIGEST, "--allow-shared", "--yes"
+        )
+
+
+async def test_configured_git_options_are_foreground_only() -> None:
+    with pytest.raises(CliError, match="--background"):
+        await run(
+            "assistants",
+            "extensions",
+            "prepare",
+            "--skill-id",
+            ID,
+            "--revision",
+            "3",
+            "--env-group",
+            "sales",
+            "--background",
+            "--yes",
+        )
+
+
 async def test_system_mcp_is_automatic(capsys: pytest.CaptureFixture[str]) -> None:
     args = ("assistants", "extensions")
     target = {
