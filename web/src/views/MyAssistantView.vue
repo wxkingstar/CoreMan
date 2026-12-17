@@ -169,7 +169,13 @@ defineExpose({ tab, load, refresh })
         data-test="assistant-overview"
       >
         <div class="ma-stat">
-          <dt>{{ t('assistant.overview.state') }}</dt>
+          <dt>
+            {{ t('assistant.overview.state') }}
+            <img
+              src="@/assets/assistant/assistant.svg"
+              alt=""
+            >
+          </dt>
           <dd>
             <el-tag
               :type="mine.state === 'active' && !mine.paused ? 'success' : 'warning'"
@@ -198,7 +204,13 @@ defineExpose({ tab, load, refresh })
           </dd>
         </div>
         <div class="ma-stat">
-          <dt>{{ t('assistant.overview.runtime') }}</dt>
+          <dt>
+            {{ t('assistant.overview.runtime') }}
+            <img
+              src="@/assets/assistant/runtime.svg"
+              alt=""
+            >
+          </dt>
           <dd v-if="mine.runtime">
             <span
               class="ma-dot"
@@ -215,7 +227,13 @@ defineExpose({ tab, load, refresh })
           v-if="mine.watch_enabled"
           class="ma-stat"
         >
-          <dt>{{ t('assistant.overview.shift') }}</dt>
+          <dt>
+            {{ t('assistant.overview.shift') }}
+            <img
+              src="@/assets/assistant/shift.svg"
+              alt=""
+            >
+          </dt>
           <dd>
             <el-tag
               :type="mine.on_shift ? 'success' : 'info'"
@@ -272,11 +290,23 @@ defineExpose({ tab, load, refresh })
           class="ma-stat"
           data-test="cold-start"
         >
-          <dt>{{ t('assistant.overview.coldStart') }}</dt>
+          <dt>
+            {{ t('assistant.overview.coldStart') }}
+            <img
+              src="@/assets/assistant/startup.svg"
+              alt=""
+            >
+          </dt>
           <dd>{{ t('assistant.overview.coldStartStates.' + mine.cold_start.state) }}</dd>
         </div>
         <div class="ma-stat">
-          <dt>{{ t('assistant.overview.turns') }}</dt>
+          <dt>
+            {{ t('assistant.overview.turns') }}
+            <img
+              src="@/assets/assistant/turns.svg"
+              alt=""
+            >
+          </dt>
           <dd>
             <span>{{ t('assistant.overview.turnsValue', { n: mine.turns.today, total: mine.turns.budget }) }}</span>
             <el-progress
@@ -288,7 +318,13 @@ defineExpose({ tab, load, refresh })
           </dd>
         </div>
         <div class="ma-stat">
-          <dt>{{ t('assistant.overview.watch') }}</dt>
+          <dt>
+            {{ t('assistant.overview.watch') }}
+            <img
+              src="@/assets/assistant/watch.svg"
+              alt=""
+            >
+          </dt>
           <dd>
             <el-switch
               v-if="mine.state === 'active'"
