@@ -561,3 +561,128 @@ async def test_progress_someone_is_waiting_for_is_sent_to_them_in_the_group(
         )
     )
     assert count == 1
+
+
+async def test_discussion_asks_whoever_reported_the_problem(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """T-424：群里别人报的问题，确认卡发给报告人，不找需求负责人；不同人的确认事项各问各的。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    # 需求负责人是 bob：没写 reporter 时卡会发给他。
+    row.owners = {**row.owners, "requirement": {"id": str(bob.id), "name": "bob"}}
+    await db_session.commit()
+    talk = await _discussion(db_session, row, alice, [alice])
+
+    # 报告人得是这批讨论里说话的人。
+    refused = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "x", "plan": "y", "reporter": str(bob.id)},
+    )
+    assert refused["error"] == "invalid_arguments", refused
+
+    made = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {
+            "summary": "alice 报邮件营销发件地址保存报错",
+            "plan": "派 Selling 修保存接口",
+            "reporter": str(alice.id),
+        },
+    )
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert child.assignee_user_id == alice.id and child.ask["to_user_id"] == str(alice.id)
+    assert "你报的问题" in child.ask["why"]
+
+    # 讨论改了要做的东西（不是谁报的问题）：照旧问需求负责人 bob，另起一张，不顶掉 alice 的。
+    other = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "页面改叫 Bank Deposits", "plan": "派 Selling 改页面名"},
+    )
+    assert other["code"] != made["code"] and other["version"] == 1
+    second = await db_session.scalar(select(WorkTask).where(WorkTask.code == other["code"]))
+    assert second.ask["to_user_id"] == str(bob.id)
+    child = await _fresh(db_session, child)
+    assert child.status == "todo" and child.ask["to_user_id"] == str(alice.id)
+
+
+async def test_discussion_readonly_check_needs_no_confirmation(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """只读排查不出确认卡：以报告人的身份直接交回调度员去查，结论回群 @ 他。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    row.owners = {**row.owners, "requirement": {"id": str(bob.id), "name": "bob"}}
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+    talk = await _discussion(db_session, row, alice, [alice])
+
+    # 只读排查要写报告人。
+    missing = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {"summary": "x", "plan": "y", "readonly": True},
+    )
+    assert missing["error"] == "invalid_arguments", missing
+
+    handed = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        talk,
+        "propose_plan",
+        {
+            "summary": "alice 问加拿大首页 banner 从哪来",
+            "plan": "派员工只读查 banner 配置来源",
+            "reporter": str(alice.id),
+            "readonly": True,
+        },
+    )
+    assert handed.get("handed") is True, handed
+    # 没出确认卡。
+    asks = list(
+        await db_session.scalars(
+            select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.ask.is_not(None))
+        )
+    )
+    assert asks == []
+    queued = await db_session.scalar(
+        select(Task)
+        .where(
+            Task.session_key == f"work:{row.code}",
+            Task.payload["work_readonly"].astext == "true",
+        )
+        .limit(1)
+    )
+    assert queued is not None
+    assert "work_mode" not in queued.payload
+    assert queued.payload["work_triggered_by"]["act_as"] == str(alice.id)
+    assert "只读" in queued.payload["work_note"] and "banner" in queued.payload["work_note"]
+
+    from types import SimpleNamespace
+
+    from coreman.runtime.worker.chat import work
+
+    ctx = SimpleNamespace(task=queued, turn_notes=[])
+    resolved = await work.resolve(db_session, ctx)
+    assert resolved is not None and resolved[0].speaker.user_id == alice.id
+    assert not work.discussing(ctx)
+    row = await _fresh(db_session, row)
+    assert row.principal_user_id == bob.id
