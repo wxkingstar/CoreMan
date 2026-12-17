@@ -23,6 +23,7 @@ from coreman.core.crypto import Cipher
 from coreman.core.prompting.env_vars import is_reserved_key
 
 ENV_PREFIX = "COREMAN_CREDENTIAL_"
+SKILL_BINDING = re.compile("^SKILL_[0-9A-F]{12}_")
 CARD_PREFIX = "credential@"
 CAPABILITY_AAD = "personal_credentials.capability.v1"
 CAPABILITY_GRACE = 300
@@ -57,6 +58,11 @@ def sealed_aad(request_id: uuid.UUID | str) -> str:
 
 def handoff_aad(request_id: uuid.UUID | str) -> str:
     return f"credential_requests.handoff:{request_id}"
+
+
+def same_scope(key: str, original: str) -> bool:
+    """技能专属绑定不能再以普通变量名或其他技能的名字交付。"""
+    return key == original or not (SKILL_BINDING.match(key) or SKILL_BINDING.match(original))
 
 
 def key_problem(key: str) -> str | None:

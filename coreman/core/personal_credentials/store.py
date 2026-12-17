@@ -22,8 +22,11 @@ from coreman.core.logging import get_logger
 from coreman.core.personal_credentials.policy import (
     MAX_CHOICES,
     MIN_REDACT,
+    SKILL_BINDING,
+    CredentialError,
     handoff_aad,
     key_problem,
+    same_scope,
     value_aad,
 )
 from coreman.core.timeutils import utcnow
@@ -106,6 +109,8 @@ async def bind(
     env_key: str,
 ) -> CredentialBinding:
     """把凭证以 env_key 绑给 AI 员工；这个变量名原来指向别的凭证就改指过来。"""
+    if not same_scope(env_key, credential.env_key):
+        raise CredentialError("invalid_values", "技能专属凭证只能绑定到原变量名")
     found = await _binding(session, bot_id, credential.user_id, env_key)
     if found is None:
         found = CredentialBinding(
@@ -188,7 +193,7 @@ async def injected(
             )
             .where(CredentialBinding.env_key.in_(keys) if keys is not None else true())
             .where(
-                ~CredentialBinding.env_key.regexp_match("^SKILL_[0-9A-F]{12}_")
+                ~CredentialBinding.env_key.regexp_match(SKILL_BINDING.pattern)
                 if assistant_turn
                 else true()
             )
@@ -204,7 +209,7 @@ async def injected(
     used: list[uuid.UUID] = []
     for binding, credential in rows:
         # 策略收紧后的存量键名不越界。
-        if key_problem(binding.env_key):
+        if key_problem(binding.env_key) or not same_scope(binding.env_key, credential.env_key):
             continue
         try:
             value = cipher.decrypt(credential.value_enc, value_aad(credential.id, user_id))
@@ -226,7 +231,7 @@ async def injected(
     return Injected(env, frozenset(secrets), tuple(env))
 
 
-def handed_off(cipher: Cipher, row: CredentialRequest) -> Injected:
+def handed_off(cipher: Cipher, row: CredentialRequest, *, assistant_turn: bool = False) -> Injected:
     """一次性交付的值，只在它的续接轮开轮时解密。已擦掉或读不出来时为空。"""
     if row.save or not row.handoff_enc:
         return Injected({}, frozenset(), ())
@@ -239,7 +244,9 @@ def handed_off(cipher: Cipher, row: CredentialRequest) -> Injected:
     env = {
         key: value
         for key, value in sorted(values.items())
-        if isinstance(value, str) and not key_problem(key)
+        if isinstance(value, str)
+        and not key_problem(key)
+        and not (assistant_turn and SKILL_BINDING.match(key))
     }
     secrets = frozenset(
         value for key, value in env.items() if key in secret_keys and len(value) >= MIN_REDACT
@@ -454,7 +461,11 @@ async def choices(
     defaults: dict[str, uuid.UUID] = {}
     for spec in fields:
         key, secret = str(spec["key"]), bool(spec.get("secret", True))
-        pool = [r for r in rows if r.secret == secret and r.id != current.get(key)]
+        pool = [
+            r
+            for r in rows
+            if r.secret == secret and r.id != current.get(key) and same_scope(key, r.env_key)
+        ]
         pool.sort(key=lambda r: r.env_key != key)
         if not pool:
             continue

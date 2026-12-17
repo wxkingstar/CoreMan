@@ -187,7 +187,7 @@ async def _apply(
     env.update(found.env)
     # 一次性交付压过同名的个人凭证：用户这一次给的就是这一次要用的。
     once = (
-        store.handed_off(ctx.cipher, handoff)
+        store.handed_off(ctx.cipher, handoff, assistant_turn=bot.kind == "assistant")
         if handoff is not None
         else store.Injected({}, _NONE, ())
     )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -287,7 +288,12 @@ async def prepare(
             scope["skills"].append(rid)
             names.append(name)
             skills.append(
-                {"release_id": rid, "name": name, "size": release.size, "sha256": release.digest}
+                {
+                    "release_id": rid,
+                    "name": name,
+                    "size": config["guide_size"] if config else release.size,
+                    "sha256": config["guide_digest"] if config else release.digest,
+                }
             )
     await session.execute(
         update(AssistantTranscript)
@@ -326,7 +332,12 @@ async def download(
     release_id: uuid.UUID,
 ) -> bytes | None:
     statement = (
-        select(AssistantRelease.archive, AssistantRelease.digest)
+        select(
+            AssistantRelease.archive,
+            AssistantRelease.digest,
+            AssistantRelease.skill_config,
+            User.role,
+        )
         .select_from(AssistantTranscript)
         .join(Bot, Bot.id == AssistantTranscript.bot_id)
         .join(AssistantSettings, AssistantSettings.bot_id == Bot.id)
@@ -356,4 +367,12 @@ async def download(
     if not row or not row[0]:
         return None
     data = cipher.decrypt_bytes(row[0], aad(release_id))
-    return data if hashlib.sha256(data).hexdigest() == row[1] else None
+    if hashlib.sha256(data).hexdigest() != row[1]:
+        return None
+    if row[2]:
+        if row[3] != managed_skills.ADMIN:
+            return None
+        data = await asyncio.to_thread(managed_skills.guide, data)
+        if hashlib.sha256(data).hexdigest() != row[2]["guide_digest"]:
+            return None
+    return data

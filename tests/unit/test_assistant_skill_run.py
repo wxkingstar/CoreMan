@@ -141,6 +141,13 @@ def test_bounded_process_and_cleanup(monkeypatch, body, expected, caplog):
     assert "synthetic-test-only" not in caplog.text
 
 
+def test_child_exits_before_reading_request(monkeypatch, caplog):
+    monkeypatch.setattr(skills, "_argv", lambda *_: [sys.executable, "-I", "-c", "exit(1)"])
+    request = payload() | {"env": {f"KEY{i}": "值" * 5000 for i in range(6)}}
+    assert skills.run(request, None) == {"error": "skill_failed"}
+    assert "exception was never retrieved" not in caplog.text
+
+
 @pytest.mark.skipif(
     platform.system() != "Linux" or not shutil.which("bwrap"), reason="requires Linux bubblewrap"
 )

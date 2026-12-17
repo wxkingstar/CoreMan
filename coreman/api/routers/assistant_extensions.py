@@ -135,6 +135,7 @@ async def catalog(
                 "kind": "git" if skill.install_type == "git" else "pool",
                 "revision": skill.revision,
                 "problem": problem,
+                "can_revoke": not (current and current.skill_config) or actor.role == managed.ADMIN,
                 "release": {
                     **summary(current),
                     "valid": valid
@@ -297,7 +298,13 @@ async def prepare(
                 raise ApiError(
                     422, 422, "带配置的技能需要 tools/ 下的 Python 入口，压缩包上限 4 MiB"
                 )
-            row.skill_config = {**row.skill_config, "entrypoints": entries}
+            guide = await asyncio.to_thread(managed.guide, data)
+            row.skill_config = {
+                **row.skill_config,
+                "entrypoints": entries,
+                "guide_size": len(guide),
+                "guide_digest": hashlib.sha256(guide).hexdigest(),
+            }
         row.size = len(data)
         row.digest = hashlib.sha256(data).hexdigest()
         row.archive = cipher.encrypt_bytes(data, ext.aad(row.id))
@@ -442,6 +449,8 @@ async def revoke(
     row = await session.get(AssistantRelease, release_id)
     if not row:
         raise not_found("发布不存在")
+    if row.skill_config and actor.role != managed.ADMIN:
+        raise ApiError(403, 403, "仅平台管理员可以撤销带配置的技能")
     await session.delete(row)
     await audited(session, request, actor, "assistant.extensions.revoke", str(row.id), summary(row))
     return {"code": 0, "data": {}}

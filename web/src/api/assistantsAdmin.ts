@@ -61,6 +61,7 @@ export interface ExtensionTarget extends ExtensionSource {
   kind: 'git' | 'pool' | 'system'
   config?: SkillOptions
   problem: string | null
+  can_revoke?: boolean
   release: (ExtensionRelease & { valid: boolean }) | null
 }
 

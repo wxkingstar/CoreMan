@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import hashlib
+import io
 import re
+import tarfile
 import uuid
 from typing import Any
 
@@ -21,6 +24,23 @@ from coreman.core.relay.agent_client import AgentError, call_agent
 ENTRY = re.compile(r"tools/[A-Za-z0-9_][A-Za-z0-9_-]{0,99}\.py")
 MAX_ARCHIVE = 4 * 1024 * 1024
 ADMIN = "platform_admin"
+
+
+def guide(archive: bytes) -> bytes:
+    """普通回合仅挂载使用说明，完整代码留在审批后的独立沙箱。"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as source:
+        doc = source.extractfile("SKILL.md")
+        if doc is None:
+            raise ValueError("缺少技能说明")
+        entry = tarfile.TarInfo("SKILL.md")
+        entry.size = source.getmember("SKILL.md").size
+        with (
+            gzip.GzipFile(fileobj=buf, mode="wb", mtime=0) as stream,
+            tarfile.open(fileobj=stream, mode="w") as out,
+        ):
+            out.addfile(entry, doc)
+    return buf.getvalue()
 
 
 def configured(skill: Skill) -> bool:
@@ -98,6 +118,7 @@ async def pool(session: AsyncSession, bot_id: uuid.UUID) -> RelayServer | None:
         )
     ).first()
     if row:
+        relay: RelayServer
         relay, node = row
         if node.capabilities.get(relay.model_provider, {}).get("assistant_skill_run_v1") is True:
             return relay
@@ -175,9 +196,10 @@ async def execute(
                 session, cipher, bot_id=bot.id, user_id=bot.owner_id, keys=list(aliases.values())
             )
             inputs = {key: saved.env[alias] for key, alias in aliases.items() if alias in saved.env}
-            if not inputs and not values:
+            try:
+                values.update(skill_policy.user_inputs(skill, inputs))
+            except ValueError:
                 return {"error": "skill_credential_missing"}
-            values.update(skill_policy.user_inputs(skill, inputs))
         check_env(values)
         await session.commit()
         result = await call_agent(

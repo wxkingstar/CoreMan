@@ -1,9 +1,14 @@
 """管理员发布、本人绑定和独立沙箱交接。"""
 
+import hashlib
+import io
 import json
 import secrets
+import tarfile
 import uuid
 from unittest.mock import AsyncMock
+
+import pytest
 
 from coreman.core.assistants import extensions, managed_skills
 from coreman.core.bots.secrets import encrypt_json
@@ -17,7 +22,7 @@ from coreman.core.db.models import (
     SkillSource,
 )
 from coreman.core.knowledge import installation
-from coreman.core.personal_credentials import store
+from coreman.core.personal_credentials import policy, service, store
 from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_as
 from tests.api.test_assistant_admin import _assistant
@@ -151,6 +156,12 @@ async def test_managed_release(client, app, db_session, monkeypatch):
     assert not (await turn(unattended=True))[0]
     files, note = await turn(unattended=False)
     assert files and alias in note and SCRIPT in note and "tools/other.py" not in note
+    guide = await extensions.download(
+        session, cipher, node_id=node.id, transfer=transfer, release_id=uuid.UUID(data["id"])
+    )
+    assert guide and hashlib.sha256(guide).hexdigest() == files[0]["sha256"]
+    with tarfile.open(fileobj=io.BytesIO(guide)) as archive:
+        assert archive.getnames() == ["SKILL.md"]
     ask = {
         "entrypoint": SCRIPT,
         "args": [],
@@ -173,11 +184,28 @@ async def test_managed_release(client, app, db_session, monkeypatch):
         )
         await store.bind(session, cred, bot_id=bot.id, env_key=name)
         await session.commit()
+        return cred
 
     await bind(other, alias)
     assert "error" in await managed_skills.execute(session, cipher, bot, ask)
     fake.assert_not_awaited()
-    await bind(admin, alias)
+    cred = await bind(admin, alias)
+    with pytest.raises(policy.CredentialError):
+        await store.bind(session, cred, bot_id=bot.id, env_key="PLAIN")
+    options, _ = await store.choices(
+        session, bot_id=bot.id, user_id=admin.id, fields=[{"key": "PLAIN"}]
+    )
+    assert not options
+    monkeypatch.setattr(service, "capability_scope", AsyncMock(return_value=(bot, admin)))
+    with pytest.raises(policy.CredentialError, match="save=true"):
+        await service.open_request(
+            session,
+            cipher,
+            None,
+            {"fields": [{"key": alias, "label": "field"}], "purpose": "test"},
+            base_url="https://example.org",
+        )
+
     assert not (
         await store.injected(session, cipher, bot_id=bot.id, user_id=admin.id, assistant_turn=True)
     ).env

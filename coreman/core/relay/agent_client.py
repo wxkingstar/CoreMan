@@ -9,7 +9,7 @@ import httpx
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import RelayServer
-from coreman.core.runtime_nodes.transport import NODE_ERRORS, ReverseTransport
+from coreman.core.runtime_nodes.transport import NODE_ERRORS, SANDBOX_EXTENSION, ReverseTransport
 
 OPERATIONS = {
     "workspace-info",
@@ -157,6 +157,9 @@ async def call_agent(
                 "/",
                 json={**(payload or {}), "type": operation},
                 timeout=timeout,
+                extensions={SANDBOX_EXTENSION: True}
+                if operation == "assistant-skill-run"
+                else None,
             ) as response:
                 if response.status_code != 200:
                     raise AgentError(f"Agent 请求失败（HTTP {response.status_code}）")

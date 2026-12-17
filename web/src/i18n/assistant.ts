@@ -389,7 +389,7 @@ export const assistantZh = {
   },
   extensions: {
     download: '下载候选包核对内容',
-    managedHint: '仅限已升级的平台托管助理池节点。技能只在前台运行，每次都需所有者在 Tower 审批。外网访问受全局域名白名单限制。如需个人凭证，请所有者在「我的凭证」按绑定名将凭证绑定到本人助理。',
+    managedHint: '仅支持 Python 标准库，不能读取助理工作区。限已升级的平台助理池节点。技能只在前台运行，每次都需所有者在 Tower 审批。外网访问受全局域名白名单限制。如需个人凭证，请所有者在「我的凭证」按绑定名将凭证绑定到本人助理。',
     sharedGroups: '共享环境组', groups: '所选环境组', dataSource: '数据源', personalKeys: '变量名 → 我的凭证绑定名', requiredKeys: '必填变量名',
     entrypoints: '已批准的入口', selectScripts: '请核对代码，至少勾选一个允许执行的脚本。',
     noScripts: 'tools 目录下没有可批准的 Python 脚本，无法发布。',
@@ -813,7 +813,7 @@ export const assistantEn: typeof assistantZh = {
   },
   extensions: {
     download: 'Download the candidate archive for review',
-    managedHint: 'Requires an upgraded node in a platform-managed assistant pool. Foreground runs only. The owner must approve every run in Tower. Network access follows the global domain allowlist. If needed, the owner can bind personal credentials to their assistant by binding name in My credentials.',
+    managedHint: 'Python standard library only. No assistant workspace access. Requires an upgraded node in a platform-managed assistant pool. Foreground runs only. The owner must approve every run in Tower. Network access follows the global domain allowlist. If needed, the owner can bind personal credentials to their assistant by binding name in My credentials.',
     sharedGroups: 'Shared environment groups', groups: 'Selected groups', dataSource: 'Data source', personalKeys: 'Variable → binding name in My credentials', requiredKeys: 'Required variables',
     entrypoints: 'Approved entrypoints', selectScripts: 'Review the code and select at least one script to allow.',
     noScripts: 'No eligible Python scripts in the tools directory. This candidate cannot be published.',
@@ -1237,7 +1237,7 @@ export const assistantJa: typeof assistantZh = {
   },
   extensions: {
     download: '公開候補をダウンロードして確認',
-    managedHint: 'プラットフォーム管理のアシスタントプールで更新済みのノードのみ利用できます。フォアグラウンド実行に限り、毎回 Tower で所有者の承認が必要です。外部通信には全体のドメイン許可リストが適用されます。個人の認証情報が必要な場合、所有者が「マイ認証情報」で指定の名前を使い、自分のアシスタントに紐付けます。',
+    managedHint: 'Python 標準ライブラリのみ使用可能で、作業領域にはアクセスできません。プラットフォーム管理のアシスタントプールで更新済みのノードのみ利用できます。フォアグラウンド実行に限り、毎回 Tower で所有者の承認が必要です。外部通信には全体のドメイン許可リストが適用されます。個人の認証情報が必要な場合、所有者が「マイ認証情報」で指定の名前を使い、自分のアシスタントに紐付けます。',
     sharedGroups: '共有環境グループ', groups: '選択した環境グループ', dataSource: 'データソース', personalKeys: '変数名 → マイ認証情報の紐付け名', requiredKeys: '必須の変数名',
     entrypoints: '承認済みのエントリーポイント', selectScripts: 'コードを確認し、実行を許可するスクリプトを 1 つ以上選択してください。',
     noScripts: 'tools ディレクトリに承認可能な Python スクリプトがないため公開できません。',

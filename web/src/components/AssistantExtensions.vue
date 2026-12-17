@@ -327,7 +327,7 @@ async function revoke(target: ExtensionTarget) {
               {{ t('assistant.extensions.configure') }}
             </el-button>
             <el-button
-              v-if="target.release"
+              v-if="target.release && target.can_revoke !== false"
               :disabled="busy"
               type="danger"
               plain

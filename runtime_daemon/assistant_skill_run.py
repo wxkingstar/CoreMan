@@ -133,9 +133,13 @@ def _argv(package: Path, run_dir: Path) -> list[str]:
 
 
 async def _collect(process: asyncio.subprocess.Process, request: dict) -> dict:
-    process.stdin.write(json.dumps(request).encode())
-    await process.stdin.drain()
-    process.stdin.close()
+    try:
+        process.stdin.write(json.dumps(request).encode())
+        await process.stdin.drain()
+    finally:
+        # bwrap 可能在读取请求前就失败，取走管道关闭异常，避免事件循环另行记录。
+        process.stdin.close()
+        await process.stdin.wait_closed()
     try:
         await process.stdout.readexactly(MAX_OUTPUT + 1)
     except asyncio.IncompleteReadError as exc:
