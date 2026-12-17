@@ -1957,7 +1957,10 @@ def register_assistants(sub: Any) -> None:
         "--tool",
         action="append",
         metavar="NAME:ACCESS",
-        help="MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批），可重复",
+        help=(
+            "MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批），可重复。"
+            "上游声明会修改数据的工具只能发布为写。"
+        ),
     )
     p.add_argument("--background", action="store_true", help="允许后台任务使用")
     add_yes(p)
@@ -2103,7 +2106,7 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
         )
         if data["tools"]:
             print(
-                "上游提示仅供参考，以管理员选择为准。"
+                "上游声明会修改数据的工具只能发布为写。未声明时由管理员核实。"
                 "read 直接调用，write 需所有者逐次在 Tower 审批。"
             )
             output.table(

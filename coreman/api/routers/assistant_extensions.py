@@ -146,29 +146,34 @@ async def lock_releases(session: AsyncSession) -> None:
     await session.execute(text("LOCK TABLE assistant_releases IN SHARE ROW EXCLUSIVE MODE"))
 
 
-async def validate(session: AsyncSession, row: AssistantRelease) -> None:
+async def validate(
+    session: AsyncSession, row: AssistantRelease, *, lock: bool = True
+) -> Skill | BusinessSystem:
+    for rule in row.tools:
+        if rule["access"] == "read" and mcp_client.requires_write(rule):
+            raise ApiError(409, 409, f"{rule['name']} 只能发布为写，请重新生成候选")
     if row.skill_id:
-        skill = await session.get(Skill, row.skill_id, populate_existing=True, with_for_update=True)
+        skill = await session.get(Skill, row.skill_id, populate_existing=True, with_for_update=lock)
         if (
             skill
             and skill.revision == row.revision
             and not ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id))
         ):
             source = await session.get(
-                SkillSource, skill.source_id, populate_existing=True, with_for_update=True
+                SkillSource, skill.source_id, populate_existing=True, with_for_update=lock
             )
             if source and source.version == row.source_version:
-                return
+                return skill
     elif row.system_key:
         system = await session.get(
-            BusinessSystem, row.system_key, populate_existing=True, with_for_update=True
+            BusinessSystem, row.system_key, populate_existing=True, with_for_update=lock
         )
         if (
             system
             and not system_problem(system)
             and row.digest == ext.system_digest(system, row.tools, row.background)
         ):
-            return
+            return system
     raise ApiError(409, 409, "目录或授权已变化，请重新生成候选")
 
 
@@ -178,6 +183,8 @@ async def review_tools(
     actor: User,
     row: AssistantRelease,
     target: Skill | BusinessSystem,
+    *,
+    recheck: bool = False,
 ) -> None:
     from coreman.api.routers.systems_catalog import issuance
 
@@ -198,14 +205,28 @@ async def review_tools(
             listing = await mcp_client.list_tools(target.mcp_url, token.value)
         for rule in row.tools:
             tool = mcp_client.tool_definition(listing, rule["name"])
+            hints = tool.get("annotations") or {}
+            if rule["access"] == "read" and mcp_client.requires_write(hints):
+                status = 409 if recheck else 422
+                raise ApiError(
+                    status,
+                    status,
+                    f"上游声明会修改数据的工具只能发布为写，请修改 {rule['name']} 的权限",
+                )
+            digest = mcp_client.tool_digest(listing, rule["name"])
+            if recheck:
+                if digest != rule["schema_digest"]:
+                    raise ApiError(409, 409, f"{rule['name']} 工具定义已变化，请重新生成候选")
+                continue
             schema = tool["inputSchema"]
             mcp_client.check_schema(schema)
             rule["inputSchema"] = schema
-            rule["schema_digest"] = mcp_client.tool_digest(listing, rule["name"])
-            hints = tool.get("annotations") or {}
+            rule["schema_digest"] = digest
             for key in ("readOnlyHint", "destructiveHint"):
                 value = hints.get(key)
                 rule[key] = value if isinstance(value, bool) else None
+    except ApiError:
+        raise
     except Exception:
         raise ApiError(422, 422, "请检查上游授权、工具名、输入参数定义") from None
 
@@ -334,10 +355,19 @@ async def publish(
     actor: User = Depends(_manager),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
+    async def candidate() -> AssistantRelease:
+        row = await session.get(AssistantRelease, release_id, populate_existing=True)
+        if row is None or row.published or row.set_by != actor.id or row.digest != body.digest:
+            raise ApiError(409, 409, "候选已失效或摘要不匹配")
+        return row
+
+    # 拉取上游清单会提交事务。先核对读工具，再持锁重读候选，避免发布期间被替换。
+    row = await candidate()
+    if any(rule["access"] == "read" for rule in row.tools):
+        target = await validate(session, row, lock=False)
+        await review_tools(session, request, actor, row, target, recheck=True)
     await lock_releases(session)
-    row = await session.get(AssistantRelease, release_id)
-    if row is None or row.published or row.set_by != actor.id or row.digest != body.digest:
-        raise ApiError(409, 409, "候选已失效或摘要不匹配")
+    row = await candidate()
     await validate(session, row)
     if row.size:
         names = (

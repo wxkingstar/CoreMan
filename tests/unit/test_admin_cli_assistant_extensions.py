@@ -118,7 +118,7 @@ async def test_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
         "--yes",
         response={
             "files": [],
-            "tools": [{**tools[0], "readOnlyHint": False, "destructiveHint": True}, tools[1]],
+            "tools": [tools[0], {**tools[1], "readOnlyHint": False, "destructiveHint": True}],
         },
     )
     assert calls == [
@@ -135,6 +135,7 @@ async def test_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
     ]
     out = capsys.readouterr().out
     assert "区域:查询" in out and "update_order" in out and "Tower" in out
+    assert "上游声明会修改数据的工具只能发布为写" in out
     assert "readOnlyHint" in out and "destructiveHint" in out and "否" in out and "是" in out
 
 

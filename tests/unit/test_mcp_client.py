@@ -102,6 +102,38 @@ def test_argument_template():
         ship.render("[]", values)
 
 
+@pytest.mark.parametrize("dialect", [{}, {"$schema": "http://json-schema.org/draft-07/schema#"}])
+def test_schema_respects_explicit_additional_properties(dialect):
+    mapping = {"type": "object", "additionalProperties": {"type": "string"}}
+    schema = {**dialect, "type": "object", "properties": {"env": mapping}}
+    assert mcp_client.valid_arguments(schema, {"env": {"A": "1"}})
+    assert not mcp_client.valid_arguments(schema, {"env": {"A": 1}})
+    assert not mcp_client.valid_arguments(schema, {"env": {}, "extra": True})
+    root = {**dialect, "type": "object", "additionalProperties": True}
+    assert mcp_client.valid_arguments(root, {"x": 1})
+    assert not mcp_client.valid_arguments({**root, "additionalProperties": False}, {"x": 1})
+    only_q = {**dialect, "type": "object", "properties": {"q": {"type": "string"}}}
+    assert not mcp_client.valid_arguments(only_q, {"q": "hi", "z": 1})
+
+
+def test_schema_respects_explicit_unevaluated_properties():
+    schema = {"type": "object", "unevaluatedProperties": {"type": "integer"}}
+    assert mcp_client.valid_arguments(schema, {"x": 1})
+    assert not mcp_client.valid_arguments(schema, {"x": "1"})
+
+
+def test_inconsistent_saved_read_rule_is_never_executed():
+    tool = {"name": "run", "annotations": {"readOnlyHint": False}}
+    listing = {"tools": [tool]}
+    rule = {
+        "name": "run",
+        "access": "read",
+        "schema_digest": mcp_client.tool_digest(listing, "run"),
+    }
+    with pytest.raises(mcp_client.McpError):
+        mcp_client.verify_tool(listing, rule)
+
+
 def test_schema_closes_composed_objects_and_local_refs():
     schema = {
         "type": "object",

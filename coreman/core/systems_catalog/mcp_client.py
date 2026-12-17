@@ -143,13 +143,11 @@ def _strict(schema: Any, *, modern: bool, boundary: bool = True) -> Any:
                 out[key] = [_strict(v, modern=modern, boundary=nested) for v in value]
             else:
                 out[key] = _strict(value, modern=modern, boundary=nested)
-    if modern:
-        if out.get("additionalProperties") is not False:
-            out.pop("additionalProperties", None)
-        if boundary:
+    if boundary and "additionalProperties" not in schema and "unevaluatedProperties" not in schema:
+        if modern:
             out["unevaluatedProperties"] = False
-    elif boundary and "$ref" not in schema:
-        out["additionalProperties"] = False
+        elif "$ref" not in schema:
+            out["additionalProperties"] = False
     return out
 
 
@@ -170,7 +168,15 @@ def valid_arguments(schema: dict[str, Any], arguments: Any) -> bool:
     return True
 
 
+def requires_write(hints: dict[str, Any]) -> bool:
+    return hints.get("readOnlyHint") is False or hints.get("destructiveHint") is True
+
+
 def verify_tool(listing: dict[str, Any], rule: dict[str, Any]) -> None:
+    if rule["access"] == "read":
+        tool = tool_definition(listing, rule["name"])
+        if requires_write(tool.get("annotations") or {}):
+            raise McpError("上游声明会修改数据的工具只能发布为写")
     if tool_digest(listing, rule["name"]) != rule["schema_digest"]:
         raise McpError("工具定义已变更，需重新审核")
 

@@ -305,7 +305,16 @@ async def test_approved_pool_calls_and_revocation(client, app, db_session, monke
         return {"result": listing}
 
     monkeypatch.setattr(mcp_pool, "call", lookup)
-    row = await publish(client, {**target, "tools": [TOOL]})
+    body = {**target, "tools": [TOOL]}
+    candidate = (await client.post(ROOT + "/prepare", json=body)).json()["data"]
+    listing["tools"][0]["description"] = "changed"
+    assert (
+        await client.put(ROOT + "/" + candidate["id"], json={"digest": candidate["digest"]})
+    ).status_code == 409
+    listing["tools"][0]["annotations"] = {"destructiveHint": True}
+    assert (await client.post(ROOT + "/prepare", json=body)).status_code == 422
+    del listing["tools"][0]["annotations"]
+    row = await publish(client, body)
     await prepare()
     assert extension_tools.CALL in await listed(client, app, task, user)
     data = await call(client, auth, extension_tools.LIST, {})
@@ -335,6 +344,44 @@ async def test_approved_pool_calls_and_revocation(client, app, db_session, monke
     assert (await client.delete(ROOT + "/" + row["id"])).status_code == 200
     assert "error" in await call(client, auth, extension_tools.CALL, args)
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    "hints",
+    [
+        {"readOnlyHint": False},
+        {"destructiveHint": True},
+        {"readOnlyHint": True, "destructiveHint": True},
+    ],
+)
+async def test_mcp_write_hints_block_read_at_prepare_and_publish(
+    client, db_session, monkeypatch, hints
+):
+    await login_as(client, db_session, role="platform_admin")
+    system = BusinessSystem(
+        key="stock", name="stock", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
+    )
+    db_session.add(system)
+    await db_session.commit()
+    tool = {**LISTING["tools"][0], "annotations": {}}
+
+    async def lookup(url, token):
+        return {"tools": [tool]}
+
+    monkeypatch.setattr(mcp_client, "list_tools", lookup)
+    body = {"system_key": "stock", "revision": system.version, "tools": [TOOL]}
+    candidate = (await client.post(ROOT + "/prepare", json=body)).json()["data"]
+
+    # 上游在候选生成后才标明写入，也不能发布旧候选。
+    tool["annotations"] = hints
+    rejected = await client.put(ROOT + "/" + candidate["id"], json={"digest": candidate["digest"]})
+    assert rejected.status_code == 409
+    assert "get_stock" in rejected.json()["message"]
+    rejected = await client.post(ROOT + "/prepare", json=body)
+    assert rejected.status_code == 422
+    assert "只能发布为写" in rejected.json()["message"]
+    written = await publish(client, {**body, "tools": [{**TOOL, "access": "write"}]})
+    assert written["tools"][0]["access"] == "write"
 
 
 async def test_system_requires_live_grant(client, app, db_session, monkeypatch):

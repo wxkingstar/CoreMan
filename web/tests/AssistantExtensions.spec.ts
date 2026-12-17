@@ -50,15 +50,16 @@ describe('global personal assistant releases', () => {
     wrapper.unmount()
   })
 
-  it('requires explicit access and shows advisory upstream hints without overriding the selection', async () => {
+  it('requires explicit access and explains when the upstream tool requires write access', async () => {
     const tools = [{ name: '区域:查询', access: 'read' }, { name: 'update-order', access: 'write' }]
     const reviewed = [
-      { ...tools[0], readOnlyHint: false, destructiveHint: true, inputSchema: { properties: { regions: { type: 'array' } } } },
+      { ...tools[0], readOnlyHint: true, destructiveHint: false, inputSchema: { properties: { regions: { type: 'array' } } } },
       { ...tools[1], readOnlyHint: true, destructiveHint: null },
     ]
     vi.mocked(http.post).mockResolvedValue(response({ ...preview, files: [], tools: reviewed, background: true }))
     const wrapper = await render({ kind: 'system', skill_id: null, system_key: 'erp' })
     await click(wrapper, 'select')
+    expect(wrapper.text()).toContain('上游声明会修改数据的工具只能发布为写')
     await wrapper.get('input[type="text"]').setValue(tools[0].name)
     await click(wrapper, 'prepare')
     expect(http.post).not.toHaveBeenCalled()
@@ -74,15 +75,17 @@ describe('global personal assistant releases', () => {
     }, expect.any(Object))
     const rows = wrapper.findAll('article')
     expect(rows).toHaveLength(2)
-    expect(rows[0].text()).toContain('readOnlyHint · false')
-    expect(rows[0].text()).toContain('destructiveHint · true')
+    expect(rows[0].text()).toContain('readOnlyHint · true')
+    expect(rows[0].text()).toContain('destructiveHint · false')
     expect(rows[0].text()).toContain('regions')
     expect(rows[1].text()).toContain('destructiveHint · —')
     for (const [index, tool] of tools.entries()) {
       expect(rows[index].text()).toContain(tool.name)
       expect(rows[index].text()).toContain(i18n.global.t('assistant.extensions.' + tool.access))
-      expect(rows[index].text()).toContain(i18n.global.t('assistant.extensions.conflict'))
     }
+    expect(rows[0].text()).not.toContain(i18n.global.t('assistant.extensions.conflict'))
+    expect(rows[1].text()).toContain(i18n.global.t('assistant.extensions.conflict'))
+    expect(wrapper.text()).toContain('上游声明会修改数据的工具只能发布为写')
     expect(wrapper.text()).toContain(i18n.global.t('assistant.extensions.background'))
     expect(wrapper.text()).toContain('Tower')
     await click(wrapper, 'back')
