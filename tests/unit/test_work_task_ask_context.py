@@ -30,3 +30,44 @@ def test_ask_out_carries_full_context_with_line_breaks() -> None:
 def test_ask_out_has_no_full_context_without_question_brief() -> None:
     out = view.ask_out(_row("普通任务说明", "一句背景"), {}, None)
     assert out is not None and out["context_full"] == ""
+
+
+def _card_context(row: WorkTask) -> list[dict]:
+    from coreman.core.work_tasks import cards
+
+    return cards.context_elements(row, row.ask["context"])
+
+
+def test_card_shows_full_short_context_with_line_breaks() -> None:
+    blocks = _card_context(_row(f"[问题]\n{FULL}", "这次变了什么：只合入了最新代码。 只需复看…"))
+    assert len(blocks) == 1 and blocks[0]["tag"] == "markdown"
+    content = blocks[0]["content"]
+    assert "…" not in content
+    assert content.splitlines() == [
+        "<font color='grey'>背景：这次变了什么：只合入了最新代码。</font>",
+        "<font color='grey'>只需复看：1）已取消；2）拒收保留作废记录。</font>",
+        "<font color='grey'>评审报告：https://files.example.com/r</font>",
+    ]
+
+
+def test_card_puts_long_context_in_expanded_panel_without_clipping() -> None:
+    long = "\n".join(
+        f"{n}. 场景 {n}：https://www.example.com/case/{n} —— 说明" * 3 for n in range(1, 8)
+    )
+    assert 300 < len(long) <= 1200
+    (panel,) = _card_context(_row(f"[问题]\n{long}", long[:299] + "…"))
+    assert panel["tag"] == "collapsible_panel" and panel["expanded"] is True
+    assert panel["elements"][0]["content"] == long
+
+
+def test_card_folds_and_points_to_task_page_when_context_is_huge() -> None:
+    huge = "很长的背景。" * 600
+    (panel,) = _card_context(_row(f"[问题]\n{huge}", huge[:299] + "…"))
+    assert panel["expanded"] is False
+    assert len(panel["elements"][0]["content"]) <= 2001
+    assert "全文见任务页" in panel["header"]["title"]["content"]
+
+
+def test_card_falls_back_to_clipped_context_for_old_rows() -> None:
+    (block,) = _card_context(_row("普通任务说明", "一句背景"))
+    assert block["content"] == "<font color='grey'>背景：一句背景</font>"
