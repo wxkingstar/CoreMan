@@ -1,6 +1,7 @@
 """个人助理经平台代理的写操作：暂存成审批单，所有者批准后由平台原样执行。
 
-官方 MCP 写工具在所有轮次都要审批。业务系统目录代理和云签名代理在所有者在场时沿用各自的流程。
+托管技能限本人在场时逐次审批，官方 MCP 写工具在所有轮次都要审批。
+业务系统目录代理和云签名代理在所有者在场时沿用各自的流程。
 无人在场的轮次里输入可能来自别人，写调用按以下步骤处理。
 
 1. 代理先做完它平时的检查（目录可见、参数合规、授权允许写；云接口判为写且风险评估为低风险），
@@ -52,7 +53,7 @@ TOOLS = frozenset(catalog.PROXIED)
 # `assistant_approvals.channel` 的现有取值；这类单靠工具名区分。
 CHANNEL = "other"
 BAR = content.BAR
-# 这两类单同时待批的上限：无人在场的代理写刷不满各类共用的 `service.MAX_PENDING`，
+# 代理单同时待批的上限：无人在场的代理写刷不满各类共用的 `service.MAX_PENDING`，
 # 所有者在场时自己的审批总有位置。
 MAX_PENDING = 5
 TOO_LARGE = "too_large_to_review"
@@ -288,7 +289,7 @@ async def _submit(
         return {
             "error": "too_many_pending",
             "limit": MAX_PENDING,
-            "hint": "业务系统、官方 MCP 与云服务的写操作，同时待批已到上限：这次没有提交，"
+            "hint": "业务系统、官方 MCP、云服务与托管技能同时待批已到上限：这次没有提交，"
             "也没有执行。把要做的事写进给所有者的结论里，或用 approval_withdraw 撤回不再需要的。",
         }
     row_id = uuid.uuid4()
@@ -333,6 +334,38 @@ async def _submit(
         return service._tower_failure(exc)
     log.info("assistant_proxied_submitted", approval=str(row_id), tool=draft.tool)
     return {"status": "pending_approval", "approval_id": str(row_id), "hint": HINT}
+
+
+async def submit_skill(
+    session: AsyncSession,
+    *,
+    task: Task,
+    bot: Bot,
+    owner: User,
+    arguments: dict[str, Any],
+    cfg: tower.Config | None,
+) -> dict[str, Any]:
+    skill, entrypoint = arguments["skill"], arguments["entrypoint"]
+    text = "\n".join(
+        [
+            "个人助理申请运行托管技能",
+            *_section("技能", skill),
+            *_section("发布编号", arguments["release_id"]),
+            *_section("入口", entrypoint),
+            *_section("完整参数", arguments["args"]),
+            *_section("允许访问的域名", arguments["domains"]),
+            "批准后平台会复查技能版本、入口和授权，再按上面的参数执行一次。",
+        ]
+    )
+    if len(text) > content.LIMIT:
+        return _too_large()
+    draft = _Draft(
+        catalog.SKILL_RUN,
+        arguments,
+        _abstract(catalog.PROXIED[catalog.SKILL_RUN], skill, entrypoint),
+        text,
+    )
+    return await _submit(session, task=task, bot=bot, owner=owner, draft=draft, cfg=cfg)
 
 
 async def submit_mcp(
@@ -531,6 +564,13 @@ async def _precheck(
 
         if not await extension_tools.approved_write(session, bot, call):
             return "mcp_unavailable_or_changed"
+    elif row.tool == catalog.SKILL_RUN:
+        from coreman.core.assistants import managed_skills
+
+        if call.get("unattended") is not False or not await managed_skills.available(
+            session, bot, call["arguments"]
+        ):
+            return "skill_unavailable_or_changed"
     elif not settings.cloud_proxy_ready:
         return "cloud_proxy_disabled"
     return None
@@ -734,6 +774,15 @@ async def run(
             result = await _execute_system(
                 factory, bot_id, task, arguments, issuance, str(approval_id)
             )
+        elif tool == catalog.SKILL_RUN:
+            from coreman.core.assistants import managed_skills
+
+            async with factory() as session:
+                bot = await session.get(Bot, bot_id)
+                if not bot or str(bot.owner_id) != calls[0]["owner_id"]:
+                    result = {"error": "owner_changed"}
+                else:
+                    result = await managed_skills.execute(session, issuance.cipher, bot, arguments)
         elif tool == catalog.MCP_CALL:
             from coreman.core.assistants import extension_tools
 

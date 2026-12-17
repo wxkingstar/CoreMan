@@ -206,7 +206,13 @@ RETRY_KEYS = frozenset({"uuid", "idempotency_key", "client_token"})
 SYSTEM_CALL = "systems_call"
 CLOUD_CALL = "cloud_call"
 MCP_CALL = "assistant_mcp_write"
-PROXIED = {SYSTEM_CALL: "业务系统", CLOUD_CALL: "云服务", MCP_CALL: "官方 MCP"}
+SKILL_RUN = "assistant_skill_run"
+PROXIED = {
+    SYSTEM_CALL: "业务系统",
+    CLOUD_CALL: "云服务",
+    MCP_CALL: "官方 MCP",
+    SKILL_RUN: "托管技能",
+}
 
 
 def is_write(name: str) -> bool:

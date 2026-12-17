@@ -12,7 +12,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import eligibility, extensions, web_access
-from coreman.core.assistants.approvals import proxied, tower
+from coreman.core.assistants.approvals import catalog, proxied, tower
 from coreman.core.assistants.kinds import COLD_START_KIND, SUBTASK_KIND
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
@@ -34,7 +34,9 @@ from coreman.core.systems_catalog import mcp_client, service
 WEB = "assistant_web_read"
 LIST = "assistant_mcp_list"
 CALL = "assistant_mcp_call"
-TOOLS = (WEB, LIST, CALL)
+RUN = catalog.SKILL_RUN
+TOOLS = (WEB, LIST, CALL, RUN)
+MAX_SKILL_ARGS = 64
 INVALID = {"error": "invalid_tool_or_arguments"}
 MAX_CALLS = 20
 SYSTEM_PREFIX = "system:"
@@ -42,13 +44,15 @@ MCP_FAILURE = {"error": "mcp_unavailable_or_changed"}
 Issuance = Callable[[], Awaitable[service.Issuance]]
 
 
-def definition(name: str, description: str, **properties: str) -> dict[str, Any]:
+def definition(name: str, description: str, **properties: str | dict[str, Any]) -> dict[str, Any]:
     return {
         "name": name,
         "description": description,
         "inputSchema": {
             "type": "object",
-            "properties": {k: {"type": t} for k, t in properties.items()},
+            "properties": {
+                k: {"type": t} if isinstance(t, str) else t for k, t in properties.items()
+            },
             "required": list(properties),
             "additionalProperties": False,
         },
@@ -167,6 +171,16 @@ async def definitions(
 ) -> list[dict[str, Any]]:
     data = await snapshot(session, scope, sid)
     out = []
+    if data.get("managed") and not scope.unattended:
+        out.append(
+            definition(
+                RUN,
+                "运行托管技能的指定入口。每次须经所有者在 Tower 批准。参数完整展示，勿传凭证。",
+                skill="string",
+                entrypoint="string",
+                args={"type": "array", "items": {"type": "string"}, "maxItems": MAX_SKILL_ARGS},
+            )
+        )
     if data.get("domains") and not scope.unattended and (hosts := await domains(session, data)):
         out.append(
             definition(
@@ -241,6 +255,37 @@ async def dispatch(
         return {"services": services}
     if data["reads"] >= MAX_CALLS:
         return {"error": "extension_read_limit"}
+    if name == RUN:
+        from coreman.core.assistants import managed_skills
+
+        if scope.unattended or set(args) != {"skill", "entrypoint", "args"}:
+            return INVALID
+        skill, argv = args["skill"], args["args"]
+        if (
+            not isinstance(skill, str)
+            or not isinstance(args["entrypoint"], str)
+            or not isinstance(argv, list)
+            or len(argv) > MAX_SKILL_ARGS
+            or not all(isinstance(arg, str) and "\x00" not in arg for arg in argv)
+            or sum(map(len, argv)) > 8192
+        ):
+            return INVALID
+        release_id = data.get("managed", {}).get(skill)
+        if not release_id:
+            return INVALID
+        await charge(session, scope, sid, data)
+        live = await snapshot(session, scope, sid)
+        if live.get("managed", {}).get(skill) != release_id:
+            return INVALID
+        owner = await session.get(User, scope.user_id, populate_existing=True)
+        if not owner or owner.status != "active" or owner.source == "bootstrap":
+            return INVALID
+        request = {**args, "release_id": release_id, "domains": await domains(session, live)}
+        if not await managed_skills.available(session, scope.bot, request):
+            return INVALID
+        return await proxied.submit_skill(
+            session, task=scope.task, bot=scope.bot, owner=owner, arguments=request, cfg=cfg
+        )
     if name == WEB:
         if (
             scope.unattended
