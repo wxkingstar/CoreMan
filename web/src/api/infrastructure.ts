@@ -12,6 +12,7 @@ export interface BusinessSystem {
   mcp_url?: string | null
   /** 授权给 AI 员工时自动安装的技能，撤销授权时一并卸载。 */
   companion_skill_id?: string | null
+  managed_mcp_skill_id?: string | null
   enabled: boolean; sort_order: number; default_for_all_bots: boolean; allowed_bot_ids: string[] | null; version: number
   /** production：真实环境；test：测试环境。旧后端不返回，按真实环境处理。 */
   environment?: SystemEnvironment
@@ -56,7 +57,7 @@ export interface GroupRouteOptions {
 // external：部署配置的外部签发方密钥（BOT_JWT_*），没有创建时间，也不参与轮换。
 export interface JwtKey { kid: string; is_active: boolean; created_at: string | null; retired_at: string | null; external?: boolean }
 export interface TokenProvider { id: string; max_token_ttl_seconds: number | null }
-/** write_keys：允许平台代理或个人助理 MCP 写入的系统，是 system_keys 的子集。 */
+/** write_keys 是 system_keys 的子集。个人助理的业务系统 MCP 不再使用这两项授权，保存时保留旧值。 */
 export interface SystemGrantsOut { system_keys: string[]; write_keys: string[]; version: number }
 export const systems = {
   providers: () => call<TokenProvider[]>(http.get('/api/admin/token-providers')),

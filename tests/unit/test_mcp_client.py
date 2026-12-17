@@ -38,6 +38,58 @@ def _server(result: dict, *, sse: bool = False, status: int = 200):
     return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
 
 
+async def test_list_and_call_include_later_pages_in_the_same_session():
+    pages = []
+    tool = {
+        "name": "last",
+        "inputSchema": {"type": "object"},
+        "annotations": {"readOnlyHint": True},
+    }
+
+    def handle(request):
+        body = json.loads(request.content)
+        method = body["method"]
+        if method == "initialize":
+            return httpx.Response(
+                200, json={"id": 1, "result": {}}, headers={"mcp-session-id": "s"}
+            )
+        assert request.headers["mcp-session-id"] == "s"
+        if method == "notifications/initialized":
+            return httpx.Response(202)
+        if method == "tools/list":
+            cursor = body["params"].get("cursor")
+            pages.append(cursor)
+            result = (
+                {"tools": [{"name": "first"}], "nextCursor": "p2"}
+                if cursor is None
+                else {"tools": [tool]}
+            )
+        else:
+            assert method == "tools/call" and body["params"]["name"] == "last"
+            result = {"content": [{"type": "text", "text": "done"}]}
+        return httpx.Response(200, json={"id": body["id"], "result": result})
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        listing = await mcp_client.list_tools(URL, "test", http=http)
+        assert [item["name"] for item in listing["tools"]] == ["first", "last"]
+        rule = {
+            "name": "last",
+            "access": "read",
+            "schema_digest": mcp_client.tool_digest(listing, "last"),
+        }
+        reply = await mcp_client.call_tool(URL, "test", "last", {}, approved=rule, http=http)
+        assert reply.ok and reply.text == "done"
+    assert pages == [None, "p2", None, "p2"]
+
+
+async def test_repeated_tool_cursor_never_returns_a_partial_list():
+    seen, http = _server({"tools": [], "nextCursor": "repeat"})
+    async with http:
+        with pytest.raises(mcp_client.McpError):
+            await mcp_client.list_tools(URL, "test", http=http)
+    assert len(seen) == 4
+
+
 async def test_managed_call_refuses_schema_drift_before_execution():
     tool = {
         "name": "get_item",

@@ -20,7 +20,9 @@ const ENVIRONMENTS: SystemEnvironment[] = ['production', 'test']
 const env = ref<SystemEnvironment>('production')
 const envOf = (s: BusinessSystem): SystemEnvironment => s.environment === 'test' ? 'test' : 'production'
 const shown = computed(() => options.value.filter(s => envOf(s) === env.value))
-const checkedIn = (e: SystemEnvironment) => options.value.filter(s => envOf(s) === e && keys.value.includes(s.key)).length
+const automatic = (s: BusinessSystem) => isAssistant.value && s.token_delivery === 'mcp'
+const savedCount = computed(() => isAssistant.value ? options.value.filter(s => automatic(s) || saved.value.includes(s.key)).length : saved.value.length)
+const checkedIn = (e: SystemEnvironment) => options.value.filter(s => envOf(s) === e && (automatic(s) || keys.value.includes(s.key))).length
 function setWrite(key: string, on: boolean) { writes.value = on ? [...new Set([...writes.value, key])] : writes.value.filter(k => k !== key) }
 // 普通机器人的配套技能：保存后新授权的系统会自动安装，撤销的系统会卸掉随它装上的技能
 const skillNames = ref<Record<string, string>>({})
@@ -38,7 +40,9 @@ async function load() {
     writes.value = [...grants.write_keys]; savedWrites.value = grants.write_keys
     const all: BusinessSystem[] = []
     for (let page = 1; ; page++) { const data = await systems.list(page); all.push(...data.items); if (all.length >= data.total || !data.items.length) break }
-    options.value = all.filter(s => s.enabled && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
+    options.value = all.filter(s => s.enabled
+      && !(automatic(s) && s.managed_mcp_skill_id)
+      && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
     // 技能名只用于提示，取不到时提示里不写名字
     if (!isAssistant.value && options.value.some(s => s.companion_skill_id)) {
       void allSkills().then(rows => { skillNames.value = Object.fromEntries(rows.map(s => [s.id, s.name])) }, () => {})
@@ -64,9 +68,15 @@ onMounted(load)
   >
     <div class="grants-head">
       <div>
-        <h3>{{ t('infra.systemGrants') }}<span class="grants-count">（{{ saved.length }}）</span></h3>
+        <h3>{{ t('infra.systemGrants') }}<span class="grants-count">（{{ savedCount }}）</span></h3>
         <p class="grants-hint">
           {{ t('infra.grantsHint') }}
+        </p>
+        <p
+          v-if="isAssistant"
+          class="grants-hint"
+        >
+          {{ t('assistant.extensions.systemAccess') }}
         </p>
       </div>
       <div class="grants-actions">
@@ -110,9 +120,24 @@ onMounted(load)
         v-for="system in shown"
         :key="system.key"
         class="grant-cell"
-        :class="{ 'is-checked': keys.includes(system.key) }"
+        :class="{ 'is-checked': !automatic(system) && keys.includes(system.key) }"
       >
+        <div
+          v-if="automatic(system)"
+          class="grant-auto"
+        >
+          <span class="grant-name">
+            <span class="grant-title">{{ system.name }}</span>
+            <el-tag size="small">{{ t('assistant.extensions.automatic') }}</el-tag>
+          </span>
+          <span
+            v-if="system.description"
+            class="grant-desc"
+            :title="system.description"
+          >{{ system.description }}</span>
+        </div>
         <el-checkbox
+          v-else
           :value="system.key"
           class="grant-option"
         >
@@ -131,7 +156,7 @@ onMounted(load)
           >{{ system.description }}</span>
         </el-checkbox>
         <div
-          v-if="keys.includes(system.key) && (system.token_delivery === 'proxy' || (isAssistant && system.token_delivery === 'mcp'))"
+          v-if="keys.includes(system.key) && system.token_delivery === 'proxy'"
           class="grant-write"
         >
           <el-switch
@@ -140,12 +165,7 @@ onMounted(load)
             size="small"
             @update:model-value="(on: string | number | boolean) => setWrite(system.key, on === true)"
           />
-          <div>
-            {{ t('infra.allowWrite') }}
-            <div v-if="system.token_delivery === 'mcp'">
-              {{ t('assistant.extensions.writeApproval') }}
-            </div>
-          </div>
+          {{ t('infra.allowWrite') }}
         </div>
         <div
           v-if="companionChange(system)"
@@ -177,6 +197,7 @@ onMounted(load)
 .grant-cell:hover { border-color: var(--el-color-primary-light-5); }
 .grant-cell.is-checked { border-color: var(--el-color-primary); background: var(--el-color-primary-light-9); }
 .grant-option.el-checkbox { display: flex; flex: 1; align-items: flex-start; height: auto; margin: 0; padding: 14px 16px; }
+.grant-auto { display: flex; flex-direction: column; gap: 6px; padding: 14px 16px; }
 .grant-option :deep(.el-checkbox__input) { margin-top: 3px; }
 .grant-option :deep(.el-checkbox__label) { display: flex; flex-direction: column; gap: 6px; min-width: 0; padding-left: 10px; white-space: normal; }
 .grant-name { display: flex; align-items: center; gap: 8px; min-width: 0; color: var(--el-text-color-primary); font-weight: 500; }

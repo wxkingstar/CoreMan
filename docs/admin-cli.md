@@ -350,7 +350,7 @@ coreman systems test crm                   # 以自己的身份签测试令牌�
 coreman systems delete crm --yes
 ```
 
-`detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统的完整名单，逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
+`detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统所有显式授权记录（`source=grant`），逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
 
 新登记的系统不开放给任何员工，环境默认为真实环境（`--environment production`），测试环境的系统登记时加 `--environment test`，标识惯例为 `<真实环境标识>_test`。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
 
@@ -358,7 +358,7 @@ coreman systems delete crm --yes
 
 `delivery` 按「系统 × 用得到它的 AI 员工」列出（只列已启用的系统和员工，授权口径与每轮签发令牌时一致；别人的个人助理不列），切换下发方式前用它看影响面：
 
-- 来源：显式授权（员工的系统权限里勾选的），或默认全员（系统设了新员工默认授权）。
+- 来源区分显式授权、默认全员和个人助理自动开放。迁移系统 MCP 时只核对显式授权名单。
 - 允许写入：只对平台代理的系统有意义，其余显示 `-`。
 - 运行时节点、节点支持目录：员工所在节点是否已升级到能挂载操作目录。显示「否」的员工，系统切成平台代理后就用不了，先升级节点。
 - 没人点名也下发：这个员工是否开了上文的 `--unprompted-tokens`。
@@ -626,24 +626,28 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 ### 个人助理全局扩展
 
-所有个人助理都由平台统一管理扩展。AI 委员会与平台管理员可发布 Git 技能、账号池 MCP 和业务系统 MCP。个人不能自行安装。业务系统仍需给助理授权。机器人令牌不能发布。
+技能目录中启用的 SSO MCP 和尚未迁移的业务系统 MCP 向个人助理自动开放所有工具，以助理所有者的个人身份调用。尚未迁移的系统仍受机器人白名单限制。迁移后以技能目录为准。无需单独授权、设置 `allow_write` 或手动发布，旧的业务系统候选无法再发布。
+
+个人身份 MCP 工具仅在上游明确标为只读（`readOnlyHint=true`）且未标为破坏性操作（`destructiveHint` 不为 `true`）时直接调用。其余操作每次都需要助理所有者在 Tower 审批。符合条件的后台任务可使用这些工具，子任务不能写入，冷启动等没有本人入口的轮次不可使用。
+
+Git 技能与 Figma 等共享账号池 MCP 仍由 AI 委员会与平台管理员单独审核和发布。个人不能自行安装，机器人令牌不能发布。
 
 ```bash
 coreman assistants extensions list               # 查技能 id、系统标识、版本、发布 id
 ```
 
-从目录选一项生成候选。重新生成会替换同一项的旧候选，当前发布保持不变。以下示例中的版本、id 和摘要需换成实际值。
+从目录中选择 Git 技能或账号池 MCP 生成候选。重新生成会替换同一项的旧候选，当前发布保持不变。以下示例中的版本、id、工具名和摘要需换成实际值。
 
 ```bash
 coreman assistants extensions prepare --skill-id <技能id> --revision 3 --yes
 coreman assistants extensions archive <候选id> --digest <SHA-256> -o review.tar.gz
-coreman assistants extensions prepare --system-key erp --revision 7 --tool query_orders:read --tool update_order:write --yes
+coreman assistants extensions prepare --skill-id <账号池技能id> --revision 7 --tool get_design_context:read --tool create_design:write --yes
 coreman assistants extensions publish <候选id> --digest <SHA-256> --yes
 coreman assistants extensions revoke <发布或候选id> --yes
 ```
 
 - Git 技能先用 `archive` 下载同一候选包，校验通过后只写入新文件。核对包内文件和指令后再发布。
-- 账号池 MCP 用 `--skill-id`，业务系统 MCP 用 `--system-key`。两者都要逐个指定工具的完整名称和权限，`--tool` 可重复。工具名为 1 至 128 个字符，不含空白或控制字符。最后一个冒号后填 `read` 或 `write`。
+- 账号池 MCP 要逐个指定工具的完整名称和权限，`--tool` 可重复，每份候选最多 32 个工具。工具名为 1 至 128 个字符，不含空白或控制字符。最后一个冒号后填 `read` 或 `write`。发布前会复核读工具的上游声明和定义。
 - 标为 `read` 的工具可直接调用。标为 `write` 的工具每次调用前均需通过 Tower 由助理所有者审批。发布前请核实工具实际行为，特别是会更改或删除数据的操作。上游声明会修改数据的工具只能发布为写。若上游未声明，管理员须按实际行为判断。
 - 服务端按上游 `inputSchema` 校验参数，包括嵌套对象和数组。上游明确允许的额外字段按其定义校验，其余默认拒绝。可在 `prepare` 时加 `--json` 查看完整参数定义。
 - 默认只供前台使用。允许后台任务使用需在 `prepare` 时加 `--background`。只有生成候选的管理员本人能下载和发布。发布时传入该候选的完整摘要，发布和撤回都对所有个人助理生效。

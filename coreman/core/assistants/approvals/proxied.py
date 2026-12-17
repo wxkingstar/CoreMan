@@ -349,13 +349,13 @@ async def submit_mcp(
     lines = [
         "个人助理申请执行官方 MCP 写操作",
         *_section("服务", label),
-        *_section("发布编号", arguments["release_id"]),
+        *_section("服务标识" if "subject" in arguments else "发布编号", arguments["release_id"]),
         *_section("工具名", arguments["tool"]),
         *_section("完整参数", arguments["arguments"]),
     ]
     if arguments["unattended"]:
         lines.extend(await _origin(session, task))
-    lines.append("批准后平台会复查发布、授权和工具定义，再按上面的参数执行一次。")
+    lines.append("批准后平台会复查服务、授权和工具定义，再按上面的参数执行一次。")
     text = "\n".join(lines)
     if len(text) > content.LIMIT:
         return _too_large()

@@ -42,6 +42,8 @@ Agent 执行安装器与探针时移除全部 COREMAN_ 环境变量，避免子�
 
 ## 按发言者授权的独立 MCP
 
+启用此类 MCP 后，全部个人助理会以所有者身份自动获得工具，写操作仍须 Tower 审批。普通 AI 员工仍需安装。
+
 在「技能管理」选择 MCP 和「SSO 按发言者授权」，填写受信任的 HTTPS 服务地址和令牌受众。有配套说明时，勾选「同时安装 Git 仓库中的同名用法说明」。部署需配置名为 `sso` 的[签发方](business-token-providers.md)，节点需支持 `system_mcp_v1`。在 AI 员工的「技能」中安装即可，无需授权业务系统或扫码登录。
 
 管理员也可以用 CLI 新建。下面的例子假设已登记来源 `tools`，其中有同名说明。纯远程服务可省略 `--mcp-git-guide`。
@@ -54,7 +56,7 @@ coreman skills create lookup --source tools --mcp-sso-url https://mcp.example.co
 
 ### 从原有业务系统迁移
 
-先应用迁移 `0208`，再升级所有 API 和 worker。表结构升级本身不会改动授权。平台管理员用 `coreman systems show` 和 `coreman skills show` 核对系统版本、配套技能修订号和服务地址，再用 `coreman systems delivery --mode mcp` 核对员工名单。仅支持未限定名单、按员工显式授权且独占免审批 Git 说明的 SSO MCP 系统。
+先应用迁移 `0208`，再升级所有 API 和 worker。表结构升级本身不会改动授权。平台管理员用 `coreman systems show` 和 `coreman skills show` 核对系统版本、配套技能修订号和服务地址，再用 `coreman systems delivery --mode mcp` 核对来源为显式授权的员工名单，跳过个人助理自动开放的记录。仅支持未限定名单、按员工显式授权且独占免审批 Git 说明的 SSO MCP 系统。
 
 例如原系统标识为 `lookup`、版本为 3，配套技能修订号为 5 时执行以下命令。请把示例员工 ID 替换成完整的只读授权名单，并将说明替换为独立 MCP 的实际用途。
 
@@ -62,7 +64,7 @@ coreman skills create lookup --source tools --mcp-sso-url https://mcp.example.co
 coreman api post /api/admin/systems/lookup/detach-mcp --if-match 3 --data '{"bot_ids":["00000000-0000-4000-8000-000000000001"],"skill_revision":5,"description":"按发言者身份查询已授权的资源"}'
 ```
 
-该操作在一个事务内把现有授权转为独立技能安装，取消配套关系，清空旧系统的员工授权并限定为空名单。保留原系统的管理配置、浏览器取密和 SSO 测试。个人助理仍限通过受管网关访问已发布的只读工具，不直接接收委托令牌。只安装过说明、未获系统授权的员工不会自动获得 MCP。结果中的 `missing_guides` 列出原先没有安装说明的员工，已能使用 MCP，可通过重装补齐说明。用两位不同发言者分别调用服务的身份查询工具，检查返回的账号和审计记录。
+该操作在一个事务内把名单中的授权转为独立技能安装，取消配套关系，名单外的存量授权保留。保留原系统的管理配置、浏览器取密和 SSO 测试。个人助理通过受管网关按本人身份使用全部工具，令牌留在服务端。写操作及未明确标为只读的操作逐次经 Tower 审批。只安装过说明、未获系统授权的普通 AI 员工不会自动获得 MCP。结果中的 `missing_guides` 列出原先没有安装说明的员工，已能使用 MCP，可通过重装补齐说明。用两位不同发言者分别调用服务的身份查询工具，检查返回的账号和审计记录。
 
 ## 仓库中的 MCP 技能
 

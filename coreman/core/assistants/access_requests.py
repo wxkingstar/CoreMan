@@ -329,7 +329,13 @@ async def mark_approved(
         )
     ).all()
     system = next((s for s in locked if s.key == row.system_key), None)
-    if system is None or not system.enabled or system.key in RESERVED_SYSTEM_KEYS:
+    # 旧的读写授权单不能把助理加入自动开放全部本人权限的 MCP 白名单。
+    if (
+        system is None
+        or not system.enabled
+        or system.key in RESERVED_SYSTEM_KEYS
+        or system.token_delivery == "mcp"
+    ):
         raise RequestError("system_not_requestable")
     added = system.allowed_bot_ids is not None and row.bot_id not in system.allowed_bot_ids
     if added:

@@ -1,4 +1,4 @@
-"""从已登记的技能和系统生成候选，由管理员核对内容后全局发布。"""
+"""展示自动开放的个人身份 MCP，管理 Git 技能和账号池 MCP 的全局发布。"""
 
 from __future__ import annotations
 
@@ -19,10 +19,9 @@ from coreman.api.permissions import require_roles
 from coreman.api.routers.skill_catalog import audited
 from coreman.api.security import verify_csrf
 from coreman.core.assistants import extensions as ext
-from coreman.core.auth.system_access import token_subject
 from coreman.core.db.models import AssistantRelease, BusinessSystem, Skill, SkillSource, User
 from coreman.core.knowledge import mcp_pool
-from coreman.core.systems_catalog import mcp_client, service
+from coreman.core.systems_catalog import mcp_client
 from coreman.core.timeutils import utcnow
 
 _roles = require_roles(*ext.MANAGERS)
@@ -47,8 +46,8 @@ class ToolRule(BaseModel, extra="forbid"):
 
 
 class Prepare(BaseModel, extra="forbid"):
-    skill_id: uuid.UUID | None = None
-    system_key: str | None = None
+    skill_id: uuid.UUID
+    system_key: None = None  # 兼容旧管理台提交技能时附带的空字段。
     revision: int
     tools: list[ToolRule] = Field(max_length=32, default_factory=list)
     background: StrictBool = False
@@ -69,19 +68,21 @@ def summary(row: AssistantRelease) -> dict[str, Any]:
 
 
 def system_problem(system: BusinessSystem) -> str | None:
-    if not system.enabled or system.token_delivery != "mcp" or not system.mcp_url:
-        return "业务系统已停用或未配置 MCP"
+    if not system.enabled:
+        return "业务系统已停用"
+    if not system.mcp_url:
+        return "未配置 MCP 地址"
     return None
 
 
 @router.get("")
 async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
     published = {
-        (r.skill_id, r.system_key): (r, u.status == "active" and u.role in ext.MANAGERS)
+        r.skill_id: (r, u.status == "active" and u.role in ext.MANAGERS)
         for r, u in await session.execute(
             select(AssistantRelease, User)
             .join(User, User.id == AssistantRelease.set_by)
-            .where(AssistantRelease.published)
+            .where(AssistantRelease.published, AssistantRelease.skill_id.is_not(None))
         )
     }
     pools = await mcp_pool.pooled_ids(session)
@@ -89,8 +90,21 @@ async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any
     for skill, source in await session.execute(
         select(Skill, SkillSource).join(SkillSource).order_by(Skill.name)
     ):
-        current, authorized = published.get((skill.id, None), (None, False))
+        current, authorized = published.get(skill.id, (None, False))
         if skill.deleted_at and not current:
+            continue
+        if skill.install_type == "mcp" and skill.mcp_sso:
+            targets.append(
+                {
+                    "skill_id": str(skill.id),
+                    "system_key": None,
+                    "name": skill.name,
+                    "kind": "system",
+                    "revision": skill.revision,
+                    "problem": None if skill.enabled and not skill.deleted_at else "技能已停用",
+                    "release": None,
+                }
+            )
             continue
         problem = ext.skill_problem(skill, skill.id in pools)
         if skill.install_type == "git" and not source.git_url:
@@ -114,28 +128,22 @@ async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any
                 else None,
             }
         )
-    for system in await session.scalars(select(BusinessSystem).order_by(BusinessSystem.key)):
-        current, authorized = published.get((None, system.key), (None, False))
-        if system.token_delivery != "mcp" and not current:
-            continue
-        problem = system_problem(system)
+    for system in await session.scalars(
+        select(BusinessSystem)
+        .where(
+            BusinessSystem.token_delivery == "mcp", BusinessSystem.managed_mcp_skill_id.is_(None)
+        )
+        .order_by(BusinessSystem.key)
+    ):
         targets.append(
             {
                 "skill_id": None,
                 "system_key": system.key,
                 "name": system.name,
                 "kind": "system",
-                "problem": problem,
+                "problem": system_problem(system),
                 "revision": system.version,
-                "release": {
-                    **summary(current),
-                    "valid": not problem
-                    and authorized
-                    and current.digest
-                    == ext.system_digest(system, current.tools, current.background),
-                }
-                if current
-                else None,
+                "release": None,
             }
         )
     return {"code": 0, "data": {"targets": targets}}
@@ -146,63 +154,39 @@ async def lock_releases(session: AsyncSession) -> None:
     await session.execute(text("LOCK TABLE assistant_releases IN SHARE ROW EXCLUSIVE MODE"))
 
 
-async def validate(
-    session: AsyncSession, row: AssistantRelease, *, lock: bool = True
-) -> Skill | BusinessSystem:
+async def validate(session: AsyncSession, row: AssistantRelease, *, lock: bool = True) -> Skill:
+    if row.skill_id is None:
+        raise ApiError(409, 409, "业务系统 MCP 自动开放，旧候选已失效")
     for rule in row.tools:
         if rule["access"] == "read" and mcp_client.requires_write(rule):
             raise ApiError(409, 409, f"{rule['name']} 只能发布为写，请重新生成候选")
-    if row.skill_id:
-        skill = await session.get(Skill, row.skill_id, populate_existing=True, with_for_update=lock)
-        if (
-            skill
-            and skill.revision == row.revision
-            and not ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id))
-        ):
-            source = await session.get(
-                SkillSource, skill.source_id, populate_existing=True, with_for_update=lock
-            )
-            if source and source.version == row.source_version:
-                return skill
-    elif row.system_key:
-        system = await session.get(
-            BusinessSystem, row.system_key, populate_existing=True, with_for_update=lock
+    skill = await session.get(Skill, row.skill_id, populate_existing=True, with_for_update=lock)
+    if (
+        skill
+        and skill.revision == row.revision
+        and not ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id))
+    ):
+        source = await session.get(
+            SkillSource, skill.source_id, populate_existing=True, with_for_update=lock
         )
-        if (
-            system
-            and not system_problem(system)
-            and row.digest == ext.system_digest(system, row.tools, row.background)
-        ):
-            return system
+        if source and source.version == row.source_version:
+            return skill
     raise ApiError(409, 409, "目录或授权已变化，请重新生成候选")
 
 
 async def review_tools(
     session: AsyncSession,
     request: Request,
-    actor: User,
     row: AssistantRelease,
-    target: Skill | BusinessSystem,
+    target: Skill,
     *,
     recheck: bool = False,
 ) -> None:
-    from coreman.api.routers.systems_catalog import issuance
-
     try:
-        if isinstance(target, Skill):
-            reply = await mcp_pool.call(
-                session, request.app.state.cipher, target, 1, "tools/list", {}, fresh=True
-            )
-            listing = reply["result"]
-        else:
-            if not target.mcp_url:
-                raise ValueError
-            operator = service.Operator(actor, await token_subject(session, actor))
-            token = await service.issue_short_token(
-                session, await issuance(request), target, operator
-            )
-            await session.commit()
-            listing = await mcp_client.list_tools(target.mcp_url, token.value)
+        reply = await mcp_pool.call(
+            session, request.app.state.cipher, target, 1, "tools/list", {}, fresh=True
+        )
+        listing = reply["result"]
         for rule in row.tools:
             tool = mcp_client.tool_definition(listing, rule["name"])
             hints = tool.get("annotations") or {}
@@ -238,14 +222,11 @@ async def prepare(
     actor: User = Depends(_manager),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    if (body.skill_id is None) == (body.system_key is None):
-        raise ApiError(422, 422, "请选择一个目录项")
     if len({t.name for t in body.tools}) != len(body.tools):
         raise ApiError(422, 422, "工具名不能重复")
     row = AssistantRelease(
         id=uuid.uuid4(),
         skill_id=body.skill_id,
-        system_key=body.system_key,
         revision=body.revision,
         background=body.background,
         tools=[t.model_dump() for t in body.tools],
@@ -255,55 +236,42 @@ async def prepare(
         published=False,
     )
     files: list[str] = []
-    if body.skill_id:
-        skill = await session.get(Skill, body.skill_id)
-        if not skill or skill.revision != body.revision:
-            raise ApiError(409, 409, "技能已变化")
-        if problem := ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id)):
-            raise ApiError(422, 422, problem)
-        if bool(body.tools) != (skill.install_type == "mcp"):
-            raise ApiError(422, 422, "只有 MCP 需要指定工具")
-        source = await session.get(SkillSource, skill.source_id)
-        if source is None:
-            raise not_found("技能来源不存在")
-        row.source_version = source.version
-        if skill.install_type == "git":
-            cipher = request.app.state.cipher
-            try:
-                repo = ext.repository(skill, source, cipher)
-                name = skill.name
-                await session.commit()
-                data, row.expanded, files = await asyncio.to_thread(ext.build_package, name, repo)
-            except Exception:
-                raise ApiError(422, 422, "登记来源不可用或技能包内容不符合要求") from None
-            row.size = len(data)
-            row.digest = hashlib.sha256(data).hexdigest()
-            row.archive = cipher.encrypt_bytes(data, ext.aad(row.id))
-        else:
-            await review_tools(session, request, actor, row, skill)
-            row.digest = hashlib.sha256(
-                json.dumps(
-                    [str(skill.id), skill.revision, source.version, row.tools, row.background],
-                    sort_keys=True,
-                ).encode()
-            ).hexdigest()
+    skill = await session.get(Skill, body.skill_id)
+    if not skill or skill.revision != body.revision:
+        raise ApiError(409, 409, "技能已变化")
+    if problem := ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id)):
+        raise ApiError(422, 422, problem)
+    if bool(body.tools) != (skill.install_type == "mcp"):
+        raise ApiError(422, 422, "只有 MCP 需要指定工具")
+    source = await session.get(SkillSource, skill.source_id)
+    if source is None:
+        raise not_found("技能来源不存在")
+    row.source_version = source.version
+    if skill.install_type == "git":
+        cipher = request.app.state.cipher
+        try:
+            repo = ext.repository(skill, source, cipher)
+            name = skill.name
+            await session.commit()
+            data, row.expanded, files = await asyncio.to_thread(ext.build_package, name, repo)
+        except Exception:
+            raise ApiError(422, 422, "登记来源不可用或技能包内容不符合要求") from None
+        row.size = len(data)
+        row.digest = hashlib.sha256(data).hexdigest()
+        row.archive = cipher.encrypt_bytes(data, ext.aad(row.id))
     else:
-        system = await session.get(BusinessSystem, body.system_key)
-        if (
-            not system
-            or system.version != body.revision
-            or system_problem(system)
-            or not body.tools
-        ):
-            raise ApiError(422, 422, "请选择有效的 MCP 系统和工具")
-        await review_tools(session, request, actor, row, system)
-        row.digest = ext.system_digest(system, row.tools, row.background)
+        await review_tools(session, request, row, skill)
+        row.digest = hashlib.sha256(
+            json.dumps(
+                [str(skill.id), skill.revision, source.version, row.tools, row.background],
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
     await lock_releases(session)
     await validate(session, row)
     await session.execute(
         delete(AssistantRelease).where(
             AssistantRelease.skill_id == row.skill_id,
-            AssistantRelease.system_key == row.system_key,
             ~AssistantRelease.published,
         )
     )
@@ -365,7 +333,7 @@ async def publish(
     row = await candidate()
     if any(rule["access"] == "read" for rule in row.tools):
         target = await validate(session, row, lock=False)
-        await review_tools(session, request, actor, row, target, recheck=True)
+        await review_tools(session, request, row, target, recheck=True)
     await lock_releases(session)
     row = await candidate()
     await validate(session, row)
@@ -385,7 +353,7 @@ async def publish(
             raise ApiError(409, 409, "全局技能名称不能仅大小写不同")
     total, expanded, count = row.size, row.expanded, int(bool(row.size))
     for other in await session.scalars(select(AssistantRelease).where(AssistantRelease.published)):
-        if (row.skill_id, row.system_key) == (other.skill_id, other.system_key):
+        if row.skill_id == other.skill_id:
             await session.delete(other)
         elif other.size:
             count += 1

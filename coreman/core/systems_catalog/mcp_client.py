@@ -115,13 +115,18 @@ def tool_digest(listing: dict[str, Any], name: str) -> str:
 def check_schema(schema: dict[str, Any]) -> None:
     if not isinstance(schema, dict) or schema.get("type") != "object":
         raise McpError("工具输入必须是对象")
+    if not isinstance(schema.get("$schema", ""), str):
+        raise McpError("输入定义版本无效")
     validator = validator_for(schema, default=Draft202012Validator)
     meta = validator.META_SCHEMA
     if "$schema" in schema and schema["$schema"].rstrip("#") != str(
         meta.get("$id", meta.get("id"))
     ).rstrip("#"):
         raise McpError("不支持的输入定义版本")
-    validator.check_schema(schema)
+    try:
+        validator.check_schema(schema)
+    except (SchemaError, RecursionError) as exc:
+        raise McpError("工具输入定义无效") from exc
 
 
 def _strict(schema: Any, *, modern: bool, boundary: bool = True) -> Any:
@@ -181,6 +186,32 @@ def verify_tool(listing: dict[str, Any], rule: dict[str, Any]) -> None:
         raise McpError("工具定义已变更，需重新审核")
 
 
+async def _list_all(client: httpx.AsyncClient, url: str, headers: dict[str, str]) -> dict[str, Any]:
+    """在同一会话中取完工具清单。游标异常时拒绝使用不完整的清单。"""
+    tools = []
+    seen: set[str] = set()
+    params: dict[str, str] = {}
+    while True:
+        rid = 3 + len(seen)
+        response = await client.post(
+            url,
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": rid, "method": "tools/list", "params": params},
+        )
+        _check(response)
+        page = _message(response, rid).get("result")
+        if not isinstance(page, dict) or not isinstance(page.get("tools"), list):
+            raise McpError("读取工具清单失败")
+        tools.extend(page["tools"])
+        cursor = page.get("nextCursor")
+        if cursor is None:
+            return {"tools": tools}
+        if not isinstance(cursor, str) or not cursor or cursor in seen or len(seen) >= 99:
+            raise McpError("工具清单分页异常，无法读取全部工具")
+        seen.add(cursor)
+        params = {"cursor": cursor}
+
+
 async def _exchange(
     url: str,
     token: str,
@@ -225,15 +256,7 @@ async def _exchange(
         )
         _check(ready)
         if name is None or approved is not None:
-            response = await client.post(
-                url,
-                headers=headers,
-                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
-            )
-            _check(response)
-            listing = _message(response, 3).get("result")
-            if not isinstance(listing, dict):
-                raise McpError("读取工具清单失败")
+            listing = await _list_all(client, url, headers)
             if name is None:
                 return listing
             if not approved or approved["name"] != name:

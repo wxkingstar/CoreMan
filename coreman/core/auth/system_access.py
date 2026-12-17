@@ -421,6 +421,21 @@ async def managed_mcps(session: AsyncSession, bot_id: uuid.UUID) -> list[Busines
     return systems
 
 
+def sso_mcp(skill: Skill, key: str) -> BusinessSystem:
+    """仅复用令牌签发与挂载逻辑，不创建业务系统或授权。"""
+    config = skill.mcp_sso
+    assert config
+    return BusinessSystem(
+        key=key,
+        name=skill.name,
+        token_provider="sso",
+        token_audience=config["audience"],
+        token_delivery="mcp",
+        mcp_url=config["url"],
+        created_at=skill.created_at,
+    )
+
+
 async def installed_mcps(
     session: AsyncSession, bot_id: uuid.UUID, used_keys: set[str]
 ) -> list[BusinessSystem]:
@@ -428,8 +443,6 @@ async def installed_mcps(
     skills = await session.scalars(_installed_sso(bot_id).order_by(Skill.name))
     mounts = []
     for skill in skills:
-        config = skill.mcp_sso
-        assert config
         # 沿用说明技能里引用的服务名。重名时绝不覆盖另一个服务的令牌。
         key = skill.name.lower().replace("-", "_")
         if not key[0].isalpha() or len(key) > 50 or key in used_keys or key in RESERVED_SYSTEM_KEYS:
@@ -437,16 +450,7 @@ async def installed_mcps(
         if key in used_keys:
             continue
         used_keys.add(key)
-        mounts.append(
-            BusinessSystem(
-                key=key,
-                name=skill.name,
-                token_provider="sso",
-                token_audience=config["audience"],
-                token_delivery="mcp",
-                mcp_url=config["url"],
-            )
-        )
+        mounts.append(sso_mcp(skill, key))
     return mounts
 
 

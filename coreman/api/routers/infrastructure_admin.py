@@ -26,6 +26,7 @@ from coreman.api.versioning import require_if_match, set_etag
 from coreman.core.api_tasks import groups as api_groups
 from coreman.core.api_tasks import service as api_task_service
 from coreman.core.api_tasks.tokens import TokenError
+from coreman.core.assistants.extensions import personal_systems
 from coreman.core.audit import diff_dict, record_audit
 from coreman.core.auth.system_access import RESERVED_SYSTEM_KEYS, granted_systems
 from coreman.core.auth.tokens import active_key, public_keys
@@ -262,6 +263,7 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "mcp_url",
             "browser_secrets_url",
             "companion_skill_id",
+            "managed_mcp_skill_id",
             "token_provider",
             "token_audience",
             "access_test_url",
@@ -467,7 +469,7 @@ async def delivery_rows(
 ) -> list[dict[str, Any]]:
     """系统 × 能用它的 AI 员工（只看已启用的员工）。
 
-    授权口径直接用每轮签发的那一个（`granted_systems`），盘点结果才和实际下发一致。
+    保留原授权来源，补上本人助理无需单独授权即可使用的系统 MCP。
     别人的个人助理不列：助理记录只对所有者可见，管理员也不例外。
     """
     bots = list(
@@ -506,10 +508,17 @@ async def delivery_rows(
                 node.capabilities, backend_of(bot.model, relay.model_provider)
             )
         )
-        for system in await granted_systems(session, bot.id):
+        systems = await granted_systems(session, bot.id)
+        granted = {system.key for system in systems}
+        if bot.kind == "assistant" and mode in (None, "mcp"):
+            systems.extend(
+                s for s in await personal_systems(session, bot.id) if s.key not in granted
+            )
+        for system in systems:
             if mode and system.token_delivery != mode:
                 continue
             allow_write = writes.get((bot.id, system.key))
+            source = "default" if allow_write is None else "grant"
             found.append(
                 (
                     system,
@@ -520,8 +529,7 @@ async def delivery_rows(
                         "bot_id": str(bot.id),
                         "bot_key": bot.bot_key,
                         "bot_name": bot.name,
-                        # grant：员工的系统权限里显式授权；default：系统默认对全部员工开放。
-                        "source": "default" if allow_write is None else "grant",
+                        "source": source if system.key in granted else "automatic",
                         "allow_write": bool(allow_write),
                         "runtime_node": node.name if node else None,
                         "catalog_runtime": catalog_runtime,

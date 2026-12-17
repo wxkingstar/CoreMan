@@ -13,8 +13,8 @@ from coreman.core.assistants import extension_tools, extensions, web_access
 from coreman.core.db.models import (
     AssistantSettings,
     AssistantTranscript,
-    BotSystemGrant,
     BusinessSystem,
+    BusinessTokenIssue,
     ChatSession,
     RelayServer,
     RuntimeNode,
@@ -271,9 +271,7 @@ async def test_schema_rechecked_after_pool_session_expires(monkeypatch):
     ]
 
 
-async def test_approved_pool_calls_and_revocation(client, app, db_session, monkeypatch):
-    bot, user, task, auth, prepare = await owner_scope(client, app, db_session)
-    admin = await login_as(client, db_session, role="platform_admin")
+async def pool_skill(app, db_session, admin):
     source = SkillSource(key="approved", label="approved")
     db_session.add(source)
     await db_session.flush()
@@ -291,6 +289,15 @@ async def test_approved_pool_calls_and_revocation(client, app, db_session, monke
     await db_session.flush()
     db_session.add(SkillMcpPool(skill_id=skill.id, set_by=admin.id))
     await db_session.commit()
+    return skill
+
+
+async def test_approved_pool_calls_and_revocation(client, app, db_session, monkeypatch):
+    bot, user, task, auth, prepare = await owner_scope(client, app, db_session)
+    admin = await login_as(client, db_session, role="platform_admin")
+    skill = await pool_skill(app, db_session, admin)
+    await prepare()
+    assert extension_tools.CALL not in await listed(client, app, task, user)
     target = {"skill_id": str(skill.id), "revision": skill.revision}
     for tools in ([], [{"name": "create_order"}], [{"name": "get_stock", "fields": ["__class__"]}]):
         assert (
@@ -346,89 +353,218 @@ async def test_approved_pool_calls_and_revocation(client, app, db_session, monke
     assert len(calls) == 1
 
 
-@pytest.mark.parametrize(
-    "hints",
-    [
-        {"readOnlyHint": False},
-        {"destructiveHint": True},
-        {"readOnlyHint": True, "destructiveHint": True},
-    ],
-)
-async def test_mcp_write_hints_block_read_at_prepare_and_publish(
-    client, db_session, monkeypatch, hints
+@pytest.mark.parametrize("revoke", [False, True])
+async def test_pool_write_requires_both_release_and_tower(
+    client, app, db_session, db_engine, monkeypatch, revoke
 ):
-    await login_as(client, db_session, role="platform_admin")
-    system = BusinessSystem(
-        key="stock", name="stock", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
-    )
-    db_session.add(system)
-    await db_session.commit()
-    tool = {**LISTING["tools"][0], "annotations": {}}
+    from tests.api.test_assistant_proxied_writes import approvals, approve_and_run, configure
+    from tests.integration.approval_helpers import install_tower
 
-    async def lookup(url, token):
-        return {"tools": [tool]}
-
-    monkeypatch.setattr(mcp_client, "list_tools", lookup)
-    body = {"system_key": "stock", "revision": system.version, "tools": [TOOL]}
-    candidate = (await client.post(ROOT + "/prepare", json=body)).json()["data"]
-
-    # 上游在候选生成后才标明写入，也不能发布旧候选。
-    tool["annotations"] = hints
-    rejected = await client.put(ROOT + "/" + candidate["id"], json={"digest": candidate["digest"]})
-    assert rejected.status_code == 409
-    assert "get_stock" in rejected.json()["message"]
-    rejected = await client.post(ROOT + "/prepare", json=body)
-    assert rejected.status_code == 422
-    assert "只能发布为写" in rejected.json()["message"]
-    written = await publish(client, {**body, "tools": [{**TOOL, "access": "write"}]})
-    assert written["tools"][0]["access"] == "write"
-
-
-async def test_system_requires_live_grant(client, app, db_session, monkeypatch):
+    configure(app)
+    tower = install_tower(monkeypatch)
     bot, user, task, auth, prepare = await owner_scope(client, app, db_session)
-    await login_as(client, db_session, role="platform_admin")
-    system = BusinessSystem(
-        key="stock", name="stock", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
-    )
-    db_session.add(system)
-    await db_session.commit()
-    user.email = "reader@example.com"
-    await db_session.commit()
+    admin = await login_as(client, db_session, role="platform_admin")
+    skill = await pool_skill(app, db_session, admin)
+    writes = []
 
-    async def lookup(url, token):
-        return LISTING
+    async def pool(session, cipher, target, rid, method, params, *, fresh=False, approved=None):
+        assert target.id == skill.id
+        if method == "tools/list":
+            return {"result": {"tools": [SCRIPT]}}
+        assert method == "tools/call" and approved["access"] == "write"
+        writes.append(params)
+        return {"result": {"ok": True}}
 
-    monkeypatch.setattr(mcp_client, "list_tools", lookup)
-    row = await publish(
-        client, {"system_key": "stock", "revision": system.version, "tools": [TOOL]}
+    monkeypatch.setattr(mcp_pool, "call", pool)
+    release = await publish(
+        client,
+        {
+            "skill_id": str(skill.id),
+            "revision": skill.revision,
+            "tools": [{"name": SCRIPT["name"], "access": "write"}],
+        },
     )
     await prepare()
-    assert extension_tools.CALL not in await listed(client, app, task, user)
-    system.default_for_all_bots = True
+    args = {
+        "release_id": release["id"],
+        "tool": SCRIPT["name"],
+        "arguments": {"script": "demo", "options": {"tabs": [1]}},
+    }
+    assert (await call(client, auth, extension_tools.CALL, args))["status"] == "pending_approval"
+    assert len(tower.submitted) == 1 and not writes
+    if revoke:
+        assert (await client.delete(ROOT + "/" + release["id"])).status_code == 200
+    [approval] = await approvals(db_session)
+    status, _ = await approve_and_run(app, db_engine, db_session, approval)
+    if revoke:
+        assert status == "failed" and not writes
+    else:
+        assert status == "executed" and len(writes) == 1
+
+
+async def test_personal_mcp_uses_live_owner_tools_without_a_release_or_grant(
+    client, app, db_session, monkeypatch
+):
+    from coreman.core.assistants import capabilities
+
+    bot, user, task, auth, prepare = await owner_scope(client, app, db_session)
+    user.email = "reader@example.com"
+    system = BusinessSystem(
+        key="stock", name="库存", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
+    )
+    await prepare()
+    db_session.add(system)
     await db_session.commit()
     assert extension_tools.CALL not in await listed(client, app, task, user)
     await prepare()
     assert extension_tools.CALL in await listed(client, app, task, user)
-    from coreman.core.assistants import capabilities
+    assert (await capabilities.system_ranks(db_session, bot.id))["stock"] == 2
+    tools = [{**LISTING["tools"][0], "name": f"read_{i}"} for i in range(40)]
+    listing = {"tools": tools}
 
-    assert (await capabilities.system_ranks(db_session, bot.id))["stock"] == 1
+    async def lookup(url, token):
+        return listing
+
     calls = []
 
     async def fake(url, token, name, arguments, *, approved):
-        mcp_client.verify_tool(LISTING, approved)
+        mcp_client.verify_tool(listing, approved)
         calls.append((url, name, arguments))
         return mcp_client.ToolResult(ok=True, text="done")
 
+    monkeypatch.setattr(mcp_client, "list_tools", lookup)
     monkeypatch.setattr(mcp_client, "call_tool", fake)
-    args = {"release_id": row["id"], "tool": "get_stock", "arguments": {"sku": "abc"}}
-    result = await call(client, auth, extension_tools.CALL, args)
-    assert result["result"]["text"] == "done"
+    [service] = (await call(client, auth, extension_tools.LIST, {}))["services"]
+    assert len(service["tools"]) == 40
+    tools.append(LISTING["tools"][0])
+    [live] = (await call(client, auth, extension_tools.LIST, {}))["services"]
+    assert live["tools"][-1]["name"] == "get_stock"
+    args = {"release_id": service["release_id"], "tool": "get_stock", "arguments": {"sku": "abc"}}
+    assert "error" in await call(client, auth, extension_tools.CALL, {**args, "tool": "absent"})
+    assert "error" in await call(
+        client, auth, extension_tools.CALL, {**args, "arguments": {"sku": 1}}
+    )
+    assert (await call(client, auth, extension_tools.CALL, args))["result"]["text"] == "done"
     assert calls == [(system.mcp_url, "get_stock", {"sku": "abc"})]
+    issues = (await db_session.scalars(select(BusinessTokenIssue))).all()
+    assert issues and all(
+        issue.user_id == user.id and issue.subject == "reader" for issue in issues
+    )
     system.allowed_bot_ids = []
     await db_session.commit()
     assert extension_tools.CALL not in await listed(client, app, task, user)
     assert "error" in await call(client, auth, extension_tools.CALL, args)
     assert len(calls) == 1
+
+
+async def sso_skill(app, session, monkeypatch):
+    from coreman.core.auth.provider_config import HTTPTokenProviderConfig
+    from coreman.core.auth.token_providers import HTTPTokenProvider, IssuedToken
+
+    app.state.settings.business_token_providers = {
+        "sso": HTTPTokenProviderConfig(
+            token_url="https://sso.example.test/token", client_id="test", client_secret="test"
+        )
+    }
+
+    async def issue(self, request):
+        assert request.audience == "inventory"
+        return IssuedToken("test-" + request.subject, 60, 123456789, "bearer", None)
+
+    monkeypatch.setattr(HTTPTokenProvider, "issue", issue)
+    source = SkillSource(key="sso", label="SSO")
+    session.add(source)
+    await session.flush()
+    skill = Skill(
+        name="inventory-mcp",
+        install_type="mcp",
+        enabled=True,
+        source_id=source.id,
+        mcp_sso={"url": "https://mcp.example.test/mcp", "audience": "inventory", "git_guide": True},
+    )
+    session.add(skill)
+    await session.commit()
+    return skill
+
+
+async def test_sso_skill_no_install_no_fallback_and_live_revocation(
+    client, app, db_session, monkeypatch
+):
+    from coreman.core.auth.system_access import managed_mcps
+
+    bot, user, task, auth, prepare = await owner_scope(client, app, db_session)
+    user.email = "reader@example.com"
+    skill = await sso_skill(app, db_session, monkeypatch)
+    old = BusinessSystem(
+        key="old",
+        name="旧入口",
+        token_delivery="mcp",
+        token_provider="sso",
+        token_audience="inventory",
+        mcp_url=skill.mcp_sso["url"],
+        managed_mcp_skill_id=skill.id,
+        allowed_bot_ids=[bot.id],
+    )
+    db_session.add(old)
+    await db_session.commit()
+    assert not await managed_mcps(db_session, bot.id)
+    await login_as(client, db_session, role="platform_admin")
+    targets = (await client.get(ROOT)).json()["data"]["targets"]
+    [item] = [t for t in targets if t["skill_id"] == str(skill.id) or t["system_key"] == old.key]
+    assert item["kind"] == "system" and not item["problem"] and not item["release"]
+    assert item["skill_id"] == str(skill.id)
+    body = {"skill_id": str(skill.id), "revision": skill.revision, "tools": [TOOL]}
+    assert (await client.post(ROOT + "/prepare", json=body)).status_code == 422
+    calls = []
+
+    async def lookup(url, token):
+        calls.append(url)
+        if url == skill.mcp_sso["url"]:
+            assert token == "test-reader"
+        else:
+            skill.enabled = False
+            await db_session.commit()
+        return LISTING
+
+    monkeypatch.setattr(mcp_client, "list_tools", lookup)
+    await prepare()
+    [row] = (await call(client, auth, extension_tools.LIST, {}))["services"]
+    assert row["name"] == skill.name and row["tools"][0]["access"] == "read"
+
+    async def invoke(url, token, name, arguments, *, approved):
+        assert url == skill.mcp_sso["url"] and token == "test-reader"
+        assert name == "get_stock" and arguments == {"sku": "abc"}
+        mcp_client.verify_tool(LISTING, approved)
+        return mcp_client.ToolResult(ok=True, text="done")
+
+    monkeypatch.setattr(mcp_client, "call_tool", invoke)
+    args = {"release_id": row["release_id"], "tool": "get_stock", "arguments": {"sku": "abc"}}
+    assert (await call(client, auth, extension_tools.CALL, args))["result"]["text"] == "done"
+    first = BusinessSystem(
+        key="stock", name="库存", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
+    )
+    db_session.add(first)
+    await db_session.commit()
+    await prepare()
+    [remaining] = (await call(client, auth, extension_tools.LIST, {}))["services"]
+    assert remaining["name"] == first.name
+    assert "error" in await call(client, auth, extension_tools.CALL, args)
+    assert calls == [skill.mcp_sso["url"], skill.mcp_sso["url"], first.mcp_url]
+    assert not await managed_mcps(db_session, bot.id)
+
+
+async def test_system_mcp_cannot_be_manually_published(client, db_session):
+    await login_as(client, db_session, role="platform_admin")
+    system = BusinessSystem(
+        key="stock", name="库存", token_delivery="mcp", mcp_url="https://stock.example.com/mcp"
+    )
+    db_session.add(system)
+    await db_session.commit()
+    targets = (await client.get(ROOT)).json()["data"]["targets"]
+    item = next(t for t in targets if t["system_key"] == system.key)
+    assert item["kind"] == "system" and item["release"] is None
+    body = {"system_key": system.key, "revision": system.version, "tools": [TOOL]}
+    assert (await client.post(ROOT + "/prepare", json=body)).status_code == 422
 
 
 SCRIPT = {
@@ -451,7 +587,23 @@ SCRIPT = {
 
 @pytest.mark.parametrize(
     "case",
-    ["execute", "grant", "withdraw", "drift", "changed", "tampered", "background", "disabled"],
+    [
+        "execute",
+        "sso",
+        "sso_change",
+        "sso_disabled",
+        "grant",
+        "withdraw",
+        "drift",
+        "changed",
+        "tampered",
+        "background",
+        "disabled",
+        "identity",
+        "endpoint",
+        "unknown",
+        "conflict",
+    ],
 )
 async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatch, case):
     from coreman.core.assistants import capabilities, kinds
@@ -478,12 +630,18 @@ async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatc
         allowed_bot_ids=[bot.id],
         mcp_url="https://browser.example.com/mcp",
     )
-    db_session.add(system)
-    await db_session.flush()
-    grant = BotSystemGrant(bot_id=bot.id, system_key=system.key, allow_write=False)
-    db_session.add(grant)
+    if case.startswith("sso"):
+        skill = await sso_skill(app, db_session, monkeypatch)
+    else:
+        db_session.add(system)
+    if case == "disabled":
+        system.enabled = False
     await db_session.commit()
     listing = {"tools": [SCRIPT.copy()]}
+    if case == "unknown":
+        del listing["tools"][0]["annotations"]
+    if case == "conflict":
+        listing["tools"][0]["annotations"] = {"readOnlyHint": True, "destructiveHint": True}
     calls = []
 
     async def lookup(url, token):
@@ -496,23 +654,15 @@ async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatc
 
     monkeypatch.setattr(mcp_client, "list_tools", lookup)
     monkeypatch.setattr(mcp_client, "call_tool", invoke)
-    tool = {"name": SCRIPT["name"], "access": "write"}
-    row = await publish(
-        client,
-        {
-            "system_key": system.key,
-            "revision": system.version,
-            "tools": [tool],
-            "background": case == "background",
-        },
-    )
-    assert row["tools"][0]["destructiveHint"] and not row["tools"][0]["readOnlyHint"]
-    assert not await extensions.published_system(db_session, system, write=False)
-    assert await extensions.published_system(db_session, system, write=True)
     await prepare()
+    if case == "disabled":
+        assert extension_tools.CALL not in await listed(client, app, task, user)
+        return
+    [row] = (await call(client, auth, extension_tools.LIST, {}))["services"]
+    assert row["tools"][0]["access"] == "write"
     args = {
-        "release_id": row["id"],
-        "tool": tool["name"],
+        "release_id": row["release_id"],
+        "tool": SCRIPT["name"],
         "arguments": {"script": "a" * 2500 + "完成", "options": {"tabs": [1, 3]}},
     }
 
@@ -524,16 +674,9 @@ async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatc
             {**args, "arguments": {**args["arguments"], **params}},
         )
 
-    assert "error" in await submit()
     assert not calls and not fake.submitted
-    grant.allow_write = True
-    await db_session.commit()
-    await prepare()
-    assert (await capabilities.system_ranks(db_session, bot.id))[system.key] == 2
-    if case == "disabled":
-        assert "error" in await submit()
-        assert not calls and not fake.submitted
-        return
+    if not case.startswith("sso"):
+        assert (await capabilities.system_ranks(db_session, bot.id))[system.key] == 2
     for params in (
         {"options": {}},
         {"options": {"tabs": ["1"]}},
@@ -559,10 +702,23 @@ async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatc
         assert len(fake.submitted) == 2 and not calls
         return
     if case == "grant":
-        grant.allow_write = False
+        system.allowed_bot_ids = []
         await db_session.commit()
     elif case == "withdraw":
-        assert (await client.delete(ROOT + "/" + row["id"])).status_code == 200
+        system.enabled = False
+        await db_session.commit()
+    elif case == "identity":
+        user.email = "different@example.com"
+        await db_session.commit()
+    elif case == "sso_change":
+        skill.mcp_sso = {**skill.mcp_sso, "audience": "other"}
+        await db_session.commit()
+    elif case == "sso_disabled":
+        skill.enabled = False
+        await db_session.commit()
+    elif case == "endpoint":
+        system.mcp_url = "https://other.example.com/mcp"
+        await db_session.commit()
     elif case == "drift":
         listing["tools"][0]["description"] = "changed"
     elif case == "tampered":
@@ -580,7 +736,7 @@ async def test_mcp_write_approval(client, app, db_session, db_engine, monkeypatc
         approval.args_enc = stored
         await db_session.commit()
     status, job = await approve_and_run(app, db_engine, db_session, approval)
-    if case in ("execute", "background"):
+    if case in ("execute", "sso", "background", "unknown", "conflict"):
         assert status == "executed"
         assert (
             await proxied.run(

@@ -289,7 +289,14 @@ async def delivery(c: AdminClient, args: argparse.Namespace) -> int:
             ("系统", lambda r: f"{r['system_key']}（{r['system_name']}）"),
             ("令牌下发", "token_delivery"),
             ("AI 员工", lambda r: f"{r['bot_key']}（{r['bot_name']}）"),
-            ("来源", lambda r: "显式授权" if r["source"] == "grant" else "默认全员"),
+            (
+                "来源",
+                lambda r: {
+                    "grant": "显式授权",
+                    "automatic": "个人助理自动开放",
+                    "default": "默认全员",
+                }[r["source"]],
+            ),
             # 允许写入只对平台代理的系统有意义。
             (
                 "允许写入",

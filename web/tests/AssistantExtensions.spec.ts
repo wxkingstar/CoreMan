@@ -50,14 +50,30 @@ describe('global personal assistant releases', () => {
     wrapper.unmount()
   })
 
-  it('requires explicit access and explains when the upstream tool requires write access', async () => {
+  it.each([null, '系统已停用'])('shows business MCP status without release actions (problem: %s)', async (problem) => {
+    const wrapper = await render({ kind: 'system', skill_id: null, system_key: 'erp', problem })
+    expect(wrapper.text()).toContain(i18n.global.t('assistant.extensions.systemAccess'))
+    expect(wrapper.get('article').text()).toContain(i18n.global.t(problem ? 'assistant.extensions.unavailable' : 'assistant.extensions.automatic'))
+    if (problem) expect(wrapper.text()).toContain(problem)
+    expect(wrapper.find('article button').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('shows SSO skills as automatic without release actions', async () => {
+    const wrapper = await render({ kind: 'system', skill_id: 'inventory', system_key: null })
+    expect(wrapper.get('article').text()).toContain(i18n.global.t('assistant.extensions.automatic'))
+    expect(wrapper.find('article button').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('requires explicit access for pooled MCPs and explains when the upstream tool requires write access', async () => {
     const tools = [{ name: '区域:查询', access: 'read' }, { name: 'update-order', access: 'write' }]
     const reviewed = [
       { ...tools[0], readOnlyHint: true, destructiveHint: false, inputSchema: { properties: { regions: { type: 'array' } } } },
       { ...tools[1], readOnlyHint: true, destructiveHint: null },
     ]
     vi.mocked(http.post).mockResolvedValue(response({ ...preview, files: [], tools: reviewed, background: true }))
-    const wrapper = await render({ kind: 'system', skill_id: null, system_key: 'erp' })
+    const wrapper = await render({ kind: 'pool', name: 'Figma' })
     await click(wrapper, 'select')
     expect(wrapper.text()).toContain('上游声明会修改数据的工具只能发布为写')
     await wrapper.get('input[type="text"]').setValue(tools[0].name)
@@ -71,7 +87,7 @@ describe('global personal assistant releases', () => {
     await wrapper.get('input[type="checkbox"]').setValue(true)
     await click(wrapper, 'prepare')
     expect(http.post).toHaveBeenCalledWith(path + '/prepare', {
-      skill_id: null, system_key: 'erp', revision: 4, tools, background: true,
+      skill_id: 'skill', system_key: null, revision: 4, tools, background: true,
     }, expect.any(Object))
     const rows = wrapper.findAll('article')
     expect(rows).toHaveLength(2)

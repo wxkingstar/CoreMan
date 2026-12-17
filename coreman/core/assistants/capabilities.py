@@ -74,7 +74,7 @@ def level(
     mounted: bool,
     delivered: bool = True,
 ) -> Level:
-    """助理只挂业务目录代理，官方 MCP 按发布清单另行列出。"""
+    """助理只挂业务目录代理，个人身份和账号池 MCP 都由助理工具网关提供。"""
     if system.token_delivery != "proxy" or not (mounted and system.openapi_url):
         return "unsupported"
     if not delivered:
@@ -141,11 +141,9 @@ async def system_ranks(session: AsyncSession, bot_id: uuid.UUID) -> dict[str, in
     ranks = {
         system.key: grant_rank(system, write) for system, write in await _granted(session, bot_id)
     }
-    for release, _ in await extensions.active(session, bot_id, unattended=False):
-        if release.system_key:
-            tools = await extensions.allowed_tools(session, bot_id, release)
-            if tools:
-                ranks[release.system_key] = 2 if any(t["access"] == "write" for t in tools) else 1
+    # MCP 的实际权限由上游按本人身份决定，助理侧无需另行申请读写授权。
+    for system in await extensions.personal_systems(session, bot_id):
+        ranks[system.key] = 2
     return ranks
 
 
