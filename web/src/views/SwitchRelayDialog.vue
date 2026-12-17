@@ -219,7 +219,14 @@ async function confirm(): Promise<void> {
 onMounted(async () => {
   loading.value = true
   try {
-    relayList.value = selectableRelays((await relays.list({ is_active: true, per_page: 200 })).items, props.bot.relay_server_id)
+    let { items } = await relays.list({ is_active: true, per_page: 200 })
+    // 只有个人助理锁定自动切换策略。普通员工不能使用助理池或沙箱节点上的任何后端。
+    if (!props.bot.auto_switch_locked) {
+      const assistantRelays = items.filter(r => r.assistant_pool || r.assistant_sandbox)
+      const assistantNodes = new Set(assistantRelays.map(r => r.runtime_node_id).filter(Boolean))
+      items = items.filter(r => !r.assistant_pool && !r.assistant_sandbox && !assistantNodes.has(r.runtime_node_id))
+    }
+    relayList.value = selectableRelays(items, props.bot.relay_server_id)
   } catch (e) {
     fail(e)
   } finally {
