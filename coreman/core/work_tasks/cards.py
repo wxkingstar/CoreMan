@@ -50,6 +50,13 @@ PROGRESS_EVENT = "work_task_progress_ask"
 TEXT_FIELD = "text"
 NOTIFIER_SETTING = "work_task_notifier_bot_id"
 TEXT_MAX = 500
+# 问题子任务 brief 的开头，后面是问的员工写的背景全文。
+ASK_BRIEF_PREFIX = "[问题]\n"
+# 背景多长以内直接画在卡上；再长放进折叠面板，多长以内默认展开；卡上最多画多少字
+# （一个中文字 3 字节，一张卡可能有好几个问题，飞书整卡上限约 30KB）。
+CONTEXT_INLINE_MAX = 300
+CONTEXT_EXPANDED_MAX = 1200
+CONTEXT_CARD_MAX = 2000
 
 
 def text_field(row: WorkTask) -> str:
@@ -185,6 +192,45 @@ def _button(
     }
 
 
+def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
+    """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
+
+    全文在问题子任务的 brief 里（`[问题]\\n` 开头），旧数据没有时退回截断那份。
+    不长就直接画；长了放进默认展开的折叠面板，看完能收起；特别长的才收起并只画前
+    CONTEXT_CARD_MAX 字，写明全文在任务页（飞书卡片有大小上限）。
+    """
+    brief = row.brief or ""
+    full = (
+        brief.removeprefix(ASK_BRIEF_PREFIX).strip() if brief.startswith(ASK_BRIEF_PREFIX) else ""
+    )
+    text = full or clipped
+    if len(text) <= CONTEXT_INLINE_MAX:
+        lines = [line for line in text.splitlines() if line.strip()]
+        lines[0] = f"背景：{lines[0]}"
+        return [
+            {
+                "tag": "markdown",
+                "content": "\n".join(f"<font color='grey'>{line}</font>" for line in lines),
+            }
+        ]
+    shown = text if len(text) <= CONTEXT_CARD_MAX else text[:CONTEXT_CARD_MAX].rstrip() + "…"
+    hint = (
+        f"（共 {len(text)} 字）"
+        if shown is text
+        else f"（共 {len(text)} 字，卡上只显示前一部分，全文见任务页）"
+    )
+    return [
+        {
+            "tag": "collapsible_panel",
+            "expanded": len(text) <= CONTEXT_EXPANDED_MAX,
+            "header": {"title": {"tag": "markdown", "content": f"**背景**{hint}"}},
+            "border": {"color": "grey", "corner_radius": "8px"},
+            "padding": "8px",
+            "elements": [{"tag": "markdown", "content": shown}],
+        }
+    ]
+
+
 def ask_elements(
     row: WorkTask,
     ask: dict[str, Any],
@@ -215,9 +261,7 @@ def ask_elements(
         elements += release_elements(ask["release"])
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
-        elements.append(
-            {"tag": "markdown", "content": f"<font color='grey'>背景：{ask['context']}</font>"}
-        )
+        elements += context_elements(row, ask["context"])
     if ask.get("noted"):
         # 选「其他」写过的话：问题还在，写明已经收到了什么，输入框随新卡清空。
         # 人写的话只放进纯文本，不当 markdown 解析。
