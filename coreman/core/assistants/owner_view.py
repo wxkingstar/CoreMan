@@ -143,13 +143,14 @@ async def overview(session: AsyncSession, bot: Bot, now: datetime) -> dict[str, 
             # 个人值与平台默认里较小的那个（`delivery.effective_budget`）。
             "budget": delivery.effective_budget(own, await delivery.default_budget(session)),
         },
+        "watch_enabled": prefs.watch_enabled,
         "watch": (
             {
                 "state": watch[0],
                 "last_ok_at": watch[1].isoformat() if watch[1] else None,
                 "last_error": watch[2],
             }
-            if watch is not None
+            if prefs.watch_enabled and watch is not None
             else None
         ),
         "lifecycle": _flow(flow),

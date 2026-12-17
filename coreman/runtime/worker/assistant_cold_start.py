@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import voice
+from coreman.core.assistants import cold_start, voice
 from coreman.core.assistants.kinds import COLD_START_KIND
-from coreman.core.db.models import Bot
+from coreman.core.db.models import AssistantSettings, Bot
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.platform_turn import SilentTurnHandler
 
@@ -20,6 +20,15 @@ class AssistantColdStartHandler(SilentTurnHandler):
 
     async def _text(self, session: AsyncSession, ctx: TaskContext, bot: Bot) -> str | None:
         """载荷里的样本就是全部输入；不够数就没有这一轮。无副作用。"""
+        prefs = await session.get(AssistantSettings, bot.id)
+        # 本人点「重新生成」的任务用独立的幂等键，被动模式仍可执行。
+        if (
+            prefs is not None
+            and not prefs.watch_enabled
+            and prefs.cold_start_started_at is not None
+            and ctx.task.dedupe_key == voice.dedupe_key(bot.id, cold_start.nonce(prefs))
+        ):
+            return None
         found = ctx.task.payload.get("samples")
         given = found if isinstance(found, list) else []
         samples = [text for text in given if isinstance(text, str) and text.strip()]

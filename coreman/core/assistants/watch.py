@@ -246,6 +246,8 @@ async def _resting(
     session: AsyncSession, bot: Bot, prefs: AssistantSettings, now: datetime
 ) -> tuple[str, str | None] | None:
     """这位助理现在为什么不轮询：(状态, 代码)；该轮询返回 None。"""
+    if not prefs.watch_enabled:
+        return "idle", None
     if prefs.cold_start_done_at is None:
         return "idle", "cold_start_pending"
     if not assistant_settings.on_shift(prefs, now):
@@ -975,7 +977,7 @@ async def restart_except(
 
 
 async def forget(session: AsyncSession, bot_id: uuid.UUID) -> None:
-    """所有者改成不授权消息：游标与会话顺序清掉，还没交回的消息条目作废。调用方提交。
+    """切换主动模式或不再授权消息：清掉游标与会话顺序，未交回的消息作废。调用方提交。
 
     之后再授权消息时按第一轮处理（只记基线），不把中间这段的历史倒进收件箱。提醒类条目
     （待跟进到期等）不是消息，照常交回。取这一行的行锁：正在进行的一轮提交之后才改。
@@ -983,6 +985,7 @@ async def forget(session: AsyncSession, bot_id: uuid.UUID) -> None:
     row = await session.get(AssistantWatch, bot_id, with_for_update=True, populate_existing=True)
     if row is not None and row.state != "stopped":
         row.cursor_enc, row.head_enc = {}, None
+        row.state, row.last_error, row.last_ok_at = "idle", None, None
         row.updated_at = utcnow()
     await inbox.void_messages(session, bot_id, "messages_off")
 

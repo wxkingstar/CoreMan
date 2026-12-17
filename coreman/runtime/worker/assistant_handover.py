@@ -31,11 +31,13 @@ class AssistantHandoverHandler(SilentTurnHandler):
     ANNOUNCED = "handover_announced"
 
     async def _text(self, session: AsyncSession, ctx: TaskContext, bot: Bot) -> str | None:
+        prefs = await session.get(AssistantSettings, bot.id)
+        if prefs is None or not prefs.watch_enabled:
+            return None
         rows = await delivery.bound(session, ctx.task)
         if not rows:
             return None
-        prefs = await session.get(AssistantSettings, bot.id)
-        zone = delivery.zone_named(prefs.timezone if prefs is not None else None)
+        zone = delivery.zone_named(prefs.timezone)
         ctx.log.info("assistant_handover_opened", items=len(rows))
         return handover.render(rows, zone)
 

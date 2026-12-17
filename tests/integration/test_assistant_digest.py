@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 
 from coreman.core.assistants import digest, followups, owner_feedback, report_tools
 from coreman.core.assistants import settings as assistant_settings
-from coreman.core.assistants.kinds import HANDOVER_KIND
+from coreman.core.assistants.kinds import HANDOVER_KIND, JOB_RESULT_KIND
 from coreman.core.assistants.sealed import open_rows
 from coreman.core.bus import tasks
 from coreman.core.db.models import (
@@ -155,6 +155,29 @@ async def test_a_handover_started_by_an_immediate_item_reports_urgently(
     await db_session.commit()
     out = await digest.record(db_session, scope, "李四要今天下班前的报价", urgent=False)
     assert out["urgent"] is True
+
+
+async def test_passive_mode_only_returns_requested_results(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, owner = await ready(db_session)
+    factory = make_session_factory(db_engine)
+    scope = await handover_scope(db_session, bot, owner)
+    await digest.record(db_session, scope, "别人催报价", urgent=True)
+    await finish(db_session, scope)
+    prefs = await assistant_settings.get(db_session, bot.id)
+    prefs.watch_enabled = False
+    await due_now(db_session, bot, AFTERNOON)
+    await digest.tick(factory, AFTERNOON)
+    assert await sent(db_session, bot) == []
+
+    turn = await claimed_turn(db_session, bot, JOB_RESULT_KIND, {})
+    result = await policy.task_scope(db_session, turn.id, str(owner.id))
+    await digest.record(db_session, result, "你要的报价已算好", urgent=False)
+    await finish(db_session, result)
+    await digest.tick(factory, AFTERNOON)
+    (item,) = await sent(db_session, bot)
+    assert texts(item.payload["card"]) == "你要的报价已算好"
 
 
 async def test_urgent_reports_go_out_when_the_turn_ends_and_wait_out_quiet_hours(

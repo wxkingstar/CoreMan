@@ -15,14 +15,16 @@ from coreman.core.bus import instances, tasks
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AssistantApproval,
+    AssistantSettings,
     Bot,
     FeishuPersonalGrant,
     InboundEvent,
     OutboxItem,
+    RuntimeNode,
     Task,
 )
 from coreman.core.db.session import make_session_factory
-from coreman.core.feishu_personal.policy import Scope
+from coreman.core.feishu_personal.policy import RUNTIME_CAPABILITY, Scope
 from coreman.runtime.worker.assistant_approvals import AssistantApprovalResultHandler
 from coreman.runtime.worker.card_actions import CardActionHandler
 from coreman.runtime.worker.chat_handler import ChatTaskHandler
@@ -48,7 +50,7 @@ from tests.integration.lifecycle_helpers import (
 from tests.integration.test_assistant_gateway_provisioning import gateway
 from tests.integration.test_assistant_provisioning import install, poll_now
 from tests.integration.test_assistant_stop_command import click as stop_click
-from tests.integration.worker_helpers import MASTER, build_ctx, user_input
+from tests.integration.worker_helpers import MASTER, build_ctx, turn_block, user_input
 
 pytestmark = pytest.mark.usefixtures("assistant_master", "runtime_settings")
 
@@ -82,7 +84,10 @@ async def test_provision_use_approve_execute_and_deprovision(
     factory, messenger = make_session_factory(db_engine), FakeMessenger()
     app = await assistant_app(db_session)
     owner = await member(db_session, open_id=OWNER_OPEN_ID)
-    await pool_relay(db_session)
+    pool = await pool_relay(db_session)
+    runtime = await db_session.get(RuntimeNode, pool.runtime_node_id)
+    assert runtime is not None
+    runtime.capabilities = {"claude": {**runtime.capabilities["claude"], RUNTIME_CAPABILITY: True}}
     await db_session.commit()
     inbound = gateway(db_engine, app.id)
 
@@ -105,11 +110,17 @@ async def test_provision_use_approve_execute_and_deprovision(
     assert bot is not None and bot.assistant_state == "active"
 
     # ---- 私聊里的一轮：派到池节点的沙箱里 -------------------------------------------------------
-    await inbound.accept(message_event())
+    event_data = message_event()
+    event_data["event"]["sender"]["sender_id"]["open_id"] = OWNER_OPEN_ID
+    await inbound.accept(event_data)
     task = await claimed(db_session, "chat")
     relay = await turn(db_engine, task)
     body = relay.requests[0]
     assert body["sandbox"] is True and body["transcript"]["restore"] is False
+    assert "当前是被动模式" in turn_block(body)
+    assert "COREMAN_FEISHU_PERSONAL_TOKEN" in body["env_vars"]
+    prefs = await db_session.get(AssistantSettings, bot.id, populate_existing=True)
+    assert prefs is not None and not prefs.watch_enabled and prefs.cold_start_started_at is None
     # 这一轮里助理调用写工具：不执行，提交审批。
     event = await db_session.get(InboundEvent, task.inbound_event_id)
     scope = Scope(task, bot, owner.id, TENANT, APP_ID, OWNER_OPEN_ID, OWNER_PID, CHAT, event)

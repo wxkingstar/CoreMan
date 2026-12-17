@@ -185,6 +185,11 @@ class RangeIn(BaseModel):
     message_range: Literal["all", "group", "p2p", "none"]
 
 
+class WatchIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: StrictBool
+
+
 class PauseIn(BaseModel):
     """`true` 暂停使用，`false` 恢复。与「停用」（deprovision，不可撤销）不是一回事。"""
 
@@ -612,6 +617,24 @@ async def _locked_settings(session: AsyncSession, bot_id: uuid.UUID) -> Assistan
     return row
 
 
+@router.post("/watch")
+async def set_watch(
+    body: WatchIn, own: Mine = Depends(writable), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
+    """只有本人可以打开主动模式。切换不改授权，也不补看被动期间的消息。"""
+    row = await _locked_settings(session, own.bot.id)
+    if row.watch_enabled != body.enabled:
+        # 等正在轮询的一轮提交。首次打开时也清掉升级前可能留下的游标。
+        await watch.forget(session, own.bot.id)
+        row.watch_enabled = body.enabled
+        row.updated_at = utcnow()
+        row.digest_next_at = None
+        if body.enabled:
+            await cold_start.begin(session, own.bot.id, row.updated_at)
+    await session.commit()
+    return {"code": 0, "data": {"watch_enabled": row.watch_enabled}}
+
+
 @router.post("/pause")
 async def pause(
     body: PauseIn, own: Mine = Depends(writable), session: AsyncSession = Depends(get_session)
@@ -667,7 +690,7 @@ async def voice_regenerate(
 ) -> dict[str, Any]:
     """重新生成口吻页：再读一次所有者最近自己发出的消息，排一轮不出声的归纳。
 
-    冷启动没做完时拒绝；每天至多排 `cold_start.REGENERATE_DAILY` 轮，另按尝试次数限频（读了
+    主动模式冷启动没做完时拒绝；每天至多排 `cold_start.REGENERATE_DAILY` 轮，另按尝试次数限频（读了
     飞书就算，不管排没排上）。这个请求里要以所有者身份读飞书（几个会话的近期消息），可能要
     十几秒；读到的消息不出现在响应里。读飞书不在这个请求的事务里做：先把它结束掉，核心函数
     自己分段开短事务（见 `cold_start.regenerate_voice`）。

@@ -116,6 +116,18 @@ async def reply(
     await session.commit()
 
 
+async def test_switching_to_passive_stops_onboarding_even_after_timeout(
+    db_engine: AsyncEngine, db_session: AsyncSession, feishu: Feishu
+) -> None:
+    bot, start = await begun(db_session)
+    (await row_of(db_session, bot)).watch_enabled = False
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+    assert await cold_start.tick(factory, CIPHER, start) == {}
+    assert await cold_start.tick(factory, CIPHER, start + timedelta(days=2)) == {}
+    assert feishu.calls == [] and await cards(db_session, bot) == 0
+
+
 async def test_the_whole_cold_start_step_by_step(
     db_engine: AsyncEngine, db_session: AsyncSession, feishu: Feishu
 ) -> None:

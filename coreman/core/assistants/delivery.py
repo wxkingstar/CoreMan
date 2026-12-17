@@ -139,6 +139,7 @@ def set_up(bot: Bot, prefs: AssistantSettings | None) -> bool:
         and bot.assistant_state == "active"
         and bot.owner_id is not None
         and prefs is not None
+        and prefs.watch_enabled
         and prefs.paused_at is None
         and assistant_settings.identified(prefs)
         and prefs.cold_start_done_at is not None
@@ -504,7 +505,9 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
             await session.scalars(
                 select(AssistantInbox.bot_id)
                 .join(Bot, Bot.id == AssistantInbox.bot_id)
+                .join(AssistantSettings, AssistantSettings.bot_id == Bot.id)
                 .where(
+                    AssistantSettings.watch_enabled.is_(True),
                     Bot.kind == "assistant",
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",

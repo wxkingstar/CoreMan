@@ -49,7 +49,9 @@ def when(prefs: AssistantSettings, at: datetime, now: datetime) -> str:
 def _reply(prefs: AssistantSettings, on: bool, until: datetime | None, now: datetime) -> str:
     """`until` 为 None 是全天候时说「上班」：没有到期时刻，只是取消了「下班」。"""
     if until is None:
-        text = "已上班，全天候看你的飞书消息。"
+        text = (
+            "已上班，全天候看你的飞书消息。" if prefs.watch_enabled else "已上班，时段设为全天候。"
+        )
     elif on:
         text = f"已上班，到{when(prefs, until, now)}为止，之后按你的工作时段。"
     else:
@@ -57,7 +59,9 @@ def _reply(prefs: AssistantSettings, on: bool, until: datetime | None, now: date
             f"已下班，{when(prefs, until, now)}恢复。这期间我不看你的飞书消息，"
             "你在这里说话我照常回应。"
         )
-    if prefs.cold_start_done_at is None:
+    if not prefs.watch_enabled:
+        text += "\n仍是被动模式，只按你的要求办事。可在「我的助理」打开「盯消息」。"
+    elif prefs.cold_start_done_at is None:
         text += "\n" + NOT_WATCHING
     return text
 

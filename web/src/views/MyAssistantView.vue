@@ -66,6 +66,16 @@ async function shift(state: 'on' | 'off' | 'auto') {
   } catch (e) { ElMessage.error(errorMessage(e)) }
   finally { switching.value = false }
 }
+const changingWatch = ref(false)
+async function toggleWatch(enabled: string | number | boolean) {
+  if (changingWatch.value) return
+  changingWatch.value = true
+  try {
+    await myAssistant.setWatch(enabled === true)
+    await load()
+  } catch (e) { ElMessage.error(errorMessage(e)) }
+  finally { changingWatch.value = false }
+}
 /** 暂停使用或恢复：暂停期间不看消息、不处理事情，切完重新取概览。 */
 const pausing = ref(false)
 async function togglePause(paused: string | number | boolean) {
@@ -201,7 +211,10 @@ defineExpose({ tab, load, refresh })
             {{ t('assistant.overview.runtimeNone') }}
           </dd>
         </div>
-        <div class="ma-stat">
+        <div
+          v-if="mine.watch_enabled"
+          class="ma-stat"
+        >
           <dt>{{ t('assistant.overview.shift') }}</dt>
           <dd>
             <el-tag
@@ -255,7 +268,7 @@ defineExpose({ tab, load, refresh })
         </div>
         <!-- 冷启动做完之后就不用再看了：只在没做完时占一格。 -->
         <div
-          v-if="mine.cold_start.state !== 'done'"
+          v-if="mine.watch_enabled && mine.cold_start.state !== 'done'"
           class="ma-stat"
           data-test="cold-start"
         >
@@ -276,23 +289,36 @@ defineExpose({ tab, load, refresh })
         </div>
         <div class="ma-stat">
           <dt>{{ t('assistant.overview.watch') }}</dt>
-          <dd v-if="mine.watch">
-            <span
-              class="ma-dot"
-              :class="{ 'is-on': !mine.watch.last_error }"
+          <dd>
+            <el-switch
+              v-if="mine.state === 'active'"
+              :model-value="mine.watch_enabled"
+              :loading="changingWatch"
+              :aria-label="t('assistant.overview.watch')"
+              size="small"
+              data-test="assistant-watch"
+              @update:model-value="toggleWatch"
             />
-            <span>{{ t('assistant.overview.watchStates.' + mine.watch.state) }}</span>
+            <span>{{ t(mine.watch_enabled ? 'assistant.overview.proactive' : 'assistant.overview.passive') }}</span>
             <span
-              v-if="mine.watch.last_ok_at"
+              v-if="!mine.watch_enabled"
               class="ma-sub"
-            >{{ t('assistant.overview.watchLastOk', { time: formatDateTime(mine.watch.last_ok_at) }) }}</span>
+            >{{ t('assistant.overview.passiveHint') }}</span>
+            <template v-else-if="mine.watch">
+              <span class="ma-sub">{{ t('assistant.overview.watchStates.' + mine.watch.state) }}</span>
+              <span
+                v-if="mine.watch.last_ok_at"
+                class="ma-sub"
+              >{{ t('assistant.overview.watchLastOk', { time: formatDateTime(mine.watch.last_ok_at) }) }}</span>
+              <span
+                v-if="mine.watch.last_error"
+                class="ma-sub ma-danger"
+              >{{ t('assistant.overview.watchError', { detail: mine.watch.last_error }) }}</span>
+            </template>
             <span
-              v-if="mine.watch.last_error"
-              class="ma-sub ma-danger"
-            >{{ t('assistant.overview.watchError', { detail: mine.watch.last_error }) }}</span>
-          </dd>
-          <dd v-else>
-            {{ t('assistant.overview.watchNone') }}
+              v-else
+              class="ma-sub"
+            >{{ t('assistant.overview.watchNone') }}</span>
           </dd>
         </div>
       </dl>
