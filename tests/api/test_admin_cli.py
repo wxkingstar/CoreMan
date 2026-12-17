@@ -309,6 +309,44 @@ async def test_system_scope_and_grants(cli, db_session):
     assert code == 1 and "--yes" in err
 
 
+async def test_system_detach_mcp_requires_explicit_inventory(cli, db_session, monkeypatch):
+    from coreman.admin_cli.client import AdminClient
+
+    await add_user(db_session, "ops", "platform_admin")
+    ids = [str(uuid.uuid4()), str(uuid.uuid4())]
+    calls = []
+
+    async def request(self, method, path, *, body, version):
+        calls.append((method, path, body, version))
+        return {"migrated": 2, "bot_ids": ids, "missing_guides": []}
+
+    monkeypatch.setattr(AdminClient, "request", request)
+    args = (
+        "systems",
+        "detach-mcp",
+        "crm",
+        "--bot-id",
+        ids[0],
+        "--bot-id",
+        ids[1],
+        "--if-match",
+        "3",
+        "--skill-revision",
+        "4",
+        "--description",
+        "查询",
+        "--as",
+        "ops",
+    )
+    code, _, err = await cli(*args)
+    assert code == 1 and "--yes" in err and not calls
+    code, out, err = await cli(*args, "--yes", "--json")
+    assert code == 0, err
+    assert json.loads(out)["bot_ids"] == ids
+    body = {"bot_ids": ids, "skill_revision": 4, "description": "查询"}
+    assert calls == [("POST", "/api/admin/systems/crm/detach-mcp", body, 3)]
+
+
 async def test_system_browser_secret_settings(cli, db_session, tmp_path):
     await add_user(db_session, "ops", "platform_admin")
     key_file = tmp_path / "redeem.key"

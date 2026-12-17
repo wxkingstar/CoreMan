@@ -145,6 +145,13 @@ def register(sub: Any) -> None:
     add_yes(p)
     p = leaf(ops, "delivery", "盘点各系统的令牌下发方式和用得到它的 AI 员工", delivery)
     p.add_argument("--mode", choices=("env", "mcp", "proxy"), help="只看这种下发方式的系统")
+    p = leaf(ops, "detach-mcp", "将已核对的只读授权迁移为独立 SSO MCP 安装", detach_mcp)
+    p.add_argument("key", help="系统标识")
+    p.add_argument("--bot-id", action="append", required=True, help="员工 UUID，逐个重复此参数")
+    p.add_argument("--if-match", type=int, required=True, help="已核对的系统版本")
+    p.add_argument("--skill-revision", type=int, required=True, help="配套技能的修订号")
+    p.add_argument("--description", required=True, help="独立 MCP 的说明")
+    add_yes(p)
     leaf(ops, "refresh", "以自己的身份重新拉取操作目录", refresh).add_argument("key")
     leaf(ops, "test", "以自己的身份签一枚测试令牌并访问测试地址", test).add_argument("key")
     p = leaf(ops, "delete", "删除业务系统", delete)
@@ -394,6 +401,25 @@ async def disallow(c: AdminClient, args: argparse.Namespace) -> int:
 async def allow_all(c: AdminClient, args: argparse.Namespace) -> int:
     require_yes(args, f"把 {args.key} 开放给全部 AI 员工")
     await save_scope(c, args, None)
+    return 0
+
+
+async def detach_mcp(c: AdminClient, args: argparse.Namespace) -> int:
+    require_yes(args, f"把 {args.key} 的系统授权迁移为独立 MCP 安装")
+    data = await c.request(
+        "POST",
+        f"{SYSTEMS}/{args.key}/detach-mcp",
+        version=args.if_match,
+        body={
+            "bot_ids": args.bot_id,
+            "skill_revision": args.skill_revision,
+            "description": args.description,
+        },
+    )
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已迁移 {data['migrated']} 名员工，缺少配套说明 {len(data['missing_guides'])} 名")
     return 0
 
 

@@ -344,10 +344,13 @@ coreman systems allow crm sales_bot support_bot
 coreman systems disallow crm support_bot   # 同时收回该员工的授权
 coreman systems allow-all crm --yes
 coreman systems delivery [--mode env|mcp|proxy]   # 盘点：各系统的令牌下发方式和用得到它的 AI 员工
+coreman systems detach-mcp crm --bot-id <员工UUID> --if-match <系统版本> --skill-revision <技能修订号> --description '客户查询' --yes
 coreman systems refresh crm                # 以自己的身份重新拉取操作目录
 coreman systems test crm                   # 以自己的身份签测试令牌访问测试地址
 coreman systems delete crm --yes
 ```
+
+`detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统的完整名单，逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
 
 新登记的系统不开放给任何员工，环境默认为真实环境（`--environment production`），测试环境的系统登记时加 `--environment test`，标识惯例为 `<真实环境标识>_test`。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
 
