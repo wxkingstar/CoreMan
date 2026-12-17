@@ -319,6 +319,13 @@ def test_opencode_2_credentials_in_its_database_count_as_logged_in(tmp_path, mon
     assert status["login"] == "ready" and status["account"] == "OpenCode Go"
     listing.write_text("Google           GEMINI_API_KEY     environment\n")
     assert module.cli_status("opencode", {"HOME": str(tmp_path / "home")})["login"] == "required"
+    # 2.5.1：来源（邮箱）超过 28 字符时和 stored 之间没有空格。
+    listing.write_text(
+        "Google AI Ultra plan  someone.with.a.long.name@example.comstored\n"
+        "Google                GEMINI_API_KEY              environment\n"
+    )
+    status = module.cli_status("opencode", {"HOME": str(tmp_path / "home")})
+    assert status["login"] == "ready" and status["account"] == "Google AI Ultra plan"
 
 
 def test_opencode_seat_logs_in_with_an_api_key_kept_on_the_node(tmp_path, monkeypatch):
