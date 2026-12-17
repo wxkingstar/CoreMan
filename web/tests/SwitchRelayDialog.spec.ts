@@ -54,6 +54,25 @@ import SwitchRelayDialog from '@/views/SwitchRelayDialog.vue'
 const fresh = { directory: '/home/ai/project', exists: false, empty: true, owned: false, marked: false, source_online: true, shared: false, memory_snapshot_at: null }
 
 describe('SwitchRelayDialog', () => {
+  it.each([false, true])('hides assistant nodes and their counts only for ordinary employees (assistant: %s)', async (assistant) => {
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [
+      relayRow('r1', 'claude', 'vllm/claude-sonnet-4-6'),
+      { ...relayRow('r2', 'claude', 'vllm/claude-sonnet-4-6'), runtime_node_id: 'n2', assistant_pool: true },
+      { ...relayRow('r3', 'codex', 'codex/gpt-5.5'), runtime_node_id: 'n2' },
+      { ...relayRow('r4', 'codex', 'codex/gpt-5.5'), runtime_node_id: 'n3', assistant_sandbox: true },
+    ] } as never)
+    const bot = { id: 'b1', version: 1, relay_server_id: assistant ? 'r2' : 'r1', model: 'vllm/claude-sonnet-4-6', auto_switch_locked: assistant }
+    const wrapper = mount(SwitchRelayDialog, { props: { bot: bot as never, visible: true }, global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    try {
+      const shown = ['r1', 'r2', 'r3', 'r4'].filter(id => document.querySelector(`[data-test="pick-${id}"]`))
+      expect(shown).toEqual(assistant ? ['r1', 'r2', 'r3', 'r4'] : ['r1'])
+      expect(document.querySelector('[data-test="type-claude"]')?.textContent).toContain(assistant ? '2' : '1')
+      expect(!!document.querySelector('[data-test="type-codex"]')).toBe(assistant)
+    } finally {
+      wrapper.unmount()
+    }
+  })
   it('shows when each quota window resets, but no stale quota for a logged-out backend', async () => {
     const resetsAt = new Date(Date.now() + 45 * 60000 - 5000).toISOString()
     vi.mocked(relays.list).mockResolvedValueOnce({ items: [
