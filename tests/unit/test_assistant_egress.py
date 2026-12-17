@@ -154,6 +154,53 @@ async def test_everything_else_is_refused(socket_path, head, status):
         await proxy.close()
 
 
+@pytest.mark.parametrize(
+    "address",
+    ["10.0.0.1", "::ffff:192.168.1.2", "fc00::1", "224.0.0.1", "100.64.0.1", "169.254.169.254"],
+)
+async def test_skill_policy_refuses_mixed_public_private_dns(socket_path, monkeypatch, address):
+    async def resolve(host, port):
+        return ["1.1.1.1", address]
+
+    calls = []
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    monkeypatch.setattr(egress, "_dial", lambda *args: calls.append(args))
+    proxy = egress.Egress(egress.Policy(frozenset({("api.example.com", 443)}), public_only=True))
+    await proxy.start(socket_path)
+    try:
+        out = await request(socket_path, b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n")
+        assert out.startswith(b"HTTP/1.1 403")
+        assert not calls
+    finally:
+        await proxy.close()
+
+
+async def test_public_only_dials_the_checked_address(socket_path, monkeypatch):
+    server, port = await echo_server()
+    looked_up, dialled = [], []
+
+    async def resolve(host, requested_port):
+        looked_up.append((host, requested_port))
+        return ["1.1.1.1"]
+
+    async def dial(address, requested_port):
+        dialled.append((address, requested_port))
+        return await asyncio.open_connection("127.0.0.1", port)
+
+    monkeypatch.setattr(egress, "_resolve", resolve)
+    monkeypatch.setattr(egress, "_dial", dial)
+    proxy = egress.Egress(egress.Policy(frozenset({("api.example.com", 443)}), public_only=True))
+    await proxy.start(socket_path)
+    try:
+        out = await request(socket_path, b"CONNECT api.example.com:443 HTTP/1.1\r\n\r\n", b"hi")
+        assert out.endswith(b"echo:hi")
+        assert looked_up == [("api.example.com.", 443)]
+        assert dialled == [("1.1.1.1", 443)]
+    finally:
+        await proxy.close()
+        server.close()
+
+
 async def test_upstream_proxy_is_used_with_its_credentials(socket_path):
     seen: list[bytes] = []
     target, port = await echo_server()

@@ -174,6 +174,11 @@ async def test_capability_follows_the_self_test(node, monkeypatch):
     await node.discover()
     assert node.heartbeat_body()["claude"]["assistant_extensions_v1"] is True
     assert node.heartbeat_body()["codex"]["assistant_extensions_v1"] is False
+    assert node.heartbeat_body()["claude"]["assistant_skill_run_v1"] is False
+    node.assistant.skill_run = True
+    await node.discover()
+    assert node.heartbeat_body()["claude"]["assistant_skill_run_v1"] is True
+    assert node.heartbeat_body()["codex"]["assistant_skill_run_v1"] is False
 
 
 async def test_discovery_survives_a_broken_assistant(node, monkeypatch):
@@ -426,6 +431,7 @@ async def test_assistant_only_refuses_operations_off_the_allow_list(node, monkey
 
 
 ALLOWED_OPERATIONS = [
+    "assistant-skill-run",
     "ping",
     "status",
     "health-check",
@@ -446,6 +452,37 @@ ALLOWED_OPERATIONS = [
 def test_the_allow_list_is_exactly_what_the_platform_sends_an_assistant_node():
     assert module.ASSISTANT_ONLY_OPERATIONS == frozenset(ALLOWED_OPERATIONS)
     assert agent_module.SEAT_OPERATIONS <= module.ASSISTANT_ONLY_OPERATIONS
+
+
+async def test_skill_run_routed_only_to_ready_assistant_node(node, monkeypatch):
+    node.config["node_token"] = "synthetic-node-token"
+    node.agents["claude"] = module.RuntimeAgent(node, "claude", "relay-1")
+    calls = []
+
+    def run_skill(data, cancelled):
+        calls.append(data["type"])
+        assert not cancelled.is_set()
+        return {"ok": True, "output": "done"}
+
+    monkeypatch.setattr(module.assistant_skill_run, "run", run_skill)
+
+    async def invoke(env):
+        frames = await execute(node, "POST", "/", {"type": "assistant-skill-run", "env": env})
+        assert frames[0]["status_code"] == 200
+        return json.loads(base64.b64decode(frames[0]["data"]))
+
+    node.assistant.ready["claude"] = True
+    node.assistant.extensions.add("claude")
+    node.assistant.skill_run = True
+    assert (await invoke({}))["error"] == "sandbox_unavailable"
+    node.assistant_only = True
+    node.assistant.skill_run = False
+    assert (await invoke({}))["error"] == "sandbox_unavailable"
+    node.assistant.skill_run = True
+    for key in ("LD_PRELOAD", "PYTHONPATH", "PATH", "HTTPS_PROXY"):
+        assert (await invoke({key: "x"}))["error"] == "invalid_env"
+    assert await invoke({}) == {"success": True, "ok": True, "output": "done"}
+    assert calls == ["assistant-skill-run"]
 
 
 @pytest.mark.parametrize("kind", ALLOWED_OPERATIONS)

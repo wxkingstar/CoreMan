@@ -37,6 +37,7 @@ import httpx
 
 from runtime_daemon import (
     assistant_extensions,
+    assistant_skill_run,
     egress,
     sandbox,
     transcripts,
@@ -247,6 +248,7 @@ class AssistantTurns:
         self.daemon = daemon
         self.ready: dict[str, bool] = dict.fromkeys(sandbox.PROVIDERS, False)
         self.extensions: set[str] = set()
+        self.skill_run = False
         self.code = "not_tested"
         self.active: set[str] = set()
         # 在跑的轮次各自的工作目录（主机上的真实路径）：删目录前核对没有轮次正在用它。
@@ -364,6 +366,7 @@ class AssistantTurns:
             )
         self.ready, self.code = result.providers, result.code
         self.extensions = result.extensions
+        self.skill_run = bool(result.extensions) and await assistant_skill_run.probe()
 
     async def sweep(self) -> None:
         """上一轮异常退出、或传不上去留下的本轮目录：再传一次转录，然后无论如何都删除。
