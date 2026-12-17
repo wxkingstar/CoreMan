@@ -547,6 +547,19 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             lines.append(extra)
         elif discussing(ctx):
             lines.append(f"这一批群里的讨论：\n{extra}")
+            # propose_plan 的 reporter 填这里的 id：谁报的问题问谁。
+            people = [
+                f"{name_of(user)}（{user.id}）"
+                for raw in ctx.task.payload.get("work_speakers") or []
+                if (user := await _user(session, raw)) is not None
+            ]
+            if people:
+                lines.append(
+                    "这一批说话的人（propose_plan 的 reporter 填这里的 id）：" + "、".join(people)
+                )
+        elif acting_as(ctx) is not None and ctx.task.payload.get("work_readonly"):
+            # 讨论汇总里有人报的问题，只读排查（见 agent_tools.propose_plan 的 readonly）。
+            lines.append(extra)
         elif acting_as(ctx) is not None and row.principal_pinned:
             lines.append(
                 f"这一轮是需求负责人在群里说的话，以他的身份做：{extra}\n"
