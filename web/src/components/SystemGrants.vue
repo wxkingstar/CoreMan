@@ -40,7 +40,9 @@ async function load() {
     writes.value = [...grants.write_keys]; savedWrites.value = grants.write_keys
     const all: BusinessSystem[] = []
     for (let page = 1; ; page++) { const data = await systems.list(page); all.push(...data.items); if (all.length >= data.total || !data.items.length) break }
-    options.value = all.filter(s => s.enabled && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
+    options.value = all.filter(s => s.enabled
+      && !(automatic(s) && s.managed_mcp_skill_id)
+      && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
     // 技能名只用于提示，取不到时提示里不写名字
     if (!isAssistant.value && options.value.some(s => s.companion_skill_id)) {
       void allSkills().then(rows => { skillNames.value = Object.fromEntries(rows.map(s => [s.id, s.name])) }, () => {})

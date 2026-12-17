@@ -1946,7 +1946,7 @@ def register_assistants(sub: Any) -> None:
     p = leaf(ops, "deprovision", "停用某人的个人助理（不可撤销）", assistants_deprovision)
     p.add_argument("assistant", metavar="助理", help=ref)
     add_yes(p)
-    ext = group(ops, "extensions", "查看业务系统 MCP，统一发布 Git 技能与账号池 MCP")
+    ext = group(ops, "extensions", "查看个人身份 MCP，统一发布 Git 技能与账号池 MCP")
     leaf(ext, "list", "列出全局目录、当前版本与开放状态", extensions_list)
     p = leaf(ext, "prepare", "生成候选，替换同一项的旧候选", extensions_prepare)
     p.add_argument("--skill-id", type=UUID, required=True, help="Git 或账号池 MCP 技能 id")

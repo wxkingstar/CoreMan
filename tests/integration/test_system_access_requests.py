@@ -153,6 +153,22 @@ async def test_unrequestable_systems_and_bad_reasons(db_session: AsyncSession) -
     assert caught.value.code == "not_business_system"
 
 
+async def test_personal_mcp_does_not_use_read_grant_requests(db_session: AsyncSession) -> None:
+    bot, owner, manager = await _setup(db_session, [])
+    row = await ar.open_request(db_session, bot, 1, write=False, reason="查订单", actor=owner)
+    system = await db_session.get(BusinessSystem, "orders")
+    assert system is not None
+    system.token_delivery = "mcp"
+    system.mcp_url = "https://orders.example.com/mcp"
+    await db_session.commit()
+    with pytest.raises(ar.RequestError, match="system_not_requestable"):
+        await ar.mark_approved(db_session, row.id, actor=manager)
+    assert system.allowed_bot_ids == []
+    await ar.withdraw(db_session, bot.id, 1)
+    with pytest.raises(ar.RequestError, match="system_not_requestable"):
+        await ar.open_request(db_session, bot, 1, write=False, reason="查订单", actor=owner)
+
+
 async def test_mark_approved_adds_the_bot_to_the_allowlist(db_session: AsyncSession) -> None:
     bot, owner, manager = await _setup(db_session, allowed=[])
     row = await ar.open_request(db_session, bot, 1, write=True, reason="改订单备注", actor=owner)

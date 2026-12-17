@@ -1,4 +1,4 @@
-"""展示自动开放的业务系统 MCP，管理 Git 技能和账号池 MCP 的全局发布。"""
+"""展示自动开放的个人身份 MCP，管理 Git 技能和账号池 MCP 的全局发布。"""
 
 from __future__ import annotations
 
@@ -93,6 +93,19 @@ async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any
         current, authorized = published.get(skill.id, (None, False))
         if skill.deleted_at and not current:
             continue
+        if skill.install_type == "mcp" and skill.mcp_sso:
+            targets.append(
+                {
+                    "skill_id": str(skill.id),
+                    "system_key": None,
+                    "name": skill.name,
+                    "kind": "system",
+                    "revision": skill.revision,
+                    "problem": None if skill.enabled and not skill.deleted_at else "技能已停用",
+                    "release": None,
+                }
+            )
+            continue
         problem = ext.skill_problem(skill, skill.id in pools)
         if skill.install_type == "git" and not source.git_url:
             problem = "技能来源未登记仓库"
@@ -117,7 +130,9 @@ async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any
         )
     for system in await session.scalars(
         select(BusinessSystem)
-        .where(BusinessSystem.token_delivery == "mcp")
+        .where(
+            BusinessSystem.token_delivery == "mcp", BusinessSystem.managed_mcp_skill_id.is_(None)
+        )
         .order_by(BusinessSystem.key)
     ):
         targets.append(

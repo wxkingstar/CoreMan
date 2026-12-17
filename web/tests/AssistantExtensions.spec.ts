@@ -59,6 +59,13 @@ describe('global personal assistant releases', () => {
     wrapper.unmount()
   })
 
+  it('shows SSO skills as automatic without release actions', async () => {
+    const wrapper = await render({ kind: 'system', skill_id: 'inventory', system_key: null })
+    expect(wrapper.get('article').text()).toContain(i18n.global.t('assistant.extensions.automatic'))
+    expect(wrapper.find('article button').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
   it('requires explicit access for pooled MCPs and explains when the upstream tool requires write access', async () => {
     const tools = [{ name: '区域:查询', access: 'read' }, { name: 'update-order', access: 'write' }]
     const reviewed = [

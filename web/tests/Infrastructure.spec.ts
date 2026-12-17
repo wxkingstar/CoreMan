@@ -328,6 +328,7 @@ describe('Infrastructure management', () => {
     const mcp = { ...erp, token_delivery: 'mcp' as const }
     const items = [
       mcp, { ...mcp, key: 'crm', name: 'CRM', allowed_bot_ids: ['assistant1'] },
+      { ...mcp, key: 'migrated', name: 'Migrated', managed_mcp_skill_id: 'sso-skill' },
       { ...mcp, key: 'blocked', name: 'Blocked', allowed_bot_ids: [] },
       { ...mcp, key: 'disabled', name: 'Disabled', enabled: false },
       { ...erp, key: 'stock', name: 'Stock', token_delivery: 'proxy' as const },

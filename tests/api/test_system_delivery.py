@@ -121,6 +121,23 @@ async def test_proxy_switch_with_a_new_url_and_legacy_rows_are_not_blocked(
     assert r.status_code == 200 and r.json()["data"]["catalog"]["status"] == "ok"
 
 
+async def test_own_assistant_automatic_mcp_inventory(client, db_session):
+    from tests.api.test_assistant_admin import _assistant
+
+    owner = await login_as(client, db_session, role="platform_admin")
+    bot = await _assistant(db_session, owner)
+    system = BusinessSystem(
+        key="lookup", name="查询", token_delivery="mcp", mcp_url="https://mcp.example.test/mcp"
+    )
+    db_session.add(system)
+    await db_session.commit()
+    [row] = (await client.get(DELIVERY, params={"mode": "mcp"})).json()["data"]
+    assert row["bot_id"] == str(bot.id) and row["source"] == "automatic"
+    system.allowed_bot_ids = []
+    await db_session.commit()
+    assert (await client.get(DELIVERY, params={"mode": "mcp"})).json()["data"] == []
+
+
 async def seed_inventory(db_session: AsyncSession) -> Bot:
     """一个在节点上的员工、一个没分配运行时的员工、一个停用的员工，和四种系统。"""
     bot, _, _ = await seed_bot(db_session)

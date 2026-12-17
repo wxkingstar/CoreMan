@@ -350,7 +350,7 @@ coreman systems test crm                   # 以自己的身份签测试令牌�
 coreman systems delete crm --yes
 ```
 
-`detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统的完整名单，逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
+`detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统所有显式授权记录（`source=grant`），逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
 
 新登记的系统不开放给任何员工，环境默认为真实环境（`--environment production`），测试环境的系统登记时加 `--environment test`，标识惯例为 `<真实环境标识>_test`。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
 
@@ -358,7 +358,7 @@ coreman systems delete crm --yes
 
 `delivery` 按「系统 × 用得到它的 AI 员工」列出（只列已启用的系统和员工，授权口径与每轮签发令牌时一致；别人的个人助理不列），切换下发方式前用它看影响面：
 
-- 来源：显式授权（员工的系统权限里勾选的），或默认全员（系统设了新员工默认授权）。
+- 来源区分显式授权、默认全员和个人助理自动开放。迁移系统 MCP 时只核对显式授权名单。
 - 允许写入：只对平台代理的系统有意义，其余显示 `-`。
 - 运行时节点、节点支持目录：员工所在节点是否已升级到能挂载操作目录。显示「否」的员工，系统切成平台代理后就用不了，先升级节点。
 - 没人点名也下发：这个员工是否开了上文的 `--unprompted-tokens`。
@@ -626,9 +626,9 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 ### 个人助理全局扩展
 
-已登记、启用且配置了 MCP 地址的业务系统会向个人助理自动开放所有工具，以助理所有者的个人身份调用。系统设置了机器人白名单时，仅名单内的助理可用。无需单独授权、设置 `allow_write` 或手动发布，旧的业务系统候选无法再发布。
+技能目录中启用的 SSO MCP 和尚未迁移的业务系统 MCP 向个人助理自动开放所有工具，以助理所有者的个人身份调用。尚未迁移的系统仍受机器人白名单限制。迁移后以技能目录为准。无需单独授权、设置 `allow_write` 或手动发布，旧的业务系统候选无法再发布。
 
-业务系统工具仅在上游明确标为只读（`readOnlyHint=true`）且未标为破坏性操作（`destructiveHint` 不为 `true`）时直接调用。其余操作每次都需要助理所有者在 Tower 审批。符合条件的后台任务可使用这些工具，子任务不能写入，冷启动等没有本人入口的轮次不可使用。
+个人身份 MCP 工具仅在上游明确标为只读（`readOnlyHint=true`）且未标为破坏性操作（`destructiveHint` 不为 `true`）时直接调用。其余操作每次都需要助理所有者在 Tower 审批。符合条件的后台任务可使用这些工具，子任务不能写入，冷启动等没有本人入口的轮次不可使用。
 
 Git 技能与 Figma 等共享账号池 MCP 仍由 AI 委员会与平台管理员单独审核和发布。个人不能自行安装，机器人令牌不能发布。
 

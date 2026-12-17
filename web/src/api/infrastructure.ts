@@ -12,6 +12,7 @@ export interface BusinessSystem {
   mcp_url?: string | null
   /** 授权给 AI 员工时自动安装的技能，撤销授权时一并卸载。 */
   companion_skill_id?: string | null
+  managed_mcp_skill_id?: string | null
   enabled: boolean; sort_order: number; default_for_all_bots: boolean; allowed_bot_ids: string[] | null; version: number
   /** production：真实环境；test：测试环境。旧后端不返回，按真实环境处理。 */
   environment?: SystemEnvironment
