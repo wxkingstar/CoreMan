@@ -13,6 +13,13 @@ const selected = ref<Skill | null>(null)
 const advanced = ref<string[]>([])
 const empty = (): SkillInput => ({ name: '', source_id: '', description: '', category: null, security_level: 'public', version: null, env_groups: [], selectable_env_groups: {}, data_sources: null, default_data_source: null, doris_enabled_groups: [], user_env_vars: {}, install_type: 'git', external_repo_url: null, mcp_oauth: false, security_prompt_template: null, enabled: false })
 const form = reactive<SkillInput>(empty())
+const mcpAuth = computed({
+  get: () => form.mcp_sso ? 'sso' : form.mcp_oauth ? 'oauth' : 'static',
+  set: (mode: string) => {
+    form.mcp_oauth = mode === 'oauth'
+    form.mcp_sso = mode === 'sso' ? { url: '', audience: '', git_guide: false } : null
+  },
+})
 const selectable = ref<string[]>([]), mcp = ref('')
 const fields = ref<{ key: string; label: string; placeholder: string; required: boolean }[]>([])
 const currentSource = computed(() => props.sources.find(source => source.id === form.source_id))
@@ -24,6 +31,7 @@ function open(row: Skill | null, defaultSourceId: string) {
   const base = empty()
   for (const key of Object.keys(base) as (keyof SkillInput)[]) { if (row) Object.assign(base, { [key]: row[key] }) }
   Object.assign(form, JSON.parse(JSON.stringify(base)))
+  form.mcp_sso = row?.mcp_sso ? { ...row.mcp_sso } : null
   selectable.value = Object.keys(row?.selectable_env_groups ?? {})
   fields.value = Object.entries(row?.user_env_vars ?? {}).map(([key, value]) => ({ key, ...value }))
   if (!row) base.source_id = defaultSourceId
@@ -35,7 +43,9 @@ async function save() {
   busy.value = true
   try {
     if (!form.name.trim() || !form.source_id) throw new Error(t('skillEditor.requiredBasics'))
-    const body: SkillInput = { ...form, selectable_env_groups: Object.fromEntries(selectable.value.map(key => [key, form.selectable_env_groups[key] ?? props.presets.find(p => p.group_key === key)?.label ?? key])), user_env_vars: Object.fromEntries(fields.value.map(({ key, ...value }) => [key, value])), mcp_config: mcp.value.trim() ? JSON.parse(mcp.value) : null }
+    const sso = form.install_type === 'mcp' ? form.mcp_sso : null
+    if (sso && (!sso.url || !sso.audience)) throw new Error(t('skillEditor.ssoRequired'))
+    const body: SkillInput = { ...form, mcp_sso: sso, selectable_env_groups: Object.fromEntries(selectable.value.map(key => [key, form.selectable_env_groups[key] ?? props.presets.find(p => p.group_key === key)?.label ?? key])), user_env_vars: Object.fromEntries(fields.value.map(({ key, ...value }) => [key, value])), mcp_config: !sso && form.install_type === 'mcp' && mcp.value.trim() ? JSON.parse(mcp.value) : null }
     if (new Set(fields.value.map(f => f.key)).size !== fields.value.length) throw new Error(t('skill.duplicateKey'))
     await skills.save(selected.value, body); visible.value = false; mcp.value = ''; emit('saved')
   } catch (e) { fail(e) } finally { busy.value = false }
@@ -119,7 +129,58 @@ defineExpose({ open, save, form })
               :placeholder="t('skillEditor.versionHint')"
             />
           </el-form-item>
-          <template v-if="form.install_type === 'git'">
+          <el-form-item
+            v-if="form.install_type === 'mcp'"
+            class="full-width"
+            :label="t('skillEditor.mcpAuth')"
+          >
+            <el-radio-group v-model="mcpAuth">
+              <el-radio value="static">
+                {{ t('skillEditor.mcpStatic') }}
+              </el-radio>
+              <el-radio value="oauth">
+                OAuth
+              </el-radio>
+              <el-radio value="sso">
+                {{ t('skillEditor.mcpSso') }}
+              </el-radio>
+            </el-radio-group>
+            <span
+              v-if="form.mcp_oauth"
+              class="hint"
+            >{{ t('skillEditor.mcpOAuthHint') }}</span>
+            <span
+              v-if="form.mcp_sso"
+              class="hint"
+            >{{ t('skillEditor.mcpSsoHint') }}</span>
+          </el-form-item>
+          <template v-if="form.install_type === 'mcp' && form.mcp_sso">
+            <el-form-item
+              :label="t('infra.mcpUrl')"
+              required
+            >
+              <el-input
+                v-model.trim="form.mcp_sso.url"
+                placeholder="https://example.com/mcp"
+              />
+            </el-form-item>
+            <el-form-item
+              :label="t('skillEditor.ssoAudience')"
+              required
+            >
+              <el-input
+                v-model.trim="form.mcp_sso.audience"
+                placeholder="mcp"
+              />
+            </el-form-item>
+            <el-checkbox
+              v-model="form.mcp_sso.git_guide"
+              class="full-width"
+            >
+              {{ t('skillEditor.mcpGitGuide') }}
+            </el-checkbox>
+          </template>
+          <template v-if="form.install_type === 'git' || form.mcp_sso?.git_guide">
             <div class="repository-summary full-width">
               <span>{{ t('skillEditor.effectiveRepository') }}</span><strong>{{ form.external_repo_url || currentSource?.git_url || t('skillEditor.missingRepository') }}</strong>
             </div>
@@ -136,30 +197,18 @@ defineExpose({ open, save, form })
             </el-form-item>
           </template>
           <el-form-item
-            v-else
+            v-else-if="!form.mcp_sso"
             class="full-width"
             :label="t('skill.mcpConfig')"
-            :required="!selected?.has_mcp_config"
+            :required="!selected?.has_mcp_config || !!selected.mcp_sso"
           >
             <el-input
               v-model="mcp"
               class="code-input"
               type="textarea"
               :rows="6"
-              :placeholder="selected?.has_mcp_config ? t('skill.preserveConfig') : '{}'"
+              :placeholder="selected?.has_mcp_config && !selected.mcp_sso ? t('skill.preserveConfig') : '{}'"
             />
-          </el-form-item>
-          <el-form-item
-            v-if="form.install_type === 'mcp'"
-            class="full-width"
-          >
-            <el-checkbox
-              v-model="form.mcp_oauth"
-              data-test="skill-mcp-oauth"
-            >
-              {{ t('skillEditor.mcpOAuth') }}
-            </el-checkbox>
-            <span class="hint">{{ t('skillEditor.mcpOAuthHint') }}</span>
           </el-form-item>
         </div>
       </section>

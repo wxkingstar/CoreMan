@@ -158,6 +158,7 @@ async def bot_skills(
                     "mcp_oauth": skill.install_type == "mcp"
                     and skill.mcp_oauth
                     and row.skill_id not in pool_ids,
+                    "mcp_sso": bool(row.mcp_sso and row.mcp_sso == skill.mcp_sso and skill.enabled),
                     "mcp_pooled": row.skill_id in pool_ids,
                     # 令牌在实例的 CLI 里；换了实例（换节点或 AI 类型）就要重新授权。
                     "mcp_authorized": row.mcp_authorized_at is not None

@@ -127,6 +127,12 @@ async def queue(
     if not bot.relay_server_id:
         raise ApiError(409, 409, "机器人尚未分配实例")
     row = await session.get(BotSkill, (bot.id, skill.id))
+    if skill.mcp_sso and row:
+        # 升级不能把原先仅有说明的安装转成授权，换机也不能接受新的令牌接收地址。
+        if inputs.get("upgrade") and not row.mcp_sso:
+            raise ApiError(409, 409, "尚未授权 SSO 委托，请在员工技能中手动安装")
+        if inputs.get("migrate") and row.mcp_sso != skill.mcp_sso:
+            raise ApiError(409, 409, "SSO 委托配置已变化，请手动安装")
     if row is None:
         row = BotSkill(bot_id=bot.id, skill_id=skill.id, status="installing")
         session.add(row)
@@ -179,6 +185,7 @@ async def uninstall(session: AsyncSession, bot: Bot, row: BotSkill, actor: User)
             utcnow(),
         )
     row.status, row.install_task_id, row.security_prompt = "uninstalled", None, None
+    row.mcp_sso = None
     row.approved_databases, row.approved_by, row.approved_at = [], None, None
     await session.flush()
     await rebuild_prompt(session, bot)
@@ -190,6 +197,8 @@ def companion_problem(skill: Skill | None) -> str | None:
         return "配套技能不存在"
     if not skill.enabled:
         return "配套技能已停用"
+    if skill.mcp_sso:
+        return "SSO 委托 MCP 需要独立安装"
     if skill.security_level == "internal":
         return "配套技能需要审批，不能随系统自动安装"
     try:

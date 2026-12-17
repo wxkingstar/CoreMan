@@ -11,6 +11,29 @@ import SkillPresetDialog from '@/components/skills/SkillPresetDialog.vue'
 import SkillSourceDialog from '@/components/skills/SkillSourceDialog.vue'
 import { i18n } from '@/i18n'
 
+it('saves a per-speaker MCP with a Git guide without OAuth or static configuration', async () => {
+  const wrapper = mount(SkillEditorDialog, {
+    props: { sources: [{ id: 'tools', key: 'tools', label: 'Tools' }] as never, presets: [] },
+    global: { plugins: [ElementPlus, i18n] },
+    attachTo: document.body,
+  })
+  const dialog = wrapper.vm as unknown as { open: (row: Skill | null, source: string) => void; form: SkillInput; save: () => Promise<void> }
+  dialog.open(null, 'tools')
+  dialog.form.name = 'lookup-mcp'
+  dialog.form.install_type = 'mcp'
+  await flushPromises()
+  document.querySelector<HTMLInputElement>('input[value="sso"]')!.click()
+  await flushPromises()
+  expect(dialog.form.mcp_sso).toEqual({ url: '', audience: '', git_guide: false })
+  const config = { url: 'https://example.test/mcp', audience: 'mcp', git_guide: true }
+  Object.assign(dialog.form.mcp_sso!, config)
+  await dialog.save()
+  expect(skills.save).toHaveBeenCalledWith(null, expect.objectContaining({ mcp_sso: config, mcp_oauth: false, mcp_config: null }))
+  dialog.open(null, 'tools')
+  expect(dialog.form.mcp_sso).toBeNull()
+  wrapper.unmount()
+})
+
 it('preserves encrypted MCP configuration and security fields when editing catalog metadata', async () => {
   const row = { id: 's1', revision: 4, name: 'query', source_id: 'source', description: 'old', category: null, security_level: 'internal', version: '1.0', env_groups: [], selectable_env_groups: {}, data_sources: null, default_data_source: null, doris_enabled_groups: [], user_env_vars: {}, install_type: 'mcp', external_repo_url: null, security_prompt_template: 'Read only', enabled: true, has_mcp_config: true, mcp_oauth: false } as Skill
   vi.mocked(allSkills).mockResolvedValue([row])

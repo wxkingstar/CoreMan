@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.auth.external_key import ExternalKey
@@ -27,10 +27,12 @@ from coreman.core.auth.token_providers import (
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
+    BotSkill,
     BotSystemGrant,
     BusinessSystem,
     RelayServer,
     RuntimeNode,
+    Skill,
     User,
 )
 from coreman.core.prompting.system_prompt import Speaker
@@ -379,6 +381,75 @@ def systems_prompt(
     return prompt
 
 
+def _installed_sso(bot_id: uuid.UUID) -> Select[tuple[Skill]]:
+    return (
+        select(Skill)
+        .join(BotSkill, BotSkill.skill_id == Skill.id)
+        .where(
+            BotSkill.bot_id == bot_id,
+            BotSkill.status == "installed",
+            BotSkill.mcp_sso.is_not(None),
+            BotSkill.mcp_sso == Skill.mcp_sso,
+            Skill.install_type == "mcp",
+            Skill.enabled,
+            Skill.deleted_at.is_(None),
+        )
+    )
+
+
+async def managed_mcps(session: AsyncSession, bot_id: uuid.UUID) -> list[BusinessSystem]:
+    """受管工具和浏览器票据仍受服务端配置约束，绝不把这些管理权限加入运行时系统。"""
+    systems = await granted_systems(session, bot_id)
+    installed = _installed_sso(bot_id).subquery()
+    rows = await session.execute(
+        select(BusinessSystem, installed.c.mcp_sso)
+        .join(installed, BusinessSystem.managed_mcp_skill_id == installed.c.id)
+        .where(
+            BusinessSystem.enabled,
+            BusinessSystem.token_delivery == "mcp",
+            BusinessSystem.token_provider == "sso",
+        )
+    )
+    seen = {s.key for s in systems}
+    for system, config in rows:
+        if (
+            system.key not in seen
+            and config["url"] == system.mcp_url
+            and config["audience"] == (system.token_audience or system.key)
+        ):
+            systems.append(system)
+    return systems
+
+
+async def installed_mcps(
+    session: AsyncSession, bot_id: uuid.UUID, used_keys: set[str]
+) -> list[BusinessSystem]:
+    """只为本轮复用签发和挂载逻辑。不会写入系统、授权表或业务系统操作目录。"""
+    skills = await session.scalars(_installed_sso(bot_id).order_by(Skill.name))
+    mounts = []
+    for skill in skills:
+        config = skill.mcp_sso
+        assert config
+        # 沿用说明技能里引用的服务名。重名时绝不覆盖另一个服务的令牌。
+        key = skill.name.lower().replace("-", "_")
+        if not key[0].isalpha() or len(key) > 50 or key in used_keys or key in RESERVED_SYSTEM_KEYS:
+            key = f"mcp_{skill.id.hex}"
+        if key in used_keys:
+            continue
+        used_keys.add(key)
+        mounts.append(
+            BusinessSystem(
+                key=key,
+                name=skill.name,
+                token_provider="sso",
+                token_audience=config["audience"],
+                token_delivery="mcp",
+                mcp_url=config["url"],
+            )
+        )
+    return mounts
+
+
 async def build_system_access(
     session: AsyncSession,
     cipher: Cipher,
@@ -412,6 +483,8 @@ async def build_system_access(
     一遍（只取它记下的令牌，返回值不用），持锁时再带同一个调，签好的直接取用。
     """
     systems = await runtime_systems(session, bot)
+    if bot.kind != "assistant":
+        systems.extend(await installed_mcps(session, bot.id, {s.key for s in systems}))
     # 目录工具只挂给能挂载它的运行时，而且至少一个系统配了 OpenAPI 地址：没配的系统挂上也查不到。
     mounted = catalog is not None and any(system.openapi_url for system in systems)
     prompt = systems_prompt(systems, mounted=mounted, mcp_supported=mcp_supported)

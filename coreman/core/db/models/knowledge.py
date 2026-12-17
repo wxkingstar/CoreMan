@@ -68,6 +68,7 @@ class Skill(TimestampMixin, Base):
     external_repo_url: Mapped[str | None] = mapped_column(Text)
     mcp_config_enc: Mapped[str | None] = mapped_column(Text)
     mcp_oauth: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    mcp_sso: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     security_prompt_template: Mapped[str | None] = mapped_column(Text)
     enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     # 删除留墓碑：来源再同步时不重新导入；安装与审批历史仍指向这一行。
@@ -115,6 +116,7 @@ class BotSkill(TimestampMixin, Base):
     mcp_authorized_by: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     mcp_authorized_relay_id: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     # 因授权业务系统而自动安装时记下系统 key；撤销授权只卸载这样装上的。手动安装为空。
+    mcp_sso: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     installed_by_system: Mapped[str | None] = mapped_column(Text)
     # 因全局技能自动安装；取消全局时只卸载这类行，手动装过的留给员工。
     installed_globally: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))

@@ -29,6 +29,7 @@ from coreman.core.api_tasks.tokens import TokenError
 from coreman.core.audit import diff_dict, record_audit
 from coreman.core.auth.system_access import RESERVED_SYSTEM_KEYS, granted_systems
 from coreman.core.auth.tokens import active_key, public_keys
+from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.permissions import is_bot_admin
 from coreman.core.db.models import (
     ApiClient,
@@ -37,6 +38,7 @@ from coreman.core.db.models import (
     BotSkill,
     BotSystemGrant,
     BusinessSystem,
+    GlobalSkill,
     JwtKey,
     RelayServer,
     RuntimeNode,
@@ -46,12 +48,14 @@ from coreman.core.db.models import (
 )
 from coreman.core.db.models.infrastructure import PROXY_LIMITS
 from coreman.core.knowledge import installation as installs
+from coreman.core.knowledge.skill_policy import McpSso
 from coreman.core.personal_credentials.browser_secret import internal_host, secrets_key_aad
 from coreman.core.relay.models import backend_of
 from coreman.core.systems_catalog import policy as catalog_policy
 from coreman.core.systems_catalog import service as catalog_service
 from coreman.core.systems_catalog.compiler import same_origin
 from coreman.core.systems_catalog.proxy import CONFIRMED_RISKS
+from coreman.core.timeutils import utcnow
 
 router = APIRouter(
     prefix="/api/admin", tags=["infrastructure"], dependencies=[Depends(verify_csrf)]
@@ -709,6 +713,124 @@ async def update_system(
         else None
     )
     return {"code": 0, "data": {**system_out(row), "catalog": catalog}}
+
+
+class DetachMcpIn(BaseModel, extra="forbid"):
+    bot_ids: list[uuid.UUID] = Field(min_length=1)
+    skill_revision: int
+    description: str = Field(min_length=1, max_length=5000)
+
+
+@router.post("/systems/{key}/detach-mcp")
+async def detach_mcp(
+    key: str,
+    body: DetachMcpIn,
+    request: Request,
+    user: User = Depends(ADMINS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    """升级完所有 worker 后，将原授权和配套说明原子地转为独立 MCP 安装。"""
+    # 与修改员工授权一致，先锁员工，再锁系统。必须与管理员刚核对过的名单完全一致。
+    bots = list(
+        await session.scalars(
+            select(Bot).where(Bot.id.in_(body.bot_ids)).order_by(Bot.id).with_for_update()
+        )
+    )
+    system = await session.get(BusinessSystem, key, with_for_update=True)
+    if system is None:
+        raise not_found("系统不存在")
+    require_if_match(request, system.version)
+    if (
+        not system.enabled
+        or system.token_delivery != "mcp"
+        or system.token_provider != "sso"
+        or not system.mcp_url
+        or not system.companion_skill_id
+        or system.default_for_all_bots
+        or system.allowed_bot_ids is not None
+        or "sso" not in request.app.state.settings.business_token_providers
+    ):
+        raise ApiError(409, 409, "只支持按员工授权、未限定名单且有配套说明的 SSO MCP 系统")
+    skill = await session.get(Skill, system.companion_skill_id, with_for_update=True)
+    if (
+        not skill
+        or skill.revision != body.skill_revision
+        or skill.install_type != "git"
+        or await session.get(GlobalSkill, skill.id) is not None
+        or installs.companion_problem(skill)
+        or await session.scalar(
+            select(BusinessSystem.key).where(
+                BusinessSystem.key != key, BusinessSystem.companion_skill_id == skill.id
+            )
+        )
+    ):
+        raise ApiError(409, 409, "请检查配套 Git 技能的版本、安装条件及其他系统的引用")
+    try:
+        config = McpSso(
+            url=system.mcp_url, audience=system.token_audience or key, git_guide=True
+        ).model_dump()
+    except ValueError:
+        raise ApiError(422, 422, "请检查 SSO MCP 地址及受众") from None
+    grants = list(
+        await session.scalars(
+            select(BotSystemGrant).where(BotSystemGrant.system_key == key).with_for_update()
+        )
+    )
+    if sorted(grant.bot_id for grant in grants) != sorted(body.bot_ids) or any(
+        grant.allow_write for grant in grants
+    ):
+        raise ApiError(409, 409, "授权名单变化或含写权限，未迁移任何员工")
+    rows = {
+        row.bot_id: row
+        for row in await session.scalars(
+            select(BotSkill).where(BotSkill.skill_id == skill.id).with_for_update()
+        )
+    }
+    if any(row.status in ("installing", "pending_approval") for row in rows.values()):
+        raise ApiError(409, 409, "配套技能还有安装或审批在途，请稍后再试")
+    for previous in rows.values():
+        if previous.installed_by_system == key:
+            previous.installed_by_system = None
+    missing_guides = []
+    for grant in grants:
+        row = rows.get(grant.bot_id)
+        if not row:
+            row = BotSkill(bot_id=grant.bot_id, skill_id=skill.id)
+            session.add(row)
+        if row.status != "installed":
+            # 原来有系统权限但没有说明的员工也保留 MCP。不要假装已下发 Git 文件。
+            missing_guides.append(str(grant.bot_id))
+            row.installed_at, row.version = utcnow(), None
+            row.effective_env_enc = row.security_prompt = None
+        row.status, row.error_message, row.mcp_sso = "installed", None, config
+        await session.delete(grant)
+        await notify_bot_changed(session, grant.bot_id)
+    skill.install_type, skill.mcp_sso, skill.description = "mcp", config, body.description
+    # 保留管理员的 SSO 连通性测试和系统配置，关闭给员工下发令牌的入口。
+    system.companion_skill_id, system.managed_mcp_skill_id = None, skill.id
+    system.allowed_bot_ids = []
+    ids = sorted(str(grant.bot_id) for grant in grants)
+    for bot in bots:
+        bot.version += 1
+    await audit(
+        session,
+        request,
+        user,
+        "system.detach_mcp",
+        "system",
+        key,
+        {
+            "granted_bot_ids": [ids, []],
+            "mcp_skill_id": [None, str(skill.id)],
+            "companion_skill_id": [str(skill.id), None],
+            "allowed_bot_ids": [None, []],
+        },
+    )
+    await persist(session, commit=True)
+    return {
+        "code": 0,
+        "data": {"migrated": len(ids), "bot_ids": ids, "missing_guides": missing_guides},
+    }
 
 
 @router.delete("/systems/{key}")

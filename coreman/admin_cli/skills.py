@@ -452,6 +452,9 @@ def register_more(ops: Any) -> None:
     p.add_argument("--install-type", choices=("git", "mcp"), help="安装方式，默认 git")
     p.add_argument("--mcp-config-file", metavar="文件", help="MCP 服务配置（JSON）")
     p.add_argument("--mcp-oauth", type=on_off, metavar="on|off", help="远程 MCP 由节点 OAuth 授权")
+    p.add_argument("--mcp-sso-url", help="按发言者 SSO 委托的 MCP HTTPS 地址")
+    p.add_argument("--mcp-audience", help="SSO 委托令牌受众")
+    p.add_argument("--mcp-git-guide", action="store_true", help="同时安装同名 Git 用法说明")
     p.add_argument("--security-prompt-file", metavar="文件", help="内部技能的安全约束模板")
     p.add_argument("--enable", action="store_true", help="新建后直接启用")
     p = leaf(ops, "source-add", "新建技能来源", source_add)
@@ -505,6 +508,15 @@ async def create_skill(c: AdminClient, args: argparse.Namespace) -> int:
             },
         ),
     }
+    if args.mcp_sso_url or args.mcp_audience or args.mcp_git_guide:
+        if not args.mcp_sso_url or not args.mcp_audience:
+            raise CliError("SSO 委托需要同时填写 --mcp-sso-url 和 --mcp-audience")
+        body.setdefault("install_type", "mcp")
+        body["mcp_sso"] = {
+            "url": args.mcp_sso_url,
+            "audience": args.mcp_audience,
+            "git_guide": args.mcp_git_guide,
+        }
     if args.mcp_config_file is not None:
         try:
             body["mcp_config"] = json.loads(read_text(args.mcp_config_file))

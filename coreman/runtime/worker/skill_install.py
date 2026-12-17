@@ -292,7 +292,7 @@ class SkillInstallHandler:
                 "install_type": skill.install_type,
                 "skill_name": skill.name,
             }
-            if skill.install_type == "mcp":
+            if skill.install_type == "mcp" and not skill.mcp_sso:
                 if not skill.mcp_config_enc:
                     raise ValueError("installation_mcp_missing")
                 if skill.mcp_oauth:
@@ -304,7 +304,8 @@ class SkillInstallHandler:
                     payload["mcp_config"] = json.loads(
                         ctx.cipher.decrypt(skill.mcp_config_enc, installs.MCP_AAD)
                     )
-            else:
+            elif not skill.mcp_sso or skill.mcp_sso["git_guide"]:
+                payload["install_type"] = "git"
                 url = skill.external_repo_url or source.git_url
                 if not url:
                     raise ValueError("installation_source_missing")
@@ -321,10 +322,14 @@ class SkillInstallHandler:
                     )
                     if source.git_username:
                         payload["git_username"] = source.git_username
-            needs_code = row.installed_at is None or inputs["reinstall_code"]
+            needs_code = (
+                row.installed_at is None or inputs["reinstall_code"] or row.mcp_sso != skill.mcp_sso
+            )
+            # 委托 MCP 只在对话时挂载。节点只需安装可选的 Git 说明。
+            install_on_node = not skill.mcp_sso or skill.mcp_sso["git_guide"]
             relay_version = relay.version
             await session.commit()
-        if needs_code:
+        if needs_code and install_on_node:
             progress["remote"] = True
             await call_agent(relay, ctx.cipher, "install-skill", payload)
         async with ctx.session_factory() as session:
@@ -332,6 +337,7 @@ class SkillInstallHandler:
             if relay.version != relay_version or current_values != values:
                 raise ValueError("installation_configuration_changed_during_execution")
             row.status, row.install_task_id, row.error_message = "installed", None, None
+            row.mcp_sso = skill.mcp_sso
             row.install_failures = 0
             if needs_code:
                 row.version, row.installed_at = skill.version, utcnow()

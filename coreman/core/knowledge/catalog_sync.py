@@ -231,6 +231,11 @@ async def sync_catalog(
             )
             session.add(skill)
             created += 1
+        elif skill.mcp_sso:
+            # 仓库只提供配套说明，不能覆盖管理员指定的令牌接收地址或改回 OAuth。
+            if skill.mcp_sso["git_guide"] and skill.version != entry["version"]:
+                skill.version = entry["version"]
+                updated += 1
         elif (
             skill.description != entry["description"]
             or skill.version != entry["version"]

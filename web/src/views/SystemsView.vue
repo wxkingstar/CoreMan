@@ -46,7 +46,7 @@ const form = reactive(empty())
 const deliveryHints = { env: 'infra.tokenDeliveryEnvHint', proxy: 'infra.tokenDeliveryProxyHint', mcp: 'infra.tokenDeliveryMcpHint' } as const
 // 配套技能要能在授权时直接装上：已启用、免审批、没有必填参数（后端同样校验）
 const skillOptions = ref<Skill[]>([])
-const companionOptions = computed(() => skillOptions.value.filter(s => s.id === form.companion_skill_id || (s.enabled && s.security_level === 'public' && !Object.values(s.user_env_vars ?? {}).some(v => v.required))))
+const companionOptions = computed(() => skillOptions.value.filter(s => s.id === form.companion_skill_id || (!s.mcp_sso && s.enabled && s.security_level === 'public' && !Object.values(s.user_env_vars ?? {}).some(v => v.required))))
 function fail(e: unknown) { ElMessage.error(errorMessage(e)) }
 // 接入规范随管理台作为公开静态文件发布，管理员可以直接把链接交给新接入的业务系统
 const CONTRACT_PATH = '/integration/business-system-openapi-contract.md'

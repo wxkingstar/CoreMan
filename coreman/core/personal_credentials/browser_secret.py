@@ -30,7 +30,7 @@ import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.auth.system_access import granted_systems
+from coreman.core.auth.system_access import managed_mcps
 from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import BusinessSystem, User
 from coreman.core.systems_catalog import service as catalog
@@ -104,7 +104,7 @@ async def endpoints(
     票据属于哪个系统由调用方逐个查看后认定。"""
     usable = [
         row
-        for row in await granted_systems(session, bot_id)
+        for row in await managed_mcps(session, bot_id)
         if _configured(row) and (system_key is None or row.key == system_key)
     ]
     if not usable:

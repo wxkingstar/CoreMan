@@ -208,6 +208,43 @@ async def test_internal_skill_install_goes_through_approval(cli, db_session):
     assert row is not None and row.status != "uninstalled"
 
 
+async def test_create_delegated_mcp_skill(cli, db_session, monkeypatch):
+    from coreman.core.config import reset_settings_cache
+
+    monkeypatch.setenv(
+        "BUSINESS_TOKEN_PROVIDERS",
+        json.dumps(
+            {
+                "sso": {
+                    "token_url": "https://sso.example/token",
+                    "client_id": "t",
+                    "client_secret": "t",
+                }
+            }
+        ),
+    )
+    reset_settings_cache()
+    db_session.add(SkillSource(key="tools", label="Tools"))
+    await add_user(db_session, "ops", "platform_admin")
+    code, _, err = await cli(
+        "skills",
+        "create",
+        "lookup",
+        "--source",
+        "tools",
+        "--mcp-sso-url",
+        "https://mcp.example/mcp",
+        "--mcp-audience",
+        "mcp",
+        "--as",
+        "ops",
+    )
+    assert code == 0, err
+    skill = await db_session.scalar(select(Skill))
+    assert skill.install_type == "mcp" and skill.mcp_sso["audience"] == "mcp"
+    assert not skill.mcp_oauth and not skill.mcp_config_enc
+
+
 async def test_skill_catalog_and_preset_keep_unchanged_secrets(cli, db_session):
     _, _, cipher = await seed_bot(db_session)
     source = SkillSource(key="tools", label="Tools", git_url="https://github.com/example/s.git")

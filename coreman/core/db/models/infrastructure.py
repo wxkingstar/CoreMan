@@ -69,6 +69,10 @@ class BusinessSystem(TimestampMixin, Base):
     browser_secrets_url: Mapped[str | None] = mapped_column(Text)
     # 这些接口要求的服务密钥（请求头 X-Redeem-Key），用平台密钥加密；接口只写不读。
     browser_secrets_key_enc: Mapped[str | None] = mapped_column(Text)
+    # 只供浏览器取密和个人助理的受管工具核对安装。不会授权系统或联动安装。
+    managed_mcp_skill_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("skills.id", ondelete="SET NULL")
+    )
     # 授权给机器人时自动安装的技能，一般是这个系统的用法说明。
     companion_skill_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("skills.id", ondelete="SET NULL")

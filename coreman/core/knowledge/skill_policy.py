@@ -8,6 +8,9 @@ import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from coreman.core.auth.token_providers import RESERVED_SYSTEM_KEYS
 from coreman.core.bots.env_policy import is_blocked_env_key
 from coreman.core.db.models import Skill
 from coreman.core.prompting.env_vars import is_reserved_key
@@ -15,6 +18,41 @@ from coreman.core.relay.safe_transport import validate_host
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$")
 ENV_KEY = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+
+
+class McpSso(BaseModel):
+    """由管理台配置的远程 MCP。签发方固定为部署配置中的 sso。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    url: str = Field(max_length=2048)
+    audience: str = Field(min_length=1, max_length=2048)
+    git_guide: bool = False
+
+    @field_validator("url")
+    @classmethod
+    def endpoint(cls, value: str) -> str:
+        url = urlsplit(value)
+        if (
+            url.scheme != "https"
+            or not url.hostname
+            or url.username is not None
+            or url.query
+            or url.fragment
+            or "\\" in value
+            or any(c.isspace() or not c.isprintable() for c in value)
+        ):
+            raise ValueError("SSO MCP 需要不带凭据、查询参数和片段的 HTTPS 地址")
+        _ = url.port
+        validate_host(url.hostname)
+        return value
+
+    @field_validator("audience")
+    @classmethod
+    def valid_audience(cls, value: str) -> str:
+        if value.lower() in RESERVED_SYSTEM_KEYS or any(c.isspace() for c in value):
+            raise ValueError("令牌受众不能是平台保留标识或含空白字符")
+        return value
 
 
 def name(value: str) -> str:

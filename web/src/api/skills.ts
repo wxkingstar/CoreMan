@@ -2,6 +2,7 @@ import { call, http } from './client'
 
 export interface Source { has_access_token?: boolean; id: string; key: string; label: string; git_url: string | null; git_username?: string | null; categories: Record<string, string>; sort_order: number; version: number }
 export interface SkillInput {
+  mcp_sso?: { url: string; audience: string; git_guide: boolean } | null
   name: string; source_id: string; description: string; category: string | null; security_level: 'public' | 'internal'; version: string | null
   env_groups: string[]; selectable_env_groups: Record<string, string>; data_sources: Record<string, string> | null
   default_data_source: string | null; doris_enabled_groups: string[]; user_env_vars: Record<string, { label: string; placeholder: string; required: boolean }>
@@ -9,7 +10,7 @@ export interface SkillInput {
 }
 export interface Skill extends SkillInput { id: string; revision: number; has_mcp_config: boolean; is_global?: boolean }
 export interface Preset { group_key: string; label: string; vars: Record<string, string>; tags: string[]; version: number }
-export interface Installed { skill_id: string; name: string; status: string; revision: number; version: string | null; selected_env_groups: string[]; user_env_vars: Record<string, string>; security_prompt: string | null; error_message: string | null; mcp_oauth: boolean; mcp_authorized: boolean; mcp_authorized_at: string | null; mcp_authorized_by: string | null; mcp_pooled?: boolean; installed_by_system?: string | null; is_global?: boolean; installed_globally?: boolean }
+export interface Installed { skill_id: string; name: string; status: string; revision: number; version: string | null; selected_env_groups: string[]; user_env_vars: Record<string, string>; security_prompt: string | null; error_message: string | null; mcp_oauth: boolean; mcp_authorized: boolean; mcp_authorized_at: string | null; mcp_authorized_by: string | null; mcp_sso?: boolean; mcp_pooled?: boolean; installed_by_system?: string | null; is_global?: boolean; installed_globally?: boolean }
 export interface McpLogin { session_id: string; authorization_url: string; expires_in: number }
 export interface McpPoolAccount { id: string; label: string; enabled: boolean; status: 'active' | 'invalid'; cooling_until: string | null; usage_today: number; last_used_at: string | null; last_error: string | null; authorized_by: string | null; authorized_at: string }
 export interface McpPool { enabled: boolean; poolable: boolean; accounts: McpPoolAccount[] }

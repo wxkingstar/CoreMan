@@ -188,7 +188,7 @@ async def active(
     session: AsyncSession, bot_id: uuid.UUID, *, unattended: bool
 ) -> list[tuple[AssistantRelease, str]]:
     """只取当前仍然有效的发布，系统 MCP 还须已对这位助理授权。"""
-    from coreman.core.auth.system_access import granted_systems
+    from coreman.core.auth.system_access import managed_mcps
 
     rows = (
         await session.execute(
@@ -203,7 +203,7 @@ async def active(
         )
     ).all()
     systems = (
-        {s.key: s for s in await granted_systems(session, bot_id)}
+        {s.key: s for s in await managed_mcps(session, bot_id)}
         if any(r[0].system_key for r in rows)
         else {}
     )

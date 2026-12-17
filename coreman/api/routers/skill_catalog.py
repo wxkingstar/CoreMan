@@ -23,6 +23,7 @@ from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.secrets import decrypt_json, encrypt_json, mask_dict, merge_secret_dict
 from coreman.core.db.models import (
     BotSkill,
+    BusinessSystem,
     EnvPreset,
     GlobalSkill,
     Skill,
@@ -116,6 +117,7 @@ class SkillIn(BaseModel):
     mcp_config: dict[str, Any] | None = None
     # 缺省（旧页面、管理命令）保留原值；只有明确传入才改。
     mcp_oauth: bool | None = None
+    mcp_sso: policy.McpSso | None = None
     security_prompt_template: str | None = Field(default=None, max_length=16000)
     enabled: bool = False
 
@@ -217,7 +219,7 @@ def skill_out(row: Skill, *, is_global: bool = False) -> dict[str, Any]:
     return {
         "id": row.id,
         "revision": row.revision,
-        "has_mcp_config": bool(row.mcp_config_enc),
+        "has_mcp_config": bool(row.mcp_config_enc or row.mcp_sso),
         "is_global": is_global,
         **{key: getattr(row, key) for key in names if key != "mcp_config"},
     }
@@ -374,9 +376,26 @@ async def apply_skill(session: AsyncSession, row: Skill, body: SkillIn, request:
     source = await session.get(SkillSource, body.source_id)
     if source is None:
         raise ApiError(422, 422, "技能来源不存在")
-    if body.install_type == "git" and not (body.external_repo_url or source.git_url):
+    if "mcp_sso" not in body.model_fields_set and row.mcp_sso and body.install_type == "mcp":
+        body.mcp_sso = policy.McpSso.model_validate(row.mcp_sso)
+    sso = body.mcp_sso
+    if (body.install_type == "git" or (sso and sso.git_guide)) and not (
+        body.external_repo_url or source.git_url
+    ):
         raise ApiError(422, 422, "技能没有 Git 来源")
-    if body.install_type == "mcp" and body.mcp_config is None and not row.mcp_config_enc:
+    if sso:
+        if body.install_type != "mcp" or body.mcp_oauth or body.mcp_config is not None:
+            raise ApiError(422, 422, "SSO 委托仅用于 MCP，不能同时配置 OAuth 或静态服务")
+        if row.id and await mcp_pool.pooled(session, row.id):
+            raise ApiError(409, 409, "请先关闭 MCP 账号池")
+        if row.id and await session.scalar(
+            select(BusinessSystem.key).where(BusinessSystem.companion_skill_id == row.id)
+        ):
+            raise ApiError(409, 409, "请先迁移或解除业务系统的配套技能关联")
+        if "sso" not in request.app.state.settings.business_token_providers:
+            raise ApiError(422, 422, "未配置 sso 令牌签发方")
+        row.mcp_config_enc, row.mcp_oauth = None, False
+    elif body.install_type == "mcp" and body.mcp_config is None and not row.mcp_config_enc:
         raise ApiError(422, 422, "MCP 技能需要配置")
     oauth = bool(row.mcp_oauth) if body.mcp_oauth is None else body.mcp_oauth
     if body.install_type == "mcp" and oauth:
@@ -423,7 +442,7 @@ async def create_skill(
         row = Skill()
     else:
         # 恢复不继承删除前的 MCP 密文与标记：和新建一样，由本次提交的配置决定。
-        row.deleted_at, row.mcp_config_enc, row.mcp_oauth = None, None, False
+        row.deleted_at, row.mcp_config_enc, row.mcp_oauth, row.mcp_sso = None, None, False, None
     await apply_skill(session, row, body, request)
     session.add(row)
     await session.flush()

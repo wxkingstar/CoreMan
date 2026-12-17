@@ -111,6 +111,14 @@ async function remove(row: Installed) {
             {{ t(`skill.status.${row.status}`) }}
           </template>
           <el-tag
+            v-if="row.mcp_sso && row.status === 'installed'"
+            class="mcp-state"
+            size="small"
+            type="success"
+          >
+            {{ t('skillEditor.mcpSso') }}
+          </el-tag>
+          <el-tag
             v-if="row.mcp_oauth && row.status === 'installed'"
             class="mcp-state"
             size="small"
