@@ -572,7 +572,11 @@ async def set_item_bots(
             select(CredentialBinding.bot_id).where(CredentialBinding.credential_id == row.id)
         )
     )
-    allowed = {b.id for b in await service.bindable_bots(session, actor.id)}
+    allowed = {
+        b.id
+        for b in await service.bindable_bots(session, actor.id)
+        if not policy.SKILL_BINDING.match(row.env_key) or b.kind == "assistant"
+    }
     if wanted - have - allowed:
         raise ApiError(403, 403, "只能绑定你可以使用的 AI 员工")
     added, removed = await store.set_bots(session, row, wanted)

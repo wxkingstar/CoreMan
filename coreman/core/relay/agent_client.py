@@ -154,7 +154,7 @@ async def call_agent(
         async with make_http(relay) as client:
             async with client.stream(
                 "POST",
-                "/",
+                "/assistant-skill-run" if operation == "assistant-skill-run" else "/",
                 json={**(payload or {}), "type": operation},
                 timeout=timeout,
                 extensions={SANDBOX_EXTENSION: True}

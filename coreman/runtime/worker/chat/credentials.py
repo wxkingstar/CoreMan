@@ -181,13 +181,11 @@ async def _apply(
     if user is None or user.status != "active" or user.source == "bootstrap":
         ctx.turn_notes.append(UNAVAILABLE)
         return extra, env, _NONE
-    found = await store.injected(
-        session, ctx.cipher, bot_id=bot.id, user_id=user_id, assistant_turn=bot.kind == "assistant"
-    )
+    found = await store.injected(session, ctx.cipher, bot_id=bot.id, user_id=user_id)
     env.update(found.env)
     # 一次性交付压过同名的个人凭证：用户这一次给的就是这一次要用的。
     once = (
-        store.handed_off(ctx.cipher, handoff, assistant_turn=bot.kind == "assistant")
+        store.handed_off(ctx.cipher, handoff)
         if handoff is not None
         else store.Injected({}, _NONE, ())
     )
@@ -305,13 +303,7 @@ async def stored_only(
     user_id = intake.speaker.user_id
     if intake.bot.platform not in service.PLATFORMS or user_id is None:
         return extra, env, _NONE
-    found = await store.injected(
-        session,
-        ctx.cipher,
-        bot_id=intake.bot.id,
-        user_id=user_id,
-        assistant_turn=intake.bot.kind == "assistant",
-    )
+    found = await store.injected(session, ctx.cipher, bot_id=intake.bot.id, user_id=user_id)
     env.update(found.env)
     ctx.turn_notes.append(stored_status(found.names))
     ctx.personal_credentials_injected = bool(found.env)

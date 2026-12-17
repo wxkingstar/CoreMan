@@ -281,8 +281,9 @@ async def prepare(
                 scope.setdefault("managed", {})[name] = rid
                 detail = name + "：" + "、".join(config["entrypoints"])
                 if config["bindings"]:
-                    detail += "；个人凭证用安全表单按绑定名保存（不进入本轮环境）：" + "、".join(
-                        config["bindings"].values()
+                    detail += (
+                        "；个人凭证用安全表单按绑定名保存（save=true，不进入本轮环境）："
+                        + "、".join(config["bindings"].values())
                     )
                 managed.append(detail)
             scope["skills"].append(rid)

@@ -6,6 +6,7 @@ import base64
 import gzip
 import hashlib
 import io
+import json
 import re
 import tarfile
 import uuid
@@ -167,56 +168,22 @@ async def available(session: AsyncSession, bot: Bot, arguments: dict[str, Any]) 
 async def execute(
     session: AsyncSession, cipher: Cipher, bot: Bot, arguments: dict[str, Any]
 ) -> dict[str, Any]:
-    from coreman.core.assistants import extensions
-
     failed = {"error": "skill_unavailable_or_changed"}
     target = await _target(session, bot, arguments)
     if not target or not bot.owner_id:
         return failed
     row, relay = target
-    config = row.skill_config
-    archive = await session.scalar(
-        select(AssistantRelease.archive).where(
-            AssistantRelease.id == row.id, AssistantRelease.published
-        )
-    )
-    if not archive or not config or not row.skill_id:
-        return failed
-    skill = await session.get(Skill, row.skill_id)
-    if not skill:
-        return failed
     try:
-        package = cipher.decrypt_bytes(archive, extensions.aad(row.id))
-        if hashlib.sha256(package).hexdigest() != row.digest:
-            return failed
-        values = await shared(session, cipher, config)
-        aliases = config["bindings"]
-        if aliases:
-            saved = await store.injected(
-                session, cipher, bot_id=bot.id, user_id=bot.owner_id, keys=list(aliases.values())
-            )
-            inputs = {key: saved.env[alias] for key, alias in aliases.items() if alias in saved.env}
-            try:
-                values.update(skill_policy.user_inputs(skill, inputs))
-            except ValueError:
-                return {"error": "skill_credential_missing"}
-        check_env(values)
+        values = await _environment(session, cipher, bot, row)
+        # 排队期间只交接引用。节点实际领取时复查授权、配置和凭证绑定。
+        scope = {
+            "bot_id": str(bot.id),
+            "owner_id": str(bot.owner_id),
+            "arguments": arguments,
+            "fingerprint": _fingerprint(values),
+        }
         await session.commit()
-        result = await call_agent(
-            relay,
-            cipher,
-            "assistant-skill-run",
-            {
-                "release_id": str(row.id),
-                "name": skill.name,
-                "sha256": row.digest,
-                "archive": base64.b64encode(package).decode("ascii"),
-                "entrypoint": arguments["entrypoint"],
-                "args": arguments["args"],
-                "domains": arguments["domains"],
-                "env": values,
-            },
-        )
+        result = await call_agent(relay, cipher, "assistant-skill-run", scope)
     except (ValueError, AgentError):
         return failed
     output = result.get("output")
@@ -227,3 +194,70 @@ async def execute(
     ):
         return {"error": "skill_execution_failed"}
     return {"ok": True, "output": output}
+
+
+def _fingerprint(values: dict[str, str]) -> str:
+    return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+
+
+async def _environment(
+    session: AsyncSession, cipher: Cipher, bot: Bot, row: AssistantRelease
+) -> dict[str, str]:
+    config = row.skill_config
+    if not config or not row.skill_id or not bot.owner_id:
+        raise ValueError
+    skill = await session.get(Skill, row.skill_id)
+    if not skill:
+        raise ValueError
+    values = await shared(session, cipher, config)
+    aliases = config["bindings"]
+    if aliases:
+        saved = await store.injected(
+            session, cipher, bot_id=bot.id, user_id=bot.owner_id, keys=list(aliases.values())
+        )
+        inputs = {key: saved.env[alias] for key, alias in aliases.items() if alias in saved.env}
+        values.update(skill_policy.user_inputs(skill, inputs))
+    check_env(values)
+    return values
+
+
+async def claim(
+    session: AsyncSession, cipher: Cipher, node_id: uuid.UUID, provider: str, scope: dict[str, Any]
+) -> dict[str, Any] | None:
+    from coreman.core.assistants import extensions
+
+    bot = await session.get(Bot, uuid.UUID(scope["bot_id"]))
+    if not bot or str(bot.owner_id) != scope["owner_id"]:
+        return None
+    arguments = scope["arguments"]
+    target = await _target(session, bot, arguments)
+    if not target:
+        return None
+    row, relay = target
+    if relay.runtime_node_id != node_id or relay.model_provider != provider:
+        return None
+    archive = await session.scalar(
+        select(AssistantRelease.archive).where(
+            AssistantRelease.id == row.id, AssistantRelease.published
+        )
+    )
+    if not archive:
+        return None
+    values = await _environment(session, cipher, bot, row)
+    package = cipher.decrypt_bytes(archive, extensions.aad(row.id))
+    if (
+        _fingerprint(values) != scope["fingerprint"]
+        or hashlib.sha256(package).hexdigest() != row.digest
+    ):
+        return None
+    return {
+        "type": "assistant-skill-run",
+        "release_id": str(row.id),
+        "name": arguments["skill"],
+        "sha256": row.digest,
+        "archive": base64.b64encode(package).decode("ascii"),
+        "entrypoint": arguments["entrypoint"],
+        "args": arguments["args"],
+        "domains": arguments["domains"],
+        "env": values,
+    }

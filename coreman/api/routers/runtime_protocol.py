@@ -827,6 +827,30 @@ async def _dispatch(
     commands: list[dict[str, Any]],
 ) -> None:
     payload = json.loads(request.app.state.cipher.decrypt(row.request_enc, envelope_aad(row.id)))
+    if row.sandbox and payload["path"] == "/assistant-skill-run":
+        from coreman.core.assistants import managed_skills
+
+        try:
+            async with session.begin_nested():
+                command = await managed_skills.claim(
+                    session,
+                    request.app.state.cipher,
+                    node_id,
+                    row.provider,
+                    json.loads(base64.b64decode(payload["body"])),
+                )
+        except Exception as exc:
+            log.warning("assistant_skill_claim_failed", error_type=type(exc).__name__)
+            command = None
+        if command is None:
+            row.status, row.error, row.request_enc = "failed", "execution_failed", ""
+            await notify_call(session, row.id, node_id)
+            return
+        payload = {
+            "method": "POST",
+            "path": "/",
+            "body": base64.b64encode(json.dumps(command, ensure_ascii=False).encode()).decode(),
+        }
     row.status, row.request_enc = "running", ""
     commands.append({"id": str(row.id), "provider": row.provider, **payload})
     await notify_call(session, row.id, node_id)

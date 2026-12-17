@@ -1,15 +1,18 @@
 """管理员发布、本人绑定和独立沙箱交接。"""
 
+import base64
 import hashlib
 import io
 import json
 import secrets
 import tarfile
 import uuid
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 
+from coreman.api.routers import runtime_protocol
 from coreman.core.assistants import extensions, managed_skills
 from coreman.core.bots.secrets import encrypt_json
 from coreman.core.db.models import (
@@ -17,12 +20,14 @@ from coreman.core.db.models import (
     AssistantTranscript,
     EnvPreset,
     RelayServer,
+    RuntimeCall,
     RuntimeNode,
     Skill,
     SkillSource,
 )
 from coreman.core.knowledge import installation
 from coreman.core.personal_credentials import policy, service, store
+from coreman.core.runtime_nodes.transport import envelope_aad
 from coreman.core.timeutils import utcnow
 from tests.api.conftest import login_as
 from tests.api.test_assistant_admin import _assistant
@@ -206,9 +211,7 @@ async def test_managed_release(client, app, db_session, monkeypatch):
             base_url="https://example.org",
         )
 
-    assert not (
-        await store.injected(session, cipher, bot_id=bot.id, user_id=admin.id, assistant_turn=True)
-    ).env
+    assert not (await store.injected(session, cipher, bot_id=bot.id, user_id=admin.id)).env
     for extra in (
         {"domains": ["other.example.com"]},
         {"entrypoint": "tools/other.py"},
@@ -218,7 +221,37 @@ async def test_managed_release(client, app, db_session, monkeypatch):
     assert (await managed_skills.execute(session, cipher, bot, ask))["output"] == "done"
     args = fake.await_args.args
     assert args[2] == "assistant-skill-run"
-    assert set(args[3]["env"]) == {"API_KEY", "DB_KEY", "USER_KEY"}
+    scope = args[3]
+    assert "env" not in scope and hidden not in json.dumps(scope)
+    assert not await managed_skills.claim(session, cipher, uuid.uuid4(), "claude", scope)
+
+    async def claim_queued():
+        call_id = uuid.uuid4()
+        envelope = {
+            "path": "/assistant-skill-run",
+            "method": "POST",
+            "body": base64.b64encode(json.dumps(scope).encode()).decode(),
+        }
+        queued = RuntimeCall(
+            id=call_id,
+            provider="claude",
+            sandbox=True,
+            request_enc=cipher.encrypt(json.dumps(envelope), envelope_aad(call_id)),
+        )
+        commands = []
+        await runtime_protocol._dispatch(
+            session, SimpleNamespace(app=app), node.id, queued, commands
+        )
+        assert queued.request_enc == ""
+        if not commands:
+            assert queued.status == "failed"
+            return None
+        [message] = commands
+        assert message["path"] == "/"
+        return json.loads(base64.b64decode(message["body"]))
+
+    command = await claim_queued()
+    assert set(command["env"]) == {"API_KEY", "DB_KEY", "USER_KEY"}
     fake.return_value = {"ok": True, "output": hidden}
     assert "error" in await managed_skills.execute(session, cipher, bot, ask)
     relay.assistant_pool = False
@@ -228,7 +261,6 @@ async def test_managed_release(client, app, db_session, monkeypatch):
     await session.commit()
     assert await managed_skills.available(session, bot, ask)
     assert (await client.delete(publish)).status_code == 200
+    assert await claim_queued() is None
     assert not await managed_skills.available(session, bot, ask)
-    assert not (
-        await store.injected(session, cipher, bot_id=bot.id, user_id=admin.id, assistant_turn=True)
-    ).env
+    assert not (await store.injected(session, cipher, bot_id=bot.id, user_id=admin.id)).env

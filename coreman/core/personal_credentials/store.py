@@ -13,7 +13,7 @@ from datetime import timedelta
 from typing import Any
 
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import exists, select, text, true, update
+from sqlalchemy import exists, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.crypto import Cipher, DecryptError
@@ -180,7 +180,6 @@ async def injected(
     bot_id: uuid.UUID,
     user_id: uuid.UUID,
     keys: list[str] | None = None,
-    assistant_turn: bool = False,
 ) -> Injected:
     rows = (
         await session.execute(
@@ -191,11 +190,10 @@ async def injected(
                 CredentialBinding.user_id == user_id,
                 PersonalCredential.user_id == user_id,
             )
-            .where(CredentialBinding.env_key.in_(keys) if keys is not None else true())
             .where(
-                ~CredentialBinding.env_key.regexp_match(SKILL_BINDING.pattern)
-                if assistant_turn
-                else true()
+                CredentialBinding.env_key.in_(keys)
+                if keys is not None
+                else ~CredentialBinding.env_key.regexp_match(SKILL_BINDING.pattern)
             )
             .order_by(CredentialBinding.env_key)
             # expire_on_commit=False：同一会话里 Core UPDATE 改过的 last_used_at 不会回填到
@@ -231,7 +229,7 @@ async def injected(
     return Injected(env, frozenset(secrets), tuple(env))
 
 
-def handed_off(cipher: Cipher, row: CredentialRequest, *, assistant_turn: bool = False) -> Injected:
+def handed_off(cipher: Cipher, row: CredentialRequest) -> Injected:
     """一次性交付的值，只在它的续接轮开轮时解密。已擦掉或读不出来时为空。"""
     if row.save or not row.handoff_enc:
         return Injected({}, frozenset(), ())
@@ -244,9 +242,7 @@ def handed_off(cipher: Cipher, row: CredentialRequest, *, assistant_turn: bool =
     env = {
         key: value
         for key, value in sorted(values.items())
-        if isinstance(value, str)
-        and not key_problem(key)
-        and not (assistant_turn and SKILL_BINDING.match(key))
+        if isinstance(value, str) and not key_problem(key) and not SKILL_BINDING.match(key)
     }
     secrets = frozenset(
         value for key, value in env.items() if key in secret_keys and len(value) >= MIN_REDACT

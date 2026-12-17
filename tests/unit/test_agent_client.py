@@ -44,6 +44,16 @@ async def test_agent_requests_reach_node_without_token_and_cannot_override_opera
     assert len(seen) == 1
 
 
+async def test_managed_skill_uses_sandbox_queue(monkeypatch):
+    def handler(req):
+        assert req.url.path == "/assistant-skill-run"
+        assert req.extensions[agent_client.SANDBOX_EXTENSION] is True
+        return httpx.Response(200, json={"success": True})
+
+    _fake_http(monkeypatch, handler)
+    await agent_client.call_agent(_relay(), None, "assistant-skill-run")
+
+
 async def test_standalone_relay_is_rejected_before_any_request(monkeypatch):
     _fake_http(monkeypatch, lambda req: pytest.fail("must not send"))
     relay = RelayServer(model_provider="claude", is_active=True)
