@@ -1,10 +1,41 @@
 /* 「我的助理」各分区共用的版式：分组卡片、两行式条目、摘要胶囊。 */
-.ma-overview { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 0 0 20px; }
-.ma-stat { border: 1px solid var(--cm-border); border-radius: 10px; background: var(--cm-surface); padding: 12px 14px; min-width: 0; }
-.ma-stat dt { color: var(--el-text-color-secondary); font-size: 12px; line-height: 18px; margin-bottom: 6px; }
-.ma-stat dd { margin: 0; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; font-size: 14px; line-height: 22px; min-width: 0; overflow-wrap: anywhere; }
-.ma-stat .ma-sub { flex-basis: 100%; font-size: 12px; line-height: 18px; color: var(--el-text-color-secondary); }
+.ma-overview { display: flex; flex-wrap: wrap; container-type: inline-size; gap: 12px; margin: 0 0 20px; }
+.ma-stat {
+  flex: 1 1 180px;
+  min-width: 0;
+  position: relative;
+  container-type: inline-size;
+  padding: 14px 16px;
+  border: 1px solid var(--cm-border);
+  border-radius: 12px;
+  background: var(--cm-surface);
+}
+.ma-stat dt, .ma-stat dd { padding-right: min(33cqi, 100px); }
+.ma-stat dt { color: var(--el-text-color-secondary); font-size: 13px; font-weight: 500; line-height: 20px; margin-bottom: 8px; }
+.ma-stat dt img { position: absolute; right: 10px; top: 50%; transform: translateY(-50%); width: min(34cqi, 100px); pointer-events: none; }
+.ma-stat dd { margin: 0; display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; line-height: 24px; min-width: 0; overflow-wrap: anywhere; }
+.ma-stat .ma-sub { flex-basis: 100%; font-size: 12px; font-weight: 400; line-height: 18px; color: var(--el-text-color-secondary); text-wrap: pretty; }
 .ma-stat .el-progress { flex-basis: 100%; }
+/* 主动模式有五张卡，冷启动期间有六张。换行时避免最后一张独占桌面整行。 */
+@container (756px <= width < 948px) {
+  .ma-overview:has(> :nth-child(5)) .ma-stat { flex-basis: calc(100% / 3 - 8px); }
+}
+@container (948px <= width < 1140px) {
+  .ma-overview:has(> :nth-child(6)) .ma-stat { flex-basis: calc(100% / 3 - 8px); }
+}
+@container (width < 756px) {
+  .ma-stat { flex-basis: max(140px, calc(50% - 6px)); padding-inline: 12px; }
+}
+@container (156px < width <= 224px) {
+  .ma-stat dt, .ma-stat dd { --art-space: min(31cqi, 66px); padding-right: var(--art-space); }
+  .ma-stat dt img { top: 10px; transform: none; width: min(32cqi, 66px); }
+  .ma-stat .ma-sub, .ma-stat .el-progress { margin-right: calc(-1 * var(--art-space)); flex-basis: calc(100% + var(--art-space)); }
+}
+@container (max-width: 156px) {
+  .ma-stat dt { padding-right: 42px; }
+  .ma-stat dt img { top: 5px; transform: none; width: 42px; }
+  .ma-stat dd { padding-right: 0; }
+}
 .ma-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--el-color-info-light-3); }
 .ma-dot.is-on { background: var(--el-color-success); }
 
@@ -62,7 +93,6 @@
 .ma-block__label { font-size: 12px; color: var(--el-text-color-secondary); margin-bottom: 2px; }
 
 @media (max-width: 767px) {
-  .ma-overview { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ma-row__main { flex-wrap: wrap; }
   .ma-actions { flex-basis: 100%; justify-content: flex-end; }
 }
