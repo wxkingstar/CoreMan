@@ -59,6 +59,26 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   wrapper.unmount()
 })
 
+it('excludes private runtimes before grouping accounts and shows 7 days before 5 hours', async () => {
+  vi.mocked(runtimeNodes.list).mockResolvedValue([
+    { ...node('private', true, 0, 4, [backend('hidden', 'claude', 100, 90), backend('shared', 'codex', 98, 95)]), visibility: 'private' },
+    { ...node('public', true, 0, 4, [backend('shared', 'codex', 12, 34)]), visibility: 'all' },
+    { ...node('admins', true, 0, 4, [backend('admin', 'claude', 20, null)]), visibility: 'admins' },
+  ] as never)
+  vi.mocked(statistics.get).mockResolvedValue(usage as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs } })
+  await flushPromises()
+  const panel = wrapper.get('[data-test="home-runtime-quota"]')
+  expect(panel.findAll('.account').map(el => el.text())).toEqual(['admin@example.com', 'shared@example.com'])
+  expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('0')
+  expect(wrapper.get('[data-test="kpi-nodes"] strong').text()).toBe('3')
+  const gpt = panel.findAll('.account-group')[1]
+  expect(gpt.findAll('.head span').slice(0, 2).map(el => el.text())).toEqual(['7天', '5小时'])
+  expect(gpt.findAll('.cell-label').map(el => el.text())).toEqual(['7天', '5小时'])
+  expect(gpt.findAll('.quota-pct').map(el => el.text())).toEqual(['34%', '12%'])
+  wrapper.unmount()
+})
+
 it('counts each account once per provider and shows the quota of each usable seat', async () => {
   const seat = { active: false, login: 'ready', account: 'spare@example.com', quota: { rate_limit_5h_used_pct: 0, rate_limit_7d_used_pct: 80 } }
   vi.mocked(runtimeNodes.list).mockResolvedValue([
@@ -80,7 +100,7 @@ it('counts each account once per provider and shows the quota of each usable sea
   await flushPromises()
   const groups = wrapper.findAll('.account-group')
   expect(groups[0].findAll('.account').map(el => el.text())).toEqual(['spare@example.com', 'SHARED@example.com'])
-  expect(groups[0].findAll('.quota-pct').map(el => el.text())).toEqual(['0%', '80%', '23%'])
+  expect(groups[0].findAll('.quota-pct').map(el => el.text())).toEqual(['80%', '0%', '23%'])
   expect(groups[1].get('.account').text()).toBe('shared@example.com')
   expect(groups[2].text()).toContain(i18n.global.t('home.level.unknown'))
   expect(groups[2].find('.quota-pct').exists()).toBe(false)

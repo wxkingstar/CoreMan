@@ -26,7 +26,7 @@ function accountRow(node: RuntimeNode, backend: RelayOut, seat: SeatState, now: 
   const key = separate ? `${provider}:seat:${node.id}:${seat.id}` : `${provider}:${account.toLowerCase()}`
   const name = separate ? [account, node.name, seat.label].filter(Boolean).join(' · ') : account
   const source = seat.quota !== undefined ? seat.quota : (seat.active ? backend : backend.seat_quotas?.[seat.id])
-  const windows = quotaWindows(source ?? {}, provider, now).map(w =>
+  const windows = quotaWindows(source ?? {}, provider, now).reverse().map(w =>
     ['not_applicable', 'unsupported'].includes(w.state) ? { ...w, pct: null } : w)
   const values = windows.map(w => w.pct).filter(pct => pct !== null)
   const peak = values.length ? Math.max(...values) : null
@@ -39,7 +39,7 @@ function accountRow(node: RuntimeNode, backend: RelayOut, seat: SeatState, now: 
 export function accountRows(nodes: RuntimeNode[], now = Date.now()): AccountRow[] {
   const accounts = new Map<string, AccountRow>()
   for (const node of nodes) {
-    if (!node.is_active || !node.online) continue
+    if (!node.is_active || !node.online || node.visibility === 'private') continue
     for (const backend of node.backends) {
       const provider = backend.model_provider
       const cap = node.capabilities[provider]
