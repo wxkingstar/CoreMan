@@ -6,7 +6,7 @@ import RuntimeQuotaPanel from '@/components/home/RuntimeQuotaPanel.vue'
 import UsageTrend from '@/components/home/UsageTrend.vue'
 import WorkspaceSpacePanel from '@/components/home/WorkspaceSpacePanel.vue'
 import { accountRows } from '@/components/home/runtimeLevels'
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { runtime } from '@/api/admin'
 import { onboarding, type OnboardingStatus } from '@/api/onboarding'
@@ -15,6 +15,7 @@ import { statistics, type Statistics } from '@/api/statistics'
 import type { RuntimeQueue, RuntimeTask } from '@/api/types'
 import { workspaceFleet, type FleetUsageItem } from '@/api/workspace'
 import { useAuthStore } from '@/stores/auth'
+import { FEEDBACK_MS, useSeatFeedback } from '@/stores/seatFeedback'
 const { t } = useI18n()
 const auth = useAuthStore()
 const role = computed(() => auth.user?.role ?? '')
@@ -49,11 +50,29 @@ async function load() {
   updatedAt.value = new Date().toLocaleTimeString()
   busy.value = false
 }
-const rows = computed(() => nodes.value ? accountRows(nodes.value, now.value) : [])
+const feedback = useSeatFeedback()
+const rows = computed(() => nodes.value ? accountRows(nodes.value, now.value,
+  admin.value || role.value === 'ai_committee' ? feedback.notices : undefined) : [])
+const accounts = computed(() => rows.value.filter(row => !row.pending || row.pending === 'waitingAccount'))
+// 只在等运行时确认时短暂刷新节点。手动刷新或离开首页时丢弃在途结果。
+watch(() => !busy.value && rows.value.some(row => row.pending && row.pending !== 'pendingLogin'), (waiting, _, cleanup) => {
+  if (!waiting) return
+  const until = Date.now() + FEEDBACK_MS
+  let stopped = false
+  let timer = setTimeout(refreshNodes, 10000)
+  cleanup(() => { stopped = true; clearTimeout(timer) })
+  async function refreshNodes() {
+    const next = await runtimeNodes.list().catch(() => null)
+    if (stopped) return
+    if (next) nodes.value = next
+    now.value = Date.now()
+    if (now.value < until) timer = setTimeout(refreshNodes, 10000)
+  }
+})
 const activeNodes = computed(() => (nodes.value ?? []).filter(node => node.is_active))
 const calls = computed(() => activeNodes.value.filter(node => node.online).reduce((s, node) => ({ calls: s.calls + (node.active_calls ?? 0), max: s.max + (node.max_concurrent ?? 0) }), { calls: 0, max: 0 }))
-const pressed = computed(() => rows.value.filter(row => row.level === 'tight' || row.level === 'exhausted').length)
-const exhausted = computed(() => rows.value.filter(row => row.level === 'exhausted').length)
+const pressed = computed(() => accounts.value.filter(row => row.level === 'tight' || row.level === 'exhausted').length)
+const exhausted = computed(() => accounts.value.filter(row => row.level === 'exhausted').length)
 /** 每台节点最近一次量到的磁盘：员工占用记录里带着它所在节点的磁盘读数，relay_name 是「节点名 / 底座」。 */
 const disks = computed(() => {
   const latest: Record<string, { free: number; total: number; at: string }> = {}
@@ -116,7 +135,7 @@ onMounted(load)
         :class="{ alarm: pressed > 0 }"
       >
         <span>{{ t('home.tight') }}</span><strong>{{ nodes ? dash(pressed) : '—' }}</strong>
-        <small>{{ errors.nodes || t('home.tightHint', { n: rows.length, exhausted }) }}</small>
+        <small>{{ errors.nodes || t('home.tightHint', { n: accounts.length, exhausted }) }}</small>
       </el-card>
       <el-card data-test="kpi-cost">
         <span>{{ t('statistics.cost') }}</span><strong>{{ busy ? '—' : usage?.total.cost_usd == null ? t('statistics.unknown') : `$${Math.round(usage.total.cost_usd).toLocaleString()}` }}</strong>

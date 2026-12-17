@@ -384,6 +384,27 @@ async def test_discovery_declares_seat_quota_probe_only_where_quota_exists(
     assert daemon.capabilities["opencode"]["seat_quota_probe_v1"] is False
 
 
+async def test_discovery_keeps_seats_visible_and_does_not_overwrite_a_login(
+    healing_daemon, monkeypatch
+):
+    daemon = healing_daemon
+    await daemon.discover()
+    previous = daemon.capabilities["claude"]["seats"]
+    signed_in = [*previous, {"id": "aaaaaaaaaaaa", "login": "ready", "account": "b@example.com"}]
+    read = daemon.seat_states
+
+    def during_probe(provider, *args):
+        states = read(provider, *args)
+        if provider == "claude":
+            assert daemon.heartbeat_body()[provider].get("seats") == previous
+            daemon.capabilities[provider]["seats"] = signed_in
+        return states
+
+    monkeypatch.setattr(daemon, "seat_states", during_probe)
+    await daemon.discover()
+    assert daemon.heartbeat_body()["claude"]["seats"] == signed_in
+
+
 async def test_antigravity_does_not_declare_seat_quota_probe(healing_daemon, monkeypatch):
     declare_capabilities(healing_daemon, monkeypatch, "antigravity", {})
     await healing_daemon.discover()

@@ -779,8 +779,10 @@ class RuntimeAgent(Agent):
             seats.remove(provider, seats.require(provider, data.get("seat_id")))
             result = {"success": True, "message": "已移除"}
         # 结果带上最新的席位状态，管理台不必等下一次心跳。
-        self.daemon.capabilities[provider]["seats"] = self.daemon.seat_states(provider)
-        return {**result, "seats": self.daemon.capabilities[provider]["seats"]}
+        states = self.daemon.seat_states(provider)
+        with self.daemon.driver_lock:
+            self.daemon.capabilities[provider]["seats"] = states
+        return {**result, "seats": states}
 
     def claude_limits(self, socket_path: Path | None = None) -> dict | None:
         path = socket_path or self.daemon.socket_path(self.provider)
@@ -1458,15 +1460,24 @@ class Daemon:
             process.kill()
             process.wait()
 
-    def seat_states(self, provider: str) -> list[dict]:
+    def seat_states(self, provider: str, cap: dict | None = None) -> list[dict]:
         """各席位的账号与登录状态；当前席位直接用发现时查到的结果。"""
-        cap, active = self.capabilities[provider], self.seats.active(provider)
+        if cap is None:
+            cap = self.capabilities[provider]
+        active = self.seats.active(provider)
         states = []
         for seat_id in self.seats.ids(provider):
             if seat_id == active:
                 status = {"account": cap.get("account", ""), "login": cap.get("login", "unknown")}
+            elif provider == "antigravity" and not self.seats.antigravity_token(seat_id).is_file():
+                # 备用席位只用独立的令牌文件。空席位跑 /usage 会等登录直到超时。
+                status = {"login": "required"}
             else:
-                status = cli_status(provider, self.seats.env(provider, seat_id))
+                env = self.seats.env(provider, seat_id)
+                status = cli_status(provider, env)
+                if provider == "antigravity" and status["login"] == "unknown":
+                    # 额度查询尚未确认登录时也能认出刚授权的邮箱，仍按未确认处理。
+                    status["account"] = antigravity_account(env)
             state = {
                 "id": seat_id,
                 "label": self.seats.label(provider, seat_id),
@@ -1535,6 +1546,7 @@ class Daemon:
 
     async def discover(self) -> None:
         for provider in PROVIDERS:
+            previous_seats = self.capabilities[provider].get("seats")
             metadata_seat = self.seats.active(provider)
             cap = await asyncio.to_thread(cli_status, provider)
             if provider == "claude" and self.seats.claude_token(metadata_seat) is not None:
@@ -1611,13 +1623,16 @@ class Daemon:
             if self.seats.active(provider) != metadata_seat:
                 for key in ("plan_type", "account_verified"):
                     cap.pop(key, None)
-            self.capabilities[provider] = cap
             if cap["installed"]:
                 cap["seat_switch_v1"] = True
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["claude_setup_token_v1"] = provider == "claude"
-                cap["seats"] = await asyncio.to_thread(self.seat_states, provider)
+                cap["seats"] = await asyncio.to_thread(self.seat_states, provider, cap)
+            # 心跳只能看到完整的清单。检查期间有席位操作完成时，保留操作返回的新状态。
+            with self.driver_lock:
+                if self.capabilities[provider].get("seats") is previous_seats:
+                    self.capabilities[provider] = cap
 
     def mirror_enabled(self, provider: str) -> bool:
         """本节点在这个后端上参与会话状态镜像：能力位与每个请求都按它判断。"""
