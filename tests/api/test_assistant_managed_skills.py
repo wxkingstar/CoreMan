@@ -192,7 +192,9 @@ async def test_managed_release(client, app, db_session, monkeypatch):
         return cred
 
     await bind(other, alias)
-    assert "error" in await managed_skills.execute(session, cipher, bot, ask)
+    assert await managed_skills.execute(session, cipher, bot, ask) == {
+        "error": "skill_credential_missing"
+    }
     fake.assert_not_awaited()
     cred = await bind(admin, alias)
     with pytest.raises(policy.CredentialError):

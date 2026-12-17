@@ -184,6 +184,8 @@ async def execute(
         }
         await session.commit()
         result = await call_agent(relay, cipher, "assistant-skill-run", scope)
+    except policy.CredentialError:
+        return {"error": "skill_credential_missing"}
     except (ValueError, AgentError):
         return failed
     output = result.get("output")
@@ -216,7 +218,12 @@ async def _environment(
             session, cipher, bot_id=bot.id, user_id=bot.owner_id, keys=list(aliases.values())
         )
         inputs = {key: saved.env[alias] for key, alias in aliases.items() if alias in saved.env}
-        values.update(skill_policy.user_inputs(skill, inputs))
+        try:
+            values.update(skill_policy.user_inputs(skill, inputs))
+        except ValueError:
+            raise policy.CredentialError(
+                "skill_credential_missing", "请通过安全表单绑定技能所需的个人凭证"
+            ) from None
     check_env(values)
     return values
 
