@@ -77,6 +77,7 @@ CASES: dict[tuple[str, str], dict[str, Any]] = {
     ("GET", "/access-log"): {},
     ("POST", "/import"): {"files": {"archive": ("notes.zip", ARCHIVE, "application/zip")}},
     ("GET", "/export"): {},
+    ("POST", "/watch"): {"json": {"enabled": True}},
     ("POST", "/pause"): {"json": {"paused": True}},
     ("POST", "/shift"): {"json": {"state": "on"}},
     ("POST", "/voice/regenerate"): {},
@@ -123,6 +124,7 @@ class Seeded:
         )
         assert list(flows) == []
         prefs = await settings.get(db_session, self.bot.id)
+        assert not prefs.watch_enabled
         assert (prefs.timezone, prefs.shift_override) == ("Asia/Shanghai", None)
         assert await tasks_of(db_session, self.bot, COLD_START_KIND) == []
         from coreman.core.assistants import gaps

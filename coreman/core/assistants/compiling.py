@@ -338,7 +338,7 @@ async def step(
         `paused`（运行时暂停，稍后再看）、`refused`（派不出：名额满了、助理暂时跑不了）；
         什么都没做返回 None
     """
-    if prefs.cold_start_done_at is None:
+    if not prefs.watch_enabled or prefs.cold_start_done_at is None:
         return None
     today = assistant_settings.local_today(prefs, now)
     day = prefs.worked_on
@@ -445,6 +445,7 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
                     Bot.kind == "assistant",
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",
+                    AssistantSettings.watch_enabled.is_(True),
                     AssistantSettings.cold_start_done_at.is_not(None),
                 )
                 .order_by(Bot.id)

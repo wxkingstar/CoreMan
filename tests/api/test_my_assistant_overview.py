@@ -2,18 +2,21 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
 import pytest
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.assistants import keys, settings
 from coreman.core.db.models import AssistantWatch, Bot, ChatLog, PlatformApp, Setting
+from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
-from tests.api.conftest import login_as
+from tests.api.conftest import login_as, login_existing
 from tests.api.my_assistant_helpers import URL, as_bot_token, code, owned
 from tests.fakes.runtime_node import add_node_relay
+from tests.integration import watch_helpers
 from tests.integration.assistant_helpers import SECRET
 
 pytestmark = pytest.mark.usefixtures("assistant_master")
@@ -75,6 +78,59 @@ async def test_the_empty_state_says_when_the_member_is_out_of_scope(
     assert data["reason"] == "not_listed" and data["how_to"]["app_name"] is None
 
 
+async def test_watch_is_opt_in_and_independent_of_pause_and_schedule(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    bot, _ = await owned(client, db_session)
+    await settings.record_identity(
+        db_session, bot.id, open_id="ou_o", tenant_key="t", platform_user_id="p", chat_id="oc_c"
+    )
+    db_session.add(AssistantWatch(bot_id=bot.id, state="polling", last_ok_at=SEEN))
+    await db_session.commit()
+
+    async def overview() -> dict[str, Any]:
+        return (await client.get(URL)).json()["data"]
+
+    before = await overview()
+    assert before["watch_enabled"] is False and before["watch"] is None
+    assert (await client.post(f"{URL}/watch", json={"enabled": "yes"})).status_code == 422
+    assert (await client.post(f"{URL}/watch", json={"enabled": True})).status_code == 200
+    active = await overview()
+    assert active["watch_enabled"] is True and active["cold_start"]["step"] == "voice"
+    assert active["watch"]["state"] == "idle"
+    assert (await client.post(f"{URL}/watch", json={"enabled": False})).status_code == 200
+    await client.post(f"{URL}/shift", json={"state": "on"})
+    after = await overview()
+    assert after["watch_enabled"] is False and after["watch"] is None
+    assert not after["paused"] and after["on_shift"] and after["always_on"]
+
+
+async def test_reenabling_watch_keeps_the_grant_and_starts_from_a_new_baseline(
+    client: httpx.AsyncClient,
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = watch_helpers.install(monkeypatch)
+    who = await watch_helpers.assistant(db_session)
+    await login_existing(client, db_session, who.owner)
+    factory = make_session_factory(db_engine)
+    now = utcnow()
+    await watch_helpers.primed(db_session, who, now)
+    assert (await client.post(f"{URL}/watch", json={"enabled": False})).status_code == 200
+    api.chats = [{"chat_id": "oc_li", "chat_mode": "p2p"}]
+    api.say("oc_li", "om_passive", now + timedelta(seconds=1))
+    await watch_helpers.tick(factory, now + timedelta(seconds=5))
+    assert not api.hits
+    assert (await client.post(f"{URL}/watch", json={"enabled": True})).status_code == 200
+    await watch_helpers.tick(factory, now + timedelta(minutes=2))
+    assert api.paths() == ["/im/v1/chats"]
+    api.say("oc_li", "om_active", now + timedelta(seconds=130))
+    await watch_helpers.tick(factory, now + timedelta(minutes=4))
+    rows = await watch_helpers.inbox_rows(db_session, who)
+    assert [item.message_id for item in rows] == ["om_active"]
+
+
 async def test_the_owner_sees_state_runtime_shift_turns_and_watch(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
@@ -83,6 +139,7 @@ async def test_the_owner_sees_state_runtime_shift_turns_and_watch(
     bot.relay_server_id = relay.id
     bot.description = SECRET
     prefs = await settings.get(db_session, bot.id)
+    prefs.watch_enabled = True
     prefs.shift_override, prefs.daily_turn_budget = "on", 50
     db_session.add(AssistantWatch(bot_id=bot.id, state="polling", last_ok_at=SEEN))
     db_session.add_all([_turn(bot) for _ in range(3)])

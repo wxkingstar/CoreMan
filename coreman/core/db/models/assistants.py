@@ -394,6 +394,7 @@ class AssistantSettings(Base):
     platform_user_id: Mapped[str] = mapped_column(Text, server_default=text("''"))
     chat_id: Mapped[str] = mapped_column(Text, server_default=text("''"))
     timezone: Mapped[str] = mapped_column(Text, server_default=text("'Asia/Shanghai'"))
+    watch_enabled: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     always_on: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     work_start: Mapped[str] = mapped_column(Text, server_default=text("'09:30'"))
     work_end: Mapped[str] = mapped_column(Text, server_default=text("'19:00'"))

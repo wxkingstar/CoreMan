@@ -44,6 +44,19 @@ async def left_today(session: AsyncSession, bot: Bot) -> int:
     return await delivery.budget_left(session, bot, settings.local_today(prefs, utcnow()))
 
 
+async def test_switching_to_passive_blocks_an_already_queued_handover(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _ = await ready(db_session)
+    await boxed(db_session, bot, "om_pending")
+    task = await handed(db_session, bot)
+    (await settings.get(db_session, bot.id)).watch_enabled = False
+    await db_session.commit()
+    done, relay = await run(db_engine, db_session, task, AssistantHandoverHandler())
+    assert done.status == "cancelled" and relay.requests == []
+    assert not delivery.set_up(bot, await settings.get(db_session, bot.id))
+
+
 async def test_the_turn_gets_the_digest_and_settles_when_it_ends_well(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:

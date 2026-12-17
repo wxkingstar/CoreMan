@@ -355,6 +355,7 @@ def view(row: AssistantSettings, now: datetime) -> dict[str, Any]:
     until = row.shift_override_until if switched is not None else None
     return {
         "timezone": zone(row).key,
+        "watch_enabled": row.watch_enabled,
         "always_on": row.always_on,
         "work_start": row.work_start,
         "work_end": row.work_end,

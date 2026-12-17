@@ -28,7 +28,7 @@ from coreman.core.assistants.kinds import SUBTASK_KIND
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.chat.commands import command_text, normalize
-from coreman.core.db.models import FeishuPersonalGrant, RuntimeNode
+from coreman.core.db.models import AssistantSettings, FeishuPersonalGrant, RuntimeNode
 from coreman.core.feishu_docs import resume
 from coreman.core.feishu_personal import policy, service
 from coreman.core.feishu_personal.permissions import NO_MESSAGES
@@ -296,6 +296,11 @@ async def configure(
         rules += approval_prompt.RULES + workspace_rules + notes_prompt.RULES
         rules += followup_prompt.FOLLOWUP_RULES + handover_prompt.RULES + reply_prompt.RULES
         rules += settings_prompt.SETTINGS_RULES + jobs_prompt.RULES + dispatch_prompt.RULES
+        prefs = await session.get(AssistantSettings, scope.bot.id)
+        if prefs is None or not prefs.watch_enabled:
+            note += "\n- 当前是被动模式，只处理所有者交代的事，不主动查看消息、发摘要或催办。"
+        else:
+            note += "\n- 当前是主动模式，平台按工作时段和授权范围盯消息。"
     ctx.turn_notes.append(note)
     if ctx.task.payload.get(resume.PAYLOAD_KEY):
         ctx.turn_notes.append("- 本人飞书：用户刚完成授权，这一轮是自动续接，请直接继续原来的事。")

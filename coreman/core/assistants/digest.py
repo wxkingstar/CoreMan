@@ -35,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.assistants import board, followups, gaps, quoting, sealed
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.approvals import tower
-from coreman.core.assistants.kinds import HANDOVER_KIND
+from coreman.core.assistants.kinds import APPROVAL_RESULT_KIND, HANDOVER_KIND, JOB_RESULT_KIND
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox, tasks
 from coreman.core.config import get_settings
@@ -55,6 +55,8 @@ from coreman.core.logging import failure_fields, get_logger
 from coreman.core.timeutils import aware_utc, utcnow
 
 log = get_logger(__name__)
+
+RESULT_KINDS = (JOB_RESULT_KIND, APPROVAL_RESULT_KIND)
 
 # 一条汇报最多这么多字：摘要要短，一件事一两句话。
 MAX_REPORT = 300
@@ -166,13 +168,25 @@ def _ready(bot: Bot | None, prefs: AssistantSettings | None) -> bool:
 
 
 async def _reports(
-    session: AsyncSession, bot_id: uuid.UUID, *, urgent_only: bool, wake_only: bool = False
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    *,
+    urgent_only: bool,
+    wake_only: bool = False,
+    results_only: bool = False,
 ) -> list[AssistantReport]:
     """还没发出的汇报，早的在前，内容已还原；读不出来的跳过（照样记为已发，免得每次都卡在它）。"""
     stmt = select(AssistantReport).where(
         AssistantReport.bot_id == bot_id, AssistantReport.sent_at.is_(None)
     )
-    if urgent_only:
+    if results_only:
+        # 被动模式只交付已结束的子任务和审批结果，不夹带盯消息产生的汇报。
+        stmt = stmt.where(
+            AssistantReport.task_id.in_(
+                select(Task.id).where(Task.kind.in_(RESULT_KINDS), Task.status.not_in(tasks.OPEN))
+            )
+        )
+    elif urgent_only:
         stmt = stmt.where(AssistantReport.urgent.is_(True))
     if wake_only:
         stmt = stmt.where(AssistantReport.wake.is_(True))
@@ -662,14 +676,21 @@ async def send_urgent(
     """紧急的汇报：那一轮结束了就合成一条立刻发。免打扰时段里只发助理标了 `wake` 的，其余留给
     它结束时的摘要。"""
     rows = await _reports(
-        session, bot.id, urgent_only=True, wake_only=assistant_settings.quiet(prefs, now)
+        session,
+        bot.id,
+        urgent_only=True,
+        wake_only=assistant_settings.quiet(prefs, now),
+        results_only=not prefs.watch_enabled,
     )
     lines = _lines(rows)
     if lines:
         stamp = max(row.id for row in rows)
-        await _send(
-            session, bot.id, prefs.chat_id, f"{URGENT_KEY}:{bot.id}:{stamp}", urgent_card(lines)
+        card = (
+            urgent_card(lines)
+            if prefs.watch_enabled
+            else _card("处理结果", "blue", [_plain("\n".join(lines))])
         )
+        await _send(session, bot.id, prefs.chat_id, f"{URGENT_KEY}:{bot.id}:{stamp}", card)
     await _mark_sent(session, rows, now)
     if lines:
         log.info("assistant_urgent_sent", bot_id=str(bot.id), reports=len(lines))
@@ -692,6 +713,7 @@ async def _digest_one(
         if (
             due is not None
             and aware_utc(due) <= aware_utc(now)
+            and prefs.watch_enabled
             and _ready(bot, prefs)
             # 过了时点才轮到（循环停过）、此刻已进了免打扰：不发，留给它结束时的那一次。
             and not assistant_settings.quiet(prefs, now)
@@ -735,6 +757,7 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
                     Bot.kind == "assistant",
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",
+                    AssistantSettings.watch_enabled.is_(True),
                     or_(
                         AssistantSettings.digest_next_at.is_(None),
                         AssistantSettings.digest_next_at <= now,
@@ -747,6 +770,7 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
             await session.scalars(
                 select(AssistantReport.bot_id)
                 .join(Bot, Bot.id == AssistantReport.bot_id)
+                .join(AssistantSettings, AssistantSettings.bot_id == Bot.id)
                 .outerjoin(Task, Task.id == AssistantReport.task_id)
                 .where(
                     # 停用或不在 active 的助理留着的条目不占名额。
@@ -754,7 +778,10 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",
                     AssistantReport.sent_at.is_(None),
-                    AssistantReport.urgent.is_(True),
+                    or_(
+                        AssistantSettings.watch_enabled & AssistantReport.urgent,
+                        ~AssistantSettings.watch_enabled & Task.kind.in_(RESULT_KINDS),
+                    ),
                     # 记下它的那一轮结束了才发：同一轮里的几条并成一条。
                     or_(Task.id.is_(None), Task.status.not_in(tasks.OPEN)),
                 )

@@ -115,6 +115,7 @@ async def assistant(
     prefs = await settings.record_identity(
         session, bot.id, open_id=open_id, tenant_key=TENANT, platform_user_id=pid, chat_id=chat_id
     )
+    prefs.watch_enabled = True
     prefs.shift_override = shift
     prefs.cold_start_done_at = utcnow() if cold_started else None
     await session.commit()

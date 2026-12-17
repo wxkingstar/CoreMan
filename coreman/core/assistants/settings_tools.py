@@ -38,8 +38,8 @@ class Update(Arguments):
     timezone: Short | None = Field(default=None, description="IANA name such as Asia/Shanghai")
     always_on: bool | None = Field(
         default=None,
-        description="true = watch around the clock (the default); false = only during the"
-        " working hours and days below",
+        description="Schedule in proactive mode only. True = around the clock (default),"
+        " false = working hours and days below. Does not enable message watching.",
     )
     work_start: Short | None = Field(
         default=None, description="HH:MM in the owner's time zone, e.g. 09:30"

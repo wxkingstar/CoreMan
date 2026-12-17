@@ -64,7 +64,9 @@ async def test_the_owner_clocks_in_after_clocking_out(
 ) -> None:
     bot, _, _ = await active_assistant(db_session)
     # 按工作时段：「上班」到今天的下班时间为止。
-    (await settings.get(db_session, bot.id)).always_on = False
+    row = await settings.get(db_session, bot.id)
+    row.watch_enabled = True
+    row.always_on = False
     await db_session.commit()
     await say(db_engine, db_session, bot, "/下班")
     done, relay = await say(db_engine, db_session, bot, " 上班 ")
@@ -100,7 +102,7 @@ async def test_around_the_clock_clocking_in_only_cancels_clocking_out(
     sent = await last_sent(db_session, bot)
     assert sent is not None
     text = sent.payload["markdown"]
-    assert text.startswith("已上班，全天候看你的飞书消息。")
+    assert "仍是被动模式" in text and not prefs.watch_enabled
     assert "为止" not in text and "19:00" not in text
 
 

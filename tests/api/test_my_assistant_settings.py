@@ -46,6 +46,7 @@ async def test_the_owner_reads_the_defaults(
         "chat_scope": "all",
         "shift_override": None,
         "shift_override_until": None,
+        "watch_enabled": False,
         "cold_start": "pending",
         "digest_times": ["09:00", "13:30", "18:00"],
         "quiet_enabled": True,

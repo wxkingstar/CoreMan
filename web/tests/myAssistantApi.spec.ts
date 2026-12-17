@@ -30,6 +30,8 @@ describe('my assistant API', () => {
     const post = vi.spyOn(http, 'post').mockResolvedValue(ok({ queued: true, left_today: 2 }))
     await myAssistant.saveSettings({ ignored_chats: [] })
     await myAssistant.regenerateVoice()
+    await myAssistant.setWatch(false)
+    expect(post).toHaveBeenCalledWith('/api/me/assistant/watch', { enabled: false }, { timeout: 60_000 })
     expect(patch).toHaveBeenCalledWith('/api/me/assistant/settings', { ignored_chats: [] }, { timeout: 60_000 })
     expect(post).toHaveBeenCalledWith('/api/me/assistant/voice/regenerate', undefined, { timeout: 60_000 })
   })

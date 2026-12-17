@@ -31,6 +31,7 @@ export interface AssistantOverview {
   shift_override_until: string | null
   cold_start: { state: 'pending' | 'in_progress' | 'done'; step: string | null; outcome: string | null }
   turns: { today: number; budget: number }
+  watch_enabled: boolean
   watch: { state: string; last_ok_at: string | null; last_error: string | null } | null
   lifecycle: AssistantFlow | null
   /** 数据密钥已不可用：内容列都读不出来，页面只显示元数据。 */
@@ -311,10 +312,11 @@ export const myAssistant = {
   changeMessageRange: (message_range: MessageRange) => call<{ authorization_url: string; message_range: MessageRange }>(http.post(`${root}/message-range`, { message_range }, SLOW)),
   chatChoices: (query = '') => call<{ items: ChatChoice[] }>(http.get(`${root}/settings/chats`, { params: query ? { query } : {}, ...SLOW })),
   saveSettings: (body: AssistantPrefsPatch) => call<AssistantPrefs>(http.patch(`${root}/settings`, body, SLOW)),
-  /** 即时上班、下班，或回到按工作时段；与私聊里说「上班」「下班」同一个效果。 */
+  setWatch: (enabled: boolean) => call<{ watch_enabled: boolean }>(http.post(`${root}/watch`, { enabled }, SLOW)),
   pause: (paused: boolean) => call<{ paused: boolean }>(http.post(`${root}/pause`, { paused })),
+  /** 即时上班、下班，或回到按工作时段；与私聊里说「上班」「下班」同一个效果。 */
   shift: (state: 'on' | 'off' | 'auto') => call<AssistantPrefs>(http.post(`${root}/shift`, { state })),
-  /** 重新生成口吻页：冷启动做完之后才能用，每天至多 3 次。 */
+  /** 重新生成口吻页：主动模式下需先完成冷启动，每天至多 3 次。 */
   regenerateVoice: () => call<{ queued: boolean; left_today: number }>(http.post(`${root}/voice/regenerate`, undefined, SLOW)),
   /** 停用不可撤销：调用前必须已经让所有者二次确认。 */
   reset: () => call<AssistantReset>(http.post(`${root}/reset`, { confirm: true })),

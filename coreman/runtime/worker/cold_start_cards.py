@@ -66,7 +66,7 @@ async def handle(
     step, verb = parsed
     # 这一次要问哪几题，在前进之前算好：答完最后一题冷启动就结束了，之后算出来的不是这一次的。
     questions = await cold_start.questions_of(session, bot, row)
-    if row.cold_start_done_at is not None or row.cold_start_step != step:
+    if not cold_start.pending(row) or row.cold_start_step != step:
         await _update(session, bot, inbound, step, STALE, questions)
         return "cold_start_stale"
     now = utcnow()

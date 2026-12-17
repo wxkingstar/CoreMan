@@ -50,7 +50,7 @@ class Handover(PlatformTurnHandler):
 async def assistant(session: AsyncSession) -> tuple[Bot, User]:
     """开通好、记下了身份的助理；所在节点支持个人工具。"""
     bot, owner, _ = await active_assistant(session)
-    await identified(session, bot)
+    (await identified(session, bot)).watch_enabled = True
     relay = await session.get(RelayServer, bot.relay_server_id)
     assert relay is not None
     node = await session.get(RuntimeNode, relay.runtime_node_id)

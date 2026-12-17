@@ -26,7 +26,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import cold_start, eligibility, keys, lifecycle, runtime, sealed
+from coreman.core.assistants import eligibility, keys, lifecycle, runtime, sealed
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.apps import app_credentials, is_assistant_app
 from coreman.core.assistants.lifecycle import StepFailed, StepRetry, advance, finish, token_hash
@@ -122,7 +122,8 @@ def offer_card(token: str) -> dict[str, Any]:
         "**要不要让它看你的飞书消息，选一种开通：**\n"
         "- **不授权消息**：不申请任何消息权限，助理读不了、也发不了你的飞书消息；"
         "你在这里交代了事情，它才会去读你的日程、邮件、文档。\n"
-        "- **含消息**：助理还会持续看别人发给你的消息，把要你处理的交回这里，并替你起草回复。\n"
+        "- **含消息**：你可以让助理查消息、起草回复。默认是被动模式，不会主动盯消息。"
+        "熟悉后可在「我的助理」打开「盯消息」。\n"
         "选了之后随时可以改：在这里发「授权范围」。"
     )
     return {
@@ -201,17 +202,17 @@ def granted_card() -> dict[str, Any]:
 
 def welcome_text(message_range: str = "all") -> str:
     name = approval_system(link=False)
-    questions = (
-        "接下来我会问你两个小问题（都可以跳过）。你没有授权消息，我不会看你的飞书消息；"
-        "想让我也帮你看消息时，发「授权范围」开启。\n"
+    messages = (
+        "你没有授权消息，我不会看你的飞书消息。要授权请发「授权范围」。\n"
         if message_range == "none"
-        else "接下来我会问你几个小问题（都可以跳过），问完才开始看你的飞书消息。\n"
+        else "需要时可以让我查消息、起草回复。\n"
     )
     return (
         "个人助理开通好了，直接在这里说要做的事就行。\n"
         f"对外有影响的操作会先提交审批，在{approval_system()}里批准后才执行。"
         f"要是提示你在{name}里还没有账号，先登录一次{name}再让我重试。\n"
-        f"{questions}"
+        f"默认是被动模式，你交代了我才行动。{messages}"
+        "熟悉后可以在「我的助理」打开「盯消息」，进入主动模式。\n"
         "发「停用助理」可以随时停用。"
     )
 
@@ -598,9 +599,6 @@ async def step_await_grant(
             platform_user_id=row.platform_user_id,
             chat_id=row.offer_chat_id or "",
         )
-        # 冷启动不挡开通：这里只登记（同一个事务），之后由看护进程的另一条循环推进；记录现在
-        # 就是 active，所有者可以照常在私聊里让它办事。盯消息要等冷启动做完（没授权消息的不盯）。
-        await cold_start.begin(session, bot.id, now)
         if row.offer_message_id:
             await messenger.update_card(
                 session, row.platform_app_id, row.offer_message_id, granted_card()

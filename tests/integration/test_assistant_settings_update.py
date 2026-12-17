@@ -47,6 +47,7 @@ async def test_view_of_a_fresh_assistant(db_session: AsyncSession) -> None:
         "on_shift": True,
         "shift_override": None,
         "shift_override_until": None,
+        "watch_enabled": False,
         "cold_start": "pending",
         "today": "2026-11-13",
         "digest_times": ["09:00", "13:30", "18:00"],

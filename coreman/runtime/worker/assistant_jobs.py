@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import compiling, dispatch, jobs
 from coreman.core.assistants.kinds import JOB_RESULT_KIND, SUBTASK_KIND
 from coreman.core.chat import sessions
-from coreman.core.db.models import Bot
+from coreman.core.db.models import AssistantSettings, Bot
 from coreman.core.i18n.messages import msg
 from coreman.runtime.worker.chat.models import Intake, Prepared, Verdict
 from coreman.runtime.worker.context import TaskContext
@@ -36,6 +36,10 @@ class AssistantSubtaskHandler(SilentTurnHandler):
         row = await jobs.for_round(session, bot.id, ctx.task)
         if row is None:
             return None
+        if row.origin == "system":
+            prefs = await session.get(AssistantSettings, bot.id)
+            if prefs is None or not prefs.watch_enabled:
+                return None
         ctx.log.info("assistant_subtask_opened", job_id=str(row.id), round=row.rounds)
         return jobs.round_text(row)
 

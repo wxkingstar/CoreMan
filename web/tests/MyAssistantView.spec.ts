@@ -5,7 +5,7 @@ import { nextTick } from 'vue'
 
 vi.mock('@/api/myAssistant', async (original) => ({
   ...(await original<typeof import('@/api/myAssistant')>()),
-  myAssistant: { overview: vi.fn(), shift: vi.fn(), pause: vi.fn(), reset: vi.fn(), purge: vi.fn() },
+  myAssistant: { overview: vi.fn(), shift: vi.fn(), setWatch: vi.fn(), pause: vi.fn(), reset: vi.fn(), purge: vi.fn() },
 }))
 // 各分区有自己的用例，这里换成只带标记的替身：壳只管概览、空状态与标签页。
 const boardLoad = vi.hoisted(() => vi.fn())
@@ -33,7 +33,7 @@ const absent: AssistantAbsent = {
 const overview: AssistantOverview = {
   exists: true, bot_id: 'b1', name: '个人助理', state: 'active', runtime: { name: 'pool-1', online: true }, paused: false, paused_reason: null,
   on_shift: true, always_on: false, shift_override: null, shift_override_until: null, cold_start: { state: 'in_progress', step: 'focus', outcome: null }, turns: { today: 3, budget: 50 },
-  watch: { state: 'polling', last_ok_at: '2026-11-13T02:00:00Z', last_error: null },
+  watch_enabled: true, watch: { state: 'polling', last_ok_at: '2026-11-13T02:00:00Z', last_error: null },
   lifecycle: null, content_locked: false, approval_system: { name: null, url: null },
 }
 const render = () => mount(MyAssistantView, { global: { plugins: [ElementPlus, i18n] } })
@@ -80,6 +80,29 @@ describe('My assistant page', () => {
     const wrapper = render(); await flushPromises()
     expect(wrapper.text()).toContain(t('assistant.empty.inProgress'))
     expect(wrapper.text()).not.toContain(t('assistant.empty.steps.accept_offer'))
+    wrapper.unmount()
+  })
+
+  it('switches watch independently of pause and hides old polling status while passive', async () => {
+    const passive = { ...overview, watch_enabled: false }
+    vi.mocked(myAssistant.overview).mockResolvedValue(passive)
+    vi.mocked(myAssistant.setWatch).mockReset().mockResolvedValue({ watch_enabled: true })
+    const wrapper = render(); await flushPromises()
+    const toggle = () => wrapper.get('[data-test="assistant-watch"]')
+    expect(toggle().classes()).not.toContain('is-checked')
+    expect(wrapper.text()).toContain(t('assistant.overview.passiveHint'))
+    expect(wrapper.text()).not.toContain(t('assistant.overview.watchStates.polling'))
+    expect(wrapper.find('[data-test="shift-on"]').exists()).toBe(false)
+    vi.mocked(myAssistant.overview).mockResolvedValue(overview)
+    await toggle().trigger('click'); await flushPromises()
+    expect(myAssistant.setWatch).toHaveBeenCalledWith(true)
+    expect(toggle().classes()).toContain('is-checked')
+    expect(wrapper.text()).toContain(t('assistant.overview.watchStates.polling'))
+    vi.mocked(myAssistant.overview).mockResolvedValue(passive)
+    await toggle().trigger('click'); await flushPromises()
+    expect(myAssistant.setWatch).toHaveBeenLastCalledWith(false)
+    expect(wrapper.text()).toContain(t('assistant.overview.passive'))
+    expect(wrapper.get('[data-test="assistant-state"]').text()).toBe(t('assistant.overview.states.active'))
     wrapper.unmount()
   })
 

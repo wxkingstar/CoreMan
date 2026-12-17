@@ -1,4 +1,4 @@
-"""冷启动：授权完成之后，平台了解所有者的口吻与几件基本的事，做完才开始盯消息。
+"""冷启动：开启主动模式之后，平台了解所有者的口吻与几件基本的事，做完才开始盯消息。
 
 状态在 `assistant_settings` 的四列里：`cold_start_started_at`（开始时刻）、`cold_start_step`
 （`voice` → `people` → `duties` → `focus` → `hours`）、`cold_start_next_at`（非空表示该平台
@@ -110,7 +110,10 @@ Group = tuple[str, str]
 def pending(row: AssistantSettings | None) -> bool:
     """冷启动开始了、还没做完。"""
     return (
-        row is not None and row.cold_start_started_at is not None and row.cold_start_done_at is None
+        row is not None
+        and row.watch_enabled
+        and row.cold_start_started_at is not None
+        and row.cold_start_done_at is None
     )
 
 
@@ -151,6 +154,7 @@ async def begin(session: AsyncSession, bot_id: uuid.UUID, now: datetime) -> bool
     row = await session.get(AssistantSettings, bot_id)
     if (
         row is None
+        or not row.watch_enabled
         or not assistant_settings.identified(row)
         or row.cold_start_started_at is not None
         or row.cold_start_done_at is not None
@@ -513,7 +517,11 @@ async def resume(session: AsyncSession, bot: Bot, row: AssistantSettings, now: d
     消息」。重新授权完成之前不重开（样本拉不到），完成之后的下一次循环才开始；中途放弃授权、
     过几天再来也一样。重开用新的开始时刻：24 小时兜底与卡片令牌都重新算。
     """
-    if row.cold_start_done_at is None or row.cold_start_messages_at is not None:
+    if (
+        not row.watch_enabled
+        or row.cold_start_done_at is None
+        or row.cold_start_messages_at is not None
+    ):
         return False
     if not assistant_settings.identified(row):
         return False
@@ -651,7 +659,9 @@ async def _admit_regenerate(
 ) -> None:
     """第一段事务：过门槛、记一次尝试、立「正在读」的标记。调用方提交。不调飞书。"""
     bot, row = await _locked_settings(session, bot_id)
-    if row.cold_start_done_at is None or not assistant_settings.identified(row):
+    if not assistant_settings.identified(row) or (
+        row.watch_enabled and row.cold_start_done_at is None
+    ):
         raise VoiceError("cold_start_unfinished")
     if not await sealed.key_ready(session, bot.id):
         raise VoiceError("content_locked")
@@ -947,6 +957,7 @@ async def tick(
                     Bot.kind == "assistant",
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",
+                    AssistantSettings.watch_enabled.is_(True),
                     AssistantSettings.cold_start_done_at.is_not(None),
                     AssistantSettings.cold_start_messages_at.is_(None),
                     FeishuPersonalGrant.status == "connected",
@@ -964,6 +975,7 @@ async def tick(
                     Bot.kind == "assistant",
                     Bot.enabled.is_(True),
                     Bot.assistant_state == "active",
+                    AssistantSettings.watch_enabled.is_(True),
                     AssistantSettings.cold_start_done_at.is_(None),
                     AssistantSettings.cold_start_started_at.is_not(None),
                     or_(

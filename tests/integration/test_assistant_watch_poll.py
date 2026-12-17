@@ -371,6 +371,10 @@ async def test_a_recalled_message_voids_its_pending_item_and_closes_followups(
     assert [item.message_id for item in await inbox_rows(db_session, who)] == ["om_1"]
 
 
+async def _passive(session: AsyncSession, who: Watched) -> None:
+    (await settings.get(session, who.bot.id)).watch_enabled = False
+
+
 async def _off_shift(session: AsyncSession, who: Watched) -> None:
     (await settings.get(session, who.bot.id)).shift_override = "off"
 
@@ -414,6 +418,7 @@ async def _other_identity(session: AsyncSession, who: Watched) -> None:
 @pytest.mark.parametrize(
     ("change", "state", "code"),
     [
+        (_passive, "idle", None),
         (_off_shift, "idle", None),
         (_cold, "idle", "cold_start_pending"),
         (_paused, "paused", "runtime_not_allowed"),

@@ -33,6 +33,7 @@ async def _owner(
 ) -> tuple[Bot, User]:
     bot, owner = await owner_with_key(db_session)
     prefs = await settings.get(db_session, bot.id)
+    prefs.watch_enabled = True
     if cold_start_done:
         prefs.cold_start_started_at = prefs.cold_start_done_at = utcnow()
         prefs.cold_start_outcome = "completed"
@@ -207,6 +208,16 @@ async def test_the_owner_asks_for_a_new_voice_page_at_most_three_times_a_day(
     assert len(await tasks_of(db_session, bot, COLD_START_KIND)) == 3
     # 样本只在任务的载荷里（按所有者的密钥封存），响应里没有。
     assert "收到" not in response.text
+
+
+async def test_the_owner_can_request_voice_samples_in_passive_mode(
+    client: httpx.AsyncClient, db_session: AsyncSession, feishu: Feishu
+) -> None:
+    bot, _ = await _owner(client, db_session, cold_start_done=False)
+    (await settings.get(db_session, bot.id)).watch_enabled = False
+    await db_session.commit()
+    assert (await client.post(VOICE)).status_code == 200
+    assert feishu.calls == 1 and not (await client.get(URL)).json()["data"]["watch_enabled"]
 
 
 async def test_before_the_cold_start_is_over_it_is_refused(
