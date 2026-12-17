@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field, ValidationInfo, field_validator, model_validator
-from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy import ColumnElement, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -458,6 +458,10 @@ async def validate_proxy(
         )
 
 
+def delivery_scope(user: User) -> ColumnElement[bool]:
+    return Bot.enabled & or_(Bot.kind == "standard", Bot.owner_id == user.id)
+
+
 async def delivery_rows(
     session: AsyncSession, user: User, mode: str | None
 ) -> list[dict[str, Any]]:
@@ -467,11 +471,7 @@ async def delivery_rows(
     别人的个人助理不列：助理记录只对所有者可见，管理员也不例外。
     """
     bots = list(
-        await session.scalars(
-            select(Bot)
-            .where(Bot.enabled, or_(Bot.kind == "standard", Bot.owner_id == user.id))
-            .order_by(Bot.bot_key)
-        )
+        await session.scalars(select(Bot).where(delivery_scope(user)).order_by(Bot.bot_key))
     )
     relays = {
         relay.id: relay
@@ -771,11 +771,17 @@ async def detach_mcp(
         ).model_dump()
     except ValueError:
         raise ApiError(422, 422, "请检查 SSO MCP 地址及受众") from None
-    grants = list(
-        await session.scalars(
-            select(BotSystemGrant).where(BotSystemGrant.system_key == key).with_for_update()
+    # 只迁移盘点范围内的完整名单。停用员工和别人的助理保留原授权。
+    existing = (
+        await session.execute(
+            select(BotSystemGrant, delivery_scope(user))
+            .join(Bot, Bot.id == BotSystemGrant.bot_id)
+            .where(BotSystemGrant.system_key == key)
+            .with_for_update(of=BotSystemGrant)
         )
-    )
+    ).all()
+    grants = [g for g, visible in existing if visible]
+    retained = sorted(g.bot_id for g, visible in existing if not visible)
     if sorted(grant.bot_id for grant in grants) != sorted(body.bot_ids) or any(
         grant.allow_write for grant in grants
     ):
@@ -783,7 +789,9 @@ async def detach_mcp(
     rows = {
         row.bot_id: row
         for row in await session.scalars(
-            select(BotSkill).where(BotSkill.skill_id == skill.id).with_for_update()
+            select(BotSkill)
+            .where(BotSkill.skill_id == skill.id, BotSkill.bot_id.in_(body.bot_ids))
+            .with_for_update()
         )
     }
     if any(row.status in ("installing", "pending_approval") for row in rows.values()):
@@ -806,9 +814,9 @@ async def detach_mcp(
         await session.delete(grant)
         await notify_bot_changed(session, grant.bot_id)
     skill.install_type, skill.mcp_sso, skill.description = "mcp", config, body.description
-    # 保留管理员的 SSO 连通性测试和系统配置，关闭给员工下发令牌的入口。
+    # 保留管理配置，仅名单外的存量授权沿用原入口。
     system.companion_skill_id, system.managed_mcp_skill_id = None, skill.id
-    system.allowed_bot_ids = []
+    system.allowed_bot_ids = retained
     ids = sorted(str(grant.bot_id) for grant in grants)
     for bot in bots:
         bot.version += 1
@@ -823,7 +831,7 @@ async def detach_mcp(
             "granted_bot_ids": [ids, []],
             "mcp_skill_id": [None, str(skill.id)],
             "companion_skill_id": [str(skill.id), None],
-            "allowed_bot_ids": [None, []],
+            "allowed_bot_ids": [None, [str(i) for i in retained]],
         },
     )
     await persist(session, commit=True)

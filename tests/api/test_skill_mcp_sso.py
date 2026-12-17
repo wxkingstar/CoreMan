@@ -14,6 +14,7 @@ from coreman.core.db.models import (
     BotSkill,
     BotSystemGrant,
     BusinessSystem,
+    PlatformApp,
     Skill,
     SkillSource,
     User,
@@ -163,7 +164,8 @@ async def test_sso_config_validation_and_old_clients(app, client, db_session):
     assert r.json()["data"]["mcp_sso"] == SSO
 
 
-async def test_detach_only_migrates_granted_bots(app, client, db_session):
+@pytest.mark.parametrize("excluded", [None, "disabled", "other_assistant"])
+async def test_detach_only_migrates_granted_bots(app, client, db_session, excluded):
     bot, cipher, admin, source = await setup(app, client, db_session)
     skill = Skill(name="lookup-mcp", source_id=source.id, enabled=True)
     db_session.add(skill)
@@ -197,6 +199,23 @@ async def test_detach_only_migrates_granted_bots(app, client, db_session):
     await db_session.flush()
     for b in bots[:-1]:
         db_session.add(BotSystemGrant(bot_id=b.id, system_key=system.key))
+    other = bots[-1]
+    if excluded:
+        if excluded == "disabled":
+            other.enabled = False
+        else:
+            platform_app = PlatformApp(
+                platform="feishu",
+                name="Assistant",
+                app_id="cli_example",
+                secret_enc="x",
+                capabilities=["assistant"],
+            )
+            db_session.add(platform_app)
+            await db_session.flush()
+            other.platform, other.platform_app_id = "feishu", platform_app.id
+            other.kind, other.owner_id = "assistant", bot.created_by
+        db_session.add(BotSystemGrant(bot_id=other.id, system_key=system.key, allow_write=True))
     for b in bots[1:]:
         db_session.add(
             BotSkill(
@@ -204,7 +223,7 @@ async def test_detach_only_migrates_granted_bots(app, client, db_session):
                 skill_id=skill.id,
                 status="installed",
                 installed_at=utcnow(),
-                installed_by_system=system.key if b != bots[-1] else None,
+                installed_by_system=system.key if b != other or excluded else None,
             )
         )
     await db_session.commit()
@@ -220,6 +239,9 @@ async def test_detach_only_migrates_granted_bots(app, client, db_session):
     await login_existing(client, db_session, admin)
     changed = await client.post(path, json=body | {"bot_ids": body["bot_ids"][1:]}, headers=headers)
     assert changed.status_code == 409
+    if excluded:
+        extra = body | {"bot_ids": [*body["bot_ids"], str(other.id)]}
+        assert (await client.post(path, json=extra, headers=headers)).status_code == 409
     stale = await client.post(path, json=body | {"skill_revision": 99}, headers=headers)
     assert stale.status_code == 409
     r = await client.post(path, json=body, headers=headers)
@@ -236,23 +258,27 @@ async def test_detach_only_migrates_granted_bots(app, client, db_session):
     assert (
         system.mcp_url == SSO["url"]
         and system.token_delivery == "mcp"
-        and system.allowed_bot_ids == []
+        and system.allowed_bot_ids == ([other.id] if excluded else [])
     )
     assert skill.install_type == "mcp" and skill.mcp_sso == SSO | {"git_guide": True}
     assert not await granted_systems(db_session, bot.id)
-    assert not await db_session.scalar(select(BotSystemGrant))
+    remaining = list(await db_session.scalars(select(BotSystemGrant)))
+    assert [(r.bot_id, r.allow_write) for r in remaining] == (
+        [(other.id, True)] if excluded else []
+    )
     from coreman.core.auth.system_access import managed_mcps
 
     assert await managed_mcps(db_session, bot.id) == [system]
-    assert not await managed_mcps(db_session, bots[-1].id)
+    assert await managed_mcps(db_session, other.id) == ([system] if excluded else [])
     rows = list(
         await db_session.scalars(select(BotSkill).execution_options(populate_existing=True))
     )
-    assert all(not row.installed_by_system for row in rows)
+    assert {r.bot_id for r in rows if r.installed_by_system} == ({other.id} if excluded else set())
     assert {r.bot_id for r in rows if r.mcp_sso} == {b.id for b in bots[:-1]}
     assert await db_session.scalar(select(AuditLog).where(AuditLog.action == "system.detach_mcp"))
     assert MCP_MOUNTS_ENV in (await access(db_session, cipher, bot, admin, {})).env
-    assert MCP_MOUNTS_ENV not in (await access(db_session, cipher, bots[-1], admin, {})).env
+    if not excluded:
+        assert MCP_MOUNTS_ENV not in (await access(db_session, cipher, other, admin, {})).env
     upgrade = await client.post(f"/api/admin/skills/{skill.id}/upgrade")
     assert upgrade.status_code == 200, upgrade.text
     skipped = upgrade.json()["data"]["skipped"]
