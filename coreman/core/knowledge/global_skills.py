@@ -31,7 +31,7 @@ SWEEP_BATCH = 50
 ACTIVE = ("installed", "installing", "pending_approval")
 
 
-def problem(skill: Skill | None, *, pooled: bool = False) -> str | None:
+def problem(skill: Skill | None, *, pooled: bool = False, owner_inputs: bool = False) -> str | None:
     """能否设为全局技能：要能不经审批、不填参数、不逐个授权就给每个员工装上。
 
     需要 OAuth 的 MCP 技能打开账号池（`pooled`）后由平台统一授权，可以设为全局。
@@ -45,7 +45,8 @@ def problem(skill: Skill | None, *, pooled: bool = False) -> str | None:
     if skill.install_type == "mcp" and skill.mcp_oauth and not pooled:
         return "需要逐个员工 OAuth 授权的 MCP 技能不能设为全局技能；请先打开账号池统一授权"
     try:
-        user_inputs(skill, {})
+        if not owner_inputs:
+            user_inputs(skill, {})
         selected_groups(skill, [], None)
     except ValueError:
         return "技能需要按员工填写安装参数，不能设为全局技能"

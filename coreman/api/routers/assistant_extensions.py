@@ -19,6 +19,7 @@ from coreman.api.permissions import require_roles
 from coreman.api.routers.skill_catalog import audited
 from coreman.api.security import verify_csrf
 from coreman.core.assistants import extensions as ext
+from coreman.core.assistants import managed_skills as managed
 from coreman.core.db.models import AssistantRelease, BusinessSystem, Skill, SkillSource, User
 from coreman.core.knowledge import mcp_pool
 from coreman.core.systems_catalog import mcp_client
@@ -51,10 +52,14 @@ class Prepare(BaseModel, extra="forbid"):
     revision: int
     tools: list[ToolRule] = Field(max_length=32, default_factory=list)
     background: StrictBool = False
+    selected_env_groups: list[str] = Field(default_factory=list, max_length=100)
+    data_source: str | None = None
 
 
 class Publish(BaseModel, extra="forbid"):
     digest: str = Field(pattern="^[0-9a-f]{64}$")
+    entrypoints: list[str] = Field(default_factory=list, max_length=100)
+    allow_shared: StrictBool = False
 
 
 def summary(row: AssistantRelease) -> dict[str, Any]:
@@ -64,6 +69,7 @@ def summary(row: AssistantRelease) -> dict[str, Any]:
         "size": row.size,
         "background": row.background,
         "tools": row.tools,
+        **({"config": row.skill_config} if row.skill_config else {}),
     }
 
 
@@ -76,9 +82,16 @@ def system_problem(system: BusinessSystem) -> str | None:
 
 
 @router.get("")
-async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+async def catalog(
+    actor: User = Depends(_manager), session: AsyncSession = Depends(get_session)
+) -> dict[str, Any]:
     published = {
-        r.skill_id: (r, u.status == "active" and u.role in ext.MANAGERS)
+        r.skill_id: (
+            r,
+            u.status == "active"
+            and u.role in ext.MANAGERS
+            and (not r.skill_config or u.role == managed.ADMIN),
+        )
         for r, u in await session.execute(
             select(AssistantRelease, User)
             .join(User, User.id == AssistantRelease.set_by)
@@ -109,18 +122,24 @@ async def catalog(session: AsyncSession = Depends(get_session)) -> dict[str, Any
         problem = ext.skill_problem(skill, skill.id in pools)
         if skill.install_type == "git" and not source.git_url:
             problem = "技能来源未登记仓库"
+        valid = not problem and authorized
+        configured = managed.configured(skill)
+        if configured and actor.role != managed.ADMIN:
+            problem = "仅平台管理员可以发布带配置的技能"
         targets.append(
             {
+                **({"config": managed.options(skill)} if configured else {}),
                 "skill_id": str(skill.id),
                 "system_key": None,
                 "name": skill.name,
                 "kind": "git" if skill.install_type == "git" else "pool",
                 "revision": skill.revision,
                 "problem": problem,
+                "can_revoke": not (current and current.skill_config) or actor.role == managed.ADMIN,
                 "release": {
                     **summary(current),
-                    "valid": not problem
-                    and authorized
+                    "valid": valid
+                    and bool(current.skill_config) == configured
                     and current.revision == skill.revision
                     and current.source_version == source.version,
                 }
@@ -164,6 +183,7 @@ async def validate(session: AsyncSession, row: AssistantRelease, *, lock: bool =
     if (
         skill
         and skill.revision == row.revision
+        and managed.configured(skill) == bool(row.skill_config)
         and not ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id))
     ):
         source = await session.get(
@@ -241,6 +261,22 @@ async def prepare(
         raise ApiError(409, 409, "技能已变化")
     if problem := ext.skill_problem(skill, await mcp_pool.pooled(session, skill.id)):
         raise ApiError(422, 422, problem)
+    if managed.configured(skill):
+        if actor.role != managed.ADMIN:
+            raise ApiError(403, 403, "仅平台管理员可以发布带配置的技能")
+        if body.background:
+            raise ApiError(422, 422, "带配置的技能仅支持本人在场时使用")
+        try:
+            row.skill_config = managed.configuration(
+                skill, body.selected_env_groups, body.data_source
+            )
+            await managed.shared(session, request.app.state.cipher, row.skill_config)
+        except ValueError:
+            raise ApiError(
+                422, 422, "请检查技能环境预设、个人变量名及数据源是否有效或冲突"
+            ) from None
+    elif body.selected_env_groups or body.data_source is not None:
+        raise ApiError(422, 422, "技能不支持选择配置")
     if bool(body.tools) != (skill.install_type == "mcp"):
         raise ApiError(422, 422, "只有 MCP 需要指定工具")
     source = await session.get(SkillSource, skill.source_id)
@@ -256,6 +292,19 @@ async def prepare(
             data, row.expanded, files = await asyncio.to_thread(ext.build_package, name, repo)
         except Exception:
             raise ApiError(422, 422, "登记来源不可用或技能包内容不符合要求") from None
+        if row.skill_config:
+            entries = [f for f in files if managed.ENTRY.fullmatch(f)]
+            if not entries or len(data) > managed.MAX_ARCHIVE:
+                raise ApiError(
+                    422, 422, "带配置的技能需要 tools/ 下的 Python 入口，压缩包上限 4 MiB"
+                )
+            guide = await asyncio.to_thread(managed.guide, data)
+            row.skill_config = {
+                **row.skill_config,
+                "entrypoints": entries,
+                "guide_size": len(guide),
+                "guide_digest": hashlib.sha256(guide).hexdigest(),
+            }
         row.size = len(data)
         row.digest = hashlib.sha256(data).hexdigest()
         row.archive = cipher.encrypt_bytes(data, ext.aad(row.id))
@@ -337,6 +386,24 @@ async def publish(
     await lock_releases(session)
     row = await candidate()
     await validate(session, row)
+    if config := row.skill_config:
+        if actor.role != managed.ADMIN:
+            raise ApiError(403, 403, "仅平台管理员可以发布带配置的技能")
+        if bool(config["env_groups"]) != body.allow_shared:
+            raise ApiError(422, 422, "请明确确认共享所选环境预设")
+        if (
+            not body.entrypoints
+            or len(set(body.entrypoints)) != len(body.entrypoints)
+            or not set(body.entrypoints) <= set(config["entrypoints"])
+        ):
+            raise ApiError(422, 422, "请从已预览的包内选择脚本入口")
+        try:
+            await managed.shared(session, request.app.state.cipher, config)
+        except ValueError:
+            raise ApiError(409, 409, "环境预设已不可用") from None
+        row.skill_config = {**config, "entrypoints": body.entrypoints}
+    elif body.entrypoints or body.allow_shared:
+        raise ApiError(422, 422, "技能不支持脚本授权")
     if row.size:
         names = (
             await session.scalars(
@@ -382,6 +449,8 @@ async def revoke(
     row = await session.get(AssistantRelease, release_id)
     if not row:
         raise not_found("发布不存在")
+    if row.skill_config and actor.role != managed.ADMIN:
+        raise ApiError(403, 403, "仅平台管理员可以撤销带配置的技能")
     await session.delete(row)
     await audited(session, request, actor, "assistant.extensions.revoke", str(row.id), summary(row))
     return {"code": 0, "data": {}}

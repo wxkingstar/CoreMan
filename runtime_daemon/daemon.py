@@ -30,7 +30,7 @@ from pathlib import Path
 
 import httpx
 
-from runtime_daemon import PROTOCOL_VERSION, __version__, live, worktree
+from runtime_daemon import PROTOCOL_VERSION, __version__, assistant_skill_run, live, worktree
 from runtime_daemon import state_mirror as mirror_module
 from runtime_daemon.agent import (
     COMMAND_CANCEL,
@@ -170,6 +170,7 @@ ASSISTANT_ONLY_OPERATIONS = frozenset(
         "workspace-probe",
         "workspace-init",
         "workspace-remove",
+        assistant_skill_run.OPERATION,
         *SEAT_OPERATIONS,
         SEAT_QUOTA_PROBE,
     }
@@ -666,6 +667,20 @@ class RuntimeAgent(Agent):
             self.http.proxies.update(
                 {"http": daemon.config["control_proxy"], "https": daemon.config["control_proxy"]}
             )
+
+    def dispatch(self, data: dict) -> dict:
+        if data.get("type") != assistant_skill_run.OPERATION:
+            return super().dispatch(data)
+        assistant = self.daemon.assistant
+        if (
+            not assistant.capability(self.provider)
+            or self.provider not in assistant.extensions
+            or not assistant.skill_run
+        ):
+            return {"success": True, "error": "sandbox_unavailable"}
+        if not isinstance(data.get("env"), dict) or blocked_env_keys(data["env"]):
+            return {"success": True, "error": "invalid_env"}
+        return {"success": True, **assistant_skill_run.run(data, COMMAND_CANCEL.get())}
 
     @property
     def delta_sync(self) -> bool:
@@ -1542,6 +1557,7 @@ class Daemon:
             except Exception:  # noqa: BLE001 自检结果出错按不支持处理，不影响普通轮次
                 cap[SANDBOX_CAPABILITY] = False
             cap[EXTENSIONS] = cap[SANDBOX_CAPABILITY] and provider in self.assistant.extensions
+            cap[assistant_skill_run.CAPABILITY] = cap[EXTENSIONS] and self.assistant.skill_run
             if cap["installed"]:
                 try:
                     await self.heal_driver(provider)

@@ -630,7 +630,7 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 个人身份 MCP 工具仅在上游明确标为只读（`readOnlyHint=true`）且未标为破坏性操作（`destructiveHint` 不为 `true`）时直接调用。其余操作每次都需要助理所有者在 Tower 审批。符合条件的后台任务可使用这些工具，子任务不能写入，冷启动等没有本人入口的轮次不可使用。
 
-Git 技能与 Figma 等共享账号池 MCP 仍由 AI 委员会与平台管理员单独审核和发布。个人不能自行安装，机器人令牌不能发布。
+无配置的 Git 技能与 Figma 等共享账号池 MCP 仍由 AI 委员会与平台管理员单独审核和发布。个人不能自行安装，机器人令牌不能发布。
 
 ```bash
 coreman assistants extensions list               # 查技能 id、系统标识、版本、发布 id
@@ -647,6 +647,7 @@ coreman assistants extensions revoke <发布或候选id> --yes
 ```
 
 - Git 技能先用 `archive` 下载同一候选包，校验通过后只写入新文件。核对包内文件和指令后再发布。
+- 带配置的 Git 技能仅平台管理员可以发布或撤销。生成候选时用 `--env-group` 选择可选环境组（可重复），用 `--data-source` 选择目录数据源。发布时用 `--entrypoint tools/report.py` 指定审核过的脚本（可重复），使用共享预设时另加 `--allow-shared`。只允许本人在场的调用，每次都需要 Tower 审批。请先核对[脚本要求和个人绑定方式](features/assistant-extensions.md)。
 - 账号池 MCP 要逐个指定工具的完整名称和权限，`--tool` 可重复，每份候选最多 32 个工具。工具名为 1 至 128 个字符，不含空白或控制字符。最后一个冒号后填 `read` 或 `write`。发布前会复核读工具的上游声明和定义。
 - 标为 `read` 的工具可直接调用。标为 `write` 的工具每次调用前均需通过 Tower 由助理所有者审批。发布前请核实工具实际行为，特别是会更改或删除数据的操作。上游声明会修改数据的工具只能发布为写。若上游未声明，管理员须按实际行为判断。
 - 服务端按上游 `inputSchema` 校验参数，包括嵌套对象和数组。上游明确允许的额外字段按其定义校验，其余默认拒绝。可在 `prepare` 时加 `--json` 查看完整参数定义。

@@ -1,7 +1,7 @@
 """个人凭证的读写。
 
 一条凭证是本人的一份值，逐条加密，AAD 绑定（凭证, 用户）；绑定（CredentialBinding）决定它以
-哪个变量名注入哪个 AI 员工，一份值可以绑给多个 AI 员工。只有开轮注入会解密密文字段的明文。
+哪个变量名注入哪个 AI 员工，一份值可以绑给多个 AI 员工。助理托管技能只在获批执行时解密其专属绑定。
 """
 
 from __future__ import annotations
@@ -22,8 +22,11 @@ from coreman.core.logging import get_logger
 from coreman.core.personal_credentials.policy import (
     MAX_CHOICES,
     MIN_REDACT,
+    SKILL_BINDING,
+    CredentialError,
     handoff_aad,
     key_problem,
+    same_scope,
     value_aad,
 )
 from coreman.core.timeutils import utcnow
@@ -106,6 +109,8 @@ async def bind(
     env_key: str,
 ) -> CredentialBinding:
     """把凭证以 env_key 绑给 AI 员工；这个变量名原来指向别的凭证就改指过来。"""
+    if not same_scope(env_key, credential.env_key):
+        raise CredentialError("invalid_values", "技能专属凭证只能绑定到原变量名")
     found = await _binding(session, bot_id, credential.user_id, env_key)
     if found is None:
         found = CredentialBinding(
@@ -169,7 +174,12 @@ async def save(
 
 
 async def injected(
-    session: AsyncSession, cipher: Cipher, *, bot_id: uuid.UUID, user_id: uuid.UUID
+    session: AsyncSession,
+    cipher: Cipher,
+    *,
+    bot_id: uuid.UUID,
+    user_id: uuid.UUID,
+    keys: list[str] | None = None,
 ) -> Injected:
     rows = (
         await session.execute(
@@ -179,6 +189,11 @@ async def injected(
                 CredentialBinding.bot_id == bot_id,
                 CredentialBinding.user_id == user_id,
                 PersonalCredential.user_id == user_id,
+            )
+            .where(
+                CredentialBinding.env_key.in_(keys)
+                if keys is not None
+                else ~CredentialBinding.env_key.regexp_match(SKILL_BINDING.pattern)
             )
             .order_by(CredentialBinding.env_key)
             # expire_on_commit=False：同一会话里 Core UPDATE 改过的 last_used_at 不会回填到
@@ -192,7 +207,7 @@ async def injected(
     used: list[uuid.UUID] = []
     for binding, credential in rows:
         # 策略收紧后的存量键名不越界。
-        if key_problem(binding.env_key):
+        if key_problem(binding.env_key) or not same_scope(binding.env_key, credential.env_key):
             continue
         try:
             value = cipher.decrypt(credential.value_enc, value_aad(credential.id, user_id))
@@ -227,7 +242,7 @@ def handed_off(cipher: Cipher, row: CredentialRequest) -> Injected:
     env = {
         key: value
         for key, value in sorted(values.items())
-        if isinstance(value, str) and not key_problem(key)
+        if isinstance(value, str) and not key_problem(key) and not SKILL_BINDING.match(key)
     }
     secrets = frozenset(
         value for key, value in env.items() if key in secret_keys and len(value) >= MIN_REDACT
@@ -442,7 +457,11 @@ async def choices(
     defaults: dict[str, uuid.UUID] = {}
     for spec in fields:
         key, secret = str(spec["key"]), bool(spec.get("secret", True))
-        pool = [r for r in rows if r.secret == secret and r.id != current.get(key)]
+        pool = [
+            r
+            for r in rows
+            if r.secret == secret and r.id != current.get(key) and same_scope(key, r.env_key)
+        ]
         pool.sort(key=lambda r: r.env_key != key)
         if not pool:
             continue

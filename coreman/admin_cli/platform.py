@@ -1961,6 +1961,8 @@ def register_assistants(sub: Any) -> None:
         ),
     )
     p.add_argument("--background", action="store_true", help="允许后台任务使用")
+    p.add_argument("--env-group", action="append", help="Git 技能的可选环境组名，可重复")
+    p.add_argument("--data-source", help="Git 技能的数据源名，省略时采用目录默认值")
     add_yes(p)
     p = leaf(ext, "archive", "下载本人生成的 Git 候选包并校验摘要", extensions_archive)
     p.add_argument("release_id", type=UUID, help="候选 id")
@@ -1969,6 +1971,12 @@ def register_assistants(sub: Any) -> None:
     p = leaf(ext, "publish", "全局发布本人核对过的候选，替换当前发布", extensions_publish)
     p.add_argument("release_id", type=UUID, help="候选 id")
     p.add_argument("--digest", required=True, help="核对过的完整 SHA-256")
+    p.add_argument("--entrypoint", action="append", help="批准执行候选包中的 tools/*.py，可重复")
+    p.add_argument(
+        "--allow-shared",
+        action="store_true",
+        help="确认所有个人助理可通过这些入口使用共享环境组凭据",
+    )
     add_yes(p)
     p = leaf(ext, "revoke", "全局撤回发布或删除候选", extensions_revoke)
     p.add_argument("release_id", type=UUID, help="发布或候选 id")
@@ -2053,6 +2061,30 @@ async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> in
     return 0
 
 
+def extension_keys(config: dict[str, Any]) -> list[str]:
+    bindings = config.get("bindings", {})
+    return [
+        f"{key} → {bindings[key]}" if key in bindings else key for key in config["user_env_vars"]
+    ]
+
+
+def release_config(config: dict[str, Any], *, preview: bool = False) -> None:
+    output.fields(
+        config,
+        [
+            ("所选环境组", "selected_env_groups"),
+            ("共享环境组", "env_groups"),
+            ("数据源", "data_source"),
+            ("变量名 → 我的凭证绑定名", extension_keys),
+            ("候选入口" if preview else "已批准的入口", "entrypoints"),
+        ],
+    )
+    print(
+        "仅限已升级的平台托管助理池节点。只在前台运行，每次需所有者在 Tower 审批。"
+        "首次绑定请在本人私聊中让助理按绑定名发起保存表单，之后在「我的凭证」管理。外网访问遵循全局域名白名单。"
+    )
+
+
 async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
     def release_status(row: dict[str, Any]) -> str | None:
         if row.get("kind") == "system":
@@ -2076,11 +2108,30 @@ async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("问题", "problem"),
             ],
         )
+        for row in rows:
+            if config := row.get("config"):
+                print(f"\n技能 {row['skill_id']} 的目录配置")
+                output.fields(
+                    config,
+                    [
+                        ("固定环境组", "env_groups"),
+                        ("可选环境组", "selectable_env_groups"),
+                        ("可选数据源", "data_sources"),
+                        ("默认数据源", "default_data_source"),
+                        ("变量名 → 我的凭证绑定名", extension_keys),
+                        ("必填键名", "required_vars"),
+                    ],
+                )
+            if row["release"] and (config := row["release"].get("config")):
+                print(f"技能 {row['skill_id']} 的当前发布")
+                release_config(config)
     return 0
 
 
 async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
     require_yes(args, f"为 {args.skill_id} 生成候选并替换旧候选")
+    if (args.env_group or args.data_source) and (args.background or args.tool):
+        raise CliError("配置 Git 技能时不能使用 --background 或 --tool")
     tools = []
     for item in args.tool or []:
         name, _, access = item.rpartition(":")
@@ -2097,6 +2148,8 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
             "revision": args.revision,
             "tools": tools,
             "background": args.background,
+            **({"selected_env_groups": args.env_group} if args.env_group else {}),
+            **({"data_source": args.data_source} if args.data_source else {}),
         },
     )
     if args.json:
@@ -2111,6 +2164,11 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
                 ("文件", lambda r: json.dumps(r["files"], ensure_ascii=False)),
             ],
         )
+        if config := data.get("config"):
+            release_config(config, preview=True)
+            print("请核对候选包，发布时用 --entrypoint 批准至少一个 tools/*.py 脚本。")
+            if config["env_groups"]:
+                print("发布时还需用 --allow-shared 确认所有个人助理可使用上述共享环境组凭据。")
         if data["tools"]:
             print(
                 "上游声明会修改数据的工具只能发布为写。未声明时由管理员核实。"
@@ -2151,11 +2209,19 @@ async def extensions_archive(c: AdminClient, args: argparse.Namespace) -> int:
 
 async def extensions_publish(c: AdminClient, args: argparse.Namespace) -> int:
     require_yes(args, f"全局发布 {args.release_id} 并替换当前发布")
-    data = await c.request("PUT", f"{EXTENSIONS}/{args.release_id}", body={"digest": args.digest})
+    if args.allow_shared and not args.entrypoint:
+        raise CliError("--allow-shared 需配合 --entrypoint 指定已审核的脚本")
+    body: dict[str, Any] = {"digest": args.digest}
+    if args.entrypoint:
+        body["entrypoints"] = args.entrypoint
+        body["allow_shared"] = args.allow_shared
+    data = await c.request("PUT", f"{EXTENSIONS}/{args.release_id}", body=body)
     if args.json:
         output.dump(data)
     else:
         print(f"已全局发布 {data['id']}（SHA-256 {data['digest']}）")
+        if config := data.get("config"):
+            release_config(config)
     return 0
 
 

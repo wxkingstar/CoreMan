@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { assistantsAdmin, type ExtensionPreview, type ExtensionTarget, type ExtensionTool, type ReviewedTool } from '@/api/assistantsAdmin'
+import { assistantsAdmin, type ExtensionPreview, type ExtensionTarget, type ExtensionTool, type ReleaseConfig, type ReviewedTool } from '@/api/assistantsAdmin'
 import LoadState from '@/components/LoadState.vue'
 import { errorMessage } from '@/utils/errors'
 
@@ -12,6 +12,26 @@ const visible = ref(true), loading = ref(false), busy = ref(false), error = ref(
 const targets = ref<ExtensionTarget[]>([])
 const selected = ref<ExtensionTarget | null>(null), preview = ref<ExtensionPreview | null>(null)
 const background = ref(false)
+const groups = ref<string[]>([]), dataSource = ref<string | null>(null)
+const entrypoints = ref<string[]>([]), allowShared = ref(false)
+const scripts = computed(() => {
+  const files = new Set(preview.value?.files)
+  return preview.value?.config?.entrypoints.filter(path => files.has(path) && /^tools\/[A-Za-z0-9_][A-Za-z0-9_-]{0,99}\.py$/.test(path)) ?? []
+})
+const canPublish = computed(() => !preview.value?.config ||
+  (entrypoints.value.length > 0 && (!preview.value.config.env_groups.length || allowShared.value)))
+function formatKeys({ user_env_vars, bindings }: Pick<ReleaseConfig, 'user_env_vars' | 'bindings'>) {
+  return user_env_vars.map(key => bindings?.[key] ? `${key} → ${bindings[key]}` : key).join(', ')
+}
+function formatConfig(config: ReleaseConfig, published = false) {
+  return [
+    [t('assistant.extensions.groups'), config.selected_env_groups.join(', ')],
+    [t('assistant.extensions.dataSource'), config.data_source],
+    [t('assistant.extensions.sharedGroups'), config.env_groups.join(', ')],
+    [t('assistant.extensions.personalKeys'), formatKeys(config)],
+    [t('assistant.extensions.entrypoints'), published && config.entrypoints.join(', ')],
+  ].filter(([, value]) => value).map(row => row.join(' · ')).join('\n')
+}
 const drafts = ref<{ name: string; access?: ExtensionTool['access'] }[]>([])
 const formatTools = (tools: ExtensionTool[]) => tools.map(({ name, access }) => `${name} · ${t('assistant.extensions.' + access)}`).join('\n')
 function conflicts(tool: ReviewedTool) {
@@ -35,6 +55,8 @@ onMounted(load)
 function select(target: ExtensionTarget) {
   selected.value = target
   background.value = false
+  groups.value = []
+  dataSource.value = target.config?.default_data_source ?? null
   drafts.value = target.release?.tools.length
     ? target.release.tools.map(({ name, access }) => ({ name, access }))
     : [{ name: '' }]
@@ -57,14 +79,21 @@ async function prepare(target: ExtensionTarget) {
   }
   busy.value = true
   try {
-    preview.value = await assistantsAdmin.prepare({ skill_id, system_key, revision, tools, background: background.value })
+    entrypoints.value = []
+    allowShared.value = false
+    preview.value = await assistantsAdmin.prepare({
+      skill_id, system_key, revision, tools, background: background.value,
+      ...(target.config && { selected_env_groups: groups.value, data_source: dataSource.value }),
+    })
   } catch (e) { ElMessage.error(errorMessage(e)) }
   finally { busy.value = false }
 }
 async function publish(candidate: ExtensionPreview) {
   busy.value = true
   try {
-    await assistantsAdmin.publish(candidate.id, candidate.digest)
+    await assistantsAdmin.publish(candidate.id, candidate.digest, candidate.config && {
+      entrypoints: entrypoints.value, allow_shared: allowShared.value,
+    })
     ElMessage.success(t('assistant.extensions.published'))
     await load()
   } catch (e) { ElMessage.error(errorMessage(e)) }
@@ -96,6 +125,9 @@ async function revoke(target: ExtensionTarget) {
     </p>
     <template v-if="selected">
       <h3>{{ label(selected) }} · {{ t('assistant.extensions.kind.' + selected.kind) }} · v{{ selected.revision }}</h3>
+      <p v-if="selected.config">
+        {{ t('assistant.extensions.managedHint') }}
+      </p>
       <template v-if="preview">
         <p>{{ t('assistant.extensions.review') }}</p>
         <code>SHA-256 {{ preview.digest }} · {{ preview.size }} B</code>
@@ -131,6 +163,40 @@ async function revoke(target: ExtensionTarget) {
           >{{ t('assistant.extensions.download') }}</a>
         </p>
         <pre v-if="preview.files.length">{{ preview.files.join('\n') }}</pre>
+        <template v-if="preview.config">
+          <pre v-if="formatConfig(preview.config)">{{ formatConfig(preview.config) }}</pre>
+          <p
+            v-if="!scripts.length"
+            class="problem"
+          >
+            {{ t('assistant.extensions.noScripts') }}
+          </p>
+          <template v-else>
+            <strong>{{ t('assistant.extensions.selectScripts') }}</strong>
+            <el-checkbox-group
+              v-model="entrypoints"
+              :max="100"
+              :disabled="busy"
+              :aria-label="t('assistant.extensions.entrypoints')"
+            >
+              <el-checkbox
+                v-for="script in scripts"
+                :key="script"
+                :value="script"
+              >
+                {{ script }}
+              </el-checkbox>
+            </el-checkbox-group>
+            <el-checkbox
+              v-if="preview.config.env_groups.length"
+              v-model="allowShared"
+              data-test="shared"
+              :disabled="busy"
+            >
+              {{ t('assistant.extensions.allowShared') }}
+            </el-checkbox>
+          </template>
+        </template>
       </template>
       <el-form
         v-else
@@ -182,7 +248,49 @@ async function revoke(target: ExtensionTarget) {
             {{ t('assistant.extensions.add') }}
           </el-button>
         </el-form-item>
-        <el-checkbox v-model="background">
+        <template v-if="selected.config">
+          <p v-if="selected.config.env_groups.length">
+            {{ t('assistant.extensions.sharedGroups') }} · {{ selected.config.env_groups.join(', ') }}
+          </p>
+          <p v-if="selected.config.user_env_vars.length">
+            {{ t('assistant.extensions.personalKeys') }} · {{ formatKeys(selected.config) }}
+          </p>
+          <p v-if="selected.config.required_vars.length">
+            {{ t('assistant.extensions.requiredKeys') }} · {{ selected.config.required_vars.join(', ') }}
+          </p>
+          <el-form-item
+            v-if="selected.config.selectable_env_groups.length"
+            :label="t('assistant.extensions.groups')"
+          >
+            <el-checkbox-group v-model="groups">
+              <el-checkbox
+                v-for="group in selected.config.selectable_env_groups"
+                :key="group"
+                :value="group"
+              >
+                {{ group }}
+              </el-checkbox>
+            </el-checkbox-group>
+          </el-form-item>
+          <el-form-item
+            v-if="selected.config.data_sources.length"
+            :label="t('assistant.extensions.dataSource')"
+          >
+            <el-radio-group v-model="dataSource">
+              <el-radio
+                v-for="source in selected.config.data_sources"
+                :key="source"
+                :value="source"
+              >
+                {{ source }}
+              </el-radio>
+            </el-radio-group>
+          </el-form-item>
+        </template>
+        <el-checkbox
+          v-else
+          v-model="background"
+        >
           {{ t('assistant.extensions.background') }}
         </el-checkbox>
       </el-form>
@@ -219,7 +327,7 @@ async function revoke(target: ExtensionTarget) {
               {{ t('assistant.extensions.configure') }}
             </el-button>
             <el-button
-              v-if="target.release"
+              v-if="target.release && target.can_revoke !== false"
               :disabled="busy"
               type="danger"
               plain
@@ -243,6 +351,12 @@ async function revoke(target: ExtensionTarget) {
           {{ t(target.release.background ? 'assistant.extensions.background' : 'assistant.extensions.attended') }}
           <code>SHA-256 {{ target.release.digest }} · {{ target.release.size }} B</code>
           <pre v-if="target.release.tools.length">{{ formatTools(target.release.tools) }}</pre>
+          <template v-if="target.release.config">
+            <pre>{{ formatConfig(target.release.config, true) }}</pre>
+            <div class="hint">
+              {{ t('assistant.extensions.managedHint') }}
+            </div>
+          </template>
         </template>
       </article>
     </div>
@@ -260,6 +374,7 @@ async function revoke(target: ExtensionTarget) {
       <el-button
         v-if="preview"
         type="primary"
+        :disabled="!canPublish"
         :loading="busy"
         data-test="publish"
         @click="publish(preview)"
@@ -286,6 +401,8 @@ header { display: flex; align-items: center; flex-wrap: wrap; justify-content: s
 .tool .el-input { flex: 1 1 180px; }
 .hint { line-height: 1.6; margin-bottom: 8px; }
 .hint, code { color: var(--el-text-color-secondary); font-size: 12px; }
+.el-checkbox { height: auto; min-height: 32px; max-width: 100%; white-space: normal; }
+.el-checkbox :deep(.el-checkbox__label), p { overflow-wrap: anywhere; }
 .problem { color: var(--el-color-danger); }
 code { display: block; margin-top: 6px; }
 code, pre, strong, h3 { overflow-wrap: anywhere; }

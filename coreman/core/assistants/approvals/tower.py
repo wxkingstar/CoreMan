@@ -22,7 +22,7 @@ from typing import Any
 
 import httpx
 
-from coreman.core.assistants.approvals import attachments
+from coreman.core.assistants.approvals import attachments, catalog
 from coreman.core.cloud_proxy import tower_gate
 from coreman.core.config import Settings
 
@@ -100,8 +100,12 @@ def request_body(tool: str, calls: list[dict[str, Any]]) -> bytes:
     文件以文件名、大小与 SHA-256 出现（`attachments.public`）：被批准的是这份内容，
     临时桶里的对象名不参与哈希。
     """
+    payload = [attachments.public(call["arguments"]) for call in calls]
+    if tool == catalog.SKILL_RUN:
+        for args, call in zip(payload, calls, strict=True):
+            args["owner_id"] = call["owner_id"]
     return json.dumps(
-        {"tool": tool, "calls": [attachments.public(call["arguments"]) for call in calls]},
+        {"tool": tool, "calls": payload},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),

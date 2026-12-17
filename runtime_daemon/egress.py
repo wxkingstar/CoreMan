@@ -80,6 +80,7 @@ class Policy:
 
     allowed: frozenset[tuple[str, int]]
     upstream: Mapping[tuple[str, int], str | None] = field(default_factory=dict)
+    public_only: bool = False
 
     def permits(self, host: str, port: int) -> bool:
         return (host.lower(), port) in self.allowed
@@ -130,18 +131,30 @@ async def _dial(address: str, port: int):
     return await asyncio.open_connection(address, port)
 
 
-def _forbidden(address: str) -> bool:
+def _forbidden(address: str, public_only: bool = False) -> bool:
     ip = ipaddress.ip_address(address.split("%", 1)[0])
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
         ip = ip.ipv4_mapped
+    if public_only:
+        if not ip.is_global or ip.is_multicast or ip.is_reserved:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and (
+            ip.is_site_local or ip.sixtofour is not None or ip.teredo is not None
+        ):
+            return True
     return ip.is_loopback or ip.is_link_local or ip.is_unspecified
 
 
-async def _open(host: str, port: int, proxy: str | None):
+async def _open(host: str, port: int, proxy: str | None, *, public_only: bool = False):
     """连目的地；有上游代理时先向它发 CONNECT（解析交给代理），直连时先解析并拒绝回环/链路本地。"""
+    # 技能只能直连已核验的公网 IP，不让上游再做一次可能不同的解析。
+    if public_only and proxy:
+        raise _Refused
     if not proxy:
-        addresses = await asyncio.wait_for(_resolve(host, port), CONNECT_TIMEOUT)
-        if not addresses or any(_forbidden(a) for a in addresses):
+        # 绝对域名禁止系统追加内网搜索后缀。
+        name = host + "." if public_only else host
+        addresses = await asyncio.wait_for(_resolve(name, port), CONNECT_TIMEOUT)
+        if not addresses or any(_forbidden(a, public_only) for a in addresses):
             raise _Refused
         last: Exception = OSError("no address")
         for address in addresses:
@@ -278,7 +291,10 @@ class Egress:
             return
         try:
             remote_reader, remote_writer = await _open(
-                host, port, self.policy.upstream.get((host, port))
+                host,
+                port,
+                self.policy.upstream.get((host, port)),
+                public_only=self.policy.public_only,
             )
         except _Refused:
             self.denied += 1

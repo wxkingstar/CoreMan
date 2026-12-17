@@ -230,6 +230,11 @@ async def open_request(
             session, cipher, cap, bot, user, body, base_url=base_url, issuance=issuance, now=now
         )
     parsed = policy.parse_request(body)
+    if any(policy.SKILL_BINDING.match(field.key) for field in parsed.fields):
+        if bot.kind != "assistant" or bot.owner_id != user.id:
+            raise CredentialError("invalid_fields", "技能专属凭证只能由本人绑定到个人助理")
+        if not parsed.save:
+            raise CredentialError("invalid_fields", "技能专属凭证仅支持保存绑定，请设置 save=true")
     if cap.origin_kind == "cron" and parsed.deliver is not None:
         raise CredentialError("invalid_fields", "定时任务里不能直接投递：请在对话里发起")
     if cap.origin_kind == "cron" and not parsed.save:
@@ -1076,7 +1081,7 @@ async def _picked(
         except ValueError:
             raise CredentialError("invalid_values", f"「{label}」选择的凭证不存在") from None
         found = await session.get(PersonalCredential, credential_id)
-        if found is None or found.user_id != user_id:
+        if found is None or found.user_id != user_id or not policy.same_scope(key, found.env_key):
             raise CredentialError("invalid_values", f"「{label}」选择的凭证不存在")
         out[key] = credential_id
     return out

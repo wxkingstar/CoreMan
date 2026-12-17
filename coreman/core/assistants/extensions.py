@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import re
@@ -14,7 +15,7 @@ import yaml
 from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.assistants import eligibility, web_access
+from coreman.core.assistants import eligibility, managed_skills, web_access
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AssistantRelease,
@@ -53,11 +54,21 @@ def system_digest(system: BusinessSystem) -> str:
 def skill_problem(skill: Skill, pooled: bool) -> str | None:
     if skill.mcp_sso:
         return "个人身份 MCP 自动开放，无需发布"
-    if reason := global_skills.problem(skill, pooled=pooled):
+    if reason := global_skills.problem(
+        skill, pooled=pooled, owner_inputs=managed_skills.configured(skill)
+    ):
         return reason
     if not skill_policy.NAME.fullmatch(skill.name):
         return "技能名不符合平台规范"
-    if skill.env_groups or skill.user_env_vars or skill.selectable_env_groups or skill.data_sources:
+    if managed_skills.configured(skill):
+        info = managed_skills.options(skill)
+        if not set(info["required_vars"]) <= info["bindings"].keys() or (
+            skill.user_env_vars and not info["bindings"] and not skill.env_groups
+        ):
+            return "个人凭证名受保护或过长"
+    elif (
+        skill.env_groups or skill.user_env_vars or skill.selectable_env_groups or skill.data_sources
+    ):
         return "助理全局技能不能注入密钥、环境预设或数据源，请改用业务系统授权"
     if skill.install_type == "mcp" and not (skill.mcp_oauth and pooled):
         return "仅支持平台账号池的远程 MCP"
@@ -201,7 +212,7 @@ async def active(session: AsyncSession, *, unattended: bool) -> list[tuple[Assis
 
     rows = (
         await session.execute(
-            select(AssistantRelease, Skill, SkillSource.version, SkillMcpPool.skill_id)
+            select(AssistantRelease, Skill, SkillSource.version, SkillMcpPool.skill_id, User.role)
             .select_from(AssistantRelease)
             .join(User, User.id == AssistantRelease.set_by)
             .join(Skill, Skill.id == AssistantRelease.skill_id)
@@ -212,7 +223,13 @@ async def active(session: AsyncSession, *, unattended: bool) -> list[tuple[Assis
         )
     ).all()
     out = []
-    for row, skill, version, pool_id in rows:
+    for row, skill, version, pool_id, role in rows:
+        if managed_skills.configured(skill) != bool(row.skill_config):
+            continue
+        if row.skill_config and (
+            unattended or role != managed_skills.ADMIN or not row.skill_config["entrypoints"]
+        ):
+            continue
         if unattended and not row.background:
             continue
         if (
@@ -249,15 +266,35 @@ async def prepare(
         "domains": domains,
         "reads": 0,
     }
+    managed = []
+    ready = None
     for release, name in entries:
         rid = str(release.id)
         if release.tools:
             scope["mcp"].append(rid)
         elif not personal:
+            if config := release.skill_config:
+                if ready is None:
+                    ready = await managed_skills.pool(session, bot_id) is not None
+                if not ready:
+                    continue
+                scope.setdefault("managed", {})[name] = rid
+                detail = name + "：" + "、".join(config["entrypoints"])
+                if config["bindings"]:
+                    detail += (
+                        "；个人凭证用安全表单按绑定名保存（save=true，不进入本轮环境）："
+                        + "、".join(config["bindings"].values())
+                    )
+                managed.append(detail)
             scope["skills"].append(rid)
             names.append(name)
             skills.append(
-                {"release_id": rid, "name": name, "size": release.size, "sha256": release.digest}
+                {
+                    "release_id": rid,
+                    "name": name,
+                    "size": config["guide_size"] if config else release.size,
+                    "sha256": config["guide_digest"] if config else release.digest,
+                }
             )
     await session.execute(
         update(AssistantTranscript)
@@ -270,6 +307,11 @@ async def prepare(
     note = "平台统一管理技能和 MCP，不能自行安装。工作目录本轮结束即清空，长期规则目录为 /files。"
     if names:
         note += " 本轮已加载：" + "、".join(names) + "。"
+    if managed:
+        note += (
+            " 以下脚本只通过 assistant_skill_run(skill, entrypoint, args) 调用，逐次经 Tower 审批。"
+            "参数不要带凭证，只能访问白名单域名，不能读取当前工作区。" + "。".join(managed) + "。"
+        )
     if personal:
         note += " 本轮含个人凭证，暂停加载技能包。"
     if domains:
@@ -291,7 +333,12 @@ async def download(
     release_id: uuid.UUID,
 ) -> bytes | None:
     statement = (
-        select(AssistantRelease.archive, AssistantRelease.digest)
+        select(
+            AssistantRelease.archive,
+            AssistantRelease.digest,
+            AssistantRelease.skill_config,
+            User.role,
+        )
         .select_from(AssistantTranscript)
         .join(Bot, Bot.id == AssistantTranscript.bot_id)
         .join(AssistantSettings, AssistantSettings.bot_id == Bot.id)
@@ -321,4 +368,12 @@ async def download(
     if not row or not row[0]:
         return None
     data = cipher.decrypt_bytes(row[0], aad(release_id))
-    return data if hashlib.sha256(data).hexdigest() == row[1] else None
+    if hashlib.sha256(data).hexdigest() != row[1]:
+        return None
+    if row[2]:
+        if row[3] != managed_skills.ADMIN:
+            return None
+        data = await asyncio.to_thread(managed_skills.guide, data)
+        if hashlib.sha256(data).hexdigest() != row[2]["guide_digest"]:
+            return None
+    return data
