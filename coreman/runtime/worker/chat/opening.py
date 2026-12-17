@@ -572,7 +572,7 @@ class OpenStage(ChatStageBase):
                 )
         transcript = None
         if is_assistant(bot):
-            from coreman.core.assistants import transcripts
+            from coreman.core.assistants import extensions, runtime, transcripts
             from coreman.runtime.worker.chat.assistant_runtime import AssistantDispatchError
 
             if relay.runtime_node_id is None:
@@ -580,6 +580,10 @@ class OpenStage(ChatStageBase):
             # 个人助理的一轮在节点的沙箱里跑：定下续不续上一轮的转录（续不上就换新会话）。
             # 之后用到会话的地方都用 prepare 返回的这一份；出意外就不派。
             try:
+                if not runtime.supports_extensions(
+                    await session.get(RuntimeNode, relay.runtime_node_id), relay.model_provider
+                ):
+                    raise AssistantDispatchError
                 info, transcript = await transcripts.prepare(
                     session,
                     bot=bot,
@@ -617,11 +621,8 @@ class OpenStage(ChatStageBase):
         # An alert turn is started by external text with nobody watching, so read-only is enforced
         # by withholding the means to write: bot and skill env, the cloud proxy, the catalog MCP.
         alert_turn = ctx.task.payload.get("origin") == alert_sources.ORIGIN
-        # 个人助理里平台触发的一轮（含带入站事件的审批结果回合）无人在场，输入可能来自别人发给
-        # 所有者的消息：业务系统令牌、业务系统 MCP、操作目录与云签名代理照常以所有者身份挂上，
-        # 但不能当场写——经云签名代理与目录代理的写由服务端暂存并提交所有者审批（不能提审批的
-        # 轮次拒绝），持令牌直连的系统（含 MCP）只靠本轮块的只读说明；所有者的个人凭证不挂。
-        # 冷启动归纳口吻的那一轮用不到这些，一样都不挂。机器人自己配的静态环境变量不受影响。
+        # 助理后台轮次不挂所有者的个人凭证，代理写操作须走审批，冷启动不挂业务能力。
+        # 所有助理均不挂直连系统令牌、静态环境变量或自行安装的 MCP。
         unattended = platform_turns.unattended(ctx.task)
         cold_start = ctx.task.kind == COLD_START_KIND
         # 任务群里的讨论汇总（技术负责人固定、有别人说话）：这一轮不以任何人的身份做事，
@@ -688,7 +689,7 @@ class OpenStage(ChatStageBase):
             session_id=str(info.relay_session_id),
             speaker=intake.speaker,
             bot_env={}
-            if alert_turn or discussion
+            if is_assistant(bot) or alert_turn or discussion
             else await effective_env(session, ctx.cipher, bot),
         )
         if ctx.task.payload.get("origin") != "dispatch":
@@ -718,7 +719,7 @@ class OpenStage(ChatStageBase):
             # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。池里的账号是技能的
             # 凭据，代理只认员工和技能、不分读写：告警回合与讨论汇总不下发技能的环境变量
             # （上面的 bot_env），这份凭据同样不下发。
-            if not (alert_turn or discussion):
+            if not (is_assistant(bot) or alert_turn or discussion):
                 await mcp_pool.mount(
                     session,
                     env,
@@ -901,6 +902,8 @@ class OpenStage(ChatStageBase):
 
         extra = ""
         personal_secrets: frozenset[str] = frozenset()
+        ctx.personal_credentials_injected = False
+        ctx.assistant_offline = False
         # 个人助理调度来的一轮：所有者不在场，凡是要他当场点卡片、或以他的飞书 / 企微身份行事的
         # 能力都不挂（个人工具、本人定时任务、群文档、向员工或同事求助、凭证索取）；只注入他在
         # 这位员工名下已保存的凭证，并在本轮块里写明这一轮怎么作答。
@@ -1041,6 +1044,27 @@ class OpenStage(ChatStageBase):
             relay_session_id=info.relay_session_id,
             event_id=intake.inbound.id,
         )
+        from coreman.runtime.worker.chat import personal
+
+        assistant_extensions = None
+        if transcript is not None:
+            assistant_extensions, extension_note = await extensions.prepare(
+                session,
+                bot_id=bot.id,
+                transfer=transcript.transfer,
+                task_id=ctx.task.id,
+                unattended=unattended,
+                withheld=alert_turn
+                or cold_start
+                or joined
+                or discussion
+                or bot_help
+                or ctx.assistant_offline
+                or not personal.mounted(env)
+                or ctx.task.payload.get("origin") == "dispatch",
+                personal=ctx.personal_credentials_injected,
+            )
+            ctx.turn_notes.append(extension_note)
         if is_assistant(bot):
             # 个人助理：本轮挂了哪些业务系统（读写级别）与云产品写进本轮块，已可用的缺口记为解决。
             # 告警与冷启动不是替所有者办事的一轮，清单不列、也不比对缺口。级别按这一轮实际下发的
@@ -1056,7 +1080,6 @@ class OpenStage(ChatStageBase):
                     else "unattended"
                     if unattended
                     else "attended",
-                    mcp_supported=mcp_ok,
                     mounted=catalog_mount is not None,
                     cloud_attached=ctx.cloud_proxy_ready
                     and intake.speaker.user_id is not None
@@ -1097,7 +1120,6 @@ class OpenStage(ChatStageBase):
         ctx.private_turn = (
             wecom_personal.mounted(env) or ctx.task.kind == BOT_HELP_KIND or intake.solo
         )
-        from coreman.runtime.worker.chat import personal
 
         # 挂了本人的个人工具：对话记录上记下（见 records.log_entry），这个会话不写接续摘要。
         # 按这里实际下发的凭证认，不靠各驱动报上来的工具名。
@@ -1134,6 +1156,7 @@ class OpenStage(ChatStageBase):
             resume_fallback=resume_fallback,
             fork_session_id=fork_session_id,
             sandbox=transcript is not None,
+            assistant_extensions=assistant_extensions,
             transcript=transcript.body() if transcript is not None else None,
             live_owner=live.owner if live else "",
             live_deadline=live.deadline if live else None,

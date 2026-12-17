@@ -228,6 +228,28 @@ async def test_global_needs_the_pool(client, db_session, monkeypatch):
     assert "账号池" in refused.json()["message"]
 
 
+async def test_approved_write_never_rotates_after_a_limited_response(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    from coreman.core.systems_catalog import mcp_client
+
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch)
+    cipher = client._transport.app.state.cipher
+    listing = await mcp_pool.call(db_session, cipher, skill, 1, "tools/list", {}, fresh=True)
+    name = "get_design_context"
+    rule = {
+        "name": name,
+        "access": "write",
+        "schema_digest": mcp_client.tool_digest(listing["result"], name),
+    }
+    upstream.limited.update(("A", "B"))
+    result = await mcp_pool.call(
+        db_session, cipher, skill, 2, "tools/call", {"name": name, "arguments": {}}, approved=rule
+    )
+    assert "error" in result
+    assert sum(method == "tools/call" for _, method in upstream.calls) == 1
+
+
 async def test_calls_rotate_away_from_a_limited_account(
     client, db_session, db_engine, monkeypatch, upstream
 ):

@@ -61,7 +61,7 @@ from runtime_daemon.logs import (
     rotate_copytruncate,
 )
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
-from runtime_daemon.sandbox import remove_tree
+from runtime_daemon.sandbox import EXTENSIONS, remove_tree
 from runtime_daemon.seats import (
     SeatLogins,
     Seats,
@@ -1541,6 +1541,7 @@ class Daemon:
                 cap[SANDBOX_CAPABILITY] = self.assistant.capability(provider) is True
             except Exception:  # noqa: BLE001 自检结果出错按不支持处理，不影响普通轮次
                 cap[SANDBOX_CAPABILITY] = False
+            cap[EXTENSIONS] = cap[SANDBOX_CAPABILITY] and provider in self.assistant.extensions
             if cap["installed"]:
                 try:
                     await self.heal_driver(provider)
@@ -1643,6 +1644,8 @@ class Daemon:
         if live_path:
             return live.validate(path, data)
         if path == "/v1/chat/completions":
+            if "assistant_extensions" in data and data.get("sandbox") is not True:
+                raise ValueError("受管助理必须在沙箱中运行")
             joining = data.get("live_join", False)
             if joining is not False:
                 # 写进已在后台阶段的会话：驱动只用会话标识和消息，进程形态的字段（工作目录、

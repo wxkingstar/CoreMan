@@ -156,7 +156,15 @@ async def test_starting_fresh_removes_unresolved_gaps_and_withdraws_requests(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
     bot, owner = await owner_with_key(db_session)
-    db_session.add(BusinessSystem(key="orders", name="订单系统", allowed_bot_ids=[]))
+    db_session.add(
+        BusinessSystem(
+            key="orders",
+            name="订单系统",
+            token_delivery="proxy",
+            openapi_url="https://orders.example.com/openapi.json",
+            allowed_bot_ids=[],
+        )
+    )
     await followups.add(db_session, bot.id, category="promised", title="查订单")
     await gaps.report(
         db_session, bot.id, kind="business_system", key="orders", need="查订单", followup_seqs=[1]

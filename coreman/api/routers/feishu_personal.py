@@ -18,7 +18,7 @@ from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.objects import serve
 from coreman.api.security import verify_csrf
 from coreman.core import personal_schedules as schedules
-from coreman.core.assistants import compiling
+from coreman.core.assistants import compiling, extension_tools
 from coreman.core.assistants import tools as assistant_tools
 from coreman.core.assistants.approvals import tower
 from coreman.core.assistants.records import is_assistant
@@ -111,6 +111,10 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
         if assistant:
             # 个人助理：写类工具改为提交审批（没有 approval 组的轮次不列出），另加助理自有的工具。
             definitions = assistant_tools.definitions(definitions, groups=groups, personal=personal)
+            if personal and current:
+                definitions += await extension_tools.definitions(
+                    session, scope, capability.session_id
+                )
         # 本人定时任务只在所有者亲自发起的轮次里有：无人在场的轮次（交回、审批结果、下班整理、
         # 冷启动的口吻样本）输入可能来自别人，不能替所有者建定时任务，所以不列出。
         if not scope.scheduled and not scope.unattended:
@@ -144,6 +148,19 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 )
             elif not current:
                 value = {"error": "authorization_changed"}
+            elif assistant and personal and name in extension_tools.TOOLS:
+                from coreman.api.routers.systems_catalog import issuance
+
+                value = await extension_tools.dispatch(
+                    session,
+                    cipher,
+                    scope,
+                    capability.session_id,
+                    name,
+                    arguments,
+                    lambda: issuance(request),
+                    tower.config(request.app.state.settings),
+                )
             else:
                 relay = files.FileRelay(request.app.state.settings, cipher)
                 if assistant:

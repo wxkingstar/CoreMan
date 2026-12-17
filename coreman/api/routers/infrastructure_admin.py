@@ -752,7 +752,15 @@ async def get_grants(
     if not is_bot_admin(user, bot, await member_ids_of(session, bot_id)):
         raise forbidden()
     keys, writes = await current_grants(session, bot_id)
-    return {"code": 0, "data": {"system_keys": keys, "write_keys": writes, "version": bot.version}}
+    return {
+        "code": 0,
+        "data": {
+            "system_keys": keys,
+            "write_keys": writes,
+            "version": bot.version,
+            "is_assistant": bot.kind == "assistant",
+        },
+    }
 
 
 @router.put("/bots/{bot_id}/system-grants")
@@ -779,7 +787,15 @@ async def put_grants(
         comment=body.comment,
     )
     await persist(session, commit=True)
-    return {"code": 0, "data": {"system_keys": keys, "write_keys": writes, "version": bot.version}}
+    return {
+        "code": 0,
+        "data": {
+            "system_keys": keys,
+            "write_keys": writes,
+            "version": bot.version,
+            "is_assistant": bot.kind == "assistant",
+        },
+    }
 
 
 async def sync_companions(
@@ -795,6 +811,9 @@ async def sync_companions(
 
     仍被其他已授权系统用作配套的技能不卸载。
     """
+    if bot.kind == "assistant":
+        # 系统授权不附带安装权，个人助理的配套技能只由全局发布。
+        return [], []
     installed: list[str] = []
     for system in granted:
         if system.key in before or system.companion_skill_id is None:

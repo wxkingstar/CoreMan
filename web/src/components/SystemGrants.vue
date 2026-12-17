@@ -11,7 +11,7 @@ const emit = defineEmits<{ saved: [] }>()
 const { t } = useI18n()
 const loading = ref(false), busy = ref(false), version = ref(0), loadError = ref('')
 const keys = ref<string[]>([]), saved = ref<string[]>([]), options = ref<BusinessSystem[]>([])
-// 允许平台代理执行写操作的系统：只对令牌交付方式为「平台代理」且已勾选的系统有意义
+const isAssistant = ref(false)
 const writes = ref<string[]>([]), savedWrites = ref<string[]>([])
 const same = (a: string[], b: string[]) => a.length === b.length && a.every(k => b.includes(k))
 const dirty = computed(() => !same(keys.value, saved.value) || !same(writes.value.filter(k => keys.value.includes(k)), savedWrites.value))
@@ -22,10 +22,10 @@ const envOf = (s: BusinessSystem): SystemEnvironment => s.environment === 'test'
 const shown = computed(() => options.value.filter(s => envOf(s) === env.value))
 const checkedIn = (e: SystemEnvironment) => options.value.filter(s => envOf(s) === e && keys.value.includes(s.key)).length
 function setWrite(key: string, on: boolean) { writes.value = on ? [...new Set([...writes.value, key])] : writes.value.filter(k => k !== key) }
-// 配套技能：保存后新授权的系统会自动安装，撤销的系统会卸掉随它装上的技能
+// 普通机器人的配套技能：保存后新授权的系统会自动安装，撤销的系统会卸掉随它装上的技能
 const skillNames = ref<Record<string, string>>({})
 function companionChange(system: BusinessSystem): 'install' | 'uninstall' | null {
-  if (!system.companion_skill_id) return null
+  if (isAssistant.value || !system.companion_skill_id) return null
   const now = keys.value.includes(system.key), before = saved.value.includes(system.key)
   return now && !before ? 'install' : !now && before ? 'uninstall' : null
 }
@@ -33,13 +33,14 @@ async function load() {
   loading.value = true; loadError.value = ''
   try {
     const grants = await systems.grants(props.botId)
+    isAssistant.value = grants.is_assistant
     keys.value = [...grants.system_keys]; saved.value = grants.system_keys; version.value = grants.version
     writes.value = [...grants.write_keys]; savedWrites.value = grants.write_keys
     const all: BusinessSystem[] = []
     for (let page = 1; ; page++) { const data = await systems.list(page); all.push(...data.items); if (all.length >= data.total || !data.items.length) break }
     options.value = all.filter(s => s.enabled && (s.allowed_bot_ids === null || s.allowed_bot_ids.includes(props.botId)))
     // 技能名只用于提示，取不到时提示里不写名字
-    if (options.value.some(s => s.companion_skill_id)) {
+    if (!isAssistant.value && options.value.some(s => s.companion_skill_id)) {
       void allSkills().then(rows => { skillNames.value = Object.fromEntries(rows.map(s => [s.id, s.name])) }, () => {})
     }
   } catch (e) { loadError.value = errorMessage(e); ElMessage.error(loadError.value) } finally { loading.value = false }
@@ -130,7 +131,7 @@ onMounted(load)
           >{{ system.description }}</span>
         </el-checkbox>
         <div
-          v-if="system.token_delivery === 'proxy' && keys.includes(system.key)"
+          v-if="keys.includes(system.key) && (system.token_delivery === 'proxy' || (isAssistant && system.token_delivery === 'mcp'))"
           class="grant-write"
         >
           <el-switch
@@ -139,7 +140,12 @@ onMounted(load)
             size="small"
             @update:model-value="(on: string | number | boolean) => setWrite(system.key, on === true)"
           />
-          <span>{{ t('infra.allowWrite') }}</span>
+          <div>
+            {{ t('infra.allowWrite') }}
+            <div v-if="system.token_delivery === 'mcp'">
+              {{ t('assistant.extensions.writeApproval') }}
+            </div>
+          </div>
         </div>
         <div
           v-if="companionChange(system)"

@@ -180,6 +180,7 @@ class AssistantTranscript(Base):
     session_id: Mapped[uuid.UUID] = mapped_column(Uuid)
     blob_enc: Mapped[bytes | None] = mapped_column(LargeBinary)
     size: Mapped[int] = mapped_column(BigInteger, server_default=text("0"))
+    pending_extensions: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
     pending_transfer: Mapped[uuid.UUID | None] = mapped_column(Uuid)
     pending_node_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid, ForeignKey("runtime_nodes.id", ondelete="SET NULL")

@@ -435,6 +435,11 @@ async def fix_for(session: AsyncSession, bot_id: uuid.UUID, row: AssistantGap) -
     system = await session.get(BusinessSystem, row.key)
     if system is None or not system.enabled or system.key in RESERVED_SYSTEM_KEYS:
         return "admin"
+    if system.token_delivery != "proxy":
+        from coreman.core.assistants import extensions
+
+        if not await extensions.published_system(session, system, write=need_write(row)):
+            return "admin"
     if system.allowed_bot_ids is None or bot_id in system.allowed_bot_ids:
         return "self_grant"
     return "request"

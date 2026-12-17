@@ -148,6 +148,7 @@ class Capability(BaseModel):
     # 守护进程自检通过、能在沙箱里跑个人助理的轮次（见 runtime_daemon/sandbox.py）。旧节点没有，
     # 也就收不到助理的轮次。写坏的值（非布尔真值）按没有处理，不让心跳被拒。
     assistant_sandbox_v1: StrictBool = False
+    assistant_extensions_v1: StrictBool = False
     # 节点能在多个席位之间切换（见 runtime_daemon/seats.py）。旧节点没有，管理台提示升级。
     seat_switch_v1: StrictBool = False
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
@@ -171,7 +172,7 @@ class Capability(BaseModel):
     workspace_env_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
-    @field_validator("assistant_sandbox_v1", mode="before")
+    @field_validator("assistant_sandbox_v1", "assistant_extensions_v1", mode="before")
     @classmethod
     def sandbox_flag(cls, value: object) -> bool:
         return value is True
@@ -886,6 +887,33 @@ async def _transfer_slot() -> AsyncIterator[None]:
         yield
     finally:
         TRANSFER_SLOTS.release()
+
+
+@router.get("/assistant-skills/{transfer}/{release_id}")
+async def assistant_skill_download(
+    transfer: uuid.UUID,
+    release_id: uuid.UUID,
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> Response:
+    from coreman.core.assistants import extensions
+
+    node_id = (await node_auth(request, session)).id
+    await session.rollback()
+    async with _transfer_slot():
+        try:
+            data = await extensions.download(
+                session,
+                request.app.state.cipher,
+                node_id=node_id,
+                transfer=transfer,
+                release_id=release_id,
+            )
+        except DecryptError:
+            data = None
+    if data is None:
+        raise ApiError(404, 404, "技能包不可用")
+    return Response(data, media_type="application/octet-stream", headers=NO_STORE)
 
 
 @router.get("/assistant-transcripts/{transfer}")

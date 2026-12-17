@@ -2,7 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessage, ElMessageBox } from 'element-plus'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), deprovision: vi.fn() } }))
+vi.mock('@/api/assistantsAdmin', () => ({ assistantsAdmin: { list: vi.fn(), deprovision: vi.fn(), extensions: vi.fn() } }))
 
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
 import { i18n } from '@/i18n'
@@ -71,6 +71,15 @@ describe('personal assistants (admin)', () => {
     vi.mocked(assistantsAdmin.list).mockResolvedValue({ items: [] })
     const wrapper = render(); await flushPromises()
     expect(wrapper.text()).toContain(t('assistant.admin.empty'))
+    wrapper.unmount()
+  })
+
+  it('opens global release management even before any assistant is provisioned', async () => {
+    vi.mocked(assistantsAdmin.list).mockResolvedValue({ items: [] })
+    vi.mocked(assistantsAdmin.extensions).mockResolvedValue({ targets: [] })
+    const wrapper = render(); await flushPromises()
+    await wrapper.get('[data-test="extensions"]').trigger('click'); await flushPromises()
+    expect(assistantsAdmin.extensions).toHaveBeenCalled()
     wrapper.unmount()
   })
 

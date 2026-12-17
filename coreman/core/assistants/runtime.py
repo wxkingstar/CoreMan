@@ -1,7 +1,7 @@
 """个人助理用哪台运行时：只派到能在沙箱里跑的节点；池里挑助理最少的节点；节点不可用就暂停。
 
-- 能派的节点：在线、启用、没在排空，且这种 AI 的能力里声明了 `assistant_sandbox_v1`（守护进程
-  启动自检通过，见 runtime_daemon/sandbox.py）。macOS、容器里没有用户命名空间、没装 bubblewrap、
+- 能派的节点：在线、启用、没在排空，且提供方通过沙箱和全局扩展两项自检
+  （见 runtime_daemon/sandbox.py）。macOS、容器里没有用户命名空间、没装 bubblewrap、
   还没升级的节点都不会声明它。
 - 能绑的实例：助理池里的（`relay_servers.assistant_pool`），或所有者本人的私有运行时。
 - 开通（1F）调 `pick_pool_relay` 选池里助理最少的在线节点；之后每轮都不重新选（设计「不做」）。
@@ -59,6 +59,12 @@ def node_sandboxed(node: RuntimeNode, provider: str | None = None) -> bool:
     )
 
 
+def supports_extensions(node: RuntimeNode | None, provider: str) -> bool:
+    if node is None or not node_sandboxed(node, provider):
+        return False
+    return bool(node.capabilities[provider].get("assistant_extensions_v1") is True)
+
+
 def unavailable_reason(relay: RelayServer, node: RuntimeNode | None) -> str | None:
     """这个实例现在能不能跑助理的一轮；能跑返回 None。"""
     if not relay_available(relay) or node is None or not node.is_active:
@@ -67,7 +73,7 @@ def unavailable_reason(relay: RelayServer, node: RuntimeNode | None) -> str | No
         return "runtime_offline"
     if node.draining:
         return "runtime_draining"
-    if not node_sandboxed(node, relay.model_provider):
+    if not supports_extensions(node, relay.model_provider):
         return "sandbox_unsupported"
     cap = (node.capabilities or {}).get(relay.model_provider) or {}
     if cap.get("login") != "ready":
@@ -158,7 +164,10 @@ def assignment_error(
 
 
 async def switch_target_error(
-    session: AsyncSession, relay: RelayServer, node: RuntimeNode | None, owner_id: uuid.UUID | None
+    session: AsyncSession,
+    relay: RelayServer,
+    node: RuntimeNode | None,
+    owner_id: uuid.UUID | None,
 ) -> str | None:
     """助理改绑到这个实例的校验：`assignment_error` 之外，目标节点还要与普通员工隔开。"""
     problem = assignment_error(relay, node, owner_id)
@@ -336,7 +345,7 @@ async def pool_admission_error(
     """
     if relay.visibility == "private":
         return "私有运行时不能加入助理池"
-    if node is None or not node_sandboxed(node, relay.model_provider):
+    if node is None or not supports_extensions(node, relay.model_provider):
         return "该运行时还不能隔离运行个人助理，请先升级并确认节点自检通过"
     if not node.machine_fingerprint or node.uid is None:
         return "该节点没有上报本机指纹与系统用户，请先升级运行时"

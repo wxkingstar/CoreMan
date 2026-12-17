@@ -241,7 +241,7 @@ export type PromptSettings = { [K in PromptSegment as `prompt_${K}`]: string }
 /** 个人助理的开通范围：`listed` 时只有名单里的人与部门（含下级部门）能开通。 */
 export interface AssistantEligibility { mode: 'all' | 'listed'; department_ids: string[]; user_ids: string[] }
 export type AssistantBackend = 'claude' | 'codex'
-/** 平台设置里个人助理的四项（`coreman/core/settings_schema.py`）。 */
+/** 个人助理的平台设置（`coreman/core/settings_schema.py`）。 */
 export interface AssistantPlatformSettings {
   assistant_eligibility: AssistantEligibility
   /** 开通时按顺序挑第一个助理池里有可用节点的。 */
@@ -250,6 +250,7 @@ export interface AssistantPlatformSettings {
   assistant_node_concurrency: number
   /** 每位助理每天的轮次预算默认值，10–20000。 */
   assistant_daily_turn_budget: number
+  assistant_web_domains: string[]
 }
 export interface SettingsOut extends PromptSettings, Partial<AssistantPlatformSettings> {
   bootstrap_admin_enabled: boolean

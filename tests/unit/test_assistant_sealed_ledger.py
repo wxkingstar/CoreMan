@@ -246,6 +246,9 @@ RAW_STATEMENTS = {
 # 文件 → insert / update / 构造这些模型的语句条数：内容列都经过 sealed.seal_values，或只写元数据。
 # 在已登记的文件里新增一条写语句同样会失败。
 WRITE_STATEMENTS = {
+    # 受管扩展仅更新交接范围和读取计数，不取转录内容或个人配置。
+    "coreman/core/assistants/extensions.py": 1,
+    "coreman/core/assistants/extension_tools.py": 1,
     "coreman/core/api_tasks/service.py": 1,  # 合成入站事件，载荷封存
     "coreman/core/work_tasks/execute.py": 1,  # 任务开工的合成入站事件，载荷封存
     # 调度单：经 ORM 新建（flush 钩子封存目标员工与问题）

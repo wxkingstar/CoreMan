@@ -14,6 +14,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Text,
     UniqueConstraint,
     Uuid,
@@ -135,6 +136,35 @@ class GlobalSkill(Base):
         Uuid, ForeignKey("skills.id", ondelete="CASCADE"), primary_key=True
     )
     # 自动安装以设置人的名义排队；设置人停用或失去委员会身份后需有人重新勾选。
+    set_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"))
+    set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
+
+
+class AssistantRelease(Base):
+    """助理全局发布。一个目录项可同时有一份候选和一份生效快照。"""
+
+    __tablename__ = "assistant_releases"
+    __table_args__ = (
+        CheckConstraint("(skill_id IS NULL) <> (system_key IS NULL)", name="target"),
+        UniqueConstraint("skill_id", "published"),
+        UniqueConstraint("system_key", "published"),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    skill_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid, ForeignKey("skills.id", ondelete="CASCADE")
+    )
+    system_key: Mapped[str | None] = mapped_column(
+        Text, ForeignKey("systems.key", ondelete="CASCADE")
+    )
+    published: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    revision: Mapped[int] = mapped_column(Integer)
+    source_version: Mapped[int | None] = mapped_column(Integer)
+    background: Mapped[bool] = mapped_column(Boolean)
+    tools: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    digest: Mapped[str] = mapped_column(Text)
+    size: Mapped[int] = mapped_column(Integer)
+    expanded: Mapped[int] = mapped_column(Integer)
+    archive: Mapped[bytes | None] = mapped_column(LargeBinary, deferred=True)
     set_by: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("users.id"))
     set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=text("now()"))
 

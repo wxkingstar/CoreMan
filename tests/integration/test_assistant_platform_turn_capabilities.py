@@ -47,6 +47,7 @@ async def equipped(session: AsyncSession, monkeypatch: pytest.MonkeyPatch) -> Bo
             name="库存",
             base_url=BASE_URL,
             openapi_url=SPEC_URL,
+            token_delivery="proxy",
             default_for_all_bots=True,
             allowed_bot_ids=None,
         )

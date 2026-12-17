@@ -16,46 +16,21 @@ def system(
 
 
 @pytest.mark.parametrize(
-    ("delivery", "write", "mode", "mcp", "mounted", "expected"),
+    ("delivery", "write", "mode", "mounted", "delivered", "expected"),
     [
-        ("proxy", True, "attended", False, True, "confirm"),
-        ("proxy", True, "unattended", False, True, "approval"),
-        ("proxy", False, "attended", False, True, "read"),
-        ("proxy", True, "attended", False, False, "unsupported"),
-        ("env", False, "attended", False, False, "confirm"),
-        ("env", True, "unattended", False, False, "read"),
-        ("mcp", False, "attended", False, False, "unsupported"),
-        ("mcp", False, "attended", True, False, "confirm"),
+        ("proxy", True, "attended", True, True, "confirm"),
+        ("proxy", True, "unattended", True, True, "approval"),
+        ("proxy", False, "attended", True, True, "read"),
+        ("proxy", True, "attended", False, True, "unsupported"),
+        ("proxy", True, "attended", True, False, "withheld"),
+        ("env", False, "attended", True, True, "unsupported"),
+        ("mcp", True, "attended", True, True, "unsupported"),
     ],
 )
 def test_level(
-    delivery: str, write: bool, mode: str, mcp: bool, mounted: bool, expected: str
+    delivery: str, write: bool, mode: str, mounted: bool, delivered: bool, expected: str
 ) -> None:
-    got = cap.level(system(delivery), write, mode=mode, mcp_supported=mcp, mounted=mounted)  # type: ignore[arg-type]
-    assert got == expected
-
-
-@pytest.mark.parametrize(
-    ("delivery", "mcp", "mounted", "expected"),
-    [
-        # 这一轮没拿到（没人点名、发言者身份不可用、签发失败、调度回合）：标成没下发，不说可读写。
-        ("env", False, False, "withheld"),
-        ("mcp", True, False, "withheld"),
-        ("proxy", False, True, "withheld"),
-        # 运行环境本来就不支持的仍按不支持说。
-        ("mcp", False, False, "unsupported"),
-        ("proxy", False, False, "unsupported"),
-    ],
-)
-def test_level_not_delivered(delivery: str, mcp: bool, mounted: bool, expected: str) -> None:
-    got = cap.level(
-        system(delivery),  # type: ignore[arg-type]
-        True,
-        mode="attended",
-        mcp_supported=mcp,
-        mounted=mounted,
-        delivered=False,
-    )
+    got = cap.level(system(delivery), write, mode=mode, mounted=mounted, delivered=delivered)  # type: ignore[arg-type]
     assert got == expected
 
 
@@ -66,8 +41,9 @@ def test_level_not_delivered(delivery: str, mcp: bool, mounted: bool, expected: 
         ("proxy", True, "https://orders.example.com/openapi.json", 2),
         # 没有 OpenAPI 地址的代理系统调不了：和没授权一样。
         ("proxy", True, None, 0),
-        ("env", False, None, 2),
-        ("mcp", False, None, 2),
+        ("env", False, None, 0),
+        ("mcp", False, None, 1),
+        ("mcp", True, None, 2),
     ],
 )
 def test_grant_rank(delivery: str, write: bool, openapi: str | None, expected: int) -> None:

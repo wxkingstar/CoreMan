@@ -353,6 +353,7 @@ async def test_admin_switches_delivery_and_write_grants(
         "system_keys": ["stock"],
         "write_keys": ["stock"],
         "version": current["version"] + 1,
+        "is_assistant": False,
     }
     # Old clients that do not send write_keys keep the write permission of retained systems.
     r = await client.put(

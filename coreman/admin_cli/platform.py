@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import mimetypes
+import os
 import sys
+import unicodedata
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from coreman.admin_cli import output
 from coreman.admin_cli.base import add_yes, changed, group, leaf, on_off, read_text, require_yes
@@ -36,6 +40,7 @@ CHATS = "/api/admin/chat-logs"
 TASKS = "/api/admin/work-tasks"
 REPO_GATES = "/api/admin/repo-gates"
 ASSISTANTS = "/api/admin/assistants"
+EXTENSIONS = f"{ASSISTANTS}/extensions"
 ONBOARDING = "/api/admin/onboarding"
 # 设置页里篇幅很长的提示词段落：show 只显示字数，全文用 get 看。
 LONG_TEXT = 80
@@ -1935,14 +1940,40 @@ async def repo_gates_remove(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 def register_assistants(sub: Any) -> None:
-    ops = group(
-        sub, "assistants", "个人助理：谁开通了、在哪、运行状况；可停用某人的助理（平台管理员）"
-    )
+    ops = group(sub, "assistants", "个人助理运行状况、停用与全局扩展（AI 委员会与平台管理员）")
     leaf(ops, "list", "列出所有个人助理（只有元数据，不含任何内容）", assistants_list)
+    ref = "所有者的登录名或姓名，或助理 id（可只写开头几位）"
     p = leaf(ops, "deprovision", "停用某人的个人助理（不可撤销）", assistants_deprovision)
+    p.add_argument("assistant", metavar="助理", help=ref)
+    add_yes(p)
+    ext = group(ops, "extensions", "为所有个人助理统一发布技能与 MCP")
+    leaf(ext, "list", "列出全局目录、当前版本与发布状态", extensions_list)
+    p = leaf(ext, "prepare", "生成候选，替换同一项的旧候选", extensions_prepare)
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("--skill-id", type=UUID, help="目录里的 Git 或账号池 MCP 技能 id")
+    target.add_argument("--system-key", help="业务系统 MCP 标识")
+    p.add_argument("--revision", type=int, required=True, help="list 中的目录版本")
     p.add_argument(
-        "assistant", metavar="助理", help="所有者的登录名或姓名，或助理 id（可只写开头几位）"
+        "--tool",
+        action="append",
+        metavar="NAME:ACCESS",
+        help=(
+            "MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批），可重复。"
+            "上游声明会修改数据的工具只能发布为写。"
+        ),
     )
+    p.add_argument("--background", action="store_true", help="允许后台任务使用")
+    add_yes(p)
+    p = leaf(ext, "archive", "下载本人生成的 Git 候选包并校验摘要", extensions_archive)
+    p.add_argument("release_id", type=UUID, help="候选 id")
+    p.add_argument("--digest", required=True, help="prepare 返回的 SHA-256")
+    p.add_argument("-o", "--output", required=True, help="保存为新的 tar.gz 文件")
+    p = leaf(ext, "publish", "全局发布本人核对过的候选，替换当前发布", extensions_publish)
+    p.add_argument("release_id", type=UUID, help="候选 id")
+    p.add_argument("--digest", required=True, help="核对过的完整 SHA-256")
+    add_yes(p)
+    p = leaf(ext, "revoke", "全局撤回发布或删除候选", extensions_revoke)
+    p.add_argument("release_id", type=UUID, help="发布或候选 id")
     add_yes(p)
 
 
@@ -1996,16 +2027,23 @@ async def assistants_list(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
-async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> int:
+async def resolve_assistant(c: AdminClient, ref: str) -> dict[str, Any]:
     rows = (await c.get(ASSISTANTS))["items"]
-    ref = args.assistant
-    row = one(
-        [r for r in rows if r["bot_id"].startswith(ref)]
-        or [r for r in rows if ref in (r["owner"]["login_name"], r["owner"]["display_name"])],
+    return one(
+        [
+            r
+            for r in rows
+            if r["bot_id"].startswith(ref)
+            or ref in (r["owner"]["login_name"], r["owner"]["display_name"])
+        ],
         ref,
         "个人助理",
         lambda r: f"{r['bot_id'][:8]}（{assistant_owner(r)}）",
     )
+
+
+async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> int:
+    row = await resolve_assistant(c, args.assistant)
     require_yes(args, f"停用 {assistant_owner(row)} 的个人助理")
     data = await c.request(
         "POST", f"{ASSISTANTS}/{row['bot_id']}/deprovision", body={"confirm": True}
@@ -2014,6 +2052,113 @@ async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> in
         output.dump(data)
     else:
         print(f"已开始停用 {assistant_owner(row)} 的个人助理（{data['state']}）")
+    return 0
+
+
+async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
+    rows = (await c.get(EXTENSIONS))["targets"]
+    if args.json:
+        output.dump(rows)
+    else:
+        output.table(
+            rows,
+            [
+                ("类型", "kind"),
+                ("名称", "name"),
+                ("技能 id 或系统标识", lambda r: r["skill_id"] or r["system_key"]),
+                ("版本", "revision"),
+                ("发布 id", lambda r: r["release"] and r["release"]["id"]),
+                ("有效", lambda r: r["release"] and r["release"]["valid"]),
+                ("后台", lambda r: r["release"] and r["release"]["background"]),
+                ("问题", "problem"),
+            ],
+        )
+    return 0
+
+
+async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
+    target = {"skill_id": str(args.skill_id)} if args.skill_id else {"system_key": args.system_key}
+    require_yes(args, f"为 {args.skill_id or args.system_key} 生成候选并替换旧候选")
+    tools = []
+    for item in args.tool or []:
+        name, _, access = item.rpartition(":")
+        if not name or access not in ("read", "write"):
+            raise CliError("--tool 请指定工具名:read 或工具名:write")
+        if len(name) > 128 or any(c.isspace() or unicodedata.category(c) == "Cc" for c in name):
+            raise CliError("工具名最长 128 个字符，不能包含空白或控制字符")
+        tools.append({"name": name, "access": access})
+    data = await c.request(
+        "POST",
+        f"{EXTENSIONS}/prepare",
+        body={**target, "revision": args.revision, "tools": tools, "background": args.background},
+    )
+    if args.json:
+        output.dump(data)
+    else:
+        output.fields(
+            data,
+            [
+                ("候选 id", "id"),
+                ("SHA-256", "digest"),
+                ("后台", "background"),
+                ("文件", lambda r: json.dumps(r["files"], ensure_ascii=False)),
+            ],
+        )
+        if data["tools"]:
+            print(
+                "上游声明会修改数据的工具只能发布为写。未声明时由管理员核实。"
+                "read 直接调用，write 需所有者逐次在 Tower 审批。"
+            )
+            output.table(
+                data["tools"],
+                [
+                    ("工具", "name"),
+                    ("管理员选择", "access"),
+                    ("readOnlyHint", "readOnlyHint"),
+                    ("destructiveHint", "destructiveHint"),
+                    ("参数摘要", "schema_digest"),
+                ],
+            )
+    return 0
+
+
+async def extensions_archive(c: AdminClient, args: argparse.Namespace) -> int:
+    resp = await c.http.get(f"{EXTENSIONS}/{args.release_id}/archive")
+    if resp.status_code != 200:
+        raise CliError(f"下载候选包失败（HTTP {resp.status_code}）")
+    digest = hashlib.sha256(resp.content).hexdigest()
+    if digest != args.digest:
+        raise CliError("候选包摘要不匹配，未保存")
+    try:
+        fd = os.open(args.output, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(resp.content)
+    except OSError as exc:
+        raise CliError(f"无法保存候选包 {args.output}：{exc.strerror}") from None
+    if args.json:
+        output.dump({"id": args.release_id, "digest": digest, "output": args.output})
+    else:
+        print(f"已校验并保存到 {args.output}（SHA-256 {digest}）")
+    return 0
+
+
+async def extensions_publish(c: AdminClient, args: argparse.Namespace) -> int:
+    require_yes(args, f"全局发布 {args.release_id} 并替换当前发布")
+    data = await c.request("PUT", f"{EXTENSIONS}/{args.release_id}", body={"digest": args.digest})
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已全局发布 {data['id']}（SHA-256 {data['digest']}）")
+    return 0
+
+
+async def extensions_revoke(c: AdminClient, args: argparse.Namespace) -> int:
+    require_yes(args, f"撤回全局发布或删除候选 {args.release_id}")
+    data = await c.request("DELETE", f"{EXTENSIONS}/{args.release_id}")
+    if args.json:
+        output.dump(data)
+    else:
+        print(f"已撤回 {args.release_id}")
     return 0
 
 

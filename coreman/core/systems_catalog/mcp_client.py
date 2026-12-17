@@ -7,11 +7,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import SchemaError, ValidationError
+from jsonschema.validators import validator_for
+from referencing import Registry
+from referencing.exceptions import Unresolvable
 
 from coreman.core.relay.safe_transport import RegisteredTransport
 
@@ -70,7 +76,7 @@ def _message(response: httpx.Response, want: int) -> dict[str, Any]:
         raise McpError("MCP 服务返回的不是 JSON") from None
     if isinstance(item, list):
         item = next((i for i in item if isinstance(i, dict) and i.get("id") == want), None)
-    if not isinstance(item, dict):
+    if not isinstance(item, dict) or item.get("id") != want:
         raise McpError("MCP 服务没有返回结果")
     return item
 
@@ -94,15 +100,96 @@ def _text(result: dict[str, Any]) -> str:
     return text[:TEXT_MAX]
 
 
-async def call_tool(
+def tool_definition(listing: dict[str, Any], name: str) -> dict[str, Any]:
+    found = [t for t in listing.get("tools", []) if isinstance(t, dict) and t.get("name") == name]
+    if len(found) != 1:
+        raise McpError("未找到唯一的工具定义")
+    return found[0]
+
+
+def tool_digest(listing: dict[str, Any], name: str) -> str:
+    tool = tool_definition(listing, name)
+    return hashlib.sha256(json.dumps(tool, sort_keys=True).encode()).hexdigest()
+
+
+def check_schema(schema: dict[str, Any]) -> None:
+    if not isinstance(schema, dict) or schema.get("type") != "object":
+        raise McpError("工具输入必须是对象")
+    validator = validator_for(schema, default=Draft202012Validator)
+    meta = validator.META_SCHEMA
+    if "$schema" in schema and schema["$schema"].rstrip("#") != str(
+        meta.get("$id", meta.get("id"))
+    ).rstrip("#"):
+        raise McpError("不支持的输入定义版本")
+    validator.check_schema(schema)
+
+
+def _strict(schema: Any, *, modern: bool, boundary: bool = True) -> Any:
+    """在对象边界拒绝额外字段。组合分支共用一个对象，不能逐个分支封闭。"""
+    if not isinstance(schema, dict):
+        return schema
+    out = dict(schema)
+    for key in ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas"):
+        if key in schema:
+            out[key] = {
+                k: _strict(v, modern=modern, boundary=key != "dependentSchemas")
+                for k, v in schema[key].items()
+            }
+    for key in ("items", "prefixItems", "allOf", "anyOf", "oneOf", "then", "else"):
+        if key in schema:
+            value = schema[key]
+            nested = key in ("items", "prefixItems")
+            if isinstance(value, list):
+                out[key] = [_strict(v, modern=modern, boundary=nested) for v in value]
+            else:
+                out[key] = _strict(value, modern=modern, boundary=nested)
+    if boundary and "additionalProperties" not in schema and "unevaluatedProperties" not in schema:
+        if modern:
+            out["unevaluatedProperties"] = False
+        elif "$ref" not in schema:
+            out["additionalProperties"] = False
+    return out
+
+
+def valid_arguments(schema: dict[str, Any], arguments: Any) -> bool:
+    if not isinstance(arguments, dict):
+        return False
+    try:
+        raw = json.dumps(arguments, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        if len(raw.encode()) > 16384:
+            return False
+        # 空 registry 不会为上游定义中的引用发起网络请求。
+        validator = validator_for(schema, default=Draft202012Validator)
+        validator(schema, registry=Registry()).validate(arguments)
+        strict = _strict(schema, modern="unevaluatedProperties" in validator.VALIDATORS)
+        validator(strict, registry=Registry()).validate(arguments)
+    except (TypeError, ValueError, RecursionError, SchemaError, ValidationError, Unresolvable):
+        return False
+    return True
+
+
+def requires_write(hints: dict[str, Any]) -> bool:
+    return hints.get("readOnlyHint") is False or hints.get("destructiveHint") is True
+
+
+def verify_tool(listing: dict[str, Any], rule: dict[str, Any]) -> None:
+    if rule["access"] == "read":
+        tool = tool_definition(listing, rule["name"])
+        if requires_write(tool.get("annotations") or {}):
+            raise McpError("上游声明会修改数据的工具只能发布为写")
+    if tool_digest(listing, rule["name"]) != rule["schema_digest"]:
+        raise McpError("工具定义已变更，需重新审核")
+
+
+async def _exchange(
     url: str,
     token: str,
-    name: str,
-    arguments: dict[str, Any],
     *,
+    name: str | None = None,
+    arguments: dict[str, Any] | None = None,
+    approved: dict[str, Any] | None = None,
     http: httpx.AsyncClient | None = None,
-) -> ToolResult:
-    """调一次工具。没调成抛 `McpError`；调成了（不论工具说成没成）返回 `ToolResult`。"""
+) -> dict[str, Any]:
     client = http or make_http(url)
     headers = {
         "Authorization": f"Bearer {token}",
@@ -137,6 +224,21 @@ async def call_tool(
             url, headers=headers, json={"jsonrpc": "2.0", "method": "notifications/initialized"}
         )
         _check(ready)
+        if name is None or approved is not None:
+            response = await client.post(
+                url,
+                headers=headers,
+                json={"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
+            )
+            _check(response)
+            listing = _message(response, 3).get("result")
+            if not isinstance(listing, dict):
+                raise McpError("读取工具清单失败")
+            if name is None:
+                return listing
+            if not approved or approved["name"] != name:
+                raise McpError("未审核的工具")
+            verify_tool(listing, approved)
         response = await client.post(
             url,
             headers=headers,
@@ -148,16 +250,39 @@ async def call_tool(
             },
         )
         _check(response)
-        reply = _message(response, 2)
+        return _message(response, 2)
     except httpx.HTTPError as exc:
         raise McpError(f"连不上 MCP 服务（{type(exc).__name__}）") from None
     finally:
         if http is None:
             await client.aclose()
+
+
+async def list_tools(
+    url: str, token: str, *, http: httpx.AsyncClient | None = None
+) -> dict[str, Any]:
+    return await _exchange(url, token, http=http)
+
+
+async def call_tool(
+    url: str,
+    token: str,
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    http: httpx.AsyncClient | None = None,
+    approved: dict[str, Any] | None = None,
+) -> ToolResult:
+    """调一次工具。指定审核规则时，在同一上游会话中复查清单。"""
+    reply = await _exchange(
+        url, token, name=name, arguments=arguments, http=http, approved=approved
+    )
     if "error" in reply:
         error = reply["error"] or {}
         return ToolResult(False, str(error.get("message") or "工具调用出错")[:TEXT_MAX])
-    result = reply.get("result") or {}
+    result = reply.get("result")
+    if not isinstance(result, dict):
+        raise McpError("MCP 服务没有返回结果")
     data = result.get("structuredContent")
     return ToolResult(
         not bool(result.get("isError")), _text(result), data if isinstance(data, dict) else {}

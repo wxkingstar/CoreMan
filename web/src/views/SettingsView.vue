@@ -552,7 +552,7 @@ defineExpose({ form })
     >
       {{ t('assistant.platform.title') }}
     </h3>
-    <AssistantPlatformSettings />
+    <AssistantPlatformSettings :is-platform-admin="isPlatformAdmin" />
     <h3
       id="settings-notifications"
       class="cm-section-title"

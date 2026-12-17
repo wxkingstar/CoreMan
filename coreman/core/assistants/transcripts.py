@@ -78,7 +78,10 @@ async def prepare(
     if not info.is_new:
         row = (
             await session.execute(
-                select(AssistantTranscript.pending_transfer, AssistantTranscript.size)
+                select(
+                    AssistantTranscript.pending_transfer,
+                    AssistantTranscript.size,
+                )
                 .where(_key(bot.id, info.relay_session_id))
                 .with_for_update()
             )
@@ -114,6 +117,7 @@ async def prepare(
         stmt.on_conflict_do_update(
             index_elements=[AssistantTranscript.bot_id, AssistantTranscript.session_id],
             set_={
+                "pending_extensions": None,
                 "pending_transfer": transfer,
                 "pending_node_id": node_id,
                 "updated_at": datetime.now(UTC),
@@ -185,7 +189,7 @@ async def release(
     result = await session.execute(
         update(AssistantTranscript)
         .where(_key(bot_id, session_id), AssistantTranscript.pending_transfer == transfer)
-        .values(pending_transfer=None, pending_node_id=None)
+        .values(pending_transfer=None, pending_node_id=None, pending_extensions=None)
     )
     return bool(getattr(result, "rowcount", 0))
 
@@ -233,6 +237,7 @@ async def upload(
     )
     if row is None:
         return "stale"
+    row.pending_extensions = None
     row.pending_transfer = None
     row.pending_node_id = None
     row.updated_at = datetime.now(UTC)

@@ -3,6 +3,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { assistantsAdmin, type AssistantRow } from '@/api/assistantsAdmin'
+import AssistantExtensions from '@/components/AssistantExtensions.vue'
 import LoadState from '@/components/LoadState.vue'
 import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
@@ -10,6 +11,7 @@ import { formatDateTime } from '@/utils/format'
 const { t } = useI18n()
 const rows = ref<AssistantRow[] | null>(null)
 const error = ref(''), loading = ref(false)
+const showExtensions = ref(false)
 
 async function load() {
   loading.value = true; error.value = ''
@@ -42,13 +44,26 @@ onMounted(load)
       <p class="cm-page-intro">
         {{ t('assistant.admin.intro') }}
       </p>
-      <el-button
-        :loading="loading"
-        @click="load"
-      >
-        {{ t('assistant.page.refresh') }}
-      </el-button>
+      <div>
+        <el-button
+          type="primary"
+          data-test="extensions"
+          @click="showExtensions = true"
+        >
+          {{ t('assistant.extensions.title') }}
+        </el-button>
+        <el-button
+          :loading="loading"
+          @click="load"
+        >
+          {{ t('assistant.page.refresh') }}
+        </el-button>
+      </div>
     </div>
+    <AssistantExtensions
+      v-if="showExtensions"
+      @closed="showExtensions = false"
+    />
     <LoadState
       :loading="loading && !rows"
       :error="error"

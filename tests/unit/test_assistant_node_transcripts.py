@@ -21,6 +21,33 @@ def names(data: bytes) -> list[str]:
         return sorted(tar.getnames())
 
 
+def test_managed_transcripts_omit_project_settings_on_both_sides(tmp_path):
+    source = tmp_path / "source"
+    target = tmp_path / "target"
+    real = "config/projects/-work/s1.jsonl"
+    memory = "config/projects/-work/memory/MEMORY.md"
+    touch(source / real)
+    touch(source / memory)
+    data = transcripts.pack(source, "claude", "s1")
+    assert data
+    (target / "skills").mkdir(parents=True)
+    transcripts.unpack(target, "claude", "s1", data)
+    assert (target / real).exists() and not (target / memory).exists()
+    touch(target / memory)
+    packed = transcripts.pack(target, "claude", "s1")
+    assert packed and names(packed) == [real]
+
+
+def test_managed_codex_thread_cannot_pass_cli_options(tmp_path):
+    source = tmp_path / "source"
+    touch(source / "driver/s1/codex_thread.txt", b"--search")
+    data = transcripts.pack(source, "codex", "s1")
+    assert data
+    (tmp_path / "skills").mkdir()
+    with pytest.raises(transcripts.BadBundle):
+        transcripts.unpack(tmp_path, "codex", "s1", data)
+
+
 def test_claude_bundle_holds_only_projects(tmp_path):
     touch(tmp_path / "config/projects/-work/s1.jsonl", b'{"type":"user"}\n')
     touch(tmp_path / "config/history.jsonl")

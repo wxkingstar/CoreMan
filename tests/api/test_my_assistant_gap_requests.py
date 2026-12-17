@@ -34,6 +34,8 @@ async def _seed(
     **system: Any,
 ) -> tuple[Bot, User]:
     bot, owner = await owner_with_key(db_session)
+    system.setdefault("token_delivery", "proxy")
+    system.setdefault("openapi_url", "https://orders.example.com/openapi.json")
     db_session.add(
         BusinessSystem(
             key="orders",
@@ -104,7 +106,7 @@ async def test_a_gap_reported_while_readable_grants_write(
 async def test_a_grant_that_cannot_resolve_the_gap_is_refused(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
-    # 持令牌直连的系统授权了就是最高级别：报的时候已经是这个级别，再开也解决不了。
+    # 已经有最高级别的写授权，再开也解决不了。
     bot, _ = await _seed(client, db_session, None, seen_rank=2)
     version = bot.version
     r = await client.post(f"{URL}/gaps/G001/grant")

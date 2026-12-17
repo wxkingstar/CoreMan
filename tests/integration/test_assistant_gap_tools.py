@@ -145,7 +145,15 @@ CIPHER = Cipher(MASTER)
 
 async def _requestable(db_session: AsyncSession) -> tuple[Bot, User, Scope]:
     bot, owner, scope = await assistant_turn(db_session)
-    db_session.add(BusinessSystem(key="orders", name="订单系统", allowed_bot_ids=[]))
+    db_session.add(
+        BusinessSystem(
+            key="orders",
+            name="订单系统",
+            token_delivery="proxy",
+            openapi_url="https://orders.example.com/openapi.json",
+            allowed_bot_ids=[],
+        )
+    )
     await gaps.report(
         db_session,
         bot.id,
@@ -292,7 +300,15 @@ async def test_gap_request_asks_for_write_when_read_was_already_there(
 
 async def test_gap_request_errors(db_session: AsyncSession) -> None:
     bot, _, scope = await assistant_turn(db_session)
-    db_session.add(BusinessSystem(key="orders", name="订单系统", allowed_bot_ids=None))
+    db_session.add(
+        BusinessSystem(
+            key="orders",
+            name="订单系统",
+            token_delivery="proxy",
+            openapi_url="https://orders.example.com/openapi.json",
+            allowed_bot_ids=None,
+        )
+    )
     await gaps.report(
         db_session, bot.id, kind="business_system", key="orders", need="查订单", followup_seqs=[]
     )

@@ -1,0 +1,284 @@
+<script setup lang="ts">
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { onMounted, ref } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { assistantsAdmin, type ExtensionPreview, type ExtensionTarget, type ExtensionTool, type ReviewedTool } from '@/api/assistantsAdmin'
+import LoadState from '@/components/LoadState.vue'
+import { errorMessage } from '@/utils/errors'
+
+const { t } = useI18n()
+defineEmits<{ closed: [] }>()
+const visible = ref(true), loading = ref(false), busy = ref(false), error = ref('')
+const targets = ref<ExtensionTarget[]>([])
+const selected = ref<ExtensionTarget | null>(null), preview = ref<ExtensionPreview | null>(null)
+const background = ref(false)
+const drafts = ref<{ name: string; access?: ExtensionTool['access'] }[]>([])
+const formatTools = (tools: ExtensionTool[]) => tools.map(({ name, access }) => `${name} · ${t('assistant.extensions.' + access)}`).join('\n')
+function conflicts(tool: ReviewedTool) {
+  return tool.access === 'read'
+    ? tool.readOnlyHint === false || tool.destructiveHint === true
+    : tool.readOnlyHint === true
+}
+const label = (target: ExtensionTarget) => target.system_key ? `${target.name} (${target.system_key})` : target.name
+
+async function load() {
+  selected.value = null
+  preview.value = null
+  loading.value = true
+  error.value = ''
+  try { targets.value = (await assistantsAdmin.extensions()).targets }
+  catch (e) { error.value = errorMessage(e) }
+  finally { loading.value = false }
+}
+onMounted(load)
+
+function select(target: ExtensionTarget) {
+  selected.value = target
+  background.value = false
+  drafts.value = target.release?.tools.length
+    ? target.release.tools.map(({ name, access }) => ({ name, access }))
+    : [{ name: '' }]
+}
+async function prepare(target: ExtensionTarget) {
+  const { skill_id, system_key, revision } = target
+  const tools: ExtensionTool[] = []
+  if (target.kind !== 'git') {
+    for (const { name, access } of drafts.value) {
+      if (!name || [...name].length > 128 || /[\p{White_Space}\p{Cc}]/u.test(name) || tools.some((tool) => tool.name === name)) {
+        ElMessage.error(t('assistant.extensions.invalidTool', { name }))
+        return
+      }
+      if (!access) {
+        ElMessage.error(t('assistant.extensions.chooseAccess', { name }))
+        return
+      }
+      tools.push({ name, access })
+    }
+  }
+  busy.value = true
+  try {
+    preview.value = await assistantsAdmin.prepare({ skill_id, system_key, revision, tools, background: background.value })
+  } catch (e) { ElMessage.error(errorMessage(e)) }
+  finally { busy.value = false }
+}
+async function publish(candidate: ExtensionPreview) {
+  busy.value = true
+  try {
+    await assistantsAdmin.publish(candidate.id, candidate.digest)
+    ElMessage.success(t('assistant.extensions.published'))
+    await load()
+  } catch (e) { ElMessage.error(errorMessage(e)) }
+  finally { busy.value = false }
+}
+async function revoke(target: ExtensionTarget) {
+  if (!target.release) return
+  try {
+    await ElMessageBox.confirm(t('assistant.extensions.revokePrompt', { name: label(target) }), t('assistant.extensions.revoke'), { type: 'warning' })
+    busy.value = true
+    await assistantsAdmin.revoke(target.release.id)
+    ElMessage.success(t('assistant.extensions.revoked'))
+    await load()
+  } catch (e) { if (e !== 'cancel' && e !== 'close') ElMessage.error(errorMessage(e)) }
+  finally { busy.value = false }
+}
+</script>
+<template>
+  <el-dialog
+    v-model="visible"
+    :title="t('assistant.extensions.title')"
+    width="min(760px, calc(100vw - 32px))"
+    :close-on-click-modal="false"
+    @closed="$emit('closed')"
+  >
+    <p>{{ t('assistant.extensions.scope') }}</p>
+    <template v-if="selected">
+      <h3>{{ label(selected) }} · {{ t('assistant.extensions.kind.' + selected.kind) }} · v{{ selected.revision }}</h3>
+      <template v-if="preview">
+        <p>{{ t('assistant.extensions.review') }}</p>
+        <code>SHA-256 {{ preview.digest }} · {{ preview.size }} B</code>
+        <p>{{ t(preview.background ? 'assistant.extensions.background' : 'assistant.extensions.attended') }}</p>
+        <p v-if="preview.tools.length">
+          {{ t('assistant.extensions.hints') }}
+        </p>
+        <article
+          v-for="tool in preview.tools"
+          :key="tool.name"
+        >
+          <strong>{{ tool.name }}</strong> ·
+          <el-tag :type="tool.access === 'write' ? 'warning' : 'info'">
+            {{ t('assistant.extensions.' + tool.access) }}
+          </el-tag>
+          <div>readOnlyHint · {{ tool.readOnlyHint ?? '—' }}　destructiveHint · {{ tool.destructiveHint ?? '—' }}</div>
+          <div
+            v-if="conflicts(tool)"
+            class="problem"
+          >
+            {{ t('assistant.extensions.conflict') }}
+          </div>
+          <details v-if="tool.inputSchema || tool.schema_digest">
+            <summary>inputSchema</summary>
+            <code v-if="tool.schema_digest">{{ tool.schema_digest }}</code>
+            <pre v-if="tool.inputSchema">{{ JSON.stringify(tool.inputSchema, null, 2) }}</pre>
+          </details>
+        </article>
+        <p v-if="preview.files.length">
+          <a
+            :href="'/api/admin/assistants/extensions/' + preview.id + '/archive'"
+            download
+          >{{ t('assistant.extensions.download') }}</a>
+        </p>
+        <pre v-if="preview.files.length">{{ preview.files.join('\n') }}</pre>
+      </template>
+      <el-form
+        v-else
+        label-position="top"
+        :disabled="busy"
+        @submit.prevent
+      >
+        <el-form-item
+          v-if="selected.kind !== 'git'"
+          :label="t('assistant.extensions.tools')"
+        >
+          <div class="hint">
+            {{ t('assistant.extensions.toolsHint') }}
+          </div>
+          <div
+            v-for="(tool, index) in drafts"
+            :key="index"
+            class="tool"
+          >
+            <el-input
+              v-model="tool.name"
+              :aria-label="t('assistant.extensions.toolName')"
+              :placeholder="t('assistant.extensions.toolName')"
+              @input="tool.access = undefined"
+            />
+            <el-radio-group v-model="tool.access">
+              <el-radio-button value="read">
+                {{ t('assistant.extensions.read') }}
+              </el-radio-button>
+              <el-radio-button value="write">
+                {{ t('assistant.extensions.write') }}
+              </el-radio-button>
+            </el-radio-group>
+            <el-button
+              v-if="drafts.length > 1"
+              link
+              type="danger"
+              data-test="remove"
+              @click="drafts.splice(index, 1)"
+            >
+              {{ t('assistant.extensions.remove') }}
+            </el-button>
+          </div>
+          <el-button
+            :disabled="drafts.length >= 32"
+            data-test="add"
+            @click="drafts.push({ name: '' })"
+          >
+            {{ t('assistant.extensions.add') }}
+          </el-button>
+        </el-form-item>
+        <el-checkbox v-model="background">
+          {{ t('assistant.extensions.background') }}
+        </el-checkbox>
+      </el-form>
+    </template>
+    <LoadState
+      v-else-if="loading || error || !targets.length"
+      :loading="loading"
+      :error="error"
+      :empty="!targets.length"
+      @retry="load"
+    />
+    <div
+      v-else
+      class="targets"
+    >
+      <article
+        v-for="target in targets"
+        :key="target.kind + ':' + (target.skill_id ?? target.system_key)"
+      >
+        <header>
+          <strong>{{ label(target) }} · {{ t('assistant.extensions.kind.' + target.kind) }} · v{{ target.revision }}</strong>
+          <div>
+            <el-button
+              :disabled="!!target.problem || busy"
+              data-test="select"
+              @click="select(target)"
+            >
+              {{ t('assistant.extensions.configure') }}
+            </el-button>
+            <el-button
+              v-if="target.release"
+              :disabled="busy"
+              type="danger"
+              plain
+              data-test="revoke"
+              @click="revoke(target)"
+            >
+              {{ t('assistant.extensions.revoke') }}
+            </el-button>
+          </div>
+        </header>
+        <div
+          v-if="target.problem"
+          class="problem"
+        >
+          {{ target.problem }}
+        </div>
+        <template v-if="target.release">
+          <el-tag :type="target.release.valid ? 'success' : 'warning'">
+            {{ t(target.release.valid ? 'assistant.extensions.published' : 'assistant.extensions.invalid') }}
+          </el-tag>
+          {{ t(target.release.background ? 'assistant.extensions.background' : 'assistant.extensions.attended') }}
+          <code>SHA-256 {{ target.release.digest }} · {{ target.release.size }} B</code>
+          <pre v-if="target.release.tools.length">{{ formatTools(target.release.tools) }}</pre>
+        </template>
+      </article>
+    </div>
+    <template
+      v-if="selected"
+      #footer
+    >
+      <el-button
+        :disabled="busy"
+        data-test="back"
+        @click="preview ? preview = null : load()"
+      >
+        {{ t('assistant.extensions.back') }}
+      </el-button>
+      <el-button
+        v-if="preview"
+        type="primary"
+        :loading="busy"
+        data-test="publish"
+        @click="publish(preview)"
+      >
+        {{ t('assistant.extensions.publish') }}
+      </el-button>
+      <el-button
+        v-else
+        type="primary"
+        :loading="busy"
+        data-test="prepare"
+        @click="prepare(selected)"
+      >
+        {{ t('assistant.extensions.prepare') }}
+      </el-button>
+    </template>
+  </el-dialog>
+</template>
+<style scoped>
+.targets { max-height: 54vh; overflow-y: auto; }
+article { padding: 16px 0; border-top: 1px solid var(--el-border-color-lighter); }
+header { display: flex; align-items: center; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-bottom: 8px; }
+.tool { width: 100%; display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
+.tool .el-input { flex: 1 1 180px; }
+.hint { line-height: 1.6; margin-bottom: 8px; }
+.hint, code { color: var(--el-text-color-secondary); font-size: 12px; }
+.problem { color: var(--el-color-danger); }
+code { display: block; margin-top: 6px; }
+code, pre, strong, h3 { overflow-wrap: anywhere; }
+pre { max-height: 32vh; overflow-y: auto; white-space: pre-wrap; padding: 12px; background: var(--el-fill-color-light); }
+</style>

@@ -621,6 +621,38 @@ coreman assistants deprovision alice --yes   # 所有者的登录名或姓名，
 
 停用不可撤销：撤掉授权、销毁数据密钥、清理工作目录，返回的只是「已开始停用」。开通范围与可选 AI 在平台设置里改（`assistant_eligibility`、`assistant_backends`）。助理里的内容（知识库、跟进事项、设置等）只对所有者本人在管理台里开放，命令行一律不受理。
 
+### 个人助理全局扩展
+
+所有个人助理都由平台统一管理扩展。AI 委员会与平台管理员可发布 Git 技能、账号池 MCP 和业务系统 MCP。个人不能自行安装。业务系统仍需给助理授权。机器人令牌不能发布。
+
+```bash
+coreman assistants extensions list               # 查技能 id、系统标识、版本、发布 id
+```
+
+从目录选一项生成候选。重新生成会替换同一项的旧候选，当前发布保持不变。以下示例中的版本、id 和摘要需换成实际值。
+
+```bash
+coreman assistants extensions prepare --skill-id <技能id> --revision 3 --yes
+coreman assistants extensions archive <候选id> --digest <SHA-256> -o review.tar.gz
+coreman assistants extensions prepare --system-key erp --revision 7 --tool query_orders:read --tool update_order:write --yes
+coreman assistants extensions publish <候选id> --digest <SHA-256> --yes
+coreman assistants extensions revoke <发布或候选id> --yes
+```
+
+- Git 技能先用 `archive` 下载同一候选包，校验通过后只写入新文件。核对包内文件和指令后再发布。
+- 账号池 MCP 用 `--skill-id`，业务系统 MCP 用 `--system-key`。两者都要逐个指定工具的完整名称和权限，`--tool` 可重复。工具名为 1 至 128 个字符，不含空白或控制字符。最后一个冒号后填 `read` 或 `write`。
+- 标为 `read` 的工具可直接调用。标为 `write` 的工具每次调用前均需通过 Tower 由助理所有者审批。发布前请核实工具实际行为，特别是会更改或删除数据的操作。上游声明会修改数据的工具只能发布为写。若上游未声明，管理员须按实际行为判断。
+- 服务端按上游 `inputSchema` 校验参数，包括嵌套对象和数组。上游明确允许的额外字段按其定义校验，其余默认拒绝。可在 `prepare` 时加 `--json` 查看完整参数定义。
+- 默认只供前台使用。允许后台任务使用需在 `prepare` 时加 `--background`。只有生成候选的管理员本人能下载和发布。发布时传入该候选的完整摘要，发布和撤回都对所有个人助理生效。
+
+网页域名白名单沿用平台设置，仅平台管理员能修改。整表替换，空数组关闭。只填完整域名，子域名单独列出，不含协议、端口、路径、通配符或 IP。
+
+```bash
+coreman settings get assistant_web_domains
+coreman settings set 'assistant_web_domains=["docs.example.com","help.example.com"]'
+coreman settings set 'assistant_web_domains=[]'
+```
+
 ## 首次上手引导
 
 需要平台管理员角色。

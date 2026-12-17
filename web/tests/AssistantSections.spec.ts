@@ -156,6 +156,7 @@ describe('board', () => {
     expect(wrapper.get('[data-test="gap-level"]').text()).toBe(t('assistant.board.gap.needLevel', { value: write }))
     await wrapper.get('[data-test="gap-grant"]').trigger('click'); await flushPromises()
     expect(String(confirm.mock.calls[0][0])).toContain(write)
+    expect(String(confirm.mock.calls[0][0])).toContain(t('assistant.board.gap.writeApproval'))
     expect(myAssistant.grantGap).toHaveBeenCalledWith('G007')
     expect(success).not.toHaveBeenCalled()
     expect(warning).toHaveBeenCalledWith(t('assistant.board.gap.grantIncomplete'))

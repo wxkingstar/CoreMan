@@ -281,17 +281,19 @@ async def configure(
     )
     # 本人定时任务的说明由 chat.schedules 统一追加（飞书与企业微信共用）。
     rules, note = feishu_guidance(row, base_url, scheduled=False)
+    workspace_rules = workspace_prompt.WORKSPACE_RULES
     if is_assistant(scope.bot) and ctx.task.kind == SUBTASK_KIND:
         # 子任务轮次：没有审批、交回、设置与派子任务的规则，换成「你现在是子任务」。
-        rules += workspace_prompt.WORKSPACE_RULES + notes_prompt.RULES
+        rules += workspace_rules + notes_prompt.RULES
         rules += followup_prompt.FOLLOWUP_RULES + jobs_prompt.SUBTASK_RULES
         if await compiling.offline(session, scope.bot, ctx.task, row):
+            ctx.assistant_offline = True
             note = OFFLINE_NOTE
     elif is_assistant(scope.bot):
         # 个人助理：写类工具改为提交审批，工作目录不放个人信息，个人内容进知识库，跨天的事记待跟进，
         # 交回事项怎么处理，工作时段与关注的会话怎么改，怎么用子任务、怎么调度公共员工；规则都写进
         # 稳定段。
-        rules += approval_prompt.RULES + workspace_prompt.WORKSPACE_RULES + notes_prompt.RULES
+        rules += approval_prompt.RULES + workspace_rules + notes_prompt.RULES
         rules += followup_prompt.FOLLOWUP_RULES + handover_prompt.RULES + reply_prompt.RULES
         rules += settings_prompt.SETTINGS_RULES + jobs_prompt.RULES + dispatch_prompt.RULES
     ctx.turn_notes.append(note)

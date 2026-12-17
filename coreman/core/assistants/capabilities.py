@@ -71,35 +71,28 @@ def level(
     allow_write: bool,
     *,
     mode: Mode,
-    mcp_supported: bool,
     mounted: bool,
     delivered: bool = True,
 ) -> Level:
-    """与 `system_access` 同一口径：代理系统要挂得上目录，写入看授权；持令牌直连的写靠确认。
-
-    `delivered`：这一轮真的下发了（签出令牌、配上代理）；没有就是本轮没下发（没人点名、发言者
-    身份不可用、签发失败、调度回合），不说可读写。
-    """
-    if system.token_delivery == "mcp" and not mcp_supported:
-        return "unsupported"
-    if system.token_delivery == "proxy" and not (mounted and system.openapi_url):
+    """助理只挂业务目录代理，官方 MCP 按发布清单另行列出。"""
+    if system.token_delivery != "proxy" or not (mounted and system.openapi_url):
         return "unsupported"
     if not delivered:
         return "withheld"
-    if system.token_delivery == "proxy":
-        if not allow_write:
-            return "read"
-        return "approval" if mode == "unattended" else "confirm"
-    return "read" if mode == "unattended" else "confirm"
+    if not allow_write:
+        return "read"
+    return "approval" if mode == "unattended" else "confirm"
 
 
 def grant_rank(system: BusinessSystem, allow_write: bool) -> int:
-    """按授权算的级别，不看这一轮：0 用不了、1 能读、2 能写（持令牌直连的系统令牌本身能写）。"""
+    """按授权算的级别，不看这一轮：0 用不了、1 能读、2 能写。"""
     if system.token_delivery == "proxy":
         if not system.openapi_url:
             return 0
         return 2 if allow_write else 1
-    return 2
+    if system.token_delivery == "mcp":
+        return 2 if allow_write else 1
+    return 0
 
 
 async def _granted(session: AsyncSession, bot_id: uuid.UUID) -> list[tuple[BusinessSystem, bool]]:
@@ -107,6 +100,7 @@ async def _granted(session: AsyncSession, bot_id: uuid.UUID) -> list[tuple[Busin
     from coreman.core.auth.system_access import granted_systems
 
     found = await granted_systems(session, bot_id)
+    found = [system for system in found if system.token_delivery == "proxy"]
     writes = set(
         await session.scalars(
             select(BotSystemGrant.system_key).where(
@@ -122,7 +116,6 @@ async def systems(
     bot_id: uuid.UUID,
     *,
     mode: Mode,
-    mcp_supported: bool,
     mounted: bool,
     delivered: frozenset[str],
 ) -> list[SystemLine]:
@@ -134,7 +127,6 @@ async def systems(
                 system,
                 write,
                 mode=mode,
-                mcp_supported=mcp_supported,
                 mounted=mounted,
                 delivered=system.key in delivered,
             ),
@@ -144,9 +136,17 @@ async def systems(
 
 
 async def system_ranks(session: AsyncSession, bot_id: uuid.UUID) -> dict[str, int]:
-    return {
+    from coreman.core.assistants import extensions
+
+    ranks = {
         system.key: grant_rank(system, write) for system, write in await _granted(session, bot_id)
     }
+    for release, _ in await extensions.active(session, bot_id, unattended=False):
+        if release.system_key:
+            tools = await extensions.allowed_tools(session, bot_id, release)
+            if tools:
+                ranks[release.system_key] = 2 if any(t["access"] == "write" for t in tools) else 1
+    return ranks
 
 
 def cloud_products(deployment: ProxyDeployment) -> list[str]:
@@ -188,15 +188,23 @@ async def current_rank(
     return 0
 
 
-def note(lines: list[SystemLine], products: list[str], *, mode: Mode, cloud_attached: bool) -> str:
+def note(
+    lines: list[SystemLine],
+    products: list[str],
+    *,
+    mode: Mode,
+    cloud_attached: bool,
+) -> str:
     if mode == "withheld":
         return WITHHELD
+    label = "业务系统目录代理"
     parts = [
-        "业务系统 "
+        label
+        + " "
         + "；".join(f"{line.name}（{line.key}）{LEVEL_TEXT[line.level]}" for line in lines)
         + "。"
         if lines
-        else "业务系统：没有授权给你的。"
+        else f"{label}：没有授权给你的。"
     ]
     if cloud_attached and products:
         parts.append(f"云签名代理：{'、'.join(products)}，{CLOUD_RULES[mode]}。")
@@ -246,7 +254,6 @@ async def apply(
     bot_id: uuid.UUID,
     *,
     mode: Mode,
-    mcp_supported: bool,
     mounted: bool,
     cloud_attached: bool,
     deployment: ProxyDeployment,
@@ -261,7 +268,6 @@ async def apply(
         session,
         bot_id,
         mode=mode,
-        mcp_supported=mcp_supported,
         mounted=mounted,
         delivered=delivered,
     )
@@ -270,4 +276,10 @@ async def apply(
     await gaps.resolve(session, bot_id, "cloud_product", dict.fromkeys(products, 1))
     if mode == "attended":
         await _resolve_feishu(session, bot_id)
-    return note(lines, products, mode=mode, cloud_attached=cloud_attached)
+
+    return note(
+        lines,
+        products,
+        mode=mode,
+        cloud_attached=cloud_attached,
+    )

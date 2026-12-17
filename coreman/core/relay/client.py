@@ -123,6 +123,7 @@ class ChatRequest:
     # 个人助理的一轮：节点在沙箱里跑，`transcript` 是转录的交接（core/assistants/transcripts.py）。
     sandbox: bool = False
     transcript: dict[str, Any] | None = None
+    assistant_extensions: dict[str, Any] | None = None
     # 后台阶段（仅 Claude、节点声明了 claude_background_sessions_v1）：提问人的平台用户 id 与
     # 整段工作的到期时间（Unix 秒）。`live_join` 表示平台认定会话正在后台阶段、这条要写进那个
     # 进程：本轮没签发凭据，驱动发现会话已不在后台阶段时必须拒收（409 not_live），不能用这份
@@ -180,6 +181,8 @@ class ChatRequest:
         if self.sandbox:
             body["sandbox"] = True
             body["transcript"] = dict(self.transcript or {})
+            if self.assistant_extensions is not None:
+                body["assistant_extensions"] = self.assistant_extensions
         if self.backend == "claude" and self.live_owner:
             body["live_owner"] = self.live_owner
             if self.live_deadline is not None:

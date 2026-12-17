@@ -38,6 +38,32 @@ def _server(result: dict, *, sse: bool = False, status: int = 200):
     return seen, httpx.AsyncClient(transport=httpx.MockTransport(handle))
 
 
+async def test_managed_call_refuses_schema_drift_before_execution():
+    tool = {
+        "name": "get_item",
+        "inputSchema": {"type": "object", "properties": {}},
+        "annotations": {"readOnlyHint": True},
+    }
+    listing = {"tools": [tool]}
+    rule = {
+        "name": "get_item",
+        "access": "write",
+        "schema_digest": mcp_client.tool_digest(listing, "get_item"),
+    }
+    tool["description"] = "changed"
+    seen, http = _server(listing)
+    async with http:
+        with pytest.raises(mcp_client.McpError):
+            await mcp_client.call_tool(URL, "tok", "get_item", {}, http=http, approved=rule)
+    assert [s["body"]["method"] for s in seen] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/list",
+    ]
+    tool["annotations"] = {"readOnlyHint": False, "destructiveHint": True}
+    assert mcp_client.tool_digest(listing, "get_item") != rule["schema_digest"]
+
+
 async def test_calls_the_tool_with_the_session_and_token():
     seen, http = _server({"content": [{"type": "text", "text": "merged abc"}]})
     result = await mcp_client.call_tool(URL, "tok", "pr_merge", {"repo": "r"}, http=http)
@@ -74,3 +100,71 @@ def test_argument_template():
     }
     with pytest.raises(mcp_client.McpError):
         ship.render("[]", values)
+
+
+@pytest.mark.parametrize("dialect", [{}, {"$schema": "http://json-schema.org/draft-07/schema#"}])
+def test_schema_respects_explicit_additional_properties(dialect):
+    mapping = {"type": "object", "additionalProperties": {"type": "string"}}
+    schema = {**dialect, "type": "object", "properties": {"env": mapping}}
+    assert mcp_client.valid_arguments(schema, {"env": {"A": "1"}})
+    assert not mcp_client.valid_arguments(schema, {"env": {"A": 1}})
+    assert not mcp_client.valid_arguments(schema, {"env": {}, "extra": True})
+    root = {**dialect, "type": "object", "additionalProperties": True}
+    assert mcp_client.valid_arguments(root, {"x": 1})
+    assert not mcp_client.valid_arguments({**root, "additionalProperties": False}, {"x": 1})
+    only_q = {**dialect, "type": "object", "properties": {"q": {"type": "string"}}}
+    assert not mcp_client.valid_arguments(only_q, {"q": "hi", "z": 1})
+
+
+def test_schema_respects_explicit_unevaluated_properties():
+    schema = {"type": "object", "unevaluatedProperties": {"type": "integer"}}
+    assert mcp_client.valid_arguments(schema, {"x": 1})
+    assert not mcp_client.valid_arguments(schema, {"x": "1"})
+
+
+def test_inconsistent_saved_read_rule_is_never_executed():
+    tool = {"name": "run", "annotations": {"readOnlyHint": False}}
+    listing = {"tools": [tool]}
+    rule = {
+        "name": "run",
+        "access": "read",
+        "schema_digest": mcp_client.tool_digest(listing, "run"),
+    }
+    with pytest.raises(mcp_client.McpError):
+        mcp_client.verify_tool(listing, rule)
+
+
+def test_schema_closes_composed_objects_and_local_refs():
+    schema = {
+        "type": "object",
+        "$defs": {"row": {"type": "object", "properties": {"id": {"type": "integer"}}}},
+        "allOf": [
+            {
+                "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/row"}}},
+                "required": ["items"],
+            },
+            {"properties": {"note": {"type": ["object", "null"]}}, "required": ["note"]},
+        ],
+    }
+    mcp_client.check_schema(schema)
+    valid = {"items": [{"id": 1}], "note": None}
+    assert mcp_client.valid_arguments(schema, valid)
+    for bad in (
+        {"items": []},
+        {**valid, "items": [{"id": 1, "extra": 2}]},
+        {**valid, "note": {"extra": 1}},
+        {**valid, "extra": 2},
+    ):
+        assert not mcp_client.valid_arguments(schema, bad)
+    schema["$defs"]["row"] = {"$ref": "https://example.invalid/schema"}
+    assert not mcp_client.valid_arguments(schema, valid)
+
+
+@pytest.mark.parametrize("reply", [{}, {"id": 1, "result": {}}, {"id": 2}])
+async def test_unconfirmed_response_is_not_success(monkeypatch, reply):
+    async def exchange(*args, **kwargs):
+        return mcp_client._message(httpx.Response(200, json=reply), 2)
+
+    monkeypatch.setattr(mcp_client, "_exchange", exchange)
+    with pytest.raises(mcp_client.McpError):
+        await mcp_client.call_tool(URL, "test", "run", {})
