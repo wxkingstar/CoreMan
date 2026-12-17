@@ -133,7 +133,8 @@ POST /api/infra/tasks/run
 ```
 
 - **`allowed_writes`（不论是否静默）**：这次允许的写操作。名单外的写操作在平台代理处直接拒绝，记业务系统调用 `outcome = not_allowed`，`writes` 里状态 `not_allowed`，不发确认卡；名单里的照常发确认卡。不带表示不限（兼容现有调用方）；空列表 422（空列表不参与签名，删掉它就成了不限）；格式不对 422。非静默时不要求在静默清单里。
-- **`silent: true`**：`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式也支持，见 [群承接模式](#群承接模式)。
+- **静默只读**：同时传 `silent: true` 与 `read_only: true`，不传 `allowed_writes`。平台将只读标志纳入签名，只保留可校验权限的目录代理，拒绝业务写入，不发确认卡或回复。群任务可加 `new_session: true` 隔离上下文。显式传写清单（包括空数组）或关闭静默均返回 422。
+- **静默写入**：传 `silent: true` 时，除上述只读模式外，`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式也支持，见 [群承接模式](#群承接模式)。
 - **飞书里什么都不发**：不发「在某系统里发起」、不发回复（流带 `_silent`，网关不推，收尸也不补发）、不发确认卡、开轮前复核没通过也不在私聊里说明、进程丢了也不发「异常中断」。结果只经查询接口返回。
 - **名单里的写操作直接执行**：经平台代理以员工身份执行（委托令牌和确认后执行一样），不发卡，结果当场回给 AI 员工；业务系统调用记录 `outcome` 为 `silent_ok` / `silent_http_error` / `silent_unreachable`，`writes` 里带 `"silent": true`。批量写不支持。
 - **不能问人**：这一轮只注入员工已保存的凭证，不挂求助同事、个人工具、个人定时任务、群文档、任务平台、凭证索取、云产品代理；模型发起提问（AskUserQuestion）时任务按失败结束，`error_code` 为 `user_input_required`，题面留在 `reply` 里。查询接口不会出现 `waiting_user`。本轮块写明静默执行、能做哪几项写操作。

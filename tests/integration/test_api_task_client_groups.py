@@ -371,3 +371,18 @@ async def test_reply_to_message_needs_group_delivery(db_session):
     with pytest.raises(TokenError) as private:
         await _create(db_session, intake, subject="alice", reply_to_message_id="om_alert")
     assert private.value.status == 422 and "reply_to_message_id" in private.value.message
+
+
+async def test_silent_read_only_has_no_chat_delivery(db_engine, db_session):
+    _, _, client = await _setup(db_session)
+    row, created = await _create(db_session, client, silent=True, read_only=True, new_session=True)
+    assert created and row.silent and row.allowed_writes == []
+    task = await _claim(db_session)
+    assert task.payload[service.READ_ONLY_KEY] and task.session_key == f"api:{row.id}"
+    fake = await _run(db_engine, task)
+    assert "静默只读" in turn_block(fake.requests[0])
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    assert stream.reply_context.get("_silent") is True
+    assert await db_session.scalar(select(OutboxItem)) is None
+    view = await service.view(db_session, row)
+    assert view["status"] == "succeeded" and "你好，世界" in view["reply"]

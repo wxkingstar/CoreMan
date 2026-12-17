@@ -236,6 +236,8 @@ class ClientTaskIn(BaseModel):
     # 静默执行：不往员工私聊（群承接模式是群）发任何消息，`allowed_writes` 里的写操作不发确认卡
     # 直接执行。
     silent: bool = False
+    # 签名中的显式只读标记。只与 silent 一起使用，禁止指定写操作。
+    read_only: bool = Field(default=False, strict=True)
     # 这次允许的写操作 `<业务系统标识>.<operationId>`；不带表示不限，名单外的写操作直接拒绝。
     allowed_writes: list[str] | None = Field(default=None, max_length=service.ALLOWED_WRITES_MAX)
     # 群承接模式：回复引用群里的这条飞书消息（om_ 开头，如触发任务的告警）。
@@ -349,6 +351,7 @@ async def create_client_task(
             images=body.images,
             chat_id=body.chat_id,
             silent=body.silent,
+            read_only=body.read_only,
             allowed_writes=body.allowed_writes,
             reply_to_message_id=body.reply_to_message_id,
             new_session=body.new_session,
@@ -380,6 +383,7 @@ async def create_client_task(
                     else {}
                 ),
                 **({"silent": True} if row.silent else {}),
+                **({"read_only": True} if row.allowed_writes == [] else {}),
                 **({"new_session": True} if row.new_session else {}),
                 **(
                     {"silent_unregistered": row.silent_unregistered}
