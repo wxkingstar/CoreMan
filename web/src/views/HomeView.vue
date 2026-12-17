@@ -5,7 +5,7 @@ import NodeLoadPanel from '@/components/home/NodeLoadPanel.vue'
 import RuntimeQuotaPanel from '@/components/home/RuntimeQuotaPanel.vue'
 import UsageTrend from '@/components/home/UsageTrend.vue'
 import WorkspaceSpacePanel from '@/components/home/WorkspaceSpacePanel.vue'
-import { runtimeRows } from '@/components/home/runtimeLevels'
+import { accountRows } from '@/components/home/runtimeLevels'
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { runtime } from '@/api/admin'
@@ -49,7 +49,7 @@ async function load() {
   updatedAt.value = new Date().toLocaleTimeString()
   busy.value = false
 }
-const rows = computed(() => nodes.value ? runtimeRows(nodes.value, now.value) : [])
+const rows = computed(() => nodes.value ? accountRows(nodes.value, now.value) : [])
 const activeNodes = computed(() => (nodes.value ?? []).filter(node => node.is_active))
 const calls = computed(() => activeNodes.value.filter(node => node.online).reduce((s, node) => ({ calls: s.calls + (node.active_calls ?? 0), max: s.max + (node.max_concurrent ?? 0) }), { calls: 0, max: 0 }))
 const pressed = computed(() => rows.value.filter(row => row.level === 'tight' || row.level === 'exhausted').length)

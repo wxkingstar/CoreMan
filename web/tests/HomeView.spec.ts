@@ -40,9 +40,15 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   expect(wrapper.get('[data-test="kpi-nodes"] strong').text()).toBe('2')
   expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('2')
   expect(wrapper.text()).toContain(i18n.global.t('statistics.unknown'))
-  const accounts = wrapper.findAll('[data-test="home-runtime-quota"] .account').map(el => el.text())
-  // 离线节点上的运行时用不了，不列出来。
-  expect(accounts).toEqual(['full@example.com', 'hot@example.com', 'ok@example.com'])
+  const panel = wrapper.get('[data-test="home-runtime-quota"]')
+  expect(panel.get('h3').text()).toBe(i18n.global.t('home.quota.title'))
+  const groups = panel.findAll('.account-group')
+  expect(groups.map(group => group.get('h4').text())).toEqual(['Claude', 'GPT', 'Antigravity', 'OpenCode'])
+  // 组内按紧张程度排序，离线节点不列出，空分组保留。
+  expect(groups[0].findAll('.account').map(el => el.text())).toEqual(['full@example.com', 'ok@example.com'])
+  expect(groups[1].get('.account').text()).toBe('hot@example.com')
+  expect(groups[2].text()).toContain(i18n.global.t('home.quota.empty'))
+  expect(groups[3].text()).toContain(i18n.global.t('home.quota.empty'))
   expect(wrapper.get('[data-test="home-usage-trend"] .col').attributes('title')).toBe('2026-09-01: 1,000')
   // 普通成员不请求运行状态和工作目录占用。
   expect(runtime.queue).not.toHaveBeenCalled()
@@ -50,6 +56,37 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   expect(workspaceFleet.usage).not.toHaveBeenCalled()
   expect(wrapper.find('[data-test="home-active-tasks"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain(i18n.global.t('menu.skillApprovals'))
+  wrapper.unmount()
+})
+
+it('counts each account once per provider and shows the quota of each usable seat', async () => {
+  const seat = { active: false, login: 'ready', account: 'spare@example.com', quota: { rate_limit_5h_used_pct: 0, rate_limit_7d_used_pct: 80 } }
+  vi.mocked(runtimeNodes.list).mockResolvedValue([
+    node('n1', true, 0, 4, [backend('shared', 'claude', 100, 10), backend('shared', 'codex', 45, 11)]),
+    {
+      ...node('n2', true, 0, 4, [backend('other', 'claude', 98, 90)]),
+      capabilities: { claude: { installed: true, seats: [
+        { ...seat, id: 'a', active: true, account: ' SHARED@example.com ', quota: { rate_limit_5h_used_pct: 23, rate_limit_probed_at: '2026-12-10T12:00:00Z' } },
+        { ...seat, id: 'b' },
+        { ...seat, id: 'c', paused: true, account: 'paused@example.com' },
+        { ...seat, id: 'd', login: 'required', account: 'signed-out@example.com' },
+      ] } },
+    },
+    node('n3', true, 0, 4, [backend('go', 'opencode', 4, null), backend('ag', 'antigravity', null, null)]),
+    node('n4', true, 0, 4, [backend('go2', 'opencode', 34, null, { account: 'go@example.com' })]),
+  ] as never)
+  vi.mocked(statistics.get).mockResolvedValue(usage as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs } })
+  await flushPromises()
+  const groups = wrapper.findAll('.account-group')
+  expect(groups[0].findAll('.account').map(el => el.text())).toEqual(['spare@example.com', 'SHARED@example.com'])
+  expect(groups[0].findAll('.quota-pct').map(el => el.text())).toEqual(['0%', '80%', '23%'])
+  expect(groups[1].get('.account').text()).toBe('shared@example.com')
+  expect(groups[2].text()).toContain(i18n.global.t('home.level.unknown'))
+  expect(groups[2].find('.quota-pct').exists()).toBe(false)
+  expect(groups[3].findAll('.account').map(el => el.text())).toEqual(['go@example.com · n4', 'go@example.com · n3'])
+  expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('1')
+  expect(wrapper.get('[data-test="kpi-tight"] small').text()).toBe(i18n.global.t('home.tightHint', { n: 6, exhausted: 0 }))
   wrapper.unmount()
 })
 
