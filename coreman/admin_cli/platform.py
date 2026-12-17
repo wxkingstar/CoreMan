@@ -1946,20 +1946,18 @@ def register_assistants(sub: Any) -> None:
     p = leaf(ops, "deprovision", "停用某人的个人助理（不可撤销）", assistants_deprovision)
     p.add_argument("assistant", metavar="助理", help=ref)
     add_yes(p)
-    ext = group(ops, "extensions", "为所有个人助理统一发布技能与 MCP")
-    leaf(ext, "list", "列出全局目录、当前版本与发布状态", extensions_list)
+    ext = group(ops, "extensions", "查看业务系统 MCP，统一发布 Git 技能与账号池 MCP")
+    leaf(ext, "list", "列出全局目录、当前版本与开放状态", extensions_list)
     p = leaf(ext, "prepare", "生成候选，替换同一项的旧候选", extensions_prepare)
-    target = p.add_mutually_exclusive_group(required=True)
-    target.add_argument("--skill-id", type=UUID, help="目录里的 Git 或账号池 MCP 技能 id")
-    target.add_argument("--system-key", help="业务系统 MCP 标识")
+    p.add_argument("--skill-id", type=UUID, required=True, help="Git 或账号池 MCP 技能 id")
     p.add_argument("--revision", type=int, required=True, help="list 中的目录版本")
     p.add_argument(
         "--tool",
         action="append",
         metavar="NAME:ACCESS",
         help=(
-            "MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批），可重复。"
-            "上游声明会修改数据的工具只能发布为写。"
+            "账号池 MCP 工具名:read（直接调用）或工具名:write（每次经 Tower 由所有者审批）。"
+            "最多 32 项。上游声明会修改数据的工具只能发布为写。"
         ),
     )
     p.add_argument("--background", action="store_true", help="允许后台任务使用")
@@ -2056,6 +2054,11 @@ async def assistants_deprovision(c: AdminClient, args: argparse.Namespace) -> in
 
 
 async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
+    def release_status(row: dict[str, Any]) -> str | None:
+        if row.get("kind") == "system":
+            return "不可用" if row["problem"] else "自动开放"
+        return str(row["release"]["id"]) if row["release"] else None
+
     rows = (await c.get(EXTENSIONS))["targets"]
     if args.json:
         output.dump(rows)
@@ -2067,7 +2070,7 @@ async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("名称", "name"),
                 ("技能 id 或系统标识", lambda r: r["skill_id"] or r["system_key"]),
                 ("版本", "revision"),
-                ("发布 id", lambda r: r["release"] and r["release"]["id"]),
+                ("发布 id 或状态", release_status),
                 ("有效", lambda r: r["release"] and r["release"]["valid"]),
                 ("后台", lambda r: r["release"] and r["release"]["background"]),
                 ("问题", "problem"),
@@ -2077,8 +2080,7 @@ async def extensions_list(c: AdminClient, args: argparse.Namespace) -> int:
 
 
 async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
-    target = {"skill_id": str(args.skill_id)} if args.skill_id else {"system_key": args.system_key}
-    require_yes(args, f"为 {args.skill_id or args.system_key} 生成候选并替换旧候选")
+    require_yes(args, f"为 {args.skill_id} 生成候选并替换旧候选")
     tools = []
     for item in args.tool or []:
         name, _, access = item.rpartition(":")
@@ -2090,7 +2092,12 @@ async def extensions_prepare(c: AdminClient, args: argparse.Namespace) -> int:
     data = await c.request(
         "POST",
         f"{EXTENSIONS}/prepare",
-        body={**target, "revision": args.revision, "tools": tools, "background": args.background},
+        body={
+            "skill_id": str(args.skill_id),
+            "revision": args.revision,
+            "tools": tools,
+            "background": args.background,
+        },
     )
     if args.json:
         output.dump(data)

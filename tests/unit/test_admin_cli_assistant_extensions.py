@@ -100,14 +100,41 @@ async def test_global_releases(capsys: pytest.CaptureFixture[str]) -> None:
     assert await run(*args, "revoke", ID, "--yes") == [("DELETE", f"{EXT}/{ID}", None)]
 
 
-async def test_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
+async def test_system_mcp_is_automatic(capsys: pytest.CaptureFixture[str]) -> None:
+    args = ("assistants", "extensions")
+    target = {
+        "kind": "system",
+        "name": "ERP",
+        "skill_id": None,
+        "system_key": "erp",
+        "revision": 7,
+        "release": None,
+        "problem": None,
+    }
+    disabled = {**target, "name": "库存", "system_key": "stock", "problem": "业务系统已停用"}
+    response = {"targets": [target, disabled]}
+    assert await run(*args, "list", response=response) == [("GET", EXT, None)]
+    out = capsys.readouterr().out
+    assert any("erp" in line and "自动开放" in line for line in out.splitlines())
+    assert any(
+        "stock" in line and "不可用" in line and "业务系统已停用" in line
+        for line in out.splitlines()
+    )
+    await run(*args, "list", "--json", response=response)
+    assert json.loads(capsys.readouterr().out) == response["targets"]
+    with pytest.raises(SystemExit) as exc:
+        await run(*args, "prepare", "--system-key", "erp", "--revision", "7", "--yes")
+    assert exc.value.code == 2
+
+
+async def test_pool_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
     tools = [{"name": "区域:查询", "access": "read"}, {"name": "update_order", "access": "write"}]
     calls = await run(
         "assistants",
         "extensions",
         "prepare",
-        "--system-key",
-        "erp",
+        "--skill-id",
+        ID,
         "--revision",
         "7",
         "--tool",
@@ -126,7 +153,7 @@ async def test_mcp_policy(capsys: pytest.CaptureFixture[str]) -> None:
             "POST",
             f"{EXT}/prepare",
             {
-                "system_key": "erp",
+                "skill_id": ID,
                 "revision": 7,
                 "background": True,
                 "tools": tools,
@@ -148,8 +175,8 @@ async def test_invalid_mcp_policy(tool: str) -> None:
             "assistants",
             "extensions",
             "prepare",
-            "--system-key",
-            "erp",
+            "--skill-id",
+            ID,
             "--revision",
             "7",
             "--tool",
