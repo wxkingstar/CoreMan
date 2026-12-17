@@ -324,22 +324,31 @@ describe('Infrastructure management', () => {
     expect(systems.saveGrants).toHaveBeenLastCalledWith('bot1', ['erp'], 4, [])
     wrapper.unmount()
   })
-  it('lets an assistant owner allow MCP writes subject to Tower approval', async () => {
-    vi.mocked(systems.list).mockResolvedValue({ ...page, items: [{ ...erp, token_delivery: 'mcp' }] })
-    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: true, system_keys: [], write_keys: [], version: 5 })
-    vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp'], write_keys: ['erp'], version: 6 })
+  it('shows allowed assistant MCPs automatically and preserves legacy grants while editing other access', async () => {
+    const mcp = { ...erp, token_delivery: 'mcp' as const }
+    const items = [
+      mcp, { ...mcp, key: 'crm', name: 'CRM', allowed_bot_ids: ['assistant1'] },
+      { ...mcp, key: 'blocked', name: 'Blocked', allowed_bot_ids: [] },
+      { ...mcp, key: 'disabled', name: 'Disabled', enabled: false },
+      { ...erp, key: 'stock', name: 'Stock', token_delivery: 'proxy' as const },
+    ]
+    vi.mocked(systems.list).mockResolvedValue({ ...page, items, total: items.length })
+    vi.mocked(systems.grants).mockResolvedValue({ is_assistant: true, system_keys: ['erp'], write_keys: ['erp'], version: 5 })
+    vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp', 'stock'], write_keys: ['erp', 'stock'], version: 6 })
     const wrapper = mount(SystemGrants, { props: { botId: 'assistant1' }, global: { plugins } })
     await flushPromises()
+    expect(wrapper.text()).toContain(i18n.global.t('assistant.extensions.systemAccess'))
+    expect(wrapper.text()).toContain('（2）')
+    expect(wrapper.text()).not.toContain('Blocked')
+    expect(wrapper.text()).not.toContain('Disabled')
+    expect(wrapper.findAll('.grant-auto').map(el => el.text())).toEqual(['ERP', 'CRM'].map(name => name + i18n.global.t('assistant.extensions.automatic')))
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(1)
     expect(wrapper.find('[data-test="allow-write-erp"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="save-grants"]').attributes('disabled')).toBeDefined()
     await wrapper.get('input[type="checkbox"]').setValue(true)
-    expect(wrapper.text()).toContain(i18n.global.t('infra.allowWrite'))
-    expect(wrapper.text()).toContain(i18n.global.t('assistant.extensions.writeApproval'))
-    await wrapper.get('[data-test="allow-write-erp"]').trigger('click')
+    await wrapper.get('[data-test="allow-write-stock"]').trigger('click')
     await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
-    expect(systems.saveGrants).toHaveBeenCalledWith('assistant1', ['erp'], 5, ['erp'])
-    await wrapper.get('[data-test="allow-write-erp"]').trigger('click')
-    await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
-    expect(systems.saveGrants).toHaveBeenLastCalledWith('assistant1', ['erp'], 6, [])
+    expect(systems.saveGrants).toHaveBeenCalledWith('assistant1', ['erp', 'stock'], 5, ['erp', 'stock'])
     wrapper.unmount()
   })
   it('lists production systems by default and switches to the test tab', async () => {
@@ -451,7 +460,7 @@ describe('Infrastructure management', () => {
   })
 
   it('does not load or advertise companion skills when changing assistant grants', async () => {
-    const lookup = { ...erp, key: 'lookup', token_delivery: 'mcp' as const, companion_skill_id: 'sk1' }
+    const lookup = { ...erp, key: 'lookup', token_delivery: 'proxy' as const, companion_skill_id: 'sk1' }
     vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [lookup, { ...lookup, key: 'other' }] })
     vi.mocked(systems.grants).mockResolvedValue({ is_assistant: true, system_keys: ['other'], write_keys: [], version: 2 })
     const wrapper = mount(SystemGrants, { props: { botId: 'assistant1' }, global: { plugins } })

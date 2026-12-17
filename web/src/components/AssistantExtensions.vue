@@ -42,7 +42,7 @@ function select(target: ExtensionTarget) {
 async function prepare(target: ExtensionTarget) {
   const { skill_id, system_key, revision } = target
   const tools: ExtensionTool[] = []
-  if (target.kind !== 'git') {
+  if (target.kind === 'pool') {
     for (const { name, access } of drafts.value) {
       if (!name || [...name].length > 128 || /[\p{White_Space}\p{Cc}]/u.test(name) || tools.some((tool) => tool.name === name)) {
         ElMessage.error(t('assistant.extensions.invalidTool', { name }))
@@ -91,6 +91,9 @@ async function revoke(target: ExtensionTarget) {
     @closed="$emit('closed')"
   >
     <p>{{ t('assistant.extensions.scope') }}</p>
+    <p v-if="!selected">
+      {{ t('assistant.extensions.systemAccess') }}
+    </p>
     <template v-if="selected">
       <h3>{{ label(selected) }} · {{ t('assistant.extensions.kind.' + selected.kind) }} · v{{ selected.revision }}</h3>
       <template v-if="preview">
@@ -136,7 +139,7 @@ async function revoke(target: ExtensionTarget) {
         @submit.prevent
       >
         <el-form-item
-          v-if="selected.kind !== 'git'"
+          v-if="selected.kind === 'pool'"
           :label="t('assistant.extensions.tools')"
         >
           <div class="hint">
@@ -201,7 +204,13 @@ async function revoke(target: ExtensionTarget) {
       >
         <header>
           <strong>{{ label(target) }} · {{ t('assistant.extensions.kind.' + target.kind) }} · v{{ target.revision }}</strong>
-          <div>
+          <el-tag
+            v-if="target.kind === 'system'"
+            :type="target.problem ? 'warning' : 'success'"
+          >
+            {{ t(target.problem ? 'assistant.extensions.unavailable' : 'assistant.extensions.automatic') }}
+          </el-tag>
+          <div v-else>
             <el-button
               :disabled="!!target.problem || busy"
               data-test="select"
@@ -227,7 +236,7 @@ async function revoke(target: ExtensionTarget) {
         >
           {{ target.problem }}
         </div>
-        <template v-if="target.release">
+        <template v-if="target.kind !== 'system' && target.release">
           <el-tag :type="target.release.valid ? 'success' : 'warning'">
             {{ t(target.release.valid ? 'assistant.extensions.published' : 'assistant.extensions.invalid') }}
           </el-tag>
