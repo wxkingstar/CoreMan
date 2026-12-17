@@ -15,7 +15,7 @@
   一行、怎么开一行，私聊里当面办得了的给「开通 G003」回复按钮，都给「不开 G003」（平台截下）。
 - 「现在处理 F012」是回复按钮：只有所有者本人点得动（网关按按钮里的提问人拒绝别人），点了就是
   他在私聊里发了这句话，开一轮他在场的轮次；`now_note` 把那条待跟进附进本轮块。按钮用过由网关
-  置灰；待跟进关闭时 `retire` 把各张摘要与看板卡片上的那一行置灰。
+  置灰；待跟进关闭时 `retire` 把各张摘要与看板卡片上的那一行置灰，并把关联的紧急卡片更新为处理结果。
 
 只在平台自己的循环里以元数据挑行；内容在发出前才还原，日志里只有编号与计数。
 """
@@ -27,12 +27,13 @@ import re
 import uuid
 from collections.abc import Iterable
 from datetime import datetime, timedelta
+from itertools import batched
 from typing import Any
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from coreman.core.assistants import board, followups, gaps, quoting, sealed
+from coreman.core.assistants import board, followups, gaps, owner_feedback, quoting, sealed
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants.approvals import tower
 from coreman.core.assistants.kinds import HANDOVER_KIND
@@ -41,6 +42,7 @@ from coreman.core.bus import outbox, tasks
 from coreman.core.config import get_settings
 from coreman.core.db.models import (
     AssistantApproval,
+    AssistantFollowup,
     AssistantInbox,
     AssistantReport,
     AssistantSettings,
@@ -48,7 +50,8 @@ from coreman.core.db.models import (
     OutboxItem,
     Task,
 )
-from coreman.core.feishu_cards.compile import MAX_CARD_BYTES
+from coreman.core.feishu_cards import style
+from coreman.core.feishu_cards.compile import MAX_CARD_BYTES, card_shell
 from coreman.core.feishu_cards.reply_buttons import UsedRow, reply_value
 from coreman.core.feishu_personal.policy import Scope
 from coreman.core.logging import failure_fields, get_logger
@@ -71,7 +74,7 @@ URGENT_KEY = "assistant-urgent"
 NOW_PREFIX = "现在处理"
 _NOW = re.compile(rf"^{NOW_PREFIX}\s*[Ff]?(\d{{1,9}})$")
 CLOSED_LABEL = "已关闭，不用处理了"
-# 待跟进关闭时往回找这么久以内的摘要与看板卡片置灰。
+# 待跟进关闭时往回找这么久以内的紧急提醒、摘要与看板卡片。
 RETIRE_LOOKBACK = timedelta(days=3)
 TICK_BATCH = 200
 
@@ -118,7 +121,13 @@ async def _urgent_turn(session: AsyncSession, task: Task) -> bool:
 
 
 async def record(
-    session: AsyncSession, scope: Scope, text: str, *, urgent: bool, wake: bool = False
+    session: AsyncSession,
+    scope: Scope,
+    text: str,
+    *,
+    urgent: bool,
+    wake: bool = False,
+    followup: str | None = None,
 ) -> dict[str, Any]:
     """无人在场的一轮记一条要告诉所有者的话。只 flush，调用方提交。
 
@@ -141,10 +150,24 @@ async def record(
     )
     if int(waiting or 0) >= MAX_UNSENT:
         return {"error": "too_many_reports", "limit": MAX_UNSENT}
+    seq = None
+    if followup is not None:
+        try:
+            seq = followups.parse_label(followup)
+            row = await followups.get(session, bot_id, seq)
+        except followups.FollowupError as exc:
+            return {"error": exc.code}
+        if row.status not in followups.LIVE:
+            return {"error": "followup_closed"}
     urgent = urgent or wake or await _urgent_turn(session, scope.task)
     session.add(
         AssistantReport(
-            bot_id=bot_id, task_id=scope.task.id, text_enc=body, urgent=urgent, wake=wake
+            bot_id=bot_id,
+            task_id=scope.task.id,
+            text_enc=body,
+            urgent=urgent,
+            wake=wake,
+            followup_seq=seq,
         )
     )
     await session.flush()
@@ -224,8 +247,56 @@ def _card(title: str, template: str, elements: list[dict[str, Any]]) -> dict[str
     }
 
 
-def urgent_card(lines: list[str]) -> dict[str, Any]:
-    return _card("需要你马上知道", "orange", [_plain("\n".join(f"· {line}" for line in lines))])
+def urgent_card(lines: tuple[str, ...], row: AssistantFollowup | None = None) -> dict[str, Any]:
+    """一件待办一张卡，标题写动作，正文补背景。纯通知仍合并。"""
+    title = _clean(row.title_enc) if row else "紧急提醒"
+    header: dict[str, Any] = {
+        "template": "orange",
+        "title": {"tag": "plain_text", "content": title},
+    }
+    elements = []
+    if row:
+        label = followups.label(row.seq)
+        header["text_tag_list"] = [
+            {
+                "tag": "text_tag",
+                "text": {"tag": "plain_text", "content": f"待处理 · {label}"},
+                "color": "orange",
+            }
+        ]
+        if row.due_on:
+            due = _plain(f"截止 {row.due_on.isoformat()}")
+            due["text"]["text_color"] = "orange"
+            elements.append(due)
+        need, suggestion = board.need(row), board.suggestion(row)
+        if need or suggestion:
+            elements.append(
+                _plain(f"需要你：{need}" if need else f"建议：{suggestion}", style.TEXT_TITLE)
+            )
+            elements.append({"tag": "hr"})
+    for index, line in enumerate(lines):
+        if index:
+            elements.append({"tag": "hr"})
+        if row:
+            elements.append(_plain(line))
+        else:
+            # 没有待办标题的通知，把第一句单独提出来。
+            lead, *rest = re.split(r"(?<=[。！？])\s*", line, maxsplit=1)
+            elements.append(_plain(lead, style.TEXT_TITLE))
+            if rest and rest[0]:
+                elements.append(_plain(rest[0]))
+    return card_shell(elements, header=header, summary=title if row else lines[0][:80])
+
+
+def _closed_card(title: str, seq: int, status: str, result: str) -> dict[str, Any]:
+    heading = f"{status} · {followups.label(seq)}"
+    subject = _plain(title)
+    subject["text"]["text_color"] = "grey"
+    return card_shell(
+        [subject, {"tag": "hr"}, _heading("处理结果"), _plain(result)],
+        header={"template": "grey", "title": {"tag": "plain_text", "content": heading}},
+        summary=f"{heading}  {result[:60]}",
+    )
 
 
 def _approval_summary(row: AssistantApproval, items: int = 1) -> str:
@@ -547,7 +618,11 @@ def board_card(
 
 def _fallback(card: dict[str, Any]) -> str:
     """卡片被飞书拒收时改发的纯文本：各节的字照抄，按钮换成一句说明。"""
+    header = card["header"]
     out: list[str] = []
+    if header["template"] == "orange":
+        out.append(header["title"]["content"])
+        out.extend(tag["text"]["content"] for tag in header.get("text_tag_list", []))
     for node in card["body"]["elements"]:
         text = node.get("text", {}).get("content") if node.get("tag") == "div" else None
         if node.get("tag") == "markdown":
@@ -560,7 +635,8 @@ def _fallback(card: dict[str, Any]) -> str:
         out.append(
             f"缺口可以发「{gaps.OPEN_PREFIX} G003」或「{gaps.DECLINE_PREFIX} G003」这样的编号。"
         )
-    out.append(f"要现在处理某一件，在这里发「{NOW_PREFIX} F012」这样的编号。")
+    if header["template"] == "blue":
+        out.append(f"要现在处理某一件，在这里发「{NOW_PREFIX} F012」这样的编号。")
     return "\n".join(out)
 
 
@@ -601,7 +677,9 @@ async def send_digest(
     """
     reports = await _reports(session, bot.id, urgent_only=False)
     result = await board.build(session, bot.id, prefs, now)
-    lines = _lines(reports)
+    # 夜里攒到摘要的紧急提醒也可能已经处理完了。
+    live = {item.row.seq for items in result.groups.values() for item in items}
+    lines = _lines(r for r in reports if r.followup_seq is None or r.followup_seq in live)
     since = prefs.digest_sent_at
     owner = result.groups["owner"]
     fresh = (
@@ -659,21 +737,45 @@ async def send_board(
 async def send_urgent(
     session: AsyncSession, bot: Bot, prefs: AssistantSettings, now: datetime
 ) -> bool:
-    """紧急的汇报：那一轮结束了就合成一条立刻发。免打扰时段里只发助理标了 `wake` 的，其余留给
+    """紧急的汇报：同一待跟进合成一张。免打扰时段里只发助理标了 `wake` 的，其余留给
     它结束时的摘要。"""
     rows = await _reports(
         session, bot.id, urgent_only=True, wake_only=assistant_settings.quiet(prefs, now)
     )
-    lines = _lines(rows)
-    if lines:
-        stamp = max(row.id for row in rows)
-        await _send(
-            session, bot.id, prefs.chat_id, f"{URGENT_KEY}:{bot.id}:{stamp}", urgent_card(lines)
-        )
+    groups: dict[int | None, list[AssistantReport]] = {}
+    for report in rows:
+        groups.setdefault(report.followup_seq, []).append(report)
+    count = 0
+    for seq, reports in groups.items():
+        lines = _lines(reports)
+        if not lines:
+            continue
+        row = None
+        if seq is not None:
+            # 与关闭串行：要么不再提醒，要么关闭方能找到刚排出的卡片。
+            try:
+                row = await followups.get(session, bot.id, seq, lock=True)
+            except followups.FollowupError:
+                continue
+            if row.status not in followups.LIVE or sealed.is_locked(row):
+                continue
+        stamp = max(report.id for report in reports)
+        # 免打扰期间可能攒下很多条，分卡以免超过飞书的字节和组件数限制。
+        for index, chunk in enumerate(batched(lines, LIST_MAX)):
+            key = f"{URGENT_KEY}:{bot.id}:{stamp}"
+            await _send(
+                session,
+                bot.id,
+                prefs.chat_id,
+                f"{key}:{index}" if index else key,
+                urgent_card(chunk, row),
+                [seq] if seq is not None else None,
+            )
+        count += len(lines)
     await _mark_sent(session, rows, now)
-    if lines:
-        log.info("assistant_urgent_sent", bot_id=str(bot.id), reports=len(lines))
-    return bool(lines)
+    if count:
+        log.info("assistant_urgent_sent", bot_id=str(bot.id), reports=count)
+    return bool(count)
 
 
 async def _digest_one(
@@ -777,35 +879,69 @@ async def tick(factory: async_sessionmaker[AsyncSession], now: datetime) -> dict
     return counts
 
 
-async def retire(session: AsyncSession, bot_id: uuid.UUID, seqs: Iterable[int]) -> int:
-    """待跟进关闭了：最近几天发出的摘要与看板卡片上它那一行的「现在处理」置灰。调用方提交。
+async def retire(
+    session: AsyncSession,
+    bot_id: uuid.UUID,
+    rows: list[AssistantFollowup],
+    *,
+    result: str | None = None,
+) -> int:
+    """待跟进关闭后，更新紧急提醒的处理结果，摘要与看板只置灰对应的按钮。
 
     卡片里只认平台写的明文编号（出站载荷的 `_digest_rows`），不读卡片内容。返回排了几次置灰。
     """
-    wanted = list(dict.fromkeys(seqs))
-    if not wanted:
+    if not rows:
         return 0
     prefs = await session.get(AssistantSettings, bot_id)
     if prefs is None or not prefs.chat_id:
         return 0
     since = utcnow() - RETIRE_LOOKBACK
     queued = 0
-    for seq in wanted:
+    urgent = OutboxItem.dedupe_key.like(f"{URGENT_KEY}:{bot_id}:%")
+    digest = OutboxItem.dedupe_key.like(f"{DIGEST_KEY}:{bot_id}:%")
+    for row in rows:
+        seq = row.seq
         cards = (
             await session.execute(
-                select(OutboxItem.payload["_feishu_message_id"].astext).where(
+                select(
+                    OutboxItem.id,
+                    OutboxItem.status,
+                    urgent,
+                    OutboxItem.payload["_feishu_message_id"].astext,
+                )
+                .where(
                     OutboxItem.bot_id == bot_id,
-                    OutboxItem.status == "sent",
-                    OutboxItem.dedupe_key.like(f"{DIGEST_KEY}:{bot_id}:%"),
+                    or_(
+                        urgent & OutboxItem.status.in_(("pending", "sent")),
+                        digest & (OutboxItem.status == "sent"),
+                    ),
                     OutboxItem.created_at >= since,
                     OutboxItem.payload["_digest_rows"].contains([seq]),
                 )
+                .with_for_update()
             )
         ).all()
-        for (message_id,) in cards:
+        for item_id, state, is_urgent, message_id in cards:
+            if state == "pending":
+                await outbox.mark_skipped(session, item_id, "followup_closed")
+                continue
             if not message_id:
                 continue
-            used = UsedRow(_row(seq), (_button(seq),), CLOSED_LABEL, "single")
+            payload: dict[str, Any]
+            if is_urgent:
+                if not await sealed.open_row(session, row):
+                    continue
+                status = "已处理" if row.status == "done" else "已关闭"
+                reason = owner_feedback.CLOSE_REASONS.get(row.close_code or "")
+                if row.close_code == followups.RECALLED:
+                    reason = "原消息已撤回"
+                detail = _clean(result or "") or reason
+                if not detail or detail == "其他":
+                    detail = "已办完" if row.status == "done" else "无需继续跟进"
+                payload = {"card": _closed_card(row.title_enc, seq, status, detail[:MAX_REPORT])}
+            else:
+                used = UsedRow(_row(seq), (_button(seq),), CLOSED_LABEL, "single")
+                payload = {"_reply_used": used.dump(), "_operator": ""}
             added = await outbox.add(
                 session,
                 bot_id=bot_id,
@@ -813,7 +949,7 @@ async def retire(session: AsyncSession, bot_id: uuid.UUID, seqs: Iterable[int]) 
                 kind="card_update",
                 dedupe_key=f"{DIGEST_KEY}-closed:{message_id}:{seq}",
                 target={"message_id": message_id, "chat_id": prefs.chat_id},
-                payload={"_reply_used": used.dump(), "_operator": ""},
+                payload=payload,
             )
             queued += int(added is not None)
     return queued

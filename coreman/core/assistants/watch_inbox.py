@@ -83,12 +83,18 @@ async def add(
     owner_open_id: str,
     hold_until: datetime | None,
     kind: str = "message",
+    candidates: tuple[int, ...] = (),
 ) -> bool:
     """入箱；这条消息已经在箱里（不论什么状态）就什么都不做，返回 False。
 
     靠 `(bot_id, kind, message_id)` 的唯一索引去重：轮询重跑、两个 scheduler 交接时重叠，
     同一条消息都只有一行。
     """
+    data = summary(item, owner_open_id)
+    if candidates:
+        data["followups"] = list(candidates)
+        data["parent_id"] = item.parent_id
+        data["root_id"] = item.root_id
     values = await sealed.seal_values(
         session,
         AssistantInbox,
@@ -101,7 +107,7 @@ async def add(
             "message_id": item.message_id,
             "thread_id": item.thread_id,
             "message_at": item.created_at,
-            "summary_enc": summary(item, owner_open_id),
+            "summary_enc": data,
             "hold_until": hold_until,
         },
     )

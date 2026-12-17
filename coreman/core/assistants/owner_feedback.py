@@ -30,6 +30,13 @@ SUPPLEMENT_REMINDER = "owner_feedback"
 # 这几种关闭原因记为「不再需要」，其余记为办完。
 DROPPED_CODES = ("not_needed",)
 CLOSE_CODES = FOLLOWUP_OWNER_CLOSE_CODES
+CLOSE_REASONS = {
+    "talked": "已当面沟通",
+    "resolved": "已经解决",
+    "others_done": "别人已处理",
+    "not_needed": "无需处理",
+    "other": "其他",
+}
 # 写进备注的前缀：助理据此认出是所有者本人写的。
 SUPPLEMENT_PREFIX = "所有者补充："
 RESCHEDULE_PREFIX = "所有者改期到 {day}"
@@ -151,7 +158,9 @@ async def close(
         return row
     if text is not None and not await sealed.key_ready(session, bot_id):
         raise FollowupError("content_locked")
-    row = await followups.close(session, bot_id, seq, dropped=code in DROPPED_CODES, code=code)
+    row = await followups.close(
+        session, bot_id, seq, dropped=code in DROPPED_CODES, code=code, result=text
+    )
     await _record(session, bot_id, row, "close", code=code, note=text)
     return row
 
