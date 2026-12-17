@@ -823,6 +823,20 @@ def test_antigravity_login_with_a_wrong_code_fails(tmp_path, agy):
     assert not logins.sessions
 
 
+def test_new_antigravity_seat_is_reported_without_waiting_for_cli(daemon, monkeypatch):
+    daemon.capabilities["antigravity"] = {"installed": True, "login": "ready"}
+    agent = module.RuntimeAgent(daemon, "antigravity", "relay-antigravity")
+    monkeypatch.setattr(module, "cli_status", lambda *_: pytest.fail("empty seat ran agy"))
+    created = agent.dispatch({"type": "seat-create", "label": "B"})
+    spare = created["seats"][1]
+    assert spare["id"] == created["seat_id"] and spare["login"] == "required"
+    write_token(daemon.seats.antigravity_token(spare["id"]), "b@example.com")
+    monkeypatch.setattr(module, "cli_status", lambda *_: {"login": "unknown"})
+    pending = daemon.seat_states("antigravity")[1]
+    assert pending["account"] == "b@example.com" and pending["login"] == "unknown"
+    agent.stop.set()
+
+
 def test_antigravity_seats_swap_the_token_file_and_leave_home_alone(tmp_path):
     seats, _ = make_seats(tmp_path)
     home = tmp_path / "home"

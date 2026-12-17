@@ -1,6 +1,7 @@
 import type { RuntimeNode, SeatState } from '@/api/runtimeNodes'
 import type { RelayOut } from '@/api/types'
 import { modelHealth, quotaWindows } from '@/utils/runtimeTelemetry'
+import { seatFeedback, waitingForAccount, type SeatNotice } from '@/stores/seatFeedback'
 
 export const ACCOUNT_TYPES = [
   { provider: 'claude', name: 'Claude' },
@@ -16,6 +17,8 @@ export interface AccountRow {
   key: string; provider: string; name: string
   windows: ReturnType<typeof quotaWindows>
   peak: number | null; level: AccountLevel; observedAt: number
+  pending?: 'pendingLogin' | 'pendingReport' | 'waitingAccount'
+  noQuota?: boolean
 }
 
 /** 同一类型的账号跨节点共享额度。OpenCode 只报服务商名，和读不到账号的长期令牌一样按席位区分。 */
@@ -33,10 +36,10 @@ function accountRow(node: RuntimeNode, backend: RelayOut, seat: SeatState, now: 
   const observedAt = Math.max(0, ...windows.map(w => Date.parse(w.observedAt ?? '') || 0))
   const exhausted = Date.parse(seat.quota?.exhausted_until ?? '') > now || (peak !== null && peak >= 100)
   const level = exhausted ? 'exhausted' : peak === null ? 'unknown' : peak >= 80 ? 'tight' : 'ok'
-  return { key, provider, name, windows, peak, level, observedAt }
+  return { key, provider, name, windows, peak, level, observedAt, noQuota: seat.quota === null }
 }
 
-export function accountRows(nodes: RuntimeNode[], now = Date.now()): AccountRow[] {
+export function accountRows(nodes: RuntimeNode[], now = Date.now(), notices?: SeatNotice[]): AccountRow[] {
   const accounts = new Map<string, AccountRow>()
   for (const node of nodes) {
     if (!node.is_active || !node.online || node.visibility === 'private') continue
@@ -52,9 +55,21 @@ export function accountRows(nodes: RuntimeNode[], now = Date.now()): AccountRow[
       const seats: SeatState[] = cap?.seats?.length ? cap.seats : [{
         id: 'default', label: '', active: true, login: cap?.login ?? 'ready', account: backend.account || cap?.account || '',
       }]
-      for (const seat of seats) {
-        if (seat.login !== 'ready' || seat.paused || (seat.active && activeUnavailable)) continue
+      for (const seat of notices ? seatFeedback(node.id, provider, seats, notices, now) : seats) {
+        if (seat.paused || (seat.active && activeUnavailable)) continue
+        // 管理员可以看到尚未完成登录的备用席位。按席位区分，不把名称当作已确认的账号。
+        if (seat.login !== 'ready') {
+          if (!notices || seat.active || !seat.label || (seat.login === 'required' && seat.account)) continue
+          const key = `${provider}:seat:${node.id}:${seat.id}`
+          accounts.set(key, {
+            key, provider, name: [seat.account || seat.label, node.name].join(' · '),
+            windows: quotaWindows({}, provider, now).reverse(), level: 'unknown', peak: null, observedAt: 0,
+            pending: seat.login === 'required' ? 'pendingLogin' : 'pendingReport',
+          })
+          continue
+        }
         const row = accountRow(node, backend, seat, now)
+        if (notices && seat.label && waitingForAccount(provider, seat)) row.pending = 'waitingAccount'
         const previous = accounts.get(row.key)
         if (!previous || (row.level !== 'unknown' && (previous.level === 'unknown' || row.observedAt > previous.observedAt))) {
           accounts.set(row.key, row)

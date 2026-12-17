@@ -12,6 +12,11 @@ const groups = computed(() => ACCOUNT_TYPES.map(type => ({
 })))
 const windowLabel = (label: string) => t(label === '7d' ? 'home.quota.sevenDays' : 'home.quota.fiveHours')
 const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 'success' } as const
+function status(row: AccountRow) {
+  if (row.level === 'unknown' && row.pending) return t(`runtimeSeats.${row.pending}`)
+  if (row.noQuota) return t('runtimeSeats.noQuota')
+  return t(`home.level.${row.level}`)
+}
 </script>
 <template>
   <section
@@ -82,7 +87,7 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
           size="small"
           :type="tagType[row.level]"
         >
-          {{ t(`home.level.${row.level}`) }}
+          {{ status(row) }}
         </el-tag>
       </div>
     </section>
@@ -93,7 +98,7 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
 .muted { color: var(--cm-muted); font-size: 12px; margin: 8px 0 12px; }
 .account-group { container-type: inline-size; }
 .account-group + .account-group { margin-top: 16px; }
-.quota-row { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(110px, 1fr)) 72px; gap: 10px; align-items: center; margin: 0 -8px; padding: 9px 8px; font-size: 13px; }
+.quota-row { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(2, minmax(110px, 1fr)) 100px; gap: 10px; align-items: center; margin: 0 -8px; padding: 9px 8px; font-size: 13px; }
 .quota-row:not(.head) + .quota-row { border-top: 1px solid var(--cm-border); }
 .head { background: var(--cm-bg); border-radius: 6px; color: var(--cm-muted); font-size: 12px; }
 .head h4 { margin: 0; display: flex; align-items: center; gap: 8px; font-size: 14px; color: var(--cm-text); }
@@ -106,7 +111,7 @@ const tagType = { exhausted: 'danger', tight: 'warning', unknown: 'info', ok: 's
   .quota-row { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 6px; }
   .head h4 { grid-column: 1 / -1; }
   .head span { display: none; }
-  .account { grid-column: 1 / -1; grid-row: 1; padding-right: 82px; }
+  .account { grid-column: 1 / -1; grid-row: 1; padding-right: 110px; }
   .state { grid-column: 2; grid-row: 1; }
   .cell-label { display: block; color: var(--cm-muted); font-size: 12px; margin-bottom: 2px; }
 }

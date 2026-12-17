@@ -159,11 +159,11 @@ export const runtimeNodes = {
 const seatBase = (node: string, provider: string) => `${base}/${node}/${provider}/seats`
 export const runtimeSeats = {
   create: (node: string, provider: string, label: string) =>
-    call<{ seat_id: string; seats: SeatState[] }>(http.post(seatBase(node, provider), { label })),
+    call<{ seat_id: string; seats: SeatState[] }>(http.post(seatBase(node, provider), { label }, { timeout: 150000 })),
   startLogin: (node: string, provider: string, seat: string, method: 'oauth' | 'token' = 'oauth') =>
-    call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`, { method })),
+    call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`, { method }, { timeout: 150000 })),
   completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string }) =>
-    call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body)),
+    call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body, { timeout: 150000 })),
   activate: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),
   pause: (node: string, provider: string, seat: string) =>

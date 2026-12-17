@@ -1,6 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus, { ElMessageBox } from 'element-plus'
-import { describe, expect, it, vi } from 'vitest'
+import { createPinia, setActivePinia } from 'pinia'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { seat } = vi.hoisted(() => ({
   seat: (id: string, label: string, active: boolean, login = 'ready') => ({ id, label, account: `${id}@example.com`, login, active }),
@@ -47,10 +48,57 @@ function mountDialog(claude: Record<string, unknown>) {
 }
 
 describe('RuntimeSeatsDialog', () => {
+  beforeEach(() => { setActivePinia(createPinia()) })
+
+  it('keeps a newly added Antigravity seat visible through a stale refresh, then shows its email', async () => {
+    const spare = { ...seat('bbbbbbbbbbbb', '备份', false, 'required'), account: '' }
+    const provider = { installed: true, seat_switch_v1: true, seats: [seat('default', '', true)] }
+    const runtime = { ...node({}), capabilities: { antigravity: provider } }
+    vi.mocked(runtimeSeats.create).mockResolvedValueOnce({ seat_id: spare.id, seats: [...provider.seats, spare] } as never)
+    vi.mocked(runtimeSeats.completeLogin).mockResolvedValueOnce({ seats: [...provider.seats, { ...spare, login: 'unknown' }] } as never)
+    const wrapper = mount(RuntimeSeatsDialog, {
+      props: { node: runtime as never, visible: true },
+      global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+    })
+    await flushPromises()
+    await type('[data-test="seat-label-antigravity"]', '备份')
+    await click('[data-test="seat-add-antigravity"]')
+    await wrapper.setProps({ node: { ...runtime } as never })
+    const section = () => q('[data-test="seats-antigravity"]')!.textContent
+    expect(section()).toContain('刚添加')
+    expect(section()).toContain('待登录')
+    await click('[data-test="login-bbbbbbbbbbbb"]')
+    await type('[data-test="seat-login-code"]', 'code')
+    await click('[data-test="seat-login-finish"]')
+    expect(section()).toContain('已授权，等待运行时上报')
+    expect(q('[data-test="activate-bbbbbbbbbbbb"]')!.hasAttribute('disabled')).toBe(true)
+    const ready = { ...spare, login: 'ready', account: 'new@example.com' }
+    await wrapper.setProps({ node: { ...runtime, capabilities: { antigravity: { ...provider, seats: [...provider.seats, ready] } } } as never })
+    expect(section()).toContain('new@example.com')
+    expect(section()).not.toContain('等待运行时上报')
+    wrapper.unmount()
+  })
+
   it('asks old runtimes to upgrade', async () => {
     const wrapper = mountDialog({})
     await flushPromises()
     expect(document.body.textContent).toContain('请先升级 Runtime')
+    wrapper.unmount()
+  })
+
+  it('prevents repeat submissions and keeps the name for retry when creation fails', async () => {
+    const wrapper = mountDialog({ seat_switch_v1: true, seats: [seat('default', '', true)] })
+    await flushPromises()
+    const create = vi.mocked(runtimeSeats.create).mockClear().mockRejectedValueOnce(new Error('添加失败'))
+    await type('[data-test="seat-label-claude"]', '保留名称')
+    const input = q<HTMLInputElement>('input[data-test="seat-label-claude"], [data-test="seat-label-claude"] input')!
+    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }))
+    input.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter' }))
+    await flushPromises()
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(input.value).toBe('保留名称')
+    expect(q('[data-test="seats-claude"]')!.textContent).not.toContain('刚添加')
+    expect(wrapper.emitted('changed')).toBeUndefined()
     wrapper.unmount()
   })
 

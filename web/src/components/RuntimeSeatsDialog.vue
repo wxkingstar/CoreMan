@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, nextTick, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { runtimeSeats, type RuntimeNode, type SeatLogin, type SeatState } from '@/api/runtimeNodes'
@@ -9,6 +9,7 @@ import { errorMessage } from '@/utils/errors'
 import { formatDateTime } from '@/utils/format'
 import { quotaWindows as observedQuotaWindows } from '@/utils/runtimeTelemetry'
 import { BACKENDS } from '@/utils/models'
+import { seatFeedback, useSeatFeedback, waitingForAccount, type DisplaySeat } from '@/stores/seatFeedback'
 
 /** 一台运行时上各 AI 的席位（登录的账号）：添加、登录、切换当前席位、移除。只给平台管理员与 AI 委员会。 */
 const props = defineProps<{ node: RuntimeNode; visible: boolean }>()
@@ -16,17 +17,23 @@ const emit = defineEmits<{ 'update:visible': [boolean]; changed: [] }>()
 const { t } = useI18n()
 
 const PROVIDERS = BACKENDS
-const seats = reactive<Record<string, SeatState[]>>({})
+const feedback = useSeatFeedback()
+const seats = reactive<Record<string, DisplaySeat[]>>({})
 const labels = reactive<Record<string, string>>(Object.fromEntries(BACKENDS.map(p => [p, ''])))
 const busy = ref('')
-watch(() => [props.visible, props.node] as const, () => {
+watch(() => [props.visible, props.node.capabilities] as const, () => {
   if (!props.visible) return
-  for (const provider of PROVIDERS) seats[provider] = [...(props.node.capabilities[provider]?.seats ?? [])]
+  for (const provider of PROVIDERS) updateSeats(provider, props.node.capabilities[provider]?.seats ?? [])
 }, { immediate: true })
+
+function updateSeats(provider: string, rows: SeatState[]) {
+  seats[provider] = seatFeedback(props.node.id, provider, rows, feedback.notices, Date.now())
+}
 
 const installed = (provider: string) => props.node.capabilities[provider]?.installed === true
 const supported = (provider: string) => props.node.capabilities[provider]?.seat_switch_v1 === true
 const seatName = (seat: SeatState) => seat.label || t('runtimeSeats.defaultSeat')
+const rowClass = ({ row }: { row: DisplaySeat }) => row.notice ? 'recent-seat' : ''
 
 /** 每个席位显示它的账号此刻的额度（额度按账号记）。升级前的服务端不带 quota：当前席位用实例上的，其它席位用切走时存下的。 */
 function quotaWindows(provider: string, seat: SeatState) {
@@ -47,7 +54,7 @@ async function refreshQuota(provider: string, seat: SeatState) {
   busy.value = `probe-${seat.id}`
   try {
     const result = await runtimeSeats.probeQuota(props.node.id, provider, seat.id)
-    seats[provider] = result.seats
+    updateSeats(provider, result.seats)
     if (result.observed) ElMessage.success(t('runtimeSeats.quotaRefreshed'))
     else ElMessage.warning(t('runtimeSeats.quotaNoData'))
     emit('changed')
@@ -58,11 +65,11 @@ async function refreshQuota(provider: string, seat: SeatState) {
   }
 }
 
-async function run(key: string, action: () => Promise<{ seats: SeatState[] }>, provider: string, done?: string) {
+async function run(key: string, action: () => Promise<{ seats: SeatState[] }>, provider: string, done: string) {
   busy.value = key
   try {
-    seats[provider] = (await action()).seats
-    if (done) ElMessage.success(done)
+    updateSeats(provider, (await action()).seats)
+    ElMessage.success(done)
     emit('changed')
     return true
   } catch (error) {
@@ -75,9 +82,18 @@ async function run(key: string, action: () => Promise<{ seats: SeatState[] }>, p
 
 async function add(provider: string) {
   const label = labels[provider].trim()
-  if (!label) return
-  const ok = await run(`add-${provider}`, () => runtimeSeats.create(props.node.id, provider, label), provider, t('runtimeSeats.created'))
-  if (ok) labels[provider] = ''
+  if (!label || busy.value) return
+  let createdId = ''
+  const ok = await run(`add-${provider}`, async () => {
+    const result = await runtimeSeats.create(props.node.id, provider, label)
+    createdId = result.seat_id
+    feedback.remember(props.node.id, provider, { id: result.seat_id, label, account: '' }, false)
+    return result
+  }, provider, t('runtimeSeats.created', { name: label }))
+  if (!ok) return
+  labels[provider] = ''
+  await nextTick()
+  document.getElementById(`seat-${provider}-${createdId}`)?.scrollIntoView?.({ block: 'nearest' })
 }
 
 async function activate(provider: string, seat: SeatState) {
@@ -94,7 +110,7 @@ async function pause(provider: string, seat: SeatState) {
   busy.value = `pause-${seat.id}`
   try {
     const result = await runtimeSeats.pause(props.node.id, provider, seat.id)
-    seats[provider] = result.seats
+    updateSeats(provider, result.seats)
     if (result.moving) ElMessage.success(t('runtimeSeats.pausedMoving'))
     else if (seat.active && result.auto_switch_mode !== 'on') ElMessage.warning(t('runtimeSeats.pausedNoSwitch'))
     else ElMessage.success(t('runtimeSeats.pausedDone'))
@@ -114,7 +130,11 @@ async function remove(provider: string, seat: SeatState) {
   try {
     await ElMessageBox.confirm(t('runtimeSeats.removeConfirm', { name: seatName(seat) }), t('runtimeSeats.remove'), { type: 'warning' })
   } catch { return }
-  await run(`remove-${seat.id}`, () => runtimeSeats.remove(props.node.id, provider, seat.id), provider, t('runtimeSeats.removed'))
+  await run(`remove-${seat.id}`, async () => {
+    const result = await runtimeSeats.remove(props.node.id, provider, seat.id)
+    feedback.forget(props.node.id, provider, seat.id)
+    return result
+  }, provider, t('runtimeSeats.removed'))
 }
 
 const login = reactive({ visible: false, provider: '', seat: null as SeatState | null, data: null as SeatLogin | null, code: '', method: 'oauth' as 'oauth' | 'token' })
@@ -143,12 +163,17 @@ async function startLogin(provider: string, seat: SeatState, method: 'oauth' | '
   }
 }
 async function finishLogin() {
-  if (!login.data || !login.seat) return
+  if (!login.data || !login.seat || busy.value) return
   if (login.data.needs_code && !login.code.trim()) return
   const { provider, seat, data } = login
-  const ok = await run('finish', () => runtimeSeats.completeLogin(props.node.id, provider, seat.id, {
-    session_id: data.session_id, ...(data.needs_code ? { code: login.code.trim() } : {}),
-  }), provider, t('runtimeSeats.loggedIn'))
+  const ok = await run('finish', async () => {
+    const result = await runtimeSeats.completeLogin(props.node.id, provider, seat.id, {
+      session_id: data.session_id, ...(data.needs_code ? { code: login.code.trim() } : {}),
+    })
+    const reported = result.seats.find(s => s.id === seat.id)
+    feedback.remember(props.node.id, provider, { id: seat.id, label: seat.label, account: reported?.account ?? '' }, true)
+    return result
+  }, provider, t('runtimeSeats.loggedIn', { name: seatName(seat) }))
   if (ok) login.visible = false
 }
 </script>
@@ -186,13 +211,21 @@ async function finishLogin() {
         <el-table
           :data="seats[provider]"
           row-key="id"
+          :row-class-name="rowClass"
         >
           <el-table-column
             :label="t('runtimeSeats.label')"
-            min-width="160"
+            min-width="145"
           >
-            <template #default="{ row }: { row: SeatState }">
-              <span>{{ seatName(row) }}</span>
+            <template #default="{ row }: { row: DisplaySeat }">
+              <span :id="`seat-${provider}-${row.id}`">{{ seatName(row) }}</span>
+              <el-tag
+                v-if="row.notice === 'created'"
+                size="small"
+                class="seat-current"
+              >
+                {{ t('runtimeSeats.justAdded') }}
+              </el-tag>
               <el-tag
                 v-if="row.active"
                 size="small"
@@ -217,7 +250,7 @@ async function finishLogin() {
             min-width="180"
           >
             <template #default="{ row }: { row: SeatState }">
-              {{ row.account || '—' }}
+              {{ row.account || (waitingForAccount(provider, row) ? t('runtimeSeats.waitingAccount') : '—') }}
               <div
                 v-if="tokenUntil(row)"
                 class="muted seat-token"
@@ -231,15 +264,24 @@ async function finishLogin() {
             :label="t('runtimeSeats.login')"
             width="110"
           >
-            <template #default="{ row }: { row: SeatState }">
-              {{ t(`runtimeNodes.login.${row.login}`) }}
+            <template #default="{ row }: { row: DisplaySeat }">
+              <span
+                v-if="row.notice === 'authorized'"
+                role="status"
+              >{{ t('runtimeSeats.authorized') }}</span>
+              <span v-else-if="row.notice === 'created'">{{ t('runtimeSeats.pendingLogin') }}</span>
+              <span v-else>{{ t(`runtimeNodes.login.${row.login}`) }}</span>
             </template>
           </el-table-column>
           <el-table-column
             :label="t('runtimeSeats.quota')"
-            min-width="220"
+            min-width="200"
           >
             <template #default="{ row }: { row: SeatState }">
+              <span
+                v-if="row.login === 'ready' && !quotaWindows(provider, row).length && !exhaustedUntil(row)"
+                class="muted"
+              >{{ t('runtimeSeats.noQuota') }}</span>
               <QuotaBar
                 v-for="w in quotaWindows(provider, row)"
                 :key="w.label"
@@ -261,17 +303,18 @@ async function finishLogin() {
           </el-table-column>
           <el-table-column
             :label="t('common.actions')"
-            min-width="400"
+            min-width="325"
+            class-name="seat-actions"
           >
-            <template #default="{ row }: { row: SeatState }">
+            <template #default="{ row }: { row: DisplaySeat }">
               <el-button
-                text
+                :text="row.notice !== 'created'"
                 type="primary"
                 :loading="busy === `login-oauth-${row.id}`"
                 :data-test="`login-${row.id}`"
                 @click="startLogin(provider, row)"
               >
-                {{ row.login === 'ready' ? t('runtimeSeats.signInAgain') : t('runtimeSeats.signIn') }}
+                {{ row.login === 'ready' || row.notice === 'authorized' ? t('runtimeSeats.signInAgain') : t('runtimeSeats.signIn') }}
               </el-button>
               <el-button
                 v-if="canUseToken(provider)"
@@ -339,13 +382,14 @@ async function finishLogin() {
         <div class="seat-add">
           <el-input
             v-model="labels[provider]"
+            :disabled="busy === `add-${provider}`"
             :placeholder="t('runtimeSeats.labelPlaceholder')"
             maxlength="60"
             :data-test="`seat-label-${provider}`"
             @keyup.enter="add(provider)"
           />
           <el-button
-            :disabled="!labels[provider].trim()"
+            :disabled="!!busy || !labels[provider].trim()"
             :loading="busy === `add-${provider}`"
             :data-test="`seat-add-${provider}`"
             @click="add(provider)"
@@ -412,6 +456,9 @@ async function finishLogin() {
 <style scoped>
 .seat-provider { margin-top: 16px; }
 .seat-provider h4 { margin: 0 0 8px; }
+.seat-provider :deep(.recent-seat) { --el-table-tr-bg-color: var(--el-color-primary-light-9); }
+.seat-provider :deep(.seat-actions .cell) { display: flex; flex-wrap: wrap; gap: 4px; }
+.seat-provider :deep(.seat-actions .el-button) { margin: 0; padding-inline: 8px; }
 .seat-current { margin-left: 6px; }
 .seat-exhausted { color: var(--el-color-danger); font-size: 12px; }
 .seat-token { font-size: 12px; }

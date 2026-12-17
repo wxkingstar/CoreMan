@@ -5,6 +5,7 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 import HomeView from '@/views/HomeView.vue'
 import { useAuthStore } from '@/stores/auth'
+import { useSeatFeedback } from '@/stores/seatFeedback'
 import { runtime } from '@/api/admin'
 import { runtimeNodes } from '@/api/runtimeNodes'
 import { statistics } from '@/api/statistics'
@@ -107,6 +108,66 @@ it('counts each account once per provider and shows the quota of each usable sea
   expect(groups[3].findAll('.account').map(el => el.text())).toEqual(['go@example.com · n4', 'go@example.com · n3'])
   expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('1')
   expect(wrapper.get('[data-test="kpi-tight"] small').text()).toBe(i18n.global.t('home.tightHint', { n: 6, exhausted: 0 }))
+  wrapper.unmount()
+})
+
+it('shows pending seats separately and replaces them with the reported account without reloading the dashboard', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+  useAuthStore().user!.role = 'ai_committee'
+  const pending = { id: 'b', label: '备份', login: 'unknown', active: false, account: '' }
+  const runtime = (seats: unknown[]) => ({
+    ...node('n1', true, 0, 4, [backend('ag', 'antigravity', null, null)]),
+    capabilities: { antigravity: { installed: true, seats } },
+  })
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([
+    runtime([pending, { ...pending, id: 'a', login: 'required', label: '未授权' }, { ...pending, id: 'c', paused: true, label: '已暂停' }]),
+    { ...runtime([{ ...pending, label: '私有席位' }]), visibility: 'private' },
+  ] as never).mockResolvedValue([runtime([{ ...pending, login: 'ready', account: 'new@example.com', quota: null }])] as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs } })
+  try {
+    await flushPromises()
+    const group = wrapper.findAll('.account-group')[2]
+    expect(group.text()).toContain('备份')
+    expect(group.text()).toContain('待上报')
+    expect(group.text()).toContain('待登录')
+    expect(group.text()).not.toContain('已暂停')
+    expect(group.text()).not.toContain('私有席位')
+    expect(wrapper.get('[data-test="kpi-tight"] small').text()).toContain('共 0 个账号')
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(group.findAll('.account').map(el => el.text())).toEqual(['new@example.com'])
+    expect(group.text()).not.toContain('待上报')
+    expect(group.text()).toContain('暂无额度数据')
+    expect(statistics.get).toHaveBeenCalledTimes(1)
+    expect(wrapper.get('[data-test="kpi-tight"] small').text()).toContain('共 1 个账号')
+    await vi.advanceTimersByTimeAsync(10000)
+    expect(runtimeNodes.list).toHaveBeenCalledTimes(2)
+  } finally {
+    wrapper.unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('bridges a missing seat after authorization only for the current manager and node', async () => {
+  useAuthStore().user!.role = 'ai_committee'
+  const feedback = useSeatFeedback()
+  const seat = { id: 'a', label: '刚授权', account: 'pending@example.com' }
+  feedback.remember('n1', 'antigravity', seat, true)
+  feedback.remember('n1', 'antigravity', { ...seat, id: 'b', account: 'removed@example.com' }, true)
+  feedback.forget('n1', 'antigravity', 'b')
+  vi.mocked(runtimeNodes.list).mockResolvedValue([
+    node('n1', true, 0, 4, [backend('a', 'antigravity', 10, 20)]),
+    node('n2', true, 0, 4, [backend('b', 'antigravity', 10, 20)]),
+  ] as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs } })
+  await flushPromises()
+  const group = wrapper.findAll('.account-group')[2]
+  expect(group.text()).toContain('pending@example.com · n1')
+  expect(group.text()).not.toContain('pending@example.com · n2')
+  expect(group.text()).not.toContain('removed@example.com')
+  expect(wrapper.get('[data-test="kpi-tight"] small').text()).toContain('共 2 个账号')
+  useAuthStore().user = { ...useAuthStore().user!, id: 'another' }
+  await flushPromises()
+  expect(group.text()).not.toContain('pending@example.com')
   wrapper.unmount()
 })
 
