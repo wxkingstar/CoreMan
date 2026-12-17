@@ -304,7 +304,7 @@ class SkillInstallHandler:
                     payload["mcp_config"] = json.loads(
                         ctx.cipher.decrypt(skill.mcp_config_enc, installs.MCP_AAD)
                     )
-            elif not skill.mcp_sso or skill.mcp_sso["git_guide"]:
+            elif skill.install_type == "git":
                 payload["install_type"] = "git"
                 url = skill.external_repo_url or source.git_url
                 if not url:
@@ -325,8 +325,8 @@ class SkillInstallHandler:
             needs_code = (
                 row.installed_at is None or inputs["reinstall_code"] or row.mcp_sso != skill.mcp_sso
             )
-            # 委托 MCP 只在对话时挂载。节点只需安装可选的 Git 说明。
-            install_on_node = not skill.mcp_sso or skill.mcp_sso["git_guide"]
+            # 委托 MCP 只在对话时挂载，不写入节点工作目录。
+            install_on_node = not skill.mcp_sso
             relay_version = relay.version
             await session.commit()
         if needs_code and install_on_node:

@@ -3,7 +3,7 @@ import type { skillEditorZh } from './skillEditor'
 const skillEditorEn = {
   mcpAuth: 'Authentication', mcpStatic: 'Static configuration or none', mcpSso: 'SSO per speaker',
   mcpSsoHint: 'Enabling this grants all personal assistants access to every tool. Writes require Tower approval. AI employees connect as the current speaker after installation. No system grant is needed. Reinstall after changing the URL or audience.',
-  mcpGitGuide: 'Also install the matching guide from Git', ssoAudience: 'Token audience', ssoRequired: 'Enter the MCP URL and token audience.',
+  ssoAudience: 'Token audience', ssoRequired: 'Enter the MCP URL and token audience.',
   projectToken: 'Project Access Token (optional)', tokenPreserve: 'Configured; leave blank to keep the current token', tokenPlaceholder: 'Paste a project access token with read_repository permission',
   tokenHint: 'Encrypted and never displayed again. SSH URLs are converted to HTTPS URLs for the same repository when authenticating with a token. The token is not stored in the repository URL.', removeToken: 'Remove saved token',
   gitUsername: 'Git username (optional)', gitUsernameHint: 'Sent with the token for HTTPS authentication. Leave blank to use oauth2 (GitLab); for Alibaba Cloud Codeup, enter the Yunxiao account name that owns the token.',

@@ -162,7 +162,10 @@ Fixed by CoreMan; they apply to every section, including the employee's own prom
    requester asked you to store in a given place, written there by variable reference.
 3. Report only what actually happened: claim success only with evidence, keep facts,
    inferences and unknowns apart, and never present a check or a suggestion as an action
-   taken."""
+   taken.
+4. Never show unmasked personal data in a group chat, even when the speaker may access it.
+   Keep personal data from query results out of memories, scheduled instructions, filenames
+   and public uploads."""
 
 # 固定段：时间不进提示词（续聊时会停在建会话那一刻），需要时让 agent 自己取。
 TIME_RULE = """# Date and Time

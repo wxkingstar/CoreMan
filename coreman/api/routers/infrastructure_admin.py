@@ -774,9 +774,7 @@ async def detach_mcp(
     ):
         raise ApiError(409, 409, "请检查配套 Git 技能的版本、安装条件及其他系统的引用")
     try:
-        config = McpSso(
-            url=system.mcp_url, audience=system.token_audience or key, git_guide=True
-        ).model_dump()
+        config = McpSso(url=system.mcp_url, audience=system.token_audience or key).model_dump()
     except ValueError:
         raise ApiError(422, 422, "请检查 SSO MCP 地址及受众") from None
     # 只迁移盘点范围内的完整名单。停用员工和别人的助理保留原授权。
@@ -819,9 +817,11 @@ async def detach_mcp(
             row.installed_at, row.version = utcnow(), None
             row.effective_env_enc = row.security_prompt = None
         row.status, row.error_message, row.mcp_sso = "installed", None, config
+        row.version = None
         await session.delete(grant)
         await notify_bot_changed(session, grant.bot_id)
     skill.install_type, skill.mcp_sso, skill.description = "mcp", config, body.description
+    skill.external_repo_url, skill.version = None, None
     # 保留管理配置，仅名单外的存量授权沿用原入口。
     system.companion_skill_id, system.managed_mcp_skill_id = None, skill.id
     system.allowed_bot_ids = retained

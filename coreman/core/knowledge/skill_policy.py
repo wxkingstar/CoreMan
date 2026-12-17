@@ -8,7 +8,7 @@ import uuid
 from typing import Any
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from coreman.core.auth.token_providers import RESERVED_SYSTEM_KEYS
 from coreman.core.bots.env_policy import is_blocked_env_key
@@ -27,7 +27,14 @@ class McpSso(BaseModel):
 
     url: str = Field(max_length=2048)
     audience: str = Field(min_length=1, max_length=2048)
-    git_guide: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def discard_legacy_guide(cls, value: Any) -> Any:
+        # 兼容旧安装快照和滚动更新期间尚未刷新的管理页面。
+        if isinstance(value, dict) and "git_guide" in value:
+            return {k: v for k, v in value.items() if k != "git_guide"}
+        return value
 
     @field_validator("url")
     @classmethod

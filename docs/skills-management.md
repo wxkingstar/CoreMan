@@ -44,15 +44,15 @@ Agent 执行安装器与探针时移除全部 COREMAN_ 环境变量，避免子�
 
 启用此类 MCP 后，全部个人助理会以所有者身份自动获得工具，写操作仍须 Tower 审批。普通 AI 员工仍需安装。
 
-在「技能管理」选择 MCP 和「SSO 按发言者授权」，填写受信任的 HTTPS 服务地址和令牌受众。有配套说明时，勾选「同时安装 Git 仓库中的同名用法说明」。部署需配置名为 `sso` 的[签发方](business-token-providers.md)，节点需支持 `system_mcp_v1`。在 AI 员工的「技能」中安装即可，无需授权业务系统或扫码登录。
+在「技能管理」选择 MCP 和「SSO 按发言者授权」，填写受信任的 HTTPS 服务地址和令牌受众。部署需配置名为 `sso` 的[签发方](business-token-providers.md)，节点需支持 `system_mcp_v1`。在 AI 员工的「技能」中安装即可，无需授权业务系统或扫码登录。
 
-管理员也可以用 CLI 新建。下面的例子假设已登记来源 `tools`，其中有同名说明。纯远程服务可省略 `--mcp-git-guide`。
+管理员也可以用 CLI 新建。下面的例子假设已登记来源 `tools`。来源用于管理归属，无需配置 Git 仓库。
 
 ```sh
-coreman skills create lookup --source tools --mcp-sso-url https://mcp.example.com/mcp --mcp-audience mcp --mcp-git-guide --enable
+coreman skills create lookup --source tools --mcp-sso-url https://mcp.example.com/mcp --mcp-audience mcp --enable
 ```
 
-安装只记录服务配置并按需下载说明。每轮按发言者申请委托令牌，由驱动直接连接 MCP。令牌不写入工作目录，签发失败时当轮停用该服务。资源授权和审计由 MCP 执行。卸载或停用后，从下一轮起停止挂载。仓库同步只能更新配套说明版本。修改委托配置后，需重新安装或升级才能生效。
+安装只记录服务配置，不从 Git 安装用法说明。服务可通过 MCP Instructions、工具描述及 Skills 扩展提供说明。每轮按发言者申请委托令牌，由驱动直接连接 MCP。令牌不写入工作目录，签发失败时当轮停用该服务。资源授权和审计由 MCP 执行。卸载或停用后，从下一轮起停止挂载。仓库同步不改变该技能。升级后以原地址和受众保存一次技能，系统会在同一事务中移除匹配安装的旧说明标记，无需重新授权。修改地址或受众后必须重新确认安装。
 
 ### 从原有业务系统迁移
 

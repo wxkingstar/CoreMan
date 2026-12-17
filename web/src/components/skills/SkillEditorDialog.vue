@@ -17,7 +17,7 @@ const mcpAuth = computed({
   get: () => form.mcp_sso ? 'sso' : form.mcp_oauth ? 'oauth' : 'static',
   set: (mode: string) => {
     form.mcp_oauth = mode === 'oauth'
-    form.mcp_sso = mode === 'sso' ? { url: '', audience: '', git_guide: false } : null
+    form.mcp_sso = mode === 'sso' ? { url: '', audience: '' } : null
   },
 })
 const selectable = ref<string[]>([]), mcp = ref('')
@@ -123,7 +123,10 @@ defineExpose({ open, save, form })
               </el-radio-button>
             </el-radio-group>
           </el-form-item>
-          <el-form-item :label="t('skill.packageVersion')">
+          <el-form-item
+            v-if="form.install_type === 'git' || !form.mcp_sso"
+            :label="t('skill.packageVersion')"
+          >
             <el-input
               v-model="form.version"
               :placeholder="t('skillEditor.versionHint')"
@@ -173,14 +176,8 @@ defineExpose({ open, save, form })
                 placeholder="mcp"
               />
             </el-form-item>
-            <el-checkbox
-              v-model="form.mcp_sso.git_guide"
-              class="full-width"
-            >
-              {{ t('skillEditor.mcpGitGuide') }}
-            </el-checkbox>
           </template>
-          <template v-if="form.install_type === 'git' || form.mcp_sso?.git_guide">
+          <template v-if="form.install_type === 'git'">
             <div class="repository-summary full-width">
               <span>{{ t('skillEditor.effectiveRepository') }}</span><strong>{{ form.external_repo_url || currentSource?.git_url || t('skillEditor.missingRepository') }}</strong>
             </div>

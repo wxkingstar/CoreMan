@@ -1,7 +1,7 @@
 export const skillEditorZh = {
   mcpAuth: '认证方式', mcpStatic: '静态配置或无需认证', mcpSso: 'SSO 按发言者授权',
   mcpSsoHint: '启用后，所有个人助理自动获得全部工具，写操作须经 Tower 审批。普通 AI 员工安装后每轮以当前发言者的身份直连 MCP，无需勾选业务系统。修改地址或受众后需重新安装。',
-  mcpGitGuide: '同时安装 Git 仓库中的同名用法说明', ssoAudience: '令牌受众', ssoRequired: '请填写 MCP 地址和令牌受众。',
+  ssoAudience: '令牌受众', ssoRequired: '请填写 MCP 地址和令牌受众。',
   projectToken: 'Project Access Token（可选）', tokenPreserve: '已配置；留空保留原 token', tokenPlaceholder: '粘贴有 read_repository 权限的项目访问令牌',
   tokenHint: '加密保存，不回显。使用 token 时将 SSH 地址转换为同一仓库的 HTTPS 地址进行认证；不会把 token 写入仓库地址。', removeToken: '移除已保存的 token',
   gitUsername: 'Git 用户名（可选）', gitUsernameHint: '随 token 一起用于 HTTPS 认证。留空使用 oauth2（GitLab）；阿里云云效 Codeup 填令牌所属的云效账号名。',
@@ -84,7 +84,7 @@ export const skillEditorZh = {
 export const skillEditorJa = {
   mcpAuth: '認証方法', mcpStatic: '固定設定または認証なし', mcpSso: '発言者ごとの SSO 認証',
   mcpSsoHint: '有効にすると全個人アシスタントが全ツールを利用できます。書き込みは Tower の承認が必要です。通常の AI 社員はインストール後、業務システムの権限を追加せず、毎回発言者として MCP に直接接続します。URL や対象を変更したら再インストールしてください。',
-  mcpGitGuide: 'Git リポジトリから同名のガイドもインストール', ssoAudience: 'トークンの対象', ssoRequired: 'MCP の URL とトークンの対象を入力してください。',
+  ssoAudience: 'トークンの対象', ssoRequired: 'MCP の URL とトークンの対象を入力してください。',
   projectToken: 'Project Access Token（任意）', tokenPreserve: '設定済み。空欄で既存の token を保持', tokenPlaceholder: 'read_repository 権限のあるプロジェクトトークン',
   tokenHint: '暗号化して保存し、値は返しません。SSH アドレスは同じリポジトリの HTTPS アドレスに変換して認証します。URL に token は含めません。', removeToken: '保存済みの token を削除',
   gitUsername: 'Git ユーザー名（任意）', gitUsernameHint: 'token と一緒に HTTPS 認証に使います。空欄なら oauth2（GitLab）。Alibaba Cloud Codeup ではトークン所有者の Yunxiao アカウント名を入力します。',

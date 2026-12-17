@@ -221,7 +221,8 @@ def skill_out(row: Skill, *, is_global: bool = False) -> dict[str, Any]:
         "revision": row.revision,
         "has_mcp_config": bool(row.mcp_config_enc or row.mcp_sso),
         "is_global": is_global,
-        **{key: getattr(row, key) for key in names if key != "mcp_config"},
+        **{key: getattr(row, key) for key in names if key not in ("mcp_config", "mcp_sso")},
+        "mcp_sso": policy.McpSso.model_validate(row.mcp_sso).model_dump() if row.mcp_sso else None,
     }
 
 
@@ -379,9 +380,7 @@ async def apply_skill(session: AsyncSession, row: Skill, body: SkillIn, request:
     if "mcp_sso" not in body.model_fields_set and row.mcp_sso and body.install_type == "mcp":
         body.mcp_sso = policy.McpSso.model_validate(row.mcp_sso)
     sso = body.mcp_sso
-    if (body.install_type == "git" or (sso and sso.git_guide)) and not (
-        body.external_repo_url or source.git_url
-    ):
+    if body.install_type == "git" and not (body.external_repo_url or source.git_url):
         raise ApiError(422, 422, "技能没有 Git 来源")
     if sso:
         if body.install_type != "mcp" or body.mcp_oauth or body.mcp_config is not None:
@@ -394,6 +393,7 @@ async def apply_skill(session: AsyncSession, row: Skill, body: SkillIn, request:
             raise ApiError(409, 409, "请先迁移或解除业务系统的配套技能关联")
         if "sso" not in request.app.state.settings.business_token_providers:
             raise ApiError(422, 422, "未配置 sso 令牌签发方")
+        body.external_repo_url, body.version = None, None
         row.mcp_config_enc, row.mcp_oauth = None, False
     elif body.install_type == "mcp" and body.mcp_config is None and not row.mcp_config_enc:
         raise ApiError(422, 422, "MCP 技能需要配置")
@@ -459,8 +459,9 @@ async def update_skill(
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     require_manager(actor)
-    row = await live_skill(session, identity)
+    row = await live_skill(session, identity, lock=True)
     require_if_match(request, row.revision)
+    previous = row.mcp_sso
     await apply_skill(session, row, body, request)
     is_global = await global_skills.is_global(session, row.id)
     # 停用照常允许（紧急止损）；其余会让员工没法自动装上的改动，须先取消全局。
@@ -470,7 +471,30 @@ async def update_skill(
         and (reason := global_skills.problem(row, pooled=await mcp_pool.pooled(session, row.id)))
     ):
         raise ApiError(409, 409, f"这是全局技能，{reason}；请先取消全局再修改")
-    await audited(session, request, actor, "skill.update", str(row.id))
+    diff = None
+    # 旧安装只去掉说明标记。地址或受众改变时绝不能替员工接受新的令牌接收方。
+    if (
+        previous
+        and "git_guide" in previous
+        and row.mcp_sso == {k: v for k, v in previous.items() if k != "git_guide"}
+    ):
+        installs = list(
+            await session.scalars(
+                select(BotSkill)
+                .where(
+                    BotSkill.skill_id == row.id,
+                    BotSkill.status == "installed",
+                    BotSkill.mcp_sso == previous,
+                )
+                .order_by(BotSkill.bot_id)
+                .with_for_update()
+            )
+        )
+        for installed in installs:
+            installed.mcp_sso = row.mcp_sso
+            installed.version = None
+        diff = {"retired_guide_bot_ids": [[str(i.bot_id) for i in installs], []]}
+    await audited(session, request, actor, "skill.update", str(row.id), diff)
     return {"code": 0, "data": skill_out(row, is_global=is_global)}
 
 

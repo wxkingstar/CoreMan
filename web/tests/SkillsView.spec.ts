@@ -11,7 +11,7 @@ import SkillPresetDialog from '@/components/skills/SkillPresetDialog.vue'
 import SkillSourceDialog from '@/components/skills/SkillSourceDialog.vue'
 import { i18n } from '@/i18n'
 
-it('saves a per-speaker MCP with a Git guide without OAuth or static configuration', async () => {
+it('saves a per-speaker MCP without a Git guide, OAuth or static configuration', async () => {
   const wrapper = mount(SkillEditorDialog, {
     props: { sources: [{ id: 'tools', key: 'tools', label: 'Tools' }] as never, presets: [] },
     global: { plugins: [ElementPlus, i18n] },
@@ -24,8 +24,10 @@ it('saves a per-speaker MCP with a Git guide without OAuth or static configurati
   await flushPromises()
   document.querySelector<HTMLInputElement>('input[value="sso"]')!.click()
   await flushPromises()
-  expect(dialog.form.mcp_sso).toEqual({ url: '', audience: '', git_guide: false })
-  const config = { url: 'https://example.test/mcp', audience: 'mcp', git_guide: true }
+  expect(dialog.form.mcp_sso).toEqual({ url: '', audience: '' })
+  expect(document.querySelector('.repository-summary')).toBeNull()
+  expect(document.body.textContent).not.toContain('同名用法说明')
+  const config = { url: 'https://example.test/mcp', audience: 'mcp' }
   Object.assign(dialog.form.mcp_sso!, config)
   await dialog.save()
   expect(skills.save).toHaveBeenCalledWith(null, expect.objectContaining({ mcp_sso: config, mcp_oauth: false, mcp_config: null }))
