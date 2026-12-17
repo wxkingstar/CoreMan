@@ -42,6 +42,8 @@ from coreman.core.assistants.watch_grade import (
 )
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
+    AssistantFollowup,
+    AssistantInbox,
     AssistantSettings,
     AssistantWatch,
     Bot,
@@ -88,9 +90,9 @@ ROUND_SECONDS = 30.0
 CHAIN_MAX = 10
 # 每轮直接读的重点群数。
 FOCUS_MAX = 5
-# 所有者自己发的消息攒这么久一批交回：只用来提取承诺与索要，不差这半小时。
+# 普通发言攒半小时；可能在回复待跟进的交给下一轮核对。
 OWNER_SAID_WINDOW = timedelta(minutes=30)
-# 压成单行后不足这么多字的不收（「好」「收到」里没有承诺也没有索要）。
+# 普通发言压成单行后不足这么多字的不收，可能在回复待跟进时保留短句。
 OWNER_SAID_MIN_CHARS = 4
 OWNER_SAID_TYPES = frozenset({"text", "post"})
 # 一位助理一个当地自然日至多入箱这么多条所有者自己的话，极健谈的人超出的不再提取。
@@ -310,10 +312,33 @@ class _Round:
                 followups=len(closed),
             )
 
-    async def owner_said(self, item: Item, entry: dict[str, Any]) -> None:
-        """所有者亲自发的一句话入箱（攒批）：交回后助理只从中提取承诺与索要。
+    async def reply_candidates(self, item: Item) -> tuple[int, ...]:
+        """引用回复按原消息找；普通发言只给出同会话的候选，是否办完由助理读上下文判断。"""
+        stmt = select(AssistantFollowup.seq).where(
+            AssistantFollowup.bot_id == self.bot_id,
+            AssistantFollowup.status.in_(followups.LIVE),
+        )
+        if item.parent_id or item.root_id:
+            origins = [mid for mid in (item.parent_id, item.root_id) if mid]
+            stmt = stmt.where(AssistantFollowup.origin_message_id.in_(origins))
+        else:
+            stmt = stmt.join(
+                AssistantInbox, AssistantInbox.message_id == AssistantFollowup.origin_message_id
+            ).where(
+                AssistantInbox.bot_id == self.bot_id,
+                AssistantInbox.kind.in_(("message", "owner_said")),
+                AssistantInbox.chat_id == item.chat_id,
+                AssistantInbox.thread_id == item.thread_id,
+                AssistantInbox.message_at < item.created_at,
+            )
+        return tuple(
+            await self.session.scalars(stmt.order_by(AssistantFollowup.seq.desc()).limit(10))
+        )
 
-        与助理自己的私聊、对方以应用身份发过言的私聊（见 `take`）、非文本、太短的不收；
+    async def owner_said(self, item: Item, entry: dict[str, Any]) -> None:
+        """所有者亲自发的一句话入箱：核对待跟进，提取承诺与索要。
+
+        与助理自己的私聊、对方以应用身份发过言的私聊（见 `take`）、非文本、无候选的短句不收；
         太老的同样不收（与别人的消息同一条截止线，见 `take`）；
         今天已经收够 `OWNER_SAID_DAILY` 条的不收。
         """
@@ -324,10 +349,14 @@ class _Round:
             # 的承诺；真人私聊里的系统消息等不算。已知限制：机器人还没说过话的全新私聊里，他的
             # 第一句话可能入箱，由提示词规则兜底。
             return
-        if len(" ".join(without_marker(item.text).split())) < OWNER_SAID_MIN_CHARS:
-            return
         oldest = min(self.oldest, int(entry.get("a") or self.oldest))
         if item.at_ms < max(oldest, _week_ago(self.now)):
+            return
+        text = " ".join(without_marker(item.text).split())
+        if not text:
+            return
+        candidates = await self.reply_candidates(item)
+        if len(text) < OWNER_SAID_MIN_CHARS and not candidates:
             return
         day = assistant_settings.local_today(self.prefs, self.now)
         midnight = assistant_settings.local_at(self.prefs, day, "00:00")
@@ -335,15 +364,19 @@ class _Round:
             OWNER_SAID_DAILY
         ):
             return
-        until = await inbox.batch_until(self.session, self.bot_id, self.now, kind="owner_said")
+        until = None
+        if not candidates:
+            until = await inbox.batch_until(self.session, self.bot_id, self.now, kind="owner_said")
+            until = until or self.now + OWNER_SAID_WINDOW
         await inbox.add(
             self.session,
             self.bot_id,
             item,
             Level.BATCH,
             owner_open_id=self.prefs.open_id,
-            hold_until=until or self.now + OWNER_SAID_WINDOW,
+            hold_until=until,
             kind="owner_said",
+            candidates=candidates,
         )
 
     async def take(self, item: Item, entry: dict[str, Any]) -> None:

@@ -91,7 +91,7 @@ async def _drop_followups(session: AsyncSession, bot_id: uuid.UUID, now: datetim
         row.closed_at = row.updated_at = now
     await session.flush()
     # 摘要、看板卡片上这些条目的「现在处理」按钮置灰。
-    await digest.retire(session, bot_id, [row.seq for row in rows])
+    await digest.retire(session, bot_id, rows, result="已重置助理的待办清单")
     return len(rows)
 
 

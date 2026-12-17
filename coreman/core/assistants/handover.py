@@ -12,7 +12,7 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from coreman.core.assistants import quoting
+from coreman.core.assistants import followups, quoting
 from coreman.core.db.models import AssistantInbox
 from coreman.core.prompting.sanitize import sanitize_user_input
 from coreman.core.timeutils import aware_utc
@@ -77,12 +77,20 @@ def _where(chat_id: Any, message_id: Any, thread_id: Any = None) -> str:
 def _message(row: AssistantInbox, data: dict[str, Any]) -> list[str]:
     sender = "真人" if data.get("sender_type") == "user" else "机器人或应用"
     mentioned = "，@ 了所有者" if data.get("mentioned") else ""
-    return [
+    lines = [
         "定位：" + _where(row.chat_id, row.message_id, row.thread_id),
         f"发送人：{ident(data.get('sender_id'))}（{sender}）{mentioned}",
         QUOTE + "会话：" + (line(data.get("chat_name")) or "未命名"),
         quoted(data.get("text")),
     ]
+    if row.kind == "owner_said" and data.get("followups"):
+        labels = "、".join(
+            followups.label(seq) for seq in data["followups"] if isinstance(seq, int)
+        )
+        reply = ident(data.get("parent_id") or data.get("root_id"))
+        source = f"引用消息 {reply} " if reply else "同一会话"
+        lines.insert(1, f"{source}的待跟进候选（需核对）：{labels}")
+    return lines
 
 
 def _reminder(data: dict[str, Any]) -> list[str]:

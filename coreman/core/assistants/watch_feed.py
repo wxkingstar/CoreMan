@@ -128,6 +128,8 @@ def to_item(
         mentions=parsed.mentions,
         deleted=parsed.deleted,
         chat_name=chat_name,
+        parent_id=parsed.parent_id,
+        root_id=parsed.root_id,
     )
 
 

@@ -720,6 +720,7 @@ class AssistantReport(Base):
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     bot_id: Mapped[uuid.UUID] = mapped_column(Uuid, ForeignKey("bots.id", ondelete="CASCADE"))
     task_id: Mapped[int | None] = mapped_column(BigInteger)
+    followup_seq: Mapped[int | None] = mapped_column(Integer)
     text_enc: Mapped[str] = mapped_column(Text)
     urgent: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     wake: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
