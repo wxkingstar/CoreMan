@@ -1171,7 +1171,11 @@ class OpenStage(ChatStageBase):
         if bot.platform == "feishu":
             # 飞书回复卡片里的回复按钮只有这一轮的提问人能点：网关编译终稿时从这里取。
             reply_context["requester_user_id"] = intake.speaker.platform_user_id
-            if intake.chat_type == "group" and intake.inbound.bot_id == bot.id:
+            if (
+                intake.chat_type == "group"
+                and intake.inbound.bot_id == bot.id
+                and intake.inbound.sender_open_id
+            ):
                 # 群成员匹配用当前应用的 open_id，只排除这条消息的原发言人。
                 reply_context["requester_open_id"] = intake.inbound.sender_open_id
             if code := work.code_of(intake.session_key):
