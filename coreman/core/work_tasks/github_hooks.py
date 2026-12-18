@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import fnmatch
+import re
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -185,6 +186,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "head_branch": run.get("head_branch"),
             "run_attempt": run.get("run_attempt"),
             "trigger": run.get("event"),
+            "display_title": run.get("display_title"),
         }
     elif event == "check_suite":
         suite = payload.get("check_suite") or {}
@@ -838,6 +840,23 @@ async def _contains(
     return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
 
 
+_SHA = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
+
+
+def deployed_sha(run: dict[str, Any]) -> str:
+    """这次发布实际发的提交；看不出来返回空串。`run` 是 GitHub 的运行记录，或存下的 webhook 摘要
+    （触发方式在 trigger 里）。
+
+    手动触发（workflow_dispatch）的发布用输入参数指定版本（如 prod.yml -f tag=<旧 tag>），
+    运行记录的 head_sha 只是触发那一刻默认分支的最新提交，不是发上去的版本：
+    当成发布版本会把还没发的合并当成已上线。这类运行只认运行标题（run-name）里带的提交号。
+    """
+    if (run.get("event") or run.get("trigger")) == "workflow_dispatch":
+        found = _SHA.search(str(run.get("display_title") or ""))
+        return found.group(0) if found else ""
+    return str(run.get("head_sha") or "")
+
+
 async def _on_workflow_run(
     session: AsyncSession,
     ev: GithubWebhookEvent,
@@ -849,11 +868,14 @@ async def _on_workflow_run(
     env = deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy)
     if ev.action != "completed" or env is None:
         return "ci" if ev.action else "ignored"
+    # 看不出发的版本时（手动触发、标题没写提交号）仍按触发时的提交找任务、照常通知，
+    # 但不记成包含这次合并（发布记录不写 sha、merge_sha），发卡前核对不会据此跳过。
+    deployed = deployed_sha({**p, "head_sha": ev.head_sha})
     roots = [
         r
         for r in await _repo_roots(session, ev.repo)
         if (merged := str((r.delivery or {}).get("merge_sha") or ""))
-        and await _contains(client, cfg.token, ev.repo, merged, ev.head_sha)
+        and await _contains(client, cfg.token, ev.repo, merged, deployed or ev.head_sha)
     ]
     if not roots:
         return f"deploy {env}: no task"
@@ -867,11 +889,11 @@ async def _on_workflow_run(
             "env": env,
             "conclusion": conclusion,
             "url": url,
-            "sha": ev.head_sha,
+            "sha": deployed,
             # 记下这次发布对的是哪个仓库、哪次合并：一件事先后跟好几个 PR，
             # 发卡前核对只认同一次合并（见 live_check._recorded）。
             "repo": ev.repo.lower(),
-            "merge_sha": str((root.delivery or {}).get("merge_sha") or ""),
+            "merge_sha": str((root.delivery or {}).get("merge_sha") or "") if deployed else "",
             "workflow": p.get("name"),
             "at": now.isoformat(),
             **({"failed": reasons} if reasons else {}),
@@ -888,7 +910,12 @@ async def _on_workflow_run(
             human_text=clip(text, 200),
             detail=entry,
         )
-        note = f"平台收到 GitHub 通知：{text}（提交 {ev.head_sha[:7]}，运行记录 {url}）。"
+        version = (
+            f"提交 {deployed[:7]}"
+            if deployed
+            else "手动触发，平台看不出发的是哪个版本，是否包含这次改动要核对线上版本"
+        )
+        note = f"平台收到 GitHub 通知：{text}（{version}，运行记录 {url}）。"
         if reasons:
             note += "没过的：" + "；".join(reasons) + "。"
         note += (
