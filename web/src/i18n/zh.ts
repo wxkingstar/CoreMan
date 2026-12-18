@@ -387,6 +387,9 @@ export default {
   runtimeBots: { title: '{name} · 绑定的 AI 员工', days: '最近 {n} 天', hint: 'Token 与费用只算这些员工在这个运行时上的对话，换过运行时的员工在别处的用量不计入；未计量的不按零算。', bot: 'AI 员工', runtime: '运行时', model: '模型', messages: '对话数', sum: '合计', assistant: '个人助理', disabled: '已停用', empty: '没有绑定的 AI 员工', unmeasured: '未计量', open: '查看绑定的 AI 员工和 Token 用量' },
   runtimeAccountStats: { unknownHint: '另有 {n} 个已登录的席位读不到账号，认不出是不是重复的号，没有计入', accounts: '{n} 个账号', monthlyCost: '每月', priceHint: '{name}：{n} 个账号 × {price}/月 = {subtotal}', costHint: '按 Claude Code、Antigravity、Codex / GPT 每个账号每月 $200，OpenCode 每月 $10 估算；同一账号登录在多台节点上只算一次' },
   runtimeNodes: {
+    quotaDay: '第 {n} 天 / 共 7 天 · 时间已过 {pct}%',
+    quotaHour: '第 {n} 小时 / 共 5 小时 · 时间已过 {pct}%',
+    quotaAverageTime: '平均时间进度 {pct}%（{count}/{total} 个账号）',
     more: '更多操作', assistantTab: '个人助理运行时', assistantIntro: '这些运行时在个人助理池里，只给个人助理使用，AI 员工不会分配到这里。', quotaResetLabel: '距离重置', quotaResetAt: '{time} 重置', quotaResetUnknown: '没采到重置时间', cliVersions: 'CLI 版本', platformLabel: '系统',
     unavailable: { disabled: '运行时未启用', root_pending: '主目录修改等待生效', not_installed: '未安装', login_required: '未登录', unknown: '状态未知，请升级 Runtime 并确认登录', seat_paused: '当前席位已暂停服务' },
     rootEditHint: '使用绝对路径（不能是 / 或符号链接）。有 AI 员工绑定或迁入时需先切换运行时；修改不搬动原目录文件，等待 Runtime 确认后生效。',

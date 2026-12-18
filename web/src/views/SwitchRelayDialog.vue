@@ -344,6 +344,8 @@ defineExpose({ pick, confirm, checkTarget })
         <template #default="{ row }: { row: RelayOut }">
           <QuotaBar
             v-if="hasQuota(row) && pctNum(row.rate_limit_5h_used_pct) !== null"
+            label="5h"
+            hide-label
             :pct="row.rate_limit_5h_used_pct"
             :resets-at="row.rate_limit_5h_resets_at"
             inline
@@ -358,6 +360,8 @@ defineExpose({ pick, confirm, checkTarget })
         <template #default="{ row }: { row: RelayOut }">
           <QuotaBar
             v-if="hasQuota(row) && pctNum(row.rate_limit_7d_used_pct) !== null"
+            label="7d"
+            hide-label
             :pct="row.rate_limit_7d_used_pct"
             :resets-at="row.rate_limit_7d_resets_at"
             inline
