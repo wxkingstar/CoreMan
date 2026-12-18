@@ -144,6 +144,7 @@ def test_no_note_and_no_params() -> None:
         ("https://app-test.example.com", "production", "test"),
         ("https://app.staging.example.com", "production", "test"),
         ("https://app.example.com", "test", "test"),
+        ("https://app.example.com", "sand", "sand"),
         ("https://app.sand.example.com", "production", "sand"),
         ("https://app.sand.corp.example.com", "production", "sand"),
         ("http://localhost:8080", "production", "local"),

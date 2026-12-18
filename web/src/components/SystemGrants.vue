@@ -4,7 +4,7 @@ import LoadState from '@/components/LoadState.vue'
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
-import { systems, type BusinessSystem, type SystemEnvironment } from '@/api/infrastructure'
+import { SYSTEM_ENVIRONMENTS, systems, type BusinessSystem, type SystemEnvironment } from '@/api/infrastructure'
 import { allSkills } from '@/api/skills'
 const props = defineProps<{ botId: string }>()
 const emit = defineEmits<{ saved: [] }>()
@@ -15,10 +15,9 @@ const isAssistant = ref(false)
 const writes = ref<string[]>([]), savedWrites = ref<string[]>([])
 const same = (a: string[], b: string[]) => a.length === b.length && a.every(k => b.includes(k))
 const dirty = computed(() => !same(keys.value, saved.value) || !same(writes.value.filter(k => keys.value.includes(k)), savedWrites.value))
-// 默认只列真实环境的系统，测试环境的在另一个标签里；勾选跨标签保留，一起保存。
-const ENVIRONMENTS: SystemEnvironment[] = ['production', 'test']
+// 默认只列线上环境的系统，勾选跨环境保留，一起保存。
 const env = ref<SystemEnvironment>('production')
-const envOf = (s: BusinessSystem): SystemEnvironment => s.environment === 'test' ? 'test' : 'production'
+const envOf = (s: BusinessSystem): SystemEnvironment => s.environment ?? 'production'
 const shown = computed(() => options.value.filter(s => envOf(s) === env.value))
 const automatic = (s: BusinessSystem) => isAssistant.value && s.token_delivery === 'mcp'
 const savedCount = computed(() => isAssistant.value ? options.value.filter(s => automatic(s) || saved.value.includes(s.key)).length : saved.value.length)
@@ -105,12 +104,19 @@ onMounted(load)
       data-test="grants-environment-tabs"
     >
       <el-tab-pane
-        v-for="item in ENVIRONMENTS"
+        v-for="item in SYSTEM_ENVIRONMENTS"
         :key="item"
         :name="item"
         :label="`${t(`infra.environments.${item}`)}（${checkedIn(item)}）`"
       />
     </el-tabs>
+    <el-alert
+      v-if="env === 'sand'"
+      type="warning"
+      :title="t('infra.sandWarning')"
+      :closable="false"
+      show-icon
+    />
     <el-checkbox-group
       v-if="shown.length"
       v-model="keys"

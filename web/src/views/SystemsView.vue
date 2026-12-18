@@ -8,7 +8,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { bots } from '@/api/admin'
 import { call, http } from '@/api/client'
-import { systems, type BusinessSystem, type SystemCatalog, type SystemEnvironment, type SystemInput, type TokenProvider } from '@/api/infrastructure'
+import { SYSTEM_ENVIRONMENTS, systems, type BusinessSystem, type SystemCatalog, type SystemEnvironment, type SystemInput, type TokenProvider } from '@/api/infrastructure'
 import { allSkills, type Skill } from '@/api/skills'
 import { formatBytes, formatDateTime } from '@/utils/format'
 import SystemBatchesPanel from '@/views/SystemBatchesPanel.vue'
@@ -68,10 +68,8 @@ async function copyContractLink() {
 const listLoading = ref(false), listError = ref('')
 // tab 也写进地址栏：刷新或分享链接时停在同一个 tab。
 const tab = ref('systems')
-// 系统列表默认只看真实环境，测试环境的系统在另一个标签里。
 const env = ref<string>('production')
-const ENVIRONMENTS: SystemEnvironment[] = ['production', 'test']
-const currentEnv = (): SystemEnvironment => env.value === 'test' ? 'test' : 'production'
+const currentEnv = (): SystemEnvironment => SYSTEM_ENVIRONMENTS.find(item => item === env.value) ?? 'production'
 const { persist: persistQuery } = useListQuery({ page, tab, env }, () => { void load() })
 function switchEnv() { page.value = 1; void load() }
 async function load() {
@@ -176,12 +174,19 @@ onMounted(load)
           @tab-change="switchEnv"
         >
           <el-tab-pane
-            v-for="item in ENVIRONMENTS"
+            v-for="item in SYSTEM_ENVIRONMENTS"
             :key="item"
             :name="item"
             :label="t(`infra.environments.${item}`)"
           />
         </el-tabs>
+        <el-alert
+          v-if="env === 'sand'"
+          type="warning"
+          :title="t('infra.sandWarning')"
+          :closable="false"
+          show-icon
+        />
         <LoadState
           :loading="listLoading"
           :error="listError"
@@ -308,7 +313,7 @@ onMounted(load)
             data-test="system-environment"
           >
             <el-radio
-              v-for="item in ENVIRONMENTS"
+              v-for="item in SYSTEM_ENVIRONMENTS"
               :key="item"
               :value="item"
             >
