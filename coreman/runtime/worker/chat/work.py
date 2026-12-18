@@ -1255,6 +1255,7 @@ async def _settle_turn(
             str(detail.get("reason") or ""),
             handler=handler,
             candidates=[p for p in people if p is not None],
+            choices=[str(c) for c in detail.get("choices") or []],
         )
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)

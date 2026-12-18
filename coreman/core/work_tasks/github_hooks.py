@@ -868,6 +868,10 @@ async def _on_workflow_run(
             "conclusion": conclusion,
             "url": url,
             "sha": ev.head_sha,
+            # 记下这次发布对的是哪个仓库、哪次合并：一件事先后跟好几个 PR，
+            # 发卡前核对只认同一次合并（见 live_check._recorded）。
+            "repo": ev.repo.lower(),
+            "merge_sha": str((root.delivery or {}).get("merge_sha") or ""),
             "workflow": p.get("name"),
             "at": now.isoformat(),
             **({"failed": reasons} if reasons else {}),
@@ -934,9 +938,7 @@ async def _events(
             async with session.begin_nested():
                 outcome = await _process(session, ev, now, cfg, client)
         except Exception as exc:  # noqa: BLE001 一条出错不拖累后面的
-            log.warning(
-                "github_hooks_event_failed", github_event=ev.event, **failure_fields(exc)
-            )
+            log.warning("github_hooks_event_failed", github_event=ev.event, **failure_fields(exc))
             outcome = f"error: {type(exc).__name__}"
         ev.processed_at, ev.outcome = now, outcome[:200]
     return len(rows)

@@ -53,6 +53,8 @@ from coreman.core.work_tasks import (
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
+    CHOICE_LABEL_MAX,
+    CHOICES_MAX,
     FORWARD,
     ITEM_OPTIONS_MAX,
     ITEMS_MAX,
@@ -190,7 +192,9 @@ Ending a turn: do exactly one of these.
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
   otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
   requester picks one. Look people up with find_assignees and a query; never guess an id. When
-  that person replies or marks it handled, you get another turn with what they said.
+  what you need is a decision between options (release or not, plan A or B), give them as
+  choices so the card shows one button per option instead of "处理好了". When that person
+  replies, picks an option or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
 
@@ -446,6 +450,9 @@ DESCRIPTIONS = {
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
         f"不清楚时不填，candidate_ids 给最多 {CANDIDATES_MAX} 位可能的人，由需求方指定。"
         "人的 id 用 find_assignees 带 query 查，不要猜。"
+        f"要人做决定（发不发布、选哪个方案）时用 choices 给 2–{CHOICES_MAX} 个选项"
+        f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「发布」「先不发」），卡上就是这几个按钮，"
+        "不出「处理好了」；要人动手处理的不给 choices。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
         "不算卡住：这一轮里等得到就等，等不到用 wait_for_approval 登记后结束这一轮，"
@@ -721,6 +728,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "detail": _STR,
             "handler_id": _STR,
             "candidate_ids": {"type": "array", "items": _STR, "maxItems": CANDIDATES_MAX},
+            "choices": {"type": "array", "items": _STR, "minItems": 2, "maxItems": CHOICES_MAX},
         },
         "required": ["reason"],
         "additionalProperties": False,
@@ -1158,7 +1166,8 @@ async def ask_human(
             + ("（合并卡和批准发布不算）" if lead else "")
             + "，不能再问了。不要停下："
             "能自己判断的按你的判断推进，用 update_task 的 human_text 写清你定了什么、为什么；"
-            "确实只能人定的，用 report_stuck 写明要谁定什么，会交到他手上，他回复后交回你；"
+            "确实只能人定的，用 report_stuck 写明要谁定什么、用 choices 给出选项，"
+            "会交到他手上，他回复后交回你；"
             "已经做完的照常交付，没定的事写进交付说明。"
             + (
                 "合并 PR 用带 pr_url、preview_url 的合并卡问，"
@@ -1669,6 +1678,12 @@ async def report_stuck(
         person = await _person(session, value, "candidate_ids")
         if person.id not in {p.id for p in people}:
             people.append(person)
+    raw = args.get("choices")
+    choices = [" ".join(str(c).split()) for c in raw] if isinstance(raw, list) else []
+    if choices and not 2 <= len(choices) <= CHOICES_MAX:
+        raise Invalid(f"choices 要 2–{CHOICES_MAX} 个选项")
+    if any(not c or len(c) > CHOICE_LABEL_MAX for c in choices) or len(set(choices)) < len(choices):
+        raise Invalid(f"choices 每项不能为空、不能重复，最多 {CHOICE_LABEL_MAX} 字")
     # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。
     add_event(
         session,
@@ -1682,6 +1697,7 @@ async def report_stuck(
             "detail": detail,
             "handler": str(handler.id) if handler else None,
             "candidates": [str(p.id) for p in people],
+            "choices": choices,
         },
         chat_task_id=chat_task_id,
     )
