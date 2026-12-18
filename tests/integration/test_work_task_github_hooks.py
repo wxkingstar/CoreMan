@@ -447,6 +447,7 @@ async def test_deploy_workflow_records_the_result(db_session, monkeypatch: pytes
     deployed = row.delivery["deployments"][-1]
     assert deployed["env"] == "prod" and deployed["conclusion"] == "failure"
     assert deployed["url"].endswith("/actions/runs/41")
+    assert deployed["repo"] == REPO.lower() and deployed["merge_sha"] == MERGE_SHA
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "prod 环境发布没成功" in note
 

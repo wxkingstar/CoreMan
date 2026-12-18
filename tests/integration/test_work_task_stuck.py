@@ -187,3 +187,80 @@ async def test_unclear_handler_lets_the_requester_pick_from_suggestions(
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
     assert queued.payload["work_note"] == "bob补充：已加白名单"
+
+
+async def test_stuck_decision_shows_the_choices_instead_of_handled(
+    db_engine, db_session, monkeypatch
+):
+    bot, row, turn, alice, bob, _ = await _started(db_session)
+    invalid = await agent_tools.invoke(
+        db_session,
+        row,
+        bot,
+        "report_stuck",
+        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "发布"]},
+        chat_task_id=turn.id,
+        base_url="http://localhost",
+    )
+    assert invalid["error"] == "invalid_arguments"
+    await agent_tools.invoke(
+        db_session,
+        row,
+        bot,
+        "report_stuck",
+        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "先不发"]},
+        chat_task_id=turn.id,
+        base_url="http://localhost",
+    )
+    await db_session.commit()
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要 bob 定发不发布")
+
+    row = await _fresh(db_session, row)
+    assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
+    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]
+
+    await execute.answer(
+        db_session,
+        row,
+        bob,
+        ask_id=row.ask["id"],
+        option=f"{service.CHOICE}2",
+        text="等周一",
+        channel="feishu",
+    )
+    await db_session.commit()
+    (queued,) = await _queued(db_session, row)
+    assert queued.payload["work_note"] == "bob选了「先不发」：等周一"
+
+
+async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypatch):
+    bot, row, turn, alice, bob, carol = await _started(db_session)
+    await agent_tools.invoke(
+        db_session,
+        row,
+        bot,
+        "report_stuck",
+        {
+            "reason": "要人定发不发布",
+            "candidate_ids": [str(bob.id), str(carol.id)],
+            "choices": ["发布", "先不发"],
+        },
+        chat_task_id=turn.id,
+        base_url="http://localhost",
+    )
+    await db_session.commit()
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要人定发不发布")
+    row = await _fresh(db_session, row)
+    assert row.ask["kind"] == "pick"
+    await execute.answer(
+        db_session,
+        row,
+        alice,
+        ask_id=row.ask["id"],
+        option=f"{service.CANDIDATE}{bob.id}",
+        text="",
+        channel="web",
+    )
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]

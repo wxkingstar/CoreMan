@@ -51,12 +51,28 @@ async def merged(session: AsyncSession, top: WorkTask | None, pr_url: str) -> di
     }
 
 
-def _recorded(data: dict[str, Any], env: str) -> tuple[str, str] | None:
-    """平台收到过这个环境发布成功的通知（只记包含这次合并提交的发布）。"""
+def _recorded(data: dict[str, Any], env: str, repo: str, sha: str) -> tuple[str, str] | None:
+    """平台收到过这个环境发布成功的通知，且那次发布包含的正是这次合并（同仓库、同一个合并提交）。
+
+    一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
+    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。旧记录没写
+    merge_sha 的，只认发布的提交就是合并提交；其余交给 `_latest` 去 GitHub 核对。
+    """
     for entry in reversed(data.get("deployments") or []):
-        if entry.get("env") == env and entry.get("conclusion") == "success":
+        if entry.get("env") != env or entry.get("conclusion") != "success":
+            continue
+        where = str(entry.get("repo") or "") or _repo_of(str(entry.get("url") or ""))
+        if where != repo:
+            continue
+        if sha in (entry.get("merge_sha"), entry.get("sha")):
             return str(entry.get("url") or ""), str(entry.get("sha") or "")[:12]
     return None
+
+
+def _repo_of(url: str) -> str:
+    """运行记录链接 https://github.com/<owner>/<repo>/actions/runs/<id> 里的仓库。"""
+    parts = url.split("github.com/", 1)[-1].split("/") if "github.com/" in url else []
+    return f"{parts[0]}/{parts[1]}".lower() if len(parts) >= 2 else ""
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
@@ -97,7 +113,7 @@ async def released(
     if not sha:
         return None
     env = str(release["env"])
-    hit = _recorded(data, env) or await _latest(repo, env, sha)
+    hit = _recorded(data, env, repo, sha) or await _latest(repo, env, sha)
     if hit is None:
         return None
     url, version = hit

@@ -322,10 +322,14 @@ def finish(row: WorkTask, result: str) -> None:
 # ---- AI 员工卡住了：交到人手上 ---------------------------------------------------------------
 
 # 处理人点「处理好了」；需求方点「我来处理」或选一位建议人选（key 是 user:<id>）。
+# 卡住是要人二选一（如发不发布）时，员工给出选项（key 是 choice:<序号>），卡上不出「处理好了」。
 HANDLED = "handled"
 SELF = "self"
 CANDIDATE = "user:"
+CHOICE = "choice:"
 CANDIDATES_MAX = 3
+CHOICES_MAX = 4
+CHOICE_LABEL_MAX = 20
 STUCK_TEXT_MAX = 120
 
 
@@ -334,7 +338,18 @@ def stuck_owner(row: WorkTask) -> uuid.UUID | None:
     return row.requester_user_id or row.principal_user_id
 
 
-def ask_handle(to_user_id: uuid.UUID, reason: str) -> dict[str, Any]:
+def ask_handle(
+    to_user_id: uuid.UUID, reason: str, choices: list[str] | None = None
+) -> dict[str, Any]:
+    if choices:
+        ask = make_ask(
+            kind="handle",
+            to_user_id=to_user_id,
+            question=clip(f"卡住了：{reason}", LINE_MAX),
+            options=[{"key": f"{CHOICE}{i + 1}", "label": c} for i, c in enumerate(choices)],
+            why="选一项，或写一句补充，AI 员工会按你的答复接着做",
+        )
+        return {**ask, "reason": reason, "choices": choices}
     ask = make_ask(
         kind="handle",
         to_user_id=to_user_id,
@@ -345,7 +360,9 @@ def ask_handle(to_user_id: uuid.UUID, reason: str) -> dict[str, Any]:
     return {**ask, "reason": reason}
 
 
-def ask_pick(to_user_id: uuid.UUID, reason: str, people: list[User]) -> dict[str, Any]:
+def ask_pick(
+    to_user_id: uuid.UUID, reason: str, people: list[User], choices: list[str] | None = None
+) -> dict[str, Any]:
     options = [{"key": f"{CANDIDATE}{p.id}", "label": clip(name_of(p), 20)} for p in people]
     ask = make_ask(
         kind="pick",
@@ -354,10 +371,17 @@ def ask_pick(to_user_id: uuid.UUID, reason: str, people: list[User]) -> dict[str
         options=[*options, {"key": SELF, "label": "我来处理"}],
         why="选一位处理人，平台会通知他；也可以直接写补充，AI 员工会接着做",
     )
-    return {**ask, "reason": reason}
+    return {**ask, "reason": reason, **({"choices": choices} if choices else {})}
 
 
-def stuck(row: WorkTask, reason: str, *, handler: User | None, candidates: list[User]) -> None:
+def stuck(
+    row: WorkTask,
+    reason: str,
+    *,
+    handler: User | None,
+    candidates: list[User],
+    choices: list[str] | None = None,
+) -> None:
     """AI 员工卡住了，停下来等人：知道谁来处理就交到他手上（发卡片、进他的待我处理）；
     不清楚就回到需求方，附上建议人选让他指定。执行人仍是 AI 员工，人处理好或补了话它接着做。
 
@@ -374,9 +398,9 @@ def stuck(row: WorkTask, reason: str, *, handler: User | None, candidates: list[
     if owner is None or subtask:
         row.ask = None
     elif handler is None and candidates:
-        row.ask = ask_pick(owner, reason, candidates[:CANDIDATES_MAX])
+        row.ask = ask_pick(owner, reason, candidates[:CANDIDATES_MAX], choices)
     else:
-        row.ask = ask_handle(owner, reason)
+        row.ask = ask_handle(owner, reason, choices)
 
 
 # ---- 建与指派 ------------------------------------------------------------------------------
@@ -589,9 +613,14 @@ async def answer(
             )
         return result
     if kind == "handle" or (kind == "pick" and option == OTHER):
-        # 卡住的事：处理好了或补了一句话，都交回 AI 员工接着做。
+        # 卡住的事：处理好了、选了一项或补了一句话，都交回 AI 员工接着做。
         row.ask = None
-        said = f"{who}处理好了" if option == HANDLED else f"{who}补充"
+        if option == HANDLED:
+            said = f"{who}处理好了"
+        elif option.startswith(CHOICE):
+            said = f"{who}选了「{label}」"
+        else:
+            said = f"{who}补充"
         result.resume_note = said + (f"：{text}" if text else "")
         human_event(session, row, user, f"{kind}_{option}", line, detail)
         return result
@@ -602,7 +631,7 @@ async def answer(
             else await active_user(session, uuid.UUID(option.removeprefix(CANDIDATE)))
         )
         reason = str(ask.get("reason") or "")
-        row.ask = ask_handle(person.id, reason)
+        row.ask = ask_handle(person.id, reason, ask.get("choices"))
         row.waiting_on = {**(row.waiting_on or {"kind": "human"}), "user_id": str(person.id)}
         line = f"{who}：交给{name_of(person)}处理" + (f"，{text}" if text else "")
         human_event(session, row, user, "pick", line, {**detail, "handler": str(person.id)})
