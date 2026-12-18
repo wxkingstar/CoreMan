@@ -686,3 +686,54 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     assert not work.discussing(ctx)
     row = await _fresh(db_session, row)
     assert row.principal_user_id == bob.id
+
+
+@pytest.mark.parametrize("lead_state", ["running", "waiting_on_others"])
+async def test_an_answer_the_lead_was_not_waiting_for_still_goes_back(
+    db_session, monkeypatch: pytest.MonkeyPatch, lead_state: str
+):
+    # T-424：调度员被群里的话叫醒、发了确认卡，人马上就点了。它当时正在做（或仍挂着等别的
+    # 子任务，卡不在等的清单里），交回不能丢，要单独排一轮交给它。
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        cipher,
+        turn,
+        "ask_human",
+        {
+            "question": "合 master 吗？",
+            "options": ["合"],
+            "context": "x",
+            "to_user_id": str(alice.id),
+        },
+    )
+    row = await _fresh(db_session, row)
+    if lead_state == "running":
+        row.status, row.waiting_on = "in_progress", None
+    else:
+        row.status = "waiting"
+        row.waiting_on = {"kind": "task", "codes": [f"{row.code}-X"], "wake_on": "any"}
+    await db_session.flush()
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await execute.answer(
+        db_session, child, alice, ask_id=child.ask["id"], option="o1", text="", channel="feishu"
+    )
+    await flow.settle(
+        db_session, child, before_ask=None, before_status="todo", actor_id=alice.id, base_url=BASE
+    )
+    await db_session.commit()
+    resumed = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}", Task.payload["work_trigger"].astext == "resume"
+        )
+    )
+    assert resumed is not None
+    assert resumed.payload["work_triggered_by"]["children"] == [child.code]
+    assert resumed.payload["work_triggered_by"]["act_as"] == str(alice.id)
+    assert child.code in resumed.payload["work_note"]
+    row = await _fresh(db_session, row)
+    if lead_state == "waiting_on_others":
+        # 仍在等原来那件，有结果照常交回。
+        assert row.waiting_on["codes"] == [f"{row.code}-X"]
