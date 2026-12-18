@@ -391,6 +391,9 @@ const ja = {
   runtimeBots: { title: '{name} · 割り当て中の AI 社員', days: '直近 {n} 日', hint: 'Token と費用はこのランタイム上の会話のみを集計します。ランタイム切替前の他所での利用は含みません。未計測分はゼロとして扱いません。', bot: 'AI 社員', runtime: 'ランタイム', model: 'モデル', messages: '会話数', sum: '合計', assistant: 'パーソナルアシスタント', disabled: '無効', empty: '割り当て中の AI 社員はいません', unmeasured: '未計測', open: '割り当て中の AI 社員と Token 使用量を表示' },
   runtimeAccountStats: { unknownHint: 'ログイン済みでもアカウントを取得できない席が {n} 件あり、重複かどうか判別できないため数えていません', accounts: '{n} アカウント', monthlyCost: '月額', priceHint: '{name}：{n} アカウント × {price}/月 = {subtotal}', costHint: 'Claude Code・Antigravity・Codex / GPT は 1 アカウント月 $200、OpenCode は月 $10 で試算。複数ノードでログインしている同じアカウントは 1 つとして数えます' },
   runtimeNodes: {
+    quotaDay: '7 日間の {n} 日目 · {pct}% 経過',
+    quotaHour: '5 時間の {n} 時間目 · {pct}% 経過',
+    quotaAverageTime: '平均経過率 {pct}%（{total} 件中 {count} 件）',
     more: 'その他の操作', assistantTab: 'アシスタント用ランタイム', assistantIntro: 'これらのランタイムはパーソナルアシスタント専用のプールにあり、AI 社員には割り当てられません。', quotaResetLabel: 'リセットまで', quotaResetAt: '{time} にリセット', quotaResetUnknown: 'リセット時刻は不明', cliVersions: 'CLI バージョン', platformLabel: 'プラットフォーム',
     unavailable: { disabled: 'ランタイム無効', root_pending: 'ルート変更の反映待ち', not_installed: '未インストール', login_required: '未ログイン', unknown: '状態不明。Runtime を更新しログインを確認してください', seat_paused: '使用中のシートは停止中' },
     rootEditHint: '絶対パスを指定してください（/ やシンボリックリンクは不可）。利用中・移行中の AI 社員を先に移してください。既存ファイルは移動せず、Runtime の確認後に反映します。',

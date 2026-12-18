@@ -3,9 +3,11 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { RuntimeNode } from '@/api/runtimeNodes'
 import type { QuotaSource } from '@/utils/runtimeTelemetry'
-import { quotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
+import { quotaElapsed, quotaWindows, modelHealth } from '@/utils/runtimeTelemetry'
 import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
 import { formatDateTime, pctColor } from '@/utils/format'
+import { useQuotaNow } from '@/composables/useQuotaNow'
+import QuotaTrack from '@/components/QuotaTrack.vue'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeBotsDialog from '@/components/RuntimeBotsDialog.vue'
 
@@ -88,6 +90,19 @@ function summarize(provider: string): ProviderSummary {
 }
 
 const summaries = computed(() => BACKENDS.map(summarize))
+const now = useQuotaNow()
+function averageBars(summary: ProviderSummary) {
+  return (['5h', '7d'] as const).map((label, index) => {
+    const windows = summary.accounts.map(a => a.windows[index]).filter(w => w?.pct != null)
+    const times = windows.map(w => quotaElapsed(label, w.resetsAt, now.value)).filter(n => n !== null)
+    const elapsed = times.length ? times.reduce((sum, n) => sum + n, 0) / times.length : null
+    const pct = index ? summary.avg7d : summary.avg5h
+    const progress = elapsed === null ? t('runtimeNodes.quotaResetUnknown') : t('runtimeNodes.quotaAverageTime', {
+      pct: Math.round(elapsed), count: times.length, total: windows.length,
+    })
+    return { label, pct, elapsed, progress }
+  })
+}
 const selected = ref<string>('claude')
 // 默认选中有正常账号的第一个底座。
 watch(summaries, (list) => {
@@ -128,20 +143,31 @@ function openBots(relayIds: string[], title: string) {
           <strong>{{ s.accounts.length }}</strong><span>{{ t('runtimeProviders.healthyAccounts') }}</span>
         </div>
         <div class="card-bars">
-          <div
-            v-for="[label, pct] in ([['5h', s.avg5h], ['7d', s.avg7d]] as const)"
-            :key="label"
-            class="mini-bar"
+          <el-tooltip
+            v-for="bar in averageBars(s)"
+            :key="bar.label"
+            :disabled="bar.pct === null"
+            placement="top"
+            effect="light"
+            :show-after="500"
+            :hide-after="0"
           >
-            <span>{{ label }}</span>
-            <el-progress
-              :percentage="pct ?? 0"
-              :color="pctColor(pct)"
-              :show-text="false"
-              :stroke-width="5"
-            />
-            <span class="mini-pct">{{ pct == null ? '—' : `${pct}%` }}</span>
-          </div>
+            <template #content>
+              <strong>{{ t('runtimeProviders.avg' + bar.label) }} {{ bar.pct }}%</strong>
+              <div>{{ bar.progress }}</div>
+            </template>
+            <div
+              class="mini-bar"
+              :aria-label="bar.pct === null ? undefined : `${bar.label} ${bar.pct}% · ${bar.progress}`"
+            >
+              <span>{{ bar.label }}</span>
+              <QuotaTrack
+                :pct="bar.pct ?? 0"
+                :elapsed="bar.elapsed"
+              />
+              <span class="mini-pct">{{ bar.pct == null ? '—' : `${bar.pct}%` }}</span>
+            </div>
+          </el-tooltip>
         </div>
       </button>
     </div>
@@ -240,6 +266,8 @@ function openBots(relayIds: string[], title: string) {
             <template #default="{ row }: { row: AccountRow }">
               <QuotaBar
                 v-if="row.windows[i]?.pct != null"
+                :label="row.windows[i].label"
+                hide-label
                 :pct="row.windows[i].pct"
                 :resets-at="row.windows[i].resetsAt"
                 :state="row.windows[i].state"

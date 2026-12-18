@@ -378,6 +378,9 @@ const en = {
   runtimeBots: { title: '{name} · Bound AI employees', days: 'Last {n} days', hint: 'Tokens and cost count only conversations on this runtime; usage elsewhere before a runtime switch is excluded. Unmeasured records are not counted as zero.', bot: 'AI employee', runtime: 'Runtime', model: 'Model', messages: 'Conversations', sum: 'Total', assistant: 'Assistant', disabled: 'Disabled', empty: 'No AI employees bound', unmeasured: 'Not measured', open: 'Show bound AI employees and token usage' },
   runtimeAccountStats: { unknownHint: '{n} signed-in seats did not report an account and may duplicate a counted one, so they are not counted', accounts: '{n} accounts', monthlyCost: 'Monthly', priceHint: '{name}: {n} accounts × {price}/mo = {subtotal}', costHint: 'Estimated at $200 per account per month for Claude Code, Antigravity and Codex / GPT, and $10 for OpenCode; an account signed in on several nodes counts once' },
   runtimeNodes: {
+    quotaDay: 'Day {n} of 7 · {pct}% elapsed',
+    quotaHour: 'Hour {n} of 5 · {pct}% elapsed',
+    quotaAverageTime: 'Average time elapsed {pct}% ({count}/{total} accounts)',
     more: 'More actions', assistantTab: 'Assistant runtimes', assistantIntro: 'These runtimes are in the personal assistant pool. They only serve personal assistants; AI employees are never placed here.', quotaResetLabel: 'Resets in', quotaResetAt: 'at {time}', quotaResetUnknown: 'Reset time unknown', cliVersions: 'CLI versions', platformLabel: 'Platform',
     unavailable: { disabled: 'Runtime disabled', root_pending: 'Root change pending', not_installed: 'Not installed', login_required: 'Not logged in', unknown: 'Status unknown; upgrade Runtime and check login', seat_paused: 'Current seat paused' },
     rootEditHint: 'Use an absolute path, not / or a symbolic link. Move bound or incoming AI employees first. Existing files are not moved; changes take effect after Runtime acknowledgement.',

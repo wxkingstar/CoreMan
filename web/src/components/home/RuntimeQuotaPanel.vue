@@ -76,6 +76,8 @@ function status(row: AccountRow) {
           <small class="cell-label">{{ windowLabel(w.label) }}</small>
           <QuotaBar
             v-if="w.pct !== null"
+            :label="w.label"
+            hide-label
             :pct="w.pct"
             :resets-at="w.resetsAt"
             inline

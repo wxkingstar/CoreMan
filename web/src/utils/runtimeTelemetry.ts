@@ -24,6 +24,15 @@ export function quotaWindows(source: QuotaSource, provider: string, now = Date.n
     else if (metadata?.read_status === 'unsupported') state = 'unsupported'
     else if (pct !== null) state = metadata?.read_status === 'observed' && window?.status === 'observed' && observedRecently(observedAt, now, provider === 'claude' ? 1200 : 3900) && (!resetsAt || Date.parse(resetsAt) > now) ? 'fresh' : 'history'
     else if (metadata?.read_status === 'error') state = 'error'
-    return {label: index ? '7d' : '5h', pct, resetsAt, observedAt, state}
+    return {label: index ? '7d' as const : '5h' as const, pct, resetsAt, observedAt, state}
   })
+}
+
+export type QuotaPeriod = ReturnType<typeof quotaWindows>[number]['label']
+
+/** 按各账号自己的重置时间反推窗口起点。已过期或尚未开始的窗口没有当前游标。 */
+export function quotaElapsed(period: QuotaPeriod, resetsAt: string | null, now: number) {
+  const duration = (period === '7d' ? 7 * 24 : 5) * 3600000
+  const remaining = Date.parse(resetsAt ?? '') - now
+  return remaining > 0 && remaining <= duration ? (duration - remaining) / duration * 100 : null
 }
