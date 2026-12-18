@@ -26,9 +26,10 @@ defineProps<{ pct: number; elapsed: number | null }>()
 .fill { display: block; height: 100%; border-radius: inherit; }
 .quota-marker {
   position: absolute;
-  top: -3px;
-  bottom: -3px;
-  width: 2px;
+  top: -2px;
+  bottom: -2px;
+  width: 1px;
+  opacity: .7;
   transform: translateX(-50%);
   border-radius: 1px;
   background: var(--el-text-color-primary);
