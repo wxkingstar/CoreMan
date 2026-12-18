@@ -1596,6 +1596,31 @@ async def test_others_talking_in_a_pinned_task_group_make_a_discussion_turn(
     assert goal.principal_user_id == goal.requester_user_id
 
 
+async def test_discussion_waits_for_final_and_keeps_the_original_sender(
+    db_engine, db_session, monkeypatch
+):
+    from coreman.core.bus import instances
+    from coreman.core.db.models import InboundEvent
+
+    await instances.register(
+        db_session, instance_id="worker-test", service="worker", version="dev", capacity=8
+    )
+    bot = await dispatcher_bot(db_session, "on")
+    goal = await _own_task_group(db_session, bot)
+    goal.principal_pinned = True
+    await say(db_session, bot, "om1", "现在什么进度？", user="u2")
+    event = await db_session.scalar(select(InboundEvent))
+    await dispatch.hand_off(
+        db_session, goal, event_id=event.id, requester_pid="u2", discussion=[]
+    )
+    await db_session.commit()
+    _, _, stream = await _run_work_turn(db_engine, db_session, monkeypatch, bot.id, "正在测试")
+    assert stream.reply_context["_observe"]
+    assert stream.reply_context["requester_open_id"] == "ou_u2"
+    assert not stream.reply_context.get("_silent")
+    assert "正在测试" in stream.final_text
+
+
 async def test_nobody_mentioned_the_dispatcher_so_it_creates_nothing(
     db_engine, db_session, monkeypatch
 ):

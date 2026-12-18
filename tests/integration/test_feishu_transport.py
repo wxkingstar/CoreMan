@@ -799,6 +799,36 @@ class MembersAPI(FakeAPI):
         }
 
 
+@pytest.mark.parametrize("also_notify", [False, True])
+async def test_group_reply_highlights_asker_but_only_notifies_others(
+    db_session, db_engine, also_notify
+):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {
+        **row.reply_context,
+        "chat_type": "group",
+        "requester_open_id": "ou_wu",
+    }
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await finish(factory, row, "@小吴 收到。" + (" @陈小明 请看一下。" if also_notify else ""))
+    await transport.round()
+    await transport.round()
+    [final] = card_puts(api)
+    assert "<at id=ou_wu></at>" in str(final)
+    posts = [b for _, _, b in api.calls if b.get("msg_type") == "post"]
+    if also_notify:
+        [post] = posts
+        assert json.loads(post["content"])["zh_cn"]["content"][0] == [
+            {"tag": "at", "user_id": "ou_chen"}
+        ]
+    else:
+        assert not posts
+
+
 @pytest.mark.parametrize("rich", [True, False])
 async def test_group_mentions_highlight_and_notify_once_on_final(db_session, db_engine, rich):
     bot, row, generation = await seed(db_session)
