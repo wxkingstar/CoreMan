@@ -318,16 +318,24 @@ UNPROMPTED_NOTE = (
 )
 
 
-# 本轮有测试环境的系统时追加：同一个业务往往真实、测试各登记一个，别在用户没说时用错。
+SAND_ENVIRONMENT_RULE = (
+    "【仿真环境（Sand）直接读写线上数据】查询会读取线上真实数据，写入、删除和批量操作会直接影响线上业务。"
+    "只有发言者明确指定仿真环境或 Sand 时才能使用，必须按线上操作执行授权和确认流程。"
+    "禁止用仿真环境做测试、试写或代替测试环境。未指定环境时只用线上环境的系统。"
+)
+
+
 TEST_ENVIRONMENT_RULE = (
     "标注「测试环境」的系统连的是测试数据，只在发言者明确要求在测试环境操作时使用；"
-    "没说时一律用真实环境的系统。"
+    "没说时一律用线上环境的系统。"
 )
 
 
 def _system_label(system: BusinessSystem) -> str:
-    test = "，测试环境" if system.environment == "test" else ""
-    return f"{system.name} ({system.key}{test})"
+    label = {"test": "，测试环境", "sand": "，仿真环境（Sand，操作线上数据）"}.get(
+        system.environment, ""
+    )
+    return f"{system.name} ({system.key}{label})"
 
 
 def systems_prompt(
@@ -363,6 +371,8 @@ def systems_prompt(
             f"（env: {token_env_var(system.key)}；{auth_label(auth_mode(system))}{catalog}）"
         )
     prompt = "# 业务系统访问\n\n" + "\n".join(lines)
+    if any(system.environment == "sand" for system in systems):
+        prompt += "\n\n" + SAND_ENVIRONMENT_RULE
     if any(system.environment == "test" for system in systems):
         prompt += "\n\n" + TEST_ENVIRONMENT_RULE
     prompt += "\n\n完整配置见 `$COREMAN_SYSTEMS`（兼容 `$BOT_SYSTEMS_CONFIG`）。"

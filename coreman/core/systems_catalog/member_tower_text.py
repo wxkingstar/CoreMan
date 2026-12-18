@@ -44,10 +44,10 @@ TEST_LABELS = ("test", "testing", "qa", "staging", "stage", "dev")
 
 def env_of(base_url: str | None, environment: str | None = None) -> str:
     """The environment the system's address points at: `test` for a system marked test or a
-    test-like host label, `sand` for a sandbox label, `local` for loopback, `prod` otherwise;
-    "" when the system has no address."""
-    if environment == "test":
-        return "test"
+    test-like host label, `sand` for a system marked sand or a sandbox label, `local` for loopback,
+    `prod` otherwise; "" when the system has no address."""
+    if environment in ("sand", "test"):
+        return environment
     host = (urlsplit(base_url or "").hostname or "").lower().rstrip(".")
     if not host:
         return ""

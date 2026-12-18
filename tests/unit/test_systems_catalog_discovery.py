@@ -147,6 +147,13 @@ def test_contract_checks_for_the_new_fields() -> None:
 # Layered browsing ---------------------------------------------------------------------------
 
 
+async def test_sand_environment_in_system_list(described: Catalogs) -> None:
+    ctx = described.ctx()
+    ctx.systems[0].environment = "sand"
+    overview = await run(ctx, "systems_browse", {})
+    assert overview["systems"][0]["environment"] == "sand"
+
+
 async def test_system_overview_is_groups_when_declared(described: Catalogs) -> None:
     ctx = described.ctx()
     overview = await run(ctx, "systems_browse", {"system": "ops"})

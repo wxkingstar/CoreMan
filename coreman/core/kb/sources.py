@@ -262,7 +262,7 @@ def render_system(
     system: BusinessSystem, compiled: Mapping[str, Any] | None, bots: list[str]
 ) -> str:
     """一个业务系统的说明：不带地址，只有它做什么、谁能用、有哪些模块和操作。"""
-    env = "，测试环境" if system.environment == "test" else ""
+    env = {"test": "，测试环境", "sand": "，仿真环境（操作线上数据）"}.get(system.environment, "")
     lines = [f"# 业务系统「{system.name}」（{system.key}{env}）"]
     if system.description:
         lines.append(f"说明：{clip(system.description, 1000)}")

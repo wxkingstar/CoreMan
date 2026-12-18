@@ -352,7 +352,7 @@ coreman systems delete crm --yes
 
 `detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统所有显式授权记录（`source=grant`），逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
 
-新登记的系统不开放给任何员工，环境默认为真实环境（`--environment production`），测试环境的系统登记时加 `--environment test`，标识惯例为 `<真实环境标识>_test`。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
+新登记的系统不开放给任何员工，默认使用线上环境（`--environment production`）。仿真环境用 `--environment sand`（标识惯例为 `<线上标识>_sand`），直接读写线上数据。测试环境用 `--environment test`（标识惯例为 `<线上标识>_test`）。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
 
 改为平台代理（`--delivery proxy`，新建时也一样）要求系统已填 OpenAPI 地址；已有系统从别的方式切过来时，操作目录当前不可用（`systems show` 里目录状态为 `error`）也会被拒绝，先让目录拉取成功再切。否则切过去之后 AI 员工只会被告知这个系统「无法调用」。改回 `env`、`mcp` 没有这些要求。
 

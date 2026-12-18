@@ -366,7 +366,7 @@ async def test_system_grants_if_match_is_checked_against_the_locked_version(
 async def test_system_environment_defaults_filters_kept_when_omitted_and_audited(
     client: httpx.AsyncClient, db_session: AsyncSession
 ) -> None:
-    """环境：新登记默认真实环境；列表可按环境筛选，不带时列全部；旧客户端不传时沿用库里的值。"""
+    """环境：新登记默认线上环境；列表可按环境筛选，不带时列全部；旧客户端不传时沿用库里的值。"""
     await login_as(client, db_session, role="ai_committee")
     r = await client.post("/api/admin/systems", json={"key": "shop", "name": "Shop"})
     assert r.status_code == 201 and r.json()["data"]["environment"] == "production"
@@ -375,6 +375,10 @@ async def test_system_environment_defaults_filters_kept_when_omitted_and_audited
     )
     assert r.status_code == 201 and r.json()["data"]["environment"] == "test"
     test_row = r.json()["data"]
+    r = await client.post(
+        "/api/admin/systems", json={"key": "shop_sand", "name": "Shop", "environment": "sand"}
+    )
+    assert r.status_code == 201 and r.json()["data"]["environment"] == "sand"
     r = await client.post(
         "/api/admin/systems", json={"key": "bad", "name": "Bad", "environment": "staging"}
     )
@@ -385,7 +389,8 @@ async def test_system_environment_defaults_filters_kept_when_omitted_and_audited
         assert r.status_code == 200, r.text
         return [row["key"] for row in r.json()["data"]["items"]]
 
-    assert await keys() == ["shop", "shop_test"]
+    assert await keys() == ["shop", "shop_sand", "shop_test"]
+    assert await keys(environment="sand") == ["shop_sand"]
     assert await keys(environment="production") == ["shop"]
     assert await keys(environment="test") == ["shop_test"]
     assert (await client.get("/api/admin/systems", params={"environment": "x"})).status_code == 422
