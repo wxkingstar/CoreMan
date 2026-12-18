@@ -55,24 +55,16 @@ def _recorded(data: dict[str, Any], env: str, repo: str, sha: str) -> tuple[str,
     """平台收到过这个环境发布成功的通知，且那次发布包含的正是这次合并（同仓库、同一个合并提交）。
 
     一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
-    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。旧记录没写
-    merge_sha 的，只认发布的提交就是合并提交；其余交给 `_latest` 去 GitHub 核对。
+    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。
+    只认写了 repo、merge_sha 的记录（看得出发的版本才写）；旧记录不认，交给 `_latest` 去
+    GitHub 核对：旧记录把手动触发发布的 head_sha 当成了发布版本，不可信。
     """
     for entry in reversed(data.get("deployments") or []):
         if entry.get("env") != env or entry.get("conclusion") != "success":
             continue
-        where = str(entry.get("repo") or "") or _repo_of(str(entry.get("url") or ""))
-        if where != repo:
-            continue
-        if sha in (entry.get("merge_sha"), entry.get("sha")):
+        if entry.get("repo") == repo and entry.get("merge_sha") == sha:
             return str(entry.get("url") or ""), str(entry.get("sha") or "")[:12]
     return None
-
-
-def _repo_of(url: str) -> str:
-    """运行记录链接 https://github.com/<owner>/<repo>/actions/runs/<id> 里的仓库。"""
-    parts = url.split("github.com/", 1)[-1].split("/") if "github.com/" in url else []
-    return f"{parts[0]}/{parts[1]}".lower() if len(parts) >= 2 else ""
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
@@ -88,7 +80,8 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
         for run in runs or []:
             if github_hooks.deploy_env(repo, str(run.get("name") or ""), cfg.deploy) != env:
                 continue
-            head = str(run.get("head_sha") or "")
+            # 手动触发、看不出发的版本：不能说线上包含，照常发卡。
+            head = github_hooks.deployed_sha(run)
             if head and await github_hooks._contains(client, cfg.token, repo, sha, head):
                 return str(run.get("html_url") or ""), head[:12]
             return None

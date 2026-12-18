@@ -451,6 +451,27 @@ async def test_deploy_workflow_records_the_result(db_session, monkeypatch: pytes
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "prod 环境发布没成功" in note
 
+    # 手动触发的发布：head_sha 只是触发时默认分支的最新提交，不是发上去的版本（T-424）。
+    manual = _run(42, "ship", "completed", "success", MERGE_SHA)
+    manual["workflow_run"].update(event="workflow_dispatch", display_title="ship")
+    await _finish_runs(db_session, row)
+    await _event(db_session, "workflow_run", manual)
+    assert await github_hooks.tick(db_session, utcnow(), cfg) == 1
+    deployed = row.delivery["deployments"][-1]
+    assert deployed["conclusion"] == "success" and deployed["sha"] == ""
+    assert deployed["merge_sha"] == ""
+    assert "看不出发的是哪个版本" in (await _latest_turn(db_session, row)).payload["work_note"]
+
+
+def test_deployed_sha_of_manual_runs_comes_from_the_title():
+    head = {"head_sha": "a" * 40}
+    assert github_hooks.deployed_sha(head) == "a" * 40
+    manual = {**head, "event": "workflow_dispatch"}
+    assert github_hooks.deployed_sha({**manual, "display_title": "www-web-prod"}) == ""
+    titled = {**manual, "display_title": "prod db693671daf3-50280269031"}
+    assert github_hooks.deployed_sha(titled) == "db693671daf3"
+    assert github_hooks.deployed_sha({**head, "trigger": "workflow_dispatch"}) == ""
+
 
 async def test_old_events_are_swept(db_session, monkeypatch: pytest.MonkeyPatch):
     old = await _event(db_session, "push", {"ref": "refs/heads/x", "after": HEAD})
