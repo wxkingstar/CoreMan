@@ -27,6 +27,7 @@ from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
     Task,
+    TaskStream,
     User,
     WorkTask,
     WorkTaskAttachment,
@@ -1873,6 +1874,10 @@ async def _readonly(
         act_as=(str(reporter.id), who),
         readonly=True,
     )
+    # 和交接一起提交：由接手排查的下一轮回复，普通讨论仍发终稿。
+    stream = await session.get(TaskStream, chat_task_id)
+    if stream is not None and stream.reply_context.get("_observe"):
+        stream.reply_context = {**stream.reply_context, "_silent": True}
     return {
         "handed": True,
         "next": f"结束这一轮；平台以{who}的身份交回你只读排查，不用谁确认",

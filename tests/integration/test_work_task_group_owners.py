@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
 
 import pytest
 from sqlalchemy import select
 
+from coreman.core.bus import streams
 from coreman.core.chat import dispatch
 from coreman.core.db.models import Task, WorkTask
 from coreman.core.work_tasks import agent_tools, execute, flow, service
@@ -629,6 +631,16 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     await db_session.commit()
     talk = await _discussion(db_session, row, alice, [alice])
 
+    stream = await streams.create(
+        db_session,
+        task_id=talk.id,
+        bot_id=lead.id,
+        platform="feishu",
+        stream_id="discussion",
+        reply_context={"_observe": True},
+        lease_generation=1,
+        running_since=datetime.now(UTC),
+    )
     # 只读排查要写报告人。
     missing = await _use(
         db_session,
@@ -640,6 +652,7 @@ async def test_discussion_readonly_check_needs_no_confirmation(
         {"summary": "x", "plan": "y", "readonly": True},
     )
     assert missing["error"] == "invalid_arguments", missing
+    assert not stream.reply_context.get("_silent")
 
     handed = await _use(
         db_session,
@@ -656,6 +669,7 @@ async def test_discussion_readonly_check_needs_no_confirmation(
         },
     )
     assert handed.get("handed") is True, handed
+    assert stream.reply_context.get("_silent")
     # 没出确认卡。
     asks = list(
         await db_session.scalars(
@@ -673,6 +687,7 @@ async def test_discussion_readonly_check_needs_no_confirmation(
     )
     assert queued is not None
     assert "work_mode" not in queued.payload
+    assert not queued.payload.get("work_silent")
     assert queued.payload["work_triggered_by"]["act_as"] == str(alice.id)
     assert "只读" in queued.payload["work_note"] and "banner" in queued.payload["work_note"]
 

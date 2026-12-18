@@ -1171,12 +1171,18 @@ class OpenStage(ChatStageBase):
         if bot.platform == "feishu":
             # 飞书回复卡片里的回复按钮只有这一轮的提问人能点：网关编译终稿时从这里取。
             reply_context["requester_user_id"] = intake.speaker.platform_user_id
+            if intake.chat_type == "group" and intake.inbound.bot_id == bot.id:
+                # 群成员匹配用当前应用的 open_id，只排除这条消息的原发言人。
+                reply_context["requester_open_id"] = intake.inbound.sender_open_id
             if code := work.code_of(intake.session_key):
                 # 回复存档时记下任务编号：有人回复这条，就续进这个任务的会话。
                 reply_context["_work_code"] = code
             if bot.group_role == "dispatcher" and intake.chat_type == "group":
                 # 调度员在群里的思考不代表接活的员工做得怎样，展示出来会误导群里的人。
                 reply_context["_hide_thinking"] = True
+                if discussion:
+                    # 讨论可能交回只读排查，等定稿再发，避免提前发出占位卡。
+                    reply_context["_observe"] = True
         stream_kwargs: dict[str, Any] = {
             "reply_context": reply_context,
             "session_url": session_url,

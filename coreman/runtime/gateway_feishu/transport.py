@@ -772,8 +772,10 @@ class FeishuTransport:
             if row.is_complete:
                 await self.finish_long_task(session, row, delivery)
                 await self.enqueue_cards(session, row, compiled)
-                if recipients := mentions.recipients(people):
-                    # 主卡原地更新不会可靠地提醒人。定稿与提醒同一事务，每轮只引用一次主卡。
+                # 主卡已回复原消息，只给另外点名的群成员补发提醒。
+                asker = row.reply_context.get("requester_open_id")
+                recipients = [uid for uid in mentions.recipients(people) if uid != asker]
+                if recipients:
                     await outbox.add(
                         session,
                         bot_id=row.bot_id,
