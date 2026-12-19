@@ -97,27 +97,28 @@ async def statistics(
             .mappings()
             .all()
         )
+    # 两个排行按四类 Token 合计倒序；未计量的记录不计入合计。
+    measured = [func.coalesce(func.sum(getattr(ChatLog, key)), 0) for key in TOKENS]
+    tokens = measured[0] + measured[1] + measured[2] + measured[3]
     by_bot = (
         (
             await session.execute(
                 select(
                     ChatLog.bot_id.label("id"),
                     func.max(Bot.name).label("name"),
+                    tokens.label("tokens"),
                     *aggregates(),
                 )
                 .where(*conditions)
                 .outerjoin(Bot, Bot.id == ChatLog.bot_id)
                 .group_by(ChatLog.bot_id)
-                .order_by(func.count().desc(), ChatLog.bot_id)
+                .order_by(tokens.desc(), func.count().desc(), ChatLog.bot_id)
                 .limit(50)
             )
         )
         .mappings()
         .all()
     )
-    # 用户排行按四类 Token 合计倒序；未计量的记录不计入合计。
-    measured = [func.coalesce(func.sum(getattr(ChatLog, key)), 0) for key in TOKENS]
-    tokens = measured[0] + measured[1] + measured[2] + measured[3]
     by_user = (
         (
             await session.execute(
