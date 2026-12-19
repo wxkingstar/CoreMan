@@ -7,7 +7,7 @@ export const homeZh = {
   quota: { title: '账号', sevenDays: '7天', fiveHours: '5小时', state: '状态', empty: '暂无可用账号', sortHint: '组内按紧张程度排序，任一时段用到 80% 即为紧张。' },
   level: { exhausted: '已用完', tight: '紧张', ok: '正常', unknown: '没读到' },
   load: { title: '节点负载', calls: '并发', disk: '磁盘剩余', offline: '离线', draining: '排空中', empty: '没有启用的节点。' },
-  tasks: { title: '正在执行', empty: '现在没有在执行的任务。', elapsed: '已运行', queued: '排队中', more: '另有 {n} 个，去运行状态页查看' },
+  tasks: { title: '正在执行', empty: '现在没有在执行的任务。', elapsed: '已运行', queued: '排队中', runningCount: '{n} 运行中', waitingCount: '{n} 后台等待', queuedCount: '{n} 排队', canceling: '取消中', more: '另有 {n} 个，去运行状态页查看' },
   space: { title: '工作目录占用', total: '{n} 位员工共 {size}', empty: '还没有占用数据。', warnings: { over_direct: '超直连上限', over_relay: '超中转上限', near_relay: '接近上限', stale_worktrees: '有闲置 worktree', partial: '没量完' } },
   trend: { peak: '峰值 {day}：{n}' },
 }
@@ -19,7 +19,7 @@ export const homeEn = {
   quota: { title: 'Accounts', sevenDays: '7 days', fiveHours: '5 hours', state: 'Status', empty: 'No available accounts', sortHint: 'Accounts are sorted by quota pressure within each group. Usage of 80% or more in either window counts as tight.' },
   level: { exhausted: 'Exhausted', tight: 'Tight', ok: 'OK', unknown: 'Not read' },
   load: { title: 'Node load', calls: 'Concurrency', disk: 'Disk free', offline: 'Offline', draining: 'Draining', empty: 'No enabled nodes.' },
-  tasks: { title: 'Running', empty: 'No tasks are running right now.', elapsed: 'Running for', queued: 'Queued', more: '{n} more on the runtime status page' },
+  tasks: { title: 'Running', empty: 'No tasks are running right now.', elapsed: 'Running for', queued: 'Queued', runningCount: '{n} running', waitingCount: '{n} waiting', queuedCount: '{n} queued', canceling: 'Canceling', more: '{n} more on the runtime status page' },
   space: { title: 'Workspace usage', total: '{n} employees, {size} in total', empty: 'No usage data yet.', warnings: { over_direct: 'Over direct limit', over_relay: 'Over relay limit', near_relay: 'Near limit', stale_worktrees: 'Idle worktrees', partial: 'Partly measured' } },
   trend: { peak: 'Peak {day}: {n}' },
 }
@@ -31,7 +31,7 @@ export const homeJa = {
   quota: { title: 'アカウント', sevenDays: '7日間', fiveHours: '5時間', state: '状態', empty: '利用できるアカウントはありません', sortHint: '種類ごとに利用枠の逼迫度順で表示します。いずれかの期間で使用率が 80% 以上になると逼迫とみなします。' },
   level: { exhausted: '使い切り', tight: '逼迫', ok: '正常', unknown: '未取得' },
   load: { title: 'ノードの負荷', calls: '同時実行', disk: 'ディスク残り', offline: 'オフライン', draining: 'ドレイン中', empty: '有効なノードはありません。' },
-  tasks: { title: '実行中', empty: '実行中のタスクはありません。', elapsed: '経過', queued: '待機中', more: 'ほか {n} 件は稼働状況ページで確認' },
+  tasks: { title: '実行中', empty: '実行中のタスクはありません。', elapsed: '経過', queued: '待機中', runningCount: '実行中 {n}', waitingCount: 'バックグラウンド待機 {n}', queuedCount: '待機 {n}', canceling: 'キャンセル中', more: 'ほか {n} 件は稼働状況ページで確認' },
   space: { title: '作業ディレクトリの使用量', total: 'AI 社員 {n} 件、合計 {size}', empty: '使用量のデータはまだありません。', warnings: { over_direct: '直結の上限超過', over_relay: '中継の上限超過', near_relay: '上限に接近', stale_worktrees: '放置された worktree', partial: '一部のみ計測' } },
   trend: { peak: 'ピーク {day}：{n}' },
 }
