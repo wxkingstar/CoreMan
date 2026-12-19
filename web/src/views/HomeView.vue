@@ -159,6 +159,7 @@ onMounted(load)
       <RuntimeQuotaPanel :rows="rows" />
       <NodeLoadPanel
         :nodes="nodes"
+        :now="now"
         :disks="disks"
       />
     </div>

@@ -30,7 +30,7 @@ beforeEach(() => { setActivePinia(createPinia()); vi.resetAllMocks(); useAuthSto
 it('shows global runtime health: concurrency, tight quota first, daily tokens', async () => {
   vi.mocked(runtimeNodes.list).mockResolvedValue([
     node('n1', true, 3, 4, [backend('ok', 'claude', 10, 20), backend('hot', 'codex', 85, 40)]),
-    node('n2', true, 1, 4, [backend('full', 'claude', 100, 70)]),
+    node('n2', true, 1, 20, [backend('full', 'claude', 100, 70)]),
     node('n3', false, 0, 4, [backend('gone', 'claude', 5, 5)]),
   ] as never)
   vi.mocked(statistics.get).mockResolvedValue(usage as never)
@@ -38,6 +38,9 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   await flushPromises()
   // 离线节点的并发不计入。
   expect(wrapper.get('[data-test="kpi-running"] strong').text()).toBe('4')
+  const slots = wrapper.findAll('[data-test="home-node-load"] .slots')
+  expect(slots.map(row => row.findAll('i').length)).toEqual([4, 20, 0])
+  expect(slots.map(row => row.findAll('.occupied').length)).toEqual([3, 1, 0])
   expect(wrapper.get('[data-test="kpi-nodes"] strong').text()).toBe('2')
   expect(wrapper.get('[data-test="kpi-tight"] strong').text()).toBe('2')
   expect(wrapper.text()).toContain(i18n.global.t('statistics.unknown'))
@@ -57,6 +60,43 @@ it('shows global runtime health: concurrency, tight quota first, daily tokens', 
   expect(workspaceFleet.usage).not.toHaveBeenCalled()
   expect(wrapper.find('[data-test="home-active-tasks"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain(i18n.global.t('menu.skillApprovals'))
+  wrapper.unmount()
+})
+
+it('only shows providers that can serve on the current seat, even when a spare is signed in', async () => {
+  const ready = { installed: true, login: 'ready' }
+  const active = { id: 'a', active: true, account: 'current', login: 'ready' }
+  const spare = { ...active, id: 'b', active: false, account: 'spare' }
+  const relay = backend('ok', 'claude', 10, 20)
+  const runtime = (name: string, cap = {}, extra = {}) => ({
+    ...node(name, true, 0, 4, [{ ...relay, ...extra }]),
+    capabilities: { claude: { ...ready, ...cap } },
+  })
+  vi.mocked(runtimeNodes.list).mockResolvedValue([
+    runtime('valid', { seats: [active, spare] }),
+    runtime('legacy'),
+    runtime('expired', { seats: [{ ...active, account: 'expired-user', token_expires_at: 1 }, spare] }),
+    runtime('paused', { seats: [{ ...active, paused: true }, spare] }),
+    runtime('signed-out', { login: 'required' }),
+    runtime('unknown', { login: 'unknown' }),
+    runtime('rejected', {}, { health_status: 'auth_fail' }),
+    runtime('rejected-model', {}, { model_health: { check_kind: 'model', status: 'auth_fail', observed_at: new Date().toISOString() } }),
+    runtime('disabled', {}, { is_active: false }),
+    runtime('blocked', {}, { unavailable_reason: 'root_pending' }),
+    runtime('exhausted', { seats: [{ ...active, quota: { exhausted_until: new Date(Date.now() + 60000).toISOString() } }] }),
+    { ...runtime('offline'), online: false },
+    { ...runtime('draining'), draining: true },
+    { ...runtime('missing'), backends: [] },
+  ] as never)
+  vi.mocked(statistics.get).mockResolvedValue(usage as never)
+  const wrapper = mount(HomeView, { global: { plugins: [ElementPlus, i18n], stubs } })
+  await flushPromises()
+  const names = wrapper.findAll('.node-name').filter(row => row.find('img').exists())
+  expect(names.map(row => row.get('strong').text())).toEqual(['valid', 'legacy'])
+  expect(names[0].get('img').attributes('src')).toBe('/providers/claude.svg')
+  const quota = wrapper.get('[data-test="home-runtime-quota"]')
+  expect(quota.text()).not.toContain('expired-user')
+  expect(quota.text()).toContain('spare')
   wrapper.unmount()
 })
 
@@ -187,6 +227,8 @@ it('platform admins see running tasks, workspace usage and node disk', async () 
   expect(wrapper.get('[data-test="home-active-tasks"] .elapsed').classes()).toContain('long')
   expect(wrapper.get('[data-test="home-workspace-space"]').text()).toContain('2.0 GB')
   expect(wrapper.get('[data-test="home-node-load"]').text()).toContain('25%')
+  expect(wrapper.findAll('[data-test="home-node-load"] .el-progress')).toHaveLength(1)
+  expect(wrapper.get('[data-test="home-node-load"] .el-progress').attributes('aria-valuenow')).toBe('25')
   // 累计的发送失败数不再当「需要关注」放在首页。
   expect(wrapper.text()).not.toContain('663')
   wrapper.unmount()
