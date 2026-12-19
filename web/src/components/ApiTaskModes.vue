@@ -134,7 +134,7 @@ const groups = [
 
 <style scoped>
 .mode-guide { container-type: inline-size; margin: 16px 0; border: 1px solid var(--cm-border); border-radius: 10px; background: var(--cm-surface); color: var(--cm-text); line-height: 1.6; }
-summary, .toggle, .tip, .notes { display: flex; align-items: center; gap: 8px; }
+summary, .toggle, .tip { display: flex; align-items: center; gap: 8px; }
 summary { padding: 15px 18px; list-style: none; cursor: pointer; font-size: 15px; }
 summary::-webkit-details-marker { display: none; }
 summary .el-icon, .toggle, summary:hover strong { color: var(--el-color-primary); }
@@ -163,7 +163,7 @@ td svg { display: block; margin: auto; width: 16px; height: 16px; fill: none; st
 td svg.yes { stroke: var(--el-color-primary); stroke-width: 2.3; }
 .tip { align-items: flex-start; margin: 11px 0 7px; font-size: 13px; }
 .tip .el-icon { color: var(--el-color-warning); font-size: 16px; margin-top: 2px; }
-.notes { flex-wrap: wrap; gap: 4px 10px; justify-content: space-between; font-size: 12px; color: var(--cm-muted); }
+.notes { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; font-size: 12px; color: var(--cm-muted); }
 @container (max-width: 760px) {
   summary { padding: 11px 12px; font-size: 14px; }
   .description, small { display: none; }
