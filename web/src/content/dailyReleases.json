@@ -1,1 +1,88 @@
-[]
+[
+  {
+    "date": "2026-12-19",
+    "title": "在 API 设置页展示六种承接模式的图标对照表 等 10 项更新",
+    "items": [
+      {
+        "type": "fixed",
+        "area": "feishu",
+        "text": "受理推荐方案后将操作框置灰并移除按钮",
+        "prs": [
+          771
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "systems",
+        "text": "在业务系统 API 对接页增加承接模式与参数速查表",
+        "prs": [
+          772
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "在 API 设置页展示六种承接模式的图标对照表",
+        "prs": [
+          773
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "AI员工排行展示Token合计并按用量倒序取前50名",
+        "prs": [
+          774
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "console",
+        "text": "首页节点负载展示并发方块和可用底座并修正磁盘剩余比例",
+        "prs": [
+          775
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "补齐 12 月 17 至 19 日的 CoreMan 版本记录",
+        "prs": [
+          776
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "个人空间授权卡片与浏览器文件交接",
+        "prs": [
+          777
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "自动汇总 main 已合并的 PR，每天发布一个补丁版本",
+        "prs": [
+          778
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "support per-turn model override for business API clients",
+        "prs": [
+          779
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "console",
+        "text": "add per-turn model hint to ApiTaskModes guide",
+        "prs": [
+          780
+        ]
+      }
+    ]
+  }
+]
