@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
+import ApiTaskModes from '@/components/ApiTaskModes.vue'
 import { useListQuery } from '@/composables/useListQuery'
 import { computed, nextTick, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox, type FormInstance } from 'element-plus'
@@ -157,13 +158,24 @@ onMounted(load)
         name="clients"
         :label="t('infra.clients')"
       >
-        <el-button
-          type="primary"
-          data-test="create-client"
-          @click="edit(null)"
-        >
-          {{ t('common.create') }}
-        </el-button>
+        <div class="client-actions">
+          <el-button
+            type="primary"
+            data-test="create-client"
+            @click="edit(null)"
+          >
+            {{ t('common.create') }}
+          </el-button>
+          <el-link
+            type="primary"
+            href="/docs/business-system-tasks#承接模式与参数速查"
+            target="_blank"
+            rel="noopener"
+          >
+            {{ t('apiModes.docs') }} ↗
+          </el-link>
+        </div>
+        <ApiTaskModes />
 
         <el-table
           v-if="!listLoading && !listError"
@@ -382,6 +394,7 @@ onMounted(load)
           <p class="field-hint">
             {{ t('infra.silentWritesHint') }}
           </p>
+          <ApiTaskModes />
         </template>
         <el-form-item :label="t('infra.enabled')">
           <el-switch v-model="form.enabled" />
@@ -410,6 +423,7 @@ onMounted(load)
       <p class="field-hint">
         {{ t('infra.groupRoutesHint') }}
       </p>
+      <ApiTaskModes v-if="groupClient" />
       <el-table
         :data="groupRows"
         :empty-text="t('infra.groupRouteEmpty')"
@@ -577,6 +591,7 @@ onMounted(load)
   </section>
 </template>
 <style scoped>
+.client-actions { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 :deep(.el-form-item__error) { position: static; width: 100%; padding-top: 6px; line-height: 1.5 }
 .scope-tags { display: flex; flex-wrap: wrap; gap: 6px }
 .el-table { margin-top:16px }  .secret { margin-top:16px } .field-hint { margin: 0 0 20px; color: var(--el-text-color-secondary); font-size: 12px } .group-add { margin-top: 20px } .chat-id-suffix { margin-left: 8px; color: var(--el-text-color-secondary); font-size: 12px } .chat-id-line { margin-left: 0 }</style>

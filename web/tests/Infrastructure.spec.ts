@@ -16,7 +16,7 @@ const guide = { id: 'sk1', name: 'lookup-guide', enabled: true, security_level: 
 vi.mock('@/api/infrastructure', async importOriginal => ({
   ...await importOriginal<typeof import('@/api/infrastructure')>(),
   systems: { providers: vi.fn(), list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), grants: vi.fn(), saveGrants: vi.fn(), catalog: vi.fn(), refreshCatalog: vi.fn() },
-  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn() },
+  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn(), groupRoutes: vi.fn(), groupRouteOptions: vi.fn() },
   systemBatches: { list: vi.fn(), stop: vi.fn() },
 }))
 const erp = { key: 'erp', name: 'ERP', description: '', base_url: 'https://erp.example', openapi_url: '', enabled: true, sort_order: 0, default_for_all_bots: false, allowed_bot_ids: null, version: 1 }
@@ -256,6 +256,34 @@ describe('Infrastructure management', () => {
     expect(wrapper.find('.scope-tags').text()).toContain(i18n.global.t('infra.scopeNames.push'))
     wrapper.unmount()
   })
+  it('shows the six delivery modes and keeps the group dialog guide independent', async () => {
+    const client = { app_key: 'alerts', name: 'Alerts', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true }
+    vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
+    vi.mocked(credentials.groupRoutes).mockResolvedValue([])
+    vi.mocked(credentials.groupRouteOptions).mockResolvedValue({ bot_chats: [], alert_sources: [], service_users: [] })
+    const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    const guide = wrapper.get('details.mode-guide')
+    expect(guide.attributes('open')).toBeUndefined()
+    await guide.get('summary').trigger('click')
+    expect(guide.attributes('open')).toBeDefined()
+    expect(guide.findAll('tbody tr').map(row => [
+      ...row.findAll('td').slice(0, 2).map(cell => cell.text()),
+      ...row.findAll('svg[role="img"]').map(icon => icon.attributes('aria-label')),
+    ])).toEqual([
+      ['false', '省略', '是', '否', '否'],
+      ['true', '省略', '否', '否', '否'],
+      ['false', 'false', '是', '是', '是'],
+      ['true', 'false', '否', '是', '是'],
+      ['false', 'true', '是', '否', '否'],
+      ['true', 'true', '否', '否', '否'],
+    ])
+    expect(wrapper.get('a[href*="business-system-tasks"]').attributes('href')).toBe('/docs/business-system-tasks#承接模式与参数速查')
+    await wrapper.get('[data-test="client-groups"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector<HTMLDetailsElement>('.el-dialog .mode-guide')?.open).toBe(false)
+    wrapper.unmount()
+  })
   it('asks which AI employees a tasks client may drive and saves them', async () => {
     const { bots } = await import('@/api/admin')
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ id: 'b1', name: '录入助手', bot_key: 'intake', platform: 'feishu' }, { id: 'b2', name: '企微', bot_key: 'wx', platform: 'wecom' }], total: 2 } as never)
@@ -266,8 +294,10 @@ describe('Infrastructure management', () => {
     const vm = wrapper.vm as unknown as { form: { app_key: string; name: string; scopes: string[]; bot_ids: string[] }; botOptions: { id: string }[]; save: () => Promise<void> }
     expect(vm.botOptions.map(o => o.id)).toEqual(['b1'])
     expect(document.querySelector('[data-test="client-task-bots"]')).toBeNull()
+    expect(document.querySelector('.el-dialog .mode-guide')).toBeNull()
     vm.form.app_key = 'intake'; vm.form.name = '录入'; vm.form.scopes = ['tasks']; await flushPromises()
     expect(document.querySelector('[data-test="client-task-bots"]')).not.toBeNull()
+    expect(document.querySelector<HTMLDetailsElement>('.el-dialog .mode-guide')?.open).toBe(false)
     vm.form.bot_ids = ['b1']
     await vm.save(); await flushPromises()
     expect(credentials.create).toHaveBeenCalledWith(expect.objectContaining({ scopes: ['tasks'], bot_ids: ['b1'] }))
