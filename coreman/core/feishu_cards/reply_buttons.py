@@ -22,6 +22,7 @@ from coreman.core.feishu_cards import style
 from coreman.core.feishu_cards.sanitize import valid_element_id
 
 ACTION = "reply"
+RECOMMEND_ID = "rec"
 # 与块模型的按钮文字上限一致：超过的不是我们渲染的，按畸形丢掉。
 MAX_LABEL_CHARS = 40
 MAX_BUTTONS = 6
@@ -185,13 +186,16 @@ def note_id(row: str) -> str | None:
     return candidate if valid_element_id(candidate) else None
 
 
-def used_note(used: UsedRow, user_id: str) -> dict[str, Any] | None:
+def used_note(
+    used: UsedRow, user_id: str, *, submitted_action: str | None = None
+) -> dict[str, Any] | None:
     """按钮行下面的灰色小字：群里写明是谁点的（人员标签只展示、不通知），私聊只写选了什么。"""
     element_id = note_id(used.row)
     if element_id is None:
         return None
-    label = used.label.replace("<", "&#60;").replace("\r", "").replace("\n", " ")
-    content = f"<font color='grey'>已选择：{label}</font>"
+    status = f"已提交：{submitted_action}" if submitted_action else f"已选择：{used.label}"
+    label = status.replace("<", "&#60;").replace("\r", "").replace("\n", " ")
+    content = f"<font color='grey'>{label}</font>"
     if used.chat_type == "group" and USER_ID.fullmatch(user_id):
         content = f"<person id='{user_id}' show_avatar=false></person> {content}"
     node: dict[str, Any] = {
@@ -247,6 +251,31 @@ def _nodes(node: Any) -> list[dict[str, Any]]:
     return out
 
 
+def recommend_boxes(card: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """主卡只留带操作的推荐框，点击后用原文替换整个框。回调里的标题可能已经截短。"""
+    return {
+        node["element_id"]: node
+        for node in card["body"]["elements"]
+        if node.get("tag") == "interactive_container"
+        and node.get("element_id", "").startswith(f"{RECOMMEND_ID}_")
+    }
+
+
+def submitted_box(box: dict[str, Any], used: UsedRow, user_id: str) -> dict[str, Any]:
+    """保留标题和理由，把末尾的按钮连同回调换成只读的提交记录。"""
+    title, *body, button = box["elements"]
+    if button["tag"] != "button":
+        return box  # 续卡重放时已经替换过
+    note = used_note(used, user_id, submitted_action=button["text"]["content"])
+    title = {**title, "content": title["content"].replace("color='blue'", "color='neutral'", 1)}
+    return {
+        **box,
+        "border_color": "grey-200",
+        "background_style": "grey-50",
+        "elements": [title, *body, note] if note else [title, *body],
+    }
+
+
 def batch_actions(used: UsedRow, user_id: str) -> list[dict[str, Any]]:
     """CardKit batch_update 的动作：行内回复按钮全部置灰，行下加一行「已选择」。
 
@@ -283,6 +312,9 @@ def mark_card(card: dict[str, Any], used: UsedRow, user_id: str) -> bool:
     if found is None:
         return False
     siblings, index = found
+    if used.row.startswith(f"{RECOMMEND_ID}_"):
+        siblings[index] = submitted_box(siblings[index], used, user_id)
+        return True
     _disable(siblings[index], set(used.buttons))
     note = used_note(used, user_id)
     if note is not None and not any(

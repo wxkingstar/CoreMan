@@ -44,6 +44,7 @@ from coreman.core.feishu_cards.compile import (
 )
 from coreman.core.feishu_cards.people import resolve_people
 from coreman.core.feishu_cards.plan import PLAN_BOX_ID, plan_box
+from coreman.core.feishu_cards.reply_buttons import recommend_boxes
 from coreman.core.feishu_cards.stream import StreamUnit, plan, stream_units
 from coreman.core.feishu_cards.thinking import thinking_panel, thinking_preview
 from coreman.core.logging import failure_fields, get_logger
@@ -770,6 +771,8 @@ class FeishuTransport:
             saved.failures, saved.retry_at, saved.last_error = 0, None, None
             await streams.mark_pushed(session, row.task_id, row.version)
             if row.is_complete:
+                if compiled and (boxes := recommend_boxes(compiled.cards[0])):
+                    saved.layout = {**saved.layout, "recommendations": boxes}
                 await self.finish_long_task(session, row, delivery)
                 await self.enqueue_cards(session, row, compiled)
                 # 主卡已回复原消息，只给另外点名的群成员补发提醒。

@@ -197,6 +197,20 @@ def test_mark_card_updates_json_card_once() -> None:
     assert other == card
 
 
+def test_submitted_recommendation_keeps_full_title_and_is_idempotent() -> None:
+    title = "发布前核对" * 12
+    text = f'```card:recommend\n{{"title":"{title}"}}\n```'
+    card = compile_reply(text, requester="u_1").cards[0]
+    used = _used(card, 0, "single")
+    assert title not in used.label
+    assert mark_card(card, used, "u_1")
+    assert validate_card(card) == [] and not _buttons(card)
+    body = json.dumps(card, ensure_ascii=False)
+    assert title in body and "已提交：就按这个办" in body and "<person" not in body
+    assert mark_card(card, used, "u_1")
+    assert json.dumps(card, ensure_ascii=False) == body
+
+
 def test_people_names_cover_blocks_columns_and_person_columns() -> None:
     text = (
         '```card:people\n{"users": ["alice@example.com", "bob", "alice@example.com"]}\n```\n\n'
