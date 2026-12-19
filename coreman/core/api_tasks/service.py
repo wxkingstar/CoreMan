@@ -40,9 +40,41 @@ from coreman.core.wecom.messages import ImagePart, InboundMessage, Sender, TextP
 
 PROMPT_MAX = 20000
 REQUEST_ID_MAX = 128
+MODEL_MAX = 100
+MODEL_FALLBACK_UNSUPPORTED = "unsupported_by_relay"
 MAX_OPEN_PER_TOKEN = 5
 PREVIEW = 500
 ORIGIN = "api"
+
+
+def normalize_model(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    if not cleaned or len(cleaned) > MODEL_MAX:
+        raise TokenError(422, f"model 须非空且不超过 {MODEL_MAX} 个字符")
+    return cleaned
+
+
+async def validate_requested_model(session: AsyncSession, bot: Bot, model: str | None) -> None:
+    """阶段一校验：任一 provider 下有未退役目录行、或等于当前 bot.model 即受理，否则 422。"""
+    if model is None or model == bot.model:
+        return
+    from coreman.core.relay.models import load_catalog
+
+    catalog = await load_catalog(session)
+    if not any(r.model == model and not r.retired for r in catalog):
+        raise TokenError(422, f"模型「{model}」不在平台模型目录中或已退役")
+
+
+def parse_client_session_key(session_key: str) -> uuid.UUID | None:
+    """从独立 API 任务会话键 `api:<uuid>` 解析出 ApiTask.id。"""
+    if not session_key.startswith("api:"):
+        return None
+    try:
+        return uuid.UUID(session_key.removeprefix("api:"))
+    except ValueError:
+        return None
 
 
 async def allowed_to_use(session: AsyncSession, bot: Bot, user_id: uuid.UUID) -> bool:
@@ -443,6 +475,7 @@ def check_silent(client: ApiClient, silent: bool, allowed: list[str] | None) -> 
 
 def fingerprint_of(row: ApiTask) -> tuple[Any, ...]:
     # 比较的是请求内容：要求了静默但回退了的任务，仍按 silent=true 比。
+    # 群承接模式把目标 chat_id 纳入指纹，避免多个群共用服务账号时串群重放或去重。
     return (
         row.user_id,
         row.bot_id,
@@ -452,6 +485,8 @@ def fingerprint_of(row: ApiTask) -> tuple[Any, ...]:
         writes_key(row.allowed_writes),
         row.reply_to_message_id,
         bool(row.new_session),
+        row.requested_model,
+        row.chat_id if row.target == "chat" else None,
     )
 
 
@@ -507,7 +542,8 @@ async def create_for_client(
     silent: bool = False,
     allowed_writes: list[str] | None = None,
     reply_to_message_id: str | None = None,
-    new_session: bool = False,
+    new_session: bool | None = None,
+    model: str | None = None,
     cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """业务系统发起一轮。调用方负责提交。
@@ -517,6 +553,7 @@ async def create_for_client(
     接口返回（见 docs/superpowers/specs/2026-11-26-api-tasks-silent-writes.md）。"""
     if not prompt.strip() or len(prompt) > PROMPT_MAX:
         raise TokenError(422, f"prompt 须非空且不超过 {PROMPT_MAX} 个字符")
+    requested_model = normalize_model(model)
     from coreman.core.api_tasks import groups
 
     allowed = normalize_writes(allowed_writes)
@@ -537,13 +574,13 @@ async def create_for_client(
             reply_to_message_id=reply_to_message_id,
             silent=silent,
             new_session=new_session,
+            requested_model=requested_model,
             cipher=cipher,
         )
-    if new_session:
+    if requested_model is not None and new_session is False:
         raise TokenError(
             422,
-            "调用方没有为这个 AI 员工配置群承接，不能指定 new_session"
-            "（私聊模式本来每次都是独立会话）",
+            "私聊模式指定 model 时不能传 new_session=false（私聊模式固定在独立会话中运行）",
         )
     if reply_to_message_id is not None:
         raise TokenError(422, "调用方没有为这个 AI 员工配置群承接，不能指定 reply_to_message_id")
@@ -555,7 +592,19 @@ async def create_for_client(
     bot = await check_bot(session, client.bot_ids, target_bot, user, "调用方没有授权驱动该 AI 员工")
     unregistered = check_silent(client, silent, allowed)
     wanted = list(dict.fromkeys(images or []))
-    fingerprint = (user.id, bot.id, prompt, wanted, silent, writes_key(allowed), None, False)
+    # 私聊模式始终独立会话，指纹里 new_session 归一化为 False，避免省略与 true 产生不同指纹。
+    fingerprint = (
+        user.id,
+        bot.id,
+        prompt,
+        wanted,
+        silent,
+        writes_key(allowed),
+        None,
+        False,
+        requested_model,
+        None,
+    )
     if request_id is not None:
         replay = await client_replay(session, client, request_id, fingerprint)
         if replay is not None:
@@ -589,6 +638,7 @@ async def create_for_client(
     if same is not None:
         # 同样的内容上一条还没做完（排队、等额度、执行中）：不再建一条。
         return same, False
+    await validate_requested_model(session, bot, requested_model)
     if (open_count or 0) >= MAX_OPEN_PER_CLIENT_USER:
         raise TokenError(429, f"这位员工已有 {MAX_OPEN_PER_CLIENT_USER} 个任务未结束，请稍后再发起")
     from coreman.core.api_tasks import uploads
@@ -607,6 +657,7 @@ async def create_for_client(
         silent=silent and unregistered is None,
         allowed_writes=allowed,
         silent_unregistered=unregistered,
+        requested_model=requested_model,
     )
     session.add(row)
     await session.flush()
@@ -762,6 +813,11 @@ async def view(session: AsyncSession, row: ApiTask) -> dict[str, Any]:
                 else None
             ),
             "allowed_writes": row.allowed_writes,
+            "requested_model": row.requested_model,
+            "effective_model": row.effective_model,
+            "model_overridden": bool(row.model_overridden),
+            "model_fallback": bool(row.model_fallback),
+            "model_fallback_reason": row.model_fallback_reason,
         }
     return {
         "id": str(row.id),

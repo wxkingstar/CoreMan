@@ -140,7 +140,8 @@ async def create(
     allowed_writes: list[str] | None = None,
     reply_to_message_id: str | None = None,
     silent: bool = False,
-    new_session: bool = False,
+    new_session: bool | None = None,
+    requested_model: str | None = None,
     cipher: Cipher | None = None,
 ) -> tuple[ApiTask, bool]:
     """群模式发起一轮；返回 (任务, 是否新建)。调用方负责提交。
@@ -157,6 +158,9 @@ async def create(
             422,
             "这个调用方驱动该 AI 员工走群承接模式，执行身份固定为配置的服务账号，请求里不能带 user",
         )
+    use_new_session = bool(new_session)
+    if requested_model is not None and not use_new_session:
+        raise TokenError(422, "群承接模式指定 model 时必须传 new_session=true")
     if silent and reply_to_message_id is not None:
         raise TokenError(422, "静默执行不往群里发消息，不能带 reply_to_message_id")
     route = _pick(routes, chat_id)
@@ -183,7 +187,9 @@ async def create(
         silent,
         service.writes_key(allowed_writes),
         reply_to_message_id,
-        new_session,
+        use_new_session,
+        requested_model,
+        route.chat_id,
     )
     if request_id is not None:
         replay = await service.client_replay(session, client, request_id, fingerprint)
@@ -204,6 +210,7 @@ async def create(
     same = await service.open_duplicate(session, client, fingerprint)
     if same is not None and same.chat_id == route.chat_id and is_group_row(same):
         return same, False
+    await service.validate_requested_model(session, bot, requested_model)
     if await queued(session, bot.id, route.chat_id) >= QUEUE_MAX:
         raise TokenError(
             429,
@@ -228,14 +235,15 @@ async def create(
         reply_to_message_id=reply_to_message_id,
         silent=silent and unregistered is None,
         silent_unregistered=unregistered,
-        new_session=new_session,
+        new_session=use_new_session,
+        requested_model=requested_model,
     )
     session.add(row)
     await session.flush()
     extra: dict[str, Any] = {"api_client": client.app_key, PAYLOAD_KEY: True}
     if row.silent:
         extra[service.SILENT_KEY] = True
-    if new_session:
+    if use_new_session:
         extra[NEW_SESSION_KEY] = True
     else:
         # 群主会话里有人的轮次在跑就排在后面，不打断人；新会话不用等。
@@ -248,7 +256,7 @@ async def create(
         pid="",
         # 静默：群里连「在某系统里发起」这句也不发。
         trigger=None if row.silent else trigger_text(client.name, prompt, len(image_ids)),
-        session_key=service.client_session_key(row.id) if new_session else route.chat_id,
+        session_key=service.client_session_key(row.id) if use_new_session else route.chat_id,
         extra=extra,
         images=image_ids,
     ), True

@@ -143,9 +143,11 @@ class CapacityStage(ChatStageBase):
         自动切换出错、超时，或者这一轮没能放回队列，也返回 False：照旧开这一轮（撞限就按原来的
         方式收尾），不会因为自动切换把这条消息弄丢。
         """
+        from coreman.core.api_tasks.service import parse_client_session_key
+
         payload = ctx.task.payload
-        if payload.get("api_client"):
-            # 业务系统发起的任务有自己的等额度逻辑（见 chat/api.py），不在这里换。
+        if payload.get("api_client") or parse_client_session_key(intake.session_key) is not None:
+            # 业务系统发起的任务（含人工协作、凭证、选择卡等续接轮）不触发整个员工自动换机。
             return False
         now = datetime.now(UTC)
         # 续跑任务不重新拿切换额度：已续跑的次数也算这条消息引发的切换。

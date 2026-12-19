@@ -381,6 +381,16 @@ class _Watch:
         if not self.delivered and not self.usage.seen:
             return
         now = datetime.now(UTC)
+        from sqlalchemy import select
+
+        from coreman.core.db.models import ChatLog
+
+        origin_model = await session.scalar(
+            select(ChatLog.model)
+            .where(ChatLog.task_id == run.origin_task_id)
+            .order_by(ChatLog.id.desc())
+            .limit(1)
+        )
         entry = ChatLogEntry(
             bot_id=run.bot_id,
             bot_key=self.bot.bot_key,
@@ -395,7 +405,7 @@ class _Watch:
             session_key=run.session_key,
             relay_session_id=run.relay_session_id,
             relay_server_id=run.relay_server_id,
-            model=self.bot.model,
+            model=origin_model or self.bot.model,
             task_id=self.ctx.task.id,
             message_content="（后台任务）",
             response_content="\n\n".join(self.delivered),

@@ -351,11 +351,19 @@ def clear_if_recovered(account: RuntimeAccount) -> None:
         account.exhausted_until = None
 
 
-async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: str | None) -> None:
+async def note_limit_hit(
+    session: AsyncSession,
+    relay_id: uuid.UUID,
+    seat_id: str | None,
+    *,
+    require_high_usage: bool = False,
+) -> None:
     """一轮撞了限：给跑这一轮的席位的账号记下「已用完」和预计恢复时间。
 
     撞限也是一次观测，OpenCode 和只有 7 天窗口的账号靠它才有「已用完」状态。解析不出账号就不记；
     任何一步出错只记日志，不让这一轮的收尾失败（在保存点里做，出错只回滚这一步）。
+    `require_high_usage=True` 用于单轮覆盖模型的场景：仅在存在未过期且已达 100% 的账号级窗口时
+    才标记整个账号耗尽，避免单模型限额或陈数据连坐同账号的其他员工。
     """
     try:
         async with session.begin_nested():
@@ -372,6 +380,20 @@ async def note_limit_hit(session: AsyncSession, relay_id: uuid.UUID, seat_id: st
             if account is None:
                 return
             now = datetime.now(UTC)
+            if require_high_usage:
+                # 单轮覆盖模型撞限时，仅在存在未过期且已达 100% 的账号级窗口时才标整个账号耗尽，
+                # 避免单模型限额或已过重置时刻的陈数据误伤同账号其他员工。
+                exhausted_window = any(
+                    pct is not None
+                    and float(pct) >= 100
+                    and (resets_at is None or resets_at > now)
+                    for pct, resets_at in (
+                        (account.five_hour_used_pct, account.five_hour_resets_at),
+                        (account.seven_day_used_pct, account.seven_day_resets_at),
+                    )
+                )
+                if not exhausted_window:
+                    return
             account.exhausted_until = exhausted_until(account, now)
             account.last_limit_hit_at = now
             account.updated_at = now

@@ -61,7 +61,7 @@ def log_entry(
         session_key=intake.session_key,
         relay_session_id=relay_session_id,
         relay_server_id=intake.relay_id,
-        model=intake.bot.model,
+        model=intake.model,
         stream_id=ctx.stream_id,
         task_id=ctx.task.id,
         private=ctx.private_turn,
