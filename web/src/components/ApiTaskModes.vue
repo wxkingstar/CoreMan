@@ -126,6 +126,7 @@ const groups = [
       <div class="notes">
         <span>{{ t('apiModes.fallback') }}</span>
         <span>{{ t('apiModes.defaults') }}</span>
+        <span>{{ t('apiModes.model') }}</span>
       </div>
     </div>
   </details>
