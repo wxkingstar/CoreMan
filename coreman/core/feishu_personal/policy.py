@@ -84,6 +84,8 @@ class Scope:
     # （`tools.SHARED_RUN_TOOLS`），读不到消息、邮件、日程等个人数据。飞书文档有版本记录，
     # 写错了能找回，所以这些写操作不需要确认。
     shared_run: bool = False
+    # Only an executed Tower browser approval tied to this original private event.
+    approved_browser_session: int | None = None
 
     @property
     def scheduled(self) -> bool:
@@ -270,6 +272,11 @@ async def verified_origin_scope(session: AsyncSession, task: Task, actor: str) -
         or (allowed and speaker.user_id not in allowed)
     ):
         raise ValueError("personal_permission_revoked")
+    approved_session = None
+    if task.kind == APPROVAL_RESULT_KIND and bot.kind == "assistant":
+        from coreman.core.feishu_personal.browser_files import approval_session
+
+        approved_session = await approval_session(session, task, bot, speaker.user_id)
     return Scope(
         task,
         bot,
@@ -280,6 +287,7 @@ async def verified_origin_scope(session: AsyncSession, task: Task, actor: str) -
         str(event.sender_platform_user_id),
         event.chat_id,
         event,
+        approved_browser_session=approved_session,
     )
 
 

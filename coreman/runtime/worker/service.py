@@ -175,6 +175,7 @@ class WorkerService(Service):
                 ("worker-queued", self._queued_loop()),
                 ("worker-heartbeat", self._heartbeat_loop()),
                 ("worker-cancel", self._cancel_loop()),
+                ("worker-browser-receipts", self._browser_receipts_loop()),
                 ("worker-config", self._config_loop()),
             )
         ]
@@ -296,6 +297,25 @@ class WorkerService(Service):
         """等「有新任务入队」或「有槽位腾出」，`poll_interval` 到点兜底返回。"""
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(wake.wait(), self._poll)
+
+    async def _browser_receipts_loop(self) -> None:
+        from coreman.core.auth.private_mcp_turn import files_enabled
+        from coreman.core.feishu_personal import browser_receipts
+        from coreman.core.systems_catalog import member
+
+        while not self._stop.is_set():
+            try:
+                if not self.draining and files_enabled():
+                    issuance = await member.issuance(
+                        self._cipher,
+                        self._store,
+                        external_key=self._external_jwt_key,
+                        providers=self._business_token_providers,
+                    )
+                    await browser_receipts.tick(self._factory, issuance)
+            except Exception as exc:
+                self._log.warning("browser_receipts_failed", error_type=type(exc).__name__)
+            await asyncio.sleep(10)
 
     async def _queued_loop(self) -> None:
         """`tasks_queued` 的唯一消费者：收到就叫醒所有车道。

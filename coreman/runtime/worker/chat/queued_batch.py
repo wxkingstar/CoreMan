@@ -45,6 +45,7 @@ _NOT_PLAIN = (
     resume.PAYLOAD_KEY,
     resume.CONFIRM_RESULT_KEY,
     systems_confirm.RESULT_KEY,
+    "looply_file_result",
     cloud_confirm.RESULT_KEY,
     assistant_writes.RESULT_KEY,
 )
