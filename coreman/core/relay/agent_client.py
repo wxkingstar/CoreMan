@@ -9,13 +9,19 @@ import httpx
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import RelayServer
-from coreman.core.runtime_nodes.transport import NODE_ERRORS, SANDBOX_EXTENSION, ReverseTransport
+from coreman.core.runtime_nodes.transport import (
+    NODE_ERRORS,
+    SANDBOX_EXTENSION,
+    SLOTLESS_EXTENSION,
+    ReverseTransport,
+)
 
 OPERATIONS = {
     "workspace-info",
     "workspace-init",
     "workspace-list",
     "workspace-read",
+    "workspace-personal",
     "workspace-write",
     "workspace-export",
     "workspace-import",
@@ -159,6 +165,8 @@ async def call_agent(
                 timeout=timeout,
                 extensions={SANDBOX_EXTENSION: True}
                 if operation == "assistant-skill-run"
+                else {SLOTLESS_EXTENSION: True}
+                if operation == "workspace-personal"
                 else None,
             ) as response:
                 if response.status_code != 200:

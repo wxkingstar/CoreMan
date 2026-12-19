@@ -766,6 +766,7 @@ async def run(
             return status
         row.execute_started_at = utcnow()
         bot_id = bot.id
+        origin_event_id = row.origin_event_id
         await session.commit()
 
     arguments = dict(calls[0]["arguments"])
@@ -806,6 +807,7 @@ async def run(
                         rule,
                         arguments["arguments"],
                         credentials,
+                        origin_event_id=origin_event_id,
                     )
         else:
             result = await _execute_cloud(factory, bot_id, task, arguments, settings, approval)

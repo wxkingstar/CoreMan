@@ -45,9 +45,18 @@ TTL = timedelta(minutes=60)
 # A sent batch is kept this long after its first card: an expired card can be sent again with the
 # same staged content until then; afterwards the content is purged (`sweep`).
 KEEP = timedelta(hours=24)
+# Receipt lookup only. Neither website nor card approval is extended.
+FILE_RECEIPT_GRACE = timedelta(minutes=2)
 # The confirmation cards that share expiry, resending and purging. Each kind is also its card's
 # `event_key`; its outbox dedupe keys start with the kind spelled with dashes.
-CARD_KINDS = (KIND, "cloud_write", "assistant_write", "systems_batch", "member_write")
+CARD_KINDS = (
+    KIND,
+    "cloud_write",
+    "assistant_write",
+    "systems_batch",
+    "member_write",
+    "browser_file",
+)
 # Kept for good after `KEEP` (with their items) instead of purged, for troubleshooting; past `KEEP`
 # they can no longer be sent again or continued, only viewed.
 RETAINED_KINDS = ("systems_batch",)
@@ -780,6 +789,15 @@ def result_card(title: str, template: str, text: str) -> dict[str, Any]:
     }
 
 
+def file_card_expiry(kind: str) -> str:
+    if kind == "upload":
+        return (
+            "这张确认卡已到期。若已在网页处理，请先核对 Looply Browser"
+            "「文件」中的传输记录和网站记录，避免重复上传。"
+        )
+    return "授权卡已过期。如仍需使用，请在私聊中重新提出请求。"
+
+
 async def resume(session: AsyncSession, origin: Task, state: InteractionState, note: str) -> None:
     """Continue the conversation that staged the writes with what became of them."""
     from coreman.core.bus import tasks
@@ -1118,6 +1136,11 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
             select(InteractionState)
             .where(
                 InteractionState.kind.in_(CARD_KINDS),
+                or_(
+                    InteractionState.kind != "browser_file",
+                    InteractionState.status.not_in(("open", "expired")),
+                    InteractionState.expires_at <= now - FILE_RECEIPT_GRACE,
+                ),
                 InteractionState.expires_at.is_not(None),
                 InteractionState.expires_at <= now,
             )
@@ -1130,6 +1153,20 @@ async def sweep(session: AsyncSession, now: datetime) -> int:
     for state in rows:
         until = keep_until(state)
         key = str(state.state.get("card_key") or state.id)
+        if state.kind == "browser_file":
+            if (
+                state.status in ("open", "expired")
+                and not sealed.is_locked(state)
+                and not state.state.get("receipt_closed")
+            ):
+                await update_card(
+                    session,
+                    state,
+                    result_card("个人空间", "grey", file_card_expiry(state.state.get("kind", ""))),
+                    dedupe_key=f"{key}:expired",
+                )
+            await session.delete(state)
+            continue
         if sealed.is_locked(state) or until is None or now >= until:
             # 没发出过（那一轮没正常结束）、过了保留期、内容读不出来：清掉。卡片还停在能操作的
             # 样子时先改成不能重发。
@@ -1155,7 +1192,7 @@ UNDELIVERED = (
     "需要的话请再发一条消息，让 AI 员工重新整理后再提交确认。"
 )
 # Batches whose card text is readable here; a personal assistant's sealed batch has its own path.
-UNDELIVERED_KINDS = (KIND, "cloud_write", "systems_batch", MEMBER_KIND)
+UNDELIVERED_KINDS = (KIND, "cloud_write", "systems_batch", MEMBER_KIND, "browser_file")
 
 
 def _undelivered_reason(error: str) -> str:
@@ -1197,6 +1234,46 @@ async def undelivered(session: AsyncSession, now: datetime) -> int:
         ):
             continue
         staged = state.state
+        if state.kind == "browser_file":
+            if staged.get("undelivered") or not staged.get("chat_id"):
+                continue
+            consent = staged.get("kind") == "consent"
+            if consent and not staged.get("resent") and state.expires_at and state.expires_at > now:
+                failed_item = await session.scalar(
+                    select(OutboxItem).where(
+                        OutboxItem.bot_id == state.bot_id,
+                        OutboxItem.dedupe_key == key,
+                        OutboxItem.status == "failed",
+                    )
+                )
+                if failed_item:
+                    from coreman.core.assistants import sealed
+
+                    await sealed.open_row(session, failed_item)
+                    body = failed_item.payload.get("card")
+                    if isinstance(body, dict):
+                        await send_card(session, state, body, now=now, ttl=state.expires_at - now)
+                        handled += 1
+                        continue
+            note = (
+                "个人空间授权卡发送失败。未授予新权限，请在原请求到期后重新发起。"
+                if consent
+                else "上传卡发送失败，请在 MCP「我的权限」核对待办，避免重复上传。"
+            )
+            await outbox.add(
+                session,
+                bot_id=state.bot_id,
+                platform="feishu",
+                kind="send",
+                dedupe_key=f"{key}:undelivered",
+                target=_target(staged),
+                payload={"text": note},
+            )
+            state.state = {**staged, "undelivered": True}
+            if consent:
+                state.status = "cancelled"
+            handled += 1
+            continue
         count = staged.get("count") or len(staged.get("items") or [])
         # 发给成员私聊的卡发不出去，再发一条多半也到不了：作废即可，本机 Agent 查结果时会知道。
         if staged.get("chat_id"):

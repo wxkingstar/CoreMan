@@ -23,7 +23,7 @@ from coreman.core.assistants import tools as assistant_tools
 from coreman.core.assistants.approvals import tower
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import Bot, ChatSession, FeishuPersonalGrant, StoredObject, User
-from coreman.core.feishu_personal import files, policy, service, tools
+from coreman.core.feishu_personal import browser_files, files, policy, service, tools
 
 router = APIRouter(tags=["feishu-personal"])
 # Mail bodies, sheet rows and document paragraphs arrive as tool arguments.
@@ -119,6 +119,12 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
         # 冷启动的口吻样本）输入可能来自别人，不能替所有者建定时任务，所以不列出。
         if not scope.scheduled and not scope.unattended:
             definitions += schedules.definitions()
+        if (
+            current
+            and personal
+            and await browser_files.system_for(session, scope, capability.session_id)
+        ):
+            definitions.append(browser_files.definition(scope))
         result = {} if method == "ping" else {"tools": definitions}
     elif method == "tools/call":
         if (
@@ -148,6 +154,12 @@ async def mcp(request: Request, session: AsyncSession = Depends(get_session)) ->
                 )
             elif not current:
                 value = {"error": "authorization_changed"}
+            elif personal and name == browser_files.TOOL:
+                from coreman.api.routers.systems_catalog import issuance
+
+                value = await browser_files.dispatch(
+                    session, await issuance(request), scope, capability.session_id, arguments
+                )
             elif assistant and personal and name in extension_tools.TOOLS:
                 from coreman.api.routers.systems_catalog import issuance
 

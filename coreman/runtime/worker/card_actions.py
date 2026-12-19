@@ -153,6 +153,7 @@ class CardActionHandler:
                 from coreman.core.cloud_proxy import confirm as cloud_confirm
                 from coreman.core.feishu_apps import scope_prompt
                 from coreman.core.feishu_docs import confirm
+                from coreman.core.feishu_personal import browser_files
                 from coreman.core.systems_catalog import batch as systems_batch
                 from coreman.core.systems_catalog import confirm as systems_confirm
                 from coreman.core.work_tasks import cards as work_task_cards_core
@@ -167,6 +168,7 @@ class CardActionHandler:
                     assistant_scope,
                     assistant_stop,
                     assistant_write_cards,
+                    browser_file_cards,
                     cloud_write_cards,
                     cold_start_cards,
                     gap_request_cards,
@@ -187,6 +189,7 @@ class CardActionHandler:
                     inflow.UPGRADE_EVENT: inflow.handle_upgrade,
                     confirm.CARD_EVENT: handle_group_write,
                     systems_confirm.CARD_EVENT: systems_write_cards.handle,
+                    browser_files.CARD_EVENT: browser_file_cards.handle,
                     systems_batch.CARD_EVENT: systems_batch_cards.handle,
                     systems_confirm.MEMBER_KIND: member_write_cards.handle,
                     cloud_confirm.CARD_EVENT: cloud_write_cards.handle,

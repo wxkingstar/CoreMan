@@ -170,6 +170,7 @@ ASSISTANT_ONLY_OPERATIONS = frozenset(
         "workspace-probe",
         "workspace-init",
         "workspace-remove",
+        "workspace-personal",
         assistant_skill_run.OPERATION,
         *SEAT_OPERATIONS,
         SEAT_QUOTA_PROBE,
@@ -652,6 +653,9 @@ class RuntimeAgent(Agent):
             sessions_dir=daemon.data_dir / "sessions" / provider,
         )
         self.daemon = daemon
+        from runtime_daemon.browser_files import Files
+
+        self.private_files = Files()
         # 助理专用实例不跑遍历所有工作目录的定时任务（回收记忆、刷新 worktree）。
         self.workspace_jobs = not daemon.assistant_only
         # 工作目录的删除（停用助理）只在助理专用实例上做，见 workspace.Workspace.remove。
@@ -671,6 +675,27 @@ class RuntimeAgent(Agent):
             )
 
     def dispatch(self, data: dict) -> dict:
+        if data.get("type") == "workspace-personal":
+            from runtime_daemon.workspace import Workspace
+
+            try:
+                if "assistant_turn" in data:
+                    provider, workdir, root = self.daemon.assistant.file_turns[
+                        data["assistant_turn"]
+                    ]
+                    if provider != self.provider or workdir != self.workspace(data["working_dir"]):
+                        return {"success": False}
+                elif self.assistant_only:
+                    return {"success": False}
+                else:
+                    workspace = Workspace(self, data)
+                    if not workspace.owned():
+                        return {"success": False}
+                    root = workspace.root
+                self.private_files.sweep()
+                return {"success": True, **self.private_files.run(root, data)}
+            except (KeyError, TypeError, ValueError, OSError, OperationError):
+                return {"success": False}
         if data.get("type") != assistant_skill_run.OPERATION:
             return super().dispatch(data)
         assistant = self.daemon.assistant
