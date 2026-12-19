@@ -1096,8 +1096,11 @@ async def test_approval_browser_binding_uses_sealed_tower_result(problem):
     if problem == "different_system":
         args["release_id"] = "system:other"
     session = NS(get=AsyncMock(return_value=row))
+    system = bf.BusinessSystem(key=args["release_id"].removeprefix("system:"))
     with patch.object(
-        bf.extension_tools, "approved_write", return_value=None if problem == "no_grant" else True
+        bf.extension_tools,
+        "approved_write",
+        return_value=None if problem == "no_grant" else (system, {}),
     ):
         assert await bf.approval_session(session, actor.task, actor.bot, USER) == (
             None if problem else 12
@@ -1164,7 +1167,9 @@ async def test_missing_browser_origin_never_uses_ordinary_token():
     session = NS(
         get=AsyncMock(return_value=NS(status="active")), scalar=AsyncMock(return_value=None)
     )
-    system = NS(key="example", token_provider="sso", mcp_url="https://example.org/mcp")
+    system = NS(
+        key="example", token_provider="sso", mcp_url="https://example.org/mcp", allowed_bot_ids=None
+    )
     with (
         patch.object(et, "owner_token", return_value=("test.payload.signature", "ana")),
         patch.object(et.mcp_client, "call_tool") as call,
@@ -1247,7 +1252,7 @@ async def test_browser_invalid_source_before_discovery(kind):
             ext,
             "systems",
             new_callable=AsyncMock,
-            return_value={"system:example": NS(key="example")},
+            return_value={"system:example": NS(key="example", allowed_bot_ids=None)},
         ),
         patch.object(ext, "discover", new_callable=AsyncMock) as discover,
     ):

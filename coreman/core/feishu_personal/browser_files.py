@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants import extension_tools, extensions
 from coreman.core.assistants.approvals import catalog
 from coreman.core.auth.private_mcp_turn import file_origin, file_proof, files_enabled
-from coreman.core.auth.system_access import granted_systems, token_subject
+from coreman.core.auth.system_access import managed_mcps, token_subject
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AssistantApproval,
@@ -107,11 +107,15 @@ async def approval_session(
     args = call["arguments"]
     if (
         not isinstance(args.get("arguments"), dict)
-        or args.get("release_id")
-        != extension_tools.SYSTEM_PREFIX + os.getenv("PRIVATE_MCP_SYSTEM_KEY", "")
+        or not isinstance(args.get("release_id"), str)
+        or not args["release_id"].startswith(extension_tools.SYSTEM_PREFIX)
         or args.get("tool") not in ("browser_open", "browser_run")
-        or not await extension_tools.approved_write(session, bot, call)
     ):
+        return None
+    binding = await extension_tools.approved_write(session, bot, call)
+    if not binding or not isinstance(binding[0], BusinessSystem):
+        return None
+    if not await private_system(session, bot.id, binding[0]):
         return None
     if args["tool"] == "browser_open":
         result = (row.result_enc or {}).get("results", {})
@@ -134,32 +138,54 @@ def allowed(scope: Scope) -> frozenset[str]:
     return tools
 
 
+async def private_system(session: AsyncSession, bot_id: uuid.UUID, item: BusinessSystem) -> bool:
+    """Only match an already accessible MCP to the configured private service."""
+    key = os.getenv("PRIVATE_MCP_SYSTEM_KEY", "")
+    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
+        return False
+    if item.key == key:
+        return item.allowed_bot_ids is None or bot_id in item.allowed_bot_ids
+    if not item.key.startswith("skill:"):
+        return False
+    # Personal assistants address SSO skills by UUID. A matching name or URL alone
+    # must never give another skill a private proof.
+    system = await session.get(BusinessSystem, key, populate_existing=True)
+    return bool(
+        system
+        and system.enabled
+        and system.managed_mcp_skill_id
+        and item.key == f"skill:{system.managed_mcp_skill_id}"
+        and system.token_delivery == item.token_delivery == "mcp"
+        and system.token_provider == item.token_provider == "sso"
+        and system.mcp_url == item.mcp_url
+        and (system.token_audience or system.key) == item.token_audience
+        and (system.allowed_bot_ids is None or bot_id in system.allowed_bot_ids)
+    )
+
+
 async def system_for(
     session: AsyncSession, scope: Scope, sid: uuid.UUID | None, *, resume: bool = False
 ) -> BusinessSystem | None:
     if not allowed(scope) or sid is None or len(os.getenv("PRIVATE_MCP_TURN_KEY", "")) < 32:
-        return None
-    key = os.getenv("PRIVATE_MCP_SYSTEM_KEY", "")
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", key):
         return None
     if scope.bot.kind == "assistant":
         if resume:
             settings = await session.get(AssistantSettings, scope.bot.id, populate_existing=True)
             if not settings or settings.paused_at:
                 return None
-            systems = await extensions.personal_systems(session, scope.bot.id)
+            systems = await extensions.personal_mcps(session, scope.bot.id)
         else:
             snapshot = await extension_tools.snapshot(session, scope, sid)
             systems = list((await extension_tools.systems(session, scope, snapshot)).values())
     else:
-        systems = await granted_systems(session, scope.bot.id)
+        systems = await managed_mcps(session, scope.bot.id)
     for item in systems:
         if (
-            item.key == key
-            and item.token_delivery == "mcp"
+            item.token_delivery == "mcp"
             and item.token_provider != "builtin"
             and item.mcp_url
             and item.mcp_url.startswith("https://")
+            and await private_system(session, scope.bot.id, item)
         ):
             return item
     return None

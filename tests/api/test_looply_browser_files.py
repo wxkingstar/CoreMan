@@ -24,6 +24,34 @@ from tests.api.test_feishu_personal import URL, headers, rpc, setup, value
 from tests.integration.worker_helpers import build_ctx
 
 
+@pytest.mark.parametrize("change", ["id", "url", "audience", "allowlist", "disabled"])
+async def test_private_skill_requires_live_binding(db_session, app, monkeypatch, change):
+    from coreman.core.auth.system_access import sso_mcp
+    from tests.api.test_assistant_extensions import sso_skill
+
+    monkeypatch.setenv("PRIVATE_MCP_SYSTEM_KEY", "files")
+    skill = await sso_skill(app, db_session, monkeypatch)
+    target = sso_mcp(skill, f"skill:{skill.id}")
+    system = sso_mcp(skill, "files")
+    system.managed_mcp_skill_id = skill.id
+    db_session.add(system)
+    await db_session.commit()
+    bot_id = uuid.uuid4()
+    assert await browser_files.private_system(db_session, bot_id, target)
+    if change == "id":
+        system.managed_mcp_skill_id = None
+    elif change == "url":
+        system.mcp_url = "https://different.example.org/mcp"
+    elif change == "audience":
+        system.token_audience = "other"
+    elif change == "allowlist":
+        system.allowed_bot_ids = []
+    else:
+        system.enabled = False
+    await db_session.commit()
+    assert not await browser_files.private_system(db_session, bot_id, target)
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -47,9 +75,14 @@ from tests.integration.worker_helpers import build_ctx
         "undelivered",
         "forwarded",
         "assistant",
+        "managed_allow",
+        "managed_assistant",
+        "managed_revoked",
     ],
 )
 async def test_private_file_card_roundtrip(client, app, db_engine, db_session, monkeypatch, case):
+    managed = case.startswith("managed_")
+    case = case.removeprefix("managed_")
     monkeypatch.setenv("PRIVATE_MCP_FILES_V2", "true")
     monkeypatch.setenv("PRIVATE_MCP_SYSTEM_KEY", "files")
     monkeypatch.setenv("PRIVATE_MCP_TURN_KEY", "k" * 32)
@@ -68,8 +101,26 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
         token_provider="sso",
         token_audience="mcp",
         mcp_url="https://example.org/mcp",
-        default_for_all_bots=True,
+        default_for_all_bots=not managed,
     )
+    if managed:
+        from coreman.core.db.models import BotSkill
+        from tests.api.test_assistant_extensions import sso_skill
+
+        skill = await sso_skill(app, db_session, monkeypatch)
+        system.managed_mcp_skill_id = skill.id
+        system.mcp_url = skill.mcp_sso["url"]
+        system.token_audience = skill.mcp_sso["audience"]
+        if case != "assistant":
+            db_session.add(
+                BotSkill(
+                    bot_id=bot.id,
+                    skill_id=skill.id,
+                    status="installed",
+                    installed_at=utcnow(),
+                    mcp_sso=skill.mcp_sso,
+                )
+            )
     db_session.add(system)
     event = await db_session.get(InboundEvent, task.inbound_event_id)
     payload = copy.deepcopy(event.payload)
@@ -155,6 +206,13 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
         lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(answer)),
     )
     auth = await headers(app, task, user)
+    if managed:
+        listing = await client.post(
+            URL,
+            headers=auth,
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert "looply_files" in {item["name"] for item in listing.json()["result"]["tools"]}
     params = {
         "tool": "browser_upload" if kind == "upload" else "personal_file_list",
         "arguments": {},
