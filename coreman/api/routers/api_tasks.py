@@ -241,7 +241,10 @@ class ClientTaskIn(BaseModel):
     # 群承接模式：回复引用群里的这条飞书消息（om_ 开头，如触发任务的告警）。
     reply_to_message_id: str | None = Field(default=None, pattern=r"^om_[A-Za-z0-9_-]{1,125}$")
     # 群承接模式：在这个任务自己的新会话里跑，不进群主会话的上下文，也不排在群里的轮次后面。
-    new_session: bool = False
+    # 设为 bool | None 以区分省略与显式 false。
+    new_session: bool | None = None
+    # 单轮指定模型（不跨 Runtime）；当前 Runtime 不支持时自动回退到员工默认模型。
+    model: str | None = Field(default=None, max_length=service.MODEL_MAX)
 
 
 class ClientUserIn(BaseModel):
@@ -352,6 +355,7 @@ async def create_client_task(
             allowed_writes=body.allowed_writes,
             reply_to_message_id=body.reply_to_message_id,
             new_session=body.new_session,
+            model=body.model,
             cipher=request.app.state.cipher,
         )
     except TokenError as exc:
@@ -381,6 +385,7 @@ async def create_client_task(
                 ),
                 **({"silent": True} if row.silent else {}),
                 **({"new_session": True} if row.new_session else {}),
+                **({"requested_model": row.requested_model} if row.requested_model else {}),
                 **(
                     {"silent_unregistered": row.silent_unregistered}
                     if row.silent_unregistered is not None

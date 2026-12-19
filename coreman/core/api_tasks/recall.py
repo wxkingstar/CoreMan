@@ -127,6 +127,15 @@ async def recall(
         or row.chat_id != chat_id
     ):
         return None
+    # 不同模型执行的任务不做完整召回；带 requested_model 但尚未开轮定型的活跃任务也暂时拦截。
+    if row.model_overridden:
+        return None
+    if row.requested_model is not None and row.effective_model is None and row.task_id is not None:
+        from coreman.core.bus import tasks as bus_tasks
+
+        bus_task = await session.get(Task, row.task_id)
+        if bus_task is not None and bus_task.status in bus_tasks.OPEN:
+            return None
     current = await session.get(ChatSession, (bot_id, session_key), with_for_update=True)
     loaded = _loaded(current, relay_session_id)
     if str(row.id) in loaded:

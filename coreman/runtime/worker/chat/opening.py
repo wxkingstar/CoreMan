@@ -539,7 +539,12 @@ class OpenStage(ChatStageBase):
         # 认领之后员工被换到了别的实例（只改绑定不等手上的任务）。
         moved = relay.id != current_relay.id
         relay = current_relay
-        intake = replace(intake, bot=bot, relay=relay)
+        from coreman.runtime.worker.chat import api as api_chat
+
+        model_override, effective_effort = await api_chat.resolve_turn_model(
+            session, intake.session_key, bot, relay
+        )
+        intake = replace(intake, bot=bot, relay=relay, model_override=model_override)
         if intake.speaker.known:
             # A service user has no platform identity to look up, so an alert turn (and a
             # business system's group delivery) rechecks the user itself.
@@ -1166,13 +1171,13 @@ class OpenStage(ChatStageBase):
             else await state_mirror.request_field(session, ctx.settings_store, bot, relay, backend)
         )
         request = ChatRequest(
-            model=bot.model,
+            model=intake.model,
             system_prompt=system_prompt,
             user_content=sanitize_user_input(intake.text),
             working_dir=bot.working_dir,
             session_id=str(info.relay_session_id),
             backend=backend,
-            effort=bot.effort_level,
+            effort=effective_effort,
             env_vars=env,
             turn_context=turn_context,
             worktree=bot.dev_mode,

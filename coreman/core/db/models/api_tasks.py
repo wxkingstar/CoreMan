@@ -104,6 +104,18 @@ class ApiTask(Base):
     reply_to_message_id: Mapped[str | None] = mapped_column(Text)
     # 群承接模式：在这个任务自己的新会话里跑，不进、也不排在群主会话后面。
     new_session: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 业务系统单轮指定模型（不跨 Runtime）；不支持时回退 bot.model。
+    requested_model: Mapped[str | None] = mapped_column(Text)
+    effective_model: Mapped[str | None] = mapped_column(Text)
+    # 累计标记：该任务任意一轮实际模型 != 当时 bot.model 即永久为 true。
+    model_overridden: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    # 累计标记：该任务任意一轮发生过模型回退即永久为 true。
+    model_fallback: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=text("false")
+    )
+    model_fallback_reason: Mapped[str | None] = mapped_column(Text)
     created_at: Mapped[datetime] = _ts(server_default=text("now()"))
 
 

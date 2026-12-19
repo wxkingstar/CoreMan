@@ -587,14 +587,19 @@ async def start_resume(
         origin = (
             await session.get(InboundEvent, row.origin_event_id) if row.origin_event_id else None
         )
-        # 在飞书群话题里求助的，答复续回那个话题的会话。
-        origin_key = (
-            topics.key_for(
-                origin.platform, origin.chat_type, origin.chat_id, origin.reply_context or {}
+        # API 独立会话（`api:<uuid>`）里发起的求助，答复沿用原独立会话，不落回私聊主会话；
+        # 其余在飞书群话题里求助的，答复续回那个话题的会话。
+        source_task = await session.get(Task, row.source_task_id)
+        if source_task is not None and (source_task.session_key or "").startswith("api:"):
+            origin_key: str | None = source_task.session_key
+        else:
+            origin_key = (
+                topics.key_for(
+                    origin.platform, origin.chat_type, origin.chat_id, origin.reply_context or {}
+                )
+                if origin is not None
+                else row.origin_chat_id
             )
-            if origin is not None
-            else row.origin_chat_id
-        )
         task = await tasks.enqueue(
             session,
             tasks.NewTask(
