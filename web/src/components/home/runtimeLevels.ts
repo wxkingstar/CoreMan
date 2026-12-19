@@ -1,6 +1,7 @@
 import type { RuntimeNode, SeatState } from '@/api/runtimeNodes'
 import type { RelayOut } from '@/api/types'
 import { modelHealth, quotaWindows } from '@/utils/runtimeTelemetry'
+import { BACKENDS, selectableRelays } from '@/utils/models'
 import { seatFeedback, waitingForAccount, type SeatNotice } from '@/stores/seatFeedback'
 
 export const ACCOUNT_TYPES = [
@@ -39,6 +40,29 @@ function accountRow(node: RuntimeNode, backend: RelayOut, seat: SeatState, now: 
   return { key, provider, name, windows, peak, level, observedAt, noQuota: seat.quota === null }
 }
 
+function expired(seat: SeatState, now: number) {
+  return seat.token_expires_at != null && seat.token_expires_at * 1000 <= now
+}
+
+/** 图标表示当前能接任务的底座，备用席位不能替当前席位证明已登录。 */
+export function availableProviders(node: RuntimeNode, now: number) {
+  if (!node.online || node.draining || !node.is_active) return []
+  const relays = selectableRelays(node.backends)
+  return BACKENDS.filter(provider => {
+    const cap = node.capabilities[provider]
+    if (!cap?.installed || cap.login !== 'ready') return false
+    const seat = cap.seats?.find(s => s.active)
+    if (cap.seats?.length && (!seat || seat.login !== 'ready' || seat.paused || expired(seat, now))) return false
+    if (Date.parse(seat?.quota?.exhausted_until ?? '') > now) return false
+    return relays.some(backend => {
+      if (backend.model_provider !== provider || !backend.is_active || backend.effective_models?.length === 0) return false
+      const health = modelHealth(backend.model_health, now)
+      if (['down', 'timeout', 'auth_fail'].includes(health) || ['down', 'timeout'].includes(backend.health_status)) return false
+      return !quotaWindows(seat?.quota ?? backend, provider, now).some(w => w.state === 'fresh' && w.pct === 100)
+    })
+  })
+}
+
 export function accountRows(nodes: RuntimeNode[], now = Date.now(), notices?: SeatNotice[]): AccountRow[] {
   const accounts = new Map<string, AccountRow>()
   for (const node of nodes) {
@@ -56,7 +80,7 @@ export function accountRows(nodes: RuntimeNode[], now = Date.now(), notices?: Se
         id: 'default', label: '', active: true, login: cap?.login ?? 'ready', account: backend.account || cap?.account || '',
       }]
       for (const seat of notices ? seatFeedback(node.id, provider, seats, notices, now) : seats) {
-        if (seat.paused || (seat.active && activeUnavailable)) continue
+        if (seat.paused || expired(seat, now) || (seat.active && activeUnavailable)) continue
         // 管理员可以看到尚未完成登录的备用席位。按席位区分，不把名称当作已确认的账号。
         if (seat.login !== 'ready') {
           if (!notices || seat.active || !seat.label || (seat.login === 'required' && seat.account)) continue
