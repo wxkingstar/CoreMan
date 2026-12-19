@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -324,12 +323,12 @@ async def dispatch(
         selected = (await systems(session, scope, live)).get(rid)
         if selected is None:
             return INVALID
-        from coreman.core.feishu_personal.browser_files import BROWSER_TOOLS
+        from coreman.core.feishu_personal.browser_files import BROWSER_TOOLS, private_system
 
         private_browser = (
             private_mcp_turn.files_enabled()
-            and selected.key == os.getenv("PRIVATE_MCP_SYSTEM_KEY")
             and tool in BROWSER_TOOLS
+            and await private_system(session, scope.bot.id, selected)
         )
         if (
             private_browser
@@ -532,13 +531,14 @@ async def invoke(
     # executor has its own task ID, so recover the speaker from the stored source event.
     if (
         private_mcp_turn.files_enabled()
-        and release.key == os.getenv("PRIVATE_MCP_SYSTEM_KEY")
         and release.token_provider != "builtin"
         and release.mcp_url.startswith("https://")
     ):
         from coreman.core.feishu_personal import browser_files, policy
 
-        if tool in browser_files.BROWSER_TOOLS:
+        if tool in browser_files.BROWSER_TOOLS and await browser_files.private_system(
+            session, bot_id, release
+        ):
             query = select(Task).where(Task.bot_id == bot_id)
             if origin_event_id is not None:
                 query = query.where(
