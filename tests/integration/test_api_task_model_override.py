@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     InboundEvent,
     ModelCatalog,
     OutboxItem,
+    RelayServer,
     RuntimeAccount,
     RuntimeNode,
     Task,
@@ -304,8 +305,10 @@ async def test_override_execution_effort_fit_and_continuation_without_api_task_i
     assert after["model_fallback_reason"] is None
 
     # 模拟不带 api_task_id 的续接轮（如 choice_submit / 凭证续接）：仅凭 session_key 仍沿用指定模型
-    chosen, effort = await api_chat.resolve_turn_model(db_session, f"api:{row.id}", bot, relay)
-    assert chosen == "claude-haiku-4-5" and effort == "high"
+    target_relay, chosen, effort = await api_chat.resolve_turn_model(
+        db_session, f"api:{row.id}", bot, relay
+    )
+    assert target_relay.id == relay.id and chosen == "claude-haiku-4-5" and effort == "high"
 
 
 async def test_unspecified_model_follows_bot_model_on_continuation(db_session):
@@ -323,10 +326,12 @@ async def test_unspecified_model_follows_bot_model_on_continuation(db_session):
     # 管理员修改默认模型后，未指定 model 的任务续接轮仍走最新 bot.model，不标 model_overridden
     bot.model = "claude-haiku-4-5"
     await db_session.commit()
-    override, effort = await api_chat.resolve_turn_model(db_session, f"api:{row.id}", bot, relay)
+    target_relay, override, effort = await api_chat.resolve_turn_model(
+        db_session, f"api:{row.id}", bot, relay
+    )
     await db_session.commit()
     await db_session.refresh(row)
-    assert override is None and effort == "max"
+    assert target_relay.id == relay.id and override is None and effort == "max"
     assert row.effective_model is None and row.model_overridden is False
 
 
@@ -343,7 +348,7 @@ async def test_fallback_is_sticky_and_model_overridden_is_cumulative(db_session)
         model="gpt-5.4",
     )
     await db_session.commit()
-    chosen1, _ = await api_chat.resolve_turn_model(db_session, f"api:{row_fb.id}", bot, relay)
+    _, chosen1, _ = await api_chat.resolve_turn_model(db_session, f"api:{row_fb.id}", bot, relay)
     await db_session.commit()
     await db_session.refresh(row_fb)
     assert chosen1 == "claude-sonnet-4-6"
@@ -357,7 +362,7 @@ async def test_fallback_is_sticky_and_model_overridden_is_cumulative(db_session)
     await db_session.commit()
     # 先验证：就算 bot.model 还是另一个模型，已回退也坚持用 bot.model
     bot.model = "claude-sonnet-4-6"
-    chosen2, _ = await api_chat.resolve_turn_model(db_session, f"api:{row_fb.id}", bot, relay)
+    _, chosen2, _ = await api_chat.resolve_turn_model(db_session, f"api:{row_fb.id}", bot, relay)
     assert chosen2 == "claude-sonnet-4-6"
 
     # 场景 B：首轮跑 haiku（model_overridden=True），换机后二轮回退 bot.model，
@@ -384,7 +389,9 @@ async def test_fallback_is_sticky_and_model_overridden_is_cumulative(db_session)
     relay.supported_models_mode = "restricted"
     relay.supported_models = ["claude-sonnet-4-6"]
     await db_session.commit()
-    chosen_turn2, _ = await api_chat.resolve_turn_model(db_session, f"api:{row_cum.id}", bot, relay)
+    _, chosen_turn2, _ = await api_chat.resolve_turn_model(
+        db_session, f"api:{row_cum.id}", bot, relay
+    )
     await db_session.commit()
     await db_session.refresh(row_cum)
     assert chosen_turn2 == "claude-sonnet-4-6"
@@ -837,3 +844,82 @@ async def test_background_watch_log_uses_origin_turn_overridden_model(db_engine,
         .order_by(ChatLog.id.desc())
     )
     assert bg_log is not None and bg_log.model == "claude-haiku-4-5"
+
+
+async def test_same_runtime_node_switches_to_sibling_provider_and_falls_back_when_unready(
+    db_engine, db_session
+):
+    bot, claude_relay, _, client, _ = await _setup(db_session)
+    node = await db_session.get(RuntimeNode, claude_relay.runtime_node_id)
+    assert node is not None
+    node.capabilities = {
+        **(node.capabilities or {}),
+        "antigravity": {"installed": True, "login": "ready"},
+    }
+    ag_relay = RelayServer(
+        name="node-antigravity",
+        model_provider="antigravity",
+        supported_models_mode="inherit",
+        is_active=True,
+        runtime_node_id=node.id,
+        health_status="healthy",
+    )
+    db_session.add(ag_relay)
+    await db_session.commit()
+
+    # 1. 同 RuntimeNode 下 antigravity 实例就绪：路由到该实例执行，不回退
+    row, _ = await service.create_for_client(
+        db_session,
+        client=client,
+        subject="alice",
+        bot_key="sales_bot",
+        prompt="用 antigravity 执行",
+        request_id="req-ag-ok",
+        model="antigravity/gemini-4-neon",
+    )
+    await db_session.commit()
+    await _trigger_sent(db_session, row)
+    task = await _claim(db_session)
+    fake = await _run(db_engine, task)
+
+    assert fake.requests[0]["model"] == "antigravity/gemini-4-neon"
+    # bot.effort_level="max"，antigravity/gemini-4-neon 仅支持到 xhigh → 自动降档为 xhigh
+    assert fake.requests[0]["effort"] == "xhigh"
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log is not None
+    assert log.relay_server_id == ag_relay.id
+    assert log.model == "antigravity/gemini-4-neon"
+    await db_session.refresh(row)
+    assert row.effective_model == "antigravity/gemini-4-neon"
+    assert row.model_overridden is True
+    assert row.model_fallback is False
+    assert row.model_fallback_reason is None
+    # 员工原绑定不变
+    await db_session.refresh(bot)
+    assert bot.relay_server_id == claude_relay.id and bot.model == "claude-sonnet-4-6"
+
+    # 2. 同节点 antigravity 未登录就绪时，安全回退到 claude 默认模型
+    node.capabilities = {
+        **(node.capabilities or {}),
+        "antigravity": {"installed": True, "login": "required"},
+    }
+    await db_session.commit()
+    row_unready, _ = await service.create_for_client(
+        db_session,
+        client=client,
+        subject="alice",
+        bot_key="sales_bot",
+        prompt="未就绪时回退",
+        request_id="req-ag-unready",
+        model="antigravity/gemini-4-neon",
+    )
+    await db_session.commit()
+    target_relay, chosen, _ = await api_chat.resolve_turn_model(
+        db_session, f"api:{row_unready.id}", bot, claude_relay
+    )
+    await db_session.commit()
+    await db_session.refresh(row_unready)
+    assert target_relay.id == claude_relay.id
+    assert chosen == "claude-sonnet-4-6"
+    assert row_unready.model_fallback is True
+    assert row_unready.model_fallback_reason == service.MODEL_FALLBACK_UNSUPPORTED

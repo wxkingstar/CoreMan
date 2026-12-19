@@ -541,7 +541,7 @@ class OpenStage(ChatStageBase):
         relay = current_relay
         from coreman.runtime.worker.chat import api as api_chat
 
-        model_override, effective_effort = await api_chat.resolve_turn_model(
+        relay, model_override, effective_effort = await api_chat.resolve_turn_model(
             session, intake.session_key, bot, relay
         )
         intake = replace(intake, bot=bot, relay=relay, model_override=model_override)
@@ -563,7 +563,7 @@ class OpenStage(ChatStageBase):
         queued = self._queued_seconds(ctx) if reuse is None else None
         if queued is not None:
             writer.set_thinking_line(msg("queued_notice", ctx.locale, seconds=queued))
-        backend = backend_of(bot.model, relay.model_provider)
+        backend = backend_of(intake.model, relay.model_provider)
         info = await self._session_info(session, ctx, intake, backend)
         if moved and info.rebound_from is None:
             # 自己指定 relay 会话的入口（如问卷答案提交）不经 get_or_create：现查一次它的原生
@@ -648,13 +648,13 @@ class OpenStage(ChatStageBase):
             else await catalog_policy.mount_for(
                 session,
                 relay=relay,
-                model=bot.model,
+                model=intake.model,
                 task_id=ctx.task.id,
                 public_base_url=ctx.public_base_url,
                 ttl_seconds=bot.sse_timeout_seconds,
             )
         )
-        mcp_ok = await mcp_runtime_supported(session, relay=relay, model=bot.model)
+        mcp_ok = await mcp_runtime_supported(session, relay=relay, model=intake.model)
         access = await build_system_access(
             session,
             ctx.cipher,
