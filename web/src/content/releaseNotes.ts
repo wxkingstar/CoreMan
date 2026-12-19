@@ -1,5 +1,5 @@
-// 版本功能介绍：按天记录合进 main 的、使用者看得到的变化（北京时间）。
-// 新增一天时在数组最前面加一项；只写使用者能感知的变化，测试、CI 与纯重构不写。
+// 每日工作流按北京时间从合入 main 的 PR 生成记录，保留手写说明和显式版本号。
+import generated from './dailyReleases.json' with { type: 'json' }
 // GitHub Release 也从这里生成（web/scripts/github-releases.mjs），改了这里会同步更新。2026-12-16（v1.0.0）起每天是一个补丁版本：
 // 不写 version 时自动接着前一天加第三位（v1.0.1、v1.0.2…），过完这一天由每日工作流打标签、发镜像；要跳到 v1.1.0 等就在那天写明 version。
 
@@ -53,7 +53,7 @@ export function versionsOf(days: ReleaseDay[]): Map<string, string> {
   return versions
 }
 
-export const RELEASE_NOTES: ReleaseDay[] = [
+export const MANUAL_NOTES: ReleaseDay[] = [
   {
     date: '2026-12-19',
     title: 'API 设置页可对照六种任务模式，员工排行按 Token 用量排序',
@@ -954,3 +954,21 @@ export const RELEASE_NOTES: ReleaseDay[] = [
     ],
   },
 ]
+
+export function combineNotes(automatic: ReleaseDay[]): ReleaseDay[] {
+  const days = new Map(MANUAL_NOTES.map(day => [day.date, day]))
+  for (const day of automatic) {
+    const manual = days.get(day.date)
+    if (!manual) {
+      days.set(day.date, day)
+      continue
+    }
+    const covered = new Set(manual.items.flatMap(item => item.prs ?? []))
+    const extra = day.items.filter(item => item.prs?.some(pr => !covered.has(pr)))
+    days.set(day.date, { ...manual, items: [...manual.items, ...extra] })
+  }
+  return [...days.values()].sort((a, b) => b.date.localeCompare(a.date))
+}
+
+export const DAILY_NOTES = generated as ReleaseDay[]
+export const RELEASE_NOTES = combineNotes(DAILY_NOTES)
