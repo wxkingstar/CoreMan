@@ -4,7 +4,7 @@
 改判（点击人与本机器人的私聊记录正是这个会话才算私聊，否则按群）。置灰由 worker 在这一轮
 真正开始时排出站，这里的出站循环执行：
 
-- 流式主卡是卡片实体：按 message_id 找到投递记录拿 card_id，用 batch_update 局部更新，序号走
+- 流式主卡按 message_id 查投递记录拿 card_id，推荐框整体替换，其余用 batch_update，序号走
   `transport.sequence()`，与这张卡之前的所有操作共用一个严格递增的序号空间。按钮只出现在终稿
   里，终稿之前已经关了流式，不会撞上「流式期间回调不能更新卡片」。投递记录跟着流在完成 1 小时
   后清理，之后的点击照常发出消息，只是不再置灰；
@@ -41,6 +41,7 @@ from coreman.core.feishu_cards.reply_buttons import (
     expire_actions,
     expire_card,
     mark_card,
+    submitted_box,
 )
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuError
@@ -474,6 +475,23 @@ async def mark_used(transport: FeishuTransport, item: OutboxItem) -> None:
         if delivery is not None:
             if delivery.card_id and delivery.is_static:
                 card_id = api_id(delivery.card_id)
+                box = delivery.layout.get("recommendations", {}).get(used.row)
+                if box:
+                    try:
+                        await transport.call(
+                            "PUT",
+                            f"/open-apis/cardkit/v1/cards/{card_id}/elements/{used.row}",
+                            json={
+                                "sequence": await transport.sequence(delivery.task_id),
+                                "element": card_json(submitted_box(box, used, user)),
+                            },
+                        )
+                        return
+                    except FeishuError as exc:
+                        if exc.code not in CARD_CONTENT_ERRORS:
+                            raise
+                        # 飞书不接受整框替换时，仍按普通回复按钮尝试禁用。
+                        log.warning("feishu_recommend_box_rejected", code=exc.code, item_id=item.id)
                 await transport.call(
                     "POST",
                     f"/open-apis/cardkit/v1/cards/{card_id}/batch_update",
