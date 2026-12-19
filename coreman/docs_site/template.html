@@ -75,6 +75,12 @@ table { width: 100%; border-collapse: collapse; font-size: 14px; }
 th, td { padding: 8px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 th { background: var(--code-bg); }
 @media (max-width: 860px) {
+  #承接模式与参数速查 + p + .table-wrap {
+    & th, & td { padding: 7px 2px; font-size: 12px; vertical-align: middle; }
+    & th { text-wrap: balance; }
+    & td { white-space: nowrap; }
+    & code { padding: 1px 2px; font-size: 12px; white-space: nowrap; }
+  }
   .topbar { flex-wrap: wrap; padding: 10px 16px; }
   .search { width: 100%; margin-left: 0; order: 3; }
   .layout { grid-template-columns: 1fr; gap: 16px; padding: 16px; }
