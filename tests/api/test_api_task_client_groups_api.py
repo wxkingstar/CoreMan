@@ -497,3 +497,44 @@ async def test_reply_to_message_id_is_checked_and_reported(client, db_session, m
     }
     audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "api_task.create"))
     assert audit.diff["reply_to_message_id"] == "om_alert"
+
+
+async def test_signed_silent_read_only_group_task(client, db_session):
+    from coreman.core.api_tasks.service import SILENT_KEY
+    from coreman.core.db.models import ApiTask, OutboxItem, Task
+
+    await _silent_routed(client, db_session)
+    endpoint = "/api/infra/tasks/run"
+    body = {
+        "bot_key": "sales_bot",
+        "prompt": "核查恢复",
+        "request_id": "check-round-1",
+        "chat_id": "oc_alerts",
+        "silent": True,
+        "read_only": True,
+        "new_session": True,
+    }
+    for conflict in (
+        {"silent": False},
+        {"allowed_writes": []},
+        {"allowed_writes": ["ops.restart"]},
+        {"allowed_writes": ["ops.scale"]},
+        {"reply_to_message_id": "om_alert"},
+        {"read_only": False},
+    ):
+        rejected = await client.post(endpoint, json={**body, **conflict})
+        assert rejected.status_code == 422, rejected.text
+    assert await db_session.scalar(select(ApiTask)) is None
+    created = await client.post(endpoint, json=body)
+    assert created.status_code == 202, created.text
+    data = created.json()["data"]
+    assert data["silent"] is True and data["silent_fallback"] is None
+    row = await db_session.get(ApiTask, uuid.UUID(data["id"]))
+    assert row.allowed_writes == [] and row.silent and row.new_session
+    task = await db_session.get(Task, row.task_id)
+    assert task.payload[SILENT_KEY] is True and task.session_key != "oc_alerts"
+    replay = await client.post(endpoint, json=body)
+    assert replay.json()["data"]["id"] == data["id"]
+    changed = {**body, "read_only": False, "allowed_writes": ["ops.restart"]}
+    assert (await client.post(endpoint, json=changed)).status_code == 409
+    assert await db_session.scalar(select(OutboxItem)) is None

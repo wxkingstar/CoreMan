@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import groups as api_groups
-from coreman.core.api_tasks.service import SILENT_KEY
+from coreman.core.api_tasks.service import READ_ONLY_KEY, SILENT_KEY
 from coreman.core.assistants import platform_turns
 from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.assistants.kinds import BOT_HELP_KIND, COLD_START_KIND
@@ -245,8 +245,11 @@ class OpenStage(ChatStageBase):
                 mcp_supported=await mcp_runtime_supported(
                     session, relay=relay, model=intake.bot.model
                 ),
-                unprompted=payload.get("origin") in ("observe", "dispatch")
-                and not intake.bot.unprompted_system_tokens,
+                unprompted=bool(payload.get(READ_ONLY_KEY))
+                or (
+                    payload.get("origin") in ("observe", "dispatch")
+                    and not intake.bot.unprompted_system_tokens
+                ),
                 prefetched=ahead,
             )
         ahead.filling = False
@@ -636,7 +639,12 @@ class OpenStage(ChatStageBase):
         # 把住）。员工开了「没人点名时也下发」的照旧。告警轮次不在其内：它以管理员配置的服务用户
         # 身份运行，又不挂操作目录，停掉令牌就完全查不了业务系统。
         origin = ctx.task.payload.get("origin")
-        unprompted = origin in ("observe", "dispatch") and not bot.unprompted_system_tokens
+        # A signed read-only task may only use the catalog proxy that enforces
+        # the empty write allowlist. Do not inject direct tokens or skill secrets.
+        api_read_only = bool(ctx.task.payload.get(READ_ONLY_KEY))
+        unprompted = api_read_only or (
+            origin in ("observe", "dispatch") and not bot.unprompted_system_tokens
+        )
         catalog_mount = (
             None
             if alert_turn or cold_start or joined or discussion
@@ -665,7 +673,7 @@ class OpenStage(ChatStageBase):
             withhold=cold_start or joined or discussion,
             unprompted=unprompted,
             # 调度员只安排不干活，本来就不用这些系统：不必告诉它「本轮不可用」。
-            unprompted_note=origin != "dispatch",
+            unprompted_note=origin != "dispatch" and not api_read_only,
             # 这里持有 bot 行锁：外部签发方的令牌用开轮前签好的（见 `_issue_ahead`），对不上才现签。
             prefetched=ctx.issued_ahead,
         )
@@ -689,7 +697,7 @@ class OpenStage(ChatStageBase):
             session_id=str(info.relay_session_id),
             speaker=intake.speaker,
             bot_env={}
-            if is_assistant(bot) or alert_turn or discussion
+            if is_assistant(bot) or alert_turn or discussion or api_read_only
             else await effective_env(session, ctx.cipher, bot),
         )
         if ctx.task.payload.get("origin") != "dispatch":
@@ -719,7 +727,7 @@ class OpenStage(ChatStageBase):
             # 平台统一授权（账号池）的 MCP 技能：经平台代理调用，每轮挂载。池里的账号是技能的
             # 凭据，代理只认员工和技能、不分读写：告警回合与讨论汇总不下发技能的环境变量
             # （上面的 bot_env），这份凭据同样不下发。
-            if not (is_assistant(bot) or alert_turn or discussion):
+            if not (is_assistant(bot) or alert_turn or discussion or api_read_only):
                 await mcp_pool.mount(
                     session,
                     env,
@@ -919,6 +927,10 @@ class OpenStage(ChatStageBase):
             extra, env, personal_secrets = await credentials.stored_only(
                 session, ctx, intake, extra, env
             )
+        elif api_read_only:
+            from coreman.runtime.worker.chat import credentials
+
+            extra, env = credentials.withhold(ctx, extra, env)
         elif api_silent:
             # 静默执行的业务系统任务：没有人能当场点卡、填表或接同事的话。和调度来的一轮一样，
             # 只注入员工已保存的凭证，求助同事、个人工具、定时任务、群文档、任务平台、凭证索取

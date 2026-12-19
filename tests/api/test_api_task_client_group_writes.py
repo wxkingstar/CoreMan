@@ -217,3 +217,20 @@ async def test_a_human_group_turn_is_not_a_group_delivery(
     await db_session.commit()
     (out,) = await stage(client, app, task, svc, draft("SKU-1"))
     assert out["error"] == "confirmation_unavailable"
+
+
+async def test_read_only_group_has_no_writes_or_confirmations(
+    client,
+    app,
+    db_session,
+    fake,  # noqa: F811
+) -> None:
+    _, svc, _, _, task, row = await group_turn(db_session, app)
+    row.silent, row.allowed_writes, row.new_session = True, [], True
+    task.session_key = service.client_session_key(row.id)
+    task.payload = {**task.payload, service.SILENT_KEY: True, service.READ_ONLY_KEY: True}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, svc, draft("SKU-1"))
+    assert out["error"] == "write_not_allowed_by_caller"
+    assert posts(fake) == [] and not await release(app, task)
+    assert await db_session.scalar(select(OutboxItem)) is None
