@@ -1258,8 +1258,10 @@ class FeishuTransport:
                 try:
                     await self._send_item(item)
                 except FeishuError as exc:
-                    # 进展卡被明确拒收才换简版。超时、无权限等沿用出站重试规则。
-                    fallback = (item.payload.get("_progress") or {}).get("fallback")
+                    # 任务卡被明确拒收才换简版。超时、无权限等沿用出站重试规则。
+                    fallback = item.payload.get("_fallback") or (
+                        item.payload.get("_progress") or {}
+                    ).get("fallback")
                     if (
                         exc.code not in CARD_CONTENT_ERRORS
                         or not fallback

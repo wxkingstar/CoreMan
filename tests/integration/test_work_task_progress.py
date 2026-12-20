@@ -1468,7 +1468,95 @@ async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n
         # 两份完整表单放不下时不能只留一部分题。
         await _tool(db_session, root, lead, "ask_human", {**args, "question": "还有这些"})
         (updated,) = await _progress_items(db_session, root)
-        assert updated.payload["card"] == updated.payload["_progress"]["fallback"]
+        _assert_overflow(updated.payload["card"], root.code, "还有这些（共 15 项）")
+        assert "<at id=ou_open_alice></at> 请你来定" in card_json(updated.payload["card"])
+
+
+def _assert_overflow(card: dict, code: str, question: str) -> None:
+    """放不下的卡：写明有什么事、为什么去任务页，按钮直达任务页，不留残缺的表单。"""
+    nodes = _walk(card["body"]["elements"])
+    assert not [n for n in nodes if n["tag"] in ("form", "select_static", "input")]
+    assert question in card_json(card)
+    assert "内容较多，飞书卡片放不下，请打开任务页作答" in card_json(card)
+    (button,) = [n for n in nodes if n["tag"] == "button"]
+    assert button["behaviors"] == [{"type": "open_url", "default_url": f"{BASE}/work-tasks/{code}"}]
+
+
+async def test_too_many_plain_questions_link_to_the_task_page(db_session):
+    lead, _, _, root = await _setup(db_session)
+    for i in range(6):
+        ask = {"question": f"第{i}件事", "options": ["是", "否"], "context": "例" * 2000}
+        await _tool(db_session, root, lead, "ask_human", ask)
+    # 员工问人有次数上限，其余的问题直接复制到同一件事下面。
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    for i in range(12):
+        db_session.add(
+            WorkTask(
+                title="补充问题",
+                status=child.status,
+                source=child.source,
+                parent_id=root.id,
+                root_id=root.id,
+                brief=child.brief,
+                ask={**child.ask, "id": f"{i:032x}", "question": f"补充{i}"},
+            )
+        )
+    await db_session.flush()
+    rendered = await progress.render(db_session, root, BASE)
+    _assert_overflow(rendered.card, root.code, "补充11")
+    assert card_json(rendered.card).count("请你来定") == 1
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_private_form_fits_or_links_to_the_task_page(db_session, db_engine, rejected):
+    lead, _, alice, root = await _setup(db_session)
+    root.chat_id = None  # 不是群里的事：问题私聊发给他
+    options = ["甲", "乙", "丙", "丁"]
+    args = {
+        "question": "请逐项确认",
+        "context": "例" * 600,
+        "items": [{"question": f"第{i}项", "options": options} for i in range(15)],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    item = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{child.id}:ask:%"))
+    )
+    assert item.target == {"user_id": "ou_alice"}
+    wire = interaction_card(item.payload["card"])
+    assert count_elements(wire) <= 200
+    assert sum(n["tag"] == "select_static" for n in _walk(wire["body"]["elements"])) == 15
+
+    # 排版精简后仍放不下：换成提醒。
+    ask = {**child.ask, "items": child.ask["items"] * 2}
+    _assert_overflow(cards.ask_card(child, ask, BASE), child.code, "请逐项确认（共 30 项）")
+
+    calls = []
+
+    async def call(method, path, **kwargs):
+        calls.append(kwargs["json"])
+        if rejected and len(calls) == 1:
+            raise FeishuError(230099)
+        return {"data": {"message_id": "om_private"}}
+
+    async def fence():
+        pass
+
+    transport = FeishuTransport(
+        make_session_factory(db_engine),
+        SimpleNamespace(call=call),
+        bot_id=lead.id,
+        instance_id="test",
+        generation=1,
+        lease_fence=fence,
+    )
+    assert await transport.consume_one()
+    await db_session.refresh(item)
+    assert item.status == "sent" and item.payload["_feishu_message_id"] == "om_private"
+    assert len(calls) == (2 if rejected else 1)
+    if rejected:
+        assert f"{BASE}/work-tasks/{child.code}" in calls[1]["content"]
+        assert "请打开任务页查看和作答" in calls[1]["content"]
 
 
 async def test_items_are_checked_when_asked(db_session):
