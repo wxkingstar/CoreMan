@@ -530,8 +530,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         },
         "body": {"elements": elements},
     }
-    if any(ask.get("items") for _, ask, _, _ in questions):
-        content = _fit_item_forms(content, root, base_url)
+    content = fit_card(
+        content, root, base_url, [(mention, ask) for _, ask, mention, _ in questions]
+    )
     sig = {
         "steps": step_states,
         "asks": sorted(attn),
@@ -542,8 +543,16 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     return Rendered(content, sig, attn)
 
 
-def _fit_item_forms(card: dict[str, Any], root: WorkTask, base_url: str) -> dict[str, Any]:
-    """按整卡预算精简逐条作答的排版，不能只展示一部分题就允许提交。"""
+def fit_card(
+    card: dict[str, Any],
+    row: WorkTask,
+    base_url: str,
+    asks: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """按整卡预算精简排版；仍放不下就换成去任务页操作的提醒，不能只展示一部分题就允许提交。
+
+    `asks` 是卡上的问题：（点名的那一段，问题），私聊的卡不用点名。
+    """
     elements = card["body"]["elements"]
 
     def fits() -> bool:
@@ -562,13 +571,13 @@ def _fit_item_forms(card: dict[str, Any], root: WorkTask, base_url: str) -> dict
         if form["tag"] != "form":
             continue
         fields = []
-        for row in form["elements"]:
-            columns = row.get("columns", [])
+        for line in form["elements"]:
+            columns = line.get("columns", [])
             if columns and columns[0]["elements"][0]["tag"] == "select_static":
                 for column in columns:
                     fields.extend(column["elements"])
             else:
-                fields.append(row)
+                fields.append(line)
         form["elements"] = fields
     if fits():
         return card
@@ -577,12 +586,43 @@ def _fit_item_forms(card: dict[str, Any], root: WorkTask, base_url: str) -> dict
     for i, element in enumerate(elements):
         if element["tag"] == "collapsible_panel":
             elements[i] = {"tag": "markdown", "content": "背景全文见任务页"}
-    return card if fits() else _link_card(root, base_url, replaced=False)
+    return card if fits() else _overflow_card(card, row, base_url, asks)
 
 
-def _link_card(root: WorkTask, base_url: str, *, replaced: bool) -> dict[str, Any]:
+def _overflow_card(
+    card: dict[str, Any],
+    row: WorkTask,
+    base_url: str,
+    asks: list[tuple[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """飞书放不下整张卡时的提醒：点名、有哪些事要定，以及去任务页操作的按钮。"""
+    from coreman.core.work_tasks import cards
+
+    elements: list[dict[str, Any]] = []
+    named = ""
+    for mention, ask in asks:
+        if mention and mention != named:
+            named = mention
+            elements.append({"tag": "markdown", "content": f"{mention} 请你来定"})
+        count = f"（共 {len(ask['items'])} 项）" if ask.get("items") else ""
+        elements.append(
+            {
+                "tag": "div",
+                "text": {"tag": "plain_text", "content": clip(ask["question"], 60) + count},
+            }
+        )
+    action = "作答" if asks else "查看"
+    elements += [
+        {"tag": "markdown", "content": f"内容较多，飞书卡片放不下，请打开任务页{action}。"},
+        cards._open_button(f"去任务页{action}", cards.task_url(base_url, row.code), True),
+    ]
+    return {**card, "body": {"elements": elements}}
+
+
+def link_card(root: WorkTask, base_url: str, *, replaced: bool = False) -> dict[str, Any]:
     """旧卡指向新卡。新卡被拒收时只留任务页入口，不带表单或业务文案。"""
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
+    link = f"[在任务页查看 {root.code}]({url})"
     card: dict[str, Any] = {
         "schema": "2.0",
         "header": {
@@ -593,11 +633,18 @@ def _link_card(root: WorkTask, base_url: str, *, replaced: bool) -> dict[str, An
             },
             "subtitle": {
                 "tag": "plain_text",
-                "content": "这张清单已更新，最新的在下面" if replaced else "到任务页查看和答题",
+                "content": "这张清单已更新，最新的在下面" if replaced else "请到任务页操作",
             },
         },
         "body": {
-            "elements": [{"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"}]
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": link
+                    if replaced
+                    else f"内容在飞书卡片里显示不了，请打开任务页查看和作答：{link}",
+                }
+            ]
         },
     }
     if not replaced:
@@ -677,7 +724,7 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         "_progress": {
             "sig": rendered.sig,
             "attn": rendered.attn,
-            "fallback": _link_card(root, base_url, replaced=False),
+            "fallback": link_card(root, base_url),
         }
     }
     items = list(
@@ -706,7 +753,7 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
             payload["_progress_previous"] = {
                 "key": f"{_key(root)}:stub:{previous.id}",
                 "message_id": previous.payload["_feishu_message_id"],
-                "card": _link_card(root, base_url, replaced=True),
+                "card": link_card(root, base_url, replaced=True),
             }
         if await _own_group(session, root):
             # 调度员自己建的任务群：发出后置顶这张卡。卡挪到最新位置时新卡接着置顶，

@@ -503,7 +503,7 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     elements.append(
         {"tag": "markdown", "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})"}
     )
-    return {
+    card = {
         "schema": "2.0",
         "task_id": card_task_id(row),
         "header": {
@@ -512,6 +512,7 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
         },
         "body": {"elements": elements},
     }
+    return progress.fit_card(card, row, base_url, [("", ask)])
 
 
 def result_card(row: WorkTask, line: str, base_url: str, *, rich: bool = False) -> dict[str, Any]:
@@ -604,7 +605,10 @@ async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None
         kind="send",
         dedupe_key=_ask_key(row, ask["id"]),
         target={"user_id": pid},
-        payload={"card": ask_card(row, ask, base_url)},
+        payload={
+            "card": ask_card(row, ask, base_url),
+            "_fallback": progress.link_card(row, base_url),
+        },
     )
 
 
