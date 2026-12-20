@@ -22,6 +22,7 @@ from coreman.core.db.models import (
     WorkTaskWatcher,
 )
 from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.platforms.feishu import FeishuError
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.core.work_tasks import (
@@ -36,7 +37,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.gateway_feishu.channel import card_toast
-from coreman.runtime.gateway_feishu.transport import FeishuTransport
+from coreman.runtime.gateway_feishu.transport import FeishuTransport, card_json, interaction_card
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
 from tests.integration.worker_helpers import seed_bot
@@ -1362,6 +1363,112 @@ async def test_several_open_questions_are_answered_item_by_item(db_session):
         "2. 放在哪个菜单：Buyouts（没按推荐，推荐是「Sales」）；备注：报价师常用 Buyouts" in result
     )
     assert "3. 要不要发飞书汇总：不要" in result
+
+
+async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    args = {
+        "question": "请逐项确认",
+        "why": "逐项核对",
+        "context": "例" * 662,
+        "items": [
+            {
+                "question": f"合成问题{i + 1}的处理办法",
+                "options": [f"{j}" + "拟" * 11 for j in range(k)],
+                "recommended": "0" + "拟" * 11,
+            }
+            for i, k in enumerate([2, 2] + [3] * 9 + [4])
+        ],
+        "settled": [
+            {"question": f"已选问题{i + 1}", "decision": "沿用做法", "basis": "规则未变"}
+            for i in range(3)
+        ],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    (first,) = await _progress_items(db_session, root)
+    original = interaction_card(first.payload["card"])
+    # 刚好 200 个标签仍保留分栏。多出目标、步骤和最新进展后只去掉题目分栏。
+    assert count_elements(original) == 200
+    root.summary = "本任务有多项模拟问题，请检查各项内容"
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "同步整理测试用例"))
+    await _tool(
+        db_session, root, lead, "update_task", {"human_text": "材料汇总完毕", "detail": "已汇总"}
+    )
+    (sent,) = await _progress_items(db_session, root)
+    wire = interaction_card(sent.payload["card"])
+    assert count_elements(wire) <= 200
+    assert len(card_json(wire).encode()) <= 30_000
+    assert args["context"] in card_json(wire)
+    nodes = _walk(wire["body"]["elements"])
+    picks = [n for n in nodes if n["tag"] == "select_static"]
+    assert len(picks) == 15 and sum(len(n["options"]) for n in picks) == 41
+    assert all(n["initial_option"] == "a" for n in picks)
+    assert sum(n["tag"] == "input" for n in nodes) == 16
+    assert sum(n["tag"] == "button" for n in nodes) == 4
+
+    # 不改变控件、原文、选项值和权限。
+    def fields(card):
+        form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
+        return _walk(form["elements"])
+
+    assert fields(wire) == fields(original)
+    await _mark_sent(db_session, sent, "om_card")
+    await _person(db_session, "bob")
+    assert await _click(db_session, lead, root, child, "bob", "items") == "not_allowed"
+    submit = next(b for b in nodes if b.get("name") == f"items_{child.id}")
+    value = submit["behaviors"][0]["value"]
+    selected = {p["name"]: [p["initial_option"]] for p in picks}
+    selected[picks[-1]["name"]] = ["b"]
+    selected[f"note_{child.id}_q15"] = ["调整最后一项"]
+    selected[f"text_{child.id}"] = ["其他照旧"]
+    clicked = InboundEvent(
+        bot_id=lead.id,
+        platform="feishu",
+        platform_msg_id="action:large-form",
+        kind="card_action",
+        chat_type="group",
+        chat_id=GROUP,
+        sender_platform_user_id="ou_alice",
+        payload={},
+        reply_context={"chat_id": GROUP, "message_id": "om_card"},
+    )
+    db_session.add(clicked)
+    await db_session.flush()
+    ctx = SimpleNamespace(public_base_url=BASE)
+    action = {**value, "selected": selected}
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "answered"
+    assert child.summary == "逐条答复，1 条没按推荐：其他照旧"
+    assert "备注：调整最后一项" in await flow._child_result(db_session, child)
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "stale"
+
+
+@pytest.mark.parametrize("n", [13, 15])
+async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n):
+    lead, _, _, root = await _setup(db_session)
+    options = [k + "🌟" * 39 for k in "abcd"]
+    args = {
+        "question": "请逐项确认",
+        "context": "例" * 2000,
+        "items": [
+            {"question": "🌟" * 80, "options": options, "recommended": options[0]} for _ in range(n)
+        ],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    (sent,) = await _progress_items(db_session, root)
+    wire = interaction_card(sent.payload["card"])
+    assert len(json.dumps(wire, ensure_ascii=False).encode()) <= 30_000
+    assert count_elements(wire) <= 200
+    nodes = _walk(wire["body"]["elements"])
+    assert sum(e["tag"] == "select_static" for e in nodes) == n
+    if n == 13:
+        assert args["context"] in card_json(wire)
+    else:
+        assert "背景全文见任务页" in card_json(wire)
+        # 两份完整表单放不下时不能只留一部分题。
+        await _tool(db_session, root, lead, "ask_human", {**args, "question": "还有这些"})
+        (updated,) = await _progress_items(db_session, root)
+        assert updated.payload["card"] == updated.payload["_progress"]["fallback"]
 
 
 async def test_items_are_checked_when_asked(db_session):
