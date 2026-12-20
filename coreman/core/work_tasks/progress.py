@@ -20,6 +20,7 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -41,6 +42,8 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskEvent,
 )
+from coreman.core.feishu_cards.compile import count_elements
+from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
 from coreman.core.work_tasks import delivery
 from coreman.core.work_tasks.service import clip, name_of
 
@@ -516,7 +519,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
                 ],
             }
         )
-    content = {
+    content: dict[str, Any] = {
         "schema": "2.0",
         # 卡上的按钮按这个任务 id 核对「这张卡是我们发的」，见 worker 的 card_actions。
         "task_id": f"personal:{root.id}",
@@ -527,6 +530,8 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         },
         "body": {"elements": elements},
     }
+    if any(ask.get("items") for _, ask, _, _ in questions):
+        content = _fit_item_forms(content, root, base_url)
     sig = {
         "steps": step_states,
         "asks": sorted(attn),
@@ -535,6 +540,44 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         "paused": paused,
     }
     return Rendered(content, sig, attn)
+
+
+def _fit_item_forms(card: dict[str, Any], root: WorkTask, base_url: str) -> dict[str, Any]:
+    """按整卡预算精简逐条作答的排版，不能只展示一部分题就允许提交。"""
+    elements = card["body"]["elements"]
+
+    def fits() -> bool:
+        # task_id 是内部字段。按原地更新的 JSON 大小核算，新发卡片的紧凑编码只会更小。
+        wire = {k: v for k, v in card.items() if k != "task_id"}
+        return (
+            count_elements(wire) <= MAX_ELEMENTS
+            and len(json.dumps(wire, ensure_ascii=False).encode()) <= MAX_BYTES
+        )
+
+    if fits():
+        return card
+
+    # 每题省掉一个 column_set 和两个 column，控件本身、顺序及提交按钮保持不变。
+    for form in elements:
+        if form["tag"] != "form":
+            continue
+        fields = []
+        for row in form["elements"]:
+            columns = row.get("columns", [])
+            if columns and columns[0]["elements"][0]["tag"] == "select_static":
+                for column in columns:
+                    fields.extend(column["elements"])
+            else:
+                fields.append(row)
+        form["elements"] = fields
+    if fits():
+        return card
+
+    # 只有长背景用折叠面板。仍超限时保留任务页入口，不截断问题或选项。
+    for i, element in enumerate(elements):
+        if element["tag"] == "collapsible_panel":
+            elements[i] = {"tag": "markdown", "content": "背景全文见任务页"}
+    return card if fits() else _link_card(root, base_url, replaced=False)
 
 
 def _link_card(root: WorkTask, base_url: str, *, replaced: bool) -> dict[str, Any]:
