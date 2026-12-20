@@ -1255,7 +1255,21 @@ class FeishuTransport:
                         await outbox.mark_skipped(session, item.id, "collaboration inactive")
                         await session.commit()
                         return True
-                await self._send_item(item)
+                try:
+                    await self._send_item(item)
+                except FeishuError as exc:
+                    # 进展卡被明确拒收才换简版。超时、无权限等沿用出站重试规则。
+                    fallback = (item.payload.get("_progress") or {}).get("fallback")
+                    if (
+                        exc.code not in CARD_CONTENT_ERRORS
+                        or not fallback
+                        or item.payload.get("_feishu_message_id")
+                        or item.payload["card"] == fallback
+                    ):
+                        raise
+                    log.warning("feishu_progress_card_rejected", item_id=item.id, code=exc.code)
+                    item.payload = {**item.payload, "card": fallback}
+                    await self._send_item(item)
                 if item.payload.get("_human_phase") in ("ask", "remind"):
                     delivered = (
                         str(item.payload["_human_collaboration_id"]),
@@ -1283,6 +1297,13 @@ class FeishuTransport:
                 status = await outbox.mark_failed(session, item.id, type(exc).__name__)
                 if status == "failed" and item.payload.get("_typing_task_id"):
                     await typing(self, int(item.payload["_typing_task_id"]), done=True)
+            else:
+                if item.payload.get("_progress_previous") and item.payload.get(
+                    "_feishu_message_id"
+                ):
+                    from coreman.core.work_tasks.progress import retire_previous
+
+                    await retire_previous(session, item)
             await session.commit()
         if delivered is not None:
             from coreman.core.chat.human_collaboration import record_delivery

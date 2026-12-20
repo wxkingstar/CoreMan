@@ -22,6 +22,7 @@ from coreman.core.db.models import (
     WorkTaskWatcher,
 )
 from coreman.core.db.session import make_session_factory
+from coreman.core.platforms.feishu import FeishuError
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.core.work_tasks import (
     aftercare,
@@ -35,6 +36,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.gateway_feishu.channel import card_toast
+from coreman.runtime.gateway_feishu.transport import FeishuTransport
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
 from tests.integration.worker_helpers import seed_bot
@@ -418,21 +420,101 @@ async def test_a_buried_card_moves_to_the_bottom_when_something_real_changes(db_
     _, update = await _progress_items(db_session, root)
     assert update.kind == "card_update" and update.target["message_id"] == "om_card"
 
-    # 做完一步、卡片后面又隔了十条消息：新发一张到最新的位置，旧的缩成一行。
+    # 做完一步、卡片后面又隔了十条消息：新发一张到最新的位置，回执前不改旧卡。
     await _finish(db_session, child, "接口文档已合并")
     items = await _progress_items(db_session, root)
-    moved, stub = items[-2], items[-1]
+    _, _, moved = items
     assert moved.kind == "send" and moved.target == {"chat_id": GROUP, "message_id": "om1"}
     assert "**已完成（1）**" in _blocks(moved)[-1]
-    assert stub.kind == "card_update" and stub.target["message_id"] == "om_card"
-    assert _subtitle(stub) == "这张清单已更新，最新的在下面"
-    assert "task_id" not in stub.payload["card"]  # 旧卡上没有按钮了
 
     # 新的那张发出去之前再有变化：换它的内容，不再多发。
     other = await db_session.scalar(select(WorkTask).where(WorkTask.code == second["code"]))
     await _finish(db_session, other, "仓储侧已上线测试环境")
     again = await _progress_items(db_session, root)
-    assert len(again) == len(items) and "**已完成（2）**" in _blocks(again[-2])[-1]
+    assert len(again) == len(items) and "**已完成（2）**" in _blocks(again[-1])[-1]
+    await _mark_sent(db_session, moved, "om_new")
+    await progress.retire_previous(db_session, moved)
+    await progress.retire_previous(db_session, moved)
+    _, _, _, stub = await _progress_items(db_session, root)
+    assert stub.kind == "card_update" and stub.target["message_id"] == "om_card"
+    assert _subtitle(stub) == "这张清单已更新，最新的在下面"
+    assert "task_id" not in stub.payload["card"]
+
+
+async def test_failed_repost_does_not_block_the_next_question(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "核对清单"))
+    (first,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, first, "om_first")
+    question = {"options": ["是", "否"], "context": "背景"}
+    asked = await _tool(db_session, root, lead, "ask_human", {**question, "question": "第一题"})
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    old = SimpleNamespace(ask=child.ask)
+    failed = (await _progress_items(db_session, root))[1]
+    failed.status = "failed"
+    await db_session.commit()
+    await progress.refresh(db_session, root, base_url=BASE)
+    await db_session.commit()
+    assert len(await _progress_items(db_session, root)) == 2
+    await _tool(db_session, root, lead, "cancel_task", {"code": child.code, "reason": "改题"})
+    await _tool(db_session, root, lead, "ask_human", {**question, "question": "第二题"})
+    assert await _click(db_session, lead, root, old, "alice", "o1") == "stale"
+    items = await _progress_items(db_session, root)
+    assert [item.kind for item in items] == ["send", "send", "send"]
+    assert "第二题" in _blocks(items[-1]) and "第一题" not in _blocks(items[-1])
+    assert (await progress.current_card(db_session, root)).id == first.id
+
+
+@pytest.mark.parametrize("errors", [[], [230099], [230099, 230099], [230013]])
+async def test_only_a_delivered_progress_card_retires_the_previous_one(
+    db_session, db_engine, errors
+):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "核对清单"))
+    (first,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, first, "om_first")
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "是否继续？", "options": ["是", "否"], "context": "背景"},
+    )
+    calls = []
+
+    async def call(method, path, **kwargs):
+        assert method == "POST" and path.endswith("/om1/reply")
+        calls.append(kwargs["json"])
+        if len(calls) <= len(errors):
+            raise FeishuError(errors[len(calls) - 1])
+        return {"data": {"message_id": "om_new"}}
+
+    async def fence():
+        pass
+
+    transport = FeishuTransport(
+        make_session_factory(db_engine),
+        SimpleNamespace(call=call),
+        bot_id=lead.id,
+        instance_id="test",
+        generation=1,
+        lease_fence=fence,
+    )
+    assert await transport.consume_one()
+    items = await _progress_items(db_session, root)
+    assert len(calls) == (2 if 230099 in errors else 1)
+    if 230099 in errors:
+        assert f"{BASE}/work-tasks/{root.code}" in calls[1]["content"]
+        assert "是否继续" not in calls[1]["content"]
+        assert calls[0]["uuid"] == calls[1]["uuid"]
+    if len(errors) == len(calls):
+        assert len(items) == 2 and items[-1].status in ("pending", "failed")
+        return
+    _, sent, stub = items
+    assert sent.status == "sent" and sent.payload["_feishu_message_id"] == "om_new"
+    assert stub.target["message_id"] == "om_first" and stub.kind == "card_update"
+    await progress.refresh(db_session, root, base_url=BASE)
+    assert len(await _progress_items(db_session, root)) == 3
 
 
 async def test_a_card_sent_while_refreshing_keeps_its_message_id(db_session, db_engine):
@@ -549,9 +631,9 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
         select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{child.id}:ask:%"))
     )
     assert separate is None
-    # 有新的事要人定：卡片挪到最新的位置（新发才 @ 得到人），旧的缩成一行。
-    _, moved, stub = await _progress_items(db_session, root)
-    assert moved.kind == "send" and stub.kind == "card_update"
+    # 有新的事要人定：卡片挪到最新的位置（新发才 @ 得到人）。
+    _, moved = await _progress_items(db_session, root)
+    assert moved.kind == "send"
     assert _subtitle(moved) == "等人处理 □□□□□□□□ 0/1"
     # 点名并在「现在要你定」那一行，不另起一行。
     assert _blocks(moved)[:8] == [

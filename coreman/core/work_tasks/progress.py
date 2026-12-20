@@ -537,20 +537,44 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     return Rendered(content, sig, attn)
 
 
-def stub(root: WorkTask, base_url: str) -> dict[str, Any]:
-    """卡挪走之后留在原处的那一行：往上翻到这里的人知道最新的在下面。"""
+def _link_card(root: WorkTask, base_url: str, *, replaced: bool) -> dict[str, Any]:
+    """旧卡指向新卡。新卡被拒收时只留任务页入口，不带表单或业务文案。"""
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
-    return {
+    card: dict[str, Any] = {
         "schema": "2.0",
         "header": {
             "template": "grey",
-            "title": {"tag": "plain_text", "content": clip(f"{root.code} {root.title}", 60)},
-            "subtitle": {"tag": "plain_text", "content": "这张清单已更新，最新的在下面"},
+            "title": {
+                "tag": "plain_text",
+                "content": clip(f"{root.code} {root.title}", 60) if replaced else root.code,
+            },
+            "subtitle": {
+                "tag": "plain_text",
+                "content": "这张清单已更新，最新的在下面" if replaced else "到任务页查看和答题",
+            },
         },
         "body": {
             "elements": [{"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"}]
         },
     }
+    if not replaced:
+        # 后续原地更新成完整表单后，网关仍能按原消息号核对按钮。
+        card["task_id"] = f"personal:{root.id}"
+    return card
+
+
+async def retire_previous(session: AsyncSession, item: OutboxItem) -> None:
+    """与新卡回执同一事务入队，发送失败不能让旧卡先失效。"""
+    previous = item.payload["_progress_previous"]
+    await outbox.add(
+        session,
+        bot_id=item.bot_id,
+        platform="feishu",
+        kind="card_update",
+        dedupe_key=previous["key"],
+        target={"chat_id": "", "message_id": previous["message_id"]},
+        payload={"card": previous["card"], "_progress_stub": True},
+    )
 
 
 async def _buried(session: AsyncSession, root: WorkTask, current: OutboxItem) -> bool:
@@ -606,7 +630,13 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     bot_id = sender_id(root)
     if rendered is None or bot_id is None:
         return
-    meta = {"_progress": {"sig": rendered.sig, "attn": rendered.attn}}
+    meta = {
+        "_progress": {
+            "sig": rendered.sig,
+            "attn": rendered.attn,
+            "fallback": _link_card(root, base_url, replaced=False),
+        }
+    }
     items = list(
         await session.scalars(
             select(OutboxItem)
@@ -622,13 +652,19 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     sends = [item for item in items if item.kind == "send"]
     current = sends[-1] if sends else None
 
-    async def post(key: str) -> None:
+    async def post(key: str, previous: OutboxItem | None = None) -> None:
         origin = (
             await session.get(InboundEvent, root.origin_event_id) if root.origin_event_id else None
         )
         message_id = reply_to(origin.platform_msg_id) if origin is not None else None
         target: dict[str, Any] = {"chat_id": root.chat_id}
         payload: dict[str, Any] = {"card": rendered.card, **meta}
+        if previous is not None:
+            payload["_progress_previous"] = {
+                "key": f"{_key(root)}:stub:{previous.id}",
+                "message_id": previous.payload["_feishu_message_id"],
+                "card": _link_card(root, base_url, replaced=True),
+            }
         if await _own_group(session, root):
             # 调度员自己建的任务群：发出后置顶这张卡。卡挪到最新位置时新卡接着置顶，
             # 原地更新不换消息号，置顶一直指着最新的那张。
@@ -665,6 +701,15 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
         # 卡片还没发出去：直接换成最新的内容，发出去就是此刻的状态。
         current.payload = {**current.payload, "card": rendered.card, **meta}
         return
+    if current.status in ("failed", "skipped"):
+        # 出站已耗尽重试。同一状态不再投递，新问题或步骤变化才另发。
+        if (current.payload.get("_progress") or {}).get("sig") == rendered.sig:
+            return
+        previous = await current_card(session, root)
+        if previous is not None and not previous.payload.get("_feishu_message_id"):
+            previous = None
+        await post(f"{_key(root)}:post:{items[-1].id}", previous)
+        return
     message_id = (current.payload or {}).get("_feishu_message_id")
     if current.status != "sent" or not message_id:
         return
@@ -672,23 +717,15 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     before = (shown.payload or {}).get("_progress") or {}
     if (shown.payload or {}).get("card") == rendered.card:
         return
+    if shown.payload.get("card") == before.get("fallback") and rendered.sig == before.get("sig"):
+        return
     fresh = [key for key in rendered.attn if key not in (before.get("attn") or [])]
     changed = rendered.sig != before.get("sig")
     # 刚发的那张卡上已经有在问人的事：接着冒出来的问题原地加上，不再一问一张。
     recent = (current.sent_at or current.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
     just_asked = recent and any(key.startswith("ask:") for key in before.get("attn") or [])
     if (fresh and not just_asked) or (changed and await _buried(session, root, current)):
-        # 挪到最新的位置：新发一张，旧的缩成一行，旧卡上的按钮随之失效。
-        await post(f"{_key(root)}:post:{items[-1].id}")
-        await outbox.add(
-            session,
-            bot_id=current.bot_id,
-            platform="feishu",
-            kind="card_update",
-            dedupe_key=f"{_key(root)}:stub:{current.id}",
-            target={"chat_id": "", "message_id": message_id},
-            payload={"card": stub(root, base_url), "_progress_stub": True},
-        )
+        await post(f"{_key(root)}:post:{items[-1].id}", current)
         return
     await outbox.add(
         session,
