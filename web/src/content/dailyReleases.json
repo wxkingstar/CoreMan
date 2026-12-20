@@ -1,5 +1,59 @@
 [
   {
+    "date": "2026-12-20",
+    "title": "enhance home ActiveTasksPanel with live status and duration  等 6 项更新",
+    "items": [
+      {
+        "type": "fixed",
+        "area": "console",
+        "text": "stack ApiTaskModes footer notes vertically",
+        "prs": [
+          781
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "skills",
+        "text": "修复受管 SSO 技能下个人文件工具缺失和浏览器审批续接",
+        "prs": [
+          782
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "enhance home ActiveTasksPanel with live status and duration bars",
+        "prs": [
+          783
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "resolve sibling provider relay on the same runtime node",
+        "prs": [
+          784
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "feishu",
+        "text": "修复飞书进展卡发送失败后旧卡提前收起、后续不再更新",
+        "prs": [
+          785
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "feishu",
+        "text": "精简超限的飞书多题进展卡，保留全部选项和备注",
+        "prs": [
+          786
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-19",
     "title": "在 API 设置页展示六种承接模式的图标对照表 等 10 项更新",
     "items": [
