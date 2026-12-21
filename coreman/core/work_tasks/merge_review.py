@@ -22,6 +22,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from sqlalchemy import or_, select
@@ -37,6 +38,7 @@ FULL_FLOW = {"key": "full_flow", "label": "改走完整流程"}
 # 与 pr_watch 同一个口径（不从那里导入：它依赖 delivery，会循环导入）。
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
+TASK_PAGE = re.compile(r"/work-tasks/[^/]+/?\Z")
 TIMEOUT = 10.0
 URL_MAX = 2000
 
@@ -314,6 +316,11 @@ def links(args: dict[str, Any]) -> Links | None:
         raise ValueError(
             "合并前要给评审报告：report_url（评审员出的报告链接）和 report_commit（报告评审、测试的"
             "那个提交）；还没有报告就先派评审员按 PR 当前提交评审、跑端到端，拿到报告再问合并"
+        )
+    if TASK_PAGE.search(urlsplit(report_url).path):
+        raise ValueError(
+            "report_url 不能是任务页链接：要填评审员出的评审报告本身（点开就能在线看的网页）；"
+            "评审员只在任务里写了结论、没出报告的，先让它补一份报告再问合并"
         )
     return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
 
