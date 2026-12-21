@@ -323,13 +323,26 @@ async def test_person_to_person_accept_and_deliver(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "decline"}
     )
     assert bad.status_code == 422
-    # 选「其他」写一句话：记下来，问题还在；换了新编号、写明收到了什么（卡片重画、输入框清空）。
+    # 有话要问：转给提出人回复，不再是被派的人的待办；他回复后再来问接不接。
     other = await client.post(
         f"/api/admin/work-tasks/{code}/answer",
         json={"ask_id": ask["id"], "option": "other", "text": "明天再看可以吗"},
     )
-    renewed = other.json()["data"]["ask"]
-    assert renewed["id"] != ask["id"] and renewed["question"] == ask["question"]
+    asked = other.json()["data"]["ask"]
+    assert asked["kind"] == "asked" and asked["mine"] is False
+    assert asked["said"] == "bob：明天再看可以吗"
+    mine = (await client.get("/api/admin/work-tasks", params={"view": "needs_me"})).json()["data"]
+    assert mine["items"] == []
+    await _attach_session(client, db_session, alice)
+    mine = (await client.get("/api/admin/work-tasks", params={"view": "needs_me"})).json()["data"]
+    assert [i["code"] for i in mine["items"]] == [code]
+    said = await client.post(
+        f"/api/admin/work-tasks/{code}/answer",
+        json={"ask_id": asked["id"], "option": "again", "text": "可以"},
+    )
+    renewed = said.json()["data"]["ask"]
+    assert renewed["kind"] == "accept" and renewed["said"] == "alice：可以"
+    await _attach_session(client, db_session, bob)
     stale = await client.post(
         f"/api/admin/work-tasks/{code}/answer", json={"ask_id": ask["id"], "option": "accept"}
     )
@@ -349,7 +362,7 @@ async def test_person_to_person_accept_and_deliver(
     data = done.json()["data"]
     assert data["status"] == "done" and data["summary"] == "名单已放进共享表"
     texts = [e["human_text"] for e in data["events"]]
-    assert "bob：其他，明天再看可以吗" in texts and "bob交付：名单已放进共享表" in texts
+    assert "bob：有话要问，明天再看可以吗" in texts and "bob交付：名单已放进共享表" in texts
     assert alice.id != bob.id
 
 

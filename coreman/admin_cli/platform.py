@@ -1338,14 +1338,20 @@ def register_tasks(sub: Any) -> None:
     )
 
     p = leaf(
-        ops, "answer", "回答任务上待回答的问题（接受/拒绝、验收通过/退回、其他）", tasks_answer
+        ops,
+        "answer",
+        "回答任务上待回答的问题（接受/转给别人/拒绝、验收通过/退回、其他）",
+        tasks_answer,
     )
     p.add_argument("code", help="任务编号")
     p.add_argument(
         "option",
         help="选项 key：accept、decline、pass、reject、other 或问题给出的其他选项",
     )
-    p.add_argument("text", nargs="?", default="", help="补充说明（decline、reject、other 必填）")
+    p.add_argument("--to", metavar="执行人", help="转给别人（transfer）、改派（reassign）时交给谁")
+    p.add_argument(
+        "text", nargs="?", default="", help="补充说明（decline、reject、other、again 必填）"
+    )
     p.add_argument("--ask-id", help="问题 id（默认取任务当前的问题）")
     p.add_argument(
         "--pick",
@@ -1695,6 +1701,8 @@ async def tasks_answer(c: AdminClient, args: argparse.Namespace) -> int:
             raise CliError(f"选 {args.option} 要写一句说明")
         ask_id = ask["id"]
     body: dict[str, Any] = {"ask_id": ask_id, "option": args.option, "text": args.text}
+    if args.to:
+        body["assignee"] = await task_assignee(c, args.to)
     # 逐条答复（选项 items）：--pick q1=a、--note q1=备注，按条目 key。
     for flag, key in (("pick", "picks"), ("note", "notes")):
         pairs = {}

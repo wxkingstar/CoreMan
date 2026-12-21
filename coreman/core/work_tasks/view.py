@@ -122,13 +122,27 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "context_full": _ask_context_full(row) if ask.get("context") else "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
-        "options": ask["options"],
+        "options": service.options_of(row, ask),
+        # 选了要再选交给谁的选项。
+        "needs_assignee": sorted(service.NEEDS_ASSIGNEE),
+        "other_label": service.other_label(row, ask),
+        # 对方附的话；选「其他」写过、已经收到的话。
+        "said": ask.get("said") or "",
+        "noted": ask.get("noted") or "",
         "items": ask.get("items") or [],
         "other": bool(ask.get("other")),
         "needs_text": sorted(service.NEEDS_TEXT),
         "mine": viewer is not None and str(viewer.id) == ask.get("to_user_id"),
         "can_answer": viewer is not None and service.can_answer(row, viewer),
     }
+
+
+def _returned_to(row: WorkTask, names: dict[str, str]) -> dict[str, Any] | None:
+    waiting = row.waiting_on or {}
+    if row.assignee_bot_id or row.assignee_user_id or row.status != "waiting":
+        return None
+    raw = waiting.get("user_id")
+    return actor_out(None, uuid.UUID(raw), names) if raw else None
 
 
 def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -> dict[str, Any]:
@@ -146,6 +160,8 @@ def task_out(row: WorkTask, names: dict[str, str], viewer: User | None = None) -
         "requester": actor_out(row.requester_bot_id, row.requester_user_id, names),
         "principal": actor_out(None, row.principal_user_id, names),
         "assignee": actor_out(row.assignee_bot_id, row.assignee_user_id, names),
+        # 没人接、退回来了：在等谁安排（页面上不写「未指派」）。
+        "returned_to": _returned_to(row, names),
         "reviewer": actor_out(None, row.reviewer_user_id, names),
         "dispatcher": bot_out(row.dispatcher_bot_id, names),
         "review_required": row.review_required,
