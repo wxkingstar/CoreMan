@@ -973,8 +973,10 @@ async def _lead_to_release(
 
     `origin` 是调度员派出来的那件事：就是这件事本身，或安排它接着做的那件（见
     `aftercare.led_origin`），后者的调度员、群和负责人带到这件事上。
-    交不过去（调度员停用、代表人用不了它等）返回 False，由调用方停下等代表人。
+    交不过去（群解散了、调度员停用、代表人用不了它等）返回 False，由调用方停下等代表人。
     """
+    if not origin.chat_id:
+        return False
     lead = await session.get(Bot, origin.dispatcher_bot_id)
     if lead is None or not lead.enabled:
         return False
@@ -1235,8 +1237,7 @@ async def _settle_turn(
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
     if outcome == "done" and (prs := _delivered_prs(row, submitted, body)):
-        led = row.dispatcher_bot_id is not None and row.chat_id
-        origin = row if led else await aftercare.led_origin(session, row)
+        origin = row if row.dispatcher_bot_id else await aftercare.led_origin(session, row)
         if origin is None:
             if note := await _unmerged_note(prs):
                 result = service.clip(result, SUMMARY_LIMIT - len(note)) + note
@@ -1259,7 +1260,10 @@ async def _settle_turn(
                 chat_task_id,
                 now,
             ):
-                said = "交回的结果里有 PR，但没能转给调度员推到上线，请确认是否已上线、怎么处理"
+                said = (
+                    "结果里有 PR，但没能转给调度员推到上线："
+                    "已上线或不用上线就标完成，否则请安排合并发布"
+                )
                 _wait_on_principal(row, said)
                 row.summary = result
                 session.add(

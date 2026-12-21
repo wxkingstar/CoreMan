@@ -238,7 +238,12 @@ async def test_a_pr_that_cannot_reach_the_dispatcher_waits_for_the_principal(
 
     monkeypatch.setattr(work.execute, "start", no)
     await _ends(db_session, refused, staff[0], turn, f"{refused.code} 完成：测过了 {PR}")
-    for task in (disabled, refused):
+    # 原来的群解散了：找得到来源、但没有群可发卡，一样停下。
+    dissolved = await _planned(db_session, row, lead, staff[0])
+    row.chat_id = None
+    await db_session.commit()
+    await _ends(db_session, dissolved, staff[0], turn, f"{dissolved.code} 完成：测过了 {PR}")
+    for task in (disabled, refused, dissolved):
         assert task.status == "waiting" and task.closed_at is None
         assert task.waiting_on["kind"] == "human"
         assert task.waiting_on["user_id"] == str(task.principal_user_id)
