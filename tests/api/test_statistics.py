@@ -23,7 +23,7 @@ async def test_statistics_platform_wide_timezone_and_missing_counts(client, db_s
     for hour, owner, platform, count in rows:
         db_session.add(
             ChatLog(
-                bot_id=uuid.uuid4(),
+                bot_id=owner,
                 bot_key="bot",
                 platform=platform,
                 user_id=owner,
@@ -46,7 +46,7 @@ async def test_statistics_platform_wide_timezone_and_missing_counts(client, db_s
     assert data["total"]["input_tokens_measured"] == 2
     assert data["total"]["cost_usd"] is None and data["total"]["cost_usd_measured"] == 0
     assert [row["day"] for row in data["daily"]] == ["2026-09-01", "2026-09-02"]
-    assert len(data["by_bot"]) == 3
+    assert [(row["tokens"], row["messages"]) for row in data["by_bot"]] == [(10000, 1), (10, 2)]
     # 用户排行按 Token 合计倒序，消息更多的本人排在后面；有账号的用平台姓名和头像。
     assert [(row["name"], row["tokens"], row["messages"]) for row in data["by_user"]] == [
         ("other", 10000, 1),

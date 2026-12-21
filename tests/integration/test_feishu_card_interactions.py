@@ -461,6 +461,77 @@ async def test_streamed_card_row_is_greyed_out_through_cardkit(db_session, db_en
         assert mark.status == "sent"
 
 
+@pytest.mark.parametrize("continuation", [False, True])
+async def test_recommend_click_replaces_only_the_selected_box(db_session, db_engine, continuation):
+    api = FakeAPI()
+    intro = "\n\n".join(f"## 第 {i} 节\n\n" + "很长的说明。" * 800 for i in range(6))
+    answer = (
+        (intro + "\n\n" if continuation else "")
+        + '```card:recommend\n{"title":"合入 PR #373 并发正式环境","reason":"先发测试环境",'
+        '"action":"合入并上线","alternatives":["只合入"]}\n```\n\n'
+        '```card:recommend\n{"title":"生成报告"}\n```'
+    )
+    bot, row, factory, transport = await _answered(db_session, db_engine, api, answer)
+    async with factory() as session:
+        if continuation:
+            sent = await session.scalar(
+                select(OutboxItem).where(OutboxItem.kind == "send").order_by(OutboxItem.id.desc())
+            )
+            card, mid = sent.payload["card"], sent.payload["_feishu_message_id"]
+        else:
+            [card] = card_puts(api)
+            delivery = await session.get(FeishuDelivery, row.task_id)
+            mid, before = delivery.message_id, delivery.sequence
+    first, second = reply_values(card)
+    await _accepted_click(factory, bot, first, mid)
+    assert (await click(factory, bot, click_event(first, mid, event_id="again")))[0] == "duplicate"
+    await transport.round()
+    if continuation:
+        [patch] = [
+            b for m, p, b in api.calls if m == "PATCH" and p == f"/open-apis/im/v1/messages/{mid}"
+        ]
+        patched = json.loads(patch["content"])
+        assert reply_values(patched) == [second]
+        assert "只合入" in patch["content"]
+        [box] = [n for n in walk(patched) if n.get("element_id") == first["row"]]
+    else:
+        path = f"/open-apis/cardkit/v1/cards/card1/elements/{first['row']}"
+        [put] = [b for m, p, b in api.calls if m == "PUT" and p == path]
+        assert put["sequence"] > before
+        box = json.loads(put["element"])
+    assert box["element_id"] == first["row"]
+    assert box["background_style"] == "grey-50" and box["border_color"] == "grey-200"
+    assert not any(n.get("tag") == "button" or n.get("behaviors") for n in walk(box))
+    content = json.dumps(box, ensure_ascii=False)
+    assert "合入 PR #373 并发正式环境" in content and "先发测试环境" in content
+    assert "blue" not in content and "已提交：合入并上线" in content
+    assert f"<person id='{ASKER}'" in content
+
+
+async def test_rejected_recommend_box_still_disables_the_button(db_session, db_engine):
+    class RejectBox(FakeAPI):
+        async def call(self, method, path, **kwargs):
+            result = await super().call(method, path, **kwargs)
+            if method == "PUT" and "/elements/rec_" in path:
+                raise FeishuError(300301)
+            return result
+
+    api = RejectBox()
+    answer = '```card:recommend\n{"title":"合入 PR","action":"合入并上线"}\n```'
+    bot, row, factory, transport = await _answered(db_session, db_engine, api, answer)
+    [value] = reply_values(card_puts(api)[0])
+    async with factory() as session:
+        mid = (await session.get(FeishuDelivery, row.task_id)).message_id
+    await _accepted_click(factory, bot, value, mid)
+    await transport.round()
+    [put] = [b for m, p, b in api.calls if m == "PUT" and p.endswith(f"/elements/{value['row']}")]
+    [batch] = [b for _, p, b in api.calls if p.endswith("/batch_update")]
+    assert batch["sequence"] > put["sequence"]
+    disable = json.loads(batch["actions"])[0]["params"]
+    assert disable["element_id"] == value["buttons"][0]
+    assert disable["partial_element"]["disabled"] is True
+
+
 async def test_rejected_update_is_not_retried(db_session, db_engine):
     class RejectBatch(FakeAPI):
         async def call(self, method, path, **kwargs):

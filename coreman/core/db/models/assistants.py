@@ -436,6 +436,9 @@ class AssistantSettings(Base):
     # 下一个摘要时点（空表示还没算：下一次只算出来、不发）；上一次真的发出摘要的时刻。
     digest_next_at: Mapped[datetime | None] = _ts()
     digest_sent_at: Mapped[datetime | None] = _ts()
+    # 千人千面机器人菜单：已同步到飞书的菜单指纹（空表示未同步过），以及失败后下次重试时刻。
+    bot_menu_synced: Mapped[str | None] = mapped_column(Text)
+    bot_menu_retry_at: Mapped[datetime | None] = _ts()
     updated_at: Mapped[datetime] = _ts(server_default=text("now()"))
 
 

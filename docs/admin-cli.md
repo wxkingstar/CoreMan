@@ -352,7 +352,7 @@ coreman systems delete crm --yes
 
 `detach-mcp` 仅供平台管理员在所有 worker 升级后执行。先用 `systems delivery --mode mcp --json` 核对该系统所有显式授权记录（`source=grant`），逐人重复 `--bot-id`。用 `systems list --json` 的 `version` 和 `skills show <技能名> --json` 的 `revision` 校验版本。名单或版本变化、名单内存在写授权时整批拒绝。停用员工和他人的个人助理保留原授权。
 
-新登记的系统不开放给任何员工，环境默认为真实环境（`--environment production`），测试环境的系统登记时加 `--environment test`，标识惯例为 `<真实环境标识>_test`。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
+新登记的系统不开放给任何员工，默认使用线上环境（`--environment production`）。仿真环境用 `--environment sand`（标识惯例为 `<线上标识>_sand`），直接读写线上数据。测试环境用 `--environment test`（标识惯例为 `<线上标识>_test`）。`refresh` 与 `test` 以 `--as` 成员的身份签发业务令牌，这位成员需要在业务系统里有身份（邮箱前缀能唯一确定）。
 
 改为平台代理（`--delivery proxy`，新建时也一样）要求系统已填 OpenAPI 地址；已有系统从别的方式切过来时，操作目录当前不可用（`systems show` 里目录状态为 `error`）也会被拒绝，先让目录拉取成功再切。否则切过去之后 AI 员工只会被告知这个系统「无法调用」。改回 `env`、`mcp` 没有这些要求。
 
@@ -445,7 +445,7 @@ coreman runtimes link-revoke 3f2a
 
 `workspace-copies` 列出的旧副本：复制换机留下的由平台自动登记，换走 7 天后瘦身（只留 `.git`、被跟踪的文件和凭据文件）、30 天后整个删除；节点自己报上来的（阶段「待确认」）要先 `workspace-copy-confirm` 才开始计时。全平台开关 `coreman settings set workspace_copy_cleanup=off|on`，详见 [工作目录定期清理](features/workspace-cleanup.md)。
 
-`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；同一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（去掉最忙的一天）也不超过它一个 5 小时窗口的 90%，只是这一条会超的员工只在同一种 AI 里换、不换 AI，挪了也降不到线内就一个都不挪；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
+`rebalance` 重新分配运行时（AI 委员会与平台管理员）：主要看各账号 7 天窗口的剩余额度，按员工最近 7 天的 Token 用量估算到重置前还要用多少，依次往 Claude、Gemini（Antigravity）、GPT（Codex）、OpenCode 里装，每个账号计划用到 7 天 90% 为止（到这次重置前不超，排在它上面的员工按整周的用量加起来也不超），5 小时用量到预警线的账号不再接新员工；超载往外挪人时严格按底座优先级逐层挑（先同一种 AI，再 Antigravity、Codex），单人超过 90% 上限的大户优先同底座减压或高优先有计量底座承接，只有所有有计量 AI 都没有余量了才落到 OpenCode；同一个账号上的员工最近 7 天逐小时的用量叠起来，最忙的 5 小时（去掉最忙的一天）也不超过它一个 5 小时窗口的 90%，只是这一条会超的员工只在同一种 AI 里换、不换 AI，挪了也降不到线内就一个都不挪；尽量不动现有绑定。只是为了换到更优先的 AI 的员工，去处装完不超过 70%，用量不到全部员工合计 1% 的不挪，而且 `--apply` 默认不动它们，加 `--with-priority` 才一起换。固定了模型的员工（`coreman bots set <员工> --pin-model on`）只在提供它当前模型的同一种 AI 里挑。个人助理不参与。`--apply` 给要换的员工各排一个与管理台手动切换同样的作业，进度用 `coreman bots switch-job` 查看。
 
 ### 席位
 
@@ -459,6 +459,7 @@ coreman runtimes seat-login-complete node-1 claude bob --session <登录会话> 
 coreman runtimes seat-login-complete node-1 opencode bob --session <登录会话> --code-file -   # 从标准输入读 API Key
 coreman runtimes seat-activate node-1 claude bob --yes   # 整机切换：新对话都用这个席位，进行中的在原席位跑完
 coreman runtimes seat-remove node-1 claude bob --yes
+coreman runtimes refresh-login node-1 claude            # 重新检测当前席位，已登录时发一次模型请求并读取额度
 coreman runtimes seat-probe node-1 claude bob            # 用这个席位读一次额度（Claude 会发一次最小请求）
 ```
 
@@ -847,7 +848,7 @@ AI 委员会与平台管理员能用，与管理台「知识库」页一致，�
 ```bash
 coreman knowledge status                               # 设置、条目计数、最近几次运行、可承接的调度员
 coreman knowledge set [--bot 调度员] [--enable | --disable] [--hour 2] [--timezone Asia/Shanghai] \
-  [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--keywords 董事会,并购]
+  [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--review-only-me | --no-review-only-me] [--keywords 董事会,并购]
 coreman knowledge runs [--limit 20]
 coreman knowledge chats [--state scanning|skipped|manual]
 coreman knowledge exclude <群标识> [--platform feishu|wecom] --yes

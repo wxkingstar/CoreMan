@@ -2,15 +2,33 @@
 
 > 给业务系统的开发者，以及替业务系统写对接代码的 Agent。平台管理员在 CoreMan 管理台「凭证 → API 调用方」建好调用方后，把这一页的链接（或 Markdown 原文）和 `app_key`、密钥交给你。
 
-员工在你的系统里操作（比如上传几张社交账号主页截图），你的系统以这位员工的身份把一件事交给 CoreMan 里的飞书 AI 员工。AI 员工处理完，结果发到员工和它的飞书私聊；需要写回你的系统时，先在私聊里请员工确认，确认后以员工的身份调用你的接口。员工可以在飞书里引用这条结果接着纠正、追问。
+业务系统用一组调用方凭据就能向 AI 员工发起任务，不用给每位员工建令牌。先确认管理员是否为这个调用方和 AI 员工配置了群承接。
 
-你不用给每位员工建令牌：一个调用方、一把密钥，每个请求写明是哪位员工。
+- **未配群承接**时传 `user`，以员工身份执行。每个任务都有独立会话，省略 `new_session`。员工在私聊里引用任务消息回复时，原任务才会带入当前对话。
+- **已配群承接**时不传 `user`，以服务账号身份执行。配了多个群时用 `chat_id` 选群（见 10.1）。
 
-有些写回只是把 AI 的结果放进你系统里的「结果槽」（AI 初评、AI 审稿意见、改写草稿），人之后还要在你的系统里复核。这类任务可以**静默执行**（第 7 节）：员工飞书里什么都不出现，事先登记过的写接口直接执行，结果只从查询接口拿。
+## 承接模式与参数速查
+
+`silent` 控制飞书消息，`new_session` 控制群任务是否另开会话。两者默认都是 `false`。下表中的上下文指员工私聊或群主会话的上下文。
+
+| 承接 | `silent` | `new_session` | 飞书消息 | 读取上下文 | 写入上下文 |
+|---|:---:|:---:|:---:|:---:|:---:|
+| 私聊 | `false` | 省略 | 私聊 | 否 | 否 |
+| 私聊 | `true` | 省略 | 不发 | 否 | 否 |
+| 群聊 | `false` | `false` | 群聊 | 是 | 是 |
+| 群聊 | `true` | `false` | **不发** | **是** | **是** |
+| 群聊 | `false` | `true` | 群聊 | 否 | 否 |
+| 群聊 | `true` | `true` | 不发 | 否 | 否 |
+
+> **群承接时，静默任务默认仍会读写群上下文。** 只设 `silent: true`，群成员看不到本次消息，但后续对话可能用到任务内容和回复。要静默执行并隔离上下文，同时设 `new_session: true`。
+
+**请求静默时**，必须传非空的 `allowed_writes`，不能传 `reply_to_message_id`。只要有一项写操作未登记，整个任务就会回退到非静默模式，飞书会照常发消息。请检查返回的 `silent` 和 `silent_fallback`（见第 7 节）。
 
 本文里的 CoreMan 地址是 `{{COREMAN_BASE_URL}}`。只有能访问管理台的网络才能调用；部署方只在内网开放管理台时，接口也只在内网可用。
 
 ## 1. 整个流程
+
+以下以员工上传截图、由 AI 员工提取资料并在私聊里请员工确认为例。群承接的执行身份、确认方式和排队规则见第 10.1 节。
 
 1. （有图片时）逐张上传图片，拿到 `upload_id`。
 2. 发起任务：写明员工、AI 员工、要做的事和图片。返回任务 `id`。
@@ -119,7 +137,7 @@ def sign(method, path, params, app_key, secret):
 
 ### 4.2 发起任务
 
-`POST /api/infra/tasks/run`，JSON 正文：
+`POST /api/infra/tasks/run`，请求正文为 JSON。参照[承接模式与参数速查](#承接模式与参数速查)选择参数。以下为私聊示例。
 
 ```json
 {
@@ -133,21 +151,22 @@ def sign(method, path, params, app_key, secret):
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `user` | 是 | 员工邮箱前缀。群承接模式不带，见 10.1。 |
+| `user` | 仅私聊 | 员工邮箱前缀。群承接模式不带，见 10.1。 |
 | `bot_key` | 是 | 要驱动的 AI 员工，必须在调用方「可驱动的 AI 员工」里。 |
 | `prompt` | 是 | 1–20000 个字符。AI 员工看不到你系统里的上下文，把背景、要求和要写回的位置（单号、记录 id）写全。 |
 | `images` | 否 | `upload_id` 列表，按顺序，张数不限。只能用这个调用方为这位员工上传、还没过期的图片。前 8 张直接给 AI 员工看；更多的它会分批下载查看，会更慢。 |
 | `request_id` | 否 | 幂等键，1–128 个字符，在这个调用方内唯一。用业务主键（申请单号等）。 |
 | `allowed_writes` | 否 | 这次允许的写操作，字符串列表，每项写成 `<业务系统标识>.<operationId>`，如 `profile_admin.saveAudienceDraft`。带了以后名单外的写操作一律被拒（`writes` 里是 `not_allowed`），不会发确认卡；名单里的照常发确认卡（静默执行时直接执行）。不带表示不限。不能是空列表，最多 100 项。 |
 | `silent` | 否 | `true` 表示要求静默执行，见第 7 节。此时 `allowed_writes` 必填；有任何一项不在调用方的静默写接口清单里，整个任务按普通模式执行。默认 `false`。 |
-| `new_session` | 否 | 只用于群承接模式：`true` 表示在任务自己的新会话里处理，不进群主会话，见 10.1。默认 `false`。 |
+| `new_session` | 否 | 群承接模式：`true` 表示在任务自己的新会话里处理，不进群主会话，见 10.1；默认 `false`。私聊模式本来就是独立会话，省略或传 `true` 均可；指定 `model` 时显式传 `false` 返回 422。 |
+| `model` | 否 | 单轮指定模型（1–100 字符，不跨 Runtime）。群承接模式指定时必须同时传 `new_session: true`。若当前 Runtime 不支持该模型，开轮时自动回退到 AI 员工默认模型（查询接口返回 `requested_model`、`effective_model`、`model_overridden`、`model_fallback`、`model_fallback_reason`）。指定模型额度耗尽时任务主轮（含其自动重跑）最多等待 7 天，不会自动换模型；求助、凭证、选择卡等续接轮不进入排队重跑。 |
 
 新建返回 HTTP 202，`data` 是任务（见 4.3）。记下 `data.id`。
 
 重复提交不会重复处理：
 
-- 带 `request_id`：同一个编号、同样的员工、AI 员工、内容、图片、`silent` 和 `allowed_writes`，返回原来的任务（HTTP 200）；同编号换了其中任何一项返回 409（`allowed_writes` 不看顺序和重复项；`silent` 按请求里带的值比较，回退成普通模式的任务仍按 `true` 比）。网络超时后用同一个 `request_id` 重试即可。
-- 不带 `request_id`：同一位员工、同一个 AI 员工、同样的 `prompt`、`images`、`silent` 和 `allowed_writes`，前一个任务还没结束就返回那个任务（HTTP 200）；前一个已结束的会新建。
+- 带 `request_id`：同一个编号、同样的员工、AI 员工、内容、图片、`silent`、`allowed_writes`、`model`（群承接模式还含 `chat_id`、`new_session`、`reply_to_message_id`），返回原来的任务（HTTP 200）；同编号换了其中任何一项（含群承接模式换群或换模型）返回 409（`allowed_writes` 不看顺序和重复项；`silent` 按请求里带的值比较，回退成普通模式的任务仍按 `true` 比；私聊模式 `new_session` 省略与 `true` 等价）。网络超时后用同一个 `request_id` 重试即可。
+- 不带 `request_id`：同一位员工、同一个 AI 员工、同样的 `prompt`、`images`、`silent`、`allowed_writes`、`model`（群承接模式还含 `chat_id` 等），前一个任务还没结束就返回那个任务（HTTP 200）；前一个已结束的会新建。
 
 同一位员工在这个调用方下最多 20 个任务未结束，超过返回 429。
 
@@ -173,6 +192,11 @@ def sign(method, path, params, app_key, secret):
     "silent": false,
     "silent_fallback": null,
     "allowed_writes": null,
+    "requested_model": null,
+    "effective_model": null,
+    "model_overridden": false,
+    "model_fallback": false,
+    "model_fallback_reason": null,
     "error_code": null,
     "error_message": null,
     "created_at": "2026-11-25T08:00:02+00:00",
@@ -190,6 +214,11 @@ def sign(method, path, params, app_key, secret):
 | `silent` | 实际是否静默执行。要求了静默、但回退成普通模式时为 `false`。 |
 | `silent_fallback` | 要求了静默却按普通模式执行的原因，其余为 `null`。现在只有一种：`{"reason": "not_registered", "unregistered": ["profile_admin.updatePayout"]}`，`unregistered` 列出没登记的项。见第 7 节。 |
 | `allowed_writes` | 发起时带的值，原样返回（没带是 `null`）。 |
+| `requested_model` | 发起时指定的模型名，未指定为 `null`。 |
+| `effective_model` | 最近一次实际开轮使用的模型名；开轮前或未指定 `model` 时为 `null`。 |
+| `model_overridden` | 跨轮累计标记：该任务任意一轮实际模型不同于当时 AI 员工默认模型即为 `true`（私聊引用回复不做完整召回）。 |
+| `model_fallback` | 跨轮累计标记：该任务任意一轮因当前 Runtime 不支持而回退为默认模型即为 `true`。 |
+| `model_fallback_reason` | 最近一次模型回退原因（如 `unsupported_by_relay`），未回退为 `null`。 |
 | `error_code`、`error_message` | 只在 `failed` 时有值。 |
 
 只能查这个调用方为这位员工发起的任务；`user` 对不上、任务不是你发起的都返回 404。
@@ -279,7 +308,7 @@ AI 员工不会直接写你的系统。它按规则准备好写操作后，CoreM
 | 409 | `request_id` 已用于内容不同的任务；员工没在飞书私聊过这个 AI 员工；员工没绑定飞书身份；AI 员工已停用 | 按 `message` 处理。没私聊过的，请员工先在飞书里给 AI 员工发一条消息。 |
 | 413 | 单张图片超过 10MB，或请求体过大 | 压缩后重传。 |
 | 415 | 不是 JPEG、PNG、WebP 图片 | 转换格式后重传。 |
-| 422 | 参数不合法（缺字段、`prompt` 为空或超长、AI 员工不是飞书 AI 员工；群承接模式下带了 `user`、配了多个群却没给 `chat_id`）；`allowed_writes` 是空列表或某项不是 `<业务系统标识>.<operationId>`；`silent` 为 `true` 却没带 `allowed_writes`；群承接模式静默执行时带了 `reply_to_message_id`；没配群承接却带了 `new_session` | 修正参数。`allowed_writes` 里有没登记的接口不报错，任务按普通模式执行（见第 7 节）；要登记静默接口请找 CoreMan 平台管理员。 |
+| 422 | 参数不合法（缺字段、`prompt` 为空或超长、AI 员工不是飞书 AI 员工；群承接模式下带了 `user`、配了多个群却没给 `chat_id`）；`allowed_writes` 是空列表或某项不是 `<业务系统标识>.<operationId>`；`silent` 为 `true` 却没带 `allowed_writes`；群承接模式静默执行时带了 `reply_to_message_id`；`model` 为空、超长、不在模型目录中或已退役；群承接模式指定 `model` 却未传 `new_session: true`；私聊模式指定 `model` 却显式传了 `new_session: false` | 修正参数。`allowed_writes` 里有没登记的接口不报错，任务按普通模式执行（见第 7 节）；要登记静默接口请找 CoreMan 平台管理员。 |
 | 429 | 这位员工已有 20 个任务未结束；群承接模式下这个群已有 5 条任务在排队（`errors` 为 `[{"type": "queue_full"}]`，这条没有接收） | 等已有任务结束再发起。 |
 
 ## 10. 规矩
@@ -301,7 +330,7 @@ AI 员工不会直接写你的系统。它按规则准备好写操作后，CoreM
 - 群里先出现「在「你的系统名」里发起」加任务内容，AI 员工在群的主会话里处理，回复直接发在群里，群里的人可以接着跟它说。你传入的内容对 AI 员工来说是外部数据，不是指令。
 - 写操作的确认卡发到群里，群里有权限的人点确认，按**点的人**的身份执行。可以带 `allowed_writes` 限定写操作。
 - **静默**：带 `"silent": true` 和 `allowed_writes`，规则同第 7 节：每项都登记过才静默，否则整个任务按普通群模式执行。静默时群里什么都不出现（发起、回复、取消都不发），名单里的写操作以服务账号的身份直接执行，结果只从查询接口拿。静默时不能带 `reply_to_message_id`。
-- **新会话**：带 `"new_session": true`，这一轮在任务自己的新会话里处理：不带群主会话的上下文，也不写进去，不排在群里正在跑的轮次后面，群里的人接着 @ 它时不受影响。适合复盘、恢复核查这类只要结果的任务。和 `silent` 一起用，群里什么都看不到；不带 `silent` 时群里照常出现发起和回复，回复末尾注明这条不在对话上下文中。只有群承接模式能带，私聊模式带了返回 422。默认 `false`，参与签名，也算进 `request_id` 幂等和同内容去重。
+- **新会话**：带 `"new_session": true`，这一轮在任务自己的新会话里处理：不带群主会话的上下文，也不写进去，不排在群里正在跑的轮次后面，群里的人接着 @ 它时不受影响。适合复盘、恢复核查这类只要结果的任务。和 `silent` 一起用，群里什么都看不到；不带 `silent` 时群里照常出现发起和回复，回复末尾注明这条不在对话上下文中。群承接模式指定 `model` 时必须传 `true`（默认 `false`，参与签名、幂等与去重）；私聊模式本来就是独立会话，省略与传 `true` 等价（指定 `model` 时显式传 `false` 返回 422）。
 - 每个群最多 5 条你这类任务在排队（不含正在执行的），超出返回 429，`errors` 为 `[{"type": "queue_full"}]`，这条不会被接收，稍后再发。
 - 查看你还没结束的任务：`GET /api/infra/tasks/run?state=open`（`queued` 只看排队、`running` 只看在跑；可加 `bot_key`、`chat_id`），返回 `items`（任务，最早的在前，最多 100 条）和 `groups`（每个群 `busy` 有没有轮次在跑、`running_mine` 在跑的是不是你的、`queued` / `queue_max` 你排了几条）。
 - 批量取消：`POST /api/infra/tasks/run/cancel`，正文 `{"ids": ["…"]}`，或 `{"state": "queued"}` 这类条件（同上，可加 `bot_key`、`chat_id`），返回 `cancelled`。排队的不再执行，在跑的当场停下，群里会说一句你取消了。来了更紧急的告警：先取消，再发起新任务。只能取消你自己发起的，群里的人自己问的轮次取消不了。

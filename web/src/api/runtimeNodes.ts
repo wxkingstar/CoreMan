@@ -18,11 +18,13 @@ export interface Capability {
   installed: boolean; version: string; login: 'ready' | 'required' | 'unknown'
   health: string; detail: string; models: string[]
   /** 节点支持多席位切换；旧版 Daemon 缺省。 */
+  login_refresh_v1?: boolean
   seat_switch_v1?: boolean; seats?: SeatState[]
   /** 节点能按席位读额度（席位弹框的「刷新额度」）；旧版 Daemon 缺省。 */
   seat_quota_probe_v1?: boolean
   /** Claude 席位能用长期令牌（setup-token）登录；旧版 Daemon 缺省。 */
   claude_setup_token_v1?: boolean
+  claude_token_import_v1?: boolean
   /** Claude 驱动能让带后台任务的进程长驻、由平台看着做完；旧版 Daemon 缺省。 */
   claude_background_sessions_v1?: boolean
 }
@@ -147,6 +149,8 @@ export const runtimeRebalance = {
 }
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {
+  refreshLogin: (node: string, provider: string) =>
+    call<null>(http.post(`${base}/${node}/${provider}/refresh-login`, {}, { timeout: 180000 })),
   list: () => call<RuntimeNode[]>(http.get(base)),
   /** team_id 传 null 表示改为公共池；不传表示不改团队。 */
   patch: (id: string, body: { name?: string; workspace_root?: string; team_id?: string | null; visibility?: Visibility; is_active?: boolean; draining?: boolean }) => call<null>(http.patch(`${base}/${id}`, body)),
@@ -162,7 +166,7 @@ export const runtimeSeats = {
     call<{ seat_id: string; seats: SeatState[] }>(http.post(seatBase(node, provider), { label }, { timeout: 150000 })),
   startLogin: (node: string, provider: string, seat: string, method: 'oauth' | 'token' = 'oauth') =>
     call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`, { method }, { timeout: 150000 })),
-  completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string }) =>
+  completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string } | { method: 'import_token'; token: string }) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body, { timeout: 150000 })),
   activate: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),

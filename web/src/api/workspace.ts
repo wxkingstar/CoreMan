@@ -26,7 +26,7 @@ export const workspace = {
   gitDiff: (id: string, path: string) => call<GitDiff>(http.get(`${base(id)}/git/diff`, { params: { path } })),
   archives: (id: string) => call<{ items: WorkspaceArchive[] }>(http.get(`${base(id)}/archives`)),
   usage: (id: string) => call<BotWorkspaceUsage>(http.get(`${base(id)}/usage`)),
-  preview: (id: string, relay_server_id: string, target_directory: string) => call<SwitchPreview>(http.post(`${base(id)}/switch-preview`, { relay_server_id, target_directory })),
+  preview: (id: string, relay_server_id: string, target_directory: string, signal?: AbortSignal) => call<SwitchPreview>(http.post(`${base(id)}/switch-preview`, { relay_server_id, target_directory }, { signal })),
 }
 /** 全部员工的占用与换走之后留在节点上的旧副本（平台管理员）。 */
 export const workspaceFleet = {

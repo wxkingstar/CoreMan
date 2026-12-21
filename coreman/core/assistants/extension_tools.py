@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -13,7 +14,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import eligibility, extensions, web_access
 from coreman.core.assistants.approvals import catalog, proxied, tower
-from coreman.core.assistants.kinds import COLD_START_KIND, SUBTASK_KIND
+from coreman.core.assistants.kinds import APPROVAL_RESULT_KIND, COLD_START_KIND, SUBTASK_KIND
+from coreman.core.auth import private_mcp_turn
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
 from coreman.core.crypto import Cipher
@@ -24,6 +26,7 @@ from coreman.core.db.models import (
     Bot,
     BusinessSystem,
     Skill,
+    Task,
     User,
 )
 from coreman.core.feishu_personal.policy import Scope
@@ -320,6 +323,33 @@ async def dispatch(
         selected = (await systems(session, scope, live)).get(rid)
         if selected is None:
             return INVALID
+        from coreman.core.feishu_personal.browser_files import BROWSER_TOOLS, private_system
+
+        private_browser = (
+            private_mcp_turn.files_enabled()
+            and tool in BROWSER_TOOLS
+            and await private_system(session, scope.bot.id, selected)
+        )
+        if (
+            private_browser
+            and scope.task.kind != APPROVAL_RESULT_KIND
+            and not private_mcp_turn.file_origin(scope)
+        ):
+            return {
+                "error": "private_origin_required",
+                "hint": "请本人在飞书私聊中发起浏览器操作，单人群和后台任务不支持。",
+            }
+        if (
+            scope.task.kind == APPROVAL_RESULT_KIND
+            and private_browser
+            and tool in {"browser_open", "browser_run", "browser_close"}
+            and (
+                not private_mcp_turn.file_origin(scope)
+                or tool == "browser_open"
+                or arguments.get("session_id") != scope.approved_browser_session
+            )
+        ):
+            return {"error": "session_mismatch"}
         try:
             listing, subject = await discover(session, scope, selected, issuance)
             rule = personal_rule(mcp_client.tool_definition(listing, tool))
@@ -472,6 +502,8 @@ async def invoke(
     rule: dict[str, Any],
     arguments: dict[str, Any],
     issuance: Issuance,
+    *,
+    origin_event_id: int | None = None,
 ) -> dict[str, Any]:
     tool = rule["name"]
     if isinstance(release, AssistantRelease):
@@ -494,6 +526,38 @@ async def invoke(
     user = await session.get(User, user_id)
     if not user or user.status != "active" or not release.mcp_url:
         return INVALID
-    token, _ = await owner_token(session, release, user, bot_id, task_id, issuance)
+    token, subject = await owner_token(session, release, user, bot_id, task_id, issuance)
+    # Keep ordinary browser tools on this existing schema/approval path. The approval
+    # executor has its own task ID, so recover the speaker from the stored source event.
+    if (
+        private_mcp_turn.files_enabled()
+        and release.token_provider != "builtin"
+        and release.mcp_url.startswith("https://")
+    ):
+        from coreman.core.feishu_personal import browser_files, policy
+
+        if tool in browser_files.BROWSER_TOOLS and await browser_files.private_system(
+            session, bot_id, release
+        ):
+            query = select(Task).where(Task.bot_id == bot_id)
+            if origin_event_id is not None:
+                query = query.where(
+                    Task.kind == "chat", Task.inbound_event_id == origin_event_id
+                ).order_by(Task.id)
+            else:
+                query = query.where(Task.id == task_id)
+            original = await session.scalar(query.limit(1))
+            if not original or original.status not in ("claimed", "running", "succeeded"):
+                return {"error": "private_origin_required"}
+            try:
+                scope = await policy.verified_origin_scope(session, original, str(user_id))
+                if scope.bot.kind != "assistant":
+                    return {"error": "private_origin_required"}
+                token = private_mcp_turn.file_proof(
+                    scope, subject, token, int(time.time()) + service.FETCH_TOKEN_TTL
+                )
+            except ValueError:
+                return {"error": "private_origin_required"}
+            await session.commit()
     result = await mcp_client.call_tool(release.mcp_url, token, tool, arguments, approved=rule)
     return {"ok": result.ok, "text": result.text, "data": result.data}

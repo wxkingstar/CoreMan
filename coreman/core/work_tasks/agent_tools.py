@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import allowed_to_use, feishu_user_id
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bus import outbox
+from coreman.core.chat import dispatch
 from coreman.core.chat.collaboration_setup import credentials
 from coreman.core.chat.dispatch import DISCUSSION, is_lead
 from coreman.core.crypto import Cipher
@@ -26,6 +27,7 @@ from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
     Task,
+    TaskStream,
     User,
     WorkTask,
     WorkTaskAttachment,
@@ -52,6 +54,8 @@ from coreman.core.work_tasks import (
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
     CANDIDATES_MAX,
+    CHOICE_LABEL_MAX,
+    CHOICES_MAX,
     FORWARD,
     ITEM_OPTIONS_MAX,
     ITEMS_MAX,
@@ -189,7 +193,9 @@ Ending a turn: do exactly one of these.
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
   otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
   requester picks one. Look people up with find_assignees and a query; never guess an id. When
-  that person replies or marks it handled, you get another turn with what they said.
+  what you need is a decision between options (release or not, plan A or B), give them as
+  choices so the card shows one button per option instead of "处理好了". When that person
+  replies, picks an option or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
 - Waiting: wait_for, then end the turn.
 
@@ -376,10 +382,16 @@ DESCRIPTIONS = {
         "（如「他发了 11 月的收款明细」）。没解决就不要用，那件事继续等他。"
     ),
     "propose_plan": (
-        "讨论汇总那一轮用：群里讨论得出要做的事时，请需求负责人确认。summary 写讨论结论"
-        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。卡片发给需求负责人"
-        "（没有时发给技术负责人）；"
-        "确认前又有讨论，再调一次更新成最新结论（同一件确认事项，旧卡作废，他只看得到最新的）。"
+        "讨论汇总那一轮用：群里讨论得出要做的事时用。summary 写讨论结论"
+        "（谁提的、定了什么），plan 写打算怎么做（派谁做什么、在哪个环境）。"
+        "群里有人新报了问题：reporter 写报告人的 id（这批讨论里说话的人），确认卡发给他，"
+        "不发给需求负责人；不同的人报的问题各调一次、各写各的 reporter。"
+        "只读排查、只读定位（只查不改：查日志、查数据、看代码、看配置）："
+        "readonly=true 并写 reporter，"
+        "不出确认卡，平台以报告人的身份直接交回你去查，查清后结论回群 @ 他；"
+        "要改数据、改配置、发布的不能用 readonly，照常出卡。"
+        "没写 reporter 时卡片发给需求负责人（没有时发给技术负责人）。"
+        "确认前又有讨论，再调一次更新成最新结论（同一个人的确认事项，旧卡作废，他只看得到最新的）。"
         "他确认后平台以他的身份交回你推进。"
     ),
     "add_to_group": (
@@ -439,6 +451,9 @@ DESCRIPTIONS = {
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
         f"不清楚时不填，candidate_ids 给最多 {CANDIDATES_MAX} 位可能的人，由需求方指定。"
         "人的 id 用 find_assignees 带 query 查，不要猜。"
+        f"要人做决定（发不发布、选哪个方案）时用 choices 给 2–{CHOICES_MAX} 个选项"
+        f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「发布」「先不发」），卡上就是这几个按钮，"
+        "不出「处理好了」；要人动手处理的不给 choices。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
         "不算卡住：这一轮里等得到就等，等不到用 wait_for_approval 登记后结束这一轮，"
@@ -645,7 +660,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     },
     "propose_plan": {
         "type": "object",
-        "properties": {"summary": _STR, "plan": _STR},
+        "properties": {
+            "summary": _STR,
+            "plan": _STR,
+            "reporter": _STR,
+            "readonly": {"type": "boolean"},
+        },
         "required": ["summary", "plan"],
         "additionalProperties": False,
     },
@@ -709,6 +729,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "detail": _STR,
             "handler_id": _STR,
             "candidate_ids": {"type": "array", "items": _STR, "maxItems": CANDIDATES_MAX},
+            "choices": {"type": "array", "items": _STR, "minItems": 2, "maxItems": CHOICES_MAX},
         },
         "required": ["reason"],
         "additionalProperties": False,
@@ -1146,7 +1167,8 @@ async def ask_human(
             + ("（合并卡和批准发布不算）" if lead else "")
             + "，不能再问了。不要停下："
             "能自己判断的按你的判断推进，用 update_task 的 human_text 写清你定了什么、为什么；"
-            "确实只能人定的，用 report_stuck 写明要谁定什么，会交到他手上，他回复后交回你；"
+            "确实只能人定的，用 report_stuck 写明要谁定什么、用 choices 给出选项，"
+            "会交到他手上，他回复后交回你；"
             "已经做完的照常交付，没定的事写进交付说明。"
             + (
                 "合并 PR 用带 pr_url、preview_url 的合并卡问，"
@@ -1657,6 +1679,12 @@ async def report_stuck(
         person = await _person(session, value, "candidate_ids")
         if person.id not in {p.id for p in people}:
             people.append(person)
+    raw = args.get("choices")
+    choices = [" ".join(str(c).split()) for c in raw] if isinstance(raw, list) else []
+    if choices and not 2 <= len(choices) <= CHOICES_MAX:
+        raise Invalid(f"choices 要 2–{CHOICES_MAX} 个选项")
+    if any(not c or len(c) > CHOICE_LABEL_MAX for c in choices) or len(set(choices)) < len(choices):
+        raise Invalid(f"choices 每项不能为空、不能重复，最多 {CHOICE_LABEL_MAX} 字")
     # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。
     add_event(
         session,
@@ -1670,6 +1698,7 @@ async def report_stuck(
             "detail": detail,
             "handler": str(handler.id) if handler else None,
             "candidates": [str(p.id) for p in people],
+            "choices": choices,
         },
         chat_task_id=chat_task_id,
     )
@@ -1800,30 +1829,118 @@ async def resolve_task(
     return out
 
 
-async def propose_plan(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
-) -> dict[str, Any]:
-    """讨论有了要做的事：请需求负责人确认。已有没确认的就原地换成最新结论（旧卡作废）。
+async def _reporter(session: AsyncSession, args: dict[str, Any], speakers: set[str]) -> User | None:
+    """propose_plan 的 reporter：报这个问题的人，只认这批讨论里说过话的人。"""
+    raw = str(args.get("reporter") or "").strip()
+    if not raw:
+        return None
+    if raw not in speakers:
+        raise Invalid("reporter 要写这批讨论里说话的人的 id（报这个问题的人）")
+    person = await session.get(User, _uuid(raw, "reporter"))
+    if person is None or person.status != "active":
+        raise Invalid("reporter 不存在或已停用")
+    return person
 
-    合并之前归驱动这件事的人：确认人是需求负责人，没有或已停用时是技术负责人。
+
+async def _readonly(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    reporter: User,
+    summary: str,
+    plan: str,
+    chat_task_id: int,
+) -> dict[str, Any]:
+    """只读排查、只读定位：不出确认卡，以报告人的身份直接交回调度员去查，结论回群 @ 他。
+
+    T-424：群里不同的人报问题，先只读定位也要需求负责人点确认，业务方被拉进不必要的确认。
+    改数据、改配置、发布这类写操作仍要确认（由交回的那一轮用 ask_human 问报告人）。
+    """
+    turn = await session.get(Task, chat_task_id)
+    pid = await feishu_user_id(session, reporter.id)
+    if turn is None or turn.inbound_event_id is None or not pid:
+        raise Invalid("找不到他在群里的这条消息或他的飞书身份：去掉 readonly，改用确认卡")
+    if not await allowed_to_use(session, me, reporter.id):
+        # 以他的身份交回的那一轮开轮时会被拦下（见 worker.chat.work.resolve）。
+        raise Invalid(f"{name_of(reporter)}不在你的可用名单里：去掉 readonly，改用确认卡")
+    who = name_of(reporter)
+    note = (
+        f"{who}在群里报的问题，只读排查，不出确认卡，以{who}的身份做：\n"
+        f"讨论结论：{summary}\n打算怎么做：{plan}\n"
+        "只查、只读定位：不改数据、不改配置、不发布。查清后用 update_task 写结论，"
+        f"notify_user_id 填{who}（{reporter.id}），在群里 @ 他。"
+        f"查完要改数据、改配置或发布的，用 ask_human 问{who}确认后再做。"
+    )
+    add_event(
+        session,
+        row,
+        kind="readonly",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=clip(f"{who}报的问题先只读排查，不用确认：{summary}", 200),
+        detail={"reporter": str(reporter.id), "summary": summary, "plan": plan},
+    )
+    await dispatch.hand_off(
+        session,
+        row,
+        event_id=turn.inbound_event_id,
+        requester_pid=pid,
+        note=note,
+        dedupe=f"readonly:{chat_task_id}:{reporter.id}",
+        act_as=(str(reporter.id), who),
+        readonly=True,
+    )
+    # 和交接一起提交：由接手排查的下一轮回复，普通讨论仍发终稿。
+    stream = await session.get(TaskStream, chat_task_id)
+    if stream is not None and stream.reply_context.get("_observe"):
+        stream.reply_context = {**stream.reply_context, "_silent": True}
+    return {
+        "handed": True,
+        "next": f"结束这一轮；平台以{who}的身份交回你只读排查，不用谁确认",
+    }
+
+
+async def propose_plan(
+    session: AsyncSession,
+    row: WorkTask,
+    me: Bot,
+    args: dict[str, Any],
+    base_url: str,
+    *,
+    speakers: set[str] | None = None,
+    chat_task_id: int = 0,
+) -> dict[str, Any]:
+    """讨论有了要做的事：请人确认。已有没确认的就原地换成最新结论（旧卡作废）。
+
+    确认人：写了 reporter（这批讨论里报这个问题的人）就问他；没写时是需求负责人，
+    没有或已停用时是技术负责人。readonly（只读排查）不出卡，以报告人的身份直接交回调度员。
     """
     if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
         raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
-    owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
-    tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
+    reporter = await _reporter(session, args, speakers or set())
+    summary = _long(args, "summary", "讨论结论")
+    plan = _long(args, "plan", "打算怎么做")
+    if args.get("readonly") is True:
+        if reporter is None:
+            raise Invalid("只读排查要写 reporter（报这个问题的人），结论回群时 @ 他")
+        return await _readonly(session, row, me, reporter, summary, plan, chat_task_id)
+    tech = reporter
+    if tech is None:
+        owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
+        tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
     if tech is None or tech.status != "active":
         tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
     if tech is None or tech.status != "active":
         raise WorkTaskError(409, "需求负责人和技术负责人都不存在或已停用：先在群里核实负责人")
-    summary = _long(args, "summary", "讨论结论")
-    plan = _long(args, "plan", "打算怎么做")
     context = f"讨论结论：{summary}\n打算怎么做：{plan}"
+    # 同一个人的确认事项原地更新；不同的人报的问题各问各的，不互相顶掉。
     child = await session.scalar(
         select(WorkTask)
         .where(
             WorkTask.parent_id == row.id,
             WorkTask.status.in_(WORK_TASK_OPEN),
             WorkTask.ask["plan"].astext == "true",
+            WorkTask.ask["to_user_id"].astext == str(tech.id),
         )
         .with_for_update()
         .limit(1)
@@ -1848,7 +1965,9 @@ async def propose_plan(
         to_user_id=tech.id,
         question=PLAN_QUESTION,
         options=[dict(PLAN_APPROVE)],
-        why="群里的讨论有了结论，要你确认再推进",
+        why="你报的问题有了做法，要你确认再推进"
+        if reporter is not None
+        else "群里的讨论有了结论，要你确认再推进",
     )
     # 只有最新一版的卡能点：卡片上的 ask id 变了，点旧卡会被拒绝（见 service.answer）。
     child.ask = {
@@ -2044,7 +2163,15 @@ async def invoke(
                 if str(child.assignee_user_id) not in speakers:
                     raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
             if name == "propose_plan":
-                proposed = await propose_plan(session, row, me, args, base_url)
+                proposed = await propose_plan(
+                    session,
+                    row,
+                    me,
+                    args,
+                    base_url,
+                    speakers={str(x) for x in payload.get("work_speakers") or []},
+                    chat_task_id=chat_task_id,
+                )
                 await progress.refresh(session, row, base_url=base_url)
                 return proposed
             if name == "list_attachments":

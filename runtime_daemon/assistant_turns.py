@@ -251,6 +251,7 @@ class AssistantTurns:
         self.skill_run = False
         self.code = "not_tested"
         self.active: set[str] = set()
+        self.file_turns: dict[str, tuple[str, Path, Path]] = {}
         # 在跑的轮次各自的工作目录（主机上的真实路径）：删目录前核对没有轮次正在用它。
         self.workdirs: dict[str, Path] = {}
         # 轮次准入（登记工作目录并核对它还在原处）与删工作目录（核对 in_use 并改名进回收站）互斥：
@@ -637,7 +638,11 @@ class AssistantTurns:
             process = self._launch(layout, plan, credential, credential_file)
             await self._wait_ready(layout, process)
             gate = DoneGate()
-            await self._stream(layout, plan, frames, gate)
+            self.file_turns[plan.transfer] = (provider, plan.workdir, layout.host("tmp"))
+            try:
+                await self._stream(layout, plan, frames, gate)
+            finally:
+                self.file_turns.pop(plan.transfer, None)
             await self._stop(process)
             self._drop_secrets(layout)
             settled = await self._settle(layout.root, provider, plan.transfer, plan.session_id)

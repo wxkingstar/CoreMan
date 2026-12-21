@@ -308,6 +308,13 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
               :label="t('common.name')"
             /><el-table-column
               min-width="140"
+              :label="t('statistics.tokens')"
+            >
+              <template #default="{ row }">
+                <strong class="tokens">{{ number(row.tokens) }}</strong>
+              </template>
+            </el-table-column><el-table-column
+              min-width="140"
               prop="messages"
               :label="t('statistics.messages')"
             /><el-table-column

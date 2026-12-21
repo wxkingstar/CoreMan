@@ -55,7 +55,21 @@ SHORT_COOLDOWN = timedelta(minutes=1)
 LONG_COOLDOWN = timedelta(hours=1)
 REPEAT_WINDOW = timedelta(minutes=15)
 TOOLS_CACHE_SECONDS = 600
-RATE_LIMIT_TEXT = re.compile(r"rate.?limit|too many requests|quota|exceeded", re.I)
+# 冷却会影响整个账号。只匹配明确的限流或用量耗尽提示，不能凭 exceeded 单词判断。
+USAGE_LIMIT = r"(?:quota|rate ?limit|(?:tool call|request|usage) limit)"
+RATE_LIMIT_TEXT = re.compile(
+    r"\b(?:too many requests|rate ?limited|ratelimitexceeded)\b"
+    r"|^(?:api )?rate ?limit[.!]?$"
+    rf"|\b{USAGE_LIMIT} (?:has been |is )?(?:exceeded|reached|exhausted|used up)\b"
+    rf"|\b(?:exceeded|reached|exhausted|hit) (?:your |the )?"
+    rf"(?:daily |monthly |per minute )?(?:figma )?(?:mcp |api )?{USAGE_LIMIT}\b"
+)
+# 只提取固定诊断词，避免把上游回显的参数和凭据带入日志。
+LIMIT_HINTS = re.compile(
+    r"\b(?:daily|monthly|per minute|per day|per month|quota|too many requests|"
+    r"rate limit|execution time|timeout|size limit|token limit|plan|seat|exceeded)\b",
+    re.I,
+)
 ERROR_MAX = 500
 
 # 测试替换成 httpx.MockTransport。
@@ -393,8 +407,12 @@ _tools: dict[uuid.UUID, tuple[float, dict[str, Any]]] = {}
 
 
 class _Limited(Exception):
-    def __init__(self, retry_after: float | None) -> None:
-        self.retry_after = retry_after
+    def __init__(self, method: str, response: httpx.Response, signal: str, text: str) -> None:
+        self.method = method
+        self.status = response.status_code
+        self.signal = signal
+        self.hints = list(dict.fromkeys(LIMIT_HINTS.findall(text[:4096].lower())))
+        self.retry_after = _retry_after(response)
 
 
 class _Unauthorized(Exception):
@@ -451,7 +469,9 @@ async def _post(
     if response.status_code == 401:
         raise _Unauthorized()
     if response.status_code == 429:
-        raise _Limited(_retry_after(response))
+        raise _Limited(
+            body["method"], response, "http_429", response.content[:4096].decode(errors="replace")
+        )
     return response
 
 
@@ -527,7 +547,11 @@ async def _request(
             continue
         if response.status_code >= 400:
             raise PoolError(f"MCP 服务出错（HTTP {response.status_code}）")
-        return _reply(response, body["id"])
+        reply = _reply(response, body["id"])
+        result = reply.get("result")
+        if body["method"] == "tools/call" and isinstance(result, dict):
+            _check_limit(response, result)
+        return reply
     raise PoolError("MCP 服务会话失效")
 
 
@@ -566,20 +590,48 @@ async def _note_used(session: AsyncSession, account_id: uuid.UUID) -> None:
 
 
 async def _note_limited(
-    session: AsyncSession, account_id: uuid.UUID, retry_after: float | None
+    session: AsyncSession, account_id: uuid.UUID, limit: _Limited, skill: str, tool: str | None
 ) -> None:
-    account = await session.get(SkillMcpAccount, account_id, with_for_update=True)
+    account = await session.get(
+        SkillMcpAccount, account_id, with_for_update=True, populate_existing=True
+    )
     if account is not None:
         now = utcnow()
-        if retry_after is not None:
-            pause = timedelta(seconds=min(retry_after, 86400))
+        if limit.status == 429 and limit.retry_after is not None:
+            policy = "retry_after"
+            pause = timedelta(seconds=min(limit.retry_after, 86400))
         elif account.cooldown_until is not None and now - account.cooldown_until < REPEAT_WINDOW:
+            policy = "repeat"
             pause = LONG_COOLDOWN
         else:
+            policy = "default"
             pause = SHORT_COOLDOWN
         account.cooldown_until = now + pause
-        account.last_error = "被限流或额度用完"
-    await session.commit()
+        if not account.last_limited_at or account.last_limited_at.date() != now.date():
+            account.limited_count = 0
+        account.limited_count += 1
+        account.last_limited_at = now
+        seconds = pause.total_seconds()
+        source = "HTTP 429" if limit.status == 429 else f"MCP 错误匹配 {limit.signal}"
+        target = tool if tool and limit.method == "tools/call" else limit.method
+        account.last_error = f"{target} · {source} · 冷却 {seconds:g} 秒"[:ERROR_MAX]
+        await session.commit()
+        log.warning(
+            "skill_mcp_pool_limited",
+            skill=skill,
+            account_id=str(account_id),
+            tool=tool,
+            method=limit.method,
+            http_status=limit.status,
+            signal=limit.signal,
+            error_hints=limit.hints,
+            retry_after_seconds=limit.retry_after,
+            cooldown_policy=policy,
+            cooldown_seconds=seconds,
+            cooldown_until=(now + pause).isoformat(),
+        )
+    else:
+        await session.commit()
 
 
 async def _note_error(session: AsyncSession, account_id: uuid.UUID, reason: str) -> None:
@@ -589,15 +641,25 @@ async def _note_error(session: AsyncSession, account_id: uuid.UUID, reason: str)
     await session.commit()
 
 
-def _limited_result(result: dict[str, Any]) -> bool:
+def _check_limit(response: httpx.Response, result: dict[str, Any]) -> None:
     if not result.get("isError"):
-        return False
+        return
     text = " ".join(
         str(item.get("text") or "")
         for item in result.get("content") or []
         if isinstance(item, dict)
     )
-    return bool(RATE_LIMIT_TEXT.search(text))
+    normalized = re.sub(r"[\s_-]+", " ", text.strip().lower())
+    match = RATE_LIMIT_TEXT.search(normalized)
+    if match:
+        phrase = match.group()
+        if phrase == "too many requests":
+            signal = phrase
+        elif "rate" in phrase:
+            signal = "rate limit"
+        else:
+            signal = "quota"
+        raise _Limited("tools/call", response, signal, text)
 
 
 def _exhausted(name: str) -> dict[str, Any]:
@@ -650,7 +712,7 @@ async def call(
                         continue
                     reply = await _request(http, url, account_id, token, body, approved=approved)
             except _Limited as exc:
-                await _note_limited(session, account_id, exc.retry_after)
+                await _note_limited(session, account_id, exc, skill.name, params.get("name"))
                 if single_attempt:
                     return _error(rid, "写入结果未确认，不自动重试")
                 continue
@@ -667,11 +729,6 @@ async def call(
                 await _note_error(session, account_id, reason)
                 return _error(rid, reason)
             result = reply.get("result")
-            if method == "tools/call" and isinstance(result, dict) and _limited_result(result):
-                await _note_limited(session, account_id, None)
-                if single_attempt:
-                    return _error(rid, "写入结果未确认，不自动重试")
-                continue
             if method == "tools/call":
                 await _note_used(session, account_id)
                 log.info(

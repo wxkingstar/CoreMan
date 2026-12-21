@@ -14,8 +14,7 @@ from coreman.admin_cli.client import AdminClient, CliError, one
 from coreman.admin_cli.schedules import read_secret
 
 SYSTEMS = "/api/admin/systems"
-ENVIRONMENTS = ("production", "test")
-ENVIRONMENT_LABELS = {"production": "真实环境", "test": "测试环境"}
+ENVIRONMENT_LABELS = {"production": "线上环境", "sand": "仿真环境", "test": "测试环境"}
 DELIVERY = "/api/admin/system-delivery"
 BATCHES = "/api/admin/system-batches"
 ACCESS_REQUESTS = "/api/admin/system-access-requests"
@@ -101,8 +100,8 @@ def system_options(p: argparse.ArgumentParser, *, create: bool) -> None:
     p.add_argument("--sort", type=int, help="排序")
     p.add_argument(
         "--environment",
-        choices=ENVIRONMENTS,
-        help="production 真实环境（新登记默认）；test 测试环境",
+        choices=tuple(ENVIRONMENT_LABELS),
+        help="production 线上环境（新登记默认）；sand 仿真环境（操作线上数据）；test 测试环境",
     )
     p.add_argument(
         "--default-for-all", type=on_off, metavar="on|off", help="新员工默认获得此系统授权"
@@ -121,7 +120,7 @@ def system_options(p: argparse.ArgumentParser, *, create: bool) -> None:
 def register(sub: Any) -> None:
     ops = group(sub, "systems", "业务系统")
     leaf(ops, "list", "列出业务系统", list_systems).add_argument(
-        "--environment", choices=ENVIRONMENTS, help="只看这个环境的系统，默认全部"
+        "--environment", choices=tuple(ENVIRONMENT_LABELS), help="只看这个环境的系统，默认全部"
     )
     leaf(ops, "show", "查看业务系统与操作目录", show).add_argument("key", help="系统标识")
     p = leaf(ops, "create", "登记业务系统（默认不开放给任何员工）", create)
@@ -189,7 +188,7 @@ def proxy_batch_text(row: dict[str, Any]) -> str | None:
 
 
 def environment_text(row: dict[str, Any]) -> str:
-    # 旧后端不返回 environment，按真实环境显示。
+    # 旧后端不返回 environment，按线上环境显示。
     value = str(row.get("environment") or "production")
     return ENVIRONMENT_LABELS.get(value, value)
 

@@ -137,7 +137,7 @@ async function remove(provider: string, seat: SeatState) {
   }, provider, t('runtimeSeats.removed'))
 }
 
-const login = reactive({ visible: false, provider: '', seat: null as SeatState | null, data: null as SeatLogin | null, code: '', method: 'oauth' as 'oauth' | 'token' })
+const login = reactive({ visible: false, provider: '', seat: null as SeatState | null, data: null as SeatLogin | null, code: '', method: 'oauth' as 'oauth' | 'token' | 'import_token' })
 const loginMinutes = computed(() => Math.round((login.data?.expires_in ?? 0) / 60))
 // OpenCode 没有浏览器授权：在 OpenCode 控制台生成 OpenCode Go 的 API Key 贴回来。
 const loginHint = computed(() => {
@@ -162,14 +162,27 @@ async function startLogin(provider: string, seat: SeatState, method: 'oauth' | '
     busy.value = ''
   }
 }
+const canImportToken = (provider: string) => provider === 'claude' && props.node.capabilities.claude?.claude_token_import_v1 === true
+const importing = computed(() => login.method === 'import_token')
+const pastedToken = computed(() => {
+  const text = login.code.trim().replace(/^(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN\s*=\s*/, '')
+  return text.match(/^(['"]?)(sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{40,})\1$/)?.[2]
+})
+const wrongField = computed(() => login.provider === 'claude' && !importing.value &&
+  /^(?:sk-ant-|(?:export\s+)?CLAUDE_CODE_OAUTH_TOKEN)/.test(login.code.trim()))
+function importToken(seat: SeatState, code = '') {
+  Object.assign(login, { provider: 'claude', seat, method: 'import_token', code, data: null, visible: true })
+}
+const canSubmit = computed(() => importing.value ? !!pastedToken.value :
+  !!login.data && !wrongField.value && (!login.data.needs_code || !!login.code.trim()))
 async function finishLogin() {
-  if (!login.data || !login.seat || busy.value) return
-  if (login.data.needs_code && !login.code.trim()) return
+  if (!canSubmit.value || !login.seat || busy.value) return
   const { provider, seat, data } = login
+  const body = data
+    ? { session_id: data.session_id, ...(data.needs_code ? { code: login.code.trim() } : {}) }
+    : { method: 'import_token' as const, token: pastedToken.value! }
   const ok = await run('finish', async () => {
-    const result = await runtimeSeats.completeLogin(props.node.id, provider, seat.id, {
-      session_id: data.session_id, ...(data.needs_code ? { code: login.code.trim() } : {}),
-    })
+    const result = await runtimeSeats.completeLogin(props.node.id, provider, seat.id, body)
     const reported = result.seats.find(s => s.id === seat.id)
     feedback.remember(props.node.id, provider, { id: seat.id, label: seat.label, account: reported?.account ?? '' }, true)
     return result
@@ -327,6 +340,16 @@ async function finishLogin() {
                 {{ t('runtimeSeats.signInToken') }}
               </el-button>
               <el-button
+                v-if="canImportToken(provider)"
+                text
+                type="primary"
+                :disabled="!!busy"
+                :data-test="`import-token-${row.id}`"
+                @click="importToken(row)"
+              >
+                {{ t('runtimeSeats.importToken') }}
+              </el-button>
+              <el-button
                 text
                 :disabled="row.active || row.login !== 'ready' || row.paused"
                 :title="row.paused ? t('runtimeSeats.pausedActivate') : undefined"
@@ -406,8 +429,27 @@ async function finishLogin() {
       :close-on-click-modal="false"
       :title="t('runtimeSeats.loginTitle', { name: login.seat ? seatName(login.seat) : '' })"
       width="560px"
+      @close="login.code = ''"
     >
-      <template v-if="login.data">
+      <template v-if="importing">
+        <p>{{ t('runtimeSeats.importHint') }}</p>
+        <el-input
+          v-model="login.code"
+          type="password"
+          autocomplete="new-password"
+          placeholder="CLAUDE_CODE_OAUTH_TOKEN"
+          data-test="seat-import-token"
+          :disabled="!!busy"
+          @keyup.enter="finishLogin"
+        />
+        <p
+          v-if="login.code.trim() && !pastedToken"
+          role="alert"
+        >
+          {{ t('runtimeSeats.invalidToken') }}
+        </p>
+      </template>
+      <template v-else-if="login.data">
         <p>{{ loginHint }}</p>
         <p>
           <el-link
@@ -431,9 +473,26 @@ async function finishLogin() {
           v-if="login.data.needs_code"
           v-model="login.code"
           :placeholder="login.provider === 'opencode' ? t('runtimeSeats.apiKey') : t('runtimeSeats.code')"
+          :type="login.provider === 'claude' ? 'password' : 'text'"
+          autocomplete="off"
           data-test="seat-login-code"
           @keyup.enter="finishLogin"
         />
+        <p
+          v-if="wrongField"
+          role="alert"
+        >
+          {{ t('runtimeSeats.codeOnly') }}
+          <el-button
+            v-if="canImportToken(login.provider) && login.seat"
+            link
+            type="primary"
+            data-test="switch-to-import"
+            @click="importToken(login.seat, login.code)"
+          >
+            {{ t('runtimeSeats.importToken') }}
+          </el-button>
+        </p>
       </template>
       <template #footer>
         <el-button @click="login.visible = false">
@@ -442,11 +501,11 @@ async function finishLogin() {
         <el-button
           type="primary"
           :loading="busy === 'finish'"
-          :disabled="!!login.data?.needs_code && !login.code.trim()"
+          :disabled="!canSubmit || !!busy"
           data-test="seat-login-finish"
           @click="finishLogin"
         >
-          {{ login.data?.needs_code ? t('runtimeSeats.finish') : t('runtimeSeats.codexDone') }}
+          {{ importing ? t('runtimeSeats.verifyToken') : login.data?.needs_code ? t('runtimeSeats.finish') : t('runtimeSeats.codexDone') }}
         </el-button>
       </template>
     </el-dialog>

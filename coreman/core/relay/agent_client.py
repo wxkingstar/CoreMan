@@ -9,13 +9,19 @@ import httpx
 
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import RelayServer
-from coreman.core.runtime_nodes.transport import NODE_ERRORS, SANDBOX_EXTENSION, ReverseTransport
+from coreman.core.runtime_nodes.transport import (
+    NODE_ERRORS,
+    SANDBOX_EXTENSION,
+    SLOTLESS_EXTENSION,
+    ReverseTransport,
+)
 
 OPERATIONS = {
     "workspace-info",
     "workspace-init",
     "workspace-list",
     "workspace-read",
+    "workspace-personal",
     "workspace-write",
     "workspace-export",
     "workspace-import",
@@ -61,26 +67,47 @@ OPERATIONS = {
     "seat-create",
     "seat-login-start",
     "seat-login-complete",
+    "seat-login-refresh",
+    "seat-login-verify",
     "seat-activate",
     "seat-remove",
     # 按席位读一次额度（节点声明 seat_quota_probe_v1 才发）。
     "seat-quota-probe",
 }
 
-# 可能跑上好几分钟的操作：Git 拉取克隆、装技能、整包换机的打包与解包（最多 4G）。
+# 可能跑上好几分钟的操作：Git 拉取克隆、装技能、换机导出/导入/打包/解包/落位（最多 32G）。
 SLOW_OPERATIONS = {
     "pull",
     "pr",
     "init",
     "install-skill",
     "workspace-clone",
+    "workspace-export",
+    "workspace-import",
     "workspace-pack",
     "workspace-unpack",
+    "workspace-finish",
     # 增量同步：比对要给目标目录里没缓存过的文件算哈希，落位要逐个核对收到的文件。
     "workspace-delta",
     # 旧副本瘦身：先列出要留的内容（被跟踪的文件、凭据文件），大目录要一两分钟。
     "workspace-retire",
 }
+
+# 不拿节点全局 operations_lock 的只读/探测操作不占并发槽位（排空中也照常可查）；
+# 任何会抢节点锁或产生副作用的操作绝不进此集合，避免在重操作持锁期间占满节点工作线程池。
+SLOTLESS_OPERATIONS = frozenset(
+    {
+        "ping",
+        "status",
+        "workspace-personal",
+        "workspace-info",
+        "workspace-probe",
+        "workspace-list",
+        "workspace-read",
+        "workspace-skills",
+        "workspace-env",
+    }
+)
 
 # 响应可能很大的操作：换机清单最多 20 万条（局域网直连），增量同步的比对结果是其中要传的路径；
 # 其他操作的响应都很小。控制通道单次响应上限 128MB。
@@ -137,17 +164,15 @@ async def call_agent(
     del cipher
     if operation not in OPERATIONS or not relay.is_active or relay.runtime_node_id is None:
         raise AgentError("实例未启用、未绑定运行时节点或操作不支持")
-    # 增量同步的清单要给 .git 在内的每个文件算哈希（整包复制时可克隆的仓库不用算），按慢操作等。
-    # 增量同步丢掉暂存目录（abort）很快，不按慢操作等。
+    # 换机导入/导出/打包/解包/落位对大目录都可能跑几分钟；增量同步丢掉暂存目录（abort）很快。
     request = payload or {}
-    slow = (
-        operation in SLOW_OPERATIONS
-        and not (operation == "workspace-delta" and request.get("action") == "abort")
-    ) or (operation == "workspace-export" and request.get("delta") is True)
+    slow = operation in SLOW_OPERATIONS and not (
+        operation == "workspace-delta" and request.get("action") == "abort"
+    )
     timeout = SLOW_TIMEOUT if slow else 130
     deadline = request.get("deadline")
     if type(deadline) is int and deadline > 0:
-        # 平台给这一步定了时限（增量同步）：节点到点会停下，这边不必再按操作本来的上限等。
+        # 平台给这一步定了时限（换机迁移）：节点到点会停下，这边不必再按操作本来的上限等。
         timeout = min(timeout, deadline + DEADLINE_MARGIN)
     limit = 120 * 1024 * 1024 if operation in LARGE_RESPONSES else 4 * 1024 * 1024
     try:
@@ -159,6 +184,8 @@ async def call_agent(
                 timeout=timeout,
                 extensions={SANDBOX_EXTENSION: True}
                 if operation == "assistant-skill-run"
+                else {SLOTLESS_EXTENSION: True}
+                if operation in SLOTLESS_OPERATIONS
                 else None,
             ) as response:
                 if response.status_code != 200:
@@ -183,7 +210,10 @@ async def call_agent(
                     )
                 return result
     except (httpx.HTTPError, ValueError) as exc:
+        code = str(exc) if str(exc) in NODE_ERRORS else None
+        if code is None and isinstance(exc, httpx.TimeoutException):
+            code = "timeout"
         raise AgentError(
             f"Agent 连接失败（{type(exc).__name__}）",
-            code=str(exc) if str(exc) in NODE_ERRORS else None,
+            code=code,
         ) from exc

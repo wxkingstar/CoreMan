@@ -903,3 +903,81 @@ def test_token_seat_reports_no_account_and_rotates_the_active_driver(daemon, cli
     assert daemon.driver_gen["claude"] == 2
     assert "auth" not in daemon.seat_states("claude")[1]
     agent.stop.set()
+
+
+def test_login_refresh_only_checks_active_and_bypasses_cache(daemon, monkeypatch):
+    from runtime_daemon import antigravity
+
+    agent = module.RuntimeAgent(daemon, "antigravity", "relay-agy")
+    standby = {"id": "bbbbbbbbbbbb", "active": False, "login": "required"}
+    daemon.capabilities["antigravity"] = {
+        "login": "required",
+        "seats": [{"id": DEFAULT, "active": True}, standby],
+    }
+    calls = []
+    monkeypatch.setattr(antigravity, "forget_antigravity_usage", lambda: calls.append("clear"))
+
+    def status(provider):
+        calls.append(provider)
+        return {"login": "ready", "account": "new@example.com"}
+
+    monkeypatch.setattr(module, "cli_status", status)
+    monkeypatch.setattr(agent, "health_check", lambda: calls.append("verify") or "healthy")
+    monkeypatch.setattr(agent, "probe_rate_limits", lambda *, standby: calls.append(standby))
+    result = agent.dispatch({"type": "seat-login-refresh"})
+    assert result["seats"][0]["login"] == "ready"
+    assert result["seats"][1] == standby
+    assert daemon.capabilities["antigravity"]["account"] == "new@example.com"
+    assert calls == ["clear", "antigravity"]
+    agent.dispatch({"type": "seat-login-verify", "seat_id": DEFAULT})
+    assert calls[2:] == ["verify", False]
+
+
+@pytest.mark.parametrize("active", [True, False])
+def test_import_claude_token_verifies_before_replacing(daemon, monkeypatch, tmp_path, active, cli):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    agent = module.RuntimeAgent(daemon, "claude", "relay-claude")
+    daemon.capabilities["claude"] = {"installed": True, "login": "required"}
+    spare = agent.dispatch({"type": "seat-create", "label": "B"})["seat_id"]
+    seat = DEFAULT if active else spare
+    session = agent.dispatch({"type": "seat-login-start", "seat_id": seat})["session_id"]
+    request = {
+        "type": "seat-login-complete",
+        "method": "import_token",
+        "seat_id": seat,
+        "token": TOKEN,
+    }
+    fake_claude(tmp_path, monkeypatch, '{"type":"result","subtype":"error","is_error":true}')
+    with pytest.raises(OperationError, match="验证未通过"):
+        agent.dispatch(request)
+    assert daemon.seats.claude_token(seat) is None
+    assert daemon.started == []
+    record = fake_claude(
+        tmp_path, monkeypatch, '{"type":"result","subtype":"success","result":"OK"}'
+    )
+    result = agent.dispatch(request)
+    state = next(row for row in result["seats"] if row["id"] == seat)
+    assert state["auth"] == "token" and state["login"] == "ready"
+    assert state["token_expires_at"] is None
+    assert TOKEN not in repr(result) and TOKEN not in record.read_text()
+    assert session not in daemon.seat_logins.sessions
+    assert daemon.seats.env("claude", seat)["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+    assert daemon.started == (["claude"] if active else [])
+    assert daemon.capabilities["claude"]["login"] == ("ready" if active else "required")
+    fake_claude(
+        tmp_path, monkeypatch, '{"type":"result","subtype":"success","result":"OK"}', code=1
+    )
+    with pytest.raises(OperationError, match="验证未通过"):
+        agent.dispatch({**request, "token": TOKEN + "B"})
+    assert daemon.seats.env("claude", seat)["CLAUDE_CODE_OAUTH_TOKEN"] == TOKEN
+
+
+def test_browser_login_rejects_token_without_consuming_code(tmp_path, cli):
+    seats, _ = make_seats(tmp_path)
+    logins = SeatLogins()
+    started = logins.start("claude", DEFAULT, seats.env("claude", DEFAULT), tmp_path)
+    with pytest.raises(OperationError, match="粘贴 Token"):
+        logins.complete(started["session_id"], "claude", DEFAULT, TOKEN)
+    assert logins.complete(started["session_id"], "claude", DEFAULT, "good-code-123#state")[
+        "success"
+    ]

@@ -200,6 +200,8 @@ class SkillMcpAccount(TimestampMixin, Base):
     status: Mapped[str] = mapped_column(Text, server_default=text("'active'"))
     # 被限流或额度用完后暂停到这个时间，期间调用换别的账号。
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_limited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    limited_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     usage_day: Mapped[date | None] = mapped_column(Date)
     usage_count: Mapped[int] = mapped_column(Integer, server_default=text("0"))
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

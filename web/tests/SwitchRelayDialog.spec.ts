@@ -369,7 +369,7 @@ describe('SwitchRelayDialog', () => {
     const vm = wrapper.vm as unknown as { pick: (id: string) => Promise<void>; confirm: () => Promise<void> }
     await vm.pick('r2')
     await flushPromises()
-    expect(workspace.preview).toHaveBeenCalledWith('b1', 'r2', '/home/ai/project')
+    expect(workspace.preview).toHaveBeenCalledWith('b1', 'r2', '/home/ai/project', expect.any(AbortSignal))
     expect(document.querySelector('[data-test="check-workspace"]')).toBeNull()
     expect(document.querySelector('[data-test="workspace-shared"]')).not.toBeNull()
     expect(document.querySelector('[data-test="workspace-replace"]')).toBeNull()
@@ -488,5 +488,46 @@ describe('SwitchRelayDialog', () => {
     // 会话怎么接上是估的：文案里说明是预计。
     expect(i18n.global.t('autoSwitch.preview.sessionsNote', { parts: '' }, { locale: 'zh' })).toMatch(/预计/)
     expect(i18n.global.t('autoSwitch.preview.sessionsNote', { parts: '' }, { locale: 'en' })).toMatch(/estimate/i)
+  })
+
+  it('does not trigger a duplicate preview after pick updates targetDirectory', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(workspace.preview).mockClear().mockResolvedValue(fresh as never)
+      const wrapper = mount(SwitchRelayDialog, {
+        props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/other/project', bot_key: 'demo' } as never, visible: true },
+        global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+      })
+      await flushPromises()
+      await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
+      await flushPromises()
+      vi.advanceTimersByTime(1000)
+      await flushPromises()
+      expect(workspace.preview).toHaveBeenCalledTimes(1)
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows a retryable error banner when preview fails and clears it on retry', async () => {
+    const errSpy = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => {} }) as never)
+    vi.mocked(workspace.preview).mockClear()
+      .mockRejectedValueOnce(new Error('timeout'))
+      .mockResolvedValueOnce(fresh as never)
+    const wrapper = mount(SwitchRelayDialog, {
+      props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/home/ai/project' } as never, visible: true },
+      global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+    })
+    await flushPromises()
+    await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
+    await flushPromises()
+    expect(document.querySelector('[data-test="check-workspace-error"]')).not.toBeNull()
+    ;(document.querySelector('[data-test="retry-check-workspace"]') as HTMLButtonElement).click()
+    await flushPromises()
+    expect(document.querySelector('[data-test="check-workspace-error"]')).toBeNull()
+    expect(workspace.preview).toHaveBeenCalledTimes(2)
+    errSpy.mockRestore()
+    wrapper.unmount()
   })
 })

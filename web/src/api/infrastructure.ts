@@ -14,14 +14,15 @@ export interface BusinessSystem {
   companion_skill_id?: string | null
   managed_mcp_skill_id?: string | null
   enabled: boolean; sort_order: number; default_for_all_bots: boolean; allowed_bot_ids: string[] | null; version: number
-  /** production：真实环境；test：测试环境。旧后端不返回，按真实环境处理。 */
+  /** 旧后端不返回环境，按线上环境处理。 */
   environment?: SystemEnvironment
   /** 平台代理（token_delivery=proxy）的批量与调用上限；旧后端不返回。 */
   batch_write_max?: number; batch_destructive_max?: number; proxy_calls_per_turn?: number; batch_interval_ms?: number
   /** 只在保存的响应里出现：保存后立即拉取目录的结果，未配置 OpenAPI 地址或地址未改动时为 null。 */
   catalog?: SystemCatalog | CatalogSkipped | null
 }
-export type SystemEnvironment = 'production' | 'test'
+export const SYSTEM_ENVIRONMENTS = ['production', 'sand', 'test'] as const
+export type SystemEnvironment = typeof SYSTEM_ENVIRONMENTS[number]
 export type SystemInput = Omit<BusinessSystem, 'version' | 'catalog' | 'sitemap_url'>
 export interface CatalogFinding { rule: string; severity: 'error' | 'warn'; path: string; message: string }
 /** 操作目录状态：拉取并编译业务系统的 OpenAPI 描述后的结果。 */

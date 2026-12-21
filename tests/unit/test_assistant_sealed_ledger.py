@@ -104,7 +104,12 @@ ENTITY_SELECTS = {
     "coreman/core/knowledge/installation.py": 1,  # session.scalar
     "coreman/core/reminders.py": 1,  # 交互状态，session.scalar
     # 写操作确认批次与任务回合收尾查待确认，session.scalar；过期与保留期满的清理取整行后显式还原
-    "coreman/core/systems_catalog/confirm.py": 3,
+    # 文件授权卡补发按机器人和去重键取失败的出站项，session.scalar 后显式还原。
+    "coreman/core/systems_catalog/confirm.py": 4,
+    # 浏览器审批续接按机器人与原入站事件或任务取原任务，session.scalar 自动还原。
+    "coreman/core/assistants/extension_tools.py": 1,
+    # 首次授权与上传确认去重，session.scalar 只读状态。
+    "coreman/core/feishu_personal/browser_files.py": 1,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
     # 没有封存的行）
     "coreman/core/systems_catalog/member_tower.py": 2,
@@ -153,6 +158,8 @@ ENTITY_SELECTS = {
 }
 # 文件 → 语句里直接引用内容列（`<模型>.<内容列>`）的次数：过滤只能用留明文的键，取值要还原。
 COLUMN_REFERENCES = {
+    # 本人点击的文件确认卡，只用明文记账键 _feishu_message_id 匹配送达记录。
+    "coreman/runtime/worker/browser_file_cards.py": 1,
     # 「待确认」消息流卡片 24 小时清理：按明文载荷键 _feed 筛出站记录
     "coreman/core/work_tasks/nudges.py": 1,
     # 平台自己排的切换作业各去了哪：只按明文载荷键 origin / target_relay_server_id
@@ -246,6 +253,8 @@ RAW_STATEMENTS = {
 # 文件 → insert / update / 构造这些模型的语句条数：内容列都经过 sealed.seal_values，或只写元数据。
 # 在已登记的文件里新增一条写语句同样会失败。
 WRITE_STATEMENTS = {
+    # 文件确认经 ORM 新建交互状态，参数已加密，个人助理的状态再由 flush 钩子封存。
+    "coreman/core/feishu_personal/browser_files.py": 1,
     # 受管扩展仅更新交接范围和读取计数，不取转录内容或个人配置。
     "coreman/core/assistants/extensions.py": 1,
     "coreman/core/assistants/extension_tools.py": 1,

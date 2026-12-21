@@ -678,7 +678,7 @@ def render_recommend(block: RecommendBlock, ctx: RenderContext) -> list[Element]
     提问人自己的对话回复里框里多一个「就按这个办」：点了等于提问人说「就按这个办：结论」
     （回复按钮同一套，结论就在按钮正上方）。之后真要改数据，写操作照样要确认。
     """
-    box_id = ctx.new_id("panel")
+    box_id = ctx.new_id(reply_buttons.RECOMMEND_ID if ctx.requester and block.action else "panel")
     inner: list[Element] = [
         _md(
             ctx,

@@ -22,6 +22,8 @@ from coreman.core.db.models import (
     WorkTaskWatcher,
 )
 from coreman.core.db.session import make_session_factory
+from coreman.core.feishu_cards.compile import count_elements
+from coreman.core.platforms.feishu import FeishuError
 from coreman.core.wecom.messages import InboundMessage, Sender
 from coreman.core.work_tasks import (
     aftercare,
@@ -35,6 +37,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.gateway_feishu.channel import card_toast
+from coreman.runtime.gateway_feishu.transport import FeishuTransport, card_json, interaction_card
 from coreman.runtime.worker import work_task_cards
 from coreman.runtime.worker.chat import work
 from tests.integration.worker_helpers import seed_bot
@@ -418,21 +421,101 @@ async def test_a_buried_card_moves_to_the_bottom_when_something_real_changes(db_
     _, update = await _progress_items(db_session, root)
     assert update.kind == "card_update" and update.target["message_id"] == "om_card"
 
-    # 做完一步、卡片后面又隔了十条消息：新发一张到最新的位置，旧的缩成一行。
+    # 做完一步、卡片后面又隔了十条消息：新发一张到最新的位置，回执前不改旧卡。
     await _finish(db_session, child, "接口文档已合并")
     items = await _progress_items(db_session, root)
-    moved, stub = items[-2], items[-1]
+    _, _, moved = items
     assert moved.kind == "send" and moved.target == {"chat_id": GROUP, "message_id": "om1"}
     assert "**已完成（1）**" in _blocks(moved)[-1]
-    assert stub.kind == "card_update" and stub.target["message_id"] == "om_card"
-    assert _subtitle(stub) == "这张清单已更新，最新的在下面"
-    assert "task_id" not in stub.payload["card"]  # 旧卡上没有按钮了
 
     # 新的那张发出去之前再有变化：换它的内容，不再多发。
     other = await db_session.scalar(select(WorkTask).where(WorkTask.code == second["code"]))
     await _finish(db_session, other, "仓储侧已上线测试环境")
     again = await _progress_items(db_session, root)
-    assert len(again) == len(items) and "**已完成（2）**" in _blocks(again[-2])[-1]
+    assert len(again) == len(items) and "**已完成（2）**" in _blocks(again[-1])[-1]
+    await _mark_sent(db_session, moved, "om_new")
+    await progress.retire_previous(db_session, moved)
+    await progress.retire_previous(db_session, moved)
+    _, _, _, stub = await _progress_items(db_session, root)
+    assert stub.kind == "card_update" and stub.target["message_id"] == "om_card"
+    assert _subtitle(stub) == "这张清单已更新，最新的在下面"
+    assert "task_id" not in stub.payload["card"]
+
+
+async def test_failed_repost_does_not_block_the_next_question(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "核对清单"))
+    (first,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, first, "om_first")
+    question = {"options": ["是", "否"], "context": "背景"}
+    asked = await _tool(db_session, root, lead, "ask_human", {**question, "question": "第一题"})
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    old = SimpleNamespace(ask=child.ask)
+    failed = (await _progress_items(db_session, root))[1]
+    failed.status = "failed"
+    await db_session.commit()
+    await progress.refresh(db_session, root, base_url=BASE)
+    await db_session.commit()
+    assert len(await _progress_items(db_session, root)) == 2
+    await _tool(db_session, root, lead, "cancel_task", {"code": child.code, "reason": "改题"})
+    await _tool(db_session, root, lead, "ask_human", {**question, "question": "第二题"})
+    assert await _click(db_session, lead, root, old, "alice", "o1") == "stale"
+    items = await _progress_items(db_session, root)
+    assert [item.kind for item in items] == ["send", "send", "send"]
+    assert "第二题" in _blocks(items[-1]) and "第一题" not in _blocks(items[-1])
+    assert (await progress.current_card(db_session, root)).id == first.id
+
+
+@pytest.mark.parametrize("errors", [[], [230099], [230099, 230099], [230013]])
+async def test_only_a_delivered_progress_card_retires_the_previous_one(
+    db_session, db_engine, errors
+):
+    lead, helper, _, root = await _setup(db_session)
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "核对清单"))
+    (first,) = await _progress_items(db_session, root)
+    await _mark_sent(db_session, first, "om_first")
+    await _tool(
+        db_session,
+        root,
+        lead,
+        "ask_human",
+        {"question": "是否继续？", "options": ["是", "否"], "context": "背景"},
+    )
+    calls = []
+
+    async def call(method, path, **kwargs):
+        assert method == "POST" and path.endswith("/om1/reply")
+        calls.append(kwargs["json"])
+        if len(calls) <= len(errors):
+            raise FeishuError(errors[len(calls) - 1])
+        return {"data": {"message_id": "om_new"}}
+
+    async def fence():
+        pass
+
+    transport = FeishuTransport(
+        make_session_factory(db_engine),
+        SimpleNamespace(call=call),
+        bot_id=lead.id,
+        instance_id="test",
+        generation=1,
+        lease_fence=fence,
+    )
+    assert await transport.consume_one()
+    items = await _progress_items(db_session, root)
+    assert len(calls) == (2 if 230099 in errors else 1)
+    if 230099 in errors:
+        assert f"{BASE}/work-tasks/{root.code}" in calls[1]["content"]
+        assert "是否继续" not in calls[1]["content"]
+        assert calls[0]["uuid"] == calls[1]["uuid"]
+    if len(errors) == len(calls):
+        assert len(items) == 2 and items[-1].status in ("pending", "failed")
+        return
+    _, sent, stub = items
+    assert sent.status == "sent" and sent.payload["_feishu_message_id"] == "om_new"
+    assert stub.target["message_id"] == "om_first" and stub.kind == "card_update"
+    await progress.refresh(db_session, root, base_url=BASE)
+    assert len(await _progress_items(db_session, root)) == 3
 
 
 async def test_a_card_sent_while_refreshing_keeps_its_message_id(db_session, db_engine):
@@ -549,9 +632,9 @@ async def test_questions_sit_on_the_same_card_and_only_the_asked_person_answers(
         select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{child.id}:ask:%"))
     )
     assert separate is None
-    # 有新的事要人定：卡片挪到最新的位置（新发才 @ 得到人），旧的缩成一行。
-    _, moved, stub = await _progress_items(db_session, root)
-    assert moved.kind == "send" and stub.kind == "card_update"
+    # 有新的事要人定：卡片挪到最新的位置（新发才 @ 得到人）。
+    _, moved = await _progress_items(db_session, root)
+    assert moved.kind == "send"
     assert _subtitle(moved) == "等人处理 □□□□□□□□ 0/1"
     # 点名并在「现在要你定」那一行，不另起一行。
     assert _blocks(moved)[:8] == [
@@ -1280,6 +1363,200 @@ async def test_several_open_questions_are_answered_item_by_item(db_session):
         "2. 放在哪个菜单：Buyouts（没按推荐，推荐是「Sales」）；备注：报价师常用 Buyouts" in result
     )
     assert "3. 要不要发飞书汇总：不要" in result
+
+
+async def test_large_progress_form_keeps_all_choices_and_submits(db_session):
+    lead, helper, _, root = await _setup(db_session)
+    args = {
+        "question": "请逐项确认",
+        "why": "逐项核对",
+        "context": "例" * 662,
+        "items": [
+            {
+                "question": f"合成问题{i + 1}的处理办法",
+                "options": [f"{j}" + "拟" * 11 for j in range(k)],
+                "recommended": "0" + "拟" * 11,
+            }
+            for i, k in enumerate([2, 2] + [3] * 9 + [4])
+        ],
+        "settled": [
+            {"question": f"已选问题{i + 1}", "decision": "沿用做法", "basis": "规则未变"}
+            for i in range(3)
+        ],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    (first,) = await _progress_items(db_session, root)
+    original = interaction_card(first.payload["card"])
+    # 刚好 200 个标签仍保留分栏。多出目标、步骤和最新进展后只去掉题目分栏。
+    assert count_elements(original) == 200
+    root.summary = "本任务有多项模拟问题，请检查各项内容"
+    await _tool(db_session, root, lead, "create_task", _subtask(helper, "同步整理测试用例"))
+    await _tool(
+        db_session, root, lead, "update_task", {"human_text": "材料汇总完毕", "detail": "已汇总"}
+    )
+    (sent,) = await _progress_items(db_session, root)
+    wire = interaction_card(sent.payload["card"])
+    assert count_elements(wire) <= 200
+    assert len(card_json(wire).encode()) <= 30_000
+    assert args["context"] in card_json(wire)
+    nodes = _walk(wire["body"]["elements"])
+    picks = [n for n in nodes if n["tag"] == "select_static"]
+    assert len(picks) == 15 and sum(len(n["options"]) for n in picks) == 41
+    assert all(n["initial_option"] == "a" for n in picks)
+    assert sum(n["tag"] == "input" for n in nodes) == 16
+    assert sum(n["tag"] == "button" for n in nodes) == 4
+
+    # 不改变控件、原文、选项值和权限。
+    def fields(card):
+        form = next(e for e in card["body"]["elements"] if e["tag"] == "form")
+        return _walk(form["elements"])
+
+    assert fields(wire) == fields(original)
+    await _mark_sent(db_session, sent, "om_card")
+    await _person(db_session, "bob")
+    assert await _click(db_session, lead, root, child, "bob", "items") == "not_allowed"
+    submit = next(b for b in nodes if b.get("name") == f"items_{child.id}")
+    value = submit["behaviors"][0]["value"]
+    selected = {p["name"]: [p["initial_option"]] for p in picks}
+    selected[picks[-1]["name"]] = ["b"]
+    selected[f"note_{child.id}_q15"] = ["调整最后一项"]
+    selected[f"text_{child.id}"] = ["其他照旧"]
+    clicked = InboundEvent(
+        bot_id=lead.id,
+        platform="feishu",
+        platform_msg_id="action:large-form",
+        kind="card_action",
+        chat_type="group",
+        chat_id=GROUP,
+        sender_platform_user_id="ou_alice",
+        payload={},
+        reply_context={"chat_id": GROUP, "message_id": "om_card"},
+    )
+    db_session.add(clicked)
+    await db_session.flush()
+    ctx = SimpleNamespace(public_base_url=BASE)
+    action = {**value, "selected": selected}
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "answered"
+    assert child.summary == "逐条答复，1 条没按推荐：其他照旧"
+    assert "备注：调整最后一项" in await flow._child_result(db_session, child)
+    assert await work_task_cards.handle(db_session, ctx, lead, clicked, action) == "stale"
+
+
+@pytest.mark.parametrize("n", [13, 15])
+async def test_progress_form_fits_bytes_or_links_to_the_whole_form(db_session, n):
+    lead, _, _, root = await _setup(db_session)
+    options = [k + "🌟" * 39 for k in "abcd"]
+    args = {
+        "question": "请逐项确认",
+        "context": "例" * 2000,
+        "items": [
+            {"question": "🌟" * 80, "options": options, "recommended": options[0]} for _ in range(n)
+        ],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    (sent,) = await _progress_items(db_session, root)
+    wire = interaction_card(sent.payload["card"])
+    assert len(json.dumps(wire, ensure_ascii=False).encode()) <= 30_000
+    assert count_elements(wire) <= 200
+    nodes = _walk(wire["body"]["elements"])
+    assert sum(e["tag"] == "select_static" for e in nodes) == n
+    if n == 13:
+        assert args["context"] in card_json(wire)
+    else:
+        assert "背景全文见任务页" in card_json(wire)
+        # 两份完整表单放不下时不能只留一部分题。
+        await _tool(db_session, root, lead, "ask_human", {**args, "question": "还有这些"})
+        (updated,) = await _progress_items(db_session, root)
+        _assert_overflow(updated.payload["card"], root.code, "还有这些（共 15 项）")
+        assert "<at id=ou_open_alice></at> 请你来定" in card_json(updated.payload["card"])
+
+
+def _assert_overflow(card: dict, code: str, question: str) -> None:
+    """放不下的卡：写明有什么事、为什么去任务页，按钮直达任务页，不留残缺的表单。"""
+    nodes = _walk(card["body"]["elements"])
+    assert not [n for n in nodes if n["tag"] in ("form", "select_static", "input")]
+    assert question in card_json(card)
+    assert "内容较多，飞书卡片放不下，请打开任务页作答" in card_json(card)
+    (button,) = [n for n in nodes if n["tag"] == "button"]
+    assert button["behaviors"] == [{"type": "open_url", "default_url": f"{BASE}/work-tasks/{code}"}]
+
+
+async def test_too_many_plain_questions_link_to_the_task_page(db_session):
+    lead, _, _, root = await _setup(db_session)
+    for i in range(6):
+        ask = {"question": f"第{i}件事", "options": ["是", "否"], "context": "例" * 2000}
+        await _tool(db_session, root, lead, "ask_human", ask)
+    # 员工问人有次数上限，其余的问题直接复制到同一件事下面。
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    for i in range(12):
+        db_session.add(
+            WorkTask(
+                title="补充问题",
+                status=child.status,
+                source=child.source,
+                parent_id=root.id,
+                root_id=root.id,
+                brief=child.brief,
+                ask={**child.ask, "id": f"{i:032x}", "question": f"补充{i}"},
+            )
+        )
+    await db_session.flush()
+    rendered = await progress.render(db_session, root, BASE)
+    _assert_overflow(rendered.card, root.code, "补充11")
+    assert card_json(rendered.card).count("请你来定") == 1
+
+
+@pytest.mark.parametrize("rejected", [False, True])
+async def test_private_form_fits_or_links_to_the_task_page(db_session, db_engine, rejected):
+    lead, _, alice, root = await _setup(db_session)
+    root.chat_id = None  # 不是群里的事：问题私聊发给他
+    options = ["甲", "乙", "丙", "丁"]
+    args = {
+        "question": "请逐项确认",
+        "context": "例" * 600,
+        "items": [{"question": f"第{i}项", "options": options} for i in range(15)],
+    }
+    await _tool(db_session, root, lead, "ask_human", args)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.parent_id == root.id))
+    item = await db_session.scalar(
+        select(OutboxItem).where(OutboxItem.dedupe_key.like(f"work-task:{child.id}:ask:%"))
+    )
+    assert item.target == {"user_id": "ou_alice"}
+    wire = interaction_card(item.payload["card"])
+    assert count_elements(wire) <= 200
+    assert sum(n["tag"] == "select_static" for n in _walk(wire["body"]["elements"])) == 15
+
+    # 排版精简后仍放不下：换成提醒。
+    ask = {**child.ask, "items": child.ask["items"] * 2}
+    _assert_overflow(cards.ask_card(child, ask, BASE), child.code, "请逐项确认（共 30 项）")
+
+    calls = []
+
+    async def call(method, path, **kwargs):
+        calls.append(kwargs["json"])
+        if rejected and len(calls) == 1:
+            raise FeishuError(230099)
+        return {"data": {"message_id": "om_private"}}
+
+    async def fence():
+        pass
+
+    transport = FeishuTransport(
+        make_session_factory(db_engine),
+        SimpleNamespace(call=call),
+        bot_id=lead.id,
+        instance_id="test",
+        generation=1,
+        lease_fence=fence,
+    )
+    assert await transport.consume_one()
+    await db_session.refresh(item)
+    assert item.status == "sent" and item.payload["_feishu_message_id"] == "om_private"
+    assert len(calls) == (2 if rejected else 1)
+    if rejected:
+        assert f"{BASE}/work-tasks/{child.code}" in calls[1]["content"]
+        assert "请打开任务页查看和作答" in calls[1]["content"]
 
 
 async def test_items_are_checked_when_asked(db_session):

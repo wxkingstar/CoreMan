@@ -153,6 +153,11 @@ def register_runtimes(sub: Any) -> None:
     p = leaf(ops, "seats", "列出节点上各 AI 的席位", list_seats)
     node_arg(p)
     p.add_argument("provider", metavar="AI", nargs="?", choices=PROVIDERS, help="只看这种 AI")
+    backend_args(
+        leaf(
+            ops, "refresh-login", "重新检测当前席位登录，已登录时验证模型并读取额度", refresh_login
+        )
+    )
     p = leaf(ops, "seat-add", "在节点上添加席位（之后用 seat-login 登录）", seat_add)
     backend_args(p)
     p.add_argument("--label", required=True, help="席位名称，如账号主人")
@@ -802,6 +807,12 @@ async def list_seats(c: AdminClient, args: argparse.Namespace) -> int:
         print(f"{provider}：")
         print_seats(data[provider])
     return 0
+
+
+async def refresh_login(c: AdminClient, args: argparse.Namespace) -> int:
+    node = await find_node(c, args.node)
+    await c.request("POST", f"{NODES}/{node['id']}/{args.provider}/refresh-login")
+    return await list_seats(c, args)
 
 
 async def seat_add(c: AdminClient, args: argparse.Namespace) -> int:

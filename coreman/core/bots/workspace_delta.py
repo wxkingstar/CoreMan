@@ -80,7 +80,7 @@ def presync_in_flight(bot: Bot) -> bool:
     等它做完，与隔离中的员工一样拒绝。时限过了（作业没了、旧版本的回收没清掉）就不作数。"""
     return (
         bot.workspace_state == "ready"
-        and bot.workspace_phase == PRESYNC_PHASE
+        and (bot.workspace_phase or "").startswith(PRESYNC_PHASE)
         and bot.workspace_deadline is not None
         and bot.workspace_deadline > utcnow()
     )
@@ -106,6 +106,14 @@ class Pass:
     # 预同步带走的那些依赖目录在源节点上的样子（workspace_env.Entry）：隔离之后那一遍没法再看
     # 时，据此告诉员工它们可能不全。
     entries: tuple[Any, ...] = ()
+    route: str = "relay"
+    raw_pack: bool = False
+    export_s: float = 0.0
+    plan_s: float = 0.0
+    pack_s: float = 0.0
+    fetch_s: float = 0.0
+    unpack_s: float = 0.0
+    apply_s: float = 0.0
 
 
 async def enabled(session: AsyncSession) -> bool:
@@ -143,6 +151,7 @@ async def run_pass(
     final: bool,
     with_state: bool,
     planned: Callable[[int, int], Awaitable[None]] | None = None,
+    progress: Callable[[str], Awaitable[None]] | None = None,
     until: float | None = None,
     carry: Sequence[str] = (),
 ) -> Pass:
@@ -206,19 +215,23 @@ async def run_pass(
     if not source_ping.get("workspace_read_raw"):
         # 与整包复制同一条规则（copy_files_once）：旧源节点读块时还附原文，块大了会超出响应上限。
         chunk_size = min(chunk_size, transfer.LEGACY_READ_CHUNK)
+    t_export = clock()
     export = await transfer.node_call(
         source, cipher, "workspace-export", {**src, **listing, **remaining()}
     )
+    export_s = clock() - t_export
     manifest = export.get("manifest")
     limit = transfer.DIRECT_MAX_FILES if route else transfer.MAX_FILES
     if not isinstance(manifest, list) or len(manifest) > limit:
         raise ApiError(502, 502, "源文件清单无效")
+    t_plan = clock()
     plan = await transfer.node_call(
         target,
         cipher,
         "workspace-delta",
         {**dst, "action": "plan", "final": final, "manifest": manifest, **remaining()},
     )
+    plan_s = clock() - t_plan
     wanted = plan.get("need")
     if not isinstance(wanted, list):
         raise ApiError(502, 502, "目标节点的比对结果无效")
@@ -230,16 +243,36 @@ async def run_pass(
     size = sum(int(entry["size"]) for entry in need if "link" not in entry)
     if planned is not None:
         await planned(size, len(need))
+    raw_pack = bool(
+        route is not None
+        and source_ping.get("workspace_pack_raw") == 1
+        and target_ping.get("workspace_pack_raw") == 1
+    )
+    pack_timings: dict[str, float] = {}
     moving = clock()
     try:
         await transfer.transfer_pack(
-            source, target, cipher, src, dst, need, chunk_size, route=route, extra=remaining
+            source,
+            target,
+            cipher,
+            src,
+            dst,
+            need,
+            chunk_size,
+            route=route,
+            extra=remaining,
+            raw_pack=raw_pack,
+            timings=pack_timings,
+            progress=progress,
         )
     except AgentError as exc:
         if state and exc.detail == transfer.SOURCE_CHANGED:
             raise transfer.MirrorChanged from exc
         raise
     moved = clock() - moving
+    if progress is not None:
+        await progress("落位并清理旧文件")
+    t_apply = clock()
     applied = await transfer.node_call(
         target,
         cipher,
@@ -252,6 +285,7 @@ async def run_pass(
             **remaining(),
         },
     )
+    apply_s = clock() - t_apply
     # 最后一遍是严格的：清单里的每一项要么目标上原来就一样（比对时按哈希认的），要么这一遍落了位
     # （落位前核对过哈希）。源节点说带了镜像（state_included），清单里列着的会话镜像就都到了。
     mirrors = (
@@ -268,6 +302,14 @@ async def run_pass(
         transfer_seconds=moved,
         mirrors=frozenset(mirrors),
         carried=tuple(carry),
+        route="direct" if route else "relay",
+        raw_pack=raw_pack,
+        export_s=export_s,
+        plan_s=plan_s,
+        pack_s=pack_timings.get("pack_s", 0.0),
+        fetch_s=pack_timings.get("fetch_s", 0.0),
+        unpack_s=pack_timings.get("unpack_s", 0.0),
+        apply_s=apply_s,
     )
 
 
@@ -438,7 +480,7 @@ async def presync(
         # 这期间员工被删掉了。
         raise ApiError(409, 409, "迁移状态已变化，请刷新后重试") from exc
     moved = (bot.relay_server_id, bot.working_dir, bot.model) != origin
-    if bot.workspace_phase == PRESYNC_PHASE:
+    if (bot.workspace_phase or "").startswith(PRESYNC_PHASE):
         bot.workspace_phase, bot.workspace_deadline = None, None
     if stopped or moved or bot.workspace_state != "ready":
         await session.commit()
@@ -451,10 +493,18 @@ async def presync(
         log.info(
             "workspace_presynced",
             bot_id=str(bot.id),
+            route=result.route,
+            raw_pack=result.raw_pack,
             files=result.files,
             size=result.size,
             skipped=result.skipped,
             seconds=round(result.seconds, 1),
+            export_s=round(result.export_s, 1),
+            plan_s=round(result.plan_s, 1),
+            pack_s=round(result.pack_s, 1),
+            fetch_s=round(result.fetch_s, 1),
+            unpack_s=round(result.unpack_s, 1),
+            apply_s=round(result.apply_s, 1),
         )
     return result
 
@@ -517,6 +567,12 @@ async def sync_fenced(
         bot.workspace_phase = opening
         await session.commit()
 
+        async def commit_phase() -> None:
+            # 这一遍的时限可能正好在提交时到：提交照样做完（改走整包复制之前等它），会话还能用。
+            commit = asyncio.ensure_future(session.commit())
+            commits.append(commit)
+            await asyncio.shield(commit)
+
         async def planned(size: int, count: int) -> None:
             seconds = estimate_seconds(size, presynced)
             if seconds is None:
@@ -524,10 +580,11 @@ async def sync_fenced(
             # 网关据此在「正在换运行时」的提示里说大约还要多久。
             bot.workspace_eta = utcnow() + timedelta(seconds=seconds)
             bot.workspace_phase = f"同步改动的文件（{count} 项，预计 {seconds} 秒）"
-            # 这一遍的时限可能正好在提交时到：提交照样做完（改走整包复制之前等它），会话还能用。
-            commit = asyncio.ensure_future(session.commit())
-            commits.append(commit)
-            await asyncio.shield(commit)
+            await commit_phase()
+
+        async def stage_progress(detail: str) -> None:
+            bot.workspace_phase = f"同步改动的文件：{detail}"
+            await commit_phase()
 
         result: Pass | None = None
         budget: asyncio.Timeout | None = None
@@ -586,6 +643,7 @@ async def sync_fenced(
                                 final=True,
                                 with_state=state,
                                 planned=planned,
+                                progress=stage_progress,
                                 until=min(until, carry_until) if using else until,
                                 carry=using,
                             )
@@ -654,12 +712,20 @@ async def sync_fenced(
     log.info(
         "workspace_delta_synced",
         bot_id=str(bot.id),
+        route=result.route,
+        raw_pack=result.raw_pack,
         files=result.files,
         size=result.size,
         removed=result.removed,
         mirrors=len(result.mirrors),
         presync_seconds=before,
         fenced_seconds=spent,
+        export_s=round(result.export_s, 1),
+        plan_s=round(result.plan_s, 1),
+        pack_s=round(result.pack_s, 1),
+        fetch_s=round(result.fetch_s, 1),
+        unpack_s=round(result.unpack_s, 1),
+        apply_s=round(result.apply_s, 1),
     )
     bot.workspace_phase = (
         f"文件已同步（{spent} 秒）"

@@ -11,7 +11,7 @@ function field(selector: string) {
   return (node.matches('input, textarea') ? node : node.querySelector('input, textarea')) as HTMLInputElement
 }
 const skill = { id: 's1', name: 'figma', install_type: 'mcp', mcp_oauth: true } as Skill
-const account = { id: 'a1', label: '设计1', enabled: true, status: 'active', cooling_until: null, usage_today: 3, last_used_at: null, last_error: null, authorized_by: '王', authorized_at: '2026-12-11T00:00:00Z' } as const
+const account = { id: 'a1', label: '设计1', enabled: true, status: 'active', cooling_until: null, usage_today: 3, limited_today: 12, last_limited_at: '2026-12-11T01:00:00Z', last_used_at: null, last_error: null, authorized_by: '王', authorized_at: '2026-12-11T00:00:00Z' } as const
 
 it('adds an account by pasting the callback and shows usage and state', async () => {
   const before: McpPool = { enabled: true, poolable: true, accounts: [{ ...account }] }
@@ -25,6 +25,8 @@ it('adds an account by pasting the callback and shows usage and state', async ()
   const table = document.querySelector('[data-test="mcp-pool-accounts"]')!
   expect(table.textContent).toContain('设计1')
   expect(table.textContent).toContain('3')
+  expect(table.textContent).toContain(i18n.global.t('skillEditor.mcpPoolLimited'))
+  expect(Array.from(table.querySelectorAll('td')).some(cell => cell.textContent?.trim().startsWith('12'))).toBe(true)
   ;(document.querySelector('[data-test="mcp-pool-add"]') as HTMLElement).click()
   await flushPromises()
   expect(skills.mcpPoolLoginStart).toHaveBeenCalledWith('s1')

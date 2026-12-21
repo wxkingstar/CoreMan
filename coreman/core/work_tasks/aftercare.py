@@ -6,7 +6,8 @@
 - check（验收）：这件事不直接完成，交给他验收（「通过 / 退回」），`AUTO_PASS_AFTER` 没回就自动通过；
 - decide（拍板）：另起一件事交回交付的员工，由它问这个人、按他的答复办；
 - todo（人去办）：建成派给他的任务，有截止，进他的「待我处理」，到期照常提醒；
-- ai（AI 员工接着做）：建成派给那位员工的任务，等代表人叫它开工；
+- ai（AI 员工接着做）：建成派给那位员工的任务，等代表人叫它开工；原来那件事由调度员牵头的，
+  交回 PR 时转给调度员推到上线（见 `led_origin`）；
 - notice（知会）：在群里 @ 他说一声，不算待办。
 
 同一件事被退回重做、再次交付时，已经安排过的同一条（类型、对象、内容都一样）不再重复安排。
@@ -49,6 +50,8 @@ DEFAULT_DUE = timedelta(days=3)
 # 交付后的验收多久没人回就自动通过。
 AUTO_PASS_AFTER = timedelta(days=3)
 EVENT_KIND = "aftercare"
+# 安排出来的事又安排别的事：往上最多找几层。
+ORIGIN_DEPTH = 5
 
 
 class Invalid(ValueError):
@@ -186,6 +189,31 @@ async def route(
         )
         if code:
             row.related_codes = [*(row.related_codes or []), code]
+
+
+async def led_origin(session: AsyncSession, row: WorkTask) -> WorkTask | None:
+    """这件事是从哪件由调度员经手的事安排下来的（隔了几层也算），没有返回 None。
+
+    原来的群解散了也算（那件事没有了 chat_id）：转不过去由调用方停下等代表人，不当作做完。
+    """
+    code = row.code
+    for _ in range(ORIGIN_DEPTH):
+        created = await session.scalar(
+            select(WorkTaskEvent)
+            .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+            .where(WorkTask.code == code, WorkTaskEvent.kind == "created")
+            .order_by(WorkTaskEvent.id)
+            .limit(1)
+        )
+        code = str(((created.agent_detail or {}) if created else {}).get("from") or "")
+        source: WorkTask | None = await session.scalar(
+            select(WorkTask).where(WorkTask.code == code)
+        )
+        if source is None:
+            return None
+        if source.dispatcher_bot_id is not None:
+            return source
+    return None
 
 
 def _due(item: dict[str, Any]) -> datetime:

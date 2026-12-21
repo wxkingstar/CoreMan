@@ -17,6 +17,7 @@ from typing import Any, Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX, active_client_session_keys
 from coreman.core.assistants.records import (
     ASSISTANT_NOT_ACTIVE_MESSAGE,
     inactive_assistant,
@@ -32,7 +33,7 @@ from coreman.core.errors import ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.relay import node_links
-from coreman.core.relay.agent_client import AgentError, call_agent
+from coreman.core.relay.agent_client import MAX_DEADLINE, AgentError, call_agent
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.timeutils import utcnow
 
@@ -72,8 +73,13 @@ SESSION_CAPABILITY = {
 }
 
 
-def failure_message(exc: BaseException) -> str:
-    """换机失败给人看的原因：节点报的固定提示原样带上，不再只说「迁移失败」。"""
+# 直连拉取进度上报节流间隔：至少隔这么久才更新一次 workspace_phase 并提交。
+PROGRESS_THROTTLE_SECONDS = 2.0
+
+
+def failure_message(exc: BaseException, *, phase: str | None = None) -> str:
+    """换机失败给人看的原因：节点报的固定提示原样带上，并标注停在哪一步（不暴露原始异常文本）。"""
+    step = f"（{phase}）" if phase else ""
     if isinstance(exc, ApiError):
         return exc.message
     if isinstance(exc, TimeoutError):
@@ -82,7 +88,9 @@ def failure_message(exc: BaseException) -> str:
         return f"迁移失败：{exc.detail}"
     if isinstance(exc, AgentError) and exc.code in {"execution_failed", "connection_lost"}:
         return "迁移中运行时连接中断，原绑定已保留，请确认两端运行时在线后重试"
-    return "文件或记忆迁移失败，请检查运行时后重试"
+    if isinstance(exc, AgentError) and exc.code == "timeout":
+        return f"迁移超时{step}，原绑定已保留，请检查运行时负载或清理大文件后重试"
+    return f"文件或记忆迁移失败{step}，请检查运行时后重试"
 
 
 def instruction_content(bot: Bot) -> str:
@@ -124,6 +132,9 @@ async def shared_directory(
     target: RelayServer,
     directory: str,
     cipher: Cipher | None,
+    *,
+    source_ping: dict[str, Any] | None = None,
+    target_ping: dict[str, Any] | None = None,
 ) -> bool:
     """源节点的当前目录与目标节点的 `directory` 是不是共享盘上的同一份：源节点在当前目录建随机名
     文件，目标节点在 `directory` 找得到就是。不要求两边路径相同：同一块盘在各节点可以挂在不同路径。
@@ -131,8 +142,9 @@ async def shared_directory(
     任一端不支持探测、或探测本身出错都抛出，调用方不能当成不共享去复制——共享盘上的整目录
     替换会删掉不随迁移的 .env、依赖目录和开发模式 worktree。
     """
-    for relay in (source, target):
-        if (await call_agent(relay, cipher, "ping")).get("workspace_probe") != 1:
+    for relay, cached in ((source, source_ping), (target, target_ping)):
+        ping = cached if cached is not None else await call_agent(relay, cipher, "ping")
+        if ping.get("workspace_probe") != 1:
             raise ApiError(
                 409,
                 409,
@@ -301,6 +313,8 @@ async def copy_files(
     occupied: bool,
     capability: dict[str, Any],
     with_state: bool = False,
+    progress: Callable[[str], Awaitable[None]] | None = None,
+    until: float | None = None,
 ) -> set[tuple[str, str]]:
     """用源目录完全覆盖目标目录（含 .git）；目标原有内容整体替换掉。
 
@@ -324,6 +338,8 @@ async def copy_files(
             occupied=occupied,
             capability=capability,
             with_state=with_state,
+            progress=progress,
+            until=until,
         )
     except MirrorChanged:
         log.warning("workspace_state_changed_retry", bot_id=str(bot.id))
@@ -337,6 +353,8 @@ async def copy_files(
         uuid.uuid4(),
         occupied=occupied,
         capability=capability,
+        progress=progress,
+        until=until,
     )
 
 
@@ -365,7 +383,19 @@ async def copy_files_once(
     occupied: bool,
     capability: dict[str, Any],
     with_state: bool = False,
+    progress: Callable[[str], Awaitable[None]] | None = None,
+    until: float | None = None,
 ) -> set[tuple[str, str]]:
+    started = time.monotonic()
+    deadline_at = started + SWITCH_TIMEOUT if until is None else until
+
+    def remaining() -> dict[str, Any]:
+        return {"deadline": min(MAX_DEADLINE, max(1, int(deadline_at - time.monotonic())))}
+
+    async def report(text: str) -> None:
+        if progress is not None:
+            await progress(text)
+
     src: dict[str, Any] = {"working_dir": bot.working_dir, "bot_id": str(bot.id)}
     dst: dict[str, Any] = {
         "working_dir": directory,
@@ -400,21 +430,35 @@ async def copy_files_once(
         route="direct" if route else "relay",
         zone=route.get("zone") if route else None,
     )
-    export = await call_agent(source, cipher, "workspace-export", {**src, "git": git_aware})
+    await report("扫描源文件清单")
+    t0 = time.monotonic()
+    export = await call_agent(
+        source, cipher, "workspace-export", {**src, "git": git_aware, **remaining()}
+    )
+    export_s = time.monotonic() - t0
     cloned: list[dict[str, Any]] = []
     failed: list[str] = []
+    t_clone = time.monotonic()
     for repo in export.get("repos") or []:
         try:
-            await call_agent(target, cipher, "workspace-clone", {**dst, "repo": repo})
+            await call_agent(
+                target, cipher, "workspace-clone", {**dst, "repo": repo, **remaining()}
+            )
         except AgentError as exc:
             log.warning("workspace_clone_failed", bot_id=str(bot.id), detail=exc.detail)
             failed.append(repo["path"])
         else:
             cloned.append(repo)
+    clone_s = time.monotonic() - t_clone
     if failed:
+        t1 = time.monotonic()
         export = await call_agent(
-            source, cipher, "workspace-export", {**src, "git": True, "expand": failed}
+            source,
+            cipher,
+            "workspace-export",
+            {**src, "git": True, "expand": failed, **remaining()},
         )
+        export_s += time.monotonic() - t1
         again = {repo["path"]: repo for repo in export.get("repos") or []}
         if any(revision(again.get(repo["path"])) != revision(repo) for repo in cloned):
             raise ApiError(409, 409, "源文件在复制时发生变化，请重试")
@@ -425,16 +469,41 @@ async def copy_files_once(
         occupied or any(".git" in PurePosixPath(entry["path"]).parts for entry in manifest)
     ):
         raise ApiError(409, 409, "目标运行时版本较旧，不能覆盖已有目录或复制 .git，请先升级运行时")
-    await call_agent(target, cipher, "workspace-import", {**dst, "manifest": manifest})
+    t_imp = time.monotonic()
+    await call_agent(
+        target, cipher, "workspace-import", {**dst, "manifest": manifest, **remaining()}
+    )
+    import_s = time.monotonic() - t_imp
+    pack_timings: dict[str, float] = {}
+    raw_pack = bool(
+        route is not None
+        and source_capability.get("workspace_pack_raw") == 1
+        and capability.get("workspace_pack_raw") == 1
+    )
     try:
         if source_capability.get("workspace_pack") and capability.get("workspace_pack"):
-            await transfer_pack(source, target, cipher, src, dst, manifest, chunk_size, route=route)
+            await transfer_pack(
+                source,
+                target,
+                cipher,
+                src,
+                dst,
+                manifest,
+                chunk_size,
+                route=route,
+                extra=remaining,
+                raw_pack=raw_pack,
+                timings=pack_timings,
+                progress=progress,
+            )
         else:
             await transfer_each_file(source, target, cipher, src, dst, manifest, chunk_size)
     except AgentError as exc:
         if src.get("state_mirror") and exc.detail == SOURCE_CHANGED:
             raise MirrorChanged from exc
         raise
+    await report("校验并落位工作文件")
+    t_fin = time.monotonic()
     await call_agent(
         target,
         cipher,
@@ -445,11 +514,34 @@ async def copy_files_once(
             "content": instruction_content(bot),
             "replace": True,
             "repos": cloned,
+            **remaining(),
         },
+    )
+    finish_s = time.monotonic() - t_fin
+    log.info(
+        "workspace_copy_done",
+        bot_id=str(bot.id),
+        route="direct" if route else "relay",
+        files=len(manifest),
+        raw_pack=raw_pack,
+        export_s=round(export_s, 1),
+        clone_s=round(clone_s, 1),
+        import_s=round(import_s, 1),
+        pack_s=round(pack_timings.get("pack_s", 0.0), 1),
+        fetch_s=round(pack_timings.get("fetch_s", 0.0), 1),
+        unpack_s=round(pack_timings.get("unpack_s", 0.0), 1),
+        finish_s=round(finish_s, 1),
+        total_s=round(time.monotonic() - started, 1),
     )
     if export.get("state_included") is not True:
         return set()
     return carried_mirrors(manifest)
+
+
+def _format_mb(nbytes: int) -> str:
+    if nbytes < 1024 * 1024:
+        return f"{max(1, nbytes // 1024)} KB"
+    return f"{nbytes / (1024 * 1024):.1f} MB"
 
 
 async def transfer_pack(
@@ -463,39 +555,88 @@ async def transfer_pack(
     *,
     route: dict[str, Any] | None = None,
     extra: Callable[[], dict[str, Any]] | None = None,
+    raw_pack: bool = False,
+    timings: dict[str, float] | None = None,
+    progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
-    """两端都支持时整包传：源节点把清单里的文件打成一个压缩包，按块读走、写到目标，目标核对
-    大小与哈希后只按清单解开。调用次数从「每个文件至少一读一写」降到「每块一读一写」。
+    """两端都支持时整包传：源节点把清单里的文件打成包，按块读走或局域网直连拉取到目标，目标
+    核对后按清单解开。
 
-    `route` 是同一网络区里源节点的直连信息：压缩包由目标节点直接从源节点拉取，平台只下发令牌
+    `route` 是同一网络区里源节点的直连信息：包由目标节点直接从源节点拉取，平台只下发令牌
     与核对结果。拉不通且目录在中转上限之内时退回按块中转，超出上限就停下（绑定不变）。
+    `raw_pack` 为真且走直连时，协商不压缩纯 tar 并省掉整包二次哈希（由解包内联逐文件核对）。
 
-    `extra()` 给的字段并进这里发的每一条命令（增量同步给每一步带上剩下的时限 deadline）。"""
-    if not any("link" not in entry for entry in manifest):
+    `extra()` 给的字段并进这里发的每一条命令（给每一步带上剩下的时限 deadline）。"""
+    file_count = sum(1 for entry in manifest if "link" not in entry)
+    if not file_count:
         return
 
     def more() -> dict[str, Any]:
         return extra() if extra is not None else {}
 
+    async def report(text: str) -> None:
+        if progress is not None:
+            await progress(text)
+
+    use_raw = bool(route is not None and raw_pack)
+    pack_opts: dict[str, Any] = {"compress": False, "skip_pack_hash": True} if use_raw else {}
     job = {**src, "transfer_id": dst["transfer_id"]}
     token = secrets.token_hex(32) if route else None
     try:
-        create: dict[str, Any] = {**job, "action": "create", "manifest": manifest, **more()}
+        await report(f"打包文件（{file_count} 项）")
+        t_pack = time.monotonic()
+        create: dict[str, Any] = {
+            **job,
+            "action": "create",
+            "manifest": manifest,
+            **pack_opts,
+            **more(),
+        }
         if token:
             create["serve_token"] = token
         packed = await call_agent(source, cipher, "workspace-pack", create)
+        if timings is not None:
+            timings["pack_s"] = time.monotonic() - t_pack
         size, pack_hash = packed.get("size"), packed.get("hash")
-        if not isinstance(size, int) or size <= 0 or not isinstance(pack_hash, str):
+        if (
+            not isinstance(size, int)
+            or size <= 0
+            or (not use_raw and not isinstance(pack_hash, str))
+        ):
             raise ApiError(502, 502, "源文件压缩包无效")
+        t_fetch = time.monotonic()
         if route is not None and token is not None:
-            if await direct_fetch(source, target, cipher, dst, route, token, packed, manifest):
+            if await direct_fetch(
+                source, target, cipher, dst, route, token, packed, manifest, progress=progress
+            ):
+                if timings is not None:
+                    timings["fetch_s"] = time.monotonic() - t_fetch
+                await report(f"解包文件（{file_count} 项）")
+                t_unpack = time.monotonic()
                 await call_agent(
                     target,
                     cipher,
                     "workspace-unpack",
-                    {**dst, "action": "extract", "size": size, "hash": pack_hash, **more()},
+                    {
+                        **dst,
+                        "action": "extract",
+                        "size": size,
+                        "hash": pack_hash,
+                        **pack_opts,
+                        **more(),
+                    },
                 )
+                if timings is not None:
+                    timings["unpack_s"] = time.monotonic() - t_unpack
                 return
+            log.info(
+                "workspace_pack_relay_fallback",
+                bot_id=src.get("bot_id"),
+                size=size,
+                raw_pack=use_raw,
+            )
+
+        last_report = 0.0
 
         async def read(_: dict[str, Any], offset: int) -> dict[str, Any]:
             return await call_agent(
@@ -506,6 +647,7 @@ async def transfer_pack(
             )
 
         async def write(_: dict[str, Any], offset: int, chunk: dict[str, Any]) -> None:
+            nonlocal last_report
             raw = base64.b64decode(chunk["data"], validate=True)
             if len(raw) != min(chunk_size, size - offset):
                 raise ApiError(502, 502, "文件传输校验失败")
@@ -515,17 +657,27 @@ async def transfer_pack(
                 "workspace-unpack",
                 {**dst, "action": "write", "offset": offset, "data": chunk["data"], **more()},
             )
+            now_mono = time.monotonic()
+            if progress is not None and now_mono - last_report >= PROGRESS_THROTTLE_SECONDS:
+                last_report = now_mono
+                await progress(f"传输中（{_format_mb(offset + len(raw))} / {_format_mb(size)}）")
 
         steps: list[tuple[dict[str, Any], int]] = [
             ({}, offset) for offset in range(0, size, chunk_size)
         ]
         await transfer_chunks(steps, read, write)
+        if timings is not None:
+            timings["fetch_s"] = time.monotonic() - t_fetch
+        await report(f"解包文件（{file_count} 项）")
+        t_unpack = time.monotonic()
         await call_agent(
             target,
             cipher,
             "workspace-unpack",
-            {**dst, "action": "extract", "size": size, "hash": pack_hash, **more()},
+            {**dst, "action": "extract", "size": size, "hash": pack_hash, **pack_opts, **more()},
         )
+        if timings is not None:
+            timings["unpack_s"] = time.monotonic() - t_unpack
     finally:
         # 源节点的暂存压缩包用完就删；删不掉也会被过期清理扫掉，不影响结果。
         with contextlib.suppress(AgentError, TimeoutError):
@@ -548,12 +700,16 @@ async def direct_fetch(
     token: str,
     packed: dict[str, Any],
     manifest: list[dict[str, Any]],
+    *,
+    progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> bool:
     """让目标节点直接从源节点拉压缩包；拉齐返回 True。拉不通时目标节点已删掉不完整的文件，
     目录在中转上限之内返回 False（调用方接着按块中转），否则抛出。"""
     problem: str | None = "源节点没能开启局域网下载口"
     if packed.get("served"):
-        problem = await run_direct_fetch(target, cipher, dst, route, token, int(packed["size"]))
+        problem = await run_direct_fetch(
+            target, cipher, dst, route, token, int(packed["size"]), progress=progress
+        )
         if problem is None:
             return True
     log.warning(
@@ -580,6 +736,8 @@ async def run_direct_fetch(
     route: dict[str, Any],
     token: str,
     size: int,
+    *,
+    progress: Callable[[str], Awaitable[None]] | None = None,
 ) -> str | None:
     """启动目标节点的后台拉取并等它结束；成功返回 None，失败返回原因。卡住不动时直接抛出：
     后台还在写同一个文件，不能接着按块中转。"""
@@ -601,6 +759,7 @@ async def run_direct_fetch(
         return exc.detail or "目标节点没能开始拉取"
     received: object = -1
     moved_at = asyncio.get_running_loop().time()
+    last_report = 0.0
     while True:
         await asyncio.sleep(DIRECT_POLL_SECONDS)
         state = await call_agent(
@@ -613,6 +772,13 @@ async def run_direct_fetch(
         now = asyncio.get_running_loop().time()
         if state.get("received") != received:
             received, moved_at = state.get("received"), now
+            if (
+                progress is not None
+                and isinstance(received, int)
+                and now - last_report >= PROGRESS_THROTTLE_SECONDS
+            ):
+                last_report = now
+                await progress(f"局域网直连传输中（{_format_mb(received)} / {_format_mb(size)}）")
         elif now - moved_at > DIRECT_STALL_SECONDS:
             raise ApiError(
                 502,
@@ -711,8 +877,17 @@ async def copy_sessions(
     if provider not in SESSION_CAPABILITY or target.model_provider != provider:
         return set()
     if only is None:
-        rows = [
+        all_rows = [
             row for row in await sessions.list_for_bot(session, bot.id) if row.backend == provider
+        ]
+        active_api = await active_client_session_keys(
+            session, bot.id, (row.session_key for row in all_rows)
+        )
+        rows = [
+            row
+            for row in all_rows
+            if not row.session_key.startswith(CLIENT_SESSION_PREFIX)
+            or row.session_key in active_api
         ]
         ids = [row.relay_session_id for row in rows]
     else:
@@ -888,12 +1063,20 @@ async def pending_elsewhere(
             .execution_options(populate_existing=True)
         )
     )
+    active_api = await active_client_session_keys(
+        session, bot.id, (row.session_key for row in rows)
+    )
     elsewhere: dict[uuid.UUID, tuple[str, sessions.Rebound]] = {}
-    for row in rows:
+    keep_rows = [
+        row
+        for row in rows
+        if not row.session_key.startswith(CLIENT_SESSION_PREFIX) or row.session_key in active_api
+    ]
+    for row in keep_rows:
         note = sessions.rebound_of(row)
         if note is not None and note.relay_id != bot.relay_server_id:
             elsewhere[row.relay_session_id] = (row.session_key, note)
-    return {row.relay_session_id for row in rows}, elsewhere
+    return {row.relay_session_id for row in keep_rows}, elsewhere
 
 
 async def fetch_rebound(
@@ -1116,6 +1299,7 @@ async def prepare_switch(
     bot.workspace_target_relay_id, bot.workspace_target_dir = target.id, directory
     bot.workspace_deadline = utcnow() + FENCE_WINDOW
     await session.commit()
+    copy_commits: list[asyncio.Future[None]] = []
     try:
         if drain:
             await memory_transfer.drain(session, bot, cancelled=cancelled)
@@ -1245,6 +1429,21 @@ async def prepare_switch(
                 # 整包复制把目标目录整个换掉：原来留在那里的依赖目录一个都不在了。
                 replaced = mirrors is None
                 if mirrors is None:
+
+                    async def copy_progress(detail: str) -> None:
+                        # 整包复制的时限可能正好在提交进度时到：shield 让提交收完，避免 except
+                        # 分支里再刷库时会话已损坏。
+                        bot.workspace_phase = f"{COPY_PHASE}：{detail}"
+                        commit = asyncio.ensure_future(session.commit())
+                        copy_commits.append(commit)
+                        await asyncio.shield(commit)
+
+                    when = budget.when()
+                    remaining_until = (
+                        None
+                        if when is None
+                        else time.monotonic() + max(1.0, when - asyncio.get_running_loop().time())
+                    )
                     mirrors = await copy_files(
                         bot,
                         old,
@@ -1255,6 +1454,8 @@ async def prepare_switch(
                         occupied=occupied,
                         capability=capability,
                         with_state=mirroring,
+                        progress=copy_progress,
+                        until=remaining_until,
                     )
                 mirror_visible = mirroring and bool(mirrors)
                 if notes is not None:
@@ -1336,10 +1537,14 @@ async def prepare_switch(
             bot.workspace_eta = None
             return status, same_directory or shared, carried
     except (ApiError, AgentError, TimeoutError, ValueError, KeyError, OSError) as exc:
+        for commit in copy_commits:
+            with contextlib.suppress(Exception):
+                await commit
+        failed_phase = bot.workspace_phase
         log.warning(
             "workspace_migration_failed",
             bot_id=str(bot.id),
-            phase=bot.workspace_phase,
+            phase=failed_phase,
             **failure_fields(exc),
             code=getattr(exc, "code", None),
             detail=getattr(exc, "detail", None),
@@ -1351,7 +1556,7 @@ async def prepare_switch(
         # 原因留在 workspace_error / workspace_phase 给工作目录面板看，重试仍走切换运行时。
         # 目标预留一并释放，不然目标运行时会一直显示「有员工正在迁移过来」。
         bot.workspace_state, bot.workspace_phase = "ready", "迁移失败，原绑定已保留"
-        bot.workspace_error = failure_message(exc)
+        bot.workspace_error = failure_message(exc, phase=failed_phase)
         bot.workspace_eta = None
         bot.workspace_deadline, bot.workspace_operation_id = None, None
         bot.workspace_target_relay_id, bot.workspace_target_dir = None, None
@@ -1376,7 +1581,11 @@ async def release_fence(
     from coreman.core.bots.workspace_delta import PRESYNC_PHASE
 
     bot = await session.get(Bot, bot_id, with_for_update=True, populate_existing=True)
-    if bot is not None and bot.workspace_state == "ready" and bot.workspace_phase == PRESYNC_PHASE:
+    if (
+        bot is not None
+        and bot.workspace_state == "ready"
+        and (bot.workspace_phase or "").startswith(PRESYNC_PHASE)
+    ):
         expired = bot.workspace_deadline is None or bot.workspace_deadline <= utcnow()
         if presync or expired:
             # 断在增量同步的第一遍：那时还没隔离，只把「预同步」这句进度换掉。

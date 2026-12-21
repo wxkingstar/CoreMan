@@ -363,6 +363,81 @@ async def note(session: AsyncSession, ctx: TaskContext) -> str | None:
     )
 
 
+async def resolve_turn_model(
+    session: AsyncSession, session_key: str, bot: Bot, relay: RelayServer
+) -> tuple[RelayServer, str | None, str | None]:
+    """按独立 API 任务会话键解析本轮执行实例、覆盖模型与适配后的推理深度。
+
+    仅在 `requested_model` 非空时生效；未传 `model` 的老任务返回 `(relay, None, bot.effort_level)`，
+    不写任何覆盖或回退标记。当前 AI 底座不支持指定模型时，会在同一 `RuntimeNode`（共享工作目录）
+    下查找其他已启用且就绪的底座实例（如同一节点上的 Claude → Antigravity / Codex）。
+    """
+    from coreman.core.api_tasks.service import (
+        MODEL_FALLBACK_UNSUPPORTED,
+        parse_client_session_key,
+    )
+    from coreman.core.bots.relay_policy import backend_unavailable_reason
+    from coreman.core.db.models import RuntimeNode
+    from coreman.core.relay.models import effective_models, fit_effort, load_catalog
+
+    api_task_id = parse_client_session_key(session_key)
+    if api_task_id is None:
+        return relay, None, bot.effort_level
+    row = await session.get(ApiTask, api_task_id, with_for_update=True)
+    if row is None or row.bot_id != bot.id or row.requested_model is None:
+        return relay, None, bot.effort_level
+    requested = row.requested_model
+    target_relay = relay
+    fell_back = False
+    catalog = await load_catalog(session)
+    if row.model_fallback:
+        chosen = bot.model
+    elif requested == bot.model or requested in effective_models(relay, catalog):
+        chosen = requested
+    else:
+        sibling = None
+        if relay.runtime_node_id is not None:
+            node = await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+            siblings = list(
+                await session.scalars(
+                    select(RelayServer)
+                    .where(
+                        RelayServer.runtime_node_id == relay.runtime_node_id,
+                        RelayServer.is_active.is_(True),
+                        RelayServer.id != relay.id,
+                    )
+                    .order_by(RelayServer.name)
+                )
+            )
+            sibling = next(
+                (
+                    cand
+                    for cand in siblings
+                    if requested in effective_models(cand, catalog)
+                    and backend_unavailable_reason(cand, node) is None
+                    and cand.health_status != "auth_fail"
+                ),
+                None,
+            )
+        if sibling is not None:
+            target_relay = sibling
+            chosen = requested
+        else:
+            chosen = bot.model
+            fell_back = True
+    row.effective_model = chosen
+    if chosen != bot.model:
+        row.model_overridden = True
+    if fell_back:
+        row.model_fallback = True
+        row.model_fallback_reason = MODEL_FALLBACK_UNSUPPORTED
+    effort = bot.effort_level
+    if effort is not None and chosen != bot.model:
+        provider_catalog = [r for r in catalog if r.provider == target_relay.model_provider]
+        effort = fit_effort(chosen, effort, provider_catalog)
+    return target_relay, chosen, effort
+
+
 USAGE = (
     "在群里 @ 我发 `/api 绑定 <别名>`，外部程序就能用这个别名让我在本群承接 API 任务；"
     "`/api 解绑` 解除。别名 1–32 个字符，可用中文、字母、数字、`-`、`_`。"

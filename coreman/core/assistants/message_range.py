@@ -91,6 +91,7 @@ async def change(
         None,
     )
     begun = await personal.change_message_range(session, cipher, scope, message_range)
+    prefs.bot_menu_retry_at = None
     if message_range == permissions.NO_MESSAGES:
         # 攒下还没交回的消息不再交回；之后再授权消息时从那一刻起盯，不补这段时间的历史。
         await watch.forget(session, bot.id)

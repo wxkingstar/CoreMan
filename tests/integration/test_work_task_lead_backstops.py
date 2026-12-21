@@ -11,7 +11,9 @@ from sqlalchemy import select, update
 
 from coreman.core.db.models import Task, WorkTask, WorkTaskRun
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import patrol
+from coreman.core.work_tasks import aftercare, patrol
+from coreman.core.work_tasks.merge_review import PullRequest
+from coreman.core.work_tasks.service import WorkTaskError
 from coreman.runtime.worker.chat import work
 from coreman.runtime.worker.chat.models import Verdict
 from tests.integration.test_work_task_group_create import BASE
@@ -159,3 +161,118 @@ async def test_patrol_wakes_a_lead_waiting_on_people_when_subtasks_moved(
     # 子任务的动静在它上一轮之前：它看过了，不再叫。
     await _age(db_session, child, 90)
     assert await patrol.judge(db_session, row, utcnow()) is None
+
+
+async def _planned(db_session, row: WorkTask, lead, staff) -> WorkTask:
+    """调度员交付时安排给员工接着做的事，已经叫开工。"""
+    item = {"kind": "ai", "to_id": str(staff.id), "to_name": staff.name, "text": "修翻页顺序"}
+    await aftercare.route(db_session, row, [item], bot=lead, result="已上线", base_url=BASE)
+    task = await db_session.scalar(
+        select(WorkTask).where(WorkTask.related_codes.any(row.code)).order_by(WorkTask.id.desc())
+    )
+    # 开工后回复发在员工和代表人的私聊里，不在原来的群里。
+    task.status, task.claimed_at = "in_progress", utcnow()
+    task.platform, task.chat_id = "feishu", "oc_private"
+    await db_session.commit()
+    return task
+
+
+async def test_a_planned_follow_up_with_a_pr_goes_back_to_the_dispatcher(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    task = await _planned(db_session, row, lead, staff[0])
+    assert task.dispatcher_bot_id is None
+    await _ends(db_session, task, staff[0], turn, f"{task.code} 完成：测试分支上对得上 {PR}")
+    assert task.status == "waiting" and task.closed_at is None
+    assert task.assignee_bot_id == task.dispatcher_bot_id == lead.id
+    assert task.chat_id == row.chat_id and task.owners == row.owners
+    # 定了技术负责人：代表人和任务群里一样固定为他。
+    assert task.principal_pinned and str(task.principal_user_id) == row.owners["tech"]["id"]
+    # 平台定成开发类，没上线调度员也交付不了。
+    assert task.goal_kind == "development"
+    done = {"result": "做完了", "output": "做完了", "digest": "做完了"}
+    refused = await _use(db_session, task, lead, cipher, turn, "submit_result", done)
+    assert "上线才算完" in str(refused)
+    # 不用上线的（例如只是评审）改成操作类就能交付。
+    changed = await _use(
+        db_session,
+        task,
+        lead,
+        cipher,
+        turn,
+        "update_task",
+        {"detail": "只是评审别人的 PR", "goal_kind": "operation"},
+    )
+    assert changed.get("ok"), changed
+    delivered = await _use(db_session, task, lead, cipher, turn, "submit_result", done)
+    assert delivered.get("ok"), delivered
+
+
+async def test_a_planned_follow_up_of_a_follow_up_is_traced_to_the_dispatcher(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    first = await _planned(db_session, row, lead, staff[0])
+    # 没有 PR 的照常算做完，不经调度员。
+    await _ends(db_session, first, staff[0], turn, f"{first.code} 完成：查清了原因")
+    assert first.status == "done" and first.dispatcher_bot_id is None
+    second = await _planned(db_session, first, staff[0], staff[0])
+    assert (await aftercare.led_origin(db_session, second)).id == row.id
+
+
+async def test_a_pr_that_cannot_reach_the_dispatcher_waits_for_the_principal(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    disabled = await _planned(db_session, row, lead, staff[0])
+    refused = await _planned(db_session, row, lead, staff[0])
+    lead.enabled = False
+    await db_session.commit()
+    await _ends(db_session, disabled, staff[0], turn, f"{disabled.code} 完成：测过了 {PR}")
+    lead.enabled = True
+    await db_session.commit()
+
+    async def no(*args, **kwargs):
+        raise WorkTaskError(409, "代表人用不了它")
+
+    monkeypatch.setattr(work.execute, "start", no)
+    await _ends(db_session, refused, staff[0], turn, f"{refused.code} 完成：测过了 {PR}")
+    # 原来的群解散了：找得到来源、但没有群可发卡，一样停下。
+    dissolved = await _planned(db_session, row, lead, staff[0])
+    row.chat_id = None
+    await db_session.commit()
+    await _ends(db_session, dissolved, staff[0], turn, f"{dissolved.code} 完成：测过了 {PR}")
+    for task in (disabled, refused, dissolved):
+        assert task.status == "waiting" and task.closed_at is None
+        assert task.waiting_on["kind"] == "human"
+        assert task.waiting_on["user_id"] == str(task.principal_user_id)
+        assert task.assignee_bot_id == staff[0].id and task.goal_kind is None
+        assert task.chat_id == "oc_private"
+
+
+@pytest.mark.parametrize(
+    ("pr", "noted"),
+    [
+        (PullRequest("t", "abc", "open", False), True),
+        (PullRequest("t", "abc", "closed", True), False),
+        (None, False),
+    ],
+)
+async def test_a_task_given_straight_to_an_employee_still_finishes(
+    db_session, monkeypatch: pytest.MonkeyPatch, pr, noted
+):
+    """没有调度员的事不拦：照常完成，只写明 PR 还没合并。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    task = await _staff_task(db_session, row, lead, staff[0], alice)
+    task.dispatcher_bot_id = None
+    await db_session.commit()
+
+    async def read(url: str):
+        return pr
+
+    monkeypatch.setattr(work.merge_review, "read", read)
+    await _ends(db_session, task, staff[0], turn, f"{task.code} 完成：测过了{'好' * 200} {PR}")
+    assert task.status == "done" and task.assignee_bot_id == staff[0].id
+    assert task.summary.endswith("（PR #720 还没合并）") is noted
+    assert len(task.summary) <= work.SUMMARY_LIMIT

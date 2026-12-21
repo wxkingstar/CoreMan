@@ -25,9 +25,8 @@ from sqlalchemy.orm import Mapped, mapped_column
 from coreman.core.db.base import Base, TimestampMixin, enum_check
 
 TOKEN_DELIVERIES = ("env", "proxy", "mcp")
-# production：真实环境；test：测试环境（连测试库、常免登录）。
-# 管理台和 AI 员工的系统权限默认只列真实环境。
-SYSTEM_ENVIRONMENTS = ("production", "test")
+# 线上和仿真环境都操作线上数据，只有测试环境连接测试数据。
+SYSTEM_ENVIRONMENTS = ("production", "sand", "test")
 # 平台代理的批量与调用上限：列名 → (默认, 最小, 最大)。管理员只能在这个范围内按系统调整。
 PROXY_LIMITS: dict[str, tuple[int, int, int]] = {
     "batch_write_max": (1000, 1, 50000),

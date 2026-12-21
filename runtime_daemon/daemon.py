@@ -63,6 +63,7 @@ from runtime_daemon.logs import (
 from runtime_daemon.sandbox import CAPABILITY as SANDBOX_CAPABILITY
 from runtime_daemon.sandbox import EXTENSIONS, remove_tree
 from runtime_daemon.seats import (
+    CLAUDE_TOKEN,
     SeatLogins,
     Seats,
     cli_env,
@@ -170,6 +171,7 @@ ASSISTANT_ONLY_OPERATIONS = frozenset(
         "workspace-probe",
         "workspace-init",
         "workspace-remove",
+        "workspace-personal",
         assistant_skill_run.OPERATION,
         *SEAT_OPERATIONS,
         SEAT_QUOTA_PROBE,
@@ -553,7 +555,7 @@ def claude_rate_limit_windows(output: str) -> dict:
     return out
 
 
-def claude_seat_limits(env: dict, directory: Path) -> dict:
+def claude_seat_limits(env: dict, directory: Path, *, verify: bool = False) -> dict:
     """用给定席位的环境发一次最小请求，读它带回的额度。Claude 的额度只随真实请求返回；请求与
     健康检查同一种（只回 OK、不用工具、一轮），在健康检查目录里跑。"""
     path = shutil.which("claude")
@@ -572,6 +574,8 @@ def claude_seat_limits(env: dict, directory: Path) -> dict:
         "--permission-mode",
         "plan",
     ]
+    if verify:
+        command.extend(["--tools", "", "--strict-mcp-config", "--no-session-persistence"])
     try:
         proc = subprocess.Popen(
             command,
@@ -595,6 +599,22 @@ def claude_seat_limits(env: dict, directory: Path) -> dict:
         raise OperationError("额度请求没有完成") from exc
     except OSError as exc:
         raise OperationError("额度请求没有完成") from exc
+    if verify:
+        # 额度事件也可能跟着失败响应返回，只有模型确实完成才替换原凭据。
+        verified = False
+        for line in stdout.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict) and event.get("type") == "result":
+                verified = (
+                    event.get("subtype") == "success"
+                    and not event.get("is_error")
+                    and str(event.get("result", "")).strip().rstrip(".!。！").casefold() == "ok"
+                )
+        if proc.returncode != 0 or not verified:
+            raise OperationError("Token 验证未通过，请检查令牌、账号额度和网络。原登录未更改")
     windows = claude_rate_limit_windows(stdout)
     if windows:
         return {**windows, "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -650,8 +670,13 @@ class RuntimeAgent(Agent):
             home=Path(daemon.config.get("home", str(Path.home()))),
             git_hosts=tuple(daemon.git_hosts),
             sessions_dir=daemon.data_dir / "sessions" / provider,
+            data_dir=daemon.data_dir,
+            shared_delta_cache=daemon.shared_delta_cache,
         )
         self.daemon = daemon
+        from runtime_daemon.browser_files import Files
+
+        self.private_files = Files()
         # 助理专用实例不跑遍历所有工作目录的定时任务（回收记忆、刷新 worktree）。
         self.workspace_jobs = not daemon.assistant_only
         # 工作目录的删除（停用助理）只在助理专用实例上做，见 workspace.Workspace.remove。
@@ -671,6 +696,27 @@ class RuntimeAgent(Agent):
             )
 
     def dispatch(self, data: dict) -> dict:
+        if data.get("type") == "workspace-personal":
+            from runtime_daemon.workspace import Workspace
+
+            try:
+                if "assistant_turn" in data:
+                    provider, workdir, root = self.daemon.assistant.file_turns[
+                        data["assistant_turn"]
+                    ]
+                    if provider != self.provider or workdir != self.workspace(data["working_dir"]):
+                        return {"success": False}
+                elif self.assistant_only:
+                    return {"success": False}
+                else:
+                    workspace = Workspace(self, data)
+                    if not workspace.owned():
+                        return {"success": False}
+                    root = workspace.root
+                self.private_files.sweep()
+                return {"success": True, **self.private_files.run(root, data)}
+            except (KeyError, TypeError, ValueError, OSError, OperationError):
+                return {"success": False}
         if data.get("type") != assistant_skill_run.OPERATION:
             return super().dispatch(data)
         assistant = self.daemon.assistant
@@ -713,6 +759,41 @@ class RuntimeAgent(Agent):
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位的增删、登录与切换（见 seats）。不占实例锁：等管理员授权期间其它操作照常。"""
         seats, provider = self.daemon.seats, self.provider
+        if kind == "seat-login-refresh":
+            seat_id = seats.active(provider)
+            if provider == "antigravity":
+                from .antigravity import forget_antigravity_usage
+
+                forget_antigravity_usage()
+            status = cli_status(provider)
+            if status["login"] == "unknown":
+                raise OperationError("未能确认登录状态，请稍后重试")
+            if provider == "claude" and seats.claude_token(seat_id) is not None:
+                status["account"] = ""
+            with self.daemon.driver_lock:
+                cap = self.daemon.capabilities[provider]
+                if seat_id != seats.active(provider):
+                    raise OperationError("当前席位已切换，请重试")
+                for key in ("plan_type", "account_verified"):
+                    cap.pop(key, None)
+                    if key in status:
+                        cap[key] = status[key]
+                cap.update(login=status["login"], account=status.get("account", ""))
+                # 只更新当前席位。替换清单引用，避免并发的周期发现用旧结果覆盖它。
+                cap["seats"] = [
+                    {**s, "login": cap["login"], "account": cap["account"]} if s["active"] else s
+                    for s in cap["seats"]
+                ]
+                return {"success": True, "seats": cap["seats"]}
+        if kind == "seat-login-verify":
+            if (
+                seats.active(provider) != data.get("seat_id")
+                or self.daemon.capabilities[provider]["login"] != "ready"
+            ):
+                raise OperationError("当前席位登录状态已变化，请重试")
+            if self.health_check() not in (None, "auth_fail"):
+                self.probe_rate_limits(standby=False)
+            return {"success": True}
         if kind == "seat-create":
             seat_id = seats.create(provider, data.get("label"))
             result = {"success": True, "seat_id": seat_id}
@@ -744,6 +825,8 @@ class RuntimeAgent(Agent):
             )
         elif kind == "seat-login-complete":
             seat_id = seats.require(provider, data.get("seat_id"))
+            if data.get("method") == "import_token":
+                return self.import_claude_token(seat_id, data.get("token"))
             result = self.daemon.seat_logins.complete(
                 str(data.get("session_id", "")), provider, seat_id, data.get("code")
             )
@@ -784,6 +867,61 @@ class RuntimeAgent(Agent):
             self.daemon.capabilities[provider]["seats"] = states
         return {**result, "seats": states}
 
+    def import_claude_token(self, seat_id: str, token: object) -> dict:
+        import tempfile
+
+        if (
+            self.provider != "claude"
+            or not isinstance(token, str)
+            or not CLAUDE_TOKEN.fullmatch(token)
+        ):
+            raise OperationError("请粘贴 Claude Code 的完整长期令牌")
+        seats = self.daemon.seats
+        # 用干净的配置目录验证，避免因席位原有的 API Key 或其他账号仍有效而误判。
+        with tempfile.TemporaryDirectory(prefix="coreman-claude-") as tmp:
+            env = {
+                k: v
+                for k, v in os.environ.items()
+                if k
+                in (
+                    "PATH",
+                    "LANG",
+                    "HTTPS_PROXY",
+                    "HTTP_PROXY",
+                    "NO_PROXY",
+                    "NODE_EXTRA_CA_CERTS",
+                    "https_proxy",
+                    "http_proxy",
+                    "no_proxy",
+                    "SSL_CERT_FILE",
+                    "TMPDIR",
+                )
+            }
+            env.update(HOME=tmp, CLAUDE_CONFIG_DIR=tmp, CLAUDE_CODE_OAUTH_TOKEN=token)
+            limits = claude_seat_limits(env, Path(tmp), verify=True)
+        with self.daemon.seat_logins.lock:
+            self.daemon.seat_logins.close_seat("claude", seat_id)
+        with self.daemon.driver_lock:
+            seats.require("claude", seat_id)
+            try:
+                seats.save_claude_token(seat_id, token, imported=True)
+            except OSError:
+                raise OperationError("无法保存长期令牌") from None
+            cap = self.daemon.capabilities["claude"]
+            if seat_id == seats.active("claude"):
+                cap.update(account="", login="ready")
+                cap.pop("plan_type", None)
+                cap.pop("account_verified", None)
+                self.daemon.rotate_driver("claude")
+            states = [
+                {**s, "login": "ready", "account": "", "auth": "token", "token_expires_at": None}
+                if s["id"] == seat_id
+                else s
+                for s in cap["seats"]
+            ]
+            cap["seats"] = states
+        return {"success": True, "seats": states, "rate_limits": limits}
+
     def claude_limits(self, socket_path: Path | None = None) -> dict | None:
         path = socket_path or self.daemon.socket_path(self.provider)
         with httpx.Client(
@@ -799,7 +937,7 @@ class RuntimeAgent(Agent):
                 raise OperationError("读取驱动额度失败") from exc
         return data if isinstance(data, dict) else None
 
-    def health_check(self) -> None:
+    def health_check(self) -> str | None:
         start = time.monotonic()
         status, detail = "unknown", ""
         kind, verified, actual_model = "driver", False, None
@@ -908,8 +1046,10 @@ class RuntimeAgent(Agent):
         )
         if self.daemon.driver_gen[self.provider] == generation:
             self.last_model_check = time.time()
+            return status
+        return None
 
-    def probe_rate_limits(self) -> None:
+    def probe_rate_limits(self, *, standby: bool = True) -> None:
         with self.daemon.driver_lock:
             generation = self.daemon.driver_gen[self.provider]
             seat_id = self.daemon.driver_seats.get(
@@ -943,7 +1083,7 @@ class RuntimeAgent(Agent):
                 is_current=lambda: self.daemon.driver_gen[self.provider] == generation,
             )
         finally:
-            if self.provider == "codex":
+            if standby and self.provider == "codex":
                 self.probe_standby_seats(seat_id)
 
     def probe_standby_seats(self, current: str) -> None:
@@ -1085,6 +1225,13 @@ class Daemon:
         self.driver_seats: dict[tuple[str, int], str] = {}
         self.retired: list[tuple[str, int, subprocess.Popen]] = []
         self.driver_lock = threading.RLock()
+        # 同台守护进程下所有 provider 共用一份增量同步哈希缓存，避免按后端重复加载 25 万条。
+        self.shared_delta_cache: tuple[threading.Lock, dict, dict, dict[str, bool]] = (
+            threading.Lock(),
+            {},
+            {},
+            {"loaded": False},
+        )
         self.seats = Seats(
             self.data_dir, self.config, self.save, Path(self.config.get("home", str(Path.home())))
         )
@@ -1485,10 +1632,10 @@ class Daemon:
                 "login": status.get("login", "unknown"),
                 "active": seat_id == active,
             }
-            expires = self.seats.claude_token_expires(seat_id) if provider == "claude" else None
-            if expires is not None:
+            saved = self.seats.claude_token(seat_id) if provider == "claude" else None
+            if saved is not None:
                 # 长期令牌读不到账号；配置目录里留下的旧账号不一定是它，不报。
-                state.update(account="", auth="token", token_expires_at=expires)
+                state.update(account="", auth="token", token_expires_at=saved["expires_at"])
             states.append(state)
         return states
 
@@ -1625,9 +1772,11 @@ class Daemon:
                     cap.pop(key, None)
             if cap["installed"]:
                 cap["seat_switch_v1"] = True
+                cap["login_refresh_v1"] = True
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["claude_setup_token_v1"] = provider == "claude"
+                cap["claude_token_import_v1"] = provider == "claude"
                 cap["seats"] = await asyncio.to_thread(self.seat_states, provider, cap)
             # 心跳只能看到完整的清单。检查期间有席位操作完成时，保留操作返回的新状态。
             with self.driver_lock:

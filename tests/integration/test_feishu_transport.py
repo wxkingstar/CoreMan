@@ -762,6 +762,176 @@ async def finish(factory, row, answer):
         await session.commit()
 
 
+class MembersAPI(FakeAPI):
+    def __init__(self, *, denied=False):
+        super().__init__()
+        self.pages = []
+        self.denied = denied
+
+    async def call(self, method, path, **kwargs):
+        if path != "/open-apis/im/v1/chats/oc1/members":
+            return await super().call(method, path, **kwargs)
+        assert method == "GET" and kwargs["params"]["member_id_type"] == "open_id"
+        cursor = kwargs["params"].get("page_token")
+        self.pages.append(cursor)
+        if cursor is None:
+            return {
+                "data": {
+                    "items": [
+                        {"name": "小吴", "member_id": "ou_wu"},
+                        {"name": "小李", "member_id": "ou_li1"},
+                        {"name": "机器人", "member_id": "ou_bot", "is_agent": True},
+                    ],
+                    "has_more": True,
+                    "page_token": "next",
+                }
+            }
+        if self.denied:
+            raise FeishuError(99991672)
+        return {
+            "data": {
+                "items": [
+                    {"name": "陈小明", "member_id": "ou_chen"},
+                    {"name": "小李", "member_id": "ou_li2"},
+                ],
+                "has_more": False,
+            }
+        }
+
+
+@pytest.mark.parametrize("also_notify", [False, True])
+async def test_group_reply_highlights_asker_but_only_notifies_others(
+    db_session, db_engine, also_notify
+):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {
+        **row.reply_context,
+        "chat_type": "group",
+        "requester_open_id": "ou_wu",
+    }
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await finish(factory, row, "@小吴 收到。" + (" @陈小明 请看一下。" if also_notify else ""))
+    await transport.round()
+    await transport.round()
+    [final] = card_puts(api)
+    assert "<at id=ou_wu></at>" in str(final)
+    posts = [b for _, _, b in api.calls if b.get("msg_type") == "post"]
+    if also_notify:
+        [post] = posts
+        assert json.loads(post["content"])["zh_cn"]["content"][0] == [
+            {"tag": "at", "user_id": "ou_chen"}
+        ]
+    else:
+        assert not posts
+
+
+@pytest.mark.parametrize("rich", [True, False])
+async def test_group_mentions_highlight_and_notify_once_on_final(db_session, db_engine, rich):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {**row.reply_context, "chat_type": "group"}
+    await streams.update(db_session, row.task_id, pending_text="@小李 草稿", thinking_md="@小李")
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    transport.rich_cards = rich
+    await transport.round()
+    assert not api.pages
+    await finish(factory, row, "@小吴 已收到。\n\n@陈小明 请看一下。@小吴，稍等。")
+    await transport.round()
+    await transport.round()
+    [final] = card_puts(api)
+    content = "".join(e["content"] for e in final["body"]["elements"] if e["tag"] == "markdown")
+    assert "<at id=ou_wu></at>" in content and "<at id=ou_chen></at>" in content
+    assert "ou_" not in final["config"]["summary"]["content"]
+    assert api.pages == [None, "next"]
+    [(path, post)] = [(p, b) for _, p, b in api.calls if b.get("msg_type") == "post"]
+    assert path == "/open-apis/im/v1/messages/om_1/reply"
+    assert json.loads(post["content"])["zh_cn"]["content"][0] == [
+        {"tag": "at", "user_id": "ou_wu"},
+        {"tag": "at", "user_id": "ou_chen"},
+    ]
+
+
+@pytest.mark.parametrize(
+    ("chat_type", "denied", "answer"),
+    [
+        ("single", False, "@小吴 私聊"),
+        ("group", True, "@小吴 成员列表不全"),
+        ("group", False, "@小李 @机器人 @所有人 @未知 @小吴甲"),
+        ("group", False, "> 示例 `code` @小吴 不要提醒"),
+        (
+            "group",
+            False,
+            "test@小吴.com [@小吴](https://test.cn) `@小吴`\n\n> @小吴 引用\n\n```\n@小吴\n```",
+        ),
+    ],
+)
+async def test_no_unintended_mentions(db_session, db_engine, chat_type, denied, answer):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {**row.reply_context, "chat_type": chat_type}
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI(denied=denied)
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await finish(factory, row, answer)
+    await transport.round()
+    [final] = card_puts(api)
+    assert "<at id=" not in str(final)
+    assert not any(body.get("msg_type") == "post" for _, _, body in api.calls)
+    if chat_type == "single":
+        assert not api.pages
+    if denied:
+        assert api.pages == [None, "next"]
+    if denied or answer.startswith("@小李"):
+        body = final["body"]["elements"][-1]["content"]
+        assert body == answer.replace("@", "")
+
+
+async def test_mentions_on_continuation_cards_only_notify_once(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {**row.reply_context, "chat_type": "group"}
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await finish(factory, row, "@小吴 开始\n\n" + "内容\n\n" * 4000 + "@小吴 @陈小明 结束")
+    await transport.round()
+    extra = [
+        b["content"]
+        for _, p, b in api.calls
+        if p.endswith("/messages") and b.get("msg_type") == "interactive"
+    ]
+    assert extra and "小吴 陈小明 结束" in extra[-1]
+    assert all("<at " not in card for card in extra)
+    [post] = [b for _, _, b in api.calls if b.get("msg_type") == "post"]
+    assert post["content"].count('"tag":"at"') == 2
+
+
+async def test_group_mentions_on_post_fallback_keep_images(db_session, db_engine):
+    bot, row, generation = await seed(db_session)
+    row.reply_context = {**row.reply_context, "chat_type": "group"}
+    db_session.add(FeishuDelivery(task_id=row.task_id, fallback=True))
+    await db_session.commit()
+    factory, api = make_session_factory(db_engine), MembersAPI()
+    transport = FeishuTransport(
+        factory, api, bot_id=bot.id, instance_id="old", generation=generation
+    )
+    await finish(factory, row, "@小吴 请查收\n![图](img_v3_up)")
+    await transport.round()
+    [post] = [b for _, _, b in api.calls if b.get("msg_type") == "post"]
+    rows = json.loads(post["content"])["zh_cn"]["content"]
+    assert rows[0] == [{"tag": "at", "user_id": "ou_wu"}]
+    assert rows[-1] == [{"tag": "img", "image_key": "img_v3_up"}]
+
+
 async def test_final_answer_is_compiled_into_rich_card_with_summary(db_session, db_engine):
     bot, row, generation = await seed(db_session)
     factory, api = make_session_factory(db_engine), FakeAPI()

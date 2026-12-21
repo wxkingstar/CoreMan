@@ -13,9 +13,10 @@ import { useAuthStore } from '@/stores/auth'
 vi.mock('@/api/admin', () => ({ bots: { list: vi.fn().mockResolvedValue({ items: [], total: 0 }) } }))
 vi.mock('@/api/skills', () => ({ allSkills: vi.fn().mockResolvedValue([]) }))
 const guide = { id: 'sk1', name: 'lookup-guide', enabled: true, security_level: 'public', user_env_vars: {} }
-vi.mock('@/api/infrastructure', () => ({
+vi.mock('@/api/infrastructure', async importOriginal => ({
+  ...await importOriginal<typeof import('@/api/infrastructure')>(),
   systems: { providers: vi.fn(), list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), grants: vi.fn(), saveGrants: vi.fn(), catalog: vi.fn(), refreshCatalog: vi.fn() },
-  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn() },
+  credentials: { clients: vi.fn(), keys: vi.fn(), create: vi.fn(), update: vi.fn(), rotate: vi.fn(), rotateKey: vi.fn(), silentWriteOptions: vi.fn(), groupRoutes: vi.fn(), groupRouteOptions: vi.fn() },
   systemBatches: { list: vi.fn(), stop: vi.fn() },
 }))
 const erp = { key: 'erp', name: 'ERP', description: '', base_url: 'https://erp.example', openapi_url: '', enabled: true, sort_order: 0, default_for_all_bots: false, allowed_bot_ids: null, version: 1 }
@@ -255,6 +256,34 @@ describe('Infrastructure management', () => {
     expect(wrapper.find('.scope-tags').text()).toContain(i18n.global.t('infra.scopeNames.push'))
     wrapper.unmount()
   })
+  it('shows the six delivery modes and keeps the group dialog guide independent', async () => {
+    const client = { app_key: 'alerts', name: 'Alerts', scopes: ['tasks'], bot_ids: ['b1'], silent_writes: [], enabled: true, version: 1, last_used_at: null, has_secret: true }
+    vi.mocked(credentials.clients).mockResolvedValue({ items: [client], total: 1, page: 1, per_page: 50 })
+    vi.mocked(credentials.groupRoutes).mockResolvedValue([])
+    vi.mocked(credentials.groupRouteOptions).mockResolvedValue({ bot_chats: [], alert_sources: [], service_users: [] })
+    const wrapper = mount(CredentialsView, { global: { plugins }, attachTo: document.body })
+    await flushPromises()
+    const guide = wrapper.get('details.mode-guide')
+    expect(guide.attributes('open')).toBeUndefined()
+    await guide.get('summary').trigger('click')
+    expect(guide.attributes('open')).toBeDefined()
+    expect(guide.findAll('tbody tr').map(row => [
+      ...row.findAll('td').slice(0, 2).map(cell => cell.text()),
+      ...row.findAll('svg[role="img"]').map(icon => icon.attributes('aria-label')),
+    ])).toEqual([
+      ['false', '省略', '是', '否', '否'],
+      ['true', '省略', '否', '否', '否'],
+      ['false', 'false', '是', '是', '是'],
+      ['true', 'false', '否', '是', '是'],
+      ['false', 'true', '是', '否', '否'],
+      ['true', 'true', '否', '否', '否'],
+    ])
+    expect(wrapper.get('a[href*="business-system-tasks"]').attributes('href')).toBe('/docs/business-system-tasks#承接模式与参数速查')
+    await wrapper.get('[data-test="client-groups"]').trigger('click')
+    await flushPromises()
+    expect(document.querySelector<HTMLDetailsElement>('.el-dialog .mode-guide')?.open).toBe(false)
+    wrapper.unmount()
+  })
   it('asks which AI employees a tasks client may drive and saves them', async () => {
     const { bots } = await import('@/api/admin')
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ id: 'b1', name: '录入助手', bot_key: 'intake', platform: 'feishu' }, { id: 'b2', name: '企微', bot_key: 'wx', platform: 'wecom' }], total: 2 } as never)
@@ -265,8 +294,10 @@ describe('Infrastructure management', () => {
     const vm = wrapper.vm as unknown as { form: { app_key: string; name: string; scopes: string[]; bot_ids: string[] }; botOptions: { id: string }[]; save: () => Promise<void> }
     expect(vm.botOptions.map(o => o.id)).toEqual(['b1'])
     expect(document.querySelector('[data-test="client-task-bots"]')).toBeNull()
+    expect(document.querySelector('.el-dialog .mode-guide')).toBeNull()
     vm.form.app_key = 'intake'; vm.form.name = '录入'; vm.form.scopes = ['tasks']; await flushPromises()
     expect(document.querySelector('[data-test="client-task-bots"]')).not.toBeNull()
+    expect(document.querySelector<HTMLDetailsElement>('.el-dialog .mode-guide')?.open).toBe(false)
     vm.form.bot_ids = ['b1']
     await vm.save(); await flushPromises()
     expect(credentials.create).toHaveBeenCalledWith(expect.objectContaining({ scopes: ['tasks'], bot_ids: ['b1'] }))
@@ -352,39 +383,51 @@ describe('Infrastructure management', () => {
     expect(systems.saveGrants).toHaveBeenCalledWith('assistant1', ['erp', 'stock'], 5, ['erp', 'stock'])
     wrapper.unmount()
   })
-  it('lists production systems by default and switches to the test tab', async () => {
+  it.each(['sand', 'test'])('defaults to production and creates a system under %s', async env => {
     vi.mocked(systems.create).mockResolvedValue(erp)
     const wrapper = mount(SystemsView, { global: { plugins }, attachTo: document.body })
     await flushPromises()
     expect(systems.list).toHaveBeenLastCalledWith(1, 'production')
     const tabs = wrapper.get('[data-test="environment-tabs"]').findAll('.el-tabs__item')
-    await tabs.find(tab => tab.text() === i18n.global.t('infra.environments.test'))!.trigger('click'); await flushPromises()
-    expect(systems.list).toHaveBeenLastCalledWith(1, 'test')
-    // 在测试环境标签里新建，环境默认是测试环境并随保存提交
+    await tabs.find(tab => tab.text() === i18n.global.t(`infra.environments.${env}`))!.trigger('click'); await flushPromises()
+    expect(systems.list).toHaveBeenLastCalledWith(1, env)
+    expect(wrapper.text().includes(i18n.global.t('infra.sandWarning'))).toBe(env === 'sand')
     await wrapper.get('[data-test="create-system"]').trigger('click'); await flushPromises()
     const vm = wrapper.vm as unknown as { form: typeof erp & { environment: string } }
-    expect(vm.form.environment).toBe('test')
-    vm.form.key = 'erp_test'; vm.form.name = 'ERP test'
+    expect(vm.form.environment).toBe(env)
+    vm.form.key = 'erp_' + env; vm.form.name = 'ERP ' + env
     document.querySelector<HTMLButtonElement>('[data-test="save-system"]')!.click(); await flushPromises()
-    expect(systems.create).toHaveBeenCalledWith(expect.objectContaining({ key: 'erp_test', environment: 'test' }))
+    expect(systems.create).toHaveBeenCalledWith(expect.objectContaining({ key: 'erp_' + env, environment: env }))
     wrapper.unmount()
   })
-  it('shows only production systems in grants until the test tab is opened, keeping ticks across tabs', async () => {
+  it('separates grants by environment and preserves selections across tabs', async () => {
     const test = { ...erp, key: 'erp_test', name: 'ERP test', environment: 'test' as const }
-    vi.mocked(systems.list).mockResolvedValue({ ...page, total: 2, items: [erp, test] })
+    const sand = { ...erp, key: 'erp_sand', name: 'ERP Sand', environment: 'sand' as const }
+    vi.mocked(systems.list).mockResolvedValue({ ...page, total: 3, items: [erp, sand, test] })
     vi.mocked(systems.grants).mockResolvedValue({ is_assistant: false, system_keys: ['erp', 'erp_test'], write_keys: [], version: 2 })
-    vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp_test'], write_keys: [], version: 3 })
+    vi.mocked(systems.saveGrants).mockResolvedValue({ system_keys: ['erp', 'erp_test', 'erp_sand'], write_keys: [], version: 3 })
     const wrapper = mount(SystemGrants, { props: { botId: 'bot1' }, global: { plugins } })
     await flushPromises()
     expect(wrapper.text()).toContain('ERP')
     expect(wrapper.text()).not.toContain('ERP test')
     const tabs = wrapper.get('[data-test="grants-environment-tabs"]').findAll('.el-tabs__item')
-    expect(tabs.map(tab => tab.text())).toEqual([`${i18n.global.t('infra.environments.production')}（1）`, `${i18n.global.t('infra.environments.test')}（1）`])
+    expect(wrapper.text()).not.toContain('ERP Sand')
+    expect(tabs.map(tab => tab.text())).toEqual([
+      `${i18n.global.t('infra.environments.production')}（1）`,
+      `${i18n.global.t('infra.environments.sand')}（0）`,
+      `${i18n.global.t('infra.environments.test')}（1）`,
+    ])
     await tabs[1].trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('ERP Sand')
+    expect(wrapper.text()).toContain(i18n.global.t('infra.sandWarning'))
+    expect(wrapper.findAll('.grant-cell')).toHaveLength(1)
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    expect(tabs[1].text()).toContain('（1）')
+    await tabs[2].trigger('click'); await flushPromises()
     expect(wrapper.text()).toContain('ERP test')
-    const vm = wrapper.vm as unknown as { keys: string[]; save: () => Promise<void> }
-    vm.keys = ['erp_test']; await vm.save(); await flushPromises()
-    expect(systems.saveGrants).toHaveBeenCalledWith('bot1', ['erp_test'], 2, [])
+    expect(wrapper.text()).not.toContain('ERP Sand')
+    await wrapper.get('[data-test="save-grants"]').trigger('click'); await flushPromises()
+    expect(systems.saveGrants).toHaveBeenCalledWith('bot1', ['erp', 'erp_test', 'erp_sand'], 2, [])
     wrapper.unmount()
   })
   it('shows batch writes in their own tab, loaded only when opened', async () => {

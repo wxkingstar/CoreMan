@@ -1,5 +1,5 @@
-// 版本功能介绍：按天记录合进 main 的、使用者看得到的变化（北京时间）。
-// 新增一天时在数组最前面加一项；只写使用者能感知的变化，测试、CI 与纯重构不写。
+// 每日工作流按北京时间从合入 main 的 PR 生成记录，保留手写说明和显式版本号。
+import generated from './dailyReleases.json' with { type: 'json' }
 // GitHub Release 也从这里生成（web/scripts/github-releases.mjs），改了这里会同步更新。2026-12-16（v1.0.0）起每天是一个补丁版本：
 // 不写 version 时自动接着前一天加第三位（v1.0.1、v1.0.2…），过完这一天由每日工作流打标签、发镜像；要跳到 v1.1.0 等就在那天写明 version。
 
@@ -53,7 +53,42 @@ export function versionsOf(days: ReleaseDay[]): Map<string, string> {
   return versions
 }
 
-export const RELEASE_NOTES: ReleaseDay[] = [
+export const MANUAL_NOTES: ReleaseDay[] = [
+  {
+    date: '2026-12-19',
+    title: 'API 设置页可对照六种任务模式，员工排行按 Token 用量排序',
+    items: [
+      { type: 'improved', area: 'systems', text: 'API 设置页和对接文档列出六种任务模式，可以对照群聊和私聊中沿用哪些上下文、谁能看到回复、写操作何时需要确认。', prs: [772, 773] },
+      { type: 'improved', area: 'console', text: 'AI 员工排行显示 Token 用量合计，按用量从高到低列出前 50 名。', prs: [774] },
+      { type: 'fixed', area: 'feishu', text: '采纳推荐方案后，卡片上的操作区立即置灰并移除按钮，避免重复提交。', prs: [771] },
+    ],
+  },
+  {
+    date: '2026-12-18',
+    title: '飞书任务群减少重复提醒，业务系统标明仿真环境的数据影响',
+    items: [
+      { type: 'new', area: 'systems', text: '业务系统区分线上、仿真和测试环境。选择仿真环境时会提示操作会影响线上数据。', prs: [767] },
+      { type: 'improved', area: 'console', text: '账号额度条用细线标出当前周期已经过去的时间，悬停可查看详情，方便对比用量和时间进度。', prs: [765, 766] },
+      { type: 'improved', area: 'tasks', text: '任务卡住时，决策卡列出可选方案，方便直接选择下一步。', prs: [768] },
+      { type: 'fixed', area: 'feishu', text: '群回复里的文字 @ 会按群成员匹配并合并提醒。只读排查交接后只回复一次，避免重复提醒提问人。', prs: [764, 769] },
+      { type: 'fixed', area: 'tasks', text: '子任务有结果后，即使调度员已结束等待，也会收到结果并继续处理。', prs: [763] },
+      { type: 'fixed', area: 'tasks', text: '发布前核对实际上线版本，避免把手动触发工作流时的提交误认为已上线的版本。', prs: [768, 770] },
+    ],
+  },
+  {
+    date: '2026-12-17',
+    title: '个人助理默认按需响应，工作台按账号展示剩余额度',
+    items: [
+      { type: 'new', area: 'assistant', text: '个人助理默认不主动盯消息，仍可随时交办任务。本人可开启「盯消息」，紧急待跟进事项通过飞书卡片提醒，办结后卡片显示处理结果。', prs: [755, 756] },
+      { type: 'new', area: 'assistant', text: '管理员可统一配置助理能访问的域名、技能和 MCP 服务，预设技能环境。个人身份的 MCP 写操作逐次通过 Tower 审批。', prs: [748, 750, 753] },
+      { type: 'new', area: 'console', text: '工作台按 Claude、GPT、Antigravity 和 OpenCode 分区展示账号的 7 天和 5 小时额度，排除私有运行时账号。', prs: [751, 754] },
+      { type: 'new', area: 'systems', text: '自 v1.0.0 发布后，个人凭证表单可以直接向业务系统投递密钥，浏览器获取的密钥也可在本人确认后直接投递。', prs: [730, 733] },
+      { type: 'improved', area: 'tasks', text: '问题卡完整显示背景，报告中的待定问题逐条列出，代选的答案可以逐条修改。任务群里向实际报告问题的人确认，只读排查不再弹确认卡。', prs: [746, 760, 762] },
+      { type: 'improved', area: 'console', text: '首页额度表适配手机屏幕，「我的助理」概览卡片支持窄屏和深色模式。', prs: [729, 759] },
+      { type: 'fixed', area: 'runtime', text: '添加席位后立即显示登录和上报进度，修复 OpenCode 已登录仍显示待登录的问题。普通员工切换运行时时不再列出助理专用节点。', prs: [749, 757, 758] },
+      { type: 'fixed', area: 'runtime', text: '数据库短暂不可用时，进行中的对话可以继续。手动停止的任务不再误报超时。', prs: [736, 743] },
+    ],
+  },
   {
     date: '2026-12-16',
     version: 'v1.0.0',
@@ -919,3 +954,21 @@ export const RELEASE_NOTES: ReleaseDay[] = [
     ],
   },
 ]
+
+export function combineNotes(automatic: ReleaseDay[]): ReleaseDay[] {
+  const days = new Map(MANUAL_NOTES.map(day => [day.date, day]))
+  for (const day of automatic) {
+    const manual = days.get(day.date)
+    if (!manual) {
+      days.set(day.date, day)
+      continue
+    }
+    const covered = new Set(manual.items.flatMap(item => item.prs ?? []))
+    const extra = day.items.filter(item => item.prs?.some(pr => !covered.has(pr)))
+    days.set(day.date, { ...manual, items: [...manual.items, ...extra] })
+  }
+  return [...days.values()].sort((a, b) => b.date.localeCompare(a.date))
+}
+
+export const DAILY_NOTES = generated as ReleaseDay[]
+export const RELEASE_NOTES = combineNotes(DAILY_NOTES)

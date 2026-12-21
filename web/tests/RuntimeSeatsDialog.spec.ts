@@ -207,6 +207,34 @@ describe('RuntimeSeatsDialog', () => {
     wrapper.unmount()
   })
 
+  it('imports an existing Claude token without an OAuth session and masks the input', async () => {
+    const wrapper = mountDialog({ seat_switch_v1: true, claude_token_import_v1: true, seats: [seat('default', '', true)] })
+    await flushPromises()
+    await click('[data-test="import-token-default"]')
+    expect(q('[data-test="seat-login-link"]')).toBeNull()
+    expect(q('input[type="password"][data-test="seat-import-token"]')).toBeTruthy()
+    await type('[data-test="seat-import-token"]', 'abc#state')
+    expect(q<HTMLButtonElement>('[data-test="seat-login-finish"]')!.disabled).toBe(true)
+    const token = 'sk-ant-oat01-' + 'B'.repeat(60)
+    await type('[data-test="seat-import-token"]', `export CLAUDE_CODE_OAUTH_TOKEN="${token}"`)
+    await click('[data-test="seat-login-finish"]')
+    expect(runtimeSeats.completeLogin).toHaveBeenLastCalledWith('n1', 'claude', 'default', { method: 'import_token', token })
+    wrapper.unmount()
+  })
+
+  it('lets the user move a token pasted in the code field to the import dialog', async () => {
+    const wrapper = mountDialog({ seat_switch_v1: true, claude_token_import_v1: true, seats: [seat('default', '', true)] })
+    await flushPromises()
+    await click('[data-test="login-default"]')
+    const token = 'sk-ant-oat01-' + 'A'.repeat(60)
+    await type('[data-test="seat-login-code"]', token)
+    expect(q<HTMLButtonElement>('[data-test="seat-login-finish"]')!.disabled).toBe(true)
+    await click('[data-test="switch-to-import"]')
+    await click('[data-test="seat-login-finish"]')
+    expect(runtimeSeats.completeLogin).toHaveBeenLastCalledWith('n1', 'claude', 'default', { method: 'import_token', token })
+    wrapper.unmount()
+  })
+
   it('pauses the current seat and resumes it', async () => {
     const wrapper = mountDialog({ seat_switch_v1: true, seats: [seat('default', '', true)] })
     await flushPromises()

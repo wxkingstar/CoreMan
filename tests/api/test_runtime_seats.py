@@ -736,3 +736,71 @@ async def test_members_cannot_pause_seats(client, db_session):
     node, _ = await prepare(client, db_session, role="member")
     denied = await client.post(f"{base(node)}/default/pause")
     assert denied.status_code == 403
+
+
+@pytest.mark.parametrize("ready", [True, False])
+async def test_refresh_login_checks_model_only_when_signed_in(
+    client, db_session, monkeypatch, ready
+):
+    node, _ = await prepare(client, db_session)
+    url = f"/api/admin/runtime-nodes/{node.id}/claude/refresh-login"
+    assert (await client.post(url)).status_code == 409
+    node.capabilities = {"claude": {**node.capabilities["claude"], "login_refresh_v1": True}}
+    await db_session.commit()
+    calls = []
+
+    async def agent(relay, cipher, operation, payload):
+        calls.append((operation, payload))
+        states = seats(extra=False)
+        states[0].update(
+            login="ready" if ready else "required", account="new@example.com" if ready else ""
+        )
+        return {"success": True, "seats": states}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    response = await client.post(url)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(node)
+    assert node.capabilities["claude"]["login"] == ("ready" if ready else "required")
+    expected = [("seat-login-refresh", {})]
+    if ready:
+        expected.append(("seat-login-verify", {"seat_id": "default"}))
+    assert calls == expected
+
+
+async def test_import_claude_token_updates_quota_without_returning_secret(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    path = f"{base(node)}/default/login/complete"
+    token = "sk-ant-oat01-" + "B" * 60
+    body = {"method": "import_token", "token": token}
+    calls = []
+
+    async def agent(relay, cipher, operation, payload):
+        calls.append(operation)
+        assert payload == {**body, "seat_id": "default"}
+        return {
+            "success": True,
+            "seats": [{"id": "default", "active": True, "login": "ready", "auth": "token"}],
+            "rate_limits": {"five_hour": {"used_percentage": 12}},
+        }
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    assert (await client.post(path, json=body)).status_code == 422
+    node.capabilities = {"claude": {**node.capabilities["claude"], "claude_token_import_v1": True}}
+    relay.health_status = "auth_fail"
+    await db_session.commit()
+    for bad in (token + ";bad", token * 40, "bad-code#state"):
+        response = await client.post(path, json={**body, "token": bad})
+        assert response.status_code == 422 and bad not in response.text
+    assert not calls
+    response = await client.post(path, json=body)
+    assert response.status_code == 200 and token not in response.text
+    assert calls == ["seat-login-complete"]
+    await db_session.refresh(relay)
+    assert relay.health_status == "healthy" and relay.rate_limit_5h_used_pct == 12
+    await db_session.refresh(node)
+    assert token not in str(node.capabilities)
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "runtime.seat_login"))
+    assert audit and token not in str(audit.diff)

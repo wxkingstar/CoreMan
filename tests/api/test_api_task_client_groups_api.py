@@ -435,12 +435,25 @@ async def test_new_session_also_works_without_silent(client, db_session):
     assert trigger is not None and trigger.target["chat_id"] == "oc_alerts"
 
 
-async def test_new_session_needs_group_delivery(client, db_session):
+async def test_private_chat_allows_new_session_and_rejects_false_with_model(client, db_session):
     await _setup(client, db_session)
     client.auth = Signed("monitor", "client-secret")
-    refused = await client.post(
+    # 私聊模式默认独立会话：传 new_session=true 不再报 422（此处因 alice 未私聊过员工返回 409）。
+    ok_param = await client.post(
         "/api/infra/tasks/run",
         json={"bot_key": "sales_bot", "prompt": "查一下", "user": "alice", "new_session": True},
+    )
+    assert ok_param.status_code == 409
+    # 指定 model 时显式传 new_session=false 必须返回 422。
+    refused = await client.post(
+        "/api/infra/tasks/run",
+        json={
+            "bot_key": "sales_bot",
+            "prompt": "查一下",
+            "user": "alice",
+            "model": "claude-sonnet-4-6",
+            "new_session": False,
+        },
     )
     assert refused.status_code == 422 and "new_session" in refused.json()["message"]
 

@@ -20,6 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import (
     approvals,
+    bot_menu,
     cold_start,
     dispatch,
     jobs,
@@ -258,6 +259,14 @@ async def step_destroy(
     await notify_bot_changed(session, bot.id)
     finish(row, "done")
     if row.purge:
+        await bot_menu.clear_user_menu(
+            session,
+            messenger,
+            owner_id=row.owner_id,
+            platform_app_id=row.platform_app_id,
+            platform_user_id=row.platform_user_id,
+            exclude_bot_id=bot.id,
+        )
         await _purge(session, row)
         return [PURGED_TEXT]
     text = DONE_TEXT.get(row.trigger or "")

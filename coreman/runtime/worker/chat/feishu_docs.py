@@ -69,7 +69,7 @@ async def _runtime_supported(
         node
         and node.is_active
         and policy.runtime_supported(
-            node.capabilities, backend_of(intake.bot.model, relay.model_provider), capability
+            node.capabilities, backend_of(intake.model, relay.model_provider), capability
         )
     )
 

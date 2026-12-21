@@ -1,6 +1,7 @@
 """MCP 技能的账号池：平台保存、续期令牌，员工经平台代理调用，被限流时换账号。"""
 
 import json
+from datetime import timedelta
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ class Upstream:
         self.limited: set[str] = set()
         self.rejected: set[str] = set()
         self.refresh_status = 200
+        self.limit_error = None
         self.calls: list[tuple[str, str]] = []
         self.refreshed = 0
 
@@ -64,7 +66,15 @@ class Upstream:
             result = {"tools": [{"name": "get_design_context", "inputSchema": {"type": "object"}}]}
         else:
             if token in self.limited:
-                return httpx.Response(429)
+                if self.limit_error is None:
+                    return httpx.Response(429)
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": body["id"],
+                        "result": {"isError": True, "content": [{"text": self.limit_error}]},
+                    },
+                )
             result = {"content": [{"type": "text", "text": f"design via {token}"}]}
         # 回应走 SSE，带一条进度通知，平台只取对应 id 的那条。
         lines = [
@@ -288,6 +298,10 @@ async def test_calls_rotate_away_from_a_limited_account(
         )
     }
     assert accounts["设计1"].cooldown_until is not None
+    assert accounts["设计1"].limited_count == 1
+    assert accounts["设计1"].usage_count == 0
+    assert accounts["设计1"].last_error == "get_design_context · HTTP 429 · 冷却 60 秒"
+    assert accounts["设计2"].limited_count == 0
     assert accounts["设计2"].usage_count == 2
     # A 在歇着，第二次调用不再碰它。
     assert [c for c in upstream.calls if c == ("A", "tools/call")] == [("A", "tools/call")]
@@ -297,6 +311,98 @@ async def test_calls_rotate_away_from_a_limited_account(
     called = await rpc(client, mount["url"], token, "tools/call", {"name": "get_design_context"})
     result = called.json()["result"]
     assert result["isError"] is True and "账号池" in result["content"][0]["text"]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Execution time exceeded",
+        "File size limit exceeded",
+        "Maximum output tokens exceeded",
+        "Request timeout exceeded",
+        "Could not retrieve quota information",
+        "Quota not exceeded",
+        "Invalid rate limit configuration",
+    ],
+)
+def test_ordinary_mcp_errors_do_not_trigger_cooldown(message):
+    result = {"isError": True, "content": [{"text": message}]}
+    mcp_pool._check_limit(httpx.Response(200), result)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Too many requests",
+        "Rate limit exceeded",
+        "API rate limit has been exceeded",
+        "You have reached your rate limit",
+        "RATE_LIMITED",
+        "RateLimitExceeded",
+        "You have exceeded your monthly quota",
+        "Quota has been exhausted",
+        "You've reached the Figma MCP tool call limit for your seat",
+        "Daily tool call limit reached",
+    ],
+)
+def test_explicit_mcp_limits_trigger_cooldown_only_on_errors(message):
+    result = {"content": [{"text": message}]}
+    mcp_pool._check_limit(httpx.Response(200), result)
+    with pytest.raises(mcp_pool._Limited):
+        mcp_pool._check_limit(httpx.Response(200), {**result, "isError": True})
+
+
+async def test_timeout_returns_original_error_without_rotating_accounts(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch)
+    cipher = client._transport.app.state.cipher
+    upstream.limited.update(("A", "B"))
+    upstream.limit_error = "Execution time exceeded"
+    reply = await mcp_pool.call(db_session, cipher, skill, 1, "tools/call", {"name": "render"})
+    assert reply["result"]["content"][0]["text"] == upstream.limit_error
+    assert sum(method == "tools/call" for _, method in upstream.calls) == 1
+    accounts = (await db_session.scalars(select(SkillMcpAccount))).all()
+    assert len(accounts) == 2
+    assert sum(a.usage_count for a in accounts) == 1
+    assert all(a.limited_count == 0 and a.cooldown_until is None for a in accounts)
+
+
+async def test_pool_limit_diagnostics(client, db_session, db_engine, monkeypatch, upstream):
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
+    cipher = client._transport.app.state.cipher
+    events = []
+    monkeypatch.setattr(mcp_pool.log, "warning", lambda event, **kw: events.append((event, kw)))
+    upstream.limited.add("A")
+    upstream.limit_error = "Daily quota exceeded for private-input"
+    await mcp_pool.call(db_session, cipher, skill, 1, "tools/call", {"name": "render"})
+    account = await db_session.scalar(select(SkillMcpAccount))
+    assert skill_mcp_pool.account_out(account, {})["limited_today"] == 1
+    event, fields = events[0]
+    assert event == "skill_mcp_pool_limited"
+    assert fields["account_id"] == str(account.id)
+    assert fields["tool"] == "render" and fields["method"] == "tools/call"
+    assert fields["http_status"] == 200 and fields["signal"] == "quota"
+    assert fields["error_hints"] == ["daily", "quota", "exceeded"]
+    assert "private-input" not in str(events) + account.last_error
+    assert account.usage_count == 0
+
+    response = httpx.Response(429, headers={"Retry-After": "125"}, text="Daily quota private-input")
+    limit = mcp_pool._Limited("initialize", response, "http_429", response.text)
+    await mcp_pool._note_limited(db_session, account.id, limit, skill.name, "render")
+    assert account.limited_count == 2
+    assert account.cooldown_until - account.last_limited_at == timedelta(seconds=125)
+    assert events[-1][1]["method"] == "initialize"
+    assert events[-1][1]["retry_after_seconds"] == 125
+    assert events[-1][1]["error_hints"] == ["daily", "quota"]
+    assert "private-input" not in str(events) + account.last_error
+
+    tomorrow = account.last_limited_at + timedelta(days=1)
+    monkeypatch.setattr(skill_mcp_pool, "utcnow", lambda: tomorrow)
+    monkeypatch.setattr(mcp_pool, "utcnow", lambda: tomorrow)
+    assert skill_mcp_pool.account_out(account, {})["limited_today"] == 0
+    await mcp_pool._note_limited(db_session, account.id, limit, skill.name, "render")
+    assert account.limited_count == 1
 
 
 async def test_rejected_tokens_are_refreshed_then_marked_invalid(

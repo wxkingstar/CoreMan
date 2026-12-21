@@ -62,7 +62,15 @@ OPENCODE_SESSION = re.compile(r"ses_[A-Za-z0-9]{10,60}")
 COMMAND_CANCEL = contextvars.ContextVar("coreman_command_cancel", default=None)
 # 席位的增删、登录与切换，见 RuntimeAgent.seat_operation 与 seats.py。
 SEAT_OPERATIONS = frozenset(
-    {"seat-create", "seat-login-start", "seat-login-complete", "seat-activate", "seat-remove"}
+    {
+        "seat-login-refresh",
+        "seat-login-verify",
+        "seat-create",
+        "seat-login-start",
+        "seat-login-complete",
+        "seat-activate",
+        "seat-remove",
+    }
 )
 # 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
 SEAT_QUOTA_PROBE = "seat-quota-probe"
@@ -205,6 +213,19 @@ def package_digest() -> str | None:
     return value if isinstance(value, str) else None
 
 
+# 不修改工作目录的只读/探测类工作区操作：不抢节点全局操作锁，避免被大目录换机阻塞。
+UNLOCKED_WORKSPACE_OPS = frozenset(
+    {
+        "workspace-info",
+        "workspace-probe",
+        "workspace-skills",
+        "workspace-list",
+        "workspace-read",
+        "workspace-env",
+    }
+)
+
+
 class Agent:
     # 是否跑遍历所有工作目录的定时任务；助理专用实例关掉（见 daemon.RuntimeAgent）。
     workspace_jobs = True
@@ -226,6 +247,8 @@ class Agent:
         git_hosts: tuple[str, ...] = ("github.com",),
         home: Path | None = None,
         sessions_dir: Path | None = None,
+        data_dir: Path | None = None,
+        shared_delta_cache: tuple[threading.Lock, dict, dict, dict[str, bool]] | None = None,
     ) -> None:
         if len(token) < 24 or not relay_id:
             raise ValueError("必须配置实例 ID 与 Agent 令牌")
@@ -236,9 +259,23 @@ class Agent:
         self.provider, self.model = provider, model
         # 驱动按会话存的附件与用量基线（<sessions_dir>/<会话>/）；不在守护进程里跑时为空。
         self.sessions_dir = sessions_dir
+        self.data_dir = data_dir
+        if shared_delta_cache is not None:
+            (
+                self.cache_lock,
+                self.delta_digests,
+                self._delta_digests_dirty,
+                self._delta_digests_state,
+            ) = shared_delta_cache
+        else:
+            self.cache_lock = threading.Lock()
+            # 增量同步两遍之间免去重算的哈希缓存：单独一份，普通读取按小上限清缓存时不受牵连。
+            self.delta_digests = {}
+            self._delta_digests_dirty = {}
+            self._delta_digests_state = {"loaded": False}
         self.digests: dict = {}
-        # 增量同步两遍之间免去重算的哈希缓存：单独一份，普通读取按小上限清缓存时不受牵连。
-        self.delta_digests: dict = {}
+        # unpack 边解包边算过哈希的暂存文件：apply/finish 核对 inode/size/mtime/ctime 后免重读。
+        self.stage_verified: dict[str, dict[str, tuple[int, int, int, int, str]]] = {}
         # 做完的增量同步最后一遍（暂存目录路径）：平台重发时据此答「做完了」（见 delta.apply）。
         self.delta_applied: set[str] = set()
         # 局域网直连换机（runtime_daemon/direct_transfer.py）；守护进程按 config.json 配置。
@@ -1729,6 +1766,8 @@ class Agent:
                 "workspace_chunk": WORKSPACE_CHUNK,
                 # 换机可整包传：源节点 workspace-pack 打包，目标节点 workspace-unpack 解开。
                 "workspace_pack": 1,
+                # 直连换机支持不压缩 tar 打包/解包与解包内联哈希校验（避免无谓 gzip 与整包重读）。
+                "workspace_pack_raw": 1,
                 # 换机读取只回 base64，不再附原文：平台可按 workspace_chunk 整块读文本文件。
                 "workspace_read_raw": 1,
                 "session_transfer": 1 if self.provider == "claude" else 0,
@@ -1821,6 +1860,10 @@ class Agent:
 
             # 平台给的时限从收到请求算起：排在操作锁后面等的时间也算。
             received = workspace.now()
+            if kind in UNLOCKED_WORKSPACE_OPS:
+                if cancelled is not None and cancelled.is_set():
+                    raise OperationError("操作已取消")
+                return workspace.Workspace(self, data, received).dispatch()
         with self.lock:
             if cancelled is not None and cancelled.is_set():
                 raise OperationError("操作已取消")

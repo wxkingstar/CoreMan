@@ -65,6 +65,8 @@ const skillEditorEn = {
   mcpPoolOnConfirm: 'Employees that have this skill will each be reinstalled once to use the platform account pool; their own authorizations are no longer used. Continue?',
   mcpPoolOffConfirm: 'Employees that have this skill will each be reinstalled once, and their administrators must authorize them again one by one. Continue?',
   mcpPoolAdd: 'Add account', mcpPoolLabel: 'Account', mcpPoolLabelHint: 'A name to tell accounts apart, such as the email or who uses it (optional)',
+  mcpPoolCountHint: 'Counts reset at midnight UTC. Calls include ordinary tool errors. Requests that trigger cooldown are counted separately. Check the provider for quota usage.',
+  mcpPoolLimited: 'Limits today', mcpPoolLastLimited: 'Last limited {time}',
   mcpPoolUsage: 'Calls today', mcpPoolActive: 'Active', mcpPoolInvalid: 'Authorization no longer valid; remove it and add it again', mcpPoolCooling: 'Rate limited until {time}', mcpPoolPaused: 'Paused',
   mcpPoolEmpty: 'No accounts yet. Employees can use the skill once an account is added.', mcpPoolAuthorizedBy: 'Authorized by {name} at {time}', mcpPoolLastError: 'Last problem: {error}',
   mcpPoolRemoveConfirm: 'Remove "{name}" from the account pool? The platform deletes its tokens; to revoke access completely, remove the authorization in that service\'s account settings.',

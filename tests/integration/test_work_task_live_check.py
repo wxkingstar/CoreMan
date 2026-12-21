@@ -78,6 +78,8 @@ async def test_release_already_live_gets_no_release_card(
                 "conclusion": "success",
                 "url": "https://example.com/run/1",
                 "sha": "d" * 40,
+                "repo": "o/r",
+                "merge_sha": MERGED,
             }
         ],
     }
@@ -149,6 +151,32 @@ async def test_release_card_goes_out_when_live_does_not_contain_it(
     assert "released" not in _stages(row)
 
 
+async def test_manual_release_without_a_version_does_not_count_as_live(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, turn, row = await _merged_already(db_session, monkeypatch)
+    calls = _github(monkeypatch, contains=True)
+
+    async def get(client, token, path):
+        calls.append(path)
+        return {
+            "workflow_runs": [
+                {
+                    "name": "release-prod",
+                    "event": "workflow_dispatch",
+                    "display_title": "release-prod",
+                    "head_sha": MERGED,
+                    "html_url": "https://example.com/run/2",
+                }
+            ]
+        }
+
+    monkeypatch.setattr(github_hooks, "_get", get)
+    out = await _ask(db_session, row, lead, turn, bob, RELEASE)
+    assert out.get("code"), out
+    assert not any("..." in c for c in calls)
+
+
 async def test_release_of_another_repo_is_not_checked(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, bob, turn, row = await _merged_already(db_session, monkeypatch)
     calls = _github(monkeypatch, contains=True)
@@ -157,3 +185,32 @@ async def test_release_of_another_repo_is_not_checked(db_session, monkeypatch: p
     )
     assert out.get("code"), out
     assert calls == []
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # 同一件事前一个 PR 在别的仓库（买家网站）的正式发布：T-424 把它当成运营后台已上线。
+        {"url": "https://github.com/o/web/actions/runs/1", "sha": "d" * 40},
+        # 旧记录：手动触发的发布把触发时的提交（正好是合并提交）记成了发布版本。
+        {"url": "https://github.com/o/r/actions/runs/1", "sha": MERGED},
+        {"repo": "o/web", "merge_sha": MERGED, "url": "https://example.com/run/1", "sha": "d" * 40},
+        # 同仓库，但发布的是前一次合并。
+        {"repo": "o/r", "merge_sha": "b" * 40, "url": "https://example.com/run/1", "sha": "d" * 40},
+    ],
+)
+async def test_recorded_release_of_another_merge_does_not_skip_the_card(
+    db_session, monkeypatch: pytest.MonkeyPatch, entry
+):
+    lead, bob, turn, row = await _merged_already(db_session, monkeypatch)
+    _github(monkeypatch, contains=False)
+    row.delivery = {
+        **row.delivery,
+        "merge_sha": MERGED,
+        "deployments": [{"env": "prod", "conclusion": "success", **entry}],
+    }
+    await db_session.commit()
+    out = await _ask(db_session, row, lead, turn, bob, RELEASE)
+    assert out.get("code"), out
+    assert await _questions(db_session, row) == 1
+    assert "released" not in _stages(row)

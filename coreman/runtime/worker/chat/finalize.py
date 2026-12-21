@@ -163,9 +163,24 @@ class FinalizeStage(ChatStageBase):
         """
         if verdict.log_status not in ("success", "error") or not verdict.final_text:
             return verdict, None
+        from coreman.core.api_tasks.service import parse_client_session_key
+
         if ctx.task.payload.get("api_client"):
-            # 业务系统发起的任务撞额度时排队重跑（见 `_queue_for_quota`），不给额度表和切换卡：
-            # 切换是整个 AI 员工换机，会打断别人正在用的上下文。
+            # 业务系统发起的主轮撞额度时排队重跑（见 `_queue_for_quota`），不给额度表和切换卡。
+            return verdict, None
+        if parse_client_session_key(pre.intake.session_key) is not None:
+            # 业务系统任务的续接轮（求助、凭证、选择卡）不发切换卡，但仍把撞限原文改写成可读说明。
+            if verdict.error_code == RATE_LIMITED_CODE and is_rate_limited(verdict.final_text):
+                verdict = replace(
+                    verdict,
+                    final_text=quota_exhausted_text(
+                        verdict.final_text,
+                        datetime.now(UTC),
+                        locale=ctx.locale,
+                        platform=pre.intake.bot.platform,
+                        can_switch=False,
+                    ),
+                )
             return verdict, None
         now = datetime.now(UTC)
         limited = is_rate_limited(verdict.final_text)
@@ -478,13 +493,17 @@ class FinalizeStage(ChatStageBase):
                 await save_quota(
                     session, pre.relay.id, quota.model_copy(update={"source": "conversation"})
                 )
+            model_overridden = pre.intake.model != pre.intake.bot.model
             if owned and not sandboxed and verdict.error_code == RATE_LIMITED_CODE:
                 # 撞限也是一次观测：给这一轮所用席位的账号记下「已用完」。放在保存额度之后，
                 # 这一轮自己带回的用量不会把刚记下的状态清掉。
                 # 节点没在流里报席位（未升级）时按开流时的当前席位记：这一轮进行中席位可能被换走，
                 # 按收尾时的当前席位记会把换过去的新账号标成用完。
                 await note_limit_hit(
-                    session, pre.relay.id, out.runtime_seat_id or ctx.dispatch_seat_id
+                    session,
+                    pre.relay.id,
+                    out.runtime_seat_id or ctx.dispatch_seat_id,
+                    require_high_usage=model_overridden,
                 )
             # Actual provider output proves inference; cancellations, queue
             # waits and business/tool failures do not prove a model failure.
@@ -529,14 +548,20 @@ class FinalizeStage(ChatStageBase):
                 status, code, detail = provider_failure(
                     str(out.error or verdict.error_message or "")
                 )
-                observation = HealthObservation(
-                    status=status,
-                    error_code=code,
-                    detail=detail,
-                    check_kind="conversation",
-                    requested_model=pre.request.model,
-                    seat_id=out.runtime_seat_id,
-                )
+                # 单轮指定非默认模型触发的模型级失败/限额不把 Runtime 写 down，
+                # 避免连坐同节点其他员工；账号受限与认证失败照常写入。
+                if not (
+                    model_overridden
+                    and code in ("model_request_failed", "quota_limited", "rate_limited")
+                ):
+                    observation = HealthObservation(
+                        status=status,
+                        error_code=code,
+                        detail=detail,
+                        check_kind="conversation",
+                        requested_model=pre.request.model,
+                        seat_id=out.runtime_seat_id,
+                    )
             if observation is not None:
                 await save_health(session, pre.relay.id, observation)
             if pre.request.transcript is not None and never_reached_node(out.error):
@@ -633,15 +658,11 @@ class FinalizeStage(ChatStageBase):
         else:
             verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
         verdict = await self._attach_files(ctx, pre, verdict, out)
-        if (
-            ctx.task.payload.get("api_client")
-            and verdict.final_text
-            and not (
-                ctx.task.payload.get("api_group") and not ctx.task.payload.get("api_new_session")
-            )
-        ):
-            # 业务系统发起的独立会话：回复发在私聊（或群）里，尾注说明它不在那里的对话上下文中。
-            # 群承接模式在群主会话里跑的回复就在上下文里，不加。
+        from coreman.core.api_tasks.service import parse_client_session_key
+
+        if parse_client_session_key(pre.intake.session_key) is not None and verdict.final_text:
+            # 业务系统发起的独立会话（含求助、凭证、选择卡续接轮）：回复发在私聊或群里，
+            # 尾注说明它不在那里的对话上下文中；群承接模式在群主会话里跑的不加。
             verdict = replace(
                 verdict, final_text=verdict.final_text + msg("api_push_footer", ctx.locale)
             )

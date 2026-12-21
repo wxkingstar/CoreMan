@@ -44,6 +44,7 @@ from coreman.core.feishu_cards.compile import (
 )
 from coreman.core.feishu_cards.people import resolve_people
 from coreman.core.feishu_cards.plan import PLAN_BOX_ID, plan_box
+from coreman.core.feishu_cards.reply_buttons import recommend_boxes
 from coreman.core.feishu_cards.stream import StreamUnit, plan, stream_units
 from coreman.core.feishu_cards.thinking import thinking_panel, thinking_preview
 from coreman.core.logging import failure_fields, get_logger
@@ -51,7 +52,7 @@ from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.platforms.feishu_content import bounded, sent_text
 from coreman.core.richtext.blocks import has_blocks
 from coreman.core.richtext.degrade import to_markdown
-from coreman.runtime.gateway_feishu import feed
+from coreman.runtime.gateway_feishu import feed, mentions
 from coreman.runtime.gateway_feishu.cards import (
     BACKGROUND_PANEL_ID,
     NEW_SESSION_LABEL_CHARS,
@@ -606,17 +607,26 @@ class FeishuTransport:
         async with self.factory() as session:
             delivery = await session.get(FeishuDelivery, row.task_id)
             assert delivery is not None
+        people: dict[str, str] = {}
         if delivery.fallback or datetime.now(UTC) - delivery.created_at >= timedelta(days=13):
             if row.is_complete:
+                final = row.final_text if row.final_text is not None else row.pending_text
+                answer = visible_parts("", final)[1]
+                people = await self.reply_mentions(row, answer)
+                if people:
+                    answer = mentions.render(answer, people, highlight=False)
                 async with self.factory() as session:
-                    answer = row.final_text if row.final_text is not None else row.pending_text
                     await self.enqueue_final(
-                        session, row, plain_text(visible_parts("", answer)[1]), start=0
+                        session,
+                        row,
+                        plain_text(answer),
+                        start=0,
+                        recipients=mentions.recipients(people),
                     )
                     await self.enqueue_interrupt_notice(session, row)
                     await streams.mark_finish_pushed(session, row.task_id)
                     await session.commit()
-                if not visible_parts("", answer)[1].strip() and not row.pending_card:
+                if not answer.strip() and not row.pending_card:
                     await typing(self, row.task_id, done=True)
             return
         if delivery.retry_at and delivery.retry_at > datetime.now(UTC):
@@ -687,6 +697,7 @@ class FeishuTransport:
         compiled: Compiled | None = None
         summary = ""
         if row.is_complete:
+            people = await self.reply_mentions(row, answer)
             # 回复按钮只放在提问人自己的对话回复里：worker 开流时写下了这一轮的提问人。
             requester = row.reply_context.get("requester_user_id")
             compiled = await self.final_cards(
@@ -698,6 +709,8 @@ class FeishuTransport:
                 plan=row.plan,
                 mobile=_mobile_private(row),
             )
+            if people:
+                mentions.render_cards(compiled.cards, people)
             card, summary = _with_background(compiled.cards[0], row), compiled.summary
         else:
             # 升级前就已改成整卡替换的流式卡片：沿用旧路径直到结束。
@@ -733,8 +746,13 @@ class FeishuTransport:
                     raise
                 # 富卡片飞书不认：整条换成只有 markdown 的简化卡（放不下就分几张），回答完整送达。
                 log.warning("feishu_rich_card_rejected", code=exc.code, task_id=row.task_id)
+                # 高亮标签也可能被拒，重试时保留普通正文，提醒仍单独发。
                 compiled = await self.plain_cards(
-                    thinking, answer, _session_url(row), heading, plan=row.plan
+                    thinking,
+                    mentions.render(answer, people, highlight=False) if people else answer,
+                    _session_url(row),
+                    heading,
+                    plan=row.plan,
                 )
                 await self.put_card(row.task_id, card_id, _with_background(compiled.cards[0], row))
         if row.is_complete:
@@ -753,8 +771,29 @@ class FeishuTransport:
             saved.failures, saved.retry_at, saved.last_error = 0, None, None
             await streams.mark_pushed(session, row.task_id, row.version)
             if row.is_complete:
+                if compiled and (boxes := recommend_boxes(compiled.cards[0])):
+                    saved.layout = {**saved.layout, "recommendations": boxes}
                 await self.finish_long_task(session, row, delivery)
                 await self.enqueue_cards(session, row, compiled)
+                # 主卡已回复原消息，只给另外点名的群成员补发提醒。
+                asker = row.reply_context.get("requester_open_id")
+                recipients = [uid for uid in mentions.recipients(people) if uid != asker]
+                if recipients:
+                    await outbox.add(
+                        session,
+                        bot_id=row.bot_id,
+                        platform="feishu",
+                        kind="send",
+                        dedupe_key=f"{row.task_id}:mentions",
+                        target={
+                            "chat_id": row.reply_context["chat_id"],
+                            "message_id": delivery.message_id,
+                        },
+                        payload={
+                            "markdown": "请看这条回复。",
+                            "_mention_open_ids": recipients,
+                        },
+                    )
                 await self.enqueue_followups_expiry(session, row, compiled, delivery.message_id)
                 await self.enqueue_interrupt_notice(session, row)
                 await streams.mark_finish_pushed(session, row.task_id)
@@ -926,6 +965,17 @@ class FeishuTransport:
             },
         )
 
+    async def reply_mentions(self, row: TaskStream, answer: str) -> dict[str, str]:
+        chat = row.reply_context.get("chat_id")
+        if (
+            not chat
+            or row.reply_context.get("chat_type") != "group"
+            or "@" not in answer
+            or (row.activity or {}).get("interrupted")
+        ):
+            return {}
+        return await mentions.resolve(self.call, chat, answer)
+
     async def final_cards(
         self,
         thinking: str,
@@ -1091,7 +1141,13 @@ class FeishuTransport:
         )
 
     async def enqueue_final(
-        self, session: AsyncSession, row: TaskStream, answer: str, *, start: int
+        self,
+        session: AsyncSession,
+        row: TaskStream,
+        answer: str,
+        *,
+        start: int,
+        recipients: Sequence[str] = (),
     ) -> None:
         for index, chunk in enumerate(split_utf8(answer)[start:] if answer.strip() else [], start):
             await outbox.add(
@@ -1101,7 +1157,12 @@ class FeishuTransport:
                 kind="send",
                 dedupe_key=f"{row.task_id}:overflow:{index}",
                 target={"chat_id": row.reply_context.get("chat_id")},
-                payload={"markdown": chunk, "_typing_task_id": row.task_id, "_plain": True},
+                payload={
+                    "markdown": chunk,
+                    "_typing_task_id": row.task_id,
+                    "_plain": True,
+                    **({"_mention_open_ids": recipients} if index == 0 and recipients else {}),
+                },
             )
         if row.pending_card:
             await outbox.add(
@@ -1194,7 +1255,23 @@ class FeishuTransport:
                         await outbox.mark_skipped(session, item.id, "collaboration inactive")
                         await session.commit()
                         return True
-                await self._send_item(item)
+                try:
+                    await self._send_item(item)
+                except FeishuError as exc:
+                    # 任务卡被明确拒收才换简版。超时、无权限等沿用出站重试规则。
+                    fallback = item.payload.get("_fallback") or (
+                        item.payload.get("_progress") or {}
+                    ).get("fallback")
+                    if (
+                        exc.code not in CARD_CONTENT_ERRORS
+                        or not fallback
+                        or item.payload.get("_feishu_message_id")
+                        or item.payload["card"] == fallback
+                    ):
+                        raise
+                    log.warning("feishu_progress_card_rejected", item_id=item.id, code=exc.code)
+                    item.payload = {**item.payload, "card": fallback}
+                    await self._send_item(item)
                 if item.payload.get("_human_phase") in ("ask", "remind"):
                     delivered = (
                         str(item.payload["_human_collaboration_id"]),
@@ -1222,6 +1299,13 @@ class FeishuTransport:
                 status = await outbox.mark_failed(session, item.id, type(exc).__name__)
                 if status == "failed" and item.payload.get("_typing_task_id"):
                     await typing(self, int(item.payload["_typing_task_id"]), done=True)
+            else:
+                if item.payload.get("_progress_previous") and item.payload.get(
+                    "_feishu_message_id"
+                ):
+                    from coreman.core.work_tasks.progress import retire_previous
+
+                    await retire_previous(session, item)
             await session.commit()
         if delivered is not None:
             from coreman.core.chat.human_collaboration import record_delivery
@@ -1234,6 +1318,19 @@ class FeishuTransport:
         return True
 
     async def _send_item(self, item: OutboxItem) -> None:
+        if recipients := item.payload.get("_mention_open_ids"):
+            post = post_content(await self.images.localize(item.payload["markdown"]))
+            post["zh_cn"]["content"].insert(
+                0, [{"tag": "at", "user_id": uid} for uid in recipients]
+            )
+            await self.send(
+                item.target["chat_id"],
+                post,
+                kind="post",
+                key=f"outbox:{item.id}",
+                reply_to=item.target.get("message_id"),
+            )
+            return
         if item.payload.get("_human_collaboration_id") or item.payload.get("_mention_user_id"):
             # The platform-owned at node is the only way a colleague is notified in a group.
             rows: list[list[dict[str, Any]]] = []

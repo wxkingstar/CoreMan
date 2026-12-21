@@ -39,6 +39,12 @@ class Intake:
     message_type: str
     # 飞书群里真人只有发话人自己（`chat.solo`，每轮判断）：安全策略按私聊走，投递仍回这个群。
     solo: bool = False
+    # 单轮模型覆盖（业务系统 API 指定模型时由 _open 解析写入；不改写 Bot.model）。
+    model_override: str | None = None
+
+    @property
+    def model(self) -> str:
+        return self.model_override or self.bot.model
 
     @property
     def private(self) -> bool:

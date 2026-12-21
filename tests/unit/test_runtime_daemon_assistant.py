@@ -432,6 +432,7 @@ async def test_assistant_only_refuses_operations_off_the_allow_list(node, monkey
 
 ALLOWED_OPERATIONS = [
     "assistant-skill-run",
+    "workspace-personal",
     "ping",
     "status",
     "health-check",
@@ -443,6 +444,8 @@ ALLOWED_OPERATIONS = [
     "seat-create",
     "seat-login-start",
     "seat-login-complete",
+    "seat-login-refresh",
+    "seat-login-verify",
     "seat-activate",
     "seat-remove",
     "seat-quota-probe",

@@ -94,6 +94,20 @@ async def test_only_managers_reach_the_knowledge_base(client, db_session) -> Non
     assert (await client.get(BASE + "/runs")).status_code == 200
 
 
+async def test_review_recipient_is_admin_only_and_reversible(client, db_session) -> None:
+    await login_as(client, db_session, role="ai_committee")
+    url = BASE + "/settings"
+    assert (await client.put(url, json={"review_only_me": True})).status_code == 403
+    admin = await login_as(client, db_session, role="platform_admin")
+    for body, expected in [
+        ({"review_only_me": True}, str(admin.id)),
+        ({"review": "weekly"}, str(admin.id)),
+        ({"review_only_me": False}, None),
+    ]:
+        response = await client.put(url, json=body)
+        assert response.json()["data"]["review_recipient_id"] == expected
+
+
 async def test_settings_runs_chats_and_items(client, db_session) -> None:
     admin = await login_as(client, db_session, role="platform_admin")
     await seed(db_session, admin.id)

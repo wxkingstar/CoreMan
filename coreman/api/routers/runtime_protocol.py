@@ -152,6 +152,7 @@ class Capability(BaseModel):
     assistant_skill_run_v1: StrictBool = False
     # 节点能在多个席位之间切换（见 runtime_daemon/seats.py）。旧节点没有，管理台提示升级。
     seat_switch_v1: StrictBool = False
+    login_refresh_v1: StrictBool = False
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
     # 有它才在开发模式提示词里加预览规则。
     dev_preview_v1: StrictBool = False
@@ -162,6 +163,7 @@ class Capability(BaseModel):
     seat_quota_probe_v1: StrictBool = False
     # Claude 席位能用长期令牌登录（setup-token）。旧节点没有，管理台不给这个选项。
     claude_setup_token_v1: StrictBool = False
+    claude_token_import_v1: StrictBool = False
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False

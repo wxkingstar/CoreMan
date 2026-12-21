@@ -87,8 +87,8 @@ class SystemIn(BaseModel):
     token_audience: str | None = Field(default=None, max_length=2048)
     access_test_url: str | None = Field(default=None, max_length=2048)
     enabled: bool = True
-    # production：真实环境；test：测试环境。更新时不传沿用库里的值（旧管理台不认识这一项）。
-    environment: Literal["production", "test"] = "production"
+    # 更新时不传环境则沿用库里的值。
+    environment: Literal["production", "sand", "test"] = "production"
     sort_order: int = 0
     default_for_all_bots: bool = False
     # 空列表 = 显式白名单且暂无机器人；null = 对全部机器人开放，必须由管理员明确选择。
@@ -568,7 +568,7 @@ async def list_systems(
     user: User = Depends(current_user),
     session: AsyncSession = Depends(get_session),
     page: PageParams = Depends(),
-    environment: Literal["production", "test"] | None = None,
+    environment: Literal["production", "sand", "test"] | None = None,
 ) -> dict[str, Any]:
     """不带 environment 时列出全部（旧管理台和其他调用方照旧）。"""
     query = select(BusinessSystem).order_by(BusinessSystem.sort_order, BusinessSystem.key)

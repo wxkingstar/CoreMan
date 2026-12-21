@@ -281,6 +281,15 @@ async def configure(
     )
     # 本人定时任务的说明由 chat.schedules 统一追加（飞书与企业微信共用）。
     rules, note = feishu_guidance(row, base_url, scheduled=False)
+    from coreman.core.auth.private_mcp_turn import files_enabled
+
+    if files_enabled():
+        rules += (
+            "\n- 个人空间只在本人飞书私聊中使用。群聊只引导转私聊。"
+            "涉及文件时用 coreman_feishu_personal 的 looply_files，按工具说明选择浏览器入口。"
+            "卡片等待时结束本轮，平台确认后继续。回传分别报告云端 24 小时暂存和本机保存。"
+            "网页选文件就可能发送，不要代点最终确认。"
+        )
     workspace_rules = workspace_prompt.WORKSPACE_RULES
     if is_assistant(scope.bot) and ctx.task.kind == SUBTASK_KIND:
         # 子任务轮次：没有审批、交回、设置与派子任务的规则，换成「你现在是子任务」。

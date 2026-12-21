@@ -24,6 +24,9 @@ from coreman.core.platforms.feishu import FeishuClient, FeishuError
 V6_APP = "/open-apis/application/v6/applications/me"
 V6_SCOPES = "/open-apis/application/v6/scopes"
 SLASH = "/open-apis/application/v7/app_slash_commands"
+BOT_MENU = "/open-apis/bot/v3/bot_menu"
+BOT_MENU_NOT_FOUND = 40000027
+BOT_MENU_USER_INVISIBLE = 40000019
 AVATAR_UPLOAD = "/open-apis/application/v7/app_avatar/upload"
 VISIBILITY_GET = "/open-apis/application/v2/app/visibility"
 VISIBILITY_PAGE = 1000
@@ -581,3 +584,37 @@ async def ensure_default_commands(client: FeishuClient) -> list[str]:
         await create_command(client, command=command, description=description, icon_key=icon)
         created.append(command)
     return created
+
+
+async def set_user_bot_menu(
+    client: FeishuClient,
+    *,
+    user_id: str,
+    items: list[dict[str, Any]],
+    user_id_type: str = "user_id",
+) -> dict[str, Any]:
+    """为指定用户设置千人千面机器人菜单（悬浮样式，无需发布；需应用已配全局默认菜单）。"""
+    body = await client.call(
+        "POST",
+        BOT_MENU,
+        params={"user_id_type": user_id_type},
+        json={"user_id": user_id, "bot_menu": {"bot_menu_items": items}},
+    )
+    return _dict(body.get("data"))
+
+
+async def delete_user_bot_menu(
+    client: FeishuClient, *, user_id: str, user_id_type: str = "user_id"
+) -> None:
+    """删除指定用户的千人千面菜单（回退到应用全局默认菜单）；菜单本来就不存在时幂等成功。"""
+    try:
+        await client.call(
+            "DELETE",
+            BOT_MENU,
+            params={"user_id_type": user_id_type},
+            json={"user_id": user_id},
+        )
+    except FeishuError as exc:
+        if exc.code == BOT_MENU_NOT_FOUND:
+            return
+        raise

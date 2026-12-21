@@ -1,6 +1,6 @@
 name: Daily release notes
 
-# 把管理台「版本更新」页的按天记录（web/src/content/releaseNotes.ts）同步成 GitHub Release：
+# 从合入 main 的 PR 生成管理台「版本更新」记录并同步成 GitHub Release：
 # 每个过完的北京时间日期一条，记录改了就更新对应的 Release。2026-12-16（v1.0.0）以前是 daily-YYYY-MM-DD，
 # 之后每天一个补丁版本 v1.0.N，新打的版本标签接着由 release.yml 发镜像、运行时安装包和 compose.yaml。
 on:
@@ -8,11 +8,12 @@ on:
     branches: [main]
     paths:
       - web/src/content/releaseNotes.ts
+      - web/src/content/dailyReleases.json
       - web/scripts/github-releases.mjs
       - .github/workflows/daily-release.yml
   schedule:
-    # 北京时间每天 00:17，发前一天的记录
-    - cron: "17 16 * * *"
+    # 北京时间 00:17 发前一天的版本，之后每六小时补漏
+    - cron: "17 4,10,16,22 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -27,16 +28,19 @@ defaults:
 
 jobs:
   publish:
+    if: github.ref == 'refs/heads/main'
     name: Publish daily releases
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
+      pull-requests: read
     outputs:
       tags: ${{ steps.sync.outputs.tags }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           # 每天的标签要打在当天最后一个合进 main 的提交上，需要完整历史
           fetch-depth: 0
           persist-credentials: false
