@@ -848,7 +848,7 @@ AI 委员会与平台管理员能用，与管理台「知识库」页一致，�
 ```bash
 coreman knowledge status                               # 设置、条目计数、最近几次运行、可承接的调度员
 coreman knowledge set [--bot 调度员] [--enable | --disable] [--hour 2] [--timezone Asia/Shanghai] \
-  [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--keywords 董事会,并购]
+  [--quota-7d 60] [--quota-5h 70] [--review daily|weekly|off] [--review-only-me | --no-review-only-me] [--keywords 董事会,并购]
 coreman knowledge runs [--limit 20]
 coreman knowledge chats [--state scanning|skipped|manual]
 coreman knowledge exclude <群标识> [--platform feishu|wecom] --yes

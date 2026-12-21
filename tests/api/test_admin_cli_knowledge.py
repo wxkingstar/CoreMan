@@ -48,6 +48,7 @@ async def test_knowledge_commands(cli, db_session, db_engine):
         "--bot",
         "lead",
         "--enable",
+        "--review-only-me",
         "--hour",
         "5",
         "--timezone",
@@ -63,6 +64,7 @@ async def test_knowledge_commands(cli, db_session, db_engine):
     assert code == 0, err
     data = json.loads(out)
     assert data["enabled"] is True and data["bot_key"] == "lead"
+    assert data["review_recipient_id"] == str(ops.id)
     assert data["schedule"] == {"hour": 5, "timezone": "Asia/Shanghai"}
     assert data["sensitive_keywords"] == ["人事", "薪酬"]
     code, out, _ = await cli("knowledge", "set", "--keywords", "", "--json", "--as", "ops")
