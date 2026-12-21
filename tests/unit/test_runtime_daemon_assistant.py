@@ -444,6 +444,8 @@ ALLOWED_OPERATIONS = [
     "seat-create",
     "seat-login-start",
     "seat-login-complete",
+    "seat-login-refresh",
+    "seat-login-verify",
     "seat-activate",
     "seat-remove",
     "seat-quota-probe",

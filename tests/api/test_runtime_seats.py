@@ -736,3 +736,33 @@ async def test_members_cannot_pause_seats(client, db_session):
     node, _ = await prepare(client, db_session, role="member")
     denied = await client.post(f"{base(node)}/default/pause")
     assert denied.status_code == 403
+
+
+@pytest.mark.parametrize("ready", [True, False])
+async def test_refresh_login_checks_model_only_when_signed_in(
+    client, db_session, monkeypatch, ready
+):
+    node, _ = await prepare(client, db_session)
+    url = f"/api/admin/runtime-nodes/{node.id}/claude/refresh-login"
+    assert (await client.post(url)).status_code == 409
+    node.capabilities = {"claude": {**node.capabilities["claude"], "login_refresh_v1": True}}
+    await db_session.commit()
+    calls = []
+
+    async def agent(relay, cipher, operation, payload):
+        calls.append((operation, payload))
+        states = seats(extra=False)
+        states[0].update(
+            login="ready" if ready else "required", account="new@example.com" if ready else ""
+        )
+        return {"success": True, "seats": states}
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    response = await client.post(url)
+    assert response.status_code == 200, response.text
+    await db_session.refresh(node)
+    assert node.capabilities["claude"]["login"] == ("ready" if ready else "required")
+    expected = [("seat-login-refresh", {})]
+    if ready:
+        expected.append(("seat-login-verify", {"seat_id": "default"}))
+    assert calls == expected

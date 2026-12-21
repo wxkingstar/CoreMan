@@ -223,6 +223,52 @@ async def complete_login(
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
 
 
+@router.post("/{node_id}/{provider}/refresh-login")
+async def refresh_login(
+    node_id: uuid.UUID,
+    provider: Provider,
+    request: Request,
+    actor: User = Depends(MANAGERS),
+    session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    node, relay = await target(session, node_id, provider)
+    if not node.capabilities[provider].get("login_refresh_v1"):
+        raise ApiError(409, 409, "请先升级 Runtime，再刷新登录状态")
+    try:
+        async with seat_switch.guard(
+            request.app.state.session_factory, node_id, provider, wait_seconds=0
+        ):
+            before = accounts.seat_ref(node, provider, None)
+            result = await seat_call(relay, request, "seat-login-refresh", {})
+            states = await store_seats(session, node_id, provider, result["seats"])
+            active = next(s for s in states if s["active"])
+            after = accounts.seat_ref(node, provider, None)
+            if after.account and before.account != after.account:
+                await accounts.switch_seat_quota(
+                    session,
+                    relay.id,
+                    provider,
+                    old_account=before.account,
+                    new_account=after.account,
+                    seat_id=active["id"],
+                )
+            await audit(
+                session,
+                request,
+                actor,
+                "runtime.login_refresh",
+                node_id,
+                {"provider": [None, provider]},
+            )
+            # 先提交账号，再由节点上报健康和额度，避免把新额度记给旧账号。
+            await session.commit()
+            if active["login"] == "ready":
+                await seat_call(relay, request, "seat-login-verify", {"seat_id": active["id"]})
+    except seat_switch.SeatSwitchBusy as exc:
+        raise ApiError(409, 409, "正在检测登录状态或切换席位，请稍后再试") from exc
+    return {"code": 0, "data": None}
+
+
 @router.post("/{node_id}/{provider}/seats/{seat_id}/activate")
 async def activate_seat(
     node_id: uuid.UUID,

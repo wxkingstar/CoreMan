@@ -18,6 +18,7 @@ export interface Capability {
   installed: boolean; version: string; login: 'ready' | 'required' | 'unknown'
   health: string; detail: string; models: string[]
   /** 节点支持多席位切换；旧版 Daemon 缺省。 */
+  login_refresh_v1?: boolean
   seat_switch_v1?: boolean; seats?: SeatState[]
   /** 节点能按席位读额度（席位弹框的「刷新额度」）；旧版 Daemon 缺省。 */
   seat_quota_probe_v1?: boolean
@@ -147,6 +148,8 @@ export const runtimeRebalance = {
 }
 const base = '/api/admin/runtime-nodes'
 export const runtimeNodes = {
+  refreshLogin: (node: string, provider: string) =>
+    call<null>(http.post(`${base}/${node}/${provider}/refresh-login`, {}, { timeout: 180000 })),
   list: () => call<RuntimeNode[]>(http.get(base)),
   /** team_id 传 null 表示改为公共池；不传表示不改团队。 */
   patch: (id: string, body: { name?: string; workspace_root?: string; team_id?: string | null; visibility?: Visibility; is_active?: boolean; draining?: boolean }) => call<null>(http.patch(`${base}/${id}`, body)),

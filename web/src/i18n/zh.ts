@@ -490,6 +490,7 @@ export default {
     "failedReason": "失效原因",
     "failedCheckedAt": "检测于 {time}",
     "failedNoDetail": "节点没有返回具体原因",
+    "refreshLogin": "立即重新检测登录状态",
     "failedShowReason": "查看登录失效原因"
   },
   "linkState": {

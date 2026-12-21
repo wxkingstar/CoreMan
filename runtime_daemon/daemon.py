@@ -738,6 +738,41 @@ class RuntimeAgent(Agent):
     def seat_operation(self, kind: str, data: dict) -> dict:
         """席位的增删、登录与切换（见 seats）。不占实例锁：等管理员授权期间其它操作照常。"""
         seats, provider = self.daemon.seats, self.provider
+        if kind == "seat-login-refresh":
+            seat_id = seats.active(provider)
+            if provider == "antigravity":
+                from .antigravity import forget_antigravity_usage
+
+                forget_antigravity_usage()
+            status = cli_status(provider)
+            if status["login"] == "unknown":
+                raise OperationError("未能确认登录状态，请稍后重试")
+            if provider == "claude" and seats.claude_token(seat_id) is not None:
+                status["account"] = ""
+            with self.daemon.driver_lock:
+                cap = self.daemon.capabilities[provider]
+                if seat_id != seats.active(provider):
+                    raise OperationError("当前席位已切换，请重试")
+                for key in ("plan_type", "account_verified"):
+                    cap.pop(key, None)
+                    if key in status:
+                        cap[key] = status[key]
+                cap.update(login=status["login"], account=status.get("account", ""))
+                # 只更新当前席位。替换清单引用，避免并发的周期发现用旧结果覆盖它。
+                cap["seats"] = [
+                    {**s, "login": cap["login"], "account": cap["account"]} if s["active"] else s
+                    for s in cap["seats"]
+                ]
+                return {"success": True, "seats": cap["seats"]}
+        if kind == "seat-login-verify":
+            if (
+                seats.active(provider) != data.get("seat_id")
+                or self.daemon.capabilities[provider]["login"] != "ready"
+            ):
+                raise OperationError("当前席位登录状态已变化，请重试")
+            if self.health_check() not in (None, "auth_fail"):
+                self.probe_rate_limits(standby=False)
+            return {"success": True}
         if kind == "seat-create":
             seat_id = seats.create(provider, data.get("label"))
             result = {"success": True, "seat_id": seat_id}
@@ -824,7 +859,7 @@ class RuntimeAgent(Agent):
                 raise OperationError("读取驱动额度失败") from exc
         return data if isinstance(data, dict) else None
 
-    def health_check(self) -> None:
+    def health_check(self) -> str | None:
         start = time.monotonic()
         status, detail = "unknown", ""
         kind, verified, actual_model = "driver", False, None
@@ -933,8 +968,10 @@ class RuntimeAgent(Agent):
         )
         if self.daemon.driver_gen[self.provider] == generation:
             self.last_model_check = time.time()
+            return status
+        return None
 
-    def probe_rate_limits(self) -> None:
+    def probe_rate_limits(self, *, standby: bool = True) -> None:
         with self.daemon.driver_lock:
             generation = self.daemon.driver_gen[self.provider]
             seat_id = self.daemon.driver_seats.get(
@@ -968,7 +1005,7 @@ class RuntimeAgent(Agent):
                 is_current=lambda: self.daemon.driver_gen[self.provider] == generation,
             )
         finally:
-            if self.provider == "codex":
+            if standby and self.provider == "codex":
                 self.probe_standby_seats(seat_id)
 
     def probe_standby_seats(self, current: str) -> None:
@@ -1650,6 +1687,7 @@ class Daemon:
                     cap.pop(key, None)
             if cap["installed"]:
                 cap["seat_switch_v1"] = True
+                cap["login_refresh_v1"] = True
                 # 能按席位读额度（seat-quota-probe），Codex 还会定时读所有已登录的席位。
                 cap["seat_quota_probe_v1"] = provider in SEAT_QUOTA_PROVIDERS
                 cap["claude_setup_token_v1"] = provider == "claude"

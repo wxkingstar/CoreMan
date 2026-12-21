@@ -67,6 +67,8 @@ OPERATIONS = {
     "seat-create",
     "seat-login-start",
     "seat-login-complete",
+    "seat-login-refresh",
+    "seat-login-verify",
     "seat-activate",
     "seat-remove",
     # 按席位读一次额度（节点声明 seat_quota_probe_v1 才发）。
