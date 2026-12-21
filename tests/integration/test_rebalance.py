@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
@@ -531,3 +532,120 @@ async def test_employee_shed_for_the_seven_day_limit_returns_home_despite_busy_h
     }
     home = next(p for p in plan.as_json()["pools"] if p["runtimes"][0]["name"] == "node-2 / codex")
     assert home["share_5h_source"] == "window" and home["peak_after"] > 90
+
+
+async def test_oversized_claude_employee_relieves_on_same_ai_instead_of_opencode(
+    db_session: AsyncSession,
+) -> None:
+    """原 Claude 账号已用 99%（容量 1000），单员工周用量 1900；另一个空闲 Claude 账号容量 2000
+    （放进去整周 95%，略超 90%），同时有不计量的 OpenCode。应走同底座减压到另一个 Claude，
+    而不是因为超过 90% 就直接掉进 OpenCode。"""
+    bots, claude, _ = await crew(db_session, 1)
+    spare = await other_relay(db_session, "node-2", "claude", used=(0, 10))
+    await other_relay(db_session, "node-3", "opencode", used=None)
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 99))
+    db_session.add_all(
+        [
+            _log(bots[0], claude, 990),
+            _log(bots[0], claude, 910, hours_ago=120),
+            _log(bots[0], spare, 200),
+        ]
+    )
+    # 校准后：node-1/claude 窗口 990/99%=1000（bots[0] 周总 2100 含 spare 那 200），
+    # node-2/claude 窗口 200/10%=2000 → 放进去整周 105%，远优于原号 210% 且同底座。
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert brief(plan) == {"演示00": ("node-1 / claude", "node-2 / claude", "over")}
+
+
+async def test_cross_ai_overflow_stages_antigravity_before_opencode_and_keeps_giant_on_claude(
+    db_session: AsyncSession,
+) -> None:
+    """node-1/claude（已用 88%，容量 2000）上有一位超大员工（1800）、一位中等员工（400）和一位
+    极小员工（2）；Antigravity（容量 1000，已用 10%）装得下中等员工但装不下超大员工；OpenCode
+    不计量。中等员工应去 Antigravity，超大员工留在 Claude 不被踢进 OpenCode，极小员工不跟着折腾。"""
+    bots, claude, _ = await crew(db_session, 3)
+    agy = await other_relay(db_session, "node-2", "antigravity", used=(5, 10))
+    await other_relay(db_session, "node-3", "opencode", used=None)
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 88))
+    db_session.add_all(
+        [
+            _log(bots[0], claude, 1460),
+            _log(bots[0], claude, 340, hours_ago=120),
+            _log(bots[1], claude, 298),
+            _log(bots[1], claude, 102, hours_ago=120),
+            _log(bots[2], claude, 2),
+            _log(bots[0], agy, 100, hours_ago=140),
+        ]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert brief(plan) == {
+        "演示00": ("node-1 / claude", "node-1 / claude", "no_better"),
+        "演示01": ("node-1 / claude", "node-2 / antigravity", "over"),
+        "演示02": ("node-1 / claude", "node-1 / claude", "no_better"),
+    }
+
+
+async def test_tight_claude_prefers_antigravity_and_codex_and_uses_opencode_only_when_all_full(
+    db_session: AsyncSession,
+) -> None:
+    """原 Claude 账号已用 99%（容量 1000），单员工用量 1200：Antigravity 还有余量时先去
+    Antigravity（即使放进去超 90%），而不是跳过 Antigravity/Codex 去 OpenCode；只有所有有计量
+    底座都满员时，才落到 OpenCode。"""
+    bots, claude, _ = await crew(db_session, 1)
+    agy = await other_relay(db_session, "node-2", "antigravity", used=(5, 10))
+    codex = await other_relay(db_session, "node-3", "codex", used=(5, 10))
+    await other_relay(db_session, "node-4", "opencode", used=None)
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 99))
+    db_session.add_all(
+        [
+            _log(bots[0], claude, 990),
+            _log(bots[0], claude, 210, hours_ago=120),
+            _log(bots[0], agy, 100, hours_ago=140),
+            _log(bots[0], codex, 100, hours_ago=140),
+        ]
+    )
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    # Antigravity 有余量 → 先去 Antigravity。
+    first = await rebalance.plan(db_session, actor, datetime.now(UTC))
+    assert brief(first) == {"演示00": ("node-1 / claude", "node-2 / antigravity", "over")}
+
+    # Antigravity 满了、Codex 还有余量 → 去 Codex。
+    agy.rate_limit_7d_used_pct = Decimal("95")
+    await db_session.commit()
+    second = await rebalance.plan(db_session, actor, datetime.now(UTC))
+    assert brief(second) == {"演示00": ("node-1 / claude", "node-3 / codex", "over")}
+
+    # 所有有计量底座（Antigravity、Codex）都满了 → 实在没有量，落到 OpenCode。
+    codex.rate_limit_7d_used_pct = Decimal("95")
+    await db_session.commit()
+    third = await rebalance.plan(db_session, actor, datetime.now(UTC))
+    assert brief(third) == {"演示00": ("node-1 / claude", "node-4 / opencode", "over")}
+
+
+async def test_exhausted_claude_oversized_employee_falls_back_to_open_claude_before_opencode(
+    db_session: AsyncSession,
+) -> None:
+    """原 Claude 账号已用完（100%），员工用量超过另一个空闲 Claude 账号的 90% 上限，但该 Claude
+    账号仍有充足余量（已用 10%）：必须优先同底座落到这个 Claude，而不是因为 OpenCode 不计量就
+    跳去 OpenCode。"""
+    bots, claude, _ = await crew(db_session, 1)
+    spare = await other_relay(db_session, "node-2", "claude", used=(5, 10))
+    await other_relay(db_session, "node-3", "opencode", used=None)
+    await account_quota(db_session, "claude", "a@example.com", used=(10, 100))
+    db_session.add_all([_log(bots[0], claude, 1000), _log(bots[0], spare, 100, hours_ago=140)])
+    await db_session.commit()
+    actor = await manager(db_session)
+
+    plan = await rebalance.plan(db_session, actor, datetime.now(UTC))
+
+    assert brief(plan) == {"演示00": ("node-1 / claude", "node-2 / claude", "exhausted")}
