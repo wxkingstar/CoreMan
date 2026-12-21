@@ -13,6 +13,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import Bot, ChatSession, RelayServer, RuntimeNode, Setting
 from coreman.core.settings_store import SettingsStore
@@ -64,6 +65,7 @@ async def mirrored_sessions(
             ChatSession.bot_id == bot_id,
             ChatSession.backend == backend,
             ChatSession.mirrored_session_id == ChatSession.relay_session_id,
+            ~ChatSession.session_key.startswith(CLIENT_SESSION_PREFIX),
         )
     )
     return set(rows)

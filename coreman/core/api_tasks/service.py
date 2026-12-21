@@ -8,6 +8,7 @@ docs/superpowers/specs/2026-11-06-api-driven-tasks.md。
 from __future__ import annotations
 
 import uuid
+from collections.abc import Iterable
 from typing import Any
 
 from sqlalchemy import func, select
@@ -28,6 +29,7 @@ from coreman.core.db.models import (
     ChatLog,
     CredentialRequest,
     InboundEvent,
+    InteractionState,
     PersonalAccessToken,
     Task,
     User,
@@ -75,6 +77,75 @@ def parse_client_session_key(session_key: str) -> uuid.UUID | None:
         return uuid.UUID(session_key.removeprefix("api:"))
     except ValueError:
         return None
+
+
+async def active_client_session_keys(
+    session: AsyncSession, bot_id: uuid.UUID, session_keys: Iterable[str]
+) -> set[str]:
+    """返回仍在途或可能续接的 `api:<uuid>` 会话键（队列/运行/等回复/待确认卡）。
+
+    已终态的 API 会话换机时跳过搬运；还在等员工点确认卡、填凭证表单、回复提问或排队续跑的
+    必须随换机带走，避免跨节点后丢上下文。没有 `api:` 键时零查库。
+    """
+    api_keys = {key for key in session_keys if parse_client_session_key(key) is not None}
+    if not api_keys:
+        return set()
+    rows = (
+        await session.execute(
+            select(Task.id, Task.session_key, Task.status, Task.cancel_requested_at)
+            .where(Task.bot_id == bot_id, Task.session_key.in_(api_keys))
+            .order_by(Task.id.desc())
+        )
+    ).all()
+    active: set[str] = set()
+    latest_task: dict[str, int] = {}
+    task_to_key: dict[int, str] = {}
+    for task_id, key, status, cancel_requested_at in rows:
+        if key is None:
+            continue
+        if key not in latest_task:
+            latest_task[key] = task_id
+        task_to_key[task_id] = key
+        if status in ("claimed", "running") or (status == "queued" and cancel_requested_at is None):
+            active.add(key)
+    remaining_keys = api_keys - active
+    if not remaining_keys:
+        return active
+    latest_ids = [latest_task[k] for k in remaining_keys if k in latest_task]
+    if latest_ids:
+        ask_ids = await session.scalars(
+            select(ChatLog.task_id).where(
+                ChatLog.task_id.in_(latest_ids), ChatLog.status == "ask_user"
+            )
+        )
+        for tid in ask_ids:
+            if tid in task_to_key:
+                active.add(task_to_key[tid])
+        cred_ids = await session.scalars(
+            select(CredentialRequest.origin_task_id).where(
+                CredentialRequest.origin_task_id.in_(latest_ids),
+                CredentialRequest.status.in_(("open", "submitted")),
+            )
+        )
+        for tid in cred_ids:
+            if tid in task_to_key:
+                active.add(task_to_key[tid])
+    remaining_keys = api_keys - active
+    if not remaining_keys:
+        return active
+    scope_to_key = {str(tid): key for tid, key in task_to_key.items() if key in remaining_keys}
+    if scope_to_key:
+        open_scopes = await session.scalars(
+            select(InteractionState.scope_key).where(
+                InteractionState.bot_id == bot_id,
+                InteractionState.status == "open",
+                InteractionState.scope_key.in_(scope_to_key),
+            )
+        )
+        for scope in open_scopes:
+            if scope in scope_to_key:
+                active.add(scope_to_key[scope])
+    return active
 
 
 async def allowed_to_use(session: AsyncSession, bot: Bot, user_id: uuid.UUID) -> bool:

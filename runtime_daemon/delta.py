@@ -45,12 +45,15 @@ from .workspace import (
     MEMORY_DIR,
     STATE_DIR,
     VENV_NAMES,
+    clear_stage_verified,
     delta_digest,
-    digest,
+    flush_delta_digests,
     forbidden,
+    load_delta_digests,
     parse_object,
     secret_name,
     sweep_stages,
+    verify_staged,
 )
 
 # 逐级打开目录、按目录描述符操作所需的接口；没有（如 Windows）时不做增量同步，不退回按路径操作。
@@ -242,7 +245,15 @@ def hash_at(ws, parent, name, rel):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode):
             return None
-        return delta_digest(ws.agent.delta_digests, ws.root / rel, info, fd, ws.deadline)
+        return delta_digest(
+            ws.agent.delta_digests,
+            ws.root / rel,
+            info,
+            fd,
+            ws.deadline,
+            dirty=getattr(ws.agent, "_delta_digests_dirty", None),
+            lock=getattr(ws.agent, "cache_lock", None),
+        )
     except OSError:
         return None
     finally:
@@ -403,6 +414,7 @@ def plan(ws):
         # 会话状态镜像只随最后一遍走（那时没有哪一轮还能改它）。
         raise ws.error("迁移参数无效")
     parents = {str(p) for name in wanted for p in PurePosixPath(name).parents if str(p) != "."}
+    load_delta_digests(ws.agent)
     root = open_root(ws)
     try:
         folds = folding(root)
@@ -411,6 +423,7 @@ def plan(ws):
         have, folders = tree(ws, root, wanted, final)
     finally:
         os.close(root)
+        flush_delta_digests(ws.agent)
     need, remove, unchanged, size = [], [], 0, 0
     # 这里是文件、链接或管道，源上却是目录：挡着它下面的东西。
     blocking = {name for name in have if name in parents}
@@ -454,8 +467,9 @@ def plan(ws):
         check_folded(ws, remove, final, distinct=False)
     if not stage.exists():
         sweep_stages(ws.root.parent)
-    # 同一个暂存目录重新比对：之前记的「最后一遍做完了」不再算数。
+    # 同一个暂存目录重新比对：之前记的「最后一遍做完了」和内联校验凭据不再算数。
     ws.agent.delta_applied.discard(str(stage))
+    clear_stage_verified(ws.agent, stage)
     # 同一个迁移标识重来一遍：上一次的半截不要。
     shutil.rmtree(stage, ignore_errors=True)
     stage.mkdir(mode=0o700, parents=True)
@@ -654,14 +668,9 @@ def apply(ws):
         ws.deadline.check()
         if "link" in entry:
             continue
-        # 暂存目录在工作目录之外，是守护进程自己建的：照整包复制的做法按路径核对。
+        # 暂存目录在工作目录之外，是守护进程自己建的：unpack 已内联验过的免重读。
         staged = ws.path(entry["path"], files, transfer=True)
-        if (
-            not staged.is_file()
-            or staged.is_symlink()
-            or staged.stat().st_size != entry["size"]
-            or digest(staged) != entry["hash"]
-        ):
+        if not verify_staged(ws, stage, entry["path"], staged, entry):
             if tolerant:
                 # 预同步：源文件在打包途中变了或没了，这一份不要，留着旧的等第二遍。
                 skipped += 1
@@ -731,6 +740,7 @@ def apply(ws):
         if len(ws.agent.delta_applied) >= APPLIED_LIMIT:
             ws.agent.delta_applied.clear()
         ws.agent.delta_applied.add(str(stage))
+    clear_stage_verified(ws.agent, stage)
     shutil.rmtree(stage, ignore_errors=True)
     return {"applied": len(ready), "removed": removed, "skipped": skipped}
 

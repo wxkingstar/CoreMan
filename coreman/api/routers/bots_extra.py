@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import uuid
 from datetime import datetime
@@ -696,34 +697,42 @@ async def workspace_switch_preview(
     ):
         raise ApiError(422, 422, "目标运行时未注册或不可用")
     directory = await target_path(session, bot, target, body.target_directory)
-    try:
-        target_ping = await require_workspace(target, request.app.state.cipher)
-        info = await call_agent(
+    source = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
+    cipher = request.app.state.cipher
+
+    async def probe_source() -> dict[str, Any] | None:
+        if source is None:
+            return None
+        try:
+            async with asyncio.timeout(10):
+                return await require_workspace(source, cipher)
+        except (AgentError, ApiError, TimeoutError):
+            return None
+
+    async def probe_target() -> tuple[dict[str, Any], dict[str, Any]]:
+        target_ping_res = await require_workspace(target, cipher)
+        target_info_res = await call_agent(
             target,
-            request.app.state.cipher,
+            cipher,
             "workspace-info",
             {
                 "working_dir": directory,
                 "bot_id": str(bot.id),
             },
         )
+        return target_ping_res, target_info_res
+
+    try:
+        (target_ping, info), source_ping = await asyncio.gather(probe_target(), probe_source())
     except AgentError as exc:
         raise ApiError(502, 502, "无法检查目标目录，请检查运行时连接") from exc
-    source_online = shared = rebind_only = False
-    source_ping: dict[str, Any] | None = None
+    source_online = source_ping is not None
+    shared = rebind_only = False
     env = "off"
-    if bot.relay_server_id:
-        source = await session.get(RelayServer, bot.relay_server_id)
-        if source:
-            try:
-                source_ping = await require_workspace(source, request.app.state.cipher)
-                source_online = True
-            except (AgentError, ApiError):
-                pass
+    if source:
         # 与换机同一条件：复制会覆盖非空目录时才探测；同一节点同一目录本来就不复制。
         if (
             source_online
-            and source
             and info.get("exists")
             and not info.get("empty")
             and not (
@@ -731,20 +740,25 @@ async def workspace_switch_preview(
             )
         ):
             # 只用于展示；真正换机时还会再探测一次，探测失败或旧版本那边会拦下。
-            with contextlib.suppress(AgentError, ApiError):
-                shared = await shared_directory(
-                    bot, source, target, directory, request.app.state.cipher
-                )
+            with contextlib.suppress(AgentError, ApiError, TimeoutError):
+                async with asyncio.timeout(10):
+                    shared = await shared_directory(
+                        bot,
+                        source,
+                        target,
+                        directory,
+                        cipher,
+                        source_ping=source_ping,
+                        target_ping=target_ping,
+                    )
         # 只改绑定（见 core/bots/rebind.py）：目标在另一台节点上、看得到同一份目录，会话状态镜像
         # 在目录里。只用于展示；真正换的时候还会现场探测、带锁再判一次。
-        if source and shared and bot.workspace_state == "ready":
+        if shared and bot.workspace_state == "ready":
             rebind_only = await rebind.qualifies(session, bot, source, target)
         same = bool(
-            source
-            and source.runtime_node_id == target.runtime_node_id
-            and directory == bot.working_dir
+            source.runtime_node_id == target.runtime_node_id and directory == bot.working_dir
         )
-        if source and not shared and not same:
+        if not shared and not same:
             # 要搬文件的切换才涉及依赖目录。只按两端 ping 与库里的状态估，不多连节点。
             env = await workspace_env.preview(
                 session,

@@ -159,10 +159,12 @@ def test_delta_sync_operations_are_registered():
     "operation,payload,seconds",
     [
         ("workspace-delta", {"action": "plan"}, 950),
-        # 增量同步的清单要给 .git 在内的每个文件算哈希。
+        # 换机导出、导入、落位对大目录都可能跑几分钟，无论是否增量都按慢操作等。
         ("workspace-export", {"delta": True}, 950),
-        ("workspace-export", {}, 130),
-        ("workspace-export", {"delta": "yes"}, 130),
+        ("workspace-export", {}, 950),
+        ("workspace-export", {"delta": "yes"}, 950),
+        ("workspace-import", {}, 950),
+        ("workspace-finish", {}, 950),
         ("workspace-skills", {}, 130),
         # 丢掉暂存目录很快，不按慢操作等。
         ("workspace-delta", {"action": "abort"}, 130),
@@ -195,3 +197,61 @@ async def test_delta_plan_may_answer_with_a_long_list_of_paths(monkeypatch):
     assert len(result["need"]) == 50000
     with pytest.raises(agent_client.AgentError, match="Agent 响应超过上限"):
         await agent_client.call_agent(_relay(), None, "workspace-info")
+
+
+async def test_timeout_error_sets_timeout_code_without_leaking_details(monkeypatch):
+    def timed_out(request):
+        raise httpx.ReadTimeout("internal-host:1234", request=request)
+
+    _fake_http(monkeypatch, timed_out)
+    with pytest.raises(agent_client.AgentError) as caught:
+        await agent_client.call_agent(_relay(), None, "workspace-export")
+    assert caught.value.code == "timeout"
+    assert caught.value.detail is None
+    assert "internal-host" not in str(caught.value)
+
+
+async def test_only_readonly_and_probe_operations_use_slotless_extension(monkeypatch):
+    seen: list[tuple[str, bool]] = []
+
+    def handler(req):
+        import json
+
+        op = json.loads(req.content)["type"]
+        seen.append((op, bool(req.extensions.get(agent_client.SLOTLESS_EXTENSION))))
+        return httpx.Response(200, json={"success": True})
+
+    _fake_http(monkeypatch, handler)
+    for op in (
+        "ping",
+        "status",
+        "workspace-personal",
+        "workspace-info",
+        "workspace-probe",
+        "workspace-skills",
+        "workspace-env",
+        "workspace-export",
+        "workspace-write",
+        "collect-memory",
+        "read-memory",
+        "session-mirror-status",
+        "workspace-git-status",
+        "workspace-git-diff",
+    ):
+        await agent_client.call_agent(_relay(), None, op)
+    assert seen == [
+        ("ping", True),
+        ("status", True),
+        ("workspace-personal", True),
+        ("workspace-info", True),
+        ("workspace-probe", True),
+        ("workspace-skills", True),
+        ("workspace-env", True),
+        ("workspace-export", False),
+        ("workspace-write", False),
+        ("collect-memory", False),
+        ("read-memory", False),
+        ("session-mirror-status", False),
+        ("workspace-git-status", False),
+        ("workspace-git-diff", False),
+    ]

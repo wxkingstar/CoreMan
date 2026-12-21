@@ -32,6 +32,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX, active_client_session_keys
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer
 from coreman.core.bus import tasks
@@ -123,17 +124,23 @@ async def confirm(
     if not acknowledged:
         return {}
     busy = await tasks.active_session_keys(session, bot.id)
-    rows = await session.scalars(
-        select(ChatSession)
-        .where(ChatSession.bot_id == bot.id, ChatSession.backend == provider)
-        .order_by(ChatSession.last_active_at.desc())
-        .execution_options(populate_existing=True)
+    rows = list(
+        await session.scalars(
+            select(ChatSession)
+            .where(ChatSession.bot_id == bot.id, ChatSession.backend == provider)
+            .order_by(ChatSession.last_active_at.desc())
+            .execution_options(populate_existing=True)
+        )
+    )
+    active_api = await active_client_session_keys(
+        session, bot.id, (row.session_key for row in rows)
     )
     stamps = {
         row.relay_session_id: row.last_active_at
         for row in rows
         if row.relay_session_id in acknowledged
         and row.session_key not in busy
+        and (not row.session_key.startswith(CLIENT_SESSION_PREFIX) or row.session_key in active_api)
         and sessions.rebound_of(row) is None
     }
     stamps = dict(list(stamps.items())[:CONFIRM_MAX])
@@ -231,10 +238,15 @@ async def carry_sessions(
             )
         )
     )
+    active_api = await active_client_session_keys(
+        session, bot.id, (row.session_key for row in rows)
+    )
     keep = {
         row.relay_session_id
         for row in rows
-        if row.backend == backend and row.relay_session_id not in background
+        if row.backend == backend
+        and row.relay_session_id not in background
+        and (not row.session_key.startswith(CLIENT_SESSION_PREFIX) or row.session_key in active_api)
     }
     waiting = {
         row.relay_session_id
