@@ -459,6 +459,7 @@ coreman runtimes seat-login-complete node-1 claude bob --session <登录会话> 
 coreman runtimes seat-login-complete node-1 opencode bob --session <登录会话> --code-file -   # 从标准输入读 API Key
 coreman runtimes seat-activate node-1 claude bob --yes   # 整机切换：新对话都用这个席位，进行中的在原席位跑完
 coreman runtimes seat-remove node-1 claude bob --yes
+coreman runtimes refresh-login node-1 claude            # 重新检测当前席位，已登录时发一次模型请求并读取额度
 coreman runtimes seat-probe node-1 claude bob            # 用这个席位读一次额度（Claude 会发一次最小请求）
 ```
 
