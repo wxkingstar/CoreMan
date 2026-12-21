@@ -67,6 +67,10 @@ def account_out(row: SkillMcpAccount, names: dict[uuid.UUID, str | None]) -> dic
         "enabled": row.enabled,
         "status": row.status,
         "cooling_until": row.cooldown_until if cooling else None,
+        "last_limited_at": row.last_limited_at,
+        "limited_today": row.limited_count
+        if row.last_limited_at and row.last_limited_at.date() == today
+        else 0,
         "usage_today": row.usage_count if row.usage_day == today else 0,
         "last_used_at": row.last_used_at,
         "last_error": row.last_error,

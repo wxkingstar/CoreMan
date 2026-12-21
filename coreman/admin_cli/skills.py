@@ -119,6 +119,8 @@ def print_pool(skill: dict[str, Any], data: dict[str, Any]) -> None:
                 ("id", "id"),
                 ("状态", pool_state),
                 ("今日调用", "usage_today"),
+                ("今日限流", "limited_today"),
+                ("最近限流", "last_limited_at"),
                 ("授权人", "authorized_by"),
                 ("最近错误", "last_error"),
             ],
