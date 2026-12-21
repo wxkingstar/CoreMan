@@ -629,6 +629,7 @@ async def set_watch(
         row.watch_enabled = body.enabled
         row.updated_at = utcnow()
         row.digest_next_at = None
+        row.bot_menu_retry_at = None
         if body.enabled:
             await cold_start.begin(session, own.bot.id, row.updated_at)
     await session.commit()
@@ -645,7 +646,10 @@ async def pause(
     row = await _locked_settings(session, own.bot.id)
     if body.paused and row.paused_at is None:
         row.paused_at = utcnow()
+        row.bot_menu_retry_at = None
     elif not body.paused:
+        if row.paused_at is not None:
+            row.bot_menu_retry_at = None
         row.paused_at = None
     await session.commit()
     return {"code": 0, "data": {"paused": row.paused_at is not None}}
