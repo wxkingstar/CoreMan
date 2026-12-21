@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/brand/social-preview/v1/social-preview.png" width="760" alt="CoreMan：融入团队的 AI 员工"></p>
+<p align="center"><img src="docs/brand/social-preview/v2/social-preview.png" width="760" alt="CoreMan：团队多 Agent 与人机协作底座"></p>
 
 <p align="center">
   <a href="https://github.com/wxkingstar/CoreMan/actions/workflows/ci.yml"><img src="https://github.com/wxkingstar/CoreMan/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
