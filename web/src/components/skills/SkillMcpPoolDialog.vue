@@ -133,6 +133,20 @@ defineExpose({ open })
               prop="usage_today"
             />
             <el-table-column
+              :label="t('skillEditor.mcpPoolLimited')"
+              width="148"
+            >
+              <template #default="{ row }">
+                {{ row.limited_today ?? '—' }}
+                <div
+                  v-if="row.last_limited_at"
+                  class="muted"
+                >
+                  {{ t('skillEditor.mcpPoolLastLimited', { time: formatDateTime(row.last_limited_at) }) }}
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column
               :label="t('common.actions')"
               width="190"
             >
@@ -163,6 +177,9 @@ defineExpose({ open })
               </template>
             </el-table-column>
           </el-table>
+          <div class="muted">
+            {{ t('skillEditor.mcpPoolCountHint') }}
+          </div>
           <el-button
             v-if="!adding"
             class="add"
