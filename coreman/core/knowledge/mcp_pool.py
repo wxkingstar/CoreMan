@@ -55,7 +55,15 @@ SHORT_COOLDOWN = timedelta(minutes=1)
 LONG_COOLDOWN = timedelta(hours=1)
 REPEAT_WINDOW = timedelta(minutes=15)
 TOOLS_CACHE_SECONDS = 600
-RATE_LIMIT_TEXT = re.compile(r"rate.?limit|too many requests|quota|exceeded", re.I)
+# 冷却会影响整个账号。只匹配明确的限流或用量耗尽提示，不能凭 exceeded 单词判断。
+USAGE_LIMIT = r"(?:quota|rate ?limit|(?:tool call|request|usage) limit)"
+RATE_LIMIT_TEXT = re.compile(
+    r"\b(?:too many requests|rate ?limited|ratelimitexceeded)\b"
+    r"|^(?:api )?rate ?limit[.!]?$"
+    rf"|\b{USAGE_LIMIT} (?:has been |is )?(?:exceeded|reached|exhausted|used up)\b"
+    rf"|\b(?:exceeded|reached|exhausted|hit) (?:your |the )?"
+    rf"(?:daily |monthly |per minute )?(?:figma )?(?:mcp |api )?{USAGE_LIMIT}\b"
+)
 # 只提取固定诊断词，避免把上游回显的参数和凭据带入日志。
 LIMIT_HINTS = re.compile(
     r"\b(?:daily|monthly|per minute|per day|per month|quota|too many requests|"
@@ -641,10 +649,16 @@ def _check_limit(response: httpx.Response, result: dict[str, Any]) -> None:
         for item in result.get("content") or []
         if isinstance(item, dict)
     )
-    match = RATE_LIMIT_TEXT.search(text)
+    normalized = re.sub(r"[\s_-]+", " ", text.strip().lower())
+    match = RATE_LIMIT_TEXT.search(normalized)
     if match:
-        phrase = match.group().lower()
-        signal = "rate limit" if phrase.startswith("rate") else phrase
+        phrase = match.group()
+        if phrase == "too many requests":
+            signal = phrase
+        elif "rate" in phrase:
+            signal = "rate limit"
+        else:
+            signal = "quota"
         raise _Limited("tools/call", response, signal, text)
 
 
