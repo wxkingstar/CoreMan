@@ -10,9 +10,9 @@
 
 # CoreMan
 
-**Turn Claude Code, Codex and other AI coding agents into AI employees your team can reach in Feishu (Lark) and WeCom.**
+**A self-hosted foundation for team multi-agent and human–AI collaboration.**
 
-Mention one in a group chat or message it directly, and it runs Claude Code, Codex, OpenCode or Antigravity on your own machines and posts the result back to the chat. Administrators manage every AI employee from one console: which model it uses, which machine it runs on, which skills it has, which business systems it may call and who may use it.
+Bring Claude Code, Codex, OpenCode and Antigravity into your team's Feishu (Lark) and WeCom as a coordinated team of specialized AI employees. They run on your own machines and work with colleagues—and with each other—through a shared task platform, a dispatcher, an org-wide knowledge base, speaker-scoped business system proxies and release gates, closing the loop across engineering, operations, analytics and SRE.
 
 **Watch CoreMan in action · Mandarin audio**
 
@@ -21,10 +21,10 @@ Mention one in a group chat or message it directly, and it runs Claude Code, Cod
 | [▶ Platform overview](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/platform.mp4) | [▶ A checkout bug, from report to release](https://cdn.jsdelivr.net/gh/wxkingstar/CoreMan@8f03a1d58514abd96e120897400879207054dae3/web/public/films/checkout.mp4) |
 | 02:08 · [Download MP4](web/public/films/platform.mp4?raw=true) | 01:04 · [Download MP4](web/public/films/checkout.mp4?raw=true) |
 
-- **Scan a QR code, get a bot**: when you create an AI employee, scan with Feishu or WeCom and the bot is created for you, with no app setup in the developer console. Chat runs over the platforms' long connections, so you need no public IP or callback domain.
-- **Runs in your environment**: CoreMan is self-hosted. The AI runs on machines you choose, as the system user you choose, and its working files stay there. When an account runs out of quota, it can switch seats or machines on its own and carry on.
-- **Fits in like a colleague**: in groups it can speak up without being mentioned, and a dispatcher hands requests to the right AI employee and follows them through. It reads and writes Feishu and business systems as the person who asked, and asks before anything with consequences.
-- **Built for teams**: teams and roles, skill approval, a task platform, scheduled tasks, conversation logs, usage statistics and audit logs out of the box.
+- **Multi-agent collaboration, not just a single chat bot**: create specialized AI employees by domain, let a dispatcher route requests, split subtasks and coordinate multi-employee goals, pair different models for cross-model code review, and compile a team knowledge base every day from chats, tasks and rule documents.
+- **Controlled human–AI boundaries**: calls to Feishu and internal business systems always authenticate **as the person who asked**; writes prompt with confirmation cards, batch writes run a trial before background execution, high-risk actions require approval, and code merges or releases wait for designated repository gate approvers.
+- **Multi-model, multi-machine self-hosted execution**: avoid single-vendor lock-in by orchestrating Claude Code, Codex, OpenCode and Antigravity together on your own machines under isolated OS users; working files stay inside your network, and exhausted quota automatically fails over across seats, machines and backends.
+- **QR-code onboarding, built for team governance**: scan with Feishu or WeCom to create bots over platform long connections with no public callback URL; teams and roles, skill approval, a unified task ledger, scheduled tasks, conversation logs, usage statistics and audit logs come out of the box.
 
 > [!NOTE]
 > - CoreMan does not provide model quota. Install and sign in to Claude Code, Codex or another supported CLI yourself, with your own subscription or API account.
