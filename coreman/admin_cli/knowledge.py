@@ -37,6 +37,11 @@ def register(sub: Any) -> Any:
         help="审阅通知多久发一次：每次运行后、每周汇总，或不发",
     )
     p.add_argument(
+        "--review-only-me",
+        action=argparse.BooleanOptionalAction,
+        help="知识库通知仅发给本人，--no-review-only-me 恢复默认范围（仅平台管理员）",
+    )
+    p.add_argument(
         "--keywords", help="敏感群名关键词，逗号分隔，空字符串为清空；群名带其中一个就不读这个群"
     )
     p = leaf(ops, "runs", "查看运行记录（新的在前）", runs)
@@ -104,6 +109,7 @@ async def set_settings(c: AdminClient, args: argparse.Namespace) -> int:
             ("quota_7d", args.quota_7d),
             ("quota_5h", args.quota_5h),
             ("review", args.review),
+            ("review_only_me", args.review_only_me),
         )
         if value is not None
     }

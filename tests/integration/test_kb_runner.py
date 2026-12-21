@@ -1166,7 +1166,10 @@ async def seed_admins(engine: AsyncEngine) -> None:
         await session.commit()
 
 
-async def test_ai_committee_also_hears_about_reviews(db_engine: AsyncEngine, model) -> None:
+@pytest.mark.parametrize(
+    ("recipient", "expected"), [(None, ["amy", "u_admin"]), ("root", ["u_admin"]), ("lee", [])]
+)
+async def test_review_recipients(db_engine: AsyncEngine, model, recipient, expected) -> None:
     store = await seed(db_engine)
     await seed_admins(db_engine)
     async with make_session_factory(db_engine)() as session:
@@ -1177,12 +1180,16 @@ async def test_ai_committee_also_hears_about_reviews(db_engine: AsyncEngine, mod
             session.add(UserIdentity(user_id=user.id, platform="feishu", platform_user_id=login))
         await session.commit()
 
+        if recipient:
+            uid = await session.scalar(select(User.id).where(User.login_name == recipient))
+            await store.set(notify.RECIPIENT_KEY, str(uid))
+
     await runner.run(make_session_factory(db_engine), store, NOW)
 
     async with make_session_factory(db_engine)() as session:
         rows = await session.execute(select(OutboxItem).where(OutboxItem.kind == "notify"))
         to = sorted(row.target["platform_user_id"] for row in rows.scalars())
-    assert to == ["amy", "u_admin"]
+    assert to == expected
 
 
 async def notices(engine: AsyncEngine) -> list[str]:
