@@ -27,18 +27,21 @@
 - **为团队设计**：团队与角色、技能审批、任务平台、定时任务、对话记录、用量统计、审计日志开箱即有。
 
 > [!NOTE]
-> CoreMan 不提供模型额度。请自行安装并登录 Claude Code、Codex 等 CLI，使用你自己的订阅或 API 账号。
+> - CoreMan 不提供模型额度。请自行安装并登录 Claude Code、Codex 等 CLI，使用你自己的订阅或 API 账号。
+> - **平台能力说明**：飞书支持完整能力（富卡片、群聊旁听与调度、任务平台进度卡、个人助理、应用权限发布等）；企业微信目前支持基础聊天、扫码建机器人与个人授权。
 
 ## 它能做什么
 
-- **在群里分担工作**：「@周报小助手 汇总本周群里讨论过的需求」。回复以飞书富卡片流式输出，可以折叠查看思考过程，支持图片、文件、语音和引用消息；长任务的卡片显示进度和死活，做完提醒你回来看。
-- **在群里主动接话、分派任务**：打开群聊旁听后，AI 员工不被 @ 也会在该它说话时回一句；设一位调度员，它会把群里的请求记成任务、交给合适的 AI 员工，需要几位配合的事由它牵头拆分并跟进。
-- **替你办本人的事务**：用到飞书时点一下它发来的授权卡片，或在私聊里发「连接企业微信」，它就能以你的身份读取和办理消息、日程、邮件、任务、文档、多维表格、审批等事务。在群里也能以提问人身份写文档和表格，有后果的操作先由你点卡片确认。
-- **做你的专属个人助理**：开通个人助理后，它替你盯飞书消息、记着要跟进的事、整理你的知识库（兼容 Obsidian 笔记），按免打扰设置给你发摘要；替你发出的写操作，在场时点卡片确认，不在场时提交审批。
-- **按时自动干活**：私聊里说「每个工作日 9 点总结我的飞书未读消息」，点一下确认就建好定时任务。管理员也可以配置定时任务，把结果推送到群聊、私聊或邮件。
-- **调用业务系统**：管理员登记内部系统的接口目录，AI 员工按提问人的身份经平台代理调用；写操作发确认卡，批量写操作先试跑、后台逐项执行。业务系统也能反过来通过 API 给 AI 员工派任务。
-- **写代码、开 PR**：工作目录是 Git 仓库时打开开发模式，每个会话在自己的 worktree 里改代码、开 PR，还能启动开发环境预览，改完几秒就能在浏览器里看到。
-- **拿不准时找人**：通过人工求助或任务平台把问题转给指定同事，同事回复后 AI 接着处理。
+- **在群里分担工作，也能盯告警值班**：「@运营助手 核查昨天异常订单」。回复以飞书富卡片流式输出，可折叠查看思考过程，支持图片、文件、语音和引用消息；长任务卡片展示进度和状态，完成后提醒回来看。登记告警机器人为告警来源后，群里一报线上告警就会自动介入排查并去重。
+- **用统一任务平台协作与派单**：人和 AI 员工之间派活、转交、验收，AI 员工可把复杂需求拆成子任务交给其他员工或同事，结果自动回流；拿不准时也能直接转给指定同事，回复后接着处理。外部业务系统还可以通过 API 给 AI 员工派单并闭环。
+- **群聊旁听、调度员分派与团队知识库**：新建飞书员工默认「只看不说」记录群上下文；配一位调度员后，它会把群里的请求记成任务、分派给合适的 AI 员工并跟进到完成，跨领域需求由它牵头协调。调度员知识库每天自动从群对话、任务记录、规则文档和系统目录里编译团队活文档。
+- **调用业务系统，安全执行批量写操作**：管理员按 OpenAPI 规范登记内部系统（支持区分生产与测试环境），AI 员工按提问人身份经平台代理调用；写操作先发确认卡，批量写操作先试跑确认、后台逐项执行并留档，高风险操作走审批。
+- **端到端写代码、跨模型评审与发布放行**：工作目录是 Git 仓库时打开开发模式，每个会话在独立 worktree 里改代码、开 PR，并启动开发环境预览；可另配不同模型的 AI 员工专职拉取 PR 做代码评审与端到端测试。接上 GitHub webhook 后，等 CI 或合并事件自动叫醒任务；合并与上线按「仓库放行」规则由指定负责人同意。
+- **按时自动干活**：成员在私聊里说一句「每个工作日 9 点总结数据变化」，点确认就能自建个人定时任务；支持配置预检脚本，无异常时不唤醒 AI 以节省额度。管理员也可配置团队定时任务，把结果推送到群聊、私聊或邮件。
+- **替你办本人的事务**：用到飞书时点一下它发来的授权卡片，或在私聊里发「连接企业微信」，即可按授权档位以你的身份读写消息、日程、邮件、任务、文档、多维表格和审批；有后果的写操作先由你点卡片确认。
+- **做你的专属个人助理（按需开通）**：为个人单独开通后，它替你盯飞书消息、记待跟进事项、整理个人知识库（兼容 Obsidian 笔记），按免打扰设置发摘要；发出的写操作在场点卡片确认，不在场走审批。
+
+**常见团队用法**：按业务或系统划分专职 AI 员工（例如研发、运营、数据、运维各司其职），再配 1 位调度员负责群内接单分派与知识库沉淀、1～2 位不同模型的评审员把关代码 PR，挂接不同 CLI 底座的多台运行时机器自动分担额度与切换。
 
 ## 工作原理
 
@@ -120,7 +123,7 @@ cp .env.example .env
 
 Linux 需要用户级 systemd，Debian / Ubuntu 还要先安装 `python3-venv`，完整要求见 [Runtime 安装说明](runtime_daemon/README.md)。
 
-### 3. 创建 AI 员工
+#### 3. 创建 AI 员工
 
 在「AI 员工」点「新建 AI 员工」，填写标识和名称，选择刚才的运行时，点「扫码创建飞书机器人」，再用飞书扫码确认。飞书机器人和 AI 员工会一起创建好（国际版 Lark 暂不支持扫码创建）。
 
@@ -128,7 +131,7 @@ Linux 需要用户级 systemd，Debian / Ubuntu 还要先安装 `python3-venv`�
 
 用企业微信时，把平台切换为企业微信，点「扫码创建企业微信机器人」；扫码建出的机器人默认仅个人使用，要让同事也能发消息，需在电脑端企业微信里把它的使用模式改为「多人使用」。已有机器人也可以在「更多设置」里手动填写凭证。平台侧的准备和限制见 [飞书接入](docs/feishu.md) 与 [企业微信接入](docs/wecom.md)。
 
-### 4. 在聊天里使用
+#### 4. 在聊天里使用
 
 在飞书或企业微信里找到这个机器人，私聊它，或者把它拉进群并 @ 它。每轮对话都会出现在「对话记录」里，连接和任务队列的状态在「平台运行状态」里查看。没有收到回复时，先看这两个页面，再对照上面的接入文档排查。
 
@@ -147,13 +150,13 @@ Linux 需要用户级 systemd，Debian / Ubuntu 还要先安装 `python3-venv`�
 ## 功能一览
 
 - **聊天接入**：飞书、企业微信长连接收发；飞书富卡片流式回复（按钮、表单、人员、图片、折叠面板）与思考过程；图片、文件、语音转写、合并转发、引用消息；群话题独立会话；上一条还在处理时新消息排队并让你选择等待或停下；长任务进度卡与完成提醒；建议追问；飞书斜杠指令（`/new`、`/stop` 等）。
-- **群聊旁听与调度**：不 @ 也能在该说话时接话（新建的飞书机器人默认旁听：只记录不发言），同群多个机器人只让最合适的接；调度员把请求记成任务、交接给执行员工、按需跟进，也能自己牵头多人配合的目标；调度员知识库每天从规则文档、任务和群对话里编译团队职责与口径。
-- **任务平台**：人与 AI 员工之间派活、转交、验收；AI 员工可以拆子任务给别的员工或同事，结果自动回流；截止提醒、统一账本，人工求助也并入其中。
+- **群聊旁听与调度**：不 @ 也能在该说话时接话（新建的飞书机器人默认旁听：只记录不发言），同群多个机器人只让最合适的接；登记告警来源后，群内告警消息自动触发排查与去重；调度员把请求记成任务、交接给执行员工、按需跟进，也能自己牵头多人配合的目标；调度员知识库每天从规则文档、任务、群对话和系统目录里编译团队职责与口径。
+- **任务平台与定时任务**：人与 AI 员工之间派活、转交、验收；AI 员工可以拆子任务给别的员工或同事，结果自动回流；截止提醒、统一账本，人工求助也并入其中；接入 GitHub webhook 与外部审批回调，CI 跑完、PR 合并或审批有结果时自动叫醒任务；支持成员私聊自建定时任务与预检脚本（无变化不唤醒 AI）。
 - **AI 员工**：扫码创建机器人，提示词、模型、推理强度、输出详细度、工作目录、协作者、使用白名单与团队归属；规则文档放在 `AGENTS.md` 和 `docs/` 并每日备份到 Git；飞书应用的权限、菜单、可用范围和发布也能在管理台里完成。
-- **运行时**：Claude Code、Codex、OpenCode、Antigravity 四种底座；人人可注册私有或公开的运行时；多席位管理台登录与整机切换；额度按账号采集展示；额度用完时自动换席位、换机器、再换底座，工作目录、记忆和会话跟着走；同一网络区的节点之间局域网直连换机。
+- **运行时**：Claude Code、Codex、OpenCode、Antigravity 四种底座；人人可注册私有或公开的运行时；多席位管理台登录与整机切换；额度按账号采集展示；额度用完时自动换席位、换机器、再换底座，工作目录、记忆和会话跟着走；同一网络区的节点之间局域网直连换机；节点每 30 分钟自动清理闲置依赖缓存、临时检出与过期任务目录。
 - **个人授权与个人助理**：成员按档位授权 AI 员工读取和办理本人的飞书、企业微信事务，用到时自动弹出授权并续接；个人助理是每人一份的专属应用，盯消息、待跟进、子任务、能力缺口、个人知识库，内容按本人密钥加密。
 - **业务系统**：接口目录（OpenAPI 规范）分层浏览与搜索；按提问人签发短期令牌，或以 MCP 交付；平台代理调用，写操作确认卡、高风险操作走审批、批量写操作试跑与进度页；区分真实环境与测试环境；业务系统可以通过 API 代员工发起任务。
-- **技能与开发**：从 Git 插件市场同步技能、安装审批、全局技能、MCP 技能与 OAuth 授权、环境预设、记忆同步；开发模式按会话建 worktree 开 PR，开发环境预览热更新；成员凭证经安全表单收集，可一次性使用。
+- **技能与开发**：从 Git 插件市场同步技能、安装审批、全局技能、MCP 技能与 OAuth 授权、环境预设、记忆同步；开发模式按会话建 worktree 开 PR，开发环境预览热更新；支持按仓库配置合并与上线的「仓库放行」负责人；成员凭证经安全表单收集，可一次性使用。
 - **对外接口**：成员 API 令牌驱动 AI 员工（私聊或群承接），成员本机经 OAuth 接入目录 MCP，`/docs` 文档站同时提供网页和给 AI 读的 `llms.txt`。
 - **团队与治理**：团队、角色、新成员默认团队、通讯录定时同步与扫码登录、加密凭证、用量与成本统计（内置官方模型价格）、AI 员工体检、审计日志、公告与版本更新页。
 - **自托管运维**：Docker Compose 部署、数据库迁移、网关排空升级与回滚、可选 S3 兼容对象存储、Prometheus 指标与告警、覆盖全部管理页面的命令行。
@@ -163,15 +166,16 @@ Linux 需要用户级 systemd，Debian / Ubuntu 还要先安装 `python3-venv`�
 - **域名与 HTTPS**：在 `.env` 中把 `CADDY_SITE_ADDRESS` 设为你的域名（例如 `coreman.example.com`），`PUBLIC_BASE_URL` 设为对应的 `https://` 地址，Caddy 会自动申请证书。浏览器和所有 Runtime 都需要能访问这个地址。
 - **平台登录与通讯录**：在「团队与用户」建立团队，在「平台应用」配置通讯录同步和登录。确认平台登录可用后，在「设置」中关闭引导管理员登录。
 - **执行边界**：AI CLI 以 Runtime 所属系统用户的权限运行。请为 Runtime 准备独立、最小权限的系统用户，按需隔离文件和网络；提示词约束不能代替操作系统隔离。信任模型见 [安全说明](SECURITY.md)。
+- **工作目录容量与换机**：开启自动换机或开发模式时，避免在工作目录里长期存放大体积数据文件或大量未提交改动，否则可能超出迁移上限导致换机失败；运行时节点内置定期清理（闲置依赖缓存、临时克隆、已关闭任务目录等），规则见 [工作目录定期清理](docs/features/workspace-cleanup.md)。
 - **升级与备份**：用 `./deploy/coreman build` 构建新版本，再用 `./deploy/coreman upgrade all <标签>` 滚动升级，详见 [运行维护](docs/operations.md)。定期备份 `.env`、数据库和对象存储，步骤见 [备份与恢复](docs/operations.md#备份与恢复)；`MASTER_KEY` 丢失后，库里加密保存的凭证无法解密。
 
-当前版本 1.0.0。之后每天发一个补丁版本（1.0.1、1.0.2…），带镜像和快速体验用的 `compose.yaml`，逐日变化见 [GitHub Releases](https://github.com/wxkingstar/CoreMan/releases)，汇总见 [CHANGELOG](CHANGELOG.md)。
+当前处于 1.x 系列，每日发布补丁版本（最新版本号见顶部 Release 徽章），带镜像和快速体验用的 `compose.yaml`，逐日变化见 [GitHub Releases](https://github.com/wxkingstar/CoreMan/releases)，汇总见 [CHANGELOG](CHANGELOG.md)。
 
 ## 文档
 
 - 概念与结构：[术语表](docs/glossary.md) · [架构与服务拓扑](docs/architecture.md#service-topology)
-- 接入与能力：[飞书](docs/feishu.md) · [企业微信](docs/wecom.md) · [技能与审批](docs/skills-management.md) · [记忆](docs/memories.md) · [定时任务](docs/cron-jobs.md) · [人工求助](docs/escalations.md) · [飞书 AI 员工协作](docs/features/feishu-bot-collaboration.md) · [向同事求助](docs/features/feishu-human-collaboration.md) · [个人凭证](docs/features/personal-credentials.md) · [规则文档与每日备份](docs/features/rules-backup.md) · [调度员知识库](docs/features/dispatcher-knowledge-base.md) · [飞书富卡片](docs/features/feishu-rich-cards.md) · [开发模式](docs/features/dev-mode.md) · [通过 API 驱动 AI 员工](docs/features/api-tasks.md)
-- 运行时：[多席位](docs/features/runtime-seats.md) · [自动切换](docs/features/runtime-auto-switch.md) · [OpenCode](docs/features/opencode-runtime.md) · [Antigravity](docs/features/antigravity-runtime.md) · [运行时观测](docs/runtime-observations.md)
+- 接入与能力：[飞书](docs/feishu.md) · [企业微信](docs/wecom.md) · [技能与审批](docs/skills-management.md) · [记忆](docs/memories.md) · [定时任务](docs/cron-jobs.md) · [人工求助](docs/escalations.md) · [飞书 AI 员工协作](docs/features/feishu-bot-collaboration.md) · [向同事求助](docs/features/feishu-human-collaboration.md) · [个人凭证](docs/features/personal-credentials.md) · [个人助理扩展](docs/features/assistant-extensions.md) · [规则文档与每日备份](docs/features/rules-backup.md) · [调度员知识库](docs/features/dispatcher-knowledge-base.md) · [飞书富卡片](docs/features/feishu-rich-cards.md) · [开发模式](docs/features/dev-mode.md) · [GitHub webhook](docs/github-webhook.md) · [审批结果回调](docs/approval-callback.md) · [通过 API 驱动 AI 员工](docs/features/api-tasks.md)
+- 运行时：[多席位](docs/features/runtime-seats.md) · [自动切换](docs/features/runtime-auto-switch.md) · [工作目录定期清理](docs/features/workspace-cleanup.md) · [OpenCode](docs/features/opencode-runtime.md) · [Antigravity](docs/features/antigravity-runtime.md) · [运行时观测](docs/runtime-observations.md)
 - 运维与集成：[运行维护](docs/operations.md) · [管理命令](docs/admin-cli.md) · [基础设施 API](docs/infrastructure-api.md) · [业务系统操作目录](docs/business-system-catalog.md) · [业务系统 MCP 交付](docs/features/system-mcp.md) · [业务令牌提供方](docs/business-token-providers.md) · [云签名代理与审批](docs/tower-approval.md) · [对象存储](docs/object-storage.md) · [统计与体检](docs/statistics-and-health.md) · [IM 回复时限](docs/im-reply-lifecycle.md) · [文档站](docs/docs-site.md)
 - 运行环境：[Runtime Daemon](runtime_daemon/README.md) · [Linux 环境手册](docs/environment-creation/README.md)
 - 参与开发：[本地开发与测试](docs/development.md)
