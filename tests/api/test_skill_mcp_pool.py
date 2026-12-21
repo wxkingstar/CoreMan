@@ -313,13 +313,68 @@ async def test_calls_rotate_away_from_a_limited_account(
     assert result["isError"] is True and "账号池" in result["content"][0]["text"]
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Execution time exceeded",
+        "File size limit exceeded",
+        "Maximum output tokens exceeded",
+        "Request timeout exceeded",
+        "Could not retrieve quota information",
+        "Quota not exceeded",
+        "Invalid rate limit configuration",
+    ],
+)
+def test_ordinary_mcp_errors_do_not_trigger_cooldown(message):
+    result = {"isError": True, "content": [{"text": message}]}
+    mcp_pool._check_limit(httpx.Response(200), result)
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Too many requests",
+        "Rate limit exceeded",
+        "API rate limit has been exceeded",
+        "You have reached your rate limit",
+        "RATE_LIMITED",
+        "RateLimitExceeded",
+        "You have exceeded your monthly quota",
+        "Quota has been exhausted",
+        "You've reached the Figma MCP tool call limit for your seat",
+        "Daily tool call limit reached",
+    ],
+)
+def test_explicit_mcp_limits_trigger_cooldown_only_on_errors(message):
+    result = {"content": [{"text": message}]}
+    mcp_pool._check_limit(httpx.Response(200), result)
+    with pytest.raises(mcp_pool._Limited):
+        mcp_pool._check_limit(httpx.Response(200), {**result, "isError": True})
+
+
+async def test_timeout_returns_original_error_without_rotating_accounts(
+    client, db_session, db_engine, monkeypatch, upstream
+):
+    _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch)
+    cipher = client._transport.app.state.cipher
+    upstream.limited.update(("A", "B"))
+    upstream.limit_error = "Execution time exceeded"
+    reply = await mcp_pool.call(db_session, cipher, skill, 1, "tools/call", {"name": "render"})
+    assert reply["result"]["content"][0]["text"] == upstream.limit_error
+    assert sum(method == "tools/call" for _, method in upstream.calls) == 1
+    accounts = (await db_session.scalars(select(SkillMcpAccount))).all()
+    assert len(accounts) == 2
+    assert sum(a.usage_count for a in accounts) == 1
+    assert all(a.limited_count == 0 and a.cooldown_until is None for a in accounts)
+
+
 async def test_pool_limit_diagnostics(client, db_session, db_engine, monkeypatch, upstream):
     _, skill, _ = await pooled_setup(client, db_session, db_engine, monkeypatch, tokens=("A",))
     cipher = client._transport.app.state.cipher
     events = []
     monkeypatch.setattr(mcp_pool.log, "warning", lambda event, **kw: events.append((event, kw)))
     upstream.limited.add("A")
-    upstream.limit_error = "Execution time exceeded for private-input"
+    upstream.limit_error = "Daily quota exceeded for private-input"
     await mcp_pool.call(db_session, cipher, skill, 1, "tools/call", {"name": "render"})
     account = await db_session.scalar(select(SkillMcpAccount))
     assert skill_mcp_pool.account_out(account, {})["limited_today"] == 1
@@ -327,8 +382,8 @@ async def test_pool_limit_diagnostics(client, db_session, db_engine, monkeypatch
     assert event == "skill_mcp_pool_limited"
     assert fields["account_id"] == str(account.id)
     assert fields["tool"] == "render" and fields["method"] == "tools/call"
-    assert fields["http_status"] == 200 and fields["signal"] == "exceeded"
-    assert fields["error_hints"] == ["execution time", "exceeded"]
+    assert fields["http_status"] == 200 and fields["signal"] == "quota"
+    assert fields["error_hints"] == ["daily", "quota", "exceeded"]
     assert "private-input" not in str(events) + account.last_error
     assert account.usage_count == 0
 
