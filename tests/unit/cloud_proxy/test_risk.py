@@ -394,7 +394,7 @@ def test_rule_not_host() -> None:
 
 
 def test_rule_keep_entry() -> None:
-    assert risk._rule_keep_entry("keep-办公室-出口") == "keep- 条目不会被自动清理"
+    assert risk._rule_keep_entry("keep-egress-allow") == "keep- 条目不会被自动清理"
     assert risk._rule_keep_entry("张三-家里") is None
 
 
@@ -414,7 +414,7 @@ def test_rule_not_global() -> None:
 
 
 async def test_slb_range_and_keep_reasons_in_order() -> None:
-    a = await _slb(_acl("1.2.3.0/28", comment="keep-办公室-出口"))
+    a = await _slb(_acl("1.2.3.0/28", comment="keep-egress-allow"))
     assert a.reasons == ("网段 /28（16 个 IP）", "keep- 条目不会被自动清理")
 
 

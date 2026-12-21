@@ -792,7 +792,7 @@ def result_card(title: str, template: str, text: str) -> dict[str, Any]:
 def file_card_expiry(kind: str) -> str:
     if kind == "upload":
         return (
-            "这张确认卡已到期。若已在网页处理，请先核对 Looply Browser"
+            "这张确认卡已到期。若已在网页处理，请先核对浏览器客户端"
             "「文件」中的传输记录和网站记录，避免重复上传。"
         )
     return "授权卡已过期。如仍需使用，请在私聊中重新提出请求。"

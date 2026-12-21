@@ -5,7 +5,7 @@ import { i18n } from '@/i18n'
 import CronEditorDialog from '@/components/cron/CronEditorDialog.vue'
 import { cron } from '@/api/cron'
 vi.mock('@/api/cron', () => ({ cron: { notificationChats: vi.fn().mockResolvedValue([{ id: 'group', name: '销售群' }]), create: vi.fn().mockResolvedValue({}), update: vi.fn(), precheck: vi.fn() } }))
-vi.mock('@/api/admin', () => ({ users: { get: vi.fn().mockResolvedValue({ id: 'u1', display_name: '王鑫' }) } }))
+vi.mock('@/api/admin', () => ({ users: { get: vi.fn().mockResolvedValue({ id: 'u1', display_name: '张三' }) } }))
 it('saves a once instant in UTC only after showing timezone and recipient confirmation', async () => {
   const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
   const wrapper = mount(CronEditorDialog, { props: { botOptions: [{ id: 'b1', name: '员工', platform: 'feishu' }] as never }, global: { plugins: [ElementPlus, i18n] } })
@@ -21,7 +21,7 @@ it('saves a once instant in UTC only after showing timezone and recipient confir
   await wrapper.get('[data-test="save-cron"]').trigger('click')
   await flushPromises()
   expect(confirm.mock.calls[0]?.[0]).toContain('仅执行一次')
-  expect(confirm.mock.calls[0]?.[0]).toContain('王鑫')
+  expect(confirm.mock.calls[0]?.[0]).toContain('张三')
   expect(confirm.mock.calls[0]?.[0]).toContain(Intl.DateTimeFormat().resolvedOptions().timeZone)
   expect(cron.update).toHaveBeenCalledWith('j1', expect.objectContaining({ schedule_kind: 'once', run_at: future.toISOString() }), 3)
   wrapper.unmount()

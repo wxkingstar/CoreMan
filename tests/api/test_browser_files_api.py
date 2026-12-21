@@ -95,7 +95,7 @@ async def test_private_file_card_roundtrip(client, app, db_engine, db_session, m
     user.email = "ana@example.org"
     system = BusinessSystem(
         key="files",
-        name="Looply",
+        name="BrowserFiles",
         environment="test",
         token_delivery="mcp",
         token_provider="sso",
@@ -401,7 +401,7 @@ async def test_assistant_browser_remains_on_existing_approval_route(
     user.email = "ana@example.org"
     system = BusinessSystem(
         key="files",
-        name="Looply",
+        name="BrowserFiles",
         environment="test",
         token_delivery="mcp",
         token_provider="sso",
@@ -502,7 +502,7 @@ async def test_assistant_approved_browser_session_chain(
     db_session.add(
         BusinessSystem(
             key="files",
-            name="Looply",
+            name="BrowserFiles",
             environment="test",
             token_delivery="mcp",
             token_provider="sso",

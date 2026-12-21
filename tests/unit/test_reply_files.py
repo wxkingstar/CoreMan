@@ -38,11 +38,11 @@ def test_file_links_skip_images_urls_anchors_and_duplicates() -> None:
         ("/srv/ws/bot10/a.csv", "/srv/ws/bot1", None),
         # Mac 节点：配置写 /users/...，模型给的是 /Users/...（含 worktree 里的隐藏目录、中文名）
         (
-            "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups/PR-A_任务页效果图.png",
-            "/users/looply2/workspace/crm/.coreman-worktrees/s-1",
+            "/Users/alice/workspace/app/.coreman-worktrees/s-1/.mockups/PR-A_任务页效果图.png",
+            "/users/alice/workspace/app/.coreman-worktrees/s-1",
             ".mockups/PR-A_任务页效果图.png",
         ),
-        ("/Users/looply2/workspace/crm2/a.png", "/users/looply2/workspace/crm", None),
+        ("/Users/alice/workspace/app2/a.png", "/users/alice/workspace/app", None),
         ("/home/x/coreman/bot1/.worktrees/s1/a.csv", "bot1", ".worktrees/s1/a.csv"),
         ("/etc/passwd.txt", "bot1", None),
         ("../a.csv", "bot1", None),
@@ -262,7 +262,7 @@ def test_node_reads_dev_worktree_as_working_dir(tmp_path) -> None:
 
 async def test_absolute_link_from_subdirectory_reaches_worktree(monkeypatch) -> None:
     """cd 进子目录后给的绝对路径（大小写和配置不同）按 worktree 读到；失败时每次尝试都记下。"""
-    worktree = "/users/looply2/workspace/crm/.coreman-worktrees/s-1"
+    worktree = "/users/alice/workspace/app/.coreman-worktrees/s-1"
     reads: list[tuple[str, str]] = []
 
     async def call_agent(relay, cipher, op, payload=None):
@@ -285,14 +285,14 @@ async def test_absolute_link_from_subdirectory_reaches_worktree(monkeypatch) -> 
     bot: Any = SimpleNamespace(
         id=uuid.uuid4(),
         platform="feishu",
-        working_dir="/users/looply2/workspace/crm",
+        working_dir="/users/alice/workspace/app",
         credentials_enc="",
     )
     files = ReplyFiles(bot, SimpleNamespace(), None, session_id="s-1")  # type: ignore[arg-type]
     files._client = _feishu(
         lambda request: httpx.Response(200, json={"code": 0, "data": {"file_key": "file_v3_a"}})
     )
-    abs_dir = "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups"
+    abs_dir = "/Users/alice/workspace/app/.coreman-worktrees/s-1/.mockups"
     text = f"[A]({abs_dir}/PR-A_任务页效果图.png) [旧](PR-B.png)"
     out = await files.attach(None, text, task_id=1, chat_id="oc1", reply_to=None)  # type: ignore[arg-type]
     assert (
@@ -323,7 +323,7 @@ def test_touched_records_file_tools_only() -> None:
 
 async def test_relative_link_after_cd_uses_touched_file(monkeypatch) -> None:
     """12-03 实测：模型 cd 进 .mockups/ 截图、Read 过绝对路径，链接只写了文件名。"""
-    worktree = "/users/looply2/workspace/crm/.coreman-worktrees/s-1"
+    worktree = "/users/alice/workspace/app/.coreman-worktrees/s-1"
     name = "发图测试-线索列表.png"
     reads: list[tuple[str, str]] = []
 
@@ -345,11 +345,11 @@ async def test_relative_link_after_cd_uses_touched_file(monkeypatch) -> None:
     bot: Any = SimpleNamespace(
         id=uuid.uuid4(),
         platform="feishu",
-        working_dir="/users/looply2/workspace/crm",
+        working_dir="/users/alice/workspace/app",
         credentials_enc="",
     )
     touched: list[str] = []
-    abs_dir = "/Users/looply2/workspace/crm/.coreman-worktrees/s-1/.mockups"
+    abs_dir = "/Users/alice/workspace/app/.coreman-worktrees/s-1/.mockups"
     reply_files.touched(touched, "Write", f"{abs_dir}/leads.html")
     reply_files.touched(touched, "Read", f"{abs_dir}/{name}")
     files = ReplyFiles(bot, SimpleNamespace(), None, session_id="s-1", touched=touched)  # type: ignore[arg-type]

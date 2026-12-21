@@ -107,7 +107,7 @@ class Files:
                     size = data["size"]
                     if not 0 <= size <= LIMIT or key in self.pending or len(self.pending) >= 32:
                         raise ValueError("transfer_limit")
-                    temporary = ".looply-" + secrets.token_hex(20)
+                    temporary = ".coreman-file-" + secrets.token_hex(20)
                     fd = os.open(
                         temporary,
                         os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_NOFOLLOW,

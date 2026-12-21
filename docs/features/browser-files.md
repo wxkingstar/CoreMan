@@ -1,8 +1,8 @@
-# Looply 文件与浏览器私聊接入
+# 个人文件与浏览器私聊接入
 
 ## 启用顺序
 
-1. 先发布兼容旧版和 `cmpriv2` 的 Looply MCP，启用个人文件服务、确认接口及分块传输。保留原有 SSO 委托校验。
+1. 先发布兼容旧版和 `cmpriv2` 的个人文件 MCP 服务，启用个人文件服务、确认接口及分块传输。保留原有 SSO 委托校验。
 2. CoreMan 应用迁移 `0213`。更新 API、worker、飞书网关、调度器和执行节点。运行时须支持本人 MCP，工作区传输另需节点支持 `workspace-personal`。确认飞书应用能收到私聊消息与 `card.action.trigger`。
 3. 在已登记的 HTTPS 业务系统中配置 MCP 交付和 SSO 委托。普通员工沿用系统授权与白名单。个人助理沿用已发布给本轮的本人系统、白名单及调用限额。独立技能别名不能顶替该系统。
 4. API 和 worker 均须通过密钥管理配置 `PRIVATE_MCP_SYSTEM_KEY`、`PRIVATE_MCP_TURN_KEY` 及 `PRIVATE_MCP_BOT_ID`。系统标识指向上一步的登记项。随机签名密钥至少 32 个字符，仅由 API、worker 和目标 MCP 共享。机器人 UUID 仅指定原有长期删除入口，不赋予免确认资格。
@@ -22,4 +22,4 @@
 - 个人助理的 `browser_open` 或 `browser_run` 经 Tower 执行成功后，可在结果回合继续同一浏览器会话的网页下载、上传。平台从原审批记录提取 `session_id`，核对发起消息、使用人、助理和业务系统。原入站事件缺失或权限变化时停止。网页上传仍需本人单次确认，执行脚本继续逐次提交 Tower。其他后台回合没有文件入口。
 - 异步取件用原 `job_id` 和 `workspace_path` 调用 `file_status`。平台核验目标后自动附加 `resume`，普通查询不接管任务。跨轮重试传输使用原 `operation_id` 与相同文件版本。离线投递返回 `waiting_for_device` 与 `deadline_utc` 时，分别核对本机和暂存回执。接口错误只读取顶层 `error_code`，不向模型返回服务端错误原文。
 
-`cmpriv2.<body>.<mac>.<jwt>` 的 body 是无填充的 Base64URL 编码 JSON。以 UTF-8 编码的 `cm-private-v2:<body>:<jwt>` 做 HMAC-SHA256，摘要用小写十六进制。签名绑定原始委托、使用人、员工 UUID、私聊、任务和过期时间，决定额外绑定请求编号、类型与选择。CoreMan 的 `tests/unit/test_browser_files.py::test_private_v2_proof` 与 Looply MCP 的 `internal/authn/file_turn_test.go` 共享固定合成样例。隔离测试库运行 `tests/api/test_looply_browser_files.py` 覆盖签发、发卡、验人、核销及续接。
+`cmpriv2.<body>.<mac>.<jwt>` 的 body 是无填充的 Base64URL 编码 JSON。以 UTF-8 编码的 `cm-private-v2:<body>:<jwt>` 做 HMAC-SHA256，摘要用小写十六进制。签名绑定原始委托、使用人、员工 UUID、私聊、任务和过期时间，决定额外绑定请求编号、类型与选择。CoreMan 的 `tests/unit/test_browser_files.py::test_private_v2_proof` 与下游 MCP 服务的验签测试共享固定合成样例。隔离测试库运行 `tests/api/test_browser_files_api.py` 覆盖签发、发卡、验人、核销及续接。
