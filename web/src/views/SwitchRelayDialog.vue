@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { errorMessage, isVersionConflict } from '@/utils/errors'
 import { ElMessage } from 'element-plus'
-import { computed, onMounted, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { workspace, type SwitchPreview } from '@/api/workspace'
 import { bots, relays } from '@/api/admin'
@@ -25,12 +25,15 @@ const targetDirectory = ref('')
 const allowStoredMemory = ref(false)
 const preview = ref<SwitchPreview>()
 const checking = ref(false)
+const checkError = ref<string | null>(null)
 /** 换机经过的每一步：后端每进一步就更新 workspace_phase，这里轮询记下来，带上起始时间。 */
 const steps = ref<{ phase: string; at: number }[]>([])
 const now = ref(Date.now())
 let progressTimer: ReturnType<typeof setInterval> | undefined
 let checkTimer: ReturnType<typeof setTimeout> | undefined
+let checkAbort: AbortController | undefined
 let checkSeq = 0
+let skipDirWatch = false
 /** 正在等的后台切换作业；关掉对话框不取消它，切换在后台照常完成。 */
 const jobId = ref<number | null>(null)
 let unmounted = false
@@ -57,26 +60,46 @@ const takeover = computed(() => !!preview.value && workspaceMode.value === 'exis
 const targetBlocked = computed(() => moving.value && (!preview.value || unclaimable.value || (workspaceMode.value !== 'existing' && preview.value.exists && !preview.value.empty && !props.bot.relay_server_id) || (!!props.bot.relay_server_id && !preview.value.source_online && (!allowStoredMemory.value || !preview.value.memory_snapshot_at || workspaceMode.value === 'copy'))))
 // 选中目标或改了目录就自动检查（输入时防抖），不用再点按钮；共享盘直接判出来，处理方式不用选。
 watch(targetDirectory, () => {
+  if (skipDirWatch) {
+    skipDirWatch = false
+    return
+  }
   preview.value = undefined
+  checkError.value = null
   clearTimeout(checkTimer)
   checkTimer = setTimeout(() => { void checkTarget() }, 600)
 })
 async function checkTarget() {
   clearTimeout(checkTimer)
-  if (!moving.value || !targetId.value || !targetDirectory.value) return
+  checkAbort?.abort()
+  checkAbort = undefined
+  if (!moving.value || !targetId.value || !targetDirectory.value) {
+    checking.value = false
+    checkError.value = null
+    return
+  }
   const seq = ++checkSeq
+  const controller = new AbortController()
+  checkAbort = controller
   checking.value = true
+  checkError.value = null
   try {
-    const result = await workspace.preview(props.bot.id, targetId.value, targetDirectory.value)
+    const result = await workspace.preview(props.bot.id, targetId.value, targetDirectory.value, controller.signal)
     if (seq === checkSeq) preview.value = result
-  } catch (e) { if (seq === checkSeq) fail(e) } finally { if (seq === checkSeq) checking.value = false }
+  } catch (e) {
+    if (seq === checkSeq && !controller.signal.aborted) {
+      checkError.value = errorMessage(e)
+    }
+  } finally {
+    if (seq === checkSeq) checking.value = false
+  }
 }
 function track(phase: string | null | undefined): void {
   now.value = Date.now()
   if (phase && steps.value[steps.value.length - 1]?.phase !== phase) steps.value.push({ phase, at: now.value })
 }
 const seconds = (from: number, to: number) => Math.max(0, Math.round((to - from) / 1000))
-onBeforeUnmount(() => { unmounted = true; clearInterval(progressTimer); clearTimeout(checkTimer) })
+onBeforeUnmount(() => { unmounted = true; clearInterval(progressTimer); clearTimeout(checkTimer); checkAbort?.abort() })
 const models = ref<string[]>([])
 const model = ref<string>('')
 /** If-Match 用的版本号：版本冲突后刷新成最新值。 */
@@ -142,8 +165,15 @@ async function pick(id: string): Promise<void> {
   if (id !== props.bot.relay_server_id && relayList.value.find(r => r.id === id)?.unavailable_reason !== null) return
   targetId.value = id
   preview.value = undefined
+  checkError.value = null
   allowStoredMemory.value = false
-  targetDirectory.value = id === props.bot.relay_server_id ? props.bot.working_dir : defaultDirectory(id)
+  const nextDir = id === props.bot.relay_server_id ? props.bot.working_dir : defaultDirectory(id)
+  if (nextDir !== targetDirectory.value) {
+    // 下面会立刻检查一次：跳过 watch(targetDirectory) 600ms 后的重复请求。
+    skipDirWatch = true
+    targetDirectory.value = nextDir
+    void nextTick(() => { skipDirWatch = false })
+  }
   void checkTarget()
   try {
     const info = await relays.models(id)
@@ -465,6 +495,25 @@ defineExpose({ pick, confirm, checkTarget })
         >
           {{ t('workspaceFiles.checking') }}
         </p>
+        <el-alert
+          v-else-if="moving && checkError && !preview"
+          type="error"
+          :closable="false"
+          data-test="check-workspace-error"
+        >
+          <template #title>
+            <span>{{ t('workspaceFiles.checkFailed', { detail: checkError }) }}</span>
+            <el-button
+              link
+              type="primary"
+              size="small"
+              data-test="retry-check-workspace"
+              @click="checkTarget"
+            >
+              {{ t('workspaceFiles.retryCheck') }}
+            </el-button>
+          </template>
+        </el-alert>
         <template v-if="preview">
           <el-alert
             v-if="activeTasks && !preview.rebind"

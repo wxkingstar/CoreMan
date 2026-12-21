@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import groups as api_groups
-from coreman.core.api_tasks.service import SILENT_KEY
+from coreman.core.api_tasks.service import SILENT_KEY, parse_client_session_key
 from coreman.core.assistants import platform_turns
 from coreman.core.assistants.approvals import batch as assistant_writes
 from coreman.core.assistants.kinds import BOT_HELP_KIND, COLD_START_KIND
@@ -1164,10 +1164,16 @@ class OpenStage(ChatStageBase):
         session_url = await session_link(session, ctx, intake, relay, info.relay_session_id)
         # 只记键名：env 的值里混着机器人配的密钥，一个都不能进日志流。
         ctx.log.info("request_built", backend=backend, env_keys=env_keys_for_log(env))
-        # 个人助理在沙箱里的一轮不镜像会话状态；其余由开关与节点能力决定。
+        # 个人助理在沙箱里的一轮、静默或独立 API 任务会话（api:<uuid>）不镜像会话状态；
+        # 其余由开关与节点能力决定。
+        skip_mirror = (
+            transcript is not None
+            or api_silent
+            or parse_client_session_key(intake.session_key) is not None
+        )
         mirror = (
             None
-            if transcript is not None
+            if skip_mirror
             else await state_mirror.request_field(session, ctx.settings_store, bot, relay, backend)
         )
         request = ChatRequest(

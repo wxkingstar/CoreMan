@@ -670,6 +670,8 @@ class RuntimeAgent(Agent):
             home=Path(daemon.config.get("home", str(Path.home()))),
             git_hosts=tuple(daemon.git_hosts),
             sessions_dir=daemon.data_dir / "sessions" / provider,
+            data_dir=daemon.data_dir,
+            shared_delta_cache=daemon.shared_delta_cache,
         )
         self.daemon = daemon
         from runtime_daemon.browser_files import Files
@@ -1223,6 +1225,13 @@ class Daemon:
         self.driver_seats: dict[tuple[str, int], str] = {}
         self.retired: list[tuple[str, int, subprocess.Popen]] = []
         self.driver_lock = threading.RLock()
+        # 同台守护进程下所有 provider 共用一份增量同步哈希缓存，避免按后端重复加载 25 万条。
+        self.shared_delta_cache: tuple[threading.Lock, dict, dict, dict[str, bool]] = (
+            threading.Lock(),
+            {},
+            {},
+            {"loaded": False},
+        )
         self.seats = Seats(
             self.data_dir, self.config, self.save, Path(self.config.get("home", str(Path.home())))
         )

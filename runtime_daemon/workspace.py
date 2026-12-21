@@ -14,6 +14,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import stat
 import subprocess
 import tarfile
@@ -552,23 +553,38 @@ def read_instruction_file(path, limit=None):
     return None if len(raw) > limit else raw
 
 
-def digest(path):
+def digest(path, deadline=None):
     h = hashlib.sha256()
     with os.fdopen(open_regular(path), "rb") as f:
         for chunk in iter(lambda: f.read(CHUNK), b""):
+            if deadline is not None:
+                deadline.check()
             h.update(chunk)
     return h.hexdigest()
 
 
-def cached_digest(cache, path, limit=None):
+def _call_digest(path, deadline=None):
+    """只在真正有时限或取消信号时传 deadline，兼容单参数 digest(path) 调用方与测试替身。"""
+    if deadline is not None and (deadline.at is not None or deadline.cancel is not None):
+        return digest(path, deadline)
+    return digest(path)
+
+
+def cached_digest(cache, path, limit=None, lock=None, deadline=None):
     """换机按块读取时每块都要带整文件哈希；按 inode、大小与修改时间缓存，大文件不再每块重算。"""
     st = path.stat()
     key = (str(path), st.st_ino, st.st_size, st.st_mtime_ns)
-    if key not in cache:
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    with ctx:
+        found = cache.get(key)
+    if found is not None:
+        return found
+    value = _call_digest(path, deadline)
+    with ctx:
         if len(cache) > (DIGEST_LIMIT if limit is None else limit):
             cache.clear()
-        cache[key] = digest(path)
-    return cache[key]
+        cache[key] = value
+    return value
 
 
 # 增量同步读工作目录里的内容：每一级目录都不跟随链接打开，文件不在 FIFO、设备上等待。
@@ -673,19 +689,191 @@ def wall_ns():
     return time.time_ns()
 
 
-def delta_digest(cache, path, info, fd, deadline=None):
+DELTA_DIGEST_DB = "delta_digests.sqlite"
+DELTA_SHA256 = re.compile(r"[0-9a-f]{64}")
+STAGE_VERIFIED_LIMIT = 16
+
+
+def _delta_db_path(agent) -> Path | None:
+    data_dir = getattr(agent, "data_dir", None)
+    return None if data_dir is None else Path(data_dir) / DELTA_DIGEST_DB
+
+
+def _open_delta_db(db: Path) -> sqlite3.Connection | None:
+    """以 0600 权限且不跟随符号链接打开增量哈希缓存库；符号链接或权限异常时放弃落盘缓存。
+
+    注意：同 OS 用户的非沙箱节点上，data_dir 与工作目录同属一个系统用户，磁盘缓存仅作为重启
+    后加速的尽力缓存；加载时严格校验每行类型与 SHA256 格式，且采用 DELETE 日志模式避免残留
+    -wal/-shm 侧文件。
+    """
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(db, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with contextlib.suppress(OSError):
+            os.fchmod(fd, 0o600)
+    finally:
+        os.close(fd)
+    conn = sqlite3.connect(str(db), timeout=5.0)
+    conn.execute("PRAGMA journal_mode=DELETE")
+    return conn
+
+
+def load_delta_digests(agent) -> None:
+    """从节点数据目录预热增量同步哈希缓存：守护进程升级重启后不必对未变文件全量重算。"""
+    state = getattr(agent, "_delta_digests_state", None)
+    if state is not None:
+        if state.get("loaded"):
+            return
+    elif getattr(agent, "_delta_digests_loaded", False):
+        return
+    lock = getattr(agent, "cache_lock", None)
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    db = _delta_db_path(agent)
+    with ctx:
+        if state is not None:
+            if state.get("loaded"):
+                return
+            state["loaded"] = True
+        else:
+            if getattr(agent, "_delta_digests_loaded", False):
+                return
+            agent._delta_digests_loaded = True
+    if db is None or db.is_symlink() or not db.is_file():
+        return
+    loaded: dict = {}
+    try:
+        conn = sqlite3.connect(str(db), timeout=2.0)
+        try:
+            rows = conn.execute(
+                "SELECT path, ino, size, mtime_ns, ctime_ns, sha FROM delta_digests LIMIT ?",
+                (DELTA_DIGEST_LIMIT,),
+            ).fetchall()
+            for row_path, ino, size, mtime_ns, ctime_ns, sha in rows:
+                if (
+                    isinstance(row_path, str)
+                    and type(ino) is int
+                    and type(size) is int
+                    and size >= 0
+                    and type(mtime_ns) is int
+                    and type(ctime_ns) is int
+                    and isinstance(sha, str)
+                    and DELTA_SHA256.fullmatch(sha) is not None
+                ):
+                    loaded[(row_path, ino, size, mtime_ns, ctime_ns)] = sha
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return
+    with ctx:
+        if len(agent.delta_digests) + len(loaded) <= DELTA_DIGEST_LIMIT:
+            for k, v in loaded.items():
+                agent.delta_digests.setdefault(k, v)
+
+
+def flush_delta_digests(agent) -> None:
+    """把本轮新增的增量同步哈希批量落盘；失败不影响换机（纯粹是缓存）。"""
+    db = _delta_db_path(agent)
+    dirty_map = getattr(agent, "_delta_digests_dirty", None)
+    if db is None or not dirty_map:
+        return
+    lock = getattr(agent, "cache_lock", None)
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    with ctx:
+        if not dirty_map:
+            return
+        batch = [(p, *vals) for p, vals in dirty_map.items()]
+        dirty_map.clear()
+    try:
+        db.parent.mkdir(parents=True, exist_ok=True)
+        conn = _open_delta_db(db)
+        if conn is None:
+            return
+        try:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS delta_digests ("
+                "path TEXT PRIMARY KEY, ino INTEGER NOT NULL, size INTEGER NOT NULL,"
+                " mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL, sha TEXT NOT NULL)"
+            )
+            conn.executemany(
+                "INSERT OR REPLACE INTO delta_digests (path, ino, size, mtime_ns, ctime_ns, sha)"
+                " VALUES (?, ?, ?, ?, ?, ?)",
+                batch,
+            )
+            count = conn.execute("SELECT COUNT(*) FROM delta_digests").fetchone()[0]
+            if count > DELTA_DIGEST_LIMIT:
+                conn.execute(
+                    "DELETE FROM delta_digests WHERE rowid IN ("
+                    "SELECT rowid FROM delta_digests ORDER BY rowid ASC LIMIT ?)",
+                    (count - DELTA_DIGEST_LIMIT,),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        pass
+
+
+def verify_staged(ws, stage: Path, rel: str, path: Path, entry: dict) -> bool:
+    """核对暂存文件与清单是否一致：unpack 内联校验过且 inode/size/mtime/ctime 未变时免重读。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size != entry["size"]:
+        return False
+    verified = getattr(ws.agent, "stage_verified", None)
+    if verified is not None:
+        lock = getattr(ws.agent, "cache_lock", None)
+        ctx = lock if lock is not None else contextlib.nullcontext()
+        with ctx:
+            stamp = verified.get(str(stage), {}).get(rel)
+        if stamp == (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, entry["hash"]):
+            return True
+    return _call_digest(path, ws.deadline) == entry["hash"]
+
+
+def clear_stage_verified(agent, stage: Path) -> None:
+    verified = getattr(agent, "stage_verified", None)
+    if verified is None:
+        return
+    lock = getattr(agent, "cache_lock", None)
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    with ctx:
+        verified.pop(str(stage), None)
+
+
+def delta_digest(cache, path, info, fd, deadline=None, *, dirty=None, lock=None):
     """增量同步自己的哈希缓存（Agent.delta_digests，与普通读取的缓存分开）：按 inode、大小、
     修改时间与 ctime 缓存（原地改写再把修改时间改回去，ctime 也会变）。时间戳还可能没变的
     （离现在不到 RACY_MARGIN_NS）只算不存。超过上限整个清掉。"""
-    key = (str(path), info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-    if key in cache:
-        return cache[key]
+    path_str = str(path)
+    key = (path_str, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    ctx = lock if lock is not None else contextlib.nullcontext()
+    with ctx:
+        found = cache.get(key)
+    if found is not None:
+        return found
     started = wall_ns()
     value = hash_fd(fd, info.st_size, deadline)
     if max(info.st_mtime_ns, info.st_ctime_ns) < started - RACY_MARGIN_NS:
-        if len(cache) > DELTA_DIGEST_LIMIT:
-            cache.clear()
-        cache[key] = value
+        with ctx:
+            if len(cache) > DELTA_DIGEST_LIMIT:
+                cache.clear()
+            cache[key] = value
+            if dirty is not None:
+                dirty[path_str] = (
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                    value,
+                )
     return value
 
 
@@ -1444,6 +1632,8 @@ class Workspace:
 
         文件名每次都是新的，NFS 客户端不可能缓存过它，目标查得到就一定是同一份目录。目标只查不删，
         由建文件的源节点删除：两台节点的用户对目录的写权限可能不同。
+        该操作绕过节点全局锁执行（见 agent.UNLOCKED_WORKSPACE_OPS）：`.coreman-probe-*`
+        属于平台保留前缀，导出与增量同步一律跳过，不会与并发迁移互相干扰。
         """
         token = self.data.get("token")
         if not isinstance(token, str) or not PROBE_TOKEN.fullmatch(token):
@@ -1660,7 +1850,12 @@ class Workspace:
             "data": base64.b64encode(raw).decode(),
             "content": content,
             "size": size,
-            "hash": cached_digest(self.agent.digests, path),
+            "hash": cached_digest(
+                self.agent.digests,
+                path,
+                lock=getattr(self.agent, "cache_lock", None),
+                deadline=self.deadline,
+            ),
             "editable": size <= MAX_TEXT
             and content is not None
             and (not path.is_symlink() or bool(instruction_alias(self.root, self.data["path"]))),
@@ -1694,12 +1889,16 @@ class Workspace:
         增量同步（delta）时文件内容只经从工作目录根起逐级不跟随链接打开的描述符读（见 DirChain）：
         大小、权限、修改时间与哈希都取自同一个描述符。
         """
+        if self.delta_mode:
+            load_delta_digests(self.agent)
         chain = DirChain(self.root) if self.delta_mode else None
         try:
             return self.list_files(chain)
         finally:
             if chain is not None:
                 chain.close()
+            if self.delta_mode:
+                flush_delta_digests(self.agent)
 
     def list_files(self, chain):
         git_aware = self.data.get("git") is True and not self.delta_mode
@@ -1798,7 +1997,12 @@ class Workspace:
                             entry = {
                                 "path": rel,
                                 "size": size,
-                                "hash": cached_digest(self.agent.digests, path),
+                                "hash": cached_digest(
+                                    self.agent.digests,
+                                    path,
+                                    lock=getattr(self.agent, "cache_lock", None),
+                                    deadline=self.deadline,
+                                ),
                                 "mode": stat.S_IMODE(path.stat().st_mode) & 0o777,
                             }
                     except OSError:
@@ -1844,7 +2048,15 @@ class Workspace:
             return {
                 "path": rel,
                 "size": info.st_size,
-                "hash": delta_digest(self.agent.delta_digests, path, info, fd, self.deadline),
+                "hash": delta_digest(
+                    self.agent.delta_digests,
+                    path,
+                    info,
+                    fd,
+                    self.deadline,
+                    dirty=getattr(self.agent, "_delta_digests_dirty", None),
+                    lock=getattr(self.agent, "cache_lock", None),
+                ),
                 "mode": stat.S_IMODE(info.st_mode) & 0o777,
                 # 修改时间只随增量同步的清单带着（给人排查用），判断一律看哈希。
                 "mtime": int(info.st_mtime),
@@ -2593,10 +2805,16 @@ class Workspace:
         sweep_stages(self.root.parent)
         stage.mkdir(mode=0o700, parents=True, exist_ok=True)
         count = 0
+        compress = self.data.get("compress", True)
+        if not isinstance(compress, bool):
+            raise self.error("迁移参数无效")
+        skip_pack_hash = self.data.get("skip_pack_hash") is True
         # 宽容模式只用于增量同步的预同步：员工还在干活，打包途中改掉、删掉的文件跳过不算失败，
         # 第二遍（隔离之后，不带这个参数）再补。
         tolerant = self.delta_mode and self.data.get("tolerant") is True
-        with tarfile.open(pack, "w:gz", compresslevel=PACK_LEVEL, format=tarfile.PAX_FORMAT) as tar:
+        tar_mode = "w:gz" if compress else "w"
+        tar_kwargs = {"compresslevel": PACK_LEVEL} if compress else {}
+        with tarfile.open(pack, tar_mode, format=tarfile.PAX_FORMAT, **tar_kwargs) as tar:
             for entry in manifest:
                 self.deadline.check()
                 if "link" in entry:
@@ -2618,7 +2836,11 @@ class Workspace:
                 if reader.hash.hexdigest() != entry["hash"] and not tolerant:
                     raise self.error("源文件在复制时发生变化，请重试")
                 count += 1
-        result = {"size": pack.stat().st_size, "hash": digest(pack), "files": count}
+        result = {
+            "size": pack.stat().st_size,
+            "hash": None if skip_pack_hash else _call_digest(pack, self.deadline),
+            "files": count,
+        }
         token = self.data.get("serve_token")
         if token is not None:
             # 平台要走局域网直连：登记到下载口，目标节点凭这个一次性令牌来拉。
@@ -2715,17 +2937,25 @@ class Workspace:
             return {"received": received + len(raw)}
         if action != "extract":
             raise self.error("迁移参数无效")
+        compress = self.data.get("compress", True)
+        if not isinstance(compress, bool):
+            raise self.error("迁移参数无效")
+        skip_pack_hash = self.data.get("skip_pack_hash") is True and self.data.get("hash") is None
         if (
             not pack.is_file()
             or pack.stat().st_size != self.data.get("size")
-            or digest(pack) != self.data.get("hash")
+            or (not skip_pack_hash and _call_digest(pack, self.deadline) != self.data.get("hash"))
         ):
             raise self.error("迁移压缩包不完整或校验失败")
         files = stage / "files"
         wanted = {e["path"]: e for e in record["manifest"] if "link" not in e}
+        # 增量同步的预同步（宽容模式）：源节点跳过了打包途中删掉的文件，包里可以少几项。
+        partial = "delta" in record and self.data.get("tolerant") is True
         done = set()
+        verified: dict[str, tuple[int, int, int, int, str]] = {}
         mismatch = self.error("迁移压缩包内容与清单不符")
-        with tarfile.open(pack, "r:gz") as tar:
+        tar_mode = "r:gz" if compress else "r"
+        with tarfile.open(pack, tar_mode) as tar:
             for member in tar:
                 self.deadline.check()
                 entry = wanted.get(member.name)
@@ -2741,13 +2971,40 @@ class Workspace:
                 src = tar.extractfile(member)
                 if src is None:
                     raise mismatch
+                h = hashlib.sha256()
+                written = 0
                 with src, target.open("wb") as out:
-                    shutil.copyfileobj(src, out, CHUNK)
+                    while chunk := src.read(CHUNK):
+                        self.deadline.check()
+                        h.update(chunk)
+                        out.write(chunk)
+                        written += len(chunk)
+                    out.flush()
+                    st = os.fstat(out.fileno())
+                if written != entry["size"] or h.hexdigest() != entry["hash"]:
+                    target.unlink(missing_ok=True)
+                    if partial:
+                        done.add(member.name)
+                        continue
+                    raise self.error("迁移文件不完整或校验失败")
+                verified[member.name] = (
+                    st.st_ino,
+                    st.st_size,
+                    st.st_mtime_ns,
+                    st.st_ctime_ns,
+                    entry["hash"],
+                )
                 done.add(member.name)
-        # 增量同步的预同步（宽容模式）：源节点跳过了打包途中删掉的文件，包里可以少几项。
-        partial = "delta" in record and self.data.get("tolerant") is True
         if len(done) != len(wanted) and not partial:
             raise mismatch
+        stage_cache = getattr(self.agent, "stage_verified", None)
+        if stage_cache is not None:
+            lock = getattr(self.agent, "cache_lock", None)
+            ctx = lock if lock is not None else contextlib.nullcontext()
+            with ctx:
+                if len(stage_cache) >= STAGE_VERIFIED_LIMIT:
+                    stage_cache.clear()
+                stage_cache[str(stage)] = verified
         pack.unlink()
         return {"extracted": len(done)}
 
@@ -2764,7 +3021,9 @@ class Workspace:
         if action == "abort":
             # 这一遍没做完：暂存目录不要了。目录名由本目录、员工与迁移标识算出，删不到别人的。
             delta.guard(self)
-            shutil.rmtree(self.stage(), ignore_errors=True)
+            stage = self.stage()
+            clear_stage_verified(self.agent, stage)
+            shutil.rmtree(stage, ignore_errors=True)
             return {"removed": True}
         raise self.error("迁移参数无效")
 
@@ -2815,10 +3074,11 @@ class Workspace:
             raise self.error("迁移归属或清单无效")
         self.validate_manifest(record["manifest"], files, direct=record.get("direct") is True)
         for entry in record["manifest"]:
+            self.deadline.check()
             if "link" in entry:
                 continue
             p = self.path(entry["path"], files, transfer=True)
-            if not p.is_file() or p.stat().st_size != entry["size"] or digest(p) != entry["hash"]:
+            if not verify_staged(self, stage, entry["path"], p, entry):
                 raise self.error("迁移文件不完整或校验失败")
             p.chmod(int(entry.get("mode", 0o644)) & 0o777)
             if PurePosixPath(entry["path"]).parts[:1] == (STATE_DIR,):
@@ -2827,6 +3087,7 @@ class Workspace:
                     if str(parent) != ".":
                         (files / parent).chmod(0o700)
         for entry in record["manifest"]:
+            self.deadline.check()
             if "link" in entry:
                 p = self.path(entry["path"], files, allow_link=True, transfer=True)
                 p.parent.mkdir(parents=True, exist_ok=True)
@@ -2837,8 +3098,13 @@ class Workspace:
                     p.symlink_to(entry["link"])
         self.restore_repos(stage, files)
         self.install(files, replace=self.data.get("replace") is True)
-        self.repair_worktrees(record["manifest"])
+        # 目标目录已经替换到位，worktree 路径修复尽力而为；此时若到点只记一行日志，不能再报失败。
+        try:
+            self.repair_worktrees(record["manifest"])
+        except self.error:
+            LOG.info("worktree repair stopped: out of time")
         # 被替换的旧目录里可能有删不掉的只读目录；文件已经就位，清理失败不影响结果。
+        clear_stage_verified(self.agent, stage)
         shutil.rmtree(stage, ignore_errors=True)
         return {"installed": True}
 
