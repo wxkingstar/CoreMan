@@ -1,5 +1,107 @@
 [
   {
+    "date": "2026-12-21",
+    "title": "按状态同步个人助理飞书千人千面悬浮菜单 等 12 项更新",
+    "items": [
+      {
+        "type": "improved",
+        "area": "feishu",
+        "text": "飞书卡片放不下时提醒去任务页作答，私聊问题卡一并处理",
+        "prs": [
+          787
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "runtime",
+        "text": "运行时支持按客户端手动刷新登录与额度",
+        "prs": [
+          788
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "支持平台管理员将知识库通知限定为本人",
+        "prs": [
+          789
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "按账号统计 MCP 限流并记录冷却依据",
+        "prs": [
+          790
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "收紧 MCP 账号池限流判断，避免普通超限错误触发冷却",
+        "prs": [
+          791
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "支持导入已有 Claude Code OAuth Token 并区分浏览器认证码",
+        "prs": [
+          792
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "交付后安排的开发任务交回 PR 时推到上线再算完成",
+        "prs": [
+          793
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "严格按底座优先级逐层分流，不跳过高优底座落入 OpenCode",
+        "prs": [
+          794
+        ]
+      },
+      {
+        "type": "new",
+        "area": "feishu",
+        "text": "按状态同步个人助理飞书千人千面悬浮菜单",
+        "prs": [
+          795
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "runtime",
+        "text": "优化运行时切换流畅度、传输效率与可观测性",
+        "prs": [
+          796
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "tasks",
+        "text": "删除已忽略的历史 .superpowers 任务汇报目录",
+        "prs": [
+          797
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "合并卡的评审报告不收任务页链接",
+        "prs": [
+          799
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-20",
     "title": "enhance home ActiveTasksPanel with live status and duration  等 6 项更新",
     "items": [
