@@ -22,6 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.assistants.apps import app_credentials
 from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import AssistantLifecycle, PlatformApp
+from coreman.core.feishu_apps import management
 from coreman.core.logging import get_logger
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.timeutils import utcnow
@@ -175,6 +176,22 @@ class Messenger:
             )
         except (FeishuError, StepRetry, StepFailed) as exc:
             log.warning("assistant_card_update_failed", code=getattr(exc, "code", None))
+
+    async def set_bot_menu(
+        self,
+        session: AsyncSession,
+        app_id: uuid.UUID,
+        user_id: str,
+        items: list[dict[str, Any]],
+    ) -> None:
+        """为指定用户设置千人千面机器人菜单。"""
+        client = await self._client(session, app_id)
+        await management.set_user_bot_menu(client, user_id=user_id, items=items)
+
+    async def delete_bot_menu(self, session: AsyncSession, app_id: uuid.UUID, user_id: str) -> None:
+        """删除指定用户的千人千面机器人菜单（本来就不存在时幂等成功）。"""
+        client = await self._client(session, app_id)
+        await management.delete_user_bot_menu(client, user_id=user_id)
 
     async def aclose(self) -> None:
         for client in self._clients.values():

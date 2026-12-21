@@ -17,7 +17,14 @@ from datetime import datetime
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from coreman.core.assistants import deprovisioning, keys, provisioning, retired_dirs, watch
+from coreman.core.assistants import (
+    bot_menu,
+    deprovisioning,
+    keys,
+    provisioning,
+    retired_dirs,
+    watch,
+)
 from coreman.core.assistants.lifecycle import (
     PROVISION_MAX_ATTEMPTS,
     Messenger,
@@ -241,6 +248,7 @@ async def tick(
             counts["assistant_lifecycle_steps"] += 1
             await _notify(factory, messenger, notices)
         counts.update(await retired_dirs.tick(factory, cipher, now))
+        counts.update(await bot_menu.tick(factory, cipher, now, messenger=messenger))
     finally:
         if owned:
             await messenger.aclose()

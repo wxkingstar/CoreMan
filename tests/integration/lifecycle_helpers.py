@@ -47,11 +47,28 @@ class FakeMessenger(lifecycle.Messenger):
         self.cards: list[tuple[str, dict[str, Any]]] = []
         self.fail = False
         self.updates: list[tuple[str, dict[str, Any]]] = []
+        self.menus: list[tuple[str, str, list[dict[str, Any]] | None]] = []
 
     async def update_card(
         self, session: AsyncSession, app_id: uuid.UUID, message_id: str, card: dict[str, Any]
     ) -> None:
         self.updates.append((message_id, card))
+
+    async def set_bot_menu(
+        self,
+        session: AsyncSession,
+        app_id: uuid.UUID,
+        user_id: str,
+        items: list[dict[str, Any]],
+    ) -> None:
+        if self.fail:
+            raise lifecycle.StepRetry("feishu_99991400")
+        self.menus.append(("set", user_id, items))
+
+    async def delete_bot_menu(self, session: AsyncSession, app_id: uuid.UUID, user_id: str) -> None:
+        if self.fail:
+            raise lifecycle.StepRetry("feishu_99991400")
+        self.menus.append(("delete", user_id, None))
 
     async def _send(
         self,
