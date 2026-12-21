@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from sqlalchemy import and_, delete, exists, or_, select
+from sqlalchemy import and_, delete, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -198,7 +198,13 @@ REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label":
 # 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
 FORWARD = {"key": "forward", "label": "该问别人"}
 # 这些选项要写一句理由。
-NEEDS_TEXT = {"decline", "reject", OTHER}
+NEEDS_TEXT = {"decline", "reject", OTHER, "again"}
+# 这些选项要选交给谁：被派的人「转给别人」（只能是同事），提出人「改派」（同事或 AI 员工）。
+TRANSFER = {"key": "transfer", "label": "转给别人"}
+REASSIGN = {"key": "reassign", "label": "改派"}
+NEEDS_ASSIGNEE = {"transfer", "reassign"}
+# 被派的人没接（returned）或有话要问（asked）：事情转到提出人手上，由他定下一步。
+OWNER_KINDS = ("returned", "asked")
 # 一次问好几条待定问题（ask 里有 items）：每条点一个选项、可写备注，一起提交。
 ITEMS = "items"
 ITEMS_OPTION = {"key": ITEMS, "label": "提交逐条答复"}
@@ -250,6 +256,7 @@ def make_ask(
     question: str,
     options: list[dict[str, str]],
     why: str = "",
+    other: bool = True,
 ) -> dict[str, Any]:
     return {
         "id": uuid.uuid4().hex,
@@ -258,18 +265,76 @@ def make_ask(
         "question": question,
         "why": why,
         "options": options,
-        "other": True,
+        "other": other,
         "created_at": now().isoformat(),
     }
 
 
-def ask_accept(row: WorkTask, to_user_id: uuid.UUID, by_name: str) -> dict[str, Any]:
-    return make_ask(
+def ask_accept(
+    row: WorkTask, to_user_id: uuid.UUID, by_name: str, said: str = ""
+) -> dict[str, Any]:
+    """`said`：交给他的人附的话，写在问题下面。"""
+    ask = make_ask(
         kind="accept",
         to_user_id=to_user_id,
         question=clip(f"{by_name}把「{row.title}」交给你，接不接？", SUMMARY_MAX),
         options=ACCEPT_OPTIONS,
     )
+    return {**ask, "said": clip(f"{by_name}：{said}", ANSWER_MAX)} if said else ask
+
+
+def bot_subtask(row: WorkTask) -> bool:
+    """AI 员工拆出来派给人的子任务：没接或写了话都交回上级的 AI 员工安排，不找提出人。"""
+    return row.requester_bot_id is not None and row.parent_id is not None
+
+
+def options_of(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, str]]:
+    """问题的选项。要不要接时多一个「转给别人」（改动之前发出的问题也有）。"""
+    options: list[dict[str, str]] = ask["options"]
+    if ask.get("kind") == "accept" and not bot_subtask(row):
+        return [options[0], TRANSFER, *options[1:]]
+    return options
+
+
+def other_label(row: WorkTask, ask: dict[str, Any]) -> str:
+    return "有话要问" if ask.get("kind") == "accept" and not bot_subtask(row) else "其他"
+
+
+async def owner_of(session: AsyncSession, row: WorkTask) -> User | None:
+    """被派的人没接时由谁定下一步：提出人；AI 员工建的、或提出人已停用时是代表人。"""
+    for user_id in (row.requester_user_id, row.principal_user_id):
+        user = await session.get(User, user_id) if user_id else None
+        if user is not None and user.status == "active":
+            return user
+    return None
+
+
+def ask_owner(row: WorkTask, owner: User, person: User, kind: str, text: str) -> None:
+    """`person` 没接（returned）或有话要问（asked）：转到提出人手上，问他接下来怎么办。"""
+    name = name_of(person)
+    if kind == "returned":
+        question, line = f"{name}没接「{row.title}」，接下来怎么办？", f"{name}没接：{text}"
+        row.assignee_user_id = None
+    else:
+        question, line = f"{name}对「{row.title}」有话要问", f"{name}问：{text}"
+    options = [REASSIGN, {"key": SELF, "label": "我自己做"}, {"key": "cancel", "label": "取消任务"}]
+    if owner.id != person.id:
+        label = "再问一次" if kind == "returned" else "回复"
+        options.insert(0, {"key": "again", "label": label})
+    ask = make_ask(
+        kind=kind,
+        to_user_id=owner.id,
+        question=clip(question, SUMMARY_MAX),
+        options=options,
+        other=False,
+    )
+    row.ask = {**ask, "said": f"{name}：{text}", "person_id": str(person.id)}
+    row.status = "waiting"
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": str(owner.id),
+        "human_text": clip(line, SUMMARY_MAX),
+    }
 
 
 def ask_review(row: WorkTask, to_user_id: uuid.UUID, result: str) -> dict[str, Any]:
@@ -483,6 +548,7 @@ async def assign(
             row.reviewer_user_id = row.requester_user_id or user.id
         after = bot.name
     else:
+        held_by = row.assignee_user_id
         person = await active_user(session, target.id)
         if row.assignee_user_id == person.id:
             raise WorkTaskError(409, f"任务已经在{name_of(person)}手上")
@@ -495,7 +561,10 @@ async def assign(
             row.status, row.ask = "in_progress", None
         else:
             row.status = "todo"
-            row.ask = ask_accept(row, person.id, name_of(user))
+            row.ask = ask_accept(row, person.id, name_of(user), note)
+            if held_by == user.id:
+                # 被派的人转给了别人：告诉提出人一声（见 cards.sync）。
+                row.ask["passed_by"] = str(user.id)
         after = name_of(person)
     # 两种写法都写明是谁做的：「张三把这件事交给 X」「张三：甲 → 乙」。
     text = (
@@ -540,9 +609,11 @@ async def answer(
     channel: Literal["web", "feishu", "github"] = "web",
     picks: dict[str, str] | None = None,
     notes: dict[str, str] | None = None,
+    assignee: Assignee | None = None,
 ) -> Answered:
     """网页和飞书卡片共用：任一处先回答就生效，另一处再点会被拒绝（问题已经变了）。
 
+    `assignee`：转给别人、改派时交给谁。
     `picks`、`notes`：逐条答复（选项 `ITEMS`）时每条选了哪个、写了什么备注，按条目的 key。
     """
     ask = row.ask
@@ -555,14 +626,22 @@ async def answer(
     on_behalf = user.id != ask_to(row) and not listed
     if not can_answer(row, user):
         raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
-    keys = {o["key"] for o in ask.get("options", [])} | ({OTHER} if ask.get("other") else set())
+    options = options_of(row, ask)
+    keys = {o["key"] for o in options} | ({OTHER} if ask.get("other") else set())
     if option not in keys:
         raise WorkTaskError(422, "没有这个选项")
     text = _require(text, "补充说明", ANSWER_MAX, required=option in NEEDS_TEXT)
-    label = next((o["label"] for o in ask["options"] if o["key"] == option), "其他")
+    if option in NEEDS_ASSIGNEE:
+        if assignee is None:
+            raise WorkTaskError(422, "请选交给谁")
+        if option == TRANSFER["key"] and assignee.kind != "human":
+            raise WorkTaskError(422, "只能转给同事；要交给 AI 员工，请拒绝并写明建议交给谁")
+        await assign(session, row, user, assignee, note=text, review_required=row.review_required)
+        return Answered()
+    label = next((o["label"] for o in options if o["key"] == option), other_label(row, ask))
     detail = {
         "question": ask["question"],
-        "options": ask["options"],
+        "options": options,
         "chosen": option,
         "text": text,
         "by": str(user.id),
@@ -643,6 +722,30 @@ async def answer(
         result.remark_note = f"{who}：{text}"
         human_event(session, row, user, "review_other", line, detail)
         return result
+    if kind in OWNER_KINDS:
+        if option == "again":
+            person = await active_user(session, uuid.UUID(ask["person_id"]))
+            row.assignee_user_id, row.status, row.waiting_on = person.id, "todo", None
+            row.ask = ask_accept(row, person.id, name_of(user), text)
+        elif option == SELF:
+            row.assignee_user_id, row.status = user.id, "in_progress"
+            row.ask, row.waiting_on = None, None
+        else:
+            row.status, row.closed_at = "cancelled", now()
+            row.ask, row.waiting_on = None, None
+        human_event(session, row, user, f"{kind}_{option}", line, detail)
+        return result
+    owner = None
+    if kind == "accept" and option in ("decline", OTHER) and not bot_subtask(row):
+        owner = await owner_of(session, row)
+    asked_person = await session.get(User, ask_to(row)) if owner is not None else None
+    if owner is not None and asked_person is not None:
+        if option == "decline" or owner.id not in (user.id, asked_person.id):
+            ask_owner(
+                row, owner, asked_person, "returned" if option == "decline" else "asked", text
+            )
+            human_event(session, row, user, f"accept_{option}", line, detail)
+            return result
     if option == OTHER:
         # 平台的选择题里选「其他」：当作写一句话回给对方，问题还留着，之后照样可以选。
         # 换一个新编号、在卡上写明收到了什么：卡片重画，输入框清空，不像还没提交。
@@ -821,7 +924,12 @@ def needs_me(user_id: uuid.UUID) -> Any:
     return and_(
         parent_open(),
         or_(
-            and_(WorkTask.assignee_user_id == user_id, WorkTask.status.in_(HELD)),
+            and_(
+                WorkTask.assignee_user_id == user_id,
+                WorkTask.status.in_(HELD),
+                # 我有话要问、在等提出人回复的，现在不用我处理。
+                func.coalesce(WorkTask.ask["kind"].astext, "") != "asked",
+            ),
             WorkTask.ask["to_user_id"].astext == me,
             and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
             and_(
@@ -965,6 +1073,10 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
             return f"卡住了，等{to}处理：{row.ask.get('reason', '')}"
         if row.ask.get("kind") == "pick":
             return f"卡住了，等{to}指定处理人：{row.ask.get('reason', '')}"
+        if row.ask.get("kind") == "returned":
+            return f"已退回，等{to}处理。{(row.waiting_on or {}).get('human_text', '')}"
+        if row.ask.get("kind") == "asked":
+            return f"等{to}回复。{(row.waiting_on or {}).get('human_text', '')}"
         return f"等{to}回答：{row.ask.get('question', '')}"
     if row.status == "review":
         return f"等{names.get(str(row.reviewer_user_id), '')}验收"

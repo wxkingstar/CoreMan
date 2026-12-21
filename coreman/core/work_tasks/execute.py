@@ -449,6 +449,7 @@ async def answer(
     channel: Literal["web", "feishu", "github"],
     picks: dict[str, str] | None = None,
     notes: dict[str, str] | None = None,
+    assignee: service.Assignee | None = None,
 ) -> None:
     """网页和飞书卡片共用：回答。验收退回、验收时写了自己的话，立刻交回 AI 员工排一轮。"""
     result = await service.answer(
@@ -461,6 +462,7 @@ async def answer(
         channel=channel,
         picks=picks,
         notes=notes,
+        assignee=assignee,
     )
     # 退回重做，或验收时写了自己的话：都交回 AI 员工接着做（后者按补充的话处理）。
     note = result.rerun_note if result.rerun_note is not None else result.remark_note

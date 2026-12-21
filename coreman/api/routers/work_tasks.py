@@ -435,6 +435,8 @@ class AnswerIn(BaseModel):
     # 逐条答复：条目 key → 选项 key、备注。
     picks: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
     notes: dict[str, str] = Field(default_factory=dict, max_length=service.ITEMS_MAX)
+    # 转给别人、改派：交给谁。
+    assignee: AssigneeIn | None = None
 
 
 class TextIn(BaseModel):
@@ -592,6 +594,7 @@ async def answer_work_task(
             channel="web",
             picks=body.picks,
             notes=body.notes,
+            assignee=body.assignee.value() if body.assignee else None,
         ),
     )
 

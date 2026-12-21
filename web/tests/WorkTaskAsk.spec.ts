@@ -3,8 +3,11 @@ import ElementPlus from 'element-plus'
 import { describe, expect, it, vi } from 'vitest'
 import { i18n } from '@/i18n'
 
+vi.mock('@/api/admin', () => ({ bots: { list: vi.fn(async () => ({ items: [] })) }, users: { list: vi.fn(async () => ({ items: [] })) } }))
 vi.mock('@/api/workTasks', () => ({ workTasks: { answer: vi.fn() } }))
 
+import { workTasks } from '@/api/workTasks'
+import AssigneePicker from '@/components/workTasks/AssigneePicker.vue'
 import WorkTaskAsk from '@/components/workTasks/WorkTaskAsk.vue'
 
 const FULL = [
@@ -46,5 +49,33 @@ describe('WorkTaskAsk', () => {
       expect(wrapper.find('[data-test="ask-context-full"]').exists()).toBe(false)
       expect(wrapper.text()).toContain('｜拒收…')
     }
+  })
+
+  const accept = {
+    kind: 'accept', context: '', context_full: '', other_label: '有话要问', said: 'alice：就你有权限',
+    options: [{ key: 'accept', label: '接受' }, { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '拒绝' }],
+    needs_text: ['decline', 'other'], needs_assignee: ['reassign', 'transfer'],
+  }
+
+  it('转给别人：先选人才能提交，提交时带上交给谁', async () => {
+    const wrapper = mountIt({ ask: ask(accept) })
+    expect(wrapper.find('[data-test="ask-said"]').text()).toBe('alice：就你有权限')
+    expect(wrapper.find('[data-test="ask-option-other"]').text()).toBe('有话要问')
+    await wrapper.find('[data-test="ask-option-transfer"]').trigger('click')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-test="ask-submit"]').attributes('disabled')).toBeDefined()
+    wrapper.findComponent(AssigneePicker).vm.$emit('update:modelValue', { type: 'human', id: 'u9' })
+    await wrapper.vm.$nextTick()
+    await wrapper.find('[data-test="ask-submit"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', {
+      ask_id: 'a1', option: 'transfer', text: '', assignee: { type: 'human', id: 'u9' },
+    })
+  })
+
+  it('从飞书卡片带着选项打开时直接展开那一项', () => {
+    window.history.replaceState(null, '', '/work-tasks/T-1?answer=transfer')
+    expect(mountIt({ ask: ask(accept) }).findComponent(AssigneePicker).exists()).toBe(true)
+    expect(mountIt({ ask: ask(accept), compact: true }).findComponent(AssigneePicker).exists()).toBe(false)
+    window.history.replaceState(null, '', '/')
   })
 })

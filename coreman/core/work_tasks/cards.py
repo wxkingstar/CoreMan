@@ -38,10 +38,16 @@ from coreman.core.db.models import (
 from coreman.core.work_tasks import progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
+    NEEDS_ASSIGNEE,
     NEEDS_TEXT,
     OTHER,
+    OWNER_KINDS,
+    bot_subtask,
     clip,
     name_of,
+    options_of,
+    other_label,
+    owner_of,
 )
 
 EVENT_KEY = "work_task_ask"
@@ -239,6 +245,7 @@ def ask_elements(
     number: int = 0,
     allowed: list[str] | None = None,
     on: WorkTask | None = None,
+    base_url: str = "",
 ) -> list[dict[str, Any]]:
     """一个问题的那几块：点名、问题、为什么问他、选项按钮，以及带输入框的表单。
 
@@ -262,6 +269,9 @@ def ask_elements(
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements += context_elements(row, ask["context"])
+    if ask.get("said"):
+        # 对方写的话：只放进纯文本，不当 markdown 解析。
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": ask["said"]}})
     if ask.get("noted"):
         # 选「其他」写过的话：问题还在，写明已经收到了什么，输入框随新卡清空。
         # 人写的话只放进纯文本，不当 markdown 解析。
@@ -275,11 +285,18 @@ def ask_elements(
                 },
             }
         )
-    texted = [o for o in ask["options"] if o["key"] in NEEDS_TEXT]
+    options = [o for o in options_of(row, ask) if o["key"] not in NEEDS_ASSIGNEE]
+    # 要选交给谁的，卡片上选不了人：打开任务页选，页面上直接展开这个选项。
+    links = [
+        _open_button(o["label"], f"{task_url(base_url, row.code)}?answer={o['key']}", False)
+        for o in options_of(row, ask)
+        if o["key"] in NEEDS_ASSIGNEE and base_url
+    ]
+    texted = [o for o in options if o["key"] in NEEDS_TEXT]
     if not texted and not ask.get("other"):
         buttons = [
             _button(row, ask["id"], option["key"], option["label"], i == 0, allowed, on)
-            for i, option in enumerate(ask["options"])
+            for i, option in enumerate(options)
         ]
         return elements + _option_rows(buttons)
 
@@ -294,9 +311,14 @@ def ask_elements(
 
     # 选项（通过、退回……）并排一行；输入框给「其他」，旁边是「提交」。退回、拒绝要写的理由
     # 也写在这个输入框里，所以选项按钮和输入框放进同一个表单。
-    first_plain = next((o["key"] for o in ask["options"] if o["key"] not in NEEDS_TEXT), "")
-    choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in ask["options"]]
+    first_plain = next((o["key"] for o in options if o["key"] not in NEEDS_TEXT), "")
+    if ask.get("kind") in OWNER_KINDS:
+        first_plain = ""  # 我自己做、取消任务都不是默认该点的
+    choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in options]
     reasons = "、".join(o["label"] for o in texted)
+    hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
+    if ask.get("kind") in OWNER_KINDS:
+        hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
     entry: dict[str, Any] = {
         "tag": "input",
         "name": text_field(row),
@@ -306,7 +328,7 @@ def ask_elements(
         "placeholder": {
             "tag": "plain_text",
             # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
-            "content": f"{reasons}理由，或其他意见" if texted else "其他意见",
+            "content": hint,
         },
     }
     body = _option_rows(choices) if choices else []
@@ -319,10 +341,15 @@ def ask_elements(
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
     if ask.get("other"):
-        body.append(_side_by_side([entry, submit(OTHER, "提交", False)], weights=[3, 1]))
+        label = "提交" if other_label(row, ask) == "其他" else "提问"
+        body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
+    elif ask.get("kind") in OWNER_KINDS:
+        body.insert(0, entry)
     else:
         body.append(entry)
     elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
+    if links:
+        elements.append(_side_by_side(links))
     return elements
 
 
@@ -499,7 +526,7 @@ def _side_by_side(
 
 def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any]:
     """发到被问的人私聊的那张卡：一个问题、几个选项按钮。"""
-    elements = ask_elements(row, ask)
+    elements = ask_elements(row, ask, base_url=base_url)
     elements.append(
         {"tag": "markdown", "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})"}
     )
@@ -679,6 +706,29 @@ async def _notify(
         )
 
 
+async def _tell_owner(
+    session: AsyncSession, row: WorkTask, actor_id: uuid.UUID | None, base_url: str
+) -> None:
+    """被派的人转给了别人：告诉提出人换了谁。AI 员工派的子任务由上级员工管，不通知。"""
+    owner = None if bot_subtask(row) else await owner_of(session, row)
+    bot = await sender(session, row, origin_first=True)
+    ask = row.ask or {}
+    if owner is None or bot is None or str(owner.id) in (str(actor_id), ask["to_user_id"]):
+        return
+    pid = await feishu_user_id(session, owner.id)
+    if not pid:
+        return
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=f"{_ask_key(row, ask['id'])}:passed",
+        target={"user_id": pid},
+        payload={"card": result_card(row, await outcome_line(session, row), base_url)},
+    )
+
+
 async def sync(
     session: AsyncSession,
     row: WorkTask,
@@ -696,6 +746,8 @@ async def sync(
         await close_ask(session, row, before_ask["id"], await outcome_line(session, row), base_url)
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
+        if (row.ask or {}).get("passed_by"):
+            await _tell_owner(session, row, actor_id, base_url)
     if row.status != before_status and row.status in ("done", "cancelled"):
         await _notify(session, row, await outcome_line(session, row), actor_id, base_url)
 

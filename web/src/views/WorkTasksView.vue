@@ -437,7 +437,10 @@ function show(row: WorkTask, _column?: unknown, event?: Event): void {
             width="140"
           >
             <template #default="{ row }">
-              <WorkTaskActor :actor="row.assignee" />
+              <WorkTaskActor
+                :actor="row.assignee"
+                :empty="row.returned_to ? t('workTasks.returnedTo', { name: row.returned_to.name }) : undefined"
+              />
             </template>
           </el-table-column>
           <el-table-column
