@@ -24,6 +24,7 @@ export interface Capability {
   seat_quota_probe_v1?: boolean
   /** Claude 席位能用长期令牌（setup-token）登录；旧版 Daemon 缺省。 */
   claude_setup_token_v1?: boolean
+  claude_token_import_v1?: boolean
   /** Claude 驱动能让带后台任务的进程长驻、由平台看着做完；旧版 Daemon 缺省。 */
   claude_background_sessions_v1?: boolean
 }
@@ -165,7 +166,7 @@ export const runtimeSeats = {
     call<{ seat_id: string; seats: SeatState[] }>(http.post(seatBase(node, provider), { label }, { timeout: 150000 })),
   startLogin: (node: string, provider: string, seat: string, method: 'oauth' | 'token' = 'oauth') =>
     call<SeatLogin>(http.post(`${seatBase(node, provider)}/${seat}/login`, { method }, { timeout: 150000 })),
-  completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string }) =>
+  completeLogin: (node: string, provider: string, seat: string, body: { session_id: string; code?: string } | { method: 'import_token'; token: string }) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/login/complete`, body, { timeout: 150000 })),
   activate: (node: string, provider: string, seat: string) =>
     call<{ seats: SeatState[] }>(http.post(`${seatBase(node, provider)}/${seat}/activate`)),

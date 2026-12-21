@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -29,6 +29,8 @@ from coreman.core.db.models import RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, seat_probe, seat_switch
 from coreman.core.relay.agent_client import AgentError, call_agent
 from coreman.core.relay.models import Backend
+from coreman.core.relay.observations import HealthObservation, save_health
+from coreman.core.relay.quota import parse_quota, save_quota
 from coreman.core.runtime_nodes.transport import online
 
 router = APIRouter(prefix="/api/admin/runtime-nodes", dependencies=[Depends(verify_csrf)])
@@ -44,6 +46,11 @@ class SeatIn(BaseModel):
 class LoginStartIn(BaseModel):
     # Claude：oauth 浏览器登录（约一个月要重登）；token 长期令牌（setup-token，1 年）。
     method: Literal["oauth", "token"] = "oauth"
+
+
+class ClaudeTokenImportIn(BaseModel):
+    method: Literal["import_token"]
+    token: SecretStr = Field(min_length=1, max_length=2000)
 
 
 class LoginCompleteIn(BaseModel):
@@ -193,19 +200,26 @@ async def complete_login(
     node_id: uuid.UUID,
     provider: Provider,
     seat_id: str,
-    body: LoginCompleteIn,
+    body: LoginCompleteIn | ClaudeTokenImportIn,
     request: Request,
     actor: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
     node, relay = await target(session, node_id, provider)
     before = accounts.seat_ref(node, provider, seat_id)
-    result = await seat_call(
-        relay,
-        request,
-        "seat-login-complete",
-        {"seat_id": seat_path(seat_id), "session_id": body.session_id, "code": body.code},
-    )
+    payload: dict[str, Any] = {"seat_id": seat_path(seat_id)}
+    if isinstance(body, ClaudeTokenImportIn):
+        if provider != "claude" or not node.capabilities[provider].get("claude_token_import_v1"):
+            raise ApiError(
+                422, 422, "此席位不支持导入 Claude Token，请检查客户端类型和 Runtime 版本"
+            )
+        token = body.token.get_secret_value().strip()
+        if not re.fullmatch(r"sk-ant-oat[0-9]{2}-[A-Za-z0-9_-]{40,}", token):
+            raise ApiError(422, 422, "请粘贴完整的 Claude Code OAuth Token")
+        payload.update(method="import_token", token=token)
+    else:
+        payload.update(session_id=body.session_id, code=body.code)
+    result = await seat_call(relay, request, "seat-login-complete", payload)
     await store_seats(session, node_id, provider, result.get("seats"))
     after = accounts.seat_ref(await session.get(RuntimeNode, node_id), provider, seat_id)
     if before.active and before.account and after.account and before.account != after.account:
@@ -218,6 +232,23 @@ async def complete_login(
             new_account=after.account,
             seat_id=seat_id,
         )
+    if isinstance(body, ClaudeTokenImportIn):
+        quota = parse_quota(result.get("rate_limits"))
+        if quota is not None:
+            await save_quota(
+                session, relay.id, quota.model_copy(update={"seat_id": seat_id, "source": "probe"})
+            )
+        if after.active:
+            await save_health(
+                session,
+                relay.id,
+                HealthObservation(
+                    status="healthy",
+                    check_kind="model",
+                    seat_id=seat_id,
+                    reply_verified=True,
+                ),
+            )
     await audit(session, request, actor, "runtime.seat_login", node_id, {"seat": [None, seat_id]})
     await session.commit()
     return {"code": 0, "data": {"seats": await seats_out(session, node_id, provider)}}
