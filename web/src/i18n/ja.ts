@@ -496,6 +496,7 @@ const ja = {
     "failedReason": "無効になった理由",
     "failedCheckedAt": "{time} に確認",
     "failedNoDetail": "ノードから理由が報告されていません",
+    "refreshLogin": "ログイン状態を今すぐ再確認",
     "failedShowReason": "ログインが無効になった理由を表示"
   },
   "linkState": {

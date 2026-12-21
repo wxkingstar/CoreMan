@@ -21,7 +21,7 @@ vi.mock('@/api/runtimeNodes', () => ({ runtimeNodes: {
   // 每次返回新对象：页面把刷新结果合并进已有行对象，共用一个对象会让前一个用例的数据漏进后一个。
   list: vi.fn(async () => [{ id: 'node1', name: 'AI Server', hostname: 'host1', username: 'ai', platform: 'linux', architecture: 'arm64', environment: 'host', workspace_root: '/work', online: true, is_active: true, draining: false,
     team_id: null, team_name: null, visibility: 'all', owner_id: null, owner_name: null, can_manage: true, root_edit_supported: true, capabilities: { claude: { installed: true, version: '2.1.310 (Claude Code)', login: 'ready', account: 'ops@example.com' }, codex: { installed: true, version: 'codex-cli 0.164.0', login: 'required' }, opencode: { installed: true, version: '1.19.5', login: 'ready', account: 'opencode-go' } }, backends: [] }]),
-  links: vi.fn().mockResolvedValue([]), createLink: vi.fn().mockResolvedValue({ id: 'link1', command: 'curl -fsSL https://example.test/install | sh', expires_at: '2026-09-14T00:00:00Z' }), patch: vi.fn(), remove: vi.fn(), revokeLink: vi.fn(),
+  refreshLogin: vi.fn(), links: vi.fn().mockResolvedValue([]), createLink: vi.fn().mockResolvedValue({ id: 'link1', command: 'curl -fsSL https://example.test/install | sh', expires_at: '2026-09-14T00:00:00Z' }), patch: vi.fn(), remove: vi.fn(), revokeLink: vi.fn(),
   evacuate: vi.fn().mockResolvedValue({ node: { id: 'node1', name: 'AI Server' }, provider: null, dry_run: true, cross_backend: false, items: [], counts: {}, cross_only: 0, assistants: 0, left_behind: { sessions: 0, background_runs: 0 } }),
 } }))
 vi.mock('@/api/admin', () => ({ relays: { probe: vi.fn() }, teams: { list: vi.fn().mockResolvedValue([{ id: 'team1', slug: 'dev', name_zh: '研发', name_ja: null, name_en: null }]) }, catalog: { list: vi.fn().mockResolvedValue([]) } }))
@@ -42,6 +42,25 @@ function mountPage(role: string) {
   useAuthStore().user = { id: 'me', login_name: 'test', display_name: 'Test', role, locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: null }
   return mount(RuntimeNodesView, { global: { plugins: [ElementPlus, i18n] } })
 }
+it('rechecks only the failed or signed-out client and immediately reloads the row', async () => {
+  const [node] = await runtimeNodes.list()
+  const capabilities = {
+    claude: { installed: true, login: 'ready', login_refresh_v1: true },
+    codex: { installed: true, login: 'required', login_refresh_v1: true },
+    antigravity: { installed: true, login: 'ready', login_refresh_v1: true },
+  }
+  const backends = [{ model_provider: 'claude', health_status: 'auth_fail', effective_models: [] }]
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...node, capabilities, backends }] as never)
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  const buttons = wrapper.findAll('[data-test="refresh-login"]')
+  expect(buttons).toHaveLength(2)
+  const button = buttons.find(b => b.element.parentElement?.textContent?.includes('登录失效'))!
+  await button.trigger('click')
+  await flushPromises()
+  expect(runtimeNodes.refreshLogin).toHaveBeenCalledWith('node1', 'claude')
+  expect(wrapper.find('[data-test="refresh-login"]').exists()).toBe(false)
+  wrapper.unmount()
+})
 it('shows one runtime with separate Claude/Codex login states', async () => {
   const [node] = await vi.mocked(runtimeNodes.list)()
   vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ ...node, can_manage: false }] as never)

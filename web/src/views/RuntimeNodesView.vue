@@ -2,7 +2,7 @@
 import { errorMessage } from '@/utils/errors'
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { MoreFilled, WarningFilled } from '@element-plus/icons-vue'
+import { MoreFilled, Refresh, WarningFilled } from '@element-plus/icons-vue'
 import { useI18n } from 'vue-i18n'
 import { runtimeNodes, type RuntimeNode, type InstallInput, type InstallLink } from '@/api/runtimeNodes'
 import { relays, teams } from '@/api/admin'
@@ -118,7 +118,7 @@ const filtered = computed(() => nodes.value
   .filter(n => `${n.name} ${n.hostname} ${n.username} ${n.ip ?? ''} ${n.workspace_root}`.toLowerCase().includes(query.value.toLowerCase()))
   .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' })))
 let timer: ReturnType<typeof setInterval> | undefined
-let fetching = false
+let fetching: Promise<RuntimeNode[]> | undefined
 /** 按 id 把新数据写进已有行对象：行不重建，展开的详情和其中的组件保持原状，只有变化的字段重绘。 */
 function mergeNodes(next: RuntimeNode[]) {
   const current = new Map(nodes.value.map(n => [n.id, n]))
@@ -132,15 +132,15 @@ function mergeNodes(next: RuntimeNode[]) {
 /** 定时刷新是静默的：不盖加载遮罩、不弹错误，避免表格每 10 秒闪一下；失败原因留在列表上方，旧数据不清。 */
 async function refresh(silent = false) {
   if (fetching) return
-  fetching = true
+  fetching = runtimeNodes.list()
   if (!silent) loading.value = true
   try {
-    mergeNodes(await runtimeNodes.list())
+    mergeNodes(await fetching)
     loadError.value = ''
   } catch (error) {
     loadError.value = errorMessage(error)
     if (!silent) ElMessage.error(loadError.value)
-  } finally { fetching = false; loading.value = false }
+  } finally { fetching = undefined; loading.value = false }
 }
 /** 正在提交启停/排空的节点：提交期间禁用该行开关，避免连点。 */
 const pendingId = ref('')
@@ -210,6 +210,27 @@ async function copy() {
 async function probe(row: RelayOut) {
   try { await relays.probe(row.id); await refresh() }
   catch (error) { ElMessage.error(errorMessage(error)) }
+}
+const checkingLogin = reactive(new Set<string>())
+function canRefreshLogin(node: RuntimeNode, provider: string) {
+  const cap = node.capabilities[provider]
+  return canManage.value && node.online && node.is_active && cap?.installed && cap.login_refresh_v1 &&
+    (cap.login === 'required' || authFailed(node, provider))
+}
+async function refreshLogin(node: RuntimeNode, provider: string) {
+  const key = node.id + provider
+  if (checkingLogin.has(key)) return
+  checkingLogin.add(key)
+  try {
+    await runtimeNodes.refreshLogin(node.id, provider)
+  } catch (error) {
+    ElMessage.error(errorMessage(error))
+  } finally {
+    // 若轮询已经在途，等旧结果落下后再读取操作结果。
+    await fetching?.catch(() => undefined)
+    await refresh(true)
+    checkingLogin.delete(key)
+  }
 }
 function capabilityState(node: RuntimeNode, provider: string) {
   const cap = node.capabilities[provider]
@@ -579,7 +600,17 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
                 >{{ row.capabilities[provider]?.account || capabilityState(row, provider) }}</span><span
                   v-else
                   class="muted"
-                >{{ capabilityState(row, provider) }}</span><el-icon
+                >{{ capabilityState(row, provider) }}</span><el-button
+                  v-if="canRefreshLogin(row, provider) || checkingLogin.has(row.id + provider)"
+                  link
+                  size="small"
+                  :icon="Refresh"
+                  :loading="checkingLogin.has(row.id + provider)"
+                  :title="t('runtimeNodes.login.refreshLogin')"
+                  :aria-label="t('runtimeNodes.login.refreshLogin')"
+                  data-test="refresh-login"
+                  @click.stop="refreshLogin(row, provider)"
+                /><el-icon
                   v-if="needsBackgroundUpgrade(row, provider)"
                   class="upgrade-mark"
                   :title="t('runtimeNodes.backgroundUpgrade')"

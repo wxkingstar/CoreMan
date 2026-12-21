@@ -903,3 +903,31 @@ def test_token_seat_reports_no_account_and_rotates_the_active_driver(daemon, cli
     assert daemon.driver_gen["claude"] == 2
     assert "auth" not in daemon.seat_states("claude")[1]
     agent.stop.set()
+
+
+def test_login_refresh_only_checks_active_and_bypasses_cache(daemon, monkeypatch):
+    from runtime_daemon import antigravity
+
+    agent = module.RuntimeAgent(daemon, "antigravity", "relay-agy")
+    standby = {"id": "bbbbbbbbbbbb", "active": False, "login": "required"}
+    daemon.capabilities["antigravity"] = {
+        "login": "required",
+        "seats": [{"id": DEFAULT, "active": True}, standby],
+    }
+    calls = []
+    monkeypatch.setattr(antigravity, "forget_antigravity_usage", lambda: calls.append("clear"))
+
+    def status(provider):
+        calls.append(provider)
+        return {"login": "ready", "account": "new@example.com"}
+
+    monkeypatch.setattr(module, "cli_status", status)
+    monkeypatch.setattr(agent, "health_check", lambda: calls.append("verify") or "healthy")
+    monkeypatch.setattr(agent, "probe_rate_limits", lambda *, standby: calls.append(standby))
+    result = agent.dispatch({"type": "seat-login-refresh"})
+    assert result["seats"][0]["login"] == "ready"
+    assert result["seats"][1] == standby
+    assert daemon.capabilities["antigravity"]["account"] == "new@example.com"
+    assert calls == ["clear", "antigravity"]
+    agent.dispatch({"type": "seat-login-verify", "seat_id": DEFAULT})
+    assert calls[2:] == ["verify", False]

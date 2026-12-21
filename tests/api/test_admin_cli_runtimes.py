@@ -36,6 +36,7 @@ async def online_node(db_session, *, seats=True):  # type: ignore[no-untyped-def
             "installed": True,
             "login": "ready",
             "seat_switch_v1": True,
+            "login_refresh_v1": True,
             "seats": [{"id": "default", "label": "", "account": "a@example.com", "login": "ready"}]
             if seats
             else [],
@@ -205,6 +206,12 @@ async def test_seats_login_switch_and_remove(cli, db_session, monkeypatch):  # n
     code, out, err = await cli("runtimes", "seats", "node-1", "--as", "ops")
     assert code == 0, err
     assert "bob" in out
+    code, out, err = await cli("runtimes", "refresh-login", "node-1", "claude", "--as", "ops")
+    assert code == 0, err
+    assert calls[-2:] == [
+        ("seat-login-refresh", {}),
+        ("seat-login-verify", {"seat_id": "default"}),
+    ]
 
     # 每个席位带着它的账号此刻的额度。
     await save_quota(db_session, relay.id, Quota(seven_day=QuotaWindow(used_percentage=34)))

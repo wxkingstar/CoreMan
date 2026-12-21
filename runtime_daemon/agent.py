@@ -62,7 +62,15 @@ OPENCODE_SESSION = re.compile(r"ses_[A-Za-z0-9]{10,60}")
 COMMAND_CANCEL = contextvars.ContextVar("coreman_command_cancel", default=None)
 # 席位的增删、登录与切换，见 RuntimeAgent.seat_operation 与 seats.py。
 SEAT_OPERATIONS = frozenset(
-    {"seat-create", "seat-login-start", "seat-login-complete", "seat-activate", "seat-remove"}
+    {
+        "seat-login-refresh",
+        "seat-login-verify",
+        "seat-create",
+        "seat-login-start",
+        "seat-login-complete",
+        "seat-activate",
+        "seat-remove",
+    }
 )
 # 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
 SEAT_QUOTA_PROBE = "seat-quota-probe"
