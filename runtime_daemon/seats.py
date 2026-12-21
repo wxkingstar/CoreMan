@@ -15,7 +15,7 @@ Antigravity 的 CLI 没有换配置目录的办法，登录令牌是 HOME 下的
 不变，会话等其余数据本来就共用。查别的席位的登录状态、额度时，才把 HOME 指到席位目录。
 
 当前席位写进守护进程自己的环境变量：之后启动的驱动、健康检查、技能安装、MCP 授权都用它。
-登录由节点上的 CLI 完成（见 `SeatLogins`），令牌留在该席位目录里，不经过 CoreMan。
+浏览器登录由节点上的 CLI 完成。手动导入的令牌经管理 API 转交节点，保存在席位目录。
 
 Claude 席位还可以用长期令牌登录（`claude setup-token`，有效 1 年、只有推理权限、不能刷新）：
 令牌存在席位目录的 `CLAUDE_TOKEN_FILE` 里，以这个席位运行 CLI 时经 `CLAUDE_CODE_OAUTH_TOKEN`
@@ -286,14 +286,15 @@ class Seats:
             return None
         if not isinstance(created, int | float) or isinstance(created, bool):
             return None
-        return {"token": token, "created_at": created}
+        expires = None if data.get("imported") is True else int(created) + CLAUDE_TOKEN_DAYS * 86400
+        return {"token": token, "created_at": created, "expires_at": expires}
 
     def claude_token_expires(self, seat_id: str) -> int | None:
         """长期令牌预计到期的时间（秒）；不是长期令牌登录时为 None。"""
         saved = self.claude_token(seat_id)
-        return int(saved["created_at"]) + CLAUDE_TOKEN_DAYS * 86400 if saved else None
+        return saved["expires_at"] if saved else None
 
-    def save_claude_token(self, seat_id: str, token: str | None) -> None:
+    def save_claude_token(self, seat_id: str, token: str | None, *, imported: bool = False) -> None:
         """存下席位的长期令牌（0600）；None 表示改回浏览器登录，删掉令牌文件。"""
         path = self.config_dir("claude", seat_id) / CLAUDE_TOKEN_FILE
         with self.lock:
@@ -304,7 +305,10 @@ class Seats:
                 tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
                 fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
                 with os.fdopen(fd, "w") as handle:
-                    json.dump({"token": token, "created_at": int(time.time())}, handle)
+                    json.dump(
+                        {"token": token, "created_at": int(time.time()), "imported": imported},
+                        handle,
+                    )
                 os.replace(tmp, path)
             if seat_id == self.active("claude"):
                 self.apply_env("claude")
@@ -496,6 +500,12 @@ class SeatLogins:
         if session.scratch is not None:
             shutil.rmtree(session.scratch, ignore_errors=True)
 
+    def close_seat(self, provider: str, seat_id: str) -> None:
+        """持锁调用。重新登录或导入令牌后，同一席位的旧授权会话作废。"""
+        for key, session in list(self.sessions.items()):
+            if session.provider == provider and session.seat_id == seat_id:
+                self.close(key)
+
     def reap(self) -> None:
         # 已退出的进程不在这里清：Codex 的设备码登录在浏览器授权后自己退出，要留给 complete 读结果。
         now = time.monotonic()
@@ -583,9 +593,7 @@ class SeatLogins:
             raise OperationError("不支持的登录方式")
         with self.lock:
             self.reap()
-            for key, session in list(self.sessions.items()):
-                if session.provider == provider and session.seat_id == seat_id:
-                    self.close(key)  # 同一席位重新开始登录，旧的作废
+            self.close_seat(provider, seat_id)
             if len(self.sessions) >= MAX_SESSIONS:
                 raise OperationError("进行中的登录过多，请稍后再试")
         command = {
@@ -685,6 +693,8 @@ class SeatLogins:
             return self.complete_antigravity(key, session, code)
         if provider == "claude":
             text = str(code or "").strip()
+            if text.startswith("sk-ant-") or CLAUDE_TOKEN_ENV in text:
+                raise OperationError("这里需要浏览器认证码，已有长期令牌请使用「粘贴 Token」")
             if not CODE.fullmatch(text):
                 raise OperationError("认证码格式不对，请复制浏览器页面上的完整认证码")
             os.write(session.master, (text + "\r").encode())

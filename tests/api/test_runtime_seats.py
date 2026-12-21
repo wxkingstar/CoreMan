@@ -766,3 +766,41 @@ async def test_refresh_login_checks_model_only_when_signed_in(
     if ready:
         expected.append(("seat-login-verify", {"seat_id": "default"}))
     assert calls == expected
+
+
+async def test_import_claude_token_updates_quota_without_returning_secret(
+    client, db_session, monkeypatch
+):
+    node, relay = await prepare(client, db_session)
+    path = f"{base(node)}/default/login/complete"
+    token = "sk-ant-oat01-" + "B" * 60
+    body = {"method": "import_token", "token": token}
+    calls = []
+
+    async def agent(relay, cipher, operation, payload):
+        calls.append(operation)
+        assert payload == {**body, "seat_id": "default"}
+        return {
+            "success": True,
+            "seats": [{"id": "default", "active": True, "login": "ready", "auth": "token"}],
+            "rate_limits": {"five_hour": {"used_percentage": 12}},
+        }
+
+    monkeypatch.setattr(runtime_seats, "call_agent", agent)
+    assert (await client.post(path, json=body)).status_code == 422
+    node.capabilities = {"claude": {**node.capabilities["claude"], "claude_token_import_v1": True}}
+    relay.health_status = "auth_fail"
+    await db_session.commit()
+    for bad in (token + ";bad", token * 40, "bad-code#state"):
+        response = await client.post(path, json={**body, "token": bad})
+        assert response.status_code == 422 and bad not in response.text
+    assert not calls
+    response = await client.post(path, json=body)
+    assert response.status_code == 200 and token not in response.text
+    assert calls == ["seat-login-complete"]
+    await db_session.refresh(relay)
+    assert relay.health_status == "healthy" and relay.rate_limit_5h_used_pct == 12
+    await db_session.refresh(node)
+    assert token not in str(node.capabilities)
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "runtime.seat_login"))
+    assert audit and token not in str(audit.diff)
