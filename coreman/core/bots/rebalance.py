@@ -23,9 +23,13 @@
   1. 现在的实例不能用、或账号已经用完的员工必须挪。
   2. 预计会超过 `TARGET_PCT` 的账号往外挪人，只挪到不超为止，分两遍：
      - 先管 7 天额度（到重置前会超、按整周会超）：先挑一个人就够的里面用量最小的，没有一个人
-       就够的，再从不够的里面挑挪走后降得最多的，一个一个挪；用量大的员工尽量不动。去处先看
-       同一种 AI 里三样都装得下的账号，没有就看同一种 AI 里 7 天额度装得下的（那边最忙的 5 小时
-       超一点，好过换 AI 丢会话），都没有才换 AI。挑谁、够不够只看 7 天额度这一头。
+       就够的，再从不够的里面挑挪走后降得最多的，一个一个挪；用量大的员工尽量不动，单人挪走
+       仍降不到线内且降幅不到 `MIN_SHED_DROP` 的极小员工不跟着折腾（除非把这些极小员工合起
+       来就能降回线内）。去处严格按底座先后逐层挑：先同一种 AI（三样都装得下 → 7 天额度装
+       得下），再按 `PRIORITY` 依次看有计量的其他 AI（如 Antigravity → Codex）；都不在
+       `TARGET_PCT` 内时，先看同一种 AI 能不能显著减压，原账号严重超载或临近耗尽时再看还有余
+       量的高优先有计量 AI；只有所有有计量 AI 都没有余量了，才落到不计量的兜底 AI（OpenCode）。
+       挑谁、够不够只看 7 天额度这一头。
      - 再管最忙的 5 小时：只在同一种 AI 里挪，不为它换 AI（5 小时额度几个小时就恢复，换 AI 丢的
        是会话）；挪完这个账号还是超，就一个都不挪（白搭一次切换），留在原处。
   3. 留在原处、最近 7 天用过的员工，更优先的 AI（`PRIORITY`：Claude → Gemini → GPT → OpenCode）
@@ -60,7 +64,7 @@ from coreman.core.bots.relay_policy import backend_unavailable_reason
 from coreman.core.bots.switch_relay import SwitchError, validate_switch
 from coreman.core.bots.switch_weight import token_sum as _tokens
 from coreman.core.bus import tasks
-from coreman.core.chat.rate_limit import _UNHEALTHY, WARN_5H_PCT, allowed_providers
+from coreman.core.chat.rate_limit import _UNHEALTHY, WARN_5H_PCT, WARN_7D_PCT, allowed_providers
 from coreman.core.db.models import (
     Bot,
     BotMember,
@@ -100,6 +104,12 @@ SPAN = 5
 MIN_SHARE_POINTS = 50.0
 # 5 小时已用低于这个百分比时不拿当前窗口实测。
 MIN_WINDOW_PCT = 20.0
+# 同一种 AI 之间超线减压时，目标账号装入后的 7 天负载至少要比原账号低这么多百分点，避免在两个
+# 都超的账号之间来回倒腾。
+RELIEF_MARGIN = 15.0
+# 挪走一位仍降不到 TARGET_PCT 时，对原账号 7 天负载降幅不到这么多百分点的极小员工不跟着挪
+# （除非把这些极小员工合起来挪走就能降回线内）。
+MIN_SHED_DROP = 1.0
 
 Reason = Literal[
     # 挪了的
@@ -813,7 +823,14 @@ def _choose(
         if found is None and fallback:
             found = min(
                 (o for o in options if o.pool.state != "exhausted"),
-                key=lambda o: (projected(o), _rank(o.relay.model_provider), o.tier),
+                key=lambda o: (
+                    _rank(o.relay.model_provider),
+                    o.pool.hot_5h,
+                    o.pool.state == "tight",
+                    o.pool.capacity is None,
+                    projected(o),
+                    o.tier,
+                ),
                 default=None,
             )
         return found
@@ -825,18 +842,122 @@ def _same_ai(seat: _Seat, options: Sequence[Option]) -> list[Option]:
     return [o for o in options if o.relay.model_provider == seat.current.model_provider]
 
 
-def _same_ai_first(seat: _Seat, options: Sequence[Option], **kw: Any) -> Option | None:
-    """先在同一种 AI 里找三样都装得下的；没有，同一种 AI 里 7 天额度装得下的也行（那边最忙的
-    5 小时超一点，好过换 AI 丢会话）；还没有才换 AI。"""
-    same = _same_ai(seat, options)
+def _metered(option: Option) -> bool:
+    return option.relay.model_provider not in UNMETERED
+
+
+def _relief_eligible(pool: Pool) -> bool:
+    """能承接减压的常规有计量账号：没用完、没到 7 天/5 小时预警线、容量已知。"""
     return (
-        _choose(seat, same) or _choose(seat, same, with_peak=False) or _choose(seat, options, **kw)
+        pool.state not in ("exhausted", "tight")
+        and not pool.hot_5h
+        and pool.provider not in UNMETERED
+        and pool.capacity is not None
     )
+
+
+def _metered_has_room(options: Sequence[Option]) -> bool:
+    """候选里是否还有没满的有计量账号：只要还有，就不把有计量底座的员工挪到不计量兜底 AI。"""
+    return any(_relief_eligible(o.pool) and (o.pool.week() or 0.0) < TARGET_PCT for o in options)
+
+
+def _provider_order(
+    home: str, options: Sequence[Option], *, metered_only: bool = True
+) -> list[str]:
+    """候选去处里的底座顺序：先 `home`，再按 `PRIORITY` 排其余底座。"""
+    present = {
+        o.relay.model_provider
+        for o in options
+        if not metered_only or o.relay.model_provider not in UNMETERED
+    }
+    ordered = [home] if home in present else []
+    ordered.extend(sorted((p for p in present if p != home), key=lambda p: (_rank(p), p)))
+    return ordered
+
+
+def _choose_relief(
+    seat: _Seat,
+    options: Sequence[Option],
+    *,
+    source_week: float | None = None,
+    require_margin: bool = False,
+) -> Option | None:
+    """单员工太大、常规 `TARGET_PCT` 装不下时，在有计量账号里找能明显减压的最好去处。"""
+    mine = seat.pool
+    taken = seat.need(mine)
+    mine.take(taken, seat.tokens, seat.hours, -1)
+    try:
+        candidates: list[tuple[float, Option]] = []
+        for o in options:
+            if not _relief_eligible(o.pool):
+                continue
+            week = o.pool.week(seat.need(o.pool), seat.tokens)
+            if week is None:
+                continue
+            if require_margin and source_week is not None and week > source_week - RELIEF_MARGIN:
+                continue
+            candidates.append((week, o))
+        if not candidates:
+            return None
+        _, found = min(
+            candidates,
+            key=lambda item: (
+                _rank(item[1].relay.model_provider),
+                item[0],
+                item[1].tier,
+                item[1].bound,
+                item[1].node_name,
+            ),
+        )
+        return found
+    finally:
+        mine.take(taken, seat.tokens, seat.hours)
+
+
+def _same_ai_first(
+    seat: _Seat, options: Sequence[Option], *, fallback: bool = False
+) -> Option | None:
+    """按底座先后找去处：先同一种 AI（三样都装得下 → 7 天装得下），再按 `PRIORITY` 逐个试有计量
+    的其他 AI；`fallback` 时若常规线内都装不下，先选同一种 AI 或还有余量的高优先有计量 AI，
+    都没有才落到不计量的兜底 AI（OpenCode）。"""
+    home = seat.current.model_provider
+    same = _same_ai(seat, options)
+    found = _choose(seat, same) or _choose(seat, same, with_peak=False)
+    if found is not None:
+        return found
+    for prov in _provider_order(home, options, metered_only=True):
+        if prov == home:
+            continue
+        group = [o for o in options if o.relay.model_provider == prov]
+        found = _choose(seat, group) or _choose(seat, group, with_peak=False)
+        if found is not None:
+            return found
+    if not fallback:
+        return None
+    # 必须挪走（原实例不可用或已用完）但所有有计量账号放进去都超 90%：
+    # 先在同一种 AI、再按 PRIORITY 在还有余量（< 90%）的有计量 AI 里挑最轻的，不直接跳去 OpenCode。
+    for prov in _provider_order(home, options, metered_only=True):
+        group = [
+            o
+            for o in options
+            if o.relay.model_provider == prov
+            and _relief_eligible(o.pool)
+            and (o.pool.week() or 0.0) < TARGET_PCT
+        ]
+        found = _choose_relief(seat, group)
+        if found is not None:
+            return found
+    unmetered = [o for o in options if not _metered(o)]
+    found = _choose(seat, unmetered, with_peak=False)
+    if found is not None:
+        return found
+    return _choose(seat, options, fallback=True, with_peak=False)
 
 
 def _shed_order(seats: Sequence[_Seat], pool: Pool, *, with_peak: bool) -> list[_Seat]:
     """从 `pool` 往外挪人的先后：一个人就够的排前面（用量小的先），不够的按挪走后降得多的先。
-    `with_peak` 为假时够不够、降多少只看 7 天额度这一头。"""
+    `with_peak` 为假时够不够、降多少只看 7 天额度这一头，且忽略单人挪走仍降不到线内、降幅又
+    小于 `MIN_SHED_DROP` 的极小员工（除非把这些极小员工合起来挪走就能降回线内）。"""
 
     def after(seat: _Seat) -> float:
         need = seat.need(pool)
@@ -852,16 +973,22 @@ def _shed_order(seats: Sequence[_Seat], pool: Pool, *, with_peak: bool) -> list[
         if s.here is pool and s.at is None and s.reason is None and s.tokens > 0
     }
     residents = [s for s in seats if id(s) in left]
-    return [
-        *sorted(
-            (s for s in residents if left[id(s)] <= TARGET_PCT),
-            key=lambda s: (s.tokens, s.bot.name),
-        ),
-        *sorted(
-            (s for s in residents if left[id(s)] > TARGET_PCT),
-            key=lambda s: (left[id(s)], -s.tokens, s.bot.name),
-        ),
-    ]
+    single = sorted(
+        (s for s in residents if left[id(s)] <= TARGET_PCT),
+        key=lambda s: (s.tokens, s.bot.name),
+    )
+    multi_all = [s for s in residents if left[id(s)] > TARGET_PCT]
+    if not with_peak and multi_all:
+        current = pool.week() or 0.0
+        tiny = [s for s in multi_all if (current - left[id(s)]) < MIN_SHED_DROP]
+        tiny_can_fix = bool(tiny) and (
+            (pool.week(-sum(s.need(pool) for s in tiny), -sum(s.tokens for s in tiny)) or 0.0)
+            <= TARGET_PCT
+        )
+        if not tiny_can_fix:
+            multi_all = [s for s in multi_all if (current - left[id(s)]) >= MIN_SHED_DROP]
+    multi = sorted(multi_all, key=lambda s: (left[id(s)], -s.tokens, s.bot.name))
+    return [*single, *multi]
 
 
 def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
@@ -887,17 +1014,79 @@ def _allocate(seats: Sequence[_Seat], pools: Iterable[Pool]) -> None:
         while (pool.week() or 0.0) > TARGET_PCT:
             why: Reason = "over" if (pool.projected() or 0.0) > TARGET_PCT else "over_week"
             order = _shed_order(seats, pool, with_peak=False)
+            if not order:
+                break
             moved = False
-            # 去处：同一种 AI 里三样都装得下的 → 同一种 AI 里 7 天额度装得下的 → 换 AI。
-            for same_ai, with_peak in ((True, True), (True, False), (False, True)):
-                for seat in order:
-                    options = _same_ai(seat, seat.away()) if same_ai else seat.away()
-                    found = _choose(seat, options, with_peak=with_peak)
-                    if found is not None:
-                        seat.place(found, why)
-                        moved = True
+            all_away = [o for seat in order for o in seat.away()]
+            # 2a. 严格按底座顺序逐层找 <= TARGET_PCT 的有计量去处：同底座 → Antigravity → Codex → …
+            for prov in _provider_order(pool.provider, all_away, metered_only=True):
+                for with_peak in (True, False):
+                    for seat in order:
+                        options = [o for o in seat.away() if o.relay.model_provider == prov]
+                        found = _choose(seat, options, with_peak=with_peak)
+                        if found is not None:
+                            seat.place(found, why)
+                            moved = True
+                            break
+                    if moved:
                         break
                 if moved:
+                    break
+            if moved:
+                continue
+
+            # 2b. 单员工过大导致 90% 线内装不下：先在同一种 AI 里找能显著减压的账号。
+            src_week = pool.week() or 0.0
+            for seat in order:
+                found = _choose_relief(
+                    seat, _same_ai(seat, seat.away()), source_week=src_week, require_margin=True
+                )
+                if found is not None:
+                    seat.place(found, why)
+                    moved = True
+                    break
+            if moved:
+                continue
+
+            # 2c. 原账号已临近耗尽（>= 95%）或两头都超 100% 且同底座无法减压：
+            #     按 PRIORITY 依次借还有余量（< 90%）的高优先有计量 AI。
+            is_tight = (pool.used_7d or 0.0) >= WARN_7D_PCT
+            critical = is_tight or (
+                (pool.projected() or 0.0) > 100.0 and (pool.steady() or 0.0) > 100.0
+            )
+            if critical:
+                for prov in _provider_order(pool.provider, all_away, metered_only=True):
+                    if prov == pool.provider:
+                        continue
+                    for seat in order:
+                        options = [
+                            o
+                            for o in seat.away()
+                            if o.relay.model_provider == prov
+                            and (o.pool.week() or 0.0) < TARGET_PCT
+                        ]
+                        found = _choose_relief(
+                            seat, options, source_week=src_week, require_margin=not is_tight
+                        )
+                        if found is not None:
+                            seat.place(found, why)
+                            moved = True
+                            break
+                    if moved:
+                        break
+                if moved:
+                    continue
+
+            # 2d. 实在没有任何有计量 AI 还有余量时，才落到不计量的兜底 AI（OpenCode）。
+            for seat in order:
+                away = seat.away()
+                if _metered_has_room(away):
+                    continue
+                unmetered = [o for o in away if not _metered(o)]
+                found = _choose(seat, unmetered, with_peak=False)
+                if found is not None:
+                    seat.place(found, why)
+                    moved = True
                     break
             if not moved:
                 break
