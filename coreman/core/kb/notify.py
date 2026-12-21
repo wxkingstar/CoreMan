@@ -3,7 +3,7 @@
 三种情况会发：这次运行有需要人看的问题（立刻发，不受审阅频率影响）；连续几天没跑成（每天最多
 一条）；平常的审阅摘要（每次运行后发，或每周汇总一次，可以关掉）。
 
-走平台的通知应用，私聊发给全部在职的管理员。承接员工所在平台没有、或有不止一个带通知能力的
+走平台的通知应用，默认私聊全部在职的管理员，可限定到一位管理员。承接员工所在平台没有、或有不止一个带通知能力的
 平台应用时发不出去，返回 0。
 """
 
@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from typing import Any
+from uuid import UUID
 
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -25,6 +26,7 @@ from coreman.core.settings_store import SettingsStore
 log = get_logger(__name__)
 
 REVIEW_MODES = ("daily", "weekly", "off")
+RECIPIENT_KEY = "knowledge.review_recipient_id"
 STATE_KEY = "knowledge.review_state"
 WEEK = timedelta(days=7)
 # 这么久没有一次成功的运行就提醒；提醒之后隔这么久才再提醒。
@@ -134,8 +136,10 @@ async def _week_text(session: AsyncSession, bot: Bot, since: datetime, day: str)
     return "\n".join(lines)
 
 
-async def send(session: AsyncSession, bot: Bot, key: str, content: str) -> int:
-    """发给全部管理员，返回发给了几个人。同一个 `key` 对同一个人只发一次。"""
+async def send(
+    session: AsyncSession, bot: Bot, key: str, content: str, recipient_id: str | None
+) -> int:
+    """发给符合条件的管理员，返回发给了几个人。同一个 `key` 对同一个人只发一次。"""
     apps = list(
         await session.scalars(
             select(PlatformApp).where(
@@ -147,17 +151,18 @@ async def send(session: AsyncSession, bot: Bot, key: str, content: str) -> int:
     )
     if len(apps) != 1:
         return 0
-    recipients = (
-        await session.execute(
-            select(User.id, UserIdentity.platform_user_id)
-            .join(UserIdentity, UserIdentity.user_id == User.id)
-            .where(
-                User.status == "active",
-                User.role.in_(("ai_committee", "platform_admin")),
-                UserIdentity.platform == bot.platform,
-            )
+    query = (
+        select(User.id, UserIdentity.platform_user_id)
+        .join(UserIdentity, UserIdentity.user_id == User.id)
+        .where(
+            User.status == "active",
+            User.role.in_(("ai_committee", "platform_admin")),
+            UserIdentity.platform == bot.platform,
         )
-    ).all()
+    )
+    if recipient_id is not None:
+        query = query.where(User.id == UUID(recipient_id))
+    recipients = (await session.execute(query)).all()
     for user_id, platform_user_id in recipients:
         await outbox.add(
             session,
@@ -242,7 +247,7 @@ async def review(
                     key = f"week:{day}"
         sent = 0
         if key is not None and text is not None:
-            sent = await send(session, bot, key, text)
+            sent = await send(session, bot, key, text, await store.get(RECIPIENT_KEY))
             await session.commit()
     if state != raw:
         await store.set(STATE_KEY, state)

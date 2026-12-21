@@ -29,7 +29,7 @@ from coreman.core.db.models import (
     KnowledgeRun,
     User,
 )
-from coreman.core.kb import chats, runner
+from coreman.core.kb import chats, notify, runner
 from coreman.core.settings_store import SettingsStore
 
 _require_managers = require_roles("ai_committee", "platform_admin")
@@ -38,7 +38,15 @@ router = APIRouter(
     tags=["knowledge"],
     dependencies=[Depends(verify_csrf), Depends(_require_managers)],
 )
-SETTING_FIELDS = ("enabled", "bot_key", "schedule", "quota", "review", "sensitive_keywords")
+SETTING_FIELDS = (
+    "enabled",
+    "bot_key",
+    "schedule",
+    "quota",
+    "review",
+    "review_recipient_id",
+    "sensitive_keywords",
+)
 PURGE_MAX = 200
 
 
@@ -50,6 +58,7 @@ class SettingsIn(BaseModel):
     quota_7d: int | None = Field(None, ge=1, le=100)
     quota_5h: int | None = Field(None, ge=1, le=100)
     review: Literal["daily", "weekly", "off"] | None = None
+    review_only_me: bool | None = None
     sensitive_keywords: list[str] | None = Field(None, max_length=100)
 
 
@@ -66,6 +75,7 @@ async def _overview(
     request: Request, session: AsyncSession, store: SettingsStore
 ) -> dict[str, Any]:
     data = await runner.status(request.app.state.session_factory, store)
+    data["review_recipient_id"] = await store.get(notify.RECIPIENT_KEY)
     # 只有调度员能承接知识库。
     rows = await session.execute(
         select(Bot.bot_key, Bot.name)
@@ -116,7 +126,10 @@ async def update_settings(
     store: SettingsStore = Depends(get_store),
 ) -> dict[str, Any]:
     factory = request.app.state.session_factory
+    if body.review_only_me is not None and user.role != "platform_admin":
+        raise ApiError(403, 403, "只有平台管理员可以修改知识库通知收件人")
     before = await runner.status(factory, store)
+    before["review_recipient_id"] = await store.get(notify.RECIPIENT_KEY)
     try:
         await runner.configure(
             factory,
@@ -132,6 +145,10 @@ async def update_settings(
         )
     except runner.KnowledgeError as exc:
         raise ApiError(422, 422, str(exc)) from exc
+    if body.review_only_me is not None:
+        await store.set(
+            notify.RECIPIENT_KEY, str(user.id) if body.review_only_me else None, updated_by=user.id
+        )
     data = await _overview(request, session, store)
     await _audit(
         request,
