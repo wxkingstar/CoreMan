@@ -233,6 +233,8 @@ COLUMN_REFERENCES = {
     "coreman/runtime/gateway_feishu/transport.py": 2,  # 下划线开头的明文键
     "coreman/runtime/scheduler/reaper.py": 1,  # 任务报错：取值后 open_value
     "coreman/runtime/worker/busy_choice.py": 1,  # 明文键 platform_user_id
+    # 批准之后的那一轮排上了没有：按载荷键 work_trigger 筛；个人助理不接任务，没有封存的行
+    "coreman/runtime/worker/chat/work.py": 1,
     # 判断任务的明文载荷键 mentioned：只有群聊调度员的判断任务带，个人助理不旁听群聊
     "coreman/runtime/worker/group_observe.py": 1,
     # 停下前的确认卡：下划线开头的明文键（消息编号、目标任务）

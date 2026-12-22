@@ -160,6 +160,9 @@ async def _with_human(session: AsyncSession, row: WorkTask) -> bool:
     或 AI 员工停下等的事（逐层往下看）全在人手里。"""
     if row.assignee_bot_id is None or service.waiting_approval(row):
         return True
+    if service.holds(row):
+        # 等人批准：点了平台交回员工。
+        return True
     if row.status == "waiting" and (row.waiting_on or {}).get("kind") == "feishu_grant":
         # 等本人点授权卡、完成飞书授权：点了平台交回员工，中间不叫调度员。
         return True

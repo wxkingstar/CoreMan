@@ -120,6 +120,9 @@ def ask_out(row: WorkTask, names: dict[str, str], viewer: User | None) -> dict[s
         "why": ask.get("why") or "",
         "context": ask.get("context") or "",
         "context_full": _ask_context_full(row) if ask.get("context") else "",
+        # 点同意之前要看清的方案（见 approval），或为什么只能由人做。
+        "proposal": ask.get("proposal"),
+        "human_only": ask.get("human_only") or "",
         "merge": ask.get("merge"),
         "release": ask.get("release"),
         "options": service.options_of(row, ask),
