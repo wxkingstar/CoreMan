@@ -1237,9 +1237,9 @@ class Agent:
         self.clean_stale_worktrees(assigned)
         self.tidy_workspaces(assigned)
 
-    def parking_busy(self, directory: str) -> set[str] | None:
-        """这个员工目录要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。
-        由运行时守护进程按 config.json 实现。"""
+    def parking_busy(self) -> set[str] | None:
+        """要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。由运行时
+        守护进程实现。"""
         return None
 
     def park_worktrees(self, assigned: list[str]) -> None:
@@ -1249,10 +1249,13 @@ class Agent:
         from .workspace import marker_data
 
         for directory in assigned:
-            busy = self.parking_busy(directory)
+            busy = self.parking_busy()
             if busy is None:
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
                 continue
-            path = self.workspace(directory)
             count = freed = 0
             for repo, trees in parking.session_trees(path):
                 for tree in trees:
