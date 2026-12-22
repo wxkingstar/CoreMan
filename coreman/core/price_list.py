@@ -27,7 +27,7 @@ from decimal import Decimal
 
 from coreman.core.relay.models import backend_of
 
-VERIFIED_ON = date(2026, 12, 12)
+VERIFIED_ON = date(2026, 12, 22)
 # 初始价格的生效日取一个早于平台上线的日期：核对时的官方价格回溯适用于全部历史记录。
 _SINCE = date(2025, 1, 1)
 
@@ -68,12 +68,14 @@ BUILTIN_PRICES: tuple[BuiltinPrice, ...] = (
     _row("claude-mythos-5-1", "10", "50", "0.25", "12.50"),
     _row("claude-fable-5", "10", "50", "1", "12.50"),
     _row("claude-mythos-5", "10", "50", "1", "12.50"),
+    _row("claude-opus-5-6", "4", "20", "0.20", "5"),
     _row("claude-opus-5-5", "4", "20", "0.20", "5"),
     _row("claude-opus-5", "5", "25", "0.50", "6.25"),
     _row("claude-opus-4-8", "5", "25", "0.50", "6.25"),
     _row("claude-opus-4-7", "5", "25", "0.50", "6.25"),
     _row("claude-opus-4-6", "5", "25", "0.50", "6.25"),
     _row("claude-opus-4-5", "5", "25", "0.50", "6.25"),
+    _row("claude-sonnet-5-6", "2", "10", "0.10", "2.50"),
     _row("claude-sonnet-5-5", "2", "10", "0.10", "2.50"),
     _row("claude-sonnet-5", "2", "10", "0.20", "2.50"),
     _row("claude-sonnet-4-6", "3", "15", "0.30", "3.75"),

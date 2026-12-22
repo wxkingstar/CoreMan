@@ -1233,8 +1233,52 @@ class Agent:
             except OperationError as exc:
                 event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
+        self.park_worktrees(assigned)
         self.clean_stale_worktrees(assigned)
         self.tidy_workspaces(assigned)
+
+    def parking_busy(self) -> set[str] | None:
+        """要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。由运行时
+        守护进程实现。"""
+        return None
+
+    def park_worktrees(self, assigned: list[str]) -> None:
+        """收起闲置的会话 worktree（见 parking）。换机导出、导入正在进行时不做；锁一个 worktree 拿
+        一次，不让别的操作久等。"""
+        from . import parking
+        from .workspace import marker_data
+
+        for directory in assigned:
+            busy = self.parking_busy()
+            if busy is None:
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            count = freed = 0
+            for repo, trees in parking.session_trees(path):
+                for tree in trees:
+                    if tree.name in busy:
+                        continue
+                    if not self.lock.acquire(blocking=False):
+                        return
+                    try:
+                        if marker_data(path).get("syncing"):
+                            return
+                        size = parking.park(repo, tree)
+                    except (OperationError, OSError, ValueError) as exc:
+                        event = {"event": "worktree_parking_failed", "message": str(exc)[:200]}
+                        print(json.dumps(event, ensure_ascii=False), flush=True)
+                        continue
+                    finally:
+                        self.lock.release()
+                    if size is not None:
+                        count += 1
+                        freed += size
+            if count:
+                event = {"event": "worktrees_parked", "count": count, "freed_mb": freed // 10**6}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def tidy_workspaces(self, assigned: list[str]) -> None:
         """本实例在用的员工目录做定期清理（见 housekeeping）。会删整个临时克隆、挪走 tmp/ 里的
@@ -1768,6 +1812,9 @@ class Agent:
                 "workspace_pack": 1,
                 # 直连换机支持不压缩 tar 打包/解包与解包内联哈希校验（避免无谓 gzip 与整包重读）。
                 "workspace_pack_raw": 1,
+                # 换机中途能接着做：打包时变了的文件重取一份（refresh），直连拉取断了从断点续传，
+                # 重启后按平台的要求重新开放已打好的包（workspace-pack serve）。
+                "workspace_resume": 1,
                 # 换机读取只回 base64，不再附原文：平台可按 workspace_chunk 整块读文本文件。
                 "workspace_read_raw": 1,
                 "session_transfer": 1 if self.provider == "claude" else 0,

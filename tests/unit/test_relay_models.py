@@ -101,7 +101,8 @@ def test_fit_effort_steps_down_to_highest_supported() -> None:
 @pytest.mark.parametrize(
     ("model", "xhigh", "max_"),
     [
-        ("claude-opus-5-5", True, True),
+        ("claude-opus-5-6", True, True),
+        ("claude-sonnet-5-6", True, True),
         ("claude-opus-5", True, True),
         ("claude-sonnet-5", True, True),
         ("claude-fable-5-1", True, True),

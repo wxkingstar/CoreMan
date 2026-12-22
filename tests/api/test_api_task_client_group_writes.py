@@ -19,6 +19,7 @@ from coreman.core.db.models import (
     UserIdentity,
 )
 from tests.api.test_systems_write_confirm import (  # noqa: F401  fixture
+    REFUND,
     batch,
     draft,
     fake,
@@ -219,7 +220,34 @@ async def test_a_human_group_turn_is_not_a_group_delivery(
     assert out["error"] == "confirmation_unavailable"
 
 
+async def test_silent_only_delivery_writes_back_as_the_service_account(
+    client,
+    app,
+    db_session,
+    fake,  # noqa: F811
+) -> None:
+    """「仅静默」承接：没有群，名单里的写操作以服务账号的身份直接执行，名单外的拒绝。"""
+    _, svc, _, _, task, row = await group_turn(db_session, app)
+    route = await db_session.scalar(select(ApiClientGroupRoute))
+    route.chat_id = None
+    row.chat_id = task.session_key = service.client_session_key(row.id)
+    row.silent, row.new_session, row.allowed_writes = True, True, ["stock.createDraft"]
+    task.payload = {**task.payload, service.SILENT_KEY: True}
+    await db_session.commit()
+    (out,) = await stage(client, app, task, svc, draft("SKU-1"))
+    assert "error" not in out and posts(fake) == ["/api/stock/documents"], out
+    (refused,) = await stage(client, app, task, svc, REFUND)
+    assert "error" in refused and posts(fake) == ["/api/stock/documents"]
+    assert await db_session.scalar(select(OutboxItem)) is None
+    call = await db_session.scalar(select(SystemCall).where(SystemCall.outcome == "silent_ok"))
+    assert call is not None and call.user_id == svc.id
+    writes = (await service.view(db_session, row))["writes"]
+    assert writes[0]["status"] == "succeeded" and writes[0]["silent"] is True
+
+
+@pytest.mark.parametrize("silent_only", [False, True])
 async def test_read_only_group_has_no_writes_or_confirmations(
+    silent_only: bool,
     client,
     app,
     db_session,
@@ -228,6 +256,10 @@ async def test_read_only_group_has_no_writes_or_confirmations(
     _, svc, _, _, task, row = await group_turn(db_session, app)
     row.silent, row.allowed_writes, row.new_session = True, [], True
     task.session_key = service.client_session_key(row.id)
+    if silent_only:
+        route = await db_session.scalar(select(ApiClientGroupRoute))
+        route.chat_id = None
+        row.chat_id = task.session_key
     task.payload = {**task.payload, service.SILENT_KEY: True, service.READ_ONLY_KEY: True}
     await db_session.commit()
     (out,) = await stage(client, app, task, svc, draft("SKU-1"))

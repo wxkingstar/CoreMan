@@ -81,7 +81,7 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
             if github_hooks.deploy_env(repo, str(run.get("name") or ""), cfg.deploy) != env:
                 continue
             # 手动触发、看不出发的版本：不能说线上包含，照常发卡。
-            head = github_hooks.deployed_sha(run)
+            head = await github_hooks.released_sha(client, cfg.token, repo, env, run)
             if head and await github_hooks._contains(client, cfg.token, repo, sha, head):
                 return str(run.get("html_url") or ""), head[:12]
             return None

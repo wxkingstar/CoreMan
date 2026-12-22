@@ -21,8 +21,18 @@
 | 设置项 | 说明 |
 |---|---|
 | `GITHUB_WEBHOOK_SECRET` | webhook 的签名密钥（GitHub 上填的 Secret）。配了才开接口；不配时接口回 503，平台照旧只靠轮询。 |
-| `WORK_TASK_GITHUB_TOKEN` | 可选，但建议配。只读令牌（Pull requests、Checks、Actions、Contents 读）：查 PR 当前提交与能否合并、CI 每个 job 的结果、发布失败的步骤、某次发布是否包含这次合并。没配时 CI 结果按收到的事件算（只到 workflow 一级），冲突检查不做，发布只认合并提交本身。 |
+| `WORK_TASK_GITHUB_TOKEN` | 可选，但建议配。只读令牌（Pull requests、Checks、Actions、Contents、Deployments 读）：查 PR 当前提交与能否合并、CI 每个 job 的结果、发布失败的步骤、某次发布是否包含这次合并。没配时 CI 结果按收到的事件算（只到 workflow 一级），冲突检查不做，发布只认合并提交本身。 |
 | `GITHUB_DEPLOY_WORKFLOWS` | 可选，JSON。哪些 workflow 是发布：仓库（`owner/name`，`"*"` 为所有仓库）→ {环境名: workflow 名的通配}。仓库自己的优先于 `"*"`。例：`{"*": {"test": "deploy-test*", "prod": "release*"}, "acme/web": {"staging": "Deploy staging"}}`。发布 workflow 不算进 CI 结果。 |
+
+手动触发（`workflow_dispatch`）的发布，运行记录里的提交只是触发时的默认分支，平台不当成发布版本。
+依次从两处认实际发的提交，都认不出就保持未确认（照常通知、照常发发布卡）：
+
+1. 运行标题（`run-name`）里写的提交号；
+2. 这次运行自己写的 GitHub Deployment：`task` 是 `release`，`environment` 与上面配的环境名相同，
+   `ref` 是实际发的提交，`payload` 带 `run_id`、`run_attempt`，由 GitHub Actions 写入且状态是 `success`。
+   查它要令牌有 Deployments 读权限。
+
+认出版本只说明线上包含哪些提交，不算有人批准或验收过。
 
 处理在 scheduler 里，与任务巡检同一个循环（30 秒一轮）；接口只验签、去重、存下就回。
 

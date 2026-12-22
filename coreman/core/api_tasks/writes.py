@@ -78,6 +78,8 @@ async def confirm_origin(
     bot = await session.get(Bot, task.bot_id)
     if bot is None or bot.platform != "feishu" or not bot.enabled:
         return None
+    if groups.is_silent_only_row(row):
+        return None  # 没有群也没有私聊：确认卡无处可发。
     if groups.is_group_row(row):
         # 执行身份是配置死的服务账号，不看使用白名单；能点卡的人另按群成员和白名单核对。
         user = await session.get(User, user_id)

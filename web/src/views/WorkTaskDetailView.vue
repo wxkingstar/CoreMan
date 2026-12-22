@@ -375,7 +375,10 @@ function commentKey(e: KeyboardEvent): void {
             class="task-meta"
             data-test="work-task-meta"
           >
-            <span class="pair"><WorkTaskTerm term="assignee" /><WorkTaskActor :actor="detail.assignee" /></span>
+            <span class="pair"><WorkTaskTerm term="assignee" /><WorkTaskActor
+              :actor="detail.assignee"
+              :empty="detail.returned_to ? t('workTasks.returnedTo', { name: detail.returned_to.name }) : undefined"
+            /></span>
             <WorkTaskTerm
               v-if="detail.needs_drive"
               term="needsDrive"
@@ -732,7 +735,12 @@ function commentKey(e: KeyboardEvent): void {
                 </div>
                 <div class="info-row">
                   <dt><WorkTaskTerm term="assignee" /></dt>
-                  <dd><WorkTaskActor :actor="detail.assignee" /></dd>
+                  <dd>
+                    <WorkTaskActor
+                      :actor="detail.assignee"
+                      :empty="detail.returned_to ? t('workTasks.returnedTo', { name: detail.returned_to.name }) : undefined"
+                    />
+                  </dd>
                 </div>
                 <div class="info-row">
                   <dt><WorkTaskTerm term="requester" /></dt>

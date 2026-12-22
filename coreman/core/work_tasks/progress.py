@@ -406,6 +406,7 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             number=number if len(questions) > 1 else 0,
             allowed=allowed,
             on=root,
+            base_url=base_url,
         )
     waiting = root.waiting_on or {}
     # 在等谁：卡住了交到谁手上就点谁，没写时点代表人。卡住要人处理或指定处理人时，上面已经

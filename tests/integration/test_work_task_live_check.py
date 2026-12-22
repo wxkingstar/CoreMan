@@ -177,6 +177,46 @@ async def test_manual_release_without_a_version_does_not_count_as_live(
     assert not any("..." in c for c in calls)
 
 
+async def test_manual_release_with_a_release_record_counts_as_live(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, bob, turn, row = await _merged_already(db_session, monkeypatch)
+    calls = _github(monkeypatch, contains=True)
+    run = {
+        "id": 42,
+        "run_attempt": 1,
+        "name": "release-prod",
+        "event": "workflow_dispatch",
+        "display_title": "release-prod",
+        "conclusion": "success",
+        "head_sha": MERGED,
+        "html_url": "https://example.com/run/42",
+    }
+    record = {
+        "id": 9,
+        "sha": "d" * 40,
+        "task": "release",
+        "environment": "prod",
+        "creator": {"login": "github-actions[bot]"},
+        "payload": {"run_id": 42, "run_attempt": 1},
+    }
+
+    async def get(client, token, path):
+        if "/actions/runs" in path:
+            return {"workflow_runs": [run]}
+        return [{"state": "success"}] if "/statuses" in path else [record]
+
+    monkeypatch.setattr(github_hooks, "_get", get)
+    out = await _ask(db_session, row, lead, turn, bob, RELEASE)
+    assert out["skipped"] == "released", out
+    assert calls == ["c...d"]
+    assert row.delivery["version"] == "d" * 12
+    assert row.delivery["release_url"] == "https://example.com/run/42"
+    # 只记平台看到已上线，不补「批准发布」。
+    assert "release_approved" not in _stages(row)
+    assert "release_approved_by" not in row.delivery
+
+
 async def test_release_of_another_repo_is_not_checked(db_session, monkeypatch: pytest.MonkeyPatch):
     lead, bob, turn, row = await _merged_already(db_session, monkeypatch)
     calls = _github(monkeypatch, contains=True)

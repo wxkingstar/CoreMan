@@ -23,6 +23,7 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
+from urllib.parse import urlencode
 
 import httpx
 from sqlalchemy import Text, cast, delete, func, select
@@ -63,6 +64,9 @@ BATCH = 200
 NOTE_LIMIT = 6000
 WAKES_MAX = 10
 DEPLOYS_MAX = 20
+# 从最近这么多条发布记录里找某次运行写的那条。
+RELEASES_MAX = 30
+ACTIONS_BOT = "github-actions[bot]"
 MERGE_COMMAND = "/merge"
 
 
@@ -857,6 +861,45 @@ def deployed_sha(run: dict[str, Any]) -> str:
     return str(run.get("head_sha") or "")
 
 
+async def released_sha(
+    client: httpx.AsyncClient, token: str | None, repo: str, env: str, run: dict[str, Any]
+) -> str:
+    """同 `deployed_sha`；手动触发、标题没写提交号时，再查这次运行自己写的发布记录。
+
+    发布流水线成功后会建一条 GitHub Deployment（task=release），ref 是实际发的提交，payload 带
+    run_id、run_attempt。仓库、环境、运行和第几次重跑都对得上、由 GitHub Actions 写入、状态是成功
+    才认；查不到、对不上、有几条说法不一都返回空串（保持未确认）。环境 job 自动生成的
+    Deployment（task=deploy）的提交是触发时的默认分支，不能用。
+    """
+    sha = deployed_sha(run)
+    run_id = run.get("id")
+    if sha or not run_id or run.get("conclusion") != "success":
+        return sha
+    query = urlencode({"environment": env, "task": "release", "per_page": RELEASES_MAX})
+    rows = await _get(client, token, f"/repos/{repo}/deployments?{query}")
+    found: set[str] = set()
+    for row in rows if isinstance(rows, list) else []:
+        payload = row.get("payload")
+        if (
+            not isinstance(payload, dict)
+            or row.get("task") != "release"
+            or row.get("environment") != env
+            or _login(row.get("creator")) != ACTIONS_BOT
+            or payload.get("run_id") != run_id
+            or payload.get("run_attempt") != (run.get("run_attempt") or 1)
+        ):
+            continue
+        statuses = await _get(
+            client, token, f"/repos/{repo}/deployments/{row.get('id')}/statuses?per_page=100"
+        )
+        states = [s.get("state") for s in statuses] if isinstance(statuses, list) else []
+        # 最新的在前；之后有别的发布时 GitHub 可能把它标成 inactive，成功过就算。
+        if "success" not in states or states[0] not in ("success", "inactive"):
+            return ""
+        found.add(str(row.get("sha") or ""))
+    return found.pop() if len(found) == 1 else ""
+
+
 async def _on_workflow_run(
     session: AsyncSession,
     ev: GithubWebhookEvent,
@@ -868,14 +911,22 @@ async def _on_workflow_run(
     env = deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy)
     if ev.action != "completed" or env is None:
         return "ci" if ev.action else "ignored"
-    # 看不出发的版本时（手动触发、标题没写提交号）仍按触发时的提交找任务、照常通知，
-    # 但不记成包含这次合并（发布记录不写 sha、merge_sha），发卡前核对不会据此跳过。
-    deployed = deployed_sha({**p, "head_sha": ev.head_sha})
-    roots = [
-        r
+    candidates = [
+        (r, merged)
         for r in await _repo_roots(session, ev.repo)
         if (merged := str((r.delivery or {}).get("merge_sha") or ""))
-        and await _contains(client, cfg.token, ev.repo, merged, deployed or ev.head_sha)
+    ]
+    if not candidates:
+        return f"deploy {env}: no task"
+    # 看不出发的版本时（手动触发、标题没写提交号、也没有对得上的发布记录）仍按触发时的提交
+    # 找任务、照常通知，但不记成包含这次合并（发布记录不写 sha、merge_sha），
+    # 发卡前核对不会据此跳过。
+    run = {**p, "head_sha": ev.head_sha}
+    deployed = await released_sha(client, cfg.token, ev.repo, env, run)
+    roots = [
+        r
+        for r, merged in candidates
+        if await _contains(client, cfg.token, ev.repo, merged, deployed or ev.head_sha)
     ]
     if not roots:
         return f"deploy {env}: no task"

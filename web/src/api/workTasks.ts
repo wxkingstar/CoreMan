@@ -62,6 +62,12 @@ export interface WorkTaskAsk {
     plan?: WorkTaskReleasePlan
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
+  /** 选了还要选交给谁的选项（转给别人、改派）。 */
+  needs_assignee?: string[]
+  /** 「其他」叫什么：要不要接时是「有话要问」。 */
+  other_label?: string
+  /** 对方附的话；选「其他」写过、已经收到的话。 */
+  said?: string; noted?: string
   /** 一次问好几条：每条点一个选项、可写备注，用选项 `items` 一起提交；没有时是空数组。 */
   items?: WorkTaskAskItem[]
   /** 被问的人自己，或代表人、平台管理员代答。 */
@@ -74,7 +80,7 @@ export interface WorkTask {
   mirror: boolean
   platform: string | null; chat_id: string | null; requester_name: string
   requester: WorkTaskActor | null; principal: WorkTaskActor | null
-  assignee: WorkTaskActor | null; reviewer: WorkTaskActor | null; dispatcher: WorkTaskBot | null
+  assignee: WorkTaskActor | null; returned_to?: WorkTaskActor | null; reviewer: WorkTaskActor | null; dispatcher: WorkTaskBot | null
   review_required: boolean; priority: 'normal' | 'high' | 'urgent'; due_at: string | null
   start_mode: 'auto' | 'manual'; claimed_at: string | null; needs_drive: boolean
   /** 现在在谁手上、等什么：一句话。 */
@@ -225,7 +231,7 @@ export const workTasks = {
     code: string,
     body: {
       ask_id: string; option: string; text?: string
-      picks?: Record<string, string>; notes?: Record<string, string>
+      picks?: Record<string, string>; notes?: Record<string, string>; assignee?: AssigneeIn
     },
   ) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/answer`, body)),

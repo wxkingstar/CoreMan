@@ -378,6 +378,23 @@ MESSAGES: dict[str, dict[str, str]] = {
         "topic_late_title": "已经开始处理了",
         "topic_late_desc": "这个话题已经按独立会话在处理；要换成接着群里聊，请在群里直接问。",
         "busy_progress_quiet": "，最近 {elapsed} 没有新动作",
+        "busy_progress_step": "最近一步：{step}",
+        "busy_refresh_ahead": "你刚发的消息也排上了，前面还有 {n} 条。",
+        "quiet_title": "已经 {m} 分钟没有新进展",
+        "quiet_step": "最近一步：{step}",
+        "quiet_waiting": "你后面还有 {n} 条消息在等。",
+        "quiet_ask": "可能还在跑，也可能卡住了。要继续等吗？",
+        "quiet_opt_wait": "继续等",
+        "quiet_opt_stop": "停下",
+        "quiet_opt_stop_next": "停下，处理下一条",
+        "quiet_wait_title": "好的，继续等",
+        "quiet_wait_desc": "有结果会照常回复；{m} 分钟一直没有动静的话会自动停止。",
+        "quiet_stopped_title": "好的，已停下",
+        "quiet_stopped_desc": "已经写出的内容留在原来的回复里。",
+        "quiet_stopped_next_title": "好的，已停下",
+        "quiet_stopped_next_desc": "马上处理你后面发的消息。",
+        "quiet_late_title": "这一轮已经结束了",
+        "quiet_late_desc": "不用再选了。",
         "busy_opt_stop": "停下，先做这条",
         "busy_opt_wait": "等它做完，再做这条",
         "busy_opt_progress": "看看进度",
@@ -475,6 +492,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 运行告警",
         "alert_recovered": "CoreMan 告警恢复",
         "alert_queue": "任务持续积压，请检查 worker 容量与运行状态。",
+        "alert_queue_blocked": (
+            "对话被卡住的任务挡住：AI 员工「{bot}」的任务 {task} 已经 {minutes} 分钟没有输出，"
+            "同一对话里有 {waiting} 条消息在等它。这不是 worker 容量问题，"
+            "请查看这条任务，确认卡死后停止它。"
+        ),
+        "alert_queue_blocked_recovered": "任务 {task} 不再挡住对话。",
+        "alert_queue_held": (
+            "有任务一直轮不到处理，不是 worker 容量问题：AI 员工{bots}的工作目录没有就绪，"
+            "或同一对话前面的任务被推迟了（等额度、等重试）。任务 {tasks}。"
+        ),
+        "alert_queue_held_recovered": "一直轮不到处理的任务已经恢复。",
         "alert_outbox": "存在发送失败消息，请检查通知权限、应用可用范围与失败出站记录。",
         "alert_task_failure": "最近十分钟任务失败率超过阈值，请查看运行记录。",
         "alert_reaper": "检测到 worker 失联任务，已由看护流程收尾。",
@@ -994,6 +1022,25 @@ MESSAGES: dict[str, dict[str, str]] = {
             "グループの文脈が必要な場合はグループで直接聞いてください。"
         ),
         "busy_progress_quiet": "、直近 {elapsed} は動きがありません",
+        "busy_progress_step": "直近のステップ：{step}",
+        "busy_refresh_ahead": "いまのメッセージも順番に入りました。前に {n} 件あります。",
+        "quiet_title": "{m} 分間、新しい動きがありません",
+        "quiet_step": "直近のステップ：{step}",
+        "quiet_waiting": "このあとに {n} 件のメッセージが待っています。",
+        "quiet_ask": "まだ実行中か、止まっている可能性があります。このまま待ちますか？",
+        "quiet_opt_wait": "このまま待つ",
+        "quiet_opt_stop": "止める",
+        "quiet_opt_stop_next": "止めて次に進む",
+        "quiet_wait_title": "了解、このまま待ちます",
+        "quiet_wait_desc": (
+            "結果が出たら通常どおり返信します。{m} 分間動きがなければ自動で停止します。"
+        ),
+        "quiet_stopped_title": "停止しました",
+        "quiet_stopped_desc": "それまでの内容は元の返信に残っています。",
+        "quiet_stopped_next_title": "停止しました",
+        "quiet_stopped_next_desc": "続けて次のメッセージに対応します。",
+        "quiet_late_title": "この処理はすでに終わっています",
+        "quiet_late_desc": "選び直す必要はありません。",
         "busy_opt_stop": "止めてこちらを先に",
         "busy_opt_wait": "終わってからこちらを",
         "busy_opt_progress": "進捗を見る",
@@ -1108,6 +1155,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 運用アラート",
         "alert_recovered": "CoreMan アラート復旧",
         "alert_queue": ("タスクの滞留が続いています。worker の容量と稼働状態を確認してください。"),
+        "alert_queue_blocked": (
+            "止まっているタスクが会話をふさいでいます：AI 社員「{bot}」のタスク {task} は "
+            "{minutes} 分間出力がなく、同じ会話で {waiting} 件のメッセージが待っています。"
+            "worker の容量の問題ではありません。タスクを確認し、固まっていれば停止してください。"
+        ),
+        "alert_queue_blocked_recovered": "タスク {task} は会話をふさがなくなりました。",
+        "alert_queue_held": (
+            "処理の順番が回ってこないタスクがあります。worker の容量の問題ではありません："
+            "AI 社員{bots}の作業ディレクトリが準備できていないか、同じ会話の前のタスクが"
+            "延期されています（利用枠や再試行の待ち）。タスク {tasks}。"
+        ),
+        "alert_queue_held_recovered": "順番待ちだったタスクは復旧しました。",
         "alert_outbox": (
             "送信失敗があります。通知権限、アプリの利用範囲、送信履歴を確認してください。"
         ),

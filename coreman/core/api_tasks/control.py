@@ -85,7 +85,10 @@ async def group_states(
     stmt = (
         select(ApiClientGroupRoute, Bot.bot_key)
         .join(Bot, Bot.id == ApiClientGroupRoute.bot_id)
-        .where(ApiClientGroupRoute.client_key == client.app_key)
+        .where(
+            ApiClientGroupRoute.client_key == client.app_key,
+            ApiClientGroupRoute.chat_id.is_not(None),
+        )
     )
     if bot_key is not None:
         stmt = stmt.where(Bot.bot_key == bot_key)

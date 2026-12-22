@@ -16,10 +16,10 @@ from coreman.core.db.models import EFFORT_LEVELS, ModelCatalog, RelayServer
 from coreman.core.runtime_nodes.common import BACKENDS as BACKENDS
 from coreman.core.runtime_nodes.common import Backend as Backend
 
-# 官方文档里各模型在 high 之上还支持哪些思考档位（2026-09-19 核对；Opus 5.5、GPT-6 Sol
-# 于 2026-09-27 补，GPT-6.1 Sol 于 2026-10-04 补，Sonnet 5.5、Haiku 5.5 于 2026-10-09 补，
+# 官方文档里各模型在 high 之上还支持哪些思考档位（2026-09-19 核对；GPT-6 Sol
+# 于 2026-09-27 补，GPT-6.1 Sol 于 2026-10-04 补，Haiku 5.5 于 2026-10-09 补，
 # GPT-6.2 Sol / Astra 于 2026-11-18 补：官方页面未列档位，按上一代预填；GPT-6.3 Astra 于
-# 2026-12-12 补）。
+# 2026-12-12 补，Opus 5.6、Sonnet 5.6 于 2026-12-22 补）。
 # Claude：platform.claude.com/docs/en/build-with-claude/effort。Claude Code 的 --effort 用同一套
 #   档位，模型不支持时降到不超过它的最高档（Opus 4.6 的 xhigh 按 high 跑）；Opus 4.5 只有
 #   low/medium/high，Haiku 4.5、Sonnet 4.5 不支持 effort 参数。
@@ -36,13 +36,13 @@ EXTRA_EFFORTS: dict[str, frozenset[str]] = {
     "claude-mythos-5-1": _XHIGH_MAX,
     "claude-mythos-5": _XHIGH_MAX,
     "claude-mythos-preview": _MAX,
-    "claude-opus-5-5": _XHIGH_MAX,
+    "claude-opus-5-6": _XHIGH_MAX,
     "claude-opus-5": _XHIGH_MAX,
     "claude-opus-4-8": _XHIGH_MAX,
     "claude-opus-4-7": _XHIGH_MAX,
     "claude-opus-4-6": _MAX,
     "claude-opus-4-5": _NONE,
-    "claude-sonnet-5-5": _XHIGH_MAX,
+    "claude-sonnet-5-6": _XHIGH_MAX,
     "claude-sonnet-5": _XHIGH_MAX,
     "claude-sonnet-4-6": _MAX,
     "claude-sonnet-4-5": _NONE,

@@ -7,8 +7,9 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { workTasks, type WorkTaskAsk, type WorkTaskDetail } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
+import AssigneePicker from './AssigneePicker.vue'
 
 const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean }>()
 const emit = defineEmits<{ answered: [detail: WorkTaskDetail] }>()
@@ -24,9 +25,21 @@ const notes = ref<Record<string, string>>({})
 const options = computed(() => [
   // 逐条作答的提交按钮单独放在条目下面。
   ...props.ask.options.filter(o => o.key !== 'items'),
-  ...(props.ask.other ? [{ key: 'other', label: t('workTasks.other') }] : []),
+  ...(props.ask.other ? [{ key: 'other', label: props.ask.other_label || t('workTasks.other') }] : []),
 ])
 const needsText = computed(() => props.ask.needs_text.includes(picked.value))
+const needsAssignee = computed(() => !!props.ask.needs_assignee?.includes(picked.value))
+const assignee = ref<AssigneeIn | null>(null)
+// 飞书卡片上选不了人，点「转给别人」「改派」带着选项打开任务页：直接展开那一项。
+const preset = new URLSearchParams(window.location.search).get('answer') ?? ''
+if (!props.compact && props.ask.needs_assignee?.includes(preset) && props.ask.options.some(o => o.key === preset)) {
+  picked.value = preset
+}
+function pick(option: string): void {
+  picked.value = option
+  text.value = ''
+  assignee.value = null
+}
 
 // 任务页上展示背景全文：一行一段，行首的短标题（「这次变了什么：」）加粗，网址可点。
 // 列表里的紧凑卡仍用截断的那一行。
@@ -83,13 +96,19 @@ async function submitItems(): Promise<void> {
 }
 
 async function submit(option: string): Promise<void> {
-  if (props.ask.needs_text.includes(option) && picked.value !== option) {
-    picked.value = option
+  const asks = props.ask.needs_text.includes(option) || props.ask.needs_assignee?.includes(option)
+  if (asks && picked.value !== option) {
+    pick(option)
     return
   }
   busy.value = true
   try {
-    const detail = await workTasks.answer(props.code, { ask_id: props.ask.id, option, text: text.value.trim() })
+    const detail = await workTasks.answer(props.code, {
+      ask_id: props.ask.id,
+      option,
+      text: text.value.trim(),
+      ...(assignee.value && needsAssignee.value ? { assignee: assignee.value } : {}),
+    })
     picked.value = ''
     text.value = ''
     emit('answered', detail)
@@ -114,6 +133,20 @@ async function submit(option: string): Promise<void> {
         v-if="onBehalf"
         class="muted"
       >（{{ t('workTasks.onBehalf', { name: ask.to?.name ?? '' }) }}）</span>
+    </div>
+    <div
+      v-if="ask.said"
+      class="task-ask-said"
+      data-test="ask-said"
+    >
+      {{ ask.said }}
+    </div>
+    <div
+      v-if="ask.noted"
+      class="muted"
+      data-test="ask-noted"
+    >
+      {{ t('workTasks.askNoted', { text: ask.noted }) }}
     </div>
     <div
       v-if="ask.why"
@@ -331,25 +364,32 @@ async function submit(option: string): Promise<void> {
       v-if="picked"
       class="task-ask-text"
     >
+      <AssigneePicker
+        v-if="needsAssignee"
+        :key="picked"
+        v-model="assignee"
+        kind="human"
+        :lock-kind="picked === 'transfer'"
+      />
       <el-input
         v-model="text"
         type="textarea"
         :autosize="{ minRows: 2, maxRows: 6 }"
         maxlength="2000"
-        :placeholder="needsText ? t('workTasks.reasonRequired') : t('workTasks.addNote')"
+        :placeholder="needsText ? (picked === 'again' || picked === 'other' ? t('workTasks.textRequired') : t('workTasks.reasonRequired')) : t('workTasks.addNote')"
         data-test="ask-text"
       />
       <div class="task-ask-actions">
         <el-button
           size="small"
-          @click="picked = ''; text = ''"
+          @click="pick('')"
         >
           {{ t('common.cancel') }}
         </el-button>
         <el-button
           size="small"
           type="primary"
-          :disabled="needsText && !text.trim()"
+          :disabled="(needsText && !text.trim()) || (needsAssignee && !assignee)"
           :loading="busy"
           data-test="ask-submit"
           @click="submit(picked)"
@@ -365,6 +405,7 @@ async function submit(option: string): Promise<void> {
 .task-ask { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 6px; background: var(--el-color-primary-light-9); }
 .task-ask.compact { padding: 6px 8px; margin-top: 6px; }
 .task-ask-question { font-weight: 600; }
+.task-ask-said { font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
 .task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }

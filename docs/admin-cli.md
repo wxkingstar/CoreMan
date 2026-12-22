@@ -752,6 +752,7 @@ coreman clients rotate-secret demo-app --yes                 # 旧密钥立即�
 coreman clients silent-write-options                         # 可登记为静默执行的写操作
 coreman clients set intake --silent-write profile_admin.updateDraft   # 替换静默清单；--no-silent-write 清空
 coreman clients group-options --bot ops-bot                  # 群承接可选的群与服务账号
+coreman clients group-add growth --bot demo-bot --silent-only --service-user svc-demo   # 「仅静默」承接，不要群
 coreman clients group-add monitor --bot ops-bot --chat oc_xxx --service-user svc-ops
 coreman clients groups monitor
 coreman clients group-remove monitor <配置 id> --yes
@@ -762,7 +763,7 @@ coreman clients token-providers
 
 调用方密钥只在 `create` 和 `rotate-secret` 时打印这一次，请立即保存；不给 `--secret-file` 时随机生成。
 
-群承接：调用方为某个 AI 员工配了群承接后，驱动它时不再指定员工，任务以配置的服务账号（必须是在用的 service 账号）在群的主会话里运行，确认卡发到群里按点卡人身份执行。AI 员工要先在调用方的可驱动列表里（`--bot`）。详见 [API 驱动 AI 员工](features/api-tasks.md#群承接模式)。
+群承接：调用方为某个 AI 员工配了群承接后，驱动它时不再指定员工，任务以配置的服务账号（必须是在用的 service 账号）在群的主会话里运行，确认卡发到群里按点卡人身份执行。AI 员工要先在调用方的可驱动列表里（`--bot`）。`--silent-only` 代替 `--chat` 是「仅静默」承接：不要群，只接受 `silent: true` 的任务，飞书里什么都不发。详见 [API 驱动 AI 员工](features/api-tasks.md#群承接模式)。
 
 静默清单：业务系统代员工发起任务时可以带 `silent: true`，只有清单里的写操作能不经员工确认直接执行。只登记「写进 AI 结果槽、之后人在业务系统里复核」的接口，涉及资金、收款账户的不要登记。详见 [API 驱动 AI 员工](features/api-tasks.md#静默执行)。
 
@@ -802,6 +803,9 @@ coreman tasks start T-12                            # 叫任务上的 AI 员工�
 
 # 处理
 coreman tasks answer T-12 accept                    # 接受；拒绝要写理由：answer T-12 decline "这周排不开"
+coreman tasks answer T-12 transfer "这块归他管" --to bob  # 转给别的同事，由他答接不接；提出人会收到通知
+coreman tasks answer T-12 other "要开到什么时候？"      # 有话要问：转给提出人回复，回复后再问你接不接
+coreman tasks answer T-12 reassign --to bob          # 没人接、退回来了（提出人）：改派；again "补充说明" 再问一次、self 自己做、cancel 取消
 coreman tasks answer T-12 reject "要按渠道拆开"      # 验收退回；通过是 pass；其他是 other "说明"
 coreman tasks answer T-12-Q1 items --pick q2=b --note q2="先放这里"   # 逐条答复：没写的按推荐
 coreman tasks comment T-12 "推荐 A 场地"

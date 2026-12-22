@@ -251,6 +251,21 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         db_session, row, lead, turn, "ask_human", {**base, "pr_url": PR, "preview_url": PREVIEW}
     )
     assert no_report["error"] == "invalid_arguments" and "评审报告" in no_report["message"]
+    task_page = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            **base,
+            "pr_url": PR,
+            "preview_url": PREVIEW,
+            **REVIEW,
+            "report_url": "https://coreman.example.com/work-tasks/T-12?tab=report",
+        },
+    )
+    assert task_page["error"] == "invalid_arguments" and "任务页" in task_page["message"]
     stale = await _use(
         db_session,
         row,

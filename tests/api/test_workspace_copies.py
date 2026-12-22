@@ -67,7 +67,7 @@ class Stage:
 
 @pytest.fixture
 async def stage(client, db_session, monkeypatch, tmp_path):
-    bot, old, cipher = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, cipher = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "destination"
     src_root.mkdir()
     dst_root.mkdir()
