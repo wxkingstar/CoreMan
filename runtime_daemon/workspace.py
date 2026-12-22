@@ -2240,6 +2240,11 @@ class Workspace:
         mark = gitdir / REBUILD_MARK
         status = self.git([*args, "status", "--porcelain", "-z", "--untracked-files=normal"], main)
         holds_carry = any(root[: len(parts)] == parts for root in self.carry)
+        from . import worktree
+
+        if worktree.unrestored(tree):
+            # 换机过来还没用到、文件还没检出：标记（和存着的改动）原样接着带。
+            return {f"{rel}/{name}" for name in os.listdir(tree) if name != ".git"}
         clean = not status.strip("\0") or (saved and self.data.get("worktree_uncommitted") is True)
         if clean and not holds_carry:
             head = self.git([*args, "rev-parse", "--verify", "HEAD"], main).strip()
@@ -2248,10 +2253,9 @@ class Workspace:
             record = head
             if status.strip("\0"):
                 # 改动存成的提交记在第二行：源节点上的 restore_skipped 据此认出文件都在、不检出。
-                from .worktree import UNCOMMITTED_REF
-
                 commit = self.git(
-                    ["rev-parse", "--verify", f"{UNCOMMITTED_REF}/{tree.name}^{{commit}}"], main
+                    ["rev-parse", "--verify", f"{worktree.UNCOMMITTED_REF}/{tree.name}^{{commit}}"],
+                    main,
                 ).strip()
                 if not SHA.fullmatch(commit):
                     raise self.error("worktree 改动的提交无效")

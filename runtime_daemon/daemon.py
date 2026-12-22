@@ -747,6 +747,27 @@ class RuntimeAgent(Agent):
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
         ]
 
+    def parking_busy(self, directory: str) -> set[str] | None:
+        """config.json 的 park_worktrees 列出的员工目录才收；在跑的轮次、还在后台干活的会话、开着
+        （或一天内起过）开发环境预览的 worktree 不碰。"""
+        if self.workspace(directory).name not in (self.daemon.config.get("park_worktrees") or []):
+            return None
+        busy = {str(info.get("session_id")) for info in list(self.daemon.task_info.values())}
+        busy.update(self.daemon.live_table.ids())
+        state = self.daemon.data_dir / "dev-preview" / "state.json"
+        if state.exists():
+            try:
+                previews = json.loads(state.read_text())["previews"]
+                busy.update(
+                    Path(tree).name
+                    for tree, entry in previews.items()
+                    if entry["running"] or time.time() - entry["last_up"] < 24 * 3600
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("dev preview state unreadable, worktrees not parked")
+                return None
+        return busy
+
     def live_sessions(self) -> list[str]:
         return self.daemon.live_table.ids() if self.provider == "claude" else []
 
