@@ -18,6 +18,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
+from coreman.core.chat import liveness
 from coreman.core.db.models import Task, TaskStream
 from coreman.core.i18n.messages import msg
 
@@ -52,6 +53,8 @@ class Progress:
     thinking_md: str
     reply_text: str
     mark: str
+    # 最近一次工具动作的说明；没有就是最后动作。
+    step: str = ""
 
 
 def card_task_id(task_id: int) -> str:
@@ -351,6 +354,7 @@ def progress_text(
     thinking_md: str,
     reply_text: str,
     quiet_seconds: float = 0.0,
+    step: str = "",
     locale: str = "zh",
 ) -> str:
     """上一条的进度：用了多久、做了几步、最近写到哪句。只读实时状态，不调用模型。"""
@@ -363,6 +367,8 @@ def progress_text(
     if quiet_seconds >= QUIET_NOTICE_SECONDS:
         text += msg("busy_progress_quiet", locale, elapsed=_elapsed(quiet_seconds, locale))
     text += "。"
+    if step and quiet_seconds >= QUIET_NOTICE_SECONDS:
+        text += "\n" + msg("busy_progress_step", locale, step=step)
     lines = [line.strip() for line in reply_text.splitlines() if line.strip()]
     if lines:
         recent = lines[-1].lstrip("#>*- ").strip()
@@ -379,6 +385,7 @@ async def progress_of(
     *,
     before_task_id: int,
     min_running: float = 0.0,
+    markdown: bool = False,
     locale: str = "zh",
 ) -> str:
     """这个人排在前面的那条（优先正在跑的）现在到哪了。
@@ -392,6 +399,7 @@ async def progress_of(
         sender,
         before_task_id=before_task_id,
         min_running=min_running,
+        markdown=markdown,
         locale=locale,
     )
     return text
@@ -405,6 +413,7 @@ async def progress_view(
     *,
     before_task_id: int,
     min_running: float = 0.0,
+    markdown: bool = False,
     locale: str = "zh",
 ) -> tuple[str, str]:
     """`progress_of` 的进度说明，外加一个进展标记：步骤和写出的字都没变，标记就不变。"""
@@ -415,15 +424,20 @@ async def progress_view(
         return ("" if min_running else msg("busy_progress_done", locale)), ""
     if min_running and (view.status not in tasks.ACTIVE or view.seconds < min_running):
         return "", ""
-    text = progress_text(
+    return view_text(view, markdown=markdown, locale=locale), view.mark
+
+
+def view_text(view: Progress, *, markdown: bool = False, locale: str = "zh") -> str:
+    """`markdown`：放进飞书卡片，步骤说明里的命令要转义。"""
+    return progress_text(
         status=view.status,
         seconds=view.seconds,
         thinking_md=view.thinking_md,
         reply_text=view.reply_text,
         quiet_seconds=view.quiet_seconds,
+        step=liveness.escape_markdown(view.step) if markdown else view.step,
         locale=locale,
     )
-    return text, view.mark
 
 
 async def progress_snapshot(
@@ -458,11 +472,17 @@ async def progress_snapshot(
     since = (stream.running_since if stream else None) or ahead.started_at or ahead.claimed_at
     thinking_md = stream.thinking_md if stream else ""
     reply_text = stream.pending_text if stream else ""
+    activity = (stream.activity if stream else None) or {}
+    # 标「疑似卡住」也会写一次库：离最后动作多久按动作自己的时间算，不按写库时间。
+    moved = liveness.parse_time(activity.get("at")) or (stream.updated_at if stream else None)
     return Progress(
         status=ahead.status,
         seconds=(now - since).total_seconds() if since else 0.0,
-        quiet_seconds=(now - stream.updated_at).total_seconds() if stream else 0.0,
+        quiet_seconds=(now - moved).total_seconds() if moved else 0.0,
         thinking_md=thinking_md,
         reply_text=reply_text,
         mark=f"{ahead.id}:{ahead.status}:{len(thinking_md)}:{len(reply_text)}",
+        step=liveness.clip(
+            str(activity.get("step") or activity.get("label") or ""), liveness.SUMMARY_CHARS
+        ),
     )
