@@ -58,6 +58,7 @@ PLACEHOLDER = re.compile(r"\{(\w+)\}")
 STALE = timedelta(minutes=10)
 TOKEN_TTL = 300
 WORDS = {"merge": "合并", "release": "发布"}
+APPROVED = {"merge": "merge_approved", "release": "release_approved"}
 # 发布服务对没接入的仓库的固定答复里的这句：这类仓库由研发本人用个人 token 做。
 PERSONAL_TOKEN = "由研发本人用自己的 GitHub 个人 token"
 
@@ -272,7 +273,7 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
     if not config().tool(action):
         return None
     if root.goal_kind == "development":
-        stage = "merge_approved" if action == "merge" else "release_approved"
+        stage = APPROVED[action]
         merge = ask.get("merge") or {}
         if action == "merge":
             head = str(merge.get("head") or "")
@@ -309,7 +310,10 @@ def manual_note(ask: dict[str, Any], option: str) -> str:
     if action is None:
         return ""
     word = WORDS[action]
-    return f"（平台没配{word}，请记批准这一步后派做这个 PR 的 AI 员工以他的身份{word}）"
+    return (
+        f"（平台没配{word}：先用 record_stage 记 {APPROVED[action]}（approver_id 填他），"
+        f"再派做这个 PR 的 AI 员工以他的身份{word}（on_behalf_of 填他））"
+    )
 
 
 def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any]) -> str:

@@ -1712,6 +1712,8 @@ class Daemon:
             cap["workspace_env_v1"] = self.env_sync()
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
+            # 搭建约定由 `coreman-dev guide` 打印，提示词里不用再写全。
+            cap["dev_preview_guide_v1"] = cap["dev_preview_v1"]
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。
             try:
                 cap[SANDBOX_CAPABILITY] = self.assistant.capability(provider) is True

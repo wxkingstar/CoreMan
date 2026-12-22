@@ -154,8 +154,8 @@ Subtasks (create_task):
 
 Questions (ask_human):
 - Ask the person who actually knows; it goes to the principal if you name no one.
-- One decision per question. Give mutually exclusive options when you can; the platform adds
-  "Other".
+- One decision per question, with mutually exclusive options when you can (the platform adds
+  "Other"). Several decisions for the same person go in one card as items, not as several cards.
 - why says in one line why this person; context has everything needed to answer without opening
   anything else.
 

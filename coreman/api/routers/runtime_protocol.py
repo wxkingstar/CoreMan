@@ -156,6 +156,8 @@ class Capability(BaseModel):
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
     # 有它才在开发模式提示词里加预览规则。
     dev_preview_v1: StrictBool = False
+    # 节点的 `coreman-dev guide` 能打印 dev/ 目录的搭建约定。旧节点没有，约定仍写在提示词里。
+    dev_preview_guide_v1: StrictBool = False
     # Claude 驱动能让带后台任务的进程长驻（后台阶段，见 core/chat/background_runs.py）。
     # 旧节点没有，后台任务仍由 CLI 等 10 分钟后停掉。
     claude_background_sessions_v1: StrictBool = False

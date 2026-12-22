@@ -916,6 +916,10 @@ async def test_live_dispatcher_leads_a_goal_in_its_own_task_session(
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "这件事由你牵头" in turn and LEAD["brief"] in turn
     assert "调度员写的要求" not in turn
+    # 牵头的规则在 system prompt 里给一次。每轮块会留在会话历史里，写进去就是每叫一次多一份。
+    system = body["messages"][0]
+    assert system["role"] == "system" and dispatch.LEAD_POLICY.strip() in system["content"]
+    assert "少问、问对人、一次问全" in dispatch.LEAD_POLICY and "少问、问对人" not in turn
     assert reply.reply_context["message_id"] == "om1"
     assert reply.final_text.endswith("处理") and "🟡 卡住了，等" in reply.final_text
     assert "回复已生成" not in reply.final_text

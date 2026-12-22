@@ -544,8 +544,9 @@ class CronRunHandler:
                         memory_dir=await memory.prompt_dir(
                             session, relay, backend, bot.working_dir
                         ),
-                        dev_preview=bot.dev_mode
-                        and await dev_preview.supported(session, relay, backend),
+                        dev_preview=await dev_preview.rule(session, relay, backend)
+                        if bot.dev_mode
+                        else "",
                     ),
                 )
                 # 与对话同一口径：调用模型之前先写进行中的记录，与执行记录的私密标记同一事务。

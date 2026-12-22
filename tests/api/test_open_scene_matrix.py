@@ -110,6 +110,7 @@ pytestmark = pytest.mark.usefixtures("assistant_master")
 #   task_private     任务会话：代表人叫开工，回复发在他的私聊
 #   task_group       任务会话：调度员在任务群里交来的一轮
 #   task_silent      任务会话：不出声的一轮（子任务）
+#   lead             任务会话：调度员牵头的一件事，在群里叫它接着做
 #   discussion       任务群里的讨论汇总：不以任何人的身份做事
 #   live_join        会话正在后台阶段，本人接着说话，写进那个进程
 #   api_task         业务系统代员工发起，结果发在他的私聊
@@ -145,7 +146,8 @@ dispatcher_at   Y   Y   Y   Y   Y   Y    -   -   Y   Y   -   Y   Y   Y    Y   - 
 task_private    Y   Y   Y   Y   Y   Y    -   -   -   -   Y   Y   Y   Y    Y   -   Y   -   -    Y
 task_group      Y   Y   Y   Y   Y   Y    -   -   -   Y   -   Y   Y   Y    Y   -   Y   -   -    Y
 task_silent     Y   Y   Y   Y   Y   Y    -   -   -   -   Y   Y   Y   Y    Y   -   Y   -   -    -
-discussion      -   -   -   -   -   -    -   -   -   -   -   -   -   -    Y   -   Y   -   -    Y
+lead            Y   Y   Y   Y   Y   Y    -   -   -   Y   -   Y   Y   Y    Y   -   Y   -   Y    Y
+discussion      -   -   -   -   -   -    -   -   -   -   -   -   -   -    Y   -   Y   -   Y    Y
 live_join       Y   -   -   -   Y   -    -   -   -   -   -   -   -   -    -   -   -   -   -    Y
 api_task        Y   Y   Y   Y   Y   Y    -   -   -   -   -   Y   Y   Y    Y   Y   -   -   -    Y
 api_silent      Y   Y   Y   Y   Y   -    -   -   -   -   -   -   Y   -    -   -   -   -   -    -
@@ -575,10 +577,28 @@ async def task_silent(w: World) -> tuple[ChatTaskHandler, Task]:
     return await work_turn(w, row)
 
 
+async def led(w: World) -> tuple[WorkTask, User, Task]:
+    """调度员牵头的一件事：执行人就是调度员自己。"""
+    bot, user, said = await employee(w, "group")
+    bot.group_role = "dispatcher"
+    row = await work_item(w, bot, user)
+    row.dispatcher_bot_id = bot.id
+    await w.session.commit()
+    return row, user, said
+
+
+@scene
+async def lead(w: World) -> tuple[ChatTaskHandler, Task]:
+    row, _, said = await led(w)
+    await group_dispatch.hand_off(
+        w.session, row, event_id=said.inbound_event_id, requester_pid="human"
+    )
+    return await work_turn(w, row)
+
+
 @scene
 async def discussion(w: World) -> tuple[ChatTaskHandler, Task]:
-    bot, user, said = await employee(w, "group")
-    row = await work_item(w, bot, user)
+    row, user, said = await led(w)
     await group_dispatch.hand_off(
         w.session,
         row,
@@ -988,6 +1008,12 @@ async def test_open_mounts_what_the_table_says(world, name):
     assert mounted == table[name], (
         f"{name}：多挂了 {sorted(mounted - table[name])}，少挂了 {sorted(table[name] - mounted)}"
     )
+    # 两段只有文字的规则。牵头一件事的规则只给调度员牵头的任务会话；对话里的说法（派不派得了任务、
+    # 产出怎么写成飞书文档）和做任务的规则对不上，只给任务会话之外的回合（个人助理不接任务，另有
+    # 自己的说法）。
+    assert (group_dispatch.LEAD_POLICY in turn.system) is (name in {"lead", "discussion"})
+    in_conversation = "task" in mounted and "work" not in mounted and name != "asst_owner_dm"
+    assert (work_task_tools.CHAT_POLICY in turn.system) is in_conversation
 
 
 @pytest.mark.parametrize("build", [asst_visitor, asst_stranger])

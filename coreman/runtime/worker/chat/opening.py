@@ -1026,6 +1026,8 @@ class OpenStage(ChatStageBase):
                     extra += work_task_tools.ASSISTANT_POLICY
                 else:
                     extra += work_task_tools.POLICY
+                    if not in_work:
+                        extra += work_task_tools.CHAT_POLICY
                 from coreman.core.work_tasks import group_create
 
                 if private_tasks:
@@ -1038,6 +1040,10 @@ class OpenStage(ChatStageBase):
                     extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
+            if in_work and await work.leads(session, intake):
+                from coreman.core.chat.dispatch import LEAD_POLICY
+
+                extra += LEAD_POLICY
             from coreman.runtime.worker.chat import credentials
 
             if unattended or discussion:
@@ -1134,7 +1140,7 @@ class OpenStage(ChatStageBase):
             access.prompt,
             extra,
             memory_dir=await memory.prompt_dir(session, relay, backend, bot.working_dir),
-            dev_preview=bot.dev_mode and await dev_preview.supported(session, relay, backend),
+            dev_preview=await dev_preview.rule(session, relay, backend) if bot.dev_mode else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
         )
         turn_context = build_turn_context(
@@ -1531,7 +1537,7 @@ class OpenStage(ChatStageBase):
         systems_prompt: str = "",
         extra: str = "",
         memory_dir: str = "",
-        dev_preview: bool = False,
+        dev_preview: str = "",
         background_tasks: bool = False,
     ) -> str:
         """本轮的 system prompt（稳定段）。续跑时也使用当前配置与系统授权；身份在本轮块里。"""
