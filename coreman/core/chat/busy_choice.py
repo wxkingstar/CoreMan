@@ -267,6 +267,15 @@ def _steps(thinking_md: str) -> int:
     return len(_STEP.findall(thinking_md))
 
 
+def _clip_tool(name: str) -> str:
+    """截到 `_TOOL_CHARS`；正好断在括号里时，整个括号（多半是预计时长）都不要。"""
+    text = _clip(name, _TOOL_CHARS)
+    start = text.rfind("（")
+    if text != name and start > 0 and "）" not in text[start:]:
+        return text[:start] + "…"
+    return text
+
+
 def _recent_tools(thinking_md: str) -> str:
     """最近几步用的工具，连着重复的合成一项：`Bash ×3 → Read → Edit`。
 
@@ -283,7 +292,7 @@ def _recent_tools(thinking_md: str) -> str:
         else:
             runs.append([name, 1])
     return " → ".join(
-        _clip(name, _TOOL_CHARS) + (f" ×{count}" if count > 1 else "")
+        _clip_tool(name) + (f" ×{count}" if count > 1 else "")
         for name, count in runs[-_RECENT_TOOLS:]
     )
 

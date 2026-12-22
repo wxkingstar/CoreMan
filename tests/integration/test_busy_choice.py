@@ -420,6 +420,20 @@ def test_progress_card_names_unknown_tools_and_counts_only_real_steps() -> None:
     assert msg("busy_progress_steps", steps=6) in text
 
 
+@pytest.mark.parametrize(
+    ("summary", "shown"),
+    [
+        ("回归结果", "回归结果（通常 1–30 分钟）"),
+        ("等" * 20, "等" * 20 + "…"),
+        ("等" * 40, "等" * 29 + "…"),
+        ("（" + "等" * 40, "（" + "等" * 28 + "…"),
+    ],
+)
+def test_a_long_step_is_not_cut_inside_brackets(summary: str, shown: str) -> None:
+    line = liveness.tool_activity("Monitor", summary, "", datetime.now(UTC))[1]
+    assert busy_choice._recent_tools(f"🔧 {line}") == shown
+
+
 def test_progress_of_a_message_still_waiting_in_line() -> None:
     text = busy_choice.progress_text(status="queued", seconds=0, thinking_md="", reply_text="")
     assert text == msg("busy_progress_queued")
