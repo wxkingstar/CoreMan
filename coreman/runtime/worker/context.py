@@ -100,6 +100,8 @@ class TaskContext:
     dispatch_present: dict[tuple[str, uuid.UUID | None], tuple[list[Any], list[str]]] = field(
         default_factory=dict
     )
+    # 被 @ 时从飞书补拉的群聊记录（见 `core/chat/group_history`）；None = 没补，用平台自己存的。
+    group_history: list[Any] | None = None
     # init=False：由 __post_init__ 绑好任务字段再交出去，调用方不该也不能自己传。
     log: structlog.stdlib.BoundLogger = field(init=False, repr=False, compare=False)
 
