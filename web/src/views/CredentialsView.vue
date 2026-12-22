@@ -68,7 +68,7 @@ async function rotateKey() {
   try { await ElMessageBox.confirm(t('infra.rotateKeyWarning')); busy.value = true; await credentials.rotateKey(); await load() }
   catch (e) { fail(e) } finally { busy.value = false }
 }
-// 群承接：配了之后调用方驱动这个 AI 员工时以服务账号在群里跑，不再指定员工。
+// 服务账号承接：配了群，调用方驱动这个 AI 员工时以服务账号在群里跑，不再指定员工；「仅静默」不要群。
 const groupClient = ref<ApiClient | null>(null)
 const groupRows = ref<ApiClientGroupRoute[]>([])
 const groupOptions = ref<GroupRouteOptions>({ bot_chats: [], alert_sources: [], service_users: [] })
@@ -77,7 +77,7 @@ const extraAlertChats = computed(() => {
   const known = new Set(groupOptions.value.bot_chats.map((c) => c.chat_id))
   return [...new Set(groupOptions.value.alert_sources.map((s) => s.chat_id))].filter((c) => !known.has(c))
 })
-const groupForm = reactive({ bot_id: '', chat_id: '', service_user_id: '' })
+const groupForm = reactive({ bot_id: '', silent_only: false, chat_id: '', service_user_id: '' })
 const groupBusy = ref(false)
 async function loadBotOptions() {
   if (botOptions.value.length) return
@@ -86,7 +86,7 @@ async function loadBotOptions() {
 }
 async function openGroups(row: ApiClient) {
   groupClient.value = row
-  Object.assign(groupForm, { bot_id: row.bot_ids[0] ?? '', chat_id: '', service_user_id: '' })
+  Object.assign(groupForm, { bot_id: row.bot_ids[0] ?? '', silent_only: false, chat_id: '', service_user_id: '' })
   try {
     await loadBotOptions()
     groupRows.value = await credentials.groupRoutes(row.app_key)
@@ -110,7 +110,7 @@ async function addGroup() {
   if (!client || groupBusy.value) return
   groupBusy.value = true
   try {
-    const row = await credentials.addGroupRoute(client.app_key, { bot_id: groupForm.bot_id, chat_id: groupForm.chat_id.trim(), service_user_id: groupForm.service_user_id })
+    const row = await credentials.addGroupRoute(client.app_key, { bot_id: groupForm.bot_id, chat_id: groupForm.silent_only ? null : groupForm.chat_id.trim(), service_user_id: groupForm.service_user_id })
     const chatName = row.chat_name ?? groupOptions.value.bot_chats.find((c) => c.chat_id === row.chat_id)?.name ?? null
     groupRows.value = [...groupRows.value, { ...row, chat_name: chatName }]
     groupForm.chat_id = ''
@@ -448,7 +448,7 @@ onMounted(load)
               </div>
             </template>
             <template v-else>
-              {{ row.chat_id }}
+              {{ row.chat_id ?? t('infra.groupRouteSilentOnly') }}
             </template>
           </template>
         </el-table-column>
@@ -499,7 +499,29 @@ onMounted(load)
             />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('infra.groupRouteChat')">
+        <el-form-item :label="t('infra.groupRouteMode')">
+          <el-radio-group
+            v-model="groupForm.silent_only"
+            data-test="group-mode"
+          >
+            <el-radio :value="false">
+              {{ t('infra.groupRouteInGroup') }}
+            </el-radio>
+            <el-radio :value="true">
+              {{ t('infra.groupRouteSilentOnly') }}
+            </el-radio>
+          </el-radio-group>
+        </el-form-item>
+        <p
+          v-if="groupForm.silent_only"
+          class="field-hint"
+        >
+          {{ t('infra.groupRouteSilentHint') }}
+        </p>
+        <el-form-item
+          v-if="!groupForm.silent_only"
+          :label="t('infra.groupRouteChat')"
+        >
           <el-select
             v-model="groupForm.chat_id"
             filterable
@@ -555,7 +577,7 @@ onMounted(load)
         <el-button
           type="primary"
           :loading="groupBusy"
-          :disabled="!groupForm.bot_id || !groupForm.chat_id.trim() || !groupForm.service_user_id"
+          :disabled="!groupForm.bot_id || (!groupForm.silent_only && !groupForm.chat_id.trim()) || !groupForm.service_user_id"
           data-test="group-add"
           @click="addGroup"
         >

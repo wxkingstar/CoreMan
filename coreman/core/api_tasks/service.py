@@ -365,7 +365,10 @@ async def start_turn(
     """任务行已写入：写合成入站事件、在承接会话里发触发消息（`trigger` 为 None 时不发）、
     入队 chat 任务。"""
     target, chat_id, prompt = row.target, row.chat_id, row.prompt
-    chat_type = "single" if target == "p2p" else "group"
+    from coreman.core.api_tasks import groups
+
+    # 「仅静默」承接没有群：和私聊模式的静默任务一样按单聊的独立会话跑。
+    chat_type = "single" if target == "p2p" or groups.is_silent_only_row(row) else "group"
     message = InboundMessage(
         platform="feishu",
         bot_id=bot.id,
@@ -557,7 +560,7 @@ def fingerprint_of(row: ApiTask) -> tuple[Any, ...]:
         row.reply_to_message_id,
         bool(row.new_session),
         row.requested_model,
-        row.chat_id if row.target == "chat" else None,
+        row.chat_id if row.target == "chat" and row.chat_id != client_session_key(row.id) else None,
     )
 
 
@@ -630,7 +633,8 @@ async def create_for_client(
     allowed = normalize_writes(allowed_writes)
     target_bot = await bot_by_key(session, bot_key)
     routes = await groups.routes_for(session, client.app_key, target_bot.id)
-    if routes:
+    # 只配了「仅静默」承接时，带 user 的请求照旧是代员工发起；配了群就不能再指定员工。
+    if routes and (subject is None or any(route.chat_id is not None for route in routes)):
         return await groups.create(
             session,
             client=client,
@@ -851,7 +855,9 @@ async def view(session: AsyncSession, row: ApiTask) -> dict[str, Any]:
 
         identity: dict[str, Any] = (
             # 群承接模式：没有员工，回报在哪个群里承接。
-            {
+            {"conversation": {"target": "none", "new_session": True}}
+            if groups.is_silent_only_row(row)
+            else {
                 "conversation": {
                     "target": "chat",
                     "chat_id": row.chat_id,
