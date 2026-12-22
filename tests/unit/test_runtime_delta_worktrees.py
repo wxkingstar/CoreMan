@@ -254,6 +254,33 @@ def test_changed_worktree_travels_as_git_only_and_its_changes_are_restored_on_fi
     assert git(one, "for-each-ref", worktree.UNCOMMITTED_REF) == ""
 
 
+@pytest.mark.parametrize("changed", [True, False])
+def test_switching_again_before_first_use_keeps_the_session_intact(agent, changed):
+    """换过来还没用到（工作树里只有 .git）又换一次：不当成「文件全删了」，存着的改动原样接着带。"""
+    if changed:
+        one, _ = changed_session(agent)
+    else:
+        one = dev_repo(agent)
+        worktree.ensure(one, "s1")
+    call(agent, "init", "two")
+    sync(agent, "one", "two", worktree_uncommitted=True)
+    two = agent.root / "two"
+    refs = git(two, "for-each-ref", worktree.UNCOMMITTED_REF)
+    assert bool(refs) is changed
+    call(agent, "init", "three")
+    sync(agent, "two", "three", final=False, tolerant=True, worktree_uncommitted=True)
+    sync(agent, "two", "three", worktree_uncommitted=True)
+    for place in (two, agent.root / "three"):
+        assert git(place, "for-each-ref", worktree.UNCOMMITTED_REF) == refs
+        tree = place / WORKTREES_DIR / "s1"
+        assert sorted(p.name for p in tree.iterdir()) == [".git"]
+        assert worktree.ensure(place, "s1") == tree
+        if changed:
+            assert_restored(tree)
+        else:
+            assert (tree / "app.py").exists() and git(tree, "status", "--porcelain") == ""
+
+
 def test_source_keeps_a_deletion_only_change_after_the_switch(agent):
     one = dev_repo(agent)
     tree = worktree.ensure(one, "s1")

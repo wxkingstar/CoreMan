@@ -37,7 +37,8 @@ HOLD_SECONDS = 2 * 60 * 60
 # 这么久没有新动作才提示，工具跑一两分钟不吐字是常态。
 QUIET_NOTICE_SECONDS = 120
 _TASK_ID = re.compile(r"busy@([1-9][0-9]{0,18})")
-_TOOL_LINE = re.compile(r"^🔧 \*\*(.+)\*\*$", re.MULTILINE)
+# 行的写法见 `liveness.tool_activity`：`**运行命令**：说明`，没有说明的只有工具名。
+_TOOL_LINE = re.compile(r"^🔧 \*\*(.+?)\*\*(?=：|$)", re.MULTILINE)
 # 进度卡上最多列这么多步、这么多行正文。
 _RECENT_TOOLS = 4
 _RECENT_LINES = 3
