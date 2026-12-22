@@ -30,7 +30,7 @@ def _bot_body(**over: object) -> dict[str, object]:
         "name": "销售助手",
         "description": "卖货",
         "relay_server_id": None,
-        "model": "claude-sonnet-5-5",
+        "model": "claude-sonnet-5-6",
         "working_dir": "/data/skills/sales_bot",
         "system_prompt": "你是销售",
         "verbosity_level": 2,

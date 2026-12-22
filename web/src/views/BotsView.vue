@@ -65,7 +65,7 @@ const modelOptions = computed(() => [...new Set(catalogRows.value.filter((r) => 
 const relayById = computed(() => new Map(relayList.value.map((r) => [r.id, r])))
 const catalogByModel = computed(() => new Map(catalogRows.value.map((r) => [r.model, r])))
 
-/** 目录里有展示名就用展示名（如 Claude Opus 5.5），原始模型 ID 放到悬停提示。 */
+/** 目录里有展示名就用展示名（如 Claude Opus 5.6），原始模型 ID 放到悬停提示。 */
 function modelLabel(model: string): string {
   return catalogByModel.value.get(model)?.display_name || model
 }
