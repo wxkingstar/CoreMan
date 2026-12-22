@@ -20,6 +20,9 @@ const groups = [
     { silent: false, newSession: true, scene: 'notify' },
     { silent: true, newSession: true, scene: 'audit' },
   ] },
+  { chat: 'none', identity: 'service', modes: [
+    { silent: true, newSession: null, scene: 'writeback' },
+  ] },
 ]
 </script>
 
@@ -111,7 +114,7 @@ const groups = [
               <td class="scene">
                 {{ t('apiModes.' + mode.scene) }}
                 <span
-                  v-if="i === 0"
+                  v-if="!mode.silent && !mode.newSession"
                   class="default"
                 >{{ t('apiModes.default') }}</span>
               </td>
