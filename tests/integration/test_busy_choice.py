@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
-from coreman.core.chat import busy_choice
+from coreman.core.chat import busy_choice, liveness
 from coreman.core.db.models import Bot, OutboxItem, Task, TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.wecom.messages import InboundMessage
@@ -362,6 +362,28 @@ def test_feishu_progress_card_shows_steps_and_recent_lines() -> None:
     assert msg("busy_ask") not in "".join(texts)
     assert msg("busy_progress_dropped") in texts[-1]
     assert all(e["tag"] in ("markdown", "hr") for e in card["body"]["elements"])
+
+
+def test_progress_card_shows_steps_written_with_a_description() -> None:
+    now = datetime.now(UTC)
+    calls = [
+        ("Bash", "查订单表", "mysql"),
+        ("Bash", "", "echo '**加粗**：x'"),
+        ("Read", "", ""),
+        ("Bash", "", "gh run watch 1"),
+    ]
+    lines = ["🔧 " + liveness.tool_activity(*call, now)[1] for call in calls]
+    view = busy_choice.Progress(
+        status="running",
+        seconds=60,
+        quiet_seconds=0,
+        thinking_md="\n".join(lines),
+        reply_text="",
+        mark="m",
+    )
+    card = busy_choice.progress_card("feishu", 7, view)
+    texts = [e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown"]
+    assert texts[1] == f"**{msg('busy_progress_tools')}**\n运行命令 ×2 → Read → 运行命令"
 
 
 def test_progress_of_a_message_still_waiting_in_line() -> None:
