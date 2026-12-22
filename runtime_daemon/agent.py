@@ -1725,6 +1725,10 @@ class Agent:
         urls = re.findall(r"https://[^\s]+", output)
         return {"success": True, "message": "PR 已创建", "url": urls[-1] if urls else None}
 
+    def probe_model_known(self) -> bool:
+        """非 Claude 的定时检查要等知道用哪个模型才做；守护进程里要等第一次心跳。"""
+        return True
+
     def start_schedules(self) -> None:
         def loop():
             # 从负无穷起算：monotonic 是开机时长，刚开机的主机也要在启动后立即跑第一轮。
@@ -1775,7 +1779,7 @@ class Agent:
                         self.check_claude,
                     )
                     last_claude = now
-                elif self.provider != "claude":
+                elif self.provider != "claude" and self.probe_model_known():
                     local = time.localtime()
                     slot = time.strftime("%Y-%m-%d-%H", local)
                     if (
