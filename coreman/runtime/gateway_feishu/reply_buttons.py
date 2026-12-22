@@ -24,7 +24,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
-from coreman.core.chat import busy_choice, interactions, stream_stop
+from coreman.core.chat import busy_choice, interactions, quiet_notice, stream_stop
 from coreman.core.chat.card_replies import REPLY_BUTTON, clicked
 from coreman.core.chat.reachability import private_chat_of
 from coreman.core.db.models import (
@@ -70,6 +70,9 @@ Outcome = Literal[
     "busy_drop",
     "busy_bg_wait",
     "busy_bg_stop",
+    # 很久没有新进展的提醒卡。
+    "quiet_wait",
+    "quiet_stop",
     # 个人助理的开通卡片（没有助理记录时，由 AssistantInbound.on_unprovisioned 处理）。
     "provision_started",
     "provision_expired",
@@ -131,6 +134,9 @@ _BUSY_KEYS = frozenset(
 )
 
 
+_QUIET_KEYS = frozenset({quiet_notice.WAIT, quiet_notice.STOP})
+
+
 async def settle(
     session: AsyncSession,
     bot_id: uuid.UUID,
@@ -166,13 +172,17 @@ def is_reply_click(message: InboundMessage) -> bool:
 
 def _busy_click(message: InboundMessage) -> Outcome | None:
     action = message.card_action or {}
-    if (
-        message.kind != "card_action"
-        or busy_choice.parse_card_task_id(str(action.get("task_id") or "")) is None
-    ):
+    if message.kind != "card_action":
+        return None
+    task_id = str(action.get("task_id") or "")
+    if busy_choice.parse_card_task_id(task_id) is not None:
+        keys = _BUSY_KEYS
+    elif quiet_notice.parse_card_task_id(task_id) is not None:
+        keys = _QUIET_KEYS
+    else:
         return None
     key = action.get("event_key")
-    return cast("Outcome", key) if key in _BUSY_KEYS else None
+    return cast("Outcome", key) if key in keys else None
 
 
 # 卡片回调 value 里的 event_key。网关不引入这些卡片所在的模块（有的在 worker 里），
@@ -317,8 +327,10 @@ async def _initiator_clicked(
     return event.sender_platform_user_id == message.sender.platform_user_id
 
 
-# 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，提问卡和限流切换卡认那一轮的提问人。
-_REQUESTER_ONLY = _BUSY_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
+# 只认本人点的卡：「上一条还在处理」卡认发那条排队消息的人，其余认那一轮的提问人。
+_REQUESTER_ONLY = (
+    _BUSY_KEYS | _QUIET_KEYS | {"choice_submit", "choice_other", "switch_runtime", "switch_wait"}
+)
 
 
 async def _requester_click(
@@ -331,7 +343,7 @@ async def _requester_click(
     """
     task_id = str((message.card_action or {}).get("task_id") or "")
     clicker = message.sender.platform_user_id
-    target_id = busy_choice.parse_card_task_id(task_id)
+    target_id = busy_choice.parse_card_task_id(task_id) or quiet_notice.parse_card_task_id(task_id)
     if target_id is not None:
         target = await session.get(Task, target_id)
         if target is None or target.bot_id != bot_id:
