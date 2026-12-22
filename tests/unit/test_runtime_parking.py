@@ -20,6 +20,8 @@ DAY = 24 * 3600
 def tree(tmp_path):
     repo = tmp_path / "bot"
     git(tmp_path, "init", "-q", "-b", "main", str(repo))
+    # 提交后 Git 会在后台跑自动维护，在 .git/objects 里建锁文件：和「什么都没动」的比对撞上。
+    git(repo, "config", "maintenance.auto", "false")
     (repo / ".gitignore").write_text("node_modules/\ndata/\nlocal.db\n")
     (repo / "app.py").write_text("print(1)\n" * 2000)
     git(repo, "add", ".")
