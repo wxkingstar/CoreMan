@@ -120,7 +120,8 @@ DESCRIPTIONS = {
         "结果发到你和代表人的私聊里。返回每个编号是否开工成功及原因。"
     ),
     "search_tasks": (
-        "按关键词找你做过或发起过的任务（标题、一句话、记要），返回编号、状态和记要摘要；"
+        "按关键词找你做过、发起过或在你的私聊里建的任务（标题、一句话、记要），"
+        "返回编号、状态和记要摘要；"
         "要细节再用 get_task。"
     ),
     "get_task": (
@@ -421,7 +422,12 @@ async def search_tasks(session: AsyncSession, bot: Bot, args: dict[str, Any]) ->
     rows = await session.scalars(
         select(WorkTask)
         .where(
-            or_(WorkTask.assignee_bot_id == bot.id, WorkTask.requester_bot_id == bot.id),
+            or_(
+                WorkTask.assignee_bot_id == bot.id,
+                WorkTask.requester_bot_id == bot.id,
+                # 在它的私聊里建的：发起人是私聊里的人，接手的常是别的员工。
+                WorkTask.origin_bot_id == bot.id,
+            ),
             or_(
                 WorkTask.title.ilike(like),
                 WorkTask.summary.ilike(like),
