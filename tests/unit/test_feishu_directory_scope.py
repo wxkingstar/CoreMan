@@ -35,8 +35,10 @@ async def test_individual_scope_never_reads_root_department(monkeypatch):
 async def test_incomplete_or_unsupported_scope_fails_closed(monkeypatch, data):
     client = FeishuClient("test", "synthetic")
 
-    async def call(*args, **kwargs):
-        return {"data": data}
+    async def call(method, path, **kwargs):
+        if path.endswith("/scopes"):
+            return {"data": data}
+        raise FeishuError(99991672)
 
     monkeypatch.setattr(client, "call", call)
     try:
@@ -108,5 +110,202 @@ async def test_fetch_single_user_fails_closed(monkeypatch, user_id, returned):
     try:
         with pytest.raises(FeishuError):
             await fetch_feishu_user(client, user_id)
+    finally:
+        await client.aclose()
+
+
+async def test_pages_reads_configured_items_key(monkeypatch):
+    client = FeishuClient("test", "synthetic")
+
+    async def call(method, path, **kwargs):
+        return {"data": {"memberlist": [{"member_id": "u1"}], "has_more": False}}
+
+    monkeypatch.setattr(client, "call", call)
+    try:
+        rows = await client.pages(
+            "/open-apis/contact/v3/group/g1/member/simplelist", {}, items_key="memberlist"
+        )
+        assert rows == [{"member_id": "u1"}]
+    finally:
+        await client.aclose()
+
+
+async def test_full_directory_scope_with_groups_ignores_group_ids(monkeypatch):
+    client = FeishuClient("test", "synthetic")
+    calls = []
+
+    async def call(method, path, **kwargs):
+        calls.append(path)
+        if path.endswith("/scopes"):
+            return {
+                "data": {
+                    "department_ids": ["d1"],
+                    "user_ids": ["u9"],
+                    "group_ids": ["g1"],
+                    "has_more": False,
+                }
+            }
+        assert path in {
+            "/open-apis/contact/v3/departments/0/children",
+            "/open-apis/contact/v3/users/find_by_department",
+        }
+        return {"data": {}}
+
+    async def pages(path, params, *, items_key="items"):
+        assert "simplelist" not in path
+        if path.endswith("/children"):
+            assert "/departments/0/" in path
+            assert params["fetch_child"] == "true"
+            return [{"department_id": "d1", "name": "Team", "parent_department_id": "0"}]
+        assert path.endswith("/users/find_by_department")
+        assert params["department_id"] in {"0", "d1"}
+        return [{"user_id": "u1", "name": "Tester", "department_ids": ["d1"]}]
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "pages", pages)
+    try:
+        directory = await fetch_feishu_directory(client)
+        assert [d.platform_dept_id for d in directory.departments] == ["d1"]
+        assert [u.platform_user_id for u in directory.users] == ["u1"]
+        assert not any("simplelist" in path for path in calls)
+        assert "/open-apis/contact/v3/users/u9" not in calls
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("denied_code", [40004, 99991672])
+async def test_partial_scope_expands_group_members(monkeypatch, denied_code):
+    client = FeishuClient("test", "synthetic")
+    calls = []
+
+    async def call(method, path, **kwargs):
+        calls.append(path)
+        if path.endswith("/scopes"):
+            return {
+                "data": {
+                    "department_ids": ["d2"],
+                    "user_ids": ["u2"],
+                    "group_ids": ["g1"],
+                    "has_more": False,
+                }
+            }
+        if (
+            path
+            in {
+                "/open-apis/contact/v3/departments/0/children",
+                "/open-apis/contact/v3/users/find_by_department",
+            }
+            and kwargs["params"].get("page_size") == 1
+        ):
+            raise FeishuError(denied_code)
+        if path.endswith("/departments/d2"):
+            return {"data": {"department": {"department_id": "d2", "name": "Grouped"}}}
+        assert path == "/open-apis/contact/v3/users/u2"
+        return {"data": {"user": {"user_id": "u2", "name": "Member", "department_ids": ["d2"]}}}
+
+    async def pages(path, params, *, items_key="items"):
+        if path.endswith("/member/simplelist"):
+            assert path == "/open-apis/contact/v3/group/g1/member/simplelist"
+            assert items_key == "memberlist"
+            if params["member_type"] == "user":
+                assert params["member_id_type"] == "user_id"
+                return [{"member_id": "u2"}]
+            assert params["member_type"] == "department"
+            assert params["member_id_type"] == "department_id"
+            return [{"member_id": "d2"}]
+        if path.endswith("/children"):
+            assert "/departments/d2/" in path
+            return []
+        assert params["department_id"] == "d2"
+        return []
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "pages", pages)
+    try:
+        directory = await fetch_feishu_directory(client)
+        assert [d.platform_dept_id for d in directory.departments] == ["d2"]
+        assert [u.platform_user_id for u in directory.users] == ["u2"]
+        assert calls.count("/open-apis/contact/v3/departments/d2") == 1
+        assert calls.count("/open-apis/contact/v3/users/u2") == 1
+        assert calls.count("/open-apis/contact/v3/departments/0/children") == 1
+        assert calls.count("/open-apis/contact/v3/users/find_by_department") == 0
+    finally:
+        await client.aclose()
+
+
+async def test_partial_scope_group_expansion_missing_permission_fails_closed(monkeypatch):
+    client = FeishuClient("test", "synthetic")
+
+    async def call(method, path, **kwargs):
+        if path.endswith("/scopes"):
+            return {"data": {"group_ids": ["g1"], "has_more": False}}
+        raise FeishuError(99991672)
+
+    monkeypatch.setattr(client, "call", call)
+    try:
+        with pytest.raises(FeishuError) as exc_info:
+            await fetch_feishu_directory(client)
+        assert exc_info.value.code == 99991672
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.parametrize("code", [-1, 503])
+async def test_group_scope_probe_transient_error_is_not_downgraded(monkeypatch, code):
+    client = FeishuClient("test", "synthetic")
+    group_called = False
+
+    async def call(method, path, **kwargs):
+        if path.endswith("/scopes"):
+            return {"data": {"group_ids": ["g1"], "has_more": False}}
+        raise FeishuError(code)
+
+    async def pages(path, params, *, items_key="items"):
+        nonlocal group_called
+        group_called = True
+        return []
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "pages", pages)
+    try:
+        with pytest.raises(FeishuError) as exc_info:
+            await fetch_feishu_directory(client)
+        assert exc_info.value.code == code
+        assert not group_called
+    finally:
+        await client.aclose()
+
+
+async def test_invalid_group_id_fails_closed(monkeypatch):
+    client = FeishuClient("test", "synthetic")
+
+    async def call(method, path, **kwargs):
+        assert path.endswith("/scopes")
+        return {"data": {"group_ids": ["../g1"], "has_more": False}}
+
+    monkeypatch.setattr(client, "call", call)
+    try:
+        with pytest.raises(FeishuError):
+            await fetch_feishu_directory(client)
+    finally:
+        await client.aclose()
+
+
+async def test_invalid_group_member_id_fails_closed(monkeypatch):
+    client = FeishuClient("test", "synthetic")
+
+    async def call(method, path, **kwargs):
+        if path.endswith("/scopes"):
+            return {"data": {"group_ids": ["g1"], "has_more": False}}
+        raise FeishuError(99991672)
+
+    async def pages(path, params, *, items_key="items"):
+        return [{"member_id": "../u1"}]
+
+    monkeypatch.setattr(client, "call", call)
+    monkeypatch.setattr(client, "pages", pages)
+    try:
+        with pytest.raises(FeishuError):
+            await fetch_feishu_directory(client)
     finally:
         await client.aclose()
