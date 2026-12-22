@@ -318,7 +318,7 @@ async def test_route_removed_before_run_is_refused_in_the_group(db_engine, db_se
     refused = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"api-task:{row.id}:refused")
     )
-    assert refused.target == {"chat_id": GROUP} and "群承接" in refused.payload["markdown"]
+    assert refused.target == {"chat_id": GROUP} and "承接配置已删除" in refused.payload["markdown"]
 
 
 async def test_reply_to_message_quotes_the_alert_in_the_group(db_engine, db_session, monkeypatch):
