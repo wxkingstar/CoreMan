@@ -19,7 +19,7 @@ from coreman.core.bus import outbox
 from coreman.core.bus.tasks import NewTask, enqueue
 from coreman.core.chat import topics
 from coreman.core.chat.commands import GATEWAY_COMMANDS, classify_command, is_cancel_word
-from coreman.core.db.models import InboundEvent, Task
+from coreman.core.db.models import InboundEvent, OutboxItem, Task
 from coreman.core.i18n.messages import msg
 from coreman.core.logging import get_logger
 from coreman.core.timeutils import utcnow
@@ -401,6 +401,14 @@ async def _enqueue_task(
         await _notice_migrating(session, bot, message, new.session_key, migration)
     if task is not None and offer:
         await _offer_busy_choice(session, bot, message, task.id, event_id)
+    elif (
+        task is not None
+        and migration is None
+        and message.platform == "feishu"
+        and new.kind == "chat"
+        and new.payload.get("serialize_session")
+    ):
+        await _refresh_busy_choice(session, bot, message, task, event_id)
     if task is not None and background_offer:
         await _offer_background_choice(session, bot, message, task.id, event_id, new)
     if task is not None and topic_offer:
@@ -561,6 +569,7 @@ async def _offer_busy_choice(
         message.sender.platform_user_id or "",
         before_task_id=task_id,
         min_running=60,
+        markdown=message.platform == "feishu",
     )
     payload: dict[str, Any] = {
         "card": busy_choice.offer_card(message.platform, task_id, progress=progress)
@@ -578,6 +587,74 @@ async def _offer_busy_choice(
         dedupe_key=f"inbound:{event_id}:busy",
         target=target,
         payload=payload,
+    )
+
+
+async def _refresh_busy_choice(
+    session: AsyncSession, bot: InboundBot, message: InboundMessage, task: Task, event_id: int
+) -> None:
+    """这个人已经有一张「上一条还在处理」的卡，又接着发：不再发新卡，把那张卡换成此刻的状态。
+
+    写上一条跑了多久、停在哪一步、前面还有几条，按钮照旧（点过「等它做完」的也重新给出「停下」）。
+    只有飞书能随时改已经发出的卡；企微的卡只能在点击的回调里改。
+    """
+    from sqlalchemy import func, select
+
+    from coreman.core.bus import tasks
+    from coreman.core.chat import busy_choice
+
+    sender = message.sender.platform_user_id or ""
+    in_line = (
+        Task.bot_id == bot.id,
+        Task.session_key == task.session_key,
+        Task.kind == "chat",
+        Task.cancel_requested_at.is_(None),
+        Task.id < task.id,
+    )
+    offered = await session.scalar(
+        select(Task.id)
+        .where(
+            *in_line,
+            Task.status == "queued",
+            Task.payload["busy_offer"].astext == "true",
+            Task.payload["platform_user_id"].astext == sender,
+        )
+        .order_by(Task.id.desc())
+        .limit(1)
+    )
+    if offered is None:
+        return
+    card_id = busy_choice.card_task_id(offered)
+    message_id = await session.scalar(
+        select(OutboxItem.payload["_feishu_message_id"].astext)
+        .where(
+            OutboxItem.bot_id == bot.id,
+            OutboxItem.kind == "send",
+            OutboxItem.status == "sent",
+            OutboxItem.payload["card"]["task_id"].astext == card_id,
+        )
+        .order_by(OutboxItem.id)
+        .limit(1)
+    )
+    view = await busy_choice.progress_snapshot(
+        session, bot.id, str(task.session_key), sender, before_task_id=offered
+    )
+    if not message_id or view is None:
+        # 卡还没发出去（马上就到，内容是新的），或者上一条已经做完、正被停下：不改。
+        return
+    ahead = await session.scalar(
+        select(func.count()).select_from(Task).where(*in_line, Task.status.in_(tasks.OPEN))
+    )
+    progress = busy_choice.view_text(view, markdown=True)
+    progress += "\n" + msg("busy_refresh_ahead", n=ahead)
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="card_update",
+        dedupe_key=f"inbound:{event_id}:busy_refresh",
+        target={"message_id": message_id, "chat_id": message.chat_id, "task_id": card_id},
+        payload={"card": busy_choice.offer_card("feishu", offered, progress=progress)},
     )
 
 

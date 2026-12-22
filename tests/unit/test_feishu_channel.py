@@ -104,6 +104,7 @@ async def test_accepted_offer_card_is_replaced_by_one_without_a_button():
 
 async def test_busy_card_toasts_name_the_button_that_was_clicked():
     keys = ["busy_wait", "busy_stop", "busy_progress", "busy_cancel", "busy_resume", "busy_drop"]
+    keys += ["quiet_wait", "quiet_stop"]
     results = iter(keys)
 
     async def accept(raw):

@@ -9,7 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bus import instances, tasks
-from coreman.core.chat import busy_choice
+from coreman.core.chat import busy_choice, liveness
 from coreman.core.db.models import Bot, OutboxItem, Task, TaskStream
 from coreman.core.i18n.messages import msg
 from coreman.core.wecom.messages import InboundMessage
@@ -121,6 +121,87 @@ async def test_feishu_card_quotes_the_new_message(db_session: AsyncSession) -> N
     assert card.payload["_reply"] is True
     assert card.target["message_id"] == second.payload["message"]["message_id"]
     assert card.payload["card"]["task_id"] == busy_choice.card_task_id(second.id)
+
+
+async def _sent(session: AsyncSession) -> OutboxItem:
+    """模拟网关把卡片发出去了，回填平台消息 id。"""
+    offer = await session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert offer is not None
+    offer.status = "sent"
+    offer.payload = {**offer.payload, "_feishu_message_id": "om-card"}
+    await session.commit()
+    return offer
+
+
+async def _updates(session: AsyncSession) -> list[OutboxItem]:
+    rows = await session.scalars(
+        select(OutboxItem).where(OutboxItem.kind == "card_update").order_by(OutboxItem.id)
+    )
+    return list(rows)
+
+
+async def test_feishu_follow_ups_refresh_the_card_already_sent(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, _r, _c = await seed_bot(db_session)
+    bot.platform = "feishu"
+    await db_session.commit()
+    first = await _say(db_session, bot, "找一下脚本")
+    await db_session.execute(update(Task).where(Task.id == first.id).values(status="running"))
+    now = datetime.now(UTC)
+    db_session.add(
+        TaskStream(
+            task_id=first.id,
+            bot_id=bot.id,
+            platform="feishu",
+            stream_id="s1",
+            reply_context={},
+            lease_generation=1,
+            running_since=now - timedelta(minutes=48),
+            activity={
+                "at": (now - timedelta(minutes=36, seconds=5)).isoformat(),
+                "label": "写回复",
+                "step": "运行命令：find *.py",
+            },
+        )
+    )
+    await db_session.commit()
+    second = await _say(db_session, bot, "好了吗")
+    # 卡还没发出去：不改。
+    await _say(db_session, bot, "在吗")
+    assert await _updates(db_session) == []
+
+    await _sent(db_session)
+    await _click(db_engine, db_session, bot, second, busy_choice.WAIT, message_id="om-card")
+    await _say(db_session, bot, "人呢")
+    refreshed = (await _updates(db_session))[-1]
+    card_id = busy_choice.card_task_id(second.id)
+    assert refreshed.target == {"message_id": "om-card", "chat_id": "zs", "task_id": card_id}
+    elements = refreshed.payload["card"]["body"]["elements"]
+    head = elements[0]["content"]
+    assert head.startswith("上一条已经处理了 48 分 ") and "最近 36 分 " in head
+    assert "最近一步：运行命令：find &#42;&#46;py" in head
+    assert head.endswith("前面还有 3 条。")
+    # 点过「等它做完」，这时仍能改主意停下。
+    keys = [e["behaviors"][0]["value"]["event_key"] for e in elements if e["tag"] == "button"]
+    assert busy_choice.STOP in keys
+    sends = await db_session.scalars(select(OutboxItem).where(OutboxItem.kind == "send"))
+    assert len(sends.all()) == 1
+
+    # 已经点了停下：后面再发的不把结果卡改回去。
+    await _click(db_engine, db_session, bot, second, busy_choice.STOP, message_id="om-card")
+    count = len(await _updates(db_session))
+    await _say(db_session, bot, "再加一条")
+    assert len(await _updates(db_session)) == count
+
+
+async def test_wecom_follow_ups_leave_the_card_alone(db_session: AsyncSession) -> None:
+    bot, _r, _c = await seed_bot(db_session)
+    await _say(db_session, bot, "找一下脚本")
+    await _say(db_session, bot, "好了吗")
+    await _sent(db_session)
+    await _say(db_session, bot, "人呢")
+    assert await _updates(db_session) == []
 
 
 async def test_stop_cancels_the_running_message(
@@ -281,6 +362,28 @@ def test_feishu_progress_card_shows_steps_and_recent_lines() -> None:
     assert msg("busy_ask") not in "".join(texts)
     assert msg("busy_progress_dropped") in texts[-1]
     assert all(e["tag"] in ("markdown", "hr") for e in card["body"]["elements"])
+
+
+def test_progress_card_shows_steps_written_with_a_description() -> None:
+    now = datetime.now(UTC)
+    calls = [
+        ("Bash", "查订单表", "mysql"),
+        ("Bash", "", "echo '**加粗**：x'"),
+        ("Read", "", ""),
+        ("Bash", "", "gh run watch 1"),
+    ]
+    lines = ["🔧 " + liveness.tool_activity(*call, now)[1] for call in calls]
+    view = busy_choice.Progress(
+        status="running",
+        seconds=60,
+        quiet_seconds=0,
+        thinking_md="\n".join(lines),
+        reply_text="",
+        mark="m",
+    )
+    card = busy_choice.progress_card("feishu", 7, view)
+    texts = [e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown"]
+    assert texts[1] == f"**{msg('busy_progress_tools')}**\n运行命令 ×2 → Read → 运行命令"
 
 
 def test_progress_of_a_message_still_waiting_in_line() -> None:

@@ -63,10 +63,15 @@ POLICY = """
 # Starting a task group from this private chat
 You coordinate work across AI employees and colleagues. When the person describes a piece of
 work that needs several people or AI employees, propose a task group with create_task_group
-instead of create_task. When one AI employee can do it alone, use create_task assigned to that
-employee and also pass tech_owner and goal_kind (decided as below): the card then lets the person
-choose between starting it right away in their private chat with the employee and starting it in
-a new task group led by you. Do not ask them in chat whether they want a group; the card asks.
+instead of create_task. When the person asks for a group in their own words (such as 建群 or
+拉群), always use create_task_group, even if one AI employee can do all of it: they have already
+chosen, so do not offer the choice again. That request stands for the piece of work they are
+describing, also when its details only come in a later message.
+When one AI employee can do it alone and the person has not said whether they want a group, use
+create_task assigned to that employee and also pass tech_owner and goal_kind (decided as below):
+the card then lets the person choose between starting it right away without a group and starting
+it in a new task group led by you. Do not ask them in chat whether they want a group; the card
+asks.
 - Call find_assignees to pick the AI employees (by role) and colleagues the work needs. Keep
   the list short: only those who will actually work on it or must decide something. The person
   asking is always in the group; do not list them.
@@ -87,7 +92,8 @@ a new task group led by you. Do not ask them in chat whether they want a group; 
   start pushing right away. Do not start the work in this private chat.
 """
 DESCRIPTION = (
-    "提议为一件事建任务群（要几位 AI 员工或同事协作时用；一位员工能做完的用 create_task）："
+    "提议为一件事建任务群（要几位 AI 员工或同事协作，或对方说了要建群、拉群时用，后者只需一位"
+    "员工也用它；对方没提建群、一位员工能做完的用 create_task）："
     "在这个私聊发确认卡，列出任务和要拉进群的 AI 员工、同事，对方可以在卡上"
     "去掉不要的，点确认后平台建任务、建飞书群（群名是任务标题和编号）、拉人，由你在群里牵头开工。"
     "ai_employees、people 是 find_assignees 返回的 id（提需求的人自己不用列）；requirement_owner"

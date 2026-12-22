@@ -328,6 +328,14 @@ def _single(employee: Bot, **extra: Any) -> dict[str, Any]:
     }
 
 
+def test_an_explicit_request_for_a_group_goes_to_the_group_tool():
+    # 对方说了要建群：一位员工能做完也用 create_task_group，不再出让人二选一的卡。
+    assert "always use create_task_group, even if one AI employee" in group_create.POLICY
+    listed = {t["name"]: t for t in tools.definitions(private=True, dispatcher=True)}
+    assert "对方说了要建群" in listed["create_task_group"]["description"]
+    assert "用 create_task_group" in listed["create_task"]["description"]
+
+
 async def test_one_employee_card_lets_the_person_pick_a_group(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -349,7 +357,18 @@ async def test_one_employee_card_lets_the_person_pick_a_group(
     await db_session.commit()
     sent = await db_session.scalar(select(OutboxItem).where(OutboxItem.kind == "send"))
     flat = json.dumps(sent.payload["card"], ensure_ascii=False)
-    assert "确认并开工" in flat and "建群开工" in flat and "建群时的技术负责人：bob" in flat
+    assert "建群时的技术负责人：bob" in flat
+    # 建不建群两个按钮一样醒目，字面上就分得清。
+    buttons = [
+        (e["text"]["content"], e["type"])
+        for e in sent.payload["card"]["body"]["elements"]
+        if e["tag"] == "button"
+    ]
+    assert buttons == [
+        ("建群开工", "primary"),
+        ("不建群，直接开工", "primary"),
+        ("取消", "default"),
+    ]
     state = await db_session.scalar(select(InteractionState))
 
     assert (

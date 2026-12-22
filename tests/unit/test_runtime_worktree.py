@@ -234,6 +234,48 @@ def test_tracked_secret_named_file_dropped_by_an_old_switch_is_put_back_before_p
     assert (open_tree / "work.txt").read_text() == "changed"
 
 
+@pytest.mark.parametrize("second_line", [False, True])
+def test_worktree_left_without_files_by_an_old_double_switch_is_restored(repo, second_line):
+    """早先连着换两次机留下的：文件都没了，「全删了」存成了引用。合并了的闲置清理时照常删；没合并的
+    先不检出，用到时文件都回来；里面另有未跟踪文件的不动。"""
+    merged, ahead, mixed = (worktree.ensure(repo, f"s{n}") for n in range(3))
+    commit_in(ahead, "work.txt")
+    (mixed / "draft.txt").write_text("新写的")
+    for tree in (merged, ahead, mixed):
+        for name in git(tree, "ls-files").splitlines():
+            (tree / name).unlink()
+        assert worktree.save_uncommitted(repo, tree)
+    ref = f"{worktree.UNCOMMITTED_REF}/s1"
+    if second_line:
+        mark = worktree.admin_dir(ahead) / worktree.REBUILD_MARK
+        mark.write_text(f"{git(ahead, 'rev-parse', 'HEAD')}\n{git(repo, 'rev-parse', ref)}\n")
+    make_idle(merged, ahead, mixed)
+    worktree.refresh(repo)
+    assert not merged.exists()
+    assert not (ahead / "work.txt").exists() and worktree.unrestored(ahead)
+    assert (mixed / "draft.txt").exists() and len(list(mixed.iterdir())) == 2
+    assert worktree.ensure(repo, "s1") == ahead
+    assert (ahead / "work.txt").exists() and git(ahead, "status", "--porcelain") == ""
+
+
+def test_failed_restore_keeps_the_mark_and_stops_the_turn(repo):
+    """文件没检出成：这一轮报错，标记留着，下一轮再检出，不在没有文件的目录里开工。"""
+    tree = worktree.ensure(repo, "s1")
+    mark = worktree.admin_dir(tree) / worktree.REBUILD_MARK
+    mark.write_text(git(tree, "rev-parse", "HEAD") + "\n")
+    names = git(tree, "ls-files").splitlines()
+    for name in names:
+        (tree / name).unlink()
+    lock = worktree.admin_dir(tree) / "index.lock"
+    lock.touch()
+    with pytest.raises(worktree.OperationError):
+        worktree.ensure(repo, "s1")
+    assert mark.exists()
+    lock.unlink()
+    worktree.ensure(repo, "s1")
+    assert all((tree / name).exists() for name in names) and not mark.exists()
+
+
 def test_refresh_prunes_squash_merged_and_remotely_deleted_branches(repo, remote):
     squashed = worktree.ensure(repo, "squashed")
     commit_in(squashed, "a.txt", "a")

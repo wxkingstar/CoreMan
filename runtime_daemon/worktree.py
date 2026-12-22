@@ -168,8 +168,16 @@ def link_shared(repo: Path, tree: Path) -> None:
 
 
 def ensure(repo: Path, session_id: str) -> Path:
-    """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。"""
+    """返回这个会话的 worktree；不是 Git 仓库（或会话 id 为空）时原样返回工作目录。
+
+    多仓库工作区里，这个会话早先建过的 worktree 每轮都备好：Agent 记得路径，续聊时不一定再叫
+    `coreman-worktree`，收起了的（见 parking）、换机过来还没检出的不能让它看到空目录。"""
     if not session_id or not is_repo(repo):
+        if SESSION.fullmatch(session_id or ""):
+            for nested in nested_repos(repo):
+                tree = nested / DIRECTORY / session_id
+                if (tree / ".git").is_file():
+                    wake(nested, tree)
         return repo
     if not SESSION.fullmatch(session_id):
         raise OperationError("会话标识无效")
@@ -183,14 +191,21 @@ def ensure(repo: Path, session_id: str) -> Path:
                 return repo
             restore_uncommitted(repo, tree)
     else:
-        with locked(repo):
-            restore_skipped(tree)
-            restore_uncommitted(repo, tree)
+        wake(repo, tree)
     # 每轮都补：worktree 建好之后才在主检出装的技能也要看得到。
     link_shared(repo, tree)
     # 记下最近一次使用，定期清理按它判断闲置。
     mark_used(tree)
     return tree
+
+
+def wake(repo: Path, tree: Path) -> None:
+    """要用到一个已有的 worktree：没检出的检出、存着的改动放回来，并记下使用时间。都在仓库锁里做，
+    正在收起它的（parking.park）要么已经收完、这里检出回来，要么看到刚用过就不收。"""
+    with locked(repo):
+        restore_skipped(tree)
+        restore_uncommitted(repo, tree)
+        mark_used(tree)
 
 
 def mark_used(tree: Path, when: float | None = None) -> None:
@@ -379,31 +394,67 @@ def admin_dir(tree: Path) -> Path | None:
     return path if path.is_absolute() else tree / path
 
 
+def hollow(tree: Path) -> bool:
+    """已跟踪的文件一个都不在工作树里（凭据名的不算：它们会单独放回来，见 restore_dropped）。"""
+    tracked = {name for name in git(tree, "ls-files", "-z").split("\0") if name}
+    missing = set(git(tree, "ls-files", "-z", "--deleted").split("\0"))
+    return bool(tracked) and all(secret_name(name) for name in tracked - missing)
+
+
+def unrestored(tree: Path) -> bool:
+    """换机带过来之后还没用到：只有 `.git`，文件要等 restore_skipped 检出。这时的「文件都没了」
+    不是谁删的，再换机时不能当成改动存下来。"""
+    admin = admin_dir(tree)
+    mark = admin / REBUILD_MARK if admin else None
+    return mark is not None and mark.is_file() and not mark.is_symlink() and hollow(tree)
+
+
 def restore_skipped(tree: Path) -> None:
     """换机时这个 worktree 是干净的、只带了 `.git`：已跟踪文件按 HEAD 检出回来，标记删掉。
 
-    只在标记记的提交就是 HEAD、而且相对 HEAD 只有删除（文件没带过来）时检出；源节点上留下的
+    文件一个都不在，或标记记的提交就是 HEAD、而且相对 HEAD 只有删除（文件没带过来）时检出；没检出成
+    就报错、标记留着，下一轮再来，不让 Agent 在没有文件的目录里干活。源节点上留下的
     标记（文件都在）直接删掉，不碰工作树。有改动、改动存成了提交的 worktree（save_uncommitted），
     标记第二行记着那个提交：工作树内容就是它（源节点上，改动里只有删除也一样）时也不碰。"""
     admin = admin_dir(tree)
     mark = admin / REBUILD_MARK if admin else None
     if mark is None or not mark.is_file() or mark.is_symlink():
         return
-    try:
-        recorded = mark.read_text(errors="replace")[:100].split()
-        if (
+    recorded = mark.read_text(errors="replace")[:100].split()
+    if (
+        hollow(tree)
+        or (
             recorded
             and recorded[0] == git(tree, "rev-parse", "HEAD")
             and not succeeds(tree, "diff", "--quiet", "HEAD")
             and succeeds(tree, "diff", "--quiet", "--diff-filter=d", "HEAD")
-            and not (
-                len(recorded) > 1
-                and state_tree(tree) == git(tree, "rev-parse", f"{recorded[1]}^{{tree}}")
-            )
-        ):
-            git(tree, "reset", "--hard", "--quiet", "HEAD", timeout=600)
-    finally:
-        mark.unlink(missing_ok=True)
+        )
+    ) and not (
+        len(recorded) > 1 and state_tree(tree) == git(tree, "rev-parse", f"{recorded[1]}^{{tree}}")
+    ):
+        git(tree, "reset", "--hard", "--quiet", "HEAD", timeout=600)
+    mark.unlink(missing_ok=True)
+
+
+def mark_hollow(repo: Path, tree: Path) -> None:
+    """早先连着换两次机、中间没用到的 worktree：标记丢了，文件一个都没有，Git 看来是「全删了」，
+    合并了也清不掉。只有没暂存的删除、没有别的改动和未跟踪文件时补上标记，下次用到时检出
+    （restore_skipped），这里不占盘；那次换机把「全删了」存成的引用去掉，免得检出后又照着删。"""
+    admin = admin_dir(tree)
+    if (
+        admin is None
+        or (admin / REBUILD_MARK).is_symlink()
+        or not hollow(tree)
+        or not succeeds(tree, "diff", "--cached", "--quiet")
+        or not succeeds(tree, "diff", "--quiet", "--diff-filter=d")
+        or git(tree, "ls-files", "--others", "--exclude-standard")
+    ):
+        return
+    ref = f"{UNCOMMITTED_REF}/{tree.name}"
+    if succeeds(repo, "rev-parse", "--verify", "--quiet", ref):
+        if git(repo, "rev-parse", f"{ref}^{{tree}}") == state_tree(tree):
+            git(repo, "update-ref", "-d", ref)
+    (admin / REBUILD_MARK).write_text(git(tree, "rev-parse", "HEAD") + "\n")
 
 
 def state_tree(tree: Path) -> str:
@@ -443,7 +494,10 @@ def save_uncommitted(repo: Path, tree: Path) -> bool:
     """换机导出前：把 worktree 里没提交的内容存成 `UNCOMMITTED_REF/<会话>` 这个提交（父提交是
     HEAD），随主仓库的 .git 去目标节点，那边 restore_uncommitted 放回来。干净的什么都不做：
     以前存下、还没放回去的引用照样留着随迁。
+    换机过来还没用到的（unrestored）同样不碰，上一台存下的引用原样接着带。
     返回存了没有；存不下抛 OperationError（调用方让这次换机失败，不能悄悄丢掉改动）。"""
+    if unrestored(tree):
+        return False
     ref = f"{UNCOMMITTED_REF}/{tree.name}"
     status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
     if not status.strip("\0"):
@@ -540,11 +594,16 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     认位置不认分支名：这个目录下的 worktree 都是平台按会话建的，Agent 把分支改了名或另起了分支
     （`fix/…`、`feat/…`）的一样清。停在默认分支上的、没有分支（游离 HEAD）的不动。平台起的会话
     分支随 worktree 删；别的分支名只在提交都在主干里时删（丢不了东西），否则留在主仓库里。"""
+    mark_hollow(repo, tree)
+    branch = git(tree, "branch", "--show-current")
+    finished = bool(base and branch and branch != base and merged(repo, branch, base))
+    if not finished and unrestored(tree):
+        # 还没合并、也没人用：文件等用到时再检出，不提前占盘。
+        return False
     restore_skipped(tree)
     restore_uncommitted(repo, tree)
     restore_dropped(tree)
-    branch = git(tree, "branch", "--show-current")
-    if not base or not branch or branch == base or not merged(repo, branch, base):
+    if not finished:
         return False
     status = git(tree, "status", "--porcelain", "-z", "--untracked-files=normal")
     entries = [e for e in status.split("\0") if e]
