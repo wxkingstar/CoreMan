@@ -37,10 +37,16 @@ HOLD_SECONDS = 2 * 60 * 60
 # 这么久没有新动作才提示，工具跑一两分钟不吐字是常态。
 QUIET_NOTICE_SECONDS = 120
 _TASK_ID = re.compile(r"busy@([1-9][0-9]{0,18})")
-_TOOL_LINE = re.compile(r"^🔧 \*\*(.+)\*\*$", re.MULTILINE)
+# 行的写法见 `liveness.tool_activity`：`**运行命令**：说明`，没有说明的只有工具名。
+_TOOL_LINE = re.compile(r"^🔧 \*\*(.+?)\*\*(?:：(.*))?$", re.MULTILINE)
+# 步数只数行首的：说明、命令里也可能有这个图标。
+_STEP = re.compile(r"^🔧 ", re.MULTILINE)
+# `liveness.tool_activity` 加在说明末尾的预计时长。
+_EXPECT = re.compile(r"（(?:约|通常) [^（）]*）$")
 # 进度卡上最多列这么多步、这么多行正文。
 _RECENT_TOOLS = 4
 _RECENT_LINES = 3
+_TOOL_CHARS = 30
 
 
 @dataclass(frozen=True)
@@ -259,16 +265,36 @@ def _elapsed(seconds: float, locale: str) -> str:
     return msg("busy_elapsed_sec", locale, s=secs)
 
 
+def _steps(thinking_md: str) -> int:
+    return len(_STEP.findall(thinking_md))
+
+
+def _clip_tool(name: str) -> str:
+    """截到 `_TOOL_CHARS`；断在末尾的预计时长里时，时长整段不要。"""
+    expect = _EXPECT.search(name)
+    if expect and len(name) > _TOOL_CHARS > expect.start():
+        return name[: expect.start()] + "…"
+    return _clip(name, _TOOL_CHARS)
+
+
 def _recent_tools(thinking_md: str) -> str:
-    """最近几步用的工具，连着重复的合成一项：`Bash ×3 → Read → Edit`。"""
+    """最近几步用的工具，连着重复的合成一项：`Bash ×3 → Read → Edit`。
+
+    「调用工具」看不出是哪个，改用它的说明。
+    """
     runs: list[list[Any]] = []
-    for name in _TOOL_LINE.findall(thinking_md):
+    for action, detail in _TOOL_LINE.findall(thinking_md):
+        name = action
+        if action == liveness.OTHER_ACTION:
+            # Antigravity 调 MCP 工具时的说明是「MCP Tool <工具名>」。
+            name = detail.removeprefix("MCP Tool ") or action
         if runs and runs[-1][0] == name:
             runs[-1][1] += 1
         else:
             runs.append([name, 1])
     return " → ".join(
-        f"{name} ×{count}" if count > 1 else str(name) for name, count in runs[-_RECENT_TOOLS:]
+        _clip_tool(name) + (f" ×{count}" if count > 1 else "")
+        for name, count in runs[-_RECENT_TOOLS:]
     )
 
 
@@ -290,7 +316,7 @@ def progress_card(
         head = msg("busy_progress_queued", locale)
     else:
         head = msg("busy_progress_head", locale, elapsed=_elapsed(view.seconds, locale))
-        steps = view.thinking_md.count("🔧")
+        steps = _steps(view.thinking_md)
         if steps:
             head += msg("busy_progress_head_steps", locale, steps=steps)
     quiet = (
@@ -325,7 +351,11 @@ def progress_card(
     ]
     if tools:
         elements.append(
-            {"tag": "markdown", "content": f"**{msg('busy_progress_tools', locale)}**\n{tools}"}
+            {
+                "tag": "markdown",
+                "content": f"**{msg('busy_progress_tools', locale)}**\n"
+                + liveness.escape_markdown(tools),
+            }
         )
     if lines:
         elements.append(
@@ -360,7 +390,7 @@ def progress_text(
     """上一条的进度：用了多久、做了几步、最近写到哪句。只读实时状态，不调用模型。"""
     if status == "queued":
         return msg("busy_progress_queued", locale)
-    steps = thinking_md.count("🔧")
+    steps = _steps(thinking_md)
     text = msg("busy_progress_elapsed", locale, elapsed=_elapsed(seconds, locale))
     if steps:
         text += msg("busy_progress_steps", locale, steps=steps)

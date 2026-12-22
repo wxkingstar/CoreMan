@@ -1237,9 +1237,9 @@ class Agent:
         self.clean_stale_worktrees(assigned)
         self.tidy_workspaces(assigned)
 
-    def parking_busy(self, directory: str) -> set[str] | None:
-        """这个员工目录要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。
-        由运行时守护进程按 config.json 实现。"""
+    def parking_busy(self) -> set[str] | None:
+        """要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。由运行时
+        守护进程实现。"""
         return None
 
     def park_worktrees(self, assigned: list[str]) -> None:
@@ -1249,10 +1249,13 @@ class Agent:
         from .workspace import marker_data
 
         for directory in assigned:
-            busy = self.parking_busy(directory)
+            busy = self.parking_busy()
             if busy is None:
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
                 continue
-            path = self.workspace(directory)
             count = freed = 0
             for repo, trees in parking.session_trees(path):
                 for tree in trees:
@@ -1809,6 +1812,9 @@ class Agent:
                 "workspace_pack": 1,
                 # 直连换机支持不压缩 tar 打包/解包与解包内联哈希校验（避免无谓 gzip 与整包重读）。
                 "workspace_pack_raw": 1,
+                # 换机中途能接着做：打包时变了的文件重取一份（refresh），直连拉取断了从断点续传，
+                # 重启后按平台的要求重新开放已打好的包（workspace-pack serve）。
+                "workspace_resume": 1,
                 # 换机读取只回 base64，不再附原文：平台可按 workspace_chunk 整块读文本文件。
                 "workspace_read_raw": 1,
                 "session_transfer": 1 if self.provider == "claude" else 0,
