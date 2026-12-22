@@ -386,6 +386,54 @@ def test_progress_card_shows_steps_written_with_a_description() -> None:
     assert texts[1] == f"**{msg('busy_progress_tools')}**\n运行命令 ×2 → Read → 运行命令"
 
 
+def test_progress_card_names_unknown_tools_and_counts_only_real_steps() -> None:
+    now = datetime.now(UTC)
+    calls = [
+        ("run_command", "加个🔧图标", "echo 🔧"),
+        ("call_mcp_tool", "MCP Tool sheet_read", ""),
+        ("call_mcp_tool", "MCP Tool sheet_read", ""),
+        ("call_mcp_tool", "看文件（约 3 行）", ""),
+        ("call_mcp_tool", "x" * 40, ""),
+        ("call_mcp_tool", "x" * 41, ""),
+    ]
+    lines = ["🔧 " + liveness.tool_activity(*call, now)[1] for call in calls]
+    lines.insert(1, '💭 工具参数 · run_command\n{"CommandLine": "echo 🔧 🔧"}')
+    view = busy_choice.Progress(
+        status="running",
+        seconds=60,
+        quiet_seconds=0,
+        thinking_md="\n".join(lines),
+        reply_text="",
+        mark="m",
+    )
+    steps = msg("busy_progress_head_steps", steps=6)
+    tools = f"sheet_read ×2 → 看文件（约 3 行） → {'x' * 29}… → {'x' * 29}…"
+    wecom = busy_choice.progress_card("wecom", 7, view)["sub_title_text"]
+    assert steps in wecom and tools in wecom
+    # 飞书是 markdown，说明里的标点要转义。
+    card = busy_choice.progress_card("feishu", 7, view)
+    texts = [e["content"] for e in card["body"]["elements"] if e["tag"] == "markdown"]
+    assert steps in texts[0] and texts[1].endswith("\n" + liveness.escape_markdown(tools))
+    text = busy_choice.progress_text(
+        status="running", seconds=60, thinking_md=view.thinking_md, reply_text=""
+    )
+    assert msg("busy_progress_steps", steps=6) in text
+
+
+@pytest.mark.parametrize(
+    ("summary", "shown"),
+    [
+        ("回归结果", "回归结果（通常 1–30 分钟）"),
+        ("等" * 20, "等" * 20 + "…"),
+        ("等" * 40, "等" * 29 + "…"),
+        ("部署（" + "等" * 40 + "）", "部署（" + "等" * 26 + "…"),
+    ],
+)
+def test_a_long_step_is_not_cut_inside_the_expected_time(summary: str, shown: str) -> None:
+    line = liveness.tool_activity("Monitor", summary, "", datetime.now(UTC))[1]
+    assert busy_choice._recent_tools(f"🔧 {line}") == shown
+
+
 def test_progress_of_a_message_still_waiting_in_line() -> None:
     text = busy_choice.progress_text(status="queued", seconds=0, thinking_md="", reply_text="")
     assert text == msg("busy_progress_queued")

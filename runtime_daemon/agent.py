@@ -1812,6 +1812,9 @@ class Agent:
                 "workspace_pack": 1,
                 # 直连换机支持不压缩 tar 打包/解包与解包内联哈希校验（避免无谓 gzip 与整包重读）。
                 "workspace_pack_raw": 1,
+                # 换机中途能接着做：打包时变了的文件重取一份（refresh），直连拉取断了从断点续传，
+                # 重启后按平台的要求重新开放已打好的包（workspace-pack serve）。
+                "workspace_resume": 1,
                 # 换机读取只回 base64，不再附原文：平台可按 workspace_chunk 整块读文本文件。
                 "workspace_read_raw": 1,
                 "session_transfer": 1 if self.provider == "claude" else 0,
