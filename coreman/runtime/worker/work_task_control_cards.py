@@ -135,6 +135,11 @@ async def handle(
             human_text=f"{name_of(user)}让这件事继续推进",
             detail={"paused": False},
         )
+        if service.holds(row):
+            # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工。
+            service.wait_on_ask(row)
+            await progress.refresh(session, row, base_url=ctx.public_base_url)
+            return "work_task_resumed"
         if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
             # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
             note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"

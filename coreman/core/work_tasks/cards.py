@@ -19,7 +19,7 @@ from __future__ import annotations
 import uuid
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -35,7 +35,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import progress
+from coreman.core.work_tasks import approval, progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
     NEEDS_ASSIGNEE,
@@ -237,6 +237,13 @@ def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
     ]
 
 
+def plan_lines(ask: dict[str, Any]) -> list[str]:
+    """点同意之前要看清的方案；只能由人做的写明为什么。"""
+    if ask.get("proposal"):
+        return approval.lines(ask["proposal"])
+    return [f"目前只能由你执行：{ask['human_only']}"] if ask.get("human_only") else []
+
+
 def ask_elements(
     row: WorkTask,
     ask: dict[str, Any],
@@ -261,6 +268,9 @@ def ask_elements(
     elements.append({"tag": "div", "text": {"tag": "plain_text", "content": question}})
     if ask.get("why"):
         elements.append({"tag": "markdown", "content": f"<font color='grey'>{ask['why']}</font>"})
+    if plan := plan_lines(ask):
+        # 员工写的方案：只放进纯文本，不当 markdown 解析。
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "\n".join(plan)}})
     merge = ask.get("merge") or {}
     if merge:
         elements += merge_elements(merge)
@@ -542,8 +552,16 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     return progress.fit_card(card, row, base_url, [("", ask)])
 
 
-def result_card(row: WorkTask, line: str, base_url: str, *, rich: bool = False) -> dict[str, Any]:
-    """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。"""
+def result_card(
+    row: WorkTask,
+    line: str,
+    base_url: str,
+    *,
+    rich: bool = False,
+    links: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。
+    `links`：交付时附的产出（title、url），一条一行。"""
     text = (
         {"tag": "markdown", "content": line}
         if rich
@@ -558,6 +576,10 @@ def result_card(row: WorkTask, line: str, base_url: str, *, rich: bool = False) 
         "body": {
             "elements": [
                 text,
+                *(
+                    {"tag": "markdown", "content": f"[{_plain(str(a['title']))}]({a['url']})"}
+                    for a in links or []
+                ),
                 {
                     "tag": "markdown",
                     "content": f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})",
@@ -647,6 +669,7 @@ async def close_ask(
     base_url: str,
     *,
     step: str = "closed",
+    links: list[dict[str, Any]] | None = None,
 ) -> None:
     """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。
 
@@ -667,7 +690,7 @@ async def close_ask(
         kind="card_update",
         dedupe_key=f"{_ask_key(row, ask_id)}:{step}",
         target={"chat_id": "", "message_id": message_id},
-        payload={"card": result_card(row, line, base_url)},
+        payload={"card": result_card(row, line, base_url, links=links)},
     )
 
 
@@ -729,6 +752,30 @@ async def _tell_owner(
     )
 
 
+async def follow_approved(session: AsyncSession, row: WorkTask, base_url: str) -> None:
+    """点过「同意，交给 AI 做」的那张卡：在做、做完、没做完都写回原来的卡上，不用他去任务页找。"""
+    event = await approval.last(session, row)
+    if event is None or await approval.superseded(session, event):
+        return
+    bot = await session.get(Bot, row.assignee_bot_id)
+    who = bot.name if bot else "AI 员工"
+    links: list[dict[str, Any]] = []
+    if row.status in ("done", "review"):
+        line = f"{who}已完成：{row.summary}" + ("（等验收）" if row.status == "review" else "")
+        links = list(row.artifacts or [])
+    elif row.status == "cancelled":
+        line = await outcome_line(session, row)
+    elif row.status == "in_progress":
+        line = f"{event.human_text}，{who}正在做"
+    else:
+        line = f"{who}还没做完。{(row.waiting_on or {}).get('human_text') or '在等人处理'}"
+    latest = await session.scalar(
+        select(func.max(WorkTaskEvent.id)).where(WorkTaskEvent.work_task_id == row.id)
+    )
+    ask_id = str((event.agent_detail or {})["ask_id"])
+    await close_ask(session, row, ask_id, line, base_url, step=f"result:{latest}", links=links)
+
+
 async def sync(
     session: AsyncSession,
     row: WorkTask,
@@ -750,6 +797,11 @@ async def sync(
             await _tell_owner(session, row, actor_id, base_url)
     if row.status != before_status and row.status in ("done", "cancelled"):
         await _notify(session, row, await outcome_line(session, row), actor_id, base_url)
+    stopped = row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human"
+    ended = row.status != before_status and row.status in ("done", "review", "cancelled")
+    # 停下等人的不看状态变没变：中断后等自动重试、再转成等人，状态一直是 waiting。
+    if stopped or ended:
+        await follow_approved(session, row, base_url)
 
 
 async def outcome_line(session: AsyncSession, row: WorkTask) -> str:

@@ -1573,6 +1573,14 @@ def print_task(data: dict[str, Any]) -> None:
         print(f"\n待回答（{ask['kind']}，问 {actor_name(ask['to']) or '-'}）：{ask['question']}")
         if ask.get("why"):
             print(f"原因：{ask['why']}")
+        if plan := ask.get("proposal"):
+            print(f"做什么：{plan['action']}")
+            print(f"谁执行：{plan['bot_name']}（以点同意的人的身份）")
+            print(f"影响范围：{plan['impact']}")
+            print(f"怎么核对：{plan['verify']}")
+            print(f"怎么回滚：{plan['rollback']}")
+        if ask.get("human_only"):
+            print(f"目前只能由人执行：{ask['human_only']}")
         keys = [f"{o['key']}={o['label']}" for o in ask["options"]]
         if ask.get("other"):
             keys.append("other=其他")

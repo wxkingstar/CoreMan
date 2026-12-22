@@ -110,6 +110,7 @@ async def test_other_keeps_the_question_with_a_new_card(
             "title": "提供样本",
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
+            "human_only": "要他本人联系",
         },
     )
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))

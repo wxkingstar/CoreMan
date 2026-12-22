@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.wecom.messages import InboundMessage, Sender, TextPart
-from coreman.core.work_tasks import cards, progress, service
+from coreman.core.work_tasks import approval, cards, progress, service
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now, usable_bot
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
@@ -38,7 +38,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # ci：等的 CI 有结果了；github：PR 合并、冲突、发布结果这些 GitHub 事件（见 github_hooks）。
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
-# 不同意或过期），见 feishu_access。
+# 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
 # 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
 QUIET_KEY = "work_quiet"
 TRIGGERS = (
@@ -58,6 +58,7 @@ TRIGGERS = (
     "runtime",
     "credential",
     "child_comment",
+    "approved",
     "approval",
     "feishu",
 )
@@ -117,6 +118,8 @@ async def start(
         or service.restartable(row)
         or (wake and (service.waiting_for_children(row) or busy_lead(row)))
     ):
+        if service.holds(row):
+            raise WorkTaskError(409, f"{row.code} 在等人批准：请他在卡片上回答，答复后平台自动交回")
         raise WorkTaskError(409, f"{row.code} 已经开工或已结束，不用再领取")
     if row.principal_user_id is None:
         raise WorkTaskError(409, f"{row.code} 没有代表人，没法以谁的身份去做")
@@ -209,6 +212,7 @@ async def start(
         "subtask": f"{bot.name}接手",
         "resume": f"等的事都有结果了，{bot.name}接着做",
         "patrol": f"巡检：{bot.name}复盘进度、接着推",
+        "approved": f"{who}同意了，{bot.name}正在以{who}的身份做",
         "child_comment": f"{who}在子任务上补充，交回{bot.name}看一下",
         "ci": f"CI 有结果了，{bot.name}接着做",
         "github": f"GitHub 有新动静，{bot.name}接着推",
@@ -220,7 +224,7 @@ async def start(
         "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
     }.get(trigger, f"{bot.name}开工")
-    if as_user is not None:
+    if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"
     add_event(
         session,
@@ -452,6 +456,19 @@ async def answer(
     assignee: service.Assignee | None = None,
 ) -> None:
     """网页和飞书卡片共用：回答。验收退回、验收时写了自己的话，立刻交回 AI 员工排一轮。"""
+    held = {
+        key: getattr(row, key)
+        for key in (
+            "ask",
+            "status",
+            "waiting_on",
+            "assignee_user_id",
+            "assignee_bot_id",
+            "principal_user_id",
+            "start_mode",
+            "claimed_at",
+        )
+    }
     result = await service.answer(
         session,
         row,
@@ -499,7 +516,31 @@ async def answer(
                 detail={"reason": exc.message, "note": note},
             )
     if result.resume_note is not None:
-        await resume(session, row, user, result.resume_note)
+        try:
+            await _hand_back(
+                session, row, user, result.resume_note, approved=result.approved is not None
+            )
+        except WorkTaskError as exc:
+            # 交不出去：问题放回去、写明原因，不能点完就停在那里没人管。换一个新编号，卡片重画。
+            for key, value in held.items():
+                setattr(row, key, value)
+            assert row.ask is not None
+            row.ask = {
+                **row.ask,
+                "id": uuid.uuid4().hex,
+                "noted": clip(f"没能交给 AI 员工：{exc.message}", 200),
+            }
+            if result.approved is not None:
+                result.approved.kind = approval.FAILED
+            add_event(
+                session,
+                row,
+                kind="resume_failed",
+                actor_type="system",
+                actor_id=None,
+                human_text=f"没能交给 AI 员工接着做：{exc.message}",
+                detail={"reason": exc.message, "note": result.resume_note},
+            )
 
 
 def busy_lead(row: WorkTask) -> bool:
@@ -522,14 +563,30 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
     交不回去（例如没私聊过它）：话照样记下，任务仍等人，页面提示怎么叫它接着做。
     返回交回了没有。
     """
+    try:
+        await _hand_back(session, row, user, note)
+    except WorkTaskError:
+        return False
+    return True
+
+
+async def _hand_back(
+    session: AsyncSession, row: WorkTask, user: User, note: str, *, approved: bool = False
+) -> None:
+    """`resume` 的本体，交不回去时抛 `WorkTaskError`。
+
+    `approved`：他点了「同意，交给 AI 做」：这一轮一定以他的身份做，代表人锁定时也一样。
+    """
     # 牵头的调度员这一轮正在做或刚排上：能管这件事的人补的话排在那一轮后面交给它，
     # 和群里的补充一样，不等它这一轮停下来。
     busy = busy_lead(row) and service.can_manage(row, user)
-    if row.assignee_bot_id is None or not (service.wakeable(row, user) or busy):
-        return False
+    if row.assignee_bot_id is None or not (
+        service.wakeable(row, user) or busy or (approved and service.not_started(row))
+    ):
+        raise WorkTaskError(409, "任务现在不在等人")
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
-        return False
+        raise WorkTaskError(409, "AI 员工不存在")
     wake = service.waiting_for_children(row)
     if wake:
         note = await waiting_note(session, row, f"{name_of(user)}补充：{note}")
@@ -548,16 +605,16 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, note: str) ->
                 session,
                 row,
                 bot=bot,
-                trigger="comment",
+                trigger="approved" if approved else "comment",
                 triggered_by={"user_id": str(user.id), "name": name_of(user)},
                 note=note,
                 silent=row.requester_bot_id is not None,
                 wake=wake,
+                as_user=user if approved and row.principal_user_id != user.id else None,
             )
     except WorkTaskError:
         row.principal_user_id = before
-        return False
-    return True
+        raise
 
 
 async def tell_parent(session: AsyncSession, child: WorkTask, user: User, text: str) -> bool:

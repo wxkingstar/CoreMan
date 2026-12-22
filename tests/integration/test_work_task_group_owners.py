@@ -91,6 +91,7 @@ async def test_lead_hears_who_is_waited_on(db_session, monkeypatch: pytest.Monke
             "title": "提供入账样本",
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
+            "human_only": "要他本人联系",
         },
     )
     note = await dispatch._waiting_notes(db_session, row, [str(alice.id)])
@@ -115,6 +116,7 @@ async def test_lead_resolves_a_person_task_answered_another_way(
             "title": "提供入账样本",
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
+            "human_only": "要他本人联系",
         },
     )
     to_bot = await _use(
@@ -164,6 +166,7 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
             "title": "提供入账样本",
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
+            "human_only": "要他本人联系",
         },
     )
     await _use(db_session, row, lead, cipher, turn, "wait_for", {})
@@ -464,7 +467,12 @@ async def test_discussion_resolves_only_what_its_speakers_owed(
         cipher,
         turn,
         "create_task",
-        {"title": "提供样本", "brief": "x", "assignee": {"type": "human", "id": str(alice.id)}},
+        {
+            "title": "提供样本",
+            "brief": "x",
+            "assignee": {"type": "human", "id": str(alice.id)},
+            "human_only": "要他本人联系",
+        },
     )
     talk = await _discussion(db_session, row, bob, [bob])
     refused = await _use(
