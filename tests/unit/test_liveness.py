@@ -165,6 +165,21 @@ def test_sse_old_nodes_fall_back_to_arguments() -> None:
     assert p.feed_line(_chunk(call)) == [ToolUseStart("Bash", "t3")]
 
 
+@pytest.mark.parametrize(
+    ("name", "action"),
+    [
+        ("run_command", "运行命令"),
+        ("read_file", "读文件"),
+        ("write_file", "改文件"),
+        ("edit_file", "改文件"),
+        ("update_steps", "更新计划"),
+        ("call_mcp_tool", liveness.OTHER_ACTION),
+    ],
+)
+def test_antigravity_tools_have_readable_actions(name: str, action: str) -> None:
+    assert liveness.tool_action(name) == action
+
+
 def test_thinking_collector_keeps_old_line_without_detail() -> None:
     c = ThinkingCollector(clock=lambda: 0.0)
     c.add_tool_call("Bash")

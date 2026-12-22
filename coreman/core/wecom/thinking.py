@@ -6,6 +6,11 @@ import time
 from collections.abc import Callable
 
 
+def _escape_steps(text: str) -> str:
+    """工具输出会原样写进来：行首的 🔧 前加个空格，免得被数成一步（`busy_choice` 按行首认）。"""
+    return text.replace("\n🔧", "\n 🔧")
+
+
 class ThinkingCollector:
     """Preserve process text; each channel applies its own display budget."""
 
@@ -19,7 +24,7 @@ class ThinkingCollector:
         if self._tail is not None:
             # 驱动常以空行开头接着写工具参数：去掉开头的空白，免得 💭 单独占一行。
             if self._tail.strip():
-                self._lines.append("💭 " + self._tail.lstrip())
+                self._lines.append("💭 " + _escape_steps(self._tail.lstrip()))
             self._tail = None
 
     def add_start(self, content: str) -> None:
@@ -45,5 +50,5 @@ class ThinkingCollector:
 
     def to_markdown(self) -> str:
         pending = (self._tail or "").lstrip()
-        lines = [*self._lines, "💭 " + pending] if pending else self._lines
+        lines = [*self._lines, "💭 " + _escape_steps(pending)] if pending else self._lines
         return "\n".join(lines)

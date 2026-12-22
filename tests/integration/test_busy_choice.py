@@ -392,8 +392,9 @@ def test_progress_card_names_unknown_tools_and_counts_only_real_steps() -> None:
         ("run_command", "加个🔧图标", "echo 🔧"),
         ("call_mcp_tool", "MCP Tool sheet_read", ""),
         ("call_mcp_tool", "MCP Tool sheet_read", ""),
-        ("Monitor", "回归结果", ""),
+        ("call_mcp_tool", "看文件（约 3 行）", ""),
         ("call_mcp_tool", "x" * 40, ""),
+        ("call_mcp_tool", "x" * 41, ""),
     ]
     lines = ["🔧 " + liveness.tool_activity(*call, now)[1] for call in calls]
     lines.insert(1, '💭 工具参数 · run_command\n{"CommandLine": "echo 🔧 🔧"}')
@@ -405,8 +406,8 @@ def test_progress_card_names_unknown_tools_and_counts_only_real_steps() -> None:
         reply_text="",
         mark="m",
     )
-    steps = msg("busy_progress_head_steps", steps=5)
-    tools = f"运行命令 → sheet_read ×2 → 回归结果 → {'x' * 29}…"
+    steps = msg("busy_progress_head_steps", steps=6)
+    tools = f"sheet_read ×2 → 看文件（约 3 行） → {'x' * 29}… → {'x' * 29}…"
     wecom = busy_choice.progress_card("wecom", 7, view)["sub_title_text"]
     assert steps in wecom and tools in wecom
     # 飞书是 markdown，说明里的标点要转义。
@@ -416,7 +417,7 @@ def test_progress_card_names_unknown_tools_and_counts_only_real_steps() -> None:
     text = busy_choice.progress_text(
         status="running", seconds=60, thinking_md=view.thinking_md, reply_text=""
     )
-    assert msg("busy_progress_steps", steps=5) in text
+    assert msg("busy_progress_steps", steps=6) in text
 
 
 def test_progress_of_a_message_still_waiting_in_line() -> None:
