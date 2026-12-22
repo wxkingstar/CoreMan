@@ -51,9 +51,11 @@ from coreman.core.work_tasks import board
 from coreman.core.work_tasks.service import (
     can_manage,
     drive,
+    holds,
     name_of,
     not_started,
     start_refusal,
+    wait_on_ask,
 )
 
 ORIGIN = "dispatch"
@@ -1318,7 +1320,10 @@ async def hand_off(
         return
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    if not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
+    if holds(row):
+        wait_on_ask(row)
+    elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
         row.status, row.ask = "waiting", None
         row.waiting_on = {"kind": "queue", "human_text": f"排队等{bot.name}开始"}
     if row.claimed_at is None:

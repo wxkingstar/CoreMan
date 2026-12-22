@@ -51,6 +51,25 @@ describe('WorkTaskAsk', () => {
     }
   })
 
+  it('请人批准：方案逐项列出，点同意直接提交；不同意要写理由', async () => {
+    const proposal = { bot_id: 'b1', bot_name: '数据助手', action: '更新 12 条记录', impact: '只有测试库', verify: '再查一遍', rollback: '用备份恢复' }
+    const wrapper = mountIt({ compact: true, ask: ask({
+      kind: 'approve', proposal, needs_text: ['decline', 'other'],
+      options: [{ key: 'approve', label: '同意，交给 AI 做' }, { key: 'self', label: '我自己做' }, { key: 'decline', label: '不同意' }],
+    }) })
+    const shown = wrapper.get('[data-test="ask-proposal"]').text()
+    for (const text of ['更新 12 条记录', '数据助手', '只有测试库', '再查一遍', '用备份恢复']) expect(shown).toContain(text)
+    vi.mocked(workTasks.answer).mockClear()
+    await wrapper.get('[data-test="ask-option-decline"]').trigger('click')
+    expect(workTasks.answer).not.toHaveBeenCalled()
+    await wrapper.get('[data-test="ask-option-approve"]').trigger('click')
+    expect(workTasks.answer).toHaveBeenCalledWith('T-1-Q1', { ask_id: 'a1', option: 'approve', text: '' })
+  })
+
+  it('只能由人做的写明为什么', () => {
+    expect(mountIt({ ask: ask({ human_only: '要到现场盘点' }) }).get('[data-test="ask-human-only"]').text()).toContain('要到现场盘点')
+  })
+
   const accept = {
     kind: 'accept', context: '', context_full: '', other_label: '有话要问', said: 'alice：就你有权限',
     options: [{ key: 'accept', label: '接受' }, { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '拒绝' }],

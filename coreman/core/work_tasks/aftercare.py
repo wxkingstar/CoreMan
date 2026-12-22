@@ -5,7 +5,8 @@
 
 - check（验收）：这件事不直接完成，交给他验收（「通过 / 退回」），`AUTO_PASS_AFTER` 没回就自动通过；
 - decide（拍板）：另起一件事交回交付的员工，由它问这个人、按他的答复办；
-- todo（人去办）：建成派给他的任务，有截止，进他的「待我处理」，到期照常提醒；
+- todo（人去办）：建成派给他的任务，有截止，进他的「待我处理」，到期照常提醒；写了 proposal 的
+  他点同意就由 AI 员工去做，只能由人动手的写 human_only（见 approval）；
 - ai（AI 员工接着做）：建成派给那位员工的任务，等代表人叫它开工；原来那件事由调度员牵头的，
   交回 PR 时转给调度员推到上线（见 `led_origin`）；
 - notice（知会）：在群里 @ 他说一声，不算待办。
@@ -26,7 +27,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import feishu_user_id
 from coreman.core.bus import outbox
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
-from coreman.core.work_tasks import cards, execute, progress
+from coreman.core.work_tasks import approval, cards, execute, progress
 from coreman.core.work_tasks.service import (
     REVIEW_OPTIONS,
     SUMMARY_MAX,
@@ -59,9 +60,9 @@ class Invalid(ValueError):
 
 
 async def parse(
-    session: AsyncSession, raw: Any, principal_id: uuid.UUID | None
+    session: AsyncSession, raw: Any, principal_id: uuid.UUID | None, me_id: uuid.UUID
 ) -> list[dict[str, Any]]:
-    """核对交付时写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。"""
+    """核对交付的员工（`me_id`）写的安排，返回规范化的一份（存进交付记录，完成时按它分流）。"""
     if raw in (None, ""):
         return []
     if not isinstance(raw, list) or len(raw) > ITEMS_MAX:
@@ -95,6 +96,29 @@ async def parse(
             if person is None or person.status != "active":
                 raise Invalid(f"aftercare 第 {i} 条的 to_id 不是在职同事，先用 find_assignees 查")
             to_name = name_of(person)
+        plan: dict[str, Any] = {}
+        if kind == "todo":
+            label = f"aftercare 第 {i} 条的 "
+            try:
+                proposal, only = approval.choice(item, label)
+                if proposal is not None:
+                    doer = await usable_bot(
+                        session, uuid.UUID(str(item["proposal"].get("bot_id"))), to_id
+                    )
+                    if doer.id != me_id and not doer.accept_bot_help:
+                        raise approval.Invalid(
+                            f"{label}「{doer.name}」没有开启接受其他 AI 员工的协作"
+                        )
+                    proposal = approval.with_bot(proposal, doer.id, doer.name)
+            except approval.Invalid as exc:
+                raise Invalid(str(exc)) from None
+            except WorkTaskError as exc:
+                raise Invalid(f"{label}proposal.bot_id：{exc.message}") from None
+            except ValueError:
+                raise Invalid(
+                    f"{label}proposal.bot_id 要是 AI 员工的 id，先用 find_assignees 查"
+                ) from None
+            plan = {"proposal": proposal} if proposal else {"human_only": only}
         due_at = None
         if item.get("due_at") and kind in ("todo", "ai", "decide"):
             try:
@@ -109,6 +133,7 @@ async def parse(
                 "to_id": str(to_id),
                 "to_name": to_name,
                 "text": text,
+                **plan,
                 **({"due_at": due_at.isoformat()} if due_at else {}),
             }
         )
@@ -253,7 +278,13 @@ async def _todo(
     session.add(task)
     await session.flush()
     task.root_id = task.id
-    task.ask = ask_accept(task, person, bot.name)
+    task.ask = ask_accept(
+        task,
+        person,
+        bot.name,
+        proposal=item.get("proposal"),
+        human_only=str(item.get("human_only") or ""),
+    )
     add_event(
         session,
         task,

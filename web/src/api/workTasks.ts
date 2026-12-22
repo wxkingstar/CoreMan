@@ -33,6 +33,12 @@ export interface WorkTaskAsk {
   context?: string
   /** 背景全文，保留原来的分行；任务页上展示这一份。 */
   context_full?: string
+  /** 点「同意，交给 AI 做」之前要看清的方案：谁、做什么、影响、怎么核对和回滚。 */
+  proposal?: {
+    bot_id: string; bot_name: string; action: string; impact: string; verify: string; rollback: string
+  } | null
+  /** 只能由人动手的事：为什么 AI 员工做不了。 */
+  human_only?: string
   /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
   merge?: {
     pr_url: string

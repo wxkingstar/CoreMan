@@ -327,6 +327,8 @@ async def list_my_tasks(session: AsyncSession, bot: Bot, args: dict[str, Any]) -
                     WorkTask.start_mode == "manual",
                     WorkTask.status == "waiting",
                     WorkTask.waiting_on["kind"].astext == "human",
+                    # 等人批准的领不了：答复后平台自动交回（见 service.holds）。
+                    WorkTask.ask["holds"].astext.is_(None),
                 ),
             )
         )

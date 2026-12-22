@@ -194,6 +194,21 @@ async def assignee_name(session: AsyncSession, row: WorkTask) -> str:
 # 每个待选择事项最后都有「其他」：人可以写自己的话（spec §3.4）。
 OTHER = "other"
 ACCEPT_OPTIONS = [{"key": "accept", "label": "接受"}, {"key": "decline", "label": "拒绝"}]
+# 写了方案（见 approval）的事：点同意就由方案里的 AI 员工以他的身份去做。
+DELEGATE = "delegate"
+APPROVE = "approve"
+SELF = "self"
+_DECLINE = {"key": "decline", "label": "不同意"}
+DELEGATE_OPTIONS = [
+    {"key": DELEGATE, "label": "同意，交给 AI 做"},
+    {"key": "accept", "label": "我自己做"},
+    _DECLINE,
+]
+APPROVE_OPTIONS = [
+    {"key": APPROVE, "label": "同意，交给 AI 做"},
+    {"key": SELF, "label": "我自己做"},
+    _DECLINE,
+]
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
 # 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
 FORWARD = {"key": "forward", "label": "该问别人"}
@@ -270,17 +285,90 @@ def make_ask(
     }
 
 
+def _plan_of(row: WorkTask) -> dict[str, Any]:
+    """派给人时写的方案（或只能由人做的原因）：转给别人、退回再问时跟着走。
+
+    请人批准、卡住时写的只是其中一步，改派整件事时不带。"""
+    ask = row.ask or {}
+    if ask.get("kind") not in ("accept", *OWNER_KINDS):
+        return {}
+    return {key: ask[key] for key in ("proposal", "human_only") if ask.get(key)}
+
+
 def ask_accept(
-    row: WorkTask, to_user_id: uuid.UUID, by_name: str, said: str = ""
+    row: WorkTask,
+    to_user_id: uuid.UUID,
+    by_name: str,
+    said: str = "",
+    *,
+    proposal: dict[str, str] | None = None,
+    human_only: str = "",
 ) -> dict[str, Any]:
-    """`said`：交给他的人附的话，写在问题下面。"""
+    """`said`：交给他的人附的话，写在问题下面。`proposal`、`human_only` 见 approval，不给时
+    沿用这件事上一个问题里的。"""
+    plan = _plan_of(row)
+    if proposal:
+        plan = {"proposal": proposal}
+    elif human_only:
+        plan = {"human_only": human_only}
+    proposed = plan.get("proposal")
     ask = make_ask(
         kind="accept",
         to_user_id=to_user_id,
-        question=clip(f"{by_name}把「{row.title}」交给你，接不接？", SUMMARY_MAX),
-        options=ACCEPT_OPTIONS,
+        question=clip(
+            f"{clip(by_name, 12)}请你批准「{clip(row.title, TITLE_MAX)}」："
+            f"同意后由{clip(proposed['bot_name'], 12)}以你的身份去做"
+            if proposed
+            else f"{by_name}把「{row.title}」交给你，接不接？",
+            # 执行人和身份写在句尾，不能被截掉。
+            LINE_MAX if proposed else SUMMARY_MAX,
+        ),
+        options=DELEGATE_OPTIONS if proposed else ACCEPT_OPTIONS,
     )
+    ask.update(plan)
     return {**ask, "said": clip(f"{by_name}：{said}", ANSWER_MAX)} if said else ask
+
+
+def ask_approve(
+    row: WorkTask,
+    to_user_id: uuid.UUID,
+    question: str,
+    *,
+    proposal: dict[str, str] | None = None,
+    context: str = "",
+) -> None:
+    """AI 员工做之前要人批准：停下等他，点了同意它接着做。没有 `proposal` 时是它只在回复里写了
+    要确认什么（见 approval.question_in），原话放在背景里。"""
+    row.closed_at = None
+    # 不跟进的事也要跟进了：在群里出编号和卡片，等的人收到提醒。
+    row.tracked = True
+    row.ask = {
+        **make_ask(
+            kind="approve",
+            to_user_id=to_user_id,
+            question=clip(f"请你批准：{question}", ANSWER_MAX),
+            options=APPROVE_OPTIONS,
+        ),
+        "action": question,
+        "holds": True,
+        **({"proposal": proposal} if proposal else {}),
+        **({"context": context} if context else {}),
+    }
+    wait_on_ask(row)
+
+
+def wait_on_ask(row: WorkTask) -> None:
+    """停在等人回答那张批准卡（见 holds）：请批准时、暂停后继续、有人补充之后都按卡片写。"""
+    ask = row.ask or {}
+    said = (
+        f"等确认：{ask['action']}" if ask["kind"] == "approve" else f"等他自己做完：{ask['reason']}"
+    )
+    row.status = "waiting"
+    row.waiting_on = {
+        "kind": "human",
+        "user_id": ask["to_user_id"],
+        "human_text": clip(said, STUCK_TEXT_MAX),
+    }
 
 
 def bot_subtask(row: WorkTask) -> bool:
@@ -292,7 +380,7 @@ def options_of(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, str]]:
     """问题的选项。要不要接时多一个「转给别人」（改动之前发出的问题也有）。"""
     options: list[dict[str, str]] = ask["options"]
     if ask.get("kind") == "accept" and not bot_subtask(row):
-        return [options[0], TRANSFER, *options[1:]]
+        return [*options[:-1], TRANSFER, options[-1]]
     return options
 
 
@@ -328,7 +416,7 @@ def ask_owner(row: WorkTask, owner: User, person: User, kind: str, text: str) ->
         options=options,
         other=False,
     )
-    row.ask = {**ask, "said": f"{name}：{text}", "person_id": str(person.id)}
+    row.ask = {**ask, **_plan_of(row), "said": f"{name}：{text}", "person_id": str(person.id)}
     row.status = "waiting"
     row.waiting_on = {
         "kind": "human",
@@ -389,7 +477,6 @@ def finish(row: WorkTask, result: str) -> None:
 # 处理人点「处理好了」；需求方点「我来处理」或选一位建议人选（key 是 user:<id>）。
 # 卡住是要人二选一（如发不发布）时，员工给出选项（key 是 choice:<序号>），卡上不出「处理好了」。
 HANDLED = "handled"
-SELF = "self"
 CANDIDATE = "user:"
 CHOICE = "choice:"
 CANDIDATES_MAX = 3
@@ -404,7 +491,10 @@ def stuck_owner(row: WorkTask) -> uuid.UUID | None:
 
 
 def ask_handle(
-    to_user_id: uuid.UUID, reason: str, choices: list[str] | None = None
+    to_user_id: uuid.UUID,
+    reason: str,
+    choices: list[str] | None = None,
+    human_only: str = "",
 ) -> dict[str, Any]:
     if choices:
         ask = make_ask(
@@ -422,11 +512,34 @@ def ask_handle(
         options=[{"key": HANDLED, "label": "处理好了"}],
         why="处理好后点「处理好了」，或写一句补充，AI 员工会接着做",
     )
-    return {**ask, "reason": reason}
+    return {**ask, "reason": reason, **({"human_only": human_only} if human_only else {})}
+
+
+def ask_self(ask: dict[str, Any], to_user_id: uuid.UUID) -> dict[str, Any]:
+    """请他批准的事他要自己做：做完点「做完了」，AI 员工接着做后面的。"""
+    action = str(ask["action"])
+    mine = make_ask(
+        kind="handle",
+        to_user_id=to_user_id,
+        question=clip(f"你自己做：{action}", ANSWER_MAX),
+        options=[{"key": HANDLED, "label": "做完了"}],
+        why="做完后点「做完了」，AI 员工会接着做后面的",
+    )
+    kept = {key: ask[key] for key in ("proposal", "context") if ask.get(key)}
+    return {**mine, **kept, "reason": action, "holds": True}
+
+
+def holds(row: WorkTask) -> bool:
+    """停在等人批准、或批准的事他在自己做：答复后执行员工自己接着做，不算有了结果，不交回上级。"""
+    return bool((row.ask or {}).get("holds"))
 
 
 def ask_pick(
-    to_user_id: uuid.UUID, reason: str, people: list[User], choices: list[str] | None = None
+    to_user_id: uuid.UUID,
+    reason: str,
+    people: list[User],
+    choices: list[str] | None = None,
+    human_only: str = "",
 ) -> dict[str, Any]:
     options = [{"key": f"{CANDIDATE}{p.id}", "label": clip(name_of(p), 20)} for p in people]
     ask = make_ask(
@@ -436,7 +549,12 @@ def ask_pick(
         options=[*options, {"key": SELF, "label": "我来处理"}],
         why="选一位处理人，平台会通知他；也可以直接写补充，AI 员工会接着做",
     )
-    return {**ask, "reason": reason, **({"choices": choices} if choices else {})}
+    return {
+        **ask,
+        "reason": reason,
+        **({"choices": choices} if choices else {}),
+        **({"human_only": human_only} if human_only else {}),
+    }
 
 
 def stuck(
@@ -446,6 +564,7 @@ def stuck(
     handler: User | None,
     candidates: list[User],
     choices: list[str] | None = None,
+    human_only: str = "",
 ) -> None:
     """AI 员工卡住了，停下来等人：知道谁来处理就交到他手上（发卡片、进他的待我处理）；
     不清楚就回到需求方，附上建议人选让他指定。执行人仍是 AI 员工，人处理好或补了话它接着做。
@@ -463,9 +582,9 @@ def stuck(
     if owner is None or subtask:
         row.ask = None
     elif handler is None and candidates:
-        row.ask = ask_pick(owner, reason, candidates[:CANDIDATES_MAX], choices)
+        row.ask = ask_pick(owner, reason, candidates[:CANDIDATES_MAX], choices, human_only)
     else:
-        row.ask = ask_handle(owner, reason, choices)
+        row.ask = ask_handle(owner, reason, choices, human_only)
 
 
 # ---- 建与指派 ------------------------------------------------------------------------------
@@ -596,6 +715,8 @@ class Answered:
     resume_note: str | None = None
     # 验收时没选通过也没选退回、写了自己的话：交回 AI 员工按这句处理后再交付。
     remark_note: str | None = None
+    # 点了「同意，交给 AI 做」：这条批准记录。交不出去时由 execute 改记成没交出去。
+    approved: WorkTaskEvent | None = None
 
 
 async def answer(
@@ -664,6 +785,14 @@ async def answer(
     line = f"{who}：{label}" + (f"，{text}" if text else "")
     result = Answered()
     kind = ask["kind"]
+    if holds(row) and (row.waiting_on or {}).get("kind") == "paused":
+        # 暂停中不推进，回答不生效：问题留着、写明怎么办。换一个新编号，卡片重画。
+        row.ask = {
+            **ask,
+            "id": uuid.uuid4().hex,
+            "noted": "刚才任务在暂停，回答没有生效：先在进展卡上点「继续推进」，再回答",
+        }
+        return result
     if kind == "question":
         # AI 员工问的问题：选项和「其他」都是答复，这件小事就此完成，答复原文交回问的员工。
         # 代答时结果里带上实际回答的人（子任务的承接人仍是被问的人）。
@@ -691,11 +820,60 @@ async def answer(
                 session, row, kind="ship", actor_type="system", actor_id=None, human_text=queued
             )
         return result
+    if option in (DELEGATE, APPROVE):
+        proposal = ask.get("proposal")
+        action = str(proposal["action"] if proposal else ask["action"])
+        if option == DELEGATE:
+            # 改由方案里的员工做，以点的人的身份；上级任务仍在等这一件，做完照常交回。
+            row.assignee_user_id, row.assignee_bot_id = None, uuid.UUID(ask["proposal"]["bot_id"])
+            row.principal_user_id, row.start_mode = user.id, "auto"
+            row.status, row.claimed_at = "todo", None
+            row.waiting_on = None
+        elif row.parent_id is not None:
+            # 子任务由他批准，之后几轮（含中断后自动重试）都以他的身份做。
+            row.principal_user_id = user.id
+        row.ask = None
+        result.resume_note = f"{who}同意了：{action}" + (f"；他补充：{text}" if text else "")
+        result.approved = human_event(
+            session,
+            row,
+            user,
+            "approved",
+            f"{who}同意了" + (f"：{text}" if text else ""),
+            {
+                **detail,
+                "question": action,
+                "proposal": proposal,
+                "bot_id": str(row.assignee_bot_id),
+                "ask_id": ask_id,
+            },
+        )
+        return result
+    if kind == "approve":
+        action = str(ask["action"])
+        if option == SELF:
+            row.ask = ask_self(ask, user.id)
+            row.waiting_on = {
+                "kind": "human",
+                "user_id": str(user.id),
+                "human_text": clip(f"{name_of(user)}自己做：{action}", STUCK_TEXT_MAX),
+            }
+        else:
+            row.ask = None
+            result.resume_note = (
+                f"{who}不同意：{text}\n不要做「{action}」。按理由改方案、换别的办法，"
+                "或就已有的结果交付。"
+                if option == "decline"
+                else f"{who}回复：{text}\n他还没有同意「{action}」：按他说的调整或回答，"
+                "仍要做的再用 request_approval 请他批准。"
+            )
+        human_event(session, row, user, f"approve_{option}", line, detail)
+        return result
     if kind == "handle" or (kind == "pick" and option == OTHER):
         # 卡住的事：处理好了、选了一项或补了一句话，都交回 AI 员工接着做。
         row.ask = None
         if option == HANDLED:
-            said = f"{who}处理好了"
+            said = f"{who}自己做完了「{ask['reason']}」" if ask.get("holds") else f"{who}处理好了"
         elif option.startswith(CHOICE):
             said = f"{who}选了「{label}」"
         else:
@@ -710,7 +888,9 @@ async def answer(
             else await active_user(session, uuid.UUID(option.removeprefix(CANDIDATE)))
         )
         reason = str(ask.get("reason") or "")
-        row.ask = ask_handle(person.id, reason, ask.get("choices"))
+        row.ask = ask_handle(
+            person.id, reason, ask.get("choices"), str(ask.get("human_only") or "")
+        )
         row.waiting_on = {**(row.waiting_on or {"kind": "human"}), "user_id": str(person.id)}
         line = f"{who}：交给{name_of(person)}处理" + (f"，{text}" if text else "")
         human_event(session, row, user, "pick", line, {**detail, "handler": str(person.id)})
@@ -1007,9 +1187,11 @@ def restartable(row: WorkTask) -> bool:
 
     人派的、调度员派的都一样：人回复了就该唤起它，看补的信息能不能让事情接着往下走。
     在等平台自动接着做的（额度、中断重试、等审批到点复查，见 wakeups）人也能先叫它。
+    等人批准的（见 holds）除外：只有回答那张卡才交回，别人补一句话不能把批准卡冲掉。
     """
     return (
         row.assignee_bot_id is not None
+        and not holds(row)
         and row.status == "waiting"
         # feishu_grant：在等人点「以你的身份操作飞书文档」的卡（见 feishu_access）。
         and (row.waiting_on or {}).get("kind") in ("human", "retry", APPROVAL, "feishu_grant")
@@ -1069,6 +1251,10 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
         return "已取消"
     if row.ask:
         to = names.get(row.ask.get("to_user_id") or "", "")
+        if row.ask.get("kind") == "approve":
+            return f"等{to}批准：{clip(row.ask.get('action', ''), STUCK_TEXT_MAX)}"
+        if row.ask.get("holds"):
+            return f"等{to}自己做完：{clip(row.ask.get('reason', ''), STUCK_TEXT_MAX)}"
         if row.ask.get("kind") == "handle":
             return f"卡住了，等{to}处理：{row.ask.get('reason', '')}"
         if row.ask.get("kind") == "pick":

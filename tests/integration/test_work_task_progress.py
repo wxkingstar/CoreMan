@@ -44,6 +44,7 @@ from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
 GROUP = "oc_group"
+PLAN = {"action": "配告警群", "impact": "一个群", "verify": "发一条测试", "rollback": "删掉配置"}
 
 
 async def _person(db_session, name: str) -> User:
@@ -923,9 +924,14 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
     made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     ctx = SimpleNamespace(
-        task=SimpleNamespace(payload={"work_task_id": child.id}), public_base_url=BASE
+        task=SimpleNamespace(id=0, payload={"work_task_id": child.id}), public_base_url=BASE
     )
-    intake = SimpleNamespace(session_key=f"work:{child.code}", chat_type="single", bot=helper)
+    intake = SimpleNamespace(
+        session_key=f"work:{child.code}",
+        chat_type="single",
+        bot=helper,
+        speaker=SimpleNamespace(user_id=child.principal_user_id),
+    )
     note = await work.note(db_session, ctx, intake)
     assert "不用再问alice，直接做" in note and "合并 PR；" in note
     assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
@@ -967,8 +973,15 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
         .order_by(Task.id.desc())
     )
     assert resumed.payload["work_trigger"] == "resume" and resumed.payload["work_silent"] is True
-    ctx = SimpleNamespace(task=SimpleNamespace(payload=resumed.payload), public_base_url=BASE)
-    intake = SimpleNamespace(session_key=f"work:{root.code}", chat_type="single", bot=lead)
+    ctx = SimpleNamespace(
+        task=SimpleNamespace(id=resumed.id, payload=resumed.payload), public_base_url=BASE
+    )
+    intake = SimpleNamespace(
+        session_key=f"work:{root.code}",
+        chat_type="single",
+        bot=lead,
+        speaker=SimpleNamespace(user_id=root.principal_user_id),
+    )
     note = await work.note(db_session, ctx, intake)
     assert "回复不会发到群里" in note and "显示在卡上「最新」那一行" in note
 
@@ -984,7 +997,14 @@ async def test_follow_up_turns_stay_out_of_the_group_and_the_card_closes_the_goa
             "output": "全文",
             "digest": "记要",
             "report": "完整汇报：每件子任务谁做的、结论、是否验收",
-            "aftercare": [{"kind": "todo", "to_id": str(bob.id), "text": "给正式库开读取授权"}],
+            "aftercare": [
+                {
+                    "kind": "todo",
+                    "to_id": str(bob.id),
+                    "text": "给正式库开读取授权",
+                    "human_only": "要管理员授权",
+                }
+            ],
         },
     )
     root.status, root.waiting_on, root.summary = "done", None, "两边接口已对齐并联调通过"
@@ -1170,7 +1190,12 @@ async def test_aftercare_routes_each_item_into_a_place_someone_will_see_it(db_se
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     await _finish(db_session, child, "回调已改")
     items = [
-        {"kind": "todo", "to_id": str(bob.id), "text": "配好告警群"},
+        {
+            "kind": "todo",
+            "to_id": str(bob.id),
+            "text": "配好告警群",
+            "proposal": PLAN | {"bot_id": str(helper.id)},
+        },
         {"kind": "ai", "to_id": str(helper.id), "text": "补一个重试上限的自动化测试"},
         {"kind": "decide", "to_id": str(bob.id), "text": "要不要另开任务修照片同步"},
         {"kind": "notice", "to_id": str(alice.id), "text": "退回单以后按拆单金额算"},
@@ -1252,6 +1277,16 @@ async def test_aftercare_is_checked_before_delivery_is_recorded(db_session):
         [{"kind": "todo", "to_id": "运营", "text": "看一眼"}],
         [{"kind": "maybe", "to_id": str(bob.id), "text": "看一眼"}],
         [{"kind": "todo", "to_id": str(bob.id), "text": ""}],
+        # 派给人的没写方案、也没写为什么只能由人做。
+        [{"kind": "todo", "to_id": str(bob.id), "text": "看一眼"}],
+        [
+            {
+                "kind": "todo",
+                "to_id": str(bob.id),
+                "text": "看一眼",
+                "proposal": PLAN | {"bot_id": "x"},
+            }
+        ],
         [{"kind": "ai", "to_id": str(bob.id), "text": "补测试"}],
         [
             {"kind": "check", "to_id": str(bob.id), "text": "看一眼"},

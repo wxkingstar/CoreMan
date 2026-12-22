@@ -64,6 +64,19 @@ const planHead = computed(() => {
   return t('workTasks.releasePlanPrs', { n: p.count })
 })
 
+// 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
+const proposal = computed(() => {
+  const p = props.ask.proposal
+  if (!p) return []
+  return [
+    { label: t('workTasks.planAction'), text: p.action },
+    { label: t('workTasks.planBot'), text: t('workTasks.planBotAs', { name: p.bot_name }) },
+    { label: t('workTasks.planImpact'), text: p.impact },
+    { label: t('workTasks.planVerify'), text: p.verify },
+    { label: t('workTasks.planRollback'), text: p.rollback },
+  ]
+})
+
 const contextLines = computed(() => {
   if (props.compact || !props.ask.context_full) return []
   return props.ask.context_full
@@ -153,6 +166,26 @@ async function submit(option: string): Promise<void> {
       class="muted"
     >
       {{ ask.why }}
+    </div>
+    <dl
+      v-if="proposal.length"
+      class="task-ask-proposal"
+      data-test="ask-proposal"
+    >
+      <template
+        v-for="line in proposal"
+        :key="line.label"
+      >
+        <dt>{{ line.label }}</dt>
+        <dd>{{ line.text }}</dd>
+      </template>
+    </dl>
+    <div
+      v-if="ask.human_only"
+      class="task-ask-said"
+      data-test="ask-human-only"
+    >
+      {{ t('workTasks.humanOnly', { reason: ask.human_only }) }}
     </div>
     <div
       v-if="ask.merge"
@@ -406,6 +439,9 @@ async function submit(option: string): Promise<void> {
 .task-ask.compact { padding: 6px 8px; margin-top: 6px; }
 .task-ask-question { font-weight: 600; }
 .task-ask-said { font-size: 13px; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.task-ask-proposal { display: grid; grid-template-columns: max-content 1fr; gap: 4px 10px; margin: 0; font-size: 13px; line-height: 1.6; }
+.task-ask-proposal dt { color: var(--el-text-color-secondary); }
+.task-ask-proposal dd { margin: 0; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
 .task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }

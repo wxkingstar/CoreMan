@@ -113,7 +113,11 @@ async def test_stuck_with_a_handler_goes_to_that_person_and_their_comment_resume
         row,
         bot,
         "report_stuck",
-        {"reason": "要 bob 开数据库写权限", "handler_id": str(bob.id)},
+        {
+            "reason": "要 bob 开数据库写权限",
+            "handler_id": str(bob.id),
+            "human_only": "只有管理员能开权限",
+        },
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
@@ -146,7 +150,11 @@ async def test_unclear_handler_lets_the_requester_pick_from_suggestions(
         row,
         bot,
         "report_stuck",
-        {"reason": "要有人开数据库写权限", "candidate_ids": [str(bob.id), str(carol.id)]},
+        {
+            "reason": "要有人开数据库写权限",
+            "candidate_ids": [str(bob.id), str(carol.id)],
+            "human_only": "只有管理员能开权限",
+        },
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
@@ -171,6 +179,7 @@ async def test_unclear_handler_lets_the_requester_pick_from_suggestions(
     await db_session.commit()
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
+    assert row.ask["human_only"] == "只有管理员能开权限"
     assert row.waiting_on["user_id"] == str(bob.id)
     assert await _queued(db_session, row) == []
 
