@@ -747,10 +747,10 @@ class RuntimeAgent(Agent):
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
         ]
 
-    def parking_busy(self, directory: str) -> set[str] | None:
-        """config.json 的 park_worktrees 列出的员工目录才收；在跑的轮次、还在后台干活的会话、开着
-        （或一天内起过）开发环境预览的 worktree 不碰。"""
-        if self.workspace(directory).name not in (self.daemon.config.get("park_worktrees") or []):
+    def parking_busy(self) -> set[str] | None:
+        """在跑的轮次、还在后台干活的会话、开着（或一天内起过）开发环境预览的 worktree 不碰；
+        config.json 里 park_worktrees 设为 false 的节点一个都不收。"""
+        if self.daemon.config.get("park_worktrees", True) is False:
             return None
         busy = {str(info.get("session_id")) for info in list(self.daemon.task_info.values())}
         busy.update(self.daemon.live_table.ids())

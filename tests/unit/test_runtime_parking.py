@@ -80,6 +80,14 @@ def skip(tree):
     edit(tree)
 
 
+def lfs(tree):
+    """仓库用 LFS 存大文件（这里没有真的过滤器，只看属性）。"""
+    (tree / ".gitattributes").write_text("*.bin filter=lfs\n")
+    (tree / "big.bin").write_text("x")
+    git(tree, "add", ".")
+    git(tree, "commit", "-q", "-m", "lfs")
+
+
 def empty(tree):
     for name in git(tree, "ls-files").splitlines():
         (tree / name).unlink()
@@ -93,6 +101,7 @@ def empty(tree):
         (add_file, "changed"),
         (hide, "hidden_changes"),
         (skip, "hidden_changes"),
+        (lfs, "lfs"),
         (empty, "no_files"),
         (lambda t: (worktree.admin_dir(t) / "MERGE_HEAD").touch(), "git_in_progress"),
         (lambda t: (worktree.admin_dir(t) / "index").write_text("broken"), "unreadable"),
@@ -172,7 +181,7 @@ def test_parked_worktree_comes_back_as_it_was_on_next_use(tree):
     assert not (worktree.admin_dir(tree) / worktree.REBUILD_MARK).exists()
 
 
-@pytest.mark.parametrize("change", [edit, stage, add_file, hide, skip, empty])
+@pytest.mark.parametrize("change", [edit, stage, add_file, hide, skip, lfs, empty])
 def test_park_leaves_a_worktree_with_anything_to_lose_alone(tree, change):
     change(tree)
     before = snapshot(tree)
@@ -265,11 +274,12 @@ def node(tree, tmp_path):
     return Daemon(config)
 
 
-def test_only_listed_workspaces_are_parked(node, tree, capsys):
+def test_every_assigned_workspace_is_parked_unless_the_node_opts_out(node, tree, capsys):
     agent = RuntimeAgent(node, "claude", "r1")
+    node.config["park_worktrees"] = False
     agent.park_worktrees(["bot"])
     assert (tree / "app.py").exists()
-    node.config["park_worktrees"] = ["bot"]
+    del node.config["park_worktrees"]
     # 换机正占着操作锁：这次跳过。
     done = threading.Event()
     held = threading.Event()
@@ -286,14 +296,14 @@ def test_only_listed_workspaces_are_parked(node, tree, capsys):
     assert (tree / "app.py").exists()
     done.set()
     thread.join()
-    agent.park_worktrees(["bot"])
+    # 分配里有一个目录用不了，不耽误别的。
+    agent.park_worktrees(["../elsewhere", "bot"])
     assert not (tree / "app.py").exists()
     assert '"worktrees_parked", "count": 1' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("why", ["turn", "live", "preview", "preview_state"])
 def test_worktree_in_use_elsewhere_is_not_parked(node, tree, why):
-    node.config["park_worktrees"] = ["bot"]
     state = node.data_dir / "dev-preview" / "state.json"
     if why == "turn":
         node.task_info["t"] = {"session_id": "s1", "provider": "codex"}
