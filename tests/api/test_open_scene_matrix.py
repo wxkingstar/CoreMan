@@ -166,11 +166,13 @@ wecom_group     Y   Y   Y   Y   Y   Y    -   -   Y   -   -   Y   Y   -    -   - 
 
 @dataclass(frozen=True)
 class Opened:
-    """开轮的结果里交给运行时的那两样。"""
+    """开轮的结果里交给运行时的那几样。"""
 
     cipher: Any
     env: dict[str, str]
     system: str
+    # 写在用户消息开头的本轮块
+    turn: str
 
     @property
     def mcps(self) -> dict[str, str]:
@@ -366,7 +368,8 @@ async def open_turn(w: World, handler: ChatTaskHandler, task: Task) -> Opened:
     async with ctx.session_factory() as session:
         pre = await handler._open(session, ctx, intake, relay, ctx.clock())
         await session.commit()
-    return Opened(ctx.cipher, pre.request.env_vars, pre.request.system_prompt)
+    request = pre.request
+    return Opened(ctx.cipher, request.env_vars, request.system_prompt, request.turn_context)
 
 
 async def running(w: World, task_id: int) -> Task:
@@ -612,9 +615,9 @@ async def discussion(w: World) -> tuple[ChatTaskHandler, Task]:
 # ---- 写进后台阶段 ---------------------------------------------------------------------------
 
 
-@scene
-async def live_join(w: World) -> tuple[ChatTaskHandler, Task]:
-    bot, user, task = await employee(w)
+async def still_running(w: World, task: Task, user: User) -> None:
+    """这个会话上一轮留下的后台任务还在跑，开工的就是他本人。"""
+    bot = await w.session.get(Bot, task.bot_id)
     relay = await w.session.get(RelayServer, bot.relay_server_id)
     info = await sessions.get_or_create(
         w.session,
@@ -624,7 +627,6 @@ async def live_join(w: World) -> tuple[ChatTaskHandler, Task]:
         ttl_hours=72,
         speaker_user_id=user.id,
     )
-    # 这个会话上一轮留下的后台任务还在跑，开工的就是他本人。
     w.session.add(
         BackgroundRun(
             bot_id=bot.id,
@@ -641,6 +643,12 @@ async def live_join(w: World) -> tuple[ChatTaskHandler, Task]:
         )
     )
     await w.session.commit()
+
+
+@scene
+async def live_join(w: World) -> tuple[ChatTaskHandler, Task]:
+    _, user, task = await employee(w)
+    await still_running(w, task, user)
     return ChatTaskHandler(), task
 
 
@@ -1014,6 +1022,38 @@ async def test_open_mounts_what_the_table_says(world, name):
     assert (group_dispatch.LEAD_POLICY in turn.system) is (name in {"lead", "discussion"})
     in_conversation = "task" in mounted and "work" not in mounted and name != "asst_owner_dm"
     assert (work_task_tools.CHAT_POLICY in turn.system) is in_conversation
+
+
+@pytest.mark.parametrize(
+    ("backend", "every_turn"),
+    [("claude", False), ("opencode", False), ("codex", True), ("antigravity", True)],
+)
+async def test_lead_rules_reach_the_model_on_every_backend(world, backend, every_turn):
+    """牵头的规则：每轮重发 system prompt 的后端只写在那里。Codex 只在新建、压缩会话时读，
+    Antigravity 只在新建会话时送一次：每轮写进本轮块，不能只靠开头那一份。"""
+    handler, task = await lead(world)
+    bot = await world.session.get(Bot, task.bot_id)
+    relay = await world.session.get(RelayServer, bot.relay_server_id)
+    node = await world.session.get(RuntimeNode, relay.runtime_node_id)
+    node.capabilities = {**node.capabilities, backend: node.capabilities["claude"]}
+    relay.model_provider = backend
+    await world.session.commit()
+
+    turn = await open_turn(world, handler, task)
+    rules = group_dispatch.LEAD_POLICY.strip()
+    assert work_task_tools.MOUNT_KEY in turn.mcps  # 工具挂上了，这一轮真的在做任务
+    assert (rules in turn.system, rules in turn.turn) == (not every_turn, every_turn)
+    assert "这件事由你牵头，照「牵头一件事」的规则推进" in turn.turn
+
+
+async def test_lead_rules_go_along_when_a_turn_joins_a_running_process(world):
+    """写进后台阶段的进程：它的 system prompt 是开工那一轮的，新的送不进去，规则随本轮块带上。"""
+    handler, task = await lead(world)
+    row = await world.session.scalar(select(WorkTask))
+    await still_running(world, task, await world.session.get(User, row.principal_user_id))
+    turn = await open_turn(world, handler, task)
+    assert "live_join" in (await running(world, task.id)).payload
+    assert group_dispatch.LEAD_POLICY.strip() in turn.turn
 
 
 @pytest.mark.parametrize("build", [asst_visitor, asst_stranger])

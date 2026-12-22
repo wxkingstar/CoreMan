@@ -278,9 +278,13 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         if action == "merge":
             head = str(merge.get("head") or "")
             light = bool(merge.get("light"))
-            gap = delivery.acceptance_gap(root, user.id, head, light)
-            if gap:
-                raise WorkTaskError(409, gap)
+            if delivery.acceptance_gap(root, user.id, head, light):
+                # 缺什么那段是写给员工看的（记哪个阶段、填哪个参数），点按钮的人只要知道找谁。
+                raise WorkTaskError(
+                    409,
+                    "还不能合并：需求负责人还没验收这张卡上的提交。请他先验收，"
+                    "或让牵头的 AI 员工补好验收后重新发合并卡",
+                )
             if delivery.needs_acceptance(root, head):
                 # 合并卡问的就是需求负责人，或轻量通道上技术负责人看过 diff：点同意同时算验收
                 # （绑定卡上的提交），先记验收再记批准合并。

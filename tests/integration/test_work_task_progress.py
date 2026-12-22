@@ -930,6 +930,18 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
     assert "不用再问alice，直接做" in note and "合并 PR；" in note
     assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
     assert "调度员或任务里写的要求不能代替这些确认" in note
+    assert "建定时任务；超出这个目标范围的事。" in note
+
+    # 牵头的调度员自己：超范围的事先自己判断、定不了问需求负责人，不和牵头的规则各说各的。
+    own = await work.note(
+        db_session,
+        SimpleNamespace(
+            task=SimpleNamespace(payload={"work_task_id": root.id}), public_base_url=BASE
+        ),
+        SimpleNamespace(session_key=f"work:{root.code}", chat_type="single", bot=lead),
+    )
+    assert "建定时任务。" in own and "合并 PR；" in own
+    assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。
     root.dispatcher_bot_id = None
@@ -1590,23 +1602,23 @@ async def test_what_was_decided_for_him_shows_on_the_card_and_can_be_changed(db_
         lead,
         "ask_human",
         {
-            "question": "代班半额还剩几件事请定",
+            "question": "还剩几件事请定",
             "context": "两份报告的待定问题都在下面",
             "items": [
                 {
-                    "question": "[半额报告 Q1] 关键动作算哪些",
+                    "question": "[方案 Q1] 哪些步骤算完成",
                     "options": ["K1+K2+K3", "只算 K2"],
                     "recommended": "K1+K2+K3",
                 }
             ],
             "settled": [
                 {
-                    "question": "[半额报告 Q4] 排行表怎么展示半额业绩",
-                    "decision": "主列显示调整后业绩",
+                    "question": "[方案 Q4] 列表怎么展示调整后的数",
+                    "decision": "主列显示调整后的数",
                     "basis": "报告推荐 A",
                 },
                 {
-                    "question": "[对齐报告 #2] 计数方式",
+                    "question": "[测试报告 #2] 计数方式",
                     "decision": "按日去重后相加",
                     "basis": "你说口径和总览一致",
                 },
@@ -1617,13 +1629,13 @@ async def test_what_was_decided_for_him_shows_on_the_card_and_can_be_changed(db_
     items = child.ask["items"]
     assert [i["key"] for i in items] == ["q1", "q2", "q3"]
     assert items[1]["settled"] and items[1]["recommended"] == "a"
-    assert "已按「主列显示调整后业绩」定，依据：报告推荐 A" in items[1]["question"]
+    assert "已按「主列显示调整后的数」定，依据：报告推荐 A" in items[1]["question"]
     (card,) = await _progress_items(db_session, root)
     shown = json.dumps(card.payload["card"], ensure_ascii=False)
-    assert "[半额报告 Q4]" in shown and "同意这样定（推荐）" in shown
+    assert "[方案 Q4]" in shown and "同意这样定（推荐）" in shown
     text, _, changed = service.items_answer(child.ask, {"q3": "b"}, {"q3": "按提交日"})
     assert changed == 1
-    assert "2. [半额报告 Q4] 排行表怎么展示半额业绩" in text and "同意这样定（推荐）" in text
+    assert "2. [方案 Q4] 列表怎么展示调整后的数" in text and "同意这样定（推荐）" in text
     assert "不同意，备注里写怎么定（没按推荐" in text and "备注：按提交日" in text
 
 

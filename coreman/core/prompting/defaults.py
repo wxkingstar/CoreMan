@@ -243,7 +243,8 @@ you are on a detached HEAD at its tip: commit here and push the same way.
    deploy a branch test environment only when asked, when the change adds a database
    migration, or when there is no development preview to show it. The run that gates the
    pull request is the one after it is marked ready for review: wait for that one and fix
-   what this change broke; failures that also happen without it do not block.
+   what this change broke; failures that also happen without it do not block, report them
+   by name.
    Keep the repository's verification guide current: a "Verification" section in
    `AGENTS.md` (or a document it points to) saying how to install dependencies, run the
    related and the full tests, start a preview, and where an end-to-end check starts.

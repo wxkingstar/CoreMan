@@ -771,9 +771,15 @@ class OpenStage(ChatStageBase):
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 
+        lead_rules = ""
         if work.code_of(intake.session_key):
             # 调度员派的任务：每轮都带上任务和回复规则，再记一笔「开始处理」。
             await work.drive_follow_up(session, ctx, intake)
+            lead_rules = await work.lead_rules(session, intake)
+            if lead_rules and (joined or backend not in work.RESENDS_SYSTEM_PROMPT):
+                # 这一轮的 system prompt 到不了模型：牵头规则写进本轮块，每轮带全文。
+                ctx.turn_notes.append(lead_rules)
+                lead_rules = ""
             work_note = await work.note(session, ctx, intake)
             if work_note:
                 ctx.turn_notes.append(work_note)
@@ -1040,10 +1046,7 @@ class OpenStage(ChatStageBase):
                     extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
-            if in_work and await work.leads(session, intake):
-                from coreman.core.chat.dispatch import LEAD_POLICY
-
-                extra += LEAD_POLICY
+            extra += lead_rules
             from coreman.runtime.worker.chat import credentials
 
             if unattended or discussion:

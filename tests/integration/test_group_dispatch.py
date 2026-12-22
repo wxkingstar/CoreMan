@@ -745,6 +745,7 @@ async def test_new_task_note_carries_results_of_related_finished_tasks(db_sessio
         SimpleNamespace(session_key=dispatch.work_session_key(new.code), chat_type="group"),
     )
     assert "上周退货率 4.2%，主要是渠道 A" in text
+    assert "\\n" not in text  # 分行是真的换行，不是反斜杠加 n
     assert running.code not in text
     assert "接着找你" not in text
 

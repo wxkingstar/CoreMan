@@ -213,6 +213,10 @@ Feishu documents as a person (request_feishu_access):
   in artifacts. Later turns can read what they filled in with the same tools.
 
 Other rules:
+- You cannot cancel this task itself, nor assign anyone a separate new task from here; people do
+  that on the task page. cancel_task only ends subtasks you gave out while leading, and
+  create_task only splits this task: when someone asks for another job on the side, put it in
+  aftercare when you submit (in a subtask, in output).
 - Use update_task for milestones in long work or when your plan changes; write human_text only
   when a person needs to know.
 - A reworked task after a failed review: fix exactly what the reason names and resubmit the full
@@ -284,7 +288,7 @@ DESCRIPTIONS = {
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
-        "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
+        "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"

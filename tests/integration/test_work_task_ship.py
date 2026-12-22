@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -445,6 +446,27 @@ async def test_merge_card_to_the_requirement_owner_counts_as_acceptance(
     await _click(db_session, question, alice, "merge_ok")
     stages = [h["stage"] for h in row.delivery["history"]]
     assert stages[-2:] == ["accepted", "merge_approved"]
+
+
+async def test_approving_a_merge_card_without_acceptance_says_who_to_ask(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发卡之后验收作废了：点同意的人看到的是该找谁，不是写给员工看的阶段名和参数。"""
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
+    )
+    question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
+    history = row.delivery["history"]
+    kept = [h for h in history if h.get("stage") != "accepted"]
+    # 没有验收记录，和验收的是旧提交，都一样。
+    for past in (kept, [*kept, {"stage": "accepted", "head": "d" * 40}]):
+        row.delivery = {**row.delivery, "history": past}
+        await db_session.commit()
+        with pytest.raises(WorkTaskError) as refused:
+            await _click(db_session, question, bob, "merge_ok")
+        assert refused.value.status == 409 and "请他先验收" in refused.value.message
+        assert not re.search(r"[a-z]+_[a-z]+|waived", refused.value.message)
+    assert gateway.calls == []
 
 
 def _files(*items: tuple[str, int, str]) -> list[dict[str, Any]]:

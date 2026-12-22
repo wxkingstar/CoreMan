@@ -70,8 +70,8 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
 - If start_task fails, relay the reason as given; do not start the work here instead.
 - Every member can see every task.
 """
-# 任务会话之外的回合接在 POLICY 后面：做任务的那一轮自己能派、能取消子任务，建飞书文档的做法在
-# `agent_tools.TASK_POLICY` 里，放进去就和那边的规则对不上。
+# 任务会话之外的回合接在 POLICY 后面：做任务的那一轮自己能派子任务（牵头的调度员还能取消自己
+# 派的），怎么取消、怎么建飞书文档写在 `agent_tools.TASK_POLICY` 里，放进去就和那边对不上。
 CHAT_POLICY = """\
 - You cannot reassign or cancel tasks from this conversation, nor assign new ones unless you
   have the create_task tool; people do that on the task page.
