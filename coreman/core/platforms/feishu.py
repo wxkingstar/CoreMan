@@ -202,7 +202,9 @@ class FeishuClient:
             raise FeishuError(-2, "missing message identifier")
         return message_id
 
-    async def pages(self, path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+    async def pages(
+        self, path: str, params: dict[str, Any], *, items_key: str = "items"
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
         seen: set[str] = set()
         page_token = ""
@@ -213,8 +215,8 @@ class FeishuClient:
             data = body.get("data")
             if not isinstance(data, dict):
                 raise FeishuError(-2, "invalid directory page")
-            # 结果为空时飞书省略 items（如没有直属成员的部门只返回 has_more=false）。
-            batch = data.get("items", [])
+            # 结果为空时飞书省略列表字段（如没有直属成员的部门只返回 has_more=false）。
+            batch = data.get(items_key, [])
             if not isinstance(batch, list):
                 raise FeishuError(-2, "invalid directory page")
             if any(not isinstance(row, dict) for row in batch):
