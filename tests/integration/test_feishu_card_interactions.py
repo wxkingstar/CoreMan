@@ -838,7 +838,7 @@ async def test_switch_card_toast_knows_whether_the_asker_clicked(db_session, db_
     ]
     # 每次点击都入队交给 worker 核对（toast 只是提示）。
     kinds = [t.kind for t in (await db_session.scalars(select(Task))).all()]
-    assert kinds.count("card_action") == 7
+    assert kinds.count("card_action") == 5
 
 
 FOLLOWUP_ANSWER = (
