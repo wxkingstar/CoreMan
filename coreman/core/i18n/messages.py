@@ -475,6 +475,17 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 运行告警",
         "alert_recovered": "CoreMan 告警恢复",
         "alert_queue": "任务持续积压，请检查 worker 容量与运行状态。",
+        "alert_queue_blocked": (
+            "对话被卡住的任务挡住：AI 员工「{bot}」的任务 {task} 已经 {minutes} 分钟没有输出，"
+            "同一对话里有 {waiting} 条消息在等它。这不是 worker 容量问题，"
+            "请查看这条任务，确认卡死后停止它。"
+        ),
+        "alert_queue_blocked_recovered": "任务 {task} 不再挡住对话。",
+        "alert_queue_held": (
+            "有任务一直轮不到处理，不是 worker 容量问题：AI 员工{bots}的工作目录没有就绪，"
+            "或同一对话前面的任务被推迟了（等额度、等重试）。任务 {tasks}。"
+        ),
+        "alert_queue_held_recovered": "一直轮不到处理的任务已经恢复。",
         "alert_outbox": "存在发送失败消息，请检查通知权限、应用可用范围与失败出站记录。",
         "alert_task_failure": "最近十分钟任务失败率超过阈值，请查看运行记录。",
         "alert_reaper": "检测到 worker 失联任务，已由看护流程收尾。",
@@ -1108,6 +1119,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 運用アラート",
         "alert_recovered": "CoreMan アラート復旧",
         "alert_queue": ("タスクの滞留が続いています。worker の容量と稼働状態を確認してください。"),
+        "alert_queue_blocked": (
+            "止まっているタスクが会話をふさいでいます：AI 社員「{bot}」のタスク {task} は "
+            "{minutes} 分間出力がなく、同じ会話で {waiting} 件のメッセージが待っています。"
+            "worker の容量の問題ではありません。タスクを確認し、固まっていれば停止してください。"
+        ),
+        "alert_queue_blocked_recovered": "タスク {task} は会話をふさがなくなりました。",
+        "alert_queue_held": (
+            "処理の順番が回ってこないタスクがあります。worker の容量の問題ではありません："
+            "AI 社員{bots}の作業ディレクトリが準備できていないか、同じ会話の前のタスクが"
+            "延期されています（利用枠や再試行の待ち）。タスク {tasks}。"
+        ),
+        "alert_queue_held_recovered": "順番待ちだったタスクは復旧しました。",
         "alert_outbox": (
             "送信失敗があります。通知権限、アプリの利用範囲、送信履歴を確認してください。"
         ),
