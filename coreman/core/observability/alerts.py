@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.bus import outbox
+from coreman.core.bus import outbox, tasks
+from coreman.core.chat import liveness
 from coreman.core.db.models import (
     AlertState,
     AppLease,
@@ -28,9 +31,36 @@ from coreman.core.i18n.messages import msg
 
 # 自动换运行时的告警按这么久之内的记录判断。
 AUTO_SWITCH_WINDOW = timedelta(minutes=30)
+# 排队等了这么久才算滞留。
+QUEUE_WAIT = timedelta(seconds=300)
+# 前面那条任务这么久没有输出，才算把对话挡住了：与卡片上标「疑似卡住」同一个时长。
+SILENT = timedelta(seconds=liveness.STUCK_SECONDS)
+# 正文带参数的告警，恢复时用另一句：参数只在触发那一刻有，不落库。
+_RECOVERED_TEXT = {
+    "alert_queue_blocked": "alert_queue_blocked_recovered",
+    "alert_queue_held": "alert_queue_held_recovered",
+}
 
 
-async def emit(session: AsyncSession, row: AlertState, *, recovered: bool) -> None:
+def alert_text(
+    row: AlertState, locale: str, *, recovered: bool, params: Mapping[str, object] | None = None
+) -> str:
+    title = msg("alert_recovered" if recovered else "alert_firing", locale)
+    if recovered and row.message_key in _RECOVERED_TEXT:
+        # 按任务报的告警，键的最后一段就是任务号。
+        body = msg(_RECOVERED_TEXT[row.message_key], locale, task=row.key.rsplit(":", 1)[-1])
+    else:
+        body = msg(row.message_key, locale, **(params or {}))
+    return f"{title}\n{body}"
+
+
+async def emit(
+    session: AsyncSession,
+    row: AlertState,
+    *,
+    recovered: bool,
+    params: Mapping[str, object] | None = None,
+) -> None:
     setting = await session.get(Setting, "alert_channels")
     channels = setting.value.get("channels", []) if setting else []
     for channel in channels:
@@ -52,11 +82,7 @@ async def emit(session: AsyncSession, row: AlertState, *, recovered: bool) -> No
         if not identity:
             continue
         phase = "recovered" if recovered else "firing"
-        content = (
-            msg("alert_recovered" if recovered else "alert_firing", user.locale or "zh")
-            + "\n"
-            + msg(row.message_key, user.locale or "zh")
-        )
+        content = alert_text(row, user.locale or "zh", recovered=recovered, params=params)
         await outbox.add(
             session,
             bot_id=None,
@@ -83,6 +109,7 @@ async def observe(
     now: datetime,
     *,
     delay: int = 0,
+    params: Mapping[str, object] | None = None,
 ) -> bool:
     row = await session.get(AlertState, key, with_for_update=True)
     if row is None:
@@ -108,11 +135,61 @@ async def observe(
         row.generation += 1
     if not row.firing and row.first_seen_at and now - row.first_seen_at >= timedelta(seconds=delay):
         row.firing = True
-        await emit(session, row, recovered=False)
+        await emit(session, row, recovered=False, params=params)
         await session.flush()
         return True
     await session.flush()
     return False
+
+
+@dataclass
+class Backlog:
+    """排队超过 `QUEUE_WAIT` 的任务按原因分开。
+
+    Attributes:
+        claimable: 有任务本来可以被认领却没人领：worker 不够或没在干活
+        blocked: 同一对话前面的任务很久没有输出：{那条任务: 告警文案的参数}
+        held: 不能认领、前面也没有任务在跑（工作目录未就绪、前面的任务被推迟）：[(任务, 员工名)]
+    """
+
+    claimable: bool = False
+    blocked: dict[int, dict[str, object]] = field(default_factory=dict)
+    held: list[tuple[int, str]] = field(default_factory=list)
+
+
+async def _backlog(session: AsyncSession, now: datetime) -> Backlog:
+    rows = await tasks.long_waiting(session, before=now - QUEUE_WAIT)
+    out = Backlog()
+    # 排在这些任务后面的只是跟着等，原因算在它们头上。
+    heads = {
+        (row["bot_id"], row["session_key"])
+        for row in rows
+        if row["workspace_ready"] and row["session_free"]
+    }
+    out.claimable = bool(heads)
+    waiting: dict[int, set[int]] = {}
+    for row in rows:
+        if row["workspace_ready"] and row["session_free"]:
+            continue
+        if not row["workspace_ready"] or row["holder_id"] is None:
+            behind_head = (row["bot_id"], row["session_key"]) in heads
+            held = (row["id"], row["bot_name"])
+            if not (row["workspace_ready"] and behind_head) and held not in out.held:
+                out.held.append(held)
+            continue
+        # 已知的长等待（后台命令、sleep）也照样算没有输出：后面确实有人在等，由看告警的人判断。
+        seen = [liveness.parse_time(row["holder_activity"]), row["holder_started"]]
+        last = max(at for at in seen if at is not None)
+        if now - last < SILENT:
+            continue
+        waiting.setdefault(row["holder_id"], set()).add(row["id"])
+        out.blocked[row["holder_id"]] = {
+            "bot": row["bot_name"],
+            "task": row["holder_id"],
+            "minutes": int((now - last).total_seconds() // 60),
+            "waiting": len(waiting[row["holder_id"]]),
+        }
+    return out
 
 
 async def tick(session: AsyncSession, now: datetime) -> None:
@@ -120,21 +197,35 @@ async def tick(session: AsyncSession, now: datetime) -> None:
     if not await session.scalar(text("SELECT pg_try_advisory_xact_lock(721309130017)")):
         return
     await session.execute(text("SET LOCAL statement_timeout = 2000"))
-    queued, oldest = (
-        await session.execute(
-            select(func.count(), func.min(Task.run_after)).where(
-                Task.status == "queued", Task.run_after <= now
-            )
-        )
-    ).one()
+    queued = await session.scalar(
+        select(func.count()).where(Task.status == "queued", Task.run_after <= now)
+    )
+    backlog = await _backlog(session, now)
     await observe(
         session,
         "queue",
-        queued >= 100 or bool(oldest and now - oldest > timedelta(seconds=300)),
+        (queued or 0) >= 100 or backlog.claimable,
         "alert_queue",
         now,
         delay=300,
     )
+    await observe(
+        session,
+        "queue:held",
+        bool(backlog.held),
+        "alert_queue_held",
+        now,
+        delay=300,
+        params={
+            "bots": "、".join(f"「{name}」" for name in dict.fromkeys(n for _, n in backlog.held)),
+            "tasks": "、".join(str(task_id) for task_id, _ in backlog.held[:5]),
+        },
+    )
+    # 按挡住对话的那条任务报：它结束或又有输出后，不再出现在这里，由末尾的清理发恢复通知。
+    for task_id, params in backlog.blocked.items():
+        await observe(
+            session, f"queue:blocked:{task_id}", True, "alert_queue_blocked", now, params=params
+        )
     failed = await session.scalar(
         select(func.count())
         .select_from(OutboxItem)
@@ -177,7 +268,8 @@ async def tick(session: AsyncSession, now: datetime) -> None:
         )
     )
     await observe(session, "wecom_provision", bool(drifted), "alert_wecom_provision", now)
-    seen = {"queue", "outbox", "task_failure", "reaper", "wecom_provision"}
+    seen = {"queue", "queue:held", "outbox", "task_failure", "reaper", "wecom_provision"}
+    seen |= {f"queue:blocked:{task_id}" for task_id in backlog.blocked}
     # 自动换运行时：用了跨底座、各处都没余量、候选全都没换成。按最近的记录判断，一段时间内
     # 不论涉及几位员工、几条消息都只报一次，记录不再出现后自动恢复。
     window = now - AUTO_SWITCH_WINDOW
