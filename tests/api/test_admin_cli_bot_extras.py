@@ -40,7 +40,7 @@ from tests.fakes.runtime_node import add_node_relay
 from tests.integration.test_human_collaboration import setup as human_setup
 from tests.integration.worker_helpers import seed_bot
 
-MODEL = "claude-sonnet-5-5"
+MODEL = "claude-sonnet-5-6"
 
 
 @pytest.fixture
@@ -289,22 +289,22 @@ async def test_switch_relay_previews_first_and_approvers(cli, db_session, monkey
     assert bot.relay_server_id != target.id
     # 同一运行时只换模型：不预览目录，同样要 --yes 才执行
     code, out, _ = await cli(
-        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-5",
+        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-6",
         "--as", "creator",
     )  # fmt: skip
     assert code == 0 and "--yes" in out
     code, _, err = await cli(
-        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-5", "--yes",
+        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-6", "--yes",
         "--as", "bob",
     )  # fmt: skip
     assert code == 1 and err.strip()
     code, out, err = await cli(
-        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-5", "--yes",
+        "bots", "switch-relay", "sales_bot", "node-1", "--model", "claude-opus-5-6", "--yes",
         "--as", "creator",
     )  # fmt: skip
-    assert code == 0 and "claude-opus-5-5" in out, err
+    assert code == 0 and "claude-opus-5-6" in out, err
     await db_session.refresh(bot)
-    assert bot.model == "claude-opus-5-5"
+    assert bot.model == "claude-opus-5-6"
 
     code, _, _ = await cli("bots", "approvers-set", "sales_bot", "alice", "--as", "ops")
     assert code == 1

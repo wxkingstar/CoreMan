@@ -10,8 +10,8 @@ def test_backend_is_listed_and_recognised_by_prefix_or_provider():
     assert backend_of("antigravity/gemini-4-neon") == "antigravity"
     assert backend_of("gemini-4-neon", "antigravity") == "antigravity"
     # 同名 Claude 模型挂在 Antigravity 下时仍走 Antigravity。
-    assert backend_of("antigravity/claude-opus-5-5") == "antigravity"
-    assert backend_of("claude-opus-5-5") == "claude"
+    assert backend_of("antigravity/claude-opus-5-6") == "antigravity"
+    assert backend_of("claude-opus-5-6") == "claude"
 
 
 def test_effort_levels_follow_antigravity_not_the_vendor_table():
@@ -23,9 +23,9 @@ def test_effort_levels_follow_antigravity_not_the_vendor_table():
         "supports_xhigh": False,
         "supports_max": False,
     }
-    # Claude Opus 5.5 原生支持 xhigh / max，在 Antigravity 里只到 high。
-    assert known_effort_flags("claude-opus-5-5")["supports_max"] is True
-    assert known_effort_flags("antigravity/claude-opus-5-5") == {
+    # Claude Opus 5.6 原生支持 xhigh / max，在 Antigravity 里只到 high。
+    assert known_effort_flags("claude-opus-5-6")["supports_max"] is True
+    assert known_effort_flags("antigravity/claude-opus-5-6") == {
         "supports_xhigh": False,
         "supports_max": False,
     }

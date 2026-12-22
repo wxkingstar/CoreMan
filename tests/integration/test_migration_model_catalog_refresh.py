@@ -1,4 +1,4 @@
-"""迁移 0051、0055、0061：新增最新模型、退役被替代的模型，机器人与白名单跟着换。"""
+"""模型目录迁移：新增最新模型、退役被替代的模型，机器人与白名单跟着换。"""
 
 from __future__ import annotations
 
@@ -308,3 +308,61 @@ def test_0061_keeps_only_latest_claude_of_each_line(migrated_database: str) -> N
     ]
     # 同系列多个退役模型只留一个新模型，占第一个的位置。
     assert relays == [("claude-restricted", ["claude-sonnet-5-5", "claude-fable-5-1"], 2)]
+
+
+def test_0217_upgrades_opus_and_sonnet(migrated_database: str) -> None:
+    cfg = alembic_config(migrated_database)
+    command.downgrade(cfg, "0216")
+    snapshot = "vllm/claude-sonnet-5-5-20261009"
+    try:
+        asyncio.run(
+            _execute(
+                migrated_database,
+                ("TRUNCATE model_catalog", {}),
+                _model("claude", "claude-opus-5-5"),
+                _model("claude", "claude-sonnet-5-5", default=True),
+                _model("claude", "claude-sonnet-5-6", retired=True),
+                _model("claude", "claude-haiku-5-5"),
+                _model("antigravity", "antigravity/claude-opus-5-5"),
+                (
+                    "INSERT INTO users (login_name, display_name) "
+                    "VALUES ('migration-owner', 'Owner')",
+                    {},
+                ),
+                (INSERT_BOT, {"key": "opus", "model": "claude-opus-5-5", "effort": "max"}),
+                (INSERT_BOT, {"key": "sonnet", "model": snapshot, "effort": "xhigh"}),
+                (
+                    INSERT_RELAY,
+                    {
+                        "name": "restricted",
+                        "provider": "claude",
+                        "mode": "restricted",
+                        "models": [snapshot, "claude-opus-5-5", "claude-sonnet-5-6"],
+                    },
+                ),
+            )
+        )
+        command.upgrade(cfg, "0217")
+        assert asyncio.run(
+            _rows(
+                migrated_database, "SELECT model, is_default, retired FROM model_catalog ORDER BY 1"
+            )
+        ) == [
+            ("antigravity/claude-opus-5-5", False, True),
+            ("antigravity/claude-opus-5-6", False, False),
+            ("claude-haiku-5-5", False, False),
+            ("claude-opus-5-5", False, True),
+            ("claude-opus-5-6", False, False),
+            ("claude-sonnet-5-5", False, True),
+            ("claude-sonnet-5-6", True, False),
+        ]
+        assert asyncio.run(
+            _rows(migrated_database, "SELECT model, effort_level, version FROM bots ORDER BY 1")
+        ) == [("claude-opus-5-6", "max", 2), ("claude-sonnet-5-6", "xhigh", 2)]
+        assert asyncio.run(
+            _rows(migrated_database, "SELECT supported_models, version FROM relay_servers")
+        ) == [(["claude-sonnet-5-6", "claude-opus-5-6"], 2)]
+    finally:
+        command.upgrade(cfg, "head")
+        asyncio.run(_execute(migrated_database, CLEANUP))
+        asyncio.run(_restore_seed(migrated_database))

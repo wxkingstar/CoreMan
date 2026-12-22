@@ -318,6 +318,12 @@ def model_catalog_seed() -> list[dict[str, object]]:
                 "sort_order": (len(listed) - index) * 10,
             }
         )
+    upgrade = scripts.get_revision("0217")
+    assert upgrade is not None
+    for old, (new, display_name) in upgrade.module.REPLACEMENTS.items():
+        previous = next(r for r in rows if r["model"] == old)
+        rows.append({**previous, "model": new, "display_name": display_name})
+        previous.update(retired=True, is_default=False)
     return rows
 
 

@@ -46,7 +46,7 @@ async def test_pending_workspace_is_not_claimed(db_session):
 async def test_migration_retains_collected_memory_when_copy_fails(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -97,7 +97,7 @@ async def test_migration_retains_collected_memory_when_copy_fails(client, db_ses
 async def test_switch_into_nonempty_unknown_directory_rejected(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -122,7 +122,7 @@ async def test_switch_into_directory_marked_by_another_bot_rejected(
 ):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -152,7 +152,7 @@ async def test_existing_mode_takes_over_unmarked_shared_directory(
     from coreman.core.db.models import RuntimeNode
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "skills"
     src_root.mkdir()
     dst_root.mkdir()
@@ -235,7 +235,7 @@ async def test_copy_moves_real_files_and_memory_before_binding(
     from coreman.core.db.models import RuntimeNode
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "destination"
     src_root.mkdir()
     dst_root.mkdir()
@@ -338,7 +338,7 @@ async def test_copy_replaces_occupied_target_with_git_and_newer_memory(
     from coreman.core.db.models import BotSkill, RuntimeNode, Skill, SkillSource
     from runtime_daemon.agent import Agent, OperationError
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     src_root, dst_root = tmp_path / "source", tmp_path / "destination"
     src_root.mkdir()
     dst_root.mkdir()
@@ -430,7 +430,7 @@ async def test_copy_replaces_occupied_target_with_git_and_newer_memory(
 async def test_copy_never_replaces_directory_of_another_employee(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -454,7 +454,7 @@ async def test_copy_never_replaces_directory_of_another_employee(client, db_sess
 async def test_copy_over_occupied_target_requires_upgraded_runtime(client, db_session, monkeypatch):
     from coreman.core.bots import workspace_transfer
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
@@ -507,14 +507,14 @@ async def test_migrating_destination_reservation_blocks_overlapping_new_workspac
 async def test_model_only_switch_and_toggle_cannot_interrupt_migration(client, db_session):
     from datetime import timedelta
 
-    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     bot.workspace_state = "migrating"
     bot.workspace_deadline = utcnow() + timedelta(minutes=30)
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
     version = bot.version
     for endpoint, body in [
-        ("switch-relay", {"relay_server_id": str(relay.id), "model": "claude-sonnet-5-5"}),
+        ("switch-relay", {"relay_server_id": str(relay.id), "model": "claude-sonnet-5-6"}),
         ("toggle", {}),
     ]:
         response = await client.post(
@@ -528,7 +528,7 @@ async def test_model_only_switch_and_toggle_cannot_interrupt_migration(client, d
 async def test_expired_same_runtime_directory_migration_can_retry(client, db_session, monkeypatch):
     from coreman.core.bots import switch_relay
 
-    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, relay, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     bot.workspace_state = "migrating"
     bot.workspace_deadline = utcnow() - timedelta(minutes=1)
     await db_session.commit()
@@ -560,7 +560,7 @@ async def _real_agents(
     from runtime_daemon.agent import Agent, OperationError
 
     model = {"codex": "codex/gpt-6.1-sol", "opencode": "opencode/demo"}.get(
-        provider, "claude-sonnet-5-5"
+        provider, "claude-sonnet-5-6"
     )
     bot, old, _ = await seed_bot(db_session, model=model)
     old.model_provider = provider
@@ -995,7 +995,7 @@ async def test_initialize_failure_still_fences_tasks_until_retry(client, db_sess
     """初始化失败是原目录本身不可用（如工作说明冲突），和迁移失败不同：任务不认领，直到重试成功。"""
     from coreman.core.bots import workspace_transfer
 
-    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, _, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     await db_session.commit()
     await login_existing(client, db_session, await db_session.get(User, bot.created_by))
 
@@ -4495,7 +4495,7 @@ async def test_presync_stops_when_the_employee_was_changed_meanwhile(
                 if change == "directory":
                     row.working_dir = row.working_dir + "-renamed"
                 elif change == "model":
-                    row.model = "claude-opus-5-5"
+                    row.model = "claude-opus-5-6"
                 elif change == "busy":
                     row.workspace_state = "busy"
                 else:
@@ -5077,7 +5077,7 @@ async def _other_switch(factory, bot, target_id, *, kind, monkeypatch):
                 other,
                 bot=row,
                 target=target,
-                model="claude-opus-5-5" if kind == "model-only" else None,
+                model="claude-opus-5-6" if kind == "model-only" else None,
                 actor=actor,
                 member_ids=set(),
                 ip=None,
@@ -6903,7 +6903,7 @@ async def test_preview_says_which_tier_it_is_and_how_sessions_continue(
     from coreman.core.bots import workspace_transfer
     from coreman.core.db.models import ChatSession
 
-    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-5")
+    bot, old, _ = await seed_bot(db_session, model="claude-sonnet-5-6")
     target = await add_node_relay(db_session, name="target")
     codex = await add_node_relay(db_session, name="other", provider="codex")
     db_session.add(

@@ -90,7 +90,7 @@ async def test_switch_relay_resolves_model(
     assert r.status_code == 200, r.text
     d = r.json()["data"]
     assert (
-        d["old_model"] == "claude-sonnet-5-5"
+        d["old_model"] == "claude-sonnet-5-6"
         and d["new_model"] == "codex/gpt-6.1-sol"
         and d["bot"]["backend"] == "codex"
     )
@@ -104,10 +104,10 @@ async def test_switch_relay_resolves_model(
     ).status_code == 422
     r = await client.post(
         f"/api/admin/bots/{bot['id']}/switch-relay",
-        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-5"},
+        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-6"},
         headers={"If-Match": f'"{v}"'},
     )
-    assert r.status_code == 200 and r.json()["data"]["new_model"] == "claude-opus-5-5"
+    assert r.status_code == 200 and r.json()["data"]["new_model"] == "claude-opus-5-6"
     audit = (
         (
             await db_session.execute(
@@ -117,7 +117,7 @@ async def test_switch_relay_resolves_model(
         .scalars()
         .all()
     )
-    assert len(audit) == 2 and audit[0].diff["model"] == ["claude-sonnet-5-5", "codex/gpt-6.1-sol"]
+    assert len(audit) == 2 and audit[0].diff["model"] == ["claude-sonnet-5-6", "codex/gpt-6.1-sol"]
 
 
 async def test_switch_relay_permissions_and_effort_downgrade(
@@ -215,7 +215,7 @@ async def test_same_relay_model_switch_skips_relay_visibility(
         created_by=owner.id,
         team_id=team.id,
         relay_server_id=hidden.id,
-        model="claude-sonnet-5-5",
+        model="claude-sonnet-5-6",
         working_dir="/d",
         # 创建者读详情会解密凭证，得是真密文
         credentials_enc=encrypt_json(
@@ -227,11 +227,11 @@ async def test_same_relay_model_switch_skips_relay_visibility(
     await db_session.refresh(bot)
     r = await client.post(
         f"/api/admin/bots/{bot.id}/switch-relay",
-        json={"relay_server_id": str(hidden.id), "model": "claude-opus-5-5"},
+        json={"relay_server_id": str(hidden.id), "model": "claude-opus-5-6"},
         headers={"If-Match": f'"{bot.version}"'},
     )
     assert r.status_code == 200, r.text
-    assert r.json()["data"]["new_model"] == "claude-opus-5-5"
+    assert r.json()["data"]["new_model"] == "claude-opus-5-6"
     moved = await client.post(
         f"/api/admin/bots/{bot.id}/switch-relay",
         json={"relay_server_id": str(hidden2.id)},
@@ -247,7 +247,7 @@ async def test_switch_relay_explicit_model_without_xhigh_is_422(
     bot, ids, _ = await _setup(client, db_session)
     row = (
         await db_session.execute(
-            select(ModelCatalog).where(ModelCatalog.model == "claude-opus-5-5")
+            select(ModelCatalog).where(ModelCatalog.model == "claude-opus-5-6")
         )
     ).scalar_one()
     row.supports_xhigh = False
@@ -260,7 +260,7 @@ async def test_switch_relay_explicit_model_without_xhigh_is_422(
     assert r.status_code == 200, r.text
     bad = await client.post(
         f"/api/admin/bots/{bot['id']}/switch-relay",
-        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-5"},
+        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-6"},
         headers={"If-Match": f'"{r.json()["data"]["version"]}"'},
     )
     assert bad.status_code == 422 and bad.json()["message"] == "该模型不支持 xhigh"
@@ -568,7 +568,7 @@ async def test_switching_in_the_request_wakes_messages_parked_for_quota(
     # 只换模型：账号没变，不提前。
     r = await client.post(
         f"/api/admin/bots/{bot.id}/switch-relay",
-        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-5"},
+        json={"relay_server_id": ids["claude01"], "model": "claude-opus-5-6"},
         headers={"If-Match": f'"{created["version"]}"'},
     )
     assert r.status_code == 200, r.text

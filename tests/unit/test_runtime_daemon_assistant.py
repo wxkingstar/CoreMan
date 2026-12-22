@@ -92,7 +92,7 @@ async def test_standard_turn_reaches_the_resident_driver_unchanged(node):
     received: list[dict] = []
     server = await fake_driver(node.socket_path("claude"), received)
     body = {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "messages": [{"role": "user", "content": "hi"}],
         "stream": True,
         "working_dir": "bot-1",
