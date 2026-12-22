@@ -36,7 +36,7 @@ export interface SystemCatalog {
 export interface CatalogSkipped { status: 'skipped'; error: string }
 export interface ApiClient {
   app_key: string; name: string; scopes: string[]; bot_ids: string[]; silent_writes: string[]; enabled: boolean; version: number; last_used_at: string | null; has_secret: boolean
-  /** 群承接配置条数（列表里给出）。 */
+  /** 服务账号承接配置条数（列表里给出）。 */
   group_routes?: number
 }
 /** 群承接：调用方驱动这个 AI 员工时，以服务账号身份在这个群的主会话里跑。 */
@@ -44,7 +44,9 @@ export interface SilentWriteOption {
   ref: string; system: string; system_name: string; operation_id: string; summary: string; method: string; path: string; risk: string
 }
 export interface ApiClientGroupRoute {
-  id: string; bot_id: string; bot_key: string | null; bot_name: string | null; chat_id: string
+  id: string; bot_id: string; bot_key: string | null; bot_name: string | null
+  /** 为 null 是「仅静默」承接：没有群，只接受静默任务。 */
+  chat_id: string | null
   /** 群名：按 AI 员工所在的飞书群查，取不到时为 null。 */
   chat_name?: string | null
   service_user_id: string; service_user: string | null; created_at: string
@@ -119,7 +121,7 @@ export const credentials = {
   silentWriteOptions: () => call<SilentWriteOption[]>(http.get('/api/admin/api-clients/silent-write-options')),
   groupRoutes: (key: string) => call<ApiClientGroupRoute[]>(http.get(`/api/admin/api-clients/${key}/group-routes`)),
   groupRouteOptions: (botId?: string) => call<GroupRouteOptions>(http.get('/api/admin/api-clients/group-route-options', { params: { bot_id: botId } })),
-  addGroupRoute: (key: string, body: { bot_id: string; chat_id: string; service_user_id: string }) => call<ApiClientGroupRoute>(http.post(`/api/admin/api-clients/${key}/group-routes`, body)),
+  addGroupRoute: (key: string, body: { bot_id: string; chat_id: string | null; service_user_id: string }) => call<ApiClientGroupRoute>(http.post(`/api/admin/api-clients/${key}/group-routes`, body)),
   removeGroupRoute: (key: string, id: string) => call<null>(http.delete(`/api/admin/api-clients/${key}/group-routes/${id}`)),
   keys: () => call<JwtKey[]>(http.get('/api/admin/jwt-keys')),
   rotateKey: () => call<{ kid: string }>(http.post('/api/admin/jwt-keys/rotate')),

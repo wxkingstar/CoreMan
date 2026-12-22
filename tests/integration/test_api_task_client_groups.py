@@ -318,7 +318,7 @@ async def test_route_removed_before_run_is_refused_in_the_group(db_engine, db_se
     refused = await db_session.scalar(
         select(OutboxItem).where(OutboxItem.dedupe_key == f"api-task:{row.id}:refused")
     )
-    assert refused.target == {"chat_id": GROUP} and "群承接" in refused.payload["markdown"]
+    assert refused.target == {"chat_id": GROUP} and "承接配置已删除" in refused.payload["markdown"]
 
 
 async def test_reply_to_message_quotes_the_alert_in_the_group(db_engine, db_session, monkeypatch):
@@ -371,3 +371,109 @@ async def test_reply_to_message_needs_group_delivery(db_session):
     with pytest.raises(TokenError) as private:
         await _create(db_session, intake, subject="alice", reply_to_message_id="om_alert")
     assert private.value.status == 422 and "reply_to_message_id" in private.value.message
+
+
+async def _silent_only(session, *, keep_group=False):  # type: ignore[no-untyped-def]
+    """把夹具里的群承接换成（或加上）一条「仅静默」承接。"""
+    bot, svc, client = await _setup(session)
+    client.silent_writes = ["growth.saveResult"]
+    if not keep_group:
+        await session.delete(await session.scalar(select(ApiClientGroupRoute)))
+    session.add(ApiClientGroupRoute(client_key="monitor", bot_id=bot.id, service_user_id=svc.id))
+    await session.commit()
+    return bot, svc, client
+
+
+SILENT = {"silent": True, "allowed_writes": ["growth.saveResult"]}
+
+
+async def test_silent_only_runs_as_the_service_account_without_any_chat(db_engine, db_session):
+    _, svc, client = await _silent_only(db_session)
+    row, created = await _create(db_session, client, request_id="lead-1", **SILENT)
+    assert created and row.silent and row.user_id == svc.id
+    again, created = await _create(
+        db_session, client, request_id="lead-1", new_session=True, **SILENT
+    )
+    assert not created and again.id == row.id
+    # 不带 request_id：同样内容还没结束，不再建一条。
+    same, created = await _create(db_session, client, **SILENT)
+    assert not created and same.id == row.id
+    task = await _claim(db_session)
+    assert task.session_key == f"api:{row.id}" and task.user_id == svc.id
+    assert "serialize_session" not in task.payload
+    fake = await _run(db_engine, task)
+    block = turn_block(fake.requests[0])
+    assert "静默执行" in block and "growth.saveResult" in block and "服务账号" in block
+    assert "没有对应的群或私聊" in block and "群主会话" not in block
+    stream = await db_session.scalar(select(TaskStream).where(TaskStream.task_id == task.id))
+    assert stream.reply_context.get("_silent") is True
+    assert await db_session.scalar(select(OutboxItem)) is None
+    log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
+    assert log.user_id == svc.id and log.chat_type == "single"
+    view = await service.view(db_session, row)
+    assert view["status"] == "succeeded" and view["silent"] is True
+    assert view["conversation"] == {"target": "none", "new_session": True}
+
+
+@pytest.mark.parametrize(
+    ("args", "status"),
+    [
+        ({}, 422),
+        ({"silent": True}, 422),
+        ({"silent": True, "allowed_writes": ["growth.pay"]}, 422),
+        ({**SILENT, "new_session": False}, 422),
+        ({**SILENT, "chat_id": GROUP}, 404),
+    ],
+)
+async def test_silent_only_refuses_what_it_cannot_run(db_session, args, status):
+    _, _, client = await _silent_only(db_session)
+    with pytest.raises(TokenError) as error:
+        await _create(db_session, client, **args)
+    assert error.value.status == status
+
+
+async def test_silent_only_leaves_member_and_group_requests_alone(db_session):
+    _, svc, client = await _silent_only(db_session)
+    member, _ = await _create(db_session, client, subject="alice")
+    assert member.target == "p2p" and member.user_id != svc.id
+
+
+async def test_silent_only_next_to_a_group_takes_silent_tasks_without_a_chat(db_session):
+    _, _, client = await _silent_only(db_session, keep_group=True)
+    quiet, _ = await _create(db_session, client, **SILENT)
+    assert quiet.chat_id == f"api:{quiet.id}"
+    in_group, created = await _create(db_session, client, chat_id=GROUP, **SILENT)
+    assert created and in_group.chat_id == GROUP
+    loud, _ = await _create(db_session, client)
+    assert loud.chat_id == GROUP and not loud.silent
+    with pytest.raises(TokenError) as error:
+        await _create(db_session, client, subject="alice")
+    assert error.value.status == 422
+
+
+async def test_silent_only_caps_open_tasks_and_frees_them_on_cancel(db_session, monkeypatch):
+    from coreman.core.api_tasks import control
+
+    monkeypatch.setattr(service, "MAX_OPEN_PER_CLIENT_USER", 1)
+    _, _, client = await _silent_only(db_session)
+    first, _ = await _create(db_session, client, prompt="1", **SILENT)
+    with pytest.raises(TokenError) as error:
+        await _create(db_session, client, prompt="2", **SILENT)
+    assert error.value.status == 429
+    assert await control.group_states(db_session, client, None, None) == []
+    assert await control.cancel(db_session, client, first)
+    await db_session.commit()
+    _, created = await _create(db_session, client, prompt="2", **SILENT)
+    assert created
+
+
+async def test_silent_only_route_removed_before_run_is_refused_quietly(db_engine, db_session):
+    _, _, client = await _silent_only(db_session)
+    row, _ = await _create(db_session, client, **SILENT)
+    await db_session.delete(await db_session.scalar(select(ApiClientGroupRoute)))
+    await db_session.commit()
+    task = await _claim(db_session)
+    fake = await _run(db_engine, task)
+    assert not fake.requests
+    assert await db_session.scalar(select(OutboxItem)) is None
+    assert (await service.view(db_session, row))["status"] == "failed"

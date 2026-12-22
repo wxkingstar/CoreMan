@@ -510,3 +510,52 @@ async def test_reply_to_message_id_is_checked_and_reported(client, db_session, m
     }
     audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "api_task.create"))
     assert audit.diff["reply_to_message_id"] == "om_alert"
+
+
+async def test_silent_only_route_needs_no_group(client, db_session):
+    bot, svc, _ = await _setup(client, db_session)
+    monitor = await db_session.get(ApiClient, "monitor")
+    monitor.silent_writes = ["growth.saveResult"]
+    await db_session.commit()
+    await login_as(client, db_session, role="platform_admin")
+    url = "/api/admin/api-clients/monitor/group-routes"
+    body = {"bot_id": str(bot.id), "service_user_id": str(svc.id)}
+    created = await client.post(url, json=body)
+    assert created.status_code == 201, created.text
+    assert created.json()["data"]["chat_id"] is None
+    assert (await client.post(url, json=body)).status_code == 409
+    listed = (await client.get(url)).json()["data"]
+    assert [(r["chat_id"], r["chat_name"]) for r in listed] == [(None, None)]
+
+    client.auth = Signed("monitor", "client-secret")
+    data = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    path, ts = "/api/infra/tasks/uploads", str(int(time.time()))
+    fields = {"bot_key": "sales_bot", "sha256": hashlib.sha256(data).hexdigest()}
+    headers = {
+        "X-App-Key": "monitor",
+        "X-Timestamp": ts,
+        "X-Signature": sign_request("POST", path, fields, ts, "monitor", "client-secret"),
+    }
+    uploaded = await client.post(
+        path, data=fields, files={"file": ("a.png", data, "image/png")}, headers=headers, auth=None
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    run = await client.post(
+        "/api/infra/tasks/run",
+        json={
+            "bot_key": "sales_bot",
+            "prompt": "评分并写回",
+            "silent": True,
+            "allowed_writes": ["growth.saveResult"],
+            "images": [uploaded.json()["data"]["upload_id"]],
+        },
+    )
+    assert run.status_code == 202, run.text
+    task = run.json()["data"]
+    assert task["conversation"] == {"target": "none", "new_session": True}
+    got = await client.get(f"/api/infra/tasks/run/{task['id']}")
+    assert got.status_code == 200
+    audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "api_task.create"))
+    assert audit.actor_login == "svc-ops" and "chat_id" not in audit.diff
+    cancelled = await client.post(f"/api/infra/tasks/run/{task['id']}/cancel", json={})
+    assert cancelled.json()["data"]["status"] == "cancelled"

@@ -7,6 +7,9 @@
 
 调用方可以要求静默（群里什么都不发，结果只经查询接口返回，口径同私聊模式的静默），也可以要求
 在这个任务自己的新会话里跑（`new_session`：不进群主会话的上下文，也不排在群里的轮次后面）。
+
+「仅静默」承接是没有群的配置（`chat_id` 为空）：同样以服务账号执行，但只接受 `silent: true`，跑在
+任务自己的独立会话里，飞书里什么都不发。这种任务的 `chat_id` 存的就是它的会话键（`api:<id>`）。
 见 docs/superpowers/specs/2026-11-25-api-client-group-delivery.md。
 """
 
@@ -20,6 +23,7 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.tokens import TokenError
+from coreman.core.bus import tasks
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import ApiClient, ApiClientGroupRoute, ApiTask, Bot, Task, User
 from coreman.core.logging import get_logger
@@ -49,12 +53,19 @@ def is_group_row(row: ApiTask) -> bool:
     return row.client_key is not None and row.target == "chat"
 
 
+def is_silent_only_row(row: ApiTask) -> bool:
+    """「仅静默」承接发起的任务：没有群，`chat_id` 是任务自己的会话键。"""
+    from coreman.core.api_tasks.service import client_session_key
+
+    return is_group_row(row) and row.chat_id == client_session_key(row.id)
+
+
 def service_usable(user: User | None) -> bool:
     return user is not None and user.status == "active" and user.source == "service"
 
 
 async def routes_for(
-    session: AsyncSession, client_key: str, bot_id: uuid.UUID
+    session: AsyncSession, client_key: str, bot_id: uuid.UUID, *, groups_only: bool = False
 ) -> list[ApiClientGroupRoute]:
     return list(
         await session.scalars(
@@ -62,6 +73,7 @@ async def routes_for(
             .where(
                 ApiClientGroupRoute.client_key == client_key,
                 ApiClientGroupRoute.bot_id == bot_id,
+                *([ApiClientGroupRoute.chat_id.is_not(None)] if groups_only else []),
             )
             .order_by(ApiClientGroupRoute.created_at, ApiClientGroupRoute.id)
         )
@@ -76,7 +88,9 @@ async def route_of(session: AsyncSession, row: ApiTask) -> ApiClientGroupRoute |
         select(ApiClientGroupRoute).where(
             ApiClientGroupRoute.client_key == row.client_key,
             ApiClientGroupRoute.bot_id == row.bot_id,
-            ApiClientGroupRoute.chat_id == row.chat_id,
+            ApiClientGroupRoute.chat_id.is_(None)
+            if is_silent_only_row(row)
+            else ApiClientGroupRoute.chat_id == row.chat_id,
         )
     )
     if route is None or route.service_user_id != row.user_id:
@@ -97,7 +111,16 @@ def trigger_text(client_name: str, prompt: str, images: int = 0) -> str:
     return f"在「{client_name}」里发起{attached}\n{quoted}"
 
 
-def _pick(routes: list[ApiClientGroupRoute], chat_id: str | None) -> ApiClientGroupRoute:
+def _pick(
+    routes: list[ApiClientGroupRoute], chat_id: str | None, *, silent: bool = True
+) -> ApiClientGroupRoute:
+    """指定了群就用那个群；没指定时，静默的优先用「仅静默」承接，其余用唯一的那个群。"""
+    silent_only = next((route for route in routes if route.chat_id is None), None)
+    if chat_id is None and silent and silent_only is not None:
+        return silent_only
+    routes = [route for route in routes if route.chat_id is not None]
+    if not routes and chat_id is None:
+        raise TokenError(422, "这个 AI 员工只配了「仅静默」承接，必须传 silent=true")
     if chat_id is None:
         if len(routes) > 1:
             raise TokenError(422, "这个 AI 员工配了多个承接群，请用 chat_id 指定在哪个群发起")
@@ -120,6 +143,27 @@ async def queued(session: AsyncSession, bot_id: uuid.UUID, chat_id: str) -> int:
             ApiTask.bot_id == bot_id,
             ApiTask.chat_id == chat_id,
             Task.status == "queued",
+            Task.cancel_requested_at.is_(None),
+        )
+    )
+    return int(count or 0)
+
+
+async def silent_only_open(
+    session: AsyncSession, client_key: str, bot_id: uuid.UUID, user_id: uuid.UUID
+) -> int:
+    """这个调用方以这个服务账号驱动这个 AI 员工、「仅静默」承接里还没结束的任务数。"""
+    count = await session.scalar(
+        select(func.count())
+        .select_from(ApiTask)
+        .join(Task, Task.id == ApiTask.task_id)
+        .where(
+            ApiTask.client_key == client_key,
+            ApiTask.target == "chat",
+            ApiTask.bot_id == bot_id,
+            ApiTask.user_id == user_id,
+            ApiTask.chat_id == func.concat("api:", ApiTask.id),
+            Task.status.in_(tasks.OPEN),
             Task.cancel_requested_at.is_(None),
         )
     )
@@ -149,6 +193,7 @@ async def create(
     `allowed_writes` 照样限定能做的写操作（名单外的直接拒绝），名单里的照常发确认卡到群里。
     `silent` 同私聊模式：写操作都登记在调用方静默清单里才静默，否则整个任务回退成普通群模式。
     `new_session` 时会话键是这个任务自己的（同私聊模式的独立会话），群主会话不受影响。
+    「仅静默」承接没有群可以回退：写操作有没登记的直接拒绝。
     `reply_to_message_id` 必须是承接群里的消息：飞书的回复接口按原消息所在的会话发，不核对
     就能借它把回复发进 AI 员工所在的别的群。"""
     from coreman.core.api_tasks import service
@@ -158,17 +203,24 @@ async def create(
             422,
             "这个调用方驱动该 AI 员工走群承接模式，执行身份固定为配置的服务账号，请求里不能带 user",
         )
-    use_new_session = bool(new_session)
-    if requested_model is not None and not use_new_session:
-        raise TokenError(422, "群承接模式指定 model 时必须传 new_session=true")
     if silent and reply_to_message_id is not None:
         raise TokenError(422, "静默执行不往群里发消息，不能带 reply_to_message_id")
-    route = _pick(routes, chat_id)
+    route = _pick(routes, chat_id, silent=silent)
+    silent_only = route.chat_id is None
+    if silent_only and new_session is False:
+        raise TokenError(422, "「仅静默」承接固定在独立会话中运行，不能传 new_session=false")
+    use_new_session = silent_only or bool(new_session)
+    if requested_model is not None and not use_new_session:
+        raise TokenError(422, "群承接模式指定 model 时必须传 new_session=true")
     user = await session.get(User, route.service_user_id, populate_existing=True)
     if user is None or not service_usable(user):
-        raise TokenError(409, "群承接配置的服务账号不存在、已停用或不是服务账号")
+        raise TokenError(409, "承接配置的服务账号不存在、已停用或不是服务账号")
     await service.check_bot(session, client.bot_ids, bot, None, "调用方没有授权驱动该 AI 员工")
     unregistered = service.check_silent(client, silent, allowed_writes)
+    if silent_only and unregistered is not None:
+        raise TokenError(
+            422, "这些写操作没有登记进调用方的静默清单，不能静默执行：" + "、".join(unregistered)
+        )
     if reply_to_message_id is not None:
         assert cipher is not None
         if await message_chat(bot, cipher, reply_to_message_id) != route.chat_id:
@@ -208,10 +260,17 @@ async def create(
         if replay is not None:
             return replay, False
     same = await service.open_duplicate(session, client, fingerprint)
-    if same is not None and same.chat_id == route.chat_id and is_group_row(same):
+    # 是哪个群（或「仅静默」）已经算在指纹里。
+    if same is not None and is_group_row(same):
         return same, False
     await service.validate_requested_model(session, bot, requested_model)
-    if await queued(session, bot.id, route.chat_id) >= QUEUE_MAX:
+    if route.chat_id is None:
+        limit = service.MAX_OPEN_PER_CLIENT_USER
+        if await silent_only_open(session, client.app_key, bot.id, user.id) >= limit:
+            raise TokenError(
+                429, f"已有 {limit} 个静默任务未结束，这条没有接收，请稍后再发起", QUEUE_FULL
+            )
+    elif await queued(session, bot.id, route.chat_id) >= QUEUE_MAX:
         raise TokenError(
             429,
             f"这个群里已有 {QUEUE_MAX} 条 API 任务在排队，这条没有接收，请稍后再发起",
@@ -221,8 +280,9 @@ async def create(
 
     # 上传归属和私聊模式同一口径：(调用方, 执行身份)，这里的执行身份是配置里的服务账号。
     image_ids = await uploads.claim(session, client_key=client.app_key, user_id=user.id, ids=wanted)
+    task_id = uuid.uuid4()
     row = ApiTask(
-        id=uuid.uuid4(),
+        id=task_id,
         client_key=client.app_key,
         image_ids=image_ids,
         user_id=user.id,
@@ -230,7 +290,7 @@ async def create(
         request_id=request_id,
         prompt=prompt,
         target="chat",
-        chat_id=route.chat_id,
+        chat_id=route.chat_id or service.client_session_key(task_id),
         allowed_writes=allowed_writes,
         reply_to_message_id=reply_to_message_id,
         silent=silent and unregistered is None,
@@ -256,7 +316,7 @@ async def create(
         pid="",
         # 静默：群里连「在某系统里发起」这句也不发。
         trigger=None if row.silent else trigger_text(client.name, prompt, len(image_ids)),
-        session_key=service.client_session_key(row.id) if use_new_session else route.chat_id,
+        session_key=service.client_session_key(row.id) if use_new_session else row.chat_id,
         extra=extra,
         images=image_ids,
     ), True
@@ -300,12 +360,13 @@ async def upload_owner(
 
     bot = await service.bot_by_key(session, bot_key)
     routes = await routes_for(session, client.app_key, bot.id)
+    # 同时配了群和「仅静默」时，不带 chat_id 算「仅静默」的：给群任务传图要带 chat_id。
     if not routes:
-        raise TokenError(422, "调用方没有为这个 AI 员工配置群承接，上传图片请带 user")
+        raise TokenError(422, "调用方没有为这个 AI 员工配置服务账号承接，上传图片请带 user")
     route = _pick(routes, chat_id)
     user = await session.get(User, route.service_user_id)
     if user is None or not service_usable(user):
-        raise TokenError(409, "群承接配置的服务账号不存在、已停用或不是服务账号")
+        raise TokenError(409, "承接配置的服务账号不存在、已停用或不是服务账号")
     return user
 
 
