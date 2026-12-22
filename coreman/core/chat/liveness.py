@@ -55,13 +55,19 @@ REASON_HARD_TTL = "超过单次最长运行时间"
 REASON_RECOVERED = "处理没有正常结束"
 REASON_STUCK = f"{STUCK_STOP_SECONDS // 60} 分钟没有任何动静，已自动停止"
 
+# 不认识的工具的动作名。
+OTHER_ACTION = "调用工具"
 # 工具名 → 人话动作；不认识的工具统一叫「调用工具」，状态行不露内部工具名。
 _TOOL_ACTIONS = {
     "bash": "运行命令",
     "shell": "运行命令",
+    "run_command": "运行命令",
     "read": "读文件",
+    "read_file": "读文件",
     "write": "改文件",
+    "write_file": "改文件",
     "edit": "改文件",
+    "edit_file": "改文件",
     "multiedit": "改文件",
     "file_change": "改文件",
     "apply_patch": "改文件",
@@ -76,11 +82,12 @@ _TOOL_ACTIONS = {
     "agent": "派子任务",
     "todowrite": "更新计划",
     "update_plan": "更新计划",
+    "update_steps": "更新计划",
 }
 
 
 def tool_action(name: str) -> str:
-    return _TOOL_ACTIONS.get(name.lower(), "调用工具")
+    return _TOOL_ACTIONS.get(name.lower(), OTHER_ACTION)
 
 
 @dataclass(frozen=True)
