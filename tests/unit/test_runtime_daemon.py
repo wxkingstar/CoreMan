@@ -185,6 +185,7 @@ def test_provider_idle_fallback_preserves_existing_cadence(
     daemon.config["node_token"] = "test-token"
     runtime = RuntimeAgent(daemon, provider, "test-relay")
     wall = 1800000000
+    runtime.probe_model = ""  # 已收到过心跳
     runtime.last_model_check = wall - age
     calls = []
     runtime.start_background = lambda name, action: calls.append(name)
@@ -218,6 +219,59 @@ def test_provider_idle_fallback_preserves_existing_cadence(
     expected = (age >= 900) if provider == "claude" else (9 <= hour <= 23 and age >= 3600)
     assert ("health-check" in calls) is expected
     assert calls.count("health-check") == int(expected)
+
+
+@pytest.mark.parametrize(
+    ("heartbeat", "expected"),
+    [
+        ({"opencode": "opencode/default"}, "opencode/default"),
+        # 旧服务端的心跳不带 probe_models：收到心跳后沿用驱动发现的第一个。
+        (None, "opencode/first-discovered"),
+    ],
+)
+def test_first_health_check_after_restart_waits_for_server_model(
+    daemon, monkeypatch, heartbeat, expected
+):
+    """定时检查在第一次心跳之前就启动：没拿到平台指定的模型时不能用列表第一个去探测。"""
+    import runtime_daemon.agent as module
+    from runtime_daemon.daemon import RuntimeAgent
+
+    daemon.config["node_token"] = "test-token"
+    runtime = RuntimeAgent(daemon, "opencode", "test-relay")
+    runtime.model = "opencode/first-discovered"
+    daemon.agents["opencode"] = runtime
+    probed = []
+    runtime.start_background = lambda name, action: (
+        probed.append(runtime.probe_model or runtime.model) if name == "health-check" else None
+    )
+
+    class Stop:
+        rounds = 0
+
+        def is_set(self):
+            return self.rounds >= 4
+
+        def wait(self, _):
+            self.rounds += 1
+            if self.rounds == 2:
+                assert probed == []
+                daemon.apply_probe_models(heartbeat)
+
+    runtime.stop = Stop()
+
+    class InlineThread:
+        def __init__(self, *, target, **_):
+            self.target = target
+
+        def start(self):
+            self.target()
+
+    monkeypatch.setattr(module.threading, "Thread", InlineThread)
+    monkeypatch.setattr(
+        module.time, "localtime", lambda: time.struct_time((2026, 11, 4, 12, 0, 0, 2, 308, -1))
+    )
+    runtime.start_schedules()
+    assert probed == [expected]
 
 
 def test_recent_activity_only_suppresses_matching_seat(daemon):
