@@ -89,6 +89,7 @@ async def _expand_feishu_group(
     roots: set[str],
     direct_users: set[str],
 ) -> None:
+    """展开用户组成员；缺权限或非法标识直接抛错，保持 fail-closed。"""
     for member_type, member_id_type, target in (
         ("user", "user_id", direct_users),
         ("department", "department_id", roots),
