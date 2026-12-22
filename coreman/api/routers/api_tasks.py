@@ -224,7 +224,8 @@ async def cancel_task(
 
 class ClientTaskIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    # 员工邮箱前缀。调用方为这个 AI 员工配了群承接时不能带（执行身份固定为服务账号）。
+    # 员工邮箱前缀。调用方为这个 AI 员工配了群承接时不能带（执行身份固定为服务账号）；只配了
+    # 「仅静默」承接时，不带就以服务账号静默执行，带了照旧代员工发起。
     user: str | None = Field(default=None, min_length=1, max_length=128)
     bot_key: str = Field(min_length=1, max_length=50)
     # 群承接模式在哪个群发起；只配了一个群时可省略。
@@ -294,7 +295,10 @@ async def upload_client_image(
         else:
             assert isinstance(subject, str)
             if isinstance(bot_key, str) and await groups.routes_for(
-                session, client.app_key, (await service.bot_by_key(session, bot_key)).id
+                session,
+                client.app_key,
+                (await service.bot_by_key(session, bot_key)).id,
+                groups_only=True,
             ):
                 raise TokenError(422, "这个 AI 员工走群承接模式，上传图片不能带 user")
             user = await service.resolve_member(session, subject)
@@ -377,7 +381,9 @@ async def create_client_task(
                 "api_task_id": str(row.id),
                 "api_client": client.app_key,
                 "images": len(row.image_ids),
-                **({"chat_id": row.chat_id} if group else {}),
+                **(
+                    {"chat_id": row.chat_id} if group and not groups.is_silent_only_row(row) else {}
+                ),
                 **(
                     {"reply_to_message_id": row.reply_to_message_id}
                     if row.reply_to_message_id

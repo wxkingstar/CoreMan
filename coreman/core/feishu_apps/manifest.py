@@ -61,9 +61,13 @@ TENANT_SCOPES: tuple[str, ...] = (
     "base:dashboard:read",
 )
 
-# 群聊旁听：接收群里所有用户和其他机器人的消息（高级权限，需企业管理员审核）。只有开启旁听的
-# 机器人才申请、才算缺失，其余机器人不打扰管理员。
+# 群聊旁听：接收群里所有用户和其他机器人的消息（高级权限，需企业管理员审核）。新建应用时
+# 都申请；已有的应用只有开启旁听的才算缺失，其余机器人不打扰管理员。
 OBSERVE_SCOPES: tuple[str, ...] = ("im:message.group_msg.include_bot:read",)
+
+# 读群里的历史消息（含进群之前的）和别人没 @ 它的消息：被 @ 时补上文、引用、重读卡片都靠它，
+# 上面那项不顶用。和旁听权限一起申请，但缺了不影响旁听，不并进 OBSERVE_SCOPES（开启旁听的前提）。
+GROUP_HISTORY_SCOPES: tuple[str, ...] = ("im:message.group_msg",)
 
 # 在 CoreMan 里管理可用范围：读线上实际名单、增量增删（企业管理员权限，需审核）。这组权限还能
 # 读改企业内其他应用的可用范围，所以只在管理员要在 CoreMan 管可用范围时按需申请，不进默认清单。
@@ -119,7 +123,7 @@ CALLBACKS: tuple[str, ...] = ("card.action.trigger",)
 
 
 def tenant_scopes(*, observe: bool = False) -> tuple[str, ...]:
-    return TENANT_SCOPES + OBSERVE_SCOPES if observe else TENANT_SCOPES
+    return TENANT_SCOPES + OBSERVE_SCOPES + GROUP_HISTORY_SCOPES if observe else TENANT_SCOPES
 
 
 def addons(*, observe: bool = False, visibility: bool = False) -> dict[str, Any]:

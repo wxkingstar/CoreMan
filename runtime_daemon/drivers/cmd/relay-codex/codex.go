@@ -71,6 +71,9 @@ type codexInput struct {
 	IsResume  bool              // true = `codex exec resume <thread_id>` pattern
 	ImagePath []string          // images to attach via -i (collected from latest user message)
 	Env       map[string]string // literal env values of project MCP servers
+	// SystemPrompt is the turn's system messages, also in Args as
+	// developer_instructions. A compaction of the thread needs them again.
+	SystemPrompt string
 	// Carried is set on a fresh input whose request brought a text
 	// continuation (no thread bound, or a rebuilt one): the earlier context
 	// reaches the new thread, so the answer must not claim the conversation
@@ -155,7 +158,8 @@ func buildCodexInput(req *openai.ChatCompletionRequest, model string, threadID, 
 
 	// Refresh trusted per-turn rules using the native developer channel. An empty
 	// value clears a previous turn's rules without replacing Codex base instructions.
-	rules, _ := json.Marshal(joinSystemMessages(req.Messages))
+	out.SystemPrompt = joinSystemMessages(req.Messages)
+	rules, _ := json.Marshal(out.SystemPrompt)
 	out.Args = append(out.Args, "-c", "developer_instructions="+string(rules))
 	url := strings.TrimSpace(req.EnvVars["COREMAN_COLLABORATION_URL"])
 	token := strings.TrimSpace(req.EnvVars["COREMAN_COLLABORATION_TOKEN"])

@@ -43,6 +43,8 @@ class StreamWriter:
         self.activity: dict[str, Any] = {}
         # 后台等结果的期限（Monitor 等）：之后写回复、思考会换掉 activity，期限要另外记着。
         self.waiting_until: datetime | None = None
+        # 最近一次工具动作的说明：命令转到后台后还会写一句回复，「停在哪一步」要说的是那条命令。
+        self.step = ""
         self.interrupted: str | None = None
         self.background: dict[str, Any] | None = None
         self._last_written: tuple[str, str, tuple[int, ...], str, str] | None = None
@@ -80,6 +82,7 @@ class StreamWriter:
             background=background,
         )
         self.activity = activity
+        self.step = activity["label"]
         until = liveness.parse_time(activity.get("until"))
         if until is not None and (background or liveness.tool_wait(name) is not None):
             self.waiting_until = max(until, self.waiting_until or until)
@@ -102,6 +105,12 @@ class StreamWriter:
             return False
         self.activity = {**self.activity, "stuck": True}
         return True
+
+    def quiet_seconds(self) -> float:
+        """离最后动作多久了；还没有动作、或在已知长等待里算 0。"""
+        now = _now()
+        at = liveness.parse_time(self.activity.get("at"))
+        return 0.0 if at is None or self._waiting(now) else (now - at).total_seconds()
 
     def _waiting(self, now: datetime) -> bool:
         """在已知的长等待里：当前动作的预计结束时间，或者后台在等的结果还没到期。"""
@@ -130,9 +139,10 @@ class StreamWriter:
         self.background = value
 
     def _activity(self) -> dict[str, Any]:
+        activity = {**self.activity, "step": self.step} if self.step else self.activity
         if self.background is None:
-            return self.activity
-        return {**self.activity, "background": self.background}
+            return activity
+        return {**activity, "background": self.background}
 
     def set_thinking_line(self, text: str) -> None:
         self.extra_lines.append(text)

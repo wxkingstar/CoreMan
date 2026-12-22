@@ -747,6 +747,27 @@ class RuntimeAgent(Agent):
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
         ]
 
+    def parking_busy(self) -> set[str] | None:
+        """在跑的轮次、还在后台干活的会话、开着（或一天内起过）开发环境预览的 worktree 不碰；
+        config.json 里 park_worktrees 设为 false 的节点一个都不收。"""
+        if self.daemon.config.get("park_worktrees", True) is False:
+            return None
+        busy = {str(info.get("session_id")) for info in list(self.daemon.task_info.values())}
+        busy.update(self.daemon.live_table.ids())
+        state = self.daemon.data_dir / "dev-preview" / "state.json"
+        if state.exists():
+            try:
+                previews = json.loads(state.read_text())["previews"]
+                busy.update(
+                    Path(tree).name
+                    for tree, entry in previews.items()
+                    if entry["running"] or time.time() - entry["last_up"] < 24 * 3600
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("dev preview state unreadable, worktrees not parked")
+                return None
+        return busy
+
     def live_sessions(self) -> list[str]:
         return self.daemon.live_table.ids() if self.provider == "claude" else []
 
@@ -1268,6 +1289,8 @@ class Daemon:
         self.poll_error = ""
         self.lease_lost = False
         self.abandoned: set[str] = set()
+        # 在跑的节点操作（换机的打包、比对、落位等；对话不算）：关停时交还给平台，见 stop_work。
+        self.operations: set[str] = set()
         self.cancel_requested: set[str] = set()
         # 槽位空出时被新一轮顶替、还没返回的长轮询（见 poll_once）。
         self.late_polls: set[asyncio.Future] = set()
@@ -1977,6 +2000,7 @@ class Daemon:
                 self.task_info[identity]["driver_gen"] = gen
             if command["path"] == "/":
                 operation_name = str(data.get("type"))[:40]
+                self.operations.add(identity)
                 if data.get("type") in {"status", "ping"}:
                     self.task_info.pop(identity, None)
                 cancelled = threading.Event()
@@ -2076,6 +2100,7 @@ class Daemon:
             with contextlib.suppress(Exception):
                 await frames.finish(error="execution_failed")
         finally:
+            self.operations.discard(identity)
             if mirror_turn is not None:
                 # 响应已经发完（或这一轮已失败、被取消）：排队镜像，不等它。准备步骤还在线程里
                 # 跑时（取消得早）等它跑完再排，这样 finish 看到的 marked 是最终值。
@@ -2517,10 +2542,21 @@ class Daemon:
             task.cancel()
         await asyncio.gather(*current.values(), return_exceptions=True)
 
+    async def hand_back(self, calls: set[str]) -> None:
+        """把不做了的调用交还给平台；这一问又领到的（不占槽位的照领）也一起交还。"""
+        while calls:
+            result = await self.api("/api/runtime/poll", {"abandoned": sorted(calls), "slots": 0})
+            calls = {command["id"] for command in result["commands"]}
+
     async def stop_work(self) -> None:
         """关停时停下所有工作：取消在跑的请求，然后助理侧的收尾与普通驱动的终止同时进行——
         助理侧等多久（或失败）都不推迟、不跳过普通驱动的终止。"""
+        operations = self.operations & set(self.tasks)
         await self.cancel_all()
+        if operations:
+            # 告诉平台这些操作不做了：不说的话平台要等到超时（打包、导出最多十几分钟）才知道。
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.hand_back(operations), 5)
         assistant = asyncio.ensure_future(self.stop_assistant())
         try:
             if hasattr(self, "discovery_task"):
