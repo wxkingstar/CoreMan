@@ -268,7 +268,7 @@ def test_a_command_waiting_in_the_background_is_a_known_wait_even_after_the_repl
     now[0] = START + timedelta(minutes=10)
     assert w.quiet_seconds() >= liveness.QUIET_NOTIFY_SECONDS and not w.check_stuck()
     # 后面写过回复，「停在哪一步」说的仍是那条命令。
-    assert w.activity["label"] == "写回复" and w._activity()["step"] == "调用工具：跑回归"
+    assert w.activity["label"] == "写回复" and w._activity()["step"] == "运行命令：跑回归"
     now[0] = START + timedelta(minutes=15)
     assert w.check_stuck() and not w.stuck_too_long()
     now[0] = START + timedelta(minutes=40)

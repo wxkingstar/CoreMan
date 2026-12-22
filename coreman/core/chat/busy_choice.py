@@ -38,10 +38,15 @@ HOLD_SECONDS = 2 * 60 * 60
 QUIET_NOTICE_SECONDS = 120
 _TASK_ID = re.compile(r"busy@([1-9][0-9]{0,18})")
 # 行的写法见 `liveness.tool_activity`：`**运行命令**：说明`，没有说明的只有工具名。
-_TOOL_LINE = re.compile(r"^🔧 \*\*(.+?)\*\*(?=：|$)", re.MULTILINE)
+_TOOL_LINE = re.compile(r"^🔧 \*\*(.+?)\*\*(?:：(.*))?$", re.MULTILINE)
+# 步数只数行首的：说明、命令里也可能有这个图标。
+_STEP = re.compile(r"^🔧 ", re.MULTILINE)
+# 说明里不属于工具本身的部分：Antigravity 加的前缀、`liveness` 加的预计时长。
+_DETAIL_EXTRA = re.compile(r"^MCP Tool |（(?:约|通常) [^（）]*）$")
 # 进度卡上最多列这么多步、这么多行正文。
 _RECENT_TOOLS = 4
 _RECENT_LINES = 3
+_TOOL_CHARS = 30
 
 
 @dataclass(frozen=True)
@@ -260,10 +265,20 @@ def _elapsed(seconds: float, locale: str) -> str:
     return msg("busy_elapsed_sec", locale, s=secs)
 
 
+def _steps(thinking_md: str) -> int:
+    return len(_STEP.findall(thinking_md))
+
+
 def _recent_tools(thinking_md: str) -> str:
-    """最近几步用的工具，连着重复的合成一项：`Bash ×3 → Read → Edit`。"""
+    """最近几步用的工具，连着重复的合成一项：`Bash ×3 → Read → Edit`。
+
+    「调用工具」看不出是哪个，改用它的说明。
+    """
     runs: list[list[Any]] = []
-    for name in _TOOL_LINE.findall(thinking_md):
+    for action, detail in _TOOL_LINE.findall(thinking_md):
+        name = action
+        if action == liveness.OTHER_ACTION:
+            name = _clip(_DETAIL_EXTRA.sub("", detail), _TOOL_CHARS) or action
         if runs and runs[-1][0] == name:
             runs[-1][1] += 1
         else:
@@ -291,7 +306,7 @@ def progress_card(
         head = msg("busy_progress_queued", locale)
     else:
         head = msg("busy_progress_head", locale, elapsed=_elapsed(view.seconds, locale))
-        steps = view.thinking_md.count("🔧")
+        steps = _steps(view.thinking_md)
         if steps:
             head += msg("busy_progress_head_steps", locale, steps=steps)
     quiet = (
@@ -326,7 +341,11 @@ def progress_card(
     ]
     if tools:
         elements.append(
-            {"tag": "markdown", "content": f"**{msg('busy_progress_tools', locale)}**\n{tools}"}
+            {
+                "tag": "markdown",
+                "content": f"**{msg('busy_progress_tools', locale)}**\n"
+                + liveness.escape_markdown(tools),
+            }
         )
     if lines:
         elements.append(
@@ -361,7 +380,7 @@ def progress_text(
     """上一条的进度：用了多久、做了几步、最近写到哪句。只读实时状态，不调用模型。"""
     if status == "queued":
         return msg("busy_progress_queued", locale)
-    steps = thinking_md.count("🔧")
+    steps = _steps(thinking_md)
     text = msg("busy_progress_elapsed", locale, elapsed=_elapsed(seconds, locale))
     if steps:
         text += msg("busy_progress_steps", locale, steps=steps)
