@@ -205,7 +205,8 @@ SCHEMAS[GROUP_TOOL] = group_create.SCHEMA
 DISPATCHER_CREATE_DESCRIPTION = (
     PRIVATE_DESCRIPTIONS["create_task"]
     + "你是调度员：派给一位 AI 员工时必须另给 tech_owner（技术负责人，同事 id，提需求的人自己填"
-    "requester）和 goal_kind（operation / development），卡上会多一个「建群开工」让对方选。"
+    "requester）和 goal_kind（operation / development），卡上会让对方选「建群开工」还是"
+    "「不建群，直接开工」。对方已经说了要建群、拉群的不用它，用 create_task_group。"
 )
 DISPATCHER_CREATE_SCHEMA: dict[str, Any] = {
     **SCHEMAS["create_task"],
