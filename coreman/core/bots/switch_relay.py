@@ -44,6 +44,7 @@ from coreman.core.db.models import Bot, BotSkill, RelayServer, RuntimeNode, User
 from coreman.core.errors import VERSION_CONFLICT, ApiError
 from coreman.core.knowledge import memory_transfer
 from coreman.core.knowledge.installation import reinstall_after_switch
+from coreman.core.relay.agent_client import waiting_for_nodes
 from coreman.core.relay.models import (
     backend_of,
     default_model,
@@ -394,22 +395,24 @@ async def switch_relay(
         try:
             target_directory = await target_path(session, bot, target, requested_directory)
             # 会话文件在 prepare_switch 里随最后一步搬完，搬不过去的下面改为文本续接。
-            memory_status, reused, carried = await prepare_switch(
-                session,
-                bot,
-                target,
-                cipher,
-                mode=workspace_mode,
-                directory=target_directory,
-                allow_stored_memory=allow_stored_memory,
-                drain=drain,
-                cancelled=cancelled,
-                rebound=pending,
-                notes=notes,
-                # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
-                # 目录是同一份，没有东西可预同步。
-                presync=presync and ready is None,
-            )
+            # 节点中途重启（升级）时等它回来接着做，不让整次切换作废。
+            with waiting_for_nodes():
+                memory_status, reused, carried = await prepare_switch(
+                    session,
+                    bot,
+                    target,
+                    cipher,
+                    mode=workspace_mode,
+                    directory=target_directory,
+                    allow_stored_memory=allow_stored_memory,
+                    drain=drain,
+                    cancelled=cancelled,
+                    rebound=pending,
+                    notes=notes,
+                    # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
+                    # 目录是同一份，没有东西可预同步。
+                    presync=presync and ready is None,
+                )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc
         # 装过的都重装，包括之前重装或升级失败、仍停在失败状态的。还是原来那个目录（共享盘、

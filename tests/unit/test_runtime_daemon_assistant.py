@@ -620,6 +620,22 @@ async def test_a_failing_assistant_stop_still_terminates_drivers(node, monkeypat
     assert events == ["terminate"]
 
 
+async def test_shutdown_hands_running_operations_back_but_not_conversations(node, monkeypatch):
+    """节点操作（换机的打包等）关停时告诉平台不做了，平台不用等到超时；这一问又领到的也交还。"""
+    sent: list[dict] = []
+
+    async def api(path, body, **_kw):
+        sent.append(body)
+        return {"commands": [{"id": "late"}] if len(sent) == 1 else []}
+
+    monkeypatch.setattr(node, "api", api)
+    for identity in ("operation", "chat"):
+        node.tasks[identity] = asyncio.ensure_future(asyncio.sleep(60))
+    node.operations = {"operation", "finished"}
+    await asyncio.wait_for(node.stop_work(), 2)
+    assert [body["abandoned"] for body in sent] == [["operation"], ["late"]]
+
+
 # ---- 在跑的轮次登记工作目录：删目录前靠它判断「还在用」 ----------------------------------
 
 
