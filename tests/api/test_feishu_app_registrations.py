@@ -8,7 +8,6 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.api.routers import bots as bots_router
-from coreman.api.routers import feishu_apps as feishu_apps_router
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json, encrypt_json
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import AuditLog, Bot, FeishuAppRegistration, Team
@@ -73,7 +72,6 @@ def _decision_service(monkeypatch, ready: bool) -> None:  # type: ignore[no-unty
     """新建飞书员工是否默认旁听取决于部署有没有配判断服务；测试里显式指定，不看 CI 的环境变量。"""
     settings = SimpleNamespace(decision_ready=ready)
     monkeypatch.setattr(bots_router, "get_settings", lambda: settings)
-    monkeypatch.setattr(feishu_apps_router, "get_settings", lambda: settings)
 
 
 def _fake(monkeypatch) -> FakeFeishu:  # type: ignore[no-untyped-def]
@@ -165,7 +163,8 @@ async def test_new_bots_skip_group_observe_without_the_decision_service(
     r = await client.post("/api/admin/feishu-app-registrations", json={"purpose": "create"})
     assert r.status_code == 201, r.text
     started = r.json()["data"]
-    assert fake.begins[0]["observe"] is False
+    # 读群消息的权限照样申请：被 @ 时补上文也要用。
+    assert fake.begins[0]["observe"] is True
     fake.results.append(registration.Poll("succeeded", "cli_new", "app-secret-value", "ou_owner"))
     await _due(db_session, started["id"])
     await client.get(f"/api/admin/feishu-app-registrations/{started['id']}")
