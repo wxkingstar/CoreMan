@@ -942,9 +942,14 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
     own = await work.note(
         db_session,
         SimpleNamespace(
-            task=SimpleNamespace(payload={"work_task_id": root.id}), public_base_url=BASE
+            task=SimpleNamespace(id=0, payload={"work_task_id": root.id}), public_base_url=BASE
         ),
-        SimpleNamespace(session_key=f"work:{root.code}", chat_type="single", bot=lead),
+        SimpleNamespace(
+            session_key=f"work:{root.code}",
+            chat_type="single",
+            bot=lead,
+            speaker=SimpleNamespace(user_id=root.principal_user_id),
+        ),
     )
     assert "建定时任务。" in own and "合并 PR；" in own
     assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
