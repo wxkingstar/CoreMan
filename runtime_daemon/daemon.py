@@ -683,7 +683,8 @@ class RuntimeAgent(Agent):
         self.assistant_only = daemon.assistant_only
         # 服务端在心跳里给的检查模型（模型目录的默认模型）。驱动发现的列表只是默认值，
         # 第一个未必是账号能用的（ChatGPT 账号已用不了 gpt-5.5，驱动默认现为 gpt-6.2-sol）。
-        self.probe_model = ""
+        # None 表示还没收到过心跳响应：定时检查先于第一次心跳启动，这时不能拿列表第一个去探测。
+        self.probe_model: str | None = None
         self.lock = daemon.operations_lock
         self.direct = daemon.direct
         self.http.trust_env = False
@@ -694,6 +695,9 @@ class RuntimeAgent(Agent):
             self.http.proxies.update(
                 {"http": daemon.config["control_proxy"], "https": daemon.config["control_proxy"]}
             )
+
+    def probe_model_known(self) -> bool:
+        return self.probe_model is not None
 
     def dispatch(self, data: dict) -> dict:
         if data.get("type") == "workspace-personal":
@@ -2311,6 +2315,9 @@ class Daemon:
     def apply_probe_models(self, models: object) -> None:
         """服务端给的健康检查模型（模型目录的默认模型）；旧服务端不下发时沿用驱动发现的第一个。"""
         if not isinstance(models, dict):
+            for agent in self.agents.values():
+                if getattr(agent, "probe_model", "") is None:
+                    agent.probe_model = ""
             return
         for provider, agent in self.agents.items():
             model = models.get(provider)
