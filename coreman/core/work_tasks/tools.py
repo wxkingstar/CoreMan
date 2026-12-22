@@ -61,15 +61,20 @@ subtasks from other AI employees, dispatcher tasks and API tasks start on their 
   means, adding anything they said as note. Each task runs in its own turn, on behalf of the
   person who told you to start it (they become its principal), and reports in that person's
   private chat with the employee doing it. The task's creator may ask you to take over a task
-  assigned to another AI employee; anyone else can only start tasks assigned to you. Here,
-  only say which tasks started; do not do the work in this conversation.
+  assigned to another AI employee; anyone else can only start tasks assigned to you. After
+  start_task, only say which tasks started; do not do their work in this conversation.
 - Questions about a task: get_task. Looking for earlier work: search_tasks, then get_task for
   details.
 - A task link (a URL with /work-tasks/T-12) is the task page; do not open or fetch it. Call
   get_task with the code from the link instead: it returns the same content as plain text.
 - If start_task fails, relay the reason as given; do not start the work here instead.
-- You cannot assign or cancel tasks from a conversation; people do that on the task page.
 - Every member can see every task.
+"""
+# 任务会话之外的回合接在 POLICY 后面：做任务的那一轮自己能派子任务（牵头的调度员还能取消自己
+# 派的），怎么取消、怎么建飞书文档写在 `agent_tools.TASK_POLICY` 里，放进去就和那边对不上。
+CHAT_POLICY = """\
+- You cannot reassign or cancel tasks from this conversation, nor assign new ones unless you
+  have the create_task tool; people do that on the task page.
 - An AI employee working on a task can create Feishu documents and sheets as the person it acts
   for: it asks with request_feishu_access and that person clicks a card once. When someone wants
   a task's output as a Feishu doc or sheet, have the employee doing the task do it that way;

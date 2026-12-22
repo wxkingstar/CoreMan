@@ -88,7 +88,7 @@
 - `execute.TRIGGERS` 加 `patrol`，并入可在等待中重启的触发方式。
 - `agent_tools`：`wait_for.check_in_minutes`、`restart_task`、`cancel_task`、`update_task.goal_kind`；
   `group_create` 的 `goal_kind`。
-- `dispatch.LEAD_NOTE`：类型判定、巡检时怎么处理（查原因、重启 / 取消换人 / 拆排障子任务 / 找人 /
+- `dispatch.LEAD_POLICY`：类型判定、巡检时怎么处理（查原因、重启 / 取消换人 / 拆排障子任务 / 找人 /
   确认在推进就 `wait_for` 并给检查间隔）。
 - 测试：各情况是否叫醒、间隔、停滞报告内容、两个排障工具的权限与效果。
 

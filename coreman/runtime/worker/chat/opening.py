@@ -812,9 +812,15 @@ class OpenStage(ChatStageBase):
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 
+        lead_rules = ""
         if work.code_of(intake.session_key):
             # 调度员派的任务：每轮都带上任务和回复规则，再记一笔「开始处理」。
             await work.drive_follow_up(session, ctx, intake)
+            lead_rules = await work.lead_rules(session, intake)
+            if lead_rules and (joined or backend not in work.RESENDS_SYSTEM_PROMPT):
+                # 这一轮的 system prompt 到不了模型：牵头规则写进本轮块，每轮带全文。
+                ctx.turn_notes.append(lead_rules)
+                lead_rules = ""
             work_note = await work.note(session, ctx, intake)
             if work_note:
                 ctx.turn_notes.append(work_note)
@@ -1067,6 +1073,8 @@ class OpenStage(ChatStageBase):
                     extra += work_task_tools.ASSISTANT_POLICY
                 else:
                     extra += work_task_tools.POLICY
+                    if not in_work:
+                        extra += work_task_tools.CHAT_POLICY
                 from coreman.core.work_tasks import group_create
 
                 if private_tasks:
@@ -1079,6 +1087,7 @@ class OpenStage(ChatStageBase):
                     extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
+            extra += lead_rules
             from coreman.runtime.worker.chat import credentials
 
             if unattended or discussion:
@@ -1175,7 +1184,7 @@ class OpenStage(ChatStageBase):
             access.prompt,
             extra,
             memory_dir=await memory.prompt_dir(session, relay, backend, bot.working_dir),
-            dev_preview=bot.dev_mode and await dev_preview.supported(session, relay, backend),
+            dev_preview=await dev_preview.rule(session, relay, backend) if bot.dev_mode else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
         )
         turn_context = build_turn_context(
@@ -1572,7 +1581,7 @@ class OpenStage(ChatStageBase):
         systems_prompt: str = "",
         extra: str = "",
         memory_dir: str = "",
-        dev_preview: bool = False,
+        dev_preview: str = "",
         background_tasks: bool = False,
     ) -> str:
         """本轮的 system prompt（稳定段）。续跑时也使用当前配置与系统授权；身份在本轮块里。"""

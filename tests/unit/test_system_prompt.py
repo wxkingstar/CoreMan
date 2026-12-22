@@ -332,7 +332,9 @@ def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
 
 
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
-    def build(dev_mode: bool, dev_preview: bool) -> str:
+    from coreman.core.runtime_nodes.dev_preview import rule_text
+
+    def build(dev_mode: bool, dev_preview: str) -> str:
         return build_system_prompt(
             segments=SEG,
             backend="codex",
@@ -343,26 +345,40 @@ def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:
             dev_preview=dev_preview,
         )
 
-    assert "# Development Preview" not in build(True, False)
-    assert "# Development Preview" not in build(False, True)
-    out = build(True, True)
-    assert (
-        out.index("# Development Mode") < out.index("# Development Preview") < out.index("你是开发")
-    )
-    assert "coreman-dev up" in out
-    assert "reload mode" in out and "polling" in out
-    # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
-    assert "Serve the frontend as a production build" in out and "vite build --watch" in out
-    assert "build.emptyOutDir" in out and "check the build log" in out
-    assert "do\n   not run checks first" in out
-    assert "relative to the repository root, not to `dev/`" in out
-    assert "before any\n   other checks" in out
-    assert "Pushing to the draft does not need the\n   full checks" in out
-    assert "gh pr create --draft" in out and "change summary" in out
-    assert "all changes to one repository go into one pull request" in out
-    assert "never a shared one" in out
-    assert "checks that\n   person's own authorization" in out
-    assert "git switch <branch>" in out
+    assert "# Development Preview" not in build(True, "")
+    assert "# Development Preview" not in build(False, rule_text(True))
+    for guide in (True, False):
+        out = build(True, rule_text(guide))
+        preview = out.index("# Development Preview")
+        assert out.index("# Development Mode") < preview < out.index("你是开发")
+        assert "{setup}" not in out
+        assert "coreman-dev up" in out
+        assert "do\n   not run checks first" in out
+        assert "check the build log" in out
+        # 连着测试环境的库和消息队列：这两条不能只写在搭建约定里，平时改 dev/ 也要守。
+        assert "message queue consumers and scheduled jobs turned off" in out
+        assert "never write credentials into the repository" in out
+        assert "before any\n   other checks" in out
+        # 全量检查只在开发模式第 2 步说一次；预览里再说一遍时写成过“转正式之前本机跑”，两边打架。
+        assert "that is the one full\n   run" in out[:preview]
+        assert "full checks" not in out[preview:] and "full check suite" not in out[preview:]
+        assert "gh pr create --draft" in out and "change summary" in out
+        assert "all changes to one repository go into one pull request" in out
+        assert "never a shared one" in out
+        assert "checks that\n   person's own authorization" in out
+        assert "git switch <branch>" in out
+        # 搭建约定：节点能打印时只指过去，旧节点写全。
+        assert ("run `coreman-dev guide` and follow it" in out) is guide
+        for rule in (
+            "reload mode",
+            "WATCHFILES_FORCE_POLLING",
+            # 前端一律用生产构建：dev server 逐个下发源码模块，远距离打开会长时间白屏。
+            "Serve the frontend as a production build",
+            "vite build --watch",
+            "build.emptyOutDir",
+            "relative to the repository root, not to `dev/`",
+        ):
+            assert (rule in out) is not guide, rule
 
 
 def test_memory_section_only_for_codex_with_a_memory_directory() -> None:

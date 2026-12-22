@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 
 from coreman.core.auth.system_access import CATALOG_RULES, PROXY_RULES, systems_prompt
+from coreman.core.chat import dispatch
 from coreman.core.chat.collaboration_tools import CRON_POLICY, HUMAN_POLICY, POLICY
 from coreman.core.chat.human_collaboration import CRON_RESUME_POLICY
 from coreman.core.prompting.defaults import (
@@ -126,8 +127,10 @@ def _capability_texts() -> dict[str, str]:
         "feishu": feishu,
         "wecom": wecom,
         "work_tasks": work_task_tools.POLICY
+        + work_task_tools.CHAT_POLICY
         + work_task_tools.CRON_POLICY
-        + work_task_agent_tools.TASK_POLICY,
+        + work_task_agent_tools.TASK_POLICY
+        + dispatch.LEAD_POLICY,
     }
 
 

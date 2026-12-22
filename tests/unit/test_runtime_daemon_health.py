@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -486,6 +487,16 @@ async def test_env_capability_is_declared_by_the_daemon_for_every_backend(
     declare_capabilities(healing_daemon, monkeypatch, provider, {})
     await healing_daemon.discover()
     assert healing_daemon.capabilities[provider]["workspace_env_v1"] is True
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_dev_preview_is_declared_with_its_setup_guide(healing_daemon, running):
+    """隧道在跑才声明预览；搭建约定由 coreman-dev guide 打印，一起声明，平台就不再写进提示词。"""
+    healing_daemon.dev_preview = SimpleNamespace(capability=lambda: running)
+    await healing_daemon.discover()
+    capability = healing_daemon.capabilities["claude"]
+    assert capability["dev_preview_v1"] is running
+    assert capability["dev_preview_guide_v1"] is running
 
 
 async def test_ping_of_a_daemon_instance_reports_the_env_capability(healing_daemon):
