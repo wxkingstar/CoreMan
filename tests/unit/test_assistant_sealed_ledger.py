@@ -194,6 +194,7 @@ COLUMN_REFERENCES = {
     # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间
     "coreman/core/bus/tasks.py": 4,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
+    "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段
     "coreman/core/chat/background_runs.py": 4,
     # 只处理群消息，助理不收群消息；别的机器人卡片的存档只取普通机器人的行（没有封存）
@@ -223,8 +224,9 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
-    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
-    "coreman/runtime/gateway_common/inbound.py": 11,
+    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工；
+    # 更新已发的排队卡片：下划线开头的消息编号与 card.task_id 的明文镜像
+    "coreman/runtime/gateway_common/inbound.py": 15,
     "coreman/runtime/gateway_feishu/assistant_inbound.py": 1,  # 下划线开头的明文键
     # 下划线开头的明文键；任务提问卡点击按消息编号与 card.task_id 的明文镜像核对（同 card_actions）
     "coreman/runtime/gateway_feishu/reply_buttons.py": 4,
