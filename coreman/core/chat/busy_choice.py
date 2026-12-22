@@ -41,6 +41,8 @@ _TASK_ID = re.compile(r"busy@([1-9][0-9]{0,18})")
 _TOOL_LINE = re.compile(r"^🔧 \*\*(.+?)\*\*(?:：(.*))?$", re.MULTILINE)
 # 步数只数行首的：说明、命令里也可能有这个图标。
 _STEP = re.compile(r"^🔧 ", re.MULTILINE)
+# `liveness.tool_activity` 加在说明末尾的预计时长。
+_EXPECT = re.compile(r"（(?:约|通常) [^（）]*）$")
 # 进度卡上最多列这么多步、这么多行正文。
 _RECENT_TOOLS = 4
 _RECENT_LINES = 3
@@ -268,12 +270,11 @@ def _steps(thinking_md: str) -> int:
 
 
 def _clip_tool(name: str) -> str:
-    """截到 `_TOOL_CHARS`；正好断在括号里时，整个括号（多半是预计时长）都不要。"""
-    text = _clip(name, _TOOL_CHARS)
-    start = text.rfind("（")
-    if text != name and start > 0 and "）" not in text[start:]:
-        return text[:start] + "…"
-    return text
+    """截到 `_TOOL_CHARS`；断在末尾的预计时长里时，时长整段不要。"""
+    expect = _EXPECT.search(name)
+    if expect and len(name) > _TOOL_CHARS > expect.start():
+        return name[: expect.start()] + "…"
+    return _clip(name, _TOOL_CHARS)
 
 
 def _recent_tools(thinking_md: str) -> str:
