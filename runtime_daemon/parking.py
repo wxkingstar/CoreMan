@@ -7,8 +7,8 @@ worktree.restore_skipped。提交、分支、暂存（stash）都在主仓库的
 文件的。删的只有 Git 跟踪的文件和认得出来能重新生成的目录（housekeeping.CACHE_DIRS）；别的被忽略的
 文件（`.env`、本地数据库）`git status` 不显示，删了找不回来，留在原处。看不清楚的一律不收。
 
-默认不收：节点 config.json 的 `park_worktrees` 列出哪些员工目录（`["demo-bot"]`）才对哪些做，由
-Agent.park_worktrees 定期执行。只看会收哪些、能省多少，不改任何东西：
+由 Agent.park_worktrees 定期对本节点在用的员工目录执行；节点 config.json 里 `park_worktrees` 设为
+false 的不做。只看会收哪些、能省多少，不改任何东西：
 
     python -m runtime_daemon.parking <工作目录>…
 """
@@ -102,6 +102,9 @@ def keep_reason(tree: Path, directories: set[str] | None, now: float) -> str | N
         return "hidden_changes"
     if any(line.startswith("160000 ") for line in git(tree, "ls-files", "-s").splitlines()):
         return "submodule"
+    if git(tree, "ls-files", "--", ":(attr:filter=lfs)"):
+        # 本机没有缓存的大文件要联网取，还原可能不成。
+        return "lfs"
     status = git(
         tree,
         *("status", "--porcelain", "-z", "--untracked-files=normal", "--ignore-submodules=none"),

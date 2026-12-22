@@ -38,7 +38,9 @@ def git(cwd, *args):
     ).stdout.strip()
 
 
-def sync(agent, source, target, *, final=True, tolerant=False, between=None, **flags):
+def sync(
+    agent, source, target, *, final=True, tolerant=False, between=None, refresh=False, **flags
+):
     """平台做的那几步：源出清单 → 目标比对 → 只把要传的打包送过去 → 目标就地落位。
 
     `between(export)` 在出完清单、打包之前调用，用来模拟员工这时还在改文件。
@@ -62,8 +64,17 @@ def sync(agent, source, target, *, final=True, tolerant=False, between=None, **f
         between(export)
     if any("link" not in entry for entry in need):
         packed = call(
-            agent, "pack", source, action="create", transfer_id=transfer, manifest=need, **flags
+            agent,
+            "pack",
+            source,
+            action="create",
+            transfer_id=transfer,
+            manifest=need,
+            **({"refresh": True} if refresh else {}),
+            **flags,
         )
+        if packed.get("unsettled"):
+            return planned, packed
         offset = 0
         while True:
             chunk = call(
@@ -90,6 +101,7 @@ def sync(agent, source, target, *, final=True, tolerant=False, between=None, **f
             transfer_id=transfer,
             size=packed["size"],
             hash=packed["hash"],
+            **{key: packed[key] for key in ("refreshed", "gone") if key in packed},
             **flags,
         )
         call(agent, "pack", source, action="remove", transfer_id=transfer, **flags)

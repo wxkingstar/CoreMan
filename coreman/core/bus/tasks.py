@@ -11,7 +11,18 @@ from datetime import datetime, timedelta
 from enum import StrEnum
 from typing import Any
 
-from sqlalchemy import BigInteger, and_, any_, func, literal, or_, select, text, update
+from sqlalchemy import (
+    BigInteger,
+    RowMapping,
+    and_,
+    any_,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.dialects.postgresql import ARRAY, insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,18 +39,12 @@ QUOTA_WAIT_KEY = "quota_wait_since"
 # reaper 把处理进程没了的任务收走时记的错误码。
 LOST_ERROR_CODE = "worker_lost"
 
-# 认领语句只 RETURNING id，随后按主键取回 ORM 行。工作目录未就绪的员工不认领任务；切换作业例外，
-# 它本身就是让员工离开未就绪状态的途径（初始化失败、未分配运行时），被别的迁移占着时它自己会拒绝。
-_CLAIM_SQL = text(
-    """
-UPDATE tasks SET status='claimed', claimed_by=:instance, claimed_at=now(), heartbeat_at=now(),
-                 attempts=attempts+1
-WHERE id = (SELECT candidate.id FROM tasks candidate
-            JOIN bots workspace_bot ON workspace_bot.id=candidate.bot_id
-            WHERE (workspace_bot.workspace_state='ready' OR candidate.kind='relay_switch')
-            AND candidate.status='queued'
-            AND candidate.lane=:lane AND candidate.run_after<=now()
-            AND (candidate.kind='command'
+# 能不能认领的两个条件：认领语句与积压告警（`long_waiting`）共用，改一处两边一起变。
+# 工作目录未就绪的员工不认领任务；切换作业例外，它本身就是让员工离开未就绪状态的途径（初始化失败、
+# 未分配运行时），被别的迁移占着时它自己会拒绝。
+_WORKSPACE_READY = "(workspace_bot.workspace_state='ready' OR candidate.kind='relay_switch')"
+# 要按顺序处理的消息：同一对话里有任务在跑，或有更早的在排队，就还轮不到它。
+_SESSION_FREE = """(candidate.kind='command'
                  OR candidate.payload->>'serialize_session' IS DISTINCT FROM 'true'
                  OR NOT EXISTS (
                      SELECT 1 FROM tasks prior WHERE prior.bot_id=candidate.bot_id
@@ -48,10 +53,38 @@ WHERE id = (SELECT candidate.id FROM tasks candidate
                           (prior.status='queued' AND prior.id<candidate.id
                            AND prior.cancel_requested_at IS NULL
                            AND prior.payload->>'stale_hold' IS DISTINCT FROM 'true'))
-                 ))
+                 ))"""
+# 认领语句只 RETURNING id，随后按主键取回 ORM 行。
+_CLAIM_SQL = text(
+    f"""
+UPDATE tasks SET status='claimed', claimed_by=:instance, claimed_at=now(), heartbeat_at=now(),
+                 attempts=attempts+1
+WHERE id = (SELECT candidate.id FROM tasks candidate
+            JOIN bots workspace_bot ON workspace_bot.id=candidate.bot_id
+            WHERE {_WORKSPACE_READY}
+            AND candidate.status='queued'
+            AND candidate.lane=:lane AND candidate.run_after<=now()
+            AND {_SESSION_FREE}
             ORDER BY candidate.priority DESC, candidate.id LIMIT 1
             FOR UPDATE OF candidate SKIP LOCKED FOR SHARE OF workspace_bot SKIP LOCKED)
 RETURNING id
+"""
+)
+# 等得最久的若干条各在等什么。同一对话里在跑的任务可能不止一条，每条各占一行。
+# 任务放回队列再跑时流里还留着上一次的动作时间，所以开跑时间一并取回，由调用方取较晚的。
+_LONG_WAITING_SQL = text(
+    f"""
+SELECT candidate.id, candidate.bot_id, workspace_bot.name AS bot_name, candidate.session_key,
+       {_WORKSPACE_READY} AS workspace_ready, {_SESSION_FREE} AS session_free,
+       holder.id AS holder_id, coalesce(holder.started_at, holder.claimed_at) AS holder_started,
+       stream.activity->>'at' AS holder_activity
+FROM (SELECT * FROM tasks WHERE status='queued' AND run_after < :before
+      ORDER BY run_after, id LIMIT :limit) candidate
+JOIN bots workspace_bot ON workspace_bot.id=candidate.bot_id
+LEFT JOIN tasks holder ON holder.bot_id=candidate.bot_id
+     AND holder.session_key=candidate.session_key AND holder.status IN ('claimed','running')
+LEFT JOIN task_streams stream ON stream.task_id=holder.id
+ORDER BY candidate.id, holder.id
 """
 )
 ACTIVE = ("claimed", "running")
@@ -159,6 +192,14 @@ async def claim(session: AsyncSession, *, lane: str, instance_id: str) -> Task |
         )
         return None
     return task
+
+
+async def long_waiting(
+    session: AsyncSession, *, before: datetime, limit: int = 200
+) -> Sequence[RowMapping]:
+    """`before` 之前就该跑、现在还在排队的任务，各在等什么（见 `_LONG_WAITING_SQL`）。"""
+    rows = await session.execute(_LONG_WAITING_SQL, {"before": before, "limit": limit})
+    return rows.mappings().all()
 
 
 async def get(session: AsyncSession, task_id: int) -> Task | None:

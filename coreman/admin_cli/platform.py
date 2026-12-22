@@ -759,28 +759,32 @@ def register_clients(sub: Any) -> None:
     p = leaf(ops, "rotate-secret", "重新生成调用方密钥（旧密钥立即失效）", clients_rotate)
     p.add_argument("app_key")
     add_yes(p)
-    p = leaf(ops, "groups", "列出调用方的群承接配置", clients_groups)
+    p = leaf(ops, "groups", "列出调用方的服务账号承接配置（群、仅静默）", clients_groups)
     p.add_argument("app_key")
     p = leaf(
         ops,
         "group-options",
-        "建群承接配置时可选的群与服务账号（AI 员工告警来源里的 + 所有在用服务账号）",
+        "建承接配置时可选的群与服务账号（AI 员工告警来源里的 + 所有在用服务账号）",
         clients_group_options,
     )
     p.add_argument("--bot", metavar="AI员工", help="列出它告警来源里的群和服务账号")
     p = leaf(
         ops,
         "group-add",
-        "新增群承接：调用方驱动该 AI 员工时以服务账号在这个群里跑（请求不能再指定员工）",
+        "新增承接：调用方以服务账号驱动该 AI 员工，在群里跑（请求不能再指定员工）或仅静默执行",
         clients_group_add,
     )
     p.add_argument("app_key")
     p.add_argument("--bot", required=True, metavar="AI员工", help="须已在调用方可驱动的 AI 员工里")
-    p.add_argument("--chat", required=True, metavar="chat_id", help="飞书群 chat_id")
+    where = p.add_mutually_exclusive_group(required=True)
+    where.add_argument("--chat", metavar="chat_id", help="飞书群 chat_id")
+    where.add_argument(
+        "--silent-only", action="store_true", help="不要群，只接受静默任务，飞书里什么都不发"
+    )
     p.add_argument(
         "--service-user", required=True, metavar="服务账号", help="服务账号的 id 或登录名"
     )
-    p = leaf(ops, "group-remove", "删除一条群承接配置", clients_group_remove)
+    p = leaf(ops, "group-remove", "删除一条承接配置", clients_group_remove)
     p.add_argument("app_key")
     p.add_argument("route_id", help="配置 id（见 clients groups）")
     add_yes(p)
@@ -810,7 +814,7 @@ async def clients_list(c: AdminClient, args: argparse.Namespace) -> int:
                 ("接口组", "scopes"),
                 ("可驱动 AI 员工", lambda r: len(r.get("bot_ids") or [])),
                 ("静默写操作", lambda r: "、".join(r.get("silent_writes") or []) or "-"),
-                ("群承接", lambda r: r.get("group_routes") or 0),
+                ("服务账号承接", lambda r: r.get("group_routes") or 0),
                 ("最近调用", "last_used_at"),
             ],
         )
@@ -898,10 +902,10 @@ async def clients_rotate(c: AdminClient, args: argparse.Namespace) -> int:
     return 0
 
 
-GROUP_COLUMNS = [
+GROUP_COLUMNS: list[tuple[str, Any]] = [
     ("id", "id"),
     ("AI 员工", "bot_key"),
-    ("群 chat_id", "chat_id"),
+    ("群 chat_id", lambda r: r["chat_id"] or "（仅静默）"),
     ("服务账号", "service_user"),
     ("创建时间", "created_at"),
 ]
@@ -950,7 +954,7 @@ async def clients_group_add(c: AdminClient, args: argparse.Namespace) -> int:
         raise CliError(f"找不到在用的服务账号：{args.service_user}")
     body = {
         "bot_id": (await c.bot(args.bot))["id"],
-        "chat_id": args.chat,
+        **({} if args.silent_only else {"chat_id": args.chat}),
         "service_user_id": found[0]["id"],
     }
     row = await c.request("POST", f"{CLIENTS}/{args.app_key}/group-routes", body=body)
@@ -958,17 +962,18 @@ async def clients_group_add(c: AdminClient, args: argparse.Namespace) -> int:
         output.dump(row)
     else:
         print(
-            f"已新增群承接 {row['id']}：{row['bot_key']} 在 {row['chat_id']}，"
+            f"已新增承接 {row['id']}：{row['bot_key']} "
+            f"{'在 ' + row['chat_id'] if row['chat_id'] else '仅静默执行'}，"
             f"身份 {row['service_user']}"
         )
     return 0
 
 
 async def clients_group_remove(c: AdminClient, args: argparse.Namespace) -> int:
-    require_yes(args, f"删除 {args.app_key} 的群承接配置 {args.route_id}")
+    require_yes(args, f"删除 {args.app_key} 的承接配置 {args.route_id}")
     await c.request("DELETE", f"{CLIENTS}/{args.app_key}/group-routes/{args.route_id}")
     if not args.json:
-        print(f"已删除群承接配置 {args.route_id}")
+        print(f"已删除承接配置 {args.route_id}")
     return 0
 
 

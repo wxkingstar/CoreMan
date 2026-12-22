@@ -247,7 +247,8 @@ COLUMN_REFERENCES = {
 }
 # 文件 → 提到内容列的裸 SQL 条数。
 RAW_STATEMENTS = {
-    "coreman/core/bus/tasks.py": 1,  # 认领：只读明文键
+    # 认领：只读明文键；久等的任务各在等什么：载荷的明文键与 activity 的明文键 at
+    "coreman/core/bus/tasks.py": 2,
     "coreman/core/escalations/media_recovery.py": 1,  # 只读明文键
     "coreman/runtime/worker/chat/feishu_docs.py": 1,  # `payload || …` 追加明文键 doc_links
     # `payload || …` / `payload - …` 加减明文键 solo_group；只对普通员工（个人助理不判断）

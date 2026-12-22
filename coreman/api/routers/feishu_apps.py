@@ -18,7 +18,6 @@ from coreman.api.security import verify_csrf
 from coreman.core.audit import record_audit
 from coreman.core.bots.events import notify_bot_changed
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
-from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     Bot,
@@ -117,8 +116,8 @@ async def start_registration(
             name=body.name,
             description=body.description,
             avatar_url=body.avatar_url,
-            # 新建的飞书员工默认旁听（见 bots.create_bot），旁听要的权限随创建一起申请。
-            observe=get_settings().decision_ready,
+            # 读群消息的两项权限新建时都申请：默认旁听（见 bots.create_bot）和被 @ 时补上文要用。
+            observe=True,
         )
     else:
         if body.bot_id is None:
