@@ -69,6 +69,8 @@ ANTIGRAVITY_EXTRA_EFFORTS: dict[str, frozenset[str]] = {
     "gemini-4-neon": _XHIGH,
     "gemini-4-hydrogen": _XHIGH,
 }
+# OpenCode Go 套餐的模型名前缀。
+OPENCODE_GO = "opencode/opencode-go/"
 # 快照日期后缀：claude-haiku-4-5-20251001、gpt-5.2-2025-12-11。
 _SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
@@ -92,8 +94,26 @@ def catalog_sorted(rows: Sequence[ModelCatalog]) -> list[ModelCatalog]:
     return sorted(rows, key=lambda r: (-r.sort_order, r.model))
 
 
+def usable_catalog(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> list[ModelCatalog]:
+    """去掉节点登录的套餐用不了的目录行。
+
+    OpenCode 能登录不同服务商的套餐，节点只上报已登录套餐的模型。上报了别的套餐、一个
+    OpenCode Go 模型都没有，说明这台没登录 Go，去掉目录里的 Go 模型。其余情况不动：上报的
+    列表不是账号白名单，管理员手工加的模型照样能用。
+    """
+    if provider != "opencode" or not reported:
+        return list(catalog)
+    if any(m.startswith(OPENCODE_GO) for m in reported):
+        return list(catalog)
+    return [r for r in catalog if not r.model.startswith(OPENCODE_GO)]
+
+
 def effective_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
-    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集。"""
+    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集；
+    都不含节点登录的套餐用不了的模型。"""
+    catalog = usable_catalog(relay.model_provider, relay.supported_models, catalog)
     mine = [r for r in catalog_sorted(catalog) if r.provider == relay.model_provider]
     if relay.supported_models_mode == "restricted":
         known = {r.model for r in mine}  # 含已退役
@@ -108,6 +128,21 @@ def default_model(provider: str, catalog: Sequence[ModelCatalog]) -> str | None:
         if r.is_default:
             return r.model
     return mine[0].model if mine else None
+
+
+def reported_default_model(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> str | None:
+    """上报了这些模型的节点用的默认模型：目录默认它用不了时，取它上报的、目录里排最前的一个。"""
+    usable = usable_catalog(provider, reported, catalog)
+    if len(usable) == len(catalog):
+        return default_model(provider, catalog)
+    return default_model(provider, [r for r in usable if r.model in (reported or [])])
+
+
+def relay_default_model(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> str | None:
+    """这个实例的默认模型，见 reported_default_model。"""
+    return reported_default_model(relay.model_provider, relay.supported_models, catalog)
 
 
 def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> bool:

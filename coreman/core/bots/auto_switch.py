@@ -35,7 +35,7 @@ from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNod
 from coreman.core.relay import accounts, node_links
 from coreman.core.relay.capacity import of_account
 from coreman.core.relay.labels import load_nodes
-from coreman.core.relay.models import default_model, effective_models, load_catalog
+from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.runtime_nodes.transport import online
 from coreman.core.settings_store import SettingsStore
@@ -344,7 +344,7 @@ async def plan_switch(
                 continue
         elif (
             bot.model not in effective_models(relay, catalog)
-            and default_model(relay.model_provider, catalog) is None
+            and relay_default_model(relay, catalog) is None
         ):
             continue
         ref = accounts.seat_ref(node, relay.model_provider, None)
