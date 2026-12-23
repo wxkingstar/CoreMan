@@ -112,3 +112,19 @@ it('offers 7, 30 and 90 day ranges and follows the time zone chosen in the top b
     wrapper.unmount()
   } finally { vi.useRealTimers() }
 })
+
+it('gives the top three of both rankings gold, silver and bronze medals and plain numbers after that', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const row = { messages: 1, users: 1, bots: 1, cost_usd: null, cost_usd_measured: 0, tokens: 10 }
+  const rows = ['A', 'B', 'C', 'D'].map(name => ({ ...row, id: name, name }))
+  vi.mocked(statistics.get).mockReset()
+  vi.mocked(statistics.get).mockResolvedValue({ timezone: 'Asia/Shanghai', start: '2026-09-01', end: '2026-09-02', total: row, daily: [], by_user: rows, by_bot: rows.slice(0, 2) } as never)
+  const wrapper = mount(StatisticsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+  await flushPromises()
+  const medals = () => wrapper.get('.el-tab-pane:not([style*="display: none"])').findAll('.rank-medal').map(m => m.classes()[1])
+  expect(medals()).toEqual(['gold', 'silver', 'bronze'])
+  expect(wrapper.get('.rank-number').text()).toBe('4')
+  await wrapper.findAll('.el-tabs__item')[1].trigger('click')
+  expect(medals()).toEqual(['gold', 'silver'])
+  wrapper.unmount()
+})

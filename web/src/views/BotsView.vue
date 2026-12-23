@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { errorMessage } from '@/utils/errors'
+import FilterPanel from '@/components/FilterPanel.vue'
 import LoadState from '@/components/LoadState.vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { computed, onMounted, ref } from 'vue'
@@ -11,6 +12,7 @@ import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
+import { cardLabel } from '@/utils/cardTable'
 import { formatDateTime } from '@/utils/format'
 import { providerIcon, providerLabel } from '@/utils/models'
 import { quotaWindows } from '@/utils/runtimeTelemetry'
@@ -122,7 +124,12 @@ function fail(e: unknown): void {
   ElMessage.error(errorMessage(e))
 }
 
+// 手机上筛选区收起时，按钮上写明用了几个条件；归属范围在上面单独可见，不算。
+const filtersOpen = ref(false)
+const activeFilters = computed(() => Object.entries(paged.filters).filter(([k, v]) => k !== 'scope' && v !== null && v !== '').length)
+
 function search(): void {
+  filtersOpen.value = false
   paged.page.value = 1
   paged.load()
 }
@@ -289,93 +296,98 @@ onMounted(async () => {
       </el-radio-button>
     </el-radio-group>
 
-    <el-form
-      :inline="true"
-      @submit.prevent
+    <FilterPanel
+      v-model:open="filtersOpen"
+      :active="activeFilters"
     >
-      <el-form-item :label="t('bots.keyword')">
-        <el-input
-          v-model="paged.filters.keyword"
-          clearable
-          style="width: 180px"
-          @keyup.enter="search"
-        />
-      </el-form-item>
-      <el-form-item :label="t('bots.platform')">
-        <el-select
-          v-model="paged.filters.platform"
-          clearable
-          :placeholder="t('bots.platform')"
-          style="width: 120px"
-        >
-          <el-option
-            v-for="p in PLATFORMS"
-            :key="p"
-            :label="t(`platforms.${p}`)"
-            :value="p"
+      <el-form
+        :inline="true"
+        @submit.prevent
+      >
+        <el-form-item :label="t('bots.keyword')">
+          <el-input
+            v-model="paged.filters.keyword"
+            clearable
+            style="width: 180px"
+            @keyup.enter="search"
           />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.status')">
-        <el-select
-          v-model="paged.filters.enabled"
-          clearable
-          :placeholder="t('bots.status')"
-          style="width: 120px"
-        >
-          <el-option
-            :label="t('common.enabled')"
-            :value="true"
-          />
-          <el-option
-            :label="t('common.disabled')"
-            :value="false"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.relay')">
-        <el-select
-          v-model="paged.filters.relay_server_id"
-          clearable
-          :placeholder="t('bots.relay')"
-          style="width: 180px"
-        >
-          <el-option
-            v-for="r in relayList"
-            :key="r.id"
-            :label="r.name"
-            :value="r.id"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item :label="t('bots.model')">
-        <el-select
-          v-model="paged.filters.model"
-          clearable
-          filterable
-          :placeholder="t('bots.model')"
-          style="width: 220px"
-        >
-          <el-option
-            v-for="m in modelOptions"
-            :key="m"
-            :label="m"
-            :value="m"
-          />
-        </el-select>
-      </el-form-item>
-      <el-form-item>
-        <el-button
-          type="primary"
-          @click="search"
-        >
-          {{ t('common.search') }}
-        </el-button>
-        <el-button @click="resetFilters">
-          {{ t('common.reset') }}
-        </el-button>
-      </el-form-item>
-    </el-form>
+        </el-form-item>
+        <el-form-item :label="t('bots.platform')">
+          <el-select
+            v-model="paged.filters.platform"
+            clearable
+            :placeholder="t('bots.platform')"
+            style="width: 120px"
+          >
+            <el-option
+              v-for="p in PLATFORMS"
+              :key="p"
+              :label="t(`platforms.${p}`)"
+              :value="p"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.status')">
+          <el-select
+            v-model="paged.filters.enabled"
+            clearable
+            :placeholder="t('bots.status')"
+            style="width: 120px"
+          >
+            <el-option
+              :label="t('common.enabled')"
+              :value="true"
+            />
+            <el-option
+              :label="t('common.disabled')"
+              :value="false"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.relay')">
+          <el-select
+            v-model="paged.filters.relay_server_id"
+            clearable
+            :placeholder="t('bots.relay')"
+            style="width: 180px"
+          >
+            <el-option
+              v-for="r in relayList"
+              :key="r.id"
+              :label="r.name"
+              :value="r.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.model')">
+          <el-select
+            v-model="paged.filters.model"
+            clearable
+            filterable
+            :placeholder="t('bots.model')"
+            style="width: 220px"
+          >
+            <el-option
+              v-for="m in modelOptions"
+              :key="m"
+              :label="m"
+              :value="m"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item>
+          <el-button
+            type="primary"
+            @click="search"
+          >
+            {{ t('common.search') }}
+          </el-button>
+          <el-button @click="resetFilters">
+            {{ t('common.reset') }}
+          </el-button>
+        </el-form-item>
+      </el-form>
+    </FilterPanel>
 
     <LoadState
       :error="paged.error.value"
@@ -384,9 +396,12 @@ onMounted(async () => {
     <el-table
       v-loading="paged.loading.value"
       :data="paged.items.value"
+      class="cm-cards"
+      :cell-style="cardLabel"
     >
       <el-table-column
         min-width="200"
+        class-name="cm-card-title"
         :label="t('bots.name')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -472,6 +487,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
+        class-name="cm-card-stat"
         :label="t('bots.team')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -480,6 +496,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
+        class-name="cm-card-stat"
         :label="t('bots.creator')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -488,6 +505,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="150"
+        class-name="cm-card-stat"
         :label="t('bots.activeTasks')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -516,6 +534,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-card-side"
         :label="t('bots.status')"
         width="90"
       >
@@ -529,6 +548,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
+        class-name="cm-card-end"
         :label="t('common.actions')"
         width="240"
         :fixed="compact ? false : 'right'"

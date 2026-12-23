@@ -23,6 +23,8 @@ From 1.0.0 on, a patch release (1.0.1, 1.0.2, …) is published every day with t
 
 ### Changed
 
+- The top three of the user and AI employee rankings in usage statistics carry gold, silver and bronze medals, and the AI employee ranking shows rank numbers.
+- On phones, the usage rankings, AI employees, conversation records and runtime lists are shown as cards instead of wide tables, and the filters of AI employees and conversation records are folded behind one button that says how many are in use.
 - The AI employees page has shortcuts to usage statistics and runtime management next to the create button, and its list no longer has a platform column (the platform filter stays). Usage statistics adds last 7, 30 and 90 days next to today and yesterday, and follows the time zone chosen in the top bar instead of having its own selector.
 - The "Advice for me" report is redesigned to put the main point first. It opens with a one-line conclusion and a chart of the last two weeks, one block per conversation, so long back-and-forth stands out. Each improvement shows what the member actually said next to one complete message to copy. Reports written before this change still open, without the new parts.
 - Session state mirrors are stored in object storage instead of the working directory when `session_state_mirror` is on, S3 storage is configured and the runtime node supports it (migration 0220, additive). After each turn the node uploads only what changed; after a runtime switch a conversation's state is fetched when that conversation continues, so it no longer has to be copied during the switch. Otherwise mirrors stay in the working directory as before. See [file storage](docs/features/workspace-files.md).

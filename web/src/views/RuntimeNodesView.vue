@@ -23,6 +23,7 @@ import WorkspaceUsageDialog from '@/components/WorkspaceUsageDialog.vue'
 import RuntimeProviderPanel from '@/components/RuntimeProviderPanel.vue'
 import RuntimeAccountStats from '@/components/RuntimeAccountStats.vue'
 import LoadState from '@/components/LoadState.vue'
+import { cardLabel } from '@/utils/cardTable'
 import { formatDateTime } from '@/utils/format'
 import { BACKENDS, providerLabel } from '@/utils/models'
 const { t } = useI18n()
@@ -265,6 +266,10 @@ function loginReady(node: RuntimeNode, provider: string) {
 function activeSeatPaused(node: RuntimeNode, provider: string) {
   return !!node.capabilities[provider]?.seats?.some(s => s.active && s.paused)
 }
+/** 手机卡片里不列没装的运行时，免得每台都是几行「未安装」。 */
+function cardCellClass({ row, column }: { row: RuntimeNode; column: { columnKey?: string } }) {
+  return column.columnKey && !row.capabilities[column.columnKey]?.installed ? 'cm-card-hide' : ''
+}
 /** 展开行里的各 CLI 版本：「Claude Code 2.1.310 · Codex / GPT 0.164.0」。 */
 function cliVersions(node: RuntimeNode) {
   return BACKENDS.filter(p => node.capabilities[p]?.installed && node.capabilities[p]?.version)
@@ -394,9 +399,14 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           :data="filtered"
           row-key="id"
           size="small"
-          class="node-table"
+          class="node-table cm-cards"
+          :cell-style="cardLabel"
+          :cell-class-name="cardCellClass"
         >
-          <el-table-column type="expand">
+          <el-table-column
+            type="expand"
+            class-name="cm-card-lead"
+          >
             <template #default="{ row }: { row: RuntimeNode }">
               <div class="node-detail">
                 <p>{{ t('runtimeNodes.workspace') }}: <code>{{ row.workspace_root }}</code></p>
@@ -520,6 +530,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-title"
             :label="t('runtimeNodes.nodes')"
             min-width="190"
           >
@@ -548,6 +559,8 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           <el-table-column
             v-for="provider in BACKENDS"
             :key="provider"
+            :column-key="provider"
+            :label="providerLabel(provider)"
             min-width="185"
           >
             <template #header>
@@ -631,6 +644,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-side"
             :label="t('runtimeNodes.state')"
             width="130"
           >
@@ -661,6 +675,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
           <!-- 操作都收进「更多」，表格不用横向滚动。 -->
           <el-table-column
             v-if="anyManaged"
+            class-name="cm-card-side"
             width="64"
             align="center"
           >
@@ -1110,6 +1125,7 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .upgrade-mark { flex-shrink: 0; color: var(--el-color-warning); cursor: help; }
 .field-hint { width: 100%; margin: 6px 0 0; line-height: 1.6; overflow-wrap: anywhere; }
 .table-scroll { overflow-x: auto; }
+@media (max-width: 767px) { .cm-card-title .one-line { flex-wrap: wrap; } .cm-card-title strong { max-width: calc(100% - 26px); white-space: normal; overflow-wrap: anywhere; } }
 .node-detail { padding: 10px 28px 24px; }
 .git-hosts { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 1em 0; }
 .git-hosts .el-tag { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
@@ -1120,5 +1136,5 @@ onUnmounted(() => { if (timer) clearInterval(timer) })
 .node-proxy-risk { flex-basis: 100%; color: var(--el-color-warning); }
 .backend-detail { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; padding: 18px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .backend-models { width: 100%; overflow-wrap: anywhere; font-size: 13px; }
-@media (max-width: 640px) { .page-header { align-items: flex-start; flex-direction: column; } .node-detail { padding: 12px; } }
+@media (max-width: 640px) { .page-header { align-items: flex-start; flex-direction: column; } .header-actions { flex-wrap: wrap; } .header-actions .el-button { margin-left: 0; } .node-detail { padding: 12px; } }
 </style>

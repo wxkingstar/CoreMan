@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { errorMessage } from '@/utils/errors'
 import ChatLogDetailDrawer from '@/components/chatLogs/ChatLogDetailDrawer.vue'
+import FilterPanel from '@/components/FilterPanel.vue'
 import LoadState from '@/components/LoadState.vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
@@ -10,6 +11,7 @@ import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
+import { cardLabel } from '@/utils/cardTable'
 import { formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
@@ -130,7 +132,15 @@ function onRowClick(row: ChatLogOut): void {
   openDetail(row.id)
 }
 
+// 手机上筛选区收起时，按钮上写明用了几个条件；起止时间算一个，查全部时间另有提示，不算。
+const filtersOpen = ref(false)
+const activeFilters = computed(() => {
+  const { since, until, bot_id, user, status, chat_type, keyword, token_id } = paged.filters
+  return [bot_id, user, status, chat_type, keyword, token_id, since || until].filter(Boolean).length
+})
+
 function search() {
+  filtersOpen.value = false
   paged.page.value = 1
   paged.load()
   if (tab.value === 'stats') loadStats()
@@ -180,123 +190,128 @@ defineExpose({ paged, openDetail })
       </p>
     </div>
 
-    <el-form
-      :inline="true"
-      @submit.prevent
+    <FilterPanel
+      v-model:open="filtersOpen"
+      :active="activeFilters"
     >
-      <el-form-item
-        :label="t('chatLogs.bot')"
-        data-test="filter-bot"
+      <el-form
+        :inline="true"
+        @submit.prevent
       >
-        <el-select
-          v-model="paged.filters.bot_id"
-          filterable
-          clearable
-          style="width: 200px"
+        <el-form-item
+          :label="t('chatLogs.bot')"
+          data-test="filter-bot"
         >
-          <el-option
-            v-for="b in botList"
-            :key="b.id"
-            :label="b.name"
-            :value="b.id"
+          <el-select
+            v-model="paged.filters.bot_id"
+            filterable
+            clearable
+            style="width: 200px"
+          >
+            <el-option
+              v-for="b in botList"
+              :key="b.id"
+              :label="b.name"
+              :value="b.id"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.status')"
+          data-test="filter-status"
+        >
+          <el-select
+            v-model="paged.filters.status"
+            clearable
+            style="width: 150px"
+          >
+            <el-option
+              v-for="s in STATUSES"
+              :key="s"
+              :label="t(`chatLogs.statuses.${s}`)"
+              :value="s"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.chatType')"
+          data-test="filter-chat-type"
+        >
+          <el-select
+            v-model="paged.filters.chat_type"
+            clearable
+            style="width: 150px"
+          >
+            <el-option
+              v-for="c in CHAT_TYPES"
+              :key="c"
+              :label="t(`chatLogs.chatTypes.${c}`)"
+              :value="c"
+            />
+          </el-select>
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.user')"
+          data-test="filter-user"
+        >
+          <el-input
+            v-model="paged.filters.user"
+            clearable
+            style="width: 160px"
           />
-        </el-select>
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.status')"
-        data-test="filter-status"
-      >
-        <el-select
-          v-model="paged.filters.status"
-          clearable
-          style="width: 150px"
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.keyword')"
+          data-test="filter-keyword"
         >
-          <el-option
-            v-for="s in STATUSES"
-            :key="s"
-            :label="t(`chatLogs.statuses.${s}`)"
-            :value="s"
+          <el-input
+            v-model="paged.filters.keyword"
+            clearable
+            maxlength="200"
+            style="width: 200px"
           />
-        </el-select>
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.chatType')"
-        data-test="filter-chat-type"
-      >
-        <el-select
-          v-model="paged.filters.chat_type"
-          clearable
-          style="width: 150px"
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.tokenId')"
+          data-test="filter-token-id"
         >
-          <el-option
-            v-for="c in CHAT_TYPES"
-            :key="c"
-            :label="t(`chatLogs.chatTypes.${c}`)"
-            :value="c"
+          <el-input
+            v-model.trim="paged.filters.token_id"
+            clearable
+            maxlength="256"
+            :placeholder="t('chatLogs.tokenIdHint')"
+            style="width: 220px"
           />
-        </el-select>
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.user')"
-        data-test="filter-user"
-      >
-        <el-input
-          v-model="paged.filters.user"
-          clearable
-          style="width: 160px"
-        />
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.keyword')"
-        data-test="filter-keyword"
-      >
-        <el-input
-          v-model="paged.filters.keyword"
-          clearable
-          maxlength="200"
-          style="width: 200px"
-        />
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.tokenId')"
-        data-test="filter-token-id"
-      >
-        <el-input
-          v-model.trim="paged.filters.token_id"
-          clearable
-          maxlength="256"
-          :placeholder="t('chatLogs.tokenIdHint')"
-          style="width: 220px"
-        />
-      </el-form-item>
-      <el-form-item
-        :label="t('chatLogs.timeRange')"
-        data-test="filter-range"
-      >
-        <el-date-picker
-          v-model="range"
-          type="datetimerange"
-          unlink-panels
-          :start-placeholder="t('audit.since')"
-          :end-placeholder="t('audit.until')"
-        />
-      </el-form-item>
-      <el-form-item>
-        <el-button
-          type="primary"
-          data-test="search"
-          @click="search"
+        </el-form-item>
+        <el-form-item
+          :label="t('chatLogs.timeRange')"
+          data-test="filter-range"
         >
-          {{ t('common.search') }}
-        </el-button>
-        <el-button
-          data-test="reset"
-          @click="resetFilters"
-        >
-          {{ t('common.reset') }}
-        </el-button>
-      </el-form-item>
-    </el-form>
+          <el-date-picker
+            v-model="range"
+            type="datetimerange"
+            unlink-panels
+            :start-placeholder="t('audit.since')"
+            :end-placeholder="t('audit.until')"
+          />
+        </el-form-item>
+        <el-form-item>
+          <el-button
+            type="primary"
+            data-test="search"
+            @click="search"
+          >
+            {{ t('common.search') }}
+          </el-button>
+          <el-button
+            data-test="reset"
+            @click="resetFilters"
+          >
+            {{ t('common.reset') }}
+          </el-button>
+        </el-form-item>
+      </el-form>
+    </FilterPanel>
 
     <el-alert
       v-if="windowDays !== null"
@@ -354,6 +369,8 @@ defineExpose({ paged, openDetail })
         <el-table
           v-loading="paged.loading.value"
           :data="paged.items.value"
+          class="cm-cards"
+          :cell-style="cardLabel"
           row-key="id"
           @row-click="onRowClick"
         >
@@ -377,6 +394,7 @@ defineExpose({ paged, openDetail })
             </div>
           </template>
           <el-table-column
+            class-name="cm-card-stat card-time"
             :label="t('chatLogs.time')"
             width="180"
           >
@@ -386,10 +404,12 @@ defineExpose({ paged, openDetail })
           </el-table-column>
           <el-table-column
             prop="bot_name"
+            class-name="cm-card-title card-bot"
             :label="t('chatLogs.bot')"
             width="150"
           />
           <el-table-column
+            class-name="cm-card-stat"
             :label="t('chatLogs.user')"
             width="140"
           >
@@ -398,6 +418,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-stat"
             :label="t('chatLogs.chatType')"
             width="100"
           >
@@ -406,6 +427,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-plain card-message"
             :label="t('chatLogs.message')"
             min-width="220"
           >
@@ -414,6 +436,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-side"
             :label="t('chatLogs.status')"
             width="110"
           >
@@ -427,6 +450,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-stat"
             :label="t('chatLogs.latency')"
             width="110"
           >
@@ -435,6 +459,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-stat"
             :label="t('chatLogs.tokens')"
             width="120"
           >
@@ -443,6 +468,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
+            class-name="cm-card-end"
             :label="t('common.actions')"
             width="100"
             :fixed="compact ? false : 'right'"
@@ -550,4 +576,11 @@ defineExpose({ paged, openDetail })
 .keyword-window { margin-bottom: 12px; }
 /* el-table 的空状态文字行高 60px，是给一行短字用的；这里是一句话加一个按钮。 */
 .keyword-window-empty { padding: 16px 0; line-height: 1.6; }
+/* 手机卡片：消息内容紧跟首行、最多两行；时间放到最后。 */
+@media (max-width: 767px) {
+  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-bot) { font-weight: 600; }
+  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-message) { order: 1; }
+  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-time) { order: 3; }
+  .preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+}
 </style>
