@@ -383,6 +383,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
             steps_done += 1
             finished.append(text)
         else:
+            if child.status == "in_progress" and child.assignee_user_id:
+                # 接了之后「要你做的」不再画在这张卡上，留一个打开它的链接。
+                text += f" · [要做什么]({cards.task_url(base_url, child.code)})"
             doing.append(text)
     closed = root.status in ("done", "cancelled")
     if not children and root.status in ("todo", "in_progress"):
