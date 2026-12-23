@@ -39,6 +39,7 @@ RULES: dict[str, str] = {
     "contract-summary": ERROR,
     "contract-summary-plain": WARN,
     "contract-permission": ERROR,
+    "contract-permission-any": ERROR,
     "contract-operation-x-agent": ERROR,
     "contract-root-x-agent": ERROR,
     "contract-root-permissions": WARN,
@@ -55,6 +56,16 @@ RULES: dict[str, str] = {
 
 def pointer(*parts: str | int) -> str:
     return "#/" + "/".join(str(p).replace("~", "~0").replace("/", "~1") for p in parts)
+
+
+def valid_any_permission(permission: Any, value: Any) -> bool:
+    """`x-permission-any` counts only as a list of codes that includes the `x-permission` code."""
+    return (
+        isinstance(value, list)
+        and all(isinstance(p, str) and p.strip() and p != "none" for p in value)
+        and isinstance(permission, str)
+        and permission in value
+    )
 
 
 @dataclass(frozen=True)
@@ -396,6 +407,15 @@ class _Linter:
                 "contract-permission",
                 pointer(*here, "x-permission") if permission is not None else pointer(*here),
                 'Every operation declares x-permission (a code, a list of codes, or "none").',
+            )
+        if "x-permission-any" in op and not valid_any_permission(
+            permission, op["x-permission-any"]
+        ):
+            self.add(
+                "contract-permission-any",
+                pointer(*here, "x-permission-any"),
+                "x-permission-any is a list of codes (one is enough) that includes the single "
+                "code in x-permission; otherwise it is ignored.",
             )
         if "x-agent" in op:
             self.operation_agent(op["x-agent"], (*here, "x-agent"))

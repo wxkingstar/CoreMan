@@ -9,6 +9,7 @@ from typing import Any
 import pytest
 import yaml
 
+from coreman.core.systems_catalog import context
 from coreman.core.systems_catalog import lint as contract
 from coreman.core.systems_catalog.compiler import compile_spec, server_url
 from coreman.core.systems_catalog.loader import MAX_BYTES, SpecError, load
@@ -148,6 +149,28 @@ def test_permission_normalization() -> None:
     assert ops["one"]["permission"] == ["a:b"]
     assert ops["many"]["permission"] == ["a:b", "c:d"]
     assert ops["anyone"]["permission"] == []
+
+
+def test_any_permission_is_kept_only_when_it_follows_the_contract() -> None:
+    good = ["a:b", "c:d"]
+    spec = minimal(
+        a=op("good", **{"x-permission": "a:b", "x-permission-any": good}),
+        b=op("plain", **{"x-permission": "a:b"}),
+        c=op("empty", **{"x-permission": "a:b", "x-permission-any": []}),
+        d=op("text", **{"x-permission": "a:b", "x-permission-any": "a:b"}),
+        e=op("mixed", **{"x-permission": "a:b", "x-permission-any": ["a:b", 1]}),
+        f=op("blank", **{"x-permission": "a:b", "x-permission-any": ["a:b", " "]}),
+        g=op("none", **{"x-permission": "a:b", "x-permission-any": ["a:b", "none"]}),
+        h=op("other", **{"x-permission": "a:b", "x-permission-any": ["c:d"]}),
+        i=op("many", **{"x-permission": good, "x-permission-any": good}),
+        j=op("null", **{"x-permission": "a:b", "x-permission-any": None}),
+    )
+    result = compiled(spec)
+    ops = result.compiled["operations"]
+    assert ops["good"]["permission"] == ["a:b"] and ops["good"]["permission_any"] == good
+    assert all(ops[name]["permission_any"] == [] for name in ops if name != "good")
+    reported = {f["path"] for f in result.lint if f["rule"] == "contract-permission-any"}
+    assert reported == {f"#/paths/~1{p}/get/x-permission-any" for p in "cdefghij"}
 
 
 def test_cyclic_refs_are_cut_and_external_refs_never_followed() -> None:
@@ -348,6 +371,17 @@ def test_permission_matching_follows_the_contract() -> None:
     assert not held.allows(["stock:doc"]) and not held.allows(["stock:finance"])
     assert Held(["*"]).allows(["anything:at:all"])
     assert Held([]).allows([])
+
+
+def test_any_permission_needs_one_code_and_leaves_the_rest_alone() -> None:
+    either = {"permission": ["a:read"], "permission_any": ["a:read", "b:read"]}
+    assert context.visible(either, Held(["b:read"])) and context.visible(either, Held(["a:*"]))
+    assert not context.visible(either, Held(["b:write"]))
+    assert not context.visible(either, Held([]))
+    every = {"permission": ["a:read", "b:read"], "permission_any": []}
+    assert not context.visible(every, Held(["b:read"]))
+    # Catalogs compiled before version 7 have no `permission_any`.
+    assert not context.visible({"permission": ["a:read", "b:read"]}, Held(["b:read"]))
 
 
 def test_json_pointer() -> None:
