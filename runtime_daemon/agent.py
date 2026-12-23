@@ -1360,8 +1360,8 @@ class Agent:
                 print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def clean_node(self) -> None:
-        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录。同一台节点上
-        几个实例里只有一个会真的做。"""
+        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录、中断的换机
+        留下的暂存目录。同一台节点上几个实例里只有一个会真的做。"""
         if getattr(self, "assistant_only", False):
             return
         from . import nodecache, scratch, session_state

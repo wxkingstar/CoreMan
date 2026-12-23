@@ -54,10 +54,12 @@ from runtime_daemon.assistant_turns import AssistantTurns
 from runtime_daemon.devpreview import DevPreview, write_private
 from runtime_daemon.direct_transfer import DirectTransfer
 from runtime_daemon.lifecycle import (
+    SWITCH_LOCK,
     FatalConfigError,
     choose_socket_dir,
     ensure_private_dir,
     fatal_exit_status,
+    lock_held,
     record_fatal,
     write_manage_command,
 )
@@ -148,6 +150,8 @@ UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
 CONTROL_DB_OUTAGE_SECONDS = 120.0
 DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
+# 有新版本等着切换时的长轮询时长：短一些，好在两次领取之间尽快看出空闲。
+SWITCH_POLL_WAIT_SECONDS = 1.0
 LEGACY_POLL_INTERVAL = 0.5
 HEARTBEAT_SECONDS = 10.0
 STATE_WRITE_SECONDS = 10.0
@@ -1312,6 +1316,8 @@ class Daemon:
         self.slots_freed = asyncio.Event()
         self.server_protocol = 1
         self.state_online: bool | None = None
+        # 已决定在空闲时退出、让安装器切换版本（见 leave_for_switch）。
+        self.leaving = False
         self.state_written = 0.0
         self.trust_file: Path | None = None
         self.tls_context = None
@@ -2304,10 +2310,44 @@ class Daemon:
         atomic_write(
             self.data_dir / "state.json",
             json.dumps(
-                {"online": online, "updated_at": time.time(), "node_id": self.config["node_id"]}
+                {
+                    "online": online,
+                    "updated_at": time.time(),
+                    "node_id": self.config["node_id"],
+                    # 安装器据此知道本进程会在空闲时让位（--activate）。
+                    "idle_switch": True,
+                    "leaving": self.leaving,
+                }
             ),
         )
         self.state_online, self.state_written = online, clock
+
+    def switch_requested(self) -> bool:
+        """安装器正等着切换到准备好的版本（coreman-runtime --activate 持有这把锁）。"""
+        return lock_held(self.data_dir / SWITCH_LOCK)
+
+    async def leave_for_switch(self) -> bool:
+        """有人等着切换版本且手上没有任何工作时返回 True，随后主循环退出。
+
+        只在两次领取之间调用：此时没有未返回的长轮询，不会有刚领到的调用被丢下。
+        """
+        if not self.switch_requested():
+            return False
+        # 刚结束的一轮可能留下了后台阶段的会话，重新读一次再判断。
+        await self.refresh_live(force=True)
+        if (
+            any(not task.done() for task in self.tasks.values())
+            or self.late_polls
+            or self.occupied_slots()
+            or self.state_mirror.busy()
+            or (self.direct is not None and self.direct.busy())
+            or not self.switch_requested()
+        ):
+            return False
+        self.leaving = True
+        self.write_state(False, force=True)
+        LOG.info("Idle: exiting so the installer can switch releases")
+        return True
 
     def heartbeat_body(self) -> dict:
         return {
@@ -2432,7 +2472,7 @@ class Daemon:
             "running": [k for k in self.tasks if k not in self.cancel_requested],
             "abandoned": list(abandoned),
             "slots": slots,
-            "wait": POLL_WAIT_SECONDS,
+            "wait": SWITCH_POLL_WAIT_SECONDS if self.switch_requested() else POLL_WAIT_SECONDS,
         }
         self.slots_freed.clear()
         request = asyncio.ensure_future(
@@ -2646,6 +2686,8 @@ class Daemon:
             rejected_backoff = 0.0
             try:
                 while not self.stopping.is_set():
+                    if await self.leave_for_switch():
+                        break
                     if time.monotonic() >= next_discovery:
                         # Run probes separately so cancellation remains responsive.
                         if not hasattr(self, "discovery_task") or self.discovery_task.done():
