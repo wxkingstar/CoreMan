@@ -511,6 +511,13 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert_relay_recovered": "运行时「{runtime}」的 {provider} 已恢复正常，无需处理。",
         "alert_relay_gone": "之前告警的运行时已停用、删除或改为私有，不再监控。",
+        "alert_release_switch": (
+            "运行时「{runtime}」的版本切换没有完成，现在仍是旧版本。\n原因：{reason}\n"
+            "在节点上用 coreman-runtime --status 查看，处理后重新安排。"
+        ),
+        "alert_release_switch_recovered": (
+            "之前没完成的运行时版本切换已重新安排、已升级，或该运行时已停用。"
+        ),
         "alert_gateway": "机器人连接异常或凭证被拒绝，请检查租约和平台配置。",
         "alert_auto_switch_cross_backend": (
             "有 AI 员工被换到了另一种 AI（模型变了）：运行时额度用完时平台自动换的，"
@@ -1187,6 +1194,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert_relay_gone": (
             "アラート中だったランタイムは停止、削除、または非公開になったため、監視を終了しました。"
+        ),
+        "alert_release_switch": (
+            "ランタイム「{runtime}」のバージョン切り替えが完了せず、旧バージョンのままです。\n"
+            "原因：{reason}\nノードで coreman-runtime --status を確認し、再度予約してください。"
+        ),
+        "alert_release_switch_recovered": (
+            "完了していなかったランタイムのバージョン切り替えは、再予約・更新済み、"
+            "またはランタイムが停止されています。"
         ),
         "alert_gateway": (
             "ボットの接続または認証に問題があります。"

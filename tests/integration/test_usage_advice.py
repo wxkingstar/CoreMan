@@ -28,9 +28,17 @@ from tests.fakes.runtime_node import add_node_relay
 
 NOW = datetime(2026, 12, 23, 8, 0, tzinfo=UTC)
 REPORT = {
+    "headline": "目标一次说清，少来回几轮",
     "summary": "常用来查数据。",
     "strengths": [{"title": "范围清楚", "detail": "说了全部页面"}],
-    "improvements": [{"title": "一次说清", "detail": "改了很多轮", "try_this": "目标：……"}],
+    "improvements": [
+        {
+            "title": "一次说清",
+            "detail": "改了很多轮",
+            "said": ["改短点", "再改"],
+            "try_this": "目标：……",
+        }
+    ],
     "opportunities": [],
 }
 
@@ -60,6 +68,16 @@ def test_stats() -> None:
     stats = usage_advice.stats_of(rows, tasks=2, schedules=1)
     assert (stats["messages"], stats["longest_segment"], stats["long_runs"]) == (13, 12, 1)
     assert stats["long_segment_share"] == round(12 / 13, 3)
+
+
+def test_daily_covers_the_whole_window() -> None:
+    rows = [turn(-60 * 24 * 3, "1"), turn(-60 * 24 * 3 + 5, "2"), turn(-300, "3"), turn(0, "4")]
+    days = usage_advice.daily(rows, NOW)
+    assert (len(days), days[0]["day"], days[-1]["day"]) == (15, "2026-12-09", "2026-12-23")
+    assert {d["day"]: d["segments"] for d in days if d["segments"]} == {
+        "2026-12-20": [2],
+        "2026-12-23": [1, 1],
+    }
 
 
 @pytest.mark.parametrize("count", [1, 2, 7, 77, 400])
@@ -176,6 +194,7 @@ async def test_generates_from_own_conversations_and_notifies(db_session, db_engi
 
     row = await db_session.scalar(select(UsageAdvice))
     assert row.report == REPORT and row.stats["messages"] == 12
+    assert sum(sum(day["segments"]) for day in row.stats["daily"]) == 12
     assert len(model["calls"]) == 2 and model["calls"][0]["purge"] is True
     content = model["calls"][0]["content"]
     assert "第 11 件" in content

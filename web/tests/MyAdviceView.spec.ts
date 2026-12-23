@@ -13,10 +13,10 @@ const done: AdviceState = {
   ...fresh, status: 'done', next_at: '2026-12-24T04:00:00Z',
   advice: {
     report: {
-      summary: '目标说得清楚', strengths: [{ title: '一次给全资料', detail: '例子' }],
-      improvements: [{ title: '合并成一次说', detail: '分了五次', try_this: '把这批表格一次整理完' }], opportunities: [],
+      headline: '目标一次说清', summary: '目标说得清楚', strengths: [{ title: '一次给全资料', detail: '例子' }],
+      improvements: [{ title: '合并成一次说', detail: '分了五次', said: ['先挑邮箱', '再加电话'], try_this: '把这批表格一次整理完' }], opportunities: [],
     },
-    stats: { days: 14, messages: 42, active_days: 9, bots: [{ name: 'Demo Bot', messages: 42 }], median_seconds: 95, long_runs: 1, long_segment_share: 0, longest_segment: 12, tasks: 2, schedules: 1 },
+    stats: { days: 14, messages: 42, active_days: 9, bots: [{ name: 'Demo Bot', messages: 42 }], median_seconds: 95, long_runs: 1, long_segment_share: 0, longest_segment: 12, tasks: 2, schedules: 1, daily: [{ day: '2026-12-22', segments: [] }, { day: '2026-12-23', segments: [12, 1, 12] }] },
     finished_at: '2026-12-23T04:00:00Z', since: '2026-12-09T04:00:00Z', until: '2026-12-23T04:00:00Z',
   },
 }
@@ -78,5 +78,31 @@ it('shows a load error and is open to every member', async () => {
   const wrapper = await render()
   expect(wrapper.get('.el-alert').text()).toContain('服务暂时不可用')
   expect(MENU.find(item => item.path === '/my-advice')).toEqual({ key: 'myAdvice', path: '/my-advice' })
+  wrapper.unmount()
+})
+
+it('puts the original messages next to the suggested one and marks one longest conversation', async () => {
+  vi.mocked(adviceApi.get).mockResolvedValue(done)
+  const wrapper = await render()
+  expect(wrapper.get('.headline').text()).toBe('目标一次说清')
+  expect(wrapper.get('[data-test="said"]').findAll('.bubble').map(item => item.text())).toEqual(['先挑邮箱', '再加电话'])
+  const days = wrapper.get('[data-test="rhythm"]').findAll('li')
+  expect(days.map(item => item.findAll('.column i').length)).toEqual([0, 3])
+  expect(days[1].findAll('.mark').length).toBe(1)
+  wrapper.unmount()
+})
+
+// 改版前生成的报告没有一句话结论、原话和每日数据。
+it('still shows reports written before the redesign', async () => {
+  const old = structuredClone(done)
+  delete old.advice!.stats.daily
+  delete old.advice!.report.headline
+  for (const item of old.advice!.report.improvements) delete item.said
+  vi.mocked(adviceApi.get).mockResolvedValue(old)
+  const wrapper = await render()
+  expect(wrapper.get('.headline').text()).toBe('目标说得清楚')
+  expect(wrapper.find('[data-test="rhythm"]').exists()).toBe(false)
+  expect(wrapper.find('[data-test="said"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('把这批表格一次整理完')
   wrapper.unmount()
 })
