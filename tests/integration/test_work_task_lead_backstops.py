@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 from sqlalchemy import select, update
 
-from coreman.core.db.models import Task, WorkTask, WorkTaskRun
+from coreman.core.db.models import Task, UserReached, WorkTask, WorkTaskRun
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import aftercare, patrol
 from coreman.core.work_tasks.merge_review import PullRequest
@@ -253,6 +253,10 @@ async def test_a_pr_still_reaches_the_dispatcher_when_the_group_is_gone(
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     task = await _planned(db_session, row, lead, staff[0])
     row.chat_id = None
+    # 有私聊可回也不出声：不把过程发到代表人的私聊里。
+    db_session.add(
+        UserReached(bot_id=lead.id, user_id=task.principal_user_id, platform_chat_id="oc_dm")
+    )
     await db_session.commit()
     await _ends(db_session, task, staff[0], turn, f"{task.code} 完成：测过了 {PR}")
     assert task.assignee_bot_id == task.dispatcher_bot_id == lead.id
@@ -260,7 +264,6 @@ async def test_a_pr_still_reaches_the_dispatcher_when_the_group_is_gone(
     handed = await db_session.scalar(
         select(Task).where(Task.session_key == f"work:{task.code}", Task.bot_id == lead.id)
     )
-    # 没有群可回：这一轮不出声，不会把过程发到代表人的私聊里。
     assert handed.payload["work_trigger"] == "handoff" and handed.payload["work_silent"] is True
 
 

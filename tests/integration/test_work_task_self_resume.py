@@ -16,6 +16,7 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
     Task,
+    User,
     WorkTask,
     WorkTaskEvent,
 )
@@ -75,6 +76,14 @@ async def test_an_older_task_is_registered_the_next_time_the_dispatcher_is_calle
     assert is_lead(row) and row.chat_id is None
 
 
+async def test_a_task_led_from_a_group_keeps_its_group(db_session, monkeypatch: pytest.MonkeyPatch):
+    lead, _, _, _, _, row, _ = await _quit(db_session, monkeypatch)
+    group = row.chat_id
+    row.status, row.waiting_on = "waiting", {"kind": "human", "human_text": "请验收"}
+    await execute.start(db_session, row, bot=lead, trigger="comment", triggered_by={})
+    assert group and row.chat_id == group and row.dispatcher_bot_id == lead.id
+
+
 # ---- 没安排下一步马上再叫 ----
 
 
@@ -99,6 +108,12 @@ async def test_a_lead_that_arranged_nothing_is_called_again_at_once(db_session):
     assert again.payload["work_trigger"] == patrol.KIND and again.payload["work_silent"] is True
     assert "没有在等任何子任务或人" in again.payload["work_note"]
     assert row.status == "waiting" and row.waiting_on["kind"] == "queue"
+    called = await db_session.scalar(
+        select(WorkTaskEvent).where(
+            WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind == patrol.KIND
+        )
+    )
+    assert called.agent_detail["woke"] is True
 
     # 被叫起来的这一轮又没安排：不连着叫，停在进行中，巡检隔一阵再叫。
     turn = await _turn(db_session, row)
@@ -133,6 +148,8 @@ async def test_a_lead_that_cannot_be_called_stays_in_progress(db_session):
     row = await _fresh(db_session, row)
     assert await _queued(db_session, row) == []
     assert row.status == "in_progress" and row.waiting_on is None
+    await _age(db_session, row, 21)
+    assert await patrol.tick(db_session, utcnow()) == 0
 
 
 async def test_a_quiet_turn_without_a_group_says_nobody_reads_the_reply(db_session):
@@ -156,6 +173,10 @@ async def test_a_quiet_turn_without_a_group_says_nobody_reads_the_reply(db_sessi
     assert "你和alice的私聊里" in spoken
     # 没有群：不说在群里叫的。
     assert "alice叫你开工，由你牵头" in quiet and "在群里" not in quiet.split("由你牵头")[0]
+    # 普通员工不出声的一轮照旧：把结果交回来。
+    bot.group_role, row.dispatcher_bot_id = "member", None
+    plain = await note(True)
+    assert "用 submit_result 交付（result、output、digest）" in plain
 
 
 # ---- 提出人说不做了，关掉整件事 ----
@@ -235,6 +256,16 @@ async def test_the_lead_cannot_close_a_task_nobody_asked_to_close(
     lead, alice, bob, _, mine, row, child = await _quit(db_session, monkeypatch)
     carol = await _person(db_session, "carol")
     await _said(db_session, row, lead, "carol：取消这个任务吧\nalice：先别急")
+    service.add_event(
+        db_session,
+        child,
+        kind="answer",
+        actor_type="human",
+        actor_id=str(bob.id),
+        human_text="bob答复了",
+        detail={"text": "先停一停", "by": str(bob.id)},
+    )
+    await db_session.commit()
 
     async def close(user, quote: str, target=row, bot=lead):
         args = {"user_id": str(user.id), "quote": quote, "reason": "不做了"}
@@ -242,11 +273,19 @@ async def test_the_lead_cannot_close_a_task_nobody_asked_to_close(
 
     # 别人说的不能记在 alice 名下；说这话的 carol 管不了这件事。
     assert "找不到alice说过" in str(await close(alice, "取消这个任务吧"))
+    assert "找不到alice说过" in str(await close(alice, "先停一停"))
+    # 平台以代表人的身份叫起来的一轮，不等于他本人正在说话。
+    boss = await db_session.get(User, row.principal_user_id)
+    assert mine.user_id == boss.id
+    assert "说过这句话" in str(await close(boss, "取消这个任务吧"))
     assert "carol说了不算" in str(await close(carol, "取消这个任务吧"))
     assert "quote" in str(await close(alice, "取" * (agent_tools.QUOTE_MAX + 1)))
     # 子任务、不是牵头的员工都关不了。
     worker = await db_session.get(Bot, child.assignee_bot_id)
     assert "只有牵头" in str(await close(alice, "先别急", child, worker))
+    alice.status = "disabled"
+    await db_session.commit()
+    assert "已停用" in str(await close(alice, "先别急"))
     await db_session.refresh(row)
     assert row.status != "cancelled"
 
@@ -354,6 +393,18 @@ async def test_a_node_that_is_down_is_waited_for_and_resumed(db_session, code):
     assert counted == 0
 
 
+@pytest.mark.parametrize("change", [{"is_active": False}, {"draining": True}])
+async def test_a_node_taken_out_of_service_is_waited_for_too(db_session, change):
+    bot, row, _, _, _, _ = await _started(db_session)
+    node = await _node(db_session, bot)
+    for name, value in change.items():
+        setattr(node, name, value)
+    turn = await _turn(db_session, row)
+    await _settle(db_session, row, bot, turn, "节点断了", code="run_interrupted")
+    assert wakeups.waiting_node(await _fresh(db_session, row))
+    assert await wakeups.tick(db_session, datetime.now(UTC) + timedelta(hours=1)) == 0
+
+
 async def test_an_employee_moved_to_another_node_goes_on_there(db_session):
     bot, row, node, _ = await _down(db_session)
     now = datetime.now(UTC)
@@ -383,7 +434,11 @@ async def test_an_employee_moved_to_another_node_goes_on_there(db_session):
     db_session.add(relay)
     await db_session.flush()
     bot.relay_server_id = relay.id
+    other.heartbeat_at = now - timedelta(minutes=5)
     await db_session.commit()
+    # 换到的那台也断着：接着等。
+    assert await wakeups.tick(db_session, now) == 0
+    other.heartbeat_at = now
     assert await wakeups.tick(db_session, now) == 1
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
@@ -397,6 +452,17 @@ async def test_a_node_down_for_hours_falls_back_to_a_person(db_session):
     assert wakeups.waiting_node(await _fresh(db_session, row))
     over = since + wakeups.RUNTIME_WINDOW + timedelta(minutes=1)
     assert await wakeups.tick(db_session, over) == 0
+    await db_session.commit()
+    row = await _fresh(db_session, row)
+    assert row.waiting_on["kind"] == "human" and row.waiting_on["user_id"] == str(alice.id)
+
+
+async def test_an_employee_disabled_meanwhile_falls_back_to_a_person(db_session):
+    bot, row, node, alice = await _down(db_session)
+    later = datetime.now(UTC) + timedelta(hours=1)
+    node.heartbeat_at, bot.enabled = later, False
+    await db_session.commit()
+    assert await wakeups.tick(db_session, later) == 0
     await db_session.commit()
     row = await _fresh(db_session, row)
     assert row.waiting_on["kind"] == "human" and row.waiting_on["user_id"] == str(alice.id)
@@ -477,6 +543,7 @@ async def test_the_lead_is_not_bothered_about_a_node_that_is_down(
     # 另一件还在员工手里：照常复盘，等节点的那件不列、只提一句不用管。
     assert verdict is not None and second.code in verdict.note
     assert child.code not in verdict.note and "另有 1 件的运行节点暂时用不了" in verdict.note
+    assert "在人手里" not in verdict.note
     second.status = "done"
     await db_session.commit()
     assert await patrol.judge(db_session, row, utcnow()) is None

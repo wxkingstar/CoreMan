@@ -427,7 +427,7 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
 async def nudge(session: AsyncSession, row: WorkTask) -> bool:
     """牵头的这一轮结束了，却没安排下一步：马上再叫一轮，返回叫成了没有。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
-    if bot is None or not bot.enabled:
+    if bot is None:
         return False
     return await _wake(
         session,
