@@ -188,6 +188,23 @@ describe('settings section', () => {
     wrapper.unmount()
   })
 
+  it('reauthorizes with the current range when the authorization is not in effect', async () => {
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    confirm.mockClear()
+    vi.mocked(myAssistant.settings).mockResolvedValue({ ...prefs, authorization: { message_range: 'none', status: 'expired', enforced: null } })
+    vi.mocked(myAssistant.changeMessageRange).mockReset().mockResolvedValue({ authorization_url: 'https://accounts.feishu.cn/z', message_range: 'none' })
+    const wrapper = render(); await flushPromises()
+    expect(wrapper.find('[data-test="range-not-connected"]').exists()).toBe(true)
+    const button = wrapper.get('[data-test="change-range"]')
+    expect(button.text()).toBe(t('assistant.settings.rangeReauthorize'))
+    await button.trigger('click'); await flushPromises()
+    expect(confirm).not.toHaveBeenCalled()
+    expect(myAssistant.changeMessageRange).toHaveBeenCalledWith('none')
+    expect(wrapper.get('[data-test="range-link"]').attributes('href')).toBe('https://accounts.feishu.cn/z')
+    vi.mocked(myAssistant.settings).mockResolvedValue(prefs)
+    wrapper.unmount()
+  })
+
   it('offers a range without messages, and turning messages on from it', async () => {
     vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     vi.mocked(myAssistant.settings).mockResolvedValue({ ...prefs, authorization: { message_range: 'none', status: 'connected', enforced: true } })

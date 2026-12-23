@@ -152,6 +152,20 @@ class ActualModelEvent:
     model: str
 
 
+MCP_MAX_SERVERS = 50
+
+
+@dataclass(frozen=True)
+class McpStatusEvent:
+    """这一轮开始时平台挂的各个 MCP 连上没有（`x_runtime.mcp_servers`），元素是 (名字, 状态)。"""
+
+    servers: tuple[tuple[str, str], ...]
+
+    @property
+    def failed(self) -> dict[str, str]:
+        return {name: status for name, status in self.servers if status != "connected"}
+
+
 BACKGROUND_TASK_STATUSES = frozenset({"running", "completed", "stopped", "failed"})
 BACKGROUND_END_STATES = frozenset({"finished", "stopped", "expired", "failed"})
 BACKGROUND_MAX_TASKS = 50
@@ -240,8 +254,24 @@ def _seconds(value: Any) -> int | None:
     return int(value)
 
 
+def _mcp_servers(value: Any) -> tuple[tuple[str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(
+        (item["name"], item["status"])
+        for item in value[:MCP_MAX_SERVERS]
+        if isinstance(item, dict)
+        and all(
+            isinstance(item.get(key), str) and re.fullmatch(r"[A-Za-z0-9_-]{1,100}", item[key])
+            for key in ("name", "status")
+        )
+    )
+
+
 def _runtime_events(runtime: dict[str, Any]) -> list[Any]:
     out: list[Any] = []
+    if servers := _mcp_servers(runtime.get("mcp_servers")):
+        out.append(McpStatusEvent(servers))
     background = runtime.get("background")
     if isinstance(background, dict):
         out.append(
@@ -281,6 +311,7 @@ SseEvent = (
     | RateLimitEvent
     | FinishEvent
     | RuntimeObservationEvent
+    | McpStatusEvent
     | ActualModelEvent
     | BackgroundEvent
     | BackgroundTasksEvent

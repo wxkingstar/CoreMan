@@ -43,7 +43,7 @@ export default {
   "loadError": "无法加载授权，请重试。",
   "revokeError": "撤销失败，请重试。",
   "pendingHint": "请回到飞书私聊完成授权，然后刷新此页面。",
-  "reconnectHint": "如需重新连接，请在飞书私聊该 AI 员工并发送“{command}”。",
+  "reconnectHint": "授权已失效，{name} 现在读不了你的飞书。重新授权：在飞书私聊 {name}，单独发送“{command}”，10 分钟内在卡片上选择权限，再打开授权链接点同意。",
   "status": {
     "selecting": "正在选择授权范围",
     "connected": "已连接",
