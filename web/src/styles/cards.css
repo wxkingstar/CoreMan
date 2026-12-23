@@ -1,35 +1,34 @@
 /*
- * 手机宽度下把 el-table 的每一行画成一张卡片，表头不显示。
- * 用法：<el-table class="cm-cards" :cell-style="cardLabel">，再用列的 class-name 指定它在卡片里的位置：
- *   cm-card-lead / cm-card-title / cm-card-side  首行：左侧、标题（占满剩余宽度）、右侧
- *   cm-card-stat   小格：列名在上、值在下，几格并排
- *   cm-card-plain  独占一行、不带列名
- *   cm-card-end    排在最后
- *   cm-card-hide   手机上不显示
- *   不写则独占一行：列名在左、值在右
- * 断点与 useCompactLayout 一致。
+ * 手机宽度下把 el-table 画成紧凑列表：表头不显示，每条记录排成两到三行，条目之间用细线分隔。
+ * 用法：<el-table class="cm-list">，用列的 class-name 指定位置（桌面宽度下这些类不起作用）：
+ *   cm-r1 / cm-r2 / cm-r3  放在第几行，同一行内按列的先后排
+ *   cm-grow  占满这一行剩余的宽度；cm-end 靠右
+ *   cm-lead  固定在最左侧、跨行垂直居中（奖牌），由页面自己留出左边距
+ *   cm-sub   次要信息：小号灰字、单行省略；cm-dot 前面加「·」与上一项隔开
+ *   cm-off   手机上不显示
+ * 只有两行的表再加 cm-list-2。断点与 useCompactLayout 一致。
  */
 @media (max-width: 767px) {
-  .el-table.cm-cards { border: 0; border-radius: 0; background: transparent; overflow: visible; }
-  .cm-cards .el-table__inner-wrapper::before, .cm-cards colgroup, .cm-cards .el-table__header-wrapper { display: none; }
-  .cm-cards .el-scrollbar__view, .cm-cards .el-table__body, .cm-cards .el-table__body > tbody { display: block !important; width: 100% !important; }
-  .cm-cards .el-table__body tr { display: block; margin-bottom: 10px; border: 1px solid var(--cm-border); border-radius: 10px; background: var(--cm-surface); }
-  .cm-cards .el-table__body tr.el-table__row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 12px 14px; }
-  /* 首行与其余内容之间强制换行。 */
-  .cm-cards .el-table__body tr.el-table__row::after { content: ''; order: 1; flex: 0 0 100%; height: 0; margin-top: -6px; }
-  .cm-cards .el-table__body tr > td.el-table__cell { display: block; width: 100%; padding: 0; border: 0; background: transparent !important; text-align: left; }
-  .cm-cards .el-table__body td.el-table__cell > .cell { min-width: 0; padding: 0; }
-  .cm-cards .el-table__body .el-table__row > td.el-table__cell { order: 2; display: flex; align-items: baseline; gap: 10px; }
-  .cm-cards .el-table__body .el-table__row > td.el-table__cell::before { content: var(--cm-label, ''); flex: 0 0 76px; color: var(--cm-muted); font-size: 12px; }
-  .cm-cards .el-table__body .el-table__row > td.el-table__cell > .cell { flex: 1 1 0; }
-  .cm-cards .el-table__body .el-table__row > td:is(.cm-card-lead, .cm-card-title, .cm-card-side, .cm-card-plain, .cm-card-end)::before { display: none; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-lead { order: -2; flex: 0 0 auto; width: auto; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-title { order: -1; flex: 1 1 0; width: auto; min-width: 0; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-side { order: 0; flex: 0 0 auto; width: auto; }
-  .cm-cards .el-table__body .el-table__row > td:is(.cm-card-lead, .cm-card-side, .cm-card-end) > .cell { flex: none; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-stat { flex: 1 1 28%; flex-direction: column; align-items: stretch; align-self: flex-start; gap: 0; width: auto; min-width: 0; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-stat::before { flex: none; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-stat > .cell { flex: none; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-end { order: 3; flex: 0 0 auto; width: auto; margin-left: auto; }
-  .cm-cards .el-table__body .el-table__row > td.cm-card-hide { display: none; }
+  .cm-list .el-table__inner-wrapper::before, .cm-list colgroup, .cm-list .el-table__header-wrapper { display: none; }
+  .cm-list .el-scrollbar__view, .cm-list .el-table__body, .cm-list .el-table__body > tbody { display: block !important; width: 100% !important; }
+  .cm-list .el-table__body tr { display: block; border-bottom: 1px solid var(--cm-border); }
+  .cm-list .el-table__body tr:last-child { border-bottom: 0; }
+  .cm-list .el-table__body tr.el-table__row { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; padding: 11px 14px; }
+  /* 两个占满整行的空白把三行分开。 */
+  .cm-list .el-table__body tr.el-table__row::before, .cm-list .el-table__body tr.el-table__row::after { content: ''; order: 2; flex: 0 0 100%; height: 5px; }
+  .cm-list .el-table__body tr.el-table__row::after { order: 4; }
+  .cm-list-2 .el-table__body tr.el-table__row::after { display: none; }
+  .cm-list .el-table__body tr > td.el-table__cell { display: block; padding: 0; border: 0; background: transparent !important; text-align: left; }
+  .cm-list .el-table__body tr > td.el-table__cell > .cell { padding: 0; line-height: 20px; }
+  .cm-list .el-table__body .el-table__row > td.el-table__cell { position: static; flex: 0 1 auto; min-width: 0; }
+  .cm-list .el-table__body .el-table__row > td.cm-r1 { order: 1; }
+  .cm-list .el-table__body .el-table__row > td.cm-r2 { order: 3; }
+  .cm-list .el-table__body .el-table__row > td.cm-r3 { order: 5; }
+  .cm-list .el-table__body .el-table__row > td.cm-grow { flex: 1 1 0; }
+  .cm-list .el-table__body .el-table__row > td.cm-end { flex: none; margin-left: auto; }
+  .cm-list .el-table__body .el-table__row > td.cm-lead { position: absolute; top: 50%; left: 14px; transform: translateY(-50%); }
+  .cm-list .el-table__body .el-table__row > td.cm-sub > .cell { color: var(--cm-muted); font-size: 12px; white-space: nowrap; }
+  .cm-list .el-table__body .el-table__row > td.cm-dot { margin-left: -6px; }
+  .cm-list .el-table__body .el-table__row > td.cm-dot > .cell::before { content: '· '; }
+  .cm-list .el-table__body .el-table__row > td.cm-off { display: none; }
 }

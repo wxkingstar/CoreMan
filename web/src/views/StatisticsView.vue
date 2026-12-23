@@ -3,15 +3,17 @@ import { displayZone } from '@/utils/displayZone'
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
 import RankMedal from '@/components/RankMedal.vue'
+import { useCompactLayout } from '@/composables/useCompactLayout'
 import { useListQuery } from '@/composables/useListQuery'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { statistics, tokenKeys, totalTokens, type Statistics, type ModelPrice } from '@/api/statistics'
 import { useAuthStore } from '@/stores/auth'
-import { cardLabel } from '@/utils/cardTable'
 const { t, locale } = useI18n()
 const auth = useAuthStore()
+// 手机上排行的数字用紧凑写法（如 1.2亿），两行放得下。
+const compact = useCompactLayout()
 const manager = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
 const data = ref<Statistics | null>(null), prices = ref<ModelPrice[]>([])
 const busy = ref(false), editing = ref(false), saving = ref(false)
@@ -249,12 +251,11 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
           :label="t('statistics.userRanking')"
         >
           <el-table
-            class="cm-cards"
+            class="cm-list cm-list-2 ranking user-ranking"
             :data="data.by_user"
-            :cell-style="cardLabel"
           >
             <el-table-column
-              class-name="cm-card-lead"
+              class-name="cm-lead"
               width="64"
               label="#"
             >
@@ -263,7 +264,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
               </template>
             </el-table-column><el-table-column
               min-width="180"
-              class-name="cm-card-title"
+              class-name="cm-r1 cm-grow ranking-name"
               :label="t('common.name')"
             >
               <template #default="{ row }">
@@ -278,29 +279,40 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
               </template>
             </el-table-column><el-table-column
               min-width="140"
-              class-name="cm-card-side"
+              class-name="cm-r1 cm-end"
               :label="t('statistics.tokens')"
             >
               <template #default="{ row }">
-                <strong class="tokens">{{ number(row.tokens) }}</strong>
+                <strong class="tokens">{{ compact ? `${axisLabel(row.tokens)} Token` : number(row.tokens) }}</strong>
               </template>
             </el-table-column><el-table-column
               min-width="140"
               prop="messages"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub"
               :label="t('statistics.messages')"
-            /><el-table-column
+            >
+              <template #default="{ row }">
+                {{ compact ? `${t('statistics.messagesShort')} ${number(row.messages)}` : row.messages }}
+              </template>
+            </el-table-column><el-table-column
               min-width="140"
               prop="bots"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub cm-dot"
               :label="t('statistics.bots')"
-            /><el-table-column
+            >
+              <template #default="{ row }">
+                {{ compact ? `${t('statistics.botsShort')} ${number(row.bots)}` : row.bots }}
+              </template>
+            </el-table-column><el-table-column
               min-width="140"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub cm-end"
               :label="t('statistics.cost')"
             >
               <template #default="{ row }">
-                {{ money(row.cost_usd) }}<small class="coverage">{{ t('statistics.coverage', { n: row.cost_usd_measured, total: row.messages }) }}</small>
+                {{ money(row.cost_usd) }}<small
+                  v-if="!compact"
+                  class="coverage"
+                >{{ t('statistics.coverage', { n: row.cost_usd_measured, total: row.messages }) }}</small>
               </template>
             </el-table-column>
           </el-table>
@@ -309,12 +321,11 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
           :label="t('statistics.botRanking')"
         >
           <el-table
-            class="cm-cards"
+            class="cm-list cm-list-2 ranking"
             :data="data.by_bot"
-            :cell-style="cardLabel"
           >
             <el-table-column
-              class-name="cm-card-lead"
+              class-name="cm-lead"
               width="64"
               label="#"
             >
@@ -324,33 +335,44 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
             </el-table-column><el-table-column
               min-width="140"
               prop="name"
-              class-name="cm-card-title"
+              class-name="cm-r1 cm-grow ranking-name"
               :label="t('common.name')"
             /><el-table-column
               min-width="140"
-              class-name="cm-card-side"
+              class-name="cm-r1 cm-end"
               :label="t('statistics.tokens')"
             >
               <template #default="{ row }">
-                <strong class="tokens">{{ number(row.tokens) }}</strong>
+                <strong class="tokens">{{ compact ? `${axisLabel(row.tokens)} Token` : number(row.tokens) }}</strong>
               </template>
             </el-table-column><el-table-column
               min-width="140"
               prop="messages"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub"
               :label="t('statistics.messages')"
-            /><el-table-column
+            >
+              <template #default="{ row }">
+                {{ compact ? `${t('statistics.messagesShort')} ${number(row.messages)}` : row.messages }}
+              </template>
+            </el-table-column><el-table-column
               min-width="140"
               prop="users"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub cm-dot"
               :label="t('statistics.users')"
-            /><el-table-column
+            >
+              <template #default="{ row }">
+                {{ compact ? `${t('statistics.usersShort')} ${number(row.users)}` : row.users }}
+              </template>
+            </el-table-column><el-table-column
               min-width="140"
-              class-name="cm-card-stat"
+              class-name="cm-r2 cm-sub cm-end"
               :label="t('statistics.cost')"
             >
               <template #default="{ row }">
-                {{ money(row.cost_usd) }}<small class="coverage">{{ t('statistics.coverage', { n: row.cost_usd_measured, total: row.messages }) }}</small>
+                {{ money(row.cost_usd) }}<small
+                  v-if="!compact"
+                  class="coverage"
+                >{{ t('statistics.coverage', { n: row.cost_usd_measured, total: row.messages }) }}</small>
               </template>
             </el-table-column>
           </el-table>
@@ -479,7 +501,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
 /* 放不下一行时先把快捷范围缩成短标签，再把日期范围单独放第一行。 */
 @container (max-width: 1020px) { .label-full { display: none; } .label-short { display: inline; } }
 @container (max-width: 640px) {
-  .statistics-filters :deep(.date-range) { flex-basis: 100%; width: 100%; }
+  .statistics-filters :deep(.date-range) { flex: 1 1 200px; width: auto; }
 }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
 .cards :deep(.el-card__body) { padding: 18px 20px; }
@@ -500,6 +522,13 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
 .ranking-tabs { margin: 24px 0; }
 .user-cell { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .user-cell span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* 手机：奖牌、头像跨两行居中，名字与合计一行，其余一行小字。 */
+@media (max-width: 767px) {
+  .ranking :deep(.el-table__body tr.el-table__row) { padding-left: 54px; }
+  .user-ranking :deep(.el-table__body tr.el-table__row) { padding-left: 98px; }
+  .ranking :deep(.ranking-name > .cell) { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .user-ranking .el-avatar { position: absolute; top: 50%; left: 54px; transform: translateY(-50%); --el-avatar-size: 34px !important; }
+}
 .tokens { font-weight: 600; font-variant-numeric: tabular-nums; }
 @media (max-width: 800px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @media (max-width: 480px) {
