@@ -49,7 +49,9 @@ from coreman.core.db.models import (
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
 from coreman.core.work_tasks import board
 from coreman.core.work_tasks.service import (
+    ask_to,
     can_manage,
+    click_only,
     drive,
     holds,
     name_of,
@@ -153,7 +155,7 @@ DISCUSSION_NOTE = (
     "- 只是问进度或现状、闲聊、澄清已知的信息，或只是要个链接、要份现成的结果，不改变要做的东西："
     "直接回答，不出卡；手上没有的，说一句等技术负责人或需求负责人发话；\n"
     "- 有人用别的方式答复了在等他的事：用 resolve_task 记成完成，"
-    "平台会以答复人的身份交回你接着推；\n"
+    "平台会以答复人的身份交回你接着推；等他批准、同意合并或发布的，打字不算，请他点卡片；\n"
     "- 讨论得出要做的事（改变要做的东西、派新的活、要查或改数据），或有人新报了问题（报错、"
     "数据不对、页面不对）：用 propose_plan。有人报的问题写 reporter，谁报的问谁，"
     "不同的人报的各调一次；讨论改了要做的东西的不写，平台请需求负责人确认。"
@@ -327,7 +329,7 @@ LEAD_POLICY = (
     "不要留在进展卡上让人以为还要去处理。在人手里的事等人回复，不要反复催。\n"
     "- 在等人回答或接手时，他没点卡片、直接在群里回话、发文件，或选「其他」写了自己的话，"
     "都可能就是答复：解决了用 resolve_task 记成完成再往下推，不要挂着等他再点一次；"
-    "没解决就接着等他。\n"
+    "没解决就接着等他。等他批准、同意合并或发布的例外：打字说同意不算，请他点卡片。\n"
     "- 只推进这件事的目标：群里有人提和目标无关的新需求（另一个系统、另一个页面、另一件事），"
     "不拆子任务、不改计划、不并进进展卡，回一句这不在这件事的目标里，请他私聊你另建任务。"
     "和目标有关、只是补充或修正细节的照常处理。\n"
@@ -988,17 +990,20 @@ async def record(
                     )
                 note = plan.note
                 if is_lead(target):
-                    note += await _waiting_notes(
-                        session,
-                        target,
+                    said = (
                         discussion
                         if discussion is not None
                         else [str(requester_id)]
                         if requester_id
-                        else [],
+                        else []
                     )
-                    # wakeups 经 execute 引用本模块。
-                    from coreman.core.work_tasks import wakeups
+                    # wakeups、progress 经 execute 引用本模块。
+                    from coreman.core.work_tasks import progress, wakeups
+
+                    moved = bool(_AGREES.search(plan.note)) and await progress.bring_forward(
+                        session, target, said, base_url=base_url
+                    )
+                    note += await _waiting_notes(session, target, said, moved=moved)
 
                     asked = await wakeups.asked_note(session, target.id, datetime.now(UTC))
                     if asked:
@@ -1152,10 +1157,25 @@ ANSWERED_NOTE = (
 )
 
 
-async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[str]) -> str:
+CLICK_NOTE = (
+    "他打字说同意不算：平台只认卡片上的点击（点了才以他的身份去做）。他说了同意，"
+    "就回一句请他点卡片上的按钮{moved}；他说不同意、要改，或者用不着批准的："
+    "员工请他批准的用 restart_task 带 note 写明怎么办（卡片撤回、员工接着做），"
+    "其余的用 resolve_task 记下他说了什么。"
+)
+# 说的话里有点头的意思：在等他点的卡片挪到群里最新的位置（见 progress.bring_forward）。
+_AGREES = re.compile(
+    r"同意|批准|可以|没问题|通过|确认|好的|合并|合吧|发布|发吧|上线|\bok\b", re.I | re.A
+)
+
+
+async def _waiting_notes(
+    session: AsyncSession, lead: WorkTask, user_ids: list[str], *, moved: bool = False
+) -> str:
     """牵头的事里有人说话：这件事里还在等他们回答或接手的，交给调度员判断。
 
-    他没点卡片、直接在群里回话或发文件，往往就是答复。
+    他没点卡片、直接在群里回话或发文件，往往就是答复；等他批准、同意合并或发布的例外，只认点卡片。
+    `moved`：那张卡刚挪到了群里最新的位置。
     """
     ids = [uuid.UUID(raw) for raw in user_ids if raw]
     if not ids:
@@ -1182,14 +1202,22 @@ async def _waiting_notes(session: AsyncSession, lead: WorkTask, user_ids: list[s
         user.id: name_of(user)
         for user in await session.scalars(select(User).where(User.id.in_(ids)))
     }
-    items = []
+    typed: list[str] = []
+    clicks: list[str] = []
     for row in waiting:
-        to = row.assignee_user_id
-        items.append(
-            f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）"
-            + (f"，问的是：{row.ask.get('question')}" if row.ask else "")
+        to = ask_to(row) or row.assignee_user_id
+        line = f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）" + (
+            f"，问的是：{row.ask.get('question')}" if row.ask else ""
         )
-    return "\n\n刚说话的人里有在等他回答或接手的事：\n" + "\n".join(items) + f"\n{ANSWERED_NOTE}"
+        (clicks if click_only(row) else typed).append(line)
+    out = ""
+    if typed:
+        out += "\n\n刚说话的人里有在等他回答或接手的事：\n"
+        out += "\n".join(typed) + f"\n{ANSWERED_NOTE}"
+    if clicks:
+        note = CLICK_NOTE.format(moved="（平台刚把它挪到群里最新的位置）" if moved else "")
+        out += "\n\n刚说话的人里有在等他点卡片的事：\n" + "\n".join(clicks) + f"\n{note}"
+    return out
 
 
 def is_paused(row: WorkTask) -> bool:

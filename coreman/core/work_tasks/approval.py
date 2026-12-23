@@ -4,6 +4,9 @@
 （`PROPOSAL`：做什么、谁执行、影响范围、怎么核对、怎么回滚），人看着它点「同意，交给 AI 做」；
 只能由人动手的写 `human_only`（为什么）。点了同意记一条 `approved` 事件，方案原样存进去：
 之后每一轮由平台从这条事件里写出「已批准什么」，不从员工自己写的文字里认批准。
+
+调度员牵头的目标里，合并代码、把代码发布到测试以外的环境不走这里（见 `ships_code`）：那两步要过
+验收、评审报告和按仓库登记的放行人，只认合并卡、发布卡。
 """
 
 from __future__ import annotations
@@ -15,7 +18,9 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import WorkTask, WorkTaskEvent
+from coreman.core.work_tasks import delivery
 
 FIELDS = {"action": "做什么", "impact": "影响范围", "verify": "怎么核对", "rollback": "怎么回滚"}
 FIELD_MAX = 120
@@ -149,14 +154,75 @@ async def note(session: AsyncSession, row: WorkTask, actor: uuid.UUID | None) ->
     detail = event.agent_detail or {}
     plan = detail.get("proposal")
     scope = "\n".join(lines(plan)) if plan else str(detail.get("question") or "")
+    led = is_lead(await delivery.root_of(session, row))
     return (
         f"已批准（平台记录，{event.created_at:%m-%d %H:%M} UTC）：{event.human_text}\n{scope}\n"
         "这份范围内的事直接做，不要再请人确认；已经做过的不要重复做。超出范围、或发现情况和方案"
         "写的不一样，先停下用 request_approval 重新请批准。"
-        "批准不替代平台的业务系统确认卡和审批系统，碰到了照常走。"
+        + ("合并 PR、把代码发布到测试以外的环境不在批准范围内，只认合并卡、发布卡。" if led else "")
+        + "批准不替代平台的业务系统确认卡和审批系统，碰到了照常走。"
         "做完按「怎么核对」查过再交付：result 写核对到的结果，证据放 artifacts；"
         "做不成用 report_stuck 写明缺什么。"
     )
+
+
+# ---- 合并、发布代码只认合并卡、发布卡 ----------------------------------------------------------
+
+_MERGE = re.compile(
+    r"(?<![不别未没勿已])(?:合并|合入)(?!\s*(?:[之以]?[前后]|冲突|卡|记录|说明))|\b(?:merge|squash)\b",
+    re.I | re.A,
+)
+_CODE = re.compile(
+    r"\bPRs?\b|pull request|/pull/\d+|#\d+|分支|代码|主干|合并请求|\b(?:main|master)\b", re.I | re.A
+)
+_BUILD = re.compile(r"镜像|\bv\d+\.\d+", re.I | re.A)
+_LIVE = r"(?:正式|生产|线上|预发|仿真|\b(?:prod|production|staging|sand)\b)"
+_RELEASE = (
+    r"(?:(?<![不别未没勿已])(?:发布|部署|上线|发版|发到|推到)"
+    r"(?!\s*[之以]?[前后]|计划|说明|公告|记录|日志|卡)|\b(?:deploy|release)\b)"
+)
+# 发到哪个环境：中间说的是测试、预览，或已经转去说另一步的不算。
+_TO_LIVE = re.compile(
+    rf"{_RELEASE}(?:(?!测试|预览|不|并|再|[之以]?[前后]).){{0,20}}?{_LIVE}"
+    rf"|{_LIVE}(?:环境)?的?(?:部署|发版|发布流程)|(?:正式|生产|线上|预发)(?:发布|上线)"
+    r"|(?<![转群收])发\s*(?:(?:正式|生产|线上)(?:环境|$)|预发|\b(?:prod|staging|sand)\b)",
+    re.I | re.A,
+)
+_RELEASES = re.compile(_RELEASE, re.I | re.A)
+_TRIAL = re.compile(r"测试|预览|preview|\b(?:test|dev)\b", re.I | re.A)
+
+
+def ships_code(action: str) -> bool:
+    """这一步是不是合并代码、或把代码发布到测试以外的环境：按一个个短句看。"""
+    for part in re.split(r"[，。；、,;\n]", action):
+        if _MERGE.search(part) and _CODE.search(part):
+            return True
+        if _TO_LIVE.search(part):
+            return True
+        if (
+            _RELEASES.search(part)
+            and (_CODE.search(part) or _BUILD.search(part))
+            and not _TRIAL.search(part)
+        ):
+            return True
+    return False
+
+
+_CARDS_ONLY = (
+    "合并代码、把代码发布到测试以外的环境，只认合并卡、发布卡"
+    "（要过验收、评审报告和这个仓库的放行人），"
+)
+_REWORD = "不是合并或发布代码的，换个说法写清做什么再试"
+# 子任务要合并、发布：交回调度员去问。
+HAND_BACK = (
+    f"{_CARDS_ONLY}不能这样请批准：把 PR 链接、当前提交、检查和验证结果用 submit_result 交回，"
+    f"调度员会去问放行人，他点了同意由平台去做。{_REWORD}"
+)
+# 牵头的调度员要请人同意合并、发布。
+ASK_CARD = (
+    f"{_CARDS_ONLY}不能写成 proposal：用 ask_human 问，合并带 pr_url，"
+    f"发布带 release_repo 和 release_env，放行人点了同意平台就去做。{_REWORD}"
+)
 
 
 # ---- 没用工具、只在回复里写了「待确认」的 ------------------------------------------------------

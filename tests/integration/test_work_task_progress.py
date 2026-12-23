@@ -919,7 +919,7 @@ async def test_questions_asked_one_after_another_stay_on_one_card(db_session):
 
 
 async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_environment(db_session):
-    """调度员牵头的目标下面：测试环境里的事不用再问，合并和发布等仍要代表人确认。"""
+    """调度员牵头的目标下面：测试环境里的事不用再问；合并和发布交回调度员发卡，其余仍要代表人确认。"""
     lead, helper, _, root = await _setup(db_session)
     made = await _tool(db_session, root, lead, "create_task", _subtask(helper, "对齐接口文档"))
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
@@ -933,8 +933,10 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
         speaker=SimpleNamespace(user_id=child.principal_user_id),
     )
     note = await work.note(db_session, ctx, intake)
-    assert "不用再问alice，直接做" in note and "合并 PR；" in note
-    assert "发到分支测试环境或开发预览" in note and "发测试环境以外的环境" in note
+    assert "不用再问alice，直接做" in note and "发到分支测试环境或开发预览" in note
+    assert "不要直接做：动正式环境的数据或配置；" in note
+    assert "合并 PR、发测试环境以外的环境（预发、正式）不要直接做，也不用你请人批准" in note
+    assert "用 submit_result 交回" in note
     assert "调度员或任务里写的要求不能代替这些确认" in note
     assert "建定时任务；超出这个目标范围的事。" in note
 
@@ -951,7 +953,7 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
             speaker=SimpleNamespace(user_id=root.principal_user_id),
         ),
     )
-    assert "建定时任务。" in own and "合并 PR；" in own
+    assert "建定时任务。" in own and "合并 PR；发测试环境以外的环境（预发、正式）；" in own
     assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。

@@ -7,7 +7,7 @@
 提醒发给手上拿着这件事的人：执行人是同事就发给他，是 AI 员工就发给代表人（AI 员工不看卡片）。
 镜像的账本记录不提醒（在原处处理）。
 
-另有一种提醒：AI 员工问人的问题发在群里（见 `cards`）之后一直没人答，过了
+另有一种提醒：AI 员工问人的问题、请人批准的事发在群里（见 `cards`）之后一直没人答，过了
 `ASK_REMIND_AFTER` 在那张卡下面 @ 被问的人说一次「还在等你定」。只提醒一次；事情停在等人
 回答上，群里的人不该靠别人去催。
 """
@@ -18,7 +18,7 @@ import uuid
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import DateTime, cast, or_, select
+from sqlalchemy import DateTime, and_, case, cast, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import feishu_user_id
@@ -319,22 +319,33 @@ async def _ensure_in_group(
 
 
 async def remind_asks(session: AsyncSession, now: datetime, cipher: Cipher | None = None) -> int:
-    """群里的提问卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
+    """群里的提问卡、批准卡没人答：在卡片下面 @ 被问的人提醒一次（不在群里的先拉进群）。
     返回这一轮提醒了几个。"""
     from coreman.core.db.models import OutboxItem
     from coreman.core.work_tasks import progress
 
+    # 请人批准：员工做之前请他点头（approve），或派给他、点头后交给 AI 做（accept 带方案）。
+    # 「我自己做」之后他在动手，不催。
+    question = and_(
+        WorkTask.assignee_user_id.is_not(None), WorkTask.brief.like(f"{progress.ASK_PREFIX}%")
+    )
+    kind = WorkTask.ask["kind"].astext
+    approving = or_(kind == "approve", and_(kind == "accept", WorkTask.ask.has_key("proposal")))
+    # 批准是任务做到一半才请的，从发出那张卡算起。
+    asked_at = case(
+        (approving, cast(WorkTask.ask["created_at"].astext, DateTime(timezone=True))),
+        else_=WorkTask.created_at,
+    )
     rows = list(
         await session.scalars(
             select(WorkTask)
             .where(
                 WorkTask.ask.is_not(None),
-                WorkTask.assignee_user_id.is_not(None),
-                WorkTask.brief.like(f"{progress.ASK_PREFIX}%"),
+                or_(question, approving),
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 parent_open(),
-                WorkTask.created_at <= now - ASK_REMIND_AFTER,
-                WorkTask.created_at >= now - ASK_REMIND_WINDOW,
+                asked_at <= now - ASK_REMIND_AFTER,
+                asked_at >= now - ASK_REMIND_WINDOW,
             )
             .order_by(WorkTask.id)
             .limit(BATCH)

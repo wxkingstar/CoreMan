@@ -534,6 +534,15 @@ def holds(row: WorkTask) -> bool:
     return bool((row.ask or {}).get("holds"))
 
 
+def click_only(row: WorkTask) -> bool:
+    """这张卡只认卡片上的点击：批准（点了平台以他的身份去做）、同意合并、同意发布。
+
+    他在群里打字说同意不算；说不同意、要改的可以照他说的办。
+    """
+    ask = row.ask or {}
+    return ask.get("kind") == "approve" or any(ask.get(k) for k in ("proposal", "merge", "release"))
+
+
 def ask_pick(
     to_user_id: uuid.UUID,
     reason: str,

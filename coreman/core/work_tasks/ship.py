@@ -27,12 +27,12 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
-from coreman.core.db.models import BusinessSystem, User, WorkTask
+from coreman.core.db.models import BusinessSystem, User, WorkTask, WorkTaskEvent
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance, Operator, issue_short_token
@@ -306,6 +306,53 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
 
         await group_manage.sync_name(session, root)
     return action
+
+
+async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
+    """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
+    不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算。"""
+    events = await session.scalars(
+        select(WorkTaskEvent)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            WorkTaskEvent.kind == "answer",
+            WorkTaskEvent.actor_id == str(user.id),
+        )
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    history = (root.delivery or {}).get("history") or []
+    seen: set[tuple[str, str]] = set()
+    lines = []
+    for event in events:
+        detail = event.agent_detail or {}
+        merge, card = detail.get("merge") or {}, detail.get("release") or {}
+        if not merge and not card:
+            continue
+        key = (
+            ("merge", str(merge.get("pr_url")))
+            if merge
+            else (str(card.get("repo_url")), str(card.get("env")))
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        action = approved_action(detail, str(detail.get("chosen") or ""))
+        if action is None or any(
+            h.get("stage") == {"merge": "merged", "release": "released"}[action]
+            and (_time(h.get("at")) or event.created_at) > event.created_at
+            for h in history
+        ):
+            continue
+        what = (
+            f"合并 {merge.get('pr_url')}（提交 {str(merge.get('head') or '')[:7]}）"
+            if merge
+            else f"把 {card.get('repo_url')} 发布到 {card.get('env')}"
+            + (f"（版本 {card['tag']}）" if card.get("tag") else "")
+        )
+        card_name = "合并卡" if merge else "发布卡"
+        lines.append(f"{name_of(user)}已在{card_name}上同意{what}")
+    return lines
 
 
 def manual_note(ask: dict[str, Any], option: str) -> str:
