@@ -430,6 +430,18 @@ async def test_revoked_write_permission_voids_the_whole_batch(
     assert "第 1 项" in await last_update(db_session)
 
 
+async def test_a_write_allowed_by_one_of_several_codes_still_waits_for_the_card(
+    client, app, db_session, fake
+) -> None:
+    create = fake.spec["paths"]["/api/stock/documents"]["post"]
+    create["x-permission-any"] = ["stock:doc:write", "stock:campaign:write"]
+    fake.permissions = ["stock:campaign:write"]
+    _, user, task = await turn(db_session, app)
+    (result,) = await stage(client, app, task, user, draft("SKU-1"))
+    assert result["status"] == "pending_confirmation"
+    assert not [r for r in fake.requests if r.method == "POST"]
+
+
 async def test_changed_operation_voids_the_batch(client, app, db_session, db_engine, fake) -> None:
     bot, user, task = await turn(db_session, app)
     await stage(client, app, task, user, draft("SKU-1"))

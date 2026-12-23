@@ -63,6 +63,21 @@ rules:
               - { type: string, minLength: 1 }
               - { type: array, minItems: 1, items: { type: string, minLength: 1 } }
 
+  # CoreMan also requires the list to include the single code in x-permission (not expressible
+  # here); a declaration that does not is ignored and x-permission alone applies.
+  contract-permission-any:
+    description: x-permission-any is a list of codes (one is enough) that includes the x-permission code.
+    severity: error
+    given: "#Operation"
+    then:
+      field: x-permission-any
+      function: schema
+      functionOptions:
+        schema:
+          type: array
+          minItems: 1
+          items: { type: string, pattern: "\\S", not: { const: none } }
+
   contract-operation-x-agent:
     description: Operation-level x-agent must use the documented keys.
     severity: error
