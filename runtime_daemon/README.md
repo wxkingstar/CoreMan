@@ -73,6 +73,7 @@ Daemon 每次启动把随包 certifi 根证书、系统 CA 文件（OpenSSL 编�
 |---|---|---|
 | 0 | 正常停止（SIGTERM/SIGINT） | 不重启 |
 | 1 | 未预期异常，回溯写入 `runtime.log` | 10 秒后重启 |
+| 75 | 空闲，让位给准备好的新版本（见「提前准备、空闲时切换」） | 通常由切换进程启动新版本；切换进程意外退出时重启旧版本 |
 | 78 | 重启无法解决的配置错误：安装链接无效/过期/已被使用（注册返回 4xx，408/429 除外）、私有 CA 不可用 | systemd `RestartPreventExitStatus=78` 与监督进程均停止重启 |
 
 launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误以 0 退出，plist 使用 `KeepAlive = {SuccessfulExit = false}`，只重启异常退出。无论哪种服务管理器，原因都会写进 `runtime.log` 和 `state.json`（`"fatal": true, "error": …`）。
@@ -248,6 +249,25 @@ cd "$RELEASE" && .venv/bin/python -m runtime_daemon.install_service --upgrade <�
 4. 未上线（含配置错误）时自动停止、切回旧 `release`、重启旧版本，并删除新目录；命令返回非 0 并说明原因。
 5. 成功后保留上一个版本目录用于手工回退，删除更早的 `release-*` 与残留 `stage-*`。
 
+### 提前准备、空闲时切换
+
+`--upgrade` 会马上重启服务，在途任务会中断。平时升级建议拆成两步，两条命令都很快返回，等空闲的事交给节点自己：
+
+```sh
+MANAGE=~/.local/share/coreman-runtime/bin/coreman-runtime
+$MANAGE --prepare /path/to/coreman-runtime-linux-amd64.tar.gz   # 可加 --sha256 <hex>；不重启服务
+$MANAGE --activate                                              # 安排在空闲时切换，马上返回
+$MANAGE --status                                                # 当前版本、准备好的版本、等待情况与上次结果
+```
+
+- `--prepare` 做完上面的第 1、2 步就停下，新版本记在 `prepared.json`。可以连续准备多个版本：只保留最后一个，切换时只重启一次。因此各版本要按先后顺序准备，最后准备的应当是包含全部改动的最新版本。与正在运行的版本相同（发布包源码摘要一致）时不重复准备。
+- `--activate` 登记后由节点上的后台进程等待空闲，不依赖执行命令的终端或 SSH 连接。等待中的切换始终只有一个：已经在等时再次执行不会重复安排；等待期间又准备了更新的版本，届时直接切换到最后那个。没有准备好的版本时什么都不做。
+- 是否空闲由守护进程自己判断：没有在跑的调用、后台阶段的会话、未传完的会话状态和直连下载时，才在两次领取之间退出，不会打断对话。等待期间节点照常接活。随后执行第 3～5 步，失败同样自动回滚。
+- 最多等三天，从第一次 `--activate` 算起，中途再准备新版本不顺延。到期不会强制重启：准备好的版本仍保留，再执行一次 `--activate` 就重新开始等。
+- 机器重启或后台进程意外退出后，守护进程会在一分钟内把等待补起来，期限不变。切换过程写在 `switch.log`。
+- 切换失败或到期未切换时，节点随心跳上报，平台给管理员发告警，之后切换成功自动恢复；私有节点只记录、不通知。这需要服务端也升级到支持的版本，较旧的服务端会忽略这项上报，此时用 `--status` 查看。
+- 正在运行的版本还没有这两个命令、或还不支持让位时，用新发布包里的安装工具执行（见「旧版本首次升级」，把 `--upgrade "$BUNDLE"` 换成 `--prepare "$BUNDLE"`，再执行一次 `--activate`）。这时改为观察驱动有没有正在处理的对话，连续几秒没有才切换；极少数情况下，恰好在切换那一刻开始的对话会中断。助理专用实例的旧版本不支持这种方式，这一次仍用 `--upgrade`。
+
 同一时刻只允许一个安装/升级/卸载操作（`install.lock`）。chroot 中由宿主机托管 `supervise.sh` 时，先在宿主机停止托管再升级，完成后恢复托管。不要通过反复兑换安装链接升级同一个用户环境。
 
 发布包与同名 `.sha256` 可以从 GitHub Release 附件下载，也可以从运行中的 API 容器复制，例如 `docker cp coreman-api-1-1:/app/runtime_daemon/dist/coreman-runtime-darwin-arm64.tar.gz .`。从源码运行 API 时，先执行 `python3 runtime_daemon/build.py`，发布包在 `runtime_daemon/dist/`。
@@ -299,6 +319,9 @@ $MANAGE --register           # 卸载服务后，按保留的身份重新注册
 | `claude.log`、`codex.log` 及 `.1…5` | Go 驱动 stdout/stderr | 10 MB × 5；Daemon 每 60 秒检查并 copy-truncate（驱动持有追加写句柄，轮转瞬间可能丢失少量行） |
 | `service.log` 及 `.1…5` | launchd / 监督进程捕获的 stderr：只有 WARNING 以上与崩溃回溯 | Daemon 运行时同样按 10 MB × 5 copy-truncate |
 | systemd journal | systemd 模式下的 stderr（WARNING 以上） | 由 journald 配额控制 |
+| `prepared.json` | `--prepare` 准备好、等待切换的版本目录 | — |
+| `switch.json`、`switch-result.json` | 正在等待的切换（安排时间与期限）；上次切换的结果 | — |
+| `switch.log` | 后台等待与切换过程 | 每次切换只有几行，不轮转 |
 | `state.json` | 最近连接状态；配置错误时含 `fatal` 与 `error` | — |
 
 驱动日志包含请求诊断信息，采集或外发前应脱敏。

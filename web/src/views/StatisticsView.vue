@@ -13,7 +13,7 @@ const auth = useAuthStore()
 const manager = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
 const data = ref<Statistics | null>(null), prices = ref<ModelPrice[]>([])
 const busy = ref(false), editing = ref(false), saving = ref(false)
-const range = ref<string[]>([]), timezone = ref<string>(displayZone.value)
+const range = ref<string[]>([])
 const metric = ref<'tokens' | 'messages' | 'users' | 'bots'>('tokens')
 const ranking = ref('users')
 const today = () => new Date().toISOString().slice(0, 10)
@@ -24,7 +24,7 @@ const lockModel = ref(false)
 const money = (value: number | null) => value == null ? t('statistics.unknown') : `$${Math.round(value).toLocaleString()}`
 const number = (value: number | null) => value == null ? t('statistics.unknown') : value.toLocaleString()
 const fail = (e: unknown) => ElMessage.error(errorMessage(e))
-// 所选时区的今天，与后端按时区切日的口径一致。
+// 顶栏所选时区的今天，与后端按时区切日的口径一致。
 const todayIn = (zone: string) => new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date())
 // 只看一天（如「今日使用情况」）时按小时画柱，否则按天。
 const hourly = computed(() => !!data.value && data.value.start === data.value.end)
@@ -63,10 +63,24 @@ const axisMax = computed(() => {
 })
 const axisLabel = (value: number) => new Intl.NumberFormat(locale.value, { notation: 'compact', maximumFractionDigits: 1 }).format(value)
 const loadError = ref('')
-const { persist } = useListQuery({ range, timezone, metric }, () => { void load() })
-async function load() { persist(); loadError.value = ''; if (busy.value) return; busy.value = true; try { data.value = await statistics.get({ start: range.value?.[0], end: range.value?.[1], timezone: timezone.value }); range.value = [data.value.start, data.value.end] } catch (e) { loadError.value = errorMessage(e); data.value = null; fail(e) } finally { busy.value = false } }
-// 今日 / 昨日：按所选时区取日期，范围设为单日（趋势图随之按小时）。
-function loadDay(offset: 0 | -1) { const day = new Date(Date.parse(todayIn(timezone.value)) + offset * 86400000).toISOString().slice(0, 10); range.value = [day, day]; void load() }
+const { persist } = useListQuery({ range, metric }, () => { void load() })
+async function load() { persist(); loadError.value = ''; if (busy.value) return; busy.value = true; const zone = displayZone.value; try { data.value = await statistics.get({ start: range.value?.[0], end: range.value?.[1], timezone: zone }); range.value = [data.value.start, data.value.end] } catch (e) { loadError.value = errorMessage(e); data.value = null; fail(e) } finally { busy.value = false } if (zone !== displayZone.value) await load() }
+// 顶栏切换时区后按新时区重新统计；正在加载时由 load 收尾时补一次。
+watch(displayZone, () => { void load() })
+// 快捷范围：到 end 天前为止的连续 days 天，日期按顶栏所选时区取；只有一天时趋势图按小时。
+const quickRanges = [
+  { key: 'today', days: 1, end: 0 },
+  { key: 'yesterday', days: 1, end: 1 },
+  { key: 'last7', days: 7, end: 0 },
+  { key: 'last30', days: 30, end: 0 },
+  { key: 'last90', days: 90, end: 0 },
+] as const
+function loadQuick({ days, end }: (typeof quickRanges)[number]) {
+  const today = Date.parse(todayIn(displayZone.value))
+  const day = (ago: number) => new Date(today - ago * 86400000).toISOString().slice(0, 10)
+  range.value = [day(end + days - 1), day(end)]
+  void load()
+}
 async function loadPrices() { try { prices.value = await statistics.prices() } catch (e) { fail(e) } }
 function edit(row?: ModelPrice) { const builtin = row?.source === 'builtin'; Object.assign(price, row ?? emptyPrice(), builtin ? { effective_from: today(), version: 0, source: 'custom' } : {}); lockModel.value = builtin || (row?.version ?? 0) > 0; editing.value = true }
 async function save() { saving.value = true; try { await statistics.savePrice(price); editing.value = false; await loadPrices() } catch (e) { fail(e) } finally { saving.value = false } }
@@ -88,42 +102,20 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
         value-format="YYYY-MM-DD"
         :start-placeholder="t('statistics.start')"
         :end-placeholder="t('statistics.end')"
-      /><el-select
-        v-model="timezone"
-        class="timezone"
-        aria-label="Timezone"
-      >
-        <el-option
-          label="UTC+8"
-          value="Asia/Shanghai"
-        /><el-option
-          :label="t('statistics.newYork')"
-          value="America/New_York"
-        /><el-option
-          :label="t('statistics.losAngeles')"
-          value="America/Los_Angeles"
-        /><el-option
-          label="UTC"
-          value="UTC"
-        />
-      </el-select><el-button
+      /><el-button
         :loading="busy"
         @click="load"
       >
         {{ t('common.refresh') }}
       </el-button><el-button-group class="quick-days">
         <el-button
+          v-for="quick in quickRanges"
+          :key="quick.key"
           :disabled="busy"
-          :aria-label="t('statistics.today')"
-          @click="loadDay(0)"
+          :aria-label="t(`statistics.${quick.key}`)"
+          @click="loadQuick(quick)"
         >
-          <span class="label-full">{{ t('statistics.today') }}</span><span class="label-short">{{ t('statistics.todayShort') }}</span>
-        </el-button><el-button
-          :disabled="busy"
-          :aria-label="t('statistics.yesterday')"
-          @click="loadDay(-1)"
-        >
-          <span class="label-full">{{ t('statistics.yesterday') }}</span><span class="label-short">{{ t('statistics.yesterdayShort') }}</span>
+          <span class="label-full">{{ t(`statistics.${quick.key}`) }}</span><span class="label-short">{{ t(`statistics.${quick.key}Short`) }}</span>
         </el-button>
       </el-button-group>
     </div>
@@ -449,15 +441,13 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
 
 .statistics-filters { container-type: inline-size; display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin: 22px 0 16px; }
 .statistics-filters :deep(.date-range) { flex: 0 1 320px; width: 320px; }
-.timezone { flex: 0 0 120px; width: 120px; }
 .statistics-filters > .el-button, .quick-days { flex: none; white-space: nowrap; }
 .quick-days .el-button { padding-inline: 12px; }
 .label-short { display: none; }
-/* 放不下一行时先缩成「今日 / 昨日」，再把日期范围单独放第一行，第二行的时区、刷新、今日、昨日不折行。 */
-@container (max-width: 800px) { .label-full { display: none; } .label-short { display: inline; } }
+/* 放不下一行时先把快捷范围缩成短标签，再把日期范围单独放第一行。 */
+@container (max-width: 1020px) { .label-full { display: none; } .label-short { display: inline; } }
 @container (max-width: 640px) {
   .statistics-filters :deep(.date-range) { flex-basis: 100%; width: 100%; }
-  .timezone { flex: 1 1 0; min-width: 84px; width: auto; }
 }
 .cards { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
 .cards :deep(.el-card__body) { padding: 18px 20px; }

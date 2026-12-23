@@ -14,6 +14,7 @@ export const MENU: readonly MenuItem[] = [
   { key: 'statistics', path: '/statistics' },
   { key: 'bots', path: '/bots' },
   { key: 'selfReminders', path: '/self-reminders' },
+  { key: 'myAdvice', path: '/my-advice' },
   { key: 'myAssistant', path: '/my-assistant' },
   { key: 'myFeishu', path: '/my-feishu' },
   { key: 'myWecom', path: '/my-wecom' },
@@ -76,7 +77,7 @@ async function loadNeedsMe() {
 onMounted(loadNeedsMe)
 const groups = [
   { key: 'collaboration', keys: ['bots', 'workTasks', 'repoGates', 'batches', 'skills', 'cron', 'chatLogs'] },
-  { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
+  { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders', 'myAdvice'] },
   { key: 'governance', keys: ['statistics', 'releaseNotes', 'skillApprovals', 'announcements', 'audit'] },
   { key: 'platform', keys: ['relays', 'autoSwitch', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },
 ]

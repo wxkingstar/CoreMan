@@ -135,6 +135,11 @@ class DirectTransfer:
         with self.lock:
             self.packs = {k: v for k, v in self.packs.items() if v[0] != path}
 
+    def busy(self) -> bool:
+        """还有登记着、可能正被另一台节点下载的压缩包。"""
+        with self.lock:
+            return any(expires > time.monotonic() for _, expires in self.packs.values())
+
     def lookup(self, token: str) -> Path | None:
         with self.lock:
             now = time.monotonic()
