@@ -948,6 +948,8 @@ const ja = {
     keyword: 'キーワード',
     platform: 'プラットフォーム',
     relay: 'ランタイム',
+    machine: 'マシン',
+    provider: 'プロバイダー',
     model: 'モデル',
     team: 'チーム',
     creator: '作成者',

@@ -198,6 +198,27 @@ def test_idle_time_survives_a_switch_that_refreshes_directory_times(repo):
     assert not tree.exists()
 
 
+@pytest.mark.parametrize("recorded", ["as_configured", "as_on_disk"])
+def test_refresh_prunes_worktrees_whose_paths_differ_only_in_case(repo, recorded):
+    """节点配置里工作目录根的大小写和盘上不一样，仓库又是从 Linux 节点换过来的（没有
+    core.ignorecase）：Git 按字符串比路径，认不出这个 worktree，合并了也每轮都删不掉。"""
+    configured = repo.parent.with_name(repo.parent.name.swapcase()) / repo.name
+    if not configured.exists():
+        pytest.skip("盘区分大小写")
+    tree = worktree.ensure(repo, "moved")
+    commit_in(tree, "done.txt")
+    git(tree, "push", "-q", "origin", "coreman/session-moved:main")
+    make_idle(tree)
+    git(repo, "config", "--unset", "core.ignorecase")
+    admin = worktree.admin_dir(tree)
+    root = configured if recorded == "as_configured" else repo
+    (tree / ".git").write_text(f"gitdir: {root}/.git/worktrees/{admin.name}\n")
+    (admin / "gitdir").write_text(f"{root}/{worktree.DIRECTORY}/moved/.git\n")
+    worktree.refresh(configured)
+    assert not tree.exists()
+    assert "coreman/session-moved" not in git(repo, "branch")
+
+
 def test_worktree_without_a_use_mark_starts_counting_from_its_directory_time(repo):
     """升级前建的 worktree 没有记号：第一次刷新按目录时间补上，之后目录时间再变也不重新计时。"""
     tree = worktree.ensure(repo, "legacy")

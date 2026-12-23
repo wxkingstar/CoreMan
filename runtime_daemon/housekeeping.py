@@ -53,7 +53,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from .agent import OperationError
-from .workspace import BUILD_CACHE_NAMES, platform_name
+from .workspace import BUILD_CACHE_NAMES, platform_name, same_dir
 from .worktree import (
     CLEAN_KEEP,
     DIRECTORY,
@@ -62,6 +62,7 @@ from .worktree import (
     git,
     is_repo,
     nested_repos,
+    remove_worktree,
 )
 
 LOG = logging.getLogger("coreman-runtime")
@@ -215,7 +216,7 @@ def drop_linked(checkout: Path, owner: Path) -> bool:
         return False
     if git(checkout, "rev-list", "-n", "1", "HEAD", "--not", "--glob=refs/*"):
         return False
-    git(owner, "worktree", "remove", "--", str(checkout))
+    remove_worktree(owner, checkout)
     return True
 
 
@@ -603,7 +604,7 @@ def tidy_agent_tree(root: Path, tree: Path, now: float, deadline: float) -> str 
     if (
         admin.resolve().parent.name != "worktrees"
         or not (main / ".git").is_dir()
-        or not main.is_relative_to(root.resolve())
+        or not any(same_dir(parent, root) for parent in (main, *main.parents))
     ):
         return "cache" if removed else None
     status = (
@@ -615,7 +616,7 @@ def tidy_agent_tree(root: Path, tree: Path, now: float, deadline: float) -> str 
     )
     if git(tree, *status):
         return "cache" if removed else None
-    git(main, "worktree", "remove", "--", str(tree))
+    remove_worktree(main, tree)
     return "clone"
 
 
