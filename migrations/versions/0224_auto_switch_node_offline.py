@@ -5,8 +5,8 @@ Widens the check constraint on `auto_switch_events.trigger`. Downgrade deletes t
 
 from alembic import op
 
-revision = "0223"
-down_revision = "0222"
+revision = "0224"
+down_revision = "0223"
 branch_labels = None
 depends_on = None
 
