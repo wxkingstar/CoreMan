@@ -544,6 +544,7 @@ async def _try_relay(
                 model=None,
                 actor=creator,
                 member_ids=member_ids,
+                workspace_mode=workspace_mode,
                 unattended=True,
             )
             # 与管理台发起切换同一把锁、同一组判断：同一位员工同一时刻只有一个切换作业。

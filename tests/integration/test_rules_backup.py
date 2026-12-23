@@ -106,6 +106,8 @@ class FakeGitHub:
         # 读回备份时能取到的文件内容（sha → 文本），和问过谁的改动记录。
         self.texts: dict[str, str] = {}
         self.history: list[str] = []
+        # 各路径最后一次改动是哪天。
+        self.changed: dict[str, str] = {}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer secret-token"
@@ -127,8 +129,9 @@ class FakeGitHub:
             return httpx.Response(200, json={"content": base64.encodebytes(text.encode()).decode()})
         if path == "/commits":
             assert request.url.params["per_page"] == "1"
-            self.history.append(request.url.params["path"])
-            commit = {"committer": {"date": "2026-11-09T03:00:00Z"}}
+            asked = request.url.params["path"]
+            self.history.append(asked)
+            commit = {"committer": {"date": f"{self.changed[asked]}T03:00:00Z"}}
             return httpx.Response(200, json=[{"commit": commit}])
         if request.method == "POST" and path == "/git/trees":
             self.trees.append(json.loads(request.content))
@@ -341,15 +344,21 @@ async def test_stored_reads_one_employee_back() -> None:
         }
     )
     github.texts = {"s1": rules, "s2": doc}
+    # 架构现状天天在变，不算：规则自己最后一次变是文档改的那天。
+    github.changed = {
+        "bots/alpha": "2026-11-20",
+        "bots/alpha/AGENTS.md": "2026-10-01",
+        "bots/alpha/docs": "2026-11-09",
+    }
     async with github.client() as http:
         found = await rules_backup.stored("acme/rules", "secret-token", "alpha", http=http)
         assert found.files == {"AGENTS.md": rules, "docs/sub/refunds.md": doc}
         assert found.changed_at == datetime(2026, 11, 9, 3, tzinfo=UTC)
-        assert github.history == ["bots/alpha"]
+        assert sorted(github.history) == ["bots/alpha/AGENTS.md", "bots/alpha/docs"]
         # 从没备份过的员工。
         found = await rules_backup.stored("acme/rules", "secret-token", "beta", http=http)
         assert found == rules_backup.Stored({}, None)
-        assert github.history == ["bots/alpha"]
+        assert len(github.history) == 2
 
 
 async def test_assistants_are_never_read_or_published(db_engine: AsyncEngine, agent) -> None:

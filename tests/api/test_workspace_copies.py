@@ -270,6 +270,9 @@ async def test_a_directory_marked_for_someone_else_voids_the_registration(
 async def test_a_moving_employee_is_left_alone(client, db_session, db_engine, stage):
     await switch(client, db_session, stage, stage.target)
     stage.bot.workspace_state = "migrating"
+    # 正要回到的就是这份：没换成还要用，登记不作废。
+    stage.bot.workspace_target_relay_id = stage.old.id
+    stage.bot.workspace_target_dir = str(stage.source_dir)
     await db_session.commit()
     stage.calls.clear()
     await tick(db_engine, stage, timedelta(days=40))
@@ -447,14 +450,146 @@ async def test_reserving_a_directory_voids_the_copies_it_overlaps(client, db_ses
     from coreman.core.bots.workspace import reserve_workspace
 
     await switch(client, db_session, stage, stage.target)
-    assert len(await copies(db_session)) == 1
-    await reserve_workspace(db_session, stage.old.id, str(stage.source_dir / "inside"))
+    for beside, left in (("beside", 1), (f"{stage.bot.bot_key}/inside", 0)):
+        await reserve_workspace(db_session, stage.old.id, str(stage.src_root / beside))
+        await db_session.commit()
+        assert len(await copies(db_session)) == left
+
+
+async def test_a_directory_on_the_way_in_keeps_its_registration(client, db_session, stage):
+    """还在换过来的路上：没换成的话这份旧副本还得有人管，登记先留着。"""
+    from coreman.core.bots.workspace import reserve_workspace
+
+    await switch(client, db_session, stage, stage.target)
+    await reserve_workspace(
+        db_session, stage.old.id, str(stage.source_dir), bot_id=stage.bot.id, moving=True
+    )
     await db_session.commit()
+    assert len(await copies(db_session)) == 1
+
+
+async def left_offline(db_session, stage) -> WorkspaceCopy:
+    """员工在 old 上时那台断了，换到 target 上已有的目录接着做；old 又恢复了。"""
+    stage.agents[stage.target.id].dispatch(
+        {
+            "type": "workspace-init",
+            "working_dir": str(stage.target_dir),
+            "bot_id": str(stage.bot.id),
+        }
+    )
+    stage.bot.relay_server_id = stage.target.id
+    stage.bot.working_dir = str(stage.target_dir)
+    await stale_copies.register(
+        db_session,
+        bot_id=stage.bot.id,
+        relay=stage.old,
+        working_dir=str(stage.source_dir),
+        now=utcnow(),
+        held=stale_copies.LEFT_OFFLINE,
+    )
+    await db_session.commit()
+    (row,) = await copies(db_session)
+    return row
+
+
+async def test_what_was_left_on_a_node_that_went_down_waits_for_a_person(
+    client, db_session, db_engine, stage
+):
+    """断线换走的没有复制，没推送的改动可能只在那里：不自己清理，也不因为节点没报就忘掉。"""
+    row = await left_offline(db_session, stage)
+    assert (row.stage, row.error_code) == ("found", stale_copies.LEFT_OFFLINE)
+    stage.calls.clear()
+    await tick(db_engine, stage, timedelta(days=40))
+    assert stage.calls == [] and (stage.source_dir / "notes.txt").exists()
+    # 节点刚恢复时还当他在那里，不会报上来；报上来的只更新占用。
+    await stale_copies.report_found(db_session, stage.old, [])
+    item = {"working_dir": str(stage.source_dir), "bot_id": stage.bot.id, "bytes": 77}
+    await stale_copies.report_found(db_session, stage.old, [item])
+    await db_session.commit()
+    (listed,) = await stale_copies.listing(db_session)
+    assert listed["id"] == str(row.id) and listed["size_bytes"] == 77
+    assert (listed["error_code"], listed["next_step"]) == (stale_copies.LEFT_OFFLINE, None)
+    # 确认之后照常瘦身。
+    await login_as(client, db_session, role="platform_admin")
+    confirmed = await client.post(f"/api/admin/workspace-copies/{row.id}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    assert (await tick(db_engine, stage, timedelta(days=8)))["slimmed"] == 1
+    assert not (stage.source_dir / "notes.txt").exists()
+
+
+async def test_going_back_to_what_was_left_uses_it_as_it_is(client, db_session, stage):
+    """回到断线时留下的那份：不许把文件复制过去盖掉，用「使用已有目录」。"""
+    await left_offline(db_session, stage)
+    await db_session.refresh(stage.bot)
+    refused = await client.post(
+        f"/api/admin/bots/{stage.bot.id}/switch-relay",
+        json={"relay_server_id": str(stage.old.id), "workspace_mode": "copy"},
+        headers={"If-Match": str(stage.bot.version)},
+    )
+    assert refused.status_code == 409 and "使用已有目录" in refused.json()["message"]
+    assert len(await copies(db_session)) == 1
+
+    await switch(client, db_session, stage, stage.old, mode="existing")
+    assert stage.bot.relay_server_id == stage.old.id
+    assert (stage.source_dir / "notes.txt").read_text() == "untracked notes"
     assert await copies(db_session) == []
+    # 文件没跟着过来，会话里要告诉他。
+    assert stage.bot.workspace_env_note["old"] is True
 
 
+async def test_going_back_over_a_shared_disk_counts_as_being_back(client, db_session, stage):
+    """断线时留在共用盘上的那份，从挂着同一块盘的另一台节点回到它也算回来了。"""
+    from coreman.core.relay import node_links
+
+    await left_offline(db_session, stage)
+    beside = await add_node_relay(db_session, name="beside", workspace_root=str(stage.src_root))
+
+    async def arrive(directory) -> list[str | None]:
+        await stale_copies.arrived(
+            db_session, bot_id=stage.bot.id, relay=beside, working_dir=str(directory)
+        )
+        return [row.error_code for row in await copies(db_session)]
+
+    # 路径一样，盘不是同一块：换到的是另一份，留下的那份照旧等人确认。
+    assert await arrive(stage.source_dir) == [stale_copies.LEFT_OFFLINE]
+    await node_links.record(
+        db_session, stage.old.runtime_node_id, beside.runtime_node_id, True, utcnow()
+    )
+    assert await arrive(stage.src_root / "elsewhere") == [stale_copies.LEFT_OFFLINE]
+    assert await arrive(stage.source_dir) == []
+
+
+async def test_a_moving_employee_keeps_what_the_nodes_reported(db_session, db_engine, stage):
+    """员工正在换：节点报上来的那几份先不删（没换成还要用），也先不探是不是同一份。"""
+    stray, gone = (str(stage.src_root / name) for name in ("left-behind", "not-reported"))
+    for directory in (stray, gone):
+        await stale_copies.register(
+            db_session, bot_id=stage.bot.id, relay=stage.old, working_dir=directory, now=utcnow()
+        )
+    for row in await copies(db_session):
+        row.source, row.stage, row.next_attempt_at = "node", "found", None
+    stage.bot.workspace_state = "migrating"
+    stage.bot.workspace_target_relay_id, stage.bot.workspace_target_dir = stage.old.id, stray
+    await db_session.commit()
+    item = {"working_dir": stray, "bot_id": stage.bot.id, "bytes": 1}
+    await stale_copies.report_found(db_session, stage.old, [item])
+    await db_session.commit()
+    stage.calls.clear()
+    assert (await tick(db_engine, stage, timedelta(0)))["retry"] == 2
+    assert stage.calls == []
+    assert {(row.stage, row.attempts) for row in await copies(db_session)} == {("found", 1)}
+    # 没换成：两份都还在；这时才按节点报的删掉不在了的。
+    stage.bot.workspace_state = "ready"
+    stage.bot.workspace_target_relay_id = stage.bot.workspace_target_dir = None
+    await db_session.commit()
+    await stale_copies.report_found(db_session, stage.old, [item])
+    await db_session.commit()
+    assert [row.working_dir for row in await copies(db_session)] == [stray]
+
+
+@pytest.mark.parametrize("moving", [False, True])
 async def test_reserving_waits_for_a_cleanup_in_flight(
-    client, db_session, db_engine, stage, monkeypatch
+    client, db_session, db_engine, stage, monkeypatch, moving
 ):
     """正在清理的登记锁着行：这时要用这份目录的换机等不到就报 409，不会和清理交错。"""
     from coreman.core.bots.workspace import reserve_workspace
@@ -468,7 +603,7 @@ async def test_reserving_waits_for_a_cleanup_in_flight(
             select(WorkspaceCopy).where(WorkspaceCopy.id == row.id).with_for_update()
         )
         with pytest.raises(ApiError) as raised:
-            await reserve_workspace(db_session, stage.old.id, str(stage.source_dir))
+            await reserve_workspace(db_session, stage.old.id, str(stage.source_dir), moving=moving)
         assert raised.value.status_code == 409
         await holder.rollback()
     await db_session.rollback()

@@ -443,9 +443,7 @@ async def test_an_employee_moved_to_another_node_goes_on_there(db_session):
     assert await wakeups.tick(db_session, now) == 1
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
-    note = queued.payload["work_note"]
-    # 原来那台上没推送的东西不在这边：说清楚从哪儿接着做。
-    assert "已经换到节点 node-2 上" in note and "git fetch" in note
+    assert "已经换到节点 node-2 上" in queued.payload["work_note"]
 
 
 async def test_a_node_down_for_hours_falls_back_to_a_person(db_session):

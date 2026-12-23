@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import func, or_, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
@@ -507,6 +507,24 @@ async def replace(session: AsyncSession, run: BackgroundRun) -> None:
 def overdue(run: BackgroundRun, now: datetime) -> bool:
     """到期之后驱动兜底的 close 也该做完了，仍是 running：平台按到期收尾。"""
     return now >= run.deadline + timedelta(seconds=EXPIRE_GRACE_SECONDS)
+
+
+async def may_outlive(
+    session: AsyncSession, bot_id: uuid.UUID, node: RuntimeNode, now: datetime
+) -> bool:
+    """节点断着，这位员工的后台阶段是不是可能还在上面跑：和平台断了线驱动也照跑，到时限才自己
+    关；平台这边早就按丢失收了尾。断线之前就收了尾的不算。"""
+    stmt = select(BackgroundRun.id).where(
+        BackgroundRun.bot_id == bot_id,
+        BackgroundRun.node_id == node.id,
+        BackgroundRun.state != "finished",
+        BackgroundRun.deadline > now - timedelta(seconds=EXPIRE_GRACE_SECONDS),
+    )
+    if node.heartbeat_at is not None:
+        stmt = stmt.where(
+            or_(BackgroundRun.ended_at.is_(None), BackgroundRun.ended_at > node.heartbeat_at)
+        )
+    return await session.scalar(stmt.limit(1)) is not None
 
 
 def hold_until(run: BackgroundRun) -> datetime:

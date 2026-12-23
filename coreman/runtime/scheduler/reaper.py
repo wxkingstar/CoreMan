@@ -186,8 +186,8 @@ async def reap_lost_tasks(
                 in ("admin", EVACUATE_ORIGIN, DISPATCHER_ORIGIN),
             )
             if bot is not None:
-                # 迁出节点、调度员代切排的作业也记一条结论：一次迁出的记录条数等于排上的作业数；
-                # 调度员的确认卡上那一行也据此更新。
+                # 迁出节点、调度员代切、节点断了排的作业也记一条结论：一次迁出的记录条数等于排上的
+                # 作业数；调度员的确认卡上那一行也据此更新。
                 await evacuate.closed_early(
                     session,
                     bot,

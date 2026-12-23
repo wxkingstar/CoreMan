@@ -303,7 +303,8 @@ def index(keys: set[str], names: dict[str, str]) -> str:
 
 @dataclass(frozen=True)
 class Stored:
-    """备份仓库里一位员工的规则文档：路径（相对工作目录）→ 文本，以及最后一次改动进仓库的时间。"""
+    """备份仓库里一位员工的规则文档：路径（相对工作目录）→ 文本，以及它们最后一次改动进仓库的
+    时间（架构现状在同一个目录里、更新得勤，不算）。"""
 
     files: dict[str, str]
     changed_at: datetime | None
@@ -333,10 +334,15 @@ async def stored(
             return path, base64.b64decode(blob["content"]).decode()
 
         files = dict(await asyncio.gather(*(read(*item) for item in sorted(shas.items()))))
-        commits = await github.request(
-            "GET", "/commits", params={"path": f"{ROOT}/{bot_key}", "per_page": 1}
-        )
-        return Stored(files, datetime.fromisoformat(commits[0]["commit"]["committer"]["date"]))
+
+        async def changed(name: str) -> datetime:
+            commits = await github.request(
+                "GET", "/commits", params={"path": prefix + name, "per_page": 1}
+            )
+            return datetime.fromisoformat(commits[0]["commit"]["committer"]["date"])
+
+        tops = sorted({path.partition("/")[0] for path in files})
+        return Stored(files, max(await asyncio.gather(*(changed(name) for name in tops))))
     finally:
         if http is None:
             await client.aclose()

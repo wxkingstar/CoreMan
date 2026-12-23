@@ -11,7 +11,8 @@
   没交付的文件留在原节点上，这边没有。
 - 记忆用平台存的那份：从没存过的不换；有记忆却断开前一天都没收上来过的，只换到共享盘上的同一份。
 - 员工在成员自己电脑上（私有运行时）的不换：电脑合上盖子是常事。
-- 节点断开约 40 秒后会自己停掉手上的全部对话，等满 `OFFLINE_AFTER` 再换不会两边同时做。
+- 不能两边同时做：节点断开约 40 秒后会自己停掉手上的对话，等满 `OFFLINE_AFTER` 时早就停了；
+  Claude 的后台阶段不停，要跑到时限才自己关，他在那台上有没到时限的就先不换。
 - 节点先恢复了，作业开始时会认出来、不换（`auto_switch_act.recheck`）。换走之后节点再恢复也不自动
   换回去。
 """
@@ -28,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.bots import auto_switch, auto_switch_act, workspace_restore
 from coreman.core.bots.auto_switch import Candidate
+from coreman.core.chat import background_runs
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import Bot, Memory, RelayServer, RuntimeNode, WorkTask
 from coreman.core.logging import failure_fields, get_logger
@@ -91,11 +93,10 @@ async def _waiting(session: AsyncSession, gone: set[uuid.UUID]) -> list[uuid.UUI
     )
 
 
-async def _remembered(session: AsyncSession, bot: Bot, node: RuntimeNode | None) -> bool:
+async def _remembered(session: AsyncSession, bot: Bot, node: RuntimeNode) -> bool:
     """平台存的记忆能不能当他现在的记忆用：节点断开前一天内收过，或者他本来就没有记忆。"""
     if (
-        node is not None
-        and node.heartbeat_at is not None
+        node.heartbeat_at is not None
         and bot.memory_snapshot_at is not None
         and node.heartbeat_at - bot.memory_snapshot_at <= MEMORY_STALE
     ):
@@ -105,7 +106,7 @@ async def _remembered(session: AsyncSession, bot: Bot, node: RuntimeNode | None)
 
 
 async def _plan(
-    session: AsyncSession, bot: Bot, node: RuntimeNode | None, now: datetime
+    session: AsyncSession, bot: Bot, node: RuntimeNode, now: datetime
 ) -> list[Candidate]:
     """可以换去的实例：都有他现成的工作目录，按目录好坏排，同样好的按自动切换的顺序。
     `node` 是他现在所在的（断了的）节点。"""
@@ -114,7 +115,7 @@ async def _plan(
     plan = [
         c
         for c in await auto_switch.plan_switch(
-            session, bot, now, setting="same_model", same_account=True
+            session, bot, now, setting="same_model", same_account=True, copying=False
         )
         if (c.kind, c.relay_id, c.seat_id) not in tried
     ]
@@ -146,8 +147,11 @@ async def _move(
             or await auto_switch_act._switch_in_flight(session, bot)
         ):
             return False
+        node = await session.get(RuntimeNode, relay.runtime_node_id)
+        if node is None or await background_runs.may_outlive(session, bot.id, node, now):
+            return False
         origin = await auto_switch.origin_of(session, relay, None)
-        plan = await _plan(session, bot, await session.get(RuntimeNode, relay.runtime_node_id), now)
+        plan = await _plan(session, bot, node, now)
     for candidate in plan:
         result = await auto_switch_act._try_relay(
             factory,

@@ -506,7 +506,7 @@ async def presync(
             409, 409, "切换已取消，原绑定已保留" if stopped else "迁移状态已变化，请刷新后重试"
         )
     # 提交时放掉了目标目录的占用检查锁：重新占上，和没做预同步时进入隔离的状态一样。
-    await reserve_workspace(session, target.id, directory, bot_id=bot.id)
+    await reserve_workspace(session, target.id, directory, bot_id=bot.id, moving=True)
     if result is not None:
         log.info(
             "workspace_presynced",

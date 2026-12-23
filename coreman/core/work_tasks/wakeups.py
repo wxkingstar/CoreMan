@@ -105,12 +105,6 @@ NOTE_CONTINUE = (
     "做过的不要重复。"
 )
 
-# 换了节点才接着做的：没推送的、没交付的都还在原来那台上。
-NOTE_MOVED = (
-    "原来那台上没推送的改动、没交付的文件，这边多半没有：先 git fetch，从已经推送的分支接着做"
-    "（仓库不在就先拉下来），缺的重新做，不要当它还在。"
-)
-
 _MONTHS = {
     m: i + 1
     for i, m in enumerate(
@@ -882,10 +876,30 @@ def _back(node: RuntimeNode, since: datetime) -> bool:
     return beat is not None and aware_utc(beat) > since + timedelta(minutes=1)
 
 
+async def _being_moved(session: AsyncSession, bot_id: uuid.UUID | None) -> bool:
+    """因为节点断了给他排的切换作业还没做完（见 failover.py）。"""
+    from coreman.core.bots.auto_switch import NODE_OFFLINE_TRIGGER
+
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.bot_id == bot_id,
+            Task.kind == "relay_switch",
+            Task.status.in_(tasks.OPEN),
+            Task.payload["auto"]["trigger"].astext == NODE_OFFLINE_TRIGGER,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
 async def _on_offline(
     session: AsyncSession, row: WorkTask, node: RuntimeNode | None, now: datetime, base_url: str
 ) -> bool:
-    """停在等节点的：节点恢复、或员工换到了别的节点就接着做，返回接着做了没有。"""
+    """停在等节点的：节点恢复、或员工换到了别的节点就接着做，返回接着做了没有。正在给他换的等
+    换完：换到一半原节点恢复了，照样会换过去。"""
+    if await _being_moved(session, row.assignee_bot_id):
+        return False
     waiting = row.waiting_on or {}
     try:
         since = datetime.fromisoformat(str(waiting.get("at")))
@@ -905,7 +919,7 @@ async def _on_offline(
         session,
         row,
         trigger="runtime",
-        note=f"{head}，平台自动接着做。" + (NOTE_MOVED if moved else "") + NOTE_CONTINUE,
+        note=f"{head}，平台自动接着做。{NOTE_CONTINUE}",
         detail={"reason": OFFLINE, "node_id": str(node.id) if node else None},
         quiet=await _interrupted_quietly(session, row),
     ):

@@ -23,7 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.assistants import runtime as assistant_runtime
 from coreman.core.assistants.records import inactive_assistant, is_assistant
-from coreman.core.bots import rebind
+from coreman.core.bots import rebind, stale_copies
 from coreman.core.bots.permissions import relay_allowed_for_bot
 from coreman.core.bots.relay_policy import (
     backend_unavailable_reason,
@@ -223,6 +223,7 @@ async def plan_switch(
     actor: User | None = None,
     exhausted: bool = False,
     same_account: bool = False,
+    copying: bool = True,
 ) -> list[Candidate]:
     """这位员工现在可以换去哪，按优先级排好。只读，不取任何锁。
 
@@ -240,6 +241,8 @@ async def plan_switch(
     都不去。`exhausted=True` 时账号已用完的也列出来（排在各层最后，带预计恢复时间），用来算
     「都没余量时等到什么时候」。`same_account=True`（迁出节点时）别的实例上与当前账号相同的
     也列出来：那时换机不是因为账号用完，另一台机器上的同一个账号照样能用。
+    `copying=False`：这次换过去不复制文件（节点断线时用目标上现成的目录）。要复制的不去断线时
+    换走、原目录还没人确认过的那台节点（见 stale_copies.left_behind）。
     """
     if not plannable(bot):
         return []
@@ -307,6 +310,7 @@ async def plan_switch(
     )
     nodes = await load_nodes(session, relays)
     shared = await node_links.shared_with(session, current.runtime_node_id)
+    left_behind = await stale_copies.left_behind(session, bot.id) if copying else set()
     catalog = await load_catalog(session)
     bound: dict[uuid.UUID, int] = {
         relay_id: count
@@ -327,6 +331,7 @@ async def plan_switch(
             or not usable(node)
             or backend_unavailable_reason(relay, node) is not None
             or relay.health_status in _UNHEALTHY
+            or node.id in left_behind
         ):
             continue
         if actor is None:

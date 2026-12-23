@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
-from functools import partial
 from typing import Any
 
 from sqlalchemy import select
@@ -126,14 +125,11 @@ class RelaySwitchHandler:
                     working = await evacuate.recheck(
                         session, bot, p, datetime.now(UTC), task_id=ctx.task.id
                     )
-                restore = None
+                place = None
                 if failing_over and target is not None:
                     place = await workspace_restore.find(session, bot, target)
                     if place is None:
                         raise auto_switch_act.Superseded("目标上已经没有他的工作目录了")
-                    restore = partial(
-                        workspace_restore.bring_rules, bot, target, ctx.cipher, place=place
-                    )
                 # 不要求员工空闲：隔离后等已在跑的这一轮结束（用户定：默认等它跑完）。
                 result = await switch_relay(
                     session,
@@ -157,7 +153,7 @@ class RelaySwitchHandler:
                     presync=admin or working,
                     # 迁出是为了让原节点可以停：不走只改绑定那条把轮次和会话留在原节点上的路。
                     allow_rebind=not evacuating,
-                    restore=restore,
+                    place=place,
                 )
             except SwitchError as exc:
                 outcome = {

@@ -17,6 +17,7 @@ import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import PurePosixPath
 from typing import Any
 
 from sqlalchemy import select
@@ -26,7 +27,7 @@ from coreman.core.bots import rules_backup, stale_copies
 from coreman.core.bots.workspace_transfer import node_call, planned_path
 from coreman.core.config import get_settings
 from coreman.core.crypto import Cipher
-from coreman.core.db.models import Bot, RelayServer, WorkspaceCopy
+from coreman.core.db.models import Bot, RelayServer, RuntimeNode, WorkspaceCopy
 from coreman.core.errors import ApiError
 from coreman.core.logging import get_logger
 from coreman.core.relay import node_links
@@ -38,6 +39,8 @@ log = get_logger(__name__)
 DOCS_PARALLEL = 4
 # 节点做不了这一个文件（不存在、路径不允许、没有写权限……），不是断开或超时。
 REFUSED = "operation_failed"
+# 写之前文件已经不是刚才看到的样子：不分大小写的盘上，名字只差大小写的两个文档是同一个文件。
+CONFLICT = "conflict"
 
 
 @dataclass(frozen=True)
@@ -55,9 +58,13 @@ class Place:
 async def find(session: AsyncSession, bot: Bot, target: RelayServer) -> Place | None:
     """换到 `target` 时会用的那个目录，现在是不是已经有一份这位员工的；没有、说不清返回 None。"""
     current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
-    if current is None or current.runtime_node_id is None:
+    node = await session.get(RuntimeNode, current.runtime_node_id) if current else None
+    if node is None:
         return None
-    if target.runtime_node_id in await node_links.shared_with(session, current.runtime_node_id):
+    # 共用的是工作区根目录：他的目录不在根目录里时，换过去落在另一个目录上（见 planned_path）。
+    if PurePosixPath(bot.working_dir).is_relative_to(
+        node.workspace_root
+    ) and target.runtime_node_id in await node_links.shared_with(session, node.id):
         return Place(live=True)
     row = await session.scalar(
         select(WorkspaceCopy).where(
@@ -75,7 +82,8 @@ async def find(session: AsyncSession, bot: Bot, target: RelayServer) -> Place | 
     return Place(
         live=live,
         left_at=row.left_at if row.source == "switch" else None,
-        full=row.stage == "full",
+        # 断线时留下的没有瘦过。
+        full=row.stage == "full" or row.error_code == stale_copies.LEFT_OFFLINE,
     )
 
 
@@ -84,7 +92,8 @@ async def bring_rules(
 ) -> None:
     """把备份里的工作说明与 docs/ 放进目标上的旧目录 `directory`。
 
-    备份在他离开这份目录之后又变过、或说不准什么时候离开的：已有的也换成备份里的；否则只补缺的。
+    备份在他离开这份目录之后又变过的：已有的也换成备份里的；否则只补缺的。说不准什么时候离开的，
+    以备份为准，除非旧目录自己就是带远端的仓库：那时起规则随那个仓库走，不再备份，备份里的更旧。
     备份时替换过疑似密钥的文件不盖掉已有的，只在缺的时候写。工作说明哪儿都没有、或写不进去时抛错，
     这次不换过去；个别文档写不进去只记日志。他正在用的那一份不动。
     """
@@ -101,10 +110,24 @@ async def bring_rules(
             )
         except rules_backup.BackupError as exc:
             raise ApiError(502, 502, f"取不到规则文档的备份：{exc}") from exc
-    newer = backup.changed_at is not None and (
-        place.left_at is None or backup.changed_at > place.left_at
-    )
     where: dict[str, Any] = {"working_dir": directory, "bot_id": str(bot.id)}
+
+    async def own_repo() -> bool:
+        """旧目录自己是不是带远端的仓库；有仓库但节点看不了的（配置不让执行 git 等）也当它是。"""
+        try:
+            status = await node_call(target, cipher, "workspace-git-status", where)
+        except AgentError as exc:
+            if exc.code != REFUSED:
+                raise
+            return True
+        return bool(status.get("initialized") and status.get("remote"))
+
+    if backup.changed_at is None:
+        newer = False
+    elif place.left_at is not None:
+        newer = backup.changed_at > place.left_at
+    else:
+        newer = not await own_repo()
 
     async def hash_of(path: str) -> str | None:
         """文件现在的哈希；不存在返回 None。"""
@@ -143,9 +166,13 @@ async def bring_rules(
             try:
                 await put(path, text, await hash_of(path))
             except AgentError as exc:
-                if exc.code != REFUSED:
+                if exc.code not in (REFUSED, CONFLICT):
                     raise
-                log.warning("workspace_restore_doc_skipped", bot_id=str(bot.id), detail=exc.detail)
+                log.warning(
+                    "workspace_restore_doc_skipped",
+                    bot_id=str(bot.id),
+                    detail=exc.detail or exc.code,
+                )
                 return False
             return True
 

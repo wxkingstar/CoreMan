@@ -1,6 +1,6 @@
 """原节点断了、接着用员工现成的一份工作目录：规则文档从备份取回来，记忆用平台存的，任务接着做。
 
-目标节点是真的节点程序；原节点一律连不上。
+两台节点跑的都是真的节点程序；原节点一开始连不上。
 """
 
 from __future__ import annotations
@@ -14,6 +14,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +22,14 @@ import pytest
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
-from coreman.core.bots import rules_backup, stale_copies, switch_relay, workspace_transfer
+from coreman.core.bots import (
+    auto_switch_act,
+    rules_backup,
+    stale_copies,
+    switch_relay,
+    workspace_env,
+    workspace_transfer,
+)
 from coreman.core.bots.rules_backup import Stored
 from coreman.core.bots.workspace_restore import Place, bring_rules
 from coreman.core.config import reset_settings_cache
@@ -48,7 +56,7 @@ from coreman.core.settings_store import SettingsStore
 from coreman.core.work_tasks import failover, service, wakeups
 from coreman.runtime.worker.relay_switch import RelaySwitchHandler
 from runtime_daemon.agent import Agent, OperationError
-from tests.integration.auto_switch_helpers import other_relay, set_mode
+from tests.integration.auto_switch_helpers import account_quota, other_relay, set_mode
 from tests.integration.evacuate_helpers import crew, events, switch_tasks
 from tests.integration.worker_helpers import MASTER, build_ctx
 
@@ -68,30 +76,44 @@ def tmp_path() -> Iterator[Path]:
 
 
 class Nodes:
-    """断了的 node-1，和在线的、跑着真的节点程序的 node-2。"""
+    """断了的 node-1 和在线的 node-2，跑的都是真的节点程序。"""
 
-    def __init__(self, bot: Bot, old: RelayServer, target: RelayServer, root: Path, home: Path):
+    def __init__(self, bot: Bot, old: RelayServer, target: RelayServer, roots: tuple[Path, Path]):
         self.bot, self.old, self.target = bot, old, target
-        self.agent = Agent(
-            root=root, home=home, api_url="http://test", token="x" * 32, relay_id=str(target.id)
-        )
-        self.folder = root / bot.bot_key
+        self.agents = {
+            relay.id: Agent(
+                root=root,
+                home=root.with_name(f"{root.name}-home"),
+                api_url="http://test",
+                token="x" * 32,
+                relay_id=str(relay.id),
+            )
+            for relay, root in zip((old, target), roots, strict=True)
+        }
+        # 员工在 node-1、node-2 上的目录。
+        self.source, self.folder = (root / bot.bot_key for root in roots)
+        # 连不上的实例。
+        self.down = {old.id}
         self.calls: list[tuple[str, dict[str, Any]]] = []
         # 这些操作做到一半断开。
         self.lost: set[str] = set()
+        # 写这些文件时，它们已经不是刚才看到的样子。
+        self.changed: set[str] = set()
 
     async def __call__(
         self, relay: RelayServer, _cipher: object, operation: str, payload: dict | None = None
     ) -> dict[str, Any]:
         assert operation in agent_client.OPERATIONS, operation
-        if relay.id != self.target.id:
+        if relay.id in self.down:
             raise AgentError("Agent 连接失败（ConnectError）", code=OFFLINE)
         self.calls.append((operation, dict(payload or {})))
         if operation in self.lost:
             raise AgentError("Agent 连接失败（ReadError）", code="connection_lost")
+        if operation == "workspace-write" and (payload or {})["path"] in self.changed:
+            raise AgentError("节点没做成", code="conflict")
         try:
             result = await asyncio.to_thread(
-                self.agent.dispatch, {"type": operation, **(payload or {})}
+                self.agents[relay.id].dispatch, {"type": operation, **(payload or {})}
             )
         except OperationError as exc:
             raise AgentError("节点没做成", code="operation_failed", detail=str(exc)) from exc
@@ -113,13 +135,15 @@ class Nodes:
         await bring_rules(self.bot, self.target, None, str(self.folder), place)
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(
+def _git(repo: Path, *args: str) -> str:
+    done = subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
         cwd=repo,
         check=True,
         capture_output=True,
+        text=True,
     )
+    return done.stdout.strip()
 
 
 @pytest.fixture
@@ -135,7 +159,7 @@ async def nodes(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_p
     spare = await db_session.get(RuntimeNode, target.runtime_node_id)
     assert spare is not None
     spare.workspace_root = str(there)
-    made = Nodes(bot, old, target, there, tmp_path / "home")
+    made = Nodes(bot, old, target, (here, there))
     for module in (workspace_transfer, memory_transfer, agent_client):
         monkeypatch.setattr(module, "call_agent", made)
     await made.run("workspace-init", content="# 旧的说明\n")
@@ -203,6 +227,40 @@ async def test_a_backup_older_than_the_copy_only_fills_the_gaps(
     # 说不准什么时候离开的：以备份为准。
     await nodes.rules(Place(live=False, left_at=None))
     assert sorted(nodes.written()) == ["AGENTS.md", "docs/guide.md"]
+
+
+async def test_a_copy_that_is_a_repo_of_its_own_keeps_its_rules(
+    nodes: Nodes, backup: dict[str, str]
+) -> None:
+    """旧目录自己就是带远端的仓库：那时起规则随仓库走，不再备份，备份里的只会更旧。"""
+    folder, unsure = nodes.folder, Place(live=False, left_at=None)
+    _git(folder, "init", "-q", "-b", "main")
+    _git(folder, "remote", "add", "origin", "https://example.com/company/demo.git")
+    await nodes.rules(unsure)
+    assert (folder / "AGENTS.md").read_text() == "# 旧的说明\n"
+    # 缺的照补。
+    assert nodes.written() == ["docs/sub/more.md"]
+    # 仓库的配置节点不让执行 git：也当它是。
+    _git(folder, "config", "credential.helper", "store")
+    await nodes.rules(unsure)
+    assert nodes.written() == []
+    # 连不上就停，不当成有没有仓库。
+    nodes.lost.add("workspace-git-status")
+    with pytest.raises(AgentError) as stopped:
+        await nodes.rules(unsure)
+    assert stopped.value.code == "connection_lost"
+    # 知道他什么时候离开的只比时间。
+    await nodes.rules(Place(live=False, left_at=LEFT))
+    assert sorted(nodes.written()) == ["AGENTS.md", "docs/guide.md"]
+
+
+async def test_a_local_repo_is_backed_up_like_any_other_directory(
+    nodes: Nodes, backup: dict[str, str]
+) -> None:
+    # 没有远端的仓库照常每天备份：以备份为准。
+    _git(nodes.folder, "init", "-q", "-b", "main")
+    await nodes.rules(Place(live=False, left_at=None))
+    assert (nodes.folder / "AGENTS.md").read_text() == "# 新的说明\n"
 
 
 async def test_the_directory_in_use_is_left_alone(nodes: Nodes, backup: dict[str, str]) -> None:
@@ -301,6 +359,22 @@ async def test_one_doc_that_cannot_be_written_does_not_stop_the_rest(
     assert not (nodes.folder / "docs/.env").exists() and list(locked.iterdir()) == []
 
 
+async def test_two_docs_that_are_one_file_on_the_target_do_not_stop_the_rest(
+    nodes: Nodes, backup: dict[str, str]
+) -> None:
+    # 名字只差大小写的两个文档，在不分大小写的盘上是同一个文件：后写的会发现它又变了。
+    backup["docs/Guide.md"] = "另一份指南\n"
+    nodes.changed.add("docs/Guide.md")
+    await nodes.rules(Place(live=False, left_at=LEFT))
+    assert (nodes.folder / "docs/guide.md").read_text() == "新的指南\n"
+    assert (nodes.folder / "docs/sub/more.md").read_text() == "新加的\n"
+    # 工作说明写不进去的不算个别文档，这次不换过去。
+    backup["AGENTS.md"] = "# 又改过的说明\n"
+    nodes.changed.add("AGENTS.md")
+    with pytest.raises(AgentError):
+        await nodes.rules(Place(live=False, left_at=LEFT))
+
+
 async def test_losing_the_node_half_way_stops_the_move(
     nodes: Nodes, backup: dict[str, str]
 ) -> None:
@@ -384,15 +458,23 @@ async def _away(session: AsyncSession, nodes: Nodes) -> Any:
     return row
 
 
-async def _fail_over(engine: AsyncEngine, session: AsyncSession) -> Task:
-    """节点断满十分钟，排上切换作业并执行它。"""
+async def _queue(engine: AsyncEngine, start: int = 0) -> int:
+    """节点断满十分钟（从 `start` 分钟起看），返回排上了几个切换作业。"""
     factory = make_session_factory(engine)
     store, watch = SettingsStore(factory), failover.Watch()
     looked = [
-        await failover.tick(factory, store, Cipher(MASTER), watch, NOW + timedelta(minutes=m))
+        await failover.tick(
+            factory, store, Cipher(MASTER), watch, NOW + timedelta(minutes=start + m)
+        )
         for m in (0, 4, 8, 11)
     ]
-    assert looked == [0, 0, 0, 1]
+    assert looked[:3] == [0, 0, 0]
+    return looked[3]
+
+
+async def _fail_over(engine: AsyncEngine, session: AsyncSession) -> Task:
+    """节点断满十分钟，排上切换作业并执行它。"""
+    assert await _queue(engine) == 1
     (task,) = await switch_tasks(session)
     task.status = "claimed"
     await session.commit()
@@ -451,9 +533,15 @@ async def test_the_task_goes_on_from_a_slimmed_copy(
     assert reinstalled == [(nodes.target.id, [skill.id])]
     (event,) = await events(db_session)
     assert (event.trigger, event.outcome) == ("node_offline", "switched")
-    assert await db_session.scalar(select(WorkspaceCopy.id)) is None
+    # 用上的那份不再是旧副本；留在原节点上的那份等管理员确认，不自己清理。
+    (kept,) = await _copies(db_session)
+    assert (kept.relay_server_id, kept.working_dir) == (nodes.old.id, str(nodes.source))
+    assert (kept.stage, kept.error_code) == ("found", stale_copies.LEFT_OFFLINE)
+    # 换过来之后每个会话的第一轮都会说：文件没带过来，从已经推送的接着做。
+    note = workspace_env.current_note(bot, datetime.now(UTC))
+    assert note is not None and "git fetch" in (workspace_env.note_text(note) or "")
 
-    # 换好了：那件事在新节点上接着做，说清楚哪些东西不在这边。
+    # 换好了：那件事在新节点上接着做。
     assert await wakeups.tick(db_session, datetime.now(UTC)) == 1
     await db_session.commit()
     queued = await db_session.scalar(
@@ -461,12 +549,17 @@ async def test_the_task_goes_on_from_a_slimmed_copy(
     )
     assert queued is not None and queued.payload["work_trigger"] == "runtime"
     assert "已经换到节点 node-2 上" in queued.payload["work_note"]
-    assert "git fetch" in queued.payload["work_note"]
+
+
+async def _copies(session: AsyncSession) -> list[WorkspaceCopy]:
+    rows = await session.scalars(select(WorkspaceCopy).execution_options(populate_existing=True))
+    return list(rows)
 
 
 async def test_the_shared_directory_keeps_what_was_written_last(
     db_engine: AsyncEngine,
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
     nodes: Nodes,
     backup: dict[str, str],
 ) -> None:
@@ -475,11 +568,21 @@ async def test_the_shared_directory_keeps_what_was_written_last(
     assert copy is not None
     copy.source, copy.stage, copy.left_at = "node", "found", None
     copy.error_code = stale_copies.SHARED
-    memory = nodes.folder / ".coreman-memory/MEMORY.md"
+    memory, steady = (nodes.folder / ".coreman-memory" / n for n in ("MEMORY.md", "steady.md"))
     memory.write_text("断开前刚记的")
-    db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", NOW - timedelta(hours=1)))
+    steady.write_text("没变过的")
+    hour_ago = NOW - timedelta(hours=1)
+    os.utime(steady, (hour_ago.timestamp(), hour_ago.timestamp()))
+    db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", hour_ago))
+    db_session.add(_memory(nodes.bot, "steady.md", "没变过的", hour_ago))
     await _away(db_session, nodes)
+    nodes.calls.clear()
 
+    async def needless(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("就是那份目录：技能不用重装，也不用再探一遍")
+
+    monkeypatch.setattr(switch_relay, "reinstall_after_switch", needless)
+    monkeypatch.setattr(workspace_transfer, "shared_directory", needless)
     done = await _fail_over(db_engine, db_session)
 
     assert done.result["ok"] is True, done.result
@@ -488,6 +591,10 @@ async def test_the_shared_directory_keeps_what_was_written_last(
     assert (nodes.folder / "AGENTS.md").read_text() == "# 旧的说明\n"
     assert (nodes.folder / "docs/guide.md").read_text() == "旧的指南\n"
     assert memory.read_text() == "断开前刚记的"
+    # 记忆不经平台再搬一遍：文件多的一次搬不过去，换机会跟着失败。
+    assert "deploy-memory" not in {name for name, _ in nodes.calls}
+    # 还是同一份目录：原节点上没有留下什么，也没有要交代的。
+    assert await _copies(db_session) == [] and nodes.bot.workspace_env_note is None
 
 
 async def test_a_directory_that_turns_out_to_be_shared_is_left_alone(
@@ -530,3 +637,71 @@ async def test_a_move_that_fails_leaves_the_employee_where_it_was(
     await db_session.refresh(row)
     assert wakeups.waiting_node(row)
     assert await wakeups.tick(db_session, datetime.now(UTC)) == 0
+    # 目标上那份旧目录还登记着：过了半小时可以再试。
+    (kept,) = await _copies(db_session)
+    assert (kept.relay_server_id, kept.stage) == (nodes.target.id, "full")
+    assert await _queue(db_engine, start=15) == 0
+    assert await _queue(db_engine, start=30) == 1
+
+
+async def test_work_left_on_the_node_is_not_overwritten_later(
+    db_engine: AsyncEngine, db_session: AsyncSession, nodes: Nodes, backup: dict[str, str]
+) -> None:
+    """换走之后原节点恢复，换到的那台额度又用完了：平台不把文件复制回原节点、盖掉没推送的改动。"""
+    nodes.down.clear()
+    where = {"working_dir": str(nodes.source), "bot_id": str(nodes.bot.id)}
+    await nodes(nodes.old, None, "workspace-init", {**where, "content": "# 说明\n"})
+    app = nodes.source / "app"
+    app.mkdir()
+    _git(app, "init", "-q", "-b", "feature")
+    (app / "feature.py").write_text("三天的活\n")
+    _git(app, "add", ".")
+    _git(app, "commit", "-q", "-m", "local only")
+    unpushed = _git(app, "rev-parse", "HEAD")
+    (nodes.source / "report.txt").write_text("还没交付的报告\n")
+    nodes.down.add(nodes.old.id)
+    # node-2 上的记忆比平台存的还新。
+    memory = nodes.folder / ".coreman-memory/MEMORY.md"
+    memory.write_text("这边后来记的")
+    db_session.add(_memory(nodes.bot, "MEMORY.md", "五天前的", NOW - timedelta(days=5)))
+    await _away(db_session, nodes)
+    done = await _fail_over(db_engine, db_session)
+    assert done.result["ok"] is True, done.result
+    assert memory.read_text() == "这边后来记的"
+
+    nodes.down.clear()
+    node = await db_session.get(RuntimeNode, nodes.old.runtime_node_id)
+    assert node is not None
+    now = node.heartbeat_at = datetime.now(UTC)
+    await account_quota(db_session, "claude", "a@example.com", used=(3, 3))
+    nodes.target.rate_limit_5h_used_pct = Decimal(100)
+    nodes.target.rate_limit_5h_resets_at = now + timedelta(hours=3)
+    nodes.target.rate_limit_probed_at = now
+    await db_session.commit()
+    factory = make_session_factory(db_engine)
+
+    async def out_of_quota() -> auto_switch_act.Act:
+        return await auto_switch_act.ensure_capacity(
+            factory,
+            SettingsStore(factory),
+            Cipher(MASTER),
+            bot_id=nodes.bot.id,
+            trigger="limit_hit",
+            now=datetime.now(UTC),
+            hit=True,
+            hit_relay_id=nodes.target.id,
+        )
+
+    # 原节点账号还有余量，也不回去：等额度恢复。
+    assert (await out_of_quota()).kind == "wait"
+    assert len(await switch_tasks(db_session)) == 1
+    assert (nodes.source / "report.txt").read_text() == "还没交付的报告\n"
+    assert _git(app, "rev-parse", "HEAD") == unpushed
+    # 管理员看过、确认不要了，才照常换回去。
+    (kept,) = await _copies(db_session)
+    stale_copies.confirm(kept, left_at=now, now=now)
+    await db_session.commit()
+    act = await out_of_quota()
+    assert (act.kind, act.started) == ("relay", True)
+    again = (await switch_tasks(db_session))[-1]
+    assert again.payload["target_relay_server_id"] == str(nodes.old.id)
