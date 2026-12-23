@@ -8,6 +8,8 @@
    （`sessions/年/月/日/rollout-*.jsonl`）的记录按启动目录认：在工作区根以内、RECORD_SECONDS 没动过
    的删掉。会话过了有效期平台就换新，旧记录不会再续；还在有效期内的在工作目录的会话状态镜像里另有
    一份。启动目录不在工作区根以内的（这台机器上别的用途）、认不出启动目录的都不碰。
+3. 换机暂存目录。整包复制超时或节点断线时来不及删，留在工作区根下，可能有十几 G；下一次有员工换到
+   这台时也会扫，但可能很久都没有下一次。
 
 同一台节点上几个实例各跑各的定时任务：用临时目录里的一个锁文件串行，里面记着上次做完的时间，
 INTERVAL 以内别的实例做过就不再做。
@@ -25,6 +27,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from .workspace import sweep_stages
 
 LOG = logging.getLogger("coreman-runtime")
 
@@ -281,6 +285,7 @@ def run(
             "go_cache_bytes": trim_go_cache(go_cache_dir(home), go_budget(), now),
             "claude_records": prune_claude_records(projects, root, now, deadline),
             "codex_records": prune_codex_records(codex_sessions, root, now, deadline),
+            "transfer_stages": sweep_stages(root, now),
         }
         handle.seek(0)
         handle.truncate()
