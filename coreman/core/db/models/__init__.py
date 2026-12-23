@@ -186,6 +186,8 @@ from .feishu import FeishuDelivery, FeishuSentMessage
 from .pricing import ModelPrice
 
 __all__ = [
+    "USAGE_ADVICE_STATUSES",
+    "UsageAdvice",
     "ACCESS_ACTOR_KINDS",
     "AssistantAccessLog",
     "FeishuAppRegistration",
@@ -340,6 +342,7 @@ from coreman.core.db.models.personal_credentials import (
     CredentialRequest,
     PersonalCredential,
 )
+from coreman.core.db.models.usage_advice import USAGE_ADVICE_STATUSES, UsageAdvice
 from coreman.core.db.models.work_tasks import (
     REPO_GATE_KINDS,
     WORK_TASK_OPEN,

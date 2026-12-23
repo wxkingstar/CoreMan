@@ -199,12 +199,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge_admin.router)
 
     from coreman.api.routers import (
+        me_advice,
         me_assistant,
         me_assistant_followups,
         me_assistant_notes,
         me_assistant_transfer,
     )
 
+    app.include_router(me_advice.router)
     app.include_router(me_assistant.router)
     app.include_router(me_assistant_followups.router)
     app.include_router(me_assistant_notes.router)
