@@ -1,6 +1,6 @@
 """每天一张「等你处理」汇总卡：只发给被事情卡住的人，不用模型。
 
-每天北京时间 10 点，调度员牵头的事里在等谁回答、确认、验收、补充，就由调度员私聊发给他一张，
+每天北京时间 10 点，调度员牵头的事里在等谁回答、确认、验收、补充、做完，就由调度员私聊发给他一张，
 列出每件事要他做什么、等了多久、耽误了什么，等得最久的排最前；没有在等他的事就不发。刚开始等时
 的即时提醒见 `nudges`。暂停的事不算；AI 员工自己卡住的由 `patrol` 叫醒调度员处理，不发给人。
 
@@ -104,6 +104,10 @@ async def collect(
             kind = "acceptance" if ask.get("acceptance") is not None else str(ask.get("kind"))
             verb = "等你做完" if ask.get("holds") else VERBS.get(kind, "等你处理")
             text, since = str(ask.get("question") or row.title), _asked_at(row)
+        elif row.assignee_user_id is not None and row.status == "in_progress":
+            # 他接下了还没做完：接的时候卡就收了，这里不列就再没有人提醒他。
+            to, verb = row.assignee_user_id, "等你做完"
+            text, since = row.title, row.created_at
         elif row is root and row.status == "waiting" and waiting.get("kind") == "human":
             raw = waiting.get("user_id") or row.principal_user_id
             if not raw:

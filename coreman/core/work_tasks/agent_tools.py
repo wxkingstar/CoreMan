@@ -122,6 +122,12 @@ NOT_WITH_ACCEPTANCE = (
 )
 # 派给人的任务标题里有这些字，是在请他验收（见 _no_acceptance_task）。
 ACCEPTANCE_TITLE = re.compile("验收|复验")
+# 派给人的事里这样写，是在请他定、请他回答（见 _no_question_task）。
+ASKS_HIM = re.compile(
+    r"[要由][你他]来?(?:定|决定|选|同意|拍板|确认)|请你?(?:来|先|一起)*定(?![期时位制])"
+    r"|请你?逐[^，。\s]{0,2}(?:定|选|确认)|请你(?:选|确认|拍板)|请你?(?:回答|答复)"
+    r"|是否同意|同意吗|同意的话"
+)
 # context 里这样写，等于替他定了又不让他改（T-4927：报告里 7 题只在背景里写「不用你选」）。
 DECIDED_FOR_HIM = re.compile(r"(不用|无需|不需要)你再?(选|定|确认)|(不用|无需)再?选|不问你")
 # 提问卡上显示的背景：太长的截断，全文在任务页。
@@ -293,7 +299,9 @@ DESCRIPTIONS = {
         "bot_id 要选确实有工具和权限做这件事的员工。"
         f"确实只能由人动手的写 human_only（≤{approval.HUMAN_ONLY_MAX} 字，为什么 AI 员工做不了）。"
         "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
-        "牵头的事里请人验收也不派任务，用 ask_human 发验收卡。"
+        "牵头的事里请人验收也不派任务，用 ask_human 发验收卡；"
+        "要他定、要他回答的也不派任务，用 ask_human 问。"
+        "派给同事的 brief 整段显示在他的卡上：开头就写要他做什么，链接写全。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
@@ -1058,6 +1066,16 @@ def _no_acceptance_task(row: WorkTask, root: WorkTask, title: str) -> None:
     raise Invalid(f"请人验收不派任务：{how}。不是请他验收的，换个标题再派")
 
 
+def _no_question_task(*texts: str) -> None:
+    """请他定、请他回答的不派任务：他先被问「接不接」，接了还要自己把答复写回来。"""
+    if found := ASKS_HIM.search("\n".join(texts)):
+        raise Invalid(
+            f"「{found[0]}」是在请他定：不派任务，用 ask_human 问（几件事放进 items 逐条点选）；"
+            "他点头后 AI 员工就能做的写 proposal。"
+            "确实要他动手做的，把要他定的拿出来另外问，再派"
+        )
+
+
 async def create_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
@@ -1125,7 +1143,9 @@ async def create_task(
             proposal, only = approval.choice(args)
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
-        if proposal is not None:
+        if proposal is None:
+            _no_question_task(title, summary, brief, only)
+        else:
             if approval.ships_code(proposal["action"]) and is_lead(root):
                 raise Invalid(approval.ASK_CARD if is_lead(row) else approval.HAND_BACK)
             doer = await _target_bot(

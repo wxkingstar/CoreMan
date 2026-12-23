@@ -113,6 +113,31 @@ async def test_just_asked_waits_for_the_next_day(db_session, monkeypatch: pytest
     assert await waiting_digest.collect(db_session, utcnow()) == {}
 
 
+async def test_work_taken_on_is_listed_until_it_is_done(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    task = {
+        "title": "后台填社媒链接",
+        "brief": "打开后台填好后保存",
+        "assignee": {"type": "human", "id": str(carol.id)},
+        "human_only": "后台账号只有他有",
+    }
+    made = await _use(db_session, row, lead, turn, "create_task", task)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    await service.answer(db_session, child, carol, ask_id=child.ask["id"], option="accept")
+    assert await waiting_digest.collect(db_session, utcnow()) == {}
+    child.created_at = utcnow() - timedelta(hours=3)
+    await db_session.flush()
+    ((who, (item,)),) = (await waiting_digest.collect(db_session, utcnow())).items()
+    assert who == (lead.id, carol.id) and item.verb == "等你做完"
+    text = json.dumps(waiting_digest.card([item], carol, BASE, utcnow()), ensure_ascii=False)
+    assert "后台填社媒链接" in text and f"/work-tasks/{child.code}" in text
+    await service.complete(db_session, child, carol, "填好了")
+    assert await waiting_digest.collect(db_session, utcnow()) == {}
+
+
 async def test_park_pauses_the_task_and_stops_reminders(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

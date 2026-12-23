@@ -65,8 +65,9 @@ ASK_BRIEF_PREFIX = "[问题]\n"
 CONTEXT_INLINE_MAX = 300
 CONTEXT_EXPANDED_MAX = 1200
 CONTEXT_CARD_MAX = 2000
-# 验收卡上「要你看的」最多画多少字：要逐条看的场景和链接都在里面，尽量整段放下。
-ACCEPTANCE_CARD_MAX = 3000
+# 验收卡上「要你看的」、派给人的事「要你做的」最多画多少字：要照着看、照着做的场景、步骤和链接
+# 都在里面，尽量整段放下。
+WHOLE_CARD_MAX = 3000
 
 
 def text_field(row: WorkTask) -> str:
@@ -260,12 +261,23 @@ def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dic
     }
 
 
+def _whole(label: str, text: str) -> list[dict[str, Any]]:
+    """要人照着看、照着做的整段话：展开着，不用先点开。"""
+    more = "（只显示前一部分，全文见任务页）" if len(text) > WHOLE_CARD_MAX else ""
+    shown = text[:WHOLE_CARD_MAX].rstrip() + "…" if more else text
+    return [_panel(f"**{label}**{more}", [{"tag": "markdown", "content": shown}], expanded=True)]
+
+
 def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
-    """验收卡上「要你看的」：改了什么、逐条看哪几处，整段展开，不用先点开。"""
-    text = _full_context(row, clipped)
-    more = "（只显示前一部分，全文见任务页）" if len(text) > ACCEPTANCE_CARD_MAX else ""
-    shown = text[:ACCEPTANCE_CARD_MAX].rstrip() + "…" if more else text
-    return [_panel(f"**要你看的**{more}", [{"tag": "markdown", "content": shown}], expanded=True)]
+    """验收卡上「要你看的」：改了什么、逐条看哪几处。"""
+    return _whole("要你看的", _full_context(row, clipped))
+
+
+def todo_elements(row: WorkTask) -> list[dict[str, Any]]:
+    """派给人的事「要你做的」：接之前就看得到，接了也还在。同事自己在网页上派的，
+    正文是人写的，不当 markdown 画，照旧去任务页看。"""
+    written = row.source in ("agent", "chat") and row.brief
+    return _whole("要你做的", row.brief) if written else []
 
 
 def plan_lines(ask: dict[str, Any]) -> list[str]:
@@ -312,6 +324,8 @@ def ask_elements(
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements += context_elements(row, ask["context"])
+    elif ask.get("kind") == "accept" and not ask.get("proposal"):
+        elements += todo_elements(row)
     if ask.get("said"):
         # 对方写的话：只放进纯文本，不当 markdown 解析。
         elements.append({"tag": "div", "text": {"tag": "plain_text", "content": ask["said"]}})
@@ -781,9 +795,10 @@ def result_card(
     *,
     rich: bool = False,
     links: list[dict[str, Any]] | None = None,
+    body: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """`rich`：`line` 是 markdown（例如带 `<local_datetime>` 按看卡人时区显示的时间）。
-    `links`：交付时附的产出（title、url），一条一行。"""
+    `links`：交付时附的产出（title、url），一条一行。`body`：结果下面还要留着的内容。"""
     text = (
         {"tag": "markdown", "content": line}
         if rich
@@ -798,6 +813,7 @@ def result_card(
         "body": {
             "elements": [
                 text,
+                *(body or []),
                 *(
                     {"tag": "markdown", "content": f"[{_plain(str(a['title']))}]({a['url']})"}
                     for a in links or []
@@ -949,6 +965,7 @@ async def close_ask(
     *,
     step: str = "closed",
     links: list[dict[str, Any]] | None = None,
+    body: list[dict[str, Any]] | None = None,
 ) -> None:
     """把旧问题的卡片改成结果；卡片还没发出去（或没发成）就不改。
 
@@ -969,7 +986,7 @@ async def close_ask(
         kind="card_update",
         dedupe_key=f"{_ask_key(row, ask_id)}:{step}",
         target={"chat_id": "", "message_id": message_id},
-        payload={"card": result_card(row, line, base_url, links=links)},
+        payload={"card": result_card(row, line, base_url, links=links, body=body)},
     )
 
 
@@ -1069,7 +1086,16 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        await close_ask(session, row, before_ask["id"], await outcome_line(session, row), base_url)
+        took = before_ask.get("kind") == "accept" and row.status == "in_progress"
+        await close_ask(
+            session,
+            row,
+            before_ask["id"],
+            await outcome_line(session, row),
+            base_url,
+            # 他接下了，正要照着做：「要你做的」留在卡上，不能一点接受就没了。
+            body=todo_elements(row) if took and row.assignee_user_id else None,
+        )
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
         if (row.ask or {}).get("passed_by"):
