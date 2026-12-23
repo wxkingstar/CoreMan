@@ -211,7 +211,7 @@ async def _line_text(
             mark = "🟡" if waiting.get("state") == "token" else "⏳"
             doing = str(waiting.get("human_text") or "平台正在处理")
             return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
-        text = clip(f"🟡 等 **{who}** {awaited(child.ask)}：{question}", LINE_MAX)
+        text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
     if child.status == "done":

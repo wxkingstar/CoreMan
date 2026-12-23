@@ -174,6 +174,7 @@ async def test_what_the_lead_settles_goes_out_and_nobody_waits(db_session):
     # 要改的收在「改一下」里：每条可以改选别的做法、写备注。
     (panel,) = form["elements"]
     assert (form["tag"], panel["tag"], panel["expanded"]) == ("form", "collapsible_panel", False)
+    assert [n["text"]["content"] for n in _nodes(item, "div")] == ["1. 默认排序", "2. 空状态文案"]
     first, second = _nodes(item, "select_static")
     assert [o["text"]["content"] for o in first["options"]] == [
         "同意这样定（推荐）",
@@ -198,6 +199,14 @@ async def test_what_the_lead_settles_goes_out_and_nobody_waits(db_session):
     # 等的只有那件子任务。
     await _tool(db_session, root, lead, "wait_for", {})
     assert root.waiting_on["codes"] == [made["code"]]
+
+
+async def test_a_long_background_is_folded(db_session):
+    """不用他回复的卡：背景长了收起，先看到定了什么。"""
+    lead, _, _, root = await _setup(db_session)
+    _, item = await _notice(db_session, root, lead, context="这两处需求里没写。" * 50)
+    folded = [p for p in _nodes(item, "collapsible_panel") if "**背景**" in str(p["header"])]
+    assert [p["expanded"] for p in folded] == [False]
 
 
 async def test_nothing_left_to_wait_for_when_only_a_notice_is_out(db_session):
@@ -350,6 +359,31 @@ async def test_either_owner_can_change_it(db_session):
     assert said.human_text.startswith("bob改了先定下的事")
 
 
+async def test_the_principal_can_change_it_for_him(db_session):
+    """问的是群里另一个人：代表人也能代他改，群里的卡点得动。"""
+    lead, _, alice, root = await _setup(db_session)
+    bob = await _person(db_session, "bob")
+    db_session.add(
+        InboundEvent(
+            bot_id=lead.id,
+            platform="feishu",
+            platform_msg_id="om_bob",
+            kind="message",
+            chat_type="group",
+            chat_id=GROUP,
+            sender_platform_user_id="ou_bob",
+            sender_open_id="ou_open_bob",
+            payload={},
+            reply_context={},
+        )
+    )
+    await db_session.commit()
+    child, item = await _notice(db_session, root, lead, to_user_id=str(bob.id))
+    (button,) = _nodes(item, "button")
+    assert button["behaviors"][0]["value"]["allowed"] == ["ou_bob", "ou_alice"]
+    assert service.can_answer(child, alice)
+
+
 async def test_someone_outside_the_group_gets_it_privately(db_session):
     lead, _, _, root = await _setup(db_session)
     carol = await _person(db_session, "carol")
@@ -432,6 +466,8 @@ async def test_the_task_page_lists_it_and_lets_him_change_it(db_session):
     mine = await view.detail(db_session, child, alice)
     (ask,) = mine["overview"]["asks"]
     assert ask["notice"] and ask["can_answer"] and [i["key"] for i in ask["items"]] == ["q1", "q2"]
+    # 只能逐条改：没有「其他」，也没有「该问别人」。
+    assert [o["key"] for o in ask["options"]] == ["items"] and not ask["other"]
     assert mine["ask"] is None
     assert (await view.detail(db_session, child, bob))["overview"]["asks"] == []
 
@@ -454,6 +490,18 @@ async def test_notices_are_neither_counted_nor_kept_waiting(
     refused = await _tool(db_session, root, lead, "ask_human", {**QUESTION, "must": "only_he"})
     assert refused["error"] and "只填 settled 发给他看" in refused["message"]
     await _notice(db_session, root, lead)
+
+
+async def test_what_is_settled_on_the_same_card_is_not_waited_for(db_session):
+    """一张卡上又有要问的、又有先定下的：先定下的几条不用等他。"""
+    lead, _, _, root = await _setup(db_session)
+    item = {"question": "退货口径按哪个？", "options": ["A", "B"], "must": "only_he"}
+    both = {**NOTICE, "items": [item]}
+    made = await _tool(db_session, root, lead, "ask_human", both)
+    assert "settled 的几条不用等，先按你定的做" in made["next"]
+    only = {**both, "settled": None, "items": [item, {**item, "question": "退款呢？"}]}
+    made = await _tool(db_session, root, lead, "ask_human", only)
+    assert "settled" not in made["next"]
 
 
 async def test_stopping_to_ask_needs_a_reason(db_session):
@@ -515,6 +563,19 @@ async def test_waiting_people_do_not_hold_up_the_agents(db_session):
     assert all(m.get("code") for m in made), made
     refused = await hand_out(6)
     assert refused["error"] and "同时在做的子任务最多 5 个" in refused["message"]
+    # 派给人的算在等人的名额里：不占 AI 员工的，满了也一样拦。
+    person = {
+        "title": "开测试账号",
+        "brief": "开好写进结果",
+        "assignee": {"type": "human", "id": str(root.principal_user_id)},
+        "human_only": "账号只有他开得了",
+    }
+    refused = await _tool(db_session, root, lead, "create_task", person)
+    assert refused["error"] and "同时在等人的问题和任务最多 5 个" in refused["message"]
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == f"{root.code}-Q1"))
+    question.status, question.ask = "done", None
+    await db_session.commit()
+    assert (await _tool(db_session, root, lead, "create_task", person)).get("code")
     # 停在等人批准的员工没在干活：让出一个名额。
     task = await _child(db_session, made[0])
     task.status, task.waiting_on = "waiting", {"kind": "human", "human_text": "等批准"}

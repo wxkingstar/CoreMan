@@ -52,7 +52,7 @@ class Dev:
     async def ask(self, **extra: Any) -> WorkTask:
         """发一张验收卡，停下等，有一张答了就交回。"""
         made = await self.use("ask_human", {**CARD, **extra})
-        assert made.get("code"), made
+        assert "平台已经记好 accepted" in made.get("next", ""), made
         assert (await self.use("wait_for", {"wake_on": "any"}))["ok"]
         await _finish_runs(self.db, self.row)
         await self.db.commit()
@@ -231,6 +231,24 @@ async def test_merging_waits_for_everyone_who_was_asked(dev: Dev):
     assert (await dev.merge()).get("code")
 
 
+async def test_the_light_lane_does_not_wait_for_acceptance_cards(
+    dev: Dev, monkeypatch: pytest.MonkeyPatch
+):
+    """轻量通道由技术负责人看 diff 一人拍板：有验收卡没答也问得了。"""
+
+    async def get(path: str, *, http: Any = None) -> Any:
+        patch = "@@ -1 +1 @@\n-旧\n+新"
+        file = {"filename": "zh.ts", "status": "modified", "additions": 1, "deletions": 1}
+        return [{**file, "patch": patch}] if path.endswith("files?per_page=4") else None
+
+    monkeypatch.setattr(merge_review, "_get", get)
+    await dev.ask()
+    assert (await dev.merge())["error"]
+    light = {"to_user_id": str(dev.bob.id), "pr_url": PR, "light": True}
+    asked = {"question": "同意合并吗？", "context": "改文案", **light}
+    assert (await dev.use("ask_human", asked)).get("code")
+
+
 async def test_a_late_click_does_not_move_a_released_task_back(dev: Dev):
     """上线后才请他看一眼的、或者他点晚了：记下验收，阶段还是已上线，照样能交付。"""
     late = await dev.ask()
@@ -325,14 +343,29 @@ async def test_asking_someone_to_accept_is_not_a_task(db_session, dev: Dev):
     assert refused["error"] and "由牵头的调度员发验收卡" in refused["message"]
 
 
-@pytest.mark.parametrize(("owners", "asked"), [({"tech": 1}, "bob"), ({}, "principal")])
-async def test_who_is_asked_when_nobody_is_named(dev: Dev, owners: dict[str, int], asked: str):
+async def test_without_a_lead_it_is_handed_out_as_usual(db_session):
+    """没有调度员牵头的事发不了验收卡：请人验收照常派给他。"""
+    _, helper, alice, root = await _setup(db_session, source="web")
+    root.assignee_bot_id = helper.id
+    await db_session.commit()
+    task = {
+        "title": "验收周报",
+        "brief": "看一眼对不对",
+        "assignee": {"type": "human", "id": str(alice.id)},
+        "human_only": "要他本人看",
+    }
+    assert (await _tool(db_session, root, helper, "create_task", task)).get("code")
+
+
+@pytest.mark.parametrize(("owners", "asked"), [(["tech"], "bob"), ([], "carol")])
+async def test_who_is_asked_when_nobody_is_named(dev: Dev, owners: list[str], asked: str):
     """没有需求负责人的问技术负责人，都没有的问代表人。"""
+    carol = await _person(dev.db, "carol")
     dev.row.owners = {role: dev.row.owners[role] for role in owners} or None
+    dev.row.principal_user_id = carol.id
     await dev.db.commit()
     question = await dev.ask()
-    want = dev.bob.id if asked == "bob" else dev.row.principal_user_id
-    assert question.assignee_user_id == want
+    assert question.assignee_user_id == {"bob": dev.bob.id, "carol": carol.id}[asked]
 
 
 async def test_a_long_list_says_where_the_rest_is(dev: Dev):
@@ -340,6 +373,18 @@ async def test_a_long_list_says_where_the_rest_is(dev: Dev):
     panel = _panel(question)
     assert "全文见任务页" in panel["header"]["title"]["content"]
     assert len(panel["elements"][0]["content"]) <= 3001 and panel["expanded"]
+
+
+async def test_the_progress_card_says_who_is_checking_it(db_session):
+    """被请的人不在群里、卡私信给他的：群里的进展卡上写在等他验收，不写成等他回答。"""
+    lead, _, _, root = await _setup(db_session)
+    root.goal_kind = "development"
+    carol = await _person(db_session, "carol")
+    made = await _tool(db_session, root, lead, "ask_human", {**CARD, "to_user_id": str(carol.id)})
+    assert made.get("code"), made
+    rendered = await progress.render(db_session, root, BASE)
+    assert rendered is not None
+    assert "等 **carol** 验收（已私信）：退货页改好了，请验收" in str(rendered.card)
 
 
 async def test_nothing_is_sent_twice(dev: Dev):

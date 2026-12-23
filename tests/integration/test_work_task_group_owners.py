@@ -630,6 +630,27 @@ async def test_discussion_asks_whoever_reported_the_problem(
     assert child.status == "todo" and child.ask["to_user_id"] == str(alice.id)
 
 
+async def test_discussion_conclusions_are_neither_counted_nor_in_the_way(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """讨论结论的确认卡不算问人次数，也不占 AI 员工的名额。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    monkeypatch.setattr(agent_tools, "MAX_ASKS_PER_LEAD_CHAIN", 1)
+    monkeypatch.setattr(agent_tools, "MAX_OPEN_CHILDREN", 1)
+    work = {"title": "改页面", "brief": "x", "assignee": {"type": "bot", "id": str(staff[0].id)}}
+    assert (await _use(db_session, row, lead, cipher, turn, "create_task", work)).get("code")
+    talk = await _discussion(db_session, row, alice, [alice])
+    plan = {"summary": "页面改名", "plan": "派开发员工改"}
+    made = await _use(db_session, row, lead, cipher, talk, "propose_plan", plan)
+    assert made.get("code"), made
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    child.status, child.ask = "done", None
+    await db_session.commit()
+    ask = {"question": "叫什么？", "options": ["A", "B"], "context": "背景", "must": "only_he"}
+    asked = await _use(db_session, row, lead, cipher, turn, "ask_human", ask)
+    assert asked.get("code"), asked
+
+
 async def test_discussion_readonly_check_needs_no_confirmation(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

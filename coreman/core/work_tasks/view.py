@@ -364,7 +364,7 @@ def _step_note(child: WorkTask, kind: str, asked: list[str], names: dict[str, st
     if kind == "running":
         return service.current_line(child, names) if child.status == "todo" else ""
     if progress.is_question(child):
-        return f"等{who}{service.awaited(child.ask)}"
+        return f"等{who}回答"
     if asked:
         return f"在等{'、'.join(asked)}回答"
     if child.status == "waiting":
