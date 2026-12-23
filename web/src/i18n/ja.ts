@@ -778,6 +778,7 @@ const ja = {
   menu: {
     releaseNotes: "更新履歴",
     selfReminders: "自分の定期タスク",
+    myAdvice: "わたしへの提案",
     myAssistant: "マイアシスタント",
     assistants: "個人アシスタント",
     knowledge: "ナレッジベース",

@@ -772,6 +772,7 @@ export default {
   menu: {
     releaseNotes: "版本更新",
     selfReminders: "我的定时任务",
+    myAdvice: "给我的建议",
     myAssistant: "我的助理",
     assistants: "个人助理",
     knowledge: "知识库",
