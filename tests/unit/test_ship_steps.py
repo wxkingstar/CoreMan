@@ -462,7 +462,9 @@ async def test_scope_says_what_would_be_taken_down():
     found = await _going(github, tag=head)
     assert [pr["number"] for pr in found["prs"]] == ["5"]
     assert [pr["number"] for pr in found["rolled_back_prs"]] == ["4"]
-    assert found["other_commits"] == ["n2"]
+    assert found["other_commits"] == ["n2"] and found["incomplete"] is False
+    github.compared[f"{head}...{ONLINE}"]["total_commits"] = 300
+    assert (await _going(github, tag=head))["incomplete"] is True
 
 
 # ---- 令牌 ----

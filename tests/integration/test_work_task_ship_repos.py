@@ -20,13 +20,20 @@ from coreman.core.work_tasks import (
     repo_card,
     service,
     ship,
+    ship_steps,
 )
 from coreman.core.work_tasks.service import WorkTaskError
 from tests.fakes.github import HEAD, MERGED, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR, PREVIEW, REPORT
 from tests.integration.test_work_task_group_create import BASE
 from tests.integration.test_work_task_patrol import _use
-from tests.integration.test_work_task_ship import CONFIG, MERGE_CARD, _compare, _fake_github
+from tests.integration.test_work_task_ship import (
+    CONFIG,
+    MERGE_CARD,
+    _click,
+    _compare,
+    _fake_github,
+)
 from tests.integration.test_work_task_ship_github import (
     ISSUANCE,
     PROD,
@@ -42,6 +49,7 @@ NEXT = "b" * 40
 WEB_ITEM = {"pr_url": WEB, "report_commit": HEAD}
 BOTH = {**MERGE_CARD, "more": [WEB_ITEM]}
 SHIP_BOTH = {"release_repo": "https://github.com/o/r", "more": [{"release_repo": WEB_REPO}]}
+MORE = f"release_repo 是 {WEB_REPO}"
 OTHER_REPORT = "https://files.example.com/review-8.html"
 
 
@@ -158,6 +166,9 @@ async def test_one_approval_merges_all_then_ships_in_order(
     ]
     approved = next(h for h in case.row.delivery["history"] if h["stage"] == "merge_approved")
     assert approved["prs"] == [PR, WEB]
+    for url in (PR, WEB):
+        agreed = await merge_review.approval(db_session, case.row, str(case.bob.id), url)
+        assert agreed is not None and agreed["pr_url"] == url
     merges = case.row.delivery["merges"]
     assert {repo: found["sha"] for repo, found in merges.items()} == {
         "o/r": MERGED,
@@ -203,6 +214,58 @@ async def test_code_changed_in_one_repo_asks_again(db_session, monkeypatch: pyte
     )
     out = await _tool(case, {**BOTH, "more": [{**WEB_ITEM, "report_commit": NEXT}]})
     assert "skipped" not in out and (await _question(case, out)).ask is not None
+
+
+async def test_approvals_on_separate_cards_do_not_add_up(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """两个仓库是在两张卡上分别同意的（选的可能不一样）：放到一张卡上问时请他再看一次。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND])
+    alone = [(case.github, MERGE_CARD), (web, {**MERGE_CARD, "pr_url": WEB})]
+    for github, args in alone:
+        github.pr["mergeable_state"] = "dirty"
+        await case.approve(args, "ship_ok")
+        await case.tick()
+        github.pr["mergeable_state"] = "clean"
+    out = await _tool(case, BOTH)
+    assert "skipped" not in out and (await _question(case, out)).ask is not None
+    # 照原样一个一个问的，各自沿用。
+    assert (await _tool(case, {**MERGE_CARD, "pr_url": WEB}))["skipped"] == "approved"
+
+
+async def test_one_merged_by_hand_in_between_is_not_asked_about_again(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """同意以后有一个被人同步了主干、手工合并了：它只差发布，不用再验收、再看，照样沿用同意。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND])
+    await _accepted(case, {"o/r#7": HEAD, "o/web#7": HEAD})
+    web.pr["mergeable_state"] = "dirty"
+    first = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    assert first.status == "done" and case.github.writes == []
+    case.github.pr["head"] = {"sha": NEXT}
+    _is_merged(case.github)
+    web.pr["mergeable_state"] = "clean"
+    out = await _tool(case, BOTH)
+    assert out["skipped"] == "approved", out
+    assert "r 要发的版本没变，web 之后没有新提交" in out["next"]
+    await db_session.commit()
+    await case.tick()
+    assert _writes(case.github, "/merge") == ["o/web"]
+    assert _writes(case.github, "/dispatches") == ["o/r"]
+
+
+async def test_what_is_left_out_is_told_when_the_approval_is_carried(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case, web = await _repos(db_session, monkeypatch, [])
+    web.pr["mergeable_state"] = "dirty"
+    await case.approve(BOTH, "merge_ok")
+    await case.tick()
+    _is_merged(case.github)
+    web.pr["mergeable_state"] = "clean"
+    out = await _tool(case, BOTH)
+    assert out["skipped"] == "approved" and out["left_out"].startswith("r：PR 已经合并了")
 
 
 async def test_failure_halfway_stops_the_rest_and_goes_on_later(
@@ -284,9 +347,29 @@ async def test_merge_only_says_how_to_release_them_later(
     assert question.status == "done" and question.summary.endswith("2 个 PR 都已合并")
     assert _writes(case.github, "/merge") == ["o/r", "o/web"]
     assert case.github.sent("/dispatches") == []
-    note = await case.note()
-    assert "他选了先不发布：要发布时用发布卡（release_env=sand、release_repo=" in note
-    assert WEB_REPO in note and _stages(case.row)[-1] == "merged"
+    ask = f"发布卡（release_env=sand、release_repo=https://github.com/o/r、more 里的 {MORE}）"
+    assert f"他选了先不发布：要发布时用{ask}问" in await case.note()
+    assert _stages(case.row)[-1] == "merged"
+
+
+async def test_repos_with_different_environments(db_session, monkeypatch: pytest.MonkeyPatch):
+    """两个仓库先发的环境不一样：只合并时写明分两张卡问；有一个后面还有环境，就不算批准上线。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND], [{**PROD, "env": "canary"}, PROD])
+    question = await case.ask(BOTH)
+    assert question.ask["options"][0]["label"] == "同意，合并并发布"
+    await _click(db_session, question, case.bob, "merge_ok")
+    await case.tick()
+    assert (
+        "要发布时用发布卡（release_env=sand、release_repo=https://github.com/o/r；"
+        f"另一张 release_env=canary、release_repo={WEB_REPO}）问" in await case.note()
+    )
+
+    for github in (case.github, web):
+        github.pr.update(state="open", merged=False)
+    await _click(db_session, await case.ask({**BOTH, "recheck": True}), case.bob, "ship_ok")
+    await case.tick()
+    assert _writes(case.github, "/dispatches") == ["o/r"]
+    assert "release_approved" not in _stages(case.row)
 
 
 async def test_repo_without_release_steps_is_only_merged(
@@ -327,6 +410,36 @@ async def test_without_his_token_the_gateway_merges_each(
     await case.tick()
     assert case.gateway.calls == [{"repo": "r", "number": 7}, {"repo": "web", "number": 7}]
     assert question.status == "done" and web.pr["merged"]
+
+
+async def test_card_the_platform_cannot_do_in_full_is_handed_back(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """有一个仓库没登记发布步骤，平台发不了它：发布卡交回调度员；他没存令牌时合并卡也一样。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND], [], token=None)
+    question = await case.approve(BOTH, "merge_ok")
+    assert question.status == "done" and "平台没配合并" in await case.note()
+    for github in (case.github, web):
+        _is_merged(github)
+    question = await case.ask({**SHIP_BOTH, "release_env": "sand"})
+    assert "依次发布" not in str(cards.ask_elements(question, question.ask))
+    await _click(db_session, question, case.bob, "release_ok")
+    assert question.status == "done" and "平台没配发布" in await case.note()
+    assert case.github.writes == []
+
+
+async def test_slow_optional_checks_are_waited_for_only_once(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """不是必需的检查一直没跑完：合并之前等过了，到合并那一步不再从头等一遍。"""
+    case, web = await _repos(db_session, monkeypatch, [])
+    web.pr["mergeable_state"] = "unstable"
+    web.checks[HEAD] = [{"name": "e2e", "status": "in_progress"}]
+    question = await case.approve(BOTH, "merge_ok")
+    await case.tick()
+    assert question.waiting_on["human_text"] == "web：等 PR 的检查跑完就合并"
+    await case.tick(ship_steps.SOFT_WAIT.total_seconds())
+    assert question.status == "done" and _writes(case.github, "/merge") == ["o/r", "o/web"]
 
 
 # ---- 停下来 ----------------------------------------------------------------------------------
@@ -382,6 +495,18 @@ async def test_every_repo_on_the_card_counts_as_being_worked_on(
     assert twice.value.status == 409 and question.code in twice.value.message
 
 
+async def test_card_with_a_repo_already_being_worked_on_cannot_be_approved(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """先发的卡问两个仓库，后来单独问的那张先点了：先发的那张不能再点，免得做两遍。"""
+    case, _ = await _repos(db_session, monkeypatch, [SAND])
+    both = await case.ask(BOTH)
+    doing = await case.approve({**MERGE_CARD, "pr_url": WEB}, "ship_ok")
+    with pytest.raises(WorkTaskError) as twice:
+        await service.answer(db_session, both, case.bob, ask_id=both.ask["id"], option="ship_ok")
+    assert twice.value.status == 409 and doing.code in twice.value.message
+
+
 # ---- 哪些不用放到卡上 ------------------------------------------------------------------------
 
 
@@ -393,9 +518,11 @@ async def test_merged_pr_stays_only_to_be_released(db_session, monkeypatch: pyte
     """有一个已经合并、还没发布：留在卡上只差发布，不用再验收；没登记发布的不放上去。"""
     case, web = await _repos(db_session, monkeypatch, [SAND])
     _is_merged(case.github)
+    await _accepted(case, {"o/web#7": HEAD})
     question = await case.ask(BOTH)
     merge = question.ask["merge"]
     assert merge["merged"] is True and "merged" not in merge["more"][0]
+    assert str(cards.merge_elements(merge)).count("已经合并，只差发布") == 1
     assert case.row.delivery["merges"]["o/r"]["sha"] == MERGED
     await service.answer(
         db_session, question, case.bob, ask_id=question.ask["id"], option="ship_ok"
@@ -424,6 +551,16 @@ async def test_what_is_left_out_is_told(db_session, monkeypatch: pytest.MonkeyPa
     out = await _tool(case, BOTH)
     assert out["skipped"] == "merged"
     assert "这几个 PR 都已经合并了（提交 ccccccc、ddddddd）" in out["next"]
+    merged = [h["url"] for h in case.row.delivery["history"] if h["stage"] == "merged"]
+    assert merged == [PR, WEB]
+
+
+async def _accepted(case: Case, heads: dict[str, str]) -> None:
+    """需求负责人验收的是这几个 PR 的这些提交（`_setup` 里的那条没写，管任何 PR）。"""
+    history = [h for h in case.row.delivery["history"] if h["stage"] != "accepted"]
+    seen = {"stage": "accepted", "approver_id": str(case.alice.id), "heads": heads}
+    case.row.delivery = {**case.row.delivery, "history": [*history, seen]}
+    await case.db.commit()
 
 
 async def _record_release(case: Case, github: GitHub, env: str = "sand") -> None:
@@ -510,9 +647,7 @@ async def test_asks_someone_who_can_approve_every_repo(db_session, monkeypatch: 
 async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest.MonkeyPatch):
     case, _ = await _repos(db_session, monkeypatch, [SAND])
     history = [h for h in case.row.delivery["history"] if h["stage"] != "accepted"]
-    seen = {"stage": "accepted", "approver_id": str(case.alice.id), "heads": {"o/r#7": HEAD}}
-    case.row.delivery = {**case.row.delivery, "history": [*history, seen]}
-    await db_session.commit()
+    await _accepted(case, {"o/r#7": HEAD})
     out = await _tool(case, BOTH)
     assert out["error"] == "invalid_arguments"
     assert out["message"].startswith("web：需求方验收时还没有记到这个 PR")
@@ -620,6 +755,23 @@ async def test_merge_card_lists_what_else_goes_live(db_session, monkeypatch: pyt
     assert all("plan" not in step["card"] for step in steps if step["do"] == "release")
 
 
+async def test_card_about_one_repo_lists_what_else_goes_live(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case, _ = await _repos(db_session, monkeypatch, [SAND])
+    _platform_reads(monkeypatch, case)
+    old = "e" * 40
+    case.github.start("promote.yml")
+    case.github.finish(42, sha=old, tag="v1")
+    one = [_commit("5" * 40, old, "Merge pull request #5 from o/price\n\n改价格")]
+    case.github.compared[f"{old}...main"] = {"total_commits": 1, "commits": one}
+    out = await _tool(case, MERGE_CARD)
+    assert out["release_plan"] == "卡上已列出除这次的改动外一起上线的 1 个 PR"
+    question = await _question(case, out)
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "**除了这次的改动，还会一起上线 1 个 PR**" in shown and "改价格（carol-gh）" in shown
+
+
 async def test_scope_is_left_to_the_release_card_when_more_environments_follow(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -682,6 +834,11 @@ async def test_a_long_card_still_fits(db_session, monkeypatch: pytest.MonkeyPatc
     card = merge_review.together([release] * repo_card.REPOS_MAX)
     parts = cards.release_elements(card)
     assert str(parts).count("改" * 80) == cards.PLAN_LINES
+    assert str(parts).count("还有 35 个没列出") == repo_card.REPOS_MAX
+    assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
+
+    merge = {"pr_url": WEB, "title": "改" * 200, "head": HEAD, "release": {**release, "last": True}}
+    parts = cards.merge_elements(merge_review.together([merge] * repo_card.REPOS_MAX))
     assert str(parts).count("还有 35 个没列出") == repo_card.REPOS_MAX
     assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
 

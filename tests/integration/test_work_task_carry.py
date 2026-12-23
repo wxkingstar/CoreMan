@@ -394,11 +394,23 @@ async def test_what_counts_as_the_same_merge(
 MERGES = {"o/r": {"sha": "c" * 40, "pr_url": PR}}
 
 
+def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
+    return {"count": len(numbers), "prs": [{"number": n} for n in numbers], **more}
+
+
+def _others(*commits: str, total: int = 0) -> dict[str, Any]:
+    return {"others": list(commits), "others_count": total or len(commits)}
+
+
+PLAN_ONE, PLAN_TWO = _plan(1), _plan(1, 2)
+
+
 @pytest.mark.parametrize(
     ("on_merge_card", "before", "after", "same"),
     [
-        # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR。
+        # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR；不看一起上线的多了没有。
         (PR, {}, {}, True),
+        (PR, {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
         ("https://github.com/o/r/pull/8", {}, {}, False),
         # 在发布卡上同意的：还是同一次合并。
         ("", {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
@@ -418,14 +430,6 @@ def test_what_counts_as_the_same_release(
     assert carry._same_release(row, "o/r", given, after) is same
 
 
-def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
-    return {"count": len(numbers), "prs": [{"number": n} for n in numbers], **more}
-
-
-def _others(*commits: str) -> dict[str, Any]:
-    return {"others": list(commits), "others_count": len(commits)}
-
-
 @pytest.mark.parametrize(
     ("before", "after", "same"),
     [
@@ -439,6 +443,8 @@ def _others(*commits: str) -> dict[str, Any]:
         # 看不出是哪个 PR 的提交也算；没列全的不能算没变多。
         (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234")), True),
         (_plan(1), _plan(1, **_others("abc1234")), False),
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", "def5678")), False),
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", total=40)), False),
         (_plan(1), _plan(1, incomplete=True), False),
     ],
 )

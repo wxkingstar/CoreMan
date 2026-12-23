@@ -179,6 +179,21 @@ async def test_platform_merges_as_the_person_who_clicked(
     assert len(gateway.calls) == 1
 
 
+@pytest.mark.parametrize("kind", ["one pr", "no steps"])
+def test_work_queued_before_an_upgrade_is_still_recognised(kind: str):
+    """升级时正在做的：以前只记了一个 PR、或还没有步骤清单，照样认得出在合并哪个。"""
+    card = {"pr_url": PR}
+    old = {"kind": "ship", "action": "merge", "state": "queued"}
+    if kind == "one pr":
+        old |= {"pr_url": PR, "steps": [{"do": "merge", "card": card}], "memo": {"tries": 1}}
+    else:
+        old |= {"merge": card}
+    now = ship._state(old)
+    assert now["prs"] == [PR] and now["steps"] == [{"do": "merge", "card": card}]
+    assert now["memo"] == ({"tries": 1} if kind == "one pr" else {})
+    assert ship._state(now) == now
+
+
 async def test_merge_failure_is_handed_back_not_retried(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

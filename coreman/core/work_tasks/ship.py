@@ -791,13 +791,6 @@ class _Job:
         memo: dict[str, Any] = self.waiting["memo"]
         return memo
 
-    @property
-    def following(self) -> dict[str, Any] | None:
-        """合并之后还要发布这个仓库时，那一步的卡片内容。"""
-        mine = _repo(self.card)
-        releases = [step["card"] for step in self.rest if step["do"] == "release"]
-        return next((card for card in releases if _repo(card) == mine), None)
-
 
 def _action(do: str) -> str:
     return "merge" if do in ("ready", "merge") else "release"
@@ -1532,7 +1525,8 @@ async def _merged(
     commit, url = str(result.detail.get("commit") or ""), str(job.card["pr_url"])
     waiting, repo = job.waiting, _repo(job.card)
     waiting["merged"] = {**(waiting.get("merged") or {}), repo: commit}
-    if job.card.get("release") and job.following is None:
+    releases = [step["card"] for step in job.rest if step["do"] == "release"]
+    if job.card.get("release") and not releases:
         waiting["unsent"] = [*(waiting.get("unsent") or []), job.card["release"]]
         ask = _release_card(waiting["unsent"], bool(job.step.get("name")))
         waiting["next"] = f"他选了先不发布：要发布时用{ask}问，版本不用填"
@@ -1551,7 +1545,6 @@ async def _merged(
             url=url,
             note=f"平台合并，提交 {commit[:7]}" if commit else result.line,
         )
-    releases = [step["card"] for step in job.rest if step["do"] == "release"]
     merging = any(step["do"] == "merge" for step in job.rest)
     if releases and not merging and all(card.get("last") for card in releases) and user is not None:
         delivery.record_approval(
