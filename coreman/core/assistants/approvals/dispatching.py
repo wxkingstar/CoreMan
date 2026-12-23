@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import dispatch, jobs, sealed
+from coreman.core.assistants.approvals import detail as details
 from coreman.core.assistants.approvals import execute, service, tower
 from coreman.core.db.models import AssistantApproval, AssistantJob, Bot
 from coreman.core.feishu_personal.policy import Scope
@@ -53,6 +54,35 @@ def render(target: Bot, question: str) -> str:
         "动作：请这位 AI 员工处理下面的事，并允许它改动数据\n\n"
         f"将要交给它的问题：\n{quoted}\n\n{NOTICE}"
     )
+
+
+@details.guarded
+def detail(target: Bot, question: str) -> dict[str, Any] | None:
+    """新版审批卡的结构化内容；员工名太长时不截断，改列在单独一段里。"""
+    name = f"{_name(target)}（{target.bot_key}）"
+    where = details.whole(name, 60)
+    d = details.new(
+        "delegate",
+        where=where,
+        impact="它能以你的身份改动数据",
+        undo=details.undo("派出后，它改过的内容平台退不回来"),
+        approve="交给它处理并允许改数据",
+        tip="批准后立即派给它，答复会回到助理会话",
+    )
+    if not where:
+        details.add_text(d, "交给谁", name)
+    details.add_text(d, "交给它的事", question, "lead")
+    d["know"] += [
+        {
+            "title": "平台限制不了它具体改什么",
+            "text": "它用你在它那里的业务系统权限执行。",
+        },
+        {
+            "title": "问题和答复会留在这位员工那里",
+            "text": "记录在它名下和它所在的节点上，只有你本人看得到内容。",
+        },
+    ]
+    return details.finish(d)
 
 
 def _calls(target: Bot, question: str, *, unattended: bool) -> list[dict[str, Any]]:
@@ -150,6 +180,7 @@ async def submit(
                 content=render(target, question),
                 body=body,
                 expires_at=row.expires_at,
+                detail=detail(target, question),
             )
             row.approval_id = sent.approval_id
     except tower.TowerError as exc:

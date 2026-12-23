@@ -29,7 +29,9 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from coreman.core.assistants import handover, kinds, quoting, sealed
 from coreman.core.assistants.approvals import catalog, content, execute, service, tower
+from coreman.core.assistants.approvals import detail as details
 from coreman.core.assistants.records import inactive_assistant, is_assistant
+from coreman.core.chat.redaction import is_secret_key
 from coreman.core.config import Settings
 from coreman.core.db.models import (
     AssistantApproval,
@@ -187,6 +189,7 @@ class _Draft:
     arguments: dict[str, Any]
     abstract: str
     body: str
+    detail: dict[str, Any] | None = None
 
 
 def _abstract(*parts: str) -> str:
@@ -208,6 +211,12 @@ def _render(head: list[str], rest: list[str], origin: list[str]) -> str | None:
     return None
 
 
+def _shown_origin(origin: list[str], text: str) -> str:
+    """正文里带全了的发起背景；放不下被省掉的，卡片里也不带。"""
+    whole = "\n".join(origin)
+    return whole if whole in text else ""
+
+
 def _too_large() -> dict[str, Any]:
     return {
         "error": TOO_LARGE,
@@ -215,6 +224,103 @@ def _too_large() -> dict[str, Any]:
         "hint": "这次请求的内容太长，所有者在审批单上看不全，这一轮不提交，也没有执行。把要做的事"
         "写进给所有者的结论里，或拆成能在审批单上完整展示的小请求再调用。",
     }
+
+
+def _known(d: dict[str, Any], *, unattended: bool, origin: str = "") -> dict[str, Any]:
+    """这几种单共有的提醒：没人说明过影响；所有者不在场时发起的要写明。"""
+    if unattended:
+        d["know"].append({"title": "这是助理在你不在场时发起的", "text": "不是你本人让它做的。"})
+    details.add_unverified(d, "助理没有说明这次操作的影响")
+    details.add_more(d, "发起背景", origin)
+    return details.finish(d)
+
+
+def _args_rows(value: Any) -> list[tuple[str, Any]]:
+    """参数逐项列出（对象展开到最里层），凭据类的值遮住；非字符串按 JSON。"""
+    from coreman.core.systems_catalog import card_view  # 包之间互相引用，延迟导入
+
+    return [
+        (key or "请求体", one if isinstance(one, str) else content._json(one))
+        for key, one in card_view.flatten(details.masked("", value))
+    ]
+
+
+@details.guarded
+def _skill_detail(arguments: dict[str, Any]) -> dict[str, Any] | None:
+    d = details.new(
+        "ops",
+        where=details.whole(f"托管技能 {arguments['skill']}", 60),
+        approve="运行一次这个技能",
+        tip="批准后平台复查版本和授权，立即运行一次",
+    )
+    rows = [("技能", arguments["skill"]), ("入口", arguments["entrypoint"])]
+    rows.append(("允许访问的域名", content._text(arguments["domains"]) or "（无）"))
+    details.add_rows(d, "运行什么", rows)
+    given = arguments["args"]
+    # 命令行参数里看不出哪一段是凭据：含有时整组不列，正文里仍是完整的。
+    if given and is_secret_key(content._json(given)):
+        d["know"].append({"title": "参数里可能有敏感值，没列在这里", "text": "请看完整正文。"})
+    elif given:
+        details.add_text(d, "参数", content._text(given))
+    return _known(d, unattended=False)
+
+
+@details.guarded
+def _mcp_detail(label: str, arguments: dict[str, Any], origin: str) -> dict[str, Any] | None:
+    d = details.new(
+        "biz",
+        where=details.whole(label, 60),
+        approve="执行这次写操作",
+        tip="批准后平台复查服务和授权，立即执行一次",
+    )
+    details.add_rows(d, "调用的工具", [("工具名", arguments["tool"])])
+    if arguments["arguments"]:
+        details.add_rows(d, "参数", _args_rows(arguments["arguments"]))
+    return _known(d, unattended=bool(arguments["unattended"]), origin=origin)
+
+
+@details.guarded
+def _system_detail(
+    name: str, action: str, arguments: dict[str, Any], op: dict[str, Any], origin: str
+) -> dict[str, Any] | None:
+    from coreman.core.systems_catalog import card_view  # 包之间互相引用，延迟导入
+
+    d = details.new(
+        "biz",
+        where=details.whole(f"{name}（{arguments['system']}）", 60),
+        approve=details.approve(action, "执行这次写操作"),
+        tip="批准后平台重新核对授权，立即执行一次",
+    )
+    rows = [
+        (f"{part} · {key}", value)
+        for part, given in (("路径", arguments["path_params"]), ("查询", arguments["query"]))
+        if given
+        for key, value in _args_rows(given)
+    ]
+    if arguments["body"] is not None:
+        given = _args_rows(arguments["body"])
+        names = card_view.labels(op, {key for key, _ in given})
+        rows += [(card_view.name(key, names), value) for key, value in given]
+    details.add_rows(d, "将要提交的内容", rows)
+    details.add_more(d, "实际请求", f"{arguments['method']} {arguments['url'].split('?')[0]}")
+    return _known(d, unattended=True, origin=origin)
+
+
+@details.guarded
+def _cloud_detail(
+    product: str, params: dict[str, str], reasons: tuple[str, ...], origin: str
+) -> dict[str, Any] | None:
+    action = str(params.get("Action") or "")
+    d = details.new(
+        "ops",
+        where=details.whole(f"阿里云 {product}", 60),
+        approve="执行这次云操作",
+        tip="批准后平台重新核对，立即执行一次",
+    )
+    rest = {key: params[key] for key in sorted(params) if key != "Action"}
+    details.add_rows(d, "将要执行的操作", [("动作", action), *(_args_rows(rest) if rest else [])])
+    details.add_text(d, "风险评估：低风险写操作", "\n".join(reasons))
+    return _known(d, unattended=True, origin=origin)
 
 
 async def _submit(
@@ -327,6 +433,7 @@ async def _submit(
                 content=draft.body,
                 body=body,
                 expires_at=row.expires_at,
+                detail=draft.detail,
             )
             row.approval_id = sent.approval_id
     except tower.TowerError as exc:
@@ -364,6 +471,7 @@ async def submit_skill(
         arguments,
         _abstract(catalog.PROXIED[catalog.SKILL_RUN], skill, entrypoint),
         text,
+        _skill_detail(arguments),
     )
     return await _submit(session, task=task, bot=bot, owner=owner, draft=draft, cfg=cfg)
 
@@ -386,8 +494,8 @@ async def submit_mcp(
         *_section("工具名", arguments["tool"]),
         *_section("完整参数", arguments["arguments"]),
     ]
-    if arguments["unattended"]:
-        lines.extend(await _origin(session, task))
+    origin = await _origin(session, task) if arguments["unattended"] else []
+    lines.extend(origin)
     lines.append("批准后平台会复查服务、授权和工具定义，再按上面的参数执行一次。")
     text = "\n".join(lines)
     if len(text) > content.LIMIT:
@@ -397,6 +505,7 @@ async def submit_mcp(
         arguments,
         _abstract(catalog.PROXIED[catalog.MCP_CALL], label, arguments["tool"]),
         text,
+        _mcp_detail(label, arguments, "\n".join(origin)),
     )
     return await _submit(session, task=task, bot=bot, owner=owner, draft=draft, cfg=cfg)
 
@@ -452,7 +561,8 @@ async def submit_system(
         rest += _section("请求体：", body)
     if len(rest) == 1:
         rest.append("（没有参数）")
-    text = _render(head, rest, await _origin(session, task))
+    origin = await _origin(session, task)
+    text = _render(head, rest, origin)
     if text is None:
         return _too_large()
     draft = _Draft(
@@ -462,6 +572,13 @@ async def submit_system(
             catalog.PROXIED[catalog.SYSTEM_CALL], name or system.key, summary or operation_id
         ),
         text,
+        _system_detail(
+            name or system.key,
+            summary or operation_id,
+            arguments,
+            op,
+            _shown_origin(origin, text),
+        ),
     )
     return await _submit(
         session, task=task, bot=bot, owner=owner, draft=draft, cfg=ctx.approval_cfg
@@ -508,7 +625,8 @@ async def submit_cloud(
     rest.append(_barred("\n".join(lines)) if lines else "（除 Action 外没有参数）")
     if reasons:
         rest += ["风险评估说明：", _barred("\n".join(reasons))]
-    text = _render(head, rest, await _origin(session, task))
+    origin = await _origin(session, task)
+    text = _render(head, rest, origin)
     if text is None:
         return _too_large()
     draft = _Draft(
@@ -516,6 +634,7 @@ async def submit_cloud(
         {"product": product, "params": dict(params)},
         _abstract(catalog.PROXIED[catalog.CLOUD_CALL], product, action),
         text,
+        _cloud_detail(product, params, reasons, _shown_origin(origin, text)),
     )
     return await _submit(session, task=task, bot=bot, owner=owner, draft=draft, cfg=cfg)
 

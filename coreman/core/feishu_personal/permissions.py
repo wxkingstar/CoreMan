@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import Awaitable, Callable
 from typing import Any
+
+from coreman.core.logging import get_logger
+
+log = get_logger(__name__)
 
 LEVELS = ("messages_readonly", "all_except_send", "all", "no_messages")
 MESSAGE_SCOPES = frozenset(
@@ -32,6 +37,12 @@ _SCOPE = re.compile(r"[a-z0-9_.]+(?::[a-z0-9_.]+)+\Z")
 _SEND = re.compile(r"(?:^|[.:_])(send|reply|forward)(?:$|[.:_])")
 # Named like sending but only answers the owner's own invitation (accept, decline, maybe).
 NOT_SENDING = frozenset({"calendar:calendar.event:reply"})
+
+
+# 应用没开通查询自身信息的权限：重试没有用。
+_NO_PERMISSION = 99991672
+# 飞书偶发报错（如 2200 内部错误），稍等再调一次通常就好。
+_RETRY_DELAYS = (0.5, 1.0)
 
 
 def is_message_scope(scope: str) -> bool:
@@ -97,6 +108,18 @@ def range_enforced(message_range: str, granted: list[str]) -> bool:
     return not (_RANGE_DROPS.get(message_range, frozenset()) & set(granted))
 
 
+async def _call(
+    http: Callable[..., Awaitable[dict[str, Any]]], method: str, path: str, **kwargs: Any
+) -> dict[str, Any]:
+    """调一次飞书；飞书报错（缺权限除外）时稍等重试，仍失败就把最后的应答交回。两个接口都可以重复调。"""
+    for delay in _RETRY_DELAYS:
+        data = await http(method, BASE + path, **kwargs)
+        if data.get("code") in (0, _NO_PERMISSION):
+            return data
+        await asyncio.sleep(delay)
+    return await http(method, BASE + path, **kwargs)
+
+
 async def app_user_scopes(
     app_id: str,
     secret: str,
@@ -111,9 +134,10 @@ async def app_user_scopes(
     """
     if not re.fullmatch(r"[A-Za-z0-9_-]+", app_id) or not secret:
         raise PermissionsError()
-    token = await http(
+    token = await _call(
+        http,
         "POST",
-        BASE + "/auth/v3/tenant_access_token/internal",
+        "/auth/v3/tenant_access_token/internal",
         json={"app_id": app_id, "app_secret": secret},
     )
     if (
@@ -121,16 +145,19 @@ async def app_user_scopes(
         or not isinstance(token.get("tenant_access_token"), str)
         or not token["tenant_access_token"]
     ):
+        log.warning("feishu_app_scopes_failed", step="token", upstream_code=token.get("code"))
         raise PermissionsError()
-    result = await http(
+    result = await _call(
+        http,
         "GET",
-        BASE + "/application/v6/applications/" + app_id,
+        "/application/v6/applications/" + app_id,
         params={"lang": "zh_cn"},
         headers={"Authorization": "Bearer " + token["tenant_access_token"]},
     )
-    if result.get("code") == 99991672:
+    if result.get("code") == _NO_PERMISSION:
         raise PermissionsError("app_scope_discovery_permission_missing")
     if result.get("code") != 0:
+        log.warning("feishu_app_scopes_failed", step="app", upstream_code=result.get("code"))
         raise PermissionsError()
     data = result.get("data")
     app = data.get("app") if isinstance(data, dict) else None

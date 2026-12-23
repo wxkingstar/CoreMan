@@ -942,6 +942,8 @@ export default {
     keyword: '关键词',
     platform: '平台',
     relay: '运行时',
+    machine: '机器',
+    provider: '底座',
     model: '模型',
     team: '团队',
     creator: '创建者',
