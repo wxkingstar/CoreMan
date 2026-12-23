@@ -42,6 +42,21 @@ describe('BotsView', () => {
     confirm.mockRestore()
   })
 
+  it('links to usage statistics and runtime management before the create button, without a platform column', async () => {
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/statistics', name: 'statistics', component: { template: '<div />' } }, { path: '/runtimes', name: 'relays', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    expect(wrapper.findAll('.page-header button').map(b => b.text())).toEqual(['使用统计', '运行时管理', '新建AI 员工'])
+    expect(wrapper.findAll('.el-table__header th').map(th => th.text())).not.toContain('平台')
+    await wrapper.get('[data-test="go-statistics"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/statistics')
+    await wrapper.get('[data-test="go-runtimes"]').trigger('click')
+    await flushPromises()
+    expect(router.currentRoute.value.path).toBe('/runtimes')
+  })
+
   it('asks before disabling an employee, naming it and the consequence, and sends nothing when cancelled', async () => {
     vi.mocked(bots.list).mockResolvedValueOnce({ items: [{ ...bot, enabled: true }] as never, total: 1, page: 1, per_page: 50 })
     vi.mocked(bots.toggle).mockClear()
