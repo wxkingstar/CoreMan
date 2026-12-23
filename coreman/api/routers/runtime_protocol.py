@@ -169,6 +169,12 @@ class Capability(BaseModel):
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False
+    # 会话状态能存进平台对象存储、开轮前取回，不放工作目录（见 runtime_daemon/session_state.py）。
+    # 旧节点没有，仍镜像在工作目录里。
+    session_state_store_v1: StrictBool = False
+    # 对话里有工作目录之外的临时区和 coreman-files 命令（见 runtime_daemon/scratch.py、files.py）。
+    # 旧节点没有，系统提示里不提。
+    workspace_files_v1: StrictBool = False
     # 守护进程换运行时可以只收有变化的文件（见 runtime_daemon/delta.py）。旧节点没有，
     # 平台对它照旧整包复制。
     workspace_delta_v1: StrictBool = False

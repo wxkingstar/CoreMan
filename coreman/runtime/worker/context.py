@@ -48,6 +48,8 @@ class TaskContext:
     public_base_url: str = ""
     # 云服务代理的部署配置齐全；不齐则不下发代理地址与令牌。
     cloud_proxy_ready: bool = False
+    # 部署配了 S3 存储：会话状态可以存进去（见 core/session_states.py）。
+    session_store_ready: bool = False
     # 云服务代理的放行策略（地域服务的 endpoint 等）；个人助理的能力清单按它列放行的产品。
     cloud_proxy_policy: CloudProxyPolicy | None = None
     # 部署配置的外部签发方密钥（BOT_JWT_*）；有则业务系统令牌用它签。

@@ -822,13 +822,16 @@ class SchedulerService(Service):
                             if count:
                                 self._log.info("objects_cleaned", count=count)
                     if len(stores) > 1:
-                        from coreman.core import workspace_archives
+                        from coreman.core import session_states, workspace_archives
 
                         async with self._factory() as session:
                             count = await workspace_archives.sweep(session, cfg, datetime.now(UTC))
                             await session.commit()
                             if count:
                                 self._log.info("workspace_archive_uploads_aborted", count=count)
+                        async with self._factory() as session:
+                            await session_states.sweep(session, datetime.now(UTC))
+                            await session.commit()
             except Exception:
                 self._log.exception("objects_cleanup_failed")
             await self._sleep(60)

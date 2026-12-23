@@ -456,6 +456,14 @@ async def test_delta_sync_capability_is_declared_by_the_daemon_for_every_backend
     assert healing_daemon.capabilities[provider]["workspace_delta_v1"] is True
 
 
+async def test_file_storage_is_offered_except_on_assistant_only_nodes(healing_daemon):
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["workspace_files_v1"] is True
+    healing_daemon.assistant_only = True
+    await healing_daemon.discover()
+    assert healing_daemon.capabilities["claude"]["workspace_files_v1"] is False
+
+
 async def test_ping_of_a_daemon_instance_reports_delta_sync(healing_daemon):
     await healing_daemon.discover()
     assert healing_daemon.agents["claude"].dispatch({"type": "ping"})["workspace_delta"] == 1

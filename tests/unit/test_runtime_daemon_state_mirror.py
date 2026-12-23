@@ -655,3 +655,34 @@ def test_worker_survives_a_failing_mirror(daemon, monkeypatch, caplog):
     assert (mirror_dir(daemon, good) / "manifest.json").exists()
     assert queue.thread is not None and queue.thread.is_alive()
     assert drained(queue)
+
+
+async def test_chat_turns_get_a_scratch_directory_outside_the_workspace(daemon, monkeypatch):
+    driver = FakeDriver(monkeypatch)
+    sid = str(uuid.uuid4())
+    await run(daemon, chat(sid, env_vars={"DEMO": "1"}))
+    await run(daemon, chat(str(uuid.uuid4())))
+    env, other = (body["env_vars"] for body in driver.bodies)
+    assert env["DEMO"] == "1"
+    folder = Path(env["TMPDIR"])
+    assert folder.is_dir()  # noqa: ASYNC240
+    assert folder.is_relative_to(daemon.data_dir)
+    assert other["TMPDIR"] == env["TMPDIR"]
+    assert env["COREMAN_WORKSPACE"] == "one" and env["COREMAN_PROVIDER"] == "claude"
+
+
+async def test_state_kept_in_object_storage_leaves_the_workspace_clean(daemon, monkeypatch):
+    from runtime_daemon import session_state
+
+    stored = []
+    monkeypatch.setattr(session_state, "push", lambda *args: stored.append(args) or True)
+    sid = str(uuid.uuid4())
+    FakeDriver(monkeypatch, on_request=lambda _body: write_native(daemon, sid, '{"n":1}\n'))
+    store = {"id": str(uuid.uuid4()), "turn": 4, "generation": 0, "latest": True}
+    frames = await run(daemon, chat(sid, state_mirror={"ttl_hours": 72, "store": store}))
+    settle(daemon)
+    assert first_event(frames)["x_runtime"]["state_mirror"] is True
+    assert not (Path(daemon.config["workspace_root"]) / "one" / STATE_DIR).exists()
+    [(_agent, root, session, spec, turn, ttl)] = stored
+    assert (session, spec.turn, turn, ttl) == (sid, 4, 4, 72)
+    assert (root / STATE_DIR / "claude" / sid / "manifest.json").is_file()

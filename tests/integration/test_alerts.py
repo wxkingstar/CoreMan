@@ -344,3 +344,82 @@ async def test_messages_behind_a_postponed_task_still_alert(db_session, monkeypa
     assert await tick(now) == []
     [(key, _content)] = await tick(now + timedelta(seconds=301))
     assert key == "queue:held"
+
+
+async def _relay_case(db_session, monkeypatch, **kw):
+    """建一个运行时实例；返回 (实例, 改健康状态并评估一次的函数)。"""
+    from coreman.core.db.models import RelayServer
+    from coreman.core.observability import alerts
+    from tests.integration.dispatch_helpers import target_bot
+
+    bot = await target_bot(db_session, **kw)
+    relay = await db_session.get(RelayServer, bot.relay_server_id)
+    sent: list[str] = []
+
+    async def emit(session, row, *, recovered, params=None):
+        if not row.key.startswith("relay:"):
+            return
+        for locale in ("zh", "ja"):
+            text = alerts.alert_text(row, locale, recovered=recovered, params=params)
+            assert "{" not in text
+        sent.append(alerts.alert_text(row, "zh", recovered=recovered, params=params))
+
+    monkeypatch.setattr(alerts, "emit", emit)
+
+    async def tick(at: datetime, status: str, detail: str | None = None) -> list[str]:
+        sent.clear()
+        relay.health_status, relay.health_detail = status, detail
+        await db_session.commit()
+        await alerts.tick(db_session, at)
+        await db_session.commit()
+        await db_session.refresh(relay)
+        return list(sent)
+
+    return relay, tick
+
+
+async def test_a_brief_runtime_failure_sends_neither_an_alert_nor_a_recovery(
+    db_session, monkeypatch
+):
+    now = datetime.now(UTC)
+    _relay, tick = await _relay_case(db_session, monkeypatch)
+    assert await tick(now, "down", "模型调用失败") == []
+    assert await tick(now + timedelta(seconds=599), "down", "模型调用失败") == []
+    assert await tick(now + timedelta(seconds=630), "healthy") == []
+    # 再次异常重新计时。
+    assert await tick(now + timedelta(seconds=660), "down") == []
+
+
+async def test_a_lasting_runtime_failure_names_the_runtime_and_the_reason(db_session, monkeypatch):
+    from coreman.core.db.models import RuntimeNode
+
+    now = datetime.now(UTC)
+    relay, tick = await _relay_case(db_session, monkeypatch)
+    node = await db_session.get(RuntimeNode, relay.runtime_node_id)
+    name = node.name
+    assert await tick(now, "down", "weekly limit") == []
+    [text] = await tick(now + timedelta(seconds=600), "down", "weekly limit\nresets 9pm")
+    assert "运行告警" in text and f"「{name}」" in text and "claude" in text
+    assert "weekly limit resets 9pm" in text
+    assert await tick(now + timedelta(seconds=630), "down") == []
+    [text] = await tick(now + timedelta(seconds=660), "healthy")
+    assert "告警恢复" in text and f"「{name}」" in text and "已恢复正常" in text
+
+
+async def test_a_disabled_runtime_is_not_reported_as_recovered(db_session, monkeypatch):
+    now = datetime.now(UTC)
+    relay, tick = await _relay_case(db_session, monkeypatch)
+    await tick(now, "timeout")
+    [text] = await tick(now + timedelta(seconds=600), "timeout")
+    assert "原因：timeout" in text
+    relay.is_active = False
+    [text] = await tick(now + timedelta(seconds=630), "timeout")
+    assert "不再监控" in text and "已恢复正常" not in text
+
+
+async def test_private_runtimes_do_not_alert_administrators(db_session, monkeypatch):
+    now = datetime.now(UTC)
+    relay, tick = await _relay_case(db_session, monkeypatch, private_to="creator")
+    assert await tick(now, "down") == []
+    assert await tick(now + timedelta(hours=1), "down") == []
+    assert await db_session.get(AlertState, f"relay:{relay.id}") is None
