@@ -14,7 +14,7 @@
 
 ## 模型
 
-模型名写作 `opencode/<服务商>/<模型>`，例如 `opencode/opencode-go/kimi-k3`；驱动调 CLI 前去掉开头的 `opencode/`。迁移 `0072` 预置了几种 OpenCode Go 模型并把 Kimi K3 设为默认；节点登录后，驱动列出账号能用的 `opencode-go/` 模型（1.x `opencode models opencode-go`，2.x `opencode models`），随心跳进模型目录。思考档位：1.x 经 `--variant`，模型不认的档位被忽略；2.x 写成 `--model 服务商/模型#档位`，模型没有这个档位时 OpenCode 直接报错，驱动改用模型的默认档位重跑这一轮。
+模型名写作 `opencode/<服务商>/<模型>`，例如 `opencode/opencode-go/kimi-k3`；驱动调 CLI 前去掉开头的 `opencode/`。迁移 `0072` 预置了几种 OpenCode Go 模型并把 Kimi K3 设为默认；节点登录后，驱动用 `opencode models` 列出已登录套餐的模型（OpenCode Go 的 `opencode-go/` 与 Google AI 套餐的 `google-ai-plan/`），随心跳进模型目录。节点只登录了 Google AI 套餐时，这个实例不提供 Go 模型，健康检查和换到这里的员工改用它上报的模型里目录排最前的一个；想换成别的，调模型目录的排序。思考档位：1.x 经 `--variant`，模型不认的档位被忽略；2.x 写成 `--model 服务商/模型#档位`，模型没有这个档位时 OpenCode 直接报错，驱动改用模型的默认档位重跑这一轮。
 
 ## 驱动做了什么
 
@@ -43,4 +43,4 @@
 
 机器人与技能的环境变量里不能出现 `OPENCODE_` 开头的变量（会改写 CLI 的配置与权限），请求会被拒绝；驱动也会丢掉这类变量和 `XDG_DATA_HOME`。
 
-需要数据库迁移 `0072`，API、worker 与运行时节点都要升级。支持 2.x 与 OpenCode Go 额度只需升级运行时节点。
+需要数据库迁移 `0072`，API、worker 与运行时节点都要升级。支持 2.x 与 OpenCode Go 额度只需升级运行时节点。支持只登录 Google AI 套餐的节点要升级 API、worker 与该节点，先升服务端。

@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import io
 import json
 import os
 import shutil
@@ -150,7 +151,11 @@ class Client:
             url = self.call(f"{PARTS_API}/{identity}/part", {"number": number})["url"]
             try:
                 with self.session() as http:
-                    response = http.put(url, data=chunk, timeout=(10, 600), allow_redirects=False)
+                    # 用文件对象才会一小块一小块地发：整段 bytes 一次发完，要赶在连接超时
+                    # （10 秒）之内，慢网络上传不完一个分片。
+                    response = http.put(
+                        url, data=io.BytesIO(chunk), timeout=(10, 600), allow_redirects=False
+                    )
             except requests.RequestException as exc:
                 error = type(exc).__name__
                 continue

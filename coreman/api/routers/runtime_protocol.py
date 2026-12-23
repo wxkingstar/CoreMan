@@ -42,7 +42,7 @@ from coreman.core.db.models import (
     RuntimeNode,
 )
 from coreman.core.logging import get_logger
-from coreman.core.relay.models import BACKENDS, default_model, known_effort_flags
+from coreman.core.relay.models import BACKENDS, known_effort_flags, reported_default_model
 from coreman.core.relay.seat_switch import SeatState
 from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import (
@@ -675,8 +675,11 @@ async def heartbeat(
             "protocol": PROTOCOL_VERSION,
             "root_change": node.root_change,
             "backends": backends,
-            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的。
-            "probe_models": {p: default_model(p, catalog) for p in BACKENDS},
+            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的；目录默认模型
+            # 不在节点登录的套餐里时换成它有的。
+            "probe_models": {
+                p: reported_default_model(p, getattr(body, p).models, catalog) for p in BACKENDS
+            },
             "model_activity": {
                 r.model_provider: {
                     "observed_at": r.model_health.get("observed_at"),
