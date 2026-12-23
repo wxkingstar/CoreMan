@@ -1,8 +1,8 @@
 import { call, http } from '@/api/client'
 
 export interface AdvicePoint { title: string; detail: string }
-/** try_this：可以直接复制发给 AI 员工的一段话。 */
-export interface AdviceImprovement extends AdvicePoint { try_this: string }
+/** said：本人原来先后说的原话（旧报告没有）；try_this：可以直接复制发给 AI 员工的一段话。 */
+export interface AdviceImprovement extends AdvicePoint { said?: string[]; try_this: string }
 
 export interface AdviceStats {
   days: number; messages: number; active_days: number
@@ -10,10 +10,12 @@ export interface AdviceStats {
   median_seconds: number; long_runs: number
   long_segment_share: number; longest_segment: number
   tasks: number; schedules: number
+  /** 每天各段连续对话的条数，没用的日子是空数组（旧报告没有）。 */
+  daily?: { day: string; segments: number[] }[]
 }
 
 export interface Advice {
-  report: { summary: string; strengths: AdvicePoint[]; improvements: AdviceImprovement[]; opportunities: AdvicePoint[] }
+  report: { headline?: string; summary: string; strengths: AdvicePoint[]; improvements: AdviceImprovement[]; opportunities: AdvicePoint[] }
   stats: AdviceStats
   finished_at: string; since: string; until: string
 }

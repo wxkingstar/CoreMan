@@ -15,7 +15,7 @@ import statistics
 import uuid
 from collections import Counter
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Annotated, Any
 from zoneinfo import ZoneInfo
 
@@ -93,15 +93,21 @@ SYSTEM_PROMPT = """你是一位教同事用好 AI 员工的教练。你会收到
 
 只输出一个 JSON 对象，不要任何解释：
 {
+ "headline": "写给 TA 的一句话结论，不超过 30 字，直接说最值得改的那一点和好处，不用标点结尾",
  "summary": "两三句话的总评：现在主要怎么用，最值得改的一点是什么",
  "strengths": [{"title": "做得好的一点", "detail": "好在哪里，附对话里的例子"}],
  "improvements": [{"title": "可以改进的一点", "detail": "现在怎么做、多花了什么功夫，附日期和例子",
+   "said": ["TA 在同一件事里先后说的原话，按先后顺序，摘 2 到 8 句最能说明问题的，\
+每句不超过 40 字"],
    "try_this": "下次可以直接复制发给 AI 员工的一段话，按 TA 的真实工作写，含目标、范围、合格标准、\
 什么情况要先问"}],
  "opportunities": [{"title": "可以换个方法或交给 AI 的事", "detail": "怎么做、能省掉什么"}]
 }
 strengths 1 到 3 条，improvements 1 到 4 条、按价值从大到小，opportunities 0 到 3 条。\
-宁少勿滥：没有依据的不凑数。每个 title 不超过 25 字，detail 不超过 150 字，try_this 不超过 300 字。\
+宁少勿滥：没有依据的不凑数。\
+said 必须是对话里的原话，太长就截取开头，涉及第 6 条里的信息用「某某」代替；\
+没有合适的原话就给空数组。\
+每个 title 不超过 25 字，detail 不超过 150 字，try_this 不超过 300 字。\
 全部内容用__LANGUAGE__写。"""
 
 Text = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000)]
@@ -114,10 +120,13 @@ class Point(BaseModel):
 
 
 class Improvement(Point):
+    # 本人原来是怎么说的（原话，按先后）；页面上和 try_this 对照着看。
+    said: list[Title] = Field(default_factory=list, max_length=12)
     try_this: Text
 
 
 class Report(BaseModel):
+    headline: str = Field(default="", max_length=200)
     summary: Text
     strengths: list[Point] = Field(max_length=5)
     improvements: list[Improvement] = Field(min_length=1, max_length=6)
@@ -184,6 +193,18 @@ def stats_of(turns: list[Turn], *, tasks: int, schedules: int) -> dict[str, Any]
         "tasks": tasks,
         "schedules": schedules,
     }
+
+
+def daily(turns: list[Turn], now: datetime) -> list[dict[str, Any]]:
+    """页面上的对话节奏图：窗口里每一天（没用的日子也在）各段连续对话的条数，按开始时间排。"""
+    first = (now - timedelta(days=DAYS)).astimezone(ZONE).date()
+    last = now.astimezone(ZONE).date()
+    days: dict[date, list[int]] = {
+        first + timedelta(days=n): [] for n in range((last - first).days + 1)
+    }
+    for part in segments(turns):
+        days[part[0].at.astimezone(ZONE).date()].append(len(part))
+    return [{"day": day.isoformat(), "segments": counts} for day, counts in days.items()]
 
 
 def _clip(text: str, limit: int, *, tail: bool = False) -> str:
@@ -450,7 +471,7 @@ async def _generate(
                 factory=factory,
                 purge=True,
             )
-            return stats, parse(output)
+            return {**stats, "daily": daily(turns, now)}, parse(output)
         except (rounds.RoundError, ValueError) as exc:
             log.warning("usage_advice_round_failed", error=type(exc).__name__)
     raise AdviceError("failed")
