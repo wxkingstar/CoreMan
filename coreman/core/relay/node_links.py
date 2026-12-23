@@ -47,3 +47,13 @@ async def shared_with(session: AsyncSession, node_id: uuid.UUID) -> set[uuid.UUI
         )
     )
     return {b if a == node_id else a for a, b in rows}
+
+
+async def connected(session: AsyncSession, node_id: uuid.UUID) -> set[uuid.UUID]:
+    """已知与这台节点共享工作目录的节点，隔着别的节点也算：同一块盘的几台不一定两两探测过。"""
+    seen, queue = {node_id}, [node_id]
+    while queue:
+        more = await shared_with(session, queue.pop()) - seen
+        seen |= more
+        queue.extend(more)
+    return seen - {node_id}

@@ -226,7 +226,7 @@ async def deploy(
     overwrite: bool = False,
     keep_newer: bool = False,
 ) -> None:
-    """`keep_newer`：目标上比平台存的还新的文件不动。原节点连不上、平台存的可能不是最新一份时用。"""
+    """`keep_newer`：目标上比平台存的还新的文件不动。接着用目标上现成的目录时用。"""
     memories = list(
         await session.scalars(
             select(Memory).where(Memory.bot_id == bot.id).order_by(Memory.file_name)

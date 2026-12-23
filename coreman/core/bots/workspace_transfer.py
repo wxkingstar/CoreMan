@@ -1516,8 +1516,9 @@ async def prepare_switch(
                 try:
                     shared = await shared_directory(bot, old, target, directory, cipher)
                 except AgentError as exc:
-                    # 使用已有目录不复制文件，探测只决定要不要重装技能：原运行时离线
-                    # （配合平台记忆快照换机）时按不共享处理、重装技能即可，也不记节点关系。
+                    # 使用已有目录不复制文件，探测只决定要不要重装技能、部署记忆：原运行时离线
+                    # （配合平台记忆快照换机）时看以前探明过没有，没有的按不共享处理，也不记
+                    # 节点关系。
                     if mode != "existing":
                         raise ApiError(
                             502,
@@ -1526,6 +1527,9 @@ async def prepare_switch(
                             "请确认两端运行时在线后重试",
                         ) from exc
                     probed = False
+                    if directory == await planned_path(session, bot, target):
+                        known = await workspace_restore.find(session, bot, target)
+                        live = shared = known is not None and known.live
                 if probed and old.runtime_node_id and target.runtime_node_id:
                     # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
                     try:
@@ -1661,7 +1665,7 @@ async def prepare_switch(
                     cipher,
                     target_directory=directory,
                     overwrite=True,
-                    keep_newer=place is not None,
+                    keep_newer=mode == "existing",
                 )
             carried: set[uuid.UUID] = set()
             fetched: dict[uuid.UUID, str] = {}

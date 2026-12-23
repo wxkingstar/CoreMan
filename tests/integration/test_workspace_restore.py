@@ -32,6 +32,7 @@ from coreman.core.bots import (
 )
 from coreman.core.bots.rules_backup import Stored
 from coreman.core.bots.workspace_restore import Place, bring_rules
+from coreman.core.bus import tasks
 from coreman.core.config import reset_settings_cache
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
@@ -63,7 +64,7 @@ from tests.integration.worker_helpers import MASTER, build_ctx
 pytestmark = pytest.mark.usefixtures("runtime_settings")
 
 NOW = datetime.now(UTC)
-# 他三天前离开 node-2；备份里的规则一天前又变过。
+# 他三天前离开 node-2；一天前的备份里，规则和文档又变过。
 LEFT = NOW - timedelta(days=3)
 CHANGED = NOW - timedelta(days=1)
 
@@ -167,6 +168,7 @@ async def nodes(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_p
     (made.folder / "docs/guide.md").write_text("旧的指南\n")
     (made.folder / "docs/keys.md").write_text("真的密钥\n")
     (made.folder / "docs/gone.md").write_text("后来删掉的\n")
+    (made.folder / "docs/same.md").write_text("离开前刚改的\n")
     await stale_copies.register(
         db_session, bot_id=bot.id, relay=target, working_dir=str(made.folder), now=LEFT
     )
@@ -176,7 +178,7 @@ async def nodes(db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch, tmp_p
 
 @pytest.fixture
 def backup(runtime_settings: None, monkeypatch: pytest.MonkeyPatch) -> dict[str, str]:
-    """备份仓库里这位员工的文档；改返回的字典就改了备份。"""
+    """备份仓库里这位员工的文档，除了 `docs/same.md` 都是一天前改的；改返回的字典就改了备份。"""
     monkeypatch.setenv("RULES_BACKUP_REPO", "company/rules")
     monkeypatch.setenv("RULES_BACKUP_TOKEN", "synthetic")
     reset_settings_cache()
@@ -184,12 +186,14 @@ def backup(runtime_settings: None, monkeypatch: pytest.MonkeyPatch) -> dict[str,
         "AGENTS.md": "# 新的说明\n",
         "docs/guide.md": "新的指南\n",
         "docs/keys.md": f"密钥 {rules_backup.REDACTED}\n",
+        "docs/same.md": "上次备份的\n",
         "docs/sub/more.md": "新加的\n",
     }
 
-    async def stored(repo: str, token: str, bot_key: str) -> Stored:
+    async def stored(repo: str, token: str, bot_key: str, since: datetime | None = None) -> Stored:
         assert (repo, token) == ("company/rules", "synthetic")
-        return Stored(dict(files), CHANGED if files else None)
+        later = set(files) - {"docs/same.md"} if since is not None and since < CHANGED else set()
+        return Stored(dict(files), frozenset(later))
 
     monkeypatch.setattr(rules_backup, "stored", stored)
     return files
@@ -210,6 +214,8 @@ async def test_an_old_copy_gets_the_rules_changed_since_the_employee_left(
     # 备份时抹掉过密钥的不盖已有的；备份里没有的不动。
     assert (folder / "docs/keys.md").read_text() == "真的密钥\n"
     assert (folder / "docs/gone.md").read_text() == "后来删掉的\n"
+    # 他离开之后没变过的也不盖：这里可能是还没来得及备份的改动。
+    assert (folder / "docs/same.md").read_text() == "离开前刚改的\n"
     # 再来一次：内容一样的不重写。
     assert sorted(nodes.written()) == ["AGENTS.md", "docs/guide.md", "docs/sub/more.md"]
     await nodes.rules(Place(live=False, left_at=LEFT))
@@ -226,7 +232,7 @@ async def test_a_backup_older_than_the_copy_only_fills_the_gaps(
     assert nodes.written() == ["docs/sub/more.md"]
     # 说不准什么时候离开的：以备份为准。
     await nodes.rules(Place(live=False, left_at=None))
-    assert sorted(nodes.written()) == ["AGENTS.md", "docs/guide.md"]
+    assert sorted(nodes.written()) == ["AGENTS.md", "docs/guide.md", "docs/same.md"]
 
 
 async def test_a_copy_that_is_a_repo_of_its_own_keeps_its_rules(
@@ -475,6 +481,11 @@ async def _queue(engine: AsyncEngine, start: int = 0) -> int:
 async def _fail_over(engine: AsyncEngine, session: AsyncSession) -> Task:
     """节点断满十分钟，排上切换作业并执行它。"""
     assert await _queue(engine) == 1
+    return await _work(engine, session)
+
+
+async def _work(engine: AsyncEngine, session: AsyncSession) -> Task:
+    """执行排着的那个切换作业。"""
     (task,) = await switch_tasks(session)
     task.status = "claimed"
     await session.commit()
@@ -536,7 +547,7 @@ async def test_the_task_goes_on_from_a_slimmed_copy(
     # 用上的那份不再是旧副本；留在原节点上的那份等管理员确认，不自己清理。
     (kept,) = await _copies(db_session)
     assert (kept.relay_server_id, kept.working_dir) == (nodes.old.id, str(nodes.source))
-    assert (kept.stage, kept.error_code) == ("found", stale_copies.LEFT_OFFLINE)
+    assert (kept.stage, kept.error_code) == ("found", stale_copies.UNCOPIED)
     # 换过来之后每个会话的第一轮都会说：文件没带过来，从已经推送的接着做。
     note = workspace_env.current_note(bot, datetime.now(UTC))
     assert note is not None and "git fetch" in (workspace_env.note_text(note) or "")
@@ -595,6 +606,95 @@ async def test_the_shared_directory_keeps_what_was_written_last(
     assert "deploy-memory" not in {name for name, _ in nodes.calls}
     # 还是同一份目录：原节点上没有留下什么，也没有要交代的。
     assert await _copies(db_session) == [] and nodes.bot.workspace_env_note is None
+
+
+async def _by_hand(
+    engine: AsyncEngine, session: AsyncSession, nodes: Nodes, directory: Path | None = None
+) -> None:
+    """node-1 断着，管理员没等平台，自己选「使用已有目录」、用平台存的记忆把他换到 node-2。"""
+    node = await session.get(RuntimeNode, nodes.old.runtime_node_id)
+    assert node is not None
+    nodes.bot.memory_snapshot_at = node.heartbeat_at = NOW - timedelta(minutes=2)
+    admin = User(login_name="ops-1", display_name="运维", role="platform_admin")
+    session.add(admin)
+    await session.flush()
+    payload = {
+        "origin": "admin",
+        "user_id": str(admin.id),
+        "target_relay_server_id": str(nodes.target.id),
+        "workspace_mode": "existing",
+        "allow_stored_memory": True,
+        "target_directory": str(directory) if directory else None,
+    }
+    await tasks.enqueue(
+        session,
+        tasks.NewTask(bot_id=nodes.bot.id, kind="relay_switch", user_id=admin.id, payload=payload),
+    )
+    await session.commit()
+    done = await _work(engine, session)
+    assert done.result["ok"] is True, done.result
+    await session.refresh(nodes.bot)
+    assert nodes.bot.relay_server_id == nodes.target.id
+
+
+async def test_moving_by_hand_keeps_what_is_newer_there_and_what_was_left(
+    db_engine: AsyncEngine, db_session: AsyncSession, nodes: Nodes
+) -> None:
+    memory, stale = (nodes.folder / ".coreman-memory" / n for n in ("MEMORY.md", "stale.md"))
+    memory.write_text("这边后来记的")
+    stale.write_text("很久以前的")
+    os.utime(stale, (LEFT.timestamp(), LEFT.timestamp()))
+    for name in ("MEMORY.md", "stale.md"):
+        db_session.add(_memory(nodes.bot, name, "平台存的", NOW - timedelta(days=1)))
+    await _by_hand(db_engine, db_session, nodes)
+    assert (memory.read_text(), stale.read_text()) == ("这边后来记的", "平台存的")
+    # 断着的那台上的文件同样没带过来：留着等人确认。
+    (kept,) = await _copies(db_session)
+    assert (kept.relay_server_id, kept.error_code) == (nodes.old.id, stale_copies.UNCOPIED)
+    note = workspace_env.current_note(nodes.bot, datetime.now(UTC))
+    assert note is not None and "git fetch" in (workspace_env.note_text(note) or "")
+
+
+async def test_moving_by_hand_to_the_same_directory_changes_nothing_in_it(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    nodes: Nodes,
+) -> None:
+    """node-1 断着探不了，以前探明过两边是同一份：不重装技能，也不拿平台存的记忆去换。"""
+    copy = await db_session.scalar(select(WorkspaceCopy))
+    assert copy is not None
+    copy.source, copy.stage, copy.left_at = "node", "found", None
+    copy.error_code = stale_copies.SHARED
+    db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", NOW - timedelta(hours=1)))
+    nodes.calls.clear()
+
+    async def needless(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("就是那份目录：技能不用重装")
+
+    monkeypatch.setattr(switch_relay, "reinstall_after_switch", needless)
+    await _by_hand(db_engine, db_session, nodes)
+    assert "deploy-memory" not in {name for name, _ in nodes.calls}
+    assert await _copies(db_session) == [] and nodes.bot.workspace_env_note is None
+
+
+async def test_moving_by_hand_to_another_directory_there_is_not_the_same_one(
+    db_engine: AsyncEngine, db_session: AsyncSession, nodes: Nodes
+) -> None:
+    """探明过是同一份的只有工作区里位置一样的那个目录；管理员指定了别的，照常部署记忆。"""
+    copy = await db_session.scalar(select(WorkspaceCopy))
+    assert copy is not None
+    copy.source, copy.stage, copy.left_at = "node", "found", None
+    copy.error_code = stale_copies.SHARED
+    db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", NOW - timedelta(hours=1)))
+    other = nodes.folder.with_name("another")
+    await nodes.run("workspace-init", working_dir=str(other), content="# 另一份说明\n")
+    await _by_hand(db_engine, db_session, nodes, other)
+    assert nodes.bot.working_dir == str(other)
+    assert (other / ".coreman-memory" / "MEMORY.md").read_text() == "一小时前的"
+    # 从共用盘上看到的那份就是他刚离开的，和登记在 node-1 上的一样留着等人确认。
+    assert {row.error_code for row in await _copies(db_session)} == {stale_copies.UNCOPIED}
+    assert nodes.bot.workspace_env_note is not None
 
 
 async def test_a_directory_that_turns_out_to_be_shared_is_left_alone(

@@ -21,6 +21,7 @@ from coreman.core.bots import (
     workspace_restore,
 )
 from coreman.core.bus import tasks
+from coreman.core.chat import background_runs
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     AuditLog,
@@ -391,10 +392,10 @@ async def test_the_directory_in_use_beats_a_full_copy_and_a_full_copy_beats_a_sl
     assert task.payload["target_relay_server_id"] == str(shared.id)
 
 
-async def test_what_was_left_when_that_node_went_down_will_do_when_this_one_does(
+async def test_what_was_left_uncopied_on_the_other_node_will_do_when_this_one_goes_down(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
-    """上次 node-2 断线时换走的，那里留着没人确认的一份；这回 node-1 断了：不复制文件，能回去。"""
+    """上次从 node-2 换走没带文件，那里留着没人确认的一份；这回 node-1 断了：不复制文件，能回去。"""
     s = await _scene(db_session, copy=False)
     await stale_copies.register(
         db_session,
@@ -402,7 +403,7 @@ async def test_what_was_left_when_that_node_went_down_will_do_when_this_one_does
         relay=s.spare,
         working_dir=s.bot.working_dir,
         now=datetime.now(UTC) - timedelta(days=1),
-        held=stale_copies.LEFT_OFFLINE,
+        held=stale_copies.UNCOPIED,
     )
     await db_session.commit()
     assert await _gone(db_engine) == 1
@@ -477,10 +478,35 @@ async def test_background_work_that_may_still_be_running_there_is_waited_for(
     lost = {"state": "lost", "ended_at": now} if closed else {}
     db_session.add(_background(s.bot, s.node.id, now + _minutes(6), **lost))
     await db_session.commit()
+    assert await background_runs.may_outlive(db_session, s.bot.id, s.node, now) is True
     watch = failover.Watch()
     # 时限过了还留十分钟给它收尾。
     assert await _look(db_engine, watch, 0, 4, 8, 11, 15) == [0, 0, 0, 0, 0]
     assert await _look(db_engine, watch, 17) == [1]
+
+
+async def test_background_work_the_last_heartbeat_still_listed_is_waited_for(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """那台更早断过一次线，平台那时按丢失收了尾；连上之后心跳还列着它，进程一直在，又断了。"""
+    s = await _scene(db_session)
+    now = datetime.now(UTC)
+    assert s.node.heartbeat_at is not None
+    run = _background(
+        s.bot,
+        s.node.id,
+        now + timedelta(hours=1),
+        state="lost",
+        ended_at=s.node.heartbeat_at - _minutes(30),
+    )
+    db_session.add(run)
+    s.node.live_sessions = [str(uuid.uuid4()), str(run.relay_session_id)]
+    await db_session.commit()
+    assert await _gone(db_engine) == 0
+    # 最后一次心跳里已经没有它了：断线之前就结束了。
+    s.node.live_sessions = [str(uuid.uuid4())]
+    await db_session.commit()
+    assert await _gone(db_engine) == 1
 
 
 async def test_background_work_that_is_over_does_not_hold_the_move(
@@ -580,7 +606,7 @@ async def test_the_job_uses_the_old_copy_and_what_the_platform_remembers(
     # 换走的那台上那份等管理员确认：那里可能有没推送的改动，不到期清理。
     (kept,) = await db_session.scalars(select(WorkspaceCopy))
     assert (kept.relay_server_id, kept.working_dir) == (s.relay.id, directory)
-    assert (kept.stage, kept.error_code) == ("found", stale_copies.LEFT_OFFLINE)
+    assert (kept.stage, kept.error_code) == ("found", stale_copies.UNCOPIED)
     assert kept.next_attempt_at is None and kept.left_at is not None
 
 
@@ -696,31 +722,36 @@ async def test_other_switches_do_not_hold_the_task(db_session: AsyncSession) -> 
 async def test_files_are_not_copied_over_what_was_left_on_the_node(
     db_session: AsyncSession,
 ) -> None:
-    """断线换走、原节点又恢复了：在管理员确认之前，不把文件复制回那台（和它共用盘的也一样）。"""
+    """断线换走、原节点又恢复了：在管理员确认之前，不把文件复制回那台。和它共用盘的也一样，两台
+    没有直接探明过、盘挂在别的路径上的都算。"""
     s = await _scene(db_session, copy=False, mates=1)
     now = datetime.now(UTC)
-    beside = await other_relay(db_session, "node-3")
-    assert beside.runtime_node_id is not None
+    beside, far = [await other_relay(db_session, name) for name in ("node-3", "node-4")]
+    assert beside.runtime_node_id is not None and far.runtime_node_id is not None
     await node_links.record(db_session, s.node.id, beside.runtime_node_id, True, now)
+    await node_links.record(db_session, beside.runtime_node_id, far.runtime_node_id, True, now)
+    elsewhere = await db_session.get(RuntimeNode, far.runtime_node_id)
+    assert elsewhere is not None
+    elsewhere.workspace_root = "/mnt/disk"
     await stale_copies.register(
         db_session,
         bot_id=s.bot.id,
         relay=s.relay,
         working_dir=s.bot.working_dir,
         now=now,
-        held=stale_copies.LEFT_OFFLINE,
+        held=stale_copies.UNCOPIED,
     )
     s.bot.relay_server_id, s.node.heartbeat_at = s.spare.id, now
     await db_session.commit()
     creator = await db_session.get(User, s.bot.created_by)
     assert creator is not None
-    there = {s.relay.id, beside.id}
+    there = {s.relay.id, beside.id, far.id}
 
     async def listed(**kw: Any) -> set[uuid.UUID | None]:
         plan = await auto_switch.plan_switch(db_session, s.bot, now, same_account=True, **kw)
         return {c.relay_id for c in plan} & there
 
-    async def check(target: RelayServer, mode: Any) -> str:
+    async def check(target: RelayServer, mode: Any, directory: str | None = None) -> str:
         return await switch_relay.validate_switch(
             db_session,
             bot=s.bot,
@@ -729,22 +760,34 @@ async def test_files_are_not_copied_over_what_was_left_on_the_node(
             actor=creator,
             member_ids=set(),
             workspace_mode=mode,
+            target_directory=directory,
         )
 
     # 只管他自己的：同事照样能去。
-    assert await stale_copies.left_behind(db_session, s.mates[0].id) == set()
+    assert await stale_copies.uncopied(db_session, s.mates[0]) == []
     # 平台自己换的不去那里；用那里现成目录的（又断了一次线）可以。
     assert await listed() == set() and await listed(copying=False) == there
-    for target in (s.relay, beside):
-        with pytest.raises(switch_relay.SwitchError) as refused:
-            await check(target, "copy")
-        assert refused.value.status == 409
-        assert refused.value.message == switch_relay.LEFT_BEHIND_MESSAGE
+    for target, root in ((s.relay, "/data/skills"), (beside, "/data/skills"), (far, "/mnt/disk")):
+        for directory in (None, f"{root}/{s.bot.bot_key}/inside"):
+            with pytest.raises(switch_relay.SwitchError) as refused:
+                await check(target, "copy", directory)
+            assert refused.value.status == 409
+            assert refused.value.message == switch_relay.LEFT_BEHIND_MESSAGE
         assert await check(target, "existing") == s.bot.model
-    # 人已经在那台上、只换模型的，不复制文件。
+        # 那台上的别的目录盖不到它；目录写得不对的照旧说是哪里不对。
+        assert await check(target, "copy", f"{root}/another") == s.bot.model
+        with pytest.raises(switch_relay.SwitchError) as refused:
+            await check(target, "copy", f"{root}/../{s.bot.bot_key}")
+        assert refused.value.status == 422 and "绝对路径" in refused.value.message
+    # 人已经在那份目录里、只换模型的，或换到看得到同一份目录的另一台的，盖不掉什么。
     s.bot.relay_server_id = s.relay.id
     assert await check(s.relay, "copy") == s.bot.model
-    s.bot.relay_server_id = s.spare.id
+    assert await check(beside, "copy") == s.bot.model
+    assert await listed() == {beside.id, far.id}
+    # 他在工作区外面的另一份目录里，只换模型：不动文件。
+    left, s.bot.working_dir = s.bot.working_dir, "/srv/adopted"
+    assert await check(s.relay, "copy") == s.bot.model
+    s.bot.relay_server_id, s.bot.working_dir = s.spare.id, left
     # 管理员看过、确认不要了：照常。
     copy = await db_session.scalar(select(WorkspaceCopy))
     assert copy is not None
@@ -770,8 +813,8 @@ async def test_what_kind_of_workspace_the_target_has(db_session: AsyncSession) -
     copy.stage, copy.attempts, copy.error_code = "slim", 2, "git_unreadable"
     assert await find() == workspace_restore.Place(live=False, left_at=copy.left_at, full=False)
     copy.attempts, copy.error_code = 0, None
-    # 上一次从那里换走时节点断着，留下的没有瘦过。
-    copy.stage, copy.error_code = "found", stale_copies.LEFT_OFFLINE
+    # 上一次从那里换走时没带文件，留下的没有瘦过。
+    copy.stage, copy.error_code = "found", stale_copies.UNCOPIED
     assert await find() == workspace_restore.Place(live=False, left_at=copy.left_at, full=True)
     copy.stage, copy.error_code = "slim", None
     # 管理员确认的、节点自己报上来的：离开的时间说不准。
@@ -799,27 +842,40 @@ async def test_what_kind_of_workspace_the_target_has(db_session: AsyncSession) -
     assert await find() is None
 
 
+@pytest.mark.parametrize("copied", [True, False])
 async def test_the_same_directory_seen_from_one_node_is_not_the_same_from_the_next(
-    db_session: AsyncSession,
+    db_session: AsyncSession, copied: bool
 ) -> None:
-    """节点报上来的「就是他正在用的那一份」只对他当时在的那台作数：换走之后要重新探。"""
+    """节点报上来的「就是他正在用的那一份」只对他当时在的那台作数：换走之后要重新探。没带走文件的，
+    那条说的就是留下的那份，一起等人确认。"""
     s = await _scene(db_session, mates=1)
-    third = await other_relay(db_session, "node-3")
+    third, fourth = [await other_relay(db_session, name) for name in ("node-3", "node-4")]
     now = datetime.now(UTC)
-    seen = {"source": "node", "stage": "found", "error_code": stale_copies.SHARED}
-    mine = await _left(db_session, s.bot, third, next_attempt_at=now, **seen)
-    theirs = await _left(db_session, s.mates[0], third, next_attempt_at=now, **seen)
+    seen = {"source": "node", "stage": "found", "left_at": None, "next_attempt_at": now}
+    shared = {**seen, "error_code": stale_copies.SHARED}
+    mine = await _left(db_session, s.bot, third, **shared)
+    stray = await _left(db_session, s.bot, fourth, working_dir="/data/skills/stray", **seen)
+    theirs = await _left(db_session, s.mates[0], third, **shared)
     found = await workspace_restore.find(db_session, s.bot, third)
     assert found is not None and found.live
-    await stale_copies.arrived(
-        db_session, bot_id=s.bot.id, relay=s.spare, working_dir=s.bot.working_dir
-    )
-    s.bot.relay_server_id = s.spare.id
+    s.bot.relay_server_id, left = s.spare.id, s.bot.working_dir
+    await stale_copies.moved(db_session, s.bot, s.relay, left, copied=copied, now=now)
     await db_session.commit()
-    for row in (mine, theirs):
+    for row in (mine, stray, theirs):
         await db_session.refresh(row)
-    assert (mine.error_code, mine.next_attempt_at) == (None, None)
-    assert await workspace_restore.find(db_session, s.bot, third) is None
+    place = await workspace_restore.find(db_session, s.bot, third)
+    if copied:
+        assert (mine.source, mine.error_code, mine.next_attempt_at) == ("node", None, None)
+        assert place is None
+    else:
+        assert (mine.source, mine.error_code) == ("switch", stale_copies.UNCOPIED)
+        assert (mine.left_at, mine.next_attempt_at) == (now, None)
+        assert place == workspace_restore.Place(live=False, left_at=now, full=True)
+        third_node = third.runtime_node_id
+        spots = await stale_copies.uncopied(db_session, s.bot)
+        assert stale_copies.covering(spots, third_node, left) == {mine.id}
+    # 探明过不是同一份的，换了地方也要重新探；同事的不动。
+    assert (stray.source, stray.error_code, stray.next_attempt_at) == ("node", None, None)
     assert (theirs.error_code, theirs.next_attempt_at) == (stale_copies.SHARED, now)
 
 

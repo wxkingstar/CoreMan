@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import httpx
@@ -103,11 +103,11 @@ class FakeGitHub:
         self.tree, self.empty = tree, empty
         self.commits: list[dict[str, Any]] = []
         self.trees: list[dict[str, Any]] = []
-        # 读回备份时能取到的文件内容（sha → 文本），和问过谁的改动记录。
+        # 读回备份时能取到的文件内容（sha → 文本）。
         self.texts: dict[str, str] = {}
-        self.history: list[str] = []
-        # 各路径最后一次改动是哪天。
-        self.changed: dict[str, str] = {}
+        # 更早的备份：提交时间 → 那时的目录。
+        self.earlier: dict[datetime, dict[str, str]] = {}
+        self.until: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer secret-token"
@@ -120,8 +120,10 @@ class FakeGitHub:
             return httpx.Response(200, json={"object": {"sha": "c0"}})
         if path == "/git/commits/c0":
             return httpx.Response(200, json={"tree": {"sha": "t0"}})
-        if path == "/git/trees/t0":
-            tree = [{"path": p, "type": "blob", "sha": s} for p, s in self.tree.items()]
+        if request.method == "GET" and path.startswith("/git/trees/"):
+            sha = path.removeprefix("/git/trees/")
+            held = {"t0": self.tree} | {f"t-{at:%d}": tree for at, tree in self.earlier.items()}
+            tree = [{"path": p, "type": "blob", "sha": s} for p, s in held[sha].items()]
             return httpx.Response(200, json={"tree": tree, "truncated": False})
         if path.startswith("/git/blobs/"):
             text = self.texts[path.removeprefix("/git/blobs/")]
@@ -129,10 +131,11 @@ class FakeGitHub:
             return httpx.Response(200, json={"content": base64.encodebytes(text.encode()).decode()})
         if path == "/commits":
             assert request.url.params["per_page"] == "1"
-            asked = request.url.params["path"]
-            self.history.append(asked)
-            commit = {"committer": {"date": f"{self.changed[asked]}T03:00:00Z"}}
-            return httpx.Response(200, json=[{"commit": commit}])
+            self.until.append(request.url.params["until"])
+            asked = datetime.fromisoformat(self.until[-1])
+            found = max((at for at in self.earlier if at <= asked), default=None)
+            commits = [] if found is None else [{"commit": {"tree": {"sha": f"t-{found:%d}"}}}]
+            return httpx.Response(200, json=commits)
         if request.method == "POST" and path == "/git/trees":
             self.trees.append(json.loads(request.content))
             return httpx.Response(201, json={"sha": "t1"})
@@ -344,21 +347,58 @@ async def test_stored_reads_one_employee_back() -> None:
         }
     )
     github.texts = {"s1": rules, "s2": doc}
-    # 架构现状天天在变，不算：规则自己最后一次变是文档改的那天。
-    github.changed = {
-        "bots/alpha": "2026-11-20",
-        "bots/alpha/AGENTS.md": "2026-10-01",
-        "bots/alpha/docs": "2026-11-09",
-    }
     async with github.client() as http:
         found = await rules_backup.stored("acme/rules", "secret-token", "alpha", http=http)
         assert found.files == {"AGENTS.md": rules, "docs/sub/refunds.md": doc}
-        assert found.changed_at == datetime(2026, 11, 9, 3, tzinfo=UTC)
-        assert sorted(github.history) == ["bots/alpha/AGENTS.md", "bots/alpha/docs"]
+        assert found.changed == frozenset() and github.until == []
         # 从没备份过的员工。
-        found = await rules_backup.stored("acme/rules", "secret-token", "beta", http=http)
-        assert found == rules_backup.Stored({}, None)
-        assert len(github.history) == 2
+        found = await rules_backup.stored("acme/rules", "secret-token", "beta", NOW, http=http)
+        assert found == rules_backup.Stored({}) and github.until == []
+
+
+async def test_stored_tells_which_files_changed_since() -> None:
+    """与他离开那时的备份逐个比：后来改过、新加的才算；架构现状天天在变，不算。"""
+    prefix = "bots/alpha"
+    github = FakeGitHub(
+        {
+            f"{prefix}/AGENTS.md": "s1",
+            f"{prefix}/docs/refunds.md": "s2",
+            f"{prefix}/docs/new.md": "s3",
+            f"{prefix}/{rules_backup.ARCH_DOC}": "s9",
+        }
+    )
+    github.texts = {"s1": "# 甲", "s2": "退款", "s3": "新的"}
+    before = {f"{prefix}/AGENTS.md": "s1", f"{prefix}/docs/refunds.md": "old"}
+    github.earlier = {
+        NOW - timedelta(days=5): {**before, f"{prefix}/AGENTS.md": "older"},
+        NOW - timedelta(days=2): {**before, f"{prefix}/{rules_backup.ARCH_DOC}": "s8"},
+        NOW - timedelta(days=1): dict(github.tree),
+    }
+    eastern = timezone(timedelta(hours=-5))
+    async with github.client() as http:
+
+        async def changed(at: datetime) -> list[str]:
+            found = await rules_backup.stored("acme/rules", "secret-token", "alpha", at, http=http)
+            assert set(found.files) == {"AGENTS.md", "docs/refunds.md", "docs/new.md"}
+            return sorted(found.changed)
+
+        since = NOW - timedelta(days=1, hours=6)
+        assert await changed(since) == ["docs/new.md", "docs/refunds.md"]
+        # 同一个时刻，别的时区写法一样。
+        assert await changed(since.astimezone(eastern)) == ["docs/new.md", "docs/refunds.md"]
+        assert github.until == ["2026-11-08T21:00:00Z"] * 2
+        assert await changed(NOW) == []
+        assert await changed(NOW - timedelta(days=4)) == [
+            "AGENTS.md",
+            "docs/new.md",
+            "docs/refunds.md",
+        ]
+        # 那时还没有备份过：都是后来的。
+        assert await changed(NOW - timedelta(days=9)) == [
+            "AGENTS.md",
+            "docs/new.md",
+            "docs/refunds.md",
+        ]
 
 
 async def test_assistants_are_never_read_or_published(db_engine: AsyncEngine, agent) -> None:

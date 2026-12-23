@@ -82,8 +82,8 @@ async def find(session: AsyncSession, bot: Bot, target: RelayServer) -> Place | 
     return Place(
         live=live,
         left_at=row.left_at if row.source == "switch" else None,
-        # 断线时留下的没有瘦过。
-        full=row.stage == "full" or row.error_code == stale_copies.LEFT_OFFLINE,
+        # 没带走文件的还没人确认过，没有瘦过。
+        full=row.stage == "full" or row.error_code == stale_copies.UNCOPIED,
     )
 
 
@@ -92,21 +92,23 @@ async def bring_rules(
 ) -> None:
     """把备份里的工作说明与 docs/ 放进目标上的旧目录 `directory`。
 
-    备份在他离开这份目录之后又变过的：已有的也换成备份里的；否则只补缺的。说不准什么时候离开的，
-    以备份为准，除非旧目录自己就是带远端的仓库：那时起规则随那个仓库走，不再备份，备份里的更旧。
-    备份时替换过疑似密钥的文件不盖掉已有的，只在缺的时候写。工作说明哪儿都没有、或写不进去时抛错，
-    这次不换过去；个别文档写不进去只记日志。他正在用的那一份不动。
+    他离开之后在备份里变过的那几个文件，已有的也换成备份里的；没变过的只补缺的，这里可能有还没
+    备份就离开了的改动。说不准什么时候离开的都以备份为准，除非旧目录自己就是带远端的仓库：那时起
+    规则随那个仓库走，不再备份，备份里的更旧。备份时替换过疑似密钥的文件不盖掉已有的，只在缺的时候
+    写。工作说明哪儿都没有、或写不进去时抛错，这次不换过去；个别文档写不进去只记日志。他正在用的
+    那一份不动。
     """
     if place.live:
         return
     settings = get_settings()
-    backup = rules_backup.Stored({}, None)
+    backup = rules_backup.Stored({})
     if settings.rules_backup_repo and settings.rules_backup_token is not None:
         try:
             backup = await rules_backup.stored(
                 settings.rules_backup_repo,
                 settings.rules_backup_token.get_secret_value(),
                 bot.bot_key,
+                place.left_at,
             )
         except rules_backup.BackupError as exc:
             raise ApiError(502, 502, f"取不到规则文档的备份：{exc}") from exc
@@ -122,12 +124,9 @@ async def bring_rules(
             return True
         return bool(status.get("initialized") and status.get("remote"))
 
-    if backup.changed_at is None:
-        newer = False
-    elif place.left_at is not None:
-        newer = backup.changed_at > place.left_at
-    else:
-        newer = not await own_repo()
+    newer = backup.changed
+    if place.left_at is None and backup.files and not await own_repo():
+        newer = frozenset(backup.files)
 
     async def hash_of(path: str) -> str | None:
         """文件现在的哈希；不存在返回 None。"""
@@ -139,9 +138,11 @@ async def bring_rules(
                 raise
             return None
 
-    async def put(path: str, text: str, have: str | None) -> None:
+    async def put(path: str, saved: str, have: str | None) -> None:
+        """把备份里的 `saved` 写到 `path`。"""
+        text = backup.files[saved]
         if have is not None and (
-            not newer
+            saved not in newer
             or rules_backup.REDACTED in text
             or have == hashlib.sha256(text.encode()).hexdigest()
         ):
@@ -155,16 +156,16 @@ async def bring_rules(
     name = next((n for n, digest in here.items() if digest is not None), None)
     told = next((n for n in rules_backup.RULE_FILES if n in backup.files), None)
     if told is not None:
-        await put(name or told, backup.files[told], here[name or told])
+        await put(name or told, told, here[name or told])
     elif name is None:
         raise ApiError(409, 409, "目标目录里没有工作说明，备份里也没有，不能直接接着做")
 
     slots = asyncio.Semaphore(DOCS_PARALLEL)
 
-    async def bring(path: str, text: str) -> bool:
+    async def bring(path: str) -> bool:
         async with slots:
             try:
-                await put(path, text, await hash_of(path))
+                await put(path, path, await hash_of(path))
             except AgentError as exc:
                 if exc.code not in (REFUSED, CONFLICT):
                     raise
@@ -176,16 +177,16 @@ async def bring_rules(
                 return False
             return True
 
-    docs = sorted(item for item in backup.files.items() if item[0] not in rules_backup.RULE_FILES)
+    docs = sorted(path for path in backup.files if path not in rules_backup.RULE_FILES)
     # 出错时也等同时在写的几个都收了尾再报：不留下还在往这份目录里写的。
-    results = await asyncio.gather(*(bring(*item) for item in docs), return_exceptions=True)
+    results = await asyncio.gather(*(bring(path) for path in docs), return_exceptions=True)
     for result in results:
         if isinstance(result, BaseException):
             raise result
     log.info(
         "workspace_rules_restored",
         bot_id=str(bot.id),
-        replaced=newer,
+        newer=len(newer),
         docs=results.count(True),
         skipped=results.count(False),
     )

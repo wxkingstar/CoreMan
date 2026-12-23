@@ -26,7 +26,7 @@ import base64
 import hashlib
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Any
 
@@ -303,29 +303,39 @@ def index(keys: set[str], names: dict[str, str]) -> str:
 
 @dataclass(frozen=True)
 class Stored:
-    """备份仓库里一位员工的规则文档：路径（相对工作目录）→ 文本，以及它们最后一次改动进仓库的
-    时间（架构现状在同一个目录里、更新得勤，不算）。"""
+    """备份仓库里一位员工的规则文档（不含架构现状）：路径（相对工作目录）→ 文本，以及其中在问的
+    那个时间之后改过、新加的。"""
 
     files: dict[str, str]
-    changed_at: datetime | None
+    changed: frozenset[str] = frozenset()
 
 
 async def stored(
-    repo: str, token: str, bot_key: str, *, http: httpx.AsyncClient | None = None
+    repo: str,
+    token: str,
+    bot_key: str,
+    since: datetime | None = None,
+    *,
+    http: httpx.AsyncClient | None = None,
 ) -> Stored:
-    """读回这位员工最近一次备份的工作说明与 docs/（不含架构现状）；没有备份时 `files` 为空。"""
+    """读回这位员工最近一次备份的工作说明与 docs/（不含架构现状）；没有备份时 `files` 为空。
+    给了 `since` 就与那时的备份比，看哪些后来变过。"""
     client = http or httpx.AsyncClient()
     try:
         github = GitHub(repo, token, client)
-        _, _, tree = await github.head()
         prefix = f"{ROOT}/{bot_key}/"
-        shas = {
-            path.removeprefix(prefix): sha
-            for path, sha in (await github.blobs(tree)).items()
-            if path.startswith(prefix) and path != prefix + ARCH_DOC
-        }
+
+        async def listed(tree: str) -> dict[str, str]:
+            return {
+                path.removeprefix(prefix): sha
+                for path, sha in (await github.blobs(tree)).items()
+                if path.startswith(prefix) and path != prefix + ARCH_DOC
+            }
+
+        _, _, tree = await github.head()
+        shas = await listed(tree)
         if not shas:
-            return Stored({}, None)
+            return Stored({})
         slots = asyncio.Semaphore(READ_PARALLEL)
 
         async def read(path: str, sha: str) -> tuple[str, str]:
@@ -334,15 +344,13 @@ async def stored(
             return path, base64.b64decode(blob["content"]).decode()
 
         files = dict(await asyncio.gather(*(read(*item) for item in sorted(shas.items()))))
-
-        async def changed(name: str) -> datetime:
-            commits = await github.request(
-                "GET", "/commits", params={"path": prefix + name, "per_page": 1}
-            )
-            return datetime.fromisoformat(commits[0]["commit"]["committer"]["date"])
-
-        tops = sorted({path.partition("/")[0] for path in files})
-        return Stored(files, max(await asyncio.gather(*(changed(name) for name in tops))))
+        if since is None:
+            return Stored(files)
+        until = f"{since.astimezone(UTC):%Y-%m-%dT%H:%M:%SZ}"
+        then = await github.request("GET", "/commits", params={"until": until, "per_page": 1})
+        # 那时还没有备份过：都是后来的。
+        before = await listed(then[0]["commit"]["tree"]["sha"]) if then else {}
+        return Stored(files, frozenset(p for p, sha in shas.items() if before.get(p) != sha))
     finally:
         if http is None:
             await client.aclose()

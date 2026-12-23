@@ -30,6 +30,7 @@ from coreman.core.bots.relay_policy import (
     member_can_use,
     relay_visible,
 )
+from coreman.core.bots.workspace_transfer import planned_path
 from coreman.core.chat.rate_limit import _UNHEALTHY, allowed_providers
 from coreman.core.db.models import AutoSwitchEvent, Bot, RelayServer, RuntimeNode, User
 from coreman.core.relay import accounts, node_links
@@ -241,8 +242,8 @@ async def plan_switch(
     都不去。`exhausted=True` 时账号已用完的也列出来（排在各层最后，带预计恢复时间），用来算
     「都没余量时等到什么时候」。`same_account=True`（迁出节点时）别的实例上与当前账号相同的
     也列出来：那时换机不是因为账号用完，另一台机器上的同一个账号照样能用。
-    `copying=False`：这次换过去不复制文件（节点断线时用目标上现成的目录）。要复制的不去断线时
-    换走、原目录还没人确认过的那台节点（见 stale_copies.left_behind）。
+    `copying=False`：这次换过去不复制文件（节点断线时用目标上现成的目录）。要复制的不去会盖掉他
+    没带走的目录的地方（见 stale_copies.uncopied）。
     """
     if not plannable(bot):
         return []
@@ -310,7 +311,7 @@ async def plan_switch(
     )
     nodes = await load_nodes(session, relays)
     shared = await node_links.shared_with(session, current.runtime_node_id)
-    left_behind = await stale_copies.left_behind(session, bot.id) if copying else set()
+    left = await stale_copies.uncopied(session, bot) if copying else []
     catalog = await load_catalog(session)
     bound: dict[uuid.UUID, int] = {
         relay_id: count
@@ -331,8 +332,9 @@ async def plan_switch(
             or not usable(node)
             or backend_unavailable_reason(relay, node) is not None
             or relay.health_status in _UNHEALTHY
-            or node.id in left_behind
         ):
+            continue
+        if left and stale_copies.covering(left, node.id, await planned_path(session, bot, relay)):
             continue
         if actor is None:
             # 无人值守：创建人按普通成员算，管理者身份不带来额外的去处。

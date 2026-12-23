@@ -24,7 +24,7 @@ from collections.abc import Iterable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import func, or_, select, text, update
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import tasks
@@ -513,18 +513,23 @@ async def may_outlive(
     session: AsyncSession, bot_id: uuid.UUID, node: RuntimeNode, now: datetime
 ) -> bool:
     """节点断着，这位员工的后台阶段是不是可能还在上面跑：和平台断了线驱动也照跑，到时限才自己
-    关；平台这边早就按丢失收了尾。断线之前就收了尾的不算。"""
-    stmt = select(BackgroundRun.id).where(
-        BackgroundRun.bot_id == bot_id,
-        BackgroundRun.node_id == node.id,
-        BackgroundRun.state != "finished",
-        BackgroundRun.deadline > now - timedelta(seconds=EXPIRE_GRACE_SECONDS),
-    )
-    if node.heartbeat_at is not None:
-        stmt = stmt.where(
-            or_(BackgroundRun.ended_at.is_(None), BackgroundRun.ended_at > node.heartbeat_at)
+    关；平台这边早就按丢失收了尾。断线之前就收了尾的不算，除非节点断线前最后一次心跳还列着它
+    （更早断过一次线，那时收的尾，进程一直在）。"""
+    runs = await session.execute(
+        select(BackgroundRun.relay_session_id, BackgroundRun.ended_at).where(
+            BackgroundRun.bot_id == bot_id,
+            BackgroundRun.node_id == node.id,
+            BackgroundRun.state != "finished",
+            BackgroundRun.deadline > now - timedelta(seconds=EXPIRE_GRACE_SECONDS),
         )
-    return await session.scalar(stmt.limit(1)) is not None
+    )
+    return any(
+        ended_at is None
+        or node.heartbeat_at is None
+        or ended_at > node.heartbeat_at
+        or str(relay_session_id) in (node.live_sessions or ())
+        for relay_session_id, ended_at in runs
+    )
 
 
 def hold_until(run: BackgroundRun) -> datetime:
