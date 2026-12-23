@@ -24,7 +24,7 @@ from sqlalchemy.sql import Executable
 
 from coreman.core.api_tasks import uploads as api_task_uploads
 from coreman.core.api_tasks.service import SILENT_KEY as API_SILENT_KEY
-from coreman.core.assistants import access_log, platform_turns, sealed
+from coreman.core.assistants import access_log, sealed
 from coreman.core.assistants.kinds import BOT_HELP_KIND, SILENT_KINDS
 from coreman.core.bots import evacuate
 from coreman.core.bots.auto_switch import DISPATCHER_ORIGIN, EVACUATE_ORIGIN
@@ -33,7 +33,6 @@ from coreman.core.bus import leases, outbox, streams, tasks
 from coreman.core.bus.notify import notify
 from coreman.core.bus.tasks import ACTIVE
 from coreman.core.chat import chat_logs, interactions, liveness
-from coreman.core.chat.card_replies import is_click
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
 from coreman.core.config import get_settings
 from coreman.core.db.models import (
@@ -433,10 +432,11 @@ def _lost_entry(
         error_code=LOST_ERROR_CODE,
         error_message=LOST_ERROR_MESSAGE,
         latency_ms=int((now - request_at).total_seconds() * 1000),
-        # 平台自己发起的一轮（没有入站事件）不是这个人发来的私聊消息，不算触达；子任务的
-        # 会话键更不是一个能推送的会话。与 worker 写记录时的口径一致（`records.log_entry`）。
         private=dispatched,
-        reach=not is_click(message) and not platform_turns.is_platform(task) and not dispatched,
+        # 一律不算触达：带着 user_id 的任务都是平台建的（任务平台开工、API、各种续接），不是这个
+        # 人刚发来的私聊消息；载荷里也多半没有那条消息，会话号是拿会话键兜底的，可能只是占位
+        # （`work:<任务编号>`），不是一个能推送的会话。
+        reach=False,
     )
 
 

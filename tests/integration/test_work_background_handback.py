@@ -17,10 +17,12 @@ from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import (
     BackgroundRun,
     Bot,
+    ChatLog,
     OutboxItem,
     RelayServer,
     Task,
     User,
+    UserReached,
     WorkTask,
     WorkTaskEvent,
     WorkTaskRun,
@@ -38,8 +40,10 @@ from tests.integration.test_background_runs import (
     bg_task,
     claim_task,
     feishu_bot,
+    feishu_task,
     main_turn_with_background,
     outbox_items,
+    plain_turn,
     run_chat,
     runtime,
     system_task,
@@ -195,6 +199,43 @@ async def test_silent_subtask_turn_hands_its_background_result_back_to_the_lead(
         select(Task).where(Task.session_key == work_session_key(root.code), Task.status == "queued")
     )
     assert resumed is not None and resumed.payload["work_trigger"] == "resume"
+
+
+async def test_silent_background_phase_is_not_taken_for_the_owners_private_chat(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    """不出声的一轮会话号是占位的 `work:<任务编号>`：后台收尾补的对话记录不能把它记成本人的
+    私聊，否则之后发给他的私聊通知都投到这个不存在的会话，他真来私聊也纠正不了。"""
+    bot, _ = await feishu_bot(db_session)
+    owner = await _owner(db_session)
+    _, child = await _subtask(db_session, bot)
+    turn = await _start_turn(db_session, child)
+    await run_chat(db_engine, turn, LiveRelay(chats=[main_turn_with_background()]))
+    run = (await db_session.execute(select(BackgroundRun))).scalar_one()
+    await _watch(
+        db_engine,
+        db_session,
+        bot,
+        run,
+        [
+            _text(f"{child.code} 完成：回归全部通过"),
+            runtime({"turn_end": {"merged": False}}),
+            runtime(
+                {"background_end": {"state": "finished", "tasks": [bg_task("b", "completed")]}}
+            ),
+            DONE,
+        ],
+    )
+    tail = await db_session.scalar(select(ChatLog).order_by(ChatLog.id.desc()).limit(1))
+    assert tail is not None and tail.message_content == "（后台任务）"
+    assert (tail.user_id, tail.chat_id) == (owner.id, work_session_key(child.code))
+    assert (await db_session.scalars(select(UserReached))).all() == []
+
+    # 他真来私聊：记下的是真实会话。
+    message = await feishu_task(db_session, bot, "在吗", chat_id="oc_dm")
+    await run_chat(db_engine, message, LiveRelay(chats=[plain_turn()]))
+    reached = await db_session.get(UserReached, (bot.id, owner.id))
+    assert reached is not None and reached.platform_chat_id == "oc_dm"
 
 
 async def test_silent_subtask_that_runs_out_of_time_is_handed_back_as_unfinished(
@@ -361,8 +402,6 @@ async def test_task_turn_in_the_principals_chat_still_reports_and_hands_back(
     db_engine: AsyncEngine, db_session: AsyncSession
 ) -> None:
     """出声的任务轮次：续出的回合照常回复在原消息下，结论同样等收尾时交回任务。"""
-    from coreman.core.db.models import UserReached
-
     bot, _ = await feishu_bot(db_session)
     owner = await _owner(db_session)
     db_session.add(UserReached(bot_id=bot.id, user_id=owner.id, platform_chat_id="oc_dm"))
