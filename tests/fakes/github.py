@@ -20,6 +20,8 @@ RUN_URL = "https://github.com/o/r/actions/runs"
 class GitHub:
     def __init__(self, **tokens: str) -> None:
         self.tokens = tokens or {"tok-bob": "bob-gh"}
+        # 只能读的令牌：写操作一律 403。
+        self.readonly: set[str] = set()
         self.writes: list[tuple[str, str, Any]] = []
         self.used: list[str] = []
         self.pr: dict[str, Any] = {
@@ -32,8 +34,11 @@ class GitHub:
             "mergeable": True,
             "mergeable_state": "clean",
         }
-        # 提交 → 检查；主干上推送触发的运行（新的在前）。
+        # 同一个仓库里别的、还开着的 PR。
+        self.open_prs: set[int] = set()
+        # 提交 → 检查、外部 CI 报的提交状态；主干上推送触发的运行（新的在前）。
         self.checks: dict[str, list[dict[str, Any]]] = {}
+        self.statuses: dict[str, list[dict[str, Any]]] = {}
         self.pushes: list[dict[str, Any]] = []
         self.workflows = {"promote.yml", "prod.yml"}
         self.runs: dict[int, dict[str, Any]] = {}
@@ -70,7 +75,11 @@ class GitHub:
                     "environment": "prod" if run["workflow"] == "prod.yml" else "sand",
                     "sha": sha,
                     "creator": {"login": "github-actions[bot]"},
-                    "payload": {"run_id": run_id, "run_attempt": 1, "tag": tag},
+                    "payload": {
+                        "run_id": run_id,
+                        "run_attempt": run["run_attempt"],
+                        "tag": tag,
+                    },
                 },
             )
 
@@ -83,12 +92,21 @@ class GitHub:
         ]
         self.annotations[run_id * 10] = list(annotations)
 
-    def start(self, workflow: str) -> dict[str, Any]:
+    def rerun(self, run_id: int) -> None:
+        """有人在页面上点了重跑：还是同一个编号，次数加一。"""
+        run = self.runs[run_id]
+        run.update(status="in_progress", conclusion=None, run_attempt=run["run_attempt"] + 1)
+
+    def start(
+        self, workflow: str, *, actor: str = "bob-gh", event: str = "workflow_dispatch"
+    ) -> dict[str, Any]:
         run_id = 41 + len(self.runs) + 1
         self.runs[run_id] = {
             "id": run_id,
             "workflow": workflow,
             "workflow_id": workflow,
+            "actor": {"login": actor},
+            "event": event,
             "status": "in_progress",
             "conclusion": None,
             "run_attempt": 1,
@@ -106,6 +124,8 @@ class GitHub:
         self.used.append(token)
         path, body = request.url.path, json.loads(request.content) if request.content else None
         if request.method != "GET":
+            if token in self.readonly:
+                return httpx.Response(403, json={"message": "Resource not accessible"})
             self.writes.append((request.method, path, body))
         found = self._answer(request, path, self.tokens[token])
         if found is None:
@@ -121,6 +141,8 @@ class GitHub:
             return 200, {"default_branch": "main"}
         if rest == "pulls/7":
             return 200, self.pr
+        if (match := re.fullmatch(r"pulls/(\d+)", rest)) and int(match[1]) in self.open_prs:
+            return 200, {**self.pr, "state": "open", "merged": False}
         if rest == "pulls/7/merge":
             return self._merge()
         if rest == "pulls/7/update-branch":
@@ -129,6 +151,8 @@ class GitHub:
             return 200, {"commit": {"sha": "0" * 40}}
         if match := re.fullmatch(r"commits/(\w+)/check-runs", rest):
             return 200, {"check_runs": self.checks.get(match[1], [])}
+        if match := re.fullmatch(r"commits/(\w+)/status", rest):
+            return 200, {"statuses": self.statuses.get(match[1], [])}
         if match := re.fullmatch(r"compare/(.+)\.\.\.(.+)", rest):
             return 200, {"status": "behind" if match[2] in self.older else "ahead", "files": []}
         if rest == "deployments":
@@ -139,7 +163,8 @@ class GitHub:
         if match := re.fullmatch(r"check-runs/(\d+)/annotations", rest):
             notes = self.annotations.get(int(match[1]), [])
             return 200, [{"annotation_level": "failure", "message": note} for note in notes]
-        return self._actions(rest) if rest.startswith("actions/") else None
+        params = dict(request.url.params)
+        return self._actions(rest, login, params) if rest.startswith("actions/") else None
 
     def _merge(self) -> tuple[int, Any]:
         if self.merge_reply is not None:
@@ -147,16 +172,23 @@ class GitHub:
         self.pr.update(state="closed", merged=True, merge_commit_sha=MERGED)
         return 200, {"merged": True, "sha": MERGED, "message": "merged"}
 
-    def _actions(self, rest: str) -> tuple[int, Any] | None:
+    def _actions(self, rest: str, login: str, params: dict[str, str]) -> tuple[int, Any] | None:
         if rest == "actions/runs":
             return 200, {"workflow_runs": self.pushes}
         if match := re.fullmatch(r"actions/workflows/([\w.-]+)/runs", rest):
             if match[1] not in self.workflows:
                 return None
-            runs = [r for r in self.runs.values() if r["workflow"] == match[1]]
-            return 200, {"workflow_runs": sorted(runs, key=lambda r: -r["id"])}
+            runs = [
+                r
+                for r in self.runs.values()
+                if r["workflow"] == match[1]
+                and params.get("event") in (None, r["event"])
+                and params.get("actor") in (None, r["actor"]["login"])
+            ]
+            runs.sort(key=lambda r: -r["id"])
+            return 200, {"workflow_runs": runs[: int(params.get("per_page") or 30)]}
         if match := re.fullmatch(r"actions/workflows/([\w.-]+)/dispatches", rest):
-            run = self.start(match[1])
+            run = self.start(match[1], actor=login)
             if self.lose_reply:
                 self.lose_reply = False
                 raise httpx.ReadTimeout("lost")

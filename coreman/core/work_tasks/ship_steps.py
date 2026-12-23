@@ -37,12 +37,14 @@ SOFT_WAIT = timedelta(minutes=30)
 # 等这么久还是这样才算数。
 SETTLE = timedelta(minutes=1)
 UPDATES_MAX = 5
+# 同步主干是 GitHub 接下后再做的：这么久 PR 还没有新提交才再试一次。
+UPDATE_WAIT = timedelta(minutes=2)
 MERGE_TRIES = 10
 BUILD_START = timedelta(minutes=2)
 BUILD_WAIT = timedelta(minutes=90)
 RUN_WAIT = timedelta(hours=3)
 # 触发发布时断了网：这么久还看不到新的运行就再触发一次；GitHub 说接下了的多等一会儿。
-LOST_WAIT = timedelta(seconds=60)
+LOST_WAIT = timedelta(minutes=3)
 ACCEPTED_WAIT = timedelta(minutes=2)
 SENDS_MAX = 5
 INFRA_MINUTES = (1, 5, 15)
@@ -130,6 +132,19 @@ async def contains(gh: Person, repo: str, base: str, head: str) -> bool | None:
     return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
 
 
+async def is_open(gh: Person, pr_url: str) -> bool:
+    """这个 PR 还开着没合并；读不到当作不是。"""
+    match = merge_review.PR_URL.match(pr_url)
+    if match is None:
+        return False
+    owner, name, number = match.groups()
+    try:
+        pr = await gh.get(f"/repos/{owner}/{name}/pulls/{number}")
+    except Refused:
+        return False
+    return isinstance(pr, dict) and pr.get("state") == "open"
+
+
 # ---- 合并 ----------------------------------------------------------------------------------
 
 
@@ -143,7 +158,8 @@ class Check:
 
 
 async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
-    """这个提交上的检查；令牌没有 Checks 权限时退回看 Actions 运行，都读不到返回 None。"""
+    """这个提交上的检查，加上外部 CI 报的提交状态；令牌没有 Checks 权限时退回看 Actions 运行，
+    都读不到返回 None。"""
     try:
         data = await gh.get(f"{repo}/commits/{sha}/check-runs?per_page=100")
         rows = (data or {}).get("check_runs") or []
@@ -153,7 +169,7 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
         except Refused:
             return None
         rows = (data or {}).get("workflow_runs") or []
-    return [
+    found = [
         Check(
             name=str(row.get("name") or "check"),
             done=row.get("status") == "completed",
@@ -162,6 +178,20 @@ async def _checks(gh: Person, repo: str, sha: str) -> list[Check] | None:
             url=str(row.get("html_url") or ""),
         )
         for row in rows
+    ]
+    try:
+        data = await gh.get(f"{repo}/commits/{sha}/status?per_page=100")
+    except Refused:
+        return found
+    return found + [
+        Check(
+            name=str(row.get("context") or "status"),
+            done=row.get("state") != "pending",
+            failed=row.get("state") in ("failure", "error"),
+            at=parse_time(row.get("updated_at")),
+            url=str(row.get("target_url") or ""),
+        )
+        for row in (data or {}).get("statuses") or []
     ]
 
 
@@ -218,7 +248,7 @@ async def merge(
         return Later(5)
     memo.pop("unknown_at", None)
     if state == "behind":
-        return await _update_branch(gh, f"{repo}/pulls/{number}", head, memo)
+        return await _update_branch(gh, f"{repo}/pulls/{number}", head, memo, at)
     if state == "blocked":
         return await _blocked(gh, repo, head, memo, at)
     note = ""
@@ -230,14 +260,20 @@ async def merge(
     return await _merge_now(gh, f"{repo}/pulls/{number}/merge", pr, head, memo, who, note)
 
 
-async def _update_branch(gh: Person, path: str, head: str, memo: dict[str, Any]) -> Result:
+async def _update_branch(
+    gh: Person, path: str, head: str, memo: dict[str, Any], at: datetime
+) -> Result:
     """仓库要求分支跟上主干才能合并：把主干同步进 PR，等检查重跑。"""
+    asked = parse_time(memo.get("update_at"))
+    if memo.get("update_from") == head and asked is not None and at - asked < UPDATE_WAIT:
+        return Later(10)
     if int(memo.get("updates") or 0) >= UPDATES_MAX:
         return Failed(f"主干一直有新提交，同步了 {UPDATES_MAX} 次还是落后，没有合并")
     status, data = await gh.call("PUT", f"{path}/update-branch", {"expected_head_sha": head})
     if status == 422 and "conflict" in str((data or {}).get("message") or "").lower():
         return Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
     memo["updates"] = int(memo.get("updates") or 0) + 1
+    memo["update_from"], memo["update_at"] = head, at.isoformat()
     return Later(10, "正在把主干同步进 PR，检查跑过就合并")
 
 
@@ -550,6 +586,17 @@ async def wanted(gh: Person, card: dict[str, Any], sha: str) -> str:
     return sha if await contains(gh, repo_path(card), sha, match.group(1)) is not False else ""
 
 
+async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]]:
+    """他手动触发的运行，新的在前。触发前记下旧的、触发后找新的都用这一个查询：
+    条件不一样会把旧的当成新的。"""
+    data = await gh.get(f"{runs}?{urlencode({'event': 'workflow_dispatch', 'per_page': 50})}")
+    return [
+        run
+        for run in (data or {}).get("workflow_runs") or []
+        if (run.get("actor") or {}).get("login") in logins
+    ]
+
+
 async def dispatch(
     gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime, *, sha: str
 ) -> Result:
@@ -568,30 +615,27 @@ async def dispatch(
                 f"{env} 线上已经包含这次合并（版本 {online.version}），没有重复发布",
                 {**online.detail, "verified": True},
             )
-        _, me = await gh.call("GET", "/user")
-        login = str((me or {}).get("login") or "")
+        logins = await gh.logins()
         try:
-            before = await gh.get(f"{runs}?{urlencode({'actor': login, 'per_page': 20})}")
+            before = await _mine(gh, runs, logins)
         except Refused as exc:
             return await _missing(gh, repo, workflow, exc)
         memo.update(
             wanted=target,
             branch=await default_branch(gh, repo),
-            login=login,
-            seen=[r.get("id") for r in (before or {}).get("workflow_runs") or []],
+            logins=logins,
+            seen=[run.get("id") for run in before],
             since=at.isoformat(),
         )
         return Later(0, text)
-    query = {"actor": memo["login"], "event": "workflow_dispatch", "per_page": 20}
-    data = await gh.get(f"{runs}?{urlencode(query)}")
-    fresh = [
-        r
-        for r in (data or {}).get("workflow_runs") or []
-        if r.get("id") not in (memo.get("seen") or [])
-    ]
-    if fresh:
-        return _follow(memo, at, fresh[0], text)
+    seen = list(memo.get("seen") or [])
+    fresh = [run for run in await _mine(gh, runs, memo["logins"]) if run.get("id") not in seen]
     tried = parse_time(memo.get("tried"))
+    if fresh and (tried is not None or not card.get("shared")):
+        return _follow(memo, at, fresh[0], text)
+    if fresh:
+        # 好几个环境用同一个流程：看不出他刚才自己触发的这次发的是哪个环境，不当成这次的。
+        memo["seen"] = [*seen, *(run.get("id") for run in fresh)]
     if tried is not None:
         if at - tried < (ACCEPTED_WAIT if memo.get("accepted") else LOST_WAIT):
             return Later(5)
@@ -619,6 +663,22 @@ async def dispatch(
         return Later(5)
     message = clip(" ".join(str(reply.get("message") or f"HTTP {status}").split()), 300)
     return Failed(f"{env} 的发布没触发成功：{message}（检查这个仓库登记的发布流程和输入）")
+
+
+async def rerun(
+    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime
+) -> Later | None:
+    """等着重发时，有人在 GitHub 上把没成的那次重跑了：接着跟它，不另发一次。"""
+    last = memo.get("last")
+    if not last or memo.get("tried"):
+        return None
+    try:
+        run = await gh.get(f"{repo_path(card)}/actions/runs/{last['id']}")
+    except Refused:
+        return None
+    if int(run.get("run_attempt") or 1) <= int(last["attempt"]):
+        return None
+    return _follow(memo, at, run, f"有人重跑了 {card['env']} 的发布，平台在跟那一次")
 
 
 def _follow(memo: dict[str, Any], at: datetime, run: dict[str, Any], text: str) -> Later:
@@ -668,11 +728,15 @@ async def track(
         return Later(20)
     conclusion = str(run.get("conclusion") or "")
     if conclusion == "success":
-        return await _verify(gh, repo, card, memo, at, run, who)
+        return await _verify(gh, repo, card, memo, run, who)
     if conclusion == "cancelled":
         newer = await _newer(gh, repo, card, run)
         if newer is None:
-            return Failed(f"{env} 的发布被取消了", {"url": url})
+            return Failed(
+                f"{env} 的发布被取消了"
+                + ("（可能是同一个流程更新的一次顶掉的）" if card.get("shared") else ""),
+                {"url": url},
+            )
         # 同一个仓库的发布排队时只留最新的一个：跟着顶掉它的那次看结果。
         memo["seen"] = [*(memo.get("seen") or []), memo["run"]]
         return _follow(memo, at, newer, f"{env} 的发布被更新的一次顶掉了，平台在跟那一次")
@@ -683,20 +747,21 @@ async def track(
     if INFRA.search(why.text) and broken < len(INFRA_MINUTES):
         memo["infra"] = broken + 1
         minutes = INFRA_MINUTES[broken]
-        return _again(memo, at, minutes, f"构建机掉线，{env} 的发布 {minutes} 分钟后重发")
+        return _again(memo, run, minutes, f"构建机掉线，{env} 的发布 {minutes} 分钟后重发")
     if not note and any(p.search(why.text) for p in retry_on):
         tries = int(memo.get("retries") or 0)
         minutes = RETRY_MINUTES[min(tries, len(RETRY_MINUTES) - 1)]
         if _waited(memo, "retry_since", at) < RETRY_FOR:
             memo["retries"] = tries + 1
-            return _again(memo, at, minutes, f"{line}。平台 {minutes} 分钟后再发一次")
+            return _again(memo, run, minutes, f"{line}。平台 {minutes} 分钟后再发一次")
         return Failed(f"{line}（一天内重发了 {tries} 次都没成）", detail)
     return Failed(line + (f"；{note}" if note else ""), detail)
 
 
-def _again(memo: dict[str, Any], at: datetime, minutes: int, text: str) -> Later:
-    """过一会儿重新触发：旧的运行不再看；这期间他自己重发了，就跟着他那次。"""
+def _again(memo: dict[str, Any], run: dict[str, Any], minutes: int, text: str) -> Later:
+    """过一会儿重新触发。这期间他自己重发了、或有人把这次重跑了（见 `rerun`），就跟着那次。"""
     memo["seen"] = [*(memo.get("seen") or []), memo["run"]]
+    memo["last"] = {"id": memo["run"], "attempt": run.get("run_attempt") or 1}
     for key in ("run", "run_url", "run_at", "tried", "accepted", "sends", "mcp"):
         memo.pop(key, None)
     return Later(minutes * 60, text)
@@ -705,6 +770,9 @@ def _again(memo: dict[str, Any], at: datetime, minutes: int, text: str) -> Later
 async def _newer(
     gh: Person, repo: str, card: dict[str, Any], run: dict[str, Any]
 ) -> dict[str, Any] | None:
+    """顶掉这次的那一次；同一个流程也发别的环境时看不出是不是，返回 None。"""
+    if card.get("shared"):
+        return None
     workflow = card.get("workflow") or run.get("workflow_id")
     data = await gh.get(f"{repo}/actions/workflows/{workflow}/runs?per_page=20")
     created = str(run.get("created_at") or "")
@@ -723,7 +791,6 @@ async def _verify(
     repo: str,
     card: dict[str, Any],
     memo: dict[str, Any],
-    at: datetime,
     run: dict[str, Any],
     who: str,
 ) -> Result:
@@ -751,6 +818,6 @@ async def _verify(
         # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。
         memo["older"] = older + 1
         return _again(
-            memo, at, 3, f"发到 {env} 的版本 {record.version} 还不包含这次合并，3 分钟后再发一次"
+            memo, run, 3, f"发到 {env} 的版本 {record.version} 还不包含这次合并，3 分钟后再发一次"
         )
     return Failed(f"发到 {env} 的版本 {record.version} 不包含这次合并（提交 {target[:7]}）", detail)

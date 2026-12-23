@@ -13,6 +13,8 @@
    它的令牌、调它的合并、发布工具；都不行就私信请他填一份令牌，填好接着做。
 4. 做完或做不成：结果写进问题子任务的结果和经过，卡片改成结果，子任务完成，平台照常交回
    调度员，写明接下来做什么。做不成的不从头重试：原因原样交回，由调度员安排处理好后重新问。
+5. 整件事暂停时平台停在原地，不合并、不触发发布，继续推进后从原来的地方接着做；已经触发的发布
+   在 GitHub 上停不了，它的结果也等继续后再看。
 """
 
 from __future__ import annotations
@@ -20,8 +22,9 @@ from __future__ import annotations
 import copy
 import json
 import re
+import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from typing import Any
 
@@ -92,7 +95,12 @@ CRASH_WAIT = timedelta(seconds=60)
 # 合并工具说接下了、PR 还没合并：最多等这么久。
 QUEUED_WAIT = timedelta(minutes=10)
 TOKEN_POLL = 15
+# 等他填令牌时，原来的令牌隔这么久再试一次：他可能只在 GitHub 上给它补了权限。
+TOKEN_PROBE = timedelta(minutes=2)
 TOKEN_ASKS_MAX = 3
+# 整件事暂停时隔这么多秒看一眼继续了没有；暂停的时间不算进这几种等待。
+PAUSED_POLL = 15
+WAITS = ("head_at", "quiet_at", "unknown_at", "run_at")
 
 
 @dataclass(frozen=True)
@@ -157,9 +165,12 @@ def registered(found: RepoGate | None, env: str = "") -> dict[str, Any] | None:
     if env and env not in names:
         raise ValueError(f"这个仓库登记的发布环境是 {'、'.join(names)}，release_env 填其中一个")
     at = names.index(env) if env else 0
+    workflows = [str(step["workflow"]) for step in steps]
     return {
         "env": names[at],
-        "workflow": str(steps[at]["workflow"]),
+        "workflow": workflows[at],
+        # 别的环境也用这个流程：从运行记录看不出一次运行发的是哪个环境。
+        **({"shared": True} if workflows.count(workflows[at]) > 1 else {}),
         "inputs": dict(steps[at].get("inputs") or {}),
         **({"before": names[at - 1]} if at else {}),
         **({"last": True} if at == len(names) - 1 else {"next_env": names[at + 1]}),
@@ -170,7 +181,8 @@ def attach_release(merge: dict[str, Any], found: RepoGate | None) -> None:
     """合并卡：仓库登记了发布步骤时带上第一步，点一次同意就能合并完接着发。"""
     match = merge_review.PR_URL.match(str(merge.get("pr_url") or ""))
     step = registered(found)
-    if step is None or match is None:
+    if step is None or match is None or merge.get("into"):
+        # 不是合进默认分支的，发布流程发不到这次的改动。
         return
     owner, repo, _ = match.groups()
     merge["release"] = {
@@ -444,6 +456,17 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         )
     if not await _able(session, ask, action, user):
         return None
+    # GitHub 通知、平台合并发布时也在改这一行；两张卡前后脚点同意时，后一张要看得到前一张。
+    await session.refresh(root, with_for_update=True)
+    card = ask["merge"] if action == "merge" else ask["release"]
+    if doing := await busy(
+        session,
+        root,
+        pr_url=str(card.get("pr_url") or ""),
+        repo_url=str(card.get("repo_url") or ""),
+        env=str(card.get("env") or ""),
+    ):
+        raise WorkTaskError(409, f"{doing} 已经点过同意，平台正在做，不用再点")
     if root.goal_kind == "development":
         stage = APPROVED[action]
         merge = ask.get("merge") or {}
@@ -626,7 +649,11 @@ class _Job:
     gh: Person
     # 这个仓库这次合并的提交：等构建、核对线上版本用。
     sha: str
-    # 这次认领里刚写下「正在触发」：断了再来的进程没有它，就不会重复发布。
+    # 这件事在这个仓库开过的其他 PR；还开着的是哪些在发布成功后填进 `still_open`。
+    others: list[str] = field(default_factory=list)
+    still_open: list[str] = field(default_factory=list)
+    # 只在这次认领里有效的记号：刚写下「正在触发」（mcp，断了再来的进程没有它，就不会重复发布）、
+    # 正在用原来的令牌再试一次（probe）。
     fresh: set[str] = field(default_factory=set)
 
     @property
@@ -701,17 +728,19 @@ async def tick(
     if not due:
         return 0
     client = http or httpx.AsyncClient(timeout=github_person.TIMEOUT)
-    done = 0
+    done, start = 0, time.monotonic()
     try:
         for row_id in due:
-            if not await _claim(factory, row_id, at):
+            # 前面几件可能花了好几分钟：认领时间按现在记，不然刚认领就算过期、被别的进程接走。
+            moment = at + timedelta(seconds=int(time.monotonic() - start))
+            if not await _claim(factory, row_id, moment):
                 continue
             done += 1
             try:
-                await _run(factory, row_id, at, issuance, client, base_url=base_url)
+                await _run(factory, row_id, moment, issuance, client, base_url=base_url)
             except Exception as exc:  # noqa: BLE001 一件出错不拖累别的，过一会儿从落库的地方再来
                 log.warning("work_task_ship_failed", work_task_id=row_id, **failure_fields(exc))
-                await _crashed(factory, row_id, at, base_url=base_url)
+                await _crashed(factory, row_id, moment, base_url=base_url)
     finally:
         if http is None:
             await client.aclose()
@@ -757,8 +786,7 @@ async def _run(
             row = await _claimed(session, row_id, at)
             if row is None:
                 return
-            job, result = await _load(session, row, factory, issuance, cfg, client, at)
-            job.fresh = fresh
+            job, result = await _load(session, row, factory, issuance, cfg, client, at, fresh)
         if result is None:
             try:
                 result = await _step(job)
@@ -784,8 +812,10 @@ async def _load(
     cfg: Config,
     client: httpx.AsyncClient,
     at: datetime,
+    fresh: set[str],
 ) -> tuple[_Job, Outcome | None]:
-    """这一步要用的东西。第二项非空：现在还不能做（在等他填令牌、他停用了），直接按它处理。"""
+    """这一步要用的东西。第二项非空：现在还不能做（整件事暂停、在等他填令牌、他停用了），
+    直接按它处理。"""
     waiting = _state(row.waiting_on)
     user_id = uuid.UUID(str(waiting["user_id"]))
     user = await session.get(User, user_id)
@@ -804,12 +834,32 @@ async def _load(
         bot_id=row.requester_bot_id,
         gh=Person(client, [token.value for token in found], merge_review.token()),
         sha=str((waiting.get("merged") or {}).get(repo) or delivery.merge_sha(root, repo)),
+        others=_opened(root, repo),
+        fresh=fresh,
     )
+    if progress.is_paused(root):
+        return job, _paused(waiting)
+    if "paused" in waiting:
+        waiting["human_text"] = waiting.pop("paused")
+        for key in (*WAITS, *(["since"] if job.do == "build" else [])):
+            job.memo.pop(key, None)
     if user is None or user.status != "active":
         return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
     if waiting.get("state") == "token":
         return job, await _filled(session, job, found)
     return job, None
+
+
+def _paused(waiting: dict[str, Any]) -> Later:
+    """整件事暂停了：停在原地，不做新的动作。"""
+    waiting.setdefault("paused", waiting.get("human_text"))
+    sent = waiting["memo"].get("run_url") if waiting["steps"][0]["do"] == "release" else ""
+    return Later(
+        PAUSED_POLL,
+        "任务暂停了，平台先不往下做"
+        + (f"（已经触发的发布会自己跑完：{sent}）" if sent else "")
+        + "；在进展卡上点「继续推进」后接着做",
+    )
 
 
 async def _step(job: _Job) -> Outcome:
@@ -842,6 +892,13 @@ async def _save(
     waiting.pop("crashes", None)
     if isinstance(result, NeedToken):
         result = await _ask_token(session, row, job, base_url=base_url)
+    elif waiting.get("state") == "token" and "paused" not in waiting:
+        memo = job.memo
+        if job.gh.wrote or isinstance(result, Done) or memo.get("run") or memo.get("submitted"):
+            # 原来的令牌又能用了：不用等他填。
+            waiting["state"], waiting["human_text"] = "queued", _doing(job.who, waiting["steps"])
+        elif isinstance(result, Later):
+            result = replace(result, text="")
     if isinstance(result, Done):
         await _record(session, row, job, result)
         step, waiting["steps"], waiting["memo"] = waiting["steps"][0], waiting["steps"][1:], {}
@@ -925,6 +982,15 @@ async def _merge(job: _Job) -> Outcome:
 
 
 async def _release(job: _Job) -> Outcome:
+    result = await _release_step(job)
+    if isinstance(result, Done) and result.detail.get("verified"):
+        for url in job.others:
+            if await ship_steps.is_open(job.gh, url):
+                job.still_open.append(url)
+    return result
+
+
+async def _release_step(job: _Job) -> Outcome:
     card, memo, env = job.card, job.memo, str(job.card.get("env") or "")
     if memo.get("run"):
         try:
@@ -946,6 +1012,8 @@ async def _release(job: _Job) -> Outcome:
                 f"平台已以{job.who}的身份触发发布（{env}）：{shown}",
                 {"url": str(memo.get("run_url") or ""), "tool": memo.get("sent") or ""},
             )
+    if again := await ship_steps.rerun(job.gh, card, memo, job.at):
+        return again
     if card.get("workflow") and job.gh.armed and not memo.get("mcp"):
         try:
             return await ship_steps.dispatch(job.gh, card, memo, job.at, sha=job.sha)
@@ -953,7 +1021,10 @@ async def _release(job: _Job) -> Outcome:
             log.info("work_task_ship_refused", do="release", status=exc.status)
             if memo.get("tried"):
                 return _unknown(env)
-    return await _mcp_release(job) if job.cfg.tool("release") else NeedToken()
+    if job.cfg.tool("release"):
+        return await _mcp_release(job)
+    # 没登记发布步骤的仓库，他的令牌也发不了。
+    return NeedToken() if card.get("workflow") else Failed("平台没配发布，没有发布")
 
 
 def _unknown(env: str) -> Failed:
@@ -1019,11 +1090,9 @@ async def _token(
     return system.mcp_url, token.value
 
 
-async def _call(
-    job: _Job, action: str, values: dict[str, str]
-) -> mcp_client.ToolResult | NeedToken:
+async def _call(job: _Job, action: str, values: dict[str, str]) -> mcp_client.ToolResult | str:
     """以他的身份调一次 MCP 系统的合并、发布工具；没调成也按工具说没做成返回。
-    平台签不出他在那边的身份时，改用他自己的 GitHub 令牌。"""
+    平台签不出他在那边的身份时返回原因。"""
     tool = job.cfg.tool(action)
     async with job.factory() as session:
         user = await session.get(User, job.user_id)
@@ -1033,7 +1102,7 @@ async def _call(
         await session.commit()
     if isinstance(got, str):
         log.info("work_task_ship_no_mcp", do=action, reason=got)
-        return NeedToken()
+        return got
     try:
         return await mcp_client.call_tool(
             got[0], got[1], tool, render(job.cfg.args(action), values)
@@ -1069,8 +1138,8 @@ async def _mcp_merge(job: _Job) -> Outcome:
     result = await _call(
         job, "merge", {"owner": owner, "repo": repo, "number": number, "head": head}
     )
-    if isinstance(result, NeedToken):
-        return result
+    if isinstance(result, str):
+        return NeedToken()
     if not result.ok:
         if PERSONAL_TOKEN in result.text or DENIED.search(result.text):
             return NeedToken()
@@ -1105,8 +1174,8 @@ async def _mcp_release(job: _Job) -> Outcome:
     job.fresh.discard("mcp")
     values = {key: str(card.get(key) or "") for key in ("owner", "repo", "env", "tag")}
     result = await _call(job, "release", values)
-    if isinstance(result, NeedToken):
-        return result
+    if isinstance(result, str):
+        return NeedToken() if card.get("workflow") else Failed(f"发布没触发成功：{result}")
     if not result.ok:
         personal = PERSONAL_TOKEN in result.text
         if card.get("workflow") and (personal or DENIED.search(result.text)):
@@ -1151,6 +1220,7 @@ TOKEN_PURPOSE = (
     "在 GitHub 的 Settings → Developer settings → Personal access tokens 生成："
     "classic 勾 repo 和 workflow；fine-grained 选好仓库，"
     "Contents、Pull requests、Actions 给读写，Deployments 给只读。"
+    "组织开了 SSO 的，再点 Configure SSO 给这个组织授权。"
 )
 
 
@@ -1161,6 +1231,14 @@ async def _ask_token(
     from coreman.core.work_tasks import cards
 
     waiting, word = job.waiting, WORDS[job.action]
+    if waiting.get("request_id"):
+        open_one = await session.get(
+            CredentialRequest, uuid.UUID(str(waiting["request_id"])), populate_existing=True
+        )
+        if open_one is not None and open_one.status == "open":
+            # 又试了一次还是不行：接着等那份表单，不再发一份。
+            waiting.update(state="token", memo={}, token_since=job.at.isoformat())
+            return Later(TOKEN_POLL, _token_line(job))
     asked = int(waiting.get("asked") or 0)
     if asked >= TOKEN_ASKS_MAX:
         return Failed(
@@ -1168,7 +1246,11 @@ async def _ask_token(
             {"needs_token": True},
         )
     bot, user = await cards.sender(session, row), await session.get(User, job.user_id)
-    purpose = ("你存的令牌没有权限或已经失效，请换一份。" if job.gh.armed else "") + TOKEN_PURPOSE
+    purpose = (
+        "你存的令牌没有权限或已经失效：换一份，或在 GitHub 上给它补好权限，平台会自动再试。"
+        if job.gh.armed
+        else ""
+    ) + TOKEN_PURPOSE
     request = (
         await credentials.ask_by_platform(
             session, bot, user, fields=[TOKEN_FIELD], purpose=purpose, base_url=base_url, now=job.at
@@ -1189,7 +1271,11 @@ async def _ask_token(
         request_id=str(request.id),
         token_since=job.at.isoformat(),
     )
-    return Later(TOKEN_POLL, f"等{job.who}填 GitHub 令牌（表单已私信），填好平台接着{word}")
+    return Later(TOKEN_POLL, _token_line(job))
+
+
+def _token_line(job: _Job) -> str:
+    return f"等{job.who}填 GitHub 令牌（表单已私信），填好平台接着{WORDS[job.action]}"
 
 
 async def _filled(
@@ -1207,6 +1293,12 @@ async def _filled(
         waiting["human_text"] = _doing(job.who, waiting["steps"])
         return None
     if status == "open":
+        if "probe" in job.fresh:
+            return None
+        if found and job.at - (parse_time(waiting.get("probed_at")) or since) >= TOKEN_PROBE:
+            waiting["probed_at"] = job.at.isoformat()
+            job.fresh.add("probe")
+            return None
         return Later(TOKEN_POLL)
     return Failed(
         f"{job.who}一直没填 GitHub 令牌，没有{WORDS[job.action]}：请他在「我的凭证」里"
@@ -1362,8 +1454,8 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
             f"线上版本已核对，包含这次合并。派评审员在 {env} 环境回归这次的改动，"
             f"过了用 release_repo、release_env={card['next_env']} 的发布卡问，版本不用填"
         )
-    elif left := await _left(session, root, repo):
-        waiting["next"] = f"这个仓库已经上线，还有 {'、'.join(left)} 没有：接着推进"
+    elif left := [*job.still_open, *await _left(session, root, repo)]:
+        waiting["next"] = f"这次合并已经上线，还有 {'、'.join(left)} 没有：接着推进"
     else:
         waiting["next"] = "线上版本已核对，包含这次合并：不用再派人核对，直接交付"
         if development:
@@ -1372,6 +1464,20 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
                 session, root, "released", url=url, note=f"平台核对过线上版本 {version}"
             )
             await group_manage.sync_name(session, root)
+
+
+def _opened(root: WorkTask, repo: str) -> list[str]:
+    """这件事在这个仓库开过的 PR，除了刚合并的那个。"""
+    data = root.delivery or {}
+    last = str(((data.get("merges") or {}).get(repo) or {}).get("pr_url") or "")
+    urls = [
+        str(h.get("url") or "") for h in data.get("history") or [] if h.get("stage") == "pr_open"
+    ]
+    return [
+        url
+        for url in dict.fromkeys(urls)
+        if gate.normalize(url) == repo and not merge_review.same_pr(url, last)
+    ]
 
 
 async def _left(session: AsyncSession, root: WorkTask, repo: str) -> list[str]:
@@ -1392,6 +1498,27 @@ async def _left(session: AsyncSession, root: WorkTask, repo: str) -> list[str]:
         if not last or delivery.deployed(root, name, last, delivery.merge_sha(root, name)) is None:
             left.append(name)
     return left
+
+
+def dropped(row: WorkTask) -> str:
+    """平台做到一半被取消：做到哪了、什么停不下来，写给取消它的调度员。"""
+    waiting = _state(row.waiting_on)
+    lines, step, memo = list(waiting.get("lines") or []), waiting["steps"][0], waiting["memo"]
+    if step["do"] == "release" and (memo.get("run") or memo.get("tried") or memo.get("mcp")):
+        env, url = step["card"].get("env"), memo.get("run_url")
+        lines.append(
+            f"发到 {env} 的发布已经触发，取消不了，会自己跑完"
+            + (f"（{url}）" if url else "")
+            + "，平台不再跟"
+        )
+    else:
+        rest = "、".join(
+            "合并" if s["do"] == "merge" else f"发布到 {s['card'].get('env')}"
+            for s in waiting["steps"]
+            if s["do"] != "build"
+        )
+        lines.append(f"没做的不做了：{rest}")
+    return "；".join(lines)
 
 
 def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[str, Any]) -> str:

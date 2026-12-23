@@ -52,12 +52,14 @@ async def tick(
     rows = [
         row
         for row in await session.scalars(
-            select(WorkTask).where(
+            select(WorkTask)
+            .where(
                 WorkTask.parent_id.is_(None),
                 WorkTask.goal_kind == "development",
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 WorkTask.delivery.is_not(None),
             )
+            .order_by(WorkTask.id)
         )
         if watched(row) and _due(row.delivery or {}, now, every)
     ]
@@ -65,26 +67,34 @@ async def tick(
         return 0
     own = http is None
     client = http or httpx.AsyncClient(timeout=TIMEOUT)
-    changed = 0
+    read = []
     try:
         for row in rows:
-            changed += await _check(session, row, now, token, client)
+            url = str((row.delivery or {}).get("pr_url"))
+            read.append((row, url, await _read(row, url, token, client)))
     finally:
         if own:
             await client.aclose()
+    # 先把 PR 都读回来再锁行改：等 GitHub 时平台可能刚合并完，拿旧的写回去会把它盖掉。
+    changed = 0
+    for row, url, pr in read:
+        await session.refresh(row, attribute_names=["delivery"], with_for_update=True)
+        data = dict(row.delivery or {})
+        if data.get("pr_url") != url:
+            continue
+        row.delivery = {**data, "pr_checked_at": now.isoformat()}
+        if pr is not None and await apply(session, row, pr):
+            changed += 1
     return changed
 
 
-async def _check(
-    session: AsyncSession, row: WorkTask, now: datetime, token: str, client: httpx.AsyncClient
-) -> int:
-    data = dict(row.delivery or {})
-    match = PR_URL.match(str(data.get("pr_url") or ""))
+async def _read(
+    row: WorkTask, url: str, token: str, client: httpx.AsyncClient
+) -> dict[str, Any] | None:
+    match = PR_URL.match(url)
     if match is None:
-        return 0
+        return None
     owner, repo, number = match.groups()
-    data["pr_checked_at"] = now.isoformat()
-    row.delivery = data
     try:
         response = await client.get(
             f"https://api.github.com/repos/{owner}/{repo}/pulls/{number}",
@@ -96,11 +106,12 @@ async def _check(
         )
     except httpx.HTTPError as exc:
         log.warning("work_task_pr_watch_failed", code_task=row.code, error=type(exc).__name__)
-        return 0
+        return None
     if response.status_code != 200:
         log.warning("work_task_pr_watch_failed", code_task=row.code, status=response.status_code)
-        return 0
-    return 1 if await apply(session, row, response.json()) else 0
+        return None
+    data = response.json()
+    return data if isinstance(data, dict) else None
 
 
 def watched(row: WorkTask) -> bool:

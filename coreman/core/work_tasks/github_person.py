@@ -146,6 +146,8 @@ class Person:
         self._http = http
         self._values = list(values)
         self._reader = reader
+        # 用他的令牌写成过：这条令牌有权限。
+        self.wrote = False
 
     @property
     def armed(self) -> bool:
@@ -175,4 +177,21 @@ class Person:
     async def call(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> tuple[int, Any]:
-        return await self._try(list(self._values), method, path, body)
+        out = await self._try(list(self._values), method, path, body)
+        self.wrote = self.wrote or method != "GET"
+        return out
+
+    async def logins(self) -> list[str]:
+        """几条令牌各是哪个 GitHub 账号；失效的跳过，都失效抛 `Refused`。"""
+        found: list[str] = []
+        refused: Refused | None = None
+        for value in self._values:
+            try:
+                _, me = await request(self._http, value, "GET", "/user")
+            except Refused as exc:
+                refused = exc
+                continue
+            found.append(str((me or {}).get("login") or ""))
+        if not found:
+            raise refused or Refused(0, "没有可用的令牌")
+        return list(dict.fromkeys(found))

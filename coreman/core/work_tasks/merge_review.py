@@ -56,9 +56,11 @@ class PullRequest:
     head: str
     state: str
     merged: bool
-    # 目标分支（默认分支）和合并后的提交：判断新提交有没有实质改动、合并结果交回时用。
+    # 目标分支和合并后的提交：判断新提交有没有实质改动、合并结果交回时用。
     base: str = ""
     merge_commit: str = ""
+    # 仓库的默认分支：目标分支不是它的，合并了也上不了线。
+    default: str = ""
 
 
 def token() -> str | None:
@@ -120,14 +122,23 @@ def same_pr(a: str, b: str) -> bool:
 
 def pull_request(pr: dict[str, Any]) -> PullRequest:
     """GitHub 接口里的一个 PR。"""
+    base = pr.get("base") or {}
     return PullRequest(
         title=str(pr.get("title") or "")[:200],
         head=str((pr.get("head") or {}).get("sha") or ""),
         state=str(pr.get("state") or ""),
         merged=bool(pr.get("merged")),
-        base=str((pr.get("base") or {}).get("ref") or ""),
+        base=str(base.get("ref") or ""),
         merge_commit=str(pr.get("merge_commit_sha") or "") if pr.get("merged") else "",
+        default=str((base.get("repo") or {}).get("default_branch") or ""),
     )
+
+
+def _into(pr: PullRequest | None) -> dict[str, str]:
+    """PR 不是合进默认分支的：卡上写明合进哪个分支，合并后不接着发布。"""
+    if pr is None or not pr.default or pr.base == pr.default:
+        return {}
+    return {"into": pr.base}
 
 
 # ---- 报告之后的新提交要不要重新评审 ----------------------------------------------------------
@@ -365,6 +376,7 @@ async def facts(found: Links) -> dict[str, Any]:
             "files": diff.files,
             "patch": diff.patch[:PATCH_SHOWN],
             "digest": diff.digest,
+            **_into(pr),
         }
     note = ""
     if pr is not None and pr.head and not pr.head.startswith(found.report_commit):
@@ -384,6 +396,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "title": pr.title if pr else "",
         "head": pr.head if pr else "",
         **({"report_note": note} if note else {}),
+        **_into(pr),
     }
 
 
@@ -419,16 +432,21 @@ async def check_head(
     之后只同步了主干、只改了测试的，确认照样算数（见 `delta`）。`pr` 是刚读到的 PR，不给就现读。
     """
     pr = pr or await read(str(merge.get("pr_url") or ""))
-    seen = str(merge.get("head") or "")
-    if pr is None or not seen:
+    report = str(merge.get("report_commit") or "")
+    # 发卡时没读到 PR 的，卡上没有提交：按报告评审的那个提交核对（轻量通道直接比 diff）。
+    seen = str(merge.get("head") or "") or report
+    light = bool(merge.get("light"))
+    if pr is None or pr.merged or not (seen or light):
         return None
-    if pr.merged:
+    if seen and pr.head.startswith(seen):
         return None
-    if pr.head == seen:
-        return None
-    if merge.get("light"):
+    if light:
         # 轻量通道确认的是 diff 本身：之后只同步了主干 diff 不变，照样算数。
-        change = f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}）"
+        change = (
+            f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}）"
+            if seen
+            else f"PR 现在是提交 {pr.head[:7]}"
+        )
         try:
             diff = await light_diff(str(merge["pr_url"]), get=get)
         except ValueError as exc:
@@ -437,7 +455,6 @@ async def check_head(
             return None
         return f"{change}，diff 变了：要按新的 diff 重新问技术负责人"
     # 报告的提交：卡上的提交就是报告的那个时用完整的，否则用报告给的（可能是短的）。
-    report = str(merge.get("report_commit") or "")
     reviewed = seen if not report or seen.startswith(report) else report
     moved = await delta(str(merge["pr_url"]), reviewed, pr.head, base=pr.base, get=get)
     if moved.ok:

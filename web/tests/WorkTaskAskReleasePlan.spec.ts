@@ -54,6 +54,7 @@ describe('WorkTaskAsk what happens after approving', () => {
     const merge = { pr_url: 'https://github.com/o/r/pull/7', title: '改退货页面', head: 'abc1234' }
     expect(note({ ...rest, merge: { ...merge, release: { env: 'sand' } } })).toContain('发布到 sand')
     expect(note({ ...rest, merge })).toBe('')
+    expect(note({ ...rest, merge: { ...merge, into: 'feature-x' } })).toContain('合进 feature-x，不是主干')
   })
 
   it('says the platform follows a registered release to the end', () => {

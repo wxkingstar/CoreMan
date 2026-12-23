@@ -57,6 +57,8 @@ export interface WorkTaskAsk {
     patch?: string
     /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境。 */
     release?: { env: string }
+    /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
+    into?: string
   } | null
   /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
   release?: {

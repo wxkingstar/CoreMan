@@ -4,8 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 from sqlalchemy import select
 
@@ -19,12 +21,23 @@ from coreman.core.db.models import (
     User,
     WorkTask,
 )
+from coreman.core.db.session import make_session_factory
 from coreman.core.personal_credentials import service as credentials
 from coreman.core.personal_credentials import store
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import cards, github_hooks, github_person, progress, ship, view
+from coreman.core.work_tasks import (
+    cards,
+    github_hooks,
+    github_person,
+    merge_review,
+    pr_watch,
+    progress,
+    ship,
+    view,
+)
+from coreman.core.work_tasks.service import WorkTaskError
 from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
@@ -32,6 +45,7 @@ from tests.integration.test_work_task_patrol import _use
 from tests.integration.test_work_task_ship import (
     CONFIG,
     MERGE_CARD,
+    RELEASE_CARD,
     Gateway,
     _ask,
     _click,
@@ -512,6 +526,276 @@ async def test_real_failure_is_handed_back_once(db_session, monkeypatch: pytest.
     assert "github_wake" not in case.row.delivery
 
 
+async def test_rerun_that_succeeds_later_is_still_reported(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """没成、交回之后有人在 GitHub 上重跑成功了：同一个编号也照常记、叫醒调度员。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push()]
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.fail(42, "Wait for rollout", "health check failed")
+    await case.tick(10)
+    case.github.rerun(42)
+    case.github.finish(42)
+    await _deliver(case, monkeypatch, 42, "success")
+    entry = case.row.delivery["deployments"][-1]
+    assert (entry["env"], entry["conclusion"], entry["merge_sha"]) == ("sand", "success", MERGED)
+    assert "sand 环境发布成功" in str(case.row.delivery["github_wake"])
+
+
+async def test_rerun_while_waiting_to_resend_is_followed(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """等着重发时有人在 GitHub 上重跑了没成的那次：跟着它，不另发一次。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    _config(monkeypatch, ship.Config(retry_on=("waiting for approval",)))
+    case.github.pushes = [_push()]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.fail(42, "Gate", "waiting for approval by the owner")
+    await case.tick(10)
+    case.github.rerun(42)
+    await case.tick(180)
+    assert question.waiting_on["memo"]["run"] == 42
+    case.github.finish(42)
+    await case.tick(10)
+    assert question.status == "done" and case.row.delivery["stage"] == "released"
+    assert len(case.github.sent("/dispatches")) == 1
+
+
+async def _pause(case: Case, paused: bool) -> None:
+    """和进展卡上点「暂停」「继续推进」一样：整件事停在 paused，或接着做。"""
+    case.row.status = "waiting" if paused else "in_progress"
+    case.row.waiting_on = {"kind": "paused", "human_text": "alice暂停了"} if paused else None
+    await case.db.commit()
+
+
+async def test_pausing_the_goal_stops_the_platform_too(db_session, monkeypatch: pytest.MonkeyPatch):
+    """整件事暂停：不合并、不触发发布，卡上写明停着；继续推进后从原来的地方接着做。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    github = case.github
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await _pause(case, True)
+    await case.tick()
+    assert github.writes == [] and "任务暂停了" in question.waiting_on["human_text"]
+
+    await _pause(case, False)
+    github.pushes = [_push(status="in_progress", conclusion=None)]
+    await case.tick(15)
+    assert github.pr["merged"] and question.waiting_on["human_text"].startswith("已合并，等主干")
+
+    # 停了两个小时才继续：停着的时间不算进等构建的时间。
+    await _pause(case, True)
+    await case.tick(20)
+    github.pushes[0].update(status="completed", conclusion="cancelled")
+    github.pushes.insert(0, _push(id=2, head_sha="d" * 40, status="in_progress", conclusion=None))
+    await case.tick(7200)
+    assert github.sent("/dispatches") == [] and question.status == "waiting"
+    await _pause(case, False)
+    await case.tick(15)
+    assert question.status == "waiting" and github.sent("/dispatches") == []
+    github.pushes[0].update(status="completed", conclusion="success")
+    await case.tick(20)
+    assert len(github.sent("/dispatches")) == 1
+
+    # 已经触发的停不了：写明它会自己跑完，结果等继续后再交回。
+    await _pause(case, True)
+    github.finish(42)
+    await case.tick(20)
+    assert f"会自己跑完：{RUN_URL}/42" in question.waiting_on["human_text"]
+    assert question.status == "waiting"
+    await _pause(case, False)
+    await case.tick(15)
+    assert question.status == "done" and case.row.delivery["stage"] == "released"
+
+
+async def test_second_card_for_the_same_release_is_not_done_twice(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """同一个环境问了两张卡：点了一张，另一张再点时说明平台已经在做，不发两次。"""
+    case = await _case(db_session, monkeypatch, [SAND, PROD])
+    await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    case.github.pushes = [_push()]
+    release = {"release_repo": "https://github.com/o/r", "release_env": "sand"}
+    first, second = await case.ask(release), await case.ask(release)
+    await _click(db_session, first, case.bob, "release_ok")
+    with pytest.raises(WorkTaskError) as refused:
+        await _click(db_session, second, case.bob, "release_ok")
+    assert refused.value.status == 409 and first.code in refused.value.message
+    await db_session.rollback()
+    await case.tick(5)
+    assert len(case.github.sent("/dispatches")) == 1
+
+
+async def test_unregistered_repo_does_not_ask_for_a_token_it_cannot_use(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """仓库没登记发布步骤、MCP 系统又签不出他的身份：直接写明原因，不请他填用不上的令牌。"""
+    case = await _case(
+        db_session, monkeypatch, [], token=None, reply=mcp_client.ToolResult(True, "ok")
+    )
+    question = await case.approve(RELEASE_CARD, "release_ok")
+
+    async def refuse(*args: Any, **kwargs: Any) -> str:
+        return "bob没有登记唯一的企业邮箱"
+
+    monkeypatch.setattr(ship, "_token", refuse)
+    await case.tick()
+    assert question.status == "done" and "没有登记唯一的企业邮箱" in question.summary
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+async def test_permission_added_to_the_old_token_is_noticed(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """他没填表单，只在 GitHub 上给原来的令牌补了权限：平台自己再试，不再发一张表单。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.readonly = {"tok-bob"}
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    assert (
+        "补好权限，平台会自动再试" in (await db_session.scalar(select(CredentialRequest))).purpose
+    )
+    await case.tick(120)
+    said = question.waiting_on["human_text"]
+    assert question.waiting_on["state"] == "token" and "等bob填 GitHub 令牌" in said
+    case.github.readonly.clear()
+    case.github.pushes = [_push()]
+    await case.tick(120)
+    assert case.github.pr["merged"] and question.waiting_on["memo"]["run"] == 42
+    assert "正在把 r 发布到 sand" in question.waiting_on["human_text"]
+    assert len(list(await db_session.scalars(select(CredentialRequest)))) == 1
+
+
+async def test_other_open_pr_in_the_same_repo_keeps_the_goal_open(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """同一个仓库还有一个没合并的 PR：发完这个不算整件事已上线。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    second = "https://github.com/o/r/pull/8"
+    history = [{"stage": "pr_open", "url": second}, *case.row.delivery["history"]]
+    case.row.delivery = {**case.row.delivery, "history": history}
+    await db_session.commit()
+    case.github.open_prs, case.github.pushes = {8}, [_push()]
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.finish(42)
+    await case.tick(10)
+    assert f"还有 {second} 没有" in await case.note()
+    assert _stages(case.row)[-1] == "release_approved"
+
+
+async def test_pr_into_another_branch_is_only_merged(db_session, monkeypatch: pytest.MonkeyPatch):
+    """不是合进默认分支的 PR：发布流程发不到它，卡上写明、只能选合并。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+
+    async def read(url: str, **_: Any) -> merge_review.PullRequest:
+        return merge_review.PullRequest("t", HEAD, "open", False, base="feature-x", default="main")
+
+    monkeypatch.setattr(merge_review, "read", read)
+    question = await case.ask(MERGE_CARD)
+    assert "ship_ok" not in [o["key"] for o in question.ask["options"]]
+    assert "合进 `feature-x`，不是主干" in str(cards.ask_elements(question, question.ask))
+
+
+async def test_dispatcher_closing_what_the_platform_is_doing(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """平台正在做的不能替它记完成；取消可以，写明做到哪、什么停不下来。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push(status="in_progress", conclusion=None)]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    args = {"code": question.code, "result": "好了", "reason": "不发了"}
+    refused = await _use(db_session, case.row, case.lead, case.turn, "resolve_task", args)
+    assert (
+        refused["error"] == "invalid_arguments" and "平台做完会把结果交回你" in refused["message"]
+    )
+    done = await _use(db_session, case.row, case.lead, case.turn, "cancel_task", args)
+    assert "平台已以bob的身份合并" in done["platform"]
+    assert "没做的不做了：发布到 sand" in done["platform"]
+    await db_session.commit()
+    await case.tick(20)
+    assert question.status == "cancelled" and case.github.sent("/dispatches") == []
+
+
+async def test_cancelling_after_the_release_started_says_it_keeps_running(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push()]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    args = {"code": question.code, "reason": "不发了"}
+    done = await _use(db_session, case.row, case.lead, case.turn, "cancel_task", args)
+    assert "已经触发，取消不了" in done["platform"] and f"{RUN_URL}/42" in done["platform"]
+
+
+async def test_a_slow_round_does_not_make_the_next_claim_look_old(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """前面几件花了好几分钟：认领时间按认领那一刻记，别的进程不会当成过期的接走。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    clock = iter([0.0, 400.0])
+    monkeypatch.setattr(ship, "time", SimpleNamespace(monotonic=lambda: next(clock)))
+    seen: list[str] = []
+
+    async def look(job: Any) -> Any:
+        seen.append(question.waiting_on["claimed_at"])
+        return ship.Later(20)
+
+    monkeypatch.setattr(ship, "_step", look)
+    await case.tick()
+    assert seen == [(case.at + timedelta(seconds=400)).isoformat()]
+
+
+async def _while_reading(db_engine: Any, case: Case, run: Any) -> None:
+    """`run` 向 GitHub 读 PR 的那一刻，平台刚好合并完、写了库：读到的还是合并之前的样子。"""
+
+    async def answer(request: httpx.Request) -> httpx.Response:
+        before = dict(case.github.pr)
+        async with case.github.client as http:
+            await ship.tick(
+                make_session_factory(db_engine), case.at, ISSUANCE, base_url=BASE, http=http
+            )
+        return httpx.Response(200, json=before)
+
+    async with make_session_factory(db_engine)() as session:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(answer)) as http:
+            await run(session, http)
+        await session.commit()
+    await case.db.refresh(case.row)
+
+
+@pytest.mark.parametrize("loop", ["pr_watch", "mergeable"])
+async def test_background_checks_do_not_undo_the_merge(
+    db_engine, db_session, monkeypatch: pytest.MonkeyPatch, loop: str
+):
+    """轮询 PR、查冲突时等 GitHub 答复，平台这期间合并完了：不拿旧的盖掉刚记的合并。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    case.github.pushes = [_push(status="in_progress", conclusion=None)]
+    await case.approve(MERGE_CARD, "ship_ok")
+    case.row.delivery = {
+        **case.row.delivery,
+        "mergeable_check": {"since": case.at.isoformat(), "base": "f" * 40},
+    }
+    await db_session.commit()
+
+    async def run(session: Any, http: httpx.AsyncClient) -> None:
+        if loop == "pr_watch":
+            await pr_watch.tick(session, case.at, "t", http)
+        else:
+            config = github_hooks.Config(token="t", deploy={}, base_url=BASE)
+            await github_hooks.tick(session, case.at, config, http)
+
+    await _while_reading(db_engine, case, run)
+    assert _stages(case.row)[-2:] == ["merged", "release_approved"]
+    assert case.row.delivery["merges"]["o/r"]["sha"] == MERGED
+
+
 async def _deliver(
     case: Case, monkeypatch: pytest.MonkeyPatch, run_id: int, conclusion: str
 ) -> None:
@@ -528,6 +812,7 @@ async def _deliver(
             "event": "workflow_dispatch",
             "head_sha": MERGED,
             "html_url": f"{RUN_URL}/{run_id}",
+            "run_attempt": case.github.runs[run_id]["run_attempt"],
         },
     }
     await _hook(case, "workflow_run", payload)

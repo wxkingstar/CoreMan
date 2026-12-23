@@ -1920,6 +1920,7 @@ async def cancel_task(
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
+    platform = ship.dropped(child) if progress.shipping(child) else ""
     from coreman.core.bus import tasks as bus
     from coreman.core.db.models import WorkTaskRun
 
@@ -1957,6 +1958,7 @@ async def cancel_task(
     result: dict[str, Any] = {
         "ok": True,
         "next": "换 AI 员工或拆排障子任务接着推；也可以 wait_for 等别的结果",
+        **({"platform": platform} if platform else {}),
     }
     if done.closed:
         result["cascaded"] = done.line(f"{child.code} 已取消")
@@ -1973,6 +1975,11 @@ async def resolve_task(
         raise Invalid(_held(child))
     if child.assignee_user_id is None:
         raise Invalid(f"{child.code} 在 AI 员工手里，等它交付；要停就用 cancel_task")
+    if progress.shipping(child):
+        raise Invalid(
+            f"{child.code} 点过同意了，{(child.waiting_on or {}).get('human_text')}："
+            "平台做完会把结果交回你，不用记完成；确实不做了才用 cancel_task"
+        )
     child.status, child.ask, child.waiting_on = "done", None, None
     child.summary, child.closed_at = result, task_now()
     add_event(

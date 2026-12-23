@@ -826,6 +826,7 @@ async def _on_push(
         return "ignored: no token to check mergeability"
     roots = [r for r in await _repo_roots(session, ev.repo) if pr_watch.watched(r)]
     for root in roots:
+        await _lock_delivery(session, root)
         data = dict(root.delivery or {})
         data["mergeable_check"] = {"since": now.isoformat(), "base": ev.head_sha}
         root.delivery = data
@@ -895,6 +896,14 @@ async def released_sha(
     return record.sha if record is not None else ""
 
 
+def _reported(root: WorkTask, run_id: Any, ok: bool) -> bool:
+    """平台跟过的这次运行，结果已经交回了。交回时没成、后来重跑成功的不算，照常通知。"""
+    return bool(run_id) and any(
+        str(entry.get("run_id")) == str(run_id) and (not ok or entry.get("conclusion") == "success")
+        for entry in (root.delivery or {}).get("deployments") or []
+    )
+
+
 async def _on_workflow_run(
     session: AsyncSession,
     ev: GithubWebhookEvent,
@@ -931,8 +940,7 @@ async def _on_workflow_run(
     url = str(p.get("html_url") or "")
     for root in roots:
         await _lock_delivery(session, root)
-        known = [d.get("run_id") for d in (root.delivery or {}).get("deployments") or []]
-        if (p.get("id") and p["id"] in known) or await ship.busy(
+        if _reported(root, p.get("id"), ok) or await ship.busy(
             session, root, repo_url=ev.repo, env=env
         ):
             # 平台自己发的：由它跟到跑完、记结果、交回，这里不重复记。
@@ -1023,23 +1031,30 @@ async def _mergeable(
         return 0
     rows = list(
         await session.scalars(
-            select(WorkTask).where(
+            select(WorkTask)
+            .where(
                 WorkTask.parent_id.is_(None),
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 WorkTask.delivery.has_key("mergeable_check"),
             )
+            .order_by(WorkTask.id)
         )
     )
-    found = 0
+    # 先把 PR 都读回来再锁行改：等 GitHub 时平台可能刚合并完，拿旧的写回去会把它盖掉。
+    read = []
     for row in rows:
+        before = row.delivery or {}
+        parsed = parse_pr(before.get("pr_url"))
+        path = f"/repos/{parsed[0]}/pulls/{parsed[1]}" if parsed else ""
+        read.append((row, before, await _get(client, cfg.token, path) if path else None))
+    found = 0
+    for row, before, pr in read:
+        await _lock_delivery(session, row)
         data = dict(row.delivery or {})
         check = dict(data.get("mergeable_check") or {})
-        parsed = parse_pr(data.get("pr_url"))
-        pr = (
-            await _get(client, cfg.token, f"/repos/{parsed[0]}/pulls/{parsed[1]}")
-            if parsed
-            else None
-        )
+        if any(data.get(key) != before.get(key) for key in ("mergeable_check", "pr_url", "stage")):
+            # 这期间又有推送、换了 PR 或已经合并：下一轮按新的看。
+            continue
         try:
             since = datetime.fromisoformat(str(check.get("since")))
         except ValueError:

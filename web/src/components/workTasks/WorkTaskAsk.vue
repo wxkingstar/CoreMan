@@ -63,9 +63,10 @@ const planHead = computed(() => {
   if (p.same || !p.count) return t('workTasks.releasePlanNone')
   return t('workTasks.releasePlanPrs', { n: p.count })
 })
-// 仓库登记了发布步骤：点同意之后平台接着做什么。
+// 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
 const shipNote = computed(() => {
   const { merge, release } = props.ask
+  if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
   if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
   return release?.workflow ? t('workTasks.shipRelease') : ''
 })

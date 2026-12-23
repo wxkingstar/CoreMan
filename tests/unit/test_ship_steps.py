@@ -27,15 +27,25 @@ class Steps:
         self.memo: dict[str, Any] = {}
         self.at = T0
 
-    async def merge(self, seconds: float = 0) -> Any:
+    async def merge(self, seconds: float = 0, **card: Any) -> Any:
         self.at += timedelta(seconds=seconds)
         return await ship_steps.merge(
-            self.person, CARD, self.memo, self.at, who="bob", agreed_at=T0
+            self.person, {**CARD, **card}, self.memo, self.at, who="bob", agreed_at=T0
         )
 
     async def build(self, seconds: float = 0) -> Any:
         self.at += timedelta(seconds=seconds)
         return await ship_steps.build(self.person, RELEASE, self.memo, self.at, sha=MERGED)
+
+    async def dispatch(self, seconds: float = 0, **card: Any) -> Any:
+        """触发发布：落库、触发、找到运行为止。"""
+        self.at += timedelta(seconds=seconds)
+        while True:
+            result = await ship_steps.dispatch(
+                self.person, {**RELEASE, **card}, self.memo, self.at, sha=MERGED
+            )
+            if result != Later(0, result.text if isinstance(result, Later) else ""):
+                return result
 
     async def track(self, seconds: float = 0, **card: Any) -> Any:
         self.at += timedelta(seconds=seconds)
@@ -64,6 +74,10 @@ async def test_behind_branch_is_updated_first():
     assert steps.github.writes == [
         ("PUT", "/repos/o/r/pulls/7/update-branch", {"expected_head_sha": HEAD})
     ]
+    # GitHub 接下后要过一会儿才推上来：这期间只等，太久没动静才再试一次。
+    assert await steps.merge(10) == Later(10) and len(steps.github.writes) == 1
+    await steps.merge(120)
+    assert len(steps.github.writes) == 2
 
 
 @pytest.mark.parametrize(
@@ -92,6 +106,22 @@ async def test_blocked_waits_for_checks_and_never_forces():
     result = await steps.merge(60)
     assert isinstance(result, Failed) and "检查没过：verify" in result.line
     assert result.detail["checks"][0]["name"] == "verify" and steps.github.writes == []
+
+
+async def test_status_reported_by_an_outside_ci_is_waited_for():
+    """外部 CI 用提交状态报的检查：在跑就等，没过就写明是哪一项。"""
+    steps = Steps()
+    steps.github.pr["mergeable_state"] = "blocked"
+    steps.github.checks[HEAD] = [_check("lint", "success")]
+    status = {"context": "ci/build", "state": "pending", "target_url": "https://ci.example.com/9"}
+    steps.github.statuses[HEAD] = [status]
+    assert isinstance(await steps.merge(), Later)
+    assert isinstance(await steps.merge(600), Later)
+    status["state"] = "failure"
+    await steps.merge(20)
+    result = await steps.merge(60)
+    assert isinstance(result, Failed) and "检查没过：ci/build" in result.line
+    assert result.detail["checks"] == [{"name": "ci/build", "url": "https://ci.example.com/9"}]
 
 
 async def test_only_checks_that_broke_after_the_approval_stop_the_merge():
@@ -138,6 +168,38 @@ async def test_new_code_after_the_approval_is_not_merged(monkeypatch: pytest.Mon
     result = await steps.merge()
     assert isinstance(result, Failed) and result.detail["needs_review"]
     assert steps.github.writes == []
+
+
+async def test_card_without_a_commit_is_checked_against_the_report(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """发卡时没读到 PR、卡上没有提交：按报告评审的提交核对，之后推了新代码的不合并。"""
+    seen: list[str] = []
+
+    async def changed(url: str, reviewed: str, *args: Any, **kwargs: Any) -> merge_review.Delta:
+        seen.append(reviewed)
+        return merge_review.Delta(False, "改了非测试文件", "https://github.com/o/r/compare/a...b")
+
+    monkeypatch.setattr(merge_review, "delta", changed)
+    steps = Steps()
+    steps.github.pr["head"] = {"sha": "b" * 40}
+    result = await steps.merge(head="", report_commit=HEAD[:7])
+    assert isinstance(result, Failed) and result.detail["needs_review"] and seen == [HEAD[:7]]
+    steps = Steps()
+    assert isinstance(await steps.merge(head="", report_commit=HEAD[:7]), Done)
+
+
+async def test_light_card_without_a_commit_is_checked_against_the_diff(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    async def diff(*args: Any, **kwargs: Any) -> merge_review.Diff:
+        return merge_review.Diff(1, ["a.txt"], "+a", "now")
+
+    monkeypatch.setattr(merge_review, "light_diff", diff)
+    card = {"head": "", "report_commit": "", "light": True}
+    result = await Steps().merge(**card, digest="before")
+    assert isinstance(result, Failed) and "diff 变了" in result.line
+    assert isinstance(await Steps().merge(**card, digest="now"), Done)
 
 
 # ---- 等构建 ----
@@ -234,6 +296,46 @@ async def test_accepted_dispatch_without_a_run_id_is_found_by_actor():
     for _ in range(3):
         result = await ship_steps.dispatch(steps.person, RELEASE, memo, T0, sha=MERGED)
     assert isinstance(result, Later) and memo["run"] == 42 and len(steps.github.runs) == 1
+
+
+async def test_his_earlier_runs_are_not_taken_for_this_release():
+    """他以前手动发过、之后又有很多推送触发的运行：照样触发新的一次，不拿旧的当结果。"""
+    steps = Steps()
+    old = steps.github.start("promote.yml")
+    steps.github.finish(old["id"], "failure")
+    for _ in range(60):
+        steps.github.start("promote.yml", event="push")
+    result = await steps.dispatch()
+    assert isinstance(result, Later) and len(steps.github.sent("/dispatches")) == 1
+    assert steps.memo["run"] == max(steps.github.runs)
+
+
+async def test_lost_reply_is_found_under_any_of_his_accounts():
+    """他存了两个账号的令牌，触发成功的是第二个、答复丢了：找得到那次运行，不重复触发。"""
+    github = GitHub(one="one-gh", two="two-gh")
+    github.readonly, github.lose_reply = {"one"}, True
+    steps = Steps(github, "one", "two")
+    assert await steps.dispatch() == Later(5)
+    await steps.dispatch(5)
+    assert steps.memo["run"] == 42 and len(github.runs) == 1
+
+
+async def test_workflow_shared_by_environments_never_follows_another_one():
+    """几个环境用同一个流程：别的环境的运行不当成这次的，不论是顶掉它的还是等重发时他自己发的。"""
+    steps = Steps()
+    await steps.dispatch(shared=True)
+    steps.github.finish(42, "cancelled")
+    steps.github.start("promote.yml", actor="alice-gh")
+    result = await steps.track(shared=True)
+    assert isinstance(result, Failed) and "被取消了" in result.line and steps.memo["run"] == 42
+
+    steps = Steps()
+    await steps.dispatch(shared=True)
+    steps.github.fail(42, "Deploy", "The self-hosted runner lost communication with the server.")
+    assert isinstance(await steps.track(shared=True), Later)
+    steps.github.start("promote.yml")
+    await steps.dispatch(60, shared=True)
+    assert steps.memo["run"] == 44 and len(steps.github.sent("/dispatches")) == 2
 
 
 # ---- 令牌 ----

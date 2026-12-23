@@ -415,6 +415,9 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
+    if into := merge.get("into"):
+        text = f"<font color='grey'>合进 `{into}`，不是主干：合并后不会上线</font>"
+        return [{"tag": "markdown", "content": text}]
     release = merge.get("release")
     return [_ship_note(f"合并，构建好就发布到 `{release['env']}`")] if release else []
 
