@@ -389,6 +389,42 @@ async def test_list_scopes_and_filters(client: httpx.AsyncClient, db_session: As
     ).json()["data"]["total"] == 0
 
 
+async def test_list_filters_by_machine_and_provider(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    team = await _team(db_session)
+    relays = {
+        "a1": RelayServer(name="m1-claude", model_provider="claude"),
+        "a2": RelayServer(name="m1-codex", model_provider="codex"),
+        "b1": RelayServer(name="m2-claude", model_provider="claude"),
+    }
+    db_session.add_all(relays.values())
+    for relay in relays.values():
+        await attach_node(db_session, relay)
+    relays["a2"].runtime_node_id = relays["a1"].runtime_node_id
+    await db_session.commit()
+    user = await login_as(client, db_session, role="member", team_id=team.id)
+    for key in (*relays, "none"):
+        body = _bot_body(bot_key=key, credentials={"bot_id": f"id-{key}", "secret": "s-value"})
+        assert (await client.post("/api/admin/bots", json=body)).status_code == 201
+    for bot in (await db_session.execute(select(Bot).where(Bot.created_by == user.id))).scalars():
+        if bot.bot_key in relays:
+            bot.relay_server_id = relays[bot.bot_key].id
+    await db_session.commit()
+
+    async def keys(**params: str) -> list[str]:
+        r = await client.get("/api/admin/bots", params=params)
+        assert r.status_code == 200, r.text
+        assert r.json()["data"]["total"] == len(r.json()["data"]["items"])
+        return sorted(b["bot_key"] for b in r.json()["data"]["items"])
+
+    machine = str(relays["a1"].runtime_node_id)
+    assert await keys(runtime_node_id=machine) == ["a1", "a2"]
+    assert await keys(provider="claude") == ["a1", "b1"]
+    assert await keys(runtime_node_id=machine, provider="codex") == ["a2"]
+    assert await keys() == ["a1", "a2", "b1", "none"]
+
+
 async def test_list_active_tasks(client: httpx.AsyncClient, db_session: AsyncSession) -> None:
     team = await _team(db_session)
     await login_as(client, db_session, role="member", team_id=team.id)
