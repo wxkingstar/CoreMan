@@ -185,6 +185,10 @@ _DIRECT = {
     "silent_http_error": "failed",
     # 连接中断时业务系统可能已经处理了：和确认后执行一样报「不确定」，请调用方核对。
     "silent_unreachable": "unknown",
+    # 发给了自带审批的业务系统：执行与否看它的审批，平台不知道结果。
+    "system_approval_ok": "submitted",
+    "system_approval_http_error": "failed",
+    "system_approval_unreachable": "unknown",
 }
 
 

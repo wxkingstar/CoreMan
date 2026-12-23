@@ -303,6 +303,9 @@ async def test_system_scope_and_grants(cli, db_session):
     # 整份替换只改了给出的字段，白名单原样保留
     assert system.description == "客户" and system.allowed_bot_ids == [bot.id]
     # 不再开放 = 同时收回授权（服务端规则）
+    assert (await cli("systems", "set", "crm", "--own-approval", "on", "--as", "ops"))[0] == 0
+    _, out, _ = await cli("systems", "show", "crm", "--json", "--as", "ops")
+    assert json.loads(out)["own_approval"] is True
     assert (await cli("systems", "disallow", "crm", "销售", "--as", "ops"))[0] == 0
     assert await db_session.scalar(select(BotSystemGrant)) is None
     code, _, err = await cli("systems", "allow-all", "crm", "--as", "ops")
