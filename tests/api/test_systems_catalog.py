@@ -335,6 +335,42 @@ async def test_layered_tools_with_permission_filter(
     assert purposes == {"catalog"}
 
 
+async def test_one_of_several_codes_is_enough_when_the_contract_says_so(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [time.time()]
+    monkeypatch.setattr(context.time, "time", lambda: now[0])
+    either = ["stock:doc:confirm", "stock:campaign:write"]
+    assert isinstance(fake.spec, dict)
+    cancel = fake.spec["paths"]["/api/stock/documents/{id}/cancel"]["post"]
+    cancel["x-permission-any"] = either
+    args = {"system": "stock", "operation_id": "cancelDocument"}
+
+    _, member, task = await turn(db_session)
+    auth = bearer(app, task, member)
+    denied = await call(client, auth, "systems_describe", args)
+    assert denied["error"] == "permission_denied" and denied["permission_match"] == "any"
+    assert denied["required"] == denied["missing"] == either
+    assert "任意一个" in denied["message"]
+    found = await call(client, auth, "systems_search", {"query": "作废单据"})
+    item = next(i for i in found["permission_denied"] if i["operation"].startswith("cancelD"))
+    assert item["missing"] == either and item["permission_match"] == "any"
+
+    fake.permissions = ["stock:campaign:write"]
+    now[0] += context.PERMISSIONS_RECHECK_SECONDS + 1
+    detail = await call(client, auth, "systems_describe", args)
+    assert "error" not in detail
+    assert detail["permission"] == either and detail["permission_match"] == "any"
+    # Other operations still need their own codes.
+    other = {"system": "stock", "operation_id": "listDocuments"}
+    refused = await call(client, auth, "systems_describe", other)
+    assert refused["error"] == "permission_denied" and "permission_match" not in refused
+
+
 async def test_task_rechecks_stale_codes_on_denial(
     client: httpx.AsyncClient,
     app: Any,
