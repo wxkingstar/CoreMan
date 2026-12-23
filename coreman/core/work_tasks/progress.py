@@ -606,11 +606,15 @@ def fit_card(
     if fits():
         return card
 
-    # 只有长背景用折叠面板。仍超限时保留任务页入口，不截断问题或选项。
-    for i, element in enumerate(elements):
-        if element["tag"] == "collapsible_panel":
-            elements[i] = {"tag": "markdown", "content": "背景全文见任务页"}
-    return card if fits() else _overflow_card(card, row, base_url, asks)
+    # 折叠面板里都是长的背景、要看的、要做的：从最长的开始换成一句话，放得下就停，其余的还看得到。
+    # 仍超限时保留任务页入口，不截断问题或选项。
+    panels = [i for i, element in enumerate(elements) if element["tag"] == "collapsible_panel"]
+    for i in sorted(panels, key=lambda i: len(str(elements[i])), reverse=True):
+        label = elements[i]["header"]["title"]["content"].split("**")[1]
+        elements[i] = {"tag": "markdown", "content": f"{label}全文见任务页"}
+        if fits():
+            return card
+    return _overflow_card(card, row, base_url, asks)
 
 
 def _overflow_card(
