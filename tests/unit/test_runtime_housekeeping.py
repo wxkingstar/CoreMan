@@ -206,6 +206,24 @@ def test_idle_review_checkouts_from_a_node_mirror_go(root, bare):
     assert (recent / "node_modules").exists()
 
 
+def other_case(root):
+    """同一个工作目录换个大小写的写法（节点配置里写的可以和盘上的不一样）。"""
+    spelled = root.parent.with_name(root.parent.name.swapcase()) / root.name
+    if not spelled.exists():
+        pytest.skip("盘区分大小写")
+    return spelled
+
+
+def test_idle_review_checkouts_go_when_paths_differ_only_in_case(root, bare):
+    configured = other_case(root)
+    tree = review_checkout(bare, root / "review" / "web-pr1")
+    git(bare, "config", "--unset", "core.ignorecase")
+    age(tree, 4 * DAY)
+    age(bare / "worktrees" / tree.name, 4 * DAY)
+    assert housekeeping.tidy(configured, NOW)["clone"] == 1
+    assert not tree.exists() and not (bare / "worktrees" / tree.name).exists()
+
+
 def test_review_checkout_whose_mirror_is_gone_is_left_alone(root, bare, caplog):
     tree = review_checkout(bare, root / "review" / "web-pr1")
     shutil.rmtree(bare / "worktrees")
@@ -341,6 +359,17 @@ def test_idle_subagent_worktrees_lose_caches_then_go_while_their_branches_stay(r
     assert git(repo, "log", "-1", "--format=%s", "worktree-done") == "fix"
     assert (dirty / "draft.txt").exists() and not (dirty / "node_modules").exists()
     assert (recent / "node_modules").exists()
+
+
+def test_idle_subagent_worktrees_go_when_paths_differ_only_in_case(root, bare):
+    configured = other_case(root)
+    repo = clone(bare, root / "repos" / "api", deps=False)
+    tree = agent_tree(repo, "done")
+    git(repo, "config", "--unset", "core.ignorecase")
+    age(tree, 4 * DAY)
+    age(repo / ".git" / "worktrees" / tree.name, 4 * DAY)
+    assert housekeeping.tidy(configured, NOW)["clone"] == 1
+    assert not tree.exists()
 
 
 def expired(root):
