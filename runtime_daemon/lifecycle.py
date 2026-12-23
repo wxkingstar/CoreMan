@@ -36,6 +36,10 @@ PROVIDERS = ("claude", "codex", "opencode", "antigravity")
 SOCKET_PATH_LIMIT = 100
 BUNDLE_LIMIT = 150 * 1024 * 1024
 UNPACKED_LIMIT = 400 * 1024 * 1024
+MANIFEST_NAME = "SOURCE-MANIFEST.json"
+# Held by ``coreman-runtime --activate`` while it waits: the daemon exits at its next idle
+# moment for as long as the lock is held. The kernel drops it if the installer dies.
+SWITCH_LOCK = "switch.lock"
 
 
 class FatalConfigError(RuntimeError):
@@ -392,6 +396,55 @@ def check_release(release: Path) -> None:
             )
     except (OSError, subprocess.SubprocessError) as exc:
         raise InstallError("新版本自检失败，安装包可能与本机平台不匹配或已损坏") from exc
+
+
+def manifest_digest(content: str | bytes) -> str | None:
+    try:
+        value = json.loads(content)["source_digest"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def release_digest(release: Path) -> str | None:
+    """Digest of the daemon sources a release was built from; None when it is not recorded."""
+    try:
+        return manifest_digest((release / MANIFEST_NAME).read_bytes())
+    except OSError:
+        return None
+
+
+def bundle_digest(data: bytes) -> str | None:
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        try:
+            member = archive.extractfile(MANIFEST_NAME)
+        except KeyError:
+            return None
+        return manifest_digest(member.read()) if member else None
+
+
+def prepared_path(data_dir: Path) -> Path:
+    return data_dir / "prepared.json"
+
+
+def read_prepared(data_dir: Path) -> Path | None:
+    """The checked release waiting for ``--activate``, or None."""
+    try:
+        release = Path(json.loads(prepared_path(data_dir).read_text())["release"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return release if release.is_dir() else None
+
+
+def write_prepared(data_dir: Path, release: Path) -> None:
+    write_private(prepared_path(data_dir), json.dumps({"release": str(release)}))
+
+
+def discard_prepared(data_dir: Path) -> None:
+    release = read_prepared(data_dir)
+    prepared_path(data_dir).unlink(missing_ok=True)
+    if release is not None:
+        shutil.rmtree(release, ignore_errors=True)
 
 
 def prune_releases(data_dir: Path, keep: Iterable[Path]) -> list[Path]:
