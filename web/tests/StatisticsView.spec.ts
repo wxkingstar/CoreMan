@@ -1,6 +1,6 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import ElementPlus from 'element-plus'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => ({ user: { role: 'member' } }) }))
 vi.mock('@/api/statistics', async () => {
   const actual = await vi.importActual('@/api/statistics')
@@ -9,7 +9,9 @@ vi.mock('@/api/statistics', async () => {
 import { statistics } from '@/api/statistics'
 import StatisticsView from '@/views/StatisticsView.vue'
 import { i18n } from '@/i18n'
+import { setDisplayZone } from '@/utils/displayZone'
 
+beforeEach(() => setDisplayZone('Asia/Shanghai'))
 afterEach(() => vi.unstubAllGlobals())
 
 it('labels missing costs as unmeasured and hides price management from members', async () => {
@@ -72,4 +74,41 @@ it('loads today in the selected timezone and draws hourly bars for a single day'
   expect(vi.mocked(statistics.get).mock.lastCall?.[0]).toMatchObject({ start: yesterday, end: yesterday })
   expect(wrapper.findAll('svg[role=img] rect title')).toHaveLength(24)
   wrapper.unmount()
+})
+
+it('offers 7, 30 and 90 day ranges and follows the time zone chosen in the top bar', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-09-20T02:00:00Z') })
+  try {
+    const base = { timezone: '', total: { messages: 0, users: 0, bots: 0, cost_usd: null, cost_usd_measured: 0 }, daily: [], by_bot: [], by_user: [] }
+    vi.mocked(statistics.get).mockReset()
+    vi.mocked(statistics.get).mockImplementation(async params => ({ ...base, start: params?.start ?? '2026-09-01', end: params?.end ?? '2026-09-02' }) as never)
+    const wrapper = mount(StatisticsView, { global: { plugins: [ElementPlus, i18n] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('.statistics-filters .el-select').exists()).toBe(false)
+    const click = async (label: string) => { await wrapper.get(`.statistics-filters button[aria-label="${label}"]`).trigger('click'); await flushPromises() }
+    const last = () => vi.mocked(statistics.get).mock.lastCall?.[0]
+    await click('过去 7 天')
+    expect(last()).toEqual({ start: '2026-09-14', end: '2026-09-20', timezone: 'Asia/Shanghai' })
+    await click('过去 30 天')
+    expect(last()).toEqual({ start: '2026-08-22', end: '2026-09-20', timezone: 'Asia/Shanghai' })
+    await click('过去 90 天')
+    expect(last()).toEqual({ start: '2026-06-23', end: '2026-09-20', timezone: 'Asia/Shanghai' })
+    setDisplayZone('America/New_York')
+    await flushPromises()
+    expect(last()).toEqual({ start: '2026-06-23', end: '2026-09-20', timezone: 'America/New_York' })
+    // 此刻纽约还是 9 月 19 日。
+    await click('过去 7 天')
+    expect(last()).toEqual({ start: '2026-09-13', end: '2026-09-19', timezone: 'America/New_York' })
+    // 加载途中切时区：这次结束后按新时区再取一次。
+    let finish: (value: never) => void = () => {}
+    vi.mocked(statistics.get).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    await click('过去 7 天')
+    setDisplayZone('Asia/Shanghai')
+    await flushPromises()
+    finish({ ...base, start: '2026-09-13', end: '2026-09-19' } as never)
+    await flushPromises()
+    expect(last()).toMatchObject({ timezone: 'Asia/Shanghai' })
+    wrapper.unmount()
+  } finally { vi.useRealTimers() }
 })

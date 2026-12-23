@@ -242,22 +242,36 @@ onMounted(async () => {
       <p class="cm-page-intro">
         {{ t('workspace.intro.bots') }}
       </p>
-      <el-tooltip
-        :disabled="canCreate"
-        :content="t('bots.needTeam')"
-        placement="top"
-      >
-        <span>
-          <el-button
-            type="primary"
-            :disabled="!canCreate"
-            data-test="create-bot"
-            @click="openCreate"
-          >
-            {{ t('bots.create') }}
-          </el-button>
-        </span>
-      </el-tooltip>
+      <div class="header-actions">
+        <el-button
+          data-test="go-statistics"
+          @click="router.push({ name: 'statistics' })"
+        >
+          {{ t('menu.statistics') }}
+        </el-button>
+        <el-button
+          data-test="go-runtimes"
+          @click="router.push({ name: 'relays' })"
+        >
+          {{ t('menu.relays') }}
+        </el-button>
+        <el-tooltip
+          :disabled="canCreate"
+          :content="t('bots.needTeam')"
+          placement="top"
+        >
+          <span>
+            <el-button
+              type="primary"
+              :disabled="!canCreate"
+              data-test="create-bot"
+              @click="openCreate"
+            >
+              {{ t('bots.create') }}
+            </el-button>
+          </span>
+        </el-tooltip>
+      </div>
     </div>
 
     <el-radio-group
@@ -388,16 +402,6 @@ onMounted(async () => {
           <div class="muted">
             {{ row.bot_key }}
           </div>
-        </template>
-      </el-table-column>
-      <el-table-column
-        :label="t('bots.platform')"
-        width="100"
-      >
-        <template #default="{ row }: { row: BotOut }">
-          <el-tag size="small">
-            {{ t(`platforms.${row.platform}`) }}
-          </el-tag>
         </template>
       </el-table-column>
       <el-table-column
@@ -655,6 +659,12 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.header-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.header-actions .el-button + .el-button { margin-left: 0; }
+/* 窄屏放不下时按钮单独占一行，不挤标题。 */
+@media (max-width: 640px) {
+  .page-header.cm-page-header > .header-actions { grid-column: 1 / -1; grid-row: 3; justify-self: start; }
+}
 .scope { margin-bottom: 12px; }
 .muted { color: var(--el-text-color-secondary); font-size: 12px; }
 .active-btn { padding: 0; border: 0; background: none; cursor: pointer; }
