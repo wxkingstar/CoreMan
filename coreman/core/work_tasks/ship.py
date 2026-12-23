@@ -981,14 +981,18 @@ def _paused(waiting: dict[str, Any]) -> Later:
     )
 
 
+def _of(step: dict[str, Any]) -> str:
+    """几个仓库一起做的，每句话前面写明说的是哪个仓库；只有一个仓库的不写。"""
+    return f"{step['name']}：" if step.get("name") else ""
+
+
 def _named(step: dict[str, Any], result: Outcome) -> Outcome:
-    """几个仓库一起做的，每句话前面写明说的是哪个仓库。"""
-    name = step.get("name")
+    name = _of(step)
     if not name or isinstance(result, NeedToken):
         return result
     if isinstance(result, Later):
-        return replace(result, text=f"{name}：{result.text}") if result.text else result
-    return replace(result, line=f"{name}：{result.line}") if result.line else result
+        return replace(result, text=f"{name}{result.text}") if result.text else result
+    return replace(result, line=f"{name}{result.line}") if result.line else result
 
 
 async def _step(job: _Job) -> Outcome:
@@ -1543,7 +1547,7 @@ async def _merged(
             root,
             "merged",
             url=url,
-            note=f"平台合并，提交 {commit[:7]}" if commit else result.line,
+            note=f"{_of(job.step)}平台合并，提交 {commit[:7]}" if commit else result.line,
         )
     merging = any(step["do"] == "merge" for step in job.rest)
     if releases and not merging and all(card.get("last") for card in releases) and user is not None:
@@ -1573,18 +1577,20 @@ def _deployment(
 
 
 async def _release_failed(
-    session: AsyncSession, row: WorkTask, card: dict[str, Any], memo: dict[str, Any], why: str
+    session: AsyncSession, row: WorkTask, step: dict[str, Any], memo: dict[str, Any], why: str
 ) -> None:
     """触发过的发布没成：在这件事上记一条。"""
     root = await delivery.root_of(session, row)
     if not memo.get("run") or root.goal_kind != "development":
         return
     await session.refresh(root, with_for_update=True)
+    card = step["card"]
     entry = {
         **_deployment(card, memo, "failure", delivery.merge_sha(root, _repo(card))),
         **({"failed": why.split("\n")} if why else {}),
     }
-    delivery.add_deployment(session, root, entry, text=f"{entry['env']} 环境发布没成功")
+    text = f"{_of(step)}{entry['env']} 环境发布没成功"
+    delivery.add_deployment(session, root, entry, text=text)
 
 
 def _release_card(cards: list[dict[str, Any]], many: bool) -> str:
@@ -1655,7 +1661,7 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
                 "merge_sha": job.sha if verified else "",
                 "tag": str(detail.get("tag") or ""),
             },
-            text=f"{env} 环境发布成功" + (f"（版本 {version}）" if version else ""),
+            text=f"{_of(job.step)}{env} 环境发布成功" + (f"（版本 {version}）" if version else ""),
         )
     waiting["sent"] = [*(waiting.get("sent") or []), {**card, "verified": verified}]
     waiting["still_open"] = [*(waiting.get("still_open") or []), *job.still_open]
@@ -1664,9 +1670,8 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
     live = verified and card.get("workflow") and not card.get("next_env") and not unfinished
     if live and development:
         root.delivery = {**(root.delivery or {}), "release_url": url, "version": version}
-        delivery.record_system(
-            session, root, "released", url=url, note=f"平台核对过线上版本 {version}"
-        )
+        note = f"{_of(job.step)}平台核对过线上版本 {version}"
+        delivery.record_system(session, root, "released", url=url, note=note)
         await group_manage.sync_name(session, root)
 
 
@@ -1812,7 +1817,7 @@ async def _finish(
     )
     if not ok and step["do"] == "release":
         failed = str(result.detail.get("failed") or "")
-        await _release_failed(session, row, step["card"], waiting["memo"], failed)
+        await _release_failed(session, row, step, waiting["memo"], failed)
     if waiting.get("ask_id") and base_url:
         shown = "\n".join(lines) if many else line
         await cards.close_ask(session, row, str(waiting["ask_id"]), shown, base_url, step="shipped")

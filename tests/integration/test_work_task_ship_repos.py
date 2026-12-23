@@ -99,6 +99,16 @@ async def _question(case: Case, out: dict[str, Any]) -> WorkTask:
     return found
 
 
+async def _told(case: Case, kind: str) -> list[str]:
+    """这件事的经过里这一类的话，按先后。"""
+    found = await case.db.scalars(
+        select(WorkTaskEvent.human_text)
+        .where(WorkTaskEvent.work_task_id == case.row.id, WorkTaskEvent.kind == kind)
+        .order_by(WorkTaskEvent.id)
+    )
+    return [text or "" for text in found]
+
+
 def _writes(github: GitHub, part: str) -> list[str]:
     """写操作按先后落在哪些仓库上。"""
     return ["/".join(path.split("/")[2:4]) for _, path, _ in github.writes if part in path]
@@ -158,6 +168,16 @@ async def test_one_approval_merges_all_then_ships_in_order(
         "web：平台已以bob的身份合并（提交 ddddddd）",
         f"r：平台已以bob的身份发布到 sand（版本 {TAG}）",
         f"web：平台已以bob的身份发布到 sand（版本 {web.tag}）",
+    ]
+    # 经过里每一条都看得出是哪个仓库。
+    assert [text for text in await _told(case, "stage") if "平台看到的" in text] == [
+        "阶段：已合并（平台看到的），r：平台合并，提交 ccccccc",
+        "阶段：已合并（平台看到的），web：平台合并，提交 ddddddd",
+        f"阶段：已上线（平台看到的），web：平台核对过线上版本 {web.tag}",
+    ]
+    assert await _told(case, "deploy") == [
+        f"r：sand 环境发布成功（版本 {TAG}）",
+        f"web：sand 环境发布成功（版本 {web.tag}）",
     ]
     note = await case.note()
     assert "r、web：线上版本已核对，包含这次合并：不用再派人核对，直接交付" in note
@@ -279,6 +299,7 @@ async def test_failure_halfway_stops_the_rest_and_goes_on_later(
     await case.tick(10)
     assert first.status == "done" and _writes(case.github, "/dispatches") == ["o/r"]
     assert first.summary.startswith("同意，合并并上线；r、web 已合并，r：sand 发布没成功")
+    assert await _told(case, "deploy") == ["r：sand 环境发布没成功"]
     note = await case.note()
     assert (
         "release_env=sand、release_repo=https://github.com/o/r、more 里的 release_repo 是" in note
