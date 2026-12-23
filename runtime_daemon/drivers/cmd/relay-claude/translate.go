@@ -161,6 +161,16 @@ func (t *sseTranslator) feed(w http.ResponseWriter, flusher http.Flusher, line s
 		t.sawRateLimit = true
 	}
 
+	if event.Type == "system" && event.Subtype == "init" {
+		// A server that failed to connect has no tools this turn; the platform
+		// logs it, since a sandboxed node keeps no logs of its own.
+		if servers := platformMCPs(event.MCPServers); len(servers) > 0 {
+			log.Printf("MCP servers: %v", servers)
+			w.Write(runtimeFrame("mcp_servers", servers)) //nolint:errcheck
+			flusher.Flush()
+		}
+	}
+
 	if event.Type == "stream_event" && event.Event != nil {
 		var streamEvt streamAPIEvent
 		if err := json.Unmarshal(event.Event, &streamEvt); err != nil {

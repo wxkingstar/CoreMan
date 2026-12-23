@@ -40,7 +40,7 @@ const en = {
     confirmRevoke: "Stop CoreMan access for “{name}” and attempt to revoke the Feishu access credentials?",
     revoked: "CoreMan access stopped and Feishu access credentials revoked", loadError: 'Unable to load authorizations. Please retry.', revokeError: 'Unable to revoke access. Please retry.',
     pendingHint: 'Complete authorization in your Feishu private conversation, then refresh this page.',
-    reconnectHint: 'To reconnect, privately message this Feishu AI employee: “{command}”.',
+    reconnectHint: 'The authorization is no longer in effect, so {name} cannot read your Feishu. To reauthorize, send only “{command}” to {name} in a private Feishu chat, choose the permissions on the card within 10 minutes, then open the authorization link and agree.',
     status: { selecting: 'Choosing authorization tier', connected: 'Connected', pending: 'Pending authorization', expired: 'Expired', revoked: 'Access stopped' },
   },
   myWecom: {

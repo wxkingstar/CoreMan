@@ -22,6 +22,7 @@ from coreman.core.relay.sse import (
     FinishEvent,
     ImageDelta,
     LiveJoinedEvent,
+    McpStatusEvent,
     PlanUpdate,
     RateLimitEvent,
     RelayErrorEvent,
@@ -37,6 +38,7 @@ from coreman.runtime.worker.chat.base import ChatStageBase
 from coreman.runtime.worker.chat.models import Outcome, Prepared
 from coreman.runtime.worker.chat.reply_images import ReplyImages
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.mcp_status import log_mcp_status
 
 
 async def _guard_state(ctx: TaskContext) -> tuple[bool, str | None, bool, bool] | None:
@@ -280,6 +282,9 @@ class ConverseStage(ChatStageBase):
         if isinstance(event, RuntimeObservationEvent):
             out.runtime_seat_id = event.seat_id
             out.state_mirrored = event.state_mirror
+            return
+        if isinstance(event, McpStatusEvent):
+            log_mcp_status(ctx.log, event)
             return
         if isinstance(event, ActualModelEvent):
             out.actual_model = event.model
