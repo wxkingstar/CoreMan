@@ -388,7 +388,7 @@ SILENT = {"silent": True, "allowed_writes": ["growth.saveResult"]}
 
 
 async def test_silent_only_runs_as_the_service_account_without_any_chat(db_engine, db_session):
-    _, svc, client = await _silent_only(db_session)
+    bot, svc, client = await _silent_only(db_session)
     row, created = await _create(db_session, client, request_id="lead-1", **SILENT)
     assert created and row.silent and row.user_id == svc.id
     again, created = await _create(
@@ -410,6 +410,8 @@ async def test_silent_only_runs_as_the_service_account_without_any_chat(db_engin
     assert await db_session.scalar(select(OutboxItem)) is None
     log = await db_session.scalar(select(ChatLog).where(ChatLog.task_id == task.id))
     assert log.user_id == svc.id and log.chat_type == "single"
+    # 会话号是任务自己的会话键，不是服务账号和这位员工的私聊。
+    assert await db_session.get(UserReached, (bot.id, svc.id)) is None
     view = await service.view(db_session, row)
     assert view["status"] == "succeeded" and view["silent"] is True
     assert view["conversation"] == {"target": "none", "new_session": True}
