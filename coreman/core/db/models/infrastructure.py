@@ -90,6 +90,9 @@ class BusinessSystem(TimestampMixin, Base):
     proxy_calls_per_turn: Mapped[int] = mapped_column(Integer, server_default=text("3000"))
     # 批量执行时每项发出前等多久（毫秒），用来给业务系统限速。
     batch_interval_ms: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+    # 平台代理：契约里声明 `approval: system` 的 write 操作由系统自己审批，平台不再发确认卡。
+    # 声明来自业务系统，信不信由管理员在这里决定。
+    own_approval: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     version: Mapped[int] = mapped_column(Integer, server_default=text("1"))
     __mapper_args__ = {"version_id_col": version}
 

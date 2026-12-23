@@ -388,3 +388,24 @@ def test_json_pointer() -> None:
     document = json.loads('{"data": {"a/b": [1, {"c~d": "x"}]}}')
     assert resolve_pointer(document, "/data/a~1b/1/c~0d") == "x"
     assert resolve_pointer(document, "/data/missing") is None
+
+
+def test_approval_is_kept_only_when_the_system_declares_it() -> None:
+    def spec_with(agent: dict[str, Any]) -> dict[str, Any]:
+        spec = extended_spec()
+        spec["paths"]["/api/stock/documents"]["post"]["x-agent"] = agent
+        return spec
+
+    def compiled(agent: dict[str, Any]) -> Any:
+        out = compile_spec(spec_with(agent), spec_url=SPEC_URL, base_url=BASE_URL)
+        return out.compiled["operations"]["createDraft"]["approval"]
+
+    def flagged(agent: dict[str, Any]) -> bool:
+        found = contract.lint(spec_with(agent))
+        return any(f["rule"] == "contract-operation-x-agent" for f in found)
+
+    good = {"risk": "write", "approval": "system"}
+    assert compiled(good) == "system" and not flagged(good)
+    assert compiled({"risk": "write"}) is None
+    for bad in (True, "platform", None):
+        assert compiled({"approval": bad}) is None and flagged({"approval": bad})
