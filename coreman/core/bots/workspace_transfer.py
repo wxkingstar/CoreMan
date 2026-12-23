@@ -1512,6 +1512,8 @@ async def prepare_switch(
             if not same_directory and old and occupied and not live:
                 bot.workspace_phase = "确认是否为共享存储"
                 await session.commit()
+                # 只有默认会用的那个目录说明得了这两台节点的工作区是不是共用的，自选的说明不了。
+                usual = directory == await planned_path(session, bot, target)
                 probed = True
                 try:
                     shared = await shared_directory(bot, old, target, directory, cipher)
@@ -1527,10 +1529,10 @@ async def prepare_switch(
                             "请确认两端运行时在线后重试",
                         ) from exc
                     probed = False
-                    if directory == await planned_path(session, bot, target):
+                    if usual:
                         known = await workspace_restore.find(session, bot, target)
                         live = shared = known is not None and known.live
-                if probed and old.runtime_node_id and target.runtime_node_id:
+                if probed and usual and old.runtime_node_id and target.runtime_node_id:
                     # 记下这两台节点是不是同一份目录：自动切换据此判断换过去要不要搬文件。
                     try:
                         async with session.begin_nested():

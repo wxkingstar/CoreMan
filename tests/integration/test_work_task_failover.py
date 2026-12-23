@@ -9,7 +9,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
 from coreman.core.bots import (
@@ -31,6 +31,7 @@ from coreman.core.db.models import (
     Memory,
     RelayServer,
     RuntimeNode,
+    RuntimeNodeLink,
     Task,
     User,
     UserIdentity,
@@ -838,6 +839,26 @@ async def test_what_kind_of_workspace_the_target_has(db_session: AsyncSession) -
     await node_links.record(db_session, s.node.id, s.spare.runtime_node_id, True, datetime.now(UTC))
     assert await find() == workspace_restore.Place(live=True)
     # 他的目录不在那块盘上（不在节点的工作区根目录里）：换过去会落在另一个目录上。
+    inside, s.bot.working_dir = s.bot.working_dir, f"/srv/elsewhere/{s.bot.bot_key}"
+    assert await find() is None
+    s.bot.working_dir = inside
+    # 两台没有直接探明过，都和第三台挂着同一块盘。
+    third = await other_relay(db_session, "node-3")
+    await db_session.execute(delete(RuntimeNodeLink))
+    for node_id in (s.node.id, s.spare.runtime_node_id):
+        await node_links.record(db_session, third.runtime_node_id, node_id, True, datetime.now(UTC))
+    assert await find() == workspace_restore.Place(live=True)
+    await db_session.execute(delete(RuntimeNodeLink))
+    assert await find() is None
+    # 原来那台机器重新安装出来的：没报过本机指纹时要主机名对得上，否则可能是换上来的另一台。
+    spare = await db_session.get(RuntimeNode, s.spare.runtime_node_id)
+    assert spare is not None
+    spare.created_at, spare.username = datetime.now(UTC), s.node.username
+    for hostname, same in (("another", False), (s.node.hostname, True)):
+        spare.hostname = hostname
+        await db_session.flush()
+        assert (await find() == workspace_restore.Place(live=True)) is same
+    # 目录在工作区外面的，换过去落在工作区里，不是那一份。
     s.bot.working_dir = f"/srv/elsewhere/{s.bot.bot_key}"
     assert await find() is None
 

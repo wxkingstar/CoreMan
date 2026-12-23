@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import UTC, datetime, timedelta
 
@@ -11,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.bots.auto_switch import card_target, mode, plan_switch
 from coreman.core.db.models import Bot, RelayServer, RuntimeNode, Team, User
 from coreman.core.relay import node_links
+from tests.fakes.runtime_node import add_node
 from tests.integration.auto_switch_helpers import (
     account_quota,
     backend,
@@ -437,6 +439,123 @@ async def test_node_links_keep_the_latest_probe_result(db_session: AsyncSession)
     await node_links.record(db_session, other.runtime_node_id, node.id, False, now)
     await db_session.commit()
     assert await node_links.shared_with(db_session, node.id) == set()
+
+
+async def _node(
+    session: AsyncSession,
+    name: str,
+    root: str,
+    seen: datetime | None,
+    born: datetime,
+    **values: str,
+) -> RuntimeNode:
+    """一台节点：`born` 注册，`seen` 最后一次连上。"""
+    node = await add_node(
+        session, name=name, workspace_root=root, created_at=born, heartbeat_at=seen
+    )
+    for key, value in values.items():
+        setattr(node, key, value)
+    await session.flush()
+    return node
+
+
+async def test_where_a_directory_can_be_seen_from(db_session: AsyncSession) -> None:
+    """挂着同一块盘的，隔着一台也算，盘挂在哪按各台的工作区换算；机器重新安装过的，前后两个节点都算。"""
+    now = datetime.now(UTC)
+    ago, month = now - timedelta(days=1), now - timedelta(days=30)
+    old = await _node(db_session, "a", "/mnt/a", ago, month, machine_fingerprint="m1")
+    beside = await _node(db_session, "b", "/mnt/b", now, month, machine_fingerprint="m2")
+    far = await _node(db_session, "c", "/mnt/c", now, month, machine_fingerprint="m3")
+    again = await _node(db_session, "a2", "/mnt/a", now, now, machine_fingerprint="m1")
+    await _node(db_session, "d", "/mnt/a", now, now, machine_fingerprint="m4")
+    await node_links.record(db_session, old.id, beside.id, True, now)
+    await node_links.record(db_session, beside.id, far.id, True, now)
+
+    async def seen(node: RuntimeNode, path: str) -> set[tuple[uuid.UUID, str]]:
+        return await node_links.seen_at(db_session, node, path)
+
+    everywhere = {
+        (old.id, "/mnt/a/x"),
+        (again.id, "/mnt/a/x"),
+        (beside.id, "/mnt/b/x"),
+        (far.id, "/mnt/c/x"),
+    }
+    # 从哪台看都一样：新装出来的节点还没探过，用的是原来那个节点探明的。
+    assert await seen(old, "/mnt/a/x") == everywhere
+    assert await seen(again, "/mnt/a/x") == everywhere
+    assert await seen(far, "/mnt/c/x") == everywhere
+    # 不在工作区里的，说不出它在共用盘的另一台上是哪里。
+    assert await seen(old, "/srv/x") == {(old.id, "/srv/x"), (again.id, "/srv/x")}
+
+
+@pytest.mark.parametrize(
+    ("marks", "since", "changed", "loose", "sure"),
+    [
+        (("m1", "m1"), 1, "hostname", True, True),
+        (("m1", "m2"), 1, None, False, False),
+        # 有一边没报过指纹：看主机名和系统用户。
+        ((None, None), 1, None, True, True),
+        (("m1", None), 1, "hostname", True, False),
+        ((None, "m1"), 1, "username", True, False),
+        # 新的注册之后原来那个又连上过，或者从没连上过。
+        (("m1", "m1"), -1, None, False, False),
+        (("m1", "m1"), None, None, False, False),
+    ],
+)
+async def test_which_nodes_count_as_one_machine_installed_twice(
+    db_session: AsyncSession,
+    marks: tuple[str | None, str | None],
+    since: int | None,
+    changed: str | None,
+    loose: bool,
+    sure: bool,
+) -> None:
+    now = datetime.now(UTC)
+    last = None if since is None else now - timedelta(minutes=since)
+    old = await _node(db_session, "a", "/mnt/a", last, now - timedelta(days=30))
+    again = await _node(db_session, "a2", "/mnt/a", now, now)
+    old.machine_fingerprint, again.machine_fingerprint = marks
+    if changed is not None:
+        setattr(again, changed, "another")
+    await db_session.flush()
+    for one, other in ((old, again), (again, old)):
+        for strict, found in ((False, loose), (True, sure)):
+            seen = await node_links.seen_at(db_session, one, "/mnt/a/x", sure=strict)
+            assert ((other.id, "/mnt/a/x") in seen) is found, (one.name, strict)
+
+
+async def test_a_wrong_guess_does_not_hide_the_right_place(db_session: AsyncSession) -> None:
+    """b 早就断了、没报过指纹，后来注册的 c2 看着也像它重新安装的；c2 其实是 c 重新安装的，目录在
+    c 的路径上。猜的那个不能占了位置。"""
+    now = datetime.now(UTC)
+    month = now - timedelta(days=30)
+    here = await _node(db_session, "a", "/mnt/a", now, month)
+    gone = await _node(db_session, "b", "/mnt/b", now - timedelta(days=3), month)
+    old = await _node(db_session, "c", "/mnt/c", now - timedelta(days=1), month)
+    again = await _node(db_session, "c2", "/mnt/c", now, now)
+    await node_links.record(db_session, here.id, gone.id, True, now)
+    await node_links.record(db_session, gone.id, old.id, True, now)
+    seen = await node_links.seen_at(db_session, here, "/mnt/a/x")
+    assert (again.id, "/mnt/c/x") in seen
+
+
+async def test_nested_workspaces_do_not_go_round_forever(db_session: AsyncSession) -> None:
+    """重新安装时工作区换成了外面一层，前后两个节点又都连着同一块共享盘：换算不会没完没了。"""
+    now = datetime.now(UTC)
+    old = await _node(db_session, "a", "/mnt/in", now - timedelta(days=1), now - timedelta(days=30))
+    again = await _node(db_session, "a2", "/mnt", now, now)
+    disk = await _node(db_session, "b", "/disk", now, now - timedelta(days=30), hostname="b")
+    await node_links.record(db_session, old.id, disk.id, True, now)
+    await node_links.record(db_session, again.id, disk.id, True, now)
+    async with asyncio.timeout(10):
+        seen = await node_links.seen_at(db_session, old, "/mnt/in/x", sure=True)
+    assert seen == {
+        (old.id, "/mnt/in/x"),
+        (again.id, "/mnt/in/x"),
+        (again.id, "/mnt/x"),
+        (disk.id, "/disk/x"),
+        (disk.id, "/disk/in/x"),
+    }
 
 
 async def test_mode_setting_defaults_to_observe_and_ignores_garbage(  # type: ignore[no-untyped-def]

@@ -57,7 +57,14 @@ from coreman.core.settings_store import SettingsStore
 from coreman.core.work_tasks import failover, service, wakeups
 from coreman.runtime.worker.relay_switch import RelaySwitchHandler
 from runtime_daemon.agent import Agent, OperationError
-from tests.integration.auto_switch_helpers import account_quota, other_relay, set_mode
+from tests.fakes.runtime_node import add_node
+from tests.integration.auto_switch_helpers import (
+    account_quota,
+    backend,
+    bring_online,
+    other_relay,
+    set_mode,
+)
 from tests.integration.evacuate_helpers import crew, events, switch_tasks
 from tests.integration.worker_helpers import MASTER, build_ctx
 
@@ -464,6 +471,20 @@ async def _away(session: AsyncSession, nodes: Nodes) -> Any:
     return row
 
 
+async def _installed_again(session: AsyncSession, nodes: Nodes) -> RelayServer:
+    """node-1 断着，那台机器重新安装了 Runtime：平台上多出一个在线的节点，看到的还是原来的目录。"""
+    old = await session.get(RuntimeNode, nodes.old.runtime_node_id)
+    assert old is not None
+    old.heartbeat_at = NOW - timedelta(minutes=2)
+    fresh = await add_node(session, name="node-1-again", workspace_root=old.workspace_root)
+    fresh.hostname, fresh.username = old.hostname, old.username
+    await bring_online(session, fresh, {"claude": backend()})
+    relay = await other_relay(session, "node-1-again", node=fresh)
+    nodes.agents[relay.id] = nodes.agents[nodes.old.id]
+    await session.commit()
+    return relay
+
+
 async def _queue(engine: AsyncEngine, start: int = 0) -> int:
     """节点断满十分钟（从 `start` 分钟起看），返回排上了几个切换作业。"""
     factory = make_session_factory(engine)
@@ -608,6 +629,41 @@ async def test_the_shared_directory_keeps_what_was_written_last(
     assert await _copies(db_session) == [] and nodes.bot.workspace_env_note is None
 
 
+async def test_the_machine_installed_again_goes_on_where_it_stopped(
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+    nodes: Nodes,
+    backup: dict[str, str],
+) -> None:
+    """原来那台机器重新安装成了新节点：目录里的就是断开前最后的样子，先去那里，不去留着旧目录的
+    node-2；什么都不用恢复，也没有留下什么。"""
+    nodes.down.clear()
+    where = {"working_dir": str(nodes.source), "bot_id": str(nodes.bot.id)}
+    await nodes(nodes.old, None, "workspace-init", {**where, "content": "# 断开前刚改的\n"})
+    nodes.down.add(nodes.old.id)
+    db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", NOW - timedelta(hours=1)))
+    await _away(db_session, nodes)
+    again = await _installed_again(db_session, nodes)
+    nodes.calls.clear()
+
+    async def needless(*_args: object, **_kwargs: object) -> Any:
+        raise AssertionError("就是那份目录：技能不用重装，也不用再探一遍")
+
+    monkeypatch.setattr(switch_relay, "reinstall_after_switch", needless)
+    monkeypatch.setattr(workspace_transfer, "shared_directory", needless)
+    done = await _fail_over(db_engine, db_session)
+    assert done.result["ok"] is True, done.result
+    await db_session.refresh(nodes.bot)
+    assert (nodes.bot.relay_server_id, nodes.bot.working_dir) == (again.id, str(nodes.source))
+    assert (nodes.source / "AGENTS.md").read_text() == "# 断开前刚改的\n"
+    assert nodes.written() == [] and "deploy-memory" not in {name for name, _ in nodes.calls}
+    # 只有 node-2 上那份早就在的旧副本。
+    (kept,) = await _copies(db_session)
+    assert (kept.relay_server_id, kept.stage) == (nodes.target.id, "full")
+    assert nodes.bot.workspace_env_note is None
+
+
 async def _by_hand(
     engine: AsyncEngine, session: AsyncSession, nodes: Nodes, directory: Path | None = None
 ) -> None:
@@ -655,17 +711,26 @@ async def test_moving_by_hand_keeps_what_is_newer_there_and_what_was_left(
     assert note is not None and "git fetch" in (workspace_env.note_text(note) or "")
 
 
+@pytest.mark.parametrize("again", [False, True])
 async def test_moving_by_hand_to_the_same_directory_changes_nothing_in_it(
     db_engine: AsyncEngine,
     db_session: AsyncSession,
     monkeypatch: pytest.MonkeyPatch,
     nodes: Nodes,
+    again: bool,
 ) -> None:
-    """node-1 断着探不了，以前探明过两边是同一份：不重装技能，也不拿平台存的记忆去换。"""
+    """node-1 断着探不了，以前探明过两边是同一份，或者那台机器重新安装成了新节点：不重装技能，也不拿
+    平台存的记忆去换。"""
     copy = await db_session.scalar(select(WorkspaceCopy))
     assert copy is not None
-    copy.source, copy.stage, copy.left_at = "node", "found", None
-    copy.error_code = stale_copies.SHARED
+    if again:
+        await db_session.delete(copy)
+        where = {"working_dir": str(nodes.source), "bot_id": str(nodes.bot.id)}
+        nodes.agents[nodes.old.id].dispatch({"type": "workspace-init", **where})
+        nodes.target = await _installed_again(db_session, nodes)
+    else:
+        copy.source, copy.stage, copy.left_at = "node", "found", None
+        copy.error_code = stale_copies.SHARED
     db_session.add(_memory(nodes.bot, "MEMORY.md", "一小时前的", NOW - timedelta(hours=1)))
     nodes.calls.clear()
 
@@ -744,10 +809,16 @@ async def test_a_move_that_fails_leaves_the_employee_where_it_was(
     assert await _queue(db_engine, start=30) == 1
 
 
+@pytest.mark.parametrize("again", [False, True])
 async def test_work_left_on_the_node_is_not_overwritten_later(
-    db_engine: AsyncEngine, db_session: AsyncSession, nodes: Nodes, backup: dict[str, str]
+    db_engine: AsyncEngine,
+    db_session: AsyncSession,
+    nodes: Nodes,
+    backup: dict[str, str],
+    again: bool,
 ) -> None:
-    """换走之后原节点恢复，换到的那台额度又用完了：平台不把文件复制回原节点、盖掉没推送的改动。"""
+    """换走之后原节点恢复（或者那台机器重新安装成了新节点），换到的那台额度又用完了：平台不把文件复制
+    回去、盖掉没推送的改动。"""
     nodes.down.clear()
     where = {"working_dir": str(nodes.source), "bot_id": str(nodes.bot.id)}
     await nodes(nodes.old, None, "workspace-init", {**where, "content": "# 说明\n"})
@@ -769,10 +840,14 @@ async def test_work_left_on_the_node_is_not_overwritten_later(
     assert done.result["ok"] is True, done.result
     assert memory.read_text() == "这边后来记的"
 
-    nodes.down.clear()
-    node = await db_session.get(RuntimeNode, nodes.old.runtime_node_id)
-    assert node is not None
-    now = node.heartbeat_at = datetime.now(UTC)
+    now, back = datetime.now(UTC), nodes.old
+    if again:
+        back = await _installed_again(db_session, nodes)
+    else:
+        nodes.down.clear()
+        node = await db_session.get(RuntimeNode, nodes.old.runtime_node_id)
+        assert node is not None
+        node.heartbeat_at = now
     await account_quota(db_session, "claude", "a@example.com", used=(3, 3))
     nodes.target.rate_limit_5h_used_pct = Decimal(100)
     nodes.target.rate_limit_5h_resets_at = now + timedelta(hours=3)
@@ -803,5 +878,5 @@ async def test_work_left_on_the_node_is_not_overwritten_later(
     await db_session.commit()
     act = await out_of_quota()
     assert (act.kind, act.started) == ("relay", True)
-    again = (await switch_tasks(db_session))[-1]
-    assert again.payload["target_relay_server_id"] == str(nodes.old.id)
+    task = (await switch_tasks(db_session))[-1]
+    assert task.payload["target_relay_server_id"] == str(back.id)

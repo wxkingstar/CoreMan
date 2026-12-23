@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import time
+import uuid
 from datetime import timedelta
 
 import pytest
@@ -19,7 +20,7 @@ from coreman.core.timeutils import utcnow
 from runtime_daemon import retire
 from runtime_daemon.agent import Agent, OperationError
 from tests.api.conftest import login_as, login_existing
-from tests.fakes.runtime_node import add_node_relay
+from tests.fakes.runtime_node import add_node, add_node_relay
 from tests.integration.worker_helpers import seed_bot
 
 
@@ -574,10 +575,250 @@ async def test_going_back_over_a_shared_disk_counts_as_being_back(client, db_ses
         await node_links.record(
             db_session, one.runtime_node_id, other.runtime_node_id, True, utcnow()
         )
-    others = await node_links.connected(db_session, stage.old.runtime_node_id)
-    assert others == {relay.runtime_node_id for relay in chain[1:]}
     assert await arrive("/mnt/disk/elsewhere") == [stale_copies.UNCOPIED]
     assert await arrive(there) == []
+
+
+async def installed_again(db_session, stage, renamed=False) -> RelayServer:
+    """old 断着的时候，同一台机器重新安装了 Runtime：平台上多出一个节点，看到的还是原来那份目录。"""
+    node = await db_session.get(RuntimeNode, stage.old.runtime_node_id)
+    node.heartbeat_at = utcnow() - timedelta(hours=1)
+    fresh = await add_node(db_session, name="old-again", workspace_root=node.workspace_root)
+    fresh.hostname = "another" if renamed else node.hostname
+    fresh.username = node.username
+    relay = await add_node_relay(db_session, node=fresh)
+    stage.agents[relay.id] = stage.agents[stage.old.id]
+    await db_session.commit()
+    return relay
+
+
+@pytest.mark.parametrize("renamed", [False, True])
+async def test_a_machine_installed_again_still_holds_what_was_left(
+    client, db_session, stage, renamed
+):
+    """从重新安装出来的节点看到的是同一份，一样不许盖掉。两边都没报过本机指纹时，主机名对得上，他到了那里
+    才算回来了；对不上的可能是换上来的另一台，原来那份仍旧护着。"""
+    await left_offline(db_session, stage)
+    again = await installed_again(db_session, stage, renamed)
+    refused = await ask(client, db_session, stage, again)
+    assert refused.status_code == 409 and "使用已有目录" in refused.json()["message"]
+    await switch(client, db_session, stage, again, mode="existing")
+    assert stage.bot.working_dir == str(stage.source_dir)
+    assert (stage.source_dir / "notes.txt").read_text() == "untracked notes"
+    kept = {row.relay_server_id for row in await copies(db_session)}
+    assert kept == {stage.target.id} | ({stage.old.id} if renamed else set())
+    if renamed:
+        assert (await ask(client, db_session, stage, stage.old)).status_code == 409
+
+
+async def test_a_machine_installed_again_through_the_real_endpoints(client, db_session, stage):
+    """新节点由真的安装链接、注册、心跳接口产生，本机指纹一样：平台认得出是同一台。"""
+    await left_offline(db_session, stage)
+    old = await db_session.get(RuntimeNode, stage.old.runtime_node_id)
+    old.machine_fingerprint, old.heartbeat_at = "a" * 64, utcnow() - timedelta(minutes=1)
+    await db_session.commit()
+    root = str(stage.src_root)
+    link = await client.post(
+        "/api/admin/runtime-nodes/install-links", json={"workspace_root": root, "name": "again"}
+    )
+    assert link.status_code == 200, link.text
+    body = {
+        "install_token": link.json()["data"]["url"].split("/install/")[1].split("/")[0],
+        "node_id": str(uuid.uuid4()),
+        "node_token": "n" * 43,
+        "hostname": "renamed",
+        "username": old.username,
+        "platform": old.platform,
+        "architecture": old.architecture,
+        "version": "test",
+        "workspace_root": root,
+    }
+    assert (await client.post("/api/runtime/enroll", json=body)).status_code == 200
+    beat = await client.post(
+        "/api/runtime/heartbeat",
+        headers={"X-Runtime-ID": body["node_id"], "Authorization": f"Bearer {body['node_token']}"},
+        json={
+            "claude": {"installed": True, "login": "ready"},
+            "codex": {},
+            "version": "test",
+            "service_status": "foreground",
+            "machine": "a" * 64,
+        },
+    )
+    assert beat.status_code == 200, beat.text
+    seen = await node_links.seen_at(db_session, old, str(stage.source_dir), sure=True)
+    assert (uuid.UUID(body["node_id"]), str(stage.source_dir)) in seen
+    again = await db_session.scalar(
+        select(RelayServer).where(
+            RelayServer.runtime_node_id == uuid.UUID(body["node_id"]),
+            RelayServer.model_provider == "claude",
+        )
+    )
+    stage.agents[again.id] = stage.agents[stage.old.id]
+    assert (await ask(client, db_session, stage, again)).status_code == 409
+
+
+@pytest.mark.parametrize("known", [None, "found", stale_copies.SHARED])
+async def test_what_was_left_is_reported_again_by_the_new_node(client, db_session, stage, known):
+    """重新安装出来的节点把那份报上来，同样标成没带走文件：管理员把原来的节点删掉之后，它接着护着。"""
+    left = await left_offline(db_session, stage)
+    # 那份目录里的一个子目录，他后来也用过、也没带走：离开的时间以最后一次为准。
+    last = left.left_at + timedelta(hours=1)
+    await stale_copies.register(
+        db_session,
+        bot_id=stage.bot.id,
+        relay=stage.old,
+        working_dir=str(stage.source_dir / "sub"),
+        now=last,
+        held=stale_copies.UNCOPIED,
+    )
+    again = await installed_again(db_session, stage)
+    where = {"bot_id": stage.bot.id, "working_dir": str(stage.source_dir)}
+    if known is not None:
+        code = known if known == stale_copies.SHARED else None
+        row = WorkspaceCopy(
+            **where, relay_server_id=again.id, stage="found", source="node", error_code=code
+        )
+        row.next_attempt_at = utcnow()
+        db_session.add(row)
+    await stale_copies.report_found(db_session, again, [{**where, "bytes": 3}])
+    await db_session.commit()
+    (mine,) = [row for row in await copies(db_session) if row.relay_server_id == again.id]
+    assert (mine.stage, mine.size_bytes) == ("found", 3)
+    if known == stale_copies.SHARED:
+        # 探明过就是他正在用的那一份：不是留下来的。
+        assert (mine.source, mine.error_code) == ("node", stale_copies.SHARED)
+        return
+    assert (mine.source, mine.error_code) == ("switch", stale_copies.UNCOPIED)
+    assert (mine.left_at, mine.next_attempt_at) == (last, None)
+    await db_session.execute(
+        delete(WorkspaceCopy).where(WorkspaceCopy.relay_server_id == stage.old.id)
+    )
+    await db_session.commit()
+    assert (await ask(client, db_session, stage, again)).status_code == 409
+
+
+async def same_disk(db_session, stage) -> RelayServer:
+    """与 old 挂着同一块盘的另一台节点，已经探明。"""
+    beside = await add_node_relay(db_session, name="beside", workspace_root=str(stage.src_root))
+    stage.agents[beside.id] = stage.agents[stage.old.id]
+    await node_links.record(
+        db_session, stage.old.runtime_node_id, beside.runtime_node_id, True, utcnow()
+    )
+    await db_session.commit()
+    return beside
+
+
+@pytest.mark.parametrize("days", [8, 31])
+async def test_an_earlier_leave_does_not_clean_up_what_was_left_later(
+    client, db_session, db_engine, stage, days
+):
+    """共用盘上的同一份目录，他从两台节点各离开过一次：前一次带走了文件，后一次没有。前一次登记的
+    到期时不清理，等管理员确认。"""
+    beside = await same_disk(db_session, stage)
+    await switch(client, db_session, stage, stage.target)
+    await switch(client, db_session, stage, beside)
+    assert stage.bot.working_dir == str(stage.source_dir)
+    report = stage.source_dir / "report.txt"
+    report.write_text("还没交付的报告\n")
+    await switch(client, db_session, stage, stage.target, mode="existing")
+    assert {row.relay_server_id: row.error_code for row in await copies(db_session)} == {
+        stage.old.id: None,
+        beside.id: stale_copies.UNCOPIED,
+    }
+    counts = await tick(db_engine, stage, timedelta(days=days))
+    assert (counts["slimmed"], counts["removed"]) == (0, 0) and report.exists()
+    (row,) = await copies(db_session)
+    assert (row.relay_server_id, row.error_code) == (beside.id, stale_copies.UNCOPIED)
+    # 确认之后照常清理。
+    await login_as(client, db_session, role="platform_admin")
+    confirmed = await client.post(f"/api/admin/workspace-copies/{row.id}/confirm", json={})
+    assert confirmed.status_code == 200, confirmed.text
+    assert (await tick(db_engine, stage, timedelta(days=8)))["slimmed"] == 1
+    assert not report.exists()
+
+
+async def test_a_later_leave_that_took_the_files_is_cleaned_up_on_time(
+    client, db_session, db_engine, stage
+):
+    """反过来，后一次把文件都带走了：到期照常清理，不等前一次的确认。"""
+    beside = await same_disk(db_session, stage)
+    await left_offline(db_session, stage)
+    await stale_copies.register(
+        db_session,
+        bot_id=stage.bot.id,
+        relay=beside,
+        working_dir=str(stage.source_dir),
+        now=utcnow() + timedelta(minutes=1),
+    )
+    item = {"working_dir": str(stage.source_dir), "bot_id": stage.bot.id, "bytes": 1}
+    await stale_copies.report_found(db_session, beside, [item])
+    await db_session.commit()
+    assert (await tick(db_engine, stage, timedelta(days=8)))["slimmed"] == 1
+    assert not (stage.source_dir / "notes.txt").exists()
+
+
+async def test_places_he_left_one_after_another_are_cleaned_up_separately(
+    client, db_session, db_engine, stage
+):
+    """先后离开的是两处不同的目录：各按各的时间清理。"""
+    await switch(client, db_session, stage, stage.target)
+    await switch(client, db_session, stage, stage.old, directory=stage.src_root / "beside")
+    assert (await tick(db_engine, stage, timedelta(days=8)))["slimmed"] == 2
+
+
+async def test_a_report_in_flight_while_he_leaves_is_labelled_too(
+    client, db_session, db_engine, stage, monkeypatch
+):
+    """同一节点的另一个实例正在上报他的目录，他这时用「使用已有目录」换走：报上来的那条也标着没带走
+    文件，下次上报并成一条之后还护着。"""
+    node = await db_session.get(RuntimeNode, stage.old.runtime_node_id)
+    sibling = await add_node_relay(db_session, provider="codex", node=node)
+    await db_session.commit()
+    await init(stage, stage.target, stage.target_dir)
+    item = {"working_dir": str(stage.source_dir), "bot_id": stage.bot.id, "bytes": 1}
+    look, left = stale_copies.occupied, []
+
+    async def occupied(session, relay, directory):
+        if not left:
+            left.append(True)
+            await switch(client, db_session, stage, stage.target, mode="existing")
+        return await look(session, relay, directory)
+
+    monkeypatch.setattr(stale_copies, "occupied", occupied)
+    factory = make_session_factory(db_engine)
+    for found in (2, 1):
+        async with factory() as other:
+            relay = await other.get(RelayServer, sibling.id)
+            await stale_copies.report_found(other, relay, [item])
+            await other.commit()
+        rows = [(row.source, row.error_code) for row in await copies(db_session)]
+        assert rows == [("switch", stale_copies.UNCOPIED)] * found
+    assert (await ask(client, db_session, stage, stage.old)).status_code == 409
+
+
+@pytest.mark.parametrize("known", [True, False])
+async def test_a_directory_chosen_by_hand_says_nothing_about_the_shared_disk(
+    client, db_session, stage, monkeypatch, known
+):
+    """两台节点共不共用工作区，只有默认会用的那个目录看得出来；指定了别的，探到什么都不改记录。"""
+    beside = await same_disk(db_session, stage)
+    ends = (stage.old.runtime_node_id, beside.runtime_node_id)
+    await node_links.record(db_session, *ends, known, utcnow())
+    await db_session.commit()
+
+    async def shared(*_args, **_kwargs):
+        return not known
+
+    monkeypatch.setattr(workspace_transfer, "shared_directory", shared)
+    other = stage.src_root / "another"
+    await init(stage, beside, other)
+    await switch(client, db_session, stage, beside, mode="existing", directory=other)
+    assert await node_links.shared_with(db_session, ends[0]) == ({ends[1]} if known else set())
+    if known:
+        # 留在共用盘上的那份仍旧护着。
+        refused = await ask(client, db_session, stage, beside, directory=stage.source_dir)
+        assert refused.status_code == 409
 
 
 async def test_what_was_left_outside_the_workspace_is_only_known_on_its_own_node(

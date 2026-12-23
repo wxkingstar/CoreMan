@@ -3,9 +3,10 @@
 员工换走过的节点上往往还留着他的旧目录（见 stale_copies）：仓库、凭据和脚本都在，但可能是好几天
 前的样子，瘦过身的只剩仓库和凭据。换过去之前：
 
-- `find`：目标上有没有这样一份目录，是不是就是他正在用的那一份（两台节点挂同一块共享盘）；
+- `find`：目标上有没有这样一份目录，是不是就是他正在用的那一份（两台节点挂同一块共享盘，或者是原来
+  那台机器重新安装出来的）；
 - `bring_rules`：把工作说明（AGENTS.md / CLAUDE.md）和 docs/ 换成每日备份里的（见 rules_backup）。
-  共享盘上的那一份本来就是最新的，不做。
+  他正在用的那一份本来就是最新的，不做。
 
 记忆由换机流程用平台存的快照部署（那里更新的文件不动），技能由它重装，代码由员工自己从远端拉，
 都不在这里。旧目录里后来删掉的文档不清理。
@@ -17,7 +18,6 @@ import asyncio
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import PurePosixPath
 from typing import Any
 
 from sqlalchemy import select
@@ -47,7 +47,7 @@ CONFLICT = "conflict"
 class Place:
     """目标节点上这位员工现成的工作目录。"""
 
-    # 就是他正在用的那一份（共享盘），里面都是最新的。
+    # 就是他正在用的那一份，里面都是最新的。
     live: bool
     # 他离开这份目录的时间；说不准的（管理员确认的、节点自己报上来的）是 None。
     left_at: datetime | None = None
@@ -61,16 +61,15 @@ async def find(session: AsyncSession, bot: Bot, target: RelayServer) -> Place | 
     node = await session.get(RuntimeNode, current.runtime_node_id) if current else None
     if node is None:
         return None
-    # 共用的是工作区根目录：他的目录不在根目录里时，换过去落在另一个目录上（见 planned_path）。
-    if PurePosixPath(bot.working_dir).is_relative_to(
-        node.workspace_root
-    ) and target.runtime_node_id in await node_links.shared_with(session, node.id):
+    directory = await planned_path(session, bot, target)
+    seen = await node_links.seen_at(session, node, bot.working_dir, sure=True)
+    if (target.runtime_node_id, directory) in seen:
         return Place(live=True)
     row = await session.scalar(
         select(WorkspaceCopy).where(
             WorkspaceCopy.bot_id == bot.id,
             WorkspaceCopy.relay_server_id.in_(await stale_copies.node_relays(session, target)),
-            WorkspaceCopy.working_dir == await planned_path(session, bot, target),
+            WorkspaceCopy.working_dir == directory,
         )
     )
     if row is None:
