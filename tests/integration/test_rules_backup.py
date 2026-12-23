@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -102,6 +103,9 @@ class FakeGitHub:
         self.tree, self.empty = tree, empty
         self.commits: list[dict[str, Any]] = []
         self.trees: list[dict[str, Any]] = []
+        # 读回备份时能取到的文件内容（sha → 文本），和问过谁的改动记录。
+        self.texts: dict[str, str] = {}
+        self.history: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         assert request.headers["Authorization"] == "Bearer secret-token"
@@ -117,6 +121,15 @@ class FakeGitHub:
         if path == "/git/trees/t0":
             tree = [{"path": p, "type": "blob", "sha": s} for p, s in self.tree.items()]
             return httpx.Response(200, json={"tree": tree, "truncated": False})
+        if path.startswith("/git/blobs/"):
+            text = self.texts[path.removeprefix("/git/blobs/")]
+            # GitHub 给的 base64 每 60 个字符换一行。
+            return httpx.Response(200, json={"content": base64.encodebytes(text.encode()).decode()})
+        if path == "/commits":
+            assert request.url.params["per_page"] == "1"
+            self.history.append(request.url.params["path"])
+            commit = {"committer": {"date": "2026-11-09T03:00:00Z"}}
+            return httpx.Response(200, json=[{"commit": commit}])
         if request.method == "POST" and path == "/git/trees":
             self.trees.append(json.loads(request.content))
             return httpx.Response(201, json={"sha": "t1"})
@@ -313,6 +326,30 @@ async def test_run_due_waits_a_day_and_retries_failures_hourly(
 async def test_rejects_malformed_repo(db_engine: AsyncEngine) -> None:
     with pytest.raises(rules_backup.BackupError):
         await rules_backup.run(make_session_factory(db_engine), "not a repo", "t", NOW)
+
+
+async def test_stored_reads_one_employee_back() -> None:
+    """换到旧目录上接着做时取回来的：他自己的工作说明与 docs/，不含架构现状。"""
+    rules, doc = "# 甲\n", "退款规则\n" * 40
+    github = FakeGitHub(
+        {
+            "INDEX.md": "s0",
+            "bots/alpha/AGENTS.md": "s1",
+            "bots/alpha/docs/sub/refunds.md": "s2",
+            f"bots/alpha/{rules_backup.ARCH_DOC}": "s3",
+            "bots/alphabet/AGENTS.md": "s4",
+        }
+    )
+    github.texts = {"s1": rules, "s2": doc}
+    async with github.client() as http:
+        found = await rules_backup.stored("acme/rules", "secret-token", "alpha", http=http)
+        assert found.files == {"AGENTS.md": rules, "docs/sub/refunds.md": doc}
+        assert found.changed_at == datetime(2026, 11, 9, 3, tzinfo=UTC)
+        assert github.history == ["bots/alpha"]
+        # 从没备份过的员工。
+        found = await rules_backup.stored("acme/rules", "secret-token", "beta", http=http)
+        assert found == rules_backup.Stored({}, None)
+        assert github.history == ["bots/alpha"]
 
 
 async def test_assistants_are_never_read_or_published(db_engine: AsyncEngine, agent) -> None:

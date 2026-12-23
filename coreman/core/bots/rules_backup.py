@@ -13,12 +13,16 @@
 已删除员工的目录也原样保留。提交前把常见格式的令牌、私钥与 `password: ...` 一类赋值
 替换成 [REDACTED]。
 
+员工所在的节点断了、换到一份旧目录上接着做时，从这里把工作说明和 docs/ 取回来（`stored`，见
+workspace_restore.py）。
+
 个人助理一概不读、不提交：规则只属于本人，备份仓库是共用的。
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import re
 from dataclasses import dataclass, field
@@ -60,6 +64,8 @@ ROOT = "bots"
 INDEX = "INDEX.md"
 REDACTED = "[REDACTED]"
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# 读回一位员工的备份时，同时向 GitHub 取这么多个文件。
+READ_PARALLEL = 8
 
 SECRET_TOKENS = re.compile(
     r"\bgh[pousr]_[A-Za-z0-9]{30,}"
@@ -293,6 +299,47 @@ def index(keys: set[str], names: dict[str, str]) -> str:
             "",
         ]
     )
+
+
+@dataclass(frozen=True)
+class Stored:
+    """备份仓库里一位员工的规则文档：路径（相对工作目录）→ 文本，以及最后一次改动进仓库的时间。"""
+
+    files: dict[str, str]
+    changed_at: datetime | None
+
+
+async def stored(
+    repo: str, token: str, bot_key: str, *, http: httpx.AsyncClient | None = None
+) -> Stored:
+    """读回这位员工最近一次备份的工作说明与 docs/（不含架构现状）；没有备份时 `files` 为空。"""
+    client = http or httpx.AsyncClient()
+    try:
+        github = GitHub(repo, token, client)
+        _, _, tree = await github.head()
+        prefix = f"{ROOT}/{bot_key}/"
+        shas = {
+            path.removeprefix(prefix): sha
+            for path, sha in (await github.blobs(tree)).items()
+            if path.startswith(prefix) and path != prefix + ARCH_DOC
+        }
+        if not shas:
+            return Stored({}, None)
+        slots = asyncio.Semaphore(READ_PARALLEL)
+
+        async def read(path: str, sha: str) -> tuple[str, str]:
+            async with slots:
+                blob = await github.request("GET", f"/git/blobs/{sha}")
+            return path, base64.b64decode(blob["content"]).decode()
+
+        files = dict(await asyncio.gather(*(read(*item) for item in sorted(shas.items()))))
+        commits = await github.request(
+            "GET", "/commits", params={"path": f"{ROOT}/{bot_key}", "per_page": 1}
+        )
+        return Stored(files, datetime.fromisoformat(commits[0]["commit"]["committer"]["date"]))
+    finally:
+        if http is None:
+            await client.aclose()
 
 
 async def run(

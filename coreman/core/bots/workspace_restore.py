@@ -1,0 +1,164 @@
+"""原节点断了、文件复制不过来时，换到员工现成的一份工作目录上（见 core/work_tasks/failover.py）。
+
+员工换走过的节点上往往还留着他的旧目录（见 stale_copies）：仓库、凭据和脚本都在，但可能是好几天
+前的样子，瘦过身的只剩仓库和凭据。换过去之前：
+
+- `find`：目标上有没有这样一份目录，是不是就是他正在用的那一份（两台节点挂同一块共享盘）；
+- `bring_rules`：把工作说明（AGENTS.md / CLAUDE.md）和 docs/ 换成每日备份里的（见 rules_backup）。
+  共享盘上的那一份本来就是最新的，不做。
+
+记忆由换机流程用平台存的快照部署（那里更新的文件不动），技能由它重装，代码由员工自己从远端拉，
+都不在这里。旧目录里后来删掉的文档不清理。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.bots import rules_backup, stale_copies
+from coreman.core.bots.workspace_transfer import node_call, planned_path
+from coreman.core.config import get_settings
+from coreman.core.crypto import Cipher
+from coreman.core.db.models import Bot, RelayServer, WorkspaceCopy
+from coreman.core.errors import ApiError
+from coreman.core.logging import get_logger
+from coreman.core.relay import node_links
+from coreman.core.relay.agent_client import AgentError
+
+log = get_logger(__name__)
+
+# 同时恢复这么多个文档：一位员工可能有几百个，每个都要向节点问一次。
+DOCS_PARALLEL = 4
+# 节点做不了这一个文件（不存在、路径不允许、没有写权限……），不是断开或超时。
+REFUSED = "operation_failed"
+
+
+@dataclass(frozen=True)
+class Place:
+    """目标节点上这位员工现成的工作目录。"""
+
+    # 就是他正在用的那一份（共享盘），里面都是最新的。
+    live: bool
+    # 他离开这份目录的时间；说不准的（管理员确认的、节点自己报上来的）是 None。
+    left_at: datetime | None = None
+    # 整份都在；瘦过身的、不知道还剩什么的为假。
+    full: bool = True
+
+
+async def find(session: AsyncSession, bot: Bot, target: RelayServer) -> Place | None:
+    """换到 `target` 时会用的那个目录，现在是不是已经有一份这位员工的；没有、说不清返回 None。"""
+    current = await session.get(RelayServer, bot.relay_server_id) if bot.relay_server_id else None
+    if current is None or current.runtime_node_id is None:
+        return None
+    if target.runtime_node_id in await node_links.shared_with(session, current.runtime_node_id):
+        return Place(live=True)
+    row = await session.scalar(
+        select(WorkspaceCopy).where(
+            WorkspaceCopy.bot_id == bot.id,
+            WorkspaceCopy.relay_server_id.in_(await stale_copies.node_relays(session, target)),
+            WorkspaceCopy.working_dir == await planned_path(session, bot, target),
+        )
+    )
+    if row is None:
+        return None
+    live = row.error_code == stale_copies.SHARED
+    if row.source == "node" and not live and (row.next_attempt_at is None or row.attempts):
+        # 节点报上来、还没探明的：可能就是他正在用的那一份，不能拿备份去盖。
+        return None
+    return Place(
+        live=live,
+        left_at=row.left_at if row.source == "switch" else None,
+        full=row.stage == "full",
+    )
+
+
+async def bring_rules(
+    bot: Bot, target: RelayServer, cipher: Cipher | None, directory: str, place: Place
+) -> None:
+    """把备份里的工作说明与 docs/ 放进目标上的旧目录 `directory`。
+
+    备份在他离开这份目录之后又变过、或说不准什么时候离开的：已有的也换成备份里的；否则只补缺的。
+    备份时替换过疑似密钥的文件不盖掉已有的，只在缺的时候写。工作说明哪儿都没有、或写不进去时抛错，
+    这次不换过去；个别文档写不进去只记日志。他正在用的那一份不动。
+    """
+    if place.live:
+        return
+    settings = get_settings()
+    backup = rules_backup.Stored({}, None)
+    if settings.rules_backup_repo and settings.rules_backup_token is not None:
+        try:
+            backup = await rules_backup.stored(
+                settings.rules_backup_repo,
+                settings.rules_backup_token.get_secret_value(),
+                bot.bot_key,
+            )
+        except rules_backup.BackupError as exc:
+            raise ApiError(502, 502, f"取不到规则文档的备份：{exc}") from exc
+    newer = backup.changed_at is not None and (
+        place.left_at is None or backup.changed_at > place.left_at
+    )
+    where: dict[str, Any] = {"working_dir": directory, "bot_id": str(bot.id)}
+
+    async def hash_of(path: str) -> str | None:
+        """文件现在的哈希；不存在返回 None。"""
+        read = {**where, "path": path, "offset": 0, "length": 1}
+        try:
+            return str((await node_call(target, cipher, "workspace-read", read))["hash"])
+        except AgentError as exc:
+            if exc.code != REFUSED:
+                raise
+            return None
+
+    async def put(path: str, text: str, have: str | None) -> None:
+        if have is not None and (
+            not newer
+            or rules_backup.REDACTED in text
+            or have == hashlib.sha256(text.encode()).hexdigest()
+        ):
+            return
+        write = {**where, "path": path, "content": text, "expected_hash": have}
+        await node_call(target, cipher, "workspace-write", write)
+
+    # 两个名字是一份正本和指向它的链接，备份里正常只有正本：旧目录里有哪个就写哪个，节点会写到
+    # 正本上。
+    here = {name: await hash_of(name) for name in rules_backup.RULE_FILES}
+    name = next((n for n, digest in here.items() if digest is not None), None)
+    told = next((n for n in rules_backup.RULE_FILES if n in backup.files), None)
+    if told is not None:
+        await put(name or told, backup.files[told], here[name or told])
+    elif name is None:
+        raise ApiError(409, 409, "目标目录里没有工作说明，备份里也没有，不能直接接着做")
+
+    slots = asyncio.Semaphore(DOCS_PARALLEL)
+
+    async def bring(path: str, text: str) -> bool:
+        async with slots:
+            try:
+                await put(path, text, await hash_of(path))
+            except AgentError as exc:
+                if exc.code != REFUSED:
+                    raise
+                log.warning("workspace_restore_doc_skipped", bot_id=str(bot.id), detail=exc.detail)
+                return False
+            return True
+
+    docs = sorted(item for item in backup.files.items() if item[0] not in rules_backup.RULE_FILES)
+    # 出错时也等同时在写的几个都收了尾再报：不留下还在往这份目录里写的。
+    results = await asyncio.gather(*(bring(*item) for item in docs), return_exceptions=True)
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+    log.info(
+        "workspace_rules_restored",
+        bot_id=str(bot.id),
+        replaced=newer,
+        docs=results.count(True),
+        skipped=results.count(False),
+    )

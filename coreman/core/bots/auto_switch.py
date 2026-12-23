@@ -63,6 +63,9 @@ DISPATCHER_TRIGGER = "dispatcher_request"
 # 管理员暂停了员工所在实例的当前席位（见 api/routers/runtime_seats.py）：当场给上面的员工各走一次
 # 自动切换，记录里的 trigger。
 SEAT_PAUSED_TRIGGER = "seat_paused"
+# 员工所在的节点断了，有任务在等它（见 core/work_tasks/failover.py）：换到有他现成工作目录的
+# 地方接着做，记录里的 trigger。
+NODE_OFFLINE_TRIGGER = "node_offline"
 
 
 async def mode(store: SettingsStore) -> str:

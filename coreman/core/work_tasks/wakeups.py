@@ -6,7 +6,8 @@
 - 连接运行时出错、被中断、节点满载、到了一轮的总时限：同样停在「等额度」这一类，一分钟后在
   同一个会话里接着做；每件事一小时最多自动接着做两次，再出错照旧停下等人。
 - 员工所在的运行节点连不上（没有心跳）：停在「等额度」这一类（`reason == "offline"`），不算次数；
-  节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。
+  节点恢复、或员工换到别的节点后自动接着做，满 6 小时还没有就停下等人。节点断开满 10 分钟，平台替
+  员工换一台（见 failover.py）。
 - 缺命令：照旧停下等人，另记下是哪台节点、当时的版本；节点升级后（6 小时内）自动接着做一次。
 - 向人要凭证：停在等他填写凭证（`waiting_on.credential`）；他在表单或「我的凭证」里存了、
   换了这些凭证，就以他的身份接着做。
@@ -102,6 +103,12 @@ ZONE = ZoneInfo("Asia/Shanghai")
 NOTE_CONTINUE = (
     "接着刚才的做：已经完成的步骤不要重做；做过的写操作（改数据、发消息、提交）先确认做没做过，"
     "做过的不要重复。"
+)
+
+# 换了节点才接着做的：没推送的、没交付的都还在原来那台上。
+NOTE_MOVED = (
+    "原来那台上没推送的改动、没交付的文件，这边多半没有：先 git fetch，从已经推送的分支接着做"
+    "（仓库不在就先拉下来），缺的重新做，不要当它还在。"
 )
 
 _MONTHS = {
@@ -898,7 +905,7 @@ async def _on_offline(
         session,
         row,
         trigger="runtime",
-        note=f"{head}，平台自动接着做。" + NOTE_CONTINUE,
+        note=f"{head}，平台自动接着做。" + (NOTE_MOVED if moved else "") + NOTE_CONTINUE,
         detail={"reason": OFFLINE, "node_id": str(node.id) if node else None},
         quiet=await _interrupted_quietly(session, row),
     ):

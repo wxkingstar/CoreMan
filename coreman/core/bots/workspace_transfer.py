@@ -1407,6 +1407,7 @@ async def prepare_switch(
     rebound: set[uuid.UUID] | None = None,
     notes: dict[str, Any] | None = None,
     presync: bool = False,
+    restore: Callable[[str], Awaitable[None]] | None = None,
 ) -> tuple[str, bool, set[uuid.UUID]]:
     """Caller owns bot row lock. Intermediate commits persist fence and recovered memory.
 
@@ -1431,6 +1432,10 @@ async def prepare_switch(
 
     `presync=True`（管理台发起的后台切换）：隔离之前先增量同步一遍，员工照常工作（见
     workspace_delta.presync）。额度引发的切换不传它：那时员工已经干不了活，一开始就隔离。
+
+    `restore`：原节点断了、接着用员工现成的一份目录时给（见 workspace_restore）。初始化之前用目标
+    目录调它，把旧目录里的工作说明与文档换成备份里的：瘦过身的旧目录里没有工作说明，初始化会给它
+    写一份默认的。记忆部署时，那里比平台存的还新的文件不动：可能就是共享盘上正在用的那一份。
     """
     # workspace_delta、workspace_env 顶层导入了本模块，反过来只能在函数里导入。
     from coreman.core.bots import workspace_delta, workspace_env
@@ -1557,6 +1562,10 @@ async def prepare_switch(
             mirror_visible = mirroring and (same_directory or shared)
             mirrors: set[tuple[str, str]] | None = None
             if same_directory or shared or mode == "existing":
+                if restore is not None and not (same_directory or shared):
+                    bot.workspace_phase = "恢复工作说明与文档"
+                    await session.commit()
+                    await restore(directory)
                 await call_agent(
                     target,
                     cipher,
@@ -1640,7 +1649,13 @@ async def prepare_switch(
             bot.workspace_phase = "部署并校验记忆"
             await session.commit()
             await memory_transfer.deploy(
-                session, bot, target, cipher, target_directory=directory, overwrite=True
+                session,
+                bot,
+                target,
+                cipher,
+                target_directory=directory,
+                overwrite=True,
+                keep_newer=restore is not None,
             )
             carried: set[uuid.UUID] = set()
             fetched: dict[uuid.UUID, str] = {}

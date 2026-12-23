@@ -28,13 +28,15 @@ Claude 员工下一轮就会用上新说明；Codex 线程沿用开始时的 sys
 - 提交前把常见格式的令牌（GitHub、GitLab、OpenAI 风格的 `sk-`、AWS、阿里云 AccessKey、Slack）、私钥块，以及 `password: ...`、`token=...` 一类赋值的值替换成 `[REDACTED]`。这只是兜底，不能代替「规则文档里不写密钥」。
 - 整轮失败（GitHub 不可达、令牌失效、仓库为空）记下错误，一小时后重试。分支被别人同时推过时本轮失败，下一轮基于新提交重来，不强推。
 
+备份也用来恢复：员工所在的节点断了、平台替它换到留有旧副本的节点上接着做时，从这里取回工作说明和 `docs/`，见[节点断线时换一台接着做](runtime-auto-switch.md#节点断线时换一台接着做)。
+
 令牌只在平台进程里使用。文件经已有的工作区只读操作（Git 状态、列目录、读文件）从节点读出，运行时节点不需要升级，也不需要 GitHub 凭证。
 
 ## 配置
 
 1. 在 GitHub 建一个**私有**仓库，并创建一个初始提交（例如 README）。仓库为空时备份会报错。
 2. 建一个 fine-grained personal access token：只选这个仓库，权限 Contents 设为 Read and write，其余不选。
-3. 在 `.env` 里配置后重启 scheduler：
+3. 在 `.env` 里配置后重启 scheduler 和 worker（恢复时由 worker 读）：
 
    ```bash
    RULES_BACKUP_REPO=company/ai-employee-rules

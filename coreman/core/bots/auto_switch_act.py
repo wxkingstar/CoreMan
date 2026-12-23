@@ -28,6 +28,7 @@ from coreman.core.audit import record_audit
 from coreman.core.bots import auto_switch, rebind, switch_weight
 from coreman.core.bots.auto_switch import Candidate, Origin
 from coreman.core.bots.switch_relay import SwitchError, rebind_bound, validate_switch
+from coreman.core.bots.workspace_transfer import WorkspaceMode
 from coreman.core.bus import tasks
 from coreman.core.chat import sessions
 from coreman.core.chat.rate_limit import _UNHEALTHY
@@ -496,6 +497,7 @@ async def _try_relay(
     hit: bool,
     now: datetime,
     probed: bool = False,
+    workspace_mode: WorkspaceMode = "copy",
 ) -> Literal["queued", "in_flight", "failed", "off", "moved"]:
     """排一个换到这个实例的后台切换作业（与管理台的切换同一个处理器，载荷 origin=auto）。
 
@@ -506,7 +508,8 @@ async def _try_relay(
     当作这个候选失败。已有切换在进行时不再排。员工已经被别的轮次换走（只有这一条不成立）时返回
     `moved`，什么都不记：调用方按员工此刻的状态重新看。`probed`：调用方刚为这个候选读过额度
     （只改绑定的现场确认没成立），不再读第二次。`hit` 记进载荷：
-    这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。作业的结论由处理器记进
+    这次决定凭的是撞限本身（账号没被记成用完），作业开始时据此复查。`workspace_mode`：原节点
+    断了时用目标上现成的目录（`existing`），其余都是复制。作业的结论由处理器记进
     `auto_switch_events`。
     """
     started = time.monotonic()
@@ -570,7 +573,7 @@ async def _try_relay(
                         "origin": "auto",
                         "user_id": str(creator.id),
                         "target_relay_server_id": str(target.id),
-                        "workspace_mode": "copy",
+                        "workspace_mode": workspace_mode,
                         "auto": {
                             "trigger": trigger,
                             "origin": {
@@ -777,7 +780,7 @@ async def recheck(
     - 全平台档位已经不是 on，或这位员工不再允许换实例；
     - 员工已经不在排作业时的那个实例上（有人手动换过）；
     - 当前席位的账号已经有余量（额度恢复了，或席位被换过）——除非当前席位暂停了服务，或当初
-      凭的是撞限本身、席位也没变；
+      凭的是撞限本身、席位也没变；因为节点断了排的不看余量，看节点恢复了没有；
     - 目标实例所在节点离线、在下线，或目标实例状态异常（与排方案时同一条规则）；
     - 目标实例当前席位的账号此刻已经用完。
     """
@@ -791,9 +794,13 @@ async def recheck(
     if bot.relay_server_id is None or str(bot.relay_server_id) != str(source.get("relay_id")):
         raise Superseded("员工已不在原来的运行时上")
     relay, current, room = await _current(session, bot.relay_server_id, now)
-    if current is None:
+    if relay is None or current is None:
         raise Superseded("员工已不在原来的运行时上")
-    if (
+    if info.get("trigger") == auto_switch.NODE_OFFLINE_TRIGGER:
+        node = await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+        if auto_switch.usable(node):
+            raise Superseded("运行节点恢复了，不用换了")
+    elif (
         room.state != "exhausted"
         and not await _paused(session, relay)
         and not (info.get("hit") and current.seat_id == source.get("seat_id"))
@@ -876,7 +883,7 @@ async def relay_done(
                     **({"rebind": True} if rebind else {}),
                 },
             )
-            # 迁出节点、调度员代切换、暂停席位换走的不记这句：那句话说的是「额度原因」，
+            # 迁出节点、调度员代切换、暂停席位、节点断了换走的不记这句：那句话说的是「额度原因」，
             # 这几种都不是。
             if (
                 error is None
@@ -887,6 +894,7 @@ async def relay_done(
                     auto_switch.EVACUATE_TRIGGER,
                     auto_switch.DISPATCHER_TRIGGER,
                     auto_switch.SEAT_PAUSED_TRIGGER,
+                    auto_switch.NODE_OFFLINE_TRIGGER,
                 )
             ):
                 await sessions.mark_switch_notice(session, bot.id, new_model)

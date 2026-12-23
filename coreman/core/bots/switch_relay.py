@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -307,6 +308,7 @@ async def switch_relay(
     automatic: bool = False,
     presync: bool = False,
     allow_rebind: bool = True,
+    restore: Callable[[str], Awaitable[None]] | None = None,
 ) -> SwitchResult:
     """把机器人换到 `target` 上（可同时指定模型），成功返回换前换后的快照。
 
@@ -323,6 +325,8 @@ async def switch_relay(
     员工之后再看一遍；任何一条不成立就照下面原来的流程换。`allow_rebind=False`（迁出节点的作业）
     时不走这条路，也不为它去连节点：只改绑定会把手上的轮次、后台任务和没接过来的会话留在原节点
     上，迁出要的是换完之后原节点上不再有这位员工的东西。
+
+    `restore`：原节点断了、接着用员工现成的一份目录时给，见 `prepare_switch`。
     """
     ready = None
     if allow_rebind and await _may_target(
@@ -412,6 +416,7 @@ async def switch_relay(
                     # 取锁之前的现场确认说过「目标看得到同一份目录」（ready）却没能只改绑定的：
                     # 目录是同一份，没有东西可预同步。
                     presync=presync and ready is None,
+                    restore=restore,
                 )
         except ApiError as exc:
             raise SwitchError(exc.status_code, exc.message) from exc

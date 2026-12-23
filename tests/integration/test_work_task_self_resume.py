@@ -387,7 +387,8 @@ async def test_a_node_that_is_down_is_waited_for_and_resumed(db_session, code):
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
     assert queued.payload["work_trigger"] == "runtime"
-    assert "节点现在恢复了" in queued.payload["work_note"]
+    note = queued.payload["work_note"]
+    assert "节点现在恢复了" in note and "git fetch" not in note
     # 等节点不占「一小时自动接着做两次」的次数。
     counted = await wakeups._parked(db_session, row, ("relay", "runtime"), now - timedelta(hours=1))
     assert counted == 0
@@ -442,7 +443,9 @@ async def test_an_employee_moved_to_another_node_goes_on_there(db_session):
     assert await wakeups.tick(db_session, now) == 1
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
-    assert "已经换到节点 node-2 上" in queued.payload["work_note"]
+    note = queued.payload["work_note"]
+    # 原来那台上没推送的东西不在这边：说清楚从哪儿接着做。
+    assert "已经换到节点 node-2 上" in note and "git fetch" in note
 
 
 async def test_a_node_down_for_hours_falls_back_to_a_person(db_session):

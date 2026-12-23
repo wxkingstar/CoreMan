@@ -224,7 +224,9 @@ async def deploy(
     *,
     target_directory: str | None = None,
     overwrite: bool = False,
+    keep_newer: bool = False,
 ) -> None:
+    """`keep_newer`：目标上比平台存的还新的文件不动。原节点连不上、平台存的可能不是最新一份时用。"""
     memories = list(
         await session.scalars(
             select(Memory).where(Memory.bot_id == bot.id).order_by(Memory.file_name)
@@ -234,6 +236,18 @@ async def deploy(
         capability = await call_agent(target, cipher, "ping")
         if capability.get("memory_protocol") != 2:
             raise ApiError(409, 409, "目标运行时不支持安全记忆部署，请先升级")
+        if keep_newer:
+            where = {"working_dir": target_directory or bot.working_dir, "bot_id": str(bot.id)}
+            there = {
+                item["file_name"]: item["file_mtime"]
+                for item in (await call_agent(target, cipher, "read-memory", where))["memories"]
+            }
+            memories = [
+                row
+                for row in memories
+                if row.file_mtime is None
+                or there.get(row.file_name, 0) <= row.file_mtime.timestamp()
+            ]
         payload = {
             "protocol_version": 2,
             "bot_id": str(bot.id),
