@@ -58,8 +58,9 @@ DESCRIPTION = (
     "destructive, financial) do not run now: the platform asks you to approve it, in Tower if "
     "you use it, otherwise on a confirmation card in Feishu, and runs the request only after you "
     "approve there; then call "
-    "systems_call_result with the confirmation_id to get the outcome. File uploads and batch "
-    "are not available here."
+    "systems_call_result with the confirmation_id to get the outcome. A write that "
+    "systems_describe says the business system approves itself is sent at once and waits for that "
+    "approval instead. File uploads and batch are not available here."
 )
 RESULT_DESCRIPTION = (
     "The outcome of a write staged by systems_call: waits up to 20 seconds for the member to "
@@ -197,6 +198,8 @@ async def call(ctx: Context, args: proxy.Call) -> dict[str, Any]:
     prepared = await proxy.build(ctx, system, loaded, op, args)
     if isinstance(prepared, dict):
         return prepared
+    if proxy.system_approves(system, op):
+        return await proxy.send(ctx, prepared, prefix=proxy.SYSTEM_APPROVAL_PREFIX)
     if op["risk"] in proxy.CONFIRMED_RISKS:
         return await propose(ctx, prepared, args)
     return await proxy.send(ctx, prepared)

@@ -1,0 +1,34 @@
+/*
+ * 手机宽度下把 el-table 画成紧凑列表：表头不显示，每条记录排成两到三行，条目之间用细线分隔。
+ * 用法：<el-table class="cm-list">，用列的 class-name 指定位置（桌面宽度下这些类不起作用）：
+ *   cm-r1 / cm-r2 / cm-r3  放在第几行，同一行内按列的先后排
+ *   cm-grow  占满这一行剩余的宽度；cm-end 靠右
+ *   cm-lead  固定在最左侧、跨行垂直居中（奖牌），由页面自己留出左边距
+ *   cm-sub   次要信息：小号灰字、单行省略；cm-dot 前面加「·」与上一项隔开
+ *   cm-off   手机上不显示
+ * 只有两行的表再加 cm-list-2。断点与 useCompactLayout 一致。
+ */
+@media (max-width: 767px) {
+  .cm-list .el-table__inner-wrapper::before, .cm-list colgroup, .cm-list .el-table__header-wrapper { display: none; }
+  .cm-list .el-scrollbar__view, .cm-list .el-table__body, .cm-list .el-table__body > tbody { display: block !important; width: 100% !important; }
+  .cm-list .el-table__body tr { display: block; border-bottom: 1px solid var(--cm-border); }
+  .cm-list .el-table__body tr:last-child { border-bottom: 0; }
+  .cm-list .el-table__body tr.el-table__row { position: relative; display: flex; flex-wrap: wrap; align-items: center; column-gap: 10px; padding: 11px 14px; }
+  /* 两个占满整行的空白把三行分开。 */
+  .cm-list .el-table__body tr.el-table__row::before, .cm-list .el-table__body tr.el-table__row::after { content: ''; order: 2; flex: 0 0 100%; height: 5px; }
+  .cm-list .el-table__body tr.el-table__row::after { order: 4; }
+  .cm-list-2 .el-table__body tr.el-table__row::after { display: none; }
+  .cm-list .el-table__body tr > td.el-table__cell { display: block; padding: 0; border: 0; background: transparent !important; text-align: left; }
+  .cm-list .el-table__body tr > td.el-table__cell > .cell { padding: 0; line-height: 20px; }
+  .cm-list .el-table__body .el-table__row > td.el-table__cell { position: static; flex: 0 1 auto; min-width: 0; }
+  .cm-list .el-table__body .el-table__row > td.cm-r1 { order: 1; }
+  .cm-list .el-table__body .el-table__row > td.cm-r2 { order: 3; }
+  .cm-list .el-table__body .el-table__row > td.cm-r3 { order: 5; }
+  .cm-list .el-table__body .el-table__row > td.cm-grow { flex: 1 1 0; }
+  .cm-list .el-table__body .el-table__row > td.cm-end { flex: none; margin-left: auto; }
+  .cm-list .el-table__body .el-table__row > td.cm-lead { position: absolute; top: 50%; left: 14px; transform: translateY(-50%); }
+  .cm-list .el-table__body .el-table__row > td.cm-sub > .cell { color: var(--cm-muted); font-size: 12px; white-space: nowrap; }
+  .cm-list .el-table__body .el-table__row > td.cm-dot { margin-left: -6px; }
+  .cm-list .el-table__body .el-table__row > td.cm-dot > .cell::before { content: '· '; }
+  .cm-list .el-table__body .el-table__row > td.cm-off { display: none; }
+}
