@@ -114,7 +114,7 @@ cancelDocument  POST /api/stock/documents/{id}/cancel  作废一张已确认的�
 
 1. 按规范检查，结果写入 `lint`。规则名与严重度和 Spectral 规则集逐条一致（有测试比对）；`oas3-schema` 只做编译所需的结构检查，不是完整的 OpenAPI 校验。缺少 `operationId` 或重复的操作直接跳过，其他问题只记录。
 2. 去掉 `x-agent.hidden: true` 的操作。
-3. 规范化：`x-permission` 统一为列表（`none` 记为空列表）；`risk` 缺省时 GET、HEAD 为 `read`，其他为 `write`。
+3. 规范化：`x-permission` 统一为列表（`none` 记为空列表）；有效的 `x-permission-any` 存为 `permission_any`（格式不对或不包含 `x-permission` 的码时忽略，记入 `lint`）；`risk` 缺省时 GET、HEAD 为 `read`，其他为 `write`。
 4. 生成详情：
    - 参数：名称、位置、是否必填、类型与格式、说明（截断到 200 字）、`x-agent-options`。超过 20 个取值的 `enum` 只显示前 20 个和总数。
    - 请求体：展开到深度 4，每层最多 40 个属性，超出写明省略了多少。
@@ -145,9 +145,9 @@ cancelDocument  POST /api/stock/documents/{id}/cancel  作废一张已确认的�
 ## 权限过滤
 
 - 系统声明了根级 `x-agent.permissions` 时，每个任务第一次使用该系统的目录时，用当前用户的令牌调用该操作，按 JSON Pointer 取出权限码数组，缓存到任务结束或令牌过期（记下拉取时间 `at`）。
-- 可见条件：未隐藏，并且 `x-permission` 为空或全部被持有的权限覆盖（`*`、以 `:*` 结尾的前缀、精确匹配）。
+- 可见条件：未隐藏，并且 `x-permission` 为空或全部被持有的权限覆盖（`*`、以 `:*` 结尾的前缀、精确匹配）；有 `permission_any` 时改为覆盖其中任意一个即可。
 - 列表（`systems_browse`）只列可见操作；`systems_search` 在第一页另给 `permission_denied`：匹配但缺权限码的操作里最靠前的 3 个（带 `missing`）和总数，让 Agent 知道有这个操作。
-- `systems_describe`、`systems_call` 指定了存在但缺权限码的操作时返回 `permission_denied`：`required`（操作声明的 `x-permission`）、`missing`（本人缺的码）、`next`（申请规则）；目录里没有的操作才返回 `operation_not_found`。
+- `systems_describe`、`systems_call` 指定了存在但缺权限码的操作时返回 `permission_denied`：`required`（操作声明的 `x-permission`；声明了 `x-permission-any` 时是那组码，并带 `permission_match: "any"`，表示任意一个即可）、`missing`（本人缺的码）、`next`（申请规则）；目录里没有的操作才返回 `operation_not_found`。
 - 缓存的权限码不覆盖要用的操作、且已拉取超过 `PERMISSIONS_RECHECK_SECONDS`（60 秒）时，立即重新拉取一次再判断，所以申请通过后重试就能生效，不用等任务结束或 15 分钟的成员缓存过期。缓存在各任务（任务 payload）或各 API 进程（成员本机）里，各自按需刷新，多副本不需要协调；重新拉取失败时保留原来的码，60 秒后再试。
 - 权限查询失败时不过滤，并在工具结果中注明 `permissions_unknown: true`。
 - 过滤只决定展示。业务系统仍自行鉴权；返回 403 时，结果补上该操作声明的 `required` 和同样的申请规则，返回内容里有权限码时以它为准。

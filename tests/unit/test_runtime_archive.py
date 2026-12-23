@@ -87,7 +87,7 @@ class FakePlatform:
         if self.fail_put:
             raise ConnectionError("boom")
         identity, number = url.rsplit("/", 2)[-2:]
-        self.parts[identity][int(number)] = bytes(data)
+        self.parts[identity][int(number)] = data.read()
         return Response(200, headers={"ETag": f'"{identity}-{number}"'})
 
 
