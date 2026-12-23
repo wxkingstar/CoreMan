@@ -187,6 +187,34 @@ describe('BotsView', () => {
     expect(wrapper.get('[data-test="quota-7d-b3"]').text()).toContain('30%')
   })
 
+  it('filters by machine and provider separately, one option per machine, each with an icon', async () => {
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [
+      { id: 'r1', name: 'MacStudio-A / claude', runtime_node_id: 'n1', runtime_name: 'MacStudio-A', model_provider: 'claude' },
+      { id: 'r2', name: 'MacStudio-A / codex', runtime_node_id: 'n1', runtime_name: 'MacStudio-A', model_provider: 'codex' },
+      { id: 'r3', name: 'cloud-b / claude', runtime_node_id: 'n2', runtime_name: 'cloud-b', model_provider: 'claude' },
+    ] as never, total: 3, page: 1, per_page: 200 })
+    useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
+    const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
+    const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const select = (label: string) => wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === label)!
+    const options = (label: string) => select(label).findAllComponents({ name: 'ElOption' })
+    expect(options('机器').map((o) => [o.props('label'), o.props('value')])).toEqual([['MacStudio-A', 'n1'], ['cloud-b', 'n2']])
+    expect(options('机器').map((o) => o.find('[data-device]').attributes('data-device'))).toEqual(['mac-studio', 'server'])
+    expect(options('底座').map((o) => o.props('value'))).toEqual(['claude', 'antigravity', 'codex', 'opencode'])
+    expect(options('底座')[2].find('img').attributes('src')).toBe('/providers/openai.svg')
+    select('机器').vm.$emit('update:modelValue', 'n1')
+    select('底座').vm.$emit('update:modelValue', 'codex')
+    await flushPromises()
+    expect(select('机器').find('.el-select__prefix [data-device="mac-studio"]').exists()).toBe(true)
+    expect(select('底座').find('.el-select__prefix img').attributes('src')).toBe('/providers/openai.svg')
+    vi.mocked(bots.list).mockClear()
+    await wrapper.findAll('button').find((b) => b.text() === '查询' || b.text() === '搜索')!.trigger('click')
+    await flushPromises()
+    expect(bots.list).toHaveBeenCalledWith(expect.objectContaining({ runtime_node_id: 'n1', provider: 'codex' }))
+    wrapper.unmount()
+  })
+
   it('model filter lists only models that are not retired', async () => {
     vi.mocked(catalog.list).mockResolvedValueOnce([
       { provider: 'codex', model: 'codex/gpt-6-astra', display_name: null, is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'codex' },
