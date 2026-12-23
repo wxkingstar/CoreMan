@@ -41,6 +41,7 @@ from coreman.core.prompting.defaults import (
     CODEX_COMMANDS_RULE,
     DEFAULT_CRON_MODE,
     DEV_MODE_RULE,
+    FILE_STORAGE_RULE,
     IDENTITY_TAG_RULE,
     IDENTITY_UNKNOWN_NOTE,
     MEMORY_RULE,
@@ -198,6 +199,7 @@ def build_system_prompt(
     memory_dir: str = "",
     dev_preview: str = "",
     background_tasks: bool = False,
+    file_storage: bool = False,
 ) -> str:
     """按固定顺序拼稳定段；空段直接跳过，段间恒为一个空行。
 
@@ -218,6 +220,9 @@ def build_system_prompt(
 
     `background_tasks` 表示这位员工的后台任务由平台看着做完、逐项通知（Claude 运行时、节点
     声明了 claude_background_sessions_v1）；追加后台任务的两条规则。
+
+    `file_storage` 表示员工所在节点提供工作目录之外的临时区和 `coreman-files`（见
+    core/workspace_files.offered）：换成文件存放规范，临时环境也建在临时区里。
     """
     codex = backend in {"codex", "opencode", "antigravity"}
     parts = [
@@ -232,8 +237,8 @@ def build_system_prompt(
         # 开发模式的根目录本身就是仓库，规则随仓库维护；其余员工按 docs/ 分篇存规则。
         DEV_MODE_RULE if dev_mode else RULES_LAYOUT_RULE,
         dev_preview if dev_mode else "",
-        WORKSPACE_CLEANUP_RULE,
-        NODE_TOOLBOX_RULE,
+        FILE_STORAGE_RULE if file_storage else WORKSPACE_CLEANUP_RULE,
+        NODE_TOOLBOX_RULE.format(venv='"$TMPDIR/venv"' if file_storage else "tmp/venv"),
         BACKGROUND_TASKS_RULE if background_tasks and not codex else "",
         CODEX_COMMANDS_RULE if backend == "codex" else "",
         MEMORY_RULE.format(memory_dir=memory_dir) if codex and memory_dir else "",

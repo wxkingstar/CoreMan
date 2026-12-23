@@ -11,6 +11,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import workspace_files
 from coreman.core.assistants.records import is_assistant
 from coreman.core.auth.system_access import build_system_access, mcp_runtime_supported
 from coreman.core.auth.token_issues import record_issues
@@ -547,6 +548,7 @@ class CronRunHandler:
                         dev_preview=await dev_preview.rule(session, relay, backend)
                         if bot.dev_mode
                         else "",
+                        file_storage=await workspace_files.offered(session, bot, relay, backend),
                     ),
                 )
                 # 与对话同一口径：调用模型之前先写进行中的记录，与执行记录的私密标记同一事务。

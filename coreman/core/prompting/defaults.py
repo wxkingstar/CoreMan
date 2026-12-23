@@ -404,14 +404,10 @@ load only when needed:
 If your working directory has its own `.git` with a remote, follow that repository's
 conventions instead; this section does not apply."""
 
-# 固定段，给所有员工：节点定期清理工作目录、转存旧交付物（runtime_daemon/housekeeping、
-# archive），先说清哪些会被删。
-WORKSPACE_CLEANUP_RULE = """# Scratch Files
-
-The runtime cleans your working directory on a schedule:
-
-- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
-  intermediate files and throwaway scripts there, and nothing you still need.
+# 下面两段二选一，给所有员工：节点定期清理工作目录、转存旧交付物（runtime_daemon/housekeeping、
+# archive），先说清哪些会被删。节点提供临时区和 coreman-files（runtime_daemon/scratch、files）的
+# 用 FILE_STORAGE_RULE，再说清什么文件放哪里；其余的用 WORKSPACE_CLEANUP_RULE。
+_CLEANUP_ITEMS = """\
 - In repositories you cloned yourself, dependency and build directories ignored by Git
   (`node_modules`, `.venv`, `.next`, `dist` and the like) are deleted after 3 idle days.
   A clone under a hidden or scratch directory (`tmp/`, `review/`, `reports/`, `outputs/`) is
@@ -422,6 +418,40 @@ The runtime cleans your working directory on a schedule:
   30 days and then deleted for good. In its place you find `<name>.archived.md` with a download
   link and the command that restores it. Before reworking an old deliverable, restore it with
   that command; send the link when someone asks for an old file."""
+
+WORKSPACE_CLEANUP_RULE = (
+    """# Scratch Files
+
+The runtime cleans your working directory on a schedule:
+
+- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
+  intermediate files and throwaway scripts there, and nothing you still need.
+"""
+    + _CLEANUP_ITEMS
+)
+
+FILE_STORAGE_RULE = (
+    """# File Storage
+
+Your working directory is for source code, rule documents, and the small scripts and
+configuration you maintain. Decide where a file goes before you create it:
+
+- Downloads, intermediate files, throwaway scripts, one-off clones and environments go under
+  `$TMPDIR` (outside the working directory, the same path on every turn). Entries not modified
+  for 7 days are deleted for good, and nothing in it follows you to another machine.
+- Files someone may need later (images, video, reports, datasets, evidence): create them under
+  `$TMPDIR` and store them with `coreman-files put <path>`; `coreman-files get <name>` brings
+  them back on any machine. Read `coreman-files guide` before the first use.
+- A file or image you attach to your reply has to be inside the working directory: put it in
+  `outputs/`. Do the same when `coreman-files` says that storage is not enabled.
+- Files the project itself reads or tracks in Git stay in the project.
+
+The runtime also cleans your working directory on a schedule:
+
+- Anything in `tmp/` not modified for 7 days is removed. Use `$TMPDIR` for new files.
+"""
+    + _CLEANUP_ITEMS
+)
 
 # 固定段，给所有员工：节点上已经装好的东西先用，不够再补。员工各自从零建虚拟环境、各自下载
 # 命令行工具，同样的东西会在每个员工、每台节点上各存一份，换运行时后还得重装。
@@ -435,7 +465,7 @@ moved to.
   and cloud storage. Check with `python3 -c "import <module>"` and, when the import works, run
   your script with that `python3` directly.
 - When a package is missing, create a virtual environment that inherits the installed ones,
-  `python3 -m venv --system-site-packages tmp/venv` (or `uv venv --system-site-packages`), and
+  `python3 -m venv --system-site-packages {venv}` (or `uv venv --system-site-packages`), and
   install only the missing package into it. Do not build an environment from scratch for
   packages `python3` already has. A plain `pip install` may be refused because the Python is
   externally managed; that is expected, use such a virtual environment instead of forcing it.

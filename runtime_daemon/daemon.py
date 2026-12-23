@@ -30,7 +30,15 @@ from pathlib import Path
 
 import httpx
 
-from runtime_daemon import PROTOCOL_VERSION, __version__, assistant_skill_run, live, worktree
+from runtime_daemon import (
+    PROTOCOL_VERSION,
+    __version__,
+    assistant_skill_run,
+    files,
+    live,
+    scratch,
+    worktree,
+)
 from runtime_daemon import state_mirror as mirror_module
 from runtime_daemon.agent import (
     COMMAND_CANCEL,
@@ -1264,7 +1272,10 @@ class Daemon:
         self.agents: dict[str, RuntimeAgent] = {}
         # 会话状态镜像（见 state_mirror）：对话请求带 state_mirror 时才工作。
         self.state_mirror = MirrorQueue(
-            self.agents, self.config.get("state_mirror_max_bytes"), self.mirror_enabled
+            self.agents,
+            self.config.get("state_mirror_max_bytes"),
+            self.mirror_enabled,
+            self.data_dir,
         )
         self.tasks: dict[str, asyncio.Task] = {}
         self.task_info: dict[str, dict] = {}
@@ -1451,12 +1462,16 @@ class Daemon:
         else:
             (bin_dir / "coreman-dev").unlink(missing_ok=True)
         # 开发模式的多仓库工作区：给本会话要改的仓库建 worktree（见 worktree.main）。
-        command = bin_dir / "coreman-worktree"
-        script = worktree.command_script(release)
-        with contextlib.suppress(OSError):
-            if command.read_text() == script:
-                script = ""
-        if script:
+        scripts = {
+            "coreman-worktree": worktree.command_script(release),
+            # 员工把要留的文件存进平台对象存储（见 files）。
+            "coreman-files": files.command_script(self.config_path, release),
+        }
+        for name, script in scripts.items():
+            command = bin_dir / name
+            with contextlib.suppress(OSError):
+                if command.read_text() == script:
+                    continue
             write_private(command, script)
             command.chmod(0o700)
         self.apply_proxy()
@@ -1732,6 +1747,10 @@ class Daemon:
             # 缺少逐级打开目录所需接口的平台上镜像不工作；config.json 里 state_mirror 设为
             # false 的节点不参与（平台就不会向它要镜像）。
             cap["state_mirror_v1"] = self.mirror_enabled(provider)
+            # 会话状态可以存进平台对象存储、开轮前取回，不放工作目录（见 session_state）。
+            cap["session_state_store_v1"] = self.mirror_enabled(provider)
+            # 每轮都给临时区和 coreman-files（见 scratch、files）；沙箱里的助理轮次没有。
+            cap["workspace_files_v1"] = not self.assistant_only
             # 也是守护进程自己的能力，只跟工作目录有关，不分后端：换运行时可以只收有变化的文件
             # （见 delta.py）。
             cap["workspace_delta_v1"] = self.delta_sync()
@@ -1872,6 +1891,8 @@ class Daemon:
             else:
                 directory = self.agents[provider].workspace(data.get("working_dir", ""))
                 directory.mkdir(parents=True, exist_ok=True)
+                # 平台登记的写法留一份：coreman-files 报给平台时要用它，解析后的路径可能对不上。
+                data["configured_dir"] = data["working_dir"]
                 data["working_dir"] = str(directory)
             if not isinstance(data.get("worktree", False), bool):
                 raise ValueError("worktree 必须是布尔值")
@@ -1929,6 +1950,7 @@ class Daemon:
                 # 后台阶段的观察与控制：不记在途对话（会话本身已按后台会话计数）。
                 await self.execute_live(command, data, frames)
                 return
+            configured_dir = data.pop("configured_dir", "")
             # 会话状态镜像的要求只给守护进程看，不转给驱动。
             mirror_spec = (
                 data.pop("state_mirror", None)
@@ -1966,6 +1988,20 @@ class Daemon:
                 await asyncio.shield(prepare)
             if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
                 touch_marker(data["working_dir"])
+            if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
+                # 临时区与工具缓存放在工作目录之外（见 scratch）；换成 worktree 之前算，各会话共用。
+                try:
+                    data["env_vars"] = {
+                        **(data.get("env_vars") or {}),
+                        **scratch.turn_env(
+                            self.data_dir,
+                            self.agents[provider].workspace(data["working_dir"]),
+                            configured_dir,
+                            provider,
+                        ),
+                    }
+                except OSError as exc:
+                    LOG.warning("scratch directory unavailable: %s", type(exc).__name__)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 try:

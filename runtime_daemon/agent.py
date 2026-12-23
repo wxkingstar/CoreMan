@@ -75,7 +75,7 @@ SEAT_OPERATIONS = frozenset(
 # 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
 SEAT_QUOTA_PROBE = "seat-quota-probe"
 # 守护进程写进 cli-bin、AI 照提示词会调的命令；ping 报出 PATH 里找得到哪些，巡检据此认出漏升的节点。
-CLI_COMMANDS = ("coreman-worktree", "coreman-dev")
+CLI_COMMANDS = ("coreman-worktree", "coreman-dev", "coreman-files")
 # 发布包根目录里的源码摘要清单（见 build.py）；从源码直接跑时没有。
 SOURCE_MANIFEST = Path(__file__).resolve().parents[1] / "SOURCE-MANIFEST.json"
 
@@ -715,6 +715,11 @@ class Agent:
             raise OperationError("会话列表无效")
         # 刚结束的那一轮可能还在镜像：等它落好再看。
         self.state_mirror_idle(working_dir, state_mirror.IDLE_WAIT)
+        if data.get("stored") is True:
+            # 平台问的是存进对象存储的那份，不是工作目录里的镜像。
+            from . import session_state
+
+            return {"success": True, "current": session_state.current(self, working_dir, wanted)}
         return {"success": True, **state_mirror.status(self, working_dir, wanted)}
 
     def session_read(self, data: dict) -> dict:
@@ -1359,8 +1364,11 @@ class Agent:
         几个实例里只有一个会真的做。"""
         if getattr(self, "assistant_only", False):
             return
-        from . import nodecache
+        from . import nodecache, scratch, session_state
 
+        if self.data_dir is not None:
+            scratch.clean(self.data_dir)
+            session_state.clean(self.data_dir)
         nodecache.run(
             self.home, self.root, self.home / ".claude" / "projects", self.codex_sessions_dir()
         )
