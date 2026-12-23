@@ -433,6 +433,7 @@ class SchedulerService(Service):
             patrol,
             pr_watch,
             sources,
+            waiting_digest,
             wakeups,
         )
 
@@ -461,10 +462,10 @@ class SchedulerService(Service):
                     async with self._factory() as session:
                         woke += await wakeups.tick(session, now, get_settings().public_base_url)
                         await session.commit()
-                    # 等你处理的消息流卡片、每天 10 点的每日进展：都不用模型。
+                    # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
                     async with self._factory() as session:
                         nudged = await nudges.pending_tick(session, now)
-                        nudged += await nudges.daily_tick(
+                        nudged += await waiting_digest.tick(
                             session, now, get_settings().public_base_url
                         )
                         await session.commit()

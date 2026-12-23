@@ -1724,13 +1724,12 @@ class FeishuTransport:
         if not isinstance(user, str) or not user or not chat or not mid:
             return
         position = await self.message_position(mid)
-        prefix = "还在等你：" if meta.get("again") else ""
         await feed.upsert(
             self,
             biz_id=feishu_open.chat_biz(chat),
             user_id=user,
             title=f"{self.bot_name}：等你处理",
-            preview=f"{prefix}{meta.get('question') or ''}（{meta.get('code') or ''}）",
+            preview=f"{meta.get('question') or ''}（{meta.get('code') or ''}）",
             status=("等你处理", "danger"),
             # 点开就删：人已经看到了；问题答完、事情不再等他时任务平台也会删。
             link=feed.open_link(self, chat, position=position, clear=(item.id, user)),
