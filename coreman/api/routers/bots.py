@@ -456,6 +456,8 @@ async def list_bots(
     platform: str | None = None,
     enabled: bool | None = None,
     relay_server_id: uuid.UUID | None = None,
+    runtime_node_id: uuid.UUID | None = None,
+    provider: str | None = None,
     model: str | None = None,
     team_id: uuid.UUID | None = None,
     params: PageParams = Depends(),
@@ -500,6 +502,14 @@ async def list_bots(
         stmt = stmt.where(Bot.enabled == enabled)
     if relay_server_id is not None:
         stmt = stmt.where(Bot.relay_server_id == relay_server_id)
+    if runtime_node_id is not None or provider:
+        # 机器与底座各筛各的：同一台机器上每种底座是一个运行时实例。
+        relay_ids = select(RelayServer.id)
+        if runtime_node_id is not None:
+            relay_ids = relay_ids.where(RelayServer.runtime_node_id == runtime_node_id)
+        if provider:
+            relay_ids = relay_ids.where(RelayServer.model_provider == provider)
+        stmt = stmt.where(Bot.relay_server_id.in_(relay_ids))
     if model:
         stmt = stmt.where(Bot.model == model)
     if team_id is not None:

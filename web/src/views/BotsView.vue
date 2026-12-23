@@ -13,7 +13,7 @@ import { useCompactLayout } from '@/composables/useCompactLayout'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
 import { formatDateTime } from '@/utils/format'
-import { providerIcon, providerLabel } from '@/utils/models'
+import { BACKENDS, providerIcon, providerLabel } from '@/utils/models'
 import { quotaWindows } from '@/utils/runtimeTelemetry'
 import { useAuthStore } from '@/stores/auth'
 import BotForm from '@/views/BotForm.vue'
@@ -36,7 +36,8 @@ type BotFilters = {
   keyword: string
   platform: Platform | null
   enabled: boolean | null
-  relay_server_id: string | null
+  runtime_node_id: string | null
+  provider: string | null
   model: string | null
 }
 
@@ -45,7 +46,8 @@ const paged = usePaged<BotOut, BotFilters>((q) => bots.list(q), {
   keyword: '',
   platform: null,
   enabled: null,
-  relay_server_id: null,
+  runtime_node_id: null,
+  provider: null,
   model: null,
 })
 
@@ -62,6 +64,10 @@ const hasTeam = computed(() => !!auth.user?.team_id)
 const visibleScopes = computed(() => SCOPES.filter((s) => s !== 'team' || hasTeam.value))
 // 筛选只列目录里还在用的模型，已停用的不列。
 const modelOptions = computed(() => [...new Set(catalogRows.value.filter((r) => !r.retired).map((r) => r.model))])
+
+// 同一台机器上每种底座各有一个运行时实例，筛选机器时按节点去重。
+const machineOptions = computed(() => [...new Map(relayList.value.filter((r) => r.runtime_node_id).map((r) => [r.runtime_node_id!, r.runtime_name ?? r.name]))].map(([id, name]) => ({ id, name })))
+const selectedMachine = computed(() => machineOptions.value.find((m) => m.id === paged.filters.runtime_node_id))
 
 const relayById = computed(() => new Map(relayList.value.map((r) => [r.id, r])))
 const catalogByModel = computed(() => new Map(catalogRows.value.map((r) => [r.model, r])))
@@ -343,19 +349,71 @@ onMounted(async () => {
             />
           </el-select>
         </el-form-item>
-        <el-form-item :label="t('bots.relay')">
+        <el-form-item :label="t('bots.machine')">
           <el-select
-            v-model="paged.filters.relay_server_id"
+            v-model="paged.filters.runtime_node_id"
             clearable
-            :placeholder="t('bots.relay')"
-            style="width: 180px"
+            filterable
+            :placeholder="t('bots.machine')"
+            style="width: 200px"
+            data-test="filter-machine"
           >
+            <template
+              v-if="selectedMachine"
+              #prefix
+            >
+              <RuntimeDeviceIcon :name="selectedMachine.name" />
+            </template>
             <el-option
-              v-for="r in relayList"
-              :key="r.id"
-              :label="r.name"
-              :value="r.id"
-            />
+              v-for="m in machineOptions"
+              :key="m.id"
+              :label="m.name"
+              :value="m.id"
+            >
+              <span class="filter-option">
+                <RuntimeDeviceIcon :name="m.name" />{{ m.name }}
+              </span>
+            </el-option>
+          </el-select>
+        </el-form-item>
+        <el-form-item :label="t('bots.provider')">
+          <el-select
+            v-model="paged.filters.provider"
+            clearable
+            :placeholder="t('bots.provider')"
+            style="width: 170px"
+            data-test="filter-provider"
+          >
+            <template
+              v-if="paged.filters.provider"
+              #prefix
+            >
+              <img
+                class="provider-icon"
+                :class="'provider-' + paged.filters.provider"
+                :src="providerIcon(paged.filters.provider)"
+                alt=""
+                width="16"
+                height="16"
+              >
+            </template>
+            <el-option
+              v-for="p in BACKENDS"
+              :key="p"
+              :label="providerLabel(p)"
+              :value="p"
+            >
+              <span class="filter-option">
+                <img
+                  class="provider-icon"
+                  :class="'provider-' + p"
+                  :src="providerIcon(p)"
+                  alt=""
+                  width="16"
+                  height="16"
+                >{{ providerLabel(p) }}
+              </span>
+            </el-option>
           </el-select>
         </el-form-item>
         <el-form-item :label="t('bots.model')">
@@ -688,6 +746,8 @@ onMounted(async () => {
 .muted { color: var(--el-text-color-secondary); font-size: 12px; }
 .active-btn { padding: 0; border: 0; background: none; cursor: pointer; }
 .cell-line { display: flex; align-items: center; gap: 6px; }
+.filter-option { display: inline-flex; align-items: center; gap: 8px; }
+:global(html.dark .provider-icon.provider-codex), :global(html.dark .provider-icon.provider-opencode) { filter: invert(1); }
 .health-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--el-color-info-light-5); }
 .health-healthy { background: var(--el-color-success); }
 .health-down { background: var(--el-color-danger); }
