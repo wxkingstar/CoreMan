@@ -13,6 +13,7 @@ import pytest
 
 from runtime_daemon import agent as agent_module
 from runtime_daemon import daemon as module
+from runtime_daemon import scratch
 from runtime_daemon.daemon import Daemon
 
 
@@ -106,11 +107,17 @@ async def test_standard_turn_reaches_the_resident_driver_unchanged(node):
     assert frames[-1]["done"] is True and not frames[-1].get("error")
     assert received[0] == {"request_line": "POST /v1/chat/completions HTTP/1.1"}
     forwarded = received[1]
-    # 与接入助理之前一样：工作目录换成绝对路径、记忆目录写进 settings，其余字段原样。
+    # 工作目录换成绝对路径、记忆目录写进 settings、环境变量加上临时区那几个，其余字段原样。
     assert forwarded["working_dir"] == str(Path(node.config["workspace_root"]) / "bot-1")
     assert set(forwarded) == {*body, "settings"}
-    assert {k: forwarded[k] for k in body if k != "working_dir"} == {
-        k: v for k, v in body.items() if k != "working_dir"
+    changed = ("working_dir", "env_vars")
+    assert {k: forwarded[k] for k in body if k not in changed} == {
+        k: v for k, v in body.items() if k not in changed
+    }
+    workspace = Path(node.config["workspace_root"]) / "bot-1"
+    assert forwarded["env_vars"] == {
+        **body["env_vars"],
+        **scratch.turn_env(node.data_dir, workspace.resolve(), "bot-1", "claude"),
     }
     assert "autoMemoryDirectory" in json.loads(forwarded["settings"])
     # 回给平台的帧：状态、席位帧、原样转发的流，没有别的。

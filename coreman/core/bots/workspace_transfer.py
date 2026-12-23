@@ -17,6 +17,7 @@ from typing import Any, Literal
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import session_states
 from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX, active_client_session_keys
 from coreman.core.assistants.records import (
     ASSISTANT_NOT_ACTIVE_MESSAGE,
@@ -972,6 +973,7 @@ async def copy_sessions(
     mirror_visible: bool = False,
     carried: set[tuple[str, str]] | None = None,
     only: set[uuid.UUID] | None = None,
+    stored: set[uuid.UUID] | None = None,
     budget: float = SESSION_COPY_TIMEOUT,
 ) -> set[uuid.UUID]:
     """把会话文件搬到目标运行时，返回搬成功的 relay 会话；搬不了的由调用方改为文本续接。
@@ -989,6 +991,8 @@ async def copy_sessions(
     尽力而为，失败不影响换机。`progress(已完成, 总数)` 在每个会话搬完后调用。
     only：只搬这几个 relay 会话（只改绑定之后接手单个会话、换运行时跳过还没接过来的会话时用）；
     给了就不读库，`session` 用不到；给的是空集合时什么都不搬。
+    stored：最近一轮已经存进对象存储、目标节点会取的会话（见 `session_states.latest_on`），源节点
+    也认可就不用搬。
     budget：整个过程的时限（秒）。
     """
     provider = source.model_provider
@@ -1016,8 +1020,13 @@ async def copy_sessions(
     transfer_id = str(uuid.uuid4())
     try:
         async with asyncio.timeout(budget):
+            copied |= await stored_current(
+                bot, source, source_dir, set(ids) & (stored or set()), cipher
+            )
+            wanted = [str(sid) for sid in ids if sid not in copied]
+            if not wanted:
+                return copied
             pings = [await call_agent(relay, cipher, "ping") for relay in (source, target)]
-            wanted = [str(sid) for sid in ids]
             if mirror_visible and all(
                 ping.get("session_mirror") == 1 and ping.get("workspace_state") == 1
                 for ping in pings
@@ -1129,6 +1138,38 @@ async def copy_sessions(
     return copied
 
 
+async def stored_current(
+    bot: Bot,
+    source: RelayServer,
+    source_dir: str,
+    wanted: set[uuid.UUID],
+    cipher: Cipher | None,
+) -> set[uuid.UUID]:
+    """`wanted`（平台记着最近一轮已存进对象存储的会话）里，源节点也说存的与它的原生文件一致的。
+    源节点连不上时按平台记的算：存的就是最近一轮结束时的样子。"""
+    if not wanted:
+        return set()
+    try:
+        status = await call_agent(
+            source,
+            cipher,
+            "session-mirror-status",
+            {
+                "working_dir": source_dir,
+                "bot_id": str(bot.id),
+                "sessions": sorted(str(sid) for sid in wanted)[:500],
+                "stored": True,
+            },
+        )
+    except AgentError as exc:
+        log.info("session_store_status_failed", bot_id=str(bot.id), code=exc.code)
+        return set(wanted) if exc.code in {OFFLINE, *INTERRUPTED} else set()
+    current = status.get("current")
+    if not isinstance(current, list):
+        return set()
+    return {sid for sid in wanted if str(sid) in current}
+
+
 async def mirrored_on_both(
     bot: Bot,
     source: RelayServer,
@@ -1137,13 +1178,16 @@ async def mirrored_on_both(
     target_dir: str,
     wanted: set[uuid.UUID],
     cipher: Cipher | None,
+    stored: set[uuid.UUID] | None = None,
 ) -> set[uuid.UUID]:
     """`wanted` 里两头节点都认可镜像的会话：源节点说镜像与它的原生文件一致、镜像本身完好
     （current），目标节点说这份镜像它打得开、恢复不会被拒（available）。与换机时「不用逐个搬」
-    用的是同一条判断。哪一头回得不像样都算一个也没有；连不上抛 `AgentError`。"""
-    ids = sorted(str(sid) for sid in wanted)
+    用的是同一条判断。哪一头回得不像样都算一个也没有；连不上抛 `AgentError`。
+    `stored` 里的（见 `copy_sessions`）只问源节点，不看工作目录里的镜像。"""
+    found = await stored_current(bot, source, source_dir, wanted & (stored or set()), cipher)
+    ids = sorted(str(sid) for sid in wanted - found)
     if not ids:
-        return set()
+        return found
     status = await call_agent(
         source,
         cipher,
@@ -1152,10 +1196,10 @@ async def mirrored_on_both(
     )
     current = status.get("current")
     if not isinstance(current, list):
-        return set()
+        return found
     candidates = [sid for sid in ids if sid in current]
     if not candidates:
-        return set()
+        return found
     answer = await call_agent(
         target,
         cipher,
@@ -1164,8 +1208,8 @@ async def mirrored_on_both(
     )
     readable = answer.get("available")
     if not isinstance(readable, list):
-        return set()
-    return {uuid.UUID(sid) for sid in candidates if sid in readable}
+        return found
+    return found | {uuid.UUID(sid) for sid in candidates if sid in readable}
 
 
 async def pending_elsewhere(
@@ -1628,6 +1672,7 @@ async def prepare_switch(
                     mirror_visible=mirror_visible,
                     carried=mirrors,
                     only=only,
+                    stored=await session_states.latest_on(session, bot.id, old, target, utcnow()),
                 )
                 if elsewhere:
                     # 同一个时限之内：搬会话这一步总共不超过 SESSION_COPY_TIMEOUT。
