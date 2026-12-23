@@ -47,10 +47,10 @@ from coreman.core.knowledge.installation import reinstall_after_switch
 from coreman.core.relay.agent_client import waiting_for_nodes
 from coreman.core.relay.models import (
     backend_of,
-    default_model,
     effective_models,
     fit_effort,
     load_catalog,
+    relay_default_model,
 )
 from coreman.core.timeutils import utcnow
 
@@ -166,7 +166,7 @@ async def validate_switch(
         new_model = bot.model
     else:
         # 跨 provider 换机（claude ↔ codex）时原模型必然落空，退回目标 provider 的默认模型。
-        picked = default_model(target.model_provider, catalog)
+        picked = relay_default_model(target, catalog)
         if picked is None:
             raise SwitchError(422, "目标运行时没有可用模型")
         new_model = picked
