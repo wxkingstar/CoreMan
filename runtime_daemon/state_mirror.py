@@ -2340,6 +2340,11 @@ class MirrorQueue:
             if root is not None:
                 prune(root, turn.ttl_hours)
 
+    def busy(self) -> bool:
+        """还有没做完的镜像。"""
+        with self.lock:
+            return any(self.active.values())
+
     def wait_idle(self, working_dir: str, timeout: float) -> bool:
         """等这个工作目录里已经开轮的镜像都做完；超时返回 False。"""
         with self.lock:

@@ -248,6 +248,22 @@ cd "$RELEASE" && .venv/bin/python -m runtime_daemon.install_service --upgrade <�
 4. 未上线（含配置错误）时自动停止、切回旧 `release`、重启旧版本，并删除新目录；命令返回非 0 并说明原因。
 5. 成功后保留上一个版本目录用于手工回退，删除更早的 `release-*` 与残留 `stage-*`。
 
+### 提前准备、空闲时切换
+
+`--upgrade` 会马上重启服务，在途任务会中断。不想手工等空闲时，把它拆成两步：
+
+```sh
+MANAGE=~/.local/share/coreman-runtime/bin/coreman-runtime
+$MANAGE --prepare /path/to/coreman-runtime-linux-amd64.tar.gz   # 可加 --sha256 <hex>；不重启服务
+$MANAGE --activate --wait 60                                    # 等空闲并切换；--wait 缺省 60 秒
+```
+
+- `--prepare` 做完上面的第 1、2 步就停下，新版本记在 `prepared.json`。可以连续准备多个版本：只保留最后一个，切换时只重启一次。因此各版本要按先后顺序准备，最后准备的应当是包含全部改动的最新版本。与正在运行的版本相同（发布包源码摘要一致）时不重复准备。
+- `--activate` 请求守护进程让位，由守护进程自己判断：没有在跑的调用、后台阶段的会话、未传完的会话状态和直连下载时，才在两次领取之间退出，不会打断对话。随后执行第 3～5 步，失败同样自动回滚。
+- 等待期间节点照常接活。到时间仍不空闲就返回 75，什么都不改，准备好的版本仍在，重跑即可。没有准备好的版本时返回 0。
+- 切换期间节点短暂离线，时间主要是进程启动和 CLI 状态检测。经 SSH 远程执行时用 `nohup` 之类放到后台，避免连接断开时中断切换。
+- 正在运行的版本还不支持空闲切换时，`--activate` 会拒绝执行；这一次仍用 `--upgrade`。
+
 同一时刻只允许一个安装/升级/卸载操作（`install.lock`）。chroot 中由宿主机托管 `supervise.sh` 时，先在宿主机停止托管再升级，完成后恢复托管。不要通过反复兑换安装链接升级同一个用户环境。
 
 发布包与同名 `.sha256` 可以从 GitHub Release 附件下载，也可以从运行中的 API 容器复制，例如 `docker cp coreman-api-1-1:/app/runtime_daemon/dist/coreman-runtime-darwin-arm64.tar.gz .`。从源码运行 API 时，先执行 `python3 runtime_daemon/build.py`，发布包在 `runtime_daemon/dist/`。
@@ -299,6 +315,7 @@ $MANAGE --register           # 卸载服务后，按保留的身份重新注册
 | `claude.log`、`codex.log` 及 `.1…5` | Go 驱动 stdout/stderr | 10 MB × 5；Daemon 每 60 秒检查并 copy-truncate（驱动持有追加写句柄，轮转瞬间可能丢失少量行） |
 | `service.log` 及 `.1…5` | launchd / 监督进程捕获的 stderr：只有 WARNING 以上与崩溃回溯 | Daemon 运行时同样按 10 MB × 5 copy-truncate |
 | systemd journal | systemd 模式下的 stderr（WARNING 以上） | 由 journald 配额控制 |
+| `prepared.json` | `--prepare` 准备好、等待 `--activate` 切换的版本目录 | — |
 | `state.json` | 最近连接状态；配置错误时含 `fatal` 与 `error` | — |
 
 驱动日志包含请求诊断信息，采集或外发前应脱敏。

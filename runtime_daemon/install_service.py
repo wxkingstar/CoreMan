@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import json
 import os
 import plistlib
@@ -23,27 +24,38 @@ from runtime_daemon.lifecycle import (
     EXIT_CONFIG,
     LAUNCHD_LABEL,
     SERVICE_NAME,
+    SWITCH_LOCK,
     FatalConfigError,
     InstallError,
     build_release,
+    bundle_digest,
     check_release,
     create_private,
     default_data_dir,
+    discard_prepared,
     install_lock,
     load_bundle,
     lock_held,
     manage_command_path,
+    prepared_path,
     prune_releases,
     read_expected_sha256,
+    read_prepared,
+    read_state,
+    release_digest,
     remove_socket_dirs,
     wait_for_unlock,
     wait_online,
     write_manage_command,
+    write_prepared,
     write_private,
 )
 
 # Registered and running, but not yet confirmed online: install.sh keeps the install.
 EXIT_NOT_CONFIRMED = 3
+# --activate found no idle moment (sysexits EX_TEMPFAIL): nothing changed, run it again.
+EXIT_BUSY = 75
+ACTIVATE_WAIT_SECONDS = 60
 ONLINE_TIMEOUT_SECONDS = 60
 UPGRADE_TIMEOUT_SECONDS = 120
 STOP_TIMEOUT_SECONDS = 45
@@ -438,58 +450,159 @@ def switch_release(config_path: Path, release: Path, kind: str) -> None:
 
 
 def upgrade(config_path: Path, bundle: Path, sha256: str | None = None) -> None:
-    data_dir = config_path.parent
-    with install_lock(data_dir):
-        cfg = load_config(config_path)
-        if not cfg.get("release"):
-            raise InstallError("Runtime 配置缺少 release，无法升级；请重新安装")
-        old_release = Path(cfg["release"])
-        kind = manager_of(cfg)
+    with install_lock(config_path.parent):
+        old_release, kind = installed_release(config_path)
         expected = read_expected_sha256(bundle, sha256)
         data = load_bundle(bundle, expected)
-        print("正在准备新版本（服务仍在运行）…", flush=True)
-        try:
-            new_release = build_release(data, data_dir, expected)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise InstallError(f"新版本准备失败（{describe(exc)}），服务未受影响") from exc
-        try:
-            check_release(new_release)
-        except InstallError:
-            shutil.rmtree(new_release, ignore_errors=True)
-            raise
+        new_release = build_checked(data, config_path.parent, expected)
         print("正在停止服务并切换版本…", flush=True)
         try:
             stop_service(kind, config_path)
         except InstallError:
             shutil.rmtree(new_release, ignore_errors=True)
             raise
-        try:
-            switch_release(config_path, new_release, kind)
-            started = time.time()
-            start_service(kind, config_path)
-            wait_online(data_dir, started, UPGRADE_TIMEOUT_SECONDS)
-        except (
-            OSError,
-            subprocess.SubprocessError,
-            InstallError,
-            FatalConfigError,
-            TimeoutError,
-        ) as exc:
-            reason = describe(exc)
-            print(f"新版本未能上线（{reason}），正在回滚…", file=sys.stderr, flush=True)
-            restored = rollback(config_path, kind, old_release)
-            shutil.rmtree(new_release, ignore_errors=True)
-            if not restored:
-                raise InstallError(
-                    f"升级失败（{reason}），已切回 {old_release.name} 但尚未确认上线；"
-                    "请查看 runtime.log"
-                ) from exc
-            raise InstallError(f"升级失败（{reason}），已回滚到 {old_release.name}") from exc
-        removed = prune_releases(data_dir, keep=[new_release, old_release])
-        print(
-            f"升级完成：{new_release.name} 已上线；保留上一版本 {old_release.name} 以便手工回退，"
-            f"清理 {len(removed)} 个更早的目录。"
-        )
+        start_release(config_path, kind, old_release, new_release)
+
+
+def prepare(config_path: Path, bundle: Path, sha256: str | None = None) -> None:
+    """Build and check a release without touching the service; ``activate`` switches to it.
+
+    Only the last prepared release is kept, so preparing several versions in a row costs a
+    single restart.
+    """
+    data_dir = config_path.parent
+    with install_lock(data_dir):
+        current, _ = installed_release(config_path)
+        expected = read_expected_sha256(bundle, sha256)
+        data = load_bundle(bundle, expected)
+        digest = bundle_digest(data)
+        if digest and digest == release_digest(current):
+            discard_prepared(data_dir)
+            print(f"当前运行的 {current.name} 就是这个版本，无需准备。")
+            return
+        waiting = read_prepared(data_dir)
+        if digest and waiting is not None and digest == release_digest(waiting):
+            print(f"{waiting.name} 就是这个版本，已经准备好。")
+            return
+        release = build_checked(data, data_dir, expected)
+        discard_prepared(data_dir)
+        write_prepared(data_dir, release)
+        print(f"已准备好 {release.name}，服务未受影响；用 --activate 在空闲时切换。")
+
+
+def activate(config_path: Path, wait: float = ACTIVATE_WAIT_SECONDS) -> int:
+    """Switch to the prepared release once the daemon has nothing running."""
+    data_dir = config_path.parent
+    with install_lock(data_dir):
+        old_release, kind = installed_release(config_path)
+        new_release = read_prepared(data_dir)
+        if new_release is None:
+            print("没有准备好的新版本，无需切换。")
+            return 0
+        running = lock_held(data_dir / "daemon.lock")
+        if running and not read_state(data_dir).get("idle_switch"):
+            raise InstallError(
+                "正在运行的版本不支持空闲切换；请等在途任务结束后用 --upgrade 升级这一次"
+            )
+        if running and not wait_for_idle_exit(data_dir, wait):
+            print(f"{wait:g} 秒内没有空闲，未切换；新版本仍然保留，可稍后重试。", file=sys.stderr)
+            return EXIT_BUSY
+        print("正在切换版本…", flush=True)
+        # The daemon has already exited: from here on every failure must bring one back up.
+        start_release(config_path, kind, old_release, new_release, stop_first=True)
+    return 0
+
+
+def wait_for_idle_exit(data_dir: Path, wait: float) -> bool:
+    """Ask the daemon to exit at an idle moment; False if it kept working for ``wait`` seconds.
+
+    The daemon decides, between two claims, so a conversation is never cut off. It records
+    the decision before it shuts down, hence the last look after the lock is released.
+    """
+    asked = time.time()
+
+    def leaving() -> bool:
+        state = read_state(data_dir)
+        return bool(state.get("leaving")) and float(state.get("updated_at") or 0) >= asked
+
+    daemon_lock = data_dir / "daemon.lock"
+    with (data_dir / SWITCH_LOCK).open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        deadline = time.monotonic() + wait
+        while lock_held(daemon_lock) and not leaving() and time.monotonic() < deadline:
+            time.sleep(0.2)
+    time.sleep(0.2)
+    if not lock_held(daemon_lock):
+        return True
+    if not leaving():
+        return False
+    wait_for_unlock(daemon_lock, STOP_TIMEOUT_SECONDS)
+    return True
+
+
+def installed_release(config_path: Path) -> tuple[Path, str]:
+    cfg = load_config(config_path)
+    if not cfg.get("release"):
+        raise InstallError("Runtime 配置缺少 release，无法升级；请重新安装")
+    return Path(cfg["release"]), manager_of(cfg)
+
+
+def build_checked(data: bytes, data_dir: Path, checksum: str) -> Path:
+    print("正在准备新版本（服务仍在运行）…", flush=True)
+    try:
+        release = build_release(data, data_dir, checksum)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise InstallError(f"新版本准备失败（{describe(exc)}），服务未受影响") from exc
+    try:
+        check_release(release)
+    except InstallError:
+        shutil.rmtree(release, ignore_errors=True)
+        raise
+    return release
+
+
+def start_release(
+    config_path: Path,
+    kind: str,
+    old_release: Path,
+    new_release: Path,
+    *,
+    stop_first: bool = False,
+) -> None:
+    """Start ``new_release`` in place of a stopped service; go back to the old one on failure."""
+    data_dir = config_path.parent
+    began = time.monotonic()
+    try:
+        if stop_first:  # the daemon is gone, its service manager may still hold the old entry
+            stop_service(kind, config_path)
+        switch_release(config_path, new_release, kind)
+        started = time.time()
+        start_service(kind, config_path)
+        wait_online(data_dir, started, UPGRADE_TIMEOUT_SECONDS)
+    except (
+        OSError,
+        subprocess.SubprocessError,
+        InstallError,
+        FatalConfigError,
+        TimeoutError,
+    ) as exc:
+        reason = describe(exc)
+        print(f"新版本未能上线（{reason}），正在回滚…", file=sys.stderr, flush=True)
+        restored = rollback(config_path, kind, old_release)
+        shutil.rmtree(new_release, ignore_errors=True)
+        if not restored:
+            raise InstallError(
+                f"升级失败（{reason}），已切回 {old_release.name} 但尚未确认上线；"
+                "请查看 runtime.log"
+            ) from exc
+        raise InstallError(f"升级失败（{reason}），已回滚到 {old_release.name}") from exc
+    offline = time.monotonic() - began
+    prepared_path(data_dir).unlink(missing_ok=True)
+    removed = prune_releases(data_dir, keep=[new_release, old_release])
+    print(
+        f"升级完成：{new_release.name} 已上线（启动用时 {offline:.1f} 秒）；"
+        f"保留上一版本 {old_release.name} 以便手工回退，清理 {len(removed)} 个更早的目录。"
+    )
 
 
 def rollback(config_path: Path, kind: str, release: Path) -> bool:
@@ -529,6 +642,7 @@ def uninstall(config_path: Path, *, purge: bool = False) -> None:
             print(f"已停止并移除 Runtime 服务；{data_dir} 中没有可用的节点配置。")
             return
         current = [Path(cfg["release"])] if cfg.get("release") else []
+        prepared_path(data_dir).unlink(missing_ok=True)
         prune_releases(data_dir, keep=current)
         cfg["service_status"] = "uninstalled"
         save_config(config_path, cfg)
@@ -599,6 +713,8 @@ def retire(config_path: Path, backup: Path) -> None:
 
 MAIN_EPILOG = """示例：
   coreman-runtime --upgrade ./coreman-runtime-darwin-arm64.tar.gz   升级并保留节点身份
+  coreman-runtime --prepare ./coreman-runtime-darwin-arm64.tar.gz   只准备新版本，不重启服务
+  coreman-runtime --activate             等到空闲时切换到最后准备好的版本
   coreman-runtime --uninstall            停止并移除服务，保留节点身份、会话与日志
   coreman-runtime --uninstall --purge    同时删除节点身份、会话与日志
   coreman-runtime --register             卸载服务后，按保留的身份重新注册
@@ -614,23 +730,44 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--config", type=Path, help="config.json 路径，默认为用户安装目录")
     action = parser.add_mutually_exclusive_group()
     action.add_argument("--upgrade", type=Path, metavar="BUNDLE", help="发布包 .tar.gz")
+    action.add_argument(
+        "--prepare", type=Path, metavar="BUNDLE", help="准备新版本但不重启；多次准备只保留最后一个"
+    )
+    action.add_argument(
+        "--activate",
+        action="store_true",
+        help=f"等到没有在途任务时切换到准备好的版本；等不到空闲返回 {EXIT_BUSY}",
+    )
     action.add_argument("--uninstall", action="store_true", help="停止并移除服务")
     action.add_argument(
         "--register", action="store_true", help="按现有配置注册并启动服务（--uninstall 之后恢复）"
     )
     action.add_argument("--retire", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--sha256", help="发布包校验值；缺省读取同目录 <BUNDLE>.sha256")
+    parser.add_argument(
+        "--wait",
+        type=float,
+        metavar="SECONDS",
+        help=f"--activate 最多等多久空闲，默认 {ACTIVATE_WAIT_SECONDS} 秒",
+    )
     parser.add_argument("--purge", action="store_true", help="卸载时同时删除身份与数据")
     parser.add_argument("--staged-config", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.purge and not args.uninstall:
         parser.error("--purge 只能与 --uninstall 一起使用")
-    if args.sha256 and not args.upgrade:
-        parser.error("--sha256 只能与 --upgrade 一起使用")
+    if args.sha256 and not (args.upgrade or args.prepare):
+        parser.error("--sha256 只能与 --upgrade 或 --prepare 一起使用")
+    if args.wait is not None and not args.activate:
+        parser.error("--wait 只能与 --activate 一起使用")
     config_path = (args.config or default_data_dir() / "config.json").absolute()
     try:
         if args.upgrade:
             upgrade(config_path, args.upgrade.absolute(), args.sha256)
+        elif args.prepare:
+            prepare(config_path, args.prepare.absolute(), args.sha256)
+        elif args.activate:
+            wait = ACTIVATE_WAIT_SECONDS if args.wait is None else args.wait
+            return activate(config_path, wait)
         elif args.uninstall:
             uninstall(config_path, purge=args.purge)
         elif args.retire:
