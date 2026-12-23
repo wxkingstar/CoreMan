@@ -177,11 +177,10 @@ class Settings(BaseSettings):
     rules_backup_token: SecretStr | None = Field(default=None, alias="RULES_BACKUP_TOKEN")
     # 开发类任务的 PR 由平台盯着（合并了自动记阶段）：只要读 Pull requests 的令牌；没配不查。
     work_task_github_token: SecretStr | None = Field(default=None, alias="WORK_TASK_GITHUB_TOKEN")
-    # 合并卡、发布卡上点了同意，由平台以点的人的身份合并、发布（见 work_tasks/ship.py）：
-    # 经一个已登记的 MCP 系统（token_delivery=mcp）调它的工具，令牌按点的人签发。
-    # 系统或工具没配就不做，照旧由调度员派 AI 员工去合并、发布。参数模板是 JSON，
-    # 占位符 {owner} {repo} {number} {head} {env} {tag}；整值是 {number} 时填成整数，
-    # 填完是空串的键不传。
+    # 合并卡、发布卡上点了同意，由平台以点的人的身份合并、发布（见 work_tasks/ship.py）：先用他自己
+    # 存的 GitHub 令牌（个人凭证 GITHUB_PERSONAL_TOKEN）；他没有时，经这个已登记的 MCP 系统
+    # （token_delivery=mcp，令牌按点的人签发）调它的工具。参数模板是 JSON，占位符
+    # {owner} {repo} {number} {head} {env} {tag}；整值是 {number} 时填成整数，填完是空串的键不传。
     work_task_ship_system: str = Field(default="", alias="WORK_TASK_SHIP_SYSTEM")
     work_task_merge_tool: str = Field(default="", alias="WORK_TASK_MERGE_TOOL")
     work_task_merge_args: str = Field(
@@ -197,6 +196,11 @@ class Settings(BaseSettings):
     work_task_release_plan_args: str = Field(
         default='{"repo": "{repo}", "env": "{env}", "tag": "{tag}"}',
         alias="WORK_TASK_RELEASE_PLAN_ARGS",
+    )
+    # 平台发布没成功时，原因（失败的 job、步骤和报错）对得上这些正则的隔一段时间再发一次，最长
+    # 一天，例如在等别人先确认。JSON 数组；其余失败交回调度员。
+    work_task_release_retry_on: list[str] = Field(
+        default_factory=list, alias="WORK_TASK_RELEASE_RETRY_ON"
     )
     # GitHub webhook（POST /api/github/webhook）的签名密钥：配了才收事件（CI 结果叫醒等它的任务、
     # PR 合并立即记阶段、批准合并、发布结果）；没配时接口关闭，照旧靠上面的令牌轮询。

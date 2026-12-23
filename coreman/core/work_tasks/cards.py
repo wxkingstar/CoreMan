@@ -383,6 +383,12 @@ def _open_button(label: str, url: str, primary: bool) -> dict[str, Any]:
     }
 
 
+def _ship_note(line: str) -> dict[str, Any]:
+    """仓库登记了发布步骤的合并卡、发布卡：点同意之后平台接着做什么，写在按钮上面。"""
+    text = f"点同意后平台以你的 GitHub 身份{line}；要用你的令牌时，会私信请你填一次"
+    return {"tag": "markdown", "content": f"<font color='grey'>{text}</font>"}
+
+
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
     title = merge.get("title") or "PR"
@@ -405,7 +411,12 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append(
             {"tag": "markdown", "content": f"<font color='grey'>{merge['report_note']}</font>"}
         )
-    return elements
+    return elements + _then_release(merge)
+
+
+def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
+    release = merge.get("release")
+    return [_ship_note(f"合并，构建好就发布到 `{release['env']}`")] if release else []
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -413,7 +424,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
     files = len(merge.get("files") or [])
     summary = (
         f"<font color='grey'>轻量通道：改了 {merge.get('lines', 0)} 行、{files} 个文件，"
-        "diff 由平台从 GitHub 读取；同意即算验收并合并</font>"
+        "diff 由平台从 GitHub 读取；同意同时算验收</font>"
     )
     # diff 里的 ``` 会提前结束代码块，换成形近字符。
     patch = str(merge.get("patch") or "").replace("```", "ˋˋˋ")
@@ -425,6 +436,7 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
         {"tag": "markdown", "content": summary},
         {"tag": "markdown", "content": f"```diff\n{patch}\n```"},
         _side_by_side(buttons),
+        *_then_release(merge),
     ]
 
 
@@ -440,6 +452,8 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
         elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
     if release.get("report_url"):
         elements.append(_side_by_side([_open_button("看测试报告", release["report_url"], False)]))
+    if release.get("workflow"):
+        elements.append(_ship_note("发布，跟到发布完成"))
     return elements
 
 

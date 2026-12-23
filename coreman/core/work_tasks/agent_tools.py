@@ -312,7 +312,9 @@ DESCRIPTIONS = {
         "合格的卡上直接展示 diff，他点同意同时算需求方验收；他选「改走完整流程」就按完整流程走。"
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」）。"
-        "平台配了合并、发布时，人点同意后平台以他的身份直接合并、发布，结果交回你。"
+        "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
+        "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
+        "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
         "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段，"
         "返回 skipped 和下一步（照 next 做）。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
@@ -1175,12 +1177,29 @@ async def ask_human(
     try:
         release = ship.release_links(args)
         merge_links = None if release else merge_review.links(args)
+        pr_url = merge_links.pr_url if merge_links else ""
+        # 合并卡、发布卡：问谁、发布怎么发，都按仓库的登记来（见 gate、ship）。
+        repo_url = release["repo_url"] if release else pr_url
+        found = await gate.lookup(session, repo_url) if repo_url else None
+        if release:
+            ship.attach_step(release, found, top)
+        if repo_url and (
+            doing := await ship.busy(
+                session, top, pr_url=pr_url, repo_url=repo_url, env=(release or {}).get("env", "")
+            )
+        ):
+            raise Invalid(
+                f"{doing} 点过同意了，平台正在做这一步，做完会把结果交回你：不用再问，"
+                "也不要派员工去做"
+            )
         # 发卡前核对：PR 已经合并、要发的环境已包含这次的改动，平台记下阶段，不再问人。
-        if merge_links and (done := await live_check.merged(session, top, merge_links.pr_url)):
+        if merge_links and (done := await live_check.merged(session, top, pr_url)):
             return done
         if release and (done := await live_check.released(session, top, release)):
             return done
         merge = await merge_review.facts(merge_links) if merge_links else None
+        if merge:
+            ship.attach_release(merge, found)
     except ValueError as exc:
         raise Invalid(str(exc)) from None
     if not (merge or release) and (phrase := DECIDED_FOR_HIM.search(context)):
@@ -1205,9 +1224,7 @@ async def ask_human(
         if not label or len(label) > OPTION_MAX:
             raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
         options.append({"key": f"o{i + 1}", "label": label})
-    # 合并卡、发布卡：仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id（见 gate）。
-    repo_url = (release or {}).get("repo_url") or (merge or {}).get("pr_url") or ""
-    found = await gate.lookup(session, repo_url) if repo_url else None
+    # 仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id。
     gated = await gate.resolve(session, top, found) if found is not None else None
     if gated is not None:
         person = gated[0]
@@ -1272,12 +1289,8 @@ async def ask_human(
         kind="question", to_user_id=person.id, question=question, options=options, why=why
     )
     if merge:
-        # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点「同意合并」，
-        # 有意见写在「其他」。
-        child.ask["options"] = [dict(merge_review.APPROVE)]
-        if merge.get("light"):
-            # 轻量通道：技术负责人看了 diff 觉得不该走快速通道，一键退回完整流程。
-            child.ask["options"].append(dict(merge_review.FULL_FLOW))
+        # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点同意，有意见写在「其他」。
+        child.ask["options"] = ship.merge_options(merge)
         child.ask["merge"] = merge
     elif release:
         # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。

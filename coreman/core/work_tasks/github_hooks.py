@@ -23,7 +23,6 @@ import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from urllib.parse import urlencode
 
 import httpx
 from sqlalchemy import Text, cast, delete, func, select
@@ -37,7 +36,17 @@ from coreman.core.db.models import (
     WorkTask,
 )
 from coreman.core.logging import failure_fields, get_logger
-from coreman.core.work_tasks import execute, flow, merge_review, patrol, pr_watch, progress
+from coreman.core.work_tasks import (
+    delivery,
+    execute,
+    flow,
+    merge_review,
+    patrol,
+    pr_watch,
+    progress,
+    ship,
+    ship_steps,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, ask_to, clip
 
 log = get_logger(__name__)
@@ -63,10 +72,6 @@ KEEP = timedelta(days=30)
 BATCH = 200
 NOTE_LIMIT = 6000
 WAKES_MAX = 10
-DEPLOYS_MAX = 20
-# 从最近这么多条发布记录里找某次运行写的那条。
-RELEASES_MAX = 30
-ACTIONS_BOT = "github-actions[bot]"
 MERGE_COMMAND = "/merge"
 
 
@@ -616,6 +621,11 @@ async def _ci_waits(
 # ---- 单条事件 ----------------------------------------------------------------------------------
 
 
+async def _lock_delivery(session: AsyncSession, root: WorkTask) -> None:
+    """改阶段、发布记录之前锁住重读：平台自己合并、发布时（见 ship）也在改这一列。"""
+    await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
+
+
 async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: datetime) -> str:
     p = ev.payload or {}
     if not isinstance(p.get("number"), int):
@@ -627,9 +637,13 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     if ev.action == "closed":
         done = 0
         for root in roots:
+            await _lock_delivery(session, root)
             if not await pr_watch.apply(session, root, p):
                 continue
             done += 1
+            if await ship.busy(session, root, pr_url=url):
+                # 平台自己在合并它：做完会把结果交回牵头的员工，这里不另外叫。
+                continue
             if p.get("merged"):
                 sha = str(p.get("merge_commit_sha") or "")[:7]
                 _queue(
@@ -643,6 +657,7 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
         return f"closed: {done} task(s)"
     if ev.action in ("opened", "reopened", "synchronize", "ready_for_review") and ev.head_sha:
         for root in roots:
+            await _lock_delivery(session, root)
             data = dict(root.delivery or {})
             if data.get("head_sha") == ev.head_sha:
                 continue
@@ -864,40 +879,20 @@ def deployed_sha(run: dict[str, Any]) -> str:
 async def released_sha(
     client: httpx.AsyncClient, token: str | None, repo: str, env: str, run: dict[str, Any]
 ) -> str:
-    """同 `deployed_sha`；手动触发、标题没写提交号时，再查这次运行自己写的发布记录。
-
-    发布流水线成功后会建一条 GitHub Deployment（task=release），ref 是实际发的提交，payload 带
-    run_id、run_attempt。仓库、环境、运行和第几次重跑都对得上、由 GitHub Actions 写入、状态是成功
-    才认；查不到、对不上、有几条说法不一都返回空串（保持未确认）。环境 job 自动生成的
-    Deployment（task=deploy）的提交是触发时的默认分支，不能用。
-    """
+    """同 `deployed_sha`；手动触发、标题没写提交号时，再查这次运行自己写的发布记录
+    （见 `ship_steps.release_record`），查不到、说法不一返回空串（保持未确认）。"""
     sha = deployed_sha(run)
     run_id = run.get("id")
     if sha or not run_id or run.get("conclusion") != "success":
         return sha
-    query = urlencode({"environment": env, "task": "release", "per_page": RELEASES_MAX})
-    rows = await _get(client, token, f"/repos/{repo}/deployments?{query}")
-    found: set[str] = set()
-    for row in rows if isinstance(rows, list) else []:
-        payload = row.get("payload")
-        if (
-            not isinstance(payload, dict)
-            or row.get("task") != "release"
-            or row.get("environment") != env
-            or _login(row.get("creator")) != ACTIONS_BOT
-            or payload.get("run_id") != run_id
-            or payload.get("run_attempt") != (run.get("run_attempt") or 1)
-        ):
-            continue
-        statuses = await _get(
-            client, token, f"/repos/{repo}/deployments/{row.get('id')}/statuses?per_page=100"
-        )
-        states = [s.get("state") for s in statuses] if isinstance(statuses, list) else []
-        # 最新的在前；之后有别的发布时 GitHub 可能把它标成 inactive，成功过就算。
-        if "success" not in states or states[0] not in ("success", "inactive"):
-            return ""
-        found.add(str(row.get("sha") or ""))
-    return found.pop() if len(found) == 1 else ""
+
+    async def get(path: str) -> Any:
+        return await _get(client, token, path)
+
+    record = await ship_steps.release_record(
+        get, f"/repos/{repo}", env, run_id, run.get("run_attempt")
+    )
+    return record.sha if record is not None else ""
 
 
 async def _on_workflow_run(
@@ -935,32 +930,28 @@ async def _on_workflow_run(
     reasons = [] if ok else await _failure(client, cfg.token, ev.repo, p.get("id"))
     url = str(p.get("html_url") or "")
     for root in roots:
-        data = dict(root.delivery or {})
+        await _lock_delivery(session, root)
+        known = [d.get("run_id") for d in (root.delivery or {}).get("deployments") or []]
+        if (p.get("id") and p["id"] in known) or await ship.busy(
+            session, root, repo_url=ev.repo, env=env
+        ):
+            # 平台自己发的：由它跟到跑完、记结果、交回，这里不重复记。
+            continue
         entry = {
             "env": env,
             "conclusion": conclusion,
             "url": url,
             "sha": deployed,
             # 记下这次发布对的是哪个仓库、哪次合并：一件事先后跟好几个 PR，
-            # 发卡前核对只认同一次合并（见 live_check._recorded）。
+            # 发卡前核对只认同一次合并（见 delivery.deployed）。
             "repo": ev.repo.lower(),
             "merge_sha": str((root.delivery or {}).get("merge_sha") or "") if deployed else "",
             "workflow": p.get("name"),
             "at": now.isoformat(),
             **({"failed": reasons} if reasons else {}),
         }
-        data["deployments"] = [*(data.get("deployments") or []), entry][-DEPLOYS_MAX:]
-        root.delivery = data
         text = f"{env} 环境发布{'成功' if ok else '没成功（' + (conclusion or '未知') + '）'}"
-        add_event(
-            session,
-            root,
-            kind="deploy",
-            actor_type="system",
-            actor_id=None,
-            human_text=clip(text, 200),
-            detail=entry,
-        )
+        delivery.add_deployment(session, root, entry, text=text)
         version = (
             f"提交 {deployed[:7]}"
             if deployed

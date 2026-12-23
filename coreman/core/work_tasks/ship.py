@@ -1,24 +1,23 @@
-"""合并卡、发布卡上点了同意：平台以点的人的身份直接合并、发布，结果交回牵头的调度员。
+"""合并卡、发布卡上点了同意：平台以点的人的身份合并、发布上线，做完把结果交回牵头的调度员。
 
-不再另派一件 AI 子任务去合并、发布（那样要模型自己找权限、问人用谁的令牌）。部署方配一个已登记的
-MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）和它的合并、发布工具
-（`WORK_TASK_MERGE_TOOL`、`WORK_TASK_RELEASE_TOOL`）；平台按点的人签发这个系统的令牌
-（和 AI 员工以他的身份做事时同一套签发），调一次工具。没配就照旧：答复交回调度员，由它派员工去做。
-
-流程：
-1. 点「同意」（`service.answer` → `hold` / `queue`）：只认被问的人或技术负责人；开发类任务由平台
-   记「批准合并 / 批准发布」，问题子任务停在 `waiting_on.kind = ship`，还不算有结果，不交回调度员。
-2. scheduler 每 5 秒 `tick`：先把这件事标成正在做并提交，再签令牌、调工具（不在事务里等网络）。
-   合并前再读一次 PR：已合并就当成功；有实质改动的新提交（见 `merge_review.delta`）不合并。
-3. 结果（合并后的提交、发布运行，或失败原因）写进问题子任务的结果和经过，合并卡改成结果，
-   子任务完成，平台照常交回调度员。失败不重试：原因原样交回，由调度员安排修好后重新问。
-   做到一半进程没了（超过 10 分钟还是「正在做」）也不重试，写明结果不明、请到 PR 上确认。
-4. 工具答复这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线（只有部分仓库接了发布服务）：
-   批准照样算数，交回调度员派做这个 PR 的员工以点的人的身份、用他本人的个人凭证去做，不再申请授权。
+人只点一次，后面平台自己做完：不派 AI 子任务去合并、发布，也不用人守着。
+1. 点「同意」（`service.answer` → `hold` / `queue`）：只认放行名单里的人（没登记的仓库认被问的人
+   或技术负责人）；开发类任务由平台记「批准合并 / 批准发布」，问题子任务停在
+   `waiting_on.kind = ship`，还不算有结果，不交回调度员。
+2. 要做的几步排在 `waiting_on.steps`：合并 → 等主干构建 → 发布。仓库登记了发布步骤时，一次同意
+   从合并一路做到发完第一个环境，后面每个环境单独要一次同意。scheduler 每 5 秒 `tick`：
+   认领一件，看一眼 GitHub、最多做一个动作，把做到哪写回去；进程没了从落库的地方接着做。
+   每一步怎么做见 `ship_steps`。
+3. 身份：优先用点的人自己存的 GitHub 令牌（个人凭证 `GITHUB_PERSONAL_TOKEN`）；没有、或没有权限时，
+   部署方配了已登记的 MCP 系统（`WORK_TASK_SHIP_SYSTEM`，token_delivery=mcp）就按点的人签发
+   它的令牌、调它的合并、发布工具；都不行就私信请他填一份令牌，填好接着做。
+4. 做完或做不成：结果写进问题子任务的结果和经过，卡片改成结果，子任务完成，平台照常交回
+   调度员，写明接下来做什么。做不成的不从头重试：原因原样交回，由调度员安排处理好后重新问。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 import uuid
@@ -30,13 +29,29 @@ import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
-from coreman.core.db.models import BusinessSystem, User, WorkTask, WorkTaskEvent
+from coreman.core.db.models import (
+    BusinessSystem,
+    CredentialRequest,
+    RepoGate,
+    User,
+    WorkTask,
+    WorkTaskEvent,
+)
 from coreman.core.logging import failure_fields, get_logger
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.systems_catalog.service import Issuance, Operator, issue_short_token
-from coreman.core.work_tasks import delivery, gate, merge_review
+from coreman.core.work_tasks import (
+    delivery,
+    gate,
+    github_person,
+    merge_review,
+    progress,
+    ship_steps,
+)
+from coreman.core.work_tasks.github_person import Person, Refused, Unavailable
 from coreman.core.work_tasks.service import (
     SUMMARY_MAX,
     WorkTaskError,
@@ -46,6 +61,7 @@ from coreman.core.work_tasks.service import (
     name_of,
     now,
 )
+from coreman.core.work_tasks.ship_steps import Done, Failed, Later, parse_time
 
 log = get_logger(__name__)
 
@@ -54,13 +70,29 @@ REPO_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$")
 ENV_NAME = re.compile(r"^[\w.-]{1,40}$")
 TAG_NAME = re.compile(r"^[\w.+-]{1,100}$")
 PLACEHOLDER = re.compile(r"\{(\w+)\}")
-# 正在做的超过这么久还没有结果：进程多半没了，不重试，写明结果不明。
-STALE = timedelta(minutes=10)
 TOKEN_TTL = 300
 WORDS = {"merge": "合并", "release": "发布"}
 APPROVED = {"merge": "merge_approved", "release": "release_approved"}
 # 发布服务对没接入的仓库的固定答复里的这句：这类仓库由研发本人用个人 token 做。
 PERSONAL_TOKEN = "由研发本人用自己的 GitHub 个人 token"
+# 发布服务答复点的人在它那里没有权限：换他自己的 GitHub 令牌做。
+DENIED = re.compile(
+    r"无权限|没有权限|没有.{0,20}授权|未授权|permission denied|forbidden|not authorized", re.I
+)
+
+# 一次 tick 最多看这么多件；同一次认领里最多连着走这么多步。
+ROWS_MAX = 200
+ROUNDS_MAX = 20
+# 认领了这么久还没写回来：进程多半没了，别的进程接着做。
+STALE = timedelta(minutes=5)
+# GitHub 用不了：隔 15 秒起翻倍、最长 5 分钟再试，连着这么多次（约 2 小时）才算做不成。
+ERRORS_MAX = 25
+CRASHES_MAX = 5
+CRASH_WAIT = timedelta(seconds=60)
+# 合并工具说接下了、PR 还没合并：最多等这么久。
+QUEUED_WAIT = timedelta(minutes=10)
+TOKEN_POLL = 15
+TOKEN_ASKS_MAX = 3
 
 
 @dataclass(frozen=True)
@@ -72,6 +104,8 @@ class Config:
     release_args: str = ""
     plan_tool: str = ""
     plan_args: str = ""
+    # 发布失败的原因对得上这些（正则）的，隔一段时间再发一次，例如在等别人先确认。
+    retry_on: tuple[str, ...] = ()
 
     def tool(self, action: str) -> str:
         if not self.system:
@@ -80,6 +114,15 @@ class Config:
 
     def args(self, action: str) -> str:
         return self.merge_args if action == "merge" else self.release_args
+
+    def patterns(self) -> list[re.Pattern[str]]:
+        found = []
+        for text in self.retry_on:
+            try:
+                found.append(re.compile(text))
+            except re.error:
+                log.warning("work_task_release_retry_on_invalid")
+        return found
 
 
 def config() -> Config:
@@ -97,7 +140,112 @@ def config() -> Config:
         release_args=s.work_task_release_args,
         plan_tool=s.work_task_release_plan_tool.strip(),
         plan_args=s.work_task_release_plan_args,
+        retry_on=tuple(s.work_task_release_retry_on),
     )
+
+
+# ---- 仓库登记的发布步骤 --------------------------------------------------------------------
+
+
+def registered(found: RepoGate | None, env: str = "") -> dict[str, Any] | None:
+    """这个仓库登记的发布步骤里发到 `env` 的那一步（不给就是第一步），按写进卡片的样子；
+    没登记返回 None。登记了、但没有这个环境时抛 ValueError（原因写给员工看）。"""
+    steps = list(found.releases or []) if found is not None else []
+    if not steps:
+        return None
+    names = [str(step["env"]) for step in steps]
+    if env and env not in names:
+        raise ValueError(f"这个仓库登记的发布环境是 {'、'.join(names)}，release_env 填其中一个")
+    at = names.index(env) if env else 0
+    return {
+        "env": names[at],
+        "workflow": str(steps[at]["workflow"]),
+        "inputs": dict(steps[at].get("inputs") or {}),
+        **({"before": names[at - 1]} if at else {}),
+        **({"last": True} if at == len(names) - 1 else {"next_env": names[at + 1]}),
+    }
+
+
+def attach_release(merge: dict[str, Any], found: RepoGate | None) -> None:
+    """合并卡：仓库登记了发布步骤时带上第一步，点一次同意就能合并完接着发。"""
+    match = merge_review.PR_URL.match(str(merge.get("pr_url") or ""))
+    step = registered(found)
+    if step is None or match is None:
+        return
+    owner, repo, _ = match.groups()
+    merge["release"] = {
+        "repo_url": f"https://github.com/{owner}/{repo}",
+        "owner": owner,
+        "repo": repo,
+        **step,
+    }
+
+
+def attach_step(release: dict[str, Any], found: RepoGate | None, root: WorkTask | None) -> None:
+    """发布卡：带上登记的这一步；没填版本、前一个环境已经发过这次合并的，就发同一个版本。"""
+    step = registered(found, str(release["env"]))
+    if step is None:
+        return
+    release.update(step)
+    if release.get("tag") or root is None or not step.get("before"):
+        return
+    repo = gate.normalize(str(release["repo_url"]))
+    before = delivery.deployed(root, repo, step["before"], delivery.merge_sha(root, repo))
+    if before is not None and before.get("tag"):
+        release["tag"] = str(before["tag"])
+
+
+def merge_options(merge: dict[str, Any]) -> list[dict[str, str]]:
+    """合并卡上的选项：仓库登记了发布步骤时，一次同意连着发到第一个环境。"""
+    options = [dict(merge_review.APPROVE)]
+    if release := merge.get("release"):
+        both, only = (
+            ("同意，合并并上线", "只合并，先不上线")
+            if release.get("last")
+            else (f"同意，合并并发布到 {release['env']}", "只合并，先不发布")
+        )
+        options = [
+            {"key": merge_review.SHIP_KEY, "label": both},
+            {"key": merge_review.APPROVE["key"], "label": only},
+        ]
+    if merge.get("light"):
+        # 轻量通道：技术负责人看了 diff 觉得不该走快速通道，一键退回完整流程。
+        options.append(dict(merge_review.FULL_FLOW))
+    return options
+
+
+async def busy(
+    session: AsyncSession,
+    root: WorkTask | None,
+    *,
+    pr_url: str = "",
+    repo_url: str = "",
+    env: str = "",
+) -> str:
+    """平台正在合并这个 PR（含合并后接着发布）、或正在把这个仓库发到这个环境：那件问题的编号。"""
+    if root is None:
+        return ""
+    rows = await session.scalars(
+        select(WorkTask).where(
+            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            WorkTask.status == "waiting",
+            WorkTask.waiting_on["kind"].astext == "ship",
+        )
+    )
+    for row in rows:
+        waiting = _state(row.waiting_on)
+        if pr_url:
+            same = merge_review.same_pr(str(waiting.get("pr_url") or ""), pr_url)
+        else:
+            same = any(
+                step["do"] == "release"
+                and _repo(step["card"]) == gate.normalize(repo_url)
+                and step["card"].get("env") == env
+                for step in waiting["steps"]
+            )
+        if same:
+            return row.code
+    return ""
 
 
 # ---- 发布卡 --------------------------------------------------------------------------------
@@ -241,19 +389,43 @@ async def release_plan(
 
 
 def approved_action(ask: dict[str, Any], option: str) -> str | None:
-    if ask.get("merge") and option == merge_review.APPROVE["key"]:
+    if ask.get("merge") and option in merge_review.APPROVE_KEYS:
         return "merge"
     if ask.get("release") and option == RELEASE_APPROVE["key"]:
         return "release"
     return None
 
 
+def plan_steps(ask: dict[str, Any], option: str) -> list[dict[str, Any]]:
+    """点了同意后平台要做的几步。登记了发布流程、没指定版本的，发布前先等主干构建好。"""
+    steps: list[dict[str, Any]] = []
+    release = ask.get("release")
+    if approved_action(ask, option) == "merge":
+        steps.append({"do": "merge", "card": ask["merge"]})
+        release = ask["merge"].get("release") if option == merge_review.SHIP_KEY else None
+    if release:
+        if release.get("workflow") and not release.get("tag"):
+            steps.append({"do": "build", "card": release})
+        steps.append({"do": "release", "card": release})
+    return steps
+
+
+async def _able(session: AsyncSession, ask: dict[str, Any], action: str, user: User) -> bool:
+    """平台能不能做：配了工具、仓库登记了发布步骤，或（合并）他存了自己的 GitHub 令牌。
+    登记了的、他还没存令牌也算能做：私信请他填一份就接着做。"""
+    if config().tool(action):
+        return True
+    if action == "release":
+        return bool(ask["release"].get("workflow"))
+    return bool(ask["merge"].get("release")) or await github_person.has_token(session, user.id)
+
+
 async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) -> str | None:
-    """在合并卡、发布卡上点了同意：核对是谁点的，返回要平台做的事（没配平台做时 None）。
+    """在合并卡、发布卡上点了同意：核对是谁点的，返回要平台做的事（平台做不了时 None）。
 
     仓库登记了放行人的只认名单里的人；没登记的只认被问的人或这件事的技术负责人。
     代表人、管理员不能替他们点同意（抛 403）。
-    配了平台做时，开发类任务由平台记批准这一步（拍板人就是点的人）。
+    平台做时，开发类任务由平台记批准这一步（拍板人就是点的人）。
     """
     ask = row.ask or {}
     action = approved_action(ask, option)
@@ -270,7 +442,7 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         raise WorkTaskError(
             403, f"{WORDS[action]}要被问的人或技术负责人自己看过点同意，别人不能代点"
         )
-    if not config().tool(action):
+    if not await _able(session, ask, action, user):
         return None
     if root.goal_kind == "development":
         stage = APPROVED[action]
@@ -301,7 +473,9 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
         extra = {key: merge[key] for key in ("preview_url", "report_url", "head") if merge.get(key)}
         if merge.get("light"):
             extra["lane"] = "light"
-        delivery.record_approval(session, root, stage, user, extra)
+        if not (ask.get("release") or {}).get("next_env"):
+            # 登记了好几个环境的，发到最后一个才算上线：前面的环境不记批准发布。
+            delivery.record_approval(session, root, stage, user, extra)
         from coreman.core.work_tasks import group_manage
 
         await group_manage.sync_name(session, root)
@@ -310,9 +484,10 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
 
 async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
-    不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算。"""
-    events = await session.scalars(
-        select(WorkTaskEvent)
+    不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算；
+    平台自己正在做的也不列，免得员工再做一遍。"""
+    rows = await session.execute(
+        select(WorkTaskEvent, WorkTask.waiting_on)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
             or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
@@ -321,38 +496,65 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
         )
         .order_by(WorkTaskEvent.id.desc())
     )
-    history = (root.delivery or {}).get("history") or []
     seen: set[tuple[str, str]] = set()
     lines = []
-    for event in events:
-        detail = event.agent_detail or {}
-        merge, card = detail.get("merge") or {}, detail.get("release") or {}
-        if not merge and not card:
-            continue
-        key = (
-            ("merge", str(merge.get("pr_url")))
-            if merge
-            else (str(card.get("repo_url")), str(card.get("env")))
-        )
-        if key in seen:
-            continue
-        seen.add(key)
-        action = approved_action(detail, str(detail.get("chosen") or ""))
-        if action is None or any(
-            h.get("stage") == {"merge": "merged", "release": "released"}[action]
-            and (_time(h.get("at")) or event.created_at) > event.created_at
-            for h in history
-        ):
-            continue
-        what = (
-            f"合并 {merge.get('pr_url')}（提交 {str(merge.get('head') or '')[:7]}）"
-            if merge
-            else f"把 {card.get('repo_url')} 发布到 {card.get('env')}"
-            + (f"（版本 {card['tag']}）" if card.get("tag") else "")
-        )
-        card_name = "合并卡" if merge else "发布卡"
-        lines.append(f"{name_of(user)}已在{card_name}上同意{what}")
+    for event, waiting in rows:
+        for action, card, agreed in _answered(event.agent_detail or {}):
+            key = (
+                ("merge", str(card.get("pr_url")))
+                if action == "merge"
+                else (str(card.get("repo_url")), str(card.get("env")))
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            if (
+                not agreed
+                or (waiting or {}).get("kind") == "ship"
+                or _did(root, action, card, event.created_at)
+            ):
+                continue
+            what = (
+                f"合并 {card.get('pr_url')}（提交 {str(card.get('head') or '')[:7]}）"
+                if action == "merge"
+                else f"把 {card.get('repo_url')} 发布到 {card.get('env')}"
+                + (f"（版本 {card['tag']}）" if card.get("tag") else "")
+            )
+            name = "合并卡" if (event.agent_detail or {}).get("merge") else "发布卡"
+            lines.append(f"{name_of(user)}已在{name}上同意{what}")
     return lines
+
+
+def _answered(detail: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
+    """一次答复涉及的合并、发布，各自同意了没有。"""
+    chosen = str(detail.get("chosen") or "")
+    if merge := detail.get("merge"):
+        parts = [("merge", merge, chosen in merge_review.APPROVE_KEYS)]
+        if merge.get("release"):
+            parts.append(("release", merge["release"], chosen == merge_review.SHIP_KEY))
+        return parts
+    if release := detail.get("release"):
+        return [("release", release, chosen == RELEASE_APPROVE["key"])]
+    return []
+
+
+def _did(root: WorkTask, action: str, card: dict[str, Any], since: datetime) -> bool:
+    """他同意之后已经合并、发过了。"""
+    data = root.delivery or {}
+
+    def after(entry: dict[str, Any]) -> bool:
+        return (parse_time(entry.get("at")) or since) > since
+
+    stage = "merged" if action == "merge" else "released"
+    if any(h.get("stage") == stage and after(h) for h in data.get("history") or []):
+        return True
+    return action == "release" and any(
+        d.get("conclusion") == "success"
+        and d.get("repo") == _repo(card)
+        and d.get("env") == card.get("env")
+        and after(d)
+        for d in data.get("deployments") or []
+    )
 
 
 def manual_note(ask: dict[str, Any], option: str) -> str:
@@ -367,9 +569,9 @@ def manual_note(ask: dict[str, Any], option: str) -> str:
     )
 
 
-def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any]) -> str:
+def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any], option: str) -> str:
     """问题子任务停在「平台正在做」：不算有结果，做完才交回调度员。返回经过里记的那句。"""
-    line = f"平台正在以{name_of(user)}的身份{WORDS[action]}"
+    steps = plan_steps(ask, option)
     row.status, row.closed_at = "waiting", None
     row.waiting_on = {
         "kind": "ship",
@@ -377,36 +579,387 @@ def queue(row: WorkTask, user: User, action: str, ask: dict[str, Any]) -> str:
         "state": "queued",
         "user_id": str(user.id),
         "ask_id": ask.get("id"),
-        "human_text": line,
+        "human_text": (line := _doing(name_of(user), steps)),
         "queued_at": now().isoformat(),
-        **({"merge": ask["merge"]} if action == "merge" else {"release": ask["release"]}),
+        "steps": steps,
+        "memo": {},
+        **({"pr_url": ask["merge"]["pr_url"]} if action == "merge" else {}),
     }
     return line
 
 
-# ---- 平台去做 ------------------------------------------------------------------------------
+def _doing(who: str, steps: list[dict[str, Any]]) -> str:
+    """平台正在做什么，写在卡片上的一句。"""
+    if steps[0]["do"] != "merge":
+        return f"平台正在以{who}的身份发布到 {steps[0]['card'].get('env')}"
+    line = f"平台正在以{who}的身份合并"
+    return line + (f"，合并后接着发布到 {steps[-1]['card']['env']}" if len(steps) > 1 else "")
+
+
+# ---- 平台去做：认领、走一步、写回来 --------------------------------------------------------
+
+
+Factory = async_sessionmaker[AsyncSession]
+
+
+@dataclass(frozen=True)
+class NeedToken:
+    """他没有能用的 GitHub 令牌：私信请他填一份，填好接着做。"""
+
+
+Outcome = Later | Done | Failed | NeedToken
 
 
 @dataclass
-class Outcome:
-    ok: bool
-    line: str
-    detail: dict[str, Any] = field(default_factory=dict)
-    merged_commit: str = ""
+class _Job:
+    """认领的一件：这一步要用的都先读好，和外部打交道时不占着数据库。"""
+
+    factory: Factory
+    issuance: Issuance
+    cfg: Config
+    at: datetime
+    # 做到哪了（`waiting_on` 的副本）：这一步直接改它，做完写回去。
+    waiting: dict[str, Any]
+    user_id: uuid.UUID
+    who: str
+    bot_id: uuid.UUID | None
+    gh: Person
+    # 这个仓库这次合并的提交：等构建、核对线上版本用。
+    sha: str
+    # 这次认领里刚写下「正在触发」：断了再来的进程没有它，就不会重复发布。
+    fresh: set[str] = field(default_factory=set)
+
+    @property
+    def do(self) -> str:
+        return str(self.waiting["steps"][0]["do"])
+
+    @property
+    def action(self) -> str:
+        return "merge" if self.do == "merge" else "release"
+
+    @property
+    def card(self) -> dict[str, Any]:
+        card: dict[str, Any] = self.waiting["steps"][0]["card"]
+        return card
+
+    @property
+    def memo(self) -> dict[str, Any]:
+        memo: dict[str, Any] = self.waiting["memo"]
+        return memo
+
+    @property
+    def following(self) -> dict[str, Any] | None:
+        """后面还要发布时，那一步的卡片内容。"""
+        rest = self.waiting["steps"][1:]
+        return next((step["card"] for step in rest if step["do"] == "release"), None)
 
 
-def personal(action: str, reply: str, user_name: str) -> Outcome | None:
-    """发布服务答复这个仓库由研发本人用个人 token 做：不算失败，交回写明怎么派。"""
-    if PERSONAL_TOKEN not in reply:
+def _repo(card: dict[str, Any]) -> str:
+    return gate.normalize(str(card.get("pr_url") or card.get("repo_url") or ""))
+
+
+def _state(raw: dict[str, Any] | None) -> dict[str, Any]:
+    """做到哪了。升级之前排上的没有步骤清单，补成现在的样子。"""
+    waiting = copy.deepcopy(raw or {})
+    if "steps" not in waiting:
+        action = "release" if waiting.get("action") == "release" else "merge"
+        card = waiting.pop(action, None) or {}
+        waiting["steps"] = [{"do": action, "card": card}]
+        # 正在触发发布时断的：不知道触发没触发。
+        cut = action == "release" and waiting.get("state") == "running"
+        waiting["memo"] = {"mcp": "sending"} if cut else {}
+        if action == "merge":
+            waiting["pr_url"] = card.get("pr_url")
+    return waiting
+
+
+def _due(waiting: dict[str, Any], at: datetime) -> bool:
+    claimed = parse_time(waiting.get("claimed_at"))
+    if claimed is not None and at - claimed < STALE:
+        return False
+    later = parse_time(waiting.get("next_at"))
+    return later is None or later <= at
+
+
+async def tick(
+    factory: Factory,
+    at: datetime,
+    issuance: Issuance,
+    *,
+    base_url: str,
+    http: httpx.AsyncClient | None = None,
+) -> int:
+    """把到点的合并、发布各往前推一步，返回推了几件。`http`：连 GitHub 用的（测试里替换）。"""
+    async with factory() as session:
+        rows = await session.execute(
+            select(WorkTask.id, WorkTask.waiting_on)
+            .where(WorkTask.status == "waiting", WorkTask.waiting_on["kind"].astext == "ship")
+            .order_by(WorkTask.id)
+            .limit(ROWS_MAX)
+        )
+        due = [row_id for row_id, waiting in rows if _due(waiting, at)]
+    if not due:
+        return 0
+    client = http or httpx.AsyncClient(timeout=github_person.TIMEOUT)
+    done = 0
+    try:
+        for row_id in due:
+            if not await _claim(factory, row_id, at):
+                continue
+            done += 1
+            try:
+                await _run(factory, row_id, at, issuance, client, base_url=base_url)
+            except Exception as exc:  # noqa: BLE001 一件出错不拖累别的，过一会儿从落库的地方再来
+                log.warning("work_task_ship_failed", work_task_id=row_id, **failure_fields(exc))
+                await _crashed(factory, row_id, at, base_url=base_url)
+    finally:
+        if http is None:
+            await client.aclose()
+    return done
+
+
+async def _claim(factory: Factory, row_id: int, at: datetime) -> bool:
+    async with factory() as session:
+        row = await session.get(
+            WorkTask, row_id, with_for_update={"skip_locked": True}, populate_existing=True
+        )
+        if row is None or not progress.shipping(row) or not _due(row.waiting_on or {}, at):
+            return False
+        row.waiting_on = {**_state(row.waiting_on), "claimed_at": at.isoformat()}
+        await session.commit()
+        return True
+
+
+async def _claimed(
+    session: AsyncSession, row_id: int, at: datetime, *, lock: bool = False
+) -> WorkTask | None:
+    """还归这次认领管（没被取消、没被别的进程接走）的那件。"""
+    row = await session.get(
+        WorkTask, row_id, with_for_update=True if lock else None, populate_existing=True
+    )
+    if row is None or not progress.shipping(row):
         return None
-    word = WORDS[action]
-    return Outcome(
-        True,
-        f"这个仓库不经平台{word}，由研发本人用自己的 GitHub 个人 token {word}。"
-        f"批准已记下：请派做这个 PR 的 AI 员工以{user_name}的身份、用他本人个人凭证里的 "
-        f"GitHub token {word}（on_behalf_of 填他），不要为这个仓库申请 GitHub 授权，"
-        "也不要用别人的凭证",
-        {"personal_token": True, "tool": clip(reply, 300)},
+    return row if (row.waiting_on or {}).get("claimed_at") == at.isoformat() else None
+
+
+async def _run(
+    factory: Factory,
+    row_id: int,
+    at: datetime,
+    issuance: Issuance,
+    client: httpx.AsyncClient,
+    *,
+    base_url: str,
+) -> None:
+    cfg, fresh = config(), set[str]()
+    for _ in range(ROUNDS_MAX):
+        async with factory() as session:
+            row = await _claimed(session, row_id, at)
+            if row is None:
+                return
+            job, result = await _load(session, row, factory, issuance, cfg, client, at)
+            job.fresh = fresh
+        if result is None:
+            try:
+                result = await _step(job)
+                job.waiting.pop("errors", None)
+            except Unavailable:
+                result = _backoff(job)
+        async with factory() as session:
+            row = await _claimed(session, row_id, at, lock=True)
+            if row is None:
+                return
+            again = await _save(session, row, job, result, base_url=base_url)
+            await session.commit()
+        if not again:
+            return
+    log.warning("work_task_ship_rounds", work_task_id=row_id)
+
+
+async def _load(
+    session: AsyncSession,
+    row: WorkTask,
+    factory: Factory,
+    issuance: Issuance,
+    cfg: Config,
+    client: httpx.AsyncClient,
+    at: datetime,
+) -> tuple[_Job, Outcome | None]:
+    """这一步要用的东西。第二项非空：现在还不能做（在等他填令牌、他停用了），直接按它处理。"""
+    waiting = _state(row.waiting_on)
+    user_id = uuid.UUID(str(waiting["user_id"]))
+    user = await session.get(User, user_id)
+    who = name_of(user) if user is not None else "点同意的人"
+    found = await github_person.tokens(session, issuance.cipher, user_id, row.requester_bot_id)
+    root = await delivery.root_of(session, row)
+    repo = _repo(waiting["steps"][0]["card"])
+    job = _Job(
+        factory=factory,
+        issuance=issuance,
+        cfg=cfg,
+        at=at,
+        waiting=waiting,
+        user_id=user_id,
+        who=who,
+        bot_id=row.requester_bot_id,
+        gh=Person(client, [token.value for token in found], merge_review.token()),
+        sha=str((waiting.get("merged") or {}).get(repo) or delivery.merge_sha(root, repo)),
+    )
+    if user is None or user.status != "active":
+        return job, Failed(f"{who}已停用，平台没法以他的身份{WORDS[job.action]}")
+    if waiting.get("state") == "token":
+        return job, await _filled(session, job, found)
+    return job, None
+
+
+async def _step(job: _Job) -> Outcome:
+    if job.do == "merge":
+        return await _merge(job)
+    if job.do == "build":
+        if not job.sha:
+            return Done()
+        return await ship_steps.build(job.gh, job.card, job.memo, job.at, sha=job.sha)
+    return await _release(job)
+
+
+def _backoff(job: _Job) -> Later | Failed:
+    """GitHub 暂时用不了：过一会儿再试，久了才算做不成。"""
+    errors = int(job.waiting.get("errors") or 0) + 1
+    job.waiting["errors"] = errors
+    if errors < ERRORS_MAX:
+        return Later(min(15 * 2 ** (errors - 1), 300))
+    url = str(job.memo.get("run_url") or "")
+    seen = f"，看不到发布结果（{url}）" if url else f"，没有{WORDS[job.action]}"
+    return Failed(f"GitHub 一直用不了{seen}")
+
+
+async def _save(
+    session: AsyncSession, row: WorkTask, job: _Job, result: Outcome, *, base_url: str
+) -> bool:
+    """写回做到哪了；返回要不要在这次认领里接着走下一步。"""
+    waiting = job.waiting
+    before = str((row.waiting_on or {}).get("human_text") or "")
+    waiting.pop("crashes", None)
+    if isinstance(result, NeedToken):
+        result = await _ask_token(session, row, job, base_url=base_url)
+    if isinstance(result, Done):
+        await _record(session, row, job, result)
+        step, waiting["steps"], waiting["memo"] = waiting["steps"][0], waiting["steps"][1:], {}
+        if result.line:
+            waiting["lines"] = [*(waiting.get("lines") or []), result.line]
+        if not waiting["steps"]:
+            await _finish(session, row, waiting, step, result, base_url=base_url)
+            return False
+        row.waiting_on = waiting
+        return True
+    if isinstance(result, Failed):
+        step = waiting["steps"][0]
+        await _finish(session, row, waiting, step, result, base_url=base_url)
+        return False
+    waiting["human_text"] = result.text or waiting.get("human_text")
+    again = result.seconds <= 0
+    if not again:
+        waiting["next_at"] = (job.at + timedelta(seconds=result.seconds)).isoformat()
+        waiting.pop("claimed_at", None)
+    row.waiting_on = waiting
+    if waiting["human_text"] != before:
+        await _say(session, row, base_url=base_url)
+    return again
+
+
+async def _crashed(factory: Factory, row_id: int, at: datetime, *, base_url: str) -> None:
+    """代码出错：从落库的地方过一会儿再来，连着几次都不行才算做不成。"""
+    async with factory() as session:
+        row = await _claimed(session, row_id, at, lock=True)
+        if row is None:
+            return
+        waiting = _state(row.waiting_on)
+        waiting["crashes"] = int(waiting.get("crashes") or 0) + 1
+        if waiting["crashes"] >= CRASHES_MAX:
+            failed = Failed("平台处理时一直出错，没有做完：请管理员看日志")
+            step = waiting["steps"][0]
+            await _finish(session, row, waiting, step, failed, base_url=base_url)
+        else:
+            waiting["next_at"] = (at + CRASH_WAIT).isoformat()
+            waiting.pop("claimed_at", None)
+            row.waiting_on = waiting
+        await session.commit()
+
+
+async def _say(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
+    """做到哪一步变了：他手上那张卡和群里的进展卡跟着改（原地更新，不提醒人）。"""
+    from coreman.core.work_tasks import cards
+
+    waiting = dict(row.waiting_on or {})
+    waiting["said"] = int(waiting.get("said") or 0) + 1
+    row.waiting_on = waiting
+    if waiting.get("ask_id") and base_url:
+        await cards.close_ask(
+            session,
+            row,
+            str(waiting["ask_id"]),
+            str(waiting["human_text"]),
+            base_url,
+            step=f"ship{waiting['said']}",
+        )
+    await progress.refresh(session, row, base_url=base_url)
+
+
+# ---- 平台去做：每一步 ----------------------------------------------------------------------
+
+
+async def _merge(job: _Job) -> Outcome:
+    if job.gh.armed:
+        try:
+            return await ship_steps.merge(
+                job.gh,
+                job.card,
+                job.memo,
+                job.at,
+                who=job.who,
+                agreed_at=parse_time(job.waiting.get("queued_at")) or job.at,
+            )
+        except Refused as exc:
+            log.info("work_task_ship_refused", do="merge", status=exc.status)
+    return await _mcp_merge(job) if job.cfg.tool("merge") else NeedToken()
+
+
+async def _release(job: _Job) -> Outcome:
+    card, memo, env = job.card, job.memo, str(job.card.get("env") or "")
+    if memo.get("run"):
+        try:
+            if "wanted" not in memo:
+                memo["wanted"] = await ship_steps.wanted(job.gh, card, job.sha)
+            return await ship_steps.track(
+                job.gh,
+                card,
+                memo,
+                job.at,
+                who=job.who,
+                retry_on=job.cfg.patterns(),
+                note=str(job.waiting.get("note") or ""),
+            )
+        except Refused:
+            # 他的令牌和平台的只读令牌都看不到运行：只能说触发了。
+            shown = memo.get("sent") or memo.get("run_url") or memo["run"]
+            return Done(
+                f"平台已以{job.who}的身份触发发布（{env}）：{shown}",
+                {"url": str(memo.get("run_url") or ""), "tool": memo.get("sent") or ""},
+            )
+    if card.get("workflow") and job.gh.armed and not memo.get("mcp"):
+        try:
+            return await ship_steps.dispatch(job.gh, card, memo, job.at, sha=job.sha)
+        except Refused as exc:
+            log.info("work_task_ship_refused", do="release", status=exc.status)
+            if memo.get("tried"):
+                return _unknown(env)
+    return await _mcp_release(job) if job.cfg.tool("release") else NeedToken()
+
+
+def _unknown(env: str) -> Failed:
+    return Failed(
+        f"平台触发 {env} 的发布时中断了，结果不明：到仓库的 Actions 页面确认，没发成再重新问",
+        {"interrupted": True},
     )
 
 
@@ -429,82 +982,6 @@ def render(template: str, values: dict[str, str]) -> dict[str, Any]:
                 continue
         out[key] = value
     return out
-
-
-def _waiting(row: WorkTask) -> dict[str, Any]:
-    return dict(row.waiting_on or {})
-
-
-def shipping(row: WorkTask) -> bool:
-    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ship"
-
-
-async def tick(
-    factory: async_sessionmaker[AsyncSession],
-    at: datetime,
-    issuance: Issuance,
-    *,
-    base_url: str,
-    http: httpx.AsyncClient | None = None,
-) -> int:
-    """做一遍排着的合并、发布，返回做了几件。"""
-    claimed: list[int] = []
-    async with factory() as session:
-        rows = list(
-            await session.scalars(
-                select(WorkTask)
-                .where(
-                    WorkTask.status == "waiting",
-                    WorkTask.waiting_on["kind"].astext == "ship",
-                )
-                .order_by(WorkTask.id)
-                .limit(20)
-                .with_for_update(skip_locked=True)
-            )
-        )
-        for row in rows:
-            waiting = _waiting(row)
-            if waiting.get("state") == "running":
-                started = _time(waiting.get("started_at"))
-                if started is not None and at - started >= STALE:
-                    word = WORDS.get(str(waiting.get("action")), "合并")
-                    await finish(
-                        session,
-                        row,
-                        Outcome(
-                            False,
-                            f"平台{word}做到一半中断了，结果不明：请到 GitHub 上确认，没成再重新问",
-                            {"interrupted": True},
-                        ),
-                        base_url=base_url,
-                    )
-                continue
-            waiting["state"], waiting["started_at"] = "running", at.isoformat()
-            row.waiting_on = waiting
-            claimed.append(row.id)
-        await session.commit()
-    for row_id in claimed:
-        try:
-            await _run(factory, row_id, issuance, base_url=base_url, http=http)
-        except Exception as exc:  # noqa: BLE001 一件出错不拖累别的；留在「正在做」，超时后写明结果不明
-            log.warning("work_task_ship_failed", work_task_id=row_id, **failure_fields(exc))
-    return len(claimed)
-
-
-def _time(raw: Any) -> datetime | None:
-    try:
-        return datetime.fromisoformat(raw) if isinstance(raw, str) else None
-    except ValueError:
-        return None
-
-
-@dataclass
-class _Prepared:
-    action: str
-    user_name: str
-    url: str = ""
-    token: str = ""
-    failed: Outcome | None = None
 
 
 async def _token(
@@ -542,159 +1019,418 @@ async def _token(
     return system.mcp_url, token.value
 
 
-async def _prepare(
-    session: AsyncSession, row: WorkTask, cfg: Config, issuance: Issuance
-) -> _Prepared:
-    """找到系统、按点的人签令牌；做不了时 `failed` 写明原因。"""
-    waiting = _waiting(row)
-    action = str(waiting.get("action") or "merge")
-    user = await session.get(User, uuid.UUID(str(waiting.get("user_id"))))
-    who = name_of(user) if user else "点同意的人"
-    prepared = _Prepared(action, who)
-    got = await _token(
-        session, cfg, cfg.tool(action), user, who, WORDS[action], row.requester_bot_id, issuance
-    )
+async def _call(
+    job: _Job, action: str, values: dict[str, str]
+) -> mcp_client.ToolResult | NeedToken:
+    """以他的身份调一次 MCP 系统的合并、发布工具；没调成也按工具说没做成返回。
+    平台签不出他在那边的身份时，改用他自己的 GitHub 令牌。"""
+    tool = job.cfg.tool(action)
+    async with job.factory() as session:
+        user = await session.get(User, job.user_id)
+        got = await _token(
+            session, job.cfg, tool, user, job.who, WORDS[action], job.bot_id, job.issuance
+        )
+        await session.commit()
     if isinstance(got, str):
-        prepared.failed = Outcome(False, got)
-        return prepared
-    prepared.url, prepared.token = got
-    return prepared
+        log.info("work_task_ship_no_mcp", do=action, reason=got)
+        return NeedToken()
+    try:
+        return await mcp_client.call_tool(
+            got[0], got[1], tool, render(job.cfg.args(action), values)
+        )
+    except mcp_client.McpError as exc:
+        return mcp_client.ToolResult(False, exc.reason)
 
 
-async def _run(
-    factory: async_sessionmaker[AsyncSession],
-    row_id: int,
-    issuance: Issuance,
-    *,
-    base_url: str,
-    http: httpx.AsyncClient | None,
-) -> None:
-    cfg = config()
-    async with factory() as session:
-        row = await session.get(WorkTask, row_id)
-        if row is None or not shipping(row):
-            return
-        waiting = _waiting(row)
-        prepared = await _prepare(session, row, cfg, issuance)
-        await session.commit()
-    if prepared.failed is not None:
-        outcome = prepared.failed
-    elif prepared.action == "merge":
-        outcome = await merge(cfg, dict(waiting.get("merge") or {}), prepared, http=http)
-    else:
-        outcome = await release(cfg, dict(waiting.get("release") or {}), prepared, http=http)
-    async with factory() as session:
-        row = await session.get(WorkTask, row_id, with_for_update=True)
-        if row is None or not shipping(row):
-            return
-        await finish(session, row, outcome, base_url=base_url)
-        await session.commit()
-
-
-async def merge(
-    cfg: Config,
-    card: dict[str, Any],
-    prepared: _Prepared,
-    *,
-    http: httpx.AsyncClient | None = None,
-) -> Outcome:
+async def _mcp_merge(job: _Job) -> Outcome:
+    """他没有能用的 GitHub 令牌：经 MCP 系统合并。合并前再读一次 PR，已合并就当成功。"""
+    card = job.card
     pr_url = str(card.get("pr_url") or "")
     match = merge_review.PR_URL.match(pr_url)
     if match is None:
-        return Outcome(False, "合并卡上的 PR 链接不对，没有合并")
+        return Failed("合并卡上的 PR 链接不对，没有合并")
     owner, repo, number = match.groups()
     pr = await merge_review.read(pr_url)
     if pr is not None and pr.merged:
-        return Outcome(
-            True,
+        return Done(
             "PR 已经合并了" + (f"（提交 {pr.merge_commit[:7]}）" if pr.merge_commit else ""),
-            {"already_merged": True},
-            pr.merge_commit,
+            {"commit": pr.merge_commit, "already_merged": True},
         )
     if pr is not None and pr.state == "closed":
-        return Outcome(False, "PR 已经关掉了，没有合并")
-    moved = await merge_review.check_head(card)
-    if moved:
-        return Outcome(False, f"没有合并：{moved}", {"needs_review": True})
+        return Failed("PR 已经关掉了，没有合并")
+    submitted = parse_time(job.memo.get("submitted"))
+    if submitted is not None:
+        if job.at - submitted < QUEUED_WAIT:
+            return Later(10)
+        return Failed("合并请求提交了好一会儿，PR 还没合并：到 PR 页面上看一眼")
+    if moved := await merge_review.check_head(card, pr=pr):
+        return Failed(f"没有合并：{moved}", {"needs_review": True})
     head = (pr.head if pr is not None else "") or str(card.get("head") or "")
-    values = {"owner": owner, "repo": repo, "number": number, "head": head}
-    try:
-        result = await mcp_client.call_tool(
-            prepared.url,
-            prepared.token,
-            cfg.merge_tool,
-            render(cfg.args("merge"), values),
-            http=http,
-        )
-    except mcp_client.McpError as exc:
-        return personal("merge", exc.reason, prepared.user_name) or Outcome(
-            False, f"合并没成功：{exc.reason}"
-        )
+    result = await _call(
+        job, "merge", {"owner": owner, "repo": repo, "number": number, "head": head}
+    )
+    if isinstance(result, NeedToken):
+        return result
     if not result.ok:
-        return personal("merge", result.text, prepared.user_name) or Outcome(
-            False, f"合并没成功：{result.text or '工具没说原因'}", {"tool": result.text}
-        )
+        if PERSONAL_TOKEN in result.text or DENIED.search(result.text):
+            return NeedToken()
+        return Failed(f"合并没成功：{result.text or '工具没说原因'}", {"tool": result.text})
     after = await merge_review.read(pr_url)
     if after is not None and not after.merged:
-        # 工具接下了但 PR 还没合并（例如在排队）：照实交回，平台盯 PR 时合并了会自动记。
-        return Outcome(
-            True, f"合并请求已提交，PR 还没合并：{result.text or '—'}", {"tool": result.text}
+        # 工具接下了但 PR 还没合并（例如在排队）。
+        if job.following is not None:
+            job.memo["submitted"] = job.at.isoformat()
+            return Later(10, "合并请求已提交，等 GitHub 合并")
+        return Done(
+            f"合并请求已提交，PR 还没合并：{result.text or '—'}",
+            {"tool": result.text, "pending": True},
         )
     commit = after.merge_commit if after is not None else ""
-    return Outcome(
-        True,
-        f"平台已以{prepared.user_name}的身份合并"
+    return Done(
+        f"平台已以{job.who}的身份合并"
         + (f"（提交 {commit[:7]}）" if commit else f"：{clip(result.text, 200)}"),
-        {"tool": result.text},
-        commit or "-",
+        {"tool": result.text, "commit": commit},
     )
 
 
-async def release(
-    cfg: Config,
-    card: dict[str, Any],
-    prepared: _Prepared,
-    *,
-    http: httpx.AsyncClient | None = None,
-) -> Outcome:
-    values = {
-        "owner": str(card.get("owner") or ""),
-        "repo": str(card.get("repo") or ""),
-        "env": str(card.get("env") or ""),
-        "tag": str(card.get("tag") or ""),
-    }
-    try:
-        result = await mcp_client.call_tool(
-            prepared.url,
-            prepared.token,
-            cfg.release_tool,
-            render(cfg.args("release"), values),
-            http=http,
-        )
-    except mcp_client.McpError as exc:
-        return personal("release", exc.reason, prepared.user_name) or Outcome(
-            False, f"发布没触发成功：{exc.reason}"
-        )
+async def _mcp_release(job: _Job) -> Outcome:
+    """经 MCP 系统触发发布。触发之前先落库：断了再来时说结果不明，不重复发布。"""
+    card, memo, env = job.card, job.memo, str(job.card.get("env") or "")
+    if "mcp" not in job.fresh:
+        if memo.get("mcp"):
+            return _unknown(env)
+        memo["mcp"] = "sending"
+        job.fresh.add("mcp")
+        return Later(0)
+    job.fresh.discard("mcp")
+    values = {key: str(card.get(key) or "") for key in ("owner", "repo", "env", "tag")}
+    result = await _call(job, "release", values)
+    if isinstance(result, NeedToken):
+        return result
     if not result.ok:
-        return personal("release", result.text, prepared.user_name) or Outcome(
-            False, f"发布没触发成功：{result.text or '工具没说原因'}", {"tool": result.text}
+        personal = PERSONAL_TOKEN in result.text
+        if card.get("workflow") and (personal or DENIED.search(result.text)):
+            return NeedToken()
+        return (
+            _by_hand(job.who, result.text)
+            if personal
+            else Failed(f"发布没触发成功：{result.text or '工具没说原因'}", {"tool": result.text})
         )
-    return Outcome(
-        True,
-        f"平台已以{prepared.user_name}的身份触发发布（{values['env']}）：{clip(result.text, 300)}",
-        {"tool": result.text, **({"run": result.data} if result.data else {})},
+    text = clip(result.text, 300)
+    raw = result.data.get("run")
+    run = raw if isinstance(raw, dict) else {"id": result.data.get("run_id")}
+    if not run.get("id"):
+        return Done(f"平台已以{job.who}的身份触发发布（{env}）：{text}", {"tool": result.text})
+    url = str(run.get("url") or "")
+    memo.update(run=run["id"], run_url=url, run_at=job.at.isoformat(), sent=text)
+    return Later(0, f"平台正在把 {card.get('repo')} 发布到 {env}" + (f"：{url}" if url else ""))
+
+
+def _by_hand(who: str, reply: str) -> Done:
+    """发布服务没接这个仓库、仓库也没登记发布步骤：批准照样算数，交回写明派员工用他的令牌发。"""
+    return Done(
+        "这个仓库不经平台发布，由研发本人用自己的 GitHub 个人 token 发布。"
+        f"批准已记下：请派做这个 PR 的 AI 员工以{who}的身份、用他本人个人凭证里的 "
+        "GitHub token 发布（on_behalf_of 填他），不要为这个仓库申请 GitHub 授权，"
+        "也不要用别人的凭证",
+        {"personal_token": True, "tool": clip(reply, 300)},
     )
 
 
-async def finish(session: AsyncSession, row: WorkTask, outcome: Outcome, *, base_url: str) -> None:
-    """写下结果，合并卡改成结果，问题子任务完成并照常交回调度员。"""
-    from coreman.core.work_tasks import cards, flow, group_manage
+# ---- 请他填 GitHub 令牌 --------------------------------------------------------------------
 
-    waiting = _waiting(row)
-    action = str(waiting.get("action") or "merge")
-    line = outcome.line if outcome.ok else outcome.line + "（平台不会自动重试）"
+
+TOKEN_FIELD = {
+    "key": github_person.KEY,
+    "label": "GitHub 个人令牌（Personal access token）",
+    "secret": True,
+    "placeholder": "ghp_ 或 github_pat_ 开头",
+}
+TOKEN_PURPOSE = (
+    "你在合并卡、发布卡上点同意后，平台用它以你的 GitHub 身份合并、发布，只用填一次。"
+    "在 GitHub 的 Settings → Developer settings → Personal access tokens 生成："
+    "classic 勾 repo 和 workflow；fine-grained 选好仓库，"
+    "Contents、Pull requests、Actions 给读写，Deployments 给只读。"
+)
+
+
+async def _ask_token(
+    session: AsyncSession, row: WorkTask, job: _Job, *, base_url: str
+) -> Later | Failed:
+    from coreman.core.personal_credentials import service as credentials
+    from coreman.core.work_tasks import cards
+
+    waiting, word = job.waiting, WORDS[job.action]
+    asked = int(waiting.get("asked") or 0)
+    if asked >= TOKEN_ASKS_MAX:
+        return Failed(
+            f"{job.who}填的 GitHub 令牌没有权限，没有{word}：换一份有 repo、workflow 权限的",
+            {"needs_token": True},
+        )
+    bot, user = await cards.sender(session, row), await session.get(User, job.user_id)
+    purpose = ("你存的令牌没有权限或已经失效，请换一份。" if job.gh.armed else "") + TOKEN_PURPOSE
+    request = (
+        await credentials.ask_by_platform(
+            session, bot, user, fields=[TOKEN_FIELD], purpose=purpose, base_url=base_url, now=job.at
+        )
+        if bot is not None and user is not None
+        else None
+    )
+    if request is None:
+        return Failed(
+            f"{job.who}没有能用的 GitHub 令牌，平台也没法私信他，没有{word}：请他在「我的凭证」里"
+            f"存一份 {github_person.KEY}",
+            {"needs_token": True},
+        )
+    waiting["memo"] = {}
+    waiting.update(
+        state="token",
+        asked=asked + 1,
+        request_id=str(request.id),
+        token_since=job.at.isoformat(),
+    )
+    return Later(TOKEN_POLL, f"等{job.who}填 GitHub 令牌（表单已私信），填好平台接着{word}")
+
+
+async def _filled(
+    session: AsyncSession, job: _Job, found: list[github_person.Token]
+) -> Outcome | None:
+    """在等他填令牌：填了（表单、或自己在「我的凭证」里存的）返回 None，接着做。"""
+    waiting = job.waiting
+    since = parse_time(waiting.get("token_since")) or job.at
+    request = await session.get(
+        CredentialRequest, uuid.UUID(str(waiting["request_id"])), populate_existing=True
+    )
+    status = request.status if request is not None else ""
+    if status == "submitted" or any(token.at > since for token in found):
+        waiting["state"] = "queued"
+        waiting["human_text"] = _doing(job.who, waiting["steps"])
+        return None
+    if status == "open":
+        return Later(TOKEN_POLL)
+    return Failed(
+        f"{job.who}一直没填 GitHub 令牌，没有{WORDS[job.action]}：请他在「我的凭证」里"
+        f"存一份 {github_person.KEY}",
+        {"needs_token": True},
+    )
+
+
+# ---- 记结果、交回 --------------------------------------------------------------------------
+
+
+async def _record(session: AsyncSession, row: WorkTask, job: _Job, result: Done) -> None:
+    """做成了一步：记阶段、发布记录和审计，写好交回时接下来做什么。"""
+    detail = result.detail
+    if job.do == "build":
+        if detail.get("note"):
+            job.waiting["note"] = detail["note"]
+        return
+    user = await session.get(User, job.user_id)
+    root = await delivery.root_of(session, row)
+    # GitHub 的通知也会改这一行：锁住重读再改，免得互相覆盖。
+    await session.refresh(root, with_for_update=True)
+    if job.do == "merge":
+        if not detail.get("pending"):
+            await _merged(session, root, job, result, user)
+    elif "verified" in detail:
+        await _released(session, root, job, result)
+    await record_audit(
+        session,
+        action=f"work_task.{job.action}",
+        actor_id=job.user_id,
+        actor_login=user.login_name if user is not None else None,
+        target_type="work_task",
+        target_id=str(row.id),
+        diff={
+            "code": row.code,
+            "repo": _repo(job.card),
+            **{
+                key: value
+                for key, value in (
+                    ("pr_url", job.card.get("pr_url")),
+                    ("env", job.card.get("env")),
+                    ("commit", detail.get("commit")),
+                    ("version", detail.get("version")),
+                    ("run", detail.get("url")),
+                )
+                if value
+            },
+        },
+    )
+    if len(job.waiting["steps"]) > 1:
+        add_event(
+            session,
+            row,
+            kind="ship",
+            actor_type="system",
+            actor_id=None,
+            human_text=clip(result.line, 300),
+            detail={"action": job.action, "ok": True, "result": result.line, **detail},
+        )
+
+
+async def _merged(
+    session: AsyncSession, root: WorkTask, job: _Job, result: Done, user: User | None
+) -> None:
+    from coreman.core.work_tasks import group_manage
+
+    commit, url = str(result.detail.get("commit") or ""), str(job.card["pr_url"])
+    repo = _repo(job.card)
+    job.waiting["merged"] = {**(job.waiting.get("merged") or {}), repo: commit}
+    release = job.card.get("release")
+    if release and job.following is None:
+        job.waiting["next"] = (
+            f"他选了先不发布：要发布时用 release_repo、release_env={release['env']} 的发布卡问，"
+            "版本不用填"
+        )
+    if root.goal_kind != "development":
+        return
+    delivery.set_merge(root, url, commit)
+    if (root.delivery or {}).get("stage") in ("pr_open", "testing", "merge_approved"):
+        delivery.record_system(
+            session,
+            root,
+            "merged",
+            url=url,
+            note=f"平台合并，提交 {commit[:7]}" if commit else result.line,
+        )
+    if job.following is not None and job.following.get("last") and user is not None:
+        delivery.record_approval(
+            session, root, "release_approved", user, {"note": "和合并一起同意的"}
+        )
+    await group_manage.sync_name(session, root)
+
+
+def _deployment(card: dict[str, Any], memo: dict[str, Any], conclusion: str) -> dict[str, Any]:
+    """发布记录里的一条，和 GitHub 通知来的（见 github_hooks）同一个样子；多记运行编号，
+    之后收到同一次运行的通知不再重复记、重复叫人。"""
+    return {
+        "env": str(card.get("env") or ""),
+        "conclusion": conclusion,
+        "url": str(memo.get("run_url") or ""),
+        "sha": "",
+        "repo": _repo(card),
+        "merge_sha": "",
+        "workflow": str(card.get("workflow") or ""),
+        "at": now().isoformat(),
+        "run_id": memo.get("run"),
+    }
+
+
+async def _release_failed(
+    session: AsyncSession, row: WorkTask, card: dict[str, Any], memo: dict[str, Any], why: str
+) -> None:
+    """触发过的发布没成：在这件事上记一条。"""
+    root = await delivery.root_of(session, row)
+    if not memo.get("run") or root.goal_kind != "development":
+        return
+    await session.refresh(root, with_for_update=True)
+    entry = {**_deployment(card, memo, "failure"), **({"failed": why.split("\n")} if why else {})}
+    delivery.add_deployment(session, root, entry, text=f"{entry['env']} 环境发布没成功")
+
+
+async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Done) -> None:
+    """发布跑完了：记发布记录；发到登记的最后一个环境、核对过线上版本的，直接记已上线。"""
+    from coreman.core.work_tasks import group_manage
+
+    card, detail, env = job.card, result.detail, str(job.card["env"])
+    repo, verified = _repo(card), bool(detail.get("verified"))
+    url, version = str(detail.get("url") or ""), str(detail.get("version") or "")
+    waiting = job.waiting
+    development = root.goal_kind == "development"
+    if development:
+        delivery.add_deployment(
+            session,
+            root,
+            {
+                **_deployment(card, job.memo, "success"),
+                "url": url,
+                "sha": str(detail.get("sha") or ""),
+                "merge_sha": job.sha if verified else "",
+                "tag": str(detail.get("tag") or ""),
+            },
+            text=f"{env} 环境发布成功" + (f"（版本 {version}）" if version else ""),
+        )
+    if not verified:
+        waiting["next"] = (
+            "发布流程跑完了，线上版本包不包含这次合并没核对上：派人核对，对上了接着推进"
+        )
+    elif not card.get("workflow"):
+        waiting["next"] = "线上版本已核对，包含这次合并：不用再派人核对，接着推进"
+    elif card.get("next_env"):
+        waiting["next"] = (
+            f"线上版本已核对，包含这次合并。派评审员在 {env} 环境回归这次的改动，"
+            f"过了用 release_repo、release_env={card['next_env']} 的发布卡问，版本不用填"
+        )
+    elif left := await _left(session, root, repo):
+        waiting["next"] = f"这个仓库已经上线，还有 {'、'.join(left)} 没有：接着推进"
+    else:
+        waiting["next"] = "线上版本已核对，包含这次合并：不用再派人核对，直接交付"
+        if development:
+            root.delivery = {**(root.delivery or {}), "release_url": url, "version": version}
+            delivery.record_system(
+                session, root, "released", url=url, note=f"平台核对过线上版本 {version}"
+            )
+            await group_manage.sync_name(session, root)
+
+
+async def _left(session: AsyncSession, root: WorkTask, repo: str) -> list[str]:
+    """这件事里开过 PR、还没确认上线的其他仓库。"""
+    data = root.delivery or {}
+    opened = [
+        gate.normalize(str(h.get("url") or ""))
+        for h in data.get("history") or []
+        if h.get("stage") == "pr_open"
+    ]
+    left = []
+    for name in dict.fromkeys([*opened, *(data.get("merges") or {})]):
+        if not name or name == repo:
+            continue
+        found = await session.get(RepoGate, name)
+        steps = (found.releases or []) if found is not None else []
+        last = str(steps[-1]["env"]) if steps else ""
+        if not last or delivery.deployed(root, name, last, delivery.merge_sha(root, name)) is None:
+            left.append(name)
+    return left
+
+
+def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[str, Any]) -> str:
+    """没做成：处理好之后怎么接着推，写给调度员。"""
+    if step["do"] == "merge":
+        if detail.get("conflict"):
+            return "派做这个 PR 的员工同步主干、解决冲突，检查过了重新发合并卡"
+        if detail.get("checks"):
+            return "派做这个 PR 的员工看没过的检查、修好，过了重新发合并卡"
+        return "处理好上面的原因，重新发合并卡"
+    merged = "PR 已经合并，不用再问合并。" if waiting.get("merged") else ""
+    return merged + (
+        f"处理好上面的原因，用 release_repo、release_env={step['card'].get('env')} 的发布卡重新问"
+    )
+
+
+async def _finish(
+    session: AsyncSession,
+    row: WorkTask,
+    waiting: dict[str, Any],
+    step: dict[str, Any],
+    result: Done | Failed,
+    *,
+    base_url: str,
+) -> None:
+    """写下结果，卡片改成结果，问题子任务完成并照常交回调度员。"""
+    from coreman.core.work_tasks import cards, flow
+
+    ok = isinstance(result, Done)
+    lines = list(waiting.get("lines") or [])
+    if not ok:
+        lines.append(f"{result.line}（平台不会自动重试）")
+    line = "；".join(lines) or "已处理"
+    short = lines[-1] if lines else line
+    if not ok and waiting.get("merged"):
+        short = f"已合并，{short}"
+    following = waiting.get("next") if ok else _after_failure(waiting, step, result.detail)
     row.status, row.closed_at, row.waiting_on = "done", now(), None
-    row.summary = clip(f"{row.summary}；{line}" if row.summary else line, SUMMARY_MAX)
+    row.summary = clip(f"{row.summary}；{short}" if row.summary else short, SUMMARY_MAX)
     add_event(
         session,
         row,
@@ -702,25 +1438,17 @@ async def finish(session: AsyncSession, row: WorkTask, outcome: Outcome, *, base
         actor_type="system",
         actor_id=None,
         human_text=clip(line, 300),
-        detail={"action": action, "ok": outcome.ok, "result": line, **outcome.detail},
+        detail={
+            "action": "merge" if step["do"] == "merge" else "release",
+            "ok": ok,
+            "result": line,
+            **result.detail,
+            **({"next": following} if following else {}),
+        },
     )
-    root = await delivery.root_of(session, row)
-    if (
-        action == "merge"
-        and outcome.merged_commit
-        and root.goal_kind == "development"
-        and (root.delivery or {}).get("stage") in ("pr_open", "testing", "merge_approved")
-    ):
-        card = waiting.get("merge") or {}
-        commit = outcome.merged_commit if outcome.merged_commit != "-" else ""
-        delivery.record_system(
-            session,
-            root,
-            "merged",
-            url=str(card.get("pr_url") or ""),
-            note=line if not commit else f"平台合并，提交 {commit[:7]}",
-        )
-        await group_manage.sync_name(session, root)
+    if not ok and step["do"] == "release":
+        failed = str(result.detail.get("failed") or "")
+        await _release_failed(session, row, step["card"], waiting["memo"], failed)
     if waiting.get("ask_id") and base_url:
         await cards.close_ask(session, row, str(waiting["ask_id"]), line, base_url, step="shipped")
     await flow.settle(

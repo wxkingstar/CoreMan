@@ -63,6 +63,12 @@ const planHead = computed(() => {
   if (p.same || !p.count) return t('workTasks.releasePlanNone')
   return t('workTasks.releasePlanPrs', { n: p.count })
 })
+// 仓库登记了发布步骤：点同意之后平台接着做什么。
+const shipNote = computed(() => {
+  const { merge, release } = props.ask
+  if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
+  return release?.workflow ? t('workTasks.shipRelease') : ''
+})
 
 // 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
 const proposal = computed(() => {
@@ -224,6 +230,11 @@ async function submit(option: string): Promise<void> {
         >{{ t('workTasks.mergeLight', { lines: ask.merge.lines ?? 0, files: ask.merge.files?.length ?? 0 }) }}</span>
         <pre class="task-ask-diff">{{ ask.merge.patch }}</pre>
       </template>
+      <span
+        v-if="shipNote"
+        class="muted task-ask-ship"
+        data-test="ask-ship-note"
+      >{{ shipNote }}</span>
     </div>
     <div
       v-else-if="ask.release"
@@ -283,6 +294,11 @@ async function submit(option: string): Promise<void> {
           >{{ t('workTasks.releasePlanUnrecorded') }}</span>
         </template>
       </div>
+      <span
+        v-if="shipNote"
+        class="muted task-ask-ship"
+        data-test="ask-ship-note"
+      >{{ shipNote }}</span>
     </div>
     <div
       v-else-if="contextLines.length"
@@ -444,6 +460,7 @@ async function submit(option: string): Promise<void> {
 .task-ask-proposal dd { margin: 0; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-ship { flex-basis: 100%; }
 .task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
 .task-ask-plan ul { margin: 0; padding-left: 18px; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }

@@ -42,3 +42,23 @@ describe('WorkTaskAsk release plan', () => {
     expect(mountAsk(a, true).find('[data-test="ask-release-plan"]').exists()).toBe(false)
   })
 })
+
+describe('WorkTaskAsk what happens after approving', () => {
+  const note = (a: Ask) => {
+    const found = mountAsk(a).find('[data-test="ask-ship-note"]')
+    return found.exists() ? found.text() : ''
+  }
+
+  it('says the merge goes on to the first environment when the repo registered its release', () => {
+    const rest: Ask = { ...ask(undefined), release: null }
+    const merge = { pr_url: 'https://github.com/o/r/pull/7', title: '改退货页面', head: 'abc1234' }
+    expect(note({ ...rest, merge: { ...merge, release: { env: 'sand' } } })).toContain('发布到 sand')
+    expect(note({ ...rest, merge })).toBe('')
+  })
+
+  it('says the platform follows a registered release to the end', () => {
+    const a = ask(undefined)
+    expect(note({ ...a, release: { ...a.release!, workflow: 'deploy.yml' } })).toContain('跟到发布完成')
+    expect(note(a)).toBe('')
+  })
+})

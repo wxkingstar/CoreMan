@@ -1,0 +1,173 @@
+"""假的 GitHub（httpx.MockTransport）：一个仓库 `o/r`、一个 PR，按设定的状态答，记下写操作。
+
+合并、构建、发布流程、发布记录都在内存里：`merge` 之后主干有了合并提交，`finish` 让一次发布
+跑完。`tokens` 是认的令牌和它们的登录名，别的一律 401。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+import httpx
+
+HEAD, MERGED = "a" * 40, "c" * 40
+TAG = f"{MERGED[:12]}-11"
+RUN_URL = "https://github.com/o/r/actions/runs"
+
+
+class GitHub:
+    def __init__(self, **tokens: str) -> None:
+        self.tokens = tokens or {"tok-bob": "bob-gh"}
+        self.writes: list[tuple[str, str, Any]] = []
+        self.used: list[str] = []
+        self.pr: dict[str, Any] = {
+            "title": "t",
+            "state": "open",
+            "merged": False,
+            "draft": False,
+            "head": {"sha": HEAD},
+            "base": {"ref": "main", "repo": {}},
+            "mergeable": True,
+            "mergeable_state": "clean",
+        }
+        # 提交 → 检查；主干上推送触发的运行（新的在前）。
+        self.checks: dict[str, list[dict[str, Any]]] = {}
+        self.pushes: list[dict[str, Any]] = []
+        self.workflows = {"promote.yml", "prod.yml"}
+        self.runs: dict[int, dict[str, Any]] = {}
+        self.jobs: dict[int, list[dict[str, Any]]] = {}
+        self.annotations: dict[int, list[str]] = {}
+        self.deployments: list[dict[str, Any]] = []
+        # 比 MERGED 旧、不包含它的提交。
+        self.older: set[str] = set()
+        # 连不上；接到了触发、但答复丢了；不返回运行编号。
+        self.down = self.lose_reply = self.silent = False
+        # 合并接口怎么答：None 是合并成功。
+        self.merge_reply: tuple[int, dict[str, Any]] | None = None
+
+    @property
+    def client(self) -> httpx.AsyncClient:
+        return httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
+
+    def sent(self, part: str) -> list[Any]:
+        """写操作里路径含 `part` 的请求内容。"""
+        return [body for _, path, body in self.writes if part in path]
+
+    def finish(
+        self, run_id: int, conclusion: str = "success", *, sha: str = MERGED, tag: str = TAG
+    ) -> None:
+        """一次发布跑完；成功的写一条发布记录。"""
+        run = self.runs[run_id]
+        run.update(status="completed", conclusion=conclusion)
+        if conclusion == "success":
+            self.deployments.insert(
+                0,
+                {
+                    "id": 900 + run_id,
+                    "task": "release",
+                    "environment": "prod" if run["workflow"] == "prod.yml" else "sand",
+                    "sha": sha,
+                    "creator": {"login": "github-actions[bot]"},
+                    "payload": {"run_id": run_id, "run_attempt": 1, "tag": tag},
+                },
+            )
+
+    def fail(self, run_id: int, step: str, *annotations: str) -> None:
+        """一次发布没成：没过的步骤，和页面上标出来的报错。"""
+        self.finish(run_id, "failure")
+        failed = [{"name": step, "conclusion": "failure"}]
+        self.jobs[run_id] = [
+            {"id": run_id * 10, "name": "deploy", "conclusion": "failure", "steps": failed}
+        ]
+        self.annotations[run_id * 10] = list(annotations)
+
+    def start(self, workflow: str) -> dict[str, Any]:
+        run_id = 41 + len(self.runs) + 1
+        self.runs[run_id] = {
+            "id": run_id,
+            "workflow": workflow,
+            "workflow_id": workflow,
+            "status": "in_progress",
+            "conclusion": None,
+            "run_attempt": 1,
+            "created_at": f"2026-12-01T00:00:{len(self.runs):02d}Z",
+            "html_url": f"{RUN_URL}/{run_id}",
+        }
+        return self.runs[run_id]
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        if self.down:
+            raise httpx.ConnectError("down")
+        token = request.headers["Authorization"].removeprefix("Bearer ")
+        if token not in self.tokens:
+            return httpx.Response(401, json={"message": "Bad credentials"})
+        self.used.append(token)
+        path, body = request.url.path, json.loads(request.content) if request.content else None
+        if request.method != "GET":
+            self.writes.append((request.method, path, body))
+        found = self._answer(request, path, self.tokens[token])
+        if found is None:
+            return httpx.Response(404, json={"message": "Not Found"})
+        status, data = found
+        return httpx.Response(status, json=data) if status != 204 else httpx.Response(204)
+
+    def _answer(self, request: httpx.Request, path: str, login: str) -> tuple[int, Any] | None:
+        if path == "/user":
+            return 200, {"login": login}
+        rest = path.removeprefix("/repos/o/r").lstrip("/")
+        if rest == "":
+            return 200, {"default_branch": "main"}
+        if rest == "pulls/7":
+            return 200, self.pr
+        if rest == "pulls/7/merge":
+            return self._merge()
+        if rest == "pulls/7/update-branch":
+            return 202, {"message": "Updating pull request branch."}
+        if rest == "branches/main":
+            return 200, {"commit": {"sha": "0" * 40}}
+        if match := re.fullmatch(r"commits/(\w+)/check-runs", rest):
+            return 200, {"check_runs": self.checks.get(match[1], [])}
+        if match := re.fullmatch(r"compare/(.+)\.\.\.(.+)", rest):
+            return 200, {"status": "behind" if match[2] in self.older else "ahead", "files": []}
+        if rest == "deployments":
+            env = request.url.params["environment"]
+            return 200, [d for d in self.deployments if d["environment"] == env]
+        if re.fullmatch(r"deployments/\d+/statuses", rest):
+            return 200, [{"state": "success"}]
+        if match := re.fullmatch(r"check-runs/(\d+)/annotations", rest):
+            notes = self.annotations.get(int(match[1]), [])
+            return 200, [{"annotation_level": "failure", "message": note} for note in notes]
+        return self._actions(rest) if rest.startswith("actions/") else None
+
+    def _merge(self) -> tuple[int, Any]:
+        if self.merge_reply is not None:
+            return self.merge_reply
+        self.pr.update(state="closed", merged=True, merge_commit_sha=MERGED)
+        return 200, {"merged": True, "sha": MERGED, "message": "merged"}
+
+    def _actions(self, rest: str) -> tuple[int, Any] | None:
+        if rest == "actions/runs":
+            return 200, {"workflow_runs": self.pushes}
+        if match := re.fullmatch(r"actions/workflows/([\w.-]+)/runs", rest):
+            if match[1] not in self.workflows:
+                return None
+            runs = [r for r in self.runs.values() if r["workflow"] == match[1]]
+            return 200, {"workflow_runs": sorted(runs, key=lambda r: -r["id"])}
+        if match := re.fullmatch(r"actions/workflows/([\w.-]+)/dispatches", rest):
+            run = self.start(match[1])
+            if self.lose_reply:
+                self.lose_reply = False
+                raise httpx.ReadTimeout("lost")
+            if self.silent:
+                return 204, None
+            return 200, {"workflow_run_id": run["id"], "html_url": run["html_url"]}
+        if match := re.fullmatch(r"actions/runs/(\d+)/jobs", rest):
+            return 200, {"jobs": self.jobs.get(int(match[1]), [])}
+        if match := re.fullmatch(r"actions/runs/(\d+)/rerun-failed-jobs", rest):
+            return 201, {}
+        if match := re.fullmatch(r"actions/runs/(\d+)", rest):
+            run = self.runs.get(int(match[1]))
+            return (200, run) if run else None
+        return None

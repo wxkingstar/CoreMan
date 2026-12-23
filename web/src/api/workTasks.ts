@@ -55,6 +55,8 @@ export interface WorkTaskAsk {
     lines?: number
     files?: string[]
     patch?: string
+    /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境。 */
+    release?: { env: string }
   } | null
   /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
   release?: {
@@ -66,6 +68,8 @@ export interface WorkTaskAsk {
     report_url?: string
     /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
     plan?: WorkTaskReleasePlan
+    /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
+    workflow?: string
   } | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 选了还要选交给谁的选项（转给别人、改派）。 */

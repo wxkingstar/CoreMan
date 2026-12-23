@@ -158,3 +158,11 @@ def test_form_card_offers_existing_credentials_without_values():
     form = next(n for n in _walk(card) if n.get("tag") == "form")
     names = [e.get("name") for e in form["elements"]]
     assert names.index("pick__DEMO_PIN") == names.index("DEMO_PIN") - 1
+
+
+def test_note_says_when_the_platform_itself_uses_it():
+    """GitHub 令牌平台自己也会用：表单上写明什么时候用；别的凭证、用完即删的不写。"""
+    use = "平台也用它以你的身份合并、发布"
+    assert use in cards.security_note("B", keys=["GITHUB_PERSONAL_TOKEN"])
+    assert use not in cards.security_note("B", keys=["DEMO_PIN"])
+    assert use not in cards.security_note("B", save=False, keys=["GITHUB_PERSONAL_TOKEN"])

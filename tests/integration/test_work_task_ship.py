@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -140,6 +139,7 @@ async def _resumed(db_session, row: WorkTask) -> Task | None:
 
 
 MERGE_CARD = {"pr_url": PR, "preview_url": PREVIEW, **REVIEW}
+RELEASE_CARD = {"release_repo": "https://github.com/o/r", "release_env": "production"}
 
 
 async def test_platform_merges_as_the_person_who_clicked(
@@ -254,26 +254,37 @@ async def test_without_a_ship_backend_the_dispatcher_is_told(
     assert resumed is not None and "平台没配合并" in resumed.payload["work_note"]
 
 
-async def test_repo_released_with_personal_token_is_handed_back_to_dispatch(
+PERSONAL = mcp_client.ToolResult(
+    False, "这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线，不经 MCP"
+)
+
+
+async def test_repo_outside_the_gateway_asks_for_his_own_token(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    # 发布服务没接这个仓库：答复由研发本人用个人 token 做。
-    # 批准照样算数，交回写明派员工用他本人的凭证。
-    lead, bob, alice, turn, row, gateway = await _setup(
-        db_session,
-        monkeypatch,
-        mcp_client.ToolResult(
-            False, "这个仓库由研发本人用自己的 GitHub 个人 token 合并、上线，不经 MCP"
-        ),
-    )
+    """发布服务没接这个仓库、他也没存 GitHub 令牌：私信请他填一次，不派员工去合并。"""
+    lead, bob, alice, turn, row, gateway = await _setup(db_session, monkeypatch, PERSONAL)
     question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
     await _click(db_session, question, bob, "merge_ok")
     await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
     await db_session.refresh(question)
+    assert question.status == "waiting" and question.waiting_on["state"] == "token"
+    assert "等bob填 GitHub 令牌" in question.waiting_on["human_text"]
+    assert await _resumed(db_session, row) is None
+
+
+async def test_release_of_an_unregistered_repo_is_handed_back_to_dispatch(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布服务没接、也没登记发布步骤：平台不知道怎么发。批准照样算数，交回写明派员工用他本人的凭证。"""
+    lead, bob, alice, turn, row, gateway = await _setup(db_session, monkeypatch, PERSONAL)
+    question = await _ask(db_session, row, lead, turn, bob, RELEASE_CARD)
+    await _click(db_session, question, bob, "release_ok")
+    await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
+    await db_session.refresh(question)
     await db_session.refresh(row)
     assert question.status == "done" and "不会自动重试" not in question.summary
-    assert "由研发本人用自己的 GitHub 个人 token 合并" in question.summary
-    assert row.delivery["stage"] == "merge_approved"
+    assert row.delivery["stage"] == "release_approved"
     resumed = await _resumed(db_session, row)
     assert resumed is not None and "不要为这个仓库申请 GitHub 授权" in resumed.payload["work_note"]
     event = await db_session.scalar(
@@ -282,7 +293,7 @@ async def test_repo_released_with_personal_token_is_handed_back_to_dispatch(
         .order_by(WorkTaskEvent.id.desc())
     )
     assert event.agent_detail["personal_token"] is True
-    assert "以bob的身份、用他本人个人凭证里的 GitHub token 合并" in event.agent_detail["result"]
+    assert "以bob的身份、用他本人个人凭证里的 GitHub token 发布" in event.agent_detail["result"]
 
 
 async def test_release_card_triggers_the_deploy(db_session, monkeypatch: pytest.MonkeyPatch):
@@ -322,20 +333,62 @@ async def test_release_card_triggers_the_deploy(db_session, monkeypatch: pytest.
     assert "触发发布（production）：run 42 started" in question.summary
 
 
-async def test_interrupted_ship_is_not_retried(db_session, monkeypatch: pytest.MonkeyPatch):
+@pytest.mark.parametrize("action", ["merge", "release"])
+async def test_work_cut_off_by_an_upgrade_is_picked_up(
+    db_session, monkeypatch: pytest.MonkeyPatch, action: str
+):
+    """升级时正做到一半（旧格式的记录）：合并接着做；发布不知道触发没触发，写明结果不明。"""
     lead, bob, alice, turn, row, gateway = await _setup(
         db_session, monkeypatch, mcp_client.ToolResult(True, "merged")
     )
-    question = await _ask(db_session, row, lead, turn, bob, MERGE_CARD)
-    await _click(db_session, question, bob, "merge_ok")
-    waiting = dict(question.waiting_on)
-    waiting["state"] = "running"
-    waiting["started_at"] = (utcnow() - timedelta(minutes=11)).isoformat()
-    question.waiting_on = waiting
+    card, option = (MERGE_CARD, "merge_ok") if action == "merge" else (RELEASE_CARD, "release_ok")
+    question = await _ask(db_session, row, lead, turn, bob, card)
+    ask = question.ask
+    await _click(db_session, question, bob, option)
+    question.waiting_on = {
+        "kind": "ship",
+        "action": action,
+        "state": "running",
+        "user_id": str(bob.id),
+        "ask_id": ask["id"],
+        "human_text": "平台正在处理",
+        "queued_at": utcnow().isoformat(),
+        "started_at": utcnow().isoformat(),
+        action: ask[action],
+    }
     await db_session.commit()
     await ship.tick(_factory(db_session), utcnow(), ISSUANCE, base_url=BASE)
     await db_session.refresh(question)
-    assert gateway.calls == []
+    assert question.status == "done"
+    if action == "merge":
+        assert len(gateway.calls) == 1 and "以bob的身份合并" in question.summary
+    else:
+        assert gateway.calls == [] and "结果不明" in question.summary
+
+
+async def test_release_cut_off_while_calling_the_gateway_is_not_sent_twice(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """调发布工具时进程没了：不知道触发没触发，不再发一次，写明到哪里确认。"""
+    lead, bob, alice, turn, row, gateway = await _setup(
+        db_session, monkeypatch, mcp_client.ToolResult(True, "run 42 started")
+    )
+    question = await _ask(db_session, row, lead, turn, bob, RELEASE_CARD)
+    await _click(db_session, question, bob, "release_ok")
+
+    async def killed(*args: Any, **kwargs: Any) -> mcp_client.ToolResult:
+        gateway.calls.append({"name": "deploy"})
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(mcp_client, "call_tool", killed)
+    at = utcnow()
+    with pytest.raises(KeyboardInterrupt):
+        await ship.tick(_factory(db_session), at, ISSUANCE, base_url=BASE)
+    assert await ship.tick(_factory(db_session), at, ISSUANCE, base_url=BASE) == 0
+    later = at + ship.STALE
+    assert await ship.tick(_factory(db_session), later, ISSUANCE, base_url=BASE) == 1
+    await db_session.refresh(question)
+    assert len(gateway.calls) == 1
     assert question.status == "done" and "结果不明" in question.summary
 
 

@@ -519,14 +519,12 @@ class SchedulerService(Service):
                         external_key=settings.external_jwt_key,
                         providers=settings.business_token_providers,
                     )
-                    done = await ship.tick(
+                    await ship.tick(
                         self._factory,
                         datetime.now(UTC),
                         issuance,
                         base_url=settings.public_base_url,
                     )
-                    if done:
-                        self._log.info("work_task_ship", done=done)
             except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
                 self._log.warning("work_task_ship_failed", **failure_fields(exc))
             await self._sleep(WORK_TASK_SHIP_SECONDS)

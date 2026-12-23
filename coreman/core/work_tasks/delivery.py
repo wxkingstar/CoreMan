@@ -19,7 +19,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import Bot, User, WorkTask
-from coreman.core.work_tasks import merge_review
+from coreman.core.work_tasks import gate, merge_review
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now
 
 STAGES = {
@@ -36,6 +36,8 @@ ORDER = list(STAGES)
 APPROVALS = {"merge_approved": "merged", "release_approved": "released"}
 URL_MAX = 2000
 NOTE_MAX = 200
+# 发布记录最多留最近这么多条。
+DEPLOYS_MAX = 20
 
 
 async def root_of(session: AsyncSession, row: WorkTask) -> WorkTask:
@@ -333,6 +335,67 @@ def record_approval(
         human_text=f"阶段：{STAGES[stage]}（{name_of(user)}在卡上点了同意）",
         detail=entry,
     )
+
+
+def set_merge(root: WorkTask, pr_url: str, sha: str) -> None:
+    """记下这个 PR 合并的提交：一件事可能先后合并好几个仓库的 PR，每个仓库各记各的。"""
+    if not sha:
+        return
+    data = dict(root.delivery or {})
+    data["merges"] = {
+        **(data.get("merges") or {}),
+        gate.normalize(pr_url): {"sha": sha, "pr_url": pr_url},
+    }
+    if merge_review.same_pr(str(data.get("pr_url") or ""), pr_url):
+        data["merge_sha"] = sha
+    root.delivery = data
+
+
+def merge_sha(root: WorkTask, repo: str) -> str:
+    """这件事在这个仓库（`<组织>/<仓库>`）合并的提交；没有返回空。"""
+    data = root.delivery or {}
+    if sha := ((data.get("merges") or {}).get(repo) or {}).get("sha"):
+        return str(sha)
+    if gate.normalize(str(data.get("pr_url") or "")) == repo:
+        return str(data.get("merge_sha") or "")
+    return ""
+
+
+def add_deployment(
+    session: AsyncSession, root: WorkTask, entry: dict[str, Any], *, text: str
+) -> None:
+    """记一次发布的结果：平台自己发的（见 ship）和 GitHub 通知来的（见 github_hooks）共用。"""
+    data: dict[str, Any] = dict(root.delivery or {})
+    data["deployments"] = [*(data.get("deployments") or []), entry][-DEPLOYS_MAX:]
+    root.delivery = data
+    add_event(
+        session,
+        root,
+        kind="deploy",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(text, 200),
+        detail=entry,
+    )
+
+
+def deployed(root: WorkTask, repo: str, env: str, sha: str) -> dict[str, Any] | None:
+    """这个环境最近一次成功、且包含这次合并的发布记录（同仓库、同一个合并提交）。
+
+    一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
+    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。
+    只认写了 repo、merge_sha 的记录（看得出发的版本才写）。
+    """
+    for entry in reversed((root.delivery or {}).get("deployments") or []):
+        if (
+            sha
+            and entry.get("env") == env
+            and entry.get("conclusion") == "success"
+            and entry.get("repo") == repo
+            and entry.get("merge_sha") == sha
+        ):
+            return dict(entry)
+    return None
 
 
 def released(root: WorkTask) -> bool:

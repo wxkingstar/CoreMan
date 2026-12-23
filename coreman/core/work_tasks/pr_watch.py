@@ -120,9 +120,7 @@ async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any]) -> boo
         return False
     data = dict(row.delivery or {})
     if pr.get("merged"):
-        if pr.get("merge_commit_sha"):
-            data["merge_sha"] = str(pr["merge_commit_sha"])
-            row.delivery = data
+        delivery.set_merge(row, data["pr_url"], str(pr.get("merge_commit_sha") or ""))
         approved = any(h.get("stage") == "merge_approved" for h in data.get("history") or [])
         delivery.record_system(
             session,

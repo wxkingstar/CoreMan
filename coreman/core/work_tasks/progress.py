@@ -147,6 +147,11 @@ def held_by_person(row: WorkTask) -> bool:
     return row.assignee_user_id is not None and row.status in ("todo", "in_progress")
 
 
+def shipping(row: WorkTask) -> bool:
+    """合并卡、发布卡点过同意了，平台正在以他的身份合并、发布（见 ship）。"""
+    return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "ship"
+
+
 def step_kind(child: WorkTask, asked: list[str]) -> str:
     """一件子任务此刻算哪一类：done / cancelled / waiting_human（在等人）/ running。
 
@@ -154,8 +159,10 @@ def step_kind(child: WorkTask, asked: list[str]) -> str:
     """
     if child.status in ("done", "cancelled"):
         return child.status
-    if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
-        return "running"
+    if shipping(child):
+        # 等他填 GitHub 令牌时在等人，其余时候是平台自己在做。
+        token = (child.waiting_on or {}).get("state") == "token"
+        return "waiting_human" if token else "running"
     if is_question(child) or asked or child.status == "review":
         return "waiting_human"
     if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human":
@@ -188,10 +195,11 @@ async def _line_text(
             return clip(f"✅ {who} 定了：{question}{answer}", LINE_MAX)
         if child.status == "cancelled":
             return clip(f"⏹ 不用{who}回答了：{question}", LINE_MAX)
-        if child.status == "waiting" and (child.waiting_on or {}).get("kind") == "ship":
-            # 合并卡、发布卡点了同意，平台正在以他的身份合并、发布。
-            shipping = str((child.waiting_on or {}).get("human_text") or "平台正在处理")
-            return clip(f"⏳ {who} 同意了：{question} → {shipping}", LINE_MAX)
+        if shipping(child):
+            waiting = child.waiting_on or {}
+            mark = "🟡" if waiting.get("state") == "token" else "⏳"
+            doing = str(waiting.get("human_text") or "平台正在处理")
+            return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
         text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
@@ -341,15 +349,19 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     now = datetime.now(UTC)
     asked = await asked_names(session, children)
     doing: list[str] = []
+    private: list[str] = []
     finished: list[str] = []
     step_states: list[list[Any]] = []
     steps_done = steps_total = 0
     for child in children:
         text, kind = await _line(session, child, asked.get(child.id, []), now)
         if is_question(child):
-            # 待答的问题画在「现在要你定」里；答过的进「已完成」。
+            # 待答的问题画在「现在要你定」里；点过同意、平台正在做的进「正在做」，
+            # 答过的进「已完成」。
             if kind in ("done", "cancelled"):
                 finished.append(text)
+            elif shipping(child):
+                (private if kind == "waiting_human" else doing).append(text)
             continue
         step_states.append([child.id, kind])
         if kind == "cancelled":
@@ -371,7 +383,6 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     # ---- 现在要人定的 ----
     attn: list[str] = []
     need: list[dict[str, Any]] = []
-    private: list[str] = []
     principal = (
         await feishu_user_id(session, root.principal_user_id) if root.principal_user_id else None
     )

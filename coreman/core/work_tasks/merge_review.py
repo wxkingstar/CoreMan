@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -34,6 +35,9 @@ from coreman.core.logging import get_logger
 log = get_logger(__name__)
 
 APPROVE = {"key": "merge_ok", "label": "看过了，同意合并"}
+# 仓库登记了发布步骤的合并卡：点一次同意，平台合并后接着发到第一个环境（见 `ship.merge_options`）。
+SHIP_KEY = "ship_ok"
+APPROVE_KEYS = (APPROVE["key"], SHIP_KEY)
 FULL_FLOW = {"key": "full_flow", "label": "改走完整流程"}
 # 与 pr_watch 同一个口径（不从那里导入：它依赖 delivery，会循环导入）。
 PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
@@ -41,6 +45,9 @@ COMMIT = re.compile(r"^[0-9a-f]{7,40}$")
 TASK_PAGE = re.compile(r"/work-tasks/[^/]+/?\Z")
 TIMEOUT = 10.0
 URL_MAX = 2000
+
+# 读 GitHub 接口（`<组织>/<仓库>/…`）；读不到返回 None。不给时用平台的只读令牌读（`_get`）。
+Reader = Callable[[str], Awaitable[Any]]
 
 
 @dataclass(frozen=True)
@@ -98,8 +105,21 @@ async def read(url: str, *, http: httpx.AsyncClient | None = None) -> PullReques
         return None
     owner, repo, number = match.groups()
     pr = await _get(f"{owner}/{repo}/pulls/{number}", http=http)
-    if not isinstance(pr, dict):
-        return None
+    return pull_request(pr) if isinstance(pr, dict) else None
+
+
+def same_pr(a: str, b: str) -> bool:
+    """两个链接是不是同一个 PR。"""
+    one, two = PR_URL.match(a), PR_URL.match(b)
+    return (
+        one is not None
+        and two is not None
+        and [part.lower() for part in one.groups()] == [part.lower() for part in two.groups()]
+    )
+
+
+def pull_request(pr: dict[str, Any]) -> PullRequest:
+    """GitHub 接口里的一个 PR。"""
     return PullRequest(
         title=str(pr.get("title") or "")[:200],
         head=str((pr.get("head") or {}).get("sha") or ""),
@@ -144,9 +164,9 @@ def compare_url(pr_url: str, base: str, head: str) -> str:
 
 
 async def _compare(
-    owner: str, repo: str, base: str, head: str, http: httpx.AsyncClient | None
+    owner: str, repo: str, base: str, head: str, get: Reader | None
 ) -> dict[str, Any] | None:
-    data = await _get(f"{owner}/{repo}/compare/{base}...{head}", http=http)
+    data = await (get or _get)(f"{owner}/{repo}/compare/{base}...{head}")
     return data if isinstance(data, dict) else None
 
 
@@ -176,7 +196,7 @@ async def delta(
     head: str,
     *,
     base: str,
-    http: httpx.AsyncClient | None = None,
+    get: Reader | None = None,
 ) -> Delta:
     """报告之后的新提交要不要重新评审。
 
@@ -189,7 +209,7 @@ async def delta(
     if match is None:
         return Delta(False, "读不到之后的改动", url)
     owner, repo, _ = match.groups()
-    step = await _compare(owner, repo, reviewed, head, http)
+    step = await _compare(owner, repo, reviewed, head, get)
     if step is None:
         return Delta(False, "读不到之后改了什么", url)
     status = str(step.get("status") or "")
@@ -202,8 +222,8 @@ async def delta(
         return Delta(True, "只改了测试", url)
     if not base:
         return Delta(False, "改了非测试文件", url)
-    before = await _compare(owner, repo, base, reviewed, http)
-    after = await _compare(owner, repo, base, head, http)
+    before = await _compare(owner, repo, base, reviewed, get)
+    after = await _compare(owner, repo, base, head, get)
     mine = _own(before) if before is not None else None
     now_ = _own(after) if after is not None else None
     if mine is None or now_ is None:
@@ -242,14 +262,14 @@ class Diff:
     digest: str
 
 
-async def light_diff(pr_url: str, *, http: httpx.AsyncClient | None = None) -> Diff:
+async def light_diff(pr_url: str, *, get: Reader | None = None) -> Diff:
     """读 PR 相对默认分支的改动，判定能不能走轻量通道；不能就抛 ValueError（原因写给员工看）。"""
     match = PR_URL.match(pr_url)
     if match is None:
         raise ValueError("pr_url 要是 GitHub PR 链接")
     owner, repo, number = match.groups()
-    files = await _get(
-        f"{owner}/{repo}/pulls/{number}/files?per_page={LIGHT_FILES_MAX + 1}", http=http
+    files = await (get or _get)(
+        f"{owner}/{repo}/pulls/{number}/files?per_page={LIGHT_FILES_MAX + 1}"
     )
     full = "，按完整流程走（写用例、评审、需求方验收）"
     if not isinstance(files, list):
@@ -386,17 +406,19 @@ async def approval(
     for event in rows:
         detail = event.agent_detail or {}
         merge = detail.get("merge") or {}
-        if detail.get("chosen") == APPROVE["key"] and merge.get("pr_url") == pr_url:
+        if detail.get("chosen") in APPROVE_KEYS and merge.get("pr_url") == pr_url:
             return dict(merge)
     return None
 
 
-async def check_head(merge: dict[str, Any]) -> str | None:
+async def check_head(
+    merge: dict[str, Any], *, pr: PullRequest | None = None, get: Reader | None = None
+) -> str | None:
     """确认之后 PR 有没有要重新评审的新提交：有就返回一句原因，没有或读不到返回 None。
 
-    之后只同步了主干、只改了测试的，确认照样算数（见 `delta`）。
+    之后只同步了主干、只改了测试的，确认照样算数（见 `delta`）。`pr` 是刚读到的 PR，不给就现读。
     """
-    pr = await read(str(merge.get("pr_url") or ""))
+    pr = pr or await read(str(merge.get("pr_url") or ""))
     seen = str(merge.get("head") or "")
     if pr is None or not seen:
         return None
@@ -408,7 +430,7 @@ async def check_head(merge: dict[str, Any]) -> str | None:
         # 轻量通道确认的是 diff 本身：之后只同步了主干 diff 不变，照样算数。
         change = f"PR 在确认之后有新提交（{seen[:7]} → {pr.head[:7]}）"
         try:
-            diff = await light_diff(str(merge["pr_url"]))
+            diff = await light_diff(str(merge["pr_url"]), get=get)
         except ValueError as exc:
             return f"{change}，{exc}"
         if diff.digest == merge.get("digest"):
@@ -417,7 +439,7 @@ async def check_head(merge: dict[str, Any]) -> str | None:
     # 报告的提交：卡上的提交就是报告的那个时用完整的，否则用报告给的（可能是短的）。
     report = str(merge.get("report_commit") or "")
     reviewed = seen if not report or seen.startswith(report) else report
-    moved = await delta(str(merge["pr_url"]), reviewed, pr.head, base=pr.base)
+    moved = await delta(str(merge["pr_url"]), reviewed, pr.head, base=pr.base, get=get)
     if moved.ok:
         return None
     return (

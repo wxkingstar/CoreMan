@@ -824,7 +824,7 @@ async def answer(
         )
         human_event(session, row, user, "answer", line, detail)
         if action is not None:
-            queued = ship.queue(row, user, action, ask)
+            queued = ship.queue(row, user, action, ask, option)
             add_event(
                 session, row, kind="ship", actor_type="system", actor_id=None, human_text=queued
             )
