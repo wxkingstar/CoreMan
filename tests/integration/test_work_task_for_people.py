@@ -8,7 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from coreman.core.db.models import OutboxItem, WorkTask
-from coreman.core.work_tasks import cards, progress, service
+from coreman.core.work_tasks import cards, flow, progress, service
 from tests.integration import test_work_task_progress as group
 from tests.integration.test_work_task_approval import (
     PLAN,
@@ -88,6 +88,62 @@ async def test_turning_it_down_leaves_nothing_to_do(db_session):
     assert _todo(await _closed(db_session, child, ask_id)) == []
 
 
+async def test_answering_in_his_own_words_moves_it_to_the_new_card(db_session):
+    lead, _, alice, parent, turn = await _setup(db_session)
+    made = await _use(db_session, parent, lead, turn, "create_task", _task(alice))
+    child = await _child(db_session, made)
+    ask_id = child.ask["id"]
+    await _card(db_session, child, ask_id)
+    await _answer(db_session, child, alice, service.OTHER, "明天上午填")
+    assert _todo(await _closed(db_session, child, ask_id)) == []
+    again = await _card(db_session, child, child.ask["id"])
+    assert _todo(again.payload["card"]) == [TODO]
+
+
+@pytest.mark.parametrize("taker", ["alice", "carol"])
+async def test_when_someone_else_does_it_his_card_no_longer_says_so(db_session, taker: str):
+    """管事的人自己接过去，或改派给了别人：原来那张卡上不再写「要你做的」。"""
+    lead, _, alice, parent, turn = await _setup(db_session)
+    bob = await _person(db_session, lead, "bob", "ou_b")
+    carol = await _person(db_session, lead, "carol", "ou_c")
+    made = await _use(db_session, parent, lead, turn, "create_task", _task(bob))
+    child = await _child(db_session, made)
+    before = child.ask
+    await _card(db_session, child, before["id"])
+    to = {"alice": alice, "carol": carol}[taker]
+    await service.assign(db_session, child, alice, service.Assignee("human", to.id))
+    await flow.settle(
+        db_session,
+        child,
+        before_ask=before,
+        before_status="todo",
+        actor_id=alice.id,
+        base_url=BASE,
+    )
+    assert child.assignee_user_id == to.id
+    assert _todo(await _closed(db_session, child, before["id"])) == []
+
+
+async def test_doing_it_himself_after_it_came_back(db_session):
+    """在私聊里请 AI 员工建的事没人接、退回来了：提出人选「我自己做」，卡上写着要做什么。"""
+    lead, _, alice, _, _ = await _setup(db_session)
+    bob = await _person(db_session, lead, "bob", "ou_b")
+    row = await service.create(
+        db_session,
+        alice,
+        title="后台填社媒链接",
+        brief=TODO,
+        source="chat",
+        origin_bot_id=lead.id,
+        assignee=service.Assignee("human", bob.id),
+    )
+    await _answer(db_session, row, bob, "decline", "没有账号")
+    ask_id = row.ask["id"]
+    await _card(db_session, row, ask_id)
+    await _answer(db_session, row, alice, service.SELF)
+    assert _todo(await _closed(db_session, row, ask_id)) == [TODO]
+
+
 async def test_in_a_group_the_step_links_to_what_to_do_once_taken(db_session):
     lead, helper, alice, root = await group._setup(db_session)
     made = await group._tool(db_session, root, lead, "create_task", _task(alice))
@@ -99,7 +155,10 @@ async def test_in_a_group_the_step_links_to_what_to_do_once_taken(db_session):
 
     await _answer(db_session, child, alice, "accept")
     # AI 员工在做的步骤不带这个链接。
-    await group._tool(db_session, root, lead, "create_task", group._subtask(helper, "核对页脚"))
+    made = await group._tool(
+        db_session, root, lead, "create_task", group._subtask(helper, "核对页脚")
+    )
+    (await _child(db_session, made)).status = "in_progress"
     rendered = await progress.render(db_session, root, BASE)
     assert rendered is not None and _todo(rendered.card) == []
     lines = str(rendered.card).split("\\n")

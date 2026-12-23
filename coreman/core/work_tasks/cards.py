@@ -1086,15 +1086,18 @@ async def sync(
         return
     after_id = (row.ask or {}).get("id")
     if before_ask and before_ask.get("id") != after_id:
-        took = before_ask.get("kind") == "accept" and row.status == "in_progress"
+        # 被问的人接下了、正要照着做：「要你做的」留在卡上，不能一点接受就没了；
+        # 转给别人、别人接过去做的不留。
+        took = row.status == "in_progress" and before_ask.get("to_user_id") == str(
+            row.assignee_user_id
+        )
         await close_ask(
             session,
             row,
             before_ask["id"],
             await outcome_line(session, row),
             base_url,
-            # 他接下了，正要照着做：「要你做的」留在卡上，不能一点接受就没了。
-            body=todo_elements(row) if took and row.assignee_user_id else None,
+            body=todo_elements(row) if took else None,
         )
     if after_id and (before_ask or {}).get("id") != after_id:
         await _send_ask(session, row, base_url)
