@@ -181,13 +181,21 @@ async def _merge(
 async def check_acceptance(
     session: AsyncSession, top: WorkTask, card: RepoCard, person: User
 ) -> None:
-    """问合并前每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。"""
+    """问合并前每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。
+
+    几个人各验一张的，都答了才问：一个人通过不算别人也通过。"""
+    rest = await delivery.unanswered(session, top)
     reasons = []
     for merge in card.cards:
         if merge.get("merged"):
             reasons.append("")
             continue
         head, light = str(merge.get("head") or ""), bool(merge.get("light"))
+        if rest and not light:
+            reasons.append(
+                f"还有验收卡没答：{rest}。都通过了再问合并；不用他看了的，先用 cancel_task 取消那张"
+            )
+            continue
         changed = "" if light else await delivery.carry_acceptance(session, top, merge)
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
         reasons.append(gap + (f"（{changed}）" if gap and changed else ""))

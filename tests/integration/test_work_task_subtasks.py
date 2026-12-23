@@ -334,7 +334,7 @@ async def test_a_dispatcher_led_task_may_ask_people_more_often(db_session):
             parent,
             lead,
             "ask_human",
-            {"question": f"第 {n} 个口径怎么定？", "context": "背景"},
+            {"question": f"第 {n} 个口径怎么定？", "context": "背景", "must": "only_he"},
             chat_task_id=turn.id,
             base_url=BASE,
         )

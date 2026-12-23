@@ -32,6 +32,7 @@ async def _ask(db_session, row, lead, turn, person, question="退货口径按哪
             "question": question,
             "options": ["A", "B"],
             "context": "c",
+            "must": "only_he",
             "to_user_id": str(person.id),
         },
     )

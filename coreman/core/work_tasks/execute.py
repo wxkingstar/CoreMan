@@ -490,6 +490,10 @@ async def answer(
         notes=notes,
         assignee=assignee,
     )
+    if result.changed_note is not None:
+        from coreman.core.work_tasks import flow  # flow 引用本模块
+
+        await flow.hand_back_changed(session, row, user, result.changed_note)
     # 退回重做，或验收时写了自己的话：都交回 AI 员工接着做（后者按补充的话处理）。
     note = result.rerun_note if result.rerun_note is not None else result.remark_note
     trigger = "rerun" if result.rerun_note is not None else "remark"

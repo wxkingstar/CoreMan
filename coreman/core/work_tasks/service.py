@@ -212,6 +212,8 @@ APPROVE_OPTIONS = [
 REVIEW_OPTIONS = [{"key": "pass", "label": "通过"}, {"key": "reject", "label": "退回"}]
 # 问题卡上的「该问别人」：被问的人觉得不该由他定，点一下交回提问的员工按群公告改问别人。
 FORWARD = {"key": "forward", "label": "该问别人"}
+# 验收卡（ask 里有 acceptance）的选项：点了由平台记验收通过；不通过的写在「有问题」里。
+ACCEPTED = {"key": "accepted", "label": "验收通过"}
 # 这些选项要写一句理由。
 NEEDS_TEXT = {"decline", "reject", OTHER, "again"}
 # 这些选项要选交给谁：被派的人「转给别人」（只能是同事），提出人「改派」（同事或 AI 员工）。
@@ -226,6 +228,25 @@ ITEMS_OPTION = {"key": ITEMS, "label": "提交逐条答复"}
 ITEMS_MAX = 15
 ITEM_OPTIONS_MAX = 4
 ITEM_NOTE_MAX = 300
+
+
+def is_notice(row: WorkTask) -> bool:
+    """牵头的调度员先定下、发给他看的事（ask_human 只有 settled）：不等他答，他还能改。"""
+    return bool((row.ask or {}).get("notice"))
+
+
+def too_late(top: WorkTask | None) -> str:
+    """先定下的事现在还改不改得了，看它所属的整件事：空是还能改，否则是给他看的原因。"""
+    if top is None or top.status not in WORK_TASK_OPEN:
+        return "这件事已经结束，改不了了"
+    if top.status == "review":
+        return "这件事已经交付、在等验收：要改的请在验收时退回，写清怎么改"
+    return ""
+
+
+def awaited(ask: dict[str, Any] | None) -> str:
+    """在等被问的人做什么。"""
+    return "验收" if (ask or {}).get("acceptance") is not None else "回答"
 
 
 def items_answer(
@@ -385,6 +406,8 @@ def options_of(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, str]]:
 
 
 def other_label(row: WorkTask, ask: dict[str, Any]) -> str:
+    if ask.get("acceptance") is not None:
+        return "有问题"
     return "有话要问" if ask.get("kind") == "accept" and not bot_subtask(row) else "其他"
 
 
@@ -726,6 +749,8 @@ class Answered:
     remark_note: str | None = None
     # 点了「同意，交给 AI 做」：这条批准记录。交不出去时由 execute 改记成没交出去。
     approved: WorkTaskEvent | None = None
+    # 改了调度员先定下的事（见 is_notice）：改成了什么，交回它照着改。
+    changed_note: str | None = None
 
 
 async def answer(
@@ -756,6 +781,11 @@ async def answer(
     on_behalf = user.id != ask_to(row) and not listed
     if not can_answer(row, user):
         raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
+    if ask.get("notice"):
+        # 锁住再看：同一时刻正在交付的，改了也没有人接着做。
+        top = await session.get(WorkTask, row.root_id, with_for_update=True, populate_existing=True)
+        if reason := too_late(top):
+            raise WorkTaskError(409, reason)
     options = options_of(row, ask)
     keys = {o["key"] for o in options} | ({OTHER} if ask.get("other") else set())
     if option not in keys:
@@ -781,18 +811,24 @@ async def answer(
         **({"merge": ask["merge"]} if ask.get("merge") else {}),
         **({"release": ask["release"]} if ask.get("release") else {}),
     }
+    result = Answered()
     if option == ITEMS and ask.get("items"):
         items_text, items, changed = items_answer(ask, picks, notes)
         detail["items"] = items
         detail["items_text"] = items_text
         label = f"逐条答复，{changed} 条没按推荐" if changed else "逐条答复，都按推荐"
+        if ask.get("notice"):
+            touched = sum(1 for i in items if not i["recommended"] or i["note"])
+            changes = [f"改了 {touched} 条"] if touched else []
+            label = "，".join(changes + (["有补充"] if text else [])) or "看过了，没有要改的"
+            if touched or text:
+                result.changed_note = items_text + (f"\n补充：{text}" if text else "")
     who = name_of(user)
     if on_behalf:
         # 写明替谁答：只写「代答」时，交回 AI 员工和群里的结果都只看得到被问的人，会当成他本人定的。
         asked = ask_to(row)
         who += f"（代{name_of(await session.get(User, asked))}答）" if asked else "（代答）"
     line = f"{who}：{label}" + (f"，{text}" if text else "")
-    result = Answered()
     kind = ask["kind"]
     if holds(row) and (row.waiting_on or {}).get("kind") == "paused":
         # 暂停中不推进，回答不生效：问题留着、写明怎么办。换一个新编号，卡片重画。
@@ -815,6 +851,10 @@ async def answer(
             if manual:
                 # 只交回调度员看（答复的细节），群里的进展卡上不写。
                 detail["platform"] = manual
+        elif ask.get("acceptance") is not None and option == ACCEPTED["key"]:
+            from coreman.core.work_tasks import delivery
+
+            detail["platform"] = await delivery.accept(session, row, user, ask["acceptance"])
         if listed:
             row.assignee_user_id = user.id
         row.ask, row.status, row.closed_at, row.waiting_on = None, "done", now(), None
@@ -1119,7 +1159,8 @@ def needs_me(user_id: uuid.UUID) -> Any:
                 # 我有话要问、在等提出人回复的，现在不用我处理。
                 func.coalesce(WorkTask.ask["kind"].astext, "") != "asked",
             ),
-            WorkTask.ask["to_user_id"].astext == me,
+            # 先定下、发给我看的（见 is_notice）已经完成，不用我处理。
+            and_(WorkTask.status.in_(WORK_TASK_OPEN), WorkTask.ask["to_user_id"].astext == me),
             and_(WorkTask.status == "waiting", WorkTask.waiting_on["user_id"].astext == me),
             and_(
                 WorkTask.principal_user_id == user_id,
@@ -1272,7 +1313,7 @@ def current_line(row: WorkTask, names: dict[str, str]) -> str:
             return f"已退回，等{to}处理。{(row.waiting_on or {}).get('human_text', '')}"
         if row.ask.get("kind") == "asked":
             return f"等{to}回复。{(row.waiting_on or {}).get('human_text', '')}"
-        return f"等{to}回答：{row.ask.get('question', '')}"
+        return f"等{to}{awaited(row.ask)}：{row.ask.get('question', '')}"
     if row.status == "review":
         return f"等{names.get(str(row.reviewer_user_id), '')}验收"
     if row.status == "waiting":

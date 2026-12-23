@@ -87,6 +87,10 @@ export interface WorkTaskAsk {
   human_only?: string
   merge?: WorkTaskAskMerge | null
   release?: WorkTaskAskRelease | null
+  /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
+  acceptance?: boolean
+  /** 调度员先定下、不等人答的：每条默认是它定的那样，还能改。 */
+  notice?: boolean
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 选了还要选交给谁的选项（转给别人、改派）。 */
   needs_assignee?: string[]
@@ -157,8 +161,8 @@ export interface WorkTaskOverview {
   doing: WorkTaskStep[]; plan: string[]; done: WorkTaskStep[]
   /** 办完后还要人处理的事：每件带上办没办、谁勾的，或者建成了哪个任务。 */
   aftercare: { kind: 'check' | 'decide' | 'todo' | 'ai' | 'notice'; to_name: string; text: string; code: string; status: string }[]
-  /** 这件事上上下下人定过的事：谁、什么时候、答了什么。 */
-  decisions: { code: string; question: string; by: string; at: string | null; answer: string }[]
+  /** 这件事上上下下定过的事：谁、什么时候、答了什么；`notice` 是调度员先定下、没人改的。 */
+  decisions: { code: string; question: string; by: string; at: string | null; answer: string; notice?: boolean }[]
   latest: { text: string; at: string; actor_name: string } | null
 }
 export interface WorkTaskDetail extends WorkTask {

@@ -45,7 +45,14 @@ from coreman.core.db.models import (
 from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
 from coreman.core.work_tasks import delivery
-from coreman.core.work_tasks.service import ask_to, click_only, clip, name_of
+from coreman.core.work_tasks.service import (
+    ask_to,
+    awaited,
+    click_only,
+    clip,
+    is_notice,
+    name_of,
+)
 
 ASK_PREFIX = "[问题]"
 LINE_MAX = 120
@@ -59,6 +66,8 @@ BURIED_AFTER = 10
 # 新的要人定的事接连冒出来（例如一口气问了三个问题）时：卡片发出后这么久之内、上面已经在问人，
 # 就原地更新，不再新发一张——刚发的那张就在最下面，被问的人已经被 @ 到了。
 REPOST_MIN_GAP = timedelta(minutes=2)
+# 在等他点、他在群里说的却是别的（多半来问进度）：卡片发出这么久以后才再挪，不跟着他每句话刷。
+SPOKEN_MIN_GAP = timedelta(minutes=10)
 # 进度条的格数。
 BAR_CELLS = 8
 
@@ -189,6 +198,8 @@ async def _line_text(
     since = clock(child.claimed_at or child.created_at, now)
     if is_question(child):
         question = child.title.removeprefix("问：")
+        if is_notice(child):
+            return clip(f"📌 先定了：{question}（{who}可以改）", LINE_MAX)
         if child.status == "done":
             # 回答写在后面：群里的人要知道定了什么，不只是「答过了」。
             answer = f" → {child.summary}" if child.summary else ""
@@ -200,7 +211,7 @@ async def _line_text(
             mark = "🟡" if waiting.get("state") == "token" else "⏳"
             doing = str(waiting.get("human_text") or "平台正在处理")
             return clip(f"{mark} {who} 同意了：{question} → {doing}", LINE_MAX)
-        text = clip(f"🟡 等 **{who}** 回答：{question}", LINE_MAX)
+        text = clip(f"🟡 等 **{who}** {awaited(child.ask)}：{question}", LINE_MAX)
         return f"{text} · {clock(child.created_at, now)} 问的"
     head = f"{child.title} — {who}" if who else child.title
     if child.status == "done":
@@ -398,13 +409,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         person = name_of(await session.get(User, uuid.UUID(to))) if to else ""
         if found is None:
             # 被问的人不在这个群：问题私聊发给他了，这里只写在等谁。
-            private.append(
-                clip(f"🟡 等 **{person}** 回答（已私信）：{ask.get('question')}", LINE_MAX)
-            )
+            line = f"🟡 等 **{person}** {awaited(ask)}（已私信）：{ask.get('question')}"
+            private.append(clip(line, LINE_MAX))
             continue
-        mention, allowed = found
-        if principal and principal not in allowed:
-            allowed = [*allowed, principal]  # 代表人可以代答
+        mention, people = found
+        allowed = await cards.answerers(session, ask, people, principal)
         attn.append(f"ask:{ask.get('id')}")
         questions.append((item, ask, mention, allowed))
     # 都是问同一个人：在「现在要你定」那一行点一次名，不在每个问题前面重复。
@@ -615,7 +624,8 @@ def _overflow_card(
     for mention, ask in asks:
         if mention and mention != named:
             named = mention
-            elements.append({"tag": "markdown", "content": f"{mention} 请你来定"})
+            said = "先按推荐定了，不用回复" if ask.get("notice") else "请你来定"
+            elements.append({"tag": "markdown", "content": f"{mention} {said}"})
         count = f"（共 {len(ask['items'])} 项）" if ask.get("items") else ""
         elements.append(
             {
@@ -623,7 +633,7 @@ def _overflow_card(
                 "text": {"tag": "plain_text", "content": clip(ask["question"], 60) + count},
             }
         )
-    action = "作答" if asks else "查看"
+    action = "作答" if any(not ask.get("notice") for _, ask in asks) else "查看"
     elements += [
         {"tag": "markdown", "content": f"内容较多，飞书卡片放不下，请打开任务页{action}。"},
         cards._open_button(f"去任务页{action}", cards.task_url(base_url, row.code), True),
@@ -721,22 +731,26 @@ async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | No
 
 
 async def bring_forward(
-    session: AsyncSession, root: WorkTask, user_ids: list[str], *, base_url: str
+    session: AsyncSession, root: WorkTask, user_ids: list[str], *, agreed: bool, base_url: str
 ) -> bool:
-    """在等这些人点头（批准、合并、发布，见 service.click_only），他们却只在群里说了同意：
-    打字不算，把进展卡挪到群里最新的位置，按钮就在他刚说的话下面。返回挪了没有。"""
-    asks = await pending_asks(session, root)
-    if not any(click_only(row) and str(ask_to(row)) in user_ids for row in asks):
+    """在等这些人定，他们在群里说了话：卡片多半已经被消息刷上去了，把进展卡挪到群里最新的位置，
+    按钮就在他刚说的话下面。返回挪了没有。
+
+    `agreed`：说的话像是同意。只认点击的卡（批准、合并、发布，见 service.click_only）打字不算，
+    马上挪；其余的隔久一点才挪一次。"""
+    asks = [row for row in await pending_asks(session, root) if str(ask_to(row)) in user_ids]
+    if not asks:
         return False
+    typed_yes = agreed and any(click_only(row) for row in asks)
     card = await current_card(session, root)
-    if card is None or _just_sent(card):
+    if card is None or _just_sent(card, REPOST_MIN_GAP if typed_yes else SPOKEN_MIN_GAP):
         return False
     await refresh(session, root, base_url=base_url, forward=True)
     return True
 
 
-def _just_sent(card: OutboxItem) -> bool:
-    return (card.sent_at or card.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
+def _just_sent(card: OutboxItem, gap: timedelta = REPOST_MIN_GAP) -> bool:
+    return (card.sent_at or card.created_at) > datetime.now(UTC) - gap
 
 
 async def refresh(

@@ -4,8 +4,9 @@
 改成结果，再给新问题发一张卡。卡片发到被问的人的私聊；从群里发起的事（调度员交接出来的任务
 和它下面的子任务、问题），被问的人在那个群里说过话时不另发卡：问题和按钮画在这件事在群里的
 那张进展卡上（见 `progress`），卡片挪到群里最新的位置并 @ 他，别人看得到在等谁定什么，只有他
-（和代表人）点了才算。按钮回调走 `personal:<任务 id>`，私聊的卡是事件 `work_task_ask`，
-进展卡上的是 `work_task_progress_ask`（任务 id 是根任务的），都由 worker 的
+（和代表人、能拍板的人，见 `answerers`）点了才算。调度员先定下、只是发给他看的事不用他答，
+不画在进展卡上，单独发一张（见 `notice_card`）。按钮回调走 `personal:<任务 id>`，单独发的卡是事件
+`work_task_ask`，进展卡上的是 `work_task_progress_ask`（任务 id 是根任务的），都由 worker 的
 `work_task_cards.handle` 处理。
 
 用哪个飞书员工发：跟这件事有关的 AI 员工（执行员工、发起的员工、调度员、建它的那个私聊的员工），
@@ -35,9 +36,10 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, merge_review, progress
+from coreman.core.work_tasks import approval, gate, merge_review, progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
+    ITEMS,
     NEEDS_ASSIGNEE,
     NEEDS_TEXT,
     OTHER,
@@ -63,6 +65,8 @@ ASK_BRIEF_PREFIX = "[问题]\n"
 CONTEXT_INLINE_MAX = 300
 CONTEXT_EXPANDED_MAX = 1200
 CONTEXT_CARD_MAX = 2000
+# 验收卡上「要你看的」最多画多少字：要逐条看的场景和链接都在里面，尽量整段放下。
+ACCEPTANCE_CARD_MAX = 3000
 
 
 def text_field(row: WorkTask) -> str:
@@ -107,14 +111,17 @@ def item_values(row: WorkTask, selected: Any) -> tuple[dict[str, str], dict[str,
     return picks, notes
 
 
-def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
-    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。"""
+def item_elements(
+    row: WorkTask, ask: dict[str, Any], *, stacked: bool = False
+) -> list[dict[str, Any]]:
+    """逐条作答：每条一行问题、一个下拉（默认选推荐的）、一个备注框，放进提交用的表单。
+
+    `stacked`：下拉和备注上下放、问题只写短的那句（通知卡上，定成什么在上面已经列过）。"""
     elements: list[dict[str, Any]] = []
     for n, item in enumerate(ask.get("items") or [], start=1):
         recommended = item.get("recommended") or ""
-        elements.append(
-            {"tag": "div", "text": {"tag": "plain_text", "content": f"{n}. {item['question']}"}}
-        )
+        line = f"{n}. {item['title'] if stacked else item['question']}"
+        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": line}})
         select: dict[str, Any] = {
             "tag": "select_static",
             "name": _pick_field(row, item["key"]),
@@ -140,7 +147,11 @@ def item_elements(row: WorkTask, ask: dict[str, Any]) -> list[dict[str, Any]]:
             "width": "fill",
             "placeholder": {"tag": "plain_text", "content": "备注（可选）"},
         }
-        elements.append(_side_by_side([select, note], weights=[1, 1], narrow="stretch"))
+        elements += (
+            [select, note]
+            if stacked
+            else [_side_by_side([select, note], weights=[1, 1], narrow="stretch")]
+        )
     return elements
 
 
@@ -198,18 +209,22 @@ def _button(
     }
 
 
-def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
-    """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
-
-    全文在问题子任务的 brief 里（`[问题]\\n` 开头），旧数据没有时退回截断那份。
-    不长就直接画；长了放进默认展开的折叠面板，看完能收起；特别长的才收起并只画前
-    CONTEXT_CARD_MAX 字，写明全文在任务页（飞书卡片有大小上限）。
-    """
+def _full_context(row: WorkTask, clipped: str) -> str:
+    """背景全文在问题子任务的 brief 里（`[问题]\\n` 开头），旧数据没有时退回截断那份。"""
     brief = row.brief or ""
     full = (
         brief.removeprefix(ASK_BRIEF_PREFIX).strip() if brief.startswith(ASK_BRIEF_PREFIX) else ""
     )
-    text = full or clipped
+    return full or clipped
+
+
+def context_elements(row: WorkTask, clipped: str, *, folded: bool = False) -> list[dict[str, Any]]:
+    """卡上的「背景」：画全文（保留分行），不用 `ask["context"]` 那份压成一行截到 300 字的。
+
+    不长就直接画；长了放进默认展开的折叠面板，看完能收起；特别长的才收起并只画前
+    CONTEXT_CARD_MAX 字，写明全文在任务页（飞书卡片有大小上限）。`folded`：长了就收起。
+    """
+    text = _full_context(row, clipped)
     if len(text) <= CONTEXT_INLINE_MAX:
         lines = [line for line in text.splitlines() if line.strip()]
         lines[0] = f"背景：{lines[0]}"
@@ -226,15 +241,31 @@ def context_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
         else f"（共 {len(text)} 字，卡上只显示前一部分，全文见任务页）"
     )
     return [
-        {
-            "tag": "collapsible_panel",
-            "expanded": len(text) <= CONTEXT_EXPANDED_MAX,
-            "header": {"title": {"tag": "markdown", "content": f"**背景**{hint}"}},
-            "border": {"color": "grey", "corner_radius": "8px"},
-            "padding": "8px",
-            "elements": [{"tag": "markdown", "content": shown}],
-        }
+        _panel(
+            f"**背景**{hint}",
+            [{"tag": "markdown", "content": shown}],
+            expanded=not folded and len(text) <= CONTEXT_EXPANDED_MAX,
+        )
     ]
+
+
+def _panel(title: str, elements: list[dict[str, Any]], *, expanded: bool) -> dict[str, Any]:
+    return {
+        "tag": "collapsible_panel",
+        "expanded": expanded,
+        "header": {"title": {"tag": "markdown", "content": title}},
+        "border": {"color": "grey", "corner_radius": "8px"},
+        "padding": "8px",
+        "elements": elements,
+    }
+
+
+def acceptance_elements(row: WorkTask, clipped: str) -> list[dict[str, Any]]:
+    """验收卡上「要你看的」：改了什么、逐条看哪几处，整段展开，不用先点开。"""
+    text = _full_context(row, clipped)
+    more = "（只显示前一部分，全文见任务页）" if len(text) > ACCEPTANCE_CARD_MAX else ""
+    shown = text[:ACCEPTANCE_CARD_MAX].rstrip() + "…" if more else text
+    return [_panel(f"**要你看的**{more}", [{"tag": "markdown", "content": shown}], expanded=True)]
 
 
 def plan_lines(ask: dict[str, Any]) -> list[str]:
@@ -276,6 +307,8 @@ def ask_elements(
         elements += merge_elements(merge)
     elif ask.get("release"):
         elements += release_elements(ask["release"])
+    elif ask.get("acceptance") is not None:
+        elements += acceptance_elements(row, ask["context"])
     elif ask.get("context"):
         # 问的员工写的背景：人看得到依据再回答，不用去任务页翻。
         elements += context_elements(row, ask["context"])
@@ -327,20 +360,12 @@ def ask_elements(
     choices = [submit(o["key"], o["label"], o["key"] == first_plain) for o in options]
     reasons = "、".join(o["label"] for o in texted)
     hint = f"{reasons}理由，或其他意见" if texted else "其他意见"
+    if ask.get("acceptance") is not None:
+        hint = "哪里不对"
     if ask.get("kind") in OWNER_KINDS:
         hint = f"选「{reasons}」时写给对方的话" if texted else "说明（可选）"
-    entry: dict[str, Any] = {
-        "tag": "input",
-        "name": text_field(row),
-        "max_length": TEXT_MAX,
-        # 撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。
-        "width": "fill",
-        "placeholder": {
-            "tag": "plain_text",
-            # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
-            "content": hint,
-        },
-    }
+    # 和「提交」同一行时格子窄，提示写长了手机上会被截断。
+    entry = _entry(row, hint)
     body = _option_rows(choices) if choices else []
     if ask.get("items"):
         # 逐条作答：每条的下拉和备注在上，补充的话和提交按钮在下。
@@ -351,7 +376,7 @@ def ask_elements(
         elements.append({"tag": "form", "name": f"work_task_{row.id}", "elements": body})
         return elements
     if ask.get("other"):
-        label = "提交" if other_label(row, ask) == "其他" else "提问"
+        label = {"其他": "提交", "有话要问": "提问"}.get(other_label(row, ask), "有问题")
         body.append(_side_by_side([entry, submit(OTHER, label, False)], weights=[3, 1]))
     elif ask.get("kind") in OWNER_KINDS:
         body.insert(0, entry)
@@ -361,6 +386,17 @@ def ask_elements(
     if links:
         elements.append(_side_by_side(links))
     return elements
+
+
+def _entry(row: WorkTask, hint: str) -> dict[str, Any]:
+    """写话的输入框。撑满所在的那一格：默认宽度在电脑上只占半行，和右边的按钮之间空一大截。"""
+    return {
+        "tag": "input",
+        "name": text_field(row),
+        "max_length": TEXT_MAX,
+        "width": "fill",
+        "placeholder": {"tag": "plain_text", "content": hint},
+    }
 
 
 # 一行并排几个按钮时，每个按钮最多放几个字，放不下飞书会截成省略号。NARROW 按窄屏手机实测：
@@ -686,6 +722,58 @@ def ask_card(row: WorkTask, ask: dict[str, Any], base_url: str) -> dict[str, Any
     return progress.fit_card(card, row, base_url, [("", ask)])
 
 
+def notice_card(
+    row: WorkTask,
+    ask: dict[str, Any],
+    base_url: str,
+    *,
+    root: WorkTask,
+    by: str,
+    mention: str = "",
+    allowed: list[str] | None = None,
+) -> dict[str, Any]:
+    """调度员先定下、发给他看的那张卡：定了什么、依据什么，不用回复；要改的展开「改一下」。
+
+    `by` 是发卡的调度员；发在群里时 `mention` 点他的名、`allowed` 见 `answerers`。"""
+    items = ask["items"]
+    decided = [
+        (f"{n}. " if len(items) > 1 else "")
+        + f"{_plain(item['title'])} → **{_plain(item['decision'])}**，依据：{_plain(item['basis'])}"
+        for n, item in enumerate(items, start=1)
+    ]
+    submit = {
+        **_button(row, ask["id"], ITEMS, "提交修改", True, allowed),
+        "name": f"{ITEMS}_{row.id}",
+        "form_action_type": "submit",
+    }
+    fields = [*item_elements(row, ask, stacked=True), _entry(row, "补充（可选）"), submit]
+    link = f"[在任务页查看 {row.code}]({task_url(base_url, row.code)})"
+    hint = f"<font color='grey'>不用回复。要改的点「改一下」，或者跟{_plain(by)}说</font>"
+    card = {
+        "schema": "2.0",
+        "task_id": card_task_id(row),
+        "header": {
+            "template": "wathet",
+            "title": {"tag": "plain_text", "content": f"先这样定了，不用回复：{ask['question']}"},
+            "subtitle": {"tag": "plain_text", "content": clip(f"{root.code} {root.title}", 60)},
+        },
+        "body": {
+            "elements": [
+                {"tag": "markdown", "content": f"{mention} 先按推荐定了，正接着往下做：".strip()},
+                {"tag": "markdown", "content": "\n".join(decided)},
+                *context_elements(row, ask["context"], folded=True),
+                {
+                    "tag": "form",
+                    "name": f"work_task_{row.id}",
+                    "elements": [_panel("**改一下**", fields, expanded=False)],
+                },
+                {"tag": "markdown", "content": f"{hint}　{link}"},
+            ]
+        },
+    }
+    return progress.fit_card(card, row, base_url, [(mention, ask)])
+
+
 def result_card(
     row: WorkTask,
     line: str,
@@ -770,8 +858,65 @@ async def group_mention(
     return (f"<at id={open_id}></at>" if open_id else f"**{name_of(person)}**"), [pid]
 
 
+async def answerers(
+    session: AsyncSession, ask: dict[str, Any], people: list[str], principal: str | None
+) -> list[str]:
+    """群里的卡上谁点了算数，飞书 user_id：被问的人、能代答的代表人，再是放行名单里的人和合并前
+    能拍板的负责人（和 service.can_answer 一致，管理员代答去任务页）。网关按它当场拦下别人。"""
+    out = [*people, *([principal] if principal else [])]
+    for uid in [*gate.approvers(ask), *(ask.get("deciders") or [])]:
+        if pid := await feishu_user_id(session, uuid.UUID(str(uid))):
+            out.append(pid)
+    return list(dict.fromkeys(out))
+
+
+async def _send_notice(
+    session: AsyncSession, row: WorkTask, ask: dict[str, Any], base_url: str
+) -> None:
+    """先定下的事发给他看：他在这件事的群里就发在群里点他的名，不在群里发私聊。"""
+    to = uuid.UUID(ask["to_user_id"])
+    root = await session.get(WorkTask, row.root_id)
+    assert root is not None
+    sent_by = progress.sender_id(root)
+    found = (
+        await group_mention(session, root, sent_by, to)
+        if sent_by is not None and progress.group_root(root)
+        else None
+    )
+    if found is not None and sent_by is not None:
+        bot = await session.get(Bot, sent_by)
+        mention, people = found
+        principal = (
+            await feishu_user_id(session, root.principal_user_id)
+            if root.principal_user_id
+            else None
+        )
+        allowed = await answerers(session, ask, people, principal)
+        target = {"chat_id": root.chat_id}
+    else:
+        bot, pid = await sender(session, row), await feishu_user_id(session, to)
+        mention, allowed, target = "", [], {"user_id": pid}
+        if not pid:
+            return
+    if bot is None:
+        return
+    card = notice_card(row, ask, base_url, root=root, by=bot.name, mention=mention, allowed=allowed)
+    await outbox.add(
+        session,
+        bot_id=bot.id,
+        platform="feishu",
+        kind="send",
+        dedupe_key=_ask_key(row, ask["id"]),
+        target=target,
+        payload={"card": card, "_fallback": progress.link_card(row, base_url)},
+    )
+
+
 async def _send_ask(session: AsyncSession, row: WorkTask, base_url: str) -> None:
     ask = row.ask or {}
+    if ask.get("notice"):
+        await _send_notice(session, row, ask, base_url)
+        return
     to = ask.get("to_user_id")
     pid = await feishu_user_id(session, uuid.UUID(to)) if to else None
     if to and await progress.shows_ask(session, row, uuid.UUID(to)):

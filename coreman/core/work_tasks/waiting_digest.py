@@ -40,6 +40,7 @@ QUESTION_MAX = 100
 CARD_TASK_ID = "personal:work_task_waiting"
 VERBS = {
     "question": "等你回答",
+    "acceptance": "等你验收",
     "approve": "等你批准",
     "accept": "等你确认接不接",
     "review": "等你验收",
@@ -100,7 +101,8 @@ async def collect(
         to = ask_to(row)
         if to is not None:
             ask = row.ask or {}
-            verb = "等你做完" if ask.get("holds") else VERBS.get(str(ask.get("kind")), "等你处理")
+            kind = "acceptance" if ask.get("acceptance") is not None else str(ask.get("kind"))
+            verb = "等你做完" if ask.get("holds") else VERBS.get(kind, "等你处理")
             text, since = str(ask.get("question") or row.title), _asked_at(row)
         elif row is root and row.status == "waiting" and waiting.get("kind") == "human":
             raw = waiting.get("user_id") or row.principal_user_id

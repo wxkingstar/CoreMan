@@ -54,6 +54,12 @@ const running = computed(() =>
   props.detail.status === 'in_progress' && props.detail.claimed_at ? props.detail.claimed_at : null,
 )
 const canAnswer = computed(() => view.value.asks.some(ask => ask.can_answer))
+/** 调度员先定下、发给他看的那件事：不用答，要改才点。 */
+const settled = computed(() => view.value.asks.some(ask => ask.notice))
+const asksLabel = computed(() => {
+  if (settled.value) return t('workTasks.overview.settled')
+  return canAnswer.value ? t('workTasks.overview.needYou') : t('workTasks.overview.needOthers')
+})
 /** 进度条一步一格：做完的、在做的（在等人的另一种颜色）、还没开始的。 */
 const segments = computed(() => [
   ...Array.from({ length: view.value.steps_done }, () => 'done'),
@@ -289,9 +295,9 @@ async function copyDrive(): Promise<void> {
     >
       <h4
         class="label"
-        :class="{ attention: canAnswer }"
+        :class="{ attention: canAnswer && !settled }"
       >
-        {{ canAnswer ? t('workTasks.overview.needYou') : t('workTasks.overview.needOthers') }}
+        {{ asksLabel }}
       </h4>
       <div class="asks">
         <template
@@ -310,7 +316,7 @@ async function copyDrive(): Promise<void> {
             class="waiting-line"
           >
             <WorkTaskStatusIcon status="waiting" />
-            <span><span class="wait">{{ t('workTasks.overview.waitingAnswer', { name: ask.to?.name ?? '' }) }}</span>{{ ask.question }}</span>
+            <span><span class="wait">{{ t(ask.acceptance ? 'workTasks.overview.waitingAccept' : 'workTasks.overview.waitingAnswer', { name: ask.to?.name ?? '' }) }}</span>{{ ask.question }}</span>
           </p>
         </template>
       </div>
@@ -468,7 +474,7 @@ async function copyDrive(): Promise<void> {
                 <span class="step-title">{{ item.question }}</span>
               </div>
               <div class="note answer">
-                <span>{{ t('workTasks.overview.answer') }}{{ item.answer }}</span>
+                <span>{{ item.notice ? t('workTasks.overview.settledAs') : t('workTasks.overview.answer') }}{{ item.answer }}</span>
               </div>
             </div>
             <span class="c-side side-pair"><span>{{ item.by }}</span><span v-if="item.at">{{ formatClock(item.at, now) }}</span></span>

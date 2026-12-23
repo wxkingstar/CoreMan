@@ -55,6 +55,7 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks import service as task_service
 from coreman.core.work_tasks.service import (
+    ACCEPTED,
     CANDIDATES_MAX,
     CHOICE_LABEL_MAX,
     CHOICES_MAX,
@@ -75,14 +76,16 @@ from coreman.core.work_tasks.service import (
 from coreman.core.work_tasks.service import now as task_now
 
 MAX_DEPTH = 3
+# 一件事下面同时在做的 AI 子任务最多几件；在等人的问题、任务另算，也是这么多（见 _check_room）。
 MAX_OPEN_CHILDREN = 5
 # wait_for 的 wake_at：到点由巡检叫醒牵头的调度员；时间按北京时间写给人看。
 WAKE_MAX = timedelta(days=7)
 WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 MAX_ASKS_PER_CHAIN = 3
-# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。合并卡（带 PR 和测试环境）
-# 与批准发布（release）是开发类任务必经的流程，不算在里面。
+# 调度员牵头的任务是分几步推进的目标，要人定的事比一件普通任务多。必经的流程（合并、批准发布、
+# 验收、讨论结论）和只是发给他看的（见 service.is_notice）不算在里面，认事件里的这几个键。
 MAX_ASKS_PER_LEAD_CHAIN = 30
+UNCOUNTED = ("merge", "release", "acceptance", "plan", "notice")
 PLAN_MAX = 8
 QUESTION_MAX = 60
 OPTION_MAX = 20
@@ -91,12 +94,34 @@ WHY_MAX = 40
 # 逐条作答（ask_human 的 items）每条问题、每个选项的字数。
 ITEM_QUESTION_MAX = 80
 ITEM_OPTION_MAX = 40
-# 替他定了的事（ask_human 的 settled）：每条定成什么、依据什么的字数。
+# 替他定了的事（ask_human 的 settled）：每条定成什么、依据什么的字数，可以列几个别的做法给他改选。
 SETTLED_DECISION_MAX = 40
 SETTLED_BASIS_MAX = 80
+SETTLED_OTHERS_MAX = 2
 # settled 在卡上也是一条：默认点「同意」，不同意的在备注里写怎么定。
 SETTLED_AGREE = "同意这样定"
 SETTLED_DISAGREE = "不同意，备注里写怎么定"
+# 牵头的调度员停下来等人答，要说清为什么非他定不可（ask_human 的 must）；都不是的先按推荐做，
+# 放进 settled 发给他看。
+MUST = {
+    "risky": "动正式环境的数据或配置、花钱、对外发出、删了恢复不了",
+    "his_call": "他说过这件事要自己定",
+    "only_he": "只有他知道，或要他本人看过、动手",
+    "unsure": "业务取舍，判断不出该推荐哪个",
+}
+# 验收卡上的选项和要看的东西都有固定的写法，这些参数不能一起用。
+NOT_WITH_ACCEPTANCE = (
+    "options",
+    "items",
+    "settled",
+    "pr_url",
+    "preview_url",
+    "report_url",
+    "release_repo",
+    "more",
+)
+# 派给人的任务标题里有这些字，是在请他验收（见 _no_acceptance_task）。
+ACCEPTANCE_TITLE = re.compile("验收|复验")
 # context 里这样写，等于替他定了又不让他改（T-4927：报告里 7 题只在背景里写「不用你选」）。
 DECIDED_FOR_HIM = re.compile(r"(不用|无需|不需要)你再?(选|定|确认)|(不用|无需)再?选|不问你")
 # 提问卡上显示的背景：太长的截断，全文在任务页。
@@ -267,22 +292,26 @@ DESCRIPTIONS = {
         "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
         "bot_id 要选确实有工具和权限做这件事的员工。"
         f"确实只能由人动手的写 human_only（≤{approval.HUMAN_ONLY_MAX} 字，为什么 AI 员工做不了）。"
-        "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human。"
+        "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human；"
+        "牵头的事里请人验收也不派任务，用 ask_human 发验收卡。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
-        f"每个任务同时进行中的子任务和问题最多 {MAX_OPEN_CHILDREN} 个；"
+        f"每个任务同时在做的 AI 子任务最多 {MAX_OPEN_CHILDREN} 个，"
+        f"在等人的任务和问题另算、也最多 {MAX_OPEN_CHILDREN} 个；"
         "不能派给自己或链上已有的 AI 员工。"
     ),
     "record_stage": (
         "开发类任务记阶段（记在顶层任务上，群里进展卡显示走到哪一步）："
         "stage 是 developing（开发）、pr_open（已开 PR，url 填 PR 链接；只认改代码的 PR，"
         "只放文档、方案的草稿 PR 不算，不要记）、"
-        "testing（测试环境验证）、accepted（需求方验收：需求负责人在分支环境验收通过）、"
+        "testing（测试环境验证）、accepted（需求方验收：他在验收卡上点了通过的平台自动记，"
+        "不用你记）、"
         "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
         "merged（已合并）、release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
-        "（验收是需求负责人或技术负责人）。纯技术改动、需求负责人没有东西可看的，你可以自己定"
+        "（验收是需求负责人、技术负责人，或验收卡问过的人）。"
+        "纯技术改动、需求负责人没有东西可看的，你可以自己定"
         "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
@@ -294,12 +323,22 @@ DESCRIPTIONS = {
         f"options 1～{ITEM_OPTIONS_MAX} 个（每个 ≤{ITEM_OPTION_MAX} 字）、recommended 写推荐的那个"
         "选项原文），不填 options：他在卡片或网页上逐条点选、写备注，一起提交，没改的按推荐；"
         "交回你的是逐条结果。不要把编号的问题塞进 context 让他按编号写。"
-        f"你替他定了、但他该知道并能改的事（报告里的待定问题、他说过要自己确认的）放进 settled"
+        f"你替他定了、但他该知道并能改的事放进 settled"
         f"（每条 question ≤{ITEM_QUESTION_MAX} 字、decision 定成什么 ≤{SETTLED_DECISION_MAX} 字、"
-        f"basis 依据 ≤{SETTLED_BASIS_MAX} 字），卡上逐条显示，默认「{SETTLED_AGREE}」，"
+        f"basis 依据 ≤{SETTLED_BASIS_MAX} 字，others 可选：他可能想改成的别的做法，"
+        f"最多 {SETTLED_OTHERS_MAX} 个），卡上逐条显示，默认「{SETTLED_AGREE}」，"
         "他不同意就改选并写备注；items 加 settled 合计最多 "
         f"{ITEMS_MAX} 条，有 settled 时 items 可以只有一条或不填。"
+        "牵头的调度员只填 settled、不带 items 时不等他答：他收到一张「先这样定了」的卡，"
+        "要改的点一下，平台交回你；你发完接着往下做，不用 wait_for。"
+        "牵头的调度员要停下来等他答的，单个问题和 items 的每一条都写 must（为什么非他定不可）："
+        + "、".join(f"{key}={meaning}" for key, meaning in MUST.items())
+        + "。都不是的先按你推荐的做，放进 settled。"
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
+        "牵头开发类任务请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
+        "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
+        "to_user_id 不填时问需求负责人，谁报的问题就填谁。他点通过平台自动记 accepted，"
+        "写了问题的原话交回你。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
@@ -327,7 +366,8 @@ DESCRIPTIONS = {
         "（照 next 做）；几个仓库里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
-        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
+        f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
+        "合并、发布、验收和只填 settled 的不算）。"
     ),
     "update_task": (
         "写进展：detail 是给 Agent 看的细节；human_text ≤80 字，只在人需要知道时写"
@@ -552,6 +592,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "why": _STR,
             "context": _STR,
             "to_user_id": _STR,
+            "must": {"type": "string", "enum": list(MUST)},
+            "acceptance": {"type": "boolean"},
             "pr_url": _STR,
             "preview_url": _STR,
             "report_url": _STR,
@@ -592,6 +634,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                             "maxItems": ITEM_OPTIONS_MAX,
                         },
                         "recommended": _STR,
+                        "must": {"type": "string", "enum": list(MUST)},
                     },
                     "required": ["question", "options"],
                     "additionalProperties": False,
@@ -602,7 +645,16 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "maxItems": ITEMS_MAX,
                 "items": {
                     "type": "object",
-                    "properties": {"question": _STR, "decision": _STR, "basis": _STR},
+                    "properties": {
+                        "question": _STR,
+                        "decision": _STR,
+                        "basis": _STR,
+                        "others": {
+                            "type": "array",
+                            "items": _STR,
+                            "maxItems": SETTLED_OTHERS_MAX,
+                        },
+                    },
                     "required": ["question", "decision", "basis"],
                     "additionalProperties": False,
                 },
@@ -889,16 +941,30 @@ async def _target_bot(
     return bot
 
 
-async def _check_room(session: AsyncSession, row: WorkTask) -> None:
+async def _check_room(session: AsyncSession, row: WorkTask, *, person: bool) -> None:
+    """再拆一件放不放得下。`person`：这一件是问人、派给人的。
+
+    AI 员工在做的和在等人的分开数：等人的再久也不占 AI 员工的名额，别的步骤照常派得出去。"""
     if row.depth + 1 > MAX_DEPTH:
         raise WorkTaskError(409, f"任务链最多 {MAX_DEPTH} 层，这里不能再往下拆")
-    open_children = await session.scalar(
-        select(func.count())
-        .select_from(WorkTask)
-        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+    children = await session.scalars(
+        select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
     )
-    if int(open_children or 0) >= MAX_OPEN_CHILDREN:
-        raise WorkTaskError(409, f"同时进行中的子任务最多 {MAX_OPEN_CHILDREN} 个")
+    if person:
+        if sum(1 for child in children if child.assignee_user_id) >= MAX_OPEN_CHILDREN:
+            raise WorkTaskError(
+                409, f"同时在等人的问题和任务最多 {MAX_OPEN_CHILDREN} 个：先做不用等人的"
+            )
+        return
+    working = [
+        child
+        for child in children
+        if child.assignee_bot_id
+        # 停在等人批准、处理的员工没在干活。
+        and not (child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human")
+    ]
+    if len(working) >= MAX_OPEN_CHILDREN:
+        raise WorkTaskError(409, f"AI 员工同时在做的子任务最多 {MAX_OPEN_CHILDREN} 个")
 
 
 def _child(row: WorkTask, me: Bot, *, title: str, summary: str, brief: str) -> WorkTask:
@@ -979,6 +1045,19 @@ async def candidates(
     return {"ai_employees": bots[:15], "people": people}
 
 
+def _no_acceptance_task(row: WorkTask, root: WorkTask, title: str) -> None:
+    """牵头的事里请人验收不派任务：派了他先被问「接不接」，看完还要回来点完成、写结果。"""
+    if not (is_lead(root) and ACCEPTANCE_TITLE.search(title)):
+        return
+    if row.id != root.id:
+        how = "把要他看什么、测试环境链接写进结果交回，由牵头的调度员发验收卡"
+    elif root.goal_kind == "development":
+        how = "用 ask_human 带 acceptance=true 发验收卡，他点一下通过平台就记好"
+    else:
+        how = "用 ask_human 直接问他（must=only_he），选项写「验收通过」这样点了就算的"
+    raise Invalid(f"请人验收不派任务：{how}。不是请他验收的，换个标题再派")
+
+
 async def create_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
@@ -995,7 +1074,7 @@ async def create_task(
             due_at = datetime.fromisoformat(str(args["due_at"]))
         except ValueError:
             raise Invalid("due_at 要是 ISO 8601 时间") from None
-    await _check_room(session, row)
+    await _check_room(session, row, person=kind == "human")
     child = _child(row, me, title=title, summary=summary, brief=brief)
     if args.get("on_behalf_of"):
         approved = await delivery.approver(
@@ -1040,12 +1119,13 @@ async def create_task(
         person = await session.get(User, _uuid(target.get("id"), "assignee.id"))
         if person is None or person.status != "active":
             raise Invalid("assignee.id 对应的同事不存在或未启用")
+        root = await delivery.root_of(session, row)
+        _no_acceptance_task(row, root, title)
         try:
             proposal, only = approval.choice(args)
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
         if proposal is not None:
-            root = await delivery.root_of(session, row)
             if approval.ships_code(proposal["action"]) and is_lead(root):
                 raise Invalid(approval.ASK_CARD if is_lead(row) else approval.HAND_BACK)
             doer = await _target_bot(
@@ -1090,7 +1170,7 @@ async def create_task(
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
-    """这条任务链问过人几次。牵头的事里合并卡与批准发布是必经流程，不算。"""
+    """这条任务链问过人几次。牵头的事里必经的流程、只是发给他看的不算（见 UNCOUNTED）。"""
     query = (
         select(func.count())
         .select_from(WorkTask)
@@ -1105,17 +1185,28 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
         # 沿用上次同意、没有发卡的，记在 ship 事件里（见 carry）。
         flow_asks = select(WorkTaskEvent.work_task_id).where(
             WorkTaskEvent.kind.in_(("asked", "ship")),
-            or_(
-                WorkTaskEvent.agent_detail.has_key("merge"),
-                WorkTaskEvent.agent_detail.has_key("release"),
-            ),
+            or_(*(WorkTaskEvent.agent_detail.has_key(key) for key in UNCOUNTED)),
         )
         query = query.where(WorkTask.id.not_in(flow_asks))
     return int(await session.scalar(query) or 0)
 
 
-def _items(raw: Any, minimum: int = 2) -> list[dict[str, Any]]:
-    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选）。
+def _must(raw: Any, label: str, *, recommended: bool) -> str:
+    """牵头的调度员停下来等人答的理由（见 MUST）；说不出来的先按推荐做，不停下。"""
+    must = raw.strip() if isinstance(raw, str) else ""
+    if must in MUST and not (must == "unsure" and recommended):
+        return must
+    said = "已经写了推荐的，不算判断不出（unsure）。" if must == "unsure" else ""
+    reasons = "；".join(f"{key}={meaning}" for key, meaning in MUST.items())
+    raise Invalid(
+        f"{label}要写 must（为什么非他定不可）：{reasons}。{said}"
+        "都不是的先按你推荐的做，放进 settled 发给他看：不用等他答，他要改平台会交回你"
+    )
+
+
+def _items(raw: Any, minimum: int = 2, *, leading: bool = False) -> list[dict[str, Any]]:
+    """ask_human 的 items：每条 question、options（1～4 个）、recommended（选项原文，可选），
+    牵头的调度员问的（`leading`）还要 must。
 
     同一张卡还有 settled 时，items 可以只有一条（`minimum` 为 1）。"""
     if raw is None:
@@ -1147,14 +1238,20 @@ def _items(raw: Any, minimum: int = 2) -> list[dict[str, Any]]:
         out.append(
             {"key": f"q{n}", "question": question, "options": options, "recommended": recommended}
         )
+        if leading:
+            out[-1]["must"] = _must(
+                item.get("must"), f"items 第 {n} 条", recommended=bool(recommended)
+            )
     return out
 
 
 def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
-    """ask_human 的 settled：替他定了的事，每条 question、decision（定成什么）、basis（依据）。
+    """ask_human 的 settled：替他定了的事，每条 question、decision（定成什么）、basis（依据），
+    others（别的做法，可选）。
 
     卡上和 items 一样逐条显示，问题后面写明定成什么、依据什么，默认点「同意这样定」，
-    不同意的改选并在备注里写怎么定；交回的逐条结果里看得出哪条他没同意。编号接在 items 后面。"""
+    不同意的改选别的做法，或在备注里写怎么定；交回的逐条结果里看得出哪条他没同意。
+    编号接在 items 后面。"""
     if raw is None:
         return []
     if not isinstance(raw, list) or not 1 <= len(raw) <= ITEMS_MAX:
@@ -1173,6 +1270,20 @@ def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
             if not text or len(text) > limit:
                 raise Invalid(f"settled 第 {n} 条的 {label} 要 1～{limit} 字")
             fields[field] = text
+        others = item.get("others") or []
+        if not isinstance(others, list) or len(others) > SETTLED_OTHERS_MAX:
+            raise Invalid(f"settled 第 {n} 条的 others 最多 {SETTLED_OTHERS_MAX} 个")
+        labels = [SETTLED_AGREE]
+        for other in others:
+            text = " ".join(str(other).split())
+            if not text or len(text) > SETTLED_DECISION_MAX:
+                raise Invalid(
+                    f"settled 第 {n} 条的 others 每个 1～{SETTLED_DECISION_MAX} 字，写改成什么"
+                )
+            labels.append(f"改成「{text}」")
+        labels.append(SETTLED_DISAGREE)
+        if len(set(labels)) != len(labels):
+            raise Invalid(f"settled 第 {n} 条的 others 有重复")
         out.append(
             {
                 "key": f"q{start + n - 1}",
@@ -1180,14 +1291,30 @@ def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
                     f"{fields['question']}——已按「{fields['decision']}」定，依据：{fields['basis']}"
                 ),
                 "options": [
-                    {"key": "a", "label": SETTLED_AGREE},
-                    {"key": "b", "label": SETTLED_DISAGREE},
+                    {"key": chr(ord("a") + i), "label": label} for i, label in enumerate(labels)
                 ],
                 "recommended": "a",
                 "settled": True,
+                # 只发给他看的那张卡上分开写（见 cards.notice_card）。
+                "title": fields["question"],
+                "decision": fields["decision"],
+                "basis": fields["basis"],
             }
         )
     return out
+
+
+def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
+    if not allowed:
+        raise Invalid(
+            "acceptance 只有牵头开发类任务的调度员能用：子任务里要人验收的，把要看什么、"
+            "测试环境链接写进结果交回；别的事照常用 question、options 问"
+        )
+    if used := [key for key in NOT_WITH_ACCEPTANCE if args.get(key)]:
+        raise Invalid(
+            f"验收卡不带 {'、'.join(used)}：选项由平台定，要他看什么、每条的链接、"
+            "评审报告都写在 context 里"
+        )
 
 
 async def ask_human(
@@ -1203,6 +1330,12 @@ async def ask_human(
     context = _long(args, "context", "背景")
     root = row.root_id or row.id
     top = row if root == row.id else await session.get(WorkTask, root)
+    lead = top is not None and is_lead(top)
+    # 牵头的调度员在它牵头的那件事上问：能先定的不停下来等（见 MUST、service.is_notice）。
+    leading = lead and row.id == root
+    accepting = args.get("acceptance") is True
+    if accepting:
+        _check_acceptance(args, allowed=leading and row.goal_kind == "development")
     try:
         # 合并卡、发布卡：放哪些仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)
@@ -1219,7 +1352,9 @@ async def ask_human(
             "他自己已经答过的，写「你已答复」并附他的原话，不要写成不用他选。"
         )
     settled_raw = args.get("settled")
-    items = _items(args.get("items"), minimum=1 if settled_raw else 2)
+    items = _items(args.get("items"), minimum=1 if settled_raw else 2, leading=leading)
+    # 只有替他定了的：发给他看，不等他答。
+    notice = leading and not items and bool(settled_raw)
     items += _settled(settled_raw, start=len(items) + 1)
     if len(items) > ITEMS_MAX:
         raise Invalid(f"items 加 settled 合计最多 {ITEMS_MAX} 条，多的分成两张卡问")
@@ -1234,23 +1369,37 @@ async def ask_human(
         if not label or len(label) > OPTION_MAX:
             raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
         options.append({"key": f"o{i + 1}", "label": label})
+    must = (
+        _must(args.get("must"), "", recommended=any("推荐" in o["label"] for o in options))
+        if leading and not (card or accepting or items)
+        else ""
+    )
     if gated is not None:
         person = gated[0]
     else:
-        to_raw = args.get("to_user_id") or row.principal_user_id
+        to_raw = (
+            args.get("to_user_id")
+            or (delivery.acceptor(row) if accepting else "")
+            or row.principal_user_id
+        )
         named = await session.get(User, _uuid(to_raw, "to_user_id")) if to_raw else None
         if named is None or named.status != "active":
             raise Invalid("to_user_id 对应的同事不存在或未启用")
         person = named
-    lead = top is not None and is_lead(top)
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
-    if not (lead and card) and await _asked(session, root, lead=lead) >= limit:
+    uncounted = lead and (card is not None or accepting or notice)
+    if not uncounted and await _asked(session, root, lead=lead) >= limit:
         raise AskLimit(
             f"这件事已经问过人 {limit} 次"
-            + ("（合并卡和批准发布不算）" if lead else "")
+            + ("（合并、发布、验收、讨论结论和只填 settled 的不算）" if lead else "")
             + "，不能再问了。不要停下："
-            "能自己判断的按你的判断推进，用 update_task 的 human_text 写清你定了什么、为什么；"
-            "确实只能人定的，用 report_stuck 写明要谁定什么、用 choices 给出选项，"
+            + (
+                "能自己判断的按你的判断先做，只填 settled 发给他看（不受次数限制，他还能改）；"
+                if leading
+                else "能自己判断的按你的判断推进，"
+                "用 update_task 的 human_text 写清你定了什么、为什么；"
+            )
+            + "确实只能人定的，用 report_stuck 写明要谁定什么、用 choices 给出选项，"
             "会交到他手上，他回复后交回你；"
             "已经做完的照常交付，没定的事写进交付说明。"
             + (
@@ -1270,7 +1419,10 @@ async def ask_human(
             await repo_card.check_acceptance(session, top, card, person)
         except ValueError as exc:
             raise Invalid(str(exc)) from None
-    await _check_room(session, row)
+    if not notice:
+        await _check_room(session, row, person=True)
+    # 他看的就是现在这一版：点了通过，验收算在这些提交上。
+    seen = await delivery.heads(session, row) if accepting else {}
     changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
     # 写进问题里的样子：{"merge": …} 或 {"release": …}。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
@@ -1300,10 +1452,20 @@ async def ask_human(
             else [dict(ship.RELEASE_APPROVE)]
         )
         child.ask.update(asking)
+    elif accepting:
+        child.ask.update({"acceptance": {"heads": seen}, "options": [dict(ACCEPTED)]})
     elif items:
         # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
         child.ask["items"] = items
         child.ask["options"] = [dict(ITEMS_OPTION)]
+        if notice:
+            child.ask.update({"notice": True, "other": False})
+            child.status, child.closed_at = "done", task_now()
+            child.summary = (
+                f"先按「{items[0]['decision']}」定了，可以改"
+                if len(items) == 1
+                else f"先定了 {len(items)} 条，可以改"
+            )
     elif not options:
         # 没有选项：只有「其他」（输入框）。
         child.ask["options"] = []
@@ -1314,7 +1476,8 @@ async def ask_human(
         child.ask["deciders"] = decide
     # 都填完再查库：查库会先把它存下来，之后就地改的存不进去。
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
-    child.ask["options"].append(dict(FORWARD))
+    if not notice:
+        child.ask["options"].append(dict(FORWARD))
     left_out = {"left_out": "\n".join(card.left_out)} if card and card.left_out else {}
     if (
         card
@@ -1335,19 +1498,30 @@ async def ask_human(
             detail={"child": child.code, "context": context},
         )
         return {**await carry.proceed(session, child, top, child.ask, given), **left_out}
+    who = name_of(person)
+    asked, told = f"{me.name}问{who}：{question}", f"问{who}（{child.code}）：{question}"
+    if accepting:
+        asked = f"{me.name}请{who}验收：{question}"
+        told = f"请{who}验收（{child.code}）：{question}"
+    elif notice:
+        asked = f"{me.name}先定了，发给{who}看：{question}"
+        told = f"先定了，发给{who}看（{child.code}）：{question}"
     add_event(
         session,
         child,
         kind="asked",
         actor_type="bot",
         actor_id=str(me.id),
-        human_text=f"{me.name}问{name_of(person)}：{question}",
+        human_text=asked,
         detail={
             "question": question,
             "options": options,
             "why": why,
             "context": context,
             **({"items": items} if items else {}),
+            **({"must": must} if must else {}),
+            **({"acceptance": True} if accepting else {}),
+            **({"notice": True} if notice else {}),
             **asking,
         },
     )
@@ -1357,20 +1531,36 @@ async def ask_human(
         kind="subtask",
         actor_type="bot",
         actor_id=str(me.id),
-        human_text=f"问{name_of(person)}（{child.code}）：{question}",
+        human_text=told,
         detail={"child": child.code, "context": context},
     )
     await cards.sync(
-        session, child, before_ask=None, before_status="", actor_id=None, base_url=base_url
+        session,
+        child,
+        before_ask=None,
+        # 只发给他看的一建好就是完成：不另发「已完成」。
+        before_status=child.status,
+        actor_id=None,
+        base_url=base_url,
     )
-    out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你", **left_out}
+    if notice:
+        return {
+            "code": child.code,
+            "next": f"已经发给{who}看，不用等他：按你定的接着往下做；他要改，平台会交回你",
+        }
+    then = "调用 wait_for 后结束这一轮，答复会交回你"
+    if accepting:
+        then += "；他点通过时平台已经记好 accepted"
+    elif leading and settled_raw:
+        then += "；settled 的几条不用等，先按你定的做，他改了会随答复交回你"
+    out = {"code": child.code, "next": then, **left_out}
     if gated is not None:
         where = (
             "没登记的仓库按默认放行人"
             if gated[1].get("default")
             else f"按仓库 {'、'.join(gated[1].get('repos') or [gated[1]['repo']])} 的放行登记"
         )
-        out["asked"] = f"{where}问了{name_of(person)}（名单里任何一位点同意都算数），不用再问别人"
+        out["asked"] = f"{where}问了{who}（名单里任何一位点同意都算数），不用再问别人"
     if changes:
         out["release_plan"] = changes
     return out
@@ -2131,7 +2321,7 @@ async def propose_plan(
     before = dict(child.ask) if child is not None and child.ask else None
     version = int((before or {}).get("version") or 0) + 1
     if child is None:
-        await _check_room(session, row)
+        await _check_room(session, row, person=True)
         child = _child(row, me, title=f"问：{PLAN_QUESTION}", summary="", brief="")
         child.assignee_user_id, child.start_mode = tech.id, "manual"
         number = await session.scalar(

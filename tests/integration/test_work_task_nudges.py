@@ -48,6 +48,7 @@ async def test_pending_feed_once_per_question_and_questions_stay_in_the_group(
             "question": "退货口径按哪个？",
             "options": ["A", "B"],
             "context": "c",
+            "must": "only_he",
             "to_user_id": str(bob.id),
         },
     )
@@ -88,6 +89,7 @@ async def test_pending_feed_is_cleared_once_nobody_waits_on_that_person(
             "question": "退货口径按哪个？",
             "options": ["A", "B"],
             "context": "c",
+            "must": "only_he",
             "to_user_id": str(bob.id),
         },
     )

@@ -28,6 +28,7 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
             "question": "同意合并并发布吗？",
             "options": ["同意", "先不"],
             "context": "PR 已过测试环境验证",
+            "must": "only_he",
             "to_user_id": str(person.id),
         },
     )

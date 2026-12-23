@@ -425,6 +425,7 @@ async def test_an_answer_resumes_as_the_person_who_answered(
             "question": "页面用哪个名字？",
             "options": ["A", "B"],
             "context": "x",
+            "must": "only_he",
             "to_user_id": str(alice.id),
         },
     )
@@ -729,6 +730,7 @@ async def test_an_answer_the_lead_was_not_waiting_for_still_goes_back(
             "question": "合 master 吗？",
             "options": ["合"],
             "context": "x",
+            "must": "only_he",
             "to_user_id": str(alice.id),
         },
     )
