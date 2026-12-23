@@ -506,7 +506,11 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_outbox": "存在发送失败消息，请检查通知权限、应用可用范围与失败出站记录。",
         "alert_task_failure": "最近十分钟任务失败率超过阈值，请查看运行记录。",
         "alert_reaper": "检测到 worker 失联任务，已由看护流程收尾。",
-        "alert_relay": "运行时健康异常，请查看运行时健康报告。",
+        "alert_relay": (
+            "运行时「{runtime}」的 {provider} 异常已持续 {minutes} 分钟以上。\n原因：{reason}"
+        ),
+        "alert_relay_recovered": "运行时「{runtime}」的 {provider} 已恢复正常，无需处理。",
+        "alert_relay_gone": "之前告警的运行时已停用、删除或改为私有，不再监控。",
         "alert_gateway": "机器人连接异常或凭证被拒绝，请检查租约和平台配置。",
         "alert_auto_switch_cross_backend": (
             "有 AI 员工被换到了另一种 AI（模型变了）：运行时额度用完时平台自动换的，"
@@ -1175,7 +1179,14 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert_reaper": "応答しない worker のタスクを検出し、監視処理で終了しました。",
         "alert_relay": (
-            "ランタイム のヘルス状態が異常です。インスタンスのレポートを確認してください。"
+            "ランタイム「{runtime}」の {provider} で異常が {minutes} 分以上続いています。\n"
+            "原因：{reason}"
+        ),
+        "alert_relay_recovered": (
+            "ランタイム「{runtime}」の {provider} は復旧しました。対応は不要です。"
+        ),
+        "alert_relay_gone": (
+            "アラート中だったランタイムは停止、削除、または非公開になったため、監視を終了しました。"
         ),
         "alert_gateway": (
             "ボットの接続または認証に問題があります。"

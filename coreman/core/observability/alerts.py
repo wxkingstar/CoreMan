@@ -21,6 +21,7 @@ from coreman.core.db.models import (
     OutboxItem,
     PlatformApp,
     RelayServer,
+    RuntimeNode,
     Setting,
     Task,
     User,
@@ -35,7 +36,9 @@ AUTO_SWITCH_WINDOW = timedelta(minutes=30)
 QUEUE_WAIT = timedelta(seconds=300)
 # 前面那条任务这么久没有输出，才算把对话挡住了：与卡片上标「疑似卡住」同一个时长。
 SILENT = timedelta(seconds=liveness.STUCK_SECONDS)
-# 正文带参数的告警，恢复时用另一句：参数只在触发那一刻有，不落库。
+# 运行时异常持续这么久才通知：偶发的一次调用失败，下一次成功就恢复了。
+RELAY_HOLDOFF_MINUTES = 10
+# 正文带参数的告警，恢复时用另一句：触发那一刻的参数不落库。
 _RECOVERED_TEXT = {
     "alert_queue_blocked": "alert_queue_blocked_recovered",
     "alert_queue_held": "alert_queue_held_recovered",
@@ -46,7 +49,12 @@ def alert_text(
     row: AlertState, locale: str, *, recovered: bool, params: Mapping[str, object] | None = None
 ) -> str:
     title = msg("alert_recovered" if recovered else "alert_firing", locale)
-    if recovered and row.message_key in _RECOVERED_TEXT:
+    if recovered and row.message_key == "alert_relay":
+        # 没有参数：实例已停用、删除或改成私有，不是查到它恢复了。
+        body = msg(
+            "alert_relay_recovered" if params else "alert_relay_gone", locale, **params or {}
+        )
+    elif recovered and row.message_key in _RECOVERED_TEXT:
         # 按任务报的告警，键的最后一段就是任务号。
         body = msg(_RECOVERED_TEXT[row.message_key], locale, task=row.key.rsplit(":", 1)[-1])
     else:
@@ -126,7 +134,7 @@ async def observe(
     if not active:
         changed = row.firing
         if changed:
-            await emit(session, row, recovered=True)
+            await emit(session, row, recovered=True, params=params)
         row.active, row.firing, row.first_seen_at = False, False, None
         await session.flush()
         return changed
@@ -308,12 +316,34 @@ async def tick(session: AsyncSession, now: datetime) -> None:
     ):
         seen.add(key)
         await observe(session, key, active, message_key, now)
-    for identity, state in await session.execute(
-        select(RelayServer.id, RelayServer.health_status).where(RelayServer.is_active)
+    # 私有运行时多是成员自己的电脑，合盖、关机都是常态，不通知管理员。
+    for identity, name, provider, state, detail in await session.execute(
+        select(
+            RelayServer.id,
+            func.coalesce(RuntimeNode.name, RelayServer.name),
+            RelayServer.model_provider,
+            RelayServer.health_status,
+            RelayServer.health_detail,
+        )
+        .outerjoin(RuntimeNode, RuntimeNode.id == RelayServer.runtime_node_id)
+        .where(RelayServer.is_active, RelayServer.visibility != "private")
     ):
         key = f"relay:{identity}"
         seen.add(key)
-        await observe(session, key, state not in {"healthy", "unknown"}, "alert_relay", now)
+        await observe(
+            session,
+            key,
+            state not in {"healthy", "unknown"},
+            "alert_relay",
+            now,
+            delay=RELAY_HOLDOFF_MINUTES * 60,
+            params={
+                "runtime": name,
+                "provider": provider,
+                "minutes": RELAY_HOLDOFF_MINUTES,
+                "reason": " ".join((detail or state).split()),
+            },
+        )
     for identity, state, heartbeat in await session.execute(
         select(Bot.id, BotLease.connection_state, BotLease.heartbeat_at)
         .outerjoin(BotLease, BotLease.bot_id == Bot.id)
