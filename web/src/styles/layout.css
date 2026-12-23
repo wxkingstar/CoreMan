@@ -61,6 +61,7 @@
 .el-radio-button--small .el-radio-button__inner { min-height: var(--cm-control-small); }
 .el-radio-button--large .el-radio-button__inner { min-height: var(--cm-control-large); }
 @media (max-width: 767px) {
+  .el-main .el-tabs__header { margin-bottom: 12px; }
   .el-main h2 { font-size: 20px; line-height: 28px; }
   .el-main .cm-page-header, .el-main .page-header.cm-page-header, .el-main .toolbar.cm-page-header { gap: 8px 12px; margin-bottom: 20px; }
   .el-main .el-form--inline .el-form-item { width: 100%; }

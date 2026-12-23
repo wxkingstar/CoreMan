@@ -442,6 +442,8 @@ class _Linter:
             "secret_fields": lambda v: (
                 isinstance(v, list) and bool(v) and all(_non_empty_string(p) for p in v)
             ),
+            # The business system has the request approved itself before running it.
+            "approval": lambda v: v == "system",
         }
         for key, value in agent.items():
             check = valid.get(key)

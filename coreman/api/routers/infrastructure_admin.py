@@ -100,6 +100,8 @@ class SystemIn(BaseModel):
     batch_destructive_max: int = Field(default=PROXY_LIMITS["batch_destructive_max"][0])
     proxy_calls_per_turn: int = Field(default=PROXY_LIMITS["proxy_calls_per_turn"][0])
     batch_interval_ms: int = Field(default=PROXY_LIMITS["batch_interval_ms"][0])
+    # 系统自带审批：契约里声明 approval: system 的 write 操作不再发确认卡；更新时不传沿用库里的值。
+    own_approval: bool = False
 
     @field_validator(*PROXY_LIMITS)
     @classmethod
@@ -273,6 +275,7 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "default_for_all_bots",
             "allowed_bot_ids",
             *PROXY_LIMITS,
+            "own_approval",
             "version",
         )
     } | {
@@ -669,6 +672,7 @@ async def update_system(
         "companion_skill_id",
         "environment",
         *PROXY_LIMITS,
+        "own_approval",
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
@@ -678,8 +682,9 @@ async def update_system(
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)
+    audited = (*provider_fields, "environment", *PROXY_LIMITS, "own_approval")
     provider_diff = diff_dict(
-        {field: getattr(row, field) for field in (*provider_fields, "environment", *PROXY_LIMITS)}
+        {field: getattr(row, field) for field in audited}
         | delivery_audit(
             {
                 "mcp_url": row.mcp_url,
@@ -687,8 +692,7 @@ async def update_system(
                 "companion_skill_id": row.companion_skill_id,
             }
         ),
-        {field: values[field] for field in (*provider_fields, "environment", *PROXY_LIMITS)}
-        | delivery_audit(values),
+        {field: values[field] for field in audited} | delivery_audit(values),
     )
     for field, value in values.items():
         setattr(row, field, value)

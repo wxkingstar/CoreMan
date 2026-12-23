@@ -559,6 +559,23 @@ def caller_refused(ctx: Context, system_key: str, operation_id: str, op: dict[st
 APPROVED_PREFIX = "approved_"
 
 
+# Recorded outcomes of a write sent without a card because the business system approves it itself.
+SYSTEM_APPROVAL_PREFIX = "system_approval_"
+SYSTEM_APPROVAL_NOTE = (
+    "已提交给业务系统，由它自己审批，还没有执行。告诉用户在等业务系统的审批，按返回内容里的单号查询"
+    "进度；不要说已经完成，也不要重复提交或换别的方式做同一件事。"
+)
+
+
+def system_approves(system: BusinessSystem, op: dict[str, Any]) -> bool:
+    """A write the business system has approved itself, so the platform asks nobody.
+
+    The contract's `approval: system` is only the system's word: it counts once an admin
+    turned `own_approval` on for the system. `destructive` and `financial` always need the card.
+    """
+    return system.own_approval and op.get("approval") == "system" and op["risk"] == "write"
+
+
 def policy_error(ctx: Context, system: BusinessSystem, op: dict[str, Any]) -> str | None:
     """Why this operation may not be proxied for this AI employee, or None.
 
@@ -858,6 +875,8 @@ async def send(
         result["required"] = refused["required"]
         result["message"] = refused["message"] + "返回内容里有权限码时以它为准。不要换身份重试。"
         result["next"] = refused["next"]
+    if response.status_code == 202 and system_approves(system, op):
+        result["message"] = SYSTEM_APPROVAL_NOTE
     return {"system": system.key, "operation_id": p.operation_id, **result, **DATA_TRUST}
 
 
@@ -882,6 +901,26 @@ async def _stage(ctx: Context, p: Prepared, args: Call) -> dict[str, Any]:
     if staged.get("error") == "owner_turn_required":
         staged = {**staged, "message": DENIALS["owner_turn_required"]}
     return {"system": p.system.key, "operation_id": p.operation_id, **staged}
+
+
+async def _submit(ctx: Context, p: Prepared) -> dict[str, Any]:
+    """A write the business system approves itself: sent now, without a card.
+
+    Only in turns that could have raised a card, so that dropping the card does not let turns
+    nobody asked for (collaboration, button clicks …) write.
+    """
+    from coreman.core.systems_catalog import confirm
+
+    member = ctx.member
+    assert member.task_id is not None
+    origin = await confirm.confirmable_origin(
+        ctx.session, member.task_id, member.user.id, api_tasks=True, scheduled=True, work_tasks=True
+    )
+    # The check locks the task row: let go of it before the request.
+    await ctx.session.commit()
+    if origin is None:
+        return {"error": "confirmation_unavailable", "message": confirm.UNAVAILABLE}
+    return await send(ctx, p, prefix=SYSTEM_APPROVAL_PREFIX)
 
 
 async def _preapproved_spent(ctx: Context) -> bool:
@@ -930,6 +969,8 @@ async def call(ctx: Context, args: Call) -> dict[str, Any]:
     if prepared.op["risk"] in CONFIRMED_RISKS and not ctx.writes_preapproved:
         from coreman.core.systems_catalog import confirm
 
+        if system_approves(prepared.system, prepared.op):
+            return await _submit(ctx, prepared)
         return await confirm.propose(ctx, prepared, args)
     if prepared.op["risk"] in CONFIRMED_RISKS and await _preapproved_spent(ctx):
         await record(ctx, prepared.system, prepared.operation_id, prepared.op, "denied")
