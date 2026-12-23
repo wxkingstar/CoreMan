@@ -79,7 +79,7 @@ from coreman.core.logging import get_logger
 from coreman.core.relay import accounts
 from coreman.core.relay.capacity import UNMETERED, of_account
 from coreman.core.relay.labels import load_nodes
-from coreman.core.relay.models import default_model, effective_models, load_catalog
+from coreman.core.relay.models import effective_models, load_catalog, relay_default_model
 from coreman.core.work_tasks.runtime_switch import _restore_model
 
 log = get_logger(__name__)
@@ -754,7 +754,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
             result.model_to = restored or (
                 seat.bot.model
                 if seat.bot.model in models
-                else default_model(result.to_relay.model_provider, catalog)
+                else relay_default_model(result.to_relay, catalog)
             )
         out.rows.append(result)
     for row_ in out.rows:

@@ -81,9 +81,10 @@ x-agent:
 ## 5. 权限 `x-permission`
 
 - 字符串：调用所需的权限码。字符串数组：需要同时具备的全部权限码。`none`：只要登录即可。
+- 多个权限码具备任意一个即可调用时，另加 `x-permission-any`：权限码数组，持有其中一个就能调用；此时 `x-permission` 写其中一个权限码（单个字符串，不能是数组或 `none`）。例如 `x-permission: stock:doc:read` 加 `x-permission-any: [stock:doc:read, stock:report:read]`。数组为空、含非字符串或 `none`、不包含 `x-permission` 的码时，整个声明被忽略，只按 `x-permission` 判断。服务端必须确实接受列出的每一个权限码。
 - 权限码必须与第 6 节权限查询接口返回的权限码处于同一命名空间。
 - 匹配规则：持有 `*` 匹配全部；持有以 `:*` 结尾的码（如 `stock:doc:*`）匹配所有以 `stock:doc:` 开头的码；其余精确匹配。
-- 条件权限（例如某个参数取某值时需要额外权限）和字段级脱敏，写进 `description`，并在 `x-agent.extra_permissions` 中列出。展示过滤只看 `x-permission`。
+- 条件权限（例如某个参数取某值时需要额外权限）和字段级脱敏，写进 `description`，并在 `x-agent.extra_permissions` 中列出。展示过滤只看 `x-permission` 和 `x-permission-any`。
 - 系统应有测试保证 `x-permission` 与代码实际检查的权限一致，避免描述与实现脱节。
 
 ## 6. 根级扩展 `x-agent`

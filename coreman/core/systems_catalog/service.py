@@ -336,3 +336,6 @@ class Held:
 
     def allows(self, required: list[str]) -> bool:
         return all(self.covers(code) for code in required)
+
+    def allows_any(self, codes: list[str]) -> bool:
+        return any(self.covers(code) for code in codes)
