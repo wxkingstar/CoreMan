@@ -415,6 +415,9 @@ class _Watch:
             cache_read_tokens=self.usage.cache_read_tokens if self.usage.seen else None,
             cache_creation_tokens=self.usage.cache_creation_tokens if self.usage.seen else None,
             response_at=now,
+            # 后台续出的回合不是本人发来的私聊，不算触达；不出声的一轮会话号还是占位的
+            # （`work:<任务编号>`），记下来之后他的私聊通知都会发到一个不存在的会话。
+            reach=False,
         )
         await chat_logs.insert_turn(session, entry)
         self.delivered, self.usage = [], _Usage()
