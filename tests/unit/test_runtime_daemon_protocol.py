@@ -285,3 +285,23 @@ async def test_polls_are_short_while_a_switch_is_waiting(node):
         fcntl.flock(handle, fcntl.LOCK_EX)
         await node.poll_once()
     assert waits == [module.POLL_WAIT_SECONDS, module.SWITCH_POLL_WAIT_SECONDS]
+
+
+async def test_daemon_brings_back_a_missing_switch_waiter(node, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(
+        module.install_service, "spawn_waiter", lambda *args: spawned.append(args[1])
+    )
+    release = node.data_dir / "release-new"
+    release.mkdir()
+    node.ensure_switch_waiter()
+    assert not spawned  # nothing was asked for
+    (node.data_dir / "prepared.json").write_text(json.dumps({"release": str(release)}))
+    (node.data_dir / "switch.json").write_text("{}")
+    with (node.data_dir / "switch.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        node.ensure_switch_waiter()
+        assert not spawned  # one is waiting
+    node.ensure_switch_waiter()
+    assert spawned == [release]
+    assert node.heartbeat_body()["release_switch"]["outcome"] == "waiting"

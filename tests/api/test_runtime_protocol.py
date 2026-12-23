@@ -5,7 +5,7 @@ import base64
 import json
 import time
 import uuid
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -608,3 +608,34 @@ async def test_heartbeat_probes_opencode_with_a_model_of_its_plan(client, db_ses
     )
     assert relay_default_model(relay, await load_catalog(db_session)) == plan_model
     assert await beat([go_default, plan_model]) == go_default
+
+
+async def test_failed_release_switch_alerts_once_until_it_is_dealt_with(client, db_session):
+    from coreman.core.db.models import AlertState
+    from coreman.core.observability import alerts
+
+    _, body, headers = await enrollment(client, db_session)
+    beat = {"claude": {}, "codex": {}, "version": "test", "service_status": "foreground"}
+    key = alerts.release_switch_key(uuid.UUID(body["node_id"]))
+
+    async def report(value):
+        response = await client.post(
+            "/api/runtime/heartbeat", headers=headers, json={**beat, "release_switch": value}
+        )
+        assert response.status_code == 200, response.text
+        db_session.expire_all()
+        row = await db_session.get(AlertState, key)
+        return row and (row.firing, row.generation)
+
+    assert await report(None) is None
+    assert await report({"outcome": "switched"}) is None
+    assert await report({"outcome": 1}) is None  # garbage never rejects a heartbeat
+    failed = {"outcome": "failed", "detail": "x" * 999}
+    assert await report(failed) == (True, 1)
+    assert await report(failed) == (True, 1)
+    # The scheduler's sweep of unknown alerts leaves it alone.
+    await alerts.tick(db_session, datetime.now(UTC))
+    await db_session.commit()
+    assert await report(failed) == (True, 1)
+    assert await report({"outcome": "waiting"}) == (False, 1)
+    assert await report({"outcome": "expired", "detail": "3 天"}) == (True, 2)

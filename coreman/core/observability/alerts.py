@@ -42,6 +42,7 @@ RELAY_HOLDOFF_MINUTES = 10
 _RECOVERED_TEXT = {
     "alert_queue_blocked": "alert_queue_blocked_recovered",
     "alert_queue_held": "alert_queue_held_recovered",
+    "alert_release_switch": "alert_release_switch_recovered",
 }
 
 
@@ -148,6 +149,29 @@ async def observe(
         return True
     await session.flush()
     return False
+
+
+def release_switch_key(node_id: uuid.UUID) -> str:
+    return f"release_switch:{node_id}"
+
+
+async def observe_release_switch(
+    session: AsyncSession, node: RuntimeNode, outcome: str, detail: str, now: datetime
+) -> None:
+    """节点的版本切换失败或到期：心跳里上报，持续到重新安排或升级成功为止，只通知一次。"""
+    key = release_switch_key(node.id)
+    active = outcome in {"failed", "expired"} and node.visibility != "private"
+    row = await session.get(AlertState, key)
+    if active == bool(row and row.active):
+        return
+    await observe(
+        session,
+        key,
+        active,
+        "alert_release_switch",
+        now,
+        params={"runtime": node.name, "reason": " ".join(detail.split()) or outcome},
+    )
 
 
 @dataclass
@@ -386,6 +410,11 @@ async def tick(session: AsyncSession, now: datetime) -> None:
             now,
             delay=0 if state in {"kicked", "auth_failed"} else 300,
         )
+    # 版本切换的告警由节点心跳维护（见 observe_release_switch），这里只清已停用的节点。
+    seen |= {
+        release_switch_key(node_id)
+        for node_id in await session.scalars(select(RuntimeNode.id).where(RuntimeNode.is_active))
+    }
     # 删除/停用实例后清除旧告警，避免永久悬挂。
     for row in await session.scalars(
         select(AlertState).where(AlertState.active, AlertState.key.not_in(seen))

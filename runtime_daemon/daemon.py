@@ -35,6 +35,7 @@ from runtime_daemon import (
     __version__,
     assistant_skill_run,
     files,
+    install_service,
     live,
     scratch,
     worktree,
@@ -54,13 +55,17 @@ from runtime_daemon.assistant_turns import AssistantTurns
 from runtime_daemon.devpreview import DevPreview, write_private
 from runtime_daemon.direct_transfer import DirectTransfer
 from runtime_daemon.lifecycle import (
+    EXIT_SWITCH,
     SWITCH_LOCK,
     FatalConfigError,
     choose_socket_dir,
     ensure_private_dir,
     fatal_exit_status,
     lock_held,
+    pending_path,
+    read_prepared,
     record_fatal,
+    switch_report,
     write_manage_command,
 )
 from runtime_daemon.live import LiveTable
@@ -151,7 +156,7 @@ CONTROL_DB_OUTAGE_SECONDS = 120.0
 DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
 # 有新版本等着切换时的长轮询时长：短一些，好在两次领取之间尽快看出空闲。
-SWITCH_POLL_WAIT_SECONDS = 1.0
+SWITCH_POLL_WAIT_SECONDS = 5.0
 LEGACY_POLL_INTERVAL = 0.5
 HEARTBEAT_SECONDS = 10.0
 STATE_WRITE_SECONDS = 10.0
@@ -2323,15 +2328,34 @@ class Daemon:
         self.state_online, self.state_written = online, clock
 
     def switch_requested(self) -> bool:
-        """安装器正等着切换到准备好的版本（coreman-runtime --activate 持有这把锁）。"""
+        """后台进程正等着切换到准备好的版本（见 install_service.wait_to_switch）。"""
         return lock_held(self.data_dir / SWITCH_LOCK)
+
+    def ensure_switch_waiter(self) -> None:
+        """安排过切换、等它的后台进程却不在了（机器重启过，或它意外退出）：补起一个。"""
+        if not pending_path(self.data_dir).exists() or self.switch_requested():
+            return
+        release = read_prepared(self.data_dir)
+        if release is None:
+            return
+        try:
+            install_service.spawn_waiter(
+                self.config_path, release, install_service.manager_of(self.config)
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("Release switch waiter not started: %s", type(exc).__name__)
 
     async def leave_for_switch(self) -> bool:
         """有人等着切换版本且手上没有任何工作时返回 True，随后主循环退出。
 
         只在两次领取之间调用：此时没有未返回的长轮询，不会有刚领到的调用被丢下。
         """
-        if not self.switch_requested():
+        if (
+            not self.switch_requested()
+            or any(not task.done() for task in self.tasks.values())
+            # 正在准备另一个版本：等它做完，免得停下来之后还要等。
+            or lock_held(self.data_dir / "install.lock")
+        ):
             return False
         # 刚结束的一轮可能留下了后台阶段的会话，重新读一次再判断。
         await self.refresh_live(force=True)
@@ -2367,6 +2391,8 @@ class Daemon:
             "proxy": self.proxy_state(),
             "root_edit_supported": True,
             "root_change_result": self.config.get("root_change_result"),
+            # 上一次安排的版本切换：在等、已切换、失败或到期；平台据此通知管理员。
+            "release_switch": switch_report(self.data_dir),
             # 同一台机器上的节点靠这两项区分系统用户（个人助理的助理池准入用）。
             "machine": self.machine,
             "uid": os.getuid(),
@@ -2679,6 +2705,7 @@ class Daemon:
             if self.dev_preview is not None:
                 self.dev_preview.start()
             next_discovery = time.monotonic() + 60
+            next_waiter_check = time.monotonic()
             self.control_ok_at = time.monotonic()
             self.control_deadline = self.control_ok_at + CONTROL_LEASE_SECONDS
             lease_watch = asyncio.create_task(self.watch_control_lease())
@@ -2688,6 +2715,9 @@ class Daemon:
                 while not self.stopping.is_set():
                     if await self.leave_for_switch():
                         break
+                    if time.monotonic() >= next_waiter_check:
+                        await asyncio.to_thread(self.ensure_switch_waiter)
+                        next_waiter_check = time.monotonic() + 60
                     if time.monotonic() >= next_discovery:
                         # Run probes separately so cancellation remains responsive.
                         if not hasattr(self, "discovery_task") or self.discovery_task.done():
@@ -2761,6 +2791,8 @@ def main() -> None:
     except Exception:
         LOG.exception("Runtime stopped unexpectedly")
         raise SystemExit(1) from None
+    if daemon.leaving:
+        raise SystemExit(EXIT_SWITCH)
 
 
 if __name__ == "__main__":
