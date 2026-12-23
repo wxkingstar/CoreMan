@@ -18,6 +18,9 @@
 平台上整个功能不工作。
 
 只在平台要求时工作（对话请求带 `state_mirror`）：平台没开时这里不起线程、不碰磁盘。
+
+平台配了对象存储时（`state_mirror` 里再带 `store`）镜像不放工作目录：目录换成守护进程自己的
+（各函数的 root 参数），做完再传上去，换到别的实例后开轮前取回，见 session_state.py。
 """
 
 from __future__ import annotations
@@ -38,6 +41,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
+from . import session_state
 from .agent import (
     CODEX_ROLLOUT,
     OPENCODE_SESSION,
@@ -502,12 +506,14 @@ def drop_own_mark(folder: int, relay_id: str) -> None:
         unlink_quietly(folder, OPEN_MARK)
 
 
-def mark_open(agent, working_dir: str, sid: str) -> bool:
+def mark_open(agent, working_dir: str, sid: str, root: Path | None = None) -> bool:
     """记下这个会话有一轮开始了。镜像目录用不了时返回 False，这一轮就不镜像。"""
     if not SUPPORTED or agent.provider not in PROVIDERS or not SESSION_ID.fullmatch(sid):
         return False
     try:
-        folder = open_session(agent.workspace(working_dir), agent.provider, sid, create=True)
+        folder = open_session(
+            root or agent.workspace(working_dir), agent.provider, sid, create=True
+        )
         try:
             replace_file(folder, OPEN_MARK, agent.relay_id.encode())
         finally:
@@ -691,10 +697,11 @@ def mirror(
     *,
     max_bytes: int = MAX_BYTES,
     seconds: float = MIRROR_SECONDS,
+    root: Path | None = None,
 ) -> str:
-    """把会话的原生文件镜像到工作目录。返回 mirrored / absent（本机没有这个会话，或镜像目录
-    用不了）/ oversized / incomplete（源文件在拷贝途中变了、镜像目录里有东西被换掉：这一轮没镜像完，
-    turn.open 留着，下一轮接着补）。
+    """把会话的原生文件镜像到工作目录（给了 root 就是那个目录）。返回 mirrored / absent（本机没有
+    这个会话，或镜像目录用不了）/ oversized / incomplete（源文件在拷贝途中变了、镜像目录里有东西被
+    换掉：这一轮没镜像完，turn.open 留着，下一轮接着补）。
 
     超时抛 Expired：清单不更新、turn.open 留着，别的实例据此知道镜像不是最新的。除此之外不抛异常。
     """
@@ -702,7 +709,7 @@ def mirror(
         return "absent"
     deadline = time.monotonic() + seconds
     try:
-        workspace = agent.workspace(working_dir)
+        workspace = root or agent.workspace(working_dir)
         found = agent.session_files(working_dir, sid, with_worktree=True, export=False)
     except (OSError, OperationError):
         return "absent"
@@ -1370,6 +1377,8 @@ def restore(
     has_fallback: bool = False,
     wait: float = RESTORE_WAIT,
     max_bytes: int = MAX_BYTES,
+    root: Path | None = None,
+    behind: bool = False,
 ) -> str:
     """开轮前：本机没有这个会话的原生文件、或比镜像短时，从镜像恢复。
     返回 none / restored / stale / diverged。
@@ -1383,7 +1392,8 @@ def restore(
     本机已知属于别的会话的 thread / OpenCode 会话不碰；本机的对话记录只会被接长，不会被换成另一份；
     超过总量、个数上限或像稀疏文件的不恢复。先核对全部再动手，绑定最后装：中途失败时会话没有绑上
     半份状态（驱动退回文本续接）；Codex 恢复断在绑定之前的，下次据驱动会话目录里的记录补上绑定。
-    任何问题都返回 none，不抛异常。max_bytes 同镜像的大小上限。
+    任何问题都返回 none，不抛异常。max_bytes 同镜像的大小上限。root 同 mirror；behind 表示已知
+    镜像缺了最近一轮，与一直没消失的 turn.open 同样处理。
 
     - diverged：本机有这个会话的对话记录，镜像是别的实例写的，却不是本机那份的接续（本机最后
       一轮没镜像成、别的实例又续了几轮）。什么都不写，由调用方决定用续接文本开新会话。
@@ -1391,11 +1401,11 @@ def restore(
     if not SUPPORTED or agent.provider not in PROVIDERS or not SESSION_ID.fullmatch(sid):
         return "none"
     try:
-        folder = open_session(agent.workspace(working_dir), agent.provider, sid)
+        folder = open_session(root or agent.workspace(working_dir), agent.provider, sid)
     except (OSError, OperationError):
         return "none"
     try:
-        return restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
+        return restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes, behind)
     except (OSError, OperationError, *JSON_ERRORS) as exc:
         LOG.warning(
             "state mirror restore refused: provider=%s session=%s %s: %s",
@@ -1435,7 +1445,9 @@ def mark_info(folder: int) -> tuple[str | None, float]:
         os.close(fd)
 
 
-def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes) -> str:
+def restore_from(
+    agent, working_dir, sid, folder, has_fallback, wait, max_bytes, incomplete=False
+) -> str:
     mark, stamp = mark_info(folder)
     if mark == agent.relay_id:
         return "none"
@@ -1588,7 +1600,7 @@ def restore_from(agent, working_dir, sid, folder, has_fallback, wait, max_bytes)
             raise Refused("这个 thread 在本机已有记录，却没有绑定")
     if not plan or not behind:
         return "none"
-    if mark is not None and has_fallback and empty:
+    if (mark is not None or incomplete) and has_fallback and empty:
         return "stale"
     if agent.provider == "opencode" and local is None:
         # 本机还没绑这个会话：OpenCode 的数据库里已有同 ID 的会话（没有哪个 relay 会话绑着它，
@@ -1856,7 +1868,7 @@ def open_transfer_file(workspace: Path, rel: str):
 # ---- 查询与清理 ----
 
 
-def status(agent, working_dir: str, sids: list[str]) -> dict:
+def status(agent, working_dir: str, sids: list[str], root: Path | None = None) -> dict:
     """这些会话的镜像情况。会话列表不像样（不是列表、超过 500 个、有不是 uuid 的）时两项都为空。
 
     available：这个目录里有完整的镜像（有清单、没有未落好的一轮），并且在这里恢复会被接受或用不着
@@ -1879,7 +1891,7 @@ def status(agent, working_dir: str, sids: list[str]) -> dict:
     ):
         return result
     try:
-        workspace = agent.workspace(working_dir)
+        workspace = root or agent.workspace(working_dir)
     except (OSError, OperationError):
         return result
     # 别的会话的绑定每次查询只扫一遍；扫不了时恢复也会拒绝，一个都不报。
@@ -2064,6 +2076,8 @@ class Turn:
     ttl_hours: int = DEFAULT_TTL_HOURS
     # 开轮前的准备（恢复、写 turn.open）做成了：只有这样的一轮结束后才镜像，也才告诉平台。
     marked: bool = False
+    # 平台带来的存储参数（见 session_state.Spec）；None 表示照旧镜像在工作目录里。
+    store: session_state.Spec | None = None
     # 已记进 marked_inflight（见 MirrorQueue）：写 turn.open 之前先记上，写不成再撤掉。
     counted: bool = False
 
@@ -2083,8 +2097,13 @@ class MirrorQueue:
         agents: dict,
         max_bytes: object = None,
         enabled: Callable[[str], bool] = lambda provider: True,
+        data_dir: Path | None = None,
     ) -> None:
         self.agents = agents
+        # 会话状态存对象存储时，本机那份放在这下面（见 session_state）。
+        self.data_dir = data_dir
+        # 各会话已结束的轮里最大的轮次：几轮并着跑时，最后排镜像的不一定是最晚开的那轮。
+        self.finished: dict[tuple[str, str, str], int] = {}
         # 这个后端上本节点参与镜像吗（守护进程按配置、平台与实例类型判断，与能力位同一个判断）。
         self.enabled = enabled
         valid = isinstance(max_bytes, int) and not isinstance(max_bytes, bool) and max_bytes > 0
@@ -2125,6 +2144,8 @@ class MirrorQueue:
         ttl = spec.get("ttl_hours")
         valid = isinstance(ttl, int) and not isinstance(ttl, bool) and 1 <= ttl <= 720
         turn = Turn(provider, working_dir, session_id, ttl if valid else DEFAULT_TTL_HOURS)
+        if self.data_dir is not None:
+            turn.store = session_state.parse(spec.get("store"))
         with self.lock:
             self.active[working_dir] = self.active.get(working_dir, 0) + 1
         return turn
@@ -2133,14 +2154,9 @@ class MirrorQueue:
         """开轮前（在线程里调）：先从镜像恢复，再记下这一轮开始了。出错只记日志，这一轮不镜像。"""
         agent = self.agents[turn.provider]
         try:
+            root = self.root(turn)
             if restore_first:
-                outcome = restore(
-                    agent,
-                    turn.working_dir,
-                    turn.session_id,
-                    has_fallback=has_fallback,
-                    max_bytes=self.max_bytes,
-                )
+                outcome = self.bring_back(agent, turn, root, has_fallback)
                 if outcome == "diverged":
                     # 本机那份与别的实例续过的镜像对不上：有续接文本时与「镜像过期」同一条路，
                     # 本机那份改名留底，驱动续不上原会话，用续接文本开新会话；没有就续本机那份。
@@ -2164,7 +2180,7 @@ class MirrorQueue:
             with self.lock:
                 turn.counted = True
                 self.marked_inflight[turn.key] = self.marked_inflight.get(turn.key, 0) + 1
-            turn.marked = mark_open(agent, turn.working_dir, turn.session_id)
+            turn.marked = mark_open(agent, turn.working_dir, turn.session_id, root)
         except Exception as exc:  # noqa: BLE001 镜像出任何问题都不能拦住这一轮
             LOG.warning(
                 "state mirror unavailable: provider=%s session=%s %s",
@@ -2176,6 +2192,32 @@ class MirrorQueue:
             if turn.counted and not turn.marked:
                 with self.lock:
                     self.uncount(turn)
+
+    def root(self, turn: Turn) -> Path | None:
+        """镜像放在哪个目录下；None 表示工作目录。"""
+        if turn.store is None or self.data_dir is None:
+            return None
+        workspace = self.agents[turn.provider].workspace(turn.working_dir)
+        return session_state.directory(self.data_dir, workspace, create=True)
+
+    def bring_back(self, agent, turn: Turn, root: Path | None, has_fallback: bool) -> str:
+        """开轮前恢复；存对象存储时，本机那份不是最新的先取回来。"""
+        options = {"has_fallback": has_fallback, "max_bytes": self.max_bytes}
+        store = turn.store
+        if store is None or root is None or not store.generation:
+            # 没存过（刚从工作目录里的镜像换成存对象存储也是）：看工作目录里有没有。
+            return restore(agent, turn.working_dir, turn.session_id, **options)
+        if not session_state.pull(agent, root, turn.session_id, store, self.max_bytes):
+            # 取不到，本机原有的那份又比存着的旧：不能悄悄接着旧的续。
+            return "diverged"
+        return restore(
+            agent,
+            turn.working_dir,
+            turn.session_id,
+            root=root,
+            behind=not store.latest,
+            **options,
+        )
 
     def uncount(self, turn: Turn) -> None:
         """（持有 lock 时调）这一轮不再算写了标记的进行中轮次。"""
@@ -2208,6 +2250,8 @@ class MirrorQueue:
             self.uncount(turn)
             if turn.marked:
                 self.dirty.add(key)
+                if turn.store is not None:
+                    self.finished[key] = max(self.finished.get(key, 0), turn.store.turn)
             if key in self.dirty and key not in self.queued and key not in self.marked_inflight:
                 self.queued.add(key)
                 # 这份镜像自己占一份，直到做完或被跳过。
@@ -2256,7 +2300,9 @@ class MirrorQueue:
 
     def remark(self, turn: Turn) -> None:
         try:
-            mark_open(self.agents[turn.provider], turn.working_dir, turn.session_id)
+            mark_open(
+                self.agents[turn.provider], turn.working_dir, turn.session_id, self.root(turn)
+            )
         except Exception as exc:  # noqa: BLE001 补写失败只记日志，标记的过期时限兜底
             LOG.warning(
                 "state mirror mark failed: provider=%s session=%s %s",
@@ -2268,7 +2314,14 @@ class MirrorQueue:
     def mirror_one(self, turn: Turn) -> None:
         agent = self.agents[turn.provider]
         started = time.monotonic()
-        outcome = mirror(agent, turn.working_dir, turn.session_id, max_bytes=self.max_bytes)
+        root = self.root(turn)
+        with self.lock:
+            covered = self.finished.pop(turn.key, 0)
+        outcome = mirror(
+            agent, turn.working_dir, turn.session_id, max_bytes=self.max_bytes, root=root
+        )
+        if outcome == "mirrored" and turn.store is not None and root is not None:
+            session_state.push(agent, root, turn.session_id, turn.store, covered, turn.ttl_hours)
         if outcome == "oversized":
             self.oversized.add((turn.provider, turn.session_id))
         # 每次镜像记一行结果与耗时：上线前核对大会话的镜像开销就看它。
@@ -2284,6 +2337,8 @@ class MirrorQueue:
         if last is None or time.monotonic() - last >= PRUNE_EVERY:
             self.pruned[turn.working_dir] = time.monotonic()
             prune(agent.workspace(turn.working_dir), turn.ttl_hours)
+            if root is not None:
+                prune(root, turn.ttl_hours)
 
     def wait_idle(self, working_dir: str, timeout: float) -> bool:
         """等这个工作目录里已经开轮的镜像都做完；超时返回 False。"""

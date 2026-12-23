@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import workspace_files
 from coreman.core.api_tasks import groups as api_groups
 from coreman.core.api_tasks.service import SILENT_KEY, parse_client_session_key
 from coreman.core.assistants import platform_turns
@@ -1186,6 +1187,7 @@ class OpenStage(ChatStageBase):
             memory_dir=await memory.prompt_dir(session, relay, backend, bot.working_dir),
             dev_preview=await dev_preview.rule(session, relay, backend) if bot.dev_mode else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
+            file_storage=await workspace_files.offered(session, bot, relay, backend),
         )
         turn_context = build_turn_context(
             tag=tag,
@@ -1224,7 +1226,15 @@ class OpenStage(ChatStageBase):
         mirror = (
             None
             if skip_mirror
-            else await state_mirror.request_field(session, ctx.settings_store, bot, relay, backend)
+            else await state_mirror.request_field(
+                session,
+                ctx.settings_store,
+                bot,
+                relay,
+                backend,
+                info.relay_session_id,
+                ctx.session_store_ready,
+            )
         )
         request = ChatRequest(
             model=intake.model,
@@ -1583,6 +1593,7 @@ class OpenStage(ChatStageBase):
         memory_dir: str = "",
         dev_preview: str = "",
         background_tasks: bool = False,
+        file_storage: bool = False,
     ) -> str:
         """本轮的 system prompt（稳定段）。续跑时也使用当前配置与系统授权；身份在本轮块里。"""
         from coreman.core.prompting.rich_cards import rich_cards_prompt
@@ -1601,6 +1612,7 @@ class OpenStage(ChatStageBase):
             memory_dir=memory_dir,
             dev_preview=dev_preview,
             background_tasks=background_tasks,
+            file_storage=file_storage,
         )
 
     async def _dispatch_note(

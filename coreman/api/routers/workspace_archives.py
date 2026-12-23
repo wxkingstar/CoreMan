@@ -22,6 +22,7 @@ from coreman.api.errors import ApiError, not_found
 from coreman.api.routers.bot_workspace import require_admin
 from coreman.api.routers.infra_relay import ReportTarget, target
 from coreman.core import workspace_archives as archives
+from coreman.core import workspace_files as files
 from coreman.core.db.models import Bot, RelayServer, StoredObject, User, WorkspaceArchive
 from coreman.core.knowledge.memory import working_dir
 from coreman.core.timeutils import utcnow
@@ -84,6 +85,20 @@ async def owned(
     return row[0], row[1]
 
 
+async def assigned(session: AsyncSession, relay: RelayServer, directory: str) -> Bot:
+    """目录唯一分配给本实例的那位标准员工。"""
+    bots = list(
+        await session.scalars(
+            select(Bot)
+            .where(Bot.relay_server_id == relay.id, Bot.working_dir == directory)
+            .limit(2)
+        )
+    )
+    if len(bots) != 1 or bots[0].kind != "standard":
+        raise ApiError(409, 409, "目录未唯一分配给本实例的员工")
+    return bots[0]
+
+
 def storage_error() -> ApiError:
     return ApiError(502, 502, "对象存储暂时不可用")
 
@@ -98,20 +113,12 @@ async def begin(
         path = archives.entry_path(body.path)
     except ValueError:
         raise ApiError(422, 422, "工作目录或条目路径无效") from None
-    bots = list(
-        await session.scalars(
-            select(Bot)
-            .where(Bot.relay_server_id == relay.id, Bot.working_dir == directory)
-            .limit(2)
-        )
-    )
-    if len(bots) != 1 or bots[0].kind != "standard":
-        raise ApiError(409, 409, "目录未唯一分配给本实例的员工")
+    bot = await assigned(session, relay, directory)
     try:
         archive = await archives.begin(
             session,
             request.app.state.settings,
-            bot_id=bots[0].id,
+            bot_id=bot.id,
             path=path,
             kind=body.kind,
             now=utcnow(),
@@ -160,6 +167,7 @@ async def complete(
             size=body.size,
             sha256=body.sha256,
             now=utcnow(),
+            keep=files.keep_of(archive, stored),
         )
     except archives.Rejected:
         try:
@@ -174,7 +182,7 @@ async def complete(
     return {
         "code": 0,
         "data": {
-            "url": archives.link(cfg, archive.id, stored.expires_at),
+            "url": files.link(cfg, archive, stored, utcnow()),
             "expires_at": stored.expires_at,
         },
     }

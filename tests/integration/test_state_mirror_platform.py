@@ -1,5 +1,6 @@
 """会话状态镜像在平台一侧：什么时候向节点要镜像，以及记下节点确认过的会话。"""
 
+import uuid
 from types import SimpleNamespace
 
 import pytest
@@ -7,14 +8,16 @@ import structlog.testing
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession
 
+from coreman.core import session_states
 from coreman.core.db.models import ChatSession, RelayServer, RuntimeNode, Setting
 from coreman.core.db.session import make_session_factory
 from coreman.core.runtime_nodes import state_mirror
 from coreman.core.settings_store import SettingsStore
+from coreman.runtime.worker.chat_handler import ChatTaskHandler
 from tests.fakes import fake_relay
 from tests.fakes.fake_relay import FakeRelay
 from tests.integration.test_chat_handler import chat_task, run
-from tests.integration.worker_helpers import seed_bot
+from tests.integration.worker_helpers import build_ctx, seed_bot
 
 
 async def turn_on(session: AsyncSession) -> None:
@@ -22,13 +25,18 @@ async def turn_on(session: AsyncSession) -> None:
     await session.commit()
 
 
-async def declare(session: AsyncSession, relay: RelayServer, backend: str = "claude") -> None:
+async def declare(
+    session: AsyncSession,
+    relay: RelayServer,
+    backend: str = "claude",
+    capability: str = state_mirror.RUNTIME_CAPABILITY,
+) -> None:
     """员工所在节点声明能镜像会话状态。"""
     node = await session.get(RuntimeNode, relay.runtime_node_id)
     assert node is not None
     node.capabilities = {
         **node.capabilities,
-        backend: {**node.capabilities[backend], state_mirror.RUNTIME_CAPABILITY: True},
+        backend: {**node.capabilities[backend], capability: True},
     }
     await session.commit()
 
@@ -89,12 +97,44 @@ async def test_personal_assistants_are_never_mirrored(
     assistant = SimpleNamespace(kind="assistant")
     employee = SimpleNamespace(kind="bot")
 
-    assert await state_mirror.request_field(db_session, store, employee, relay, "claude") == {  # type: ignore[arg-type]
-        "ttl_hours": 72
-    }
-    assert await state_mirror.request_field(db_session, store, assistant, relay, "claude") is None  # type: ignore[arg-type]
+    sid = uuid.uuid4()
+
+    async def field(bot: SimpleNamespace, backend: str) -> dict[str, object] | None:
+        return await state_mirror.request_field(db_session, store, bot, relay, backend, sid)  # type: ignore[arg-type]
+
+    assert await field(employee, "claude") == {"ttl_hours": 72}
+    assert await field(assistant, "claude") is None
     # 这个节点上别的后端没声明能力：也不要。
-    assert await state_mirror.request_field(db_session, store, employee, relay, "codex") is None  # type: ignore[arg-type]
+    assert await field(employee, "codex") is None
+
+
+async def test_state_goes_to_object_storage_when_it_is_configured_and_the_node_can(
+    db_engine: AsyncEngine, db_session: AsyncSession
+) -> None:
+    bot, relay, _ = await seed_bot(db_session)
+    await turn_on(db_session)
+    await declare(db_session, relay)
+    fake = FakeRelay("normal")
+
+    async def turn(text: str) -> None:
+        task = await chat_task(db_session, bot, text)
+        ctx = build_ctx(db_engine, task, relay_client_factory=lambda _r: fake.client())
+        ctx.session_store_ready = True
+        await ChatTaskHandler().run(ctx)
+        await ctx.chat_logs.drain(5)
+
+    # 节点还没升级：照旧镜像在工作目录里。
+    await turn("第一问")
+    assert "store" not in fake.requests[0]["state_mirror"]
+
+    await declare(db_session, relay, capability=session_states.RUNTIME_CAPABILITY)
+    await turn("第二问")
+    await turn("第三问")
+
+    second, third = (item["state_mirror"]["store"] for item in fake.requests[1:])
+    assert second["turn"] == 1 and second["latest"] is True and second["generation"] == 0
+    # 上一轮节点没有存上来：告诉它平台那份不是最新的。
+    assert third == {**second, "turn": 2, "latest": False}
 
 
 def test_platform_keeps_the_capability_from_heartbeats() -> None:
