@@ -333,6 +333,34 @@ async def test_proxy_limits_default_bounded_kept_when_omitted_and_audited(
     assert audit is not None and audit.diff["batch_write_max"] == [1000, 50000]
 
 
+async def test_own_approval_is_off_by_default_kept_when_omitted_and_audited(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    await login_as(client, db_session, role="ai_committee")
+    created = await client.post("/api/admin/systems", json={"key": "shop", "name": "Shop"})
+    data = created.json()["data"]
+    assert data["own_approval"] is False
+    path = "/api/admin/systems/shop"
+    r = await client.put(
+        path,
+        json={"name": "Shop", "own_approval": True},
+        headers={"If-Match": str(data["version"])},
+    )
+    assert r.status_code == 200 and r.json()["data"]["own_approval"] is True
+    r = await client.put(
+        path, json={"name": "Shop 2"}, headers={"If-Match": str(r.json()["data"]["version"])}
+    )
+    assert r.status_code == 200 and r.json()["data"]["own_approval"] is True
+    audits = list(
+        await db_session.scalars(
+            select(AuditLog)
+            .where(AuditLog.action == "system.update", AuditLog.target_id == "shop")
+            .order_by(AuditLog.id)
+        )
+    )
+    assert audits[0].diff is not None and audits[0].diff["own_approval"] == [False, True]
+
+
 async def test_system_grants_if_match_is_checked_against_the_locked_version(
     client: httpx.AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
 ) -> None:

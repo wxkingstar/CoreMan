@@ -67,6 +67,7 @@ OPTIONS = {
     "batch_destructive_max": "batch_destructive_max",
     "proxy_calls": "proxy_calls_per_turn",
     "batch_interval_ms": "batch_interval_ms",
+    "own_approval": "own_approval",
 }
 
 
@@ -114,6 +115,13 @@ def system_options(p: argparse.ArgumentParser, *, create: bool) -> None:
     p.add_argument("--proxy-calls", type=int, help="单轮代理调用次数上限，1～20000，默认 3000")
     p.add_argument(
         "--batch-interval-ms", type=int, help="批量执行时每项发出前的间隔（毫秒），0～60000"
+    )
+    p.add_argument(
+        "--own-approval",
+        type=on_off,
+        metavar="on|off",
+        help="系统自带审批：契约声明 approval: system 的 write 操作由系统自己审批，"
+        "不再发确认卡；默认 off",
     )
 
 
@@ -252,6 +260,7 @@ async def show(c: AdminClient, args: argparse.Namespace) -> int:
             ("批量上限 write / destructive", proxy_batch_text),
             ("单轮代理调用上限", "proxy_calls_per_turn"),
             ("批量间隔（毫秒）", "batch_interval_ms"),
+            ("系统自带审批", "own_approval"),
             ("开放给", lambda _: "全部员工" if ids is None else None),
             ("描述", "description"),
         ],

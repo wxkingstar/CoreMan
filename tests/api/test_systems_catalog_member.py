@@ -699,3 +699,30 @@ async def test_staged_write_is_a_task_for_clients_that_support_tasks(
     async with agent(app, theirs) as client:
         hidden = (await modern(client, "tasks/get", {"taskId": task_id})).json()
         assert hidden["error"]["code"] == -32602
+
+
+async def test_a_write_the_system_approves_itself_needs_no_card(
+    app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    fake.spec["paths"]["/api/stock/documents"]["post"]["x-agent"] = {  # type: ignore[index]
+        "approval": "system"
+    }
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        202, json={"code": 0, "data": {"changeNo": "C1"}}
+    )
+    _, _, _, access = await setup(db_session)
+    system = await db_session.get(BusinessSystem, "stock")
+    assert system is not None
+    system.own_approval = True
+    await db_session.commit()
+    write = {
+        "system": "stock",
+        "operation_id": "createDraft",
+        "body": {"sku": "SKU-9", "quantity": 3},
+    }
+    async with agent(app, access) as client:
+        sent = await call(client, "systems_call", write)
+    assert sent["status"] == 202 and "还没有执行" in sent["message"]
+    assert not await db_session.scalar(select(OutboxItem.id))
+    row = await db_session.scalar(select(SystemCall).order_by(SystemCall.id.desc()))
+    assert row is not None and row.outcome == "system_approval_ok"
