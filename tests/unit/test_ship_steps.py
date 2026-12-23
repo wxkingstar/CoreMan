@@ -295,7 +295,10 @@ async def test_accepted_dispatch_without_a_run_id_is_found_by_actor():
     memo: dict[str, Any] = {}
     for _ in range(3):
         result = await ship_steps.dispatch(steps.person, RELEASE, memo, T0, sha=MERGED)
-    assert isinstance(result, Later) and memo["run"] == 42 and len(steps.github.runs) == 1
+        if "tried" in memo and len(steps.github.runs) == 1:
+            steps.github.start("promote.yml", actor="alice-gh")  # 别人紧接着也发了一次
+    assert isinstance(result, Later) and memo["run"] == 42
+    assert len(steps.github.sent("/dispatches")) == 1
 
 
 async def test_his_earlier_runs_are_not_taken_for_this_release():

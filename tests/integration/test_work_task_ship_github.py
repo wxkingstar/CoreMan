@@ -658,7 +658,8 @@ async def test_permission_added_to_the_old_token_is_noticed(
     assert (
         "补好权限，平台会自动再试" in (await db_session.scalar(select(CredentialRequest))).purpose
     )
-    await case.tick(120)
+    for _ in range(ship.TOKEN_ASKS_MAX + 1):  # 试多少次都不算他没填
+        await case.tick(120)
     said = question.waiting_on["human_text"]
     assert question.waiting_on["state"] == "token" and "等bob填 GitHub 令牌" in said
     case.github.readonly.clear()
@@ -756,7 +757,7 @@ async def _while_reading(db_engine: Any, case: Case, run: Any) -> None:
     """`run` 向 GitHub 读 PR 的那一刻，平台刚好合并完、写了库：读到的还是合并之前的样子。"""
 
     async def answer(request: httpx.Request) -> httpx.Response:
-        before = dict(case.github.pr)
+        before = {**case.github.pr, "mergeable": False, "mergeable_state": "dirty"}
         async with case.github.client as http:
             await ship.tick(
                 make_session_factory(db_engine), case.at, ISSUANCE, base_url=BASE, http=http
@@ -794,6 +795,8 @@ async def test_background_checks_do_not_undo_the_merge(
     await _while_reading(db_engine, case, run)
     assert _stages(case.row)[-2:] == ["merged", "release_approved"]
     assert case.row.delivery["merges"]["o/r"]["sha"] == MERGED
+    # 读到的「有冲突」是合并之前的：不照它叫人去解决。
+    assert "conflict_base" not in case.row.delivery
 
 
 async def _deliver(
