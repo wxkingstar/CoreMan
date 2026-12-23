@@ -29,7 +29,7 @@ EVENT_KEY = "assistant_message_range"
 TTL_SECONDS = 1800
 TITLE = "授权的消息范围"
 EXPIRED = "这张卡片已过期；要改的话再发一次「授权范围」。"
-FAILED = "没能发起重新授权，请稍后再试，或到「我的助理」页修改。"
+FAILED = "没能发起重新授权，请稍后再发一次「授权范围」，或到「我的助理」页修改。"
 INTRO = (
     "选择助理能读哪些会话。飞书只能按「单聊 / 群聊」细分：选了只群聊，单聊的消息飞书本身就不给"
     "助理读，反之亦然。选「不读消息」就不申请任何消息权限，助理读不了也发不了消息、平台不盯"
@@ -199,7 +199,9 @@ async def handle(
         await _update(session, bot, inbound, _text_card(EXPIRED))
         return "range_expired"
     try:
-        url = await message_range.change(session, ctx.cipher, bot, choice, send=False)
+        # 没发起成功就退回原样：不能只留下改了的范围，授权却还是旧的。
+        async with session.begin_nested():
+            url = await message_range.change(session, ctx.cipher, bot, choice, send=False)
     except PersonalError as exc:
         ctx.log.warning("assistant_message_range_failed", code=exc.code)
         await _update(session, bot, inbound, _text_card(FAILED))

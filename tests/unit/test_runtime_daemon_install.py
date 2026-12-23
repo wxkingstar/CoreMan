@@ -521,6 +521,48 @@ def test_failed_switch_rolls_back_and_is_reported(
     assert report["outcome"] == "failed" and "已回滚" in report["detail"]
 
 
+def test_a_daemon_started_again_at_once_is_still_replaced(upgradable, tmp_path, waiter, daemon):
+    """launchd does not pause before it restarts the daemon: daemon.lock never looks free."""
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    install_service.activate(upgradable["config"])
+    write_state(upgradable, online=False, idle_switch=True, leaving=True)
+    waiter[0].join(10)
+    assert [e[0] for e in upgradable["events"]] == ["stop", "write", "start"]
+    assert last_result(upgradable)["outcome"] == "switched"
+
+
+def test_a_daemon_back_at_work_is_waited_for_again(upgradable, tmp_path, waiter, daemon):
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    install_service.activate(upgradable["config"])
+    with lifecycle.install_lock(upgradable["data"]):  # another command is running
+        write_state(upgradable, online=False, idle_switch=True, leaving=True)
+        time.sleep(1.5)
+        write_state(upgradable, online=True, idle_switch=True, leaving=False)
+    time.sleep(1.5)
+    assert not upgradable["events"] and waiter[0].is_alive()
+    daemon.leave()
+    waiter[0].join(10)
+    assert last_result(upgradable)["outcome"] == "switched"
+
+
+def test_a_switch_that_cannot_begin_is_reported_and_not_repeated(
+    upgradable, tmp_path, waiter, daemon, monkeypatch
+):
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    install_service.activate(upgradable["config"])
+
+    def busy(*args, **kwargs):
+        raise InstallError("另一个安装、升级或卸载操作正在进行，请稍后重试")
+
+    monkeypatch.setattr(install_service, "install_lock", busy)
+    daemon.leave()
+    waiter[0].join(10)
+    assert not upgradable["events"]
+    # The daemon starts another waiting process for as long as the request is there.
+    assert not lifecycle.pending_path(upgradable["data"]).exists()
+    assert "另一个安装" in lifecycle.switch_report(upgradable["data"])["detail"]
+
+
 def test_a_switch_without_an_idle_moment_expires(
     upgradable, tmp_path, waiter, daemon, monkeypatch, capsys
 ):

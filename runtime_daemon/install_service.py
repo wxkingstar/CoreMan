@@ -586,12 +586,11 @@ def wait_to_switch(config_path: Path) -> int:
         try:
             while not switch_when_idle(config_path):
                 pass
-        except InstallError:
-            raise  # start_release has recorded it
         except Exception as exc:
-            # Do not leave the request behind: the daemon would start this process again.
-            pending_path(data_dir).unlink(missing_ok=True)
-            write_result(data_dir, "failed", describe(exc))
+            if pending_path(data_dir).exists():  # otherwise start_release has recorded it
+                # Do not leave the request behind: the daemon would start this process again.
+                pending_path(data_dir).unlink(missing_ok=True)
+                write_result(data_dir, "failed", describe(exc))
             raise
     return 0
 
@@ -621,8 +620,9 @@ def switch_when_idle(config_path: Path) -> bool:
             # restarted by the service manager.
             pending_path(data_dir).unlink(missing_ok=True)
             return True
-        if yields_when_idle(data_dir) and lock_held(data_dir / "daemon.lock"):
-            return False  # restarted while another command held the install lock
+        state = read_state(data_dir)
+        if state.get("idle_switch") and not state.get("leaving"):
+            return False  # back at work while another command held the install lock
         old_release, kind = installed_release(config_path)
         print(f"{local_time(time.time())} 正在切换到 {new_release.name}…", flush=True)
         start_release(config_path, kind, old_release, new_release, stop_first=True)
@@ -649,7 +649,8 @@ def wait_for_idle(config_path: Path) -> bool:
     while True:
         state = read_state(data_dir)
         if state.get("leaving") and float(state.get("updated_at") or 0) >= asked:
-            wait_for_unlock(data_dir / "daemon.lock", STOP_TIMEOUT_SECONDS)
+            # Do not wait for daemon.lock here: launchd starts the daemon again the moment it
+            # exits, so only stopping the service (see start_release) frees the lock.
             return True
         pending = read_record(pending_path(data_dir))
         if pending is None or time.time() >= float(pending.get("deadline") or 0):
@@ -747,7 +748,7 @@ def start_release(
     data_dir = config_path.parent
     began = time.monotonic()
     try:
-        if stop_first:  # the daemon is gone, its service manager may still hold the old entry
+        if stop_first:  # the daemon is leaving, its service manager would start it again
             stop_service(kind, config_path)
         switch_release(config_path, new_release, kind)
         started = time.time()

@@ -748,6 +748,8 @@ async def test_unattended_writes_go_out_as_one_approval_listing_every_item(
     # 合单的每一行都存了两种正文与小标题，改稿时整张单从它们重新拼出来。
     assert all(row.args_enc["rich"] and row.args_enc["heading"] for row in rows)
     assert all("<md>" not in row.args_enc["content"] for row in rows)
+    steps = sent_one["detail"]["sections"][0]["items"]
+    assert [step["title"] for step in steps] == ["私聊 → 李四"] * 2 and steps[1]["text"] == SECOND
     assert sent_one["abstract"].startswith("2 项 · ")
     assert [row.status for row in rows] == ["pending", "pending"]
     assert [row.args_enc["item"] for row in rows] == [1, 2]
@@ -779,6 +781,7 @@ async def test_a_single_unattended_write_is_an_ordinary_approval(
     # 只有一项时与当场提交的单完全相同：前缀加这一项的富文本，没有合单的说明与分界。
     assert sent_one["content"].startswith(richtext.PREFIX + '<font color="grey">回复 李四：')
     assert "这一轮的" not in sent_one["content"] and "#### 1/" not in sent_one["content"]
+    assert sent_one["detail"]["where"] == "私聊 → 李四"
     assert row.args_enc is not None and "rich" not in row.args_enc
 
 
@@ -1329,7 +1332,9 @@ async def test_revising_one_item_rebuilds_the_whole_rich_body_even_from_an_old_r
     # 这一版之前提交的行没有 rich 与 heading：另一项当作旧行，只有纯文本正文。
     for old in rows[1:]:
         assert old.args_enc is not None
-        old.args_enc = {k: v for k, v in old.args_enc.items() if k not in ("rich", "heading")}
+        old.args_enc = {
+            k: v for k, v in old.args_enc.items() if k not in ("rich", "heading", "detail")
+        }
     await db_session.commit()
     rows = await service.members(db_session, rows[0], lock=False)
     revised = {**reply(), "text": "改好的这一句。", "uuid": "u3"}
@@ -1348,6 +1353,8 @@ async def test_revising_one_item_rebuilds_the_whole_rich_body_even_from_an_old_r
     heads = [line for line in body.split("\n") if line.startswith("#### ") and "/" in line]
     assert heads == ["#### 1/2 私聊 → 李四", "#### 2/2 私聊 → 李四"]
     assert "### 改好的这一句。" in body
+    # 旧行没有结构化内容：整张单不带，不漏掉它。
+    assert fake.submitted[1]["detail"] is None
     # 旧行：纯文本正文逐行转义后排进去（竖线与标签仍在，里面的 ASCII 标点都已转义）。
     assert f"\n│ {SECOND}" in body and "\n\\- message\\_id：" in body
     reloaded = await db_session.get(AssistantApproval, rows[0].id)
