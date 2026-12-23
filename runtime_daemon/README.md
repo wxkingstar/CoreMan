@@ -73,7 +73,7 @@ Daemon 每次启动把随包 certifi 根证书、系统 CA 文件（OpenSSL 编�
 |---|---|---|
 | 0 | 正常停止（SIGTERM/SIGINT） | 不重启 |
 | 1 | 未预期异常，回溯写入 `runtime.log` | 10 秒后重启 |
-| 75 | 空闲，让位给准备好的新版本（见「提前准备、空闲时切换」） | 通常由切换进程启动新版本；切换进程意外退出时重启旧版本 |
+| 75 | 空闲，让位给准备好的新版本（见「提前准备、空闲时切换」） | 由切换进程停掉服务、启动新版本；切换进程意外退出时重启旧版本。launchd 不等间隔，会先把旧版本拉起来，随后被切换进程停掉 |
 | 78 | 重启无法解决的配置错误：安装链接无效/过期/已被使用（注册返回 4xx，408/429 除外）、私有 CA 不可用 | systemd `RestartPreventExitStatus=78` 与监督进程均停止重启 |
 
 launchd 没有按退出码阻止重启的机制，因此 launchd 下同类错误以 0 退出，plist 使用 `KeepAlive = {SuccessfulExit = false}`，只重启异常退出。无论哪种服务管理器，原因都会写进 `runtime.log` 和 `state.json`（`"fatal": true, "error": …`）。
