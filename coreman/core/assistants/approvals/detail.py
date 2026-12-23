@@ -354,7 +354,7 @@ def personal(
     else:
         where = "飞书" + ("" if template.channel == "other" else content.CHANNELS[facts[0].channel])
     if template.channel == "mail" and first.get("to"):
-        to = whole("发给 " + "、".join(first["to"]), 60)
+        to = whole("、".join(first["to"]), 60)
         if to:
             where = to
             fields.remove("to")
