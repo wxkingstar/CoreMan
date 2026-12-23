@@ -25,6 +25,52 @@ export interface WorkTaskReleasePlan {
   error?: string
   same?: boolean
   unrecorded?: boolean
+  /** 主干上看不出是哪个 PR 的提交；改动太多、没有列全。 */
+  others?: string[]
+  others_count?: number
+  incomplete?: boolean
+}
+
+/** 合并卡上的一个仓库：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
+export interface WorkTaskAskMerge {
+  pr_url: string
+  /** 轻量通道可以不给。 */
+  preview_url?: string
+  report_url?: string
+  report_commit?: string
+  title: string
+  head: string
+  /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
+  report_note?: string
+  /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
+  light?: boolean
+  lines?: number
+  files?: string[]
+  patch?: string
+  /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境；直接上线的列出一起上线的改动。 */
+  release?: { env: string; plan?: WorkTaskReleasePlan }
+  /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
+  into?: string
+  /** 发卡前已经合并了，只差发布。 */
+  merged?: boolean
+  /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */
+  more?: WorkTaskAskMerge[]
+}
+
+/** 发布卡上的一个仓库：发哪个仓库、哪个环境（和版本），测试报告。 */
+export interface WorkTaskAskRelease {
+  repo_url: string
+  owner: string
+  repo: string
+  env: string
+  tag?: string
+  report_url?: string
+  /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
+  plan?: WorkTaskReleasePlan
+  /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
+  workflow?: string
+  /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */
+  more?: WorkTaskAskRelease[]
 }
 
 export interface WorkTaskAsk {
@@ -39,40 +85,8 @@ export interface WorkTaskAsk {
   } | null
   /** 只能由人动手的事：为什么 AI 员工做不了。 */
   human_only?: string
-  /** 合并卡：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
-  merge?: {
-    pr_url: string
-    /** 轻量通道可以不给。 */
-    preview_url?: string
-    report_url?: string
-    report_commit?: string
-    title: string
-    head: string
-    /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
-    report_note?: string
-    /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
-    light?: boolean
-    lines?: number
-    files?: string[]
-    patch?: string
-    /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境。 */
-    release?: { env: string }
-    /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
-    into?: string
-  } | null
-  /** 发布卡：发哪个仓库、哪个环境（和版本），测试报告。 */
-  release?: {
-    repo_url: string
-    owner: string
-    repo: string
-    env: string
-    tag?: string
-    report_url?: string
-    /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
-    plan?: WorkTaskReleasePlan
-    /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
-    workflow?: string
-  } | null
+  merge?: WorkTaskAskMerge | null
+  release?: WorkTaskAskRelease | null
   options: WorkTaskOption[]; other: boolean; needs_text: string[]; mine: boolean
   /** 选了还要选交给谁的选项（转给别人、改派）。 */
   needs_assignee?: string[]

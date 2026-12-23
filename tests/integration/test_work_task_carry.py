@@ -422,6 +422,10 @@ def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
     return {"count": len(numbers), "prs": [{"number": n} for n in numbers], **more}
 
 
+def _others(*commits: str) -> dict[str, Any]:
+    return {"others": list(commits), "others_count": len(commits)}
+
+
 @pytest.mark.parametrize(
     ("before", "after", "same"),
     [
@@ -432,6 +436,10 @@ def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
         (_plan(1), _plan(1, 2), False),
         (_plan(1), {"error": "超时"}, False),
         (_plan(1), _plan(1, count=3), False),
+        # 看不出是哪个 PR 的提交也算；没列全的不能算没变多。
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234")), True),
+        (_plan(1), _plan(1, **_others("abc1234")), False),
+        (_plan(1), _plan(1, incomplete=True), False),
     ],
 )
 def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):

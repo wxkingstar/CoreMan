@@ -758,3 +758,20 @@ def test_plan_shows_rollbacks_and_same_version():
     assert cards.plan_text(unknown).endswith("列不出这次会一起上线哪些 PR：还没有发布记录</font>")
     many = ship.plan_of({"prs": [{"number": n, "title": "t"} for n in range(1, 40)]})
     assert "还有 9 个没列出" in cards.plan_text(many)
+
+
+def test_plan_on_a_merge_card_and_changes_without_a_pr():
+    prs, back = [{"number": 5, "title": "新"}], [{"number": 3, "title": "旧"}]
+    both = cards.plan_text(ship.plan_of({"prs": prs, "rolled_back_prs": back}))
+    # 有增有减：两边都列，不说成回滚。
+    assert "这是回滚" not in both and "线上有的、要发的版本里没有**，会撤下 1 个 PR" in both
+    assert "- #3 旧" in both and "**这次会一起上线 1 个 PR**" in both and "- #5 新" in both
+    plan = ship.plan_of({"prs": prs, "other_commits": ["abc1234", "def5678"], "incomplete": True})
+    beside = cards.plan_text(plan, besides=True)
+    assert "**除了这次的改动，还会一起上线 1 个 PR**" in beside
+    assert (
+        "另有 2 个提交看不出是哪个 PR 的：`abc1234`、`def5678`" in beside and "没有列全" in beside
+    )
+    assert "没有别的一起上线" in cards.plan_text(ship.plan_of({}), besides=True)
+    only = cards.plan_text(ship.plan_of({"other_commits": ["abc1234"]}), besides=True)
+    assert only.startswith("另有 1 个提交")

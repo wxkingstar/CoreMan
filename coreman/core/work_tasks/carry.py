@@ -8,7 +8,9 @@
   people；轻量通道看 diff 变没变）。评审报告、需求方验收照常要管到当前提交。上次选了「只合并」的，
   沿用时也只合并。
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），一起上线的改动
-  没有变多。各个环境各算各的：同意发 sand 不能用来发 prod。
+  没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发）。各个环境各算
+  各的：同意发 sand 不能用来发 prod。
+- 一张卡上有几个仓库的，每个都要满足上面的，而且是他同一次同意的。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
 
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
@@ -51,36 +53,29 @@ class Given:
 async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Given | None:
     """这张合并卡、发布卡要问的，他上次同意过、现在还算数的那一次；没有就照常发卡。"""
     action = "merge" if ask.get("merge") else "release"
-    card = ask[action]
-    if action == "merge":
-        given = await _last(
-            session,
-            root,
-            action,
-            lambda old: merge_review.same_pr(str(old.get("pr_url") or ""), str(card["pr_url"])),
-        )
-        since = await _same_change(given.card, card) if given else ""
-    else:
-        repo = gate.normalize(str(card["repo_url"]))
-        given = await _last(
-            session,
-            root,
-            action,
-            lambda old: (
-                gate.normalize(str(old.get("repo_url") or "")) == repo
-                and old.get("env") == card["env"]
-            ),
-        )
-        since = "要发的版本没变" if given and _same_release(root, repo, given, card) else ""
-    if given is None or not since:
+    cards = merge_review.each(ask[action])
+    given: Given | None = None
+    changes = []
+    for card in cards:
+        agreed = await _agreed(session, root, card)
+        if agreed is None or (given is not None and agreed.event_id != given.event_id):
+            return None
+        given = agreed
+        name = f"{merge_review.repo_name(card)} " if len(cards) > 1 else ""
+        changes.append(name + agreed.since)
+    if given is None:
         return None
     user = given.user
     if user.status != "active" or not ship.permitted(root, ask, user.id):
         return None
     if not await ship.able(session, ask, action, user):
         return None
-    if action == "merge" and delivery.acceptance_gap(
-        root, user.id, str(card["pr_url"]), str(card.get("head") or ""), bool(card.get("light"))
+    if any(
+        delivery.acceptance_gap(
+            root, user.id, str(card["pr_url"]), str(card.get("head") or ""), bool(card.get("light"))
+        )
+        for card in cards
+        if action == "merge" and not card.get("merged")
     ):
         return None
     used = await session.scalar(
@@ -93,7 +88,34 @@ async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Gi
     )
     if int(used or 0) >= CARRY_MAX:
         return None
-    return replace(given, since=since)
+    return replace(given, since="，".join(changes))
+
+
+async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> Given | None:
+    """他最近一次对这个仓库的同意，写明从那以后有什么变化；没有、或有要他再看的变化返回 None。"""
+    if card.get("pr_url") and not card.get("merged"):
+        given = await _last(
+            session,
+            root,
+            "merge",
+            lambda old: merge_review.same_pr(str(old.get("pr_url") or ""), str(card["pr_url"])),
+        )
+        since = await _same_change(given.card, card) if given else ""
+    else:
+        # 发布卡；合并卡上已经合并、只差发布的也是问发布。
+        release = card.get("release") or card
+        repo = gate.normalize(str(release["repo_url"]))
+        given = await _last(
+            session,
+            root,
+            "release",
+            lambda old: (
+                gate.normalize(str(old.get("repo_url") or "")) == repo
+                and old.get("env") == release["env"]
+            ),
+        )
+        since = "要发的版本没变" if given and _same_release(root, repo, given, release) else ""
+    return replace(given, since=since) if given is not None and since else None
 
 
 async def _last(
@@ -126,9 +148,17 @@ async def _last(
             user = await session.get(User, uuid.UUID(str(event.actor_id)))
             if user is None:
                 return None
-            pr_url = str((detail.get("merge") or {}).get("pr_url") or "")
-            return Given(event.id, code, user, str(detail["chosen"]), card, pr_url)
+            return Given(
+                event.id, code, user, str(detail["chosen"]), card, _merged_by(detail, card)
+            )
     return None
+
+
+def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> str:
+    """在合并卡上一起同意发布的：那张卡上这个仓库的 PR；不是合并卡返回空。"""
+    repo = gate.normalize(str(release.get("repo_url") or ""))
+    urls = [str(card.get("pr_url") or "") for card in merge_review.each(detail.get("merge") or {})]
+    return next((url for url in urls if repo and gate.normalize(url) == repo), "")
 
 
 async def _same_change(old: dict[str, Any], card: dict[str, Any]) -> str:
@@ -165,6 +195,8 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
         )
         if not same:
             return False
+    if given.pr_url:
+        return True
     seen = _scope(old.get("plan"))
     if seen is None:
         return True  # 他同意时就没列出来
@@ -172,12 +204,17 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
     return going is not None and going <= seen
 
 
-def _scope(plan: dict[str, Any] | None) -> set[int] | None:
-    """卡上列的一起上线的 PR；没查到、列不全的返回 None。"""
-    if not plan or plan.get("error") or plan.get("unknown") or "prs" not in plan:
+def _scope(plan: dict[str, Any] | None) -> set[str] | None:
+    """卡上列的一起上线的 PR 和看不出是哪个 PR 的提交；没查到、列不全的返回 None。"""
+    if (
+        not plan
+        or "prs" not in plan
+        or any(plan.get(k) for k in ("error", "unknown", "incomplete"))
+    ):
         return None
-    numbers = {int(pr["number"]) for pr in plan["prs"]}
-    return numbers if len(numbers) >= int(plan.get("count") or 0) else None
+    changes = {str(pr["number"]) for pr in plan["prs"]} | set(plan.get("others") or [])
+    total = int(plan.get("count") or 0) + int(plan.get("others_count") or 0)
+    return changes if len(changes) >= total else None
 
 
 async def proceed(

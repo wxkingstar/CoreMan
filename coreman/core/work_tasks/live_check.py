@@ -6,54 +6,66 @@ workflow、接口出错、说不清是哪个提交）照常发卡，不拦。
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WorkTask
-from coreman.core.work_tasks import delivery, gate, github_hooks, merge_review
+from coreman.core.work_tasks import delivery, gate, github_hooks, merge_review, ship
 
 # 最近这么多次成功的 workflow 里找要发的环境最近一次发布。
 RUNS_MAX = 50
 
 
-def _reached(root: WorkTask, stage: str) -> bool:
-    return any(h.get("stage") == stage for h in (root.delivery or {}).get("history") or [])
+@dataclass(frozen=True)
+class Online:
+    """要发的环境已经包含这次的改动：运行记录、版本，以及合并的是哪个 PR、哪个提交。"""
+
+    url: str
+    version: str
+    pr_url: str
+    sha: str
 
 
 def _tracked(root: WorkTask | None) -> bool:
     return root is not None and root.goal_kind == "development"
 
 
-def _merged(session: AsyncSession, root: WorkTask, url: str, sha: str, note: str) -> None:
+def note_merged(session: AsyncSession, root: WorkTask, url: str, sha: str, note: str) -> None:
+    """记下这个 PR 已经合并；记过的不重复记（以前没写是哪个 PR 的也算记过）。"""
+    if not _tracked(root):
+        return
     delivery.set_merge(root, url, sha)
-    if not _reached(root, "merged"):
+    if not any(
+        h.get("stage") == "merged" and (not h.get("url") or merge_review.same_pr(h["url"], url))
+        for h in (root.delivery or {}).get("history") or []
+    ):
         delivery.record_system(session, root, "merged", url=url, note=note)
 
 
-async def merged(session: AsyncSession, top: WorkTask | None, pr_url: str) -> dict[str, Any] | None:
-    """PR 已经合并：不发合并卡，记「已合并」，返回给调度员的话；没合并或读不到返回 None。"""
-    pr = await merge_review.read(pr_url)
-    if pr is None or not pr.merged:
+async def online(root: WorkTask | None, release: dict[str, Any]) -> Online | None:
+    """要发的环境已经包含这件事在这个仓库合并的提交；没有、说不清返回 None。只看，不记。"""
+    if root is None or not _tracked(root):
         return None
-    if top is not None and _tracked(top):
-        _merged(session, top, pr_url, pr.merge_commit, "发合并卡前平台核对：PR 已经合并，没有发卡")
-    commit = f"（提交 {pr.merge_commit[:7]}）" if pr.merge_commit else ""
-    return {
-        "skipped": "merged",
-        "next": f"这个 PR 已经合并了{commit}，没有发合并卡，平台已记「已合并」。"
-        "要上线就用带 release_repo、release_env 的发布卡问（发卡前平台会核对线上是否已包含）；"
-        "不用上线的直接交付。",
-    }
-
-
-def _recorded(root: WorkTask, repo: str, env: str, sha: str) -> tuple[str, str] | None:
-    """平台记过这个环境的成功发布，且包含这次合并；旧记录没写包含哪次合并的不认，交给 `_latest`。"""
-    entry = delivery.deployed(root, repo, env, sha)
-    if entry is None:
+    data = root.delivery or {}
+    repo, env = gate.normalize(str(release["repo_url"])), str(release["env"])
+    pr_url = str(((data.get("merges") or {}).get(repo) or {}).get("pr_url") or "")
+    pr_url = pr_url or str(data.get("pr_url") or "")
+    if gate.normalize(pr_url) != repo:
         return None
-    return str(entry.get("url") or ""), str(entry.get("sha") or "")[:12]
+    sha = delivery.merge_sha(root, repo)
+    if not sha:
+        pr = await merge_review.read(pr_url)
+        sha = pr.merge_commit if pr is not None else ""
+    if not sha:
+        return None
+    # 平台记过这个环境的成功发布，且包含这次合并；旧记录没写包含哪次合并的不认，再查一次。
+    if entry := delivery.deployed(root, repo, env, sha):
+        return Online(str(entry.get("url") or ""), str(entry.get("sha") or "")[:12], pr_url, sha)
+    found = await _latest(repo, env, sha)
+    return Online(*found, pr_url, sha) if found is not None else None
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
@@ -77,47 +89,33 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
     return None
 
 
-async def released(
-    session: AsyncSession, top: WorkTask | None, release: dict[str, Any]
-) -> dict[str, Any] | None:
-    """要发的环境已经包含这件事合并的提交：不发发布卡，返回给调度员的话。
-    仓库登记的后面还有环境要发时只告诉他接着做什么，发到最后一个才记「已上线」。"""
-    if top is None or not _tracked(top):
-        return None
-    data = top.delivery or {}
-    repo = f"{release['owner']}/{release['repo']}".lower()
-    pr_url = str(data.get("pr_url") or "")
-    if gate.normalize(pr_url) != repo:
-        return None
-    sha = delivery.merge_sha(top, repo)
-    if not sha:
-        pr = await merge_review.read(pr_url)
-        sha = pr.merge_commit if pr is not None else ""
-    if not sha:
-        return None
-    env = str(release["env"])
-    hit = _recorded(top, repo, env, sha) or await _latest(repo, env, sha)
-    if hit is None:
-        return None
-    url, version = hit
-    where = f"（{url}）" if url else ""
-    if release.get("next_env"):
-        return {
-            "skipped": "deployed",
-            "next": f"{env} 环境已经包含这次的改动{where}，没有发发布卡："
-            f"派评审员在 {env} 环境回归，过了用 release_env={release['next_env']} 的发布卡问",
-        }
-    note = f"发发布卡前平台核对：{env} 线上已包含这次合并的提交，没有发卡"
-    _merged(session, top, pr_url, sha, "发发布卡前平台核对：PR 已经合并")
-    after = dict(top.delivery or {})
-    if url:
-        after["release_url"] = url
-    if version:
-        after["version"] = version
-    top.delivery = after
-    delivery.record_system(session, top, "released", url=url, note=note)
-    return {
-        "skipped": "released",
-        "next": f"{env} 线上已经包含这次的改动{where}，没有发发布卡，平台已记「已上线」。"
-        "还有别的环境要发的照常问；都上线了就交付。",
-    }
+async def note_online(
+    session: AsyncSession, root: WorkTask, seen: list[tuple[dict[str, Any], Online]]
+) -> tuple[list[str], bool]:
+    """这些环境已经包含这次的改动、不用再发：返回给调度员的话（一个仓库一句）、记没记「已上线」。
+
+    登记的后面还有环境要发的，只写接着做什么；发到最后一个环境、这件事里别的仓库也都上线了才记。
+    """
+    there = [(card, hit) for card, hit in seen if not card.get("next_env")]
+    live = {gate.normalize(str(card["repo_url"])) for card, _ in there}
+    unfinished = await ship.left(session, root, live) if there else []
+    lines = []
+    for card, hit in seen:
+        env, where = str(card["env"]), f"（{hit.url}）" if hit.url else ""
+        if card.get("next_env"):
+            rest = f"派评审员在 {env} 环境回归，过了用 release_env={card['next_env']} 的发布卡问"
+        elif unfinished:
+            rest = f"还有 {'、'.join(unfinished)} 没有上线，接着推进"
+        else:
+            rest = "平台已记「已上线」。还有别的环境要发的照常问；都上线了就交付"
+        lines.append(f"{env} 环境已经包含这次的改动{where}，不用再发：{rest}")
+        note_merged(session, root, hit.pr_url, hit.sha, "发发布卡前平台核对：PR 已经合并")
+    done = bool(there) and not unfinished
+    if done:
+        card, hit = there[-1]
+        after = dict(root.delivery or {})
+        after.update({k: v for k, v in (("release_url", hit.url), ("version", hit.version)) if v})
+        root.delivery = after
+        note = f"发发布卡前平台核对：{card['env']} 线上已包含这次合并的提交，没有发卡"
+        delivery.record_system(session, root, "released", url=hit.url, note=note)
+    return lines, done

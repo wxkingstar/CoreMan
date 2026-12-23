@@ -6,6 +6,7 @@
 
 - 合并和在 GitHub 页面上点合并是同一套规则：必需检查没过、有冲突、有没解决的评审对话都不合并，
   落后主干的先同步；不是必需的检查，点同意之前就没过的不拦，之后新跑出来没过的才拦。
+  几个仓库一起合并的，先等每个 PR 都能合并了再动手（`ready`），免得合了一半停下来。
 - 发布流程只认主干上构建好的镜像：合并后等主干构建跑完再触发，跟到跑完，再按发布流程自己写的
   发布记录（GitHub Deployment，task=release）核对线上版本确实包含这次合并。
 - 构建机掉线这类失败自动重发；`WORK_TASK_RELEASE_RETRY_ON` 认出的失败（例如在等别人确认）隔一段
@@ -212,8 +213,9 @@ async def merge(
     *,
     who: str,
     agreed_at: datetime,
+    check: bool = False,
 ) -> Result:
-    """用他的令牌合并 PR。`agreed_at` 是他点同意的时间。"""
+    """用他的令牌合并 PR。`agreed_at` 是他点同意的时间；`check`：等到能合并就返回，先不合并。"""
     match = merge_review.PR_URL.match(str(card.get("pr_url") or ""))
     if match is None:
         return Failed("合并卡上的 PR 链接不对，没有合并")
@@ -257,7 +259,49 @@ async def merge(
         if not isinstance(held, str):
             return held
         note = held
+    if check:
+        return Done()
     return await _merge_now(gh, f"{repo}/pulls/{number}/merge", pr, head, memo, who, note)
+
+
+async def ready(
+    gh: Person,
+    cards: list[dict[str, Any]],
+    memo: dict[str, Any],
+    at: datetime,
+    *,
+    agreed_at: datetime,
+) -> Result:
+    """几个 PR 一起合并之前：每个都能合并了才算好，有一个合不了就都先不合，把原因一起交回。
+
+    每个 PR 看到哪了各记各的（`memo[PR]`），合并那一步从这里接着看，不重新等一遍。
+    """
+    held: list[tuple[str, Later | Failed]] = []
+    refused: Refused | None = None
+    for card in cards:
+        mine = memo.setdefault(merge_review.pr_key(str(card["pr_url"])), {})
+        try:
+            result = await merge(gh, card, mine, at, who="", agreed_at=agreed_at, check=True)
+        except Refused as exc:
+            refused = exc
+            continue
+        if not isinstance(result, Done):
+            held.append((merge_review.repo_name(card), result))
+    failed = [(name, result) for name, result in held if isinstance(result, Failed)]
+    if failed:
+        return Failed(
+            "；".join(f"{name}：{result.line}" for name, result in failed),
+            {"repos": {name: result.detail for name, result in failed}},
+        )
+    waits = [(name, result) for name, result in held if isinstance(result, Later)]
+    if waits:
+        return Later(
+            min(result.seconds for _, result in waits),
+            "；".join(f"{name}：{result.text}" for name, result in waits if result.text),
+        )
+    if refused is not None:
+        raise refused
+    return Done()
 
 
 async def _update_branch(
@@ -556,6 +600,81 @@ async def live(get: Reader, repo: str, env: str) -> Record | None:
             url = f"https://github.com{repo.removeprefix('/repos')}/actions/runs/{run_id}"
             return _record(row, url if run_id else "")
     return None
+
+
+MERGED_PR = re.compile(r"^Merge pull request #(\d+) from (\S+)")
+SQUASHED_PR = re.compile(r"^(.*\S)\s+\(#(\d+)\)$")
+
+
+def _merged_prs(repo: str, data: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str], bool]:
+    """两个版本的比较里，主干上先后合并过的 PR（新的在前）、看不出是哪个 PR 的提交、列全了没有。
+
+    沿着每个提交的第一个父提交往回走：PR 里面自己的提交不算。
+    """
+    commits = {str(commit.get("sha")): commit for commit in data.get("commits") or []}
+    prs: list[dict[str, Any]] = []
+    others: list[str] = []
+    at = next(reversed(commits), "")
+    while at in commits:
+        commit = commits[at]
+        title, _, body = str((commit.get("commit") or {}).get("message") or "").partition("\n")
+        number = ""
+        if merged := MERGED_PR.match(title):
+            number = merged[1]
+            title = next((line.strip() for line in body.splitlines() if line.strip()), merged[2])
+        elif squashed := SQUASHED_PR.match(title.strip()):
+            title, number = squashed[1], squashed[2]
+        if number:
+            prs.append(
+                {
+                    "number": number,
+                    "title": title,
+                    "merged_by": (commit.get("author") or {}).get("login"),
+                    "url": f"https://github.com{repo.removeprefix('/repos')}/pull/{number}",
+                }
+            )
+        else:
+            others.append(at[:7])
+        parents = commit.get("parents") or []
+        at = str(parents[0].get("sha")) if parents else ""
+    return prs, others, int(data.get("total_commits") or 0) <= len(commits)
+
+
+async def going_live(get: Reader, card: dict[str, Any]) -> dict[str, Any]:
+    """这次发布会把哪些 PR 带上线：线上的版本到要发的版本之间，主干上合并过的那些。
+
+    没指定版本的，发的是前一个环境现在的版本；这是第一个环境时是主干最新的。答复的样子和发布
+    工具的一样（见 `ship.plan_of`）；看不出来的写 `online_unknown`。
+    """
+    repo, env, tag = repo_path(card), str(card["env"]), str(card.get("tag") or "")
+    online = await live(get, repo, env)
+    if online is None:
+        return {"online_unknown": f"没查到 {env} 的发布记录"}
+    match = TAG_COMMIT.match(tag)
+    head = match.group(1) if match else tag
+    if not tag and card.get("before"):
+        before = await live(get, repo, str(card["before"]))
+        if before is None:
+            return {"online_unknown": f"没查到 {card['before']} 的发布记录"}
+        head, tag = before.sha, before.version
+    if not head:
+        head = str((await get(repo) or {}).get("default_branch") or "")
+    data = await get(f"{repo}/compare/{online.sha}...{head}") if head else None
+    if not isinstance(data, dict):
+        return {"online_unknown": "读不到线上版本之后的改动"}
+    status = data.get("status")
+    out: dict[str, Any] = {"online": {"tag": online.version}, "target": {"tag": tag or head}}
+    if status == "identical":
+        return {**out, "same_as_online": True}
+    prs, others, whole = _merged_prs(repo, data)
+    if status in ("behind", "diverged"):
+        # 线上有、要发的版本里没有：发了会撤下。
+        back = await get(f"{repo}/compare/{head}...{online.sha}")
+        if not isinstance(back, dict):
+            return {"online_unknown": "读不到线上版本之后的改动"}
+        out["rolled_back_prs"], gone, seen = _merged_prs(repo, back)
+        others, whole = [*others, *gone], whole and seen
+    return {**out, "prs": prs, "other_commits": others, "incomplete": not whole}
 
 
 def _quiet(gh: Person) -> Reader:
