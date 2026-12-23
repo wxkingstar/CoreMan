@@ -696,6 +696,8 @@ const ja = {
   },
   app: { title: 'CoreMan', subtitle: 'AI 社員プラットフォーム' },
   common: {
+    filters: '絞り込み',
+    filtersActive: '絞り込み（{n} 件適用中）',
     close: '閉じる',
     copied: 'コピーしました',
     name: "名前",

@@ -2,12 +2,14 @@
 import { displayZone } from '@/utils/displayZone'
 import { errorMessage } from '@/utils/errors'
 import LoadState from '@/components/LoadState.vue'
+import RankMedal from '@/components/RankMedal.vue'
 import { useListQuery } from '@/composables/useListQuery'
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { useI18n } from 'vue-i18n'
 import { statistics, tokenKeys, totalTokens, type Statistics, type ModelPrice } from '@/api/statistics'
 import { useAuthStore } from '@/stores/auth'
+import { cardLabel } from '@/utils/cardTable'
 const { t, locale } = useI18n()
 const auth = useAuthStore()
 const manager = computed(() => ['ai_committee', 'platform_admin'].includes(auth.user?.role ?? ''))
@@ -246,13 +248,22 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
           name="users"
           :label="t('statistics.userRanking')"
         >
-          <el-table :data="data.by_user">
+          <el-table
+            class="cm-cards"
+            :data="data.by_user"
+            :cell-style="cardLabel"
+          >
             <el-table-column
-              type="index"
-              width="60"
+              class-name="cm-card-lead"
+              width="64"
               label="#"
-            /><el-table-column
+            >
+              <template #default="{ $index }">
+                <RankMedal :rank="$index + 1" />
+              </template>
+            </el-table-column><el-table-column
               min-width="180"
+              class-name="cm-card-title"
               :label="t('common.name')"
             >
               <template #default="{ row }">
@@ -267,6 +278,7 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
               </template>
             </el-table-column><el-table-column
               min-width="140"
+              class-name="cm-card-side"
               :label="t('statistics.tokens')"
             >
               <template #default="{ row }">
@@ -275,13 +287,16 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
             </el-table-column><el-table-column
               min-width="140"
               prop="messages"
+              class-name="cm-card-stat"
               :label="t('statistics.messages')"
             /><el-table-column
               min-width="140"
               prop="bots"
+              class-name="cm-card-stat"
               :label="t('statistics.bots')"
             /><el-table-column
               min-width="140"
+              class-name="cm-card-stat"
               :label="t('statistics.cost')"
             >
               <template #default="{ row }">
@@ -293,13 +308,27 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
           name="bots"
           :label="t('statistics.botRanking')"
         >
-          <el-table :data="data.by_bot">
+          <el-table
+            class="cm-cards"
+            :data="data.by_bot"
+            :cell-style="cardLabel"
+          >
             <el-table-column
+              class-name="cm-card-lead"
+              width="64"
+              label="#"
+            >
+              <template #default="{ $index }">
+                <RankMedal :rank="$index + 1" />
+              </template>
+            </el-table-column><el-table-column
               min-width="140"
               prop="name"
+              class-name="cm-card-title"
               :label="t('common.name')"
             /><el-table-column
               min-width="140"
+              class-name="cm-card-side"
               :label="t('statistics.tokens')"
             >
               <template #default="{ row }">
@@ -308,13 +337,16 @@ onMounted(async () => { await load(); if (manager.value) await loadPrices() })
             </el-table-column><el-table-column
               min-width="140"
               prop="messages"
+              class-name="cm-card-stat"
               :label="t('statistics.messages')"
             /><el-table-column
               min-width="140"
               prop="users"
+              class-name="cm-card-stat"
               :label="t('statistics.users')"
             /><el-table-column
               min-width="140"
+              class-name="cm-card-stat"
               :label="t('statistics.cost')"
             >
               <template #default="{ row }">

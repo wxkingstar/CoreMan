@@ -690,6 +690,8 @@ export default {
   },
   app: { title: 'CoreMan', subtitle: 'AI 员工平台' },
   common: {
+    filters: '筛选',
+    filtersActive: '筛选（已用 {n} 项）',
     close: '关闭',
     copied: '已复制',
     name: "名称",

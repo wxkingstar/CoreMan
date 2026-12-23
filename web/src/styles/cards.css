@@ -1,0 +1,35 @@
+/*
+ * 手机宽度下把 el-table 的每一行画成一张卡片，表头不显示。
+ * 用法：<el-table class="cm-cards" :cell-style="cardLabel">，再用列的 class-name 指定它在卡片里的位置：
+ *   cm-card-lead / cm-card-title / cm-card-side  首行：左侧、标题（占满剩余宽度）、右侧
+ *   cm-card-stat   小格：列名在上、值在下，几格并排
+ *   cm-card-plain  独占一行、不带列名
+ *   cm-card-end    排在最后
+ *   cm-card-hide   手机上不显示
+ *   不写则独占一行：列名在左、值在右
+ * 断点与 useCompactLayout 一致。
+ */
+@media (max-width: 767px) {
+  .el-table.cm-cards { border: 0; border-radius: 0; background: transparent; overflow: visible; }
+  .cm-cards .el-table__inner-wrapper::before, .cm-cards colgroup, .cm-cards .el-table__header-wrapper { display: none; }
+  .cm-cards .el-scrollbar__view, .cm-cards .el-table__body, .cm-cards .el-table__body > tbody { display: block !important; width: 100% !important; }
+  .cm-cards .el-table__body tr { display: block; margin-bottom: 10px; border: 1px solid var(--cm-border); border-radius: 10px; background: var(--cm-surface); }
+  .cm-cards .el-table__body tr.el-table__row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 12px 14px; }
+  /* 首行与其余内容之间强制换行。 */
+  .cm-cards .el-table__body tr.el-table__row::after { content: ''; order: 1; flex: 0 0 100%; height: 0; margin-top: -6px; }
+  .cm-cards .el-table__body tr > td.el-table__cell { display: block; width: 100%; padding: 0; border: 0; background: transparent !important; text-align: left; }
+  .cm-cards .el-table__body td.el-table__cell > .cell { min-width: 0; padding: 0; }
+  .cm-cards .el-table__body .el-table__row > td.el-table__cell { order: 2; display: flex; align-items: baseline; gap: 10px; }
+  .cm-cards .el-table__body .el-table__row > td.el-table__cell::before { content: var(--cm-label, ''); flex: 0 0 76px; color: var(--cm-muted); font-size: 12px; }
+  .cm-cards .el-table__body .el-table__row > td.el-table__cell > .cell { flex: 1 1 0; }
+  .cm-cards .el-table__body .el-table__row > td:is(.cm-card-lead, .cm-card-title, .cm-card-side, .cm-card-plain, .cm-card-end)::before { display: none; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-lead { order: -2; flex: 0 0 auto; width: auto; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-title { order: -1; flex: 1 1 0; width: auto; min-width: 0; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-side { order: 0; flex: 0 0 auto; width: auto; }
+  .cm-cards .el-table__body .el-table__row > td:is(.cm-card-lead, .cm-card-side, .cm-card-end) > .cell { flex: none; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-stat { flex: 1 1 28%; flex-direction: column; align-items: stretch; align-self: flex-start; gap: 0; width: auto; min-width: 0; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-stat::before { flex: none; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-stat > .cell { flex: none; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-end { order: 3; flex: 0 0 auto; width: auto; margin-left: auto; }
+  .cm-cards .el-table__body .el-table__row > td.cm-card-hide { display: none; }
+}
