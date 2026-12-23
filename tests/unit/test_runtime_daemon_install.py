@@ -5,6 +5,7 @@ HTTPS server with a stub ``install_service`` and a symlinked ``$HOME``.
 """
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -389,43 +390,119 @@ def current_release(upgradable) -> Path:
     return Path(json.loads(upgradable["config"].read_text())["release"])
 
 
-def test_several_prepared_versions_need_one_restart(upgradable, tmp_path, monkeypatch, capsys):
+@pytest.fixture
+def waiter(upgradable, monkeypatch):
+    """Runs the background process in a thread instead of a detached process."""
+    threads: list[threading.Thread] = []
+
+    def spawn(config_path, release, kind):
+        thread = threading.Thread(target=run_waiter, args=(config_path,))
+        thread.start()
+        threads.append(thread)
+
     monkeypatch.setattr(install_service, "wait_online", lambda *args, **kwargs: None)
+    monkeypatch.setattr(install_service, "redirect_output", lambda path: None)
+    monkeypatch.setattr(install_service, "spawn_waiter", spawn)
+    yield threads
+    lifecycle.pending_path(upgradable["data"]).unlink(missing_ok=True)
+    for thread in threads:
+        thread.join(10)
+
+
+def run_waiter(config_path):
+    with contextlib.suppress(InstallError):
+        install_service.wait_to_switch(config_path)
+
+
+@pytest.fixture
+def daemon(upgradable):
+    """A running daemon: holds daemon.lock and reports that it yields when idle."""
+    handle = (upgradable["data"] / "daemon.lock").open("a")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    write_state(upgradable, online=True, idle_switch=True)
+
+    class Daemon:
+        def leave(self):
+            write_state(upgradable, online=False, idle_switch=True, leaving=True)
+            time.sleep(0.3)
+            self.stop()
+
+        def stop(self):
+            fcntl.flock(handle, fcntl.LOCK_UN)
+
+    yield Daemon()
+    handle.close()
+
+
+def write_state(upgradable, **state):
+    state["updated_at"] = time.time()
+    lifecycle.write_private(upgradable["data"] / "state.json", json.dumps(state))
+
+
+def last_result(upgradable):
+    return lifecycle.read_record(lifecycle.result_path(upgradable["data"]))
+
+
+def test_several_prepared_versions_need_one_restart(upgradable, tmp_path, waiter, daemon, capsys):
     config, data = upgradable["config"], upgradable["data"]
     for digest in ("v1", "v2", "v2"):
         install_service.prepare(config, versioned_bundle(tmp_path, digest))
     assert "已经准备好" in capsys.readouterr().out
     assert not upgradable["events"] and current_release(upgradable) == upgradable["old"]
-    waiting = lifecycle.read_prepared(data)
-    assert lifecycle.release_digest(waiting) == "v2"
     # v1 was replaced; the running release and the older one stay until the switch.
     assert {p.name for p in data.glob("release-*")} == {
         "release-old",
         "release-older",
-        waiting.name,
+        lifecycle.read_prepared(data).name,
     }
 
     assert install_service.activate(config) == 0
-    assert current_release(upgradable) == waiting
+    assert install_service.activate(config) == 0  # already waiting
+    assert "不重复安排" in capsys.readouterr().out and len(waiter) == 1
+    deadline = lifecycle.read_record(lifecycle.pending_path(data))["deadline"]
+    assert deadline - time.time() == pytest.approx(3 * 86400, abs=60)
+    assert lifecycle.switch_report(data) == {"outcome": "waiting", "detail": ""}
+
+    # A version prepared while waiting is the one the node ends up with; the deadline stays.
+    install_service.prepare(config, versioned_bundle(tmp_path, "v3"))
+    assert "已在等待空闲" in capsys.readouterr().out
+    assert install_service.activate(config) == 0 and len(waiter) == 1
+    assert lifecycle.read_record(lifecycle.pending_path(data))["deadline"] == deadline
+    install_service.print_status(config)
+    assert "等待空闲切换：从" in capsys.readouterr().out
+    assert not upgradable["events"]
+
+    daemon.leave()
+    waiter[0].join(10)
+    assert lifecycle.release_digest(current_release(upgradable)) == "v3"
     assert [e[0] for e in upgradable["events"]] == ["stop", "write", "start"]
     assert upgradable["old"].exists() and not upgradable["older"].exists()
     assert lifecycle.read_prepared(data) is None
+    assert last_result(upgradable)["outcome"] == "switched"
 
     # Nothing left to switch to, and the running version is not prepared again.
-    install_service.prepare(config, versioned_bundle(tmp_path, "v2"))
+    install_service.prepare(config, versioned_bundle(tmp_path, "v3"))
     assert install_service.activate(config) == 0
-    assert len(upgradable["events"]) == 3
+    assert len(waiter) == 1 and len(upgradable["events"]) == 3
 
 
-def test_preparing_the_running_version_drops_the_waiting_one(upgradable, tmp_path):
+def test_preparing_the_running_version_cancels_the_waiting_switch(
+    upgradable, tmp_path, waiter, daemon
+):
     (upgradable["old"] / "SOURCE-MANIFEST.json").write_text(json.dumps({"source_digest": "v1"}))
     install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v2"))
-    waiting = lifecycle.read_prepared(upgradable["data"])
+    prepared = lifecycle.read_prepared(upgradable["data"])
+    install_service.activate(upgradable["config"])
     install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
-    assert lifecycle.read_prepared(upgradable["data"]) is None and not waiting.exists()
+    assert lifecycle.read_prepared(upgradable["data"]) is None and not prepared.exists()
+    waiter[0].join(10)
+    assert not waiter[0].is_alive() and not upgradable["events"]
+    assert lifecycle.switch_report(upgradable["data"]) is None
 
 
-def test_failed_activation_rolls_back(upgradable, tmp_path, monkeypatch):
+def test_failed_switch_rolls_back_and_is_reported(
+    upgradable, tmp_path, waiter, daemon, monkeypatch
+):
     outcomes = iter([TimeoutError("not online"), None])
 
     def wait(*args, **kwargs):
@@ -435,60 +512,83 @@ def test_failed_activation_rolls_back(upgradable, tmp_path, monkeypatch):
 
     monkeypatch.setattr(install_service, "wait_online", wait)
     install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
-    with pytest.raises(InstallError, match="已回滚到 release-old"):
-        install_service.activate(upgradable["config"])
+    install_service.activate(upgradable["config"])
+    daemon.leave()
+    waiter[0].join(10)
     assert current_release(upgradable) == upgradable["old"]
     assert lifecycle.read_prepared(upgradable["data"]) is None
+    report = lifecycle.switch_report(upgradable["data"])
+    assert report["outcome"] == "failed" and "已回滚" in report["detail"]
 
 
-@pytest.fixture
-def running_daemon(upgradable, tmp_path, monkeypatch):
-    """A prepared upgrade next to a held daemon.lock."""
-    monkeypatch.setattr(install_service, "wait_online", lambda *args, **kwargs: None)
+def test_a_switch_without_an_idle_moment_expires(
+    upgradable, tmp_path, waiter, daemon, monkeypatch, capsys
+):
+    monkeypatch.setattr(install_service, "SWITCH_WAIT_SECONDS", 1)
     install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
-    with (upgradable["data"] / "daemon.lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        yield handle
-
-
-def write_state(upgradable, **state):
-    lifecycle.write_private(upgradable["data"] / "state.json", json.dumps(state))
-
-
-def test_activation_leaves_a_busy_daemon_alone(upgradable, running_daemon, capsys):
-    write_state(upgradable, online=True, idle_switch=True, updated_at=time.time())
-    argv = ["--config", str(upgradable["config"]), "--activate", "--wait", "0.3"]
-    assert install_service.main(argv) == install_service.EXIT_BUSY
-    assert "未切换" in capsys.readouterr().err
+    install_service.activate(upgradable["config"])
+    waiter[0].join(10)
     assert not upgradable["events"] and lifecycle.read_prepared(upgradable["data"])
-    assert not lifecycle.lock_held(upgradable["data"] / lifecycle.SWITCH_LOCK)
+    assert last_result(upgradable)["outcome"] == "expired"
+    capsys.readouterr()
+    install_service.main(["--config", str(upgradable["config"]), "--status"])
+    assert "到期未切换" in capsys.readouterr().out
+    install_service.activate(upgradable["config"])  # can be asked for again
+    assert len(waiter) == 2
 
 
-def test_activation_refuses_a_daemon_that_cannot_yield(upgradable, running_daemon):
-    write_state(upgradable, online=True, updated_at=time.time())
-    with pytest.raises(InstallError, match="--upgrade"):
-        install_service.activate(upgradable["config"], 0.1)
+def test_a_service_stopped_by_hand_is_not_started(upgradable, tmp_path, waiter, daemon):
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    install_service.activate(upgradable["config"])
+    write_state(upgradable, online=False, idle_switch=True, leaving=False)
+    daemon.stop()
+    time.sleep(1.5)
+    assert not upgradable["events"] and waiter[0].is_alive()
+
+
+def test_an_older_daemon_is_replaced_once_its_drivers_are_quiet(
+    upgradable, tmp_path, waiter, daemon, monkeypatch
+):
+    turns = [1]
+    monkeypatch.setattr(install_service, "running_turns", lambda: turns[0])
+    write_state(upgradable, online=True)
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    install_service.activate(upgradable["config"])
+    time.sleep(1.5)
     assert not upgradable["events"]
+    turns[0] = 0
+    waiter[0].join(10)
+    assert lifecycle.release_digest(current_release(upgradable)) == "v1"
 
 
-def test_activation_follows_a_daemon_that_left_at_the_deadline(upgradable, running_daemon):
-    """The daemon decided to go just as the wait ended: it must not be left stopped."""
-    write_state(upgradable, online=True, idle_switch=True, updated_at=time.time())
+def test_activation_is_undone_when_the_waiter_does_not_start(upgradable, tmp_path, monkeypatch):
+    monkeypatch.setattr(install_service, "spawn_waiter", lambda *args: None)
+    monkeypatch.setattr(install_service, "WAITER_START_SECONDS", 0.1)
+    install_service.prepare(upgradable["config"], versioned_bundle(tmp_path, "v1"))
+    with pytest.raises(InstallError, match="无法启动后台等待"):
+        install_service.activate(upgradable["config"])
+    assert not lifecycle.pending_path(upgradable["data"]).exists()
 
-    def leave():
-        while not lifecycle.lock_held(upgradable["data"] / lifecycle.SWITCH_LOCK):
-            time.sleep(0.01)
-        write_state(
-            upgradable, online=False, idle_switch=True, leaving=True, updated_at=time.time()
-        )
-        time.sleep(0.6)
-        fcntl.flock(running_daemon, fcntl.LOCK_UN)
 
-    thread = threading.Thread(target=leave)
-    thread.start()
-    assert install_service.activate(upgradable["config"], 0.1) == 0
-    thread.join()
-    assert [e[0] for e in upgradable["events"]] == ["stop", "write", "start"]
+def test_systemd_waiter_runs_outside_the_service(tmp_path, home, systemd):
+    install_service.spawn_waiter(tmp_path / "config.json", tmp_path / "release-a", "systemd")
+    command = systemd.calls[-1]
+    assert command[:2] == ["systemd-run", "--user"] and command[-1] == "--await-idle"
+    assert "--unit=coreman-runtime-switch" in command
+
+
+def test_running_turns_counts_children_of_drivers(monkeypatch):
+    listing = """  10     1 /x/runtime_daemon/bin/runtime-claude --socket s
+  11    10 claude -p
+  12     1 grep /runtime_daemon/bin/runtime-claude
+  13    12 other
+"""
+    monkeypatch.setattr(
+        install_service.subprocess,
+        "run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(args, 0, stdout=listing),
+    )
+    assert install_service.running_turns() == 1
 
 
 def test_cli_rejects_flag_combinations(capsys):
@@ -496,8 +596,6 @@ def test_cli_rejects_flag_combinations(capsys):
         install_service.main(["--purge"])
     with pytest.raises(SystemExit):
         install_service.main(["--uninstall", "--sha256", "0" * 64])
-    with pytest.raises(SystemExit):
-        install_service.main(["--wait", "5"])
     assert "--purge" in capsys.readouterr().err
 
 
