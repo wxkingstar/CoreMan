@@ -107,6 +107,18 @@ async def test_in_a_group_the_step_links_to_what_to_do_once_taken(db_session):
     assert str(rendered.card).count("[要做什么]") == 1
 
 
+async def test_when_the_card_is_too_big_only_the_longest_one_moves_out(db_session):
+    """一张卡上好几件事：放不下时先让最长的去任务页看，别的还写在卡上。"""
+    lead, _, alice, root = await group._setup(db_session)
+    briefs = ["短" * 1500, "长" * 2900, "中" * 1800, "再" * 1700]
+    for n, brief in enumerate(briefs):
+        task = _task(alice, title=f"第{n}件", brief=brief)
+        assert (await group._tool(db_session, root, lead, "create_task", task)).get("code")
+    rendered = await progress.render(db_session, root, BASE)
+    assert rendered is not None and _todo(rendered.card) == [briefs[0], *briefs[2:]]
+    assert str(rendered.card).count("要你做的全文见任务页") == 1
+
+
 async def test_a_plan_to_agree_to_shows_the_plan_only(db_session):
     lead, helper, alice, parent, turn = await _setup(db_session)
     task = _task(alice, proposal=PLAN | {"bot_id": str(helper.id)})
