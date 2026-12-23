@@ -1,4 +1,5 @@
 import uuid
+from itertools import product
 from typing import Any, cast
 
 from coreman.core.crypto import Cipher
@@ -313,7 +314,7 @@ def test_dev_mode_section_only_when_enabled_and_before_custom_prompt() -> None:
 
 def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
     for backend in ("claude", "codex", "opencode", "antigravity"):
-        for dev_mode in (False, True):
+        for dev_mode, file_storage in product((False, True), repeat=2):
             out = build_system_prompt(
                 segments=SEG,
                 backend=backend,
@@ -321,14 +322,43 @@ def test_every_employee_is_told_to_use_the_preinstalled_tools_first() -> None:
                 bot_prompt="你是开发",
                 tag=TAG,
                 dev_mode=dev_mode,
+                file_storage=file_storage,
             )
             section = out.index("# Preinstalled Tools")
-            assert out.index("# Scratch Files") < section < out.index("你是开发")
+            storage = "# File Storage" if file_storage else "# Scratch Files"
+            assert out.index(storage) < section < out.index("你是开发")
             # 缺包时建的环境要继承节点已装的包，不是从零装一遍
-            assert "python3 -m venv --system-site-packages tmp/venv" in out
+            venv = '"$TMPDIR/venv"' if file_storage else "tmp/venv"
+            assert f"python3 -m venv --system-site-packages {venv}" in out
             assert "command -v <tool>" in out
             # 节点的 Docker 是共用的：另起 dockerd 曾删掉共用网桥，让整台机的构建坏了几天
             assert "Never start another Docker daemon" in out[section:]
+
+
+def test_file_storage_rules_only_where_the_node_offers_them() -> None:
+    for backend in ("claude", "codex", "opencode", "antigravity"):
+        out = build_system_prompt(
+            segments=SEG,
+            backend=backend,
+            verbosity_level=4,
+            bot_prompt="你是开发",
+            tag=TAG,
+            file_storage=True,
+        )
+        assert "# Scratch Files" not in out
+        section = out[out.index("# File Storage") : out.index("# Preinstalled Tools")]
+        assert "`$TMPDIR`" in section
+        assert "coreman-files put <path>" in section
+        # 回复里的附件由平台从工作目录读回来，放在 $TMPDIR 里发不出去
+        assert "`outputs/`" in section
+        # 哪些会被清掉，两种说法里都要有
+        assert "<name>.archived.md" in section
+
+    old = build_system_prompt(
+        segments=SEG, backend="claude", verbosity_level=4, bot_prompt="", tag=TAG
+    )
+    assert "<name>.archived.md" in old
+    assert "$TMPDIR" not in old and "coreman-files" not in old
 
 
 def test_dev_preview_section_only_with_dev_mode_and_node_support() -> None:

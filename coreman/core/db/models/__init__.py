@@ -170,7 +170,7 @@ from coreman.core.db.models.runtime_nodes import (
     RuntimeNode,
 )
 from coreman.core.db.models.scheduling import CronJob, CronRun, Escalation
-from coreman.core.db.models.storage import StoredObject, WorkspaceArchive
+from coreman.core.db.models.storage import SessionState, StoredObject, WorkspaceArchive
 from coreman.core.db.models.wecom_bots import WECOM_PROVISION_STATUSES, WecomBotProvision
 from coreman.core.db.models.wecom_personal import (
     WECOM_BINDING_STATUSES,
@@ -298,6 +298,7 @@ __all__ = [
     "AutoSwitchEvent",
     "AUTO_SWITCH_OUTCOMES",
     "AUTO_SWITCH_TRIGGERS",
+    "SessionState",
     "Setting",
     "Task",
     "TaskStream",
