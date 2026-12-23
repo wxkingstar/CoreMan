@@ -497,7 +497,7 @@ async def step_init_workspace(
 
 
 # 飞书暂时不可用或限频：这一步稍后再试，不算授权被拒。
-_TRANSIENT = ("upstream_unavailable", "rate_limited")
+_TRANSIENT = ("upstream_unavailable", "rate_limited", "app_scopes_unavailable")
 
 
 def _grant_scope(bot: Bot, row: AssistantLifecycle, app_id: str) -> Scope:
