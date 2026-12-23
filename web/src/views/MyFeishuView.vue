@@ -114,9 +114,15 @@ onUnmounted(() => {
           <p v-if="row.status === 'pending'">
             {{ t('myFeishu.pendingHint') }}
           </p>
-          <p v-if="row.status === 'expired' || row.status === 'revoked'">
-            {{ t('myFeishu.reconnectHint', { command: '连接飞书' }) }}
-          </p>
+          <el-alert
+            v-if="row.status === 'expired' || row.status === 'revoked'"
+            class="feishu-reconnect"
+            :type="row.status === 'expired' ? 'warning' : 'info'"
+            :closable="false"
+            show-icon
+            :title="t('myFeishu.reconnectHint', { name: row.bot_name, command: '连接飞书' })"
+            :data-test="'reconnect-' + row.bot_id"
+          />
           <p v-if="row.status === 'connected' && row.access_token_expired">
             {{ t(row.refresh_available ? 'myFeishu.tokenRefreshAvailable' : 'myFeishu.tokenExpired') }}
           </p>
@@ -226,6 +232,7 @@ onUnmounted(() => {
 .feishu-bot-identity { display: flex; align-items: center; gap: 12px; min-width: 0; }
 .feishu-bot-avatar { display: grid; place-items: center; width: 40px; height: 40px; flex-shrink: 0; border-radius: 10px; color: var(--el-color-primary); background: var(--el-color-primary-light-9); font-weight: 600; font-size: 20px; }
 h3 { margin: 0; font-size: 17px; overflow-wrap: anywhere; }
+.feishu-reconnect { width: auto; margin: 0 24px 18px; }
 .feishu-grant > p { margin: 0 24px 18px; line-height: 1.7; color: var(--el-text-color-secondary); font-size: 13px; }
 .feishu-permission-overview { margin: 0 24px 16px; padding: 20px; border-radius: 8px; background: var(--el-fill-color-light); }
 .is-connected .feishu-permission-overview { background: var(--el-color-primary-light-9); }
@@ -250,6 +257,7 @@ summary:focus-visible { outline: 2px solid var(--el-color-primary); outline-offs
   .feishu-grant-heading, .feishu-grant-footer { padding: 16px; }
   .feishu-permission-overview { margin: 0 16px 16px; padding: 16px; }
   .feishu-advanced { margin: 0 16px; }
+  .feishu-reconnect { margin-left: 16px; margin-right: 16px; }
   .feishu-grant > p { margin-left: 16px; margin-right: 16px; }
   dl { grid-template-columns: 1fr; gap: 6px; } dd { margin-bottom: 8px; }
   h4 { font-size: 19px; }

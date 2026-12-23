@@ -1085,11 +1085,15 @@ def refreshable(rel):
     return ".git" not in parts and parts[:1] != (STATE_DIR,)
 
 
-def sweep_stages(parent):
-    cutoff = time.time() - STALE_STAGE
+def sweep_stages(parent, now=None):
+    """删掉中断的换机留下的暂存目录，返回删了几个。"""
+    cutoff = (time.time() if now is None else now) - STALE_STAGE
+    removed = 0
     for stage in parent.glob(".coreman-transfer-*"):
         if stage.is_dir() and not stage.is_symlink() and stage.stat().st_mtime < cutoff:
             shutil.rmtree(stage, ignore_errors=True)
+            removed += 1
+    return removed
 
 
 def merge_tree(overlay, base):

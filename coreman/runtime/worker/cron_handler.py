@@ -72,6 +72,7 @@ from coreman.core.relay.sse import (
     AskUserQuestionEvent,
     FinishEvent,
     ImageDelta,
+    McpStatusEvent,
     RelayErrorEvent,
     RuntimeObservationEvent,
     SseEvent,
@@ -90,6 +91,7 @@ from coreman.runtime.worker.chat.personal import feishu_guidance
 from coreman.runtime.worker.chat.reply_images import ReplyImages
 from coreman.runtime.worker.chat.wecom_personal import guidance as wecom_guidance
 from coreman.runtime.worker.context import TaskContext
+from coreman.runtime.worker.mcp_status import log_mcp_status
 
 # 结果正文上限（字符）：超出只保留前面这些并附截断提示，任务照常算成功。它同时约束
 # cron_runs.reply 的大小；各投递渠道另按自己的分片与条数上限再截一次（见 cron.delivery）。
@@ -780,6 +782,9 @@ class CronRunHandler:
         try:
             async for event in gen:
                 if isinstance(event, ActualModelEvent | RuntimeObservationEvent):
+                    continue
+                if isinstance(event, McpStatusEvent):
+                    log_mcp_status(ctx.log, event)
                     continue
                 if isinstance(event, AskUserQuestionEvent):
                     raise CronStreamError(
