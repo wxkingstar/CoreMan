@@ -360,6 +360,7 @@ async def propose(
         # 审批系统用的富文本正文（不带前缀）与合单里这一项的小标题；确认卡只用上面的纯文本。
         "rich": staged.rich,
         "heading": staged.heading,
+        "detail": staged.detail,
         "background": staged.meta.background,
         "research": staged.meta.research,
         "topic": staged.meta.topic,

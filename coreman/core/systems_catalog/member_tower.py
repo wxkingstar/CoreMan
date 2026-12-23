@@ -163,6 +163,7 @@ async def submit(
             env=str(item.get("env") or ""),
             effect=text.effect_of(item),
             rollback=text.rollback_of(item),
+            detail=text.detail_of(item, client=client),
         )
     except tower.TowerError as exc:
         log.warning("member_write_tower_submit_failed", state=str(state.id), code=exc.code)

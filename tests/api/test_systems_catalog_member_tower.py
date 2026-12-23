@@ -187,6 +187,7 @@ async def test_active_member_approves_in_tower_and_it_runs_once(
         assert "| sku | TW\\-1 |" in sent["content"] and "| quantity | 4 |" in sent["content"]
         assert "来自本机 Claude Code（客户端自报）" in sent["content"]
         assert sent["abstract"].startswith("库存") and len(sent["abstract"]) <= 40
+        assert sent["detail"]["type"] == "biz" and "TW-1" in json.dumps(sent["detail"])
         assert sent["effect"] == "write" and sent["env"] in ("prod", "test", "local")
         waiting = await call(client, "systems_call_result", {"confirmation_id": confirmation})
         assert waiting["status"] == "pending" and waiting["via"] == "tower"

@@ -50,6 +50,7 @@ from .workspace import (
     WORKTREES_DEPTH,
     git_exclude_file,
     replace_file,
+    same_dir,
     secret_name,
 )
 
@@ -570,6 +571,17 @@ def restore_dropped(tree: Path) -> None:
         LOG.info("restored %d tracked files dropped by an earlier switch", len(names))
 
 
+def remove_worktree(repo: Path, tree: Path) -> None:
+    """`git worktree remove`；工作区不干净、锁定了的 Git 自己会拒绝。
+
+    Git 按字符串核对路径：参数、主仓库登记的、worktree 的 `.git` 指回去的。不分大小写的盘（macOS
+    默认）上，这几处可以只差大小写（工作目录根照节点配置的写，Git 记的是系统给的写法）；仓库是从
+    Linux 节点换过来的就没有 core.ignorecase，Git 会认不出。所以在这样的盘上带着这个配置删。"""
+    folded = same_dir(tree / ".git", tree / ".GIT")
+    options = ("-c", "core.ignorecase=true") if folded else ()
+    git(repo, *options, "worktree", "remove", "--", str(tree))
+
+
 def merged(repo: Path, branch: str, base: str) -> bool:
     main = f"origin/{base}"
     if succeeds(repo, "merge-base", "--is-ancestor", branch, main):
@@ -612,7 +624,7 @@ def prune(repo: Path, tree: Path, base: str | None, now: float) -> bool:
     untracked = [e[3:] for e in entries]
     if untracked and not stash_untracked(repo, tree, untracked, now):
         return False
-    git(repo, "worktree", "remove", "--", str(tree))
+    remove_worktree(repo, tree)
     if branch.startswith(BRANCH_PREFIX):
         git(repo, "branch", "-D", branch)
         return True

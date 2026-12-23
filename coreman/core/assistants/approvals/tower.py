@@ -23,9 +23,12 @@ from typing import Any
 import httpx
 
 from coreman.core.assistants.approvals import attachments, catalog
+from coreman.core.assistants.approvals import detail as details
 from coreman.core.cloud_proxy import tower_gate
 from coreman.core.config import Settings
+from coreman.core.logging import get_logger
 
+log = get_logger(__name__)
 TARGET = "feishu-personal"
 # 调度公共员工（`assistant_ask_bot` 且允许对方改动）的审批单走自己的目标系统。
 DISPATCH_TARGET = "assistant-dispatch"
@@ -179,6 +182,7 @@ async def submit(
     env: str = "",
     effect: str = "",
     rollback: str = "",
+    detail: dict[str, Any] | None = None,
 ) -> Submitted:
     """提交一张单；`external_id` 已有待批的单时 Tower 原地替换内容与请求、作废旧令牌并重新通知。
 
@@ -186,33 +190,41 @@ async def submit(
     7 天），两边按同一个时刻过期。`env`（prod/sand/test/local）、`effect`
     （read/write/grant/irreversible）与 `rollback`（一行）画在卡片头部，只在非空时发：
     不认识它们的 Tower 会拒收整张单。
+
+    `detail` 是新版卡片的结构化内容（见 `detail.py`），只影响显示：不合规就不带，Tower 不认识
+    或不收它时去掉它原样重试一次，不让它拖累审批单。
     """
     extra = {
         key: value
         for key, value in (("env", env), ("effect", effect), ("rollback", rollback))
         if value
     }
-    status, data = await _post(
-        cfg,
-        "/v1/approvals",
-        {
-            **extra,
-            "external_id": external_id,
-            "approvers": [],
-            "abstract": abstract,
-            "content": content,
-            "expires_at": expires_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "request": {
-                "target": cfg.target,
-                "caller": caller,
-                "requester": requester,
-                "method": "POST",
-                "url": url or request_url(cfg, external_id),
-                "body_b64": base64.b64encode(body).decode("ascii"),
-                "summary": abstract,
-            },
+    payload = {
+        **extra,
+        "external_id": external_id,
+        "approvers": [],
+        "abstract": abstract,
+        "content": content,
+        "expires_at": expires_at.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "request": {
+            "target": cfg.target,
+            "caller": caller,
+            "requester": requester,
+            "method": "POST",
+            "url": url or request_url(cfg, external_id),
+            "body_b64": base64.b64encode(body).decode("ascii"),
+            "summary": abstract,
         },
+    }
+    if detail and not details.valid(detail, effect):
+        log.warning("tower_detail_dropped", external_id=external_id, reason="invalid")
+        detail = None
+    status, data = await _post(
+        cfg, "/v1/approvals", {**payload, "detail": detail} if detail else payload
     )
+    if detail and status == 400 and data.get("error") in ("invalid_detail", "invalid_body"):
+        log.warning("tower_detail_dropped", external_id=external_id, reason=data["error"])
+        status, data = await _post(cfg, "/v1/approvals", payload)
     approval_id = data.get("approval_id")
     if status not in (200, 201) or not isinstance(approval_id, str) or not approval_id:
         raise _refused(status, data)
