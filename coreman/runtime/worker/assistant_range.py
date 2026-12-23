@@ -37,6 +37,11 @@ INTRO = (
     "**改了要重新授权**：原来的授权当场作废，授权完成之前助理读不了你的飞书。"
 )
 
+NOT_CONNECTED = (
+    "**你的飞书授权现在没有生效**（已过期、已停止或还没完成），助理读不了你的飞书。"
+    "不改范围也可以点下面的按钮重新授权。\n\n"
+)
+
 
 def _mac(cipher: Cipher, bot_id: uuid.UUID, task_id: int, expires: int, choice: str) -> str:
     return cipher.mac("assistant-message-range", f"{bot_id}:{task_id}:{expires}:{choice}")
@@ -55,8 +60,15 @@ def _text_card(text: str) -> dict[str, Any]:
 
 
 def card(
-    cipher: Cipher, bot_id: uuid.UUID, task_id: int, now: float, current: str
+    cipher: Cipher,
+    bot_id: uuid.UUID,
+    task_id: int,
+    now: float,
+    current: str,
+    *,
+    connected: bool = True,
 ) -> dict[str, Any]:
+    """选范围的卡片。授权没生效（`connected` 为假）时，当前范围也给按钮，按它重新授权。"""
     expires = int(now) + TTL_SECONDS
     card_task = f"personal:{task_id}"
     lines = [
@@ -68,8 +80,12 @@ def card(
     buttons = [
         {
             "tag": "button",
-            "type": "default" if choice == current else "primary",
-            "text": _plain(message_range.TITLES[choice]),
+            "type": "primary" if choice == current or connected else "default",
+            "text": _plain(
+                f"按现在的范围重新授权（{message_range.TITLES[choice]}）"
+                if choice == current
+                else message_range.TITLES[choice]
+            ),
             "behaviors": [
                 {
                     "type": "callback",
@@ -83,15 +99,16 @@ def card(
             ],
         }
         for choice in message_range.RANGES
-        if choice != current
+        if choice != current or not connected
     ]
+    intro = INTRO if connected else NOT_CONNECTED + INTRO
     return {
         "schema": "2.0",
         "task_id": card_task,
         "header": {"template": "turquoise", "title": _plain(TITLE)},
         "body": {
             "elements": [
-                {"tag": "markdown", "content": INTRO + "\n" + "\n".join(lines)},
+                {"tag": "markdown", "content": intro + "\n" + "\n".join(lines)},
                 *buttons,
             ]
         },
@@ -111,7 +128,7 @@ async def intercept(
         return False
     owner = speaker.user_id is not None and speaker.user_id == bot.owner_id
     if owner:
-        current = message_range.view(await message_range.grant_of(session, bot))["message_range"]
+        current = message_range.view(await message_range.grant_of(session, bot))
         await outbox.add(
             session,
             bot_id=bot.id,
@@ -119,7 +136,16 @@ async def intercept(
             kind="send",
             dedupe_key=f"assistant-message-range-card:{ctx.task.id}",
             target={"chat_id": chat_id},
-            payload={"card": card(ctx.cipher, bot.id, ctx.task.id, time.time(), current)},
+            payload={
+                "card": card(
+                    ctx.cipher,
+                    bot.id,
+                    ctx.task.id,
+                    time.time(),
+                    current["message_range"],
+                    connected=current["status"] == "connected",
+                )
+            },
         )
     await tasks.finish(
         session,
