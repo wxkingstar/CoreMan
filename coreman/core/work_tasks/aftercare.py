@@ -217,10 +217,7 @@ async def route(
 
 
 async def led_origin(session: AsyncSession, row: WorkTask) -> WorkTask | None:
-    """这件事是从哪件由调度员经手的事安排下来的（隔了几层也算），没有返回 None。
-
-    原来的群解散了也算（那件事没有了 chat_id）：转不过去由调用方停下等代表人，不当作做完。
-    """
+    """这件事是从哪件由调度员经手的事安排下来的（隔了几层也算），没有返回 None。"""
     code = row.code
     for _ in range(ORIGIN_DEPTH):
         created = await session.scalar(

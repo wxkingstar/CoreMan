@@ -133,6 +133,15 @@ async def start(
         raise WorkTaskError(409, f"{name_of(actor)}没有飞书身份，没法以他的身份去做")
     if as_user is not None:
         triggered_by = {**triggered_by, "act_as": str(as_user.id), "act_as_name": name_of(as_user)}
+    if (
+        row.dispatcher_bot_id is None
+        and row.parent_id is None
+        and bot.group_role == "dispatcher"
+        and bot.platform == "feishu"
+    ):
+        # 派给调度员的事一律由它牵头：巡检、停了接着推、合并上线那一套只认牵头的事。
+        # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
+        row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
     chat_type = "single"
     unreached = False
     silent = silent or quiet
@@ -192,7 +201,11 @@ async def start(
         )
         .returning(InboundEvent.id)
     )
-    if not silent and (row.platform is None or row.chat_id is None):
+    if (
+        not silent
+        and row.dispatcher_bot_id is None
+        and (row.platform is None or row.chat_id is None)
+    ):
         row.platform, row.chat_id = "feishu", chat_id
     if row.claimed_at is None:
         row.claimed_at = now()
