@@ -86,7 +86,7 @@ class Platform:
         if int(number) in self.fail_parts:
             raise requests.ConnectionError
         self.puts.append(int(number))
-        self.uploads[identity]["parts"][int(number)] = data
+        self.uploads[identity]["parts"][int(number)] = data.read()
         return Response(headers={"ETag": "e" + number})
 
     def get(self, url, headers, **_):
@@ -285,3 +285,54 @@ def test_command_script_runs_release_python(tmp_path):
     assert "runtime_daemon.files import main" in script
     assert str(tmp_path / "release/.venv/bin/python") in script
     assert str(tmp_path / "config.json") in script
+
+
+def test_slow_network_can_upload_a_part_longer_than_the_connect_timeout(node, monkeypatch):
+    """真的走一次 HTTP：对端收得慢，整个分片比连接超时久也传得完。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    _run, _platform, workspace, tmp = node
+    got, pause = [], threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_PUT(self):
+            left, digest = int(self.headers["Content-Length"]), hashlib.sha256()
+            while left:
+                block = self.rfile.read(min(left, 1024 * 1024))
+                if not block:
+                    return
+                digest.update(block)
+                left -= len(block)
+                pause.wait(0.1)  # 夹具把 time.sleep 换成了空操作
+            got.append(digest.hexdigest())
+            self.send_response(200)
+            self.send_header("ETag", "e1")
+            self.end_headers()
+
+        def log_message(self, *_args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def put(session, url, data, timeout, **kwargs):
+        assert timeout[0] == 10
+        return session.request("PUT", url, data=data, timeout=(1, 30), **kwargs)
+
+    monkeypatch.setattr(requests.Session, "put", put)
+    source = workspace / "big.bin"
+    source.write_bytes(os.urandom(30 * 1024 * 1024))
+    data_dir = tmp.parents[1]
+    config = json.loads((data_dir / "config.json").read_text())
+    client = files.Client(config, data_dir, "demo", "claude")
+    monkeypatch.setattr(
+        client, "call", lambda *_: {"url": f"http://127.0.0.1:{server.server_port}/p"}
+    )
+    try:
+        part = client.send_part("x", source, 1, source.stat().st_size)
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert part == {"number": 1, "etag": "e1"}
+    assert got == [hashlib.sha256(source.read_bytes()).hexdigest()]
