@@ -769,7 +769,7 @@ def call_template(
         }
     if system.token_delivery == "proxy" and not ctx.direct(system):
         denied = proxy.policy_error(ctx, system, op)
-        template = {
+        template: dict[str, Any] = {
             "mode": "proxy",
             "tool": "systems_call",
             "allowed": denied in (None, proxy.OWNER_APPROVAL),
