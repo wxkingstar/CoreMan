@@ -51,6 +51,8 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 引用回复载入原任务：原任务会话第一轮和最后一轮的回复，session.scalar（自动还原）
     "coreman/core/api_tasks/recall.py": 1,
+    # 「给我的建议」：只取普通员工（Bot.kind == standard）的非私密对话，没有封存
+    "coreman/core/usage_advice.py": 1,
     # 调度单：同一份内容有没有在途的单，session.scalar（自动还原）
     "coreman/core/assistants/approvals/dispatching.py": 1,
     # 审批单：去重、决定与平台自动撤回是 session.scalar（自动还原）；列表、清理附件与取合单的
@@ -209,6 +211,8 @@ COLUMN_REFERENCES = {
     "coreman/core/feishu_docs/consent.py": 1,  # 下划线开头的明文键
     # 知识库读群对话：入站消息和对话记录都只取普通机器人的行（没有封存），个人助理的一概不读
     "coreman/core/kb/chats.py": 3,
+    # 「给我的建议」读本人对话：只取普通员工（Bot.kind == standard）的行，个人助理的不读
+    "coreman/core/usage_advice.py": 4,
     "coreman/core/knowledge/installation.py": 1,  # 明文键 skill_id
     "coreman/core/personal_schedules.py": 1,  # 明文键 user_id
     "coreman/core/reminders.py": 1,  # 明文键 user_id
