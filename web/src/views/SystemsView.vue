@@ -41,7 +41,7 @@ const PROXY_LIMITS = [
   { field: 'proxy_calls_per_turn', label: 'infra.proxyCallsPerTurn', min: 1, max: 20000 },
   { field: 'batch_interval_ms', label: 'infra.batchIntervalMs', min: 0, max: 60000 },
 ] as const
-const empty = (): SystemInput => ({ key: '', name: '', description: '', base_url: '', openapi_url: '', token_provider: 'builtin', token_delivery: 'env', mcp_url: '', companion_skill_id: null, token_audience: '', access_test_url: '', enabled: true, environment: 'production', sort_order: 0, default_for_all_bots: false, allowed_bot_ids: [], ...PROXY_DEFAULTS })
+const empty = (): SystemInput => ({ key: '', name: '', description: '', base_url: '', openapi_url: '', token_provider: 'builtin', token_delivery: 'env', mcp_url: '', companion_skill_id: null, token_audience: '', access_test_url: '', enabled: true, environment: 'production', sort_order: 0, default_for_all_bots: false, allowed_bot_ids: [], own_approval: false, ...PROXY_DEFAULTS })
 const form = reactive(empty())
 const deliveryHints = { env: 'infra.tokenDeliveryEnvHint', proxy: 'infra.tokenDeliveryProxyHint', mcp: 'infra.tokenDeliveryMcpHint' } as const
 // 配套技能要能在授权时直接装上：已启用、免审批、没有必填参数（后端同样校验）
@@ -124,7 +124,7 @@ async function save() {
   try {
     // MCP 系统不用操作目录，其他方式不用 MCP 地址：隐藏的字段不提交旧值
     const mcp = form.token_delivery === 'mcp'
-    const body = { key: form.key, name: form.name, description: form.description, base_url: form.base_url, openapi_url: mcp ? '' : form.openapi_url, token_provider: form.token_provider, token_delivery: form.token_delivery, mcp_url: mcp ? form.mcp_url : '', companion_skill_id: form.companion_skill_id || null, token_audience: form.token_audience, access_test_url: form.access_test_url, enabled: form.enabled, environment: form.environment, sort_order: form.sort_order, default_for_all_bots: form.default_for_all_bots, allowed_bot_ids: restricted.value ? (form.allowed_bot_ids ?? []) : null, batch_write_max: form.batch_write_max, batch_destructive_max: form.batch_destructive_max, proxy_calls_per_turn: form.proxy_calls_per_turn, batch_interval_ms: form.batch_interval_ms }
+    const body = { key: form.key, name: form.name, description: form.description, base_url: form.base_url, openapi_url: mcp ? '' : form.openapi_url, token_provider: form.token_provider, token_delivery: form.token_delivery, mcp_url: mcp ? form.mcp_url : '', companion_skill_id: form.companion_skill_id || null, token_audience: form.token_audience, access_test_url: form.access_test_url, enabled: form.enabled, environment: form.environment, sort_order: form.sort_order, default_for_all_bots: form.default_for_all_bots, allowed_bot_ids: restricted.value ? (form.allowed_bot_ids ?? []) : null, batch_write_max: form.batch_write_max, batch_destructive_max: form.batch_destructive_max, proxy_calls_per_turn: form.proxy_calls_per_turn, batch_interval_ms: form.batch_interval_ms, own_approval: form.own_approval }
     let saved: BusinessSystem
     if (editing.value) {
       if (restricted.value) await ElMessageBox.confirm(t('infra.reclaimWarning'), t('common.confirm'))
@@ -442,6 +442,12 @@ onMounted(load)
           </el-form-item>
           <el-form-item>
             <small>{{ t('infra.proxyLimitsHint') }}</small>
+          </el-form-item>
+          <el-form-item :label="t('infra.ownApproval')">
+            <el-switch
+              v-model="form.own_approval"
+              data-test="own-approval"
+            /><small class="switch-hint">{{ t('infra.ownApprovalHint') }}</small>
           </el-form-item>
         </template>
         <el-form-item

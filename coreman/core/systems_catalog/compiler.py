@@ -22,7 +22,8 @@ from coreman.core.systems_catalog.refs import MAX_DEPTH, Refs, local
 # 5: request bodies that are a whole file (e.g. an image), sent from an upload.
 # 6: `secret_fields`, body fields that only a personal credential form may fill (`x-agent`).
 # 7: `permission_any`, codes of which one is enough (`x-permission-any`).
-COMPILER_VERSION = 7
+# 8: `approval`, `system` when the business system has the request approved itself (`x-agent`).
+COMPILER_VERSION = 8
 RISKS = ("read", "write", "destructive", "financial")
 DEFAULT_MODULE = "default"
 GUIDE_MAX = 2000
@@ -637,6 +638,8 @@ def compile_spec(doc: dict[str, Any], *, spec_url: str, base_url: str) -> Compil
             "secret_fields": [f for f in secret if isinstance(f, str) and f]
             if isinstance(secret, list)
             else [],
+            # The business system answers 202 and runs the request only after its own approval.
+            "approval": "system" if agent.get("approval") == "system" else None,
             "hint": clip(agent.get("hint"), HINT_MAX),
             "aliases": aliases(agent.get("aliases")),
             "deprecated": op.get("deprecated") is True,

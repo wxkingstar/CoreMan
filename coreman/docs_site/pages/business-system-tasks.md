@@ -261,6 +261,7 @@ AI 员工不会直接写你的系统。它按规则准备好写操作后，CoreM
 | `unknown` | 结果不确定，可能已经生效，请在你的系统里核对。 |
 | `not_run` | 确认了但这一项没有执行（例如同一次确认里前面的失败了）。 |
 | `not_allowed` | 不在这次的 `allowed_writes` 里，被拒绝，没有执行。 |
+| `submitted` | 没有发确认卡，请求已发给自带审批的业务系统，执行与否以它的审批为准（见接入规范第 4 节 `approval`）。 |
 
 静默执行的写操作带 `"silent": true`，状态只有 `succeeded`、`failed`、`unknown` 三种。
 
