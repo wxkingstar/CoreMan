@@ -32,6 +32,7 @@ export const router = createRouter({
         { path: '', name: 'home', component: () => import('@/views/HomeView.vue') },
         { path: 'setup', name: 'setup', component: () => import('@/views/SetupView.vue'), meta: { roles: ['platform_admin'] } },
         { path: 'self-reminders', name: 'self-reminders', component: () => import('@/views/SelfRemindersView.vue') },
+        { path: 'my-advice', name: 'my-advice', component: () => import('@/views/MyAdviceView.vue') },
         { path: 'my-assistant', name: 'my-assistant', component: () => import('@/views/MyAssistantView.vue') },
         { path: 'my-feishu', name: 'my-feishu', component: () => import('@/views/MyFeishuView.vue') },
         { path: 'my-wecom', name: 'my-wecom', component: () => import('@/views/MyWecomView.vue') },

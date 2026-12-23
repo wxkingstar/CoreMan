@@ -23,6 +23,7 @@ WRITE_METHODS = ("post", "put", "patch")
 
 # 路径前缀 → 不做成命令的原因。
 ROUTE_EXEMPT = {
+    "/api/me/advice": "使用建议只对本人在管理台里的登录开放（in_person、interactive_user）",
     "/api/me/assistant": "个人助理的内容只对本人在管理台里的登录开放，命令行一律拒绝（in_person）",
     "/api/me/credential-items": "只对管理台本人的登录开放（interactive_user），远程命令行会被拒绝",
     "/api/me/credential-bots": "管理台凭证页的候选员工列表，只对本人登录开放",
