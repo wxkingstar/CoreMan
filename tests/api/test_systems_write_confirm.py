@@ -897,3 +897,87 @@ async def test_work_turn_run_as_someone_else_or_discussing_stages_nothing(
         assert origin is not None
         origin.payload = {k: v for k, v in origin.payload.items() if k != "work_mode"}
         assert await confirm.work_origin(session, origin, uuid.uuid4()) is None
+
+
+def approving(fake: FakeBusinessSystem, *, risk: str = "write") -> None:
+    """createDraft declares that the business system has it approved itself and answers 202."""
+    fake.spec["paths"]["/api/stock/documents"]["post"]["x-agent"] = {  # type: ignore[index]
+        "risk": risk,
+        "approval": "system",
+    }
+    fake.routes[("POST", "/api/stock/documents")] = lambda request: httpx.Response(
+        202, json={"code": 0, "data": {"changeNo": "C1", "status": "pending"}}
+    )
+
+
+async def trust(db_session: AsyncSession) -> None:
+    system = await db_session.get(BusinessSystem, "stock")
+    assert system is not None
+    system.own_approval = True
+    await db_session.commit()
+
+
+async def test_a_write_the_system_approves_itself_is_sent_without_a_card(
+    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    approving(fake)
+    _, user, task = await turn(db_session, app)
+    await trust(db_session)
+    auth = bearer(app, task, user)
+    detail = await call(
+        client, auth, "systems_describe", {"system": "stock", "operation_id": "createDraft"}
+    )
+    assert "业务系统自己审批" in detail["call"]["message"] and "batch" not in detail["call"]
+    found = await call(client, auth, "systems_search", {"query": "createDraft"})
+    assert "由业务系统审批" in found["items"][0]["operation"]
+    [sent] = await stage(client, app, task, user, draft("SKU-9"))
+    assert sent["status"] == 202 and sent["data"]["data"]["changeNo"] == "C1"
+    assert "还没有执行" in sent["message"]
+    assert not await db_session.scalar(select(InteractionState.id))
+    row = await db_session.scalar(select(SystemCall).order_by(SystemCall.id.desc()))
+    assert row is not None and row.outcome == "system_approval_ok" and row.status_code == 202
+
+
+async def test_the_declaration_alone_does_not_skip_the_card(
+    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    approving(fake)
+    _, user, task = await turn(db_session, app)
+    [staged] = await stage(client, app, task, user, draft("SKU-9"))
+    assert staged["status"] == "pending_confirmation"
+    assert not [r for r in fake.requests if r.method == "POST"]
+
+
+@pytest.mark.parametrize("risk", ["destructive", "financial"])
+async def test_riskier_writes_keep_the_card_even_if_the_system_approves(
+    client: httpx.AsyncClient,
+    app: Any,
+    db_session: AsyncSession,
+    fake: FakeBusinessSystem,
+    risk: str,
+) -> None:
+    approving(fake, risk=risk)
+    _, user, task = await turn(db_session, app)
+    await trust(db_session)
+    [staged] = await stage(client, app, task, user, draft("SKU-9"))
+    assert staged["status"] == "pending_confirmation"
+    assert not [r for r in fake.requests if r.method == "POST"]
+
+
+async def test_system_approval_keeps_the_write_grant_and_the_asker(
+    client: httpx.AsyncClient, app: Any, db_session: AsyncSession, fake: FakeBusinessSystem
+) -> None:
+    approving(fake)
+    bot, user, task = await turn(db_session, app, write=False)
+    await trust(db_session)
+    [denied] = await stage(client, app, task, user, draft("SKU-9"))
+    assert denied["error"] == "write_not_allowed"
+    grant = await db_session.get(BotSystemGrant, (bot.id, "stock"))
+    assert grant is not None
+    grant.allow_write = True
+    # A collaboration turn has no asker: no card there, so no write without one either.
+    task.payload = {**task.payload, "collaboration_id": "c1"}
+    await db_session.commit()
+    [refused] = await stage(client, app, task, user, draft("SKU-9"))
+    assert refused["error"] == "confirmation_unavailable"
+    assert not [r for r in fake.requests if r.method == "POST"]
