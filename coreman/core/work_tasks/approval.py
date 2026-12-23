@@ -189,7 +189,7 @@ _TO_LIVE = re.compile(
     re.I | re.A,
 )
 _RELEASES = re.compile(_RELEASE, re.I | re.A)
-_TRIAL = re.compile(r"测试|预览|preview|\b(?:test|dev)\b", re.I | re.A)
+TRIAL = re.compile(r"测试|预览|preview|\b(?:test|dev)\b", re.I | re.A)
 
 
 def ships_code(action: str) -> bool:
@@ -202,7 +202,7 @@ def ships_code(action: str) -> bool:
         if (
             _RELEASES.search(part)
             and (_CODE.search(part) or _BUILD.search(part))
-            and not _TRIAL.search(part)
+            and not TRIAL.search(part)
         ):
             return True
     return False

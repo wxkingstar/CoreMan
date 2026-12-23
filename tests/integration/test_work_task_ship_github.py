@@ -393,7 +393,7 @@ async def test_token_never_filled_is_handed_back(db_session, monkeypatch: pytest
     await db_session.commit()
     await case.tick(15)
     assert question.status == "done" and "一直没填 GitHub 令牌，没有合并" in question.summary
-    assert "重新发合并卡" in await case.note()
+    assert "重新问合并" in await case.note()
 
 
 async def test_a_token_without_access_is_replaced(db_session, monkeypatch: pytest.MonkeyPatch):
