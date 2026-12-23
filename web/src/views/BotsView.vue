@@ -12,7 +12,6 @@ import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
 import QuotaBar from '@/components/QuotaBar.vue'
 import RuntimeDeviceIcon from '@/components/RuntimeDeviceIcon.vue'
-import { cardLabel } from '@/utils/cardTable'
 import { formatDateTime } from '@/utils/format'
 import { providerIcon, providerLabel } from '@/utils/models'
 import { quotaWindows } from '@/utils/runtimeTelemetry'
@@ -281,25 +280,25 @@ onMounted(async () => {
       </div>
     </div>
 
-    <el-radio-group
-      v-model="paged.filters.scope"
-      class="scope"
-      @change="search"
-    >
-      <el-radio-button
-        v-for="s in visibleScopes"
-        :key="s"
-        :data-test="'scope-' + s"
-        :value="s"
-      >
-        {{ t(`bots.scope.${s}`) }}
-      </el-radio-button>
-    </el-radio-group>
-
     <FilterPanel
       v-model:open="filtersOpen"
       :active="activeFilters"
     >
+      <template #beside>
+        <el-radio-group
+          v-model="paged.filters.scope"
+          @change="search"
+        >
+          <el-radio-button
+            v-for="s in visibleScopes"
+            :key="s"
+            :data-test="'scope-' + s"
+            :value="s"
+          >
+            {{ t(`bots.scope.${s}`) }}
+          </el-radio-button>
+        </el-radio-group>
+      </template>
       <el-form
         :inline="true"
         @submit.prevent
@@ -396,12 +395,11 @@ onMounted(async () => {
     <el-table
       v-loading="paged.loading.value"
       :data="paged.items.value"
-      class="cm-cards"
-      :cell-style="cardLabel"
+      class="cm-list bot-list"
     >
       <el-table-column
         min-width="200"
-        class-name="cm-card-title"
+        class-name="cm-r1 cm-grow bot-name"
         :label="t('bots.name')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -421,6 +419,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="230"
+        class-name="cm-r2 cm-grow bot-relay"
         :label="t('bots.relay')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -464,6 +463,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="170"
+        class-name="cm-r2 cm-grow bot-model"
         :label="t('bots.model')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -487,7 +487,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
-        class-name="cm-card-stat"
+        class-name="cm-r3 cm-sub"
         :label="t('bots.team')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -496,7 +496,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="140"
-        class-name="cm-card-stat"
+        class-name="cm-r3 cm-sub cm-dot"
         :label="t('bots.creator')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -505,7 +505,7 @@ onMounted(async () => {
       </el-table-column>
       <el-table-column
         min-width="150"
-        class-name="cm-card-stat"
+        class-name="cm-r1 bot-active"
         :label="t('bots.activeTasks')"
       >
         <template #default="{ row }: { row: BotOut }">
@@ -534,7 +534,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
-        class-name="cm-card-side"
+        class-name="cm-r1"
         :label="t('bots.status')"
         width="90"
       >
@@ -548,7 +548,7 @@ onMounted(async () => {
         </template>
       </el-table-column>
       <el-table-column
-        class-name="cm-card-end"
+        class-name="cm-r3 cm-end bot-actions"
         :label="t('common.actions')"
         width="240"
         :fixed="compact ? false : 'right'"
@@ -685,7 +685,6 @@ onMounted(async () => {
 @media (max-width: 640px) {
   .page-header.cm-page-header > .header-actions { grid-column: 1 / -1; grid-row: 3; justify-self: start; }
 }
-.scope { margin-bottom: 12px; }
 .muted { color: var(--el-text-color-secondary); font-size: 12px; }
 .active-btn { padding: 0; border: 0; background: none; cursor: pointer; }
 .cell-line { display: flex; align-items: center; gap: 6px; }
@@ -709,4 +708,20 @@ onMounted(async () => {
 :global(html.dark) .backend-codex img { filter: invert(1); }
 :global(html.dark) .backend-opencode { background: #e4e4e7; color: #18181b; }
 :global(html.dark) .backend-opencode img { filter: none; }
+/* 手机：名称、任务、开关一行；运行时与模型左右并排；团队、创建者与操作一行。 */
+@media (max-width: 767px) {
+  .cm-page-intro { display: none; }
+  .bot-list :deep(.bot-name .el-button) { --cm-field-height: 24px; padding: 0; font-size: 15px; font-weight: 600; }
+  .bot-list :deep(.bot-name .muted) { display: none; }
+  .bot-list :deep(.bot-active) { white-space: nowrap; }
+  .bot-list :deep(.bot-active .active-btn + .muted) { display: none; }
+  .bot-list :deep(.el-table__body .el-table__row > td.cm-r2) { align-self: flex-start; font-size: 13px; }
+  .bot-list :deep(.el-table__body .el-table__row > td.bot-relay) { flex-grow: 1.35; }
+  .bot-list :deep(.cell-line) { gap: 5px; }
+  .bot-list :deep(.cm-r2 .cell-line > span:not(.health-dot)), .bot-list :deep(.bot-model .cell > div) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bot-list :deep(.quota-reset) { display: none; }
+  .bot-list :deep(.bot-actions .el-button) { --cm-field-height: 26px; margin: 0; padding: 0 7px; border: 0; background: none; color: var(--el-color-primary); font-size: 13px; }
+  .bot-list :deep(.bot-actions .el-button:last-child) { margin-right: -7px; }
+  .bot-list :deep(.bot-actions .el-button--danger) { color: var(--el-color-danger); }
+}
 </style>

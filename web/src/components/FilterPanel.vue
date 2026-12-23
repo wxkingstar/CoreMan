@@ -11,23 +11,30 @@ const compact = useCompactLayout()
 </script>
 <template>
   <div>
-    <el-button
-      v-if="compact"
-      class="filter-toggle"
-      :aria-expanded="open"
-      data-test="filter-toggle"
-      @click="open = !open"
+    <div
+      v-if="compact || $slots.beside"
+      class="filter-bar"
     >
-      {{ active ? t('common.filtersActive', { n: active }) : t('common.filters') }}
-      <el-icon class="el-icon--right">
-        <ArrowUp v-if="open" /><ArrowDown v-else />
-      </el-icon>
-    </el-button>
+      <slot name="beside" />
+      <el-button
+        v-if="compact"
+        class="filter-toggle"
+        :aria-expanded="open"
+        data-test="filter-toggle"
+        @click="open = !open"
+      >
+        {{ active ? t('common.filtersActive', { n: active }) : t('common.filters') }}
+        <el-icon class="el-icon--right">
+          <ArrowUp v-if="open" /><ArrowDown v-else />
+        </el-icon>
+      </el-button>
+    </div>
     <div v-show="!compact || open">
       <slot />
     </div>
   </div>
 </template>
 <style scoped>
-.filter-toggle { margin-bottom: 12px; }
+.filter-bar { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; }
+.filter-toggle { margin-left: auto; }
 </style>

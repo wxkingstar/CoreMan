@@ -3,6 +3,7 @@ import { errorMessage } from '@/utils/errors'
 import ChatLogDetailDrawer from '@/components/chatLogs/ChatLogDetailDrawer.vue'
 import FilterPanel from '@/components/FilterPanel.vue'
 import LoadState from '@/components/LoadState.vue'
+import { ArrowRight } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -11,8 +12,7 @@ import type { BotOut, ChatLogOut, ChatLogStats } from '@/api/types'
 import { usePaged } from '@/composables/usePaged'
 import { useCompactLayout } from '@/composables/useCompactLayout'
 import { latencyOf, statusType, tokensOf, userOf } from '@/utils/chatLogs'
-import { cardLabel } from '@/utils/cardTable'
-import { formatDateTime } from '@/utils/format'
+import { formatClock, formatDateTime } from '@/utils/format'
 
 const { t } = useI18n()
 // 手机宽度下操作列不固定：固定列会盖住其余列。
@@ -369,8 +369,7 @@ defineExpose({ paged, openDetail })
         <el-table
           v-loading="paged.loading.value"
           :data="paged.items.value"
-          class="cm-cards"
-          :cell-style="cardLabel"
+          class="cm-list log-list"
           row-key="id"
           @row-click="onRowClick"
         >
@@ -394,22 +393,22 @@ defineExpose({ paged, openDetail })
             </div>
           </template>
           <el-table-column
-            class-name="cm-card-stat card-time"
+            class-name="cm-r3 cm-sub"
             :label="t('chatLogs.time')"
             width="180"
           >
             <template #default="{ row }: { row: ChatLogOut }">
-              {{ formatDateTime(row.request_at) }}
+              {{ compact ? formatClock(row.request_at) : formatDateTime(row.request_at) }}
             </template>
           </el-table-column>
           <el-table-column
             prop="bot_name"
-            class-name="cm-card-title card-bot"
+            class-name="cm-r1 log-bot"
             :label="t('chatLogs.bot')"
             width="150"
           />
           <el-table-column
-            class-name="cm-card-stat"
+            class-name="cm-r1 cm-grow cm-sub"
             :label="t('chatLogs.user')"
             width="140"
           >
@@ -418,7 +417,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-stat"
+            class-name="cm-r3 cm-sub cm-dot"
             :label="t('chatLogs.chatType')"
             width="100"
           >
@@ -427,7 +426,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-plain card-message"
+            class-name="cm-r2 log-message"
             :label="t('chatLogs.message')"
             min-width="220"
           >
@@ -436,7 +435,7 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-side"
+            class-name="cm-r1 cm-end"
             :label="t('chatLogs.status')"
             width="110"
           >
@@ -450,25 +449,25 @@ defineExpose({ paged, openDetail })
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-stat"
+            class-name="cm-r3 cm-sub cm-dot"
             :label="t('chatLogs.latency')"
             width="110"
           >
             <template #default="{ row }: { row: ChatLogOut }">
-              {{ latencyOf(row.latency_ms) }}
+              {{ compact && row.latency_ms !== null ? `${(row.latency_ms / 1000).toFixed(1)} s` : latencyOf(row.latency_ms) }}
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-stat"
+            class-name="cm-r3 cm-grow cm-sub cm-dot log-tokens"
             :label="t('chatLogs.tokens')"
             width="120"
           >
             <template #default="{ row }: { row: ChatLogOut }">
-              {{ tokensOf(row) }}
+              {{ tokensOf(row) }}{{ compact ? ' Token' : '' }}
             </template>
           </el-table-column>
           <el-table-column
-            class-name="cm-card-end"
+            class-name="cm-r1 log-open"
             :label="t('common.actions')"
             width="100"
             :fixed="compact ? false : 'right'"
@@ -478,9 +477,15 @@ defineExpose({ paged, openDetail })
                 link
                 type="primary"
                 :data-test="'row-' + row.id"
+                :aria-label="t('chatLogs.detail')"
                 @click.stop="openDetail(row.id)"
               >
-                {{ t('chatLogs.detail') }}
+                <el-icon v-if="compact">
+                  <ArrowRight />
+                </el-icon>
+                <template v-else>
+                  {{ t('chatLogs.detail') }}
+                </template>
               </el-button>
             </template>
           </el-table-column>
@@ -576,11 +581,15 @@ defineExpose({ paged, openDetail })
 .keyword-window { margin-bottom: 12px; }
 /* el-table 的空状态文字行高 60px，是给一行短字用的；这里是一句话加一个按钮。 */
 .keyword-window-empty { padding: 16px 0; line-height: 1.6; }
-/* 手机卡片：消息内容紧跟首行、最多两行；时间放到最后。 */
+/* 手机：员工、用户、状态一行；消息最多两行；时间、耗时等一行小字。筛选按钮放到标题右侧。 */
 @media (max-width: 767px) {
-  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-bot) { font-weight: 600; }
-  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-message) { order: 1; }
-  .chat-logs-view :deep(.el-table__body .el-table__row > td.card-time) { order: 3; }
-  .preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; }
+  .chat-logs-view { position: relative; }
+  .cm-page-intro { display: none; }
+  .chat-logs-view :deep(.filter-toggle) { position: absolute; top: -6px; right: 0; }
+  .chat-logs-view :deep(.filter-bar) { margin: 0; }
+  .log-list :deep(.log-bot) { font-weight: 600; }
+  .log-list :deep(.el-table__body .el-table__row > td.log-message) { flex: 0 0 100%; }
+  .log-list :deep(.log-open .el-button) { --cm-field-height: 24px; min-width: 0; padding: 0; color: var(--cm-muted); }
+  .log-list .preview { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
 }
 </style>
