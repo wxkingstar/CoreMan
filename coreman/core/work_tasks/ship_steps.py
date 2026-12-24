@@ -851,12 +851,12 @@ async def dispatch(
     at: datetime,
     *,
     sha: str,
-    check: Callable[[], Awaitable[Failed | None]] | None = None,
+    check: Callable[[], Awaitable[Failed | Later | None]] | None = None,
 ) -> Result:
     """用他的令牌触发登记的发布流程，拿到运行编号写进 `memo["run"]`（之后由 `track` 跟）。
 
     触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。`check`：确定还没
-    触发、马上要触发时再核对一次，不能发的返回原因。
+    触发、马上要触发时再核对一次，不能发的返回原因，要再等等的过一会儿再来。
     """
     repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     runs = f"{repo}/actions/workflows/{workflow}/runs"

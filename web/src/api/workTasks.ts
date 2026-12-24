@@ -11,7 +11,11 @@ export interface WorkTaskAskItem {
   /** 推荐的选项 key；没有推荐时是空字符串。 */
   recommended: string
 }
-export interface WorkTaskPlanPr { number: number; title: string; url: string; by: string }
+export interface WorkTaskPlanPr {
+  number: number; title: string; url: string; by: string
+  /** 那件任务的放行人同意的是复测通过后再上线，现在还没通过。 */
+  untested?: boolean
+}
 
 export interface WorkTaskReleasePlan {
   prs?: WorkTaskPlanPr[]

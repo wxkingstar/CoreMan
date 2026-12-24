@@ -157,6 +157,10 @@ def _merged_at(root: WorkTask, key: str) -> Any:
     )
 
 
+UNTESTED = "合并了，还没在测试环境复测通过"
+RETESTING = "合并了，正在等测试环境的复测结论"
+
+
 async def _not_agreed(
     session: AsyncSession, root: WorkTask, repo: str, env: str, number: int
 ) -> str:
@@ -200,10 +204,51 @@ async def _not_agreed(
                     session, root, event, "release", same
                 ):
                     if card.get("verify") and not await retest.cleared(session, event):
-                        return "合并了，还没在测试环境复测通过"
+                        doing = await ship.busy(
+                            session, root, repo_url=str(card["repo_url"]), env=str(card["env"])
+                        )
+                        return RETESTING if doing else UNTESTED
                     return ""
             return upto or ("只同意了合并，没同意上线" if merged_only else "放行人没同意它上线")
     return upto or ("只同意了合并，没同意上线" if merged_only else "还没有放行人同意它上线")
+
+
+def retesting(why: str) -> bool:
+    """只差别的任务正在做的复测（见 `_not_agreed`）：等它有了结论再看。"""
+    return why.endswith(RETESTING)
+
+
+def untested(why: str) -> bool:
+    """差的是上线前的复测，不管还在不在做。"""
+    return why.endswith((RETESTING, UNTESTED))
+
+
+async def note_untested(
+    session: AsyncSession, repo: str, env: str, prs: list[dict[str, Any]]
+) -> None:
+    """卡上列的别的任务的 PR 里，放行人同意的是复测通过后再上线、现在还没通过的：写明
+    （`untested`），点了同意就跟着一起上线了。"""
+    by_number = {int(pr["number"]): pr for pr in prs}
+    if not by_number:
+        return
+    any_of = "|".join(map(str, by_number))
+    pattern = re.escape(f"github.com/{repo}/pull/") + rf"(?:{any_of})(?!\d)"
+    asked = cast(WorkTaskEvent.agent_detail["merge"], Text)
+    rows = await session.execute(
+        select(WorkTask, WorkTaskEvent.agent_detail["merge"])
+        .join(WorkTaskEvent, WorkTaskEvent.work_task_id == WorkTask.id)
+        .where(WorkTaskEvent.kind == "answer", asked.regexp_match(pattern, flags="i"))
+    )
+    seen = set()
+    for row, merge in rows:
+        root = await delivery.root_of(session, row)
+        urls = [str(card.get("pr_url") or "") for card in merge_review.each(merge)]
+        for number in numbers(repo, urls) & set(by_number):
+            if (root.id, number) in seen:
+                continue
+            seen.add((root.id, number))
+            if untested(await _not_agreed(session, root, repo, env, number)):
+                by_number[number]["untested"] = True
 
 
 def _listed(card: dict[str, Any]) -> set[int]:
