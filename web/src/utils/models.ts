@@ -41,7 +41,9 @@ export function compatibleProtocols(backend: string, endpoints: Partial<Record<s
 
 /** 实例是否有有效的外部供应商绑定（绑定与供应商都启用）。 */
 export function hasValidProviderBinding(row: { provider_bindings?: ProviderBindingSummary[] } | null | undefined): boolean {
-  return !!row?.provider_bindings?.some(binding => binding.is_active && binding.provider_active)
+  return !!row?.provider_bindings?.some(binding =>
+    binding.is_active && binding.provider_active && (binding.effective_models?.length ?? 0) > 0,
+  )
 }
 
 /** 实例是否被后端标记为不可用；有有效外部绑定的纯外部 API 节点不因未登录订阅而被挡下。 */

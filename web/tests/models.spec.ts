@@ -29,6 +29,7 @@ describe('external provider model helpers', () => {
     expect(hasValidProviderBinding(relay({ provider_bindings: [binding()] }))).toBe(true)
     expect(hasValidProviderBinding(relay({ provider_bindings: [binding({ is_active: false })] }))).toBe(false)
     expect(hasValidProviderBinding(relay({ provider_bindings: [binding({ provider_active: false })] }))).toBe(false)
+    expect(hasValidProviderBinding(relay({ provider_bindings: [binding({ effective_models: [] })] }))).toBe(false)
   })
 
   it('does not block a login_required runtime that still has a valid external binding', () => {

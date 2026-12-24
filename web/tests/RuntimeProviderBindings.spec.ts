@@ -186,6 +186,21 @@ describe('RuntimeProviderBindings', () => {
     wrapper.unmount()
   })
 
+  it('disables providers already bound to this instance when adding another binding', async () => {
+    const p1 = provider()
+    const p2 = provider({ id: 'p2', slug: 'second', display_name: 'Second' })
+    const wrapper = mountBindings({ backend: backend('claude', { provider_bindings: [binding()] }), providers: [p1, p2] })
+    const vm = wrapper.vm as unknown as {
+      openCreate: () => void; openEdit: (b: ProviderBindingOut) => void; isProviderDisabled: (id: string) => boolean
+    }
+    vm.openCreate()
+    expect(vm.isProviderDisabled('p1')).toBe(true)
+    expect(vm.isProviderDisabled('p2')).toBe(false)
+    vm.openEdit(binding())
+    expect(vm.isProviderDisabled('p1')).toBe(false)
+    wrapper.unmount()
+  })
+
   it('requires at least one allowed model, then creates, edits, and unbinds a provider', async () => {
     const error = vi.spyOn(ElMessage, 'error').mockImplementation(() => ({ close: () => {} }) as never)
     const wrapper = mountBindings()

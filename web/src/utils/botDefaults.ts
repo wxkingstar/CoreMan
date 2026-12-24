@@ -56,7 +56,8 @@ export function pickDefaultRelay(rows: RelayOut[]): RelayOut | null {
   }
   const key = (r: RelayOut) => [r.health_status === 'healthy' ? 0 : 1, used(r) < AMPLE_USED_PCT ? 0 : 1, rank(r), used(r)]
   const candidates = rows.filter(r => !relayUnavailable(r) && r.runtime_online !== false && r.effective_models.length > 0
-    && !r.assistant_pool && (!['down', 'timeout', 'auth_fail'].includes(r.health_status) || hasValidProviderBinding(r)))
+    && !r.assistant_pool && !['down', 'timeout'].includes(r.health_status)
+    && (r.health_status !== 'auth_fail' || hasValidProviderBinding(r)))
   candidates.sort((a, b) => {
     const ka = key(a)
     const kb = key(b)
