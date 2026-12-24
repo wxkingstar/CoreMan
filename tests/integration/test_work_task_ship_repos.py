@@ -510,6 +510,7 @@ async def test_only_developers_are_asked_for_a_token(
     assert question.status == "done" and asked == []
     note = await case.note()
     assert "向发布服务申请权限，不要请他填 GitHub 令牌；批下来后再把这张卡照原样问一次" in note
+    assert "先把没合成的拿掉" not in note
 
 
 async def test_token_is_sorted_out_before_anything_is_merged(

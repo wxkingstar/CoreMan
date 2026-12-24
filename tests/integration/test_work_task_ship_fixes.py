@@ -261,11 +261,18 @@ async def test_the_gateway_waits_for_github_to_look_at_the_next_one(
 
     monkeypatch.setattr(mcp_client, "call_tool", call)
     _reader(case, monkeypatch)
+    # 合并之前也等它算完，等了多久和后面的分开算。
+    second["mergeable"] = None
     question = await case.approve(FIXES, "merge_ok")
     await case.tick()
+    assert case.gateway.calls == []
+    second["mergeable"] = True
+    await case.tick(5)
     assert case.gateway.calls == [7] and question.status == "waiting"
     if then == "unknown":
-        await case.tick(ship_steps.UNKNOWN_WAIT.total_seconds())
+        await case.tick(ship_steps.UNKNOWN_WAIT.total_seconds() - 1)
+        assert case.gateway.calls == [7]
+        await case.tick(5)
         assert case.gateway.calls == [7, 8] and question.status == "done"
         assert "web#7 已合并，web#8：合并没成功：GitHub 还没算出" in question.summary
         return
