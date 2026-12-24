@@ -1418,13 +1418,18 @@ async def _on_review(
     )
 
 
+def merge_command(body: Any) -> bool:
+    """这条评论就是合并口令，不是在说别的。"""
+    return str(body or "").strip().lower() == MERGE_COMMAND
+
+
 async def _on_comment(
     session: AsyncSession, ev: GithubWebhookEvent, cfg: Config, client: httpx.AsyncClient
 ) -> str:
     p = ev.payload or {}
     if ev.action != "created":
         return "ignored: not a new comment"
-    if str(p.get("body") or "").strip().lower() != MERGE_COMMAND:
+    if not merge_command(p.get("body")):
         from coreman.core.work_tasks import pr_talk  # 它引用本模块
 
         return await pr_talk.heard(session, ev)

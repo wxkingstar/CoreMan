@@ -128,7 +128,8 @@ async def _spoke_since(
     login: str,
     at: datetime,
 ) -> bool:
-    """批准（`at`）之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过。"""
+    """批准（`at`）之后他又在 PR 上说过话：写了评审意见，或留了言。读不到的当说过；只评论了
+    合并口令的是又同意了一次，不算。"""
     who = login.lower()
     if any(
         r.login.lower() == who and r.state == "commented" and (r.at is None or r.at > at)
@@ -143,7 +144,11 @@ async def _spoke_since(
             GithubWebhookEvent.received_at >= at,
         )
     )
-    if any(str((event.payload or {}).get("user") or "").lower() == who for event in events):
+    said = [event.payload or {} for event in events]
+    if any(
+        str(p.get("user") or "").lower() == who and not github_hooks.merge_command(p.get("body"))
+        for p in said
+    ):
         return True
     cfg = github_hooks.config()
     if cfg.token:
@@ -154,7 +159,11 @@ async def _spoke_since(
             rows = await github_hooks._peek(client, cfg.token, path)
         if not isinstance(rows, list) or len(rows) >= PAGE:
             return True
-        return any(github_hooks._login(row.get("user")).lower() == who for row in rows)
+        return any(
+            github_hooks._login(row.get("user")).lower() == who
+            and not github_hooks.merge_command(row.get("body"))
+            for row in rows
+        )
     return False
 
 

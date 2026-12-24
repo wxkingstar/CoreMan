@@ -752,6 +752,28 @@ async def test_his_later_words_on_the_pr_outweigh_the_approval(
     assert out.get("code") and "skipped" not in out, out
 
 
+@pytest.mark.parametrize("token", [True, False])
+async def test_a_merge_command_after_the_approval_is_not_another_opinion(
+    db_session, monkeypatch, token
+):
+    """他批准之后又评论了合并口令：两次说的都是同意，不再发卡问他。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await maker(s)
+    await _bob_on_github(s)
+    if token:
+        hub.reviews = [_review()]
+    else:
+        hub.cfg = github_hooks.Config()
+        await _approved_in_events(s)
+    await _said(s, " /Merge\n", at=utcnow() + timedelta(seconds=5))
+    hub.comments[7] = [
+        {"user": {"login": "bob-gh"}, "created_at": utcnow().isoformat(), "body": "/merge"}
+    ]
+    out = await _ask(s)
+    assert out.get("skipped") == "approved", out
+
+
 @pytest.mark.parametrize("why", ["review", "others_unread", "unreadable"])
 async def test_what_was_said_after_the_approval_is_looked_at(db_session, monkeypatch, why):
     """批准之后他又写了评审意见、别人的话还没人看过、评论读不到：都不当他点过。"""

@@ -187,6 +187,9 @@ async def _close(
         kept = True
         if turn is not None:
             await turns.keep(session, row, turn)
+    elif kept and turn is not None and results.carries(turn):
+        # 它带着的动静、别人的话没人看到：放回任务上，下一轮再带。
+        results.put_back(row, turn, own=True)
     if not kept and turn is not None and await turns.merge(session, row, turn):
         # 后面还排着他的一轮：说明并进去，以那一轮为准，不在这里先停下找人。
         kept, text = True, f"{text}，说明并进后面排着的一轮"
@@ -292,7 +295,10 @@ async def resolve(
     if reason is not None or relay is None:
         await _close(session, row, reason or "", ctx.task.id, ctx.public_base_url)
         await tasks.finish(session, ctx.task.id, status="failed", error_code="work_unavailable")
-        if flow.waiting_for_children(row):
+        turn = await session.get(Task, ctx.task.id)
+        if flow.waiting_for_children(row) and (
+            not _given_back(turn, "error") or await flow.all_in(session, row)
+        ):
             await flow.hand_over(session, row, base_url=ctx.public_base_url)
         return None
     parts = [p for p in (event.payload.get("parts") or []) if isinstance(p, dict)]
@@ -1363,14 +1369,13 @@ async def settle_turn(
     if code and log_status == "success":
         await tasks.release_redo(session, bot_id, work_session_key(code))
     handed = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
+    turn = await session.get(Task, chat_task_id)
     if (
         handed is not None
         and handed.assignee_bot_id == bot_id
-        # 被人停掉的一轮：存着的留给下一轮，不当场又开一轮。
-        and (log_status != "stopped" or await flow.all_in(session, handed))
+        and (not _given_back(turn, log_status) or await flow.all_in(session, handed))
     ):
         await flow.hand_over(session, handed, base_url=base_url)
-    turn = await session.get(Task, chat_task_id)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
         if row is not None and row.assignee_bot_id == bot_id:
@@ -1383,6 +1388,13 @@ async def settle_turn(
                 base_url=base_url,
             )
     return state
+
+
+def _given_back(turn: Task | None, log_status: str) -> bool:
+    """被人停掉的一轮，或没做成、带着的放回了任务上（见 `results.put_back`）：存着的留给下一轮，
+    不当场又开一轮。没做成的原因多半还在，当场再开会一遍遍地断。"""
+    failed = log_status not in ("success", "ask_user")
+    return log_status == "stopped" or (failed and turn is not None and turns.taken(turn))
 
 
 def _approval_unsent(session: AsyncSession, wanted: WorkTaskEvent | None) -> None:
@@ -1438,10 +1450,10 @@ async def _settle_turn(
     if log_status in ("success", "ask_user"):
         # 这一轮里它自己读过结果的子任务：不用再交，也不用再等。
         waits.drop(row, codes=await results.drop_read(session, row, run))
-    stopped = log_status == "stopped"
+    stopped, returned = log_status == "stopped", False
     if stopped and (gone := await session.get(Task, chat_task_id)) is not None:
         await session.refresh(gone, ["payload"])  # 叫停的那边可能刚把说明收走（见 `turns.taken`）
-        results.put_back(row, gone)
+        returned = results.put_back(row, gone)
     before_ask, before_status = row.ask, row.status
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
     # 编号按要求写成了任务页链接：判断开头和记成一句话时都只看编号。
@@ -1542,8 +1554,10 @@ async def _settle_turn(
             _approval_unsent(session, wanted)
         if not queued:
             await _outdated(session, row)  # 它另外登记了要等的：先前留着的不作数了
-        if broken is not None:
-            await spare(broken)
+        if broken is not None and not await spare(broken) and unread:
+            # 员工自己报错的不重来：它带着的并进后面排着的一轮，并不进去的放回任务上。
+            if not await turns.merge(session, row, broken):
+                results.put_back(row, broken, own=True)
         # 留给后面那一轮去定的，卡先不发：它没有改主意时照留着的发，不会发两次。
         told = (
             await _tool_event(session, row, chat_task_id, "stuck")
@@ -1557,7 +1571,7 @@ async def _settle_turn(
             # 同一轮里登记了等待、又报了卡住：两样都算，该找人就找人，在等的照旧等。
             await _stuck_too(session, row, told, base_url)
         await session.flush()
-        if not stopped or await flow.all_in(session, row):
+        if not _given_back(broken, log_status) or await flow.all_in(session, row):
             if not results.leads(row):
                 # 它说接着等时，等的子任务已经有了结果、还没交回它：这就交回（见 wait_for）。
                 await flow.resume_parent(session, row.id, base_url=base_url)
@@ -1653,7 +1667,9 @@ async def _settle_turn(
             return await _parked(
                 session, row, run, before_ask, before_status, failure, now, base_url
             )
-        if last is not None and not (unread or (stopped and await _unseen(session, row))):
+        if last is not None and not (
+            unread or returned or (stopped and await _unseen(session, row))
+        ):
             # 还有没看过的（这一轮带着却没跑成，或被人停掉后放回来了）：不照留着的办，停下等人，
             # 留着的等看过的那一轮再定。
             return await replay(last, broken=broken)

@@ -313,6 +313,12 @@ def news(text: str) -> list[dict[str, Any]]:
     return [{"news": text.strip()}] if text.strip() else []
 
 
+def said_in(*lost: Task) -> list[dict[str, Any]]:
+    """这几轮带着的、别人在子任务上说的话和平台告诉它的动静：说明并进新的一轮时一起记过去，新的
+    一轮再停下时才放得回来。"""
+    return [item for turn in lost for item in (turn.payload or {}).get(SAID_KEY) or []]
+
+
 def said_with(*payloads: dict[str, Any]) -> dict[str, Any]:
     """几轮并成一轮：各自带着的、别人在子任务上说的话合在一起。"""
     said = [item for payload in payloads for item in payload.get(SAID_KEY) or []]
@@ -405,11 +411,12 @@ async def again(
     *,
     head: str,
     before: str = "",
+    said: list[dict[str, Any]] | None = None,
     run_after: datetime | None = None,
     extra: dict[str, Any] | None = None,
 ) -> bool:
     """照原样再排一次：同一条消息、同一个身份，说明换成 `head` 接上原来要办的事（`before` 是并给
-    它的、更早断掉的）。一轮最多再排一次，返回这次排了没有。"""
+    它的、更早断掉的，`said` 见 `said_in`）。一轮最多再排一次，返回这次排了没有。"""
     payload = {k: v for k, v in (turn.payload or {}).items() if k in _CARRIED}
     if not _handed(turn):
         # 直接找它说的、点完卡续接的：再排的是平台交给它的一轮，仍以原来那个人的身份做。
@@ -442,6 +449,7 @@ async def again(
                 "work_note": with_original(head, original),
                 ORIGINAL_KEY: fit(original, NOTE_LIMIT),
                 **_beside(before, str(payload.get(OTHERS_KEY) or "")),
+                **said_with({SAID_KEY: said}, payload),
                 "serialize_session": True,
                 **(extra or {}),
             },
@@ -450,15 +458,19 @@ async def again(
     return made is not None
 
 
-async def regroup(session: AsyncSession, lost: Iterable[Task]) -> list[tuple[Task, str]]:
-    """断掉的几轮重来时，前面一轮能并进后面一轮的就并：返回要重来的每一轮，和并给它的话。"""
-    groups: list[tuple[Task, str]] = []
+async def regroup(
+    session: AsyncSession, lost: Iterable[Task]
+) -> list[tuple[Task, str, list[dict[str, Any]]]]:
+    """断掉的几轮重来时，前面一轮能并进后面一轮的就并：返回要重来的每一轮，和并给它的话（后一样
+    见 `said_in`）。"""
+    groups: list[tuple[Task, str, list[dict[str, Any]]]] = []
     for turn in lost:
-        before = ""
+        before, said = "", []
         if groups and await _folds_into(session, groups[-1][0], turn):
-            earlier, more = groups.pop()
+            earlier, more, told = groups.pop()
             before = join(more, await original_note(session, earlier))
-        groups.append((turn, before))
+            said = [*told, *said_in(earlier)]
+        groups.append((turn, before, said))
     return groups
 
 
@@ -481,6 +493,10 @@ async def keep(session: AsyncSession, row: WorkTask, turn: Task) -> None:
     data = dict(row.delivery or {})
     kept = list(data.get("github_wake") or [])
     if not from_platform(turn):
+        # 有人直接找它说的：他那句不留，它带走的动静、结果放回任务上。
+        from coreman.core.work_tasks import results  # 它引用本模块
+
+        results.put_back(row, turn, own=True)
         return
     withdrawn = await _withdrawn(session, row, turn)
     if any(item.get("turn") == turn.id for item in kept):
@@ -607,19 +623,22 @@ async def left_over(
     silent: bool,
     plain: bool = True,
     spoken: bool = False,
-) -> str:
+) -> tuple[str, list[dict[str, Any]]]:
     """要新排一轮：任务上记着的、断了还没重来的几轮，说明并进新的这一轮，返回并进来的
-    （没有返回空串）。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮前面。
+    （没有返回空串）和它们的 `said_in`。并不进去的（见 `_folds`）照原样另排一轮，排在新的这一轮
+    前面。
 
     `spoken`：这一轮是人说了话才排的：插进来断了、排在以后重来的那些也一起（见 `wakeups.redo`），
     不能让他后说的话先办、之前说的反而放到以后。平台自己叫的不管它们，到时间照样重来。
     """
-    told = []
+    told: list[str] = []
+    said: list[dict[str, Any]] = []
     for turn in await parked_turns(session, row):
         if await _folds(
             session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
         ):
             told.append(await original_note(session, turn))
+            said += said_in(turn)
         else:
             await again(session, row, turn, head=INTERRUPTED)
     for turn in await _postponed(session, row) if spoken else []:
@@ -627,10 +646,11 @@ async def left_over(
             session, turn, platform_user_id=platform_user_id, plain=plain, silent=silent
         ):
             told.append(await original_note(session, turn))
+            said += said_in(turn)
             await tasks.finish(session, turn.id, status="cancelled", error_code="merged")
         elif (turn.payload or {}).get("platform_user_id") == platform_user_id:
             turn.run_after = now()
-    return join(*told)
+    return join(*told), said
 
 
 async def _postponed(session: AsyncSession, row: WorkTask) -> list[Task]:

@@ -1083,8 +1083,10 @@ async def _restart(
     user: User | None = None,
     detail: dict[str, Any] | None = None,
     quiet: bool = False,
+    said: list[dict[str, Any]] | None = None,
 ) -> bool:
-    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声（见 execute.start）。"""
+    """叫执行员工接着做。`quiet`：复查审批这样多半没进展的一轮，不出声；`said`：说明里带着的别人的
+    话、动静（见 execute.start）。"""
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None or not bot.enabled:
         return False
@@ -1116,6 +1118,7 @@ async def _restart(
                 silent=unheard,
                 quiet=quiet and not unheard,
                 as_user=as_user,
+                said=said,
             )
     except WorkTaskError as exc:
         # 保存点回滚让行过期：先重新读，再改回原样。
@@ -1148,11 +1151,13 @@ async def _redo_lost(
         return False
     groups = await turns.regroup(session, await turns.parked_turns(session, row))
     original, replay = "", bool(groups) and await turns.replays(session, groups[-1][0])
+    said: list[dict[str, Any]] = []
     if groups and not replay:
-        last, before = groups.pop()
+        last, before, told = groups.pop()
         original = turns.join(before, await turns.original_note(session, last))
-    for turn, before in groups:
-        await turns.again(session, row, turn, head=head, before=before)
+        said = [*told, *turns.said_in(last)]
+    for turn, before, told in groups:
+        await turns.again(session, row, turn, head=head, before=before, said=told)
     if replay:
         waits.queue(row, bot.name)
         return True
@@ -1164,6 +1169,7 @@ async def _redo_lost(
         original=original,
         detail=detail,
         quiet=await _interrupted_quietly(session, row),
+        said=said,
     )
 
 

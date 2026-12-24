@@ -1445,7 +1445,7 @@ async def hand_off(
     if plain:
         # 汇总讨论、只读排查的那种不接着推进这件事，不带。
         kept = await github_hooks.with_missed(session, row, kept)
-    left = await turns.left_over(
+    left, lost = await turns.left_over(
         session,
         row,
         platform_user_id=requester_pid,
@@ -1479,7 +1479,7 @@ async def hand_off(
                 "work_task_id": row.id,
                 "work_note": note,
                 **told,
-                **turns.said_with({turns.SAID_KEY: turns.news(kept)}),
+                **turns.said_with({turns.SAID_KEY: [*lost, *turns.news(kept)]}),
                 "work_trigger": "dispatch",
                 "bot_key": bot.bot_key,
                 "platform_user_id": requester_pid,

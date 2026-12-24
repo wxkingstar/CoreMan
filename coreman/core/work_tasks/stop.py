@@ -46,20 +46,23 @@ async def stop_turns(session: AsyncSession, row: WorkTask, reason: str) -> bool:
     if row.assignee_bot_id is None:
         return False
     key = work_session_key(row.code)
-    live = await session.scalars(
-        select(Task.id)
-        .where(
-            Task.bot_id == row.assignee_bot_id,
-            Task.session_key == key,
-            Task.status.in_(tasks.OPEN),
+    live = list(
+        await session.scalars(
+            select(Task.id)
+            .where(
+                Task.bot_id == row.assignee_bot_id,
+                Task.session_key == key,
+                Task.status.in_(tasks.OPEN),
+            )
+            .order_by(Task.id)
         )
-        .order_by(Task.id)
     )
     stopped = [turn_id for turn_id in live if await tasks.request_cancel(session, turn_id, reason)]
-    for turn_id in stopped:
+    for turn_id in live:
         turn = await session.get(Task, turn_id)
         assert turn is not None
-        results.put_back(row, turn, own=True)
+        # 之前就有人点了停止、还没停下的也收：等它停下时任务已经不归这位员工，不会再收。
+        results.put_back(row, turn, own=turn_id in stopped)
     closed = await background_runs.close_for_session(session, row.assignee_bot_id, key, "user")
     return bool(stopped) or closed is not None
 

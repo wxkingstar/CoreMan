@@ -13,26 +13,45 @@ from coreman.core.db.models import OutboxItem, Task, User, UserReached, WorkTask
 from coreman.core.db.session import make_session_factory
 from coreman.core.systems_catalog import confirm
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import execute, flow, github_hooks, pr_state, recover, service, stop
+from coreman.core.work_tasks import (
+    execute,
+    flow,
+    github_hooks,
+    pr_state,
+    recover,
+    service,
+    sources,
+    stop,
+    unsettled,
+)
 from coreman.runtime.worker.chat import work
 from tests.integration.test_work_task_control import _click
-from tests.integration.test_work_task_events_together import BLUE, REMARK, _holding, _says
+from tests.integration.test_work_task_events_together import BLUE, REMARK, _drain, _holding, _says
 from tests.integration.test_work_task_github_hooks import HEAD, _handed_to_staff, _turns
 from tests.integration.test_work_task_merge_ready import _questions
+from tests.integration.test_work_task_no_gaps import (
+    _breaks,
+    _group_message,
+    _lead_on_a_live_node,
+    _redone,
+)
+from tests.integration.test_work_task_patrol import _finish_runs
 from tests.integration.test_work_task_people import NEW, _edit, _lapses, _other_employee, _parked
 from tests.integration.test_work_task_people import _employee as _works
 from tests.integration.test_work_task_pr_news import MINUTE, Hub, check, ci, maker, tick
 from tests.integration.test_work_task_pr_talk import _comment as _on_the_pr
 from tests.integration.test_work_task_pr_talk import _quiet_down
-from tests.integration.test_work_task_results import REPORT, _notes, _ready, _runs
+from tests.integration.test_work_task_results import REPORT, WORDS, _notes, _ready, _runs
 from tests.integration.test_work_task_results_kept import _employee, _stops
 from tests.integration.test_work_task_waits import (
     BASE,
     _call,
+    _child,
     _child_done,
     _ends,
     _lead,
     _opens,
+    _speaks,
     _webhook_on,  # noqa: F401 整个文件都当作开了 webhook
 )
 
@@ -111,7 +130,227 @@ async def test_what_a_turn_took_along_comes_back_when_it_is_stopped(db_session, 
     assert after.payload["work_note"].count(NEW) == 1
 
 
+def _news(s) -> None:
+    """PR 有冲突，员工手上正忙：先存着，下一轮一起交。"""
+    github_hooks._queue(s.row, utcnow(), NEW, what="conflict", pr="acme/shop#7", head=HEAD)
+
+
+async def _kept(s) -> int:
+    """那条动静现在有几份：存在任务上的、写在排着的说明里的。"""
+    await s.db.refresh(s.row)
+    return str(s.row.delivery).count(NEW) + _notes(await _turns(s.db, s.row)).count(NEW)
+
+
+@pytest.mark.parametrize("at_once", [False, True])
+@pytest.mark.parametrize("children", [False, True])
+async def test_pausing_a_direct_turn_keeps_what_it_took(db_session, monkeypatch, children, at_once):
+    """代表人直接找它的一轮带走了动静，这时点暂停：他那句话不留，动静留到继续那一轮，只交一次。"""
+    s = await _lead(db_session, monkeypatch)
+    if children:
+        await _child(s, "写用例")
+        assert (await _call(s, "wait_for"))["ok"]
+        await _finish_runs(s.db, s.row)
+    _news(s)
+    turn = await _direct(s)
+    assert NEW in await _opens(s, turn)
+    assert await _kept(s) == 0
+    click = (s.db, s.lead, s.cipher, s.row, "alice")
+    assert await _click(*click, "pause") == "work_task_paused"
+    if not at_once:
+        await _stops_at_last(s, turn, running=True)
+        assert await _kept(s) == 1
+    assert await _click(*click, "resume") == "work_task_resumed"
+    if at_once:  # 马上又继续，旧的一轮随后才停下
+        await _stops_at_last(s, turn, running=True)
+    note = _notes([t for t in await _turns(s.db, s.row) if t.id != turn.id])
+    assert note.count(NEW) == 1 and await _kept(s) == 1
+
+
+async def test_recalling_a_message_while_something_is_kept(db_session, monkeypatch):
+    """暂停着、任务上放着停下的一轮还回来的动静，这时依据的消息撤回：照常处理，动静还在。"""
+    s = await _lead_on_a_live_node(db_session, monkeypatch)
+    mark = await _group_message(s, "把旧接口删掉")
+    for each in await _turns(s.db, s.row):
+        await _opens(s, each)
+        await _ends(s, each)
+    _news(s)
+    turn = await _direct(s)
+    await _opens(s, turn)
+    assert await _click(s.db, s.lead, s.cipher, s.row, "alice", "pause") == "work_task_paused"
+    await _stops_at_last(s, turn, running=True)
+    await sources.recalled(s.db, s.row, mark, utcnow(), BASE)
+    await s.db.commit()
+    assert await _kept(s) == 1
+
+
+async def _beside(db_session, monkeypatch, where: str) -> tuple[Any, Task]:
+    """它停着等人点批准卡、等子任务，有人在群里说了一句：插进来的一轮带走了存着的动静。"""
+    s = await _ready(db_session, monkeypatch, "A")
+    s.turn = await _runs(s)
+    if where == "approval":
+        service.ask_approve(s.row, s.bob.id, "删数据")
+    else:
+        assert (await _call(s, "wait_for"))["ok"]
+    s.turn.status = "succeeded"
+    await _finish_runs(s.db, s.row)
+    github_hooks._queue(s.row, utcnow(), NEW, quiet=True)
+    await s.db.commit()
+    await _speaks(s, BLUE)
+    (turn,) = await _turns(s.db, s.row)
+    assert NEW in turn.payload["work_note"] and await _kept(s) == 1
+    return s, turn
+
+
+@pytest.mark.parametrize("how", ["bad", "gave_up", "not_opened"])
+@pytest.mark.parametrize("where", ["approval", "children"])
+async def test_a_failed_turn_beside_a_wait_gives_back_what_it_took(
+    db_session, monkeypatch, where, how
+):
+    """插进来的一轮没做成又不再重来（员工自己报错、重来的次数用完、开不了轮）：任务照旧等着，动静
+    放回来，不当场又开一轮；下一轮再带。"""
+    s, turn = await _beside(db_session, monkeypatch, where)
+    before = s.row.waiting_on
+    if how == "not_opened":
+        await work._close(s.db, s.row, "执行员工的运行时不可用", turn.id, BASE)
+        turn.status = "failed"
+        await s.db.commit()
+    else:
+        if how == "gave_up":
+
+            async def used_up(*args, **kwargs):
+                return False
+
+            monkeypatch.setattr(recover.wakeups, "redo", used_up)
+        await _opens(s, turn)
+        await _breaks(s, turn, code="bad" if how == "bad" else "run_interrupted")
+    assert await _turns(s.db, s.row) == []
+    assert s.row.waiting_on == before and await _kept(s) == 1
+    await _speaks(s, "接着做")
+    assert _notes(await _turns(s.db, s.row)).count(NEW) == 1
+
+
+async def test_someone_elses_words_do_not_restart_a_failing_turn(db_session, monkeypatch):
+    """带着别人的话的一轮，任务在等子任务时报错：话放回来，不马上又为它开一轮，不然会一遍遍地断。"""
+    s = await _ready(db_session, monkeypatch, "A", "B")
+    a = s.children[0]
+    s.row.principal_user_id, s.row.requester_user_id = s.alice.id, s.alice.id
+    s.row.owners, a.principal_user_id = {}, s.bob.id
+    assert (await _call(s, "wait_for"))["ok"]
+    await _finish_runs(s.db, s.row)
+    assert await execute.tell_parent(s.db, a, s.bob, WORDS)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    await _breaks(s, turn, code="bad")
+    assert await _turns(s.db, s.row) == [] and WORDS in str(s.row.delivery)
+    await _child_done(s, a)  # 有别的事叫它了：那一轮之后把他的话另交一轮
+    assert (await _drain(s)).count(WORDS) == 1
+
+
+@pytest.mark.parametrize("same", [True, False])
+async def test_a_failed_turn_with_another_behind_it_loses_nothing(db_session, monkeypatch, same):
+    """带着动静的一轮跑着时后面又排了一轮，然后它自己报错：动静交给后面那一轮；那一轮是以别人的
+    身份做的，就放回任务上。"""
+    s = await _lead(db_session, monkeypatch)
+    _news(s)
+    turn = await _runs(s)
+    assert NEW in turn.payload["work_note"]
+    await _says(s, BLUE)
+    if not same:
+        (behind,) = [each for each in await _turns(s.db, s.row) if each.id != turn.id]
+        behind.payload = {**behind.payload, "platform_user_id": "ou_other"}
+        await s.db.commit()
+    await _breaks(s, turn, code="bad")
+    assert await _kept(s) == 1
+    assert (_notes(await _turns(s.db, s.row)).count(NEW) == 1) == same
+
+
+@pytest.mark.parametrize("running", [True, False])
+@pytest.mark.parametrize("how", ["asked", "spoken", "redone"])
+@pytest.mark.parametrize("what", ["news", "words"])
+async def test_a_second_try_that_is_stopped_still_gives_it_back(
+    db_session, monkeypatch, what, how, running
+):
+    """带着动静、别人的话的一轮断了，他叫它接着做（或平台自动重来）；这一轮又被停掉：还在。"""
+    s = await _lead_on_a_live_node(db_session, monkeypatch)
+    text = NEW if what == "news" else WORDS
+    if what == "news":
+        _news(s)
+        turn = await _runs(s)
+    else:
+        child = await _child(s, "写用例")
+        s.row.principal_user_id, s.row.requester_user_id = s.alice.id, s.alice.id
+        s.row.owners, child.principal_user_id = {}, s.bob.id
+        s.row.status, s.row.waiting_on = "in_progress", None
+        await _quiet_down(s)
+        assert await execute.tell_parent(s.db, child, s.bob, WORDS)
+        await s.db.commit()
+        (turn,) = await _turns(s.db, s.row)
+        await _opens(s, turn)
+    assert text in turn.payload["work_note"]
+    if how != "redone":  # 在任务页说的，或在群里说的
+        await _breaks(s, turn, code="bad")
+        await (_says if how == "asked" else _speaks)(s, "接着做")
+        queued = await _turns(s.db, s.row)
+        (turn,) = [each for each in queued if text in each.payload["work_note"]]
+        for other in queued:  # 不是同一个身份的，各排各的
+            if other.id != turn.id:
+                await tasks.finish(s.db, other.id, status="succeeded")
+    else:
+        await _breaks(s, turn)
+        turn = await _redone(s)
+    assert turn.payload["work_note"].count(text) == 1
+    if running:
+        await _opens(s, turn)
+    await _stops(s, turn, running=running)
+    assert text in str(s.row.delivery)
+    await _says(s, BLUE)
+    assert (await _drain(s)).count(text) == 1
+
+
+async def test_stopping_the_turn_after_a_delivery_does_not_finish_over_news(
+    db_session, monkeypatch
+):
+    """它交付了，后面还排着一轮（他补的话，带着 PR 有冲突的动静）；那一轮被停掉：冲突没人看过，
+    不能照先前的交付算完成。"""
+    s = await _works(db_session, monkeypatch)
+    _news(s)
+    await _says(s, BLUE)
+    (behind,) = [turn for turn in await _turns(s.db, s.row) if turn.id != s.turn.id]
+    assert NEW in behind.payload["work_note"]
+    await _ends(s, s.turn, f"{s.row.code} 完成：做好了")
+    assert unsettled.held(s.row)
+    await _opens(s, behind)
+    await _stops(s, behind, running=True)
+    assert s.row.status == "waiting" and s.row.waiting_on["kind"] == "human"
+    assert await _kept(s) == 1
+    await _says(s, "接着做")
+    (turn,) = await _turns(s.db, s.row)
+    assert turn.payload["work_note"].count(NEW) == 1
+    await _opens(s, turn)
+    await _ends(s, turn, "看过了，不用改。")
+    assert (s.row.status, s.row.summary) == ("done", "做好了")
+
+
 # ---- 改派了、还没开工 ----------------------------------------
+
+
+async def test_reassigning_while_the_old_turn_is_still_stopping(db_session, monkeypatch):
+    """有人点了停止、那一轮还没真的停下，就改派了：它带走的动静交给接手的员工。"""
+    s = await _lead(db_session, monkeypatch)
+    _news(s)
+    turn = await _runs(s)
+    assert NEW in turn.payload["work_note"]
+    assert await tasks.request_cancel(s.db, turn.id, "user_stop")
+    await s.db.commit()
+    other = await _other_employee(s)
+    await service.assign(s.db, s.row, s.alice, service.Assignee("bot", other.id))
+    await s.db.commit()
+    assert await _kept(s) == 1
+    assert await execute.start_now(s.db, s.row, s.alice) == ""
+    await s.db.commit()
+    (after,) = [each for each in await _turns(s.db, s.row) if each.bot_id == other.id]
+    assert after.payload["work_note"].count(NEW) == 1
 
 
 @pytest.mark.parametrize("what", ["edit", "comment", "card"])
@@ -256,6 +495,19 @@ async def test_resuming_before_the_old_turn_has_stopped(db_session, monkeypatch,
     await _ends(s, turn, "看过了，先放着。")
     left = [turn for turn in await _turns(s.db, s.row) if turn.cancel_requested_at is None]
     assert REPORT not in _notes(left)
+
+
+async def test_the_old_turn_fails_after_resuming(db_session, monkeypatch):
+    """点了暂停马上又继续，旧的一轮没等停下自己先报了错：说明已经交给继续那一轮，不再并一次。"""
+    s, old = await _carrying(db_session, monkeypatch, running=True)
+    click = (s.db, s.lead, s.cipher, s.row, "alice")
+    assert await _click(*click, "pause") == "work_task_paused"
+    assert await _click(*click, "resume") == "work_task_resumed"
+    await s.db.refresh(old)
+    await _breaks(s, old, code="bad")
+    (turn,) = [each for each in await _turns(s.db, s.row) if each.id != old.id]
+    assert turn.payload["work_note"].count(REPORT) == 1
+    assert "unseen_children" not in s.row.delivery
 
 
 async def test_reopened_before_the_old_turn_has_stopped(db_session, monkeypatch):

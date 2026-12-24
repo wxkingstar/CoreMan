@@ -24,7 +24,7 @@ UNSEEN = "unseen_children"
 WORDS = "unseen_words"
 KEYS = (UNSEEN, WORDS)
 WORD_MAX = 4000
-STOPPED = "带着下面这些的那一轮没做完就被停掉了（可能又变了，先看现在的状态）：\n"
+STOPPED = "带着下面这些的那一轮没做完就停下了（可能又变了，先看现在的状态）：\n"
 # 它这一轮用工具读过的子任务，记在那一轮的运行记录上：编号 → 读的时候那件事最新一条经过。
 _READ = "read"
 # 不改变结果的经过：之后多了这些，仍算是同一个结果。没列的一律当成有新结果：多交一次只是啰嗦，
@@ -104,15 +104,16 @@ def told(row: WorkTask, user_id: uuid.UUID) -> list[dict[str, Any]]:
     return [item for item in said if item["user_id"] == str(user_id)]
 
 
-def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> None:
-    """带着这些的那一轮被人停掉了，不会重来：子任务的结果、不是他自己说的话、平台告诉它的动静放回来，
-    下一轮再带。`own`：不是他停的（换了员工、取消了），他自己说的也放回来。叫停时已经收走的，真的
-    停下时不再放一次。"""
+def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> bool:
+    """带着这些的那一轮被人停掉、没做成，不会重来：子任务的结果、不是他自己说的话、平台告诉它的动静
+    放回来，下一轮再带，返回放回了没有。`own`：不是他停的（换了员工、取消了、报了错），他自己说的
+    也放回来。叫停时已经收走的，真的停下时不再放一次。"""
     if turns.taken(turn):
-        return
+        return False
     turns.take(turn)
     payload = turn.payload or {}
-    for code in turns.results_in(str(payload.get("work_note") or "")):
+    codes = turns.results_in(str(payload.get("work_note") or ""))
+    for code in codes:
         store(row, code)
     said, stored = payload.get(turns.SAID_KEY) or [], _said(row)
     if news := turns.join(*(str(item["news"]) for item in said if "news" in item)):
@@ -120,13 +121,15 @@ def put_back(row: WorkTask, turn: Task, *, own: bool = False) -> None:
     words = [item for item in said if "news" not in item and item not in stored]
     back = [item for item in words if own or item["user_id"] != str(turn.user_id)]
     _write(row, WORDS, [*back, *stored])
+    return bool(codes or news or back)
 
 
 def carries(turn: Task) -> bool:
-    """这一轮带着平台只交一次的：子任务的结果、别人在子任务上说的话、GitHub 上的动静。"""
+    """这一轮带着平台只交一次的：子任务的结果、别人在子任务上说的话、GitHub 上的动静。说明已经
+    收走、另外交了的不算。"""
     payload = turn.payload or {}
     note = str(payload.get("work_note") or "")
-    return bool(payload.get(turns.SAID_KEY) or turns.results_in(note))
+    return not turns.taken(turn) and bool(payload.get(turns.SAID_KEY) or turns.results_in(note))
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:

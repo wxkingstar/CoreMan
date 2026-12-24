@@ -250,7 +250,9 @@ async def recalled(
     # 停下的几轮留到继续之后，只去掉撤回的这一条自己的话（见 `turns.keep`）；已经暂停着的，之前
     # 留过的也去掉。
     noted = (root.delivery or {}).get("github_wake") or []
-    lost = [*turns.parked(root), *(item["turn"] for item in noted if item.get("turn"))]
+    # 另外记下的话也带 `turn`（见 later），是文字，不是哪一轮。
+    kept = [item["turn"] for item in noted if isinstance(item.get("turn"), int)]
+    lost = [*turns.parked(root), *kept]
     await turns.keep_open(session, root, lost)
     if not progress.is_paused(root):
         await _cancel_turns(session, root, "依据的消息被撤回")

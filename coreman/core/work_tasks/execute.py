@@ -194,13 +194,14 @@ async def start(
     left = ""
     if not given:
         # 上一轮断了、还没重来就有人先叫了它（平台自己重来的，说明里已经带了）。
-        left = await turns.left_over(
+        left, lost = await turns.left_over(
             session,
             row,
             platform_user_id=pid,
             silent=silent or quiet,
             spoken="user_id" in triggered_by,
         )
+        said = [*lost, *(said or [])]
     said = list(said or [])
     if not quiet:
         # 它忙着、停着时存下的子任务结果和话，和这一轮一起交；这一轮又断了也不能丢。
