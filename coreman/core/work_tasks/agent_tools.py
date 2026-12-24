@@ -379,7 +379,7 @@ DESCRIPTIONS = {
         + "、".join(f"{key}={meaning}" for key, meaning in MUST.items())
         + "。都不是的先按你推荐的做，放进 settled。"
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
-        "牵头开发类任务请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
+        "开发类任务（你牵头的，或直接派给你的）请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
         "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
         "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
         "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
@@ -1384,7 +1384,7 @@ async def create_task(
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
-    """这条任务链问过人几次。合并卡、发布卡不算；牵头的事里必经的流程、只是发给他看的也不算
+    """这条任务链问过人几次。合并卡、发布卡、验收卡不算；牵头的事里方案、只是发给他看的也不算
     （见 UNCOUNTED）。"""
     query = (
         select(func.count())
@@ -1402,7 +1402,7 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
         or_(
             *(
                 WorkTaskEvent.agent_detail.has_key(key)
-                for key in (UNCOUNTED if lead else ("merge", "release"))
+                for key in (UNCOUNTED if lead else ("merge", "release", "acceptance"))
             )
         ),
     )
@@ -1526,7 +1526,7 @@ def _settled(raw: Any, start: int) -> list[dict[str, Any]]:
 def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
     if not allowed:
         raise Invalid(
-            "acceptance 只有牵头开发类任务的调度员能用：子任务里要人验收的，把要看什么、"
+            "acceptance 只用在开发类任务的顶层任务上：子任务里要人验收的，把要看什么、"
             "测试环境链接写进结果交回；别的事照常用 question、options 问"
         )
     if used := [key for key in NOT_WITH_ACCEPTANCE if args.get(key)]:
@@ -1566,7 +1566,8 @@ async def ask_human(
     leading = lead and row.id == root
     accepting = args.get("acceptance") is True
     if accepting:
-        _check_acceptance(args, allowed=leading and row.goal_kind == "development")
+        # 牵头的事转交给别的员工后，还是由他请人验收、问合并（见 `repo_card.check_acceptance`）。
+        _check_acceptance(args, allowed=row.id == root and row.goal_kind == "development")
     elif args.get("prs"):
         raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
     try:
@@ -1624,15 +1625,15 @@ async def ask_human(
             raise Invalid("to_user_id 对应的同事不存在或未启用")
         person = named
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
-    # 合并、发布只能这样问，谁牵头都不算次数。
-    uncounted = card is not None or (lead and (accepting or notice))
+    # 合并、发布、开发类的验收只能这样问，谁牵头都不算次数。
+    uncounted = card is not None or accepting or (lead and notice)
     if not uncounted and await _asked(session, root, lead=lead) >= limit:
         raise AskLimit(
             f"这件事已经问过人 {limit} 次"
             + (
                 "（合并、发布、验收、讨论结论和只填 settled 的不算）"
                 if lead
-                else "（合并、发布的不算）"
+                else "（合并、发布、验收的不算）"
             )
             + "，不能再问了。不要停下："
             + (

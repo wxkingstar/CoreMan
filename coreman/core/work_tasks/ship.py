@@ -674,6 +674,36 @@ async def hold(session: AsyncSession, row: WorkTask, user: User, option: str) ->
     return action
 
 
+async def unready(
+    session: AsyncSession, root: WorkTask, user_id: uuid.UUID, ask: dict[str, Any]
+) -> str:
+    """这张合并卡由他点同意还差什么，写给点的人看；空 = 他可以点（发布卡、不是开发类的不看）。
+
+    发卡时是按问的那个人核对的；名单里别的人也能点，换人点的时候也要再看一遍。
+    """
+    if root.goal_kind != "development" or not ask.get("merge"):
+        return ""
+    for card in merge_review.each(ask["merge"]):
+        url, light = str(card["pr_url"]), bool(card.get("light"))
+        # 已经合并了的（几个 PR 一起问，它只差发布）不用再验收。
+        if card.get("merged"):
+            continue
+        if delivery.acceptance_gap(root, user_id, url, str(card.get("head") or ""), light):
+            # 缺什么那段是写给员工看的（记哪个阶段、填哪个参数），点按钮的人只要知道找谁。
+            return (
+                "需求负责人还没验收这张卡上的提交。请他先验收，"
+                "或让牵头的 AI 员工补好验收后重新发合并卡"
+            )
+        if light or str(user_id) in delivery.settlers(root):
+            continue
+        if wrong := await delivery.complaints(session, root, url):
+            return (
+                f"有人验收时说有问题、还没有复验通过：{wrong}。"
+                "请他复验通过，或请需求负责人、技术负责人看过再定"
+            )
+    return ""
+
+
 async def approve(
     session: AsyncSession,
     root: WorkTask,
@@ -695,13 +725,8 @@ async def approve(
         for card in (merge_review.each(merge) if action == "merge" else [])
         if not card.get("merged")
     }
-    if any(delivery.acceptance_gap(root, user.id, url, head, light) for url, head in prs.items()):
-        # 缺什么那段是写给员工看的（记哪个阶段、填哪个参数），点按钮的人只要知道找谁。
-        raise WorkTaskError(
-            409,
-            "还不能合并：需求负责人还没验收这张卡上的提交。请他先验收，"
-            "或让牵头的 AI 员工补好验收后重新发合并卡",
-        )
+    if why := await unready(session, root, user.id, ask):
+        raise WorkTaskError(409, f"还不能合并：{why}")
     if unseen := {
         url: head for url, head in prs.items() if delivery.needs_acceptance(root, url, head)
     }:

@@ -96,13 +96,7 @@ async def _carried(
         return None
     if not await ship.able(session, ask, action, user):
         return None
-    if any(
-        delivery.acceptance_gap(
-            root, user.id, str(card["pr_url"]), str(card.get("head") or ""), bool(card.get("light"))
-        )
-        for card in cards
-        if action == "merge" and not card.get("merged")
-    ):
+    if await ship.unready(session, root, user.id, ask):
         return None
     used = await session.scalar(
         select(func.count())

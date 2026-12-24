@@ -46,6 +46,8 @@ export interface WorkTaskAskMerge {
   report_note?: string
   /** 没有人验收过、AI 员工自己定的免验收：它写的理由。 */
   waived?: string
+  /** 有人验收时说有问题、还没复验通过：谁说了什么。 */
+  disputed?: string
   /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
   light?: boolean
   lines?: number

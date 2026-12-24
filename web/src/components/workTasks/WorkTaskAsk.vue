@@ -260,6 +260,10 @@ async function submit(option: string): Promise<void> {
           v-if="merge.waived"
           data-test="ask-merge-waived"
         >{{ t('workTasks.mergeWaived', { reason: merge.waived }) }}</strong>
+        <strong
+          v-if="merge.disputed"
+          data-test="ask-merge-disputed"
+        >{{ t('workTasks.mergeDisputed', { reason: merge.disputed }) }}</strong>
         <template v-if="merge.light">
           <span
             class="muted"

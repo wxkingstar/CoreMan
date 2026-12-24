@@ -575,12 +575,19 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     ]
     if merge.get("waived"):
         elements.append({"tag": "markdown", "content": _waived(merge["waived"])})
+    if merge.get("disputed"):
+        elements.append({"tag": "markdown", "content": _disputed(merge["disputed"])})
     return elements + _then_release(merge)
 
 
 def _waived(why: str) -> str:
     """员工自己定的免验收：点同意的人要知道没有人看过，理由是员工写的。"""
     return f"**这次没有人验收**，理由是：{_plain(why)}"
+
+
+def _disputed(wrong: str) -> str:
+    """有人验收时说有问题、还没复验通过：点同意的人（需求负责人）要知道是替他们定。"""
+    return f"**有人验收时说有问题，还没有复验通过**：{_plain(wrong)}"
 
 
 def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
@@ -629,6 +636,8 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lines.append(f"<font color='grey'>{card['report_note']}</font>")
         if card.get("waived"):
             lines.append(_waived(card["waived"]))
+        if card.get("disputed"):
+            lines.append(_disputed(card["disputed"]))
         if card.get("into"):
             lines.append(_not_main(card["into"]))
         lines += [*_changed(card), *_tables(card)]

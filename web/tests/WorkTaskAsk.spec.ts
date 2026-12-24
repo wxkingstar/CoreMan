@@ -75,10 +75,13 @@ describe('WorkTaskAsk', () => {
     const release = { repo_url: 'https://github.com/o/web', owner: 'o', repo: 'web', env: 'prod' }
     const waived = mountIt({ ask: ask({ merge: { ...merge, waived: '只改了日志格式' } }) })
     expect(waived.get('[data-test="ask-merge-waived"]').text()).toBe('这次没有人验收，理由是：只改了日志格式')
+    const disputed = mountIt({ ask: ask({ merge: { ...merge, disputed: 'carol在 T-1-Q2 里写的「少一列」' } }) })
+    expect(disputed.get('[data-test="ask-merge-disputed"]').text()).toContain('少一列')
     const evidence = mountIt({ ask: ask({ release: { ...release, evidence: '页面上还没有新按钮' } }) })
     expect(evidence.get('[data-test="ask-release-evidence"]').text()).toContain('页面上还没有新按钮')
     const old = mountIt({ ask: ask({ merge, release }) })
     expect(old.find('[data-test="ask-merge-waived"]').exists()).toBe(false)
+    expect(old.find('[data-test="ask-merge-disputed"]').exists()).toBe(false)
     expect(old.find('[data-test="ask-release-evidence"]').exists()).toBe(false)
   })
 

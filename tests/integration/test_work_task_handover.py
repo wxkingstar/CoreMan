@@ -137,6 +137,8 @@ async def test_a_shipping_card_only_moves_within_the_list(db_session, monkeypatc
     gate = {"approvers": [str(alice.id), str(bob.id)]}
     question.ask = {**question.ask, kind: SHIPPING[kind]}
     question.ask = {**question.ask, "gate": gate}
+    # 不用验收的事：能不能换只看名单（要验收的见 test_work_task_acceptance_prs）。
+    row.goal_kind = "operation"
     await db_session.commit()
     before = question.ask
     for at in (row, question):

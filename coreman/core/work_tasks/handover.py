@@ -23,7 +23,7 @@ from coreman.core.bus import tasks as bus
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, Task, User, WorkTask
-from coreman.core.work_tasks import cards, cascade, flow, gate, service, view
+from coreman.core.work_tasks import cards, cascade, delivery, flow, gate, service, ship, view
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
 
 CARD = "card"
@@ -169,6 +169,11 @@ async def _pass_card(
             "合并卡、发布卡只能换给放行名单里的人"
             + (f"：{'、'.join(names)}" if names else "；这张卡没有登记放行名单，不能换人"),
         )
+    if ask.get("merge") and (
+        why := await ship.unready(session, await delivery.root_of(session, at), person.id, ask)
+    ):
+        # 问的是需求负责人时，他点同意同时算验收；换成别人就不算了，那个人点不了。
+        raise WorkTaskError(422, f"不能换成{name_of(person)}：他点了也还不能合并，{why}")
     if ask.get("kind") == service.ACCEPT:
         # 派给别人做的那件：换个人做，照平常的转交。
         before_status = at.status
