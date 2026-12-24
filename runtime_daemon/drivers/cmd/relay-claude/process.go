@@ -33,8 +33,12 @@ var firstLineTimeout = 90 * time.Second
 // the relay's own environment, and the Feishu and WeCom personal ones each
 // reach only a turn that mounts that server.
 func cleanEnv(extra map[string]string) []string {
+	providerTurn := hasClaudeProviderEnv(extra)
 	var env []string
 	for _, e := range os.Environ() {
+		if providerTurn && (strings.HasPrefix(e, "CLAUDE_CODE_OAUTH_TOKEN=") || strings.HasPrefix(e, "ANTHROPIC_BASE_URL=") || strings.HasPrefix(e, "ANTHROPIC_AUTH_TOKEN=") || strings.HasPrefix(e, "ANTHROPIC_API_KEY=")) {
+			continue
+		}
 		if !strings.HasPrefix(e, "CLAUDECODE=") && !strings.HasPrefix(e, "COREMAN_COLLABORATION_") && !strings.HasPrefix(e, "COREMAN_BOT_HELP_") && !strings.HasPrefix(e, "COREMAN_FEISHU_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_FEISHU_DOCS_") && !strings.HasPrefix(e, "COREMAN_WECOM_PERSONAL_") && !strings.HasPrefix(e, "COREMAN_SYSTEMS_MCP_") && !strings.HasPrefix(e, "COREMAN_SYSTEM_MCP") {
 			env = append(env, e)
 		}
@@ -43,6 +47,13 @@ func cleanEnv(extra map[string]string) []string {
 	wecom := openai.WecomPersonalEnabled(extra)
 	docs := openai.FeishuDocsEnabled(extra)
 	for k, v := range extra {
+		if providerTurn && (strings.HasPrefix(k, "CLAUDE_CODE_OAUTH_TOKEN") || strings.HasPrefix(k, "ANTHROPIC_")) {
+			// The provider values are appended from this map below, so drop
+			// any request-supplied override and keep them authoritative.
+			if k != "ANTHROPIC_BASE_URL" && k != "ANTHROPIC_AUTH_TOKEN" && k != "ANTHROPIC_API_KEY" {
+				continue
+			}
+		}
 		if (strings.HasPrefix(k, "COREMAN_FEISHU_PERSONAL_") && !feishu) || (strings.HasPrefix(k, "COREMAN_WECOM_PERSONAL_") && !wecom) || (strings.HasPrefix(k, "COREMAN_FEISHU_DOCS_") && !docs) {
 			continue
 		}
@@ -88,6 +99,9 @@ func replaceArg(args []string, old, new string) []string {
 // buildClaudeArgs assembles `claude` CLI flags from the OpenAI-shaped request.
 // stdinData is the prompt body that should be piped on stdin.
 func buildClaudeArgs(req *openai.ChatCompletionRequest, model string, prompt []promptBlock, systemPrompt string) (args []string, stdinData string) {
+	if req.ProviderConfig != nil && req.ProviderConfig.ModelID != "" {
+		model = req.ProviderConfig.ModelID
+	}
 	if systemPrompt != "" {
 		args = append(args, "--append-system-prompt", systemPrompt)
 	}

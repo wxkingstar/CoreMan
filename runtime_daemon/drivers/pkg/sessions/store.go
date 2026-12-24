@@ -211,8 +211,9 @@ func (e *Entry) Events() []Event {
 // ---- High-level logging helpers ----
 
 // LogRequest appends a "request" event. Safe to call with empty sessionID
-// (becomes a no-op). env_vars never enter the history: they carry bot secrets
-// and task credentials, and the history is streamed to the session viewer.
+// (becomes a no-op). env_vars and provider_config never enter the history:
+// they carry bot secrets, upstream API keys and per-turn endpoints, and the
+// history is persisted and streamed to the session viewer.
 func (s *Store) LogRequest(sessionID string, req *openai.ChatCompletionRequest) {
 	if sessionID == "" {
 		return
@@ -220,6 +221,7 @@ func (s *Store) LogRequest(sessionID string, req *openai.ChatCompletionRequest) 
 	entry := s.GetOrCreate(sessionID)
 	logged := *req
 	logged.EnvVars = nil
+	logged.ProviderConfig = nil
 	data, _ := json.Marshal(&logged)
 	entry.Append(Event{
 		Timestamp: time.Now().Format(time.RFC3339Nano),

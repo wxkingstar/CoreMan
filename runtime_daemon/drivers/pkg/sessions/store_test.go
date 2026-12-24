@@ -240,6 +240,44 @@ func TestLogRequestNeverRecordsEnvVars(t *testing.T) {
 	}
 }
 
+func TestLogRequestNeverRecordsProviderConfig(t *testing.T) {
+	dir := t.TempDir()
+	s := New(dir)
+	req := &openai.ChatCompletionRequest{
+		Model: "claude/ext/my-gw/m",
+		ProviderConfig: &openai.ProviderConfig{
+			Slug:         "my-gw",
+			Protocol:     openai.ProviderProtocolAnthropic,
+			BaseURL:      "https://gateway.example.com",
+			APIKey:       "sk-live-secret",
+			ModelID:      "m",
+			ExtraHeaders: map[string]string{"Authorization": "Bearer header-secret"},
+			ProxyBaseURL: "http://127.0.0.1:1/p/turn",
+			ProxyNonce:   "nonce-secret",
+		},
+		Messages: []openai.ChatMessage{{Role: "user", Content: json.RawMessage("\"hello\"")}},
+	}
+	s.LogRequest("provider", req)
+
+	disk, err := os.ReadFile(filepath.Join(dir, "provider.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{string(disk), historyText(t, s.Get("provider"))} {
+		for _, secret := range []string{"sk-live-secret", "header-secret", "nonce-secret", "provider_config", "gateway.example.com"} {
+			if strings.Contains(text, secret) {
+				t.Fatalf("provider config recorded (%s): %s", secret, text)
+			}
+		}
+		if !strings.Contains(text, "hello") {
+			t.Fatalf("request content missing: %s", text)
+		}
+	}
+	if req.ProviderConfig.APIKey != "sk-live-secret" {
+		t.Fatal("logging must not mutate the live request")
+	}
+}
+
 // Feishu and WeCom personal tools are additive, so their sessions are ordinary
 // ones: persisted, listed and hydrated like any other, still without env vars.
 func TestPersonalSessionIsOrdinary(t *testing.T) {

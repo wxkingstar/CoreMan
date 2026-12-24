@@ -48,6 +48,7 @@ type turnConfig struct {
 	MCP          map[string]mcpServer `json:"mcp"`
 	Autoupdate   bool                 `json:"autoupdate"`
 	Share        string               `json:"share"`
+	Provider     map[string]any       `json:"provider,omitempty"`
 	// Automations is 2.x's own scheduler, which keeps running jobs a bot
 	// created after the turn ends (verified on 2.4.0: an "allow" policy lets
 	// the model schedule a shell command). Bots schedule through CoreMan, so
@@ -89,6 +90,9 @@ func permissionPolicy(mode string, addDirs []string) any {
 // buildTurnConfig assembles the OPENCODE_CONFIG_CONTENT layer and the literal
 // env values project MCP servers need.
 func buildTurnConfig(req *openai.ChatCompletionRequest, systemFile string) (string, map[string]string) {
+	if req.ProviderConfig != nil {
+		ensureOpencodeProvider(req)
+	}
 	cfg := turnConfig{
 		Permission: permissionPolicy(req.PermissionMode, req.AddDirs),
 		MCP:        map[string]mcpServer{},
@@ -126,6 +130,9 @@ func buildTurnConfig(req *openai.ChatCompletionRequest, systemFile string) (stri
 	servers, literals := projectMCP(req.WorkingDir, env)
 	for name, server := range servers {
 		cfg.MCP[name] = server
+	}
+	if provider := req.ProviderConfig; provider != nil {
+		cfg.Provider = opencodeProviderConfig(provider)
 	}
 
 	data, _ := json.Marshal(cfg)
