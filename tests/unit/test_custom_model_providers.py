@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import base64
 import uuid
+from datetime import UTC, datetime
 
+import httpx
 import pytest
 
+from coreman.core.bots.rebalance import usable_relay
+from coreman.core.bots.relay_policy import backend_unavailable_reason
 from coreman.core.crypto import Cipher, DecryptError
 from coreman.core.db.models import (
     ModelCatalog,
@@ -15,6 +19,7 @@ from coreman.core.db.models import (
     RelayServer,
     RuntimeNode,
 )
+from coreman.core.relay import custom_providers
 from coreman.core.relay.client import ChatRequest
 from coreman.core.relay.custom_providers import (
     API_KEY_AAD,
@@ -30,12 +35,16 @@ from coreman.core.relay.custom_providers import (
     make_ext_model,
     normalize_models,
     parse_ext_model,
+    probe_provider,
     validate_allowed_models,
     validate_endpoints,
     validate_extra_headers,
+    validate_probe_target,
     validate_protocol_for_backend,
     validate_slug,
 )
+from coreman.core.relay.custom_providers import test_target_url as probe_target_url
+from coreman.core.relay.labels import signed_in
 from coreman.core.relay.models import (
     effective_models,
     fit_effort,
@@ -344,3 +353,127 @@ def test_to_body_attaches_provider_config_only_for_ext_and_refuses_missing() -> 
     assert "provider_config" not in _request("claude-sonnet-5-6").to_body()
     with pytest.raises(ExternalProviderUnavailable):
         _request("claude/ext/gw/claude-sonnet-4-6").to_body()
+
+
+def test_external_only_node_is_selectable_with_bindings() -> None:
+    provider = _provider()
+    binding = _binding(provider)
+    node = _node(
+        {"claude": {"installed": True, "login": "required", "custom_provider_v1": True}},
+        is_active=True,
+        draining=False,
+        heartbeat_at=datetime.now(UTC),
+    )
+    relay = _relay(
+        runtime_node_id=node.id,
+        is_active=True,
+        health_status="unknown",
+    )
+    assert backend_unavailable_reason(relay, node) == "login_required"
+    assert backend_unavailable_reason(relay, node, [binding]) is None
+    assert signed_in(relay, node) is False
+    assert signed_in(relay, node, [binding]) is True
+    assert usable_relay(relay, node) is False
+    assert usable_relay(relay, node, [binding]) is True
+
+
+@pytest.mark.parametrize(
+    ("base_url", "protocol", "expected"),
+    [
+        ("https://gw.example.com", "openai_chat", "https://gw.example.com/v1/chat/completions"),
+        ("https://gw.example.com/", "openai_responses", "https://gw.example.com/v1/responses"),
+        (
+            "https://gw.example.com/api/paas/v4",
+            "openai_chat",
+            "https://gw.example.com/api/paas/v4/chat/completions",
+        ),
+        (
+            "https://gw.example.com/api/v3/",
+            "openai_responses",
+            "https://gw.example.com/api/v3/responses",
+        ),
+        (
+            "https://gw.example.com/v1beta/openai",
+            "openai_chat",
+            "https://gw.example.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://gw.example.com/v1",
+            "openai_chat",
+            "https://gw.example.com/v1/chat/completions",
+        ),
+        ("https://gw.example.com", "anthropic", "https://gw.example.com/v1/messages"),
+        ("https://gw.example.com/v1", "anthropic", "https://gw.example.com/v1/messages"),
+        (
+            "https://gw.example.com/anthropic",
+            "anthropic",
+            "https://gw.example.com/anthropic/v1/messages",
+        ),
+    ],
+)
+def test_test_target_url_handles_versioned_paths(
+    base_url: str, protocol: str, expected: str
+) -> None:
+    assert probe_target_url(base_url, protocol) == expected
+
+
+@pytest.mark.parametrize(
+    ("url", "allowed"),
+    [
+        ("http://10.0.0.5:8080/v1", True),
+        ("http://192.168.1.2/api/paas/v4", True),
+        ("http://172.16.0.9/v1", True),
+        ("http://[fd00::1]:8080/v1", True),
+        ("http://169.254.169.254/latest/meta-data", False),
+        ("http://[fe80::1]/v1", False),
+        ("http://[::ffff:169.254.169.254]/v1", False),
+        ("http://100.100.100.200/latest/meta-data", False),
+        ("http://168.63.129.16/metadata", False),
+        ("http://localhost:8080/v1", False),
+        ("http://metadata.google.internal/computeMetadata/v1", False),
+    ],
+)
+async def test_validate_probe_target_allows_private_and_blocks_metadata(
+    url: str, allowed: bool
+) -> None:
+    if allowed:
+        await validate_probe_target(url)
+    else:
+        with pytest.raises(CustomProviderError):
+            await validate_probe_target(url)
+
+
+async def test_validate_probe_target_checks_all_resolved_addresses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def resolver(ips: list[str]):
+        async def fake(host: str, port: int) -> list[str]:
+            return ips
+
+        return fake
+
+    monkeypatch.setattr(custom_providers, "_probe_addresses", resolver(["10.1.2.3"]))
+    await validate_probe_target("https://intranet.example.com/v1")
+
+    monkeypatch.setattr(
+        custom_providers,
+        "_probe_addresses",
+        resolver(["93.184.216.34", "169.254.169.254"]),
+    )
+    with pytest.raises(CustomProviderError):
+        await validate_probe_target("https://evil.example.com/v1")
+
+
+async def test_probe_provider_refuses_link_local_target_without_request(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cipher = Cipher(base64.b64decode(base64.b64encode(b"k" * 32)))
+    provider = _provider(endpoints={"openai_chat": "http://169.254.169.254/latest/meta-data"})
+    provider.api_key_enc = encrypt_api_key(cipher, "sk-secret")
+
+    def no_client(timeout: float = 10.0) -> httpx.AsyncClient:
+        raise AssertionError("blocked probe target must not create an HTTP client")
+
+    monkeypatch.setattr(custom_providers, "_http_client", no_client)
+    with pytest.raises(CustomProviderError):
+        await probe_provider(cipher, provider, protocol="openai_chat")

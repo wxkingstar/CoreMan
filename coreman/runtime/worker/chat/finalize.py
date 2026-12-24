@@ -47,6 +47,7 @@ from coreman.core.relay.client import (
     UnsandboxedPoolRequest,
     WorkspacePrepareError,
 )
+from coreman.core.relay.custom_providers import load_bindings
 from coreman.core.relay.labels import load_nodes, relay_label, signed_in
 from coreman.core.relay.observations import HealthObservation, provider_failure, save_health
 from coreman.core.relay.quota import parse_quota, save_quota
@@ -227,13 +228,19 @@ class FinalizeStage(ChatStageBase):
                 ).scalars()
             )
             nodes = await load_nodes(session, relays)
+            bindings_by_relay = await load_bindings(session, {r.id for r in relays})
             labels = {r.id: relay_label(r, nodes.get(r.runtime_node_id)) for r in relays}
             # 没装或没登录这种 AI 的实例既不列进额度表、也不推荐：额度是旧值，切过去也用不了。
             relays = sorted(
                 (
                     r
                     for r in relays
-                    if r.id == pre.relay.id or signed_in(r, nodes.get(r.runtime_node_id))
+                    if r.id == pre.relay.id
+                    or signed_in(
+                        r,
+                        nodes.get(r.runtime_node_id),
+                        bindings_by_relay.get(r.id, []),
+                    )
                 ),
                 key=lambda r: labels[r.id],
             )

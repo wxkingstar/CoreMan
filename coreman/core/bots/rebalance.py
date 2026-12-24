@@ -69,6 +69,7 @@ from coreman.core.db.models import (
     Bot,
     BotMember,
     ChatLog,
+    RelayProviderBinding,
     RelayServer,
     RuntimeAccountReading,
     RuntimeNode,
@@ -428,11 +429,15 @@ def _window(
     return float(used), reset
 
 
-def usable_relay(relay: RelayServer, node: RuntimeNode | None) -> bool:
+def usable_relay(
+    relay: RelayServer,
+    node: RuntimeNode | None,
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
     """这个实例现在能接员工：节点可用、AI 装好登录好、席位没暂停、最近没失败。"""
     return (
         auto_switch.usable(node)
-        and backend_unavailable_reason(relay, node) is None
+        and backend_unavailable_reason(relay, node, bindings) is None
         and relay.health_status not in _UNHEALTHY
     )
 
@@ -731,7 +736,7 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
                 messages=messages,
                 current=current,
                 here=here,
-                current_ok=usable_relay(current, here_node),
+                current_ok=usable_relay(current, here_node, bindings_by_relay.get(current.id, [])),
                 options=options,
                 hours=hourly,
             )
@@ -779,7 +784,9 @@ async def plan(session: AsyncSession, actor: User, now: datetime) -> Plan:
         (
             p
             for p in pools.values()
-            if p.bots_before or p.bots_after or _has_room(p, of_relay, by_id, nodes)
+            if p.bots_before
+            or p.bots_after
+            or _has_room(p, of_relay, by_id, nodes, bindings_by_relay)
         ),
         key=lambda p: (_rank(p.provider), p.account),
     )
@@ -1184,12 +1191,13 @@ def _has_room(
     of_relay: Mapping[uuid.UUID, Pool],
     by_id: Mapping[uuid.UUID, RelayServer],
     nodes: Mapping[uuid.UUID | None, RuntimeNode],
+    bindings_by_relay: Mapping[uuid.UUID, Sequence[RelayProviderBinding]],
 ) -> bool:
     """没有员工的账号也列出来，只要它有能用的实例（可以往里放人）。"""
     for relay_id in pool.relays:
         relay = by_id[relay_id]
         node = nodes.get(relay.runtime_node_id) if relay.runtime_node_id else None
-        if usable_relay(relay, node):
+        if usable_relay(relay, node, bindings_by_relay.get(relay.id, [])):
             return True
     return False
 
