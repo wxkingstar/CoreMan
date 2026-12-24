@@ -10,7 +10,7 @@ defineProps<{ groups: { key: string, items: MenuItem[] }[], activePath: string, 
 defineEmits<{ close: [] }>()
 const { t } = useI18n()
 const auth = useAuthStore()
-const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myAdvice: Opportunity, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, repoGates: CircleCheck, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, releaseNotes: MagicStick, relays: Connection, autoSwitch: Switch, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
+const icons: Record<string, typeof Grid> = { myAssistant: Service, assistants: Avatar, knowledge: Reading, bots: User, skills: Collection, cron: Timer, selfReminders: AlarmClock, myAdvice: Opportunity, myWecom: ChatLineRound, myCredentials: Lock, myApiTokens: Key, chatLogs: ChatDotRound, workTasks: Tickets, repoGates: CircleCheck, batches: Operation, statistics: DataLine, skillApprovals: DocumentChecked, announcements: Bell, releaseNotes: MagicStick, relays: Connection, autoSwitch: Switch, modelProviders: Connection, runtime: Monitor, users: User, apps: Connection, audit: Document, systems: OfficeBuilding, credentials: Key, settings: Setting }
 const organizationKeys = ['users', 'apps', 'systems', 'credentials']
 </script>
 <template>

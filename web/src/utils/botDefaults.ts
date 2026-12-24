@@ -1,6 +1,7 @@
 import type { User } from '@/api/client'
 import type { BotIn, Platform, RelayOut } from '@/api/types'
 import { pctNum } from '@/utils/format'
+import { hasValidProviderBinding, relayUnavailable } from '@/utils/models'
 
 // 与后端 coreman/core/bots/secrets.py 的 CREDENTIAL_KEYS 一一对应（顺序也一致）。
 export const CRED_KEYS: Record<Platform, readonly string[]> = {
@@ -54,8 +55,8 @@ export function pickDefaultRelay(rows: RelayOut[]): RelayOut | null {
     return i < 0 ? DEFAULT_BACKEND_ORDER.length : i
   }
   const key = (r: RelayOut) => [r.health_status === 'healthy' ? 0 : 1, used(r) < AMPLE_USED_PCT ? 0 : 1, rank(r), used(r)]
-  const candidates = rows.filter(r => r.unavailable_reason === null && r.runtime_online !== false && r.effective_models.length > 0
-    && !r.assistant_pool && !['down', 'timeout', 'auth_fail'].includes(r.health_status))
+  const candidates = rows.filter(r => !relayUnavailable(r) && r.runtime_online !== false && r.effective_models.length > 0
+    && !r.assistant_pool && (!['down', 'timeout', 'auth_fail'].includes(r.health_status) || hasValidProviderBinding(r)))
   candidates.sort((a, b) => {
     const ka = key(a)
     const kb = key(b)
