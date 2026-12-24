@@ -58,8 +58,10 @@ USAGE_ADVICE_SECONDS = 5.0
 USAGE_ADVICE_PARALLEL = 2
 # 任务平台的账本镜像与截止提醒。
 WORK_TASKS_SECONDS = 30
-# 合并卡、发布卡点了同意后平台去合并、发布：点完到动手最多这么久。
+# 合并卡、发布卡点了同意后平台去合并、发布：点完到动手最多这么久，同时最多推进几件
+# （要本人在发布服务那边再确认的，每次调用会等他几十秒，别人的不能排在后面）。
 WORK_TASK_SHIP_SECONDS = 5.0
+WORK_TASK_SHIP_PARALLEL = 4
 # 个人助理的开通与停用：多久推进一次（授权完成后最多这么久就开通好）。
 ASSISTANT_LIFECYCLE_SECONDS = 5.0
 # 个人助理盯消息：多久认领一次到期的助理（每位助理自己的轮询间隔是 60 秒起）。
@@ -161,7 +163,10 @@ class SchedulerService(Service):
                 ("scheduler-assistant-delivery", self._assistant_delivery_loop()),
                 ("scheduler-assistant-shift", self._assistant_shift_loop()),
                 ("scheduler-work-tasks", self._work_tasks_loop()),
-                ("scheduler-work-task-ship", self._work_task_ship_loop()),
+                *(
+                    (f"scheduler-work-task-ship-{n}", self._work_task_ship_loop())
+                    for n in range(WORK_TASK_SHIP_PARALLEL)
+                ),
             )
         ]
         self.ready = True
@@ -513,7 +518,7 @@ class SchedulerService(Service):
             await self._sleep(WORK_TASKS_SECONDS)
 
     async def _work_task_ship_loop(self) -> None:
-        """合并卡、发布卡点了同意：平台以点的人的身份合并、发布（单独一条循环，调外部慢了不拖别的）。"""
+        """合并卡、发布卡点了同意：平台以点的人的身份合并、发布（单独成循环，调外部慢了不拖别的）。"""
         from coreman.core.systems_catalog.service import Issuance
         from coreman.core.work_tasks import ship
 
