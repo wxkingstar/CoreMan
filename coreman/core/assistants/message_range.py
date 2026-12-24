@@ -17,6 +17,7 @@ from typing import Any, cast
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import feishu_open
 from coreman.core.assistants import settings as assistant_settings
 from coreman.core.assistants import watch
 from coreman.core.bus import outbox
@@ -128,7 +129,7 @@ def card(message_range: str, url: str) -> dict[str, Any]:
                     "tag": "button",
                     "type": "primary",
                     "text": _plain("前往飞书授权"),
-                    "behaviors": [{"type": "open_url", "default_url": url}],
+                    "behaviors": [{"type": "open_url", "default_url": feishu_open.webpage(url)}],
                 },
             ]
         },

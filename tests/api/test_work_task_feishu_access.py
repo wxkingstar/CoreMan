@@ -20,6 +20,7 @@ from coreman.core.db.models import (
     WorkTask,
     WorkTaskFeishuGrant,
 )
+from coreman.core.feishu_open import webpage
 from coreman.core.feishu_personal import service as personal_service
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import agent_tools, execute, flow
@@ -337,7 +338,7 @@ async def test_first_use_sends_the_authorization_link_privately_then_resumes(
     )
     # 授权链接只私信给他本人，不发到卡片所在的会话。
     assert dm.target == {"user_id": "human"}
-    assert "accounts.feishu.cn/verify" in str(dm.payload["card"])
+    assert webpage("https://accounts.feishu.cn/verify") in str(dm.payload["card"])
     assert await queued(db_session, row) == []
 
     issued = {

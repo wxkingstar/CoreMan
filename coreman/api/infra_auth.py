@@ -27,6 +27,8 @@ INFRA_SCOPES = {
     "escalations",
     # 代员工给 AI 员工下任务：只能驱动调用方 `bot_ids` 里的 AI 员工。
     "tasks",
+    # 给人建任务：创建人只能是调用方 `task_creator_ids` 里的成员。
+    "work_tasks",
 }
 # 已下线的接口组：库里旧 api_client 可能仍存着，读取时忽略、保存时丢弃，不报错。
 RETIRED_INFRA_SCOPES = {"cron"}

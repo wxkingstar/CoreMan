@@ -15,6 +15,7 @@ from coreman.core.chat.rate_limit import (
 from coreman.core.db import outage
 from coreman.core.i18n.messages import msg
 from coreman.core.relay.client import (
+    CREDENTIAL_EXPIRING,
     IncompleteResultError,
     RelayBusyError,
     RelayError,
@@ -153,10 +154,12 @@ class ClassifyStage(ChatStageBase):
             name = type(out.error).__name__
             key = "relay_error"
             if isinstance(out.error, RelayError) and out.error.unavailable:
-                # 节点离线、停用或在排空：恢复之前重发也是同样的结果，「稍后再试」帮不上忙。
+                # 节点离线、停用、在排空，或在换登录令牌：说清是哪一种，别笼统说「连接出错」。
                 # 只换给用户看的这一句；错误码和原因照旧记，按它们做的重试与健康判断不变。
-                draining = out.error.unavailable == NODE_DRAINING
-                key = "runtime_draining" if draining else "runtime_offline"
+                key = {
+                    NODE_DRAINING: "runtime_draining",
+                    CREDENTIAL_EXPIRING: "credential_expiring",
+                }.get(out.error.unavailable, "runtime_offline")
             return Verdict(
                 "error",
                 "failed",
