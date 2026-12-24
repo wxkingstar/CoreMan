@@ -87,6 +87,7 @@ class Failed:
 
 
 Result = Later | Done | Failed
+CONFLICT = Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
 
 
 def parse_time(raw: Any) -> datetime | None:
@@ -205,23 +206,17 @@ def _failed_checks(checks: list[Check]) -> dict[str, Any]:
     return {"checks": [{"name": c.name, "url": c.url} for c in checks[:10]]}
 
 
-async def merge(
-    gh: Person,
-    card: dict[str, Any],
-    memo: dict[str, Any],
-    at: datetime,
-    *,
-    who: str,
-    agreed_at: datetime,
-    check: bool = False,
-) -> Result:
-    """用他的令牌合并 PR。`agreed_at` 是他点同意的时间；`check`：等到能合并就返回，先不合并。"""
+async def _pull(
+    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime
+) -> tuple[str, dict[str, Any], str] | Done | Failed:
+    """读 PR。已经合并、关掉了、还是草稿、点同意之后改了代码的直接有结果；其余返回
+    （接口路径, PR, 现在的提交）。"""
     match = merge_review.PR_URL.match(str(card.get("pr_url") or ""))
     if match is None:
         return Failed("合并卡上的 PR 链接不对，没有合并")
     owner, name, number = match.groups()
-    repo = f"/repos/{owner}/{name}"
-    pr = await gh.get(f"{repo}/pulls/{number}")
+    path = f"/repos/{owner}/{name}/pulls/{number}"
+    pr = await gh.get(path)
     if pr.get("merged"):
         commit = str(pr.get("merge_commit_sha") or "")
         return Done(
@@ -234,23 +229,43 @@ async def merge(
         return Failed("PR 还是草稿，没有合并：先在 GitHub 上转成待评审")
     head = str((pr.get("head") or {}).get("sha") or "")
     if memo.get("head") != head:
-        memo["head"], memo["head_at"] = head, at.isoformat()
-        memo.pop("quiet_at", None)
         moved = await merge_review.check_head(
             card, pr=merge_review.pull_request(pr), get=_reader(gh)
         )
         if moved:
             return Failed(f"没有合并：{moved}", {"needs_review": True})
+        # 核对过才记下：核对时 GitHub 断了，恢复后要重新核对。
+        memo["head"], memo["head_at"] = head, at.isoformat()
+        memo.pop("quiet_at", None)
+    return path, pr, head
+
+
+async def merge(
+    gh: Person,
+    card: dict[str, Any],
+    memo: dict[str, Any],
+    at: datetime,
+    *,
+    who: str,
+    agreed_at: datetime,
+    check: bool = False,
+) -> Result:
+    """用他的令牌合并 PR。`agreed_at` 是他点同意的时间；`check`：等到能合并就返回，先不合并。"""
+    found = await _pull(gh, card, memo, at)
+    if not isinstance(found, tuple):
+        return found
+    path, pr, head = found
+    repo = path.partition("/pulls/")[0]
     state = str(pr.get("mergeable_state") or "")
     if state == "dirty":
-        return Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
+        return CONFLICT
     if pr.get("mergeable") is None or state in ("", "unknown"):
         if _waited(memo, "unknown_at", at) > UNKNOWN_WAIT:
             return Failed("GitHub 一直算不出这个 PR 能不能合并，没有合并：到 PR 页面上看一眼")
         return Later(5)
     memo.pop("unknown_at", None)
     if state == "behind":
-        return await _update_branch(gh, f"{repo}/pulls/{number}", head, memo, at)
+        return await _update_branch(gh, path, head, memo, at)
     if state == "blocked":
         return await _blocked(gh, repo, head, memo, at)
     note = ""
@@ -261,16 +276,32 @@ async def merge(
         note = held
     if check:
         return Done()
-    return await _merge_now(gh, f"{repo}/pulls/{number}/merge", pr, head, memo, who, note)
+    return await _merge_now(gh, f"{path}/merge", pr, head, memo, who, note)
+
+
+async def look(gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime) -> Result:
+    """经 MCP 系统合并的 PR，合并前先看一眼：有冲突的不合，检查没跑完的等它跑完。
+
+    只看谁来读都一样的：`mergeable_state` 按读的人算，平台的只读令牌看到「不让合并」，MCP 系统
+    不一定合不了。其余由它的工具自己核对。
+    """
+    found = await _pull(gh, card, memo, at)
+    if not isinstance(found, tuple):
+        return found
+    path, pr, head = found
+    if pr.get("mergeable") is False:
+        return CONFLICT
+    checks = await _checks(gh, path.partition("/pulls/")[0], head) or []
+    running = [c for c in checks if not c.done]
+    if running and _waited(memo, "head_at", at) < CHECKS_WAIT:
+        return Later(20, "等 PR 的检查跑完，过了就合并")
+    return Done()
 
 
 async def ready(
-    gh: Person,
     cards: list[dict[str, Any]],
     memo: dict[str, Any],
-    at: datetime,
-    *,
-    agreed_at: datetime,
+    check: Callable[[dict[str, Any], dict[str, Any]], Awaitable[Result]],
 ) -> Result:
     """几个 PR 一起合并之前：每个都能合并了才算好，有一个合不了就都先不合，把原因一起交回。
 
@@ -281,7 +312,7 @@ async def ready(
     for card in cards:
         mine = memo.setdefault(merge_review.pr_key(str(card["pr_url"])), {})
         try:
-            result = await merge(gh, card, mine, at, who="", agreed_at=agreed_at, check=True)
+            result = await check(card, mine)
         except Refused as exc:
             refused = exc
             continue
@@ -315,7 +346,7 @@ async def _update_branch(
         return Failed(f"主干一直有新提交，同步了 {UPDATES_MAX} 次还是落后，没有合并")
     status, data = await gh.call("PUT", f"{path}/update-branch", {"expected_head_sha": head})
     if status == 422 and "conflict" in str((data or {}).get("message") or "").lower():
-        return Failed("PR 和主干有冲突，没有合并：先解决冲突", {"conflict": True})
+        return CONFLICT
     memo["updates"] = int(memo.get("updates") or 0) + 1
     memo["update_from"], memo["update_at"] = head, at.isoformat()
     return Later(10, "正在把主干同步进 PR，检查跑过就合并")
