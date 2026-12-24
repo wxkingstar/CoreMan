@@ -894,14 +894,14 @@ async def mark_started(session: AsyncSession, ctx: TaskContext, intake: Intake) 
     )
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     if (
-        not flow.waiting_for_children(row)
+        (not flow.waiting_for_children(row) or waits.only_events(row))
         and not service.holds(row)
         and not await _approved_next(session, ctx, row)
     ):
         # 同意之后的那一轮已经排上：这一轮只回答，任务仍在等那一轮。
         # 在等人批准时有人接着找它：照常回答，批准卡仍有效，点了才交回它做。
         # 在等子任务时有人接着找它（例如带编号 @ 它）：照常回答，任务仍在等子任务的结果。
-        # 在等 CI、等到点、有没答的卡时也一样：先收着，这一轮没有另作安排就接着等（见 waits）。
+        # 在等 CI、等到点、等别的事、有没答的卡时：先收着，这一轮没有另作安排就接着等（见 waits）。
         if _answers_card(ctx, row, intake):
             row.ask = None  # 卡上问的就是他：他自己来说了，不用再点
         redone = [

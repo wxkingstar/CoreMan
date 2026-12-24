@@ -231,6 +231,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "run_attempt": run.get("run_attempt"),
             "trigger": run.get("event"),
             "display_title": run.get("display_title"),
+            "path": run.get("path"),
         }
     elif event == "check_suite":
         suite = payload.get("check_suite") or {}

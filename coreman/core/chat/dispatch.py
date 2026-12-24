@@ -1454,11 +1454,13 @@ async def hand_off(
     note, told = turns.with_left_over(note + kept, left, others=kept)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
-    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等人处理的，这一轮没有另作
-    # 安排就接着等（见 waits）。
+    # 在等人批准时也一样：批准卡仍有效，点了才交回它做。在等 CI、等别的事、等人处理的，这一轮
+    # 没有另作安排就接着等（见 waits）。
     if holds(row):
         wait_on_ask(row)
-    elif not (row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"):
+    elif waits.only_events(row) or not (
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "task"
+    ):
         waits.queue(row, bot.name)
     if row.claimed_at is None:
         row.claimed_at = row.updated_at

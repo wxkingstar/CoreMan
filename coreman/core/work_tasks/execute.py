@@ -253,7 +253,7 @@ async def start(
     if service.holds(row):
         # 批准卡仍有效，点了才交回它做；这一轮只处理叫醒它的那件事。
         service.wait_on_ask(row)
-    elif wake and service.waiting_for_children(row):
+    elif wake and service.waiting_for_children(row) and not waits.only_events(row):
         # 照旧等子任务：这一轮跑着时子任务有了结果，平台照常交回它（排在这一轮之后）。
         row.ask = row.ask if waits.card(row) else None
     else:

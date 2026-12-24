@@ -23,6 +23,7 @@ import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
@@ -96,6 +97,7 @@ class Look:
         self.session, self.now, self.cfg, self.client = session, now, cfg, client
         self.resting = resting
         self._read: dict[Any, Any] = {}
+        self._steps: dict[str, dict[str, list[str]]] = {}
 
     async def _once(self, key: Any, read: Callable[[], Awaitable[Any]]) -> Any:
         if key not in self._read:
@@ -117,6 +119,16 @@ class Look:
             return False
         found = select(GithubWebhookEvent.id).where(GithubWebhookEvent.repo == repo).limit(1)
         return await self.session.scalar(found) is not None
+
+    async def flows(self, repo: str) -> dict[str, list[str]]:
+        """仓库放行里登记的发布流程：workflow 文件名（小写）→ 发到哪几个环境。"""
+        if repo not in self._steps:
+            found = await gate.lookup(self.session, repo)
+            steps: dict[str, list[str]] = {}
+            for step in (found.releases if found is not None else None) or []:
+                steps.setdefault(str(step["workflow"]).lower(), []).append(str(step["env"]))
+            self._steps[repo] = steps
+        return self._steps[repo]
 
     async def see(self, event: dict[str, Any], mark: dict[str, Any]) -> Seen | None:
         """这一样有没有结局；还没有返回 None。看到哪了记在 `mark` 里，由调用方存回。"""
@@ -194,27 +206,37 @@ class Look:
         if since is not None:
             stmt = stmt.where(GithubWebhookEvent.received_at >= since)
         rows = await self.session.scalars(stmt.order_by(GithubWebhookEvent.id.desc()))
+        flows = await self.flows(repo)
         return [
             (ev.id, {**(ev.payload or {}), "head_sha": ev.head_sha})
             for ev in rows
-            if self._is_release(repo, env, ev.payload or {})
+            if self._is_release(repo, env, ev.payload or {}, flows)
         ]
 
-    def _is_release(self, repo: str, env: str, run: dict[str, Any]) -> bool:
-        name = str(run.get("name") or "")
-        return (
-            run.get("conclusion") != "cancelled"
-            and github_hooks.deploy_env(repo, name, self.cfg.deploy) == env
+    def _is_release(
+        self, repo: str, env: str, run: dict[str, Any], flows: dict[str, list[str]]
+    ) -> bool:
+        """这次运行是不是发到这个环境的：先看仓库放行登记的 workflow 文件，文件没登记、几个环境
+        共用一个文件的按 workflow 名字认。"""
+        # 路径可能带着分支：.github/workflows/release.yml@main。
+        file = str(run.get("path") or "").partition("@")[0].rpartition("/")[2].lower()
+        envs = flows.get(file) or []
+        to = (
+            envs[0]
+            if len(envs) == 1
+            else github_hooks.deploy_env(repo, str(run.get("name") or ""), self.cfg.deploy) or ""
         )
+        return run.get("conclusion") != "cancelled" and to.lower() == env.lower()
 
     async def _failed_runs(self, repo: str, env: str, since: datetime) -> list[dict[str, Any]]:
         """从 GitHub 看到的、登记之后没发成的：发布失败的事件也可能丢。"""
         data = await self.get(f"/repos/{repo}/actions/runs?status=completed&per_page=50")
         runs = data.get("workflow_runs") if isinstance(data, dict) else None
+        flows = await self.flows(repo)
         return [
             run
             for run in runs or []
-            if self._is_release(repo, env, run)
+            if self._is_release(repo, env, run, flows)
             and run.get("conclusion") in github_hooks.FAILED
             and (parse_time(run.get("updated_at")) or since) > since
         ]
@@ -232,7 +254,7 @@ class Look:
             return None
 
         async def read() -> tuple[str, str] | None:
-            if found := await live_check._latest(repo, env, ref):
+            if found := await self._latest(repo, env, ref):
                 return found
             owner, name = repo.split("/", 1)
             card = {"owner": owner, "repo": name, "env": env, "merge_sha": ref}
@@ -243,6 +265,26 @@ class Look:
 
         found: tuple[str, str] | None = await self._once(("live", repo, env, ref), read)
         return found
+
+    async def _latest(self, repo: str, env: str, ref: str) -> tuple[str, str] | None:
+        """同 `live_check._latest`。它只按 workflow 名字认环境，登记过发布流程的在这里按文件认。"""
+        if not (flows := await self.flows(repo)):
+            return await live_check._latest(repo, env, ref)
+        data = await self.get(
+            f"/repos/{repo}/actions/runs?status=success&per_page={live_check.RUNS_MAX}"
+        )
+        runs = (data.get("workflow_runs") if isinstance(data, dict) else None) or []
+        ours = (
+            run
+            for run in runs
+            if run.get("conclusion") == "success" and self._is_release(repo, env, run, flows)
+        )
+        if (run := next(ours, None)) is None:
+            return None
+        sha = await github_hooks.released_sha(self.client, self.cfg.token, repo, env, run)
+        if sha and await github_hooks._contains(self.client, self.cfg.token, repo, ref, sha):
+            return str(run.get("html_url") or ""), sha[:12]
+        return None
 
     async def ref(self, event: dict[str, Any], mark: dict[str, Any]) -> tuple[str, bool]:
         """要包含的是哪个提交、哪个版本；PR 还没合并的是空，第二项是它已经关掉、合并不了了。"""
@@ -258,6 +300,10 @@ class Look:
     async def _deploy(self, event: dict[str, Any], mark: dict[str, Any]) -> Seen | None:
         repo, env = str(event["repo"]), str(event["env"])
         since = datetime.fromisoformat(event["since"])
+        if event.get("number") and not mark.get("sha"):
+            # 关掉的事件收到了就告诉它，不等下一次发布或定时核对。
+            if pr_over(await self._pr_event(repo, int(event["number"]), since)) == "closed":
+                return never(event)
         news = await self._runs(repo, env, after=int(mark.get("seen") or 0), since=since)
         due = await self._due(repo, mark)
         if not news and not due:
@@ -316,6 +362,21 @@ class Look:
             f"{env} 环境发布没成功",
         )
 
+    async def unknown_version(self, event: dict[str, Any]) -> str:
+        """登记的版本现在 GitHub 上看不到：提醒它一句。不拒绝：可能发布时才打上。"""
+        version = event.get("version")
+        if not version or not self.cfg.token:
+            return ""
+        try:
+            if await self.get(f"/repos/{event['repo']}/commits/{version}") is not None:
+                return ""
+        except github_hooks.Unreadable:
+            return ""
+        return (
+            f"{event['repo']} 上现在看不到版本 {version}：核对一下写对没有；"
+            "发布时才打上的不用管，平台照旧等"
+        )
+
     async def last_failed(self, event: dict[str, Any]) -> str:
         """登记发布时，这个环境最近一次就没发成：提醒它一句。不当成结局：可能已经在重发。"""
         runs = await self._runs(str(event["repo"]), str(event["env"]))
@@ -366,10 +427,11 @@ def never(event: dict[str, Any]) -> Seen:
 
 
 def task_outcome(row: WorkTask) -> Seen | None:
-    """这件任务有没有结果：完成、取消、停下来等人，和子任务的算法一样；交付了在等验收的也算。"""
+    """这件任务有没有结果：完成、取消、停下来等人，和子任务的算法一样；交付了在等验收的也算。
+    手里有没答的卡、下面的子任务还在做的不算：事情还在往前走。"""
     if row.status == "review":
         state = "交付了，在等人验收"
-    elif not flow.settled(row):
+    elif not flow.settled(row) or (row.status == "waiting" and (row.waiting_on or {}).get("codes")):
         return None
     else:
         state = {"done": "完成了", "cancelled": "取消了"}.get(row.status) or (
@@ -418,8 +480,9 @@ async def register(
             else:
                 mark["checked_at"] = now.isoformat()
                 seen = await _check_github(look, event, mark)
-                if seen is None and event.get("env") and (said := await look.last_failed(event)):
-                    out.notices.append(said)
+                if seen is None and event.get("env"):
+                    said = await look.last_failed(event), await look.unknown_version(event)
+                    out.notices += [each for each in said if each]
             before.pop(key, None)
             if seen is not None:
                 out.happened.append(seen.note)
@@ -496,6 +559,12 @@ async def _check_github(look: Look, event: dict[str, Any], mark: dict[str, Any])
         known = await _environments(look, repo)
         name = next((env for env in known if env.lower() == event["env"].lower()), None)
         if name is None:
+            for file, envs in (await look.flows(repo)).items():
+                if event["env"].lower() in (env.lower() for env in envs):
+                    raise ValueError(
+                        f"{repo} 的{'、'.join(envs)} 环境共用一个发布流程（{file}），看不出一次运行"
+                        f"发的是哪个环境，{event['env']} 的发布等不了"
+                    )
             raise ValueError(
                 f"平台不认得 {repo} 的 {event['env']} 环境"
                 + (f"，认得的有：{'、'.join(known)}" if known else "（没有配发布 workflow）")
@@ -521,11 +590,11 @@ async def _check_github(look: Look, event: dict[str, Any], mark: dict[str, Any])
 
 
 async def _environments(look: Look, repo: str) -> list[str]:
+    """发布认得出来的环境：配了 workflow 名字的，和仓库放行里单独登记了一个流程的。"""
     table = next(
         (envs for name, envs in look.cfg.deploy.items() if name.lower() == repo), None
     ) or look.cfg.deploy.get("*")
-    found = await gate.lookup(look.session, repo)
-    steps = [str(step["env"]) for step in (found.releases if found is not None else None) or []]
+    steps = [envs[0] for envs in (await look.flows(repo)).values() if len(envs) == 1]
     return list(dict.fromkeys([*(table or {}), *steps]))
 
 
@@ -650,12 +719,11 @@ async def tick(
         for marks in unread.values()
         for mark in marks
     )
-    # 上次没读出来的排在最后：只有它读不出时，不挡别的。
-    ids = sorted((row.id for row in rows), key=lambda row_id: bool(unread[row_id]))
+    ids = [row.id for row in rows]
     await session.commit()
     look = Look(session, now, cfg, client, resting=resting)
 
-    async def one(row_id: int) -> int:
+    async def one(row_id: int, again: bool) -> int:
         # 先不锁着把 GitHub 问完，再锁住核对等的还是不是这几样（同 github_hooks 等 CI 的）。
         row = await session.get(WorkTask, row_id, populate_existing=True)
         if row is None or (not progress.is_paused(row) and await patrol.running(session, row)):
@@ -665,6 +733,10 @@ async def tick(
             if event["key"] in _recorded(row):
                 continue
             mark = dict(marks.get(event["key"]) or {})
+            if bool(mark.get("unread_at")) != again:
+                continue
+            if not progress.is_paused(row) and mark.pop("paused", None):
+                mark["told_at"] = now.isoformat()  # 停着的时间不算进「一直没动静」
             looked.append((event, mark, await look.see(event, mark)))
         row = await one_by_one.lock(session, row_id, or_(_TOP, _PAUSED))
         if row is None:
@@ -674,7 +746,7 @@ async def tick(
         looked = [each for each in looked if each[0] in waiting]
         fresh = {event["key"]: mark for event, mark, _ in looked}
         if progress.is_paused(row):
-            _remember(row, waiting, fresh)
+            _remember(row, waiting, {key: {**mark, "paused": True} for key, mark in fresh.items()})
             for event, _, seen in looked:
                 if seen is not None and event["key"] not in _recorded(row):
                     _keep(row, now, event["key"], seen.note)
@@ -685,7 +757,11 @@ async def tick(
             return 0
         return await _hand_back(session, row, found, now, cfg)
 
-    return await one_by_one.each(session, ids, "awaits", one)
+    count = await one_by_one.each(session, ids, "awaits", partial(one, again=False))
+    # 上次没读出来的放到最后看：只有它们读不出时，不挡别的，同一件事里的也不挡。
+    return count + await one_by_one.each(
+        session, [i for i in ids if unread[i]], "awaits", partial(one, again=True)
+    )
 
 
 def _reminder(event: dict[str, Any], mark: dict[str, Any], now: datetime) -> Seen | None:

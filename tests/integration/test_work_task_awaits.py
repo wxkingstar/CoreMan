@@ -15,6 +15,7 @@ from coreman.core.db.session import make_session_factory
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
     awaits,
+    execute,
     github_hooks,
     live_check,
     patrol,
@@ -24,8 +25,15 @@ from coreman.core.work_tasks import (
 )
 from coreman.core.work_tasks.ship_steps import Record
 from tests.integration.test_work_task_control import _click
-from tests.integration.test_work_task_github_hooks import HEAD, MERGE_SHA, PR, _event, _turns
-from tests.integration.test_work_task_patrol import _finish_runs
+from tests.integration.test_work_task_github_hooks import (
+    HEAD,
+    MERGE_SHA,
+    PR,
+    _event,
+    _latest_turn,
+    _turns,
+)
+from tests.integration.test_work_task_patrol import _finish_runs, _use
 from tests.integration.test_work_task_waits import (
     MERGED,
     _call,
@@ -34,6 +42,7 @@ from tests.integration.test_work_task_waits import (
     _employee_in_a_turn,
     _ends,
     _lead,
+    _opens,
     _runs_a_turn,
     _speaks,
     _tick,
@@ -177,7 +186,7 @@ async def test_the_waiter_is_woken_when_the_pr_is_over(db_session, monkeypatch, 
     s = await _stopped(db_session, monkeypatch)
     out = await _wait(s, WAIT_PR)
     assert out["ok"] and "happened" not in out
-    # 旧进程认得的写法：和只约了时间的一样。
+    # 没有新的 kind：和只约了时间的一样。
     assert (s.row.waiting_on["kind"], s.row.waiting_on["codes"]) == ("task", [])
     assert s.row.waiting_on["human_text"] == "等 PR acme/web#12 合并"
     assert await _tick(s) == 0
@@ -237,6 +246,31 @@ async def test_one_unreadable_page_stops_the_round(db_session, monkeypatch):
     assert _waiting(s) == ["pr:acme/web#12"]
 
 
+@pytest.mark.parametrize("same_task", [True, False])
+async def test_a_page_that_never_reads_does_not_hold_up_the_rest(
+    db_session, monkeypatch, same_task
+):
+    """一样一直读不出来：排在它后面的（同一件事的、另一件还等着别的事的）照样核对得到。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = GitHub(monkeypatch)
+    hub.pr(12, OPEN)
+    hub.pr(13, OPEN)
+    other = {"pr_merged": f"https://github.com/{WEB}/pull/13"}
+    assert (await _wait(s, WAIT_PR, *([other] if same_task else [])))["ok"]
+    if not same_task:
+        second = await _other(s)
+        found = await awaits.register(
+            s.db, second, [WAIT_PR, other], bot=s.staff, actor_id=s.alice.id, now=utcnow()
+        )
+        second.waiting_on = waits.shape({"events": found.waiting})
+        second.status = "waiting"
+        await s.db.commit()
+    hub.pr(12, github_hooks.Unreadable)
+    hub.pr(13, WEB_MERGED)
+    woken = [await _tick(s, minutes * MINUTE, hub.cfg) for minutes in (6, 12, 18)]
+    assert sum(woken) == 1
+
+
 async def test_github_down_while_registering_is_checked_later(db_session, monkeypatch):
     s = await _lead(db_session, monkeypatch)
     hub = GitHub(monkeypatch)
@@ -266,6 +300,21 @@ async def test_a_task_that_is_over_is_told_at_once(db_session, monkeypatch, endi
     out = await _wait(s, {"task_done": "T-900"})
     assert out["ok"] and told in out["happened"][0]
     assert waits.current(s.row) == {}
+
+
+async def test_a_card_nobody_answered_is_not_the_end_while_subtasks_go_on(db_session, monkeypatch):
+    """那件事手里有没答的卡、下面的子任务还在做：没停下来，等它真有结果。"""
+    s = await _lead(db_session, monkeypatch)
+    asked = {"kind": "human", "human_text": "等确认颜色"}
+    other = await _other(s, status="waiting", waiting_on={**asked, "codes": ["T-901"]})
+    await _other(s, "T-901", parent_id=other.id)
+    out = await _wait(s, {"task_done": "T-900"})
+    assert out["ok"] and "happened" not in out
+    assert await _tick(s) == 0
+    other.waiting_on = asked
+    await s.db.commit()
+    assert await _tick(s) == 1
+    assert "停下来等人了（等确认颜色）" in await _note(s)
 
 
 @pytest.mark.parametrize(("ending", "told"), ENDINGS)
@@ -522,6 +571,93 @@ async def test_a_release_whose_pr_is_closed_will_never_come(db_session, monkeypa
     assert "等不到它了" in (await _wait(s, WAIT_PROD))["happened"][0]
 
 
+@pytest.mark.parametrize("token", [True, False])
+async def test_the_closing_event_is_told_without_waiting_for_a_check(
+    db_session, monkeypatch, token
+):
+    """等发布的那个 PR 关掉的事件已经收到了：当场告诉它，没有令牌也一样。"""
+    s = await _stopped(db_session, monkeypatch)
+    if token:
+        hub = GitHub(monkeypatch)
+        hub.pr(12, OPEN)
+        cfg = hub.cfg
+    else:
+        cfg = github_hooks.Config(deploy=DEPLOY)
+        monkeypatch.setattr(github_hooks, "config", lambda: cfg)
+    assert (await _wait(s, WAIT_PROD))["ok"]
+    await _web_pr(s, "closed", WEB_CLOSED)
+    assert await _tick(s, cfg=cfg) == 1
+    assert "等不到它了" in await _note(s)
+
+
+async def _gate(s, *steps: tuple[str, str]) -> None:
+    releases = [{"env": env, "workflow": workflow} for env, workflow in steps]
+    s.db.add(RepoGate(repo=WEB, kind="internal", releases=releases))
+    await s.db.commit()
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure"])
+@pytest.mark.parametrize("seen", ["event", "event without a token", "check"])
+async def test_an_environment_known_from_the_gate_is_recognized_by_its_workflow(
+    db_session, monkeypatch, conclusion, seen
+):
+    """环境只登记在仓库放行里：按登记的 workflow 文件认，不看名字（名字碰巧像别的环境的也不混）。"""
+    s = await _stopped(db_session, monkeypatch)
+    await _gate(s, ("sand", "sand.yml"))
+    if seen == "event without a token":
+        cfg = github_hooks.Config(deploy=DEPLOY)
+        monkeypatch.setattr(github_hooks, "config", lambda: cfg)
+        await _web_pr(s, "closed", WEB_MERGED)
+    else:
+        hub = GitHub(monkeypatch)
+        hub.pr(12, WEB_MERGED)
+        cfg = hub.cfg
+    sand = {"deployed": {"repo": WEB, "environment": "Sand", "contains_pr": WEB_PR}}
+    assert "happened" not in await _wait(s, sand, WAIT_PROD)
+    run = {"name": "Release sand", "path": ".github/workflows/sand.yml@main"}
+    if seen == "check":
+        updated = (utcnow() + MINUTE).isoformat()
+        hub.pages[f"/repos/{WEB}/actions/runs"] = {
+            "workflow_runs": [
+                {
+                    **run,
+                    "id": 31,
+                    "conclusion": conclusion,
+                    "head_sha": WEB_SHA,
+                    "html_url": "https://example.com/31",
+                    "updated_at": updated,
+                }
+            ]
+        }
+    else:
+        await _release(s, conclusion, **run)
+    assert await _tick(s, 31 * MINUTE, cfg) == 1
+    told = "sand 环境已经跑上了包含" if conclusion == "success" else "sand 环境没发成"
+    assert told in await _note(s)
+    assert _waiting(s) == ["deploy:acme/web:prod:#12"]
+
+
+async def test_environments_sharing_one_workflow_are_refused(db_session, monkeypatch):
+    """几个环境共用一个发布流程：看不出一次运行发的是哪个，说清楚等不了；名字认得出的照常。"""
+    s = await _stopped(db_session, monkeypatch)
+    GitHub(monkeypatch).pr(12, WEB_MERGED)
+    await _gate(s, ("sand", "ship.yml"), ("prod", "ship.yml"))
+    sand = {"repo": WEB, "environment": "sand", "contains_pr": WEB_PR}
+    out = await _wait(s, {"deployed": sand})
+    assert out["error"] == "invalid_arguments" and "共用一个发布流程（ship.yml）" in out["message"]
+    assert (await _wait(s, WAIT_PROD))["ok"]
+
+
+async def test_a_version_github_does_not_have_yet_is_pointed_out(db_session, monkeypatch):
+    s = await _stopped(db_session, monkeypatch)
+    hub = GitHub(monkeypatch)
+    asked = {"deployed": {"repo": WEB, "environment": "prod", "version": "v1.2.0"}}
+    out = await _wait(s, asked)
+    assert out["ok"] and "看不到版本 v1.2.0" in out["notice"][0]
+    hub.pages[f"/repos/{WEB}/commits/v1.2.0"] = {"sha": WEB_SHA}
+    assert "notice" not in await _wait(s, asked)
+
+
 @pytest.mark.parametrize(
     ("asked", "told"),
     [
@@ -640,6 +776,69 @@ async def test_an_employee_that_only_answered_goes_on_waiting(db_session, monkey
     assert (await _runs_a_turn(s, "接着做。")) and "合并了" in (await _last_note(s))
 
 
+DONE = {"result": "改好了", "output": "x", "digest": "y"}
+STUCK = {"reason": "没权限", "human_only": "account"}
+APPROVE = {"action": "清理测试数据", "scope": "测试库", "impact": "无", "rollback": "恢复备份"}
+APPROVE["verify"] = "看表里没有测试数据"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "said", "ending"),
+    [
+        (None, {}, "完成：改好了", None),
+        ("submit_result", DONE, "完成：改好了", None),
+        ("report_stuck", STUCK, "卡住了：没权限", "没权限"),
+        ("request_approval", APPROVE, "待确认：清理测试数据", "清理测试数据"),
+    ],
+)
+@pytest.mark.parametrize("when", ["waiting", "running", "direct"])
+async def test_what_an_employee_told_to_go_ahead_does_counts(
+    db_session, monkeypatch, tool, args, said, ending, when
+):
+    """只在等别的事时有人叫它起来（停着时补一句、上一轮还在跑时补一句、群里直接找它）：这一轮
+    交付、报卡住、请人批准都算数，和等 CI 时一样，不当成「还在等子任务，这一轮只回答」。"""
+    s = await _stopped(db_session, monkeypatch)
+    child = await _child(s)
+    await _finish_runs(s.db, child)
+    child.status, child.waiting_on = "in_progress", None
+    s.row, s.lead, s.turn = child, s.staff, await _latest_turn(s.db, child)
+    await _opens(s, s.turn)
+    assert (await _wait(s, WAIT_PR))["ok"]
+    if when == "running":
+        assert await execute.resume(s.db, child, s.bob, "不用等了，直接做")
+    await _ends(s, s.turn, "等着。")
+    assert child.status == "waiting" and _waiting(s) == ["pr:acme/web#12"]
+    if when != "running":
+        assert await execute.resume(s.db, child, s.bob, "不用等了，直接做")
+    if when == "direct":
+        # 直接找它的不经过交接：开始时任务还停在等别的事。
+        child.waiting_on = waits.current(child)
+    await s.db.commit()
+    (turn,) = await _turns(s.db, child)
+    await _opens(s, turn)
+    if tool is not None:
+        out = await _use(s.db, child, s.lead, turn, tool, args)
+        assert out.get("ok"), out
+    await _ends(s, turn, f"{child.code} {said}")
+    if ending is None:
+        assert (child.status, child.waiting_on) == ("done", None)
+    else:
+        assert child.waiting_on["kind"] == "human" and ending in child.waiting_on["human_text"]
+
+
+async def test_a_lead_told_to_go_ahead_can_deliver(db_session, monkeypatch):
+    s = await _stopped(db_session, monkeypatch)
+    s.row.goal_kind = "operation"
+    assert (await _wait(s, WAIT_PR))["ok"]
+    await _finish_runs(s.db, s.row)
+    await _speaks(s, "那个 PR 不用等了，直接交付")
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    assert (await _use(s.db, s.row, s.lead, turn, "submit_result", DONE))["ok"]
+    await _ends(s, turn, "交付了")
+    assert s.row.status in ("done", "review") and _waiting(s) == []
+
+
 async def _last_note(s) -> str:
     return str(
         await s.db.scalar(
@@ -696,6 +895,20 @@ async def test_a_paused_task_is_not_reminded(db_session, monkeypatch):
     await _click(s.db, s.lead, s.cipher, s.row, "alice", "pause")
     assert await _tick(s, 25 * HOUR) == 0
     assert progress.is_paused(s.row) and "github_wake" not in s.row.delivery
+
+
+async def test_time_spent_paused_is_not_time_without_news(db_session, monkeypatch):
+    """暂停了三天再继续：从继续那时起重新算，不是刚接着做完一轮又说「没动静」。"""
+    s = await _stopped(db_session, monkeypatch)
+    await _wait(s, WAIT_PR)
+    click = (s.db, s.lead, s.cipher, s.row, "alice")
+    await _click(*click, "pause")
+    assert await _tick(s, 72 * HOUR) == 0
+    assert await _click(*click, "resume") == "work_task_resumed"
+    await _runs_a_turn(s, "接着等。")
+    assert await _tick(s, 72 * HOUR + MINUTE) == 0
+    assert await _tick(s, 95 * HOUR) == 0
+    assert await _tick(s, 97 * HOUR) == 1
 
 
 # ---- 一直没动静、叫不起来 ----------------------------------------------------------------

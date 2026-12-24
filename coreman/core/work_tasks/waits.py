@@ -8,7 +8,8 @@
 那一轮说不清还在等他；他办完交回员工，再接着等。
 
 `events` 是用 `wait_for` 等的别的事（别的 PR 合并、别的任务有结果、某个环境发布，见 awaits）：
-和只约了时间的一样写成 `task`、`codes` 为空，旧进程认得。
+和只约了时间的一样写成 `task`、`codes` 为空。没有新的 `kind`，旧进程不会出错，但不认得这个键：
+发布或回退期间它改到这件任务（排一轮、暂停），`events` 就丢了，要重新登记。
 
 同时等几个 PR 的 CI 时，第一个仍写在 `ci`，其余写在 `ci_more`：发布期间还在跑的旧进程只认 `ci`。
 """
@@ -72,6 +73,18 @@ def events(waiting: dict[str, Any] | None) -> list[dict[str, Any]]:
     if _nested(waiting):
         waiting = waiting.get(KEPT) or {}
     return list(waiting.get("events") or [])
+
+
+def only_events(row: WorkTask) -> bool:
+    """停着等别的事发生（`events`），没在等子任务。写的虽然也是 `task`，有人来说话时要和等 CI 的一样
+    先收着：这一轮照样能交付、报卡住、请人批准，不能当成「还在等子任务，这一轮只回答」。"""
+    waiting = row.waiting_on or {}
+    return (
+        row.status == "waiting"
+        and waiting.get("kind") == "task"
+        and not waiting.get("codes")
+        and bool(waiting.get("events"))
+    )
 
 
 def text(waiting: dict[str, Any]) -> str:
