@@ -128,7 +128,7 @@ async def _last(
         select(WorkTaskEvent, WorkTask.code, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
-            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            delivery.under(root),
             WorkTaskEvent.kind == "answer",
             or_(
                 WorkTaskEvent.agent_detail.has_key("merge"),

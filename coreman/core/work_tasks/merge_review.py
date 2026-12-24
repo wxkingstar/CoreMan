@@ -28,7 +28,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WorkTask, WorkTaskEvent
@@ -522,13 +522,12 @@ async def approval(
     session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
 ) -> dict[str, Any] | None:
     """这位同事在这件事里、在这个 PR 的合并卡上点过「同意合并」：返回那张卡的合并信息。"""
-    tree = select(WorkTask.id).where(
-        or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id)
-    )
+    from coreman.core.work_tasks import delivery  # delivery 引用本模块
+
     rows = await session.scalars(
         select(WorkTaskEvent)
         .where(
-            WorkTaskEvent.work_task_id.in_(tree),
+            WorkTaskEvent.work_task_id.in_(select(WorkTask.id).where(delivery.under(root))),
             WorkTaskEvent.kind == "answer",
             WorkTaskEvent.actor_id == user_id,
         )

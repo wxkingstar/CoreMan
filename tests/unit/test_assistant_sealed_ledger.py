@@ -154,6 +154,9 @@ ENTITY_SELECTS = {
     # 依据消息撤回后找重发：读同一人在群里的入站事件 parts（调度员与执行员工不是个人助理，
     # 载荷不封存）
     "coreman/core/work_tasks/sources.py": 1,
+    # 按批收尾：排在后面的任务回合换到新的一批，只改会话键和载荷里的任务编号（调度员不是
+    # 个人助理，载荷不封存）
+    "coreman/core/work_tasks/batches.py": 1,
     # 自动切换记录页的排队中切换：取还没结束的 relay_switch 作业读载荷里的 auto；只列普通
     # 员工（Bot.kind == standard），个人助理的载荷不在其中
     "coreman/api/routers/auto_switch.py": 1,

@@ -599,7 +599,7 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
         select(WorkTaskEvent)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
-            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            delivery.under(root),
             WorkTaskEvent.kind == "answer",
             WorkTaskEvent.actor_id == str(user.id),
         )
@@ -1651,7 +1651,9 @@ def _next(sent: list[dict[str, Any]], left: list[str], many: bool) -> str:
     if there and not all(card.get("workflow") for card in there):
         lines.append(f"{of(there)}线上版本已核对，包含这次合并：不用再派人核对，接着推进")
     elif there and left:
-        lines.append(f"{of(there)}这次合并已经上线，还有 {'、'.join(left)} 没有：接着推进")
+        lines.append(
+            f"{of(there)}这次合并已经上线，还有 {'、'.join(left)} 没有：接着推进{delivery.BY_BATCH}"
+        )
     elif there:
         lines.append(f"{of(there)}线上版本已核对，包含这次合并：不用再派人核对，直接交付")
     return "\n".join(lines)

@@ -38,6 +38,7 @@ from coreman.core.work_tasks import (
     aftercare,
     approval,
     attachments,
+    batches,
     cards,
     carry,
     cascade,
@@ -48,6 +49,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     group_create,
     group_manage,
+    live_check,
     merge_review,
     progress,
     repo_card,
@@ -424,6 +426,11 @@ DESCRIPTIONS = {
         "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
         "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
         "补了平台交回你接着做。先用 list_attachments 看看是不是已经有了。"
+        "next_batch 可选（你牵头的开发类任务）：这一批原来要做的都已经上线、后来新报的还没做完时，"
+        "按批交付：写没做完的和新报的，第一行一句话说下一批做什么"
+        "（显示在卡上），后面每件一行：谁报的、PR、做到哪、下一步。平台把这一批记成完成，"
+        "在这个群里接着开下一批交给你；开着的子任务、问题、没合并的 PR 和附件一起带过去，"
+        "不用取消、也不用等它们。"
     ),
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
@@ -743,6 +750,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "maxItems": aftercare.ITEMS_MAX,
             },
             "missing": _STR,
+            "next_batch": _STR,
             "artifacts": {
                 "type": "array",
                 "items": {
@@ -1786,6 +1794,25 @@ async def update_task(
     return {"ok": True}
 
 
+async def _check_batch(session: AsyncSession, row: WorkTask, args: dict[str, Any]) -> None:
+    """按批交付（见 batches）：合并过的都上线了，这一批才算做完；剩下的接着开下一批。"""
+    if not is_lead(row) or row.parent_id is not None or row.goal_kind != "development":
+        raise Invalid("next_batch 只用在你牵头的开发类任务上：没做完就不要交付")
+    if args.get("missing"):
+        raise Invalid("next_batch 和 missing 不能一起用：缺什么、要谁补也写进 next_batch")
+    if not delivery.released(row):
+        offline = await live_check.offline(session, row)
+        if offline is None:
+            raise Invalid("这一批还没有改动上线，不能按批交付：接着往上线推")
+        if offline:
+            raise Invalid(
+                f"已经合并、还没确认上线的：{'、'.join(offline)}。发到最后一个环境、"
+                "平台记好已上线（或你用 record_stage 记 released）再按批交付"
+            )
+    if doing := await batches.shipping(session, row):
+        raise Invalid(f"平台正在合并或发布（{'、'.join(doing)}）：wait_for 等它有结果再交付")
+
+
 async def submit_result(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
 ) -> dict[str, Any]:
@@ -1806,7 +1833,10 @@ async def submit_result(
         url = str(item.get("url") or "").strip()
         if title and url.startswith(("https://", "http://")):
             artifacts.append({"title": title, "url": url[:2000]})
-    if (
+    batch = _long(args, "next_batch", "没做完的和新报的", required=False)
+    if batch:
+        await _check_batch(session, row, args)
+    elif (
         is_lead(row)
         and row.parent_id is None
         and row.goal_kind == "development"
@@ -1815,9 +1845,10 @@ async def submit_result(
         raise Invalid(
             "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人（合并卡、发布卡），"
             "他点同意后平台以他的身份合并、发布并把结果交回你（平台没配时派做 PR 的 AI 员工以他的"
-            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
+            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付。"
+            "这一批原来要做的都上线了、剩下的是后来新报的，带 next_batch 按批交付"
         )
-    if progress.group_root(row) and is_lead(row):
+    if not batch and progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
         open_asks = [q for q in await progress.pending_asks(session, row) if q.id != row.id]
         if open_asks:
@@ -1826,7 +1857,7 @@ async def submit_result(
                 f"还有 {len(open_asks)} 个问题在等人回答（{codes}）："
                 "这件事还不能交付。调用 wait_for 结束这一轮，答复回来、把后面的事办完再交付"
             )
-    if is_lead(row):
+    if not batch and is_lead(row):
         # 交付后这件事不再等子任务：还开着的子任务（在做、或卡住等人）有了结果也没人看。
         open_children = list(
             await session.scalars(
@@ -1855,6 +1886,11 @@ async def submit_result(
         approval.ships_code(x["proposal"]["action"]) for x in after if x.get("proposal")
     ):
         raise Invalid(approval.ASK_CARD)
+    if batch and any(x["kind"] in ("check", "decide") for x in after):
+        raise Invalid(
+            "按批交付时 aftercare 不写 check、decide：还要人验收、拍板的写进 next_batch，"
+            "到下一批里用 ask_human 问"
+        )
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
@@ -1870,9 +1906,16 @@ async def submit_result(
             "report": report,
             "aftercare": after,
             "missing": missing,
+            **({"next_batch": batch} if batch else {}),
         },
         chat_task_id=chat_task_id,
     )
+    if batch:
+        return {
+            "ok": True,
+            "next": "记下了：这一轮结束后平台把这一批记成完成，接着开下一批交给你。"
+            "不要再派活、提问或 wait_for，直接结束这一轮",
+        }
     if missing:
         return {
             "ok": True,

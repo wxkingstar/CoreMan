@@ -170,6 +170,8 @@ export interface WorkTaskDetail extends WorkTask {
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
   avatars?: Record<string, string>
   parent: { code: string; title: string } | null; children: WorkTask[]
+  /** 按批交付的：没做完的和后来报的接着在哪件里做。 */
+  continued_in?: string | null
   /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
   running_descendants?: { code: string; title: string }[]
   overview: WorkTaskOverview

@@ -13,7 +13,7 @@ from typing import Any
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import WorkTask
+from coreman.core.db.models import RepoGate, WorkTask
 from coreman.core.work_tasks import delivery, gate, github_hooks, merge_review, ship
 
 # 最近这么多次成功的 workflow 里找要发的环境最近一次发布。
@@ -92,6 +92,24 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
     return None
 
 
+async def offline(session: AsyncSession, root: WorkTask) -> list[str] | None:
+    """合并过 PR、还没确认上线的仓库；一个 PR 都没合并过返回 None。按批交付前看（见 batches）。
+
+    登记了发布步骤的，最后一个环境已经包含这次合并就算上线；没登记的只认记过「已上线」。
+    """
+    repos = delivery.pending_release(root)
+    if repos is None:
+        return None
+    unsure = []
+    for repo in repos:
+        found = await session.get(RepoGate, repo)
+        steps = found.releases if found is not None else []
+        last = {"repo_url": repo, "env": steps[-1]["env"]} if steps else None
+        if last is None or await online(root, last) is None:
+            unsure.append(repo)
+    return unsure
+
+
 async def _still_open(root: WorkTask, repo: str) -> list[str]:
     """这件事在这个仓库里还开着没合并的 PR；读不到的当作不是。"""
     urls = ship.other_prs(root, repo)
@@ -117,7 +135,7 @@ async def note_online(
         if card.get("next_env"):
             rest = f"派评审员在 {env} 环境回归，过了用 release_env={card['next_env']} 的发布卡问"
         elif unfinished:
-            rest = f"还有 {'、'.join(unfinished)} 没有上线，接着推进"
+            rest = f"还有 {'、'.join(unfinished)} 没有上线，接着推进{delivery.BY_BATCH}"
         else:
             rest = "平台已记「已上线」。还有别的环境要发的照常问；都上线了就交付"
         lines.append(f"{env} 环境已经包含这次的改动{where}，不用再发：{rest}")

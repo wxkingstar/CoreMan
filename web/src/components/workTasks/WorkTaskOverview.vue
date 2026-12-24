@@ -269,6 +269,15 @@ async function copyDrive(): Promise<void> {
         />
       </p>
       <p
+        v-if="detail.continued_in"
+        data-test="overview-continued"
+      >
+        <WorkTaskText
+          :text="t('workTasks.overview.continuedIn', { code: detail.continued_in })"
+          :linked="detail.linked"
+        />
+      </p>
+      <p
         v-if="detail.artifacts.length"
         class="artifacts"
       >

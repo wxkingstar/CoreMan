@@ -9,7 +9,8 @@
 验收按 PR 分开算：每张验收卡写明请他验哪几个 PR（`prs`），算在各自当时的那个提交上；没验完的
 只挡自己，验过的先合并、先上线。之后只同步主干、解决冲突、改测试和文档的平台自动沿用（见
 `carry_acceptance`），改了代码的才请人复验。
-开发类没到「已上线」，牵头的调度员不能交付。
+开发类没到「已上线」，牵头的调度员不能交付；一直有人接着报问题的可以按批交付：上线了的这一批
+先结束，没做完的和新报的接着开下一批（见 `batches`）。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md 二期。
 """
 
@@ -21,7 +22,7 @@ from collections.abc import Iterable
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import or_, select
+from sqlalchemy import ColumnElement, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
@@ -54,6 +55,17 @@ async def root_of(session: AsyncSession, row: WorkTask) -> WorkTask:
     return root or row
 
 
+def batches(root: WorkTask) -> list[int]:
+    """这件事和它前面各批的任务 id：按批交付、接着开下一批的，还是同一件事（见 `batches`）。"""
+    return [root.id, *((root.delivery or {}).get("earlier") or [])]
+
+
+def under(root: WorkTask) -> ColumnElement[bool]:
+    """这件事下面的任务，前面各批的也算：在那里答过的、点过同意的接着算数。"""
+    ids = batches(root)
+    return or_(WorkTask.root_id.in_(ids), WorkTask.parent_id.in_(ids))
+
+
 async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | None:
     """这件事里回答过问题的同事：拍板人只能是他们。"""
     try:
@@ -65,7 +77,7 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
     answered = await session.scalar(
         select(WorkTask.id)
         .where(
-            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            under(root),
             WorkTask.assignee_user_id == user_id,
             WorkTask.status == "done",
             WorkTask.brief.startswith(ASK_PREFIX, autoescape=True),
@@ -88,7 +100,7 @@ async def _answered_cards(
         select(WorkTaskEvent.agent_detail["acceptance"])
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
-            WorkTask.root_id == root.id,
+            under(root),
             WorkTask.assignee_user_id == user_id,
             WorkTask.status == "done",
             WorkTaskEvent.kind == "asked",
@@ -673,8 +685,61 @@ def deployed(root: WorkTask, repo: str, env: str, sha: str) -> dict[str, Any] | 
     return None
 
 
+# 还有没上线的，告诉调度员接着推进时补一句（见 batches）。
+BY_BATCH = "；这一批原来要做的都上线了、剩下的是后来新报的，就用 submit_result 带 next_batch 交付"
+
+
 def released(root: WorkTask) -> bool:
     return (root.delivery or {}).get("stage") == "released"
+
+
+def _merges(root: WorkTask) -> list[tuple[int, str]]:
+    """记过的每次合并：在历史的第几条、合并的哪个 PR（没写的是当时在跟的那个）。"""
+    opened, found = "", []
+    for i, entry in enumerate((root.delivery or {}).get("history") or []):
+        url = str(entry.get("url") or "")
+        if entry.get("stage") == "pr_open":
+            opened = url
+        elif entry.get("stage") == "merged":
+            found.append((i, url or opened))
+    return found
+
+
+def pending_release(root: WorkTask) -> list[str] | None:
+    """合并过 PR、之后还没记「已上线」的仓库；一个 PR 都没合并过返回 None。"""
+    merged = {gate.normalize(url): i for i, url in _merges(root)}
+    if not merged:
+        return None
+    history = (root.delivery or {}).get("history") or []
+    live = max((i for i, h in enumerate(history) if h.get("stage") == "released"), default=-1)
+    return [repo for repo, i in merged.items() if i > live]
+
+
+def unmerged(root: WorkTask) -> dict[str, Any]:
+    """开着没合并的 PR，写成下一批的阶段记录：各自最近一次验收一起带过去，接着算数。"""
+    data = root.delivery or {}
+    gone = {merge_review.pr_key(url) for _, url in _merges(root)}
+    if data.get("pr_closed"):
+        gone.add(merge_review.pr_key(str(data.get("pr_url") or "")))
+    opened = {
+        key: entry
+        for entry in data.get("history") or []
+        if entry.get("stage") == "pr_open"
+        and (key := merge_review.pr_key(str(entry.get("url") or "")))
+        and key not in gone
+    }
+    if not opened:
+        return {}
+    passed: dict[int, dict[str, Any]] = {}
+    for key, entry in opened.items():
+        if found := _covered(root, str(entry["url"])):
+            seen, head = found
+            passed.setdefault(id(seen), {**seen, "heads": {}})["heads"][key] = head
+    history = sorted([*opened.values(), *passed.values()], key=lambda entry: str(entry["at"]))
+    url = str(data.get("pr_url") or "")
+    if merge_review.pr_key(url) not in opened:
+        url = str(list(opened.values())[-1]["url"])
+    return {"stage": history[-1]["stage"], "history": history, "pr_url": url}
 
 
 def line(root: WorkTask) -> str:

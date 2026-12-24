@@ -257,6 +257,12 @@ LEAD_POLICY = (
     "平台核对过线上版本、记好已上线的，不再派人核对，直接交付；交回里写明没核对上的，"
     "派人确认发布跑完、拿到发布记录和线上版本号后记 released，平台看到上线证据才让你交付。\n"
     "\n"
+    "- 按批收尾：一直有人接着报问题的，不要等全部做完才交付。一批是开工（或开这一批）时要做的那些："
+    "它们都上线、核对过了，后来新报的还没做完，就用 submit_result 交付这一批，"
+    "没做完的和新报的写进 next_batch；原来要做的只差一两件卡在等人的，也可以一起带过去。"
+    "平台在这个群里接着开下一批任务，仍由你牵头，开着的子任务、问题和 PR 都带过去，"
+    "不用取消、也不用等。原来的目标还差一部分没上线（例如接口上了、页面没上），"
+    "或刚上线一件、其余的还在正常推进的，不算一批，接着推。\n"
     "- 轻量通道：改文案、改几个字这类小改（不超过 20 行、3 个文件，不碰迁移、依赖、CI 与部署、"
     "鉴权和配置），可以跳过第 1、3、4、5、7 步：派开发员工改好、在开发环境自己看一眼、"
     "PR 直接提交正式评审（自动检查只跑这一次），检查过了用 ask_human 带 pr_url 和 light=true 问技术"
@@ -680,6 +686,8 @@ def note(
         "- append：新消息是在补充或追问「这个群最近的任务」里的某一件（例如提到了任务编号，"
         "或明显在接着说那件事），追加给原来的员工，不新建。你牵头的任务也一样：补充、追问，"
         "或者在回答它等人定的事，都追加给它，会交回你在那件任务的会话里处理。"
+        "你牵头的改代码的事已经 done、又有人接着报它的问题或要接着改的，也用 append："
+        "平台接着开下一批交给你；致谢、问进度的不算。"
         "某件任务在等某人补充（资料、文件、信息）时，他发来的文件或回复也用 append 交给那件任务。\n"
         "- adopt：「消息里提到的任务」里还没开工的那件，有人叫开工、说转给你了、让你看看并推进时，"
         "接手它（task_code 填编号，note 写说话人补充的要求，没有就留空）：指派给你的由你牵头，"
@@ -959,8 +967,14 @@ async def record(
             line = f"这件事我来牵头：{item['title']}（{task_link(row.code, base_url)}）"
     elif plan.action == "append":
         target = await session.scalar(
-            select(WorkTask).where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
+            select(WorkTask)
+            .where(WorkTask.code == plan.task_code, WorkTask.chat_id == chat_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
         )
+        opened = False
+        if target is not None and live:
+            target, opened = await _batch_for(session, target, plan.note)
         if target is not None:
             session.add(
                 WorkTaskEvent(
@@ -1049,7 +1063,12 @@ async def record(
                     act_as=(str(requester_id), requester_name) if direct else None,
                     silent=silent,
                 )
-                if is_lead(target):
+                if opened:
+                    from coreman.core.work_tasks import group_manage
+
+                    await group_manage.sync_name(session, target)
+                    line = f"收到，上一批已经交付，接着开了 {task_link(target.code, base_url)}"
+                elif is_lead(target):
                     line = f"收到，记进 {task_link(target.code, base_url)} 了"
                 else:
                     line = (
@@ -1100,6 +1119,19 @@ async def record(
         line = plan.text
     await session.flush()
     return codes, line
+
+
+async def _batch_for(session: AsyncSession, target: WorkTask, text: str) -> tuple[WorkTask, bool]:
+    """补充记进哪一件、是不是刚开的：按批交付过的是正开着的那一批；它牵头的开发类任务已经交付、
+    又有人接着报问题的，接着开下一批（见 batches）。取消了的、别的类型的照旧只记下。"""
+    # batches 经执行、建群模块引用本模块。
+    from coreman.core.work_tasks import batches
+
+    row = await batches.latest(session, target, lock=True)
+    ours = row.goal_kind == "development" or bool((row.delivery or {}).get("earlier"))
+    if row.status != "done" or not is_lead(row) or row.parent_id is not None or not ours:
+        return row, False
+    return await batches.open_next(session, row, text), True
 
 
 async def _adopt(
