@@ -32,8 +32,10 @@ import json
 import re
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from functools import partial
 from typing import Any
 
 import httpx
@@ -759,6 +761,39 @@ async def void(
     return found is not None
 
 
+async def withdrawn(
+    session: AsyncSession,
+    root: WorkTask,
+    given: WorkTaskEvent,
+    action: str,
+    same: Callable[[dict[str, Any]], bool],
+) -> bool:
+    """他点了同意（`given`）之后，又为同一件（`same`）发过卡，那张没人点就收掉了：多半是他打字说
+    先不合、先不发，调度员按提示记成完成或取消的。原来那次同意不能再用。还没答的不算改口。"""
+    ended = (
+        select(WorkTaskEvent.work_task_id)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            delivery.under(root),
+            WorkTask.status.in_(("done", "cancelled")),
+            WorkTaskEvent.kind.in_(("done", "cancelled")),
+            WorkTaskEvent.id > given.id,
+            WorkTaskEvent.work_task_id != given.work_task_id,
+        )
+    )
+    replied = select(WorkTaskEvent.work_task_id).where(
+        WorkTaskEvent.work_task_id.in_(ended), WorkTaskEvent.kind == "answer"
+    )
+    cards = await session.scalars(
+        select(WorkTaskEvent.agent_detail).where(
+            WorkTaskEvent.work_task_id.in_(ended),
+            WorkTaskEvent.work_task_id.not_in(replied),
+            WorkTaskEvent.kind == "asked",
+        )
+    )
+    return any(did == action and same(card) for one in cards for did, card, _ in answered(one))
+
+
 async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
@@ -797,6 +832,7 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
                 not agreed
                 or _did(root, action, card, event.created_at)
                 or await void(session, event)
+                or await withdrawn(session, root, event, action, partial(_same_card, card))
                 or (root.goal_kind != "development" and await _took(session, event))
             ):
                 continue
@@ -874,6 +910,13 @@ def _did(root: WorkTask, action: str, card: dict[str, Any], since: datetime) -> 
         and after(d)
         for d in data.get("deployments") or []
     )
+
+
+def _same_card(card: dict[str, Any], other: dict[str, Any]) -> bool:
+    """合并的是同一个 PR，或发布的是同一个仓库、同一个环境。"""
+    if card.get("pr_url"):
+        return merge_review.same_pr(str(card["pr_url"]), str(other.get("pr_url") or ""))
+    return repo_of(card) == repo_of(other) and card.get("env") == other.get("env")
 
 
 def _same_pr(entry: dict[str, Any], card: dict[str, Any]) -> bool:
@@ -2387,8 +2430,8 @@ async def tell_dropped(
     actor_id: str | None,
     base_url: str,
 ) -> None:
-    """他点过同意、平台还没做完就随整件事取消了（`waiting` 是取消前的 waiting_on）：改掉他点的那张卡，
-    再私聊说一声，不然他以为已经合并、上线了。自己取消的不用告诉自己。"""
+    """他点过同意、平台还没做完就随整件事取消了（`waiting` 是取消前的 waiting_on）：改掉他点的
+    那张卡，再私聊说一声，不然他以为已经合并、上线了。自己取消的不用告诉自己。"""
     from coreman.core.work_tasks import cards, reach
 
     if not base_url:

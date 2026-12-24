@@ -188,6 +188,29 @@ async def test_extra_changes_nobody_agreed_to_stop_the_official_release(
     assert "卡上没列" not in question.summary
 
 
+async def test_a_typed_no_in_the_other_task_stops_the_official_release(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """那件任务里他点过同意，后来再问时打字说先别上线、那张卡收掉了：不跟着这次一起上线。"""
+    case = await _shipping(db_session, monkeypatch)
+    root = await _other(case, card=LIVE)
+    later = WorkTask(code="T-X5-Q2", title="再问", status="done", parent_id=root.id)
+    later.root_id = root.id
+    db_session.add(later)
+    await db_session.flush()
+    for kind, detail in (("asked", LIVE), ("done", {"result": "先别上线"})):
+        db_session.add(
+            WorkTaskEvent(
+                work_task_id=later.id, kind=kind, actor_type="bot", agent_detail={**detail}
+            )
+        )
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    _on_main(case, 5, 7)
+    await case.tick()
+    assert question.status == "done" and case.github.sent("/dispatches") == []
+    assert "r#5（T-X5 只同意了合并，没同意上线）" in await case.note()
+
+
 async def test_earlier_environment_takes_them_along_and_says_so(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

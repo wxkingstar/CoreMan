@@ -4,7 +4,8 @@
 放行人再点一次，他看到的和上次一样。现在平台先找他上次的同意，下面几条都满足就沿用：
 
 - 三天内最近一次对它的答复是同意，那张卡后来也没有被取消；他也没有在发布服务那边拒绝、
-  或者一直不去确认（见 `ship.void`）。
+  或者一直不去确认（见 `ship.void`）；之后也没有为它发过新卡、没人点就收掉（他打字说了先不合、
+  先不发，调度员记成完成或取消的，见 `ship.withdrawn`）。
 - 合并：同一个 PR，他同意之后只同步了主干、在冲突的文件里解决了冲突、改了测试和文档（见
   `merge_review.delta` 的 people；轻量通道看 diff 变没变）。出现新文件、没有冲突的文件变了的重新
   发卡，写明变了哪几个（`changed`）；解决冲突改了哪几个写进结果。评审报告、需求方验收照常要管到
@@ -166,7 +167,7 @@ async def _last(
     built: bool = False,
 ) -> Given | None:
     """最近一次对它的答复；那次没同意、已经太久（`keep`，None 是不看多久）、那张卡后来取消了、
-    或他后来在发布服务那边拒绝了，就是 None。"""
+    他后来在发布服务那边拒绝了、或之后为它发的卡没人点就收掉了，就是 None。"""
     rows = await session.execute(
         select(WorkTaskEvent, WorkTask.code, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -190,6 +191,8 @@ async def _last(
             if keep is not None and now() - event.created_at > keep:
                 return None
             if await ship.void(session, event, built=built):
+                return None
+            if await ship.withdrawn(session, root, event, action, same):
                 return None
             user = await session.get(User, uuid.UUID(str(event.actor_id)))
             if user is None:
