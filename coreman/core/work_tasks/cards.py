@@ -815,7 +815,8 @@ def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
         title = _plain(str(pr.get("title") or ""))
         number = f"[#{pr['number']}]({pr['url']})" if pr.get("url") else f"#{pr['number']}"
         by = f"（{_plain(str(pr['by']))}）" if pr.get("by") else ""
-        lines.append(f"- {number} {title}{by}")
+        untested = "　**还没在测试环境复测通过**" if pr.get("untested") else ""
+        lines.append(f"- {number} {title}{by}{untested}")
     if total > len(prs):
         lines.append(f"- 还有 {total - len(prs)} 个没列出")
     return lines

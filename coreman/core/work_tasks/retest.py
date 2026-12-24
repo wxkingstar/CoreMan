@@ -22,14 +22,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.assistants.records import is_assistant
-from coreman.core.db.models import WORK_TASK_OPEN, Bot, WorkTask, WorkTaskEvent
+from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import delivery, merge_review, progress
+from coreman.core.work_tasks import delivery, gate, merge_review, progress, ship_steps
+from coreman.core.work_tasks.github_person import Unavailable
 from coreman.core.work_tasks.service import (
     TITLE_MAX,
     WorkTaskError,
     add_event,
     clip,
+    name_of,
 )
 from coreman.core.work_tasks.ship_steps import Done, Failed, Later, parse_time
 
@@ -43,6 +45,7 @@ POLL = 10
 # 提交了结论，等它把这一轮收完再往下走，最多等这么久：问题一结束，下面还开着的会被取消。
 CLOSING = timedelta(minutes=5)
 EVIDENCE_MAX = 200
+STUCK_MAX = 120
 # 派复测的那条 created 记录里、提交的结论都写在这个键 / 这种记录里。
 KEY = "retest"
 VERDICT = "retest_verdict"
@@ -135,11 +138,35 @@ async def step(job: _Job) -> Later | Done | Failed:
         assert row is not None
         result = await _look(session, job, row)
         await session.commit()
-    return result
+    return await _stopped(job, result) if isinstance(result, Failed) else result
 
 
 def _env(job: _Job) -> str:
     return "、".join(dict.fromkeys(str(card["env"]) for card in job.step["cards"]))
+
+
+async def _stopped(job: _Job, result: Failed) -> Failed:
+    """复测没通过、没等到结论：写明上线了没有。同一个仓库别的任务先发布的，会把它一起带上去。"""
+    live = [str(card["repo"]) for card in job.step["cards"] if await _live(job, card)]
+    where = f"{_env(job)}（正式环境）"
+    if not live:
+        return Failed(f"{result.line}，没有发布到 {where}", result.detail)
+    which = "" if len(live) == len(job.step["cards"]) else f"（{'、'.join(live)}）"
+    line = f"{result.line}。这次的改动{which}已经随别的发布上了 {where}"
+    return Failed(line, {**result.detail, KEY: {**result.detail[KEY], "live": live}})
+
+
+async def _live(job: _Job, card: dict[str, Any]) -> bool:
+    """那个环境现在跑着的版本包含这次合并；看不出来的算没有。"""
+    sha = _commits(job.waiting).get(gate.normalize(str(card["repo_url"])))
+    get, repo = ship_steps._quiet(job.gh), ship_steps.repo_path(card)
+    if not sha:
+        return False
+    try:
+        online = await ship_steps.live(get, repo, str(card["env"]))
+        return online is not None and bool(await ship_steps.covers(get, repo, sha, online.sha))
+    except Unavailable:
+        return False
 
 
 async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done | Failed:
@@ -156,27 +183,18 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
         kept = {"by": who, "code": given.child.code, "commits": commits}
         if detail.get("passed") and (wrong := await _disputed(session, job, row)):
             text = f"{who}复测通过（{given.child.code}），但点同意之后{wrong}"
-            return Failed(
-                f"{text}，没有发布到 {_env(job)}（正式环境）",
-                {"reask": "verify", KEY: {**kept, "passed": False, "note": text}},
-            )
+            return _failed(text, {**kept, "passed": False})
         if detail.get("passed"):
             return Done(
                 f"{who}在测试环境复测通过（{given.child.code}）：{detail['evidence']}",
                 {KEY: {**kept, "passed": True}},
             )
         text = f"{who}在测试环境复测没通过（{given.child.code}）：{detail['evidence']}"
-        return Failed(
-            f"{text}，没有发布到 {_env(job)}（正式环境）",
-            {"reask": "verify", KEY: {**kept, "passed": False, "note": text}},
-        )
+        return _failed(text, {**kept, "passed": False})
     # 换了人从派给他起重新算。
     if job.at - max(since, given.child.created_at if given else since) >= LIMIT:
         text = f"合并后等了 {int(LIMIT.total_seconds() // 60)} 分钟，没有等到测试环境的复测结论"
-        return Failed(
-            f"{text}，没有发布到 {_env(job)}（正式环境）",
-            {"reask": "verify", KEY: {"commits": commits, "passed": None, "note": text}},
-        )
+        return _failed(text, {"commits": commits, "passed": None})
     if given is None and not memo.get("picked"):
         # 平台做到一半时这件可能刚被取消、暂停：锁住再看一眼。和取消同一个先后锁，先上级再它。
         if row.parent_id is not None:
@@ -193,16 +211,33 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
             POLL, f"{who}正在测试环境复测（{given.child.code}），通过后平台接着上线到 {_env(job)}"
         )
     told = given.child.code if given else "none"
+    why = (
+        f"{who}（{given.child.code}）停下了、没有提交结论"
+        if given
+        else "平台没找到能派的员工：这件事里没有评审、测试过它而且现在能接的"
+    )
+    if lead := await holder(session, row):
+        text = f"没有等到测试环境的复测结论：整件事现在由{lead}负责，没有 AI 员工能安排（{why}）"
+        return _failed(text, {"commits": commits, "passed": None})
     if memo.get("told") != told:
-        why = (
-            f"{who}（{given.child.code}）停下了、没有提交结论"
-            if given
-            else "平台没找到能派的员工：这件事里没有评审、测试过它而且现在能接的"
-        )
-        if not await _tell_lead(session, row, why):
+        if given and (stuck := str((given.child.waiting_on or {}).get("human_text") or "")):
+            why += f"（{clip(stuck, STUCK_MAX)}）"
+        if not await _tell_lead(session, row, why, again=given is not None):
             return Later(POLL)
         memo["told"] = told
     return Later(POLL, f"等牵头的 AI 员工安排测试环境复测，通过后平台接着上线到 {_env(job)}")
+
+
+def _failed(text: str, tested: dict[str, Any]) -> Failed:
+    return Failed(text, {"reask": "verify", KEY: {**tested, "note": text}})
+
+
+async def holder(session: AsyncSession, row: WorkTask) -> str:
+    """整件事已经转交给人负责的，是谁：没有 AI 员工能安排复测、再发卡；还是 AI 牵头的返回空。"""
+    lead = await session.get(WorkTask, row.parent_id, populate_existing=True)
+    if lead is None or lead.assignee_bot_id is not None or lead.assignee_user_id is None:
+        return ""
+    return name_of(await session.get(User, lead.assignee_user_id))
 
 
 async def _disputed(session: AsyncSession, job: _Job, row: WorkTask) -> str:
@@ -449,8 +484,9 @@ async def _testers(
     return out
 
 
-async def _tell_lead(session: AsyncSession, row: WorkTask, why: str) -> bool:
-    """派不出去、或派的那位停下了：叫牵头的员工安排。它正忙着叫不了时返回 False，过一会儿再来。"""
+async def _tell_lead(session: AsyncSession, row: WorkTask, why: str, *, again: bool) -> bool:
+    """派不出去、或派的那位停下了（`again`）：叫牵头的员工安排。它正忙着叫不了时返回 False，过
+    一会儿再来。"""
     from coreman.core.work_tasks import execute
 
     lead = await session.get(WorkTask, row.parent_id, with_for_update=True)
@@ -458,7 +494,8 @@ async def _tell_lead(session: AsyncSession, row: WorkTask, why: str) -> bool:
         return True
     note = (
         f"{row.code}「{row.title}」已经合并、构建好了，上线前要有人在测试环境复测：{why}。"
-        f"用 create_task 派一位评审或测试过它的 AI 员工（不能是写这个 PR 的），"
+        + ("停下是因为测试环境的问题的，先派人修好环境，再派复测。" if again else "")
+        + f"用 create_task 派一位评审或测试过它的 AI 员工（不能是写这个 PR 的），"
         f"verifies 填 {row.code}，brief 写清测哪些用例；它提交通过后平台自动接着上线，"
         "不用再问人、不用派人去发。"
         f"{int(LIMIT.total_seconds() // 60)} 分钟内没有结论，平台不会上线、把结果交回你。"

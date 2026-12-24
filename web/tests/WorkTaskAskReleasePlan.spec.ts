@@ -36,6 +36,18 @@ describe('WorkTaskAsk release plan', () => {
     expect(plan.find('a').attributes('href')).toBe('https://github.com/o/r/pull/7')
   })
 
+  it('marks the PRs that have not passed the retest yet', () => {
+    const items = mountAsk(ask({
+      count: 2,
+      prs: [
+        { number: 7, title: '改退货页面', url: '', by: '' },
+        { number: 9, title: '修价格', url: '', by: '', untested: true },
+      ],
+    })).findAll('[data-test="ask-release-plan"] li')
+    expect(items[0].text()).not.toContain('复测')
+    expect(items[1].text()).toContain('还没在测试环境复测通过')
+  })
+
   it('warns about live commits that would go away even when no PR matches them', () => {
     const shown = (plan: NonNullable<Ask['release']>['plan']) => mountAsk(ask(plan)).find('[data-test="ask-release-plan"]').text()
     const only = shown({ prs: [], count: 0, rolled_back_commits: 2 })

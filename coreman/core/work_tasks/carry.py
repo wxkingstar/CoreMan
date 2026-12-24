@@ -362,8 +362,9 @@ async def _same_scope(
         if (broken := card.get("broken")) and broken != old.get("broken"):
             return False
         prs, _ = ship_scope.beyond(card.get("plan") or {}, seen, mine or set(), set())
-        if await ship_scope.refused(session, repo, str(card.get("env") or ""), prs, tables):
-            return False
+        refused = await ship_scope.refused(session, repo, str(card.get("env") or ""), prs, tables)
+        if not all(ship_scope.retesting(why) for why in refused.values()):
+            return False  # 只差别的任务正在做的复测的，触发发布之前会等它
     card["seen"] = {**seen, "prs": sorted({*(seen.get("prs") or []), *mine})} if mine else seen
     return True
 

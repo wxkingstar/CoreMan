@@ -392,6 +392,10 @@ async def list_changes(
         mine = set() if merging or top is None else ship.own_prs(top, repo)
         known = set(held.get("tables") or [])
         await ship_scope.note_schema(release, release.get("plan"), mine, known)
+        if release.get("last"):
+            listed = (release.get("plan") or {}).get("prs") or []
+            others = [pr for pr in listed if pr["number"] not in mine]
+            await ship_scope.note_untested(session, repo, str(release["env"]), others)
         name = f"{release['repo']}：" if len(card.cards) > 1 else ""
         said = [_note(release["plan"], merging) if plan is not None else "", _more(release)]
         notes += [name + one for one in said if one]
