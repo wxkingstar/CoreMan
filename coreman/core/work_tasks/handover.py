@@ -33,6 +33,7 @@ from coreman.core.work_tasks import (
     reach,
     service,
     ship,
+    turns,
     view,
 )
 from coreman.core.work_tasks.service import Assignee, WorkTaskError, clip, human_event, name_of
@@ -280,6 +281,8 @@ async def _take_over(
         raise WorkTaskError(422, f"{'；'.join(parts)}：先选停掉还是继续")
     lead = await session.get(Bot, row.assignee_bot_id)
     assert lead is not None
+    # 停下的几轮没做完，说明留着：他之后交给 AI 接着做时一起交出去。
+    await turns.keep_open(session, row, turns.parked(row))
     live = await session.scalars(
         select(Task.id).where(
             Task.bot_id == lead.id,

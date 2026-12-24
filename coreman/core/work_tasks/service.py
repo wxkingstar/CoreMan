@@ -1803,6 +1803,8 @@ def restartable(row: WorkTask) -> bool:
 
 # 在等别人在审批系统里审批：平台定时叫执行员工复查（见 wakeups）。
 APPROVAL = "approval"
+# 停在等平台把测试系统的一批写操作执行完：球不在人手里，也不在 AI 员工手里。
+WRITING = "writes"
 
 
 def waiting_approval(row: WorkTask) -> bool:

@@ -107,8 +107,6 @@ HISTORY_KINDS = (
     # 卡没送到人手里（确认卡没送到的，那几项写操作已经作废）：它停着时没叫它，下一轮要看得到。
     reach.EVENT,
 )
-# 停在等平台把测试系统的一批写操作执行完：球不在人手里，也不在 AI 员工手里。
-WRITING = "writes"
 # 没用工具、只写了「待确认」的：卡上的背景放这一轮回复的前多少字。
 CONFIRM_CONTEXT_MAX = 1200
 RELATED_LIMIT = 3
@@ -681,7 +679,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "要改方案就重新用 request_approval（换一张新卡）；不用做了、已有结果够交付的用"
             " submit_result。"
         )
-    elif left := waits.current(row):
+    elif not paused and (left := waits.current(row)):
         lines.append(await _still_waiting(session, row, left, _answers_card(ctx, row, intake)))
     # 讨论汇总不以谁的身份做事，只读排查不动手，还在等批准：都不写批准。
     granted = (
@@ -1139,7 +1137,7 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         return f"⏳ 进行中 · 在等{'、'.join(names)}{count}，有结果我接着安排"
     if row.status == "waiting" and waiting.get("kind") == "ci":
         return "⏳ 进行中 · 在等 CI 结果，跑完我接着做"
-    if row.status == "waiting" and waiting.get("kind") == WRITING:
+    if row.status == "waiting" and waiting.get("kind") == service.WRITING:
         return "⏳ 进行中 · 平台在测试系统里执行一批写操作，做完我接着做"
     if service.waiting_approval(row):
         return f"⏳ 进行中 · {waiting.get('human_text') or '在等审批'}，批了我接着做"
@@ -1248,10 +1246,12 @@ async def _lead_continues(
     """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回），原来在等的 CI、
     约好的时间、没答的卡也接着等；什么都没有就是没安排下一步，马上再叫它一轮（见 patrol.nudge）。
     这一轮本身就是被叫起来的，不连着叫：停在进行中，巡检过一阵再叫。"""
-    children = await session.scalars(
-        select(WorkTask)
-        .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
-        .order_by(WorkTask.id)
+    children = list(
+        await session.scalars(
+            select(WorkTask)
+            .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
+            .order_by(WorkTask.id)
+        )
     )
     # 要不要清理的问题没人答也能交付，不算在等它：只剩它就是没安排下一步。
     open_codes = [child.code for child in children if not trial_env.cleanup(child)]
@@ -1259,8 +1259,14 @@ async def _lead_continues(
     row.updated_at, row.closed_at = now, None
     left = waits.current(row)
     waiting: dict[str, Any] = {}
-    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。
-    unseen = flow.unseen(row)
+    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。不是牵头的，这一轮跑着时结束的
+    # 子任务只留在它在等的里面，没有另外记。
+    still_open = {child.code for child in children}
+    unseen = (
+        flow.unseen(row)
+        if is_lead(row)
+        else [code for code in left.get("codes") or [] if code not in still_open]
+    )
     codes = [*unseen, *(code for code in open_codes if code not in unseen)]
     if codes:
         waiting = {"kind": "task", "codes": codes}
@@ -1712,6 +1718,11 @@ async def _settle_turn(
         and ((log_status == "success" and not asks) or (broke and waits.card(row)))
     ):
         # 别的事叫它起来的这一轮没有另作安排：在等的 CI、没答的卡都没等到，接着等，不算做完。
+        if not is_lead(row) and (ships := await ship.unsettled(session, row)):
+            # 它问的合并、发布还没有结果，它没说要等：一起等，有结果平台交回它。
+            codes = list(left.get("codes") or [])
+            if more := [code for code in ships if code not in codes]:
+                left = waits.shape({**left, "codes": [*codes, *more], "wake_on": "any"})
         row.status, row.waiting_on, row.updated_at = "waiting", left, now
         if redoable:
             turns.remember(row, chat_task_id)
@@ -2018,10 +2029,13 @@ async def _wait_for_write_card(
     if where == "direct":
         # 测试系统的一批，没有人要点：平台执行完就交回它，不算在等人。
         said = "平台正在测试系统里执行这一轮提交的一批写操作，做完接着做"
-        row.waiting_on = waits.aside(
-            waits.current(row), {"kind": WRITING, "human_text": said, "write_card": True}
-        )
-        row.status, row.ask, row.closed_at = "waiting", None, None
+        if not service.holds(row):
+            # 在等人批准的仍写着等他：结果交回之后也还是等他点。
+            writing = {"kind": service.WRITING, "human_text": said, "write_card": True}
+            row.waiting_on = waits.aside(waits.current(row), writing)
+        # 没人要点，不占卡位：还有没答的卡照样等他答。
+        row.ask = row.ask if waits.card(row) else None
+        row.status, row.closed_at = "waiting", None
         service.add_event(
             session,
             row,
@@ -2070,7 +2084,7 @@ async def _parked(
     """这一轮停在等外部条件（额度、重试、凭证）：记下运行记录，同步卡片。"""
     if run is not None:
         kind = (row.waiting_on or {}).get("kind")
-        status = {"human": "confirm", WRITING: "waiting"}.get(str(kind), "failed")
+        status = {"human": "confirm", service.WRITING: "waiting"}.get(str(kind), "failed")
         run.status, run.outcome, run.ended_at = status, outcome[:SUMMARY_LIMIT], now
     await session.flush()
     await flow.settle(

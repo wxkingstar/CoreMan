@@ -26,7 +26,7 @@ from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm, proxy, work_writes
 from coreman.core.timeutils import utcnow
 from coreman.core.wecom.messages import InboundMessage, Sender
-from coreman.core.work_tasks import progress, trial_env
+from coreman.core.work_tasks import progress, service, trial_env
 from coreman.runtime.gateway_feishu import reply_buttons
 from coreman.runtime.worker.chat import work
 from tests.api import test_systems_write_confirm as single
@@ -300,7 +300,7 @@ async def test_a_batch_on_a_test_system_runs_without_a_card(
         who = await confirm.awaiting(session, task.id)
         assert who == user.id
         said = await work._wait_for_write_card(session, fresh, who, task.bot_id, "", task.id)
-        assert "确认" not in said and fresh.waiting_on["kind"] == work.WRITING
+        assert "确认" not in said and fresh.waiting_on["kind"] == service.WRITING
         assert "user_id" not in fresh.waiting_on
         assert "平台在测试系统里执行" in str(await work.state_line(session, fresh))
         await session.commit()
@@ -391,7 +391,7 @@ async def test_a_batch_that_never_started_is_handed_back(client, app, db_session
     await _env(db_session)
     await submit(client, app, task, user, lines(line("SKU-1")))
     row.status = "waiting"
-    row.waiting_on = {"kind": work.WRITING, "human_text": "执行中", "write_card": True}
+    row.waiting_on = {"kind": service.WRITING, "human_text": "执行中", "write_card": True}
     state = await state_of(db_session)
     state.expires_at = utcnow() - timedelta(minutes=1)
     await db_session.commit()
@@ -745,7 +745,7 @@ async def test_a_batch_stops_when_the_whole_thing_is_paused(
     await _env(db_session)
     await submit(client, app, task, user, lines(line("SKU-1"), line("SKU-2")))
     row.status = "waiting"
-    row.waiting_on = {"kind": work.WRITING, "human_text": "正在执行", "write_card": True}
+    row.waiting_on = {"kind": service.WRITING, "human_text": "正在执行", "write_card": True}
     await release_batch(app, task)
     root.status, root.waiting_on = "waiting", {"kind": "paused", "human_text": "alice暂停了"}
     await db_session.commit()

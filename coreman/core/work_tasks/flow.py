@@ -288,7 +288,7 @@ async def resume_parent(
     if (
         child is not None
         and child.code not in codes
-        and (_lead_misses(parent) or await _ship_missed(session, parent, child))
+        and (_lead_misses(parent, child) or await _ship_missed(session, parent, child))
     ):
         # 牵头的调度员没在等这件：它这一轮正在做或刚排上（例如被群里的话叫醒，发了确认卡，
         # 人马上就点了），那一轮看不到结果；它收尾时 wait_for 只等还没结果的，这个结果就再
@@ -366,28 +366,43 @@ async def resume_parent(
         )
 
 
-def _lead_misses(parent: WorkTask) -> bool:
-    """牵头的调度员此刻不会自己看到新结果：正在做、刚排上，或在等别的子任务。"""
-    return execute.busy_lead(parent) or (
-        is_lead(parent) and parent.parent_id is None and awaits_children(parent)
+def _lead_misses(parent: WorkTask, child: WorkTask) -> bool:
+    """牵头的调度员此刻不会自己看到新结果：正在做、刚排上，或在等别的子任务；在等 CI、等人处理时
+    也一样（例如「要不要清理」有了答复，它没把这一问算在等的里面）。"""
+    if execute.busy_lead(parent):
+        return True
+    if not is_lead(parent) or parent.parent_id is not None:
+        return False
+    return awaits_children(parent) or (
+        child.status == "done"
+        and parent.status == "waiting"
+        and ((parent.waiting_on or {}).get("kind") == "ci" or waits.card(parent))
+        and not holds(parent)
+        and not progress.is_paused(parent)
     )
 
 
 async def _ship_missed(session: AsyncSession, parent: WorkTask, child: WorkTask) -> bool:
-    """直接派给员工的事：它问的合并、发布有了结果，它这一轮还在跑、刚排上，或在等别的子任务：
-    也看不到，同样单独排一轮交给它。没有调度员巡检兜底，不交这个结果就再没人知道。"""
+    """直接派给员工的事：它问的合并、发布有了结果，它这一轮还在跑、刚排上，在等别的子任务、CI，或
+    手里有没答的卡：也看不到，同样单独排一轮交给它。没有调度员巡检兜底，不交这个结果就再没人知道。
+
+    此刻不能叫它的（暂停、等批准、填凭证、等额度……）先记在等的里面，它下一轮结束时交。"""
     from coreman.core.work_tasks import ship
 
     waiting = (parent.waiting_on or {}).get("kind")
-    return (
-        parent.parent_id is None
-        and not is_lead(parent)
-        and (
-            parent.status == "in_progress"
-            or (parent.status == "waiting" and waiting in ("queue", "task"))
-        )
-        and await ship.asked(session, child)
-    )
+    if (
+        parent.parent_id is not None
+        or is_lead(parent)
+        or parent.status not in ("in_progress", "waiting")
+        or not await ship.asked(session, child)
+    ):
+        return False
+    if parent.status == "in_progress" or waiting in ("queue", "task", "ci"):
+        return True
+    if waits.card(parent) and not holds(parent) and not progress.is_paused(parent):
+        return True
+    waits.owe(parent, child.code)
+    return False
 
 
 async def hand_back_changed(
@@ -395,7 +410,7 @@ async def hand_back_changed(
 ) -> None:
     """他改了调度员先定下的事（见 service.is_notice）：交回调度员照着改。
 
-    上级任务上也记一笔：暂停着、或它自己有卡在等人时先不叫醒，下一轮从「经过」里看得到。
+    上级任务上也记一笔：暂停着、或它自己的卡让它叫不起来时先不叫醒，下一轮从「经过」里看得到。
     按批交付过的，交给正开着的那一批。
     """
     from coreman.core.work_tasks import batches
@@ -412,7 +427,7 @@ async def hand_back_changed(
         f"{name_of(user)}改了先定下的事（{child.code}）：{question}",
         {"text": changes, "child": child.code},
     )
-    if not (progress.is_paused(parent) or parent.ask):
+    if not (progress.is_paused(parent) or waits.closed_to_others(parent)):
         await _hand_back_unwaited(session, parent, child, CHANGED)
 
 

@@ -24,7 +24,7 @@ from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.assistants.records import is_assistant
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import delivery, gate, merge_review, progress, ship_steps
+from coreman.core.work_tasks import delivery, gate, merge_review, progress, ship_steps, waits
 from coreman.core.work_tasks.github_person import Unavailable
 from coreman.core.work_tasks.service import (
     TITLE_MAX,
@@ -500,7 +500,7 @@ async def _tell_lead(session: AsyncSession, row: WorkTask, why: str, *, again: b
         "不用再问人、不用派人去发。"
         f"{int(LIMIT.total_seconds() // 60)} 分钟内没有结论，平台不会上线、把结果交回你。"
     )
-    if not (lead.ask or progress.is_paused(lead)):
+    if not (waits.closed_to_others(lead) or progress.is_paused(lead)):
         if not execute.busy_lead(lead) and (
             lead.status == "in_progress" or (lead.waiting_on or {}).get("kind") == "queue"
         ):

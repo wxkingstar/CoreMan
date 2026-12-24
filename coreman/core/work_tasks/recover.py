@@ -101,13 +101,15 @@ async def lost(
         return
     kind = (row.waiting_on or {}).get("kind") if row.status == "waiting" else None
     # 续接的一轮还没开就断了：任务停在等他点卡、存凭证，可他已经办完了，要接着重来。
+    resumed = fresh and turns.continues(turn)
     answered = (
-        fresh
-        and turns.continues(turn)
+        resumed
         and kind in ("human", wakeups.RETRY)
         and error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE)
     )
-    if row.status != "in_progress" and kind != "queue" and not answered:
+    # 测试系统里的一批写操作执行完，交回它的那一轮断了：再没有别的来叫它，不能还停在「正在执行」。
+    written = resumed and kind == service.WRITING
+    if row.status != "in_progress" and kind != "queue" and not answered and not written:
         # 在等别的：照旧等。
         return
     if stopped and await turns.has_open(session, row, turn):

@@ -334,9 +334,9 @@ async def _tell_owner(
 async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> bool:
     """AI 员工派出去的：交回在等它的上级 AI，由它换人或另想办法；没有上级可说的返回 False。
 
-    它暂停着、自己有卡在等人（叫醒会冲掉那张卡）、或交不回去时不叫醒，只记进它的经过，
-    下一轮看得到。"""
-    from coreman.core.work_tasks import execute, progress
+    它暂停着、自己的卡让它叫不起来（见 waits.closed_to_others）、或交不回去时不叫醒，只记进它的
+    经过，下一轮看得到。"""
+    from coreman.core.work_tasks import execute, progress, waits
 
     parent = await session.get(WorkTask, row.parent_id, with_for_update=True)
     root = await session.get(WorkTask, row.root_id) if row.root_id else parent
@@ -358,7 +358,7 @@ async def _tell_ai(session: AsyncSession, row: WorkTask, line: str) -> bool:
         "他看不到这件事，也不会回答，不要当作已经通知到他。能换人就换个合适的人；只能是他的，"
         "请提出人转告他，或请管理员把他加进应用的可用范围。"
     )
-    if not paused and not parent.ask:
+    if not paused and not waits.closed_to_others(parent):
         try:
             async with session.begin_nested():
                 await execute.start(

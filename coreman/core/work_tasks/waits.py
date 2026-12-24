@@ -18,7 +18,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from coreman.core.db.models import WorkTask
-from coreman.core.work_tasks.service import KEPT, SUMMARY_MAX, ask_to, clip
+from coreman.core.work_tasks.service import KEPT, SUMMARY_MAX, ask_to, clip, holds
 
 WAKE_ZONE = ZoneInfo("Asia/Shanghai")
 # 停下来等人时发的卡：批准、处理、指定处理人。验收、接不接的卡不算，另排一轮就作废。
@@ -41,6 +41,11 @@ def card(row: WorkTask) -> bool:
         and ask.get("kind") in _CARDS
         and bool(ask.get("to_user_id"))
     )
+
+
+def closed_to_others(row: WorkTask) -> bool:
+    """手里的卡让别的事叫不起它：等批准的要等他点，验收、确认这些另排一轮就作废。"""
+    return bool(row.ask) and (holds(row) or not card(row))
 
 
 def answered_by(row: WorkTask, user_id: Any) -> bool:
@@ -136,6 +141,14 @@ def aside(left: dict[str, Any], waiting: dict[str, Any]) -> dict[str, Any]:
     """停下等人批准、填凭证、点确认卡这些：在等的先收着，他办完之前不叫醒，之后照旧等。"""
     rest = shape({k: v for k, v in left.items() if k in PARTS})
     return {**waiting, KEPT: rest} if rest else waiting
+
+
+def owe(row: WorkTask, code: str) -> None:
+    """这件子任务有了结果、此刻又不能叫它：和还在等的收在一起，它下一轮结束时交回。"""
+    left = current(row)
+    codes = [c for c in left.get("codes") or [] if c != code]
+    outer = {k: v for k, v in (row.waiting_on or {}).items() if k not in (*PARTS, KEPT)}
+    row.waiting_on = aside({**left, "codes": [*codes, code], "wake_on": "any"}, outer)
 
 
 def drop(
