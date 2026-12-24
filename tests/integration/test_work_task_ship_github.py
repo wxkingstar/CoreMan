@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from coreman.core.work_tasks import (
     view,
 )
 from coreman.core.work_tasks.service import WorkTaskError
+from coreman.runtime.scheduler import service
 from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
@@ -665,7 +667,152 @@ async def test_confirmation_that_never_comes_is_handed_back(
     await case.tick(30)
     assert question.status == "done"
     assert "bob一直没到发布服务那边确认，没有合并" in question.summary
-    assert "重新发合并卡" in await case.note()
+    assert "不用改什么，直接重新发合并卡" in await case.note()
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+
+
+DECLINED = mcp_client.ToolResult(
+    False, "无权限：用户拒绝了这次操作（确认单 #7：先等测试（周五）），没有执行。不要重试"
+)
+
+
+@pytest.mark.parametrize("kind", ["internal", "external"])
+@pytest.mark.parametrize(
+    ("card", "option", "word"),
+    [(MERGE_CARD, "ship_ok", "合并"), (RELEASE_SAND, "release_ok", "发布")],
+)
+async def test_declining_at_the_gateway_takes_the_approval_back(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    card: dict[str, Any],
+    option: str,
+    word: str,
+    kind: str,
+):
+    """他在发布服务那边拒绝了：写明原因交回，不当成没有权限；也不再照这次的同意派人去做。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind=kind)
+    question = await case.approve(card, option)
+    await case.tick()
+    assert question.status == "done"
+    said = f"bob在发布服务那边拒绝了，没有{word}：确认单 #7：先等测试（周五）"
+    assert question.summary.endswith(f"{said}（平台不会自动重试）")
+    note = await case.note()
+    assert "按他拒绝的原因处理" in note and "申请权限" not in note
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+@pytest.mark.parametrize(
+    ("card", "option", "said"),
+    [(MERGE_CARD, "ship_ok", "合并没成功"), (RELEASE_SAND, "release_ok", "发布没触发成功")],
+)
+@pytest.mark.parametrize(
+    "why",
+    [
+        "无权限：确认之后情况变了，确认单 #7 作废，没有执行",
+        "无权限：同样的操作刚执行过，结果未知。先查实际状态，不要重试",
+        "无权限：一小时内已经发起了 20 次写操作，到上限了，没有执行",
+        "无权限：管理员暂停了写操作，没有执行",
+    ],
+)
+async def test_gateway_that_did_not_run_it_is_not_a_missing_grant(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    card: dict[str, Any],
+    option: str,
+    said: str,
+    why: str,
+):
+    """发布服务有权限、只是这次没执行：照原因交回，不请他填令牌，也不叫员工去申请权限。"""
+    reply = mcp_client.ToolResult(False, why)
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=reply)
+    question = await case.approve(card, option)
+    await case.tick()
+    assert question.status == "done" and f"{said}：{why}" in question.summary
+    assert "申请权限" not in await case.note()
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+async def test_two_rounds_at_once_never_take_the_same_work(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """几路同时推进：一路在等他确认合并时，另一路照常做发布；一件只归一路。"""
+    reply = mcp_client.ToolResult(True, "ok")
+    case = await _case(db_session, monkeypatch, [], token=None, reply=reply)
+    merge = await case.approve(MERGE_CARD, "merge_ok")
+    release = await case.approve(RELEASE_CARD, "release_ok")
+    call, asked, confirmed = mcp_client.call_tool, asyncio.Event(), asyncio.Event()
+
+    async def slow(url: str, token: str, name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == CONFIG.merge_tool:
+            asked.set()
+            await confirmed.wait()
+        return await call(url, token, name, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "call_tool", slow)
+
+    async def one_round() -> int:
+        factory = make_session_factory(db_engine)
+        async with case.github.client as http:
+            return await ship.tick(factory, case.at, ISSUANCE, base_url=BASE, http=http)
+
+    first = asyncio.create_task(one_round())
+    await asyncio.wait_for(asked.wait(), 10)
+    assert await one_round() == 1
+    await db_session.refresh(release)
+    await db_session.refresh(merge)
+    assert (release.status, merge.status) == ("done", "waiting")
+    confirmed.set()
+    assert await first == 1
+    await db_session.refresh(merge)
+    assert merge.status == "done"
+    assert sorted(c["name"] for c in case.gateway.calls) == [CONFIG.release_tool, CONFIG.merge_tool]
+
+
+async def test_work_done_between_looking_and_claiming_is_left_alone(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """两路同时看到同一件：后认领的那一路再看一眼，已经做过这一步的不重复做。"""
+    case = await _case(db_session, monkeypatch, [], token=None, reply=UNCONFIRMED)
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    claim, others = ship._claim, [case.tick]
+
+    async def late(*args: Any) -> bool:
+        if others:
+            assert await others.pop()() == 1
+        return await claim(*args)
+
+    monkeypatch.setattr(ship, "_claim", late)
+    assert await case.tick() == 0
+    assert len(case.gateway.calls) == 1 and question.status == "waiting"
+
+
+@pytest.mark.usefixtures("runtime_settings", "db_engine")
+async def test_waiting_for_one_person_does_not_hold_up_the_rest(monkeypatch: pytest.MonkeyPatch):
+    """要本人再确认的，每次调用会等他几十秒：scheduler 同时推进几件，别人的不用排在后面。"""
+    calls, confirmed = 0, asyncio.Event()
+
+    async def tick(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await confirmed.wait()
+        return 0
+
+    monkeypatch.setattr(ship, "tick", tick)
+    monkeypatch.setattr(service, "WORK_TASK_SHIP_SECONDS", 0.05)
+    svc = service.SchedulerService(port=0, tick_seconds=0.2, leader_retry_seconds=0.2)
+    running = asyncio.create_task(svc.run())
+    try:
+        for _ in range(100):
+            if calls >= 3:
+                break
+            await asyncio.sleep(0.05)
+        assert calls >= 3
+    finally:
+        confirmed.set()
+        svc.request_stop("test")
+        await asyncio.wait_for(running, 10)
 
 
 async def test_release_is_sent_once_when_the_reply_is_lost(
