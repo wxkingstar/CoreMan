@@ -31,11 +31,18 @@ from coreman.core.runtime_nodes.transport import (
 _AUTH_MARKERS = ("not logged in", "/login", "401")
 
 
+# 节点上的模型登录令牌正在更换，这一轮没有开始（节点回 503 的错误码）。
+CREDENTIAL_EXPIRING = "credential_expiring"
+# 驱动回 409 时的错误码（见 `LiveConflictError`）。
+LIVE_CONFLICTS = ("live_owner_mismatch", "not_live", "live_busy")
+
+
 class RelayError(Exception):
     """访问 relay 接口失败。
 
     Attributes:
-        unavailable: 节点不会接这次调用时的原因（`NODE_OFFLINE` / `NODE_DRAINING`），其余为 None。
+        unavailable: 节点不会接这次调用时的原因（`NODE_OFFLINE` / `NODE_DRAINING` /
+            `CREDENTIAL_EXPIRING`），其余为 None。
             只多带这个标记、不另起异常类型：类型名和原因文本照旧，按它们做的重试与健康判断不受影响
     """
 
@@ -358,7 +365,7 @@ class RelayClient:
             ) as resp:
                 if resp.status_code != 200:
                     body = (await resp.aread())[:500].decode(errors="replace")
-                    if resp.status_code == 409 and (code := _error_code(body)):
+                    if resp.status_code == 409 and (code := _error_code(body)) in LIVE_CONFLICTS:
                         raise LiveConflictError(code)
                     if resp.status_code == 500 and (reason := _prepare_failure(body)) is not None:
                         raise WorkspacePrepareError(reason)
@@ -366,6 +373,8 @@ class RelayClient:
                     if resp.status_code == 503 and body in NODE_UNAVAILABLE:
                         # 提交时节点就不接单（离线、停用、排空）。
                         refused.unavailable = body
+                    elif resp.status_code == 503 and _error_code(body) == CREDENTIAL_EXPIRING:
+                        refused.unavailable = CREDENTIAL_EXPIRING
                     raise refused
                 lines = resp.aiter_lines()
                 while not parser.done:
@@ -476,7 +485,7 @@ def _error_code(body: str) -> str | None:
         return None
     error = parsed.get("error") if isinstance(parsed, dict) else None
     code = error.get("code") if isinstance(error, dict) else None
-    return code if code in ("live_owner_mismatch", "not_live", "live_busy") else None
+    return code if isinstance(code, str) else None
 
 
 async def _next_line(lines: AsyncIterator[str], deadline: float) -> str | None:

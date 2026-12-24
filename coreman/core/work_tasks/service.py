@@ -638,8 +638,11 @@ async def create(
     due_at: datetime | None = None,
     source: str = "web",
     origin_bot_id: uuid.UUID | None = None,
+    via: str = "",
 ) -> WorkTask:
-    """人建任务（网页上，或在 AI 员工私聊里确认建立）：建的人就是发起人和代表人。"""
+    """人建任务（网页上，或在 AI 员工私聊里确认建立）：建的人就是发起人和代表人。
+
+    `via`：业务系统以这个人的名义建的，写明是哪个系统。"""
     title = _require(title, "标题", TITLE_MAX)
     summary = _require(summary, "一句话说明", SUMMARY_MAX, required=False)
     brief = _require(brief, "背景与要求", BRIEF_MAX, required=False)
@@ -666,9 +669,12 @@ async def create(
     session.add(row)
     await session.flush()
     row.root_id = row.id
-    human_event(session, row, user, "created", f"{name_of(user)}建了任务", {"brief": brief})
+    made = f"{via}以{name_of(user)}的名义建了任务" if via else f"{name_of(user)}建了任务"
+    human_event(session, row, user, "created", made, {"brief": brief})
     if assignee is not None:
-        await assign(session, row, user, assignee, note="", review_required=review_required)
+        await assign(
+            session, row, user, assignee, note="", review_required=review_required, via=via
+        )
     await session.flush()
     return row
 
@@ -681,9 +687,11 @@ async def assign(
     *,
     note: str = "",
     review_required: bool | None = None,
+    via: str = "",
 ) -> WorkTask:
     """指派或转交。交给 AI 员工时等人叫它开工（叫开工的人成为代表人，见 `start_refusal`）；
-    先记转交人为代表人。要验收时默认由创建人验收：创建人是提需求的人。"""
+    先记转交人为代表人。要验收时默认由创建人验收：创建人是提需求的人。`via` 见 `create`。"""
+    by = f"{via}（{name_of(user)}）" if via else name_of(user)
     _manage(row, user)
     _open(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
@@ -709,21 +717,19 @@ async def assign(
         row.claimed_at, row.waiting_on, row.closed_at = None, None, None
         if review_required is not None:
             row.review_required = review_required
-        if person.id == user.id:
-            # 指派给自己就是自己接了。
+        if person.id == user.id and not via:
+            # 指派给自己就是自己接了。业务系统建的不算：他本人还不知道，照样发卡片问他。
             row.status, row.ask = "in_progress", None
         else:
             row.status = "todo"
-            row.ask = ask_accept(row, person.id, name_of(user), note)
+            row.ask = ask_accept(row, person.id, by, note)
             if held_by == user.id:
                 # 被派的人转给了别人：告诉提出人一声（见 cards.sync）。
                 row.ask["passed_by"] = str(user.id)
         after = name_of(person)
     # 两种写法都写明是谁做的：「张三把这件事交给 X」「张三：甲 → 乙」。
     text = (
-        f"{name_of(user)}：{before} → {after}"
-        if before != "未指派"
-        else f"{name_of(user)}交给{after}"
+        f"{by}：{before} → {after}" if before != "未指派" else f"{by}交给{after}"
     )
     if note:
         text += f"：{note}"

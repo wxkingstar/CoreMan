@@ -426,8 +426,8 @@ function barWidth(task: RuntimeTask) {
 .kind-pill.tone-cron { background: color-mix(in srgb, #2563EB 11%, transparent); color: #2563EB; }
 .kind-pill.tone-subtask { background: color-mix(in srgb, #7C3AED 11%, transparent); color: #7C3AED; }
 .kind-pill.tone-other { background: var(--cm-bg); color: var(--cm-muted); }
-:global(html.dark) .kind-pill.tone-cron { color: #7FB2FF; }
-:global(html.dark) .kind-pill.tone-subtask { color: #B99BFF; }
+:global(html.dark .kind-pill.tone-cron) { color: #7FB2FF; }
+:global(html.dark .kind-pill.tone-subtask) { color: #B99BFF; }
 
 .bar {
   height: 6px;

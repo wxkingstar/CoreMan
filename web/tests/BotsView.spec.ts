@@ -14,7 +14,7 @@ const { bot } = vi.hoisted(() => {
 })
 
 vi.mock('@/api/admin', () => ({
-  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn(), activeTasks: vi.fn() },
+  bots: { list: vi.fn().mockResolvedValue({ items: [bot], total: 1, page: 1, per_page: 50 }), usedModels: vi.fn().mockResolvedValue([]), toggle: vi.fn().mockResolvedValue({ ...bot, enabled: false }), remove: vi.fn(), activeTasks: vi.fn() },
   relays: { list: vi.fn().mockResolvedValue({ items: [], total: 0, page: 1, per_page: 200 }) },
   catalog: { list: vi.fn().mockResolvedValue([]) },
 }))
@@ -215,18 +215,25 @@ describe('BotsView', () => {
     wrapper.unmount()
   })
 
-  it('model filter lists only models that are not retired', async () => {
+  it('model filter lists only the models in use, under the names shown in the list', async () => {
+    const row = { provider: 'codex', is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'codex' as const }
     vi.mocked(catalog.list).mockResolvedValueOnce([
-      { provider: 'codex', model: 'codex/gpt-6-astra', display_name: null, is_default: false, retired: false, supports_xhigh: false, supports_max: false, sort_order: 1, backend: 'codex' },
-      { provider: 'codex', model: 'codex/gpt-5-old', display_name: null, is_default: false, retired: true, supports_xhigh: false, supports_max: false, sort_order: 2, backend: 'codex' },
+      { ...row, model: 'codex/gpt-6-astra', display_name: 'GPT-6 Astra' },
+      { ...row, model: 'codex/gpt-5-old', display_name: 'GPT-5 Old', retired: true },
+      { ...row, model: 'codex/gpt-unused', display_name: 'GPT Unused' },
     ])
+    vi.mocked(bots.usedModels).mockResolvedValueOnce(['codex/gpt-6-astra', 'codex/gpt-5-old'])
     useAuthStore().user = { id: 'me', login_name: 'u', display_name: 'U', role: 'member', locale: 'zh', email: null, avatar_url: null, source: 'sync', team_id: 't1' }
     const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: BotsView }, { path: '/bots/:id', name: 'bot-detail', component: { template: '<div />' } }] })
     const wrapper = mount(BotsView, { attachTo: document.body, global: { plugins: [ElementPlus, i18n, router] } })
     await flushPromises()
-    const values = wrapper.findAllComponents({ name: 'ElOption' }).map((o) => o.props('value'))
-    expect(values).toContain('codex/gpt-6-astra')
-    expect(values).not.toContain('codex/gpt-5-old')
+    const select = wrapper.findAllComponents({ name: 'ElSelect' }).find((s) => s.props('placeholder') === '模型')!
+    // 停用但还有人在用的要列；没人用的不列；目录里没有的（本页那条）显示原始 ID。
+    expect(select.findAllComponents({ name: 'ElOption' }).map((o) => [o.props('label'), o.props('value')])).toEqual([
+      ['GPT-5 Old', 'codex/gpt-5-old'],
+      ['GPT-6 Astra', 'codex/gpt-6-astra'],
+      ['vllm/claude-sonnet-4-6', 'vllm/claude-sonnet-4-6'],
+    ])
     wrapper.unmount()
   })
 

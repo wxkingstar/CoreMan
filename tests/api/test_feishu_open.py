@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import OutboxItem
-from coreman.core.feishu_open import PATH, chat_biz, link
+from coreman.core.feishu_open import PATH, chat_biz, link, webpage
 from tests.integration.worker_helpers import seed_bot
 
 
@@ -30,6 +30,14 @@ async def test_redirects_to_the_bot_applink(client: httpx.AsyncClient) -> None:
     assert (
         response.headers["location"] == "https://applink.feishu.cn/client/bot/open?appId=cli_a1b2"
     )
+
+
+def test_webpage_applink_keeps_the_whole_url() -> None:
+    url = "https://accounts.feishu.cn/oauth/v1/device/verify?flow_id=F-1&user_code=AB-CD"
+    parts = urlsplit(webpage(url))
+    assert (parts.scheme, parts.netloc) == ("https", "applink.feishu.cn")
+    assert parts.path == "/client/web_url/open"
+    assert dict(parse_qsl(parts.query)) == {"mode": "window", "url": url}
 
 
 async def test_rejects_anything_else(client: httpx.AsyncClient) -> None:
