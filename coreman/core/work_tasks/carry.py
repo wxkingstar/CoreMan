@@ -3,7 +3,8 @@
 合并、发布没做成（冲突、检查没过、测试环境还没发完）处理好以后，调度员照常重新问；以前每次都要
 放行人再点一次，他看到的和上次一样。现在平台先找他上次的同意，下面几条都满足就沿用：
 
-- 三天内最近一次对它的答复是同意，那张卡后来也没有被取消。
+- 三天内最近一次对它的答复是同意，那张卡后来也没有被取消；他也没有在发布服务那边拒绝、
+  或者一直不去确认（见 `ship.void`）。
 - 合并：同一个 PR，他同意之后只同步了主干、解决冲突、改了测试和文档（见 `merge_review.delta` 的
   people；轻量通道看 diff 变没变）。评审报告、需求方验收照常要管到当前提交。上次选了「只合并」的，
   沿用时也只合并。
@@ -123,7 +124,8 @@ async def _last(
     action: str,
     same: Callable[[dict[str, Any]], bool],
 ) -> Given | None:
-    """最近一次对它的答复；那次没同意、已经太久、或那张卡后来取消了，就是 None。"""
+    """最近一次对它的答复；那次没同意、已经太久、那张卡后来取消了、或他后来在发布服务那边
+    拒绝了，就是 None。"""
     rows = await session.execute(
         select(WorkTaskEvent, WorkTask.code, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -143,6 +145,8 @@ async def _last(
             if did != action or not same(card):
                 continue
             if not agreed or status == "cancelled" or now() - event.created_at > KEEP:
+                return None
+            if await ship.void(session, event):
                 return None
             user = await session.get(User, uuid.UUID(str(event.actor_id)))
             if user is None:

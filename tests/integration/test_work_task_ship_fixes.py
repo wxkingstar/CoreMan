@@ -6,12 +6,20 @@ from typing import Any
 
 import pytest
 
-from coreman.core.work_tasks import cards, delivery, merge_review, ship
+from coreman.core.systems_catalog import mcp_client
+from coreman.core.work_tasks import cards, delivery, merge_review, ship, ship_steps
 from tests.fakes.github import HEAD, MERGED, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_patrol import _use
 from tests.integration.test_work_task_ship import MERGE_CARD, _click, _compare, _fake_github
-from tests.integration.test_work_task_ship_github import PROD, SAND, Case, _push, _stages
+from tests.integration.test_work_task_ship_github import (
+    PROD,
+    SAND,
+    Case,
+    _push,
+    _reader,
+    _stages,
+)
 from tests.integration.test_work_task_ship_repos import (
     NEXT,
     SHIP_BOTH,
@@ -37,10 +45,15 @@ SHIP_WEB = {"release_repo": WEB_REPO, "release_env": "sand"}
 
 
 async def _fixes(
-    db_session, monkeypatch: pytest.MonkeyPatch, releases: list[dict[str, Any]], **state: Any
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    releases: list[dict[str, Any]],
+    options: dict[str, Any] | None = None,
+    **state: Any,
 ) -> tuple[Case, GitHub]:
-    """o/web 里除了 #7 还有一个修复 #8（`state` 是它在 GitHub 上的状态）；o/r 有一个 #7。"""
-    case, web = await _repos(db_session, monkeypatch, releases)
+    """o/web 里除了 #7 还有一个修复 #8（`state` 是它在 GitHub 上的状态）；o/r 有一个 #7。
+    `options` 照原样给 `_repos`。"""
+    case, web = await _repos(db_session, monkeypatch, releases, **(options or {}))
     web.open_pr(8, SHA_8, **state)
     web.pushes = [_push(id=2, head_sha=SHA_8), *web.pushes]
     opened = {"stage": "pr_open", "url": WEB_8}
@@ -222,6 +235,49 @@ async def test_conflict_with_the_one_merged_just_before(
 
 
 # ---- 有的不是这张卡合的 ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("then", ["clean", "conflict", "unknown"])
+async def test_the_gateway_waits_for_github_to_look_at_the_next_one(
+    db_session, monkeypatch: pytest.MonkeyPatch, then: str
+):
+    """他没有自己的令牌，经部署方配的系统合并：前一个合并以后 GitHub 要重新算后一个有没有冲突，
+    算完再让它去合；一直算不出来的交给它的工具自己核对。"""
+    done = mcp_client.ToolResult(True, "merged")
+    options = {"token": None, "reply": done, "kind": "internal"}
+    case, web = await _fixes(db_session, monkeypatch, [], options)
+    second = web.more[8]
+
+    async def call(url, token, name, arguments, *, http=None):
+        case.gateway.calls.append(arguments["number"])
+        if arguments["number"] == 7:
+            web._merge()
+            second["mergeable"] = None
+            return done
+        if second["mergeable"] is None:
+            return mcp_client.ToolResult(False, "GitHub 还没算出能不能合并")
+        web._merge(second)
+        return done
+
+    monkeypatch.setattr(mcp_client, "call_tool", call)
+    _reader(case, monkeypatch)
+    question = await case.approve(FIXES, "merge_ok")
+    await case.tick()
+    assert case.gateway.calls == [7] and question.status == "waiting"
+    if then == "unknown":
+        await case.tick(ship_steps.UNKNOWN_WAIT.total_seconds())
+        assert case.gateway.calls == [7, 8] and question.status == "done"
+        assert "web#7 已合并，web#8：合并没成功：GitHub 还没算出" in question.summary
+        return
+    second["mergeable"] = then == "clean"
+    await case.tick(5)
+    assert question.status == "done" and second["merged"] is (then == "clean")
+    if then == "clean":
+        assert case.gateway.calls == [7, 8]
+        assert question.summary.endswith("2 个 PR 都已合并")
+    else:
+        assert case.gateway.calls == [7]
+        assert "web#7 已合并，web#8：PR 和主干有冲突" in question.summary
 
 
 async def test_one_merged_by_hand_earlier_does_not_hide_the_later_one(

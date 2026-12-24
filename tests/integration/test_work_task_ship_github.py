@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from coreman.core.work_tasks import (
     view,
 )
 from coreman.core.work_tasks.service import WorkTaskError
+from coreman.runtime.scheduler import service
 from tests.fakes.github import HEAD, MERGED, RUN_URL, TAG, GitHub
 from tests.integration.test_work_task_delivery import PR
 from tests.integration.test_work_task_group_create import BASE
@@ -45,6 +47,7 @@ from tests.integration.test_work_task_patrol import _use
 from tests.integration.test_work_task_ship import (
     CONFIG,
     MERGE_CARD,
+    PERSONAL,
     RELEASE_CARD,
     Gateway,
     _ask,
@@ -120,13 +123,14 @@ async def _case(
     *,
     token: str | None = "tok-bob",
     reply: mcp_client.ToolResult | None = None,
+    kind: str = "external",
 ) -> Case:
     lead, bob, alice, turn, row, gateway = await _setup(
         db_session, monkeypatch, reply or mcp_client.ToolResult(True, "merged")
     )
     if reply is None:
         _config(monkeypatch, ship.Config())
-    db_session.add(RepoGate(repo="o/r", kind="external", approvers=[bob.id], releases=releases))
+    db_session.add(RepoGate(repo="o/r", kind=kind, approvers=[bob.id], releases=releases))
     case = Case(db_session, row, lead, turn, bob, alice, GitHub(), gateway, utcnow())
     if token:
         await case.token(token)
@@ -159,7 +163,8 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
         ("ship_ok", "同意，合并并上线"),
         ("merge_ok", "只合并，先不上线"),
     ]
-    assert "合并，构建好就发布到 `sand`" in str(cards.ask_elements(question, question.ask))
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "点同意后平台以你的身份合并，构建好就发布到 `sand`" in shown and "令牌" not in shown
     await _click(db_session, question, case.bob, "ship_ok")
     assert question.waiting_on["human_text"] == "平台正在以bob的身份合并，合并后接着发布到 sand"
 
@@ -349,6 +354,16 @@ async def test_approval_still_counts_when_the_platform_could_not_do_it(
     ]
 
 
+async def test_own_token_is_enough_to_merge_an_unregistered_repo(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """仓库没登记发布步骤、部署方也没配发布服务：他存了令牌，平台照样替他合并。"""
+    case = await _case(db_session, monkeypatch, [])
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    assert question.status == "done" and case.github.pr["merged"]
+
+
 async def test_missing_token_is_asked_for_and_the_work_goes_on(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -452,6 +467,353 @@ async def test_gateway_that_refuses_him_asks_for_his_token(
     question = await case.approve(MERGE_CARD, "ship_ok")
     await case.tick()
     assert question.waiting_on["state"] == "token"
+
+
+NO_GRANT = mcp_client.ToolResult(False, "无权限：没有 o/r 的授权，照这个申请：access(o/r)")
+RELEASE_SAND = {"release_repo": "https://github.com/o/r", "release_env": "sand"}
+
+
+@pytest.mark.parametrize(
+    ("card", "option", "word"),
+    [(MERGE_CARD, "ship_ok", "合并"), (RELEASE_SAND, "release_ok", "发布")],
+)
+@pytest.mark.parametrize(
+    ("why", "said", "fix"),
+    [
+        (NO_GRANT, NO_GRANT.text, "以bob的身份（on_behalf_of 填他）按上面的说明向发布服务申请权限"),
+        (PERSONAL, "发布服务没接这个仓库，bob也没有 GitHub 令牌", "处理好上面的原因"),
+        ("bob没有登记唯一的企业邮箱", "bob没有登记唯一的企业邮箱", "处理好上面的原因"),
+    ],
+)
+async def test_internal_system_approver_is_never_asked_for_a_token(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    card: dict[str, Any],
+    option: str,
+    word: str,
+    why: mcp_client.ToolResult | str,
+    said: str,
+    fix: str,
+):
+    """内部系统的放行人多半没有 GitHub 账号：发布服务没替他做时写明原因交回，不请他填令牌。"""
+    reply = why if isinstance(why, mcp_client.ToolResult) else PERSONAL
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=reply, kind="internal")
+    if isinstance(why, str):
+
+        async def refuse(*args: Any, **kwargs: Any) -> str:
+            return why
+
+        monkeypatch.setattr(ship, "_token", refuse)
+    question = await case.approve(card, option)
+    await case.tick()
+    assert question.status == "done" and f"没有{word}：" in question.summary
+    assert said in question.summary
+    note = await case.note()
+    assert fix in note and "重新问" in note and "沿用这次的同意" in note
+    assert ("不要请他填 GitHub 令牌" in note) is (why is NO_GRANT)
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+@pytest.mark.parametrize("why", [NO_GRANT, PERSONAL])
+async def test_internal_release_without_registered_steps_never_needs_his_token(
+    db_session, monkeypatch: pytest.MonkeyPatch, why: mcp_client.ToolResult
+):
+    """内部系统没登记发布步骤：也不派员工去用他并没有的 GitHub 令牌发布。"""
+    case = await _case(db_session, monkeypatch, [], token=None, reply=why, kind="internal")
+    question = await case.approve(RELEASE_CARD, "release_ok")
+    await case.tick()
+    assert question.status == "done" and "没有发布：" in question.summary
+    assert "个人凭证里的" not in await case.note()
+
+
+async def test_internal_system_without_a_release_service_is_done_by_an_employee(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """部署方没配发布服务、放行人也没有令牌：平台做不了，照旧交回派员工去做，不请他填。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None, kind="internal")
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    assert question.status == "done" and "平台没配合并" in await case.note()
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+async def test_internal_system_approver_with_a_dead_token_may_replace_it(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """他自己存过令牌、失效了，发布服务也不行：他有 GitHub 账号，请他换一份。"""
+    case = await _case(
+        db_session, monkeypatch, [SAND], token="tok-stale", reply=NO_GRANT, kind="internal"
+    )
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    assert question.waiting_on["state"] == "token"
+    assert "换一份" in (await db_session.scalar(select(CredentialRequest))).purpose
+
+
+def _reader(case: Case, monkeypatch: pytest.MonkeyPatch) -> None:
+    """平台配了自己的只读令牌。"""
+    case.github.tokens["tok-read"] = "platform"
+    case.github.readonly.add("tok-read")
+    monkeypatch.setattr(merge_review, "token", lambda: "tok-read")
+
+
+async def test_gateway_merges_only_after_the_checks_finish(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布服务的合并工具不等检查：平台先等跑完再调；刚调就又有检查开始跑的，也等完再来。"""
+    done = mcp_client.ToolResult(True, "merged")
+    case = await _case(db_session, monkeypatch, [], token=None, reply=done, kind="internal")
+    _reader(case, monkeypatch)
+    # 只读令牌看到的「不让合并」不算数：发布服务合得了。
+    case.github.pr["mergeable_state"] = "blocked"
+    checks = case.github.checks[HEAD] = [{"name": "verify", "status": "in_progress"}]
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    assert case.gateway.calls == [] and "等 PR 的检查跑完" in question.waiting_on["human_text"]
+
+    checks[0].update(status="completed", conclusion="success")
+    call = mcp_client.call_tool
+
+    async def one_more(*args: Any, **kwargs: Any) -> mcp_client.ToolResult:
+        checks.append({"name": "lint", "status": "queued"})
+        await call(*args, **kwargs)
+        return mcp_client.ToolResult(False, "检查还没跑完：lint")
+
+    monkeypatch.setattr(mcp_client, "call_tool", one_more)
+    case.gateway.result = mcp_client.ToolResult(False, "")
+    await case.tick(20)
+    assert len(case.gateway.calls) == 1 and question.status == "waiting"
+    assert "等 PR 的检查跑完" in question.waiting_on["human_text"]
+
+    checks[1].update(status="completed", conclusion="success")
+    monkeypatch.setattr(mcp_client, "call_tool", call)
+    case.gateway.result = done
+    await case.tick(20)
+    assert question.status == "done" and "平台已以bob的身份合并" in question.summary
+
+
+async def test_gateway_is_not_asked_to_merge_a_conflict(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    reply = mcp_client.ToolResult(True, "merged")
+    case = await _case(db_session, monkeypatch, [], token=None, reply=reply, kind="internal")
+    _reader(case, monkeypatch)
+    case.github.pr["mergeable"] = False
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    assert case.gateway.calls == [] and "有冲突，没有合并" in question.summary
+    assert "解决冲突" in await case.note()
+
+
+UNCONFIRMED = mcp_client.ToolResult(True, "已发给本人确认", {"executed": False, "id": "c1"})
+
+
+async def test_gateway_that_waits_for_his_own_confirmation(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布服务要他本人在那边再确认一次：没确认前不算合并、不算发布，写明在等他；确认了接着做。"""
+    case = await _case(
+        db_session, monkeypatch, [SAND], token=None, reply=UNCONFIRMED, kind="internal"
+    )
+    _reader(case, monkeypatch)
+    case.github.pushes = [_push(status="in_progress", conclusion=None)]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+
+    async def shown() -> str:
+        return str((await progress.render(db_session, case.row, BASE)).card)
+
+    await case.tick()
+    assert question.status == "waiting" and _stages(case.row)[-1] == "merge_approved"
+    card = await shown()
+    assert "🟡 bob 同意了" in card and "等bob确认" in card and "等人处理" in card
+    assert await case.tick(5) == 0  # 没到点不催
+
+    # 确认了，合并好；发布又要确认一次。
+    case.gateway.result = mcp_client.ToolResult(True, "merged", {"executed": True})
+    await case.tick(30)
+    assert _stages(case.row)[-2:] == ["merged", "release_approved"]
+    assert "等主干构建" in question.waiting_on["human_text"] and "⏳ bob 同意了" in await shown()
+    case.gateway.result = UNCONFIRMED
+    case.github.pushes[0].update(status="completed", conclusion="success")
+    await case.tick(20)
+    assert "确认后平台接着发布" in question.waiting_on["human_text"]
+
+    # 确认了，发布触发：跟到跑完，不当成断在半路，也不再写在等他。
+    case.github.start("promote.yml")
+    case.gateway.result = mcp_client.ToolResult(True, "run 42 started", {"run": {"id": 42}})
+    await case.tick(30)
+    assert question.status == "waiting" and "⏳ bob 同意了" in await shown()
+    case.github.finish(42)
+    await case.tick(20)
+    assert question.status == "done" and case.row.delivery["stage"] == "released"
+    names = [c["name"] for c in case.gateway.calls]
+    assert names == [CONFIG.merge_tool] * 2 + [CONFIG.release_tool] * 2
+    assert case.gateway.calls[0] == case.gateway.calls[1]
+
+
+async def test_confirmation_that_never_comes_is_handed_back(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """他一直没到发布服务那边确认：交回写明；任务暂停的时间不算。"""
+    case = await _case(
+        db_session, monkeypatch, [SAND], token=None, reply=UNCONFIRMED, kind="internal"
+    )
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    await _pause(case, True)
+    await case.tick(3600)
+    await _pause(case, False)
+    await case.tick(15)
+    await case.tick(ship.CONFIRM_WAIT.total_seconds() - 1)
+    assert question.status == "waiting"
+    await case.tick(30)
+    assert question.status == "done"
+    assert "bob一直没到发布服务那边确认，没有合并" in question.summary
+    assert "不用改什么，重新问合并：这次要发卡请他重新点" in await case.note()
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+
+
+DECLINED = mcp_client.ToolResult(
+    False, "无权限：用户拒绝了这次操作（确认单 #7：先等测试（周五）），没有执行。不要重试"
+)
+
+
+@pytest.mark.parametrize("kind", ["internal", "external"])
+@pytest.mark.parametrize(
+    ("card", "option", "word"),
+    [(MERGE_CARD, "ship_ok", "合并"), (RELEASE_SAND, "release_ok", "发布")],
+)
+async def test_declining_at_the_gateway_takes_the_approval_back(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    card: dict[str, Any],
+    option: str,
+    word: str,
+    kind: str,
+):
+    """他在发布服务那边拒绝了：写明原因交回，不当成没有权限；也不再照这次的同意派人去做。"""
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind=kind)
+    question = await case.approve(card, option)
+    await case.tick()
+    assert question.status == "done"
+    said = f"bob在发布服务那边拒绝了，没有{word}：确认单 #7：先等测试（周五）"
+    assert question.summary.endswith(f"{said}（平台不会自动重试）")
+    note = await case.note()
+    assert "处理好他拒绝的原因" in note and "申请权限" not in note
+    assert await ship.cleared(db_session, case.row, case.bob) == []
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+@pytest.mark.parametrize(
+    ("card", "option", "said"),
+    [(MERGE_CARD, "ship_ok", "合并没成功"), (RELEASE_SAND, "release_ok", "发布没触发成功")],
+)
+@pytest.mark.parametrize(
+    "why",
+    [
+        "无权限：确认之后情况变了，确认单 #7 作废，没有执行",
+        "无权限：同样的操作刚执行过，结果未知。先查实际状态，不要重试",
+        "无权限：一小时内已经发起了 20 次写操作，到上限了，没有执行",
+        "无权限：管理员暂停了写操作，没有执行",
+    ],
+)
+async def test_gateway_that_did_not_run_it_is_not_a_missing_grant(
+    db_session,
+    monkeypatch: pytest.MonkeyPatch,
+    card: dict[str, Any],
+    option: str,
+    said: str,
+    why: str,
+):
+    """发布服务有权限、只是这次没执行：照原因交回，不请他填令牌，也不叫员工去申请权限。"""
+    reply = mcp_client.ToolResult(False, why)
+    case = await _case(db_session, monkeypatch, [SAND], token=None, reply=reply)
+    question = await case.approve(card, option)
+    await case.tick()
+    assert question.status == "done" and f"{said}：{why}" in question.summary
+    assert "申请权限" not in await case.note()
+    assert list(await db_session.scalars(select(CredentialRequest))) == []
+
+
+async def test_two_rounds_at_once_never_take_the_same_work(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """几路同时推进：一路在等他确认合并时，另一路照常做发布；一件只归一路。"""
+    reply = mcp_client.ToolResult(True, "ok")
+    case = await _case(db_session, monkeypatch, [], token=None, reply=reply)
+    merge = await case.approve(MERGE_CARD, "merge_ok")
+    release = await case.approve(RELEASE_CARD, "release_ok")
+    call, asked, confirmed = mcp_client.call_tool, asyncio.Event(), asyncio.Event()
+
+    async def slow(url: str, token: str, name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == CONFIG.merge_tool:
+            asked.set()
+            await confirmed.wait()
+        return await call(url, token, name, *args, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "call_tool", slow)
+
+    async def one_round() -> int:
+        factory = make_session_factory(db_engine)
+        async with case.github.client as http:
+            return await ship.tick(factory, case.at, ISSUANCE, base_url=BASE, http=http)
+
+    first = asyncio.create_task(one_round())
+    await asyncio.wait_for(asked.wait(), 10)
+    assert await one_round() == 1
+    await db_session.refresh(release)
+    await db_session.refresh(merge)
+    assert (release.status, merge.status) == ("done", "waiting")
+    confirmed.set()
+    assert await first == 1
+    await db_session.refresh(merge)
+    assert merge.status == "done"
+    assert sorted(c["name"] for c in case.gateway.calls) == [CONFIG.release_tool, CONFIG.merge_tool]
+
+
+async def test_work_done_between_looking_and_claiming_is_left_alone(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """两路同时看到同一件：后认领的那一路再看一眼，已经做过这一步的不重复做。"""
+    case = await _case(db_session, monkeypatch, [], token=None, reply=UNCONFIRMED)
+    question = await case.approve(MERGE_CARD, "merge_ok")
+    claim, others = ship._claim, [case.tick]
+
+    async def late(*args: Any) -> bool:
+        if others:
+            assert await others.pop()() == 1
+        return await claim(*args)
+
+    monkeypatch.setattr(ship, "_claim", late)
+    assert await case.tick() == 0
+    assert len(case.gateway.calls) == 1 and question.status == "waiting"
+
+
+@pytest.mark.usefixtures("runtime_settings", "db_engine")
+async def test_waiting_for_one_person_does_not_hold_up_the_rest(monkeypatch: pytest.MonkeyPatch):
+    """要本人再确认的，每次调用会等他几十秒：scheduler 同时推进几件，别人的不用排在后面。"""
+    calls, confirmed = 0, asyncio.Event()
+
+    async def tick(*args: Any, **kwargs: Any) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            await confirmed.wait()
+        return 0
+
+    monkeypatch.setattr(ship, "tick", tick)
+    monkeypatch.setattr(service, "WORK_TASK_SHIP_SECONDS", 0.05)
+    svc = service.SchedulerService(port=0, tick_seconds=0.2, leader_retry_seconds=0.2)
+    running = asyncio.create_task(svc.run())
+    try:
+        for _ in range(100):
+            if calls >= 3:
+                break
+            await asyncio.sleep(0.05)
+        assert calls >= 3
+    finally:
+        confirmed.set()
+        svc.request_stop("test")
+        await asyncio.wait_for(running, 10)
 
 
 async def test_release_is_sent_once_when_the_reply_is_lost(

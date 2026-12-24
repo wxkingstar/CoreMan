@@ -9,7 +9,13 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import GithubWebhookEvent, RepoGate, WorkTask, WorkTaskEvent
+from coreman.core.db.models import (
+    CredentialRequest,
+    GithubWebhookEvent,
+    RepoGate,
+    WorkTask,
+    WorkTaskEvent,
+)
 from coreman.core.feishu_cards.sanitize import MAX_BYTES
 from coreman.core.systems_catalog import mcp_client
 from coreman.core.work_tasks import (
@@ -36,12 +42,15 @@ from tests.integration.test_work_task_ship import (
     _fake_github,
 )
 from tests.integration.test_work_task_ship_github import (
+    DECLINED,
     ISSUANCE,
+    NO_GRANT,
     PROD,
     SAND,
     Case,
     _case,
     _push,
+    _reader,
     _stages,
 )
 
@@ -65,7 +74,8 @@ async def _repos(
     case = await _case(db_session, monkeypatch, releases, **options)
     web = case.github.add("o/web", "d" * 40)
     steps = releases if web_releases is None else web_releases
-    db_session.add(RepoGate(repo="o/web", kind="external", approvers=[case.bob.id], releases=steps))
+    kind = options.get("kind", "external")
+    db_session.add(RepoGate(repo="o/web", kind=kind, approvers=[case.bob.id], releases=steps))
     for name in (case.github, web):
         name.pushes = [_push(head_sha=name.merged)]
 
@@ -418,9 +428,9 @@ async def test_repo_without_release_steps_is_only_merged(
 async def test_without_his_token_the_gateway_merges_each(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """他没有自己的令牌：交给部署方配的系统，一个一个合并。"""
+    """他没有自己的令牌：交给部署方配的系统，一个一个合并；同样等每个都能合并了才开始。"""
     done = mcp_client.ToolResult(True, "merged")
-    case, web = await _repos(db_session, monkeypatch, [], token=None, reply=done)
+    case, web = await _repos(db_session, monkeypatch, [], token=None, reply=done, kind="internal")
 
     async def call(url, token, name, arguments, *, http=None):
         case.gateway.calls.append(arguments)
@@ -428,10 +438,101 @@ async def test_without_his_token_the_gateway_merges_each(
         return done
 
     monkeypatch.setattr(mcp_client, "call_tool", call)
+    _reader(case, monkeypatch)
+    web.pr["mergeable"] = False
     question = await case.approve(BOTH, "merge_ok")
     await case.tick()
+    assert question.status == "done" and "web：PR 和主干有冲突" in question.summary
+    assert case.gateway.calls == [] and "照原样问一次" in await case.note()
+
+    web.pr["mergeable"] = True
+    checks = web.checks[HEAD] = [{"name": "e2e", "status": "in_progress"}]
+    question = await _question(case, await _tool(case, BOTH))
+    await db_session.commit()
+    await case.tick()
+    assert question.waiting_on["human_text"] == "web：等 PR 的检查跑完，过了就合并"
+    assert case.gateway.calls == []
+    checks[0].update(status="completed", conclusion="success")
+    await case.tick(20)
     assert case.gateway.calls == [{"repo": "r", "number": 7}, {"repo": "web", "number": 7}]
     assert question.status == "done" and web.pr["merged"]
+
+
+async def test_declining_one_of_them_needs_a_new_card_for_the_rest(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """几个仓库分别要他在发布服务那边确认：拒绝了第二个，后面的都不做，剩下的重新发卡请他点。"""
+    case, web = await _repos(
+        db_session, monkeypatch, [SAND], token=None, reply=DECLINED, kind="internal"
+    )
+
+    async def call(url, token, name, arguments, *, http=None):
+        case.gateway.calls.append(arguments)
+        if arguments["repo"] == "web":
+            return DECLINED
+        case.github._merge()
+        return mcp_client.ToolResult(True, "merged")
+
+    monkeypatch.setattr(mcp_client, "call_tool", call)
+    question = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    assert case.gateway.calls == [{"repo": "r", "number": 7}, {"repo": "web", "number": 7}]
+    assert question.status == "done" and not web.pr["merged"]
+    assert "r 已合并，web：bob在发布服务那边拒绝了，没有合并" in question.summary
+    note = await case.note()
+    assert "再把这张卡照原样问一次（同样的 pr_url、more）：这次要发卡请他重新点" in note
+    assert "同样沿用这次的同意" not in note
+
+    out = await _tool(case, BOTH)
+    assert "skipped" not in out, out
+    card = (await _question(case, out)).ask["merge"]
+    assert card["merged"] and [item["pr_url"] for item in card["more"]] == [WEB]
+
+
+@pytest.mark.parametrize("web_kind", ["internal", "external"])
+async def test_only_developers_are_asked_for_a_token(
+    db_session, monkeypatch: pytest.MonkeyPatch, web_kind: str
+):
+    """几个都是内部系统：放行的是系统负责人，发布服务不让他做时交回去申请权限，不请他填令牌；
+    有一个由研发放行的，他就是研发，照旧请他填。"""
+    case, _ = await _repos(
+        db_session, monkeypatch, [SAND], token=None, reply=NO_GRANT, kind="internal"
+    )
+    gate = await db_session.scalar(select(RepoGate).where(RepoGate.repo == "o/web"))
+    gate.kind = web_kind
+    await db_session.commit()
+    question = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    asked = list(await db_session.scalars(select(CredentialRequest)))
+    if web_kind == "external":
+        assert question.waiting_on["state"] == "token" and len(asked) == 1
+        return
+    assert question.status == "done" and asked == []
+    note = await case.note()
+    assert "向发布服务申请权限，不要请他填 GitHub 令牌；批下来后再把这张卡照原样问一次" in note
+
+
+async def test_token_is_sorted_out_before_anything_is_merged(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """他的令牌动不了其中一个仓库：一个都不先合，请他补权限；补好后照样等每个都能合并。"""
+    case, web = await _repos(db_session, monkeypatch, [SAND])
+    web.pr["mergeable_state"], web.readonly = "behind", {"tok-bob"}
+    question = await case.approve(BOTH, "ship_ok")
+    await case.tick()
+    assert question.waiting_on["state"] == "token"
+    web.pr["mergeable_state"], web.readonly = "dirty", set()
+    await case.tick(120)
+    assert question.status == "done" and "web：PR 和主干有冲突" in question.summary
+    assert case.github.writes == []
+
+
+async def test_internal_systems_without_a_release_service_are_handed_back(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case, _ = await _repos(db_session, monkeypatch, [SAND], token=None, kind="internal")
+    question = await case.approve(BOTH, "ship_ok")
+    assert question.status == "done" and "平台没配合并" in await case.note()
 
 
 async def test_card_the_platform_cannot_do_in_full_is_handed_back(
@@ -667,7 +768,8 @@ async def test_asks_someone_who_can_approve_every_repo(db_session, monkeypatch: 
 
 
 async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest.MonkeyPatch):
-    case, _ = await _repos(db_session, monkeypatch, [SAND])
+    reply = mcp_client.ToolResult(True, "merged")
+    case, _ = await _repos(db_session, monkeypatch, [SAND], reply=reply)
     history = [h for h in case.row.delivery["history"] if h["stage"] != "accepted"]
     await _accepted(case, {"o/r#7": HEAD})
     out = await _tool(case, BOTH)

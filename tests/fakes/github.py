@@ -159,11 +159,12 @@ class GitHub:
             return httpx.Response(401, json={"message": "Bad credentials"})
         self.used.append(token)
         path, body = request.url.path, json.loads(request.content) if request.content else None
+        repo = self.at(path)
         if request.method != "GET":
-            if token in self.readonly:
+            if token in repo.readonly:
                 return httpx.Response(403, json={"message": "Resource not accessible"})
             self.writes.append((request.method, path, body))
-        found = self.at(path)._answer(request, path, self.tokens[token])
+        found = repo._answer(request, path, self.tokens[token])
         if found is None:
             return httpx.Response(404, json={"message": "Not Found"})
         status, data = found
