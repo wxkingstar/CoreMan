@@ -106,9 +106,16 @@ async def online(root: WorkTask | None, release: dict[str, Any]) -> Online | Non
     # 平台记过这个环境的成功发布，且包含这次合并；旧记录没写包含哪次合并的不认，再查一次。
     if entry := delivery.deployed(root, repo, env, sha):
         version, tag = str(entry.get("sha") or "")[:12], str(entry.get("tag") or "")
-        return Online(str(entry.get("url") or ""), version, pr_url, sha, at, tag)
-    found = await _latest(repo, env, sha)
-    return Online(*found, pr_url, sha, at) if found is not None else None
+        hit = Online(str(entry.get("url") or ""), version, pr_url, sha, at, tag)
+    elif found := await _latest(repo, env, sha):
+        hit = Online(*found, pr_url, sha, at)
+    else:
+        return None
+    # 上面两种都是推出来的（记的可能是别的发布，流程跑成功也可能发的是旧分支）：GitHub 的发布记录
+    # 明确写着那里跑着的版本不包含这次合并的，照常发卡。
+    owner, _, name = repo.partition("/")
+    _, covered = await ship.running({"owner": owner, "repo": name, "env": env, "merge_sha": sha})
+    return None if covered is False else hit
 
 
 async def pinned(root: WorkTask | None, release: dict[str, Any]) -> Online | str | None:

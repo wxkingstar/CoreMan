@@ -841,7 +841,10 @@ async def test_environment_already_carrying_the_change_is_left_out(
     await _record_release(case, web)
     out = await _tool(case, args)
     assert out["skipped"] == "released" and _stages(case.row)[-1] == "released", out
-    assert [line.split("：")[0] for line in out["next"].split("\n")] == ["r", "web"]
+    *lines, way_out = out["next"].split("\n")
+    assert [line.split("：")[0] for line in lines] == ["r", "web"]
+    # 平台会看错：查到线上其实没有的，写明怎么照常发卡。
+    assert "release_evidence" in way_out
 
 
 async def test_merged_and_already_released_is_left_out_of_a_merge_card(

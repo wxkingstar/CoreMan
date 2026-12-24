@@ -142,9 +142,10 @@ LONG_MAX = 20000
 ARTIFACTS_MAX = 20
 ADD_MAX = 20
 # 讨论汇总那一轮（见 dispatch.DISCUSSION）能用的：看附件、按答复记完成、请技术负责人确认。
-# 不以谁的身份做事，派活、改计划、群管理、交付都不行。
+# 不以谁的身份做事，派活、改计划、群管理、交付都不行。ask_human 只能发合并卡、发布卡：放行人在
+# 群里说可以上线，要当场给他一张能点的（见 invoke）。
 DISCUSSION_TOOLS = frozenset(
-    {"list_attachments", "read_attachment", "resolve_task", "propose_plan"}
+    {"list_attachments", "read_attachment", "resolve_task", "propose_plan", "ask_human"}
 )
 PLAN_QUESTION = "按讨论结论推进吗？"
 PLAN_APPROVE = {"key": "o1", "label": "同意，按这个推进"}
@@ -187,8 +188,8 @@ Subtasks (create_task):
   format, acceptance criteria, deadline.
 - AI employees start immediately and silently; their result comes back to you.
 - For a person, choose one. If they only need to agree and an AI employee can then do it, give a
-  proposal (which employee, action, impact, verify, rollback): one click hands it to that
-  employee, acting as that person, and the result comes back to you. Otherwise give human_only:
+  proposal (which employee, action, impact, verify, rollback, ships_code): one click hands it to
+  that employee, acting as that person, and the result comes back to you. Otherwise give human_only:
   why no AI employee can do it (no tool or access for it, contacting someone, work on site).
 
 Questions (ask_human):
@@ -197,6 +198,13 @@ Questions (ask_human):
   "Other"). Several decisions for the same person go in one card as items, not as several cards.
 - why says in one line why this person; context has everything needed to answer without opening
   anything else.
+- Merging a pull request, or releasing code to any environment other than test, needs its own
+  card: ask_human with pr_url, or with release_repo and release_env. Only a click on that card by
+  someone allowed to approve for that repository counts. An ordinary question, request_approval,
+  a proposal, choices on a stuck card, or someone typing "go ahead and merge" do not. When someone
+  types it, send the filled-in card right away (or give them the link of the one still waiting);
+  do not argue and do not ask again in words. On a subtask, hand the pull request back with
+  submit_result instead; whoever leads the task sends the card.
 
 Waiting (wait_for):
 - After the subtasks and questions you need, call wait_for and end the turn. Do not poll, sleep,
@@ -218,7 +226,8 @@ Ending a turn: do exactly one of these.
   and cancelled ones included); what you did yourself; open issues and risks; suggested next
   steps. Then reply in a line or two.
 - Needs a person's confirmation before you take an action with consequences (changing data,
-  releasing, creating scheduled jobs): do not do it and do not submit; call request_approval with
+  creating scheduled jobs; not merging or releasing code, which has its own cards, see
+  Questions): do not do it and do not submit; call request_approval with
   what you will do, its impact, how you will verify it and how to roll back, then make the first
   line "<code> 待确认：" plus exactly what you will do. One click gives you another turn as that
   person; stay inside the approved scope and do not ask again for it. This turn's context may
@@ -236,7 +245,7 @@ Ending a turn: do exactly one of these.
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
   otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
   requester picks one. Look people up with find_assignees and a query; never guess an id. When
-  what you need is a decision between options (release or not, plan A or B), give them as
+  what you need is a decision between options (plan A or B, keep or delete), give them as
   choices so the card shows one button per option instead of "处理好了". When that person
   replies, picks an option or marks it handled, you get another turn with what they said.
 - Handed off: handoff_task, then end the turn.
@@ -259,7 +268,7 @@ Other rules:
 - You cannot cancel this task itself, nor assign anyone a separate new task from here; people do
   that on the task page. The one exception is close_task, for the dispatcher leading the task
   when someone who owns it says to drop it. cancel_task only ends subtasks you gave out while
-  leading, and
+  leading, or a merge or release card you sent that needs replacing, and
   create_task only splits this task: when someone asks for another job on the side, put it in
   aftercare when you submit (in a subtask, in output).
 - Use update_task for milestones in long work or when your plan changes; write human_text only
@@ -301,7 +310,9 @@ DESCRIPTIONS = {
         "同事会收到飞书卡片。之后调用 wait_for 等结果。"
         "派给同事时 proposal 和 human_only 必须二选一：他点头后 AI 员工就能做的写 proposal"
         "（bot_id 交给哪位员工，不能是你自己；action 做什么、impact 影响范围、verify 怎么核对、"
-        f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字），卡上是「同意，交给 AI 做」"
+        f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字；ships_code 这一步会不会合并代码、"
+        "或把代码发布到测试以外的环境，会的不能这样派，用 ask_human 发合并卡、发布卡），"
+        "卡上是「同意，交给 AI 做」"
         "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
         "bot_id 要选确实有工具和权限做这件事的员工。"
         f"确实只能由人动手的写 human_only（≤{approval.HUMAN_ONLY_MAX} 字，为什么 AI 员工做不了）。"
@@ -326,10 +337,17 @@ DESCRIPTIONS = {
         "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
         "merged（已合并，开着几个 PR 的用 url 写明是哪个）、"
         "release_approved（批准发布）、released（已上线）。"
-        "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
+        "合并卡、发布卡上点了同意、由平台去做的，两步批准平台自动记，不用你记；要你记的，"
+        "平台会核对：merge_approved 认这个 PR 最近一次在合并卡上的同意，release_approved 认这个仓库"
+        "发到这个环境最近一次在发布卡（或选了合并并上线的合并卡）上的同意（url 写 PR 或仓库链接，"
+        "release_env 写环境名）；打字说的、别的卡上答的、后来改口的都不算，查不到就发卡问。"
+        "验收和批准合并要填 approver_id：点了同意的同事"
         "（验收是需求负责人、技术负责人，或验收卡问过的人）。"
         "纯技术改动、需求负责人没有东西可看的，你可以自己定"
-        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由。"
+        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由"
+        "（合并卡上平台会写明这次没有人验收和你的理由）。"
+        "有人在验收卡上说过有问题、还没复验通过的 PR 不能免：要他本人复验，"
+        "或请需求负责人、技术负责人在验收卡上点通过。"
         "验收按 PR 分开算：你自己记 accepted 时，开着几个 PR 的用 url 写明是哪个，一次记一个；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
@@ -372,6 +390,11 @@ DESCRIPTIONS = {
         "问发布时填 release_repo（GitHub 仓库链接）、release_env（要发的环境）、可选 release_tag"
         "（版本）和 report_url（测试报告）：选项由平台定（「同意发布」，发到登记的最后一个环境是"
         "「同意上线（正式环境）」）。"
+        "合并代码、发布到测试以外的环境只能用这两种卡问，普通问题、items、settled、"
+        "report_stuck 的 choices 里问会被拒绝；任务直接派给你的（没有调度员牵头）也由你自己发，"
+        "子任务里不发，交回上级。"
+        "放行人打字说了可以合并、可以上线的不算同意：这一轮就发一张填好的卡，他点一下就做；"
+        "已经有没答的，返回那张卡的链接（already_asked），把链接给他，不重复发、不长篇解释。"
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
         "版本都由平台做）；PR 带表结构改动的只合并，发布另外问；一张卡里有的仓库后面还有环境、"
@@ -386,7 +409,9 @@ DESCRIPTIONS = {
         "都能合并了再按顺序全部合并、再依次发布，同一个仓库的几个 PR 合完只发一次；"
         "有一个没成就停下交回你，处理好照原样重新问。"
         "放行人不一样、放不到一张卡里的，平台会告诉你怎么分开问。"
-        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
+        "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段"
+        f"（平台会看错：你查到线上其实没有这次改动的，带 release_evidence 写明怎么查的、看到什么，"
+        f"≤{repo_card.EVIDENCE_MAX} 字，再问一次就照常发卡）；"
         "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、只在冲突的文件里解决冲突、"
         "改测试和文档；发布：还是同一个版本，也没多带要他先看过的改动），也不发卡，"
         "平台沿用那次同意接着做。都返回 skipped 和下一步"
@@ -394,7 +419,7 @@ DESCRIPTIONS = {
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
-        "合并、发布、验收和只填 settled 的不算）。"
+        "验收和只填 settled 的不算）；合并卡、发布卡都不算在里面。"
     ),
     "update_task": (
         "写进展：detail 是给 Agent 看的细节；human_text ≤80 字，只在人需要知道时写"
@@ -479,6 +504,7 @@ DESCRIPTIONS = {
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
         "用于心跳断了、排队太久、方向不对或要换人做；取消后再派给别人或拆排障子任务。"
         "它下面还没结束的子任务会一并取消（在执行的先叫停），结果里的 cascaded 写了取消了哪些。"
+        "没有调度员牵头、任务直接派给你的，只能用它收回你发的合并卡、发布卡（要换一张新的时）。"
     ),
     "close_task": (
         "牵头时用：发起人、代表人、验收人或管理员说这件事整个不做了，就关掉它（记成已取消），"
@@ -560,12 +586,13 @@ DESCRIPTIONS = {
         "已经同意过的直接返回 already_granted，用 coreman_feishu_docs 的工具做。"
     ),
     "request_approval": (
-        "有后果的事（改数据、发布、建定时任务）做之前请人批准：action 你要做什么、impact 影响范围、"
+        "有后果的事（改数据、建定时任务）做之前请人批准：action 你要做什么、impact 影响范围、"
         f"verify 做完怎么核对、rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字，写具体"
         "（哪个环境、哪些数据、多少条），to_user_id 不填时问代表人。"
         "他在卡片上点「同意，交给 AI 做」后平台以他的身份交回你去做，这份范围内不用再问；"
         "也可能自己做或不同意，都会交回你。之后结束这一轮，第一行写「<编号> 待确认：」加要做什么。"
-        "调度员牵头的事里，合并 PR、把代码发布到测试以外的环境不用它：交回调度员发合并卡、发布卡；"
+        "ships_code 照实写这一步会不会合并代码、或把代码发布到测试以外的环境：会的不用它，"
+        "任务直接派给你的用 ask_human 发合并卡、发布卡，子任务用 submit_result 交回上级去问；"
         "要别的员工去做的用 create_task 的 proposal。"
     ),
     "report_stuck": (
@@ -573,9 +600,10 @@ DESCRIPTIONS = {
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
         f"不清楚时不填，candidate_ids 给最多 {CANDIDATES_MAX} 位可能的人，由需求方指定。"
         "人的 id 用 find_assignees 带 query 查，不要猜。"
-        f"要人做决定（发不发布、选哪个方案）时用 choices 给 2–{CHOICES_MAX} 个选项"
-        f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「发布」「先不发」），卡上就是这几个按钮，"
-        "不出「处理好了」；要人动手处理的不给 choices，"
+        f"要人做决定（选哪个方案、留不留）时用 choices 给 2–{CHOICES_MAX} 个选项"
+        f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「保留」「删掉」），卡上就是这几个按钮，"
+        "不出「处理好了」；要不要合并代码、发预发或正式不这样问，用 ask_human 的合并卡、发布卡；"
+        "要人动手处理的不给 choices，"
         f"而要在 human_only 写为什么只能由人做（≤{approval.HUMAN_ONLY_MAX} 字，会显示在卡上）；"
         "他点头后你就能自己做的，不算卡住，用 request_approval。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
@@ -650,6 +678,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
+            "release_evidence": {
+                "type": "string",
+                "description": "平台说线上已经包含、你查到其实没有时：怎么查的、看到什么",
+            },
             "more": {
                 "type": "array",
                 "description": "其余的：合并卡一个 PR 一项，发布卡一个仓库一项",
@@ -664,6 +696,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "release_repo": _STR,
                         "release_env": _STR,
                         "release_tag": _STR,
+                        "release_evidence": _STR,
                     },
                     "additionalProperties": False,
                 },
@@ -801,6 +834,10 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "approver_id": _STR,
             "note": _STR,
             "waived": {"type": "boolean"},
+            "release_env": {
+                "type": "string",
+                "description": "记 release_approved 时：发到哪个环境（和发布卡上写的一样）",
+            },
         },
         "required": ["stage"],
         "additionalProperties": False,
@@ -902,7 +939,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
     "request_approval": {
         "type": "object",
         "properties": {**approval.FIELD_SCHEMAS, "to_user_id": _STR},
-        "required": list(approval.FIELDS),
+        "required": [*approval.FIELDS, approval.SHIPS],
         "additionalProperties": False,
     },
     "report_stuck": {
@@ -1140,6 +1177,77 @@ def _no_question_task(*texts: str) -> None:
         )
 
 
+def _ship_words(row: WorkTask) -> str:
+    """要合并、发布代码的怎么办：顶层任务自己发合并卡、发布卡，子任务交回上级。"""
+    return approval.ASK_CARD if row.parent_id is None else approval.HAND_BACK
+
+
+def _no_ship_question(row: WorkTask, args: dict[str, Any]) -> None:
+    """普通问题、逐条问题里问要不要合并、发正式的，不发：那种卡不核对点的人能不能放行，也不核对
+    是哪个版本。"""
+
+    def words(raw: Any) -> list[str]:
+        return [str(one) for one in raw] if isinstance(raw, list) else []
+
+    def each(key: str) -> list[dict[str, Any]]:
+        raw = args.get(key)
+        return [one for one in raw if isinstance(one, dict)] if isinstance(raw, list) else []
+
+    asked = [(str(args.get("question") or ""), words(args.get("options")))]
+    asked += [(str(one.get("question") or ""), words(one.get("options"))) for one in each("items")]
+    settled = [
+        text
+        for one in each("settled")
+        for text in (str(one.get("decision") or ""), *words(one.get("others")))
+    ]
+    if any(approval.asks_ship(*one) for one in asked) or any(map(approval.decides_ship, settled)):
+        raise Invalid(_ship_words(row))
+
+
+# 卡上给人看、点了就照着做的：有一项不一样就不是同一张卡。
+MERGE_SHOWN = ("head", "light", "preview_url", "report_url")
+RELEASE_SHOWN = ("env", "tag", "merge_sha", "evidence", "report_url")
+
+
+async def _waiting_card(
+    session: AsyncSession, root: int, asking: dict[str, Any], person: User, base_url: str
+) -> dict[str, Any] | None:
+    """同样的合并卡、发布卡已经发过、还没答的：返回它的编号和链接，不再发一张。`asking` 是新卡的内容
+    和放行名单（gate）；没登记放行人的，问的是 `person` 才算同一张。"""
+
+    def content(ask: dict[str, Any]) -> list[Any]:
+        merges = merge_review.each(ask["merge"]) if ask.get("merge") else []
+        releases = merge_review.each(ask["release"]) if ask.get("release") else []
+        return [
+            *([merge_review.pr_key(str(m["pr_url"])), *map(m.get, MERGE_SHOWN)] for m in merges),
+            *([ship.repo_of(r), *map(r.get, RELEASE_SHOWN)] for r in releases),
+            ask.get("gate") or str(ask.get("to_user_id") or person.id),
+        ]
+
+    action = next(iter(asking))
+    rows = await session.scalars(
+        select(WorkTask).where(
+            WorkTask.root_id == root,
+            WorkTask.status.in_(WORK_TASK_OPEN),
+            WorkTask.ask.has_key(action),
+        )
+    )
+    for row in rows:
+        if content(row.ask or {}) != content(asking):
+            continue
+        to = await session.get(User, row.assignee_user_id)
+        url = cards.task_url(base_url, row.code)
+        return {
+            "skipped": "already_asked",
+            "code": row.code,
+            "url": url,
+            "next": f"{row.code} 就是同一张卡，还在等{name_of(to)}点，没有重复发：把这个链接给他"
+            f"（{url}），请他点一下就做；然后调用 wait_for 结束这一轮。"
+            "卡上写的已经不对、要换一张的，先用 cancel_task 取消它再问",
+        }
+    return None
+
+
 async def create_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str
 ) -> dict[str, Any]:
@@ -1204,14 +1312,12 @@ async def create_task(
         root = await delivery.root_of(session, row)
         _no_acceptance_task(row, root, title)
         try:
-            proposal, only = approval.choice(args)
+            proposal, only = approval.choice(args, instead=_ship_words(row))
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
         if proposal is None:
             _no_question_task(title, summary, brief, only)
         else:
-            if approval.ships_code(proposal["action"]) and is_lead(root):
-                raise Invalid(approval.ASK_CARD if is_lead(row) else approval.HAND_BACK)
             doer = await _target_bot(
                 session,
                 row,
@@ -1254,7 +1360,8 @@ async def create_task(
 
 
 async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
-    """这条任务链问过人几次。牵头的事里必经的流程、只是发给他看的不算（见 UNCOUNTED）。"""
+    """这条任务链问过人几次。合并卡、发布卡不算；牵头的事里必经的流程、只是发给他看的也不算
+    （见 UNCOUNTED）。"""
     query = (
         select(func.count())
         .select_from(WorkTask)
@@ -1265,13 +1372,17 @@ async def _asked(session: AsyncSession, root: int, *, lead: bool) -> int:
             WorkTask.brief.like("[问题]%"),
         )
     )
-    if lead:
-        # 沿用上次同意、没有发卡的，记在 ship 事件里（见 carry）。
-        flow_asks = select(WorkTaskEvent.work_task_id).where(
-            WorkTaskEvent.kind.in_(("asked", "ship")),
-            or_(*(WorkTaskEvent.agent_detail.has_key(key) for key in UNCOUNTED)),
-        )
-        query = query.where(WorkTask.id.not_in(flow_asks))
+    # 沿用上次同意、没有发卡的，记在 ship 事件里（见 carry）。
+    flow_asks = select(WorkTaskEvent.work_task_id).where(
+        WorkTaskEvent.kind.in_(("asked", "ship")),
+        or_(
+            *(
+                WorkTaskEvent.agent_detail.has_key(key)
+                for key in (UNCOUNTED if lead else ("merge", "release"))
+            )
+        ),
+    )
+    query = query.where(WorkTask.id.not_in(flow_asks))
     return int(await session.scalar(query) or 0)
 
 
@@ -1443,6 +1554,10 @@ async def ask_human(
         gated = await card.asked(session, top) if card else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
+    if card is not None and row.parent_id is not None:
+        raise Invalid(approval.HAND_BACK)
+    if card is None and not accepting:
+        _no_ship_question(row, args)
     if card is None and (phrase := DECIDED_FOR_HIM.search(context)):
         raise Invalid(
             f"context 里写了「{phrase.group(0)}」：替他定了的事要让他看得到、改得了，"
@@ -1485,11 +1600,16 @@ async def ask_human(
             raise Invalid("to_user_id 对应的同事不存在或未启用")
         person = named
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
-    uncounted = lead and (card is not None or accepting or notice)
+    # 合并、发布只能这样问，谁牵头都不算次数。
+    uncounted = card is not None or (lead and (accepting or notice))
     if not uncounted and await _asked(session, root, lead=lead) >= limit:
         raise AskLimit(
             f"这件事已经问过人 {limit} 次"
-            + ("（合并、发布、验收、讨论结论和只填 settled 的不算）" if lead else "")
+            + (
+                "（合并、发布、验收、讨论结论和只填 settled 的不算）"
+                if lead
+                else "（合并、发布的不算）"
+            )
             + "，不能再问了。不要停下："
             + (
                 "能自己判断的按你的判断先做，只填 settled 发给他看（不受次数限制，他还能改）；"
@@ -1500,13 +1620,9 @@ async def ask_human(
             + "确实只能人定的，用 report_stuck 写明要谁定什么、用 choices 给出选项，"
             "会交到他手上，他回复后交回你；"
             "已经做完的照常交付，没定的事写进交付说明。"
-            + (
-                "合并 PR 用带 pr_url、preview_url 的合并卡问，"
-                "批准发布用带 release_repo、release_env 的发布卡问，"
-                "这两种不受次数限制。"
-                if lead
-                else ""
-            )
+            + "合并 PR 用带 pr_url、preview_url 的合并卡问，"
+            "批准发布用带 release_repo、release_env 的发布卡问，"
+            "这两种不受次数限制。"
         )
     if card and card.cards[0].get("light") and top is not None and gated is None:
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
@@ -1517,6 +1633,12 @@ async def ask_human(
             await repo_card.check_acceptance(session, top, card, person)
         except ValueError as exc:
             raise Invalid(str(exc)) from None
+    # 写进问题里的样子：{"merge": …} 或 {"release": …}。
+    asking = {card.action: merge_review.together(card.cards)} if card else {}
+    if asking:
+        same = {**asking, "gate": gated[1] if gated is not None else None}
+        if waiting := await _waiting_card(session, root, same, person, base_url):
+            return waiting
     if not notice:
         await _check_room(session, row, person=True, counted=not uncounted)
     # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
@@ -1524,7 +1646,7 @@ async def ask_human(
     changes = (
         await repo_card.list_changes(session, top, card, person, me.id, issuance) if card else ""
     )
-    # 写进问题里的样子：{"merge": …} 或 {"release": …}。
+    # 上面又补了一起上线的改动。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
     child = _child(
         row, me, title=clip(f"问：{question}", TITLE_MAX), summary="", brief=f"[问题]\n{context}"
@@ -1904,10 +2026,6 @@ async def submit_result(
         after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id, me.id)
     except aftercare.Invalid as exc:
         raise Invalid(str(exc)) from None
-    if is_lead(row) and any(
-        approval.ships_code(x["proposal"]["action"]) for x in after if x.get("proposal")
-    ):
-        raise Invalid(approval.ASK_CARD)
     if batch and any(x["kind"] in ("check", "decide") for x in after):
         raise Invalid(
             "按批交付时 aftercare 不写 check、decide：还要人验收、拍板的写进 next_batch，"
@@ -2116,11 +2234,9 @@ async def request_approval(
     if task_service.waiting_for_children(row):
         raise Invalid("这件事已经在等子任务的结果：等交回你之后再请批准")
     try:
-        plan = approval.fields(args)
+        plan = approval.fields(args, instead=_ship_words(row))
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
-    if approval.ships_code(plan["action"]) and is_lead(await delivery.root_of(session, row)):
-        raise Invalid(approval.HAND_BACK)
     raw = args.get("to_user_id") or row.principal_user_id or row.requester_user_id
     person = await _person(session, raw, "to_user_id")
     if not await allowed_to_use(session, me, person.id):
@@ -2164,10 +2280,14 @@ async def report_stuck(
         raise Invalid(f"choices 要 2–{CHOICES_MAX} 个选项")
     if any(not c or len(c) > CHOICE_LABEL_MAX for c in choices) or len(set(choices)) < len(choices):
         raise Invalid(f"choices 每项不能为空、不能重复，最多 {CHOICE_LABEL_MAX} 字")
+    if choices and approval.asks_ship(reason, choices):
+        raise Invalid(_ship_words(row))
     try:
         only = approval.human_only(args.get("human_only"))
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
+    if not choices and approval.stuck_on_ship(reason, only):
+        raise Invalid(_ship_words(row))
     if not choices and not only:
         raise Invalid(
             "要写 human_only：为什么只能由人动手。他点头后你就能自己做的，改用 request_approval"
@@ -2197,16 +2317,18 @@ async def report_stuck(
 
 
 async def _own_child(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], *, card: bool = False
 ) -> WorkTask:
-    if not is_lead(row) or row.assignee_bot_id != me.id:
-        raise WorkTaskError(409, "只有牵头这件事的调度员能处理它派出的子任务")
+    """`card`：直接接了这件事的员工也能收回自己发的合并卡、发布卡（要换一张时），别的不行。"""
     code = args.get("code")
     child: WorkTask | None = None
     if isinstance(code, str):
         child = await session.scalar(
             select(WorkTask).where(WorkTask.code == code, WorkTask.parent_id == row.id)
         )
+    own_card = card and child is not None and any(map((child.ask or {}).get, ("merge", "release")))
+    if row.assignee_bot_id != me.id or not (is_lead(row) or own_card):
+        raise WorkTaskError(409, "只有牵头这件事的调度员能处理它派出的子任务")
     if child is None:
         raise Invalid(f"{code} 不是这件事直接派出的子任务")
     if child.status not in WORK_TASK_OPEN:
@@ -2291,8 +2413,9 @@ async def restart_task(
 async def cancel_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
-    child = await _own_child(session, row, me, args)
+    child = await _own_child(session, row, me, args, card=True)
     reason = _text(args, "reason", LINE_MAX, "取消原因")
+    asked = child.ask
     platform = ship.dropped(child) if progress.shipping(child) else ""
     from coreman.core.bus import tasks as bus
     from coreman.core.db.models import WorkTaskRun
@@ -2325,6 +2448,9 @@ async def cancel_task(
         human_text=clip(f"{me.name}取消：{reason}", 200),
         detail={"reason": reason},
     )
+    if asked and asked.get("id") and base_url:
+        # 发出去的卡收掉：不收的话要换的那张还能点，点了没有用。
+        await cards.close_ask(session, child, asked["id"], f"已取消：{reason}", base_url)
     done = await cascade.close_descendants(
         session, child, actor_type="bot", actor_id=str(me.id), base_url=base_url
     )
@@ -2794,6 +2920,17 @@ async def invoke(
             "stop": False,
             "message": "讨论汇总这一轮不以谁的身份做事，只能汇总、回答：要动手就用 propose_plan "
             "请需求负责人确认",
+        }
+    if (
+        discussion
+        and name == "ask_human"
+        and (args.get("acceptance") or not (args.get("pr_url") or args.get("release_repo")))
+    ):
+        return {
+            "error": "refused",
+            "stop": False,
+            "message": "讨论汇总这一轮 ask_human 只能发合并卡（带 pr_url）、"
+            "发布卡（带 release_repo、release_env）：别的要人定的用 propose_plan",
         }
     if name == "propose_plan" and not discussion:
         return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}

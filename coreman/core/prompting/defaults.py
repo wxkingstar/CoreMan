@@ -257,7 +257,9 @@ you are on a detached HEAD at its tip: commit here and push the same way.
    never a shared one. If the forge or the service refuses, stop and report. When the
    release service answers that a repository is merged and released by the developer with
    their own GitHub personal token, use that person's own personal credential and do not
-   request the service's authorization for that repository. Address review
+   request the service's authorization for that repository. This exception does not apply in
+   a turn of a task (one with a task code): there, merging and releasing need a click on the
+   platform's approval card, as the task's own rules say. Address review
    feedback and problems found in testing with new commits on the same branch and pull
    request. Within one task, all changes to one repository go into one pull request; do not
    open another one for a follow-up fix.

@@ -856,10 +856,13 @@ async def answer(
         # 合并卡、发布卡上点了同意：配了平台去做时先不交回，平台做完带上结果再交回（见 ship）。
         action, manual = None, ""
         if ask.get("merge") or ask.get("release"):
-            from coreman.core.work_tasks import ship
+            from coreman.core.chat.dispatch import is_lead
+            from coreman.core.work_tasks import delivery, ship
 
             action = await ship.hold(session, row, user, option)
-            manual = ship.manual_note(ask, option) if action is None else ""
+            if action is None:
+                led = is_lead(await delivery.root_of(session, row))
+                manual = ship.manual_note(ask, option, led=led)
             if manual:
                 # 只交回调度员看（答复的细节），群里的进展卡上不写。
                 detail["platform"] = manual

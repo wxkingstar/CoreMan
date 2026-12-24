@@ -214,7 +214,7 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
         row,
         bot,
         "report_stuck",
-        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "发布"]},
+        {"reason": "要 bob 定旧数据留不留", "handler_id": str(bob.id), "choices": ["保留", "保留"]},
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
@@ -224,16 +224,16 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
         row,
         bot,
         "report_stuck",
-        {"reason": "要 bob 定发不发布", "handler_id": str(bob.id), "choices": ["发布", "先不发"]},
+        {"reason": "要 bob 定旧数据留不留", "handler_id": str(bob.id), "choices": ["保留", "删掉"]},
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
     await db_session.commit()
-    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要 bob 定发不发布")
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要 bob 定旧数据留不留")
 
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "handle" and row.ask["to_user_id"] == str(bob.id)
-    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]
+    assert [o["label"] for o in row.ask["options"]] == ["保留", "删掉"]
 
     await execute.answer(
         db_session,
@@ -246,7 +246,7 @@ async def test_stuck_decision_shows_the_choices_instead_of_handled(
     )
     await db_session.commit()
     (queued,) = await _queued(db_session, row)
-    assert queued.payload["work_note"] == "bob选了「先不发」：等周一"
+    assert queued.payload["work_note"] == "bob选了「删掉」：等周一"
 
 
 async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypatch):
@@ -257,15 +257,15 @@ async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypat
         bot,
         "report_stuck",
         {
-            "reason": "要人定发不发布",
+            "reason": "要人定旧数据留不留",
             "candidate_ids": [str(bob.id), str(carol.id)],
-            "choices": ["发布", "先不发"],
+            "choices": ["保留", "删掉"],
         },
         chat_task_id=turn.id,
         base_url="http://localhost",
     )
     await db_session.commit()
-    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要人定发不发布")
+    await _run(db_engine, db_session, monkeypatch, f"{row.code} 卡住了：要人定旧数据留不留")
     row = await _fresh(db_session, row)
     assert row.ask["kind"] == "pick"
     await execute.answer(
@@ -279,4 +279,4 @@ async def test_picked_handler_keeps_the_choices(db_engine, db_session, monkeypat
     )
     await db_session.commit()
     row = await _fresh(db_session, row)
-    assert [o["label"] for o in row.ask["options"]] == ["发布", "先不发"]
+    assert [o["label"] for o in row.ask["options"]] == ["保留", "删掉"]

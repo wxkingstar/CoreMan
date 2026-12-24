@@ -524,7 +524,14 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     elements += [
         {"tag": "markdown", "content": line} for line in (*_changed(merge), *_tables(merge))
     ]
+    if merge.get("waived"):
+        elements.append({"tag": "markdown", "content": _waived(merge["waived"])})
     return elements + _then_release(merge)
+
+
+def _waived(why: str) -> str:
+    """员工自己定的免验收：点同意的人要知道没有人看过，理由是员工写的。"""
+    return f"**这次没有人验收**，理由是：{_plain(why)}"
 
 
 def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
@@ -571,6 +578,8 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
             lines.append("<font color='grey'>已经合并，只差发布</font>")
         if card.get("report_note"):
             lines.append(f"<font color='grey'>{card['report_note']}</font>")
+        if card.get("waived"):
+            lines.append(_waived(card["waived"]))
         if card.get("into"):
             lines.append(_not_main(card["into"]))
         lines += [*_changed(card), *_tables(card)]
@@ -655,6 +664,8 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     elements: list[dict[str, Any]] = [
         {"tag": "markdown", "content": text} for text in (line, *_heads_up(release))
     ]
+    if release.get("evidence"):
+        elements.append({"tag": "markdown", "content": _evidence(release["evidence"])})
     if release.get("plan"):
         elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
     if release.get("report_url"):
@@ -662,6 +673,11 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     if release.get("workflow"):
         elements.append(_ship_note("发布，跟到发布完成"))
     return elements
+
+
+def _evidence(text: str) -> str:
+    """平台看着线上已经包含、调度员查到其实没有：写明依据，点的人自己判断。"""
+    return f"平台的发布记录可能不准，查到线上还没有这次改动：{_plain(text)}"
 
 
 def _target(release: dict[str, Any]) -> str:
@@ -680,6 +696,8 @@ def _releases_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         lines = [f"**{n}.** {_target(card)}", *_heads_up(card, len(cards))]
         if card.get("report_url") and not report:
             lines.append(f"[测试报告]({card['report_url']})")
+        if card.get("evidence"):
+            lines.append(_evidence(card["evidence"]))
         if card.get("plan"):
             lines.append(plan_text(card["plan"], shown=PLAN_LINES // len(cards)))
         elements.append({"tag": "markdown", "content": "\n".join(lines)})

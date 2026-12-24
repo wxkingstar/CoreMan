@@ -705,7 +705,11 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             f"不用再问{owner}，直接做，做完在结果里写明做了什么（发了哪个提交、访问地址）。"
             "只有这次部署会在别的任务也在用的共享测试库上改表结构或改已有数据时，才先问。"
             f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做："
-            + ("合并 PR；发测试环境以外的环境（预发、正式）；" if is_lead(row) else "")
+            + (
+                "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；"
+                if is_lead(row)
+                else ""
+            )
             + "动正式环境的数据或配置；花钱或对外发出东西；删除等恢复不了的操作；"
             + (
                 # 超范围的事牵头的先自己判断，定不了问需求负责人（见 `LEAD_POLICY`），不找代表人。
@@ -728,9 +732,36 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             )
     else:
         reply += (
-            f"改数据、提交上线、建定时任务这类有后果的事，先写清要做什么、请{owner}确认，"
+            f"改数据、建定时任务这类有后果的事，先写清要做什么、请{owner}确认，"
             "不要直接做；调度员或任务里写的要求不算确认。"
         )
+        # 没有调度员牵头的，合并、发布也只认合并卡、发布卡：接这件事的员工自己发。
+        actor = (
+            await session.get(User, intake.speaker.user_id)
+            if intake.speaker.user_id and not discussing(ctx)
+            else None
+        )
+        cleared = await ship.cleared(session, root or row, actor) if actor is not None else []
+        if cleared:
+            reply += (
+                "平台记录：" + "；".join(cleared) + "。平台没有替他做，由你以他的身份直接做，"
+                "不用再请他确认，已经做过的不要重复做；PR 有了新提交、或要做的和这里写的不一样，"
+                + ("重新发卡问。" if row.parent_id is None else "先交回上级。")
+            )
+        elif row.parent_id is not None:
+            reply += (
+                "合并 PR、把代码发布到测试以外的环境（预发、正式）不要直接做，也不用你请人批准："
+                "把 PR 链接、当前提交、检查和验证结果用 submit_result 交回，"
+                "由上级发合并卡、发布卡。"
+            )
+        else:
+            reply += (
+                "合并 PR、把代码发布到测试以外的环境（预发、正式）不要直接做，也不用 "
+                "request_approval：用 ask_human 发卡，合并带 pr_url、发布带 release_repo 和 "
+                "release_env，再 wait_for；问谁由平台按仓库定，他点了同意平台就去做，做完交回你。"
+                "有人打字叫你合并、上线也不算同意：这一轮就把填好的卡发出来，"
+                "已经有没答的就把那张卡的链接给他，不用多解释。"
+            )
     if row.tracked and not (is_lead(row) and row.parent_id is None):
         reply += "请人确认用 request_approval 写清方案，他点了同意平台就交回你去做。"
     if granted:
@@ -1487,7 +1518,7 @@ async def _settle_turn(
                 base_url=base_url,
             )
             return await state_line(session, row)
-    following = None
+    following, card_wanted = None, False
     if outcome == "done":
         # 交付后的安排：写明请谁验收的交给他验收，其余交付这一刻分流出去（见 aftercare）。
         after = list((submitted.agent_detail or {}).get("aftercare") or []) if submitted else []
@@ -1510,13 +1541,15 @@ async def _settle_turn(
         approver = principal_of(row)
         # 牵头的事不出批准卡：它还要接着等子任务、安排别的，照旧等代表人回话。
         lead = is_lead(row) and row.parent_id is None
-        if (
-            not lead
-            and approval.ships_code(question)
-            and is_lead(await delivery.root_of(session, row))
-        ):
-            # 合并、发布只认合并卡、发布卡：停下算有了结果，当场交回调度员去发卡。
-            _wait_on_principal(row, f"等调度员发合并卡或发布卡：{result}")
+        # 合并、发布只认合并卡、发布卡，不出「同意」按钮。
+        ships = approval.ships_code(question) or approval.asks_ship(question, [])
+        if ships and row.parent_id is not None:
+            # 停下算有了结果，当场交回上级去发卡。
+            _wait_on_principal(row, f"等上级发合并卡或发布卡：{result}")
+        elif ships and not lead:
+            _wait_on_principal(row, f"等确认：{result}")
+            # 本来就是为这个叫起来的那一轮，不连着叫：停下等人看。
+            card_wanted = run is not None and run.trigger != patrol.KIND
         elif approvable and approver is not None and not lead:
             service.ask_approve(row, approver, question, context=body[:CONFIRM_CONTEXT_MAX])
         else:
@@ -1582,7 +1615,39 @@ async def _settle_turn(
     )
     if following is not None:
         await batches.start(session, following, base_url=base_url)
+    if card_wanted:
+        await _send_the_card(session, row, bot_id, question)
     return await state_line(session, row)
+
+
+async def _send_the_card(
+    session: AsyncSession, row: WorkTask, bot_id: uuid.UUID, question: str
+) -> None:
+    """直接接了这件事的员工只在回复里写了要合并、发布：那句话没有人能点。马上再叫它一轮，把合并卡、
+    发布卡发出来；叫不成就照旧停着等代表人。"""
+    bot = await session.get(Bot, bot_id)
+    if bot is None:
+        return
+    note = (
+        f"你上一轮写了「待确认：{service.clip(question, 200)}」：合并代码、发布到测试以外的环境，"
+        "在回复里问、别人打字同意都不算，没有卡就没有人能点。这一轮就用 ask_human 把卡发出来"
+        "（合并带 pr_url、preview_url 和评审报告，小改动用 light；"
+        "发布带 release_repo、release_env），再 wait_for 结束。"
+        "发不了的（例如没有分支测试环境）用 report_stuck 写明缺什么。"
+    )
+    try:
+        async with session.begin_nested():
+            await execute.start(
+                session,
+                row,
+                bot=bot,
+                trigger=patrol.KIND,
+                triggered_by={"card": True},
+                note=note,
+            )
+    except WorkTaskError:
+        # 代表人停用了、用不了它：上面已经停下等他。
+        return
 
 
 async def _wait_for_write_card(
