@@ -142,6 +142,31 @@ async def test_only_checks_that_broke_after_the_approval_stop_the_merge():
     assert isinstance(await steps.merge(5), Done)
 
 
+async def test_look_before_another_system_merges():
+    """经 MCP 系统合并前看一眼：有冲突的不合，检查没跑完的等；按读的人算的「不让合并」不算数。"""
+    steps = Steps(GitHub(reader="platform"), reader="reader")
+    github, memo = steps.github, steps.memo
+
+    async def look(seconds: float = 0) -> Any:
+        steps.at += timedelta(seconds=seconds)
+        return await ship_steps.look(steps.person, CARD, memo, steps.at)
+
+    github.pr["mergeable_state"] = "blocked"
+    github.checks[HEAD] = [_check("lint", "failure")]
+    assert await look() == Done()  # 没过的检查由那边的工具拒绝
+    github.checks[HEAD].append(_check("verify", None))
+    waiting = Later(20, "等 PR 的检查跑完，过了就合并")
+    assert await look(89 * 60) == waiting
+    assert await look(60) == Done()  # 等了一个半小时还没跑完：交给那边的工具说
+    github.pr["head"] = {"sha": "b" * 40}
+    github.checks["b" * 40] = [_check("verify", None)]
+    assert await look() == waiting  # 新提交重新算
+    github.pr["mergeable"] = False
+    assert await look() == ship_steps.CONFLICT
+    github.pr["state"] = "closed"
+    assert await look() == Done()
+
+
 async def test_merge_method_follows_what_the_repo_allows():
     steps = Steps()
     steps.github.pr["base"]["repo"] = {"allow_merge_commit": False, "allow_squash_merge": True}
