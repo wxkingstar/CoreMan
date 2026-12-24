@@ -47,7 +47,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board
+from coreman.core.work_tasks import board, gate
 from coreman.core.work_tasks.service import (
     ask_to,
     can_manage,
@@ -139,18 +139,18 @@ def is_lead(row: WorkTask) -> bool:
 def speaks_directly(row: WorkTask, user_id: Any) -> bool:
     """代表人锁定的牵头任务群里，需求负责人说的话不走讨论汇总：以他自己的身份交给调度员。
 
-    需求是他提的、验收也归他，他的补充和验收反馈不用技术负责人再确认一遍；
-    范围变大时怎么办见 `LEAD_POLICY`。
+    需求是他提的、验收也归他，他的补充和验收反馈不用技术负责人再确认一遍；需求负责人可以登记
+    几位（见 `gate.requirement_owners`），每位都一样。范围变大时怎么办见 `LEAD_POLICY`。
     """
     if not user_id or not row.principal_pinned or not is_lead(row) or row.parent_id is not None:
         return False
-    return str(((row.owners or {}).get("requirement") or {}).get("id") or "") == str(user_id)
+    return str(user_id) in gate.requirement_owners(row)
 
 
 # 任务群里代表人锁定、有负责人之外的人说话时交给牵头调度员的那一轮（载荷 work_mode）。
 DISCUSSION = "discussion"
 DISCUSSION_NOTE = (
-    "这一轮是讨论汇总：群里有人（不只是两位负责人）讨论了这件事，上面是这一批的原话。"
+    "这一轮是讨论汇总：群里有人（不只是负责人）讨论了这件事，上面是这一批的原话。"
     "这一轮不以任何人的身份做事——业务系统、MCP、派活、改计划这些都用不了，只能：\n"
     "- 只是问进度或现状、闲聊、澄清已知的信息，或只是要个链接、要份现成的结果，不改变要做的东西："
     "直接回答，不出卡；手上没有的，说一句等技术负责人或需求负责人发话；\n"
@@ -287,6 +287,11 @@ LEAD_POLICY = (
     "还在原来目标范围里的修改、只读的核对、准备验收用的链接和数据，直接派下去；明显超出原目标（新功能、另一个页面或系统）、要动线上数据或表结构、"
     "或会明显推迟交付时，要不要一起做，能判断的你自己定、放进 settled 发给他看，"
     "定不了的问需求负责人，问题里写清多出来的是什么。\n"
+    "- 需求负责人可以有几位，平台登记了的每一位说的话都这样直接交给你；几位说法不一致、"
+    "同一件事要不要做意见相反时，问排在第一的那位。需求方里还有人能定的——需求负责人说过由他定的、"
+    "群公告写了是需求负责人的，或一直在替这件事提要求、报问题、验收的——用 update_task 的 "
+    "requirement_owner_ids 登记上，他的话才不用再走一遍确认。是你自己看出来、不是负责人说的，"
+    "登记后放进 settled 让第一位需求负责人看到；只来报过一次问题、问过进度的不登记。\n"
     "\n"
     "## 少问、问对人、一次问全\n"
     "每多问一次就有一个人被打断、这件事多等一轮。\n"

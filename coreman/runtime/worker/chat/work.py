@@ -53,6 +53,7 @@ from coreman.core.work_tasks import (
     execute,
     feishu_access,
     flow,
+    group_create,
     group_manage,
     merge_review,
     patrol,
@@ -512,6 +513,9 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                 if board
                 else "群公告还是空的：先用 set_announcement 写好。"
             )
+        if row.owners:
+            # 谁的话直接交给它、验收谁答算数，按平台登记的算：群公告写了、没登记的要补登记。
+            lines.append("平台登记的负责人：" + "；".join(group_create.role_lines(row.owners)))
     elif row.dispatcher_bot_id and row.source == "dispatch":
         dispatcher = await session.get(Bot, row.dispatcher_bot_id)
         who = dispatcher.name if dispatcher else ""

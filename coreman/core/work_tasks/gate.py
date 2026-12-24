@@ -23,6 +23,9 @@ _REPO = re.compile(r"^(?:https://github\.com/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:
 REPO_NAME = re.compile(r"^[\w.-]+/[\w.-]+$")
 # 没登记的仓库用这一条的放行人。
 DEFAULT = "*"
+# `WorkTask.owners` 里主需求负责人（requirement）之外的几位，写成列表；连主的最多几位。
+MORE_OWNERS = "requirement_more"
+OWNERS_MAX = 5
 
 
 def normalize(raw: str) -> str:
@@ -43,19 +46,25 @@ async def lookup(session: AsyncSession, raw: str) -> RepoGate | None:
     return await session.get(RepoGate, repo) or await session.get(RepoGate, DEFAULT)
 
 
-def _owner(root: WorkTask | None, role: str) -> str:
-    return str((((root.owners if root else None) or {}).get(role) or {}).get("id") or "")
+def requirement_owners(root: WorkTask | None) -> list[str]:
+    """需求负责人，主的在前：几位都能直接交代调度员、拍板合并之前的事、验收；没写问谁时问主的。"""
+    owners = (root.owners if root else None) or {}
+    found = [owners.get("requirement") or {}, *(owners.get(MORE_OWNERS) or [])]
+    return list(dict.fromkeys(str(one["id"]) for one in found if one.get("id")))
 
 
-def _preferred(root: WorkTask | None, kind: str) -> str:
-    """这件事里优先问的人：外部仓库是技术负责人，内部系统是驱动这件事的人。"""
+def _tech_owner(root: WorkTask | None) -> str:
+    return str((((root.owners if root else None) or {}).get("tech") or {}).get("id") or "")
+
+
+def _preferred(root: WorkTask | None, kind: str) -> list[str]:
+    """这件事里优先问的人，按先后：外部仓库是技术负责人，内部系统是驱动这件事的人。"""
     if kind == "external":
-        return _owner(root, "tech")
-    owner = _owner(root, "requirement")
-    if owner or root is None or root.owners:
-        return owner
+        return [_tech_owner(root)]
+    if root is None or root.owners:
+        return requirement_owners(root)
     # 群里调度出来的事没有负责人：发起人就是驱动的人。
-    return str(root.requester_user_id or "")
+    return [str(root.requester_user_id or "")]
 
 
 async def resolve(
@@ -74,8 +83,8 @@ async def resolve(
     active = [uid for uid in ids if uid in users]
     if not active:
         return None
-    preferred = _preferred(root, gate.kind)
-    first = next((uid for uid in active if str(uid) == preferred), active[0])
+    listed = {str(uid): uid for uid in active}
+    first = next((listed[uid] for uid in _preferred(root, gate.kind) if uid in listed), active[0])
     return users[first], {
         "repo": gate.repo,
         **({"default": True} if gate.repo == DEFAULT else {}),
@@ -145,10 +154,8 @@ def may_approve(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:
 
 
 def deciders(root: WorkTask | None) -> list[str]:
-    """合并之前能拍板的人：需求负责人和技术负责人，谁答都算数。"""
-    return [
-        uid for uid in dict.fromkeys((_owner(root, "requirement"), _owner(root, "tech"))) if uid
-    ]
+    """合并之前能拍板的人：需求负责人（可能几位）和技术负责人，谁答都算数。"""
+    return [uid for uid in dict.fromkeys([*requirement_owners(root), _tech_owner(root)]) if uid]
 
 
 def may_decide(ask: dict[str, Any] | None, user_id: uuid.UUID | str) -> bool:

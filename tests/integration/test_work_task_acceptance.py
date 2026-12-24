@@ -205,6 +205,25 @@ async def test_whoever_reported_it_can_accept(dev: Dev):
     assert refused["error"] and "验收卡" in refused["message"]
 
 
+async def test_any_registered_requirement_owner_can_accept(dev: Dev):
+    """需求负责人登记了几位：没写问谁时问主的，另一位点通过也算；口头说通过的照样记得上。"""
+    carol = await _person(dev.db, "carol")
+    await dev.db.commit()
+    names = [str(dev.alice.id), str(carol.id)]
+    assert (await dev.use("update_task", {"detail": "x", "requirement_owner_ids": names}))["ok"]
+    question = await dev.ask()
+    assert question.assignee_user_id == dev.alice.id
+    await dev.click(question, carol)
+    assert dev.accepted()[-1]["approver_id"] == str(carol.id)
+    assert (await dev.merge()).get("code")
+
+    # 没有请她验过的 PR：她是负责人，直接按她说的记。
+    await dev.opened(WEB)
+    noted = {"stage": "accepted", "url": WEB, "approver_id": str(carol.id)}
+    assert (await dev.use("record_stage", noted))["ok"]
+    assert (await dev.merge(WEB)).get("code")
+
+
 async def test_what_is_wrong_goes_back_without_being_recorded(dev: Dev):
     question = await dev.ask()
     before_ask = question.ask

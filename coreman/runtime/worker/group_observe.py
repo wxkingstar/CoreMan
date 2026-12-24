@@ -528,7 +528,7 @@ class GroupObserveHandler:
             else None
         )
         note = "\n".join(f"{line.sender}：{line.text}" for line in heard)
-        # 代表人锁定（开发类任务群固定技术负责人）时，这一批里只要有两位负责人之外的人说话，
+        # 代表人锁定（开发类任务群固定技术负责人）时，这一批里只要有负责人之外的人说话，
         # 就是一轮讨论汇总：不以谁的身份做事，要动手的请技术负责人确认
         # （见 dispatch.DISCUSSION_NOTE）。需求负责人的话直接交给调度员
         # （见 dispatch.speaks_directly）。

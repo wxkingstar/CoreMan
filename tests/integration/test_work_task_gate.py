@@ -93,6 +93,21 @@ async def test_internal_repo_asks_the_requirement_owner(
     assert question.ask["to_user_id"] == str(people["alice"].id)
 
 
+async def test_internal_repo_asks_whichever_requirement_owner_is_listed(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人登记了几位：主的不在放行名单里，就问在名单里的那位，不问排在前面的别人。"""
+    lead, turn, row, gateway, people = await _gated(
+        db_session, monkeypatch, "internal", ["bob", "carol"]
+    )
+    carol = {"id": str(people["carol"].id), "name": "carol"}
+    row.owners = {**row.owners, gate.MORE_OWNERS: [carol]}
+    await db_session.commit()
+    assert gate.requirement_owners(row) == [str(people["alice"].id), carol["id"]]
+    question = await _ask(db_session, row, lead, turn, people["bob"], MERGE_CARD)
+    assert question.ask["to_user_id"] == carol["id"]
+
+
 async def test_internal_repo_asks_the_first_listed_when_the_driver_is_not_listed(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):

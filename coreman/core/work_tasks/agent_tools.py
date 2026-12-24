@@ -393,6 +393,9 @@ DESCRIPTIONS = {
         "显示在群里清单的最后；每次给出的是完整的剩余步骤，会替换上一次的。"
         "tech_owner_id 可选（牵头任务群时）：核实技术负责人确实换了人（例如有人指出群公告写错）"
         "时填新的同事 id，并重写群公告；开发类任务之后以他的身份做。"
+        "requirement_owner_ids 可选（牵头任务群时）：需求负责人不止一位、或换了人时，"
+        f"填完整名单的同事 id（最多 {gate.OWNERS_MAX} 位，排第一的是主要的那位，没写问谁时问他），"
+        "并重写群公告；名单里每一位在群里说的话都直接交给你，验收和合并之前的事谁答都算数。"
         "notify_user_id 可选（牵头群里发起的事时）：有人在等这条进展（他点名要的报告、文件、"
         "答复出来了）时填他的同事 id，平台在群里新发一条 @ 他的消息，内容就是 human_text"
         "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
@@ -702,6 +705,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
             "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
+            "requirement_owner_ids": {
+                "type": "array",
+                "items": _STR,
+                "maxItems": gate.OWNERS_MAX,
+                "description": "需求负责人的完整名单（同事 id，主要的那位在前），可选",
+            },
             "notify_user_id": {
                 "type": "string",
                 "description": "要在群里 @ 到的同事 id（human_text 会作为一条新消息发给他），可选",
@@ -1645,6 +1654,29 @@ async def _notify_target(
     return person, pid
 
 
+async def _name_requirement_owners(session: AsyncSession, row: WorkTask, me: Bot, raw: Any) -> None:
+    """update_task 的 requirement_owner_ids：换成这份名单，第一位是主的。"""
+    if not is_lead(row) or row.parent_id is not None or row.owners is None:
+        raise Invalid("requirement_owner_ids 只有牵头任务群的调度员在顶层任务上能改")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= gate.OWNERS_MAX:
+        raise Invalid(
+            f"requirement_owner_ids 是需求负责人的完整名单：1～{gate.OWNERS_MAX} 位同事的 id，"
+            "主要的那位在前"
+        )
+    found = [await _person(session, one, "requirement_owner_ids 里的同事") for one in raw]
+    first, *more = [{"id": str(p.id), "name": name_of(p)} for p in dict.fromkeys(found)]
+    kept = {key: one for key, one in row.owners.items() if key != gate.MORE_OWNERS}
+    row.owners = {**kept, "requirement": first, **({gate.MORE_OWNERS: more} if more else {})}
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text="需求负责人改为" + "、".join(one["name"] for one in [first, *more]),
+    )
+
+
 async def update_task(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1710,12 +1742,15 @@ async def update_task(
             actor_id=str(me.id),
             human_text=f"技术负责人改为{name_of(person)}",
         )
-    if (kind is not None or owner is not None) and row.owners:
+    named = args.get("requirement_owner_ids")
+    if named is not None:
+        await _name_requirement_owners(session, row, me, named)
+    if (kind is not None or owner is not None or named is not None) and row.owners:
         # 开发类任务群固定以技术负责人的身份做；改成操作类就不再锁定。
         if not task_service.pin_tech_owner(row):
             row.principal_pinned = False
-        # 还开着的子任务和问题跟着换：它们建时抄的是当时的代表人，不跟着换就还以旧人的身份做、
-        # 还让旧人能代答。
+        # 还开着的子任务和问题跟着换：它们建时抄的是当时的代表人和负责人，不跟着换就还以旧人的
+        # 身份做、还让旧人能代答，新登记的人点卡片也不算数。
         for child in await session.scalars(
             select(WorkTask).where(
                 WorkTask.root_id == row.id,
@@ -1726,6 +1761,8 @@ async def update_task(
             child.principal_pinned = row.principal_pinned
             if row.principal_pinned:
                 child.principal_user_id = row.principal_user_id
+            if (child.ask or {}).get("deciders"):
+                child.ask = {**(child.ask or {}), "deciders": gate.deciders(row)}
     if args.get("due_at") is not None:
         if not is_lead(row) or row.parent_id is not None:
             raise Invalid("due_at 只有牵头的调度员在顶层任务上能定")
@@ -2441,8 +2478,9 @@ async def propose_plan(
 ) -> dict[str, Any]:
     """讨论有了要做的事：请人确认。已有没确认的就原地换成最新结论（旧卡作废）。
 
-    确认人：写了 reporter（这批讨论里报这个问题的人）就问他；没写时是需求负责人，
-    没有或已停用时是技术负责人。readonly（只读排查）不出卡，以报告人的身份直接交回调度员。
+    确认人：写了 reporter（这批讨论里报这个问题的人）就问他；没写时是需求负责人（几位时按登记的
+    先后找第一位在职的），没有或已停用时是技术负责人。readonly（只读排查）不出卡，以报告人的身份
+    直接交回调度员。
     """
     if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
         raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
@@ -2453,13 +2491,12 @@ async def propose_plan(
         if reporter is None:
             raise Invalid("只读排查要写 reporter（报这个问题的人），结论回群时 @ 他")
         return await _readonly(session, row, me, reporter, summary, plan, chat_task_id)
-    tech = reporter
+    listed = [uuid.UUID(uid) for uid in gate.requirement_owners(row)] if reporter is None else []
+    if row.principal_user_id:
+        listed.append(row.principal_user_id)
+    asked = [reporter, *[await session.get(User, uid) for uid in listed]]
+    tech = next((one for one in asked if one is not None and one.status == "active"), None)
     if tech is None:
-        owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
-        tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
-    if tech is None or tech.status != "active":
-        tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
-    if tech is None or tech.status != "active":
         raise WorkTaskError(409, "需求负责人和技术负责人都不存在或已停用：先在群里核实负责人")
     context = f"讨论结论：{summary}\n打算怎么做：{plan}"
     # 同一个人的确认事项原地更新；不同的人报的问题各问各的，不互相顶掉。

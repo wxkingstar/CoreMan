@@ -104,7 +104,7 @@ def _owner(root: WorkTask, role: str) -> str:
 
 
 def acceptor(root: WorkTask) -> str:
-    """没写问谁时请谁验收：需求负责人，没有就技术负责人；都没有返回空。"""
+    """没写问谁时请谁验收：（主要的那位）需求负责人，没有就技术负责人；都没有返回空。"""
     return _owner(root, "requirement") or _owner(root, "tech")
 
 
@@ -180,7 +180,7 @@ def acceptance_gap(
     """
     if root.goal_kind != "development" or light:
         return ""
-    if _owner(root, "requirement") == str(person_id):
+    if str(person_id) in gate.requirement_owners(root):
         return ""
     return _missing(root, pr_url, head)
 
@@ -388,8 +388,8 @@ async def _accepting(
                 "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
             )
         cards = await _answered_cards(session, root, who.id)
-        need, tech = _owner(root, "requirement"), _owner(root, "tech")
-        named = not need or str(who.id) in (need, tech)
+        need = gate.requirement_owners(root)
+        named = not need or str(who.id) in (*need, _owner(root, "tech"))
         if not named and not cards:
             raise WorkTaskError(
                 422,
@@ -468,7 +468,7 @@ async def record(
         if (
             not light
             and missing
-            and _owner(root, "requirement") != str(args.get("approver_id") or "")
+            and str(args.get("approver_id") or "") not in gate.requirement_owners(root)
         ):
             raise WorkTaskError(422, missing)
         if seen.get("preview_url"):
