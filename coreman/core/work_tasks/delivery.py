@@ -201,12 +201,13 @@ LIGHT_NOTE = "轻量通道：技术负责人看过 diff 同意，代替需求方
 
 def _accepted_at(pr_url: str, head: str) -> dict[str, Any]:
     """平台记的一条验收：只管这一个 PR 的这个提交。"""
-    return {"stage": "accepted", "at": now().isoformat(), "by": "平台", **bound(pr_url, head)}
+    return {"stage": "accepted", "at": now().isoformat(), "by": "平台", **bound({pr_url: head})}
 
 
-def bound(pr_url: str, head: str) -> dict[str, Any]:
-    """验收绑定在哪个 PR 的哪个提交上；读不到提交时不绑定。"""
-    return {"head": head, "heads": {merge_review.pr_key(pr_url): head}} if head else {}
+def bound(seen: dict[str, str]) -> dict[str, Any]:
+    """验收绑定在哪些 PR 的哪个提交上（PR 链接 → 提交）；读不到提交的不绑定。"""
+    heads = {merge_review.pr_key(url): head for url, head in seen.items() if head}
+    return {"head": next(iter(heads.values())), "heads": heads} if heads else {}
 
 
 async def _heads(session: AsyncSession, root: WorkTask) -> dict[str, str]:

@@ -1,0 +1,282 @@
+"""合并卡、发布卡上放哪些仓库：读 `ask_human` 的参数，逐个核对能不能问、还用不用问。
+
+一件事改了几个仓库的，一张卡问完：第一个写在 pr_url / release_repo 这些参数里，其余每个在 `more`
+里写一项。他点一次同意，平台按这个顺序先把 PR 全部合并、再依次发布（见 `ship`）。
+已经合并、已经在线上的不用再问：平台记下阶段，只把还差的放到卡上，都不差就不发卡。
+不能问的抛 ValueError，原因写给员工看，几个仓库的一次列全。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import uuid
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from coreman.core.db.models import RepoGate, User, WorkTask
+from coreman.core.systems_catalog.service import Issuance
+from coreman.core.work_tasks import delivery, gate, live_check, merge_review, ship
+from coreman.core.work_tasks.merge_review import Links, PullRequest
+
+REPOS_MAX = 6
+# more 里没写的，用第一个仓库的。
+SHARED = ("preview_url", "report_url", "release_env")
+
+
+@dataclass(frozen=True)
+class RepoCard:
+    """要发的卡：问合并还是发布、每个仓库的内容和登记，以及没放到卡上的仓库和原因。"""
+
+    action: str
+    cards: list[dict[str, Any]]
+    gates: list[RepoGate | None]
+    left_out: list[str]
+
+    @property
+    def names(self) -> list[str]:
+        return [merge_review.repo_name(card) for card in self.cards]
+
+
+async def read(
+    session: AsyncSession, top: WorkTask | None, args: dict[str, Any]
+) -> RepoCard | dict[str, Any] | None:
+    """在问合并、发布时返回要发的卡；都不用问了返回给调度员的话（skipped）；问别的返回 None。"""
+    if str(args.get("release_repo") or "").strip():
+        return await _releases(session, top, _parse(args, "release_repo", ship.release_links))
+    if links := _parse(args, "pr_url", merge_review.links):
+        return await _merges(session, top, links)
+    return None
+
+
+def refuse(names: list[str], reasons: list[str]) -> None:
+    """有不能问的（原因不为空）就抛 ValueError；几个仓库的写明是哪些，原因一样的写在一起。"""
+    said: dict[str, list[str]] = {}
+    for name, why in zip(names, reasons, strict=True):
+        if why:
+            said.setdefault(why, []).append(name)
+    if said:
+        raise ValueError(
+            "\n".join(
+                f"{'、'.join(of)}：{why}" if len(names) > 1 else why for why, of in said.items()
+            )
+        )
+
+
+def _parse[T](
+    args: dict[str, Any], key: str, kind: Callable[[dict[str, Any]], T | None]
+) -> list[T]:
+    """每个仓库要问的，第一个在前；不是问合并、发布的返回空。`key`：每个仓库都要写的参数。"""
+    more = args.get("more") or []
+    if not isinstance(more, list) or not all(isinstance(one, dict) for one in more):
+        raise ValueError("more 是其余的仓库，每项是一个对象，写 pr_url 或 release_repo 这些参数")
+    if len(more) >= REPOS_MAX:
+        raise ValueError(f"一张卡最多放 {REPOS_MAX} 个仓库，多的另发一张")
+    if more and not all(one.get(key) for one in (args, *more)):
+        raise ValueError(
+            "一张卡上要么都问合并（每个仓库写 pr_url），要么都问发布（每个仓库写 release_repo）"
+        )
+    shared = {key: args[key] for key in SHARED if args.get(key)}
+    found: list[T] = []
+    reasons = []
+    for given in (args, *({**shared, **{k: v for k, v in one.items() if v}} for one in more)):
+        try:
+            ask = kind(given)
+        except ValueError as exc:
+            reasons.append(str(exc))
+            continue
+        reasons.append("")
+        if ask is not None:
+            found.append(ask)
+    refuse([f"第 {n} 个仓库" for n in range(1, len(reasons) + 1)], reasons)
+    return found
+
+
+async def _gates(session: AsyncSession, urls: list[str]) -> list[RepoGate | None]:
+    """每个仓库的登记：问谁、发布怎么发都按它来（见 gate、ship）。"""
+    if len({gate.normalize(url) for url in urls}) < len(urls):
+        raise ValueError("同一个仓库在一张卡上只能放一次")
+    return [await gate.lookup(session, url) for url in urls]
+
+
+def _doing(code: str) -> str:
+    return (
+        f"{code} 点过同意了，平台正在做这一步，做完会把结果交回你：不用再问，也不要派员工去做"
+        if code
+        else ""
+    )
+
+
+# ---- 问合并 --------------------------------------------------------------------------------
+
+
+async def _merges(
+    session: AsyncSession, top: WorkTask | None, asks: list[Links]
+) -> RepoCard | dict[str, Any]:
+    names = [merge_review.repo_name({"pr_url": ask.pr_url}) for ask in asks]
+    gates = await _gates(session, [ask.pr_url for ask in asks])
+    if len(asks) > 1 and any(ask.light for ask in asks):
+        raise ValueError("轻量通道一张卡只问一个 PR，不能和 more 一起用")
+    refuse(names, [_doing(await ship.busy(session, top, pr_url=ask.pr_url)) for ask in asks])
+    prs = await asyncio.gather(*(merge_review.read(ask.pr_url) for ask in asks))
+    merged = [pr if pr is not None and pr.merged else None for pr in prs]
+    for ask, pr in zip(asks, merged, strict=True):
+        if top is not None and pr is not None:
+            note = "发合并卡前平台核对：PR 已经合并"
+            live_check.note_merged(session, top, ask.pr_url, pr.merge_commit, note)
+    if all(merged):
+        which = "这个 PR 已经合并了" if len(asks) == 1 else "这几个 PR 都已经合并了"
+        return {
+            "skipped": "merged",
+            "next": f"{which}{_commits(merged)}，没有发合并卡，平台已记「已合并」。"
+            "要上线就用带 release_repo、release_env 的发布卡问（发卡前平台会核对线上是否已包含）；"
+            "不用上线的直接交付。",
+        }
+    got = await asyncio.gather(
+        *(_merge(top, *one) for one in zip(asks, gates, merged, strict=True)),
+        return_exceptions=True,
+    )
+    for one in got:
+        if isinstance(one, BaseException) and not isinstance(one, ValueError):
+            raise one
+    refuse(names, [str(one) if isinstance(one, ValueError) else "" for one in got])
+    on_card = [(one, found) for one, found in zip(got, gates, strict=True) if isinstance(one, dict)]
+    return RepoCard(
+        "merge",
+        [card for card, _ in on_card],
+        [found for _, found in on_card],
+        [f"{name}：{one}" for name, one in zip(names, got, strict=True) if isinstance(one, str)],
+    )
+
+
+def _commits(prs: list[PullRequest | None]) -> str:
+    commits = "、".join(pr.merge_commit[:7] for pr in prs if pr is not None and pr.merge_commit)
+    return f"（提交 {commits}）" if commits else ""
+
+
+async def _merge(
+    top: WorkTask | None, ask: Links, found: RepoGate | None, merged: PullRequest | None
+) -> dict[str, Any] | str:
+    """这个 PR 写进卡片的内容；已经合并、也不差发布的不放上去，返回原因。"""
+    if merged is None:
+        card = await merge_review.facts(ask)
+        ship.attach_release(card, found)
+        return card
+    card = merge_review.merged_facts(ask, merged)
+    ship.attach_release(card, found)
+    release, done = card.get("release"), f"PR 已经合并了{_commits([merged])}"
+    if release is None:
+        return f"{done}，没放到卡上：要上线另用发布卡问"
+    if await live_check.online(top, release) is None:
+        return card
+    return f"{done}，{release['env']} 环境也已经包含，没放到卡上" + (
+        f"：回归过了用 release_env={release['next_env']} 的发布卡问"
+        if release.get("next_env")
+        else ""
+    )
+
+
+async def check_acceptance(
+    session: AsyncSession, top: WorkTask, card: RepoCard, person: User
+) -> None:
+    """问合并前每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。"""
+    reasons = []
+    for merge in card.cards:
+        if merge.get("merged"):
+            reasons.append("")
+            continue
+        head, light = str(merge.get("head") or ""), bool(merge.get("light"))
+        changed = "" if light else await delivery.carry_acceptance(session, top, merge)
+        gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
+        reasons.append(gap + (f"（{changed}）" if gap and changed else ""))
+    refuse(card.names, reasons)
+
+
+# ---- 问发布 --------------------------------------------------------------------------------
+
+
+async def _releases(
+    session: AsyncSession, top: WorkTask | None, asks: list[dict[str, Any]]
+) -> RepoCard | dict[str, Any]:
+    names = [str(ask["repo"]) for ask in asks]
+    gates = await _gates(session, [str(ask["repo_url"]) for ask in asks])
+    reasons = []
+    for ask, found in zip(asks, gates, strict=True):
+        try:
+            ship.attach_step(ask, found, top)
+        except ValueError as exc:
+            reasons.append(str(exc))
+            continue
+        doing = await ship.busy(session, top, repo_url=str(ask["repo_url"]), env=str(ask["env"]))
+        reasons.append(_doing(doing))
+    refuse(names, reasons)
+    hits = await asyncio.gather(*(live_check.online(top, ask) for ask in asks))
+    seen = [(ask, hit) for ask, hit in zip(asks, hits, strict=True) if hit is not None]
+    lines: list[str] = []
+    live = False
+    if top is not None and seen:
+        lines, live = await live_check.note_online(session, top, seen)
+    if len(asks) > 1:
+        lines = [f"{ask['repo']}：{line}" for (ask, _), line in zip(seen, lines, strict=True)]
+    if len(seen) == len(asks):
+        return {"skipped": "released" if live else "deployed", "next": "\n".join(lines)}
+    on_card = [(ask, found) for ask, found, hit in zip(asks, gates, hits, strict=True) if not hit]
+    return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)
+
+
+# ---- 一起上线的改动 ------------------------------------------------------------------------
+
+
+async def list_changes(
+    session: AsyncSession,
+    card: RepoCard,
+    person: User,
+    bot_id: uuid.UUID | None,
+    issuance: Issuance | None,
+) -> str:
+    """在卡上列出这次会一起上线哪些别人的改动，他点同意前看得到；返回告诉调度员的一句。
+
+    发布卡每个仓库都列；合并卡只列合并完直接上线的（后面还有环境的，到发布卡上再列）。
+    """
+    merging = card.action == "merge"
+    going = [
+        (name, one, one["release"] if merging else one)
+        for name, one in zip(card.names, card.cards, strict=True)
+        if not merging or (one.get("release") or {}).get("last")
+    ]
+    if not going:
+        return ""
+    plans = await ship.release_plans(
+        session, [release for _, _, release in going], person, bot_id, issuance
+    )
+    notes = []
+    for (name, one, release), plan in zip(going, plans, strict=True):
+        if plan is None:
+            continue
+        release["plan"] = _besides(plan, str(one["pr_url"])) if merging else plan
+        notes.append((f"{name}：" if len(card.cards) > 1 else "") + _note(release["plan"], merging))
+    return "；".join(notes)
+
+
+def _besides(plan: dict[str, Any], pr_url: str) -> dict[str, Any]:
+    """去掉这张卡问的 PR 自己：已经合并、只差发布的会列在里面。"""
+    match = merge_review.PR_URL.match(pr_url)
+    prs = [pr for pr in plan.get("prs") or [] if match and str(pr["number"]) != match.group(3)]
+    mine = len(plan.get("prs") or []) - len(prs)
+    return {**plan, "prs": prs, "count": plan["count"] - mine} if mine else plan
+
+
+def _note(plan: dict[str, Any], merging: bool) -> str:
+    if plan.get("error"):
+        return f"平台没查到这次一起上线的 PR（{plan['error']}），卡上写了列不出来"
+    if plan.get("unknown"):
+        return f"拿不到线上当前版本（{plan['unknown']}），卡上写了列不出来"
+    besides = "除这次的改动外" if merging else "这次"
+    note = f"卡上已列出{besides}一起上线的 {plan.get('count', 0)} 个 PR"
+    if plan.get("rolled_back_count"):
+        note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
+    if gone := plan.get("rolled_back_commits"):
+        note += f"；会撤下线上已有的 {gone} 个提交（查不到对应的 PR），卡上已标明"
+    return note

@@ -35,7 +35,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, progress
+from coreman.core.work_tasks import approval, merge_review, progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
     NEEDS_ASSIGNEE,
@@ -391,6 +391,8 @@ def _ship_note(line: str) -> dict[str, Any]:
 
 def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
     """合并卡上要人先看的：PR（平台读到的标题和提交）、这个分支的测试环境和评审报告。"""
+    if merge.get("more"):
+        return _merges_elements(merge_review.each(merge))
     title = merge.get("title") or "PR"
     head = str(merge.get("head") or "")[:7]
     line = f"**合并前请先看**：[{title}]({merge['pr_url']})" + (f"　提交 `{head}`" if head else "")
@@ -416,10 +418,81 @@ def merge_elements(merge: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _then_release(merge: dict[str, Any]) -> list[dict[str, Any]]:
     if into := merge.get("into"):
-        text = f"<font color='grey'>合进 `{into}`，不是主干：合并后不会上线</font>"
-        return [{"tag": "markdown", "content": text}]
+        return [{"tag": "markdown", "content": _not_main(into)}]
     release = merge.get("release")
-    return [_ship_note(f"合并，构建好就发布到 `{release['env']}`")] if release else []
+    if not release:
+        return []
+    elements = [_ship_note(f"合并，构建好就发布到 `{release['env']}`")]
+    if release.get("plan"):
+        elements.append({"tag": "markdown", "content": plan_text(release["plan"], besides=True)})
+    return elements
+
+
+def _not_main(into: str) -> str:
+    return f"<font color='grey'>合进 `{into}`，不是主干：合并后不会上线</font>"
+
+
+def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """一张卡上问几个仓库的合并：按要做的顺序一个仓库一段；预览、报告都一样的只放一个按钮。"""
+    links = {"preview_url": "分支测试环境", "report_url": "评审报告"}
+    shared = {key: url for key in links if (url := _same(cards, key))}
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": f"**合并前请先看**：{len(cards)} 个仓库，按这个顺序"}
+    ]
+    for n, card in enumerate(cards, start=1):
+        title, head = _plain(str(card.get("title") or "PR")), str(card.get("head") or "")[:7]
+        lines = [
+            f"**{n}. {merge_review.repo_name(card)}**　[{title}]({card['pr_url']})"
+            + (f"　提交 `{head}`" if head else "")
+        ]
+        mine = [
+            f"[{links[key]}]({card[key]})" for key in links if card.get(key) and key not in shared
+        ]
+        if mine:
+            lines.append("　".join(mine))
+        if card.get("merged"):
+            lines.append("<font color='grey'>已经合并，只差发布</font>")
+        if card.get("report_note"):
+            lines.append(f"<font color='grey'>{card['report_note']}</font>")
+        if card.get("into"):
+            lines.append(_not_main(card["into"]))
+        if plan := (card.get("release") or {}).get("plan"):
+            lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // len(cards)))
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
+    buttons = [
+        _open_button(f"{word}{links[key]}", shared[key], key == "preview_url")
+        for key, word in (("preview_url", "打开"), ("report_url", "看"))
+        if key in shared
+    ]
+    if buttons:
+        elements.append(_side_by_side(buttons, narrow="stretch"))
+    return [*elements, _ship_note(_in_order(cards))]
+
+
+def _same(cards: list[dict[str, Any]], key: str) -> str:
+    """几个仓库的这个链接都是同一个时返回它。"""
+    urls = {str(card.get(key) or "") for card in cards}
+    return urls.pop() if len(urls) == 1 else ""
+
+
+def _in_order(cards: list[dict[str, Any]]) -> str:
+    """几个仓库点了同意之后怎么做。"""
+    targets: dict[str, list[str]] = {}
+    for card in cards:
+        env = str((card.get("release") or {}).get("env") or "")
+        targets.setdefault(env, []).append(merge_review.repo_name(card))
+    only = targets.pop("", [])
+    line = "按这个顺序合并（等每个都能合并了才开始）"
+    if not targets:
+        return line
+    where = (
+        f"到 `{next(iter(targets))}`"
+        if len(targets) == 1 and not only
+        else "：" + "，".join(f"{'、'.join(names)} 到 `{env}`" for env, names in targets.items())
+    )
+    return f"{line}，都合并、构建好后依次发布{where}" + (
+        f"；{'、'.join(only)} 只合并" if only else ""
+    )
 
 
 def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
@@ -445,11 +518,9 @@ def _light_elements(merge: dict[str, Any], line: str) -> list[dict[str, Any]]:
 
 def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     """发布卡上要人先看的：发哪个仓库、发到哪个环境（哪个版本），和测试报告。"""
-    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
-    line = (
-        f"**发布**：[{release['owner']}/{release['repo']}]({release['repo_url']})"
-        f" → `{release['env']}`{tag}"
-    )
+    if release.get("more"):
+        return _releases_elements(merge_review.each(release))
+    line = f"**发布**：{_target(release)}"
     elements: list[dict[str, Any]] = [{"tag": "markdown", "content": line}]
     if release.get("plan"):
         elements.append({"tag": "markdown", "content": plan_text(release["plan"])})
@@ -460,12 +531,42 @@ def release_elements(release: dict[str, Any]) -> list[dict[str, Any]]:
     return elements
 
 
+def _target(release: dict[str, Any]) -> str:
+    tag = f"，版本 `{release['tag']}`" if release.get("tag") else ""
+    name = f"{release['owner']}/{release['repo']}"
+    return f"[{name}]({release['repo_url']}) → `{release['env']}`{tag}"
+
+
+def _releases_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """一张卡上问几个仓库的发布：按要做的顺序一个仓库一段。"""
+    report = _same(cards, "report_url")
+    elements: list[dict[str, Any]] = [
+        {"tag": "markdown", "content": f"**发布**：{len(cards)} 个仓库，按这个顺序"}
+    ]
+    for n, card in enumerate(cards, start=1):
+        lines = [f"**{n}.** {_target(card)}"]
+        if card.get("report_url") and not report:
+            lines.append(f"[测试报告]({card['report_url']})")
+        if card.get("plan"):
+            lines.append(plan_text(card["plan"], shown=PLAN_LINES // len(cards)))
+        elements.append({"tag": "markdown", "content": "\n".join(lines)})
+    if report:
+        elements.append(_side_by_side([_open_button("看测试报告", report, False)]))
+    if all(card.get("workflow") for card in cards):
+        elements.append(_ship_note("依次发布，跟到都发布完成"))
+    return elements
+
+
 # 别人写的文字放进 markdown：去掉会被当成链接、加粗、标签的记号。
 _MARKUP = str.maketrans({"[": "【", "]": "】", "<": "‹", ">": "›", "*": "＊", "`": "ˋ", "_": "＿"})
 
 
 def _plain(text: str) -> str:
     return " ".join(text.split()).translate(_MARKUP)
+
+
+# 一张卡上最多列这么多行一起上线的改动，几个仓库的平分。
+PLAN_LINES = 30
 
 
 def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
@@ -481,8 +582,9 @@ def _pr_lines(prs: list[dict[str, Any]], total: int) -> list[str]:
     return lines
 
 
-def plan_text(plan: dict[str, Any]) -> str:
-    """发布卡上「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。"""
+def plan_text(plan: dict[str, Any], *, besides: bool = False, shown: int = PLAN_LINES) -> str:
+    """「这次会一起上线哪些 PR」：平台发卡前查的，人点同意前就看得到带上了什么。`besides`：在合并
+    卡上，除了要合并的还有哪些；`shown`：最多列几个。"""
     if plan.get("error"):
         return f"<font color='grey'>没查到这次会一起上线哪些 PR：{_plain(plan['error'])}</font>"
     if plan.get("unknown"):
@@ -490,19 +592,33 @@ def plan_text(plan: dict[str, Any]) -> str:
     span = ""
     if plan.get("online") and plan.get("target"):
         span = f"（线上 `{plan['online']}` → `{plan['target']}`）"
-    lines: list[str] = []
+    count, others = int(plan.get("count") or 0), int(plan.get("others_count") or 0)
+    back = int(plan.get("rolled_back_count") or 0)
     gone = plan.get("rolled_back_commits")
+    lines: list[str] = []
     if gone:
         lines.append(f"**注意：会撤下线上已有的 {gone} 个提交**{span}，查不到对应的 PR")
-    if plan.get("rolled_back_count"):
-        lines.append(f"**注意：这是回滚**{span}，会撤下 {plan['rolled_back_count']} 个 PR：")
-        lines += _pr_lines(plan.get("rolled_back") or [], int(plan["rolled_back_count"]))
-    elif plan.get("same") or not plan.get("count"):
-        if not gone:
-            lines.append(f"**一起上线的 PR**：没有，要发的版本和线上一样{span}")
-    else:
-        lines.append(f"**这次会一起上线 {plan['count']} 个 PR**{'' if gone else span}：")
-        lines += _pr_lines(plan.get("prs") or [], int(plan["count"]))
+    if back:
+        what = "线上有的、要发的版本里没有" if count or others else "这是回滚"
+        lines.append(f"**注意：{what}**{span}，会撤下 {back} 个 PR：")
+        lines += _pr_lines((plan.get("rolled_back") or [])[:shown], back)
+    if count:
+        what = "除了这次的改动，还会" if besides else "这次会"
+        lines.append(f"**{what}一起上线 {count} 个 PR**{'' if back or gone else span}：")
+        lines += _pr_lines((plan.get("prs") or [])[:shown], count)
+    elif not back and not others and not gone:
+        lines.append(
+            "除了这次的改动，没有别的一起上线"
+            if besides
+            else f"**一起上线的 PR**：没有，要发的版本和线上一样{span}"
+        )
+    if others:
+        commits = "、".join(f"`{sha}`" for sha in (plan.get("others") or [])[:5])
+        lines.append(
+            f"另有 {others} 个提交看不出是哪个 PR 的：{commits}{' 等' if others > 5 else ''}"
+        )
+    if plan.get("incomplete"):
+        lines.append("<font color='grey'>改动太多，没有列全</font>")
     if plan.get("unrecorded"):
         lines.append("<font color='grey'>线上之后还有没留发布记录的运行，实际线上可能更新</font>")
     return "\n".join(lines)

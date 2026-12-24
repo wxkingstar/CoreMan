@@ -84,6 +84,56 @@ async def resolve(
     }
 
 
+Asked = tuple[User, dict[str, Any]]
+
+
+def _for_all(found: list[Asked]) -> tuple[User, list[str]] | None:
+    """几个仓库各自该问的人里，每个仓库都能放行的第一位，和每个仓库都能放行的全部人；没有返回
+    None。"""
+    lists = [info["approvers"] for _, info in found]
+    both = [uid for uid in lists[0] if all(uid in other for other in lists[1:])]
+    user = next((user for user, _ in found if str(user.id) in both), None)
+    return (user, both) if user is not None else None
+
+
+async def together(
+    session: AsyncSession, root: WorkTask | None, gates: list[RepoGate | None], names: list[str]
+) -> Asked | None:
+    """一张卡上的几个仓库问谁：先按各自的登记定该问的人，取每个仓库都能放行的第一位。都没登记
+    返回 None（问谁由调度员填）。没有这样的人，或有的登记了、有的没登记，抛 ValueError 写明分成
+    哪几张卡：不为了凑成一张卡，从名单里另找一个本来不该问的人。"""
+    from coreman.core.work_tasks.service import name_of
+
+    found = [await resolve(session, root, gate) if gate is not None else None for gate in gates]
+    if not any(found):
+        return None
+    groups: list[tuple[list[str], list[Asked]]] = []
+    alone: list[str] = []
+    for name, asked in zip(names, found, strict=True):
+        if asked is None:
+            alone.append(name)
+            continue
+        fits = next((group for group in groups if _for_all([*group[1], asked])), None)
+        if fits is None:
+            groups.append(([name], [asked]))
+        else:
+            fits[0].append(name)
+            fits[1].append(asked)
+    picked = [(of, asks, who) for of, asks in groups if (who := _for_all(asks))]
+    if len(picked) == 1 and not alone:
+        _, asks, (user, both) = picked[0]
+        if len(asks) == 1:
+            return asks[0]
+        return user, {"repos": names, "approvers": both}
+    cards = [f"{'、'.join(of)} 一张（问{name_of(who[0])}）" for of, _, who in picked]
+    if alone:
+        cards.append(f"{'、'.join(alone)} 一张（没登记放行人，to_user_id 填要问的人）")
+    raise ValueError(
+        f"这几个仓库的放行人不一样，不能放在一张卡里，分开问：{'；'.join(cards)}。"
+        "有先后的，被依赖的先问"
+    )
+
+
 def approvers(ask: dict[str, Any] | None) -> list[str]:
     """这张卡按仓库登记能点同意的人；不是按登记问的卡返回空。"""
     found = ((ask or {}).get("gate") or {}).get("approvers") or []

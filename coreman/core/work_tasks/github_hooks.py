@@ -8,7 +8,8 @@
 - PR 合并、关掉（pull_request closed）：当场记阶段（与 pr_watch 同一套逻辑，轮询只作兜底），
   叫牵头的 AI 员工；有新提交（synchronize）记下当前提交。
 - 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工。
-- 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意。
+- 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意；
+  一张卡问几个仓库的不算，要在卡上点。
 - 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
 
 认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
@@ -25,7 +26,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 import httpx
-from sqlalchemy import Text, cast, delete, func, select
+from sqlalchemy import Text, cast, delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
@@ -298,17 +299,26 @@ async def _linked_roots(session: AsyncSession, repo: str, number: int) -> list[W
     return list(found.values())
 
 
-async def _repo_roots(session: AsyncSession, repo: str) -> list[WorkTask]:
+async def _repo_roots(session: AsyncSession, repo: str, *, merged: bool = False) -> list[WorkTask]:
+    """还开着、在跟这个仓库的 PR 的事；`merged`：在这个仓库合并过的也算（之后可能换了别的仓库的
+    PR 跟）。"""
+    following = WorkTask.delivery["pr_url"].astext.ilike(_like(repo))
+    done = WorkTask.delivery["merges"].has_key(repo)
     rows = await session.scalars(
         select(WorkTask)
         .where(
             WorkTask.parent_id.is_(None),
             WorkTask.status.in_(WORK_TASK_OPEN),
-            WorkTask.delivery["pr_url"].astext.ilike(_like(repo)),
+            or_(following, done) if merged else following,
         )
         .order_by(WorkTask.id)
     )
-    return [r for r in rows if (parse_pr((r.delivery or {}).get("pr_url")) or ("",))[0] == repo]
+    return [
+        r
+        for r in rows
+        if (parse_pr((r.delivery or {}).get("pr_url")) or ("",))[0] == repo
+        or (merged and repo in ((r.delivery or {}).get("merges") or {}))
+    ]
 
 
 def _queue(root: WorkTask, now: datetime, note: str) -> None:
@@ -692,17 +702,25 @@ def _same_commit(a: str, b: str) -> bool:
 
 
 async def _merge_questions(session: AsyncSession, repo: str, number: int) -> list[WorkTask]:
+    """还没答的合并卡里问到这个 PR 的；一张卡问几个仓库的，哪一个都算。"""
     rows = await session.scalars(
         select(WorkTask)
         .where(
             WorkTask.status.in_(WORK_TASK_OPEN),
             WorkTask.ask.is_not(None),
-            WorkTask.ask["merge"]["pr_url"].astext.ilike(_like(repo, number)),
+            cast(WorkTask.ask["merge"], Text).ilike(_like(repo, number)),
         )
         .order_by(WorkTask.id)
         .with_for_update()
     )
-    return [r for r in rows if parse_pr(_merge_of(r).get("pr_url")) == (repo, number)]
+    return [
+        r
+        for r in rows
+        if any(
+            parse_pr(card.get("pr_url")) == (repo, number)
+            for card in merge_review.each(_merge_of(r))
+        )
+    ]
 
 
 def _merge_of(row: WorkTask) -> dict[str, Any]:
@@ -738,6 +756,17 @@ async def _approve(
         if str(user.id) not in {str(tech or ""), str(ask_to(question) or "")}:
             continue
         merge = (question.ask or {}).get("merge") or {}
+        if merge.get("more"):
+            add_event(
+                session,
+                question,
+                kind="github",
+                actor_type="system",
+                actor_id=None,
+                human_text=f"GitHub 上{how}，但这张卡一起问了几个仓库：要在卡上点，没算数",
+                detail={"login": login, "repo": ev.repo, "number": number},
+            )
+            continue
         expected = str(merge.get("head") or merge.get("report_commit") or "").lower()
         current = commit or await current_head(session, ev.repo, number, cfg.token, client)
         current = current.lower()
@@ -939,7 +968,7 @@ async def _on_workflow_run(
     repo = ev.repo.lower()
     candidates = [
         (r, merged)
-        for r in await _repo_roots(session, ev.repo)
+        for r in await _repo_roots(session, repo, merged=True)
         if (merged := delivery.merge_sha(r, repo))
         and delivery.deployed(r, repo, env, merged) is None
     ]

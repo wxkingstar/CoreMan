@@ -7,9 +7,10 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { ElMessage } from 'element-plus'
-import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskDetail } from '@/api/workTasks'
+import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 import AssigneePicker from './AssigneePicker.vue'
+import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
 
 const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean }>()
 const emit = defineEmits<{ answered: [detail: WorkTaskDetail] }>()
@@ -49,26 +50,24 @@ const LABEL = /^([^：:\s/][^：:/]{0,13})[：:](?!\/)/
 function pieces(text: string): Piece[] {
   return text.split(URL).flatMap((s, i) => (!s ? [] : [i % 2 === 1 ? { url: s } : { text: s }]))
 }
-// 发布卡：平台查的这次会一起上线哪些 PR（回滚时是会撤下的）。
-const plan = computed(() => props.compact ? undefined : props.ask.release?.plan)
-const planPrs = computed(() => {
-  const p = plan.value
-  if (!p) return []
-  return (p.rolled_back_count ? p.rolled_back : p.prs) ?? []
-})
-const planHead = computed(() => {
-  const p = plan.value
-  if (!p) return ''
-  if (p.rolled_back_count) return t('workTasks.releasePlanRollback', { n: p.rolled_back_count })
-  if (p.same || !p.count) return p.rolled_back_commits ? '' : t('workTasks.releasePlanNone')
-  return t('workTasks.releasePlanPrs', { n: p.count })
-})
+// 合并卡、发布卡：一张卡可能问几个仓库，按要做的顺序一个仓库一段。
+const merges = computed(() => props.ask.merge ? [props.ask.merge, ...(props.ask.merge.more ?? [])] : [])
+const releases = computed(() => props.ask.release ? [props.ask.release, ...(props.ask.release.more ?? [])] : [])
+const several = computed(() => merges.value.length > 1 || releases.value.length > 1)
+const prRepo = (url: string) => /github\.com\/[^/]+\/([^/]+)\/pull\//.exec(url)?.[1] ?? ''
+function mergeThen(merge: WorkTaskAskMerge): string {
+  if (merge.into) return t('workTasks.mergeInto', { branch: merge.into })
+  if (!merge.release) return t('workTasks.repoMergeOnly')
+  return t(merge.merged ? 'workTasks.repoMerged' : 'workTasks.repoShip', { env: merge.release.env })
+}
 // 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
 const shipNote = computed(() => {
-  const { merge, release } = props.ask
+  const { merge } = props.ask
+  if (merges.value.length > 1) return t(merges.value.some(m => m.release) ? 'workTasks.shipMergeAll' : 'workTasks.shipMergeOnly')
   if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
   if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
-  return release?.workflow ? t('workTasks.shipRelease') : ''
+  if (merge || !releases.value.length || !releases.value.every(r => r.workflow)) return ''
+  return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
 
 // 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
@@ -199,38 +198,56 @@ async function submit(option: string): Promise<void> {
       class="task-ask-merge"
       data-test="ask-merge"
     >
-      <span>{{ t('workTasks.mergeFirst') }}</span>
-      <a
-        :href="ask.merge.pr_url"
-        target="_blank"
-        rel="noopener noreferrer"
-      >{{ ask.merge.title || t('workTasks.mergePr') }}</a>
-      <code v-if="ask.merge.head">{{ ask.merge.head.slice(0, 7) }}</code>
-      <a
-        v-if="ask.merge.preview_url"
-        :href="ask.merge.preview_url"
-        target="_blank"
-        rel="noopener noreferrer"
-      >{{ t('workTasks.mergePreview') }}</a>
-      <a
-        v-if="ask.merge.report_url"
-        :href="ask.merge.report_url"
-        target="_blank"
-        rel="noopener noreferrer"
-        data-test="ask-merge-report"
-      >{{ t('workTasks.mergeReport') }}</a>
-      <span
-        v-if="ask.merge.report_note"
-        class="muted"
-        data-test="ask-merge-note"
-      >{{ ask.merge.report_note }}</span>
-      <template v-if="ask.merge.light">
+      <span>{{ several ? t('workTasks.mergeRepos', { n: merges.length }) : t('workTasks.mergeFirst') }}</span>
+      <div
+        v-for="(merge, n) in merges"
+        :key="merge.pr_url"
+        class="task-ask-repo"
+        data-test="ask-merge-repo"
+      >
+        <strong v-if="several">{{ n + 1 }}. {{ prRepo(merge.pr_url) }}</strong>
+        <a
+          :href="merge.pr_url"
+          target="_blank"
+          rel="noopener noreferrer"
+        >{{ merge.title || t('workTasks.mergePr') }}</a>
+        <code v-if="merge.head">{{ merge.head.slice(0, 7) }}</code>
+        <a
+          v-if="merge.preview_url"
+          :href="merge.preview_url"
+          target="_blank"
+          rel="noopener noreferrer"
+        >{{ t('workTasks.mergePreview') }}</a>
+        <a
+          v-if="merge.report_url"
+          :href="merge.report_url"
+          target="_blank"
+          rel="noopener noreferrer"
+          data-test="ask-merge-report"
+        >{{ t('workTasks.mergeReport') }}</a>
         <span
+          v-if="merge.report_note"
           class="muted"
-          data-test="ask-merge-light"
-        >{{ t('workTasks.mergeLight', { lines: ask.merge.lines ?? 0, files: ask.merge.files?.length ?? 0 }) }}</span>
-        <pre class="task-ask-diff">{{ ask.merge.patch }}</pre>
-      </template>
+          data-test="ask-merge-note"
+        >{{ merge.report_note }}</span>
+        <template v-if="merge.light">
+          <span
+            class="muted"
+            data-test="ask-merge-light"
+          >{{ t('workTasks.mergeLight', { lines: merge.lines ?? 0, files: merge.files?.length ?? 0 }) }}</span>
+          <pre class="task-ask-diff">{{ merge.patch }}</pre>
+        </template>
+        <span
+          v-if="several"
+          class="muted"
+          data-test="ask-merge-then"
+        >{{ mergeThen(merge) }}</span>
+        <WorkTaskReleasePlan
+          v-if="merge.release?.plan && !compact"
+          :plan="merge.release.plan"
+          besides
+        />
+      </div>
       <span
         v-if="shipNote"
         class="muted task-ask-ship"
@@ -242,59 +259,31 @@ async function submit(option: string): Promise<void> {
       class="task-ask-merge"
       data-test="ask-release"
     >
-      <span>{{ t('workTasks.releaseFirst') }}</span>
-      <a
-        :href="ask.release.repo_url"
-        target="_blank"
-        rel="noopener noreferrer"
-      >{{ ask.release.owner }}/{{ ask.release.repo }}</a>
-      <code>{{ ask.release.env }}</code>
-      <code v-if="ask.release.tag">{{ ask.release.tag }}</code>
-      <a
-        v-if="ask.release.report_url"
-        :href="ask.release.report_url"
-        target="_blank"
-        rel="noopener noreferrer"
-      >{{ t('workTasks.releaseReport') }}</a>
+      <span>{{ several ? t('workTasks.releaseRepos', { n: releases.length }) : t('workTasks.releaseFirst') }}</span>
       <div
-        v-if="plan"
-        class="task-ask-plan"
-        data-test="ask-release-plan"
+        v-for="(release, n) in releases"
+        :key="release.repo_url"
+        class="task-ask-repo"
+        data-test="ask-release-repo"
       >
-        <span
-          v-if="plan.error || plan.unknown"
-          class="muted"
-        >{{ t('workTasks.releasePlanUnknown', { reason: plan.error || plan.unknown }) }}</span>
-        <template v-else>
-          <strong v-if="plan.rolled_back_commits">{{ t('workTasks.releasePlanGone', { n: plan.rolled_back_commits }) }}</strong>
-          <strong v-if="planHead">{{ planHead }}</strong>
-          <span
-            v-if="plan.online && plan.target"
-            class="muted"
-          >{{ plan.online }} → {{ plan.target }}</span>
-          <ul v-if="planPrs.length">
-            <li
-              v-for="pr in planPrs"
-              :key="pr.number"
-            >
-              <a
-                v-if="pr.url"
-                :href="pr.url"
-                target="_blank"
-                rel="noopener noreferrer"
-              >#{{ pr.number }}</a>
-              <span v-else>#{{ pr.number }}</span>
-              {{ pr.title }}<span
-                v-if="pr.by"
-                class="muted"
-              >（{{ pr.by }}）</span>
-            </li>
-          </ul>
-          <span
-            v-if="plan.unrecorded"
-            class="muted"
-          >{{ t('workTasks.releasePlanUnrecorded') }}</span>
-        </template>
+        <strong v-if="several">{{ n + 1 }}.</strong>
+        <a
+          :href="release.repo_url"
+          target="_blank"
+          rel="noopener noreferrer"
+        >{{ release.owner }}/{{ release.repo }}</a>
+        <code>{{ release.env }}</code>
+        <code v-if="release.tag">{{ release.tag }}</code>
+        <a
+          v-if="release.report_url"
+          :href="release.report_url"
+          target="_blank"
+          rel="noopener noreferrer"
+        >{{ t('workTasks.releaseReport') }}</a>
+        <WorkTaskReleasePlan
+          v-if="release.plan && !compact"
+          :plan="release.plan"
+        />
       </div>
       <span
         v-if="shipNote"
@@ -462,9 +451,8 @@ async function submit(option: string): Promise<void> {
 .task-ask-proposal dd { margin: 0; overflow-wrap: anywhere; }
 .task-ask-merge { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; font-size: 14px; }
 .task-ask-merge a { overflow-wrap: anywhere; }
+.task-ask-repo { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
 .task-ask-ship { flex-basis: 100%; }
-.task-ask-plan { flex-basis: 100%; display: flex; flex-direction: column; gap: 2px; font-size: 13px; }
-.task-ask-plan ul { margin: 0; padding-left: 18px; }
 .task-ask-diff { flex-basis: 100%; margin: 4px 0 0; padding: 8px; max-height: 320px; overflow: auto; font-size: 12px; background: var(--el-fill-color-light, #f5f7fa); border-radius: 4px; white-space: pre; }
 .task-ask-context { display: flex; flex-direction: column; gap: 4px; font-size: 13px; line-height: 1.6; }
 .task-ask-context p { margin: 0; overflow-wrap: anywhere; }

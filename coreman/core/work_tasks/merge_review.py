@@ -11,6 +11,7 @@
 - 轻量通道（`ask_human` 带 `pr_url` 和 `light=true`）：改文案、改几个字这类小改，平台从 GitHub
   读 PR 的 diff 判定（见 `light_diff`），合格的不要分支测试环境和评审报告，卡上直接展示 diff，
   技术负责人一人点同意就算验收和批准合并；确认之后 diff 变了要按新 diff 重新问。
+- 一件事改了几个仓库的放一张卡：第一个写在卡上，其余在 `more` 里（见 `each`、`repo_card`）。
 
 读 PR 用 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可）；没配时不读，照样要这些链接。
 见 docs/superpowers/specs/2026-12-01-dispatcher-drives-to-done-design.md。
@@ -119,6 +120,27 @@ def pr_key(url: str) -> str:
 def same_pr(a: str, b: str) -> bool:
     """两个链接是不是同一个 PR。"""
     return bool(pr_key(a)) and pr_key(a) == pr_key(b)
+
+
+# ---- 一张卡上的几个仓库 ----------------------------------------------------------------------
+
+
+def each(card: dict[str, Any]) -> list[dict[str, Any]]:
+    """合并卡、发布卡上的每个仓库，按要做的顺序：第一个写在卡上，其余在 `more` 里。"""
+    first = {key: value for key, value in card.items() if key != "more"}
+    return [first, *(card.get("more") or [])]
+
+
+def together(cards: list[dict[str, Any]]) -> dict[str, Any]:
+    """`each` 反过来：几个仓库的内容合成一张卡。"""
+    first, *more = cards
+    return {**first, **({"more": more} if more else {})}
+
+
+def repo_name(card: dict[str, Any]) -> str:
+    """仓库的短名：一张卡上有几个仓库时，写在每句话前面。"""
+    match = PR_URL.match(str(card.get("pr_url") or ""))
+    return match.group(2) if match else str(card.get("repo") or "")
 
 
 def pull_request(pr: dict[str, Any]) -> PullRequest:
@@ -424,6 +446,19 @@ def links(args: dict[str, Any]) -> Links | None:
     return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
 
 
+def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
+    """已经合并了、还留在卡上的 PR（几个仓库一起问，它合并了还没发布）：只接着发布。"""
+    return {
+        "pr_url": found.pr_url,
+        "preview_url": found.preview_url,
+        "report_url": found.report_url,
+        "title": pr.title,
+        "head": pr.head,
+        "merged": True,
+        **_into(pr),
+    }
+
+
 async def facts(found: Links) -> dict[str, Any]:
     """卡片上的合并信息；PR 已合并、已关闭，或报告之后有要重新评审的改动，抛 ValueError。
 
@@ -487,9 +522,11 @@ async def approval(
     )
     for event in rows:
         detail = event.agent_detail or {}
-        merge = detail.get("merge") or {}
-        if detail.get("chosen") in APPROVE_KEYS and merge.get("pr_url") == pr_url:
-            return dict(merge)
+        if detail.get("chosen") not in APPROVE_KEYS:
+            continue
+        for merge in each(detail.get("merge") or {}):
+            if merge.get("pr_url") == pr_url:
+                return merge
     return None
 
 

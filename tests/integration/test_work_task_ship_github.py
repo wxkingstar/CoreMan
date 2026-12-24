@@ -454,6 +454,7 @@ async def test_token_without_access_falls_back_to_the_gateway(
     await case.tick(20)
     # 看不到运行：照实说触发了，核对交给调度员。
     assert question.status == "done" and "触发发布（sand）：run 42 started" in question.summary
+    assert "先不发布" not in await case.note()
 
 
 async def test_gateway_that_refuses_him_asks_for_his_token(

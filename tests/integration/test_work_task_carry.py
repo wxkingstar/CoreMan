@@ -468,6 +468,12 @@ FULL = {"pr_url": PR, "head": HEAD, "base": "main"}
         ),
         ({**FULL, "release": {"env": "sand"}}, {**FULL, "release": {"env": "prod"}}, ""),
         ({**FULL, "release": {"env": "sand"}}, FULL, ""),
+        # 合并后发出去会是回滚。
+        (
+            {**FULL, "release": {"env": "sand"}},
+            {**FULL, "release": {"env": "sand", "plan": {"rolled_back_commits": 2}}},
+            "",
+        ),
     ],
 )
 async def test_what_counts_as_the_same_merge(
@@ -480,11 +486,23 @@ async def test_what_counts_as_the_same_merge(
 MERGES = {"o/r": {"sha": "c" * 40, "pr_url": PR}}
 
 
+def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
+    return {"count": len(numbers), "prs": [{"number": n} for n in numbers], **more}
+
+
+def _others(*commits: str, total: int = 0) -> dict[str, Any]:
+    return {"others": list(commits), "others_count": total or len(commits)}
+
+
+PLAN_ONE, PLAN_TWO = _plan(1), _plan(1, 2)
+
+
 @pytest.mark.parametrize(
     ("on_merge_card", "before", "after", "same"),
     [
-        # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR。
+        # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR；不看一起上线的多了没有。
         (PR, {}, {}, True),
+        (PR, {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
         ("https://github.com/o/r/pull/8", {}, {}, False),
         # 在发布卡上同意的：还是同一次合并。
         ("", {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
@@ -504,10 +522,6 @@ def test_what_counts_as_the_same_release(
     assert carry._same_release(row, "o/r", given, after) is same
 
 
-def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
-    return {"count": len(numbers), "prs": [{"number": n} for n in numbers], **more}
-
-
 @pytest.mark.parametrize(
     ("before", "after", "same"),
     [
@@ -518,6 +532,12 @@ def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
         (_plan(1), _plan(1, 2), False),
         (_plan(1), {"error": "超时"}, False),
         (_plan(1), _plan(1, count=3), False),
+        # 看不出是哪个 PR 的提交也算；没列全的不能算没变多。
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234")), True),
+        (_plan(1), _plan(1, **_others("abc1234")), False),
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", "def5678")), False),
+        (_plan(1, **_others("abc1234")), _plan(1, **_others("abc1234", total=40)), False),
+        (_plan(1), _plan(1, incomplete=True), False),
         # 他同意之后线上又更新了，现在发会变成回滚。
         (_plan(1), _plan(rolled_back=[{"number": 2}], rolled_back_count=1), False),
         (None, _plan(rolled_back_commits=2), False),

@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import pytest
 
-from coreman.core.work_tasks import merge_review, ship_steps
+from coreman.core.work_tasks import merge_review, ship, ship_steps
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable, request
 from coreman.core.work_tasks.ship_steps import Done, Failed, Later
 from tests.fakes.github import HEAD, MERGED, GitHub
@@ -160,11 +160,18 @@ async def test_look_before_another_system_merges():
     assert await look(60) == Done()  # 等了一个半小时还没跑完：交给那边的工具说
     github.pr["head"] = {"sha": "b" * 40}
     github.checks["b" * 40] = [_check("verify", None)]
-    assert await look() == waiting  # 新提交重新算
+    assert await look() == waiting  # 只改了测试的新提交：重新算
     github.pr["mergeable"] = False
     assert await look() == ship_steps.CONFLICT
+    github.pr["head"] = {"sha": "d" * 40}
+    changed = {"files": [{"filename": "app/x.py", "status": "modified", "patch": "@@ -1 +1 @@"}]}
+    github.compared[f"{HEAD}...{'d' * 40}"] = github.compared[f"main...{'d' * 40}"] = changed
+    moved = await look()
+    assert isinstance(moved, Failed) and moved.detail == {"needs_review": True}
+    github.pr["draft"] = True
+    assert "还是草稿" in (await look()).line
     github.pr["state"] = "closed"
-    assert await look() == Done()
+    assert "已经关掉了" in (await look()).line
 
 
 async def test_merge_method_follows_what_the_repo_allows():
@@ -370,6 +377,160 @@ async def test_workflow_shared_by_environments_never_follows_another_one():
     steps.github.start("promote.yml")
     await steps.dispatch(60, shared=True)
     assert steps.memo["run"] == 44 and len(steps.github.sent("/dispatches")) == 2
+
+
+# ---- 几个 PR 一起合并之前 ----
+
+
+async def test_all_pull_requests_are_waited_for_together():
+    """有一个合不了马上说，不等别的；都还在等的写明在等哪几个；令牌看不到的交给别的办法。"""
+    github = GitHub(both="bob-gh")
+    web = github.add("o/web", "d" * 40)
+    person = Person(github.client, ["both"])
+    both = [CARD, {**CARD, "pr_url": "https://github.com/o/web/pull/7"}]
+    memo: dict[str, Any] = {}
+
+    async def check(card: dict[str, Any], mine: dict[str, Any]) -> Any:
+        return await ship_steps.merge(person, card, mine, T0, who="", agreed_at=T0, check=True)
+
+    async def ready() -> Any:
+        return await ship_steps.ready(both, memo, check)
+
+    for one in (github, web):
+        one.pr["mergeable_state"] = "blocked"
+        one.checks[HEAD] = [_check("tests", None)]
+    waiting = "等 PR 的检查跑完，过了就合并"
+    assert await ready() == Later(20, f"r：{waiting}；web：{waiting}")
+    web.pr["mergeable"] = None
+    assert await ready() == Later(5, f"r：{waiting}")
+    web.pr.update(mergeable=True, mergeable_state="dirty")
+    result = await ready()
+    assert isinstance(result, Failed) and result.line.startswith("web：PR 和主干有冲突")
+    assert result.detail == {"repos": {"web": {"conflict": True}}}
+
+    web.pr["mergeable_state"] = "clean"
+    both[1] = {**CARD, "pr_url": "https://github.com/o/hidden/pull/7"}
+    github.pr["mergeable_state"] = "clean"
+    with pytest.raises(Refused):
+        await ready()
+    both.pop()
+    assert await ready() == Done() and github.writes == []
+
+
+# ---- 一起上线的改动 ----
+
+ONLINE = "0" * 40
+
+
+def _commit(sha: str, message: str, *parents: str) -> dict[str, Any]:
+    return {
+        "sha": sha,
+        "commit": {"message": message},
+        "author": {"login": "carol-gh"},
+        "parents": [{"sha": parent} for parent in parents],
+    }
+
+
+def _live(
+    github: GitHub, sha: str = ONLINE, workflow: str = "promote.yml", tag: str = "v1"
+) -> None:
+    run = github.start(workflow)
+    github.finish(run["id"], sha=sha, tag=tag)
+
+
+async def _going(github: GitHub, **card: Any) -> dict[str, Any]:
+    reader = ship_steps._quiet(Person(github.client, ["tok-bob"]))
+    return await ship_steps.going_live(reader, {**RELEASE, **card})
+
+
+async def test_scope_is_what_was_merged_into_the_main_branch():
+    """沿着主干往回走：PR 里自己的提交不算，直接推上去的单独列。"""
+    github = GitHub()
+    _live(github)
+    commits = [
+        _commit("a1", "wip (#99)", ONLINE),
+        _commit("m1", "Merge pull request #5 from o/price\n\n改价格", ONLINE, "a1"),
+        _commit("m2", "修库存 (#6)\n\n* 顺手改 (#98)", "m1"),
+        _commit("m3", "直接推的", "m2"),
+        _commit("m4", "Merge pull request #8 from o/cart", "m3", "b1"),
+    ]
+    github.compared[f"{ONLINE}...main"] = {"total_commits": 5, "commits": commits}
+    found = await _going(github)
+    listed = [(pr["number"], pr["title"], pr["merged_by"]) for pr in found["prs"]]
+    assert listed == [
+        (n, t, "carol-gh") for n, t in (("8", "o/cart"), ("6", "修库存"), ("5", "改价格"))
+    ]
+    assert found["prs"][0]["url"] == "https://github.com/o/r/pull/8"
+    assert found["other_commits"] == ["m3"] and found["incomplete"] is False
+    assert (found["online"], found["target"]) == ({"tag": "v1"}, {"tag": "main"})
+    github.compared[f"{ONLINE}...main"]["total_commits"] = 300
+    assert (await _going(github))["incomplete"] is True
+
+
+async def test_scope_follows_the_version_that_will_be_released():
+    """写了版本的比那个版本；没写的，后面的环境比前一个环境现在的版本。"""
+    github = GitHub()
+    _live(github, workflow="prod.yml")
+    _live(github, sha="5" * 40, tag="v2")
+    one = {"total_commits": 1, "commits": [_commit("m1", "改 (#5)", ONLINE)]}
+    github.compared[f"{ONLINE}...{'5' * 40}"] = one
+    github.compared[f"{ONLINE}...{'6' * 12}"] = {"status": "identical"}
+    prod = {"env": "prod", "before": "sand"}
+    found = await _going(github, **prod)
+    assert [pr["number"] for pr in found["prs"]] == ["5"] and found["target"] == {"tag": "v2"}
+    assert (await _going(github, **prod, tag=f"{'6' * 12}-9"))["same_as_online"] is True
+    github.deployments = [d for d in github.deployments if d["environment"] == "prod"]
+    assert (await _going(github, **prod))["online_unknown"] == "没查到 sand 的发布记录"
+    github.deployments.clear()
+    assert (await _going(github, **prod))["online_unknown"] == "没查到 prod 的发布记录"
+
+
+async def test_scope_says_what_would_be_taken_down():
+    """要发的版本里没有线上的某些改动：写出会撤下哪些。"""
+    github = GitHub()
+    _live(github)
+    head = "5" * 40
+    github.compared[f"{ONLINE}...{head}"] = {
+        "status": "diverged",
+        "total_commits": 1,
+        "commits": [_commit("m1", "改 (#5)", "base")],
+    }
+    github.compared[f"{head}...{ONLINE}"] = {
+        "status": "diverged",
+        "total_commits": 2,
+        "commits": [_commit("n1", "热修 (#4)", "base"), _commit("n2", "手改", "n1")],
+    }
+    found = await _going(github, tag=head)
+    assert [pr["number"] for pr in found["prs"]] == ["5"]
+    assert [pr["number"] for pr in found["rolled_back_prs"]] == ["4"]
+    assert found["other_commits"] == ["n2"] and found["incomplete"] is False
+    github.compared[f"{head}...{ONLINE}"]["total_commits"] = 300
+    assert (await _going(github, tag=head))["incomplete"] is True
+
+
+async def test_scope_counts_what_would_be_taken_down_when_no_pr_is_found():
+    """要撤下的改动查不到 PR：写会撤下几个提交，不混进「另有没有 PR 的提交」。"""
+    github = GitHub()
+    _live(github)
+    head = "5" * 40
+    github.compared[f"{ONLINE}...{head}"] = {"status": "behind", "total_commits": 0, "commits": []}
+    github.compared[f"{head}...{ONLINE}"] = {
+        "status": "ahead",
+        "total_commits": 2,
+        "commits": [_commit("n1", "手改", "base"), _commit("n2", "再改", "n1")],
+    }
+    found = await _going(github, tag=head)
+    assert found["rolled_back_prs"] == [] and found["other_commits"] == []
+    plan = ship.plan_of(found)
+    assert plan["rolled_back_commits"] == 2 and ship.rolls_back(plan)
+    # 往前发的不算回滚。
+    github.compared[f"{ONLINE}...{head}"] = {
+        "status": "ahead",
+        "total_commits": 1,
+        "commits": [_commit("m1", "手改", "base")],
+    }
+    ahead = await _going(github, tag=head)
+    assert ahead["other_commits"] == ["m1"] and not ship.rolls_back(ship.plan_of(ahead))
 
 
 # ---- 令牌 ----

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 vi.mock('@/api/workTasks', () => ({ workTasks: { answer: vi.fn() } }))
 
-import { type WorkTaskAsk as Ask } from '@/api/workTasks'
+import { type WorkTaskAsk as Ask, type WorkTaskAskMerge } from '@/api/workTasks'
 import { i18n } from '@/i18n'
 import WorkTaskAskCard from '@/components/workTasks/WorkTaskAsk.vue'
 
@@ -71,5 +71,63 @@ describe('WorkTaskAsk what happens after approving', () => {
     const a = ask(undefined)
     expect(note({ ...a, release: { ...a.release!, workflow: 'deploy.yml' } })).toContain('跟到发布完成')
     expect(note(a)).toBe('')
+  })
+})
+
+describe('WorkTaskAsk with several repositories on one card', () => {
+  const pull = (repo: string, extra: Partial<WorkTaskAskMerge> = {}): WorkTaskAskMerge => ({
+    pr_url: `https://github.com/o/${repo}/pull/7`, title: `改 ${repo}`, head: 'abc1234567', preview_url: 'https://preview.example.com', ...extra,
+  })
+  const merging = (more: WorkTaskAskMerge[], extra: Partial<WorkTaskAskMerge> = {}): Ask =>
+    ({ ...ask(undefined), release: null, merge: { ...pull('api', extra), more } })
+  const other = { number: 9, title: '修价格', url: 'https://github.com/o/api/pull/9', by: 'alice' }
+
+  it('gives every repository its own section, in order, saying what happens to each', () => {
+    const wrapper = mountAsk(merging(
+      [
+        pull('web', { merged: true, release: { env: 'prod' } }),
+        pull('sdk'),
+        pull('docs', { into: 'next' }),
+      ],
+      { release: { env: 'prod', plan: { count: 1, prs: [other], others: ['abc1234'], others_count: 1, incomplete: true } } },
+    ))
+    expect(wrapper.find('[data-test="ask-merge"]').text()).toContain('4 个仓库，按这个顺序')
+    const repos = wrapper.findAll('[data-test="ask-merge-repo"]')
+    expect(repos.map(r => r.find('strong').text())).toEqual(['1. api', '2. web', '3. sdk', '4. docs'])
+    expect(repos.map(r => r.find('[data-test="ask-merge-then"]').text())).toEqual([
+      '合并后发布到 prod', '已经合并，只差发布到 prod', '只合并', '合进 next，不是主干：合并后不会上线',
+    ])
+    expect(repos[1].find('a').attributes('href')).toBe('https://github.com/o/web/pull/7')
+    // 一起上线的改动写在各自的仓库下面。
+    const plan = repos[0].get('[data-test="ask-release-plan"]').text()
+    for (const text of ['除了这次的改动，还会一起上线 1 个 PR', '#9', '修价格', '另有 1 个提交看不出是哪个 PR 的：abc1234', '没有列全']) expect(plan).toContain(text)
+    expect(repos[1].find('[data-test="ask-release-plan"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="ask-ship-note"]').text()).toContain('都合并、构建好后依次发布')
+  })
+
+  it('does not promise a release when none of them has one', () => {
+    const note = mountAsk(merging([pull('web')])).get('[data-test="ask-ship-note"]').text()
+    expect(note).toContain('等每个都能合并了才开始')
+    expect(note).not.toContain('发布')
+  })
+
+  it('lists what ships with each release, and what it would take down', () => {
+    const one = { repo_url: 'https://github.com/o/api', owner: 'o', repo: 'api', env: 'prod', workflow: 'prod.yml', plan: { count: 1, prs: [other] } }
+    const web = { ...one, repo_url: 'https://github.com/o/web', repo: 'web', plan: { count: 1, prs: [other], rolled_back_count: 1, rolled_back: [{ ...other, number: 5 }] } }
+    const wrapper = mountAsk({ ...ask(undefined), release: { ...one, more: [web] } })
+    const repos = wrapper.findAll('[data-test="ask-release-repo"]')
+    expect(repos.map(r => r.find('a').text())).toEqual(['o/api', 'o/web'])
+    expect(repos[0].text()).toContain('这次会一起上线 1 个 PR')
+    expect(repos[1].text()).toContain('线上有的、要发的版本里没有，会撤下 1 个 PR')
+    expect(repos[1].findAll('li').map(li => li.find('a').text())).toEqual(['#5', '#9'])
+    expect(wrapper.get('[data-test="ask-ship-note"]').text()).toContain('依次发布，跟到都发布完成')
+  })
+
+  it('keeps a single repository as it was: no numbering, and what else goes live is listed', () => {
+    const wrapper = mountAsk(merging([], { release: { env: 'prod', plan: { count: 0, prs: [] } } }))
+    expect(wrapper.find('[data-test="ask-merge-then"]').exists()).toBe(false)
+    expect(wrapper.get('[data-test="ask-merge"]').text()).toMatch(/^合并前请先看：/)
+    expect(wrapper.get('[data-test="ask-release-plan"]').text()).toBe('除了这次的改动，没有别的一起上线')
+    expect(mountAsk(merging([], { release: { env: 'prod', plan: { count: 0 } } }), true).find('[data-test="ask-release-plan"]').exists()).toBe(false)
   })
 })

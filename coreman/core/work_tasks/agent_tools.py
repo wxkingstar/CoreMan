@@ -48,9 +48,9 @@ from coreman.core.work_tasks import (
     github_hooks,
     group_create,
     group_manage,
-    live_check,
     merge_review,
     progress,
+    repo_card,
     ship,
 )
 from coreman.core.work_tasks import service as task_service
@@ -316,10 +316,16 @@ DESCRIPTIONS = {
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
         "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
+        f"一件事改了几个仓库的一张卡问完（最多 {repo_card.REPOS_MAX} 个）：第一个写在上面这些参数"
+        "里，其余每个在 more 里放一项，参数名一样，按要合并、发布的先后排（被依赖的在前）；"
+        "preview_url、report_url、release_env 和第一个相同的不用写。他点一次同意，平台等每个 PR "
+        "都能合并了再按顺序全部合并、再依次发布；有一个没成就停下交回你，处理好照原样重新问。"
+        "放行人不一样、放不到一张卡里的，平台会告诉你怎么分开问。"
         "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
         "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
         "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
-        "（照 next 做）。他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
+        "（照 next 做）；几个仓库里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
+        "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，合并卡和批准发布不算）。"
     ),
@@ -554,6 +560,24 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_repo": _STR,
             "release_env": _STR,
             "release_tag": _STR,
+            "more": {
+                "type": "array",
+                "description": "合并卡、发布卡上其余的仓库，一个仓库一项",
+                "maxItems": repo_card.REPOS_MAX - 1,
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "pr_url": _STR,
+                        "preview_url": _STR,
+                        "report_url": _STR,
+                        "report_commit": _STR,
+                        "release_repo": _STR,
+                        "release_env": _STR,
+                        "release_tag": _STR,
+                    },
+                    "additionalProperties": False,
+                },
+            },
             "recheck": {"type": "boolean"},
             "items": {
                 "type": "array",
@@ -1180,34 +1204,15 @@ async def ask_human(
     root = row.root_id or row.id
     top = row if root == row.id else await session.get(WorkTask, root)
     try:
-        release = ship.release_links(args)
-        merge_links = None if release else merge_review.links(args)
-        pr_url = merge_links.pr_url if merge_links else ""
-        # 合并卡、发布卡：问谁、发布怎么发，都按仓库的登记来（见 gate、ship）。
-        repo_url = release["repo_url"] if release else pr_url
-        found = await gate.lookup(session, repo_url) if repo_url else None
-        if release:
-            ship.attach_step(release, found, top)
-        if repo_url and (
-            doing := await ship.busy(
-                session, top, pr_url=pr_url, repo_url=repo_url, env=(release or {}).get("env", "")
-            )
-        ):
-            raise Invalid(
-                f"{doing} 点过同意了，平台正在做这一步，做完会把结果交回你：不用再问，"
-                "也不要派员工去做"
-            )
-        # 发卡前核对：PR 已经合并、要发的环境已包含这次的改动，平台记下阶段，不再问人。
-        if merge_links and (done := await live_check.merged(session, top, pr_url)):
-            return done
-        if release and (done := await live_check.released(session, top, release)):
-            return done
-        merge = await merge_review.facts(merge_links) if merge_links else None
-        if merge:
-            ship.attach_release(merge, found)
+        # 合并卡、发布卡：放哪些仓库；都已经合并、已经在线上的不发卡。
+        card = await repo_card.read(session, top, args)
+        if isinstance(card, dict):
+            return card
+        # 仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id。
+        gated = await gate.together(session, top, card.gates, card.names) if card else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
-    if not (merge or release) and (phrase := DECIDED_FOR_HIM.search(context)):
+    if card is None and (phrase := DECIDED_FOR_HIM.search(context)):
         raise Invalid(
             f"context 里写了「{phrase.group(0)}」：替他定了的事要让他看得到、改得了，"
             "放进 settled 逐条写（问题、定成什么、依据），卡上他能逐条点同意或改；"
@@ -1218,9 +1223,9 @@ async def ask_human(
     items += _settled(settled_raw, start=len(items) + 1)
     if len(items) > ITEMS_MAX:
         raise Invalid(f"items 加 settled 合计最多 {ITEMS_MAX} 条，多的分成两张卡问")
-    if items and (merge or release or args.get("options")):
+    if items and (card or args.get("options")):
         raise Invalid("items 不能和 options、合并卡、发布卡一起用：有 items 时按条给选项")
-    raw_options = [] if merge or release else args.get("options") or []
+    raw_options = [] if card else args.get("options") or []
     if not isinstance(raw_options, list) or len(raw_options) > OPTIONS_MAX:
         raise Invalid(f"options 最多 {OPTIONS_MAX} 个")
     options = []
@@ -1229,8 +1234,6 @@ async def ask_human(
         if not label or len(label) > OPTION_MAX:
             raise Invalid(f"第 {i + 1} 个选项要 1～{OPTION_MAX} 字")
         options.append({"key": f"o{i + 1}", "label": label})
-    # 仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id。
-    gated = await gate.resolve(session, top, found) if found is not None else None
     if gated is not None:
         person = gated[0]
     else:
@@ -1241,7 +1244,7 @@ async def ask_human(
         person = named
     lead = top is not None and is_lead(top)
     limit = MAX_ASKS_PER_LEAD_CHAIN if lead else MAX_ASKS_PER_CHAIN
-    if not (lead and (merge or release)) and await _asked(session, root, lead=lead) >= limit:
+    if not (lead and card) and await _asked(session, root, lead=lead) >= limit:
         raise AskLimit(
             f"这件事已经问过人 {limit} 次"
             + ("（合并卡和批准发布不算）" if lead else "")
@@ -1258,20 +1261,19 @@ async def ask_human(
                 else ""
             )
         )
-    if merge and merge.get("light") and top is not None and gated is None:
+    if card and card.cards[0].get("light") and top is not None and gated is None:
         tech = str(((top.owners or {}).get("tech") or {}).get("id") or "")
         if tech and tech != str(person.id):
             raise Invalid("轻量通道的 diff 卡要问技术负责人（to_user_id 填他）")
-    if merge and top is not None:
-        head, light = str(merge.get("head") or ""), bool(merge.get("light"))
-        # 验收之后没有要人再看的变化：先把那次验收记到现在的提交上。
-        changed = "" if light else await delivery.carry_acceptance(session, top, merge)
-        if gap := delivery.acceptance_gap(top, person.id, pr_url, head, light):
-            raise Invalid(gap + (f"（{changed}）" if changed else ""))
+    if card and card.action == "merge" and top is not None:
+        try:
+            await repo_card.check_acceptance(session, top, card, person)
+        except ValueError as exc:
+            raise Invalid(str(exc)) from None
     await _check_room(session, row)
-    if release and (plan := await ship.release_plan(session, release, person, me.id, issuance)):
-        # 发布卡上列出这次会一起上线哪些 PR：人点同意前看得到带上了别人的哪些改动。
-        release["plan"] = plan
+    changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
+    # 写进问题里的样子：{"merge": …} 或 {"release": …}。
+    asking = {card.action: merge_review.together(card.cards)} if card else {}
     child = _child(
         row, me, title=clip(f"问：{question}", TITLE_MAX), summary="", brief=f"[问题]\n{context}"
     )
@@ -1289,14 +1291,15 @@ async def ask_human(
     child.ask = make_ask(
         kind="question", to_user_id=person.id, question=question, options=options, why=why
     )
-    if merge:
-        # 合并卡：选项由平台定，人看过 PR、分支测试环境和评审报告后点同意，有意见写在「其他」。
-        child.ask["options"] = ship.merge_options(merge)
-        child.ask["merge"] = merge
-    elif release:
-        # 发布卡：人点「同意发布」，配了平台发布时平台以他的身份触发发布（见 ship）。
-        child.ask["options"] = [dict(ship.RELEASE_APPROVE)]
-        child.ask["release"] = release
+    if card:
+        # 合并卡、发布卡：选项由平台定，他看过再点同意，平台以他的身份去做（见 ship），
+        # 有意见写在「其他」。
+        child.ask["options"] = (
+            ship.merge_options(asking["merge"])
+            if card.action == "merge"
+            else [dict(ship.RELEASE_APPROVE)]
+        )
+        child.ask.update(asking)
     elif items:
         # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
         child.ask["items"] = items
@@ -1306,14 +1309,15 @@ async def ask_human(
         child.ask["options"] = []
     if gated is not None:
         child.ask["gate"] = gated[1]
-    elif not (merge or release) and (decide := gate.deciders(top)):
+    elif card is None and (decide := gate.deciders(top)):
         # 合并之前的事：需求负责人、技术负责人谁答都算数。
         child.ask["deciders"] = decide
     # 都填完再查库：查库会先把它存下来，之后就地改的存不进去。
     child.ask["context"] = clip(" ".join(context.split()), CONTEXT_SHOWN)
     child.ask["options"].append(dict(FORWARD))
+    left_out = {"left_out": "\n".join(card.left_out)} if card and card.left_out else {}
     if (
-        (merge or release)
+        card
         and top is not None
         and args.get("recheck") is not True
         and (given := await carry.find(session, top, child.ask))
@@ -1330,7 +1334,7 @@ async def ask_human(
             ),
             detail={"child": child.code, "context": context},
         )
-        return await carry.proceed(session, child, top, child.ask, given)
+        return {**await carry.proceed(session, child, top, child.ask, given), **left_out}
     add_event(
         session,
         child,
@@ -1344,8 +1348,7 @@ async def ask_human(
             "why": why,
             "context": context,
             **({"items": items} if items else {}),
-            **({"merge": merge} if merge else {}),
-            **({"release": release} if release else {}),
+            **asking,
         },
     )
     add_event(
@@ -1360,31 +1363,17 @@ async def ask_human(
     await cards.sync(
         session, child, before_ask=None, before_status="", actor_id=None, base_url=base_url
     )
-    out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你"}
+    out = {"code": child.code, "next": "调用 wait_for 后结束这一轮，答复会交回你", **left_out}
     if gated is not None:
         where = (
             "没登记的仓库按默认放行人"
             if gated[1].get("default")
-            else f"按仓库 {gated[1]['repo']} 的放行登记"
+            else f"按仓库 {'、'.join(gated[1].get('repos') or [gated[1]['repo']])} 的放行登记"
         )
         out["asked"] = f"{where}问了{name_of(person)}（名单里任何一位点同意都算数），不用再问别人"
-    if release and (plan := release.get("plan")):
-        out["release_plan"] = _plan_note(plan)
+    if changes:
+        out["release_plan"] = changes
     return out
-
-
-def _plan_note(plan: dict[str, Any]) -> str:
-    """发布卡上列的发布范围，告诉调度员一句（卡上已列，不用再在背景里重复）。"""
-    if plan.get("error"):
-        return f"平台没查到这次一起上线的 PR（{plan['error']}），卡上写了列不出来"
-    if plan.get("unknown"):
-        return f"拿不到线上当前版本（{plan['unknown']}），卡上写了列不出来"
-    note = f"卡上已列出这次一起上线的 {plan.get('count', 0)} 个 PR"
-    if plan.get("rolled_back_count"):
-        note += f"；要发的比线上旧，会撤下 {plan['rolled_back_count']} 个 PR，卡上已标明是回滚"
-    if gone := plan.get("rolled_back_commits"):
-        note += f"；会撤下线上已有的 {gone} 个提交（查不到对应的 PR），卡上已标明"
-    return note
 
 
 async def _notify_target(
