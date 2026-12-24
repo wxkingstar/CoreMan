@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, service, view, wakeups
+from coreman.core.work_tasks import execute, one_by_one, service, view, wakeups
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -458,37 +458,45 @@ async def _needs_lead(decider: Judge | None, row: WorkTask, verdict: Verdict) ->
 
 
 async def tick(session: AsyncSession, now: datetime, decider: Judge | None = None) -> int:
-    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。"""
-    rows = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.parent_id.is_(None),
-                WorkTask.dispatcher_bot_id.is_not(None),
-                WorkTask.assignee_bot_id == WorkTask.dispatcher_bot_id,
-                WorkTask.status.in_(("in_progress", "waiting")),
-                WorkTask.origin_ref.is_(None),
-            )
-            .order_by(WorkTask.id)
-        )
+    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。"""
+    led = (
+        WorkTask.parent_id.is_(None),
+        WorkTask.dispatcher_bot_id.is_not(None),
+        WorkTask.assignee_bot_id == WorkTask.dispatcher_bot_id,
+        WorkTask.status.in_(("in_progress", "waiting")),
+        WorkTask.origin_ref.is_(None),
     )
+    ids = list(await session.scalars(select(WorkTask.id).where(*led).order_by(WorkTask.id)))
+    await session.commit()
     woke = 0
-    for row in rows:
+
+    async def one(row_id: int) -> int:
+        nonlocal woke
         if woke >= BATCH:
-            break
-        verdict = await judge(session, row, now)
-        if verdict is None:
-            continue
+            return 0
+        row = await session.get(WorkTask, row_id, populate_existing=True)
+        verdict = await judge(session, row, now) if row is not None else None
+        if row is None or verdict is None:
+            return 0
         bot = await session.get(Bot, row.assignee_bot_id)
         if bot is None or not bot.enabled:
-            continue
-        if not await _needs_lead(decider, row, verdict):
+            return 0
+        needed = await _needs_lead(decider, row, verdict)
+        # 判断期间 GitHub 的动静可能先把它叫起来了、人可能点了暂停：锁住重读，再判断一遍。
+        row = await one_by_one.lock(session, row_id, *led, WorkTask.assignee_bot_id == bot.id)
+        verdict = await judge(session, row, now) if row is not None else None
+        if row is None or verdict is None:
+            return 0
+        if not needed:
             # 判断模型看着在正常推进：只记一笔（下次间隔跟着变长），不叫调度员。
             _record(session, row, verdict.note, woke=False)
-            continue
-        if await _wake(session, row, bot, verdict):
-            woke += 1
-    return woke
+            return 0
+        if not await _wake(session, row, bot, verdict):
+            return 0
+        woke += 1
+        return 1
+
+    return await one_by_one.each(session, ids, "patrol", one)
 
 
 async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:

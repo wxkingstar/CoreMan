@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -50,10 +51,13 @@ from coreman.core.db.models import (
 )
 from coreman.core.logging import get_logger
 from coreman.core.timeutils import aware_utc
-from coreman.core.work_tasks import execute, flow, progress, service
+from coreman.core.work_tasks import execute, flow, one_by_one, progress, service
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
+
+# 一类等待到了接着做的时候怎么做：返回接着做了没有。
+Resume = Callable[[AsyncSession, WorkTask, datetime, str], Awaitable[bool]]
 
 RETRY = "retry"
 # 停下等自动接着做时记的经过（自动接着做时由 execute.start 记「开工」那一笔）。
@@ -75,6 +79,8 @@ RUNTIME_CODES = ("runtime_busy", "run_interrupted")
 # 节点连不上（或缺命令）：恢复、换机或升级要在停下之后这么久之内，过了就停下等人。
 OFFLINE = "offline"
 RUNTIME_WINDOW = timedelta(hours=6)
+# 节点好了却没叫起来（如代表人停用了）：隔这么久再试，不是每一轮都试。
+RUNTIME_RETRY = timedelta(seconds=30)
 ALIVE = timedelta(seconds=90)
 MISSING_COMMAND = re.compile(
     r"command not found|命令不存在|找不到[^，。\n]{0,10}命令|没有[^，。\n]{0,10}命令"
@@ -929,146 +935,147 @@ async def _on_offline(
 
 
 async def tick(session: AsyncSession, now: datetime, base_url: str = "") -> int:
-    """到点的额度、中断接着做；运行节点恢复、换了或升级的接着做。返回接着做了几件。"""
+    """到点的额度、中断接着做；运行节点恢复、换了或升级的接着做。返回接着做了几件。
+
+    每件各自提交；动手前锁住重读，还停在原来那种等待上才接着做（GitHub 的动静可能先把它叫起来了）。
+    """
+    kind = WorkTask.waiting_on["kind"].astext
+    waits: tuple[tuple[str, Resume, tuple[Any, ...]], ...] = (
+        (RETRY, _retry, (kind == RETRY,)),
+        (service.APPROVAL, _recheck_approval, (kind == service.APPROVAL,)),
+        (
+            "runtime",
+            _on_runtime,
+            (kind == "human", WorkTask.waiting_on["auto"]["on"].astext == "runtime"),
+        ),
+    )
     woke = 0
-    due = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "waiting",
-                WorkTask.waiting_on["kind"].astext == RETRY,
-                WorkTask.assignee_bot_id.is_not(None),
-            )
-            .order_by(WorkTask.id)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in due:
-        if woke >= BATCH:
-            break
-        waiting = row.waiting_on or {}
-        node = await _node_of(session, row.assignee_bot_id)
-        if waiting_node(row):
-            woke += await _on_offline(session, row, node, now, base_url)
-            continue
-        try:
-            at = datetime.fromisoformat(str(waiting.get("resume_at")))
-        except ValueError:
-            at = now
-        if at > now:
-            continue
-        if node is not None and not _up(node, now):
-            # 到点了节点却连不上：叫起来也是白跑一轮，改成等节点。
-            _wait_node(
-                session,
-                row,
-                node,
-                failure=str(waiting.get("failure") or ""),
-                error_code=waiting.get("error_code"),
-                now=now,
-            )
-            continue
-        if waiting.get("reason") == "quota":
-            trigger, head = "quota", "上一轮因运行时额度用完中断，现在额度恢复了（或已换了账号）。"
-        else:
-            trigger, head = (
-                "retry",
-                f"上一轮中断了（{waiting.get('error_code') or '连接出错'}），平台自动接着做。",
-            )
-        if await _restart(
-            session,
-            row,
-            trigger=trigger,
-            note=head + NOTE_CONTINUE,
-            detail={"reason": waiting.get("reason")},
-            quiet=await _interrupted_quietly(session, row),
-        ):
+    for step, resume, where in waits:
+        still = (WorkTask.status == "waiting", WorkTask.assignee_bot_id.is_not(None), *where)
+        ids = list(await session.scalars(select(WorkTask.id).where(*still).order_by(WorkTask.id)))
+        await session.commit()
+
+        async def one(row_id: int, resume: Resume = resume, still: Any = still) -> int:
+            nonlocal woke
+            if woke >= BATCH:
+                return 0
+            row = await one_by_one.lock(session, row_id, *still)
+            if row is None or not await resume(session, row, now, base_url):
+                return 0
             woke += 1
-        else:
-            await _give_up(session, row, "执行员工停用或开不了工", base_url)
-    approving = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "waiting",
-                WorkTask.waiting_on["kind"].astext == service.APPROVAL,
-                WorkTask.assignee_bot_id.is_not(None),
-            )
-            .order_by(WorkTask.id)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in approving:
-        if woke >= BATCH:
-            break
-        approval = dict((row.waiting_on or {}).get("approval") or {})
-        what = str(approval.get("what") or "审批")
-        try:
-            at = datetime.fromisoformat(str(approval.get("next_at")))
-            since = datetime.fromisoformat(str(approval.get("since")))
-        except ValueError:
-            at = since = now
-        if at > now:
-            continue
-        if now - since >= APPROVAL_MAX:
-            row.waiting_on = {**(row.waiting_on or {}), "failure": f"等审批满一天还没结果：{what}"}
-            await _give_up(session, row, "等审批满一天还没结果", base_url)
-            continue
-        if await _restart(
-            session,
-            row,
-            trigger=service.APPROVAL,
-            note=(
-                f"{_notice(approval)}：你在等「{what}」。现在实时查一次结果，不要沿用上次查到的。"
-                "批了就接着做；还没批再调 wait_for_approval 接着等，不用回复别的；"
-                "被拒了、申请失效了或审批人不对，用 report_stuck 写明要谁做什么。"
-            ),
-            detail={"reason": service.APPROVAL},
-            # 有人问了进展的那一次照常出声；到点兜底、审批系统通知的复查不出声。
-            quiet=not approval.get("asked"),
-        ):
-            woke += 1
-        else:
-            await _give_up(session, row, "执行员工停用或开不了工", base_url)
-    marked = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.status == "waiting",
-                WorkTask.waiting_on["kind"].astext == "human",
-                WorkTask.waiting_on["auto"]["on"].astext == "runtime",
-                WorkTask.assignee_bot_id.is_not(None),
-            )
-            .order_by(WorkTask.id)
-            .with_for_update(skip_locked=True)
-        )
-    )
-    for row in marked:
-        if woke >= BATCH:
-            break
-        auto = dict((row.waiting_on or {}).get("auto") or {})
-        try:
-            since = datetime.fromisoformat(str(auto.get("at")))
-            node_id = uuid.UUID(str(auto.get("node_id")))
-        except ValueError:
-            continue
-        if now - since > RUNTIME_WINDOW:
-            # 过了时限：不再等节点，标记去掉，照旧等人。
-            row.waiting_on = {k: v for k, v in (row.waiting_on or {}).items() if k != "auto"}
-            continue
-        if not _node_ready(await session.get(RuntimeNode, node_id), auto, now):
-            continue
-        what = "升级了" if auto.get("cause") == "command" else "恢复了"
-        head = (
-            f"上一轮因运行节点不可用或缺命令停下，节点现在{what}，平台自动接着做。"
-            "先确认之前缺的命令或环境现在有了，再"
-        )
-        if await _restart(
-            session,
-            row,
-            trigger="runtime",
-            note=head + NOTE_CONTINUE,
-            detail={"node_id": str(node_id), "cause": auto.get("cause")},
-        ):
-            woke += 1
+            return 1
+
+        await one_by_one.each(session, ids, step, one)
     return woke
+
+
+async def _retry(session: AsyncSession, row: WorkTask, now: datetime, base_url: str) -> bool:
+    """额度用完、连接中断：到点接着做；停在等节点的，节点好了接着做。"""
+    waiting = row.waiting_on or {}
+    node = await _node_of(session, row.assignee_bot_id)
+    if waiting_node(row):
+        return await _on_offline(session, row, node, now, base_url)
+    try:
+        at = datetime.fromisoformat(str(waiting.get("resume_at")))
+    except ValueError:
+        at = now
+    if at > now:
+        return False
+    if node is not None and not _up(node, now):
+        # 到点了节点却连不上：叫起来也是白跑一轮，改成等节点。
+        _wait_node(
+            session,
+            row,
+            node,
+            failure=str(waiting.get("failure") or ""),
+            error_code=waiting.get("error_code"),
+            now=now,
+        )
+        return False
+    if waiting.get("reason") == "quota":
+        trigger, head = "quota", "上一轮因运行时额度用完中断，现在额度恢复了（或已换了账号）。"
+    else:
+        trigger, head = (
+            "retry",
+            f"上一轮中断了（{waiting.get('error_code') or '连接出错'}），平台自动接着做。",
+        )
+    if await _restart(
+        session,
+        row,
+        trigger=trigger,
+        note=head + NOTE_CONTINUE,
+        detail={"reason": waiting.get("reason")},
+        quiet=await _interrupted_quietly(session, row),
+    ):
+        return True
+    await _give_up(session, row, "执行员工停用或开不了工", base_url)
+    return False
+
+
+async def _recheck_approval(
+    session: AsyncSession, row: WorkTask, now: datetime, base_url: str
+) -> bool:
+    """在等审批的：到点叫它复查一次。"""
+    approval = dict((row.waiting_on or {}).get("approval") or {})
+    what = str(approval.get("what") or "审批")
+    try:
+        at = datetime.fromisoformat(str(approval.get("next_at")))
+        since = datetime.fromisoformat(str(approval.get("since")))
+    except ValueError:
+        at = since = now
+    if at > now:
+        return False
+    if now - since >= APPROVAL_MAX:
+        row.waiting_on = {**(row.waiting_on or {}), "failure": f"等审批满一天还没结果：{what}"}
+        await _give_up(session, row, "等审批满一天还没结果", base_url)
+        return False
+    if await _restart(
+        session,
+        row,
+        trigger=service.APPROVAL,
+        note=(
+            f"{_notice(approval)}：你在等「{what}」。现在实时查一次结果，不要沿用上次查到的。"
+            "批了就接着做；还没批再调 wait_for_approval 接着等，不用回复别的；"
+            "被拒了、申请失效了或审批人不对，用 report_stuck 写明要谁做什么。"
+        ),
+        detail={"reason": service.APPROVAL},
+        # 有人问了进展的那一次照常出声；到点兜底、审批系统通知的复查不出声。
+        quiet=not approval.get("asked"),
+    ):
+        return True
+    await _give_up(session, row, "执行员工停用或开不了工", base_url)
+    return False
+
+
+async def _on_runtime(session: AsyncSession, row: WorkTask, now: datetime, base_url: str) -> bool:
+    """因运行节点不可用、缺命令停下等人的：节点恢复、升级了就接着做。"""
+    auto = dict((row.waiting_on or {}).get("auto") or {})
+    try:
+        since = datetime.fromisoformat(str(auto.get("at")))
+        node_id = uuid.UUID(str(auto.get("node_id")))
+        tried = datetime.fromisoformat(str(auto["tried"])) if auto.get("tried") else None
+    except ValueError:
+        return False
+    if now - since > RUNTIME_WINDOW:
+        # 过了时限：不再等节点，标记去掉，照旧等人。
+        row.waiting_on = {k: v for k, v in (row.waiting_on or {}).items() if k != "auto"}
+        return False
+    if tried is not None and now - tried < RUNTIME_RETRY:
+        return False
+    if not _node_ready(await session.get(RuntimeNode, node_id), auto, now):
+        return False
+    what = "升级了" if auto.get("cause") == "command" else "恢复了"
+    head = (
+        f"上一轮因运行节点不可用或缺命令停下，节点现在{what}，平台自动接着做。"
+        "先确认之前缺的命令或环境现在有了，再"
+    )
+    if await _restart(
+        session,
+        row,
+        trigger="runtime",
+        note=head + NOTE_CONTINUE,
+        detail={"node_id": str(node_id), "cause": auto.get("cause")},
+    ):
+        return True
+    row.waiting_on = {**(row.waiting_on or {}), "auto": {**auto, "tried": now.isoformat()}}
+    return False
