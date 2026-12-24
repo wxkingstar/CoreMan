@@ -506,15 +506,15 @@ a.name:hover { text-decoration: underline; }
 .k-archive { --c: #8D6E2F; }
 .k-code { --c: #455A9C; }
 .k-text { --c: var(--el-text-color-regular); }
-:global(html.dark) .k-pdf { --c: #F0757B; }
-:global(html.dark) .k-doc { --c: #79A8F2; }
-:global(html.dark) .k-sheet { --c: #5FC98B; }
-:global(html.dark) .k-slide { --c: #F2A35E; }
-:global(html.dark) .k-image { --c: #C38FDB; }
-:global(html.dark) .k-video { --c: #F27BA5; }
-:global(html.dark) .k-audio { --c: #5CC8D2; }
-:global(html.dark) .k-archive { --c: #D2B272; }
-:global(html.dark) .k-code { --c: #94A6E0; }
+:global(html.dark .k-pdf) { --c: #F0757B; }
+:global(html.dark .k-doc) { --c: #79A8F2; }
+:global(html.dark .k-sheet) { --c: #5FC98B; }
+:global(html.dark .k-slide) { --c: #F2A35E; }
+:global(html.dark .k-image) { --c: #C38FDB; }
+:global(html.dark .k-video) { --c: #F27BA5; }
+:global(html.dark .k-audio) { --c: #5CC8D2; }
+:global(html.dark .k-archive) { --c: #D2B272; }
+:global(html.dark .k-code) { --c: #94A6E0; }
 
 .drop {
   box-sizing: border-box; width: 100%; margin-top: 10px; padding: 18px 12px;

@@ -56,6 +56,8 @@ export const catalog = {
 }
 export const bots = {
   list: (params: Query) => call<Page<BotOut>>(http.get('/api/admin/bots', { params })),
+  /** 可见的 AI 员工目前在用的模型 ID。 */
+  usedModels: () => call<string[]>(http.get('/api/admin/bots/models')),
   get: (id: string) => call<BotOut>(http.get(`/api/admin/bots/${id}`)),
   create: (body: BotIn) => call<BotOut>(http.post('/api/admin/bots', body, { timeout: 300000 })),
   /** 只校验不落库：扫码创建飞书应用前先确认员工配置可用。 */
