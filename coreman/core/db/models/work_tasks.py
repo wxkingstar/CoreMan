@@ -42,7 +42,7 @@ WORK_TASK_STATUSES = (
 )
 WORK_TASK_OPEN = ("todo", "in_progress", "waiting", "review")
 WORK_TASK_ACTORS = ("human", "bot", "system")
-WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat")
+WORK_TASK_SOURCES = ("dispatch", "web", "agent", "api", "collaboration", "chat", "system")
 WORK_TASK_PRIORITIES = ("normal", "high", "urgent")
 # 目标类型：operation 把一件事做完即结束；development 改动上线才算结束。调度员牵头时判定。
 WORK_TASK_GOAL_KINDS = ("operation", "development")
@@ -58,7 +58,8 @@ class WorkTask(Base):
             name="status",
         ),
         CheckConstraint(
-            "source IN ('dispatch','web','agent','api','collaboration','chat')", name="source"
+            "source IN ('dispatch','web','agent','api','collaboration','chat','system')",
+            name="source",
         ),
         CheckConstraint("priority IN ('normal','high','urgent')", name="priority"),
         CheckConstraint("start_mode IN ('auto','manual')", name="start_mode"),
@@ -82,6 +83,13 @@ class WorkTask(Base):
             postgresql_where=text("origin_ref IS NOT NULL"),
         ),
         Index("work_tasks_due_idx", "due_at", postgresql_where=text("due_at IS NOT NULL")),
+        Index(
+            "work_tasks_client_request_idx",
+            "client_key",
+            "client_request_id",
+            unique=True,
+            postgresql_where=text("client_key IS NOT NULL"),
+        ),
     )
     id: Mapped[int] = mapped_column(BigInteger, Identity(always=True), primary_key=True)
     code: Mapped[str] = mapped_column(
@@ -165,6 +173,9 @@ class WorkTask(Base):
     claimed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # 镜像的账本记录（`api:<编号>`、`bot_help:<编号>`、`human_help:<编号>`）：只读，在原处处理。
     origin_ref: Mapped[str | None] = mapped_column(Text)
+    # 业务系统用签名接口建的（source=system）：哪个调用方、它给的幂等编号。
+    client_key: Mapped[str | None] = mapped_column(Text)
+    client_request_id: Mapped[str | None] = mapped_column(Text)
     due_reminded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     overdue_notified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
