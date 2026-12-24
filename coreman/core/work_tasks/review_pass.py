@@ -3,6 +3,7 @@
 - 卡片上写明哪天自动通过，前一天提醒一次；没提醒过的不会自动通过。
 - 还有没合并、没关闭的 PR，有没答的问题，有人说过有问题、还没复验，或整件事暂停着的，不自动
   通过：写明原因，隔一天再看。
+- 不拦了以后重新提醒一次、再留一天；整件事暂停着的不提醒，继续以后再提醒。
 - 只算这件事收尾：不记成需求方在合并前的验收（`delivery` 的 accepted），也不算谁同意了合并、
   上线，后面安排给 AI 员工的事也不会跟着开工。
 - 人交付的一直等人验收。以前就在等的（没有 `reminded` 记号），从平台第一次看到起算。
@@ -32,6 +33,7 @@ SOON = timedelta(days=1)
 AGAIN = timedelta(days=1)
 BATCH = 100
 _PR = re.compile(r"https://github\.com/[\w.-]+/[\w.-]+/pull/\d+")
+PAUSED = "整件事暂停着"
 MEANING = "只算这件事收尾，不算需求方验收，也不算同意合并、上线"
 
 
@@ -108,8 +110,12 @@ async def blocked(session: AsyncSession, row: WorkTask) -> str:
 
     root = await delivery.root_of(session, row)
     if progress.is_paused(root):
-        return "整件事暂停着"
+        return PAUSED
     tree = await view.subtree(session, row)
+    for child in tree[1:]:
+        # 收尾会把下面还开着的一起取消：不能在平台合并、发布到一半时停掉它。
+        if progress.shipping(child):
+            return f"{child.code} 平台还在替人合并、发布"
     for asked in view.open_asks(tree[1:]):
         if not service.is_notice(asked):
             return f"{asked.code} 的问题还没人答"
@@ -169,7 +175,7 @@ async def _remind(session: AsyncSession, row: WorkTask, base_url: str) -> None:
     if to is None or not pid:
         return
     text = f"这件事还在等你验收：{escape_markdown(clip(service.question_of(ask), 80))}\n{note(ask)}"
-    key = f"work-task:{row.id}:ask:{ask['id']}:auto_pass_soon"
+    key = f"work-task:{row.id}:ask:{ask['id']}:auto_pass_soon:{ask['auto_pass_at']}"
     if await progress.shows_ask(session, row, to):
         card = await progress.current_card(session, await delivery.root_of(session, row))
         message_id = (card.payload or {}).get("_feishu_message_id") if card is not None else None
@@ -220,11 +226,68 @@ def _hold(session: AsyncSession, row: WorkTask, why: str) -> None:
         _event(session, row, "review_held", f"先不自动通过：{why}")
 
 
-async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
-    """给以前就在等的补上日期，前一天提醒，到点自动通过。返回提醒和通过了几件。"""
+async def _warn(session: AsyncSession, row: WorkTask, now: datetime, base_url: str) -> None:
+    """提醒一次。平台停过、提醒晚了的：提醒之后仍留一天。"""
+    at = max(_at(row.ask or {}) or now, now + SOON)
+    row.ask = {**(row.ask or {}), "reminded": True, "auto_pass_at": at.isoformat()}
+    _event(session, row, "review_auto_pass_soon", "还没人验收，提醒了一次")
+    await _remind(session, row, base_url)
+    await _redraw(session, row, base_url)
+
+
+async def _soon(session: AsyncSession, row: WorkTask, now: datetime, base_url: str) -> bool:
+    """离自动通过还有一天：提醒；整件事暂停着的先不打扰他，隔一天再看。"""
+    why = await blocked(session, row)
+    if not await _lock(session, row):
+        return False
+    _hold(session, row, why)
+    if why != PAUSED:
+        await _warn(session, row, now, base_url)
+        return True
+    row.ask = {**(row.ask or {}), "auto_pass_at": (now + SOON + AGAIN).isoformat()}
+    await _redraw(session, row, base_url)
+    return False
+
+
+async def _due(session: AsyncSession, row: WorkTask, now: datetime, base_url: str) -> bool:
+    """到点了：自动通过，或写明为什么先不。"""
     from coreman.core.work_tasks import flow
 
-    changed = 0
+    why = await blocked(session, row)
+    if not await _lock(session, row):
+        return False
+    held = (row.ask or {}).get("held")
+    _hold(session, row, why)
+    if why:
+        row.ask = {**(row.ask or {}), "auto_pass_at": (now + AGAIN).isoformat()}
+        await _redraw(session, row, base_url)
+        return False
+    if held:
+        # 上次跟他说的是先不自动通过：重新说一次哪天通过。
+        await _warn(session, row, now, base_url)
+        return True
+    before_ask, before_status = row.ask, row.status
+    finish(row, "")
+    text = f"验收 {service.AUTO_PASS_AFTER.days} 天没人回，自动通过：{MEANING}"
+    if left := [x["code"] for x in (before_ask or {}).get("follow") or []]:
+        text += f"。后面安排给 AI 员工的没有开工：{'、'.join(left)}"
+    _event(session, row, "review_auto_pass", text)
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        actor_id=None,
+        base_url=base_url,
+    )
+    return True
+
+
+async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
+    """给以前就在等的补上日期，前一天提醒，到点自动通过。返回提醒和通过了几件。
+
+    每件各自提交：下一件要读 GitHub，不能锁着这一件让人点不动。"""
     for row in await session.scalars(
         _waiting(~WorkTask.ask.has_key("reminded")).with_for_update(skip_locked=True)
     ):
@@ -234,46 +297,15 @@ async def tick(session: AsyncSession, now: datetime, base_url: str) -> int:
             "reminded": False,
         }
         await _redraw(session, row, base_url)
+    await session.commit()
 
+    changed = 0
     due_at = cast(WorkTask.ask["auto_pass_at"].astext, DateTime(timezone=True))
-    unreminded = WorkTask.ask["reminded"].astext == "false"
-    for row in list(await session.scalars(_waiting(unreminded, due_at <= now + SOON))):
-        why = await blocked(session, row)
-        if not await _lock(session, row):
-            continue
-        _hold(session, row, why)
-        # 平台停过、提醒晚了的：提醒之后仍留一天。
-        at = max(_at(row.ask or {}) or now, now + SOON)
-        row.ask = {**(row.ask or {}), "reminded": True, "auto_pass_at": at.isoformat()}
-        _event(session, row, "review_auto_pass_soon", "还没人验收，提醒了一次")
-        await _remind(session, row, base_url)
-        await _redraw(session, row, base_url)
-        changed += 1
-
-    reminded = WorkTask.ask["reminded"].astext == "true"
-    for row in list(await session.scalars(_waiting(reminded, due_at <= now))):
-        why = await blocked(session, row)
-        if not await _lock(session, row):
-            continue
-        if why:
-            _hold(session, row, why)
-            row.ask = {**(row.ask or {}), "auto_pass_at": (now + AGAIN).isoformat()}
-            await _redraw(session, row, base_url)
-            continue
-        before_ask, before_status = row.ask, row.status
-        finish(row, "")
-        text = f"验收 {service.AUTO_PASS_AFTER.days} 天没人回，自动通过：{MEANING}"
-        if left := [x["code"] for x in (before_ask or {}).get("follow") or []]:
-            text += f"。后面安排给 AI 员工的没有开工：{'、'.join(left)}"
-        _event(session, row, "review_auto_pass", text)
-        await session.flush()
-        await flow.settle(
-            session,
-            row,
-            before_ask=before_ask,
-            before_status=before_status,
-            actor_id=None,
-            base_url=base_url,
-        )
-        changed += 1
+    reminded = WorkTask.ask["reminded"].astext
+    for row in list(await session.scalars(_waiting(reminded == "false", due_at <= now + SOON))):
+        changed += await _soon(session, row, now, base_url)
+        await session.commit()
+    for row in list(await session.scalars(_waiting(reminded == "true", due_at <= now))):
+        changed += await _due(session, row, now, base_url)
+        await session.commit()
     return changed

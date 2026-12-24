@@ -72,6 +72,10 @@ async def find(
         # 重新发卡：他看的是这张卡上列的，不再按上一次看过的比。
         for card in cards:
             (card.get("release") or card).pop("seen", None)
+            if action == "release":
+                # 也不沿用「复测通过后再上」：新卡上写的是点同意就直接上线。
+                for key in ("verify", "verify_prs"):
+                    card.pop(key, None)
     return given, {action: merge_review.together(cards)}
 
 

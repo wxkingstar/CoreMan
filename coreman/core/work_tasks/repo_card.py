@@ -343,8 +343,8 @@ async def _releases(
             if ship.repo_of(card) not in on
         ]
     await asyncio.gather(*(ship.note_broken(top, ask) for ask, _ in on_card))
-    for ask, _ in on_card:
-        ship.note_retest(top, ask)
+    for ask, found in on_card:
+        await ship.note_retest(session, top, ask, found)
     return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)
 
 

@@ -140,6 +140,16 @@ async def test_waiting_for_his_confirmation_is_in_the_digest(db_session, monkeyp
     assert await ship_wait.waits(db_session, question) == []
 
 
+async def test_runner_warnings_are_not_what_it_waits_for(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """GitHub 自己加的弃用提示每次运行都有，和在等谁无关。"""
+    old = "Node.js 20 actions are deprecated. The following actions are running on Node.js 20"
+    case, question = await _blocked(db_session, monkeypatch, notice=old)
+    assert GATE in question.waiting_on["human_text"]
+    assert "deprecated" not in question.waiting_on["human_text"]
+
+
 def test_retries_are_never_more_than_fifteen_minutes_apart():
     assert max(ship_steps.RETRY_MINUTES) == 15
 

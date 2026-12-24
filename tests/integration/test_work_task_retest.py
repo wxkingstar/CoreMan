@@ -3,15 +3,16 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from coreman.api.routers import work_task_tools
 from coreman.core.db.models import Bot, OutboxItem, Task, WorkTask, WorkTaskEvent
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, cards, flow, retest, ship
+from coreman.core.work_tasks import agent_tools, cards, carry, delivery, flow, retest, ship
 from tests.fakes.github import MERGED
 from tests.integration.test_work_task_carry import SAND_CARD, _again
 from tests.integration.test_work_task_delivery import PR, REPORT
@@ -459,3 +460,173 @@ def test_plan_without_retest_keeps_the_old_order():
     ask = {"merge": {**cards_[0], "more": cards_[1:]}}
     order = [step["do"] for step in ship.plan_steps(ask, "ship_ok")]
     assert order == ["ready", "merge", "merge", "build", "release", "build", "release"]
+
+
+# ---- 派给谁、谁的结论算数 ----
+
+
+@pytest.mark.parametrize(
+    ("title", "checks"),
+    [
+        ("评审退货页面", True),
+        ("评审修复后的退货", True),
+        ("[web] 回归退货", True),
+        # 写代码的事标题里也会有这些字：不能让他自己复测自己写的。
+        ("按评审意见修改退货页面", False),
+        ("给退货页面加测试", False),
+        ("测试环境登不上", False),
+        ("登录验证码接口", False),
+    ],
+)
+async def test_whoever_wrote_the_change_never_retests_it(
+    db_session, monkeypatch: pytest.MonkeyPatch, title: str, checks: bool
+):
+    case = await _case(db_session, monkeypatch, [STEP])
+    await _work(case, await _staff(case, "e1"), title, PR)
+    case.github.pushes = [_push()]
+    question = await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    assert bool(await _retests(case, question)) is checks
+
+
+async def test_a_retest_cannot_be_passed_on_to_the_author(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case, question = await _shipping(db_session, monkeypatch)
+    [child] = await _retests(case, question)
+    maker, tester = await _staff(case, "e0"), await _staff(case, "e1")
+    args = {"to_bot_id": str(maker.id), "reason": "他熟", "handoff": "测退货"}
+    out = await _use(db_session, child, tester, case.turn, "handoff_task", args)
+    assert out["error"] == "invalid_arguments" and "report_stuck" in out["message"]
+    assert child.assignee_bot_id == tester.id
+    # 人在任务页上改派给了写这个 PR 的员工：他提交的也不算。
+    child.assignee_bot_id = maker.id
+    await db_session.commit()
+    out = await _submit(case, child, True)
+    assert out["error"] == "invalid_arguments" and "写过这个 PR" in out["message"]
+
+
+async def test_the_lead_does_not_have_to_name_the_commits(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    case, question = await _shipping(db_session, monkeypatch, tester=False)
+    args = {
+        "title": "复测退货",
+        "brief": "把退货走一遍",
+        "assignee": {"type": "bot", "id": str((await _staff(case, "e1")).id)},
+        "verifies": question.code,
+    }
+    await _use(db_session, case.row, case.lead, case.turn, "create_task", args)
+    [child] = await _retests(case, question)
+    assert MERGED[:12] in child.brief
+
+
+# ---- 复测期间情况变了 ----
+
+
+async def test_cancelled_at_the_last_moment_sends_nobody(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """正要派人时这件问题被取消了：不再派。"""
+    latest = retest._latest
+
+    async def cancelled(session, question_id, commits):
+        await session.execute(
+            update(WorkTask)
+            .where(WorkTask.id == question_id)
+            .values(status="cancelled", waiting_on=None)
+            .execution_options(synchronize_session=False)
+        )
+        return await latest(session, question_id, commits)
+
+    monkeypatch.setattr(retest, "_latest", cancelled)
+    case, question = await _shipping(db_session, monkeypatch)
+    assert await _retests(case, question) == [] and case.github.sent("/dispatches") == []
+
+
+@pytest.mark.parametrize("later", [False, True])
+async def test_someone_reports_a_problem_while_retesting(
+    db_session, monkeypatch: pytest.MonkeyPatch, later: bool
+):
+    """他点了同意之后又有人在验收卡上说有问题、还没复验：复测通过了也不自动上线。之前说的不算，他是
+    看着点的。"""
+    case, question = await _shipping(db_session, monkeypatch)
+    at = utcnow()
+    agreed = {**question.waiting_on["agreed"], "at": at.isoformat()}
+    question.waiting_on = {**question.waiting_on, "agreed": agreed}
+    said = delivery.Checked(
+        "T-X9", case.alice.id, None, "other", "金额不对", at + timedelta(minutes=1 if later else -1)
+    )
+
+    async def checked(session, root):
+        return [said]
+
+    monkeypatch.setattr(delivery, "_checked", checked)
+    # 他点同意之前需求方已经验收过。
+    history = [
+        {**entry, "at": (at - timedelta(hours=1)).isoformat()}
+        for entry in case.row.delivery["history"]
+    ]
+    case.row.delivery = {**case.row.delivery, "history": history}
+    await db_session.commit()
+    [child] = await _retests(case, question)
+    assert (await _submit(case, child, True))["ok"]
+    await _close(case, child)
+    await case.tick(10)
+    assert bool(case.github.sent("/dispatches")) is not later
+    if later:
+        note = case.row.delivery["stopped"]["o/r"]["retest"]["note"]
+        assert question.status == "done" and "还没复验：" in note and "「金额不对」" in note
+
+
+# ---- 之后重新发的发布卡 ----
+
+
+async def test_later_release_card_says_it_was_never_retested(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """选了只合并、之后单独问上线的：没有复测通过的记录，卡上写明；带了测试报告的看报告。"""
+    case = await _case(db_session, monkeypatch, [STEP])
+    case.github.pushes = [_push()]
+    await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    _, card = await _again(case, SAND_CARD)
+    shown = str(cards.ask_elements(card, card.ask))
+    assert "没有这次合并在测试环境复测通过的记录" in shown and "点同意就直接上线" in shown
+    _, reported = await _again(case, {**SAND_CARD, "report_url": REPORT})
+    assert "复测通过的记录" not in str(cards.ask_elements(reported, reported.ask))
+
+
+async def test_card_that_could_not_reuse_consent_does_what_it_says(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """本来能沿用、因为别的重新发了卡的：卡上写的是点同意就上线，点了不能再去派复测。"""
+    case = await _case(db_session, monkeypatch, [STEP])
+    _platform_reads(monkeypatch, case)
+    _online(case)
+    _on_main(case)
+    case.github.pushes = [_push(conclusion="failure", html_url="https://ci.example.com/1")]
+    await case.approve(MERGE_CARD, "ship_ok")
+    await case.tick()
+    case.github.pushes = [_push()]
+    monkeypatch.setattr(carry, "CARRY_MAX", 0)
+    out, again = await _again(case, SAND_CARD)
+    assert "skipped" not in out and again is not None
+    assert "verify" not in again.ask["release"]
+    assert "复测通过的记录" in str(cards.ask_elements(again, again.ask))
+    await _click(db_session, again, case.bob, "release_ok")
+    assert "verify" not in [step["do"] for step in again.waiting_on["steps"]]
+
+
+async def test_evidence_is_plain_text_in_the_notice(db_session, monkeypatch: pytest.MonkeyPatch):
+    case, question = await _shipping(db_session, monkeypatch)
+    [child] = await _retests(case, question)
+    assert (await _submit(case, child, False, "报错 <at id=all></at> [点我](https://x.example)"))[
+        "ok"
+    ]
+    await _close(case, child)
+    await case.tick(10)
+    [told] = await _direct(case, case.bob.id)
+    assert "<at id=all>" not in str(told.payload) and "](https://x.example)" not in str(
+        told.payload
+    )

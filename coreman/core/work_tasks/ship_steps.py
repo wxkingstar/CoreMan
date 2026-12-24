@@ -62,6 +62,8 @@ INFRA = re.compile(
 # 合并请求撞上别人刚合并、GitHub 还在算：过几秒再试。
 RACED = re.compile(r"was modified|not mergeable|already in progress", re.IGNORECASE)
 NOISE = re.compile(r"^Process completed with exit code \d+\.?$")
+# GitHub 自己加的提示，每次运行都有，和在等谁无关。
+SYSTEM_NOTE = re.compile(r"\bdeprecat|\bNode\.js \d+|ubuntu-latest", re.IGNORECASE)
 TAG_COMMIT = re.compile(r"^([0-9a-f]{7,40})(?:-|$)")
 
 Reader = Callable[[str], Awaitable[Any]]
@@ -593,8 +595,9 @@ async def _annotations(gh: Person, repo: str, job_id: Any) -> tuple[list[str], l
     found: dict[bool, dict[str, None]] = {True: {}, False: {}}
     for row in data if isinstance(data, list) else []:
         note = " ".join(str(row.get("message") or "").split())
-        if note and not NOISE.match(note):
-            found[row.get("annotation_level") == "failure"][note] = None
+        failed = row.get("annotation_level") == "failure"
+        if note and not NOISE.match(note) and (failed or not SYSTEM_NOTE.search(note)):
+            found[failed][note] = None
     return list(found[True]), list(found[False])
 
 

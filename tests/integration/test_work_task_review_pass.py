@@ -86,7 +86,9 @@ async def _events(db_session, row, kind: str) -> list[str]:
 async def _reminders(db_session) -> list[OutboxItem]:
     return list(
         await db_session.scalars(
-            select(OutboxItem).where(OutboxItem.dedupe_key.like("%:auto_pass_soon"))
+            select(OutboxItem)
+            .where(OutboxItem.dedupe_key.like("%:auto_pass_soon%"))
+            .order_by(OutboxItem.id)
         )
     )
 
@@ -194,8 +196,15 @@ async def test_open_or_unreadable_pr_holds_it_back(db_session, github, state):
     await _tick(db_session, at + DAY + timedelta(minutes=2))
     assert await _events(db_session, root, "review_held") == ["先不自动通过：PR #7 还没合并或关闭"]
     assert len(await _reminders(db_session)) == 1
+    # 不拦了：上次告诉他的是「先不自动通过」，重新说一次哪天通过、再留一天。
     github[PR] = "merged"
-    await _tick(db_session, at + 2 * DAY + timedelta(minutes=5))
+    now = at + 2 * DAY + timedelta(minutes=5)
+    await _tick(db_session, now)
+    assert root.status == "review" and not root.ask["held"]
+    assert datetime.fromisoformat(root.ask["auto_pass_at"]) == now + DAY
+    said = (await _reminders(db_session))[1:]
+    assert len(said) == 1 and "还没人验收就自动通过" in said[0].payload["markdown"]
+    await _tick(db_session, now + DAY)
     assert root.status == "done"
 
 
@@ -267,6 +276,95 @@ async def test_paused_goal_is_left_alone(db_session):
     db_session.add(step)
     await db_session.flush()
     assert await review_pass.blocked(db_session, step) == "整件事暂停着"
+
+
+async def test_paused_goal_is_not_nagged_about(db_session):
+    lead, alice, root = await _review(db_session)
+    step = WorkTask(
+        title="改页面",
+        brief="改页面",
+        status="in_progress",
+        parent_id=root.id,
+        root_id=root.id,
+        requester_bot_id=lead.id,
+        principal_user_id=alice.id,
+        reviewer_user_id=alice.id,
+        assignee_bot_id=lead.id,
+    )
+    db_session.add(step)
+    await db_session.flush()
+    service.to_review(step, "页面改好了")
+    root.status, root.ask, root.waiting_on = "waiting", None, {"kind": "paused"}
+    await db_session.commit()
+    at = datetime.fromisoformat(step.ask["auto_pass_at"])
+    await _tick(db_session, at - DAY)
+    await _tick(db_session, at + timedelta(minutes=1))
+    assert (
+        step.status == "review" and await _events(db_session, step, "review_auto_pass_soon") == []
+    )
+    # 继续以后照样先提醒、留一天。
+    root.waiting_on = {"kind": "children", "codes": []}
+    await db_session.commit()
+    now = at + DAY + timedelta(minutes=2)
+    await _tick(db_session, now)
+    assert (
+        step.status == "review"
+        and len(await _events(db_session, step, "review_auto_pass_soon")) == 1
+    )
+    await _tick(db_session, now + DAY)
+    assert step.status == "done"
+
+
+async def test_shipping_below_is_not_cut_off(db_session):
+    """下面平台还在合并、发布：自动通过会把它一并取消，先不通过。"""
+    lead, alice, root = await _review(db_session)
+    step = WorkTask(
+        title="问：发吗",
+        brief="[问题]\n发吗",
+        status="waiting",
+        waiting_on={"kind": "ship", "steps": [], "memo": {}},
+        parent_id=root.id,
+        root_id=root.id,
+        assignee_user_id=alice.id,
+    )
+    db_session.add(step)
+    await db_session.commit()
+    assert "平台还在" in await review_pass.blocked(db_session, root)
+
+
+async def test_one_row_is_not_locked_while_reading_for_the_next(db_session, monkeypatch):
+    """读 GitHub 可能很慢：看下一件之前，前一件已经写好、不锁着，验收人点得动。"""
+    lead, alice, root = await _review(db_session)
+    other = WorkTask(
+        title="改页面",
+        brief="b",
+        status="in_progress",
+        requester_bot_id=lead.id,
+        principal_user_id=alice.id,
+        reviewer_user_id=alice.id,
+        assignee_bot_id=lead.id,
+    )
+    db_session.add(other)
+    await db_session.flush()
+    service.to_review(other, "好了")
+    await db_session.commit()
+    open_changes = []
+
+    async def blocked(session, row):
+        open_changes.append(session.in_transaction() and bool(session.info.get("wrote")))
+        session.info["wrote"] = True
+        return ""
+
+    commit = type(db_session).commit
+
+    async def committed(self):
+        self.info["wrote"] = False
+        await commit(self)
+
+    monkeypatch.setattr(review_pass, "blocked", blocked)
+    monkeypatch.setattr(type(db_session), "commit", committed)
+    await _tick(db_session, datetime.fromisoformat(root.ask["auto_pass_at"]) - DAY / 2)
+    assert open_changes == [False, False]
 
 
 async def test_what_a_person_delivered_never_passes_itself(db_session):

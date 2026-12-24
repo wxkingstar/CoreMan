@@ -120,3 +120,16 @@ def test_answers_on_a_money_card_say_the_release_was_not_agreed():
     assert [(did, agreed) for did, _, agreed in old] == [("merge", True), ("release", True)]
     money = ship.answered({"chosen": "ship_ok", "merge": {**card, "money": "改报价"}})
     assert [(did, agreed) for did, _, agreed in money] == [("merge", True), ("release", False)]
+
+
+async def test_a_card_sent_before_the_upgrade_is_still_the_same_card(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """升级前发出去、还没答的卡没写涉不涉及钱：同样的再问一次不重复发。"""
+    case = await _case(db_session, monkeypatch, [SAND])
+    question = await case.ask(MERGE_CARD)
+    old = {key: value for key, value in question.ask["merge"].items() if key != "money"}
+    question.ask = {**question.ask, "merge": old}
+    await db_session.commit()
+    out = await _tool(case, MERGE_CARD)
+    assert out["skipped"] == "already_asked" and out["code"] == question.code

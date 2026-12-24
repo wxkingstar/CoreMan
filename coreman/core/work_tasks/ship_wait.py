@@ -35,7 +35,7 @@ async def tell(
     to: uuid.UUID | None = None,
 ) -> None:
     """另发一条说清楚：进展卡原地更新不提醒人。群里发起的事发在群里（`to` 在群里的 @ 他）；不在群里
-    的私聊 `to`。同一个 `key` 只发一次。"""
+    的私聊 `to`。`text` 是 markdown，外面来的字先转义；同一个 `key` 只发一次。"""
     from coreman.core.work_tasks import cards
 
     if not base_url:
@@ -75,7 +75,7 @@ async def tell(
         kind="send",
         dedupe_key=dedupe_key,
         target={"user_id": pid},
-        payload={"card": cards.result_card(row, text, base_url)},
+        payload={"card": cards.result_card(row, text, base_url, rich=True)},
     )
 
 

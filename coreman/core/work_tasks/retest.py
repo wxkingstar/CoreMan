@@ -47,13 +47,26 @@ EVIDENCE_MAX = 200
 KEY = "retest"
 VERDICT = "retest_verdict"
 TRIGGER = "retest"
-TESTS = re.compile(r"评审|测试|回归|复测|复验|验证|\b(?:review|test|qa)\b", re.IGNORECASE)
+_CHECK = (
+    r"(?:评审|复测|复验|回归|测试(?!环境|数据|用例|代码|脚本|账号)|验证(?!码|逻辑|规则)"
+    r"|\b(?:review|test|qa)\b)"
+)
+CHECKS = re.compile(_CHECK, re.IGNORECASE)
+# 开头就是评审、测试的，后面写着「修复后的」也是在验；别的带这些字眼的是在写代码。
+CHECKS_FIRST = re.compile(rf"\s*(?:[\[【][^\]】]*[\]】]\s*)?{_CHECK}", re.IGNORECASE)
+MAKES = re.compile(r"修|改|加|补|写|开发|实现|优化|新增|\b(?:fix|add|feat)\b", re.IGNORECASE)
 HOW = (
     "只测，不改代码、不合并、不发布。先确认测试环境跑的版本包含上面的提交，再把这次改动的用例跑一遍。"
     "结论用 submit_verification 提交：passed 写通过没有，evidence 写怎么测的、看到什么（没通过的"
     "写明哪里没过）。它只对这一次合并算数，通过后平台自动接着上线：没有真的测过、环境打不开或版本不对的，"
     "不能写通过。提交之后再用 submit_result 交付。"
 )
+
+
+def checks(title: str) -> bool:
+    """看标题是评审、测试别人写的，不是写代码的：「按评审意见修改」「加测试」「测试环境登不上」都
+    不算，免得让他复测自己写的。"""
+    return bool(CHECKS.search(title)) and bool(CHECKS_FIRST.match(title) or not MAKES.search(title))
 
 
 class Refused(Exception):
@@ -141,6 +154,12 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
             return Later(5)
         detail = said.agent_detail or {}
         kept = {"by": who, "code": given.child.code, "commits": commits}
+        if detail.get("passed") and (wrong := await _disputed(session, job, row)):
+            text = f"{who}复测通过（{given.child.code}），但点同意之后{wrong}"
+            return Failed(
+                f"{text}，没有发布到 {_env(job)}（正式环境）",
+                {"reask": "verify", KEY: {**kept, "passed": False, "note": text}},
+            )
         if detail.get("passed"):
             return Done(
                 f"{who}在测试环境复测通过（{given.child.code}）：{detail['evidence']}",
@@ -159,6 +178,12 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
             {"reask": "verify", KEY: {"commits": commits, "passed": None, "note": text}},
         )
     if given is None and not memo.get("picked"):
+        # 平台做到一半时这件可能刚被取消、暂停：锁住再看一眼。和取消同一个先后锁，先上级再它。
+        if row.parent_id is not None:
+            await session.get(WorkTask, row.parent_id, with_for_update=True)
+        await session.refresh(row, with_for_update=True)
+        if not progress.shipping(row) or "paused" in (row.waiting_on or {}):
+            return Later(POLL)
         memo["picked"] = True
         given = await _assign(session, job, row, commits)
         bot = await session.get(Bot, given.child.assignee_bot_id) if given else None
@@ -180,6 +205,16 @@ async def _look(session: AsyncSession, job: _Job, row: WorkTask) -> Later | Done
     return Later(POLL, f"等牵头的 AI 员工安排测试环境复测，通过后平台接着上线到 {_env(job)}")
 
 
+async def _disputed(session: AsyncSession, job: _Job, row: WorkTask) -> str:
+    """他点了同意之后，有人在验收卡上说这几个 PR 有问题、还没复验：写明是谁；没有是空。"""
+    since = parse_time((job.waiting.get("agreed") or {}).get("at"))
+    root = await delivery.root_of(session, row)
+    for url in job.step.get("prs") or []:
+        if wrong := await delivery.disputed(session, root, str(url), since=since):
+            return "有人验收说有问题、还没复验：" + wrong.split("。", 1)[0].split("：", 1)[-1]
+    return ""
+
+
 def _working(child: WorkTask) -> bool:
     stopped = child.status == "waiting" and (child.waiting_on or {}).get("kind") == "human"
     return child.status in WORK_TASK_OPEN and not stopped
@@ -191,13 +226,11 @@ async def _assign(
     root = await delivery.root_of(session, row)
     prs = [str(url) for url in job.step.get("prs") or []]
     for bot in await _testers(session, root, prs, [str(u) for u in job.step.get("reports") or []]):
-        lines = [f"- {repo}：{sha[:12] or '（读不到提交）'}" for repo, sha in commits.items()]
         brief = "\n".join(
             [
                 f"下面的改动刚合并进主干、构建已经好了，会发到测试环境。上线到 {_env(job)} 之前，"
                 "在测试环境把它复测一遍。",
-                "合并后的提交：",
-                *lines,
+                *_merged(commits),
                 *(["PR：", *(f"- {url}" for url in prs)] if prs else []),
                 *(
                     ["评审和测试报告：", *(f"- {url}" for url in reports)]
@@ -219,6 +252,13 @@ async def _assign(
             continue
         return Assigned(child, row.id, commits)
     return None
+
+
+def _merged(commits: dict[str, str]) -> list[str]:
+    return [
+        "合并后的提交：",
+        *(f"- {repo}：{sha[:12] or '（读不到提交）'}" for repo, sha in commits.items()),
+    ]
 
 
 def _child(row: WorkTask, *, title: str, brief: str) -> WorkTask:
@@ -293,21 +333,28 @@ async def reassign(
     root = await delivery.root_of(session, question)
     if bot.id in await _makers(session, root, list((step_of(question.waiting_on) or {})["prs"])):
         raise Refused(f"「{bot.name}」写过这个 PR，不能自己复测：换一位评审或测试过它的员工")
-    child.brief = f"{child.brief}\n\n{HOW}"
     commits = _commits(question.waiting_on or {})
+    child.brief = "\n".join([child.brief, "", *_merged(commits), "", HOW])
     await open_child(session, question, child, bot, commits, actor=me, by=me.name, parent=parent)
 
 
 async def _makers(session: AsyncSession, root: WorkTask, prs: list[str]) -> set[uuid.UUID]:
     """交付过这几个 PR 的员工（评审、测试它的不算）。"""
+    retests = select(WorkTaskEvent.work_task_id).where(
+        WorkTaskEvent.kind == "created", WorkTaskEvent.agent_detail.has_key(KEY)
+    )
     rows = await session.scalars(
-        select(WorkTask).where(delivery.under(root), WorkTask.assignee_bot_id.is_not(None))
+        select(WorkTask).where(
+            delivery.under(root),
+            WorkTask.assignee_bot_id.is_not(None),
+            WorkTask.id.not_in(retests),
+        )
     )
     return {
         row.assignee_bot_id
         for row in rows
         if row.assignee_bot_id is not None
-        and not TESTS.search(row.title)
+        and not checks(row.title)
         and any(merge_review.same_pr(url, pr) for url in _urls(row) for pr in prs)
     }
 
@@ -379,7 +426,7 @@ async def _testers(
     for row in done:
         if _urls(row) & set(reports):
             rank = 0
-        elif TESTS.search(row.title):
+        elif checks(row.title):
             rank = 1 if touches(row) else 2
         else:
             continue
@@ -504,6 +551,10 @@ async def _open(session: AsyncSession, row: WorkTask) -> Assigned:
         raise Refused("这次复测已经另派了别人，结论以他的为准：直接用 submit_result 交付")
     if await verdict(session, row) is not None:
         raise Refused("结论已经提交过，只认第一次的：直接用 submit_result 交付")
+    # 派出去以后又被改派的（任务页上能改）：换成写它的人，结论也不算。
+    prs = [str(url) for url in (step_of(question.waiting_on) or {}).get("prs") or []]
+    if row.assignee_bot_id in await _makers(session, await delivery.root_of(session, row), prs):
+        raise Refused("你写过这个 PR，不能自己复测：用 report_stuck 说明，请调度员另派一位")
     return given
 
 

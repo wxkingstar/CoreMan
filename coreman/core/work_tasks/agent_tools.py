@@ -492,7 +492,7 @@ DESCRIPTIONS = {
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
         "（做到哪了、结论、还剩什么、产出在哪、踩过的坑、建议下一步）。之后结束这一轮。"
-        "只能转给 AI 员工，而且要等所有子任务和问题都有结果。"
+        "只能转给 AI 员工，而且要等所有子任务和问题都有结果；上线前的复测不能转。"
     ),
     "wait_for": (
         "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
@@ -1269,12 +1269,15 @@ async def _waiting_card(
     """同样的合并卡、发布卡已经发过、还没答的：返回它的编号和链接，不再发一张。`asking` 是新卡的内容
     和放行名单（gate）；没登记放行人的，问的是 `person` 才算同一张。"""
 
+    def shown(card: dict[str, Any], keys: tuple[str, ...]) -> list[Any]:
+        return [card.get(key) or None for key in keys]  # 以前发的卡没有的项，和没填一样
+
     def content(ask: dict[str, Any]) -> list[Any]:
         merges = merge_review.each(ask["merge"]) if ask.get("merge") else []
         releases = merge_review.each(ask["release"]) if ask.get("release") else []
         return [
-            *([merge_review.pr_key(str(m["pr_url"])), *map(m.get, MERGE_SHOWN)] for m in merges),
-            *([ship.repo_of(r), *map(r.get, RELEASE_SHOWN)] for r in releases),
+            *([merge_review.pr_key(str(m["pr_url"])), *shown(m, MERGE_SHOWN)] for m in merges),
+            *([ship.repo_of(r), *shown(r, RELEASE_SHOWN)] for r in releases),
             ask.get("gate") or str(ask.get("to_user_id") or person.id),
         ]
 
@@ -2180,6 +2183,11 @@ async def handoff_task(
     handoff = _long(args, "handoff", "交接包")
     from coreman.core.work_tasks.flow import settled
 
+    if await retest.assigned(session, row):
+        raise Invalid(
+            "上线前的复测不能自己转给别人，换了人结论不算：测不了的用 report_stuck 说明，"
+            "请调度员另派一位"
+        )
     pending = await session.scalar(
         select(WorkTask.id).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
     )

@@ -44,6 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from coreman.core.audit import record_audit
 from coreman.core.auth.system_access import SubjectUnavailable, token_subject
 from coreman.core.auth.token_providers import TokenProviderError
+from coreman.core.chat.liveness import escape_markdown
 from coreman.core.db.models import (
     BusinessSystem,
     CredentialRequest,
@@ -2490,11 +2491,22 @@ def _after_retest(waiting: dict[str, Any], tested: dict[str, Any], many: bool) -
     )
 
 
-def note_retest(root: WorkTask | None, release: dict[str, Any]) -> None:
-    """发布卡：这次合并在上线前的复测没通过、没等到结论的，写明。"""
+async def note_retest(
+    session: AsyncSession, root: WorkTask | None, release: dict[str, Any], found: RepoGate | None
+) -> None:
+    """发布卡：这次合并在上线前的复测没通过、没等到结论的，写明；要先复测的仓库还没有通过记录的
+    （只合并的、停在构建上的）也写明。带了测试报告的他自己看报告。"""
     known = stopped(root, release).get("retest") or {}
     if known.get("note") and known.get("sha") == str(release.get("merge_sha") or ""):
         release["retest"] = known["note"]
+        return
+    sha = str(release.get("merge_sha") or "")
+    # 发指定版本、发前一个环境验过的、退回旧版的，都不是把这次合并一步发上去。
+    one_step = release.get("last") and not any(k in release for k in ("before", "tag", "replaces"))
+    if root is None or not sha or not one_step or release.get("report_url") or not _verifies(found):
+        return
+    if not await retest.passed(session, root, repo_of(release), sha):
+        release["retest"] = "没有这次合并在测试环境复测通过的记录"
 
 
 def _several(step: dict[str, Any]) -> bool:
@@ -2578,7 +2590,7 @@ async def _finish(
         await ship_wait.tell(
             session,
             row,
-            f"{row.code}：{result.line}。可以换人复测；你看过认为可以直接上的，"
+            f"{row.code}：{escape_markdown(result.line)}。可以换人复测；你看过认为可以直接上的，"
             "AI 员工会发一张发布卡，点同意就上线。",
             key="retest",
             base_url=base_url,
