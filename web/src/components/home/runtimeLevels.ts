@@ -51,7 +51,7 @@ export function availableProviders(node: RuntimeNode, now: number) {
   return BACKENDS.filter(provider => {
     const cap = node.capabilities[provider]
     // 纯外部 API 节点没有订阅登录，但只要有有效外部供应商绑定，照样算可用底座。
-    const externalOnly = !!cap?.installed && cap.login !== 'ready' && relays.some(backend =>
+    const externalOnly = !!cap?.installed && cap.custom_provider_v1 === true && cap.login !== 'ready' && relays.some(backend =>
       backend.model_provider === provider && backend.is_active && hasValidProviderBinding(backend)
       && backend.effective_models.length > 0)
     if (!cap?.installed || (cap.login !== 'ready' && !externalOnly)) return false

@@ -132,6 +132,10 @@ function addModel() {
   form.models.push({ id: '', display_name: '', supports_xhigh: false, supports_max: false })
 }
 
+function onExtraHeadersInvalid(message: string) {
+  ElMessage.error(message)
+}
+
 function removeModel(index: number) {
   form.models.splice(index, 1)
 }
@@ -546,7 +550,10 @@ defineExpose({
             class="full-width"
             data-test="provider-extra-headers"
           >
-            <EnvVarsEditor v-model="form.extra_headers" />
+            <EnvVarsEditor
+              v-model="form.extra_headers"
+              @invalid="onExtraHeadersInvalid"
+            />
           </div>
           <p class="field-hint">
             {{ t('modelProviders.form.extraHeadersHint') }}
