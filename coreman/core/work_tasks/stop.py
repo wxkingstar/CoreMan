@@ -12,7 +12,7 @@ from coreman.core.bus import tasks
 from coreman.core.chat import background_runs
 from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import Task, WorkTask
-from coreman.core.work_tasks import progress
+from coreman.core.work_tasks import cascade, progress
 from coreman.core.work_tasks.service import WorkTaskError
 
 # 新员工隔几秒看一次旧的停了没有；看这么多次还没停（节点失联）就不再等，照常开。
@@ -70,3 +70,9 @@ def refuse_shipping(row: WorkTask) -> None:
     """平台正在以他的身份合并、发布：做到一半不能取消、不能换人。停下来等他本人的可以。"""
     if progress.step_kind(row, []) == "running" and progress.shipping(row):
         raise WorkTaskError(409, f"{row.code} 平台正在合并或发布，做完再取消或转交")
+
+
+async def refuse_shipping_below(session: AsyncSession, row: WorkTask) -> None:
+    """取消会连着取消下面没结束的（见 cascade）：合并、发布记在问人的那件子任务上，一样不能打断。"""
+    for item in await cascade.open_descendants(session, row):
+        refuse_shipping(item)

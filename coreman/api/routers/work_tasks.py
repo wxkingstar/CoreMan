@@ -625,8 +625,10 @@ async def comment_work_task(
         await service.comment(session, row, user, body.text)
         # AI 员工停下来等人（卡住、等确认）时，补的话直接交回它接着做：补话的人是触发人，
         # 以他的身份做（谁叫开工就以谁的身份做）。在等子任务时，能管这件事的人补的话也交回它。
+        # 员工在自己这一轮里用他登录过的命令行写的进展，不把自己再叫起来。
         text = body.text.strip()
-        if not await execute.resume(session, row, user, text):
+        own = not on_page(request) and await people.by_itself(session, [row], user)
+        if own or not await execute.resume(session, row, user, text):
             # 被等的子任务上，代表人、验收人或接手的人补的话：交回在等它的调度员。
             await execute.tell_parent(session, row, user, text)
 
@@ -690,7 +692,7 @@ async def update_work_task(
     async def op(row: WorkTask) -> None:
         was = people.stated(row)
         await service.update(session, row, user, fields=body.model_dump(exclude_unset=True))
-        await people.edited(session, row, user, was)
+        await people.edited(session, row, user, was, on_page=on_page(request))
 
     return await _act(request, session, user, code, op)
 
@@ -844,5 +846,6 @@ async def upload_attachment(
             user,
             added["filename"],
             base_url=request.app.state.settings.public_base_url,
+            on_page=on_page(request),
         )
     return {"code": 0, "data": added}

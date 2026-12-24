@@ -21,6 +21,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.work_tasks import agent_tools, attachments
 from tests.api.conftest import login_as
+from tests.api.my_assistant_helpers import as_cli
 from tests.integration.worker_helpers import seed_bot
 
 CHAT = "oc_files"
@@ -226,6 +227,30 @@ async def test_an_uploaded_file_is_told_to_the_agent_once(
     turn = (await db_session.scalars(select(Task))).one()
     assert turn.session_key == f"work:{row.code}" and turn.payload["work_trigger"] == "edited"
     assert turn.payload["work_note"].count("报价.pdf") == 1
+
+
+async def test_a_file_the_agent_uploads_itself_wakes_nobody(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    alice = await login_as(client, db_session, display_name="alice")
+    db_session.add(UserIdentity(user_id=alice.id, platform="feishu", platform_user_id="ou_alice"))
+    row = await _task(db_session, principal_user_id=alice.id, claimed_at=datetime.now(UTC))
+    db_session.add(
+        Task(
+            bot_id=row.assignee_bot_id,
+            kind="chat",
+            user_id=alice.id,
+            session_key=f"work:{row.code}",
+            status="running",
+            payload={"work_task_id": row.id},
+        )
+    )
+    await db_session.commit()
+    await as_cli(client, db_session, alice)
+    files = {"file": ("结果.pdf", b"%PDF result", "application/pdf")}
+    sent = await client.post(f"/api/admin/work-tasks/{row.code}/attachments", files=files)
+    assert sent.status_code == 200, sent.text
+    assert [turn.status for turn in await db_session.scalars(select(Task))] == ["running"]
 
 
 async def test_attachments_are_kept_90_days_after_the_task_closes(

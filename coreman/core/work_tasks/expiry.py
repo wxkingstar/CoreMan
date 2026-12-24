@@ -38,7 +38,7 @@ from coreman.core.db.models import (
 )
 from coreman.core.feishu_docs.confirm import KIND as GROUP_WRITE_KIND
 from coreman.core.systems_catalog import confirm
-from coreman.core.work_tasks import later, one_by_one, people, progress, waits, wakeups
+from coreman.core.work_tasks import later, one_by_one, progress, waits, wakeups
 from coreman.core.work_tasks.service import add_event, clip, name_of
 
 TRIGGER = "expired"
@@ -280,9 +280,9 @@ async def _waited_on(session: AsyncSession, row: WorkTask, items: list[Lapsed]) 
         .order_by(WorkTaskRun.id.desc())
         .limit(1)
     )
-    marked = waiting.get("write_card") or waiting.get("credential")
-    asked = str(waiting.get("human_text") or "").startswith(people.WANTS)
-    if last not in turns and not (row.status == "waiting" and (marked or asked)):
+    # 后来的一轮停下来要别的材料：等的不是这张卡。
+    marked = row.status == "waiting" and (waiting.get("write_card") or waiting.get("credential"))
+    if last not in turns and not marked:
         return False
     return not await _another_open(session, row)
 

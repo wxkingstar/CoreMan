@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import gate
+from coreman.core.work_tasks import gate, unsettled
 
 TITLE_MAX = 30
 SUMMARY_MAX = 60
@@ -708,6 +708,7 @@ async def assign(
     from coreman.core.work_tasks import stop  # 它引用本模块
 
     stop.refuse_shipping(row)
+    unsettled.drop(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
     before = await assignee_name(session, row)
     if target.kind == "bot":
@@ -1076,6 +1077,7 @@ async def cancel(session: AsyncSession, row: WorkTask, user: User, reason: str) 
     from coreman.core.work_tasks import stop  # 它引用本模块
 
     stop.refuse_shipping(row)
+    await stop.refuse_shipping_below(session, row)
     await stop.stop_turns(session, row, f"{row.code} 已取消")
     row.status, row.ask, row.waiting_on, row.closed_at = "cancelled", None, None, now()
     human_event(
@@ -1093,6 +1095,7 @@ async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str =
     row.closed_at, row.ask, row.waiting_on = None, None, None
     # 上次催过的不算：重开后快到期、过期了照样提醒。
     row.due_reminded_at, row.overdue_notified_at = None, None
+    unsettled.drop(row)
     if row.assignee_bot_id:
         row.status, row.claimed_at = "todo", None
     elif row.assignee_user_id:

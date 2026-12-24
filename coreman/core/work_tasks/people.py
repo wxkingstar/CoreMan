@@ -6,6 +6,7 @@
 - 暂停中、停着等额度或等人办一件有时限的事时只记，跟着之后那一轮一起交（见 later）。
 
 谁改的就以谁的身份做，和补充一样（见 `execute.resume`）；管不了这件事的人传的附件只记在经过里。
+员工在自己这一轮里用他登录过的命令行改的、传的，不把自己再叫起来（见 `by_itself`）。
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from coreman.core.work_tasks import (
     progress,
     service,
     turns,
+    unsettled,
     view,
     waits,
     wakeups,
@@ -42,6 +44,8 @@ TRIGGER = "edited"
 GATHER = timedelta(seconds=30)
 GATHER_MAX = timedelta(minutes=2)
 SINCE = "since"
+# 那一轮里有他传的附件：接着传的也交给那一件。
+FILES = "files"
 OLD_MAX = 200
 NEW_MAX = 600
 # 员工停下来要材料时，`waiting_on` 里给人看的那句的开头（见 worker 的 `settle_turn`）。
@@ -90,20 +94,38 @@ def _changes(was: Stated, row: WorkTask) -> list[str]:
     return lines
 
 
-async def edited(session: AsyncSession, row: WorkTask, user: User, was: Stated) -> None:
+async def by_itself(session: AsyncSession, rows: list[WorkTask], user: User) -> bool:
+    """不是在页面上来的一次改动（命令行、令牌都可能在员工手里）：这几件里正有一轮以他的身份在跑，
+    多半是员工自己动的手。没有在跑的就当是他本人。"""
+    found = await session.scalar(
+        select(Task.id)
+        .where(
+            Task.session_key.in_([work_session_key(row.code) for row in rows]),
+            Task.status.in_(tasks.ACTIVE),
+            Task.user_id == user.id,
+        )
+        .limit(1)
+    )
+    return found is not None
+
+
+async def edited(
+    session: AsyncSession, row: WorkTask, user: User, was: Stated, *, on_page: bool = True
+) -> None:
     """改完之后：做这件事的员工看得到的几样变了，叫它按新的接着做。优先级、验收这些不叫。"""
     lines = _changes(was, row)
     if not lines:
         return
     if row.status == "review" and all(line.startswith("- 截止时间") for line in lines):
         return  # 已经交付、在等验收：只改了截止时间，没有要重做的。
-    await _tell(
-        session,
-        row,
-        user,
+    said = (
         f"{name_of(user)}在任务页改了这件事，按现在的接着做，已经做了的、和现在的要求对不上的改过来：\n"
-        + "\n".join(lines),
+        + "\n".join(lines)
     )
+    if not on_page and await by_itself(session, [row], user):
+        later.keep(row, f"{TRIGGER}:{uuid.uuid4().hex}", said)
+        return
+    await _tell(session, row, user, said)
 
 
 # ---- 附件 ---------------------
@@ -117,6 +139,7 @@ async def attached(
     filename: str,
     *,
     base_url: str,
+    on_page: bool = True,
 ) -> None:
     """任务页上传了附件（调用方已提交）：交给正在等材料的那件，没有就交给整件事的执行员工。
 
@@ -127,6 +150,8 @@ async def attached(
     if root is None:
         return
     tree = await view.subtree(session, root)
+    if not on_page and await by_itself(session, tree, user):
+        return
     targets = await _for_material(session, tree, code, user) or [root]
     ids = [row.id for row in targets]
     await session.commit()
@@ -141,7 +166,7 @@ async def attached(
             service.can_manage(row, user) or (_wants(row) and service.wakeable(row, user))
         ):
             before_ask, before_status = row.ask, row.status
-            await _tell(session, row, user, said)
+            await _tell(session, row, user, said, files=True)
             await flow.settle(
                 session,
                 row,
@@ -167,27 +192,35 @@ def _wants(row: WorkTask) -> bool:
 async def _for_material(
     session: AsyncSession, tree: list[WorkTask], code: str, user: User
 ) -> list[WorkTask]:
-    # 他刚传过一个、那一轮还没开始：接着传的也交给那一件。
-    keys = set(
-        await session.scalars(
-            select(Task.session_key).where(
-                Task.session_key.in_([work_session_key(row.code) for row in tree]),
-                *_gathered_by(user),
-            )
+    # 他刚改过、传过，那一轮还没开始的几件（值：里面有没有他传的附件），接着传的能并进去。
+    gathering: dict[str, bool] = {}
+    for key, by in await session.execute(
+        select(Task.session_key, Task.payload["work_triggered_by"]).where(
+            Task.session_key.in_([work_session_key(row.code) for row in tree]),
+            *_gathered_by(user),
         )
-    )
-    if gathering := [row for row in tree if work_session_key(row.code) in keys]:
-        return gathering
+    ):
+        gathering[key] = gathering.get(key, False) or bool(by.get(FILES))
+    # 停在哪件的页面传的：它在等材料，或他刚改过它（一改就排上了，不再算「等补充」）。
+    # 顶层的页面上谁的材料都会传，刚改过它不算。
+    here = [
+        row
+        for row in tree
+        if row.code == code
+        and (_wants(row) or (row.parent_id is not None and work_session_key(row.code) in gathering))
+    ]
     asking = [row for row in tree if _wants(row)]
-    here = [row for row in asking if row.code == code]
     his = [row for row in asking if (row.waiting_on or {}).get("user_id") == str(user.id)]
-    return here or his or asking
+    sent = [row for row in tree if gathering.get(work_session_key(row.code))]
+    return here or his or sent or asking
 
 
 # ---- 叫执行员工 ---------------------
 
 
-async def _tell(session: AsyncSession, row: WorkTask, user: User, said: str) -> None:
+async def _tell(
+    session: AsyncSession, row: WorkTask, user: User, said: str, *, files: bool = False
+) -> None:
     """把这段话交给 `row` 的执行员工，排在它在跑的那一轮后面。调用方已锁住这一行、核对过权限。
 
     在等的子任务、CI、约好的时间、没答的卡照旧等（见 waits）。没开工的、已结束的不用叫：开工时
@@ -204,7 +237,7 @@ async def _tell(session: AsyncSession, row: WorkTask, user: User, said: str) -> 
     if _not_now(row):
         later.keep(row, f"{TRIGGER}:{uuid.uuid4().hex}", said)
         return
-    if await _join(session, row, user, said):
+    if await _join(session, row, user, said, files):
         return
     note = said
     if service.waiting_for_children(row):
@@ -228,6 +261,7 @@ async def _tell(session: AsyncSession, row: WorkTask, user: User, said: str) -> 
                     "user_id": str(user.id),
                     "name": name_of(user),
                     SINCE: now().isoformat(),
+                    **({FILES: True} if files else {}),
                 },
                 note=note,
                 silent=row.requester_bot_id is not None or progress.group_root(row),
@@ -295,13 +329,16 @@ async def _gathering(
     return found
 
 
-async def _join(session: AsyncSession, row: WorkTask, user: User, said: str) -> bool:
+async def _join(session: AsyncSession, row: WorkTask, user: User, said: str, files: bool) -> bool:
     """他刚改过、那一轮还没开始：并进去，再等一会儿看他还改不改。"""
     turn = await _gathering(session, row, user)
     if turn is None:
         return False
     _write(turn, lambda note: turns.join(note, said))
-    since = datetime.fromisoformat(turn.payload["work_triggered_by"][SINCE])
+    by = turn.payload["work_triggered_by"]
+    if files:
+        turn.payload = {**turn.payload, "work_triggered_by": {**by, FILES: True}}
+    since = datetime.fromisoformat(by[SINCE])
     turn.run_after = min(now() + GATHER, since + GATHER_MAX)
     return True
 
@@ -311,6 +348,13 @@ async def _join(session: AsyncSession, row: WorkTask, user: User, said: str) -> 
 
 async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str) -> str:
     """重开之后：AI 员工当场接着做，接手的是人就重新发卡问他。返回没能开工的原因，开成了是空串。"""
+    parent = await session.get(WorkTask, row.parent_id) if row.parent_id else None
+    why = ""
+    if parent is not None and parent.status not in WORK_TASK_OPEN:
+        why = f"上级任务 {parent.code} 已结束，没人等这件的结果"
+    if why and progress.is_question(row):
+        _not_started(session, row, why)
+        return why
     if row.assignee_user_id is not None:
         # 他自己重开自己手上的事，不用再问他接不接；重开他答过的问题是要重新答。
         if row.assignee_user_id != user.id or progress.is_question(row):
@@ -319,11 +363,7 @@ async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str
     bot = await session.get(Bot, row.assignee_bot_id) if row.assignee_bot_id else None
     if bot is None:
         return ""
-    why = ""
-    parent = await session.get(WorkTask, row.parent_id) if row.parent_id else None
-    if parent is not None and parent.status not in WORK_TASK_OPEN:
-        why = f"上级任务 {parent.code} 已结束，没人等这件的结果"
-    else:
+    if not why:
         note = f"{name_of(user)}把这件事重开了" + (
             f"：{reason.strip()}" if reason.strip() else "。"
         )
@@ -347,16 +387,22 @@ async def reopened(session: AsyncSession, row: WorkTask, user: User, reason: str
     if why:
         # 开不了：留着等人叫它，任务页上有「开工」。
         row.start_mode = "manual"
-        add_event(
-            session,
-            row,
-            kind="start_failed",
-            actor_type="system",
-            actor_id=None,
-            human_text=clip(f"重开后没有自动开工：{why}", 200),
-            detail={"reason": why},
-        )
+        _not_started(session, row, why)
     return why
+
+
+def _not_started(session: AsyncSession, row: WorkTask, why: str) -> None:
+    add_event(
+        session,
+        row,
+        kind="start_failed",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(
+            f"重开后没有{'重新问他' if progress.is_question(row) else '自动开工'}：{why}", 200
+        ),
+        detail={"reason": why},
+    )
 
 
 async def _ask_again(session: AsyncSession, row: WorkTask, user: User, reason: str) -> None:
@@ -413,17 +459,9 @@ async def added(session: AsyncSession, row: WorkTask, user: User, said: str, sil
     return True
 
 
-async def ended_with_more(
-    session: AsyncSession, row: WorkTask, turn_id: int, *, result: str, asked: str
-) -> None:
-    """这一轮结束时后面已经排着一轮（有人补了话、改了要求）：以那一轮为准，但这一轮的事不能丢。
-
-    `result`：这一轮交付的结果，照样记下；`asked`：这一轮发出去、还没人处理的卡或表单。都写在
-    后面那一轮的说明最前面，由它决定要不要改、要不要接着等。
-    """
-    if not result and not asked:
-        return
-    following = await session.scalar(
+async def following(session: AsyncSession, row: WorkTask, turn_id: int) -> Task | None:
+    """排在 `turn_id` 后面、还没开始的下一轮，锁住返回。"""
+    found: Task | None = await session.scalar(
         select(Task)
         .where(
             Task.bot_id == row.assignee_bot_id,
@@ -438,6 +476,57 @@ async def ended_with_more(
         .with_for_update(key_share=True)
         .execution_options(populate_existing=True)
     )
+    return found
+
+
+async def kept_for_next(
+    session: AsyncSession,
+    row: WorkTask,
+    turn_id: int,
+    turn: Task,
+    decided: str,
+    *,
+    reply: str,
+    status: str,
+    waiting: dict[str, Any] | None,
+) -> None:
+    """这一轮收尾时后面已经排着一轮（`turn`）：它定下来的（`decided`）先留着，写在后面那一轮说明的
+    最前面。那一轮只答一句就照留着的办，要改就重新收尾（见 `unsettled`）。"""
+    _, delivered, result = decided.partition("刚交付过：")
+    if delivered:
+        row.summary = clip(result, service.SUMMARY_MAX)
+    event = add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="system",
+        actor_id=None,
+        human_text=clip(f"这一轮{decided}；之后又有新的话，处理完再定", 200),
+        detail={"reply": reply},
+        chat_task_id=turn_id,
+    )
+    await session.flush()
+    unsettled.hold(row, turn=turn_id, event=event.id, status=status, waiting=waiting)
+    head = (
+        f"你上一轮{decided}。\n那一轮开始之后又有下面的事。要改、或能接着往下做了，就做完重新收尾"
+        "（交付、请批准、报卡住都按新的再来一次）；不用改就直接回答，平台照上一轮的办，不用再写一遍。"
+    )
+    _write(turn, lambda note: turns.join(head, note))
+
+
+async def ended_with_more(
+    session: AsyncSession,
+    row: WorkTask,
+    turn_id: int,
+    turn: Task | None,
+    *,
+    result: str,
+    asked: str,
+) -> None:
+    """同上，但那一轮不留（牵头的、没跑成的）：以后面那一轮（`turn`）为准，只把这一轮的事告诉它。
+
+    `result`：这一轮交付的结果，照样记下；`asked`：这一轮发出去、还没人处理的卡或表单。
+    """
     heads = []
     if result:
         row.summary = clip(result, service.SUMMARY_MAX)
@@ -460,9 +549,8 @@ async def ended_with_more(
             f"你上一轮发出的{asked}还没人处理，仍然有效，他处理完平台会交回你：没处理之前不算做完，"
             "还要等就在回复第一行写「还缺：…」。"
         )
-    if following is not None:
-        head = "\n".join(heads)
-        _write(following, lambda note: turns.join(head, note))
+    if turn is not None and heads:
+        _write(turn, lambda note: turns.join(*heads, note))
 
 
 def _write(turn: Task, change: Callable[[str], str]) -> None:

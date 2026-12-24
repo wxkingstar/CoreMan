@@ -18,7 +18,9 @@ from coreman.core.db.models import (
     FeishuDocConsent,
     InteractionState,
     OutboxItem,
+    RuntimeNode,
     Task,
+    UserReached,
     WorkTask,
     WorkTaskEvent,
 )
@@ -27,6 +29,7 @@ from coreman.core.personal_credentials import service as credentials
 from coreman.core.systems_catalog import confirm
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import (
+    approval,
     execute,
     expiry,
     feishu_access,
@@ -35,9 +38,13 @@ from coreman.core.work_tasks import (
     people,
     service,
     stop,
+    turns,
+    unsettled,
     waits,
+    wakeups,
 )
 from coreman.runtime.worker.chat import work
+from tests.integration.test_work_task_approval import PLAN
 from tests.integration.test_work_task_control import _click
 from tests.integration.test_work_task_github_hooks import _latest_turn, _turns
 from tests.integration.test_work_task_group_create import BASE, _person
@@ -917,3 +924,374 @@ async def test_the_feishu_answer_given_while_paused_is_kept(db_session, monkeypa
     assert not await feishu_access.wake(s.db, grant, "alice已同意", s.alice)
     assert s.row.waiting_on["kind"] == "paused" and await _turns(s.db, s.row) == []
     assert "alice已同意" in github_hooks.take_wakes(s.row)
+
+
+# ---- 后面还排着一轮时，这一轮定下来的先留着 ----------------------------------------
+
+
+DELIVERED = {
+    "result": "对账差 3 单，明细在表里",
+    "output": "https://example.com/sheet",
+    "report": "# 汇报",
+    "digest": "差 3 单",
+}
+STUCK = {"reason": "没有导出权限，要管理员开通", "human_only": "只有管理员有权限"}
+
+
+async def _then_a_word(s, body: str, said: str = "辛苦了，今天能弄完吗") -> Task:
+    """这一轮正在跑时他说了一句，这一轮以 `body` 收尾；返回后面那一轮，已经开始。"""
+    assert await _comment(s, said)
+    await _ends(s, s.turn, body)
+    assert s.row.status == "waiting" and s.row.waiting_on["kind"] == "queue"
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    return turn
+
+
+async def _tool(s, turn: Task, name: str, args: dict) -> None:
+    done = await _use(s.db, s.row, s.lead, turn, name, args)
+    assert done.get("ok"), done
+
+
+@pytest.mark.parametrize("how", ["submit", "say"])
+async def test_a_chatty_answer_does_not_replace_the_delivery(db_session, monkeypatch, how):
+    s = await _employee(db_session, monkeypatch)
+    body = f"{s.row.code} 完成：{DELIVERED['result']}"
+    if how == "submit":
+        await _tool(s, s.turn, "submit_result", DELIVERED)
+        body = "交了。"
+    turn = await _then_a_word(s, body)
+    assert "不用再写一遍" in turn.payload["work_note"]
+    await _ends(s, turn, "不客气，有问题再叫我。")
+    assert (s.row.status, s.row.summary) == ("done", DELIVERED["result"])
+    assert DELIVERED["result"] in await flow._child_result(s.db, s.row)
+    # 它答的那句留在经过里。
+    assert any("不客气" in e.human_text for e in await _events(s, "comment"))
+
+
+async def test_a_delivery_to_be_reviewed_goes_to_the_reviewer(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    s.row.review_required, s.row.reviewer_user_id = True, s.bob.id
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    turn = await _then_a_word(s, "交了。")
+    await _ends(s, turn, "不客气。")
+    assert s.row.status == "review" and s.row.ask["to_user_id"] == str(s.bob.id)
+    assert s.row.summary == DELIVERED["result"]
+
+
+async def test_a_new_delivery_replaces_the_one_kept(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    turn = await _then_a_word(s, "交了。", "再查一遍上周的")
+    await _tool(s, turn, "submit_result", {**DELIVERED, "result": "差 4 单"})
+    await _ends(s, turn, "重新交了。")
+    assert (s.row.status, s.row.summary) == ("done", "差 4 单")
+    # 重开后那一轮只答了一句：不会翻出以前留着的。
+    await _reopen(s)
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    await _ends(s, turn, "重新核对过，没有差。")
+    assert s.row.summary == "重新核对过，没有差。"
+
+
+async def test_a_word_that_could_not_be_handled_leaves_the_delivery(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    s.db.add(UserReached(bot_id=s.lead.id, user_id=s.alice.id, platform_chat_id="oc_dm"))
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    turn = await _then_a_word(s, "交了。")
+    await _ends(s, turn, "模型报错", log_status="error", error_code="bad")
+    assert (s.row.status, s.row.summary) == ("done", DELIVERED["result"])
+    # 说的话没处理成：写在经过里，也告诉说话的人。
+    assert "没做成" in (await _events(s, "failed"))[-1].human_text
+    told = await s.db.scalars(select(OutboxItem.payload["markdown"].astext))
+    assert any("请再说一次" in (text or "") for text in told)
+
+
+async def test_a_word_cut_short_is_done_again_before_the_delivery_counts(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    turn = await _then_a_word(s, "交了。")
+    await _ends(s, turn, "", log_status="error", error_code="RelayError")
+    assert s.row.status == "waiting" and s.row.waiting_on["kind"] == "retry"
+    for node in await s.db.scalars(select(RuntimeNode)):
+        node.heartbeat_at = utcnow() + timedelta(days=30)
+    await s.db.commit()
+    assert await wakeups.tick(s.db, utcnow() + timedelta(minutes=5), BASE) == 1
+    await s.db.refresh(s.row)
+    (again,) = await _turns(s.db, s.row)
+    assert "辛苦了" in again.payload["work_note"]
+    await _opens(s, again)
+    await _ends(s, again, "不客气。")
+    assert (s.row.status, s.row.summary) == ("done", DELIVERED["result"])
+
+
+async def test_an_approval_asked_for_meanwhile_is_still_asked(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "request_approval", PLAN)
+    turn = await _then_a_word(s, "等你批准。")
+    assert "请人批准" in turn.payload["work_note"] and PLAN["action"] in turn.payload["work_note"]
+    assert await _events(s, approval.UNSENT) == []
+    await _ends(s, turn, "今天可以弄完。")
+    assert s.row.status == "waiting" and s.row.ask["kind"] == "approve"
+    assert s.row.ask["action"] == PLAN["action"]
+
+
+async def test_an_approval_given_up_is_written_down(db_session, monkeypatch):
+    """后面那一轮换了做法、直接交付：之前请的批准没发出，记一笔，下一轮不会以为批过。"""
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "request_approval", PLAN)
+    turn = await _then_a_word(s, "等你批准。", "不用改状态了")
+    await _ends(s, turn, f"{s.row.code} 完成：没有改状态")
+    assert s.row.status == "done" and len(await _events(s, approval.UNSENT)) == 1
+
+
+async def test_being_stuck_is_not_talked_away(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    s.row.requester_bot_id = None  # 直接派给它的事：卡住了发卡给人
+    await _tool(s, s.turn, "report_stuck", {**STUCK, "handler_id": str(s.bob.id)})
+    turn = await _then_a_word(s, f"{s.row.code} 卡住了：没有导出权限")
+    await _ends(s, turn, "不客气。")
+    assert s.row.status == "waiting" and s.row.ask["to_user_id"] == str(s.bob.id)
+    assert STUCK["reason"] in s.row.ask["reason"]
+
+
+async def test_what_is_missing_is_not_talked_away(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    turn = await _then_a_word(s, "还缺：最新价目表，请 alice 发")
+    await _ends(s, turn, "不客气。")
+    assert s.row.status == "waiting"
+    assert s.row.waiting_on["human_text"] == "等补充：最新价目表，请 alice 发"
+
+
+@pytest.mark.parametrize("how", ["write_card", "form"])
+async def test_a_card_still_out_is_waited_for_after_the_word(db_session, monkeypatch, how):
+    s = await _employee(db_session, monkeypatch)
+    if how == "write_card":
+        state = _staged(s, s.turn)
+    else:
+        s.db.add(
+            CredentialRequest(
+                origin_task_id=s.turn.id,
+                user_id=s.alice.id,
+                bot_id=s.lead.id,
+                origin_kind="chat",
+                origin_chat_id=f"work:{s.row.code}",
+                origin_chat_type="single",
+                fields=[{"key": "API_KEY", "label": "k", "secret": True}],
+                expires_at=utcnow() + HOUR,
+            )
+        )
+    await s.db.flush()
+    assert await _comment(s, "辛苦了")
+    await _ends(s, s.turn, "提交了，等你处理。")
+    if how == "write_card":
+        await confirm.send_card(s.db, state, {"card": 1}, now=utcnow())  # 一轮结束时发出
+        await _delivered(s, state.state["card_key"])
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    await _ends(s, turn, "不客气。")
+    assert s.row.status == "waiting" and s.row.waiting_on["user_id"] == str(s.alice.id)
+    assert s.row.waiting_on.get("write_card" if how == "write_card" else "credential")
+    if how == "write_card":
+        # 他点了：续接的那一轮说了算。
+        await confirm.resume(s.db, s.turn, state, "第 1 项成功")
+        await s.db.commit()
+        (turn,) = await _turns(s.db, s.row)
+        await _opens(s, turn)
+        await _ends(s, turn, "改好了，核对过。")
+        assert (s.row.status, s.row.summary) == ("done", "改好了，核对过。")
+
+
+async def test_a_card_clicked_during_the_word_is_followed_through(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    state = _staged(s, s.turn)
+    turn = await _then_a_word(s, "提交了，等你确认。")
+    await confirm.resume(s.db, s.turn, state, "第 1 项成功")
+    await s.db.commit()
+    await _ends(s, turn, "不客气。")
+    assert s.row.status == "waiting"  # 续接的那一轮还没做，不算做完
+    (last,) = await _turns(s.db, s.row)
+    await _opens(s, last)
+    await _ends(s, last, "改好了，核对过。")
+    assert (s.row.status, s.row.summary) == ("done", "改好了，核对过。")
+
+
+async def test_what_is_kept_survives_a_pause(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    turn = await _then_a_word(s, "交了。")
+    s.row.waiting_on = waits.keep(s.row, {"kind": "paused", "human_text": "暂停了"})
+    s.row.status = "waiting"
+    paused = dict(s.row.waiting_on)
+    await _ends(s, turn, "停了", log_status="cancelled")
+    assert s.row.waiting_on == paused
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await execute.start(s.db, s.row, bot=s.lead, trigger="retry", triggered_by={}, silent=True)
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    await _ends(s, turn, "没有别的了。")
+    assert (s.row.status, s.row.summary) == ("done", DELIVERED["result"])
+
+
+async def test_what_is_kept_does_not_follow_the_task_to_someone_else(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    await _tool(s, s.turn, "submit_result", DELIVERED)
+    await _then_a_word(s, "交了。")
+    other = await _other_employee(s)
+    await service.assign(s.db, s.row, s.alice, service.Assignee("bot", other.id))
+    assert unsettled.held(s.row) is None
+
+
+# ---- 他办完之后续接的那一轮 ----------------------------------------
+
+
+async def test_the_turn_after_the_click_hears_what_changed(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    state = await _parked(s, "write_card")
+    await _edit(s, brief=NEW)
+    assert await _turns(s.db, s.row) == []
+    await confirm.resume(s.db, s.turn, state, "第 1 项成功")
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    assert NEW in await _opens(s, turn)
+    assert "github_wake" not in (s.row.delivery or {})
+    # 这一轮又断了：改的内容跟着重来的那一轮。
+    await s.db.refresh(turn)
+    assert NEW in await turns.original_note(s.db, turn)
+
+
+async def test_the_turn_after_the_form_hears_what_changed(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    form = await _parked(s, "form")
+    await _edit(s, brief=NEW)
+    form.status = "submitted"
+    turn = Task(
+        bot_id=s.lead.id,
+        kind=credentials.RESUME_KIND,
+        user_id=s.alice.id,
+        inbound_event_id=s.turn.inbound_event_id,
+        session_key=s.turn.session_key,
+        payload={"credential_request_id": str(form.id)},
+    )
+    s.db.add(turn)
+    await s.db.commit()
+    assert NEW in await _opens(s, turn)
+    await s.db.refresh(turn)
+    note = await turns.original_note(s.db, turn)
+    assert NEW in note and "API_KEY" in note
+
+
+async def test_a_paused_task_keeps_what_changed_for_the_resume(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    state = await _parked(s, "write_card")
+    await _edit(s, brief=NEW)
+    s.row.waiting_on = waits.keep(s.row, {"kind": "paused", "human_text": "暂停了"})
+    await confirm.resume(s.db, s.turn, state, "第 1 项成功")
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    ctx = SimpleNamespace(task=turn, public_base_url=BASE, work_board={}, cipher=s.cipher)
+    speaker = SimpleNamespace(user_id=s.alice.id, display_name="alice")
+    intake = SimpleNamespace(
+        session_key=f"work:{s.row.code}", bot=s.lead, speaker=speaker, chat_type="single"
+    )
+    await work.note(s.db, ctx, intake)
+    assert NEW in github_hooks.take_wakes(s.row)
+
+
+# ---- 附件交给谁 ----------------------------------------
+
+
+def _wants(row: WorkTask, user, what: str) -> None:
+    row.status, row.claimed_at = "waiting", utcnow()
+    row.waiting_on = {"kind": "human", "user_id": str(user.id), "human_text": f"等补充：{what}"}
+
+
+async def test_material_goes_to_the_task_that_wants_it_not_the_one_just_edited(
+    db_session, monkeypatch
+):
+    s = await _employee(db_session, monkeypatch, running=False)
+    child = s.row
+    _wants(child, s.alice, "价目表")
+    s.row = s.root
+    s.row.status, s.row.waiting_on = "in_progress", None
+    await _edit(s, due_at=utcnow() + timedelta(days=3))
+    s.row = child
+    await _attach(s, code=s.root.code)
+    (turn,) = await _turns(s.db, child)
+    assert "价目表.xlsx" in turn.payload["work_note"]
+    (edited,) = await _turns(s.db, s.root)
+    assert "价目表.xlsx" not in edited.payload["work_note"]
+
+
+async def test_two_tasks_wanting_material_each_get_their_own(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch, running=False)
+    first = s.row
+    s.row, s.lead = s.root, s.head
+    second = await _child(s, "写文案")
+    await _finish_runs(s.db, second)
+    _wants(first, s.alice, "价目表")
+    _wants(second, s.alice, "文案稿")
+    await s.db.commit()
+    s.row = first
+    await _attach(s, name="价目表.xlsx")
+    await _attach(s, name="价目表续.xlsx")  # 接着在同一页传的也归它
+    s.row = second
+    await _attach(s, name="文案稿.docx")
+    (a,), (b,) = await _turns(s.db, first), await _turns(s.db, second)
+    assert "价目表续.xlsx" in a.payload["work_note"] and "文案稿" not in a.payload["work_note"]
+    assert "文案稿.docx" in b.payload["work_note"] and "价目表" not in b.payload["work_note"]
+
+
+async def test_editing_then_uploading_on_the_same_page_is_one_turn(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch, running=False)
+    _wants(s.row, s.alice, "价目表")
+    await _edit(s, brief=NEW)  # 改完它就排上了，不再算「等补充」
+    await _attach(s)
+    (turn,) = await _turns(s.db, s.row)
+    assert NEW in turn.payload["work_note"] and "价目表.xlsx" in turn.payload["work_note"]
+
+
+# ---- 上级、下级 ----------------------------------------
+
+
+async def test_cancelling_the_whole_thing_waits_for_the_merge(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    child = await _ask(s, s.bob)
+    child.status, child.ask = "waiting", None
+    child.waiting_on = {"kind": "ship", "steps": [{"do": "merge", "card": {}}], "memo": {}}
+    await s.db.commit()
+    with pytest.raises(service.WorkTaskError, match=f"{child.code} 平台正在合并或发布"):
+        await service.cancel(s.db, s.row, s.alice, "不做了")
+    assert s.row.status != "cancelled" and child.waiting_on["kind"] == "ship"
+    child.waiting_on = {**child.waiting_on, "state": "token"}  # 停下来等他本人的可以
+    await service.cancel(s.db, s.row, s.alice, "不做了")
+    assert s.row.status == "cancelled"
+
+
+async def test_a_question_under_a_finished_parent_is_not_asked_again(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    root = s.row
+    s.row = await _ask(s, s.bob)
+    service.finish(s.row, "用蓝色")
+    service.finish(root, "做完了")
+    s.row.principal_user_id = s.alice.id
+    await s.db.commit()
+    assert root.code in await _reopen(s, reason="想改")
+    assert s.row.ask is None
+    assert root.code in (await _events(s, "start_failed"))[-1].human_text
+
+
+async def test_an_old_card_running_out_does_not_end_the_wait_for_material(db_session, monkeypatch):
+    s = await _employee(db_session, monkeypatch)
+    card = await _parked(s, "write_card")
+    assert await _comment(s, "先别点，价格要改，我回头发新的价目表")
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    await _ends(s, turn, "还缺：新的价目表，请 alice 发")
+    before = dict(s.row.waiting_on)
+    assert await _lapses(s, card) == 0
+    assert s.row.waiting_on == before and await _turns(s.db, s.row) == []
+    # 只记下，他发来价目表那一轮一起交。
+    assert await _comment(s, "价目表在 https://example.com/price")
+    (turn,) = await _turns(s.db, s.row)
+    assert "没有在时限内处理写操作确认卡" in turn.payload["work_note"]

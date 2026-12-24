@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import (
@@ -855,3 +855,40 @@ async def test_handing_it_to_someone_else_stops_the_queued_turn(
     assert handed.status_code == 200, handed.text
     (stopped,) = await _turns(db_session)
     assert stopped.status == "cancelled" or stopped.cancel_requested_at is not None
+
+
+async def test_the_agents_own_command_line_does_not_wake_it(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    """员工这一轮里用他登录过的命令行改任务、写进展：不把自己再叫起来。"""
+    _, code = await _with_agent(client, db_session)
+    await db_session.execute(update(Task).values(status="running"))
+    await db_session.execute(update(WorkTask).values(status="in_progress", waiting_on=None))
+    await db_session.commit()
+    path = f"/api/admin/work-tasks/{code}"
+    alice = await db_session.scalar(select(User).where(User.display_name == "alice"))
+    assert alice is not None
+    await as_cli(client, db_session, alice)
+    changed = await client.patch(path, json={"brief": "进展：已查完上周"})
+    assert changed.status_code == 200, changed.text
+    said = await client.post(f"{path}/comment", json={"text": "已查完上周"})
+    assert said.status_code == 200, said.text
+    assert len(await _turns(db_session)) == 1
+
+    # 没有以他的身份在跑的一轮：是他本人用命令行说的，照常叫。
+    await db_session.execute(update(Task).values(status="succeeded"))
+    await db_session.commit()
+    assert (await client.patch(path, json={"brief": "上上周也要"})).status_code == 200
+    assert "上上周也要" in (await _turns(db_session))[-1].payload["work_note"]
+
+
+async def test_changes_on_the_page_reach_an_agent_at_work(
+    client: httpx.AsyncClient, db_session: AsyncSession
+) -> None:
+    _, code = await _with_agent(client, db_session)
+    await db_session.execute(update(Task).values(status="running"))
+    await db_session.execute(update(WorkTask).values(status="in_progress", waiting_on=None))
+    await db_session.commit()
+    path = f"/api/admin/work-tasks/{code}"
+    assert (await client.post(f"{path}/comment", json={"text": "也看退款"})).status_code == 200
+    assert [turn.status for turn in await _turns(db_session)] == ["running", "queued"]

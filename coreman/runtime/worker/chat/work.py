@@ -56,6 +56,7 @@ from coreman.core.work_tasks import (
     execute,
     feishu_access,
     flow,
+    github_hooks,
     group_create,
     group_manage,
     merge_review,
@@ -67,6 +68,7 @@ from coreman.core.work_tasks import (
     ship,
     stop,
     turns,
+    unsettled,
     waits,
     wakeups,
 )
@@ -534,6 +536,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     row = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
     if row is None:
         return None
+    await _with_kept(session, ctx, row, intake)
     principal = await session.get(User, principal_of(row)) if principal_of(row) else None
     owner = name_of(principal) if principal else (row.requester_name or "")
     label = f"任务 {row.code}" if row.tracked else "一件事"
@@ -798,6 +801,32 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
         reply += "上面「已批准」范围内的不用再确认，直接做。"
     lines.append(reply)
     return "\n".join(lines)
+
+
+async def _with_kept(
+    session: AsyncSession, ctx: TaskContext, row: WorkTask, intake: Intake
+) -> None:
+    """他点完确认卡、填完凭证后续接的一轮，或代表人直接找它的一轮：不经过 `execute.start`，停着时
+    先记下的话（见 `later`）在这里接进它的说明。写回这一轮的载荷：又断了也跟着重来。"""
+    turn = ctx.task
+    if not (row.delivery or {}).get("github_wake"):
+        return
+    direct = "work_task_id" not in turn.payload and intake.speaker.user_id == principal_of(row)
+    if (
+        not (turns.continues(turn) or direct)
+        or row.assignee_bot_id != intake.bot.id
+        or row.status not in WORK_TASK_OPEN
+        or progress.is_paused(row)
+    ):
+        return
+    kept = (await github_hooks.with_missed(session, row, "")).strip()
+    if not kept:
+        return
+    patch = {"work_note": turns.join(str(turn.payload.get("work_note") or ""), kept)}
+    saved = await session.get(Task, turn.id)
+    if saved is not None:
+        saved.payload = {**saved.payload, **patch}
+    turn.payload = {**turn.payload, **patch}
 
 
 def _answers_card(ctx: TaskContext, row: WorkTask, intake: Intake) -> bool:
@@ -1351,7 +1380,9 @@ async def _settle_turn(
     error_message: str | None,
     base_url: str,
     error_code: str | None = None,
+    kept: bool = False,
 ) -> str | None:
+    """`kept`：这是先前留着的那一轮（见 `unsettled`），后面那一轮没有另作安排，现在照它的办。"""
     if code:
         await batches.lock_under(session, code, chat_task_id)
     row = (
@@ -1424,6 +1455,22 @@ async def _settle_turn(
         if submitted is None and log_status not in ("success", "ask_user")
         else None
     )
+    turn = await session.get(Task, chat_task_id)
+    if not kept and turn is not None and turns.continues(turn):
+        # 他点完卡、填完表单后续接的一轮：先前留着的就是在等这个，以这一轮为准。
+        await _outdated(session, row)
+    last = None if kept else unsettled.held(row)
+    replay = partial(
+        _settle_kept,
+        session,
+        row,
+        run,
+        first=first,
+        now=now,
+        code=code,
+        bot_id=bot_id,
+        base_url=base_url,
+    )
     spare = partial(
         recover.spare,
         session,
@@ -1444,11 +1491,17 @@ async def _settle_turn(
         # 或者这一轮还没结束，平台已经排了下一轮（子任务都有结果了、被退回、有人补充）：
         # 以下一轮为准，这一轮不改任务。
         # 这一轮要是断了，任务照旧等，它的说明（人说的话、别的结果）再交一次（见 recover）。
-        _approval_unsent(session, wanted)
+        queued = (row.waiting_on or {}).get("kind") == "queue"
+        if queued and broken is None:
+            await _more_to_do(
+                session, row, chat_task_id, submitted, wanted, first, body, log_status
+            )
+        else:
+            _approval_unsent(session, wanted)
+        if not queued:
+            await _outdated(session, row)  # 它另外登记了要等的：先前留着的不作数了
         if broken is not None:
             await spare(broken)
-        elif (row.waiting_on or {}).get("kind") == "queue":
-            await _more_to_do(session, row, chat_task_id, submitted, first)
         if run is not None:
             run.status = "failed" if broken is not None else "waiting"
             run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
@@ -1458,6 +1511,23 @@ async def _settle_turn(
             await session.flush()
             await flow.resume_parent(session, row.id, base_url=base_url)
         return await state_line(session, row)
+    if last is not None and broken is None:
+        if (
+            await systems_confirm.awaiting(session, chat_task_id) is not None
+            or await wakeups.open_form(session, chat_task_id) is not None
+            or await _decided(session, row, chat_task_id, submitted, wanted, first, body)
+            or log_status == "ask_user"
+        ):
+            await _outdated(session, row)  # 它自己重新收尾了：以这一轮为准
+        elif await turns.behind(session, row, chat_task_id):
+            # 断掉的那一轮还等着重来：等它做完，留着的那一轮再作数。
+            me = await session.get(Bot, bot_id)
+            waits.queue(row, me.name if me else "AI 员工")
+            if run is not None:
+                run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+            return await state_line(session, row)
+        else:
+            return await replay(last)
     confirmer = (
         await systems_confirm.awaiting(session, chat_task_id)
         if log_status in ("success", "ask_user")
@@ -1480,6 +1550,8 @@ async def _settle_turn(
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
+    if reported is not None:
+        await _outdated(session, row)
     if wanted is not None and log_status in ("success", "ask_user"):
         detail = wanted.agent_detail or {}
         action = str(detail["proposal"]["action"])
@@ -1538,6 +1610,8 @@ async def _settle_turn(
             return await _parked(
                 session, row, run, before_ask, before_status, failure, now, base_url
             )
+        if last is not None:
+            return await replay(last, broken=broken)
     form = (
         await wakeups.open_form(session, chat_task_id)
         if submitted is None and reported is None and not missing
@@ -1648,7 +1722,12 @@ async def _settle_turn(
     text = first[:SUMMARY_LIMIT] or (error_message or log_status)[:SUMMARY_LIMIT]
     result = re.sub(rf"^{re.escape(row.code)}\s*完成[:：]\s*", "", text)
     row.updated_at = now
-    if outcome == "done" and not batch and await turns.behind(session, row, chat_task_id):
+    if (
+        outcome == "done"
+        and not batch
+        and not kept
+        and await turns.behind(session, row, chat_task_id)
+    ):
         # 断掉的那一轮还等着重来（这一轮可能只答了一句话）：以那一轮的结果为准。
         me = await session.get(Bot, bot_id)
         waits.queue(row, me.name if me else "AI 员工")
@@ -1822,39 +1901,185 @@ async def _settle_turn(
     return await state_line(session, row)
 
 
+async def _tool_event(
+    session: AsyncSession, row: WorkTask, chat_task_id: int, kind: str
+) -> WorkTaskEvent | None:
+    """这一轮最后一次用某个工具（`stuck`、`approval_request`……）记下的那条经过。"""
+    found: WorkTaskEvent | None = await session.scalar(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == kind,
+            WorkTaskEvent.chat_task_id == chat_task_id,
+        )
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
+    return found
+
+
+async def _decided(
+    session: AsyncSession,
+    row: WorkTask,
+    chat_task_id: int,
+    submitted: WorkTaskEvent | None,
+    wanted: WorkTaskEvent | None,
+    first: str,
+    body: str,
+) -> str:
+    """这一轮正常结束时定下来了什么（请批准、交付、报卡住……），写给后面那一轮看的半句；只是回了
+    句话的返回空串。先后和 `_settle_turn` 收尾时一样。"""
+    if wanted is not None:
+        action = (wanted.agent_detail or {})["proposal"]["action"]
+        return f"请人批准「{action}」，卡还没发，没批准之前不要做"
+    if submitted is not None:
+        detail = submitted.agent_detail or {}
+        if detail.get("missing"):
+            return f"写了还缺：{detail['missing']}"
+        return f"刚交付过：{detail.get('result') or ''}"
+    reported = await _tool_event(session, row, chat_task_id, "stuck")
+    if reported is not None:
+        return f"报了卡住：{(reported.agent_detail or {}).get('reason') or ''}"
+    for ending, said in (("完成", "刚交付过"), ("卡住", "报了卡住")):
+        if first.startswith(f"{row.code} {ending}"):
+            return f"{said}：{first.partition(ending)[2].lstrip('了：: ')}"
+    if missing := _MISSING.match(first):
+        return f"写了还缺：{missing.group(1).strip()}"
+    if row.tracked and "确认" in body and approval.asks_in(body):
+        return f"请人确认：{approval.question_in(body)[0]}"
+    return ""
+
+
 async def _more_to_do(
     session: AsyncSession,
     row: WorkTask,
     chat_task_id: int,
     submitted: WorkTaskEvent | None,
+    wanted: WorkTaskEvent | None,
     first: str,
+    body: str,
+    log_status: str,
 ) -> None:
-    """这一轮跑着时后面又排了一轮：这一轮交付的、发出去等人点的，都带给那一轮（见 people）。"""
-    done = f"{row.code} 完成"
-    result = ""
-    if submitted is not None:
-        detail = submitted.agent_detail or {}
-        # 写了还缺什么的不算交付。
-        result = "" if detail.get("missing") else str(detail.get("result") or "")
-    elif first.startswith(done):
-        result = first[len(done) :].lstrip("：: ")
-    asked = ""
-    if await systems_confirm.awaiting(session, chat_task_id) is not None:
-        asked = "写操作确认卡"
-    elif await wakeups.open_form(session, chat_task_id) is not None:
-        asked = "凭证表单"
-    await people.ended_with_more(session, row, chat_task_id, result=result, asked=asked)
+    """这一轮跑着时后面又排了一轮：它定下来的、发出去等人点的先留着（见 `unsettled`），写在后面那
+    一轮说明的最前面，由那一轮决定改不改。
+
+    牵头的不留，只告诉它：它的目标照旧接着推，没有重新交付就由平台再叫它（见 `_lead_continues`）。
+    """
+    confirmer = await systems_confirm.awaiting(session, chat_task_id)
+    decided = await _decided(session, row, chat_task_id, submitted, wanted, first, body)
+    form = await wakeups.open_form(session, chat_task_id)
+    following = await people.following(session, row, chat_task_id)
+    lead = is_lead(row) and row.parent_id is None
+    ended = log_status in ("success", "ask_user")
+    waiting: dict[str, Any] | None = None
+    if confirmer is not None:
+        waiting = await _write_card_wait(session, row.assignee_bot_id, confirmer, chat_task_id)
+    elif form is not None and not decided:
+        waiting = await wakeups.form_wait(session, form)
+    if lead or not ended or following is None:
+        _approval_unsent(session, wanted)
+        await people.ended_with_more(
+            session,
+            row,
+            chat_task_id,
+            following,
+            result=decided.partition("刚交付过：")[2],
+            asked="写操作确认卡" if confirmer else "凭证表单" if form else "",
+        )
+        return
+    if waiting is None and not decided and log_status != "ask_user":
+        return  # 只是回了句话：之前留着的照旧留着
+    await _outdated(session, row)
+    if waiting is not None:
+        _approval_unsent(session, wanted)
+        what = "写操作确认卡" if confirmer is not None else "凭证表单"
+        decided = f"发出的{what}还没人处理，仍然有效，他处理完平台会交回你，没处理之前不算做完"
+    decided = decided or "请人选了一项，他还没答"
+    await people.kept_for_next(
+        session,
+        row,
+        chat_task_id,
+        following,
+        decided,
+        reply=body[:4000],
+        status=log_status,
+        waiting=waiting,
+    )
 
 
-async def _wait_for_write_card(
+async def _outdated(session: AsyncSession, row: WorkTask) -> None:
+    """先前留着的那一轮不作数了：它请的批准没有发出，记一笔。"""
+    if last := unsettled.drop(row):
+        _approval_unsent(session, await _tool_event(session, row, last["turn"], "approval_request"))
+
+
+async def _settle_kept(
     session: AsyncSession,
     row: WorkTask,
-    confirmer: uuid.UUID,
+    run: WorkTaskRun | None,
+    last: dict[str, Any],
+    *,
+    first: str,
+    now: datetime,
+    code: str | None,
     bot_id: uuid.UUID,
-    body: str,
-    chat_task_id: int,
-) -> str:
-    """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。
+    base_url: str,
+    broken: Task | None = None,
+) -> str | None:
+    """后面那一轮只是答了一句，或没做成（`broken`）又不再重来：照先前留着的那一轮办。"""
+    unsettled.drop(row)
+    failed = broken is not None
+    if first:
+        service.add_event(
+            session,
+            row,
+            kind="failed" if failed else "comment",
+            actor_type="bot",
+            actor_id=str(bot_id),
+            human_text=service.clip(
+                f"之后补的话没做成：{first}" if failed else f"答了之后补的话：{first}", 200
+            ),
+        )
+    if broken is not None:
+        await execute.say(
+            session,
+            row,
+            bot_id=bot_id,
+            user_id=broken.user_id,
+            head="有一轮没做成",
+            line="你后来补的话、改的要求没处理成，这件事照之前的结果收尾；要做的请再说一次。",
+            dedupe=f"{broken.id}:gave_up",
+            base_url=base_url,
+        )
+    if waiting := last.get("waiting"):
+        # 他还没点、没填：接着等他；已经处理了的，平台排的那一轮就在后面。
+        before_ask, before_status = row.ask, row.status
+        row.waiting_on = waits.aside(waits.current(row), waiting)
+        row.status, row.ask, row.closed_at = "waiting", None, None
+        said = str(waiting["human_text"])
+        return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
+    if run is not None:
+        run.status = "failed" if failed else "waiting"
+        run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
+    await session.flush()
+    event = await session.get(WorkTaskEvent, last["event"])
+    return await _settle_turn(
+        session,
+        code=code,
+        bot_id=bot_id,
+        chat_task_id=last["turn"],
+        body=str((event.agent_detail or {}).get("reply") or "") if event is not None else "",
+        log_status=last["status"],
+        error_message=None,
+        base_url=base_url,
+        kept=True,
+    )
+
+
+async def _write_card_wait(
+    session: AsyncSession, bot_id: uuid.UUID | None, confirmer: uuid.UUID, chat_task_id: int
+) -> dict[str, Any]:
+    """停在等某人点业务系统写操作的确认卡，写成 `waiting_on`。
 
     写明卡发在哪：子任务没有自己的群时卡私聊发给他（他和执行员工的私聊），不在任务群里；
     不写的话调度员只会说「请在确认卡上点确认」，他在群里找不到（T-5131）。"""
@@ -1868,15 +2093,26 @@ async def _wait_for_write_card(
     else:
         place = ""
     said = f"等{name_of(user)}在确认卡上确认这一轮的写操作{place}，点了才执行"
-    row.waiting_on = waits.aside(
-        waits.current(row),
-        {
-            "kind": "human",
-            "user_id": str(confirmer),
-            "human_text": said[: service.STUCK_TEXT_MAX],
-            "write_card": True,
-        },
-    )
+    return {
+        "kind": "human",
+        "user_id": str(confirmer),
+        "human_text": said[: service.STUCK_TEXT_MAX],
+        "write_card": True,
+    }
+
+
+async def _wait_for_write_card(
+    session: AsyncSession,
+    row: WorkTask,
+    confirmer: uuid.UUID,
+    bot_id: uuid.UUID,
+    body: str,
+    chat_task_id: int,
+) -> str:
+    """停在等某人点业务系统写操作的确认卡：点了（或取消）平台交回它接着做。"""
+    waiting = await _write_card_wait(session, bot_id, confirmer, chat_task_id)
+    said = str(waiting["human_text"])
+    row.waiting_on = waits.aside(waits.current(row), waiting)
     row.status, row.ask, row.closed_at = "waiting", None, None
     session.add(
         WorkTaskEvent(

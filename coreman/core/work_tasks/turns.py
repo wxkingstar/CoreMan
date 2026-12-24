@@ -136,6 +136,13 @@ def _attached(event: InboundEvent) -> bool:
 
 async def _own(session: AsyncSession, turn: Task) -> str:
     """这一轮自己要办的事，不含它那条消息的原文和点卡执行的结果（这两样它自己带着）。"""
+    if turn.kind == "chat":
+        return await _asked(session, turn)
+    # 续接的一轮：它停着时先记下、开始时一起交的话写在 `work_note`（见 worker 的 `_with_kept`）。
+    return join(await _asked(session, turn), str((turn.payload or {}).get("work_note") or ""))
+
+
+async def _asked(session: AsyncSession, turn: Task) -> str:
     payload = turn.payload or {}
     if turn.kind == CREDENTIAL_KIND:
         return await _credentials(session, payload)
