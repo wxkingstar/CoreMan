@@ -667,7 +667,7 @@ async def test_confirmation_that_never_comes_is_handed_back(
     await case.tick(30)
     assert question.status == "done"
     assert "bob一直没到发布服务那边确认，没有合并" in question.summary
-    assert "不用改什么，直接重新发合并卡" in await case.note()
+    assert "不用改什么，重新发合并卡" in await case.note()
     assert await ship.cleared(db_session, case.row, case.bob) == []
 
 
@@ -697,7 +697,7 @@ async def test_declining_at_the_gateway_takes_the_approval_back(
     said = f"bob在发布服务那边拒绝了，没有{word}：确认单 #7：先等测试（周五）"
     assert question.summary.endswith(f"{said}（平台不会自动重试）")
     note = await case.note()
-    assert "按他拒绝的原因处理" in note and "申请权限" not in note
+    assert "处理好他拒绝的原因" in note and "申请权限" not in note
     assert await ship.cleared(db_session, case.row, case.bob) == []
     assert list(await db_session.scalars(select(CredentialRequest))) == []
 
