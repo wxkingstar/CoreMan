@@ -62,6 +62,7 @@ from coreman.core.work_tasks import (
     patrol,
     progress,
     recover,
+    results,
     service,
     ship,
     turns,
@@ -283,6 +284,8 @@ async def resolve(
     if reason is not None or relay is None:
         await _close(session, row, reason or "", ctx.task.id, ctx.public_base_url)
         await tasks.finish(session, ctx.task.id, status="failed", error_code="work_unavailable")
+        if flow.waiting_for_children(row):
+            await flow.hand_over(session, row, base_url=ctx.public_base_url)
         return None
     parts = [p for p in (event.payload.get("parts") or []) if isinstance(p, dict)]
     text = joined_text(parts)
@@ -476,7 +479,7 @@ async def _history(session: AsyncSession, row: WorkTask) -> str | None:
     )
     lines: list[str] = []
     used = 0
-    for event in reversed(events):
+    for event in events:
         detail = event.agent_detail or {}
         extra = next(
             (
@@ -495,7 +498,15 @@ async def _history(session: AsyncSession, row: WorkTask) -> str | None:
         lines.append(line)
     if not lines:
         return None
-    return "这件事的经过（只作背景，人写的原话照录）：\n" + "\n".join(lines)
+    # 从新到旧取，装不下的省最旧的；写出来还是按时间顺序。
+    total = await session.scalar(
+        select(func.count()).where(
+            WorkTaskEvent.work_task_id == row.id, WorkTaskEvent.kind.in_(HISTORY_KINDS)
+        )
+    )
+    if (omitted := int(total or 0) - len(lines)) > 0:
+        lines.append(f"（省略了更早的 {omitted} 条）")
+    return "这件事的经过（只作背景，人写的原话照录）：\n" + "\n".join(reversed(lines))
 
 
 async def lead_rules(session: AsyncSession, intake: Intake) -> str:
@@ -670,8 +681,8 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "要改方案就重新用 request_approval（换一张新卡）；不用做了、已有结果够交付的用"
             " submit_result。"
         )
-    elif left := waits.current(row):
-        lines.append(await _still_waiting(session, row, left, _answers_card(ctx, row, intake)))
+    elif still := await _still_waiting(session, row, _answers_card(ctx, row, intake)):
+        lines.append(still)
     # 讨论汇总不以谁的身份做事，只读排查不动手，还在等批准：都不写批准。
     granted = (
         None
@@ -801,14 +812,12 @@ def _answers_card(ctx: TaskContext, row: WorkTask, intake: Intake) -> bool:
     )
 
 
-async def _still_waiting(
-    session: AsyncSession, row: WorkTask, left: dict[str, Any], answered: bool
-) -> str:
+async def _still_waiting(session: AsyncSession, row: WorkTask, answered: bool) -> str:
     """别的事叫它起来的这一轮：平台还替它等着什么，不重新安排也不会丢。
 
     `answered`：这一轮就是卡上问的人来说话（见 _answers_card）。
     """
-    lines = []
+    left, lines = waits.current(row), []
     if answered:
         to = await _user(session, (row.ask or {}).get("to_user_id"))
         lines.append(
@@ -830,8 +839,12 @@ async def _still_waiting(
             f"平台还替你等着：{waits.text(left)}。没有等到，这一轮不重新安排也照旧等，"
             "到了交回你；活已经做完、不用再等的照常交付。"
         )
-    if unseen := flow.unseen(row):
-        lines.append(f"其中 {'、'.join(unseen)} 已经有结果，平台随后把结果交回你，不用重派。")
+    if asked := waits.approval(row):
+        lines.append(
+            f"你登记过在等审批：{asked.get('what')}。这一轮不重新安排也照旧等，有结果平台叫你复查。"
+        )
+    if unread := await results.unread(session, row):
+        lines.append(f"{'、'.join(unread)} 已经有结果，平台随后把结果交回你，不用重派。")
     return "\n".join(lines)
 
 
@@ -1121,9 +1134,9 @@ async def _lead_continues(
     """牵头的事这一轮没交付：还有没结束的子任务就接着等（有一件有结果就交回），原来在等的 CI、
     约好的时间、没答的卡也接着等；什么都没有就是没安排下一步，马上再叫它一轮（见 patrol.nudge）。
     这一轮本身就是被叫起来的，不连着叫：停在进行中，巡检过一阵再叫。"""
-    open_codes = list(
+    opened = list(
         await session.scalars(
-            select(WorkTask.code)
+            select(WorkTask)
             .where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
             .order_by(WorkTask.id)
         )
@@ -1132,25 +1145,27 @@ async def _lead_continues(
     row.updated_at, row.closed_at = now, None
     left = waits.current(row)
     waiting: dict[str, Any] = {}
-    # 它停着时有了结果、还没交回它的：留在等的里面，下面马上交。
-    unseen = flow.unseen(row)
-    codes = [*unseen, *(code for code in open_codes if code not in unseen)]
+    # 它停着、跑着时有了结果、还没交回它的：留在等的里面，下面马上交。
+    unseen = [code for code in results.stored(row) if code in (left.get("codes") or [])]
+    codes = [*unseen, *(str(c.code) for c in opened if c.code not in unseen)]
     if codes:
         waiting = {"kind": "task", "codes": codes}
         # 等的还是原来那几件，就照它原来定的：都有结果再叫，还是有一件就叫。
-        same = set(codes) <= set(left.get("codes") or [])
+        # 停下等人、已经交回过的不算新的。
+        same = {c.code for c in opened if not flow.settled(c)} <= set(left.get("codes") or [])
         if wake_on := left.get("wake_on") if same else "any":
             waiting["wake_on"] = wake_on
     if left.get("kind") == "human" or left.get("ci") or left.get("wake_at"):
         rest = {k: v for k, v in left.items() if k not in ("codes", "wake_on")}
         waiting = waits.shape({**waiting, **rest})
+    waiting = await wakeups.resume_waiting(session, row, waiting, now)
     row.status, row.waiting_on = ("waiting", waiting) if waiting else ("in_progress", None)
     if run is not None:
         run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
     await session.flush()
-    if unseen:
-        await flow.resume_parent(session, row.id, base_url=base_url)
-    if row.status == "in_progress" and run is not None and run.trigger != patrol.KIND:
+    await flow.hand_over(session, row, base_url=base_url)
+    roused = run is not None and (run.trigger != patrol.KIND or "joined" in run.triggered_by)
+    if row.status == "in_progress" and roused:
         await patrol.nudge(session, row)
     await flow.settle(
         session,
@@ -1301,6 +1316,9 @@ async def settle_turn(
     )
     if code and log_status == "success":
         await tasks.release_redo(session, bot_id, work_session_key(code))
+    handed = await session.scalar(select(WorkTask).where(WorkTask.code == code)) if code else None
+    if handed is not None and handed.assignee_bot_id == bot_id:
+        await flow.hand_over(session, handed, base_url=base_url)
     turn = await session.get(Task, chat_task_id)
     if code and turn is not None and (turn.payload or {}).get(execute.QUIET_KEY):
         row = await session.scalar(select(WorkTask).where(WorkTask.code == code))
@@ -1364,6 +1382,9 @@ async def _settle_turn(
         if run is not None and run.ended_at is None:
             run.status, run.ended_at = "cancelled", datetime.now(UTC)
         return None
+    if log_status in ("success", "ask_user"):
+        # 这一轮里它自己读过结果的子任务：不用再交，也不用再等。
+        waits.drop(row, codes=await results.drop_read(session, row, run))
     before_ask, before_status = row.ask, row.status
     first = next((line.strip() for line in body.splitlines() if line.strip()), "")
     # 编号按要求写成了任务页链接：判断开头和记成一句话时都只看编号。
@@ -1439,14 +1460,18 @@ async def _settle_turn(
         _approval_unsent(session, wanted)
         if broken is not None:
             await spare(broken)
+        told = await _reported(session, row, chat_task_id) if submitted is None else None
         if run is not None:
-            run.status = "failed" if broken is not None else "waiting"
+            run.status = "failed" if broken is not None or told is not None else "waiting"
             run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
-        lead = is_lead(row) and row.parent_id is None
-        if flow.waiting_for_children(row) and (not lead or flow.unseen(row)):
+        if told is not None and broken is None:
+            # 同一轮里登记了等待、又报了卡住：两样都算，该找人就找人，在等的照旧等。
+            await _stuck_too(session, row, told, base_url)
+        await session.flush()
+        if not is_lead(row) or row.parent_id is not None:
             # 它说接着等时，等的子任务已经有了结果、还没交回它：这就交回（见 wait_for）。
-            await session.flush()
             await flow.resume_parent(session, row.id, base_url=base_url)
+        await flow.hand_over(session, row, base_url=base_url)
         return await state_line(session, row)
     confirmer = (
         await systems_confirm.awaiting(session, chat_task_id)
@@ -1460,16 +1485,7 @@ async def _settle_turn(
         said = await _wait_for_write_card(session, row, confirmer, bot_id, body, chat_task_id)
         return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
     # 这一轮用 report_stuck 报过卡住：以它写的处理人、建议人选为准。
-    reported = await session.scalar(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id == row.id,
-            WorkTaskEvent.kind == "stuck",
-            WorkTaskEvent.chat_task_id == chat_task_id,
-        )
-        .order_by(WorkTaskEvent.id.desc())
-        .limit(1)
-    )
+    reported = await _reported(session, row, chat_task_id)
     if wanted is not None and log_status in ("success", "ask_user"):
         detail = wanted.agent_detail or {}
         action = str(detail["proposal"]["action"])
@@ -1564,14 +1580,14 @@ async def _settle_turn(
         # 牵头的调度员这一轮只是回了群里的话（例如有人问它为什么拉某人进群）、没用 submit_result：
         # 不算交付，目标接着推进。开发类没上线时写了「完成」也不算（submit_result 同样拦）。
         return await _lead_continues(session, row, run, first, now, base_url)
-    left = waits.current(row)
+    left, asked = waits.current(row), waits.approval(row)
     broke = log_status not in ("success", "ask_user")
     # 能重来的原因、只是次数用完了：记着这一轮，人叫它接着做时说明一起带上。
     redoable = broke and error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE)
     # 它在回复里问了要人确认的：照常去问，在等的先收着（见下面 confirm 那一支）。
     asks = row.tracked and "确认" in body and approval.asks_in(body)
     if (
-        left
+        (left or asked)
         and submitted is None
         and reported is None
         and not stuck
@@ -1580,7 +1596,8 @@ async def _settle_turn(
         and ((log_status == "success" and not asks) or (broke and waits.card(row)))
     ):
         # 别的事叫它起来的这一轮没有另作安排：在等的 CI、没答的卡都没等到，接着等，不算做完。
-        row.status, row.waiting_on, row.updated_at = "waiting", left, now
+        waiting_on = await wakeups.resume_waiting(session, row, left, now)
+        row.status, row.waiting_on, row.updated_at = "waiting", waiting_on, now
         if redoable:
             turns.remember(row, chat_task_id)
         if broke:
@@ -1601,8 +1618,9 @@ async def _settle_turn(
             run.status, run.outcome, run.ended_at = status, first[:SUMMARY_LIMIT], now
         await session.flush()
         if not is_lead(row):
-            # 这一轮跑着时等的子任务有了结果的，这就交回它；牵头的当时已经另排了一轮。
+            # 这一轮跑着时等的子任务有了结果的，这就交回它。
             await flow.resume_parent(session, row.id, base_url=base_url)
+        await flow.hand_over(session, row, base_url=base_url)
         await flow.settle(
             session,
             row,
@@ -1746,17 +1764,7 @@ async def _settle_turn(
         row.tracked = True
         _wait_on_principal(row, f"等补充：{missing}")
     elif reported is not None:
-        detail = reported.agent_detail or {}
-        handler = await _user(session, detail.get("handler"))
-        people = [await _user(session, i) for i in detail.get("candidates") or []]
-        service.stuck(
-            row,
-            str(detail.get("reason") or ""),
-            handler=handler,
-            candidates=[p for p in people if p is not None],
-            choices=[str(c) for c in detail.get("choices") or []],
-            human_only=str(detail.get("human_only") or ""),
-        )
+        await _to_handler(session, row, reported)
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
@@ -1765,6 +1773,8 @@ async def _settle_turn(
         # 先补充的，等他答复之后再接着等。
         side = broke or (waits.card(row) and not service.holds(row))
         row.waiting_on = (waits.beside if side else waits.aside)(left, row.waiting_on or {})
+        if asked:
+            row.waiting_on = {**row.waiting_on, waits.APPROVAL: asked}
     if redoable and outcome == "failed" and reported is None:
         turns.remember(row, chat_task_id)
     if outcome == "failed":
@@ -1810,6 +1820,79 @@ async def _settle_turn(
     if following is not None:
         await batches.start(session, following, base_url=base_url)
     return await state_line(session, row)
+
+
+async def _reported(
+    session: AsyncSession, row: WorkTask, chat_task_id: int
+) -> WorkTaskEvent | None:
+    """这一轮用 report_stuck 报的卡住。"""
+    found: WorkTaskEvent | None = await session.scalar(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == "stuck",
+            WorkTaskEvent.chat_task_id == chat_task_id,
+        )
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
+    return found
+
+
+async def _to_handler(session: AsyncSession, row: WorkTask, reported: WorkTaskEvent) -> None:
+    """按它报的卡住停下，发卡给它写的处理人。"""
+    detail = reported.agent_detail or {}
+    handler = await _user(session, detail.get("handler"))
+    people = [await _user(session, i) for i in detail.get("candidates") or []]
+    service.stuck(
+        row,
+        str(detail.get("reason") or ""),
+        handler=handler,
+        candidates=[p for p in people if p is not None],
+        choices=[str(c) for c in detail.get("choices") or []],
+        human_only=str(detail.get("human_only") or ""),
+    )
+
+
+async def _stuck_too(
+    session: AsyncSession, row: WorkTask, reported: WorkTaskEvent, base_url: str
+) -> None:
+    """这一轮已经登记了等待，又报了卡住：发卡（子任务交回上级），登记的等待不丢。
+
+    后面已经排着一轮、在等审批或授权的，任务仍停在那里，卡照发：平台本来就要再叫它。
+    """
+    before = row.ask, row.status, flow.settled(row)
+    was, asked = dict(row.waiting_on or {}), waits.approval(row)
+    left = waits.current(row)
+    await _to_handler(session, row, reported)
+    if was.get("kind") in ("queue", feishu_access.WAITING_KIND) or (asked and waits.card(row)):
+        row.waiting_on = was
+        row.waiting_on = waits.keep(row, {k: v for k, v in was.items() if k != service.KEPT})
+    else:
+        row.waiting_on = waits.beside(left, row.waiting_on or {})
+        if asked:
+            row.waiting_on = {**row.waiting_on, waits.APPROVAL: asked}
+    session.add(
+        WorkTaskEvent(
+            work_task_id=row.id,
+            kind="failed",
+            actor_type="bot",
+            actor_id=reported.actor_id,
+            human_text=reported.human_text[:SUMMARY_LIMIT],
+            agent_detail=reported.agent_detail,
+            chat_task_id=reported.chat_task_id,
+        )
+    )
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before[0],
+        before_status=before[1],
+        before_settled=before[2],
+        actor_id=None,
+        base_url=base_url,
+    )
 
 
 async def _wait_for_write_card(

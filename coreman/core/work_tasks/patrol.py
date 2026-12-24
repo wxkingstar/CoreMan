@@ -43,6 +43,7 @@ KIND = "patrol"
 STEP = timedelta(minutes=10)
 MAX_INTERVAL = timedelta(minutes=70)
 IDLE_AFTER = timedelta(minutes=10)
+QUEUE_LONG = timedelta(minutes=5)
 # 牵头的事停下等人、子任务却还开着：子任务有了它没看过的动静，安静满这么久就叫醒它。
 ORPHAN_AFTER = timedelta(minutes=30)
 # 一轮最多叫醒几件，别一下子把调度员的队排满。
@@ -86,6 +87,8 @@ class Verdict:
     asks: tuple[str, ...] = ()
     # 到了它定的叫醒时间：叫成了，这个时间就不再等。
     on_time: bool = False
+    # 它那一轮没安排下一步，马上补叫的一次：不算巡检过一次，之后仍从最短的间隔起。
+    nudge: bool = False
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
@@ -104,6 +107,19 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
         .limit(1)
     )
     return found is not None
+
+
+async def _queued_long(session: AsyncSession, row: WorkTask, now: datetime) -> bool:
+    """会话里只有排着没开始的，最新一轮也排了超过 `QUEUE_LONG`：截止、约好的时间照常说。"""
+    found = await session.execute(
+        select(Task.status, Task.run_after).where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
+        )
+    )
+    return all(status == "queued" and now - since >= QUEUE_LONG for status, since in found)
 
 
 # 别的模块（github_hooks）叫醒前也要看这一轮是不是还在跑。
@@ -136,6 +152,7 @@ async def interval(session: AsyncSession, row: WorkTask, since: datetime) -> tim
         .where(
             WorkTaskEvent.work_task_id == row.id,
             WorkTaskEvent.kind == KIND,
+            func.coalesce(WorkTaskEvent.agent_detail["nudge"].astext, "") != "true",
             WorkTaskEvent.created_at > since,
         )
     )
@@ -207,7 +224,8 @@ async def _with_human(session: AsyncSession, row: WorkTask) -> bool:
 
 async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict | None:
     """要不要叫醒牵头的调度员：要的话返回给它的说明，不要返回 None。"""
-    if await _running(session, row):
+    queued = await _running(session, row)
+    if queued and not await _queued_long(session, row, now):
         return None
     if row.due_at is not None and now >= row.due_at and not await _overdue_told(session, row):
         # 过了截止只叫一次，不管球在谁手里。
@@ -217,7 +235,10 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             " 改 due_at 并在群里讲清楚原因。"
         )
     waiting = row.waiting_on or {}
-    wake_at = _wake_at(waiting) if row.status == "waiting" else None
+    # 排着的一轮、等审批时，约好的时间收在里面（见 waits）；暂停时不看。
+    kept = waiting.get("kind") in ("queue", service.APPROVAL)
+    held = waits.current(row) if kept else waiting
+    wake_at = _wake_at(held) if row.status == "waiting" else None
     if wake_at is not None and now >= wake_at:
         # 它自己定的到点叫醒：不管球在谁手里、也不问判断模型。
         return Verdict(
@@ -226,6 +247,8 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             stalled=True,
             on_time=True,
         )
+    if queued:
+        return None
     if row.status == "waiting" and waiting.get("kind") in ("task", "human"):
         unclicked = await _unclicked(session, row, now)
         if unclicked is not None:
@@ -431,7 +454,7 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
                 note=verdict.note[:NOTE_LIMIT],
                 silent=True,
             )
-            _record(session, row, verdict.note, woke=True, asks=verdict.asks)
+            _record(session, row, verdict.note, woke=True, asks=verdict.asks, nudge=verdict.nudge)
     except WorkTaskError as exc:
         # 保存点回滚让行过期，调用方还要接着用。
         await session.refresh(row)
@@ -452,7 +475,8 @@ async def nudge(session: AsyncSession, row: WorkTask) -> bool:
         Verdict(
             f"这一轮是平台叫的：{row.code} 还没做完，你上一轮结束时却没有在等任何子任务或人，"
             "也没有交付，没有人会再叫你。现在就把下一步安排好：该派的派出去、该问的问、"
-            "该交付的交付，然后 wait_for 等结果。"
+            "该交付的交付，然后 wait_for 等结果。",
+            nudge=True,
         ),
     )
 
@@ -530,13 +554,20 @@ async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:
 
 
 def _record(
-    session: AsyncSession, row: WorkTask, note: str, *, woke: bool, asks: tuple[str, ...] = ()
+    session: AsyncSession,
+    row: WorkTask,
+    note: str,
+    *,
+    woke: bool,
+    asks: tuple[str, ...] = (),
+    nudge: bool = False,
 ) -> None:
     detail: dict[str, Any] = {
         "note": note[:NOTE_LIMIT],
         "overdue": note.startswith(OVERDUE_HEAD),
         "woke": woke,
         **({"asks": list(asks)} if asks else {}),
+        **({"nudge": True} if nudge else {}),
     }
     add_event(
         session,

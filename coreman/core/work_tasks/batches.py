@@ -42,6 +42,7 @@ from coreman.core.work_tasks import (
     group_manage,
     merge_review,
     progress,
+    results,
 )
 from coreman.core.work_tasks.service import (
     SUMMARY_MAX,
@@ -177,8 +178,9 @@ async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask
         .values(status="expired")
     )
     data = {**(old.delivery or {}), "next": new.code}
-    if wake := data.pop("github_wake", None):
-        new.delivery = {**(new.delivery or {}), "github_wake": wake}
+    for key in ("github_wake", *results.KEYS):
+        if left := data.pop(key, None):
+            new.delivery = {**(new.delivery or {}), key: left}
     old.delivery = data
     old.related_codes = [*(old.related_codes or []), new.code]
     add_event(

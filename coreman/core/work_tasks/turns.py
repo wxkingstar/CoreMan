@@ -66,6 +66,9 @@ WRITTEN_HEAD = "平台已经替他执行过这些，不要重做：\n"
 PATROL_HEAD = "这一轮是平台巡检："
 # 之前没能叫起它、跟着这一轮一起交的 GitHub 动静，开头是这句（见 `github_hooks.with_missed`）。
 MISSED_LEAD = "之前 GitHub 上有这些动静，没能及时交给你"
+# 之前存着的子任务结果、子任务上的话（见 `flow.with_stored`）；排着时又并进来的（见 `folding`）。
+CHILD_LEAD = "你忙着或停着的时候，子任务那边有这些，还没交给你"
+MORE_LEAD = "这一轮开始前又来了这些："
 AUTHORIZED = "他刚完成了飞书授权，之前因为没授权没做成的接着做。"
 # 再排一次时照搬的键：以谁的身份、什么方式做。其余的描述那一轮自己在队列里的状态，不带。
 _CARRIED = (
@@ -227,11 +230,25 @@ def with_left_over(
 
 
 def _passed_on(row: WorkTask, original: str) -> str:
-    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静只说这一次，留下。"""
+    """要转达给别的一轮的：巡检的话不转达，跟着它一起交的 GitHub 动静、子任务结果留下。"""
     if not original.startswith(f"{PATROL_HEAD}{row.code}"):
         return original
-    _, lead, news = original.partition(MISSED_LEAD)
-    return lead + news
+    found = [original.find(lead) for lead in (MISSED_LEAD, CHILD_LEAD, MORE_LEAD)]
+    return original[min((at for at in found if at >= 0), default=len(original)) :]
+
+
+def folded(row: WorkTask, later: Task, note: str, original: str | None) -> dict[str, Any]:
+    """`note` 并进排着的 `later`（见 `folding`）：返回要改的载荷键。那一轮又断了、带起它的消息
+    撤回了，并进来的都还在。`original`：`note` 里真正要办的事，不传就是它本身。"""
+    payload = later.payload or {}
+    out = _beside(str(payload.get(OTHERS_KEY) or ""), note)
+    if ORIGINAL_KEY in payload or original is not None or payload.get("work_trigger") in RESUMED:
+        own = payload.get(ORIGINAL_KEY)
+        if own is None and payload.get("work_trigger") not in RESUMED:
+            own = payload.get("work_note")
+        both = join(_passed_on(row, str(own or "")), note if original is None else original)
+        out[ORIGINAL_KEY] = both[:NOTE_LIMIT]
+    return out
 
 
 # ---- 并进别的一轮，或照原样再排 ---------------------

@@ -52,6 +52,7 @@ from coreman.core.work_tasks import (
     merge_review,
     progress,
     repo_card,
+    results,
     ship,
     waits,
 )
@@ -200,7 +201,8 @@ Questions (ask_human):
 
 Waiting (wait_for):
 - After the subtasks and questions you need, call wait_for and end the turn. Do not poll, sleep,
-  or keep working on parts that depend on the answers.
+  or keep working on parts that depend on the answers. One result is enough to wake you: move
+  forward what you can. Set wake_on=all only when you need everything before summing up.
 - A subtask that stopped to wait for a person counts as a result: continue without it if you can,
   otherwise report stuck and say what is missing.
 - Waiting for CI on a pull request: if you have the wait_for_ci tool, push, call it with the PR
@@ -442,8 +444,9 @@ DESCRIPTIONS = {
         "只能转给 AI 员工，而且要等所有子任务和问题都有结果。"
     ),
     "wait_for": (
-        "等子任务和问题的结果：调用后结束这一轮，都有结果时平台把结果交回你接着做；"
-        "wake_on=any 时有一件有结果就交回你（其余的接着等）。"
+        "等子任务和问题的结果：调用后结束这一轮，有一件有结果平台就交回你，能推的先推，"
+        "其余的接着等。要齐了再汇总才写 wake_on=all：做完了的等齐再交，"
+        "失败、卡住、取消、要人确认的，或有人说了话，照样马上叫你。"
         "正在用 wait_for_ci 等的 CI 照旧一起等，不要了写 drop_ci=true；"
         "以前定的 wake_at 以这次写的为准，没写就是不要了；你手里还没人答的卡照样有效，"
         "不用他答了写 drop_card=true 收回。"
@@ -2001,12 +2004,13 @@ async def wait_for(
     wake_on = (args or {}).get("wake_on")
     if wake_on not in (None, "all", "any"):
         raise Invalid("wake_on 要是 all 或 any")
+    wake_on = wake_on or "any"
     if (args or {}).get("drop_card") and waits.card(row):
         left = waits.current(row)
         row.ask, row.waiting_on = None, waits.shape({**left, "kind": None}) or None
     if (args or {}).get("drop_ci"):
         waits.drop(row, prs=[str(ci.get("pr_url")) for ci in waits.cis(waits.current(row))])
-    ready = _not_handed_back(row, pending)
+    ready = await _not_handed_back(session, row, pending)
     left = waits.current(row)
     if not pending and not ready and wake_at is None:
         done = left.get("codes") or []
@@ -2046,8 +2050,9 @@ async def wait_for(
         },
     )
     said = "结束这一轮；有结果或到点时平台交回你"
-    if ready and not pending:
+    if ready and (not pending or wake_on == "any"):
         said = f"{'、'.join(ready)} 已经有结果了：结束这一轮，平台马上把结果交回你"
+        said += "，其余的接着等" if pending else ""
     if waits.card(row):
         said += (
             "。你发出去还没人答的卡仍有效，他点了也交回你；不用他答了，带 drop_card=true 再调一次"
@@ -2055,13 +2060,13 @@ async def wait_for(
     return {"ok": True, "next": said}
 
 
-def _not_handed_back(row: WorkTask, pending: list[WorkTask]) -> list[str]:
-    """在等的子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
-    （见 flow.resume_parent）。牵头的平时有结果当场就另排了一轮，只算它停着时来的那几件。"""
-    from coreman.core.work_tasks import flow
-
+async def _not_handed_back(
+    session: AsyncSession, row: WorkTask, pending: list[WorkTask]
+) -> list[str]:
+    """子任务里，这一轮跑着时有了结果、还没交回它的：留在等的里面，这一轮结束平台就交回
+    （见 flow.resume_parent）。牵头的只算存着、这一轮它自己又没读过的（见 results）。"""
     if is_lead(row) and row.parent_id is None:
-        return flow.unseen(row)
+        return await results.unread(session, row)
     still = {c.code for c in pending}
     return [c for c in waits.current(row).get("codes") or [] if c not in still]
 
@@ -2100,6 +2105,15 @@ async def wait_for_approval(
     )
     if any(not settled(c) for c in children):
         raise Invalid("还有子任务或问题没结果：用 wait_for 等它们，等审批的事写在 update_task 里")
+    if decided := await wakeups.decision(session, row, ref):
+        # 审批系统已经通知过结果，比这次登记早到：当场告诉它，不进等待。
+        said = wakeups.told(session, row, decided)
+        return {
+            "ok": True,
+            "decided": decided["status"],
+            "next": f"{said}。不用等：现在实时查一次；批了就接着做，"
+            "还没批再调一次 wait_for_approval，被拒了、失效了用 report_stuck 写明要谁做什么",
+        }
     next_at = await wakeups.wait_approval(
         session, row, what=what, bot_id=me.id, now=task_now(), ref=ref
     )
@@ -2123,7 +2137,7 @@ async def wait_for_ci(
         select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
     )
     pending = [c for c in children if not settled(c)]
-    codes = [*_not_handed_back(row, pending), *(c.code for c in pending)]
+    codes = [*await _not_handed_back(session, row, pending), *(c.code for c in pending)]
     try:
         return await github_hooks.wait_ci(
             session, row, me.id, str(args.get("pr_url") or "").strip(), codes, task_now()
@@ -2227,7 +2241,8 @@ async def report_stuck(
     )
     return {
         "ok": True,
-        "next": f"结束这一轮，第一行写「{row.code} 卡住了：」加一句卡在哪、要谁做什么",
+        "next": f"结束这一轮，第一行写「{row.code} 卡住了：」加一句卡在哪、要谁做什么；"
+        "已经登记在等的子任务、CI 照旧等",
     }
 
 
@@ -2352,6 +2367,7 @@ async def cancel_task(
         )
     child.status, child.ask, child.waiting_on = "cancelled", None, None
     child.closed_at = task_now()
+    results.forget(row, [str(child.code)])
     add_event(
         session,
         child,
@@ -2479,6 +2495,7 @@ async def resolve_task(
         )
     child.status, child.ask, child.waiting_on = "done", None, None
     child.summary, child.closed_at = result, task_now()
+    results.forget(row, [str(child.code)])
     add_event(
         session,
         child,
