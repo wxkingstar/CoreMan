@@ -36,7 +36,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, gate, merge_review, progress
+from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
     ITEMS,
@@ -483,17 +483,17 @@ def _not_main(into: str) -> str:
 
 
 def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """一张卡上问几个仓库的合并：按要做的顺序一个仓库一段；预览、报告都一样的只放一个按钮。"""
+    """一张卡上问几个 PR 的合并：按要做的顺序一个一段；预览、报告都一样的只放一个按钮。"""
     links = {"preview_url": "分支测试环境", "report_url": "评审报告"}
     shared = {key: url for key in links if (url := _same(cards, key))}
     elements: list[dict[str, Any]] = [
-        {"tag": "markdown", "content": f"**合并前请先看**：{len(cards)} 个仓库，按这个顺序"}
+        {"tag": "markdown", "content": f"**合并前请先看**：{len(cards)} 个 PR，按这个顺序"}
     ]
-    for n, card in enumerate(cards, start=1):
+    plans = sum(1 for card in cards if (card.get("release") or {}).get("plan"))
+    for n, (card, name) in enumerate(zip(cards, merge_review.names(cards), strict=True), start=1):
         title, head = _plain(str(card.get("title") or "PR")), str(card.get("head") or "")[:7]
         lines = [
-            f"**{n}. {merge_review.repo_name(card)}**　[{title}]({card['pr_url']})"
-            + (f"　提交 `{head}`" if head else "")
+            f"**{n}. {name}**　[{title}]({card['pr_url']})" + (f"　提交 `{head}`" if head else "")
         ]
         mine = [
             f"[{links[key]}]({card[key]})" for key in links if card.get(key) and key not in shared
@@ -507,7 +507,7 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if card.get("into"):
             lines.append(_not_main(card["into"]))
         if plan := (card.get("release") or {}).get("plan"):
-            lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // len(cards)))
+            lines.append(plan_text(plan, besides=True, shown=PLAN_LINES // plans))
         elements.append({"tag": "markdown", "content": "\n".join(lines)})
     buttons = [
         _open_button(f"{word}{links[key]}", shared[key], key == "preview_url")
@@ -520,27 +520,31 @@ def _merges_elements(cards: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _same(cards: list[dict[str, Any]], key: str) -> str:
-    """几个仓库的这个链接都是同一个时返回它。"""
+    """每一项的这个链接都是同一个时返回它。"""
     urls = {str(card.get(key) or "") for card in cards}
     return urls.pop() if len(urls) == 1 else ""
 
 
 def _in_order(cards: list[dict[str, Any]]) -> str:
-    """几个仓库点了同意之后怎么做。"""
-    targets: dict[str, list[str]] = {}
-    for card in cards:
-        env = str((card.get("release") or {}).get("env") or "")
-        targets.setdefault(env, []).append(merge_review.repo_name(card))
-    only = targets.pop("", [])
+    """几个 PR 点了同意之后怎么做：同一个仓库的只发布一次。"""
+    targets: dict[str, dict[str, None]] = {}
+    only: list[str] = []
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
+        if release := card.get("release"):
+            repos = targets.setdefault(str(release["env"]), {})
+            repos[merge_review.repo_name(card)] = None
+        else:
+            only.append(name)
     line = "按这个顺序合并（等每个都能合并了才开始）"
     if not targets:
         return line
     where = (
         f"到 `{next(iter(targets))}`"
         if len(targets) == 1 and not only
-        else "：" + "，".join(f"{'、'.join(names)} 到 `{env}`" for env, names in targets.items())
+        else "：" + "，".join(f"{'、'.join(repos)} 到 `{env}`" for env, repos in targets.items())
     )
-    return f"{line}，都合并、构建好后依次发布{where}" + (
+    word = "依次发布" if sum(map(len, targets.values())) > 1 else "一起发布"
+    return f"{line}，都合并、构建好后{word}{where}" + (
         f"；{'、'.join(only)} 只合并" if only else ""
     )
 
@@ -865,7 +869,7 @@ async def group_mention(
         built = await session.scalar(
             select(WorkTaskEvent.id)
             .where(
-                WorkTaskEvent.work_task_id == root.id,
+                WorkTaskEvent.work_task_id.in_(delivery.batches(root)),
                 WorkTaskEvent.kind == "comment",
                 WorkTaskEvent.agent_detail["chat_id"].astext == root.chat_id,
             )

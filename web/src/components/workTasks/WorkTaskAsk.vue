@@ -50,11 +50,15 @@ const LABEL = /^([^：:\s/][^：:/]{0,13})[：:](?!\/)/
 function pieces(text: string): Piece[] {
   return text.split(URL).flatMap((s, i) => (!s ? [] : [i % 2 === 1 ? { url: s } : { text: s }]))
 }
-// 合并卡、发布卡：一张卡可能问几个仓库，按要做的顺序一个仓库一段。
+// 合并卡、发布卡：一张卡可能问几个 PR、几个仓库，按要做的顺序一个一段。
 const merges = computed(() => props.ask.merge ? [props.ask.merge, ...(props.ask.merge.more ?? [])] : [])
 const releases = computed(() => props.ask.release ? [props.ask.release, ...(props.ask.release.more ?? [])] : [])
 const several = computed(() => merges.value.length > 1 || releases.value.length > 1)
-const prRepo = (url: string) => /github\.com\/[^/]+\/([^/]+)\/pull\//.exec(url)?.[1] ?? ''
+// 仓库名；同一个仓库有几个 PR 的带上编号（web#12）。
+const prNames = computed(() => {
+  const found = merges.value.map(m => /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(m.pr_url))
+  return found.map(pr => pr && found.filter(one => one?.[1] === pr[1]).length > 1 ? `${pr[1]}#${pr[2]}` : pr?.[1] ?? '')
+})
 function mergeThen(merge: WorkTaskAskMerge): string {
   if (merge.into) return t('workTasks.mergeInto', { branch: merge.into })
   if (!merge.release) return t('workTasks.repoMergeOnly')
@@ -205,7 +209,7 @@ async function submit(option: string): Promise<void> {
         class="task-ask-repo"
         data-test="ask-merge-repo"
       >
-        <strong v-if="several">{{ n + 1 }}. {{ prRepo(merge.pr_url) }}</strong>
+        <strong v-if="several">{{ n + 1 }}. {{ prNames[n] }}</strong>
         <a
           :href="merge.pr_url"
           target="_blank"

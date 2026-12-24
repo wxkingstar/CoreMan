@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -11,8 +12,9 @@ from sqlalchemy import select
 from coreman.core.bus import streams
 from coreman.core.chat import dispatch
 from coreman.core.db.models import Task, WorkTask
-from coreman.core.work_tasks import agent_tools, execute, flow, service
-from tests.integration.test_work_task_group_create import BASE
+from coreman.core.work_tasks import agent_tools, cards, execute, flow, gate, service
+from coreman.runtime.worker.chat import work
+from tests.integration.test_work_task_group_create import BASE, _person
 from tests.integration.test_work_task_group_manage import _group, _use
 
 
@@ -307,6 +309,111 @@ async def test_the_requirement_owner_speaking_goes_straight_to_the_lead(
     assert not work.discussing(ctx)
     row = await _fresh(db_session, row)
     assert "没交出去" not in str((row.waiting_on or {}).get("human_text") or "")
+
+
+async def test_several_requirement_owners_are_heard_alike(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """需求负责人登记几位：每位说的话都直接交给调度员，合并之前的事谁答都算数。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol, dave = await _person(db_session, "carol"), await _person(db_session, "dave")
+    row.status, row.waiting_on = "in_progress", None
+    await db_session.commit()
+
+    async def update(ids: list[str] | str) -> dict:
+        args = {"detail": "x", "requirement_owner_ids": ids}
+        result = await _use(db_session, row, lead, cipher, turn, "update_task", args)
+        await _fresh(db_session, row)
+        return result
+
+    ask = {"question": "叫什么？", "options": ["A", "B"], "context": "背景", "must": "only_he"}
+    made = await _use(db_session, row, lead, cipher, turn, "ask_human", ask)
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert not service.can_answer(question, carol)
+
+    dave.status = "disabled"
+    await db_session.commit()
+    everyone = [str(uuid.uuid4()) for _ in range(gate.OWNERS_MAX + 1)]
+    for wrong in ([], str(carol.id), [str(carol.id), str(dave.id)], everyone):
+        assert (await update(wrong))["error"] == "invalid_arguments"
+    assert gate.requirement_owners(row) == [str(alice.id)]
+
+    # 同一个人写了两遍的只算一位。
+    assert (await update([str(alice.id), str(carol.id), str(carol.id)]))["ok"]
+    assert gate.requirement_owners(row) == [str(alice.id), str(carol.id)]
+    assert row.owners["tech"]["id"] == str(bob.id) and row.principal_user_id == bob.id
+    assert dispatch.speaks_directly(row, carol.id) and not dispatch.speaks_directly(row, dave.id)
+    # 已经问出去的那张卡，她也点得动。
+    question = await _fresh(db_session, question)
+    assert service.can_answer(question, carol)
+    assert "ou_carol" in await cards.answerers(db_session, question.ask, [], None)
+
+    # 她说的话不走讨论汇总：以她的身份交给调度员，调度员看得到登记了谁。
+    await dispatch.record(
+        db_session,
+        plan=dispatch.Plan(action="append", task_code=row.code, note="carol：列表页也有这个问题"),
+        dispatcher=lead,
+        chat_id=row.chat_id,
+        event_id=turn.inbound_event_id,
+        requester_id=carol.id,
+        requester_name="carol",
+        staff=[],
+        decision_id=None,
+        chat_task_id=turn.id,
+        live=True,
+        requester_pid="ou_carol",
+    )
+    await db_session.commit()
+    queued = await db_session.scalar(
+        select(Task).where(
+            Task.session_key == f"work:{row.code}",
+            Task.payload["work_trigger"].astext == "dispatch",
+        )
+    )
+    assert "work_mode" not in queued.payload
+    assert queued.payload["work_triggered_by"] == {"act_as": str(carol.id), "act_as_name": "carol"}
+    ctx = SimpleNamespace(
+        task=queued, turn_notes=[], public_base_url=BASE, cipher=cipher, work_board={}
+    )
+    intake = (await work.resolve(db_session, ctx))[0]
+    text = await work.note(db_session, ctx, intake)
+    assert "平台登记的负责人：需求负责人：alice、carol；技术负责人：bob" in text
+    assert "carol：列表页也有这个问题" in text
+
+    # 名单是完整的：只写一位就换成那一位。
+    assert (await update([str(carol.id)]))["ok"]
+    assert gate.MORE_OWNERS not in row.owners
+    assert not dispatch.speaks_directly(row, alice.id)
+
+
+async def test_only_the_lead_names_requirement_owners(db_session, monkeypatch: pytest.MonkeyPatch):
+    """自己说是负责人不算数：讨论汇总那一轮登记不了；没有负责人的事也不用登记。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    args = {"detail": "x", "requirement_owner_ids": [str(carol.id)]}
+    talk = await _discussion(db_session, row, carol, [carol])
+    refused = await _use(db_session, row, lead, cipher, talk, "update_task", args)
+    assert refused["error"] == "refused"
+    row.owners = None
+    await db_session.commit()
+    refused = await _use(db_session, row, lead, cipher, turn, "update_task", args)
+    assert refused["error"] == "invalid_arguments"
+    assert (await _fresh(db_session, row)).owners is None
+
+
+async def test_the_conclusion_goes_to_the_next_requirement_owner_when_the_first_left(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    carol = await _person(db_session, "carol")
+    row.owners = {**row.owners, gate.MORE_OWNERS: [{"id": str(carol.id), "name": "carol"}]}
+    alice.status = "disabled"
+    await db_session.commit()
+    talk = await _discussion(db_session, row, bob, [bob])
+    plan = {"summary": "页面改名", "plan": "派开发员工改"}
+    made = await _use(db_session, row, lead, cipher, talk, "propose_plan", plan)
+    child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
+    assert child.ask["to_user_id"] == str(carol.id)
 
 
 async def test_discussion_turn_only_summarizes_and_asks_the_requirement_owner(

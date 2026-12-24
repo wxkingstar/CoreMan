@@ -7,11 +7,12 @@
   或者一直不去确认（见 `ship.void`）。
 - 合并：同一个 PR，他同意之后只同步了主干、解决冲突、改了测试和文档（见 `merge_review.delta` 的
   people；轻量通道看 diff 变没变）。评审报告、需求方验收照常要管到当前提交。上次选了「只合并」的，
-  沿用时也只合并。
+  沿用时也只合并：几个 PR 里已经合并了的那几个，没有别的要他点。
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），一起上线的改动
-  没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发），也不会变成回滚。
+  没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发），也不会变成回滚；
+  他同意之后那里也没有换成别的版本（发上去以后又退回了旧版的，再发要他看过）。
   各个环境各算各的：同意发 sand 不能用来发 prod。
-- 一张卡上有几个仓库的，每个都要满足上面的，而且是他同一次同意的。
+- 一张卡上有几项的，每项都要满足上面的，而且是他同一次同意的（上次那张卡上还有别的不要紧）。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
 
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
@@ -22,7 +23,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -45,8 +46,8 @@ class Given:
     user: User
     option: str
     card: dict[str, Any]
-    # 在合并卡上一起同意发布的：那张合并卡的 PR。
-    pr_url: str
+    # 在合并卡上一起同意发布的：那张合并卡上这个仓库的 PR。
+    pr_urls: list[str]
     # 从那以后有什么变化，写进经过。
     since: str = ""
     # 那次是在哪张卡上、什么时候、从哪里点的（见 `ship.queue`）。
@@ -59,13 +60,12 @@ async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Gi
     cards = merge_review.each(ask[action])
     given: Given | None = None
     changes = []
-    for card in cards:
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
         agreed = await _agreed(session, root, card)
         if agreed is None or (given is not None and agreed.event_id != given.event_id):
             return None
         given = agreed
-        name = f"{merge_review.repo_name(card)} " if len(cards) > 1 else ""
-        changes.append(name + agreed.since)
+        changes.append((f"{name} " if len(cards) > 1 else "") + agreed.since)
     if given is None:
         return None
     user = given.user
@@ -96,14 +96,20 @@ async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Gi
 
 async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> Given | None:
     """他最近一次对这个仓库的同意，写明从那以后有什么变化；没有、或有要他再看的变化返回 None。"""
-    if card.get("pr_url") and not card.get("merged"):
-        given = await _last(
+    merging = (
+        await _last(
             session,
             root,
             "merge",
             lambda old: merge_review.same_pr(str(old.get("pr_url") or ""), str(card["pr_url"])),
         )
-        since = await _same_change(given.card, card) if given else ""
+        if card.get("pr_url")
+        else None
+    )
+    if card.get("pr_url") and not card.get("merged"):
+        given, since = merging, await _same_change(merging.card, card) if merging else ""
+    elif merging is not None and merging.option == merge_review.APPROVE["key"]:
+        given, since = merging, "已经合并"
     else:
         # 发布卡；合并卡上已经合并、只差发布的也是问发布。
         release = card.get("release") or card
@@ -117,7 +123,12 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
                 and old.get("env") == release["env"]
             ),
         )
-        since = "要发的版本没变" if given and _same_release(root, repo, given, release) else ""
+        same = (
+            given is not None
+            and _same_release(root, repo, given, release)
+            and not _replaced(root, repo, given, release)
+        )
+        since = "要发的版本没变" if same else ""
     return replace(given, since=since) if given is not None and since else None
 
 
@@ -133,7 +144,7 @@ async def _last(
         select(WorkTaskEvent, WorkTask.code, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
-            or_(WorkTask.root_id == root.id, WorkTask.parent_id == root.id),
+            delivery.under(root),
             WorkTaskEvent.kind == "answer",
             or_(
                 WorkTaskEvent.agent_detail.has_key("merge"),
@@ -171,11 +182,11 @@ async def _last(
     return None
 
 
-def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> str:
+def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> list[str]:
     """在合并卡上一起同意发布的：那张卡上这个仓库的 PR；不是合并卡返回空。"""
     repo = gate.normalize(str(release.get("repo_url") or ""))
     urls = [str(card.get("pr_url") or "") for card in merge_review.each(detail.get("merge") or {})]
-    return next((url for url in urls if repo and gate.normalize(url) == repo), "")
+    return [url for url in urls if repo and gate.normalize(url) == repo]
 
 
 async def _same_change(old: dict[str, Any], card: dict[str, Any]) -> str:
@@ -211,21 +222,32 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
     if not card.get("tag"):
         merged = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
         same = (
-            merge_review.same_pr(given.pr_url, str(merged.get("pr_url") or ""))
-            if given.pr_url
+            any(merge_review.same_pr(url, str(merged.get("pr_url") or "")) for url in given.pr_urls)
+            if given.pr_urls
             else bool(card.get("merge_sha")) and old.get("merge_sha") == card["merge_sha"]
         )
         if not same:
             return False
     if ship.rolls_back(card.get("plan")):
         return False  # 现在发是回滚：每次都请他看过再定
-    if given.pr_url:
+    if given.pr_urls:
         return True
     seen = _scope(old.get("plan"))
     if seen is None:
         return True  # 他同意时就没列出来
     going = _scope(card.get("plan"))
     return going is not None and going <= seen
+
+
+def _replaced(root: WorkTask, repo: str, given: Given, card: dict[str, Any]) -> bool:
+    """他同意之后那里又发过一次，现在跑着的不是要发的这次合并（例如有人退回了旧版）。"""
+    there = delivery.latest(root, repo, str(card["env"]))
+    sha = str(card.get("merge_sha") or "") or delivery.merge_sha(root, repo)
+    return (
+        there is not None
+        and there.get("merge_sha") != sha
+        and datetime.fromisoformat(there["at"]) > datetime.fromisoformat(given.agreed["at"])
+    )
 
 
 def _scope(plan: dict[str, Any] | None) -> set[str] | None:

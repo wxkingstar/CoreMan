@@ -392,7 +392,11 @@ async def overview(
     asks = open_asks(tree)
     if service.is_notice(row) and viewer is not None and service.can_answer(row, viewer):
         # 调度员先定下、发给他看的：这一页就是给他改的。
-        if not service.too_late(await session.get(WorkTask, row.root_id)):
+        # batches 引用本模块。
+        from coreman.core.work_tasks import batches
+
+        top = await session.get(WorkTask, row.root_id)
+        if top is not None and not service.too_late(await batches.latest(session, top)):
             asks = [row]
     steps = [c for c in children if c.status != "shadow"]
     asked = await progress.asked_names(session, steps)
@@ -580,9 +584,17 @@ async def detail(session: AsyncSession, row: WorkTask, user: User | None) -> dic
         linked[parent.code] = {"title": parent.title, "status": parent.status}
     for c in children:
         linked[c.code] = {"title": c.title, "status": c.status}
+    # batches 引用本模块。
+    from coreman.core.work_tasks import batches
+
+    current = await batches.latest(session, row)
+    if current is not row:
+        linked[current.code] = {"title": current.title, "status": current.status}
     return {
         **out,
         "linked": linked,
+        # 按批交付的：没做完的和后来报的接着在哪件里做（最新的那一批），没有是 None。
+        "continued_in": current.code if current is not row else None,
         "watching": user is not None and user.id in watcher_ids,
         "watchers": [{"id": str(i), "name": names.get(str(i), "")} for i in watcher_ids],
         "avatars": await avatars_of(

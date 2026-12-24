@@ -38,6 +38,7 @@ from coreman.core.work_tasks import (
     aftercare,
     approval,
     attachments,
+    batches,
     cards,
     carry,
     cascade,
@@ -48,6 +49,7 @@ from coreman.core.work_tasks import (
     github_hooks,
     group_create,
     group_manage,
+    live_check,
     merge_review,
     progress,
     repo_card,
@@ -311,7 +313,8 @@ DESCRIPTIONS = {
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
         f"每个任务同时在做的 AI 子任务最多 {MAX_OPEN_CHILDREN} 个，"
-        f"在等人的任务和问题另算、也最多 {MAX_OPEN_CHILDREN} 个；"
+        f"在等人的任务和问题另算、也最多 {MAX_OPEN_CHILDREN} 个"
+        "（验收、合并、发布、讨论结论的卡不占）；"
         "不能派给自己或链上已有的 AI 员工。"
     ),
     "record_stage": (
@@ -321,11 +324,13 @@ DESCRIPTIONS = {
         "testing（测试环境验证）、accepted（需求方验收：他在验收卡上点了通过的平台自动记，"
         "不用你记）、"
         "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
-        "merged（已合并）、release_approved（批准发布）、released（已上线）。"
+        "merged（已合并，开着几个 PR 的用 url 写明是哪个）、"
+        "release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
         "（验收是需求负责人、技术负责人，或验收卡问过的人）。"
         "纯技术改动、需求负责人没有东西可看的，你可以自己定"
-        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由；"
+        "免验收：记 accepted 时不填 approver_id，带 waived=true，note 写明理由。"
+        "验收按 PR 分开算：你自己记 accepted 时，开着几个 PR 的用 url 写明是哪个，一次记一个；"
         "已上线要填 url（发布记录）和 version（线上版本号）作为证据。note 可选 ≤200 字。"
     ),
     "ask_human": (
@@ -350,13 +355,14 @@ DESCRIPTIONS = {
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "牵头开发类任务请人验收用 acceptance=true：question 写验收什么，context 写要他看什么、"
         "每条配链接（卡上整段展开），选项由平台定（「验收通过」，不通过的他写哪里不对）；"
-        "to_user_id 不填时问需求负责人，谁报的问题就填谁。他点通过平台自动记 accepted，"
-        "写了问题的原话交回你。"
+        "to_user_id 不填时问需求负责人，谁报的问题就填谁；prs 写这张卡请他验的是哪几个 PR"
+        "（链接，先用 record_stage 记过 pr_open），只开着一个时可以不写。他点通过平台自动记"
+        " accepted，只算这几个 PR，没验完的不挡别的 PR 合并；写了问题的原话交回你。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
-        "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
+        "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
         "轻量通道：小改动问合并时填 pr_url 和 light=true（preview_url 可选，不要报告），"
@@ -368,15 +374,17 @@ DESCRIPTIONS = {
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
         "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
-        f"一件事改了几个仓库的一张卡问完（最多 {repo_card.REPOS_MAX} 个）：第一个写在上面这些参数"
+        f"几个 PR 一起问合并（几个仓库的，或同一个仓库的几个修复）、几个仓库一起问发布的，"
+        f"一张卡问完（最多 {repo_card.CARD_MAX} 个）：第一个写在上面这些参数"
         "里，其余每个在 more 里放一项，参数名一样，按要合并、发布的先后排（被依赖的在前）；"
         "preview_url、report_url、release_env 和第一个相同的不用写。他点一次同意，平台等每个 PR "
-        "都能合并了再按顺序全部合并、再依次发布；有一个没成就停下交回你，处理好照原样重新问。"
+        "都能合并了再按顺序全部合并、再依次发布，同一个仓库的几个 PR 合完只发一次；"
+        "有一个没成就停下交回你，处理好照原样重新问。"
         "放行人不一样、放不到一张卡里的，平台会告诉你怎么分开问。"
         "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
         "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
         "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
-        "（照 next 做）；几个仓库里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
+        "（照 next 做）；几个里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
@@ -389,6 +397,9 @@ DESCRIPTIONS = {
         "显示在群里清单的最后；每次给出的是完整的剩余步骤，会替换上一次的。"
         "tech_owner_id 可选（牵头任务群时）：核实技术负责人确实换了人（例如有人指出群公告写错）"
         "时填新的同事 id，并重写群公告；开发类任务之后以他的身份做。"
+        "requirement_owner_ids 可选（牵头任务群时）：需求负责人不止一位、或换了人时，"
+        f"填完整名单的同事 id（最多 {gate.OWNERS_MAX} 位，排第一的是主要的那位，没写问谁时问他），"
+        "并重写群公告；名单里每一位在群里说的话都直接交给你，验收和合并之前的事谁答都算数。"
         "notify_user_id 可选（牵头群里发起的事时）：有人在等这条进展（他点名要的报告、文件、"
         "答复出来了）时填他的同事 id，平台在群里新发一条 @ 他的消息，内容就是 human_text"
         "（写结论和链接）；更新卡片本身不会提醒任何人。只是例行进展不要填。"
@@ -417,6 +428,11 @@ DESCRIPTIONS = {
         "missing 可选：核心问题还答不了（缺资料、缺权限、要人补信息）时写缺什么、要谁补"
         "（≤60 字，如「两份 PDF 没收到，请发起人补发」）；填了就不算做完，这件事停在等人补充，"
         "补了平台交回你接着做。先用 list_attachments 看看是不是已经有了。"
+        "next_batch 可选（你牵头的开发类任务）：这一批原来要做的都已经上线、后来新报的还没做完时，"
+        "按批交付：写没做完的和新报的，第一行一句话说下一批做什么"
+        "（显示在卡上），后面每件一行：谁报的、PR、做到哪、下一步。平台把这一批记成完成，"
+        "在这个群里接着开下一批交给你；开着的子任务、问题、没合并的 PR 和附件一起带过去，"
+        "不用取消、也不用等它们。"
     ),
     "handoff_task": (
         "把当前任务整件转交给另一位 AI 员工：to_bot_id，reason ≤80 字给人看，handoff 交接包"
@@ -615,6 +631,11 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "to_user_id": _STR,
             "must": {"type": "string", "enum": list(MUST)},
             "acceptance": {"type": "boolean"},
+            "prs": {
+                "type": "array",
+                "items": _STR,
+                "description": "验收卡请他验的是哪几个 PR（链接），只和 acceptance=true 一起用",
+            },
             "pr_url": _STR,
             "preview_url": _STR,
             "report_url": _STR,
@@ -625,8 +646,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_tag": _STR,
             "more": {
                 "type": "array",
-                "description": "合并卡、发布卡上其余的仓库，一个仓库一项",
-                "maxItems": repo_card.REPOS_MAX - 1,
+                "description": "其余的：合并卡一个 PR 一项，发布卡一个仓库一项",
+                "maxItems": repo_card.CARD_MAX - 1,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -693,6 +714,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "goal_kind": {"type": "string", "enum": ["operation", "development"]},
             "due_at": {"type": "string", "description": "截止时间，ISO 8601，可选"},
             "tech_owner_id": {"type": "string", "description": "换技术负责人时填同事 id，可选"},
+            "requirement_owner_ids": {
+                "type": "array",
+                "items": _STR,
+                "maxItems": gate.OWNERS_MAX,
+                "description": "需求负责人的完整名单（同事 id，主要的那位在前），可选",
+            },
             "notify_user_id": {
                 "type": "string",
                 "description": "要在群里 @ 到的同事 id（human_text 会作为一条新消息发给他），可选",
@@ -725,6 +752,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                 "maxItems": aftercare.ITEMS_MAX,
             },
             "missing": _STR,
+            "next_batch": _STR,
             "artifacts": {
                 "type": "array",
                 "items": {
@@ -968,17 +996,28 @@ async def _target_bot(
     return bot
 
 
-async def _check_room(session: AsyncSession, row: WorkTask, *, person: bool) -> None:
-    """再拆一件放不放得下。`person`：这一件是问人、派给人的。
+async def _check_room(
+    session: AsyncSession, row: WorkTask, *, person: bool, counted: bool = True
+) -> None:
+    """再拆一件放不放得下。`person`：这一件是问人、派给人的；`counted`：占不占等人的名额。
 
-    AI 员工在做的和在等人的分开数：等人的再久也不占 AI 员工的名额，别的步骤照常派得出去。"""
+    AI 员工在做的和在等人的分开数：等人的再久也不占 AI 员工的名额，别的步骤照常派得出去。
+    必经的流程（见 UNCOUNTED）不占名额，满了也照样问：几张验收卡没人答，不能挡住别的改动合并。"""
     if row.depth + 1 > MAX_DEPTH:
         raise WorkTaskError(409, f"任务链最多 {MAX_DEPTH} 层，这里不能再往下拆")
     children = await session.scalars(
         select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.status.in_(WORK_TASK_OPEN))
     )
     if person:
-        if sum(1 for child in children if child.assignee_user_id) >= MAX_OPEN_CHILDREN:
+        asked = [
+            child
+            for child in children
+            if child.assignee_user_id
+            # 点过同意、平台正在合并或发布的，不是在等人。
+            and not progress.shipping(child)
+            and not any(key in (child.ask or {}) for key in UNCOUNTED)
+        ]
+        if counted and len(asked) >= MAX_OPEN_CHILDREN:
             raise WorkTaskError(
                 409, f"同时在等人的问题和任务最多 {MAX_OPEN_CHILDREN} 个：先做不用等人的"
             )
@@ -1356,6 +1395,18 @@ def _check_acceptance(args: dict[str, Any], *, allowed: bool) -> None:
         )
 
 
+async def _to_accept(session: AsyncSession, row: WorkTask, raw: Any) -> dict[str, Any]:
+    """验收卡管哪几个 PR（见 `delivery.to_accept`）；这件事还没记过 PR 的是空的。"""
+    urls = raw or []
+    if not isinstance(urls, list) or not all(isinstance(url, str) for url in urls):
+        raise Invalid("prs 要是 PR 链接的列表")
+    try:
+        heads = await delivery.to_accept(session, row, [url.strip() for url in urls])
+    except ValueError as exc:
+        raise Invalid(str(exc)) from None
+    return {} if heads is None else {"heads": heads}
+
+
 async def ask_human(
     session: AsyncSession,
     row: WorkTask,
@@ -1375,13 +1426,15 @@ async def ask_human(
     accepting = args.get("acceptance") is True
     if accepting:
         _check_acceptance(args, allowed=leading and row.goal_kind == "development")
+    elif args.get("prs"):
+        raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
     try:
-        # 合并卡、发布卡：放哪些仓库；都已经合并、已经在线上的不发卡。
+        # 合并卡、发布卡：放哪些 PR、仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)
         if isinstance(card, dict):
             return card
         # 仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id。
-        gated = await gate.together(session, top, card.gates, card.names) if card else None
+        gated = await card.asked(session, top) if card else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
     if card is None and (phrase := DECIDED_FOR_HIM.search(context)):
@@ -1459,9 +1512,9 @@ async def ask_human(
         except ValueError as exc:
             raise Invalid(str(exc)) from None
     if not notice:
-        await _check_room(session, row, person=True)
-    # 他看的就是现在这一版：点了通过，验收算在这些提交上。
-    seen = await delivery.heads(session, row) if accepting else {}
+        await _check_room(session, row, person=True, counted=not uncounted)
+    # 他看的就是这几个 PR 现在这一版：点了通过，验收算在这些提交上。
+    seen = await _to_accept(session, row, args.get("prs")) if accepting else {}
     changes = await repo_card.list_changes(session, card, person, me.id, issuance) if card else ""
     # 写进问题里的样子：{"merge": …} 或 {"release": …}。
     asking = {card.action: merge_review.together(card.cards)} if card else {}
@@ -1492,7 +1545,7 @@ async def ask_human(
         )
         child.ask.update(asking)
     elif accepting:
-        child.ask.update({"acceptance": {"heads": seen}, "options": [dict(ACCEPTED)]})
+        child.ask.update({"acceptance": seen, "options": [dict(ACCEPTED)]})
     elif items:
         # 一次问好几条：每条点选项、写备注，一起提交（网页和卡片上都是表单）。
         child.ask["items"] = items
@@ -1559,7 +1612,7 @@ async def ask_human(
             "context": context,
             **({"items": items} if items else {}),
             **({"must": must} if must else {}),
-            **({"acceptance": True} if accepting else {}),
+            **({"acceptance": seen} if accepting else {}),
             **({"notice": True} if notice else {}),
             **asking,
         },
@@ -1620,6 +1673,29 @@ async def _notify_target(
     if not pid:
         raise Invalid(f"{name_of(person)}没有飞书身份，@ 不到他")
     return person, pid
+
+
+async def _name_requirement_owners(session: AsyncSession, row: WorkTask, me: Bot, raw: Any) -> None:
+    """update_task 的 requirement_owner_ids：换成这份名单，第一位是主的。"""
+    if not is_lead(row) or row.parent_id is not None or row.owners is None:
+        raise Invalid("requirement_owner_ids 只有牵头任务群的调度员在顶层任务上能改")
+    if not isinstance(raw, list) or not 1 <= len(raw) <= gate.OWNERS_MAX:
+        raise Invalid(
+            f"requirement_owner_ids 是需求负责人的完整名单：1～{gate.OWNERS_MAX} 位同事的 id，"
+            "主要的那位在前"
+        )
+    found = [await _person(session, one, "requirement_owner_ids 里的同事") for one in raw]
+    first, *more = [{"id": str(p.id), "name": name_of(p)} for p in dict.fromkeys(found)]
+    kept = {key: one for key, one in row.owners.items() if key != gate.MORE_OWNERS}
+    row.owners = {**kept, "requirement": first, **({gate.MORE_OWNERS: more} if more else {})}
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text="需求负责人改为" + "、".join(one["name"] for one in [first, *more]),
+    )
 
 
 async def update_task(
@@ -1687,12 +1763,15 @@ async def update_task(
             actor_id=str(me.id),
             human_text=f"技术负责人改为{name_of(person)}",
         )
-    if (kind is not None or owner is not None) and row.owners:
+    named = args.get("requirement_owner_ids")
+    if named is not None:
+        await _name_requirement_owners(session, row, me, named)
+    if (kind is not None or owner is not None or named is not None) and row.owners:
         # 开发类任务群固定以技术负责人的身份做；改成操作类就不再锁定。
         if not task_service.pin_tech_owner(row):
             row.principal_pinned = False
-        # 还开着的子任务和问题跟着换：它们建时抄的是当时的代表人，不跟着换就还以旧人的身份做、
-        # 还让旧人能代答。
+        # 还开着的子任务和问题跟着换：它们建时抄的是当时的代表人和负责人，不跟着换就还以旧人的
+        # 身份做、还让旧人能代答，新登记的人点卡片也不算数。
         for child in await session.scalars(
             select(WorkTask).where(
                 WorkTask.root_id == row.id,
@@ -1703,6 +1782,8 @@ async def update_task(
             child.principal_pinned = row.principal_pinned
             if row.principal_pinned:
                 child.principal_user_id = row.principal_user_id
+            if (child.ask or {}).get("deciders"):
+                child.ask = {**(child.ask or {}), "deciders": gate.deciders(row)}
     if args.get("due_at") is not None:
         if not is_lead(row) or row.parent_id is not None:
             raise Invalid("due_at 只有牵头的调度员在顶层任务上能定")
@@ -1726,6 +1807,26 @@ async def update_task(
     return {"ok": True}
 
 
+async def _check_batch(session: AsyncSession, row: WorkTask, args: dict[str, Any]) -> None:
+    """按批交付（见 batches）：合并过的都上线了，这一批才算做完；剩下的接着开下一批。"""
+    if not is_lead(row) or row.parent_id is not None or row.goal_kind != "development":
+        raise Invalid("next_batch 只用在你牵头的开发类任务上：没做完就不要交付")
+    if args.get("missing"):
+        raise Invalid("next_batch 和 missing 不能一起用：缺什么、要谁补也写进 next_batch")
+    # 有人在 GitHub 上手工合并了的先补记：没上线的也要等。
+    await live_check.still_open(session, row)
+    offline = await live_check.offline(session, row)
+    if offline is None and not delivery.released(row):
+        raise Invalid("这一批还没有改动上线，不能按批交付：接着往上线推")
+    if offline:
+        raise Invalid(
+            f"已经合并、还没确认上线的：{'、'.join(offline)}。发到最后一个环境、"
+            "平台记好已上线（或你用 record_stage 记 released，url 写这个仓库的发布记录）再按批交付"
+        )
+    if doing := await batches.shipping(session, row):
+        raise Invalid(f"平台正在合并或发布（{'、'.join(doing)}）：wait_for 等它有结果再交付")
+
+
 async def submit_result(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
 ) -> dict[str, Any]:
@@ -1746,7 +1847,10 @@ async def submit_result(
         url = str(item.get("url") or "").strip()
         if title and url.startswith(("https://", "http://")):
             artifacts.append({"title": title, "url": url[:2000]})
-    if (
+    batch = _long(args, "next_batch", "没做完的和新报的", required=False)
+    if batch:
+        await _check_batch(session, row, args)
+    elif (
         is_lead(row)
         and row.parent_id is None
         and row.goal_kind == "development"
@@ -1755,9 +1859,10 @@ async def submit_result(
         raise Invalid(
             "开发类要上线才算完：合并、发布前用 ask_human 问技术负责人（合并卡、发布卡），"
             "他点同意后平台以他的身份合并、发布并把结果交回你（平台没配时派做 PR 的 AI 员工以他的"
-            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付"
+            "身份做），拿到发布记录和线上版本号后用 record_stage 记 released，再交付。"
+            "这一批原来要做的都上线了、剩下的是后来新报的，带 next_batch 按批交付"
         )
-    if progress.group_root(row) and is_lead(row):
+    if not batch and progress.group_root(row) and is_lead(row):
         # 牵头的事还有问题挂在群里的卡上没人答：这时交付，卡片变成「已完成」，问题和按钮就没了。
         open_asks = [q for q in await progress.pending_asks(session, row) if q.id != row.id]
         if open_asks:
@@ -1766,7 +1871,7 @@ async def submit_result(
                 f"还有 {len(open_asks)} 个问题在等人回答（{codes}）："
                 "这件事还不能交付。调用 wait_for 结束这一轮，答复回来、把后面的事办完再交付"
             )
-    if is_lead(row):
+    if not batch and is_lead(row):
         # 交付后这件事不再等子任务：还开着的子任务（在做、或卡住等人）有了结果也没人看。
         open_children = list(
             await session.scalars(
@@ -1795,6 +1900,11 @@ async def submit_result(
         approval.ships_code(x["proposal"]["action"]) for x in after if x.get("proposal")
     ):
         raise Invalid(approval.ASK_CARD)
+    if batch and any(x["kind"] in ("check", "decide") for x in after):
+        raise Invalid(
+            "按批交付时 aftercare 不写 check、decide：还要人验收、拍板的写进 next_batch，"
+            "到下一批里用 ask_human 问"
+        )
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
@@ -1810,9 +1920,17 @@ async def submit_result(
             "report": report,
             "aftercare": after,
             "missing": missing,
+            # 交付时合并了哪些：这一轮结束时还是这些，这一批才算完（见 batches.unsettled）。
+            **({"next_batch": batch, "merged": sorted(delivery.merged_prs(row))} if batch else {}),
         },
         chat_task_id=chat_task_id,
     )
+    if batch:
+        return {
+            "ok": True,
+            "next": "记下了：这一轮结束后平台把这一批记成完成，接着开下一批交给你。"
+            "不要再派活、提问或 wait_for，直接结束这一轮",
+        }
     if missing:
         return {
             "ok": True,
@@ -2418,8 +2536,9 @@ async def propose_plan(
 ) -> dict[str, Any]:
     """讨论有了要做的事：请人确认。已有没确认的就原地换成最新结论（旧卡作废）。
 
-    确认人：写了 reporter（这批讨论里报这个问题的人）就问他；没写时是需求负责人，
-    没有或已停用时是技术负责人。readonly（只读排查）不出卡，以报告人的身份直接交回调度员。
+    确认人：写了 reporter（这批讨论里报这个问题的人）就问他；没写时是需求负责人（几位时按登记的
+    先后找第一位在职的），没有或已停用时是技术负责人。readonly（只读排查）不出卡，以报告人的身份
+    直接交回调度员。
     """
     if not is_lead(row) or row.parent_id is not None or not row.principal_pinned:
         raise WorkTaskError(409, "只有技术负责人固定的牵头任务群能用 propose_plan")
@@ -2430,13 +2549,12 @@ async def propose_plan(
         if reporter is None:
             raise Invalid("只读排查要写 reporter（报这个问题的人），结论回群时 @ 他")
         return await _readonly(session, row, me, reporter, summary, plan, chat_task_id)
-    tech = reporter
+    listed = [uuid.UUID(uid) for uid in gate.requirement_owners(row)] if reporter is None else []
+    if row.principal_user_id:
+        listed.append(row.principal_user_id)
+    asked = [reporter, *[await session.get(User, uid) for uid in listed]]
+    tech = next((one for one in asked if one is not None and one.status == "active"), None)
     if tech is None:
-        owner_id = str(((row.owners or {}).get("requirement") or {}).get("id") or "")
-        tech = await session.get(User, uuid.UUID(owner_id)) if owner_id else None
-    if tech is None or tech.status != "active":
-        tech = await session.get(User, row.principal_user_id) if row.principal_user_id else None
-    if tech is None or tech.status != "active":
         raise WorkTaskError(409, "需求负责人和技术负责人都不存在或已停用：先在群里核实负责人")
     context = f"讨论结论：{summary}\n打算怎么做：{plan}"
     # 同一个人的确认事项原地更新；不同的人报的问题各问各的，不互相顶掉。
@@ -2454,7 +2572,7 @@ async def propose_plan(
     before = dict(child.ask) if child is not None and child.ask else None
     version = int((before or {}).get("version") or 0) + 1
     if child is None:
-        await _check_room(session, row, person=True)
+        await _check_room(session, row, person=True, counted=False)
         child = _child(row, me, title=f"问：{PLAN_QUESTION}", summary="", brief="")
         child.assignee_user_id, child.start_mode = tech.id, "manual"
         number = await session.scalar(

@@ -385,6 +385,23 @@ describe('WorkTasksView', () => {
     // 结果是这时最要紧的一句；交付前的那句进展不再摆在上面。
     expect(goal.find('p.lead').text()).toContain('上周退货率 4.2%')
     expect(wrapper.find('[data-test="overview-latest"]').exists()).toBe(false)
+    expect(wrapper.find('[data-test="overview-continued"]').exists()).toBe(false)
+  })
+
+  it('links to the batch that carries on once this one is delivered', async () => {
+    const full = await vi.mocked(workTasks.get)('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({
+      ...full, status: 'done', needs_drive: false, summary: '退货页上线了',
+      continued_in: 'T-12', linked: { 'T-12': { title: '退货页（第 2 批）', status: 'in_progress' } },
+      overview: { ...full.overview, state: 'done', asks: [], doing: [], plan: [] },
+    })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] } })
+    await flushPromises()
+    const line = wrapper.find('[data-test="overview-continued"]')
+    expect(line.text()).toContain('T-12')
+    expect(line.find('a').attributes('href')).toBe('/work-tasks/T-12')
   })
 
   // 步数多时一步一格会撑出去压住右边的「做完 x / 共 y 步」：同类相邻的合成一段，按步数占宽。
@@ -741,6 +758,18 @@ describe('WorkTasksView', () => {
     await wrapper.find(`[data-test="${button}"]`).trigger('click')
     await flushPromises()
     expect((wrapper.find('[data-test="note-box"] textarea').element as HTMLTextAreaElement).value).toBe('')
+    wrapper.unmount()
+  })
+
+  // 按批交付、下一批已经接着开了：要接着做的去下一批，这一批不再重开。
+  it.each([[null, true], ['T-12', false]])('offers to reopen a finished task only while no next batch took over (%s)', async (next, offered) => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, status: 'done', continued_in: next })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reopen"]').exists()).toBe(offered)
     wrapper.unmount()
   })
 

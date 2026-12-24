@@ -48,11 +48,13 @@ from coreman.core.work_tasks import (
     aftercare,
     approval,
     attachments,
+    batches,
     cards,
     delivery,
     execute,
     feishu_access,
     flow,
+    group_create,
     group_manage,
     merge_review,
     patrol,
@@ -326,7 +328,8 @@ async def continued(
             )
         )
         if row is not None:
-            return work_session_key(row.code)
+            # 牵头的事按批交付过的，接着说的是正开着的那一批。
+            return work_session_key((await batches.latest(session, row)).code)
     if parent_id:
         return None
     row = await session.scalar(
@@ -345,7 +348,7 @@ async def continued(
         .order_by(WorkTask.updated_at.desc())
         .limit(1)
     )
-    return work_session_key(row.code) if row is not None else None
+    return work_session_key((await batches.latest(session, row)).code) if row is not None else None
 
 
 async def _related_note(session: AsyncSession, row: WorkTask) -> str | None:
@@ -512,6 +515,9 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                 if board
                 else "群公告还是空的：先用 set_announcement 写好。"
             )
+        if row.owners:
+            # 谁的话直接交给它、验收谁答算数，按平台登记的算：群公告写了、没登记的要补登记。
+            lines.append("平台登记的负责人：" + "；".join(group_create.role_lines(row.owners)))
     elif row.dispatcher_bot_id and row.source == "dispatch":
         dispatcher = await session.get(Bot, row.dispatcher_bot_id)
         who = dispatcher.name if dispatcher else ""
@@ -581,6 +587,7 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
             "credential",
             "approval",
             "approved",
+            batches.TRIGGER,
         ):
             lines.append(extra)
         elif discussing(ctx):
@@ -855,7 +862,8 @@ async def state_line(session: AsyncSession, row: WorkTask) -> str | None:
         return None
     waiting = row.waiting_on or {}
     if row.status == "done":
-        return "✅ 已完成"
+        following = (row.delivery or {}).get("next")
+        return f"✅ 已完成，没做完的接着在 {following} 里做" if following else "✅ 已完成"
     if wakeups.waiting_retry(row):
         return f"⏳ {waiting.get('human_text') or '等平台自动接着做'}"
     if row.status == "review":
@@ -1213,6 +1221,8 @@ async def _settle_turn(
     base_url: str,
     error_code: str | None = None,
 ) -> str | None:
+    if code:
+        await batches.lock_under(session, code, chat_task_id)
     row = (
         await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
         if code
@@ -1248,11 +1258,39 @@ async def _settle_turn(
         .order_by(WorkTaskEvent.id.desc())
         .limit(1)
     )
-    if flow.waiting_for_children(row) or (row.waiting_on or {}).get("kind") in (
-        "queue",
-        "ci",
-        service.APPROVAL,
-        feishu_access.WAITING_KIND,
+    # 这一轮用 submit_result 交付过：以它写的一句话为准，不从回复里猜。
+    submitted = await session.scalar(
+        select(WorkTaskEvent)
+        .where(
+            WorkTaskEvent.work_task_id == row.id,
+            WorkTaskEvent.kind == "submitted",
+            WorkTaskEvent.chat_task_id == chat_task_id,
+        )
+        .order_by(WorkTaskEvent.id.desc())
+        .limit(1)
+    )
+    # 按批交付的（见 batches）：没做完的写在这里，这一批直接算完成；它还在等的、排在后面的回合
+    # 都由下一批接着。
+    batch = (
+        str((submitted.agent_detail or {}).get("next_batch") or "")
+        if submitted is not None and log_status in ("success", "ask_user")
+        else ""
+    )
+    if (
+        batch
+        and submitted is not None
+        and (why := await batches.unsettled(session, row, submitted.agent_detail))
+    ):
+        # 交付之后、这一轮结束之前有人点了同意：等平台合并、发布有了结果，交回它再交付。
+        _approval_unsent(session, wanted)
+        service.add_event(
+            session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
+        )
+        return await _lead_continues(session, row, run, first, now, base_url)
+    if not batch and (
+        flow.waiting_for_children(row)
+        or (row.waiting_on or {}).get("kind")
+        in ("queue", "ci", service.APPROVAL, feishu_access.WAITING_KIND)
     ):
         # 这一轮派出了子任务或问了人：任务在等结果，有结果时平台交回它接着做。
         # 在等审批的也一样：平台到点叫它复查。
@@ -1273,17 +1311,6 @@ async def _settle_turn(
         _approval_unsent(session, wanted)
         said = await _wait_for_write_card(session, row, confirmer, bot_id, body, chat_task_id)
         return await _parked(session, row, run, before_ask, before_status, said, now, base_url)
-    # 这一轮用 submit_result 交付过：以它写的一句话为准，不从回复里猜。
-    submitted = await session.scalar(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id == row.id,
-            WorkTaskEvent.kind == "submitted",
-            WorkTaskEvent.chat_task_id == chat_task_id,
-        )
-        .order_by(WorkTaskEvent.id.desc())
-        .limit(1)
-    )
     # 这一轮用 report_stuck 报过卡住：以它写的处理人、建议人选为准。
     reported = await session.scalar(
         select(WorkTaskEvent)
@@ -1326,7 +1353,7 @@ async def _settle_turn(
     stuck = first.startswith(f"{row.code} 卡住")
     # 核心问题还答不了（缺资料、要人补信息）：不算做完，停在等代表人补充，补了交回它接着做。
     missing = str((submitted.agent_detail or {}).get("missing") or "") if submitted else ""
-    if not missing and (found := _MISSING.match(first)):
+    if not missing and not batch and (found := _MISSING.match(first)):
         missing = found.group(1).strip()
     if submitted is None and reported is None and log_status not in ("success", "ask_user"):
         # 额度用完、连接出错、节点连不上、到了总时限：不是事情本身做不下去，停下等平台自动
@@ -1460,6 +1487,7 @@ async def _settle_turn(
                 base_url=base_url,
             )
             return await state_line(session, row)
+    following = None
     if outcome == "done":
         # 交付后的安排：写明请谁验收的交给他验收，其余交付这一刻分流出去（见 aftercare）。
         after = list((submitted.agent_detail or {}).get("aftercare") or []) if submitted else []
@@ -1467,7 +1495,7 @@ async def _settle_turn(
         if check is not None:
             aftercare.to_check(row, check, result)
             kind = "delivered"
-        elif row.review_required:
+        elif row.review_required and not batch:
             to_review(row, result)
             kind = "delivered"
         else:
@@ -1476,6 +1504,8 @@ async def _settle_turn(
         me = await session.get(Bot, bot_id) if after else None
         if me is not None:
             await aftercare.route(session, row, after, bot=me, result=result, base_url=base_url)
+        if batch:
+            following = await batches.open_next(session, row, batch)
     elif outcome == "confirm":
         approver = principal_of(row)
         # 牵头的事不出批准卡：它还要接着等子任务、安排别的，照旧等代表人回话。
@@ -1550,6 +1580,8 @@ async def _settle_turn(
         actor_id=None,
         base_url=base_url,
     )
+    if following is not None:
+        await batches.start(session, following, base_url=base_url)
     return await state_line(session, row)
 
 

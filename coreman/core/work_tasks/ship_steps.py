@@ -6,7 +6,7 @@
 
 - 合并和在 GitHub 页面上点合并是同一套规则：必需检查没过、有冲突、有没解决的评审对话都不合并，
   落后主干的先同步；不是必需的检查，点同意之前就没过的不拦，之后新跑出来没过的才拦。
-  几个仓库一起合并的，先等每个 PR 都能合并了再动手（`ready`），免得合了一半停下来。
+  几个 PR 一起合并的，先等每个都能合并了再动手（`ready`），免得合了一半停下来。
 - 发布流程只认主干上构建好的镜像：合并后等主干构建跑完再触发，跟到跑完，再按发布流程自己写的
   发布记录（GitHub Deployment，task=release）核对线上版本确实包含这次合并。
 - 构建机掉线这类失败自动重发；`WORK_TASK_RELEASE_RETRY_ON` 认出的失败（例如在等别人确认）隔一段
@@ -134,17 +134,17 @@ async def contains(gh: Person, repo: str, base: str, head: str) -> bool | None:
     return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
 
 
-async def is_open(gh: Person, pr_url: str) -> bool:
-    """这个 PR 还开着没合并；读不到当作不是。"""
+async def read(gh: Person, pr_url: str) -> merge_review.PullRequest | None:
+    """这个 PR 现在什么样；读不到返回 None。"""
     match = merge_review.PR_URL.match(pr_url)
     if match is None:
-        return False
+        return None
     owner, name, number = match.groups()
     try:
         pr = await gh.get(f"/repos/{owner}/{name}/pulls/{number}")
     except Refused:
-        return False
-    return isinstance(pr, dict) and pr.get("state") == "open"
+        return None
+    return merge_review.pull_request(pr) if isinstance(pr, dict) else None
 
 
 # ---- 合并 ----------------------------------------------------------------------------------
@@ -221,7 +221,7 @@ async def _pull(
         commit = str(pr.get("merge_commit_sha") or "")
         return Done(
             "PR 已经合并了" + (f"（提交 {commit[:7]}）" if commit else ""),
-            {"commit": commit, "already_merged": True},
+            {"commit": commit, "already_merged": True, "merged_at": pr.get("merged_at")},
         )
     if pr.get("state") == "closed":
         return Failed("PR 已经关掉了，没有合并")
@@ -283,7 +283,8 @@ async def look(gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datet
     """经 MCP 系统合并的 PR，合并前先看一眼：有冲突的不合，检查没跑完的等它跑完。
 
     只看谁来读都一样的：`mergeable_state` 按读的人算，平台的只读令牌看到「不让合并」，MCP 系统
-    不一定合不了。其余由它的工具自己核对。
+    不一定合不了。其余由它的工具自己核对。同一个仓库刚合并了前一个 PR 时，GitHub 要重新算这一个
+    有没有冲突（`mergeable` 是空的）：等它算完，不然工具只会说合不了。
     """
     found = await _pull(gh, card, memo, at)
     if not isinstance(found, tuple):
@@ -291,6 +292,11 @@ async def look(gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datet
     path, pr, head = found
     if pr.get("mergeable") is False:
         return CONFLICT
+    if pr.get("mergeable") is None:
+        if _waited(memo, "unknown_at", at) < UNKNOWN_WAIT:
+            return Later(5)
+    else:
+        memo.pop("unknown_at", None)
     checks = await _checks(gh, path.partition("/pulls/")[0], head) or []
     running = [c for c in checks if not c.done]
     if running and _waited(memo, "head_at", at) < CHECKS_WAIT:
@@ -309,7 +315,7 @@ async def ready(
     """
     held: list[tuple[str, Later | Failed]] = []
     refused: Refused | None = None
-    for card in cards:
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
         mine = memo.setdefault(merge_review.pr_key(str(card["pr_url"])), {})
         try:
             result = await check(card, mine)
@@ -317,7 +323,7 @@ async def ready(
             refused = exc
             continue
         if not isinstance(result, Done):
-            held.append((merge_review.repo_name(card), result))
+            held.append((name, result))
     failed = [(name, result) for name, result in held if isinstance(result, Failed)]
     if failed:
         return Failed(
@@ -966,8 +972,9 @@ async def _verify(
     if covered is None:
         return Done(f"{done}，但核对不了包不包含这次合并", {**detail, "verified": False})
     older = int(memo.get("older") or 0)
-    if not card.get("tag") and older < OLDER_MAX:
-        # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。
+    if not (card.get("tag") or card.get("before")) and older < OLDER_MAX:
+        # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。后面的环境发的是前一个
+        # 环境的版本，再发几次也一样。
         memo["older"] = older + 1
         return _again(
             memo, run, 3, f"发到 {env} 的版本 {record.version} 还不包含这次合并，3 分钟后再发一次"

@@ -39,6 +39,7 @@ from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name
 # quota / retry / runtime / credential：外部条件解开后自动接着做（额度恢复、中断后重试、运行节点
 # 恢复或升级、人存好了凭证），见 wakeups。feishu：人点了「以你的身份操作飞书文档」的卡片（同意、
 # 不同意或过期），见 feishu_access。approved：人点了「同意，交给 AI 做」（见 approval）。
+# batch：上一批交付了，没做完的和新报的接着开下一批（见 batches）。
 # 不出声的复查（见 start 的 `quiet`）：排的那一轮记在 payload 上，收尾时据此决定要不要补一句。
 QUIET_KEY = "work_quiet"
 TRIGGERS = (
@@ -61,6 +62,7 @@ TRIGGERS = (
     "approved",
     "approval",
     "feishu",
+    "batch",
 )
 # 不需要「待领取」状态就能开工的触发方式。
 _RESTART = (
@@ -236,6 +238,7 @@ async def start(
         "feishu": f"{who}答复了飞书授权，{bot.name}接着做",
         "approval": f"{bot.name}复查审批结果",
         "handoff": f"转交给{bot.name}",
+        "batch": f"接着上一批，{bot.name}开始这一批",
     }.get(trigger, f"{bot.name}开工")
     if as_user is not None and trigger != "approved":
         line += f"，以{name_of(as_user)}的身份做"

@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.db.models import WORK_TASK_OPEN, WorkTask
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import delivery, group_manage
+from coreman.core.work_tasks import delivery, group_manage, merge_review
 from coreman.core.work_tasks.service import add_event
 
 log = get_logger(__name__)
@@ -115,12 +115,13 @@ async def _read(
 
 
 def watched(row: WorkTask) -> bool:
-    """还在等合并的 PR：阶段在开 PR 到批准合并之间、没被关掉。"""
+    """还在等合并的 PR：阶段在开 PR 到批准合并之间、没记过合并也没被关掉。"""
     data = row.delivery or {}
+    url = str(data.get("pr_url") or "")
     return (
         data.get("stage") in WATCHED
-        and PR_URL.match(str(data.get("pr_url") or "")) is not None
-        and not data.get("pr_closed")
+        and PR_URL.match(url) is not None
+        and merge_review.pr_key(url) in delivery.open_prs(row)
     )
 
 
@@ -131,7 +132,12 @@ async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any]) -> boo
         return False
     data = dict(row.delivery or {})
     if pr.get("merged"):
-        delivery.set_merge(row, data["pr_url"], str(pr.get("merge_commit_sha") or ""))
+        delivery.set_merge(
+            row,
+            data["pr_url"],
+            str(pr.get("merge_commit_sha") or ""),
+            str(pr.get("merged_at") or ""),
+        )
         approved = any(h.get("stage") == "merge_approved" for h in data.get("history") or [])
         delivery.record_system(
             session,
@@ -143,8 +149,7 @@ async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any]) -> boo
         await group_manage.sync_name(session, row)
         return True
     if pr.get("state") == "closed":
-        data["pr_closed"] = True
-        row.delivery = data
+        delivery.set_closed(row, data["pr_url"], True)
         add_event(
             session,
             row,

@@ -33,7 +33,7 @@ export interface WorkTaskReleasePlan {
   incomplete?: boolean
 }
 
-/** 合并卡上的一个仓库：PR 的 GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的 PR 标题和提交。 */
+/** 合并卡上的一个 PR：GitHub 链接、分支测试环境、评审报告（旧卡没有）、平台读到的标题和提交。 */
 export interface WorkTaskAskMerge {
   pr_url: string
   /** 轻量通道可以不给。 */
@@ -55,7 +55,7 @@ export interface WorkTaskAskMerge {
   into?: string
   /** 发卡前已经合并了，只差发布。 */
   merged?: boolean
-  /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */
+  /** 一张卡问几个 PR 时的其余 PR，按要做的顺序。 */
   more?: WorkTaskAskMerge[]
 }
 
@@ -172,6 +172,8 @@ export interface WorkTaskDetail extends WorkTask {
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
   avatars?: Record<string, string>
   parent: { code: string; title: string } | null; children: WorkTask[]
+  /** 按批交付的：没做完的和后来报的接着在哪件里做。 */
+  continued_in?: string | null
   /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
   running_descendants?: { code: string; title: string }[]
   overview: WorkTaskOverview

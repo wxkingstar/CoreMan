@@ -477,6 +477,11 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
         elements.append(
             {"tag": "markdown", "content": f"{lead}**结果**：{root.summary or '已完成'}"}
         )
+        if following := (root.delivery or {}).get("next"):
+            link = f"[{following}]({cards.task_url(base_url, following)})"
+            elements.append(
+                {"tag": "markdown", "content": f"没做完的和后来报的，接着在 {link} 里做。"}
+            )
         # 交付后的安排：都已分流成任务、验收或知会，这里列出去向。完整汇报留在任务页。
         from coreman.core.work_tasks import aftercare
 

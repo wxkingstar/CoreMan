@@ -484,6 +484,7 @@ async def test_what_counts_as_the_same_merge(
 
 
 MERGES = {"o/r": {"sha": "c" * 40, "pr_url": PR}}
+PR_8 = "https://github.com/o/r/pull/8"
 
 
 def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
@@ -501,21 +502,23 @@ PLAN_ONE, PLAN_TWO = _plan(1), _plan(1, 2)
     ("on_merge_card", "before", "after", "same"),
     [
         # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR；不看一起上线的多了没有。
-        (PR, {}, {}, True),
-        (PR, {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
-        ("https://github.com/o/r/pull/8", {}, {}, False),
+        ([PR], {}, {}, True),
+        ([PR], {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
+        ([PR_8], {}, {}, False),
+        # 那张卡上这个仓库有几个 PR：最近合并的是其中哪一个都算。
+        ([PR_8, PR], {}, {}, True),
         # 在发布卡上同意的：还是同一次合并。
-        ("", {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
-        ("", {"merge_sha": "d" * 40}, {"merge_sha": "c" * 40}, False),
-        ("", {}, {}, False),
+        ([], {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
+        ([], {"merge_sha": "d" * 40}, {"merge_sha": "c" * 40}, False),
+        ([], {}, {}, False),
         # 写了版本的看版本。
-        ("", {"tag": TAG}, {"tag": TAG}, True),
-        ("", {"tag": TAG}, {"tag": "v2"}, False),
-        ("", {"tag": TAG, "merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, False),
+        ([], {"tag": TAG}, {"tag": TAG}, True),
+        ([], {"tag": TAG}, {"tag": "v2"}, False),
+        ([], {"tag": TAG, "merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, False),
     ],
 )
 def test_what_counts_as_the_same_release(
-    on_merge_card: str, before: dict[str, Any], after: dict[str, Any], same: bool
+    on_merge_card: list[str], before: dict[str, Any], after: dict[str, Any], same: bool
 ):
     given = carry.Given(1, "T-1-Q1", None, "release_ok", before, on_merge_card)  # type: ignore[arg-type]
     row = WorkTask(delivery={"merges": MERGES})
@@ -554,8 +557,11 @@ def test_release_with_more_changes_needs_a_new_look(before, after, same: bool):
 # ---- 验收 ----
 
 
-async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyPatch) -> None:
-    """需求负责人验收通过；这时开着的 PR 各在 `heads` 里的提交上，别的都关掉了。"""
+async def _accept(
+    case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyPatch, **which: Any
+) -> None:
+    """需求负责人验收通过（`which` 里的 url 写明是哪个 PR）；这时开着的 PR 各在 `heads` 里的提交
+    上，别的都关掉了。"""
 
     async def read(url: str, **_: Any) -> merge_review.PullRequest | None:
         head = heads.get(merge_review.pr_key(url))
@@ -563,7 +569,7 @@ async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyP
         return merge_review.PullRequest("t", head or HEAD, state, False, base="main")
 
     monkeypatch.setattr(merge_review, "read", read)
-    stage = {"stage": "accepted", "approver_id": str(case.alice.id)}
+    stage = {"stage": "accepted", "approver_id": str(case.alice.id), **which}
     case.row.delivery = {**case.row.delivery, "history": case.row.delivery["history"][:-1]}
     asked = await _use(
         case.db,
@@ -586,20 +592,26 @@ async def _accept(case: Case, heads: dict[str, str], monkeypatch: pytest.MonkeyP
     await case.db.commit()
 
 
-async def test_acceptance_covers_every_open_pr(db_session, monkeypatch: pytest.MonkeyPatch):
-    """一次验收管到当时开着的每个仓库的 PR；关掉的不算，之后才开的那个他没看过，要请他看。"""
+@pytest.mark.parametrize("opened", [WEB, CLOSED])
+async def test_acceptance_covers_only_the_pr_he_looked_at(
+    db_session, monkeypatch: pytest.MonkeyPatch, opened: str
+):
+    """一次验收只管他看的那个 PR：别的开着的、之后才开的，各自请人看。另一个已经关掉的，不用写明
+    是哪个。"""
     case = await _case(db_session, monkeypatch, [SAND])
     data = case.row.delivery
-    opened = [{"stage": "pr_open", "url": url} for url in (WEB, CLOSED)]
-    case.row.delivery = {**data, "history": [*opened, *data["history"]]}
-    await _accept(case, {"o/r#7": HEAD, "o/web#3": NEXT, "o/old#1": ""}, monkeypatch)
+    case.row.delivery = {
+        **data,
+        "history": [{"stage": "pr_open", "url": opened}, *data["history"]],
+    }
+    which = {"url": PR} if opened == WEB else {}
+    await _accept(case, {"o/r#7": HEAD, "o/web#3": NEXT}, monkeypatch, **which)
     entry = case.row.delivery["history"][-1]
-    assert entry["heads"] == {"o/r#7": HEAD, "o/web#3": NEXT} and entry["head"] == HEAD
+    assert entry["heads"] == {"o/r#7": HEAD} and entry["head"] == HEAD
     assert not delivery.needs_acceptance(case.row, PR, HEAD)
-    assert not delivery.needs_acceptance(case.row, WEB, NEXT)
-    late = "https://github.com/o/api/pull/9"
-    gap = delivery.acceptance_gap(case.row, case.bob.id, late, HEAD)
-    assert "还没有记到这个 PR" in gap
+    for other in (opened, "https://github.com/o/api/pull/9"):
+        gap = delivery.acceptance_gap(case.row, case.bob.id, other, HEAD)
+        assert "还没有记到这个 PR" in gap
 
 
 @pytest.mark.parametrize("kind", ["synced", "changed"])
@@ -641,9 +653,10 @@ def test_acceptance_recorded_before_the_upgrade_still_counts():
     assert not delivery.needs_acceptance(_root(opened, seen, later), PR, NEXT)
 
 
-async def test_following_another_pr_forgets_that_the_last_one_was_closed(
+async def test_the_closed_mark_stays_with_the_pr_that_was_closed(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
+    """以前只记「在跟的那个关掉了」：换跟另一个以后，关掉的还是原来那个，不算到新的头上。"""
     case = await _case(db_session, monkeypatch, [SAND])
     case.row.delivery = {**case.row.delivery, "pr_closed": True}
     await db_session.commit()
@@ -651,6 +664,7 @@ async def test_following_another_pr_forgets_that_the_last_one_was_closed(
     done = await _use(db_session, case.row, case.lead, case.turn, "record_stage", stage)
     assert done["ok"], done
     assert "pr_closed" not in case.row.delivery and case.row.delivery["pr_url"] == WEB
+    assert delivery.closed(case.row) == {"o/r#7"}
 
 
 async def test_someone_sent_to_merge_is_not_told_what_the_platform_is_doing(

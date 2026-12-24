@@ -91,7 +91,7 @@ describe('WorkTaskAsk with several repositories on one card', () => {
       ],
       { release: { env: 'prod', plan: { count: 1, prs: [other], others: ['abc1234'], others_count: 1, incomplete: true } } },
     ))
-    expect(wrapper.find('[data-test="ask-merge"]').text()).toContain('4 个仓库，按这个顺序')
+    expect(wrapper.find('[data-test="ask-merge"]').text()).toContain('4 个 PR，按这个顺序')
     const repos = wrapper.findAll('[data-test="ask-merge-repo"]')
     expect(repos.map(r => r.find('strong').text())).toEqual(['1. api', '2. web', '3. sdk', '4. docs'])
     expect(repos.map(r => r.find('[data-test="ask-merge-then"]').text())).toEqual([
@@ -103,6 +103,12 @@ describe('WorkTaskAsk with several repositories on one card', () => {
     for (const text of ['除了这次的改动，还会一起上线 1 个 PR', '#9', '修价格', '另有 1 个提交看不出是哪个 PR 的：abc1234', '没有列全']) expect(plan).toContain(text)
     expect(repos[1].find('[data-test="ask-release-plan"]').exists()).toBe(false)
     expect(wrapper.get('[data-test="ask-ship-note"]').text()).toContain('都合并、构建好后依次发布')
+  })
+
+  it('tells several PRs of one repository apart by their numbers', () => {
+    const wrapper = mountAsk(merging([pull('api', { pr_url: 'https://github.com/o/api/pull/12' }), pull('web')]))
+    const repos = wrapper.findAll('[data-test="ask-merge-repo"]')
+    expect(repos.map(r => r.find('strong').text())).toEqual(['1. api#7', '2. api#12', '3. web'])
   })
 
   it('does not promise a release when none of them has one', () => {
