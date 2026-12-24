@@ -59,7 +59,16 @@ JUDGE_INSTRUCTION = (
     "normally and the coordinator can keep waiting."
 )
 # 不算「新进展」的经过：巡检自己、开始/领取/等待这类流水，以及额度用完、出错后停下等自动接着做。
-_ROUTINE = ("patrol", "claimed", "started", "waiting", "ask_reminded", "plan", "auto_wait")
+_ROUTINE = (
+    "patrol",
+    "claimed",
+    "started",
+    "waiting",
+    "ask_reminded",
+    "plan",
+    "auto_wait",
+    "turn_merged",
+)
 
 
 class Judge(Protocol):

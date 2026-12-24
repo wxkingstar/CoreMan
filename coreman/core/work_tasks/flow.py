@@ -62,7 +62,10 @@ async def settle(
     before_status: str,
     actor_id: uuid.UUID | None,
     base_url: str,
+    before_settled: bool | None = None,
 ) -> None:
+    """`before_settled`：改之前算不算有了结果（见 `settled`）。状态一直是 waiting、只是从等平台
+    重来变成等人的，光看 `before_status` 分不出来，调用方要传。"""
     if row.status in cascade.CLOSED and before_status not in cascade.CLOSED:
         # 这件刚结束：下面还开着的子任务一并取消，不再挂在人的待办里、不再催。
         actor_type, actor = cascade.actor(actor_id)
@@ -77,7 +80,9 @@ async def settle(
         actor_id=actor_id,
         base_url=base_url,
     )
-    if row.parent_id and settled(row) and not _was_settled(before_status, row):
+    if before_settled is None:
+        before_settled = _was_settled(before_status, row)
+    if row.parent_id and settled(row) and not before_settled:
         await resume_parent(session, row.parent_id, base_url=base_url, child=row)
     elif row.parent_id and holds(row) and not (before_ask or {}).get("holds"):
         # 这件刚停下等人批准：别的都有结果了就先交回上级。

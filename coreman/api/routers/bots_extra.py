@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import uuid
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -57,6 +57,7 @@ from coreman.core.db.models import (
     User,
 )
 from coreman.core.timeutils import utcnow
+from coreman.core.work_tasks import wakeups
 
 router = APIRouter(prefix="/api/admin/bots", tags=["bots"], dependencies=[Depends(verify_csrf)])
 
@@ -198,8 +199,9 @@ async def switch_relay(
     except SwitchError as exc:
         raise ApiError(exc.status, exc.code, exc.message) from exc
     if result.old_relay_id != result.new_relay_id:
-        # 换了实例：这位员工等额度而排着的消息不用等到原定时间了。
+        # 换了实例：这位员工等额度而排着的消息、停着的任务不用等到原定时间了。
         await tasks.wake_quota_waiters(session, bot_id=bot.id)
+        await wakeups.quota_restored(session, datetime.now(UTC), bot_id=bot.id)
     await session.commit()
     await session.refresh(bot)
     set_etag(response, bot.version)

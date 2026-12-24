@@ -346,8 +346,14 @@ def take_wakes(root: WorkTask) -> str:
     if not wakes:
         return ""
     root.delivery = data
-    notes = "\n\n".join(str(wake.get("note") or "") for wake in wakes)
-    return f"\n\n暂停期间 GitHub 上有这些动静（按先后，可能又变了，先看现在的状态）：\n\n{notes}"
+    # 带 `turn` 的是暂停时停下的那一轮原来的说明（见 `turns.keep`），不是 GitHub 上的事。
+    said = "".join(f"\n\n{wake.get('note') or ''}" for wake in wakes if wake.get("turn"))
+    notes = "\n\n".join(str(wake.get("note") or "") for wake in wakes if not wake.get("turn"))
+    if notes:
+        said += (
+            f"\n\n暂停期间 GitHub 上有这些动静（按先后，可能又变了，先看现在的状态）：\n\n{notes}"
+        )
+    return said
 
 
 def keep_wakes(root: WorkTask) -> None:

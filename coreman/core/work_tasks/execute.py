@@ -28,7 +28,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.wecom.messages import InboundMessage, Sender, TextPart
-from coreman.core.work_tasks import approval, cards, progress, service
+from coreman.core.work_tasks import approval, cards, progress, service, turns
 from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now, usable_bot
 
 # chat：人在对话里叫它；web：人在任务页上点开工（新建、指派时选了现在开工也算）；cron：定时领取；
@@ -144,6 +144,9 @@ async def start(
         # 派给调度员的事一律由它牵头：巡检、停了接着推、合并上线那一套只认牵头的事。
         # 之前存的 chat_id 是代表人的私聊，不是任务群，清掉。
         row.dispatcher_bot_id, row.platform, row.chat_id = bot.id, "feishu", None
+    if trigger not in turns.RESUMED:
+        # 上一轮断了、还没重来就有人先叫了它（平台自己重来的，说明里已经带了）。
+        note += await turns.left_over(session, row, platform_user_id=pid)
     chat_type = "single"
     unreached = False
     silent = silent or quiet
@@ -441,8 +444,32 @@ async def speak_after_recheck(
         row.status == "waiting" and waiting in (service.APPROVAL, "retry", "queue")
     ):
         return
+    await say(
+        session,
+        row,
+        bot_id=bot_id,
+        user_id=row.principal_user_id,
+        head="复查审批后有了进展",
+        line=state or "⏳ 进行中",
+        dedupe=f"{chat_task_id}:recheck",
+        base_url=base_url,
+    )
+
+
+async def say(
+    session: AsyncSession,
+    row: WorkTask,
+    *,
+    bot_id: uuid.UUID,
+    user_id: uuid.UUID | None,
+    head: str,
+    line: str,
+    dedupe: str,
+    base_url: str,
+) -> None:
+    """执行员工在他的私聊里说一句这件事怎样了，附任务页链接；没私聊过的不说。"""
     bot = await session.get(Bot, bot_id)
-    principal = await session.get(User, row.principal_user_id) if row.principal_user_id else None
+    principal = await session.get(User, user_id) if user_id else None
     if bot is None or principal is None:
         return
     reached = await session.get(UserReached, (bot.id, principal.id))
@@ -450,14 +477,14 @@ async def speak_after_recheck(
     if reached is None or not reached.platform_chat_id or not pid:
         return
     link = cards.task_url(base_url, row.code) if base_url else ""
-    text = clip(f"**{row.code}** {bot.name}复查审批后有了进展：{row.title}", 200)
-    text += f"\n{state or '⏳ 进行中'}" + (f"\n[查看任务]({link})" if link else "")
+    text = clip(f"**{row.code}** {bot.name}{head}：{row.title}", 200)
+    text += f"\n{line}" + (f"\n[查看任务]({link})" if link else "")
     await outbox.add(
         session,
         bot_id=bot.id,
         platform="feishu",
         kind="send",
-        dedupe_key=f"work-task:{row.id}:{chat_task_id}:recheck",
+        dedupe_key=f"work-task:{row.id}:{dedupe}",
         target={
             "chat_id": reached.platform_chat_id,
             "recipient_user_id": str(principal.id),

@@ -1319,7 +1319,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
     """
     from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import progress, turns
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1332,6 +1332,8 @@ async def stop(
     if mode == "pause" and is_paused(row):
         return f"{link} 已经暂停了"
     rows = [row]
+    if mode == "pause":
+        await turns.keep_open(session, row)
     if mode == "cancel":
         rows += list(
             await session.scalars(
@@ -1424,6 +1426,14 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    from coreman.core.work_tasks import turns
+
+    note += await turns.left_over(
+        session,
+        row,
+        platform_user_id=requester_pid,
+        limited_too=discussion is not None or readonly,
+    )
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。

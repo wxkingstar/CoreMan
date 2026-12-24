@@ -470,6 +470,11 @@ async def defer(session: AsyncSession, task_id: int, *, seconds: float) -> bool:
     return True
 
 
+async def lock(session: AsyncSession, task_id: int) -> None:
+    """锁住这一行直到事务结束。先锁任务会话的一轮、再锁它的工作任务，见 `work_tasks.recover`。"""
+    await session.execute(select(Task.id).where(Task.id == task_id).with_for_update(key_share=True))
+
+
 async def wake_quota_waiters(
     session: AsyncSession, *, bot_id: uuid.UUID | None = None, relay_id: uuid.UUID | None = None
 ) -> int:

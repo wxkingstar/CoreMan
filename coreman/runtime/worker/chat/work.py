@@ -13,6 +13,7 @@ import asyncio
 import re
 import uuid
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from typing import Any
 
 from sqlalchemy import and_, func, or_, select
@@ -29,6 +30,7 @@ from coreman.core.chat.dispatch import (
     work_session_key,
 )
 from coreman.core.chat.identity import resolve_speaker
+from coreman.core.chat.rate_limit import RATE_LIMITED_CODE
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     BackgroundRun,
@@ -59,8 +61,10 @@ from coreman.core.work_tasks import (
     merge_review,
     patrol,
     progress,
+    recover,
     service,
     ship,
+    turns,
     wakeups,
 )
 from coreman.core.work_tasks.service import WorkTaskError, name_of, to_review
@@ -164,11 +168,16 @@ async def _user(session: AsyncSession, raw: Any) -> User | None:
     return user if user is not None and user.status == "active" else None
 
 
-async def _close(session: AsyncSession, row: WorkTask, text: str, chat_task_id: int) -> None:
+async def _close(
+    session: AsyncSession, row: WorkTask, text: str, chat_task_id: int, base_url: str = ""
+) -> None:
     row.updated_at = datetime.now(UTC)
-    # 在等人批准时有人补的话没交出去：批准卡仍有效，只记下来。
-    if not service.holds(row):
-        _wait_on_principal(row, f"没交出去：{text}")
+    before_ask, before_status, before_settled = row.ask, row.status, flow.settled(row)
+    # 在等人批准、等子任务时有人补的话没交出去：卡仍有效、子任务照等，只记下来。
+    kept = service.holds(row) or flow.waiting_for_children(row)
+    if not kept:
+        service.stuck(row, f"没交出去：{text}", handler=None, candidates=[])
+        turns.remember(row, chat_task_id)
     session.add(
         WorkTaskEvent(
             work_task_id=row.id,
@@ -178,12 +187,27 @@ async def _close(session: AsyncSession, row: WorkTask, text: str, chat_task_id: 
             chat_task_id=chat_task_id,
         )
     )
+    if kept:
+        return
+    # 子任务交回上级；自己就是顶层的，把卡发给负责的人。
+    await session.flush()
+    await flow.settle(
+        session,
+        row,
+        before_ask=before_ask,
+        before_status=before_status,
+        before_settled=before_settled,
+        actor_id=None,
+        base_url=base_url,
+    )
 
 
 async def resolve(
     session: AsyncSession, ctx: TaskContext
 ) -> tuple[Intake, RelayServer, list[dict[str, Any]]] | None:
     """交接的那一轮：以代表人的身份做；任务、代表人或执行员工对不上就不做，任务转为等代表人。"""
+    # 先锁自己这一轮、再锁任务：和收尾、点暂停同一个顺序，同时发生时不会互相等。
+    await tasks.lock(session, ctx.task.id)
     row = await session.get(WorkTask, ctx.task.payload["work_task_id"], with_for_update=True)
     bot = await session.get(Bot, ctx.task.bot_id)
     event = (
@@ -230,7 +254,7 @@ async def resolve(
     if reason is None and (relay is None or not relay.is_active):
         reason = "执行员工的运行时不可用"
     if reason is not None or relay is None:
-        await _close(session, row, reason or "", ctx.task.id)
+        await _close(session, row, reason or "", ctx.task.id, ctx.public_base_url)
         await tasks.finish(session, ctx.task.id, status="failed", error_code="work_unavailable")
         return None
     parts = [p for p in (event.payload.get("parts") or []) if isinstance(p, dict)]
@@ -1287,6 +1311,22 @@ async def _settle_turn(
             session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
         )
         return await _lead_continues(session, row, run, first, now, base_url)
+    # 这一轮断了、没交付：总线上的这一轮，它的说明在上面。
+    broken = (
+        await session.get(Task, chat_task_id)
+        if submitted is None and log_status not in ("success", "ask_user")
+        else None
+    )
+    spare = partial(
+        recover.spare,
+        session,
+        row,
+        error_code=error_code,
+        body=body,
+        now=now,
+        ran=run,
+        base_url=base_url,
+    )
     if not batch and (
         flow.waiting_for_children(row)
         or (row.waiting_on or {}).get("kind")
@@ -1296,9 +1336,13 @@ async def _settle_turn(
         # 在等审批的也一样：平台到点叫它复查。
         # 或者这一轮还没结束，平台已经排了下一轮（子任务都有结果了、被退回、有人补充）：
         # 以下一轮为准，这一轮不改任务。
+        # 这一轮要是断了，任务照旧等，它的说明（人说的话、别的结果）再交一次（见 recover）。
         _approval_unsent(session, wanted)
+        if broken is not None:
+            await spare(broken)
         if run is not None:
-            run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+            run.status = "failed" if broken is not None else "waiting"
+            run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
         return await state_line(session, row)
     confirmer = (
         await systems_confirm.awaiting(session, chat_task_id)
@@ -1347,8 +1391,11 @@ async def _settle_turn(
         and not first.startswith(f"{row.code} 完成")
     ):
         # 等人批准时有人找它说话，它只是回答：仍等那张卡（见 mark_started）。
+        if broken is not None:
+            await spare(broken)
         if run is not None:
-            run.status, run.outcome, run.ended_at = "waiting", first[:SUMMARY_LIMIT], now
+            run.status = "failed" if broken is not None else "waiting"
+            run.outcome, run.ended_at = first[:SUMMARY_LIMIT], now
         return await state_line(session, row)
     stuck = first.startswith(f"{row.code} 卡住")
     # 核心问题还答不了（缺资料、要人补信息）：不算做完，停在等代表人补充，补了交回它接着做。
@@ -1358,7 +1405,12 @@ async def _settle_turn(
     if submitted is None and reported is None and log_status not in ("success", "ask_user"):
         # 额度用完、连接出错、节点连不上、到了总时限：不是事情本身做不下去，停下等平台自动
         # 接着做。
+        # 后面已经排着别的一轮的，说明并过去，不用等。
         failure = (first or error_message or log_status)[:SUMMARY_LIMIT]
+        if broken is not None and await spare(broken):
+            return await _parked(
+                session, row, run, before_ask, before_status, failure, now, base_url
+            )
         if await wakeups.park_failed(
             session,
             row,
@@ -1540,6 +1592,8 @@ async def _settle_turn(
     else:
         reason = re.sub(rf"^{re.escape(row.code)}\s*(卡住了?)?[:：]?\s*", "", text)
         service.stuck(row, reason, handler=None, candidates=[])
+        if error_code in (*wakeups.RETRYABLE, RATE_LIMITED_CODE):
+            turns.remember(row, chat_task_id)
     if outcome == "failed":
         # 运行节点缺命令：照旧停下等人，节点升级后平台自动接着做。
         await wakeups.mark_runtime(session, row, bot_id=bot_id, now=now, chat_task_id=chat_task_id)
