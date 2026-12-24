@@ -35,6 +35,7 @@ from coreman.core.bus.tasks import ACTIVE
 from coreman.core.chat import chat_logs, interactions, liveness
 from coreman.core.chat.chat_logs import ChatLogEntry, ChatLogWriter
 from coreman.core.config import get_settings
+from coreman.core.db import outage
 from coreman.core.db.models import (
     CHAT_LOG_RUNNING,
     CHAT_TYPES,
@@ -62,6 +63,7 @@ from coreman.core.settings_schema import SETTING_DEFAULTS
 from coreman.core.settings_store import SettingsStore
 from coreman.core.systems_catalog import batch as systems_batch
 from coreman.core.systems_catalog import confirm as systems_confirm
+from coreman.core.work_tasks import recover
 
 # worker 每 10 秒写一次任务心跳，60 秒一次都没写上来就当这个 worker 没了。
 TASK_TIMEOUT_SECONDS = 60
@@ -115,10 +117,12 @@ async def reap_lost_tasks(
     *,
     timeout_seconds: int = TASK_TIMEOUT_SECONDS,
     chat_logs_factory: async_sessionmaker[AsyncSession] | None = None,
+    base_url: str = "",
 ) -> int:
     """worker 掉线（进程被杀、机器宕、网络割裂）后替它把手里的任务收尾。
 
-    三件事缺一不可，少一件用户那边就是永远转圈：① 任务落 `failed/worker_lost`；② 流补一个
+    任务会话里的一轮，任务本身也要接着安排（见 `work_tasks.recover`），不然停在「进行中」没人管。
+    另外三件事缺一不可，少一件用户那边就是永远转圈：① 任务落 `failed/worker_lost`；② 流补一个
     终态，网关据此把最后一段推出去；③ 推不动流的（proactive、或 finish 已经推过）改走出站箱，
     `dedupe_key` 保证同一个任务反复收尸也只会发出去一条。
 
@@ -216,6 +220,21 @@ async def reap_lost_tasks(
         if task.kind == credential_requests.DELIVER_KIND:
             # 直接投递密钥时没了：不再重投，按「结果未知」或「没有提交」更新卡片、告诉用户或续接。
             await credential_requests.lost_delivery(session, task_id, payload)
+        try:
+            async with session.begin_nested():
+                await recover.lost(
+                    session,
+                    task,
+                    error_code=LOST_ERROR_CODE,
+                    reason="平台重启或出错，这一轮中断了",
+                    now=now,
+                    base_url=base_url,
+                )
+        except Exception as exc:
+            if outage.deadlocked(exc) or outage.unavailable(exc):
+                raise
+            # 一件任务收不好不能让整批回滚：总线上照样结掉，任务由巡检兜底。
+            log.exception("lost_turn_not_recovered", task_id=task_id)
         await _tell_user(session, task, stream, bot)
         if entry is None:
             continue
@@ -623,13 +642,15 @@ async def run_tick(
     *,
     chat_logs_factory: async_sessionmaker[AsyncSession] | None = None,
     reap_lost: bool = True,
+    base_url: str = "",
 ) -> dict[str, int]:
     """高频那一档：收尸、放掉死网关的租约、标记死实例——都是「有人在等」的事。
 
     Args:
         reap_lost: 这一轮判不判 worker 失联（看护刚拿到看护权时先不判，见 scheduler 主循环）
+        base_url: 平台的公开地址，写进任务卡片的链接
     """
-    reap: Job = partial(reap_lost_tasks, chat_logs_factory=chat_logs_factory)
+    reap: Job = partial(reap_lost_tasks, chat_logs_factory=chat_logs_factory, base_url=base_url)
     return {
         "lost_tasks": await _run(factory, reap, now) if reap_lost else 0,
         "terminal_streams_recovered": await _run(factory, recover_terminal_streams, now),

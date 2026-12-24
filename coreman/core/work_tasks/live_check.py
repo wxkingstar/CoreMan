@@ -107,10 +107,14 @@ async def online(root: WorkTask | None, release: dict[str, Any]) -> Online | Non
     if entry := delivery.deployed(root, repo, env, sha):
         version, tag = str(entry.get("sha") or "")[:12], str(entry.get("tag") or "")
         hit = Online(str(entry.get("url") or ""), version, pr_url, sha, at, tag)
-    elif found := await _latest(repo, env, sha):
-        hit = Online(*found, pr_url, sha, at)
     else:
-        return None
+        try:
+            found = await _latest(repo, env, sha)
+        except github_hooks.Unreadable:
+            found = None
+        if found is None:
+            return None
+        hit = Online(*found, pr_url, sha, at)
     # 上面两种都是推出来的（记的可能是别的发布，流程跑成功也可能发的是旧分支）：GitHub 的发布记录
     # 明确写着那里跑着的版本不包含这次合并的，照常发卡。
     owner, _, name = repo.partition("/")
@@ -157,7 +161,8 @@ async def pinned(root: WorkTask | None, release: dict[str, Any]) -> Online | str
 
 
 async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
-    """这个环境最近一次成功的发布包含这个提交：返回 (运行记录, 版本)；不包含或查不到返回 None。"""
+    """这个环境最近一次成功的发布包含这个提交：返回 (运行记录, 版本)；不包含或查不到返回 None，
+    GitHub 没答上来抛 `github_hooks.Unreadable`。"""
     cfg = github_hooks.config()
     if not cfg.token:
         return None

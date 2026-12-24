@@ -16,18 +16,21 @@
 cron 调度每 10 秒独立运行，通知消费者单独投递；企微扫码会话每 3 秒兜底轮询一次；通讯录每
 `CONTACT_SYNC_INTERVAL_HOURS` 全量同步一次（每 5 分钟看一眼是否到期）；配了 `RULES_BACKUP_REPO`
 与令牌时，员工规则文档每天备份一次（每 10 分钟看一眼是否到期）；开了调度员知识库时每天抽取并
-编译一次（同样每 10 分钟看一眼）。个人助理的开通与停用、盯消息、
-投递（交回事项与顺带检查）各有一条独立的循环，每 5 秒一次：里面有对节点与飞书的网络调用，慢了、
-出错了只影响它们自己。
+编译一次（同样每 10 分钟看一眼）。任务平台分四条：GitHub 事件、到点接着做的各 5 秒一轮，读群
+消息、其余几步（账本、截止、巡检、PR 轮询等）各 30 秒一轮，一条慢了不拖别的。
+个人助理的开通与停用、盯消息、投递（交回事项与顺带检查）各有一条独立的循环，每 5 秒一次：
+里面有对节点与飞书的网络调用，慢了、出错了只影响它们自己。
 """
 
 from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
 import asyncpg
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman import __version__
 from coreman.core.bus import instances
@@ -56,8 +59,12 @@ KNOWLEDGE_CHECK_SECONDS = 600.0
 # 「给我的建议」：多久认领一次本人排的复盘，同时最多生成几份。
 USAGE_ADVICE_SECONDS = 5.0
 USAGE_ADVICE_PARALLEL = 2
-# 任务平台的账本镜像与截止提醒。
+# 任务平台不赶时间的几步（账本镜像、截止提醒、巡检、PR 轮询等）和读群消息。
 WORK_TASKS_SECONDS = 30
+# GitHub 事件、到点该接着做的：发生后最多这么久就处理。
+WORK_TASK_WAKE_SECONDS = 5.0
+# 任务平台的一步跑得比这久就记一条日志。
+WORK_TASK_SLOW_SECONDS = 5.0
 # 合并卡、发布卡点了同意后平台去合并、发布：点完到动手最多这么久，同时最多推进几件
 # （要本人在发布服务那边再确认的，每次调用会等他几十秒，别人的不能排在后面）。
 WORK_TASK_SHIP_SECONDS = 5.0
@@ -165,6 +172,9 @@ class SchedulerService(Service):
                 ("scheduler-assistant-delivery", self._assistant_delivery_loop()),
                 ("scheduler-assistant-shift", self._assistant_shift_loop()),
                 ("scheduler-work-tasks", self._work_tasks_loop()),
+                ("scheduler-work-task-sources", self._work_task_sources_loop()),
+                ("scheduler-work-task-github", self._work_task_github_loop()),
+                ("scheduler-work-task-wakeups", self._work_task_wakeups_loop()),
                 *(
                     (f"scheduler-work-task-ship-{n}", self._work_task_ship_loop())
                     for n in range(WORK_TASK_SHIP_PARALLEL)
@@ -268,6 +278,7 @@ class SchedulerService(Service):
                     now,
                     chat_logs_factory=self._factory,
                     reap_lost=loop.time() >= reap_after,
+                    base_url=get_settings().public_base_url,
                 )
                 from coreman.core.chat.bot_collaboration import tick as collaboration_tick
 
@@ -429,8 +440,29 @@ class SchedulerService(Service):
                 self._log.exception("escalation_tick_failed")
             await self._sleep(30)
 
+    async def _work_task_step(
+        self, name: str, run: Callable[[AsyncSession, datetime], Awaitable[int]]
+    ) -> None:
+        """跑任务平台的一步：自己的会话和事务，出错只记日志；慢的记一条耗时。"""
+        began = time.monotonic()
+        try:
+            async with self._factory() as session:
+                count = await run(session, datetime.now(UTC))
+                await session.commit()
+            if count:
+                self._log.info("work_tasks_tick", step=name, count=count)
+        except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
+            self._log.warning("work_task_step_failed", step=name, **failure_fields(exc))
+        seconds = time.monotonic() - began
+        if seconds > WORK_TASK_SLOW_SECONDS:
+            self._log.info("work_task_step_slow", step=name, seconds=round(seconds, 1))
+
     async def _work_tasks_loop(self) -> None:
-        """任务平台：账本镜像（API 任务、求助）与截止提醒。"""
+        """任务平台不赶时间的几步：账本镜像、截止提醒、巡检、等你处理、PR 轮询、附件清理。
+
+        一步一步来，各有各的会话：一步出错不跳过后面的。GitHub 事件、到点接着做、读群消息另有
+        循环（见下面三条），不排在这些后面。
+        """
         from coreman.core.chat import decider as decider_mod
         from coreman.core.work_tasks import (
             attachments,
@@ -442,95 +474,93 @@ class SchedulerService(Service):
             pr_watch,
             reach,
             review_pass,
-            sources,
             waiting_digest,
-            wakeups,
         )
 
+        base_url = get_settings().public_base_url
+
+        async def patrolled(session: AsyncSession, now: datetime) -> int:
+            # 调度员牵头的事停了就叫醒它；复盘前先问判断模型。
+            return await patrol.tick(session, now, decider_mod.from_settings(get_settings()))
+
+        async def watched(session: AsyncSession, now: datetime) -> int:
+            # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。
+            token = get_settings().work_task_github_token
+            every = pr_watch.FALLBACK_EVERY if github_hooks.enabled() else pr_watch.CHECK_EVERY
+            return await pr_watch.tick(
+                session, now, token.get_secret_value() if token else None, every=every
+            )
+
+        async def swept(session: AsyncSession, now: datetime) -> int:
+            await attachments.sweep(session, now)
+            return 0
+
+        steps: tuple[tuple[str, Callable[[AsyncSession, datetime], Awaitable[int]]], ...] = (
+            ("ledger", lambda session, now: ledger.sync(session, now)),
+            ("due", lambda session, now: due.tick(session, now, base_url)),
+            ("due_asks", lambda session, now: due.remind_asks(session, now, self._cipher)),
+            # 验收快到期的提醒、到期自动通过（要读 GitHub）。
+            ("auto_pass", lambda session, now: review_pass.tick(session, now, base_url)),
+            # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
+            ("reach", lambda session, now: reach.tick(session, now, base_url)),
+            ("patrol", patrolled),
+            # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
+            ("nudges", lambda session, now: nudges.pending_tick(session, now)),
+            ("digest", lambda session, now: waiting_digest.tick(session, now, base_url)),
+            ("pr_watch", watched),
+            ("attachments", swept),
+        )
         while not self._stop.is_set():
-            try:
-                if self.is_leader:
-                    now = datetime.now(UTC)
-                    # 镜像和提醒各用各的事务：一边出错不拖累另一边。
-                    async with self._factory() as session:
-                        mirrored = await ledger.sync(session, now)
-                        await session.commit()
-                    async with self._factory() as session:
-                        reminded = await due.tick(session, now, get_settings().public_base_url)
-                        reminded += await due.remind_asks(session, now, self._cipher)
-                        await session.commit()
-                    # 验收快到期的提醒、到期自动通过：要读 GitHub，另起事务。
-                    async with self._factory() as session:
-                        reminded += await review_pass.tick(
-                            session, now, get_settings().public_base_url
-                        )
-                        await session.commit()
-                    # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
-                    async with self._factory() as session:
-                        reminded += await reach.tick(session, now, get_settings().public_base_url)
-                        await session.commit()
-                    # 巡检另起事务：调度员牵头的事停了就叫醒它；复盘前先问判断模型。
-                    async with self._factory() as session:
-                        woke = await patrol.tick(
-                            session, now, decider_mod.from_settings(get_settings())
-                        )
-                        await session.commit()
-                    # 外部条件解开了（额度恢复、中断后重试、运行节点恢复或升级）：自动接着做。
-                    async with self._factory() as session:
-                        woke += await wakeups.tick(session, now, get_settings().public_base_url)
-                        await session.commit()
-                    # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
-                    async with self._factory() as session:
-                        nudged = await nudges.pending_tick(session, now)
-                        nudged += await waiting_digest.tick(
-                            session, now, get_settings().public_base_url
-                        )
-                        await session.commit()
-                    token = get_settings().work_task_github_token
-                    hooked = github_hooks.enabled()
-                    async with self._factory() as session:
-                        # 收 GitHub webhook 时合并当场就记，轮询只作兜底、隔得更久。
-                        nudged += await pr_watch.tick(
-                            session,
-                            now,
-                            token.get_secret_value() if token else None,
-                            every=pr_watch.FALLBACK_EVERY if hooked else pr_watch.CHECK_EVERY,
-                        )
-                        await session.commit()
-                    if hooked:
-                        # GitHub 事件：CI 结果交回等它的任务，合并、冲突、发布结果叫醒牵头的员工。
-                        # 出错不拖累后面的附件清理、依据消息检查。
-                        try:
-                            async with self._factory() as session:
-                                nudged += await github_hooks.tick(
-                                    session,
-                                    now,
-                                    github_hooks.config(),
-                                    base_url=get_settings().public_base_url,
-                                )
-                                await session.commit()
-                        except Exception as exc:  # noqa: BLE001
-                            self._log.warning("github_hooks_tick_failed", **failure_fields(exc))
-                    async with self._factory() as session:
-                        await attachments.sweep(session, now)
-                        await session.commit()
-                    async with self._factory() as session:
-                        # 依据的群消息被撤回、改过：暂停复盘或交回员工（见 sources）。
-                        nudged += await sources.tick(
-                            session, now, self._cipher, get_settings().public_base_url
-                        )
-                        await session.commit()
-                    if mirrored or reminded or woke or nudged:
-                        self._log.info(
-                            "work_tasks_tick",
-                            mirrored=mirrored,
-                            reminded=reminded,
-                            woke=woke,
-                            nudged=nudged,
-                        )
-            except Exception as exc:  # noqa: BLE001 出错只记类型，下一轮再来
-                self._log.warning("work_tasks_tick_failed", **failure_fields(exc))
+            if self.is_leader:
+                for name, step in steps:
+                    await self._work_task_step(name, step)
             await self._sleep(WORK_TASKS_SECONDS)
+
+    async def _work_task_sources_loop(self) -> None:
+        """依据的群消息被撤回、改过：暂停复盘或交回员工。要逐条读飞书，读得慢只慢它自己。"""
+        from coreman.core.work_tasks import sources
+
+        base_url = get_settings().public_base_url
+        while not self._stop.is_set():
+            if self.is_leader:
+                await self._work_task_step(
+                    "sources",
+                    lambda session, now: sources.tick(session, now, self._cipher, base_url),
+                )
+            await self._sleep(WORK_TASKS_SECONDS)
+
+    async def _work_task_github_loop(self) -> None:
+        """GitHub 事件：CI 结果交回等它的任务，合并、冲突、发布结果叫醒牵头的员工。
+
+        没收 webhook 时也跑：轮询（pr_watch）看到的合并、关掉由它叫醒。
+        """
+        from coreman.core.work_tasks import github_hooks
+
+        base_url = get_settings().public_base_url
+        while not self._stop.is_set():
+            if self.is_leader:
+                await self._work_task_step(
+                    "github_hooks",
+                    lambda session, now: github_hooks.tick(
+                        session, now, github_hooks.config(), base_url=base_url
+                    ),
+                )
+            await self._sleep(WORK_TASK_WAKE_SECONDS)
+
+    async def _work_task_wakeups_loop(self) -> None:
+        """外部条件解开了（额度恢复、中断后重试、审批有结果、运行节点恢复或升级）：接着做。
+
+        别处（审批回调、换了账号）只把时间提前，靠这里接着做，所以隔得短。
+        """
+        from coreman.core.work_tasks import wakeups
+
+        base_url = get_settings().public_base_url
+        while not self._stop.is_set():
+            if self.is_leader:
+                await self._work_task_step(
+                    "wakeups", lambda session, now: wakeups.tick(session, now, base_url)
+                )
+            await self._sleep(WORK_TASK_WAKE_SECONDS)
 
     async def _work_task_ship_loop(self) -> None:
         """合并卡、发布卡点了同意：平台以点的人的身份合并、发布（单独成循环，调外部慢了不拖别的）。"""

@@ -18,6 +18,7 @@ from coreman.core.bots import auto_switch
 from coreman.core.bots.permissions import can_switch_relay
 from coreman.core.bus import outbox, streams, tasks
 from coreman.core.chat import chat_logs, interactions, liveness, sessions
+from coreman.core.chat.chat_logs import ChatLogEntry
 from coreman.core.chat.rate_limit import (
     RATE_LIMITED_CODE,
     countdown,
@@ -26,6 +27,7 @@ from coreman.core.chat.rate_limit import (
     quota_warning,
     strip_rate_limit_notice,
 )
+from coreman.core.db import outage
 from coreman.core.db.models import (
     BackgroundRun,
     Bot,
@@ -336,11 +338,133 @@ class FinalizeStage(ChatStageBase):
             ctx.log.warning("auto_switch_observe_failed", exc_info=True)
 
     async def _finalize(self, ctx: TaskContext, pre: Prepared, out: Outcome) -> None:
-        intake = pre.intake
         verdict = self._classify(ctx, pre, out)
         pre.writer.thinking.add_end(msg("thinking_end", ctx.locale))
         supervisor = pre.supervisor
         elapsed = int(ctx.clock() - pre.started_clock)
+        # 和点暂停、交回上级这些同时改同一件任务时可能互相等：只重跑这一个事务，发消息都在它之后。
+        verdict, owned, run, collaboration_silent, entry, logged = await outage.retry_deadlock(
+            lambda: self._record_final(ctx, pre, out, verdict), what="finalize"
+        )
+        sandboxed = pre.request.sandbox
+        if not owned:
+            ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)
+            return
+        if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
+            await self._observe_auto_switch(ctx, pre, out)
+            # 任务会话的一轮：任务已停在等额度，先试自动切换，换成了就提前接着做。
+            await self._work_after_limit(ctx, pre, out)
+        if run is not None:
+            from coreman.core.chat import background_runs
+
+            pre.writer.set_background(background_runs.view(run))
+        elif not out.live_joined:
+            # 没进后台阶段（被停、出错）：主回合里收到过的后台任务快照不再画区块。
+            pre.writer.set_background(None)
+        # 节点失联、读超时、硬超时这类中断：卡片标红、群里 @ 提问人（网关按 activity 处理）。
+        pre.writer.interrupted = liveness.interrupt_reason(
+            verdict.error_code, verdict.error_message
+        )
+        if collaboration_silent:
+            await pre.writer.complete(verdict.final_text)
+            if not logged:
+                ctx.chat_logs.submit_finish(entry)
+            if ctx.task.payload.get("work_silent") and not ctx.task.payload.get(SILENT_KEY):
+                # 子任务的一轮不出声，但它暂存的写操作要有人确认：卡照样发给以其身份做事的人。
+                await self._release_writes(ctx, pre, verdict)
+            return
+        if ctx.task.payload.get("origin") == "observe":
+            await self._finish_observe(ctx, pre, verdict, out)
+            if not logged:
+                ctx.chat_logs.submit_finish(entry)
+            return
+        if ctx.task.payload.get("origin") == "dispatch":
+            await self._finish_dispatch(ctx, pre, verdict, out)
+            if not logged:
+                ctx.chat_logs.submit_finish(entry)
+            return
+        logged_text = verdict.final_text
+        verdict = await self._switch_notice(ctx, pre, verdict)
+        # 撞限且自动切换接手了：终稿只有一行状态，不附额度表、不发切换卡。
+        continued = await self._continue_after_limit(ctx, pre, verdict, out)
+        offer: dict[str, Any] | None = None
+        if continued is not None:
+            verdict = continued
+        else:
+            verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
+        verdict = await self._attach_files(ctx, pre, verdict, out)
+        from coreman.core.api_tasks.service import parse_client_session_key
+
+        if parse_client_session_key(pre.intake.session_key) is not None and verdict.final_text:
+            # 业务系统发起的独立会话（含求助、凭证、选择卡续接轮）：回复发在私聊或群里，
+            # 尾注说明它不在那里的对话上下文中；群承接模式在群主会话里跑的不加。
+            verdict = replace(
+                verdict, final_text=verdict.final_text + msg("api_push_footer", ctx.locale)
+            )
+        # 待答状态与卡片排在抢到终态之后：被 reaper 收过尾的那一轮已经告诉用户「异常中断」，
+        # 再开一轮提问就是让用户对着一张没人接的卡片作答。
+        card = (
+            await self._open_choice(ctx, pre, out.questions)
+            if verdict.log_status == "ask_user" and out.questions
+            else None
+        )
+        # 触限时模型不会同时提问，两张卡不会真的打架；真撞上了以切换卡为准——额度没了，
+        # 那一轮问答无论怎么答都跑不起来。
+        card = offer or card
+        if out.reason == "hard_ttl":
+            # 硬 TTL 是「被掐掉」，不是完成：只发终止通知，不发 ✅ 完成推送。
+            await supervisor.on_expired(resumable=out.saw_event)
+            await pre.writer.complete(verdict.final_text, pending_card=card)
+        elif supervisor.switched:
+            # 只有真成功才配 ✅：出错 / 超时 / 被停都走不冠完成前缀的那条路。
+            await supervisor.on_finish(
+                verdict.final_text,
+                success=verdict.log_status == "success",
+                waiting=verdict.log_status == "ask_user",
+            )
+            await pre.writer.complete(verdict.final_text, pending_card=card)
+            # 网关早就不跟这条流了，它那条「finish 之后发卡片」的路不会再走：卡片得自己送。
+            await self._queue_card(ctx, pre, card)
+        else:
+            # 先 complete 再看它带回来的投递状态：这样「网关翻 proactive」与「worker 收尾」
+            # 无论谁先，终稿都只由后手那一边负责送达，不会两边都以为对方会送。
+            done = await pre.writer.complete(verdict.final_text, pending_card=card)
+            await self._push_if_proactive(ctx, pre, verdict, done, card)
+            if run is None:
+                # 进了后台阶段的不算做完：完成由后台逐条回复。
+                await self._notify_long_task(ctx, pre, verdict, done, elapsed)
+        # 额度表 / 预警是抢到终态之后才接上的，记录里的回复要补成用户实际收到的这一份。
+        # 续跑排上了的除外：记录留着被打断那一轮真的回过的话，续跑那一轮要据此告诉模型做到了哪
+        # （用户看到的那行状态不是模型说的）。
+        # 额度告示换成了给人看的说明的也除外：运行时的原话留在记录里，供排查。
+        kept = continued is not None or (
+            is_rate_limited(logged_text) and not is_rate_limited(verdict.final_text)
+        )
+        if not logged:
+            # 同事务里没写成（已记告警）：交给写入端事后补写；中途出错没走到这里的，由巡检结掉。
+            ctx.chat_logs.submit_finish(
+                entry if kept else replace(entry, response_content=ctx.redact(verdict.final_text))
+            )
+        elif not kept and verdict.final_text != logged_text:
+            ctx.chat_logs.submit_amend(
+                ctx.task.id, ctx.redact(verdict.final_text), bot_id=ctx.task.bot_id
+            )
+        ctx.log.info(
+            "task_finished",
+            status=verdict.log_status,
+            elapsed_s=elapsed,
+            events=out.counted,
+            tools=len(out.tools),
+        )
+        await self._release_writes(ctx, pre, verdict)
+        await self._after_finalize(ctx, pre, verdict)
+        await self._release_marks(ctx, pre)
+
+    async def _record_final(
+        self, ctx: TaskContext, pre: Prepared, out: Outcome, verdict: Verdict
+    ) -> tuple[Verdict, bool, BackgroundRun | None, bool, ChatLogEntry, bool]:
+        """一轮的终态、任务状态、额度与对话记录，都在一个事务里。返回收尾后面几步要用的。"""
+        intake = pre.intake
         # 收尾的第一件事是抢终态：守卫没过说明 reaper 已经替这个任务写过终态、也已经告诉过
         # 用户「异常中断」。那时候再推送、再改写终稿、再补一条 chat_log，用户会收到两份自相
         # 矛盾的回答，管理台也会多一条假成功记录——所以就此收手，一个字都不再落。
@@ -615,118 +739,7 @@ class FinalizeStage(ChatStageBase):
                 except Exception:
                     ctx.log.warning("state_mirror_note_failed", exc_info=True)
             await session.commit()
-        if not owned:
-            ctx.log.warning("task_already_finalized", status=verdict.task_status, elapsed_s=elapsed)
-            return
-        if verdict.error_code == RATE_LIMITED_CODE and not sandboxed:
-            await self._observe_auto_switch(ctx, pre, out)
-            # 任务会话的一轮：任务已停在等额度，先试自动切换，换成了就提前接着做。
-            await self._work_after_limit(ctx, pre, out)
-        if run is not None:
-            from coreman.core.chat import background_runs
-
-            pre.writer.set_background(background_runs.view(run))
-        elif not out.live_joined:
-            # 没进后台阶段（被停、出错）：主回合里收到过的后台任务快照不再画区块。
-            pre.writer.set_background(None)
-        # 节点失联、读超时、硬超时这类中断：卡片标红、群里 @ 提问人（网关按 activity 处理）。
-        pre.writer.interrupted = liveness.interrupt_reason(
-            verdict.error_code, verdict.error_message
-        )
-        if collaboration_silent:
-            await pre.writer.complete(verdict.final_text)
-            if not logged:
-                ctx.chat_logs.submit_finish(entry)
-            if ctx.task.payload.get("work_silent") and not api_silent:
-                # 子任务的一轮不出声，但它暂存的写操作要有人确认：卡照样发给以其身份做事的人。
-                await self._release_writes(ctx, pre, verdict)
-            return
-        if ctx.task.payload.get("origin") == "observe":
-            await self._finish_observe(ctx, pre, verdict, out)
-            if not logged:
-                ctx.chat_logs.submit_finish(entry)
-            return
-        if ctx.task.payload.get("origin") == "dispatch":
-            await self._finish_dispatch(ctx, pre, verdict, out)
-            if not logged:
-                ctx.chat_logs.submit_finish(entry)
-            return
-        logged_text = verdict.final_text
-        verdict = await self._switch_notice(ctx, pre, verdict)
-        # 撞限且自动切换接手了：终稿只有一行状态，不附额度表、不发切换卡。
-        continued = await self._continue_after_limit(ctx, pre, verdict, out)
-        offer: dict[str, Any] | None = None
-        if continued is not None:
-            verdict = continued
-        else:
-            verdict, offer = await self._postprocess_rate_limit(ctx, pre, verdict)
-        verdict = await self._attach_files(ctx, pre, verdict, out)
-        from coreman.core.api_tasks.service import parse_client_session_key
-
-        if parse_client_session_key(pre.intake.session_key) is not None and verdict.final_text:
-            # 业务系统发起的独立会话（含求助、凭证、选择卡续接轮）：回复发在私聊或群里，
-            # 尾注说明它不在那里的对话上下文中；群承接模式在群主会话里跑的不加。
-            verdict = replace(
-                verdict, final_text=verdict.final_text + msg("api_push_footer", ctx.locale)
-            )
-        # 待答状态与卡片排在抢到终态之后：被 reaper 收过尾的那一轮已经告诉用户「异常中断」，
-        # 再开一轮提问就是让用户对着一张没人接的卡片作答。
-        card = (
-            await self._open_choice(ctx, pre, out.questions)
-            if verdict.log_status == "ask_user" and out.questions
-            else None
-        )
-        # 触限时模型不会同时提问，两张卡不会真的打架；真撞上了以切换卡为准——额度没了，
-        # 那一轮问答无论怎么答都跑不起来。
-        card = offer or card
-        if out.reason == "hard_ttl":
-            # 硬 TTL 是「被掐掉」，不是完成：只发终止通知，不发 ✅ 完成推送。
-            await supervisor.on_expired(resumable=out.saw_event)
-            await pre.writer.complete(verdict.final_text, pending_card=card)
-        elif supervisor.switched:
-            # 只有真成功才配 ✅：出错 / 超时 / 被停都走不冠完成前缀的那条路。
-            await supervisor.on_finish(
-                verdict.final_text,
-                success=verdict.log_status == "success",
-                waiting=verdict.log_status == "ask_user",
-            )
-            await pre.writer.complete(verdict.final_text, pending_card=card)
-            # 网关早就不跟这条流了，它那条「finish 之后发卡片」的路不会再走：卡片得自己送。
-            await self._queue_card(ctx, pre, card)
-        else:
-            # 先 complete 再看它带回来的投递状态：这样「网关翻 proactive」与「worker 收尾」
-            # 无论谁先，终稿都只由后手那一边负责送达，不会两边都以为对方会送。
-            done = await pre.writer.complete(verdict.final_text, pending_card=card)
-            await self._push_if_proactive(ctx, pre, verdict, done, card)
-            if run is None:
-                # 进了后台阶段的不算做完：完成由后台逐条回复。
-                await self._notify_long_task(ctx, pre, verdict, done, elapsed)
-        # 额度表 / 预警是抢到终态之后才接上的，记录里的回复要补成用户实际收到的这一份。
-        # 续跑排上了的除外：记录留着被打断那一轮真的回过的话，续跑那一轮要据此告诉模型做到了哪
-        # （用户看到的那行状态不是模型说的）。
-        # 额度告示换成了给人看的说明的也除外：运行时的原话留在记录里，供排查。
-        kept = continued is not None or (
-            is_rate_limited(logged_text) and not is_rate_limited(verdict.final_text)
-        )
-        if not logged:
-            # 同事务里没写成（已记告警）：交给写入端事后补写；中途出错没走到这里的，由巡检结掉。
-            ctx.chat_logs.submit_finish(
-                entry if kept else replace(entry, response_content=ctx.redact(verdict.final_text))
-            )
-        elif not kept and verdict.final_text != logged_text:
-            ctx.chat_logs.submit_amend(
-                ctx.task.id, ctx.redact(verdict.final_text), bot_id=ctx.task.bot_id
-            )
-        ctx.log.info(
-            "task_finished",
-            status=verdict.log_status,
-            elapsed_s=elapsed,
-            events=out.counted,
-            tools=len(out.tools),
-        )
-        await self._release_writes(ctx, pre, verdict)
-        await self._after_finalize(ctx, pre, verdict)
-        await self._release_marks(ctx, pre)
+        return verdict, owned, run, collaboration_silent, entry, logged
 
     async def _finish_observe(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome
@@ -785,8 +798,7 @@ class FinalizeStage(ChatStageBase):
         """调度回合收尾：校验调度员的决定并记录。试运行只记成 shadow 任务，群里什么也不发；
         开启时任务交给执行员工，群里回原消息一行（分派、补充给谁，问一句，或单人群里直接回一句）。出错不出声，
         只有运行时额度用完例外：开启时在群里说明一次（同一个群一小时内不重复），否则没人知道为什么没人接。"""
-        from coreman.core.chat import dispatch, group_observe
-        from coreman.core.db.models import GroupObserveDecision
+        from coreman.core.chat import group_observe
 
         intake = pre.intake
         live = group_observe.dispatch_live(
@@ -794,6 +806,29 @@ class FinalizeStage(ChatStageBase):
             mentioned=bool(ctx.task.payload.get("mentioned")),
             solo=bool(ctx.task.payload.get("solo")),
         )
+        # 叫停一件事和它那一轮收尾可能同时发生、互相等：整个事务重跑一遍，发消息都在它之后。
+        line, result, outcome = await outage.retry_deadlock(
+            lambda: self._record_dispatch(ctx, pre, verdict, out, live), what="dispatch"
+        )
+        sent = line or group_observe.NO_REPLY
+        done = await pre.writer.complete(sent)
+        if line:
+            await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
+            async with ctx.session_factory() as session:
+                await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
+                await session.commit()
+        ctx.log.info(
+            "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
+        )
+
+    async def _record_dispatch(
+        self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome, live: bool
+    ) -> tuple[str | None, dict[str, Any], str]:
+        """核对并记下调度员的决定，返回回在群里的一行、记下的内容和结果。"""
+        from coreman.core.chat import dispatch
+        from coreman.core.db.models import GroupObserveDecision
+
+        intake = pre.intake
         line: str | None = None
         result: dict[str, Any] = {"raw": (verdict.final_text or "")[:8000]}
         outcome = "dispatch_failed"
@@ -864,16 +899,7 @@ class FinalizeStage(ChatStageBase):
                 row.outcome = outcome
                 row.dispatch = result
             await session.commit()
-        sent = line or group_observe.NO_REPLY
-        done = await pre.writer.complete(sent)
-        if line:
-            await self._push_if_proactive(ctx, pre, replace(verdict, final_text=sent), done)
-            async with ctx.session_factory() as session:
-                await group_observe.mark_spoke(session, intake.bot.id, intake.chat_id)
-                await session.commit()
-        ctx.log.info(
-            "dispatch_turn_finished", outcome=outcome, codes=result.get("codes"), spoke=bool(line)
-        )
+        return line, result, outcome
 
     async def _attach_files(
         self, ctx: TaskContext, pre: Prepared, verdict: Verdict, out: Outcome

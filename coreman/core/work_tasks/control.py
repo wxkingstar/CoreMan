@@ -6,7 +6,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask
-from coreman.core.work_tasks import execute, github_hooks, progress, service, ship, sources
+from coreman.core.work_tasks import (
+    execute,
+    github_hooks,
+    progress,
+    service,
+    ship,
+    sources,
+    waits,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 
@@ -56,7 +64,8 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
     排不上时抛 `WorkTaskError`，任务照旧暂停。
     """
     paused, before = row.waiting_on, row.delivery
-    row.waiting_on = None
+    # 只清掉「已暂停」：在等的 CI、约好的时间照旧收着（见 waits）。
+    row.waiting_on = waits.keep(row, {"kind": "queue", "human_text": "排队等下一轮开始"})
     _goes_on(session, row, user)
     if service.holds(row):
         # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工，暂停期间 GitHub 上的
@@ -75,8 +84,9 @@ async def resume(session: AsyncSession, row: WorkTask, user: User, bot: Bot, *, 
         )
     if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
         # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
-        note += "接着把这件事做完。" + left + github_hooks.take_wakes(row)
-        await sources.hand_back(session, row, row.origin_event_id, note)
+        note += "接着把这件事做完。" + left
+        kept = github_hooks.take_wakes(row)
+        await sources.hand_back(session, row, row.origin_event_id, note, kept=kept)
         return
     note += "看一下各件事的状态，接着往下推。" + left + github_hooks.take_wakes(row)
     try:

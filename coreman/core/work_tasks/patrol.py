@@ -34,7 +34,7 @@ from coreman.core.db.models import (
     WorkTaskRun,
 )
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import execute, progress, service, view, wakeups
+from coreman.core.work_tasks import execute, one_by_one, progress, service, view, waits, wakeups
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
 
 log = get_logger(__name__)
@@ -59,7 +59,16 @@ JUDGE_INSTRUCTION = (
     "normally and the coordinator can keep waiting."
 )
 # 不算「新进展」的经过：巡检自己、开始/领取/等待这类流水，以及额度用完、出错后停下等自动接着做。
-_ROUTINE = ("patrol", "claimed", "started", "waiting", "ask_reminded", "plan", "auto_wait")
+_ROUTINE = (
+    "patrol",
+    "claimed",
+    "started",
+    "waiting",
+    "ask_reminded",
+    "plan",
+    "auto_wait",
+    "turn_merged",
+)
 
 
 class Judge(Protocol):
@@ -75,10 +84,13 @@ class Verdict:
     stalled: bool = False
     # 这次说的是哪几张没人点的批准卡：记下来，同一张不再叫第二次。
     asks: tuple[str, ...] = ()
+    # 到了它定的叫醒时间：叫成了，这个时间就不再等。
+    on_time: bool = False
 
 
 async def _running(session: AsyncSession, row: WorkTask) -> bool:
-    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。"""
+    """这件事此刻有一轮在排队或在跑（执行回合都在任务会话 work:<编号> 里）。排在以后才重来的
+    不算：等额度的可能要等几天，这期间照常巡检、照常叫醒。"""
     if row.assignee_bot_id is None:
         return False
     found = await session.scalar(
@@ -87,6 +99,7 @@ async def _running(session: AsyncSession, row: WorkTask) -> bool:
             Task.bot_id == row.assignee_bot_id,
             Task.session_key == work_session_key(row.code),
             Task.status.in_(tasks.OPEN),
+            tasks.not_postponed(),
         )
         .limit(1)
     )
@@ -214,6 +227,7 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             f"{WAKE_HEAD}（{wake_at.isoformat()}）。看一下现在的情况，接着推："
             "该派的派、该问的问；还要等就再 wait_for（可以再写 wake_at）。",
             stalled=True,
+            on_time=True,
         )
     if row.status == "waiting" and waiting.get("kind") in ("task", "human"):
         unclicked = await _unclicked(session, row, now)
@@ -238,12 +252,13 @@ async def judge(session: AsyncSession, row: WorkTask, now: datetime) -> Verdict 
             "也没在等任何子任务或人。查一下停在哪：该派的派出去、该问的问、该交付的交付，"
             "然后 wait_for 等结果。"
         )
-    if row.status == "waiting" and waiting.get("kind") == "human":
+    codes = list(waiting.get("codes") or [])
+    if row.status == "waiting" and waiting.get("kind") == "human" and not codes:
         return await _orphans(session, row, now, patrolled)
-    if row.status != "waiting" or waiting.get("kind") != "task":
+    # 手里有没答的卡、同时也在等子任务的，和只等子任务的一样看。
+    if row.status != "waiting" or waiting.get("kind") not in ("task", "human"):
         # 排队、暂停、额度：球不在 AI 员工手里，不定时跟进。
         return None
-    codes = list(waiting.get("codes") or [])
     children = list(
         await session.scalars(
             select(WorkTask).where(WorkTask.parent_id == row.id, WorkTask.code.in_(codes))
@@ -408,7 +423,8 @@ async def _wake(session: AsyncSession, row: WorkTask, bot: Bot, verdict: Verdict
     code = row.code
     try:
         async with session.begin_nested():
-            row.waiting_on = None
+            if verdict.on_time:
+                waits.drop(row, wake_at=True)
             await execute.start(
                 session,
                 row,
@@ -461,41 +477,45 @@ async def _needs_lead(decider: Judge | None, row: WorkTask, verdict: Verdict) ->
 
 
 async def tick(session: AsyncSession, now: datetime, decider: Judge | None = None) -> int:
-    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。"""
-    rows = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(
-                WorkTask.parent_id.is_(None),
-                WorkTask.dispatcher_bot_id.is_not(None),
-                WorkTask.assignee_bot_id == WorkTask.dispatcher_bot_id,
-                WorkTask.status.in_(("in_progress", "waiting")),
-                WorkTask.origin_ref.is_(None),
-            )
-            .order_by(WorkTask.id)
-        )
+    """扫一遍调度员牵头的事，该叫醒的叫醒。返回叫醒了几件。每件各自提交。"""
+    led = (
+        WorkTask.parent_id.is_(None),
+        WorkTask.dispatcher_bot_id.is_not(None),
+        WorkTask.assignee_bot_id == WorkTask.dispatcher_bot_id,
+        WorkTask.status.in_(("in_progress", "waiting")),
+        WorkTask.origin_ref.is_(None),
     )
+    ids = list(await session.scalars(select(WorkTask.id).where(*led).order_by(WorkTask.id)))
+    await session.commit()
     woke = 0
-    for row in rows:
+
+    async def one(row_id: int) -> int:
+        nonlocal woke
         if woke >= BATCH:
-            break
-        verdict = await judge(session, row, now)
-        if verdict is None:
-            continue
+            return 0
+        row = await session.get(WorkTask, row_id, populate_existing=True)
+        verdict = await judge(session, row, now) if row is not None else None
+        if row is None or verdict is None:
+            return 0
         bot = await session.get(Bot, row.assignee_bot_id)
         if bot is None or not bot.enabled:
-            continue
-        if not await _needs_lead(decider, row, verdict):
+            return 0
+        needed = await _needs_lead(decider, row, verdict)
+        # 判断期间 GitHub 的动静可能先把它叫起来了、人可能点了暂停：锁住重读，再判断一遍。
+        row = await one_by_one.lock(session, row_id, *led, WorkTask.assignee_bot_id == bot.id)
+        verdict = await judge(session, row, now) if row is not None else None
+        if row is None or verdict is None:
+            return 0
+        if not needed:
             # 判断模型看着在正常推进：只记一笔（下次间隔跟着变长），不叫调度员。
             _record(session, row, verdict.note, woke=False)
-            continue
-        # 上面没锁行，问判断模型又可能要一阵：这期间人点了暂停的，以他为准。
-        await session.refresh(row, with_for_update=True)
-        if progress.is_paused(row):
-            continue
-        if await _wake(session, row, bot, verdict):
-            woke += 1
-    return woke
+            return 0
+        if not await _wake(session, row, bot, verdict):
+            return 0
+        woke += 1
+        return 1
+
+    return await one_by_one.each(session, ids, "patrol", one)
 
 
 async def _overdue_told(session: AsyncSession, row: WorkTask) -> bool:

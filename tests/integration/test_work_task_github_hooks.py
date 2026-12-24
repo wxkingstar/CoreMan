@@ -53,7 +53,8 @@ def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
 async def _event(db_session, event: str, payload: dict[str, Any]) -> GithubWebhookEvent:
     trimmed = github_hooks.trim(event, {"repository": {"full_name": "Acme/Shop"}, **payload})
     assert trimmed is not None
-    row = GithubWebhookEvent(delivery_id=f"d-{next(_seq)}", **trimmed)
+    # 接口每收一条各用一个事务；测试里几步共用一个，默认的 now() 会早到事务开始那一刻。
+    row = GithubWebhookEvent(delivery_id=f"d-{next(_seq)}", received_at=utcnow(), **trimmed)
     db_session.add(row)
     await db_session.flush()
     return row
@@ -448,7 +449,8 @@ async def test_default_branch_push_flags_conflicts(db_session, monkeypatch: pyte
     # GitHub 还没算出来：下一轮再查。
     assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 0
     assert row.delivery["mergeable_check"]["base"] == MERGE_SHA
-    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 2
+    later = utcnow() + github_hooks.RECHECK
+    assert await github_hooks.tick(db_session, later, cfg, http) == 2
     assert row.delivery["conflict_heads"] == {"acme/shop#7": HEAD}
     note = (await _latest_turn(db_session, row)).payload["work_note"]
     assert "冲突" in note and PR in note
