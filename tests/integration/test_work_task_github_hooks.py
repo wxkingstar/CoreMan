@@ -51,7 +51,8 @@ def _webhook_on(monkeypatch: pytest.MonkeyPatch) -> None:
 async def _event(db_session, event: str, payload: dict[str, Any]) -> GithubWebhookEvent:
     trimmed = github_hooks.trim(event, {"repository": {"full_name": "Acme/Shop"}, **payload})
     assert trimmed is not None
-    row = GithubWebhookEvent(delivery_id=f"d-{next(_seq)}", **trimmed)
+    # 接口每收一条各用一个事务；测试里几步共用一个，默认的 now() 会早到事务开始那一刻。
+    row = GithubWebhookEvent(delivery_id=f"d-{next(_seq)}", received_at=utcnow(), **trimmed)
     db_session.add(row)
     await db_session.flush()
     return row

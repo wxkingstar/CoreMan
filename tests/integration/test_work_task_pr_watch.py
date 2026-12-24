@@ -12,10 +12,12 @@ from sqlalchemy import select
 from coreman.core.db.models import GithubWebhookEvent, Task
 from coreman.core.timeutils import utcnow
 from coreman.core.work_tasks import delivery, github_hooks, pr_watch, ship
+from tests.integration.test_work_task_github_retry import _another
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _finish_runs, _use
 
 PR = "https://github.com/acme/shop/pull/7"
+EVERY = pr_watch.FALLBACK_EVERY
 
 
 def _github(state: dict, seen: list[str]) -> httpx.AsyncClient:
@@ -93,10 +95,8 @@ async def _woken(db_session, row) -> list[Task]:  # type: ignore[no-untyped-def]
     )
 
 
-async def test_an_unreadable_pr_is_read_again_next_round(
-    db_session, monkeypatch: pytest.MonkeyPatch
-):
-    """限流、服务端出错：不算查过，下一轮再读，不用等满间隔。确实没有的才算查过。"""
+async def test_an_unreadable_pr_is_read_again_soon(db_session, monkeypatch: pytest.MonkeyPatch):
+    """限流、服务端出错：不算查过，过几分钟再读，不用等满间隔。确实没有的才算查过。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
     answers = [502, 429, 404]
@@ -107,12 +107,44 @@ async def test_an_unreadable_pr_is_read_again_next_round(
     now = utcnow()
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
         for left in (2, 1):
-            assert await pr_watch.tick(db_session, now, "t0ken", http) == 0
-            assert len(answers) == left and "pr_checked_at" not in row.delivery
-        await pr_watch.tick(db_session, now, "t0ken", http)
+            for _ in range(2):
+                assert await pr_watch.tick(db_session, now, "t0ken", http, EVERY) == 0
+                assert len(answers) == left and "pr_checked_at" not in row.delivery
+            now += pr_watch.UNREAD_WAIT
+        await pr_watch.tick(db_session, now, "t0ken", http, EVERY)
         assert row.delivery["pr_checked_at"] == now.isoformat()
-        await pr_watch.tick(db_session, now, "t0ken", http)
+        assert "pr_unread_at" not in row.delivery
+        await pr_watch.tick(db_session, now + pr_watch.UNREAD_WAIT, "t0ken", http, EVERY)
     assert answers == []
+
+
+async def test_one_unanswered_read_ends_the_round_for_all(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """GitHub 限流、不通：不挨个把每件都试一遍，歇几分钟再来；只有一个 PR 总读不出时别的照样查。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": PR})
+    for number in range(8, 12):
+        await _another(db_session, row, PR.replace("/7", f"/{number}"))
+    seen: list[str] = []
+    bad = {str(n) for n in range(7, 12)}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        number = request.url.path.rpartition("/")[2]
+        seen.append(number)
+        return httpx.Response(502 if number in bad else 200, json={"state": "open"})
+
+    now = utcnow()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        for second in range(0, 600, 30):
+            at = now + timedelta(seconds=second)
+            assert await pr_watch.tick(db_session, at, "t0ken", http, EVERY) == 0
+        assert len(seen) == 2
+        # 别的好了、7 还是读不出：它排在后面，不挡别的。
+        seen.clear()
+        bad = {"7"}
+        await pr_watch.tick(db_session, now + timedelta(minutes=10), "t0ken", http, EVERY)
+    assert set(seen) >= {"9", "10", "11"} and seen.count("7") == 1
 
 
 @pytest.mark.parametrize("merged", [True, False])

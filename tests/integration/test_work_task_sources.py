@@ -17,11 +17,13 @@ from coreman.core.db.models import (
     UserIdentity,
     WorkTask,
     WorkTaskAttachment,
+    WorkTaskEvent,
     WorkTaskMessage,
 )
 from coreman.core.db.session import make_session_factory
 from coreman.core.work_tasks import sources
 from coreman.runtime.worker import work_task_control_cards
+from coreman.runtime.worker.chat.opening import OpenStage
 from tests.integration.test_group_dispatch import another_bot
 from tests.integration.test_group_observe import CHAT, observing_bot
 
@@ -442,3 +444,46 @@ async def test_what_changed_while_reading_is_respected(
         assert (row.status, mark.state) == ("done", "alive")
     else:
         assert (row.status, mark.state) == ("in_progress", "settled")
+
+
+async def test_the_check_before_a_turn_waits_for_the_task_first(db_session, db_engine, monkeypatch):
+    """开工前的核对和读群消息的循环碰上同一条撤回：都是先锁任务再动依据的消息，不会互相等死；
+    循环先处理完的，核对不再处理一遍，这一轮照样不做。"""
+    now = datetime.now(UTC)
+    row, origin, _ = await _setup(db_session, now)
+    row.code = "T-1"
+    await db_session.commit()
+    read = asyncio.Event()
+
+    async def fake(bot, cipher, message_id, clients=None):  # type: ignore[no-untyped-def]
+        read.set()
+        return sources.Probe(True, False, "")
+
+    monkeypatch.setattr(sources, "probe", fake)
+    factory = make_session_factory(db_engine)
+    ctx = SimpleNamespace(
+        task=SimpleNamespace(payload={}, inbound_event_id=origin.id),
+        session_factory=factory,
+        cipher=CIPHER,
+        public_base_url="",
+        log=SimpleNamespace(info=lambda *a, **k: None, warning=lambda *a, **k: failed.append(k)),
+        turn_notes=[],
+    )
+    failed: list[dict] = []
+    intake = SimpleNamespace(
+        session_key="work:T-1", bot=SimpleNamespace(platform="feishu"), chat_type="group"
+    )
+    async with factory() as loop:
+        root = await loop.get(WorkTask, row.id, with_for_update=True)
+        turn = asyncio.create_task(OpenStage._recheck_trigger(None, ctx, intake))  # type: ignore[arg-type]
+        await read.wait()
+        await asyncio.sleep(0.3)
+        mark = await loop.scalar(select(WorkTaskMessage).with_for_update(skip_locked=True))
+        assert mark is not None, "还没锁住任务就动了依据的消息"
+        await sources.recalled(loop, root, mark, now, "")
+        await loop.commit()
+    assert await asyncio.wait_for(turn, 10) is False and failed == []
+    said = await db_session.scalars(
+        select(WorkTaskEvent.human_text).where(WorkTaskEvent.human_text.contains("撤回了一条消息"))
+    )
+    assert len(list(said)) == 1

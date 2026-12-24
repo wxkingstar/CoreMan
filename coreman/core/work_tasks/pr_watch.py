@@ -2,8 +2,8 @@
 牵头的 AI 员工接着推进。
 
 只看 `work_tasks.delivery.pr_url` 是 GitHub PR 链接、还没记过合并或关掉的事；每件事最多每 5
-分钟查一次，GitHub 没答上来的下一轮再查。要配 `WORK_TASK_GITHUB_TOKEN`（只读 Pull requests
-即可），没配不查。
+分钟查一次；GitHub 没答上来（限流、不通）的，这一轮就此打住，都歇几分钟再查。要配
+`WORK_TASK_GITHUB_TOKEN`（只读 Pull requests 即可），没配不查。
 发布与线上版本号仍由做发布的 AI 员工交回证据（`record_stage released`）。
 """
 
@@ -25,15 +25,18 @@ PR_URL = re.compile(r"^https://github\.com/([\w.-]+)/([\w.-]+)/pull/(\d+)")
 CHECK_EVERY = timedelta(minutes=5)
 # 收 webhook 时（见 github_hooks）合并当场就记，轮询只防事件丢了。
 FALLBACK_EVERY = timedelta(minutes=30)
+# GitHub 没答上来，隔这么久再查。
+UNREAD_WAIT = timedelta(minutes=5)
 
 
-def _due(data: dict[str, Any], now: datetime, every: timedelta) -> bool:
-    raw = data.get("pr_checked_at")
+def _passed(data: dict[str, Any], key: str, now: datetime, wait: timedelta) -> bool:
+    """`key` 记的时间过去 `wait` 了；没记过也算。"""
+    raw = data.get(key)
     try:
         last = datetime.fromisoformat(raw) if isinstance(raw, str) else None
     except ValueError:
         last = None
-    return last is None or now - last >= every
+    return last is None or now - last >= wait
 
 
 async def tick(
@@ -57,35 +60,49 @@ async def tick(
         WorkTask.status.in_(WORK_TASK_OPEN),
         WorkTask.delivery.is_not(None),
     )
-    rows = await session.scalars(
-        select(WorkTask)
-        .where(*open_dev)
-        .order_by(WorkTask.id)
-        .execution_options(populate_existing=True)
-    )
+    rows = [
+        row
+        for row in await session.scalars(
+            select(WorkTask)
+            .where(*open_dev)
+            .order_by(WorkTask.id)
+            .execution_options(populate_existing=True)
+        )
+        if watched(row)
+    ]
+    resting = any(not _passed(row.delivery or {}, "pr_unread_at", now, UNREAD_WAIT) for row in rows)
+    # 上次没读出来的排在最后：只有它读不出时，不挡别的。
+    rows.sort(key=lambda row: "pr_unread_at" in (row.delivery or {}))
     urls = {
         row.id: str((row.delivery or {}).get("pr_url"))
         for row in rows
-        if watched(row) and _due(row.delivery or {}, now, every)
+        if not resting and _passed(row.delivery or {}, "pr_checked_at", now, every)
     }
     await session.commit()
     if not urls:
         return 0
     client = http or httpx.AsyncClient(timeout=github_hooks.TIMEOUT)
+    refused = False
 
     async def one(row_id: int) -> int:
+        nonlocal refused
+        if refused:
+            return 0
         # 先读 PR 再锁行改：等 GitHub 时平台可能刚合并完，拿旧的写回去会把它盖掉。
         url = urls[row_id]
         repo, number = github_hooks.parse_pr(url) or ("", 0)
         try:
             pr = await github_hooks._get(client, token, f"/repos/{repo}/pulls/{number}")
         except github_hooks.Unreadable:
-            # 没答上来不算查过，下一轮再读。
-            return 0
+            # 多半是限流、不通，接着读别的也一样：这一轮打住。没答上来不算查过。
+            pr, refused = None, True
         row = await one_by_one.lock(session, row_id, *open_dev)
         if row is None or (row.delivery or {}).get("pr_url") != url:
             return 0
-        row.delivery = {**(row.delivery or {}), "pr_checked_at": now.isoformat()}
+        data = dict(row.delivery or {})
+        data.pop("pr_unread_at", None)
+        data["pr_unread_at" if refused else "pr_checked_at"] = now.isoformat()
+        row.delivery = data
         if not isinstance(pr, dict):
             return 0
         link = str(pr.get("html_url") or url)

@@ -271,6 +271,33 @@ async def test_a_message_from_the_group_carries_what_was_missed(
     assert "github_wake" not in row.delivery
 
 
+@pytest.mark.parametrize("paused", [True, False])
+async def test_the_newest_notes_survive_when_there_are_too_many(
+    db_session, monkeypatch: pytest.MonkeyPatch, paused: bool
+):
+    """攒了很多条一起交：太长时省略最早的，最新的要在，并说明省略了几条。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _finish_runs(db_session, row)
+    now = utcnow()
+    missed = {"tries": 1, "next": now.isoformat()}
+    wakes = [
+        {"at": now.isoformat(), "note": f"[{i}]" + "x" * 900, **({} if paused else missed)}
+        for i in range(12)
+    ]
+    row.delivery = {**(row.delivery or {}), "github_wake": wakes}
+    await db_session.commit()
+    if paused:
+        note = github_hooks.take_wakes(row)
+    else:
+        assert await _tick(db_session, now) == 1
+        note = (await _latest_turn(db_session, row)).payload["work_note"]
+    assert len(note) < github_hooks.NOTE_LIMIT + 100
+    assert "[0]" not in note and "[11]" in note and note.index("[10]") < note.index("[11]")
+    left = 12 - sum(f"[{i}]" in note for i in range(12))
+    assert f"更早的 {left} 条" in note
+    assert "github_wake" not in row.delivery
+
+
 # ---- 登记过几个 PR -----------------------------------------------------------------------------
 
 
@@ -496,6 +523,96 @@ async def test_a_retried_event_does_not_undo_newer_ones(
     assert delivery.closed(row) == set()
 
 
+async def test_an_old_merge_comment_does_not_approve_a_newer_card(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """评论 /merge 时没读到 GitHub；再读之前 PR 推了新提交、换了新卡：他没看过的提交不能算同意。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    question = await _ask_merge(db_session, row, lead, turn, bob)
+    bob.github_login = "bob-gh"
+    down = [True]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if down[0]:
+            return _refused("502")
+        return httpx.Response(200, json={"state": "open", "head": {"sha": NEW_HEAD}})
+
+    comment = {
+        "action": "created",
+        "issue": {"number": 7, "pull_request": {"html_url": PR}},
+        "comment": {"body": "/merge", "user": {"login": "bob-gh"}},
+    }
+    old = await _event(db_session, "issue_comment", comment)
+    now = utcnow()
+    old.received_at = now
+    async with _http(handler) as http:
+        await _tick(db_session, now, TOKEN, http)
+        assert old.processed_at is None
+        sent = now + timedelta(seconds=40)
+        question.ask = {
+            **question.ask,
+            "id": "new-card",
+            "created_at": sent.isoformat(),
+            "merge": {**question.ask["merge"], "head": NEW_HEAD, "report_commit": NEW_HEAD},
+        }
+        await db_session.commit()
+        down[0] = False
+        await _tick(db_session, now + timedelta(minutes=2), TOKEN, http)
+        assert old.processed_at is not None and question.status != "done"
+        assert await _said(db_session, question, "没算数") == 1
+        # 看过新卡再评论一次就算。
+        again = await _event(db_session, "issue_comment", comment)
+        again.received_at = sent + timedelta(minutes=3)
+        await _tick(db_session, now + timedelta(minutes=4), TOKEN, http)
+    assert question.status == "done"
+
+
+@pytest.mark.parametrize("rolled_back", [True, False])
+async def test_an_old_release_does_not_come_after_a_newer_one(
+    db_session, monkeypatch: pytest.MonkeyPatch, rolled_back: bool
+):
+    """发布成功的事件隔了一会儿才处理成，这期间线上已经换了别的版本：不能说现在跑着的是它。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    delivery.set_merge(row, PR, MERGE_SHA, utcnow().isoformat())
+    delivery.record_system(db_session, row, "merged", url=PR)
+    down = [True]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _refused("502") if down[0] else httpx.Response(200, json={"status": "ahead"})
+
+    run = _shipped()
+    run["workflow_run"]["head_sha"] = NEW_HEAD
+    event = await _event(db_session, "workflow_run", run)
+    now = utcnow()
+    event.received_at = now
+    async with _http(handler) as http:
+        await _tick(db_session, now, TOKEN, http)
+        assert event.processed_at is None
+        swapped = now + timedelta(seconds=40 if rolled_back else -40)
+        entry = {
+            "env": "prod",
+            "conclusion": "success",
+            "repo": REPO,
+            "sha": "d" * 40,
+            "merge_sha": "",
+            "at": swapped.isoformat(),
+        }
+        delivery.add_deployment(db_session, row, entry, text="换成别的版本")
+        await db_session.commit()
+        down[0] = False
+        woken = await _tick(db_session, now + timedelta(minutes=2), TOKEN, http)
+    assert event.processed_at is not None
+    live = delivery.deployed(row, REPO, "prod", MERGE_SHA)
+    if rolled_back:
+        assert live is None and woken == 0
+    else:
+        # 记的是收到通知的时候，不是处理成的时候。
+        assert live is not None and live["at"] == now.isoformat() and woken == 1
+
+
 async def test_processed_at_is_when_it_was_done(db_session, db_engine, monkeypatch):
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     event = await _event(db_session, "push", {"ref": "refs/heads/x", "after": HEAD})
@@ -598,7 +715,7 @@ async def test_no_task_row_is_locked_while_github_is_asked(
 async def test_reading_github_does_not_speed_up_with_the_loop(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
-    """5 秒一轮，没有新事件时仍按 30 秒左右的节奏读：冲突还没算出来的、CI 明细读不到的。"""
+    """5 秒一轮，没有新事件时不跟着多读：冲突还没算出来的 30 秒左右一次，没答上来的隔一分钟。"""
     lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
     await _pr_open(db_session, row, lead, turn)
     await _finish_runs(db_session, row)
@@ -623,13 +740,81 @@ async def test_reading_github_does_not_speed_up_with_the_loop(
         return httpx.Response(502)
 
     async with _http(handler) as http:
-        for second in range(0, 40, 5):
+        for second in range(0, 70, 5):
             if second in (0, 10):
                 await _event(db_session, "push", push)
             await _tick(db_session, now + timedelta(seconds=second), TOKEN, http)
     # 默认分支又有推送：当场再读一次，之后重新数 30 秒。
-    assert [s for path, s in seen if path == f"/repos/{REPO}/pulls/7"] == [0, 10]
-    assert [s for path, s in seen if path.endswith("/check-runs")] == [0, 30]
+    assert [s for path, s in seen if path == f"/repos/{REPO}/pulls/7"] == [0, 10, 40]
+    assert [s for path, s in seen if path.endswith("/check-runs")] == [0, 60]
+
+
+async def test_a_conflict_is_still_told_after_github_was_limited(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """限流超过「还没算出来」的时限：不能就此不查，恢复后照样说冲突；一直读不到才放弃。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    await _finish_runs(db_session, row)
+    push = {
+        "ref": "refs/heads/main",
+        "after": MERGE_SHA,
+        "repository": {"full_name": REPO, "default_branch": "main"},
+    }
+    seen: list[int] = []
+    recovers = 12
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(minute)
+        if minute < recovers:
+            return _refused("rate_limit")
+        pr = {"state": "open", "head": {"sha": HEAD}, "mergeable": False}
+        return httpx.Response(200, json={**pr, "mergeable_state": "dirty"})
+
+    async with _http(handler) as http:
+        now = utcnow()
+        await _event(db_session, "push", push)
+        for minute in range(0, 30):
+            await _tick(db_session, now + timedelta(minutes=minute), TOKEN, http)
+        assert seen == [0, 1, 3, 8, 18]
+        assert await _said(db_session, row, "冲突") == 1
+        assert "mergeable_check" not in row.delivery
+        seen.clear()
+        recovers = 1000
+        now += timedelta(hours=1)
+        await _event(db_session, "push", push)
+        for minute in range(0, 100):
+            await _tick(db_session, now + timedelta(minutes=minute), TOKEN, http)
+        assert seen == [0, 1, 3, 8, 18, 48]
+        assert "mergeable_check" not in row.delivery
+
+
+async def test_ci_that_github_would_not_answer_is_read_again(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """收到的事件看不出跑完没有、GitHub 又没答上来：没有新事件也要再读，不是等到 90 分钟超时。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    waiting = await _another(db_session, row, PR8)
+    now = utcnow()
+    ci = {"pr_url": PR8, "repo": REPO, "number": 8, "head_sha": NEW_HEAD, "since": now.isoformat()}
+    waiting.status, waiting.waiting_on = "waiting", {"kind": "ci", "ci": ci}
+    # 「lint」跑完的那条没送到。
+    await _event(db_session, "workflow_run", _run(5, "tests", "completed", "success", NEW_HEAD))
+    await _event(db_session, "workflow_run", _run(6, "lint", "in_progress", None, NEW_HEAD))
+    seen: list[int] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(minute)
+        if minute < 2:
+            return _refused("rate_limit")
+        check = {"name": "tests", "status": "completed", "conclusion": "success"}
+        return httpx.Response(200, json={"check_runs": [check]})
+
+    async with _http(handler) as http:
+        for minute in range(0, 6):
+            await _tick(db_session, now + timedelta(minutes=minute), TOKEN, http)
+    assert seen == [0, 1, 3]
+    assert "全部通过" in (await _latest_turn(db_session, waiting)).payload["work_note"]
 
 
 async def test_a_running_turn_is_not_worth_asking_github(
@@ -682,6 +867,32 @@ async def test_patrol_gives_way_to_a_github_wake(
         await session.commit()
     (woke,) = await _turns(db_session, row)
     assert woke.payload["work_trigger"] == "github"
+
+
+async def test_a_ci_result_does_not_undo_a_pause(
+    db_session, db_engine, monkeypatch: pytest.MonkeyPatch
+):
+    """在读 CI 明细时人点了暂停：不叫它，暂停原样留着。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    waiting = await _another(db_session, row, PR8)
+    since = utcnow().isoformat()
+    ci = {"pr_url": PR8, "repo": REPO, "number": 8, "head_sha": NEW_HEAD, "since": since}
+    waiting.status, waiting.waiting_on = "waiting", {"kind": "ci", "ci": ci}
+    await _event(db_session, "workflow_run", _run(5, "tests", "completed", "success", NEW_HEAD))
+    await db_session.commit()
+    paused = {"kind": "paused", "human_text": "alice 暂停了"}
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        async with make_session_factory(db_engine)() as other:
+            (await other.get(WorkTask, waiting.id)).waiting_on = paused
+            await other.commit()
+        check = {"name": "tests", "status": "completed", "conclusion": "success"}
+        return httpx.Response(200, json={"check_runs": [check]})
+
+    async with _http(handler) as http:
+        assert await _tick(db_session, utcnow(), TOKEN, http) == 0
+    await db_session.refresh(waiting)
+    assert waiting.waiting_on == paused and await _turns(db_session, waiting) == []
 
 
 async def test_patrol_does_not_undo_a_pause(db_session, db_engine, monkeypatch: pytest.MonkeyPatch):
