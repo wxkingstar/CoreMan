@@ -1,6 +1,6 @@
 """不靠模型的即时提醒：「等你处理」消息流卡片。
 
-调度员牵头的事在群里的进展卡上问了谁（问题、要不要接、待验收），那个人的消息列表里
+调度员牵头的事在群里的进展卡上问了谁（问题、批准、要不要接、待验收），那个人的消息列表里
 这个群的那张消息流卡片改成「等你处理」，点开定位到进展卡。一个问题只提醒一次，之后还没回的
 进每天 10 点的汇总卡（见 `waiting_digest`）；暂停的事不提醒。卡片由飞书网关写（`_pending_feed`）。
 
@@ -58,7 +58,7 @@ async def pending_tick(session: AsyncSession, now: datetime) -> int:
             select(WorkTask).where(
                 WorkTask.status.in_(WORK_TASK_OPEN),
                 WorkTask.root_id.is_not(None),
-                WorkTask.assignee_user_id.is_not(None),
+                WorkTask.ask["to_user_id"].astext.is_not(None),
                 parent_open(),
             )
         )

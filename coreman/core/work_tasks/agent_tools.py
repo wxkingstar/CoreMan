@@ -387,6 +387,7 @@ DESCRIPTIONS = {
     "restart_task": (
         "牵头时用：叫自己派出的一件 AI 子任务接着做（code），note ≤200 字写补充或排障提示。"
         "只用于这一轮已经结束、却没交付的子任务；正在跑的不能重启。"
+        "停在等人批准的，写了 note 就撤回那张卡、照 note 接着做（撤回不算批准）。"
     ),
     "cancel_task": (
         "牵头时用：取消自己派出的一件子任务（code），reason ≤80 字给人看。"
@@ -470,7 +471,7 @@ DESCRIPTIONS = {
         "（哪个环境、哪些数据、多少条），to_user_id 不填时问代表人。"
         "他在卡片上点「同意，交给 AI 做」后平台以他的身份交回你去做，这份范围内不用再问；"
         "也可能自己做或不同意，都会交回你。之后结束这一轮，第一行写「<编号> 待确认：」加要做什么。"
-        "合并、发布 PR 有专门的卡，牵头的事用 ask_human；"
+        "调度员牵头的事里，合并 PR、把代码发布到测试以外的环境不用它：交回调度员发合并卡、发布卡；"
         "要别的员工去做的用 create_task 的 proposal。"
     ),
     "report_stuck": (
@@ -1014,6 +1015,9 @@ async def create_task(
         except approval.Invalid as exc:
             raise Invalid(str(exc)) from None
         if proposal is not None:
+            root = await delivery.root_of(session, row)
+            if approval.ships_code(proposal["action"]) and is_lead(root):
+                raise Invalid(approval.ASK_CARD if is_lead(row) else approval.HAND_BACK)
             doer = await _target_bot(
                 session,
                 row,
@@ -1533,6 +1537,10 @@ async def submit_result(
         after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id, me.id)
     except aftercare.Invalid as exc:
         raise Invalid(str(exc)) from None
+    if is_lead(row) and any(
+        approval.ships_code(x["proposal"]["action"]) for x in after if x.get("proposal")
+    ):
+        raise Invalid(approval.ASK_CARD)
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
     row.digest, row.report, row.artifacts = digest, report, artifacts[:ARTIFACTS_MAX]
     add_event(
@@ -1731,6 +1739,8 @@ async def request_approval(
         plan = approval.fields(args)
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
+    if approval.ships_code(plan["action"]) and is_lead(await delivery.root_of(session, row)):
+        raise Invalid(approval.HAND_BACK)
     raw = args.get("to_user_id") or row.principal_user_id or row.requester_user_id
     person = await _person(session, raw, "to_user_id")
     if not await allowed_to_use(session, me, person.id):
@@ -1824,18 +1834,26 @@ async def _own_child(
     return child
 
 
+def _held(child: WorkTask) -> str:
+    """等人批准的子任务：打字不算、也不能替他点，写明能怎么办。"""
+    return (
+        f"{child.code} {(child.waiting_on or {}).get('human_text') or '在等人批准'}："
+        "平台只认他点卡片，他在群里说了同意也请他点卡片，点了平台直接交回那位员工；"
+        "用不着批准、问错了人，或他不同意、要改方案的，用 restart_task 带 note 写明怎么办，"
+        "卡片撤回、员工接着做"
+    )
+
+
 async def restart_task(
-    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any]
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], base_url: str = ""
 ) -> dict[str, Any]:
     child = await _own_child(session, row, me, args)
     note = _text(args, "note", 200, "补充", required=False)
     if child.assignee_bot_id is None:
         raise Invalid(f"{child.code} 在人手里，等他回复，不用重启")
-    if task_service.holds(child):
-        raise Invalid(
-            f"{child.code} {(child.waiting_on or {}).get('human_text') or '在等人批准'}："
-            "他答复后平台交回那位员工，不用重启；不做了就用 cancel_task"
-        )
+    held = child.ask if task_service.holds(child) else None
+    if held is not None and not note:
+        raise Invalid(_held(child))
     from coreman.core.work_tasks import patrol
 
     if await patrol._running(session, child):
@@ -1843,16 +1861,44 @@ async def restart_task(
     bot = await session.get(Bot, child.assignee_bot_id)
     if bot is None:
         raise WorkTaskError(409, f"{child.code} 的 AI 员工不存在了，取消后换人")
+    before = child.status
     child.waiting_on = None
+    said = f"牵头的{me.name}看到这件事停了，叫你接着做" + (f"：{note}" if note else "。")
+    if held is not None:
+        # 撤回不是批准：批准记录里没有这一笔，员工要做有后果的事仍要重新请人点头。
+        said = (
+            f"牵头的{me.name}撤回了你请人批准的卡片，叫你接着做：{note}\n"
+            f"那件事（{held.get('action') or held.get('reason')}）没有人批准过；"
+            "照上面说的做，仍然要人点头的，重新用 request_approval 请批准。"
+        )
     await execute.start(
         session,
         child,
         bot=bot,
         trigger="patrol",
         triggered_by={"bot_id": str(me.id)},
-        note=f"牵头的{me.name}看到这件事停了，叫你接着做" + (f"：{note}" if note else "。"),
+        note=said,
         silent=True,
     )
+    if held is not None:
+        add_event(
+            session,
+            child,
+            kind="approval_withdrawn",
+            actor_type="bot",
+            actor_id=str(me.id),
+            human_text=clip(f"{me.name}撤回了批准卡：{note}", 200),
+            detail={"ask": held, "note": note},
+        )
+        await session.flush()
+        await cards.sync(
+            session,
+            child,
+            before_ask=held,
+            before_status=before,
+            actor_id=None,
+            base_url=base_url,
+        )
     return {"ok": True, "next": "接着做别的，或 wait_for 等结果"}
 
 
@@ -1910,6 +1956,8 @@ async def resolve_task(
     """同事用别的方式答复了（群里回话、发文件、选「其他」）：牵头的调度员判断解决了，记成完成。"""
     child = await _own_child(session, row, me, args)
     result = _text(args, "result", SUMMARY_MAX, "结果")
+    if task_service.holds(child):
+        raise Invalid(_held(child))
     if child.assignee_user_id is None:
         raise Invalid(f"{child.code} 在 AI 员工手里，等它交付；要停就用 cancel_task")
     child.status, child.ask, child.waiting_on = "done", None, None
@@ -2273,7 +2321,7 @@ async def invoke(
             if discussion and name == "resolve_task":
                 child = await _own_child(session, row, me, args)
                 speakers = {str(x) for x in payload.get("work_speakers") or []}
-                if str(child.assignee_user_id) not in speakers:
+                if not task_service.holds(child) and str(child.assignee_user_id) not in speakers:
                     raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
             if name in _LEAVES and task_service.holds(row):
                 raise Invalid("还在等人批准：直接结束这一轮，他点了卡片平台交回你，再等别的或转交")
@@ -2356,7 +2404,7 @@ async def invoke(
                 return staged
             if name in ("restart_task", "cancel_task", "resolve_task"):
                 if name == "restart_task":
-                    fixed = await restart_task(session, row, me, args)
+                    fixed = await restart_task(session, row, me, args, base_url)
                 elif name == "cancel_task":
                     fixed = await cancel_task(session, row, me, args, base_url)
                 else:

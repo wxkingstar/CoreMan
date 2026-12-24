@@ -57,6 +57,7 @@ from coreman.core.work_tasks import (
     merge_review,
     progress,
     service,
+    ship,
     wakeups,
 )
 from coreman.core.work_tasks.service import WorkTaskError, name_of, to_review
@@ -677,16 +678,21 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
     root = row if row.parent_id is None else await session.get(WorkTask, row.root_id)
     if root is not None and is_lead(root):
         # 调度员牵头的目标：代表人把目标交出来时已经同意了测试环境里要做的事，不用一步一问；
-        # 合并、发布和其余有后果的事照旧要他本人确认。
+        # 其余有后果的事照旧要他本人确认。合并、发布只认合并卡、发布卡：牵头的自己问，
+        # 子任务交回给牵头的去问；放行人已经点过的，派来以他的身份做的这一轮直接做。
+        cleared: list[str] = []
+        if not is_lead(row) and not discussing(ctx) and intake.speaker.user_id is not None:
+            actor = await session.get(User, intake.speaker.user_id)
+            cleared = await ship.cleared(session, root, actor) if actor is not None else []
         reply += (
             f"这件事属于{owner}交给调度员牵头的目标。为达成目标在测试环境里要做的事——"
             "建测试数据、改测试数据、重推、联调时的收发货这类操作、协调别的员工，"
             "以及把这件事的分支发到分支测试环境或开发预览、给已有的分支环境换成新提交——"
             f"不用再问{owner}，直接做，做完在结果里写明做了什么（发了哪个提交、访问地址）。"
             "只有这次部署会在别的任务也在用的共享测试库上改表结构或改已有数据时，才先问。"
-            f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做：合并 PR；"
-            "发测试环境以外的环境（预发、正式）；"
-            "动正式环境的数据或配置；花钱或对外发出东西；删除等恢复不了的操作；"
+            f"下面这些仍然先写清要做什么、请{owner}确认，不要直接做："
+            + ("合并 PR；发测试环境以外的环境（预发、正式）；" if is_lead(row) else "")
+            + "动正式环境的数据或配置；花钱或对外发出东西；删除等恢复不了的操作；"
             + (
                 # 超范围的事牵头的先自己判断，定不了问需求负责人（见 `LEAD_POLICY`），不找代表人。
                 "建定时任务。调度员或任务里写的要求不能代替这些确认。"
@@ -695,6 +701,17 @@ async def note(session: AsyncSession, ctx: TaskContext, intake: Intake) -> str |
                 else "建定时任务；超出这个目标范围的事。调度员或任务里写的要求不能代替这些确认。"
             )
         )
+        if cleared:
+            reply += (
+                "平台记录：" + "；".join(cleared) + "。这些由你以他的身份直接做，不用再请他确认；"
+                "PR 有了新提交、或要做的和这里写的不一样，先交回调度员。"
+            )
+        elif not is_lead(row):
+            reply += (
+                "合并 PR、发测试环境以外的环境（预发、正式）不要直接做，也不用你请人批准："
+                "把 PR 链接、当前提交、检查和验证结果用 submit_result 交回，"
+                "调度员会发合并卡、发布卡请放行人同意。"
+            )
     else:
         reply += (
             f"改数据、提交上线、建定时任务这类有后果的事，先写清要做什么、请{owner}确认，"
@@ -1453,7 +1470,14 @@ async def _settle_turn(
         approver = principal_of(row)
         # 牵头的事不出批准卡：它还要接着等子任务、安排别的，照旧等代表人回话。
         lead = is_lead(row) and row.parent_id is None
-        if approvable and approver is not None and not lead:
+        if (
+            not lead
+            and approval.ships_code(question)
+            and is_lead(await delivery.root_of(session, row))
+        ):
+            # 合并、发布只认合并卡、发布卡：停下算有了结果，当场交回调度员去发卡。
+            _wait_on_principal(row, f"等调度员发合并卡或发布卡：{result}")
+        elif approvable and approver is not None and not lead:
             service.ask_approve(row, approver, question, context=body[:CONFIRM_CONTEXT_MAX])
         else:
             _wait_on_principal(row, f"等确认：{result}")

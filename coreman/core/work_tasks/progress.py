@@ -45,7 +45,7 @@ from coreman.core.db.models import (
 from coreman.core.feishu_cards.compile import count_elements
 from coreman.core.feishu_cards.sanitize import MAX_BYTES, MAX_ELEMENTS
 from coreman.core.work_tasks import delivery
-from coreman.core.work_tasks.service import clip, name_of
+from coreman.core.work_tasks.service import ask_to, click_only, clip, name_of
 
 ASK_PREFIX = "[问题]"
 LINE_MAX = 120
@@ -709,8 +709,32 @@ async def current_card(session: AsyncSession, root: WorkTask) -> OutboxItem | No
     return items.first()
 
 
-async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> None:
-    """`row` 所在的那件事有变化：没有进展卡就发一张，有就更新或挪到最新位置。"""
+async def bring_forward(
+    session: AsyncSession, root: WorkTask, user_ids: list[str], *, base_url: str
+) -> bool:
+    """在等这些人点头（批准、合并、发布，见 service.click_only），他们却只在群里说了同意：
+    打字不算，把进展卡挪到群里最新的位置，按钮就在他刚说的话下面。返回挪了没有。"""
+    asks = await pending_asks(session, root)
+    if not any(click_only(row) and str(ask_to(row)) in user_ids for row in asks):
+        return False
+    card = await current_card(session, root)
+    if card is None or _just_sent(card):
+        return False
+    await refresh(session, root, base_url=base_url, forward=True)
+    return True
+
+
+def _just_sent(card: OutboxItem) -> bool:
+    return (card.sent_at or card.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
+
+
+async def refresh(
+    session: AsyncSession, row: WorkTask, *, base_url: str, forward: bool = False
+) -> None:
+    """`row` 所在的那件事有变化：没有进展卡就发一张，有就更新或挪到最新位置。
+
+    `forward`：内容没变也挪到最新位置（见 bring_forward）。
+    """
     if not base_url:
         return
     root = await _root(session, row)
@@ -804,6 +828,9 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     message_id = (current.payload or {}).get("_feishu_message_id")
     if current.status != "sent" or not message_id:
         return
+    if forward:
+        await post(f"{_key(root)}:post:{items[-1].id}", current)
+        return
     shown = [item for item in items if not (item.payload or {}).get("_progress_stub")][-1]
     before = (shown.payload or {}).get("_progress") or {}
     if (shown.payload or {}).get("card") == rendered.card:
@@ -813,8 +840,8 @@ async def refresh(session: AsyncSession, row: WorkTask, *, base_url: str) -> Non
     fresh = [key for key in rendered.attn if key not in (before.get("attn") or [])]
     changed = rendered.sig != before.get("sig")
     # 刚发的那张卡上已经有在问人的事：接着冒出来的问题原地加上，不再一问一张。
-    recent = (current.sent_at or current.created_at) > datetime.now(UTC) - REPOST_MIN_GAP
-    just_asked = recent and any(key.startswith("ask:") for key in before.get("attn") or [])
+    asking = any(key.startswith("ask:") for key in before.get("attn") or [])
+    just_asked = _just_sent(current) and asking
     if (fresh and not just_asked) or (changed and await _buried(session, root, current)):
         await post(f"{_key(root)}:post:{items[-1].id}", current)
         return
