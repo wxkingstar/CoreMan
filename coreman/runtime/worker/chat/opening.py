@@ -77,6 +77,18 @@ HANDOFF_WRITES: set[asyncio.Task[None]] = set()
 HANDOFF_IN_FLIGHT: dict[tuple[uuid.UUID, str], asyncio.Task[None]] = {}
 
 
+async def lock_bot(session: AsyncSession, bot_id: uuid.UUID) -> Bot | None:
+    """开轮时锁住员工这一行：换机、改绑、认领任务都要等，开的是哪台、绑的是哪个不会中途变。
+
+    不拦外键检查（`key_share`）：子任务交回上级那边先锁任务、再给这位员工排一轮，插入时要查
+    这一行；开轮这边锁着它再改任务，拦住的话两边就互相等。
+    """
+    found: Bot | None = await session.scalar(
+        select(Bot).where(Bot.id == bot_id).with_for_update(key_share=True)
+    )
+    return found
+
+
 def session_viewer_url(ctx: TaskContext, relay: RelayServer, relay_session_id: uuid.UUID) -> str:
     """会话查看链接：运行时一律由节点提供，查看器走管理台对该节点的反向代理。"""
     return (
@@ -528,7 +540,7 @@ class OpenStage(ChatStageBase):
         # 换机事务持有 bot 行锁；等待提交后从当前实例构造请求，避免派发到旧实例。
         # 这把锁一直持有到开流提交，期间这个员工的其它任务都认领不了：要等外面回话的（签发方、
         # 飞书）在拿锁之前问好（见 `_prepare`），这里取用；只有这一会儿配置变了、对不上的才现问。
-        bot = await session.scalar(select(Bot).where(Bot.id == intake.bot.id).with_for_update())
+        bot = await lock_bot(session, intake.bot.id)
         current_relay = (
             await session.get(RelayServer, bot.relay_server_id)
             if bot and bot.relay_server_id

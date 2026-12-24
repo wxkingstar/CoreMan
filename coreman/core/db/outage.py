@@ -1,4 +1,4 @@
-"""数据库短暂不可用（重启、主备切换、网络抖动）时的判别与等待。
+"""数据库短暂不可用（重启、主备切换、网络抖动）时的判别与等待；两个事务互相等（死锁）时的重跑。
 
 设计目标：库连续不可用不超过 `DESIGN_SECONDS`，已经在读流的对话回合照常做完。为此 worker 在
 读流与读流期间的写库处等库恢复，最多 `WAIT_SECONDS`；节点发帧重试、消费者租约、控制租约、
@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from types import TracebackType
 
 import asyncpg
@@ -30,6 +30,9 @@ WAIT_SECONDS = 90.0
 # 不会被看护当成失联收走。
 FAIL_RECORD_SECONDS = 300.0
 ERROR_CODE = "database_unavailable"
+# 两个事务互相等、被数据库挑中退出的那个：另一个已经走完，重跑一遍就行，最多这么多遍。
+DEADLOCK_CODE = "database_deadlock"
+DEADLOCK_TRIES = 3
 # 接口因库不可用回 503 时带的标记头：节点据此知道平台在、只是库暂时不可用（见 runtime_daemon）。
 UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
 UNAVAILABLE_VALUE = "database"
@@ -54,14 +57,21 @@ def unavailable(exc: BaseException) -> bool:
     沿 `orig`（SQLAlchemy 包装的驱动异常）与 `__cause__`（`raise ... from`）往下找。`OSError` 与
     `TimeoutError`（建连被拒、建连或语句超时）只认从驱动里抛出来的，别处的网络错误不算。
     """
+    return any(_connection_error(each) for each in _causes(exc))
+
+
+def deadlocked(exc: BaseException) -> bool:
+    """这个异常是不是「和别的事务互相等，被数据库挑中退出」（40P01）。"""
+    return any(isinstance(each, asyncpg.DeadlockDetectedError) for each in _causes(exc))
+
+
+def _causes(exc: BaseException) -> Iterator[BaseException]:
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if _connection_error(current):
-            return True
+        yield current
         current = getattr(current, "orig", None) or current.__cause__
-    return False
 
 
 def _connection_error(exc: BaseException) -> bool:
@@ -109,3 +119,15 @@ async def retry[T](op: Callable[[], Awaitable[T]], *, what: str, wait: float = W
         if started is not None:
             log.info("db_available_again", what=what, waited=round(time.monotonic() - started, 1))
         return result
+
+
+async def retry_deadlock[T](op: Callable[[], Awaitable[T]], *, what: str) -> T:
+    """跑 `op`；撞上死锁就重跑，一共最多 `DEADLOCK_TRIES` 遍。对 `op` 的要求同 `retry`。"""
+    for left in reversed(range(DEADLOCK_TRIES)):
+        try:
+            return await op()
+        except Exception as exc:
+            if not left or not deadlocked(exc):
+                raise
+            log.warning("db_deadlock_retry", what=what, left=left)
+    raise AssertionError("unreachable")
