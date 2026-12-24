@@ -7,7 +7,8 @@
   这个 PR 当前提交的检查都跑完了，就把结论、没过的 job 和运行链接交回它；等太久没消息也叫它。
 - PR 合并、关掉（pull_request closed）：当场记阶段（与 pr_watch 同一套逻辑，轮询只作兜底），
   叫牵头的 AI 员工；有新提交（synchronize）记下当前提交。
-- 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工。
+- 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工，
+  同一个提交只叫一次。
 - 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意；
   一张卡问几个 PR 的不算，要在卡上点。
 - 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
@@ -1128,10 +1129,13 @@ async def _mergeable(
                 row.delivery = data
             continue
         data.pop("mergeable_check", None)
-        base = str(check.get("base") or "")
-        if state == "dirty" and pr.get("state") == "open" and data.get("conflict_base") != base:
-            data["conflict_base"] = base
-            url = str(data.get("pr_url"))
+        base, url = str(check.get("base") or ""), str(data.get("pr_url"))
+        key, head = merge_review.pr_key(url), str((pr.get("head") or {}).get("sha") or "")
+        # 每个 PR 说过冲突的是哪个提交：默认分支再往前走不重复说；推了新提交还冲突、
+        # 解决过又冲突了，再说一次。
+        told = data.get("conflict_heads") or {}
+        if state == "dirty" and pr.get("state") == "open" and told.get(key) != head:
+            data["conflict_heads"] = {**told, key: head}
             add_event(
                 session,
                 row,
@@ -1146,10 +1150,13 @@ async def _mergeable(
                 row,
                 now,
                 f"PR {url} 现在和默认分支冲突了（默认分支新提交 {base[:7]}）：先派做这个 PR 的员工"
-                "把默认分支合进来、解决冲突并重新验证，再问合并。",
+                "把默认分支合进来、解决冲突并重新验证，再问合并。"
+                "PR 没有新提交之前不再提醒这个冲突。",
             )
             found += 1
             continue
+        if pr.get("mergeable") and key in told:
+            data["conflict_heads"] = {k: v for k, v in told.items() if k != key}
         row.delivery = data
     return found
 

@@ -1286,7 +1286,7 @@ async def test_background_checks_do_not_undo_the_merge(
     assert _stages(case.row)[-2:] == ["merged", "release_approved"]
     assert case.row.delivery["merges"]["o/r"]["sha"] == MERGED
     # 读到的「有冲突」是合并之前的：不照它叫人去解决。
-    assert "conflict_base" not in case.row.delivery
+    assert "conflict_heads" not in case.row.delivery
 
 
 async def _deliver(
