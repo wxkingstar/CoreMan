@@ -388,7 +388,8 @@ DESCRIPTIONS = {
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
         "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
-        "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
+        "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么"
+        "（只写缺什么、要谁补上）。"
         "开发类的 PR 要先过了需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
         "同步主干、改测试）要评审员只评审新增的改动、重出报告再问。"
@@ -2326,7 +2327,10 @@ async def report_stuck(
         said = approval.human_only(args.get("human_only"))
         # 看他自己写的原话：归类加上的「要本人账号或权限」会被当成在别处动手。
         if not choices and approval.stuck_on_ship(reason, said, str(args.get("todo") or "")):
-            raise Invalid(_ship_words(row))
+            raise Invalid(
+                f"{_ship_words(row)}。缺测试环境、评审报告、放行人而发不了卡的，"
+                "只写缺什么、要谁补上，不写要不要合并、发布"
+            )
         only = by_hand.reason(args, said)
     except approval.Invalid as exc:
         raise Invalid(str(exc)) from None
@@ -2963,6 +2967,27 @@ _NOT_WHILE_PAUSED = frozenset(
 )
 
 
+def _in_discussion(made: dict[str, Any]) -> dict[str, Any]:
+    """讨论汇总那一轮发了合并卡、发布卡（或不用发）：wait_for、cancel_task、交付这一轮都用不了，
+    接下来做什么换成这一轮做得到的。"""
+    done, url = made.get("skipped"), made.get("url")
+    if done is None:
+        then = "发好了，回一句请他点一下就做，这一轮就结束，不用 wait_for：他点了平台会交回你"
+    elif done == "already_asked":
+        then = (
+            f"{made['code']} 就是同一张卡，还在等他点，没有重复发：把这个链接给他（{url}），"
+            "请他点一下就做，这一轮就结束，不用 wait_for：他点了平台会交回你"
+        )
+    elif done == "approved":
+        then = str(made["next"]).replace("调用 wait_for 后结束这一轮", "回一句就结束这一轮")
+    else:
+        then = (
+            f"{made['next']}\n这一轮是讨论汇总：只回一句现状，或接着发下一张发布卡；"
+            "派活、交付这些等平台下次交回你再做"
+        )
+    return {**made, "next": then}
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -2978,6 +3003,12 @@ async def invoke(
     turn = await session.get(Task, chat_task_id)
     payload = (turn.payload if turn is not None else None) or {}
     discussion = payload.get("work_mode") == DISCUSSION
+    if discussion and name == "wait_for":
+        return {
+            "error": "refused",
+            "stop": False,
+            "message": "讨论汇总这一轮不用等：回一句就结束，有结果时平台会交回你",
+        }
     if discussion and name not in DISCUSSION_TOOLS:
         return {
             "error": "refused",
@@ -3052,7 +3083,7 @@ async def invoke(
                 )
                 # 群里发起的事：多了一件子任务或一个问题，进展卡跟着变。
                 await progress.refresh(session, row, base_url=base_url)
-                return made
+                return _in_discussion(made) if discussion else made
             if name == "update_task":
                 updated = await update_task(session, row, me, args)
                 if args.get("goal_kind") is not None:

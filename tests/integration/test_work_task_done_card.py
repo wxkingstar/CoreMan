@@ -447,6 +447,49 @@ def test_what_still_has_to_ship_is_refused(text: str):
         by_hand.refuse_shipping([text])
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "在 prod 执行 PR #12 的迁移\n连 prod 库执行 0012.sql；执行好之后平台再发布到 prod",
+        "确认 PR #12 发布到 prod 跑完，把线上版本号发回来",
+        "先建表，建好才能发布到 prod",
+        "PR #12 已合并到 main，发布到 prod 前先执行",
+        "合并 PR #12 之前先在 staging 建好表",
+        "确认发布跑完、拿到发布记录和线上版本号",
+    ],
+)
+async def test_a_step_before_or_after_shipping_can_be_handed_out(db_session, text: str):
+    """平台让先派人执行表结构改动、确认发布跑完：写明先后、请他核对的，不是要他去合并发布。"""
+    lead, _, alice, parent, turn = await _setup(db_session)
+    task = {**DO, "brief": text, "assignee": {"type": "human", "id": str(alice.id)}}
+    child = await _child(
+        db_session, await _use(db_session, parent, lead, turn, "create_task", task)
+    )
+    assert child.assignee_user_id == alice.id
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "先在 prod 建好表，然后发布到 prod",
+        "执行好之后发布到 prod",
+        "确认后发布到 prod",
+        "确认无误发布到 prod 跑完",
+        "确认 PR #12 发布到 prod 完成后合并 PR #13",
+        "上线前把 PR #12 合并到 main",
+        "合并当前 PR #12 到 main",
+        "合并 PR #12 并在上线前检查",
+        "请把代码发布到 prod 今天下班前",
+        "要你本人登录才能发布到 prod",
+        "在运维平台发布到 prod",
+        "平台发布到 prod 之后你把 PR #13 合并",
+    ],
+)
+def test_shipping_hidden_behind_an_order_is_still_refused(text: str):
+    with pytest.raises(approval.Invalid, match="只写他那一步"):
+        by_hand.refuse_shipping([text])
+
+
 async def test_a_title_cannot_mention_everyone(db_session):
     """上级的标题、计划写进卡上那句说明：里面的标签和记号按原样显示，不当真。"""
     lead, _, alice, parent, turn = await _setup(db_session)

@@ -263,7 +263,7 @@ LEAD_POLICY = (
     "release_env（登记了的填下一个环境，版本由平台定；没登记的可以用 release_tag 写版本）"
     "及上一步的报告 report_url，几个仓库的也用 more 合成一张；"
     "之前先只合并、等着一起发正式的仓库也带上，排在最后；"
-    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好；"
+    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好（标题和说明只写这一步）；"
     "他点同意后平台以他的身份发布、跟到跑完，结果照第 6 步处理。"
     "平台说线上已经包含、你或员工查到线上现在跑的版本里其实没有的，带 release_evidence 写明依据"
     "再用发布卡问，不要改用普通问题。"
@@ -1283,10 +1283,14 @@ _SHIP_SAID = re.compile(
 )
 
 
+# 群里的话转过来时，每行前面带着「谁说的：」。
+_SPEAKER = re.compile(r"^[^：:，。；！？\n]{1,40}[：:]\s*", re.M)
+
+
 def _says_ship(said: str) -> bool:
     """像是在说可以合并、可以上线：半句话里带着点头，或整个短句就是「合并」「上线」。"""
     return _SHIP_SAID.search(said) is not None or any(
-        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", said)
+        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", _SPEAKER.sub("", said))
     )
 
 

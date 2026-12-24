@@ -423,7 +423,8 @@ def _more(release: dict[str, Any]) -> str:
             + (
                 "他点同意后发布时一起执行"
                 if release.get("migrate")
-                else f"平台发布时不会执行：先派人在 {release['env']} 执行好，再请他点"
+                else f"平台发布时不会执行：先派人在 {release['env']} 执行好"
+                "（标题和说明只写执行表结构改动这一步），再请他点"
             )
         )
     if broken := release.get("broken"):

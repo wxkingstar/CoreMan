@@ -233,6 +233,15 @@ async def _count(db_session, row) -> int:
         ("OK，合并并上线", True),
         ("可以，合并", True),
         ("都没问题，上线", True),
+        # 群里的话转过来时每行带着谁说的。
+        ("alice：上线", True),
+        ("alice：合并", True),
+        ("Alice Wang: 合并", True),
+        ("alice：上线\nbob：好的", True),
+        ("bob：看过了\nalice：上线", True),
+        ("alice：上线了", False),
+        ("alice：先别合", False),
+        ("alice：合并吗", False),
         ("可以上线了吗？", False),
         ("先别上线吧", False),
         ("不同意合并", False),
@@ -264,7 +273,29 @@ async def test_a_discussion_turn_may_only_send_ship_cards(db_session, monkeypatc
     accept = {**SAID, "acceptance": True, "pr_url": PR, "to_user_id": str(bob.id)}
     assert (await _use(db_session, row, lead, turn, "ask_human", accept))["error"] == "refused"
     ship_it = {**SAID, "to_user_id": str(bob.id), **MERGE_CARD}
-    assert (await _use(db_session, row, lead, turn, "ask_human", ship_it)).get("code")
+    # 发完接下来做什么，只写这一轮做得到的。
+    sent = await _use(db_session, row, lead, turn, "ask_human", ship_it)
+    assert sent.get("code") and "不用 wait_for" in sent["next"]
+    again = await _use(db_session, row, lead, turn, "ask_human", ship_it)
+    assert again["skipped"] == "already_asked" and again["url"] in again["next"]
+    assert "不用 wait_for" in again["next"] and "cancel_task" not in again["next"]
+    waited = await _use(db_session, row, lead, turn, "wait_for", {})
+    assert waited["error"] == "refused" and "propose_plan" not in waited["message"]
+
+
+async def test_a_discussion_turn_is_told_what_it_can_do_when_no_card_is_sent(
+    db_session, monkeypatch
+):
+    """沿用上次的同意、线上已经有了：都不发卡，回话里也不叫它调用这一轮用不了的工具。"""
+    carried = {"skipped": "approved", "code": "Q", "next": "在做。调用 wait_for 后结束这一轮"}
+    assert "wait_for" not in agent_tools._in_discussion(carried)["next"]
+    lead, bob, turn, row, ask = await _live_case(db_session, monkeypatch)
+    _online(monkeypatch, True)
+    turn.payload = {**turn.payload, "work_mode": dispatch.DISCUSSION}
+    await db_session.commit()
+    out = await _use(db_session, row, lead, turn, "ask_human", ask)
+    assert out["skipped"] in ("released", "deployed")
+    assert "等平台下次交回你再做" in out["next"]
 
 
 # ---- 平台误判已经上线 -------------------------------------------------------------------------
@@ -494,6 +525,15 @@ async def test_stuck_choices_cannot_ask_to_ship(db_session):
         ("GitHub 要求 alice 批准 PR #12 才能合并", "只有她是评审人", False),
         ("合并 PR #12 没有权限，要管理员同意开通", "只有管理员能开通", False),
         ("等 alice 给一份退货样例", "样例只有她有", False),
+        # 平台自己叫它写缺什么：顺带说了因此合不了的，不是在问要不要合。
+        ("没有分支测试环境，技术负责人看不到效果，没法同意合并", "环境要她搭", False),
+        ("缺分支测试环境，无法确认能不能合并", "环境要她搭", False),
+        ("没有评审报告，还不能请人确认合并", "报告要她补", False),
+        ("缺评审报告链接，还不能问能否合并", "报告要她补", False),
+        ("没有评审报告，能不能直接合并 PR #12", "要她拍板", True),
+        ("没有评审报告，能不能先同意合并 PR #12", "要她拍板", True),
+        ("没人点头，不能合并 PR #12，请 alice 同意合并", "要她拍板", True),
+        ("没有测试环境，没法确认能不能合并 PR #12，请 alice 拍板", "要她拍板", True),
     ],
 )
 async def test_stuck_without_choices_cannot_ask_to_ship(
@@ -512,7 +552,7 @@ async def test_stuck_without_choices_cannot_ask_to_ship(
     }
     out = await _use(db_session, root, lead, turn, "report_stuck", stuck)
     assert (out.get("error") == "invalid_arguments") is asks, out
-    assert not asks or "pr_url" in out["message"]
+    assert not asks or ("pr_url" in out["message"] and "只写缺什么" in out["message"])
     if not asks:
         # 问在「要他做什么」里的一样。
         out = await _use(
