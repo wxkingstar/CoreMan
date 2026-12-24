@@ -260,6 +260,7 @@ LEAD_POLICY = (
     "- 按批收尾：一直有人接着报问题的，不要等全部做完才交付。一批是开工（或开这一批）时要做的那些："
     "它们都上线、核对过了，后来新报的还没做完，就用 submit_result 交付这一批，"
     "没做完的和新报的写进 next_batch；原来要做的只差一两件卡在等人的，也可以一起带过去。"
+    "整件交付了、在等验收时又报来新问题的，同样带 next_batch 再交付一次。"
     "平台在这个群里接着开下一批任务，仍由你牵头，开着的子任务、问题和 PR 都带过去，"
     "不用取消、也不用等。原来的目标还差一部分没上线（例如接口上了、页面没上），"
     "或刚上线一件、其余的还在正常推进的，不算一批，接着推。\n"
@@ -855,7 +856,7 @@ async def record(
     live: bool = False,
     requester_pid: str = "",
     base_url: str = "",
-    discussion: list[str] | None = None,
+    speakers: list[uuid.UUID | None] | None = None,
     silent: bool = False,
 ) -> tuple[list[str], str | None]:
     """把决定记成任务和事件；返回涉及的任务编号，以及要回在群里的一行（不发言时为 None）。
@@ -864,9 +865,9 @@ async def record(
     的队列，追加的补充也排一轮给原执行员工。每次交接都在群里说一行交给了谁：跟进的任务带编号，
     不跟进的不带编号。
 
-    `discussion`：任务群里代表人锁定、这一批有别人说话时，说过话的人（用户 id）。补充照样交给
-    牵头的调度员，但那一轮是「讨论汇总」：不以谁的身份做事，只汇总、回答、出确认卡给技术负责人
-    （见 `DISCUSSION_NOTE`）。
+    `speakers`：这一批都有谁说了话（认不出的是 None），不给就只有发起的那位。任务群里代表人锁定、
+    其中有负责人之外的人时，补充照样交给牵头的调度员，但那一轮是「讨论汇总」：不以谁的身份做事，
+    只汇总、回答、出确认卡给技术负责人（见 `DISCUSSION_NOTE`）。
 
     `silent`：追加的这一轮不在群里回话（任务群里没人 @ 调度员的话：照样记进任务、交给它
     安排，群里的人看进展卡）。
@@ -1002,23 +1003,38 @@ async def record(
                 line = f"{task_link(target.code, base_url)} 已{state}，补充先记下了，不再推进"
             # 试运行期间记下的任务没有真的交出去，开启后也不续它：那件事从没人做过。
             elif live and assignee is not None and target.status != "shadow":
+                # wakeups、progress、group_manage 经 execute 引用本模块。
+                from coreman.core.work_tasks import group_manage, progress, wakeups
+
                 # 补充也是人工触发：以补充的人的身份接着做，他成为代表人（代表人锁定的不换）。
                 # 需求负责人说的话直接交给牵头的调度员、以他自己的身份做
-                # （他用不了调度员时照旧走讨论）。
+                # （他停用了、用不了调度员时照旧走讨论）。
+                requester = await session.get(User, requester_id) if requester_id else None
                 direct = (
-                    discussion is None
-                    and requester_id is not None
-                    and speaks_directly(target, requester_id)
-                    and await allowed_to_use(session, assignee, requester_id)
+                    requester is not None
+                    and requester.status == "active"
+                    and speaks_directly(target, requester.id)
+                    and await allowed_to_use(session, assignee, requester.id)
                 )
+                heard: list[uuid.UUID | None] = [requester_id]
                 if (
-                    discussion is None
-                    and not direct
+                    speakers
                     and target.principal_pinned
-                    and requester_id != target.principal_user_id
+                    and await group_manage.own_group(session, target, dispatcher)
                 ):
-                    # 代表人锁定（开发类任务群固定技术负责人）、说话的不是他：这一轮只是讨论汇总。
-                    discussion = [str(requester_id)] if requester_id else []
+                    # 任务群里说的都是这件事，这一批每个人的话都算；别的群里只看发起的那位。
+                    heard = speakers
+                discussion: list[str] | None = None
+                if target.principal_pinned and not (
+                    (direct or requester_id == target.principal_user_id)
+                    and all(
+                        uid == target.principal_user_id or speaks_directly(target, uid)
+                        for uid in heard
+                    )
+                ):
+                    # 代表人锁定（开发类任务群固定技术负责人）、说话的不都是负责人：只是讨论汇总。
+                    discussion = list(dict.fromkeys(str(uid) for uid in heard if uid))
+                    direct = False
                 if discussion is None and requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
@@ -1038,9 +1054,6 @@ async def record(
                         if requester_id
                         else []
                     )
-                    # wakeups、progress 经 execute 引用本模块。
-                    from coreman.core.work_tasks import progress, wakeups
-
                     moved = await progress.bring_forward(
                         session,
                         target,
@@ -1064,8 +1077,6 @@ async def record(
                     silent=silent,
                 )
                 if opened:
-                    from coreman.core.work_tasks import group_manage
-
                     await group_manage.sync_name(session, target)
                     line = f"收到，上一批已经交付，接着开了 {task_link(target.code, base_url)}"
                 elif is_lead(target):

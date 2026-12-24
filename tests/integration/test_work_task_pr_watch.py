@@ -8,7 +8,7 @@ import httpx
 import pytest
 
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import pr_watch
+from coreman.core.work_tasks import delivery, pr_watch
 from tests.integration.test_work_task_group_manage import _group
 from tests.integration.test_work_task_patrol import _use
 
@@ -58,5 +58,22 @@ async def test_closed_pr_is_noted_once(db_session, monkeypatch: pytest.MonkeyPat
     closed = _github({"state": "closed", "merged": False}, seen)
     now = utcnow()
     assert await pr_watch.tick(db_session, now, "t0ken", closed) == 1
-    assert row.delivery["pr_closed"] is True
+    assert delivery.closed(row) == {"acme/shop#7"} and not delivery.open_prs(row)
     assert await pr_watch.tick(db_session, now + timedelta(hours=1), "t0ken", closed) == 0
+
+
+async def test_a_recorded_merge_is_not_looked_at_again(db_session, monkeypatch: pytest.MonkeyPatch):
+    """记过合并了，之后另一个 PR 验收过、阶段又回到「已验收」：不再查它，不会重复记一次合并。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    other = PR.replace("/7", "/8")
+    for url in (other, PR):
+        await _use(db_session, row, lead, turn, "record_stage", {"stage": "pr_open", "url": url})
+    delivery.set_merge(row, PR, "c" * 40)
+    delivery.record_system(db_session, row, "merged", url=PR)
+    waived = {"stage": "accepted", "waived": True, "url": other, "note": "只改了文档"}
+    assert (await _use(db_session, row, lead, turn, "record_stage", waived))["ok"]
+    assert row.delivery["stage"] == "accepted" and row.delivery["pr_url"] == PR
+    seen: list[str] = []
+    merged = _github({"state": "closed", "merged": True, "merge_commit_sha": "c" * 40}, seen)
+    assert await pr_watch.tick(db_session, utcnow(), "t0ken", merged) == 0
+    assert seen == [] and row.delivery["stage"] == "accepted"

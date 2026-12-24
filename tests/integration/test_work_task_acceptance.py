@@ -113,7 +113,7 @@ async def dev(db_session, monkeypatch: pytest.MonkeyPatch) -> Dev:
 
     async def read(url: str, *, http: Any = None) -> merge_review.PullRequest:
         pull = case.at(url)
-        state = "closed" if pull["merged"] else "open"
+        state = "closed" if pull["merged"] or pull.get("closed") else "open"
         return merge_review.PullRequest("t", pull["head"], state, pull["merged"], base="main")
 
     monkeypatch.setattr(merge_review, "read", read)
@@ -393,7 +393,7 @@ async def test_a_late_click_does_not_move_a_released_task_back(dev: Dev):
     dev.pull["merged"] = True
     await dev.db.commit()
     after = await dev.ask(question="已经上线了，请看一眼")
-    assert after.ask["acceptance"] == {"heads": {}}
+    assert after.ask["acceptance"] == {"heads": {KEY: ""}}
     for question in (late, after):
         await dev.click(question, dev.alice)
     assert len(dev.accepted()) == 2 and delivery.released(dev.row)

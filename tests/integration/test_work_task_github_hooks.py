@@ -297,7 +297,7 @@ async def test_lead_wake_waits_for_the_running_turn(db_session, monkeypatch: pyt
     )
     # 这件事还有一轮在排队：先不叫，记着。
     assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 0
-    assert row.delivery["pr_closed"] is True and row.delivery["github_wake"]
+    assert delivery.closed(row) == {"acme/shop#7"} and row.delivery["github_wake"]
     await _finish_runs(db_session, row)
     assert await github_hooks.tick(db_session, utcnow(), github_hooks.Config()) == 1
     assert "github_wake" not in row.delivery

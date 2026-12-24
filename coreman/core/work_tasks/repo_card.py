@@ -158,6 +158,9 @@ async def _merges(
             raise one
     refuse(names, [str(one) if isinstance(one, ValueError) else "" for one in got])
     on_card = [(one, found) for one, found in zip(got, gates, strict=True) if isinstance(one, dict)]
+    into = {(ship.repo_of(card), card.get("into")) for card, _ in on_card}
+    if len(into) > len({repo for repo, _ in into}):
+        raise ValueError("同一个仓库的几个 PR 合进的不是同一个分支，分开问：合进主干的才能接着发布")
     return RepoCard(
         "merge",
         [card for card, _ in on_card],
@@ -198,8 +201,11 @@ async def check_acceptance(
 ) -> None:
     """问合并前卡上每个 PR 都要过了需求方验收；验收之后没有要人再看的变化的，先记到现在的提交上。
 
-    一个 PR 请了几个人验的，都答了才问：一个人通过不算别人也通过。没请人验它的卡不管它。"""
+    一个 PR 请了几个人验的，都答了、说有问题的都复验过才问：一个人通过不算别人也通过。没请人验它的
+    卡不管它。"""
     reasons = []
+    # 问的就是需求负责人：他说过、别人说过的问题都由他定。
+    decides = str(person.id) in gate.requirement_owners(top)
     for merge in card.cards:
         if merge.get("merged"):
             reasons.append("")
@@ -211,6 +217,10 @@ async def check_acceptance(
                 f"还有验收卡没答：{rest}。都通过了再问合并；不用他看了的，先用 cancel_task 取消那张"
             )
             continue
+        if not light and not decides:
+            if wrong := await delivery.disputed(session, top, str(merge["pr_url"])):
+                reasons.append(wrong)
+                continue
         changed = "" if light else await delivery.carry_acceptance(session, top, merge)
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
         reasons.append(gap + (f"（{changed}）" if gap and changed else ""))
@@ -227,9 +237,11 @@ async def _releases(
     if len({ship.repo_of(ask) for ask in asks}) < len(asks):
         raise ValueError("同一个仓库在一张发布卡上只能放一次")
     gates = await _gates(session, [str(ask["repo_url"]) for ask in asks])
+    opened = await live_check.still_open(session, top)
     reasons = []
     for ask, found in zip(asks, gates, strict=True):
         try:
+            await live_check.note_before(session, top, ask, found)
             ship.attach_step(ask, found, top)
         except ValueError as exc:
             reasons.append(str(exc))
@@ -242,7 +254,7 @@ async def _releases(
     lines: list[str] = []
     live = False
     if top is not None and seen:
-        lines, live = await live_check.note_online(session, top, seen)
+        lines, live = await live_check.note_online(session, top, seen, opened)
     if len(asks) > 1:
         lines = [f"{ask['repo']}：{line}" for (ask, _), line in zip(seen, lines, strict=True)]
     if len(seen) == len(asks):

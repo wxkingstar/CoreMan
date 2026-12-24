@@ -761,6 +761,18 @@ describe('WorkTasksView', () => {
     wrapper.unmount()
   })
 
+  // 按批交付、下一批已经接着开了：要接着做的去下一批，这一批不再重开。
+  it.each([[null, true], ['T-12', false]])('offers to reopen a finished task only while no next batch took over (%s)', async (next, offered) => {
+    const base = await vi.mocked(workTasks.get).getMockImplementation()!('T-7')
+    vi.mocked(workTasks.get).mockResolvedValueOnce({ ...base, status: 'done', continued_in: next })
+    const router = makeRouter()
+    await router.push('/work-tasks/T-7')
+    const wrapper = mount(WorkTaskDetailView, { global: { plugins: [ElementPlus, i18n, router] }, attachTo: document.body })
+    await flushPromises()
+    expect(wrapper.find('[data-test="reopen"]').exists()).toBe(offered)
+    wrapper.unmount()
+  })
+
   it('closes the note box when the page moves on to another task, so the note cannot land on the wrong one', async () => {
     const router = makeRouter()
     await router.push('/work-tasks/T-7')

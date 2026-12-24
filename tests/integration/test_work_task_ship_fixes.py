@@ -330,6 +330,7 @@ async def test_another_fix_merged_while_releasing_is_still_to_go(
     case.github.finish(42)
     await case.tick(20)
     web._merge(web.more[8])
+    web.older.add(SHA_7)
     delivery.set_merge(case.row, WEB_8, SHA_8)
     await db_session.commit()
     web.finish(42, sha=SHA_7, tag="v7")

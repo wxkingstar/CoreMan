@@ -149,8 +149,7 @@ async def apply(session: AsyncSession, row: WorkTask, pr: dict[str, Any]) -> boo
         await group_manage.sync_name(session, row)
         return True
     if pr.get("state") == "closed":
-        data["pr_closed"] = True
-        row.delivery = data
+        delivery.set_closed(row, data["pr_url"], True)
         add_event(
             session,
             row,

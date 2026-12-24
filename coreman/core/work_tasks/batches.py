@@ -6,7 +6,8 @@ next_batch），平台把这一批直接记成完成，在同一个群里另起�
 
 - 群、负责人、代表人、关注的人、背景与要求都沿用，标题写明是第几批；
 - 开着的子任务和问题、没合并的 PR（连同验收记录）、附件、排在后面的回合一起搬过去：员工不用停下，
-  人手上的卡照样能点；
+  人手上的卡照样能点（没点的发布卡、PR 都合并了的合并卡已经上线，有 PR 关掉了的合并卡点了也合并
+  不了：这几种随上一批作废）；
 - 前面各批里答过的、点过同意的接着算数（见 `delivery.batches`）。
 
 已经交付的事，群里又有人报问题、调度员补充给它的，也照这样接着开一批（见 `dispatch.record`）。
@@ -24,19 +25,32 @@ from coreman.core.chat.dispatch import work_session_key
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
     Bot,
+    InteractionState,
     Task,
     WorkTask,
     WorkTaskAttachment,
+    WorkTaskEvent,
     WorkTaskFeishuGrant,
+    WorkTaskMessage,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import delivery, execute, feishu_access, flow, group_manage, progress
+from coreman.core.work_tasks import (
+    delivery,
+    execute,
+    feishu_access,
+    flow,
+    group_manage,
+    merge_review,
+    progress,
+)
 from coreman.core.work_tasks.service import (
     SUMMARY_MAX,
     TITLE_MAX,
     WorkTaskError,
     add_event,
     clip,
+    now,
+    pin_tech_owner,
     plain_line,
 )
 from coreman.core.work_tasks.view import subtree
@@ -70,6 +84,39 @@ async def shipping(session: AsyncSession, root: WorkTask) -> list[str]:
     return [row.code for row in rows if progress.shipping(row)]
 
 
+async def unsettled(session: AsyncSession, root: WorkTask, submitted: dict[str, Any]) -> str:
+    """按批交付（`submitted` 是交上来的内容）之后、这一轮结束之前又有合并、发布的，这一批先不算完：
+    写明是什么，没有是空。"""
+    if doing := await shipping(session, root):
+        return f"平台正在合并或发布（{'、'.join(doing)}），等它有结果再交付这一批"
+    if late := delivery.merged_prs(root) - set(submitted["merged"]):
+        return f"交付之后又合并了 {'、'.join(sorted(late))}，上线了再交付这一批"
+    return ""
+
+
+async def lock_under(session: AsyncSession, code: str, chat_task_id: int) -> None:
+    """这一轮按批交付了的，先锁住牵头那件下面的任务（换批要把它们搬走），再锁牵头的：和点验收卡、
+    子任务收尾一样由下往上锁，同时发生时不会互相等。"""
+    lead = await session.scalar(
+        select(WorkTaskEvent.work_task_id)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            WorkTask.code == code,
+            WorkTaskEvent.kind == "submitted",
+            WorkTaskEvent.chat_task_id == chat_task_id,
+            WorkTaskEvent.agent_detail.has_key("next_batch"),
+        )
+        .limit(1)
+    )
+    if lead is not None:
+        await session.execute(
+            select(WorkTask.id)
+            .where(WorkTask.root_id == lead, WorkTask.id != lead)
+            .order_by(WorkTask.id.desc())
+            .with_for_update()
+        )
+
+
 async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask:
     """`old` 刚交付（或早就交付了、又有人报问题）：另起下一批，把没做完的搬过去。`text` 是这一批要
     做的，第一行显示在卡上。第一轮由调用方排：`start`，或把群里的话交给它。"""
@@ -83,6 +130,8 @@ async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask
         goal_kind="development",
         related_codes=[old.code],
         delivery={**delivery.unmerged(old), "earlier": earlier},
+        # 已经过了的不带：催过的不再催一遍。
+        due_at=old.due_at if old.due_at and old.due_at > now() else None,
         **{
             field: getattr(old, field)
             for field in (
@@ -104,6 +153,8 @@ async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask
             )
         },
     )
+    # 上一批改成操作类交付的，代表人已经不固定：这一批又是开发类，重新固定为技术负责人。
+    pin_tech_owner(new)
     session.add(new)
     await session.flush()
     new.root_id = new.id
@@ -114,6 +165,16 @@ async def open_next(session: AsyncSession, old: WorkTask, text: str) -> WorkTask
         insert(WorkTaskWatcher).from_select(
             ["work_task_id", "user_id"], watching.where(WorkTaskWatcher.work_task_id == old.id)
         )
+    )
+    # 群接着用：上一批发的解散群确认卡没点的作废。
+    await session.execute(
+        update(InteractionState)
+        .where(
+            InteractionState.kind == group_manage.DISSOLVE_KIND,
+            InteractionState.scope_key.startswith(f"{old.id}:"),
+            InteractionState.status == "open",
+        )
+        .values(status="expired")
     )
     data = {**(old.delivery or {}), "next": new.code}
     if wake := data.pop("github_wake", None):
@@ -159,26 +220,37 @@ def _section(old: WorkTask, number: int, text: str, moved: list[WorkTask], new: 
     return "\n".join(lines)
 
 
+def _over(old: WorkTask, ask: dict[str, Any]) -> bool:
+    """发布卡、PR 都已经合并了的合并卡：跟着上一批上线了；有 PR 关掉了的合并卡：点了也合并不了。"""
+    cards = merge_review.each(ask["merge"]) if ask.get("merge") else []
+    left = {merge_review.pr_key(str(card["pr_url"])) for card in cards} - delivery.merged_prs(old)
+    return bool(ask.get("release") or (cards and not left) or left & delivery.closed(old))
+
+
 async def _move(session: AsyncSession, old: WorkTask, new: WorkTask) -> list[WorkTask]:
-    """开着的子任务（连同它们下面的）、附件和排在后面的回合搬到新的一批，返回直接的那几件。"""
-    children = list(
-        await session.scalars(
-            select(WorkTask)
-            .where(WorkTask.parent_id == old.id, WorkTask.status.in_(WORK_TASK_OPEN))
-            .order_by(WorkTask.id)
-        )
+    """开着的子任务（连同它们下面的）、附件、依据的群消息和排在后面的回合搬到新的一批，返回直接的
+    那几件。没搬的随上一批完成一并取消（见 cascade）。"""
+    rows = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == old.id, WorkTask.status.in_(WORK_TASK_OPEN))
+        .order_by(WorkTask.id)
     )
-    ids = []
+    children = [row for row in rows if not _over(old, row.ask or {})]
+    merged, ids = delivery.merged_prs(old), []
     for child in children:
         for row in await subtree(session, child):
             row.root_id = new.id
             ids.append(row.id)
         child.parent_id = new.id
-    await session.execute(
-        update(WorkTaskAttachment)
-        .where(WorkTaskAttachment.work_task_id == old.id)
-        .values(work_task_id=new.id)
-    )
+        if heads := ((child.ask or {}).get("acceptance") or {}).get("heads"):
+            # 验收卡上已经合并了的是上一批的：他点通过，不算这一批验过、合并过它。
+            seen = {key: "" if key in merged else head for key, head in heads.items()}
+            child.ask = {**(child.ask or {}), "acceptance": {"heads": seen}}
+    # 群消息：之后撤回、改过的，平台照样回头查到、告诉新的一批（见 sources）。
+    for held in (WorkTaskAttachment, WorkTaskMessage):
+        await session.execute(
+            update(held).where(held.work_task_id == old.id).values(work_task_id=new.id)
+        )
     turns = await session.scalars(
         select(Task).where(
             Task.bot_id == old.assignee_bot_id,

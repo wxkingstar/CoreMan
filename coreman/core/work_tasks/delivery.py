@@ -19,15 +19,25 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import ColumnElement, or_, select
+from sqlalchemy import ColumnElement, and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from coreman.core.db.models import WORK_TASK_OPEN, Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import gate, merge_review
-from coreman.core.work_tasks.service import WorkTaskError, add_event, clip, name_of, now
+from coreman.core.work_tasks.service import (
+    ACCEPTED,
+    OTHER,
+    WorkTaskError,
+    add_event,
+    clip,
+    name_of,
+    now,
+)
 
 STAGES = {
     "developing": "开发",
@@ -92,23 +102,49 @@ async def approver(session: AsyncSession, root: WorkTask, raw: Any) -> User | No
     return user if user is not None and user.status == "active" else None
 
 
-async def _answered_cards(
-    session: AsyncSession, root: WorkTask, user_id: uuid.UUID
-) -> list[dict[str, str] | None]:
-    """他答过的验收卡各请他验了哪几个 PR，最近的在前；None 是那张卡没分是哪个 PR。"""
-    asked = await session.scalars(
-        select(WorkTaskEvent.agent_detail["acceptance"])
-        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+@dataclass(frozen=True)
+class Checked:
+    """答过的一张验收卡：问的谁、请他验哪几个 PR 的哪个提交（None = 没分是哪个），他怎么答的。"""
+
+    code: str
+    user_id: uuid.UUID | None
+    heads: dict[str, str] | None
+    # 在卡上选的和写的；选的是空的 = 没点卡，员工照他在群里说的收掉的。
+    chosen: str
+    text: str
+    at: datetime
+
+
+async def _checked(session: AsyncSession, root: WorkTask) -> list[Checked]:
+    """这件事里答过的验收卡，最近答的在前。"""
+    answer = aliased(WorkTaskEvent)
+    rows = await session.execute(
+        select(WorkTask, WorkTaskEvent, answer)
+        .join(WorkTaskEvent, WorkTaskEvent.work_task_id == WorkTask.id)
+        .outerjoin(answer, and_(answer.work_task_id == WorkTask.id, answer.kind == "answer"))
         .where(
             under(root),
-            WorkTask.assignee_user_id == user_id,
             WorkTask.status == "done",
             WorkTaskEvent.kind == "asked",
             WorkTaskEvent.agent_detail.has_key("acceptance"),
         )
-        .order_by(WorkTaskEvent.id.desc())
+        .order_by(func.coalesce(answer.id, WorkTaskEvent.id).desc())
     )
-    return [card.get("heads") for card in asked]
+    found = []
+    for row, asked, said in rows:
+        card, detail = asked.agent_detail["acceptance"], (said.agent_detail if said else {})
+        found.append(
+            Checked(
+                row.code,
+                row.assignee_user_id,
+                # 以前发卡只记了是验收卡（True）。
+                card.get("heads") or None if isinstance(card, dict) else None,
+                str(detail.get("chosen") or ""),
+                str(detail.get("text") or ""),
+                (said or asked).created_at,
+            )
+        )
+    return found
 
 
 def _owner(root: WorkTask, role: str) -> str:
@@ -124,9 +160,16 @@ def accepted(root: WorkTask) -> bool:
     return any(h.get("stage") == "accepted" for h in (root.delivery or {}).get("history") or [])
 
 
+def _first_pr(root: WorkTask) -> str:
+    """这件事记的第一个 PR（记号），没记过是空。"""
+    history = (root.delivery or {}).get("history") or []
+    opened = [str(h.get("url") or "") for h in history if h.get("stage") == "pr_open"]
+    return next((key for url in opened if (key := merge_review.pr_key(url))), "")
+
+
 def _passes(root: WorkTask, pr_url: str) -> list[tuple[dict[str, Any], str]]:
     """管到这个 PR 的需求方验收（或免验收）和验收时它的提交（空 = 当时没读到），最近的在前。"""
-    key, opened = merge_review.pr_key(pr_url), ""
+    key, opened, first = merge_review.pr_key(pr_url), "", _first_pr(root)
     found: list[tuple[dict[str, Any], str]] = []
     for entry in (root.delivery or {}).get("history") or []:
         if entry.get("stage") == "pr_open":
@@ -135,9 +178,10 @@ def _passes(root: WorkTask, pr_url: str) -> list[tuple[dict[str, Any], str]]:
             continue
         heads = entry.get("heads")
         if heads is None:
-            # 以前的记录只写了当时在跟的那一个 PR 的提交。
+            # 验的时候一个 PR 都没记过（heads 写的是 null），算在之后记的第一个上。以前的记录没有
+            # heads，只写了当时在跟的那一个 PR 的提交。
             head = str(entry.get("head") or "")
-            heads = {(opened if head else "") or key: head}
+            heads = {(first if "heads" in entry else opened if head else "") or key: head}
         if key in heads:
             found.insert(0, (entry, str(heads[key] or "")))
     return found
@@ -161,14 +205,13 @@ WAIVE = (
 
 
 def _missing(root: WorkTask, pr_url: str, head: str) -> str:
-    """问这个 PR 的合并前还差什么验收，写给员工看；空 = 验收过了，或读不到提交（不拦）。"""
+    """问这个 PR 的合并前还差什么验收，写给员工看；空 = 验收过了。读不到现在的提交时，只看有没有
+    验收过这个 PR。"""
     if not accepted(root):
         return (
             "问合并前要先请需求负责人在分支环境验收：用 ask_human 带 acceptance=true 问他"
             "（context 写分支环境链接、要看的功能和用例），他点通过后平台自动记好，再问合并"
         )
-    if not head:
-        return ""
     found = _covered(root, pr_url, head)
     if found is None:
         return (
@@ -176,11 +219,40 @@ def _missing(root: WorkTask, pr_url: str, head: str) -> str:
             "请报这个问题的人或需求负责人在分支环境验收这一部分（写明多了什么、看哪几条），"
             "通过后再问合并；" + WAIVE
         )
-    if _same_commit(found[1], head):
+    if not head or _same_commit(found[1], head):
         return ""
     return (
         f"需求方验收的是提交 {found[1][:7]}，PR 现在是 {head[:7]}：再发一张验收卡请他按当前提交复验"
         "（写明这次变了什么、只需复看哪几条，不用先问技术负责人能不能沿用）；" + WAIVE
+    )
+
+
+async def disputed(session: AsyncSession, root: WorkTask, pr_url: str) -> str:
+    """有人在验收卡上说这个 PR 有问题，之后他没有复验通过，负责人也没有通过：写明是谁、怎么办，没有
+    是空。每个人只看他最近答的那张；别人通过了不算他也通过。"""
+    key, first = merge_review.pr_key(pr_url), _first_pr(root)
+    settle = {*gate.requirement_owners(root), _owner(root, "tech")}
+    passes = [entry for entry, _ in _passes(root, pr_url)]
+    seen: set[uuid.UUID | None] = set()
+    wrong = []
+    for card in await _checked(session, root):
+        if card.user_id in seen or key not in (card.heads or {first or key: ""}):
+            continue
+        seen.add(card.user_id)
+        if card.chosen != OTHER or any(
+            datetime.fromisoformat(entry.get("passed_at") or entry["at"]) > card.at
+            and (entry.get("waived") or entry.get("approver_id") in {*settle, str(card.user_id)})
+            for entry in passes
+        ):
+            continue
+        who = name_of(await session.get(User, card.user_id))
+        wrong.append(f"{who}在 {card.code} 里写的「{clip(card.text, NOTE_MAX)}」")
+    return (
+        f"验收时说有问题、还没有复验通过的：{'；'.join(wrong)}。改好了再发一张验收卡请他复验；"
+        "说的不是这个 PR 的，用 record_stage 记 accepted：url 写它、approver_id 填他、note 附原话；"
+        "不归这次改的（另开 PR 做），记免验收：waived=true，note 写明他说了什么、怎么安排"
+        if wrong
+        else ""
     )
 
 
@@ -242,6 +314,8 @@ async def _carry(
     entry: dict[str, Any] = {
         **{key: last[key] for key in ("approver_id", "approver", "waived") if key in last},
         **_accepted_at(pr_url, head),
+        # 他点通过的时间：看得出是在别人说有问题之前还是之后。
+        "passed_at": last.get("passed_at") or last.get("at"),
         "note": f"沿用提交 {before[:7]} 的验收，之后{since}",
     }
     # 平台自己合并、发布时也在改这一列：锁住重读再写。阶段不往回改。
@@ -269,16 +343,18 @@ def _accepted_at(pr_url: str, head: str) -> dict[str, Any]:
 
 
 def bound(seen: dict[str, str]) -> dict[str, Any]:
-    """验收绑定在哪些 PR 的哪个提交上（PR 链接 → 提交）；读不到提交的不绑定。"""
-    heads = {merge_review.pr_key(url): head for url, head in seen.items() if head}
-    return {"head": next(iter(heads.values())), "heads": heads} if heads else {}
+    """验收绑定在哪些 PR 的哪个提交上（PR 链接 → 提交，空的是读不到）。"""
+    heads = {merge_review.pr_key(url): head for url, head in seen.items()}
+    head = next((head for head in heads.values() if head), "")
+    return {"heads": heads, **({"head": head} if head else {})}
 
 
 async def _known(session: AsyncSession, root: WorkTask) -> dict[str, str]:
-    """这件事的 PR（记号 → 链接）：记过的，加上产出里交上来的。"""
+    """这件事的 PR（记号 → 链接）：记过的、请人验过的，加上产出里交上来的。"""
     data = root.delivery or {}
     urls = [data.get("pr_url")]
     urls += [h.get("url") for h in data.get("history") or [] if h.get("stage") == "pr_open"]
+    urls += [entry["url"] for entry in unmerged_prs(root).values()]
     for artifacts in await session.scalars(
         select(WorkTask.artifacts).where(or_(WorkTask.id == root.id, WorkTask.root_id == root.id))
     ):
@@ -304,8 +380,9 @@ def _short(keys: Iterable[str]) -> str:
 async def to_accept(
     session: AsyncSession, root: WorkTask, urls: list[str]
 ) -> dict[str, str] | None:
-    """请他验收的是哪几个 PR（`urls`）、各自现在的提交：没写的，只有一个开着时就是它。这件事一个
-    PR 都没记过返回 None，那时的验收不分是哪个 PR。写得不对的抛 ValueError，原因写给员工看。"""
+    """请他验收的是哪几个 PR（`urls`）、各自现在的提交：没写的，只有一个开着时就是它。已经合并、关掉
+    了的只是请他看一眼，提交是空的（读不到的也是，见 `_still`）。这件事一个 PR 都没记过返回 None，
+    那时的验收不分是哪个 PR。写得不对的抛 ValueError，原因写给员工看。"""
     known = await _known(session, root)
     if strange := [url for url in urls if merge_review.pr_key(url) not in known]:
         raise ValueError(
@@ -316,22 +393,31 @@ async def to_accept(
         return None
     seen = await _heads(known)
     if urls:
-        # 已经合并的只是请他看一眼，不用绑定。
-        return {key: seen[key] for url in urls if (key := merge_review.pr_key(url)) in seen}
+        return {(key := merge_review.pr_key(url)): seen.get(key, "") for url in urls}
     if len(seen) > 1:
         raise ValueError(
             f"这件事开着 {len(seen)} 个 PR（{'、'.join(known[key] for key in seen)}），"
             "写明验收的是哪几个：验收卡写在 prs 里（只放他要看的，别人报的另发一张），"
             "记阶段写在 url 里（一次一个）。验收按 PR 分开算，没验完的只挡自己"
         )
-    return seen
+    return seen or dict.fromkeys(known, "")
+
+
+async def _still(
+    session: AsyncSession, root: WorkTask, heads: dict[str, str] | None
+) -> dict[str, str] | None:
+    """验收算在哪些 PR 的哪个提交上：发卡时没读到提交的，他看的就是现在这一版，再读一次；已经合并、
+    关掉了的不算。"""
+    if heads is None or all(heads.values()):
+        return heads
+    known = await _known(session, root)
+    unread = {key: known[key] for key, head in heads.items() if not head and key in known}
+    return {**{key: head for key, head in heads.items() if head}, **await _heads(unread)}
 
 
 def _seen(data: dict[str, Any], heads: dict[str, str] | None) -> dict[str, Any]:
-    """写进验收记录：看的是哪些 PR 的哪个提交，`head` 是在跟的那个 PR 的。"""
-    if heads is None:
-        return {}
-    head = heads.get(merge_review.pr_key(str(data.get("pr_url") or "")))
+    """写进验收记录：看的是哪些 PR 的哪个提交（None = 还没记过 PR），`head` 是在跟的那个 PR 的。"""
+    head = (heads or {}).get(merge_review.pr_key(str(data.get("pr_url") or "")))
     return {"heads": heads, **({"head": head} if head else {})}
 
 
@@ -357,7 +443,7 @@ async def unanswered(
             if row.id != besides
             and (
                 wanted is None
-                or (asked := (row.ask or {})["acceptance"].get("heads")) is None
+                or not (asked := (row.ask or {})["acceptance"].get("heads"))
                 or wanted & set(asked)
             )
         ]
@@ -370,9 +456,12 @@ async def accept(
     """验收卡上点了「验收通过」：平台记需求方验收，算在发卡时各个 PR 的那个提交上（他看的就是
     那一版）。返回交回调度员的说明。"""
     root = await root_of(session, question)
+    # 空的是以前的写法：发卡时一个 PR 都没记过。
+    heads = await _still(session, root, asked.get("heads") or None)
     # 平台自己合并、发布时也在改这一列：锁住重读再写。
     await session.refresh(root, attribute_names=["delivery"], with_for_update=True)
-    data, heads = root.delivery or {}, asked.get("heads")
+    data = root.delivery or {}
+    stage = str(data.get("stage") or ORDER[0])
     merged = {
         merge_review.pr_key(str(h.get("url") or ""))
         for h in data.get("history") or []
@@ -380,9 +469,9 @@ async def accept(
     }
     record_approval(session, root, "accepted", user, _seen(data, heads), how="在验收卡上点了通过")
     said = "平台已经记好需求方验收（accepted），不用再 record_stage"
-    if data.get("stage") in AFTER_MERGE and set(heads or {}) <= merged:
+    if heads == {} or (stage in AFTER_MERGE and set(heads or {}) <= merged):
         # 合并之后才请他看的，或者他点晚了：阶段不往回改。
-        root.delivery = {**(root.delivery or {}), "stage": data["stage"]}
+        root.delivery = {**(root.delivery or {}), "stage": stage}
         return said
     if heads:
         said += f"（验的是 {_short(heads)}）"
@@ -399,13 +488,33 @@ def _url(value: Any) -> str:
     return url[:URL_MAX]
 
 
+def _doubt(cards: list[Checked], heads: dict[str, str] | None) -> str:
+    """要记他验收通过，但他最近在验收卡上答的对不上（没点通过，或看的是别的提交）：写明差在哪。"""
+    for key, head in (heads or {"": ""}).items():
+        card = next((one for one in cards if one.heads is None or key in one.heads), None)
+        if card is None or not card.chosen:
+            continue
+        before = (card.heads or {}).get(key) or ""
+        if card.chosen != ACCEPTED["key"]:
+            said = f"没有点通过（{clip(card.text, NOTE_MAX) or '选的是该问别人'}）"
+        elif before and head and not _same_commit(before, head):
+            said = f"验的是提交 {before[:7]}，PR 现在是 {head[:7]}"
+        else:
+            continue
+        return (
+            f"他在 {card.code} 里{said}：之后他说过现在这一版可以的，note 附他的原话再记；"
+            "没有说过的，再发一张验收卡请他看现在这一版"
+        )
+    return ""
+
+
 async def _accepting(
     session: AsyncSession, root: WorkTask, args: dict[str, Any], url: str, note: str
 ) -> dict[str, Any]:
     """员工手工记的验收：谁验的（或者免验收），算在哪几个 PR 现在的提交上。
 
     哪几个：url 写的那个 PR；没写的，按他最近答的那张验收卡；都没有的，只有一个开着时就是它。"""
-    cards: list[dict[str, str] | None] = []
+    cards: list[Checked] = []
     named = True
     if not args.get("approver_id") and args.get("waived") is True:
         # 合并之前的事员工能自己拍板：纯技术改动、需求负责人没有东西可看的，自己定免验收。
@@ -422,7 +531,7 @@ async def _accepting(
                 "纯技术改动没有东西可看的，"
                 "可以不填 approver_id、带 waived=true 和 note 自己定免验收",
             )
-        cards = await _answered_cards(session, root, who.id)
+        cards = [card for card in await _checked(session, root) if card.user_id == who.id]
         need = gate.requirement_owners(root)
         named = not need or str(who.id) in (*need, _owner(root, "tech"))
         if not named and not cards:
@@ -433,18 +542,21 @@ async def _accepting(
             )
         by = {"approver_id": str(who.id), "approver": name_of(who)}
     urls = [url] if merge_review.pr_key(url) else []
-    if not urls and cards and cards[0]:
+    if not urls and cards and cards[0].heads:
         known = await _known(session, root)
-        urls = [known[key] for key in cards[0] if key in known]
+        urls = [known[key] for key in cards[0].heads if key in known]
     try:
-        heads = await to_accept(session, root, urls)
+        heads = await _still(session, root, await to_accept(session, root, urls))
     except ValueError as exc:
         raise WorkTaskError(422, str(exc)) from None
     # 不是负责人的，只算验收卡请他验过的那几个。
+    asked = [card.heads for card in cards]
     if not named and (
-        unseen := [key for key in heads or {} if not any(c is None or key in c for c in cards)]
+        unseen := [key for key in heads or {} if not any(c is None or key in c for c in asked)]
     ):
         raise WorkTaskError(422, f"没有用验收卡请他验过 {_short(unseen)}：先发一张给他")
+    if not note and (doubt := _doubt(cards, heads)):
+        raise WorkTaskError(422, doubt)
     return {**by, **_seen(root.delivery or {}, heads)}
 
 
@@ -467,10 +579,9 @@ async def record(
     if stage == "pr_open":
         if not url:
             raise WorkTaskError(422, "已开 PR 要给 url（PR 链接）")
-        if not merge_review.same_pr(str(data.get("pr_url") or ""), url):
-            # 换了一个 PR 跟：上一个关掉了不等于这个也关掉了。
-            data.pop("pr_closed", None)
-        data["pr_url"] = url
+        # 又记一遍的是重新打开了；别的 PR 关没关照旧。
+        set_closed(root, url, False)
+        data = {**(root.delivery or {}), "pr_url": url}
     if stage == "accepted":
         entry.update(await _accepting(session, root, args, url, note))
         if entry.get("approver_id"):
@@ -536,8 +647,16 @@ async def record(
             )
         entry["approver_id"], entry["approver"] = str(who.id), name_of(who)
         data[f"{stage}_by"] = str(who.id)
-    if stage == "merged" and "merge_approved" not in done:
-        raise WorkTaskError(422, "合并前要先有人批准合并（merge_approved）")
+    if stage == "merged":
+        if "merge_approved" not in done:
+            raise WorkTaskError(422, "合并前要先有人批准合并（merge_approved）")
+        if not merge_review.pr_key(url) and (opened := open_prs(root)):
+            # 记不清是哪个的话，后面就看不出哪个还没合并、哪个仓库还没上线。
+            if len(opened) > 1:
+                raise WorkTaskError(
+                    422, f"开着 {len(opened)} 个 PR（{_short(opened)}）：url 写明合并的是哪个"
+                )
+            url = str(next(iter(opened.values()))["url"])
     if stage == "released":
         if "release_approved" not in done:
             raise WorkTaskError(422, "发布前要先有人批准发布（release_approved）")
@@ -645,21 +764,29 @@ def add_merge(merges: dict[str, Any], pr_url: str, sha: str, at: str = "") -> di
 
 
 def set_merge(root: WorkTask, pr_url: str, sha: str, at: str = "") -> None:
-    """记下这个 PR 合并的提交（见 `add_merge`）。"""
-    if not sha:
-        return
+    """记下这个 PR 合并的提交（见 `add_merge`）。读不到提交也记：不能当作仓库还停在上一次合并。"""
     data = dict(root.delivery or {})
-    data["merges"] = add_merge(data.get("merges") or {}, pr_url, sha, at)
-    if merge_review.same_pr(str(data.get("pr_url") or ""), pr_url):
+    merges, repo = data.get("merges") or {}, gate.normalize(pr_url)
+    if (last := merges.get(repo)) and not last.get("at"):
+        # 以前没记合并的时间：用记「已合并」那一条的。
+        noted = [
+            str(h["at"])
+            for h in data.get("history") or []
+            if h.get("stage") == "merged"
+            and merge_review.same_pr(str(h.get("url") or ""), str(last.get("pr_url") or ""))
+        ]
+        merges = {**merges, repo: {**last, "at": noted[-1] if noted else ""}}
+    data["merges"] = add_merge(merges, pr_url, sha, at)
+    if sha and merge_review.same_pr(str(data.get("pr_url") or ""), pr_url):
         data["merge_sha"] = sha
     root.delivery = data
 
 
 def merge_sha(root: WorkTask, repo: str) -> str:
-    """这件事在这个仓库（`<组织>/<仓库>`）最后合并的提交；没有返回空。"""
+    """这件事在这个仓库（`<组织>/<仓库>`）最后合并的提交；没有、当时没读到返回空。"""
     data = root.delivery or {}
-    if sha := ((data.get("merges") or {}).get(repo) or {}).get("sha"):
-        return str(sha)
+    if merge := (data.get("merges") or {}).get(repo):
+        return str(merge.get("sha") or "")
     # 以前只记最近合并的那一个 PR 的提交，之后可能又换了别的 PR 跟：是哪个仓库的，看平台最近一次
     # 记「已合并」的是哪个 PR。
     seen = [
@@ -689,23 +816,29 @@ def add_deployment(
     )
 
 
-def deployed(root: WorkTask, repo: str, env: str, sha: str) -> dict[str, Any] | None:
-    """这个环境最近一次成功、且包含这次合并的发布记录（同仓库、同一个合并提交）。
-
-    一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
-    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。
-    只认写了 repo、merge_sha 的记录（看得出发的版本才写）。
-    """
+def latest(root: WorkTask, repo: str, env: str) -> dict[str, Any] | None:
+    """这个仓库最近一次成功发到这个环境的记录：那里现在跑着的就是它。看不出发的是哪个版本的
+    （没写 sha、merge_sha）不算。"""
     for entry in reversed((root.delivery or {}).get("deployments") or []):
         if (
-            sha
-            and entry.get("env") == env
+            entry.get("env") == env
             and entry.get("conclusion") == "success"
             and entry.get("repo") == repo
-            and entry.get("merge_sha") == sha
+            and (entry.get("merge_sha") or entry.get("sha"))
         ):
             return dict(entry)
     return None
+
+
+def deployed(root: WorkTask, repo: str, env: str, sha: str) -> dict[str, Any] | None:
+    """这个环境现在跑着的包含这次合并：返回那次发布的记录（同仓库、同一个合并提交）。
+
+    一件事会先后跟好几个 PR（如先买家网站、后运营后台），deployments 里留着前一个 PR 的发布：
+    不核对仓库和合并提交，会把买家网站的正式发布当成运营后台这次修复已上线。之后又发了别的版本
+    （例如退回了旧版）的，以前发过也不算。
+    """
+    entry = latest(root, repo, env)
+    return entry if entry is not None and sha and entry.get("merge_sha") == sha else None
 
 
 # 还有没上线的，告诉调度员接着推进时补一句（见 batches）。
@@ -717,7 +850,7 @@ def released(root: WorkTask) -> bool:
 
 
 def _merges(root: WorkTask) -> list[tuple[int, str]]:
-    """记过的每次合并：在历史的第几条、合并的哪个 PR（没写的是当时在跟的那个）。"""
+    """记过的每次合并：在历史的第几条、合并的哪个 PR（以前没写的算当时在跟的那个）。"""
     opened, found = "", []
     for i, entry in enumerate((root.delivery or {}).get("history") or []):
         url = str(entry.get("url") or "")
@@ -728,29 +861,72 @@ def _merges(root: WorkTask) -> list[tuple[int, str]]:
     return found
 
 
+def last_merged(root: WorkTask, repo: str) -> str:
+    """这个仓库最后合并的那个 PR 的链接；没记过的写仓库名。"""
+    merge = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
+    return str(merge.get("pr_url") or repo)
+
+
+def merged_prs(root: WorkTask) -> set[str]:
+    """记过合并的 PR（记号）。"""
+    return {merge_review.pr_key(url) for _, url in _merges(root)}
+
+
+def merge_noted(root: WorkTask, pr_url: str) -> bool:
+    """记过这个 PR 合并了。以前没写是哪个、也看不出来的算记过。"""
+    return any(not url or merge_review.same_pr(url, pr_url) for _, url in _merges(root))
+
+
 def pending_release(root: WorkTask) -> list[str] | None:
     """合并过 PR、之后还没记「已上线」的仓库；一个 PR 都没合并过返回 None。"""
     merged = {gate.normalize(url): i for i, url in _merges(root)}
     if not merged:
         return None
-    history = (root.delivery or {}).get("history") or []
-    live = max((i for i, h in enumerate(history) if h.get("stage") == "released"), default=-1)
-    return [repo for repo, i in merged.items() if i > live]
+    live: dict[str, int] = {}
+    for i, entry in enumerate((root.delivery or {}).get("history") or []):
+        if entry.get("stage") == "released":
+            # 平台是都上线了才记的；员工记的只算发布记录写的那个仓库，看不出是哪个的都算。
+            one = "" if entry.get("by") == "平台" else gate.normalize(str(entry.get("url") or ""))
+            live.update(dict.fromkeys([one] if one and one in merged else merged, i))
+    return [repo for repo, i in merged.items() if i > live.get(repo, -1)]
+
+
+def closed(root: WorkTask) -> set[str]:
+    """看到没合并就关掉了的 PR（记号）：不等它合并，也不带到下一批。"""
+    data = root.delivery or {}
+    # 以前只记在跟的那个 PR 关没关。
+    old = [merge_review.pr_key(str(data.get("pr_url") or ""))] if data.get("pr_closed") else []
+    return {*(data.get("closed") or []), *old}
+
+
+def set_closed(root: WorkTask, pr_url: str, gone: bool) -> None:
+    """记下这个 PR 没合并就关掉了，或者又打开了。"""
+    key, data = merge_review.pr_key(pr_url), dict(root.delivery or {})
+    data["closed"] = sorted(closed(root) | {key} if gone else closed(root) - {key})
+    data.pop("pr_closed", None)
+    root.delivery = data
+
+
+def unmerged_prs(root: WorkTask) -> dict[str, dict[str, Any]]:
+    """这件事的 PR 里没记过合并的：记号 → 记它的那条。没记开 PR、只请人验过的（链接写在产出里）
+    也算。"""
+    found: dict[str, dict[str, Any]] = {}
+    for entry in (root.delivery or {}).get("history") or []:
+        if entry.get("stage") == "pr_open":
+            found[merge_review.pr_key(str(entry.get("url") or ""))] = entry
+        elif entry.get("stage") == "accepted":
+            for key in entry.get("heads") or {}:
+                link = f"https://github.com/{key.replace('#', '/pull/')}"
+                opened = {"stage": "pr_open", "at": entry.get("at"), "by": "平台", "url": link}
+                found.setdefault(key, opened)
+    done = merged_prs(root)
+    return {key: entry for key, entry in found.items() if key and key not in done}
 
 
 def open_prs(root: WorkTask) -> dict[str, dict[str, Any]]:
-    """开过、没记过合并也没看到关掉的 PR：记号 → 记它的那条。"""
-    data = root.delivery or {}
-    gone = {merge_review.pr_key(url) for _, url in _merges(root)}
-    if data.get("pr_closed"):
-        gone.add(merge_review.pr_key(str(data.get("pr_url") or "")))
-    return {
-        key: entry
-        for entry in data.get("history") or []
-        if entry.get("stage") == "pr_open"
-        and (key := merge_review.pr_key(str(entry.get("url") or "")))
-        and key not in gone
-    }
+    """其中没看到关掉的，也就是还要等它合并的。"""
+    gone = closed(root)
+    return {key: entry for key, entry in unmerged_prs(root).items() if key not in gone}
 
 
 def unmerged(root: WorkTask) -> dict[str, Any]:

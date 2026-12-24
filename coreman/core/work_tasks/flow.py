@@ -280,9 +280,13 @@ async def hand_back_changed(
     """他改了调度员先定下的事（见 service.is_notice）：交回调度员照着改。
 
     上级任务上也记一笔：暂停着、或它自己有卡在等人时先不叫醒，下一轮从「经过」里看得到。
+    按批交付过的，交给正开着的那一批。
     """
+    from coreman.core.work_tasks import batches
+
     parent = await session.get(WorkTask, child.parent_id)
     assert parent is not None
+    parent = await batches.latest(session, parent)
     question = child.title.removeprefix("问：")
     human_event(
         session,

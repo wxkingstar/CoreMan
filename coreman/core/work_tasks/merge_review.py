@@ -66,6 +66,11 @@ class PullRequest:
     # 合并的时间：同一个仓库先后合并了几个 PR 的，看得出哪个在后。
     merged_at: str = ""
 
+    @property
+    def into(self) -> str:
+        """不是合进默认分支的，合进哪个分支。"""
+        return "" if self.base == self.default or not self.default else self.base
+
 
 def token() -> str | None:
     try:
@@ -173,9 +178,7 @@ def pull_request(pr: dict[str, Any]) -> PullRequest:
 
 def _into(pr: PullRequest | None) -> dict[str, str]:
     """PR 不是合进默认分支的：卡上写明合进哪个分支，合并后不接着发布。"""
-    if pr is None or not pr.default or pr.base == pr.default:
-        return {}
-    return {"into": pr.base}
+    return {"into": pr.into} if pr is not None and pr.into else {}
 
 
 # ---- 之后的新提交要不要重新评审、重新请人看 ------------------------------------------------------

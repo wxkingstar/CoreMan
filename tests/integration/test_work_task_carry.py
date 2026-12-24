@@ -653,9 +653,10 @@ def test_acceptance_recorded_before_the_upgrade_still_counts():
     assert not delivery.needs_acceptance(_root(opened, seen, later), PR, NEXT)
 
 
-async def test_following_another_pr_forgets_that_the_last_one_was_closed(
+async def test_the_closed_mark_stays_with_the_pr_that_was_closed(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
+    """以前只记「在跟的那个关掉了」：换跟另一个以后，关掉的还是原来那个，不算到新的头上。"""
     case = await _case(db_session, monkeypatch, [SAND])
     case.row.delivery = {**case.row.delivery, "pr_closed": True}
     await db_session.commit()
@@ -663,6 +664,7 @@ async def test_following_another_pr_forgets_that_the_last_one_was_closed(
     done = await _use(db_session, case.row, case.lead, case.turn, "record_stage", stage)
     assert done["ok"], done
     assert "pr_closed" not in case.row.delivery and case.row.delivery["pr_url"] == WEB
+    assert delivery.closed(case.row) == {"o/r#7"}
 
 
 async def test_someone_sent_to_merge_is_not_told_what_the_platform_is_doing(

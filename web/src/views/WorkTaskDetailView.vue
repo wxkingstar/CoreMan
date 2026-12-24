@@ -463,7 +463,7 @@ function commentKey(e: KeyboardEvent): void {
                 {{ t('workTasks.cancel') }}
               </el-button>
               <el-button
-                v-if="['done', 'cancelled'].includes(detail.status) && detail.can_manage"
+                v-if="['done', 'cancelled'].includes(detail.status) && detail.can_manage && !detail.continued_in"
                 size="small"
                 data-test="reopen"
                 @click="startNote('reopen')"

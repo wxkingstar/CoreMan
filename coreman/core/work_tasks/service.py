@@ -784,8 +784,12 @@ async def answer(
     if not can_answer(row, user):
         raise WorkTaskError(403, "只有被问的人能回答（代表人和管理员可以代答）")
     if ask.get("notice"):
-        # 锁住再看：同一时刻正在交付的，改了也没有人接着做。
+        # 锁住再看：同一时刻正在交付的，改了也没有人接着做。按批交付过的看正开着的那一批。
+        from coreman.core.work_tasks import batches
+
         top = await session.get(WorkTask, row.root_id, with_for_update=True, populate_existing=True)
+        if top is not None:
+            top = await batches.latest(session, top, lock=True)
         if reason := too_late(top):
             raise WorkTaskError(409, reason)
     options = options_of(row, ask)
@@ -1056,6 +1060,8 @@ async def reopen(session: AsyncSession, row: WorkTask, user: User, reason: str =
     _manage(row, user)
     if row.status not in ("done", "cancelled"):
         raise WorkTaskError(409, "只有已完成或已取消的任务能重开")
+    if following := (row.delivery or {}).get("next"):
+        raise WorkTaskError(409, f"{row.code} 没做完的接着在 {following} 里做：要改什么写到那件里")
     reason = _require(reason, "重开原因", REASON_MAX, required=False)
     row.closed_at, row.ask, row.waiting_on = None, None, None
     if row.assignee_bot_id:

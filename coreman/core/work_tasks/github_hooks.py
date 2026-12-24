@@ -670,6 +670,8 @@ async def _on_pull_request(session: AsyncSession, ev: GithubWebhookEvent, now: d
     if ev.action in ("opened", "reopened", "synchronize", "ready_for_review") and ev.head_sha:
         for root in roots:
             await _lock_delivery(session, root)
+            if ev.action == "reopened":
+                delivery.set_closed(root, url, False)
             data = dict(root.delivery or {})
             if data.get("head_sha") == ev.head_sha:
                 continue

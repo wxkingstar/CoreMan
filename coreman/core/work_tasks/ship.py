@@ -216,11 +216,10 @@ def attach_release(merge: dict[str, Any], found: RepoGate | None) -> None:
 
 
 def attach_step(release: dict[str, Any], found: RepoGate | None, root: WorkTask | None) -> None:
-    """发布卡：带上这次合并的提交和登记的这一步；没填版本、前一个环境已经发过这次合并的，
-    就发同一个版本。"""
+    """发布卡：带上这次合并的提交和登记的这一步。没填版本的，后面的环境发前一个环境现在跑着的
+    那个版本（验过的就是它）：之后又合并的还没到那里，不在这次里。"""
     repo = gate.normalize(str(release["repo_url"]))
-    sha = delivery.merge_sha(root, repo) if root is not None else ""
-    if sha:
+    if root is not None and (sha := delivery.merge_sha(root, repo)):
         release["merge_sha"] = sha
     step = registered(found, str(release["env"]))
     if step is None:
@@ -228,9 +227,11 @@ def attach_step(release: dict[str, Any], found: RepoGate | None, root: WorkTask 
     release.update(step)
     if release.get("tag") or root is None or not step.get("before"):
         return
-    before = delivery.deployed(root, repo, step["before"], sha)
-    if before is not None and before.get("tag"):
-        release["tag"] = str(before["tag"])
+    before = delivery.latest(root, repo, step["before"])
+    if before is not None and before.get("merge_sha"):
+        release["merge_sha"] = before["merge_sha"]
+        if before.get("tag"):
+            release["tag"] = str(before["tag"])
 
 
 def merge_options(merge: dict[str, Any]) -> list[dict[str, str]]:
@@ -652,9 +653,11 @@ async def void(session: AsyncSession, given: WorkTaskEvent) -> bool:
 async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str]:
     """他在这件事的合并卡、发布卡上点过同意、还没做成的：派员工以他的身份去做时写进本轮，
     不用再请他批一次。同一个 PR、同一个环境只看最近一次答复，点过同意之后又说先不的不算
-    （在发布服务那边拒绝了也是）；平台自己正在做的也不列，免得员工再做一遍。"""
-    events = await session.scalars(
-        select(WorkTaskEvent)
+    （在发布服务那边拒绝了也是）；平台自己正在做的也不列，免得员工再做一遍。前面各批的已经交付：
+    只留还开着的 PR 的合并。"""
+    opened = delivery.open_prs(root)
+    events = await session.execute(
+        select(WorkTaskEvent, WorkTask.root_id, WorkTask.parent_id)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
         .where(
             delivery.under(root),
@@ -665,9 +668,12 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
     )
     seen: set[tuple[str, str]] = set()
     lines = []
-    for event in events:
+    for event, *above in events:
         for action, card, agreed in answered(event.agent_detail or {}):
             merging = action == "merge"
+            kept = merging and merge_review.pr_key(str(card.get("pr_url"))) in opened
+            if root.id not in above and not kept:
+                continue
             key = (
                 ("merge", str(card.get("pr_url")))
                 if merging
@@ -840,11 +846,12 @@ class _Job:
     gh: Person
     # 没有能用的 GitHub 令牌时能不能请他填（见 `_may_fill`；存过的人可以请他换一份）。
     may_fill: bool
-    # 这个仓库最后合并的提交：等构建、核对线上版本用。
+    # 等构建、核对线上版本按哪次合并的提交（见 `_sha`）；这个仓库最后一次合并的提交。
     sha: str
-    # 这件事里别的没合并的 PR（见 `others`）；还开着的是哪些在发布成功后填进 `still_open`。
+    last: str
+    # 这件事里别的没记过合并的 PR（见 `others`）；发布成功后读一遍它们现在什么样，记在 `seen`。
     others: list[str] = field(default_factory=list)
-    still_open: list[str] = field(default_factory=list)
+    seen: dict[str, merge_review.PullRequest] = field(default_factory=dict)
     # 只在这次认领里有效的记号：刚写下「正在触发」（mcp，断了再来的进程没有它，就不会重复发布）、
     # 正在用原来的令牌再试一次（probe）。
     fresh: set[str] = field(default_factory=set)
@@ -901,7 +908,23 @@ def _state(raw: dict[str, Any] | None) -> dict[str, Any]:
         cut = action == "release" and waiting.get("state") == "running"
         waiting["memo"] = {"mcp": "sending"} if cut else {}
         waiting["prs"] = _prs(waiting["steps"])
+    if merged := waiting.get("merged"):
+        # 以前只记了提交。
+        waiting["merged"] = {
+            repo: {"sha": one} if isinstance(one, str) else one for repo, one in merged.items()
+        }
     return waiting
+
+
+def _sha(root: WorkTask, waiting: dict[str, Any], card: dict[str, Any]) -> str:
+    """这一步等构建、核对线上版本按哪次合并：这张卡自己合并的（读不到提交就是空，不能拿以前的
+    合并去核对）；写明了版本的、发到后面环境的，按卡上写的那次；其余按最后一次合并。"""
+    repo = repo_of(card)
+    if mine := (waiting.get("merged") or {}).get(repo):
+        return str(mine.get("sha") or "")
+    if card.get("tag") or card.get("before"):
+        return str(card.get("merge_sha") or "")
+    return delivery.merge_sha(root, repo)
 
 
 def _due(waiting: dict[str, Any], at: datetime) -> bool:
@@ -1041,10 +1064,8 @@ async def _load(
         gh=Person(client, [token.value for token in found], merge_review.token()),
         may_fill=bool(found)
         or await _may_fill(session, [s["card"] for s in waiting["steps"] if s["do"] != "ready"]),
-        sha=str(
-            ((waiting.get("merged") or {}).get(repo) or {}).get("sha")
-            or delivery.merge_sha(root, repo)
-        ),
+        sha=_sha(root, waiting, step["card"]),
+        last=delivery.merge_sha(root, repo),
         others=await others(session, root, {repo}) if step["do"] == "release" else [],
         fresh=fresh,
     )
@@ -1242,9 +1263,13 @@ async def _merge(job: _Job) -> Outcome:
 async def _release(job: _Job) -> Outcome:
     result = await _release_step(job)
     if isinstance(result, Done) and result.detail.get("verified"):
+        path, version = ship_steps.repo_path(job.card), str(result.detail["sha"])
+        if job.last and await ship_steps.contains(job.gh, path, job.last, version):
+            # 触发之前又合并了别的，也一起发上去了：记它包含的最后一次合并。
+            result = replace(result, detail={**result.detail, "merge_sha": job.last})
         for url in job.others:
-            if await ship_steps.is_open(job.gh, url):
-                job.still_open.append(url)
+            if pr := await ship_steps.read(job.gh, url):
+                job.seen[url] = pr
     return result
 
 
@@ -1459,6 +1484,8 @@ async def _mcp_merge(job: _Job) -> Outcome:
     if submitted is not None:
         if job.at - submitted < QUEUED_WAIT:
             return Later(10)
+        if pr is None:
+            return Done(f"平台已以{job.who}的身份合并，一直读不到 PR：不知道合并后是哪个提交")
         return Failed("合并请求提交了好一会儿，PR 还没合并：到 PR 页面上看一眼")
     if moved := await merge_review.check_head(card, pr=pr):
         return Failed(f"没有合并：{moved}", {"needs_review": True})
@@ -1484,6 +1511,10 @@ async def _mcp_merge(job: _Job) -> Outcome:
             return held
         return Failed(f"合并没成功：{result.text or '工具没说原因'}", {"tool": result.text})
     after = await merge_review.read(pr_url)
+    if after is None and pr is not None:
+        # 合并前读得到、现在读不到：等一会儿再读，核对线上版本要知道合并后是哪个提交。
+        job.memo["submitted"] = job.at.isoformat()
+        return Later(10, "合并请求已提交，等 GitHub 合并")
     if after is not None and not after.merged:
         # 工具接下了但 PR 还没合并（例如在排队）。
         if job.rest:
@@ -1779,8 +1810,9 @@ async def _release_failed(
         return
     await session.refresh(root, with_for_update=True)
     card = step["card"]
+    merged = str(memo.get("wanted") or delivery.merge_sha(root, repo_of(card)))
     entry = {
-        **_deployment(card, memo, "failure", delivery.merge_sha(root, repo_of(card))),
+        **_deployment(card, memo, "failure", merged),
         **({"failed": why.split("\n")} if why else {}),
     }
     text = f"{_of(step)}{entry['env']} 环境发布没成功"
@@ -1839,33 +1871,39 @@ def _next(sent: list[dict[str, Any]], left: list[str], many: bool) -> str:
 async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Done) -> None:
     """发布跑完了：记发布记录；发到登记的最后一个环境、核对过线上版本、这件事里别的仓库和 PR 也都
     上线了的，直接记已上线。"""
-    from coreman.core.work_tasks import group_manage
+    from coreman.core.work_tasks import group_manage, live_check
 
     card, detail, env = job.card, result.detail, str(job.card["env"])
     repo, verified = repo_of(card), bool(detail.get("verified"))
     url, version = str(detail.get("url") or ""), str(detail.get("version") or "")
-    waiting = job.waiting
+    waiting, memo = job.waiting, job.memo
     development = root.goal_kind == "development"
-    if development:
+    there = delivery.deployed(root, repo, env, delivery.merge_sha(root, repo))
+    # 没有真的发（线上已经包含）、记着的又更新：不用这一条盖掉它。
+    if development and (memo.get("run") or there is None):
+        # 触发之后又合并了别的：发上去、核对过的是触发时的那次合并。
+        merged = str(detail.get("merge_sha") or memo.get("wanted") or job.sha)
         delivery.add_deployment(
             session,
             root,
             {
-                **_deployment(card, job.memo, "success", job.sha),
+                **_deployment(card, memo, "success", merged),
                 "url": url,
                 "sha": str(detail.get("sha") or ""),
-                "merge_sha": job.sha if verified else "",
+                "merge_sha": merged if verified else "",
                 "tag": str(detail.get("tag") or ""),
             },
             text=f"{_of(job.step)}{env} 环境发布成功" + (f"（版本 {version}）" if version else ""),
         )
     waiting["sent"] = [*(waiting.get("sent") or []), {**card, "verified": verified}]
-    waiting["still_open"] = [*(waiting.get("still_open") or []), *job.still_open]
+    # 有人在 GitHub 上手工合并了的先记下：没赶上这次发布的，还差它没上线。
+    live_check.note_by_hand(session, root, job.seen)
+    still = [one for one, pr in job.seen.items() if pr.state == "open"]
+    waiting["still_open"] = [*(waiting.get("still_open") or []), *still]
     rest = await left(session, root, set())
     if verified and not card.get("next_env") and repo in rest and card.get("workflow"):
-        # 发布途中这个仓库又合并了别的 PR，这次没带上：写明是哪个。
-        last = ((root.delivery or {}).get("merges") or {})[repo]
-        rest[rest.index(repo)] = str(last["pr_url"])
+        # 这次没带上的是后来合并的：写明是哪个。
+        rest[rest.index(repo)] = delivery.last_merged(root, repo)
     unfinished = [*dict.fromkeys(waiting["still_open"]), *rest]
     waiting["next"] = _next(waiting["sent"], unfinished, bool(job.step.get("name")))
     live = verified and card.get("workflow") and not card.get("next_env") and not unfinished
@@ -1878,19 +1916,19 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
 
 async def others(session: AsyncSession, root: WorkTask, live: set[str]) -> list[str]:
     """合并过的都上线了的仓库里（`live` 是刚刚上线的），这件事还没记过合并的 PR：还开着的话，这件事
-    就没有都上线。别的仓库本来就没完（见 `left`），不用看它的 PR。"""
+    就没有都上线。记着关掉了的也算：可能又打开了。别的仓库本来就没完（见 `left`），不用看。"""
     waiting = await left(session, root, live)
-    urls = [str(entry["url"]) for entry in delivery.open_prs(root).values()]
+    urls = [str(entry["url"]) for entry in delivery.unmerged_prs(root).values()]
     return [url for url in urls if gate.normalize(url) not in waiting]
 
 
 async def left(session: AsyncSession, root: WorkTask, live: set[str]) -> list[str]:
     """这件事里开过 PR、还没确认上线的仓库；`live` 是刚刚看到已经上线的。"""
-    data = root.delivery or {}
+    data, gone = root.delivery or {}, delivery.closed(root)
     opened = [
         gate.normalize(str(h.get("url") or ""))
         for h in data.get("history") or []
-        if h.get("stage") == "pr_open"
+        if h.get("stage") == "pr_open" and merge_review.pr_key(str(h.get("url") or "")) not in gone
     ]
     unfinished = []
     for name in dict.fromkeys([*opened, *(data.get("merges") or {})]):

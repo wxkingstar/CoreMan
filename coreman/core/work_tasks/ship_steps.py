@@ -134,17 +134,17 @@ async def contains(gh: Person, repo: str, base: str, head: str) -> bool | None:
     return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
 
 
-async def is_open(gh: Person, pr_url: str) -> bool:
-    """这个 PR 还开着没合并；读不到当作不是。"""
+async def read(gh: Person, pr_url: str) -> merge_review.PullRequest | None:
+    """这个 PR 现在什么样；读不到返回 None。"""
     match = merge_review.PR_URL.match(pr_url)
     if match is None:
-        return False
+        return None
     owner, name, number = match.groups()
     try:
         pr = await gh.get(f"/repos/{owner}/{name}/pulls/{number}")
     except Refused:
-        return False
-    return isinstance(pr, dict) and pr.get("state") == "open"
+        return None
+    return merge_review.pull_request(pr) if isinstance(pr, dict) else None
 
 
 # ---- 合并 ----------------------------------------------------------------------------------
@@ -972,8 +972,9 @@ async def _verify(
     if covered is None:
         return Done(f"{done}，但核对不了包不包含这次合并", {**detail, "verified": False})
     older = int(memo.get("older") or 0)
-    if not card.get("tag") and older < OLDER_MAX:
-        # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。
+    if not (card.get("tag") or card.get("before")) and older < OLDER_MAX:
+        # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。后面的环境发的是前一个
+        # 环境的版本，再发几次也一样。
         memo["older"] = older + 1
         return _again(
             memo, run, 3, f"发到 {env} 的版本 {record.version} 还不包含这次合并，3 分钟后再发一次"

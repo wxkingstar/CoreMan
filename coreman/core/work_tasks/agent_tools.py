@@ -324,7 +324,8 @@ DESCRIPTIONS = {
         "testing（测试环境验证）、accepted（需求方验收：他在验收卡上点了通过的平台自动记，"
         "不用你记）、"
         "merge_approved（批准合并，要先记过 accepted；轻量通道的 diff 卡点了同意的不用）、"
-        "merged（已合并）、release_approved（批准发布）、released（已上线）。"
+        "merged（已合并，开着几个 PR 的用 url 写明是哪个）、"
+        "release_approved（批准发布）、released（已上线）。"
         "验收和批准两步要填 approver_id：在这件事里用 ask_human 问过并同意了的同事"
         "（验收是需求负责人、技术负责人，或验收卡问过的人）。"
         "纯技术改动、需求负责人没有东西可看的，你可以自己定"
@@ -1812,15 +1813,16 @@ async def _check_batch(session: AsyncSession, row: WorkTask, args: dict[str, Any
         raise Invalid("next_batch 只用在你牵头的开发类任务上：没做完就不要交付")
     if args.get("missing"):
         raise Invalid("next_batch 和 missing 不能一起用：缺什么、要谁补也写进 next_batch")
-    if not delivery.released(row):
-        offline = await live_check.offline(session, row)
-        if offline is None:
-            raise Invalid("这一批还没有改动上线，不能按批交付：接着往上线推")
-        if offline:
-            raise Invalid(
-                f"已经合并、还没确认上线的：{'、'.join(offline)}。发到最后一个环境、"
-                "平台记好已上线（或你用 record_stage 记 released）再按批交付"
-            )
+    # 有人在 GitHub 上手工合并了的先补记：没上线的也要等。
+    await live_check.still_open(session, row)
+    offline = await live_check.offline(session, row)
+    if offline is None and not delivery.released(row):
+        raise Invalid("这一批还没有改动上线，不能按批交付：接着往上线推")
+    if offline:
+        raise Invalid(
+            f"已经合并、还没确认上线的：{'、'.join(offline)}。发到最后一个环境、"
+            "平台记好已上线（或你用 record_stage 记 released，url 写这个仓库的发布记录）再按批交付"
+        )
     if doing := await batches.shipping(session, row):
         raise Invalid(f"平台正在合并或发布（{'、'.join(doing)}）：wait_for 等它有结果再交付")
 
@@ -1918,7 +1920,8 @@ async def submit_result(
             "report": report,
             "aftercare": after,
             "missing": missing,
-            **({"next_batch": batch} if batch else {}),
+            # 交付时合并了哪些：这一轮结束时还是这些，这一批才算完（见 batches.unsettled）。
+            **({"next_batch": batch, "merged": sorted(delivery.merged_prs(row))} if batch else {}),
         },
         chat_task_id=chat_task_id,
     )

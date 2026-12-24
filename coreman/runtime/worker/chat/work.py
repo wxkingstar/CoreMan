@@ -1221,6 +1221,8 @@ async def _settle_turn(
     base_url: str,
     error_code: str | None = None,
 ) -> str | None:
+    if code:
+        await batches.lock_under(session, code, chat_task_id)
     row = (
         await session.scalar(select(WorkTask).where(WorkTask.code == code).with_for_update())
         if code
@@ -1274,16 +1276,15 @@ async def _settle_turn(
         if submitted is not None and log_status in ("success", "ask_user")
         else ""
     )
-    if batch and (doing := await batches.shipping(session, row)):
+    if (
+        batch
+        and submitted is not None
+        and (why := await batches.unsettled(session, row, submitted.agent_detail))
+    ):
         # 交付之后、这一轮结束之前有人点了同意：等平台合并、发布有了结果，交回它再交付。
         _approval_unsent(session, wanted)
         service.add_event(
-            session,
-            row,
-            kind="comment",
-            actor_type="system",
-            actor_id=None,
-            human_text=f"平台正在合并或发布（{'、'.join(doing)}），等它有结果再交付这一批",
+            session, row, kind="comment", actor_type="system", actor_id=None, human_text=why
         )
         return await _lead_continues(session, row, run, first, now, base_url)
     if not batch and (

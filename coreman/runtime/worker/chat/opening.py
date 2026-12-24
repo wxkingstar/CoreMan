@@ -810,6 +810,11 @@ class OpenStage(ChatStageBase):
             elif ctx.task.payload.get("origin") == "dispatch":
                 # 这一批消息提到的任务编号：从本轮这条、再从新到旧看这一批。
                 texts = [intake.text, *(line.text for line in reversed(lines) if line.new)]
+                said = [line for line in lines if line.new and line.sender_kind == "human"]
+                ctx.dispatch_speakers = [
+                    intake.speaker.user_id,
+                    *await group_observe.speakers(session, said),
+                ]
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 

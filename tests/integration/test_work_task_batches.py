@@ -147,8 +147,10 @@ async def _reports(  # noqa: F811
     code: str = "",
     live: bool = True,
     db: Any = None,
+    speakers: list[Any] | None = None,
 ) -> str | None:
-    """他在群里说了一句，调度员判断是补充给 `code` 那件：返回群里回的话。"""
+    """他在群里说了一句，调度员判断是补充给 `code` 那件：返回群里回的话。`speakers`：这一轮攒的话
+    都是谁说的，不给就是他一个人。"""
     session = db or dev.db
     said = InboundEvent(
         bot_id=dev.lead.id,
@@ -156,10 +158,10 @@ async def _reports(  # noqa: F811
         platform_msg_id=f"om_{uuid.uuid4().hex}",
         kind="message",
         chat_type="group",
-        chat_id="oc_task_group",
+        chat_id=dev.row.chat_id,
         sender_platform_user_id=f"ou_{person.login_name}",
         payload={},
-        reply_context={"chat_id": "oc_task_group"},
+        reply_context={"chat_id": dev.row.chat_id},
     )
     session.add(said)
     await session.flush()
@@ -167,7 +169,7 @@ async def _reports(  # noqa: F811
         session,
         plan=dispatch.Plan(action="append", task_code=code or dev.row.code, note=text),
         dispatcher=dev.lead,
-        chat_id="oc_task_group",
+        chat_id=dev.row.chat_id,
         event_id=said.id,
         requester_id=person.id,
         requester_name=person.login_name,
@@ -177,6 +179,7 @@ async def _reports(  # noqa: F811
         live=live,
         requester_pid=f"ou_{person.login_name}",
         base_url=BASE,
+        speakers=speakers,
     )
     await session.commit()
     return line
@@ -320,8 +323,7 @@ async def test_a_pr_accepted_before_goes_straight_to_merging(dev: Dev):  # noqa:
 async def test_a_batch_with_nothing_open_carries_no_pr(dev: Dev):  # noqa: F811
     """合并了的、没合并就关掉的都不带；回复里写了「还缺」也照样交付，缺什么已经写给下一批。"""
     await _live(dev, PR)
-    await dev.opened(WEB, head=NEXT)
-    dev.row.delivery = {**dev.row.delivery, "pr_closed": True}
+    await dev.opened(WEB, head=NEXT, closed=True)
     dev.row.title = "退" * service.TITLE_MAX
     await dev.db.commit()
     old = await _by_batch(dev, "修导出", said="还缺：导出的样本")

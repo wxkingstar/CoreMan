@@ -36,7 +36,7 @@ from coreman.core.db.models import (
     WorkTaskEvent,
     WorkTaskWatcher,
 )
-from coreman.core.work_tasks import approval, gate, merge_review, progress
+from coreman.core.work_tasks import approval, delivery, gate, merge_review, progress
 from coreman.core.work_tasks.service import (
     ITEM_NOTE_MAX,
     ITEMS,
@@ -869,7 +869,7 @@ async def group_mention(
         built = await session.scalar(
             select(WorkTaskEvent.id)
             .where(
-                WorkTaskEvent.work_task_id == root.id,
+                WorkTaskEvent.work_task_id.in_(delivery.batches(root)),
                 WorkTaskEvent.kind == "comment",
                 WorkTaskEvent.agent_detail["chat_id"].astext == root.chat_id,
             )

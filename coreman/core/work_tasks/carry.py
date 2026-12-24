@@ -7,9 +7,10 @@
   或者一直不去确认（见 `ship.void`）。
 - 合并：同一个 PR，他同意之后只同步了主干、解决冲突、改了测试和文档（见 `merge_review.delta` 的
   people；轻量通道看 diff 变没变）。评审报告、需求方验收照常要管到当前提交。上次选了「只合并」的，
-  沿用时也只合并。
+  沿用时也只合并：几个 PR 里已经合并了的那几个，没有别的要他点。
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），一起上线的改动
-  没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发），也不会变成回滚。
+  没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发），也不会变成回滚；
+  他同意之后那里也没有换成别的版本（发上去以后又退回了旧版的，再发要他看过）。
   各个环境各算各的：同意发 sand 不能用来发 prod。
 - 一张卡上有几项的，每项都要满足上面的，而且是他同一次同意的（上次那张卡上还有别的不要紧）。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
@@ -22,7 +23,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, or_, select
@@ -95,14 +96,20 @@ async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Gi
 
 async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> Given | None:
     """他最近一次对这个仓库的同意，写明从那以后有什么变化；没有、或有要他再看的变化返回 None。"""
-    if card.get("pr_url") and not card.get("merged"):
-        given = await _last(
+    merging = (
+        await _last(
             session,
             root,
             "merge",
             lambda old: merge_review.same_pr(str(old.get("pr_url") or ""), str(card["pr_url"])),
         )
-        since = await _same_change(given.card, card) if given else ""
+        if card.get("pr_url")
+        else None
+    )
+    if card.get("pr_url") and not card.get("merged"):
+        given, since = merging, await _same_change(merging.card, card) if merging else ""
+    elif merging is not None and merging.option == merge_review.APPROVE["key"]:
+        given, since = merging, "已经合并"
     else:
         # 发布卡；合并卡上已经合并、只差发布的也是问发布。
         release = card.get("release") or card
@@ -116,7 +123,12 @@ async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -
                 and old.get("env") == release["env"]
             ),
         )
-        since = "要发的版本没变" if given and _same_release(root, repo, given, release) else ""
+        same = (
+            given is not None
+            and _same_release(root, repo, given, release)
+            and not _replaced(root, repo, given, release)
+        )
+        since = "要发的版本没变" if same else ""
     return replace(given, since=since) if given is not None and since else None
 
 
@@ -225,6 +237,17 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
         return True  # 他同意时就没列出来
     going = _scope(card.get("plan"))
     return going is not None and going <= seen
+
+
+def _replaced(root: WorkTask, repo: str, given: Given, card: dict[str, Any]) -> bool:
+    """他同意之后那里又发过一次，现在跑着的不是要发的这次合并（例如有人退回了旧版）。"""
+    there = delivery.latest(root, repo, str(card["env"]))
+    sha = str(card.get("merge_sha") or "") or delivery.merge_sha(root, repo)
+    return (
+        there is not None
+        and there.get("merge_sha") != sha
+        and datetime.fromisoformat(there["at"]) > datetime.fromisoformat(given.agreed["at"])
+    )
 
 
 def _scope(plan: dict[str, Any] | None) -> set[str] | None:
