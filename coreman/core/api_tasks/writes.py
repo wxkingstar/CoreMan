@@ -78,6 +78,8 @@ async def confirm_origin(
     bot = await session.get(Bot, task.bot_id)
     if bot is None or bot.platform != "feishu" or not bot.enabled:
         return None
+    if groups.is_silent_only_row(row):
+        return None  # 没有群也没有私聊：确认卡无处可发。
     if groups.is_group_row(row):
         # 执行身份是配置死的服务账号，不看使用白名单；能点卡的人另按群成员和白名单核对。
         user = await session.get(User, user_id)
@@ -183,6 +185,10 @@ _DIRECT = {
     "silent_http_error": "failed",
     # 连接中断时业务系统可能已经处理了：和确认后执行一样报「不确定」，请调用方核对。
     "silent_unreachable": "unknown",
+    # 发给了自带审批的业务系统：执行与否看它的审批，平台不知道结果。
+    "system_approval_ok": "submitted",
+    "system_approval_http_error": "failed",
+    "system_approval_unreachable": "unknown",
 }
 
 

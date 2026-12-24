@@ -25,12 +25,14 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, relationship
 
-from coreman.core.db.base import Base, TimestampMixin
+from coreman.core.db.base import Base, TimestampMixin, enum_check
 
 RUNTIME_ENVS = ("host", "chroot", "nspawn")
 HEALTH_STATUSES = ("healthy", "down", "auth_fail", "timeout", "unknown")
+# 自定义外部模型供应商支持的协议（见 core/relay/custom_providers.py）。
+PROVIDER_PROTOCOLS = ("anthropic", "openai_responses", "openai_chat")
 
 
 class RelayServer(TimestampMixin, Base):
@@ -68,6 +70,10 @@ class RelayServer(TimestampMixin, Base):
     is_active: Mapped[bool] = mapped_column(Boolean, server_default=text("true"))
     # 个人助理池：开通时在池里挑助理最少的在线节点（见 core/assistants/runtime.py）。
     assistant_pool: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
+    # 是否向该实例暴露节点本地订阅模型。关掉后只暴露显式绑定的外部模型。
+    allow_subscription_models: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=text("true")
+    )
     # 节点按 AI 类型派生的上报令牌（密文），用于 /api/infra/relay/* 与记忆上报的 Bearer 校验。
     agent_token_enc: Mapped[str | None] = mapped_column(Text, comment="enc")
     rate_limit_5h_used_pct: Mapped[Decimal | None] = mapped_column(Numeric(5, 2))
@@ -124,6 +130,54 @@ class ModelCatalog(TimestampMixin, Base):
     supports_xhigh: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     supports_max: Mapped[bool] = mapped_column(Boolean, server_default=text("false"))
     sort_order: Mapped[int] = mapped_column(Integer, server_default=text("0"))
+
+
+class ModelProvider(TimestampMixin, Base):
+    """平台集中配置的外部模型供应商（地址、密钥与可登记模型）。"""
+
+    __tablename__ = "model_providers"
+    __table_args__ = (UniqueConstraint("slug", name="uq_model_providers_slug"),)
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    slug: Mapped[str] = mapped_column(Text)
+    display_name: Mapped[str] = mapped_column(Text)
+    endpoints: Mapped[dict[str, str]] = mapped_column(JSONB)
+    api_key_enc: Mapped[str] = mapped_column(Text)
+    extra_headers_enc: Mapped[str | None] = mapped_column(Text)
+    models: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB, default=list, server_default=text("'[]'::jsonb")
+    )
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    version: Mapped[int] = mapped_column(Integer, default=1, server_default=text("1"))
+    __mapper_args__ = {"version_id_col": version}
+
+
+class RelayProviderBinding(TimestampMixin, Base):
+    """运行时实例与外部模型供应商的绑定；心跳不写这张表。"""
+
+    __tablename__ = "relay_provider_bindings"
+    __table_args__ = (
+        CheckConstraint(enum_check("protocol", PROVIDER_PROTOCOLS), name="protocol"),
+        UniqueConstraint(
+            "relay_server_id",
+            "provider_id",
+            name="uq_relay_provider_bindings_relay_provider",
+        ),
+    )
+    id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, primary_key=True, server_default=text("gen_random_uuid()")
+    )
+    relay_server_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("relay_servers.id", ondelete="CASCADE"), index=True
+    )
+    provider_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid, ForeignKey("model_providers.id"), index=True
+    )
+    protocol: Mapped[str] = mapped_column(Text)
+    allowed_models: Mapped[list[str]] = mapped_column(ARRAY(Text))
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default=text("true"))
+    provider: Mapped[ModelProvider] = relationship(ModelProvider, lazy="raise")
 
 
 class RuntimeAccount(Base):

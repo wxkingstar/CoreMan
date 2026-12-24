@@ -17,6 +17,7 @@ from typing import Any
 import httpx
 
 from coreman.core.db.models import RelayServer
+from coreman.core.relay.custom_providers import ExternalProviderUnavailable, is_ext_model
 from coreman.core.relay.sse import SseEvent, SseParser
 from coreman.core.runtime_nodes.transport import (
     NODE_ERRORS,
@@ -133,6 +134,9 @@ class ChatRequest:
     live_join: bool = False
     # 请节点这一轮镜像会话状态（见 core/runtime_nodes/state_mirror.py）；None 表示不要。
     state_mirror: dict[str, Any] | None = None
+    # 外部模型供应商本轮配置（slug / protocol / base_url / api_key / model_id / extra_headers）。
+    # 由平台在派发前解析，按轮随请求下发，密钥不落盘、不进日志。
+    provider_config: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         # 沙箱与转录交接成对出现：只有一个，说明调用方拼错了。
@@ -191,6 +195,10 @@ class ChatRequest:
                 body["live_join"] = True
         if self.state_mirror is not None and not self.sandbox:
             body["state_mirror"] = dict(self.state_mirror)
+        if is_ext_model(self.model):
+            if not self.provider_config:
+                raise ExternalProviderUnavailable("外部模型缺少 provider_config")
+            body["provider_config"] = dict(self.provider_config)
         return body
 
 

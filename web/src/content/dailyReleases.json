@@ -1,5 +1,321 @@
 [
   {
+    "date": "2026-12-23",
+    "title": "点了「同意」就由 AI 员工接着做 等 20 项更新",
+    "items": [
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "系统提示词去重，牵头规则只发一次，统一互相矛盾的说法",
+        "prs": [
+          806
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "点了「同意」就由 AI 员工接着做",
+        "prs": [
+          819
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "sweep staging directories left by interrupted switches",
+        "prs": [
+          820
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "重启后等拿到平台的探测模型再做定时健康检查",
+        "prs": [
+          821
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "任务的占位会话不再记成本人的私聊",
+        "prs": [
+          822
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "keep files and session state out of working directories",
+        "prs": [
+          824
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "运行时告警写明原因，短暂异常不再通知",
+        "prs": [
+          825
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "驱动活着不再把模型探活失败的运行时标成健康",
+        "prs": [
+          826
+        ]
+      },
+      {
+        "type": "new",
+        "area": "systems",
+        "text": "业务系统契约支持「任一权限码即可」（x-permission-any）",
+        "prs": [
+          827
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "OpenCode 节点按登录的套餐上报模型并选检查模型",
+        "prs": [
+          828
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "runtime",
+        "text": "upload large files in small blocks on slow networks",
+        "prs": [
+          829
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "feishu",
+        "text": "飞书授权失效后可以按现在的范围重新授权",
+        "prs": [
+          831
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "新版本提前准备好，空闲时再切换",
+        "prs": [
+          832
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "给我的建议——本人看自己怎么用 AI 员工、哪里可以改",
+        "prs": [
+          833
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "切换由节点自己在后台等空闲，最多三天",
+        "prs": [
+          835
+        ]
+      },
+      {
+        "type": "new",
+        "area": "tasks",
+        "text": "每日进展改成只发给被卡住的人的私聊汇总",
+        "prs": [
+          836
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "给我的建议改版——重点放前面，原话和改法对照着看",
+        "prs": [
+          837
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "AI 员工页加快捷入口，使用统计加 7/30/90 天并跟随顶栏时区",
+        "prs": [
+          838
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "排行前三名加奖牌，四个列表适配手机，筛选区可折叠",
+        "prs": [
+          840
+        ]
+      },
+      {
+        "type": "new",
+        "area": "console",
+        "text": "手机上四个列表改成紧凑的两到三行",
+        "prs": [
+          841
+        ]
+      }
+    ]
+  },
+  {
+    "date": "2026-12-22",
+    "title": "一轮长时间没动静时主动提醒，追问时更新排队卡片 等 18 项更新",
+    "items": [
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "更新中英文 README 定位、场景与 v2 顶图",
+        "prs": [
+          800
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "没人接的任务退回提出人处理，可以转给别人、有话要问",
+        "prs": [
+          801
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "Upgrade Claude Opus and Sonnet to 5.6",
+        "prs": [
+          802
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "手动触发的发布从发布记录认出实际发的提交",
+        "prs": [
+          803
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "私聊里说了要建群，调度员就发建群卡",
+        "prs": [
+          804
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "员工能搜到在自己私聊里建的任务",
+        "prs": [
+          805
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "一轮长时间没动静时主动提醒，追问时更新排队卡片",
+        "prs": [
+          807
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "tasks",
+        "text": "积压告警分清 worker 不够和对话被卡住的任务挡住",
+        "prs": [
+          808
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "runtime",
+        "text": "Park idle session worktrees and keep changes across repeated runtime switches",
+        "prs": [
+          809
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "Turn off background Git maintenance in the parking tests",
+        "prs": [
+          810
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "进度卡的「最近几步」认得带说明的工具行",
+        "prs": [
+          811
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "进度卡写出具体是哪个工具，步数不再多算图标",
+        "prs": [
+          812
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "Resume interrupted workspace transfers instead of failing the switch",
+        "prs": [
+          813
+        ]
+      },
+      {
+        "type": "improved",
+        "area": "platform",
+        "text": "Park idle session worktrees for every AI employee",
+        "prs": [
+          814
+        ]
+      },
+      {
+        "type": "new",
+        "area": "runtime",
+        "text": "工作区收发文件不再限定 7 种扩展名",
+        "prs": [
+          815
+        ]
+      },
+      {
+        "type": "new",
+        "area": "feishu",
+        "text": "被 @ 时补拉群聊历史，刚进群也看得到上文",
+        "prs": [
+          816
+        ]
+      },
+      {
+        "type": "new",
+        "area": "platform",
+        "text": "silent-only service account delivery without a group",
+        "prs": [
+          817
+        ]
+      },
+      {
+        "type": "fixed",
+        "area": "platform",
+        "text": "keep the system prompt when compacting a conversation",
+        "prs": [
+          818
+        ]
+      }
+    ]
+  },
+  {
     "date": "2026-12-21",
     "title": "按状态同步个人助理飞书千人千面悬浮菜单 等 12 项更新",
     "items": [

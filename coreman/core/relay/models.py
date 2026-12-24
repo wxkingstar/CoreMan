@@ -12,7 +12,18 @@ from collections.abc import Sequence
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import EFFORT_LEVELS, ModelCatalog, RelayServer
+from coreman.core.db.models import (
+    EFFORT_LEVELS,
+    ModelCatalog,
+    RelayProviderBinding,
+    RelayServer,
+    RuntimeNode,
+)
+from coreman.core.relay.custom_providers import (
+    ext_models_for_relay,
+    is_ext_model,
+    parse_ext_model,
+)
 from coreman.core.runtime_nodes.common import BACKENDS as BACKENDS
 from coreman.core.runtime_nodes.common import Backend as Backend
 
@@ -69,6 +80,8 @@ ANTIGRAVITY_EXTRA_EFFORTS: dict[str, frozenset[str]] = {
     "gemini-4-neon": _XHIGH,
     "gemini-4-hydrogen": _XHIGH,
 }
+# OpenCode Go 套餐的模型名前缀。
+OPENCODE_GO = "opencode/opencode-go/"
 # 快照日期后缀：claude-haiku-4-5-20251001、gpt-5.2-2025-12-11。
 _SNAPSHOT_SUFFIX = re.compile(r"-(?:\d{8}|\d{4}-\d{2}-\d{2})$")
 
@@ -92,13 +105,62 @@ def catalog_sorted(rows: Sequence[ModelCatalog]) -> list[ModelCatalog]:
     return sorted(rows, key=lambda r: (-r.sort_order, r.model))
 
 
-def effective_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
-    """relay 的有效模型集：inherit 取 provider 下未退役的全部，restricted 取白名单与目录的交集。"""
+def usable_catalog(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> list[ModelCatalog]:
+    """去掉节点登录的套餐用不了的目录行。
+
+    OpenCode 能登录不同服务商的套餐，节点只上报已登录套餐的模型。上报了别的套餐、一个
+    OpenCode Go 模型都没有，说明这台没登录 Go，去掉目录里的 Go 模型。其余情况不动：上报的
+    列表不是账号白名单，管理员手工加的模型照样能用。
+    """
+    if provider != "opencode" or not reported:
+        return list(catalog)
+    if any(m.startswith(OPENCODE_GO) for m in reported):
+        return list(catalog)
+    return [r for r in catalog if not r.model.startswith(OPENCODE_GO)]
+
+
+def subscription_models_allowed(relay: RelayServer, node: RuntimeNode | None = None) -> bool:
+    """该实例是否暴露节点本地订阅模型：管理员没有关闭，且节点 CLI 不是未登录/未安装。"""
+    if relay.allow_subscription_models is False:
+        return False
+    if node is None:
+        return True
+    cap = (node.capabilities or {}).get(relay.model_provider)
+    if not isinstance(cap, dict):
+        return True
+    if cap.get("installed") is False:
+        return False
+    return cap.get("login") != "required"
+
+
+def _subscription_models(relay: RelayServer, catalog: Sequence[ModelCatalog]) -> list[str]:
+    """本地订阅可用模型：inherit 取 provider 未退役全部，restricted 取白名单交集。"""
+    catalog = usable_catalog(relay.model_provider, relay.supported_models, catalog)
     mine = [r for r in catalog_sorted(catalog) if r.provider == relay.model_provider]
     if relay.supported_models_mode == "restricted":
         known = {r.model for r in mine}  # 含已退役
         return [m for m in (relay.supported_models or []) if m in known]
     return [r.model for r in mine if not r.retired]
+
+
+def effective_models(
+    relay: RelayServer,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+    *,
+    node: RuntimeNode | None = None,
+) -> list[str]:
+    """relay 的有效模型集：订阅模型（视开关与节点登录态）加显式绑定的外部模型。
+
+    外部模型不进入 inherit 自动继承集，必须通过 `relay_provider_bindings` 显式放行。
+    """
+    out: list[str] = []
+    if subscription_models_allowed(relay, node):
+        out.extend(_subscription_models(relay, catalog))
+    out.extend(ext_models_for_relay(relay, bindings, node=node))
+    return list(dict.fromkeys(out))
 
 
 def default_model(provider: str, catalog: Sequence[ModelCatalog]) -> str | None:
@@ -110,11 +172,71 @@ def default_model(provider: str, catalog: Sequence[ModelCatalog]) -> str | None:
     return mine[0].model if mine else None
 
 
-def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> bool:
+def reported_default_model(
+    provider: str, reported: Sequence[str] | None, catalog: Sequence[ModelCatalog]
+) -> str | None:
+    """上报了这些模型的节点用的默认模型：目录默认它用不了时，取它上报的、目录里排最前的一个。"""
+    usable = usable_catalog(provider, reported, catalog)
+    if len(usable) == len(catalog):
+        return default_model(provider, catalog)
+    return default_model(provider, [r for r in usable if r.model in (reported or [])])
+
+
+def relay_default_model(
+    relay: RelayServer,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+    *,
+    node: RuntimeNode | None = None,
+    include_external: bool = True,
+) -> str | None:
+    """这个实例的默认模型：有订阅模型时沿用目录规则，否则退回绑定的第一个外部模型。
+
+    `include_external=False` 给订阅模型的自动切换用：绝不把订阅模型自动改写成外部模型。
+    """
+    if subscription_models_allowed(relay, node):
+        return reported_default_model(relay.model_provider, relay.supported_models, catalog)
+    if not include_external:
+        return None
+    ext = ext_models_for_relay(relay, bindings, node=node)
+    return ext[0] if ext else None
+
+
+def _ext_model_flags(
+    model: str, bindings: Sequence[RelayProviderBinding] | None
+) -> dict[str, object] | None:
+    parsed = parse_ext_model(model)
+    if parsed is None or not bindings:
+        return None
+    _, slug, model_id = parsed
+    for binding in bindings:
+        provider = binding.__dict__.get("provider")
+        if provider is None or getattr(provider, "slug", None) != slug:
+            continue
+        for entry in provider.models or []:
+            if isinstance(entry, dict) and entry.get("id") == model_id:
+                return entry
+    return None
+
+
+def supports_effort(
+    model: str,
+    effort: str,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> bool:
     """该模型是否支持这个思考档位：xhigh / max 看目录标记，其余档位都支持。
 
-    同一 model 可挂在多个 provider 下，任一行支持即可。
+    同一 model 可挂在多个 provider 下，任一行支持即可；外部模型看绑定的供应商模型登记。
     """
+    if is_ext_model(model):
+        if effort == "xhigh":
+            entry = _ext_model_flags(model, bindings)
+            return bool(entry and entry.get("supports_xhigh"))
+        if effort == "max":
+            entry = _ext_model_flags(model, bindings)
+            return bool(entry and entry.get("supports_max"))
+        return True
     if effort == "xhigh":
         return any(r.model == model and r.supports_xhigh for r in catalog)
     if effort == "max":
@@ -122,10 +244,15 @@ def supports_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) ->
     return True
 
 
-def fit_effort(model: str, effort: str, catalog: Sequence[ModelCatalog]) -> str:
+def fit_effort(
+    model: str,
+    effort: str,
+    catalog: Sequence[ModelCatalog],
+    bindings: Sequence[RelayProviderBinding] | None = None,
+) -> str:
     """模型支持的、不超过 effort 的最高档位（与 Claude Code 对不支持档位的处理一致）。"""
     for level in reversed(EFFORT_LEVELS[: EFFORT_LEVELS.index(effort) + 1]):
-        if supports_effort(model, level, catalog):
+        if supports_effort(model, level, catalog, bindings):
             return level
     return effort
 

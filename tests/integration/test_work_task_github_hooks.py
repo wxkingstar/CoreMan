@@ -473,6 +473,102 @@ def test_deployed_sha_of_manual_runs_comes_from_the_title():
     assert github_hooks.deployed_sha({**head, "trigger": "workflow_dispatch"}) == ""
 
 
+DEPLOYED = "d" * 40
+
+
+def _release_api(
+    *, record: dict | None = None, states: tuple[str, ...] = ("success",), code: int = 200
+) -> tuple[httpx.AsyncClient, list[str]]:
+    """只有发布记录和比较提交两类接口的 GitHub；返回 (客户端, 比较过的提交)。"""
+    compared: list[str] = []
+    row = {
+        "id": 9,
+        "sha": DEPLOYED,
+        "task": "release",
+        "environment": "prod",
+        "creator": {"login": "github-actions[bot]"},
+        "payload": {"run_id": 42, "run_attempt": 1},
+        **(record or {}),
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path == f"/repos/{REPO.lower()}/deployments":
+            assert dict(request.url.params)["environment"] == "prod"
+            assert dict(request.url.params)["task"] == "release"
+            return httpx.Response(code, json=[row])
+        if path == f"/repos/{REPO.lower()}/deployments/9/statuses":
+            return httpx.Response(200, json=[{"state": s} for s in states])
+        assert "/compare/" in path, path
+        compared.append(path.rsplit("/", 1)[1])
+        return httpx.Response(200, json={"status": "ahead"})
+
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler)), compared
+
+
+async def test_manual_deploy_is_identified_by_its_release_record(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """正式发布的运行标题只有 workflow 名，实际发的提交在流水线写的发布记录里。"""
+    lead, cipher, alice, bob, staff, turn, fake, row = await _group(db_session, monkeypatch)
+    await _pr_open(db_session, row, lead, turn)
+    row.delivery = {**row.delivery, "stage": "merged", "merge_sha": MERGE_SHA}
+    before = list(row.delivery.get("history") or [])
+    await _finish_runs(db_session, row)
+    cfg = github_hooks.Config(token="t0ken", deploy={"*": {"prod": "ship"}})
+    manual = _run(42, "ship", "completed", "success", "e" * 40)
+    manual["workflow_run"].update(event="workflow_dispatch", display_title="ship", run_attempt=1)
+    http, compared = _release_api()
+    await _event(db_session, "workflow_run", manual)
+    assert await github_hooks.tick(db_session, utcnow(), cfg, http) == 1
+    entry = row.delivery["deployments"][-1]
+    assert (entry["env"], entry["conclusion"]) == ("prod", "success")
+    assert (entry["sha"], entry["merge_sha"]) == (DEPLOYED, MERGE_SHA)
+    # 比较的是实际发的提交，不是触发时的默认分支。
+    assert compared == [f"{MERGE_SHA}...{DEPLOYED}"]
+    # 发布记录不等于有人批准或验收：阶段不动。
+    assert row.delivery["stage"] == "merged"
+    assert list(row.delivery.get("history") or []) == before
+
+
+@pytest.mark.parametrize(
+    "api",
+    [
+        {"code": 403},
+        {"record": {"payload": {"run_id": 41, "run_attempt": 1}}},
+        {"record": {"payload": {"run_id": 42, "run_attempt": 2}}},
+        {"record": {"payload": ""}},
+        {"record": {"task": "deploy"}},
+        {"record": {"environment": "sand"}},
+        {"record": {"creator": {"login": "someone"}}},
+        {"states": ()},
+        {"states": ("failure",)},
+        {"states": ("failure", "success")},
+    ],
+)
+async def test_release_record_that_does_not_match_stays_unconfirmed(api):
+    run = {
+        "id": 42,
+        "run_attempt": 1,
+        "event": "workflow_dispatch",
+        "display_title": "ship",
+        "conclusion": "success",
+        "head_sha": "e" * 40,
+    }
+    http, _ = _release_api(**api)
+    assert await github_hooks.released_sha(http, "t", REPO.lower(), "prod", run) == ""
+
+
+async def test_release_record_superseded_by_a_later_one_still_counts():
+    run = {"id": 42, "event": "workflow_dispatch", "conclusion": "success"}
+    http, _ = _release_api(states=("inactive", "success"))
+    assert await github_hooks.released_sha(http, "t", REPO.lower(), "prod", run) == DEPLOYED
+    # 没成功的发布、没配令牌：不认。
+    failed = {**run, "conclusion": "failure"}
+    assert await github_hooks.released_sha(http, "t", REPO.lower(), "prod", failed) == ""
+    assert await github_hooks.released_sha(http, None, REPO.lower(), "prod", run) == ""
+
+
 async def test_old_events_are_swept(db_session, monkeypatch: pytest.MonkeyPatch):
     old = await _event(db_session, "push", {"ref": "refs/heads/x", "after": HEAD})
     fresh = await _event(db_session, "push", {"ref": "refs/heads/y", "after": HEAD})

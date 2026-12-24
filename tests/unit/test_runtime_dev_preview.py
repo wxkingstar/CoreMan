@@ -158,8 +158,19 @@ def test_up_explains_missing_compose_file(tmp_path, monkeypatch, capsys):
         )
     )
     monkeypatch.chdir(tree)
+    # 没有 dev/ 时连同搭建约定一起给，不用再跑一次 guide。
     assert devpreview.main(["--config", str(config), "up"]) == 1
-    assert "dev/compose.yaml" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert "仓库里没有 dev/compose.yaml" in err and devpreview.SETUP_GUIDE.strip() in err
+    assert devpreview.main(["--config", str(config), "guide"]) == 0
+    assert capsys.readouterr().out == devpreview.SETUP_GUIDE
+
+
+def test_setup_guide_matches_the_copy_sent_to_older_nodes():
+    """节点不能 import coreman，搭建约定各存一份；改了一边就要改另一边。"""
+    from coreman.core.prompting.defaults import DEV_SETUP_GUIDE
+
+    assert devpreview.SETUP_GUIDE == DEV_SETUP_GUIDE
 
 
 def test_main_says_when_node_has_no_preview(tmp_path, capsys):
@@ -201,9 +212,33 @@ def test_command_script_runs_release_python(tmp_path):
 def test_platform_keeps_the_capability_from_heartbeats():
     from coreman.api.routers.runtime_protocol import Capability
 
-    stored = Capability.model_validate({"dev_preview_v1": True}).model_dump()
-    assert stored["dev_preview_v1"] is True
-    assert Capability.model_validate({}).dev_preview_v1 is False
+    for name in ("dev_preview_v1", "dev_preview_guide_v1"):
+        assert Capability.model_validate({name: True}).model_dump()[name] is True
+        assert getattr(Capability.model_validate({}), name) is False
+
+
+async def test_rule_follows_what_the_node_declares():
+    from coreman.core.runtime_nodes import dev_preview
+
+    def session(capabilities):
+        async def get(model, key):
+            return NS(capabilities=capabilities)
+
+        return NS(get=get)
+
+    relay = NS(runtime_node_id="n1")
+    on = {"dev_preview_v1": True}
+    guide = {**on, "dev_preview_guide_v1": True}
+    assert await dev_preview.rule(session({"claude": guide}), None, "claude") == ""
+    assert await dev_preview.rule(session({}), relay, "claude") == ""
+    assert await dev_preview.rule(session({"claude": guide}), relay, "codex") == ""
+    assert await dev_preview.rule(
+        session({"claude": guide}), relay, "claude"
+    ) == dev_preview.rule_text(True)
+    # 旧节点的 coreman-dev 没有 guide：约定照旧写全。
+    assert await dev_preview.rule(
+        session({"claude": on}), relay, "claude"
+    ) == dev_preview.rule_text(False)
 
 
 def test_docker_path_expands_home(tmp_path, monkeypatch):

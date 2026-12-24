@@ -198,6 +198,27 @@ def test_idle_time_survives_a_switch_that_refreshes_directory_times(repo):
     assert not tree.exists()
 
 
+@pytest.mark.parametrize("recorded", ["as_configured", "as_on_disk"])
+def test_refresh_prunes_worktrees_whose_paths_differ_only_in_case(repo, recorded):
+    """节点配置里工作目录根的大小写和盘上不一样，仓库又是从 Linux 节点换过来的（没有
+    core.ignorecase）：Git 按字符串比路径，认不出这个 worktree，合并了也每轮都删不掉。"""
+    configured = repo.parent.with_name(repo.parent.name.swapcase()) / repo.name
+    if not configured.exists():
+        pytest.skip("盘区分大小写")
+    tree = worktree.ensure(repo, "moved")
+    commit_in(tree, "done.txt")
+    git(tree, "push", "-q", "origin", "coreman/session-moved:main")
+    make_idle(tree)
+    git(repo, "config", "--unset", "core.ignorecase")
+    admin = worktree.admin_dir(tree)
+    root = configured if recorded == "as_configured" else repo
+    (tree / ".git").write_text(f"gitdir: {root}/.git/worktrees/{admin.name}\n")
+    (admin / "gitdir").write_text(f"{root}/{worktree.DIRECTORY}/moved/.git\n")
+    worktree.refresh(configured)
+    assert not tree.exists()
+    assert "coreman/session-moved" not in git(repo, "branch")
+
+
 def test_worktree_without_a_use_mark_starts_counting_from_its_directory_time(repo):
     """升级前建的 worktree 没有记号：第一次刷新按目录时间补上，之后目录时间再变也不重新计时。"""
     tree = worktree.ensure(repo, "legacy")
@@ -232,6 +253,48 @@ def test_tracked_secret_named_file_dropped_by_an_old_switch_is_put_back_before_p
     assert not merged_tree.exists()
     assert (open_tree / ".env.example").read_text() == "KEY=\n"
     assert (open_tree / "work.txt").read_text() == "changed"
+
+
+@pytest.mark.parametrize("second_line", [False, True])
+def test_worktree_left_without_files_by_an_old_double_switch_is_restored(repo, second_line):
+    """早先连着换两次机留下的：文件都没了，「全删了」存成了引用。合并了的闲置清理时照常删；没合并的
+    先不检出，用到时文件都回来；里面另有未跟踪文件的不动。"""
+    merged, ahead, mixed = (worktree.ensure(repo, f"s{n}") for n in range(3))
+    commit_in(ahead, "work.txt")
+    (mixed / "draft.txt").write_text("新写的")
+    for tree in (merged, ahead, mixed):
+        for name in git(tree, "ls-files").splitlines():
+            (tree / name).unlink()
+        assert worktree.save_uncommitted(repo, tree)
+    ref = f"{worktree.UNCOMMITTED_REF}/s1"
+    if second_line:
+        mark = worktree.admin_dir(ahead) / worktree.REBUILD_MARK
+        mark.write_text(f"{git(ahead, 'rev-parse', 'HEAD')}\n{git(repo, 'rev-parse', ref)}\n")
+    make_idle(merged, ahead, mixed)
+    worktree.refresh(repo)
+    assert not merged.exists()
+    assert not (ahead / "work.txt").exists() and worktree.unrestored(ahead)
+    assert (mixed / "draft.txt").exists() and len(list(mixed.iterdir())) == 2
+    assert worktree.ensure(repo, "s1") == ahead
+    assert (ahead / "work.txt").exists() and git(ahead, "status", "--porcelain") == ""
+
+
+def test_failed_restore_keeps_the_mark_and_stops_the_turn(repo):
+    """文件没检出成：这一轮报错，标记留着，下一轮再检出，不在没有文件的目录里开工。"""
+    tree = worktree.ensure(repo, "s1")
+    mark = worktree.admin_dir(tree) / worktree.REBUILD_MARK
+    mark.write_text(git(tree, "rev-parse", "HEAD") + "\n")
+    names = git(tree, "ls-files").splitlines()
+    for name in names:
+        (tree / name).unlink()
+    lock = worktree.admin_dir(tree) / "index.lock"
+    lock.touch()
+    with pytest.raises(worktree.OperationError):
+        worktree.ensure(repo, "s1")
+    assert mark.exists()
+    lock.unlink()
+    worktree.ensure(repo, "s1")
+    assert all((tree / name).exists() for name in names) and not mark.exists()
 
 
 def test_refresh_prunes_squash_merged_and_remotely_deleted_branches(repo, remote):

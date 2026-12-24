@@ -133,7 +133,7 @@ POST /api/infra/tasks/run
 ```
 
 - **`allowed_writes`（不论是否静默）**：这次允许的写操作。名单外的写操作在平台代理处直接拒绝，记业务系统调用 `outcome = not_allowed`，`writes` 里状态 `not_allowed`，不发确认卡；名单里的照常发确认卡。不带表示不限（兼容现有调用方）；空列表 422（空列表不参与签名，删掉它就成了不限）；格式不对 422。非静默时不要求在静默清单里。
-- **`silent: true`**：`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式也支持，见 [群承接模式](#群承接模式)。
+- **`silent: true`**：`allowed_writes` 必填（不带 422）。有任何一项不在调用方的静默清单里（含没配清单），整个任务回退成普通模式：发私聊、写操作发确认卡，`allowed_writes` 照常收窄；不按项拆分（[「仅静默」承接](#仅静默承接)没有地方可发，直接 422）。`api_tasks.silent` 存实际生效的值，`api_tasks.silent_unregistered` 记没登记的项；任务视图 `silent` 为 `false`，`silent_fallback` 为 `{"reason": "not_registered", "unregistered": [...]}`。群承接模式也支持，见 [群承接模式](#群承接模式)。
 - **飞书里什么都不发**：不发「在某系统里发起」、不发回复（流带 `_silent`，网关不推，收尸也不补发）、不发确认卡、开轮前复核没通过也不在私聊里说明、进程丢了也不发「异常中断」。结果只经查询接口返回。
 - **名单里的写操作直接执行**：经平台代理以员工身份执行（委托令牌和确认后执行一样），不发卡，结果当场回给 AI 员工；业务系统调用记录 `outcome` 为 `silent_ok` / `silent_http_error` / `silent_unreachable`，`writes` 里带 `"silent": true`。批量写不支持。
 - **不能问人**：这一轮只注入员工已保存的凭证，不挂求助同事、个人工具、个人定时任务、群文档、任务平台、凭证索取、云产品代理；模型发起提问（AskUserQuestion）时任务按失败结束，`error_code` 为 `user_input_required`，题面留在 `reply` 里。查询接口不会出现 `waiting_user`。本轮块写明静默执行、能做哪几项写操作。
@@ -185,3 +185,25 @@ coreman clients group-remove monitor <配置 id> --yes
 ```
 
 需要数据库迁移 `0135`，节点不用升级。设计见 [2026-11-25-api-client-group-delivery.md](../superpowers/specs/2026-11-25-api-client-group-delivery.md)。
+
+### 「仅静默」承接
+
+后台任务没有「哪位员工」，结果也不进群，只要 AI 员工把结果写回业务系统。这时在「API 调用方 → 服务账号承接」里选「仅静默」，承接配置可以不选群（`chat_id` 为空），只指定 AI 员工和服务账号，每个（调用方, AI 员工）最多一条。
+
+```bash
+POST /api/infra/tasks/run
+{"bot_key": "demo-bot", "prompt": "给线索 8812 评分并写回", "silent": true, "allowed_writes": ["profile_admin.saveAudienceDraft"], "request_id": "lead-8812"}
+```
+
+- 身份规则同群承接：固定是配置里的服务账号，不要求飞书身份、私聊过和使用白名单；开轮前复核配置仍在、服务账号仍可用。
+- 必须带 `silent: true`（漏了 422）；写操作有没登记进静默清单的直接 422，不回退：没有群也没有私聊，确认卡无处可发。
+- 固定跑在任务自己的独立会话里（`new_session` 传 `false` 422），飞书里什么都不发；写操作以服务账号的身份直接执行。
+- 同一个调用方、AI 员工和服务账号最多 20 个任务未结束，超出 429 `queue_full`。
+- 查询返回 `conversation: {"target": "none", "new_session": true}`；`GET /api/infra/tasks/run` 的 `groups` 不含它。
+- 只配了「仅静默」时，带 `user` 的请求照旧代员工发起。也配了群时，带 `chat_id` 的进群，不带 `chat_id` 的静默任务和图片算「仅静默」的，带 `user` 仍是 422。
+
+```bash
+coreman clients group-add growth --bot demo-bot --silent-only --service-user svc-demo
+```
+
+需要数据库迁移 `0218`（发布顺序：先迁移 → 升级 Worker → 升级 API），节点不用升级。

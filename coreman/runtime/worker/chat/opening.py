@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from coreman.core import workspace_files
 from coreman.core.api_tasks import groups as api_groups
 from coreman.core.api_tasks.service import SILENT_KEY, parse_client_session_key
 from coreman.core.assistants import platform_turns
@@ -66,6 +67,7 @@ from coreman.runtime.worker.replies import open_stream
 from coreman.runtime.worker.stream_writer import StreamWriter
 
 if TYPE_CHECKING:
+    from coreman.core.chat.group_observe import Line
     from coreman.core.chat.handoff import Summarizer
 
 
@@ -192,20 +194,58 @@ class OpenStage(ChatStageBase):
             delay = min(delay * 2, self.SUPERSEDE_POLL_MAX_SECONDS)
 
     async def _read_group_cards(self, ctx: TaskContext, intake: Intake) -> None:
-        """开轮之前把群聊记录里别的机器人卡片的正文读好：开轮时持有 bot 行锁，不能去飞书读。
+        """开轮之前把群聊记录备好：开轮时持有 bot 行锁，不能去飞书读。
+
+        读好记录里别的机器人卡片的正文；被 @ 而平台存的记录太少（刚进群、没开旁听）时，
+        去飞书补拉一段。
 
         只是让群聊记录更完整，读不到或出了意外都不拦这一轮。
         """
-        from coreman.core.chat import group_observe
+        from coreman.core.chat import group_history, group_observe
 
-        if intake.chat_type != "group" or not group_observe.observing(intake.bot):
+        ctx.group_history = None
+        if intake.chat_type != "group" or intake.bot.platform != "feishu":
             return
+        lines: list[Line] = []
         try:
-            async with ctx.session_factory() as session:
-                lines = await group_observe.transcript(session, intake.bot, intake.chat_id)
-            await group_observe.read_cards(lines, intake.bot, intake.chat_id, ctx.cipher)
+            if group_observe.observing(intake.bot):
+                async with ctx.session_factory() as session:
+                    lines = await group_observe.transcript(session, intake.bot, intake.chat_id)
+                await group_observe.read_cards(lines, intake.bot, intake.chat_id, ctx.cipher)
+            if len(lines) < group_history.ENOUGH_LINES and self._asked_in_group(ctx, intake):
+                ctx.group_history = await self._fetch_group_history(ctx, intake)
         except Exception as exc:  # noqa: BLE001 见上
             ctx.log.warning("group_cards_read_failed", error_type=type(exc).__name__)
+
+    @staticmethod
+    def _asked_in_group(ctx: TaskContext, intake: Intake) -> bool:
+        """这一轮是有人在群里直接对它说话，不是插话、调度、求助、任务平台或业务系统发起的。"""
+        elsewhere = ("origin", "collaboration_id", "human_collaboration_id", "work_task_id")
+        return (
+            intake.bot.kind == "standard"
+            and intake.inbound.kind == "message"
+            and not any(ctx.task.payload.get(key) for key in (*elsewhere, "api_task_id"))
+        )
+
+    @staticmethod
+    async def _fetch_group_history(ctx: TaskContext, intake: Intake) -> list[Line] | None:
+        """补拉这条消息之前的群聊记录；一条都没有时也返回 None，照旧用平台自己存的。"""
+        from coreman.core.chat import group_history
+
+        event = ((intake.inbound.payload or {}).get("raw") or {}).get("event") or {}
+        message = event.get("message") or {}
+        message_id, sent_at = message.get("message_id"), message.get("create_time")
+        if not message_id or not sent_at:
+            return None
+        lines = await group_history.fetch(
+            intake.bot,
+            intake.chat_id,
+            ctx.cipher,
+            message_id=str(message_id),
+            before=datetime.fromtimestamp(int(sent_at) / 1000, UTC),
+            thread_id=message.get("thread_id"),
+        )
+        return lines or None
 
     async def _issue_ahead(self, ctx: TaskContext, intake: Intake, relay: RelayServer) -> None:
         """开轮之前把外部签发方的业务系统令牌签好：开轮时持有 bot 行锁，不能等签发方。
@@ -743,7 +783,9 @@ class OpenStage(ChatStageBase):
             ctx.turn_notes.append(SOLO_NOTE)
         from coreman.core.chat import group_observe
 
-        if intake.chat_type == "group" and group_observe.observing(bot):
+        if ctx.group_history is not None:
+            ctx.turn_notes.append(group_observe.transcript_note(ctx.group_history))
+        elif intake.chat_type == "group" and group_observe.observing(bot):
             # 开了旁听的机器人看得到整段群聊：@ 它的回合和主动插话的回合都带上最近的记录。
             # 本轮这条消息已在正文里，记录里去掉，免得模型分不清哪条是本轮要处理的。
             interject = ctx.task.payload.get("origin") == "observe"
@@ -771,9 +813,15 @@ class OpenStage(ChatStageBase):
                 ctx.turn_notes.append(await self._dispatch_note(session, ctx, intake, texts))
         from coreman.runtime.worker.chat import work
 
+        lead_rules = ""
         if work.code_of(intake.session_key):
             # 调度员派的任务：每轮都带上任务和回复规则，再记一笔「开始处理」。
             await work.drive_follow_up(session, ctx, intake)
+            lead_rules = await work.lead_rules(session, intake)
+            if lead_rules and (joined or backend not in work.RESENDS_SYSTEM_PROMPT):
+                # 这一轮的 system prompt 到不了模型：牵头规则写进本轮块，每轮带全文。
+                ctx.turn_notes.append(lead_rules)
+                lead_rules = ""
             work_note = await work.note(session, ctx, intake)
             if work_note:
                 ctx.turn_notes.append(work_note)
@@ -1026,6 +1074,8 @@ class OpenStage(ChatStageBase):
                     extra += work_task_tools.ASSISTANT_POLICY
                 else:
                     extra += work_task_tools.POLICY
+                    if not in_work:
+                        extra += work_task_tools.CHAT_POLICY
                 from coreman.core.work_tasks import group_create
 
                 if private_tasks:
@@ -1038,6 +1088,7 @@ class OpenStage(ChatStageBase):
                     extra += runtime_switch.POLICY
                 if in_work:
                     extra += agent_tools.TASK_POLICY
+            extra += lead_rules
             from coreman.runtime.worker.chat import credentials
 
             if unattended or discussion:
@@ -1134,8 +1185,9 @@ class OpenStage(ChatStageBase):
             access.prompt,
             extra,
             memory_dir=await memory.prompt_dir(session, relay, backend, bot.working_dir),
-            dev_preview=bot.dev_mode and await dev_preview.supported(session, relay, backend),
+            dev_preview=await dev_preview.rule(session, relay, backend) if bot.dev_mode else "",
             background_tasks=await self._background_prompt(session, intake, relay, backend),
+            file_storage=await workspace_files.offered(session, bot, relay, backend),
         )
         turn_context = build_turn_context(
             tag=tag,
@@ -1174,8 +1226,19 @@ class OpenStage(ChatStageBase):
         mirror = (
             None
             if skip_mirror
-            else await state_mirror.request_field(session, ctx.settings_store, bot, relay, backend)
+            else await state_mirror.request_field(
+                session,
+                ctx.settings_store,
+                bot,
+                relay,
+                backend,
+                info.relay_session_id,
+                ctx.session_store_ready,
+            )
         )
+        from coreman.core.relay.custom_providers import resolve_provider_config
+
+        provider_config = await resolve_provider_config(session, relay, intake.model, ctx.cipher)
         request = ChatRequest(
             model=intake.model,
             system_prompt=system_prompt,
@@ -1196,6 +1259,7 @@ class OpenStage(ChatStageBase):
             live_deadline=live.deadline if live else None,
             live_join=joined,
             state_mirror=mirror,
+            provider_config=provider_config,
         )
         if reuse is not None:
             # 正文沿用已经组装好的那一份（含下载好的媒体）。
@@ -1531,8 +1595,9 @@ class OpenStage(ChatStageBase):
         systems_prompt: str = "",
         extra: str = "",
         memory_dir: str = "",
-        dev_preview: bool = False,
+        dev_preview: str = "",
         background_tasks: bool = False,
+        file_storage: bool = False,
     ) -> str:
         """本轮的 system prompt（稳定段）。续跑时也使用当前配置与系统授权；身份在本轮块里。"""
         from coreman.core.prompting.rich_cards import rich_cards_prompt
@@ -1551,6 +1616,7 @@ class OpenStage(ChatStageBase):
             memory_dir=memory_dir,
             dev_preview=dev_preview,
             background_tasks=background_tasks,
+            file_storage=file_storage,
         )
 
     async def _dispatch_note(

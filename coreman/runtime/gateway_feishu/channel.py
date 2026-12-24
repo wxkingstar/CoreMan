@@ -78,6 +78,8 @@ TOASTS: dict[str, dict[str, str]] = {
     "busy_drop": {"type": "info", "content": "好的，不处理了"},
     "busy_bg_wait": {"type": "success", "content": "好的，等后台做完"},
     "busy_bg_stop": {"type": "info", "content": "正在停掉后台任务…"},
+    "quiet_wait": {"type": "success", "content": "好的，继续等"},
+    "quiet_stop": {"type": "info", "content": "正在停下…"},
     "provision_started": {"type": "success", "content": "正在开通，好了会在这里告诉你"},
     "provision_expired": {"type": "warning", "content": "这张卡片已失效，给我发条消息会收到新的"},
     "write_confirm": {"type": "success", "content": "已确认，正在执行…"},

@@ -105,6 +105,7 @@ type liveStart struct {
 	owner    string
 	deadline int64
 	private  bool
+	cleanup  *cleanupBox
 }
 
 type liveSession struct {
@@ -115,6 +116,7 @@ type liveSession struct {
 	deadline int64
 	model    string
 	private  bool
+	cleanup  func()
 	done     chan struct{} // closed once the process exited and the entry is gone
 
 	mu          sync.Mutex
@@ -277,7 +279,7 @@ func (f *taskFrames) stop() {
 func startLive(sessionID string, p *claudeProc, lines <-chan string, model string, opts *liveStart) *liveSession {
 	s := &liveSession{
 		id: sessionID, p: p, lines: lines, owner: opts.owner, deadline: opts.deadline,
-		model: model, private: opts.private, done: make(chan struct{}),
+		model: model, private: opts.private, cleanup: opts.cleanup.take(), done: make(chan struct{}),
 	}
 	liveSessions.Lock()
 	if old := liveSessions.m[sessionID]; old != nil && !old.isEnded() {
@@ -480,6 +482,9 @@ func (s *liveSession) route(line string) {
 // finish runs once the process output ended (the process was reaped).
 func (s *liveSession) finish() {
 	<-s.p.exited
+	if s.cleanup != nil {
+		s.cleanup()
+	}
 	s.p.mu.Lock()
 	crashed := s.p.exitedOpen
 	exitErr := s.p.exitErr

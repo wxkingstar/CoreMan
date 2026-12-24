@@ -149,7 +149,22 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		defer forkSources.Delete(req.SessionID)
 	}
 
+	providerCleanup := func() {}
+	if req.ProviderConfig != nil {
+		cleanup, err := setupClaudeProvider(&req)
+		if err != nil {
+			openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		providerCleanup = cleanup
+	}
+	cleanupBox := newCleanupBox(providerCleanup)
+	defer cleanupBox.run()
+
 	model := resolveModel(req.Model)
+	if req.ProviderConfig != nil && req.ProviderConfig.ModelID != "" {
+		model = req.ProviderConfig.ModelID
+	}
 	if model == "" {
 		model = defaultModel
 	}
@@ -193,6 +208,9 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	workingDir := req.WorkingDir
 	envVars := req.EnvVars
+	if req.ProviderConfig != nil {
+		envVars = claudeProviderEnv(envVars, req.ProviderConfig)
+	}
 	sessionID := req.SessionID
 	sessionStore.LogRequest(sessionID, &req)
 
@@ -200,7 +218,7 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	// set its deadline; other turns keep closing stdin after the message.
 	var live *liveStart
 	if req.Stream && !hasTools && sessionID != "" && req.LiveDeadline > 0 {
-		live = &liveStart{owner: req.LiveOwner, deadline: req.LiveDeadline, private: openai.PersonalPrivate(envVars)}
+		live = &liveStart{owner: req.LiveOwner, deadline: req.LiveDeadline, private: openai.PersonalPrivate(envVars), cleanup: cleanupBox}
 		withCeiling := make(map[string]string, len(envVars)+1)
 		for k, v := range envVars {
 			withCeiling[k] = v
@@ -274,6 +292,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			// Tool starts carry x_target (what the call acts on) for the
 			// platform's tool trace.
 			"tool_trace_v1": true,
+			// Per-turn external provider_config via the loopback proxy.
+			"custom_provider_v1": true,
 		},
 	})
 }

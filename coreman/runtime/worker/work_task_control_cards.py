@@ -64,6 +64,37 @@ async def _after_recall(
     return "work_task_resumed"
 
 
+async def pause(session: AsyncSession, row: WorkTask, user: User, *, reason: str) -> None:
+    """停掉执行员工正在跑的那一轮，任务停在「已暂停」。调用方已核对权限和状态。"""
+    assert row.assignee_bot_id is not None
+    live = await session.scalars(
+        select(Task.id).where(
+            Task.bot_id == row.assignee_bot_id,
+            Task.session_key == work_session_key(row.code),
+            Task.status.in_(tasks.OPEN),
+        )
+    )
+    for turn_id in live:
+        await tasks.request_cancel(session, turn_id, reason)
+    from coreman.core.chat import background_runs
+
+    # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
+    await background_runs.close_for_session(
+        session, row.assignee_bot_id, work_session_key(row.code), "user"
+    )
+    row.status = "waiting"
+    row.waiting_on = {"kind": "paused", "human_text": f"{name_of(user)}暂停了"}
+    add_event(
+        session,
+        row,
+        kind="comment",
+        actor_type="human",
+        actor_id=str(user.id),
+        human_text=f"{name_of(user)}暂停了这件事",
+        detail={"paused": True},
+    )
+
+
 async def handle(
     session: AsyncSession,
     ctx: TaskContext,
@@ -92,32 +123,7 @@ async def handle(
     if verb == "pause":
         if progress.is_paused(row):
             return "expired"
-        live = await session.scalars(
-            select(Task.id).where(
-                Task.bot_id == row.assignee_bot_id,
-                Task.session_key == work_session_key(row.code),
-                Task.status.in_(tasks.OPEN),
-            )
-        )
-        for turn_id in live:
-            await tasks.request_cancel(session, turn_id, "有人在进展卡上点了暂停")
-        from coreman.core.chat import background_runs
-
-        # 说完一句、后台任务还在跑的那一轮：后台阶段一并关掉。
-        await background_runs.close_for_session(
-            session, row.assignee_bot_id, work_session_key(row.code), "user"
-        )
-        row.status = "waiting"
-        row.waiting_on = {"kind": "paused", "human_text": f"{name_of(user)}暂停了"}
-        add_event(
-            session,
-            row,
-            kind="comment",
-            actor_type="human",
-            actor_id=str(user.id),
-            human_text=f"{name_of(user)}暂停了这件事",
-            detail={"paused": True},
-        )
+        await pause(session, row, user, reason="有人在进展卡上点了暂停")
         result = "work_task_paused"
     else:
         if not progress.is_paused(row):
@@ -135,6 +141,11 @@ async def handle(
             human_text=f"{name_of(user)}让这件事继续推进",
             detail={"paused": False},
         )
+        if service.holds(row):
+            # 暂停前在等人批准：那张卡仍有效，接着等他，点了才交回员工。
+            service.wait_on_ask(row)
+            await progress.refresh(session, row, base_url=ctx.public_base_url)
+            return "work_task_resumed"
         if row.assignee_bot_id != row.dispatcher_bot_id and row.origin_event_id is not None:
             # 交给员工直接办的事：交回它接着做，回复照常挂在群里原来那条消息下面。
             note = f"{name_of(user)}在进展卡上点了「继续推进」：接着把这件事做完。"

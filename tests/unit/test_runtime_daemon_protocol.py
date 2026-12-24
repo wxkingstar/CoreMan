@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import fcntl
 import json
 import time
 from types import SimpleNamespace
@@ -241,3 +242,66 @@ def test_heartbeat_reports_the_git_hosts_the_agent_enforces(node):
     agent = module.RuntimeAgent(node, "claude", "relay-1")
     assert node.heartbeat_body()["git_hosts"] == ["github.com", "git.corp.example"]
     assert agent.git_hosts == set(node.heartbeat_body()["git_hosts"])
+
+
+async def test_daemon_leaves_for_a_switch_only_when_idle(node):
+    async def refresh_live(*, force=False):
+        return None
+
+    node.refresh_live = refresh_live
+    assert not await node.leave_for_switch()  # nobody is waiting
+    with (node.data_dir / "switch.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        work = asyncio.create_task(asyncio.sleep(60))
+        node.tasks["c1"] = work
+        assert not await node.leave_for_switch()
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+        node.live_table.sessions = {0: [SimpleNamespace(session_id="s1")]}
+        node.live_table.ids = lambda: ["s1"]
+        assert not await node.leave_for_switch()  # a session still working in the background
+        node.live_table.ids = lambda: []
+
+        node.state_mirror.active["/w"] = 1
+        assert not await node.leave_for_switch()  # its state is still being uploaded
+        node.state_mirror.active.clear()
+
+        assert await node.leave_for_switch()
+    state = json.loads((node.data_dir / "state.json").read_text())
+    assert state["leaving"] and state["idle_switch"] and not state["online"]
+
+
+async def test_polls_are_short_while_a_switch_is_waiting(node):
+    waits = []
+
+    async def api(path, body, *, retry=False, budget=None):
+        waits.append(body["wait"])
+        return {"commands": [], "cancelled": [], "protocol": 2}
+
+    node.api = api
+    await node.poll_once()
+    with (node.data_dir / "switch.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        await node.poll_once()
+    assert waits == [module.POLL_WAIT_SECONDS, module.SWITCH_POLL_WAIT_SECONDS]
+
+
+async def test_daemon_brings_back_a_missing_switch_waiter(node, monkeypatch):
+    spawned = []
+    monkeypatch.setattr(
+        module.install_service, "spawn_waiter", lambda *args: spawned.append(args[1])
+    )
+    release = node.data_dir / "release-new"
+    release.mkdir()
+    node.ensure_switch_waiter()
+    assert not spawned  # nothing was asked for
+    (node.data_dir / "prepared.json").write_text(json.dumps({"release": str(release)}))
+    (node.data_dir / "switch.json").write_text("{}")
+    with (node.data_dir / "switch.lock").open("a") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        node.ensure_switch_waiter()
+        assert not spawned  # one is waiting
+    node.ensure_switch_waiter()
+    assert spawned == [release]
+    assert node.heartbeat_body()["release_switch"]["outcome"] == "waiting"

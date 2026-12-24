@@ -14,6 +14,7 @@ export const MENU: readonly MenuItem[] = [
   { key: 'statistics', path: '/statistics' },
   { key: 'bots', path: '/bots' },
   { key: 'selfReminders', path: '/self-reminders' },
+  { key: 'myAdvice', path: '/my-advice' },
   { key: 'myAssistant', path: '/my-assistant' },
   { key: 'myFeishu', path: '/my-feishu' },
   { key: 'myWecom', path: '/my-wecom' },
@@ -21,6 +22,7 @@ export const MENU: readonly MenuItem[] = [
   { key: 'myApiTokens', path: '/my-api-tokens' },
   { key: 'relays', path: '/runtimes' },
   { key: 'autoSwitch', path: '/auto-switch', roles: ['ai_committee', 'platform_admin'] },
+  { key: 'modelProviders', path: '/model-providers', roles: ['ai_committee', 'platform_admin'] },
   { key: 'skills', path: '/skills' },
   { key: 'skillApprovals', path: '/skill-approvals', roles: ['ai_committee', 'platform_admin'] },
   { key: 'cron', path: '/cron' },
@@ -76,9 +78,9 @@ async function loadNeedsMe() {
 onMounted(loadNeedsMe)
 const groups = [
   { key: 'collaboration', keys: ['bots', 'workTasks', 'repoGates', 'batches', 'skills', 'cron', 'chatLogs'] },
-  { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders'] },
+  { key: 'personal', keys: ['myAssistant', 'myFeishu', 'myWecom', 'myCredentials', 'myApiTokens', 'selfReminders', 'myAdvice'] },
   { key: 'governance', keys: ['statistics', 'releaseNotes', 'skillApprovals', 'announcements', 'audit'] },
-  { key: 'platform', keys: ['relays', 'autoSwitch', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },
+  { key: 'platform', keys: ['relays', 'autoSwitch', 'modelProviders', 'runtime', 'assistants', 'knowledge', 'users', 'apps', 'systems', 'credentials', 'settings'] },
 ]
 function visible(item: MenuItem): boolean { return !item.roles || !!auth.user && item.roles.includes(auth.user.role as Role) }
 const visibleGroups = computed(() => groups.map(group => ({ ...group, items: group.keys.map(key => MENU.find(item => item.key === key)!).filter(visible) })).filter(group => group.items.length))

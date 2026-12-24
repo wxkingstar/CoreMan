@@ -262,7 +262,21 @@ def permissions_unknown(ctx: Context, loaded: service.Loaded, codes: service.Hel
 
 
 def visible(op: dict[str, Any], codes: service.Held | None) -> bool:
-    return codes is None or codes.allows(op.get("permission") or [])
+    if codes is None:
+        return True
+    if op.get("permission_any"):
+        return codes.allows_any(op["permission_any"])
+    return codes.allows(op.get("permission") or [])
+
+
+def required_codes(op: dict[str, Any]) -> list[str]:
+    """The codes the operation asks for: all of them, or one of them (see `match_any`)."""
+    return list(op.get("permission_any") or op.get("permission") or [])
+
+
+def match_any(op: dict[str, Any]) -> dict[str, str]:
+    """Marks codes of which one is enough, next to a list of them in a tool result."""
+    return {"permission_match": "any"} if op.get("permission_any") else {}
 
 
 async def access(
@@ -350,7 +364,8 @@ def permission_denied(
     `status`: the business system itself refused (403) although the catalog check passed or
     could not be made.
     """
-    required = list(op.get("permission") or [])
+    required = required_codes(op)
+    any_of = bool(op.get("permission_any"))
     missing = (
         [code for code in required if not codes.covers(code)] if codes is not None else required
     )
@@ -359,9 +374,17 @@ def permission_denied(
     else:
         message = "这个操作存在，但当前用户没有它要求的权限，平台没有调用业务系统。"
     if missing and status is None:
-        message += f"缺少权限码：{'、'.join(missing)}。"
+        message += (
+            f"需要以下权限码中的任意一个：{'、'.join(missing)}。"
+            if any_of
+            else f"缺少权限码：{'、'.join(missing)}。"
+        )
     elif required:
-        message += f"这个操作要求的权限码：{'、'.join(required)}。"
+        message += (
+            f"这个操作要求以下权限码中的任意一个：{'、'.join(required)}。"
+            if any_of
+            else f"这个操作要求的权限码：{'、'.join(required)}。"
+        )
     else:
         message += "目录里没有声明这个操作的权限码，按返回内容里的提示向用户说明。"
     return {
@@ -370,6 +393,7 @@ def permission_denied(
         "operation_id": operation_id,
         "required": required,
         "missing": missing,
+        **match_any(op),
         "message": message,
         "next": APPLY_RULES,
     }

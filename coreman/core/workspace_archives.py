@@ -93,9 +93,17 @@ def object_name(store: S3ObjectStore, identity: uuid.UUID) -> str:
 
 
 async def begin(
-    session: AsyncSession, cfg: Settings, *, bot_id: uuid.UUID, path: str, kind: str, now: datetime
+    session: AsyncSession,
+    cfg: Settings,
+    *,
+    bot_id: uuid.UUID,
+    path: str,
+    kind: str,
+    now: datetime,
+    purpose: str = "archive",
+    metadata: dict[str, Any] | None = None,
 ) -> WorkspaceArchive:
-    """发起分片上传并建记录；调用方负责提交。"""
+    """发起分片上传并建记录；调用方负责提交。metadata 随对象记录存着，合并完成后仍在。"""
     store, _ = stores(cfg)
     identity = uuid.uuid4()
     key = object_name(store, identity)
@@ -118,12 +126,18 @@ async def begin(
             size=0,
             sha256="",
             expires_at=now + UPLOAD_EXPIRY,
-            storage_metadata={"store_id": store.store_id},
+            storage_metadata={**(metadata or {}), "store_id": store.store_id},
         )
     )
     await session.flush()
     archive = WorkspaceArchive(
-        id=identity, bot_id=bot_id, path=path, kind=kind, state="uploading", upload_id=upload_id
+        id=identity,
+        bot_id=bot_id,
+        path=path,
+        kind=kind,
+        purpose=purpose,
+        state="uploading",
+        upload_id=upload_id,
     )
     session.add(archive)
     await session.flush()
@@ -157,6 +171,7 @@ async def complete(
     size: int,
     sha256: str,
     now: datetime,
+    keep: timedelta = KEEP,
 ) -> None:
     """合并分片并核对大小；对不上抛 Rejected（对象已删，调用方再 abort 删记录）。"""
     if archive.state == "ready":
@@ -186,8 +201,12 @@ async def complete(
     result = await disk_io(finish)
     stored.size = size
     stored.sha256 = sha256
-    stored.expires_at = now + KEEP
-    stored.storage_metadata = {"store_id": store.store_id, "version_id": result.get("VersionId")}
+    stored.expires_at = now + keep
+    stored.storage_metadata = {
+        **stored.storage_metadata,
+        "store_id": store.store_id,
+        "version_id": result.get("VersionId"),
+    }
     archive.state = "ready"
     archive.upload_id = None
     archive.archived_at = now
@@ -300,6 +319,7 @@ async def listing(
         .join(StoredObject, StoredObject.id == WorkspaceArchive.id)
         .where(
             WorkspaceArchive.bot_id == bot_id,
+            WorkspaceArchive.purpose == "archive",
             WorkspaceArchive.state == "ready",
             StoredObject.expires_at > now,
         )

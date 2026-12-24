@@ -355,6 +355,13 @@ async def test_api_client_group_routes(cli, db_session):
     assert code == 0, err
     db_session.expire_all()
     assert await db_session.scalar(select(ApiClientGroupRoute)) is None
+    code, out, err = await cli(
+        "clients", "group-add", "monitor", "--bot", "sales_bot", "--silent-only",
+        "--service-user", "svc-ops", "--as", "ops",
+    )  # fmt: skip
+    assert code == 0 and "仅静默" in out, err
+    code, out, _ = await cli("clients", "groups", "monitor", "--as", "ops")
+    assert code == 0 and "仅静默" in out
 
 
 async def test_audit_stats_chats_and_tasks(cli, db_session):

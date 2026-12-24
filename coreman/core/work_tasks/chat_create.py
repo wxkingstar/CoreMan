@@ -140,7 +140,8 @@ def card(
     who: str,
     group: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """确认卡。派给 AI 员工的点确认就开工；调度员备了 `group` 的，另有「建群开工」由它牵头。"""
+    """确认卡。派给 AI 员工的点确认就开工；调度员备了 `group` 的，两个同样醒目的按钮选
+    「建群开工」（由它牵头）还是「不建群，直接开工」。"""
 
     def button(label: str, verb: str, kind: str, suffix: str = "") -> dict[str, Any]:
         return {
@@ -160,6 +161,7 @@ def card(
         }
 
     to_bot = draft.assignee.kind == "bot"
+    start = "不建群，直接开工" if group else "确认并开工" if to_bot else "确认建立"
     role = "AI 员工" if to_bot else "同事"
     brief = draft.brief
     if len(brief) > CARD_BRIEF_MAX:
@@ -177,23 +179,25 @@ def card(
     notes = ["所有成员都能在任务页看到这件事，请确认里面没有不该公开的内容。"]
     if to_bot:
         # 名字是别人起的：只放进上面的纯文本，这里不带。
-        notes.append("点「确认并开工」后接手的员工马上开工，做完会告诉你。")
+        notes.append(f"点「{start}」后接手的员工马上开工，做完会告诉你。")
     if group:
         notes.append(
             "点「建群开工」则建一个飞书群（你是群主），拉上接手的员工和技术负责人，"
             "由我在群里牵头开工。"
         )
     notes.append("只有你能操作，24 小时内有效。")
-    buttons = [button("确认并开工" if to_bot else "确认建立", "confirm", "primary")]
-    if group:
-        buttons.append(button("建群开工", "confirm", "primary_text", GROUP_SUFFIX))
+    buttons = [button("建群开工", "confirm", "primary", GROUP_SUFFIX)] if group else []
+    buttons.append(button(start, "confirm", "primary"))
     buttons.append(button("取消", "cancel", "default"))
     return {
         "schema": "2.0",
         "task_id": f"personal:{origin_task_id}",
         "header": {
             "template": "orange",
-            "title": {"tag": "plain_text", "content": "确认：建任务"},
+            "title": {
+                "tag": "plain_text",
+                "content": "确认：建任务，选要不要建群" if group else "确认：建任务",
+            },
         },
         "body": {
             "elements": [

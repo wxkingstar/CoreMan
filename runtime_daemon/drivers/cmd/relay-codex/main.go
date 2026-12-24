@@ -98,7 +98,19 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	if req.ProviderConfig != nil {
+		cleanup, err := setupCodexProvider(&req)
+		if err != nil {
+			openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		defer cleanup()
+	}
+
 	model := req.Model
+	if req.ProviderConfig != nil && req.ProviderConfig.ModelID != "" {
+		model = req.ProviderConfig.ModelID
+	}
 	if model == "" {
 		model = defaultModel
 	}
@@ -210,6 +222,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			// A resume_fallback note is used when a resumed thread has no rollout.
 			"resume_fallback_v1": true,
 			"session_fork_v1":    true,
+			// Per-turn external provider_config via the loopback proxy.
+			"custom_provider_v1": true,
 		},
 	})
 }

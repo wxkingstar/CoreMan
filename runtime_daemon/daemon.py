@@ -30,7 +30,16 @@ from pathlib import Path
 
 import httpx
 
-from runtime_daemon import PROTOCOL_VERSION, __version__, assistant_skill_run, live, worktree
+from runtime_daemon import (
+    PROTOCOL_VERSION,
+    __version__,
+    assistant_skill_run,
+    files,
+    install_service,
+    live,
+    scratch,
+    worktree,
+)
 from runtime_daemon import state_mirror as mirror_module
 from runtime_daemon.agent import (
     COMMAND_CANCEL,
@@ -46,11 +55,17 @@ from runtime_daemon.assistant_turns import AssistantTurns
 from runtime_daemon.devpreview import DevPreview, write_private
 from runtime_daemon.direct_transfer import DirectTransfer
 from runtime_daemon.lifecycle import (
+    EXIT_SWITCH,
+    SWITCH_LOCK,
     FatalConfigError,
     choose_socket_dir,
     ensure_private_dir,
     fatal_exit_status,
+    lock_held,
+    pending_path,
+    read_prepared,
     record_fatal,
+    switch_report,
     write_manage_command,
 )
 from runtime_daemon.live import LiveTable
@@ -93,6 +108,7 @@ DRIVER_CAPABILITIES = {
         "system_mcp_v1",
         "session_fork_v1",
         "tool_trace_v1",
+        "custom_provider_v1",
     ),
     "codex": (
         "feishu_personal_tools_v1",
@@ -104,6 +120,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "custom_provider_v1",
     ),
     "opencode": (
         "feishu_personal_tools_v1",
@@ -115,6 +132,7 @@ DRIVER_CAPABILITIES = {
         "resume_fallback_v1",
         "system_mcp_v1",
         "session_fork_v1",
+        "custom_provider_v1",
     ),
     "antigravity": (
         "feishu_personal_tools_v1",
@@ -140,6 +158,8 @@ UNAVAILABLE_HEADER = "X-CoreMan-Unavailable"
 CONTROL_DB_OUTAGE_SECONDS = 120.0
 DB_OUTAGE_RETRY_SECONDS = 2.0
 POLL_WAIT_SECONDS = 20.0
+# 有新版本等着切换时的长轮询时长：短一些，好在两次领取之间尽快看出空闲。
+SWITCH_POLL_WAIT_SECONDS = 5.0
 LEGACY_POLL_INTERVAL = 0.5
 HEARTBEAT_SECONDS = 10.0
 STATE_WRITE_SECONDS = 10.0
@@ -192,6 +212,23 @@ def redact_proxy_url(url: str) -> str:
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[1]
     return scheme + sep + netloc + slash + path
+
+
+def redact_provider_config(data: dict) -> dict:
+    """A log-safe copy of a chat request: provider_config secrets are masked.
+
+    The daemon only forwards provider_config to the Go driver (never logs request
+    bodies), but any future diagnostic log must go through this helper so a real
+    API key or custom auth header can never reach the node log.
+    """
+    if not isinstance(data, dict) or not isinstance(data.get("provider_config"), dict):
+        return data
+    config = dict(data["provider_config"])
+    if "api_key" in config:
+        config["api_key"] = "[REDACTED]"
+    if "extra_headers" in config:
+        config["extra_headers"] = "[REDACTED]"
+    return {**data, "provider_config": config}
 
 
 # 运行时控制类环境变量黑名单，与 coreman/core/bots/env_policy.py 逐项一致（守护进程是独立包，
@@ -683,7 +720,8 @@ class RuntimeAgent(Agent):
         self.assistant_only = daemon.assistant_only
         # 服务端在心跳里给的检查模型（模型目录的默认模型）。驱动发现的列表只是默认值，
         # 第一个未必是账号能用的（ChatGPT 账号已用不了 gpt-5.5，驱动默认现为 gpt-6.2-sol）。
-        self.probe_model = ""
+        # None 表示还没收到过心跳响应：定时检查先于第一次心跳启动，这时不能拿列表第一个去探测。
+        self.probe_model: str | None = None
         self.lock = daemon.operations_lock
         self.direct = daemon.direct
         self.http.trust_env = False
@@ -694,6 +732,9 @@ class RuntimeAgent(Agent):
             self.http.proxies.update(
                 {"http": daemon.config["control_proxy"], "https": daemon.config["control_proxy"]}
             )
+
+    def probe_model_known(self) -> bool:
+        return self.probe_model is not None
 
     def dispatch(self, data: dict) -> dict:
         if data.get("type") == "workspace-personal":
@@ -746,6 +787,27 @@ class RuntimeAgent(Agent):
         return [
             dict(v) for v in list(self.daemon.task_info.values()) if v["provider"] == self.provider
         ]
+
+    def parking_busy(self) -> set[str] | None:
+        """在跑的轮次、还在后台干活的会话、开着（或一天内起过）开发环境预览的 worktree 不碰；
+        config.json 里 park_worktrees 设为 false 的节点一个都不收。"""
+        if self.daemon.config.get("park_worktrees", True) is False:
+            return None
+        busy = {str(info.get("session_id")) for info in list(self.daemon.task_info.values())}
+        busy.update(self.daemon.live_table.ids())
+        state = self.daemon.data_dir / "dev-preview" / "state.json"
+        if state.exists():
+            try:
+                previews = json.loads(state.read_text())["previews"]
+                busy.update(
+                    Path(tree).name
+                    for tree, entry in previews.items()
+                    if entry["running"] or time.time() - entry["last_up"] < 24 * 3600
+                )
+            except (OSError, ValueError, KeyError, TypeError):
+                LOG.warning("dev preview state unreadable, worktrees not parked")
+                return None
+        return busy
 
     def live_sessions(self) -> list[str]:
         return self.daemon.live_table.ids() if self.provider == "claude" else []
@@ -1239,7 +1301,10 @@ class Daemon:
         self.agents: dict[str, RuntimeAgent] = {}
         # 会话状态镜像（见 state_mirror）：对话请求带 state_mirror 时才工作。
         self.state_mirror = MirrorQueue(
-            self.agents, self.config.get("state_mirror_max_bytes"), self.mirror_enabled
+            self.agents,
+            self.config.get("state_mirror_max_bytes"),
+            self.mirror_enabled,
+            self.data_dir,
         )
         self.tasks: dict[str, asyncio.Task] = {}
         self.task_info: dict[str, dict] = {}
@@ -1268,12 +1333,16 @@ class Daemon:
         self.poll_error = ""
         self.lease_lost = False
         self.abandoned: set[str] = set()
+        # 在跑的节点操作（换机的打包、比对、落位等；对话不算）：关停时交还给平台，见 stop_work。
+        self.operations: set[str] = set()
         self.cancel_requested: set[str] = set()
         # 槽位空出时被新一轮顶替、还没返回的长轮询（见 poll_once）。
         self.late_polls: set[asyncio.Future] = set()
         self.slots_freed = asyncio.Event()
         self.server_protocol = 1
         self.state_online: bool | None = None
+        # 已决定在空闲时退出、让安装器切换版本（见 leave_for_switch）。
+        self.leaving = False
         self.state_written = 0.0
         self.trust_file: Path | None = None
         self.tls_context = None
@@ -1424,12 +1493,16 @@ class Daemon:
         else:
             (bin_dir / "coreman-dev").unlink(missing_ok=True)
         # 开发模式的多仓库工作区：给本会话要改的仓库建 worktree（见 worktree.main）。
-        command = bin_dir / "coreman-worktree"
-        script = worktree.command_script(release)
-        with contextlib.suppress(OSError):
-            if command.read_text() == script:
-                script = ""
-        if script:
+        scripts = {
+            "coreman-worktree": worktree.command_script(release),
+            # 员工把要留的文件存进平台对象存储（见 files）。
+            "coreman-files": files.command_script(self.config_path, release),
+        }
+        for name, script in scripts.items():
+            command = bin_dir / name
+            with contextlib.suppress(OSError):
+                if command.read_text() == script:
+                    continue
             write_private(command, script)
             command.chmod(0o700)
         self.apply_proxy()
@@ -1537,6 +1610,11 @@ class Daemon:
         log_path = self.data_dir / (provider + ".log")
         rotate_copytruncate(log_path)
         env = {k: v for k, v in os.environ.items() if not k.startswith("COREMAN_")}
+        if self.trust_file:
+            # The Go loopback provider proxy reads the node's merged trust
+            # chain (system roots + private ca_file) from this driver-only
+            # variable; cleanEnv strips it before spawning CLI children.
+            env["COREMAN_CA_FILE"] = str(self.trust_file)
         # The driver appends to this file for its whole life. A pipe would kill it with
         # SIGPIPE before it reaps its CLI process groups if the daemon died first, so the
         # rotator copy-truncates the O_APPEND file on a timer instead.
@@ -1705,6 +1783,10 @@ class Daemon:
             # 缺少逐级打开目录所需接口的平台上镜像不工作；config.json 里 state_mirror 设为
             # false 的节点不参与（平台就不会向它要镜像）。
             cap["state_mirror_v1"] = self.mirror_enabled(provider)
+            # 会话状态可以存进平台对象存储、开轮前取回，不放工作目录（见 session_state）。
+            cap["session_state_store_v1"] = self.mirror_enabled(provider)
+            # 每轮都给临时区和 coreman-files（见 scratch、files）；沙箱里的助理轮次没有。
+            cap["workspace_files_v1"] = not self.assistant_only
             # 也是守护进程自己的能力，只跟工作目录有关，不分后端：换运行时可以只收有变化的文件
             # （见 delta.py）。
             cap["workspace_delta_v1"] = self.delta_sync()
@@ -1712,6 +1794,8 @@ class Daemon:
             cap["workspace_env_v1"] = self.env_sync()
             # 开发环境预览：隧道在跑才声明，平台据此在开发模式的提示词里加预览规则。
             cap["dev_preview_v1"] = self.dev_preview is not None and self.dev_preview.capability()
+            # 搭建约定由 `coreman-dev guide` 打印，提示词里不用再写全。
+            cap["dev_preview_guide_v1"] = cap["dev_preview_v1"]
             # 守护进程自检的结果：只有声明了它的节点才会收到个人助理的轮次。
             try:
                 cap[SANDBOX_CAPABILITY] = self.assistant.capability(provider) is True
@@ -1767,6 +1851,10 @@ class Daemon:
                         agent.start_schedules()
                 if provider in self.agents:
                     self.agents[provider].model = (cap["models"] or [""])[0]
+            if self.assistant_only:
+                # Personal-assistant sandboxes must never receive external
+                # provider credentials or report the capability.
+                cap["custom_provider_v1"] = False
             if self.seats.active(provider) != metadata_seat:
                 for key in ("plan_type", "account_verified"):
                     cap.pop(key, None)
@@ -1817,6 +1905,13 @@ class Daemon:
         if len(raw) > 64 * 1024 * 1024:
             raise ValueError("请求过大")
         data = json.loads(raw) if raw else {}
+        if isinstance(data, dict) and data.get("provider_config") is not None:
+            if path != "/v1/chat/completions" or not isinstance(data["provider_config"], dict):
+                raise ValueError("provider_config 无效")
+            if self.assistant_only or data.get("sandbox") is True:
+                raise ValueError("个人助理沙箱不支持自定义模型供应商")
+            if provider == "antigravity":
+                raise ValueError("该实例不支持自定义模型供应商")
         if self.assistant_only:
             refused = assistant_only_refusal(
                 method, path, data, Path(self.config["workspace_root"])
@@ -1843,6 +1938,8 @@ class Daemon:
             else:
                 directory = self.agents[provider].workspace(data.get("working_dir", ""))
                 directory.mkdir(parents=True, exist_ok=True)
+                # 平台登记的写法留一份：coreman-files 报给平台时要用它，解析后的路径可能对不上。
+                data["configured_dir"] = data["working_dir"]
                 data["working_dir"] = str(directory)
             if not isinstance(data.get("worktree", False), bool):
                 raise ValueError("worktree 必须是布尔值")
@@ -1900,6 +1997,7 @@ class Daemon:
                 # 后台阶段的观察与控制：不记在途对话（会话本身已按后台会话计数）。
                 await self.execute_live(command, data, frames)
                 return
+            configured_dir = data.pop("configured_dir", "")
             # 会话状态镜像的要求只给守护进程看，不转给驱动。
             mirror_spec = (
                 data.pop("state_mirror", None)
@@ -1937,6 +2035,20 @@ class Daemon:
                 await asyncio.shield(prepare)
             if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
                 touch_marker(data["working_dir"])
+            if command["path"] == "/v1/chat/completions" and data.get("working_dir"):
+                # 临时区与工具缓存放在工作目录之外（见 scratch）；换成 worktree 之前算，各会话共用。
+                try:
+                    data["env_vars"] = {
+                        **(data.get("env_vars") or {}),
+                        **scratch.turn_env(
+                            self.data_dir,
+                            self.agents[provider].workspace(data["working_dir"]),
+                            configured_dir,
+                            provider,
+                        ),
+                    }
+                except OSError as exc:
+                    LOG.warning("scratch directory unavailable: %s", type(exc).__name__)
             if command["path"] == "/v1/chat/completions" and data.pop("worktree", False):
                 # 开发模式：工作目录是 Git 仓库时换成本会话的 worktree（建时要拉远端，放线程里）。
                 try:
@@ -1975,6 +2087,7 @@ class Daemon:
                 self.task_info[identity]["driver_gen"] = gen
             if command["path"] == "/":
                 operation_name = str(data.get("type"))[:40]
+                self.operations.add(identity)
                 if data.get("type") in {"status", "ping"}:
                     self.task_info.pop(identity, None)
                 cancelled = threading.Event()
@@ -2074,6 +2187,7 @@ class Daemon:
             with contextlib.suppress(Exception):
                 await frames.finish(error="execution_failed")
         finally:
+            self.operations.discard(identity)
             if mirror_turn is not None:
                 # 响应已经发完（或这一轮已失败、被取消）：排队镜像，不等它。准备步骤还在线程里
                 # 跑时（取消得早）等它跑完再排，这样 finish 看到的 marked 是最终值。
@@ -2237,10 +2351,63 @@ class Daemon:
         atomic_write(
             self.data_dir / "state.json",
             json.dumps(
-                {"online": online, "updated_at": time.time(), "node_id": self.config["node_id"]}
+                {
+                    "online": online,
+                    "updated_at": time.time(),
+                    "node_id": self.config["node_id"],
+                    # 安装器据此知道本进程会在空闲时让位（--activate）。
+                    "idle_switch": True,
+                    "leaving": self.leaving,
+                }
             ),
         )
         self.state_online, self.state_written = online, clock
+
+    def switch_requested(self) -> bool:
+        """后台进程正等着切换到准备好的版本（见 install_service.wait_to_switch）。"""
+        return lock_held(self.data_dir / SWITCH_LOCK)
+
+    def ensure_switch_waiter(self) -> None:
+        """安排过切换、等它的后台进程却不在了（机器重启过，或它意外退出）：补起一个。"""
+        if not pending_path(self.data_dir).exists() or self.switch_requested():
+            return
+        release = read_prepared(self.data_dir)
+        if release is None:
+            return
+        try:
+            install_service.spawn_waiter(
+                self.config_path, release, install_service.manager_of(self.config)
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            LOG.warning("Release switch waiter not started: %s", type(exc).__name__)
+
+    async def leave_for_switch(self) -> bool:
+        """有人等着切换版本且手上没有任何工作时返回 True，随后主循环退出。
+
+        只在两次领取之间调用：此时没有未返回的长轮询，不会有刚领到的调用被丢下。
+        """
+        if (
+            not self.switch_requested()
+            or any(not task.done() for task in self.tasks.values())
+            # 正在准备另一个版本：等它做完，免得停下来之后还要等。
+            or lock_held(self.data_dir / "install.lock")
+        ):
+            return False
+        # 刚结束的一轮可能留下了后台阶段的会话，重新读一次再判断。
+        await self.refresh_live(force=True)
+        if (
+            any(not task.done() for task in self.tasks.values())
+            or self.late_polls
+            or self.occupied_slots()
+            or self.state_mirror.busy()
+            or (self.direct is not None and self.direct.busy())
+            or not self.switch_requested()
+        ):
+            return False
+        self.leaving = True
+        self.write_state(False, force=True)
+        LOG.info("Idle: exiting so the installer can switch releases")
+        return True
 
     def heartbeat_body(self) -> dict:
         return {
@@ -2260,6 +2427,8 @@ class Daemon:
             "proxy": self.proxy_state(),
             "root_edit_supported": True,
             "root_change_result": self.config.get("root_change_result"),
+            # 上一次安排的版本切换：在等、已切换、失败或到期；平台据此通知管理员。
+            "release_switch": switch_report(self.data_dir),
             # 同一台机器上的节点靠这两项区分系统用户（个人助理的助理池准入用）。
             "machine": self.machine,
             "uid": os.getuid(),
@@ -2284,6 +2453,9 @@ class Daemon:
     def apply_probe_models(self, models: object) -> None:
         """服务端给的健康检查模型（模型目录的默认模型）；旧服务端不下发时沿用驱动发现的第一个。"""
         if not isinstance(models, dict):
+            for agent in self.agents.values():
+                if getattr(agent, "probe_model", "") is None:
+                    agent.probe_model = ""
             return
         for provider, agent in self.agents.items():
             model = models.get(provider)
@@ -2362,7 +2534,7 @@ class Daemon:
             "running": [k for k in self.tasks if k not in self.cancel_requested],
             "abandoned": list(abandoned),
             "slots": slots,
-            "wait": POLL_WAIT_SECONDS,
+            "wait": SWITCH_POLL_WAIT_SECONDS if self.switch_requested() else POLL_WAIT_SECONDS,
         }
         self.slots_freed.clear()
         request = asyncio.ensure_future(
@@ -2515,10 +2687,21 @@ class Daemon:
             task.cancel()
         await asyncio.gather(*current.values(), return_exceptions=True)
 
+    async def hand_back(self, calls: set[str]) -> None:
+        """把不做了的调用交还给平台；这一问又领到的（不占槽位的照领）也一起交还。"""
+        while calls:
+            result = await self.api("/api/runtime/poll", {"abandoned": sorted(calls), "slots": 0})
+            calls = {command["id"] for command in result["commands"]}
+
     async def stop_work(self) -> None:
         """关停时停下所有工作：取消在跑的请求，然后助理侧的收尾与普通驱动的终止同时进行——
         助理侧等多久（或失败）都不推迟、不跳过普通驱动的终止。"""
+        operations = self.operations & set(self.tasks)
         await self.cancel_all()
+        if operations:
+            # 告诉平台这些操作不做了：不说的话平台要等到超时（打包、导出最多十几分钟）才知道。
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(self.hand_back(operations), 5)
         assistant = asyncio.ensure_future(self.stop_assistant())
         try:
             if hasattr(self, "discovery_task"):
@@ -2558,6 +2741,7 @@ class Daemon:
             if self.dev_preview is not None:
                 self.dev_preview.start()
             next_discovery = time.monotonic() + 60
+            next_waiter_check = time.monotonic()
             self.control_ok_at = time.monotonic()
             self.control_deadline = self.control_ok_at + CONTROL_LEASE_SECONDS
             lease_watch = asyncio.create_task(self.watch_control_lease())
@@ -2565,6 +2749,11 @@ class Daemon:
             rejected_backoff = 0.0
             try:
                 while not self.stopping.is_set():
+                    if await self.leave_for_switch():
+                        break
+                    if time.monotonic() >= next_waiter_check:
+                        await asyncio.to_thread(self.ensure_switch_waiter)
+                        next_waiter_check = time.monotonic() + 60
                     if time.monotonic() >= next_discovery:
                         # Run probes separately so cancellation remains responsive.
                         if not hasattr(self, "discovery_task") or self.discovery_task.done():
@@ -2638,6 +2827,8 @@ def main() -> None:
     except Exception:
         LOG.exception("Runtime stopped unexpectedly")
         raise SystemExit(1) from None
+    if daemon.leaving:
+        raise SystemExit(EXIT_SWITCH)
 
 
 if __name__ == "__main__":

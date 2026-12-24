@@ -53,12 +53,16 @@ async function save() {
   catch (e) { ElMessage.error(errorMessage(e)) }
   finally { saving.value = false }
 }
-/** 改消息范围要重新授权：旧授权当场作废，先确认。 */
+const connected = computed(() => prefs.value?.authorization.status === 'connected')
+const sameRange = computed(() => range.value === prefs.value?.authorization.message_range)
+/** 改消息范围要重新授权：旧授权当场作废，先确认。授权没生效时可以按现在的范围重新授权，没有可作废的，不用确认。 */
 async function changeRange() {
-  if (!prefs.value || rangeSaving.value || range.value === prefs.value.authorization.message_range) return
-  try {
-    await ElMessageBox.confirm(t('assistant.settings.rangeConfirm'), t('assistant.settings.messageRange'), { type: 'warning' })
-  } catch { return }
+  if (!prefs.value || rangeSaving.value || (sameRange.value && connected.value)) return
+  if (!sameRange.value) {
+    try {
+      await ElMessageBox.confirm(t('assistant.settings.rangeConfirm'), t('assistant.settings.messageRange'), { type: 'warning' })
+    } catch { return }
+  }
   rangeSaving.value = true
   try {
     const { authorization_url } = await myAssistant.changeMessageRange(range.value)
@@ -365,7 +369,7 @@ defineExpose({ form, save, load, range, zones, zoneLabel })
           </el-radio>
         </el-radio-group>
         <el-button
-          v-if="range !== prefs.authorization.message_range"
+          v-if="!sameRange || !connected"
           type="primary"
           plain
           class="range-button"
@@ -373,10 +377,18 @@ defineExpose({ form, save, load, range, zones, zoneLabel })
           data-test="change-range"
           @click="changeRange"
         >
-          {{ t('assistant.settings.rangeApply') }}
+          {{ t(sameRange ? 'assistant.settings.rangeReauthorize' : 'assistant.settings.rangeApply') }}
         </el-button>
         <div class="hint">
           {{ t('assistant.settings.rangeHint') }}
+        </div>
+        <div
+          v-if="!connected"
+          class="field-error"
+          role="alert"
+          data-test="range-not-connected"
+        >
+          {{ t('assistant.settings.rangeNotConnected') }}
         </div>
         <div
           v-if="prefs.authorization.enforced === false"

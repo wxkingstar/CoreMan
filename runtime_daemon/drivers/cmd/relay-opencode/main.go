@@ -95,6 +95,15 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 
+	if req.ProviderConfig != nil {
+		cleanup, err := setupOpencodeProvider(&req)
+		if err != nil {
+			openai.WriteError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
+			return
+		}
+		defer cleanup()
+	}
+
 	model := req.Model
 	if model == "" {
 		model = defaultModel
@@ -127,7 +136,9 @@ func chatCompletionsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ensureSeatCredential()
+	if req.ProviderConfig == nil {
+		ensureSeatCredential()
+	}
 	bound := bindings.Get(req.SessionID)
 	if bound != "" {
 		importCarried(filepath.Join(sessionStore.AbsDir(), req.SessionID), req.WorkingDir, bound)
@@ -183,8 +194,23 @@ var modelCache struct {
 	models []string
 }
 
-// listModels asks the CLI for the OpenCode Go models the node's account can
-// use, cached for ten minutes, and falls back to a static list.
+// planProviders are the subscription plans a node can sign in to. Other
+// providers the CLI lists, such as its built-in one, are not advertised.
+var planProviders = []string{"opencode-go/", "google-ai-plan/"}
+
+func planModel(id string) bool {
+	for _, p := range planProviders {
+		if strings.HasPrefix(id, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// listModels asks the CLI for the models of the plans the node is signed in
+// to, cached for ten minutes. A failed listing keeps the last known models, so
+// a node without OpenCode Go does not briefly claim it; with none known it
+// falls back to a static list.
 func listModels() []string {
 	modelCache.Lock()
 	defer modelCache.Unlock()
@@ -193,20 +219,24 @@ func listModels() []string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	args := []string{"models", "opencode-go"}
+	args := []string{"models"}
 	if v2() {
-		args = []string{"models", "--standalone"} // 2.x lists every provider and takes no filter
+		args = append(args, "--standalone")
 	}
 	cmd := exec.CommandContext(ctx, "opencode", args...)
 	cmd.Env = cleanEnv(nil)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	models := []string{}
-	if err := cmd.Run(); err == nil {
+	err := cmd.Run()
+	if err != nil && len(modelCache.models) > 0 {
+		return modelCache.models
+	}
+	if err == nil {
 		s := bufio.NewScanner(&out)
 		for s.Scan() {
 			line := strings.TrimSpace(s.Text())
-			if strings.HasPrefix(line, "opencode-go/") && !strings.ContainsAny(line, " \t") {
+			if planModel(line) && !strings.ContainsAny(line, " \t") {
 				models = append(models, "opencode/"+line)
 			}
 		}
@@ -258,6 +288,8 @@ func healthHandler(w http.ResponseWriter, r *http.Request) {
 			"system_mcp_v1":           true,
 			"resume_fallback_v1":      true,
 			"session_fork_v1":         true,
+			// Per-turn external provider_config via the loopback proxy.
+			"custom_provider_v1": true,
 		},
 	})
 }

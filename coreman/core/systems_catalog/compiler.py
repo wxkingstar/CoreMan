@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
-from coreman.core.systems_catalog.lint import METHODS, lint, operations
+from coreman.core.systems_catalog.lint import METHODS, lint, operations, valid_any_permission
 from coreman.core.systems_catalog.refs import MAX_DEPTH, Refs, local
 
 # Bump when the compiled format changes: stored catalogs of an older version are fetched again
@@ -21,7 +21,9 @@ from coreman.core.systems_catalog.refs import MAX_DEPTH, Refs, local
 # 3: module groups, display names, aliases and module limits. 4: multipart forms with file fields.
 # 5: request bodies that are a whole file (e.g. an image), sent from an upload.
 # 6: `secret_fields`, body fields that only a personal credential form may fill (`x-agent`).
-COMPILER_VERSION = 6
+# 7: `permission_any`, codes of which one is enough (`x-permission-any`).
+# 8: `approval`, `system` when the business system has the request approved itself (`x-agent`).
+COMPILER_VERSION = 8
 RISKS = ("read", "write", "destructive", "financial")
 DEFAULT_MODULE = "default"
 GUIDE_MAX = 2000
@@ -102,6 +104,17 @@ def permission_codes(value: Any) -> list[str]:
     if isinstance(value, list):
         return [p for p in value if isinstance(p, str) and p and p != "none"]
     return []
+
+
+def any_permission_codes(op: dict[str, Any]) -> list[str]:
+    """Codes of which one is enough (`x-permission-any`), or [] when `x-permission` alone applies.
+
+    A declaration that breaks the contract is ignored as a whole, never read as more permissive.
+    """
+    value = op.get("x-permission-any")
+    if not isinstance(value, list) or not valid_any_permission(op.get("x-permission"), value):
+        return []
+    return list(value)
 
 
 def aliases(value: Any) -> list[str]:
@@ -615,6 +628,7 @@ def compile_spec(doc: dict[str, Any], *, spec_url: str, base_url: str) -> Compil
             "summary": clip(op.get("summary"), SUMMARY_MAX),
             "description": clip(op.get("description"), DESCRIPTION_MAX),
             "permission": permission_codes(op.get("x-permission")),
+            "permission_any": any_permission_codes(op),
             "extra_permissions": [p for p in extra if isinstance(p, str)]
             if isinstance(extra, list)
             else [],
@@ -624,6 +638,8 @@ def compile_spec(doc: dict[str, Any], *, spec_url: str, base_url: str) -> Compil
             "secret_fields": [f for f in secret if isinstance(f, str) and f]
             if isinstance(secret, list)
             else [],
+            # The business system answers 202 and runs the request only after its own approval.
+            "approval": "system" if agent.get("approval") == "system" else None,
             "hint": clip(agent.get("hint"), HINT_MAX),
             "aliases": aliases(agent.get("aliases")),
             "deprecated": op.get("deprecated") is True,

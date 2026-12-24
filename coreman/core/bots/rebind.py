@@ -32,6 +32,7 @@ from datetime import datetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from coreman.core import session_states
 from coreman.core.api_tasks.service import CLIENT_SESSION_PREFIX, active_client_session_keys
 from coreman.core.assistants.records import is_assistant
 from coreman.core.bots import workspace_transfer
@@ -150,10 +151,11 @@ async def confirm(
         or await chat_logs.running_on(session, bot.id, target.id)
     ):
         return {}
+    stored = await session_states.latest_on(session, bot.id, old, target, utcnow())
     try:
         async with asyncio.timeout(CONFIRM_SECONDS):
             both = await workspace_transfer.mirrored_on_both(
-                bot, old, target, bot.working_dir, directory, set(stamps), cipher
+                bot, old, target, bot.working_dir, directory, set(stamps), cipher, stored
             )
     except (AgentError, ApiError, TimeoutError, ValueError) as exc:
         log.info("rebind_confirm_failed", bot_id=str(bot.id), error=type(exc).__name__)
@@ -305,6 +307,7 @@ async def catch_up(
                 and not await chat_logs.running_on(session, bot.id, source.id)
                 and not await chat_logs.running_on(session, bot.id, target.id)
             )
+            stored = await session_states.latest_on(session, bot.id, source, target, utcnow())
             # 读完就把连接还回去：下面连节点可能要几十秒。
             await session.commit()
             async with asyncio.timeout(CATCH_UP_SECONDS):
@@ -318,6 +321,7 @@ async def catch_up(
                             bot.working_dir,
                             {relay_session_id},
                             cipher,
+                            stored,
                         ):
                             return True
                     except AgentError:
@@ -332,6 +336,7 @@ async def catch_up(
                     bot.working_dir,
                     cipher,
                     only={relay_session_id},
+                    stored=stored,
                     budget=CATCH_UP_SECONDS,
                 )
             return relay_session_id in carried

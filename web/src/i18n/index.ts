@@ -12,7 +12,9 @@ import { assistantZh, assistantEn, assistantJa } from './assistant'
 import { knowledgeZh, knowledgeEn, knowledgeJa } from './knowledge'
 import { autoSwitchZh, autoSwitchEn, autoSwitchJa } from './autoSwitch'
 import { onboardingZh, onboardingEn, onboardingJa } from './onboarding'
+import { adviceZh, adviceEn, adviceJa } from './advice'
 import { homeZh, homeEn, homeJa } from './home'
+import { modelProvidersZh, modelProvidersEn, modelProvidersJa } from './modelProviders'
 
 export type Locale = 'zh' | 'ja' | 'en'
 const STORAGE_KEY = 'coreman.locale'
@@ -38,7 +40,7 @@ function initial(): Locale {
   return fromBrowser()
 }
 
-export const i18n = createI18n({ legacy: false, locale: initial(), fallbackLocale: 'zh', messages: { zh: { ...zh, workspaceFiles: workspaceFilesZh, collaboration: collaborationZh, apiAccess: apiAccessZh, apiTasksGuide: apiTasksGuideZh, skillEditor: skillEditorZh, assistant: assistantZh, knowledge: knowledgeZh, autoSwitch: autoSwitchZh, onboarding: onboardingZh, home: homeZh }, ja: { ...ja, workspaceFiles: workspaceFilesJa, collaboration: collaborationJa, apiAccess: apiAccessJa, apiTasksGuide: apiTasksGuideJa, skillEditor: skillEditorJa, assistant: assistantJa, knowledge: knowledgeJa, autoSwitch: autoSwitchJa, onboarding: onboardingJa, home: homeJa }, en: { ...en, workspaceFiles: workspaceFilesEn, collaboration: collaborationEn, apiAccess: apiAccessEn, apiTasksGuide: apiTasksGuideEn, skillEditor: skillEditorEn, assistant: assistantEn, knowledge: knowledgeEn, autoSwitch: autoSwitchEn, onboarding: onboardingEn, home: homeEn } } })
+export const i18n = createI18n({ legacy: false, locale: initial(), fallbackLocale: 'zh', messages: { zh: { ...zh, workspaceFiles: workspaceFilesZh, collaboration: collaborationZh, apiAccess: apiAccessZh, apiTasksGuide: apiTasksGuideZh, skillEditor: skillEditorZh, assistant: assistantZh, knowledge: knowledgeZh, autoSwitch: autoSwitchZh, onboarding: onboardingZh, home: homeZh, advice: adviceZh, ...modelProvidersZh }, ja: { ...ja, workspaceFiles: workspaceFilesJa, collaboration: collaborationJa, apiAccess: apiAccessJa, apiTasksGuide: apiTasksGuideJa, skillEditor: skillEditorJa, assistant: assistantJa, knowledge: knowledgeJa, autoSwitch: autoSwitchJa, onboarding: onboardingJa, home: homeJa, advice: adviceJa, ...modelProvidersJa }, en: { ...en, workspaceFiles: workspaceFilesEn, collaboration: collaborationEn, apiAccess: apiAccessEn, apiTasksGuide: apiTasksGuideEn, skillEditor: skillEditorEn, assistant: assistantEn, knowledge: knowledgeEn, autoSwitch: autoSwitchEn, onboarding: onboardingEn, home: homeEn, advice: adviceEn, ...modelProvidersEn } } })
 
 export function getLocale(): Locale {
   return i18n.global.locale.value as Locale

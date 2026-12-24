@@ -28,6 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # 更新方法见 scripts/update-shard-durations.py。
 SHARD_DURATIONS = Path(__file__).with_name("shard_durations.json")
 BUSINESS_TABLES = [
+    "usage_advice",
     "workspace_copies",
     "workspace_usage",
     "work_task_feishu_grants",
@@ -110,6 +111,8 @@ BUSINESS_TABLES = [
     "bot_allowed_users",
     "bot_members",
     "bots",
+    "relay_provider_bindings",
+    "model_providers",
     "relay_servers",
     "runtime_account_readings",
     "runtime_accounts",

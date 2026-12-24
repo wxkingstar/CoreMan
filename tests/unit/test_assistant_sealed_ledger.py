@@ -51,6 +51,8 @@ ENTITY_SELECTS = {
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 引用回复载入原任务：原任务会话第一轮和最后一轮的回复，session.scalar（自动还原）
     "coreman/core/api_tasks/recall.py": 1,
+    # 「给我的建议」：只取普通员工（Bot.kind == standard）的非私密对话，没有封存
+    "coreman/core/usage_advice.py": 1,
     # 调度单：同一份内容有没有在途的单，session.scalar（自动还原）
     "coreman/core/assistants/approvals/dispatching.py": 1,
     # 审批单：去重、决定与平台自动撤回是 session.scalar（自动还原）；列表、清理附件与取合单的
@@ -194,6 +196,7 @@ COLUMN_REFERENCES = {
     # 载荷里这个键是明文，个人助理的筛不到，照旧等到原定时间
     "coreman/core/bus/tasks.py": 4,
     "coreman/core/chat/busy_choice.py": 1,  # 明文键 platform_user_id
+    "coreman/core/chat/quiet_notice.py": 1,  # 明文键 platform_user_id
     # 后台阶段的观察任务、排队消息：明文键 run_id / background_hold；个人助理不进后台阶段
     "coreman/core/chat/background_runs.py": 4,
     # 只处理群消息，助理不收群消息；别的机器人卡片的存档只取普通机器人的行（没有封存）
@@ -208,6 +211,8 @@ COLUMN_REFERENCES = {
     "coreman/core/feishu_docs/consent.py": 1,  # 下划线开头的明文键
     # 知识库读群对话：入站消息和对话记录都只取普通机器人的行（没有封存），个人助理的一概不读
     "coreman/core/kb/chats.py": 3,
+    # 「给我的建议」读本人对话：只取普通员工（Bot.kind == standard）的行，个人助理的不读
+    "coreman/core/usage_advice.py": 4,
     "coreman/core/knowledge/installation.py": 1,  # 明文键 skill_id
     "coreman/core/personal_schedules.py": 1,  # 明文键 user_id
     "coreman/core/reminders.py": 1,  # 明文键 user_id
@@ -223,14 +228,17 @@ COLUMN_REFERENCES = {
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 成员本机写操作改发飞书：按明文键 route、fallback_refused 筛选（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_tower.py": 2,
-    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工
-    "coreman/runtime/gateway_common/inbound.py": 11,
+    # 明文键；后台阶段的排队（background_hold / background_offer）只给飞书普通员工；
+    # 更新已发的排队卡片：下划线开头的消息编号与 card.task_id 的明文镜像
+    "coreman/runtime/gateway_common/inbound.py": 15,
     "coreman/runtime/gateway_feishu/assistant_inbound.py": 1,  # 下划线开头的明文键
     # 下划线开头的明文键；任务提问卡点击按消息编号与 card.task_id 的明文镜像核对（同 card_actions）
     "coreman/runtime/gateway_feishu/reply_buttons.py": 4,
     "coreman/runtime/gateway_feishu/transport.py": 2,  # 下划线开头的明文键
     "coreman/runtime/scheduler/reaper.py": 1,  # 任务报错：取值后 open_value
     "coreman/runtime/worker/busy_choice.py": 1,  # 明文键 platform_user_id
+    # 批准之后的那一轮排上了没有：按载荷键 work_trigger 筛；个人助理不接任务，没有封存的行
+    "coreman/runtime/worker/chat/work.py": 1,
     # 判断任务的明文载荷键 mentioned：只有群聊调度员的判断任务带，个人助理不旁听群聊
     "coreman/runtime/worker/group_observe.py": 1,
     # 停下前的确认卡：下划线开头的明文键（消息编号、目标任务）
@@ -243,7 +251,8 @@ COLUMN_REFERENCES = {
 }
 # 文件 → 提到内容列的裸 SQL 条数。
 RAW_STATEMENTS = {
-    "coreman/core/bus/tasks.py": 1,  # 认领：只读明文键
+    # 认领：只读明文键；久等的任务各在等什么：载荷的明文键与 activity 的明文键 at
+    "coreman/core/bus/tasks.py": 2,
     "coreman/core/escalations/media_recovery.py": 1,  # 只读明文键
     "coreman/runtime/worker/chat/feishu_docs.py": 1,  # `payload || …` 追加明文键 doc_links
     # `payload || …` / `payload - …` 加减明文键 solo_group；只对普通员工（个人助理不判断）

@@ -530,4 +530,33 @@ describe('SwitchRelayDialog', () => {
     errSpy.mockRestore()
     wrapper.unmount()
   })
+
+  it('keeps a pure external API runtime selectable when it has a valid provider binding', async () => {
+    const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'anthropic', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
+    const external = {
+      ...relayRow('r2', 'claude', 'claude/ext/deepseek/deepseek-chat'),
+      unavailable_reason: 'login_required',
+      health_status: 'auth_fail',
+      effective_models: ['claude/ext/deepseek/deepseek-chat'],
+      provider_bindings: [binding],
+    }
+    vi.mocked(relays.list).mockResolvedValueOnce({ items: [relayRow('r1', 'claude', 'vllm/claude-sonnet-4-6'), external], total: 2, page: 1, per_page: 200 } as never)
+    vi.mocked(relays.models).mockImplementation(async (id: string) => id === 'r2'
+      ? { provider: 'claude', mode: 'restricted', models: ['claude/ext/deepseek/deepseek-chat'], default: 'claude/ext/deepseek/deepseek-chat' }
+      : { provider: 'claude', mode: 'inherit', models: ['vllm/claude-sonnet-4-6'], default: 'vllm/claude-sonnet-4-6' })
+    const wrapper = mount(SwitchRelayDialog, {
+      props: { bot: { id: 'b1', version: 1, relay_server_id: 'r1', model: 'vllm/claude-sonnet-4-6', backend: 'claude', working_dir: '/home/ai/project' } as never, visible: true },
+      global: { plugins: [ElementPlus, i18n] }, attachTo: document.body,
+    })
+    await flushPromises()
+    const radio = document.querySelector('[data-test="pick-r2"] input') as HTMLInputElement | null
+    expect(radio).not.toBeNull()
+    expect(radio!.disabled).toBe(false)
+    await (wrapper.vm as unknown as { pick: (id: string) => Promise<void> }).pick('r2')
+    await flushPromises()
+    expect((wrapper.vm as unknown as { model: string }).model).toBe('claude/ext/deepseek/deepseek-chat')
+    expect(document.body.textContent).not.toContain(i18n.global.t('runtimeNodes.unavailable.login_required'))
+    wrapper.unmount()
+    document.body.innerHTML = ''
+  })
 })

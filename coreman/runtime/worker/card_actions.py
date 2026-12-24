@@ -19,7 +19,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.bus import outbox, tasks
 from coreman.core.bus.tasks import NewTask
-from coreman.core.chat import background_runs, busy_choice, interactions, stream_stop, topics
+from coreman.core.chat import (
+    background_runs,
+    busy_choice,
+    interactions,
+    quiet_notice,
+    stream_stop,
+    topics,
+)
 from coreman.core.chat.identity import resolve_speaker
 from coreman.core.db.models import Bot, InboundEvent, InteractionState, OutboxItem
 from coreman.core.feishu_personal import inflow
@@ -38,10 +45,17 @@ from coreman.runtime.worker.choice_flow import advance_choice, record_answer
 from coreman.runtime.worker.context import TaskContext
 from coreman.runtime.worker.credential_cards import handle as handle_credential
 from coreman.runtime.worker.credential_cards import wipe_detached
+from coreman.runtime.worker.quiet_notice import handle as handle_quiet
 from coreman.runtime.worker.replies import load_inbound
 from coreman.runtime.worker.stream_stop import handle as handle_stream_stop
 from coreman.runtime.worker.topic_choice import handle as handle_topic
 
+# 按钮点完换成结果卡的几种卡片：task_id 前缀 → 处理函数。
+_CHOICE_CARDS = (
+    (busy_choice.CARD_PREFIX, handle_busy),
+    (topics.CARD_PREFIX, handle_topic),
+    (quiet_notice.CARD_PREFIX, handle_quiet),
+)
 _DIGITS = re.compile(r"[0-9]+")
 
 
@@ -162,6 +176,7 @@ class CardActionHandler:
                 from coreman.core.work_tasks import feishu_access as work_task_feishu
                 from coreman.core.work_tasks import group_manage as work_task_group
                 from coreman.core.work_tasks import progress as work_task_progress
+                from coreman.core.work_tasks import waiting_digest as work_task_waiting
                 from coreman.runtime.worker import (
                     app_scope_cards,
                     assistant_range,
@@ -180,6 +195,7 @@ class CardActionHandler:
                     work_task_control_cards,
                     work_task_create_cards,
                     work_task_group_cards,
+                    work_task_waiting_cards,
                 )
                 from coreman.runtime.worker.group_write_cards import handle as handle_group_write
                 from coreman.runtime.worker.personal_cards import handle_schedule, handle_selection
@@ -206,6 +222,7 @@ class CardActionHandler:
                     work_task_chat_create.CARD_EVENT: work_task_create_cards.handle,
                     work_task_group.DISSOLVE_EVENT: work_task_group_cards.handle,
                     work_task_progress.CONTROL_EVENT: work_task_control_cards.handle,
+                    work_task_waiting.EVENT_KEY: work_task_waiting_cards.handle,
                     work_task_feishu.CARD_EVENT: work_feishu_cards.handle,
                 }.get(str(action.get("event_key")), handle_selection)
                 result = await handle(session, ctx, bot, inbound, action)
@@ -239,10 +256,8 @@ class CardActionHandler:
                 await session.commit()
                 ctx.log.info("card_action_done", result=result)
                 return
-            if task_id.startswith((busy_choice.CARD_PREFIX, topics.CARD_PREFIX)):
-                choose = (
-                    handle_busy if task_id.startswith(busy_choice.CARD_PREFIX) else handle_topic
-                )
+            choose = next((h for prefix, h in _CHOICE_CARDS if task_id.startswith(prefix)), None)
+            if choose is not None:
                 result, card = await choose(session, ctx, bot, action, icon)
                 if card is not None:
                     await self._reply_card(session, bot, inbound, task_id, card)

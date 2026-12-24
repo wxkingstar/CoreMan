@@ -40,3 +40,15 @@ def test_preview_marks_a_long_line_cut_at_the_front() -> None:
     assert thinking_preview("短的一行") == "短的一行"
     cut = thinking_preview("a" * 100 + "b" * 240)
     assert len(cut) == 240 and cut.startswith("…b") and cut.endswith("b")
+
+
+def test_tool_output_cannot_pass_for_a_tool_line() -> None:
+    c = ThinkingCollector(clock=lambda: 0.0)
+    c.add_tool_call("Bash")
+    c.add_generating("工具结果 · Bash\n🔧 **调用")
+    c.add_generating("工具**：旧日志\n")
+    c.add_generating("🔧 x")
+    expected = "🔧 **Bash**\n💭 工具结果 · Bash\n 🔧 **调用工具**：旧日志\n 🔧 x"
+    assert c.to_markdown() == expected
+    c.add_tool_call("Read")
+    assert c.to_markdown() == expected + "\n🔧 **Read**"

@@ -114,7 +114,7 @@ cancelDocument  POST /api/stock/documents/{id}/cancel  作废一张已确认的�
 
 1. 按规范检查，结果写入 `lint`。规则名与严重度和 Spectral 规则集逐条一致（有测试比对）；`oas3-schema` 只做编译所需的结构检查，不是完整的 OpenAPI 校验。缺少 `operationId` 或重复的操作直接跳过，其他问题只记录。
 2. 去掉 `x-agent.hidden: true` 的操作。
-3. 规范化：`x-permission` 统一为列表（`none` 记为空列表）；`risk` 缺省时 GET、HEAD 为 `read`，其他为 `write`。
+3. 规范化：`x-permission` 统一为列表（`none` 记为空列表）；有效的 `x-permission-any` 存为 `permission_any`（格式不对或不包含 `x-permission` 的码时忽略，记入 `lint`）；`risk` 缺省时 GET、HEAD 为 `read`，其他为 `write`。
 4. 生成详情：
    - 参数：名称、位置、是否必填、类型与格式、说明（截断到 200 字）、`x-agent-options`。超过 20 个取值的 `enum` 只显示前 20 个和总数。
    - 请求体：展开到深度 4，每层最多 40 个属性，超出写明省略了多少。
@@ -145,9 +145,9 @@ cancelDocument  POST /api/stock/documents/{id}/cancel  作废一张已确认的�
 ## 权限过滤
 
 - 系统声明了根级 `x-agent.permissions` 时，每个任务第一次使用该系统的目录时，用当前用户的令牌调用该操作，按 JSON Pointer 取出权限码数组，缓存到任务结束或令牌过期（记下拉取时间 `at`）。
-- 可见条件：未隐藏，并且 `x-permission` 为空或全部被持有的权限覆盖（`*`、以 `:*` 结尾的前缀、精确匹配）。
+- 可见条件：未隐藏，并且 `x-permission` 为空或全部被持有的权限覆盖（`*`、以 `:*` 结尾的前缀、精确匹配）；有 `permission_any` 时改为覆盖其中任意一个即可。
 - 列表（`systems_browse`）只列可见操作；`systems_search` 在第一页另给 `permission_denied`：匹配但缺权限码的操作里最靠前的 3 个（带 `missing`）和总数，让 Agent 知道有这个操作。
-- `systems_describe`、`systems_call` 指定了存在但缺权限码的操作时返回 `permission_denied`：`required`（操作声明的 `x-permission`）、`missing`（本人缺的码）、`next`（申请规则）；目录里没有的操作才返回 `operation_not_found`。
+- `systems_describe`、`systems_call` 指定了存在但缺权限码的操作时返回 `permission_denied`：`required`（操作声明的 `x-permission`；声明了 `x-permission-any` 时是那组码，并带 `permission_match: "any"`，表示任意一个即可）、`missing`（本人缺的码）、`next`（申请规则）；目录里没有的操作才返回 `operation_not_found`。
 - 缓存的权限码不覆盖要用的操作、且已拉取超过 `PERMISSIONS_RECHECK_SECONDS`（60 秒）时，立即重新拉取一次再判断，所以申请通过后重试就能生效，不用等任务结束或 15 分钟的成员缓存过期。缓存在各任务（任务 payload）或各 API 进程（成员本机）里，各自按需刷新，多副本不需要协调；重新拉取失败时保留原来的码，60 秒后再试。
 - 权限查询失败时不过滤，并在工具结果中注明 `permissions_unknown: true`。
 - 过滤只决定展示。业务系统仍自行鉴权；返回 403 时，结果补上该操作声明的 `required` 和同样的申请规则，返回内容里有权限码时以它为准。
@@ -208,6 +208,7 @@ L0 的操作数是未隐藏的操作总数，不按权限过滤：开场不为�
 
 - 校验：操作在目录中且当前用户可见（隐藏、不存在为 `operation_not_found`，缺权限码为 `permission_denied`）；参数和请求体按 schema 校验。编译器第 2 版为每个操作保存校验用的 schema（去掉说明和示例，保留本地 `$ref`，被引用的定义单独存一份），旧目录在下次复查时重新完整拉取。校验覆盖类型（含 `nullable` 与 3.1 类型列表）、`enum`/`const`、长度、数值上下限、`required`、`additionalProperties`、`items`、`allOf`/`anyOf`/`oneOf`（`oneOf` 按 `anyOf` 处理）；`pattern` 和 `format` 交给业务系统，避免在服务端对模型输入运行业务系统提供的正则。路径参数整段编码，不能借值增加路径段或查询；未声明的参数一律拒绝；只支持路径、查询与请求头参数、JSON 请求体、带文件的 `multipart/form-data` 表单和整文件请求体（见下文「上传文件」）。请求头参数用 `headers` 传（例如 `If-Match`），只认操作声明过的、名字不分大小写，值须是一行、不超过 1000 字符，随写操作一起暂存、在确认卡详情里列出并原样发出；名为 `Idempotency-Key`、`X-Operation-Request-Id` 的由平台生成，`Authorization`、`Cookie`、`Host`、`Accept`、`Content-Type` 等由平台设置，调用方不能传。必填的 Cookie 参数无法通过代理调用。批量提交的各项不带请求头。
 - 风险策略：`read` 直接执行；`write`、`destructive`、`financial` 需要机器人对该系统的授权开启"允许写入"（个人助理无人在场的一轮另行处理，见下文「写操作确认卡」末条），并且只进入待确认列表，由提问人在确认卡上确认后执行（见下文「写操作确认卡」）。`financial` 更严：每张确认卡只能有它一项（本轮已有其他待确认写操作、或已有一项 `financial` 时返回 `confirmation_single_only`），不能批量提交（`batch_single_only`），所有者预先批准直写的调度轮次（`confirmation_required`）和无人在场的轮次（`owner_turn_required`）都不执行。`systems_describe` 的调用方式里写明当前是否允许。
+- 系统自带审批（迁移 `0222`，`systems.own_approval`，默认关）：契约里操作声明 `x-agent.approval: system`（编译器版本 8 起保留在目录里）、系统打开了这个开关、且 `risk` 为 `write` 时，上面的全部检查通过后请求直接发给业务系统，不发确认卡，由业务系统自己审批，避免同一次修改审批两遍。对话轮次仍要是能发确认卡的轮次（否则 `confirmation_unavailable`），成员本机 Agent 同样适用。业务系统返回 `202` 时结果里提示「已提交、尚未执行」。`system_calls.outcome` 记 `system_approval_ok` / `system_approval_http_error` / `system_approval_unreachable`。`destructive`、`financial`、批量提交、个人助理无人在场的轮次不变。声明来自业务系统自己，只给确认过服务端确实强制审批的系统打开开关。
 - 令牌：服务端在首次调用（或首次查权限）时签发，有效期与任务超时一致，签发记录用途为 `proxy`；以任务和系统为 AAD 加密后存在任务里，任务内复用，不进入运行环境、工具结果或日志。
 - 请求：只发往目录里的服务器前缀（与系统地址同源），连接固定到登记的主机，不跟随重定向，不读取环境代理，读操作超时 60 秒、写操作 30 秒，响应最多读 5 MiB。Codex 运行时把目录 MCP 的工具超时设为 90 秒（默认 60 秒会先于平台超时），需要升级节点才生效。连不上或超时返回 `system_unreachable`，带 `maybe_sent`：连接没建起来为假；发出后没等到响应为真，这时写操作的提示改为「可能已经处理，先核对实际结果，不要重试」。
 - 响应：成功的文本结果不超过 2 万字符时原样给模型；更大的结果和文件转存到短期附件存储（见下文「大结果与文件转存」）。错误响应最多 4000 字符；响应正文里出现的令牌值替换为 `[REDACTED]`。结果标注 `content_trust: system_returned_data`。

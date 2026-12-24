@@ -54,6 +54,7 @@ from coreman.api.routers import (
     infrastructure_admin,
     metrics,
     model_catalog,
+    model_providers,
     notification_settings,
     oauth,
     objects,
@@ -61,6 +62,7 @@ from coreman.api.routers import (
     personal_credentials,
     personal_schedules,
     platform_apps,
+    provider_bindings,
     relay_agent,
     relay_servers,
     repo_gates,
@@ -71,6 +73,7 @@ from coreman.api.routers import (
     runtime_rebalance,
     runtime_seats,
     self_reminders,
+    session_states,
     skill_catalog,
     skill_local,
     skill_mcp_pool,
@@ -88,6 +91,7 @@ from coreman.api.routers import (
     work_task_tools,
     work_tasks,
     workspace_archives,
+    workspace_files,
     workspace_usage,
 )
 from coreman.api.routers import settings as settings_router
@@ -156,6 +160,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(infra_org.router)
     app.include_router(infra_memories.router)
     app.include_router(workspace_archives.router)
+    app.include_router(workspace_files.router)
+    app.include_router(session_states.router)
     app.include_router(workspace_usage.router)
     from coreman.api.routers import bot_collaboration, bot_collaboration_admin
 
@@ -195,12 +201,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(knowledge_admin.router)
 
     from coreman.api.routers import (
+        me_advice,
         me_assistant,
         me_assistant_followups,
         me_assistant_notes,
         me_assistant_transfer,
     )
 
+    app.include_router(me_advice.router)
     app.include_router(me_assistant.router)
     app.include_router(me_assistant_followups.router)
     app.include_router(me_assistant_notes.router)
@@ -209,7 +217,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(teams.router)
     app.include_router(departments.router)
     app.include_router(model_catalog.router)
+    app.include_router(model_providers.router)
     app.include_router(relay_servers.router)
+    app.include_router(provider_bindings.router)
     app.include_router(relay_agent.router)
     from coreman.api.routers import bot_workspace
 

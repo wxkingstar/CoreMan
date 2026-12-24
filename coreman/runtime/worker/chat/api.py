@@ -99,10 +99,10 @@ async def _group_reason(session: AsyncSession, row: ApiTask, bot: Bot) -> str | 
     if not bot.api_access:
         return "AI 员工已关闭「允许 API 驱动」"
     if await groups.route_of(session, row) is None:
-        return "调用方的群承接配置已删除或已改绑别的服务账号"
+        return "调用方的承接配置已删除或已改绑别的服务账号"
     user = await session.get(User, row.user_id, populate_existing=True)
     if not groups.service_usable(user):
-        return "群承接配置的服务账号不可用"
+        return "承接配置的服务账号不可用"
     return None
 
 
@@ -281,14 +281,17 @@ async def note(session: AsyncSession, ctx: TaskContext) -> str | None:
     if row.client_key is not None and groups.is_group_row(row) and row.silent:
         client = await session.get(ApiClient, row.client_key)
         system = client.name if client else row.client_key
+        silent_only = groups.is_silent_only_row(row)
         where = (
-            "这是一个独立的新会话，不带这个群主会话的上下文"
+            "这是一个独立会话，没有对应的群或私聊"
+            if silent_only
+            else "这是一个独立的新会话，不带这个群主会话的上下文"
             if row.new_session
             else "这一轮在这个群的主会话里跑，会留在主会话的上下文中，但群里的人看不到它"
         )
         return (
-            f"这一轮由业务系统「{system}」经 API 自动发起，不是群里有人在跟你说话：发言者是平台为它"
-            f"配置的服务账号，你只有这个服务账号的权限。{where}。静默执行：你的回复不发到群里，"
+            f"这一轮由业务系统「{system}」经 API 自动发起，不是有人在跟你说话：发言者是平台为它"
+            f"配置的服务账号，你只有这个服务账号的权限。{where}。静默执行：你的回复不发到飞书，"
             "只作为结果返回给业务系统。这一轮不能向人提问、发表单或找同事帮忙：信息不够或需要人"
             "决定时，在回复里写清缺什么、为什么没做，然后结束。"
             "业务系统写操作只能做这几项：" + "、".join(row.allowed_writes or []) + "。"
@@ -372,6 +375,7 @@ async def resolve_turn_model(
     )
     from coreman.core.bots.relay_policy import backend_unavailable_reason
     from coreman.core.db.models import RuntimeNode
+    from coreman.core.relay.custom_providers import load_bindings, load_bindings_for_relay
     from coreman.core.relay.models import effective_models, fit_effort, load_catalog
 
     api_task_id = parse_client_session_key(session_key)
@@ -384,14 +388,21 @@ async def resolve_turn_model(
     target_relay = relay
     fell_back = False
     catalog = await load_catalog(session)
+    node = (
+        await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
+        if relay.runtime_node_id
+        else None
+    )
+    relay_bindings = await load_bindings_for_relay(session, relay.id)
     if row.model_fallback:
         chosen = bot.model
-    elif requested == bot.model or requested in effective_models(relay, catalog):
+    elif requested == bot.model or requested in effective_models(
+        relay, catalog, relay_bindings, node=node
+    ):
         chosen = requested
     else:
         sibling = None
         if relay.runtime_node_id is not None:
-            node = await session.get(RuntimeNode, relay.runtime_node_id, populate_existing=True)
             siblings = list(
                 await session.scalars(
                     select(RelayServer)
@@ -403,12 +414,15 @@ async def resolve_turn_model(
                     .order_by(RelayServer.name)
                 )
             )
+            bindings_map = await load_bindings(session, {cand.id for cand in siblings})
             sibling = next(
                 (
                     cand
                     for cand in siblings
-                    if requested in effective_models(cand, catalog)
-                    and backend_unavailable_reason(cand, node) is None
+                    if requested
+                    in effective_models(cand, catalog, bindings_map.get(cand.id, []), node=node)
+                    and backend_unavailable_reason(cand, node, bindings_map.get(cand.id, []))
+                    is None
                     and cand.health_status != "auth_fail"
                 ),
                 None,
@@ -428,7 +442,12 @@ async def resolve_turn_model(
     effort = bot.effort_level
     if effort is not None and chosen != bot.model:
         provider_catalog = [r for r in catalog if r.provider == target_relay.model_provider]
-        effort = fit_effort(chosen, effort, provider_catalog)
+        target_bindings = (
+            relay_bindings
+            if target_relay.id == relay.id
+            else await load_bindings_for_relay(session, target_relay.id)
+        )
+        effort = fit_effort(chosen, effort, provider_catalog, target_bindings)
     return target_relay, chosen, effort
 
 

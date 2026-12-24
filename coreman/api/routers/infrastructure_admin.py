@@ -100,6 +100,8 @@ class SystemIn(BaseModel):
     batch_destructive_max: int = Field(default=PROXY_LIMITS["batch_destructive_max"][0])
     proxy_calls_per_turn: int = Field(default=PROXY_LIMITS["proxy_calls_per_turn"][0])
     batch_interval_ms: int = Field(default=PROXY_LIMITS["batch_interval_ms"][0])
+    # 系统自带审批：契约里声明 approval: system 的 write 操作不再发确认卡；更新时不传沿用库里的值。
+    own_approval: bool = False
 
     @field_validator(*PROXY_LIMITS)
     @classmethod
@@ -273,6 +275,7 @@ def system_out(row: BusinessSystem) -> dict[str, Any]:
             "default_for_all_bots",
             "allowed_bot_ids",
             *PROXY_LIMITS,
+            "own_approval",
             "version",
         )
     } | {
@@ -669,6 +672,7 @@ async def update_system(
         "companion_skill_id",
         "environment",
         *PROXY_LIMITS,
+        "own_approval",
     ):
         if field not in body.model_fields_set:
             values[field] = getattr(row, field)
@@ -678,8 +682,9 @@ async def update_system(
     validate_provider_settings(request, values, row.token_provider)
     await validate_delivery(session, values)
     await validate_proxy(session, values, row)
+    audited = (*provider_fields, "environment", *PROXY_LIMITS, "own_approval")
     provider_diff = diff_dict(
-        {field: getattr(row, field) for field in (*provider_fields, "environment", *PROXY_LIMITS)}
+        {field: getattr(row, field) for field in audited}
         | delivery_audit(
             {
                 "mcp_url": row.mcp_url,
@@ -687,8 +692,7 @@ async def update_system(
                 "companion_skill_id": row.companion_skill_id,
             }
         ),
-        {field: values[field] for field in (*provider_fields, "environment", *PROXY_LIMITS)}
-        | delivery_audit(values),
+        {field: values[field] for field in audited} | delivery_audit(values),
     )
     for field, value in values.items():
         setattr(row, field, value)
@@ -1157,7 +1161,8 @@ async def rotate_client(
 
 class GroupRouteIn(BaseModel):
     bot_id: uuid.UUID
-    chat_id: str = Field(min_length=1, max_length=128)
+    # 省略是「仅静默」承接：没有群，只接受静默任务。
+    chat_id: str | None = Field(default=None, min_length=1, max_length=128)
     service_user_id: uuid.UUID
 
     @field_validator("chat_id", mode="before")
@@ -1224,7 +1229,8 @@ async def list_group_routes(
         for chat in await api_groups.bot_chats(session, bot_id, request.app.state.cipher):
             names[(bot_id, chat["chat_id"])] = chat["name"]
     data = [
-        await group_route_out(session, row, names.get((row.bot_id, row.chat_id))) for row in rows
+        await group_route_out(session, row, names.get((row.bot_id, row.chat_id or "")))
+        for row in rows
     ]
     return {"code": 0, "data": data}
 
@@ -1237,13 +1243,13 @@ async def create_group_route(
     user: User = Depends(MANAGERS),
     session: AsyncSession = Depends(get_session),
 ) -> dict[str, Any]:
-    """群承接配置：调用方驱动这个 AI 员工时，以这个服务账号在这个群里跑。"""
+    """群承接配置：调用方驱动这个 AI 员工时，以这个服务账号在这个群里跑；不带群是「仅静默」。"""
     client = await _client(session, key)
     bot = await session.get(Bot, body.bot_id)
     if bot is None:
         raise ApiError(422, 422, "AI 员工不存在")
     if bot.platform != "feishu" or bot.kind == "assistant":
-        raise ApiError(422, 422, "群承接只支持飞书 AI 员工")
+        raise ApiError(422, 422, "服务账号承接只支持飞书 AI 员工")
     if bot.id not in (client.bot_ids or []):
         raise ApiError(422, 422, "先把这个 AI 员工加进调用方「可驱动的 AI 员工」")
     service_user = await session.get(User, body.service_user_id)
@@ -1253,11 +1259,17 @@ async def create_group_route(
         select(ApiClientGroupRoute.id).where(
             ApiClientGroupRoute.client_key == key,
             ApiClientGroupRoute.bot_id == bot.id,
-            ApiClientGroupRoute.chat_id == body.chat_id,
+            ApiClientGroupRoute.chat_id.is_not_distinct_from(body.chat_id),
         )
     )
     if exists is not None:
-        raise ApiError(409, 409, "这个群已经配置过群承接")
+        raise ApiError(
+            409,
+            409,
+            "这个 AI 员工已经配置过「仅静默」承接"
+            if body.chat_id is None
+            else "这个群已经配置过群承接",
+        )
     row = ApiClientGroupRoute(
         id=uuid.uuid4(),
         client_key=key,
@@ -1296,7 +1308,7 @@ async def delete_group_route(
 ) -> dict[str, Any]:
     row = await session.get(ApiClientGroupRoute, route_id)
     if row is None or row.client_key != key:
-        raise not_found("群承接配置不存在")
+        raise not_found("承接配置不存在")
     diff = {
         "bot_id": str(row.bot_id),
         "chat_id": row.chat_id,

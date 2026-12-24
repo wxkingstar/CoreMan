@@ -53,6 +53,9 @@ CONTACT_SYNC_CHECK_SECONDS = 300.0
 RULES_BACKUP_CHECK_SECONDS = 600.0
 WORKSPACE_COPIES_CHECK_SECONDS = 600.0
 KNOWLEDGE_CHECK_SECONDS = 600.0
+# 「给我的建议」：多久认领一次本人排的复盘，同时最多生成几份。
+USAGE_ADVICE_SECONDS = 5.0
+USAGE_ADVICE_PARALLEL = 2
 # 任务平台的账本镜像与截止提醒。
 WORK_TASKS_SECONDS = 30
 # 合并卡、发布卡点了同意后平台去合并、发布：点完到动手最多这么久。
@@ -149,6 +152,10 @@ class SchedulerService(Service):
                 ("scheduler-contact-sync", self._contact_sync_loop()),
                 ("scheduler-rules-backup", self._rules_backup_loop()),
                 ("scheduler-knowledge", self._knowledge_loop()),
+                *(
+                    (f"scheduler-usage-advice-{n}", self._usage_advice_loop())
+                    for n in range(USAGE_ADVICE_PARALLEL)
+                ),
                 ("scheduler-assistant-lifecycle", self._assistant_lifecycle_loop()),
                 ("scheduler-assistant-watch", self._assistant_watch_loop()),
                 ("scheduler-assistant-delivery", self._assistant_delivery_loop()),
@@ -426,6 +433,7 @@ class SchedulerService(Service):
             patrol,
             pr_watch,
             sources,
+            waiting_digest,
             wakeups,
         )
 
@@ -454,10 +462,10 @@ class SchedulerService(Service):
                     async with self._factory() as session:
                         woke += await wakeups.tick(session, now, get_settings().public_base_url)
                         await session.commit()
-                    # 等你处理的消息流卡片、每天 10 点的每日进展：都不用模型。
+                    # 等你处理的消息流卡片、每天 10 点发给被等的人的汇总卡：都不用模型。
                     async with self._factory() as session:
                         nudged = await nudges.pending_tick(session, now)
-                        nudged += await nudges.daily_tick(
+                        nudged += await waiting_digest.tick(
                             session, now, get_settings().public_base_url
                         )
                         await session.commit()
@@ -659,6 +667,21 @@ class SchedulerService(Service):
                 self._log.exception("knowledge_run_failed")
             await self._sleep(KNOWLEDGE_CHECK_SECONDS)
 
+    async def _usage_advice_loop(self) -> None:
+        """「给我的建议」：本人在管理台点了才有活，一份跑几分钟，所以单独成循环。"""
+        from coreman.core import usage_advice
+
+        base_url = get_settings().public_base_url
+        while not self._stop.is_set():
+            try:
+                if self.is_leader:
+                    status = await usage_advice.run_one(self._factory, base_url, datetime.now(UTC))
+                    if status is not None:
+                        self._log.info("usage_advice_finished", status=status)
+            except Exception:
+                self._log.exception("usage_advice_loop_failed")
+            await self._sleep(USAGE_ADVICE_SECONDS)
+
     async def _assistant_lifecycle_loop(self) -> None:
         """个人助理的开通与停用：单独一条循环，里面对节点与飞书的调用慢了、出错了都只影响它自己。"""
         from coreman.core.assistants import lifecycle_runner
@@ -822,13 +845,16 @@ class SchedulerService(Service):
                             if count:
                                 self._log.info("objects_cleaned", count=count)
                     if len(stores) > 1:
-                        from coreman.core import workspace_archives
+                        from coreman.core import session_states, workspace_archives
 
                         async with self._factory() as session:
                             count = await workspace_archives.sweep(session, cfg, datetime.now(UTC))
                             await session.commit()
                             if count:
                                 self._log.info("workspace_archive_uploads_aborted", count=count)
+                        async with self._factory() as session:
+                            await session_states.sweep(session, datetime.now(UTC))
+                            await session.commit()
             except Exception:
                 self._log.exception("objects_cleanup_failed")
             await self._sleep(60)

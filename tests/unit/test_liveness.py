@@ -165,6 +165,21 @@ def test_sse_old_nodes_fall_back_to_arguments() -> None:
     assert p.feed_line(_chunk(call)) == [ToolUseStart("Bash", "t3")]
 
 
+@pytest.mark.parametrize(
+    ("name", "action"),
+    [
+        ("run_command", "运行命令"),
+        ("read_file", "读文件"),
+        ("write_file", "改文件"),
+        ("edit_file", "改文件"),
+        ("update_steps", "更新计划"),
+        ("call_mcp_tool", liveness.OTHER_ACTION),
+    ],
+)
+def test_antigravity_tools_have_readable_actions(name: str, action: str) -> None:
+    assert liveness.tool_action(name) == action
+
+
 def test_thinking_collector_keeps_old_line_without_detail() -> None:
     c = ThinkingCollector(clock=lambda: 0.0)
     c.add_tool_call("Bash")
@@ -256,22 +271,34 @@ def test_antigravity_command_that_may_go_to_the_background_is_parsed() -> None:
 def test_a_command_waiting_in_the_background_is_a_known_wait_even_after_the_reply_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Antigravity 把命令转到后台、说一句「已开始」后整段没有事件：一小时内不算卡住。"""
+    """Antigravity 把命令转到后台、说一句「已开始」后没有事件：十分钟内不算没动静，再久照常提醒。"""
     now = [START]
     monkeypatch.setattr(stream_writer, "_now", lambda: now[0])
     w = _writer()
     w.add_tool("run_command", "跑回归", "go test ./...", background=True)
     assert w.activity["expect"] == liveness.BACKGROUND_COMMAND_WAIT.expect
     w.add_text("回归已在后台开始。")
+    now[0] = START + timedelta(minutes=9)
+    assert w.quiet_seconds() == 0
+    now[0] = START + timedelta(minutes=10)
+    assert w.quiet_seconds() >= liveness.QUIET_NOTIFY_SECONDS and not w.check_stuck()
+    # 后面写过回复，「停在哪一步」说的仍是那条命令。
+    assert w.activity["label"] == "写回复" and w._activity()["step"] == "运行命令：跑回归"
+    now[0] = START + timedelta(minutes=15)
+    assert w.check_stuck() and not w.stuck_too_long()
+    now[0] = START + timedelta(minutes=40)
+    assert w.stuck_too_long()
+    # 认得出的长等待不受影响，仍按自己的时长算。
+    now[0] = START
+    w = _writer()
+    w.add_tool("run_command", "", "sleep 3600", background=True)
     now[0] = START + timedelta(minutes=59)
-    assert not w.check_stuck() and not w.stuck_too_long()
-    now[0] = START + timedelta(minutes=61)
-    assert w.check_stuck()
+    assert w.quiet_seconds() == 0 and not w.check_stuck()
     # 同名工具不带后台参数：不算长等待。
     w = _writer()
     w.add_tool("run_command", "", "ls")
     w.add_text("好")
-    now[0] = START + timedelta(minutes=61 + liveness.STUCK_SECONDS // 60)
+    now[0] = START + timedelta(minutes=59 + liveness.STUCK_SECONDS // 60)
     assert w.check_stuck()
 
 

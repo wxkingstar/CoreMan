@@ -111,7 +111,7 @@ async def change(
 
 
 def card(message_range: str, url: str) -> dict[str, Any]:
-    """重新授权的卡片：说明改成了什么、点按钮去飞书授权。"""
+    """重新授权的卡片：说明按哪个范围授权、点按钮去飞书授权。"""
     return {
         "schema": "2.0",
         "header": {"template": "turquoise", "title": _plain("重新授权飞书")},
@@ -120,7 +120,7 @@ def card(message_range: str, url: str) -> dict[str, Any]:
                 {
                     "tag": "markdown",
                     "content": (
-                        f"消息范围改成了**{TITLES[message_range]}**：{HINTS[message_range]}\n"
+                        f"按**{TITLES[message_range]}**授权：{HINTS[message_range]}\n"
                         "原来的授权已经作废，点下面的按钮重新授权；完成之前我读不了你的飞书。"
                     ),
                 },

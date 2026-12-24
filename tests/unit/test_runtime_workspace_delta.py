@@ -319,6 +319,98 @@ def test_strict_pass_fails_when_a_source_file_changes_while_packing(agent, pair)
     assert not (two / "grows.txt").exists()
 
 
+def test_strict_pass_takes_the_latest_copy_of_files_that_change_while_packing(agent, pair):
+    """平台带 refresh：途中变长、变短、换权限的重取一份，删掉的在目标上也删掉，不用整遍重来。"""
+    one, two = pair
+    for name in ("grows.txt", "shrinks.txt", "vanishes.txt", "still.txt"):
+        (one / name).write_text("version one\n")
+    (two / "vanishes.txt").write_text("old copy\n")
+
+    def keep_working(export):
+        (one / "grows.txt").write_text("version two is longer\n")
+        (one / "shrinks.txt").write_text("v2")
+        (one / "shrinks.txt").chmod(0o700)
+        (one / "vanishes.txt").unlink()
+
+    sync(agent, "one", "two", between=keep_working, refresh=True)
+    assert snapshot(one) == snapshot(two)
+    assert (two / "shrinks.txt").stat().st_mode & 0o777 == 0o700
+    assert not (two / "vanishes.txt").exists()
+
+
+def test_a_file_that_never_settles_is_named(agent, pair, monkeypatch):
+    from runtime_daemon import workspace
+
+    one, two = pair
+    (one / "busy.log").write_text("v1\n")
+    monkeypatch.setattr(workspace, "REFRESH_WAIT", 0)
+    # 每次读完又变：抄的前后对不上。
+    stamps = iter(range(1, 1000))
+    real_fstat = os.fstat
+
+    class Stat:
+        def __init__(self, info):
+            self.info, self.st_mtime_ns = info, next(stamps)
+
+        def __getattr__(self, name):
+            return getattr(self.info, name)
+
+    def keep_writing(_):
+        (one / "busy.log").write_text("v2\n")
+        monkeypatch.setattr(workspace.os, "fstat", lambda fd: Stat(real_fstat(fd)))
+
+    _, packed = sync(agent, "one", "two", between=keep_writing, refresh=True)
+    assert packed["unsettled"] == "busy.log" and packed["success"] is True
+    assert not (two / "busy.log").exists()
+
+
+def test_git_metadata_is_never_refreshed_alone(agent, pair):
+    """.git 里的文件互相对应：变了就整遍重来，不只换其中一个。"""
+    one, _ = pair
+    (one / ".git").mkdir()
+    (one / ".git/HEAD").write_text("ref: refs/heads/main\n")
+    (one / ".git/index").write_text("v1")
+    _, packed = sync(
+        agent,
+        "one",
+        "two",
+        between=lambda _: (one / ".git/index").write_text("v2"),
+        refresh=True,
+    )
+    assert packed["unsettled"] == ".git/index"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"gone": ["../outside"]},
+        {"gone": ["not-listed.txt"]},
+        {"refreshed": [{"path": "added.txt", "size": -1, "hash": "0" * 64}]},
+        {"refreshed": [{"path": "added.txt", "size": 1, "hash": "0" * 64}], "gone": ["added.txt"]},
+    ],
+)
+def test_target_checks_what_the_source_says_changed(agent, pair, extra):
+    one, two = pair
+    (one / "added.txt").write_text("x")
+    transfer, export, planned = plan(agent, final=True)
+    need = [e for e in export["manifest"] if e["path"] in planned["need"]]
+    flags = {"transfer_id": transfer, "delta": True}
+    packed = call(agent, "pack", "one", action="create", manifest=need, **flags)
+    data = call(agent, "pack", "one", action="read", offset=0, **flags)["data"]
+    call(agent, "unpack", "two", action="write", offset=0, data=data, **flags)
+    with pytest.raises(OperationError):
+        call(
+            agent,
+            "unpack",
+            "two",
+            action="extract",
+            size=packed["size"],
+            hash=packed["hash"],
+            **extra,
+            **flags,
+        )
+
+
 def test_tolerant_packing_is_only_for_delta_requests(agent):
     """`tolerant` 单独出现（不带 delta）不起作用：整包复制的打包还是严格的。"""
     call(agent, "init", "one")

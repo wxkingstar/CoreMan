@@ -214,9 +214,9 @@ you are on a detached HEAD at its tip: commit here and push the same way.
 1. Make changes, run the checks related to what you changed (the tests of the touched
    modules, a type check or lint of the changed files), and commit on this branch. Do not run
    the full test suite on each change, even if the repository's own rules ask for it: it runs
-   once, in step 2, when the pull request is marked ready for review. Work in this worktree
-   and reuse the dependencies already installed in it; do not clone the repository again into
-   a temporary directory or reinstall everything for a check.
+   once, in step 2. Work in this worktree and reuse the dependencies already installed in it;
+   do not clone the repository again into a temporary directory or reinstall everything for a
+   check.
    A check that also fails without your change is not yours: do not fix it in this pull
    request and do not rerun the whole suite on the default branch to compare. Use the
    repository's list of known failures if its verification guide names one; otherwise rerun
@@ -239,8 +239,7 @@ you are on a detached HEAD at its tip: commit here and push the same way.
    (GitLab); continuous integration runs the full checks there, and that is the one full
    run. Only when the repository's continuous integration does not run the full tests, run
    them once locally at this point instead.
-   While the pull request is a draft, pushing new commits needs neither the full checks nor
-   a test environment release: do not wait for continuous integration on the draft, and
+   While the pull request is a draft, do not wait for continuous integration on it, and
    deploy a branch test environment only when asked, when the change adds a database
    migration, or when there is no development preview to show it. The run that gates the
    pull request is the one after it is marked ready for review: wait for that one and fix
@@ -303,74 +302,74 @@ builds, deployments, waiting for CI), keep waiting in this turn until the comman
 read its output before replying. Do not say that something keeps running in the background or
 that you will report back later."""
 
-# 开发模式的追加段：节点开了开发环境预览（心跳声明 dev_preview_v1）才给。
+# `dev/` 目录的搭建约定，只有仓库还没有 `dev/` 或要改它时才用得上。节点的 `coreman-dev guide`
+# 打印同一份（runtime_daemon/devpreview.py 的 SETUP_GUIDE；节点不能 import coreman，
+# tests/unit/test_runtime_dev_preview.py 校验两份相同）；还没有这个子命令的旧节点照旧写进提示词。
+DEV_SETUP_GUIDE = """\
+`dev/compose.yaml` holds only this repository's services plus one entry service listening on
+`127.0.0.1:${DEV_PORT}` that routes paths the way the test environment does. Every service
+reads settings from `env_file: ${DEV_ENV_FILE}` and has a healthcheck. Run services from the
+mounted source so changes go live without rebuilding images:
+- Bind-mount the source (`.`: compose runs with the repository root as its project
+  directory, so every relative path in `dev/compose.yaml`, build contexts included, is
+  relative to the repository root, not to `dev/`) into the containers. Start the backend in
+  its reload mode (for example `uvicorn --reload`, `air` for Go, `nodemon`). Keep
+  dependencies inside the image or a named volume (for example `node_modules`) so the mount
+  does not hide them.
+- Serve the frontend as a production build, never from a dev server such as `vite dev`:
+  users open the URL from far away and over slow links, and a dev server sends every source
+  module as a separate request (often hundreds), which leaves the page blank for minutes.
+  Run the build in watch mode (for example `vite build --watch`, with the same build settings
+  as the test environment) and serve its output directory from a static server or the entry,
+  so each saved change is rebuilt within seconds; the user refreshes the page to see it.
+  Empty the output directory before each rebuild (Vite `build.emptyOutDir`) so old bundles do
+  not pile up.
+- File change events may not reach containers on this node, so turn on polling in every
+  watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build, the watcher's
+  polling option of the bundler version in the repository), set only from `dev/` or
+  development-only settings.
+- A small dev Dockerfile under `dev/` is fine when the repository's Dockerfiles only build
+  production images.
+"""
+
+# 开发模式的追加段：节点开了开发环境预览（心跳声明 dev_preview_v1）才给；`{setup}` 由
+# runtime_nodes/dev_preview.py 按节点有没有 `coreman-dev guide` 填。
+# 哪些检查什么时候跑（全量只跑一次）在 DEV_MODE_RULE 第 1、2 步，这里不再说。
 DEV_PREVIEW_RULE = """# Development Preview
 
 This node can run your worktree as a development environment and give it a URL the user can
 open. It connects directly to the test environment's database (data changes only, no schema
-changes) and Redis, and uses the systems' default login, not single sign-on.
-
-The development environment is for fast iteration: get each change in front of the user, or
-your own end-to-end check, as quickly as possible. The full checks run once, when the pull
-request is marked ready for review, not on each round here.
+changes) and Redis, and uses the systems' default login, not single sign-on. It is for fast
+iteration: get each change in front of the user, or your own end-to-end check, as quickly as
+possible.
 
 1. Run `coreman-dev up` in the worktree root as soon as your first change is written; do
    not run checks first. It builds and starts `dev/compose.yaml`, checks the entry, and
    prints the URL.
    After that, code changes go live by themselves through the backend's reload and the
    frontend's watch build, usually within seconds: edit, wait for the rebuild, refresh
-   and check the page. Run `coreman-dev up` again only when
-   dependencies, Dockerfiles, `dev/` or the services' environment change; it keeps the
-   same URL.
-2. If the repository has no `dev/` directory, create it and commit it with your change.
-   `dev/compose.yaml` holds only this repository's services plus one entry service
-   listening on `127.0.0.1:${DEV_PORT}` that routes paths the way the test environment
-   does. Every service reads settings from `env_file: ${DEV_ENV_FILE}` and has a
-   healthcheck. Never write credentials into the repository. Turn off automatic schema
-   migration, message queue consumers and scheduled jobs. Run services from the mounted
-   source so changes go live without rebuilding images:
-   - Bind-mount the source (`.`: compose runs with the repository root as its project
-     directory, so every relative path in `dev/compose.yaml`, build contexts included, is
-     relative to the repository root, not to `dev/`) into the containers. Start the
-     backend in its reload mode (for example `uvicorn --reload`, `air` for Go,
-     `nodemon`). Keep dependencies inside the image or a named volume (for example
-     `node_modules`) so the mount does not hide them.
-   - Serve the frontend as a production build, never from a dev server such as
-     `vite dev`: users open the URL from far away and over slow links, and a dev server
-     sends every source module as a separate request (often hundreds), which leaves the
-     page blank for minutes. Run the build in watch mode (for example
-     `vite build --watch`, with the same build settings as the test environment) and
-     serve its output directory from a static server or the entry, so each saved change
-     is rebuilt within seconds; the user refreshes the page to see it. Empty the output
-     directory before each rebuild (Vite `build.emptyOutDir`) so old bundles do not pile
-     up. A failed rebuild leaves the previous bundle in place and the page shows no
-     error, so after each frontend edit check the build log (`coreman-dev logs <service>`)
-     before saying the change is live. If an existing `dev/` still runs a frontend dev
-     server, switch it to the watch build.
-   - File change events may not reach containers on this node, so turn on polling in
-     every watcher (for example `WATCHFILES_FORCE_POLLING=true`; for the frontend build,
-     the watcher's polling option of the bundler version in the repository), set only
-     from `dev/` or development-only settings.
-   - A small dev Dockerfile under `dev/` is fine when the repository's Dockerfiles only
-     build production images. When `dev/` no longer matches the code, fix it.
+   and check the page. A failed frontend rebuild leaves the previous bundle in place and
+   the page shows no error, so after each frontend edit check the build log
+   (`coreman-dev logs <service>`) before saying the change is live. Run `coreman-dev up`
+   again only when dependencies, Dockerfiles, `dev/` or the services' environment change;
+   it keeps the same URL.
+2. If the repository has no `dev/` directory, create it and commit it with your change; when
+   `dev/` no longer matches the code, or still runs a frontend dev server, fix it. Keep
+   automatic schema migration, message queue consumers and scheduled jobs turned off there,
+   and never write credentials into the repository. {setup}
 3. When the URL is up, or after each later edit once it has reloaded, confirm what your
    change touches with the quickest check that shows it working: fetch the page or call the
    endpoint, and open a browser only when the change is visual and a fetch cannot show it.
    Then put the URL in your reply right away so the user can start testing, before any
    other checks. If anything fails, read `coreman-dev logs` and fix it (run `up` again only
    if the fix needs a rebuild); never hand over a URL you have not seen working.
-4. While iterating here, run only the checks related to what you changed (the tests of the
-   touched modules, a type check or lint of the changed files, a short end-to-end script
-   against the URL), after the URL is in your reply. Do not run the full check suite or long
-   test runs on each round, even if the repository's own rules ask for them on every
-   change: those run once, before the pull request is marked ready for review. Run checks
-   in the foreground and finish them within
-   the turn; a background task that ends after your reply starts another round and makes
-   the user's next message wait.
+4. Run the related checks (step 1 of Development Mode, plus a short end-to-end script
+   against the URL) after the URL is in your reply. Run them in the foreground and finish
+   them within the turn; a background task that ends after your reply starts another round
+   and makes the user's next message wait.
 5. Push the branch and open the draft pull request only after the user confirms the
-   development environment works, or asks you to. Pushing to the draft does not need the
-   full checks; run them, and fix what fails, before marking it ready for review (step 2
-   above). This replaces "when a change is ready" in step 2 above.
+   development environment works, or asks you to. This replaces "when a change is ready" in
+   step 2 of Development Mode.
 6. If the change alters the database schema, skip the development environment: tell the
    user the migration has to go through a test environment release first, and that later
    changes without schema changes can come back here.
@@ -405,14 +404,10 @@ load only when needed:
 If your working directory has its own `.git` with a remote, follow that repository's
 conventions instead; this section does not apply."""
 
-# 固定段，给所有员工：节点定期清理工作目录、转存旧交付物（runtime_daemon/housekeeping、
-# archive），先说清哪些会被删。
-WORKSPACE_CLEANUP_RULE = """# Scratch Files
-
-The runtime cleans your working directory on a schedule:
-
-- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
-  intermediate files and throwaway scripts there, and nothing you still need.
+# 下面两段二选一，给所有员工：节点定期清理工作目录、转存旧交付物（runtime_daemon/housekeeping、
+# archive），先说清哪些会被删。节点提供临时区和 coreman-files（runtime_daemon/scratch、files）的
+# 用 FILE_STORAGE_RULE，再说清什么文件放哪里；其余的用 WORKSPACE_CLEANUP_RULE。
+_CLEANUP_ITEMS = """\
 - In repositories you cloned yourself, dependency and build directories ignored by Git
   (`node_modules`, `.venv`, `.next`, `dist` and the like) are deleted after 3 idle days.
   A clone under a hidden or scratch directory (`tmp/`, `review/`, `reports/`, `outputs/`) is
@@ -423,6 +418,40 @@ The runtime cleans your working directory on a schedule:
   30 days and then deleted for good. In its place you find `<name>.archived.md` with a download
   link and the command that restores it. Before reworking an old deliverable, restore it with
   that command; send the link when someone asks for an old file."""
+
+WORKSPACE_CLEANUP_RULE = (
+    """# Scratch Files
+
+The runtime cleans your working directory on a schedule:
+
+- `tmp/` is scratch space: anything in it not modified for 7 days is removed. Put downloads,
+  intermediate files and throwaway scripts there, and nothing you still need.
+"""
+    + _CLEANUP_ITEMS
+)
+
+FILE_STORAGE_RULE = (
+    """# File Storage
+
+Your working directory is for source code, rule documents, and the small scripts and
+configuration you maintain. Decide where a file goes before you create it:
+
+- Downloads, intermediate files, throwaway scripts, one-off clones and environments go under
+  `$TMPDIR` (outside the working directory, the same path on every turn). Entries not modified
+  for 7 days are deleted for good, and nothing in it follows you to another machine.
+- Files someone may need later (images, video, reports, datasets, evidence): create them under
+  `$TMPDIR` and store them with `coreman-files put <path>`; `coreman-files get <name>` brings
+  them back on any machine. Read `coreman-files guide` before the first use.
+- A file or image you attach to your reply has to be inside the working directory: put it in
+  `outputs/`. Do the same when `coreman-files` says that storage is not enabled.
+- Files the project itself reads or tracks in Git stay in the project.
+
+The runtime also cleans your working directory on a schedule:
+
+- Anything in `tmp/` not modified for 7 days is removed. Use `$TMPDIR` for new files.
+"""
+    + _CLEANUP_ITEMS
+)
 
 # 固定段，给所有员工：节点上已经装好的东西先用，不够再补。员工各自从零建虚拟环境、各自下载
 # 命令行工具，同样的东西会在每个员工、每台节点上各存一份，换运行时后还得重装。
@@ -436,7 +465,7 @@ moved to.
   and cloud storage. Check with `python3 -c "import <module>"` and, when the import works, run
   your script with that `python3` directly.
 - When a package is missing, create a virtual environment that inherits the installed ones,
-  `python3 -m venv --system-site-packages tmp/venv` (or `uv venv --system-site-packages`), and
+  `python3 -m venv --system-site-packages {venv}` (or `uv venv --system-site-packages`), and
   install only the missing package into it. Do not build an environment from scratch for
   packages `python3` already has. A plain `pip install` may be refused because the Python is
   externally managed; that is expected, use such a virtual environment instead of forcing it.

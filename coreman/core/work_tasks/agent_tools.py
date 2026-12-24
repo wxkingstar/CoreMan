@@ -36,6 +36,7 @@ from coreman.core.db.models import (
 from coreman.core.systems_catalog.service import Issuance
 from coreman.core.work_tasks import (
     aftercare,
+    approval,
     attachments,
     cards,
     cascade,
@@ -147,15 +148,16 @@ Subtasks (create_task):
 - One subtask, one deliverable. Independent subtasks can run in parallel.
 - brief covers: goal, background, known data and where it lives, constraints, expected output
   format, acceptance criteria, deadline.
-- AI employees start immediately and silently; their result comes back to you. A person gets a
-  Feishu card and may accept, pass it to an AI employee, reassign it, or decline with a reason.
-  Give people only work that needs a human: approvals, contacting someone, actions in systems you
-  cannot reach.
+- AI employees start immediately and silently; their result comes back to you.
+- For a person, choose one. If they only need to agree and an AI employee can then do it, give a
+  proposal (which employee, action, impact, verify, rollback): one click hands it to that
+  employee, acting as that person, and the result comes back to you. Otherwise give human_only:
+  why no AI employee can do it (no tool or access for it, contacting someone, work on site).
 
 Questions (ask_human):
 - Ask the person who actually knows; it goes to the principal if you name no one.
-- One decision per question. Give mutually exclusive options when you can; the platform adds
-  "Other".
+- One decision per question, with mutually exclusive options when you can (the platform adds
+  "Other"). Several decisions for the same person go in one card as items, not as several cards.
 - why says in one line why this person; context has everything needed to answer without opening
   anything else.
 
@@ -178,17 +180,21 @@ Ending a turn: do exactly one of these.
   who did it, the conclusion, key data, where the output is, and whether you accepted it (failed
   and cancelled ones included); what you did yourself; open issues and risks; suggested next
   steps. Then reply in a line or two.
-- Needs the principal's confirmation before an action with consequences (changing data,
-  releasing, creating scheduled jobs): do not do it and do not submit; first line
-  "<code> 待确认：" plus exactly what you will do. This turn's context may say which actions
-  need no confirmation (for example work inside a test environment that belongs to a goal a
-  dispatcher is leading) and which always do; follow it exactly.
+- Needs a person's confirmation before you take an action with consequences (changing data,
+  releasing, creating scheduled jobs): do not do it and do not submit; call request_approval with
+  what you will do, its impact, how you will verify it and how to roll back, then make the first
+  line "<code> 待确认：" plus exactly what you will do. One click gives you another turn as that
+  person; stay inside the approved scope and do not ask again for it. This turn's context may
+  say which actions need no confirmation (for example work inside a test environment that
+  belongs to a goal a dispatcher is leading) and which always do; follow it exactly.
 - Waiting for someone to approve in an approval system (an access request, a release gate, a
   change order) and the result has not come within this turn: call wait_for_approval and end the
   turn, passing the request's id as ref when the approval system gave one. The platform gives
   you another turn when the result arrives, and periodically, to check the live result. Do not
   report stuck for this, and never report an approval state without checking it in that turn.
-- Stuck: call report_stuck, then make the first line "<code> 卡住了：" plus where it is stuck
+- Stuck: a person must act with their own hands (if they only need to agree and you can then do
+  it, use request_approval instead). Call report_stuck, saying in human_only why only a person can
+  do it, then make the first line "<code> 卡住了：" plus where it is stuck
   and who must do what. Do not submit. The task goes into a person's hands: if you know exactly
   who must act (an admin who grants access, the owner of a system), name them as handler_id;
   otherwise leave handler_id out and give up to 3 likely people as candidate_ids, and the
@@ -213,6 +219,10 @@ Feishu documents as a person (request_feishu_access):
   in artifacts. Later turns can read what they filled in with the same tools.
 
 Other rules:
+- You cannot cancel this task itself, nor assign anyone a separate new task from here; people do
+  that on the task page. cancel_task only ends subtasks you gave out while leading, and
+  create_task only splits this task: when someone asks for another job on the side, put it in
+  aftercare when you submit (in a subtask, in output).
 - Use update_task for milestones in long work or when your plan changes; write human_text only
   when a person needs to know.
 - A reworked task after a failed review: fix exactly what the reason names and resubmit the full
@@ -250,6 +260,13 @@ DESCRIPTIONS = {
         "brief 给接手的人看（背景、数据、约束、验收标准）。"
         "AI 员工接手立即开工（不出声，结果交回你）；"
         "同事会收到飞书卡片。之后调用 wait_for 等结果。"
+        "派给同事时 proposal 和 human_only 必须二选一：他点头后 AI 员工就能做的写 proposal"
+        "（bot_id 交给哪位员工，不能是你自己；action 做什么、impact 影响范围、verify 怎么核对、"
+        f"rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字），卡上是「同意，交给 AI 做」"
+        "「我自己做」「不同意」，他点同意后平台立刻以他的身份交给那位员工，结果交回你；"
+        "bot_id 要选确实有工具和权限做这件事的员工。"
+        f"确实只能由人动手的写 human_only（≤{approval.HUMAN_ONLY_MAX} 字，为什么 AI 员工做不了）。"
+        "你自己做之前要人批准的不用拆子任务，用 request_approval 或 ask_human。"
         f"步骤多、要分几段做时填 phase（≤{PHASE_MAX} 字，如「退货联调」），"
         "同一阶段的步骤在任务页上排在一起。"
         f"限制：任务链最多 {MAX_DEPTH} 层，"
@@ -284,7 +301,7 @@ DESCRIPTIONS = {
         "context 里不要写「不用你选」「不用你定」这类话，平台会拒绝：替他定的放 settled。"
         "问合并 PR 时必须填 pr_url（PR 的 GitHub 链接）、preview_url（这个分支的测试环境 URL，"
         "人点开就能验证）、report_url（评审员出的评审和测试报告）和 report_commit（报告对应的"
-        "提交，要是 PR 当前的提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
+        "提交）：卡片上是三个打开按钮，选项由平台定（「看过了，同意合并」，"
         "不用写 options）；拿不到分支测试环境或报告就不要问合并，先用 report_stuck 说明缺什么。"
         "开发类要先记过需求方验收（accepted）才能问合并，问的就是需求负责人时除外。"
         "只有在这种卡上点了同意的人，才能被记成批准合并的拍板人；报告之后 PR 有实质改动（不只是"
@@ -322,7 +339,8 @@ DESCRIPTIONS = {
         "check=请这位同事验收（这件事先停在待验收，他点通过才完成，"
         f"{aftercare.AUTO_PASS_AFTER.days} 天没回自动通过；只能一位）；"
         "decide=请这位同事拍板（例如要不要另开任务修某个问题），平台另起一件事交回你去问他、"
-        "按答复办；todo=只有这位同事能亲手做的事（配置、审批、联系外部），建成派给他的任务；"
+        "按答复办；todo=要这位同事点头或亲手做的事，建成派给他的任务，和 create_task 派给同事一样"
+        "必须写 proposal（他点同意就由那位 AI 员工去做）或 human_only（为什么只能由人做）；"
         "ai=这位 AI 员工接着做的事，建成派给它的任务、等人叫开工；"
         "notice=只是让他知道、不用做什么（在群里 @ 他说一声）。"
         "to_id 用 find_assignees 查（ai 填 AI 员工 id，其余填同事 id）；"
@@ -446,6 +464,15 @@ DESCRIPTIONS = {
         "不要改用别的办法，也不要交付；他答复（同意、不同意或卡片过期）后平台交回你接着做。"
         "已经同意过的直接返回 already_granted，用 coreman_feishu_docs 的工具做。"
     ),
+    "request_approval": (
+        "有后果的事（改数据、发布、建定时任务）做之前请人批准：action 你要做什么、impact 影响范围、"
+        f"verify 做完怎么核对、rollback 怎么回滚，每项 ≤{approval.FIELD_MAX} 字，写具体"
+        "（哪个环境、哪些数据、多少条），to_user_id 不填时问代表人。"
+        "他在卡片上点「同意，交给 AI 做」后平台以他的身份交回你去做，这份范围内不用再问；"
+        "也可能自己做或不同意，都会交回你。之后结束这一轮，第一行写「<编号> 待确认：」加要做什么。"
+        "合并、发布 PR 有专门的卡，牵头的事用 ask_human；"
+        "要别的员工去做的用 create_task 的 proposal。"
+    ),
     "report_stuck": (
         f"卡住了、要人处理才能往下做：reason ≤{LINE_MAX} 字写卡在哪、要谁做什么，detail 写全细节。"
         "明确知道谁来处理（如开权限的管理员、系统负责人）时填 handler_id，任务交到他手上；"
@@ -453,7 +480,9 @@ DESCRIPTIONS = {
         "人的 id 用 find_assignees 带 query 查，不要猜。"
         f"要人做决定（发不发布、选哪个方案）时用 choices 给 2–{CHOICES_MAX} 个选项"
         f"（每个 ≤{CHOICE_LABEL_MAX} 字，如「发布」「先不发」），卡上就是这几个按钮，"
-        "不出「处理好了」；要人动手处理的不给 choices。"
+        "不出「处理好了」；要人动手处理的不给 choices，"
+        f"而要在 human_only 写为什么只能由人做（≤{approval.HUMAN_ONLY_MAX} 字，会显示在卡上）；"
+        "他点头后你就能自己做的，不算卡住，用 request_approval。"
         "之后结束这一轮，第一行写「<编号> 卡住了：」；人处理好或补了话，平台交回你接着做。"
         "只差某人在审批系统（如 Tower）里确认、审批系统已经通知了他的（如发布门禁推了确认卡），"
         "不算卡住：这一轮里等得到就等，等不到用 wait_for_approval 登记后结束这一轮，"
@@ -493,6 +522,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             },
             "due_at": {"type": "string", "description": "ISO 8601，可选"},
             "phase": {"type": "string", "description": "这一步属于哪个阶段，可选"},
+            "proposal": approval.PROPOSAL_SCHEMA,
+            "human_only": {"type": "string", "description": "派给同事时：为什么只能由人做"},
             "on_behalf_of": {
                 "type": "string",
                 "description": "以谁的身份做：在这件事里回答过问题的同事 id，可选",
@@ -582,6 +613,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
                         "to_id": _STR,
                         "text": _STR,
                         "due_at": _STR,
+                        "proposal": approval.PROPOSAL_SCHEMA,
+                        "human_only": _STR,
                     },
                     "required": ["kind", "to_id", "text"],
                 },
@@ -722,6 +755,12 @@ SCHEMAS: dict[str, dict[str, Any]] = {
         "required": ["reason"],
         "additionalProperties": False,
     },
+    "request_approval": {
+        "type": "object",
+        "properties": {**approval.FIELD_SCHEMAS, "to_user_id": _STR},
+        "required": list(approval.FIELDS),
+        "additionalProperties": False,
+    },
     "report_stuck": {
         "type": "object",
         "properties": {
@@ -730,6 +769,7 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "handler_id": _STR,
             "candidate_ids": {"type": "array", "items": _STR, "maxItems": CANDIDATES_MAX},
             "choices": {"type": "array", "items": _STR, "minItems": 2, "maxItems": CHOICES_MAX},
+            "human_only": _STR,
         },
         "required": ["reason"],
         "additionalProperties": False,
@@ -969,10 +1009,24 @@ async def create_task(
         person = await session.get(User, _uuid(target.get("id"), "assignee.id"))
         if person is None or person.status != "active":
             raise Invalid("assignee.id 对应的同事不存在或未启用")
+        try:
+            proposal, only = approval.choice(args)
+        except approval.Invalid as exc:
+            raise Invalid(str(exc)) from None
+        if proposal is not None:
+            doer = await _target_bot(
+                session,
+                row,
+                me,
+                args["proposal"].get("bot_id"),
+                label="proposal.bot_id",
+                principal=person.id,
+            )
+            proposal = approval.with_bot(proposal, doer.id, doer.name)
         child.assignee_user_id, child.start_mode = person.id, "manual"
         session.add(child)
         await session.flush()
-        child.ask = ask_accept(child, person.id, me.name)
+        child.ask = ask_accept(child, person.id, me.name, proposal=proposal, human_only=only)
         add_event(
             session,
             child,
@@ -1476,7 +1530,7 @@ async def submit_result(
     if args.get("aftercare") and row.parent_id is not None:
         raise Invalid("子任务交付时不写 aftercare：还要别人做的事写进结果，交回上级安排")
     try:
-        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id)
+        after = await aftercare.parse(session, args.get("aftercare"), row.principal_user_id, me.id)
     except aftercare.Invalid as exc:
         raise Invalid(str(exc)) from None
     missing = clip(" ".join(str(args.get("missing") or "").split()), SUMMARY_MAX)
@@ -1662,6 +1716,41 @@ async def _person(session: AsyncSession, raw: Any, label: str) -> User:
     return person
 
 
+async def request_approval(
+    session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
+) -> dict[str, Any]:
+    """做之前请人批准。和卡住一样，这一轮结束时才转成等人（见 worker 的 final_transition）。"""
+    if is_lead(row) and row.parent_id is None:
+        raise Invalid(
+            "牵头的事不用它：要人定的用 ask_human；要人点头后派员工去做的，"
+            "用 create_task 派给他并写 proposal"
+        )
+    if task_service.waiting_for_children(row):
+        raise Invalid("这件事已经在等子任务的结果：等交回你之后再请批准")
+    try:
+        plan = approval.fields(args)
+    except approval.Invalid as exc:
+        raise Invalid(str(exc)) from None
+    raw = args.get("to_user_id") or row.principal_user_id or row.requester_user_id
+    person = await _person(session, raw, "to_user_id")
+    if not await allowed_to_use(session, me, person.id):
+        raise Invalid(f"{name_of(person)}不在你的可用名单里，没法以他的身份做：换能批准的人")
+    add_event(
+        session,
+        row,
+        kind="approval_request",
+        actor_type="bot",
+        actor_id=str(me.id),
+        human_text=f"请{name_of(person)}批准：{plan['action']}",
+        detail={"to": str(person.id), "proposal": approval.with_bot(plan, me.id, me.name)},
+        chat_task_id=chat_task_id,
+    )
+    return {
+        "ok": True,
+        "next": f"结束这一轮，第一行写「{row.code} 待确认：」加你要做什么；在他同意之前不要做",
+    }
+
+
 async def report_stuck(
     session: AsyncSession, row: WorkTask, me: Bot, args: dict[str, Any], chat_task_id: int
 ) -> dict[str, Any]:
@@ -1685,6 +1774,14 @@ async def report_stuck(
         raise Invalid(f"choices 要 2–{CHOICES_MAX} 个选项")
     if any(not c or len(c) > CHOICE_LABEL_MAX for c in choices) or len(set(choices)) < len(choices):
         raise Invalid(f"choices 每项不能为空、不能重复，最多 {CHOICE_LABEL_MAX} 字")
+    try:
+        only = approval.human_only(args.get("human_only"))
+    except approval.Invalid as exc:
+        raise Invalid(str(exc)) from None
+    if not choices and not only:
+        raise Invalid(
+            "要写 human_only：为什么只能由人动手。他点头后你就能自己做的，改用 request_approval"
+        )
     # 任务这一轮结束时才转成等人（见 worker 的 final_transition）：和交付一样以这条记录为准。
     add_event(
         session,
@@ -1699,6 +1796,7 @@ async def report_stuck(
             "handler": str(handler.id) if handler else None,
             "candidates": [str(p.id) for p in people],
             "choices": choices,
+            "human_only": only,
         },
         chat_task_id=chat_task_id,
     )
@@ -1733,6 +1831,11 @@ async def restart_task(
     note = _text(args, "note", 200, "补充", required=False)
     if child.assignee_bot_id is None:
         raise Invalid(f"{child.code} 在人手里，等他回复，不用重启")
+    if task_service.holds(child):
+        raise Invalid(
+            f"{child.code} {(child.waiting_on or {}).get('human_text') or '在等人批准'}："
+            "他答复后平台交回那位员工，不用重启；不做了就用 cancel_task"
+        )
     from coreman.core.work_tasks import patrol
 
     if await patrol._running(session, child):
@@ -2131,6 +2234,16 @@ async def _read_attachment(
     }
 
 
+# 让任务转去等别的事、转给别人的工具：和请人批准不能在同一轮，批准卡会发不出去或失效。
+_LEAVES = (
+    "wait_for",
+    "wait_for_approval",
+    "wait_for_ci",
+    "request_feishu_access",
+    "handoff_task",
+)
+
+
 async def invoke(
     session: AsyncSession,
     row: WorkTask,
@@ -2162,6 +2275,18 @@ async def invoke(
                 speakers = {str(x) for x in payload.get("work_speakers") or []}
                 if str(child.assignee_user_id) not in speakers:
                     raise Invalid(f"{child.code} 在等的人没在这批讨论里说话，不能按这批话记成完成")
+            if name in _LEAVES and task_service.holds(row):
+                raise Invalid("还在等人批准：直接结束这一轮，他点了卡片平台交回你，再等别的或转交")
+            if name in _LEAVES and await session.scalar(
+                select(WorkTaskEvent.id)
+                .where(
+                    WorkTaskEvent.work_task_id == row.id,
+                    WorkTaskEvent.kind == "approval_request",
+                    WorkTaskEvent.chat_task_id == chat_task_id,
+                )
+                .limit(1)
+            ):
+                raise Invalid("这一轮已经请人批准：直接结束这一轮，他答复后交回你再等别的或转交")
             if name == "propose_plan":
                 proposed = await propose_plan(
                     session,
@@ -2202,6 +2327,8 @@ async def invoke(
                 return await submit_result(session, row, me, args, chat_task_id)
             if name == "handoff_task":
                 return await handoff_task(session, row, me, args)
+            if name == "request_approval":
+                return await request_approval(session, row, me, args, chat_task_id)
             if name == "report_stuck":
                 return await report_stuck(session, row, me, args, chat_task_id)
             if name == "request_feishu_access":

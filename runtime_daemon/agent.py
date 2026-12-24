@@ -75,7 +75,7 @@ SEAT_OPERATIONS = frozenset(
 # 按席位读一次额度，见 RuntimeAgent.seat_quota_probe。
 SEAT_QUOTA_PROBE = "seat-quota-probe"
 # 守护进程写进 cli-bin、AI 照提示词会调的命令；ping 报出 PATH 里找得到哪些，巡检据此认出漏升的节点。
-CLI_COMMANDS = ("coreman-worktree", "coreman-dev")
+CLI_COMMANDS = ("coreman-worktree", "coreman-dev", "coreman-files")
 # 发布包根目录里的源码摘要清单（见 build.py）；从源码直接跑时没有。
 SOURCE_MANIFEST = Path(__file__).resolve().parents[1] / "SOURCE-MANIFEST.json"
 
@@ -715,6 +715,11 @@ class Agent:
             raise OperationError("会话列表无效")
         # 刚结束的那一轮可能还在镜像：等它落好再看。
         self.state_mirror_idle(working_dir, state_mirror.IDLE_WAIT)
+        if data.get("stored") is True:
+            # 平台问的是存进对象存储的那份，不是工作目录里的镜像。
+            from . import session_state
+
+            return {"success": True, "current": session_state.current(self, working_dir, wanted)}
         return {"success": True, **state_mirror.status(self, working_dir, wanted)}
 
     def session_read(self, data: dict) -> dict:
@@ -1233,8 +1238,52 @@ class Agent:
             except OperationError as exc:
                 event = {"event": "worktree_refresh_failed", "message": operation_message(exc)}
                 print(json.dumps(event, ensure_ascii=False), flush=True)
+        self.park_worktrees(assigned)
         self.clean_stale_worktrees(assigned)
         self.tidy_workspaces(assigned)
+
+    def parking_busy(self) -> set[str] | None:
+        """要不要收起闲置的会话 worktree：不收返回 None，要收返回眼下不能碰的会话 id。由运行时
+        守护进程实现。"""
+        return None
+
+    def park_worktrees(self, assigned: list[str]) -> None:
+        """收起闲置的会话 worktree（见 parking）。换机导出、导入正在进行时不做；锁一个 worktree 拿
+        一次，不让别的操作久等。"""
+        from . import parking
+        from .workspace import marker_data
+
+        for directory in assigned:
+            busy = self.parking_busy()
+            if busy is None:
+                return
+            try:
+                path = self.workspace(directory)
+            except OperationError:
+                continue
+            count = freed = 0
+            for repo, trees in parking.session_trees(path):
+                for tree in trees:
+                    if tree.name in busy:
+                        continue
+                    if not self.lock.acquire(blocking=False):
+                        return
+                    try:
+                        if marker_data(path).get("syncing"):
+                            return
+                        size = parking.park(repo, tree)
+                    except (OperationError, OSError, ValueError) as exc:
+                        event = {"event": "worktree_parking_failed", "message": str(exc)[:200]}
+                        print(json.dumps(event, ensure_ascii=False), flush=True)
+                        continue
+                    finally:
+                        self.lock.release()
+                    if size is not None:
+                        count += 1
+                        freed += size
+            if count:
+                event = {"event": "worktrees_parked", "count": count, "freed_mb": freed // 10**6}
+                print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def tidy_workspaces(self, assigned: list[str]) -> None:
         """本实例在用的员工目录做定期清理（见 housekeeping）。会删整个临时克隆、挪走 tmp/ 里的
@@ -1311,12 +1360,15 @@ class Agent:
                 print(json.dumps(event, ensure_ascii=False), flush=True)
 
     def clean_node(self) -> None:
-        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录。同一台节点上
-        几个实例里只有一个会真的做。"""
+        """节点级的清理（见 nodecache）：Go 构建缓存的容量上限、过期的原生会话记录、中断的换机
+        留下的暂存目录。同一台节点上几个实例里只有一个会真的做。"""
         if getattr(self, "assistant_only", False):
             return
-        from . import nodecache
+        from . import nodecache, scratch, session_state
 
+        if self.data_dir is not None:
+            scratch.clean(self.data_dir)
+            session_state.clean(self.data_dir)
         nodecache.run(
             self.home, self.root, self.home / ".claude" / "projects", self.codex_sessions_dir()
         )
@@ -1681,6 +1733,10 @@ class Agent:
         urls = re.findall(r"https://[^\s]+", output)
         return {"success": True, "message": "PR 已创建", "url": urls[-1] if urls else None}
 
+    def probe_model_known(self) -> bool:
+        """非 Claude 的定时检查要等知道用哪个模型才做；守护进程里要等第一次心跳。"""
+        return True
+
     def start_schedules(self) -> None:
         def loop():
             # 从负无穷起算：monotonic 是开机时长，刚开机的主机也要在启动后立即跑第一轮。
@@ -1731,7 +1787,7 @@ class Agent:
                         self.check_claude,
                     )
                     last_claude = now
-                elif self.provider != "claude":
+                elif self.provider != "claude" and self.probe_model_known():
                     local = time.localtime()
                     slot = time.strftime("%Y-%m-%d-%H", local)
                     if (
@@ -1768,6 +1824,9 @@ class Agent:
                 "workspace_pack": 1,
                 # 直连换机支持不压缩 tar 打包/解包与解包内联哈希校验（避免无谓 gzip 与整包重读）。
                 "workspace_pack_raw": 1,
+                # 换机中途能接着做：打包时变了的文件重取一份（refresh），直连拉取断了从断点续传，
+                # 重启后按平台的要求重新开放已打好的包（workspace-pack serve）。
+                "workspace_resume": 1,
                 # 换机读取只回 base64，不再附原文：平台可按 workspace_chunk 整块读文本文件。
                 "workspace_read_raw": 1,
                 "session_transfer": 1 if self.provider == "claude" else 0,

@@ -21,6 +21,7 @@ from typing import Protocol
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman import __version__
+from coreman.core import session_states
 from coreman.core.assistants import sealed
 from coreman.core.bus import instances, streams, tasks
 from coreman.core.bus.notify import RUNTIME_CALL_CHANNEL, Listener, asyncpg_dsn
@@ -108,6 +109,7 @@ class WorkerService(Service):
         settings = get_settings()
         self._public_base_url = settings.public_base_url
         self._cloud_proxy_ready = settings.cloud_proxy_ready
+        self._session_store_ready = session_states.configured(settings)
         self._cloud_proxy_policy = settings.cloud_proxy_policy
         self._external_jwt_key = settings.external_jwt_key
         self._business_token_providers = settings.business_token_providers
@@ -340,6 +342,7 @@ class WorkerService(Service):
             chat_logs=self._chat_logs,
             public_base_url=self._public_base_url,
             cloud_proxy_ready=self._cloud_proxy_ready,
+            session_store_ready=self._session_store_ready,
             cloud_proxy_policy=self._cloud_proxy_policy,
             external_jwt_key=self._external_jwt_key,
             business_token_providers=self._business_token_providers,

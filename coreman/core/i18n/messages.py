@@ -176,6 +176,10 @@ MESSAGES: dict[str, dict[str, str]] = {
             "抱歉，这位 AI 员工还没有配置好可用的运行时，这条消息没有处理。"
             "请联系这位 AI 员工的管理员处理。"
         ),
+        "external_model_unavailable": (
+            "抱歉，这位 AI 员工绑定的外部模型当前不可用（供应商或绑定可能已停用）。"
+            "请联系管理员处理。"
+        ),
         "runtime_busy": "抱歉，运行时 {relay} 正忙，排队等待超时仍未开始处理，请稍后再试。",
         "workspace_prepare_failed": (
             "抱歉，运行时 {relay} 没能准备好这个会话的工作目录，这次没有开始处理"
@@ -378,6 +382,23 @@ MESSAGES: dict[str, dict[str, str]] = {
         "topic_late_title": "已经开始处理了",
         "topic_late_desc": "这个话题已经按独立会话在处理；要换成接着群里聊，请在群里直接问。",
         "busy_progress_quiet": "，最近 {elapsed} 没有新动作",
+        "busy_progress_step": "最近一步：{step}",
+        "busy_refresh_ahead": "你刚发的消息也排上了，前面还有 {n} 条。",
+        "quiet_title": "已经 {m} 分钟没有新进展",
+        "quiet_step": "最近一步：{step}",
+        "quiet_waiting": "你后面还有 {n} 条消息在等。",
+        "quiet_ask": "可能还在跑，也可能卡住了。要继续等吗？",
+        "quiet_opt_wait": "继续等",
+        "quiet_opt_stop": "停下",
+        "quiet_opt_stop_next": "停下，处理下一条",
+        "quiet_wait_title": "好的，继续等",
+        "quiet_wait_desc": "有结果会照常回复；{m} 分钟一直没有动静的话会自动停止。",
+        "quiet_stopped_title": "好的，已停下",
+        "quiet_stopped_desc": "已经写出的内容留在原来的回复里。",
+        "quiet_stopped_next_title": "好的，已停下",
+        "quiet_stopped_next_desc": "马上处理你后面发的消息。",
+        "quiet_late_title": "这一轮已经结束了",
+        "quiet_late_desc": "不用再选了。",
         "busy_opt_stop": "停下，先做这条",
         "busy_opt_wait": "等它做完，再做这条",
         "busy_opt_progress": "看看进度",
@@ -475,10 +496,32 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 运行告警",
         "alert_recovered": "CoreMan 告警恢复",
         "alert_queue": "任务持续积压，请检查 worker 容量与运行状态。",
+        "alert_queue_blocked": (
+            "对话被卡住的任务挡住：AI 员工「{bot}」的任务 {task} 已经 {minutes} 分钟没有输出，"
+            "同一对话里有 {waiting} 条消息在等它。这不是 worker 容量问题，"
+            "请查看这条任务，确认卡死后停止它。"
+        ),
+        "alert_queue_blocked_recovered": "任务 {task} 不再挡住对话。",
+        "alert_queue_held": (
+            "有任务一直轮不到处理，不是 worker 容量问题：AI 员工{bots}的工作目录没有就绪，"
+            "或同一对话前面的任务被推迟了（等额度、等重试）。任务 {tasks}。"
+        ),
+        "alert_queue_held_recovered": "一直轮不到处理的任务已经恢复。",
         "alert_outbox": "存在发送失败消息，请检查通知权限、应用可用范围与失败出站记录。",
         "alert_task_failure": "最近十分钟任务失败率超过阈值，请查看运行记录。",
         "alert_reaper": "检测到 worker 失联任务，已由看护流程收尾。",
-        "alert_relay": "运行时健康异常，请查看运行时健康报告。",
+        "alert_relay": (
+            "运行时「{runtime}」的 {provider} 异常已持续 {minutes} 分钟以上。\n原因：{reason}"
+        ),
+        "alert_relay_recovered": "运行时「{runtime}」的 {provider} 已恢复正常，无需处理。",
+        "alert_relay_gone": "之前告警的运行时已停用、删除或改为私有，不再监控。",
+        "alert_release_switch": (
+            "运行时「{runtime}」的版本切换没有完成，现在仍是旧版本。\n原因：{reason}\n"
+            "在节点上用 coreman-runtime --status 查看，处理后重新安排。"
+        ),
+        "alert_release_switch_recovered": (
+            "之前没完成的运行时版本切换已重新安排、已升级，或该运行时已停用。"
+        ),
         "alert_gateway": "机器人连接异常或凭证被拒绝，请检查租约和平台配置。",
         "alert_auto_switch_cross_backend": (
             "有 AI 员工被换到了另一种 AI（模型变了）：运行时额度用完时平台自动换的，"
@@ -688,6 +731,10 @@ MESSAGES: dict[str, dict[str, str]] = {
         "runtime_unconfigured": (
             "申し訳ありません。この AI 社員には利用できるランタイムがまだ設定されていないため、"
             "このメッセージは処理されていません。この AI 社員の管理者にご連絡ください。"
+        ),
+        "external_model_unavailable": (
+            "申し訳ありません。この AI 社員に紐づけた外部モデルは現在利用できません"
+            "（プロバイダーまたは紐づけが無効になっている可能性があります）。管理者にご連絡ください。"
         ),
         "runtime_busy": (
             "申し訳ありません。インスタンス {relay} が混み合っており、待機時間内に処理を"
@@ -994,6 +1041,25 @@ MESSAGES: dict[str, dict[str, str]] = {
             "グループの文脈が必要な場合はグループで直接聞いてください。"
         ),
         "busy_progress_quiet": "、直近 {elapsed} は動きがありません",
+        "busy_progress_step": "直近のステップ：{step}",
+        "busy_refresh_ahead": "いまのメッセージも順番に入りました。前に {n} 件あります。",
+        "quiet_title": "{m} 分間、新しい動きがありません",
+        "quiet_step": "直近のステップ：{step}",
+        "quiet_waiting": "このあとに {n} 件のメッセージが待っています。",
+        "quiet_ask": "まだ実行中か、止まっている可能性があります。このまま待ちますか？",
+        "quiet_opt_wait": "このまま待つ",
+        "quiet_opt_stop": "止める",
+        "quiet_opt_stop_next": "止めて次に進む",
+        "quiet_wait_title": "了解、このまま待ちます",
+        "quiet_wait_desc": (
+            "結果が出たら通常どおり返信します。{m} 分間動きがなければ自動で停止します。"
+        ),
+        "quiet_stopped_title": "停止しました",
+        "quiet_stopped_desc": "それまでの内容は元の返信に残っています。",
+        "quiet_stopped_next_title": "停止しました",
+        "quiet_stopped_next_desc": "続けて次のメッセージに対応します。",
+        "quiet_late_title": "この処理はすでに終わっています",
+        "quiet_late_desc": "選び直す必要はありません。",
         "busy_opt_stop": "止めてこちらを先に",
         "busy_opt_wait": "終わってからこちらを",
         "busy_opt_progress": "進捗を見る",
@@ -1108,6 +1174,18 @@ MESSAGES: dict[str, dict[str, str]] = {
         "alert_firing": "CoreMan 運用アラート",
         "alert_recovered": "CoreMan アラート復旧",
         "alert_queue": ("タスクの滞留が続いています。worker の容量と稼働状態を確認してください。"),
+        "alert_queue_blocked": (
+            "止まっているタスクが会話をふさいでいます：AI 社員「{bot}」のタスク {task} は "
+            "{minutes} 分間出力がなく、同じ会話で {waiting} 件のメッセージが待っています。"
+            "worker の容量の問題ではありません。タスクを確認し、固まっていれば停止してください。"
+        ),
+        "alert_queue_blocked_recovered": "タスク {task} は会話をふさがなくなりました。",
+        "alert_queue_held": (
+            "処理の順番が回ってこないタスクがあります。worker の容量の問題ではありません："
+            "AI 社員{bots}の作業ディレクトリが準備できていないか、同じ会話の前のタスクが"
+            "延期されています（利用枠や再試行の待ち）。タスク {tasks}。"
+        ),
+        "alert_queue_held_recovered": "順番待ちだったタスクは復旧しました。",
         "alert_outbox": (
             "送信失敗があります。通知権限、アプリの利用範囲、送信履歴を確認してください。"
         ),
@@ -1116,7 +1194,22 @@ MESSAGES: dict[str, dict[str, str]] = {
         ),
         "alert_reaper": "応答しない worker のタスクを検出し、監視処理で終了しました。",
         "alert_relay": (
-            "ランタイム のヘルス状態が異常です。インスタンスのレポートを確認してください。"
+            "ランタイム「{runtime}」の {provider} で異常が {minutes} 分以上続いています。\n"
+            "原因：{reason}"
+        ),
+        "alert_relay_recovered": (
+            "ランタイム「{runtime}」の {provider} は復旧しました。対応は不要です。"
+        ),
+        "alert_relay_gone": (
+            "アラート中だったランタイムは停止、削除、または非公開になったため、監視を終了しました。"
+        ),
+        "alert_release_switch": (
+            "ランタイム「{runtime}」のバージョン切り替えが完了せず、旧バージョンのままです。\n"
+            "原因：{reason}\nノードで coreman-runtime --status を確認し、再度予約してください。"
+        ),
+        "alert_release_switch_recovered": (
+            "完了していなかったランタイムのバージョン切り替えは、再予約・更新済み、"
+            "またはランタイムが停止されています。"
         ),
         "alert_gateway": (
             "ボットの接続または認証に問題があります。"

@@ -85,3 +85,35 @@ func TestRedactCollaborationToken(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLogRequestBodyRedactsProviderConfigSecrets(t *testing.T) {
+	body := []byte("{\"model\":\"claude/ext/my-gw/m\",\"provider_config\":{\"slug\":\"my-gw\",\"protocol\":\"anthropic\",\"base_url\":\"https://gateway.example.com\",\"api_key\":\"sk-live-secret\",\"model_id\":\"m\",\"extra_headers\":{\"Authorization\":\"Bearer header-secret\",\"X-Tenant\":\"tenant-secret\"}},\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}")
+
+	t.Setenv("RELAY_DEBUG", "")
+	buf := captureLog(t)
+	LogRequestBody(body)
+	if out := buf.String(); strings.Contains(out, "sk-live-secret") || strings.Contains(out, "header-secret") {
+		t.Fatalf("default log leaked provider secrets: %q", out)
+	}
+
+	t.Setenv("RELAY_DEBUG", "1")
+	buf.Reset()
+	LogRequestBody(body)
+	out := buf.String()
+	for _, secret := range []string{"sk-live-secret", "header-secret", "tenant-secret"} {
+		if strings.Contains(out, secret) {
+			t.Fatalf("debug log leaked %q: %q", secret, out)
+		}
+	}
+	if !strings.Contains(out, "gateway.example.com") || !strings.Contains(out, "[REDACTED]") {
+		t.Fatalf("debug log should keep non-secret context and redaction markers: %q", out)
+	}
+}
+
+func TestSanitizeProviderConfigMalformedObjectFailsClosed(t *testing.T) {
+	body := "{\"provider_config\":{\"api_key\":\"sk-live-secret\""
+	got := SanitizeProviderConfigInLog(body)
+	if strings.Contains(got, "sk-live-secret") || !strings.Contains(got, "[REDACTED]") {
+		t.Fatalf("malformed provider_config must be redacted whole: %q", got)
+	}
+}

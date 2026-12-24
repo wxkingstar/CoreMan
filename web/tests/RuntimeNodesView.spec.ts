@@ -25,6 +25,7 @@ vi.mock('@/api/runtimeNodes', () => ({ runtimeNodes: {
   evacuate: vi.fn().mockResolvedValue({ node: { id: 'node1', name: 'AI Server' }, provider: null, dry_run: true, cross_backend: false, items: [], counts: {}, cross_only: 0, assistants: 0, left_behind: { sessions: 0, background_runs: 0 } }),
 } }))
 vi.mock('@/api/admin', () => ({ relays: { probe: vi.fn() }, teams: { list: vi.fn().mockResolvedValue([{ id: 'team1', slug: 'dev', name_zh: '研发', name_ja: null, name_en: null }]) }, catalog: { list: vi.fn().mockResolvedValue([]) } }))
+vi.mock('@/api/modelProviders', () => ({ modelProviders: { list: vi.fn().mockResolvedValue([{ id: 'p1', slug: 'deepseek', display_name: 'DeepSeek', endpoints: { anthropic: 'https://api.deepseek.com/anthropic' }, models: [{ id: 'deepseek-chat', display_name: 'DeepSeek Chat', supports_xhigh: false, supports_max: false }], api_key_masked: 'sk••••xx', has_api_key: true, extra_headers: {}, has_extra_headers: false, is_active: true, version: 1, created_at: '', updated_at: '' }]) }, providerBindings: { list: vi.fn(), create: vi.fn(), update: vi.fn(), remove: vi.fn(), setSubscriptionModels: vi.fn() } }))
 type EditVm = { editForm: { name: string; team_id: string | null }; editDialog: boolean; saveEdit: () => Promise<void> }
 beforeEach(() => { setActivePinia(createPinia()); vi.clearAllMocks() })
 /** 操作都在「更多」菜单里，菜单挂在 body 上：点开第一行的菜单，再到 body 里找菜单项；没有该项时返回 null。 */
@@ -542,5 +543,42 @@ it('keeps the rows and flags the failure when a timed refresh fails, until one s
   expect(wrapper.get('.cm-state .el-alert').text()).toContain('Network Error')
   await vm.refresh(true); await flushPromises()
   expect(wrapper.find('.cm-state .el-alert').exists()).toBe(false)
+  wrapper.unmount()
+})
+// 纯外部 API 节点（没有登录官方订阅）只要有有效的外部供应商绑定，就照常展示模型、不当作「待登录」灰掉。
+it('shows a pure external API runtime as available with its models and bindings', async () => {
+  const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'anthropic', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
+  const backend = { id: 'relay1', name: 'n1/claude', model_provider: 'claude', health_status: 'unknown', effective_models: ['claude/ext/deepseek/deepseek-chat'], default_model: 'claude/ext/deepseek/deepseek-chat', provider_bindings: [binding], allow_subscription_models: false, bot_count: 0, unavailable_reason: null, is_active: true }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'External AI', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false,
+    capabilities: { claude: { installed: true, version: 'v1', login: 'required', custom_provider_v1: true, detail: 'AI 未登录' } }, backends: [backend] }] as never)
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  expect(wrapper.text()).toContain(i18n.global.t('runtimeBindings.externalOnly'))
+  expect(wrapper.text()).not.toContain(i18n.global.t('runtimeNodes.login.required'))
+  await wrapper.get('.el-table__expand-icon').trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('claude/ext/deepseek/deepseek-chat')
+  expect(wrapper.find('[data-test="provider-bindings"]').exists()).toBe(true)
+  expect(wrapper.text()).toContain('DeepSeek')
+  expect(wrapper.text()).toContain(i18n.global.t('runtimeBindings.subscriptionModels'))
+  wrapper.unmount()
+})
+// 非管理员（只读）不展示绑定管理区块。
+it('does not show provider binding management to non-managers', async () => {
+  const backend = { id: 'relay1', name: 'n1/claude', model_provider: 'claude', health_status: 'healthy', effective_models: ['claude-sonnet'], bot_count: 0 }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'AI Server', team_id: null, team_name: null, visibility: 'all', can_manage: false, online: true, is_active: true, draining: false,
+    capabilities: { claude: { installed: true, version: 'v1', login: 'ready', account: 'ops@example.com', custom_provider_v1: true } }, backends: [backend] }] as never)
+  const wrapper = mountPage('member'); await flushPromises()
+  await wrapper.get('.el-table__expand-icon').trigger('click'); await flushPromises()
+  expect(wrapper.find('[data-test="provider-bindings"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+// 降级/旧节点没有声明 custom_provider_v1：即使还留着绑定，也不能当成外部模型可用。
+it('does not mark a runtime without custom_provider_v1 as external-model available', async () => {
+  const binding = { id: 'b1', provider_id: 'p1', provider_slug: 'deepseek', provider_display_name: 'DeepSeek', provider_active: true, protocol: 'anthropic', allowed_models: ['deepseek-chat'], effective_models: ['claude/ext/deepseek/deepseek-chat'], is_active: true }
+  const backend = { id: 'relay1', name: 'n1/claude', model_provider: 'claude', health_status: 'unknown', effective_models: ['claude/ext/deepseek/deepseek-chat'], provider_bindings: [binding], bot_count: 0, unavailable_reason: null, is_active: true }
+  vi.mocked(runtimeNodes.list).mockResolvedValueOnce([{ id: 'node1', name: 'Legacy AI', team_id: null, team_name: null, visibility: 'all', can_manage: true, online: true, is_active: true, draining: false,
+    capabilities: { claude: { installed: true, version: 'v1', login: 'required' } }, backends: [backend] }] as never)
+  const wrapper = mountPage('platform_admin'); await flushPromises()
+  expect(wrapper.text()).toContain(i18n.global.t('runtimeNodes.login.required'))
+  expect(wrapper.text()).not.toContain(i18n.global.t('runtimeBindings.externalOnly'))
   wrapper.unmount()
 })

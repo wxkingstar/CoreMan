@@ -738,23 +738,21 @@ async def test_new_task_note_carries_results_of_related_finished_tasks(db_sessio
     new = await _untracked_task(db_session, assignee, first.created_by, brief="加个渠道维度")
     new.related_codes = [done.code, running.code]
     await db_session.commit()
-    handed = SimpleNamespace(task=SimpleNamespace(payload={"work_task_id": new.id}))
-    text = await work.note(
-        db_session,
-        handed,
-        SimpleNamespace(session_key=dispatch.work_session_key(new.code), chat_type="group"),
+    handed = SimpleNamespace(task=SimpleNamespace(id=0, payload={"work_task_id": new.id}))
+    intake = SimpleNamespace(
+        session_key=dispatch.work_session_key(new.code),
+        chat_type="group",
+        speaker=SimpleNamespace(user_id=new.principal_user_id),
     )
+    text = await work.note(db_session, handed, intake)
     assert "上周退货率 4.2%，主要是渠道 A" in text
+    assert "\\n" not in text  # 分行是真的换行，不是反斜杠加 n
     assert running.code not in text
     assert "接着找你" not in text
 
     # 不是交接、是发起人接着问的那一轮：提醒员工问的可能是另一件事。
-    asked = SimpleNamespace(task=SimpleNamespace(payload={}))
-    text = await work.note(
-        db_session,
-        asked,
-        SimpleNamespace(session_key=dispatch.work_session_key(new.code), chat_type="group"),
-    )
+    asked = SimpleNamespace(task=SimpleNamespace(id=0, payload={}))
+    text = await work.note(db_session, asked, intake)
     assert "接着找你" in text
 
 
@@ -916,6 +914,10 @@ async def test_live_dispatcher_leads_a_goal_in_its_own_task_session(
     turn = turn if isinstance(turn, str) else json.dumps(turn, ensure_ascii=False)
     assert "这件事由你牵头" in turn and LEAD["brief"] in turn
     assert "调度员写的要求" not in turn
+    # 牵头的规则在 system prompt 里给一次。每轮块会留在会话历史里，写进去就是每叫一次多一份。
+    system = body["messages"][0]
+    assert system["role"] == "system" and dispatch.LEAD_POLICY.strip() in system["content"]
+    assert "少问、问对人、一次问全" in dispatch.LEAD_POLICY and "少问、问对人" not in turn
     assert reply.reply_context["message_id"] == "om1"
     assert reply.final_text.endswith("处理") and "🟡 卡住了，等" in reply.final_text
     assert "回复已生成" not in reply.final_text
@@ -1610,9 +1612,7 @@ async def test_discussion_waits_for_final_and_keeps_the_original_sender(
     goal.principal_pinned = True
     await say(db_session, bot, "om1", "现在什么进度？", user="u2")
     event = await db_session.scalar(select(InboundEvent))
-    await dispatch.hand_off(
-        db_session, goal, event_id=event.id, requester_pid="u2", discussion=[]
-    )
+    await dispatch.hand_off(db_session, goal, event_id=event.id, requester_pid="u2", discussion=[])
     await db_session.commit()
     _, _, stream = await _run_work_turn(db_engine, db_session, monkeypatch, bot.id, "正在测试")
     assert stream.reply_context["_observe"]

@@ -42,7 +42,8 @@ from coreman.core.db.models import (
     RuntimeNode,
 )
 from coreman.core.logging import get_logger
-from coreman.core.relay.models import BACKENDS, default_model, known_effort_flags
+from coreman.core.observability import alerts
+from coreman.core.relay.models import BACKENDS, known_effort_flags, reported_default_model
 from coreman.core.relay.seat_switch import SeatState
 from coreman.core.runtime_nodes.bundle import stale_bundle_reason
 from coreman.core.runtime_nodes.common import (
@@ -156,6 +157,8 @@ class Capability(BaseModel):
     # 守护进程的开发环境预览隧道在跑（见 runtime_daemon/devpreview.py）；
     # 有它才在开发模式提示词里加预览规则。
     dev_preview_v1: StrictBool = False
+    # 节点的 `coreman-dev guide` 能打印 dev/ 目录的搭建约定。旧节点没有，约定仍写在提示词里。
+    dev_preview_guide_v1: StrictBool = False
     # Claude 驱动能让带后台任务的进程长驻（后台阶段，见 core/chat/background_runs.py）。
     # 旧节点没有，后台任务仍由 CLI 等 10 分钟后停掉。
     claude_background_sessions_v1: StrictBool = False
@@ -167,12 +170,21 @@ class Capability(BaseModel):
     # 守护进程能把会话状态镜像到工作目录、开轮前恢复（见 runtime_daemon/state_mirror.py）。
     # 旧节点没有，平台不向它要镜像。
     state_mirror_v1: StrictBool = False
+    # 会话状态能存进平台对象存储、开轮前取回，不放工作目录（见 runtime_daemon/session_state.py）。
+    # 旧节点没有，仍镜像在工作目录里。
+    session_state_store_v1: StrictBool = False
+    # 对话里有工作目录之外的临时区和 coreman-files 命令（见 runtime_daemon/scratch.py、files.py）。
+    # 旧节点没有，系统提示里不提。
+    workspace_files_v1: StrictBool = False
     # 守护进程换运行时可以只收有变化的文件（见 runtime_daemon/delta.py）。旧节点没有，
     # 平台对它照旧整包复制。
     workspace_delta_v1: StrictBool = False
     # 守护进程能找出工作目录里的依赖目录、增量同步时原样带走平台点名的（见
     # runtime_daemon/envsync.py）。旧节点没有，平台不向它问，也不带。
     workspace_env_v1: StrictBool = False
+    # 驱动能接收 provider_config，把一轮对话转到自定义外部模型供应商。旧节点没有，
+    # 绑定外部供应商或派发 ext/ 模型时一律拒绝，绝不静默回退到订阅账号。
+    custom_provider_v1: StrictBool = False
     seats: list[SeatState] = Field(default_factory=list, max_length=21)
 
     @field_validator(
@@ -234,6 +246,13 @@ class ProxyState(BaseModel):
         return value is True
 
 
+class ReleaseSwitch(BaseModel):
+    """节点上一次安排的版本切换（coreman-runtime --activate）：在等、已切换、失败或到期。"""
+
+    outcome: str
+    detail: str = ""
+
+
 class HeartbeatIn(BaseModel):
     claude: Capability
     codex: Capability
@@ -261,6 +280,16 @@ class HeartbeatIn(BaseModel):
     # 同一台机器上的节点是不是同一个系统用户，写坏了按没上报处理，不让心跳被拒。
     machine: str | None = None
     uid: int | None = None
+    # 失败、到期时通知管理员；旧节点、没安排过切换时为空。
+    release_switch: ReleaseSwitch | None = None
+
+    @field_validator("release_switch", mode="before")
+    @classmethod
+    def known_switch(cls, value: object) -> dict[str, str] | None:
+        # 只用于通知：写坏了按没上报处理，不让心跳被拒。
+        if not isinstance(value, dict) or not isinstance(value.get("outcome"), str):
+            return None
+        return {"outcome": value["outcome"][:20], "detail": str(value.get("detail") or "")[:300]}
 
     @field_validator("live_sessions", mode="before")
     @classmethod
@@ -569,13 +598,33 @@ async def heartbeat(
     )
     from sqlalchemy.dialects.postgresql import insert
 
+    from coreman.core.relay.custom_providers import (
+        has_valid_external_binding,
+        load_bindings,
+    )
     from coreman.core.relay.models import load_catalog
 
     catalog = await load_catalog(session)
     backends = await ensure_backends(session, request, node, body)
+    relay_rows = {
+        r.model_provider: r
+        for r in await session.scalars(
+            select(RelayServer).where(RelayServer.runtime_node_id == node.id)
+        )
+    }
+    bindings_by_relay = await load_bindings(session, {r.id for r in relay_rows.values()})
+    capabilities_map: dict[str, Any] = {str(p): getattr(body, p).model_dump() for p in BACKENDS}
 
     for provider in BACKENDS:
         cap = getattr(body, provider)
+        relay = relay_rows.get(provider)
+        relay_bindings = bindings_by_relay.get(relay.id, []) if relay is not None else []
+        external_available = bool(
+            cap.installed
+            and cap.custom_provider_v1
+            and relay is not None
+            and has_valid_external_binding(relay, relay_bindings, capabilities=capabilities_map)
+        )
         # CLI discovery never overrides the real inference health probe's result.
         values: dict[str, Any] = {
             "supported_models": cap.models if cap.installed else [],
@@ -603,11 +652,21 @@ async def heartbeat(
                 model for model in dict.fromkeys([*native, *cap.models]) if model not in retired
             ]
         if not cap.installed or cap.login == "required":
-            values.update(
-                health_status="down" if not cap.installed else "auth_fail",
-                health_detail=cap.detail or HEARTBEAT_HEALTH_DETAIL,
-                health_checked_at=now(),
-            )
+            if cap.installed and cap.login == "required" and external_available:
+                # 纯外部 API 节点没有本地订阅登录：只要绑定了有效外部供应商，就不算
+                # auth_fail / login_required；此时只暴露外部模型（见 effective_models）。
+                if relay is not None and relay.health_status in ("down", "auth_fail"):
+                    values.update(
+                        health_status="unknown",
+                        health_detail=None,
+                        health_checked_at=now(),
+                    )
+            else:
+                values.update(
+                    health_status="down" if not cap.installed else "auth_fail",
+                    health_detail=cap.detail or HEARTBEAT_HEALTH_DETAIL,
+                    health_checked_at=now(),
+                )
         await session.execute(
             update(RelayServer)
             .where(RelayServer.runtime_node_id == node.id, RelayServer.model_provider == provider)
@@ -632,6 +691,10 @@ async def heartbeat(
                 .values(provider=provider, model=model, **known_effort_flags(model))
                 .on_conflict_do_nothing()
             )
+    if body.release_switch:
+        await alerts.observe_release_switch(
+            session, node, body.release_switch.outcome, body.release_switch.detail, now()
+        )
     # 消费者已离开（租约过期）或超过期限的在途调用：长轮询不再每次检查，改在心跳里收尾。
     moment = now()
     stale = list(
@@ -667,8 +730,11 @@ async def heartbeat(
             "protocol": PROTOCOL_VERSION,
             "root_change": node.root_change,
             "backends": backends,
-            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的。
-            "probe_models": {p: default_model(p, catalog) for p in BACKENDS},
+            # 节点健康检查用的模型：驱动发现的列表第一个未必是账号能用的；目录默认模型
+            # 不在节点登录的套餐里时换成它有的。
+            "probe_models": {
+                p: reported_default_model(p, getattr(body, p).models, catalog) for p in BACKENDS
+            },
             "model_activity": {
                 r.model_provider: {
                     "observed_at": r.model_health.get("observed_at"),

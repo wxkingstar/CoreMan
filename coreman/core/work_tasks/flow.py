@@ -17,16 +17,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.chat.dispatch import is_lead
 from coreman.core.db.models import Bot, User, WorkTask, WorkTaskEvent
 from coreman.core.work_tasks import cards, cascade, execute, progress
-from coreman.core.work_tasks.service import PLAN_BRIEF_PREFIX, WorkTaskError, add_event, name_of
+from coreman.core.work_tasks.service import (
+    PLAN_BRIEF_PREFIX,
+    WorkTaskError,
+    add_event,
+    holds,
+    name_of,
+)
 
 DETAIL_LIMIT = 6000
 NOTE_LIMIT = 20000
 
 
 def settled(row: WorkTask) -> bool:
-    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。"""
+    """子任务有没有结果：完成、取消，或停下来等人（卡住、被拒）。等人批准的不算（见 holds）。"""
     return row.status in ("done", "cancelled") or (
-        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human"
+        row.status == "waiting" and (row.waiting_on or {}).get("kind") == "human" and not holds(row)
     )
 
 
