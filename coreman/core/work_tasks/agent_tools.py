@@ -2765,6 +2765,19 @@ _LEAVES = (
     "request_feishu_access",
     "handoff_task",
 )
+# 人暂停了的事，只剩回答他的话：派活、问人、转去等、交付都等他点「继续推进」。
+_NOT_WHILE_PAUSED = frozenset(
+    {
+        *_LEAVES,
+        "create_task",
+        "ask_human",
+        "request_approval",
+        "report_stuck",
+        "submit_result",
+        "restart_task",
+        "propose_plan",
+    }
+)
 
 
 async def invoke(
@@ -2791,6 +2804,13 @@ async def invoke(
         }
     if name == "propose_plan" and not discussion:
         return {"error": "refused", "stop": False, "message": "propose_plan 只在讨论汇总那一轮用"}
+    if name in _NOT_WHILE_PAUSED and progress.is_paused(row):
+        return {
+            "error": "refused",
+            "stop": True,
+            "message": "任务暂停着，这一轮只回答，不往下推：要接着做，"
+            "请他在进展卡上点「继续推进」，点了平台会再排一轮给你",
+        }
     try:
         async with session.begin_nested():
             if discussion and name == "resolve_task":

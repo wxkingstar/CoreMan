@@ -31,13 +31,15 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from coreman.core.api_tasks import SYNTHETIC_PREFIX, WORK_SYNTHETIC_PREFIX, reply_to
 from coreman.core.api_tasks.service import feishu_user_id
-from coreman.core.bus import outbox
+from coreman.core.bus import outbox, tasks
 from coreman.core.chat.liveness import clock
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
+    BackgroundRun,
     Bot,
     InboundEvent,
     OutboxItem,
+    Task,
     User,
     WorkTask,
     WorkTaskEvent,
@@ -78,6 +80,29 @@ CONTROL_EVENT = "work_task_control"
 
 def is_paused(row: WorkTask) -> bool:
     return row.status == "waiting" and (row.waiting_on or {}).get("kind") == "paused"
+
+
+async def pause_note(session: AsyncSession, root: WorkTask) -> str:
+    """暂停之后什么停了、什么没停：只停牵头的那一轮，员工手上正在做的那一轮会做完。"""
+    keys = list(
+        await session.scalars(
+            select(func.concat("work:", WorkTask.code)).where(
+                WorkTask.root_id == root.id,
+                WorkTask.id != root.id,
+                WorkTask.assignee_bot_id.is_not(None),
+                WorkTask.status.in_(WORK_TASK_OPEN),
+            )
+        )
+    )
+    # 排着、在跑的回合，和说完一句、后台命令还没跑完的。
+    turns = select(Task.session_key).where(Task.session_key.in_(keys), Task.status.in_(tasks.OPEN))
+    behind = select(BackgroundRun.session_key).where(
+        BackgroundRun.session_key.in_(keys), BackgroundRun.state == "running"
+    )
+    doing = len(set(await session.scalars(turns.union(behind)))) if keys else 0
+    return "不再派新活、不合并、不发布" + (
+        f"；正在做的 {doing} 件会把手上这一轮做完，做完不往下推" if doing else ""
+    )
 
 
 def _key(root: WorkTask) -> str:
@@ -533,6 +558,9 @@ async def render(session: AsyncSession, root: WorkTask, base_url: str) -> Render
     url = f"{base_url.rstrip('/')}/work-tasks/{root.code}"
     elements.append({"tag": "markdown", "content": f"[在任务页查看 {root.code}]({url})"})
     paused = is_paused(root)
+    if paused:
+        note = await pause_note(session, root)
+        elements.append({"tag": "markdown", "content": f"**已暂停**：{note}"})
     if root.status in ("todo", "in_progress", "waiting") and root.assignee_bot_id is not None:
         verb, label = ("resume", "继续推进") if paused else ("pause", "暂停")
         elements.append(

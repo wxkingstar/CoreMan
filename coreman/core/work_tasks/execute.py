@@ -112,6 +112,9 @@ async def start(
         raise WorkTaskError(409, f"{row.code} 是自动记下的记录，不能领取")
     if row.assignee_bot_id != bot.id:
         raise WorkTaskError(403, f"{row.code} 不是派给「{bot.name}」的任务")
+    if progress.is_paused(row):
+        # 明确要求继续的（进展卡上点「继续推进」）先清掉暂停再来：到这里还暂停着的都不算。
+        raise WorkTaskError(409, f"{row.code} 暂停着：要接着做，先在进展卡上点「继续推进」")
     if trigger in _RESTART:
         if row.status in ("shadow", "done", "cancelled"):
             raise WorkTaskError(409, f"{row.code} 已结束")

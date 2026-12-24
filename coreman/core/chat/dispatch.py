@@ -1319,7 +1319,7 @@ async def stop(
     的子任务（问人的问题一起关掉，不再提醒），进展卡随之画成已取消。
     """
     from coreman.core.chat import background_runs
-    from coreman.core.work_tasks import progress
+    from coreman.core.work_tasks import progress, ship
     from coreman.core.work_tasks.service import add_event
     from coreman.core.work_tasks.service import now as task_now
 
@@ -1329,8 +1329,12 @@ async def stop(
         return f"{link} 只有发起人、代表人或管理员能叫停，请他们在任务页处理"
     if row.status not in WORK_TASK_OPEN:
         return f"{link} 已经结束了"
+    who = name_of(user)
     if mode == "pause" and is_paused(row):
-        return f"{link} 已经暂停了"
+        if (row.waiting_on or {}).get("by"):
+            # 平台因为消息撤回停下的，重发了会自动接着做：人说了暂停就等人点继续。
+            row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
+        return f"{link} 已经暂停了，要接着做请点进展卡上的「继续推进」"
     rows = [row]
     if mode == "cancel":
         rows += list(
@@ -1342,6 +1346,8 @@ async def stop(
                     WorkTask.status.in_(WORK_TASK_OPEN),
                 )
                 .with_for_update()
+                # 平台可能刚做完一步（合并了、发布触发了）：按最新的说。
+                .execution_options(populate_existing=True)
             )
         )
     for each in rows:
@@ -1359,7 +1365,6 @@ async def stop(
         await background_runs.close_for_session(
             session, each.assignee_bot_id, work_session_key(each.code), "user"
         )
-    who = name_of(user)
     if mode == "pause":
         row.status, row.ask = "waiting", None
         row.waiting_on = {"kind": "paused", "human_text": f"{who}暂停了"}
@@ -1372,9 +1377,14 @@ async def stop(
             human_text=f"{who}在群里叫调度员暂停了这件事",
             detail={"paused": True, "reason": reason},
         )
-        line = f"{link} 已暂停，员工停下了，不会再催确认；要继续点进展卡上的「继续推进」"
+        line = (
+            f"{link} 已暂停：{await progress.pause_note(session, row)}。"
+            "不会再催确认，要接着做请点进展卡上的「继续推进」"
+        )
     else:
         at = task_now()
+        # 平台做到一半的合并、发布：做成了什么、什么停不下来要写明。
+        halfway = [f"{c.code}：{ship.dropped(c)}" for c in rows if progress.shipping(c)]
         for each in rows:
             each.status, each.ask, each.waiting_on, each.closed_at = "cancelled", None, None, at
             add_event(
@@ -1386,7 +1396,9 @@ async def stop(
                 human_text=f"{who}在群里叫调度员终止了这件事",
                 detail={"reason": reason},
             )
-        line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉"
+        line = f"{link} 已终止，员工停下了，待确认的问题也一并关掉" + "".join(
+            f"；{said}" for said in halfway
+        )
     await progress.refresh(session, row, base_url=base_url)
     return line
 

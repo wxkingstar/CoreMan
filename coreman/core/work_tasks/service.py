@@ -679,6 +679,13 @@ async def create(
     return row
 
 
+async def _shipping_below(session: AsyncSession, row: WorkTask) -> bool:
+    """下面有没有平台正在合并、发布的（点过同意还没做完，见 ship）。"""
+    from coreman.core.work_tasks import cascade, progress
+
+    return any(progress.shipping(c) for c in await cascade.open_descendants(session, row))
+
+
 async def assign(
     session: AsyncSession,
     row: WorkTask,
@@ -695,6 +702,11 @@ async def assign(
     _manage(row, user)
     _open(row)
     note = _require(note, "交接说明", BRIEF_MAX, required=False)
+    if (row.waiting_on or {}).get("kind") == "paused" and await _shipping_below(session, row):
+        # 改派会清掉暂停，点过同意、停在半路的合并和发布就自己接着做了。
+        raise WorkTaskError(
+            409, f"{row.code} 暂停着，下面还有点过同意没做完的合并、发布：先点「继续推进」或取消"
+        )
     before = await assignee_name(session, row)
     if target.kind == "bot":
         bot = await usable_bot(session, target.id, user.id)
