@@ -50,7 +50,14 @@ export interface WorkTaskAskMerge {
   files?: string[]
   patch?: string
   /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境；直接上线的列出一起上线的改动。 */
-  release?: { env: string; plan?: WorkTaskReleasePlan }
+  release?: { env: string; plan?: WorkTaskReleasePlan } & WorkTaskReleaseWarnings
+  /** 登记了发布步骤、但这次只合并：表结构改动另外问（schema），或等别的仓库发正式时一起发（with）。 */
+  held?: { repo: string; env: string; why: 'schema' | 'with'; after?: string[] }
+  /** 改到的数据库迁移文件；没能读到改了哪些文件的写 migrations_unknown。 */
+  migrations?: string[]
+  migrations_unknown?: boolean
+  /** 上次同意之后变了哪几个文件，所以重新问。 */
+  changed?: string
   /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
   into?: string
   /** 发卡前已经合并了，只差发布。 */
@@ -59,8 +66,18 @@ export interface WorkTaskAskMerge {
   more?: WorkTaskAskMerge[]
 }
 
+/** 点同意发布之前要看到的：是不是正式环境、主干构建没过、带哪几个 PR 的表结构改动。 */
+export interface WorkTaskReleaseWarnings {
+  /** 登记的最后一个环境，就是正式环境。 */
+  last?: boolean
+  broken?: { sha: string; note: string }
+  schema?: { prs: { number: number; title: string; url: string }[]; unknown?: boolean }
+  /** 登记了执行表结构改动用的输入：点了同意，发布时一起执行。 */
+  migrate?: Record<string, string>
+}
+
 /** 发布卡上的一个仓库：发哪个仓库、哪个环境（和版本），测试报告。 */
-export interface WorkTaskAskRelease {
+export interface WorkTaskAskRelease extends WorkTaskReleaseWarnings {
   repo_url: string
   owner: string
   repo: string

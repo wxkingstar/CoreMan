@@ -10,6 +10,7 @@ import { ElMessage } from 'element-plus'
 import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 import AssigneePicker from './AssigneePicker.vue'
+import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
 
 const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean }>()
@@ -59,17 +60,21 @@ const prNames = computed(() => {
   const found = merges.value.map(m => /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(m.pr_url))
   return found.map(pr => pr && found.filter(one => one?.[1] === pr[1]).length > 1 ? `${pr[1]}#${pr[2]}` : pr?.[1] ?? '')
 })
+// 登记的最后一个环境写明是正式环境。
+function envName(release: { env: string; last?: boolean }): string {
+  return release.last ? t('workTasks.envLive', { env: release.env }) : release.env
+}
 function mergeThen(merge: WorkTaskAskMerge): string {
   if (merge.into) return t('workTasks.mergeInto', { branch: merge.into })
   if (!merge.release) return t('workTasks.repoMergeOnly')
-  return t(merge.merged ? 'workTasks.repoMerged' : 'workTasks.repoShip', { env: merge.release.env })
+  return t(merge.merged ? 'workTasks.repoMerged' : 'workTasks.repoShip', { env: envName(merge.release) })
 }
 // 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
 const shipNote = computed(() => {
   const { merge } = props.ask
   if (merges.value.length > 1) return t(merges.value.some(m => m.release) ? 'workTasks.shipMergeAll' : 'workTasks.shipMergeOnly')
   if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
-  if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
+  if (merge?.release) return t('workTasks.shipMerge', { env: envName(merge.release) })
   if (merge || !releases.value.length || !releases.value.every(r => r.workflow)) return ''
   return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
@@ -246,6 +251,10 @@ async function submit(option: string): Promise<void> {
           class="muted"
           data-test="ask-merge-then"
         >{{ mergeThen(merge) }}</span>
+        <WorkTaskAskWarnings
+          :merge="merge"
+          :release="merge.release"
+        />
         <WorkTaskReleasePlan
           v-if="merge.release?.plan && !compact"
           :plan="merge.release.plan"
@@ -276,7 +285,7 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ release.owner }}/{{ release.repo }}</a>
-        <code>{{ release.env }}</code>
+        <code>{{ envName(release) }}</code>
         <code v-if="release.tag">{{ release.tag }}</code>
         <a
           v-if="release.report_url"
@@ -284,6 +293,7 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ t('workTasks.releaseReport') }}</a>
+        <WorkTaskAskWarnings :release="release" />
         <WorkTaskReleasePlan
           v-if="release.plan && !compact"
           :plan="release.plan"

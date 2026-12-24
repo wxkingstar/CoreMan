@@ -479,7 +479,7 @@ async def build(
 ) -> Result:
     """合并之后主干上的构建都跑完再发布。看不到运行、没有构建的仓库直接往下走。
 
-    构建没过不在这里拦：可能是和镜像无关的 workflow；写进 `note`，发布也没成时一起交回。
+    构建没过的写进 `note`：发到前面的环境接着发、写明；发到最后一个环境的停下（见 `ship`）。
     """
     repo = repo_path(card)
     waited = _waited(memo, "since", at)
@@ -518,6 +518,18 @@ async def build(
                 return Done("", {"note": _build_note(failed)})
             return Later(20, "已合并，主干构建的机器掉线了，正在重跑")
     return Done("", {"note": _build_note(failed)})
+
+
+async def broken(get: Reader, repo: str, sha: str) -> str | None:
+    """这次合并在主干上的构建有没过的：写明是哪一项、链接；没有返回空，读不到返回 None。"""
+    branch = str((await get(repo) or {}).get("default_branch") or "")
+    query = urlencode({"branch": branch, "event": "push", "head_sha": sha, "per_page": 50})
+    data = await get(f"{repo}/actions/runs?{query}") if branch else None
+    if not isinstance(data, dict):
+        return None
+    runs = [r for r in data.get("workflow_runs") or [] if r.get("head_sha") == sha]
+    failed = [r for r in runs if r.get("conclusion") in FAILED]
+    return _build_note(failed) if failed else ""
 
 
 def _build_note(failed: list[dict[str, Any]]) -> str:
@@ -738,12 +750,21 @@ def _quiet(gh: Person) -> Reader:
     return read
 
 
+def runs_migrations(card: dict[str, Any]) -> bool:
+    """这次发布要执行表结构改动：卡上写明了、登记了执行时用的参数，他看着点的同意。"""
+    return bool(card.get("migrate") and (card.get("schema") or {}).get("prs"))
+
+
 def _inputs(card: dict[str, Any]) -> dict[str, str]:
-    """按登记填输入：{tag} 是要发的版本，{env} 是环境名；填完是空的不传。"""
+    """按登记填输入：{tag} 是要发的版本，{env} 是环境名；填完是空的不传。执行表结构改动用的参数
+    只在他同意了执行时才带上。"""
     values = {"tag": str(card.get("tag") or ""), "env": str(card.get("env") or "")}
     filled = {
         key: re.sub(r"\{(tag|env)\}", lambda m: values[m.group(1)], str(value))
-        for key, value in (card.get("inputs") or {}).items()
+        for key, value in {
+            **(card.get("inputs") or {}),
+            **(card["migrate"] if runs_migrations(card) else {}),
+        }.items()
     }
     return {key: value for key, value in filled.items() if value}
 
@@ -953,7 +974,8 @@ def _again(memo: dict[str, Any], run: dict[str, Any], minutes: int, text: str) -
     """过一会儿重新触发。这期间他自己重发了、或有人把这次重跑了（见 `rerun`），就跟着那次。"""
     memo["seen"] = [*(memo.get("seen") or []), memo["run"]]
     memo["last"] = {"id": memo["run"], "attempt": run.get("run_attempt") or 1}
-    for key in ("run", "run_url", "run_at", "tried", "accepted", "sends", "mcp"):
+    # 再触发之前重新核对一次会带上什么。
+    for key in ("run", "run_url", "run_at", "tried", "accepted", "sends", "mcp", "checked"):
         memo.pop(key, None)
     return Later(minutes * 60, text)
 

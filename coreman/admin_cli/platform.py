@@ -1930,9 +1930,10 @@ def register_repo_gates(sub: Any) -> None:
     p.add_argument(
         "--release",
         action="append",
-        metavar="环境=流程文件[,输入=值…]",
+        metavar="环境=流程文件[,输入=值…][,migrate:输入=值…]",
         help="点同意后平台自己发布：发到这个环境跑哪个 workflow 文件，可重复，先后就是发布的先后；"
-        "输入的值里 {tag} 是要发的版本。例 sand=promote.yml,tag={tag}。不写保持原来登记的",
+        "输入的值里 {tag} 是要发的版本。例 sand=promote.yml,tag={tag}。migrate: 开头的是带表结构"
+        "改动时才加上的输入，不登记的平台发布时不执行表结构改动。不写保持原来登记的",
     )
     p.add_argument("--no-releases", action="store_true", help="清掉登记的发布步骤")
     leaf(ops, "remove", "删除一个仓库的登记", repo_gates_remove).add_argument("repo")
@@ -1949,21 +1950,36 @@ def repo_gate_approvers(row: dict[str, Any]) -> str:
     )
 
 
+# `--release` 里带这个开头的输入：带表结构改动时才加上。
+MIGRATE = "migrate:"
+
+
 def repo_release(raw: str) -> dict[str, Any]:
-    """`环境=流程文件[,输入=值…]` 拆成接口要的样子；写法不对原因写明。"""
+    """`环境=流程文件[,输入=值…][,migrate:输入=值…]` 拆成接口要的样子；写法不对原因写明。"""
     pairs = [part.partition("=") for part in raw.split(",")]
     if any(not eq or not key.strip() or not value.strip() for key, eq, value in pairs):
         raise CliError(f"--release 要写成 环境=流程文件[,输入=值…]：{raw}")
-    (env, _, workflow), *inputs = pairs
+    (env, _, workflow), *rest = pairs
+    inputs = {key.strip(): value.strip() for key, _, value in rest}
+    migrate = {k.removeprefix(MIGRATE): v for k, v in inputs.items() if k.startswith(MIGRATE)}
     return {
         "env": env.strip(),
         "workflow": workflow.strip(),
-        "inputs": {key.strip(): value.strip() for key, _, value in inputs},
+        "inputs": {k: v for k, v in inputs.items() if not k.startswith(MIGRATE)},
+        **({"migrate_inputs": migrate} if migrate else {}),
     }
 
 
 def repo_gate_releases(row: dict[str, Any]) -> str:
-    return " → ".join(f"{r['env']}（{r['workflow']}）" for r in row.get("releases") or [])
+    """`sand（a.yml） → prod（b.yml，执行表结构改动：migrate=true）`"""
+    steps = []
+    for item in row.get("releases") or []:
+        extra = ",".join(f"{k}={v}" for k, v in (item.get("migrate_inputs") or {}).items())
+        steps.append(
+            f"{item['env']}（{item['workflow']}"
+            + (f"，执行表结构改动：{extra}）" if extra else "）")
+        )
+    return " → ".join(steps)
 
 
 async def repo_gates_list(c: AdminClient, args: argparse.Namespace) -> int:

@@ -365,8 +365,9 @@ class RepoGate(Base):
     `kind`：external 面向外部用户（研发放行），internal 内部系统（系统负责人放行）。
     `approvers` 是有序名单，任何一位点同意都算数；顺序只决定默认先问谁、没人答时提醒谁。
     没登记的仓库照旧由调度员填问谁。
-    `releases` 是按先后登记的发布步骤 `[{env, workflow, inputs}]`：发到哪个环境跑哪个 workflow
-    文件、带什么输入。登记了的，放行人点同意后平台自己发（见 work_tasks.ship）。
+    `releases` 是按先后登记的发布步骤 `[{env, workflow, inputs, migrate_inputs?}]`：发到哪个环境跑
+    哪个 workflow 文件、带什么输入。登记了的，放行人点同意后平台自己发（见 work_tasks.ship）；最后
+    一个就是正式环境。`migrate_inputs` 是带表结构改动时才加上的输入，没登记的平台不执行表结构改动。
     """
 
     __tablename__ = "repo_gates"

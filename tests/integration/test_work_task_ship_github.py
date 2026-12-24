@@ -163,11 +163,14 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     github = case.github
     question = await case.ask(MERGE_CARD)
     assert [(o["key"], o["label"]) for o in question.ask["options"]][:2] == [
-        ("ship_ok", "同意，合并并上线"),
+        ("ship_ok", "同意，合并并上线（正式环境）"),
         ("merge_ok", "只合并，先不上线"),
     ]
     shown = str(cards.ask_elements(question, question.ask))
-    assert "点同意后平台以你的身份合并，构建好就发布到 `sand`" in shown and "令牌" not in shown
+    assert (
+        "点同意后平台以你的身份合并，构建好就上线到 `sand`（正式环境）" in shown
+        and "令牌" not in shown
+    )
     await _click(db_session, question, case.bob, "ship_ok")
     assert question.waiting_on["human_text"] == "平台正在以bob的身份合并，合并后接着发布到 sand"
 
@@ -192,7 +195,9 @@ async def test_one_approval_merges_builds_and_ships(db_session, monkeypatch: pyt
     github.finish(42)
     await case.tick(20)
     assert question.status == "done"
-    assert question.summary.endswith(f"平台已以bob的身份发布到 sand（版本 {TAG}）")
+    # 这个仓库还没有发布记录，算不出来多带了哪些。
+    line = f"平台已以bob的身份发布到 sand（版本 {TAG}）；没能核对这次还带了哪些"
+    assert line in await case.note()
     assert case.row.delivery["stage"] == "released" and case.row.delivery["version"] == TAG
     entry = case.row.delivery["deployments"][-1]
     assert (entry["env"], entry["run_id"], entry["merge_sha"]) == ("sand", 42, MERGED)
