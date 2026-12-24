@@ -335,6 +335,8 @@ WRITE_STATEMENTS = {
     "coreman/core/work_tasks/group_create.py": 1,
     # 任务群解散确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/group_manage.py": 1,
+    # 按批收尾：上一批没点的解散群确认卡作废，只写状态
+    "coreman/core/work_tasks/batches.py": 1,
     # 调度员代切运行时确认：经 ORM 新建，flush 钩子封存（调度员不是个人助理，实际不封存）
     "coreman/core/work_tasks/runtime_switch.py": 1,
     # 业务系统写操作确认：经 ORM 新建与修改，flush 钩子封存（暂存的请求另以任务为 AAD 加密）
