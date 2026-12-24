@@ -520,14 +520,25 @@ async def build(
     return Done("", {"note": _build_note(failed)})
 
 
-async def broken(get: Reader, repo: str, sha: str) -> str | None:
-    """这次合并在主干上的构建有没过的：写明是哪一项、链接；没有返回空，读不到返回 None。"""
+async def broken(get: Reader, repo: str, sha: str, *, latest: bool) -> str | None:
+    """这次合并在主干上的构建有没过的：写明是哪一项、链接；没有返回空，读不到返回 None。
+    `latest`：发的是主干最新的，它的构建被后来的合并顶掉时看最新那次（同 `build`）。"""
     branch = str((await get(repo) or {}).get("default_branch") or "")
-    query = urlencode({"branch": branch, "event": "push", "head_sha": sha, "per_page": 50})
-    data = await get(f"{repo}/actions/runs?{query}") if branch else None
-    if not isinstance(data, dict):
+
+    async def pushed(**only: str) -> list[dict[str, Any]] | None:
+        query = urlencode({"branch": branch, "event": "push", **only, "per_page": 50})
+        data = await get(f"{repo}/actions/runs?{query}") if branch else None
+        return list(data.get("workflow_runs") or []) if isinstance(data, dict) else None
+
+    found = await pushed(head_sha=sha)
+    if found is None:
         return None
-    runs = [r for r in data.get("workflow_runs") or [] if r.get("head_sha") == sha]
+    runs = [r for r in found if r.get("head_sha") == sha]
+    if latest and (not runs or any(r.get("conclusion") == "cancelled" for r in runs)):
+        newer = await pushed() or []
+        newest = str(newer[0].get("head_sha") or "") if newer else ""
+        if newest and await covers(get, repo, sha, newest):
+            runs = [r for r in newer if r.get("head_sha") == newest]
     failed = [r for r in runs if r.get("conclusion") in FAILED]
     return _build_note(failed) if failed else ""
 
@@ -809,11 +820,18 @@ async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]
 
 
 async def dispatch(
-    gh: Person, card: dict[str, Any], memo: dict[str, Any], at: datetime, *, sha: str
+    gh: Person,
+    card: dict[str, Any],
+    memo: dict[str, Any],
+    at: datetime,
+    *,
+    sha: str,
+    check: Callable[[], Awaitable[Failed | None]] | None = None,
 ) -> Result:
     """用他的令牌触发登记的发布流程，拿到运行编号写进 `memo["run"]`（之后由 `track` 跟）。
 
-    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。
+    触发之前先落库（`since`），断了再来时先找他名下有没有新的运行，不会重复发布。`check`：确定还没
+    触发、马上要触发时再核对一次，不能发的返回原因。
     """
     repo, env, workflow = repo_path(card), str(card["env"]), str(card["workflow"])
     runs = f"{repo}/actions/workflows/{workflow}/runs"
@@ -856,6 +874,8 @@ async def dispatch(
         if int(memo.get("sends") or 0) >= SENDS_MAX:
             return Failed(f"连不上 GitHub，{env} 的发布没触发成功")
         memo.pop("tried")
+    if check and (stopped := await check()):
+        return stopped
     memo["sends"] = int(memo.get("sends") or 0) + 1
     body = {"ref": memo["branch"], "inputs": _inputs(card), "return_run_details": True}
     try:

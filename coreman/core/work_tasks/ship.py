@@ -284,15 +284,17 @@ def stopped(root: WorkTask | None, release: dict[str, Any]) -> dict[str, Any]:
 
 
 async def note_broken(root: WorkTask | None, release: dict[str, Any]) -> None:
-    """发布卡：这次合并在主干上的构建没过的，写明是哪一项。平台读不到时按上次停下时看到的写。"""
-    sha, note = str(release.get("merge_sha") or ""), None
+    """发布卡：这次合并在主干上的构建没过的，写明是哪一项。平台读不到时按上次停下时看到的写；
+    不记合并提交的任务（不是开发类），看的也是上次停下时的那个提交。"""
+    known, note = stopped(root, release).get("broken") or {}, None
+    sha = str(release.get("merge_sha") or known.get("sha") or "")
     if not sha or not release.get("workflow") or "replaces" in release:
         return
     if merge_review.token():
+        path, latest = ship_steps.repo_path(release), not release.get("tag")
         async with httpx.AsyncClient(timeout=PLAN_TIMEOUT) as http:
-            note = await ship_steps.broken(_reads(http), ship_steps.repo_path(release), sha)
+            note = await ship_steps.broken(_reads(http), path, sha, latest=latest)
     if note is None:
-        known = stopped(root, release).get("broken") or {}
         note = known.get("note") if known.get("sha") == sha else ""
     if note:
         release["broken"] = {"sha": sha, "note": note}
@@ -723,11 +725,15 @@ async def approve(
     await group_manage.sync_name(session, root)
 
 
-async def void(session: AsyncSession, given: WorkTaskEvent, *, built: bool = False) -> bool:
+async def void(
+    session: AsyncSession, given: WorkTaskEvent, *, built: bool = False, own: bool = False
+) -> bool:
     """他这次点了同意（`given`），后来（包括沿用这次同意再做的时候）在发布服务那边拒绝了、一直
     没确认，或平台停下来要他看过新卡再点（`reask`）：这次同意不能再用。`built`：因为主干构建没过
-    停下的，现在构建好了，不算。"""
+    停下的，现在构建好了，不算。`own`：只问他还同不同意自己这几个 PR 上线，平台因为别的停下的
+    都不算。"""
     stopped = WorkTaskEvent.agent_detail["reask"].astext
+    asked_again = [] if own else [stopped != "build" if built else stopped.is_not(None)]
     again = select(WorkTaskEvent.work_task_id).where(
         WorkTaskEvent.kind == "ship",
         WorkTaskEvent.agent_detail["carried"].astext == str(given.id),
@@ -742,7 +748,7 @@ async def void(session: AsyncSession, given: WorkTaskEvent, *, built: bool = Fal
             WorkTaskEvent.kind == "ship",
             or_(
                 WorkTaskEvent.agent_detail.has_key("confirm"),
-                stopped.is_not(None) if not built else stopped != "build",
+                *asked_again,
             ),
         )
         .limit(1)
@@ -1429,10 +1435,10 @@ async def _release_step(job: _Job) -> Outcome:
         if moved := await ship_steps.swapped(job.gh, card, job.sha):
             return moved
     if card.get("workflow") and job.gh.armed and not memo.get("mcp"):
-        if "since" in memo and not memo.get("tried") and (stopped := await _check(job)):
-            return stopped
         try:
-            return await ship_steps.dispatch(job.gh, card, memo, job.at, sha=job.sha)
+            return await ship_steps.dispatch(
+                job.gh, card, memo, job.at, sha=job.sha, check=lambda: _check(job)
+            )
         except Refused as exc:
             log.info("work_task_ship_refused", do="release", status=exc.status)
             if memo.get("tried"):
@@ -1491,32 +1497,39 @@ async def _check(job: _Job) -> Failed | None:
     prs, others = ship_scope.beyond(plan, shown, mine, {job.sha} if job.sha else set())
     schema = card.get("schema") or {"unknown": True}
     written = {int(pr["number"]) for pr in schema.get("prs") or []}
+    # 会执行表结构改动的，前面的环境也只能执行他看过的那几个。
+    strict = last or ship_steps.runs_migrations(card)
     # 发卡时没能核对有没有表结构改动的，连他看过的那些一起看。
     look = {int(pr["number"]) for pr in prs}
-    if last and schema.get("unknown"):
+    if strict and schema.get("unknown"):
         look |= {*mine, *(int(number) for number in shown.get("prs") or [])}
     found = await ship_scope.migrating(card, look - written, ship_steps._reader(job.gh))
     tables = {number for number, files in found.items() if files}
+    refused: dict[int, str] = {}
     if last:
         async with job.factory() as session:
-            refused = await ship_scope.refused(session, repo, prs, tables)
-        known = {int(pr["number"]) for pr in prs}
-        refused |= {number: "带表结构改动，卡上没写" for number in sorted(tables - known)}
-        if refused:
-            named = [f"{card['repo']}#{number}（{why}）" for number, why in refused.items()]
-            return Failed(
-                f"没有发布到 {env}（正式环境）：这次会一起上线、要他先看过的有 {'、'.join(named)}",
-                {
-                    "reask": "scope",
-                    "prs": [pr for pr in prs if pr["number"] in refused],
-                    "tables": sorted(tables),
-                    "why": {str(number): why for number, why in refused.items()},
-                },
-            )
+            refused = await ship_scope.refused(session, repo, env, prs, tables)
+    if strict:
+        rest = sorted(tables - set(refused))
+        refused |= {number: ship_scope.UNSEEN_TABLES for number in rest}
+    if refused:
+        named = [f"{card['repo']}#{number}（{why}）" for number, why in refused.items()]
+        where = f"{env}（正式环境）：这次会一起上线" if last else f"{env}：这次会一起发布"
+        return Failed(
+            f"没有发布到 {where}、要他先看过的有 {'、'.join(named)}",
+            {
+                "reask": "scope",
+                "prs": [pr for pr in prs if pr["number"] in refused],
+                "tables": sorted(tables),
+                "why": {str(number): why for number, why in refused.items()},
+            },
+        )
+    if last:
         # 发的是前面环境验过的那个版本：没有等构建那一步，在这里看。
         if card.get("tag") and job.sha and not card.get("rollback"):
             path = ship_steps.repo_path(card)
-            note = await ship_steps.broken(ship_steps._quiet(job.gh), path, job.sha)
+            get = ship_steps._quiet(job.gh)
+            note = await ship_steps.broken(get, path, job.sha, latest=False)
             if note and (stopped := _unbuilt(job, note)):
                 return stopped
     memo["checked"] = True
@@ -1528,8 +1541,7 @@ async def _check(job: _Job) -> Failed | None:
             strict=True,
         )
     ]
-    if not ship_scope.whole(plan):
-        memo["unsure"] = True
+    memo["unsure"] = not ship_scope.whole(plan)
     return None
 
 

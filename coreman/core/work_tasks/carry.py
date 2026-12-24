@@ -67,20 +67,34 @@ async def find(
     """
     action = "merge" if ask.get("merge") else "release"
     cards = copy.deepcopy(merge_review.each(ask[action]))
+    given = await _carried(session, root, ask, action, cards)
+    if given is None:
+        # 重新发卡：他看的是这张卡上列的，不再按上一次看过的比。
+        for card in cards:
+            (card.get("release") or card).pop("seen", None)
+    return given, {action: merge_review.together(cards)}
+
+
+async def _carried(
+    session: AsyncSession,
+    root: WorkTask,
+    ask: dict[str, Any],
+    action: str,
+    cards: list[dict[str, Any]],
+) -> Given | None:
     found = [await _agreed(session, root, card) for card in cards]
-    content = {action: merge_review.together(cards)}
     given = found[0]
     if given is None or any(one is None or one.event_id != given.event_id for one in found):
-        return None, content
+        return None
     changes = [
         (f"{name} " if len(cards) > 1 else "") + (one.since if one else "")
         for one, name in zip(found, merge_review.names(cards), strict=True)
     ]
     user = given.user
     if user.status != "active" or not ship.permitted(root, ask, user.id):
-        return None, content
+        return None
     if not await ship.able(session, ask, action, user):
-        return None, content
+        return None
     if any(
         delivery.acceptance_gap(
             root, user.id, str(card["pr_url"]), str(card.get("head") or ""), bool(card.get("light"))
@@ -88,7 +102,7 @@ async def find(
         for card in cards
         if action == "merge" and not card.get("merged")
     ):
-        return None, content
+        return None
     used = await session.scalar(
         select(func.count())
         .select_from(WorkTaskEvent)
@@ -98,8 +112,8 @@ async def find(
         )
     )
     if int(used or 0) >= CARRY_MAX:
-        return None, content
-    return replace(given, since="，".join(changes)), content
+        return None
+    return replace(given, since="，".join(changes))
 
 
 async def _agreed(session: AsyncSession, root: WorkTask, card: dict[str, Any]) -> Given | None:
@@ -271,16 +285,13 @@ async def _same_scope(
     seen = old.get("seen") or ship_scope.seen(old.get("plan"))
     written = {pr["number"] for pr in (old.get("schema") or {}).get("prs") or []}
     tables = {pr["number"] for pr in (card.get("schema") or {}).get("prs") or []} - written
-    if tables and card.get("migrate"):
-        return False  # 这次会执行表结构改动：他没在卡上看过
+    if tables and (card.get("migrate") or tables & {*(seen.get("prs") or []), *(mine or set())}):
+        return False  # 这次会执行、或本来就要发的带表结构改动：他没在卡上看过
     if card.get("last"):
-        # 带表结构改动、主干构建没过，都得他在卡上看过。
-        if tables & {*(seen.get("prs") or []), *(mine or set())}:
-            return False
         if (broken := card.get("broken")) and broken != old.get("broken"):
             return False
         prs, _ = ship_scope.beyond(card.get("plan") or {}, seen, mine or set(), set())
-        if await ship_scope.refused(session, repo, prs, tables):
+        if await ship_scope.refused(session, repo, str(card.get("env") or ""), prs, tables):
             return False
     card["seen"] = {**seen, "prs": sorted({*(seen.get("prs") or []), *mine})} if mine else seen
     return True

@@ -441,7 +441,7 @@ async def test_the_release_service_cannot_run_migrations(
     question = await case.approve(SAND_CARD, "release_ok")
     await case.tick()
     assert question.status == "done" and "发布服务带不了执行用的参数" in await case.note()
-    assert "release" not in {call["name"] for call in case.gateway.calls}
+    assert ship.config().release_tool not in {call["name"] for call in case.gateway.calls}
 
 
 # ---- 主干构建没过 ----
