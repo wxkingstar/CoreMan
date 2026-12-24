@@ -6,6 +6,7 @@ workflow、接口出错、说不清是哪个提交）照常发卡，不拦。
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from typing import Any
 
@@ -33,11 +34,13 @@ def _tracked(root: WorkTask | None) -> bool:
     return root is not None and root.goal_kind == "development"
 
 
-def note_merged(session: AsyncSession, root: WorkTask, url: str, sha: str, note: str) -> None:
-    """记下这个 PR 已经合并；记过的不重复记（以前没写是哪个 PR 的也算记过）。"""
+def note_merged(
+    session: AsyncSession, root: WorkTask, url: str, sha: str, note: str, at: str = ""
+) -> None:
+    """记下这个 PR 已经合并；记过的不重复记（以前没写是哪个 PR 的也算记过）。`at`：合并的时间。"""
     if not _tracked(root):
         return
-    delivery.set_merge(root, url, sha)
+    delivery.set_merge(root, url, sha, at)
     if not any(
         h.get("stage") == "merged" and (not h.get("url") or merge_review.same_pr(h["url"], url))
         for h in (root.delivery or {}).get("history") or []
@@ -89,16 +92,25 @@ async def _latest(repo: str, env: str, sha: str) -> tuple[str, str] | None:
     return None
 
 
+async def _still_open(root: WorkTask, repo: str) -> list[str]:
+    """这件事在这个仓库里还开着没合并的 PR；读不到的当作不是。"""
+    urls = ship.other_prs(root, repo)
+    prs = await asyncio.gather(*(merge_review.read(url) for url in urls))
+    return [url for url, pr in zip(urls, prs, strict=True) if pr is not None and pr.state == "open"]
+
+
 async def note_online(
     session: AsyncSession, root: WorkTask, seen: list[tuple[dict[str, Any], Online]]
 ) -> tuple[list[str], bool]:
     """这些环境已经包含这次的改动、不用再发：返回给调度员的话（一个仓库一句）、记没记「已上线」。
 
-    登记的后面还有环境要发的，只写接着做什么；发到最后一个环境、这件事里别的仓库也都上线了才记。
+    登记的后面还有环境要发的，只写接着做什么；发到最后一个环境、这件事里别的仓库都上线了、同一个
+    仓库也没有还开着的 PR 才记。
     """
     there = [(card, hit) for card, hit in seen if not card.get("next_env")]
-    live = {gate.normalize(str(card["repo_url"])) for card, _ in there}
-    unfinished = await ship.left(session, root, live) if there else []
+    live = {gate.normalize(str(card["repo_url"])): None for card, _ in there}
+    unfinished = [url for repo in live for url in await _still_open(root, repo)]
+    unfinished += await ship.left(session, root, set(live)) if there else []
     lines = []
     for card, hit in seen:
         env, where = str(card["env"]), f"（{hit.url}）" if hit.url else ""

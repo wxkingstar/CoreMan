@@ -1,4 +1,5 @@
-"""一件事改了几个仓库：一张卡问完，点一次同意，平台按顺序全部合并、再依次发布。"""
+"""几个 PR（几个仓库的，或同一个仓库的几个修复）一张卡问完，点一次同意，平台按顺序全部合并、
+再依次发布，同一个仓库的合完只发一次。"""
 
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ async def _repos(
         name.pushes = [_push(head_sha=name.merged)]
 
     async def read(url: str, **_: Any) -> merge_review.PullRequest:
-        return merge_review.pull_request(case.github.at(url).pr)
+        return merge_review.pull_request(case.github.pull(url))
 
     monkeypatch.setattr(merge_review, "read", read)
     opened = {"stage": "pr_open", "url": WEB}
@@ -343,7 +344,7 @@ async def test_the_next_environment_is_one_card_too(db_session, monkeypatch: pyt
     # 版本由平台定：发前一个环境发过的那个。
     assert (release["tag"], release["more"][0]["tag"]) == (TAG, web.tag)
     shown = str(cards.ask_elements(question, question.ask))
-    assert "2 个仓库，按这个顺序" in shown and "依次发布，跟到都发布完成" in shown
+    assert "**发布**：2 个仓库，按这个顺序" in shown and "依次发布，跟到都发布完成" in shown
     await service.answer(
         db_session, question, case.bob, ask_id=question.ask["id"], option="release_ok"
     )
@@ -692,14 +693,14 @@ async def test_every_pr_needs_its_own_acceptance(db_session, monkeypatch: pytest
 @pytest.mark.parametrize(
     ("args", "why"),
     [
-        ({"more": "web"}, "more 是其余的仓库，每项是一个对象"),
-        ({"more": [WEB_ITEM] * repo_card.REPOS_MAX}, "一张卡最多放 6 个仓库"),
-        ({"more": [{"pr_url": PR, "report_commit": HEAD}]}, "同一个仓库在一张卡上只能放一次"),
+        ({"more": "web"}, "more 是其余的 PR 或仓库，每项是一个对象"),
+        ({"more": [WEB_ITEM] * repo_card.CARD_MAX}, "一张卡最多放 8 个，多的另发一张"),
+        ({"more": [{"pr_url": PR, "report_commit": HEAD}]}, "同一个 PR 在一张卡上只能放一次"),
         ({"more": [{"release_repo": WEB_REPO, "release_env": "sand"}]}, "要么都问合并"),
         ({"more": [{"report_commit": HEAD}]}, "要么都问合并"),
         ({"pr_url": "", "more": [WEB_ITEM]}, "要么都问合并"),
         ({"light": True, "more": [WEB_ITEM]}, "轻量通道一张卡只问一个 PR"),
-        ({"more": [{**WEB_ITEM, "pr_url": "https://example.com/x"}]}, "第 2 个仓库："),
+        ({"more": [{**WEB_ITEM, "pr_url": "https://example.com/x"}]}, "第 2 个："),
         ({"more": [{**WEB_ITEM, "report_commit": NEXT}]}, "web："),
     ],
 )
@@ -832,7 +833,7 @@ async def test_card_shows_each_repo_with_its_own_links(db_session, monkeypatch: 
     question = await case.ask(BOTH)
     parts = cards.merge_elements(question.ask["merge"])
     texts = [part["content"] for part in parts if part["tag"] == "markdown"]
-    assert texts[0] == "**合并前请先看**：2 个仓库，按这个顺序"
+    assert texts[0] == "**合并前请先看**：2 个 PR，按这个顺序"
     assert texts[1].startswith(f"**1. r**　[t]({PR})　提交 `aaaaaaa`")
     # 标题是别人写的：不当链接、标签。
     assert "**2. web**　[改‹b›【页面】(https://evil.example.com)]" in texts[2]
@@ -848,19 +849,20 @@ async def test_card_shows_each_repo_with_its_own_links(db_session, monkeypatch: 
 
 
 async def test_a_long_card_still_fits(db_session, monkeypatch: pytest.MonkeyPatch):
-    """六个仓库、每个都带着很多一起上线的改动：列出来的平分，卡片不超限。"""
+    """一张卡放满、每个都带着很多一起上线的改动：列出来的平分，卡片不超限。"""
     prs = [{"number": n, "title": "改" * 80, "url": "", "by": "carol"} for n in range(1, 31)]
     plan = {"prs": prs, "count": 40}
     release = {"repo_url": WEB_REPO, "owner": "o", "repo": "web", "env": "prod", "plan": plan}
-    card = merge_review.together([release] * repo_card.REPOS_MAX)
+    card = merge_review.together([release] * repo_card.CARD_MAX)
+    each = cards.PLAN_LINES // repo_card.CARD_MAX
     parts = cards.release_elements(card)
-    assert str(parts).count("改" * 80) == cards.PLAN_LINES
-    assert str(parts).count("还有 35 个没列出") == repo_card.REPOS_MAX
+    assert str(parts).count("改" * 80) == each * repo_card.CARD_MAX
+    assert str(parts).count(f"还有 {40 - each} 个没列出") == repo_card.CARD_MAX
     assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
 
     merge = {"pr_url": WEB, "title": "改" * 200, "head": HEAD, "release": {**release, "last": True}}
-    parts = cards.merge_elements(merge_review.together([merge] * repo_card.REPOS_MAX))
-    assert str(parts).count("还有 35 个没列出") == repo_card.REPOS_MAX
+    parts = cards.merge_elements(merge_review.together([merge] * repo_card.CARD_MAX))
+    assert str(parts).count(f"还有 {40 - each} 个没列出") == repo_card.CARD_MAX
     assert len(json.dumps(parts, ensure_ascii=False).encode()) < MAX_BYTES
 
 
@@ -899,7 +901,7 @@ async def test_approving_on_github_does_not_answer_a_card_about_several_repos(
             WorkTaskEvent.work_task_id == question.id, WorkTaskEvent.kind == "github"
         )
     )
-    assert "这张卡一起问了几个仓库：要在卡上点，没算数" in said
+    assert "这张卡一起问了几个 PR：要在卡上点，没算数" in said
 
 
 async def test_release_of_a_repo_merged_earlier_is_recorded(

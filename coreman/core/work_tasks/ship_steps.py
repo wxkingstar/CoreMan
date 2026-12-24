@@ -6,7 +6,7 @@
 
 - 合并和在 GitHub 页面上点合并是同一套规则：必需检查没过、有冲突、有没解决的评审对话都不合并，
   落后主干的先同步；不是必需的检查，点同意之前就没过的不拦，之后新跑出来没过的才拦。
-  几个仓库一起合并的，先等每个 PR 都能合并了再动手（`ready`），免得合了一半停下来。
+  几个 PR 一起合并的，先等每个都能合并了再动手（`ready`），免得合了一半停下来。
 - 发布流程只认主干上构建好的镜像：合并后等主干构建跑完再触发，跟到跑完，再按发布流程自己写的
   发布记录（GitHub Deployment，task=release）核对线上版本确实包含这次合并。
 - 构建机掉线这类失败自动重发；`WORK_TASK_RELEASE_RETRY_ON` 认出的失败（例如在等别人确认）隔一段
@@ -226,7 +226,7 @@ async def merge(
         commit = str(pr.get("merge_commit_sha") or "")
         return Done(
             "PR 已经合并了" + (f"（提交 {commit[:7]}）" if commit else ""),
-            {"commit": commit, "already_merged": True},
+            {"commit": commit, "already_merged": True, "merged_at": pr.get("merged_at")},
         )
     if pr.get("state") == "closed":
         return Failed("PR 已经关掉了，没有合并")
@@ -278,7 +278,7 @@ async def ready(
     """
     held: list[tuple[str, Later | Failed]] = []
     refused: Refused | None = None
-    for card in cards:
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
         mine = memo.setdefault(merge_review.pr_key(str(card["pr_url"])), {})
         try:
             result = await merge(gh, card, mine, at, who="", agreed_at=agreed_at, check=True)
@@ -286,7 +286,7 @@ async def ready(
             refused = exc
             continue
         if not isinstance(result, Done):
-            held.append((merge_review.repo_name(card), result))
+            held.append((name, result))
     failed = [(name, result) for name, result in held if isinstance(result, Failed)]
     if failed:
         return Failed(

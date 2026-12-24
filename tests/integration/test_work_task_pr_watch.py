@@ -40,13 +40,15 @@ async def test_merged_pr_is_recorded_and_checks_are_spaced(
     # 5 分钟内不再查。
     assert await pr_watch.tick(db_session, now + timedelta(minutes=1), "t0ken", open_pr) == 0
     assert len(seen) == 1
-    merged = _github({"state": "closed", "merged": True, "merge_commit_sha": "c" * 40}, seen)
+    at = "2026-12-01T00:00:00Z"
+    pr = {"state": "closed", "merged": True, "merge_commit_sha": "c" * 40, "merged_at": at}
+    merged = _github(pr, seen)
     assert await pr_watch.tick(db_session, now + timedelta(minutes=6), "t0ken", merged) == 1
     assert row.delivery["stage"] == "merged"
     last = row.delivery["history"][-1]
     assert last["by"] == "平台" and "没有记录到有人批准" in last["note"]
     assert row.delivery["merge_sha"] == "c" * 40
-    assert row.delivery["merges"] == {"acme/shop": {"sha": "c" * 40, "pr_url": PR}}
+    assert row.delivery["merges"] == {"acme/shop": {"sha": "c" * 40, "pr_url": PR, "at": at}}
 
 
 async def test_closed_pr_is_noted_once(db_session, monkeypatch: pytest.MonkeyPatch):

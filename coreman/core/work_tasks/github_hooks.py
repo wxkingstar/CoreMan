@@ -9,7 +9,7 @@
   叫牵头的 AI 员工；有新提交（synchronize）记下当前提交。
 - 默认分支有推送（push）：查这个仓库还开着的任务 PR 能不能合并，变成冲突就叫牵头的员工。
 - 技术负责人在 GitHub 上批准（review approved）或评论 `/merge`：当作在合并卡上点了同意；
-  一张卡问几个仓库的不算，要在卡上点。
+  一张卡问几个 PR 的不算，要在卡上点。
 - 发布 workflow 跑完（名字按 GITHUB_DEPLOY_WORKFLOWS 认环境）：记发布结果，叫牵头的员工。
 
 认不出的仓库、PR 一律忽略。查 PR 状态、检查明细、失败原因要 `WORK_TASK_GITHUB_TOKEN`；没配时
@@ -151,6 +151,7 @@ def trim(event: str, payload: dict[str, Any]) -> dict[str, Any] | None:
             "state": pr.get("state"),
             "merged": bool(pr.get("merged")),
             "merge_commit_sha": pr.get("merge_commit_sha"),
+            "merged_at": pr.get("merged_at"),
             "draft": bool(pr.get("draft")),
         }
     elif event == "pull_request_review":
@@ -702,7 +703,7 @@ def _same_commit(a: str, b: str) -> bool:
 
 
 async def _merge_questions(session: AsyncSession, repo: str, number: int) -> list[WorkTask]:
-    """还没答的合并卡里问到这个 PR 的；一张卡问几个仓库的，哪一个都算。"""
+    """还没答的合并卡里问到这个 PR 的；一张卡问几个 PR 的，哪一个都算。"""
     rows = await session.scalars(
         select(WorkTask)
         .where(
@@ -763,7 +764,7 @@ async def _approve(
                 kind="github",
                 actor_type="system",
                 actor_id=None,
-                human_text=f"GitHub 上{how}，但这张卡一起问了几个仓库：要在卡上点，没算数",
+                human_text=f"GitHub 上{how}，但这张卡一起问了几个 PR：要在卡上点，没算数",
                 detail={"login": login, "repo": ev.repo, "number": number},
             )
             continue

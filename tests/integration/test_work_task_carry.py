@@ -392,6 +392,7 @@ async def test_what_counts_as_the_same_merge(
 
 
 MERGES = {"o/r": {"sha": "c" * 40, "pr_url": PR}}
+PR_8 = "https://github.com/o/r/pull/8"
 
 
 def _plan(*numbers: int, **more: Any) -> dict[str, Any]:
@@ -409,21 +410,23 @@ PLAN_ONE, PLAN_TWO = _plan(1), _plan(1, 2)
     ("on_merge_card", "before", "after", "same"),
     [
         # 在合并卡上一起同意发布的：这个仓库最近合并的还是那个 PR；不看一起上线的多了没有。
-        (PR, {}, {}, True),
-        (PR, {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
-        ("https://github.com/o/r/pull/8", {}, {}, False),
+        ([PR], {}, {}, True),
+        ([PR], {"plan": PLAN_ONE}, {"plan": PLAN_TWO}, True),
+        ([PR_8], {}, {}, False),
+        # 那张卡上这个仓库有几个 PR：最近合并的是其中哪一个都算。
+        ([PR_8, PR], {}, {}, True),
         # 在发布卡上同意的：还是同一次合并。
-        ("", {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
-        ("", {"merge_sha": "d" * 40}, {"merge_sha": "c" * 40}, False),
-        ("", {}, {}, False),
+        ([], {"merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, True),
+        ([], {"merge_sha": "d" * 40}, {"merge_sha": "c" * 40}, False),
+        ([], {}, {}, False),
         # 写了版本的看版本。
-        ("", {"tag": TAG}, {"tag": TAG}, True),
-        ("", {"tag": TAG}, {"tag": "v2"}, False),
-        ("", {"tag": TAG, "merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, False),
+        ([], {"tag": TAG}, {"tag": TAG}, True),
+        ([], {"tag": TAG}, {"tag": "v2"}, False),
+        ([], {"tag": TAG, "merge_sha": "c" * 40}, {"merge_sha": "c" * 40}, False),
     ],
 )
 def test_what_counts_as_the_same_release(
-    on_merge_card: str, before: dict[str, Any], after: dict[str, Any], same: bool
+    on_merge_card: list[str], before: dict[str, Any], after: dict[str, Any], same: bool
 ):
     given = carry.Given(1, "T-1-Q1", None, "release_ok", before, on_merge_card)  # type: ignore[arg-type]
     row = WorkTask(delivery={"merges": MERGES})

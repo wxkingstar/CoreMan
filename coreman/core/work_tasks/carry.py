@@ -10,7 +10,7 @@
 - 发布：同一个仓库、同一个环境，要发的是同一个版本（没指定版本的，是同一次合并），一起上线的改动
   没有变多（和合并一起同意的不看这条：别人的改动在主干上，合并时就会跟着发）。各个环境各算
   各的：同意发 sand 不能用来发 prod。
-- 一张卡上有几个仓库的，每个都要满足上面的，而且是他同一次同意的。
+- 一张卡上有几项的，每项都要满足上面的，而且是他同一次同意的（上次那张卡上还有别的不要紧）。
 - 他现在还在职、还能放行，平台能替他做；同一次同意最多沿用 `CARRY_MAX` 次，再做不成就请他看看。
 
 他在群里说过先不合、先不发的平台看不出来：调度员带 `recheck` 照常发卡。
@@ -44,8 +44,8 @@ class Given:
     user: User
     option: str
     card: dict[str, Any]
-    # 在合并卡上一起同意发布的：那张合并卡的 PR。
-    pr_url: str
+    # 在合并卡上一起同意发布的：那张合并卡上这个仓库的 PR。
+    pr_urls: list[str]
     # 从那以后有什么变化，写进经过。
     since: str = ""
 
@@ -56,13 +56,12 @@ async def find(session: AsyncSession, root: WorkTask, ask: dict[str, Any]) -> Gi
     cards = merge_review.each(ask[action])
     given: Given | None = None
     changes = []
-    for card in cards:
+    for card, name in zip(cards, merge_review.names(cards), strict=True):
         agreed = await _agreed(session, root, card)
         if agreed is None or (given is not None and agreed.event_id != given.event_id):
             return None
         given = agreed
-        name = f"{merge_review.repo_name(card)} " if len(cards) > 1 else ""
-        changes.append(name + agreed.since)
+        changes.append((f"{name} " if len(cards) > 1 else "") + agreed.since)
     if given is None:
         return None
     user = given.user
@@ -154,11 +153,11 @@ async def _last(
     return None
 
 
-def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> str:
+def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> list[str]:
     """在合并卡上一起同意发布的：那张卡上这个仓库的 PR；不是合并卡返回空。"""
     repo = gate.normalize(str(release.get("repo_url") or ""))
     urls = [str(card.get("pr_url") or "") for card in merge_review.each(detail.get("merge") or {})]
-    return next((url for url in urls if repo and gate.normalize(url) == repo), "")
+    return [url for url in urls if repo and gate.normalize(url) == repo]
 
 
 async def _same_change(old: dict[str, Any], card: dict[str, Any]) -> str:
@@ -189,13 +188,13 @@ def _same_release(root: WorkTask, repo: str, given: Given, card: dict[str, Any])
     if not card.get("tag"):
         merged = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
         same = (
-            merge_review.same_pr(given.pr_url, str(merged.get("pr_url") or ""))
-            if given.pr_url
+            any(merge_review.same_pr(url, str(merged.get("pr_url") or "")) for url in given.pr_urls)
+            if given.pr_urls
             else bool(card.get("merge_sha")) and old.get("merge_sha") == card["merge_sha"]
         )
         if not same:
             return False
-    if given.pr_url:
+    if given.pr_urls:
         return True
     seen = _scope(old.get("plan"))
     if seen is None:

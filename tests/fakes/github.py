@@ -2,7 +2,7 @@
 
 合并、构建、发布流程、发布记录都在内存里：`merge` 之后主干有了合并提交，`finish` 让一次发布
 跑完。`tokens` 是认的令牌和它们的登录名，别的一律 401。要几个仓库时用 `add` 加，各有各的 PR
-和发布，写操作按先后记在一起。
+和发布，写操作按先后记在一起；同一个仓库再开 PR 用 `open_pr`。
 """
 
 from __future__ import annotations
@@ -38,8 +38,11 @@ class GitHub:
             "mergeable": True,
             "mergeable_state": "clean",
         }
-        # 同一个仓库里别的、还开着的 PR。
+        # 同一个仓库里别的、还开着的 PR；要能合并的用 `open_pr` 加。
         self.open_prs: set[int] = set()
+        self.more: dict[int, dict[str, Any]] = {}
+        # 主干最新的提交：最后合并的那个 PR 的。
+        self.tip = ""
         # 提交 → 检查、外部 CI 报的提交状态；主干上推送触发的运行（新的在前）。
         self.checks: dict[str, list[dict[str, Any]]] = {}
         self.statuses: dict[str, list[dict[str, Any]]] = {}
@@ -65,6 +68,16 @@ class GitHub:
         self.others[name] = other
         return other
 
+    def open_pr(self, number: int, commit: str, **state: Any) -> dict[str, Any]:
+        """这个仓库里再开一个 PR，合并后的提交是 `commit`。"""
+        self.more[number] = {**self.pr, "head": {"sha": HEAD}, "commit": commit, **state}
+        return self.more[number]
+
+    def pull(self, url: str) -> dict[str, Any]:
+        """这个链接说的 PR。"""
+        found = self.at(url)
+        return found.more.get(int(url.rsplit("/", 1)[1]), found.pr)
+
     def at(self, url: str) -> GitHub:
         """这个链接、接口路径说的是哪个仓库。"""
         name = "/".join(re.sub(r"^https://github\.com/|^/repos/", "", url).split("/")[:2])
@@ -72,7 +85,7 @@ class GitHub:
 
     @property
     def tag(self) -> str:
-        return f"{self.merged[:12]}-11"
+        return f"{(self.tip or self.merged)[:12]}-11"
 
     @property
     def client(self) -> httpx.AsyncClient:
@@ -95,7 +108,7 @@ class GitHub:
                     "id": 900 + run_id,
                     "task": "release",
                     "environment": "prod" if run["workflow"] == "prod.yml" else "sand",
-                    "sha": sha or self.merged,
+                    "sha": sha or self.tip or self.merged,
                     "creator": {"login": "github-actions[bot]"},
                     "payload": {
                         "run_id": run_id,
@@ -167,6 +180,9 @@ class GitHub:
             return 200, {**self.pr, "state": "open", "merged": False}
         if rest == "pulls/7/merge":
             return self._merge()
+        if (match := re.fullmatch(r"pulls/(\d+)(/merge)?", rest)) and int(match[1]) in self.more:
+            pr = self.more[int(match[1])]
+            return self._merge(pr) if match[2] else (200, pr)
         if rest == "pulls/7/update-branch":
             return 202, {"message": "Updating pull request branch."}
         if rest == "branches/main":
@@ -189,11 +205,13 @@ class GitHub:
         params = dict(request.url.params)
         return self._actions(rest, login, params) if rest.startswith("actions/") else None
 
-    def _merge(self) -> tuple[int, Any]:
+    def _merge(self, pr: dict[str, Any] | None = None) -> tuple[int, Any]:
         if self.merge_reply is not None:
             return self.merge_reply
-        self.pr.update(state="closed", merged=True, merge_commit_sha=self.merged)
-        return 200, {"merged": True, "sha": self.merged, "message": "merged"}
+        pr = self.pr if pr is None else pr
+        self.tip = pr.get("commit") or self.merged
+        pr.update(state="closed", merged=True, merge_commit_sha=self.tip)
+        return 200, {"merged": True, "sha": self.tip, "message": "merged"}
 
     def _actions(self, rest: str, login: str, params: dict[str, str]) -> tuple[int, Any] | None:
         if rest == "actions/runs":

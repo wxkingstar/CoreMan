@@ -370,15 +370,17 @@ DESCRIPTIONS = {
         "人点同意后平台以他的身份去合并、发布，做完把结果和接下来做什么交回你。仓库登记了"
         "发布步骤的：合并卡点一次同意，就从合并做到发完第一个环境（等构建、跟发布、核对线上"
         "版本都由平台做）；后面每个环境再问一次，release_env 填登记的环境名，不填 release_tag。"
-        f"一件事改了几个仓库的一张卡问完（最多 {repo_card.REPOS_MAX} 个）：第一个写在上面这些参数"
+        f"几个 PR 一起问合并（几个仓库的，或同一个仓库的几个修复）、几个仓库一起问发布的，"
+        f"一张卡问完（最多 {repo_card.CARD_MAX} 个）：第一个写在上面这些参数"
         "里，其余每个在 more 里放一项，参数名一样，按要合并、发布的先后排（被依赖的在前）；"
         "preview_url、report_url、release_env 和第一个相同的不用写。他点一次同意，平台等每个 PR "
-        "都能合并了再按顺序全部合并、再依次发布；有一个没成就停下交回你，处理好照原样重新问。"
+        "都能合并了再按顺序全部合并、再依次发布，同一个仓库的几个 PR 合完只发一次；"
+        "有一个没成就停下交回你，处理好照原样重新问。"
         "放行人不一样、放不到一张卡里的，平台会告诉你怎么分开问。"
         "发卡前平台会核对：PR 已经合并、要发的环境已包含这次的改动，就不发卡，直接记阶段；"
         "他三天内同意过、之后没有要他再看的变化（合并：只同步主干、解决冲突、改测试和文档；"
         "发布：还是同一个版本），也不发卡，平台沿用那次同意接着做。都返回 skipped 和下一步"
-        "（照 next 做）；几个仓库里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
+        "（照 next 做）；几个里只有一部分不用问的，其余的照常发卡，left_out 写明哪些没放上去。"
         "他后来说过先不合、先不发，或情况变了要他重新看的，带 recheck=true。"
         f"限制：同一条任务链最多问人 {MAX_ASKS_PER_CHAIN} 次"
         f"（调度员牵头的任务 {MAX_ASKS_PER_LEAD_CHAIN} 次，"
@@ -632,8 +634,8 @@ SCHEMAS: dict[str, dict[str, Any]] = {
             "release_tag": _STR,
             "more": {
                 "type": "array",
-                "description": "合并卡、发布卡上其余的仓库，一个仓库一项",
-                "maxItems": repo_card.REPOS_MAX - 1,
+                "description": "其余的：合并卡一个 PR 一项，发布卡一个仓库一项",
+                "maxItems": repo_card.CARD_MAX - 1,
                 "items": {
                     "type": "object",
                     "properties": {
@@ -1397,12 +1399,12 @@ async def ask_human(
     elif args.get("prs"):
         raise Invalid("prs 只和 acceptance=true 一起用；问合并写 pr_url，其余的写在 more 里")
     try:
-        # 合并卡、发布卡：放哪些仓库；都已经合并、已经在线上的不发卡。
+        # 合并卡、发布卡：放哪些 PR、仓库；都已经合并、已经在线上的不发卡。
         card = await repo_card.read(session, top, args)
         if isinstance(card, dict):
             return card
         # 仓库登记了放行人的，问谁由平台按登记定，不看 to_user_id。
-        gated = await gate.together(session, top, card.gates, card.names) if card else None
+        gated = await card.asked(session, top) if card else None
     except ValueError as exc:
         raise Invalid(str(exc)) from None
     if card is None and (phrase := DECIDED_FOR_HIM.search(context)):

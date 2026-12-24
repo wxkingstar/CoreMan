@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 from collections.abc import Iterable
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import or_, select
@@ -593,22 +594,34 @@ def record_approval(
     )
 
 
-def set_merge(root: WorkTask, pr_url: str, sha: str) -> None:
-    """记下这个 PR 合并的提交：一件事可能先后合并好几个仓库的 PR，每个仓库各记各的。"""
+def add_merge(merges: dict[str, Any], pr_url: str, sha: str, at: str = "") -> dict[str, Any]:
+    """每个仓库各记各的；同一个仓库先后合并了几个 PR 的，记最后合并的那个：主干上它包含前面的，
+    等构建、核对线上版本都按它来。`at` 是合并的时间，不给就是刚合并的。"""
+    repo = gate.normalize(pr_url)
+    last = merges.get(repo) or {}
+    if (
+        at
+        and last.get("at")
+        and not merge_review.same_pr(str(last.get("pr_url") or ""), pr_url)
+        and datetime.fromisoformat(at) < datetime.fromisoformat(last["at"])
+    ):
+        return merges
+    return {**merges, repo: {"sha": sha, "pr_url": pr_url, "at": at or now().isoformat()}}
+
+
+def set_merge(root: WorkTask, pr_url: str, sha: str, at: str = "") -> None:
+    """记下这个 PR 合并的提交（见 `add_merge`）。"""
     if not sha:
         return
     data = dict(root.delivery or {})
-    data["merges"] = {
-        **(data.get("merges") or {}),
-        gate.normalize(pr_url): {"sha": sha, "pr_url": pr_url},
-    }
+    data["merges"] = add_merge(data.get("merges") or {}, pr_url, sha, at)
     if merge_review.same_pr(str(data.get("pr_url") or ""), pr_url):
         data["merge_sha"] = sha
     root.delivery = data
 
 
 def merge_sha(root: WorkTask, repo: str) -> str:
-    """这件事在这个仓库（`<组织>/<仓库>`）合并的提交；没有返回空。"""
+    """这件事在这个仓库（`<组织>/<仓库>`）最后合并的提交；没有返回空。"""
     data = root.delivery or {}
     if sha := ((data.get("merges") or {}).get(repo) or {}).get("sha"):
         return str(sha)
