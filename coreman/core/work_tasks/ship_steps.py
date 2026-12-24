@@ -124,14 +124,16 @@ def _reader(gh: Person) -> Reader:
 
 async def contains(gh: Person, repo: str, base: str, head: str) -> bool | None:
     """`head` 包含 `base` 这个提交；读不到返回 None。"""
+    return await covers(_quiet(gh), repo, base, head)
+
+
+async def covers(get: Reader, repo: str, base: str, head: str) -> bool | None:
+    """同 `contains`，用 `get` 读。"""
     size = min(len(base), len(head))
     if size >= 7 and base[:size] == head[:size]:
         return True
-    try:
-        data = await gh.get(f"{repo}/compare/{base}...{head}")
-    except Refused:
-        return None
-    return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
+    data = await get(f"{repo}/compare/{base}...{head}")
+    return data.get("status") in ("ahead", "identical") if isinstance(data, dict) else None
 
 
 async def read(gh: Person, pr_url: str) -> merge_review.PullRequest | None:
@@ -605,6 +607,16 @@ class Record:
     def detail(self) -> dict[str, Any]:
         return {"url": self.url, "version": self.version, "sha": self.sha, "tag": self.tag}
 
+    def matches(self, tag: str) -> bool | None:
+        """`tag` 说的是不是这个版本；有一边只写了提交的比提交，看不出来返回 None。"""
+        if tag == self.tag:
+            return True
+        match = TAG_COMMIT.match(tag)
+        if match is None or (self.tag and match.group(1) != tag):
+            return False if self.tag else None
+        size = min(len(match.group(1)), len(self.sha))
+        return match.group(1)[:size] == self.sha[:size] if size >= 7 else None
+
 
 def _record(row: dict[str, Any], url: str = "") -> Record:
     return Record(str(row.get("sha") or ""), str(row["payload"].get("tag") or ""), url)
@@ -744,6 +756,26 @@ async def wanted(gh: Person, card: dict[str, Any], sha: str) -> str:
     return sha if await contains(gh, repo_path(card), sha, match.group(1)) is not False else ""
 
 
+async def swapped(gh: Person, card: dict[str, Any], sha: str) -> Done | Failed | None:
+    """要把线上换成写明的版本的（卡上有 `replaces`，见 `live_check.pinned`），触发之前再看一眼那里
+    跑着什么：已经是写明的版本就不用发；发卡之后又换过的不动，那多半是修好的新版本。看不到的返回
+    None，照发。"""
+    repo, env, tag, old = repo_path(card), str(card["env"]), str(card["tag"]), card["replaces"]
+    online = await live(_quiet(gh), repo, env)
+    if online is None:
+        return None
+    if online.matches(tag):
+        covered = bool(sha) and await contains(gh, repo, sha, online.sha) is True
+        return Done(
+            f"{env} 现在跑着的就是 {tag}，没有重复发布", {**online.detail, "verified": covered}
+        )
+    if old and old != online.version:
+        return Failed(
+            f"发卡之后 {env} 从 {old} 换成了 {online.version}，没有换成 {tag}：先看还要不要换"
+        )
+    return None
+
+
 async def _mine(gh: Person, runs: str, logins: list[str]) -> list[dict[str, Any]]:
     """他手动触发的运行，新的在前。触发前记下旧的、触发后找新的都用这一个查询：
     条件不一样会把旧的当成新的。"""
@@ -767,7 +799,8 @@ async def dispatch(
     text = f"平台正在把 {card['repo']} 发布到 {env}"
     if "since" not in memo:
         target = await wanted(gh, card, sha)
-        online = await live(_quiet(gh), repo, env) if target else None
+        # 要换掉的版本本来就包含这次合并的（见 `swapped`），不能当成不用发。
+        online = await live(_quiet(gh), repo, env) if target and "replaces" not in card else None
         if online is not None and await contains(gh, repo, target, online.sha):
             return Done(
                 f"{env} 线上已经包含这次合并（版本 {online.version}），没有重复发布",
@@ -964,6 +997,8 @@ async def _verify(
         )
     detail = {**record.detail, "url": url}
     done = f"平台已以{who}的身份发布到 {env}（版本 {record.version}）"
+    if "replaces" in card and record.matches(str(card["tag"])) is False:
+        return Failed(f"发到 {env} 的版本是 {record.version}，不是 {card['tag']}", detail)
     if not target:
         return Done(done, {**detail, "verified": False})
     covered = await contains(gh, repo, target, record.sha)
@@ -971,6 +1006,8 @@ async def _verify(
         return Done(done, {**detail, "verified": True})
     if covered is None:
         return Done(f"{done}，但核对不了包不包含这次合并", {**detail, "verified": False})
+    if "replaces" in card:
+        return Done(done, {**detail, "verified": False})
     older = int(memo.get("older") or 0)
     if not (card.get("tag") or card.get("before")) and older < OLDER_MAX:
         # 主干构建还没好时，发布流程会拿上一个版本去发：等一会儿再发一次。后面的环境发的是前一个

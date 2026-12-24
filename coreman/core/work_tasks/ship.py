@@ -423,11 +423,30 @@ async def _own_plan(release: dict[str, Any]) -> dict[str, Any] | None:
     if not merge_review.token() or not release.get("workflow"):
         return None
     async with httpx.AsyncClient(timeout=PLAN_TIMEOUT) as http:
+        return plan_of(await ship_steps.going_live(_reads(http), release))
 
-        async def get(path: str) -> Any:
-            return await merge_review._get(path.removeprefix("/repos/"), http=http)
 
-        return plan_of(await ship_steps.going_live(get, release))
+def _reads(http: httpx.AsyncClient) -> ship_steps.Reader:
+    """平台用自己的只读令牌读 GitHub；读不到返回 None。"""
+
+    async def get(path: str) -> Any:
+        return await merge_review._get(path.removeprefix("/repos/"), http=http)
+
+    return get
+
+
+async def running(release: dict[str, Any]) -> tuple[ship_steps.Record | None, bool]:
+    """平台用自己的只读令牌看这个环境现在跑着哪个版本、包不包含这次合并；没配令牌、没有发布记录
+    的是 (None, False)。"""
+    if not merge_review.token():
+        return None, False
+    repo, sha = ship_steps.repo_path(release), str(release.get("merge_sha") or "")
+    async with httpx.AsyncClient(timeout=PLAN_TIMEOUT) as http:
+        get = _reads(http)
+        online = await ship_steps.live(get, repo, str(release["env"]))
+        if online is None or not sha:
+            return online, False
+        return online, bool(await ship_steps.covers(get, repo, sha, online.sha))
 
 
 async def _asked_plan(
@@ -1262,6 +1281,11 @@ async def _merge(job: _Job) -> Outcome:
 
 async def _release(job: _Job) -> Outcome:
     result = await _release_step(job)
+    if isinstance(result, Done) and "replaces" in job.card:
+        # 看不到发上去的是哪个版本的、交给员工用他的令牌去发的，也按写明的那个算：不能再当成这次的
+        # 改动还在那里。
+        seen = {"verified": False, "tag": job.card["tag"], **result.detail}
+        result = replace(result, detail=seen)
     if isinstance(result, Done) and result.detail.get("verified"):
         path, version = ship_steps.repo_path(job.card), str(result.detail["sha"])
         if job.last and await ship_steps.contains(job.gh, path, job.last, version):
@@ -1297,6 +1321,9 @@ async def _release_step(job: _Job) -> Outcome:
             )
     if again := await ship_steps.rerun(job.gh, card, memo, job.at):
         return again
+    if "replaces" in card and not (memo.get("tried") or memo.get("mcp")):
+        if moved := await ship_steps.swapped(job.gh, card, job.sha):
+            return moved
     if card.get("workflow") and job.gh.armed and not memo.get("mcp"):
         try:
             return await ship_steps.dispatch(job.gh, card, memo, job.at, sha=job.sha)
@@ -1842,10 +1869,16 @@ def _next(sent: list[dict[str, Any]], left: list[str], many: bool) -> str:
     def of(cards: list[dict[str, Any]]) -> str:
         return "、".join(str(card["repo"]) for card in cards) + "：" if many else ""
 
-    unsure = [card for card in sent if not card["verified"]]
+    back = [card for card in sent if not card["verified"] and "replaces" in card]
+    unsure = [card for card in sent if not card["verified"] and "replaces" not in card]
     going = [card for card in sent if card["verified"] and card.get("next_env")]
     there = [card for card in sent if card["verified"] and not card.get("next_env")]
     lines = []
+    if back:
+        lines.append(
+            f"{of(back)}换成写明的版本后，这次的改动不算在那里了：派人核对线上恢复没有，查清原因、"
+            "修好后走新的 PR；要把这次的改动再发上去，照常用发布卡问，请他重新点"
+        )
     if unsure:
         lines.append(
             f"{of(unsure)}发布流程跑完了，线上版本包不包含这次合并没核对上：派人核对，对上了接着推进"
@@ -1878,9 +1911,11 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
     url, version = str(detail.get("url") or ""), str(detail.get("version") or "")
     waiting, memo = job.waiting, job.memo
     development = root.goal_kind == "development"
+    # 按写明的版本换、没核对到它包含这次合并：这次的改动不算在那里了。
+    back = development and "replaces" in card and not verified
     there = delivery.deployed(root, repo, env, delivery.merge_sha(root, repo))
     # 没有真的发（线上已经包含）、记着的又更新：不用这一条盖掉它。
-    if development and (memo.get("run") or there is None):
+    if development and (memo.get("run") or there is None or back):
         # 触发之后又合并了别的：发上去、核对过的是触发时的那次合并。
         merged = str(detail.get("merge_sha") or memo.get("wanted") or job.sha)
         delivery.add_deployment(
@@ -1893,7 +1928,12 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
                 "merge_sha": merged if verified else "",
                 "tag": str(detail.get("tag") or ""),
             },
-            text=f"{_of(job.step)}{env} 环境发布成功" + (f"（版本 {version}）" if version else ""),
+            text=(
+                result.line
+                if back
+                else f"{_of(job.step)}{env} 环境发布成功"
+                + (f"（版本 {version}）" if version else "")
+            ),
         )
     waiting["sent"] = [*(waiting.get("sent") or []), {**card, "verified": verified}]
     # 有人在 GitHub 上手工合并了的先记下：没赶上这次发布的，还差它没上线。
@@ -1911,6 +1951,12 @@ async def _released(session: AsyncSession, root: WorkTask, job: _Job, result: Do
         root.delivery = {**(root.delivery or {}), "release_url": url, "version": version}
         note = f"{_of(job.step)}平台核对过线上版本 {version}"
         delivery.record_system(session, root, "released", url=url, note=note)
+        await group_manage.sync_name(session, root)
+    if back and not card.get("next_env"):
+        # 最后一个环境换掉了：这件事回到「已合并」，交付、按批交付都要等它再上线。
+        pr_url = delivery.last_merged(root, repo)
+        note = f"{_of(job.step)}{env} 换成 {card['tag']}，这次的改动不算在线上了"
+        delivery.record_system(session, root, "merged", url=pr_url, note=note)
         await group_manage.sync_name(session, root)
 
 
@@ -2006,6 +2052,9 @@ def _after_failure(waiting: dict[str, Any], step: dict[str, Any], detail: dict[s
     merged = "PR 已经合并，不用再问合并。" if waiting.get("merged") else ""
     cards = [s["card"] for s in waiting["steps"] if s["do"] == "release"]
     ask = _release_card(cards, many)
+    if back := [card for card in cards if "replaces" in card]:
+        tags = "、".join(f"{card['repo']} 的 release_tag 照旧写 {card['tag']}" for card in back)
+        ask, again = f"{ask}（{tags}）", again or "换掉线上版本的每次都请他重新点"
     return f"{merged}{fix}用{ask}重新问：" + (again or "同一个版本沿用这次的同意，不用他再点")
 
 

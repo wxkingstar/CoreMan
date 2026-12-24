@@ -11,7 +11,7 @@ import pytest
 from coreman.core.work_tasks import merge_review, ship, ship_steps
 from coreman.core.work_tasks.github_person import Person, Refused, Unavailable, request
 from coreman.core.work_tasks.ship_steps import Done, Failed, Later
-from tests.fakes.github import HEAD, MERGED, GitHub
+from tests.fakes.github import HEAD, MERGED, TAG, GitHub
 
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 CARD = {"pr_url": "https://github.com/o/r/pull/7", "head": HEAD, "report_commit": HEAD}
@@ -531,6 +531,29 @@ async def test_scope_counts_what_would_be_taken_down_when_no_pr_is_found():
     }
     ahead = await _going(github, tag=head)
     assert ahead["other_commits"] == ["m1"] and not ship.rolls_back(ship.plan_of(ahead))
+
+
+@pytest.mark.parametrize(
+    ("sha", "tag", "asked", "same"),
+    [
+        (MERGED, TAG, TAG, True),
+        # 只写提交，长短不限。
+        (MERGED, TAG, MERGED[:7], True),
+        (MERGED, TAG, MERGED, True),
+        (MERGED, TAG, HEAD[:12], False),
+        # 同一个提交构建了两次，是两个版本。
+        (MERGED, TAG, f"{MERGED[:12]}-12", False),
+        (MERGED, "v1.8.0", "v1.8.0", True),
+        (MERGED, "v1.8.0", "v1.7.0", False),
+        # 记录里只有提交的比提交；写的版本看不出提交的，说不准。
+        (MERGED[:12], "", TAG, True),
+        (MERGED[:12], "", f"{HEAD[:12]}-9", False),
+        (MERGED, "", "v1.8.0", None),
+        ("", "", TAG, None),
+    ],
+)
+def test_whether_a_version_is_the_one_running(sha: str, tag: str, asked: str, same: bool | None):
+    assert ship_steps.Record(sha, tag).matches(asked) is same
 
 
 # ---- 令牌 ----

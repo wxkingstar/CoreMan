@@ -818,13 +818,13 @@ def add_deployment(
 
 def latest(root: WorkTask, repo: str, env: str) -> dict[str, Any] | None:
     """这个仓库最近一次成功发到这个环境的记录：那里现在跑着的就是它。看不出发的是哪个版本的
-    （没写 sha、merge_sha）不算。"""
+    （没写 sha、merge_sha、tag）不算。"""
     for entry in reversed((root.delivery or {}).get("deployments") or []):
         if (
             entry.get("env") == env
             and entry.get("conclusion") == "success"
             and entry.get("repo") == repo
-            and (entry.get("merge_sha") or entry.get("sha"))
+            and (entry.get("merge_sha") or entry.get("sha") or entry.get("tag"))
         ):
             return dict(entry)
     return None
