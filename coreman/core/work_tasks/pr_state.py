@@ -1,7 +1,7 @@
 """一个 PR 现在能不能问合并：有没有冲突，检查过没过、跑完没有。
 
-只看和这个 PR 有关的检查：发布的 workflow 不算（名字按 GITHUB_DEPLOY_WORKFLOWS 认），取消了、后面
-又有同名更新一次的不算，目标分支上同名的检查也没过的不算（改动之前就失败的不挡合并）。
+只看和这个 PR 有关的检查：发布的 workflow 不算（名字按 GITHUB_DEPLOY_WORKFLOWS 认），同一项又跑过
+一次的只看最新一次，目标分支上同名的检查也没过的不算（改动之前就失败的不挡合并）。
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ class Check:
     failed: bool
     url: str
     since: datetime | None
+    # 外部 CI 报的提交状态：`wait_for_ci` 看不到这种。
+    outside: bool = False
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,8 @@ class State:
     running: list[str] = field(default_factory=list)
     hung: list[str] = field(default_factory=list)
     known: list[str] = field(default_factory=list)
+    # 没过的里面，外部 CI 报的提交状态。
+    outside: list[str] = field(default_factory=list)
     # 冲突、检查里有没核对到的：写明是什么。
     unread: str = ""
 
@@ -92,7 +96,7 @@ async def _checks(
     rows = await github_hooks._check_runs(client, token, repo, head, cfg.deploy)
     if rows is None:
         return None
-    rows = [row for row in rows if not github_hooks.superseded(row, rows)]
+    rows = await github_hooks.newest_checks(client, token, repo, head, rows)
     found = [
         Check(
             name=str(row.get("name") or "check"),
@@ -113,6 +117,7 @@ async def _checks(
             failed=row.get("state") in ("failure", "error"),
             url=str(row.get("target_url") or ""),
             since=_time(row, "created_at", "updated_at"),
+            outside=True,
         )
         for row in (data.get("statuses") if isinstance(data, dict) else None) or []
         if not github_hooks.deploy_env(repo, str(row.get("context") or ""), cfg.deploy)
@@ -157,8 +162,12 @@ async def read(
     now: datetime,
     cfg: github_hooks.Config,
     client: httpx.AsyncClient,
+    seen: dict[str, datetime] | None = None,
 ) -> State | None:
-    """读 GitHub 看这个 PR 现在什么样；没配令牌、令牌看不到返回 None，没答上来抛 `Unreadable`。"""
+    """读 GitHub 看这个 PR 现在什么样；没配令牌、令牌看不到返回 None，没答上来抛 `Unreadable`。
+
+    `seen`：第一次看到各个提交的时间。有的检查一直排着队、没写什么时候开始，从那时起算它等了多久。
+    """
     parsed = github_hooks.parse_pr(url)
     if parsed is None or not cfg.token:
         return None
@@ -177,7 +186,8 @@ async def read(
     touched = await _touched(session, repo, number, head)
     fresh = now - touched if touched is not None else timedelta.max
     running = [c for c in checks if not c.done]
-    hung = [c for c in running if c.since is not None and now - c.since > HUNG_AFTER]
+    first = (seen or {}).get(head) or touched or now
+    hung = [c for c in running if now - (c.since or first) > HUNG_AFTER]
     waiting = [c.name for c in running if c not in hung]
     if not waiting and fresh < (SETTLE if checks else STARTS_WITHIN):
         waiting = ["刚推上去，检查还没都开始"]
@@ -193,5 +203,6 @@ async def read(
         running=waiting,
         hung=[c.name for c in hung],
         known=sorted({c.name for c in failed if c.name in known}),
+        outside=[c.name for c in failed if c.outside],
         unread="" if pr.get("mergeable") is not None else "有没有冲突（GitHub 还没算出来）",
     )

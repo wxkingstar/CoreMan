@@ -5,6 +5,8 @@
 - 登记写在顶层任务的 `delivery["pending_cards"]`：谁请的、当时的全部参数。`tick` 看着这几个 PR，按
   最新的提交核对，都过了就替它再调一次 `ask_human`：同一个入口，验收、沿用上次的同意、一起问发布
   这些都照原来的走。
+- 登记着的时候，原来在等的子任务照旧等：做 PR 的员工没修好就交回、别的子任务做完，都交给提它的员工。
+  一直没修好的，过一阵也叫它一次（见 `_stuck`）。
 - 牵头的员工又问了其中一个 PR、整件事暂停、结束、PR 都合并或关掉了、平台正在合并它的，登记作废。
 """
 
@@ -32,6 +34,7 @@ from coreman.core.work_tasks import (
     patrol,
     pr_news,
     pr_state,
+    pr_talk,
     progress,
     ship,
     waits,
@@ -45,6 +48,14 @@ log = get_logger(__name__)
 PENDING = "pending_cards"
 # 没有新事件时也隔一会儿看一次（事件可能没送到）；等人修的没那么急。
 RECHECK, RECHECK_BROKEN = timedelta(minutes=2), timedelta(minutes=10)
+# 同一个提交一直没过、没人在修：这么久之后叫提它的员工看一眼，每个提交只叫一次。
+STUCK_AFTER = pr_state.HUNG_AFTER
+# 不改「没过不发合并卡」的规矩，又不能一直停在那里：交给人。
+WAY_OUT = (
+    "确认和这次改动无关、员工修不了的：平台不会为它发合并卡，"
+    "用 ask_human 问技术负责人（不带 pr_url），写明没过的是哪几项、依据是什么，"
+    "由他定怎么修；他自己在 GitHub 上合并了，平台会看到"
+)
 # `tick` 替员工发卡时接着用它的连接。
 _client: ContextVar[httpx.AsyncClient | None] = ContextVar("merge_ready_client", default=None)
 
@@ -76,17 +87,23 @@ async def hold(
         # 登记、叫人都写在顶层任务上。
         await session.flush()
         await session.refresh(top, with_for_update=True)
-    again = _replace(top, row, {merge_review.pr_key(str(one["pr_url"])) for one in asked})
+    keys = {merge_review.pr_key(str(one["pr_url"])) for one in asked}
     now, cfg = task_now(), github_hooks.config()
+    before = [one["heads"] for one in _pending(top) if keys & set(one["prs"])]
+    seen = {head: at for heads in before for head, at in heads.items()}
+    again = _replace(top, row, keys)
     states: list[pr_state.State] = []
-    notes = []
+    notes = [
+        f"PR #{key.rpartition('#')[2]}：上面还有没交给员工处理的评论或评审意见，先去看一眼再请他点"
+        for key in sorted(pr_talk.unheard(top) & keys)
+    ]
     if again:
         notes.append(f"之前登记的自动发合并卡（{'、'.join(again)}）作废了，按这一次问的来")
     async with connect() as client:
         for one in asked:
             url = str(one["pr_url"])
             try:
-                state = await pr_state.read(session, url, now, cfg, client)
+                state = await pr_state.read(session, url, now, cfg, client, _times(seen))
             except github_hooks.Unreadable:
                 state = None
             if state is None:
@@ -107,18 +124,20 @@ async def hold(
         }
     lines = []
     for state in broken:
-        child, _ = await pr_news.call_maker(session, top, state, now, asking=True)
+        child, new = await pr_news.call_maker(session, top, state, now, asking=True)
         if child is not None:
             then = f"平台已叫 {await pr_news.named(session, child)} 去修"
         else:
             then = f"{pr_news.NOBODY}，派员工" if is_lead(row) else "你自己"
             then += "在原来的 PR 上修好、推上去"
             then += f"（没过的：{pr_news.failures(state)}）" if not state.conflict else ""
+        if not state.conflict and (child is None or not new):
+            then += f"。{WAY_OUT}"
         lines.append(f"{_name(state)} {pr_news.wrong(state)}：{then}")
     lines += [f"{_name(state)} 的检查还在跑" for state in running]
     waiting = [*broken, *running]
-    pending = _register(top, row, args, states, waiting, now)
-    _wait(row, pending, waiting, now)
+    pending = _register(top, row, args, states, waiting, now, seen)
+    _wait(row, pending, waiting, now, await _children(session, row))
     add_event(
         session,
         row,
@@ -205,6 +224,7 @@ def _register(
     states: list[pr_state.State],
     waiting: list[pr_state.State],
     now: datetime,
+    seen: dict[str, str],
 ) -> dict[str, Any]:
     pending: dict[str, Any] = {
         "id": uuid.uuid4().hex,
@@ -213,9 +233,33 @@ def _register(
         "prs": {state.key: state.url for state in states},
         "at": now.isoformat(),
         "next": (now + _again(waiting)).isoformat(),
+        "heads": _heads(states, seen, now),
+        "broken": _heads([state for state in states if state.broken], {}, now),
     }
     _store(top, [*_pending(top), pending])
     return pending
+
+
+def _heads(states: list[pr_state.State], before: dict[str, str], now: datetime) -> dict[str, str]:
+    """这几个 PR 现在的提交，各是什么时候第一次看到的。"""
+    return {s.head: before.get(s.head) or now.isoformat() for s in states if s.head}
+
+
+def _times(heads: dict[str, str]) -> dict[str, datetime]:
+    return {head: datetime.fromisoformat(at) for head, at in heads.items()}
+
+
+async def _children(session: AsyncSession, row: WorkTask) -> list[str]:
+    """还没结果、有了结果还没交回它的子任务：和 `wait_for_ci` 一样一起等着，有一件有结果就交回。"""
+    from coreman.core.work_tasks import agent_tools, flow  # agent_tools 引用本模块
+
+    children = await session.scalars(
+        select(WorkTask)
+        .where(WorkTask.parent_id == row.id, WorkTask.status != "shadow")
+        .order_by(WorkTask.id)
+    )
+    pending = [child for child in children if not flow.settled(child)]
+    return [*agent_tools._not_handed_back(row, pending), *(child.code for child in pending)]
 
 
 def _again(states: list[pr_state.State]) -> timedelta:
@@ -223,7 +267,11 @@ def _again(states: list[pr_state.State]) -> timedelta:
 
 
 def _wait(
-    row: WorkTask, pending: dict[str, Any], states: list[pr_state.State], now: datetime
+    row: WorkTask,
+    pending: dict[str, Any],
+    states: list[pr_state.State],
+    now: datetime,
+    codes: list[str],
 ) -> None:
     """这件事改成在等这几个 PR 的检查；它自己用 `wait_for_ci` 等着的照旧交给它。"""
     left = waits.current(row)
@@ -242,6 +290,7 @@ def _wait(
                 "card": pending["id"],
             }
         )
+    left = {**left, "codes": codes, "wake_on": "any" if codes else None}
     row.waiting_on = waits.shape(waits.with_cis(left, prs)) or None
     row.status, row.ask = "waiting", row.ask if waits.card(row) else None
 
@@ -328,10 +377,13 @@ async def _one(
             return 0
         for url in before["prs"].values():
             try:
-                states.append(await pr_state.read(session, str(url), now, cfg, client))
+                state = await pr_state.read(
+                    session, str(url), now, cfg, client, _times(before["heads"])
+                )
             except github_hooks.Unreadable:
                 unread = True
                 break
+            states.append(state)
     root = await one_by_one.lock(session, root_id)
     if root is None or _of(root, pending_id) != before:
         return 0
@@ -356,13 +408,40 @@ async def _one(
             return 0
     waiting = [state for state in known if state.open and (state.broken or state.running)]
     if waiting and not unread:
-        for state in waiting:
-            if state.broken:
-                await pr_news.call_maker(session, root, state, now, must=True)
+        broken = [state for state in waiting if state.broken]
+        pending["heads"] = _heads(known, before["heads"], now)
+        pending["broken"] = _heads(broken, before["broken"], now)
+        for state in broken:
+            child, _ = await pr_news.call_maker(session, root, state, now, must=True)
+            await _stuck(session, asker, child, pending, state, now)
         github_hooks._answered(pending)
         _update(root, {**pending, "next": (now + _again(waiting)).isoformat()})
         return 0
     return await _send(session, root, asker, pending, now, cfg, client, issuance)
+
+
+async def _stuck(
+    session: AsyncSession,
+    asker: WorkTask,
+    child: WorkTask | None,
+    pending: dict[str, Any],
+    state: pr_state.State,
+    now: datetime,
+) -> None:
+    """同一个提交一直没过、做它的员工也没在动手：叫提它的员工看一眼，不然没有别的事会叫它。"""
+    since, told = _times(pending["broken"])[state.head], pending.get("reminded") or []
+    if state.head in told or now - since < STUCK_AFTER:
+        return
+    if child is not None and await patrol.running(session, child):
+        return
+    pending["reminded"] = [*told, state.head]
+    minutes = int((now - since).total_seconds() // 60)
+    note = (
+        f"你要问的合并还没有发卡：PR {state.url} {pr_news.wrong(state)}，{minutes} 分钟了"
+        "没有新提交，也没有员工在动手。看一下停在哪：该派人修的派人在原来的 PR 上修，"
+        "变绿后平台照旧自动发卡。"
+    )
+    github_hooks._queue(asker, now, note + ("" if state.conflict else f"{WAY_OUT}。"))
 
 
 def _idle(asker: WorkTask) -> bool:

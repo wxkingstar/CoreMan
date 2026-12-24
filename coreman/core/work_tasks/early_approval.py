@@ -1,24 +1,49 @@
 """合并卡还没发，能放行的人已经在 GitHub 上批准了这个提交：当他点了「同意合并」，不再问他。
 
-只认批准的正是卡上这个提交、之后没有人要求修改的；只合并，不接着发布。读不到的照常发卡。
+只认批准的正是卡上这个提交、之后没有人要求修改的；只合并，不接着发布。读不到的、平台不能替他合并的
+照常发卡。卡还没发，没有人在卡上看过，所以比卡发出之后的批准多核对两样：
+
+- 是他本人点的：AI 员工常用真人的 GitHub 令牌评审，批准那一刻正有以他的身份在跑的一轮的不算；
+- 批准之后，这个 PR 没有在卡上答过：他后来说先不合的不能拿更早的批准顶，同意过的由 carry 看能不能
+  沿用。
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import GithubWebhookEvent, User, WorkTask
+from coreman.core.db.models import GithubWebhookEvent, User, WorkTask, WorkTaskEvent
 from coreman.core.logging import get_logger
-from coreman.core.work_tasks import delivery, execute, github_hooks, merge_ready, merge_review, ship
+from coreman.core.work_tasks import (
+    delivery,
+    execute,
+    github_hooks,
+    merge_ready,
+    merge_review,
+    pr_talk,
+    ship,
+)
 from coreman.core.work_tasks.service import WorkTaskError, add_event, name_of
+from coreman.core.work_tasks.ship_steps import parse_time
 
 log = get_logger(__name__)
 
 # 一页最多这么多条评审：满一页的看不到后面的，不算。
 PAGE = 100
+
+
+@dataclass(frozen=True)
+class Review:
+    login: str
+    state: str
+    commit: str
+    at: datetime | None
+    robot: bool = False
 
 
 async def _head(session: AsyncSession, repo: str, number: int) -> str:
@@ -31,8 +56,8 @@ async def _head(session: AsyncSession, repo: str, number: int) -> str:
             return ""
 
 
-async def _reviews(session: AsyncSession, repo: str, number: int) -> list[tuple[str, str, str]]:
-    """PR 上的评审，按先后：（谁、什么结论、哪个提交）。读不到返回空。"""
+async def _reviews(session: AsyncSession, repo: str, number: int) -> list[Review]:
+    """PR 上的评审，按先后。读不到返回空。"""
     cfg = github_hooks.config()
     if cfg.token:
         async with merge_ready.connect() as client:
@@ -41,10 +66,12 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[tuple[
         if not isinstance(rows, list) or len(rows) >= PAGE:
             return []
         return [
-            (
-                github_hooks._login(row.get("user")),
+            Review(
+                login := github_hooks._login(row.get("user")),
                 str(row.get("state") or "").lower(),
                 str(row.get("commit_id") or ""),
+                parse_time(row.get("submitted_at")),
+                pr_talk.robot(login, (row.get("user") or {}).get("type")),
             )
             for row in rows
         ]
@@ -57,11 +84,35 @@ async def _reviews(session: AsyncSession, repo: str, number: int) -> list[tuple[
         )
         .order_by(GithubWebhookEvent.id)
     )
-    found = [event.payload or {} for event in events]
     return [
-        (str(p.get("user") or ""), str(p.get("state") or ""), str(p.get("commit_id") or ""))
-        for p in found
+        Review(
+            login := str((p := event.payload or {}).get("user") or ""),
+            str(p.get("state") or ""),
+            str(p.get("commit_id") or ""),
+            parse_time(p.get("at")) or event.received_at,
+            pr_talk.robot(login, p.get("user_type")),
+        )
+        for event in events
     ]
+
+
+async def _answered_since(session: AsyncSession, top: WorkTask, url: str, at: datetime) -> bool:
+    """批准（`at`）之后，这个 PR 在卡上又答过；或最近一次点了同意、后来在发布服务那边拒绝了。"""
+    events = await session.scalars(
+        select(WorkTaskEvent)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(
+            delivery.under(top),
+            WorkTaskEvent.kind == "answer",
+            WorkTaskEvent.agent_detail.has_key("merge"),
+        )
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    for event in events:
+        for did, card, _ in ship.answered(event.agent_detail):
+            if did == "merge" and merge_review.same_pr(str(card.get("pr_url") or ""), url):
+                return event.created_at >= at or await ship.void(session, event)
+    return False
 
 
 async def _approver(
@@ -77,20 +128,24 @@ async def _approver(
         return None
     found: User | None = None
     dismissed: set[str] = set()
-    for login, state, commit in reversed(await _reviews(session, *parsed)):
-        if state == "changes_requested":
+    for review in reversed(await _reviews(session, *parsed)):
+        if review.state == "changes_requested":
             return None  # 之后又有人要求修改
-        if state == "dismissed":
-            dismissed.add(login.lower())
-        if state != "approved" or login.lower() in dismissed:
+        if review.state == "dismissed":
+            dismissed.add(review.login.lower())
+        if review.state != "approved" or review.login.lower() in dismissed or review.robot:
             continue
-        if not github_hooks._same_commit(commit.lower(), head.lower()):
+        if not github_hooks._same_commit(review.commit.lower(), head.lower()):
             continue
-        user = await github_hooks._user_for(session, login)
+        user = await github_hooks._user_for(session, review.login)
         if (
             user is None
+            or review.at is None
             or not ship.permitted(top, ask, user.id)
             or delivery.acceptance_gap(top, user.id, url, head, bool(card.get("light")))
+            or not await ship.able(session, ask, "merge", user)
+            or await pr_talk.acting(session, top, user.id, review.at)
+            or await _answered_since(session, top, url, review.at)
         ):
             continue
         found = found or user

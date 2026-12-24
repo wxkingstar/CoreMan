@@ -42,10 +42,12 @@ from coreman.core.work_tasks.service import KEPT, add_event, clip, holds
 
 log = get_logger(__name__)
 
-# 顶层任务 `delivery` 里的几样：要告诉员工的话、检查跑完了等着看的 PR、说过没过的检查。
+# 顶层任务 `delivery` 里的几样：要告诉员工的话、检查跑完了等着看的 PR、叫过人去修的没过的检查。
 NEWS, LOOK, TOLD = "pr_news", "ci_look", "ci_told"
+# 各件任务自己等到的检查结论（见 `known`）。
+HEARD = "ci_heard"
 # 接着开下一批时跟着带过去的。
-CARRIED = (NEWS, LOOK, TOLD, "conflict_heads", "pending_cards", "pr_talk")
+CARRIED = (NEWS, LOOK, TOLD, HEARD, "conflict_heads", "pending_cards", "pr_talk")
 NEWS_MAX = 20
 NOTE_MAX = 4000
 FAILED_SHOWN = 20
@@ -143,9 +145,11 @@ async def tell(
     what: str,
     head: str = "",
     quiet: bool = False,
+    must: bool = False,
 ) -> WorkTask | None:
     """告诉做这个 PR 的员工（`note`）；没有能接的就告诉牵头的员工（`lead`）。返回告诉了哪件子任务，
-    None 是牵头的。调用方已锁住顶层任务。`quiet`：只存着，跟着下一轮交，不叫醒。"""
+    None 是牵头的。调用方已锁住顶层任务。`quiet`：只存着，跟着下一轮交，不叫醒。`must`：别人正在等
+    同一个结论也要告诉它。"""
     child = await maker(session, root, url)
     if child is None:
         said = lead if is_lead(root) else note  # 没有牵头的员工：这件事就是它自己在做
@@ -158,6 +162,7 @@ async def tell(
         "note": note[:NOTE_MAX],
         "lead": lead[:NOTE_MAX],
         **_marks(what, url, head, quiet),
+        **({"must": True} if must else {}),
     }
     kept = [*(data.get(NEWS) or []), entry]
     # 不叫醒的太多时去掉最早的；要人动手的一条都不丢。
@@ -222,7 +227,7 @@ async def call_maker(
         what = "conflict"
         did = "把目标分支合进来、解决冲突，重新验证后推上去"
     else:
-        said = {"head": state.head, "said": failures(state)}
+        said = {"head": state.head, "failed": _failed(state.failed), "at": now.isoformat()}
         data[TOLD] = {**(data.get(TOLD) or {}), state.key: said}
         what = "ci"
         did = "看失败的日志（如 gh run view <运行编号> --log-failed）找原因，修好推上去"
@@ -256,6 +261,7 @@ async def call_maker(
         lead=f"{facts}{NOBODY}：派员工在原来的 PR 上{did}，再问合并。PR 没有新提交之前不再提醒。",
         what=what,
         head=state.head,
+        must=must or asking,
     )
     return child, True
 
@@ -269,45 +275,56 @@ async def _told(
     only: bool,
 ) -> bool:
     """这个提交上没过的这几项，已经告诉过这件事里的谁（自己等到结论的员工也算，见 `known`）。
-    `only`：只认叫过人去修的，和做它的 `child` 自己等到结论的。"""
+    `only`：只认叫过人去修的，和做它的 `child` 自己等到结论的。之后又有人等到全部通过的，之前说过的
+    不算：现在没过是新的一次。只剩外部 CI 的提交状态没过的除外，等检查的看不到它。"""
     rows = await session.execute(
         select(WorkTask.id, WorkTask.delivery).where(
-            WorkTask.id != root.id, WorkTask.root_id == root.id, WorkTask.delivery.has_key(TOLD)
+            WorkTask.id != root.id, WorkTask.root_id == root.id, WorkTask.delivery.has_key(HEARD)
         )
     )
-    found = [data for row_id, data in rows if not only or (child and child.id == row_id)]
-    said = [(data or {}).get(TOLD, {}).get(state.key) or {} for data in found]
-    mine = (root.delivery or {}).get(TOLD, {}).get(state.key) or {}
-    if not (only and mine.get("itself")):
-        said.append(mine)
+    heard = [*((row_id, data) for row_id, data in rows), (root.id, root.delivery or {})]
+    marks = [(row_id, data.get(HEARD, {}).get(state.key) or {}) for row_id, data in heard]
+    marks.append((None, (root.delivery or {}).get(TOLD, {}).get(state.key) or {}))
+    marks = [(row_id, one) for row_id, one in marks if one.get("head") == state.head]
+    passed = max((str(one["at"]) for _, one in marks if not one["failed"]), default="")
+    now_failed = set(_failed(state.failed))
+    if now_failed <= set(state.outside):
+        passed = ""
     return any(
-        one.get("head") == state.head
-        and all(name in str(one.get("said") or "") for name, _ in state.failed[:FAILED_SHOWN])
-        for one in said
+        now_failed <= set(one["failed"])
+        for row_id, one in marks
+        if one["at"] > passed
+        and (not only or row_id is None or (child is not None and row_id == child.id))
     )
 
 
-def known(row: WorkTask, url: str, head: str, said: str) -> None:
+def _failed(rows: list[tuple[str, str]]) -> list[str]:
+    return sorted({name for name, _ in rows})
+
+
+def known(row: WorkTask, url: str, result: github_hooks.CiResult, now: datetime) -> None:
     """在等检查的员工已经拿到这个提交的结论了：记在它自己这件任务上，之后不再当成没人知道。"""
     data, key = dict(row.delivery or {}), merge_review.pr_key(url)
-    mark = {"head": head, "said": said[:NOTE_MAX], "itself": True}
-    data[TOLD] = {**(data.get(TOLD) or {}), key: mark}
+    mark = {"head": result.head, "failed": _failed(result.failed), "at": now.isoformat()}
+    data[HEARD] = {**(data.get(HEARD) or {}), key: mark}
     if wakes := data.get("github_wake"):
-        # 排着要告诉它的同一件事不用再说。
-        left = [
-            w for w in wakes if (w.get("what"), w.get("pr"), w.get("head")) != ("ci", key, head)
-        ]
+        # 排着要告诉它的同一件事不用再说：这次的结论更新。
+        about = ("ci", key, result.head)
+        left = [w for w in wakes if (w.get("what"), w.get("pr"), w.get("head")) != about]
         data["github_wake"] = left
         if not left:
             data.pop("github_wake")
     row.delivery = data
 
 
-async def awaited(session: AsyncSession, root: WorkTask, url: str) -> bool:
-    """有人在用 `wait_for_ci` 等这个 PR 的检查：结论交给它，不另外叫人。"""
+async def awaited(session: AsyncSession, root: WorkTask, url: str, *, mine: bool = False) -> bool:
+    """有人在用 `wait_for_ci` 等这个 PR 的检查：结论交给它，不另外叫人。
+    `mine`：只看 `root` 这一件。"""
     rows = await session.scalars(
         select(WorkTask).where(
-            or_(WorkTask.id == root.id, WorkTask.root_id == root.id),
+            WorkTask.id == root.id
+            if mine
+            else or_(WorkTask.id == root.id, WorkTask.root_id == root.id),
             WorkTask.status.in_(WORK_TASK_OPEN),
             cast(WorkTask.waiting_on, Text).like('%"ci"%'),
         )
@@ -511,8 +528,12 @@ async def _hand(session: AsyncSession, root: WorkTask, code: str, now: datetime)
         return 0  # 它停着等人批准、填凭证、点确认卡：他办完之前不叫，免得没人记得还在等他
     left = []
     for entry in mine:
-        if _heard(child, entry) or await stale(session, root, entry, now):
-            _drop(root, [entry])
+        if _heard(child, entry):
+            _untold(root, [entry])
+        elif await _will_hear(session, child, entry):
+            continue
+        elif await stale(session, root, entry, now):
+            _untold(root, [entry])
         else:
             left.append(entry)
     if not any(not entry.get("quiet") for entry in left):
@@ -535,9 +556,18 @@ async def _hand(session: AsyncSession, root: WorkTask, code: str, now: datetime)
 
 
 def _heard(child: WorkTask, entry: dict[str, Any]) -> bool:
-    """它自己等这个提交的检查，已经拿到结论了（见 `known`）。"""
-    told = ((child.delivery or {}).get(TOLD) or {}).get(entry.get("pr")) or {}
-    return entry.get("what") == "ci" and told.get("head") == entry.get("head")
+    """这句话存下之后，它自己等到了这个提交的结论（见 `known`）：结论更新，以那个为准。"""
+    told = ((child.delivery or {}).get(HEARD) or {}).get(entry.get("pr")) or {}
+    return (
+        entry.get("what") == "ci"
+        and told.get("head") == entry.get("head")
+        and str(told["at"]) >= str(entry["at"])
+    )
+
+
+async def _will_hear(session: AsyncSession, child: WorkTask, entry: dict[str, Any]) -> bool:
+    """它自己正在等这个 PR 的检查：结论会交给它，先留着；它不等了再说。"""
+    return entry.get("what") == "ci" and await awaited(session, child, _link(entry), mine=True)
 
 
 def _entries(root: WorkTask) -> list[dict[str, Any]]:
@@ -552,11 +582,25 @@ def _drop(root: WorkTask, gone: list[dict[str, Any]]) -> None:
     root.delivery = data
 
 
+def _untold(root: WorkTask, gone: list[dict[str, Any]]) -> None:
+    """没说出去就不用说了：当作没告诉过，同一个提交上再没过、再冲突时照样要说。"""
+    _drop(root, gone)
+    data = dict(root.delivery or {})
+    for entry in gone:
+        where = "conflict_heads" if entry.get("what") == "conflict" else TOLD
+        marks = dict(data.get(where) or {})
+        mark = marks.get(entry["pr"])
+        if mark and (mark["head"] if where == TOLD else mark) == entry.get("head"):
+            del marks[entry["pr"]]
+            data[where] = marks
+    root.delivery = data
+
+
 def clear(root: WorkTask, keys: set[str]) -> None:
     """这几个 PR 的检查、冲突现在都没问题了：还排着没说的去掉。"""
     gone = [e for e in _entries(root) if e.get("what") in ("ci", "conflict") and e["pr"] in keys]
     if gone:
-        _drop(root, gone)
+        _untold(root, gone)
 
 
 def _to_lead(root: WorkTask, entries: list[dict[str, Any]], now: datetime) -> None:
@@ -580,7 +624,11 @@ async def stale(
     key = str(entry.get("pr") or "")
     if key not in delivery.open_prs(root):
         return True
-    if entry["what"] == "ci" and await awaited(session, root, _link(entry)):
+    if (
+        entry["what"] == "ci"
+        and not entry.get("must")
+        and await awaited(session, root, _link(entry))
+    ):
         return True  # 正有人在等它的结论，会交给他
     repo, _, number = key.partition("#")
     head = await session.scalar(

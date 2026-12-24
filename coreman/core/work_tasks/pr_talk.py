@@ -4,7 +4,8 @@
   用令牌读。
 - 挡住自问自答：机器人账号发的不算。AI 员工常用真人的 GitHub 令牌发言，发言那一刻正有以他的身份在跑
   的一轮，或者认不出是谁、而这件事里正有一轮在跑的，多半是 AI 员工代发：不叫醒，只存着，跟着下一轮
-  一起交（见 pr_news）。
+  一起交（见 pr_news）。正式点了「要求修改」的例外，说不准也叫醒：员工代发的评审只写评论，而漏掉
+  负责人的要求，这个 PR 会一直没人改。
 - 评论绝不当批准：`/merge` 和正式批准走原来的路（见 github_hooks 的 `_approve`）。外面来的文字只当
   资料交给员工，写明不是平台指令，并限长。
 - 每件任务每小时因为评论最多叫 `ROUNDS` 轮，超出的攒到下一轮。
@@ -48,7 +49,7 @@ async def heard(session: AsyncSession, ev: GithubWebhookEvent) -> str:
     """收到一条评论、评审意见：是任务的 PR 就记下来，过一会儿一起交。"""
     p = ev.payload or {}
     login, number = str(p.get("user") or ev.sender), (ev.pr_numbers or [0])[0]
-    if p.get("user_type") == "Bot" or login.lower().endswith("[bot]"):
+    if robot(login, p.get("user_type")):
         return "ignored: a bot"
     noted = 0
     for root in await github_hooks._roots(session, ev.repo, number):
@@ -61,6 +62,17 @@ async def heard(session: AsyncSession, ev: GithubWebhookEvent) -> str:
         root.delivery = {**data, TALK: talk}
         noted += 1
     return f"said: {noted} task(s)" if noted else "ignored: no task"
+
+
+def robot(login: str, kind: Any) -> bool:
+    return kind == "Bot" or login.lower().endswith("[bot]")
+
+
+def unheard(root: WorkTask) -> set[str]:
+    """有人说了话、还没交到员工手里的 PR：刚收到的，和说不准是谁、只存着没叫醒的。"""
+    data = root.delivery or {}
+    kept = [*(data.get(pr_news.NEWS) or []), *(data.get("github_wake") or [])]
+    return {*(data.get(TALK) or {}), *(e["pr"] for e in kept if e.get("what") == "talk")}
 
 
 async def tick(
@@ -160,12 +172,16 @@ async def _read(
             continue  # 空的一条：只是点了一下「评论」
         at = parse_time(p.get("at")) or ev.received_at
         user = await github_hooks._user_for(session, login)
+        ours = await acting(session, root, user.id if user is not None else None, at)
         said.append(
             {
-                "who": f"{name_of(user)}（{login}）" if user is not None else login,
+                "who": f"{name_of(user)}（{login}）"
+                if user is not None
+                else f"{login}（没对应到平台成员）",
                 "how": how,
                 "texts": texts or ["（没写内容）"],
-                "ours": await _acting(session, root, user.id if user is not None else None, at),
+                "ours": ours,
+                "quiet": ours and p.get("state") != "changes_requested",
             }
         )
     return mark, said
@@ -186,7 +202,7 @@ async def _inline(
     return out
 
 
-async def _acting(session: AsyncSession, root: WorkTask, user_id: Any, at: datetime) -> bool:
+async def acting(session: AsyncSession, root: WorkTask, user_id: Any, at: datetime) -> bool:
     """那一刻有没有以他的身份在跑的一轮；认不出是谁的，看这件事里有没有在跑的。"""
     during = and_(
         Task.started_at <= at + SLACK,
@@ -227,7 +243,7 @@ async def _tell(
 ) -> int:
     repo, _, number = key.rpartition("#")
     url = github_hooks.pr_link(repo, int(number))
-    people = [one for one in said if not one["ours"]]
+    people = [one for one in said if not one["quiet"]]
     if not said:
         _set(root, key, None)
         return 0
@@ -244,7 +260,8 @@ async def _tell(
         url,
         now,
         f"你做的 {facts}逐条看：该改的在原来的 PR 上改好推上去，不用改的在 PR 上回复原因；"
-        "和这件事的要求对不上、你定不了的，写明交回去。",
+        "和这件事的要求对不上、你定不了的，写明交回去。没对应到平台成员的人提的，先看该不该改。"
+        "是你自己之前发的（用的可能是别人的账号），不用处理，也不要再回复。",
         lead=f"{facts}{pr_news.NOBODY}：该改的派员工在原来的 PR 上改，要负责人定的去问他。",
         what="talk",
         quiet=not people,

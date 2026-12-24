@@ -90,7 +90,7 @@ class Hub:
         if path.endswith("/check-runs"):
             body = {"check_runs": self.checks.get(parts[1], [])}
         elif path.endswith("/status"):
-            body = {"statuses": self.statuses}
+            body = {"statuses": [] if parts[1] == BASE_HEAD else self.statuses}
         elif path == "/actions/runs":
             body = {"workflow_runs": self.runs}
         elif parts[0] == "actions":
@@ -215,6 +215,126 @@ async def test_all_green_or_still_running_wakes_nobody(db_session, monkeypatch):
     await ci(s, "success", run=6)
     assert await tick(s, hub) == 2
     assert len(await notes(s, child)) == 1
+
+
+async def _all_passed(s, hub: Hub, child: WorkTask) -> None:
+    """它自己用 wait_for_ci 等到了这个提交「全部通过」。"""
+    hub.checks[HEAD] = [check("unit", "success", 5)]
+    got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], utcnow(), hub.http)
+    assert got["passed"]
+    await s.db.commit()
+
+
+async def test_red_after_it_had_heard_all_passed_is_told(db_session, monkeypatch):
+    """草稿转成正式，同一个提交又跑了全量、没过：它知道的是「全部通过」，要告诉它。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    await _all_passed(s, hub, child)
+    hub.checks[HEAD].append(check("e2e", "failure", 6))
+    await ci(s, run=6)
+    assert await tick(s, hub) == 2
+    assert "e2e" in (await notes(s, child))[0]
+
+
+async def test_the_same_check_failing_again_after_all_passed_is_told(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await ci(s, run=5)
+    assert await tick(s, hub, MINUTE) == 2
+    await rests(s, child)
+    hub.checks[HEAD] = [check("unit", "success", 5)]
+    later = utcnow() + 2 * MINUTE
+    assert (await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], later, hub.http))["passed"]
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await ci(s, run=5)
+    assert await tick(s, hub, 5 * MINUTE) == 2
+    assert len(await notes(s, child)) == 1
+
+
+async def test_giving_up_on_the_ci_is_not_knowing_how_it_ended(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("unit", None, 5)]
+    await _event(s.db, "workflow_run", _run(5, "tests", "in_progress", None))
+    got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], utcnow(), hub.http)
+    assert not got.get("done")
+    await s.db.commit()
+    await tick(s, hub, 95 * MINUTE)
+    assert "没收到结果" in (await notes(s, child))[0]
+    await rests(s, child)
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await ci(s, run=5)
+    await tick(s, hub, 100 * MINUTE)
+    assert "检查没过" in (await notes(s, child))[0]
+
+
+async def test_a_check_is_known_by_its_whole_name(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("test-e2e", "failure", 5)]
+    await ci(s, run=5)
+    assert await tick(s, hub) == 2
+    await rests(s, child)
+    hub.checks[HEAD] = [check("test-e2e", "success", 5), check("test", "failure", 6)]
+    await ci(s, run=6)
+    assert await tick(s, hub, 5 * MINUTE) == 2
+
+
+@pytest.mark.parametrize("ends", ["result", "gives_up"])
+async def test_what_it_waits_for_itself_is_not_said_twice_nor_lost(db_session, monkeypatch, ends):
+    """要告诉它的话还没交，它自己又在等同一个 PR 的检查：结论交给它就不再说；它不等了照样说。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    ci_ = {"pr_url": PR, "repo": REPO, "number": 7, "head_sha": HEAD, "since": utcnow().isoformat()}
+    child.status, child.waiting_on = "waiting", waits.shape({"ci": ci_})
+    await pr_news.tell(
+        s.db, s.row, PR, utcnow(), "没过", lead="没过", what="ci", head=HEAD, must=True
+    )
+    await s.db.commit()
+    assert await tick(s, hub, MINUTE) == 0
+    assert s.row.delivery["pr_news"]
+    if ends == "gives_up":
+        await rests(s, child)
+        assert await tick(s, hub) == 1
+    else:
+        hub.checks[HEAD] = [check("unit", "failure", 5)]
+        await ci(s, run=5)
+        assert await tick(s, hub) == 1
+        assert "CI 跑完了" in (await notes(s, child))[0]
+        await _finish_runs(s.db, child)
+        assert await tick(s, hub, 5 * MINUTE) == 0
+    assert "pr_news" not in s.row.delivery
+
+
+@pytest.mark.parametrize("token", [True, False])
+async def test_a_check_run_again_counts_by_its_newest_run(db_session, monkeypatch, token):
+    """同一个 workflow 在同一个提交上又触发了一次、过了：旧的那次没过不算。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    if not token:
+        hub.cfg = github_hooks.Config()
+    hub.checks[HEAD] = [check("unit", "failure", 5), check("unit", "success", 9)]
+    await ci(s, run=5)
+    await ci(s, "success", run=9)
+    assert await tick(s, hub) == 0
+    assert await notes(s, child) == [] and await history(s) == []
+    if token:
+        got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], utcnow(), hub.http)
+        assert got["passed"]
+
+
+async def test_another_workflow_with_the_same_job_name_does_not_cover_it(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = Hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("build", "failure", 5), check("build", "success", 9)]
+    hub.runs = [
+        {"id": 5, "name": "app", "workflow_id": 1, "event": "pull_request"},
+        {"id": 9, "name": "docs", "workflow_id": 2, "event": "pull_request"},
+    ]
+    await ci(s, run=5)
+    assert await tick(s, hub) == 2
+    assert "build" in (await notes(s, child))[0]
 
 
 @pytest.mark.parametrize("token", [True, False])
@@ -598,6 +718,26 @@ async def test_a_cancelled_release_followed_by_a_newer_one_is_ignored(db_session
     await s.db.refresh(event)
     assert "newer" in event.outcome
     assert await _turns(s.db, s.row) == [] and "deployments" not in s.row.delivery
+
+
+async def test_a_cancelled_release_replaced_by_a_rollback_wakes_the_lead(db_session, monkeypatch):
+    """顶掉它的那一次发的是不带这次合并的旧版：改动没发上去，要告诉牵头的员工。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = Hub(monkeypatch)
+    await _merged(s, "release_approved")
+    await released(s, "cancelled")
+    back = _run(42, "ship", "in_progress", None, MERGE_SHA)
+    back["workflow_run"].update(
+        pull_requests=[], event="workflow_dispatch", display_title=f"ship {'a1' * 20}"
+    )
+    await _event(s.db, "workflow_run", back)
+
+    async def contains(client: Any, token: Any, repo: str, base: str, head: str) -> bool:
+        return head == MERGE_SHA
+
+    monkeypatch.setattr(github_hooks, "_contains", contains)
+    assert await tick(s, hub, 4 * MINUTE) == 1
+    assert "没有发上去" in (await notes(s, s.row))[0]
 
 
 async def test_a_cancelled_release_while_paused_is_only_recorded(db_session, monkeypatch):

@@ -163,6 +163,33 @@ async def test_said_while_an_employee_acts_as_him_only_waits_along(db_session, m
     assert "pr_news" not in s.row.delivery
 
 
+async def test_asking_for_changes_is_never_kept_quiet(db_session, monkeypatch):
+    """正式的「要求修改」：那一刻有员工以他的身份在跑，分不清是不是他本人，也叫醒，并写明。"""
+    s, hub, child = await _case(db_session, monkeypatch)
+    now = utcnow()
+    await _turn_as(s, s.bob, now - MINUTE, now + MINUTE)
+    await _review(s, "changes_requested", "鉴权漏了，不能合", login="bob-gh")
+    assert await tick(s, hub) == 2
+    (note,) = await notes(s, child)
+    assert "鉴权漏了" in note and "多半是 AI 员工" in note
+
+
+async def test_what_nobody_was_woken_for_is_mentioned_before_the_merge_card(
+    db_session, monkeypatch
+):
+    from tests.integration.test_work_task_merge_ready import _ask, _hub
+
+    s, _, child = await _case(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    now = utcnow()
+    await _turn_as(s, s.bob, now - MINUTE, now + MINUTE)
+    await _comment(s, "先别合", "bob-gh")
+    await tick(s, hub)
+    assert await notes(s, child) == []
+    out = await _ask(s)
+    assert out.get("code") and "评论" in out["checks"], out
+
+
 async def test_said_before_or_after_that_turn_is_him(db_session, monkeypatch):
     s, hub, child = await _case(db_session, monkeypatch)
     now = utcnow()
@@ -176,7 +203,8 @@ async def test_an_unknown_account_counts_when_nothing_is_running_here(db_session
     s, hub, child = await _case(db_session, monkeypatch)
     await _comment(s, login="outsider")
     assert await tick(s, hub) == 2
-    assert "outsider" in (await notes(s, child))[0]
+    (note,) = await notes(s, child)
+    assert "outsider（没对应到平台成员）" in note and "不要再回复" in note
 
 
 async def test_six_rounds_an_hour_the_rest_is_put_together(db_session, monkeypatch):

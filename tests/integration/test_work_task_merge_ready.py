@@ -3,15 +3,25 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from sqlalchemy import select
 
-from coreman.core.db.models import WorkTask
+from coreman.core.db.models import Task, WorkTask
 from coreman.core.timeutils import utcnow
-from coreman.core.work_tasks import agent_tools, github_hooks, merge_ready, merge_review, waits
+from coreman.core.work_tasks import (
+    agent_tools,
+    execute,
+    github_hooks,
+    github_person,
+    merge_ready,
+    merge_review,
+    service,
+    waits,
+)
 from tests.integration.test_work_task_carry import (
     MERGE_CARD,
     NEXT,
@@ -40,7 +50,11 @@ from tests.integration.test_work_task_pr_news import (
 from tests.integration.test_work_task_waits import (
     PR8,
     _call,
+    _child,
+    _child_done,
+    _ends,
     _lead,
+    _opens,
     _webhook_on,  # noqa: F401 整个文件都当作开了 webhook
 )
 
@@ -52,7 +66,11 @@ def _hub(monkeypatch: pytest.MonkeyPatch, *numbers: int, **more: str) -> Hub:
     async def connect():
         yield hub.http
 
+    async def has_token(*_: Any) -> bool:
+        return True
+
     monkeypatch.setattr(merge_ready, "connect", connect)
+    monkeypatch.setattr(github_person, "has_token", has_token)
     return hub
 
 
@@ -127,7 +145,9 @@ async def test_red_checks_go_to_the_employee_and_the_card_follows_by_itself(
     assert card.ask["question"] == "同意合并这个 PR 吗？" and card.ask["merge"]["pr_url"] == PR
     assert card.ask["to_user_id"] == str(s.bob.id)
     assert "pending_cards" not in s.row.delivery
-    assert s.row.waiting_on["codes"] == [card.code] and not waits.cis(s.row.waiting_on)
+    # 原来在等的子任务照旧等着。
+    assert s.row.waiting_on["codes"] == [child.code, card.code]
+    assert not waits.cis(s.row.waiting_on)
     assert await _turns(s.db, s.row) == []
     assert any(card.code in line for line in await history(s))
     await tick(s, hub, 30 * MINUTE)
@@ -273,6 +293,146 @@ async def test_an_approval_carried_over_also_waits_for_the_checks(db_session, mo
     assert case.github.pr["merged"]
 
 
+async def test_the_employee_hears_it_even_if_it_had_seen_all_passed(db_session, monkeypatch):
+    """它等到过这个提交「全部通过」，之后变红：说了「平台已叫它去修」就要真的叫到。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = _hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("unit", "success", 5)]
+    got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], utcnow(), hub.http)
+    assert got["passed"]
+    hub.checks[HEAD].append(check("e2e", "failure", 6))
+    out = await _held(s)
+    assert child.code in out["next"]
+    await tick(s, hub)
+    assert "e2e" in (await notes(s, child))[0]
+
+
+async def test_the_employee_hears_it_even_if_a_reviewer_is_waiting_for_it(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = _hub(monkeypatch), await maker(s)
+    reviewer = await _child(s, "评审")
+    reviewer.assignee_bot_id = s.lead.id
+    await rests(s, reviewer)
+    hub.checks[HEAD] = [check("unit", None, 5)]
+    await github_hooks.wait_ci(s.db, reviewer, s.lead.id, PR, [], utcnow(), hub.http)
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await _held(s)
+    await tick(s, hub)
+    assert len(await notes(s, child)) == 1
+    assert len(await history(s)) == 1
+
+
+async def test_a_failed_commit_status_is_told_once_though_the_checks_passed(
+    db_session, monkeypatch
+):
+    """外部 CI 报的提交状态没过，`wait_for_ci` 看不到、说全部通过：不能因此隔一会儿又叫它一次。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = _hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check()]
+    hub.statuses = [{"context": "scan", "state": "failure", "created_at": utcnow().isoformat()}]
+    await _held(s)
+    await tick(s, hub)
+    assert "scan" in (await notes(s, child))[0]
+    later = utcnow() + 4 * MINUTE
+    got = await github_hooks.wait_ci(s.db, child, s.staff.id, PR, [], later, hub.http)
+    assert got["passed"]
+    await rests(s, child)
+    for after in (15, 30, 45):
+        await tick(s, hub, after * MINUTE)
+    assert await notes(s, child) == []
+
+
+@pytest.mark.parametrize("same_workflow", [True, False])
+async def test_a_check_run_again_and_green_does_not_hold_the_card(
+    db_session, monkeypatch, same_workflow
+):
+    """草稿时那次没过、转成正式又触发一次过了：没有新提交也照常发卡；别家同名的不算。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    hub.checks[HEAD] = [check("unit", "failure", 5), check("unit", "success", 9)]
+    hub.runs = [
+        {"id": 5, "name": "tests", "workflow_id": 1, "event": "pull_request"},
+        {"id": 9, "name": "x", "workflow_id": 1 if same_workflow else 2, "event": "pull_request"},
+    ]
+    out = await _ask(s)
+    assert bool(out.get("code")) is same_workflow, out
+
+
+async def test_a_check_that_never_starts_is_not_waited_for_forever(db_session, monkeypatch):
+    """排着队、没写什么时候开始的检查：从第一次看到这个提交起算，太久就照常发卡并写明。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    queued = {**check("scan", None, 5), "status": "queued", "started_at": None}
+    hub.checks[HEAD] = [check(), {**queued, "html_url": "https://scan.example.com/5"}]
+    await _held(s)
+    clock = {"now": utcnow() + 80 * MINUTE}
+    monkeypatch.setattr(merge_ready, "task_now", lambda: clock["now"])
+    assert await tick(s, hub, 80 * MINUTE) == 0
+    clock["now"] = utcnow() + 95 * MINUTE
+    assert await tick(s, hub, 95 * MINUTE) == 1
+    (card,) = await _questions(s)
+    assert card.ask["merge"]["pr_url"] == PR
+
+
+@pytest.mark.parametrize("held", [True, False])
+async def test_a_child_that_ends_meanwhile_is_handed_back(db_session, monkeypatch, held):
+    """合并卡压着时别的子任务做完了：照样交回牵头的员工（没压着的作对照）。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, _ = _hub(monkeypatch), await maker(s)
+    other = await _child(s, "写文档")
+    await _finish_runs(s.db, s.row)
+    await _finish_runs(s.db, other)
+    s.row.status, s.row.waiting_on = "waiting", {"kind": "human", "human_text": "等人补一句"}
+    assert await execute.resume(s.db, s.row, s.bob, "可以问合并了")
+    await s.db.commit()
+    (turn,) = await _turns(s.db, s.row)
+    await _opens(s, turn)
+    if held:
+        hub.checks[HEAD] = [check("unit", None, 5)]
+        assert (await _ask(s))["skipped"] == "checks"
+    await _ends(s, turn, "先等检查。")
+    await _child_done(s, other)
+    await tick(s, hub, 5 * MINUTE)
+    assert any(other.code in note for note in await notes(s, s.row))
+    if held:  # 交回一轮之后，登记还在
+        assert s.row.delivery["pending_cards"] and waits.cis(waits.current(s.row))
+
+
+async def test_the_employee_handing_back_unfixed_leads_somewhere(db_session, monkeypatch):
+    """没过的和改动无关，员工写明依据交回：牵头的叫得起来，再问时告诉它交给人定。"""
+    s = await _lead(db_session, monkeypatch)
+    hub, child = _hub(monkeypatch), await maker(s)
+    hub.checks[HEAD] = [check("coverage", "failure", 5)]
+    out = await _held(s)
+    assert "技术负责人" not in out["next"]  # 先让员工看
+    await tick(s, hub)
+    await rests(s, child)
+    await _child_done(s, child)
+    assert any(child.code in note for note in await notes(s, s.row))
+    out = await _ask(s)
+    assert out["skipped"] == "checks" and "问技术负责人（不带 pr_url）" in out["next"], out
+
+
+async def test_a_red_pr_nobody_works_on_comes_back_to_the_lead_once(db_session, monkeypatch):
+    s = await _lead(db_session, monkeypatch)
+    hub, child = _hub(monkeypatch), await maker(s)
+    child.status = "done"
+    await s.db.commit()
+    hub.checks[HEAD] = [check("unit", "failure", 5)]
+    await _held(s)
+    for after in (12, 60, 85):
+        await tick(s, hub, after * MINUTE)
+    assert await notes(s, s.row) == []
+    await tick(s, hub, 100 * MINUTE)
+    (note,) = await notes(s, s.row)
+    assert "还没有发卡" in note and "unit" in note and "技术负责人" in note
+    await _finish_runs(s.db, s.row)
+    s.row.waiting_on = s.row.waiting_on["kept"]
+    await s.db.commit()
+    await tick(s, hub, 300 * MINUTE)
+    assert await notes(s, s.row) == [] and s.row.delivery["pending_cards"]
+
+
 # ---- 登记作废 ----------------------------------------------------------------------------------
 
 
@@ -338,8 +498,6 @@ async def test_no_card_while_the_lead_is_in_a_turn(db_session, monkeypatch):
     hub = _hub(monkeypatch)
     hub.checks[HEAD] = [check("unit", None, 5)]
     assert (await _ask(s))["skipped"] == "checks"
-    from coreman.core.work_tasks import execute
-
     assert await execute.resume(s.db, s.row, s.bob, "标题也改一下")
     await s.db.commit()
     hub.checks[HEAD] = [check()]
@@ -381,8 +539,20 @@ async def test_an_unreadable_github_does_not_send_the_registered_card(db_session
 # ---- 早到的批准 --------------------------------------------------------------------------------
 
 
-def _review(login: str = "bob-gh", state: str = "APPROVED", commit: str = HEAD) -> dict[str, Any]:
-    return {"id": 1, "user": {"login": login, "type": "User"}, "state": state, "commit_id": commit}
+def _review(
+    login: str = "bob-gh",
+    state: str = "APPROVED",
+    commit: str = HEAD,
+    at: datetime | None = None,
+    kind: str = "User",
+) -> dict[str, Any]:
+    return {
+        "id": 1,
+        "user": {"login": login, "type": kind},
+        "state": state,
+        "commit_id": commit,
+        "submitted_at": (at or utcnow() - 5 * MINUTE).isoformat(),
+    }
 
 
 async def _bob_on_github(s) -> None:
@@ -447,6 +617,87 @@ async def test_an_earlier_approval_is_known_from_events_without_a_token(db_sessi
     )
     out = await _ask(s)
     assert out["skipped"] == "approved", out
+
+
+@pytest.mark.parametrize("why", ["acting", "untimed", "robot", "cannot_merge"])
+async def test_an_approval_that_may_not_be_his_or_cannot_be_used_gets_a_card(
+    db_session, monkeypatch, why
+):
+    """批准那一刻有员工正以他的身份在跑（多半是评审员用他的令牌点的），或没法核对的：请他自己点。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch)
+    await _bob_on_github(s)
+    hub.reviews = [_review(kind="Bot" if why == "robot" else "User")]
+    if why == "acting":
+        now = utcnow()
+        (turn, *_) = await s.db.scalars(select(Task))
+        turn.user_id, turn.status = s.bob.id, "succeeded"
+        turn.started_at, turn.finished_at = now - 9 * MINUTE, now - MINUTE
+        await s.db.commit()
+    elif why == "untimed":
+        hub.reviews[0].pop("submitted_at")
+    elif why == "cannot_merge":
+
+        async def no(*_: Any) -> bool:
+            return False
+
+        monkeypatch.setattr(github_person, "has_token", no)
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
+
+
+async def _asks_two_and_he_says(s, option: str, text: str = "") -> WorkTask:
+    assert (await _call(s, "record_stage", stage="pr_open", url=PR8))["ok"]
+    s.row.delivery = {
+        **s.row.delivery,
+        "history": [*s.row.delivery["history"], {"stage": "accepted"}],
+    }
+    await s.db.commit()
+    second = {"pr_url": PR8, "report_url": "https://files.example.com/8", "report_commit": NEW_HEAD}
+    out = await _ask(s, more=[second])
+    assert out.get("code") and "skipped" not in out, out
+    (card,) = await _questions(s)
+    await service.answer(s.db, card, s.bob, ask_id=card.ask["id"], option=option, text=text)
+    await s.db.commit()
+    return card
+
+
+@pytest.mark.parametrize("approved", ["before", "after"])
+async def test_his_later_word_on_the_card_outweighs_an_older_approval(
+    db_session, monkeypatch, approved
+):
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch, 7, 8)
+    await _bob_on_github(s)
+    if approved == "before":
+        hub.reviews = [_review()]
+    await _asks_two_and_he_says(s, "other", "7 先不合，等周一")
+    if approved == "after":
+        hub.reviews = [_review(at=utcnow() + timedelta(seconds=5))]
+    out = await _ask(s)
+    assert (out.get("skipped") == "approved") is (approved == "after"), out
+
+
+async def test_an_approval_is_not_reused_after_he_refused_it_later(db_session, monkeypatch):
+    """点过同意、后来在发布服务那边拒绝了：不拿 GitHub 上的批准绕过去。"""
+    s = await _lead(db_session, monkeypatch)
+    hub = _hub(monkeypatch, 7, 8)
+    await _bob_on_github(s)
+    card = await _asks_two_and_he_says(s, merge_review.APPROVE["key"])
+    card.status, card.waiting_on = "done", None
+    service.add_event(
+        s.db,
+        card,
+        kind="ship",
+        actor_type="system",
+        actor_id=None,
+        human_text="他拒绝了",
+        detail={"confirm": "refused"},
+    )
+    await s.db.commit()
+    hub.reviews = [_review(at=utcnow() + timedelta(seconds=5))]
+    out = await _ask(s)
+    assert out.get("code") and "skipped" not in out, out
 
 
 async def test_the_card_sent_later_also_honours_an_approval(db_session, monkeypatch):

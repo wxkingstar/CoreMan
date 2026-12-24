@@ -32,6 +32,8 @@ from __future__ import annotations
 import fnmatch
 import re
 import uuid
+from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
@@ -648,6 +650,7 @@ def _from_events(
             runs[("run", p.get("id"))] = {
                 "id": p.get("id"),
                 "name": str(p.get("name") or "workflow"),
+                "trigger": p.get("trigger"),
                 "status": p.get("status") or e.action,
                 "conclusion": p.get("conclusion"),
                 "url": str(p.get("html_url") or ""),
@@ -666,6 +669,8 @@ def _from_events(
     if not runs or any(r["status"] != "completed" for r in runs.values()):
         return None
     rows = [r for r in runs.values() if not superseded(r, list(runs.values()))]
+    # 同一个 workflow 又触发过一次的看最新一次；检查套件分不清是哪个 workflow 的，都留着。
+    rows = _latest(rows, lambda r: (r["name"], r["trigger"] if "trigger" in r else r["id"]))
     failed = [(r["name"], r["url"]) for r in rows if r["conclusion"] in FAILED]
     return not failed, failed, len(rows)
 
@@ -676,6 +681,40 @@ def superseded(row: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
         other.get("name") == row.get("name") and int(other.get("id") or 0) > int(row.get("id") or 0)
         for other in rows
     )
+
+
+def _latest(
+    rows: list[dict[str, Any]], which: Callable[[dict[str, Any]], Any]
+) -> list[dict[str, Any]]:
+    """同一项（`which` 相同）有几次的，只留最新的一次。"""
+    newest = {which(row): row for row in sorted(rows, key=lambda row: int(row.get("id") or 0))}
+    return [row for row in rows if newest[which(row)] is row]
+
+
+async def newest_checks(
+    client: httpx.AsyncClient, token: str, repo: str, head: str, rows: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """同一项检查在这个提交上又跑过一次的（草稿转成正式、改了标题又触发），只看最新的一次。
+
+    几个 workflow 里可以有同名的 job，别家的过了不能盖掉没过的：名字、workflow、触发方式都一样才算
+    同一项。看不出是哪个 workflow 的，按报它的应用算。没答上来抛 `Unreadable`。
+    """
+    rows = [row for row in rows if not superseded(row, rows)]
+    counts = Counter(row.get("name") for row in rows)
+    if not any(row.get("conclusion") in FAILED and counts[row.get("name")] > 1 for row in rows):
+        return rows
+    data = await _get(client, token, f"/repos/{repo}/actions/runs?head_sha={head}&per_page=100")
+    runs = {
+        str(run.get("id")): (run.get("workflow_id") or run.get("name"), run.get("event"))
+        for run in (data.get("workflow_runs") if isinstance(data, dict) else None) or []
+    }
+
+    def which(row: dict[str, Any]) -> Any:
+        found = _RUN.search(str(row.get("html_url") or ""))
+        run = runs.get(found.group(1)) if found else None
+        return row.get("name"), run or (row.get("app") or {}).get("slug")
+
+    return _latest(rows, which)
 
 
 async def _action_jobs(
@@ -807,7 +846,8 @@ async def ci_result(
         ci["read_at"], ci["read_for"] = now.isoformat(), latest
         runs = None
         try:
-            runs = await _check_runs(client, cfg.token, repo, head, cfg.deploy)
+            found_runs = await _check_runs(client, cfg.token, repo, head, cfg.deploy)
+            runs = found_runs and await newest_checks(client, cfg.token, repo, head, found_runs)
             _answered(ci)
         except Unreadable:
             again = _unread(ci, now)
@@ -818,7 +858,6 @@ async def ci_result(
             if any(r.get("status") != "completed" for r in runs):
                 ci["unfinished"] = latest
                 return None, latest
-            runs = [r for r in runs if not superseded(r, runs)]
             failed = [
                 (str(r.get("name") or "check"), str(r.get("html_url") or ""))
                 for r in runs
@@ -963,8 +1002,9 @@ async def _look(
     now: datetime,
     cfg: Config,
     client: httpx.AsyncClient,
-) -> tuple[dict[str, Any], tuple[str, str] | None]:
-    """看一个在等的 PR。返回（更新后的等待，有结论时（给它的说明，经过里那一句））。
+) -> tuple[dict[str, Any], tuple[str, str] | None, CiResult | None]:
+    """看一个在等的 PR。返回（更新后的等待，要交回时（给它的说明，经过里那一句），检查的结论）。
+    等太久、没触发检查的也交回，但没有结论。
 
     GitHub 没答上来的，什么时候再读记在这个 PR 自己的等待里：不下结论，也不耽误别的 PR。
     """
@@ -980,15 +1020,15 @@ async def _look(
         # 交回之前再看一眼当前提交：推了新提交时，旧提交的运行多半是被取消的，不是结论。
         moved = await _on_new_head(session, ci, now, cfg, client) if cfg.token else None
         if moved is not None:
-            return moved, None
+            return moved, None, None
         said = "通过" if result.passed else "没通过或没结果"
         ci["head_sha"] = result.head
-        return ci, (ci_note(ci, result), f"CI 跑完了：{said}")
+        return ci, (ci_note(ci, result), f"CI 跑完了：{said}"), result
     ci["seen"] = seen
     if note := _overdue_ci(ci, now):
-        return ci, (note, "等 CI 超时，没收到结果")
+        return ci, (note, "等 CI 超时，没收到结果"), None
     if not cfg.token:
-        return ci, None
+        return ci, None, None
     repo, head = str(ci.get("repo") or ""), str(ci.get("head_sha") or "")
     events = await _ci_events(session, repo, int(ci.get("number") or 0), head)
     if events:
@@ -998,23 +1038,23 @@ async def _look(
             ci["check_at"] = (now + CI_RECHECK).isoformat()
         elif not lags:
             ci.pop("check_at", None)
-        return ci, None
+        return ci, None, None
     if (
         now - _since(ci, "since", now) < CI_STARTS_WITHIN
         or resting
         or (ci.get("check_at") and not due)
     ):
-        return ci, None
+        return ci, None, None
     ci["check_at"] = (now + CI_RECHECK).isoformat()
     if _resting(ci, now):
-        return ci, None  # 刚才就没答上来
+        return ci, None, None  # 刚才就没答上来
     if moved := await _on_new_head(session, ci, now, cfg, client):
-        return moved, None
+        return moved, None, None
     try:
-        return ci, await _never_ran(ci, now, cfg, client)
+        return ci, await _never_ran(ci, now, cfg, client), None
     except Unreadable:
         _unread(ci, now)
-        return ci, None
+        return ci, None, None
 
 
 async def _ci_waits(
@@ -1043,11 +1083,11 @@ async def _ci_waits(
         waiting = dict(row.waiting_on or {})
         prs = waits.cis(waiting)
         # 这期间换了提交、重新登记过、不等了的，这次看到的不算数。
-        still = [(new, told) for old, new, told in looked if old in prs]
-        fresh = {ci["pr_url"]: ci for ci, _ in still}
+        still = [(new, told, result) for old, new, told, result in looked if old in prs]
+        fresh = {ci["pr_url"]: ci for ci, _, _ in still}
         if (left := [fresh.get(ci.get("pr_url"), ci) for ci in prs]) != prs:
             row.waiting_on = waits.with_cis(waiting, left)
-        done = [(ci, told) for ci, told in still if told is not None]
+        done = [(ci, told) for ci, told, _ in still if told is not None]
         if not done:
             return 0
         note = "\n\n".join(told[0] for _, told in done)
@@ -1058,8 +1098,9 @@ async def _ci_waits(
         if reason == "running":
             row.waiting_on = waiting
             return 0
-        for ci, told in done:
-            pr_news.known(row, str(ci.get("pr_url")), str(ci.get("head_sha") or ""), told[0])
+        for ci, _, result in still:
+            if result is not None:
+                pr_news.known(row, str(ci.get("pr_url")), result, now)
         line = clip("；".join(told[1] for _, told in done), 120)
         if reason is not None:
             # 交不回去：这几个不再等，话留着过一会儿再交；其余的照旧等。
@@ -1429,6 +1470,8 @@ async def _contains(
     return isinstance(data, dict) and data.get("status") in ("ahead", "identical")
 
 
+# 检查链接里的运行编号。
+_RUN = re.compile(r"/actions/runs/(\d+)")
 _SHA = re.compile(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])")
 
 
@@ -1525,21 +1568,28 @@ async def _expected(session: AsyncSession, root: WorkTask, env: str) -> bool:
     return False
 
 
-async def _replaced(session: AsyncSession, ev: GithubWebhookEvent, env: str, cfg: Config) -> bool:
-    """同一个仓库的这个环境，后面又有更新的一次发布（在排队、在跑、跑完了都算）。"""
-    mine = (int(ev.payload.get("id") or 0), int(ev.payload.get("run_attempt") or 0))
-    rows = await session.scalars(
-        select(GithubWebhookEvent.payload).where(
+async def _replaced(
+    session: AsyncSession, ev: GithubWebhookEvent, env: str, cfg: Config
+) -> dict[str, Any] | None:
+    """同一个仓库的这个环境，后面更新的一次发布（在排队、在跑、跑完了都算）；没有返回 None。"""
+
+    def order(p: dict[str, Any]) -> tuple[int, int]:
+        return int(p.get("id") or 0), int(p.get("run_attempt") or 0)
+
+    rows = await session.execute(
+        select(GithubWebhookEvent.payload, GithubWebhookEvent.head_sha).where(
             GithubWebhookEvent.event == "workflow_run",
             GithubWebhookEvent.repo == ev.repo,
             GithubWebhookEvent.received_at > ev.received_at - timedelta(days=1),
         )
     )
-    for p in rows:
-        if deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy) == env:
-            if (int(p.get("id") or 0), int(p.get("run_attempt") or 0)) > mine:
-                return True
-    return False
+    newer = [
+        {**p, "head_sha": head}
+        for p, head in rows
+        if deploy_env(ev.repo, str(p.get("name") or ""), cfg.deploy) == env
+        and order(p) > order(ev.payload)
+    ]
+    return max(newer, key=order, default=None)
 
 
 class _Later(Exception):
@@ -1576,9 +1626,17 @@ async def _on_workflow_run(
     if not candidates:
         return f"deploy {env}: no task"
     cancelled = conclusion == "cancelled"
-    if cancelled and await _replaced(session, ev, env, cfg):
-        # 被更新的一次顶掉了，看那一次的结果。
-        return f"deploy {env}: newer run"
+    if cancelled and (newer_run := await _replaced(session, ev, env, cfg)):
+        # 被更新的一次顶掉了，看那一次的结果。那一次发的是不带这次合并的旧版（退回）的不算：
+        # 它跑完也不会说到这件事，没人知道改动没发上去。看不出发的是哪个版本的，当作顶掉了。
+        going = deployed_sha(newer_run) if cfg.token else ""
+        candidates = [
+            (r, merged)
+            for r, merged in candidates
+            if going and not await _contains(client, cfg.token, ev.repo, merged, going)
+        ]
+        if not candidates:
+            return f"deploy {env}: newer run"
     # 看不出发的版本时（手动触发、标题没写提交号、也没有对得上的发布记录）仍按触发时的提交
     # 找任务、照常通知，但不记成包含这次合并（发布记录不写 sha、merge_sha），
     # 发卡前核对不会据此跳过。
@@ -1962,7 +2020,7 @@ async def wait_ci(
         from coreman.core.work_tasks import pr_news  # 它引用本模块
 
         waits.drop(row, prs=[ci["pr_url"]])
-        pr_news.known(row, ci["pr_url"], result.head, ci_note(ci, result))
+        pr_news.known(row, ci["pr_url"], result, now)
         return {
             "ok": True,
             "done": True,
