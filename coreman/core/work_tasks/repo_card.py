@@ -26,6 +26,13 @@ from coreman.core.work_tasks.merge_review import Links, PullRequest
 CARD_MAX = 8
 # more 里没写的，用第一项的。
 SHARED = ("preview_url", "report_url", "release_env")
+# release_evidence 最多这么长。
+EVIDENCE_MAX = 200
+# 平台说线上已经包含、不发卡时附上的出路：平台会看错。
+NOT_LIVE = (
+    "你查到线上现在跑的版本里其实没有这次改动的，不要改用别的卡问：照样用发布卡再问一次，"
+    f"带 release_evidence（怎么查的、看到什么，≤{EVIDENCE_MAX} 字，会写在卡上），平台照常发卡"
+)
 
 
 @dataclass(frozen=True)
@@ -60,10 +67,20 @@ async def read(
 ) -> RepoCard | dict[str, Any] | None:
     """在问合并、发布时返回要发的卡；都不用问了返回给调度员的话（skipped）；问别的返回 None。"""
     if str(args.get("release_repo") or "").strip():
-        return await _releases(session, top, _parse(args, "release_repo", ship.release_links))
+        return await _releases(session, top, _parse(args, "release_repo", _release_ask))
     if links := _parse(args, "pr_url", merge_review.links):
         return await _merges(session, top, links)
     return None
+
+
+def _release_ask(args: dict[str, Any]) -> dict[str, Any] | None:
+    ask = ship.release_links(args)
+    evidence = " ".join(str(args.get("release_evidence") or "").split())
+    if ask is None or not evidence:
+        return ask
+    if len(evidence) > EVIDENCE_MAX:
+        raise ValueError(f"release_evidence 最多 {EVIDENCE_MAX} 字，现在 {len(evidence)} 字")
+    return {**ask, "evidence": evidence}
 
 
 def refuse(names: list[str], reasons: list[str], rest: str = "") -> None:
@@ -223,6 +240,8 @@ async def check_acceptance(
                 continue
         changed = "" if light else await delivery.carry_acceptance(session, top, merge)
         gap = delivery.acceptance_gap(top, person.id, str(merge["pr_url"]), head, light)
+        if not light and (why := delivery.waived(top, str(merge["pr_url"]), head)):
+            merge["waived"] = why
         reasons.append(gap + (f"（{changed}）" if gap and changed else ""))
     refuse(card.names, reasons, "其余的可以先问合并：把上面这几个从卡上拿掉，不用等它们")
 
@@ -239,7 +258,15 @@ async def _releases(
     gates = await _gates(session, [str(ask["repo_url"]) for ask in asks])
     opened = await live_check.still_open(session, top)
     # 写明了版本的看那里跑着的是不是它；要在平台给没写的填上版本之前看。
-    checks = [live_check.pinned if ask.get("tag") else live_check.online for ask in asks]
+    # 带了依据说线上其实没有的，不再看。
+    checks = [
+        _unchecked
+        if ask.get("evidence")
+        else live_check.pinned
+        if ask.get("tag")
+        else live_check.online
+        for ask in asks
+    ]
     reasons = []
     for ask, found in zip(asks, gates, strict=True):
         try:
@@ -269,9 +296,19 @@ async def _releases(
         if hit is not None
     ]
     if len(lines) == len(asks):
-        return {"skipped": "released" if live else "deployed", "next": "\n".join(lines)}
+        return {
+            "skipped": "released" if live else "deployed",
+            "next": "\n".join([*lines, NOT_LIVE]),
+        }
     on_card = [(ask, found) for ask, found, hit in zip(asks, gates, hits, strict=True) if not hit]
-    return RepoCard("release", [ask for ask, _ in on_card], [found for _, found in on_card], lines)
+    left_out = [*lines, NOT_LIVE] if lines else []
+    return RepoCard(
+        "release", [ask for ask, _ in on_card], [found for _, found in on_card], left_out
+    )
+
+
+async def _unchecked(root: WorkTask | None, release: dict[str, Any]) -> None:
+    return None
 
 
 # ---- 一起上线的改动 ------------------------------------------------------------------------

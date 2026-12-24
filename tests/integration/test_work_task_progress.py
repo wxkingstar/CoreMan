@@ -44,7 +44,13 @@ from tests.integration.worker_helpers import seed_bot
 
 BASE = "https://coreman.example.com"
 GROUP = "oc_group"
-PLAN = {"action": "配告警群", "impact": "一个群", "verify": "发一条测试", "rollback": "删掉配置"}
+PLAN = {
+    "action": "配告警群",
+    "impact": "一个群",
+    "verify": "发一条测试",
+    "rollback": "删掉配置",
+    "ships_code": False,
+}
 
 
 async def _person(db_session, name: str) -> User:
@@ -832,8 +838,8 @@ async def test_the_nudge_mentions_the_person_on_the_card_and_pulls_them_into_the
         lead,
         "ask_human",
         {
-            "question": "确认合并 #91？",
-            "options": ["合并", "先不合"],
+            "question": "退货单保留几天？",
+            "options": ["三十天", "九十天"],
             "context": "背景",
             "must": "only_he",
         },
@@ -984,7 +990,8 @@ async def test_work_under_a_led_goal_needs_no_confirmation_inside_the_test_envir
             speaker=SimpleNamespace(user_id=root.principal_user_id),
         ),
     )
-    assert "建定时任务。" in own and "合并 PR；发测试环境以外的环境（预发、正式）；" in own
+    assert "建定时任务。" in own
+    assert "合并 PR；发测试环境以外的环境（预发、正式）（这两样只认合并卡、发布卡）；" in own
     assert "超出这个目标范围的事照「牵头一件事」的规则处理" in own
 
     # 不是调度员牵头的事：照旧，有后果的事都先确认。
@@ -1181,8 +1188,8 @@ async def test_a_led_goal_cannot_be_delivered_while_a_question_is_still_open(db_
         lead,
         "ask_human",
         {
-            "question": "两个改动同意合并吗？",
-            "options": ["同意", "先不合并"],
+            "question": "两边的编号以哪边为准？",
+            "options": ["以订单为准", "以仓储为准"],
             "context": "背景",
             "must": "only_he",
         },

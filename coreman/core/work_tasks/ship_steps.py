@@ -799,8 +799,9 @@ async def dispatch(
     text = f"平台正在把 {card['repo']} 发布到 {env}"
     if "since" not in memo:
         target = await wanted(gh, card, sha)
-        # 要换掉的版本本来就包含这次合并的（见 `swapped`），不能当成不用发。
-        online = await live(_quiet(gh), repo, env) if target and "replaces" not in card else None
+        # 要换掉的版本本来就包含这次合并的（见 `swapped`）、记录不准他也同意发的，不能当成不用发。
+        sure = "replaces" in card or card.get("evidence")
+        online = await live(_quiet(gh), repo, env) if target and not sure else None
         if online is not None and await contains(gh, repo, target, online.sha):
             return Done(
                 f"{env} 线上已经包含这次合并（版本 {online.version}），没有重复发布",

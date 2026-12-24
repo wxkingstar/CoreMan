@@ -435,18 +435,18 @@ def _reads(http: httpx.AsyncClient) -> ship_steps.Reader:
     return get
 
 
-async def running(release: dict[str, Any]) -> tuple[ship_steps.Record | None, bool]:
-    """平台用自己的只读令牌看这个环境现在跑着哪个版本、包不包含这次合并；没配令牌、没有发布记录
-    的是 (None, False)。"""
+async def running(release: dict[str, Any]) -> tuple[ship_steps.Record | None, bool | None]:
+    """平台用自己的只读令牌看这个环境现在跑着哪个版本、包不包含这次合并（None = 看不出来）；没配
+    令牌、没有发布记录的是 (None, None)。"""
     if not merge_review.token():
-        return None, False
+        return None, None
     repo, sha = ship_steps.repo_path(release), str(release.get("merge_sha") or "")
     async with httpx.AsyncClient(timeout=PLAN_TIMEOUT) as http:
         get = _reads(http)
         online = await ship_steps.live(get, repo, str(release["env"]))
         if online is None or not sha:
-            return online, False
-        return online, bool(await ship_steps.covers(get, repo, sha, online.sha))
+            return online, None
+        return online, await ship_steps.covers(get, repo, sha, online.sha)
 
 
 async def _asked_plan(
@@ -705,6 +705,7 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
                 not agreed
                 or _did(root, action, card, event.created_at)
                 or await void(session, event)
+                or (root.goal_kind != "development" and await _took(session, event))
             ):
                 continue
             if await busy(
@@ -724,6 +725,17 @@ async def cleared(session: AsyncSession, root: WorkTask, user: User) -> list[str
             name = "合并卡" if (event.agent_detail or {}).get("merge") else "发布卡"
             lines.append(f"{name_of(user)}已在{name}上同意{what}")
     return lines
+
+
+async def _took(session: AsyncSession, given: WorkTaskEvent) -> bool:
+    """这次同意平台自己接过去做了。不是开发类的不记合并、发布，看不出做成了没有：不能再叫员工做
+    一遍，没做成的重新问一次，平台沿用这次同意接着做。"""
+    found = await session.scalar(
+        select(WorkTaskEvent.id)
+        .where(WorkTaskEvent.work_task_id == given.work_task_id, WorkTaskEvent.kind == "ship")
+        .limit(1)
+    )
+    return found is not None
 
 
 def answered(detail: dict[str, Any]) -> list[tuple[str, dict[str, Any], bool]]:
@@ -776,16 +788,26 @@ def _same_pr(entry: dict[str, Any], card: dict[str, Any]) -> bool:
     return merge_review.same_pr(str(entry.get("url") or ""), str(card.get("pr_url") or ""))
 
 
-def manual_note(ask: dict[str, Any], option: str) -> str:
-    """点了同意、但平台没配去做：交回调度员时写明，由它照旧派员工去做。"""
+def manual_note(ask: dict[str, Any], option: str, *, led: bool = True) -> str:
+    """点了同意、但平台没配去做：交回时写明，由员工照旧去做。`led`：是不是调度员牵头的事；直接派给
+    员工的不记阶段，他就是代表人时自己做。"""
     action = approved_action(ask, option)
     if action is None:
         return ""
     word = WORDS[action]
-    return (
-        f"（平台没配{word}：先用 record_stage 记 {APPROVED[action]}（approver_id 填他），"
-        f"再派做这个 PR 的 AI 员工以他的身份{word}（on_behalf_of 填他））"
-    )
+    if not led:
+        return (
+            f"（平台没配{word}：他同意的就是这张卡上写的，由你去{word}。你这一轮就是以他的身份做的，"
+            f"直接{word}；不是的，用 create_task 派 AI 员工以他的身份{word}（on_behalf_of 填他））"
+        )
+    cards = merge_review.each(ask[action])
+    if action == "release" and any(card.get("next_env") for card in cards):
+        # 后面还有环境要发：发到最后一个才记批准发布。
+        noted = ""
+    else:
+        where = "，url 写 PR" if action == "merge" else "，url 写仓库、release_env 写卡上的环境"
+        noted = f"先用 record_stage 记 {APPROVED[action]}（approver_id 填他{where}），再"
+    return f"（平台没配{word}：{noted}派做这个 PR 的 AI 员工以他的身份{word}（on_behalf_of 填他））"
 
 
 def queue(

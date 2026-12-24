@@ -28,10 +28,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import WorkTask, WorkTaskEvent
+from coreman.core.db.models import WorkTask
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -524,26 +523,12 @@ async def facts(found: Links) -> dict[str, Any]:
 async def approval(
     session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
 ) -> dict[str, Any] | None:
-    """这位同事在这件事里、在这个 PR 的合并卡上点过「同意合并」：返回那张卡的合并信息。"""
-    from coreman.core.work_tasks import delivery  # delivery 引用本模块
+    """这个 PR 最近一次在合并卡上的答复，是这位同事点的「同意合并」：返回那张卡的合并信息。
+    之后又有人在新的卡上答了别的、那张卡取消了，都不算。"""
+    from coreman.core.work_tasks import carry  # carry 引用本模块
 
-    rows = await session.scalars(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id.in_(select(WorkTask.id).where(delivery.under(root))),
-            WorkTaskEvent.kind == "answer",
-            WorkTaskEvent.actor_id == user_id,
-        )
-        .order_by(WorkTaskEvent.id.desc())
-    )
-    for event in rows:
-        detail = event.agent_detail or {}
-        if detail.get("chosen") not in APPROVE_KEYS:
-            continue
-        for merge in each(detail.get("merge") or {}):
-            if merge.get("pr_url") == pr_url:
-                return merge
-    return None
+    given = await carry.approved_merge(session, root, pr_url)
+    return given.card if given is not None and str(given.user.id) == user_id else None
 
 
 async def check_head(

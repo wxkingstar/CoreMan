@@ -70,6 +70,18 @@ describe('WorkTaskAsk', () => {
     expect(mountIt({ ask: ask({ human_only: '要到现场盘点' }) }).get('[data-test="ask-human-only"]').text()).toContain('要到现场盘点')
   })
 
+  it('合并卡写明没有人验收过和理由，发布卡写明依据；没有这两项的旧卡不写', () => {
+    const merge = { pr_url: 'https://github.com/o/web/pull/7', head: 'a'.repeat(40) }
+    const release = { repo_url: 'https://github.com/o/web', owner: 'o', repo: 'web', env: 'prod' }
+    const waived = mountIt({ ask: ask({ merge: { ...merge, waived: '只改了日志格式' } }) })
+    expect(waived.get('[data-test="ask-merge-waived"]').text()).toBe('这次没有人验收，理由是：只改了日志格式')
+    const evidence = mountIt({ ask: ask({ release: { ...release, evidence: '页面上还没有新按钮' } }) })
+    expect(evidence.get('[data-test="ask-release-evidence"]').text()).toContain('页面上还没有新按钮')
+    const old = mountIt({ ask: ask({ merge, release }) })
+    expect(old.find('[data-test="ask-merge-waived"]').exists()).toBe(false)
+    expect(old.find('[data-test="ask-release-evidence"]').exists()).toBe(false)
+  })
+
   const accept = {
     kind: 'accept', context: '', context_full: '', other_label: '有话要问', said: 'alice：就你有权限',
     options: [{ key: 'accept', label: '接受' }, { key: 'transfer', label: '转给别人' }, { key: 'decline', label: '拒绝' }],

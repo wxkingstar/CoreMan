@@ -44,6 +44,8 @@ export interface WorkTaskAskMerge {
   head: string
   /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
   report_note?: string
+  /** 没有人验收过、AI 员工自己定的免验收：它写的理由。 */
+  waived?: string
   /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
   light?: boolean
   lines?: number
@@ -69,6 +71,8 @@ export interface WorkTaskAskRelease {
   report_url?: string
   /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
   plan?: WorkTaskReleasePlan
+  /** 平台看着线上已经包含、调度员查到其实没有：依据。 */
+  evidence?: string
   /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
   workflow?: string
   /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */

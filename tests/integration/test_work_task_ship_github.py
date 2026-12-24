@@ -1109,7 +1109,12 @@ async def test_second_card_for_the_same_release_is_not_done_twice(
     await case.tick()
     case.github.pushes = [_push()]
     release = {"release_repo": "https://github.com/o/r", "release_env": "sand"}
-    first, second = await case.ask(release), await case.ask(release)
+    first = await case.ask(release)
+    # 一模一样的不再发一张：给出还没答的那张的链接。卡上内容不一样的才是另一张。
+    ask = {"question": "发布吗？", "context": "背景", "to_user_id": str(case.bob.id), **release}
+    again = await _use(db_session, case.row, case.lead, case.turn, "ask_human", ask)
+    assert again["skipped"] == "already_asked" and again["code"] == first.code
+    second = await case.ask({**release, "report_url": "https://files.example.com/other.html"})
     await _click(db_session, first, case.bob, "release_ok")
     with pytest.raises(WorkTaskError) as refused:
         await _click(db_session, second, case.bob, "release_ok")
@@ -1388,6 +1393,22 @@ async def test_environment_already_on_the_merge_is_not_released_again(
     assert case.github.sent("/dispatches") == []
     assert question.status == "done" and "线上已经包含这次合并" in question.summary
     assert case.row.delivery["stage"] == "released"
+
+
+async def test_release_he_agreed_to_despite_the_record_is_really_sent(
+    db_session, monkeypatch: pytest.MonkeyPatch
+):
+    """发布记录说已经包含、卡上写明查到其实没有，他点了同意：不能又因为那条记录不发。"""
+    case = await _case(db_session, monkeypatch, [PROD])
+    await case.approve(MERGE_CARD, "merge_ok")
+    await case.tick()
+    case.github.start("prod.yml")
+    case.github.finish(42)
+    case.github.pushes = [_push()]
+    release = {"release_repo": "https://github.com/o/r", "release_env": "prod"}
+    await case.approve(release | {"release_evidence": "页面上还没有新按钮"}, "release_ok")
+    await case.tick(5)
+    assert len(case.github.sent("/dispatches")) == 1
 
 
 async def test_unverified_release_is_not_called_live(db_session, monkeypatch: pytest.MonkeyPatch):

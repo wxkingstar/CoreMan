@@ -162,8 +162,8 @@ async def test_what_someone_found_wrong_has_to_be_settled(
     dev: Dev,  # noqa: F811
     settled: str,
 ):
-    """请了几个人验，一个说有问题：别人通过了不算他也通过。他复验过、负责人看过、附了他的原话，
-    或写明不归这次改的，才能问合并。"""
+    """请了几个人验，一个说有问题：别人通过了不算他也通过。他复验过、负责人在卡上点了通过、附了他的
+    原话，才能问合并；员工不能自己记免验收绕过去，要负责人看过。"""
     carol, dave = await _person(dev.db, "carol"), await _person(dev.db, "dave")
     mine, hers = await dev.ask(), await dev.ask(to_user_id=str(carol.id))
     await dev.click(mine, dev.alice)
@@ -179,14 +179,17 @@ async def test_what_someone_found_wrong_has_to_be_settled(
         await dev.click(await dev.ask(to_user_id=str(carol.id)), carol)
     elif settled == "owner":
         await dev.click(await dev.ask(), dev.alice)
-    else:
-        by = (
-            {"waived": True, "note": "少的那列另开 PR 做"}
-            if settled == "waived"
-            else {"approver_id": str(carol.id), "note": "carol：我看错了，这一版没问题"}
-        )
+    elif settled == "noted":
+        by = {"approver_id": str(carol.id), "note": "carol：我看错了，这一版没问题"}
         noted = await dev.use("record_stage", {"stage": "accepted", "url": PR, **by})
         assert noted.get("ok"), noted
+    else:
+        by = {"waived": True, "note": "少的那列另开 PR 做"}
+        noted = await dev.use("record_stage", {"stage": "accepted", "url": PR, **by})
+        assert noted["error"] and said in noted["message"] and "负责人" in noted["message"]
+        assert (await dev.merge())["error"]
+        # 技术负责人在验收卡上点通过，同样算数。
+        await dev.click(await dev.ask(to_user_id=str(dev.bob.id)), dev.bob)
     assert (await dev.merge()).get("code")
 
 

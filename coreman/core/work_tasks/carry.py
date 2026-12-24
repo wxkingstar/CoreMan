@@ -137,9 +137,10 @@ async def _last(
     root: WorkTask,
     action: str,
     same: Callable[[dict[str, Any]], bool],
+    keep: timedelta | None = KEEP,
 ) -> Given | None:
-    """最近一次对它的答复；那次没同意、已经太久、那张卡后来取消了、或他后来在发布服务那边
-    拒绝了，就是 None。"""
+    """最近一次对它的答复；那次没同意、已经太久（`keep`，None 是不看多久）、那张卡后来取消了、
+    或他后来在发布服务那边拒绝了，就是 None。"""
     rows = await session.execute(
         select(WorkTaskEvent, WorkTask.code, WorkTask.status)
         .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
@@ -158,7 +159,9 @@ async def _last(
         for did, card, agreed in ship.answered(detail):
             if did != action or not same(card):
                 continue
-            if not agreed or status == "cancelled" or now() - event.created_at > KEEP:
+            if not agreed or status == "cancelled":
+                return None
+            if keep is not None and now() - event.created_at > keep:
                 return None
             if await ship.void(session, event):
                 return None
@@ -180,6 +183,64 @@ async def _last(
                 agreed=clicked,
             )
     return None
+
+
+async def approved_merge(session: AsyncSession, root: WorkTask, pr_url: str) -> Given | None:
+    """这个 PR 最近一次在合并卡上的答复是同意：谁点的、卡上的内容。"""
+    return await _last(
+        session,
+        root,
+        "merge",
+        lambda old: merge_review.same_pr(str(old.get("pr_url") or ""), pr_url),
+        keep=None,
+    )
+
+
+async def approved_release(
+    session: AsyncSession, root: WorkTask, repo: str, env: str
+) -> Given | None:
+    """这个仓库（`<组织>/<仓库>`）发到这个环境，最近一次在发布卡（或选了合并并上线的合并卡）上的
+    答复是同意，而且同意的就是最后这次合并；之后又合并了别的 PR 的不算。"""
+    given = await _last(
+        session,
+        root,
+        "release",
+        lambda old: (
+            gate.normalize(str(old.get("repo_url") or "")) == repo and old.get("env") == env
+        ),
+        keep=None,
+    )
+    if given is None:
+        return None
+    card = given.card
+    if card.get("tag") or card.get("before"):
+        # 指定了版本、发前一个环境验过的版本：之后又合并的本来就不在这次里。
+        return given
+    merged = ((root.delivery or {}).get("merges") or {}).get(repo) or {}
+    if given.pr_urls:
+        last = str(merged.get("pr_url") or "")
+        same = not last or any(merge_review.same_pr(url, last) for url in given.pr_urls)
+    else:
+        seen, sha = str(card.get("merge_sha") or ""), delivery.merge_sha(root, repo)
+        same = not seen or not sha or seen == sha
+    return given if same else None
+
+
+async def release_envs(session: AsyncSession, root: WorkTask, repo: str) -> list[str]:
+    """这件事里用发布卡（或合并并上线）问过发这个仓库的哪些环境，最近问的在前。"""
+    rows = await session.scalars(
+        select(WorkTaskEvent)
+        .join(WorkTask, WorkTask.id == WorkTaskEvent.work_task_id)
+        .where(delivery.under(root), WorkTaskEvent.kind == "answer")
+        .order_by(WorkTaskEvent.id.desc())
+    )
+    envs = [
+        str(card.get("env") or "")
+        for event in rows
+        for action, card, _ in ship.answered(event.agent_detail or {})
+        if action == "release" and gate.normalize(str(card.get("repo_url") or "")) == repo
+    ]
+    return list(dict.fromkeys(env for env in envs if env))
 
 
 def _merged_by(detail: dict[str, Any], release: dict[str, Any]) -> list[str]:

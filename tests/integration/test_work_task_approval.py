@@ -38,6 +38,7 @@ PLAN = {
     "impact": "只动测试库这 12 条",
     "verify": "改完按编号再查一遍",
     "rollback": "用改之前导出的备份恢复",
+    "ships_code": False,
 }
 
 
@@ -170,7 +171,7 @@ async def test_agreeing_hands_the_work_to_the_employee_as_the_person(db_session)
     ]
     sent = await _card(db_session, child, child.ask["id"])
     card = str(sent.payload["card"])
-    for text in (*PLAN.values(), "数据助手（以点同意的人的身份）"):
+    for text in (*(PLAN[key] for key in approval.FIELDS), "数据助手（以点同意的人的身份）"):
         assert text in card
 
     await _answer(db_session, child, bob, service.DELEGATE)

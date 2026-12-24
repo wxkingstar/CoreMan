@@ -234,6 +234,10 @@ async function submit(option: string): Promise<void> {
           class="muted"
           data-test="ask-merge-note"
         >{{ merge.report_note }}</span>
+        <strong
+          v-if="merge.waived"
+          data-test="ask-merge-waived"
+        >{{ t('workTasks.mergeWaived', { reason: merge.waived }) }}</strong>
         <template v-if="merge.light">
           <span
             class="muted"
@@ -284,6 +288,10 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ t('workTasks.releaseReport') }}</a>
+        <span
+          v-if="release.evidence"
+          data-test="ask-release-evidence"
+        >{{ t('workTasks.releaseEvidence', { reason: release.evidence }) }}</span>
         <WorkTaskReleasePlan
           v-if="release.plan && !compact"
           :plan="release.plan"
