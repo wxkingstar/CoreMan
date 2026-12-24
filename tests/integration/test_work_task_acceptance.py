@@ -474,6 +474,7 @@ async def test_asking_someone_to_accept_is_not_a_task(db_session, dev: Dev):
     # 派给 AI 员工的、不是请人验收的，照常派。
     assert (await dev.use("create_task", _subtask(dev.staff[0], "准备验收数据"))).get("code")
     other = {**task, "title": "准备测试账号", "human_only": "账号只有他开得了"}
+    other["human_reason"] = "account"
     assert (await dev.use("create_task", other)).get("code")
     # 接子任务的员工交回去，由牵头的调度员发卡。
     made = await dev.use("create_task", _subtask(dev.staff[1], "改退货页"))
@@ -492,6 +493,7 @@ async def test_without_a_lead_it_is_handed_out_as_usual(db_session):
         "brief": "看一眼对不对",
         "assignee": {"type": "human", "id": str(alice.id)},
         "human_only": "要他本人看",
+        "human_reason": "account",
     }
     assert (await _tool(db_session, root, helper, "create_task", task)).get("code")
 

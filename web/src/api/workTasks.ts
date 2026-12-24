@@ -44,13 +44,22 @@ export interface WorkTaskAskMerge {
   head: string
   /** 报告不是当前提交的、之后只同步了主干或只改了测试时：报告基于哪个提交。 */
   report_note?: string
+  /** 没有人验收过、AI 员工自己定的免验收：它写的理由。 */
+  waived?: string
   /** 轻量通道：小改动，平台从 GitHub 读的 diff 直接放在卡上。 */
   light?: boolean
   lines?: number
   files?: string[]
   patch?: string
   /** 仓库登记了发布步骤：点一次同意，合并后接着发到这个环境；直接上线的列出一起上线的改动。 */
-  release?: { env: string; plan?: WorkTaskReleasePlan }
+  release?: { env: string; plan?: WorkTaskReleasePlan } & WorkTaskReleaseWarnings
+  /** 登记了发布步骤、但这次只合并：表结构改动另外问（schema），或等别的仓库发正式时一起发（with）。 */
+  held?: { repo: string; env: string; why: 'schema' | 'with'; after?: string[] }
+  /** 改到的数据库迁移文件；没能读到改了哪些文件的写 migrations_unknown。 */
+  migrations?: string[]
+  migrations_unknown?: boolean
+  /** 上次同意之后变了哪几个文件，所以重新问。 */
+  changed?: string
   /** 不是合进默认分支的 PR：合进哪个分支。合并后不会上线。 */
   into?: string
   /** 发卡前已经合并了，只差发布。 */
@@ -59,8 +68,18 @@ export interface WorkTaskAskMerge {
   more?: WorkTaskAskMerge[]
 }
 
+/** 点同意发布之前要看到的：是不是正式环境、主干构建没过、带哪几个 PR 的表结构改动。 */
+export interface WorkTaskReleaseWarnings {
+  /** 登记的最后一个环境，就是正式环境。 */
+  last?: boolean
+  broken?: { sha: string; note: string }
+  schema?: { prs: { number: number; title: string; url: string }[]; unknown?: boolean }
+  /** 登记了执行表结构改动用的输入：点了同意，发布时一起执行。 */
+  migrate?: Record<string, string>
+}
+
 /** 发布卡上的一个仓库：发哪个仓库、哪个环境（和版本），测试报告。 */
-export interface WorkTaskAskRelease {
+export interface WorkTaskAskRelease extends WorkTaskReleaseWarnings {
   repo_url: string
   owner: string
   repo: string
@@ -69,6 +88,8 @@ export interface WorkTaskAskRelease {
   report_url?: string
   /** 平台发卡前查的发布范围：这次会一起上线哪些 PR（没配查询时没有）。 */
   plan?: WorkTaskReleasePlan
+  /** 平台看着线上已经包含、调度员查到其实没有：依据。 */
+  evidence?: string
   /** 仓库登记的发布流程：有的话平台触发、跟到跑完。 */
   workflow?: string
   /** 一张卡问几个仓库时的其余仓库，按要做的顺序。 */
@@ -87,6 +108,9 @@ export interface WorkTaskAsk {
   } | null
   /** 只能由人动手的事：为什么 AI 员工做不了。 */
   human_only?: string
+  /** 他自己做时照着做的方案；AI 卡住要他处理时写明的要做什么、去哪做。 */
+  doing?: { action: string; impact?: string; verify?: string; rollback?: string } | null
+  steps?: { todo?: string; where?: string } | null
   merge?: WorkTaskAskMerge | null
   release?: WorkTaskAskRelease | null
   /** 验收卡：选项是「验收通过」，不通过的写哪里有问题。 */
@@ -169,6 +193,12 @@ export interface WorkTaskOverview {
   decisions: { code: string; question: string; by: string; at: string | null; answer: string; notice?: boolean }[]
   latest: { text: string; at: string; actor_name: string } | null
 }
+/** AI 员工牵头的事转交给人时：能换人的卡（`only` 是只能换给谁，null 不限），没结束的子任务和没答的问题。 */
+export interface WorkTaskHandover {
+  cards: { code: string; question: string; to: WorkTaskActor | null; only: string[] | null }[]
+  steps: WorkTaskLeft[]; questions: WorkTaskLeft[]
+}
+export interface WorkTaskLeft { code: string; title: string; status: WorkTaskStatus; who: string }
 export interface WorkTaskDetail extends WorkTask {
   watching: boolean; watchers: { id: string; name: string }[]
   /** 提到的成员名字 → 头像地址（没头像的不在里面）。 */
@@ -178,6 +208,7 @@ export interface WorkTaskDetail extends WorkTask {
   continued_in?: string | null
   /** 下面还在执行的任务：关这件时会被一并叫停、取消，关之前提示。 */
   running_descendants?: { code: string; title: string }[]
+  handover?: WorkTaskHandover | null
   overview: WorkTaskOverview
   /** 新建或指派时选了现在开工但没开成的原因（只在那一次的返回里有）。 */
   start_error?: string
@@ -199,6 +230,11 @@ export interface WorkTaskDetail extends WorkTask {
     } | null
   }
 }
+/** 等本人确认（或刚处理过）的业务系统写操作全文：群里的确认卡只写摘要，这里只给本人看。 */
+export interface WorkTaskWrite {
+  id: string; systems: string; count: number
+  status: 'open' | 'submitted' | 'cancelled' | 'expired'; text: string
+}
 export interface WorkTaskQuery {
   view?: WorkTaskView; status?: string; q?: string; include_shadow?: boolean; before_id?: number; limit?: number
   /** 把自动记下的接口任务、求助也列出来（默认不列）。 */
@@ -206,6 +242,8 @@ export interface WorkTaskQuery {
   /** 只看还没结束的。 */
   unfinished?: boolean
 }
+/** AI 员工牵头的事转交给人：只换个人点某张卡（`card` 是那件的编号），或整件事由他负责、没结束的停掉还是继续。 */
+export interface HandoverIn { mode?: 'card' | 'whole'; card?: string; children?: 'stop' | 'keep' }
 export interface AssigneeIn { type: 'human' | 'bot'; id: string }
 export interface WorkTaskCreate {
   title: string; summary?: string; brief?: string; assignee?: AssigneeIn | null
@@ -258,7 +296,7 @@ export const workTasks = {
     (await http.get<string>(one(code), { params: { format: 'md' }, responseType: 'text' })).data,
   stats: (days = 30) => call<WorkTaskStats>(http.get(`${base}/stats`, { params: { days } })),
   create: (body: WorkTaskCreate) => call<WorkTaskDetail>(http.post(base, body)),
-  assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean }) =>
+  assign: (code: string, body: { assignee: AssigneeIn; note?: string; review_required?: boolean | null; start?: boolean } & HandoverIn) =>
     call<WorkTaskDetail>(http.post(`${one(code)}/assign`, body)),
   /** 交付后还要人处理的事：勾成办了、改回没办，或者建成一件新任务。 */
   /** 叫任务上的 AI 员工开工或接着做：以点的人的身份做。 */
@@ -277,6 +315,7 @@ export const workTasks = {
   reopen: (code: string, text: string) => call<WorkTaskDetail>(http.post(`${one(code)}/reopen`, { text })),
   update: (code: string, body: WorkTaskPatch) => call<WorkTaskDetail>(http.patch(one(code), body)),
   watch: (code: string, on: boolean) => call<WorkTaskDetail>(http.post(`${one(code)}/watch`, { on })),
+  writes: (code: string) => call<WorkTaskWrite[]>(http.get(`${one(code)}/writes`)),
   attachments: (code: string) => call<WorkTaskAttachment[]>(http.get(`${one(code)}/attachments`)),
   attachmentUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/download`,
   attachmentThumbUrl: (code: string, id: number) => `${one(code)}/attachments/${id}/thumbnail`,

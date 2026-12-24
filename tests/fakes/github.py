@@ -52,6 +52,8 @@ class GitHub:
         self.jobs: dict[int, list[dict[str, Any]]] = {}
         self.annotations: dict[int, list[str]] = {}
         self.deployments: list[dict[str, Any]] = []
+        # PR 编号 → 改到的文件（文件名）；写 None 的读不到。
+        self.files: dict[int, list[str] | None] = {}
         # 比 MERGED 旧、不包含它的提交；两个版本的比较（`<旧>...<新>`）里另外要答的内容。
         self.older: set[str] = set()
         self.compared: dict[str, dict[str, Any]] = {}
@@ -180,6 +182,13 @@ class GitHub:
             return 200, self.pr
         if (match := re.fullmatch(r"pulls/(\d+)", rest)) and int(match[1]) in self.open_prs:
             return 200, {**self.pr, "state": "open", "merged": False}
+        if match := re.fullmatch(r"pulls/(\d+)/files", rest):
+            names = self.files.get(int(match[1]), [])
+            page = int(request.url.params.get("page") or 1)
+            if names is None:
+                return None
+            shown = names[(page - 1) * 100 : page * 100]
+            return 200, [{"filename": name, "status": "modified"} for name in shown]
         if rest == "pulls/7/merge":
             return self._merge()
         if (match := re.fullmatch(r"pulls/(\d+)(/merge)?", rest)) and int(match[1]) in self.more:

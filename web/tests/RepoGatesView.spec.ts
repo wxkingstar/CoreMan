@@ -10,7 +10,7 @@ const { ROW } = vi.hoisted(() => ({
     approvers: [{ id: 'u2', name: '乙', active: true }, { id: 'u1', name: '甲', active: false }],
     releases: [
       { env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}' } },
-      { env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}', 'to-prod': 'true' } },
+      { env: 'prod', workflow: 'promote.yml', inputs: { tag: '{tag}', 'to-prod': 'true' }, migrate_inputs: { 'run-migrations': 'true' } },
     ],
     updated_by: 'me', updated_at: '2026-12-09T00:00:00Z',
   },
@@ -29,7 +29,7 @@ import { repoGates } from '@/api/admin'
 import { i18n } from '@/i18n'
 import RepoGatesView from '@/views/RepoGatesView.vue'
 
-type ReleaseRow = { env: string; workflow: string; inputs: string }
+type ReleaseRow = { env: string; workflow: string; inputs: string; migrate?: string }
 type Form = { repo: string; kind: string; approvers: string[]; note: string; releases: ReleaseRow[] }
 
 /** 弹窗 teleport 到 body；点最新挂上去的那一个保存按钮。 */
@@ -56,6 +56,9 @@ describe('RepoGatesView', () => {
     expect(text.indexOf('2. 甲')).toBeGreaterThan(text.indexOf('1. 乙'))
     expect(text).toContain(i18n.global.t('repoGates.inactive'))
     expect(text).toContain('sand → prod')
+    // 带表结构改动时才加上的输入也列出来；没登记的环境不写。
+    expect(text).toContain('prod 执行表结构改动：run-migrations=true')
+    expect(text).not.toContain('sand 执行表结构改动')
     wrapper.unmount()
   })
 
@@ -86,12 +89,16 @@ describe('RepoGatesView', () => {
     await flushPromises()
     await clickSave()
     expect(repoGates.save).not.toHaveBeenCalled()
-    Object.assign(vm.form.releases[0]!, { workflow: ' promote.yml ', inputs: 'tag={tag}, dry-run=false' })
+    Object.assign(vm.form.releases[0]!, { workflow: ' promote.yml ', inputs: 'tag={tag}, dry-run=false', migrate: 'migrate' })
+    await flushPromises()
+    await clickSave()
+    expect(repoGates.save).not.toHaveBeenCalled()
+    vm.form.releases[0]!.migrate = 'migrate=true'
     await flushPromises()
     await clickSave()
     expect(repoGates.save).toHaveBeenCalledWith('example-org/web-app', {
       kind: 'external', approvers: ['u1'], note: '',
-      releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' } }],
+      releases: [{ env: 'sand', workflow: 'promote.yml', inputs: { tag: '{tag}', 'dry-run': 'false' }, migrate_inputs: { migrate: 'true' } }],
     })
     wrapper.unmount()
   })

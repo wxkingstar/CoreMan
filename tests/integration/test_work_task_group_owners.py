@@ -94,6 +94,7 @@ async def test_lead_hears_who_is_waited_on(db_session, monkeypatch: pytest.Monke
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     note = await dispatch._waiting_notes(db_session, row, [str(alice.id)])
@@ -119,6 +120,7 @@ async def test_lead_resolves_a_person_task_answered_another_way(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     to_bot = await _use(
@@ -169,13 +171,14 @@ async def test_other_on_an_agent_handed_task_goes_back_to_the_lead(
             "brief": "脱敏字段",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     await _use(db_session, row, lead, cipher, turn, "wait_for", {})
     child = await db_session.scalar(select(WorkTask).where(WorkTask.code == made["code"]))
     assert child.ask["kind"] == "accept"
     before = child.status
-    # 她没点「接受」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以接。
+    # 她没点「已完成」，选「其他」说已经给了：交回调度员判断，问题还留着，之后照样可以点。
     await execute.answer(
         db_session,
         child,
@@ -580,6 +583,7 @@ async def test_discussion_resolves_only_what_its_speakers_owed(
             "brief": "x",
             "assignee": {"type": "human", "id": str(alice.id)},
             "human_only": "要他本人联系",
+            "human_reason": "account",
         },
     )
     talk = await _discussion(db_session, row, bob, [bob])

@@ -25,8 +25,8 @@ async def _ask_and_answer(db_session, row, lead, turn, person):
         turn,
         "ask_human",
         {
-            "question": "同意合并并发布吗？",
-            "options": ["同意", "先不"],
+            "question": "分支环境上看着对吗？",
+            "options": ["对", "不对"],
             "context": "PR 已过测试环境验证",
             "must": "only_he",
             "to_user_id": str(person.id),
@@ -90,6 +90,31 @@ async def _merge_card(db_session, row, lead, turn, person, *, answer="merge_ok")
     return question
 
 
+async def _release_card(db_session, row, lead, turn, person, *, env="production"):
+    """问发布，person 点同意。"""
+    asked = await _use(
+        db_session,
+        row,
+        lead,
+        turn,
+        "ask_human",
+        {
+            "question": "同意发布吗？",
+            "context": "测试环境验证过",
+            "to_user_id": str(person.id),
+            "release_repo": "https://github.com/o/r",
+            "release_env": env,
+        },
+    )
+    assert asked.get("code"), asked
+    question = await db_session.scalar(select(WorkTask).where(WorkTask.code == asked["code"]))
+    await service.answer(
+        db_session, question, person, ask_id=question.ask["id"], option="release_ok"
+    )
+    await db_session.flush()
+    return question
+
+
 async def test_development_task_ends_only_when_released(
     db_session, monkeypatch: pytest.MonkeyPatch
 ):
@@ -128,10 +153,15 @@ async def test_development_task_ends_only_when_released(
     )
     assert plain["error"] == "invalid_arguments" and "合并卡" in plain["message"]
     await _merge_card(db_session, row, lead, turn, bob)
-    for stage in ("merge_approved", "merged", "release_approved"):
-        args = {"stage": stage, "approver_id": str(bob.id)} if "approved" in stage else {}
-        args.setdefault("stage", stage)
-        assert (await _use(db_session, row, lead, turn, "record_stage", args))["ok"], stage
+    by = {"approver_id": str(bob.id)}
+    for args in ({"stage": "merge_approved", **by}, {"stage": "merged"}):
+        assert (await _use(db_session, row, lead, turn, "record_stage", args))["ok"], args
+    # 批准发布同样只认发布卡：同意合并的那次不算。
+    live = {"stage": "release_approved", **by}
+    unasked = await _use(db_session, row, lead, turn, "record_stage", live)
+    assert unasked["error"] == "invalid_arguments" and "发布卡" in unasked["message"]
+    await _release_card(db_session, row, lead, turn, bob)
+    assert (await _use(db_session, row, lead, turn, "record_stage", live))["ok"]
 
     # 上线要证据。
     missing = await _use(db_session, row, lead, turn, "record_stage", {"stage": "released"})
@@ -298,6 +328,8 @@ async def test_merge_card_needs_the_pr_and_the_branch_test_environment(
         "preview_url": PREVIEW,
         "report_url": REPORT,
         "report_commit": "aaaaaaa",
+        # 没配只读令牌：卡上写明没能核对。
+        "migrations_unknown": True,
         "title": "Return intake",
         "head": "a" * 40,
         "base": "",

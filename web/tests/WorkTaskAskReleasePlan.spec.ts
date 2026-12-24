@@ -74,6 +74,42 @@ describe('WorkTaskAsk what happens after approving', () => {
   })
 })
 
+describe('WorkTaskAsk warnings before approving', () => {
+  const warned = (a: Ask, compact = false) => {
+    const found = mountAsk(a, compact).find('[data-test="ask-warnings"]')
+    return found.exists() ? found.text() : ''
+  }
+  const base = ask(undefined)
+  const schema = { prs: [{ number: 9, title: '加价格表', url: 'https://github.com/o/r/pull/9' }] }
+
+  it('names the production environment, the failed build and the schema changes of a release', () => {
+    const a: Ask = { ...base, release: { ...base.release!, last: true, broken: { sha: 'c', note: '主干构建没过：image' }, schema } }
+    expect(mountAsk(a).find('[data-test="ask-release"]').text()).toContain('prod（正式环境）')
+    const text = warned(a, true)
+    expect(text).toContain('主干构建没过：image。点同意就带着它发')
+    expect(text).toContain('含表结构改动，影响 prod 环境')
+    expect(text).toContain('#9')
+    expect(text).toContain('平台发布时不会执行表结构改动，要先由人执行')
+    const run = warned({ ...a, release: { ...a.release!, migrate: { migrate: 'true' }, schema: { ...schema, unknown: true } } })
+    expect(run).toContain('点同意后，发布时一起执行')
+    expect(run).toContain('没能核对还有没有别的表结构改动')
+    expect(warned(base)).toBe('')
+  })
+
+  it('says what is only merged this time and what changed since the last approval', () => {
+    const merge: WorkTaskAskMerge = {
+      pr_url: 'https://github.com/o/r/pull/7', title: '改退货页面', head: 'abc1234', migrations: ['db/migrations/8.sql'],
+      changed: '改了 app/x.py', held: { repo: 'r', env: 'sand', why: 'with', after: ['web'] },
+    }
+    const text = warned({ ...base, release: null, merge })
+    expect(text).toContain('上次同意之后：改了 app/x.py')
+    expect(text).toContain('含表结构改动：db/migrations/8.sql。这次只合并，发布另外问')
+    expect(text).toContain('r 先只合并，等 web 发正式时一起发')
+    expect(warned({ ...base, release: null, merge: { ...merge, migrations: undefined, changed: undefined, held: undefined, migrations_unknown: true } }))
+      .toBe('没能核对有没有表结构改动')
+  })
+})
+
 describe('WorkTaskAsk with several repositories on one card', () => {
   const pull = (repo: string, extra: Partial<WorkTaskAskMerge> = {}): WorkTaskAskMerge => ({
     pr_url: `https://github.com/o/${repo}/pull/7`, title: `改 ${repo}`, head: 'abc1234567', preview_url: 'https://preview.example.com', ...extra,

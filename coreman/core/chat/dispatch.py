@@ -35,6 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from coreman.core.api_tasks.service import allowed_to_use
 from coreman.core.bots.secrets import CREDENTIALS_AAD, decrypt_json
 from coreman.core.bus import tasks as bus
+from coreman.core.chat.identity import resolve_speaker
 from coreman.core.crypto import Cipher
 from coreman.core.db.models import (
     WORK_TASK_OPEN,
@@ -47,9 +48,10 @@ from coreman.core.db.models import (
     WorkTaskEvent,
 )
 from coreman.core.platforms.feishu import FeishuClient, FeishuError
-from coreman.core.work_tasks import board, gate
+from coreman.core.work_tasks import approval, board, gate
 from coreman.core.work_tasks.service import (
     ask_to,
+    borrows,
     can_manage,
     click_only,
     drive,
@@ -155,7 +157,10 @@ DISCUSSION_NOTE = (
     "- 只是问进度或现状、闲聊、澄清已知的信息，或只是要个链接、要份现成的结果，不改变要做的东西："
     "直接回答，不出卡；手上没有的，说一句等技术负责人或需求负责人发话；\n"
     "- 有人用别的方式答复了在等他的事：用 resolve_task 记成完成，"
-    "平台会以答复人的身份交回你接着推；等他批准、同意合并或发布的，打字不算，请他点卡片；\n"
+    "平台会以答复人的身份交回你接着推；等他批准、同意合并或发布的，打字不算，把那张卡的链接给他、"
+    "请他点；他说可以合并、可以上线，那一步已经准备好、却还没有卡的，这一轮就用 ask_human 带 pr_url"
+    "（合并）或 release_repo、release_env（发布）发一张填好的卡"
+    "（这一轮 ask_human 只能发这两种，发完不用 wait_for，回一句就结束）；\n"
     "- 讨论得出要做的事（改变要做的东西、派新的活、要查或改数据），或有人新报了问题（报错、"
     "数据不对、页面不对）：用 propose_plan。有人报的问题写 reporter，谁报的问谁，"
     "不同的人报的各调一次；讨论改了要做的东西的不写，平台请需求负责人确认。"
@@ -225,7 +230,10 @@ LEAD_POLICY = (
     "   - 他点通过平台就记好 accepted，马上往下走第 6 步，放久了又要同步。"
     "需求负责人就是技术负责人时不单独问，第 6 步的合并卡同时算验收，平台一起记好；"
     "交回里要你自己记批准的，先记 accepted 再记 merge_approved。纯技术改动、他没东西可看的，"
-    "你自己定免验收（waived=true，不填 approver_id，note 写理由），不用为此问人。\n"
+    "你自己定免验收（waived=true，不填 approver_id，note 写理由，合并卡上平台会写明没有人验收），"
+    "不用为此问人。有人在验收卡上说过有问题、还没复验通过的不能自己免：改好了请他复验；他不回、"
+    "或说的不归这次改的，发验收卡请需求负责人或技术负责人看，写明他说了什么、怎么安排，"
+    "负责人点了通过再往下走。\n"
     "   - 验收之后只同步主干、解决冲突、改测试和文档的，平台自动沿用，直接问合并；改了代码的，"
     "评审员复审通过后直接请他复验，卡上写明这次变了什么、只需要复看哪几条"
     "（他确实没有东西可看的，照上一条自己定免验收）。\n"
@@ -239,11 +247,13 @@ LEAD_POLICY = (
     "报告之后只同步了主干、只改了测试的照样算数，直接问，不用重新评审；别的改动平台会拒绝并给出"
     "对比链接。拿不到预览或报告就不问合并，"
     "先想办法解决（派员工部署、或问能解决的人）。他点同意后平台以他的身份合并、记好阶段；"
-    "仓库登记了发布步骤的，接着等构建、发布到第一个环境、核对线上版本，做完才交回你。"
+    "仓库登记了发布步骤的，接着等构建、发布到第一个环境、核对线上版本，做完才交回你；"
+    "PR 带表结构改动的这次只合并，发布另外用发布卡问。"
     "平台在做时不派人去合并、发布，也不派人盯。交回里写了做到哪、接下来做什么，照着做："
     "没成的按原因处理（冲突、检查没过派开发员工修），只重新问没做成的那一步"
     "（一张卡问了几个的照原样还是一张）："
-    "之后没改代码的，平台沿用他的同意接着做、不再发卡；他说过先不合、先不发的，"
+    "之后没改代码的，平台沿用他的同意接着做、不再发卡；写明有他没看过的（会带上别的事里还没同意"
+    "上线的改动、主干构建没过）才没发的，用发布卡重新问，卡上会写出来；他说过先不合、先不发的，"
     "带 recheck=true 重新问他。写明要派员工去合并的，照它写的派。\n"
     "7. 上线前验证：合并后先到一个还没对外的环境的（登记的第一个环境后面还有别的环境，"
     "或没登记、部署到 test 环境的），派评审员在那里把用例再跑一遍，"
@@ -252,7 +262,11 @@ LEAD_POLICY = (
     "8. 上线：前面都齐了，用 ask_human 问有上线权限的同事，带上 release_repo、"
     "release_env（登记了的填下一个环境，版本由平台定；没登记的可以用 release_tag 写版本）"
     "及上一步的报告 report_url，几个仓库的也用 more 合成一张；"
+    "之前先只合并、等着一起发正式的仓库也带上，排在最后；"
+    "返回里写明平台不会执行表结构改动的，先派人在那个环境执行好；"
     "他点同意后平台以他的身份发布、跟到跑完，结果照第 6 步处理。"
+    "平台说线上已经包含、你或员工查到线上现在跑的版本里其实没有的，带 release_evidence 写明依据"
+    "再用发布卡问，不要改用普通问题。"
     "上线后出了问题要先退回旧版本的，同样用发布卡问，release_tag 写要退回的那个版本。"
     "没登记放行人的仓库，上线卡问能用自己 GitHub 账号发布的研发（一般是技术负责人）。"
     "平台核对过线上版本、记好已上线的，不再派人核对，直接交付；交回里写明没核对上的，"
@@ -328,7 +342,8 @@ LEAD_POLICY = (
     "他明确要飞书文档时才建。一次问一个决定，只有同一时间要问同一个人好几件事时才合成一张卡"
     "（items），不要一件一张连着发、做一步问一步。\n"
     "- 问题要让第一次看到的人也明白是什么事、为什么找他、他要做什么，不要只写任务编号；"
-    "给出选项和你的推荐，选项写成点了就能照办的话，例如「同意合并」「先不合并」。用对方看得懂的话，"
+    "给出选项和你的推荐，选项写成点了就能照办的话，例如「按新口径算」「保持现在的」"
+    "（要不要合并、发预发或正式不写成普通选项，只用合并卡、发布卡问）。用对方看得懂的话，"
     "不用「主干」「草稿 PR」「转正式」「CI」这类词：写成「改动之前就失败的检查」「提交正式评审」"
     "「自动检查」。\n"
     "- 该问谁：群公告里写了负责人的问负责人。合并之前的事（需求怎么定、验收、评审分歧、范围、"
@@ -362,6 +377,10 @@ LEAD_POLICY = (
     "- 在等人回答或接手时，他没点卡片、直接在群里回话、发文件，或选「其他」写了自己的话，"
     "都可能就是答复：解决了用 resolve_task 记成完成再往下推，不要挂着等他再点一次；"
     "没解决就接着等他。等他批准、同意合并或发布的例外：打字说同意不算，请他点卡片。\n"
+    "- 有人在群里说「合并吧」「可以上线了」「上线我批准了」：不算同意，也不据此记批准、派人去做。"
+    "已经有没答的合并卡、发布卡，回一句请他点并附上那张卡的链接；还没有、那一步又准备好了的，"
+    "这一轮就发一张填好的卡，他点一下平台就去做。只回这一句，不解释规则、不再用别的问题问他一遍；"
+    "还差什么发不了卡的，说清差哪一步、谁在做，好了马上发。\n"
     "- 发起人、代表人说这件事整个不做了（「取消」「关掉这个任务」），就用 close_task 关掉，"
     "不要让他去任务页点，也不要报卡住。只是先放一放、或只不做其中一步的不算；"
     "说得不清楚，先用 ask_human 问他要不要整个关掉。\n"
@@ -1036,13 +1055,14 @@ async def record(
                     # 代表人锁定（开发类任务群固定技术负责人）、说话的不都是负责人：只是讨论汇总。
                     discussion = list(dict.fromkeys(str(uid) for uid in heard if uid))
                     direct = False
+                borrowed = await borrows(session, target, requester) if requester else {}
                 if discussion is None and requester_id is not None and drive(target, requester_id):
                     session.add(
                         WorkTaskEvent(
                             work_task_id=target.id,
                             kind="comment",
                             human_text=f"{requester_name}补充，之后以{requester_name}的身份做",
-                            agent_detail=detail,
+                            agent_detail={**detail, **borrowed},
                             **actor,
                         )
                     )
@@ -1062,7 +1082,9 @@ async def record(
                         agreed=bool(_AGREES.search(plan.note)),
                         base_url=base_url,
                     )
-                    note += await _waiting_notes(session, target, said, moved=moved)
+                    note += await _waiting_notes(
+                        session, target, said, moved=moved, said=plan.note, base_url=base_url
+                    )
 
                     asked = await wakeups.asked_note(session, target.id, datetime.now(UTC))
                     if asked:
@@ -1235,12 +1257,39 @@ ANSWERED_NOTE = (
 
 CLICK_NOTE = (
     "他打字说同意不算：平台只认卡片上的点击（点了才以他的身份去做）。他说了同意，"
-    "就回一句请他点卡片上的按钮；他说不同意、要改，或者用不着批准的："
+    "就回一句请他点卡片上的按钮、附上那张卡的链接，不重复发卡、不长篇解释；"
+    "他说不同意、要改，或者用不着批准的："
     "员工请他批准的用 restart_task 带 note 写明怎么办（卡片撤回、员工接着做），"
     "其余的用 resolve_task 记下他说了什么。"
 )
 # 他一说话，在等他点的卡片就挪到群里最新的位置（见 progress.bring_forward）：告诉调度员往哪指。
 MOVED_NOTE = "那张卡平台刚挪到群里最新的位置，就在他说的话下面。"
+# 他打字同意合并、上线，却没有卡可点：当场给他一张。
+SHIP_CARD_NOTE = (
+    "他像是在说可以合并或上线：打字不算同意，现在也没有等他点的合并卡、发布卡。"
+    "那一步已经准备好的，这一轮就用 ask_human 发一张填好的卡（合并带 pr_url，发布带 release_repo、"
+    "release_env），回一句请他点一下就做，不解释规则、不另外再问；还差什么发不了的，"
+    "说清差哪一步，好了马上发。"
+)
+_SHIP_DO = (
+    r"(?:合并|合入|合[了掉]?|上线|发布|部署|发版|[发上]到?(?:正式|生产|预发))"
+    r"(?![之以]?[前后]|时间|的|单元格|冲突)"
+)
+_SHIP_SAID = re.compile(
+    rf"(?:(?:(?<!不)(?:可以|同意|批准)|没问题|(?<!别)(?<!不要)直接|现在|马上|赶紧|尽快)"
+    rf"[^，。；！？?\n不别没未]{{0,8}}{_SHIP_DO}"
+    rf"|(?<!别)(?<!不要){_SHIP_DO}[^，。；！？?\n]{{0,8}}(?:吧|(?<!不)(?:可以|同意|批准)|没问题))"
+    r"(?![^，。；！\n]{0,6}[吗么?？])"
+)
+
+
+def _says_ship(said: str) -> bool:
+    """像是在说可以合并、可以上线：半句话里带着点头，或整个短句就是「合并」「上线」。"""
+    return _SHIP_SAID.search(said) is not None or any(
+        approval.says_ship(part) for part in re.split(r"[，。；！,;!\n]", said)
+    )
+
+
 # 说的话里有点头的意思。
 _AGREES = re.compile(
     r"同意|批准|可以|没问题|通过|确认|好的|合并|合吧|发布|发吧|上线|\bok\b", re.I | re.A
@@ -1248,12 +1297,19 @@ _AGREES = re.compile(
 
 
 async def _waiting_notes(
-    session: AsyncSession, lead: WorkTask, user_ids: list[str], *, moved: bool = False
+    session: AsyncSession,
+    lead: WorkTask,
+    user_ids: list[str],
+    *,
+    moved: bool = False,
+    said: str = "",
+    base_url: str = "",
 ) -> str:
     """牵头的事里有人说话：这件事里还在等他们回答或接手的，交给调度员判断。
 
     他没点卡片、直接在群里回话或发文件，往往就是答复；等他批准、同意合并或发布的例外，只认点卡片。
-    `moved`：那张卡刚挪到了群里最新的位置。
+    `moved`：那张卡刚挪到了群里最新的位置。`said`：他们说的话，像是同意合并、上线而没有卡可点的，
+    叫调度员当场发一张。
     """
     ids = [uuid.UUID(raw) for raw in user_ids if raw]
     if not ids:
@@ -1268,17 +1324,22 @@ async def _waiting_notes(
                 or_(
                     WorkTask.assignee_user_id.in_(ids),
                     WorkTask.ask["to_user_id"].astext.in_([str(i) for i in ids]),
+                    # 放行名单里的每一位都能点，不只是卡上问的那位。
+                    *(WorkTask.ask.contains({"gate": {"approvers": [str(i)]}}) for i in ids),
                 ),
             )
             .order_by(WorkTask.id)
             .limit(5)
         )
     )
+    asked = any((row.ask or {}).get(key) for row in waiting for key in ("merge", "release"))
+    ship = f"\n\n{SHIP_CARD_NOTE}" if not asked and _says_ship(said) else ""
     if not waiting:
-        return ""
+        return ship
+    holders = [to for row in waiting if (to := ask_to(row) or row.assignee_user_id)]
     names = {
         user.id: name_of(user)
-        for user in await session.scalars(select(User).where(User.id.in_(ids)))
+        for user in await session.scalars(select(User).where(User.id.in_(holders)))
     }
     typed: list[str] = []
     clicks: list[str] = []
@@ -1287,6 +1348,8 @@ async def _waiting_notes(
         line = f"- {row.code}「{row.title}」（等{names.get(to, '') if to else ''}）" + (
             f"，问的是：{row.ask.get('question')}" if row.ask else ""
         )
+        if click_only(row) and base_url:
+            line += f"，卡的链接：{task_link(row.code, base_url)}"
         (clicks if click_only(row) else typed).append(line)
     out = ""
     if typed:
@@ -1295,7 +1358,7 @@ async def _waiting_notes(
     if clicks:
         out += "\n\n刚说话的人里有在等他点卡片的事：\n"
         out += "\n".join(clicks) + f"\n{CLICK_NOTE}"
-    return out + (f"\n{MOVED_NOTE}" if moved else "")
+    return out + (f"\n{MOVED_NOTE}" if moved else "") + ship
 
 
 def is_paused(row: WorkTask) -> bool:
@@ -1443,6 +1506,9 @@ async def hand_off(
     bot = await session.get(Bot, row.assignee_bot_id)
     if bot is None:
         return
+    # 这一轮以说话的人的身份做（回合里按 requester_pid 认人）：任务也记在他名下，不记发起人，
+    # 不然补充的人和发起人不是同一个时，确认卡这类「只认这一轮是谁」的核对都对不上。
+    speaker = await resolve_speaker(session, platform="feishu", platform_user_id=requester_pid)
     row.closed_at, row.updated_at = None, datetime.now(UTC)
     # 在等子任务时来了补充：照常排一轮，但任务仍在等子任务，结果回来时平台才交得回去。
     # 在等人批准时也一样：批准卡仍有效，点了才交回它做。
@@ -1458,7 +1524,7 @@ async def hand_off(
         bus.NewTask(
             bot_id=bot.id,
             kind="chat",
-            user_id=row.requester_user_id,
+            user_id=speaker.user_id or row.requester_user_id,
             inbound_event_id=event_id,
             session_key=work_session_key(row.code),
             dedupe_key=f"work:{row.id}:{event_id}" + (f":{dedupe}" if dedupe else ""),

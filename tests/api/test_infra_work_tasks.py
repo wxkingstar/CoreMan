@@ -77,7 +77,8 @@ async def test_creates_a_task_for_a_person_once_and_reports_its_status(client, d
     # 看得出是哪个系统建的，卡片发给执行人。
     first = await db_session.scalar(select(WorkTaskEvent).order_by(WorkTaskEvent.id).limit(1))
     assert first.human_text == "监控系统以爱丽丝的名义建了任务"
-    assert row.ask["question"].startswith("监控系统（爱丽丝）把「支付回调连续失败」交给你")
+    assert row.ask["question"].startswith("监控系统（爱丽丝）请你做「支付回调连续失败」")
+    assert [o["label"] for o in row.ask["options"]][0] == "已完成"
     sent = list(await db_session.scalars(select(OutboxItem)))
     assert [item.target for item in sent] == [{"user_id": "ou_bob"}]
     audit = await db_session.scalar(select(AuditLog).where(AuditLog.action == "work_task.create"))

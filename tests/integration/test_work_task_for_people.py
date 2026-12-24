@@ -1,4 +1,4 @@
-"""派给人的事：要做什么直接写在「接不接」的卡上，接了也还看得到；请他定的事不当任务派。"""
+"""派给人的事：要做什么直接写在卡上，直到他点「已完成」；请他定的事不当任务派。"""
 
 from __future__ import annotations
 
@@ -29,6 +29,7 @@ def _task(person: Any, **extra: Any) -> dict[str, Any]:
         "brief": TODO,
         "assignee": {"type": "human", "id": str(person.id)},
         "human_only": "后台账号只有他有",
+        "human_reason": "account",
         **extra,
     }
 
@@ -52,19 +53,21 @@ async def _closed(db_session, row: WorkTask, ask_id: str) -> dict[str, Any]:
     return item.payload["card"]
 
 
-async def test_the_card_says_what_to_do_before_and_after_taking_it(db_session):
+async def test_the_card_says_what_to_do_until_it_is_done(db_session):
     lead, _, alice, parent, turn = await _setup(db_session)
     made = await _use(db_session, parent, lead, turn, "create_task", _task(alice))
     child = await _child(db_session, made)
     ask_id = child.ask["id"]
     sent = await _card(db_session, child, ask_id)
     assert _todo(sent.payload["card"]) == [TODO]
-    assert "目前只能由你执行：后台账号只有他有" in str(sent.payload["card"])
+    assert "目前只能由你执行：要本人账号或权限：后台账号只有他有" in str(sent.payload["card"])
 
     await _answer(db_session, child, alice, "accept")
-    # 接下就照着做：原来的卡改成结果，「要你做的」还在。
+    # 早先的卡上点了「接受」：原来的卡改成结果，换一张带「已完成」的，「要你做的」写在新卡上。
     closed = await _closed(db_session, child, ask_id)
-    assert "alice：接受" in str(closed) and _todo(closed) == [TODO]
+    assert "alice：我自己做" in str(closed) and _todo(closed) == []
+    again = await _card(db_session, child, child.ask["id"])
+    assert _todo(again.payload["card"]) == [TODO] and "已完成" in str(again.payload["card"])
 
 
 async def test_a_long_one_says_where_the_rest_is(db_session):
@@ -141,10 +144,12 @@ async def test_doing_it_himself_after_it_came_back(db_session):
     ask_id = row.ask["id"]
     await _card(db_session, row, ask_id)
     await _answer(db_session, row, alice, service.SELF)
-    assert _todo(await _closed(db_session, row, ask_id)) == [TODO]
+    assert _todo(await _closed(db_session, row, ask_id)) == []
+    again = await _card(db_session, row, row.ask["id"])
+    assert _todo(again.payload["card"]) == [TODO] and "已完成" in str(again.payload["card"])
 
 
-async def test_in_a_group_the_step_links_to_what_to_do_once_taken(db_session):
+async def test_in_a_group_the_step_links_to_what_to_do_when_taken_long_ago(db_session):
     lead, helper, alice, root = await group._setup(db_session)
     made = await group._tool(db_session, root, lead, "create_task", _task(alice))
     child = await _child(db_session, made)
@@ -153,7 +158,9 @@ async def test_in_a_group_the_step_links_to_what_to_do_once_taken(db_session):
     link = f"[要做什么]({BASE}/work-tasks/{child.code})"
     assert link not in str(rendered.card)
 
-    await _answer(db_session, child, alice, "accept")
+    # 早先接下、没有卡的事。
+    child.status, child.ask = "in_progress", None
+    await db_session.flush()
     # AI 员工在做的步骤不带这个链接。
     made = await group._tool(
         db_session, root, lead, "create_task", group._subtask(helper, "核对页脚")
@@ -190,7 +197,8 @@ async def test_a_plan_to_agree_to_shows_the_plan_only(db_session):
     assert _todo(sent.payload["card"]) == [] and PLAN["action"] in str(sent.payload["card"])
     # 选了「我自己做」：要照着做的写在卡上。
     await _answer(db_session, child, alice, "accept")
-    assert _todo(await _closed(db_session, child, ask_id)) == [TODO]
+    again = await _card(db_session, child, child.ask["id"])
+    assert _todo(again.payload["card"]) == [TODO] and PLAN["action"] in str(again.payload["card"])
 
 
 async def test_agreeing_leaves_the_work_to_the_employee(db_session):

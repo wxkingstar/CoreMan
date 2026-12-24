@@ -440,6 +440,7 @@ class SchedulerService(Service):
             nudges,
             patrol,
             pr_watch,
+            reach,
             sources,
             waiting_digest,
             wakeups,
@@ -459,6 +460,10 @@ class SchedulerService(Service):
                         reminded += await due.auto_pass(
                             session, now, get_settings().public_base_url
                         )
+                        await session.commit()
+                    # 任务卡对方收不到（发卡的员工对他不可见）：换调度员补发，再不行就说出来。
+                    async with self._factory() as session:
+                        reminded += await reach.tick(session, now, get_settings().public_base_url)
                         await session.commit()
                     # 巡检另起事务：调度员牵头的事停了就叫醒它；复盘前先问判断模型。
                     async with self._factory() as session:

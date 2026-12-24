@@ -331,6 +331,7 @@ async function copyDrive(): Promise<void> {
             :code="ask.code"
             :ask="ask"
             :on-behalf="!ask.mine"
+            :running="ask.code === detail.code ? detail.running_descendants : undefined"
             @answered="d => emit('answered', ask.code, d)"
           />
           <p

@@ -110,6 +110,10 @@ ENTITY_SELECTS = {
     "coreman/core/systems_catalog/confirm.py": 4,
     # 浏览器审批续接按机器人与原入站事件或任务取原任务，session.scalar 自动还原。
     "coreman/core/assistants/extension_tools.py": 1,
+    # 任务页看写操作全文：取本人的暂存批次；个人助理不接任务，没有封存的行
+    "coreman/core/systems_catalog/work_writes.py": 1,
+    # 没送到的任务卡：只取失败的出站项里平台写的明文记号；个人助理不接任务
+    "coreman/core/work_tasks/reach.py": 1,
     # 首次授权与上传确认去重，session.scalar 只读状态。
     "coreman/core/feishu_personal/browser_files.py": 1,
     # 成员本机写操作走 Tower：决定是 session.scalar；改发飞书取整行（公共机器人不是个人助理，
@@ -140,7 +144,6 @@ ENTITY_SELECTS = {
     "coreman/runtime/worker/skill_install.py": 1,  # session.scalar
     "coreman/runtime/worker/systems_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/member_write_cards.py": 1,  # 交互状态，session.scalar
-    "coreman/runtime/worker/systems_batch_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/cloud_write_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_create_cards.py": 1,  # 交互状态，session.scalar
     "coreman/runtime/worker/work_task_group_cards.py": 1,  # 解散确认的交互状态，session.scalar
@@ -221,6 +224,10 @@ COLUMN_REFERENCES = {
     "coreman/core/reminders.py": 1,  # 明文键 user_id
     # 确认卡过期时找到发出去的那张卡：只按下划线开头的明文键（消息编号）取值
     "coreman/core/systems_catalog/confirm.py": 1,
+    # 任务页看写操作全文：按暂存批次的明文键 work_code、user_id 筛；个人助理不接任务
+    "coreman/core/systems_catalog/work_writes.py": 2,
+    # 没送到的任务卡：按出站项里平台写的明文记号筛；个人助理不接任务
+    "coreman/core/work_tasks/reach.py": 2,
     # 成员本机写操作待确认数：按明文键 user_id 计数（成员的确认单不属于个人助理）
     "coreman/core/systems_catalog/member_writes.py": 1,
     # 私聊建任务待确认数：按明文键 user_id 计数（个人助理不接任务工具）

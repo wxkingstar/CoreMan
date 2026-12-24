@@ -11,6 +11,8 @@
 - 轻量通道（`ask_human` 带 `pr_url` 和 `light=true`）：改文案、改几个字这类小改，平台从 GitHub
   读 PR 的 diff 判定（见 `light_diff`），合格的不要分支测试环境和评审报告，卡上直接展示 diff，
   技术负责人一人点同意就算验收和批准合并；确认之后 diff 变了要按新 diff 重新问。
+- 合并卡写明 PR 有没有表结构改动（改到了数据库迁移文件，见 `migrations`）：有的只能先合并，发布
+  另外问（见 `ship.hold_back`）；读不到文件列表的不拦，写明没能核对。
 - 一件事有几个 PR 的（几个仓库，或同一个仓库的几个修复）放一张卡：第一个写在卡上，其余在
   `more` 里（见 `each`、`repo_card`）。
 
@@ -28,10 +30,9 @@ from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from coreman.core.db.models import WorkTask, WorkTaskEvent
+from coreman.core.db.models import WorkTask
 from coreman.core.logging import get_logger
 
 log = get_logger(__name__)
@@ -199,6 +200,21 @@ DOC_PATH = re.compile(
     r"|(^|/)(README|CHANGELOG|CONTRIBUTING|AGENTS|CLAUDE)[^/]*\.(md|rst)$",
     re.IGNORECASE,
 )
+# 依赖的锁文件：内容由依赖声明决定，声明变了会另外看出来。
+LOCK_PATH = re.compile(
+    r"(^|/)(package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.ya?ml|go\.sum|[^/]+\.lockb?)$"
+)
+# 数据库迁移：各种框架常见的目录。
+MIGRATION_PATH = re.compile(
+    r"(^|/)(migrations?|alembic/versions)/([^/]+/)*[^/]+\.(sql|py|go|rb|php|ts|js|java|kt|prisma|xml"
+    r"|ya?ml|json|toml)$|(^|/)(db|database)/migrate/.+|(^|/)changelog/([^/]+/)*[^/]+\.sql$",
+    re.IGNORECASE,
+)
+# 迁移文件名前面的编号，和文件里只跟着编号变的几行。
+MIGRATION_NUMBER = re.compile(r"^V?\d[\d._]*(?=[_-]|\.)", re.IGNORECASE)
+MIGRATION_ORDER = re.compile(
+    r"^[+\- ]\s*(down_revision|revision|Revision ID|Revises|Create Date)\b.*$", re.MULTILINE
+)
 # compare 接口一次最多列 300 个文件：列满了就看不全，按有实质改动算。
 FILES_MAX = 300
 # 新增的提交逐个看改了哪些文件，最多看这么多个。
@@ -210,6 +226,12 @@ def is_test(path: str) -> bool:
     return bool(TEST_PATH.search(path))
 
 
+def is_migration(path: str) -> bool:
+    """新增、改动它就是改表结构；测试目录里的不算。"""
+    name = path.rsplit("/", 1)[-1]
+    return bool(MIGRATION_PATH.search(path)) and name != "__init__.py" and not is_test(path)
+
+
 @dataclass(frozen=True)
 class Delta:
     """看过的那个提交到 PR 当前提交之间：`ok` 是看过的还算不算数，`note` 写之后改了什么。"""
@@ -217,6 +239,8 @@ class Delta:
     ok: bool
     note: str
     compare_url: str
+    # 解决冲突时改到的业务文件：照样算数，但要让他知道改了哪几个。
+    resolved: tuple[str, ...] = ()
 
 
 def compare_url(pr_url: str, base: str, head: str) -> str:
@@ -269,7 +293,28 @@ def _quiet(path: str, people: bool) -> str:
         return "改了测试"
     if GENERATED_PATH.search(path):
         return "重新生成了文件"
+    if people and LOCK_PATH.search(path):
+        return "更新了锁文件"
     return "改了文档" if people and DOC_PATH.search(path) else ""
+
+
+def _renumbered(mine: dict[str, str], now_: dict[str, str]) -> set[str]:
+    """只换了编号的迁移（主干上先占了那个编号）：前后两个文件名去掉编号一样，内容除了写着
+    前后顺序的几行也一样。"""
+
+    def same(path: str, body: str) -> tuple[str, str]:
+        folder, _, name = path.rpartition("/")
+        return f"{folder}/{MIGRATION_NUMBER.sub('', name)}", MIGRATION_ORDER.sub("", body)
+
+    def moved(of: dict[str, str], other: dict[str, str]) -> dict[tuple[str, str], str]:
+        return {
+            same(name, body): name
+            for name, body in of.items()
+            if is_migration(name) and other.get(name) != body
+        }
+
+    gone, new = moved(mine, now_), moved(now_, mine)
+    return {name for key in gone.keys() & new.keys() for name in (gone[key], new[key])}
 
 
 def _only(words: list[str]) -> str:
@@ -277,7 +322,11 @@ def _only(words: list[str]) -> str:
 
 
 async def _resolved(
-    repo: str, before: dict[str, Any], after: dict[str, Any], get: Reader
+    repo: str,
+    before: dict[str, Any],
+    after: dict[str, Any],
+    renumbered: set[str],
+    get: Reader,
 ) -> list[str] | None:
     """PR 新增的提交都只是合并别的分支、解决冲突，或只动了不用看的文件：返回写进 `note` 的话；
     有一个改了别的、或看不全就返回 None。`before`、`after` 是前后两个提交相对默认分支的比较。"""
@@ -293,11 +342,34 @@ async def _resolved(
     for commit in plain:
         data = await get(f"{repo}/commits/{commit.get('sha')}")
         paths = _paths(data) if isinstance(data, dict) else []
-        found = [_quiet(path, people=True) for path in paths]
+        found = [
+            "改了迁移编号" if path in renumbered else _quiet(path, people=True) for path in paths
+        ]
         if not found or not all(found):
             return None
         words += found
     return words
+
+
+async def _synced(
+    owner: str, repo: str, before: dict[str, Any], after: dict[str, Any], get: Reader | None
+) -> set[str] | None:
+    """这中间同步进来的主干改到了哪些文件（PR 也改了的才会有冲突）；读不到、列不全返回 None。"""
+    bases = [
+        str((data.get("merge_base_commit") or {}).get("sha") or "") for data in (before, after)
+    ]
+    if not all(bases):
+        return None
+    if bases[0] == bases[1]:
+        return set()
+    main = await _compare(owner, repo, bases[0], bases[1], get)
+    if main is None or len(main.get("files") or []) >= FILES_MAX:
+        return None
+    return set(_paths(main))
+
+
+def _named(paths: list[str]) -> str:
+    return "、".join(paths[:5]) + ("等" if len(paths) > 5 else "")
 
 
 async def delta(
@@ -315,8 +387,9 @@ async def delta(
     （比较前后 PR 自己相对默认分支的改动，别的文件都一样）的照样算数。其余情况（读不到、
     PR 被改写、改了别的文件）都要评审员只评审这之间的改动。
 
-    `people`：问的是人验收过、同意过的还算不算数。文档和解决冲突也不用人再看一遍（评审员
-    照样复审）；被改写过的按 PR 自己的改动比。
+    `people`：问的是人验收过、同意过的还算不算数。文档、锁文件、只换了编号的迁移和解决冲突也
+    不用人再看一遍（评审员照样复审）；被改写过的按 PR 自己的改动比。解决冲突只能改到主干也改了
+    的文件：合并提交里带进了新文件、改了没有冲突的业务文件的，要人再看。
     """
     url = compare_url(pr_url, reviewed[:12], head[:12])
     match = PR_URL.match(pr_url)
@@ -343,15 +416,59 @@ async def delta(
     if before is None or after is None or mine is None or now_ is None:
         return Delta(False, "改动太多或读不到，看不出有没有改到非测试文件", url)
     changed = sorted(n for n in set(mine) | set(now_) if mine.get(n) != now_.get(n))
-    real = [name for name in changed if not _quiet(name, people)]
+    renumbered = _renumbered(mine, now_) if people else set()
+    real = [name for name in changed if name not in renumbered and not _quiet(name, people)]
     if not real:
-        return Delta(True, _only(["同步了主干", *(_quiet(n, people) for n in changed)]), url)
-    if people:
-        resolved = await _resolved(f"{owner}/{repo}", before, after, get or _get)
-        if resolved is not None:
-            return Delta(True, _only(["同步了主干、解决了冲突", *resolved]), url)
-    shown = "、".join(real[:5]) + ("等" if len(real) > 5 else "")
-    return Delta(False, f"改了非测试文件（{shown}）", url)
+        quiet = ["改了迁移编号" if n in renumbered else _quiet(n, people) for n in changed]
+        return Delta(True, _only(["同步了主干", *quiet]), url)
+    if not people:
+        return Delta(False, f"改了非测试文件（{_named(real)}）", url)
+    resolved = await _resolved(f"{owner}/{repo}", before, after, renumbered, get or _get)
+    if resolved is not None:
+        main = await _synced(owner, repo, before, after, get)
+        if main is None:
+            return Delta(False, f"改了 {_named(real)}，看不出是不是都在解决冲突", url)
+        if all(name in mine and name in main for name in real):
+            note = _only([f"同步了主干、解决了冲突（改到 {'、'.join(real)}）", *resolved])
+            return Delta(True, note, url, tuple(real))
+        real = [name for name in real if name not in mine or name not in main]
+    new = [name for name in real if name not in mine]
+    old = [name for name in real if name in mine]
+    said = [f"多了 {_named(new)}"] if new else []
+    return Delta(False, "，".join([*said, *([f"改了 {_named(old)}"] if old else [])]), url)
+
+
+# ---- 表结构改动 ----------------------------------------------------------------------------
+
+# PR 改的文件一页 100 个，最多翻这么多页；再多的看不全。
+FILE_PAGES = 10
+
+
+async def migrations(pr_url: str, *, get: Reader | None = None) -> list[str] | None:
+    """PR 新增、改动了哪些数据库迁移文件；读不到、文件太多看不全返回 None。"""
+    match = PR_URL.match(pr_url)
+    if match is None:
+        return None
+    path = "{}/{}/pulls/{}/files".format(*match.groups())
+    found: list[str] = []
+    for page in range(1, FILE_PAGES + 1):
+        rows = await (get or _get)(f"{path}?per_page=100&page={page}")
+        if not isinstance(rows, list):
+            return found or None
+        found += [
+            name
+            for row in rows
+            if row.get("status") != "removed" and is_migration(name := str(row.get("filename")))
+        ]
+        if len(rows) < 100:
+            return found
+    return found or None
+
+
+async def _tables(pr_url: str) -> dict[str, Any]:
+    """合并卡上写明这个 PR 有没有表结构改动，没能核对的也写明。"""
+    files = await migrations(pr_url)
+    return {"migrations_unknown": True} if files is None else {"migrations": files}
 
 
 # ---- 轻量通道：小改动看 diff 就能合并 ------------------------------------------------------
@@ -398,7 +515,7 @@ async def light_diff(pr_url: str, *, get: Reader | None = None) -> Diff:
     if lines > LIGHT_LINES_MAX:
         raise ValueError(f"改了 {lines} 行，超过 {LIGHT_LINES_MAX} 行，不能走轻量通道" + full)
     names = [str(f.get("filename") or "") for f in files]
-    blocked = [n for n in names if LIGHT_BLOCKED.search(n)]
+    blocked = [n for n in names if LIGHT_BLOCKED.search(n) or is_migration(n)]
     if blocked:
         raise ValueError(
             f"改到了 {'、'.join(blocked)}（迁移、依赖、CI 与部署、鉴权或配置），"
@@ -463,7 +580,7 @@ def links(args: dict[str, Any]) -> Links | None:
     return Links(pr_url[:URL_MAX], preview_url[:URL_MAX], report_url[:URL_MAX], report_commit)
 
 
-def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
+async def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
     """已经合并了、还留在卡上的 PR（几个 PR 一起问，它合并了还没发布）：只接着发布。"""
     return {
         "pr_url": found.pr_url,
@@ -472,6 +589,7 @@ def merged_facts(found: Links, pr: PullRequest) -> dict[str, Any]:
         "title": pr.title,
         "head": pr.head,
         "merged": True,
+        **await _tables(found.pr_url),
         **_into(pr),
     }
 
@@ -496,6 +614,8 @@ async def facts(found: Links) -> dict[str, Any]:
             "files": diff.files,
             "patch": diff.patch[:PATCH_SHOWN],
             "digest": diff.digest,
+            # 改到迁移的走不了轻量通道，上面已经看过。
+            "migrations": [],
             **_into(pr),
         }
     note = ""
@@ -517,6 +637,7 @@ async def facts(found: Links) -> dict[str, Any]:
         "head": pr.head if pr else "",
         "base": pr.base if pr else "",
         **({"report_note": note} if note else {}),
+        **await _tables(found.pr_url),
         **_into(pr),
     }
 
@@ -524,26 +645,12 @@ async def facts(found: Links) -> dict[str, Any]:
 async def approval(
     session: AsyncSession, root: WorkTask, user_id: str, pr_url: str
 ) -> dict[str, Any] | None:
-    """这位同事在这件事里、在这个 PR 的合并卡上点过「同意合并」：返回那张卡的合并信息。"""
-    from coreman.core.work_tasks import delivery  # delivery 引用本模块
+    """这个 PR 最近一次在合并卡上的答复，是这位同事点的「同意合并」：返回那张卡的合并信息。
+    之后又有人在新的卡上答了别的、那张卡取消了，都不算。"""
+    from coreman.core.work_tasks import carry  # carry 引用本模块
 
-    rows = await session.scalars(
-        select(WorkTaskEvent)
-        .where(
-            WorkTaskEvent.work_task_id.in_(select(WorkTask.id).where(delivery.under(root))),
-            WorkTaskEvent.kind == "answer",
-            WorkTaskEvent.actor_id == user_id,
-        )
-        .order_by(WorkTaskEvent.id.desc())
-    )
-    for event in rows:
-        detail = event.agent_detail or {}
-        if detail.get("chosen") not in APPROVE_KEYS:
-            continue
-        for merge in each(detail.get("merge") or {}):
-            if merge.get("pr_url") == pr_url:
-                return merge
-    return None
+    given = await carry.approved_merge(session, root, pr_url)
+    return given.card if given is not None and str(given.user.id) == user_id else None
 
 
 async def check_head(

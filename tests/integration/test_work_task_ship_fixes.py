@@ -80,7 +80,7 @@ async def test_fixes_are_merged_in_order_and_released_once(
     shown = str(cards.ask_elements(question, question.ask))
     assert "**合并前请先看**：3 个 PR，按这个顺序" in shown
     assert all(f"**{name}**" in shown for name in ("1. web#7", "2. web#8", "3. r"))
-    assert "都合并、构建好后依次发布到 `sand`" in shown
+    assert "都合并、构建好后依次上线到 `sand`（正式环境）" in shown
 
     # 最后合并的那个还在构建：前一个的已经过了也不发。
     web.pushes[0].update(status="in_progress", conclusion=None)
@@ -120,8 +120,9 @@ async def test_one_repo_is_asked_about_and_released_as_one(
     assert "按仓库 o/web 的放行登记问了bob" in out["asked"]
     question = await _question(case, out)
     assert question.ask["gate"]["repo"] == "o/web"
-    assert question.ask["options"][0]["label"] == "同意，合并并上线"
-    assert "都合并、构建好后一起发布到 `sand`" in str(cards.ask_elements(question, question.ask))
+    assert question.ask["options"][0]["label"] == "同意，合并并上线（正式环境）"
+    shown = str(cards.ask_elements(question, question.ask))
+    assert "都合并、构建好后一起上线到 `sand`（正式环境）" in shown
     steps = ship.plan_steps(question.ask, "ship_ok")
     assert [(step["do"], step.get("name")) for step in steps] == [
         ("ready", None),
@@ -221,7 +222,7 @@ async def test_conflict_with_the_one_merged_just_before(
     await case.tick()
     assert first.status == "done" and _writes(case.github, "/merge") == ["o/web"]
     assert first.summary.startswith(
-        "同意，合并并上线；web#7 已合并，web#8：PR 和主干有冲突，没有合并"
+        "同意，合并并上线（正式环境）；web#7 已合并，web#8：PR 和主干有冲突，没有合并"
     )
     assert _writes(case.github, "/dispatches") == [] and _merged_at(case.row) == (WEB, SHA_7)
 

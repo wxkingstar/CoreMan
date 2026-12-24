@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 待选择事项：一个问题、几个选项按钮，最后固定「其他」。要写理由的选项和「其他」点了先出输入框。
- * 飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
+ * 派给他做的事一直留着「已完成」，结果说明可以不写。飞书卡片上同时有一份，哪边先回答哪边生效。一次问好几条（items）时每条点一个选项、可写备注，
  * 默认选中推荐的，一起提交。
  */
 import { computed, ref } from 'vue'
@@ -10,9 +10,13 @@ import { ElMessage } from 'element-plus'
 import { workTasks, type AssigneeIn, type WorkTaskAsk, type WorkTaskAskMerge, type WorkTaskDetail } from '@/api/workTasks'
 import { errorMessage } from '@/utils/errors'
 import AssigneePicker from './AssigneePicker.vue'
+import WorkTaskAskWarnings from './WorkTaskAskWarnings.vue'
 import WorkTaskReleasePlan from './WorkTaskReleasePlan.vue'
+import { confirmClose } from './confirmClose'
 
-const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean }>()
+const props = defineProps<{ code: string; ask: WorkTaskAsk; onBehalf?: boolean; compact?: boolean
+  /** 点「已完成」会一并叫停的子任务，先让人确认。 */
+  running?: { code: string; title: string }[] }>()
 const emit = defineEmits<{ answered: [detail: WorkTaskDetail] }>()
 const { t } = useI18n()
 const picked = ref('')
@@ -36,9 +40,12 @@ const preset = new URLSearchParams(window.location.search).get('answer') ?? ''
 if (!props.compact && props.ask.needs_assignee?.includes(preset) && props.ask.options.some(o => o.key === preset)) {
   picked.value = preset
 }
+// 派给他做的事：输入框一直在，点「已完成」时写了什么就带上什么。
+const resultBox = computed(() => !props.compact && !picked.value && props.ask.options.some(o => o.key === 'done'))
 function pick(option: string): void {
+  // 已经在结果框里写了的，改点「不该我做」「有话要问」时留着。
+  if (!resultBox.value) text.value = ''
   picked.value = option
-  text.value = ''
   assignee.value = null
 }
 
@@ -59,25 +66,39 @@ const prNames = computed(() => {
   const found = merges.value.map(m => /github\.com\/[^/]+\/([^/]+)\/pull\/(\d+)/.exec(m.pr_url))
   return found.map(pr => pr && found.filter(one => one?.[1] === pr[1]).length > 1 ? `${pr[1]}#${pr[2]}` : pr?.[1] ?? '')
 })
+// 登记的最后一个环境写明是正式环境。
+function envName(release: { env: string; last?: boolean }): string {
+  return release.last ? t('workTasks.envLive', { env: release.env }) : release.env
+}
 function mergeThen(merge: WorkTaskAskMerge): string {
   if (merge.into) return t('workTasks.mergeInto', { branch: merge.into })
   if (!merge.release) return t('workTasks.repoMergeOnly')
-  return t(merge.merged ? 'workTasks.repoMerged' : 'workTasks.repoShip', { env: merge.release.env })
+  return t(merge.merged ? 'workTasks.repoMerged' : 'workTasks.repoShip', { env: envName(merge.release) })
 }
 // 仓库登记了发布步骤：点同意之后平台接着做什么；不是合进主干的写明不会上线。
 const shipNote = computed(() => {
   const { merge } = props.ask
   if (merges.value.length > 1) return t(merges.value.some(m => m.release) ? 'workTasks.shipMergeAll' : 'workTasks.shipMergeOnly')
   if (merge?.into) return t('workTasks.mergeInto', { branch: merge.into })
-  if (merge?.release) return t('workTasks.shipMerge', { env: merge.release.env })
+  if (merge?.release) return t('workTasks.shipMerge', { env: envName(merge.release) })
   if (merge || !releases.value.length || !releases.value.every(r => r.workflow)) return ''
   return t(several.value ? 'workTasks.shipReleaseAll' : 'workTasks.shipRelease')
 })
 
-// 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示。
+// 请人批准的方案：点同意之前逐项看清，列表里的紧凑卡也显示；他自己做的列方案和要他做什么、去哪做。
 const proposal = computed(() => {
   const p = props.ask.proposal
-  if (!p) return []
+  if (!p) {
+    const { doing, steps } = props.ask
+    return [
+      { label: t('workTasks.planAction'), text: doing?.action },
+      { label: t('workTasks.planImpact'), text: doing?.impact },
+      { label: t('workTasks.planVerify'), text: doing?.verify },
+      { label: t('workTasks.planRollback'), text: doing?.rollback },
+      { label: t('workTasks.stepTodo'), text: steps?.todo },
+      { label: t('workTasks.stepWhere'), text: steps?.where },
+    ].filter(line => line.text)
+  }
   return [
     { label: t('workTasks.planAction'), text: p.action },
     { label: t('workTasks.planBot'), text: t('workTasks.planBotAs', { name: p.bot_name }) },
@@ -124,6 +145,7 @@ async function submit(option: string): Promise<void> {
     pick(option)
     return
   }
+  if (option === 'done' && !(await confirmClose(props.running ?? [], t))) return
   busy.value = true
   try {
     const detail = await workTasks.answer(props.code, {
@@ -234,6 +256,10 @@ async function submit(option: string): Promise<void> {
           class="muted"
           data-test="ask-merge-note"
         >{{ merge.report_note }}</span>
+        <strong
+          v-if="merge.waived"
+          data-test="ask-merge-waived"
+        >{{ t('workTasks.mergeWaived', { reason: merge.waived }) }}</strong>
         <template v-if="merge.light">
           <span
             class="muted"
@@ -246,6 +272,10 @@ async function submit(option: string): Promise<void> {
           class="muted"
           data-test="ask-merge-then"
         >{{ mergeThen(merge) }}</span>
+        <WorkTaskAskWarnings
+          :merge="merge"
+          :release="merge.release"
+        />
         <WorkTaskReleasePlan
           v-if="merge.release?.plan && !compact"
           :plan="merge.release.plan"
@@ -276,7 +306,7 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ release.owner }}/{{ release.repo }}</a>
-        <code>{{ release.env }}</code>
+        <code>{{ envName(release) }}</code>
         <code v-if="release.tag">{{ release.tag }}</code>
         <a
           v-if="release.report_url"
@@ -284,6 +314,11 @@ async function submit(option: string): Promise<void> {
           target="_blank"
           rel="noopener noreferrer"
         >{{ t('workTasks.releaseReport') }}</a>
+        <WorkTaskAskWarnings :release="release" />
+        <span
+          v-if="release.evidence"
+          data-test="ask-release-evidence"
+        >{{ t('workTasks.releaseEvidence', { reason: release.evidence }) }}</span>
         <WorkTaskReleasePlan
           v-if="release.plan && !compact"
           :plan="release.plan"
@@ -390,6 +425,15 @@ async function submit(option: string): Promise<void> {
         </el-button>
       </div>
     </div>
+    <el-input
+      v-if="resultBox"
+      v-model="text"
+      type="textarea"
+      :autosize="{ minRows: 1, maxRows: 6 }"
+      maxlength="2000"
+      :placeholder="t('workTasks.resultNote')"
+      data-test="ask-result"
+    />
     <div class="task-ask-options">
       <el-button
         v-for="(option, index) in options"
